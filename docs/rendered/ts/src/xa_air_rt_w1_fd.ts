@@ -1403,8 +1403,9 @@ export function xaAirRtW1fAdler32HwRoutine(): unknown {
 }
 
 /**
- * Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
- * bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+ * Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+ * bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+ * rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
  */
 export function xaAirRtW1fMediaHwFlagsRoutine(): unknown {
   return [
@@ -1416,7 +1417,7 @@ export function xaAirRtW1fMediaHwFlagsRoutine(): unknown {
     [sym("attrs"), sym("noguard")],
     [
       sym("impl"),
-      [sym("wasm32"), [sym("ret"), 1n]],
+      [sym("wasm32"), [sym("ret"), [sym("call"), "rt_media_hw_probe", 0n]]],
       [sym("windows"), [sym("ret"), 1n]],
       [sym("apple"), [sym("ret"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 7n, 1n]]],
       [
@@ -4022,7 +4023,22 @@ function xaAirRtW1fU8ByteOpRoutine(): unknown {
               [[sym("done"), sym("i64"), 0n]],
               [
                 sym("impl"),
-                [sym("wasm32"), [sym("progn")]],
+                [
+                  sym("wasm32"),
+                  [
+                    sym("if"),
+                    [
+                      sym("and"),
+                      [sym(">="), sym("cnt"), 16n],
+                      [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1n], 0n]
+                    ],
+                    [
+                      sym("progn"),
+                      [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -16n]],
+                      [sym("call"), "rt_r4_byte_op_hw", sym("op"), sym("dp"), sym("ap"), sym("bp"), sym("done"), 1n]
+                    ]
+                  ]
+                ],
                 [sym("windows"), [sym("progn")]],
                 [
                   sym("aarch64"),
@@ -4623,7 +4639,22 @@ function xaAirRtW1fU8Swizzle4Routine(): unknown {
           ],
           [
             sym("impl"),
-            [sym("wasm32"), [sym("progn")]],
+            [
+              sym("wasm32"),
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym(">="), sym("cnt"), 4n],
+                  [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1n], 0n]
+                ],
+                [
+                  sym("progn"),
+                  [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -4n]],
+                  [sym("call"), "rt_r4_swizzle4_hw", sym("dp"), sym("sp"), sym("perm"), sym("done"), 1n]
+                ]
+              ]
+            ],
             [sym("windows"), [sym("progn")]],
             [
               sym("aarch64"),
@@ -4967,7 +4998,31 @@ function xaAirRtW1fU8DeinterleaveRoutine(): unknown {
           ],
           [
             sym("impl"),
-            [sym("wasm32"), [sym("progn")]],
+            [
+              sym("wasm32"),
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym(">="), sym("cnt"), 16n],
+                  [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1n], 0n]
+                ],
+                [
+                  sym("progn"),
+                  [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -16n]],
+                  [
+                    sym("call"),
+                    "rt_r4_deinterleave_hw",
+                    sym("dp"),
+                    sym("dstr"),
+                    sym("sp"),
+                    sym("ch"),
+                    sym("done"),
+                    1n
+                  ]
+                ]
+              ]
+            ],
             [sym("windows"), [sym("progn")]],
             [
               sym("aarch64"),
@@ -5221,7 +5276,22 @@ function xaAirRtW1fU8InterleaveRoutine(): unknown {
           ],
           [
             sym("impl"),
-            [sym("wasm32"), [sym("progn")]],
+            [
+              sym("wasm32"),
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym(">="), sym("cnt"), 16n],
+                  [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1n], 0n]
+                ],
+                [
+                  sym("progn"),
+                  [sym("set!"), sym("done"), [sym("and"), sym("cnt"), -16n]],
+                  [sym("call"), "rt_r4_interleave_hw", sym("dp"), sym("sp"), sym("sstr"), sym("ch"), sym("done"), 1n]
+                ]
+              ]
+            ],
             [sym("windows"), [sym("progn")]],
             [
               sym("aarch64"),
@@ -5815,7 +5885,22 @@ function xaAirRtW1fU8MaccRoutine(): unknown {
             ],
             [
               sym("impl"),
-              [sym("wasm32"), [sym("progn")]],
+              [
+                sym("wasm32"),
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [sym(">="), sym("hw_done"), 16n],
+                    [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1n], 0n]
+                  ],
+                  [
+                    sym("progn"),
+                    [sym("set!"), sym("done"), sym("hw_done")],
+                    [sym("call"), "rt_r4_macc_u8_hw", sym("dp"), sym("ptrs"), sym("p2"), sym("done"), 1n]
+                  ]
+                ]
+              ],
               [sym("windows"), [sym("progn")]],
               [
                 sym("aarch64"),
@@ -6372,7 +6457,31 @@ function xaAirRtW1fResampleHRoutine(): unknown {
             ],
             [
               sym("impl"),
-              [sym("wasm32"), [sym("progn")]],
+              [
+                sym("wasm32"),
+                [
+                  sym("if"),
+                  [
+                    sym("and"),
+                    [sym("=="), sym("ch"), 4n],
+                    [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1n], 0n]
+                  ],
+                  [
+                    sym("progn"),
+                    [
+                      sym("call"),
+                      "rt_r4_resample_h_hw",
+                      sym("dp"),
+                      sym("sp"),
+                      sym("ip2"),
+                      sym("wp2"),
+                      sym("op2"),
+                      sym("pp2")
+                    ],
+                    [sym("set!"), sym("ran_hw"), 1n]
+                  ]
+                ]
+              ],
               [sym("windows"), [sym("progn")]],
               [
                 sym("portable"),
@@ -6952,7 +7061,18 @@ function xaAirRtW1fResampleV16Routine(): unknown {
               ],
               [
                 sym("impl"),
-                [sym("wasm32"), [sym("progn")]],
+                [
+                  sym("wasm32"),
+                  [
+                    sym("if"),
+                    [
+                      sym("and"),
+                      [sym(">="), sym("re"), 4n],
+                      [sym("!="), [sym("and"), [sym("call"), "rt_w1f_media_hw_flags"], 1n], 0n]
+                    ],
+                    [sym("set!"), sym("use_hw"), 1n]
+                  ]
+                ],
                 [sym("windows"), [sym("progn")]],
                 [
                   sym("portable"),

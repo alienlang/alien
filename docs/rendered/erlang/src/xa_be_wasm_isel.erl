@@ -4513,30 +4513,38 @@ xa_be_wasm_emit_body(Fn, Fx, Mc) ->
 %% under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 xa_be_wasm_compile_fn(Fn00, Dm, Flm, RtP, Mc) ->
     Ns = xa_be_wasm_o(Mc, "no-simd"),
-    Fn0 = case al_truthy(Ns) of
-        true -> xa_air_opt_lv_avx2_strip_fn(Fn00);
-        false -> xa_be_wasm_w256_fn(Fn00, Mc)
+    Leaf = case al_truthy(RtP) of
+        true -> xa_be_wasm_media_leaf_rec(xa_air_fn_name(Fn00), Ns);
+        false -> nil
     end,
-    Fn1 = case al_truthy(Ns) of
-        true -> xa_be_wasm_nosimd_fn(Fn0);
-        false -> Fn0
-    end,
-    Fn = xa_be_wasm_prune_fn(Fn1),
-    Nm = xa_air_fn_name(Fn),
-    Pv = xa_be_wasm_param_vts(xa_air_fn_params(Fn), nil),
-    Msg = xa_be_wasm_fn_unsup(Fn, Mc),
-    case (not (Msg =:= nil orelse Msg =:= [])) of
-        true -> error(("unsupported on wasm32: " ++ Msg ++ " in " ++ al_str(Nm)));
-        false -> Fx = xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc),
-        _ = case (al_truthy(Ns) andalso
-            (al_truthy(xa_air_v_in_list_p(123, Pv)) orelse
-                al_truthy(xa_air_v_in_list_p(123, maps:get("res", Fx, nil))) orelse
-                al_truthy(xa_air_v_in_list_p(123, maps:get("ltypes", Fx, nil))))) of
-            true -> error(("unsupported on wasm32 with --wasm-no-simd: v128 value in " ++ al_str(Nm)));
-            false -> true
-        end,
-        R = xa_be_wasm_emit_body(Fn, Fx, Mc),
-        al_cons([Nm, Pv, maps:get("res", Fx, nil), lists:reverse(maps:get("ltypes", Fx, nil)), al_car(R)], al_cdr(R))
+    case (not (Leaf =:= nil orelse Leaf =:= [])) of
+        true -> al_cons(Leaf, Mc);
+        false ->
+            Fn0 = case al_truthy(Ns) of
+                true -> xa_air_opt_lv_avx2_strip_fn(Fn00);
+                false -> xa_be_wasm_w256_fn(Fn00, Mc)
+            end,
+            Fn1 = case al_truthy(Ns) of
+                true -> xa_be_wasm_nosimd_fn(Fn0);
+                false -> Fn0
+            end,
+            Fn = xa_be_wasm_prune_fn(Fn1),
+            Nm = xa_air_fn_name(Fn),
+            Pv = xa_be_wasm_param_vts(xa_air_fn_params(Fn), nil),
+            Msg = xa_be_wasm_fn_unsup(Fn, Mc),
+            case (not (Msg =:= nil orelse Msg =:= [])) of
+                true -> error(("unsupported on wasm32: " ++ Msg ++ " in " ++ al_str(Nm)));
+                false -> Fx = xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc),
+                _ = case (al_truthy(Ns) andalso
+                    (al_truthy(xa_air_v_in_list_p(123, Pv)) orelse
+                        al_truthy(xa_air_v_in_list_p(123, maps:get("res", Fx, nil))) orelse
+                        al_truthy(xa_air_v_in_list_p(123, maps:get("ltypes", Fx, nil))))) of
+                    true -> error(("unsupported on wasm32 with --wasm-no-simd: v128 value in " ++ al_str(Nm)));
+                    false -> true
+                end,
+                R = xa_be_wasm_emit_body(Fn, Fx, Mc),
+                al_cons([Nm, Pv, maps:get("res", Fx, nil), lists:reverse(maps:get("ltypes", Fx, nil)), al_car(R)], al_cdr(R))
+            end
     end.
 
 %% Add one reference to each of names in the count map m.
