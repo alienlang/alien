@@ -593,6 +593,7 @@
       (ck "\\d+ split-n 1 on a123b45c" "a|b45c" (string-join (rx/regex-split-n (re "\\d+") "a123b45c" 1) "|"))
       (ck "alt large $0 template avoids unused branch blowup" "50002"
           (str (len (rx/regex-replace-all (re (cat "a|" (rep "b" 64))) "xax" (rep "$0" 50000)))))
+      (ck "elit $0 pre-sized replacement" "[abc:abc]-[abc:abc]" (ra "abc" "abc-abc" "[$0:$0]"))
       (ckb "kind3 idle no-re-search miss" (not (mp "[ab][a-z]*@@" (cat (rep "c" 250) "@@")))))))
 
 ;; Pure suite entry.
