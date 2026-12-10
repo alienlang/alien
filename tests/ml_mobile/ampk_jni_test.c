@@ -86,7 +86,10 @@ int ampk_tokenize(ampk_model *m, const uint8_t *t, size_t l, uint32_t f, int32_t
     (void)m; (void)t; (void)l; (void)f; (void)o; (void)c; (void)on; (void)e; return AMPK_ERR_UNSUPPORTED;
 }
 int ampk_token_bytes(const ampk_model *m, int32_t t, const uint8_t **b, size_t *l) {
-    (void)m; (void)t; (void)b; (void)l; return AMPK_ERR_UNSUPPORTED;
+    (void)m;
+    if (t == 77) { *b = NULL; *l = 4u; return AMPK_OK; }
+    if (t == 78) { *b = (const uint8_t *)"x"; *l = (size_t)INT32_MAX + 1u; return AMPK_OK; }
+    return AMPK_ERR_UNSUPPORTED;
 }
 int ampk_image_embed(ampk_model *m, const uint8_t *rgb, size_t len, int32_t w, int32_t h,
                      int32_t stride, const float **out_emb, int32_t *out_dim, ampk_err *e) {
@@ -136,9 +139,17 @@ int main(void) {
     }
     /* Exact backing buffer (48 == 4*12): must pass len=48 and copy 4 floats into caller's direct dst! */
     jint dim = Java_com_alienlang_ampk_Ampk_nativeImageEmbed(env, NULL, h, &ok_rgb, 4, 4, 12, &dst_ok);
+    /* Oversized or NULL-pointer tokenBytes must fail closed with -AMPK_ERR_ARG (never negative len wrap).
+     * tb_huge gives cap > INT32_MAX so len > cap is false and the INT32_MAX guard itself is pinned. */
+    mock_buf tb_big = {rgb, (jlong)sizeof(rgb), 1};
+    mock_buf tb_huge = {rgb, (jlong)INT32_MAX + 2, 1};
+    jint tb_null = Java_com_alienlang_ampk_Ampk_nativeTokenBytes(env, NULL, h, 77, &tb_big);
+    jint tb_ovf = Java_com_alienlang_ampk_Ampk_nativeTokenBytes(env, NULL, h, 78, &tb_huge);
     Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, h);
-    if (dim != 4 || g_last_len != 48u || memcmp(out, g_fake_emb, sizeof(g_fake_emb)) != 0) {
-        fprintf(stderr, "[FAIL] jni img probe valid dim=%d len=%zu\n", (int)dim, g_last_len);
+    if (dim != 4 || g_last_len != 48u || memcmp(out, g_fake_emb, sizeof(g_fake_emb)) != 0 ||
+        tb_null != -AMPK_ERR_ARG || tb_ovf != -AMPK_ERR_ARG) {
+        fprintf(stderr, "[FAIL] jni img probe valid dim=%d len=%zu tb=%d,%d\n",
+                (int)dim, g_last_len, (int)tb_null, (int)tb_ovf);
         return 1;
     }
     printf("[PASS] ampk_jni imageEmbed probe: exact backing extent forwarded (47 rejected, 48 accepted + 4 floats copied)\n");
