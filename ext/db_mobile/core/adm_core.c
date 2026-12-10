@@ -579,6 +579,9 @@ static int32_t map_admr_status(uint32_t status) {
     if (status == ADM_ADMR_STATUS_NOT_FOUND) {
         return ADM_ERR_NOT_FOUND;
     }
+    if (status == ADM_ADMR_STATUS_BUSY) {
+        return ADM_ERR_BUSY;
+    }
     return ADM_ERR_CORRUPT;
 }
 
@@ -1156,8 +1159,12 @@ static int64_t ext_cb_map_register_attach(AdmShell *sh, void *varg) {
                 adm_store_mark_unmap_quarantine(a->store_h->store, a->store_h->enc_name, a->store_h->ed_id);
             }
             a->out_status = ADM_ERR_UNMAP_FAILED;
+        } else if (admr_st == ADM_ADMR_STATUS_UNSUP_PROF) {
+            a->out_status = ADM_ERR_UNSUPPORTED_PROFILE;
+        } else if (admr_st == 111u) {
+            a->out_status = ADM_ERR_CAPACITY_EXCEEDED;
         } else {
-            a->out_status = (admr_st == ADM_ADMR_STATUS_UNSUP_PROF) ? ADM_ERR_UNSUPPORTED_PROFILE : ADM_ERR_CAPACITY_EXCEEDED;
+            a->out_status = map_admr_status(admr_st);
         }
         return -1;
     }
@@ -3125,6 +3132,7 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
         }
         /* Fast zero-copy POSIX mmap path for immutable plaintext ADRS/ADMF segments in R1 direct mode. */
         if (fk == 0 && db->mmap_active && !db->sealed &&
+            db->mapped_seg_count < ADM_MAX_SEG_META &&
             (skind == ADM_SEG_KIND_ROWS || skind == ADM_SEG_KIND_SEARCH) &&
             fsz >= ADM_ADMS_MIN_BYTES && fsz <= ADM_ADMS_MAX_FILE_BYTES) {
             ExtMapAttachArg marg;
@@ -4933,36 +4941,40 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
          * if replacement backing cannot be admitted! */
         if (st == ADM_OK && h->mmap_active && written_seg_len >= ADM_ADMS_MIN_BYTES &&
             written_seg_len <= ADM_ADMS_MAX_FILE_BYTES) {
-            ExtMapAttachArg marg;
-            memset(&marg, 0, sizeof(marg));
-            marg.store_h = &h->store_h;
-            marg.engine_handle = h->engine_handle;
-            marg.seg_name = seg_name;
-            marg.expected_len = written_seg_len;
-            marg.seg_kind = ADM_SEG_KIND_ROWS;
-            marg.owner_tag = h->db_incarnation_tag;
-            marg.is_ckpt_attach = true;
-            int64_t mrc = 0;
-            int32_t est = shell_call_ext(h->shell, ext_cb_map_register_attach, &marg, &mrc);
-            if (est != ADM_OK || marg.out_status == ADM_ERR_POISONED || h->shell->trapped) {
-                st = (est != ADM_OK) ? est : ADM_ERR_POISONED;
-            } else if (marg.out_status == ADM_OK && marg.out_slot_tok > 0) {
-                if (!db_record_mapped_seg(h, seg_name, marg.out_slot_tok)) {
-                    ExtRevokeOneArg rarg;
-                    rarg.slot_tok = marg.out_slot_tok;
-                    int64_t rrc = -1;
-                    int32_t rst = shell_call_ext(h->shell, ext_cb_unpin_and_revoke, &rarg, &rrc);
-                    if (rst != ADM_OK || rrc != 0) {
-                        unmap_quarantine_mark(h->store_h.enc_name, h->store_h.ed_id);
-                        adm_store_mark_unmap_quarantine(&h->shell->store, h->store_h.enc_name, h->store_h.ed_id);
-                        st = ADM_ERR_UNMAP_FAILED;
-                    } else {
-                        st = ADM_ERR_CAPACITY_EXCEEDED;
-                    }
-                }
+            if (h->mapped_seg_count >= ADM_MAX_SEG_META) {
+                st = ADM_ERR_CAPACITY_EXCEEDED;
             } else {
-                /* Never ignore replacement attach failure while old mapped snapshots remain live! */
-                st = (marg.out_status != ADM_OK) ? marg.out_status : ADM_ERR_CAPACITY_EXCEEDED;
+                ExtMapAttachArg marg;
+                memset(&marg, 0, sizeof(marg));
+                marg.store_h = &h->store_h;
+                marg.engine_handle = h->engine_handle;
+                marg.seg_name = seg_name;
+                marg.expected_len = written_seg_len;
+                marg.seg_kind = ADM_SEG_KIND_ROWS;
+                marg.owner_tag = h->db_incarnation_tag;
+                marg.is_ckpt_attach = true;
+                int64_t mrc = 0;
+                int32_t est = shell_call_ext(h->shell, ext_cb_map_register_attach, &marg, &mrc);
+                if (est != ADM_OK || marg.out_status == ADM_ERR_POISONED || h->shell->trapped) {
+                    st = (est != ADM_OK) ? est : ADM_ERR_POISONED;
+                } else if (marg.out_status == ADM_OK && marg.out_slot_tok > 0) {
+                    if (!db_record_mapped_seg(h, seg_name, marg.out_slot_tok)) {
+                        ExtRevokeOneArg rarg;
+                        rarg.slot_tok = marg.out_slot_tok;
+                        int64_t rrc = -1;
+                        int32_t rst = shell_call_ext(h->shell, ext_cb_unpin_and_revoke, &rarg, &rrc);
+                        if (rst != ADM_OK || rrc != 0) {
+                            unmap_quarantine_mark(h->store_h.enc_name, h->store_h.ed_id);
+                            adm_store_mark_unmap_quarantine(&h->shell->store, h->store_h.enc_name, h->store_h.ed_id);
+                            st = ADM_ERR_UNMAP_FAILED;
+                        } else {
+                            st = ADM_ERR_CAPACITY_EXCEEDED;
+                        }
+                    }
+                } else {
+                    /* Never ignore replacement attach failure while old mapped snapshots remain live! */
+                    st = (marg.out_status != ADM_OK) ? marg.out_status : ADM_ERR_CAPACITY_EXCEEDED;
+                }
             }
         }
     }
