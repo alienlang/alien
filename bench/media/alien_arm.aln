@@ -20,6 +20,7 @@
 (import png_zlib :as pz)
 (import png_filter :as pf)
 (import webp_lossless :as webp)
+(import webp :as webp8)
 (import deflate :as z)
 (import media_frame :as mf)
 (import media_row :as mrow)
@@ -87,6 +88,13 @@
     (if (fx< sink 0) nil acc)
     (let* ((t0 (sys-time-ns)) (im (ok (webp/webp-lossless-decode raw))) (t1 (sys-time-ns)))
       (t-dec-webp raw (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (img/image-byte-at im 0))))))
+
+;; Times reps VP8 lossy/unified WebP decodes of raw via webp/webp-decode-opts.
+(def- t-dec-vp8 ((raw str) (reps i64) (acc (list i64)) (sink i64)) -> (list i64) !io
+  (if (fx= reps 0)
+    (if (fx< sink 0) nil acc)
+    (let* ((t0 (sys-time-ns)) (im (ok (webp8/webp-decode-opts raw (c/codec-default-limits)))) (t1 (sys-time-ns)))
+      (t-dec-vp8 raw (fx- reps 1) (cons (fx- t1 t0) acc) (fx+ sink (img/image-byte-at im 0))))))
 
 ;; Times reps VP8L encodes from the resident RGBA raster, the input adapter included (like WebPPictureImportRGBA).
 (def- t-enc-webp ((raw str) (w i64) (h i64) (preset i64) (reps i64) (acc (list i64)) (sz i64)) -> (pair (list i64) i64) !io
@@ -501,6 +509,9 @@
       ((equal mode "dec-webp")
        (let* ((raw (read-file file)) (info (warm-up a (webp/webp-lossless-decode raw))))
          (cat (report (t-dec-webp raw reps nil 0) (car info)) " meta=" (cdr info))))
+      ((equal mode "dec-vp8")
+       (let* ((raw (read-file file)) (info (warm-up a (webp8/webp-decode-opts raw (c/codec-default-limits)))))
+         (cat (report (t-dec-vp8 raw reps nil 0) (car info)) " meta=" (cdr info))))
       ((equal mode "enc-webp")
        (let* ((pr (num dd))
               (raw (raw-file file (num a) (num b) 4))
