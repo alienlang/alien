@@ -302,11 +302,22 @@
               (fx<= k 0) (fx> k 65536)
               (not (fx= rb (quant-mlp-row-bytes bits k)))
               (fx< (len qb) (fx* n rb))
-              (fx< (len qp) (fx* n 2)))
+              (fx< (len qp) (fx* n 2))
+              (not (qparams-ok-p qp 0 n)))
         (error "quant-mlp-unpack-f32: invalid QuantMlpPack")
         (let* ((tot (fx* n k))
                ((out0 !f32-vec) (f32-vec-make tot 0.0)))
           (unpack-rows! p 0 out0)))))
+
+  ;; Validates [0, n) rowwise qparams in `qp` are finite with non-negative scales.
+  (def- qparams-ok-p ((qp f32-vec) (r i64) (n i64)) -> bool
+    (if (fx>= r n)
+      t
+      (let ((sc (at qp (fx* r 2)))
+            (bi (at qp (fx+ (fx* r 2) 1))))
+        (if (and (f64= (f64- sc sc) 0.0) (f64= (f64- bi bi) 0.0) (not (f64< sc 0.0)))
+          (qparams-ok-p qp (fx+ r 1) n)
+          nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Shared PTX Header, Prologue Guards & Scalar Load/Store/Act Helpers
@@ -385,17 +396,23 @@
               "  ld.param.u64 %plen, [p_out_len];"
               "  mul.wide.u32 %t64, %M, %N;"
               "  setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
+              "  setp.eq.u64 %p_bad, %px, 0; @%p_bad trap;"
+              "  setp.eq.u64 %p_bad, %pw, 0; @%p_bad trap;"
+              "  setp.eq.u64 %p_bad, %pqp, 0; @%p_bad trap;"
+              "  setp.eq.u64 %p_bad, %pout, 0; @%p_bad trap;"
               "  and.b64 %t64, %pqp, 7; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;"
               (cat "  and.b64 %t64, %px, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
               (cat "  and.b64 %t64, %pout, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
               "  and.b32 %u0, %flags, 1; setp.ne.u32 %p_has_b, %u0, 0;"
               "  @!%p_has_b bra L_CHK_RES;"
+              "  setp.eq.u64 %p_bad, %pbias, 0; @%p_bad trap;"
               "  ld.param.u64 %plen, [p_bias_len]; cvt.u64.u32 %t64, %N;"
               "  setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
               (cat "  and.b64 %t64, %pbias, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
               "L_CHK_RES:"
               "  and.b32 %u0, %flags, 2; setp.ne.u32 %p_has_r, %u0, 0;"
               "  @!%p_has_r bra L_CHK_DONE;"
+              "  setp.eq.u64 %p_bad, %pres, 0; @%p_bad trap;"
               "  ld.param.u64 %plen, [p_res_len]; mul.wide.u32 %t64, %M, %N;"
               "  setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
               (cat "  and.b64 %t64, %pres, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
@@ -440,7 +457,7 @@
             (cat "  mul.f32 " v ", " v ", %etmp;")
             (cat "  bra " l-done ";")
             (cat l-relu ":")
-            (cat "  max.f32 " v ", " v ", 0.0;")
+            (cat "  max.NaN.f32 " v ", " v ", 0.0;")
             (cat l-done ":"))))
 
   ;; ---------------------------------------------------------------------------
@@ -951,13 +968,13 @@
         (list "L_FAST_NO_NX:")
         (tc-mma-step bits dt 0 "%sm_r") (tc-mma-step bits dt 1 "%sm_r")
         (tc-mma-step bits dt 2 "%sm_r") (tc-mma-step bits dt 3 "%sm_r")
-        (list "  mov.u32 %w0, %p0; mov.u32 %w1, %p1; mov.u32 %wn0, %pn0; mov.u32 %wn1, %pn1;"
+        (list "  @!%p_has_nx bra L_K_DONE;"
+              "  mov.u32 %w0, %p0; mov.u32 %w1, %p1; mov.u32 %wn0, %pn0; mov.u32 %wn1, %pn1;"
               (if (fx= bits 8)
                 "  mov.u32 %w2, %p2; mov.u32 %w3, %p3; mov.u32 %wn2, %pn2; mov.u32 %wn3, %pn3;"
                 "  mov.u32 %w2, 0;")
               "  xor.b32 %stg_r, %stg_r, 9216; xor.b32 %stg_w, %stg_w, 9216;"
-              "  mov.u32 %k_base, %k_next; @%p_has_nx bra L_FAST_K_TILE;"
-              "  bra L_K_DONE;"
+              "  mov.u32 %k_base, %k_next; bra L_FAST_K_TILE;"
               "L_GEN_K_TILE:"
               "  setp.ge.u32 %p_done, %k_base, %K; @%p_done bra L_K_DONE;")
         (tc-gen-x-pass 0 0 "0") (tc-gen-x-pass 16 2304 "1")
