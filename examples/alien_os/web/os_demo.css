@@ -364,6 +364,68 @@ th {
   border-color: var(--red);
   background: #331922;
 }
+.lab-quick-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+.lab-pill-btn {
+  min-height: 44px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid #2b3f5f;
+  background: #142238;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.lab-pill-btn:hover {
+  border-color: var(--accent);
+  background: #1b3152;
+}
+.lab-pill-btn.danger {
+  border-color: #5b252c;
+  background: #23141b;
+  color: #fca5a5;
+}
+.lab-pill-btn.danger:hover {
+  border-color: var(--red);
+  background: #331922;
+}
+.pq-lab-card {
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  border: 1px solid #2f3564;
+  border-radius: 10px;
+  background: #10162a;
+  min-width: 0;
+  max-width: 100%;
+}
+.pq-lab-row-ok {
+  border-left-color: var(--green);
+}
+.pq-lab-btn {
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #353e78;
+  background: #171f3b;
+  color: #c4b5fd;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: center;
+}
+.pq-lab-btn:hover {
+  border-color: var(--purple);
+  background: #222b52;
+}
 .audit-item {
   padding: 5px 8px;
   margin-bottom: 4px;
