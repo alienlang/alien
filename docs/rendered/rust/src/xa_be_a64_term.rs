@@ -453,6 +453,8 @@ pub fn xa_be_a64_retguard_code(attrs: Val) -> Val {
             20
         } else if (k == "raw-i64-struct") {
             21
+        } else if (k == "ext-bytes") {
+            22
         } else {
             None
         }

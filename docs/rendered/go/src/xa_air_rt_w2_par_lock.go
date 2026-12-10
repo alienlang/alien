@@ -6838,6 +6838,15 @@ func xaAirRtW2pEncValPiece4() any {
 		},
 		[]any{
 			alSym("if"),
+			[]any{alSym("=="), alSym("sub"), 64},
+			[]any{
+				alSym("progn"),
+				[]any{alSym("call-void"), "rt_w2p_enc_abort", alSym("est"), 0},
+				[]any{alSym("ret")},
+			},
+		},
+		[]any{
+			alSym("if"),
 			[]any{alSym("=="), alSym("sub"), 200},
 			[]any{
 				alSym("let*"),
@@ -7276,6 +7285,15 @@ func xaAirRtW2pLockPart14() any {
 			[]any{alSym("i64"), alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{alSym("call"), "rt_ext_bytes_prescan_no_host_chk", []any{alSym("val->i64"), alSym("v")}},
+					0,
+				},
+				[]any{alSym("ret"), 0, 1},
+			},
+			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("msg"), alSym("i64"), []any{alSym("call"), "rt_w2p_msg_alloc", 0}}},
 				[]any{alSym("if"), []any{alSym("=="), alSym("msg"), 0}, []any{alSym("ret"), 0, 2}},
@@ -7377,7 +7395,7 @@ func xaAirRtW2pLockPart14() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("=="), alSym("ek"), 1},
-					[]any{alSym("call-void"), "rt_prim_oob"},
+					[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "rt_d_w2p_eb_escape"}},
 					[]any{
 						alSym("if"),
 						[]any{alSym("=="), alSym("ek"), 2},

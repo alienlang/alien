@@ -5215,6 +5215,10 @@ func xaBeA64PeepAligned8LblP(lbl any) any {
 						}
 					case 100:
 						return ((n == 16) && (alEqual(lbl, "rt_dead_thr_head") || alEqual(lbl, "rt_dead_thr_lock")))
+					case 101:
+						return (((n == 18) && alEqual(lbl, "rt_ext_bytes_state")) ||
+							((n == 20) && alEqual(lbl, "rt_ext_bytes_reg_ptr")) ||
+							((n == 24) && alEqual(lbl, "rt_ext_bytes_default_reg")))
 					case 102:
 						return (((n == 17) && alEqual(lbl, "rt_ffi_state_root")) ||
 							((n == 22) && alEqual(lbl, "rt_ffi_handle_next_gen")))

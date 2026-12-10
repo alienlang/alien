@@ -2813,7 +2813,22 @@ xa_gtyp_eff_opaque_atom_ok_p(S) ->
     case xa_sym_lit_p(S) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
-            case xa_str_in(S, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid") of
+            case xa_str_in(
+                S,
+                "i64",
+                "f64",
+                "f32",
+                "i32",
+                "u8",
+                "bool",
+                "str",
+                "sym",
+                "nil",
+                "slice",
+                "strbuf",
+                "ext-bytes",
+                "pid"
+            ) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
                     case xa_str_in(S, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec") of

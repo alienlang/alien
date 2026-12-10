@@ -1112,6 +1112,15 @@ function xaAirRtW1dHashDPiece2(): unknown {
             ]
           ]
         ],
+        [
+          sym("if"),
+          [sym("=="), sym("sub"), 64n],
+          [
+            sym("progn"),
+            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_msg_eb_nothash"]],
+            [sym("ret"), 0n]
+          ]
+        ],
         [sym("tailcall"), "rt_w1d_mix_i64", sym("sub")]
       ]
     ],

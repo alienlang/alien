@@ -721,6 +721,39 @@ private fun xaAirRtW2sIsoCodecPart02(): Any? {
                         ),
                         listOf(
                             "if",
+                            listOf("==", "sub", 64L),
+                            listOf(
+                                "let",
+                                listOf(listOf("bk", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L))),
+                                listOf("if", listOf("==", "bk", 7L), listOf("ret", -1L)),
+                                listOf(
+                                    "let",
+                                    listOf(
+                                        listOf("off", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 16L)),
+                                        listOf("slen", "i64", listOf("load", "i64", listOf("i64->ptr", "obj"), 24L)),
+                                        listOf("bko", "i64", listOf("-", "bk", 2L))
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf("or", listOf("<", "slen", 0L), listOf("u>", "slen", 4194304L)),
+                                        listOf("ret", -1L)
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf("<", listOf("call", "rt_w2s_iso_enc_u8", "cur_ptr", 22L), 0L),
+                                        listOf("ret", -1L)
+                                    ),
+                                    listOf(
+                                        "if",
+                                        listOf("<", listOf("call", "rt_w2s_iso_enc_u32", "cur_ptr", "slen"), 0L),
+                                        listOf("ret", -1L)
+                                    ),
+                                    listOf("tailcall", "rt_w2s_iso_enc_bytes", "cur_ptr", listOf("+", "bko", 16L, "off"), "slen")
+                                )
+                            )
+                        ),
+                        listOf(
+                            "if",
                             listOf("==", "sub", 200L),
                             listOf(
                                 "let*",
@@ -993,6 +1026,35 @@ private fun xaAirRtW2sIsoDecValTagsA(): Any? {
                             listOf("ret", listOf("i64->val", listOf("or", "vp", 5L)))
                         )
                     )
+                )
+            )
+        ),
+        listOf(
+            "if",
+            listOf("==", "tag", 22L),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("slen", "i64", listOf("call", "rt_w2s_iso_dec_u32", "cur_ptr")),
+                    listOf("cp", "ptr", listOf("i64->ptr", "cur_ptr")),
+                    listOf("p", "i64", listOf("load", "i64", "cp", 0L)),
+                    listOf("e", "i64", listOf("load", "i64", "cp", 8L))
+                ),
+                listOf(
+                    "if",
+                    listOf(
+                        "or",
+                        listOf("==", listOf("load", "i64", "cp", 16L), 0L),
+                        listOf("u>", "slen", listOf("-", "e", "p")),
+                        listOf("u>", "slen", 4194304L)
+                    ),
+                    listOf("progn", listOf("store", "i64", "cp", 16L, 0L), listOf("ret", listOf(null)))
+                ),
+                listOf("store", "i64", "cp", 0L, listOf("+", "p", "slen")),
+                listOf(
+                    "let",
+                    listOf(listOf("sv", "val", listOf("call", "rt_w2s_str_from_buf", "p", "slen"))),
+                    listOf("ret", listOf("call", "rt_ext_bytes_from_str", "sv"))
                 )
             )
         ),
@@ -2981,6 +3043,7 @@ private fun xaAirRtW2sIsoPart04(): Any? {
                             listOf("storex", "val", "req_pp", 2L, 8L, 16L, "fn_args"),
                             listOf("storex", "val", "req_pp", 3L, 8L, 16L, "mem_v"),
                             listOf("storex", "val", "req_pp", 4L, 8L, 16L, "steps_v"),
+                            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "fn_args")),
                             listOf(
                                 "let*",
                                 listOf(

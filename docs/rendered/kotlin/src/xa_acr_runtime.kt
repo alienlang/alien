@@ -4305,6 +4305,8 @@ private fun xaAcrRtAbiSpawn(): Any? {
                     )
                 )
             ),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "fn")),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "args")),
             listOf(
                 "if",
                 listOf(

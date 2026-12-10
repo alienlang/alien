@@ -96,6 +96,7 @@ function xaAirRtCoreData() {
     [sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
     [sym("data"), "rt_d_type_slice", "string", "slice"],
     [sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
+    [sym("data"), "rt_d_type_eb", "string", "ext-bytes"],
     [sym("data"), "rt_d_type_f64", "string", "f64"],
     [sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
     [sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -839,6 +840,7 @@ function xaAirRtCoreIoErrPart2() {
               [sym("if"), [sym("=="), sym("kind"), 184n], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]],
               [sym("if"), [sym("=="), sym("kind"), 200n], [sym("ret"), [sym("data"), "rt_d_type_slice"]]],
               [sym("if"), [sym("=="), sym("kind"), 208n], [sym("ret"), [sym("data"), "rt_d_type_strbuf"]]],
+              [sym("if"), [sym("=="), sym("kind"), 64n], [sym("ret"), [sym("data"), "rt_d_type_eb"]]],
               [sym("if"), [sym("=="), sym("kind"), 216n], [sym("ret"), [sym("data"), "rt_d_type_f64"]]],
               [sym("if"), [sym("=="), sym("kind"), 248n], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]],
               [sym("if"), [sym("=="), sym("kind"), 56n], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]],
@@ -1866,7 +1868,7 @@ function xaAirRtCoreGcPart1() {
           ],
           [
             sym("if"),
-            [sym("!="), [sym("and"), [sym("shr"), 38305832n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+            [sym("!="), [sym("and"), [sym("shr"), 38306088n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
             [
               sym("call-void"),
               "rt_gc_scan_range",

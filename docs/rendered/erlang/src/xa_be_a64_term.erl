@@ -520,7 +520,10 @@ xa_be_a64_retguard_code(Attrs) ->
                                                                                                 true -> 20;
                                                                                                 false -> case (K =:= "raw-i64-struct") of
                                                                                                     true -> 21;
-                                                                                                    false -> nil
+                                                                                                    false -> case (K =:= "ext-bytes") of
+                                                                                                        true -> 22;
+                                                                                                        false -> nil
+                                                                                                    end
                                                                                                 end
                                                                                             end
                                                                                         end

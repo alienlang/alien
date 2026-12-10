@@ -1096,6 +1096,11 @@ func xaAcrParFutureAbi() any {
 				},
 			},
 			[]any{
+				alSym("call-void"),
+				"rt_ext_bytes_prescan_no_host",
+				[]any{alSym("val->i64"), alSym("thunk")},
+			},
+			[]any{
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
 				[]any{
@@ -1606,6 +1611,8 @@ func xaAcrParMapAbi() any {
 					},
 					[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_type"}, []any{alSym("ret"), []any{nil}}},
 				},
+				[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("fn")}},
+				[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", alSym("wv")},
 				[]any{
 					alSym("let"),
 					[]any{
@@ -1966,6 +1973,8 @@ func xaAcrParMapAbi() any {
 					[]any{alSym("ret"), []any{nil}},
 				},
 			},
+			[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("fn")}},
+			[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("xs")}},
 			[]any{
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("val->i64"), alSym("xs")}, 7},
@@ -2176,6 +2185,22 @@ func xaAcrParFoldAbi() any {
 					[]any{alSym("ret"), []any{nil}},
 				},
 			},
+			[]any{
+				alSym("call-void"),
+				"rt_ext_bytes_prescan_no_host",
+				[]any{alSym("val->i64"), alSym("map_fn")},
+			},
+			[]any{
+				alSym("call-void"),
+				"rt_ext_bytes_prescan_no_host",
+				[]any{alSym("val->i64"), alSym("combine")},
+			},
+			[]any{
+				alSym("call-void"),
+				"rt_ext_bytes_prescan_no_host",
+				[]any{alSym("val->i64"), alSym("init")},
+			},
+			[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", []any{alSym("val->i64"), alSym("xs")}},
 			[]any{
 				alSym("if"),
 				[]any{alSym("=="), []any{alSym("val->i64"), alSym("xs")}, 7},
@@ -3245,6 +3270,7 @@ func xaAcrParRunAbi() any {
 					},
 					[]any{alSym("progn"), []any{alSym("call-void"), "rt_err_type"}, []any{alSym("ret"), []any{nil}}},
 				},
+				[]any{alSym("call-void"), "rt_ext_bytes_prescan_no_host", alSym("wt")},
 				[]any{
 					alSym("let"),
 					[]any{

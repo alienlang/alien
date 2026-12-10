@@ -5310,6 +5310,11 @@ fn xa_air_rt_w2p_enc_val_piece_4() -> Val {
         ],
         vec![
             sym("if"),
+            vec![sym("=="), sym("sub"), 64],
+            vec![sym("progn"), vec![sym("call-void"), "rt_w2p_enc_abort", sym("est"), 0], vec![sym("ret")]]
+        ],
+        vec![
+            sym("if"),
             vec![sym("=="), sym("sub"), 200],
             vec![
                 sym("let*"),
@@ -5634,6 +5639,15 @@ fn xa_air_rt_w2p_lock_part_14() -> Val {
             vec![sym("i64"), sym("i64")],
             vec![sym("attrs"), sym("noguard")],
             vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![sym("call"), "rt_ext_bytes_prescan_no_host_chk", vec![sym("val->i64"), sym("v")]],
+                    0
+                ],
+                vec![sym("ret"), 0, 1]
+            ],
+            vec![
                 sym("let"),
                 vec![vec![sym("msg"), sym("i64"), vec![sym("call"), "rt_w2p_msg_alloc", 0]]],
                 vec![sym("if"), vec![sym("=="), sym("msg"), 0], vec![sym("ret"), 0, 2]],
@@ -5717,7 +5731,7 @@ fn xa_air_rt_w2p_lock_part_14() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("=="), sym("ek"), 1],
-                    vec![sym("call-void"), "rt_prim_oob"],
+                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2p_eb_escape"]],
                     vec![
                         sym("if"),
                         vec![sym("=="), sym("ek"), 2],

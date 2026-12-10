@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2700,6 +2700,96 @@ def xa_o2_cse_rw_cont(val, kstk, rhs, repl, watched):
             else:
                 return xa_o2_cse_rw_list(body, nshad, cons([1, [sym("mv-let"), vars, val]], rem), rhs, repl, watched)
 
+# Collect RHS expressions of binding list `bnds` (each `(var rhs)` or `((var : T) rhs)`), prepending onto `acc`.
+# local
+def xa_o2_cse_bnd_rhses(bnds, acc):
+    if (bnds is None):
+        return acc
+    else:
+        b = head(bnds)
+        return xa_o2_cse_bnd_rhses(tail(bnds), (cons(nth(1, b), acc) if (pairp(b) and pairp(tail(b))) else acc))
+
+# Collect RHS expressions of parallel-`let` sibling bindings evaluated strictly after index `idx`.
+# local
+def xa_o2_cse_later_rhses(allb, idx, cur, acc):
+    if (allb is None):
+        return reverse(acc)
+    else:
+        b = head(allb)
+        return xa_o2_cse_later_rhses(tail(allb), idx, al_wrap((cur + 1)), (cons(nth(1, b), acc) if ((cur > idx) and pairp(b) and pairp(tail(b))) else acc))
+
+# Collect expression lists from `cond` clauses onto `acc` without treating clause heads as call symbols.
+# local
+def xa_o2_cse_cond_exprs(clauses, acc):
+    if (clauses is None):
+        return acc
+    else:
+        cl = head(clauses)
+        return xa_o2_cse_cond_exprs(tail(clauses), (xa_rev_prepend(cl, acc) if pairp(cl) else acc))
+
+# Collect body expressions from `case` clauses onto `acc` without treating datum lists as calls.
+# local
+def xa_o2_cse_case_exprs(clauses, acc):
+    if (clauses is None):
+        return acc
+    else:
+        cl = head(clauses)
+        return xa_o2_cse_case_exprs(tail(clauses), (xa_rev_prepend(tail(cl), acc) if (pairp(cl) and pairp(tail(cl))) else acc))
+
+# Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
+# could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
+# local
+def xa_o2_cse_scope_has_ffi_p(stk, funs, ctxinfo):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (pairp(x) is None):
+            return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+        elif (symbolp(head(x)) and
+            (al_equal(str(head(x)), "quote") or al_equal(str(head(x)), "__xa_vec_lit"))):
+            return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+        elif symbolp(head(x)):
+            hn = str(head(x))
+            cap = xa_op_required_cap(hn)
+            frec = xa_sb_get_val(hn, funs)
+            if (al_equal(hn, "let") or al_equal(hn, "let*")):
+                bnds = (nth(1, x) if pairp(tail(x)) else None)
+                body = (tail(tail(x)) if pairp(tail(x)) else None)
+                return xa_o2_cse_scope_has_ffi_p(xa_o2_cse_bnd_rhses(bnds, xa_rev_prepend(body, rem)), funs, ctxinfo)
+            elif al_equal(hn, "mv-let"):
+                rhs = (nth(2, x) if (pairp(tail(x)) and pairp(tail(tail(x)))) else None)
+                body = (tail(tail(tail(x))) if (pairp(tail(x)) and pairp(tail(tail(x)))) else None)
+                return xa_o2_cse_scope_has_ffi_p(cons(rhs, xa_rev_prepend(body, rem)), funs, ctxinfo)
+            elif al_equal(hn, "cond"):
+                return xa_o2_cse_scope_has_ffi_p(xa_o2_cse_cond_exprs(tail(x), rem), funs, ctxinfo)
+            elif al_equal(hn, "case"):
+                scr = (nth(1, x) if pairp(tail(x)) else None)
+                cls = (tail(tail(x)) if pairp(tail(x)) else None)
+                return xa_o2_cse_scope_has_ffi_p(cons(scr, xa_o2_cse_case_exprs(cls, rem)), funs, ctxinfo)
+            elif (al_equal(hn, "lambda") or al_equal(hn, "fn")):
+                return xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+            elif al_equal(hn, "set!"):
+                val = (nth(2, x) if (pairp(tail(x)) and pairp(tail(tail(x)))) else None)
+                return xa_o2_cse_scope_has_ffi_p(cons(val, rem), funs, ctxinfo)
+            elif (al_equal(hn, "funcall") or al_equal(hn, "apply")):
+                return True
+            elif (al_equal(cap, "ffi") or al_equal(cap, "io+ffi")):
+                return True
+            elif ((not (frec is None)) and
+                (xa_o2_funs_pure_raw_p(hn, funs, xa_nth_safe(6, ctxinfo), xa_nth_safe(7, ctxinfo), nth(2, ctxinfo)) is None)):
+                return True
+            elif ((frec is None) and
+                (xa_o2_special_head_p(hn) is None) and
+                (xa_o2_noncall_head_p(hn) is None) and
+                (xa_builtin_info(hn) is None)):
+                return True
+            else:
+                return xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(tail(x), rem), funs, ctxinfo)
+        else:
+            return xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(x, rem), funs, ctxinfo)
+
 # Attempts dominating CSE for one `let`/`let*` binding: checks eligibility, verifies recurrence, and
 # rewrites the scope.
 def xa_o2_try_cse_in(vname, rhs, scope, allb, idx, isstar, oshad, rtenv, mset, globs, ctxinfo):
@@ -2724,6 +2814,17 @@ def xa_o2_try_cse_in(vname, rhs, scope, allb, idx, isstar, oshad, rtenv, mset, g
             else:
                 watched = tail(ai)
                 if ((isstar is None) and al_truthy(xa_o2_cse_other_binds_p(watched, allb, idx, 0))):
+                    return None
+                elif ((not (ctxinfo is None)) and
+                    (not (xa_sb_get_val(opname, nth(1, ctxinfo)) is None)) and
+                    al_truthy((
+                        lambda chk:
+                            xa_o2_cse_scope_has_ffi_p(chk, nth(1, ctxinfo), ctxinfo)
+                    )((
+                            xa_append_fast(xa_o2_cse_later_rhses(allb, idx, 0, None), scope)
+                            if (isstar is None)
+                            else scope
+                        )))):
                     return None
                 elif al_truthy(xa_o2_cse_occurs_loop(xa_push_exprs_with(None, None, scope), rhs, watched)):
                     return xa_o2_cse_rw_list(scope, None, None, rhs, string_to_symbol(vname), watched)

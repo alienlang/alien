@@ -2360,10 +2360,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto exps = al_if(al_is_pair(ffi), [&]() { return al_tail(ffi); }, [&]() { return nullptr; });
       const auto cbs = xa_ffi_collect_callbacks(cmod0b);
       const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)) || (!al_is_null(cbs)));
+      const auto eb_roots = al_if(al_truthy(lib_p1), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; });
       const auto extra_roots = xa_obj_a64_darwin_main_roots(
         apple_p,
         lib_p1,
-        xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+        xa_append_fast(
+          eb_roots,
+          xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
+        )
       );
       const auto rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, nullptr, extra_roots, nullptr);
       const auto rt_mod = al_head(rt_pr);
@@ -2469,7 +2473,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       );
       const auto data_all = xa_append_fast(al_head(rt_split), xa_append_fast(acr_data, udata));
       const auto exp_csyms = xa_obj_export_c_syms(exps, nullptr);
-      const auto gdefs = al_if(al_truthy(lib_p1), [&]() { return xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms); }, [&]() { return al_cons("main", exp_csyms); });
+      const auto gdefs = al_if(al_truthy(lib_p1), [&]() { return xa_append_fast(xa_ffi_lifecycle_names_for_tgt(pfx, td1), exp_csyms); }, [&]() { return al_cons("main", exp_csyms); });
       const auto opts = al_list(
         al_cons(al_sym("lib-p"), lib_p1),
         al_cons(al_sym("lib-pfx"), pfx),

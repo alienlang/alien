@@ -640,6 +640,7 @@ xa_be_x64_retguard_code(Attrs) ->
                 "future" -> 19;
                 "raw-f64-struct" -> 20;
                 "raw-i64-struct" -> 21;
+                "ext-bytes" -> 22;
                 _ -> nil
             end
     end.

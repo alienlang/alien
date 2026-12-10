@@ -105,6 +105,7 @@ private fun xaAirRtW2pXferPart01(): Any? {
                             "or",
                             listOf("==", "sub", 24L),
                             listOf("==", "sub", 40L),
+                            listOf("==", "sub", 64L),
                             listOf("==", "sub", 120L),
                             listOf("==", "sub", 152L),
                             listOf("==", "sub", 176L),
@@ -849,6 +850,15 @@ private fun xaAirRtW2pXferPart03(): Any? {
                     ),
                     listOf(
                         "if",
+                        listOf(
+                            "and",
+                            listOf("==", "sub", 64L),
+                            listOf("==", listOf("load", "i64", listOf("i64->ptr", "obj"), 8L), 7L)
+                        ),
+                        listOf("progn", listOf("store", "i64", listOf("i64->ptr", "st"), 48L, 1L), listOf("ret", 0L))
+                    ),
+                    listOf(
+                        "if",
                         listOf("and", listOf("not", "is_sbin"), listOf("!=", listOf("and", "hdr", 1799L), 0L)),
                         listOf("progn", listOf("store", "i64", listOf("i64->ptr", "st"), 48L, 4L), listOf("ret", 0L))
                     ),
@@ -1037,6 +1047,7 @@ private fun xaAirRtW2pXferFastValue(): Any? {
                     listOf(
                         "or",
                         listOf("==", "sub", 40L),
+                        listOf("==", "sub", 64L),
                         listOf("==", "sub", 144L),
                         listOf("==", "sub", 176L),
                         listOf("!=", listOf("and", "hdr", 1799L), 0L)
@@ -1208,6 +1219,7 @@ private fun xaAirRtW2pXferPart04(): Any? {
                                                         "or",
                                                         listOf("==", "sub", 24L),
                                                         listOf("==", "sub", 40L),
+                                                        listOf("==", "sub", 64L),
                                                         listOf("==", "sub", 120L),
                                                         listOf("==", "sub", 152L),
                                                         listOf("==", "sub", 176L),
@@ -1252,6 +1264,7 @@ private fun xaAirRtW2pXferPart04(): Any? {
                                                 listOf(
                                                     "or",
                                                     listOf("==", "csub", 40L),
+                                                    listOf("==", "csub", 64L),
                                                     listOf("==", "csub", 144L),
                                                     listOf("==", "csub", 176L),
                                                     listOf("!=", listOf("and", "chdr", 1799L), 0L)
@@ -1724,6 +1737,11 @@ private fun xaAirRtW2pXferPackOptPiece1(): Any? {
         "->",
         listOf("i64", "i64"),
         listOf("attrs", "noguard"),
+        listOf(
+            "if",
+            listOf("!=", listOf("call", "rt_ext_bytes_prescan_no_host_chk", listOf("val->i64", "v")), 0L),
+            listOf("ret", 0L, 4L)
+        ),
         listOf(
             "let*",
             listOf(
@@ -2265,6 +2283,7 @@ private fun xaAirRtW2pXferPart06(): Any? {
             "->",
             listOf("val"),
             listOf("attrs", "noguard"),
+            listOf("if", listOf("==", "status", 4L), listOf("ret", listOf("data", "rt_d_w2p_eb_escape"))),
             listOf("if", listOf("==", "status", 3L), listOf("ret", listOf("data", "rt_d_w2p_msg_xfer_big"))),
             listOf(
                 "if",
@@ -2421,6 +2440,7 @@ private fun xaAirRtW2pXferPart06(): Any? {
                                                         "or",
                                                         listOf("==", "sub", 24L),
                                                         listOf("==", "sub", 40L),
+                                                        listOf("==", "sub", 64L),
                                                         listOf("==", "sub", 120L),
                                                         listOf("==", "sub", 152L),
                                                         listOf("==", "sub", 176L),
@@ -4174,7 +4194,7 @@ private fun xaAirRtW2pTcpPart05(): Any? {
                 ),
                 listOf(
                     "if",
-                    listOf("==", "op", 3L),
+                    listOf("or", listOf("==", "op", 3L), listOf("==", "op", 22L)),
                     listOf(
                         "progn",
                         listOf("if", listOf("u>", listOf("+", "cur", 4L), "end"), listOf("ret", 0L)),

@@ -727,6 +727,7 @@ private fun xaAcrParFutureAbi(): Any? {
                 listOf("!=", listOf("and", listOf("val->i64", "thunk"), 7L), 4L),
                 listOf("progn", listOf("call-void", "rt_err_notfn"), listOf("ret", listOf(null)))
             ),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "thunk")),
             listOf(
                 "if",
                 listOf("==", listOf("tc-load", "sandbox"), 2L),
@@ -1104,6 +1105,8 @@ private fun xaAcrParMapAbi(): Any? {
                     ),
                     listOf("progn", listOf("call-void", "rt_err_type"), listOf("ret", listOf(null)))
                 ),
+                listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "fn")),
+                listOf("call-void", "rt_ext_bytes_prescan_no_host", "wv"),
                 listOf(
                     "let",
                     listOf(listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("-", "wv", 5L)), 8L))),
@@ -1374,6 +1377,8 @@ private fun xaAcrParMapAbi(): Any? {
                 listOf("!=", listOf("and", listOf("val->i64", "fn"), 7L), 4L),
                 listOf("progn", listOf("call-void", "rt_err_notfn"), listOf("ret", listOf(null)))
             ),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "fn")),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "xs")),
             listOf("if", listOf("==", listOf("val->i64", "xs"), 7L), listOf("ret", listOf(null))),
             listOf(
                 "let",
@@ -1532,6 +1537,10 @@ private fun xaAcrParFoldAbi(): Any? {
                 ),
                 listOf("progn", listOf("call-void", "rt_err_notfn"), listOf("ret", listOf(null)))
             ),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "map_fn")),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "combine")),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "init")),
+            listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "xs")),
             listOf("if", listOf("==", listOf("val->i64", "xs"), 7L), listOf("ret", "init")),
             listOf(
                 "let",
@@ -2345,6 +2354,7 @@ private fun xaAcrParRunAbi(): Any? {
                     ),
                     listOf("progn", listOf("call-void", "rt_err_type"), listOf("ret", listOf(null)))
                 ),
+                listOf("call-void", "rt_ext_bytes_prescan_no_host", "wt"),
                 listOf(
                     "let",
                     listOf(

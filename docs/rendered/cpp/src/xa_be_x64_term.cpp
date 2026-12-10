@@ -1206,6 +1206,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return int64_t{20};
     } else if (al_equal(xar_case_k, "raw-i64-struct")) {
       return int64_t{21};
+    } else if (al_equal(xar_case_k, "ext-bytes")) {
+      return int64_t{22};
     } else {
       return nullptr;
     }

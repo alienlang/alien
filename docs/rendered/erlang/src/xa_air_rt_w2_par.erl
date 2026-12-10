@@ -136,6 +136,7 @@ xa_air_rt_w2p_data() ->
         "Task value holds a mutable cell and cannot be transferred between threads\n"
     ],
     [data, "rt_d_w2p_msg_xfer_bad", "string", "Task value has a corrupt object header\n"],
+    [data, "rt_d_w2p_eb_escape", "string", "ext-bytes: cannot escape thread-local host-mapped view\n"],
     [data, "rt_d_w2p_msg_intern_heap", "string", "rt_intern_buf: on-heap buffer > 512 bytes"],
     [data, "rt_d_w2p_sym_ok", "string", "ok"],
     [data, "rt_d_w2p_sym_err", "string", "err"],
@@ -1864,7 +1865,15 @@ xa_air_rt_w2p_actor_part_03() ->
                                             [progn, ['set!', sbeg, ['+', scan, 8]], ['set!', send, ['+', scan, 24]]],
                                             [
                                                 'if',
-                                                ['or', ['==', sub, 24], ['==', sub, 120], ['==', sub, 152], ['==', sub, 176], ['==', sub, 200]],
+                                                [
+                                                    'or',
+                                                    ['==', sub, 24],
+                                                    ['==', sub, 64],
+                                                    ['==', sub, 120],
+                                                    ['==', sub, 152],
+                                                    ['==', sub, 176],
+                                                    ['==', sub, 200]
+                                                ],
                                                 [progn, ['set!', sbeg, ['+', scan, 8]], ['set!', send, ['+', scan, 16]]],
                                                 [
                                                     'if',
@@ -2671,6 +2680,8 @@ xa_air_rt_w2p_spawn_form() ->
                         [progn, ['call-void', "rt_err_expects", [data, "rt_d_w2p_spawn_list"], cur], [ret, [nil]]]
                     ]
                 ],
+                ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', fn]],
+                ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', args]],
                 [
                     impl,
                     [static, [progn]],
