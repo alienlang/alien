@@ -1,0 +1,675 @@
+;;; tests/ml/m7_audit_r15_test.aln -- Sol-1 R15 regression suite for the M7 PTX / GPU-IR stack audit:
+;;;   air_ptx par-for composition, GradScaler f32 unscale (f64 kept f64), typed-let donation analysis,
+;;;   FlashAttention-2 rows below -1e30, cp.async source WAR, R10 verifier/interp/sim ports, exact f64 FMA,
+;;;   quotient-cycle-free linear-scan fusion, and bit-exact compiled concat (real ptxas when present).
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m7_audit_r15_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.air_ptx :as ap)
+(import ml.flash_attn :as fa)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.mixed_precision :as mpx)
+(import ml.pytree_uniq :as pu)
+(import ml.graph :as gr)
+(import ml.fuse :as fu)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts that expected equals actual structurally, raising a formatted error otherwise.
+(def assert-eq (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts that result pair res is (ok . val) and returns val.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts that res is (err . msg) whose message contains needle.
+(def assert-err-substr (name res needle)
+  (cond
+    ((not (and (pairp res) (eq (car res) 'err)))
+     (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res))))
+    ((not (strx/contains (str (cdr res)) needle))
+     (error (cat "ASSERTION FAILED in " name ": error lacks '" needle "': " (str (cdr res)))))
+    (t t)))
+
+;; Asserts that res is (err (code . msg)) with the expected code symbol.
+(def assert-err-code (name code res)
+  (if (and (pairp res) (eq (car res) 'err) (pairp (cdr res)) (eq (car (cdr res)) code))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected (err (" (str code) " . msg)), got " (format-sexp res)))))
+
+;; Returns the IEEE-754 bit patterns of a list of f64 values.
+(def f64-bits-list (xs)
+  (if (null xs) nil (cons (bc/f64-to-bits (car xs)) (f64-bits-list (cdr xs)))))
+
+;; Maps f over list xs.
+(def map-list (f xs)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Parses and statically verifies a quoted kernel AST, returning the verified GirKernel.
+(def parse-and-verify (name ast)
+  (let ((pk (assert-ok (cat name " parse") (fe/parse-kernel ast))))
+    (assert-ok (cat name " verify") (gv/verify-kernel pk))))
+
+;; Parses a kernel and returns the verifier result (err expected by callers).
+(def parse-then-verify (name ast)
+  (gv/verify-kernel (assert-ok (cat name " parse") (fe/parse-kernel ast))))
+
+;; Fetches a named output SimBuf from a launch out-map, failing if missing.
+(def get-out (name out-map pname)
+  (let ((b (map-get-or out-map pname nil)))
+    (assert-true (cat name " has output " pname) (not (null b)))
+    b))
+
+;; Builds a 4-element f64 SimBuf with explicit id from a list.
+(def f64-buf (id xs)
+  (sim/make-simbuf id 'f64 (f64-pvec xs (pvec-empty))))
+
+;; Pushes list xs onto pvec pv.
+(def f64-pvec (xs pv)
+  (if (null xs) pv (f64-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Collects (ident ptx-80 ptx-90) specs for kernel k after asserting both emit cleanly.
+(def ptx-spec (name k)
+  (list (pe/ptx-ident name)
+        (assert-ok (cat name " emit sm_80") (pe/emit-ptx k 'sm_80))
+        (assert-ok (cat name " emit sm_90") (pe/emit-ptx k 'sm_90))))
+
+;; ---------------------------------------------------------------------------
+;; 1. air_ptx: one par-for per routine, every global write inside it
+;; ---------------------------------------------------------------------------
+
+;; Lowers an air_ptx routine with block size 32.
+(def air (form)
+  (ap/air-routine->gir form 32))
+
+;; Checks that unsound par-for compositions are rejected and sound ones still run once per element.
+(def test-air-ptx-composition () !io
+  (assert-err-substr "air_ptx rejects a sequential atomic-add beside a par-for"
+    (air '(routine mixed ((n i64) (x (slice f32 mut)) (cnt (slice f32 mut)))
+            (atomic-add cnt 0 1.0)
+            (par-for (i 0 n) (put! x i 2.0))))
+    "outside the par-for body")
+  (assert-err-substr "air_ptx rejects a put! after a par-for"
+    (air '(routine after ((n i64) (x (slice f32 mut)))
+            (par-for (i 0 n) (put! x i 2.0))
+            (put! x 0 5.0)))
+    "outside the par-for body")
+  (assert-err-substr "air_ptx rejects two sequential par-fors"
+    (air '(routine twopf ((n i64) (x (slice f32 mut)) (y (slice f32 mut)))
+            (par-for (i 0 n) (put! x i 1.0))
+            (par-for (j 0 n) (put! y j (at x (- (- n j) 1))))))
+    "at most one par-for")
+  (assert-err-substr "air_ptx rejects a par-for inside while"
+    (air '(routine pfloop ((n i64) (x (slice f32 mut)))
+            (let ((k i64 0))
+              (while (< k 2)
+                (par-for (i 0 n) (put! x i (+ (at x i) 1.0)))
+                (set! k (+ k 1))))))
+    "inside while")
+  (assert-err-substr "air_ptx rejects return inside a par-for body"
+    (air '(routine pfret ((n i64) (x (slice f32 mut)))
+            (par-for (i 0 n)
+              (if (< (at x i) 0.0) (return))
+              (put! x i 1.0))))
+    "return inside a par-for")
+  (assert-err-substr "air_ptx rejects reading a par-for-written slice outside the loop"
+    (air '(routine pfread ((n i64) (x (slice f32 mut)))
+            (let ((v f32 (at x 0)))
+              (par-for (i 0 n) (put! x i (+ v 1.0))))))
+    "races with the par-for writes")
+  ;; Scalar setup and read-only reads around a single par-for stay legal and run once per element.
+  (let* ((k (assert-ok "air_ptx accepts scalar setup around one par-for"
+              (air '(routine scaled ((n i64) (s (slice f32)) (x (slice f32 mut)))
+                      (let ((g f32 (at s 0))
+                            (half i64 (/ n 2)))
+                        (if (> half 0)
+                          (par-for (i 0 n) (put! x i (* g (at x i))))))))))
+         (args (list (sim/sim-arg-scalar 'i64 64)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(3.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 64 2.0))))
+         (rs (assert-ok "scaled simt_sim over 2 blocks" (sim/sim-launch k (list 2 1 1) args 400000)))
+         (xs (sim/buf-f32-to-list (get-out "scaled" (cadr rs) "x"))))
+    (assert-eq "scaled err-flag" 0 (car rs))
+    (assert-eq "scaled x[0]" 6.0 (car xs))
+    (assert-eq "scaled x[63]" 6.0 (sim/buf-f32-ref (get-out "scaled" (cadr rs) "x") 63)))
+  ;; Sequential routines still lower to a single lane, so the atomic runs exactly once.
+  (let* ((k (assert-ok "air_ptx lowers a sequential routine"
+              (air '(routine seqcnt ((cnt (slice f32 mut)))
+                      (atomic-add cnt 0 1.0)))))
+         (rs (assert-ok "seqcnt simt_sim"
+               (sim/sim-launch k (list 2 1 1) (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0))) 100000))))
+    (assert-eq "sequential atomic-add runs once" 1.0 (sim/buf-f32-ref (get-out "seqcnt" (cadr rs) "cnt") 0)))
+  (print "  [OK] air_ptx par-for composition rules"))
+
+;; ---------------------------------------------------------------------------
+;; 2. mixed_precision: GradScaler unscales low-precision grads in f32 and never downcasts f64
+;; ---------------------------------------------------------------------------
+
+;; Checks f16/bf16 grads are unscaled in f32 so tiny true gradients survive exactly.
+(def test-grad-scaler-f32-unscale () !io
+  (let* ((sc (mpx/grad-scaler-init 65536.0))
+         (g16 (ops/t-cast (ten/tensor-from-f32-list '(3) '(0.001 0.0005 3.0)) 'f16))
+         (exact (map-list (lambda (x) (f64/ x 65536.0)) (ten/tensor-to-list (ops/t-cast g16 'f32))))
+         (u (car (mpx/grad-scaler-unscale-grads sc (list g16))))
+         (vals (ten/tensor-to-list u)))
+    (assert-eq "f16 grads unscale to f32" 'f32 (ten/tensor-dtype u))
+    (assert-true "1.5e-8 unscaled grad does not flush to zero" (f64> (car vals) 0.0))
+    (assert-eq "f16 unscale is exact in f32" (f64-bits-list exact) (f64-bits-list vals)))
+  (let* ((sc (mpx/grad-scaler-init 1024.0))
+         (gb (ops/t-cast (ten/tensor-from-f32-list '(2) '(1.0e-30 3.0)) 'bf16))
+         (exact (map-list (lambda (x) (f64/ x 1024.0)) (ten/tensor-to-list (ops/t-cast gb 'f32))))
+         (u (car (mpx/grad-scaler-unscale-grads sc (list gb)))))
+    (assert-eq "bf16 grads unscale to f32" 'f32 (ten/tensor-dtype u))
+    (assert-eq "bf16 unscale is exact in f32" (f64-bits-list exact) (f64-bits-list (ten/tensor-to-list u))))
+  (print "  [OK] GradScaler f16/bf16 unscale in f32"))
+
+;; Returns the dtypes of a list of tensors.
+(def dtype-list (ts)
+  (map-list (lambda (x) (ten/tensor-dtype x)) ts))
+
+;; Checks f64 losses and grads keep f64 (rev-1 R24 MED-1): no f32 overflow to inf, underflow to 0,
+;; or rounding, and so no false non-finite backoff; f32 leaves stay f32 beside widened f16 leaves.
+(def test-grad-scaler-f64-preserve () !io
+  (let* ((sc (mpx/grad-scaler-init 65536.0))
+         (xs (list 1.0e100 1.0e-50 65536.000000001))
+         (exact (map-list (lambda (x) (f64/ x 65536.0)) xs))
+         (us (mpx/grad-scaler-unscale-grads sc (map-list (lambda (x) (ten/tensor-from-f64-list '(1) (list x))) xs)))
+         (vals (map-list (lambda (u) (car (ten/tensor-to-list u))) us)))
+    (assert-eq "f64 grads unscale in f64" '(f64 f64 f64) (dtype-list us))
+    (assert-eq "f64 unscale is exact (1e100, 1e-50, 65536.000000001)" (f64-bits-list exact) (f64-bits-list vals))
+    (assert-true "65536.000000001 / 65536 keeps f64 precision" (f64> (nth 2 vals) 1.0))
+    (assert-true "finite f64 grads never trigger a non-finite backoff" (not (mpx/grad-scaler-has-nonfinite-p us))))
+  (let* ((sc (mpx/grad-scaler-init 1024.0))
+         (tree (put (put (put (map)
+                              "h" (ops/t-cast (ten/tensor-from-f32-list '(1) '(3.0)) 'f16))
+                         "s" (ten/tensor-from-f32-list '(1) '(3.0)))
+                    "d" (ten/tensor-from-f64-list '(2) '(1.0e300 -1.0e-300))))
+         (u (mpx/grad-scaler-unscale-grads sc tree)))
+    (assert-eq "mixed tree dtypes (f16 -> f32, f32, f64)" '(f32 f32 f64)
+               (dtype-list (list (get u "h") (get u "s") (get u "d"))))
+    (assert-eq "mixed tree f64 leaf is exact" (f64-bits-list (list (f64/ 1.0e300 1024.0) (f64/ -1.0e-300 1024.0)))
+               (f64-bits-list (ten/tensor-to-list (get u "d")))))
+  (let* ((sc (mpx/grad-scaler-init 65536.0))
+         (l64 (mpx/grad-scaler-scale-loss sc (ten/tensor-full '() 'f64 1.0e300)))
+         (l16 (mpx/grad-scaler-scale-loss sc (ops/t-cast (ten/tensor-full '() 'f32 2.0) 'f16))))
+    (assert-eq "f64 loss scales in f64" 'f64 (ten/tensor-dtype l64))
+    (assert-eq "f64 scaled loss is exact" (f64-bits-list (list (f64* 1.0e300 65536.0))) (f64-bits-list (ten/tensor-to-list l64)))
+    (assert-eq "f16 loss scales in f32" 'f32 (ten/tensor-dtype l16)))
+  (print "  [OK] GradScaler keeps f64 losses and grads in f64"))
+
+;; ---------------------------------------------------------------------------
+;; 3. pytree_uniq: typed let/let* bindings in static donation analysis
+;; ---------------------------------------------------------------------------
+
+;; Checks typed ((x T) init) bindings are analyzed for uses and shadowing.
+(def test-pytree-typed-let () (!io !fs !fs-ro !exec !try)
+  (assert-err-code "typed let init uses donated symbol" 'ERR_USE_AFTER_DONATE
+    (pu/analyze-donation-ast '(params) '() '() '((let (((y any) params)) y))))
+  (assert-err-code "typed let* init uses donated symbol" 'ERR_USE_AFTER_DONATE
+    (pu/analyze-donation-ast '(params) '() '() '((let* (((a i64) 1) ((y any) (car params))) y))))
+  (assert-ok "typed let shadowing is not a use"
+    (pu/analyze-donation-ast '(params) '() '() '((let (((params i64) 7)) (+ params 1)))))
+  (assert-ok "typed let* shadowing is not a use"
+    (pu/analyze-donation-ast '(params) '() '() '((let* (((params i64) 7) ((z i64) params)) z))))
+  ;; End to end: with-donated-pytree must refuse to compile a typed-let use in :after.
+  (let ((alien-bin (if (and (sh/file-p "build/alien") (sh/exec-p "build/alien")) "build/alien" nil))
+        (tmpdir (sh/mktemp-dir "m7-audit-pu")))
+    (if (null alien-bin)
+      (print "  [SKIP] with-donated-pytree typed-let :after compile check: build/alien not found")
+      (let* ((src (cat "(import ml.tensor :as ten)\n"
+                       "(import ml.pytree_uniq :as pu)\n"
+                       "(def main ()\n"
+                       "  (let ((p (ten/tensor-from-f32-list '(2) '(1.0 2.0))))\n"
+                       "    (pu/with-donated-pytree (plan d-leaves d-tdef :donate (p)\n"
+                       "                             :after ((let (((y any) p)) y)))\n"
+                       "      0)))\n"))
+             (path (sh/path-join tmpdir "typed_after.aln"))
+             (bin (sh/path-join tmpdir "typed_after.bin"))
+             (_w (sh/write-atomic path src 384))
+             (res (sh/exec-cmd (list alien-bin "-O1" "--lib-dir" "lib" "--file" path "--out-elf" bin) ""))
+             (out (cat (at res 1) "\n" (at res 2))))
+        (assert-true "typed-let :after use fails to compile" (not (fx= (at res 0) 0)))
+        (assert-true "rejection names ERR_USE_AFTER_DONATE" (strx/contains out "ERR_USE_AFTER_DONATE"))))
+    (sh/rm-rf tmpdir))
+  (print "  [OK] pytree_uniq typed let/let* donation analysis"))
+
+;; ---------------------------------------------------------------------------
+;; 4. flash_attn: rows whose scores all lie below -1e30 still normalize
+;; ---------------------------------------------------------------------------
+
+;; Checks equal scores of -1e30 average V (exact 6.0) in simt_sim and ptx_interp; returns a PTX spec.
+;; The running max is seeded by each row's first score (empty-row guard), never a finite sentinel.
+(def test-flash-extreme-logits () !io
+  (let* ((k (parse-and-verify "flash-fwd extreme" (fa/flash-attn-fwd-kernel 2 2 1 nil)))
+         (spec (ptx-spec "flash_fwd_extreme" k))
+         (grid (fa/flash-attn-fwd-grid 1 2 2))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0e15 1.0e15)))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(-1.0e15 -1.0e15)))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(5.0 7.0)))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0))
+                          (sim/sim-arg-scalar 'i32 2)
+                          (sim/sim-arg-scalar 'f32 1.0))))
+         (rs (assert-ok "extreme simt_sim" (sim/sim-launch k grid (funcall mk-args) 400000)))
+         (rp (assert-ok "extreme ptx_interp" (pi/ptx-launch-for-kernel (nth 1 spec) k grid (funcall mk-args) 400000)))
+         (lse (sim/buf-f32-ref (get-out "extreme" (cadr rs) "lse") 0)))
+    (assert-eq "extreme sim out" '(6.0 6.0) (sim/buf-f32-to-list (get-out "extreme" (cadr rs) "out")))
+    (assert-eq "extreme ptx out" '(6.0 6.0) (sim/buf-f32-to-list (get-out "extreme" (cadr rp) "out")))
+    (assert-true "extreme lse ~ -1e30" (and (f64< lse -0.99e30) (f64> lse -1.01e30)))
+    (print "  [OK] FlashAttention-2 rows below -1e30 normalize (first-score running max)")
+    spec))
+
+;; ---------------------------------------------------------------------------
+;; 5. gpu_verify: no global write to a cp.async source before cp-async-wait 0
+;; ---------------------------------------------------------------------------
+
+;; Checks cp.async source WAR hazards are rejected and post-wait writes stay legal; returns a PTX spec.
+(def test-cp-async-war () !io
+  (assert-err-substr "cp-async source overwritten before wait"
+    (parse-then-verify "cp-war-put"
+      '(def-kernel cp-war-put ((a (slice f32 global mut)) (out (slice f32 global mut)))
+         (:block (32 1 1) :smem ((s f32 32)))
+         (let ((i i32 (tid-x)))
+           (cp-async s i a (cast i64 i))
+           (put! a (cast i64 i) 42.0)
+           (cp-async-commit)
+           (cp-async-wait 0)
+           (sync-threads)
+           (put! out (cast i64 i) (shared-at s i)))))
+    "races with a pending cp-async")
+  (assert-err-substr "cp-async source atomically updated before wait"
+    (parse-then-verify "cp-war-atomic"
+      '(def-kernel cp-war-atomic ((a (slice f32 global mut)) (out (slice f32 global mut)))
+         (:block (32 1 1) :smem ((s f32 32)))
+         (let ((i i32 (tid-x)))
+           (cp-async s i a (cast i64 i))
+           (cp-async-commit)
+           (atomic-add a (cast i64 i) 1.0)
+           (cp-async-wait 0)
+           (sync-threads)
+           (put! out (cast i64 i) (shared-at s i)))))
+    "races with a pending cp-async")
+  (assert-err-substr "cp-async RO source written through its :alias partner before wait"
+    (parse-then-verify "cp-war-alias"
+      '(def-kernel cp-war-alias ((a (slice f32 global)) (b (slice f32 global mut)) (out (slice f32 global mut)))
+         (:block (32 1 1) :smem ((s f32 32)) :alias ((a b)))
+         (let ((i i32 (tid-x)))
+           (cp-async s i a (cast i64 i))
+           (put! b (cast i64 i) 42.0)
+           (cp-async-commit)
+           (cp-async-wait 0)
+           (sync-threads)
+           (put! out (cast i64 i) (shared-at s i)))))
+    "races with a pending cp-async")
+  (let* ((k (parse-and-verify "cp-async ordered writes"
+              '(def-kernel cp-ordered ((a (slice f32 global mut)) (out (slice f32 global mut)))
+                 (:block (32 1 1) :smem ((s f32 32)))
+                 (let* ((i i32 (tid-x))
+                        (idx i64 (cast i64 i)))
+                   (cp-async s i a idx)
+                   (put! out idx 1.0)
+                   (cp-async-commit)
+                   (cp-async-wait 0)
+                   (put! a idx 42.0)
+                   (sync-threads)
+                   (put! out idx (shared-at s i))))))
+         (spec (ptx-spec "cp_ordered" k))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 32 3.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 32 0.0)))))
+         (rs (assert-ok "cp-ordered simt_sim" (sim/sim-launch k (list 1 1 1) (funcall mk-args) 100000)))
+         (rp (assert-ok "cp-ordered ptx_interp" (pi/ptx-launch-for-kernel (nth 1 spec) k (list 1 1 1) (funcall mk-args) 100000))))
+    (assert-eq "cp-ordered sim out[5]" 3.0 (sim/buf-f32-ref (get-out "cp-ordered" (cadr rs) "out") 5))
+    (assert-eq "cp-ordered sim a[5]" 42.0 (sim/buf-f32-ref (get-out "cp-ordered" (cadr rs) "a") 5))
+    (assert-eq "cp-ordered ptx out[5]" 3.0 (sim/buf-f32-ref (get-out "cp-ordered" (cadr rp) "out") 5))
+    (print "  [OK] cp.async source WAR rejection")
+    spec))
+
+;; ---------------------------------------------------------------------------
+;; 6. R10 ports: loop-varying alias index, f32-only approx unops
+;; ---------------------------------------------------------------------------
+
+;; Checks the R10 verifier soundness fixes still hold on the M7 verifier.
+(def test-r10-verifier () !io
+  (assert-err-substr "alias index loaded from shared memory inside a loop"
+    (parse-then-verify "bad-alias-loop-smem"
+      '(def-kernel bad-alias-loop-smem
+         ((a (slice f32 global)) (b (slice f32 global mut)))
+         (:block (32 1 1) :smem ((sm i32 32)) :alias ((a b)))
+         (let ((i i32 0))
+           (while (< i 2)
+             (shared-put! sm (tid-x) (+ (tid-x) i))
+             (sync-threads)
+             (let* ((idx i64 (cast i64 (shared-at sm (tid-x))))
+                    (v f32 (at a idx)))
+               (put! b idx (+ v 1.0)))
+             (sync-threads)
+             (set! i (+ i 1))))))
+    "loop-modified")
+  (assert-err-substr "gpu_fe rejects f64 exp2-approx"
+    (fe/parse-kernel
+      '(def-kernel bad-f64-exp2
+         ((x (slice f64 global)) (y (slice f64 global mut)))
+         (:block (4 1 1))
+         (let ((i i64 (cast i64 (tid-x))))
+           (put! y i (exp2-approx (at x i))))))
+    "invalid operand type")
+  (let ((k (ir/make-girkernel "bad_f64_approx"
+             (list (ir/make-girparam "x" 'slice-ro 'f64) (ir/make-girparam "y" 'slice-mut 'f64))
+             4 1 1 nil nil t
+             (list (ir/s-store-global "y" 'f64 (ir/e-cast 'i64 'i32 (ir/e-coord 'tid-x))
+                                      (ir/e-unop 'f64 'rsqrt-approx
+                                                 (ir/e-load-global 'f64 "x" (ir/e-cast 'i64 'i32 (ir/e-coord 'tid-x)))))))))
+    (assert-err-substr "gpu_verify rejects f64 rsqrt-approx" (gv/verify-kernel k) "requires f32 -> f32"))
+  (print "  [OK] R10 verifier ports (loop-varying alias index, f32-only approx)"))
+
+;; ---------------------------------------------------------------------------
+;; 7. ptx_interp / simt_sim parity: bool scalars, sanitized names, f64 FMA, signed-zero min/max
+;; ---------------------------------------------------------------------------
+
+;; Checks bool-0 scalars and non-alnum param names bind identically in simt_sim and ptx_interp.
+(def test-bool0-bang-param ()
+  (let* ((k (parse-and-verify "bool0-bang"
+              '(def-kernel test-bool0-bang
+                 ((flag bool) (out! (slice i32 global mut)))
+                 (:block (4 1 1))
+                 (put! out! (cast i64 (tid-x)) (if flag 1 0)))))
+         (spec (ptx-spec "bool0_bang" k))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-scalar 'bool 0) (sim/sim-arg-slice 'i32 (sim/buf-i32-make 4 99)))))
+         (rs (assert-ok "bool0 simt_sim" (sim/sim-launch k (list 1 1 1) (funcall mk-args) 10000)))
+         (rp (assert-ok "bool0 ptx_interp" (pi/ptx-launch-for-kernel (nth 1 spec) k (list 1 1 1) (funcall mk-args) 10000))))
+    (assert-eq "bool0 sim out!" '(0 0 0 0) (sim/buf-i32-to-list (get-out "bool0 sim" (cadr rs) "out!")))
+    (assert-eq "bool0 ptx out!" '(0 0 0 0) (sim/buf-i32-to-list (get-out "bool0 ptx" (cadr rp) "out!")))
+    spec))
+
+;; Checks f64 fma is single-rounded (fma.rn.f64) in simt_sim and ptx_interp.
+(def test-f64-fma-exact ()
+  (let* ((k (parse-and-verify "f64-fma"
+              '(def-kernel test-f64-fma
+                 ((a (slice f64 global)) (b (slice f64 global)) (c (slice f64 global)) (out (slice f64 global mut)))
+                 (:block (4 1 1))
+                 (let ((i i64 (cast i64 (tid-x))))
+                   (put! out i (fma (at a i) (at b i) (at c i)))))))
+         (spec (ptx-spec "f64_fma" k))
+         (e30 (f64/ 1.0 1073741824.0))
+         (av (list (f64+ 1.0 e30) 3.0 1.0e308 0.1))
+         (bv (list (f64- 1.0 e30) 0.1 10.0 3.0))
+         (cv (list -1.0 -0.30000000000000004 -1.0e308 -0.30000000000000004))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f64 (f64-buf 1 av)) (sim/sim-arg-slice 'f64 (f64-buf 2 bv))
+                          (sim/sim-arg-slice 'f64 (f64-buf 3 cv)) (sim/sim-arg-slice 'f64 (f64-buf 4 '(0.0 0.0 0.0 0.0))))))
+         (rs (assert-ok "f64-fma simt_sim" (sim/sim-launch k (list 1 1 1) (funcall mk-args) 10000)))
+         (rp (assert-ok "f64-fma ptx_interp" (pi/ptx-launch-for-kernel (nth 1 spec) k (list 1 1 1) (funcall mk-args) 10000)))
+         (s-out (sim/simbuf-data (get-out "f64-fma sim" (cadr rs) "out")))
+         (p-out (sim/simbuf-data (get-out "f64-fma ptx" (cadr rp) "out")))
+         (expected (list (f64- 0.0 (f64* e30 e30)) -2.7755575615628914e-17 (num/f64-inf) -2.7755575615628914e-17)))
+    (assert-eq "fma(1+2^-30, 1-2^-30, -1) == -2^-60 (sim)" (bc/f64-to-bits (car expected)) (bc/f64-to-bits (pvec-ref s-out 0)))
+    (assert-eq "fma sim == expected" (f64-bits-list expected)
+               (f64-bits-list (list (pvec-ref s-out 0) (pvec-ref s-out 1) (pvec-ref s-out 2) (pvec-ref s-out 3))))
+    (assert-eq "fma ptx == sim" (f64-bits-list (list (pvec-ref s-out 0) (pvec-ref s-out 1) (pvec-ref s-out 2) (pvec-ref s-out 3)))
+               (f64-bits-list (list (pvec-ref p-out 0) (pvec-ref p-out 1) (pvec-ref p-out 2) (pvec-ref p-out 3))))
+    (assert-eq "sim-f64-fma subnormal product rounds once" (bc/f64-to-bits 5.0e-324)
+               (bc/f64-to-bits (sim/sim-f64-fma 2.2250738585072014e-308 2.2250738585072014e-16 0.0)))
+    (assert-eq "sim-f64-fma exact cancellation is +0" (bc/f64-to-bits 0.0)
+               (bc/f64-to-bits (sim/sim-f64-fma 2.0 3.0 -6.0)))
+    spec))
+
+;; Checks f64 max/min order -0.0 < +0.0 identically in simt_sim and ptx_interp.
+(def test-f64-minmax-signed-zero ()
+  (let* ((k (parse-and-verify "f64-minmax-sz"
+              '(def-kernel test-f64-minmax-sz
+                 ((a (slice f64 global)) (b (slice f64 global)) (omax (slice f64 global mut)) (omin (slice f64 global mut)))
+                 (:block (4 1 1))
+                 (let ((i i64 (cast i64 (tid-x))))
+                   (put! omax i (max (at a i) (at b i)))
+                   (put! omin i (min (at a i) (at b i)))))))
+         (spec (ptx-spec "f64_minmax_sz" k))
+         (nz (num/f64-neg-zero))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f64 (f64-buf 1 (list 0.0 nz 0.0 nz)))
+                          (sim/sim-arg-slice 'f64 (f64-buf 2 (list nz 0.0 0.0 nz)))
+                          (sim/sim-arg-slice 'f64 (f64-buf 3 '(1.0 1.0 1.0 1.0)))
+                          (sim/sim-arg-slice 'f64 (f64-buf 4 '(1.0 1.0 1.0 1.0))))))
+         (rs (assert-ok "minmax simt_sim" (sim/sim-launch k (list 1 1 1) (funcall mk-args) 10000)))
+         (rp (assert-ok "minmax ptx_interp" (pi/ptx-launch-for-kernel (nth 1 spec) k (list 1 1 1) (funcall mk-args) 10000)))
+         (signs (lambda (m nm) (let ((d (sim/simbuf-data (get-out "minmax" m nm))))
+                                 (list (num/f64-signbit (pvec-ref d 0)) (num/f64-signbit (pvec-ref d 1))
+                                       (num/f64-signbit (pvec-ref d 2)) (num/f64-signbit (pvec-ref d 3)))))))
+    (assert-eq "sim max signbits" '(0 0 0 1) (funcall signs (cadr rs) "omax"))
+    (assert-eq "sim min signbits" '(1 1 0 1) (funcall signs (cadr rs) "omin"))
+    (assert-eq "ptx max signbits" '(0 0 0 1) (funcall signs (cadr rp) "omax"))
+    (assert-eq "ptx min signbits" '(1 1 0 1) (funcall signs (cadr rp) "omin"))
+    spec))
+
+;; Checks sim-launch refuses undeclared RO/mut and mut/mut buffer aliasing.
+(def test-sim-undeclared-alias ()
+  (let* ((k (parse-and-verify "sim-undeclared-alias"
+              '(def-kernel test-sim-undeclared-alias
+                 ((a (slice f32 global)) (b (slice f32 global mut)))
+                 (:block (4 1 1))
+                 (let ((i i64 (cast i64 (tid-x))))
+                   (put! b i (+ (at a i) 1.0))))))
+         (k2 (parse-and-verify "sim-mut-mut-alias"
+               '(def-kernel test-sim-mut-mut-alias
+                  ((a (slice f32 global mut)) (b (slice f32 global mut)))
+                  (:block (4 1 1))
+                  (let ((i i64 (cast i64 (tid-x))))
+                    (put! a i 1.0)
+                    (put! b i 2.0)))))
+         (buf (sim/sim-buf-with-id (sim/buf-f32-make 4 1.0) 99)))
+    (assert-err-substr "sim-launch rejects undeclared ro/mut alias"
+      (sim/sim-launch k (list 1 1 1) (list (sim/sim-arg-slice 'f32 buf) (sim/sim-arg-slice 'f32 buf)) 10000)
+      "aliasing violation")
+    (assert-err-substr "sim-launch rejects mut/mut alias"
+      (sim/sim-launch k2 (list 1 1 1) (list (sim/sim-arg-slice 'f32 buf) (sim/sim-arg-slice 'f32 buf)) 10000)
+      "aliasing violation")
+    t))
+
+;; Runs the parity checks and returns their PTX specs.
+(def test-interp-sim-parity () !io
+  (let* ((s1 (test-bool0-bang-param))
+         (s2 (test-f64-fma-exact))
+         (s3 (test-f64-minmax-signed-zero))
+         (_a (test-sim-undeclared-alias)))
+    (print "  [OK] ptx_interp/simt_sim parity (bool0, sanitized names, exact f64 fma, signed-zero min/max, alias launch check)")
+    (list s1 s2 s3)))
+
+;; ---------------------------------------------------------------------------
+;; 8. fuse: quotient-cycle-free clustering with a consumer-bounded scan
+;; ---------------------------------------------------------------------------
+
+;; Builds the R10 crossing-dependency graph whose naive pointwise clustering forms a quotient cycle.
+(def cyc-fn (ins)
+  (let* ((x (nth 0 ins))
+         (y (nth 1 ins))
+         (a1 (ops/t-relu x))
+         (b1 (ops/t-relu y))
+         (m1 (ten/t-slice b1 0 0 4))
+         (m2 (ops/t-concat (list a1 a1) 0))
+         (a2 (ops/t-add a1 m1))
+         (b2 (ops/t-add b1 m2)))
+    (list a1 m1 m2 a2 b2)))
+
+;; Builds one independent neg/relu/relu/add chain per input.
+(def indep-chains (ins acc)
+  (if (null ins)
+    (reverse acc)
+    (let ((x (car ins)))
+      (indep-chains (cdr ins) (cons (ops/t-add (ops/t-relu x) (ops/t-relu (ops/t-neg x))) acc)))))
+
+;; Builds k (name f32 (4)) input specs.
+(def indep-specs (k i acc)
+  (if (fx>= i k) (reverse acc) (indep-specs k (fx+ i 1) (cons (list (cat "x" (str i)) 'f32 '(4)) acc))))
+
+;; Checks the crossing graph fuses without a quotient cycle and independent chains fuse one kernel each.
+(def test-fuse-graph () !io
+  (let* ((g (assert-ok "capture crossing graph"
+              (gr/ml-capture "cyc" 1 cyc-fn (list (list "x" 'f32 '(4)) (list "y" 'f32 '(8))) nil)))
+         (fp (assert-ok "crossing graph fuses without a quotient cycle" (fu/fuse-graph g))))
+    (assert-eq "crossing graph step count" 7 (len (fu/fusedplan-steps fp))))
+  (let* ((g (assert-ok "capture 40 independent chains"
+              (gr/ml-capture "indep" 1 (lambda (ins) (indep-chains ins nil)) (indep-specs 40 0 nil) nil)))
+         (fp (assert-ok "independent chains fuse" (fu/fuse-graph g))))
+    (assert-eq "two fused kernels per independent chain ({relu, add} and {neg, relu})"
+               80 (len (fu/fusedplan-fused-kernels fp)))
+    (assert-eq "independent chains step count" 120 (len (fu/fusedplan-steps fp))))
+  (print "  [OK] fuse-graph quotient-cycle avoidance + consumer-bounded cluster scan"))
+
+;; ---------------------------------------------------------------------------
+;; 9. fuse_rt on alien-ml-rt: bit-exact compiled concat and crossing-graph values
+;; ---------------------------------------------------------------------------
+
+;; Downloads realized rt-Tensors to host lists and frees them.
+(def download-and-free! (sess ts acc) (!io !fs-ro !net !try)
+  (if (null ts)
+    (reverse acc)
+    (let* ((t1 (car ts))
+           (vals (assert-ok "ml-to-host-list!" (xrt/ml-to-host-list! sess t1)))
+           (_f (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle t1)))))
+      (download-and-free! sess (cdr ts) (cons vals acc)))))
+
+;; Converts a list of pure tensors to host value lists.
+(def pure-lists (ts)
+  (if (null ts) nil (cons (ten/tensor-to-list (car ts)) (pure-lists (cdr ts)))))
+
+;; Checks compiled concat keeps -0.0 bits and the crossing graph executes with unfused values. Only a host without a C11
+;; compiler skips; a daemon that fails to build is a failure.
+(def test-fuse-rt-runtime () (!io !fs !fs-ro !net !exec !try)
+  (let ((rb (rt/rt-build-daemon "." nil)))
+    (cond
+      ((eq (car rb) 'no-cc)
+       (print (cat "  [SKIP] fuse_rt runtime checks: " (str (cdr rb)))))
+      ((not (eq (car rb) 'ok))
+       (error (cat "fuse_rt runtime checks: alien-ml-rt build failed: " (str (cdr rb)))))
+      (t
+       (let* ((sess (assert-ok "rt-start cpu" (rt/rt-start (cdr rb) "cpu")))
+              (res (xa-try
+                     (lambda ()
+                       (let* ((concat-fn (lambda (ins) (ops/t-concat ins 0)))
+                              (specs (list (list "x" 'f64 '(2)) (list "y" 'f64 '(2))))
+                              (inputs (list (ten/tensor-from-f64-list '(2) '(-0.0 1.0))
+                                            (ten/tensor-from-f64-list '(2) '(2.0 -0.0))))
+                              (cg (assert-ok "compile signed-zero concat"
+                                    (frt/ml-compile-plan sess "concat_sign" 1 concat-fn specs nil)))
+                              (outs (assert-ok "exec compiled concat" (frt/ml-exec-compiled! sess cg inputs nil)))
+                              (vals (car (download-and-free! sess outs nil))))
+                         (assert-eq "compiled concat keeps -0.0 bits"
+                                    (f64-bits-list '(-0.0 1.0 2.0 -0.0)) (f64-bits-list vals)))
+                       (let* ((specs (list (list "x" 'f32 '(4)) (list "y" 'f32 '(8))))
+                              (xs (ten/tensor-from-f32-list '(4) '(-1.0 2.0 -3.0 4.0)))
+                              (ys (ten/tensor-from-f32-list '(8) '(1.0 -2.0 3.0 -4.0 5.0 6.0 -7.0 8.0)))
+                              (cg (assert-ok "compile crossing graph" (frt/ml-compile-plan sess "cyc_rt" 1 cyc-fn specs nil)))
+                              (outs (assert-ok "exec crossing graph" (frt/ml-exec-compiled! sess cg (list xs ys) nil)))
+                              (got (download-and-free! sess outs nil)))
+                         (assert-eq "crossing graph compiled == pure" (pure-lists (cyc-fn (list xs ys))) got))
+                       t))))
+         (rt/rt-stop sess)
+         (if (not (eq (at res 0) 'ok))
+           (error (cat "fuse_rt runtime checks failed: " (str (at res 1))))
+           (print "  [OK] fuse_rt compiled concat -0.0 bits + crossing graph on alien-ml-rt")))))))
+
+;; ---------------------------------------------------------------------------
+;; 10. Real NVIDIA ptxas (sm_80 / sm_90) on every new emission pattern
+;; ---------------------------------------------------------------------------
+
+;; Returns t iff p names an existing executable file.
+(def exe-path-p (p) !fs-ro
+  (and (stringp p) (fx> (len p) 0) (sh/file-p p) (sh/exec-p p)))
+
+;; Resolves ptxas from ALIEN_ML_PTXAS, PATH, or the pinned CUDA 13.3 / 12.0 installs.
+(def find-ptxas () (!fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_ML_PTXAS"))
+        (w (sh/which "ptxas"))
+        (c13 "/usr/local/cuda/bin/ptxas")
+        (c12 (sh/getenv-or "ALIEN_ML_PTXAS12" "/usr/local/cuda-12.8/bin/ptxas")))
+    (cond
+      ((exe-path-p env) env)
+      ((exe-path-p w) w)
+      ((exe-path-p c13) c13)
+      ((exe-path-p c12) c12)
+      (t nil))))
+
+;; Assembles one PTX string with ptxas for gpu-name, failing on a non-zero exit.
+(def run-ptxas-one (ptxas-bin tmpdir ident gpu-name ptx) (!fs !exec)
+  (let* ((path (sh/path-join tmpdir (cat ident "_" gpu-name ".ptx")))
+         (cubin (sh/path-join tmpdir (cat ident "_" gpu-name ".cubin")))
+         (_w (bytes-write-file ptx path 420))
+         (res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" gpu-name) path "-o" cubin) "")))
+    (if (fx= (at res 0) 0)
+      t
+      (error (cat "ptxas FAILED for " ident " " gpu-name ":\n" (at res 1) "\n" (at res 2))))))
+
+;; Assembles every (ident ptx-80 ptx-90) spec for sm_80 and sm_90.
+(def run-ptxas-specs (ptxas-bin tmpdir specs) (!fs !exec)
+  (if (null specs)
+    t
+    (let* ((s (car specs))
+           (_a (run-ptxas-one ptxas-bin tmpdir (nth 0 s) "sm_80" (nth 1 s)))
+           (_b (run-ptxas-one ptxas-bin tmpdir (nth 0 s) "sm_90" (nth 2 s))))
+      (run-ptxas-specs ptxas-bin tmpdir (cdr specs)))))
+
+;; Runs ptxas over the collected specs when available, else prints [SKIP].
+(def test-ptxas (specs) (!io !fs !fs-ro !exec)
+  (let ((ptxas-bin (find-ptxas)))
+    (if (null ptxas-bin)
+      (print "  [SKIP] ptxas sm_80/sm_90 validation: ptxas not found")
+      (let ((tmpdir (sh/mktemp-dir "m7-audit-ptxas")))
+        (run-ptxas-specs ptxas-bin tmpdir specs)
+        (sh/rm-rf tmpdir)
+        (print (cat "  [OK] ptxas (" ptxas-bin "): " (str (len specs)) " kernels x sm_80 & sm_90"))))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs the whole R15 audit regression suite and prints M7_AUDIT_R15_ALL_PASSED on success.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let ((res (xa-try
+               (lambda ()
+                 (print "M7 R15 audit regressions:")
+                 (test-air-ptx-composition)
+                 (test-grad-scaler-f32-unscale)
+                 (test-grad-scaler-f64-preserve)
+                 (test-pytree-typed-let)
+                 (let* ((s-fa (test-flash-extreme-logits))
+                        (s-cp (test-cp-async-war))
+                        (_r10 (test-r10-verifier))
+                        (s-par (test-interp-sim-parity)))
+                   (test-fuse-graph)
+                   (test-fuse-rt-runtime)
+                   (test-ptxas (cons s-fa (cons s-cp s-par))))
+                 t))))
+    (if (not (eq (at res 0) 'ok))
+      (error (cat "M7 R15 audit FAILED: " (str (at res 1))))
+      (progn
+        (print "M7_AUDIT_R15_ALL_PASSED")
+        "M7_AUDIT_R15_ALL_PASSED"))))

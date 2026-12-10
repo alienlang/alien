@@ -1,0 +1,197 @@
+;;; lib/ml/verify_pytree.aln -- Formally verified linear buffer-ownership and donation soundness
+;;; Usage:
+;;;   (import ml.verify_pytree :as vpt)
+;;;   Verify native: build/alien --verify-native --file lib/ml/verify_pytree.aln --json
+;;;   Verify Lean 4: build/alien --verify --file lib/ml/verify_pytree.aln --json
+;;;
+;;; Ownership state encoding for each buffer slot:
+;;;   0 = free / fresh candidate
+;;;   1 = live surviving input
+;;;   2 = donated (unique mutable owner)
+;;;   3 = consumed (use-after-donate forbidden)
+
+(module ml.verify_pytree
+  (export slot-state-ok-p slot-can-donate-p slot-donate slot-consume
+          slot-can-use-p refcount-inc refcount-dec
+          table-init-len table-mark-live table-donate table-consume
+          table-can-use-p
+          vec-has-below vec-nodup-n vec-disjoint-n
+          plan-sound-p slots-disjoint-p
+          tree-depth-walk vec-leaf-count list-len-nonneg)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Linear ownership state transitions and refcount invariants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify that a buffer slot ownership state code lies in [0, 3].
+  (def slot-state-ok-p ((st i64)) -> i64
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (and (>= st 0) (<= st 3)))))
+    (if (and (>= st 0) (<= st 3)) 1 0))
+
+  ;; Check whether a slot can be uniquely donated: must be fresh (state 0) with refcount == 1.
+  (def slot-can-donate-p ((st i64) (rc i64)) -> i64
+    (requires (and (>= st 0) (<= st 3) (>= rc 0)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (and (= st 0) (= rc 1)))
+                  (or (= result 1) (not (and (= st 0) (= rc 1))))))
+    (if (and (= st 0) (= rc 1)) 1 0))
+
+  ;; Transition a unique fresh slot (state 0, refcount 1) to donated-unique (state 2).
+  (def slot-donate ((st i64) (rc i64)) -> i64
+    (requires (and (= st 0) (= rc 1)))
+    (ensures (= result 2))
+    2)
+
+  ;; Transition a donated-unique slot (state 2) to consumed (state 3), preventing reuse.
+  (def slot-consume ((st i64)) -> i64
+    (requires (= st 2))
+    (ensures (= result 3))
+    3)
+
+  ;; Check whether a slot may be read/used: live (1) or active donated (2), rejecting consumed (3).
+  (def slot-can-use-p ((st i64)) -> i64
+    (requires (and (>= st 0) (<= st 3)))
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0) (or (= st 1) (= st 2)))
+                  (or (= result 1) (and (not (= st 1)) (not (= st 2))))))
+    (if (or (= st 1) (= st 2)) 1 0))
+
+  ;; Increment a non-negative buffer refcount within safe bounds.
+  (def refcount-inc ((rc i64)) -> i64
+    (requires (and (>= rc 0) (<= rc 1073741824)))
+    (ensures (and (= result (+ rc 1)) (>= result 1)))
+    (+ rc 1))
+
+  ;; Decrement a positive buffer refcount while preserving non-negativity.
+  (def refcount-dec ((rc i64)) -> i64
+    (requires (>= rc 1))
+    (ensures (and (= result (- rc 1)) (>= result 0)))
+    (- rc 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Slot table transitions over packed i64-vec with read-after-write proofs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a fresh ownership slot table of n entries (all state 0) and prove its length equals n.
+  (def table-init-len ((n i64)) -> i64
+    (requires (and (>= n 0) (<= n 33554432)))
+    (ensures (= result n))
+    (i64-vec-len (i64-vec-make n 0)))
+
+  ;; Mark slot sid in tbl as a live surviving input (state 1) and prove readback equals 1.
+  (def table-mark-live ((tbl i64-vec) (sid i64)) -> i64
+    (requires (and (>= sid 0) (< sid (i64-vec-len tbl))))
+    (ensures (= result 1))
+    (i64-vec-ref (i64-vec-set tbl sid 1) sid))
+
+  ;; Donate slot sid in tbl iff fresh (state 0): returns 2 on success or -1 rejecting double-donate/live alias.
+  (def table-donate ((tbl i64-vec) (sid i64)) -> i64
+    (requires (and (>= sid 0) (< sid (i64-vec-len tbl))))
+    (ensures (or (= result 2) (= result -1)))
+    (if (= (i64-vec-ref tbl sid) 0)
+      (i64-vec-ref (i64-vec-set tbl sid 2) sid)
+      -1))
+
+  ;; Consume slot sid in tbl iff donated (state 2): returns 3 on success or -1 rejecting invalid consume.
+  (def table-consume ((tbl i64-vec) (sid i64)) -> i64
+    (requires (and (>= sid 0) (< sid (i64-vec-len tbl))))
+    (ensures (or (= result 3) (= result -1)))
+    (if (= (i64-vec-ref tbl sid) 2)
+      (i64-vec-ref (i64-vec-set tbl sid 3) sid)
+      -1))
+
+  ;; Check whether slot sid in tbl is usable (state 1 or 2), returning 0 for free (0) or consumed (3).
+  (def table-can-use-p ((tbl i64-vec) (sid i64)) -> i64
+    (requires (and (>= sid 0) (< sid (i64-vec-len tbl))))
+    (ensures (and (>= result 0) (<= result 1)))
+    (let ((st (i64-vec-ref tbl sid)))
+      (if (or (= st 1) (= st 2)) 1 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pairwise disjointness and donation plan soundness with decreases proofs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Search for src[src-i] inside v[0 .. rem), returning 1 if found and 0 otherwise with termination proof.
+  (def vec-has-below ((v i64-vec) (src i64-vec) (src-i i64) (rem i64)) -> i64
+    (requires (and (>= src-i 0) (< src-i (i64-vec-len src))
+                   (>= rem 0) (<= rem (i64-vec-len v))))
+    (decreases rem)
+    (ensures (and (>= result 0) (<= result 1)))
+    (if (<= rem 0)
+      0
+      (let ((idx (- rem 1)))
+        (cond
+          ((or (< idx 0) (>= idx (i64-vec-len v))) 0)
+          ((= (i64-vec-ref v idx) (i64-vec-ref src src-i)) 1)
+          (t (vec-has-below v src src-i (- rem 1)))))))
+
+  ;; Verify that all slot IDs in v[0 .. rem) are pairwise distinct (no double-donate).
+  (def vec-nodup-n ((v i64-vec) (rem i64)) -> i64
+    (requires (and (>= rem 0) (<= rem (i64-vec-len v))))
+    (decreases rem)
+    (ensures (and (>= result 0) (<= result 1)))
+    (cond
+      ((<= rem 0) 1)
+      ((= (vec-has-below v v (- rem 1) (- rem 1)) 1) 0)
+      (t (vec-nodup-n v (- rem 1)))))
+
+  ;; Verify that every donated slot ID in don[0 .. rem) is absent from live input slots.
+  (def vec-disjoint-n ((don i64-vec) (live i64-vec) (rem i64)) -> i64
+    (requires (and (>= rem 0) (<= rem (i64-vec-len don))))
+    (decreases rem)
+    (ensures (and (>= result 0) (<= result 1)))
+    (cond
+      ((<= rem 0) 1)
+      ((= (vec-has-below live don (- rem 1) (i64-vec-len live)) 1) 0)
+      (t (vec-disjoint-n don live (- rem 1)))))
+
+  ;; Prove donation plan soundness: returns 1 iff no double-donate and no alias with any live input.
+  (def plan-sound-p ((don i64-vec) (live i64-vec)) -> i64
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0)
+                      (and (= (vec-nodup-n don (i64-vec-len don)) 1)
+                           (= (vec-disjoint-n don live (i64-vec-len don)) 1)))))
+    (cond
+      ((< (vec-nodup-n don (i64-vec-len don)) 1) 0)
+      ((> (vec-nodup-n don (i64-vec-len don)) 1) 0)
+      ((< (vec-disjoint-n don live (i64-vec-len don)) 1) 0)
+      ((> (vec-disjoint-n don live (i64-vec-len don)) 1) 0)
+      (t 1)))
+
+  ;; Prove direct pairwise disjointness for two donated slots d0, d1 and a live slot l0.
+  (def slots-disjoint-p ((d0 i64) (d1 i64) (l0 i64)) -> i64
+    (ensures (and (>= result 0) (<= result 1)
+                  (or (= result 0)
+                      (and (not (= d0 d1))
+                           (not (= d0 l0))
+                           (not (= d1 l0))))))
+    (if (and (not (= d0 d1)) (not (= d0 l0)) (not (= d1 l0)))
+      1
+      0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Recursive tree-depth and vector/list-length traversal termination proofs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Traverse down a PyTree of non-negative depth accumulating visited levels with termination proof.
+  (def tree-depth-walk ((depth i64) (acc i64)) -> i64
+    (requires (and (>= depth 0) (>= acc 0) (<= (+ acc depth) 1125899906842623)))
+    (decreases depth)
+    (ensures (and (= result (+ acc depth)) (>= result acc)))
+    (if (<= depth 0)
+      acc
+      (tree-depth-walk (- depth 1) (+ acc 1))))
+
+  ;; Count remaining leaves in slot vector v[0 .. rem) with kernel-checked termination proof.
+  (def vec-leaf-count ((v i64-vec) (rem i64)) -> i64
+    (requires (and (>= rem 0) (<= rem (i64-vec-len v))))
+    (decreases rem)
+    (ensures (and (= result rem) (>= result 0)))
+    (if (<= rem 0)
+      0
+      (+ 1 (vec-leaf-count v (- rem 1)))))
+
+  ;; Prove that any PyTree leaf list length is non-negative.
+  (def list-len-nonneg ((xs (list i64))) -> (i64 (>= result 0))
+    (len xs)))

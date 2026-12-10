@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C: calling a trait method on an unconstrained type parameter is rejected.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))
+(def (bad a) ((x a) (y a)) -> i64 (cmp x y))
+(def main () -> i64 (bad 1 2))

@@ -1,0 +1,571 @@
+;;; tests/ml/m9_autograd_bpe_r13_test.aln -- Round-13 regression suite for the ML autograd, BPE,
+;;; FlashAttention, fused-runtime, GPT-2, defkernel, and PyTree donation modules
+;;;
+;;; Covers every real bug fixed and every algorithm replaced in round 13:
+;;;   1. bpe.aln: rank-bucket encoder and O(N log N) incremental trainer over a chunked node store
+;;;      (no unique vector that outgrows the nursery and copies on every write) checked bit-for-bit
+;;;      against verbatim copies of the previous reference algorithms (random corpora, UTF-8 and
+;;;      invalid bytes, separators, ties, overlapping runs, and hand-built out-of-order merge maps)
+;;;   2. autograd.aln: iterative topological sort (a 30000-step chain overflowed the native stack),
+;;;      diamonds, broadcast reductions, IEEE edges, rank-0 / unused leaves, nested tags
+;;;   3. hf_gpt2.aln: in-place last-row logits argmax with torch.argmax NaN order and error messages
+;;;   4. fuse_rt.aln: plan const folding kept 0.0 vs -0.0 apart (a [0.0, -0.0] const was FILLed as
+;;;      +0.0 on the PLAN_RUN fast path), and an input that throws during upload returns err without
+;;;      leaking the earlier inputs' uploads (the exception used to escape and strand them)
+;;;   5. flash_attn.aln: launch grids reject bh <= 0 instead of indexing empty buffers
+;;;   6. defkernel.aln + pytree_uniq.aln: both staged macros in one program (the defkernel template's
+;;;      type name overflowed the macro sandbox), and with-donated-pytree no longer calls a local
+;;;      binding named list (which silently emptied the donation and live sets)
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.bpe :as bpe)
+(import ml.hf_gpt2 :as gpt)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.flash_attn :as fa)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.defkernel :as dk)
+(import ml.pytree_uniq :as pu)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises an error when c is false.
+(def- assert-true ((msg str) (c bool)) -> bool
+  (if c
+    t
+    (error (cat "FAIL: " msg))))
+
+;; Raises an error when actual does not equal expected.
+(def- assert-eq ((msg str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "FAIL: " msg " (expected " (format-sexp expected) ", got " (format-sexp actual) ")"))))
+
+;; Asserts that an xa-try result is a thrown error whose message contains needle.
+(def- assert-throws ((msg str) (needle str) (tr any)) -> bool
+  (cond
+    ((eq (at tr 0) 'ok) (error (cat "FAIL: " msg " expected an error, got ok")))
+    ((fx< (string-find (format-sexp (at tr 1)) needle 0) 0)
+     (error (cat "FAIL: " msg " expected error containing '" needle "', got " (format-sexp (at tr 1)))))
+    (t t)))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic generators
+;; ---------------------------------------------------------------------------
+
+;; Advances a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Builds a string of n bytes drawn from alphabet, inserting sep after roughly 1/sep-every bytes.
+(def- rand-text-loop ((n i64) (s i64) (alphabet str) (sep str) (sep-every i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (string-join (reverse acc) "")
+    (let* ((s1 (lcg s))
+           (ch (bytes-byte (byte alphabet (fxmod (fxshr s1 7) (len alphabet)))))
+           (s2 (lcg s1))
+           (piece (if (and (fx> sep-every 0) (fx= (fxmod (fxshr s2 9) sep-every) 0)) (cat ch sep) ch)))
+      (rand-text-loop (fx- n 1) s2 alphabet sep sep-every (cons piece acc)))))
+
+;; Builds a deterministic pseudo-random text.
+(def- rand-text ((n i64) (seed i64) (alphabet str) (sep str) (sep-every i64)) -> str
+  (rand-text-loop n (lcg (fx+ seed 7)) alphabet sep sep-every nil))
+
+;; Builds a string holding every byte value 0..255 once, in order.
+(def- all-bytes-loop ((b i64) (acc (list str))) -> str
+  (if (fx< b 0)
+    (string-join acc "")
+    (all-bytes-loop (fx- b 1) (cons (bytes-byte b) acc))))
+
+;; Repeats s k times.
+(def- repeat-str ((s str) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0)
+    (string-join acc "")
+    (repeat-str s (fx- k 1) (cons s acc))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: BPE reference algorithms (verbatim copies of the pre-round-13 bpe.aln code)
+;; ---------------------------------------------------------------------------
+
+;; Reference: string to byte IDs.
+(def- ref-bytes-loop ((s str) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0)
+    acc
+    (ref-bytes-loop s (fx- i 1) (cons (byte s i) acc))))
+
+;; Reference: string to byte IDs.
+(def- ref-bytes ((s str)) -> (list i64)
+  (ref-bytes-loop s (fx- (len s) 1) nil))
+
+;; Reference: replaces all non-overlapping left-to-right occurrences of (a, b) with new-id.
+(def- ref-replace ((ids (list i64)) (a i64) (b i64) (new-id i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((null ids) (reverse acc))
+    ((null (cdr ids)) (reverse (cons (car ids) acc)))
+    ((and (fx= (car ids) a) (fx= (car (cdr ids)) b))
+     (ref-replace (cdr (cdr ids)) a b new-id (cons new-id acc)))
+    (t (ref-replace (cdr ids) a b new-id (cons (car ids) acc)))))
+
+;; Reference: counts overlapping adjacent pairs.
+(def- ref-count ((ids (list i64)) (counts (map (pair i64 i64) i64))) -> (map (pair i64 i64) i64)
+  (if (or (null ids) (null (cdr ids)))
+    counts
+    (let ((p (cons (car ids) (car (cdr ids)))))
+      (ref-count (cdr ids) (put counts p (fx+ (get-or counts p 0) 1))))))
+
+;; Reference: pair order for tie-breaking.
+(def- ref-pair-lt ((p1 (pair i64 i64)) (p2 (pair i64 i64))) -> bool
+  (or (fx< (car p1) (car p2))
+      (and (fx= (car p1) (car p2)) (fx< (cdr p1) (cdr p2)))))
+
+;; Reference: selects the most frequent pair, smallest pair on ties.
+(def- ref-best ((ks (list (pair i64 i64))) (counts (map (pair i64 i64) i64)) (bp any) (bc i64)) -> (pair any i64)
+  (if (null ks)
+    (cons bp bc)
+    (let* ((p (car ks))
+           (c (get counts p)))
+      (if (or (fx> c bc) (and (fx= c bc) (not (null bp)) (ref-pair-lt p bp)))
+        (ref-best (cdr ks) counts p c)
+        (ref-best (cdr ks) counts bp bc)))))
+
+;; Reference: counts pairs across chunks.
+(def- ref-count-chunks ((chunks (list (list i64))) (counts (map (pair i64 i64) i64))) -> (map (pair i64 i64) i64)
+  (if (null chunks) counts (ref-count-chunks (cdr chunks) (ref-count (car chunks) counts))))
+
+;; Reference: replaces within each chunk.
+(def- ref-replace-chunks ((chunks (list (list i64))) (a i64) (b i64) (new-id i64) (acc (list (list i64))))
+  -> (list (list i64))
+  (if (null chunks)
+    (reverse acc)
+    (ref-replace-chunks (cdr chunks) a b new-id (cons (ref-replace (car chunks) a b new-id nil) acc))))
+
+;; Reference: chunked trainer loop.
+(def- ref-train-loop ((chunks (list (list i64))) (step i64) (k i64) (acc (list (pair i64 i64))))
+  -> (list (pair i64 i64))
+  (if (or (fx>= step k) (null chunks))
+    (reverse acc)
+    (let* ((counts (ref-count-chunks chunks (map)))
+           (best (ref-best (map-keys counts) counts nil 0)))
+      (if (or (null (car best)) (fx< (cdr best) 2))
+        (reverse acc)
+        (ref-train-loop (ref-replace-chunks chunks (car (car best)) (cdr (car best)) (fx+ 256 step) nil)
+                        (fx+ step 1) k (cons (car best) acc))))))
+
+;; Reference: splits a corpus on the separator into non-empty byte chunks.
+(def- ref-split ((s str) (sep str) (pos i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= pos (len s))
+    (reverse acc)
+    (let ((hit (string-find s sep pos)))
+      (if (fx< hit 0)
+        (reverse (cons (ref-bytes (sub s pos (len s))) acc))
+        (ref-split s sep (fx+ hit (len sep)) (if (fx> hit pos) (cons (ref-bytes (sub s pos hit)) acc) acc))))))
+
+;; Reference trainer: learned merge list for corpus.
+(def- ref-train ((corpus str) (k i64)) -> (list (pair i64 i64))
+  (ref-train-loop (ref-split corpus "<|endoftext|>" 0 nil) 0 k nil))
+
+;; Reference: lowest-ranked adjacent pair.
+(def- ref-find ((ids (list i64)) (m (map (pair i64 i64) i64)) (bp any) (br i64)) -> (pair any i64)
+  (if (or (null ids) (null (cdr ids)))
+    (cons bp br)
+    (let* ((p (cons (car ids) (car (cdr ids))))
+           (rk (get-or m p -1)))
+      (if (and (fx>= rk 0) (or (fx< br 0) (fx< rk br)))
+        (ref-find (cdr ids) m p rk)
+        (ref-find (cdr ids) m bp br)))))
+
+;; Reference encoder: merge every occurrence of the lowest-ranked pair, repeat.
+(def- ref-encode-ids ((ids (list i64)) (m (map (pair i64 i64) i64))) -> (list i64)
+  (if (or (null ids) (null (cdr ids)))
+    ids
+    (let ((best (ref-find ids m nil -1)))
+      (if (or (null (car best)) (fx< (cdr best) 0))
+        ids
+        (ref-encode-ids (ref-replace ids (car (car best)) (cdr (car best)) (fx+ 256 (cdr best)) nil) m)))))
+
+;; Reference encoder over a tokenizer.
+(def- ref-encode ((tok bpe/BpeTokenizer) (text str)) -> (list i64)
+  (ref-encode-ids (ref-bytes text) (bpe/bpetokenizer-merges tok)))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: BPE checks
+;; ---------------------------------------------------------------------------
+
+;; Encodes each text with the module encoder.
+(def- bpe-encode-all ((tok bpe/BpeTokenizer) (texts (list str)) (acc (list any))) -> (list any)
+  (if (null texts) (reverse acc) (bpe-encode-all tok (cdr texts) (cons (bpe/bpe-encode tok (car texts)) acc))))
+
+;; Encodes each text with the reference encoder.
+(def- ref-encode-all ((tok bpe/BpeTokenizer) (texts (list str)) (acc (list any))) -> (list any)
+  (if (null texts) (reverse acc) (ref-encode-all tok (cdr texts) (cons (ref-encode tok (car texts)) acc))))
+
+;; Alphabets exercising ASCII ties, multi-byte UTF-8, and invalid UTF-8 / NUL bytes.
+(def- bpe-alphabets () -> (list str)
+  (list "ab" "abc" "aab " "the cat sat" "café naïve 🚀"
+        (cat (bytes-byte 255) (bytes-byte 254) (bytes-byte 0) (bytes-byte 128) "a")
+        (all-bytes-loop 255 nil)))
+
+;; Checks trainer and encoder against the references for one corpus.
+(def- bpe-diff-one ((corpus str) (k i64) (probe str) (label str)) -> bool
+  (let* ((tok (bpe/bpe-train corpus k))
+         (ref-tok (bpe/bpe-make-byte-tokenizer (ref-train corpus k)))
+         (_m (assert-eq (cat label ": merges match reference trainer")
+                        (bpe/bpetokenizer-merges ref-tok) (bpe/bpetokenizer-merges tok)))
+         (ids (bpe/bpe-encode tok probe))
+         (_e (assert-eq (cat label ": encode matches reference encoder") (ref-encode tok probe) ids))
+         (ids2 (bpe/bpe-encode tok corpus))
+         (_e2 (assert-eq (cat label ": corpus encode matches reference") (ref-encode tok corpus) ids2)))
+    (and (assert-eq (cat label ": probe round-trips") probe (bpe/bpe-decode tok ids))
+         (assert-eq (cat label ": corpus round-trips") corpus (bpe/bpe-decode tok ids2)))))
+
+;; Runs the randomized differential sweep over seeds.
+(def- bpe-diff-sweep ((seed i64) (n i64) (alphabets (list str)) (count i64)) -> i64
+  (if (fx>= seed n)
+    count
+    (let* ((alpha (at alphabets (fxmod seed (length alphabets))))
+           (len1 (fxmod (fx* seed 37) 300))
+           (sep-every (if (fx= (fxmod seed 3) 0) 23 0))
+           (corpus (rand-text len1 seed alpha "<|endoftext|>" sep-every))
+           (probe (rand-text (fxmod (fx* seed 53) 400) (fx+ seed 1000) alpha "" 0))
+           (k (at (vec 0 1 3 12 40 90) (fxmod seed 6))))
+      (bpe-diff-one corpus k probe (cat "seed " (str seed)))
+      (bpe-diff-sweep (fx+ seed 1) n alphabets (fx+ count 1)))))
+
+;; Runs all BPE checks.
+(def- test-bpe () -> bool (!io !try)
+  (print "[1] bpe: rank-bucket encoder + incremental trainer vs reference algorithms")
+  (let ((n (bpe-diff-sweep 0 60 (bpe-alphabets) 0)))
+    (assert-eq "60 randomized differential corpora" 60 n))
+  ;; Long overlapping runs: "aaaa..." merges pair (a, a) left to right without overlap.
+  (let* ((runs (cat (repeat-str "a" 1001 nil) "<|endoftext|>" (repeat-str "ab" 300 nil) (repeat-str "b" 77 nil))))
+    (bpe-diff-one runs 30 (repeat-str "a" 4097 nil) "overlapping runs"))
+  ;; Every byte value (invalid UTF-8, NUL, 0xFF) survives training, encoding, and decoding.
+  (let ((every (repeat-str (all-bytes-loop 255 nil) 5 nil)))
+    (bpe-diff-one every 40 (cat (all-bytes-loop 255 nil) (bytes-byte 0) (bytes-byte 255)) "all bytes"))
+  ;; Ties: equal counts pick the smallest pair; (a . b) = (97 . 98) beats (98 . 99).
+  (let ((tie (bpe/bpe-train "abxbcxabxbc" 1)))
+    (assert-eq "tie picks smallest pair" (put (map) (cons 97 98) 0) (bpe/bpetokenizer-merges tie)))
+  ;; Hand-built maps that break rank order still encode exactly like the reference loop.
+  (let* ((base (bpe/bpe-make-byte-tokenizer nil))
+         (dup (put (put (map) (cons 98 99) 5) (cons 120 121) 5))
+         (dup-tok (bpe/make-bpetokenizer (bpe/bpetokenizer-vocab base) (bpe/bpetokenizer-inv-vocab base)
+                                          dup 256 256))
+         (late (put (put (put (map) (cons 97 98) 3) (cons 259 97) 1) (cons 257 98) 0))
+         (late-tok (bpe/make-bpetokenizer (bpe/bpetokenizer-vocab base) (bpe/bpetokenizer-inv-vocab base)
+                                           late 256 256))
+         (texts (list "bcxbcbc" "xybcxy" "abab" "ababab" "abababab" "aabab" "babab" "abba")))
+    (assert-eq "duplicate-rank map (bc)" (ref-encode dup-tok "bcxybc") (bpe/bpe-encode dup-tok "bcxybc"))
+    (assert-eq "duplicate-rank overlap" (ref-encode dup-tok "xbcxy") (bpe/bpe-encode dup-tok "xbcxy"))
+    ;; Rank 7 is shared by (256 . c) and (d . e); the second pair appears only mid-pass.
+    (let* ((mid (put (put (put (map) (cons 97 98) 0) (cons 256 99) 7) (cons 100 101) 7))
+           (mid-tok (bpe/make-bpetokenizer (bpe/bpetokenizer-vocab base) (bpe/bpetokenizer-inv-vocab base)
+                                            mid 256 256)))
+      (assert-eq "mid-pass shared rank (abcde)" (list 263 263) (bpe/bpe-encode mid-tok "abcde"))
+      (assert-eq "mid-pass shared rank matches reference" (ref-encode-all mid-tok texts nil)
+                 (bpe-encode-all mid-tok texts nil)))
+    ;; Same clash on the left neighbour: (a . 256) forms mid-pass while (d . e) owns rank 7.
+    (let* ((left (put (put (put (map) (cons 98 99) 0) (cons 97 256) 7) (cons 100 101) 7))
+           (left-tok (bpe/make-bpetokenizer (bpe/bpetokenizer-vocab base) (bpe/bpetokenizer-inv-vocab base)
+                                             left 256 256)))
+      (assert-eq "mid-pass shared rank on the left (abcde)" (list 263 263) (bpe/bpe-encode left-tok "abcde")))
+    ;; Rank 0 is shared by (a . b) and (257 . e): the second rank-0 bucket appends node 0 to the
+    ;; (256 . 256) bucket after node 3, so replaying it in bucket order would merge right-to-left.
+    (let* ((ord (put (put (put (put (map) (cons 97 98) 0) (cons 257 101) 0) (cons 120 121) 1) (cons 256 256) 9))
+           (ord-tok (bpe/make-bpetokenizer (bpe/bpetokenizer-vocab base) (bpe/bpetokenizer-inv-vocab base)
+                                            ord 256 256)))
+      (assert-eq "out-of-order bucket falls back (xyeabab)" (list 265 256) (bpe/bpe-encode ord-tok "xyeabab"))
+      (assert-eq "out-of-order bucket matches reference" (ref-encode ord-tok "xyeabab") (bpe/bpe-encode ord-tok "xyeabab")))
+    (assert-eq "out-of-order map matches reference" (ref-encode-all late-tok texts nil)
+               (bpe-encode-all late-tok texts nil))
+    (assert-eq "duplicate-rank map matches reference" (ref-encode-all dup-tok texts nil)
+               (bpe-encode-all dup-tok texts nil)))
+  ;; Degenerate inputs.
+  (let ((tok (bpe/bpe-train "hello hello hello" 5)))
+    (assert-eq "empty encode" nil (bpe/bpe-encode tok ""))
+    (assert-eq "single byte encode" (list 104) (bpe/bpe-encode tok "h"))
+    (assert-eq "empty decode" "" (bpe/bpe-decode tok nil))
+    (assert-eq "empty corpus trains no merges" 0 (map-len (bpe/bpetokenizer-merges (bpe/bpe-train "" 10))))
+    (assert-eq "separator-only corpus trains no merges" 0
+               (map-len (bpe/bpetokenizer-merges (bpe/bpe-train "<|endoftext|><|endoftext|>" 10))))
+    (assert-eq "zero merges requested" 0 (map-len (bpe/bpetokenizer-merges (bpe/bpe-train "aaaa" 0))))
+    (assert-throws "negative merges rejected" "non-negative" (xa-try (lambda () (bpe/bpe-train "aa" -1))))
+    (assert-throws "unknown id rejected" "unknown token id" (xa-try (lambda () (bpe/bpe-decode tok (list 99999))))))
+  ;; Large input: 300 KB encodes in one pass (the previous loop rescanned the text once per rank).
+  (let* ((tok (bpe/bpe-train (rand-text 20000 5 "the cat sat on a mat " "" 0) 200))
+         (big (rand-text 300000 9 "the cat sat on a mat " "" 0))
+         (ids (bpe/bpe-encode tok big)))
+    (assert-true "300 KB text compresses" (fx< (length ids) 150000))
+    (assert-eq "300 KB text round-trips" big (bpe/bpe-decode tok ids)))
+  (print "  [PASS] bpe differential, edge, tie, fallback, and large-input checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 2: autograd
+;; ---------------------------------------------------------------------------
+
+;; Builds y <- y * a + b, n times.
+(def- ag-chain ((y ten/Tensor) (a ten/Tensor) (b ten/Tensor) (n i64)) -> ten/Tensor
+  (if (fx<= n 0) y (ag-chain (ops/t-add (ops/t-mul y a) b) a b (fx- n 1))))
+
+;; Multiplies acc by a, n times, in the order the chain rule accumulates the product.
+(def- pow-loop ((acc f64) (a f64) (n i64)) -> f64
+  (if (fx<= n 0) acc (pow-loop (f64* acc a) a (fx- n 1))))
+
+;; Evaluates a Tensor into a flat list.
+(def- vals ((x ten/Tensor)) -> (list any)
+  (ten/tensor-to-list (ten/ml-eval-pure x)))
+
+;; Runs the autograd checks.
+(def- test-autograd () -> bool !io
+  (print "[2] autograd: iterative topological sort, diamonds, broadcasting, IEEE edges")
+  ;; 30000 affine steps (60001 nodes): the recursive DFS overflowed the native stack here.
+  (let* ((a (ten/tensor-scalar-f64 1.0001))
+         (b (ten/tensor-scalar-f64 0.25))
+         (g (ag/grad (lambda (x) (ag-chain x a b 30000)) (ten/tensor-scalar-f64 0.5)))
+         (got (car (vals g)))
+         (want (pow-loop 1.0 1.0001 30000)))
+    (assert-true "deep chain gradient = a^n" (f64< (num/f64-abs (f64- got want)) (f64* 1.0e-9 want))))
+  ;; Diamond: the shared x*x node collects both cotangents, then t-mul x x adds both operand paths.
+  (let ((g (ag/grad (lambda (x) (ops/t-sum (ops/t-add (ops/t-mul x x) (ops/t-mul x x)) nil nil))
+                    (ten/tensor-from-f64-list '(3) '(1.0 -2.0 0.5)))))
+    (assert-eq "diamond gradient = 4x" '(4.0 -8.0 2.0) (vals g)))
+  ;; Broadcast reductions: a (4) bias and a (3 1) column sum their cotangents over broadcast axes.
+  (let* ((p (put (put (map) "b" (ten/tensor-zeros '(4) 'f64)) "c" (ten/tensor-zeros '(3 1) 'f64)))
+         (x (ten/tensor-from-f64-list '(3 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0)))
+         (g (ag/grad (lambda (q) (ops/t-sum (ops/t-mul (ops/t-add (ops/t-add x (get q "b")) (get q "c")) x) nil nil))
+                     p)))
+    (assert-eq "bias gradient sums rows" '(15.0 18.0 21.0 24.0) (vals (get g "b")))
+    (assert-eq "column gradient keeps (3 1)" '(3 1) (ten/tensor-shape (get g "c")))
+    (assert-eq "column gradient sums columns" '(10.0 26.0 42.0) (vals (get g "c"))))
+  ;; IEEE edges: d/dx sum(x*x) = 2x keeps inf and NaN.
+  (let ((g (vals (ag/grad (lambda (x) (ops/t-sum (ops/t-mul x x) nil nil))
+                          (ten/tensor-from-f64-list '(3) (list (num/f64-inf) (num/f64-nan) 0.0))))))
+    (assert-true "2 * inf = inf" (and (num/f64-inf-p (nth 0 g)) (f64> (nth 0 g) 0.0)))
+    (assert-true "2 * NaN = NaN" (num/f64-nan-p (nth 1 g)))
+    (assert-eq "2 * 0 = 0" 0.0 (nth 2 g)))
+  ;; Rank-0 and unused leaves inside a nested tree.
+  (let ((g (ag/grad (lambda (q) (ops/t-mul (car q) (car q)))
+                    (list (ten/tensor-scalar-f64 3.0) (vec (ten/tensor-from-f64-list '(2) '(1.0 1.0)))))))
+    (assert-eq "rank-0 gradient" '(6.0) (vals (car g)))
+    (assert-eq "unused leaf gets zeros of its shape" '(0.0 0.0) (vals (at (car (cdr g)) 0))))
+  ;; Nested AD: the inner trace's TagLeaf routes cotangents to the outer leaf (d2/dx2 x^3 = 6x).
+  (let ((g2 (ag/grad (lambda (x)
+                       (ops/t-sum (ag/grad-tagged (lambda (y) (ops/t-mul y (ops/t-mul y y))) x "inner") nil nil))
+                     (ten/tensor-scalar-f64 2.0))))
+    (assert-eq "second derivative of x^3 at 2" '(12.0) (vals g2)))
+  (print "  [PASS] autograd deep-chain, diamond, broadcast, IEEE, nested-tree, and nested-AD checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 3: hf_gpt2 logits argmax
+;; ---------------------------------------------------------------------------
+
+;; Returns n copies of x.
+(def- repeat-f64 ((x f64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeat-f64 x (fx- n 1) (cons x acc))))
+
+;; Builds realized (1, 2, V) f32 logits whose first row (100.0) dominates every last-row value.
+(def- logits-1x2 ((row (list f64))) -> ten/Tensor
+  (ten/ml-eval-pure (ten/tensor-from-f32-list (list 1 2 (length row)) (append (repeat-f64 100.0 (length row) nil) row))))
+
+;; Runs the argmax checks over realized, lazy, strided, and f64 logits.
+(def- test-gpt2-argmax () -> bool (!io !try)
+  (print "[3] hf_gpt2: in-place logits argmax with torch.argmax NaN order")
+  (let ((nan (num/f64-nan))
+        (ninf (num/f64-ninf)))
+    (assert-eq "first maximum wins ties" 1 (gpt/gpt2-logits-argmax (logits-1x2 '(1.0 3.0 2.0 3.0 0.0))))
+    (assert-eq "first NaN beats a later larger value" 2
+               (gpt/gpt2-logits-argmax (logits-1x2 (list 1.0 3.0 nan 7.0 2.0))))
+    (assert-eq "leading NaN" 0 (gpt/gpt2-logits-argmax (logits-1x2 (list nan 5.0 1.0))))
+    (assert-eq "all -inf picks index 0" 0 (gpt/gpt2-logits-argmax (logits-1x2 (list ninf ninf ninf))))
+    (assert-eq "finite beats -inf" 1 (gpt/gpt2-logits-argmax (logits-1x2 (list ninf -1.0e30 ninf))))
+    ;; Lazy (unrealized) logits take the list path and must agree.
+    (let ((lazy (ops/t-add (logits-1x2 (list 1.0 3.0 nan 7.0 2.0)) (ten/tensor-zeros '(1 2 5) 'f32))))
+      (assert-true "lazy logits are not realized" (not (ten/tensor-is-pure-p lazy)))
+      (assert-eq "lazy logits agree" 2 (gpt/gpt2-logits-argmax lazy)))
+    ;; A transposed (strided) realized view: the last row is column 1 of the (1, 5, 2) base.
+    (let* ((base (ten/ml-eval-pure (ten/tensor-from-f32-list '(1 5 2) '(9.0 0.0 9.0 4.0 9.0 8.0 9.0 8.0 9.0 1.0))))
+           (view (ten/t-transpose base 1 2)))
+      (assert-true "strided view shares realized storage" (ten/tensor-is-pure-p view))
+      (assert-eq "strided last row read in place" 2 (gpt/gpt2-logits-argmax view)))
+    (assert-eq "f64 logits" 3
+               (gpt/gpt2-logits-argmax (ten/ml-eval-pure (ten/tensor-from-f64-list '(1 1 4) '(0.5 0.25 -1.0 0.75)))))
+    (assert-throws "empty vocabulary" "vocabulary size must be positive"
+                   (xa-try (lambda () (gpt/gpt2-logits-argmax (ten/tensor-zeros '(1 2 0) 'f32)))))
+    (assert-throws "empty sequence" "sequence length and vocabulary"
+                   (xa-try (lambda () (gpt/gpt2-logits-argmax (ten/tensor-zeros '(1 0 2) 'f32)))))
+    (assert-throws "batch > 1 rejected" "(1, T, V)"
+                   (xa-try (lambda () (gpt/gpt2-logits-argmax (ten/tensor-zeros '(2 1 2) 'f32))))))
+  (print "  [PASS] hf_gpt2 argmax checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 4: fuse_rt plan constants keep the sign of zero
+;; ---------------------------------------------------------------------------
+
+;; Reads the runtime's active handle count.
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (cdr (rt/rt-info sess)))
+         (v (s/parse-int-strict (get info "active_handles"))))
+    (if (null v) (error "bad active_handles") v)))
+
+;; Classifies each value as 1 (+inf), -1 (-inf), or 0 (anything else).
+(def- inf-signs ((xs (list any)) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (inf-signs (cdr xs) (cons (cond
+                                  ((not (num/f64-inf-p x)) 0)
+                                  ((f64> x 0.0) 1)
+                                  (t -1))
+                                acc)))))
+
+;; Compiles 1 / (x * c) both ways, runs it on runtime-resident ones, and returns the inf signs.
+(def- run-recip ((sess rt/RtSession) (c ten/Tensor) (fast-p bool) (label str)) -> (list i64) (!io !fs !net !try)
+  (let* ((n (ten/tensor-numel c))
+         (one (ten/tensor-full '() 'f32 1.0))
+         (f (lambda ((ins any)) -> any (list (ops/t-div one (ops/t-mul (car ins) c)))))
+         (specs (list (list "x" 'f32 (list n))))
+         (rc (if fast-p
+               (frt/ml-compile-fast sess label 1 f specs nil)
+               (frt/ml-compile-plan sess label 1 f specs nil)))
+         (_c (assert-eq (cat label " compiles") 'ok (car rc)))
+         (cg (cdr rc))
+         (x (cdr (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (ten/tensor-ones (list n) 'f32)))))
+         (ro (frt/ml-exec-compiled! sess cg (list x) nil))
+         (_e (assert-eq (cat label " runs") 'ok (car ro)))
+         (out (car (cdr ro)))
+         (got (cdr (xrt/ml-to-host-list! sess out))))
+    (rt/rt-free sess (ten/tensor-rt-handle out))
+    (rt/rt-free sess (ten/tensor-rt-handle x))
+    (frt/ml-free-compiled! sess cg)
+    (inf-signs got nil)))
+
+;; Runs a two-input plan whose second input throws while it is evaluated for upload, after the first
+;; input was uploaded; returns the result tag (err, or threw when the exception escapes).
+(def- run-throwing-input ((sess rt/RtSession)) -> any (!io !fs !net !try)
+  (let* ((f (lambda ((ins any)) -> any (list (ops/t-add (car ins) (car (cdr ins))))))
+         (specs (list (list "x" 'f32 '(4)) (list "y" 'f32 '(4))))
+         (rc (frt/ml-compile-plan sess "r13_throwing_input" 1 f specs nil))
+         (_c (assert-eq "two-input plan compiles" 'ok (car rc)))
+         (cg (cdr rc))
+         (bad (ops/t-reduce-max (ten/tensor-zeros '(4 0) 'f32) 1 nil))
+         (r (xa-try (lambda () (frt/ml-exec-compiled! sess cg (list (ten/tensor-ones '(4) 'f32) bad) nil)))))
+    (frt/ml-free-compiled! sess cg)
+    (if (eq (at r 0) 'ok) (car (at r 1)) 'threw)))
+
+;; Runs the fuse_rt checks on a private CPU runtime (skipped only when no C11 compiler is installed; a daemon that fails
+;; to build fails the check).
+(def- test-fuse-rt () -> bool (!io !fs !fs-ro !net !exec !try)
+  (print "[4] fuse_rt: plan const folding keeps 0.0 and -0.0 apart; failed uploads leak no handles")
+  (let* ((tmp (sh/mktemp-dir "m9-r13-rt"))
+         (built (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil))
+         (_b (if (or (eq (car built) 'ok) (eq (car built) 'no-cc))
+               t
+               (error (cat "fuse_rt signed-zero: alien-ml-rt build failed: " (format-sexp (cdr built)))))))
+    (if (not (eq (car built) 'ok))
+      (print (cat "  [SKIP] fuse_rt signed-zero: " (format-sexp (cdr built))))
+      (let* ((started (rt/rt-start (cdr built) "cpu"))
+             (_s (assert-eq "alien-ml-rt starts" 'ok (car started)))
+             (sess (cdr started))
+             (h0 (live-handles sess))
+             (nz (f64* -1.0 0.0))
+             (mixed (ten/tensor-from-f32-list '(4) (list 0.0 nz 0.0 0.0)))
+             (lead (ten/tensor-from-f32-list '(4) (list nz 0.0 0.0 0.0)))
+             (all-neg (ten/tensor-from-f32-list '(2) (list nz nz)))
+             (all-pos (ten/tensor-from-f32-list '(2) (list 0.0 0.0))))
+        (assert-eq "fast plan, [0, -0, 0, 0]" '(1 -1 1 1) (run-recip sess mixed t "r13_fz_fast_mixed"))
+        (assert-eq "fused plan, [0, -0, 0, 0]" '(1 -1 1 1) (run-recip sess mixed nil "r13_fz_plan_mixed"))
+        (assert-eq "fast plan, [-0, 0, 0, 0]" '(-1 1 1 1) (run-recip sess lead t "r13_fz_fast_lead"))
+        (assert-eq "fused plan, [-0, 0, 0, 0]" '(-1 1 1 1) (run-recip sess lead nil "r13_fz_plan_lead"))
+        (assert-eq "uniform -0 still folds" '(-1 -1) (run-recip sess all-neg t "r13_fz_fast_neg"))
+        (assert-eq "uniform +0 still folds" '(1 1) (run-recip sess all-pos nil "r13_fz_plan_pos"))
+        (assert-eq "throwing second input returns err" 'err (run-throwing-input sess))
+        (assert-eq "no leaked runtime handles" h0 (live-handles sess))
+        (rt/rt-stop sess)
+        (print "  [PASS] fuse_rt signed-zero constants, throwing-input cleanup, and handle accounting")))
+    (sh/rm-rf tmp)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: flash_attn launch grids
+;; ---------------------------------------------------------------------------
+
+;; Runs the flash_attn checks.
+(def- test-flash-attn () -> bool (!io !try)
+  (print "[5] flash_attn: launch grids reject empty batch*heads")
+  (assert-throws "fwd grid rejects bh = 0" "bh (batch * heads)" (xa-try (lambda () (fa/flash-attn-fwd-grid 0 16 4))))
+  (assert-throws "bwd grid rejects bh = -2" "bh (batch * heads)" (xa-try (lambda () (fa/flash-attn-bwd-grid -2 16 4))))
+  (assert-eq "empty sequence launches one idle block per head" '(1 3 1) (fa/flash-attn-fwd-grid 3 0 4))
+  (assert-eq "ragged sequence rounds up" '(3 2 1) (fa/flash-attn-bwd-grid 2 9 4))
+  (let ((kf (fe/parse-kernel (fa/flash-attn-fwd-kernel 3 5 7 t)))
+        (kb (fe/parse-kernel (fa/flash-attn-bwd-kernel 3 5 7 t))))
+    (assert-eq "odd-tile causal fwd parses" 'ok (car kf))
+    (assert-eq "odd-tile causal fwd verifies" 'ok (car (gv/verify-kernel (cdr kf))))
+    (assert-eq "odd-tile causal bwd parses" 'ok (car kb))
+    (assert-eq "odd-tile causal bwd verifies" 'ok (car (gv/verify-kernel (cdr kb)))))
+  (print "  [PASS] flash_attn grid and kernel checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Section 6: defkernel and with-donated-pytree in one program
+;; ---------------------------------------------------------------------------
+
+;; A user function named like the donation collector must not capture the macro expansion.
+(def pytree-list ((a any) (b any)) -> str
+  "CAPTURED")
+
+;; Staged kernel compiled in the same program as with-donated-pytree (failed to compile before).
+(dk/defkernel r13-saxpy
+  ((x (slice f32 global))
+   (y (slice f32 global))
+   (out (slice f32 global mut))
+   (alpha f32)
+   (n i32))
+  (:block (64 1 1))
+  (let ((i i32 (+ (* (bid-x) 64) (tid-x))))
+    (if (< i n)
+      (put! out (cast i64 i) (fma alpha (at x (cast i64 i)) (at y (cast i64 i)))))))
+
+;; Runs the macro checks.
+(def- test-macros () -> bool (!io !try)
+  (print "[6] defkernel + with-donated-pytree: shared program, no capture of list")
+  (assert-true "defkernel builds a verified GirKernel" (ir/girkernel-p (r13-saxpy)))
+  (let* ((a (ten/tensor-ones '(2) 'f32))
+         (b (ten/tensor-zeros '(3) 'f32))
+         (alias-of-a a)
+         (list (lambda ((x any) (y any)) -> str "CAPTURED")))
+    (assert-eq "donating two trees keeps both leaves" 2
+               (pu/with-donated-pytree (plan leaves tdef :donate (a b))
+                 (length leaves)))
+    (assert-throws "live alias through another name is still caught" "ERR_ALIAS_LIVE_INPUT"
+                   (xa-try (lambda ()
+                             (pu/with-donated-pytree (plan2 leaves2 tdef2 :donate (a) :live (b alias-of-a))
+                               0))))
+    (assert-eq "local list binding untouched" "CAPTURED" (funcall list 1 2)))
+  (print "  [PASS] defkernel + with-donated-pytree checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs every round-13 regression section.
+(def main () -> str (!io !fs !fs-ro !net !exec !try)
+  (test-bpe)
+  (test-autograd)
+  (test-gpt2-argmax)
+  (test-fuse-rt)
+  (test-flash-attn)
+  (test-macros)
+  "M9_AUTOGRAD_BPE_R13_ALL_PASSED")

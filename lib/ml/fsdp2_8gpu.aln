@@ -1,0 +1,1118 @@
+;;; lib/ml/fsdp2_8gpu.aln -- 8-GPU FSDP2 (ZeRO-3) & 2D TP4xDP2 LLM Pretraining Engine
+;;;
+;;; Clean additive 8-GPU extension alongside ml.llm_pretrain_4gpu:
+;;;   * Strategies: 'single, 'ddp (DP=1..8), 'tp4dp2 (TP=4 x DP=2), 'tp2dp4 (TP=2 x DP=4),
+;;;     'tp2dp2 (TP=2 x DP=2), and 'fsdp2 (ZeRO-3 full parameter + gradient + optimizer sharding).
+;;;   * FSDP2 (ZeRO-3):
+;;;       - Every parameter buffer (emb, layers 0..L-1, head) is persistently 1/W sharded across
+;;;         all ranks (ps f32 master shard, m/v f32 moment shards, ws model shard, gs grad shard).
+;;;       - Only two double-buffered unsharded layer slots (w-ping[0..1], g-ping[0..1]) are ever
+;;;         allocated, regardless of layer count L (enables real 7B-class 32L d=4096 training on
+;;;         8x 40 GB GPUs where plain DDP requires >110 GB/GPU and OOMs).
+;;;       - Async NCCL_ALLGATHER_ASYNC prefetches layer l+1 (fwd) / l-1 (bwd) on the comm lane
+;;;         overlapped with layer l compute, and async NCCL_REDUCESCATTER_ASYNC scatters layer l
+;;;         gradients overlapped with layer l-1 backward.
+;;;   * Exact loss, global grad-norm, and final parameter parity vs 1-GPU math reference across
+;;;     all strategies (including generalized TP-replicated grad-norm subtraction for any TP >= 2).
+
+(module ml.fsdp2_8gpu
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_xform_ops :as xf)
+  (import ml.cuda_flash_attn :as fa)
+  (import ml.cuda_sampling :as cs)
+  (import ml.cuda_optim :as co)
+  (import ml.cuda_streams :as cst)
+  (import ml.dist_4gpu :as d4)
+  (import ml.llm_pretrain_4gpu :as pt)
+  (import ml.ring_attn_8gpu :as ra)
+  (export model-llama7b model-llama350m-8gpu
+          F8Engine f8engine-p f8engine-sess f8engine-rank f8engine-world f8engine-model f8engine-opts f8engine-st
+          make-f8engine
+          F8Buf f8buf-kind f8buf-layer f8buf-n f8buf-ns f8buf-p f8buf-w f8buf-g f8buf-ps f8buf-ws f8buf-gs f8buf-m f8buf-v
+          fsdp2-init-dist! fsdp2-destroy-dist! fsdp2-dist-for
+          fsdp2-engine-new! fsdp2-engine-free! fsdp2-rebind-dist! fsdp2-sync-shadows! fsdp2-zero-grads!
+          fsdp2-set-batch! fsdp2-step! fsdp2-step-safe! fsdp2-run-steps!
+          fsdp2-read-loss! fsdp2-grad-norm! fsdp2-dump-params-raw! fsdp2-dump-moments-raw!
+          fsdp2-peak-bytes fsdp2-engine-info)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Model Presets & Small Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Real 7B-class Llama-style Transformer: V=32000 D=4096 L=32 H=32 KV=8 FF=14336 (7.24B params).
+  (def model-llama7b () -> pt/PtModel
+    (pt/make-ptmodel 'llama 32000 4096 32 32 8 14336 2048 10000.0 0.00001))
+
+  ;; Medium Llama-355M scaling preset: V=32000 D=1024 L=24 H=16 KV=4 FF=3072.
+  (def model-llama350m-8gpu () -> pt/PtModel
+    (pt/make-ptmodel 'llama 32000 1024 24 16 4 3072 2048 10000.0 0.00001))
+
+  ;; Unwraps an (ok . v) RPC result or raises with context.
+  (def- must ((r (pair sym any)) (ctx str)) -> any !io
+    (if (eq (car r) 'ok) (cdr r) (error (cat "fsdp2_8gpu [" ctx "]: " (str (cdr r))))))
+
+  ;; Rounds n up to a multiple of q.
+  (def- round-up ((n i64) (q i64)) -> i64 (fx* (fx/ (fx+ n (fx- q 1)) q) q))
+
+  ;; 128-element tensor alignment inside a flat parameter buffer.
+  (def- pad128 ((n i64)) -> i64 (round-up n 128))
+
+  ;; Token for element off of slot handle h.
+  (def- at ((h i64) (off i64)) -> str (xf/xf-at h off))
+
+  ;; Allocates a zero-filled CUDA slot.
+  (def- zeros! ((sess rt/RtSession) (dt str) (n i64) (ctx str)) -> i64 (!io !net !try)
+    (must (rt/rt-fill sess dt n (if (or (equal dt "i64") (equal dt "i32")) 0 0.0)) ctx))
+
+  ;; Allocates an uninitialized CUDA slot.
+  (def- alloc! ((sess rt/RtSession) (dt str) (n i64) (ctx str)) -> i64 (!io !net !try)
+    (must (cg/cg-alloc! sess dt n) ctx))
+
+  ;; Queries one integer key from runtime INFO (0 if absent).
+  (def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+    (let ((info (must (rt/rt-info sess) "info")))
+      (if (has info key) (let ((v (s/parse-int-strict (get info key)))) (if (null v) 0 v)) 0)))
+
+  ;; Calls f on each element of xs for effect.
+  (def- (each! !e) ((xs (list any)) (f (fn (any) any !e))) -> any !e
+    (if (null xs) nil (progn (funcall f (car xs)) (each! (cdr xs) f))))
+
+  ;; Maps effectful f over xs preserving order.
+  (def- (map-go! !e) ((xs (list any)) (f (fn (any) any !e)) (acc (list any))) -> (list any) !e
+    (if (null xs) (reverse acc) (map-go! (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+  ;; Builds integer list [a, b).
+  (def- range-go ((a i64) (b i64) (acc (list i64))) -> (list i64)
+    (if (fx>= a b) acc (range-go a (fx- b 1) (cons (fx- b 1) acc))))
+
+  ;; Returns [a, b).
+  (def- range ((a i64) (b i64)) -> (list i64) (range-go a b nil))
+
+  ;; Derived per-rank dimensions for model md at tensor-parallel degree tp.
+  (def- dims ((md pt/PtModel) (tp i64)) -> any
+    (let* ((d (pt/ptmodel-dim md)) (h (pt/ptmodel-heads md)) (kv (pt/ptmodel-kv-heads md))
+           (ff (pt/ptmodel-ffn md)) (dh (fx/ d h)) (hl (fx/ h tp)) (kvl (fx/ kv tp)) (ffl (fx/ ff tp))
+           (gpt (eq (pt/ptmodel-family md) 'gpt))
+           (qkvl (fx* (fx+ hl (fx* 2 kvl)) dh)) (hdl (fx* hl dh))
+           (w1rows (if gpt ffl (fx* 2 ffl)))
+           (o-qkv (pad128 (fx* 2 d)))
+           (o-o (fx+ o-qkv (pad128 (fx* qkvl d))))
+           (o-w1 (fx+ o-o (pad128 (fx* d hdl))))
+           (o-w2 (fx+ o-w1 (pad128 (fx* w1rows d))))
+           (n-layer (round-up (fx+ o-w2 (fx* d ffl)) 512))
+           (v (pt/ptmodel-vocab md))
+           (o-wpe (pad128 (fx* v d)))
+           (n-emb (round-up (if gpt (fx+ o-wpe (fx* (pt/ptmodel-smax md) d)) (fx* v d)) 512))
+           (o-lm (pad128 d))
+           (n-head (round-up (if gpt d (fx+ o-lm (fx* v d))) 512)))
+      (map "d" d "h" h "kv" kv "ff" ff "dh" dh "hl" hl "kvl" kvl "ffl" ffl "gpt" gpt "tp" tp
+           "qkvl" qkvl "hdl" hdl "w1rows" w1rows "o-qkv" o-qkv "o-o" o-o "o-w1" o-w1 "o-w2" o-w2
+           "n-layer" n-layer "v" v "o-wpe" o-wpe "n-emb" n-emb "o-lm" o-lm "n-head" n-head
+           "smax" (pt/ptmodel-smax md) "L" (pt/ptmodel-layers md))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Process Groups (World, TP4xDP2, TP2xDP4, TP2xDP2, FSDP2/DP)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolves TP degree for strategy on world ranks.
+  (def- strategy-tp ((strategy sym) (world i64)) -> i64
+    (cond
+      ((fx<= world 1) 1)
+      ((eq strategy 'tp4dp2) 4)
+      ((eq strategy 'tp2dp4) 2)
+      ((eq strategy 'tp2dp2) 2)
+      (t 1)))
+
+  ;; Creates NCCL world group (pg 0) and, for 2D TP x DP strategies, TP sub-groups (pg 1)
+  ;; and DP sub-groups (pg 2) via DIST_SPLIT.
+  (def fsdp2-init-dist! ((sess rt/RtSession) (rank i64) (world i64) (strategy sym)
+                         (port i64) (tag str)) -> any (!io !fs !net !try)
+    (if (fx<= world 1)
+      (map "world-pg" -1 "tp-pg" -1 "dp-pg" -1 "tp" 1 "tpr" 0 "dp" 1 "dpr" 0 "world" 1 "rank" 0)
+      (let* ((tp (strategy-tp strategy world))
+             (pg (must (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port tag 120000) "dist-init")))
+        (if (fx> tp 1)
+          (let* ((dp (fx/ world tp))
+                 (tpr (fxmod rank tp))
+                 (dpr (fx/ rank tp))
+                 (_t (must (d4/rt-dist-split sess pg 1 dpr tpr) "split tp"))
+                 (_d (must (d4/rt-dist-split sess pg 2 tpr dpr) "split dp")))
+            (map "world-pg" pg "tp-pg" 1 "dp-pg" 2 "tp" tp "tpr" tpr "dp" dp "dpr" dpr
+                 "world" world "rank" rank))
+          (map "world-pg" pg "tp-pg" -1 "dp-pg" pg "tp" 1 "tpr" 0 "dp" world "dpr" rank
+               "world" world "rank" rank)))))
+
+  ;; Destroys the process groups created by fsdp2-init-dist!.
+  (def fsdp2-destroy-dist! ((sess rt/RtSession) (dist any)) -> any (!io !net !try)
+    (if (fx>= (get dist "tp-pg") 0)
+      (progn (must (rt/rt-dist-destroy sess 2) "destroy dp")
+             (must (rt/rt-dist-destroy sess 1) "destroy tp"))
+      nil)
+    (if (fx>= (get dist "world-pg") 0)
+      (must (rt/rt-dist-destroy sess (get dist "world-pg")) "destroy world")
+      nil)
+    t)
+
+  ;; Adapts a 2D mesh view for pure DP/FSDP2 strategies when sharing an initialized world group.
+  (def fsdp2-dist-for ((dist any) (strategy sym)) -> any
+    (let ((tp (strategy-tp strategy (get dist "world"))))
+      (if (or (fx> tp 1) (fx<= (get dist "world") 1))
+        dist
+        (put (put (put (put (put (put dist "tp" 1) "tpr" 0) "tp-pg" -1) "dp" (get dist "world"))
+                  "dpr" (get dist "rank")) "dp-pg" (get dist "world-pg")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine & Buffer Records
+  ;; ---------------------------------------------------------------------------
+
+  ;; Live 8-GPU pretraining engine (FSDP2 / TP4xDP2 / DDP / Single).
+  (struct F8Engine
+    (sess rt/RtSession) (rank i64) (world i64) (model pt/PtModel) (opts pt/PtOpts) (st any))
+
+  ;; Flat parameter buffer record: for FSDP2 p=w=g=0 persistently (only 1/W shards ps/ws/gs/m/v live).
+  (struct F8Buf
+    (kind sym) (layer i64) (n i64) (ns i64)
+    (p i64) (w i64) (g i64)
+    (ps i64) (ws i64) (gs i64) (m i64) (v i64))
+
+  ;; Engine state lookups.
+  (def- eg ((e F8Engine) (k str)) -> any (get (f8engine-st e) k))
+  (def- dv ((e F8Engine) (k str)) -> any (get (eg e "dm") k))
+  (def- es ((e F8Engine)) -> rt/RtSession (f8engine-sess e))
+  (def- sc ((e F8Engine) (k str)) -> any (get (eg e "sc") k))
+  (def- act ((e F8Engine) (l i64)) -> any (nth l (eg e "acts")))
+  (def- buf-emb ((e F8Engine)) -> F8Buf (car (eg e "bufs")))
+  (def- buf-layer ((e F8Engine) (l i64)) -> F8Buf (nth (fx+ l 1) (eg e "bufs")))
+  (def- buf-head ((e F8Engine)) -> F8Buf (nth (fx+ (dv e "L") 1) (eg e "bufs")))
+
+  ;; True iff strategy is FSDP2 (ZeRO-3 full parameter sharding).
+  (def- fsdp2-p ((opts pt/PtOpts)) -> bool (eq (pt/ptopts-strategy opts) 'fsdp2))
+
+  ;; Deterministic tensor seed matching ml.llm_pretrain_4gpu.
+  (def- tseed ((opts pt/PtOpts) (id i64)) -> i64
+    (fx+ (fx* (fxand (pt/ptopts-seed opts) 1048575) 1000003) id))
+
+  ;; Uniform weight init scale for std 0.02.
+  (def- wscale () -> f64 0.034641016151377546)
+
+  ;; Initializes rows [row-off, row-off+r) x c of a global tensor into dst.
+  (def- init-rows! ((sess rt/RtSession) (dst any) (r i64) (c i64) (row-off i64) (seed i64)
+                    (scale f64) (bias f64)) -> any (!io !net !try)
+    (must (pt/pt-init! sess dst r c c row-off 0 c seed scale bias) "init rows"))
+
+  ;; Initializes layer l's parameter buffer (matching llm_pretrain_4gpu bit-for-bit).
+  (def- init-layer! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (l i64) (tpr i64) (p i64))
+    -> any (!io !net !try)
+    (let* ((d (get dm "d")) (dh (get dm "dh")) (h (get dm "h")) (kv (get dm "kv")) (ff (get dm "ff"))
+           (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl")) (hdl (get dm "hdl"))
+           (base (fx+ 100 (fx* l 16))) (ws (wscale))
+           (oq (get dm "o-qkv")) (oo (get dm "o-o")) (o1 (get dm "o-w1")) (o2 (get dm "o-w2")))
+      (init-rows! sess (at p 0) 1 d 0 (tseed opts base) 0.1 1.0)
+      (init-rows! sess (at p d) 1 d 0 (tseed opts (fx+ base 1)) 0.1 1.0)
+      (init-rows! sess (at p oq) hdl d (fx* tpr hdl) (tseed opts (fx+ base 2)) ws 0.0)
+      (init-rows! sess (at p (fx+ oq (fx* hdl d))) (fx* kvl dh) d (fx* tpr (fx* kvl dh))
+                  (tseed opts (fx+ base 3)) ws 0.0)
+      (init-rows! sess (at p (fx+ oq (fx* (fx+ hdl (fx* kvl dh)) d))) (fx* kvl dh) d
+                  (fx* tpr (fx* kvl dh)) (tseed opts (fx+ base 4)) ws 0.0)
+      (must (pt/pt-init! sess (at p oo) d hdl hdl 0 (fx* tpr hdl) (fx* h dh)
+                         (tseed opts (fx+ base 5)) ws 0.0) "init wo")
+      (init-rows! sess (at p o1) ffl d (fx* tpr ffl) (tseed opts (fx+ base 6)) ws 0.0)
+      (if (get dm "gpt")
+        nil
+        (init-rows! sess (at p (fx+ o1 (fx* ffl d))) ffl d (fx* tpr ffl) (tseed opts (fx+ base 7)) ws 0.0))
+      (must (pt/pt-init! sess (at p o2) d ffl ffl 0 (fx* tpr ffl) ff
+                         (tseed opts (fx+ base 8)) ws 0.0) "init w2")))
+
+  ;; Initializes the embedding buffer.
+  (def- init-emb! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (p i64)) -> any (!io !net !try)
+    (init-rows! sess (at p 0) (get dm "v") (get dm "d") 0 (tseed opts 1) (wscale) 0.0)
+    (if (get dm "gpt")
+      (init-rows! sess (at p (get dm "o-wpe")) (get dm "smax") (get dm "d") 0 (tseed opts 2) (wscale) 0.0)
+      nil))
+
+  ;; Initializes the final norm (+ untied LM head) buffer.
+  (def- init-head! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (p i64)) -> any (!io !net !try)
+    (init-rows! sess (at p 0) 1 (get dm "d") 0 (tseed opts 9000) 0.1 1.0)
+    (if (get dm "gpt")
+      nil
+      (init-rows! sess (at p (get dm "o-lm")) (get dm "v") (get dm "d") 0 (tseed opts 9001) (wscale) 0.0)))
+
+  ;; Allocates and initializes one parameter buffer. Under FSDP2, p_tmp is immediately freed after
+  ;; slicing this rank's 1/W shard so peak init memory stays strictly O(N/W + layer).
+  (def- make-buf! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (dist any) (kind sym) (l i64))
+    -> F8Buf (!io !net !try)
+    (let* ((n (cond ((eq kind 'emb) (get dm "n-emb")) ((eq kind 'head) (get dm "n-head")) (t (get dm "n-layer"))))
+           (bf (pt/ptopts-bf16 opts)) (adt (if bf "bf16" "f32"))
+           (f2 (fsdp2-p opts))
+           (world (get dist "world")) (rank (get dist "rank"))
+           (p (zeros! sess "f32" n "init p")))
+      (cond ((eq kind 'emb) (init-emb! sess dm opts p))
+            ((eq kind 'head) (init-head! sess dm opts p))
+            (t (init-layer! sess dm opts l (get dist "tpr") p)))
+      (if f2
+        (let* ((ns (fx/ n world))
+               (ps (alloc! sess "f32" ns "fsdp2 ps"))
+               (_c (must (xf/xf-call! sess "PT_COPY" (list (str ps) (at p (fx* rank ns)) (str ns))) "fsdp2 shard"))
+               (ws (if bf (alloc! sess "bf16" ns "fsdp2 ws") ps))
+               (_w (if bf (must (xf/xf-cast! sess ps ws ns) "fsdp2 cast ws") nil))
+               (_f (must (rt/rt-free sess p) "fsdp2 free init p")))
+          (make-f8buf kind l n ns 0 0 0 ps ws (zeros! sess adt ns "fsdp2 gs")
+                      (zeros! sess "f32" ns "fsdp2 m") (zeros! sess "f32" ns "fsdp2 v")))
+        (let* ((w (if bf (alloc! sess "bf16" n "buf w") p))
+               (_w (if bf (must (xf/xf-cast! sess p w n) "cast w") nil)))
+          (make-f8buf kind l n n p w (zeros! sess adt n "buf g") 0 0 0
+                      (zeros! sess "f32" n "buf m") (zeros! sess "f32" n "buf v"))))))
+
+  ;; Builds layer buffers [l, n).
+  (def- make-layer-bufs! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (dist any) (l i64) (n i64)
+                          (acc (list F8Buf))) -> (list F8Buf) (!io !net !try)
+    (if (fx>= l n)
+      (reverse acc)
+      (make-layer-bufs! sess dm opts dist (fx+ l 1) n (cons (make-buf! sess dm opts dist 'layer l) acc))))
+
+  ;; Builds [emb, layer 0..L-1, head] buffers.
+  (def- make-bufs! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (dist any)) -> (list F8Buf) (!io !net !try)
+    (append (list (make-buf! sess dm opts dist 'emb 0))
+            (append (make-layer-bufs! sess dm opts dist 0 (get dm "L") nil)
+                    (list (make-buf! sess dm opts dist 'head 0)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Activations, Scratch & Transient FSDP2 Ping-Pong Buffers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates the recomputable activation set of one layer.
+  (def- alloc-act-set! ((sess rt/RtSession) (dm any) (adt str) (m i64) (bm i64) (s-len i64) (flash bool))
+    -> any (!io !net !try)
+    (let* ((d (get dm "d")) (dh (get dm "dh")) (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl"))
+           (rows (fx* bm (fx* hl s-len))) (nq (fx* rows dh)) (nkv (fx* bm (fx* kvl (fx* s-len dh))))
+           (gpt (get dm "gpt"))
+           (base (map "q" (alloc! sess adt nq "q") "k" (alloc! sess adt nkv "k") "v" (alloc! sess adt nkv "v")
+                      "o" (alloc! sess adt nq "o") "om" (alloc! sess adt (fx* m (get dm "hdl")) "om")
+                      "x1" (alloc! sess "f32" (fx* m d) "x1") "h2" (alloc! sess adt (fx* m d) "h2")
+                      "inv2" (if gpt 0 (alloc! sess "f32" m "inv2"))
+                      "a1" (alloc! sess adt (fx* m (get dm "w1rows")) "a1")
+                      "a2" (alloc! sess adt (fx* m ffl) "a2"))))
+      (if flash
+        (put (put (put base "lse" (alloc! sess "f32" rows "lse")) "nrm" (alloc! sess "f32" (fx* 2 rows) "nrm")) "p" 0)
+        (put (put (put base "p" (alloc! sess adt (fx* rows s-len) "p")) "lse" 0) "nrm" 0))))
+
+  ;; Allocates saved input tensors of one layer.
+  (def- alloc-input! ((sess rt/RtSession) (dm any) (adt str) (m i64)) -> any (!io !net !try)
+    (map "x" (alloc! sess "f32" (fx* m (get dm "d")) "x") "h1" (alloc! sess adt (fx* m (get dm "d")) "h1")
+         "inv1" (if (get dm "gpt") 0 (alloc! sess "f32" m "inv1"))))
+
+  ;; Merges keys of src into dst.
+  (def- merge-map ((dst any) (src any) (ks (list any))) -> any
+    (if (null ks) dst (merge-map (put dst (car ks) (get src (car ks))) src (cdr ks))))
+
+  ;; True iff layer l is activation-checkpointed.
+  (def- ckpt-p ((opts pt/PtOpts) (l i64)) -> bool
+    (and (fx> (pt/ptopts-ckpt-every opts) 0) (fx= (fxmod l (pt/ptopts-ckpt-every opts)) 0)))
+
+  ;; Allocates per-layer activation maps [l, n).
+  (def- alloc-acts! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (adt str) (m i64) (bm i64)
+                     (shared any) (l i64) (n i64) (acc (list any))) -> (list any) (!io !net !try)
+    (if (fx>= l n)
+      (reverse acc)
+      (let* ((inp (alloc-input! sess dm adt m))
+             (rest (if (ckpt-p opts l) shared (alloc-act-set! sess dm adt m bm (pt/ptopts-seq opts) (pt/ptopts-flash opts))))
+             (a (put (merge-map inp rest (map-keys rest)) "ckpt" (ckpt-p opts l))))
+        (alloc-acts! sess dm opts adt m bm shared (fx+ l 1) n (cons a acc)))))
+
+  ;; Allocates shared scratch slots (activations, grad temporaries, tokens, loss).
+  (def- alloc-scratch! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (adt str) (m i64) (bm i64)
+                        (b-local i64)) -> any (!io !net !try)
+    (let* ((d (get dm "d")) (dh (get dm "dh")) (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl"))
+           (s-len (pt/ptopts-seq opts)) (rows (fx* bm (fx* hl s-len)))
+           (nq (fx* rows dh)) (nkv (fx* bm (fx* kvl (fx* s-len dh))))
+           (bf (pt/ptopts-bf16 opts)) (gpt (get dm "gpt")) (nm (pt/ptopts-n-micro opts))
+           (dx (alloc! sess "f32" (fx* m d) "dx")))
+      (map "qkv" (alloc! sess adt (fx* m (get dm "qkvl")) "qkv")
+           "ao" (alloc! sess adt (fx* m d) "ao") "mo" (alloc! sess adt (fx* m d) "mo")
+           "logits" (alloc! sess adt (fx* m (get dm "v")) "logits")
+           "nll" (alloc! sess "f32" m "nll")
+           "loss" (zeros! sess "f32" 1 "loss")
+           "loss1" (if (fx> nm 1) (zeros! sess "f32" 1 "loss1") 0)
+           "one" (if (fx> nm 1) (must (rt/rt-fill sess 'f32 1 1.0) "one") 0)
+           "dx" dx "dxl" (if bf (alloc! sess "bf16" (fx* m d) "dxl") dx)
+           "dh" (alloc! sess adt (fx* m d) "dh") "da" (alloc! sess adt (fx* m ffl) "da")
+           "dgu" (alloc! sess adt (fx* m (get dm "w1rows")) "dgu")
+           "dom" (alloc! sess adt (fx* m (get dm "hdl")) "dom")
+           "dO" (alloc! sess adt nq "dO") "dQ" (alloc! sess "f32" nq "dQ")
+           "dK" (alloc! sess "f32" nkv "dK") "dV" (alloc! sess "f32" nkv "dV")
+           "delta" (alloc! sess "f32" rows "delta")
+           "dqkv" (alloc! sess adt (fx* m (get dm "qkvl")) "dqkv")
+           "ng" (if bf (zeros! sess "f32" (fx* (fx+ (fx* 2 (get dm "L")) 1) d) "ng") 0)
+           "dE" (if bf (zeros! sess "f32" (get dm "n-emb") "dE") 0)
+           "ids" (zeros! sess "i64" (fx* b-local s-len) "ids")
+           "tgt" (zeros! sess "i64" (fx* b-local s-len) "tgt")
+           "xL" (alloc! sess "f32" (fx* m d) "xL") "hf" (alloc! sess adt (fx* m d) "hf")
+           "invf" (if gpt 0 (alloc! sess "f32" m "invf")))))
+
+  ;; Allocates constant-size O(1) double-buffered FSDP2 unsharded working slots and events.
+  (def- alloc-fsdp2-work! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (world i64)) -> any (!io !net !try)
+    (let* ((adt (if (pt/ptopts-bf16 opts) "bf16" "f32"))
+           (nl (get dm "n-layer")) (ne (get dm "n-emb")) (nh (get dm "n-head"))
+           (nm (pt/ptopts-n-micro opts)) (nsl (fx/ nl world)) (nse (fx/ ne world)) (nsh (fx/ nh world)))
+      (map "w0" (alloc! sess adt nl "f2 w0") "w1" (alloc! sess adt nl "f2 w1")
+           "g0" (zeros! sess adt nl "f2 g0") "g1" (zeros! sess adt nl "f2 g1")
+           "w-emb" (alloc! sess adt ne "f2 w_emb") "g-emb" (zeros! sess adt ne "f2 g_emb")
+           "w-head" (alloc! sess adt nh "f2 w_head") "g-head" (zeros! sess adt nh "f2 g_head")
+           "gs-tmp0" (if (fx> nm 1) (alloc! sess adt nsl "f2 gs_tmp0") 0)
+           "gs-tmp1" (if (fx> nm 1) (alloc! sess adt nsl "f2 gs_tmp1") 0)
+           "gs-tmp-e" (if (fx> nm 1) (alloc! sess adt nse "f2 gs_tmp_e") 0)
+           "gs-tmp-h" (if (fx> nm 1) (alloc! sess adt nsh "f2 gs_tmp_h") 0)
+           "ev-ag0" (must (cst/event-create-flags! sess 2) "ev_ag0")
+           "ev-ag1" (must (cst/event-create-flags! sess 2) "ev_ag1")
+           "ev-ag-e" (must (cst/event-create-flags! sess 2) "ev_ag_e")
+           "ev-ag-h" (must (cst/event-create-flags! sess 2) "ev_ag_h")
+           "ev-wd0" (must (cst/event-create-flags! sess 2) "ev_wd0")
+           "ev-wd1" (must (cst/event-create-flags! sess 2) "ev_wd1")
+           "ev-rs0" (must (cst/event-create-flags! sess 2) "ev_rs0")
+           "ev-rs1" (must (cst/event-create-flags! sess 2) "ev_rs1")
+           "ev-rs-h" (must (cst/event-create-flags! sess 2) "ev_rs_h"))))
+
+  ;; Returns the active unsharded weight handle for buffer (emb, layer l, or head).
+  (def- active-w ((e F8Engine) (kind sym) (l i64)) -> i64
+    (cond
+      ((fsdp2-p (f8engine-opts e))
+       (let ((fw (eg e "f2")))
+         (cond ((eq kind 'emb) (get fw "w-emb"))
+               ((eq kind 'head) (get fw "w-head"))
+               ((fx= (fxmod l 2) 0) (get fw "w0"))
+               (t (get fw "w1")))))
+      ((eq kind 'emb) (f8buf-w (buf-emb e)))
+      ((eq kind 'head) (f8buf-w (buf-head e)))
+      (t (f8buf-w (buf-layer e l)))))
+
+  ;; Returns the active unsharded gradient handle for buffer (emb, layer l, or head).
+  (def- active-g ((e F8Engine) (kind sym) (l i64)) -> i64
+    (cond
+      ((fsdp2-p (f8engine-opts e))
+       (let ((fw (eg e "f2")))
+         (cond ((eq kind 'emb) (get fw "g-emb"))
+               ((eq kind 'head) (get fw "g-head"))
+               ((fx= (fxmod l 2) 0) (get fw "g0"))
+               (t (get fw "g1")))))
+      ((eq kind 'emb) (f8buf-g (buf-emb e)))
+      ((eq kind 'head) (f8buf-g (buf-head e)))
+      (t (f8buf-g (buf-layer e l)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compute Emitters (Shared by FSDP2, TP4xDP2, DDP, Single)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Linear forward Y = X @ W^T.
+  (def- lin-fwd! ((e F8Engine) (x any) (w any) (y any) (m i64) (n i64) (k i64) (ep str) (aux any))
+    -> any (!io !net !try)
+    (must (pt/pt-lt-gemm! (es e) ep x w y m n k nil t 1.0 0.0 nil aux) (cat "lin fwd " ep)))
+
+  ;; Linear backward dX = dY @ W.
+  (def- lin-dx! ((e F8Engine) (dy any) (w any) (dx any) (m i64) (n i64) (k i64) (ep str) (aux any))
+    -> any (!io !net !try)
+    (must (pt/pt-lt-gemm! (es e) ep dy w dx m k n nil nil 1.0 0.0 nil aux) (cat "lin dx " ep)))
+
+  ;; Linear backward dW += dY^T @ X.
+  (def- lin-dw! ((e F8Engine) (dy any) (x any) (dw any) (m i64) (n i64) (k i64)) -> any (!io !net !try)
+    (must (pt/pt-lt-gemm! (es e) "none" dy x dw n k m t nil 1.0 1.0 nil nil) "lin dw"))
+
+  ;; Norm-weight f32 gradient token for layer l (l = L is final norm).
+  (def- ng-tok ((e F8Engine) (l i64) (off i64)) -> any
+    (cond
+      ((pt/ptopts-bf16 (f8engine-opts e))
+       (at (sc e "ng") (fx+ (fx* l (fx* 2 (dv e "d"))) off)))
+      ((fx= l (dv e "L")) (at (active-g e 'head 0) off))
+      (t (at (active-g e 'layer l) off))))
+
+  ;; Norm backward (supports D <= 2048 fast kernel and D <= 8192 such as 7B D=4096).
+  (def- norm-bwd! ((e F8Engine) (dy any) (x any) (w any) (inv any) (dres any) (dw any)) -> any (!io !net !try)
+    (let* ((sess (es e)) (m (eg e "m")) (d (dv e "d")) (bf (pt/ptopts-bf16 (f8engine-opts e)))
+           (dx (sc e "dx")) (dx2 (if bf (sc e "dxl") nil)))
+      (cond
+        ((fx<= d 2048)
+         (must (pt/pt-norm-bwd! sess (if (dv e "gpt") "ln" "rms") dy x w (if (dv e "gpt") nil inv)
+                                dres dx dx2 dw m d (pt/ptmodel-eps (f8engine-model e)) t) "norm bwd"))
+        ((dv e "gpt")
+         (must (pt/pt-ln-bwd! sess dy x w dres dx dx2 dw m d (pt/ptmodel-eps (f8engine-model e)) t) "ln bwd"))
+        (t (must (xf/xf-rmsnorm-bwd! sess dy x w inv dres dx dx2 dw m d t) "rms bwd")))))
+
+  ;; Embedding forward + layer-0 input norm.
+  (def- emit-emb-fwd! ((e F8Engine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a0 (act e 0)) (we (active-w e 'emb 0)) (w0 (active-w e 'layer 0))
+           (m (eg e "m")) (d (dv e "d")) (s-len (pt/ptopts-seq (f8engine-opts e)))
+           (eps (pt/ptmodel-eps (f8engine-model e))))
+      (if (dv e "gpt")
+        (progn
+          (must (xf/xf-embed-fwd-v! sess we (eg e "ids-mb") (at we (dv e "o-wpe")) (get a0 "x")
+                                    m d s-len s-len nil (dv e "v") (dv e "smax")) "embed")
+          (must (xf/xf-layernorm-fwd! sess (get a0 "x") nil nil (at w0 0) nil nil (get a0 "h1") m d eps) "ln1 0"))
+        (progn
+          (must (xf/xf-embed-fwd-v! sess we (eg e "ids-mb") nil (get a0 "x") m d s-len s-len nil (dv e "v") 0) "embed")
+          (must (xf/xf-rmsnorm-fwd! sess (get a0 "x") (at w0 0) (get a0 "h1") (get a0 "inv1") m d eps) "rms1 0")))))
+
+  ;; Layer l attention forward -> ao.
+  (def- emit-attn-fwd! ((e F8Engine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (w (active-w e 'layer l)) (m (eg e "m")) (bm (eg e "bm"))
+           (s-len (pt/ptopts-seq (f8engine-opts e))) (d (dv e "d")) (dh (dv e "dh")) (hl (dv e "hl"))
+           (kvl (dv e "kvl")) (qkvl (dv e "qkvl")) (hdl (dv e "hdl")) (qkv (sc e "qkv"))
+           (scale (f64/ 1.0 (f64sqrt (f64 dh)))))
+      (lin-fwd! e (get a "h1") (at w (dv e "o-qkv")) qkv m qkvl d "none" nil)
+      (if (dv e "gpt")
+        (must (xf/xf-rope-fwd! sess (list qkv (at qkv hdl) (at qkv (fx* 2 hdl)))
+                               (list (get a "q") (get a "k") (get a "v")) nil nil bm s-len hl dh 0 0 qkvl 1 0 nil 0)
+              "split qkv")
+        (progn
+          (must (xf/xf-rope-fwd! sess (list qkv nil nil) (list (get a "q") nil nil)
+                                 (eg e "cos") (eg e "sin") bm s-len hl dh 1 0 qkvl 1 0 nil 0) "rope q")
+          (must (xf/xf-rope-fwd! sess (list (at qkv hdl) (at qkv (fx+ hdl (fx* kvl dh))) nil)
+                                 (list (get a "k") (get a "v") nil) (eg e "cos") (eg e "sin")
+                                 bm s-len kvl dh 1 0 qkvl 1 0 nil 0) "rope kv")))
+      (if (and (pt/ptopts-bf16 (f8engine-opts e)) (fx>= s-len 64) (or (fx= dh 64) (fx= dh 128)))
+        (must (fa/flash-attn-train-fwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (get a "lse")
+                                        (get a "nrm") bm hl kvl s-len s-len dh scale t) "fa train fwd")
+        (must (fa/flash-attn-fwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (get a "lse")
+                                  (get a "nrm") bm hl kvl s-len s-len dh scale t) "fa fwd"))
+      (must (xf/xf-rope-fwd! sess (list (get a "o") nil nil) (list (get a "om") nil nil)
+                             nil nil bm s-len hl dh 0 1 0 0 hdl nil 0) "merge heads")
+      (lin-fwd! e (get a "om") (at w (dv e "o-o")) (sc e "ao") m d hdl "none" nil)))
+
+  ;; Layer l MLP forward -> mo.
+  (def- emit-mlp-fwd! ((e F8Engine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (w (active-w e 'layer l)) (m (eg e "m")) (d (dv e "d"))
+           (ffl (dv e "ffl")) (eps (pt/ptmodel-eps (f8engine-model e))) (o1 (dv e "o-w1")))
+      (if (dv e "gpt")
+        (progn
+          (must (xf/xf-layernorm-fwd! sess (get a "x") (sc e "ao") nil (at w d) nil (get a "x1") (get a "h2") m d eps) "ln2")
+          (if (pt/ptopts-fuse-epi (f8engine-opts e))
+            (lin-fwd! e (get a "h2") (at w o1) (get a "a2") m ffl d "gelu_aux" (get a "a1"))
+            (progn (lin-fwd! e (get a "h2") (at w o1) (get a "a1") m ffl d "none" nil)
+                   (must (xf/xf-gelu-fwd! sess (get a "a1") nil (get a "a2") m ffl t) "gelu"))))
+        (progn
+          (must (xf/xf-residual-rmsnorm-fwd! sess (get a "x") (sc e "ao") nil (at w d)
+                                             (get a "x1") (get a "h2") (get a "inv2") m d eps) "rms2")
+          (lin-fwd! e (get a "h2") (at w o1) (get a "a1") m (fx* 2 ffl) d "none" nil)
+          (must (cs/cs-swiglu-fwd! sess (get a "a1") (get a "a2") m ffl 0) "swiglu")))
+      (lin-fwd! e (get a "a2") (at w (dv e "o-w2")) (sc e "mo") m d ffl "none" nil)))
+
+  ;; Layer l residual + next layer's norm1 (or final norm).
+  (def- emit-next-norm! ((e F8Engine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (m (eg e "m")) (d (dv e "d")) (eps (pt/ptmodel-eps (f8engine-model e)))
+           (last (fx= l (fx- (dv e "L") 1)))
+           (nx (if last (sc e "xL") (get (act e (fx+ l 1)) "x")))
+           (nh (if last (sc e "hf") (get (act e (fx+ l 1)) "h1")))
+           (ni (if last (sc e "invf") (get (act e (fx+ l 1)) "inv1")))
+           (nw (if last (at (active-w e 'head 0) 0) (at (active-w e 'layer (fx+ l 1)) 0))))
+      (if (dv e "gpt")
+        (must (xf/xf-layernorm-fwd! sess (get a "x1") (sc e "mo") nil nw nil nx nh m d eps) "ln next")
+        (must (xf/xf-residual-rmsnorm-fwd! sess (get a "x1") (sc e "mo") nil nw nx nh ni m d eps) "rms next"))))
+
+  ;; LM head forward + fused cross-entropy + head backward.
+  (def- emit-head! ((e F8Engine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (opts (f8engine-opts e)) (bf (pt/ptopts-bf16 opts)) (m (eg e "m")) (d (dv e "d"))
+           (v (dv e "v")) (wh (active-w e 'head 0)) (gh (active-g e 'head 0)) (gpt (dv e "gpt"))
+           (lm-w (if gpt (active-w e 'emb 0) (at wh (dv e "o-lm"))))
+           (logits (sc e "logits")) (hf (sc e "hf")) (nm (pt/ptopts-n-micro opts))
+           (loss-tok (if (fx> nm 1) (sc e "loss1") (sc e "loss"))))
+      (lin-fwd! e hf lm-w logits m v d "none" nil)
+      (must (pt/pt-xent! sess logits (eg e "tgt-mb") logits (sc e "nll") loss-tok m v (f64/ 1.0 (f64 nm))) "xent")
+      (if (fx> nm 1)
+        (must (xf/xf-gemm! sess (sc e "loss1") (sc e "one") (sc e "loss") 1 1 1 1 nil nil -1 -1 -1 -1 -1 -1
+                           (f64/ 1.0 (f64 nm)) 1.0) "loss acc")
+        nil)
+      (lin-dx! e logits lm-w (sc e "dh") m v d "none" nil)
+      (cond
+        ((not gpt) (lin-dw! e logits hf (at gh (dv e "o-lm")) m v d))
+        (bf (must (xf/xf-gemm! sess logits hf (sc e "dE") 1 v d m t nil -1 -1 -1 -1 -1 -1 1.0 1.0) "tied lm dW"))
+        (t (lin-dw! e logits hf (active-g e 'emb 0) m v d)))
+      (norm-bwd! e (sc e "dh") (sc e "xL") (at wh 0) (sc e "invf") nil (ng-tok e (dv e "L") 0))
+      (if bf (must (xf/xf-cast! sess (ng-tok e (dv e "L") 0) (at gh 0) d) "cast ngf") nil)))
+
+  ;; Layer l MLP backward -> dh.
+  (def- emit-mlp-bwd! ((e F8Engine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (w (active-w e 'layer l)) (gr (active-g e 'layer l))
+           (m (eg e "m")) (d (dv e "d")) (ffl (dv e "ffl")) (dxl (sc e "dxl")) (da (sc e "da"))
+           (dgu (sc e "dgu")) (gpt (dv e "gpt"))
+           (fused (and gpt (pt/ptopts-fuse-epi (f8engine-opts e)))) (o1 (dv e "o-w1")) (o2 (dv e "o-w2")))
+      (if fused
+        (lin-dx! e dxl (at w o2) da m d ffl "dgelu" (get a "a1"))
+        (lin-dx! e dxl (at w o2) da m d ffl "none" nil))
+      (lin-dw! e dxl (get a "a2") (at gr o2) m d ffl)
+      (cond (fused nil)
+            (gpt (must (xf/xf-gelu-bwd! sess (get a "a1") nil da dgu nil m ffl t nil) "gelu bwd"))
+            (t (must (cs/cs-swiglu-bwd! sess (get a "a1") da dgu m ffl 0) "swiglu bwd")))
+      (let ((dp (if fused da dgu)) (rows1 (dv e "w1rows")))
+        (lin-dx! e dp (at w o1) (sc e "dh") m rows1 d "none" nil)
+        (lin-dw! e dp (get a "h2") (at gr o1) m rows1 d))))
+
+  ;; Layer l norm2 + attention backward -> dh.
+  (def- emit-attn-bwd! ((e F8Engine) (l i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (a (act e l)) (w (active-w e 'layer l)) (gr (active-g e 'layer l))
+           (m (eg e "m")) (bm (eg e "bm")) (s-len (pt/ptopts-seq (f8engine-opts e))) (d (dv e "d"))
+           (dh (dv e "dh")) (hl (dv e "hl")) (kvl (dv e "kvl")) (qkvl (dv e "qkvl")) (hdl (dv e "hdl"))
+           (dxl (sc e "dxl")) (dqkv (sc e "dqkv")) (scale (f64/ 1.0 (f64sqrt (f64 dh)))))
+      (norm-bwd! e (sc e "dh") (get a "x1") (at w d) (get a "inv2") (sc e "dx") (ng-tok e l d))
+      (lin-dx! e dxl (at w (dv e "o-o")) (sc e "dom") m d hdl "none" nil)
+      (lin-dw! e dxl (get a "om") (at gr (dv e "o-o")) m d hdl)
+      (must (xf/xf-rope-fwd! sess (list (sc e "dom") nil nil) (list (sc e "dO") nil nil)
+                             nil nil bm s-len hl dh 0 0 hdl 1 0 nil 0) "split dO")
+      (if (and (pt/ptopts-bf16 (f8engine-opts e)) (fx>= s-len 64) (or (fx= dh 64) (fx= dh 128)))
+        (must (fa/flash-attn-train-bwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (sc e "dO")
+                                        (get a "nrm") (sc e "delta") (sc e "dQ") (sc e "dK") (sc e "dV")
+                                        bm hl kvl s-len s-len dh scale t) "fa train bwd")
+        (must (fa/flash-attn-bwd! sess (get a "q") (get a "k") (get a "v") (get a "o") (sc e "dO")
+                                  (get a "nrm") (sc e "delta") (sc e "dQ") (sc e "dK") (sc e "dV")
+                                  bm hl kvl s-len s-len dh scale t) "fa bwd"))
+      (if (dv e "gpt")
+        (must (xf/xf-rope-bwd! sess (list (sc e "dQ") (sc e "dK") (sc e "dV"))
+                               (list dqkv (at dqkv hdl) (at dqkv (fx* 2 hdl)))
+                               nil nil bm s-len hl dh 0 1 0 0 qkvl nil 0) "merge dqkv")
+        (progn
+          (must (xf/xf-rope-bwd! sess (list (sc e "dQ") nil nil) (list dqkv nil nil)
+                                 (eg e "cos") (eg e "sin") bm s-len hl dh 1 1 0 0 qkvl nil 0) "rope bwd q")
+          (must (xf/xf-rope-bwd! sess (list (sc e "dK") (sc e "dV") nil)
+                                 (list (at dqkv hdl) (at dqkv (fx+ hdl (fx* kvl dh))) nil)
+                                 (eg e "cos") (eg e "sin") bm s-len kvl dh 1 1 0 0 qkvl nil 0) "rope bwd kv")))
+      (lin-dx! e dqkv (at w (dv e "o-qkv")) (sc e "dh") m qkvl d "none" nil)
+      (lin-dw! e dqkv (get a "h1") (at gr (dv e "o-qkv")) m qkvl d)))
+
+  ;; Layer l norm1 backward + bf16 norm-grad cast.
+  (def- emit-norm1-bwd! ((e F8Engine) (l i64)) -> any (!io !net !try)
+    (let ((a (act e l)) (w (active-w e 'layer l)) (gr (active-g e 'layer l)) (d (dv e "d")))
+      (norm-bwd! e (sc e "dh") (get a "x") (at w 0) (get a "inv1") (sc e "dx") (ng-tok e l 0))
+      (if (pt/ptopts-bf16 (f8engine-opts e))
+        (must (xf/xf-cast! (es e) (ng-tok e l 0) (at gr 0) (fx* 2 d)) "cast ng")
+        nil)))
+
+  ;; Embedding backward + bf16 cast.
+  (def- emit-emb-bwd! ((e F8Engine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (bf (pt/ptopts-bf16 (f8engine-opts e))) (m (eg e "m")) (d (dv e "d"))
+           (s-len (pt/ptopts-seq (f8engine-opts e))) (ge (active-g e 'emb 0))
+           (de (if bf (sc e "dE") ge)))
+      (must (xf/xf-embed-bwd-v! sess (sc e "dx") (eg e "ids-mb") de m d s-len s-len t (dv e "v")) "embed bwd")
+      (if (dv e "gpt")
+        (must (xf/xf-embed-bwd-v! sess (sc e "dx") (eg e "pos") (at de (dv e "o-wpe")) m d s-len s-len t (dv e "smax")) "pos bwd")
+        nil)
+      (if bf (must (xf/xf-cast! sess de ge (dv e "n-emb")) "cast dE") nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Async Communication & FSDP2 Step Execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Async AllReduce of slot h on pg after compute stream work.
+  (def- comm-ar! ((e F8Engine) (pg i64) (h i64) (op str)) -> any (!io !net !try)
+    (must (cst/event-record! (es e) (eg e "e-ready") -2) "rec ready")
+    (must (cst/nccl-allreduce-async! (es e) pg h h op (eg e "e-ready") 0) "ar async"))
+
+  ;; Joins compute stream to all pending comm lanes.
+  (def- comm-join! ((e F8Engine)) -> any (!io !net !try)
+    (must (cst/event-record! (es e) (eg e "e-done") -1) "rec done")
+    (must (cst/stream-wait-event! (es e) -2 (eg e "e-done")) "wait done"))
+
+  ;; Stream-ordered TP activation AllReduce of [m, d] partial.
+  (def- comm-tp-ar! ((e F8Engine) (h i64)) -> any (!io !net !try)
+    (if (fx> (dv e "tp") 1)
+      (must (xf/xf-call! (es e) "PT_AR_RANGE"
+                         (list (str (get (eg e "dist") "tp-pg")) (str h)
+                               (str (fx* (eg e "m") (dv e "d"))) "sum" "0")) "tp ar")
+      nil))
+
+  ;; Copies micro-batch mb token slices into active micro-batch slots.
+  (def- load-micro! ((e F8Engine) (mb i64)) -> any (!io !net !try)
+    (let ((sess (es e)) (m (eg e "m")))
+      (if (fx> (pt/ptopts-n-micro (f8engine-opts e)) 1)
+        (progn
+          (must (xf/xf-call! sess "PT_COPY" (list (str (eg e "ids-mb")) (at (sc e "ids") (fx* mb m)) (str m))) "load ids")
+          (must (xf/xf-call! sess "PT_COPY" (list (str (eg e "tgt-mb")) (at (sc e "tgt") (fx* mb m)) (str m))) "load tgt")
+          (if (fx= mb 0) (must (xf/xf-zero! sess (sc e "loss") 1) "zero loss") nil))
+        nil)))
+
+  ;; FSDP2 forward loop over layers [l, L) with double-buffered async AllGather prefetch.
+  (def- fsdp2-fwd-layers! ((e F8Engine) (l i64) (nlay i64)) -> any (!io !net !try)
+    (if (fx>= l nlay)
+      nil
+      (let* ((sess (es e)) (fw (eg e "f2")) (pg (get (eg e "dist") "world-pg"))
+             (cur (fxmod l 2)) (nxt (fx- 1 cur))
+             (ev-wd-cur (if (fx= cur 0) (get fw "ev-wd0") (get fw "ev-wd1")))
+             (ev-wd-nxt (if (fx= nxt 0) (get fw "ev-wd0") (get fw "ev-wd1")))
+             (ev-ag-nxt (if (fx= nxt 0) (get fw "ev-ag0") (get fw "ev-ag1")))
+             (w-nxt (if (fx= nxt 0) (get fw "w0") (get fw "w1"))))
+        ;; Prefetch layer l+1 (or head on last layer) overlapped with layer l compute.
+        (if (fx< (fx+ l 1) nlay)
+          (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-layer e (fx+ l 1))) w-nxt
+                                       (if (fx>= l 1) ev-wd-nxt (eg e "e-ready")) ev-ag-nxt) "f2 ag fwd next")
+          (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-head e)) (get fw "w-head")
+                                       (eg e "e-ready") (get fw "ev-ag-h")) "f2 ag fwd head"))
+        (emit-attn-fwd! e l)
+        (emit-mlp-fwd! e l)
+        ;; Wait for next layer's (or head's) weights before emit-next-norm! reads its norm weight.
+        (if (fx< (fx+ l 1) nlay)
+          (must (cst/stream-wait-event! sess 0 ev-ag-nxt) "f2 wait ag next")
+          (must (cst/stream-wait-event! sess 0 (get fw "ev-ag-h")) "f2 wait ag head"))
+        (emit-next-norm! e l)
+        (must (cst/event-record! sess ev-wd-cur 0) "f2 rec wd cur")
+        (fsdp2-fwd-layers! e (fx+ l 1) nlay))))
+
+  ;; FSDP2 backward loop over layers l down to 0 with overlapped AllGather prefetch + ReduceScatter.
+  (def- fsdp2-bwd-layers! ((e F8Engine) (l i64) (nlay i64) (mb i64)) -> any (!io !net !try)
+    (if (fx< l 0)
+      nil
+      (let* ((sess (es e)) (fw (eg e "f2")) (pg (get (eg e "dist") "world-pg"))
+             (nm (pt/ptopts-n-micro (f8engine-opts e)))
+             (cur (fxmod l 2)) (nxt (fx- 1 cur))
+             (ev-ag-cur (if (fx= cur 0) (get fw "ev-ag0") (get fw "ev-ag1")))
+             (ev-ag-nxt (if (fx= nxt 0) (get fw "ev-ag0") (get fw "ev-ag1")))
+             (ev-wd-cur (if (fx= cur 0) (get fw "ev-wd0") (get fw "ev-wd1")))
+             (ev-wd-nxt (if (fx= nxt 0) (get fw "ev-wd0") (get fw "ev-wd1")))
+             (ev-rs-cur (if (fx= cur 0) (get fw "ev-rs0") (get fw "ev-rs1")))
+             (w-nxt (if (fx= nxt 0) (get fw "w0") (get fw "w1")))
+             (g-cur (if (fx= cur 0) (get fw "g0") (get fw "g1")))
+             (gs-dst (if (fx> nm 1) (if (fx= cur 0) (get fw "gs-tmp0") (get fw "gs-tmp1"))
+                                    (f8buf-gs (buf-layer e l)))))
+        ;; Wait for layer l weights (last layer L-1 is already resident in w-ping from forward!).
+        (if (fx< l (fx- nlay 1))
+          (must (cst/stream-wait-event! sess 0 ev-ag-cur) "f2 bwd wait ag")
+          nil)
+        ;; Prefetch layer l-1 overlapped with layer l recompute + backward.
+        (if (fx> l 0)
+          (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-layer e (fx- l 1))) w-nxt
+                                       (if (fx< l (fx- nlay 1)) ev-wd-nxt 0) ev-ag-nxt) "f2 bwd ag prev")
+          nil)
+        ;; Ensure previous ReduceScatter on g-ping[cur] (from layer l+2) completed before zeroing.
+        (if (fx<= (fx+ l 2) (fx- nlay 1))
+          (must (cst/stream-wait-event! sess 0 ev-rs-cur) "f2 bwd wait rs")
+          nil)
+        (must (xf/xf-zero! sess g-cur (dv e "n-layer")) "f2 zero g_cur")
+        (if (pt/ptopts-bf16 (f8engine-opts e))
+          (must (xf/xf-zero! sess (ng-tok e l 0) (fx* 2 (dv e "d"))) "f2 zero ng_l")
+          nil)
+        (if (get (act e l) "ckpt")
+          (progn (emit-attn-fwd! e l) (emit-mlp-fwd! e l))
+          nil)
+        (emit-mlp-bwd! e l)
+        (emit-attn-bwd! e l)
+        (emit-norm1-bwd! e l)
+        (must (cst/event-record! sess ev-wd-cur 0) "f2 bwd rec wd")
+        (must (cst/shm-dma-rs-async! sess pg g-cur gs-dst ev-wd-cur ev-rs-cur) "f2 rs layer")
+        (if (fx> nm 1)
+          (progn
+            (must (cst/stream-wait-event! sess 0 ev-rs-cur) "f2 wait rs micro")
+            (must (ra/scale8-add-inplace! sess (f8buf-gs (buf-layer e l)) gs-dst (f8buf-ns (buf-layer e l)))
+                  "f2 acc gs micro"))
+          nil)
+        (fsdp2-bwd-layers! e (fx- l 1) nlay mb))))
+
+  ;; Runs one FSDP2 micro-batch forward + backward with double-buffered AllGather & ReduceScatter.
+  (def- fsdp2-micro! ((e F8Engine) (mb i64)) -> any (!io !net !try)
+    (let* ((sess (es e)) (fw (eg e "f2")) (pg (get (eg e "dist") "world-pg"))
+           (nlay (dv e "L")) (nm (pt/ptopts-n-micro (f8engine-opts e)))
+           (bf (pt/ptopts-bf16 (f8engine-opts e)))
+           (gs-h-dst (if (fx> nm 1) (get fw "gs-tmp-h") (f8buf-gs (buf-head e))))
+           (gs-e-dst (if (fx> nm 1) (get fw "gs-tmp-e") (f8buf-gs (buf-emb e)))))
+      (load-micro! e mb)
+      ;; AllGather emb and layer 0 upfront (ordered after stream-0 optimizer updates via e-ready).
+      (must (cst/event-record! sess (eg e "e-ready") 0) "f2 rec step start")
+      (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-emb e)) (get fw "w-emb")
+                                   (eg e "e-ready") (get fw "ev-ag-e")) "f2 ag emb")
+      (must (cst/shm-dma-ag-async! sess pg (f8buf-ws (buf-layer e 0)) (get fw "w0")
+                                   (eg e "e-ready") (get fw "ev-ag0")) "f2 ag l0")
+      (must (cst/stream-wait-event! sess 0 (get fw "ev-ag-e")) "f2 wait emb")
+      (must (cst/stream-wait-event! sess 0 (get fw "ev-ag0")) "f2 wait l0")
+      (emit-emb-fwd! e)
+      (fsdp2-fwd-layers! e 0 nlay)
+      ;; Head forward + backward -> ReduceScatter head grads.
+      (must (xf/xf-zero! sess (get fw "g-head") (dv e "n-head")) "f2 zero g_head")
+      (must (xf/xf-zero! sess (get fw "g-emb") (dv e "n-emb")) "f2 zero g_emb")
+      (if bf
+        (progn (must (xf/xf-zero! sess (ng-tok e nlay 0) (dv e "d")) "f2 zero ngf")
+               (must (xf/xf-zero! sess (sc e "dE") (dv e "n-emb")) "f2 zero dE"))
+        nil)
+      (emit-head! e)
+      (must (cst/event-record! sess (eg e "e-ready") 0) "f2 rec head bwd")
+      (must (cst/shm-dma-rs-async! sess pg (get fw "g-head") gs-h-dst
+                                   (eg e "e-ready") (get fw "ev-rs-h")) "f2 rs head")
+      (if (fx> nm 1)
+        (progn (must (cst/stream-wait-event! sess 0 (get fw "ev-rs-h")) "f2 wait rs head micro")
+               (must (ra/scale8-add-inplace! sess (f8buf-gs (buf-head e)) gs-h-dst (f8buf-ns (buf-head e))) "f2 acc gsh"))
+        nil)
+      ;; Layers L-1..0 backward + ReduceScatter.
+      (fsdp2-bwd-layers! e (fx- nlay 1) nlay mb)
+      ;; Embedding backward -> ReduceScatter emb grads.
+      (emit-emb-bwd! e)
+      (must (cst/event-record! sess (eg e "e-ready") 0) "f2 rec emb bwd")
+      (must (cst/shm-dma-rs-async! sess pg (get fw "g-emb") gs-e-dst
+                                   (eg e "e-ready") (get fw "ev-rs-h")) "f2 rs emb")
+      (if (fx> nm 1)
+        (progn (must (cst/stream-wait-event! sess 0 (get fw "ev-rs-h")) "f2 wait rs emb micro")
+               (must (ra/scale8-add-inplace! sess (f8buf-gs (buf-emb e)) gs-e-dst (f8buf-ns (buf-emb e))) "f2 acc gse"))
+        nil)
+      (must (cst/stream-wait-event! sess 0 (get fw "ev-rs-h")) "f2 join rs h")
+      (must (cst/stream-wait-event! sess 0 (get fw "ev-rs0")) "f2 join rs0")
+      (if (fx> nlay 1) (must (cst/stream-wait-event! sess 0 (get fw "ev-rs1")) "f2 join rs1") nil)
+      (comm-join! e)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; TP4xDP2 / DDP / Single Step Execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Syncs one gradient bucket across DP (and TP for replicated params).
+  (def- bucket-sync-nonfsdp! ((e F8Engine) (b F8Buf)) -> any (!io !net !try)
+    (let ((sess (es e)) (dist (eg e "dist")) (gb (f8buf-g b)))
+      (cond
+        ((and (fx<= (get dist "dp") 1) (fx<= (get dist "tp") 1)) nil)
+        ((fx<= (get dist "tp") 1) (comm-ar! e (get dist "dp-pg") gb "mean"))
+        ((eq (f8buf-kind b) 'layer)
+         (progn
+           (must (cst/event-record! sess (eg e "e-ready") -2) "rec ready")
+           (must (xf/xf-call! sess "PT_AR_RANGE"
+                              (list (str (get dist "tp-pg")) (str gb) (str (fx* 2 (dv e "d")))
+                                    "mean" "1" (str (eg e "e-ready")) (str (eg e "e-tp")))) "tp ar norms")
+           (if (fx> (get dist "dp") 1)
+             (must (cst/nccl-allreduce-async! sess (get dist "dp-pg") gb gb "mean" (eg e "e-tp") 0) "dp ar layer")
+             nil)))
+        ((eq (f8buf-kind b) 'head)
+         (progn
+           (must (cst/event-record! sess (eg e "e-ready") -2) "rec ready")
+           (if (fx> (get dist "dp") 1)
+             (must (cst/nccl-allreduce-async! sess (get dist "dp-pg") gb gb "mean" (eg e "e-ready") (eg e "e-dp"))
+                   "dp ar head")
+             nil)))
+        (t
+         (let ((hg (f8buf-g (buf-head e))))
+           (must (cst/nccl-allreduce-async! sess (get dist "tp-pg") hg hg "mean"
+                                            (if (fx> (get dist "dp") 1) (eg e "e-dp") 0) 0) "tp ar head")
+           (must (cst/event-record! sess (eg e "e-ready") -2) "rec ready")
+           (if (fx> (get dist "dp") 1)
+             (progn
+               (must (cst/nccl-allreduce-async! sess (get dist "dp-pg") gb gb "mean" (eg e "e-ready") (eg e "e-dp"))
+                     "dp ar emb")
+               (must (cst/nccl-allreduce-async! sess (get dist "tp-pg") gb gb "mean" (eg e "e-dp") 0) "tp ar emb"))
+             (must (cst/nccl-allreduce-async! sess (get dist "tp-pg") gb gb "mean" (eg e "e-ready") 0) "tp ar emb")))))))
+
+  ;; Forward layers [l, nlay) for TP4xDP2 / DDP / Single.
+  (def- std-fwd-layers! ((e F8Engine) (l i64) (nlay i64)) -> any (!io !net !try)
+    (if (fx>= l nlay)
+      nil
+      (progn
+        (emit-attn-fwd! e l)
+        (comm-tp-ar! e (sc e "ao"))
+        (emit-mlp-fwd! e l)
+        (comm-tp-ar! e (sc e "mo"))
+        (emit-next-norm! e l)
+        (std-fwd-layers! e (fx+ l 1) nlay))))
+
+  ;; Backward layers l down to 0 for TP4xDP2 / DDP / Single.
+  (def- std-bwd-layers! ((e F8Engine) (l i64) (last-mb bool)) -> any (!io !net !try)
+    (if (fx< l 0)
+      nil
+      (progn
+        (if (get (act e l) "ckpt")
+          (progn (emit-attn-fwd! e l) (comm-tp-ar! e (sc e "ao")) (emit-mlp-fwd! e l) (comm-tp-ar! e (sc e "mo")))
+          nil)
+        (emit-mlp-bwd! e l)
+        (comm-tp-ar! e (sc e "dh"))
+        (emit-attn-bwd! e l)
+        (comm-tp-ar! e (sc e "dh"))
+        (emit-norm1-bwd! e l)
+        (if last-mb (bucket-sync-nonfsdp! e (buf-layer e l)) nil)
+        (std-bwd-layers! e (fx- l 1) last-mb))))
+
+  ;; Runs one micro-batch for TP4xDP2 / DDP / Single.
+  (def- std-micro! ((e F8Engine) (mb i64) (last-mb bool)) -> any (!io !net !try)
+    (let ((nlay (dv e "L")))
+      (load-micro! e mb)
+      (emit-emb-fwd! e)
+      (std-fwd-layers! e 0 nlay)
+      (emit-head! e)
+      (if last-mb (bucket-sync-nonfsdp! e (buf-head e)) nil)
+      (std-bwd-layers! e (fx- nlay 1) last-mb)
+      (emit-emb-bwd! e)
+      (if last-mb (bucket-sync-nonfsdp! e (buf-emb e)) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Optimizer Step (Exact Global L2 Norm Clipping for FSDP2 & General TP >= 2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accumulates sum(g^2) of TP-replicated parameters into nrep once.
+  (def- sumsq-replicated-once! ((e F8Engine)) -> any (!io !net !try)
+    (let ((sess (es e)) (nrep (eg e "nrep")))
+      (must (pt/pt-sumsq! sess (f8buf-g (buf-emb e)) (dv e "n-emb") nrep) "sumsq emb")
+      (must (pt/pt-sumsq! sess (f8buf-g (buf-head e)) (dv e "n-head") nrep) "sumsq head")
+      (each! (range 0 (dv e "L"))
+             (lambda (l) (must (pt/pt-sumsq! sess (f8buf-g (buf-layer e l)) (fx* 2 (dv e "d")) nrep) "sumsq norms")))))
+
+  ;; Repeats sumsq-replicated-once! k times (k = tp - 1 so nbuf - nrep removes all extra TP copies).
+  (def- sumsq-replicated-k! ((e F8Engine) (k i64)) -> any (!io !net !try)
+    (if (fx<= k 0) nil (progn (sumsq-replicated-once! e) (sumsq-replicated-k! e (fx- k 1)))))
+
+  ;; Zeroes f32 bf16-mode scratch buffers.
+  (def- zero-scratch! ((e F8Engine)) -> any (!io !net !try)
+    (if (pt/ptopts-bf16 (f8engine-opts e))
+      (progn (must (xf/xf-zero! (es e) (sc e "ng") (fx* (fx+ (fx* 2 (dv e "L")) 1) (dv e "d"))) "zero ng")
+             (must (xf/xf-zero! (es e) (sc e "dE") (dv e "n-emb")) "zero dE"))
+      nil))
+
+  ;; Runs the optimizer step (global L2 grad norm, clip, multi-tensor AdamW, grad zeroing).
+  (def- run-optim! ((e F8Engine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (o (f8engine-opts e)) (dist (eg e "dist"))
+           (f2 (fsdp2-p o)) (tp (dv e "tp")) (world (get dist "world"))
+           (lst (eg e "olist")) (st (eg e "state"))
+           (fl (co/optim-flags (list 'use-norm 'decoupled 'zero-grad))))
+      (if (fx> world 1) (comm-join! e) nil)
+      (cond
+        (f2
+         (must (co/optim-grad-norm! sess lst st (pt/ptopts-clip o) (co/optim-norm-flags nil t)) "f2 gn")
+         (must (pt/pt-norm-export! sess st (eg e "nbuf")) "f2 export")
+         (if (fx> world 1)
+           (progn (comm-ar! e (get dist "world-pg") (eg e "nbuf") "sum") (comm-join! e))
+           nil)
+         (must (pt/pt-norm-dummy! sess (eg e "nbuf") 0 (eg e "z")) "f2 dummy")
+         (must (co/optim-grad-norm! sess (eg e "zlist") st (pt/ptopts-clip o) (co/optim-norm-flags nil nil)) "f2 fin")
+         (must (co/optim-adamw! sess lst st (pt/ptopts-lr o) (pt/ptopts-beta1 o) (pt/ptopts-beta2 o)
+                                (pt/ptopts-eps o) (pt/ptopts-wd o) fl) "f2 adamw")
+         (zero-scratch! e))
+        ((fx> tp 1)
+         (must (co/optim-grad-norm! sess lst st (pt/ptopts-clip o) (co/optim-norm-flags nil t)) "tp gn")
+         (must (pt/pt-norm-export! sess st (eg e "nbuf")) "tp export")
+         (must (cg/cg-copy-into! sess (eg e "zero2") (eg e "nrep")) "zero nrep")
+         (sumsq-replicated-k! e (fx- tp 1))
+         (comm-ar! e (get dist "tp-pg") (eg e "nbuf") "sum")
+         (must (cst/nccl-allreduce-async! sess (get dist "tp-pg") (eg e "nrep") (eg e "nrep") "mean" 0 0) "tp ar nrep")
+         (comm-join! e)
+         (must (pt/pt-norm-dummy! sess (eg e "nbuf") (eg e "nrep") (eg e "z")) "tp dummy")
+         (must (co/optim-grad-norm! sess (eg e "zlist") st (pt/ptopts-clip o) (co/optim-norm-flags nil nil)) "tp fin")
+         (must (co/optim-adamw! sess lst st (pt/ptopts-lr o) (pt/ptopts-beta1 o) (pt/ptopts-beta2 o)
+                                (pt/ptopts-eps o) (pt/ptopts-wd o) fl) "tp adamw")
+         (zero-scratch! e))
+        (t
+         (must (co/optim-grad-norm! sess lst st (pt/ptopts-clip o) (co/optim-norm-flags nil nil)) "ddp gn")
+         (must (co/optim-adamw! sess lst st (pt/ptopts-lr o) (pt/ptopts-beta1 o) (pt/ptopts-beta2 o)
+                                (pt/ptopts-eps o) (pt/ptopts-wd o) fl) "ddp adamw")
+         (zero-scratch! e)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine Lifecycle & Public API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Optimizer tuple for one buffer (shards under FSDP2, full under DDP/TP).
+  (def- buf-tuple ((b F8Buf) (bf bool) (f2 bool)) -> (list i64)
+    (let ((p (if f2 (f8buf-ps b) (f8buf-p b)))
+          (g (if f2 (f8buf-gs b) (f8buf-g b)))
+          (w (if f2 (f8buf-ws b) (f8buf-w b))))
+      (if bf (list p g (f8buf-m b) (f8buf-v b) w) (list p g (f8buf-m b) (f8buf-v b)))))
+
+  ;; Builds position index list [0..S-1] repeated for m rows.
+  (def- pos-list ((m i64) (s-len i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (pos-list m s-len (fx- i 1) (cons (fxmod i s-len) acc))))
+
+  ;; Builds a ready-to-train 8-GPU engine (FSDP2, TP4xDP2, TP2xDP4, TP2xDP2, DDP, or Single).
+  (def fsdp2-engine-new! ((sess rt/RtSession) (dist any) (md pt/PtModel) (opts pt/PtOpts))
+    -> F8Engine (!io !fs !net !try)
+    (let* ((world (get dist "world")) (tp (get dist "tp")) (dp (get dist "dp"))
+           (f2 (fsdp2-p opts)) (dm (dims md tp)) (gpt (get dm "gpt"))
+           (bf (pt/ptopts-bf16 opts)) (adt (if bf "bf16" "f32"))
+           (s-len (pt/ptopts-seq opts)) (nm (pt/ptopts-n-micro opts))
+           (b-local (fx/ (pt/ptopts-b-global opts) dp)) (bm (fx/ b-local nm)) (m (fx* bm s-len)))
+      (if (or (not (fx= (fxmod (pt/ptopts-b-global opts) dp) 0))
+              (not (fx= (fxmod b-local nm) 0))
+              (and f2 (not (fx= (fxmod 512 world) 0))))
+        (error "fsdp2-engine-new!: batch or shard padding not divisible by mesh dimensions")
+        nil)
+      (must (pt/pt-rt-prepare! sess) "pt prepare")
+      (must (fa/flash-attn-prepare! sess) "fa prepare")
+      (must (ra/scale8-prepare! sess) "scale8 prepare")
+      (must (rt/rt-epoch-push sess) "f8 epoch push")
+      (let* ((depth (info-int sess "epoch_depth"))
+             (bufs (make-bufs! sess dm opts dist))
+             (shared (if (fx> (pt/ptopts-ckpt-every opts) 0)
+                       (alloc-act-set! sess dm adt m bm s-len (pt/ptopts-flash opts))
+                       (map)))
+             (acts (alloc-acts! sess dm opts adt m bm shared 0 (get dm "L") nil))
+             (scr (alloc-scratch! sess dm opts adt m bm b-local))
+             (fw (if f2 (alloc-fsdp2-work! sess dm opts world) (map)))
+             (half (fx/ (get dm "dh") 2))
+             (cos (if gpt 0 (alloc! sess "f32" (fx* (get dm "smax") half) "cos")))
+             (sin (if gpt 0 (alloc! sess "f32" (fx* (get dm "smax") half) "sin")))
+             (_r (if gpt nil (must (xf/xf-call! sess "PT_ROPE_TABLE"
+                                                (list (str cos) (str sin) (str (get dm "smax"))
+                                                      (str half) (str (pt/ptmodel-theta md)))) "rope")))
+             (state (must (co/optim-state-new! sess 65536.0 2.0 0.5 2000) "optim state"))
+             (tuples (map-go! bufs (lambda (b) (buf-tuple b bf f2)) nil))
+             (olist (must (co/optim-pack-list! sess (if bf "AMP" "ADAM") tuples nil 0) "pack olist"))
+             (need-dummy (or f2 (fx> tp 1)))
+             (z (if need-dummy (zeros! sess "f32" 1 "z") 0))
+             (zlist (if need-dummy (must (co/optim-pack-list! sess "G" (list (list z)) nil 0) "pack zlist") nil))
+             (pos-h (if gpt (must (rt/rt-upload-bytes sess "i64" m (pt/pt-i64-bytes (pos-list m s-len (fx- m 1) nil))) "pos") 0))
+             (st (map "dm" dm "dist" dist "bufs" bufs "acts" acts "sc" scr "f2" fw
+                      "m" m "bm" bm "b-local" b-local "epoch" depth
+                      "ids-mb" (if (fx> nm 1) (zeros! sess "i64" m "ids-mb") (get scr "ids"))
+                      "tgt-mb" (if (fx> nm 1) (zeros! sess "i64" m "tgt-mb") (get scr "tgt"))
+                      "pos" pos-h "cos" cos "sin" sin "state" state "olist" olist "z" z "zlist" zlist
+                      "nbuf" (if need-dummy (zeros! sess "f64" 2 "nbuf") 0)
+                      "nrep" (if need-dummy (zeros! sess "f64" 2 "nrep") 0)
+                      "zero2" (if need-dummy (zeros! sess "f64" 2 "zero2") 0)
+                      "e-ready" (if (fx> world 1) (must (cst/event-create-flags! sess 2) "ev ready") 0)
+                      "e-done" (if (fx> world 1) (must (cst/event-create-flags! sess 2) "ev done") 0)
+                      "e-tp" (if (fx> tp 1) (must (cst/event-create-flags! sess 2) "ev tp") 0)
+                      "e-dp" (if (fx> tp 1) (must (cst/event-create-flags! sess 2) "ev dp") 0))))
+        (make-f8engine sess (get dist "rank") world md opts st))))
+
+  ;; Frees all optimizer lists, CUDA events, and pops the engine allocation epoch.
+  (def fsdp2-engine-free! ((e F8Engine)) -> any (!io !net !try)
+    (let ((sess (es e)) (fw (eg e "f2")))
+      (must (rt/rt-sync sess) "f8 free sync")
+      (if (fx> (f8engine-world e) 1) (must (cst/nccl-comm-sync! sess) "f8 free comm sync") nil)
+      (must (co/optim-list-free! sess (eg e "olist")) "free olist")
+      (if (eg e "zlist") (must (co/optim-list-free! sess (eg e "zlist")) "free zlist") nil)
+      (if (fx> (eg e "e-ready") 0) (must (cst/event-free! sess (eg e "e-ready")) "free e-ready") nil)
+      (if (fx> (eg e "e-done") 0) (must (cst/event-free! sess (eg e "e-done")) "free e-done") nil)
+      (if (fx> (eg e "e-tp") 0) (must (cst/event-free! sess (eg e "e-tp")) "free e-tp") nil)
+      (if (fx> (eg e "e-dp") 0) (must (cst/event-free! sess (eg e "e-dp")) "free e-dp") nil)
+      (if (fsdp2-p (f8engine-opts e))
+        (progn
+          (must (cst/event-free! sess (get fw "ev-ag0")) "free ev-ag0")
+          (must (cst/event-free! sess (get fw "ev-ag1")) "free ev-ag1")
+          (must (cst/event-free! sess (get fw "ev-ag-e")) "free ev-ag-e")
+          (must (cst/event-free! sess (get fw "ev-ag-h")) "free ev-ag-h")
+          (must (cst/event-free! sess (get fw "ev-wd0")) "free ev-wd0")
+          (must (cst/event-free! sess (get fw "ev-wd1")) "free ev-wd1")
+          (must (cst/event-free! sess (get fw "ev-rs0")) "free ev-rs0")
+          (must (cst/event-free! sess (get fw "ev-rs1")) "free ev-rs1")
+          (must (cst/event-free! sess (get fw "ev-rs-h")) "free ev-rs-h"))
+        nil)
+      (must (rt/rt-epoch-pop sess nil) "f8 epoch pop")
+      t))
+
+  ;; Uploads this rank's synthetic token batch for step (identical semantics to llm_pretrain_4gpu).
+  (def fsdp2-set-batch! ((e F8Engine) (step i64)) -> any (!io !fs !net !try)
+    (let* ((sess (es e)) (bl (eg e "b-local")) (b0 (fx* (get (eg e "dist") "dpr") bl))
+           (tk (pt/pt-make-tokens (f8engine-model e) (f8engine-opts e) step b0 bl))
+           (hx (must (rt/rt-upload-bytes sess "i64" (length (car tk)) (pt/pt-i64-bytes (car tk))) "up ids"))
+           (hy (must (rt/rt-upload-bytes sess "i64" (length (cdr tk)) (pt/pt-i64-bytes (cdr tk))) "up tgt")))
+      (must (cg/cg-copy-into! sess hx (sc e "ids")) "copy ids")
+      (must (cg/cg-copy-into! sess hy (sc e "tgt")) "copy tgt")
+      (must (rt/rt-free sess hx) "free ids")
+      (must (rt/rt-free sess hy) "free tgt")))
+
+  ;; Executes one complete training step (all micro-batches + optimizer update).
+  (def fsdp2-step! ((e F8Engine)) -> any (!io !net !try)
+    (let ((nm (pt/ptopts-n-micro (f8engine-opts e))) (f2 (fsdp2-p (f8engine-opts e))))
+      (each! (range 0 nm)
+             (lambda (mb) (if f2 (fsdp2-micro! e mb) (std-micro! e mb (fx= mb (fx- nm 1))))))
+      (run-optim! e)))
+
+  ;; Executes one fault-safe training step: fuses DDP gradients into 1 bucket and syncs before AdamW.
+  (def fsdp2-step-safe! ((e F8Engine)) -> any (!io !net !try)
+    (let* ((nm (pt/ptopts-n-micro (f8engine-opts e)))
+           (f2 (fsdp2-p (f8engine-opts e)))
+           (world (f8engine-world e))
+           (tp (dv e "tp"))
+           (pure-ddp (and (not f2) (fx= tp 1) (fx> world 1))))
+      (each! (range 0 nm)
+             (lambda (mb) (if f2 (fsdp2-micro! e mb) (std-micro! e mb (and (not pure-ddp) (fx= mb (fx- nm 1)))))))
+      (if pure-ddp
+        (let ((gs (map-go! (eg e "bufs") (lambda (b) (f8buf-g b)) nil)))
+          (must (cst/event-record! (es e) (eg e "e-ready") -2) "safe rec ready")
+          (must (cst/ddp-bucket-allreduce-async! (es e) (get (eg e "dist") "dp-pg") "mean"
+                                                 (eg e "e-ready") 0 gs) "safe ddp bucket"))
+        nil)
+      (if (fx> world 1) (must (cst/nccl-comm-sync! (es e)) "safe comm sync") nil)
+      (run-optim! e)
+      (must (rt/rt-sync (es e)) "safe optim sync")))
+
+  ;; Rebinds a live engine onto a new process-group map without reallocating any GPU tensors.
+  (def fsdp2-rebind-dist! ((e F8Engine) (dist any)) -> F8Engine
+    (make-f8engine (f8engine-sess e) (get dist "rank") (get dist "world")
+                   (f8engine-model e) (f8engine-opts e) (put (f8engine-st e) "dist" dist)))
+
+  ;; Zeroes all parameter gradients and bf16 gradient scratch buffers (used after an aborted fault step).
+  (def fsdp2-zero-grads! ((e F8Engine)) -> bool (!io !net !try)
+    (must (co/optim-zero! (es e) (eg e "olist")) "zero grads")
+    (zero-scratch! e)
+    (must (rt/rt-sync (es e)) "sync zero grads")
+    t)
+
+  ;; Casts FP32 master weights into BF16 compute shadows after checkpoint reload or hot broadcast.
+  (def fsdp2-sync-shadows! ((e F8Engine)) -> bool (!io !net !try)
+    (if (not (pt/ptopts-bf16 (f8engine-opts e)))
+      t
+      (let ((sess (es e)) (f2 (fsdp2-p (f8engine-opts e))))
+        (each! (eg e "bufs")
+               (lambda (b)
+                 (if f2
+                   (must (xf/xf-cast! sess (f8buf-ps b) (f8buf-ws b) (f8buf-ns b)) "sync f2 ws")
+                   (must (xf/xf-cast! sess (f8buf-p b) (f8buf-w b) (f8buf-n b)) "sync w"))))
+        (must (rt/rt-sync sess) "sync shadows")
+        t)))
+
+  ;; Downloads raw little-endian f32 AdamW moment buffers (which='m or 'v), all-gathering shards under FSDP2.
+  (def fsdp2-dump-moments-raw! ((e F8Engine) (which sym)) -> (list str) (!io !fs-ro !net !try)
+    (let ((sess (es e)) (f2 (fsdp2-p (f8engine-opts e))))
+      (must (rt/rt-sync sess) "sync dump moments")
+      (map-go! (eg e "bufs")
+               (lambda (b)
+                 (let ((h (if (eq which 'm) (f8buf-m b) (f8buf-v b))))
+                   (if f2
+                     (let ((tmp (alloc! sess "f32" (f8buf-n b) "dump m tmp")))
+                       (must (cst/event-record! sess (eg e "e-ready") -2) "rec dump m")
+                       (must (cst/nccl-allgather-async! sess (get (eg e "dist") "world-pg")
+                                                        h tmp (eg e "e-ready") 0) "ag dump m")
+                       (must (cst/nccl-comm-sync! sess) "sync dump m ag")
+                       (let ((raw (must (rt/rt-download-bytes sess tmp) "dl dump m")))
+                         (must (rt/rt-free sess tmp) "free dump m tmp")
+                         raw))
+                     (must (rt/rt-download-bytes sess h) "dl dump m"))))
+               nil)))
+
+  ;; Runs n training steps and synchronizes the device.
+  (def fsdp2-run-steps! ((e F8Engine) (n i64)) -> any (!io !net !try)
+    (if (fx<= n 0)
+      (must (rt/rt-sync (es e)) "f8 sync steps")
+      (progn (fsdp2-step! e) (fsdp2-run-steps! e (fx- n 1)))))
+
+  ;; Reads global mean loss across all ranks.
+  (def fsdp2-read-loss! ((e F8Engine)) -> f64 (!io !fs-ro !net !try)
+    (let ((sess (es e)))
+      (if (fx> (f8engine-world e) 1)
+        (let ((tmp (alloc! sess "f32" 1 "loss tmp")))
+          (must (cg/cg-copy-into! sess (sc e "loss") tmp) "copy loss")
+          (comm-ar! e (get (eg e "dist") "world-pg") tmp "mean")
+          (must (cst/nccl-comm-sync! sess) "comm sync loss")
+          (let ((v (must (rt/rt-download-f32 sess tmp) "dl loss")))
+            (must (rt/rt-free sess tmp) "free loss tmp")
+            (f32-vec-ref v 0)))
+        (f32-vec-ref (must (rt/rt-download-f32 sess (sc e "loss")) "dl loss") 0))))
+
+  ;; Reads the pre-clip global gradient L2 norm from the S9 optimizer state.
+  (def fsdp2-grad-norm! ((e F8Engine)) -> f64 (!io !net !try)
+    (must (rt/rt-sync (es e)) "sync grad norm")
+    (car (must (co/optim-state-read! (es e) (eg e "state")) "optim state read")))
+
+  ;; Downloads raw little-endian f32 master parameters per buffer (all-gathers shards under FSDP2).
+  (def fsdp2-dump-params-raw! ((e F8Engine)) -> (list str) (!io !fs-ro !net !try)
+    (let ((sess (es e)) (f2 (fsdp2-p (f8engine-opts e))))
+      (must (rt/rt-sync sess) "sync dump")
+      (map-go! (eg e "bufs")
+               (lambda (b)
+                 (if f2
+                   (let ((tmp (alloc! sess "f32" (f8buf-n b) "dump tmp")))
+                     (must (cst/event-record! sess (eg e "e-ready") -2) "rec dump")
+                     (must (cst/nccl-allgather-async! sess (get (eg e "dist") "world-pg")
+                                                      (f8buf-ps b) tmp (eg e "e-ready") 0) "ag dump")
+                     (must (cst/nccl-comm-sync! sess) "sync dump ag")
+                     (let ((raw (must (rt/rt-download-bytes sess tmp) "dl dump")))
+                       (must (rt/rt-free sess tmp) "free dump tmp")
+                       raw))
+                   (must (rt/rt-download-bytes sess (f8buf-p b)) "dl dump")))
+               nil)))
+
+  ;; Returns (active-bytes . peak-bytes) from runtime INFO.
+  (def fsdp2-peak-bytes ((e F8Engine)) -> (pair i64 i64) (!io !net !try)
+    (cons (info-int (es e) "active_bytes") (info-int (es e) "peak_bytes")))
+
+  ;; Summary metadata map of a live F8Engine.
+  (def fsdp2-engine-info ((e F8Engine)) -> any
+    (map "m" (eg e "m") "b-local" (eg e "b-local") "tp" (dv e "tp") "dp" (get (eg e "dist") "dp")
+         "fsdp2" (fsdp2-p (f8engine-opts e)) "n-layer" (dv e "n-layer")
+         "n-emb" (dv e "n-emb") "n-head" (dv e "n-head"))))

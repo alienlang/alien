@@ -1,0 +1,446 @@
+#!/usr/bin/env alien-run
+;;; AlienOS /dev/kvm syscall & microkernel benchmark driver (Linux x86-64; run from the repository root).
+;;; Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]
+;;; Builds the Typed Alien-S kernel image and the C VMM in WORK, runs every arm interleaved on CPU, verifies
+;;; that all Layer-0 arms agree on each checksum, prints the tables and optionally writes OUT_JSON.
+;;; BASELINE_WORK (a previous WORK) adds its Alien-S image as the interleaved "before" arms; the literal
+;;; "plain" instead builds the same handlers without call-leaf inlining in WORK/plain.
+;;; Without /dev/kvm (or with ALIEN_KVM_BENCH_NO_KVM=1) the guest arms report [SKIP] and the direct-call and
+;;; host Linux syscall arms still run. ALIEN_KVM_BENCH_PROCS (default 3) independent VMM processes are pooled,
+;;; since host page placement shifts in-guest medians by a few cycles from one process to the next.
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Layer-0 workload names in the VMM's output order.
+(def- workloads () -> (list str)
+  (list "null" "cap_check" "frame_alloc_free" "pte_map" "ipc_send_recv" "cap_mint_check_revoke"))
+
+;; Host Linux operation whose kernel work is closest to each Layer-0 workload.
+(def- linux-analog ((kind str)) -> str
+  (cond
+    ((equal kind "null") "getpid")
+    ((equal kind "cap_check") "fcntl_getfd")
+    ((equal kind "frame_alloc_free") "mmap_munmap_4KiB")
+    ((equal kind "pte_map") "mprotect_4KiB")
+    ((equal kind "ipc_send_recv") "eventfd_write_read")
+    (t "")))
+
+;; Runs a bounded subprocess, returning stdout or raising with its diagnostics.
+(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout secs nil argv "")))
+    (if (= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat (str argv) ": " (at r 1) (at r 2)))
+        (error (cat "benchmark subprocess exited " (str (at r 0))))))))
+
+;; K1's public artifacts, with the ELF last so it is never the first published file.
+(def- image-files () -> (list str)
+  (list "/aos-x64.mir" "/aos-a64.mir" "/offsets.txt" "/aos.elf"))
+
+;; Unlinks old artifacts without following final symlinks, failing if any existing path cannot be removed.
+(def- unlink-image-files ((dir str) (files (list str))) -> nil (!fs-ro !fs)
+  (if (null files)
+    nil
+    (let ((p (cat dir (car files))))
+      (if (or (sys-unlink p) (null (sys-lstat p)))
+        (unlink-image-files dir (cdr files))
+        (error (cat "cannot unlink stale K1 artifact: " p))))))
+
+;; Removes the runnable ELF before the sidecars and refuses symlinked comparison directories.
+(def- clear-image ((dir str)) -> nil (!fs-ro !fs)
+  (if (sh/symlink-p dir) (error (cat "symlinked K1 build directory: " dir)))
+  (unlink-image-files dir (reverse (image-files))))
+
+;; Unlinks a stale OUT_JSON path without following a final symlink, failing if it exists and cannot be removed.
+(def- unlink-out ((out (? str))) -> nil (!fs-ro !fs)
+  (if (and out (not (equal out "")))
+    (if (or (sys-unlink out) (null (sys-lstat out)))
+      nil
+      (error (cat "cannot unlink stale OUT_JSON: " out)))
+    nil))
+
+;; Clears stale K1 artifacts (and plain subdir when requested) plus any stale OUT_JSON upfront.
+(def- clear-outputs ((dir str) (plain bool) (out (? str))) -> nil (!fs-ro !fs)
+  (unlink-out out)
+  (clear-image dir)
+  (if plain (clear-image (cat dir "/plain")))
+  nil)
+
+;; Compiles the staging and byte-binding entrypoints from the currently assembled compiler.
+(def- build-emitter ((stage str)) -> str (!fs-ro !fs !exec !io)
+  (let ((src (cat stage "/emit.aln")) (driver (cat stage "/emit")))
+    (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                                       (read-file "bench/alien_os/kvm/kvm_os_kernels.aln"))))
+    (run 600 (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                   "--aln-file-arg" src "--out-elf" driver))
+    driver))
+
+;; Accepts a staged image only after the emitter verifies both MIRs and binds the ELF and offset bytes.
+(def- stage-image ((driver str) (stage str) (mode str)) -> nil (!fs-ro !exec !io)
+  (let ((argv (list driver "--call" "xa-os-kvm-gated-stage" "--args" (str (list stage mode)))))
+    (if (not (equal (s/trim (run 300 argv)) "\"ok\""))
+      (error "K1 gated emitter did not report success")))
+  (print (cat "K1 " mode " --strict-unpriv: x86-64 28/28, AArch64 28/28; ELF and ordered offsets bound"))
+  nil)
+
+;; Publishes verified sidecars followed by the bound ELF, with same-filesystem renames.
+(def- publish-image ((stage str) (out str) (files (list str))) -> nil !fs
+  (if (null files)
+    nil
+    (let ((f (car files)))
+      (if (sys-rename (cat stage f) (cat out f))
+        (publish-image stage out (cdr files))
+        (error (cat "cannot publish K1 artifact: " f))))))
+
+;; Gates all requested builds together, including a locally compiled plain comparison image.
+(def- build-images ((work str) (plain bool)) -> nil (!fs-ro !fs !exec !io !try)
+  (let* ((mktemp (or (sh/sys-which "mktemp") "mktemp"))
+         (stage (s/trim (run 30 (list mktemp "-d" "--" (cat work "/.k1.XXXXXXXX")))))
+         (plain-out (cat work "/plain"))
+         (plain-stage (cat stage "/plain"))
+         (r (xa-try (lambda ()
+                      (let ((driver (build-emitter stage)))
+                        (stage-image driver stage "inline-opt-align64")
+                        (if plain
+                          (progn
+                            (if (not (and (sh/mkdir-p plain-out) (sh/mkdir-p plain-stage)))
+                              (error "cannot create plain K1 build directory"))
+                            (stage-image driver plain-stage "plain")))
+                        (publish-image stage work (image-files))
+                        (if plain (publish-image plain-stage plain-out (image-files)))
+                        nil))))
+         (cleaned (sh/rm-rf stage)))
+    (if (or (not cleaned) (not (eq (at r 0) 'ok)))
+      (progn
+        (clear-image work)
+        (if plain (clear-image plain-out))
+        (if (not cleaned) (print-err (cat "cannot clean private K1 staging directory: " stage)))
+        (error (if (eq (at r 0) 'ok) "K1 staging cleanup failed" (at r 1)))))
+    nil))
+
+;; One parsed SAMPLE line: raw cycles and wall nanoseconds keyed by "group kind arm".
+(struct Sample (key str) (group str) (kind str) (arm str) (iters i64) (syscalls i64) (cycles i64) (ns i64) (sum str))
+
+;; Parses one SAMPLE line, raising on any malformed field.
+(def- parse-sample ((line str) (w (list str))) -> Sample
+  (let* ((ok (= (length w) 10))
+         (iters (if ok (s/parse-uint (nth 5 w)) nil))
+         (calls (if ok (s/parse-uint (nth 6 w)) nil))
+         (cycles (if ok (s/parse-uint (nth 7 w)) nil))
+         (ns (if ok (s/parse-uint (nth 8 w)) nil)))
+    (if (or (null iters) (null calls) (null cycles) (null ns))
+      (error (cat "malformed VMM line: " line))
+      (make-sample (cat (nth 1 w) " " (nth 2 w) " " (nth 3 w)) (nth 1 w) (nth 2 w) (nth 3 w)
+                   iters calls cycles ns (nth 9 w)))))
+
+;; Accumulated VMM output: metadata, skip reasons, first-seen sample keys and samples by key.
+(struct Parsed (meta map) (skips (list str)) (keys (list str)) (samples map))
+
+;; True when `x` occurs in `xs` (skip reasons repeat once per VMM process).
+(def- has-str ((xs (list str)) (x str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) x) t)
+    (t (has-str (cdr xs) x))))
+
+;; Folds every output line into a Parsed record, rejecting malformed SAMPLE lines.
+(def- parse-lines ((lines (list str)) (p Parsed)) -> Parsed
+  (if (null lines)
+    (make-parsed (Parsed-meta p) (reverse (Parsed-skips p)) (reverse (Parsed-keys p)) (Parsed-samples p))
+    (let* ((w (s/split-ws (car lines)))
+           (tag (if (pairp w) (car w) "")))
+      (cond
+        ((and (equal tag "META") (>= (length w) 3))
+         (parse-lines (cdr lines) (make-parsed (put (Parsed-meta p) (nth 1 w) (string-join (cddr w) " "))
+                                          (Parsed-skips p) (Parsed-keys p) (Parsed-samples p))))
+        ((equal tag "SKIP")
+         (let ((why (string-join (cdr w) " ")))
+           (parse-lines (cdr lines) (if (has-str (Parsed-skips p) why)
+                                      p
+                                      (make-parsed (Parsed-meta p) (cons why (Parsed-skips p)) (Parsed-keys p)
+                                                   (Parsed-samples p))))))
+        ((equal tag "SAMPLE")
+         (let* ((smp (parse-sample (car lines) w))
+                (key (Sample-key smp))
+                (prev (get-or (Parsed-samples p) key nil)))
+           (parse-lines (cdr lines) (make-parsed (Parsed-meta p) (Parsed-skips p)
+                                            (if (null prev) (cons key (Parsed-keys p)) (Parsed-keys p))
+                                            (put (Parsed-samples p) key (cons smp prev))))))
+        (t (parse-lines (cdr lines) p))))))
+
+;; Summary of one arm: medians per iteration in TSC cycles and nanoseconds.
+(struct Summary (group str) (kind str) (arm str) (iters i64) (syscalls i64) (rounds i64)
+  (cyc f64) (ns f64) (min-cyc f64) (wall-ns f64) (sum str) (raw (list i64)))
+
+;; Raw per-sample cycle counts (wall-ns when `wall` is set), oldest first.
+(def- sample-vals ((xs (list Sample)) (wall bool) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    acc
+    (sample-vals (cdr xs) wall (cons (if wall (Sample-ns (car xs)) (Sample-cycles (car xs))) acc))))
+
+;; Reduces the samples of one key to medians normalized by iterations (cycles -> ns via the TSC rate).
+(def- summarize ((xs (list Sample)) (khz i64)) -> Summary
+  (let* ((x (car xs))
+         (iters (f64 (Sample-iters x)))
+         (cycles (sample-vals xs nil nil))
+         (med (f64/ (f64 (s/median-i64 cycles)) iters)))
+    (make-summary (Sample-group x) (Sample-kind x) (Sample-arm x) (Sample-iters x) (Sample-syscalls x) (length xs)
+             med (f64/ (f64* med 1000000.0) (f64 khz)) (f64/ (f64 (s/min-i64 cycles)) iters)
+             (f64/ (f64 (s/median-i64 (sample-vals xs t nil))) iters)
+             (Sample-sum x) cycles)))
+
+;; Summarizes every sample key in first-seen order.
+(def- summarize-all ((keys (list str)) (samples map) (khz i64) (acc (list Summary))) -> (list Summary)
+  (if (null keys)
+    (reverse acc)
+    (summarize-all (cdr keys) samples khz (cons (summarize (get samples (car keys)) khz) acc))))
+
+;; Keeps the summaries of one output group ("layer0" or "linux").
+(def- in-group ((sums (list Summary)) (group str) (acc (list Summary))) -> (list Summary)
+  (cond
+    ((null sums) (reverse acc))
+    ((equal (Summary-group (car sums)) group) (in-group (cdr sums) group (cons (car sums) acc)))
+    (t (in-group (cdr sums) group acc))))
+
+;; Every Layer-0 arm of a workload (except the hardware floor) must report the same checksum.
+(def- check-sums ((sums (list Summary)) (seen map)) -> bool
+  (if (null sums)
+    t
+    (let* ((x (car sums))
+           (k (Summary-kind x))
+           (want (get-or seen k nil)))
+      (cond
+        ((or (not (equal (Summary-group x) "layer0")) (equal (Summary-arm x) "hw_floor")) (check-sums (cdr sums) seen))
+        ((and want (not (equal want (Summary-sum x))))
+         (error (cat "checksum mismatch for " k ": " (Summary-arm x) " " (Summary-sum x) " != " want)))
+        (t (check-sums (cdr sums) (put seen k (Summary-sum x))))))))
+
+;; Finds the summary for one group/kind/arm, or nil when that arm did not run.
+(def- find-sum ((sums (list Summary)) (group str) (kind str) (arm str)) -> (? Summary)
+  (cond
+    ((null sums) nil)
+    ((and (equal (Summary-group (car sums)) group) (equal (Summary-kind (car sums)) kind)
+          (equal (Summary-arm (car sums)) arm))
+     (car sums))
+    (t (find-sum (cdr sums) group kind arm))))
+
+;; Formats "cycles (ns)" per iteration for a table cell, or a skip marker.
+(def- cell ((x (? Summary))) -> str
+  (if (null x) "[SKIP]" (cat (s/fmt-f64-1 (Summary-cyc x)) " (" (s/fmt-f64-1 (Summary-ns x)) ")")))
+
+;; Formats a ratio of two medians as "1.23x", or "n/a" when an arm is missing.
+(def- ratio ((num (? Summary)) (den (? Summary))) -> str
+  (if (or (null num) (null den)) "n/a" (cat (s/fmt-f64-2 (f64/ (Summary-ns num) (Summary-ns den))) "x")))
+
+;; The faster (lower ns) of two optional summaries.
+(def- best ((a (? Summary)) (b (? Summary))) -> (? Summary)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    ((f64< (Summary-ns b) (Summary-ns a)) b)
+    (t a)))
+
+;; Layer-0 table row: one workload across the floor, AlienOS, C and direct-call arms.
+(def- layer0-row ((sums (list Summary)) (kind str) (before bool)) -> (list str)
+  (let* ((f (lambda (arm) (find-sum sums "layer0" kind arm)))
+         (aos (funcall f "aos_kvm"))
+         (c (funcall f "c_kvm"))
+         (c2 (funcall f "c_noipa_kvm"))
+         (row (list kind (cell (funcall f "hw_floor")) (cell aos) (cell c) (cell c2)
+                    (ratio aos (best c c2)) (cell (funcall f "aos_direct")) (cell (funcall f "c_direct"))
+                    (cell (funcall f "c_noipa_direct")))))
+    (if before
+      (append row (list (cell (funcall f "aos_before_kvm")) (cell (funcall f "aos_before_direct"))))
+      row)))
+
+;; AlienOS Ring-3 -> Ring-0 cost against the closest host Linux syscall on the same CPU.
+(def- linux-row ((sums (list Summary)) (kind str)) -> (list str)
+  (let* ((aos (find-sum sums "layer0" kind "aos_kvm"))
+         (name (linux-analog kind))
+         (lx (find-sum sums "linux" name "linux_host")))
+    (list kind (cell aos) name (cell lx) (ratio lx aos))))
+
+;; Builds one table row per workload with `row-fn` (Layer-0 or Linux-analog form).
+(def- rows ((sums (list Summary)) (kinds (list str)) (linux bool) (before bool) (acc (list (list str))))
+  -> (list (list str))
+  (if (null kinds)
+    (reverse acc)
+    (rows sums (cdr kinds) linux before
+          (cons (if linux (linux-row sums (car kinds)) (layer0-row sums (car kinds) before)) acc))))
+
+;; Host Linux table rows: operation, syscalls per iteration and the median cell.
+(def- linux-rows ((xs (list Summary)) (acc (list (list str)))) -> (list (list str))
+  (if (null xs)
+    (reverse acc)
+    (linux-rows (cdr xs) (cons (list (Summary-kind (car xs)) (str (Summary-syscalls (car xs))) (cell (car xs))) acc))))
+
+;; Prints the three result tables; cells are median TSC cycles (ns) per iteration.
+(def- print-tables ((sums (list Summary)) (before bool)) -> nil !io
+  (print "Layer-0 workloads, median TSC cycles (ns) per iteration [aos/best_c = aos_kvm ns / faster C KVM arm ns]:")
+  (print (s/fmt-table (append (list "workload" "hw_floor" "aos_kvm" "c_kvm" "c_noipa_kvm" "aos/best_c" "aos_direct"
+                                    "c_direct" "c_noipa_direct")
+                              (if before (list "aos_before_kvm" "aos_before_direct") nil))
+                      (rows sums (workloads) nil before nil)))
+  (print "")
+  (print "AlienOS in /dev/kvm vs the closest host Linux syscall [speedup = linux ns / aos ns]:")
+  (print (s/fmt-table (list "workload" "aos_kvm" "linux analog" "linux_host" "speedup")
+                      (rows sums (list "null" "cap_check" "frame_alloc_free" "pte_map" "ipc_send_recv") t nil nil)))
+  (print "")
+  (print "Host Linux syscalls, median TSC cycles (ns) per iteration:")
+  (print (s/fmt-table (list "operation" "syscalls/iter" "cycles (ns)")
+                      (linux-rows (in-group sums "linux" nil) nil)))
+  nil)
+
+;; Builds a JSON object from a flat key/value list.
+(def- jobj ((kvs (list any)) (m map)) -> map
+  (if (pairp kvs) (jobj (cddr kvs) (put m (car kvs) (cadr kvs))) m))
+
+;; JSON object for one arm summary (floats rounded to 0.01 for stable diffs).
+(def- summary-json ((x Summary)) -> map
+  (let ((r2 (lambda (v) (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))))
+    (jobj (list "workload" (Summary-kind x)
+                "arm" (Summary-arm x)
+                "iters_per_sample" (Summary-iters x)
+                "syscalls_per_iter" (Summary-syscalls x)
+                "rounds" (Summary-rounds x)
+                "median_cycles_per_iter" (funcall r2 (Summary-cyc x))
+                "median_ns_per_iter" (funcall r2 (Summary-ns x))
+                "min_cycles_per_iter" (funcall r2 (Summary-min-cyc x))
+                "median_wall_ns_per_iter" (funcall r2 (Summary-wall-ns x))
+                "checksum" (Summary-sum x)
+                "samples_cycles" (apply vec (Summary-raw x))) (map))))
+
+;; JSON array of the summaries of one group.
+(def- group-json ((xs (list Summary)) (acc (list map))) -> vec
+  (if (null xs) (apply vec (reverse acc)) (group-json (cdr xs) (cons (summary-json (car xs)) acc))))
+
+;; Full machine-readable result document.
+(def- result-json ((p Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
+  (progn
+    (jobj (list "schema" "alien-os-kvm-bench/1"
+                "harness" "bench/alien_os/run_kvm_bench.aln + bench/alien_os/kvm/kvm_os_bench.c"
+                "rounds" rounds
+                "iters" iters
+                "units" "TSC cycles and ns per iteration; ns = cycles * 1e6 / meta.tsc_khz"
+                "meta" (Parsed-meta p)
+                "skips" (apply vec (Parsed-skips p))
+                "layer0" (group-json (in-group sums "layer0" nil) nil)
+                "linux" (group-json (in-group sums "linux" nil) nil)) (map))))
+
+;; Reports every arm the VMM could not run, in the required "[SKIP] <check>: <reason>" form.
+(def- print-skips ((xs (list str))) -> nil !io
+  (if (pairp xs)
+    (progn (print (cat "[SKIP] AlienOS KVM guest arms: " (car xs))) (print-skips (cdr xs)))
+    nil))
+
+;; Runs `procs` independent VMM processes (fresh host page placement each) and concatenates their output lines.
+(def- run-procs ((argv (list str)) (procs i64) (acc (list str))) -> (list str) (!fs-ro !exec !io)
+  (if (<= procs 0)
+    acc
+    (run-procs argv (- procs 1) (append acc (s/split-lines (run 3600 argv))))))
+
+;; Counts metadata keys starting with `pfx` (the VMM fails before timing if any probe misbehaves).
+(def- count-prefix ((keys (list any)) (pfx str) (n i64)) -> i64
+  (cond
+    ((null keys) n)
+    ((s/starts-with (str (car keys)) pfx) (count-prefix (cdr keys) pfx (+ n 1)))
+    (t (count-prefix (cdr keys) pfx n))))
+
+;; Builds the C host first, then the gated Alien images; runs the requested interleaved processes.
+(def- benchmark ((work str) (rounds i64) (iters i64) (cpu i64) (out (? str)) (baseline (? str))) -> i64
+  (!fs-ro !fs !exec !io !try)
+  (let* ((gcc (or (sh/which "gcc") "gcc"))
+         (vmm (cat work "/kvm_os_bench"))
+         (aos (cat work "/aos.elf"))
+         (plain (equal baseline "plain"))
+         (baseline (if plain (cat work "/plain") baseline))
+         (_ (run 300 (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector"
+                           "bench/alien_os/kvm/kvm_os_bench.c" "-o" vmm)))
+         (_ (build-images work plain))
+         (extra (if baseline (list (cat baseline "/aos.elf") (cat baseline "/offsets.txt")) nil))
+         (no-kvm (if (equal (sh/getenv-or "ALIEN_KVM_BENCH_NO_KVM" "") "1") (list "--no-kvm") nil))
+         (argv (append (list vmm aos (cat work "/offsets.txt") (str rounds) (str iters) (str cpu)) extra no-kvm))
+         (procs (or (s/parse-pos-int (sh/getenv-or "ALIEN_KVM_BENCH_PROCS" "3")) 3))
+         (p (parse-lines (run-procs argv procs nil) (make-parsed (map) nil nil (map))))
+         (p (make-parsed (put (Parsed-meta p) "processes" (str procs)) (Parsed-skips p) (Parsed-keys p) (Parsed-samples p)))
+         (khz (s/parse-pos-int (get-or (Parsed-meta p) "tsc_khz" "")))
+         (_ (if (null khz) (error "VMM did not report tsc_khz")))
+         (sums (summarize-all (Parsed-keys p) (Parsed-samples p) khz nil)))
+    (check-sums sums (map))
+    (print-skips (Parsed-skips p))
+    (print (cat "CPU " (get-or (Parsed-meta p) "cpu_model" "?") ", pinned cpu " (str cpu) ", TSC " (str khz)
+                " kHz, " (str procs) " VMM processes x " (str rounds) " interleaved rounds x " (str iters) " iterations"))
+    (print (cat "S1 checks: " (str (count-prefix (map-keys (Parsed-meta p)) "trap_probe_" 0))
+                " trap probes stopped at the expected bounds/range trap; differential fuzz of "
+                (get-or (Parsed-meta p) "fuzz_steps" "0") " random syscalls agreed across all direct arms"))
+    (print-tables sums (not (null baseline)))
+    (if out
+      (progn
+        (write-file out (cat (j/encode-pretty (result-json p sums rounds iters)) "\n"))
+        (print (cat "wrote " out))))
+    0))
+
+;; Probes the same system directories used by bare sys-exec in the compiled emitter and cleanup.
+(def- system-exe ((name str)) -> bool !fs-ro
+  (or (sh/exec-p (cat "/usr/bin/" name)) (sh/exec-p (cat "/bin/" name)) (sh/exec-p (cat "/usr/local/bin/" name))))
+
+;; Requires a distinct trusted baseline directory with both files, or builds a verified local plain control.
+(def- baseline-ok ((work str) (baseline (? str))) -> bool (!fs-ro !exec)
+  (or (null baseline) (equal baseline "plain")
+      (and (sh/file-p (cat baseline "/aos.elf")) (sh/file-p (cat baseline "/offsets.txt"))
+           (let ((path (sh/realpath baseline))) (and path (not (equal path work)))))))
+
+;; Validates required tools and baseline after stale outputs have been cleared, then runs the benchmark.
+(def- run-in-work ((work str) (rounds i64) (iters i64) (cpu i64) (out (? str)) (baseline (? str))) -> i64
+  (!fs-ro !fs !exec !io !try)
+  (let ((plain (equal baseline "plain")))
+    (clear-outputs work plain out)
+    (cond
+      ((not (sh/exec-p "./build/alien-ir-verify"))
+       (print-err "K1 MIR gate: build/alien-ir-verify missing or not executable") 1)
+      ((not (baseline-ok work baseline))
+       (print-err "BASELINE_WORK must be \"plain\" or a distinct WORK directory with aos.elf and offsets.txt") 2)
+      ((not (system-exe "timeout")) (print "[SKIP] AlienOS KVM benchmark: system timeout not found") 0)
+      ((not (system-exe "rm")) (print "[SKIP] AlienOS KVM benchmark: system rm not found") 0)
+      ((null (sh/which "gcc")) (print "[SKIP] AlienOS KVM benchmark: gcc not found") 0)
+      ((null (sh/sys-which "mktemp")) (print "[SKIP] AlienOS KVM benchmark: mktemp not found") 0)
+      ((not (sh/exec-p "./build/alien-compiler")) (print "[SKIP] AlienOS KVM benchmark: build/alien-compiler not found") 0)
+      (t (benchmark work rounds iters cpu out baseline)))))
+
+;; Checks arguments, clears stale outputs upfront, and runs the build gate in the caller's scratch directory.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (count (length args))
+         (num (lambda (i d) (if (> count i) (s/parse-uint (nth i args)) d)))
+         (rounds (funcall num 1 9))
+         (iters (funcall num 2 1000000))
+         (cpu (funcall num 3 3))
+         (out (if (> count 4) (nth 4 args) nil))
+         (baseline (if (> count 5) (nth 5 args) nil))
+         (plain (equal baseline "plain")))
+    (cond
+      ((or (< count 1) (> count 6) (equal (car args) "") (null rounds) (< rounds 1) (> rounds 99) (null iters)
+           (< iters 1000) (> iters 50000000) (null cpu) (and out (equal out "")))
+       (print-err "Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]")
+       2)
+      ((sh/symlink-p (car args))
+       (if (and out (not (s/starts-with out (cat (car args) "/")))) (unlink-out out))
+       (print-err (cat "symlinked K1 build directory: " (car args))) 2)
+      ((not (system-exe "readlink"))
+       (clear-outputs (car args) plain out)
+       (print "[SKIP] AlienOS KVM benchmark: system readlink not found") 0)
+      ((not (sh/mkdir-p (car args)))
+       (clear-outputs (car args) plain out)
+       (print-err (cat "cannot create " (car args))) 2)
+      (t
+       (let ((work (sh/realpath (car args))))
+         (if work
+           (run-in-work work rounds iters cpu out baseline)
+           (progn
+             (clear-outputs (car args) plain out)
+             (print-err (cat "cannot resolve " (car args))) 2)))))))

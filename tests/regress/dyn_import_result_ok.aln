@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; X5: importing pure higher-order combinators (like lib/result.aln) must not break !dyn programs
+;; that have escaping effectful closures, whether unused or called with statically pure closures.
+(module res_x5
+  (export Option None Some some-val Result Ok Err ok-val option-map option-and-then result-map result-and-then)
+  (data (Option a) (None) (Some (val a)))
+  (data (Result ok err) (Ok (val ok)) (Err (err err)))
+  (def (option-map a b) ((o (Option a)) (f (fn (a) b))) -> (Option b)
+    (match o ((None) (None)) ((Some v) (Some (f v)))))
+  (def (option-and-then a b) ((o (Option a)) (f (fn (a) (Option b)))) -> (Option b)
+    (match o ((None) (None)) ((Some v) (f v))))
+  (def (result-map ok ok2 err) ((r (Result ok err)) (f (fn (ok) ok2))) -> (Result ok2 err)
+    (match r ((Ok v) (Ok (f v))) ((Err e) (Err e))))
+  (def (result-and-then ok ok2 err) ((r (Result ok err)) (f (fn (ok) (Result ok2 err)))) -> (Result ok2 err)
+    (match r ((Ok v) (f v)) ((Err e) (Err e)))))
+
+(import res_x5)
+
+(def add1 ((x i64)) -> i64 (+ x 1))
+
+(def main () (!io !dyn)
+  (let* ((f (lambda (n) (let ((_ (sys-time-ns))) (+ n 10))))
+         (a (funcall f 5))
+         (b (ok-val (Ok 42)))
+         (c (some-val (option-map (Some 41) (lambda (x) (+ x 1)))))
+         (d (some-val (option-map (Some 9) add1))))
+    (list a b c d)))

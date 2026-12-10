@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T17 RT-2 (adversarial review): a user `Num` struct or `Number` ADT shadows the `num`/`number` primitive names in
+;; a record field, and the field guard checks the user type. Closed-world record kinds must not read such a field as
+;; a primitive number: literals, keyword `put`s and `get`s through it keep every record and `number` guard.
+(def- try1 (f) (!try) (xa-try f))
+(struct Num (val i64))
+(data Number (Zero) (One (v i64)))
+(type RNum (record (:n Num)))
+(type RNb (record (:n Number)))
+(def- need-rnum ((r RNum)) -> any (get r ':n))
+(def- give-42 () -> any 42)
+(def- mk-bad-rnum () -> RNum (map ':n (give-42)))
+(def- take-number ((x number)) -> any x)
+(def- id-r ((r RNum)) -> any (get r ':n))
+(def- leak ((r RNum)) -> any (take-number (id-r r)))
+(def- need-rnum2 ((r RNum)) -> any (get r ':n))
+(def- bad-put ((r RNum)) -> any (need-rnum2 (put r ':n (give-42))))
+(def- need-rnb ((r RNb)) -> any (get r ':n))
+(def main () (!try)
+  (list (try1 (lambda () (need-rnum (map ':n (give-42)))))
+        (try1 (lambda () (mk-bad-rnum)))
+        (try1 (lambda () (leak (map ':n (make-num 7)))))
+        (try1 (lambda () (bad-put (map ':n (make-num 7)))))
+        (try1 (lambda () (need-rnb (map ':n (give-42)))))
+        (num-val (need-rnum (map ':n (make-num 5))))))

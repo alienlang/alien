@@ -1,0 +1,1603 @@
+;;; xa_eval_t18.aln -- Wave-T18 Pillar A semantics for the reference evaluator (alien-eval):
+;;; structural record patterns, type patterns, typed-match "Match failure" fallthrough,
+;;; nil arms beside ADT variants, multi-ADT variant matches, and if-some/when-some/if-match/when-match.
+
+;;; ============================================================================
+;;; T18.1 Shared record & type pattern predicates, parsers, and exact diagnostics
+;;; ============================================================================
+
+;; Unique sentinel marking pending Phase 2 record defaults inside a Phase 1 lenv prefix.
+(def xae-t18-dflt-tag () nil)
+
+;; True when `pat` is a `(record ...)` pattern form.
+(def xae-t18-rec-pat-p (pat) -> bool
+  (and (pairp pat)
+       (symbolp (car pat))
+       (not (null (car pat)))
+       (equal (string-downcase (str (car pat))) "record")))
+
+;; True when `pat` is a `(: ...)` type pattern form.
+(def xae-t18-ty-pat-p (pat) -> bool
+  (and (pairp pat)
+       (symbolp (car pat))
+       (not (null (car pat)))
+       (equal (string-downcase (str (car pat))) ":")))
+
+;; True when `x` is a valid non-nil, non-t, non-keyword variable symbol for binding forms.
+(def xae-t18-valid-var-sym-p (x) -> bool
+  (if (or (null x) (eq x t) (not (symbolp x)))
+    nil
+    (let ((s (string-downcase (str x))))
+      (and (not (equal s "nil"))
+           (not (equal s "t"))
+           (not (xae-t15-kw-sym-p s))))))
+
+;; True when `x` is the symbol `t` or `nil` (returns "t", "nil", or nil).
+(def- xae-t18-bool-lit-name (x)
+  (cond
+    ((null x) "nil")
+    ((eq x t) "t")
+    ((symbolp x)
+     (let ((s (string-downcase (str x))))
+       (cond
+         ((equal s "nil") "nil")
+         ((equal s "t") "t")
+         (t nil))))
+    (t nil)))
+
+;; Validates the binder slot of `(:k :opt x dflt)`, rejecting t/nil (pun diagnostic) and refutable patterns.
+(def- xae-t18-chk-dflt-binder (fp k x allow-adt dvar-p) -> bool
+  (let ((bl (xae-t18-bool-lit-name x)))
+    (cond
+      ((not (null bl))
+       (xae-raise (cat "Match error: record pattern pun " (xae-format-sexp fp)
+                       " cannot bind " bl "; write (" (xae-format-sexp k) " name)")))
+      ((not (symbolp x))
+       (xae-raise (cat "Match error: record pattern default for " (xae-format-sexp k)
+                       " needs a binder or _ (a refutable pattern cannot follow a default)")))
+      ((let ((low (string-downcase (str x))))
+         (and (not (equal low "_")) (funcall dvar-p low)))
+       (xae-raise (cat "Match error: record pattern default for " (string-downcase (str k))
+                       " needs a binder or _ (a variant is not a binder)")))
+      (t t))))
+
+;; Raises the canonical malformed record field pattern diagnostic for `fp`.
+(def- xae-t18-bad-fpat (fp)
+  (xae-raise (cat "Match error: malformed record field pattern " (xae-format-sexp fp)
+                  ", expected (:k), (:k p), (:k :opt p) or (:k :opt binder default)")))
+
+;; True when `x` is the keyword symbol `:opt` (case-insensitive).
+(def- xae-t18-opt-kw-p (x) -> bool
+  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":opt")))
+
+;; Parses one record field pattern into `#(klow ksym mode subpat dflt fp)` with exact Section 6 diagnostics.
+(def- xae-t18-parse-fpat (fp seen (in-or bool) (allow-adt bool) dvar-p)
+  (let ((n (if (pairp fp) (xae-proper-list-len-loop fp 0) -1)))
+    (if (or (fx< n 1) (fx> n 4))
+      (xae-t18-bad-fpat fp)
+      (let* ((k (car fp))
+             (klow (if (and (symbolp k) (not (null k))) (string-downcase (str k)) "")))
+        (cond
+          ((not (xae-t15-kw-sym-p klow))
+           (xae-raise (cat "Match error: record pattern key must be a keyword symbol, got " (xae-format-sexp k))))
+          ((has seen klow)
+           (xae-raise (cat "Match error: duplicate record pattern key " (xae-format-sexp k))))
+          ((fx= n 1)
+           (let* ((ks (str k))
+                  (bstr (sub ks 1 (len ks)))
+                  (blow (string-downcase bstr)))
+             (cond
+               ((or (equal blow "t") (equal blow "nil"))
+                (xae-raise (cat "Match error: record pattern pun " (xae-format-sexp fp)
+                                " cannot bind " blow "; write (" (xae-format-sexp k) " name)")))
+               ((and (not (equal blow "_")) (funcall dvar-p blow))
+                (xae-raise (cat "Match error: record pattern pun (" klow ") names a variant; write (" klow " name)")))
+               (t (vec klow (sym klow) 'pun (sym bstr) nil fp)))))
+          ((fx= n 2)
+           (if (xae-t18-opt-kw-p (cadr fp))
+             (xae-t18-bad-fpat fp)
+             (vec klow (sym klow) 'req (cadr fp) nil fp)))
+          ((fx= n 3)
+           (if (not (xae-t18-opt-kw-p (cadr fp)))
+             (xae-t18-bad-fpat fp)
+             (vec klow (sym klow) 'opt (nth 2 fp) nil fp)))
+          (t
+           (cond
+             ((not (xae-t18-opt-kw-p (cadr fp))) (xae-t18-bad-fpat fp))
+             (in-or (xae-raise "Match error: record pattern defaults are not allowed inside an or pattern"))
+             (t
+              (xae-t18-chk-dflt-binder fp k (nth 2 fp) allow-adt dvar-p)
+              (vec klow (sym klow) 'dflt (nth 2 fp) (nth 3 fp) fp)))))))))
+
+;; Walks `(cdr pat)` of a `(record ...)` pattern into `#(closed fields)` in written order.
+(def- xae-t18-parse-rec-loop (xs seen acc (in-or bool) (allow-adt bool) dvar-p)
+  (if (null xs)
+    (vec t (reverse acc))
+    (let ((el (car xs))
+          (rest (cdr xs)))
+      (if (and (symbolp el) (not (null el)) (equal (string-downcase (str el)) "&open"))
+        (if (null rest)
+          (vec nil (reverse acc))
+          (xae-raise "Match error: &open must end a record pattern"))
+        (let ((fld (xae-t18-parse-fpat el seen in-or allow-adt dvar-p)))
+          (xae-t18-parse-rec-loop rest (put seen (at fld 0) t) (cons fld acc) in-or allow-adt dvar-p))))))
+
+;; Validates and parses `(record fpat ... [&open])` into `#(closed fields)`.
+(def xae-t18-parse-rec-pat (pat (in-or bool) (allow-adt bool) dvar-p)
+  (if (not (xae-proper-list-p (cdr pat)))
+    (xae-raise "match: invalid pattern list")
+    (xae-t18-parse-rec-loop (cdr pat) (map) nil in-or allow-adt dvar-p)))
+
+;; Validates and parses `(: p T)` into `(p . T)`, raising the exact Section 6 diagnostic if malformed.
+(def xae-t18-parse-ty-pat (pat)
+  (if (and (pairp pat) (xae-proper-list-p (cdr pat)) (fx= (xae-proper-list-len-loop (cdr pat) 0) 2))
+    (cons (cadr pat) (nth 2 pat))
+    (xae-raise (cat "Match error: type pattern expects (: pattern type), got " (xae-format-sexp pat)))))
+
+;;; ============================================================================
+;;; T18.2 Type Pattern Testing (strict bool, aliases, records, structs, ADTs)
+;;; ============================================================================
+
+;; Extracts the active generic type-parameter map from an evaluator lexical environment, or an empty map.
+(def xae-t18-lenv-tpset (lenv)
+  (let ((hit (xae-lenv-find '__xa_tscope lenv)))
+    (if (and (pairp hit) (pairp (cdr hit))) (car (cdr hit)) (map))))
+
+;; Evaluates a builtin leaf type name against `val`, returning `(ok . bool)` or `'unknown` if not a builtin leaf.
+(def- xae-t18-leaf-test ((s str) val)
+  (cond
+    ((or (equal s "i64") (equal s "fixnum"))
+     (cons 'ok (and (numberp val) (not (f64p val)) (xae-fix61p val))))
+    ((equal s "int") (cons 'ok (and (numberp val) (not (f64p val)))))
+    ((or (equal s "num") (equal s "number")) (cons 'ok (or (numberp val) (f64p val))))
+    ((or (equal s "f64") (equal s "float")) (cons 'ok (f64p val)))
+    ((or (equal s "str") (equal s "string")) (cons 'ok (stringp val)))
+    ((or (equal s "sym") (equal s "symbol")) (cons 'ok (and (symbolp val) (not (null val)))))
+    ((or (equal s "bool") (equal s "boolean")) (cons 'ok (or (eq val t) (null val))))
+    ((equal s "nil") (cons 'ok (null val)))
+    ((equal s "any") (cons 'ok t))
+    ((equal s "list") (cons 'ok (or (null val) (pairp val))))
+    ((equal s "pair") (cons 'ok (pairp val)))
+    ((or (equal s "vec") (equal s "vector")) (cons 'ok (xae-vecp val)))
+    ((equal s "pvec") (cons 'ok (and (xae-plain-vec-p val) (pvecp val))))
+    ((equal s "map") (cons 'ok (xae-mapp val)))
+    ((equal s "strbuf") (cons 'ok (strbufp val)))
+    ((equal s "slice") (cons 'ok (slicep val)))
+    ((or (equal s "fn") (equal s "function")) (cons 'ok (and (functionp val) (not (xae-futurep val)))))
+    ((equal s "pid") (cons 'ok (pidp val)))
+    ((equal s "future") (cons 'ok (xae-futurep val)))
+    ((equal s "i64-vec") (cons 'ok (i64-vecp val)))
+    ((equal s "f64-vec") (cons 'ok (f64-vecp val)))
+    ((equal s "f32-vec") (cons 'ok (f32-vecp val)))
+    ((equal s "i32-vec") (cons 'ok (i32-vecp val)))
+    ((equal s "u8-vec") (cons 'ok (u8-vecp val)))
+    (t 'unknown)))
+
+;; True when `s` is a testable builtin leaf type name.
+(def- xae-t18-builtin-leaf-p ((s str)) -> bool
+  (pairp (xae-t18-leaf-test s nil)))
+
+;; Tests `val` against a nominal struct, newtype, or ADT name in `smap`, returning `(ok . bool)` or `'unknown`.
+(def- xae-t18-nominal-test (nm val smap)
+  (let ((st (xae-struct-lookup nm smap)))
+    (if (not (null st))
+      (cons 'ok (not (null (xae-pattern-payload val (car st) (fx+ (cdr st) 1) smap))))
+      (let* ((low (string-downcase (str nm)))
+             (dt (get smap (sym (cat "__dtype:" low)))))
+        (cond
+          ((xae-t21a-is-newtype-p low smap) (cons 'ok (xae-t21a-type-pat-test low val smap)))
+          ((null dt) 'unknown)
+          (t
+           (cons 'ok
+             (and (xae-plain-vec-p val) (fx>= (len val) 1)
+                  (let ((tg (at val 0)))
+                    (and (numberp tg) (not (f64p tg)) (xae-fix61p tg)
+                         (fx>= tg (car dt)) (fx< tg (fx+ (car dt) (cdr dt)))))))))))))
+
+;; Tests every field of a parsed record type against map value `val` using strict T18 field tests.
+(def- xae-t18-rectype-fields-test (fields val smap tpset (present-cnt i64))
+  (if (null fields)
+    (values t present-cnt)
+    (let* ((f (car fields))
+           (ksym (sym (at f 0)))
+           (optp (at f 1))
+           (ft (at f 2))
+           (fv (get val ksym))
+           (pres (if fv t (has val ksym))))
+      (cond
+        ((and (not optp) (not pres)) (values nil 0))
+        ((not pres) (xae-t18-rectype-fields-test (cdr fields) val smap tpset present-cnt))
+        ((not (xae-t18-type-test-p ft fv smap tpset)) (values nil 0))
+        (t (xae-t18-rectype-fields-test (cdr fields) val smap tpset (fx+ present-cnt 1)))))))
+
+;; Tests an `(or T1 ...)` type pattern member list against `val`.
+(def- xae-t18-or-type-test (ts val smap tpset) -> bool
+  (cond
+    ((null ts) nil)
+    ((xae-t18-type-test-p (car ts) val smap tpset) t)
+    (t (xae-t18-or-type-test (cdr ts) val smap tpset))))
+
+;; Tests a compound expanded type `(hs ...)` against `val` per Contract Section 3.
+(def- xae-t18-compound-type-test (ty raw-ty val smap tpset) -> bool
+  (let* ((hd (car ty))
+         (args (cdr ty))
+         (hs (string-downcase (str hd)))
+         (n (xae-proper-list-len-loop args 0)))
+    (cond
+      ((fx< n 0) (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty))))
+      ((and (equal hs "quote") (fx= n 1) (symbolp (car args)) (not (null (car args))))
+       (eq val (car args)))
+      ((and (equal hs "?") (fx= n 1))
+       (or (null val) (xae-t18-type-test-p (car args) val smap tpset)))
+      ((and (equal hs "or") (fx>= n 1))
+       (xae-t18-or-type-test args val smap tpset))
+      ((xae-t15-record-head-p hs)
+       (if (not (xae-mapp val))
+         nil
+         (let ((rec (xae-t15-parse-record ty)))
+           (bind (ok pcnt) (xae-t18-rectype-fields-test (at rec 1) val smap tpset 0)
+             (and ok (or (not (at rec 0)) (fx= (map-len val) pcnt)))))))
+      ((and (equal hs "struct") (fx= n 1) (symbolp (car args)))
+       (xae-t18-type-test-p (car args) val smap tpset))
+      ((and (equal hs "list") (fx= n 1)) (or (null val) (pairp val)))
+      ((and (equal hs "pair") (fx= n 2)) (pairp val))
+      ((and (or (equal hs "vec") (equal hs "vector")) (or (fx= n 1) (fx= n 2))) (xae-vecp val))
+      ((and (equal hs "tuple") (fx>= n 1)) (xae-vecp val))
+      ((and (equal hs "pvec") (fx= n 1)) (and (xae-plain-vec-p val) (pvecp val)))
+      ((and (equal hs "map") (fx= n 2)) (xae-mapp val))
+      ((and (or (equal hs "fn") (equal hs "function")) (or (fx= n 2) (fx= n 3)))
+       (and (functionp val) (not (xae-futurep val))))
+      ((and (equal hs "pid") (fx= n 1)) (pidp val))
+      ((and (equal hs "future") (fx= n 1)) (xae-futurep val))
+      ((and (equal hs "i64-vec") (fx= n 1)) (i64-vecp val))
+      ((and (equal hs "f64-vec") (fx= n 1)) (f64-vecp val))
+      ((and (equal hs "f32-vec") (fx= n 1)) (f32-vecp val))
+      ((and (equal hs "i32-vec") (fx= n 1)) (i32-vecp val))
+      ((and (equal hs "u8-vec") (fx= n 1)) (u8-vecp val))
+      ((and (equal hs "dyn") (fx= n 1))
+       (let ((sp (xae-t18b-try-parse-dyn-spec (car args))))
+         (xae-raise (cat "Match error: type pattern cannot test (dyn "
+                         (if (null sp) (xae-format-sexp (car args)) (at sp 0))
+                         "); call a trait method instead"))))
+      ((xae-t12-refine-p ty smap tpset) (xae-t18-type-test-p (car ty) val smap tpset))
+      (t
+       (let ((nr (xae-t18-nominal-test hd val smap)))
+         (if (pairp nr)
+           (cdr nr)
+           (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))))
+
+;; Evaluates runtime type test `test(T, val)` for `(: p T)` after expanding type aliases.
+(def xae-t18-type-test-p (raw-ty val smap tpset) -> bool
+  (let ((ty (xae-expand-type raw-ty smap tpset (map) (map))))
+    (cond
+      ((null ty) (null val))
+      ((symbolp ty)
+       (let ((low (string-downcase (str ty))))
+         (if (has tpset low)
+           (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))
+           (let ((lr (xae-t18-leaf-test low val)))
+             (if (pairp lr)
+               (cdr lr)
+               (let ((nr (xae-t18-nominal-test ty val smap)))
+                 (if (pairp nr)
+                   (cdr nr)
+                   (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty))))))))))
+      ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+       (xae-t18-compound-type-test ty raw-ty val smap tpset))
+      (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
+
+;; Validates every field type of a parsed record type using `chk-fn`.
+(def- xae-t18-chk-rec-ftypes (fields chk-fn) -> bool
+  (if (null fields)
+    t
+    (progn
+      (funcall chk-fn (at (car fields) 2))
+      (xae-t18-chk-rec-ftypes (cdr fields) chk-fn))))
+
+;; Validates every member of a type list using `chk-fn`.
+(def- xae-t18-chk-ty-list (ts chk-fn) -> bool
+  (if (null ts)
+    t
+    (progn
+      (funcall chk-fn (car ts))
+      (xae-t18-chk-ty-list (cdr ts) chk-fn))))
+
+;; Validates a compound expanded type is testable, parameterized by nominal-exists predicate and recursive checker.
+(def- xae-t18-chk-compound-ty (ty raw-ty nom-p refine-p rec-chk) -> bool
+  (let* ((hd (car ty))
+         (args (cdr ty))
+         (hs (string-downcase (str hd)))
+         (n (xae-proper-list-len-loop args 0)))
+    (cond
+      ((fx< n 0) (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty))))
+      ((and (equal hs "quote") (fx= n 1) (symbolp (car args)) (not (null (car args)))) t)
+      ((and (equal hs "?") (fx= n 1)) (funcall rec-chk (car args)))
+      ((and (equal hs "or") (fx>= n 1)) (xae-t18-chk-ty-list args rec-chk))
+      ((xae-t15-record-head-p hs)
+       (xae-t18-chk-rec-ftypes (at (xae-t15-parse-record ty) 1) rec-chk))
+      ((and (equal hs "struct") (fx= n 1) (symbolp (car args))) (funcall rec-chk (car args)))
+      ((or (and (equal hs "list") (fx= n 1))
+           (and (equal hs "pair") (fx= n 2))
+           (and (or (equal hs "vec") (equal hs "vector")) (or (fx= n 1) (fx= n 2)))
+           (and (equal hs "tuple") (fx>= n 1))
+           (and (equal hs "pvec") (fx= n 1))
+           (and (equal hs "map") (fx= n 2))
+           (and (or (equal hs "fn") (equal hs "function")) (or (fx= n 2) (fx= n 3)))
+           (and (equal hs "pid") (fx= n 1))
+           (and (equal hs "future") (fx= n 1))
+           (and (or (equal hs "i64-vec") (equal hs "f64-vec") (equal hs "f32-vec")
+                    (equal hs "i32-vec") (equal hs "u8-vec")) (fx= n 1)))
+       t)
+      ((and (equal hs "dyn") (fx= n 1))
+       (let ((sp (xae-t18b-try-parse-dyn-spec (car args))))
+         (xae-raise (cat "Match error: type pattern cannot test (dyn "
+                         (if (null sp) (xae-format-sexp (car args)) (at sp 0))
+                         "); call a trait method instead"))))
+      ((funcall refine-p ty) (funcall rec-chk (car ty)))
+      ((funcall nom-p hs) t)
+      (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
+
+;; Validates at runtime that `raw-ty` in `(: p T)` is a testable type (even when an arm is not reached).
+(def xae-t18-rt-type-valid-p (raw-ty smap tpset) -> bool
+  (let ((ty (xae-expand-type raw-ty smap tpset (map) (map))))
+    (cond
+      ((null ty) t)
+      ((symbolp ty)
+       (let ((low (string-downcase (str ty))))
+         (cond
+           ((has tpset low)
+            (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty))))
+           ((xae-t18-builtin-leaf-p low) t)
+           ((or (not (null (xae-struct-lookup ty smap)))
+                (xae-t21a-is-newtype-p low smap)
+                (not (null (get smap (sym (cat "__dtype:" low))))))
+            t)
+           (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
+      ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+       (xae-t18-chk-compound-ty ty raw-ty
+         (lambda (hs)
+           (or (not (null (xae-struct-lookup (sym hs) smap)))
+               (xae-t21a-is-newtype-p hs smap)
+               (not (null (get smap (sym (cat "__dtype:" hs)))))))
+         (lambda (x) (xae-t12-refine-p x smap tpset))
+         (lambda (sub) (xae-t18-rt-type-valid-p sub smap tpset))))
+      (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
+
+;; Static-audit counterpart checking that `raw-ty` in `(: p T)` is testable using `tbl` and enclosing `fntps`.
+(def xae-t18-smv-type-valid-p (raw-ty tbl fntps) -> bool
+  (let* ((smap (get-or tbl " smap" (map)))
+         (sub (xae-smv-id-sub (map-keys fntps) (map)))
+         (ty0 (xae-smv-expand-type raw-ty sub tbl))
+         (ty (if (and (equal ty0 raw-ty) (fx> (len smap) 0))
+               (xae-expand-type raw-ty smap fntps (map) (map))
+               ty0)))
+    (cond
+      ((null ty) t)
+      ((symbolp ty)
+       (let ((low (string-downcase (str ty))))
+         (cond
+           ((has fntps low)
+            (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty))))
+           ((xae-t18-builtin-leaf-p low) t)
+           ((or (not (null (get tbl (cat "s:" low))))
+                (not (null (get tbl (cat "d:" low))))
+                (not (null (xae-struct-lookup ty smap)))
+                (xae-t21a-is-newtype-p low smap)
+                (not (null (get smap (sym (cat "__dtype:" low))))))
+            t)
+           (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
+      ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+       (xae-t18-chk-compound-ty ty raw-ty
+         (lambda (hs)
+           (or (not (null (get tbl (cat "s:" hs))))
+               (not (null (get tbl (cat "d:" hs))))
+               (not (null (xae-struct-lookup (sym hs) smap)))
+               (xae-t21a-is-newtype-p hs smap)
+               (not (null (get smap (sym (cat "__dtype:" hs)))))))
+         (lambda (x) (and (fx> (len smap) 0) (xae-t12-refine-p x smap fntps)))
+         (lambda (subt) (xae-t18-smv-type-valid-p subt tbl fntps))))
+      (t (xae-raise (cat "Match error: type pattern cannot test " (xae-format-sexp raw-ty)))))))
+
+;;; ============================================================================
+;;; T18.3 Runtime Pattern Matching (Phase 1 Structural & Phase 2 Defaults)
+;;; ============================================================================
+
+;; Matches parsed record fields left-to-right in Phase 1, deferring absent defaults into `lenv`.
+(def- xae-t18-match-rec-fields (fields val lenv genv (pcnt i64) (closed bool))
+  (if (null fields)
+    (if (and closed (not (fx= (map-len val) pcnt)))
+      nil
+      (cons t lenv))
+    (let* ((f (car fields))
+           (ksym (at f 1))
+           (mode (at f 2))
+           (sub (at f 3))
+           (dflt (at f 4))
+           (rv (get val ksym))
+           (pres (if rv t (has val ksym)))
+           (np (if pres (fx+ pcnt 1) pcnt)))
+      (cond
+        ((eq mode 'pun)
+         (if (not pres)
+           nil
+           (let ((nl (if (eq sub '_) lenv (cons (cons sub rv) lenv))))
+             (xae-t18-match-rec-fields (cdr fields) val nl genv np closed))))
+        ((eq mode 'req)
+         (if (not pres)
+           nil
+           (let ((r1 (xae-match-pat sub rv lenv genv)))
+             (if (null r1)
+               nil
+               (xae-t18-match-rec-fields (cdr fields) val (cdr r1) genv np closed)))))
+        ((eq mode 'opt)
+         (let ((r1 (xae-match-pat sub (if pres rv nil) lenv genv)))
+           (if (null r1)
+             nil
+             (xae-t18-match-rec-fields (cdr fields) val (cdr r1) genv np closed))))
+        (t
+         (if pres
+           (let ((nl (if (eq sub '_) lenv (cons (cons sub rv) lenv))))
+             (xae-t18-match-rec-fields (cdr fields) val nl genv np closed))
+           (let ((nl (cons (cons xae-t18-dflt-tag (cons sub dflt)) lenv)))
+             (xae-t18-match-rec-fields (cdr fields) val nl genv np closed))))))))
+
+;; Phase 1 match handler for `(record fpat ... [&open])`.
+(def xae-t18-match-record (pat val lenv genv)
+  (let* ((smap (xae-genv-structs genv))
+         (rec (xae-t18-parse-rec-pat pat nil t (lambda (low) (not (null (xae-dvar-lookup (sym low) smap)))))))
+    (if (not (xae-mapp val))
+      nil
+      (xae-t18-match-rec-fields (at rec 1) val lenv genv 0 (at rec 0)))))
+
+;; Phase 1 match handler for `(: p T)`.
+(def xae-t18-match-type (pat val lenv genv)
+  (let* ((pr (xae-t18-parse-ty-pat pat))
+         (sub (car pr))
+         (raw-ty (cdr pr))
+         (smap (xae-genv-structs genv))
+         (tpset (xae-t18-lenv-tpset lenv)))
+    (if (xae-t18-type-test-p raw-ty val smap tpset)
+      (xae-match-pat sub val lenv genv)
+      nil)))
+
+;; Returns true iff any entry between `cur` and `base` (by pointer identity) is a deferred Phase 2 default.
+(def- xae-t18-has-dflt-p (cur base) -> bool
+  (cond
+    ((or (null cur) (eq cur base)) nil)
+    ((and (pairp (car cur)) (eq (car (car cur)) xae-t18-dflt-tag)) t)
+    (t (xae-t18-has-dflt-p (cdr cur) base))))
+
+;; Splits the Phase 1 prefix `cur..base` into `(regular-bindings . written-order-defaults)`.
+(def- xae-t18-split-arm-env (cur base reg dflts)
+  (cond
+    ((or (null cur) (eq cur base)) (cons reg dflts))
+    ((and (pairp (car cur)) (eq (car (car cur)) xae-t18-dflt-tag))
+     (xae-t18-split-arm-env (cdr cur) base reg (cons (cdr (car cur)) dflts)))
+    (t (xae-t18-split-arm-env (cdr cur) base (cons (car cur) reg) dflts))))
+
+;; Prepends reversed regular bindings onto `base` while preserving original binding order.
+(def- xae-t18-prepend-reg (reg base)
+  (if (null reg) base (xae-t18-prepend-reg (cdr reg) (cons (car reg) base))))
+
+;; Evaluates pending absent defaults in written order in the enclosing `base-lenv`, adding non-_ binders.
+(def- xae-t18-eval-dflts-d (dflts base-lenv out-lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (null dflts)
+    (values out-lenv genv)
+    (let* ((entry (car dflts))
+           (bsym (car entry))
+           (dexpr (cdr entry)))
+      (bind (dv ng) (xae-eval-nt-d dexpr base-lenv genv d)
+        (let ((nl (if (eq bsym '_) out-lenv (cons (cons bsym dv) out-lenv))))
+          (xae-t18-eval-dflts-d (cdr dflts) base-lenv nl ng d))))))
+
+;; Runs Phase 2 for a matched arm: evaluates any deferred record defaults in enclosing `base-lenv`.
+(def xae-t18-finish-arm-d (arm-lenv base-lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (not (xae-t18-has-dflt-p arm-lenv base-lenv))
+    (values arm-lenv genv)
+    (let* ((sp (xae-t18-split-arm-env arm-lenv base-lenv nil nil))
+           (reg-lenv (xae-t18-prepend-reg (car sp) base-lenv)))
+      (xae-t18-eval-dflts-d (cdr sp) base-lenv reg-lenv genv d))))
+
+;;; ============================================================================
+;;; T18.4 Typed Match Detection & Runtime/Static Pattern Walkers
+;;; ============================================================================
+
+;; Scans top-level pattern alternatives (flattening top-level `or`), tracking record/type arms, nil arms, and ADT owners.
+(def- xae-t18-scan-top-pats (stk dt-fn has-nil first-dt) -> bool
+  (if (null stk)
+    nil
+    (let ((p (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (null p) (and (symbolp p) (equal (string-downcase (str p)) "nil")))
+         (if (not (null first-dt))
+           t
+           (xae-t18-scan-top-pats rem dt-fn t first-dt)))
+        ((and (pairp p) (symbolp (car p)) (not (null (car p))))
+         (let ((hn (string-downcase (str (car p)))))
+           (cond
+             ((or (equal hn "record") (equal hn ":")) t)
+             ((equal hn "or")
+              (xae-t18-scan-top-pats (append (if (xae-proper-list-p (cdr p)) (cdr p) nil) rem) dt-fn has-nil first-dt))
+             (t
+              (let ((dt (funcall dt-fn hn)))
+                (cond
+                  ((null dt) (xae-t18-scan-top-pats rem dt-fn has-nil first-dt))
+                  (has-nil t)
+                  ((null first-dt) (xae-t18-scan-top-pats rem dt-fn has-nil dt))
+                  ((not (equal dt first-dt)) t)
+                  (t (xae-t18-scan-top-pats rem dt-fn has-nil first-dt))))))))
+        ((symbolp p)
+         (let ((sn (string-downcase (str p))))
+           (if (or (equal sn "_") (equal sn "else") (equal sn "t"))
+             (xae-t18-scan-top-pats rem dt-fn has-nil first-dt)
+             (let ((dt (funcall dt-fn sn)))
+               (cond
+                 ((null dt) (xae-t18-scan-top-pats rem dt-fn has-nil first-dt))
+                 (has-nil t)
+                 ((null first-dt) (xae-t18-scan-top-pats rem dt-fn has-nil dt))
+                 ((not (equal dt first-dt)) t)
+                 (t (xae-t18-scan-top-pats rem dt-fn has-nil first-dt)))))))
+        (t (xae-t18-scan-top-pats rem dt-fn has-nil first-dt))))))
+
+;; Collects raw top-level arm patterns from raw match clauses.
+(def- xae-t18-cls-pats (cls acc)
+  (cond
+    ((not (pairp cls)) (reverse acc))
+    ((pairp (car cls)) (xae-t18-cls-pats (cdr cls) (cons (car (car cls)) acc)))
+    (t (xae-t18-cls-pats (cdr cls) acc))))
+
+;; Collects top-level arm patterns from split SMV clauses `#(pat hasg guard body)`.
+(def- xae-t18-scls-pats (scls acc)
+  (if (null scls) (reverse acc) (xae-t18-scls-pats (cdr scls) (cons (at (car scls) 0) acc))))
+
+;; Runtime typed-match detector per Contract Section 4 (record/: arm, nil beside variant, or >=2 data types).
+(def xae-t18-typed-match-p (cls smap) -> bool
+  (xae-t18-scan-top-pats (xae-t18-cls-pats cls nil)
+    (lambda (hn) (get smap (sym (cat "__dvar_dt:" hn))))
+    nil nil))
+
+;; Static-audit typed-match detector using `tbl`'s `"v:<name>"` variant-to-ADT map.
+(def xae-t18-smv-typed-match-p (scls tbl) -> bool
+  (xae-t18-scan-top-pats (xae-t18-scls-pats scls nil)
+    (lambda (hn)
+      (let ((v (xae-smv-var tbl hn)))
+        (if (null v) nil (at v 0))))
+    nil nil))
+
+;; Adds a binder symbol (skipping `_`) to a runtime duplicate-check `seen` map.
+(def- xae-t18-rt-add-binder (sym0 seen)
+  (cond
+    ((or (null sym0) (eq sym0 '_)) seen)
+    ((has seen sym0)
+     (xae-raise (cat "Match error: duplicate pattern variable " (str sym0))))
+    (t (put seen sym0 t))))
+
+;; Runtime duplicate-variable checker for `(record ...)` patterns.
+(def xae-t18-pat-dups-rec (pat genv seen)
+  (let* ((smap (xae-genv-structs genv))
+         (rec (xae-t18-parse-rec-pat pat nil t (lambda (low) (not (null (xae-dvar-lookup (sym low) smap)))))))
+    (xae-t18-pat-dups-rec-loop (at rec 1) genv seen)))
+
+;; Helper folding runtime duplicate checks across parsed record fields.
+(def- xae-t18-pat-dups-rec-loop (fields genv seen)
+  (if (null fields)
+    seen
+    (let* ((f (car fields))
+           (mode (at f 2))
+           (sub (at f 3))
+           (ns (if (or (eq mode 'pun) (eq mode 'dflt))
+                 (xae-t18-rt-add-binder sub seen)
+                 (xae-pat-check-dups sub genv seen))))
+      (xae-t18-pat-dups-rec-loop (cdr fields) genv ns))))
+
+;; Runtime `or`-variable collector for `(record ...)` patterns.
+(def xae-t18-pat-or-vars-rec (pat genv acc)
+  (let* ((smap (xae-genv-structs genv))
+         (rec (xae-t18-parse-rec-pat pat nil t (lambda (low) (not (null (xae-dvar-lookup (sym low) smap)))))))
+    (xae-t18-pat-or-vars-rec-loop (at rec 1) genv acc)))
+
+;; Helper collecting bound variables across parsed record fields.
+(def- xae-t18-pat-or-vars-rec-loop (fields genv acc)
+  (if (null fields)
+    acc
+    (let* ((f (car fields))
+           (mode (at f 2))
+           (sub (at f 3))
+           (na (cond
+                 ((or (eq mode 'pun) (eq mode 'dflt))
+                  (if (or (null sub) (eq sub '_)) acc (put acc sub t)))
+                 (t (xae-pat-or-vars sub genv acc)))))
+      (xae-t18-pat-or-vars-rec-loop (cdr fields) genv na))))
+
+;; Runtime validator for record patterns, type patterns, and defaults-inside-or across any pattern tree.
+(def xae-t18-validate-pat-rt (pat smap tpset (in-or bool)) -> bool
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) t)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) t)
+    ((xae-t18-ty-pat-p pat)
+     (let ((pr (xae-t18-parse-ty-pat pat)))
+       (xae-t18-rt-type-valid-p (cdr pr) smap tpset)
+       (xae-t18-validate-pat-rt (car pr) smap tpset in-or)))
+    ((xae-t18-rec-pat-p pat)
+     (let ((rec (xae-t18-parse-rec-pat pat in-or t (lambda (low) (not (null (xae-dvar-lookup (sym low) smap)))))))
+       (xae-t18-validate-rec-subs-rt (at rec 1) smap tpset in-or)))
+    ((eq (car pat) 'or)
+     (xae-t18-validate-pats-rt (cdr pat) smap tpset t))
+    (t (xae-t18-validate-pats-rt (cdr pat) smap tpset in-or))))
+
+;; Applies `xae-t18-validate-pat-rt` to each sub-pattern of a list.
+(def- xae-t18-validate-pats-rt (pats smap tpset (in-or bool)) -> bool
+  (if (pairp pats)
+    (progn
+      (xae-t18-validate-pat-rt (car pats) smap tpset in-or)
+      (xae-t18-validate-pats-rt (cdr pats) smap tpset in-or))
+    t))
+
+;; Applies `xae-t18-validate-pat-rt` to each `req`/`opt` field sub-pattern of a parsed record pattern.
+(def- xae-t18-validate-rec-subs-rt (fields smap tpset (in-or bool)) -> bool
+  (if (null fields)
+    t
+    (let ((f (car fields)))
+      (if (or (eq (at f 2) 'req) (eq (at f 2) 'opt))
+        (xae-t18-validate-pat-rt (at f 3) smap tpset in-or)
+        t)
+      (xae-t18-validate-rec-subs-rt (cdr fields) smap tpset in-or))))
+
+;; Rejects any record pattern default nested inside an `or` pattern (checked before `or`-distribution strips `or`).
+(def xae-t18-chk-no-dflt-in-or (pat (in-or bool)) -> bool
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) t)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) t)
+    ((xae-t18-ty-pat-p pat)
+     (if (and (pairp (cdr pat)) (pairp (cddr pat))) (xae-t18-chk-no-dflt-in-or (cadr pat) in-or) t))
+    ((xae-t18-rec-pat-p pat) (xae-t18-chk-rec-no-dflt-in-or (cdr pat) in-or))
+    ((equal (string-downcase (str (car pat))) "or")
+     (xae-t18-chk-list-no-dflt-in-or (cdr pat) t))
+    (t (xae-t18-chk-list-no-dflt-in-or (cdr pat) in-or))))
+
+;; Helper rejecting defaults inside record fields when `in-or` is true and recursing on sub-patterns.
+(def- xae-t18-chk-rec-no-dflt-in-or (args (in-or bool)) -> bool
+  (if (not (pairp args))
+    t
+    (let ((el (car args)))
+      (if (and (pairp el) (xae-proper-list-p el))
+        (let ((n (xae-proper-list-len-loop el 0)))
+          (cond
+            ((and (fx= n 2) (not (xae-t18-opt-kw-p (cadr el))))
+             (xae-t18-chk-no-dflt-in-or (cadr el) in-or))
+            ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el)))
+             (xae-t18-chk-no-dflt-in-or (nth 2 el) in-or))
+            ((and (fx= n 4) (xae-t18-opt-kw-p (cadr el)) in-or)
+             (xae-raise "Match error: record pattern defaults are not allowed inside an or pattern"))
+            (t t)))
+        t)
+      (xae-t18-chk-rec-no-dflt-in-or (cdr args) in-or))))
+
+;; Helper mapping `xae-t18-chk-no-dflt-in-or` over a sub-pattern list.
+(def- xae-t18-chk-list-no-dflt-in-or (ps (in-or bool)) -> bool
+  (if (pairp ps)
+    (progn
+      (xae-t18-chk-no-dflt-in-or (car ps) in-or)
+      (xae-t18-chk-list-no-dflt-in-or (cdr ps) in-or))
+    t))
+
+;; Static-audit `xae-smv-pt-chk` handler for `(record ...)` and `(: ...)` patterns (with `in-or` tracking).
+(def xae-t18-smv-pt-chk-rec (pat allow-adt tbl (in-or bool)) -> bool
+  (let ((rec (xae-t18-parse-rec-pat pat in-or allow-adt (lambda (low) (not (null (xae-smv-var tbl low)))))))
+    (xae-t18-smv-pt-chk-rec-subs (at rec 1) allow-adt tbl in-or)))
+
+;; Recursively checks `req`/`opt` sub-patterns of a parsed record pattern in static audit.
+(def- xae-t18-smv-pt-chk-rec-subs (fields allow-adt tbl (in-or bool)) -> bool
+  (if (null fields)
+    t
+    (let ((f (car fields)))
+      (if (or (eq (at f 2) 'req) (eq (at f 2) 'opt))
+        (xae-t18-smv-pt-chk-or (at f 3) allow-adt tbl in-or)
+        t)
+      (xae-t18-smv-pt-chk-rec-subs (cdr fields) allow-adt tbl in-or))))
+
+;; Static-audit `xae-smv-pt-chk` handler for `(: p T)` patterns.
+(def xae-t18-smv-pt-chk-ty (pat allow-adt tbl (in-or bool)) -> bool
+  (let* ((pr (xae-t18-parse-ty-pat pat))
+         (fntps (get-or tbl " fntps" (map))))
+    (xae-t18-smv-type-valid-p (cdr pr) tbl fntps)
+    (xae-t18-smv-pt-chk-or (car pr) allow-adt tbl in-or)))
+
+;; In-or-aware static pattern checker delegating back to `xae-smv-pt-chk` outside `or` contexts.
+(def xae-t18-smv-pt-chk-or (pat allow-adt tbl (in-or bool)) -> bool
+  (cond
+    ((not in-or) (xae-smv-pt-chk pat allow-adt tbl))
+    ((not (pairp pat)) (xae-smv-pt-chk pat allow-adt tbl))
+    ((not (symbolp (car pat))) (xae-raise "match: invalid pattern"))
+    (t
+     (let ((hn (string-downcase (str (car pat)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) t)
+         ((equal hn "record") (xae-t18-smv-pt-chk-rec pat allow-adt tbl t))
+         ((equal hn ":") (xae-t18-smv-pt-chk-ty pat allow-adt tbl t))
+         ((or (equal hn "list") (equal hn "vec") (equal hn "or"))
+          (xae-t18-smv-pt-chk-or-list (cdr pat) allow-adt tbl t))
+         ((equal hn "cons")
+          (if (fx= (xae-proper-list-len-loop (cdr pat) 0) 2)
+            (xae-t18-smv-pt-chk-or-list (cdr pat) allow-adt tbl t)
+            (xae-raise "match: cons pattern expects 2 args")))
+         ((not (null (get tbl (cat "s:" hn))))
+          (if (fx= (xae-proper-list-len-loop (cdr pat) 0) (get tbl (cat "s:" hn)))
+            (xae-t18-smv-pt-chk-or-list (cdr pat) allow-adt tbl t)
+            (xae-raise (cat "match: wrong arity for struct " hn))))
+         (t
+          (let ((v (xae-smv-var tbl hn)))
+            (if (null v)
+              (xae-raise (cat "match: unknown pattern head: " hn))
+              (progn
+                (xae-smv-chk-arity hn v (xae-proper-list-len-loop (cdr pat) 0))
+                (xae-t18-smv-pt-chk-or-list (cdr pat) allow-adt tbl t))))))))))
+
+;; Maps `xae-t18-smv-pt-chk-or` across a sub-pattern list.
+(def xae-t18-smv-pt-chk-or-list (xs allow-adt tbl (in-or bool)) -> bool
+  (if (pairp xs)
+    (progn
+      (xae-t18-smv-pt-chk-or (car xs) allow-adt tbl in-or)
+      (xae-t18-smv-pt-chk-or-list (cdr xs) allow-adt tbl in-or))
+    t))
+
+;; Extracts binders and sub-patterns from raw record pattern args leniently (syntax errors checked by pt-chk).
+(def xae-t18-rec-extract-items (args binders-acc subpats-acc)
+  (if (not (pairp args))
+    (cons (reverse binders-acc) (reverse subpats-acc))
+    (let ((el (car args)))
+      (if (and (pairp el) (xae-proper-list-p el))
+        (let ((n (xae-proper-list-len-loop el 0))
+              (k (car el)))
+          (cond
+            ((and (fx= n 1) (symbolp k) (not (null k)) (xae-t15-kw-sym-p (string-downcase (str k))))
+             (let* ((ks (str k))
+                    (bstr (sub ks 1 (len ks)))
+                    (blow (string-downcase bstr)))
+               (if (or (equal blow "_") (equal blow "t") (equal blow "nil"))
+                 (xae-t18-rec-extract-items (cdr args) binders-acc subpats-acc)
+                 (xae-t18-rec-extract-items (cdr args) (cons (sym bstr) binders-acc) subpats-acc))))
+            ((and (fx= n 2) (not (xae-t18-opt-kw-p (cadr el))))
+             (xae-t18-rec-extract-items (cdr args) binders-acc (cons (cadr el) subpats-acc)))
+            ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el)))
+             (xae-t18-rec-extract-items (cdr args) binders-acc (cons (nth 2 el) subpats-acc)))
+            ((and (fx= n 4) (xae-t18-opt-kw-p (cadr el)) (symbolp (nth 2 el)) (not (null (nth 2 el))))
+             (let* ((bx (nth 2 el))
+                    (blow (string-downcase (str bx))))
+               (if (or (equal blow "_") (equal blow "t") (equal blow "nil"))
+                 (xae-t18-rec-extract-items (cdr args) binders-acc subpats-acc)
+                 (xae-t18-rec-extract-items (cdr args) (cons bx binders-acc) subpats-acc))))
+            (t (xae-t18-rec-extract-items (cdr args) binders-acc subpats-acc))))
+        (xae-t18-rec-extract-items (cdr args) binders-acc subpats-acc)))))
+
+;; Adds extracted record-pattern binders (puns and default binders) into a duplicate-check `seen` set.
+(def xae-t18-smv-add-binders-dup (bs seen)
+  (if (null bs)
+    seen
+    (let ((low (string-downcase (str (car bs)))))
+      (if (has seen low)
+        (xae-raise (cat "Match error: duplicate pattern variable " (str (car bs))))
+        (xae-t18-smv-add-binders-dup (cdr bs) (put seen low t))))))
+
+;; Adds extracted record-pattern binders into a lowercase string set without duplicate errors.
+(def xae-t18-add-binders-set (bs acc)
+  (if (null bs)
+    acc
+    (xae-t18-add-binders-set (cdr bs) (put acc (string-downcase (str (car bs))) t))))
+
+;; Walks default expressions inside any record pattern nested in `pat`, invoking `walk-fn` on each default.
+(def xae-t18-walk-pat-dflts (pat walk-fn) -> bool
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) t)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) t)
+    ((xae-t18-ty-pat-p pat)
+     (if (and (pairp (cdr pat)) (pairp (cddr pat))) (xae-t18-walk-pat-dflts (cadr pat) walk-fn) t))
+    ((xae-t18-rec-pat-p pat) (xae-t18-walk-rec-dflts-loop (cdr pat) walk-fn))
+    (t (xae-t18-walk-pats-dflts-loop (cdr pat) walk-fn))))
+
+;; Helper walking record field patterns for default expressions and nested sub-pattern defaults.
+(def- xae-t18-walk-rec-dflts-loop (args walk-fn) -> bool
+  (if (not (pairp args))
+    t
+    (let ((el (car args)))
+      (if (and (pairp el) (xae-proper-list-p el))
+        (let ((n (xae-proper-list-len-loop el 0)))
+          (cond
+            ((fx= n 2) (xae-t18-walk-pat-dflts (cadr el) walk-fn))
+            ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el))) (xae-t18-walk-pat-dflts (nth 2 el) walk-fn))
+            ((and (fx= n 4) (xae-t18-opt-kw-p (cadr el))) (funcall walk-fn (nth 3 el)))
+            (t t)))
+        t)
+      (xae-t18-walk-rec-dflts-loop (cdr args) walk-fn))))
+
+;; Helper walking a list of sub-patterns for nested record defaults.
+(def- xae-t18-walk-pats-dflts-loop (ps walk-fn) -> bool
+  (if (pairp ps)
+    (progn
+      (xae-t18-walk-pat-dflts (car ps) walk-fn)
+      (xae-t18-walk-pats-dflts-loop (cdr ps) walk-fn))
+    t))
+
+;; Walks default expressions across all match clauses (called from SMV, prevalidation, and type validation).
+(def xae-t18-walk-cls-dflts (cls walk-fn) -> bool
+  (if (not (pairp cls))
+    t
+    (progn
+      (if (pairp (car cls)) (xae-t18-walk-pat-dflts (car (car cls)) walk-fn) t)
+      (xae-t18-walk-cls-dflts (cdr cls) walk-fn))))
+
+;;; ============================================================================
+;;; T18.5 Binding Forms: if-some, when-some, if-match, when-match
+;;; ============================================================================
+
+;; Validates and parses one multi-binding entry `(x e)` or `((x T) e)` into `#(x raw-ty init)`.
+(def- xae-t18-parse-one-some-bnd (b (hn str))
+  (let ((n (if (pairp b) (xae-proper-list-len-loop b 0) -1)))
+    (if (not (fx= n 2))
+      (xae-raise (cat hn ": expected (var expr) or ((var expr) ...) with valid variable symbols"))
+      (let ((lhs (car b))
+            (init (cadr b)))
+        (cond
+          ((xae-t18-valid-var-sym-p lhs) (vec lhs nil init))
+          ((and (pairp lhs) (fx= (xae-proper-list-len-loop lhs 0) 2) (xae-t18-valid-var-sym-p (car lhs)))
+           (vec (car lhs) (cadr lhs) init))
+          (t (xae-raise (cat hn ": expected (var expr) or ((var expr) ...) with valid variable symbols"))))))))
+
+;; Parses a multi-binding list `((x e) ...)` of `if-some`/`when-some`.
+(def- xae-t18-parse-some-bnds-list (bnds (hn str) acc)
+  (if (null bnds)
+    (reverse acc)
+    (xae-t18-parse-some-bnds-list (cdr bnds) hn (cons (xae-t18-parse-one-some-bnd (car bnds) hn) acc))))
+
+;; Parses `(if-some bnds then [else])` or `(when-some bnds body ...)` into `#(bnds then/body has-else else)`.
+(def xae-t18-parse-some ((hn str) args)
+  (let ((n (xae-proper-list-len-loop args 0))
+        (is-if (equal hn "if-some")))
+    (cond
+      ((fx< n 2)
+       (xae-raise (cat hn ": expected (var expr) or ((var expr) ...) with valid variable symbols")))
+      ((and is-if (fx> n 3))
+       (xae-raise "if-some: expected at most 1 else expression"))
+      (t
+       (let ((bnds (car args)))
+         (if (or (not (pairp bnds)) (not (xae-proper-list-p bnds)))
+           (xae-raise (cat hn ": expected (var expr) or ((var expr) ...) with valid variable symbols"))
+           (let ((pb (cond
+                       ((symbolp (car bnds))
+                        (if (and (fx= (xae-proper-list-len-loop bnds 0) 2) (xae-t18-valid-var-sym-p (car bnds)))
+                          (list (vec (car bnds) nil (cadr bnds)))
+                          (xae-raise (cat hn ": expected (var expr) or ((var expr) ...) with valid variable symbols"))))
+                       ((pairp (car bnds))
+                        (xae-t18-parse-some-bnds-list bnds hn nil))
+                       (t (xae-raise (cat hn ": expected (var expr) or ((var expr) ...) with valid variable symbols"))))))
+             (if is-if
+               (vec pb (cadr args) (fx= n 3) (if (fx= n 3) (nth 2 args) nil))
+               (vec pb (cdr args) nil nil)))))))))
+
+;; Parses `(if-match pat e then [else])` or `(when-match pat e body ...)` into `#(pat e then/body has-else else)`.
+(def xae-t18-parse-ifmatch ((hn str) args)
+  (let ((n (xae-proper-list-len-loop args 0))
+        (is-if (equal hn "if-match")))
+    (cond
+      ((and is-if (or (fx< n 3) (fx> n 4)))
+       (xae-raise "if-match: expected (if-match pattern expr then [else])"))
+      ((and (not is-if) (fx< n 3))
+       (xae-raise "when-match: expected (when-match pattern expr body ...)"))
+      (is-if
+       (vec (car args) (cadr args) (nth 2 args) (fx= n 4) (if (fx= n 4) (nth 3 args) nil)))
+      (t
+       (vec (car args) (cadr args) (cddr args) nil nil)))))
+
+;; Evaluates sequential `if-some`/`when-some` bindings, short-circuiting to `else` (or nil) on the first nil.
+(def- xae-t18-eval-some-loop (bnds cur-lenv base-lenv genv (is-if bool) body (has-else bool) else-e (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (null bnds)
+    (let ((mg (if (and (fx= (xae-genv-hot-redef genv) 0) (xae-lenv-has-hot-bi-p cur-lenv base-lenv))
+                (put genv 16 1)
+                genv)))
+      (if is-if
+        (xae-eval-raw-d body cur-lenv mg d)
+        (xae-eval-seq-d body cur-lenv mg d)))
+    (let* ((b (car bnds))
+           (var (at b 0))
+           (init (at b 2)))
+      (bind (v ng) (xae-eval-nt-d init cur-lenv genv d)
+        (if (null v)
+          (if (and is-if has-else)
+            (xae-eval-raw-d else-e base-lenv ng d)
+            (values nil ng))
+          (let* ((nl (cons (cons var v) cur-lenv))
+                 (ng2 (if (and (fx= (xae-genv-hot-redef ng) 0) (xae-hot-bi-p var))
+                        (put ng 16 1)
+                        ng)))
+            (xae-t18-eval-some-loop (cdr bnds) nl base-lenv ng2 is-if body has-else else-e d)))))))
+
+;; Evaluates `(if-some ...)` or `(when-some ...)` in tail position.
+(def xae-t18-eval-some-d ((hn str) args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let ((sp (xae-t18-parse-some hn args)))
+    (xae-t18-eval-some-loop (at sp 0) lenv lenv genv (equal hn "if-some") (at sp 1) (at sp 2) (at sp 3) d)))
+
+;; Evaluates `(if-match ...)` or `(when-match ...)` in tail position with two-phase record defaults.
+(def xae-t18-eval-ifmatch-d ((hn str) args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let* ((sp (xae-t18-parse-ifmatch hn args))
+         (npat (xae-norm-top-pat (at sp 0) nil))
+         (is-if (equal hn "if-match"))
+         (smap (xae-genv-structs genv))
+         (tpset (xae-t18-lenv-tpset lenv)))
+    (xae-pat-check-dups npat genv (map))
+    (xae-pat-check-ors npat genv)
+    (xae-t18-validate-pat-rt npat smap tpset nil)
+    (bind (scrut ng1) (xae-eval-nt-d (at sp 1) lenv genv d)
+      (let ((res (xae-match-pat npat scrut lenv ng1)))
+        (if (null res)
+          (if (and is-if (at sp 3))
+            (xae-eval-raw-d (at sp 4) lenv ng1 d)
+            (values nil ng1))
+          (bind (alenv ng2) (xae-t18-finish-arm-d (cdr res) lenv ng1 d)
+            (let ((mg (if (and (fx= (xae-genv-hot-redef ng2) 0) (xae-lenv-has-hot-bi-p alenv lenv))
+                        (put ng2 16 1)
+                        ng2)))
+              (if is-if
+                (xae-eval-raw-d (at sp 2) alenv mg d)
+                (xae-eval-seq-d (at sp 2) alenv mg d)))))))))
+
+;;; ============================================================================
+;;; T18.6 Prevalidation, Static-Audit, Type-Check, Module & Macro Walkers
+;;; ============================================================================
+
+;; Validates `if-some`/`when-some` bindings and bodies in `xae-smv-walk`.
+(def xae-t18-smv-walk-some ((hn str) args ctx) -> bool
+  (let ((sp (xae-t18-parse-some hn args)))
+    (xae-t18-smv-walk-some-bnds (at sp 0) ctx)
+    (if (equal hn "if-some")
+      (progn
+        (xae-smv-walk (at sp 1) ctx)
+        (if (at sp 2) (xae-smv-walk (at sp 3) ctx) t))
+      (xae-smv-walk-list (at sp 1) ctx))))
+
+;; Walks initializers of parsed `if-some`/`when-some` bindings in `xae-smv-walk`.
+(def- xae-t18-smv-walk-some-bnds (bnds ctx) -> bool
+  (if (null bnds)
+    t
+    (progn
+      (xae-smv-walk (at (car bnds) 2) ctx)
+      (xae-t18-smv-walk-some-bnds (cdr bnds) ctx))))
+
+;; Validates `if-match`/`when-match` expressions and patterns in `xae-smv-walk`.
+(def xae-t18-smv-walk-ifmatch ((hn str) args ctx) -> bool
+  (let* ((sp (xae-t18-parse-ifmatch hn args))
+         (npat (xae-norm-top-pat (at sp 0) nil))
+         (tbl (put (at ctx 0) " fntps" (at ctx 1)))
+         (allow-adt (xae-smv-any-adt-pat (list npat) tbl)))
+    (xae-smv-walk (at sp 1) ctx)
+    (xae-t18-walk-pat-dflts npat (lambda (e) (xae-smv-walk e ctx)))
+    (if (equal hn "if-match")
+      (progn
+        (xae-smv-walk (at sp 2) ctx)
+        (if (at sp 3) (xae-smv-walk (at sp 4) ctx) t))
+      (xae-smv-walk-list (at sp 2) ctx))
+    (xae-smv-dup-loop (list npat) (map) nil allow-adt tbl 1 0 0)
+    (xae-smv-check-or-vars npat allow-adt tbl)
+    (xae-smv-arm-chk npat allow-adt tbl)))
+
+;; Collects binder names from `if-some`/`when-some` for `xae-smv-binders`.
+(def xae-t18-smv-some-binders (args acc)
+  (if (and (pairp args) (pairp (car args)))
+    (let ((bnds (car args)))
+      (if (symbolp (car bnds))
+        (put acc (string-downcase (str (car bnds))) t)
+        (xae-smv-bnd-names bnds acc)))
+    acc))
+
+;; Prevalidates `if-some`/`when-some` bindings and bodies for forbidden symbols.
+(def xae-t18-pv-some ((hn str) args) -> bool
+  (let ((sp (xae-t18-parse-some hn args)))
+    (xae-t18-pv-some-bnds (at sp 0))
+    (if (equal hn "if-some")
+      (progn
+        (xae-pv-expr (at sp 1) nil)
+        (if (at sp 2) (xae-pv-expr (at sp 3) nil) t))
+      (xae-pv-exprs (at sp 1) nil))))
+
+;; Checks forbidden binder names and initializer expressions in `if-some`/`when-some`.
+(def- xae-t18-pv-some-bnds (bnds) -> bool
+  (if (null bnds)
+    t
+    (let* ((b (car bnds))
+           (v (at b 0)))
+      (if (xae-pv-bad-bind-p (str v) t) (xae-pv-forbid (str v)) t)
+      (if (not (null (at b 1))) (xae-pv-decl (at b 1)) t)
+      (xae-pv-expr (at b 2) nil)
+      (xae-t18-pv-some-bnds (cdr bnds)))))
+
+;; Prevalidates `if-match`/`when-match` expressions and record defaults (leaving patterns unwalked as calls).
+(def xae-t18-pv-ifmatch ((hn str) args) -> bool
+  (let ((sp (xae-t18-parse-ifmatch hn args)))
+    (xae-pv-expr (at sp 1) nil)
+    (xae-t18-walk-pat-dflts (at sp 0) (lambda (e) (xae-pv-expr e nil)))
+    (if (equal hn "if-match")
+      (progn
+        (xae-pv-expr (at sp 2) nil)
+        (if (at sp 3) (xae-pv-expr (at sp 4) nil) t))
+      (xae-pv-exprs (at sp 2) nil))))
+
+;; Validates type annotations in `if-some`/`when-some` (typed binders and sub-expressions).
+(def xae-t18-validate-some-types ((hn str) args smap tpset effset) -> bool
+  (let ((sp (xae-t18-parse-some hn args)))
+    (xae-t18-validate-some-bnds-types (at sp 0) smap tpset effset)
+    (if (equal hn "if-some")
+      (progn
+        (xae-validate-expr-types (at sp 1) smap tpset effset)
+        (if (at sp 2) (xae-validate-expr-types (at sp 3) smap tpset effset) t))
+      (xae-validate-exprs-types (at sp 1) smap tpset effset))))
+
+;; Validates optional type annotations and initializers of `if-some`/`when-some` bindings.
+(def- xae-t18-validate-some-bnds-types (bnds smap tpset effset) -> bool
+  (if (null bnds)
+    t
+    (let ((b (car bnds)))
+      (if (not (null (at b 1)))
+        (xae-chk-not-values-type (xae-validate-and-expand-type (at b 1) smap tpset effset))
+        t)
+      (xae-validate-expr-types (at b 2) smap tpset effset)
+      (xae-t18-validate-some-bnds-types (cdr bnds) smap tpset effset))))
+
+;; Validates type annotations in `if-match`/`when-match` expressions and pattern defaults.
+(def xae-t18-validate-ifmatch-types ((hn str) args smap tpset effset) -> bool
+  (let ((sp (xae-t18-parse-ifmatch hn args)))
+    (xae-validate-expr-types (at sp 1) smap tpset effset)
+    (xae-t18-walk-pat-dflts (at sp 0) (lambda (e) (xae-validate-expr-types e smap tpset effset)))
+    (if (equal hn "if-match")
+      (progn
+        (xae-validate-expr-types (at sp 2) smap tpset effset)
+        (if (at sp 3) (xae-validate-expr-types (at sp 4) smap tpset effset) t))
+      (xae-validate-exprs-types (at sp 2) smap tpset effset))))
+
+;; Module-rewrites a `(record ...)` pattern: qualifies defaults in enclosing `base-lex`, leaves keys literal, binds puns/vars.
+(def xae-t18-mod-rw-rec-pat (args base-lex env pvars acc)
+  (if (not (pairp args))
+    (cons (reverse acc) pvars)
+    (let ((el (car args)))
+      (if (and (pairp el) (xae-proper-list-p el))
+        (let ((n (xae-proper-list-len-loop el 0))
+              (k (car el)))
+          (cond
+            ((and (fx= n 1) (symbolp k) (not (null k)) (xae-t15-kw-sym-p (string-downcase (str k))))
+             (let* ((ks (str k))
+                    (blow (string-downcase (sub ks 1 (len ks)))))
+               (xae-t18-mod-rw-rec-pat (cdr args) base-lex env
+                 (if (or (equal blow "_") (equal blow "t") (equal blow "nil")) pvars (put pvars blow t))
+                 (cons el acc))))
+            ((and (fx= n 2) (not (xae-t18-opt-kw-p (cadr el))))
+             (let ((r1 (xae-mod-subpat-eval (cadr el) nil env pvars base-lex)))
+               (xae-t18-mod-rw-rec-pat (cdr args) base-lex env (cdr r1) (cons (list k (car r1)) acc))))
+            ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el)))
+             (let ((r1 (xae-mod-subpat-eval (nth 2 el) nil env pvars base-lex)))
+               (xae-t18-mod-rw-rec-pat (cdr args) base-lex env (cdr r1) (cons (list k (cadr el) (car r1)) acc))))
+            ((and (fx= n 4) (xae-t18-opt-kw-p (cadr el)))
+             (let* ((bx (nth 2 el))
+                    (ndflt (xae-mod-rw-expr (nth 3 el) base-lex env))
+                    (np (if (and (symbolp bx) (not (null bx)))
+                          (let ((blow (string-downcase (str bx))))
+                            (if (or (equal blow "_") (equal blow "t") (equal blow "nil")) pvars (put pvars blow t)))
+                          pvars)))
+               (xae-t18-mod-rw-rec-pat (cdr args) base-lex env np (cons (list k (cadr el) bx ndflt) acc))))
+            (t (xae-t18-mod-rw-rec-pat (cdr args) base-lex env pvars (cons el acc)))))
+        (xae-t18-mod-rw-rec-pat (cdr args) base-lex env pvars (cons el acc))))))
+
+;; Module-rewrites `if-some`/`when-some` bindings sequentially and scopes binders over then/body only (not else).
+(def xae-t18-mod-rw-some (hd (hn str) args lex env)
+  (let* ((bnds (car args))
+         (is-if (equal hn "if-some")))
+    (cond
+      ((not (and (pairp bnds) (xae-proper-list-p bnds)))
+       (cons hd (xae-mod-rw-exprs args lex env)))
+      ((symbolp (car bnds))
+       (if (fx= (xae-proper-list-len-loop bnds 0) 2)
+         (let* ((ne (xae-mod-rw-expr (cadr bnds) lex env))
+                (nlex (put lex (string-downcase (str (car bnds))) t))
+                (nb (list (car bnds) ne)))
+           (if is-if
+             (let ((nt (xae-mod-rw-expr (cadr args) nlex env)))
+               (if (pairp (cddr args))
+                 (list hd nb nt (xae-mod-rw-expr (nth 2 args) lex env))
+                 (list hd nb nt)))
+             (cons hd (cons nb (xae-mod-rw-exprs (cdr args) nlex env)))))
+         (cons hd (xae-mod-rw-exprs args lex env))))
+      (t
+       (let* ((br (xae-mod-rw-let-bnds bnds lex lex t env nil))
+              (rbnds (car br))
+              (blex (cdr br)))
+         (if is-if
+           (let ((nt (xae-mod-rw-expr (cadr args) blex env)))
+             (if (pairp (cddr args))
+               (list hd rbnds nt (xae-mod-rw-expr (nth 2 args) lex env))
+               (list hd rbnds nt)))
+           (cons hd (cons rbnds (xae-mod-rw-exprs (cdr args) blex env)))))))))
+
+;; Module-rewrites `if-match`/`when-match` (pat binders scope over then/body only, never else).
+(def xae-t18-mod-rw-ifmatch (hd (hn str) args lex env)
+  (let* ((is-if (equal hn "if-match"))
+         (pr (xae-mod-pat-eval (car args) nil env lex))
+         (npat (car pr))
+         (clex (cdr pr))
+         (ne (xae-mod-rw-expr (cadr args) lex env)))
+    (if is-if
+      (let ((nt (xae-mod-rw-expr (nth 2 args) clex env)))
+        (if (pairp (cdr (cddr args)))
+          (list hd npat ne nt (xae-mod-rw-expr (nth 3 args) lex env))
+          (list hd npat ne nt)))
+      (cons hd (cons npat (cons ne (xae-mod-rw-exprs (cddr args) clex env)))))))
+
+;; Macro-expands record pattern defaults in `pat` under enclosing `lex` without touching keys or types.
+(def xae-t18-mac-exp-pat (pat mmap lex mid tot menv) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) (values pat mid tot))
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) (values pat mid tot))
+    ((xae-t18-ty-pat-p pat)
+     (if (and (pairp (cdr pat)) (pairp (cddr pat)))
+       (bind (np m1 t1) (xae-t18-mac-exp-pat (cadr pat) mmap lex mid tot menv)
+         (values (cons (car pat) (cons np (cddr pat))) m1 t1))
+       (values pat mid tot)))
+    ((xae-t18-rec-pat-p pat)
+     (bind (nf m1 t1) (xae-t18-mac-exp-rec-args (cdr pat) mmap lex mid tot menv nil)
+       (values (cons (car pat) nf) m1 t1)))
+    (t
+     (bind (ns m1 t1) (xae-t18-mac-exp-pat-list (cdr pat) mmap lex mid tot menv nil)
+       (values (cons (car pat) ns) m1 t1)))))
+
+;; Helper macro-expanding record field sub-patterns and default expressions.
+(def- xae-t18-mac-exp-rec-args (args mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp args))
+    (values (reverse acc) mid tot)
+    (let ((el (car args)))
+      (if (and (pairp el) (xae-proper-list-p el))
+        (let ((n (xae-proper-list-len-loop el 0)))
+          (cond
+            ((and (fx= n 2) (not (xae-t18-opt-kw-p (cadr el))))
+             (bind (np m1 t1) (xae-t18-mac-exp-pat (cadr el) mmap lex mid tot menv)
+               (xae-t18-mac-exp-rec-args (cdr args) mmap lex m1 t1 menv (cons (list (car el) np) acc))))
+            ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el)))
+             (bind (np m1 t1) (xae-t18-mac-exp-pat (nth 2 el) mmap lex mid tot menv)
+               (xae-t18-mac-exp-rec-args (cdr args) mmap lex m1 t1 menv (cons (list (car el) (cadr el) np) acc))))
+            ((and (fx= n 4) (xae-t18-opt-kw-p (cadr el)))
+             (bind (nd m1 t1) (xae-mac-exp-expr (nth 3 el) mmap lex 0 mid tot menv)
+               (xae-t18-mac-exp-rec-args (cdr args) mmap lex m1 t1 menv (cons (list (car el) (cadr el) (nth 2 el) nd) acc))))
+            (t (xae-t18-mac-exp-rec-args (cdr args) mmap lex mid tot menv (cons el acc)))))
+        (xae-t18-mac-exp-rec-args (cdr args) mmap lex mid tot menv (cons el acc))))))
+
+;; Helper macro-expanding a list of sub-patterns.
+(def- xae-t18-mac-exp-pat-list (ps mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp ps))
+    (values (reverse acc) mid tot)
+    (bind (np m1 t1) (xae-t18-mac-exp-pat (car ps) mmap lex mid tot menv)
+      (xae-t18-mac-exp-pat-list (cdr ps) mmap lex m1 t1 menv (cons np acc)))))
+
+;; Macro-expands `if-some`/`when-some` bindings and branches with proper sequential lexical shadowing.
+(def xae-t18-mac-exp-some (hd (hn str) args mmap lex mid tot menv) (!io !fs !net !exec !actors !jit !try)
+  (let ((bnds (car args))
+        (is-if (equal hn "if-some")))
+    (cond
+      ((not (and (pairp bnds) (xae-proper-list-p bnds)))
+       (bind (na m1 t1) (xae-mac-exp-list args mmap lex mid tot menv nil)
+         (values (cons hd na) m1 t1)))
+      ((and (symbolp (car bnds)) (fx= (xae-proper-list-len-loop bnds 0) 2))
+       (bind (ne m1 t1) (xae-mac-exp-expr (cadr bnds) mmap lex 0 mid tot menv)
+         (let ((nlex (put lex (string-downcase (str (car bnds))) t))
+               (nb (list (car bnds) ne)))
+           (if is-if
+             (bind (nt m2 t2) (xae-mac-exp-expr (cadr args) mmap nlex 0 m1 t1 menv)
+               (if (pairp (cddr args))
+                 (bind (nel m3 t3) (xae-mac-exp-expr (nth 2 args) mmap lex 0 m2 t2 menv)
+                   (values (list hd nb nt nel) m3 t3))
+                 (values (list hd nb nt) m2 t2)))
+             (bind (nbody m2 t2) (xae-mac-exp-list (cdr args) mmap nlex m1 t1 menv nil)
+               (values (cons hd (cons nb nbody)) m2 t2))))))
+      (t
+       (bind (nb blex m1 t1) (xae-mac-exp-let-bnds bnds mmap lex lex t mid tot menv nil)
+         (if is-if
+           (bind (nt m2 t2) (xae-mac-exp-expr (cadr args) mmap blex 0 m1 t1 menv)
+             (if (pairp (cddr args))
+               (bind (nel m3 t3) (xae-mac-exp-expr (nth 2 args) mmap lex 0 m2 t2 menv)
+                 (values (list hd nb nt nel) m3 t3))
+               (values (list hd nb nt) m2 t2)))
+           (bind (nbody m2 t2) (xae-mac-exp-list (cdr args) mmap blex m1 t1 menv nil)
+             (values (cons hd (cons nb nbody)) m2 t2))))))))
+
+;; Macro-expands `if-match`/`when-match` scrutinee, pattern defaults, and branches under pattern shadowing.
+(def xae-t18-mac-exp-ifmatch (hd (hn str) args mmap lex mid tot menv) (!io !fs !net !exec !actors !jit !try)
+  (let ((is-if (equal hn "if-match")))
+    (bind (npat m0 t0) (xae-t18-mac-exp-pat (car args) mmap lex mid tot menv)
+      (bind (ne m1 t1) (xae-mac-exp-expr (cadr args) mmap lex 0 m0 t0 menv)
+        (let ((nlex (xae-mac-clause-pat-lex npat lex)))
+          (if is-if
+            (bind (nt m2 t2) (xae-mac-exp-expr (nth 2 args) mmap nlex 0 m1 t1 menv)
+              (if (pairp (cdr (cddr args)))
+                (bind (nel m3 t3) (xae-mac-exp-expr (nth 3 args) mmap lex 0 m2 t2 menv)
+                  (values (list hd npat ne nt nel) m3 t3))
+                (values (list hd npat ne nt) m2 t2)))
+            (bind (nbody m2 t2) (xae-mac-exp-list (cddr args) mmap nlex m1 t1 menv nil)
+              (values (cons hd (cons npat (cons ne nbody))) m2 t2))))))))
+
+;; Pushes macro-use work items for record defaults nested in `pat` onto `stk` under enclosing `lex`.
+(def xae-t18-mac-uses-pat-dflts (pat lex stk)
+  (cond
+    ((or (not (pairp pat)) (not (symbolp (car pat)))) stk)
+    ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) stk)
+    ((xae-t18-ty-pat-p pat)
+     (if (and (pairp (cdr pat)) (pairp (cddr pat))) (xae-t18-mac-uses-pat-dflts (cadr pat) lex stk) stk))
+    ((xae-t18-rec-pat-p pat) (xae-t18-mac-uses-rec-dflts (cdr pat) lex stk))
+    (t (xae-t18-mac-uses-pats-dflts (cdr pat) lex stk))))
+
+;; Helper pushing default expressions from record field patterns onto the macro-use stack.
+(def- xae-t18-mac-uses-rec-dflts (args lex stk)
+  (if (not (pairp args))
+    stk
+    (let* ((el (car args))
+           (s1 (if (and (pairp el) (xae-proper-list-p el))
+                 (let ((n (xae-proper-list-len-loop el 0)))
+                   (cond
+                     ((and (fx= n 2) (not (xae-t18-opt-kw-p (cadr el))))
+                      (xae-t18-mac-uses-pat-dflts (cadr el) lex stk))
+                     ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el)))
+                      (xae-t18-mac-uses-pat-dflts (nth 2 el) lex stk))
+                     ((and (fx= n 4) (xae-t18-opt-kw-p (cadr el)))
+                      (cons (cons (nth 3 el) lex) stk))
+                     (t stk)))
+                 stk)))
+      (xae-t18-mac-uses-rec-dflts (cdr args) lex s1))))
+
+;; Helper pushing default expressions from a list of sub-patterns onto the macro-use stack.
+(def- xae-t18-mac-uses-pats-dflts (ps lex stk)
+  (if (not (pairp ps))
+    stk
+    (xae-t18-mac-uses-pats-dflts (cdr ps) lex (xae-t18-mac-uses-pat-dflts (car ps) lex stk))))
+
+;; Pushes macro-use work items for `if-some`/`when-some` onto `rem`.
+(def xae-t18-mac-uses-some ((hn str) tl lex rem)
+  (let ((bnds (car tl))
+        (is-if (equal hn "if-some")))
+    (cond
+      ((not (and (pairp bnds) (xae-proper-list-p bnds)))
+       (xae-mac-push-lex tl lex rem))
+      ((and (symbolp (car bnds)) (fx= (xae-proper-list-len-loop bnds 0) 2))
+       (let* ((nlex (put lex (string-downcase (str (car bnds))) t))
+              (r1 (cons (cons (cadr bnds) lex) rem)))
+         (if is-if
+           (let ((r2 (cons (cons (cadr tl) nlex) r1)))
+             (if (pairp (cddr tl)) (cons (cons (nth 2 tl) lex) r2) r2))
+           (xae-mac-push-lex (cdr tl) nlex r1))))
+      (t
+       (let ((pr (xae-mac-uses-let-bnds bnds lex lex t rem)))
+         (if is-if
+           (let ((r1 (cons (cons (cadr tl) (cdr pr)) (car pr))))
+             (if (pairp (cddr tl)) (cons (cons (nth 2 tl) lex) r1) r1))
+           (xae-mac-push-lex (cdr tl) (cdr pr) (car pr))))))))
+
+;; Pushes macro-use work items for `if-match`/`when-match` (including record defaults) onto `rem`.
+(def xae-t18-mac-uses-ifmatch ((hn str) tl lex rem)
+  (let* ((pat (car tl))
+         (is-if (equal hn "if-match"))
+         (nlex (xae-mac-clause-pat-lex pat lex))
+         (r0 (xae-t18-mac-uses-pat-dflts pat lex (cons (cons (cadr tl) lex) rem))))
+    (if is-if
+      (let ((r1 (cons (cons (nth 2 tl) nlex) r0)))
+        (if (pairp (cdr (cddr tl))) (cons (cons (nth 3 tl) lex) r1) r1))
+      (xae-mac-push-lex (cddr tl) nlex r0))))
+
+;; Maps `xae-smv-plug` over expanded `or` alternatives of a `(: p T)` sub-pattern without touching `T`.
+(def- xae-t18-plug-ty-alts (hd alts tail ctx acc)
+  (if (null alts)
+    (reverse acc)
+    (xae-t18-plug-ty-alts hd (cdr alts) tail ctx
+      (cons (xae-smv-plug (cons hd (cons (car alts) tail)) ctx) acc))))
+
+;; Finds the leftmost `or` inside `(: p T)`'s `p` only (ignoring `T`), else continues `xae-smv-find-or-cont`.
+(def xae-t18-smv-find-or-ty (cur ctx)
+  (if (and (pairp (cdr cur)) (pairp (cddr cur)))
+    (let ((alts (xae-smv-find-or (cadr cur) nil)))
+      (if (null alts)
+        (xae-smv-find-or-cont cur ctx)
+        (xae-t18-plug-ty-alts (car cur) alts (cddr cur) ctx nil)))
+    (xae-smv-find-or-cont cur ctx)))
+
+;; Rebuilds a record pattern for each expanded `or` alternative in one field slot and plugs into `ctx`.
+(def- xae-t18-plug-rec-alts (hd prev-rev field-fn alts rest ctx acc)
+  (if (null alts)
+    (reverse acc)
+    (let ((nrec (cons hd (xae-rev-onto prev-rev (cons (funcall field-fn (car alts)) rest)))))
+      (xae-t18-plug-rec-alts hd prev-rev field-fn (cdr alts) rest ctx (cons (xae-smv-plug nrec ctx) acc)))))
+
+;; Searches `req`/`opt` sub-patterns of a `(record ...)` pattern for a leftmost `or`, skipping keys and defaults.
+(def- xae-t18-smv-find-or-rec-loop (hd xs prev-rev cur ctx)
+  (if (not (pairp xs))
+    (xae-smv-find-or-cont cur ctx)
+    (let ((el (car xs))
+          (rest (cdr xs)))
+      (if (and (pairp el) (xae-proper-list-p el))
+        (let ((n (xae-proper-list-len-loop el 0)))
+          (cond
+            ((and (fx= n 2) (not (xae-t18-opt-kw-p (cadr el))))
+             (let ((alts (xae-smv-find-or (cadr el) nil)))
+               (if (null alts)
+                 (xae-t18-smv-find-or-rec-loop hd rest (cons el prev-rev) cur ctx)
+                 (xae-t18-plug-rec-alts hd prev-rev (lambda (a) (list (car el) a)) alts rest ctx nil))))
+            ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el)))
+             (let ((alts (xae-smv-find-or (nth 2 el) nil)))
+               (if (null alts)
+                 (xae-t18-smv-find-or-rec-loop hd rest (cons el prev-rev) cur ctx)
+                 (xae-t18-plug-rec-alts hd prev-rev (lambda (a) (list (car el) (cadr el) a)) alts rest ctx nil))))
+            (t (xae-t18-smv-find-or-rec-loop hd rest (cons el prev-rev) cur ctx))))
+        (xae-t18-smv-find-or-rec-loop hd rest (cons el prev-rev) cur ctx)))))
+
+;; Entry point for `xae-smv-find-or` on `(record ...)` patterns.
+(def xae-t18-smv-find-or-rec (cur ctx)
+  (xae-t18-smv-find-or-rec-loop (car cur) (cdr cur) nil cur ctx))
+
+;;; ============================================================================
+;;; T18.7 Static `(dyn Trait)` Opacity Helpers (called from `xa_eval_t18b.aln`)
+;;; ============================================================================
+
+;; Finds the first dyn trait name inside `raw-ty`, looking through type aliases, `?`, `or`, and `u` (never into containers).
+(def xae-t18b-dyn-trait-in (raw-ty smap tpset (depth i64))
+  (if (or (null raw-ty) (fx> depth 32))
+    nil
+    (let ((ty (xae-expand-type raw-ty smap tpset (map) (map))))
+      (cond
+        ((xae-t18b-dyn-form-p ty)
+         (let ((sp (if (pairp (cdr ty)) (xae-t18b-try-parse-dyn-spec (cadr ty)) nil)))
+           (if (null sp) nil (at sp 0))))
+        ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+         (let ((hs (string-downcase (str (car ty)))))
+           (cond
+             ((and (equal hs "?") (pairp (cdr ty))) (xae-t18b-dyn-trait-in (cadr ty) smap tpset (fx+ depth 1)))
+             ((or (equal hs "or") (equal hs "u")) (xae-t18b-dyn-trait-in-list (cdr ty) smap tpset (fx+ depth 1)))
+             (t nil))))
+        (t nil)))))
+
+;; Scans union member types for the first dyn trait name.
+(def- xae-t18b-dyn-trait-in-list (ts smap tpset (depth i64))
+  (if (not (pairp ts))
+    nil
+    (let ((hit (xae-t18b-dyn-trait-in (car ts) smap tpset depth)))
+      (if (not (null hit)) hit (xae-t18b-dyn-trait-in-list (cdr ts) smap tpset depth)))))
+
+;; Returns the trait name when `raw-ty` is purely `(dyn T)` (or nullable `(? (dyn T))`), never a multi-member union.
+(def- xae-t18b-pure-dyn-trait (raw-ty smap tpset (depth i64))
+  (if (or (null raw-ty) (fx> depth 32))
+    nil
+    (let ((ty (xae-expand-type raw-ty smap tpset (map) (map))))
+      (cond
+        ((xae-t18b-dyn-form-p ty)
+         (let ((sp (if (pairp (cdr ty)) (xae-t18b-try-parse-dyn-spec (cadr ty)) nil)))
+           (if (null sp) nil (at sp 0))))
+        ((and (pairp ty) (symbolp (car ty)) (not (null (car ty)))
+              (equal (string-downcase (str (car ty))) "?") (pairp (cdr ty)))
+         (xae-t18b-pure-dyn-trait (cadr ty) smap tpset (fx+ depth 1)))
+        (t nil)))))
+
+;; Raises the compiler-parity static opacity diagnostic naming the current function (when inside one) and trait `tn`.
+(def- xae-t18b-opaque-err ((tn str) ctx)
+  (let ((fnm (vec-get-or ctx 4 nil)))
+    (xae-raise (cat "Type error" (if (null fnm) "" (cat " in " fnm))
+                    ": dyn values are opaque; call a trait method of " tn))))
+
+;; Checks that no argument at index `i < lim` has a statically dyn type.
+(def- xae-t18b-chk-opaque-args (args (i i64) (lim i64) env tpset ctx) -> bool
+  (if (or (not (pairp args)) (fx>= i lim))
+    t
+    (let* ((ty (xae-t18b-infer-ty (car args) env tpset ctx))
+           (tn (xae-t18b-dyn-trait-in ty (at ctx 0) tpset 0)))
+      (if (not (null tn))
+        (xae-t18b-opaque-err tn ctx)
+        (xae-t18b-chk-opaque-args (cdr args) (fx+ i 1) lim env tpset ctx)))))
+
+;; Checks that no key argument (even positions) of a `(map k v ...)` literal has a statically dyn type.
+(def- xae-t18b-chk-opaque-keys (args env tpset ctx) -> bool
+  (if (not (pairp args))
+    t
+    (let* ((ty (xae-t18b-infer-ty (car args) env tpset ctx))
+           (tn (xae-t18b-dyn-trait-in ty (at ctx 0) tpset 0)))
+      (if (not (null tn))
+        (xae-t18b-opaque-err tn ctx)
+        (xae-t18b-chk-opaque-keys (if (pairp (cdr args)) (cddr args) nil) env tpset ctx)))))
+
+;; Enforces `(dyn Trait)` opacity on builtin calls, mirroring the compiler's `xa-trdyn-bi-opaque`.
+(def xae-t18b-chk-bi-opaque ((h str) args env tpset ctx) -> bool
+  (cond
+    ((or (has env h) (has (at ctx 1) h) (has (at ctx 2) h) (has (at ctx 3) h)
+         (not (null (xae-trait-of-method h (at ctx 0)))))
+     t)
+    ((and (equal h "funcall") (pairp args) (symbolp (car args)) (not (null (car args))))
+     (xae-t18b-chk-bi-opaque (string-downcase (str (car args))) (cdr args) env tpset ctx))
+    ((or (equal h "at") (equal h "vec-ref") (equal h "elt") (equal h "nth")
+         (equal h "len") (equal h "vec-len") (equal h "length")
+         (equal h "equal") (equal h "eq") (equal h "=") (equal h "hash")
+         (equal h "vec->list") (equal h "vec-slice") (equal h "slice") (equal h "sub")
+         (equal h "car") (equal h "cdr") (equal h "first") (equal h "rest")
+         (equal h "reverse") (equal h "string-length") (equal h "aref"))
+     (xae-t18b-chk-opaque-args args 0 1000 env tpset ctx))
+    ((or (equal h "put") (equal h "get") (equal h "get-or")
+         (equal h "map-get") (equal h "map-get-or") (equal h "map-put")
+         (equal h "has") (equal h "map-has") (equal h "del") (equal h "map-del")
+         (equal h "vec-set") (equal h "vec-get-or"))
+     (xae-t18b-chk-opaque-args args 0 2 env tpset ctx))
+    ((equal h "map") (xae-t18b-chk-opaque-keys args env tpset ctx))
+    (t t)))
+
+;; True when `raw-ty` (expanded, peeling `?` and `or`) contains a `vec`, `vector`, or `tuple` type pattern member.
+(def- xae-t18b-ty-vec-like-p (raw-ty smap tpset (depth i64)) -> bool
+  (if (or (null raw-ty) (fx> depth 32))
+    nil
+    (let ((ty (xae-expand-type raw-ty smap tpset (map) (map))))
+      (cond
+        ((and (symbolp ty) (not (null ty)))
+         (let ((s (string-downcase (str ty))))
+           (or (equal s "vec") (equal s "vector") (equal s "tuple"))))
+        ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+         (let ((hs (string-downcase (str (car ty)))))
+           (cond
+             ((or (equal hs "vec") (equal hs "vector") (equal hs "tuple")) t)
+             ((and (equal hs "?") (pairp (cdr ty))) (xae-t18b-ty-vec-like-p (cadr ty) smap tpset (fx+ depth 1)))
+             ((equal hs "or") (xae-t18b-ty-vec-like-list-p (cdr ty) smap tpset (fx+ depth 1)))
+             (t nil))))
+        (t nil)))))
+
+;; Scans a union member list for any vec/vector/tuple member.
+(def- xae-t18b-ty-vec-like-list-p (ts smap tpset (depth i64)) -> bool
+  (cond
+    ((not (pairp ts)) nil)
+    ((xae-t18b-ty-vec-like-p (car ts) smap tpset depth) t)
+    (t (xae-t18b-ty-vec-like-list-p (cdr ts) smap tpset depth))))
+
+;; True when `raw-ty` expands to a structural `(record ...)` or `map` type that can never match a pure `(dyn T)`.
+(def- xae-t18b-ty-rec-or-map-p (raw-ty smap tpset) -> bool
+  (let ((ty (xae-expand-type raw-ty smap tpset (map) (map))))
+    (cond
+      ((and (symbolp ty) (not (null ty))) (equal (string-downcase (str ty)) "map"))
+      ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+       (let ((hs (string-downcase (str (car ty)))))
+         (or (xae-t15-record-head-p hs) (equal hs "map"))))
+      (t nil))))
+
+;; Recursively checks `pat` against scrutinee type `sty` for forged dyn tags, opaque vector/literal patterns,
+;; impossible record patterns, and nested sub-pattern opacity (`cons`, `list`, `vec`, `record`, struct/ADT, `:`, `or`).
+(def xae-t18b-chk-pat-opaque (pat sty (arm-idx i64) smap tpset ctx) -> bool
+  (let ((dyn-tn (xae-t18b-dyn-trait-in sty smap tpset 0))
+        (pure-tn (xae-t18b-pure-dyn-trait sty smap tpset 0)))
+    (cond
+      ((vecp pat)
+       (cond
+         ((xae-t18b-has-forged-dyn-p pat) (xae-raise "Type error: dyn values are built only by pack-dyn"))
+         ((not (null dyn-tn)) (xae-t18b-opaque-err dyn-tn ctx))
+         (t t)))
+      ((not (and (pairp pat) (symbolp (car pat)) (not (null (car pat))))) t)
+      (t
+       (let ((hn (string-downcase (str (car pat))))
+             (fnm (vec-get-or ctx 4 nil)))
+         (cond
+           ((equal hn "quote")
+            (if (xae-t18b-has-forged-dyn-p (cdr pat))
+              (xae-raise "Type error: dyn values are built only by pack-dyn")
+              t))
+           ((equal hn "__xa_vec_lit")
+            (cond
+              ((xae-t18b-has-forged-dyn-p (cdr pat)) (xae-raise "Type error: dyn values are built only by pack-dyn"))
+              ((not (null dyn-tn)) (xae-t18b-opaque-err dyn-tn ctx))
+              (t t)))
+           ((equal hn "or") (xae-t18b-chk-pats-opaque (cdr pat) sty arm-idx smap tpset ctx))
+           ((equal hn "vec")
+            (if (not (null dyn-tn))
+              (xae-t18b-opaque-err dyn-tn ctx)
+              (xae-t18b-chk-vec-subpats (cdr pat) sty arm-idx smap tpset ctx)))
+           ((and (equal hn ":") (pairp (cdr pat)) (pairp (cddr pat)))
+            (let ((sub (cadr pat))
+                  (rty (nth 2 pat)))
+              (cond
+                ((and (not (null dyn-tn)) (xae-t18b-ty-vec-like-p rty smap tpset 0)) (xae-t18b-opaque-err dyn-tn ctx))
+                ((and (not (null pure-tn)) (xae-t18b-ty-rec-or-map-p rty smap tpset))
+                 (xae-raise (cat "Type error" (if (null fnm) "" (cat " in " fnm))
+                                 ": match arm " (str arm-idx) " (" (xae-format-sexp pat)
+                                 ") can never match struct: dyn:" (xae-t18b-dyn-nom pure-tn))))
+                (t (xae-t18b-chk-pat-opaque sub sty arm-idx smap tpset ctx)))))
+           ((equal hn "record")
+            (if (not (null pure-tn))
+              (xae-raise (cat "Type error" (if (null fnm) "" (cat " in " fnm))
+                              ": match arm " (str arm-idx) " (" (xae-format-sexp pat)
+                              ") can never match struct: dyn:" (xae-t18b-dyn-nom pure-tn)))
+              (xae-t18b-chk-rec-subpats (cdr pat) sty arm-idx smap tpset ctx)))
+           (t (xae-t18b-chk-nested-pat hn (cdr pat) sty arm-idx smap tpset ctx))))))))
+
+;; Applies `xae-t18b-chk-pat-opaque` across every alternative of an `or` pattern.
+(def- xae-t18b-chk-pats-opaque (ps sty (arm-idx i64) smap tpset ctx) -> bool
+  (if (not (pairp ps))
+    t
+    (progn
+      (xae-t18b-chk-pat-opaque (car ps) sty arm-idx smap tpset ctx)
+      (xae-t18b-chk-pats-opaque (cdr ps) sty arm-idx smap tpset ctx))))
+
+;; Checks paired sub-patterns against corresponding element types (or nil when the type list ends).
+(def- xae-t18b-chk-zip-pats (ps ts (arm-idx i64) smap tpset ctx) -> bool
+  (if (not (pairp ps))
+    t
+    (progn
+      (xae-t18b-chk-pat-opaque (car ps) (if (pairp ts) (car ts) nil) arm-idx smap tpset ctx)
+      (xae-t18b-chk-zip-pats (cdr ps) (if (pairp ts) (cdr ts) nil) arm-idx smap tpset ctx))))
+
+;; Checks every sub-pattern in `ps` against one uniform element type `ety`.
+(def- xae-t18b-chk-all-pats (ps ety (arm-idx i64) smap tpset ctx) -> bool
+  (if (not (pairp ps))
+    t
+    (progn
+      (xae-t18b-chk-pat-opaque (car ps) ety arm-idx smap tpset ctx)
+      (xae-t18b-chk-all-pats (cdr ps) ety arm-idx smap tpset ctx))))
+
+;; Descends into `(vec p ...)` sub-patterns using element/tuple types from expanded `sty`.
+(def- xae-t18b-chk-vec-subpats (ps sty (arm-idx i64) smap tpset ctx) -> bool
+  (let* ((u (if (null sty) nil (xae-expand-type (xae-t12-unwrap-opt sty) smap tpset (map) (map))))
+         (ch (if (and (pairp u) (symbolp (car u)) (not (null (car u)))) (xae-unbang-type-str (car u)) "")))
+    (cond
+      ((and (or (equal ch "vec") (equal ch "vector")) (pairp (cdr u)))
+       (xae-t18b-chk-all-pats ps (cadr u) arm-idx smap tpset ctx))
+      ((equal ch "tuple") (xae-t18b-chk-zip-pats ps (cdr u) arm-idx smap tpset ctx))
+      (t (xae-t18b-chk-all-pats ps nil arm-idx smap tpset ctx)))))
+
+;; Descends into `(record f ...)` field sub-patterns using field types from an expanded record or map `sty`.
+(def- xae-t18b-chk-rec-subpats (fargs sty (arm-idx i64) smap tpset ctx) -> bool
+  (if (not (pairp fargs))
+    t
+    (let* ((u (if (null sty) nil (xae-expand-type (xae-t12-unwrap-opt sty) smap tpset (map) (map))))
+           (ch (if (and (pairp u) (symbolp (car u)) (not (null (car u)))) (xae-unbang-type-str (car u)) ""))
+           (rfs (if (xae-t15-record-head-p ch) (at (xae-t15-parse-record u) 1) nil))
+           (mvt (if (and (equal ch "map") (pairp (cddr u))) (list '? (nth 2 u)) nil)))
+      (xae-t18b-chk-rec-fargs fargs rfs mvt arm-idx smap tpset ctx))))
+
+;; Walks raw record pattern entries checking `(:k sub)` and `(:k :opt sub)` sub-patterns against their field types.
+(def- xae-t18b-chk-rec-fargs (fargs rfs mvt (arm-idx i64) smap tpset ctx) -> bool
+  (if (not (pairp fargs))
+    t
+    (let ((el (car fargs)))
+      (progn
+        (if (and (pairp el) (xae-proper-list-p el) (symbolp (car el)) (not (null (car el))))
+          (let* ((n (xae-proper-list-len-loop el 0))
+                 (kw (string-downcase (str (car el))))
+                 (ft0 (if (null rfs) mvt (xae-t18b-rec-fty rfs kw nil))))
+            (cond
+              ((and (fx= n 2) (not (xae-t18-opt-kw-p (cadr el))))
+               (xae-t18b-chk-pat-opaque (cadr el) ft0 arm-idx smap tpset ctx))
+              ((and (fx= n 3) (xae-t18-opt-kw-p (cadr el)))
+               (xae-t18b-chk-pat-opaque (nth 2 el) (if (null ft0) nil (list '? ft0)) arm-idx smap tpset ctx))
+              (t t)))
+          t)
+        (xae-t18b-chk-rec-fargs (cdr fargs) rfs mvt arm-idx smap tpset ctx)))))
+
+;; Descends into `cons`, `list`, and struct/ADT constructor sub-patterns using component types from expanded `sty`.
+(def- xae-t18b-chk-nested-pat ((hn str) args sty (arm-idx i64) smap tpset ctx) -> bool
+  (let* ((u (if (null sty) nil (xae-expand-type (xae-t12-unwrap-opt sty) smap tpset (map) (map))))
+         (ch (if (and (pairp u) (symbolp (car u)) (not (null (car u)))) (xae-unbang-type-str (car u)) "")))
+    (cond
+      ((and (equal hn "cons") (pairp args) (pairp (cdr args)))
+       (cond
+         ((and (equal ch "list") (pairp (cdr u)))
+          (progn
+            (xae-t18b-chk-pat-opaque (car args) (cadr u) arm-idx smap tpset ctx)
+            (xae-t18b-chk-pat-opaque (cadr args) u arm-idx smap tpset ctx)))
+         ((and (equal ch "pair") (pairp (cddr u)))
+          (progn
+            (xae-t18b-chk-pat-opaque (car args) (cadr u) arm-idx smap tpset ctx)
+            (xae-t18b-chk-pat-opaque (cadr args) (nth 2 u) arm-idx smap tpset ctx)))
+         (t (xae-t18b-chk-all-pats args nil arm-idx smap tpset ctx))))
+      ((equal hn "list")
+       (xae-t18b-chk-all-pats args (if (and (equal ch "list") (pairp (cdr u))) (cadr u) nil) arm-idx smap tpset ctx))
+      (t
+       (let* ((sctors (at ctx 2))
+              (mp (xae-split-mod-prefix hn))
+              (crec (or (get sctors (cat (car mp) "make-" (cdr mp))) (get sctors hn)))
+              (ftys
+                (cond
+                  ((null crec) nil)
+                  ((and (pairp (at crec 1)) (pairp u) (equal ch (at crec 0))
+                        (fx= (xae-proper-list-len-loop (at crec 1) 0) (xae-proper-list-len-loop (cdr u) 0)))
+                   (xae-t15-subst-many-list (at crec 2) (xae-t18b-zip-binds (at crec 1) (cdr u) (map)) nil))
+                  (t (at crec 2)))))
+         (xae-t18b-chk-zip-pats args ftys arm-idx smap tpset ctx))))))

@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T21 Pillar A: a typed `let*` binder `((b Buf) e)` of an affine newtype is unique, so it can be lent to a
+;; `&Buf` reader and then consumed by a `Buf` updater, and the updated owner can be bound and read again.
+(newtype Buf (!vec i64))
+
+;; Writes slot 0 of an owned Buf in place.
+(def- fill ((b Buf) (x i64)) -> Buf (make-buf (vec-set (buf-val b) 0 x)))
+
+;; Reads slot 0 of a borrowed Buf.
+(def- peek ((b &Buf)) -> i64 (vec-ref (buf-val b) 0))
+
+;; Lends then consumes a typed-let affine binder.
+(def main ()
+  (let* (((b Buf) (make-buf (vec-make 3 5)))
+         (x (peek b))
+         ((b2 Buf) (fill b 9)))
+    (list x (peek b2))))

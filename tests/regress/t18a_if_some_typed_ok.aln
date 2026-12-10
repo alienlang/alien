@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: Typed binders in a binding list.
+(def f ((a (? i64)) (b (? i64))) -> i64
+  (if-some (((x i64) a) ((y i64) b)) (+ x y) -1))
+(def main () (list (f 1 2) (f nil 2) (f 1 nil)))

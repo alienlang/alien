@@ -1,0 +1,138 @@
+;;; Private one-shot transport shared by the MVC mail and storage adapters.
+(module mvc.service_net
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_http_parse :as hp)
+  (import web.types :as wt)
+  (import web.tls_trust :as trust)
+  (import cidr :as cidr)
+  (import result :as res)
+  (export ServiceConn load-ca-or-system service-open-tls service-open-loopback service-loopback-p
+    service-deadline service-left-ms service-read service-write service-close
+    ServiceHttpReply servicehttpreply-status servicehttpreply-headers servicehttpreply-body service-http-request)
+
+  (data ServiceConn (PlainConn (fd i64)) (VerifiedConn (conn tls/TLSConnection)))
+  (struct ServiceHttpReply (status i64) (headers hp/HttpHeaders) (body str))
+
+  ;; Empty config loads the system trust store; non-empty accepts inline PEM or a file path, failing closed to "".
+  (def load-ca-or-system ((ca str)) -> str (!fs-ro !try)
+    (or (trust/load-ca-or-system ca) ""))
+
+  ;; Compute the absolute deadline once for all application I/O on this attempt.
+  (def service-deadline ((timeout i64)) -> i64 !io
+    (fx+ (net/acr-monotonic-ns) (fx* (cond ((fx< timeout 1) 1) ((fx> timeout 60000) 60000) (t timeout)) 1000000)))
+
+  ;; Milliseconds left, truncated to avoid starting a new operation past the deadline.
+  (def service-left-ms ((deadline i64)) -> i64 !io
+    (fx/ (fx- deadline (net/acr-monotonic-ns)) 1000000))
+
+  ;; Only parsed IPv4 loopback is currently dialable in this adapter; never resolve DNS for plaintext.
+  (def service-loopback-p ((host str)) -> bool
+    (match (cidr/ip-parse host)
+      ((res/Err _) nil)
+      ((res/Ok ip) (and (fx< (bytes-find-byte host 0 58) 0) (cidr/ip-is-loopback? ip)))))
+
+  ;; Plain socket support is for explicitly opted-in local services, never DNS names.
+  (def service-open-loopback ((host str) (port i64) (dl i64)) -> (? ServiceConn) !io
+    (let ((left (service-left-ms dl)))
+      (if (and (fx> left 0) (service-loopback-p host))
+        (let ((fd (net/acr-tcp-connect-opt host port left))) (if (null fd) nil (PlainConn fd))) nil)))
+
+  ;; Verify both CA trust and hostname with existing public TLS APIs. IPv6 dial is unavailable in v1.
+  (def service-open-tls ((host str) (port i64) (ca-arg str) (dl i64)) -> (? ServiceConn) (!io !fs-ro !try)
+    (let* ((ca (load-ca-or-system ca-arg)) (left (service-left-ms dl)))
+      (if (or (equal ca "") (fx<= left 0) (fx>= (bytes-find-byte host 0 58) 0)) nil
+        (let* ((sni (if (res/ok-p (cidr/ip-parse host)) "" host))
+               (c (tls/acr-tls-connect-opts host port sni (map 'ca-pem ca 'timeout-ms (str left)))))
+          (if (null c) nil (VerifiedConn c))))))
+
+  ;; Close the currently owned connection and discard TLS key state.
+  (def service-close ((c ServiceConn)) -> bool !io
+    (match c
+      ((PlainConn fd) (net/acr-tcp-close fd))
+      ((VerifiedConn tls-c) (tls/acr-tls-close-scrub tls-c) t)))
+
+  ;; Loop on partial TCP writes with bounded slices and the original deadline.
+  (def- plain-write ((fd i64) (s str) (i i64) (dl i64)) -> bool !io
+    (if (fx>= i (len s)) t
+      (let* ((left (service-left-ms dl)) (end (if (fx< (fx+ i 49152) (len s)) (fx+ i 49152) (len s)))
+             (n (if (fx> left 0) (net/acr-tcp-write-opt fd (sub s i end) left) nil)))
+        (and (not (null n)) (fx> n 0) (fx<= n (fx- end i)) (plain-write fd s (fx+ i n) dl)))))
+
+  ;; Keep TLS writes bounded per call. The public TLS API has its own fixed per-flush timeout.
+  (def- tls-write ((c tls/TLSConnection) (s str) (i i64) (dl i64)) -> (? ServiceConn) !io
+    (cond ((fx>= i (len s)) (VerifiedConn c))
+          ((fx<= (service-left-ms dl) 0) (service-close (VerifiedConn c)) nil)
+          (t (let* ((end (if (fx< (fx+ i 49152) (len s)) (fx+ i 49152) (len s)))
+                    (next (tls/acr-tls-write c (sub s i end))))
+               (if (null next) nil (tls-write next s end dl))))))
+
+  ;; Transfer ownership to the returned live connection; failure closes it.
+  (def service-write ((c ServiceConn) (s str) (dl i64)) -> (? ServiceConn) !io
+    (match c
+      ((PlainConn fd) (if (plain-write fd s 0 dl) c (progn (service-close c) nil)))
+      ((VerifiedConn tls-c) (tls-write tls-c s 0 dl))))
+
+  ;; Read one nonempty chunk or close on EOF, deadline or I/O failure.
+  (def service-read ((c ServiceConn) (max-tcp i64) (dl i64)) -> (? (pair ServiceConn str)) !io
+    (let ((left (service-left-ms dl)))
+      (if (fx<= left 0) (progn (service-close c) nil)
+        (match c
+          ((PlainConn fd)
+           (let ((s (net/acr-tcp-read-opt fd max-tcp left)))
+             (if (or (null s) (equal s "")) (progn (service-close c) nil) (cons c s))))
+          ((VerifiedConn tc)
+           (let (((r (? (pair tls/TLSConnection (or str sym)))) (tls/acr-tls-read tc left)))
+             (if (null r) nil
+               (let ((s (cdr r)) (next (VerifiedConn (car r))))
+                 (if (and (stringp s) (not (equal s ""))) (cons next s)
+                   (progn (service-close next) nil))))))))))
+
+  ;; Assemble the already-validated wire fields; emit the exact target (no URL normalization or redirects).
+  (def- http-wire ((method str) (target str) (headers (list (pair str str))) (bytes str)) -> str
+    (bytes-concat (reverse (http-fields headers
+      (list (cat method " " target " HTTP/1.1\r\nContent-Length: " (str (len bytes)) "\r\nConnection: close\r\n")) bytes))))
+
+  ;; Accumulate pre-validated field lines in wire order.
+  (def- http-fields ((headers (list (pair str str))) (acc (list str)) (bytes str)) -> (list str)
+    (if (null headers) (cons bytes (cons "\r\n" acc))
+      (let ((p (car headers))) (http-fields (cdr headers) (cons (cat (car p) ": " (cdr p) "\r\n") acc) bytes))))
+
+  ;; Finish a bounded fixed-length body. Reject excess bytes instead of silently truncating storage reads.
+  (def- http-body ((c ServiceConn) (status i64) (hs hp/HttpHeaders) (want i64) (buf str) (size i64)
+                   (acc (list str)) (dl i64)) -> (? ServiceHttpReply) !io
+    (let ((n (fx+ size (len buf))))
+      (cond ((fx> n want) (service-close c) nil)
+            ((fx= n want) (service-close c) (make-servicehttpreply status hs (bytes-concat (reverse (cons buf acc)))))
+            (t (let ((r (service-read c (if (fx> (fx- want n) 65536) 65536 (fx- want n)) dl)))
+                 (if (null r) nil (http-body (car r) status hs want (cdr r) n (cons buf acc) dl)))))))
+
+  ;; Read only the head for mail/status-only operations. For a successful GET require bounded length framing.
+  (def- http-head-done ((c ServiceConn) (head str) (rest str) (cap i64) (dl i64) (interims i64))
+      -> (? ServiceHttpReply) !io
+    (let* ((p (string-find head "\r\n" 0)) (split (if (fx< p 0) (len head) p))
+           (sl (hp/parse-status-line (sub head 0 split))) (status (at sl 2))
+           (hs (if (and (eq (at sl 0) 'ok) (hp/http-head-framing-ok-p head))
+                 (hp/http-parse-headers head (if (fx< p 0) split (fx+ p 2)) (len head)) nil)))
+      (cond
+        ((or (null hs) (fx< status 100) (fx> status 599) (fx= status 101)) (service-close c) nil)
+        ((fx< status 200)
+         (if (fx> interims 0) (http-head c rest cap dl (fx- interims 1)) (progn (service-close c) nil)))
+        ((or (fx< cap 0) (fx>= status 300)) (service-close c) (make-servicehttpreply status hs ""))
+        (t (let* ((v (get hs "content-length")) (len (if (stringp v) (wt/parse-nonneg-i64-strict v) nil)))
+             (if (or (null len) (fx> len cap) (has hs "transfer-encoding")) (progn (service-close c) nil)
+               (http-body c status hs len rest 0 nil dl)))))))
+
+  ;; Bound headers independently of the body and share the same deadline across reads and interim replies.
+  (def- http-head ((c ServiceConn) (buf str) (cap i64) (dl i64) (interims i64)) -> (? ServiceHttpReply) !io
+    (let ((end (string-find buf "\r\n\r\n" 0)))
+      (cond ((fx> (if (fx< end 0) (len buf) end) 16384) (service-close c) nil)
+            ((fx>= end 0) (http-head-done c (sub buf 0 end) (sub buf (fx+ end 4) (len buf)) cap dl interims))
+            (t (let ((r (service-read c 4096 dl)))
+                 (if (null r) nil (http-head (car r) (cat buf (cdr r)) cap dl interims)))))))
+
+  ;; One HTTP/1.1 exchange with trusted, already-validated request fields; cap -1 means status/headers only.
+  (def service-http-request ((c ServiceConn) (method str) (target str) (headers (list (pair str str)))
+                             (bytes str) (cap i64) (dl i64)) -> (? ServiceHttpReply) !io
+    (let ((next (service-write c (http-wire method target headers bytes) dl)))
+      (if (null next) nil (http-head next "" cap dl 4)))))

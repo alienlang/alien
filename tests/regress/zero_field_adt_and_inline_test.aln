@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; W2C: Validates zero-heap-alloc 0-field ADT variant constructors and the expanded
+;; AIR-H inliner + constant-vector/ADT folding (constant `vecp`, `vec-len`, `vec-ref`
+;; on static singletons and bounded multi-block pure-DAG inlining). Covers:
+;;   (1) identity/equal/predicate/match semantics of nullary constructors are stable
+;;       across -O1/-O2/GC64K/eval and shared singletons stay typed ADT, not bare vec,
+;;   (2) `vec-set` on a 0-field ADT (through `hide`, since Wave-T12 seals writes into a
+;;       statically typed ADT value) yields a fresh copy (no .rodata segfault),
+;;   (3) a multi-block pure decision tree returning 0-field variants folds its
+;;       runtime ADT return guard (nullary `(Public)` lowers to a 1-block
+;;       `h.const (data vec_N); ret` leaf), its `tailcall` sites devirtualize into
+;;       `call + ret` so `eval-policy` becomes multi-ret inlineable, and each 0-field
+;;       variant's `-p` predicate (even with `h.refine`) inlines into `direct`.
+
+(data Verdict (Public) (Private) (Unknown))
+
+;; Opaque passthrough to hide the constant from the optimizer so runtime dispatch is exercised.
+(def- hide (x) (car (list x)))
+
+;; Multi-block pure helper (eval-policy-style decision tree) returning 0-field ADT variants.
+(def- eval-policy (n)
+  (cond
+    ((fx<= n 0) (Public))
+    ((fx< n 10) (Private))
+    ((fx= (fx- n (fx* (fx/ n 2) 2)) 0) (Public))
+    (t (Unknown))))
+
+;; Caller used to verify the inliner folds the ADT allocation + match into pure ALU.
+(def- direct (n)
+  (let ((v (eval-policy n)))
+    (cond
+      ((verdict-p v)
+        (cond ((public-p v) 0)
+              ((private-p v) 1)
+              ((unknown-p v) 2)
+              (t -1)))
+      (t -2))))
+
+(def main ()
+  (let* ((p1 (Public))
+         (p2 (Public))
+         (pr (Private))
+         (uk (Unknown))
+         (dp (hide (Public)))
+         (du (hide (Unknown)))
+         (shape (list (verdict-p p1) (verdict-p dp) (verdict-p (hide 7))
+                      (public-p p1) (public-p dp) (private-p dp) (unknown-p du)
+                      (equal p1 p2) (equal p1 pr) (equal dp (Public))
+                      (vecp p1) (fx= (vec-len p1) 1) (fx= (vec-ref p1 0) (vec-ref p2 0))))
+         (vs (vec-set (hide p1) 0 42))
+         (copy-ok (and (fx= (vec-ref vs 0) 42) (fx= (vec-ref p1 0) (vec-ref p2 0))))
+         (dyn (match (hide (Private))
+                (Public 'public)
+                (Private 'private)
+                (Unknown 'unknown)
+                (_ 'other)))
+         (folds (list (direct -1) (direct 5) (direct 8) (direct 11))))
+    (list shape copy-ok dyn folds)))
+
+(print (main))

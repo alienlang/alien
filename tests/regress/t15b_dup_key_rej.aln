@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 Feature B: a record type may not declare a key twice.
+(type R (record (:a i64) (:a str)))
+(def f ((r R)) -> i64 1)
+(def main () 0)

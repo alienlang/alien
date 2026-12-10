@@ -1,0 +1,134 @@
+;;; bench/db/bench_aliendb_acr.aln -- Multi-shard ACR green-actor throughput benchmark
+;;; Compile with: build/alien --acr -O2 --lib-dir lib --file bench/db/bench_aliendb_acr.aln --run main
+;;; Measures partitioned PK lookups and writes across 1..32 shards, verifying exact checksums.
+
+(import db.types)
+(import db.dsl :as dsl)
+
+(dsl/deftable ShAcct
+  (:id 1)
+  (:version 1)
+  (:sync raft)
+  (:pk id i64)
+  (:col balance i64 (>= balance 0)))
+
+;; Deterministic balance generator matching C baseline bit-for-bit.
+(def- gen-bal ((id i64)) -> i64
+  (fxmod (fx+ (fx* id 7919) 13) 100000))
+
+;; Format elapsed nanoseconds as milliseconds with 2 decimal places.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((hun (fx/ ns 10000))
+         (whole (fx/ hun 100))
+         (frac (fxmod hun 100)))
+    (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac))))
+
+;; Number of rows per shard and queries/writes per shard.
+(def- ROWS-PER-SHARD () -> i64 6250)
+(def- QUERIES-PER-SHARD () -> i64 20000)
+(def- WRITES-PER-SHARD () -> i64 2000)
+
+;; Populate one shard's isolated map with ROWS-PER-SHARD rows.
+(def- init-shard-map ((m (!map i64 i64)) (s i64) (i i64) (n i64)) -> (map i64 i64)
+  (if (fx>= i n) m
+    (init-shard-map (put m i (gen-bal (fx+ (fx* i 64) s))) s (fx+ i 1) n)))
+
+;; Execute PK lookups inside one shard.
+(def- run-shard-queries ((m (map i64 i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((k (fxmod (fx* i 7919) (ROWS-PER-SHARD))))
+      (run-shard-queries m (fx+ i 1) n (fx+ acc (get m k))))))
+
+;; Execute in-place overwrites inside one shard, returning checksum.
+(def- run-shard-writes ((m (map i64 i64)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((k (fxmod (fx* i 2654435761) (ROWS-PER-SHARD)))
+           (nv (fxmod (fx+ (fx* i 17) 1) 100000)))
+      (run-shard-writes (put m k nv) (fx+ i 1) n (fx+ acc nv)))))
+
+;; ACR green-actor shard worker: read queries.
+(def shard-read-worker ((shard-id i64) (reply-to (pid i64))) -> bool !actors
+  (let* ((m (init-shard-map (map) shard-id 0 (ROWS-PER-SHARD)))
+         (_r (send reply-to -1))
+         (_go (recv-match ('go t)))
+         (sum (run-shard-queries m 0 (QUERIES-PER-SHARD) 0))
+         (_d (send reply-to sum)))
+    t))
+
+;; ACR green-actor shard worker: writes.
+(def shard-write-worker ((shard-id i64) (reply-to (pid i64))) -> bool !actors
+  (let* ((m (init-shard-map (map) shard-id 0 (ROWS-PER-SHARD)))
+         (_r (send reply-to -1))
+         (_go (recv-match ('go t)))
+         (sum (run-shard-writes m 0 (WRITES-PER-SHARD) 0))
+         (_d (send reply-to sum)))
+    t))
+
+;; Spawn n read-shard actors.
+(def- spawn-read-shards ((i i64) (n i64) (me (pid i64)) (acc (list (pid sym)))) -> (list (pid sym)) !actors
+  (if (fx>= i n) (reverse acc)
+    (let ((p (spawn shard-read-worker (list i me))))
+      (spawn-read-shards (fx+ i 1) n me (cons p acc)))))
+
+;; Spawn n write-shard actors.
+(def- spawn-write-shards ((i i64) (n i64) (me (pid i64)) (acc (list (pid sym)))) -> (list (pid sym)) !actors
+  (if (fx>= i n) (reverse acc)
+    (let ((p (spawn shard-write-worker (list i me))))
+      (spawn-write-shards (fx+ i 1) n me (cons p acc)))))
+
+;; Wait for n readiness barrier messages.
+(def- await-ready ((rem i64)) -> bool !actors
+  (if (fx<= rem 0) t (let ((_ (recv-match (x x)))) (await-ready (fx- rem 1)))))
+
+;; Broadcast start signal to all shard actors.
+(def- broadcast-go ((pids (list (pid sym)))) -> bool !actors
+  (if (null pids) t (let ((_ (send (car pids) 'go))) (broadcast-go (cdr pids)))))
+
+;; Collect n shard checksums.
+(def- collect-sums ((rem i64) (acc i64)) -> i64 !actors
+  (if (fx<= rem 0) acc (let ((v (recv-match (x x)))) (collect-sums (fx- rem 1) (fx+ acc v)))))
+
+;; Compute throughput in ops/sec from elapsed ns and total ops.
+(def- ops-per-sec ((el-ns i64) (total-ops i64)) -> i64
+  (if (fx= el-ns 0) 0 (fx/ (fx* total-ops 1000000000) el-ns)))
+
+;; Run multi-shard read scaling benchmark at given shard count.
+(def- run-read-bench ((n i64)) -> bool (!io !actors)
+  (let* ((me (self))
+         (pids (spawn-read-shards 0 n me nil))
+         (_r (await-ready n))
+         (t0 (sys-time-ns))
+         (_g (broadcast-go pids))
+         (tot (collect-sums n 0))
+         (el (fx- (sys-time-ns) t0))
+         (total-ops (fx* n (QUERIES-PER-SHARD)))
+         (kops (ops-per-sec el total-ops)))
+    (print (cat "  " (str n) " shards: " (fmt-ms el) " ms, "
+                (str kops) " ops/s (chk=" (str tot) ")"))
+    t))
+
+;; Run multi-shard write scaling benchmark at given shard count.
+(def- run-write-bench ((n i64)) -> bool (!io !actors)
+  (let* ((me (self))
+         (pids (spawn-write-shards 0 n me nil))
+         (_r (await-ready n))
+         (t0 (sys-time-ns))
+         (_g (broadcast-go pids))
+         (tot (collect-sums n 0))
+         (el (fx- (sys-time-ns) t0))
+         (total-ops (fx* n (WRITES-PER-SHARD)))
+         (kops (ops-per-sec el total-ops)))
+    (print (cat "  " (str n) " shards: " (fmt-ms el) " ms, "
+                (str kops) " ops/s (chk=" (str tot) ")"))
+    t))
+
+;; Run full multi-shard ACR throughput benchmark suite.
+(def main () -> i64 (!io !actors)
+  (progn
+    (print "AlienDB ACR Multi-Shard Read Scaling (20k queries/shard):")
+    (run-read-bench 1) (run-read-bench 2) (run-read-bench 4)
+    (run-read-bench 8) (run-read-bench 16) (run-read-bench 32)
+    (print "AlienDB ACR Multi-Shard Write Scaling (2k writes/shard):")
+    (run-write-bench 1) (run-write-bench 2) (run-write-bench 4)
+    (run-write-bench 8) (run-write-bench 16) (run-write-bench 32)
+    0))

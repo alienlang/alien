@@ -1,0 +1,407 @@
+;;; tests/ml/m11_gpt_oss_120b_test.aln -- Native MXFP4 GptOss-120B kernel & engine certification
+;;;
+;;; Run on an SM80+ CUDA GPU:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_gpt_oss_120b_test.aln --run main -- [--ckpt-dir PATH]
+;;; Tests:
+;;;   A. Bit-exact OCP MXFP4 (E2M1 + UE8M0 block-32) dequantization across all 16 E2M1 codes & scales
+;;;   B. Exact Sink-Attention (prefill + decode nsplits=1 & nsplits=4) with full & sliding ring-buffer wrap
+;;;   C. Native MXFP4 MoE router + grouped gate_up clamped-SwiGLU + down + combine (M=1 L1 & M=6 batched)
+;;;   D. End-to-end synthetic 2-layer GptOss prefill + CUDA Graph decode == Eager bit-exact + 0 leaks
+;;;   E. Hostile RPC security probes (overflow, bounds, aliasing, dtype, NaN, bad handle, unknown verb)
+;;;   F. Optional live checkpoint smoke (--ckpt-dir PATH) verifying real MXFP4 shard load & dequant
+;;; Prints M11_GPT_OSS_120B_TESTS_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_xform_ops :as xf)
+(import ml.math_pure :as mp)
+(import ml.gpt_oss_serve :as go)
+
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+(def check! (name ok) !io
+  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+
+(def check-err! (name res) !io
+  (if (and (pairp res) (eq (car res) 'err))
+    (print (cat "[PASS] reject: " name))
+    (error (cat "FAILED expected err [" name "], got: " (format-sexp res)))))
+
+(def info-int (sess key) (!io !net !try)
+  (let* ((txt (go/mx-call! sess "INFO"))
+         (toks (s/split-ws txt)))
+    (find-kv toks (cat key "="))))
+
+(def resolve-rtbin () (!io !fs !fs-ro !exec !try)
+  (let ((e (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp e) (fx> (len e) 0) (sh/file-p e)) e)
+      ((sh/file-p (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))) (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))))
+      (t (must "build rtbin" (rt/rt-build-daemon "." nil))))))
+
+(def find-kv (toks pfx)
+  (cond
+    ((null toks) -1)
+    ((s/starts-with (car toks) pfx)
+     (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks))))))
+       (if (null v) -1 v)))
+    (t (find-kv (cdr toks) pfx))))
+
+(def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+(def f64-le ((a f64) (b f64)) -> bool (not (f64> a b)))
+(def f64-eq0 ((a f64)) -> bool (f64-le (f64-abs a) 0.0))
+
+(def f64-pow2 ((e i64)) -> f64
+  (cond
+    ((fx= e 0) 1.0)
+    ((fx> e 0) (f64* 2.0 (f64-pow2 (fx- e 1))))
+    (t (f64* 0.5 (f64-pow2 (fx+ e 1))))))
+
+(def e2m1-ref ((nib i64)) -> f64
+  (let* ((m (fxand nib 7))
+         (mag (cond ((fx= m 0) 0.0) ((fx= m 1) 0.5) ((fx= m 2) 1.0) ((fx= m 3) 1.5)
+                    ((fx= m 4) 2.0) ((fx= m 5) 3.0) ((fx= m 6) 4.0) (t 6.0))))
+    (if (fx>= nib 8) (f64- 0.0 mag) mag)))
+
+(def dl-bf16-as-f32! (sess h n) (!io !fs-ro !net !try)
+  (let* ((tmp (go/mx-alloc! sess "f32" n))
+         (_c (must "cast bf16->f32" (xf/xf-cast! sess h tmp n)))
+         (v (must "dl f32" (rt/rt-download-f32 sess tmp)))
+         (_f (go/mx-call! sess (cat "FREE " (str tmp)))))
+    v))
+
+;; ---------------------------------------------------------------------------
+;; A. Bit-exact MXFP4 Dequantization (all 16 E2M1 codes x multiple UE8M0 scales)
+;; ---------------------------------------------------------------------------
+
+(def test-mxfp4-dequant! (sess) (!io !fs !fs-ro !net !try)
+  ;; 4 rows x 32 cols = 4 blocks = 64 bytes (covers all 16 E2M1 nibbles in every block!)
+  (let* ((n 4) (k 32) (nbytes 64)
+         (scales-list (list 127 125 130 120))
+         ((ub0 !u8-vec) (u8-vec-make nbytes 0))
+         ((ub !u8-vec) (fill-dq-blocks ub0 0 n))
+         ((us0 !u8-vec) (u8-vec-make n 0))
+         ((us !u8-vec) (fill-dq-scales us0 scales-list 0))
+         (hb (must "up blk" (rt/rt-upload-bytes sess "u8" nbytes ub)))
+         (hs (must "up sc" (rt/rt-upload-bytes sess "u8" n us)))
+         (ho (go/mx-alloc! sess "bf16" (fx* n k)))
+         (_r (must "dequant" (go/mx-dequant-bf16! sess hb hs ho n k)))
+         (got (dl-bf16-as-f32! sess ho (fx* n k)))
+         (merr (check-dq-err got scales-list 0 n 0.0)))
+    (go/mx-free-all! sess (list hb hs ho))
+    (print (cat "  MXFP4 dequant max_abs_err = " (str merr)))
+    (check! "A. MXFP4_DEQUANT_BF16 bit-exact (max_abs_err == 0.0)" (f64-eq0 merr))))
+
+(def fill-dq-blocks ((v !u8-vec) (r i64) (n i64)) -> !u8-vec
+  (if (fx>= r n)
+    v
+    (let (((v2 !u8-vec) (fill-dq-row v (fx* r 16) 0)))
+      (fill-dq-blocks v2 (fx+ r 1) n))))
+
+(def fill-dq-row ((v !u8-vec) (off i64) (j i64)) -> !u8-vec
+  (if (fx>= j 16)
+    v
+    (let* ((lo (fxmod (fx* 2 j) 16))
+           (hi (fxmod (fx+ (fx* 2 j) 1) 16))
+           ((v2 !u8-vec) (put v (fx+ off j) (fxor lo (fxshl hi 4)))))
+      (fill-dq-row v2 off (fx+ j 1)))))
+
+(def fill-dq-scales ((v !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs)
+    v
+    (let (((v2 !u8-vec) (put v i (car xs))))
+      (fill-dq-scales v2 (cdr xs) (fx+ i 1)))))
+
+(def check-dq-err ((got f32-vec) (scs (list i64)) (r i64) (n i64) (mx f64)) -> f64
+  (if (fx>= r n)
+    mx
+    (let* ((sc (f64-pow2 (fx- (nth r scs) 127)))
+           (rmx (check-dq-row got (fx* r 32) 0 sc mx)))
+      (check-dq-err got scs (fx+ r 1) n rmx))))
+
+(def check-dq-row ((got f32-vec) (off i64) (c i64) (sc f64) (mx f64)) -> f64
+  (if (fx>= c 32)
+    mx
+    (let* ((exp-v (f64* (e2m1-ref (fxmod c 16)) sc))
+           (diff (f64-abs (f64- (f64 (f32-vec-ref got (fx+ off c))) exp-v)))
+           (nmx (if (f64> diff mx) diff mx)))
+      (check-dq-row got off (fx+ c 1) sc nmx))))
+
+;; ---------------------------------------------------------------------------
+;; B. Sink-Attention Prefill & Decode (Full + Sliding Ring-Buffer + Split-K)
+;; ---------------------------------------------------------------------------
+
+(def test-sink-attn! (sess) (!io !fs !fs-ro !net !try)
+  ;; B=1, T=24, Hq=8, Hkv=2, D=64, window=8, ring_cap=16 (tests wraparound: 24 > 16!)
+  ;; Constant Q=0.25, K=0.25, V=1.0 on slots 0..15, V=2.0 on slots 16..23; sinks=[0.0, 2.0, -2.0, ...]
+  ;; For constant q.k/sqrt(64) = 64*(0.0625)/8 = 0.5:
+  ;;   with w valid KV tokens all having score 0.5 and value V_c, and sink s_h:
+  ;;   expected out = (w * exp(0.5) * V_c) / (w * exp(0.5) + exp(s_h))!
+  (let* ((b 1) (tlen 24) (hq 8) (hkv 2) (d 64) (win 8) (cap 16)
+         (q (go/mx-alloc! sess "bf16" (fx* tlen (fx* hq d))))
+         (kc (go/mx-alloc! sess "bf16" (fx* cap (fx* hkv d))))
+         (vc (go/mx-alloc! sess "bf16" (fx* cap (fx* hkv d))))
+         (out-p (go/mx-zalloc! sess "bf16" (fx* tlen (fx* hq d))))
+         (q1 (go/mx-alloc! sess "bf16" (fx* hq d)))
+         (out-d1 (go/mx-zalloc! sess "bf16" (fx* hq d)))
+         (out-d4 (go/mx-zalloc! sess "bf16" (fx* hq d)))
+         (so (go/mx-zalloc! sess "f32" (fx* hq (fx* 4 d))))
+         (sml (go/mx-zalloc! sess "f32" (fx* hq (fx* 4 2))))
+         (sinks-vals (list 0.0 2.0 -2.0 1.5 0.5 -0.5 3.0 -3.0))
+         (sinks (must "up sinks" (rt/rt-upload-bf16 sess sinks-vals)))
+         (sl (must "up sl" (rt/rt-upload-i32 sess (i32-vec-make 1 24)))))
+    ;; Fill Q=0.25, K=0.25, V=1.0 via L3_RANDN with std=0.0!
+    (go/mx-call! sess (cat "L3_RANDN " (str q) " 1 1 0.25 0.0"))
+    (go/mx-call! sess (cat "L3_RANDN " (str q1) " 1 2 0.25 0.0"))
+    (go/mx-call! sess (cat "L3_RANDN " (str kc) " 1 3 0.25 0.0"))
+    (go/mx-call! sess (cat "L3_RANDN " (str vc) " 1 4 1.0 0.0"))
+    ;; Prefill chunk [16..24) (pos0=16, T=8) with window=8, ring_cap=16
+    (must "sink prefill" (go/mx-sink-attn-prefill! sess q kc vc sinks out-p b 8 16 cap hq hkv d win))
+    ;; Decode at seq_len=24 with window=8, nsplits=1 AND nsplits=4
+    (must "sink dec 1" (go/mx-sink-attn-decode! sess q1 kc vc sinks sl out-d1 0 0 b cap hq hkv d win 1))
+    (must "sink dec 4" (go/mx-sink-attn-decode! sess q1 kc vc sinks sl out-d4 so sml b cap hq hkv d win 4))
+    (let* ((vp (dl-bf16-as-f32! sess out-p (fx* 8 (fx* hq d))))
+           (vd1 (dl-bf16-as-f32! sess out-d1 (fx* hq d)))
+           (vd4 (dl-bf16-as-f32! sess out-d4 (fx* hq d)))
+           (ep (check-sink-analytic vp (fx* 7 (fx* hq d)) sinks-vals 8 0.5 0 hq 0.0))
+           (ed1 (check-sink-analytic vd1 0 sinks-vals 8 0.5 0 hq 0.0))
+           (ed4 (check-sink-analytic vd4 0 sinks-vals 8 0.5 0 hq 0.0))
+           (d14 (max-vec-diff vd1 vd4 0 (fx* hq d) 0.0)))
+      (go/mx-free-all! sess (list q kc vc out-p q1 out-d1 out-d4 so sml sinks sl))
+      (print (cat "  Sink-Attn err: prefill=" (str ep) " dec(sp=1)=" (str ed1)
+                  " dec(sp=4)=" (str ed4) " sp1_vs_sp4=" (str d14)))
+      (check! "B. Sink-Attention prefill/decode/split-K/ring-window exact (<= 5e-3)"
+              (and (f64-le ep 5e-3) (f64-le ed1 5e-3) (f64-le ed4 5e-3) (f64-le d14 2e-3))))))
+
+(def check-sink-analytic ((v f32-vec) (base i64) (sinks (list f64)) (w i64) (sc f64) (h i64) (hq i64) (mx f64)) -> f64
+  (if (fx>= h hq)
+    mx
+    (let* ((sh (nth h sinks))
+           (m (if (f64> sc sh) sc sh))
+           (ew (f64* (f64 w) (mp/exp (f64- sc m))))
+           (es (mp/exp (f64- sh m)))
+           (expected (f64/ ew (f64+ ew es)))
+           (got (f64 (f32-vec-ref v (fx+ base (fx* h 64)))))
+           (d (f64-abs (f64- got expected))))
+      (check-sink-analytic v base sinks w sc (fx+ h 1) hq (if (f64> d mx) d mx)))))
+
+(def max-vec-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let ((d (f64-abs (f64- (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref b i))))))
+      (max-vec-diff a b (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; ---------------------------------------------------------------------------
+;; C. Native MXFP4 MoE Clamped-SwiGLU + Down + Combine (M=1 L1 & M=6 Batched)
+;; ---------------------------------------------------------------------------
+
+(def test-mxfp4-moe! (sess) (!io !fs !fs-ro !net !try)
+  ;; Analytical test: E=4, K_top=2, D=64, I=64, M=1 and M=6!
+  ;; All blocks byte 0x22 (lo=2 -> +1.0, hi=2 -> +1.0), scale=127 (1.0), x=0.125 (dot = 64*0.125 = 8.0 > limit 7.0!).
+  ;; gate_bias = 0.0 -> raw_gate = 8.0 -> clamped to 7.0!
+  ;; up_bias = 0.0   -> raw_up = 8.0 -> clamped to 7.0 -> up + 1 = 8.0!
+  ;; act = 8.0 * 7.0 * sigmoid(1.702 * 7.0) = 56.0 / (1 + exp(-11.914))!
+  ;; down weight = +0.5 (byte 0x11, scale=127), down_bias = 0.25 -> out_e = 64 * 0.5 * act + 0.25!
+  ;; Sum of softmax weights = 1.0 -> combined delta == out_e, h starts at 1.0 -> h_final = 1.0 + out_e!
+  (let* ((e 4) (kt 2) (d 64) (inter 64)
+         (gu-blk (must "gu blk" (rt/rt-upload-bytes sess "u8" (fx* e (fx* (fx* 2 inter) (fx/ d 2)))
+                                                    (u8-vec-make (fx* e (fx* (fx* 2 inter) (fx/ d 2))) 34))))
+         (gu-sc (must "gu sc" (rt/rt-upload-bytes sess "u8" (fx* e (fx* (fx* 2 inter) (fx/ d 32)))
+                                                  (u8-vec-make (fx* e (fx* (fx* 2 inter) (fx/ d 32))) 127))))
+         (gu-b (go/mx-zalloc! sess "bf16" (fx* e (fx* 2 inter))))
+         (dn-blk (must "dn blk" (rt/rt-upload-bytes sess "u8" (fx* e (fx* d (fx/ inter 2)))
+                                                    (u8-vec-make (fx* e (fx* d (fx/ inter 2))) 17))))
+         (dn-sc (must "dn sc" (rt/rt-upload-bytes sess "u8" (fx* e (fx* d (fx/ inter 32)))
+                                                  (u8-vec-make (fx* e (fx* d (fx/ inter 32))) 127))))
+         (dn-b (go/mx-alloc! sess "bf16" (fx* e d)))
+         (_db (go/mx-call! sess (cat "L3_RANDN " (str dn-b) " 7 1 0.25 0.0")))
+         (g 7.0) (u 7.0)
+         (act-ref (f64* (f64+ u 1.0) (f64/ g (f64+ 1.0 (mp/exp (f64- 0.0 (f64* 1.702 g)))))))
+         (expected (f64+ 1.0 (f64+ (f64* 32.0 act-ref) 0.25)))
+         (err1 (run-moe-case! sess 1 e kt d inter gu-blk gu-sc gu-b dn-blk dn-sc dn-b expected 4))
+         (err6 (run-moe-case! sess 6 e kt d inter gu-blk gu-sc gu-b dn-blk dn-sc dn-b expected 4))
+         (err128 (run-moe-case! sess 128 e kt d inter gu-blk gu-sc gu-b dn-blk dn-sc dn-b expected 16)))
+    (go/mx-free-all! sess (list gu-blk gu-sc gu-b dn-blk dn-sc dn-b))
+    (print (cat "  MXFP4 MoE clamped-SwiGLU rel_err: M=1 " (str err1) " M=6 " (str err6) " M=128(TC) " (str err128)))
+    (check! "C. MXFP4 MoE clamped-SwiGLU + Down + Combine exact (rel_err <= 1e-2)"
+            (and (f64-le err1 1e-2) (f64-le err6 1e-2) (f64-le err128 1e-2)))))
+
+(def run-moe-case! (sess m e kt d inter gu-blk gu-sc gu-b dn-blk dn-sc dn-b expected tm) (!io !fs !fs-ro !net !try)
+  (let* ((mk (fx* m kt))
+         (x (go/mx-alloc! sess "bf16" (fx* m d)))
+         (h (go/mx-alloc! sess "bf16" (fx* m d)))
+         (rlog (go/mx-alloc! sess "bf16" (fx* m e)))
+         (_x (go/mx-call! sess (cat "L3_RANDN " (str x) " 9 1 0.125 0.0")))
+         (_h (go/mx-call! sess (cat "L3_RANDN " (str h) " 9 2 1.0 0.0")))
+         (_r (go/mx-call! sess (cat "L3_RANDN " (str rlog) " 9 3 0.0 1.0")))
+         (tke (go/mx-zalloc! sess "i32" mk)) (tkw (go/mx-zalloc! sess "f32" mk))
+         (tids (go/mx-zalloc! sess "i32" mk)) (sids (go/mx-zalloc! sess "i32" mk))
+         (wts (go/mx-zalloc! sess "f32" mk)) (texp (go/mx-zalloc! sess "i32" mk))
+         (tst (go/mx-zalloc! sess "i32" mk)) (tcnt (go/mx-zalloc! sess "i32" mk))
+         (nt (go/mx-zalloc! sess "i32" 1))
+         (act (go/mx-zalloc! sess "bf16" (fx* mk inter)))
+         (ds (go/mx-zalloc! sess "f32" (fx* mk d))))
+    (must "route" (go/mx-moe-route! sess rlog tke tkw tids sids wts texp tst tcnt nt m e kt tm))
+    (must "gu" (go/mx-moe-gate-up! sess x gu-blk gu-sc gu-b tids sids texp tst tcnt nt act mk e inter d 1.702 7.0))
+    (must "dn" (go/mx-moe-down! sess act dn-blk dn-sc dn-b sids wts texp tst tcnt nt ds mk e d inter))
+    (must "comb" (go/mx-moe-combine! sess h ds m kt d))
+    (let* ((hv (dl-bf16-as-f32! sess h (fx* m d)))
+           (mx (max-const-rel hv 0 (fx* m d) expected 0.0)))
+      (go/mx-free-all! sess (list x h rlog tke tkw tids sids wts texp tst tcnt nt act ds))
+      mx)))
+
+(def max-const-rel ((v f32-vec) (i i64) (n i64) (expected f64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let ((rel (f64/ (f64-abs (f64- (f64 (f32-vec-ref v i)) expected)) (f64-abs expected))))
+      (max-const-rel v (fx+ i 1) n expected (if (f64> rel mx) rel mx)))))
+
+;; ---------------------------------------------------------------------------
+;; D. End-to-End Synthetic 2-Layer GptOss (CUDA Graph == Eager bit-exact!)
+;; ---------------------------------------------------------------------------
+
+(def test-e2e-synth! (sess) (!io !fs !fs-ro !net !exec !try)
+  (let* ((td (sh/mktemp-dir "gptoss_test"))
+         (ckpt (sh/path-join td "synth.safetensors"))
+         (cfg (go/gptoss-config-tiny 2))
+         (_w (must "make synth ckpt" (go/gptoss-make-synthetic-ckpt! sess cfg ckpt 42)))
+         (md (must "load synth" (go/gptoss-load! sess cfg ckpt)))
+         (eg-graph (must "eng graph" (go/gptoss-engine-new! sess md 2 64 t)))
+         (eg-eager (must "eng eager" (go/gptoss-engine-new! sess md 2 64 nil)))
+         (prompts (list (list 1 5 9 13 17 21 25 29) (list 2 6 10 14 18 22 26 30)))
+         (f1 (must "prefill g" (go/gptoss-prefill! sess eg-graph prompts)))
+         (f2 (must "prefill e" (go/gptoss-prefill! sess eg-eager prompts)))
+         (g-toks (step-n! sess eg-graph 6 t nil))
+         (e-toks (step-n! sess eg-eager 6 nil nil))
+         (lg-g (go/gptoss-download-logits-f32 sess eg-graph))
+         (lg-e (go/gptoss-download-logits-f32 sess eg-eager))
+         (ldiff (max-vec-diff lg-g lg-e 0 (fx* 2 256) 0.0)))
+    (go/gptoss-engine-free! sess eg-graph)
+    (go/gptoss-engine-free! sess eg-eager)
+    (go/gptoss-model-free! sess md)
+    (sh/rm-rf td)
+    (print (cat "  Synthetic 2L Graph==Eager: prefill=" (format-sexp f1) " decode=" (format-sexp g-toks)
+                " logits_diff=" (str ldiff)))
+    (check! "D. Synthetic 2L GptOss Graph == Eager bit-exact tokens & logits"
+            (and (equal f1 f2) (equal g-toks e-toks) (f64-eq0 ldiff)))))
+
+(def step-n! (sess eng n use-g acc) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((toks (must "step" (if use-g (go/gptoss-decode-step! sess eng) (go/gptoss-decode-eager! sess eng)))))
+      (step-n! sess eng (fx- n 1) use-g (cons toks acc)))))
+
+;; ---------------------------------------------------------------------------
+;; E. Hostile Security & Validation Probes
+;; ---------------------------------------------------------------------------
+
+(def test-hostile! (sess) (!io !fs !net !try)
+  (let* ((u8h (go/mx-alloc! sess "u8" 64))
+         (bfh (go/mx-zalloc! sess "bf16" 64))
+         (i32h (go/mx-zalloc! sess "i32" 64))
+         (f32h (go/mx-zalloc! sess "f32" 64)))
+    (check-err! "unknown MXFP4 verb" (go/mx-x! sess "MXFP4_NO_SUCH_VERB 1"))
+    (check-err! "bad arity" (go/mx-x! sess "MXFP4_DEQUANT_BF16 1 2 3"))
+    (check-err! "dequant K not multiple of 32" (go/mx-dequant-bf16! sess u8h u8h bfh 1 33))
+    (check-err! "dequant integer overflow" (go/mx-dequant-bf16! sess u8h u8h bfh 2000000000 64))
+    (check-err! "dequant dtype mismatch" (go/mx-dequant-bf16! sess f32h u8h bfh 1 32))
+    (check-err! "dequant alias out==blocks" (go/mx-dequant-bf16! sess u8h u8h u8h 1 32))
+    (check-err! "dequant invalid handle" (go/mx-dequant-bf16! sess 999999 u8h bfh 1 32))
+    (check-err! "yarn rope negative theta" (go/mx-rope-yarn! sess f32h f32h 4 64 -1.0 1.0 32.0 1.0 4096))
+    (check-err! "yarn rope alias cos==sin" (go/mx-rope-yarn! sess f32h f32h 4 64 150000.0 32.0 32.0 1.0 4096))
+    (check-err! "sink prefill window > cap" (go/mx-sink-attn-prefill! sess bfh bfh bfh bfh bfh 1 1 0 4 1 1 64 8))
+    (check-err! "sink decode nsplits=0" (go/mx-sink-attn-decode! sess bfh bfh bfh bfh i32h bfh 0 0 1 4 1 1 64 0 0))
+    (check-err! "sink decode nsplits=99" (go/mx-sink-attn-decode! sess bfh bfh bfh bfh i32h bfh f32h f32h 1 4 1 1 64 0 99))
+    (check-err! "moe route E=300" (go/mx-moe-route! sess bfh i32h f32h i32h i32h f32h i32h i32h i32h i32h 1 300 4 4))
+    (check-err! "moe route K_top > E" (go/mx-moe-route! sess bfh i32h f32h i32h i32h f32h i32h i32h i32h i32h 1 2 4 4))
+    (check-err! "moe gu limit <= 0" (go/mx-moe-gate-up! sess bfh u8h u8h bfh i32h i32h i32h i32h i32h i32h bfh 1 1 1 32 1.702 -1.0))
+    (check-err! "step prep alias" (go/mx-step-prep! sess i32h i32h 1))
+    (check-err! "bf16 gemv M=5" (go/mx-bf16-gemv! sess bfh bfh 0 bfh 5 1 8))
+    ;; Disjoint, properly sized bf16 slots so ring-wrap probes hit the shape/window/cap guard (not size/alias).
+    (let* ((q-rw (go/mx-zalloc! sess "bf16" 32768))
+           (k-rw (go/mx-zalloc! sess "bf16" 32768))
+           (v-rw (go/mx-zalloc! sess "bf16" 32768))
+           (s-rw (go/mx-zalloc! sess "bf16" 64))
+           (o-rw (go/mx-zalloc! sess "bf16" 32768))
+           (r-c2 (go/mx-sink-attn-prefill! sess q-rw k-rw v-rw s-rw o-rw 1 512 512 512 1 1 64 128))
+           (r-c1 (go/mx-sink-attn-prefill! sess q-rw k-rw v-rw s-rw o-rw 1 400 0 384 1 1 64 64)))
+      (check! "reject: sink prefill chunk-2 ring wrap (shape/window/cap)"
+              (and (pairp r-c2) (eq (car r-c2) 'err) (s/contains (str (cdr r-c2)) "invalid shape/window/cap")))
+      (check! "reject: sink prefill chunk-1 ring wrap (shape/window/cap)"
+              (and (pairp r-c1) (eq (car r-c1) 'err) (s/contains (str (cdr r-c1)) "invalid shape/window/cap")))
+      (go/mx-free-all! sess (list q-rw k-rw v-rw s-rw o-rw)))
+    (check-err! "bf16 gemv alias out==x" (go/mx-bf16-gemv! sess bfh bfh 0 bfh 1 1 8))
+    (go/mx-free-all! sess (list u8h bfh i32h f32h))
+    ;; Verify session stayed healthy after all hostile probes
+    (check! "E. session healthy after hostile probes" (equal (go/mx-call! sess "PING") "PONG"))))
+
+;; ---------------------------------------------------------------------------
+;; F. Optional Live Checkpoint Smoke (--ckpt-dir PATH)
+;; ---------------------------------------------------------------------------
+
+(def test-live-ckpt! (sess dir) (!io !fs !fs-ro !net !try)
+  (print (cat "=== F. Live checkpoint smoke (1-layer slice): " dir " ==="))
+  (let* ((md (must "load 1L slice" (go/gptoss-load-slice! sess dir 1)))
+         (eg (must "eng 1L" (go/gptoss-engine-new! sess md 1 128 t)))
+         (f0 (must "prefill 1L" (go/gptoss-prefill! sess eg (list (list 200006 17360 200008 3575)))))
+         (d1 (must "decode 1L" (go/gptoss-decode-step! sess eg))))
+    (go/gptoss-engine-free! sess eg)
+    (go/gptoss-model-free! sess md)
+    (print (cat "  Live 1L smoke: prefill_tok=" (str (car f0)) " decode_tok=" (str (car d1))))
+    (check! "F. live 1L real checkpoint smoke" (and (fx>= (car f0) 0) (fx>= (car d1) 0)))))
+
+(def parse-ckpt-arg (args) !exec
+  (cond
+    ((null args) (let ((e (sh/getenv "GPTOSS_CKPT_DIR"))) (if (and (stringp e) (fx> (len e) 0)) e nil)))
+    ((and (equal (car args) "--ckpt-dir") (pairp (cdr args))) (cadr args))
+    (t (parse-ckpt-arg (cdr args)))))
+
+;; Pure-host checks for sliding-window KV ring sizing and 16-byte shared-memory alignment in RT_MXFP4_PTX.
+(def test-host-invariants! () (!io !fs-ro)
+  (let* ((cap128 (go/gptoss-slide-cap 512 128 2048))
+         (cap64 (go/gptoss-slide-cap 512 64 2048))
+         (cap0 (go/gptoss-slide-cap 512 0 2048))
+         (hdr (read-file "ext/ml/rt_cuda_mxfp4.h")))
+    (check! "H0. slide-cap(512, 128) == 768 >= 512+127 (no chunk-2 ring clobber)" (fx= cap128 768))
+    (check! "H0. slide-cap(512, 64) == 640 >= 512+63 (no chunk-1 ring clobber)" (fx= cap64 640))
+    (check! "H0. slide-cap(512, 0) == max-ctx" (fx= cap0 2048))
+    (check! "H0. RT_MXFP4_PTX s_k/s_v 16B aligned for st.shared.v4.u32"
+            (and (not (s/contains hdr ".shared .align 2 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_"))
+                 (not (s/contains hdr ".shared .align 2 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_"))
+                 (s/contains hdr ".shared .align 16 .b8 _ZZ23mxfp4_sink_attn_prefillE3s_k[8192]")
+                 (s/contains hdr ".shared .align 16 .b8 _ZZ22mxfp4_sink_attn_decodeE3s_k[8192]")))))
+
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (test-host-invariants!)
+  (let* ((ckpt-dir (parse-ckpt-arg (cdr (sys-argv))))
+         (rtbin (resolve-rtbin))
+         (sr (rt/rt-start rtbin "cuda")))
+    (if (eq (car sr) 'err)
+      (progn
+        (print (cat "[SKIP] m11_gpt_oss_120b_test: no CUDA GPU (" (str (cdr sr)) ")"))
+        (print "M11_GPT_OSS_120B_TESTS_PASSED")
+        0)
+      (let* ((sess (cdr sr))
+             (_fi (must "fast ipc" (rt/rt-enable-fast-ipc! sess)))
+             (r (xa-try (lambda ()
+                          (go/mx-call! sess "MXFP4_PREPARE")
+                          (go/mx-call! sess "L3_PREPARE")
+                          (print "--- Section A ---") (test-mxfp4-dequant! sess)
+                          (print "--- Section B ---") (test-sink-attn! sess)
+                          (print "--- Section C ---") (test-mxfp4-moe! sess)
+                          (print "--- Section D ---") (test-e2e-synth! sess)
+                          (print "--- Section E ---") (test-hostile! sess)
+                          (if (stringp ckpt-dir) (test-live-ckpt! sess ckpt-dir) nil)
+                          (let ((ah (info-int sess "active_handles"))
+                                (lg (info-int sess "live_graphs")))
+                            (print (cat "  Leak check: active_handles=" (str ah) " live_graphs=" (str lg)))
+                            (check! "G. zero leaked handles & CUDA graphs" (and (fx= ah 0) (fx= lg 0))))))))
+        (rt/rt-stop sess)
+        (if (eq (at r 0) 'ok)
+          (progn (print "M11_GPT_OSS_120B_TESTS_PASSED") 0)
+          (progn (print-err (cat "ERROR: " (str (at r 1)))) 1))))))

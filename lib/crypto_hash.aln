@@ -1,0 +1,47 @@
+;; Native and pure cryptographic hash primitives: hardware-dispatched SHA-256/HMAC-SHA256
+;; plus native constant-time FIPS 180-4 / RFC 3174 SHA-1 (legacy/compatibility only, RFC 9155)
+;; over whole strings, slices, and prefix+body pairs.
+(module crypto_hash
+  (export digest hmac sha1 sha1-span sha1-pair sha1-hex)
+
+  ;; Hash one message without the streaming context used by HKDF and PBKDF2.
+  (def digest ((message str)) -> str
+    (sha256 message))
+
+  ;; Hash a complete keyed message via the same hardware-dispatched implementation.
+  (def hmac ((key str) (message str)) -> str
+    (hmac-sha256 key message))
+
+  ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of byte slice msg[start..end).
+  ;; Delegates to the native constant-time bytes-sha1 builtin (legacy/compatibility only).
+  (def sha1-span ((msg str) (start i64) (end i64)) -> str
+    (let* ((n (len msg))
+           (s0 (cond ((fx< start 0) 0) ((fx> start n) n) (t start)))
+           (e0 (cond ((fx< end s0) s0) ((fx> end n) n) (t end))))
+      (bytes-sha1 (if (and (fx= s0 0) (fx= e0 n)) msg (sub msg s0 e0)))))
+
+  ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of the concatenation (a || b).
+  (def sha1-pair ((a str) (b str)) -> str
+    (bytes-sha1 (cat a b)))
+
+  ;; Compute the raw 20-byte FIPS 180-4 SHA-1 digest of msg.
+  (def sha1 ((msg str)) -> str
+    (bytes-sha1 msg))
+
+  ;; Map a 4-bit nibble (0..15) to its lowercase ASCII hex byte code.
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Append bytes s[i..n) encoded as lowercase hex into sb.
+  (def- hex-push ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (hex-push s2 s (fx+ i 1) n))))
+
+  ;; Compute the 40-character lowercase hexadecimal SHA-1 digest of msg.
+  (def sha1-hex ((msg str)) -> str
+    (let ((raw (sha1 msg)))
+      (strbuf-to-str (hex-push (strbuf-new 40) raw 0 20)))))

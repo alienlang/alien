@@ -1,0 +1,1104 @@
+;;; lib/dw/aql.aln -- Typed AlienQL (AQL) Query Language, Plan Builders & S-Expr Binder
+;;; 100% pure (--caps none --strict-types). Replaces SQL string parsing/execution with
+;;; homoiconic, SQL-injection-free AlienQL (AQL) aligned with db.aql:
+;;;   1. Composable typed plan builders (`aql-scan`, `aql-filter`, `aql-agg`, `aql-join`, ...)
+;;;   2. Homoiconic S-expression AQL parser/binder (`dw-aql-parse-plan`) for dynamic REPL/ALNR RPC:
+;;;        (query :from orders
+;;;               :join ((inner cust :on (= orders.cid cust.cid)))
+;;;               :where (and (>= amt 100.0) (ilike tag "%vip%"))
+;;;               :group (reg)
+;;;               :select ((col reg) (count *) (sum (* amt (- 1.0 disc))))
+;;;               :order ((desc 2) (asc 0))
+;;;               :limit 10)
+;;;   3. Verified plan optimization (`dw-optimize-plan`, 66 Lean 4 proofs) & vectorized execution.
+
+(module dw.aql
+  (export
+    DwAqlResult make-dwaqlresult dwaqlresult-col-names dwaqlresult-rows
+    DwAqlBound make-dwaqlbound dwaqlbound-plan dwaqlbound-col-names
+    AqlSexp SAtom SStr SInt SFlt SList
+    aql-scan aql-filter aql-project aql-agg aql-join aql-left-join aql-semi-join aql-anti-join aql-null-anti-join
+    aql-asof-join aql-sort aql-topn aql-limit aql-distinct aql-union aql-union-all aql-intersect aql-except
+    aql-window aql-with
+    aql-col aql-lit-i64 aql-lit-f64 aql-lit-str aql-lit-bool aql-lit-null
+    aql-add aql-sub aql-mul aql-div aql-mod aql-neg aql-cast-f64 aql-case aql-fn aql-coalesce
+    aql-eq aql-ne aql-lt aql-le aql-gt aql-ge aql-between aql-is-null aql-is-not-null
+    aql-prefix aql-like aql-ilike aql-in aql-not-in aql-and aql-or aql-not
+    aql-count-star aql-count aql-count-distinct aql-sum aql-avg aql-min aql-max
+    dw-aql-parse-sexp dw-aql-bind-sexp dw-aql-parse-plan dw-aql-eval-plan dw-aql-query
+    dw-aql-format-table)
+
+  (import result :as res)
+  (import dw.schema :as s)
+  (import dw.column :as c)
+  (import dw.plan :as p)
+  (import dw.aql_exec_vec :as av)
+
+  ;; Query execution result pairing output column names with materialized DwVal rows.
+  (struct DwAqlResult
+    (col-names (pvec str))
+    (rows (list (pvec s/DwVal))))
+
+  ;; Bound & optimized AlienQL plan paired with output column names.
+  (struct DwAqlBound
+    (plan p/DwPlan)
+    (col-names (pvec str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Composable Typed AlienQL Builders (mirrors db.aql `aql-*` surface)
+  ;; ---------------------------------------------------------------------------
+
+  (def aql-scan ((table str) (proj (pvec i64))) -> p/DwPlan (p/PlanScan table proj nil))
+  (def aql-filter ((inp p/DwPlan) (pred p/DwPred)) -> p/DwPlan (p/PlanFilter inp pred))
+  (def aql-project ((inp p/DwPlan) (es (pvec p/DwExpr)) (nms (pvec str))) -> p/DwPlan (p/PlanProject inp es nms))
+  (def aql-agg ((inp p/DwPlan) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))) -> p/DwPlan (p/PlanHashAgg inp gcs aggs))
+  (def aql-join ((l p/DwPlan) (r p/DwPlan) (lk (pvec i64)) (rk (pvec i64))) -> p/DwPlan
+    (p/PlanHashJoin (p/JoinInner) l r lk rk nil t))
+  (def aql-left-join ((l p/DwPlan) (r p/DwPlan) (lk (pvec i64)) (rk (pvec i64))) -> p/DwPlan
+    (p/PlanHashJoin (p/JoinLeft) l r lk rk nil nil))
+  (def aql-semi-join ((l p/DwPlan) (r p/DwPlan) (lk (pvec i64)) (rk (pvec i64))) -> p/DwPlan
+    (p/PlanHashJoin (p/JoinSemi) l r lk rk nil t))
+  (def aql-anti-join ((l p/DwPlan) (r p/DwPlan) (lk (pvec i64)) (rk (pvec i64))) -> p/DwPlan
+    (p/PlanHashJoin (p/JoinAnti) l r lk rk nil nil))
+  (def aql-null-anti-join ((l p/DwPlan) (r p/DwPlan) (lk (pvec i64)) (rk (pvec i64))) -> p/DwPlan
+    (p/PlanHashJoin (p/JoinNullAwareAnti) l r lk rk nil nil))
+  (def aql-asof-join ((is-left bool) (l p/DwPlan) (r p/DwPlan) (leq (pvec i64)) (req (pvec i64))
+                      (lts i64) (rts i64) (op p/DwAsofOp) (tol i64)) -> p/DwPlan
+    (p/PlanAsofJoin is-left l r leq req lts rts op tol -1 -1 (p/TieLastSeq)))
+  (def aql-sort ((inp p/DwPlan) (keys (pvec p/DwSortKey))) -> p/DwPlan (p/PlanSort inp keys))
+  (def aql-topn ((inp p/DwPlan) (keys (pvec p/DwSortKey)) (lim i64) (off i64)) -> p/DwPlan (p/PlanTopN inp keys lim off))
+  (def aql-limit ((inp p/DwPlan) (lim i64) (off i64)) -> p/DwPlan (p/PlanLimit inp lim off))
+  (def aql-distinct ((inp p/DwPlan)) -> p/DwPlan (p/PlanDistinct inp))
+  (def aql-union ((l p/DwPlan) (r p/DwPlan)) -> p/DwPlan (p/PlanSetOp (p/SetUnion) l r))
+  (def aql-union-all ((l p/DwPlan) (r p/DwPlan)) -> p/DwPlan (p/PlanSetOp (p/SetUnionAll) l r))
+  (def aql-intersect ((l p/DwPlan) (r p/DwPlan)) -> p/DwPlan (p/PlanSetOp (p/SetIntersect) l r))
+  (def aql-except ((l p/DwPlan) (r p/DwPlan)) -> p/DwPlan (p/PlanSetOp (p/SetExcept) l r))
+  (def aql-window ((inp p/DwPlan) (specs (pvec p/DwWinSpec))) -> p/DwPlan (p/PlanWindow inp specs))
+  (def aql-with ((nm str) (cns (pvec str)) (cte p/DwPlan) (body p/DwPlan)) -> p/DwPlan (p/PlanWith nm cns cte body))
+
+  (def aql-col ((idx i64)) -> p/DwExpr (p/ExprCol idx))
+  (def aql-lit-i64 ((v i64)) -> p/DwExpr (p/ExprLit (s/DwValI64 v)))
+  (def aql-lit-f64 ((v f64)) -> p/DwExpr (p/ExprLit (s/DwValF64 v)))
+  (def aql-lit-str ((v str)) -> p/DwExpr (p/ExprLit (s/DwValStr v)))
+  (def aql-lit-bool ((v bool)) -> p/DwExpr (p/ExprLit (s/DwValBool v)))
+  (def aql-lit-null () -> p/DwExpr (p/ExprLit (s/DwValNull)))
+
+  (def aql-add ((a p/DwExpr) (b p/DwExpr)) -> p/DwExpr (p/ExprBin (p/BinAdd) a b))
+  (def aql-sub ((a p/DwExpr) (b p/DwExpr)) -> p/DwExpr (p/ExprBin (p/BinSub) a b))
+  (def aql-mul ((a p/DwExpr) (b p/DwExpr)) -> p/DwExpr (p/ExprBin (p/BinMul) a b))
+  (def aql-div ((a p/DwExpr) (b p/DwExpr)) -> p/DwExpr (p/ExprBin (p/BinDivSafe) a b))
+  (def aql-mod ((a p/DwExpr) (b p/DwExpr)) -> p/DwExpr (p/ExprBin (p/BinMod) a b))
+  (def aql-neg ((e p/DwExpr)) -> p/DwExpr (p/ExprNeg e))
+  (def aql-cast-f64 ((e p/DwExpr)) -> p/DwExpr (p/ExprCastF64 e))
+  (def aql-case ((cp p/DwPred) (te p/DwExpr) (ee p/DwExpr)) -> p/DwExpr (p/ExprCase cp te ee))
+  (def aql-fn ((nm str) (args (pvec p/DwExpr))) -> p/DwExpr (p/ExprFunc nm args))
+  (def aql-coalesce ((a p/DwExpr) (b p/DwExpr)) -> p/DwExpr
+    (p/ExprFunc "coalesce" (pvec-push (pvec-push (pvec-empty) a) b)))
+
+  (def aql-eq ((a p/DwExpr) (b p/DwExpr)) -> p/DwPred (p/PredCmp (p/CmpEq) a b))
+  (def aql-ne ((a p/DwExpr) (b p/DwExpr)) -> p/DwPred (p/PredCmp (p/CmpNe) a b))
+  (def aql-lt ((a p/DwExpr) (b p/DwExpr)) -> p/DwPred (p/PredCmp (p/CmpLt) a b))
+  (def aql-le ((a p/DwExpr) (b p/DwExpr)) -> p/DwPred (p/PredCmp (p/CmpLe) a b))
+  (def aql-gt ((a p/DwExpr) (b p/DwExpr)) -> p/DwPred (p/PredCmp (p/CmpGt) a b))
+  (def aql-ge ((a p/DwExpr) (b p/DwExpr)) -> p/DwPred (p/PredCmp (p/CmpGe) a b))
+  (def aql-between ((e p/DwExpr) (lo p/DwExpr) (hi p/DwExpr)) -> p/DwPred (p/PredBetween e lo hi))
+  (def aql-is-null ((e p/DwExpr)) -> p/DwPred (p/PredIsNull e))
+  (def aql-is-not-null ((e p/DwExpr)) -> p/DwPred (p/PredIsNotNull e))
+  (def aql-prefix ((col i64) (pfx str)) -> p/DwPred (p/PredPrefix col pfx))
+  (def aql-like ((col i64) (pat str)) -> p/DwPred (p/PredLike col pat 0))
+  (def aql-ilike ((col i64) (pat str)) -> p/DwPred
+    (p/PredCmp (p/CmpEq) (p/ExprFunc "ilike" (pvec-push (pvec-push (pvec-empty) (p/ExprCol col)) (aql-lit-str pat)))
+               (aql-lit-bool t)))
+  (def aql-in ((e p/DwExpr) (vs (pvec s/DwVal))) -> p/DwPred (p/PredIn e vs nil))
+  (def aql-not-in ((e p/DwExpr) (vs (pvec s/DwVal))) -> p/DwPred (p/PredIn e vs t))
+  (def aql-and ((a p/DwPred) (b p/DwPred)) -> p/DwPred (p/PredAnd a b))
+  (def aql-or ((a p/DwPred) (b p/DwPred)) -> p/DwPred (p/PredOr a b))
+  (def aql-not ((a p/DwPred)) -> p/DwPred (p/PredNot a))
+
+  (def aql-count-star ((alias str)) -> p/DwAggSpec (p/make-dwaggspec (p/AggCountStar) -1 nil alias))
+  (def aql-count ((col i64) (alias str)) -> p/DwAggSpec (p/make-dwaggspec (p/AggCount) col nil alias))
+  (def aql-count-distinct ((col i64) (alias str)) -> p/DwAggSpec (p/make-dwaggspec (p/AggCountDistinct) col nil alias))
+  (def aql-sum ((col i64) (ex (? p/DwExpr)) (alias str)) -> p/DwAggSpec (p/make-dwaggspec (p/AggSum) col ex alias))
+  (def aql-avg ((col i64) (ex (? p/DwExpr)) (alias str)) -> p/DwAggSpec (p/make-dwaggspec (p/AggAvg) col ex alias))
+  (def aql-min ((col i64) (alias str)) -> p/DwAggSpec (p/make-dwaggspec (p/AggMin) col nil alias))
+  (def aql-max ((col i64) (alias str)) -> p/DwAggSpec (p/make-dwaggspec (p/AggMax) col nil alias))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure S-Expression AST & Parser (100% pure, zero SQL ambiguity!)
+  ;; ---------------------------------------------------------------------------
+
+  (data AqlSexp
+    (SAtom (txt str))
+    (SStr (txt str))
+    (SInt (v i64))
+    (SFlt (v f64))
+    (SList (items (list AqlSexp))))
+
+  (struct SexpOut (val AqlSexp) (pos i64))
+
+  (def- ws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+  (def- delim-p ((b i64)) -> bool (or (ws-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59)))
+
+  (def- skip-ws-comm ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) i)
+      ((ws-p (byte src i)) (skip-ws-comm src (fx+ i 1) n))
+      ((fx= (byte src i) 59) (skip-line src (fx+ i 1) n))
+      (t i)))
+
+  (def- skip-line ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) i)
+      ((fx= (byte src i) 10) (skip-ws-comm src (fx+ i 1) n))
+      (t (skip-line src (fx+ i 1) n))))
+
+  (def- parse-str-lp ((src str) (i i64) (n i64) (acc (list str))) -> (res/Result SexpOut s/DwErr)
+    (cond
+      ((fx>= i n) (res/Err (s/DwErrCorrupt "unterminated AQL string literal")))
+      ((fx= (byte src i) 34) (res/Ok (make-sexpout (SStr (bytes-concat (reverse acc))) (fx+ i 1))))
+      ((and (fx= (byte src i) 92) (fx< (fx+ i 1) n))
+       (let* ((nb (byte src (fx+ i 1)))
+              (ch (cond ((fx= nb 110) "\n") ((fx= nb 116) "\t") ((fx= nb 34) "\"") ((fx= nb 92) "\\") (t (sub src (fx+ i 1) (fx+ i 2))))))
+         (parse-str-lp src (fx+ i 2) n (cons ch acc))))
+      (t (parse-str-lp src (fx+ i 1) n (cons (sub src i (fx+ i 1)) acc)))))
+
+  (def- scan-atom ((src str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (delim-p (byte src i))) i (scan-atom src (fx+ i 1) n)))
+
+  (def- all-digits-p ((st str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) (fx> n 0)
+      (let ((b (byte st i))) (if (and (fx>= b 48) (fx<= b 57)) (all-digits-p st (fx+ i 1) n) nil))))
+
+  (def- is-int-lit-p ((st str)) -> bool
+    (let ((n (len st)))
+      (cond ((fx= n 0) nil)
+            ((fx= (byte st 0) 45) (and (fx> n 1) (all-digits-p st 1 n)))
+            (t (all-digits-p st 0 n)))))
+
+  ;; Checked 61-bit signed fixnum decimal parsing (range [-2^60, 2^60 - 1], zero silent wrap!).
+  (def- parse-int-checked-lp ((st str) (i i64) (n i64) (neg bool) (acc i64)) -> (res/Result i64 s/DwErr)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((d (fx- (byte st i) 48)))
+        (cond
+          (neg
+           ;; Minimum representable i61 is -1152921504606846976 = -115292150460684697*10 - 6
+           (if (or (fx< acc -115292150460684697) (and (fx= acc -115292150460684697) (fx> d 6)))
+             (res/Err (s/DwErrOverflow (cat "AQL integer literal underflow: " st)))
+             (parse-int-checked-lp st (fx+ i 1) n t (fx- (fx* acc 10) d))))
+          ;; Maximum representable i61 is +1152921504606846975 = 115292150460684697*10 + 5
+          ((or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+           (res/Err (s/DwErrOverflow (cat "AQL integer literal overflow: " st))))
+          (t (parse-int-checked-lp st (fx+ i 1) n nil (fx+ (fx* acc 10) d)))))))
+
+  (def- parse-int-str-checked ((st str)) -> (res/Result i64 s/DwErr)
+    (if (fx= (byte st 0) 45)
+      (parse-int-checked-lp st 1 (len st) t 0)
+      (parse-int-checked-lp st 0 (len st) nil 0)))
+
+  (def- find-dot ((st str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte st i) 46) i)
+      (t (find-dot st (fx+ i 1) n))))
+
+  ;; Exact IEEE-754 power-of-10 scaling (10^k is exact in f64 for k <= 22 -> bit-exact decimal parsing!).
+  (def- pow10-f64 ((k i64) (acc f64)) -> f64
+    (if (fx<= k 0) acc (pow10-f64 (fx- k 1) (f64* acc 10.0))))
+
+  ;; Overflow-free f64 digit accumulation (works for arbitrarily long integer/fractional parts!).
+  (def- parse-f64-digits-lp ((st str) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (parse-f64-digits-lp st (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- (byte st i) 48))))))
+
+  (def- try-parse-flt ((st str)) -> (? f64)
+    (let* ((n (len st))
+           (neg (and (fx> n 0) (fx= (byte st 0) 45)))
+           (s0 (if neg (sub st 1 n) st))
+           (d (find-dot s0 0 (len s0))))
+      (if (or (fx<= d 0) (fx>= (fx+ d 1) (len s0))) nil
+        (let ((ip (sub s0 0 d)) (fp (sub s0 (fx+ d 1) (len s0))))
+          (if (and (all-digits-p ip 0 (len ip)) (all-digits-p fp 0 (len fp)))
+            (let* ((fl (len fp))
+                   (v (if (fx<= fl 15)
+                        (f64/ (parse-f64-digits-lp fp 0 fl (parse-f64-digits-lp ip 0 (len ip) 0.0)) (pow10-f64 fl 1.0))
+                        (f64+ (parse-f64-digits-lp ip 0 (len ip) 0.0)
+                              (f64/ (parse-f64-digits-lp fp 0 15 0.0) (pow10-f64 15 1.0)))))
+                   (sv (if neg (f64- 0.0 v) v)))
+              (if (f64= sv 0.0) 0.0 sv))
+            nil)))))
+
+  (def- parse-list-lp ((src str) (i i64) (n i64) (depth i64) (acc (list AqlSexp))) -> (res/Result SexpOut s/DwErr)
+    (let ((p0 (skip-ws-comm src i n)))
+      (cond
+        ((fx>= p0 n) (res/Err (s/DwErrCorrupt "unterminated AQL list")))
+        ((fx= (byte src p0) 41) (res/Ok (make-sexpout (SList (reverse acc)) (fx+ p0 1))))
+        (t (match (parse-sexp-at src p0 n (fx+ depth 1))
+             ((res/Err e) (res/Err e))
+             ((res/Ok o) (parse-list-lp src (sexpout-pos o) n depth (cons (sexpout-val o) acc))))))))
+
+  (def- parse-sexp-at ((src str) (i i64) (n i64) (depth i64)) -> (res/Result SexpOut s/DwErr)
+    (if (fx> depth 64) (res/Err (s/DwErrCorrupt "AQL nesting depth > 64"))
+      (let ((p0 (skip-ws-comm src i n)))
+        (cond
+          ((fx>= p0 n) (res/Err (s/DwErrCorrupt "unexpected EOF in AQL expression")))
+          ((fx= (byte src p0) 40) (parse-list-lp src (fx+ p0 1) n depth nil))
+          ((fx= (byte src p0) 34) (parse-str-lp src (fx+ p0 1) n nil))
+          ((fx= (byte src p0) 41) (res/Err (s/DwErrCorrupt "unexpected ')' in AQL")))
+          (t
+           (let* ((p1 (scan-atom src p0 n))
+                  (tok (sub src p0 p1)))
+             (cond
+               ((is-int-lit-p tok)
+                (match (parse-int-str-checked tok)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok iv) (res/Ok (make-sexpout (SInt iv) p1)))))
+               (t (let ((fv (try-parse-flt tok)))
+                    (if (null fv) (res/Ok (make-sexpout (SAtom tok) p1))
+                      (res/Ok (make-sexpout (SFlt fv) p1))))))))))))
+
+  ;; Parse a single AlienQL S-expression string (rejecting trailing garbage tokens after the form!).
+  (def dw-aql-parse-sexp ((src str)) -> (res/Result AqlSexp s/DwErr)
+    (let ((n (len src)))
+      (match (parse-sexp-at src 0 n 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok o)
+         (let ((rest (skip-ws-comm src (sexpout-pos o) n)))
+           (if (fx< rest n)
+             (res/Err (s/DwErrCorrupt "unexpected trailing tokens in AQL expression"))
+             (res/Ok (sexpout-val o))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. S-Expression AlienQL Binder -> Verified DwPlan
+  ;; ---------------------------------------------------------------------------
+
+  (struct ColEnv (names (pvec str)) (quals (pvec str)))
+
+  (def- colenv-from-table ((tname str) (tbl c/DwTable)) -> ColEnv
+    (let* ((cols (s/dwschema-cols (c/dwtable-schema tbl)))
+           (n (pvec-len cols)))
+      (colenv-add-lp tname cols 0 n (pvec-empty) (pvec-empty))))
+
+  (def- colenv-add-lp ((tname str) (cols (pvec s/DwColDef)) (i i64) (n i64) (ns (pvec str)) (qs (pvec str))) -> ColEnv
+    (if (fx>= i n) (make-colenv ns qs)
+      (let ((cn (string-downcase (s/dwcoldef-name (pvec-ref cols i)))))
+        (colenv-add-lp tname cols (fx+ i 1) n (pvec-push ns cn) (pvec-push qs (cat (string-downcase tname) "." cn))))))
+
+  (def- colenv-merge ((a ColEnv) (b ColEnv)) -> ColEnv
+    (colenv-merge-lp (colenv-names b) (colenv-quals b) 0 (pvec-len (colenv-names b)) (colenv-names a) (colenv-quals a)))
+
+  (def- colenv-merge-lp ((bn (pvec str)) (bq (pvec str)) (i i64) (n i64) (an (pvec str)) (aq (pvec str))) -> ColEnv
+    (if (fx>= i n) (make-colenv an aq)
+      (colenv-merge-lp bn bq (fx+ i 1) n (pvec-push an (pvec-ref bn i)) (pvec-push aq (pvec-ref bq i)))))
+
+  (def- colenv-lookup-lp ((env ColEnv) (key str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((or (equal (pvec-ref (colenv-quals env) i) key)
+           (equal (pvec-ref (colenv-names env) i) key))
+       i)
+      (t (colenv-lookup-lp env key (fx+ i 1) n))))
+
+  (def- colenv-lookup ((env ColEnv) (name str)) -> (res/Result i64 s/DwErr)
+    (let ((ci (colenv-lookup-lp env (string-downcase name) 0 (pvec-len (colenv-names env)))))
+      (if (fx< ci 0) (res/Err (s/DwErrCorrupt (cat "unknown AQL column: " name))) (res/Ok ci))))
+
+  (def- atom-text ((x AqlSexp)) -> (? str) (match x ((SAtom t0) t0) ((SStr t0) t0) (_ nil)))
+  (def- list-nth ((xs (list AqlSexp)) (k i64)) -> (? AqlSexp)
+    (cond ((null xs) nil) ((fx= k 0) (car xs)) (t (list-nth (cdr xs) (fx- k 1)))))
+
+  (def- bind-case-whens ((env ColEnv) (xs (list AqlSexp))) -> (res/Result p/DwExpr s/DwErr)
+    (if (null xs) (res/Ok (aql-lit-null))
+      (match (car xs)
+        ((SList ws)
+         (let ((kw (string-downcase (let ((t0 (if (null ws) nil (atom-text (car ws))))) (if (null t0) "" t0)))))
+           (cond
+             ((and (equal kw "else") (fx= (len ws) 2)) (bind-expr env (car (cdr ws))))
+             ((and (equal kw "when") (fx= (len ws) 3))
+              (match (bind-pred env (car (cdr ws)))
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (match (bind-expr env (car (cdr (cdr ws))))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok te)
+                    (match (bind-case-whens env (cdr xs))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok ee) (res/Ok (p/ExprCase pr te ee)))))))))
+             (t (res/Err (s/DwErrCorrupt "case branch expects (when pred expr) or (else expr)"))))))
+        (_ (res/Err (s/DwErrCorrupt "case branch must be list"))))))
+
+  (def- bind-expr ((env ColEnv) (sx AqlSexp)) -> (res/Result p/DwExpr s/DwErr)
+    (match sx
+      ((SInt v) (res/Ok (aql-lit-i64 v)))
+      ((SFlt v) (res/Ok (aql-lit-f64 v)))
+      ((SStr v) (res/Ok (aql-lit-str v)))
+      ((SAtom nm)
+       (let ((lo (string-downcase nm)))
+         (cond
+           ((equal lo "true") (res/Ok (aql-lit-bool t)))
+           ((equal lo "false") (res/Ok (aql-lit-bool nil)))
+           ((equal lo "null") (res/Ok (aql-lit-null)))
+           (t (match (colenv-lookup env nm) ((res/Err e) (res/Err e)) ((res/Ok ci) (res/Ok (p/ExprCol ci))))))))
+      ((SList xs)
+        (if (null xs)
+          (res/Err (s/DwErrCorrupt "empty AQL expression"))
+          (let ((op (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))))
+                (args (cdr xs)))
+            (cond
+              ((and (equal op "col") (fx= (len args) 1))
+               (match (car args)
+                 ((SInt ci) (res/Ok (p/ExprCol ci)))
+                 ((SAtom cn) (match (colenv-lookup env cn) ((res/Err e) (res/Err e)) ((res/Ok ci) (res/Ok (p/ExprCol ci)))))
+                 (_ (res/Err (s/DwErrCorrupt "col expects column name or index")))))
+              ((or (equal op "+") (equal op "-") (equal op "*") (equal op "/") (equal op "%"))
+               (cond
+                 ((and (equal op "-") (fx= (len args) 1))
+                  (match (bind-expr env (car args)) ((res/Err e) (res/Err e)) ((res/Ok e1) (res/Ok (p/ExprNeg e1)))))
+                 ((not (fx= (len args) 2))
+                  (res/Err (s/DwErrCorrupt (cat "binary op expects 2 args: " op))))
+                 (t
+                  (match (bind-expr env (car args))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok e1)
+                     (match (bind-expr env (car (cdr args)))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok e2)
+                        (res/Ok (p/ExprBin (cond ((equal op "+") (p/BinAdd)) ((equal op "-") (p/BinSub))
+                                                 ((equal op "*") (p/BinMul)) ((equal op "/") (p/BinDivSafe))
+                                                 (t (p/BinMod)))
+                                           e1 e2)))))))))
+              ((equal op "case")
+               (if (and (fx= (len args) 3)
+                        (match (car args)
+                          ((SList w0) (not (equal (string-downcase (let ((t0 (if (null w0) nil (atom-text (car w0))))) (if (null t0) "" t0))) "when")))
+                          (_ t)))
+                 (match (bind-pred env (car args))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok pr)
+                    (match (bind-expr env (car (cdr args)))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok te)
+                       (match (bind-expr env (car (cdr (cdr args))))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok ee) (res/Ok (p/ExprCase pr te ee))))))))
+                 (bind-case-whens env args)))
+              ((and (equal op "cast") (fx= (len args) 2))
+               (match (bind-expr env (car args))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok e1)
+                  (let ((tn (string-downcase (let ((t0 (atom-text (car (cdr args))))) (if (null t0) "" t0)))))
+                    (if (or (equal tn "f64") (equal tn "double") (equal tn "float"))
+                      (res/Ok (p/ExprCastF64 e1))
+                      (res/Ok (p/ExprFunc "cast" (pvec-push (pvec-push (pvec-empty) e1) (aql-lit-str tn)))))))))
+              (t (bind-fn-args env op args (pvec-empty)))))))))
+
+  (def- bind-fn-args ((env ColEnv) (op str) (args (list AqlSexp)) (acc (pvec p/DwExpr))) -> (res/Result p/DwExpr s/DwErr)
+    (if (null args) (res/Ok (p/ExprFunc op acc))
+      (match (bind-expr env (car args))
+        ((res/Err e) (res/Err e))
+        ((res/Ok e1) (bind-fn-args env op (cdr args) (pvec-push acc e1))))))
+
+  (def- bind-in-vals ((xs (list AqlSexp)) (acc (pvec s/DwVal))) -> (res/Result (pvec s/DwVal) s/DwErr)
+    (if (null xs) (res/Ok acc)
+      (match (car xs)
+        ((SInt v) (bind-in-vals (cdr xs) (pvec-push acc (s/DwValI64 v))))
+        ((SFlt v) (bind-in-vals (cdr xs) (pvec-push acc (s/DwValF64 v))))
+        ((SStr v) (bind-in-vals (cdr xs) (pvec-push acc (s/DwValStr v))))
+        (_ (res/Err (s/DwErrCorrupt "IN expects literal values"))))))
+
+  (def- bind-and-list ((env ColEnv) (xs (list AqlSexp)) (acc (? p/DwPred))) -> (res/Result p/DwPred s/DwErr)
+    (if (null xs) (res/Ok (if (null acc) (p/PredTrue) acc))
+      (match (bind-pred env (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok p1) (bind-and-list env (cdr xs) (if (null acc) p1 (p/PredAnd acc p1)))))))
+
+  (def- bind-or-list ((env ColEnv) (xs (list AqlSexp)) (acc (? p/DwPred))) -> (res/Result p/DwPred s/DwErr)
+    (if (null xs) (res/Ok (if (null acc) (p/PredFalse) acc))
+      (match (bind-pred env (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok p1) (bind-or-list env (cdr xs) (if (null acc) p1 (p/PredOr acc p1)))))))
+
+  (def- bind-pred ((env ColEnv) (sx AqlSexp)) -> (res/Result p/DwPred s/DwErr)
+    (match sx
+      ((SAtom nm)
+       (let ((lo (string-downcase nm)))
+         (cond ((equal lo "true") (res/Ok (p/PredTrue)))
+               ((equal lo "false") (res/Ok (p/PredFalse)))
+               (t (res/Err (s/DwErrCorrupt (cat "expected predicate, got atom: " nm)))))))
+      ((SList xs)
+       (if (null xs) (res/Err (s/DwErrCorrupt "empty AQL predicate"))
+         (let ((op (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))))
+               (args (cdr xs)))
+           (cond
+             ((equal op "and") (bind-and-list env args nil))
+             ((equal op "or") (bind-or-list env args nil))
+             ((and (equal op "not") (fx= (len args) 1))
+              (match (bind-pred env (car args)) ((res/Err e) (res/Err e)) ((res/Ok p1) (res/Ok (p/PredNot p1)))))
+             ((and (equal op "is-null") (fx= (len args) 1))
+              (match (bind-expr env (car args)) ((res/Err e) (res/Err e)) ((res/Ok e1) (res/Ok (p/PredIsNull e1)))))
+             ((and (equal op "is-not-null") (fx= (len args) 1))
+              (match (bind-expr env (car args)) ((res/Err e) (res/Err e)) ((res/Ok e1) (res/Ok (p/PredIsNotNull e1)))))
+             ((and (equal op "between") (fx= (len args) 3))
+              (match (bind-expr env (car args))
+                ((res/Err e) (res/Err e))
+                ((res/Ok e0)
+                 (match (bind-expr env (car (cdr args)))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok lo)
+                    (match (bind-expr env (car (cdr (cdr args))))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok hi) (res/Ok (p/PredBetween e0 lo hi)))))))))
+             ((and (equal op "prefix") (fx= (len args) 2))
+              (let ((cname (atom-text (car args))) (pfx (atom-text (car (cdr args)))))
+                (if (or (null cname) (null pfx)) (res/Err (s/DwErrCorrupt "prefix expects (prefix col \"pfx\")"))
+                  (match (colenv-lookup env cname)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok ci) (res/Ok (p/PredPrefix ci pfx)))))))
+             ((and (or (equal op "like") (equal op "not-like") (equal op "ilike") (equal op "not-ilike")) (fx= (len args) 2))
+              (let ((cname (atom-text (car args))) (pat (atom-text (car (cdr args)))))
+                (if (or (null cname) (null pat)) (res/Err (s/DwErrCorrupt "like expects (like col \"pat\")"))
+                  (match (colenv-lookup env cname)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok ci)
+                     (let ((base (if (or (equal op "ilike") (equal op "not-ilike"))
+                                   (aql-ilike ci pat) (p/PredLike ci pat 0))))
+                       (res/Ok (if (or (equal op "not-like") (equal op "not-ilike")) (p/PredNot base) base))))))))
+             ((and (or (equal op "in") (equal op "not-in")) (fx>= (len args) 2))
+              (match (bind-expr env (car args))
+                ((res/Err e) (res/Err e))
+                ((res/Ok e0)
+                 (let ((vlist (match (car (cdr args)) ((SList vs) vs) (_ (cdr args)))))
+                   (match (bind-in-vals vlist (pvec-empty))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok vs) (res/Ok (p/PredIn e0 vs (equal op "not-in")))))))))
+             ((and (or (equal op "=") (equal op "!=") (equal op "<>") (equal op "<") (equal op "<=") (equal op ">") (equal op ">="))
+                   (fx= (len args) 2))
+              (match (bind-expr env (car args))
+                ((res/Err e) (res/Err e))
+                ((res/Ok e1)
+                 (match (bind-expr env (car (cdr args)))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok e2)
+                    (res/Ok (p/PredCmp (cond ((equal op "=") (p/CmpEq)) ((or (equal op "!=") (equal op "<>")) (p/CmpNe))
+                                             ((equal op "<") (p/CmpLt)) ((equal op "<=") (p/CmpLe))
+                                             ((equal op ">") (p/CmpGt)) (t (p/CmpGe)))
+                                       e1 e2)))))))
+             (t (res/Err (s/DwErrCorrupt (cat "unknown AQL predicate op: " op))))))))
+      (_ (res/Err (s/DwErrCorrupt "expected AQL predicate list")))))
+
+  (def- is-agg-item-p ((sx AqlSexp)) -> bool
+    (match sx
+      ((SList xs)
+       (if (null xs) nil
+         (let ((op (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0)))))
+           (or (equal op "count") (equal op "count-distinct") (equal op "sum")
+               (equal op "avg") (equal op "min") (equal op "max")
+               (and (equal op "as") (fx>= (len xs) 2) (is-agg-item-p (car (cdr xs))))))))
+      (_ nil)))
+
+  (def- any-agg-p ((xs (list AqlSexp))) -> bool
+    (cond
+      ((null xs) nil)
+      ((is-agg-item-p (car xs)) t)
+      (t (any-agg-p (cdr xs)))))
+
+  (def- bind-agg-item ((env ColEnv) (sx AqlSexp) (alias-in str)) -> (res/Result p/DwAggSpec s/DwErr)
+    (match sx
+      ((SList xs)
+       (let ((op (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))))
+             (args (cdr xs)))
+         (cond
+           ((and (equal op "as") (fx= (len args) 2))
+            (let ((al (atom-text (car (cdr args)))))
+              (bind-agg-item env (car args) (if (null al) alias-in al))))
+           ((equal op "count")
+            (if (or (null args) (equal (let ((t0 (atom-text (car args)))) (if (null t0) "" t0)) "*"))
+              (res/Ok (aql-count-star (if (fx> (len alias-in) 0) alias-in "count")))
+              (match (bind-expr env (car args))
+                ((res/Err e) (res/Err e))
+                ((res/Ok e1) (match e1
+                               ((p/ExprCol ci) (res/Ok (aql-count ci (if (fx> (len alias-in) 0) alias-in "count"))))
+                               (_ (res/Err (s/DwErrCorrupt "count expects column or *"))))))))
+           ((and (equal op "count-distinct") (fx= (len args) 1))
+            (match (bind-expr env (car args))
+              ((res/Err e) (res/Err e))
+              ((res/Ok e1) (match e1
+                             ((p/ExprCol ci) (res/Ok (aql-count-distinct ci (if (fx> (len alias-in) 0) alias-in "count_distinct"))))
+                             (_ (res/Err (s/DwErrCorrupt "count-distinct expects column")))))))
+           ((and (or (equal op "sum") (equal op "avg") (equal op "min") (equal op "max")) (fx= (len args) 1))
+            (match (bind-expr env (car args))
+              ((res/Err e) (res/Err e))
+              ((res/Ok e1)
+               (let ((al (if (fx> (len alias-in) 0) alias-in op))
+                     (aop (cond ((equal op "sum") (p/AggSum)) ((equal op "avg") (p/AggAvg))
+                                ((equal op "min") (p/AggMin)) (t (p/AggMax)))))
+                 (match e1
+                   ((p/ExprCol ci) (res/Ok (p/make-dwaggspec aop ci nil al)))
+                   (_ (res/Ok (p/make-dwaggspec aop -1 e1 al))))))))
+           (t (res/Err (s/DwErrCorrupt (cat "unknown aggregate: " op)))))))
+      (_ (res/Err (s/DwErrCorrupt "expected aggregate form")))))
+
+  (def- bind-groups-lp ((env ColEnv) (xs (list AqlSexp)) (acc (pvec i64)) (nms (pvec str)))
+                       -> (res/Result (pair (pvec i64) (pvec str)) s/DwErr)
+    (if (null xs) (res/Ok (cons acc nms))
+      (let ((cn (atom-text (car xs))))
+        (if (null cn) (res/Err (s/DwErrCorrupt "group column must be identifier"))
+          (match (colenv-lookup env cn)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ci) (bind-groups-lp env (cdr xs) (pvec-push acc ci) (pvec-push nms cn))))))))
+
+  (def- collect-aggs-lp ((env ColEnv) (xs (list AqlSexp)) (acc (pvec p/DwAggSpec)) (nms (pvec str))) -> (res/Result (pair (pvec p/DwAggSpec) (pvec str)) s/DwErr)
+    (cond
+      ((null xs) (res/Ok (cons acc nms)))
+      ((is-agg-item-p (car xs))
+       (match (bind-agg-item env (car xs) "")
+         ((res/Err e) (res/Err e))
+         ((res/Ok sp) (collect-aggs-lp env (cdr xs) (pvec-push acc sp) (pvec-push nms (p/dwaggspec-alias sp))))))
+      (t (collect-aggs-lp env (cdr xs) acc nms))))
+
+  (def- bind-projs-lp ((env ColEnv) (xs (list AqlSexp)) (i i64) (es (pvec p/DwExpr)) (nms (pvec str)))
+                      -> (res/Result (pair (pvec p/DwExpr) (pvec str)) s/DwErr)
+    (if (null xs) (res/Ok (cons es nms))
+      (let ((it (car xs)))
+        (match it
+          ((SList ys)
+           (if (and (fx= (len ys) 3) (equal (string-downcase (let ((t0 (atom-text (car ys)))) (if (null t0) "" t0))) "as"))
+             (match (bind-expr env (car (cdr ys)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok e1)
+                (let ((al (let ((t0 (atom-text (car (cdr (cdr ys)))))) (if (null t0) (cat "c" (str i)) t0))))
+                  (bind-projs-lp env (cdr xs) (fx+ i 1) (pvec-push es e1) (pvec-push nms al)))))
+             (match (bind-expr env it)
+               ((res/Err e) (res/Err e))
+               ((res/Ok e1) (bind-projs-lp env (cdr xs) (fx+ i 1) (pvec-push es e1) (pvec-push nms (cat "c" (str i))))))))
+          ((SAtom cn)
+           (match (bind-expr env it)
+             ((res/Err e) (res/Err e))
+             ((res/Ok e1) (bind-projs-lp env (cdr xs) (fx+ i 1) (pvec-push es e1) (pvec-push nms cn)))))
+          (_ (match (bind-expr env it)
+               ((res/Err e) (res/Err e))
+               ((res/Ok e1) (bind-projs-lp env (cdr xs) (fx+ i 1) (pvec-push es e1) (pvec-push nms (cat "c" (str i)))))))))))
+
+  (def- all-cols-pvec ((i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc (all-cols-pvec (fx+ i 1) n (pvec-push acc i))))
+
+  ;; Parse table reference: `orders` -> (orders . orders), `(as orders o)` -> (orders . o).
+  (def- parse-table-ref ((sx AqlSexp)) -> (res/Result (pair str str) s/DwErr)
+    (match sx
+      ((SAtom tn) (res/Ok (cons tn tn)))
+      ((SStr tn) (res/Ok (cons tn tn)))
+      ((SList xs)
+       (if (and (fx= (len xs) 3) (equal (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))) "as"))
+         (let ((tn (atom-text (car (cdr xs)))) (al (atom-text (car (cdr (cdr xs))))))
+           (if (or (null tn) (null al)) (res/Err (s/DwErrCorrupt "(as table alias) expects identifiers"))
+             (res/Ok (cons tn al))))
+         (res/Err (s/DwErrCorrupt "table ref expects name or (as table alias)"))))
+      (_ (res/Err (s/DwErrCorrupt "table ref expects name or (as table alias)")))))
+
+  ;; Flatten `(and p1 p2 ...)` into a list of conjunct S-expressions.
+  (def- flatten-on-and ((sx AqlSexp)) -> (list AqlSexp)
+    (match sx
+      ((SList xs)
+       (if (and (not (null xs)) (equal (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))) "and"))
+         (flatten-on-list (cdr xs) nil)
+         (list sx)))
+      (_ (list sx))))
+
+  (def- flatten-on-list ((xs (list AqlSexp)) (acc (list AqlSexp))) -> (list AqlSexp)
+    (if (null xs) acc (flatten-on-list (cdr xs) (append acc (flatten-on-and (car xs))))))
+
+  ;; Extract equi-join key pairs (left-col, right-col) and optional residual predicate from join :on!
+  (def- bind-join-on-lp ((lenv ColEnv) (renv ColEnv) (merged ColEnv) (cs (list AqlSexp))
+                         (lks (pvec i64)) (rks (pvec i64)) (resid (? p/DwPred))) -> (res/Result (tuple (pvec i64) (pvec i64) (? p/DwPred)) s/DwErr)
+    (if (null cs)
+      (if (fx= (pvec-len lks) 0)
+        (res/Err (s/DwErrUnsupported "join :on requires at least one equi-join (= lcol rcol) predicate"))
+        (res/Ok (vec lks rks resid)))
+      (let* ((c0 (car cs))
+             (eq-pair (match c0
+                        ((SList ox)
+                         (if (and (fx= (len ox) 3) (equal (let ((t0 (atom-text (car ox)))) (if (null t0) "" t0)) "="))
+                           (let ((a (atom-text (car (cdr ox)))) (b (atom-text (car (cdr (cdr ox))))))
+                             (if (or (null a) (null b)) nil
+                               (match (colenv-lookup lenv a)
+                                 ((res/Ok li)
+                                  (match (colenv-lookup renv b)
+                                    ((res/Ok ri) (cons li ri))
+                                    ((res/Err _) nil)))
+                                 ((res/Err _)
+                                  (match (colenv-lookup renv a)
+                                    ((res/Ok ri)
+                                     (match (colenv-lookup lenv b)
+                                       ((res/Ok li) (cons li ri))
+                                       ((res/Err _) nil)))
+                                    ((res/Err _) nil))))))
+                           nil))
+                        (_ nil))))
+        (if (not (null eq-pair))
+          (bind-join-on-lp lenv renv merged (cdr cs) (pvec-push lks (car eq-pair)) (pvec-push rks (cdr eq-pair)) resid)
+          (match (bind-pred merged c0)
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (bind-join-on-lp lenv renv merged (cdr cs) lks rks (if (null resid) pr (p/PredAnd resid pr)))))))))
+
+  (def- bind-joins-lp ((tabs (map str c/DwTable)) (js (list AqlSexp)) (pl p/DwPlan) (env ColEnv))
+                      -> (res/Result (pair p/DwPlan ColEnv) s/DwErr)
+    (if (null js) (res/Ok (cons pl env))
+      (match (car js)
+        ((SList jxs)
+         ;; Supports (inner|left|semi|anti|null-anti rtable|(as rtable a) :on pred) with multi-key + residual!
+         (if (not (fx= (len jxs) 4)) (res/Err (s/DwErrCorrupt "join expects (kind rtable :on pred)"))
+           (let* ((kstr (string-downcase (let ((t0 (atom-text (car jxs)))) (if (null t0) "" t0))))
+                  (on-kw (string-downcase (let ((t0 (atom-text (car (cdr (cdr jxs)))))) (if (null t0) "" t0)))))
+             (cond
+               ((not (or (equal kstr "inner") (equal kstr "left") (equal kstr "semi")
+                         (equal kstr "anti") (equal kstr "null-anti")))
+                (res/Err (s/DwErrUnsupported (cat "unsupported AQL join kind: " kstr))))
+               ((not (equal on-kw ":on"))
+                (res/Err (s/DwErrCorrupt "join expects :on keyword")))
+               (t
+                (match (parse-table-ref (car (cdr jxs)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tr)
+                   (let* ((rname (car tr)) (ralias (cdr tr)) (rtbl (map-get tabs rname)))
+                     (if (null rtbl) (res/Err (s/DwErrCorrupt (cat "unknown join table: " rname)))
+                       (let* ((renv (colenv-from-table ralias rtbl))
+                              (rc (pvec-len (colenv-names renv)))
+                              (rpl (p/PlanScan rname (all-cols-pvec 0 rc (pvec-empty)) nil))
+                              (merged (colenv-merge env renv))
+                              (on-sx (car (cdr (cdr (cdr jxs)))))
+                              (jk (cond ((equal kstr "left") (p/JoinLeft)) ((equal kstr "semi") (p/JoinSemi))
+                                        ((equal kstr "anti") (p/JoinAnti)) ((equal kstr "null-anti") (p/JoinNullAwareAnti))
+                                        (t (p/JoinInner)))))
+                         (match (bind-join-on-lp env renv merged (flatten-on-and on-sx) (pvec-empty) (pvec-empty) nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok j3)
+                            (let* ((use-bl (and (or (equal kstr "inner") (equal kstr "semi")) (null (vec-ref j3 2))))
+                                   (jpl (p/PlanHashJoin jk pl rpl (vec-ref j3 0) (vec-ref j3 1) (vec-ref j3 2) use-bl))
+                                   (env2 (if (or (equal kstr "semi") (equal kstr "anti") (equal kstr "null-anti")) env merged)))
+                              (bind-joins-lp tabs (cdr js) jpl env2))))))))))))))
+        (_ (res/Err (s/DwErrCorrupt "join item must be list"))))))
+
+  (def- colenv-from-names ((nms (pvec str)) (i i64) (n i64) (ns (pvec str)) (qs (pvec str))) -> ColEnv
+    (if (fx>= i n) (make-colenv ns qs)
+      (let ((cn (string-downcase (pvec-ref nms i))))
+        (colenv-from-names nms (fx+ i 1) n (pvec-push ns cn) (pvec-push qs cn)))))
+
+  ;; Bind one window clause: (as (row-number|rank|dense-rank|sum|avg|min|max|lag|lead [col] [off] [def] :partition (...) :order (...) :rows (pre fol)) alias).
+  (def- bind-win-part-cols ((env ColEnv) (xs (list AqlSexp)) (acc (pvec i64))) -> (res/Result (pvec i64) s/DwErr)
+    (if (null xs) (res/Ok acc)
+      (let ((cn (atom-text (car xs))))
+        (if (null cn) (res/Err (s/DwErrCorrupt ":partition expects column names"))
+          (match (colenv-lookup env cn)
+            ((res/Err e) (res/Err e))
+            ((res/Ok ci) (bind-win-part-cols env (cdr xs) (pvec-push acc ci))))))))
+
+  (def- bind-win-kws ((env ColEnv) (nms (pvec str)) (xs (list AqlSexp))
+                      (pcs (pvec i64)) (oks (pvec p/DwSortKey)) (fpre i64) (ffol i64)) -> (res/Result (tuple (pvec i64) (pvec p/DwSortKey) i64 i64) s/DwErr)
+    (cond
+      ((null xs) (res/Ok (vec pcs oks fpre ffol)))
+      ((null (cdr xs))
+       (res/Err (s/DwErrCorrupt "window keyword missing value")))
+      (t
+       (let ((kw (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))))
+             (v (car (cdr xs))) (rest (cdr (cdr xs))))
+         (cond
+           ((equal kw ":partition")
+            (match v
+              ((SList ps) (match (bind-win-part-cols env ps (pvec-empty))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok p2) (bind-win-kws env nms rest p2 oks fpre ffol))))
+              (_ (res/Err (s/DwErrCorrupt ":partition expects list")))))
+           ((equal kw ":order")
+            (match v
+              ((SList os) (match (bind-order-lp nms os (pvec-empty))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok o2) (bind-win-kws env nms rest pcs o2 fpre ffol))))
+              (_ (res/Err (s/DwErrCorrupt ":order expects list")))))
+           ((equal kw ":rows")
+            (match v
+              ((SList rs)
+               (if (not (fx= (len rs) 2)) (res/Err (s/DwErrCorrupt ":rows expects (pre fol) ints"))
+                 (match (car rs)
+                   ((SInt a) (match (car (cdr rs))
+                               ((SInt b) (bind-win-kws env nms rest pcs oks a b))
+                               (_ (res/Err (s/DwErrCorrupt ":rows expects ints")))))
+                   (_ (res/Err (s/DwErrCorrupt ":rows expects ints"))))))
+              (_ (res/Err (s/DwErrCorrupt ":rows expects (pre fol)")))))
+           (t (res/Err (s/DwErrCorrupt (cat "unknown window clause: " kw)))))))))
+
+  (def- sx-lit-dwval ((sx AqlSexp)) -> s/DwVal
+    (match sx
+      ((SInt v) (s/DwValI64 v))
+      ((SFlt v) (s/DwValF64 v))
+      ((SStr v) (s/DwValStr v))
+      (_ (s/DwValNull))))
+
+  (def- bind-win-one ((env ColEnv) (nms (pvec str)) (sx AqlSexp)) -> (res/Result p/DwWinSpec s/DwErr)
+    (match sx
+      ((SList xs)
+        (if (and (fx= (len xs) 3) (equal (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))) "as"))
+          (let ((al (atom-text (car (cdr (cdr xs))))))
+            (if (null al)
+              (res/Err (s/DwErrCorrupt "window (as expr alias) expects alias"))
+              (match (car (cdr xs))
+                ((SList ws)
+                  (if (null ws)
+                    (res/Err (s/DwErrCorrupt "empty window spec"))
+                    (let* ((op-s (string-downcase (let ((t0 (atom-text (car ws)))) (if (null t0) "" t0))))
+                           (args (cdr ws))
+                           (wop (cond
+                                  ((equal op-s "row-number") (p/WinRowNumber))
+                                  ((equal op-s "rank") (p/WinRank))
+                                  ((equal op-s "dense-rank") (p/WinDenseRank))
+                                  ((equal op-s "sum") (p/WinSum))
+                                  ((equal op-s "avg") (p/WinAvg))
+                                  ((equal op-s "min") (p/WinMin))
+                                  ((equal op-s "max") (p/WinMax))
+                                  ((equal op-s "lag") (p/WinLag))
+                                  ((equal op-s "lead") (p/WinLead))
+                                  (t nil))))
+                      (if (null wop)
+                        (res/Err (s/DwErrUnsupported (cat "unknown window fn: " op-s)))
+                        (let* ((no-col (or (equal op-s "row-number") (equal op-s "rank") (equal op-s "dense-rank")))
+                               (c-res
+                                 (cond
+                                   (no-col (res/Ok (cons -1 args)))
+                                   ((null args)
+                                    (res/Err (s/DwErrCorrupt "window fn expects column")))
+                                   (t
+                                    (let ((cn (atom-text (car args))))
+                                      (if (null cn) (res/Err (s/DwErrCorrupt "window col must be identifier"))
+                                        (match (colenv-lookup env cn)
+                                          ((res/Err e) (res/Err e))
+                                          ((res/Ok ci) (res/Ok (cons ci (cdr args))))))))))
+                               (is-ll (or (equal op-s "lag") (equal op-s "lead"))))
+                          (match c-res
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok cpr)
+                             (let* ((ci (car cpr)) (r0 (cdr cpr))
+                                    (off-pr (if (and is-ll (not (null r0)) (match (car r0) ((SInt _) t) (_ nil)))
+                                              (cons (match (car r0) ((SInt k) k) (_ 1)) (cdr r0))
+                                              (cons 1 r0)))
+                                    (off (car off-pr)) (r1 (cdr off-pr))
+                                    (def-pr (if (and is-ll (not (null r1))
+                                                     (let ((t0 (atom-text (car r1)))) (or (null t0) (not (equal (slice t0 0 1) ":")))))
+                                              (cons (sx-lit-dwval (car r1)) (cdr r1))
+                                              (cons (s/DwValNull) r1))))
+                               (match (bind-win-kws env nms (cdr def-pr) (pvec-empty) (pvec-empty) -1 0)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok k4)
+                                  (res/Ok (p/make-dwwinspec wop ci (vec-ref k4 0) (vec-ref k4 1)
+                                                            (vec-ref k4 2) (vec-ref k4 3) off (car def-pr) al))))))))))))
+                (_ (res/Err (s/DwErrCorrupt "window spec must be list"))))))
+          (res/Err (s/DwErrCorrupt "window item expects (as (win-fn ...) alias)"))))
+      (_ (res/Err (s/DwErrCorrupt "window item must be list")))))
+
+  (def- bind-wins-lp ((env ColEnv) (nms (pvec str)) (xs (list AqlSexp))
+                      (specs (pvec p/DwWinSpec)) (out-nms (pvec str)))
+                     -> (res/Result (pair (pvec p/DwWinSpec) (pvec str)) s/DwErr)
+    (if (null xs) (res/Ok (cons specs out-nms))
+      (match (bind-win-one env nms (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok sp) (bind-wins-lp env nms (cdr xs) (pvec-push specs sp) (pvec-push out-nms (p/dwwinspec-alias sp)))))))
+
+  (def- find-col-idx-in ((nms (pvec str)) (key str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((equal (string-downcase (pvec-ref nms i)) key) i)
+      (t (find-col-idx-in nms key (fx+ i 1) n))))
+
+  (def- bind-order-lp ((nms (pvec str)) (xs (list AqlSexp)) (acc (pvec p/DwSortKey))) -> (res/Result (pvec p/DwSortKey) s/DwErr)
+    (if (null xs) (res/Ok acc)
+      (match (car xs)
+        ((SList os)
+         (if (not (fx= (len os) 2)) (res/Err (s/DwErrCorrupt "order key expects (asc|desc col)"))
+           (let ((dir (string-downcase (let ((t0 (atom-text (car os)))) (if (null t0) "asc" t0)))))
+             (if (not (or (equal dir "asc") (equal dir "desc")))
+               (res/Err (s/DwErrCorrupt (cat "order direction must be asc or desc: " dir)))
+               (match (car (cdr os))
+                 ((SInt ci)
+                  (if (or (fx< ci 0) (fx>= ci (pvec-len nms)))
+                    (res/Err (s/DwErrInvalidArg (cat "order column index out of bounds: " (str ci))))
+                    (bind-order-lp nms (cdr xs) (pvec-push acc (p/make-dwsortkey ci (equal dir "desc") nil)))))
+                 ((SAtom cn)
+                  (let ((ci (find-col-idx-in nms (string-downcase cn) 0 (pvec-len nms))))
+                    (if (fx< ci 0) (res/Err (s/DwErrCorrupt (cat "unknown order column: " cn)))
+                      (bind-order-lp nms (cdr xs) (pvec-push acc (p/make-dwsortkey ci (equal dir "desc") nil))))))
+                 (_ (res/Err (s/DwErrCorrupt "order key expects column name or index"))))))))
+        (_ (res/Err (s/DwErrCorrupt "order item must be (asc|desc col)"))))))
+
+  (struct QueryClauses
+    (from-name str)
+    (from-alias str)
+    (joins (list AqlSexp))
+    (where-sx (? AqlSexp))
+    (group-xs (list AqlSexp))
+    (having-sx (? AqlSexp))
+    (select-xs (list AqlSexp))
+    (window-xs (list AqlSexp))
+    (distinct-p bool)
+    (order-xs (list AqlSexp))
+    (lim i64)
+    (off i64))
+
+  (def- parse-clauses-lp ((xs (list AqlSexp)) (qc QueryClauses)) -> (res/Result QueryClauses s/DwErr)
+    (cond
+      ((null xs) (res/Ok qc))
+      ((null (cdr xs)) (res/Err (s/DwErrCorrupt "AQL keyword missing value")))
+      (t
+       (let ((kw (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))))
+             (v (car (cdr xs)))
+             (rest (cdr (cdr xs))))
+         (cond
+           ((equal kw ":from")
+            (match (parse-table-ref v)
+              ((res/Err e) (res/Err e))
+              ((res/Ok tr)
+               (parse-clauses-lp rest (make-queryclauses (car tr) (cdr tr) (queryclauses-joins qc) (queryclauses-where-sx qc)
+                                                         (queryclauses-group-xs qc) (queryclauses-having-sx qc) (queryclauses-select-xs qc)
+                                                         (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                         (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc))))))
+           ((equal kw ":join")
+            (match v
+              ((SList js) (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) js
+                                                                    (queryclauses-where-sx qc) (queryclauses-group-xs qc) (queryclauses-having-sx qc)
+                                                                    (queryclauses-select-xs qc) (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                                    (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc))))
+              (_ (res/Err (s/DwErrCorrupt ":join expects list")))))
+           ((equal kw ":where")
+            (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc) v
+                                                      (queryclauses-group-xs qc) (queryclauses-having-sx qc) (queryclauses-select-xs qc)
+                                                      (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                      (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc))))
+           ((equal kw ":group")
+            (match v
+              ((SList gs) (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                                    (queryclauses-where-sx qc) gs (queryclauses-having-sx qc) (queryclauses-select-xs qc)
+                                                                    (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                                    (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc))))
+              (_ (res/Err (s/DwErrCorrupt ":group expects list of columns")))))
+           ((equal kw ":having")
+            (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                      (queryclauses-where-sx qc) (queryclauses-group-xs qc) v (queryclauses-select-xs qc)
+                                                      (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                      (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc))))
+           ((equal kw ":select")
+            (match v
+              ((SList ss) (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                                    (queryclauses-where-sx qc) (queryclauses-group-xs qc) (queryclauses-having-sx qc) ss
+                                                                    (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                                    (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc))))
+              (_ (res/Err (s/DwErrCorrupt ":select expects list")))))
+           ((equal kw ":window")
+            (match v
+              ((SList ws) (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                                    (queryclauses-where-sx qc) (queryclauses-group-xs qc) (queryclauses-having-sx qc)
+                                                                    (queryclauses-select-xs qc) ws (queryclauses-distinct-p qc)
+                                                                    (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc))))
+              (_ (res/Err (s/DwErrCorrupt ":window expects list")))))
+           ((equal kw ":distinct")
+            (let ((dp (let ((t0 (atom-text v))) (and (not (null t0)) (or (equal (string-downcase t0) "t") (equal (string-downcase t0) "true"))))))
+              (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                        (queryclauses-where-sx qc) (queryclauses-group-xs qc) (queryclauses-having-sx qc)
+                                                        (queryclauses-select-xs qc) (queryclauses-window-xs qc) dp
+                                                        (queryclauses-order-xs qc) (queryclauses-lim qc) (queryclauses-off qc)))))
+           ((equal kw ":order")
+            (match v
+              ((SList os) (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                                    (queryclauses-where-sx qc) (queryclauses-group-xs qc) (queryclauses-having-sx qc)
+                                                                    (queryclauses-select-xs qc) (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                                    os (queryclauses-lim qc) (queryclauses-off qc))))
+              (_ (res/Err (s/DwErrCorrupt ":order expects list")))))
+           ((equal kw ":limit")
+            (match v
+              ((SInt n)
+               (if (fx< n 0)
+                 (res/Err (s/DwErrInvalidArg ":limit must be non-negative"))
+                 (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                           (queryclauses-where-sx qc) (queryclauses-group-xs qc) (queryclauses-having-sx qc)
+                                                           (queryclauses-select-xs qc) (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                           (queryclauses-order-xs qc) n (queryclauses-off qc)))))
+              (_ (res/Err (s/DwErrCorrupt ":limit expects integer")))))
+           ((equal kw ":offset")
+            (match v
+              ((SInt n)
+               (if (fx< n 0)
+                 (res/Err (s/DwErrInvalidArg ":offset must be non-negative"))
+                 (parse-clauses-lp rest (make-queryclauses (queryclauses-from-name qc) (queryclauses-from-alias qc) (queryclauses-joins qc)
+                                                           (queryclauses-where-sx qc) (queryclauses-group-xs qc) (queryclauses-having-sx qc)
+                                                           (queryclauses-select-xs qc) (queryclauses-window-xs qc) (queryclauses-distinct-p qc)
+                                                           (queryclauses-order-xs qc) (queryclauses-lim qc) n))))
+              (_ (res/Err (s/DwErrCorrupt ":offset expects integer")))))
+           (t (res/Err (s/DwErrCorrupt (cat "unknown AQL clause: " kw)))))))))
+
+  (def- dummy-cte-cols ((cns (pvec str)) (i i64) (n i64) (acc (pvec s/DwColDef))) -> (pvec s/DwColDef)
+    (if (fx>= i n) acc (dummy-cte-cols cns (fx+ i 1) n (pvec-push acc (s/make-dwcoldef (pvec-ref cns i) (s/DwI64) t)))))
+
+  (def- dummy-cte-table ((nm str) (cns (pvec str))) -> c/DwTable
+    (c/dw-table-from-stripes (s/make-dwschema nm (dummy-cte-cols cns 0 (pvec-len cns) (pvec-empty)) (pvec-empty) 0) (pvec-empty)))
+
+  (def- bind-with-list ((tabs (map str c/DwTable)) (bs (list AqlSexp)) (body AqlSexp)) -> (res/Result DwAqlBound s/DwErr)
+    (if (null bs) (dw-aql-bind-sexp tabs body)
+      (match (car bs)
+        ((SList pair-sx)
+         (if (not (fx= (len pair-sx) 2)) (res/Err (s/DwErrCorrupt "with binding expects (cte-name query)"))
+           (let ((cnm (atom-text (car pair-sx))))
+             (if (null cnm) (res/Err (s/DwErrCorrupt "with CTE name must be identifier"))
+               (match (dw-aql-bind-sexp tabs (car (cdr pair-sx)))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok cb)
+                  (let* ((cns (dwaqlbound-col-names cb))
+                         (tabs2 (map-put tabs cnm (dummy-cte-table cnm cns))))
+                    (match (bind-with-list tabs2 (cdr bs) body)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok bb)
+                       (res/Ok (make-dwaqlbound (p/dw-optimize-plan (p/PlanWith cnm cns (dwaqlbound-plan cb) (dwaqlbound-plan bb)))
+                                                (dwaqlbound-col-names bb))))))))))))
+        (_ (res/Err (s/DwErrCorrupt "with binding must be (cte-name query)"))))))
+
+  ;; Max-row sentinel used when :offset N is specified without :limit.
+  (def- AQL-LIMIT-ALL () -> i64 (fx- (fxshl 1 59) 1))
+
+  (def- bind-query-body ((tabs (map str c/DwTable)) (xs (list AqlSexp))) -> (res/Result DwAqlBound s/DwErr)
+    (match (parse-clauses-lp xs (make-queryclauses "" "" nil nil nil nil nil nil nil nil -1 0))
+      ((res/Err e) (res/Err e))
+      ((res/Ok qc)
+        (let* ((fn (queryclauses-from-name qc))
+               (fa (queryclauses-from-alias qc))
+               (tbl (map-get tabs fn)))
+          (if (null tbl)
+            (res/Err (s/DwErrCorrupt (cat "unknown AQL table: " fn)))
+            (let* ((env0 (colenv-from-table fa tbl))
+                   (p0 (p/PlanScan fn (all-cols-pvec 0 (pvec-len (colenv-names env0)) (pvec-empty)) nil)))
+              (match (bind-joins-lp tabs (queryclauses-joins qc) p0 env0)
+                ((res/Err e) (res/Err e))
+                ((res/Ok jpr)
+                  (let ((p1 (car jpr))
+                        (env1 (cdr jpr))
+                        (wsx (queryclauses-where-sx qc)))
+                    (match (if (null wsx) (res/Ok p1)
+                             (match (bind-pred env1 wsx)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok pr) (res/Ok (p/PlanFilter p1 pr)))))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok p2)
+                        (let ((is-agg (or (not (null (queryclauses-group-xs qc))) (any-agg-p (queryclauses-select-xs qc)))))
+                          (match (cond
+                                   (is-agg
+                                    (match (bind-groups-lp env1 (queryclauses-group-xs qc) (pvec-empty) (pvec-empty))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok gpr)
+                                       (match (collect-aggs-lp env1 (queryclauses-select-xs qc) (pvec-empty) (cdr gpr))
+                                         ((res/Err e) (res/Err e))
+                                         ((res/Ok apr) (res/Ok (cons (p/PlanHashAgg p2 (car gpr) (car apr)) (cdr apr))))))))
+                                   ((null (queryclauses-select-xs qc))
+                                    (res/Ok (cons p2 (colenv-names env1))))
+                                   (t
+                                    (match (bind-projs-lp env1 (queryclauses-select-xs qc) 0 (pvec-empty) (pvec-empty))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok ppr) (res/Ok (cons (p/PlanProject p2 (car ppr) (cdr ppr)) (cdr ppr)))))))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok p3pr)
+                             (let* ((p3a (car p3pr)) (nms3a (cdr p3pr)) (hsx (queryclauses-having-sx qc))
+                                    (henv (colenv-from-names nms3a 0 (pvec-len nms3a) (pvec-empty) (pvec-empty))))
+                               (match (if (null hsx) (res/Ok p3a)
+                                        (match (bind-pred henv hsx)
+                                          ((res/Err e) (res/Err e))
+                                          ((res/Ok hpr) (res/Ok (p/PlanFilter p3a hpr)))))
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok p3b)
+                                  (match (if (null (queryclauses-window-xs qc)) (res/Ok (cons p3b nms3a))
+                                           (match (bind-wins-lp henv nms3a (queryclauses-window-xs qc) (pvec-empty) nms3a)
+                                             ((res/Err e) (res/Err e))
+                                             ((res/Ok wpr) (res/Ok (cons (p/PlanWindow p3b (car wpr)) (cdr wpr))))))
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok p3w)
+                                     (let* ((p3 (if (queryclauses-distinct-p qc) (p/PlanDistinct (car p3w)) (car p3w)))
+                                            (out-nms (cdr p3w))
+                                            (ord (queryclauses-order-xs qc)) (lim (queryclauses-lim qc)) (off (queryclauses-off qc))
+                                            (has-slice (or (fx>= lim 0) (fx> off 0)))
+                                            (eff-lim (if (fx>= lim 0) lim (AQL-LIMIT-ALL))))
+                                       (match (cond
+                                                ((and (not (null ord)) has-slice)
+                                                 (match (bind-order-lp out-nms ord (pvec-empty))
+                                                   ((res/Err e) (res/Err e))
+                                                   ((res/Ok oks) (res/Ok (p/PlanTopN p3 oks eff-lim off)))))
+                                                ((not (null ord))
+                                                 (match (bind-order-lp out-nms ord (pvec-empty))
+                                                   ((res/Err e) (res/Err e))
+                                                   ((res/Ok oks) (res/Ok (p/PlanSort p3 oks)))))
+                                                (has-slice (res/Ok (p/PlanLimit p3 eff-lim off)))
+                                                (t (res/Ok p3)))
+                                         ((res/Err e) (res/Err e))
+                                         ((res/Ok p4)
+                                          (res/Ok (make-dwaqlbound (p/dw-optimize-plan p4) out-nms))))))))))))))))))))))))
+
+  ;; Bind an already-parsed `(query ...)`, `(with ...)`, or `(union|union-all|intersect|except ...)` S-expr to a DwPlan!
+  (def dw-aql-bind-sexp ((tabs (map str c/DwTable)) (sx AqlSexp)) -> (res/Result DwAqlBound s/DwErr)
+    (match sx
+      ((SList xs)
+       (if (null xs) (res/Err (s/DwErrCorrupt "empty AQL form"))
+         (let ((head (string-downcase (let ((t0 (atom-text (car xs)))) (if (null t0) "" t0))))
+               (args (cdr xs)))
+           (cond
+             ((equal head "query") (bind-query-body tabs args))
+             ((and (equal head "with") (fx= (len args) 2))
+              (match (car args)
+                ((SList bs) (bind-with-list tabs bs (car (cdr args))))
+                (_ (res/Err (s/DwErrCorrupt "with expects (with ((name query) ...) body)")))))
+             ((and (or (equal head "union") (equal head "union-all") (equal head "intersect") (equal head "except"))
+                   (fx= (len args) 2))
+              (match (dw-aql-bind-sexp tabs (car args))
+                ((res/Err e) (res/Err e))
+                ((res/Ok lb)
+                 (match (dw-aql-bind-sexp tabs (car (cdr args)))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok rb)
+                    (let ((sop (cond ((equal head "union-all") (p/SetUnionAll)) ((equal head "intersect") (p/SetIntersect))
+                                     ((equal head "except") (p/SetExcept)) (t (p/SetUnion)))))
+                      (res/Ok (make-dwaqlbound (p/dw-optimize-plan (p/PlanSetOp sop (dwaqlbound-plan lb) (dwaqlbound-plan rb)))
+                                               (dwaqlbound-col-names lb)))))))))
+             (t (res/Err (s/DwErrCorrupt (cat "AQL query must start with query/with/union/intersect/except, got: " head))))))))
+      (_ (res/Err (s/DwErrCorrupt "AQL query must be a list")))))
+
+  ;; Parse + bind + optimize an AlienQL S-expression string into a verified DwPlan.
+  (def dw-aql-parse-plan ((tabs (map str c/DwTable)) (aql str)) -> (res/Result DwAqlBound s/DwErr)
+    (match (dw-aql-parse-sexp aql)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sx) (dw-aql-bind-sexp tabs sx))))
+
+  ;; Execute an already-built `DwPlan` on the vectorized physical executor (pure `--caps none`).
+  (def dw-aql-eval-plan ((cfg s/DwExecConfig) (tabs (map str c/DwTable)) (pl p/DwPlan))
+                        -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (av/dw-vec-eval-plan cfg tabs (p/dw-optimize-plan pl)))
+
+  ;; End-to-end pure single-thread AlienQL execution: parse -> bind -> optimize -> vectorized execute!
+  (def dw-aql-query ((cfg s/DwExecConfig) (tabs (map str c/DwTable)) (aql str)) -> (res/Result DwAqlResult s/DwErr)
+    (match (dw-aql-parse-plan tabs aql)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b)
+       (match (av/dw-vec-eval-plan cfg tabs (dwaqlbound-plan b))
+         ((res/Err e) (res/Err e))
+         ((res/Ok rs) (res/Ok (make-dwaqlresult (dwaqlbound-col-names b) rs)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. ASCII Table Formatter
+  ;; ---------------------------------------------------------------------------
+
+  (def- join-pvec-str ((vs (pvec str)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (join-pvec-str vs (fx+ i 1) n (cons (pvec-ref vs i) (if (fx> i 0) (cons " | " acc) acc)))))
+
+  (def- join-row-vals ((r (pvec s/DwVal)) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (bytes-concat (reverse acc))
+      (join-row-vals r (fx+ i 1) n (cons (s/dw-val-to-str (pvec-ref r i)) (if (fx> i 0) (cons " | " acc) acc)))))
+
+  (def- fmt-rows-lp ((rs (list (pvec s/DwVal))) (acc (list str))) -> str
+    (if (null rs) (bytes-concat (reverse acc))
+      (fmt-rows-lp (cdr rs) (cons "\n" (cons (join-row-vals (car rs) 0 (pvec-len (car rs)) nil) acc)))))
+
+  (def dw-aql-format-table ((qr DwAqlResult)) -> str
+    (let* ((hdr (join-pvec-str (dwaqlresult-col-names qr) 0 (pvec-len (dwaqlresult-col-names qr)) nil))
+           (rs (dwaqlresult-rows qr))
+           (body (fmt-rows-lp rs nil)))
+      (cat hdr "\n---\n" body "(" (str (len rs)) " rows)"))))

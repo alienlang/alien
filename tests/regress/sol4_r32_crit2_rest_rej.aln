@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-4 R32 CRIT-2: an unannotated-return generic with a `&rest` parameter is re-checked too.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def inc ((x i64)) -> i64 (+ x 1))
+
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+(def (sneak-rest A) ((x A) &rest ys) (mv-let ((r A)) (car ys) r))
+
+(def launder ((r (Router !pure)) (y any)) -> i64 (pure-call (sneak-rest r y) 1))
+
+(def main () -> i64 !io (launder (make-Router inc) (make-Router io-fn)))

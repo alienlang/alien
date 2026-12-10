@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: a symbolic length composes with the affine unique annotation `(!f64-vec N)`.
+(def (poke N) ((v (!f64-vec N)) (k f64)) -> (!f64-vec N) (f64-vec-set v 0 k))
+(def main () -> f64 (f64-vec-ref (poke (f64-vec-from-list (list 1.0 2.0)) 9.0) 0))

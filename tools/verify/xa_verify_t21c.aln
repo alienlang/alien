@@ -1,0 +1,699 @@
+;;; xa_verify_t21c.aln -- Wave-T21 Pillar C linear length arithmetic and vector builtins for alien-verify.
+;;; Parses and normalizes linear length expressions in vector types, emits anchored linear preconditions
+;;; and return obligations (failing closed with C10 on unmodelled float-lane anchors or self-anchor
+;;; divisibility), and evaluates vec-append, vec-push, vec-sub, vec-take, vec-drop and vec-tail with
+;;; definedness obligations discharged before any length law is applied.
+
+;;; ============================================================================
+;;; Section 1: Linear length grammar, canonical form, budgets and diagnostics
+;;; ============================================================================
+
+;; Surface parse node cap per linear length expression (Wave-T21 Section 4.2).
+(def xan-t21c-max-nodes () 32)
+
+;; Surface parse nesting depth cap per linear length expression.
+(def xan-t21c-max-depth () 8)
+
+;; Distinct length variable cap per linear length expression.
+(def xan-t21c-max-vars () 8)
+
+;; Surface literal and final canonical coefficient bound ([-1048576, 1048576]).
+(def xan-t21c-max-lit () 1048576)
+
+;; Intermediate exact arithmetic work bound ([-2^30, 2^30]).
+(def xan-t21c-max-work () 1073741824)
+
+;; True when a type-position length expression is a compound list rather than an atom.
+(def xan-t21c-lin-shape-p (x)
+  (and (pairp x) (xan-proper-list-p x) (symbolp (car x)) (not (null (car x))) (not (eq (car x) t))))
+
+;; Build a C10 fail-closed diagnostic for an unmodelled linear-length obligation.
+(def xan-t21c-c10 (ctx reason)
+  (cons nil (cat "Unmodelled length obligation in " ctx ": " reason)))
+
+;; Test whether an exact integer lies within the symmetric bound [-lim, lim].
+(def- xan-t21c-in-bound-p (v lim)
+  (and (>= v (- 0 lim)) (<= v lim)))
+
+;; Compare two symbols by their lowercased string names for canonical term ordering.
+(def- xan-t21c-sym-lt-p (a b)
+  (let ((sa (string-downcase (str a)))
+        (sb (string-downcase (str b))))
+    (xan-str-lt-loop sa sb 0 (len sa) (len sb))))
+
+;; Merge two sorted (sym . coeff) term lists with exact addition, checking intermediate bounds.
+(def- xan-t21c-merge-terms (as bs acc)
+  (cond
+    ((and (null as) (null bs)) (cons t (reverse acc)))
+    ((null as) (cons t (xan-rev-append acc bs)))
+    ((null bs) (cons t (xan-rev-append acc as)))
+    (t
+     (let* ((a (car as)) (b (car bs)) (va (car a)) (vb (car b)))
+       (cond
+         ((eq va vb)
+          (let ((c (+ (cdr a) (cdr b))))
+            (if (not (xan-t21c-in-bound-p c (xan-t21c-max-work)))
+              (cons nil "budget")
+              (xan-t21c-merge-terms (cdr as) (cdr bs) (if (= c 0) acc (cons (cons va c) acc))))))
+         ((xan-t21c-sym-lt-p va vb)
+          (xan-t21c-merge-terms (cdr as) bs (cons a acc)))
+         (t (xan-t21c-merge-terms as (cdr bs) (cons b acc))))))))
+
+;; Scale every coefficient in a term list by a non-negative integer k, checking intermediate bounds.
+(def- xan-t21c-scale-terms (ts k acc)
+  (cond
+    ((null ts) (cons t (reverse acc)))
+    ((= k 0) (cons t nil))
+    (t
+     (let ((c (* (cdr (car ts)) k)))
+       (if (not (xan-t21c-in-bound-p c (xan-t21c-max-work)))
+         (cons nil "budget")
+         (xan-t21c-scale-terms (cdr ts) k (cons (cons (car (car ts)) c) acc)))))))
+
+;; Negate every coefficient in a term list, checking intermediate bounds.
+(def- xan-t21c-neg-terms (ts acc)
+  (if (null ts)
+    (cons t (reverse acc))
+    (let ((c (- 0 (cdr (car ts)))))
+      (if (not (xan-t21c-in-bound-p c (xan-t21c-max-work)))
+        (cons nil "budget")
+        (xan-t21c-neg-terms (cdr ts) (cons (cons (car (car ts)) c) acc))))))
+
+;; Add two canonical linear forms (c0 . terms), enforcing the intermediate work and variable caps.
+(def- xan-t21c-lin-add (l1 l2)
+  (let ((c0 (+ (car l1) (car l2))))
+    (if (not (xan-t21c-in-bound-p c0 (xan-t21c-max-work)))
+      (cons nil "budget")
+      (xan-let-ok ((ts (xan-t21c-merge-terms (cdr l1) (cdr l2) nil)))
+        (if (fx> (xan-proper-list-len ts) (xan-t21c-max-vars))
+          (cons nil "budget")
+          (cons t (cons c0 ts)))))))
+
+;; Subtract canonical linear form l2 from l1 within intermediate work and variable caps.
+(def- xan-t21c-lin-sub (l1 l2)
+  (let ((c0 (- 0 (car l2))))
+    (if (not (xan-t21c-in-bound-p c0 (xan-t21c-max-work)))
+      (cons nil "budget")
+      (xan-let-ok ((nts (xan-t21c-neg-terms (cdr l2) nil)))
+        (xan-t21c-lin-add l1 (cons c0 nts))))))
+
+;; Scale a canonical linear form by non-negative integer k within intermediate work bounds.
+(def- xan-t21c-lin-scale (l k)
+  (let ((c0 (* (car l) k)))
+    (if (not (xan-t21c-in-bound-p c0 (xan-t21c-max-work)))
+      (cons nil "budget")
+      (xan-let-ok ((ts (xan-t21c-scale-terms (cdr l) k nil)))
+        (cons t (cons c0 ts))))))
+
+;; Verify final canonical constant and every coefficient lie in [-1048576, 1048576].
+(def- xan-t21c-canon-bounds-ok-p (ts)
+  (cond
+    ((null ts) t)
+    ((not (xan-t21c-in-bound-p (cdr (car ts)) (xan-t21c-max-lit))) nil)
+    (t (xan-t21c-canon-bounds-ok-p (cdr ts)))))
+
+;; Parse a list of + operands and accumulate their canonical sum and AST node count.
+(def- xan-t21c-parse-sum (args tp-set depth nodes acc root)
+  (if (null args)
+    (cons t (cons acc nodes))
+    (xan-let-ok ((r (xan-t21c-parse-rec (car args) tp-set depth nodes root)))
+      (let ((sr (xan-t21c-lin-add acc (car r))))
+        (if (null (car sr))
+          (cons nil (cat "Type error: length " (str root) " exceeds the length budget"))
+          (xan-t21c-parse-sum (cdr args) tp-set depth (cdr r) (cdr sr) root))))))
+
+;; Parse a (* a b) length expression: one operand must be a non-negative literal in budget.
+(def- xan-t21c-parse-mul (a b tp-set depth nodes root)
+  (let ((a-lit (and (numberp a) (not (f64p a))))
+        (b-lit (and (numberp b) (not (f64p b)))))
+    (cond
+      ((and (not a-lit) (not b-lit))
+       (cons nil (cat "Type error: nonlinear length " (str root)
+                      ": a length may multiply a variable only by a non-negative integer literal")))
+      ((and a-lit (< a 0))
+       (cons nil (cat "Type error: nonlinear length " (str root)
+                      ": a length may multiply a variable only by a non-negative integer literal")))
+      ((and b-lit (< b 0))
+       (cons nil (cat "Type error: nonlinear length " (str root)
+                      ": a length may multiply a variable only by a non-negative integer literal")))
+      ((or (and a-lit (> a (xan-t21c-max-lit))) (and b-lit (> b (xan-t21c-max-lit))))
+       (cons nil (cat "Type error: length " (str root) " exceeds the length budget")))
+      (a-lit
+       (xan-let-ok ((r (xan-t21c-parse-rec b tp-set depth (fx+ nodes 1) root)))
+         (let ((sr (xan-t21c-lin-scale (car r) a)))
+           (if (null (car sr))
+             (cons nil (cat "Type error: length " (str root) " exceeds the length budget"))
+             (cons t (cons (cdr sr) (cdr r)))))))
+      (t
+       (xan-let-ok ((r (xan-t21c-parse-rec a tp-set depth (fx+ nodes 1) root)))
+         (let ((sr (xan-t21c-lin-scale (car r) b)))
+           (if (null (car sr))
+             (cons nil (cat "Type error: length " (str root) " exceeds the length budget"))
+             (cons t (cons (cdr sr) (cdr r))))))))))
+
+;; Recursively parse and fold one length expression under node and depth budgets.
+(def- xan-t21c-parse-rec (e tp-set depth nodes root)
+  (let ((n1 (fx+ nodes 1)))
+    (cond
+      ((or (fx> depth (xan-t21c-max-depth)) (fx> n1 (xan-t21c-max-nodes)))
+       (cons nil (cat "Type error: length " (str root) " exceeds the length budget")))
+      ((f64p e)
+       (cons nil (cat "Type error: length " (str root) " exceeds the length budget")))
+      ((numberp e)
+       (cond
+         ((< e 0) (cons nil (cat "Type error: length " (str e) " is negative")))
+         ((> e (xan-t21c-max-lit)) (cons nil (cat "Type error: length " (str root) " exceeds the length budget")))
+         (t (cons t (cons (cons e nil) n1)))))
+      ((xan-name-sym-p e)
+       (if (and (not (null tp-set)) (has tp-set e))
+         (cons t (cons (cons 0 (list (cons e 1))) n1))
+         (cons nil (cat "Type error: undeclared length parameter " (str e)))))
+      ((not (and (pairp e) (xan-proper-list-p e) (symbolp (car e)) (not (null (car e))) (not (eq (car e) t))))
+       (cons nil (cat "Type error: invalid length expression " (str e))))
+      (t
+       (let* ((op (car e))
+              (args (cdr e))
+              (argc (xan-proper-list-len args))
+              (d1 (fx+ depth 1)))
+         (cond
+           ((eq op '+)
+            (if (or (fx< argc 2) (fx> argc 8))
+              (cons nil (cat "Type error: length " (str root) " exceeds the length budget"))
+              (xan-t21c-parse-sum args tp-set d1 n1 (cons 0 nil) root)))
+           ((eq op '-)
+            (if (not (fx= argc 2))
+              (cons nil (cat "Type error: length " (str root) " exceeds the length budget"))
+              (xan-let-ok ((r1 (xan-t21c-parse-rec (nth 0 args) tp-set d1 n1 root))
+                           (r2 (xan-t21c-parse-rec (nth 1 args) tp-set d1 (cdr r1) root)))
+                (let ((sr (xan-t21c-lin-sub (car r1) (car r2))))
+                  (if (null (car sr))
+                    (cons nil (cat "Type error: length " (str root) " exceeds the length budget"))
+                    (cons t (cons (cdr sr) (cdr r2))))))))
+           ((eq op '*)
+            (if (not (fx= argc 2))
+              (cons nil (cat "Type error: length " (str root) " exceeds the length budget"))
+              (xan-t21c-parse-mul (nth 0 args) (nth 1 args) tp-set d1 n1 root)))
+           (t
+            (cons nil (cat "Type error: " (str op)
+                           " is not a length operator; lengths use +, - and * by an integer literal")))))))))
+
+;; Parse and canonicalize a surface length expression, checking final bounds and negative constants.
+(def xan-t21c-parse-lin (expr tp-set)
+  (xan-let-ok ((r (xan-t21c-parse-rec expr tp-set 0 0 expr)))
+    (let* ((lin (car r))
+           (c0 (car lin))
+           (ts (cdr lin)))
+      (cond
+        ((or (not (xan-t21c-in-bound-p c0 (xan-t21c-max-lit)))
+             (not (xan-t21c-canon-bounds-ok-p ts))
+             (fx> (xan-proper-list-len ts) (xan-t21c-max-vars)))
+         (cons nil (cat "Type error: length " (str expr) " exceeds the length budget")))
+        ((and (null ts) (< c0 0))
+         (cons nil (cat "Type error: length " (str expr) " is negative")))
+        (t (cons t lin))))))
+
+;; True when x is a valid compound linear length slot under tp-set (admitted by xan-t12-tylen-slot-p).
+(def xan-t21c-lin-slot-p (x tp-set)
+  (and (xan-t21c-lin-shape-p x)
+       (not (null (car (xan-t21c-parse-lin x tp-set))))))
+
+;; Diagnose a malformed length slot inside a vector type expression, or nil when not a bad length.
+(def xan-t21c-diagnose-bad-vec-len (ty tp-set)
+  (let ((ix (xan-t12-tylen-index ty)))
+    (cond
+      ((null ix) nil)
+      ((or (xan-t21c-lin-shape-p ix) (and (numberp ix) (not (f64p ix)) (or (< ix 0) (> ix (xan-t21c-max-lit)))))
+       (let ((r (xan-t21c-parse-lin ix tp-set)))
+         (if (null (car r)) (cdr r) nil)))
+      (t nil))))
+
+;; Collect every bound variable symbol referenced by a vector type's length slot (atomic or compound).
+(def xan-t21c-type-len-vars (ty tp-set acc)
+  (let ((ix (xan-t12-tylen-index ty)))
+    (cond
+      ((null ix) acc)
+      ((and (xan-name-sym-p ix) (not (null tp-set)) (has tp-set ix))
+       (if (member ix acc) acc (cons ix acc)))
+      ((xan-t21c-lin-shape-p ix)
+       (let ((r (xan-t21c-parse-lin ix tp-set)))
+         (if (null (car r)) acc (xan-t21c-collect-term-vars (cdr (cdr r)) acc))))
+      (t acc))))
+
+;; Push variable names from a canonical linear term list onto acc without duplicates.
+(def- xan-t21c-collect-term-vars (ts acc)
+  (if (null ts)
+    acc
+    (let ((v (car (car ts))))
+      (xan-t21c-collect-term-vars (cdr ts) (if (member v acc) acc (cons v acc))))))
+
+;; True when any parameter or return type carries a compound length expression.
+(def xan-t21c-sig-has-compound-p (types ret-ty)
+  (cond
+    ((pairp types)
+     (if (xan-t21c-lin-shape-p (xan-t12-tylen-index (car types)))
+       t
+       (xan-t21c-sig-has-compound-p (cdr types) ret-ty)))
+    (t (xan-t21c-lin-shape-p (xan-t12-tylen-index ret-ty)))))
+
+;;; ============================================================================
+;;; Section 2: Anchoring and implicit linear facts for signatures
+;;; ============================================================================
+
+;; True when canonical form c0 + sum(ci * vi) is syntactically non-negative (c0 >= 0 and all ci >= 0).
+(def- xan-t21c-nonneg-syn-p (lin)
+  (and (>= (car lin) 0) (xan-t21c-coeffs-nonneg-p (cdr lin))))
+
+;; Check that every coefficient in a canonical term list is non-negative.
+(def- xan-t21c-coeffs-nonneg-p (ts)
+  (cond
+    ((null ts) t)
+    ((< (cdr (car ts)) 0) nil)
+    (t (xan-t21c-coeffs-nonneg-p (cdr ts)))))
+
+;; Build a positive Alien arithmetic term for (v . c) with c > 0 using anchor-expr.
+(def- xan-t21c-pos-term-expr (c aexpr)
+  (if (= c 1) aexpr (list '* c aexpr)))
+
+;; Partition canonical terms into positive and negated-negative Alien arithmetic operand lists.
+(def- xan-t21c-split-expr-terms (ts amap pos neg)
+  (if (null ts)
+    (cons (reverse pos) (reverse neg))
+    (let* ((v (car (car ts)))
+           (c (cdr (car ts)))
+           (ae (at (get amap v) 2)))
+      (if (> c 0)
+        (xan-t21c-split-expr-terms (cdr ts) amap (cons (xan-t21c-pos-term-expr c ae) pos) neg)
+        (xan-t21c-split-expr-terms (cdr ts) amap pos (cons (xan-t21c-pos-term-expr (- 0 c) ae) neg))))))
+
+;; Fold a non-empty list of Alien terms into binary + expressions.
+(def- xan-t21c-fold-plus (xs)
+  (cond
+    ((null xs) 0)
+    ((null (cdr xs)) (car xs))
+    (t (list '+ (car xs) (xan-t21c-fold-plus (cdr xs))))))
+
+;; Instantiate a canonical linear length expression over the parameter anchor map as an Alien term.
+(def- xan-t21c-subst-lin (lin amap)
+  (let* ((c0 (car lin))
+         (sp (xan-t21c-split-expr-terms (cdr lin) amap nil nil))
+         (pos0 (car sp))
+         (neg0 (cdr sp))
+         (pos (if (> c0 0) (cons c0 pos0) pos0))
+         (neg (if (< c0 0) (cons (- 0 c0) neg0) neg0)))
+    (cond
+      ((and (null pos) (null neg)) 0)
+      ((null neg) (xan-t21c-fold-plus pos))
+      ((null pos) (list '- 0 (xan-t21c-fold-plus neg)))
+      (t (list '- (xan-t21c-fold-plus pos) (xan-t21c-fold-plus neg))))))
+
+;; Parse every parameter's length slot into entries (vec pname fam op lin is-compound).
+(def- xan-t21c-collect-param-lens (names types tp-set acc)
+  (if (or (null names) (null types))
+    (cons t (reverse acc))
+    (let* ((ty (car types))
+           (ix (xan-t12-tylen-index ty)))
+      (if (null ix)
+        (xan-t21c-collect-param-lens (cdr names) (cdr types) tp-set acc)
+        (xan-let-ok ((lin (xan-t21c-parse-lin ix tp-set)))
+          (let ((fam (xan-unbang-type-str (car ty)))
+                (op (xan-t12-tylen-op ty)))
+            (xan-t21c-collect-param-lens (cdr names) (cdr types) tp-set
+              (cons (vec (car names) fam op lin (xan-t21c-lin-shape-p ix)) acc))))))))
+
+;; Count how many parameter length entries mention variable v.
+(def- xan-t21c-count-var-params (pents v n)
+  (if (null pents)
+    n
+    (let ((has-v (not (null (assoc v (cdr (at (car pents) 3)))))))
+      (xan-t21c-count-var-params (cdr pents) v (if has-v (fx+ n 1) n)))))
+
+;; Find leftmost atomic parameter (c0=0, terms=((v . 1))) for v, preferring modelled families.
+(def- xan-t21c-find-atomic-anchor (pents v want-modelled)
+  (if (null pents)
+    nil
+    (let* ((e (car pents))
+           (op (at e 2))
+           (lin (at e 3))
+           (ts (cdr lin))
+           (is-atom (and (= (car lin) 0) (pairp ts) (null (cdr ts))
+                         (eq (car (car ts)) v) (= (cdr (car ts)) 1))))
+      (if (and is-atom (or (not want-modelled) (not (null op))))
+        e
+        (xan-t21c-find-atomic-anchor (cdr pents) v want-modelled)))))
+
+;; Find a unique self-anchor parameter for v: terms=((v . k)) with k >= 1 and v in no other param.
+(def- xan-t21c-find-self-anchor (pents v)
+  (if (not (fx= (xan-t21c-count-var-params pents v 0) 1))
+    nil
+    (xan-t21c-find-self-anchor-loop pents v)))
+
+;; Scan parameter entries for the unique single-variable linear entry mentioning v.
+(def- xan-t21c-find-self-anchor-loop (pents v)
+  (if (null pents)
+    nil
+    (let* ((e (car pents))
+           (ts (cdr (at e 3))))
+      (if (and (pairp ts) (null (cdr ts)) (eq (car (car ts)) v) (> (cdr (car ts)) 0))
+        e
+        (xan-t21c-find-self-anchor-loop (cdr pents) v)))))
+
+;; Resolve the anchor for one length variable v, returning (cons t (cons anchor-entry extra-reqs)) or C10.
+(def- xan-t21c-resolve-one-anchor (v pents ctx)
+  (let ((mod-at (xan-t21c-find-atomic-anchor pents v t)))
+    (if (not (null mod-at))
+      (cons t (cons (vec 'atomic (at mod-at 0) (list (at mod-at 2) (at mod-at 0))) nil))
+      (let ((flt-at (xan-t21c-find-atomic-anchor pents v nil)))
+        (if (not (null flt-at))
+          (cons t (cons (vec 'float (at flt-at 0) nil) nil))
+          (let ((sa (xan-t21c-find-self-anchor pents v)))
+            (if (null sa)
+              (xan-t21c-c10 ctx (cat "length variable " (str v) " has no modelled anchor parameter"))
+              (let* ((pname (at sa 0))
+                     (op (at sa 2))
+                     (lin (at sa 3))
+                     (c0 (car lin))
+                     (k (cdr (car (cdr lin)))))
+                (cond
+                  ((> k 1)
+                   (xan-t21c-c10 ctx (cat "self-anchor for " (str v) " requires divisibility by " (str k))))
+                  ((null op)
+                   (xan-t21c-c10 ctx (cat "self-anchor for " (str v) " depends on an unmodelled float lane")))
+                  (t
+                   (let* ((lt (list op pname))
+                          (aexpr (cond ((= c0 0) lt)
+                                       ((> c0 0) (list '- lt c0))
+                                       (t (list '+ lt (- 0 c0)))))
+                          (req (if (> c0 0) (list (list '>= lt c0)) nil)))
+                     (cons t (cons (vec 'self pname aexpr) req)))))))))))))
+
+;; Resolve anchors for all length variables in a signature, accumulating self-anchor non-negativity reqs.
+(def- xan-t21c-build-anchors (lvs pents ctx amap reqs)
+  (if (null lvs)
+    (cons t (cons amap (reverse reqs)))
+    (xan-let-ok ((r (xan-t21c-resolve-one-anchor (car lvs) pents ctx)))
+      (xan-t21c-build-anchors (cdr lvs) pents ctx
+        (put amap (car lvs) (car r))
+        (xan-rev-append (cdr r) reqs)))))
+
+;; Verify no variable in a canonical term list relies on an unmodelled float-lane anchor.
+(def- xan-t21c-check-no-float-anchor (ts amap ctx)
+  (if (null ts)
+    (cons t nil)
+    (let* ((v (car (car ts)))
+           (a (get amap v)))
+      (if (or (null a) (eq (at a 0) 'float))
+        (xan-t21c-c10 ctx (cat "length variable " (str v) " depends on an unmodelled float-lane anchor"))
+        (xan-t21c-check-no-float-anchor (cdr ts) amap ctx)))))
+
+;; True when parameter entry e is already used as the atomic or self anchor for its sole variable.
+(def- xan-t21c-is-anchor-param-p (e amap)
+  (let* ((ts (cdr (at e 3)))
+         (v (if (and (pairp ts) (null (cdr ts))) (car (car ts)) nil))
+         (a (if (null v) nil (get amap v))))
+    (and (not (null a)) (eq (at a 1) (at e 0)))))
+
+;; Emit implicit linear entry preconditions for every parameter length entry, failing closed on float lanes.
+(def- xan-t21c-emit-param-facts (pents amap ctx acc)
+  (if (null pents)
+    (cons t (reverse acc))
+    (let* ((e (car pents))
+           (pname (at e 0))
+           (fam (at e 1))
+           (op (at e 2))
+           (lin (at e 3))
+           (is-cmp (at e 4)))
+      (cond
+        ((null op)
+         (if is-cmp
+           (xan-t21c-c10 ctx (cat "compound length on unmodelled float lane " fam))
+           (xan-t21c-emit-param-facts (cdr pents) amap ctx acc)))
+        ((and (null (cdr lin)) (not is-cmp))
+         ;; Plain literal lengths are already emitted by xan-tylen-param-facts.
+         (xan-t21c-emit-param-facts (cdr pents) amap ctx acc))
+        (t
+         (xan-let-ok ((_f (xan-t21c-check-no-float-anchor (cdr lin) amap ctx)))
+           (let* ((expr (xan-t21c-subst-lin lin amap))
+                  (acc1 (if (xan-t21c-is-anchor-param-p e amap)
+                          acc
+                          (cons (list '= (list op pname) expr) acc)))
+                  (acc2 (if (or (xan-t21c-nonneg-syn-p lin) (xan-t21c-is-anchor-param-p e amap))
+                          acc1
+                          (cons (list '>= expr 0) acc1))))
+             (xan-t21c-emit-param-facts (cdr pents) amap ctx acc2))))))))
+
+;; Emit implicit return length obligation and any return-only L >= 0 entry guard.
+(def- xan-t21c-emit-ret-facts (ret-ty tp-set amap ctx)
+  (let ((ix (xan-t12-tylen-index ret-ty)))
+    (if (null ix)
+      (cons t (cons nil nil))
+      (xan-let-ok ((lin (xan-t21c-parse-lin ix tp-set)))
+        (let ((fam (xan-unbang-type-str (car ret-ty)))
+              (op (xan-t12-tylen-op ret-ty))
+              (is-cmp (xan-t21c-lin-shape-p ix)))
+          (cond
+            ((null op)
+             (xan-t21c-c10 ctx (cat "return length on unmodelled float lane " fam)))
+            ((and (null (cdr lin)) (not is-cmp))
+             ;; Plain literal return length is already emitted by xan-tylen-ret-ens.
+             (cons t (cons nil nil)))
+            (t
+             (xan-let-ok ((_f (xan-t21c-check-no-float-anchor (cdr lin) amap ctx)))
+               (let* ((expr (xan-t21c-subst-lin lin amap))
+                      (req (if (xan-t21c-nonneg-syn-p lin) nil (list (list '>= expr 0))))
+                      (ens (list (list '= (list op 'result) expr))))
+                 (cons t (cons req ens)))))))))))
+
+;; Whole-signature Pillar C length-fact builder called when a signature has any compound length.
+(def xan-t21c-vlen-sig-facts (names types ret-ty tps tp-set ctx)
+  (let* ((all-tys (if (null ret-ty) types (append types (list ret-ty))))
+         (bad (if (null tps) nil (xan-t12-vlen-tvar-conflict all-tys tps tp-set))))
+    (if (not (null bad))
+      (cons nil (cat "Type parameter '" (str bad) "' of " ctx
+                     " is used as both a vector length index and an element type"))
+      (xan-let-ok ((pents (xan-t21c-collect-param-lens names types tp-set nil)))
+        (let ((lvs (xan-t12-len-tvars all-tys tp-set nil)))
+          (xan-let-ok ((ar (xan-t21c-build-anchors lvs pents ctx (map) nil))
+                       (preqs (xan-t21c-emit-param-facts pents (car ar) ctx nil))
+                       (rres (xan-t21c-emit-ret-facts ret-ty tp-set (car ar) ctx)))
+            (cons t (cons (xan-append-fast (cdr ar) (xan-append-fast preqs (car rres)))
+                          (cdr rres)))))))))
+
+;;; ============================================================================
+;;; Section 3: Six vector builtins with definedness obligations before length laws
+;;; ============================================================================
+
+;; True when op is one of the six Wave-T21 Pillar C vector builtins.
+(def xan-t21c-vecx-op-p (op)
+  (or (eq op 'vec-append) (eq op 'vec-push) (eq op 'vec-sub)
+      (eq op 'vec-take) (eq op 'vec-drop) (eq op 'vec-tail)))
+
+;; Classify a symbolic vector kind into (vec fam cap res-k elem-k ref-k) or an error/C10 pair.
+;; Unvalidated (utd . ...) kinds fail closed rather than stripping the unvalidated tag.
+(def- xan-t21c-vec-fam (k exp-k op)
+  (cond
+    ((eq k 'i64vec) (cons t (vec 'i64vec (xan-i64vec-cap) 'i64vec 'int nil)))
+    ((eq k 'i32vec) (cons t (vec 'i32vec (xan-i32vec-cap) 'i32vec 'int nil)))
+    ((eq k 'u8vec) (cons t (vec 'u8vec (xan-u8vec-cap) 'u8vec 'int nil)))
+    ((eq k 'f32vec) (cons t (vec 'f32vec (xan-f32vec-cap) 'f32vec 'float nil)))
+    ((eq k 'f64vec) (xan-t21c-c10 (str op) "f64-vec is an unmodelled float lane"))
+    ((and (pairp k) (eq (car k) 'vec))
+     (cons t (vec 'vec 33554432 k (cdr k) (xan-t18-ref-container-elem-ref k))))
+    ((and (xan-tuple-kind-p k) (xan-all-kinds-equal-p (cdr k)))
+     (let ((ek (car (cdr k))))
+       (cons t (vec 'vec 33554432 (cons 'vec ek) ek nil))))
+    ((and (eq k 'vec) (pairp exp-k) (eq (car exp-k) 'vec))
+     (cons t (vec 'vec 33554432 exp-k (cdr exp-k) (xan-t18-ref-container-elem-ref exp-k))))
+    (t (cons nil (cat (str op) " requires a modelled vector family, got " (str k))))))
+
+;; Intern the vector length of vid, pinning fixed tuple lengths when needed.
+(def- xan-t21c-vlen-of (st vid k)
+  (xan-st-vlen (if (xan-tuple-kind-p k) (xan-st-assume-tuple-len st vid k) st) vid))
+
+;; Evaluate (vec-append a b) on one branch: check family/element match and sum <= max-len, then add length law.
+(def- xan-t21c-append-one (a-id b-id ka kb st exp-k)
+  (xan-let-ok ((fa (xan-t21c-vec-fam ka exp-k 'vec-append))
+               (fb (xan-t21c-vec-fam kb exp-k 'vec-append)))
+    (cond
+      ((not (eq (at fa 0) (at fb 0)))
+       (cons nil (cat "vec-append family mismatch: " (str (at fa 0)) " vs " (str (at fb 0)))))
+      ((and (eq (at fa 0) 'vec) (not (equal (at fa 2) (at fb 2))))
+       (cons nil (cat "vec-append element type mismatch: " (str (at fa 3)) " vs " (str (at fb 3)))))
+      (t
+       (let* ((cap (at fa 1))
+              (rk (at fa 2))
+              (la (xan-t21c-vlen-of st a-id ka))
+              (lb (xan-t21c-vlen-of (cdr la) b-id kb))
+              (sum-le (xan-lin-add (xan-lin-add (xan-lin-var (car la)) (xan-lin-var (car lb)))
+                                   (xan-lin-const (- 0 cap)))))
+         (xan-let-ok ((r1 (xan-vc-prove-le (cdr lb) sum-le
+                            (cat "vec-append result length <= max-len (" (str cap) ")"))))
+           (let* ((ar (xan-st-app r1 (cat "vapp:" (str (at fa 0))) (cons 'vapp (at fa 0)) (list a-id b-id) rk))
+                  (nid (car ar))
+                  (nlr (xan-st-vlen (cdr ar) nid))
+                  (s2 (xan-st-add-eq-int (cdr nlr)
+                        (xan-lin-sub (xan-lin-var (car nlr))
+                                     (xan-lin-add (xan-lin-var (car la)) (xan-lin-var (car lb)))))))
+             (cons t (vec nid rk s2)))))))))
+
+;; True when a symbolic kind is an exact or fixnum integer ('int or 'exint).
+(def- xan-t21c-int-k-p (k)
+  (or (eq k 'int) (eq k 'exint)))
+
+;; Prove element conversion / range obligation for (vec-push v x) across all modelled families.
+(def- xan-t21c-push-elem-vc (st fam ek ref-k x-id xk genv)
+  (cond
+    ((eq fam 'i64vec)
+     (if (not (xan-t21c-int-k-p xk))
+       (cons nil (cat "vec-push i64-vec element must be int, got " (str xk)))
+       (xan-vc-prove-range st x-id (xan-i64-raw-min) (xan-i64-raw-max) "vec-push i64-vec element i64")))
+    ((eq fam 'i32vec)
+     (if (not (xan-t21c-int-k-p xk))
+       (cons nil (cat "vec-push i32-vec element must be int, got " (str xk)))
+       (xan-vc-prove-range st x-id (xan-i32-min) (xan-i32-max) "vec-push i32-vec element i32")))
+    ((eq fam 'u8vec)
+     (if (not (xan-t21c-int-k-p xk))
+       (cons nil (cat "vec-push u8-vec element must be int, got " (str xk)))
+       (xan-vc-prove-range st x-id 0 255 "vec-push u8-vec element u8")))
+    ((eq fam 'f32vec)
+     (if (or (eq xk 'float) (xan-t21c-int-k-p xk))
+       (cons t st)
+       (cons nil (cat "vec-push f32-vec element must be float or int, got " (str xk)))))
+    ((not (null ref-k))
+     (xan-t18-prove-elem-ref ref-k x-id xk st genv "vec-push element"))
+    ((not (xan-kind-guard-compat-p xk ek t))
+     (cons nil (cat "vec-push element type mismatch: expected " (str ek) ", got " (str xk))))
+    ((and (xan-t21c-int-k-p xk) (or (eq ek 'int) (xan-kind-opt-or-union-has-int-p ek)))
+     (xan-vc-prove-range st x-id (xan-fx-min) (xan-fx-max) "vec-push i64 fix61"))
+    (t (cons t st))))
+
+;; Evaluate (vec-push v x) on one branch: prove len(v)+1 <= max-len and element range before len = len(v)+1.
+(def- xan-t21c-push-one (v-id x-id vk xk st exp-k genv)
+  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k 'vec-push)))
+    (let* ((fam (at fv 0))
+           (cap (at fv 1))
+           (rk (at fv 2))
+           (ek (at fv 3))
+           (ref-k (at fv 4))
+           (lv (xan-t21c-vlen-of st v-id vk))
+           (sz-le (xan-lin-add (xan-lin-var (car lv)) (xan-lin-const (- 1 cap)))))
+      (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) sz-le
+                         (cat "vec-push result length <= max-len (" (str cap) ")")))
+                   (r2 (xan-t21c-push-elem-vc r1 fam ek ref-k x-id xk genv)))
+        (let* ((r2b (if (eq fam 'vec) (xan-t18-mark-utd-elem r2 x-id xk) r2))
+               (ar (xan-st-app r2b (cat "vpush:" (str fam)) (cons 'vpush fam) (list v-id x-id) rk))
+               (nid (car ar))
+               (nlr (xan-st-vlen (cdr ar) nid))
+               (s3 (xan-st-add-eq-int (cdr nlr)
+                     (xan-lin-sub (xan-lin-var (car nlr))
+                                  (xan-lin-add (xan-lin-var (car lv)) (xan-lin-const 1))))))
+          (cons t (vec nid rk s3)))))))
+
+;; Evaluate (vec-sub v lo hi) on one branch: prove 0 <= lo <= hi <= len(v) before len = hi - lo.
+(def- xan-t21c-sub-one (v-id lo-id hi-id vk lok hik st exp-k)
+  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k 'vec-sub)))
+    (if (not (and (xan-t21c-int-k-p lok) (xan-t21c-int-k-p hik)))
+      (cons nil (cat "vec-sub requires int bounds, got " (str lok) " and " (str hik)))
+      (let* ((fam (at fv 0))
+             (rk (at fv 2))
+             (lv (xan-t21c-vlen-of st v-id vk))
+             (lid (car lv)))
+        (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) (xan-lin-var-c lo-id -1) "vec-sub lo >= 0"))
+                     (r2 (xan-vc-prove-le r1 (xan-lin-diff lo-id hi-id) "vec-sub lo <= hi"))
+                     (r3 (xan-vc-prove-le r2 (xan-lin-diff hi-id lid) "vec-sub hi <= len")))
+          (let* ((ar (xan-st-app r3 (cat "vsub:" (str fam)) (cons 'vsub fam) (list v-id lo-id hi-id) rk))
+                 (nid (car ar))
+                 (nlr (xan-st-vlen (cdr ar) nid))
+                 (s4 (xan-st-add-eq-int (cdr nlr)
+                       (xan-lin-sub (xan-lin-var (car nlr)) (xan-lin-diff hi-id lo-id)))))
+            (cons t (vec nid rk s4))))))))
+
+;; Evaluate (vec-take v k) or (vec-drop v k) on one branch: prove 0 <= k <= len(v) before length law.
+(def- xan-t21c-takedrop-one (op v-id k-id vk kk st exp-k)
+  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k op)))
+    (if (not (xan-t21c-int-k-p kk))
+      (cons nil (cat (str op) " requires int count, got " (str kk)))
+      (let* ((fam (at fv 0))
+             (rk (at fv 2))
+             (lv (xan-t21c-vlen-of st v-id vk))
+             (lid (car lv)))
+        (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) (xan-lin-var-c k-id -1) (cat (str op) " k >= 0")))
+                     (r2 (xan-vc-prove-le r1 (xan-lin-diff k-id lid) (cat (str op) " k <= len"))))
+          (let* ((ar (xan-st-app r2 (cat (str op) ":" (str fam)) (cons op fam) (list v-id k-id) rk))
+                 (nid (car ar))
+                 (nlr (xan-st-vlen (cdr ar) nid))
+                 (len-rhs (if (eq op 'vec-take) (xan-lin-var k-id) (xan-lin-diff lid k-id)))
+                 (s3 (xan-st-add-eq-int (cdr nlr) (xan-lin-sub (xan-lin-var (car nlr)) len-rhs))))
+            (cons t (vec nid rk s3))))))))
+
+;; Evaluate (vec-tail v) on one branch: prove 1 <= len(v) before len = len(v) - 1.
+(def- xan-t21c-tail-one (v-id vk st exp-k)
+  (xan-let-ok ((fv (xan-t21c-vec-fam vk exp-k 'vec-tail)))
+    (let* ((fam (at fv 0))
+           (rk (at fv 2))
+           (lv (xan-t21c-vlen-of st v-id vk))
+           (lid (car lv)))
+      (xan-let-ok ((r1 (xan-vc-prove-le (cdr lv) (xan-lin-add (xan-lin-var-c lid -1) (xan-lin-const 1))
+                         "vec-tail len >= 1")))
+        (let* ((ar (xan-st-app r1 (cat "vtail:" (str fam)) (cons 'vtail fam) (list v-id) rk))
+               (nid (car ar))
+               (nlr (xan-st-vlen (cdr ar) nid))
+               (s2 (xan-st-add-eq-int (cdr nlr)
+                     (xan-lin-sub (xan-lin-var (car nlr))
+                                  (xan-lin-add (xan-lin-var lid) (xan-lin-const -1))))))
+          (cons t (vec nid rk s2)))))))
+
+;; Evaluate one Pillar C vector builtin across all argument branches.
+(def- xan-t21c-eval-brs (op brs exp-k genv acc)
+  (if (null brs)
+    (cons t (reverse acc))
+    (let* ((b (car brs))
+           (ids (at b 0)) (ks (at b 1)) (st (at b 2))
+           (res (cond
+                  ((eq op 'vec-append)
+                   (xan-t21c-append-one (nth 0 ids) (nth 1 ids) (nth 0 ks) (nth 1 ks) st exp-k))
+                  ((eq op 'vec-push)
+                   (xan-t21c-push-one (nth 0 ids) (nth 1 ids) (nth 0 ks) (nth 1 ks) st exp-k genv))
+                  ((eq op 'vec-sub)
+                   (xan-t21c-sub-one (nth 0 ids) (nth 1 ids) (nth 2 ids)
+                                     (nth 0 ks) (nth 1 ks) (nth 2 ks) st exp-k))
+                  ((or (eq op 'vec-take) (eq op 'vec-drop))
+                   (xan-t21c-takedrop-one op (nth 0 ids) (nth 1 ids) (nth 0 ks) (nth 1 ks) st exp-k))
+                  (t (xan-t21c-tail-one (nth 0 ids) (nth 0 ks) st exp-k)))))
+      (if (null (car res))
+        res
+        (xan-t21c-eval-brs op (cdr brs) exp-k genv (cons (cdr res) acc))))))
+
+;; Entry point invoked from xan-vc-eval-app-b for vec-append, vec-push, vec-sub, vec-take, vec-drop, vec-tail.
+(def xan-t21c-eval-vecx (hd args alen env st genv exp-k)
+  (let ((vec-exp (if (and (pairp exp-k) (eq (car exp-k) 'vec)) exp-k nil)))
+    (cond
+      ((eq hd 'vec-append)
+       (if (not (fx= alen 2))
+         (cons nil "vec-append requires 2 args")
+         (xan-let-ok ((ar (xan-vc-eval-args-typed args (list vec-exp vec-exp) env st genv)))
+           (xan-t21c-eval-brs hd ar exp-k genv nil))))
+      ((eq hd 'vec-push)
+       (if (not (fx= alen 2))
+         (cons nil "vec-push requires 2 args")
+         (let* ((ref-k (if (null vec-exp) nil (xan-t18-ref-container-elem-ref vec-exp)))
+                (elem-exp (cond ((not (null ref-k)) (xan-t12-ref-k-base ref-k))
+                                ((not (null vec-exp)) (cdr vec-exp))
+                                (t nil))))
+           (xan-let-ok ((ar (xan-vc-eval-args-typed args (list vec-exp elem-exp) env st genv)))
+             (xan-t21c-eval-brs hd ar exp-k genv nil)))))
+      ((eq hd 'vec-sub)
+       (if (not (fx= alen 3))
+         (cons nil "vec-sub requires 3 args")
+         (xan-let-ok ((ar (xan-vc-eval-args-typed args (list vec-exp 'int 'int) env st genv)))
+           (xan-t21c-eval-brs hd ar exp-k genv nil))))
+      ((or (eq hd 'vec-take) (eq hd 'vec-drop))
+       (if (not (fx= alen 2))
+         (cons nil (cat (str hd) " requires 2 args"))
+         (xan-let-ok ((ar (xan-vc-eval-args-typed args (list vec-exp 'int) env st genv)))
+           (xan-t21c-eval-brs hd ar exp-k genv nil))))
+      ((eq hd 'vec-tail)
+       (if (not (fx= alen 1))
+         (cons nil "vec-tail requires 1 arg")
+         (xan-let-ok ((ar (xan-vc-eval-args-typed args (list vec-exp) env st genv)))
+           (xan-t21c-eval-brs hd ar exp-k genv nil))))
+      (t (cons nil (cat "Unsupported vector op: " (str hd)))))))

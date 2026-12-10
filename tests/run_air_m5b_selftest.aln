@@ -1,0 +1,1207 @@
+#!/usr/bin/env alien-run
+;;; tests/run_air_m5b_selftest.aln -- End-to-end AIR Milestone 5b gate:
+;;;   1. XAO6 AArch64 Linker unit self-tests (x86_64-linux, aarch64-linux, bogus-arch rejection)
+;;;   2. Multi-module AArch64 XAO6 linking + live qemu-aarch64 parity sharing one 0700 --cache-dir
+;;;   3. AArch64 W^X JIT package + live qemu-aarch64 W^X JIT runtime execution + Audit 2 / R4 / R5 regressions
+;;;   4. Structural AArch64 seccomp-BPF check (AUDIT_ARCH_AARCH64=0xC00000B7 + asm-generic allowlist)
+;;;   5. Audit regressions & runtime CLI compiler flags on both x86-64 and aarch64-linux
+;;;   6. examples/remote_jit_tcp.aln + 12 core tests/regress/*.aln AArch64 compilation checks
+;;;   7. Optional FULL_A64_COMPILER=1 full self-hosted AArch64 compiler & W^X JIT checks
+;;; Usage: tests/run_air_m5b_selftest.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+
+;; ---------------------------------------------------------------------------
+;; Result-Chaining Macro & Generic Check Helpers
+;; ---------------------------------------------------------------------------
+
+;; Short-circuiting Result binder: (t . val) binds val; (nil . err) returns immediately.
+(defmacro let-ok (bnds &rest body)
+  (if (null bnds)
+    (if (null (cdr body)) (car body) `(progn ,@body))
+    (let ((b (car bnds)))
+      `(let ((res# ,(nth 1 b)))
+         (if (null (car res#))
+           res#
+           (let ((,(car b) (cdr res#)))
+             (let-ok ,(cdr bnds) ,@body)))))))
+
+;; Return a non-empty string value from an env map, falling back when unset or empty.
+(def map-nonempty-or (m key fallback)
+  (let ((v (get m key)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Format a short failure diagnostic snippet from non-empty stderr/stdout of an exec result vector.
+(def fmt-exec-diag (res)
+  (let ((err (s/trim (at res 2)))
+        (out (s/trim (at res 1))))
+    (cond
+      ((fx> (len err) 0) (cat " stderr=" (s/trunc err 240 "...")))
+      ((fx> (len out) 0) (cat " stdout=" (s/trunc out 240 "...")))
+      (t ""))))
+
+;; Execute argv and require exit code 0, returning (t . #(rc out err)) or (nil . diag).
+(def run-ok (label argv) !exec
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (if (fx= rc 0)
+      (cons t r)
+      (cons nil (cat label " failed (rc=" (str rc) ")" (fmt-exec-diag r))))))
+
+;; Execute argv, require exit code 0, and return (t . rstrip-nl-stdout) or (nil . diag).
+(def run-out (label argv) !exec
+  (let-ok ((r (run-ok label argv)))
+    (cons t (s/rstrip-nl (at r 1)))))
+
+;; Assert two strings are equal, returning (t . t) or (nil . diag).
+(def assert-eq (label actual expected)
+  (if (equal actual expected)
+    (cons t t)
+    (cons nil (cat label ": expected '" expected "', got '" actual "'"))))
+
+;; Find the index after stripping trailing LF bytes only (matching POSIX command substitution without masking CR).
+(def- rstrip-lf-idx (s hi)
+  (if (and (fx> hi 0) (fx= (byte s (fx- hi 1)) 10))
+    (rstrip-lf-idx s (fx- hi 1))
+    hi))
+
+;; Strip trailing LF bytes from s without stripping CR bytes.
+(def- rstrip-lf (s)
+  (let* ((n (len s))
+         (hi (rstrip-lf-idx s n)))
+    (if (fx= hi n) s (sub s 0 hi))))
+
+;; Verify a regular file exists, matches expected text after stripping trailing LF bytes, and optionally is executable.
+(def check-file-output (label path expected need-exec) !fs-ro
+  (cond
+    ((not (sh/file-p path))
+     (cons nil (cat label ": missing output file " path)))
+    ((and need-exec (not (sh/exec-p path)))
+     (cons nil (cat label ": output file is not executable: " path)))
+    (t
+     (let ((actual (rstrip-lf (read-file path))))
+       (if (equal actual expected)
+         (cons t t)
+         (cons nil (cat label ": expected '" expected "', got '" actual "'")))))))
+
+;; Verify ELF64 little-endian header magic and EM_AARCH64 (183) machine field in pure Alien without forks.
+(def check-a64-elf-hdr (elf) !fs-ro
+  (if (not (sh/file-p elf))
+    (cons nil (cat "missing ELF " elf))
+    (let ((data (read-file elf)))
+      (if (fx< (len data) 20)
+        (cons nil (cat elf " too short for ELF64 header (" (str (len data)) " B)"))
+        (let ((ident-ok (and (fx= (byte data 0) 127)
+                             (fx= (byte data 1) 69)
+                             (fx= (byte data 2) 76)
+                             (fx= (byte data 3) 70)
+                             (fx= (byte data 4) 2)
+                             (fx= (byte data 5) 1)))
+              (mach-ok (and (fx= (byte data 18) 183)
+                            (fx= (byte data 19) 0))))
+          (cond
+            ((not ident-ok)
+             (cons nil (cat elf " bad ELF64 LE ident: " (s/bytes-to-hex (sub data 0 6)))))
+            ((not mach-ok)
+             (cons nil (cat elf " expected e_machine=183 (b700), got " (s/bytes-to-hex (sub data 18 20)))))
+            (t (cons t t))))))))
+
+;; Compare two regular files byte-for-byte directly without xa-try (safe inside sh/with-temp-dir).
+(def files-equal-direct (p1 p2) !fs-ro
+  (and (sh/file-p p1)
+       (sh/file-p p2)
+       (equal (read-file p1) (read-file p2))))
+
+;; ---------------------------------------------------------------------------
+;; Embedded Fixture Sources
+;; ---------------------------------------------------------------------------
+
+;; Return source code for Section 2's multi-module math library fixture.
+(def fixture-mod-math ()
+  (string-join
+    (list
+      "(defstruct vec2 (x i64) (y i64))"
+      ""
+      "(def dot2 ((a vec2) (b vec2)) -> i64"
+      "  (+ (* (vec2-x a) (vec2-x b)) (* (vec2-y a) (vec2-y b))))"
+      ""
+      "(def mv-pair ((x i64)) -> (values i64 i64)"
+      "  (values x (+ x 1)))"
+      ""
+      "(def make-adder ((k i64))"
+      "  (lambda (x) (+ x k)))"
+      ""
+      "(def uniq-update ((v !vec) (i i64) (val any)) -> !vec"
+      "  (vec-set v i val))"
+      "")
+    "\n"))
+
+;; Return source code for Section 2's multi-module application fixture.
+(def fixture-mod-app ()
+  (string-join
+    (list
+      "(def run-app () (!io !actors)"
+      "  (let* ((a (make-vec2 3 4))"
+      "         (b (make-vec2 5 6))"
+      "         (d (dot2 a b))"
+      "         (add7 (make-adder 7))"
+      "         (v1 (uniq-update (vec 10 20 30) 1 99))"
+      "         (mv (mv-let (p q) (mv-pair 10) (list p q)))"
+      "         (ps (xa-std-parse-lisp \"(+ 1 2)\"))"
+      "         (f (future (* d (add7 3)))))"
+      "    (list d (add7 35) v1 mv ps (force f))))"
+      ""
+      "(print (run-app))"
+      "")
+    "\n"))
+
+;; Return source code for Section 2's cross-module !unique violation fixture.
+(def fixture-mod-bad-uniq ()
+  (string-join
+    (list
+      "(def bad-use ()"
+      "  (let* ((v (vec 1 2 3))"
+      "         (v1 (uniq-update v 0 9)))"
+      "    (list v v1)))"
+      "")
+    "\n"))
+
+;; Return source code for Section 3's minimal live AArch64 W^X JIT payload fixture.
+(def fixture-live-a64-wx-jit ()
+  (string-join
+    (list
+      ";; Minimal self-contained AArch64 JIT payload emitter for fast live W^X runtime verification."
+      ";; Emits:"
+      ";;   text+0 : xa_init_program: ret (0xd65f03c0)"
+      ";;   text+4 : jit_add42(x0): add x0, x0, #(42<<3)=336 (0x91054000); ret (0xd65f03c0)"
+      ";;   data+0 (at jitvbase+65536):"
+      ";;     +0  : fn_name cstr \"add42\\0\\0\\0\""
+      ";;     +8  : closure header (40<<8 | 32 = 10272), fn_ptr = jitvbase+4, arity = 1, nenv = 0, self = nil (7)"
+      ";;     +48 : xa_exports_table: (addr cstr), (addr clo + 4), 1, 0, 0, 0"
+      ";;     +96 : xa_user_globals_start == xa_user_globals_end"
+      "(def make-a64-jit-pkg (symalist jitvbase)"
+      "  (let* ((has-a64 (not (null (assoc \"__xa_arch_a64\" symalist))))"
+      "         (has-rt (not (null (assoc \"rt_alloc_slow\" symalist))))"
+      "         (tbytes (bytes-concat (list (bytes-u32 3596551104)"
+      "                                     (bytes-u32 2433040384)"
+      "                                     (bytes-u32 3596551104))))"
+      "         (dataoff 65536)"
+      "         (pad (- 0 (- dataoff (len tbytes))))"
+      "         (dva (+ jitvbase dataoff))"
+      "         (cstr-va dva)"
+      "         (clo-va (+ dva 8))"
+      "         (exp-va (+ dva 48))"
+      "         (g-va (+ dva 96))"
+      "         (dbytes (bytes-concat"
+      "                   (list"
+      "                     \"add42\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)"
+      "                     (bytes-u64 10272)"
+      "                     (bytes-u64 (+ jitvbase 4))"
+      "                     (bytes-u64 1)"
+      "                     (bytes-u64 0)"
+      "                     (bytes-u64 7)"
+      "                     (bytes-u64 cstr-va)"
+      "                     (bytes-u64 clo-va)"
+      "                     (bytes-u64 1)"
+      "                     (bytes-u64 0)"
+      "                     (bytes-u64 0)"
+      "                     (bytes-u64 0)))))"
+      "    (if (and has-a64 has-rt)"
+      "      (list (+ dataoff (len dbytes)) dataoff jitvbase exp-va g-va g-va (list tbytes pad dbytes))"
+      "      (error \"missing __xa_arch_a64 or rt_alloc_slow in rt_jit_symtab\"))))"
+      ""
+      "(def xa-jit-compile (forms symalist jitvbase)"
+      "  (make-a64-jit-pkg symalist jitvbase))"
+      ""
+      "(def xa-jit-compile-sandbox (forms symalist jitvbase caps)"
+      "  (make-a64-jit-pkg symalist jitvbase))"
+      ""
+      "(def run-wx-test () (!jit)"
+      "  (let* ((r1 (xa-jit-call nil \"add42\" (list 100)))"
+      "         (r2 (xa-jit-sandbox nil \"add42\" (list 58) \"none\" 1048576 100000))"
+      "         (r3 (xa-jit-sandbox-stats nil \"add42\" (list 7) \"none\" 1048576 100000)))"
+      "    (list r1 r2 (vec-ref r3 0) (vec-ref r3 1))))"
+      "")
+    "\n"))
+
+;; Return source code for Section 3's --jit-aln-only exported xa-jit-compile fixture.
+(def fixture-live-a64-jitaln-only ()
+  (string-join
+    (list
+      "(def xa-jit-compile (forms symalist jitvbase)"
+      "  (let* ((has-a64 (not (null (assoc \"__xa_arch_a64\" symalist))))"
+      "         (tbytes (bytes-concat (list (bytes-u32 3596551104)"
+      "                                     (bytes-u32 2433040384)"
+      "                                     (bytes-u32 3596551104))))"
+      "         (dataoff 65536)"
+      "         (pad (- 0 (- dataoff (len tbytes))))"
+      "         (dva (+ jitvbase dataoff))"
+      "         (dbytes (bytes-concat"
+      "                   (list"
+      "                     \"add42\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)"
+      "                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 1) (bytes-u64 0) (bytes-u64 7)"
+      "                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)"
+      "                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))"
+      "    (if has-a64"
+      "      (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))"
+      "      (error \"missing __xa_arch_a64\"))))"
+      "")
+    "\n"))
+
+;; Return source code for Section 3b's JIT Audit 2 and sandbox symbol-memory regression fixture.
+(def fixture-jit-audit2-reg ()
+  (string-join
+    (list
+      "(def run-jit-audit2 () (!jit !try)"
+      "  (let* ((r-clo (xa-try (lambda () (xa-jit-call (quote ((def f () (error (lambda (x) (+ x 1)))))) \"f\" nil))))"
+      "         (r-deep (xa-try (lambda () (xa-jit-call (quote ((def g () (error (cons (list 1 2 3) \"jit-deep\"))))) \"g\" nil))))"
+      "         (r-sb (xa-jit-sandbox (quote ((def mk (n acc) (if (<= n 0) (len acc) (mk (- n 1) (cons (list n (+ n 1)) acc))))))"
+      "                               \"mk\" (list 80 nil) \"none\" 1048576 200000))"
+      "         (r-sym (xa-jit-sandbox (quote ((def intern-loop (i)"
+      "                                          (if (>= i 50000)"
+      "                                            0"
+      "                                            (progn (sym (str i))"
+      "                                                   (intern-loop (+ i 1)))))"
+      "                                        (def intern-bomb ()"
+      "                                          (with-arena (intern-loop 0)))))"
+      "                                \"intern-bomb\" nil \"none\" 65536 5000000))"
+      "         (r-after (xa-jit-sandbox (quote ((def ok () (+ 40 2)))) \"ok\" nil \"none\" 65536 10000)))"
+      "    (list r-clo r-deep r-sb r-sym r-after)))"
+      "")
+    "\n"))
+
+;; Return source code for Section 3c's R4 JIT with-arena multi-value host driver fixture.
+(def fixture-jit-r4-arena-mv ()
+  (string-join
+    (list
+      "(def run-r4-jit-mv () (!jit)"
+      "  (let* ((forms '((def f () (with-arena (values (cons 10 20) (cons 30 40))))"
+      "                  (def g () (values 1 (cons 10 20)))"
+      "                  (def main ()"
+      "                    (mv-let (a b) (f)"
+      "                      (mv-let (c d) (with-arena (g))"
+      "                        (list (car a) (cdr a) (car b) (cdr b) c (car d) (cdr d)))))))"
+      "         (r1 (xa-jit-call forms \"main\" nil))"
+      "         (r2 (xa-jit-sandbox forms \"main\" nil \"none\" 1048576 200000)))"
+      "    (list r1 r2)))"
+      "")
+    "\n"))
+
+;; Return source code for Section 3c's R4 with-arena multi-value guest fixture.
+(def fixture-jit-r4-guest ()
+  (string-join
+    (list
+      "(def f () (with-arena (values (cons 10 20) (cons 30 40))))"
+      "(def g () (values 1 (cons 10 20)))"
+      "(def main ()"
+      "  (mv-let (a b) (f)"
+      "    (mv-let (c d) (with-arena (g))"
+      "      (list (car a) (cdr a) (car b) (cdr b) c (car d) (cdr d)))))"
+      "")
+    "\n"))
+
+;; Return source code for Section 3d's R5 DAG evacuation, arena unwind, and Tier-2 sandbox fixture.
+(def fixture-jit-r5-sb-reg ()
+  (string-join
+    (list
+      "(def dag-depth (p d)"
+      "  (if (pairp p) (dag-depth (car p) (+ d 1)) d))"
+      ""
+      "(def dag-leaf (p)"
+      "  (if (pairp p) (dag-leaf (car p)) p))"
+      ""
+      "(def run-r5-jit-sb () (!jit !try)"
+      "  (let* ((dag-forms '((def mkdag (i p)"
+      "                        (if (>= i 24) p (mkdag (+ i 1) (cons p p))))"
+      "                      (def main () (mkdag 0 7))"
+      "                      (def main-str () (mkdag 0 \"hi-jit-leaf\"))))"
+      "         (d1 (xa-jit-call dag-forms \"main\" nil))"
+      "         (d2 (xa-jit-sandbox dag-forms \"main\" nil \"none\" 1048576 200000))"
+      "         (d2v (vec-ref d2 1))"
+      "         (ds (xa-jit-sandbox dag-forms \"main-str\" nil \"none\" 1048576 200000))"
+      "         (dsv (vec-ref ds 1))"
+      "         (big-list (xa-jit-sandbox"
+      "                     '((def mk (n acc) (if (<= n 0) acc (mk (- n 1) (cons n acc)))))"
+      "                     \"mk\" (list 66000 nil) \"none\" 16777216 10000000))"
+      "         (ar-wrap"
+      "           (with-arena"
+      "             (let* ((pre (cons 11 22))"
+      "                    (sb-err (xa-jit-sandbox '((def boom () (with-arena (error \"sb-ar\"))))"
+      "                                            \"boom\" nil \"none\" 1048576 200000))"
+      "                    (post (cons 33 44)))"
+      "               (list (car pre) (cdr pre) sb-err (car post) (cdr post)))))"
+      "         (post-host (with-arena (cons 55 66)))"
+      "         (st (xa-jit-sandbox-stats"
+      "               '((def mk (n acc) (if (<= n 0) (len acc) (mk (- n 1) (cons n acc)))))"
+      "               \"mk\" (list 60 nil) \"none\" 1048576 200000)))"
+      "    (list (dag-depth d1 0) (eq (car d1) (cdr d1))"
+      "          (vec-ref d2 0) (dag-depth d2v 0) (eq (car d2v) (cdr d2v))"
+      "          (vec-ref ds 0) (dag-depth dsv 0) (eq (car dsv) (cdr dsv)) (dag-leaf dsv)"
+      "          (vec-ref big-list 0) (len (vec-ref big-list 1))"
+      "          ar-wrap (car post-host) (cdr post-host)"
+      "          (vec-ref st 0) (vec-ref st 1) (> (vec-ref st 2) 0) (> (vec-ref st 3) 0))))"
+      ""
+      "(def run-r5-jit-iso () (!jit !try)"
+      "  (let* ((ok (xa-jit-sandbox-isolated '((def f (x) (+ x 2))) \"f\" (list 40) \"none\" 1048576 100000 10000))"
+      "         (oom (xa-jit-sandbox-isolated"
+      "                '((def bloat (n acc) (if (<= n 0) acc (bloat (- n 1) (cons n acc)))))"
+      "                \"bloat\" (list 10000 nil) \"none\" 4096 1000000 10000)))"
+      "    (list ok (vec-ref oom 0) (stringp (vec-ref oom 1)))))"
+      "")
+    "\n"))
+
+;; Return source code for Section 5's audit regression and portable CLI flag fixture.
+(def fixture-audit-reg ()
+  (string-join
+    (list
+      "(def run-audit-regs () (!try)"
+      "  (list"
+      "    (apply list '())"
+      "    (apply list '(1))"
+      "    (apply list '(1 2))"
+      "    (apply list '(1 2 3))"
+      "    (apply cat '(\"a\" \"b\" \"c\" \"d\"))"
+      "    (xa-try (lambda () (len 42)))"
+      "    (xa-try (lambda () (len (f64 \"1.5\"))))))"
+      ""
+      "(def echo-args (s forms) (list s (car forms)))"
+      "(def make-hex () \"48454c4c4f\")"
+      "(def make-raw () \"RAW-OK\")"
+      "")
+    "\n"))
+
+;; Return source code for Section 7's full AArch64 self-hosted JIT driver fixture.
+(def fixture-full-jit-drv ()
+  (string-join
+    (list
+      "(def run-full-a64-jit () (!jit !try !io)"
+      "  (let* ((f1 (parse-lisp \"(def add-mul (a b c) (+ (* a b) c)) (def mk (k) (lambda (x) (+ x k))) (def run-c (k x) (funcall (mk k) x))\"))"
+      "         (r1 (xa-jit-call f1 \"add-mul\" (list 6 7 10)))"
+      "         (r2 (xa-jit-call f1 \"run-c\" (list 30 12)))"
+      "         (sb-ok (xa-jit-sandbox (parse-lisp \"(def sq (n) (* n n))\") \"sq\" (list 9) \"none\" 1048576 100000))"
+      "         (sb-fuel (xa-jit-sandbox (parse-lisp \"(def spin (n) (if (<= n 0) 0 (spin (- n 1))))\") \"spin\" (list 500000) \"none\" 1048576 200))"
+      "         (sb-mem (xa-jit-sandbox (parse-lisp \"(def bloat (n acc) (if (<= n 0) acc (bloat (- n 1) (cons n acc))))\") \"bloat\" (list 10000 nil) \"none\" 4096 1000000))"
+      "         (sb-cap (xa-jit-sandbox (parse-lisp \"(def peek () (!fs-ro) (sys-stat \\\"/etc/hosts\\\"))\") \"peek\" nil \"none\" 1048576 100000))"
+      "         (sb-st (xa-jit-sandbox-stats (parse-lisp \"(def fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))\") \"fib\" (list 12) \"none\" 1048576 500000)))"
+      "    (list r1 r2 sb-ok"
+      "          (vec-ref sb-fuel 0) (stringp (vec-ref sb-fuel 1))"
+      "          (vec-ref sb-mem 0) (stringp (vec-ref sb-mem 1))"
+      "          (vec-ref sb-cap 0) (stringp (vec-ref sb-cap 1))"
+      "          (vec-ref sb-st 0) (vec-ref sb-st 1) (> (vec-ref sb-st 2) 0))))"
+      "")
+    "\n"))
+
+;; Return the compiler modules in Makefile order for Section 7 linking.
+(def compiler-module-paths ()
+  (list
+    "src/xa_ir_asm.aln"
+    "src/xa_ir_asm_enc.aln"
+    "src/xa_obj_elf.aln"
+    "src/xa_obj_macho.aln"
+    "src/xa_obj_coff.aln"
+    "src/xa_obj_wasm.aln"
+    "src/xa_stdlib.aln"
+    "src/xa_stdlib_embed.aln"
+    "src/xa_air.aln"
+    "src/xa_air_fmt.aln"
+    "src/xa_air_verify.aln"
+    "src/xa_air_selftest.aln"
+    "src/xa_air_lower.aln"
+    "src/xa_air_lower_plan.aln"
+    "src/xa_air_lower_expr.aln"
+    "src/xa_air_lower_mod.aln"
+    "src/xa_air_lower_dual.aln"
+    "src/xa_air_lower_h2l.aln"
+    "src/xa_air_lower_h2l_ops.aln"
+    "src/xa_air_lower_h2l_flow.aln"
+    "src/xa_air_lower_tvec.aln"
+    "src/xa_ffi_abi.aln"
+    "src/xa_air_rt.aln"
+    "src/xa_air_rt_expand.aln"
+    "src/xa_air_rt_core.aln"
+    "src/xa_air_rt_core_str.aln"
+    "src/xa_air_rt_link.aln"
+    "src/xa_air_rt_pal.aln"
+    "src/xa_air_rt_pal_ffi.aln"
+    "src/xa_air_rt_pal_lib.aln"
+    "src/xa_air_rt_pal_win.aln"
+    "src/xa_air_rt_w1_num.aln"
+    "src/xa_air_rt_w1_num_big.aln"
+    "src/xa_air_rt_w1_data.aln"
+    "src/xa_air_rt_w1_data_hamt_a.aln"
+    "src/xa_air_rt_w1_data_hamt_b.aln"
+    "src/xa_air_rt_w1_data_str.aln"
+    "src/xa_air_rt_w1_data_pvec.aln"
+    "src/xa_air_rt_w1_data_bytes.aln"
+    "src/xa_air_rt_w1_data_poly.aln"
+    "src/xa_air_rt_w1_data_aead.aln"
+    "src/xa_air_rt_w1_data_blake2b.aln"
+    "src/xa_air_rt_w1_data_sha1.aln"
+    "src/xa_air_rt_w1_data_hmac.aln"
+    "src/xa_air_rt_w1_data_modexp.aln"
+    "src/xa_air_rt_w1_data_siv.aln"
+    "src/xa_air_rt_w1_sys.aln"
+    "src/xa_air_rt_w1_sys_gc.aln"
+    "src/xa_air_rt_w1_sys_gc_b.aln"
+    "src/xa_air_rt_w1_sys_io.aln"
+    "src/xa_air_rt_w1_fd.aln"
+    "src/xa_air_rt_w1_uring.aln"
+    "src/xa_air_rt_w2_sb.aln"
+    "src/xa_air_rt_w2_sb_iso.aln"
+    "src/xa_air_rt_w2_par.aln"
+    "src/xa_air_rt_w2_par_lock.aln"
+    "src/xa_air_rt_w2_par_pool.aln"
+    "src/xa_air_rt_w2_par_tcp.aln"
+    "src/xa_air_rt_x64_tmpl.aln"
+    "src/xa_air_rt_x64_tmpl_core.aln"
+    "src/xa_air_rt_x64_tmpl_num.aln"
+    "src/xa_air_rt_x64_tmpl_data.aln"
+    "src/xa_air_rt_x64_tmpl_sys.aln"
+    "src/xa_air_rt_x64_tmpl_sb.aln"
+    "src/xa_air_rt_x64_tmpl_par.aln"
+    "src/xa_air_rt_x64_tmpl_pal.aln"
+    "src/xa_air_opt.aln"
+    "src/xa_air_opt_airh.aln"
+    "src/xa_air_opt_sroa.aln"
+    "src/xa_air_opt_ipa.aln"
+    "src/xa_air_opt_ipa_ret.aln"
+    "src/xa_air_opt_airl_a.aln"
+    "src/xa_air_opt_licm.aln"
+    "src/xa_air_opt_loop.aln"
+    "src/xa_air_opt_loop_vec.aln"
+    "src/xa_air_opt_loop_slp.aln"
+    "src/xa_air_opt_loop_bw.aln"
+    "src/xa_air_opt_kb.aln"
+    "src/xa_air_opt_airl_b.aln"
+    "src/xa_air_opt_pwf.aln"
+    "src/xa_air_opt_selftest.aln"
+    "src/xa_air_ra.aln"
+    "src/xa_air_ra_live.aln"
+    "src/xa_air_ra_alloc.aln"
+    "src/xa_air_ra_emit.aln"
+    "src/xa_be_x64.aln"
+    "src/xa_be_x64_isel_a.aln"
+    "src/xa_be_x64_isel_b.aln"
+    "src/xa_be_x64_term.aln"
+    "src/xa_be_x64_peep.aln"
+    "src/xa_be_x64_opts_a.aln"
+    "src/xa_be_x64_opts_b.aln"
+    "src/xa_be_x64_api.aln"
+    "src/xa_be_x64_selftest_a.aln"
+    "src/xa_be_x64_selftest_b.aln"
+    "src/xa_be_x64_leaf.aln"
+    "src/xa_be_x64_media_leaf.aln"
+    "src/xa_be_a64.aln"
+    "src/xa_be_a64_asm_a.aln"
+    "src/xa_be_a64_asm_b.aln"
+    "src/xa_be_a64_elf.aln"
+    "src/xa_be_a64_abi.aln"
+    "src/xa_be_a64_isel_a.aln"
+    "src/xa_be_a64_isel_b.aln"
+    "src/xa_be_a64_term.aln"
+    "src/xa_be_a64_api_a.aln"
+    "src/xa_be_a64_api_b.aln"
+    "src/xa_be_a64_peep.aln"
+    "src/xa_be_a64_prog_a.aln"
+    "src/xa_be_a64_prog_b.aln"
+    "src/xa_be_a64_media_leaf.aln"
+    "src/xa_be_a64_selftest_a.aln"
+    "src/xa_be_a64_selftest_b.aln"
+    "src/xa_be_wasm.aln"
+    "src/xa_be_wasm_isel.aln"
+    "src/xa_be_wasm_vec.aln"
+    "src/xa_be_wasm_diet.aln" "src/xa_be_wasm_cfg.aln"
+    "src/xa_comp_mac.aln"
+    "src/xa_comp_mac_struct.aln"
+    "src/xa_comp_newtype.aln"
+    "src/xa_comp_mac_match.aln"
+    "src/xa_comp_mpat.aln"
+    "src/xa_comp_mac_expand.aln"
+    "src/xa_comp_mac_hygiene.aln"
+    "src/xa_comp_mac_module.aln"
+    "src/xa_comp_traits.aln"
+    "src/xa_comp_traits_mono.aln"
+    "src/xa_comp_traits_prepass.aln"
+    "src/xa_comp_traits_mp.aln"
+    "src/xa_comp_traits_at.aln"
+    "src/xa_comp_traits_xu.aln"
+    "src/xa_comp_tref.aln"
+    "src/xa_comp_trdyn.aln"
+    "src/xa_comp_types.aln"
+    "src/xa_comp_types_unify.aln"
+    "src/xa_comp_types_join.aln"
+    "src/xa_comp_types_bipoly.aln"
+    "src/xa_comp_types_apply.aln"
+    "src/xa_comp_types_chk.aln"
+    "src/xa_comp_types_strict.aln"
+    "src/xa_comp_nt_erase.aln"
+    "src/xa_comp_o2.aln"
+    "src/xa_comp_o2_rewrite.aln"
+    "src/xa_comp_o2_fbip.aln"
+    "src/xa_comp_o2_noalloc.aln"
+    "src/xa_comp_caps.aln"
+    "src/xa_comp_caps_check.aln"
+    "src/xa_comp_borrow.aln"
+    "src/xa_comp_effclaim.aln"
+    "src/xa_comp_sym.aln"
+    "src/xa_comp_vecn.aln"
+    "src/xa_comp_vecn_lin.aln"
+    "src/xa_comp_vecn_unify.aln"
+    "src/xa_comp_refine.aln"
+    "src/xa_comp_refine_ctr.aln"
+    "src/xa_comp_rec.aln"
+    "src/xa_comp_rec_ty.aln"
+    "src/xa_comp_mty.aln"
+    "src/xa_comp_mod.aln"
+    "src/xa_comp_mod_xao.aln"
+    "src/xa_comp_mod_iface.aln"
+    "src/xa_comp_mod_macro.aln"
+    "src/xa_comp_mod_mprelude.aln"
+    "src/xa_comp_mod_mir.aln"
+    "src/xa_comp_mod_tramp.aln"
+    "src/xa_comp_mod_m4b.aln"
+    "src/xa_comp_mod_obj.aln"
+    "src/xa_comp_modscope.aln"
+    "src/xa_comp_word.aln"
+    "src/xa_comp_aead_x64.aln"
+    "src/xa_comp_aead_simd_x64.aln"
+    "src/xa_comp_aead_a64.aln"
+    "src/xa_dwarf_cfi.aln"
+    "src/xa_dwarf.aln"
+    "src/xa_dwarf_obj.aln"
+    "src/xa_dwarf_stmt.aln"
+    "src/xa_dwarf_a64.aln"
+    "src/xa_dwarf_loc.aln"
+    "src/xa_acr_driver.aln"
+    "src/xa_acr_x64_switch.aln"
+    "src/xa_acr_a64_switch.aln"
+    "src/xa_acr_links.aln"
+    "src/xa_acr_runtime.aln"
+    "src/xa_acr_runtime_core.aln"
+    "src/xa_acr_runtime_sched.aln"
+    "src/xa_acr_dirty_io.aln"
+    "src/xa_acr_dirty_io_pool.aln"
+    "src/xa_acr_reactor.aln"
+    "src/xa_acr_reactor_uring.aln"
+    "src/xa_acr_reactor_core.aln"
+    "src/xa_acr_reactor_net.aln"
+    "src/xa_acr_reactor_node.aln"
+    "src/xa_acr_reactor_tcp.aln"
+    "src/xa_acr_uring_pbuf.aln"
+    "src/xa_acr_par.aln"
+    "src/xa_acr_pass.aln"
+    "src/xa_acr_compile.aln"
+    "src/xa_acr_compile_a64.aln"))
+
+;; Return the 12 core regression program names checked in Section 6.
+(def regress-program-names ()
+  (list
+    "act2_actor_xa_try_error"
+    "act2_catch_depth_ok"
+    "act2_pfold_fold_vs_combine"
+    "act2_try_catch_return"
+    "act3_errscratch_actor"
+    "act3_pmap_cr_loop"
+    "act3_pmap_cr_nested"
+    "act3_try_barrier_parity"
+    "act_pfold_tree"
+    "f64_edge_parse"
+    "fe_quote_dotted_vec"
+    "fxs_lit_bigint_shl"))
+
+;; Return expected output string for Section 3b and Section 7 Audit 2 JIT checks.
+(def expected-jit-a2 ()
+  "(#(err \"#<fn>\") #(err \"((1 2 3) . \\\"jit-deep\\\")\") #(ok 80) #(err \"Sandbox memory limit exceeded\") #(ok 42))")
+
+;; Return expected output string for Section 3c and Section 7 R4 JIT multi-value checks.
+(def expected-r4-jit ()
+  "((10 20 30 40 1 10 20) #(ok (10 20 30 40 1 10 20)))")
+
+;; Return expected output string for Section 3d and Section 7 R5 JIT DAG/arena/stats checks.
+(def expected-r5-jit ()
+  "(24 t ok 24 t ok 24 t \"hi-jit-leaf\" ok 66000 (11 22 #(err \"sb-ar\") 33 44) 55 66 ok 60 t t)")
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Linker Unit Self-Tests (+3)
+;; ---------------------------------------------------------------------------
+
+;; Run Section 1 linker unit self-tests (x64, aarch64, and bogus-arch rejection).
+(def run-section-1 (cfg pass-cnt) !exec
+  (let ((link (at cfg 2)))
+    (let-ok ((_1 (run-ok "alien-link --self-test" (list link "--self-test")))
+             (_2 (run-ok "alien-link --self-test --target aarch64-linux"
+                         (list link "--self-test" "--target" "aarch64-linux"))))
+      (let ((bad (sh/exec-cmd (list link "--target" "bogus-arch" "--self-test") "")))
+        (if (fx= (at bad 0) 0)
+          (cons nil "alien-link accepted bogus --target")
+          (cons t (fx+ pass-cnt 3)))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Multi-Module AArch64 XAO6 Linking, Cache & CLI (+4 / +6 with qemu)
+;; ---------------------------------------------------------------------------
+
+;; Run Section 2 multi-module AArch64 XAO6 linking, warm cache, !unique rejection, and qemu parity.
+(def run-section-2 (cfg w pass-cnt) (!io !fs !exec)
+  (let* ((comp (at cfg 0))
+         (alien (at cfg 1))
+         (link (at cfg 2))
+         (qemu (at cfg 4))
+         (proj (sh/path-join w "proj"))
+         (cache (sh/path-join w "cache"))
+         (mod-math (sh/path-join proj "mod_math.aln"))
+         (mod-app (sh/path-join proj "mod_app.aln"))
+         (manifest (sh/path-join proj "manifest.txt"))
+         (mod-bad-uniq (sh/path-join proj "mod_bad_uniq.aln"))
+         (bad-manifest (sh/path-join proj "bad_manifest.txt"))
+         (app-x64 (sh/path-join w "app_x64"))
+         (app-a64 (sh/path-join w "app_a64"))
+         (app-a64-2 (sh/path-join w "app_a64_2"))
+         (bad-a64 (sh/path-join w "bad_a64"))
+         (hello-xao-a64 (sh/path-join w "hello_xao_a64"))
+         (hello-elf (sh/path-join w "hello_elf")))
+    (cond
+      ((not (sh/mkdir-p proj))
+       (cons nil (cat "failed to create " proj)))
+      ((or (not (sh/mkdir-p cache)) (not (sh/chmod 448 cache)))
+       (cons nil (cat "failed to create 0700 cache dir " cache)))
+      (t
+       (write-file mod-math (fixture-mod-math))
+       (write-file mod-app (fixture-mod-app))
+       (write-file manifest (cat mod-math "\n" mod-app "\n"))
+       (let-ok ((_x64 (run-ok "x64 multi-module link"
+                              (list link "--compiler" comp "--cache-dir" cache "--manifest" manifest "--out-elf" app-x64)))
+                (_a64 (run-ok "a64 multi-module link"
+                              (list link "--compiler" comp "--target" "aarch64-linux"
+                                    "--cache-dir" cache "--manifest" manifest "--out-elf" app-a64)))
+                (_hdr1 (check-a64-elf-hdr app-a64))
+                (warm (run-ok "warm-cache a64 link"
+                              (list link "--compiler" comp "--target" "aarch64-linux"
+                                    "--cache-dir" cache "--manifest" manifest "--out-elf" app-a64-2))))
+         (let ((warm-combined (cat (at warm 1) (at warm 2))))
+           (cond
+             ((not (files-equal-direct app-a64 app-a64-2))
+              (cons nil "warm-cache AArch64 XAO6 ELF64 differed from cold link"))
+             ((not (s/contains warm-combined "cache 4/4 hits"))
+              (cons nil (cat "expected 4/4 warm cache hits, got: " (s/trim warm-combined))))
+             (t
+              (write-file mod-bad-uniq (fixture-mod-bad-uniq))
+              (write-file bad-manifest (cat mod-math "\n" mod-bad-uniq "\n"))
+              (let ((bad-uq (sh/exec-cmd (list link "--compiler" comp "--target" "aarch64-linux"
+                                               "--cache-dir" cache "--manifest" bad-manifest "--out-elf" bad-a64)
+                                         "")))
+                (if (fx= (at bad-uq 0) 0)
+                  (cons nil "AArch64 alien-link allowed cross-module !unique violation")
+                  (let-ok ((_hx (run-ok "alien --xao-cache a64 hello_pure"
+                                        (list alien "--compiler" comp "--target" "aarch64-linux"
+                                              "--xao-cache" cache "--file" "examples/hello_pure.aln"
+                                              "--out-elf" hello-xao-a64)))
+                           (_hdr2 (check-a64-elf-hdr hello-xao-a64)))
+                    (let ((p4 (fx+ pass-cnt 4)))
+                      (if (not (null qemu))
+                        (let-ok ((out-x64 (run-out "run app_x64" (list app-x64)))
+                                 (out-a64 (run-out "run app_a64" (list qemu app-a64)))
+                                 (_eq1 (assert-eq "multi-module XAO6 x64 vs a64 mismatch" out-a64 out-x64))
+                                 (out-64k (run-out "run app_a64 GC64K" (list qemu app-a64 "--gc-size" "65536")))
+                                 (_eq2 (assert-eq "multi-module XAO6 a64 GC64K mismatch" out-64k out-x64))
+                                 (_he (run-ok "compile hello_pure"
+                                              (list alien "--compiler" comp
+                                                    "--file" "examples/hello_pure.aln" "--out-elf" hello-elf)))
+                                 (h-elf (run-out "run hello_elf" (list hello-elf)))
+                                 (h-xao (run-out "run hello_xao_a64" (list qemu hello-xao-a64)))
+                                 (_eq3 (assert-eq "hello_pure --xao-cache a64 mismatch" h-xao h-elf)))
+                          (cons t (cons (fx+ p4 2) h-elf)))
+                        (progn
+                          (print "[SKIP] air-m5b multi-module XAO7 qemu-aarch64 run: qemu-aarch64 not found")
+                          (cons t (cons p4 ""))))))))))))))))
+
+;; Count non-overlapping occurrences of `needle` inside `text` starting at `pos`.
+(def bt-count-substr (text needle pos acc)
+  (let ((hit (string-find text needle pos)))
+    (if (fx< hit 0)
+      acc
+      (bt-count-substr text needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Return t iff every substring in `parts` appears in `text` in strictly increasing byte order from `pos`.
+(def bt-order-ok-p (text parts pos)
+  (if (null parts)
+    t
+    (let ((hit (string-find text (car parts) pos)))
+      (if (fx< hit 0)
+        nil
+        (bt-order-ok-p text (cdr parts) (fx+ hit (len (car parts))))))))
+
+;; Check multi-module XAO7 backtrace symbolization, --call privacy, and init-barrier dedup on one linked pair.
+(def check-xao7-bt-pair (tag pfx app top gc-args) !exec
+  (let* ((rp (sh/exec-cmd (append pfx (append (cons app gc-args) (list "--call" "main-priv"))) ""))
+         (bp (cat (at rp 1) (at rp 2)))
+         (rl (sh/exec-cmd (append pfx (append (cons app gc-args) (list "--call" "main-lam"))) ""))
+         (bl (cat (at rl 1) (at rl 2)))
+         (rpriv (sh/exec-cmd (append pfx (list app "--call" "secret-boom" "--args" "(5)")) ""))
+         (rt (sh/exec-cmd (append pfx (cons top gc-args)) ""))
+         (bt (cat (at rt 1) (at rt 2)))
+         (ecnt (bt-count-substr bt "at entry-fn" 0 0)))
+    (cond
+      ((or (fx= (at rp 0) 0)
+           (not (bt-order-ok-p bp (list "boom-private" "at secret-boom" "at entry-fn" "at main-priv") 0)))
+       (cons nil (cat tag " private def- backtrace mismatch: " bp)))
+      ((s/contains bp "at unrelated-pub")
+       (cons nil (cat tag " private def- blamed unrelated-pub: " bp)))
+      ((or (fx= (at rl 0) 0)
+           (not (bt-order-ok-p bl (list "boom-lam" "at secret-lam" "at entry-lam" "at main-lam") 0)))
+       (cons nil (cat tag " lifted-lambda backtrace mismatch: " bl)))
+      ((s/contains bl "at unrelated-pub")
+       (cons nil (cat tag " lifted-lambda blamed unrelated-pub: " bl)))
+      ((fx= (at rpriv 0) 0)
+       (cons nil (cat tag " private def- secret-boom was callable via --call")))
+      ((or (fx= (at rt 0) 0)
+           (not (bt-order-ok-p bt (list "boom-top" "at secret-boom" "at entry-fn") 0)))
+       (cons nil (cat tag " top-level init backtrace mismatch: " bt)))
+      ((s/contains bt "at unrelated-pub")
+       (cons nil (cat tag " top-level init blamed unrelated-pub: " bt)))
+      ((not (fx= ecnt 1))
+       (cons nil (cat tag " top-level init entry-fn frame count expected 1, got " (str ecnt) ": " bt)))
+      (t (cons t t)))))
+
+;; Run Section 2b: multi-module XAO7 BTBL backtrace checks on x86-64 (default heap and GC64K) and aarch64-linux (+2 / +3
+;; with qemu).
+(def run-section-2b (cfg w pass-cnt) (!io !fs !exec)
+  (let* ((comp (at cfg 0))
+         (link (at cfg 2))
+         (qemu (at cfg 4))
+         (btdir (sh/path-join w "bt"))
+         (cache (sh/path-join w "cache"))
+         (ma (sh/path-join btdir "mod_a.aln"))
+         (mb (sh/path-join btdir "mod_b.aln"))
+         (mt (sh/path-join btdir "mod_top.aln"))
+         (aman (sh/path-join btdir "app.manifest"))
+         (tman (sh/path-join btdir "top.manifest"))
+         (app-x64 (sh/path-join btdir "app_x64"))
+         (top-x64 (sh/path-join btdir "top_x64"))
+         (app-a64 (sh/path-join btdir "app_a64"))
+         (top-a64 (sh/path-join btdir "top_a64")))
+    (if (not (sh/mkdir-p btdir))
+      (cons nil (cat "failed to create " btdir))
+      (progn
+        (write-file ma
+          (cat "(def unrelated-pub ((x i64)) (+ x 1))\n"
+               "(def- secret-boom ((x i64)) (if (> x 0) (error \"boom-private\") x))\n"
+               "(def- secret-lam ((k i64)) (lambda (y) (if (> (+ y k) 0) (error \"boom-lam\") y)))\n"
+               "(def- secret-wrap ((x i64)) (let ((f (secret-lam 1))) (+ 1 (f x))))\n"
+               "(def entry-fn ((x i64)) (+ 1 (secret-boom x)))\n"
+               "(def entry-lam ((x i64)) (+ 1 (secret-wrap x)))\n"))
+        (write-file mb
+          (cat "(def main-priv () (+ 1 (entry-fn 5)))\n"
+               "(def main-lam () (+ 1 (entry-lam 5)))\n"))
+        (write-file aman (cat ma "\n" mb "\n"))
+        (write-file mt
+          (cat "(def unrelated-pub ((x i64)) (+ x 1))\n"
+               "(def- secret-boom ((x i64)) (if (> x 0) (error \"boom-top\") x))\n"
+               "(def entry-fn ((x i64)) (if (> x 1) (+ 1 (entry-fn (- x 1))) (+ 1 (secret-boom x))))\n"
+               "(entry-fn 1)\n"))
+        (write-file tman (cat mt "\n"))
+        (let-ok ((_1 (run-ok "bt link x64 app"
+                             (list link "--compiler" comp "--cache-dir" cache "--manifest" aman "--out-elf" app-x64)))
+                 (_2 (run-ok "bt link x64 top"
+                             (list link "--compiler" comp "--cache-dir" cache "--manifest" tman "--out-elf" top-x64)))
+                 (_5 (run-ok "bt link a64 app"
+                             (list link "--compiler" comp "--target" "aarch64-linux" "--cache-dir" cache "--manifest" aman "--out-elf" app-a64)))
+                 (_6 (run-ok "bt link a64 top"
+                             (list link "--compiler" comp "--target" "aarch64-linux" "--cache-dir" cache "--manifest" tman "--out-elf" top-a64)))
+                 (_h1 (check-a64-elf-hdr app-a64))
+                 (_h2 (check-a64-elf-hdr top-a64))
+                 (_bx (check-xao7-bt-pair "x86-64 XAO7" nil app-x64 top-x64 nil))
+                 (_bm (check-xao7-bt-pair "x86-64 XAO7 GC64K" nil app-x64 top-x64 (list "--gc-size" "65536"))))
+          (let ((p2 (fx+ pass-cnt 2)))
+            (if (not (null qemu))
+              (let-ok ((_ba (check-xao7-bt-pair "aarch64 XAO7" (list qemu) app-a64 top-a64 nil))
+                       (_ba64 (check-xao7-bt-pair "aarch64 XAO7 GC64K" (list qemu) app-a64 top-a64 (list "--gc-size" "65536"))))
+                (cons t (fx+ p2 1)))
+              (progn
+                (print "[SKIP] air-m5b XAO7 aarch64 backtrace check: qemu-aarch64 not found")
+                (cons t p2)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 3: AArch64 W^X JIT Package + Live Qemu + 3b / 3c / 3d (+4 / +5)
+;; ---------------------------------------------------------------------------
+
+;; Map runtime JIT symbol names into an alist assigning dummy address 4200000 to each symbol, rejecting improper lists.
+(def build-sym-alist-loop (syms acc)
+  (cond
+    ((null syms) (cons t (reverse acc)))
+    ((not (pairp syms)) (cons nil "xa-air-rt-jit-syms returned improper list"))
+    (t (build-sym-alist-loop (cdr syms) (cons (cons (car syms) 4200000) acc)))))
+
+;; Verify the 2nd token (dataoff) of a JIT package header is a 64 KiB-aligned integer >= 65536.
+(def check-jit-pkg-dataoff (label raw-out)
+  (let* ((hdr (if (fx> (len raw-out) 96) (sub raw-out 0 96) raw-out))
+         (body (if (s/starts-with hdr "(") (sub hdr 1 (len hdr)) hdr))
+         (toks (s/split-ws body))
+         (tok2 (if (and (pairp toks) (pairp (cdr toks))) (cadr toks) nil))
+         (doff (if (stringp tok2) (s/parse-uint tok2) nil)))
+    (if (and (not (null doff)) (>= doff 65536) (= (mod doff 65536) 0))
+      (cons t t)
+      (cons nil (cat label " bad dataoff: " hdr)))))
+
+;; Run Section 3a: AArch64 JIT package unit check and live qemu-aarch64 W^X JIT checks.
+(def run-section-3a (cfg w pass-cnt) (!io !fs !exec)
+  (let* ((comp (at cfg 0))
+         (alien (at cfg 1))
+         (qemu (at cfg 4))
+         (wx-src (sh/path-join w "live_a64_wx_jit.aln"))
+         (wx-bin (sh/path-join w "live_a64_wx_jit"))
+         (ja-src (sh/path-join w "live_a64_jitaln_only.aln"))
+         (ja-bin (sh/path-join w "live_a64_jitaln_only"))
+         (dummy-src (sh/path-join w "dummy_jit.aln")))
+    (let-ok ((syms-raw (run-out "xa-air-rt-jit-syms" (list comp "--call" "xa-air-rt-jit-syms"))))
+      (let* ((parsed (parse-lisp syms-raw))
+             (syms (if (pairp parsed) (car parsed) nil)))
+        (if (not (pairp syms))
+          (cons nil (cat "xa-air-rt-jit-syms returned malformed list: " (s/trunc syms-raw 120 "...")))
+          (let-ok ((alist-tail (build-sym-alist-loop syms nil)))
+            (let* ((alist (cons (cons "__xa_arch_a64" 1) alist-tail))
+                   (alist-s (format-sexp alist))
+                   (args1 (cat "(((def sq (n) (* n n))) " alist-s " 134217728)"))
+                   (args2 (cat "(((def sq (n) (* n n))) " alist-s " 134217728 \"none\")")))
+              (let-ok ((p1 (run-ok "xa-compile-air-a64-to-jit"
+                                   (list comp "--call" "xa-compile-air-a64-to-jit" "--args" args1)))
+                       (_d1 (check-jit-pkg-dataoff "xa-compile-air-a64-to-jit" (at p1 1)))
+                       (p2 (run-ok "xa-compile-air-a64-to-jit-sandbox"
+                                   (list comp "--call" "xa-compile-air-a64-to-jit-sandbox" "--args" args2)))
+                       (_d2 (check-jit-pkg-dataoff "xa-compile-air-a64-to-jit-sandbox" (at p2 1))))
+                (write-file wx-src (fixture-live-a64-wx-jit))
+                (write-file ja-src (fixture-live-a64-jitaln-only))
+                (write-file dummy-src "(def add42 (x) (+ x 42))\n")
+                (let-ok ((_b1 (run-ok "compile live_a64_wx_jit"
+                                      (list alien "--compiler" comp "--target" "aarch64-linux"
+                                            "--file" wx-src "--out-elf" wx-bin)))
+                         (_h1 (check-a64-elf-hdr wx-bin))
+                         (_b2 (run-ok "compile live_a64_jitaln_only"
+                                      (list alien "--compiler" comp "--target" "aarch64-linux"
+                                            "--file" ja-src "--out-elf" ja-bin))))
+                  (let ((p-next (fx+ pass-cnt 1)))
+                    (if (not (null qemu))
+                      (let-ok ((wx-out (run-out "run live_a64_wx_jit" (list qemu wx-bin "--call" "run-wx-test")))
+                               (_e1 (assert-eq "live AArch64 W^X JIT" wx-out "(142 #(ok 100) ok 49)"))
+                               (wx-64k (run-out "run live_a64_wx_jit GC64K"
+                                                (list qemu wx-bin "--gc-size" "65536" "--call" "run-wx-test")))
+                               (_e2 (assert-eq "live AArch64 W^X JIT GC64K" wx-64k "(142 #(ok 100) ok 49)"))
+                               (ja-out (run-out "run live_a64_jitaln_only"
+                                                (list qemu ja-bin "--jit-aln" dummy-src "--call" "add42" "--int-arg" "1000")))
+                               (_e3 (assert-eq "live AArch64 --jit-aln (exported xa-jit-compile only)" ja-out "1042")))
+                        (cons t (fx+ p-next 1)))
+                      (progn
+                        (print "[SKIP] air-m5b live AArch64 W^X JIT qemu-aarch64 run: qemu-aarch64 not found")
+                        (cons t p-next)))))))))))))
+
+;; Run Sections 3b, 3c, and 3d: x64 JIT Audit 2, R4 arena multi-value, and R5 DAG/sandbox checks (+3).
+(def run-section-3bcd (cfg w pass-cnt) (!fs !exec)
+  (let* ((comp (at cfg 0))
+         (alien (at cfg 1))
+         (qemu (at cfg 4))
+         (a2-src (sh/path-join w "jit_audit2_reg.aln"))
+         (r4-src (sh/path-join w "jit_r4_arena_mv.aln"))
+         (r4-guest (sh/path-join w "jit_r4_guest.aln"))
+         (r4-elf (sh/path-join w "jit_r4_g.elf"))
+         (r4-m4b (sh/path-join w "jit_r4_g.m4b"))
+         (r4-a64 (sh/path-join w "jit_r4_g.a64"))
+         (r5-src (sh/path-join w "jit_r5_sb_reg.aln"))
+         (a2-exp (expected-jit-a2))
+         (r4-exp (expected-r4-jit))
+         (r4-g-exp "(10 20 30 40 1 10 20)")
+         (r5-exp (expected-r5-jit))
+         (r5-iso-exp "(#(ok 42) err t)"))
+    (write-file a2-src (fixture-jit-audit2-reg))
+    (write-file r4-src (fixture-jit-r4-arena-mv))
+    (write-file r4-guest (fixture-jit-r4-guest))
+    (write-file r5-src (fixture-jit-r5-sb-reg))
+    (let-ok ((a2-def (run-out "x64 JIT Audit 2 default"
+                              (list comp "--jit-aln" a2-src "--call" "run-jit-audit2")))
+             (_a2d (assert-eq "x64 JIT Audit 2 #3/#4b default mismatch" a2-def a2-exp))
+             (a2-64k (run-out "x64 JIT Audit 2 GC64K"
+                              (list comp "--gc-size" "65536" "--jit-aln" a2-src "--call" "run-jit-audit2")))
+             (_a26 (assert-eq "x64 JIT Audit 2 #3/#4b GC64K mismatch" a2-64k a2-exp))
+             (r4-def (run-out "x64 R4 JIT default"
+                              (list comp "--jit-aln" r4-src "--call" "run-r4-jit-mv")))
+             (_r4d (assert-eq "x64 R4 JIT with-arena MV/'dyn default mismatch" r4-def r4-exp))
+             (r4-64k (run-out "x64 R4 JIT GC64K"
+                              (list comp "--gc-size" "65536" "--jit-aln" r4-src "--call" "run-r4-jit-mv")))
+             (_r46 (assert-eq "x64 R4 JIT with-arena MV/'dyn GC64K mismatch" r4-64k r4-exp))
+             (r4-cli (run-out "x64 R4 --jit-aln --sandbox"
+                              (list alien "--compiler" comp "--jit-aln" r4-guest "--sandbox" "--run" "main")))
+             (_r4c (assert-eq "x64 R4 --jit-aln --sandbox mismatch" r4-cli r4-g-exp))
+             (_c1 (run-ok "compile jit_r4_guest -O1"
+                          (list alien "--compiler" comp "--file" r4-guest "--out-elf" r4-elf)))
+             (_c2 (run-ok "compile jit_r4_guest -O2"
+                          (list alien "--compiler" comp "-O2" "--file" r4-guest "--out-elf" r4-m4b)))
+             (_c3 (run-ok "compile jit_r4_guest aarch64"
+                          (list alien "--compiler" comp "--target" "aarch64-linux" "--file" r4-guest "--out-elf" r4-a64)))
+             (g-elf (run-out "run jit_r4_g -O1" (list r4-elf "--call" "main")))
+             (_ge (assert-eq "R4 guest -O1" g-elf r4-g-exp))
+             (g-m4b (run-out "run jit_r4_g -O2" (list r4-m4b "--call" "main")))
+             (_gm (assert-eq "R4 guest -O2" g-m4b r4-g-exp))
+             (_ga (if (not (null qemu))
+                    (let-ok ((g-a64 (run-out "run jit_r4_g.a64" (list qemu r4-a64 "--call" "main"))))
+                      (assert-eq "R4 guest a64" g-a64 r4-g-exp))
+                    (cons t t)))
+             (r5-def (run-out "x64 R5 JIT sb default"
+                              (list comp "--jit-aln" r5-src "--call" "run-r5-jit-sb")))
+             (_r5d (assert-eq "x64 R5 JIT DAG/arena/stats default mismatch" r5-def r5-exp))
+             (r5-64k (run-out "x64 R5 JIT sb GC64K"
+                              (list comp "--gc-size" "65536" "--jit-aln" r5-src "--call" "run-r5-jit-sb")))
+             (_r56 (assert-eq "x64 R5 JIT DAG/arena/stats GC64K mismatch" r5-64k r5-exp))
+             (iso-def (run-out "x64 R5 Tier-2 iso default"
+                               (list comp "--jit-aln" r5-src "--call" "run-r5-jit-iso")))
+             (_id (assert-eq "x64 R5 Tier-2 isolated sandbox default mismatch" iso-def r5-iso-exp))
+             (iso-64k (run-out "x64 R5 Tier-2 iso GC64K"
+                               (list comp "--gc-size" "65536" "--jit-aln" r5-src "--call" "run-r5-jit-iso")))
+             (_i6 (assert-eq "x64 R5 Tier-2 isolated sandbox GC64K mismatch" iso-64k r5-iso-exp)))
+      (cons t (fx+ pass-cnt 3)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: Structural AArch64 Seccomp-BPF Check (+1)
+;; ---------------------------------------------------------------------------
+
+;; Verify every required AArch64 seccomp syscall number appears in src/xa_air_rt_w2_sb.aln.
+(def check-seccomp-nrs (src nrs)
+  (cond
+    ((null nrs) (cons t t))
+    ((s/contains src (car nrs)) (check-seccomp-nrs src (cdr nrs)))
+    (t (cons nil (cat "missing AArch64 seccomp syscall " (car nrs))))))
+
+;; Run Section 4 structural AArch64 seccomp-BPF allowlist check (+1).
+(def run-section-4 (pass-cnt) !fs-ro
+  (let ((sb-path "src/xa_air_rt_w2_sb.aln"))
+    (if (not (sh/file-p sb-path))
+      (cons nil (cat "missing " sb-path))
+      (let ((src (read-file sb-path)))
+        (if (not (s/contains src "3221225655"))
+          (cons nil "missing AUDIT_ARCH_AARCH64 (3221225655)")
+          (let-ok ((_nrs (check-seccomp-nrs src (list "63" "64" "222" "226" "215" "93" "94"))))
+            (cons t (fx+ pass-cnt 1))))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 5: Audit Regressions & Portable CLI Flags (+1 / +2 with qemu)
+;; ---------------------------------------------------------------------------
+
+;; Verify portable CLI flags (--file-arg, --aln-file-arg, --out, --out-elf, --out-elf-hex) and trailing -s on one runner prefix.
+(def check-audit-cli-flags (label cmd-prefix in-txt in-aln out-txt out-bin out-hex) (!fs-ro !exec)
+  (let ((tr (sh/exec-cmd (append cmd-prefix (list "-s")) "")))
+    (if (not (fx= (at tr 0) 2))
+      (cons nil (cat "trailing -s expected rc=2 on " label ", got " (str (at tr 0))))
+      (let-ok ((_o1 (run-ok (cat label " --out")
+                            (append cmd-prefix
+                                    (list "--call" "echo-args" "--file-arg" in-txt "--aln-file-arg" in-aln "--out" out-txt))))
+               (_f1 (check-file-output (cat label " --file-arg/--aln-file-arg/--out")
+                                       out-txt "(\"file-data\" (+ 1 2))" nil))
+               (_o2 (run-ok (cat label " --out-elf")
+                            (append cmd-prefix (list "--call" "make-raw" "--out-elf" out-bin))))
+               (_f2 (check-file-output (cat label " --out-elf") out-bin "RAW-OK" t))
+               (_o3 (run-ok (cat label " --out-elf-hex")
+                            (append cmd-prefix (list "--call" "make-hex" "--out-elf-hex" out-hex))))
+               (_f3 (check-file-output (cat label " --out-elf-hex") out-hex "HELLO" t)))
+        (cons t t)))))
+
+;; Run Section 5 audit regressions and portable CLI flag checks on x64-m4b and AArch64.
+(def run-section-5 (cfg w pass-cnt) (!io !fs !exec)
+  (let* ((comp (at cfg 0))
+         (alien (at cfg 1))
+         (qemu (at cfg 4))
+         (ar-src (sh/path-join w "audit_reg.aln"))
+         (ar-x64 (sh/path-join w "ar_x64"))
+         (ar-a64 (sh/path-join w "ar_a64"))
+         (in-txt (sh/path-join w "in.txt"))
+         (in-aln (sh/path-join w "in.aln"))
+         (ar-exp "(nil (1) (1 2) (1 2 3) \"abcd\" #(err \"len expects str, vec, map, slice, or list, got integer\\n\") #(err \"len expects str, vec, map, slice, or list, got f64\\n\"))"))
+    (write-file ar-src (fixture-audit-reg))
+    (write-file in-txt "file-data")
+    (write-file in-aln "(+ 1 2)\n")
+    (let-ok ((_b2 (run-ok "compile audit_reg x86-64"
+                          (list alien "--compiler" comp "--file" ar-src "--out-elf" ar-x64)))
+             (_b3 (run-ok "compile audit_reg aarch64"
+                          (list alien "--compiler" comp "--target" "aarch64-linux" "--file" ar-src "--out-elf" ar-a64)))
+             (x64-out (run-out "run audit_reg x64" (list ar-x64 "--call" "run-audit-regs")))
+             (_xe (assert-eq "audit_reg x64 mismatch" x64-out ar-exp))
+             (_xf (check-audit-cli-flags "x64" (list ar-x64) in-txt in-aln
+                                         (sh/path-join w "out_x64.txt")
+                                         (sh/path-join w "out_x64.bin")
+                                         (sh/path-join w "out_x64.hex"))))
+      (let ((p1 (fx+ pass-cnt 1)))
+        (if (not (null qemu))
+          (let-ok ((a64-out (run-out "run audit_reg a64" (list qemu ar-a64 "--call" "run-audit-regs")))
+                   (_ae1 (assert-eq "audit_reg a64 mismatch" a64-out ar-exp))
+                   (a64-64k (run-out "run audit_reg a64 GC64K"
+                                     (list qemu ar-a64 "--gc-size" "65536" "--call" "run-audit-regs")))
+                   (_ae2 (assert-eq "audit_reg a64 GC64K mismatch" a64-64k ar-exp))
+                   (_af (check-audit-cli-flags "a64" (list qemu ar-a64) in-txt in-aln
+                                               (sh/path-join w "out_a64.txt")
+                                               (sh/path-join w "out_a64.bin")
+                                               (sh/path-join w "out_a64.hex"))))
+            (cons t (fx+ p1 1)))
+          (progn
+            (print "[SKIP] air-m5b audit_reg & CLI flags qemu-aarch64 run: qemu-aarch64 not found")
+            (cons t p1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Section 6: remote_jit_tcp + 12 Core Regress Programs (+13)
+;; ---------------------------------------------------------------------------
+
+;; Compile each listed tests/regress/*.aln file to an AArch64 ELF64 binary and validate its header.
+(def run-regress-loop (comp alien w names reg-cnt pass-cnt) (!fs-ro !exec)
+  (if (null names)
+    (cons t (cons reg-cnt pass-cnt))
+    (let* ((rname (car names))
+           (rfile (cat "tests/regress/" rname ".aln"))
+           (out-elf (sh/path-join w (cat "reg_" rname ".a64"))))
+      (if (not (sh/file-p rfile))
+        (cons nil (cat "listed regress program " rfile " is missing"))
+        (let-ok ((_c (run-ok (cat "compile regress " rname)
+                             (list alien "--compiler" comp "--target" "aarch64-linux"
+                                   "--file" rfile "--out-elf" out-elf)))
+                 (_h (check-a64-elf-hdr out-elf)))
+          (run-regress-loop comp alien w (cdr names) (fx+ reg-cnt 1) (fx+ pass-cnt 1)))))))
+
+;; Run Section 6: compile examples/remote_jit_tcp.aln and 12 core regress programs for AArch64 (+13).
+(def run-section-6 (cfg w pass-cnt) (!fs-ro !exec)
+  (let* ((comp (at cfg 0))
+         (alien (at cfg 1))
+         (rem-elf (sh/path-join w "remote_jit_a64")))
+    (let-ok ((_rc (run-ok "compile examples/remote_jit_tcp.aln"
+                          (list alien "--compiler" comp "--target" "aarch64-linux"
+                                "--file" "examples/remote_jit_tcp.aln" "--out-elf" rem-elf)))
+             (_rh (check-a64-elf-hdr rem-elf)))
+      (run-regress-loop comp alien w (regress-program-names) 0 (fx+ pass-cnt 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 7: Optional FULL_A64_COMPILER=1 Self-Hosted Verification (+1 / SKIP)
+;; ---------------------------------------------------------------------------
+
+;; Run optional Section 7 full AArch64 self-hosted compiler and W^X JIT suite.
+(def run-section-7 (cfg w h-elf pass-cnt) (!io !fs !exec)
+  (let ((comp (at cfg 0))
+        (link (at cfg 2))
+        (full-a64 (at cfg 3))
+        (qemu (at cfg 4)))
+    (cond
+      ((and (equal full-a64 "1") (not (null qemu)))
+       (let* ((t0 (sys-time-ns))
+              (cache (sh/path-join w "cache"))
+              (drv (sh/path-join w "full_jit_drv.aln"))
+              (manifest (sh/path-join w "comp_manifest.txt"))
+              (comp-a64 (sh/path-join w "compiler_a64"))
+              (jhello (sh/path-join w "jhello.aln"))
+              (self-hello (sh/path-join w "self_hello_a64"))
+              (a2-src (sh/path-join w "jit_audit2_reg.aln"))
+              (r4-src (sh/path-join w "jit_r4_arena_mv.aln"))
+              (r5-src (sh/path-join w "jit_r5_sb_reg.aln"))
+              (a2-exp (expected-jit-a2))
+              (r4-exp (expected-r4-jit))
+              (r5-exp (expected-r5-jit)))
+         (write-file drv (fixture-full-jit-drv))
+         (write-file manifest (cat (string-join (append (compiler-module-paths) (list drv)) "\n") "\n"))
+         (write-file jhello "(def greet (n) (+ n 1000)) (print (list \"live-a64-jit-aln\" (greet 337)))\n")
+         (let-ok ((_lk (run-ok "link AArch64 compiler"
+                               (list link "--compiler" comp "--target" "aarch64-linux"
+                                     "--cache-dir" cache "--manifest" manifest "--out-elf" comp-a64)))
+                  (full-jit (run-out "run full AArch64 W^X JIT"
+                                     (list qemu comp-a64 "--call" "run-full-a64-jit")))
+                  (_e1 (assert-eq "full AArch64 W^X JIT" full-jit
+                                  "(52 42 #(ok 81) err t err t err t ok 144 t)"))
+                  (jhello-out (run-out "run full AArch64 --jit-aln"
+                                       (list qemu comp-a64 "--jit-aln" jhello)))
+                  (_e2 (assert-eq "full AArch64 --jit-aln" jhello-out "(\"live-a64-jit-aln\" 1337)"))
+                  (a64-a2 (run-out "run full AArch64 JIT Audit 2 GC64K"
+                                   (list qemu comp-a64 "--gc-size" "65536" "--jit-aln" a2-src "--call" "run-jit-audit2")))
+                  (_e3 (assert-eq "full AArch64 JIT Audit 2 #3/#4b GC64K" a64-a2 a2-exp))
+                  (a64-r4 (run-out "run full AArch64 R4 JIT"
+                                   (list qemu comp-a64 "--jit-aln" r4-src "--call" "run-r4-jit-mv")))
+                  (_e4 (assert-eq "full AArch64 R4 JIT with-arena MV/'dyn" a64-r4 r4-exp))
+                  (a64-r4-64k (run-out "run full AArch64 R4 JIT GC64K"
+                                       (list qemu comp-a64 "--gc-size" "65536" "--jit-aln" r4-src "--call" "run-r4-jit-mv")))
+                  (_e5 (assert-eq "full AArch64 R4 JIT with-arena MV/'dyn GC64K" a64-r4-64k r4-exp))
+                  (a64-r5 (run-out "run full AArch64 R5 JIT"
+                                   (list qemu comp-a64 "--jit-aln" r5-src "--call" "run-r5-jit-sb")))
+                  (_e6 (assert-eq "full AArch64 R5 JIT DAG/arena/stats" a64-r5 r5-exp))
+                  (a64-r5-64k (run-out "run full AArch64 R5 JIT GC64K"
+                                       (list qemu comp-a64 "--gc-size" "65536" "--jit-aln" r5-src "--call" "run-r5-jit-sb")))
+                  (_e7 (assert-eq "full AArch64 R5 JIT DAG/arena/stats GC64K" a64-r5-64k r5-exp))
+                  (_sc (run-ok "self-hosted AArch64->AArch64 compile hello_pure"
+                               (list qemu comp-a64 "--call" "xa-compile-air-a64-to-elf-packed"
+                                     "--aln-file-arg" "examples/hello_pure.aln" "--out-elf" self-hello)))
+                  (self-out (run-out "run self-hosted self_hello_a64" (list qemu self-hello)))
+                  (_e8 (assert-eq "self-hosted AArch64->AArch64 hello_pure mismatch" self-out h-elf)))
+           (let ((secs (/ (- (sys-time-ns) t0) 1000000000)))
+             (print (cat "air-m5b section 7 (FULL_A64_COMPILER) took " (str secs) " s"))
+             (cons t (fx+ pass-cnt 1))))))
+      ((not (equal full-a64 "1"))
+       (progn
+         (print "[SKIP] air-m5b full AArch64 self-hosted compiler + R5/R4 JIT checks: FULL_A64_COMPILER=1 not set")
+         (cons t pass-cnt)))
+      (t
+       (progn
+         (print "[SKIP] air-m5b full AArch64 self-hosted compiler + R5/R4 JIT checks: qemu-aarch64 not found")
+         (cons t pass-cnt))))))
+
+;; ---------------------------------------------------------------------------
+;; Top-Level Orchestration & Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Execute all seven AIR-M5B selftest sections in work directory w, returning 0 on pass or 1 on failure.
+(def run-selftest (cfg w) (!io !fs !exec)
+  (let ((res (let-ok ((p1 (run-section-1 cfg 0))
+                      (s2 (run-section-2 cfg w p1))
+                      (p2b (run-section-2b cfg w (car s2)))
+                      (p3a (run-section-3a cfg w p2b))
+                      (p3 (run-section-3bcd cfg w p3a))
+                      (p4 (run-section-4 p3))
+                      (p5 (run-section-5 cfg w p4))
+                      (s6 (run-section-6 cfg w p5))
+                      (p7 (run-section-7 cfg w (cdr s2) (cdr s6))))
+               (cons t (cons p7 (car s6))))))
+    (if (car res)
+      (let ((pass-cnt (car (cdr res)))
+            (reg-cnt (cdr (cdr res))))
+        (print (cat "AIR-M5B SELFTEST: " (str pass-cnt)
+                    " checks passed (XAO6 AArch64 + W^X JIT + " (str reg-cnt) " regress programs)"))
+        0)
+      (progn
+        (print (cat "FAIL: " (cdr res)))
+        1))))
+
+;; CLI entrypoint: run preflight checks outside with-temp-dir and dispatch optional [work-dir] or auto-cleaned temp dir.
+(def xa-cli-main () (!io !fs !exec !try !dyn)
+  (let* ((env (sh/getenv-many (list "COMPILER" "ALIEN" "LINKER" "FULL_A64_COMPILER")))
+         (comp (map-nonempty-or env "COMPILER" "build/alien-compiler"))
+         (alien (map-nonempty-or env "ALIEN" "build/alien"))
+         (link (map-nonempty-or env "LINKER" "build/alien-link"))
+         (full-a64 (map-nonempty-or env "FULL_A64_COMPILER" "0"))
+         (args (cdr (sys-argv)))
+         (work-arg (if (and (pairp args) (stringp (car args)) (fx> (len (car args)) 0))
+                     (car args)
+                     nil))
+         (asm (tk/check-assembled ".")))
+    (cond
+      ((not (car asm))
+       (print (cat "FAIL: src/xa_compiler_all.aln is stale (run make assemble): " (cdr asm)))
+       1)
+      ((not (and (sh/file-p comp) (sh/exec-p comp)))
+       (print (cat "FAIL: missing " comp " (run make compiler)"))
+       1)
+      ((not (and (sh/file-p alien) (sh/exec-p alien)))
+       (print (cat "FAIL: missing " alien " (run make tools)"))
+       1)
+      ((not (and (sh/file-p link) (sh/exec-p link)))
+       (print (cat "FAIL: missing " link " (run make tools)"))
+       1)
+      (t
+       (let* ((qemu (sh/find-qemu-aarch64))
+              (cfg (vec comp alien link full-a64 qemu)))
+         (if (not (null work-arg))
+           (if (not (sh/mkdir-p work-arg))
+             (progn
+               (print (cat "FAIL: failed to create work-dir " work-arg))
+               1)
+             (run-selftest cfg work-arg))
+           (sh/with-temp-dir "air-m5b-selftest"
+                             (lambda (w) (run-selftest cfg w)))))))))

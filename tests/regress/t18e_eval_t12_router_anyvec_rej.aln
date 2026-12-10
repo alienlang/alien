@@ -1,0 +1,8 @@
+;; regress: modes=eval,o1,o2,gc64k
+;; Wave-T18E: effect-laundering variant of `t12_vecn_eff_router_rej` through a helper typed `-> (vec any)`. An
+;; unindexed element-typed vector claims no length, so it never flows into `(vec (Router !pure) N)`.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") x)
+(def as-any-vec ((v (vec any))) -> (vec any) v)
+(def (pure-run N) ((rs (vec (Router !pure) N))) -> i64 (funcall (Router-h (vec-ref rs 0)) 41))
+(def main () -> i64 !io (pure-run (as-any-vec (vec (make-Router io-fn)))))

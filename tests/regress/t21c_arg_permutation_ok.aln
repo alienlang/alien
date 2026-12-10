@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar C: transactional length unification is independent of argument order
+;; across all six permutations of ((+ M N), M, N) and reversed compound constraints.
+(def (p1 M N) ((ab (vec i64 (+ M N))) (a (vec i64 M)) (b (vec i64 N))) -> (vec i64 N) b)
+(def (p2 M N) ((ab (vec i64 (+ M N))) (b (vec i64 N)) (a (vec i64 M))) -> (vec i64 N) b)
+(def (p3 M N) ((a (vec i64 M)) (ab (vec i64 (+ M N))) (b (vec i64 N))) -> (vec i64 N) b)
+(def (p4 M N) ((a (vec i64 M)) (b (vec i64 N)) (ab (vec i64 (+ M N)))) -> (vec i64 N) b)
+(def (p5 M N) ((b (vec i64 N)) (ab (vec i64 (+ M N))) (a (vec i64 M))) -> (vec i64 N) b)
+(def (p6 M N) ((b (vec i64 N)) (a (vec i64 M)) (ab (vec i64 (+ M N)))) -> (vec i64 N) b)
+(def (rev-chain M N) ((ab (vec i64 (+ M N))) (a1 (vec i64 (+ M 1))) (a (vec i64 M)) (b (vec i64 N))) -> (vec i64 N)
+  b)
+
+(def as-any (x) x)
+
+(def main () -> i64
+  (let* ((a (vec 1 2))
+         (b (vec 3 4 5))
+         (ab (vec 1 2 3 4 5))
+         ((r1 (vec i64 3)) (p1 ab a b))
+         ((r2 (vec i64 3)) (p2 ab b a))
+         ((r3 (vec i64 3)) (p3 a ab b))
+         ((r4 (vec i64 3)) (p4 a b ab))
+         ((r5 (vec i64 3)) (p5 b ab a))
+         ((r6 (vec i64 3)) (p6 b a ab))
+         ((r7 (vec i64 4)) (rev-chain (vec 1 2 3 4 5 6) (vec 1 2 3) (as-any (vec 1 2)) (as-any (vec 1 2 3 4)))))
+    (+ (len r1) (+ (len r2) (+ (len r3) (+ (len r4) (+ (len r5) (+ (len r6) (len r7)))))))))

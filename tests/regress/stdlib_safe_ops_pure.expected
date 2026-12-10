@@ -1,0 +1,1 @@
+(7 nil 5 nil 42 nil 42 nil 88 #(ok ((a 1 #(2 3)))) #(err "Unclosed '(' or '#(' or dangling quote") #(err "Unterminated string literal") #(err "Unterminated |symbol|") #(err "Unexpected ')'") #(err "Dangling quote before ')'") #(err "Dotted pair syntax not allowed inside vector literal"))

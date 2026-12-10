@@ -1,0 +1,2033 @@
+;;; xa_run.aln -- Standalone Zero-Libc Native Alien Script Runner (build/alien-run)
+;;; Compiles and executes Alien scripts with zero-fork warm SHA-256 caching and verbatim arg forwarding.
+;;; Self-contained (no imports), pure-by-default v2 compliant, 100% tail-recursive.
+;;; Disjoint xar-* helper prefix + exported (def xa-cli-main () ...) standalone entrypoint.
+
+;; ---------------------------------------------------------------------------
+;; Pure Hygienic Result-Chaining Macros
+;; ---------------------------------------------------------------------------
+
+;; Short-circuiting Result binder: (t . val) binds val; (nil . err) returns early.
+(defmacro xar-let-ok (bnds &rest body)
+  (if (null bnds)
+    (if (null (cdr body)) (car body) `(progn ,@body))
+    (let ((b (car bnds)))
+      `(let ((res# ,(nth 1 b)))
+         (if (null (car res#))
+           res#
+           (let ((,(car b) (cdr res#)))
+             (xar-let-ok ,(cdr bnds) ,@body)))))))
+
+;; Result binder invoking custom error handler (evar ebody) on (nil . err).
+(defmacro xar-let-ok-with (err-spec bnds &rest body)
+  (if (null bnds)
+    (if (null (cdr body)) (car body) `(progn ,@body))
+    (let ((b (car bnds))
+          (evar (car err-spec))
+          (ebody (cadr err-spec)))
+      `(let ((res# ,(nth 1 b)))
+         (if (null (car res#))
+           (let ((,evar (cdr res#)))
+             ,ebody)
+           (let ((,(car b) (cdr res#)))
+             (xar-let-ok-with ,err-spec ,(cdr bnds) ,@body)))))))
+
+;; Tagged-error binder invoking custom error handler (evar ebody) on ('err . msg).
+(defmacro xar-let-err-with (err-spec bnds &rest body)
+  (if (null bnds)
+    (if (null (cdr body)) (car body) `(progn ,@body))
+    (let ((b (car bnds))
+          (evar (car err-spec))
+          (ebody (cadr err-spec)))
+      `(let ((res# ,(nth 1 b)))
+         (if (eq (car res#) 'err)
+           (let ((,evar (cdr res#)))
+             ,ebody)
+           (let ((,(car b) (cdr res#)))
+             (xar-let-err-with ,err-spec ,(cdr bnds) ,@body)))))))
+
+;; ---------------------------------------------------------------------------
+;; Self-Test Assertion Macros over #(rc out err elapsed-ns) child results
+;; ---------------------------------------------------------------------------
+
+;; Run a child alien-run with the shared BASE command prefix followed by the given arguments.
+(defmacro xar-m-st-run (base &rest args)
+  `(xar-st-exec (append ,base (list ,@args))))
+
+;; True when a child run exited 0.
+(defmacro xar-m-rc0 (r)
+  `(fx= (vec-get-or ,r 0 1) 0))
+
+;; True when a child run exited 0 and printed exactly OUT on stdout.
+(defmacro xar-m-ok-out (r out)
+  `(and (fx= (vec-get-or ,r 0 1) 0) (equal (vec-get-or ,r 1 "") ,out)))
+
+;; True when a child run failed with a nonzero exit and its stderr mentions SUB.
+(defmacro xar-m-fail-has (r sub)
+  `(and (not (fx= (vec-get-or ,r 0 0) 0)) (xar-str-contains-p (vec-get-or ,r 2 "") ,sub)))
+
+;; Run a child alien-run like `xar-m-st-run`, but from working directory DIR (with CDPATH cleared).
+(defmacro xar-m-st-run-in (dir base &rest args)
+  `(xar-st-exec (append (list "/bin/sh" "-c" "CDPATH=; cd -- \"$1\" && shift && exec -- \"$@\"" "_" ,dir) ,base (list ,@args))))
+
+;; A child run's stdout with one trailing newline stripped (e.g. a `--build-only` binary path).
+(defmacro xar-m-out1 (r)
+  `(xar-strip-one-nl (vec-get-or ,r 1 "")))
+
+;; True when every listed child run failed with a nonzero exit and mentions SUB on stderr.
+(defmacro xar-m-all-fail-has (sub &rest rs)
+  (if (null (cdr rs))
+    `(xar-m-fail-has ,(car rs) ,sub)
+    `(and (xar-m-fail-has ,(car rs) ,sub) (xar-m-all-fail-has ,sub ,@(cdr rs)))))
+
+;; Render a child run's exit code (-1 when absent) for failure diagnostics.
+(defmacro xar-m-rc-str (r)
+  `(str (vec-get-or ,r 0 -1)))
+
+;; ---------------------------------------------------------------------------
+;; Type Aliases
+;; ---------------------------------------------------------------------------
+
+;; List of strings (CLI arguments, path segments, module names).
+(type xar-StrList (list str))
+
+;; CLI option map storing boolean flags, optional string paths, and forwarded arg lists.
+(type xar-Opts (map str any))
+
+;; Set of string names backed by a bool-valued map.
+(type xar-StrSet (map str bool))
+
+;; Boolean-tagged result pair: (t . value) on success or (nil . error-message) on failure.
+(type xar-Result (pair bool any))
+
+;; Symbol-tagged result pair: ('ok . value), ('err . msg), ('sec . msg), or ('missing . nil).
+(type xar-TagResult (pair sym any))
+
+;; Tagged tuple vector returned by compilation or self-test helpers.
+(type xar-VecRes (vec any))
+
+;; ---------------------------------------------------------------------------
+;; Output, Exit Code & Diagnostic Helpers
+;; ---------------------------------------------------------------------------
+
+;; Build an internal shell command without inherited Bash options.
+(def xar-shell-argv ((args xar-StrList)) -> xar-StrList
+  (append (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c") args))
+
+;; Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
+(def xar-write-stdout ((s str)) -> any (!io !try)
+  (if (fx= (len s) 0)
+    nil
+    (let ((_r (xa-try (lambda () (write-stdout s)))))
+      nil)))
+
+;; Build an argv invoking /bin/sh -c with SHELLOPTS and BASHOPTS stripped so caller shell options cannot alter internal helpers.
+(def xar-safe-sh-argv ((script str) (args xar-StrList)) -> xar-StrList
+  (cons "/usr/bin/env" (cons "-u" (cons "SHELLOPTS" (cons "-u" (cons "BASHOPTS" (cons "/bin/sh" (cons "-c" (cons script args)))))))))
+
+;; Write non-empty raw bytes to fd 2 without adding a trailing newline (zero-fork print-err when LF-terminated).
+(def xar-print-err-raw ((s str) (n i64)) -> any (!io !fs-ro !exec !try)
+  (if (fx= (at s (fx- n 1)) 10)
+    (print-err (sub s 0 (fx- n 1)))
+    (let* ((cat-bin (if (xar-executable-p "/usr/bin/cat") "/usr/bin/cat" "/bin/cat"))
+           (cmd (xar-shell-argv (list (cat "exec " cat-bin " >&2"))))
+           (sp (xa-try (lambda () (proc-spawn cmd)))))
+      (if (not (eq (at sp 0) 'ok))
+        (print-err s)
+        (let* ((h (at sp 1))
+               (wr (xa-try (lambda () (progn (proc-write h s) (proc-write h nil) t))))
+               (_cl (if (eq (at wr 0) 'ok) nil (xa-try (lambda () (proc-write h nil)))))
+               (wt (xa-try (lambda () (proc-wait h)))))
+          (if (and (eq (at wr 0) 'ok) (eq (at wt 0) 'ok) (fx= (at wt 1) 0))
+            nil
+            (print-err s)))))))
+
+;; Write non-empty text to stderr when /dev/stderr exists, falling back to stdout otherwise.
+(def xar-write-stderr ((s str)) -> any (!io !fs-ro !exec !try)
+  (let ((n (len s)))
+    (cond
+      ((fx= n 0) nil)
+      ((not (null (xar-try-stat "/dev/stderr"))) (xar-print-err-raw s n))
+      (t (xar-write-stdout s)))))
+
+;; Relay captured child stdout and stderr faithfully without adding spurious blank lines or trailing newlines.
+(def xar-forward-io ((out str) (err str)) -> any (!io !fs-ro !exec !try)
+  (progn
+    (xar-write-stdout out)
+    (xar-write-stderr err)
+    nil))
+
+;; Convert negative signal exit codes from sys-exec into standard POSIX 128+sig status codes.
+(def xar-norm-rc ((rc i64)) -> i64
+  (if (fx< rc 0)
+    (fx+ 128 (fx- 0 rc))
+    rc))
+
+;; Print an alien-run error line to stderr and return the requested process exit code.
+(def xar-err ((msg str) (code i64)) -> i64 (!io !fs-ro !exec !try)
+  (progn
+    (xar-write-stderr (cat "alien-run: error: " msg "\n"))
+    code))
+
+;; ---------------------------------------------------------------------------
+;; String, Hex, SHA-256 & Path Helpers (100% tail-recursive)
+;; ---------------------------------------------------------------------------
+
+;; Encode a 4-bit nibble (0..15) as a lowercase hexadecimal ASCII byte.
+(def xar-hex-nibble ((v i64)) -> str
+  (if (fx< v 10)
+    (bytes-byte (fx+ 48 v))
+    (bytes-byte (fx+ 87 v))))
+
+;; Decode a lowercase hexadecimal ASCII byte into 0..15, or -1 if invalid.
+(def xar-hex-val (c)
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t -1)))
+
+;; Tail-recursively convert a raw byte string into a lowercase hexadecimal string.
+(def xar-bytes-to-hex-loop ((b str) (i i64) (n i64) (acc xar-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (at b i)))
+      (xar-bytes-to-hex-loop b (fx+ i 1) n
+        (cons (xar-hex-nibble (fxand c 15))
+              (cons (xar-hex-nibble (fxand (fxshr c 4) 15)) acc))))))
+
+;; Compute the lowercase 64-character hexadecimal SHA-256 digest of a byte string using builtin sha256.
+(def xar-sha256-hex ((s str)) -> str
+  (let ((raw (sha256 s)))
+    (xar-bytes-to-hex-loop raw 0 (len raw) nil)))
+
+;; Test whether an ASCII byte code is a lowercase hexadecimal digit ('0'-'9' or 'a'-'f').
+(def xar-hex-char-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 97) (fx<= c 102))))
+
+;; Test whether an ASCII byte code is a decimal digit ('0'-'9').
+(def xar-digit-byte-p ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 57)))
+
+;; Tail-recursively verify that every byte of a string satisfies a checked byte predicate.
+(def xar-str-all-bytes-loop ((s str) (i i64) (n i64) (pred (fn (i64) bool))) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((pred (at s i)) (xar-str-all-bytes-loop s (fx+ i 1) n pred))
+    (t nil)))
+
+;; Validate that a string is a well-formed 64-character lowercase hexadecimal SHA-256 digest.
+(def xar-hex64-p ((s any)) -> bool
+  (and (stringp s)
+       (fx= (len s) 64)
+       (xar-str-all-bytes-loop s 0 64 xar-hex-char-p)))
+
+;; Identify unsafe ASCII control bytes (NUL..US including CR/LF/TAB, plus DEL) rejected in paths and flags.
+(def xar-bad-ctrl-byte-p ((cc i64)) -> bool
+  (or (fx< cc 32) (fx= cc 127)))
+
+;; Reject ASCII control bytes without going through generic sequence indexing.
+(def xar-has-bad-ctrl-loop ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xar-bad-ctrl-byte-p (byte s i)) t)
+    (t (xar-has-bad-ctrl-loop s (fx+ i 1) n))))
+
+;; Return true if a string contains any unsafe control byte.
+(def xar-has-bad-ctrl-p ((s any)) -> bool
+  (if (null s)
+    nil
+    (xar-has-bad-ctrl-loop s 0 (len s))))
+
+;; Strip at most one trailing LF byte without altering leading or trailing spaces in filenames.
+(def xar-strip-one-nl ((s any)) -> str
+  (if (null s)
+    ""
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (at s (fx- n 1)) 10))
+        (sub s 0 (fx- n 1))
+        s))))
+
+;; Validate that a string is a non-empty unsigned ASCII decimal integer.
+(def xar-uint-str-p ((s any)) -> bool
+  (and (stringp s)
+       (fx> (len s) 0)
+       (xar-str-all-bytes-loop s 0 (len s) xar-digit-byte-p)))
+
+;; Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
+(def xar-ws-byte-p ((cc i64)) -> bool
+  (or (fx= cc 32) (fx= cc 9) (fx= cc 10) (fx= cc 13)))
+
+;; Retreat past trailing ASCII whitespace to find the trimmed exclusive end index.
+(def xar-trim-right ((s str) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx<= hi lo) lo)
+    ((xar-ws-byte-p (at s (fx- hi 1))) (xar-trim-right s lo (fx- hi 1)))
+    (t hi)))
+
+;; Strip leading and trailing ASCII whitespace, returning empty string for nil.
+(def xar-trim ((s any)) -> str
+  (if (null s)
+    ""
+    (let* ((n (len s))
+           (lo (bytes-skip-ws s 0))
+           (hi (xar-trim-right s lo n)))
+      (sub s lo hi))))
+
+;; Scan backward to find the last '/' separator in a path, or -1 if none.
+(def xar-last-slash ((s str) (i i64)) -> i64
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (at s i) 47) i)
+    (t (xar-last-slash s (fx- i 1)))))
+
+;; Strip trailing slashes from a POSIX path while preserving root "/".
+(def xar-strip-trailing-slashes ((path str) (hi i64)) -> str
+  (if (and (fx> hi 1) (fx= (at path (fx- hi 1)) 47))
+    (xar-strip-trailing-slashes path (fx- hi 1))
+    (sub path 0 hi)))
+
+;; Return the parent directory portion of a POSIX path.
+(def xar-dirname ((path any)) -> str
+  (if (or (null path) (fx= (len path) 0))
+    "."
+    (let* ((clean (xar-strip-trailing-slashes path (len path)))
+           (n (len clean))
+           (idx (xar-last-slash clean (fx- n 1))))
+      (cond
+        ((fx< idx 0) ".")
+        ((fx= idx 0) "/")
+        (t (sub clean 0 idx))))))
+
+;; Return the final path component of a POSIX path after stripping trailing slashes.
+(def xar-basename ((path any)) -> str
+  (if (or (null path) (fx= (len path) 0))
+    ""
+    (let* ((clean (xar-strip-trailing-slashes path (len path)))
+           (n (len clean))
+           (idx (xar-last-slash clean (fx- n 1))))
+      (if (fx< idx 0)
+        clean
+        (sub clean (fx+ idx 1) n)))))
+
+;; Join a directory and child entry name with a single slash separator.
+(def xar-path-join ((dir str) (name str)) -> str
+  (let ((n (len dir)))
+    (cond
+      ((fx= n 0) name)
+      ((fx= (at dir -1) 47) (cat dir name))
+      (t (cat dir "/" name)))))
+
+;; Check whether a path is non-empty and starts with '/'.
+(def xar-abs-path-p ((p any)) -> bool
+  (and (not (null p)) (fx> (len p) 0) (fx= (at p 0) 47)))
+
+;; Prefix a bare filename with "./" so execve and downstream tools never mistake it for a PATH lookup or flag.
+(def xar-explicit-path ((p any)) -> any
+  (if (or (null p) (fx= (len p) 0) (fx>= (xar-last-slash p (fx- (len p) 1)) 0))
+    p
+    (cat "./" p)))
+
+;; Test whether a CLI token begins with '-'.
+(def xar-starts-with-dash-p ((s any)) -> bool
+  (and (not (null s)) (fx> (len s) 0) (fx= (at s 0) 45)))
+
+;; Compare needle bytes against haystack starting at pos.
+(def xar-match-at-loop ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
+  (cond
+    ((fx>= j nlen) t)
+    ((fx= (at hay (fx+ pos j)) (at needle j))
+     (xar-match-at-loop hay pos needle (fx+ j 1) nlen))
+    (t nil)))
+
+;; Return true if needle occurs anywhere inside haystack.
+(def xar-str-contains-p ((hay any) (needle any)) -> bool
+  (and (not (null hay)) (not (null needle)) (fx>= (string-find hay needle 0) 0)))
+
+;; Test list membership by structural equality.
+(def (xar-str-list-contains-p a) ((xs (list a)) (target a)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) target) t)
+    (t (xar-str-list-contains-p (cdr xs) target))))
+
+;; Format a nanosecond duration as milliseconds rounded to one decimal place.
+(def xar-format-ms ((dt-ns i64)) -> str
+  (let* ((safe-dt (if (< dt-ns 0) 0 dt-ns))
+         (tenths (/ (+ safe-dt 50000) 100000))
+         (whole (/ tenths 10))
+         (frac (mod tenths 10)))
+    (cat (str whole) "." (str frac))))
+
+;; Lowercase the first character of a parse-lisp error message for consistent formatting.
+(def xar-lc-first ((msg any)) -> any
+  (if (and (stringp msg) (fx> (len msg) 0))
+    (cat (string-downcase (sub msg 0 1)) (sub msg 1 (len msg)))
+    msg))
+
+;; Split a path into non-empty segments without allocating for repeated slashes.
+(def xar-split-slashes-loop ((s str) (start i64) (n i64) (acc xar-StrList)) -> xar-StrList
+  (if (fx>= start n)
+    (reverse acc)
+    (let ((hit (bytes-find-byte s start 47)))
+      (cond
+        ((fx< hit 0) (reverse (cons (sub s start n) acc)))
+        ((fx= hit start) (xar-split-slashes-loop s (fx+ start 1) n acc))
+        (t (xar-split-slashes-loop s (fx+ hit 1) n (cons (sub s start hit) acc)))))))
+
+;; Split a POSIX path on '/' while omitting empty segments and preserving spaces inside segments.
+(def xar-split-slashes (s)
+  (if (null s) nil (xar-split-slashes-loop s 0 (len s) nil)))
+
+;; Check whether a segment list contains "." or ".." dot-traversal segments.
+(def xar-has-dot-seg-p (segs)
+  (cond
+    ((null segs) nil)
+    ((or (equal (car segs) ".") (equal (car segs) "..")) t)
+    (t (xar-has-dot-seg-p (cdr segs)))))
+
+;; ---------------------------------------------------------------------------
+;; Zero-Fork /proc/self Environment & Identity Readers
+;; ---------------------------------------------------------------------------
+
+;; Safely read a file under xa-try, converting runtime I/O errors into (nil . msg).
+(def xar-try-read-file ((path str)) -> xar-Result (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (vec-get-or r 0 'err) 'ok)
+      (cons t (vec-get-or r 1 ""))
+      (let ((ev (vec-get-or r 1 "read error")))
+        (cons nil (cat "cannot read " path ": " (if (stringp ev) ev (format-sexp ev))))))))
+
+;; Safely read a regular file via non-blocking mmap-file under xa-try, returning (t . bytes) or (nil . msg).
+(def xar-try-mmap-file ((path str)) -> xar-Result (!fs-ro !try)
+  (let ((r (xa-try (lambda () (mmap-file path)))))
+    (if (eq (vec-get-or r 0 'err) 'ok)
+      (cons t (vec-get-or r 1 ""))
+      (let ((ev (vec-get-or r 1 "read error")))
+        (cons nil (cat "cannot read " path ": " (if (stringp ev) ev (format-sexp ev))))))))
+
+;; Read /proc/self/environ once for zero-fork environment lookups, returning (t . buf) or nil.
+(def xar-load-proc-env () (!fs-ro !try)
+  (let ((r (xar-try-read-file "/proc/self/environ")))
+    (if (car r) r nil)))
+
+;; Scan NUL-delimited KEY=VAL records in /proc/self/environ for an exact variable name match.
+(def xar-proc-env-find-loop (buf pos n name nlen)
+  (if (fx>= pos n)
+    nil
+    (let* ((nul (bytes-find-byte buf pos 0))
+           (end (if (fx< nul 0) n nul))
+           (elen (fx- end pos)))
+      (if (and (fx> elen nlen)
+               (fx= (at buf (fx+ pos nlen)) 61)
+               (string-eq-at buf pos name))
+        (cons t (sub buf (fx+ pos (fx+ nlen 1)) end))
+        (xar-proc-env-find-loop buf (fx+ end 1) n name nlen)))))
+
+;; Look up an environment variable from cached /proc/self/environ bytes, falling back to /bin/sh if procfs is absent.
+(def xar-getenv (proc-env name) !exec
+  (if (not (null proc-env))
+    (let* ((buf (cdr proc-env))
+           (hit (xar-proc-env-find-loop buf 0 (len buf) name (len name))))
+      (if (null hit) nil (cdr hit)))
+    (let* ((sh-cmd "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"")
+           (ex (sys-exec (xar-safe-sh-argv sh-cmd (list "_" name)) "")))
+      (if (fx= (nth 0 ex) 0) (nth 1 ex) nil))))
+
+;; Split a single line on ASCII space/tab into non-empty tokens for /proc/self/status parsing.
+(def xar-split-ws-loop (s i n start acc)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+    ((or (fx= (at s i) 32) (fx= (at s i) 9))
+     (xar-split-ws-loop s (fx+ i 1) n (fx+ i 1)
+       (if (fx> i start) (cons (sub s start i) acc) acc)))
+    (t (xar-split-ws-loop s (fx+ i 1) n start acc))))
+
+;; Parse Uid: and CapEff: lines from /proc/self/status to identify euid and DAC-bypass capabilities.
+(def xar-parse-proc-status-loop (buf pos n uid-line cap-line)
+  (if (or (fx>= pos n) (and (not (null uid-line)) (not (null cap-line))))
+    (cons uid-line cap-line)
+    (let* ((nl (bytes-find-byte buf pos 10))
+           (end (if (fx< nl 0) n nl))
+           (llen (fx- end pos))
+           (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (cond
+        ((and (null uid-line) (fx>= llen 4) (string-eq-at buf pos "Uid:"))
+         (xar-parse-proc-status-loop buf nxt n (sub buf (fx+ pos 4) end) cap-line))
+        ((and (null cap-line) (fx>= llen 7) (string-eq-at buf pos "CapEff:"))
+         (xar-parse-proc-status-loop buf nxt n uid-line (sub buf (fx+ pos 7) end)))
+        (t (xar-parse-proc-status-loop buf nxt n uid-line cap-line))))))
+
+;; Read /proc/self/status once and return #(ok uid-str unpriv-p), where unpriv-p guarantees kernel DAC enforces 0700/0600 ownership.
+(def xar-load-proc-status () (!fs-ro !try)
+  (let ((r (xar-try-read-file "/proc/self/status")))
+    (if (null (car r))
+      (vec nil nil nil)
+      (let* ((buf (cdr r))
+             (parsed (xar-parse-proc-status-loop buf 0 (len buf) nil nil))
+             (uid-raw (car parsed))
+             (cap-raw (cdr parsed)))
+        (if (or (null uid-raw) (null cap-raw))
+          (vec nil nil nil)
+          (let* ((utoks (xar-split-ws-loop uid-raw 0 (len uid-raw) 0 nil))
+                 (cap-s (xar-trim cap-raw)))
+            (if (or (fx< (length utoks) 4)
+                    (not (xar-uint-str-p (nth 0 utoks)))
+                    (not (xar-uint-str-p (nth 1 utoks)))
+                    (not (xar-uint-str-p (nth 3 utoks)))
+                    (not (fx= (len cap-s) 16))
+                    (not (xar-str-all-bytes-loop cap-s 0 16 xar-hex-char-p)))
+              (vec nil nil nil)
+              (let* ((ruid (nth 0 utoks))
+                     (euid (nth 1 utoks))
+                     (fsuid (nth 3 utoks))
+                     (last-nib (xar-hex-val (at cap-s 15)))
+                     ;; Non-root with matching real/effective/fs UIDs and neither CAP_DAC_OVERRIDE (bit 1) nor CAP_DAC_READ_SEARCH (bit 2).
+                     (unpriv (and (equal ruid euid)
+                                  (equal euid fsuid)
+                                  (not (equal euid "0"))
+                                  (fx>= last-nib 0)
+                                  (fx= (fxand last-nib 6) 0))))
+                (vec t euid unpriv)))))))))
+
+;; Skip k single-space-delimited fields starting at pos within [pos, end), returning the start index of the next field or -1.
+(def xar-skip-spaces-loop (buf pos end k)
+  (cond
+    ((fx<= k 0) pos)
+    ((fx>= pos end) -1)
+    (t
+     (let ((sp (bytes-find-byte buf pos 32)))
+       (if (or (fx< sp 0) (fx>= sp end))
+         -1
+         (xar-skip-spaces-loop buf (fx+ sp 1) end (fx- k 1)))))))
+
+;; Parse a non-empty unsigned decimal integer in buf[pos..end) (at most 15 digits), returning nil on invalid bytes.
+(def xar-parse-uint-slice-loop (buf i end acc)
+  (if (fx>= i end)
+    acc
+    (let ((c (at buf i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xar-parse-uint-slice-loop buf (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
+        nil))))
+
+;; Parse an unsigned fixnum decimal integer from buf[pos..end), or return nil if empty, too long, or non-numeric.
+(def xar-parse-uint-slice (buf pos end)
+  (let ((n (fx- end pos)))
+    (if (or (fx<= n 0) (fx> n 15))
+      nil
+      (xar-parse-uint-slice-loop buf pos end 0))))
+
+;; Test in-place (zero allocations) whether buf[mp-s..mp-e) is a path-boundary prefix of canonical path p.
+(def xar-mount-prefix-at-p (buf mp-s mp-e p plen)
+  (let ((mlen (fx- mp-e mp-s)))
+    (cond
+      ((fx<= mlen 0) nil)
+      ((and (fx= mlen 1) (fx= (at buf mp-s) 47)) (xar-abs-path-p p))
+      ((fx> mlen plen) nil)
+      ((fx= mlen plen) (xar-match-at-loop buf mp-s p 0 mlen))
+      (t (and (fx= (at p mlen) 47) (xar-match-at-loop buf mp-s p 0 mlen))))))
+
+;; Locate the first matching mountinfo separator without accepting any hit past this line.
+;; Extract (fstype . super-options) from the same line, or return nil if malformed.
+(def xar-mountinfo-tail-in-line ((buf str) (pos i64) (end i64))
+  (let ((dash (string-find buf " - " pos)))
+    (if (or (fx< dash 0) (fx> dash (fx- end 3)))
+      nil
+      (let* ((ft-s (fx+ dash 3))
+             (sp1 (bytes-find-byte buf ft-s 32))
+             (ft-e (if (or (fx< sp1 0) (fx> sp1 end)) end sp1)))
+        (if (fx<= ft-e ft-s)
+          nil
+          (let* ((ft (sub buf ft-s ft-e))
+                 (src-s (if (fx< ft-e end) (fx+ ft-e 1) end))
+                 (sp2 (if (fx< src-s end) (bytes-find-byte buf src-s 32) -1))
+                 (sb-s (if (and (fx>= sp2 0) (fx< sp2 end)) (fx+ sp2 1) end))
+                 (sb-opts (if (fx< sb-s end) (sub buf sb-s end) "")))
+            (cons ft sb-opts)))))))
+
+;; Collect all /proc/self/mountinfo entries whose mount point is a path-boundary prefix of p, allocating only for matching lines.
+;; Returns (t . entries) where each entry is #(mid pid mlen opts fstype sb-opts), or (nil . nil) on malformed matching lines.
+(def xar-mount-collect-loop (buf pos n p plen acc)
+  (if (fx>= pos n)
+    (cons t (reverse acc))
+    (let* ((nl (bytes-find-byte buf pos 10))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (mp-s (xar-skip-spaces-loop buf pos end 4)))
+      (if (fx< mp-s 0)
+        (xar-mount-collect-loop buf nxt n p plen acc)
+        (let ((mp-e (bytes-find-byte buf mp-s 32)))
+          (cond
+            ((or (fx< mp-e 0) (fx>= mp-e end))
+             (xar-mount-collect-loop buf nxt n p plen acc))
+            ((not (xar-mount-prefix-at-p buf mp-s mp-e p plen))
+             (xar-mount-collect-loop buf nxt n p plen acc))
+            (t
+             (let* ((sp0 (bytes-find-byte buf pos 32))
+                    (sp1 (if (and (fx>= sp0 0) (fx< sp0 end)) (bytes-find-byte buf (fx+ sp0 1) 32) -1))
+                    (mid (if (and (fx>= sp0 0) (fx< sp0 end)) (xar-parse-uint-slice buf pos sp0) nil))
+                    (pid (if (and (fx>= sp1 0) (fx< sp1 end)) (xar-parse-uint-slice buf (fx+ sp0 1) sp1) nil))
+                    (bs (bytes-find-byte buf mp-s 92))
+                    (has-bs (and (fx>= bs 0) (fx< bs mp-e)))
+                    (opt-s (fx+ mp-e 1))
+                    (opt-e0 (bytes-find-byte buf opt-s 32))
+                    (opt-e (if (or (fx< opt-e0 0) (fx> opt-e0 end)) end opt-e0))
+                    (tail (xar-mountinfo-tail-in-line buf opt-e end)))
+               (if (or (null mid) (null pid) (null tail) has-bs)
+                 (cons nil nil)
+                 (xar-mount-collect-loop buf nxt n p plen
+                   (cons (vec mid pid (fx- mp-e mp-s) (sub buf opt-s opt-e) (car tail) (cdr tail)) acc)))))))))))
+
+;; Test whether any collected mount entry has mount ID equal to target-mid.
+(def xar-mount-has-mid-p (cands target-mid)
+  (cond
+    ((null cands) nil)
+    ((fx= (at (car cands) 0) target-mid) t)
+    (t (xar-mount-has-mid-p (cdr cands) target-mid))))
+
+;; Find the unique root mount entry (mount point "/" with self-parent or parent outside cands), returning nil if absent or ambiguous.
+(def xar-mount-find-root-loop (xs cands root)
+  (if (null xs)
+    root
+    (let* ((m (car xs))
+           (mid (at m 0))
+           (pid (at m 1))
+           (mlen (at m 2)))
+      (if (and (fx= mlen 1)
+               (or (fx= pid mid) (not (xar-mount-has-mid-p cands pid))))
+        (if (not (null root))
+          nil
+          (xar-mount-find-root-loop (cdr xs) cands m))
+        (xar-mount-find-root-loop (cdr xs) cands root)))))
+
+;; Find a unique stacked over-mount child mounted at the exact same mount point as cur (follow_mount step).
+(def xar-mount-find-same-child-loop (xs cur-mid cur-mlen hit)
+  (if (null xs)
+    (if (null hit) (cons 'none nil) (cons 'ok hit))
+    (let ((m (car xs)))
+      (if (and (fx= (at m 1) cur-mid)
+               (fx= (at m 2) cur-mlen)
+               (not (fx= (at m 0) cur-mid)))
+        (if (not (null hit))
+          (cons 'ambig nil)
+          (xar-mount-find-same-child-loop (cdr xs) cur-mid cur-mlen m))
+        (xar-mount-find-same-child-loop (cdr xs) cur-mid cur-mlen hit)))))
+
+;; Find the unique direct child of cur at the shallowest strictly deeper prefix of p (matching Linux VFS left-to-right lookup).
+(def xar-mount-find-shallow-child-loop (xs cur-mid cur-mlen best best-mlen ambig)
+  (if (null xs)
+    (cond
+      (ambig (cons 'ambig nil))
+      ((null best) (cons 'none nil))
+      (t (cons 'ok best)))
+    (let* ((m (car xs))
+           (mlen (at m 2)))
+      (if (and (fx= (at m 1) cur-mid) (fx> mlen cur-mlen))
+        (cond
+          ((fx< mlen best-mlen)
+           (xar-mount-find-shallow-child-loop (cdr xs) cur-mid cur-mlen m mlen nil))
+          ((fx= mlen best-mlen)
+           (xar-mount-find-shallow-child-loop (cdr xs) cur-mid cur-mlen best best-mlen t))
+          (t (xar-mount-find-shallow-child-loop (cdr xs) cur-mid cur-mlen best best-mlen ambig)))
+        (xar-mount-find-shallow-child-loop (cdr xs) cur-mid cur-mlen best best-mlen ambig)))))
+
+;; Walk the Linux VFS mount tree from root to the active mount covering p, failing closed on ambiguity or cycles.
+(def xar-mount-walk-loop (cur cands steps)
+  (if (fx> steps 256)
+    nil
+    (let ((same (xar-mount-find-same-child-loop cands (at cur 0) (at cur 2) nil)))
+      (cond
+        ((eq (car same) 'ambig) nil)
+        ((eq (car same) 'ok) (xar-mount-walk-loop (cdr same) cands (fx+ steps 1)))
+        (t
+         (let ((nxt (xar-mount-find-shallow-child-loop cands (at cur 0) (at cur 2) nil 2147483647 nil)))
+           (cond
+             ((eq (car nxt) 'ambig) nil)
+             ((eq (car nxt) 'none) cur)
+             (t (xar-mount-walk-loop (cdr nxt) cands (fx+ steps 1))))))))))
+
+;; Resolve the active mountinfo entry #(mid pid mlen opts fstype sb-opts) covering canon-path respecting over-mounts, or nil on error.
+(def xar-mount-resolve (mnt-buf canon-path)
+  (if (or (null mnt-buf) (not (xar-abs-path-p canon-path))
+          (xar-has-bad-ctrl-p canon-path)
+          (xar-str-contains-p canon-path " ")
+          (xar-str-contains-p canon-path "\\"))
+    nil
+    (let ((col (xar-mount-collect-loop mnt-buf 0 (len mnt-buf) canon-path (len canon-path) nil)))
+      (if (null (car col))
+        nil
+        (let* ((cands (cdr col))
+               (root (xar-mount-find-root-loop cands cands nil)))
+          (if (null root)
+            nil
+            (xar-mount-walk-loop root cands 0)))))))
+
+;; Read /proc/self/mountinfo raw bytes once with zero forks for fast on-demand mount lookups.
+(def xar-load-mountinfo () (!fs-ro !try)
+  (let ((r (xar-try-read-file "/proc/self/mountinfo")))
+    (if (car r) (cdr r) nil)))
+
+;; Check whether a comma-separated mount option string contains an exact option token (e.g. "noexec").
+(def xar-mount-has-opt-loop (opts pos n target tlen)
+  (if (fx>= pos n)
+    nil
+    (let* ((comma (bytes-find-byte opts pos 44))
+           (end (if (fx< comma 0) n comma))
+           (olen (fx- end pos))
+           (nxt (if (fx< comma 0) n (fx+ comma 1))))
+      (if (and (fx= olen tlen) (xar-match-at-loop opts pos target 0 tlen))
+        t
+        (xar-mount-has-opt-loop opts nxt n target tlen)))))
+
+;; Identify standard local Linux filesystems where kernel POSIX DAC strictly enforces mode 0700/0600 ownership.
+(def xar-posix-dac-fstype-p (ft)
+  (or (equal ft "ext4") (equal ft "btrfs") (equal ft "xfs") (equal ft "tmpfs")
+      (equal ft "ext3") (equal ft "ext2") (equal ft "ramfs") (equal ft "zfs")
+      (equal ft "f2fs") (equal ft "jfs") (equal ft "bcachefs") (equal ft "reiserfs")
+      (equal ft "overlay")))
+
+;; Return true only when mountinfo confirms path's active mount resides on a strict POSIX-DAC local filesystem.
+(def xar-posix-dac-mount-p (mnt-buf canon-path)
+  (let ((hit (xar-mount-resolve mnt-buf canon-path)))
+    (if (null hit)
+      nil
+      (xar-posix-dac-fstype-p (at hit 4)))))
+
+;; Return true only when mountinfo confirms path's active mount does not carry the noexec option.
+(def xar-mount-exec-ok-p (mnt-buf canon-path)
+  (let ((hit (xar-mount-resolve mnt-buf canon-path)))
+    (if (null hit)
+      nil
+      (let ((opts (at hit 3))
+            (sb-opts (at hit 5)))
+        (and (not (xar-mount-has-opt-loop opts 0 (len opts) "noexec" 6))
+             (not (xar-mount-has-opt-loop sb-opts 0 (len sb-opts) "noexec" 6)))))))
+
+;; ---------------------------------------------------------------------------
+;; Zero-Fork Filesystem, Symlink Security & Tool Discovery Helpers
+;; ---------------------------------------------------------------------------
+
+;; Check whether a sys-stat or sys-lstat tuple represents a regular file (S_IFREG).
+(def xar-reg-stat-p (st)
+  (and (not (null st))
+       (not (nth 3 st))
+       (fx= (fxand (nth 2 st) 61440) 32768)))
+
+;; Check whether a sys-stat or sys-lstat tuple represents a directory (S_IFDIR).
+(def xar-dir-stat-p (st)
+  (and (not (null st))
+       (not (null (nth 3 st)))
+       (fx= (fxand (nth 2 st) 61440) 16384)))
+
+;; Check whether a sys-lstat tuple represents a symbolic link (S_IFLNK).
+(def xar-symlink-stat-p (st)
+  (and (not (null st))
+       (fx= (fxand (nth 2 st) 61440) 40960)))
+
+;; Probe sys-stat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so runner checks print clean diagnostics.
+(def xar-try-stat ((path str)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-stat path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Probe sys-lstat under xa-try, returning nil on I/O errors (e.g. EACCES, ELOOP) so symlink/path checks fail closed.
+(def xar-try-lstat ((path str)) -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-lstat path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Check via sys-stat that a path exists and is a regular file (S_IFREG).
+(def xar-regular-file-p ((path str)) -> bool (!fs-ro !try)
+  (xar-reg-stat-p (xar-try-stat path)))
+
+;; Check via sys-stat that a path exists and is a directory.
+(def xar-dir-p ((path str)) -> bool (!fs-ro !try)
+  (xar-dir-stat-p (xar-try-stat path)))
+
+;; Check via sys-stat that a non-directory path has at least one execute permission bit.
+(def xar-executable-p ((path str)) -> bool (!fs-ro !try)
+  (let ((st (xar-try-stat path)))
+    (and (not (null st))
+         (not (nth 3 st))
+         (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Verify via sanitized shell test -x that the current user actually has execute permission on path.
+(def xar-exec-ok-slow-p ((path str)) -> bool !exec
+  (fx= (nth 0 (sys-exec (xar-safe-sh-argv "IFS=' \t\n'; set -f; unset -f '[' test 2>/dev/null; [ -x \"$1\" ]" (list "_" path)) "")) 0))
+
+;; Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
+(def xar-exec-ok-p ((path str) (mnts any)) -> bool (!fs-ro !exec !try)
+  (let ((st (xar-try-stat path)))
+    (cond
+      ((not (xar-reg-stat-p st)) nil)
+      ((fx= (fxand (nth 2 st) 73) 0) nil)
+      ((fx= (fxand (nth 2 st) 73) 73)
+       (let ((rp (xar-realpath path)))
+         (if (and (not (null rp)) (xar-mount-exec-ok-p mnts rp))
+           t
+           (xar-exec-ok-slow-p path))))
+      (t (xar-exec-ok-slow-p path)))))
+
+;; Read physical current working directory via sys-getcwd under xa-try, returning nil on error.
+(def xar-try-getcwd () -> any (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-getcwd)))))
+    (if (and (eq (vec-get-or r 0 'err) 'ok) (xar-abs-path-p (vec-get-or r 1 nil)))
+      (vec-get-or r 1 nil)
+      nil)))
+
+;; Iteratively resolve path segments from root '/', enforcing intermediate directory existence, trailing-slash directory semantics, and following symlinks up to 40 hops.
+(def xar-realpath-loop ((cur str) (segs xar-StrList) (hops i64) (want-dir bool)) -> any (!fs-ro !try)
+  (cond
+    ((fx> hops 40) nil)
+    ((null segs)
+     (if (and want-dir (not (xar-dir-stat-p (xar-try-lstat cur))))
+       nil
+       cur))
+    (t
+     (let ((seg (car segs))
+           (rem (cdr segs)))
+       (cond
+         ((or (equal seg "") (equal seg "."))
+          (xar-realpath-loop cur rem hops want-dir))
+         ((equal seg "..")
+          (if (not (xar-dir-stat-p (xar-try-lstat cur)))
+            nil
+            (xar-realpath-loop (xar-dirname cur) rem hops want-dir)))
+         (t
+          (let* ((next (xar-path-join cur seg))
+                 (st (xar-try-lstat next)))
+            (cond
+              ((xar-symlink-stat-p st)
+               (let ((tgt (sys-readlink next)))
+                 (if (or (null tgt) (fx= (len tgt) 0) (xar-has-bad-ctrl-p tgt))
+                   nil
+                   (let* ((ttrail (and (fx> (len tgt) 1) (fx= (at tgt (fx- (len tgt) 1)) 47)))
+                          (nwant (if (null rem) (or want-dir ttrail) want-dir))
+                          (tsegs (xar-split-slashes tgt)))
+                     (if (xar-abs-path-p tgt)
+                       (xar-realpath-loop "/" (append tsegs rem) (fx+ hops 1) nwant)
+                       (xar-realpath-loop cur (append tsegs rem) (fx+ hops 1) nwant))))))
+              ((null rem)
+               (if (and want-dir (not (xar-dir-stat-p st)))
+                 nil
+                 next))
+              ((xar-dir-stat-p st)
+               (xar-realpath-loop next rem hops want-dir))
+              (t nil)))))))))
+
+;; Resolve canonical absolute path with zero subprocess forks using sys-getcwd, sys-lstat, and sys-readlink.
+(def xar-realpath ((path any)) -> any (!fs-ro !try)
+  (if (or (null path) (fx= (len path) 0) (xar-has-bad-ctrl-p path))
+    nil
+    (let ((want-dir (and (fx> (len path) 1) (fx= (at path (fx- (len path) 1)) 47))))
+      (if (xar-abs-path-p path)
+        (xar-realpath-loop "/" (xar-split-slashes path) 0 want-dir)
+        (let ((cwd (xar-try-getcwd)))
+          (if (null cwd)
+            nil
+            (xar-realpath-loop "/" (xar-split-slashes (xar-path-join cwd path)) 0 want-dir)))))))
+
+;; Return POSIX logical CWD ($PWD when valid existing directory resolving to physical CWD, else sys-getcwd) with zero forks.
+(def xar-logical-cwd ((proc-env any)) -> any (!fs-ro !exec !try)
+  (let ((phys (xar-try-getcwd)))
+    (if (null phys)
+      nil
+      (let ((pwd-raw (xar-getenv proc-env "PWD")))
+        (if (and (not (null pwd-raw))
+                 (xar-abs-path-p pwd-raw)
+                 (not (xar-has-bad-ctrl-p pwd-raw)))
+          (let ((pwd-clean (xar-strip-trailing-slashes pwd-raw (len pwd-raw))))
+            (if (and (not (xar-has-dot-seg-p (xar-split-slashes pwd-clean)))
+                     (xar-dir-p pwd-clean)
+                     (equal (xar-realpath pwd-clean) phys))
+              pwd-clean
+              phys))
+          phys)))))
+
+;; Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
+(def xar-walk-abs-symlink-stack ((segs xar-StrList) (stk xar-StrList)) -> any (!fs-ro !try)
+  (if (null segs)
+    nil
+    (let ((seg (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal seg "") (equal seg "."))
+         (xar-walk-abs-symlink-stack rem stk))
+        ((equal seg "..")
+         (xar-walk-abs-symlink-stack rem (if (null stk) nil (cdr stk))))
+        (t
+         (let* ((next (if (null stk) (cat "/" seg) (cat (car stk) "/" seg)))
+                (st (xar-try-lstat next)))
+           (if (xar-symlink-stat-p st)
+             (let ((os (if (null stk) (xar-apple-os-symlink-target next) nil)))
+               (if (null os)
+                 next
+                 (xar-walk-abs-symlink-stack rem (list os "/private"))))
+             (xar-walk-abs-symlink-stack rem (cons next stk)))))))))
+
+;; Incrementally walk a relative path's segments with a normalized stack (preserving leading '..'), lstat-checking every pushed component before '..' can pop it.
+(def xar-walk-rel-symlink-stack ((segs xar-StrList) (stk any)) -> any (!fs-ro !try)
+  (if (null segs)
+    nil
+    (let ((seg (car segs))
+          (rem (cdr segs)))
+      (cond
+        ((or (equal seg "") (equal seg "."))
+         (xar-walk-rel-symlink-stack rem stk))
+        ((equal seg "..")
+         (if (and (not (null stk)) (not (equal (car (car stk)) "..")))
+           (xar-walk-rel-symlink-stack rem (cdr stk))
+           (let ((next (if (null stk) ".." (cat (cdr (car stk)) "/.."))))
+             (xar-walk-rel-symlink-stack rem (cons (cons ".." next) stk)))))
+        (t
+         (let* ((next (if (null stk) seg (cat (cdr (car stk)) "/" seg)))
+                (st (xar-try-lstat next)))
+           (if (xar-symlink-stat-p st)
+             next
+             (xar-walk-rel-symlink-stack rem (cons (cons seg next) stk)))))))))
+
+;; Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot evade symlink guards.
+(def xar-check-abs-symlink-hit ((abs-path str)) -> any (!fs-ro !try)
+  (xar-walk-abs-symlink-stack (xar-split-slashes abs-path) nil))
+
+;; Check every incrementally-pushed prefix of a relative path without prepending $PWD.
+(def xar-check-rel-symlink-hit ((rel-path str)) -> any (!fs-ro !try)
+  (xar-walk-rel-symlink-stack (xar-split-slashes rel-path) nil))
+
+;; Walk prefix components of a read-only module or --lib-dir path via sys-lstat without prepending $PWD for relative paths.
+(def xar-mod-path-symlink-hit ((path any)) -> any (!fs-ro !try)
+  (cond
+    ((or (null path) (fx= (len path) 0)) nil)
+    ((xar-has-bad-ctrl-p path) path)
+    (t
+     (let ((clean (xar-strip-trailing-slashes path (len path))))
+       (if (xar-abs-path-p clean)
+         (xar-check-abs-symlink-hit clean)
+         (xar-check-rel-symlink-hit clean))))))
+
+;; Walk every prefix component of a writable cache path (expanding logical $PWD for relative paths) via sys-lstat and return the first symlink found.
+(def xar-path-symlink-hit ((path any) (proc-env any)) -> any (!fs-ro !exec !try)
+  (cond
+    ((or (null path) (fx= (len path) 0)) nil)
+    ((xar-has-bad-ctrl-p path) path)
+    (t
+     (let ((clean (xar-strip-trailing-slashes path (len path))))
+       (if (xar-abs-path-p clean)
+         (xar-check-abs-symlink-hit clean)
+         (let ((lcwd (xar-logical-cwd proc-env)))
+           (if (null lcwd)
+             path
+             (xar-check-abs-symlink-hit (xar-path-join lcwd clean)))))))))
+
+;; Return the canonical absolute path of the running executable via sys-readlink on /proc/self/exe; without /proc
+;; (macOS) fall back to argv0 when absolute or containing '/' (`build/alien-run`, canonicalized against the CWD).
+(def xar-real-self-exe ((argv0 str)) -> str (!fs-ro !try)
+  (let ((lnk (sys-readlink "/proc/self/exe")))
+    (cond
+      ((and (not (null lnk)) (fx> (len lnk) 1) (xar-abs-path-p lnk)) lnk)
+      ((xar-abs-path-p argv0)
+       (let ((rp (xar-realpath argv0)))
+         (if (not (null rp)) rp argv0)))
+      ((and (fx> (len argv0) 0) (fx>= (string-find argv0 "/" 0) 0))
+       (let ((rp (xar-realpath argv0)))
+         (if (and (stringp rp) (xar-abs-path-p rp)) rp "")))
+      (t ""))))
+
+;; Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
+;; every macOS install ships is a regular file, so every Linux code path stays unchanged.
+(def xar-host-is-macos-p () -> bool (!fs-ro !try)
+  (and (null (xar-try-lstat "/proc/self"))
+       (xar-regular-file-p "/System/Library/CoreServices/SystemVersion.plist")))
+
+;; Physical directory ("/private/tmp" or "/private/var") behind the two root-owned Apple OS symlinks /tmp and /var
+;; on a macOS host, or nil for every other path, link target or host (which the symlink guards keep refusing).
+(def xar-apple-os-symlink-target ((p str)) -> any (!fs-ro !try)
+  (if (and (or (equal p "/tmp") (equal p "/var")) (xar-host-is-macos-p))
+    (let* ((r (xa-try (lambda () (sys-readlink p))))
+           (tg (if (eq (at r 0) 'ok) (at r 1) nil))
+           (phys (cat "/private" p)))
+      (if (and (stringp tg)
+               (or (equal tg (cat "private" p)) (equal tg phys))
+               (not (xar-symlink-stat-p (xar-try-lstat "/private")))
+               (not (xar-symlink-stat-p (xar-try-lstat phys)))
+               (xar-dir-p phys))
+        phys
+        nil))
+    nil))
+
+;; POSIX shell prelude for macOS-reachable scripts (GNU coreutils on Linux, BSD userland on macOS): `st FMT ARGS`
+;; runs GNU `stat -c FMT` or the BSD `stat -f` translation (%a %h %i %Y %Z %s %f %A), `cm_d` applies a directory mode
+;; clearing setgid (GNU 5-digit form), `mv_t` replaces a non-directory (`mv -fT` / `mv -fh`), `cp_mode` copies a
+;; mode (`chmod --reference`), `os_lnk` admits only the Apple /tmp and /var root symlinks, `sha256_` hashes stdin.
+(def xar-sh-portable-fns () -> str
+  "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %i*) _so=\"$_so%i\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod -- \"0$1\" \"$2\" 2>/dev/null || chmod -- \"$1\" \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod -- \"$_cm\" \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; ")
+
+;; Return the canonical directory containing the running executable, or "" when unknown.
+(def xar-real-self-dir ((argv0 str)) -> str (!fs-ro !try)
+  (let ((exe (xar-real-self-exe argv0)))
+    (if (xar-abs-path-p exe)
+      (xar-dirname exe)
+      "")))
+
+;; POSIX shell trust predicates for PATH tool discovery (matching tools/xa_cli.aln plus non-UPG group-write and
+;; intermediate symlink-hop checks): unsets shadow functions incl. '['/true, skips empty/relative/dot PATH entries,
+;; verifies owner under $HOME, and rejects world/untrusted-group writable hits, intermediate symlink dirs, and ancestors.
+(def xar-sh-trust-fns () -> str
+  "IFS=' \t\n'; set -f; unset -f '[' test true ls id getent readlink printf 2>/dev/null; upg_ok() { u=$(PATH=/usr/bin:/bin id -un 2>/dev/null) || return 1; [ \"$1\" = \"$u\" ] || return 1; ent=$(PATH=/usr/bin:/bin getent group \"$1\" 2>/dev/null) || return 1; mem=\"${ent##*:}\"; [ -z \"$mem\" ] || [ \"$mem\" = \"$u\" ]; }; chk() { [ -O \"$1\" ] || return 1; m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; anc_ok() { d=\"$1\"; while :; do m=$(PATH=/usr/bin:/bin ls -ldL -- \"$d\" 2>/dev/null) || return 1; case \"$m\" in ????????w[tT]*) ;; ????????w*) return 1;; ?????w*) set -- \"$d\" $m; upg_ok \"$5\" || return 1; d=\"$1\";; esac; [ \"$d\" = / ] && return 0; n=\"${d%/*}\"; [ -n \"$n\" ] || n=/; d=\"$n\"; done; }; no_uw() { m=$(PATH=/usr/bin:/bin ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; upg_ok \"$5\" || return 1;; esac; return 0; }; under_home() { case \"${HOME-}\" in /*) ;; *) return 1;; esac; h=\"${HOME-}\"; while [ \"${#h}\" -gt 1 ]; do case \"$h\" in */) h=\"${h%/}\";; *) break;; esac; done; [ \"$h\" != \"/\" ] || return 1; case \"$1\" in \"$h\"|\"$h\"/*) return 0;; esac; rh=$(PATH=/usr/bin:/bin readlink -f -- \"$h\" 2>/dev/null || :); rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null || :); if [ -n \"$rh\" ] && [ \"$rh\" != \"/\" ] && [ -n \"$rp\" ]; then case \"$rp\" in \"$rh\"|\"$rh\"/*) return 0;; esac; fi; return 1; }; chain_ok() { _p=\"$1\"; _hops=0; while :; do case \"$_p\" in /*) ;; *) return 1;; esac; _cur=\"/\"; _rem=\"${_p#/}\"; while [ -n \"$_rem\" ]; do _seg=\"${_rem%%/*}\"; if [ \"$_seg\" = \"$_rem\" ]; then _rem=\"\"; else _rem=\"${_rem#*/}\"; fi; anc_ok \"$_cur\" || return 1; case \"$_seg\" in ''|.) continue;; ..) if [ \"$_cur\" != \"/\" ]; then _cur=\"${_cur%/*}\"; [ -n \"$_cur\" ] || _cur=\"/\"; fi; continue;; esac; if [ \"$_cur\" = \"/\" ]; then _nxt=\"/$_seg\"; else _nxt=\"$_cur/$_seg\"; fi; if [ -L \"$_nxt\" ]; then no_uw \"$_cur\" || return 1; if under_home \"$_cur\"; then chk \"$_cur\" || return 1; fi; _hops=$((_hops + 1)); [ \"$_hops\" -le 40 ] || return 1; _tgt=$(PATH=/usr/bin:/bin readlink -- \"$_nxt\" 2>/dev/null) || return 1; [ -n \"$_tgt\" ] || return 1; case \"$_tgt\" in /*) _p=\"$_tgt\";; *) if [ \"$_cur\" = \"/\" ]; then _p=\"/$_tgt\"; else _p=\"$_cur/$_tgt\"; fi;; esac; if [ -n \"$_rem\" ]; then _p=\"$_p/$_rem\"; fi; continue 2; fi; _cur=\"$_nxt\"; done; return 0; done; }; chk_hit() { [ -f \"$1\" ] && [ -x \"$1\" ] || return 1; chain_ok \"$1\" || return 1; hd=\"${1%/*}\"; [ -n \"$hd\" ] || hd=\"/\"; no_uw \"$hd\" && no_uw \"$1\" && anc_ok \"$hd\" || return 1; rp=$(PATH=/usr/bin:/bin readlink -f -- \"$1\" 2>/dev/null) || return 1; [ -n \"$rp\" ] || return 1; rhd=\"${rp%/*}\"; [ -n \"$rhd\" ] || rhd=\"/\"; no_uw \"$rhd\" && no_uw \"$rp\" && anc_ok \"$rhd\" || return 1; if under_home \"$1\"; then chk \"$hd\" && chk \"$1\" || return 1; fi; if under_home \"$rp\"; then chk \"$rhd\" && chk \"$rp\" || return 1; fi; return 0; }; path_hit() ( _nl='\n'; _ifs=\"$IFS\"; IFS=:; set -f; for _d in ${PATH-}; do IFS=\"$_ifs\"; case \"$_d\" in /*) ;; *) continue;; esac; case \"$_d\" in *\"$_nl\"*) continue;; esac; case \"$_d/\" in */./*|*/../*) continue;; esac; while [ \"${#_d}\" -gt 1 ]; do case \"$_d\" in */) _d=\"${_d%/}\";; *) break;; esac; done; if [ \"$_d\" = / ]; then _p=\"/$1\"; else _p=\"$_d/$1\"; fi; if [ -f \"$_p\" ] && [ -x \"$_p\" ] && chk_hit \"$_p\"; then printf '%s' \"$_p\"; exit 0; fi; done; exit 1 )")
+
+;; Resolve a bare binary name on trusted absolute PATH entries, skipping empty/relative/dot entries and verifying owner/permissions.
+(def xar-which ((name str)) -> any (!fs-ro !exec !try)
+  (if (or (fx= (len name) 0)
+          (equal name ".")
+          (equal name "..")
+          (fx>= (bytes-find-byte name 0 47) 0)
+          (xar-has-bad-ctrl-p name))
+    nil
+    (let* ((ex (sys-exec
+                 (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                       "/bin/sh" "-c"
+                       (cat (xar-sh-trust-fns) "; case \"$1\" in ''|.|..|*/*) exit 1;; esac; path_hit \"$1\"")
+                       "_" name)
+                 ""))
+           (rc (nth 0 ex))
+           (out (xar-strip-one-nl (nth 1 ex))))
+      (if (and (fx= rc 0)
+               (xar-abs-path-p out)
+               (not (xar-has-bad-ctrl-p out))
+               (xar-regular-file-p out)
+               (xar-executable-p out))
+        out
+        nil))))
+
+;; Join candidate binary names onto an absolute directory path for sibling probing.
+(def xar-join-abs-all ((dir str) (names xar-StrList) (acc xar-StrList)) -> xar-StrList
+  (if (null names)
+    (reverse acc)
+    (let ((p (if (xar-abs-path-p dir) (xar-path-join dir (car names)) "")))
+      (xar-join-abs-all dir (cdr names) (cons p acc)))))
+
+;; Return the first regular, executable path from a candidate list, canonicalizing hits via zero-fork xar-realpath.
+(def xar-probe-exec ((paths xar-StrList) (mnts any)) -> any (!fs-ro !exec !try)
+  (if (null paths)
+    nil
+    (let ((p (car paths)))
+      (if (and (not (null p))
+               (fx> (len p) 0)
+               (xar-exec-ok-p p mnts))
+        (let ((rp (xar-realpath p)))
+          (if (not (null rp)) rp p))
+        (xar-probe-exec (cdr paths) mnts)))))
+
+;; Search candidate binary names on trusted PATH and return the first hit.
+(def xar-which-first ((names xar-StrList)) -> any (!fs-ro !exec !try)
+  (if (null names)
+    nil
+    (let ((hit (xar-which (car names))))
+      (if (not (null hit))
+        hit
+        (xar-which-first (cdr names))))))
+
+;; Resolve an explicit or auto-discovered helper binary (sibling of self or trusted PATH; never untrusted CWD).
+(def xar-resolve-tool ((explicit any) (self-dir str) (names xar-StrList) (label str) (flag str) (mnts any)) -> xar-Result (!fs-ro !exec !try)
+  (if (not (null explicit))
+    (cond
+      ((or (fx= (len explicit) 0) (xar-has-bad-ctrl-p explicit))
+       (cons nil (cat label " binary path is invalid")))
+      (t
+       (let ((ep (xar-explicit-path explicit)))
+         (cond
+           ((not (xar-regular-file-p ep))
+            (cons nil (cat label " binary not found: " explicit)))
+           ((not (xar-exec-ok-p ep mnts))
+            (cons nil (cat label " binary is not executable: " explicit)))
+           (t
+            (let ((rp (xar-realpath ep)))
+              (cons t (if (not (null rp)) rp ep))))))))
+    (let ((sib (xar-probe-exec (xar-join-abs-all self-dir names nil) mnts)))
+      (if (not (null sib))
+        (cons t sib)
+        (let ((wh (xar-which-first names)))
+          (if (not (null wh))
+            (cons t wh)
+            (cons nil (cat "no native " (list-head-or names label) " found (pass " flag " <path> or run 'make all')"))))))))
+
+;; Detect the Alien repository root strictly from the runner's or CLI's own build/ parent directory (never untrusted CWD).
+(def xar-detect-repo-root ((self-dir str) (cli-path str)) -> any (!fs-ro !try)
+  (let* ((self-parent (if (and (xar-abs-path-p self-dir) (equal (xar-basename self-dir) "build"))
+                        (xar-dirname self-dir)
+                        nil))
+         (cli-dir (if (xar-abs-path-p cli-path) (xar-dirname cli-path) ""))
+         (cli-parent (if (and (xar-abs-path-p cli-dir) (equal (xar-basename cli-dir) "build"))
+                       (xar-dirname cli-dir)
+                       nil)))
+    (cond
+      ((and (not (null self-parent)) (xar-dir-p self-parent)) self-parent)
+      ((and (not (null cli-parent)) (xar-dir-p cli-parent)) cli-parent)
+      (t nil))))
+
+;; Validate an explicit --lib-dir or auto-detect <repo>/lib when present and symlink-free.
+(def xar-resolve-lib-dir ((explicit any) (repo-root any)) -> xar-Result (!fs-ro !try)
+  (cond
+    ((not (null explicit))
+     (cond
+       ((or (fx= (len explicit) 0) (xar-has-bad-ctrl-p explicit))
+        (cons nil (cat "--lib-dir is invalid: " explicit)))
+       (t
+        (let ((shit (xar-mod-path-symlink-hit explicit)))
+          (cond
+            ((not (null shit))
+             (cons nil (cat "Security error: refusing symlinked --lib-dir path: " shit)))
+            ((not (xar-dir-p explicit))
+             (cons nil (cat "--lib-dir is not an existing directory: " explicit)))
+            (t (cons t explicit)))))))
+    ((null repo-root) (cons t nil))
+    (t
+     (let ((cand (xar-path-join repo-root "lib")))
+       (if (and (xar-dir-p cand) (null (xar-mod-path-symlink-hit cand)))
+         (cons t cand)
+         (cons t nil))))))
+
+;; Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
+(def xar-mktemp-dir ((pfx str)) -> xar-Result !exec
+  (let* ((ex (sys-exec
+               (xar-safe-sh-argv
+                 "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && (chmod -- 00700 \"$d\" 2>/dev/null || chmod -- 0700 \"$d\") && printf '%s' \"$d\""
+                 (list "_" pfx))
+               ""))
+         (rc (nth 0 ex))
+         (out (nth 1 ex)))
+    (if (and (fx= rc 0) (fx> (len out) 0) (not (xar-has-bad-ctrl-p out)))
+      (cons t out)
+      (cons nil "failed to create private temporary directory"))))
+
+;; Create a mode-0700 private staging directory inside parent so atomic renames stay on one filesystem.
+(def xar-mktemp-dir-in ((parent str) (pfx str)) -> xar-Result !exec
+  (let* ((ex (sys-exec
+               (xar-safe-sh-argv
+                 "IFS=' \t\n'; set -f; unset -f mktemp chmod printf 2>/dev/null; PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && (chmod -- 00700 \"$d\" 2>/dev/null || chmod -- 0700 \"$d\") && printf '%s' \"$d\""
+                 (list "_" parent pfx))
+               ""))
+         (rc (nth 0 ex))
+         (out (nth 1 ex)))
+    (if (and (fx= rc 0) (fx> (len out) 0) (not (xar-has-bad-ctrl-p out)))
+      (cons t out)
+      (cons nil "failed to create staging directory in cache"))))
+
+;; Recursively delete a temporary directory created by alien-run.
+(def xar-rm-temp-dir ((dir any)) -> any !exec
+  (if (and (not (null dir)) (fx> (len dir) 0))
+    (let ((_ (sys-exec (list "rm" "-rf" "--" dir) "")))
+      nil)
+    nil))
+
+;; Decode an ASCII hexadecimal byte ('0'-'9', 'a'-'f', 'A'-'F') into 0..15, or -1 if invalid.
+(def xar-hex-val-ci ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    (t -1)))
+
+;; Tail-recursively parse a non-empty hexadecimal unsigned integer string (at most 14 digits), returning nil on invalid bytes.
+(def xar-parse-hex-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> any
+  (if (fx>= i n)
+    acc
+    (let ((v (xar-hex-val-ci (at s i))))
+      (if (fx< v 0)
+        nil
+        (xar-parse-hex-uint-loop s (fx+ i 1) n (fx+ (fxshl acc 4) v))))))
+
+;; Parse a non-empty ASCII hexadecimal unsigned integer (e.g. stat %f mode), returning nil on malformed input.
+(def xar-parse-hex-uint ((s any)) -> any
+  (let ((n (if (stringp s) (len s) 0)))
+    (if (or (fx= n 0) (fx> n 14))
+      nil
+      (xar-parse-hex-uint-loop s 0 n 0))))
+
+;; Split on a single byte, preserving empty fields (or omitting the last empty field for lines).
+(def xar-split-byte-loop ((s str) (start i64) (n i64) (sep i64) (omit-final-empty bool) (acc xar-StrList)) -> xar-StrList
+  (if (fx>= start n)
+    (reverse (if omit-final-empty acc (cons "" acc)))
+    (let ((hit (bytes-find-byte s start sep)))
+      (if (fx< hit 0)
+        (reverse (cons (sub s start n) acc))
+        (xar-split-byte-loop s (fx+ hit 1) n sep omit-final-empty (cons (sub s start hit) acc))))))
+
+;; Parse one pipe-delimited stat line (%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z) into #(mode-int uid-str nlink-str fp-str), or nil.
+(def xar-parse-stat-rec ((line str)) -> any
+  (let ((fs (xar-split-byte-loop line 0 (len line) 124 nil nil)))
+    (if (not (fx= (length fs) 10))
+      nil
+      (let* ((mode-s (nth 0 fs))
+             (uid-s (nth 1 fs))
+             (nlink-s (nth 2 fs))
+             (dev-s (nth 3 fs))
+             (ino-s (nth 4 fs))
+             (sz-s (nth 5 fs))
+             (mt-s (nth 6 fs))
+             (ct-s (nth 7 fs))
+             (mns-s (nth 8 fs))
+             (cns-s (nth 9 fs))
+             (mode-i (xar-parse-hex-uint mode-s)))
+        (if (or (null mode-i)
+                (not (xar-uint-str-p uid-s))
+                (not (xar-uint-str-p nlink-s))
+                (not (xar-uint-str-p dev-s))
+                (not (xar-uint-str-p ino-s))
+                (not (xar-uint-str-p sz-s))
+                (fx= (len mt-s) 0)
+                (fx= (len ct-s) 0)
+                (fx= (len mns-s) 0)
+                (fx= (len cns-s) 0))
+          nil
+          (vec mode-i uid-s nlink-s
+               (cat dev-s ":" ino-s ":" sz-s ":" mt-s ":" ct-s ":" mns-s ":" cns-s ":" mode-s)))))))
+
+;; Parse a list of stat output lines into parsed records, returning nil if any line is malformed.
+(def xar-parse-stat-lines-loop ((lines xar-StrList) (acc any)) -> any
+  (if (null lines)
+    (reverse acc)
+    (let ((rec (xar-parse-stat-rec (car lines))))
+      (if (null rec)
+        nil
+        (xar-parse-stat-lines-loop (cdr lines) (cons rec acc))))))
+
+;; Query authoritative kernel stat metadata (mode/uid/nlink/dev/ino/size/mtime/ctime) for paths in one direct stat call (no shell).
+;; macOS BSD stat prints the same ten fields via `stat [-L] -f` (%Xp hex mode, %l nlink, %z size, %m/%c and %Sm/%Sc).
+(def xar-stat-batch ((follow-p bool) (paths xar-StrList)) -> xar-Result (!fs-ro !exec !try)
+  (let* ((bsd (xar-host-is-macos-p))
+         (flags (cond
+                  (bsd (if follow-p (list "-L" "-f" "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc") (list "-f" "%Xp|%u|%l|%d|%i|%z|%m|%c|%Sm|%Sc")))
+                  (t (list (if follow-p "-Lc" "-c") "%f|%u|%h|%d|%i|%s|%Y|%Z|%y|%z"))))
+         (cmd (cons "stat" (append flags (cons "--" paths))))
+         (ex (sys-exec cmd ""))
+         (rc (nth 0 ex))
+         (out (nth 1 ex)))
+    (if (not (fx= rc 0))
+      (cons nil "stat failed")
+      (let* ((lines (xar-split-byte-loop out 0 (len out) 10 t nil))
+             (recs (if (fx= (length lines) (length paths))
+                     (xar-parse-stat-lines-loop lines nil)
+                     nil)))
+        (if (null recs)
+          (cons nil "unexpected stat output")
+          (cons t recs))))))
+
+;; Verify that a stat record is a non-symlink mode-0700 directory owned by uid-str.
+(def xar-stat-rec-dir-0700-p ((rec any) (uid-str str)) -> bool
+  (and (not (null rec))
+       (fx= (fxand (at rec 0) 61440) 16384)
+       (fx= (fxand (at rec 0) 4095) 448)
+       (equal (at rec 1) uid-str)))
+
+;; Verify that a stat record is a non-symlink regular file with exact permission bits, owner uid-str, and nlink == 1.
+(def xar-stat-rec-reg-p ((rec any) (uid-str str) (want-mode i64)) -> bool
+  (and (not (null rec))
+       (fx= (fxand (at rec 0) 61440) 32768)
+       (fx= (fxand (at rec 0) 4095) want-mode)
+       (equal (at rec 1) uid-str)
+       (equal (at rec 2) "1")))
+
+;; Verify that a stat record is a non-symlink regular file (S_IFREG).
+(def xar-stat-rec-any-reg-p ((rec any)) -> bool
+  (and (not (null rec))
+       (fx= (fxand (at rec 0) 61440) 32768)))
+
+;; Compute authoritative stat fingerprints (canonical-path:dev:ino:size:mtime:ctime:mode) for compiler and CLI binaries.
+(def xar-stat-fingerprint ((compiler str) (cli str)) -> xar-Result (!fs-ro !exec !try)
+  (let* ((rp1 (xar-realpath compiler))
+         (rp2 (xar-realpath cli))
+         (p1 (if (not (null rp1)) rp1 compiler))
+         (p2 (if (not (null rp2)) rp2 cli))
+         (sr (xar-stat-batch t (list compiler cli))))
+    (if (null (car sr))
+      (cons nil "failed to stat compiler/CLI binaries for cache fingerprint")
+      (let* ((recs (cdr sr))
+             (r1 (nth 0 recs))
+             (r2 (nth 1 recs)))
+        (cons t (cat p1 ":" (at r1 3) "\n" p2 ":" (at r2 3)))))))
+
+;; ---------------------------------------------------------------------------
+;; Transitive (import ...) Scanner & Deterministic Cache Key Builder
+;; ---------------------------------------------------------------------------
+
+;; Parse Alien source via pure try-parse-lisp, normalizing errors to (nil . msg).
+(def xar-parse-lisp ((src str)) -> xar-Result
+  (let ((r (try-parse-lisp src)))
+    (if (eq (vec-get-or r 0 'err) 'ok)
+      (cons t (vec-get-or r 1 nil))
+      (cons nil (xar-lc-first (vec-get-or r 1 ""))))))
+
+;; Fold an ASCII uppercase byte (A-Z) to lowercase (a-z).
+(def xar-ascii-tolower ((c i64)) -> i64
+  (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+;; Test whether the 6 bytes at index i spell 'import' case-insensitively.
+(def xar-import-at-p ((s str) (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 6) n)
+       (fx= (xar-ascii-tolower (at s i)) 105)
+       (fx= (xar-ascii-tolower (at s (fx+ i 1))) 109)
+       (fx= (xar-ascii-tolower (at s (fx+ i 2))) 112)
+       (fx= (xar-ascii-tolower (at s (fx+ i 3))) 111)
+       (fx= (xar-ascii-tolower (at s (fx+ i 4))) 114)
+       (fx= (xar-ascii-tolower (at s (fx+ i 5))) 116)))
+
+;; Probe only possible initial bytes of a mixed-case import token, skipping intervening bytes natively.
+(def- xar-find-import-loop ((s str) (i i64) (n i64) (initial i64)) -> bool
+  (let ((p (bytes-find-byte s i initial)))
+    (and (fx>= p 0) (fx<= (fx+ p 6) n)
+         (or (xar-import-at-p s p n)
+             (xar-find-import-loop s (fx+ p 1) n initial)))))
+
+;; Fall back to AST scanning on any case of `import` or a possible escaped symbol.
+(def xar-may-have-import-p ((s any)) -> bool
+  (and (not (null s))
+       (or (fx>= (bytes-find-byte s 0 124) 0)
+           (fx>= (bytes-find-byte s 0 92) 0)
+           (let ((n (len s)))
+             (or (xar-find-import-loop s 0 n 105)
+                 (xar-find-import-loop s 0 n 73))))))
+
+;; Check whether a byte is a valid leading character of a module segment (letter or underscore).
+(def xar-mod-seg-start-p ((c i64)) -> bool
+  (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+;; Check whether a byte is valid inside a module segment (alphanumeric, underscore, or hyphen).
+(def xar-mod-seg-char-p ((c i64)) -> bool
+  (or (xar-mod-seg-start-p c) (and (fx>= c 48) (fx<= c 57)) (fx= c 45)))
+
+;; Validate dot-separated module segments (at most 8 segments, non-empty, safe identifier charset).
+(def xar-valid-mod-name-loop ((s str) (i i64) (n i64) (seg-len i64) (seg-cnt i64)) -> bool
+  (if (fx>= i n)
+    (and (fx> seg-len 0) (fx<= seg-cnt 8))
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 46)
+         (if (or (fx= seg-len 0) (fx>= seg-cnt 8))
+           nil
+           (xar-valid-mod-name-loop s (fx+ i 1) n 0 (fx+ seg-cnt 1))))
+        ((fx= seg-len 0)
+         (if (xar-mod-seg-start-p c)
+           (xar-valid-mod-name-loop s (fx+ i 1) n 1 seg-cnt)
+           nil))
+        ((xar-mod-seg-char-p c)
+         (xar-valid-mod-name-loop s (fx+ i 1) n (fx+ seg-len 1) seg-cnt))
+        (t nil)))))
+
+;; Enforce safe dotted module name syntax (1..64 bytes) to block path traversal in (import ...).
+(def xar-valid-mod-name-p ((name any)) -> bool
+  (if (or (null name) (not (stringp name)))
+    nil
+    (let ((n (len name)))
+      (if (or (fx= n 0) (fx> n 64))
+        nil
+        (xar-valid-mod-name-loop name 0 n 0 1)))))
+
+;; Tail-recursively split a validated dotted module name on '.' into relative path segments.
+(def xar-split-mod-segs-loop ((s str) (i i64) (n i64) (start i64) (acc xar-StrList)) -> xar-StrList
+  (cond
+    ((fx>= i n) (reverse (cons (sub s start n) acc)))
+    ((fx= (at s i) 46)
+     (xar-split-mod-segs-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
+    (t (xar-split-mod-segs-loop s (fx+ i 1) n start acc))))
+
+;; Split a module name like 'sh' into relative directory and filename segments.
+(def xar-split-mod-segs ((name str)) -> xar-StrList
+  (xar-split-mod-segs-loop name 0 (len name) 0 nil))
+
+;; Walk module segments below an already-validated root via sys-lstat, refusing symlinks and non-regular leaves.
+(def xar-probe-mod-segs-loop ((cur str) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
+  (if (null (cdr segs))
+    (let* ((leaf (xar-path-join cur (cat (car segs) ".aln")))
+           (st (xar-try-lstat leaf)))
+      (cond
+        ((null st) (cons 'missing nil))
+        ((xar-symlink-stat-p st)
+         (cons 'sec (cat "Security error: refusing symlinked module path: " leaf)))
+        ((not (xar-reg-stat-p st))
+         (cons 'sec (cat "Security error: module path is not a regular file: " leaf)))
+        (t (cons 'ok leaf))))
+    (let* ((next (xar-path-join cur (car segs)))
+           (st (xar-try-lstat next)))
+      (cond
+        ((null st) (cons 'missing nil))
+        ((xar-symlink-stat-p st)
+         (cons 'sec (cat "Security error: refusing symlinked module path: " next)))
+        ((not (xar-dir-stat-p st)) (cons 'missing nil))
+        (t (xar-probe-mod-segs-loop next (cdr segs)))))))
+
+;; Probe a single search root for a module with zero subprocess forks, enforcing symlink-free prefix and leaf checks.
+(def xar-probe-one-mod-root ((root any) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
+  (if (or (null root) (fx= (len root) 0))
+    (cons 'missing nil)
+    (let* ((clean (xar-strip-trailing-slashes root (len root)))
+           (shit (xar-mod-path-symlink-hit clean)))
+      (if (not (null shit))
+        (cons 'sec (cat "Security error: refusing symlinked module path: " shit))
+        (let ((st (xar-try-lstat clean)))
+          (if (not (xar-dir-stat-p st))
+            (cons 'missing nil)
+            (xar-probe-mod-segs-loop clean segs)))))))
+
+;; Safely probe a module under entry-dir first and optional lib-dir second using zero-fork sys-lstat checks.
+(def xar-probe-mod-roots ((entry-dir str) (lib-dir any) (segs xar-StrList)) -> xar-TagResult (!fs-ro !try)
+  (cond
+    ((xar-has-bad-ctrl-p entry-dir)
+     (cons 'sec (cat "Security error: invalid search root: " entry-dir)))
+    ((and (not (null lib-dir)) (xar-has-bad-ctrl-p lib-dir))
+     (cons 'sec (cat "Security error: invalid search root: " lib-dir)))
+    (t
+     (let ((r1 (xar-probe-one-mod-root entry-dir segs)))
+       (cond
+         ((not (eq (car r1) 'missing)) r1)
+         ((not (null lib-dir)) (xar-probe-one-mod-root lib-dir segs))
+         (t (cons 'missing nil)))))))
+
+;; Locate an imported module file by probing the script's directory first and --lib-dir second.
+(def xar-find-mod-file ((mod-name str) (entry-dir str) (lib-dir any)) -> xar-TagResult (!fs-ro !try)
+  (if (not (xar-valid-mod-name-p mod-name))
+    (cons 'err (cat "Security error: invalid module name: " mod-name))
+    (let* ((segs (xar-split-mod-segs mod-name))
+           (r (xar-probe-mod-roots entry-dir lib-dir segs)))
+      (cond
+        ((eq (car r) 'ok) r)
+        ((eq (car r) 'sec) (cons 'err (cdr r)))
+        ((not (null lib-dir))
+         (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir " or " lib-dir)))
+        (t
+         (cons 'err (cat "Module error: module '" mod-name "' not found in " entry-dir)))))))
+
+;; Format a non-symbol (import ...) argument for error diagnostics.
+(def xar-format-bad-mod-arg ((arg any)) -> str
+  (cond
+    ((stringp arg) arg)
+    ((null arg) "nil")
+    ((eq arg t) "t")
+    ((symbolp arg) (str arg))
+    (t (format-sexp arg))))
+
+;; Validate one (import <sym>) form against module naming rules and self-import cycles, deduplicating imports.
+(def xar-check-import-form ((form any) (cur-mod any) (seen-imps xar-StrSet) (imps-rev xar-StrList)) -> xar-Result
+  (if (not (pairp (cdr form)))
+    (cons nil "Security error: invalid module name: ")
+    (let ((arg (cadr form)))
+      (if (not (symbolp arg))
+        (cons nil (cat "Security error: invalid module name: " (xar-format-bad-mod-arg arg)))
+        (let ((nm (str arg)))
+          (cond
+            ((not (xar-valid-mod-name-p nm))
+             (cons nil (cat "Security error: invalid module name: " nm)))
+            ((and (not (null cur-mod)) (equal nm cur-mod))
+             (cons nil (cat "Module error: circular import detected: " cur-mod " -> " cur-mod)))
+            ((has seen-imps nm) (cons t (cons seen-imps imps-rev)))
+            (t (cons t (cons (put seen-imps nm t) (cons nm imps-rev))))))))))
+
+;; Scan direct child forms inside a (module ...) block to collect its (import ...) declarations.
+(def xar-scan-mod-children ((forms any) (cur-mod any) (seen-imps xar-StrSet) (imps-rev xar-StrList)) -> xar-Result
+  (if (not (pairp forms))
+    (cons t (cons seen-imps imps-rev))
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'import))
+        (xar-let-ok ((ir (xar-check-import-form f cur-mod seen-imps imps-rev)))
+          (xar-scan-mod-children (cdr forms) cur-mod (car ir) (cdr ir)))
+        (xar-scan-mod-children (cdr forms) cur-mod seen-imps imps-rev)))))
+
+;; Walk top-level forms of a file to collect inline (module ...) names and deduplicated (import ...) names.
+(def xar-scan-ast-mods-loop ((forms any) (inlines xar-StrSet) (seen-imps xar-StrSet) (imps-rev xar-StrList)) -> xar-Result
+  (if (not (pairp forms))
+    (cons t (vec inlines (reverse imps-rev)))
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module))
+         (let* ((mname (if (and (pairp (cdr f)) (symbolp (cadr f))) (str (cadr f)) nil))
+                (in2 (if (not (null mname)) (put inlines mname t) inlines)))
+           (xar-let-ok ((cr (if (pairp (cdr f))
+                              (xar-scan-mod-children (cddr f) mname seen-imps imps-rev)
+                              (cons t (cons seen-imps imps-rev)))))
+             (xar-scan-ast-mods-loop (cdr forms) in2 (car cr) (cdr cr)))))
+        ((and (pairp f) (eq (car f) 'import))
+         (xar-let-ok ((ir (xar-check-import-form f nil seen-imps imps-rev)))
+           (xar-scan-ast-mods-loop (cdr forms) inlines (car ir) (cdr ir))))
+        (t (xar-scan-ast-mods-loop (cdr forms) inlines seen-imps imps-rev))))))
+
+;; Extract inline module names and ordered external import names from parsed top-level AST forms.
+(def xar-scan-ast-mods-imports ((forms any)) -> xar-Result
+  (xar-scan-ast-mods-loop forms (map) (map) nil))
+
+;; Filter out inline-defined modules from an import list so only external file dependencies remain.
+(def xar-filter-ext-imports-loop ((imps xar-StrList) (inlines xar-StrSet) (acc xar-StrList)) -> xar-StrList
+  (if (null imps)
+    (reverse acc)
+    (let ((m (car imps)))
+      (if (has inlines m)
+        (xar-filter-ext-imports-loop (cdr imps) inlines acc)
+        (xar-filter-ext-imports-loop (cdr imps) inlines (cons m acc))))))
+
+;; Format a circular import chain from the active DFS stack for diagnostics.
+(def xar-format-cycle-loop ((active xar-StrList) (target str) (acc xar-StrList)) -> str
+  (if (null active)
+    (string-join (cons target acc) " -> ")
+    (let ((m (car active)))
+      (if (equal m target)
+        (string-join (cons m acc) " -> ")
+        (xar-format-cycle-loop (cdr active) target (cons m acc))))))
+
+;; Push pending ('visit mod depth) frames onto the explicit iterative DFS stack.
+(def xar-push-visit-frames ((imps xar-StrList) (depth i64) (stack (list any))) -> (list any)
+  (if (null imps)
+    stack
+    (xar-push-visit-frames (cdr imps) depth (cons (list 'visit (car imps) depth) stack))))
+
+;; Test whether the 6 bytes at index i spell 'module' case-insensitively.
+(def- xar-module-at-p ((s str) (i i64) (n i64)) -> bool
+  (and (fx<= (fx+ i 6) n)
+       (fx= (xar-ascii-tolower (byte s i)) 109)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 1))) 111)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 2))) 100)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 3))) 117)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 4))) 108)
+       (fx= (xar-ascii-tolower (byte s (fx+ i 5))) 101)))
+
+;; Advance past optional line-0 `#!` shebang matching `try-parse-lisp`.
+(def- xar-raw-skip-shebang ((s str) (n i64)) -> i64
+  (if (and (fx>= n 2) (fx= (byte s 0) 35) (fx= (byte s 1) 33))
+    (let ((nl (bytes-find-byte s 2 10)))
+      (if (fx< nl 0) n (fx+ nl 1)))
+    0))
+
+;; Skip ASCII whitespace and `;`-to-newline comments natively.
+(def- xar-raw-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (let ((p (bytes-skip-ws s i)))
+    (cond
+      ((fx>= p n) n)
+      ((fx= (byte s p) 59)
+       (let ((nl (bytes-find-byte s (fx+ p 1) 10)))
+         (if (fx< nl 0) n (xar-raw-skip-ws s (fx+ nl 1) n))))
+      (t p))))
+
+;; Advance through a `"..."` or `|...|` literal in O(N) total bytes by retaining the next terminator offset `q` across non-terminator escapes.
+(def- xar-raw-skip-lit-loop ((s str) (n i64) (term i64) (q i64) (bs i64)) -> i64
+  (cond
+    ((or (fx< bs 0) (fx> bs q)) (fx+ q 1))
+    ((fx= (fx+ bs 1) q)
+     (let ((next (fx+ bs 2)))
+       (if (fx>= next n)
+         -1
+         (let ((nq (bytes-find-byte s next term)))
+           (if (fx< nq 0)
+             -1
+             (xar-raw-skip-lit-loop s n term nq (bytes-find-byte s next 92)))))))
+    (t
+     (let ((next (fx+ bs 2)))
+       (if (fx>= next n)
+         -1
+         (xar-raw-skip-lit-loop s n term q (bytes-find-byte s next 92)))))))
+
+;; Skip a `"..."` string or `|...|` bar-symbol literal in linear O(N) time using native `bytes-find-byte`, returning -1 if unterminated.
+(def- xar-raw-skip-lit ((s str) (i i64) (n i64) (term i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((q (bytes-find-byte s i term)))
+      (if (fx< q 0)
+        -1
+        (xar-raw-skip-lit-loop s n term q (bytes-find-byte s i 92))))))
+
+;; Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, inlining whitespace, comments, and post-atom delimiters.
+(def- xar-raw-skip-balanced ((s str) (i i64) (n i64) (depth i64) (dq bool)) -> i64
+  (let ((p (if (and (fx< i n) (fx> (byte s i) 32)) i (bytes-skip-ws s i))))
+    (if (fx>= p n)
+      -1
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 41)
+           (cond
+             (dq -1)
+             ((fx<= depth 1) (fx+ p 1))
+             (t (xar-raw-skip-balanced s (fx+ p 1) n (fx- depth 1) nil))))
+          ((fx= c 40)
+           (xar-raw-skip-balanced s (fx+ p 1) n (fx+ depth 1) nil))
+          ((fx= c 59)
+           (let ((nl (bytes-find-byte s (fx+ p 1) 10)))
+             (if (fx< nl 0) -1 (xar-raw-skip-balanced s (fx+ nl 1) n depth dq))))
+          ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 40))
+           (xar-raw-skip-balanced s (fx+ p 2) n (fx+ depth 1) nil))
+          ((or (fx= c 34) (fx= c 124))
+           (let ((end (xar-raw-skip-lit s (fx+ p 1) n c)))
+             (if (fx< end 0) -1 (xar-raw-skip-balanced s end n depth nil))))
+          ((or (fx= c 39) (fx= c 96))
+           (xar-raw-skip-balanced s (fx+ p 1) n depth t))
+          ((fx= c 44)
+           (let ((step (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 64)) 2 1)))
+             (xar-raw-skip-balanced s (fx+ p step) n depth t)))
+          (t
+           (let ((end (bytes-scan-atom s (fx+ p 1))))
+             (if (fx>= end n)
+               -1
+               (let ((c1 (byte s end)))
+                 (cond
+                   ((fx= c1 32) (xar-raw-skip-balanced s (fx+ end 1) n depth nil))
+                   ((fx= c1 41)
+                    (if (fx<= depth 1)
+                      (fx+ end 1)
+                      (xar-raw-skip-balanced s (fx+ end 1) n (fx- depth 1) nil)))
+                   (t (xar-raw-skip-balanced s end n depth nil))))))))))))
+
+;; Skip one raw S-expression datum (including leading quote prefixes), returning end offset or -1 on error.
+(def- xar-raw-skip-datum ((s str) (i i64) (n i64)) -> i64
+  (let ((p (xar-raw-skip-ws s i n)))
+    (if (fx>= p n)
+      -1
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 41) -1)
+          ((fx= c 40) (xar-raw-skip-balanced s (fx+ p 1) n 1 nil))
+          ((and (fx= c 35) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 40))
+           (xar-raw-skip-balanced s (fx+ p 2) n 1 nil))
+          ((or (fx= c 34) (fx= c 124)) (xar-raw-skip-lit s (fx+ p 1) n c))
+          ((or (fx= c 39) (fx= c 96)) (xar-raw-skip-datum s (fx+ p 1) n))
+          ((fx= c 44)
+           (let ((step (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 64)) 2 1)))
+             (xar-raw-skip-datum s (fx+ p step) n)))
+          (t
+           (let ((end (bytes-scan-atom s p)))
+             (if (fx<= end p) (fx+ p 1) end))))))))
+
+;; Parse a tiny single-form slice `(import ...)` via `try-parse-lisp` and validate it via `xar-check-import-form`.
+(def- xar-check-raw-import ((txt str) (start i64) (end i64) (cur-mod any) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (let ((r (try-parse-lisp (sub txt start end))))
+    (if (not (eq (vec-get-or r 0 'err) 'ok))
+      (values 'fallback nil nil)
+      (let ((fs (vec-get-or r 1 nil)))
+        (if (and (pairp fs) (null (cdr fs)) (pairp (car fs)))
+          (let ((ir (xar-check-import-form (car fs) cur-mod seen-imps imps-rev)))
+            (if (car ir)
+              (values 'ok (car (cdr ir)) (cdr (cdr ir)))
+              (values 'err (cdr ir) nil)))
+          (values 'fallback nil nil))))))
+
+;; Parse one tiny token slice via `try-parse-lisp` to decode bar-escaped `|...|` symbols with 100% One-Reader fidelity.
+(def- xar-parse-one-sym ((s str) (start i64) (end i64)) -> any
+  (let ((r (try-parse-lisp (sub s start end))))
+    (if (eq (vec-get-or r 0 'err) 'ok)
+      (let ((fs (vec-get-or r 1 nil)))
+        (if (and (pairp fs) (null (cdr fs)) (symbolp (car fs))) (car fs) nil))
+      nil)))
+
+;; Finish one module-body child form whose head ends at HEND: validate it when it is an `(import ...)`, then
+;; resume the child scan after it.
+(def- xar-m-scan-mod-form ((txt str) (p i64) (hend i64) (is-imp bool) (n i64) (cur-mod any) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+    (cond
+      ((fx< end 0) (values 'fallback n seen-imps imps-rev))
+      (is-imp
+       (bind (st a b) (xar-check-raw-import txt p end cur-mod seen-imps imps-rev)
+         (if (eq st 'ok)
+           (xar-fast-scan-mod-children txt end n cur-mod a b)
+           (values st a b nil))))
+      (t (xar-fast-scan-mod-children txt end n cur-mod seen-imps imps-rev)))))
+
+;; Scan direct child forms inside a top-level `(module ...)` body, parsing only `(import ...)` forms and skipping all other forms.
+(def- xar-fast-scan-mod-children ((txt str) (i i64) (n i64) (cur-mod any) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (let ((p (xar-raw-skip-ws txt i n)))
+    (if (fx>= p n)
+      (values 'fallback n seen-imps imps-rev)
+      (let ((c (byte txt p)))
+        (cond
+          ((fx= c 41) (values 'ok (fx+ p 1) seen-imps imps-rev))
+          ((fx= c 40)
+           (let ((hp (xar-raw-skip-ws txt (fx+ p 1) n)))
+             (if (fx>= hp n)
+               (values 'fallback n seen-imps imps-rev)
+               (let ((hc (byte txt hp)))
+                 (cond
+                   ((fx= hc 41) (xar-fast-scan-mod-children txt (fx+ hp 1) n cur-mod seen-imps imps-rev))
+                   ((fx= hc 124)
+                    (let ((hend (xar-raw-skip-lit txt (fx+ hp 1) n 124)))
+                      (if (fx< hend 0)
+                        (values 'fallback n seen-imps imps-rev)
+                        (xar-m-scan-mod-form txt p hend (eq (xar-parse-one-sym txt hp hend) 'import) n cur-mod seen-imps imps-rev))))
+                   ((or (fx= hc 40) (fx= hc 34) (fx= hc 39) (fx= hc 96) (fx= hc 44)
+                        (and (fx= hc 35) (fx< (fx+ hp 1) n) (fx= (byte txt (fx+ hp 1)) 40)))
+                    (let ((end (xar-raw-skip-balanced txt hp n 1 nil)))
+                      (if (fx< end 0)
+                        (values 'fallback n seen-imps imps-rev)
+                        (xar-fast-scan-mod-children txt end n cur-mod seen-imps imps-rev))))
+                   (t
+                    (let ((hend (bytes-scan-atom txt hp)))
+                      (xar-m-scan-mod-form txt p hend (and (fx= (fx- hend hp) 6) (xar-import-at-p txt hp n))
+                        n cur-mod seen-imps imps-rev))))))))
+          (t
+           (let ((end (xar-raw-skip-datum txt p n)))
+             (cond
+               ((fx< end 0) (values 'fallback n seen-imps imps-rev))
+               ((and (fx= (fx- end p) 1) (fx= c 46)) (values 'fallback n seen-imps imps-rev))
+               (t (xar-fast-scan-mod-children txt end n cur-mod seen-imps imps-rev))))))))))
+
+;; Finish one top-level form whose head symbol ends at HEND: validate an `import` head, descend into a
+;; `module` body, or skip any other form, then resume the top-level scan after it.
+(def- xar-m-scan-top-form ((txt str) (p i64) (hend i64) (kind any) (n i64) (inlines xar-StrSet) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (cond
+    ((eq kind 'import)
+     (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+       (if (fx< end 0)
+         (values 'fallback nil nil)
+         (bind (st a b) (xar-check-raw-import txt p end nil seen-imps imps-rev)
+           (if (eq st 'ok)
+             (xar-fast-scan-top txt end n inlines a b)
+             (values st a nil))))))
+    ((eq kind 'module)
+     (let ((np (xar-raw-skip-ws txt hend n)))
+       (cond
+         ((fx>= np n) (values 'fallback nil nil))
+         ((fx= (byte txt np) 41)
+          (xar-fast-scan-top txt (fx+ np 1) n inlines seen-imps imps-rev))
+         (t
+          (let* ((nend (xar-raw-skip-datum txt np n))
+                 (nc (byte txt np)))
+            (if (or (fx< nend 0) (and (fx= (fx- nend np) 1) (fx= nc 46)))
+              (values 'fallback nil nil)
+              (let* ((msym (if (or (fx= nc 40) (fx= nc 34) (fx= nc 39) (fx= nc 96) (fx= nc 44))
+                             nil
+                             (xar-parse-one-sym txt np nend)))
+                     (mname (if (null msym) nil (str msym)))
+                     (in2 (if (null mname) inlines (put inlines mname t))))
+                (bind (st mend s2 ir2) (xar-fast-scan-mod-children txt nend n mname seen-imps imps-rev)
+                  (if (eq st 'ok)
+                    (xar-fast-scan-top txt mend n in2 s2 ir2)
+                    (values st mend nil))))))))))
+    (t
+     (let ((end (xar-raw-skip-balanced txt hend n 1 nil)))
+       (if (fx< end 0)
+         (values 'fallback nil nil)
+         (xar-fast-scan-top txt end n inlines seen-imps imps-rev))))))
+
+;; Scan top-level forms in raw source bytes without building a full AST, parsing only `(import ...)` and `(module <name> ...)` headers.
+(def- xar-fast-scan-top ((txt str) (i i64) (n i64) (inlines xar-StrSet) (seen-imps xar-StrSet) (imps-rev xar-StrList))
+  (let ((p (xar-raw-skip-ws txt i n)))
+    (if (fx>= p n)
+      (values 'ok inlines (reverse imps-rev))
+      (let ((c (byte txt p)))
+        (cond
+          ((fx= c 41) (values 'fallback nil nil))
+          ((fx= c 40)
+           (let ((hp (xar-raw-skip-ws txt (fx+ p 1) n)))
+             (if (fx>= hp n)
+               (values 'fallback nil nil)
+               (let ((hc (byte txt hp)))
+                 (cond
+                   ((fx= hc 41) (xar-fast-scan-top txt (fx+ hp 1) n inlines seen-imps imps-rev))
+                   ((fx= hc 124)
+                    (let ((hend (xar-raw-skip-lit txt (fx+ hp 1) n 124)))
+                      (if (fx< hend 0)
+                        (values 'fallback nil nil)
+                        (xar-m-scan-top-form txt p hend (xar-parse-one-sym txt hp hend) n inlines seen-imps imps-rev))))
+                   ((or (fx= hc 40) (fx= hc 34) (fx= hc 39) (fx= hc 96) (fx= hc 44)
+                        (and (fx= hc 35) (fx< (fx+ hp 1) n) (fx= (byte txt (fx+ hp 1)) 40)))
+                    (let ((end (xar-raw-skip-balanced txt hp n 1 nil)))
+                      (if (fx< end 0)
+                        (values 'fallback nil nil)
+                        (xar-fast-scan-top txt end n inlines seen-imps imps-rev))))
+                   (t
+                    (let* ((hend (bytes-scan-atom txt hp))
+                           (hlen (fx- hend hp))
+                           (kind (cond
+                                   ((and (fx= hlen 6) (xar-import-at-p txt hp n)) 'import)
+                                   ((and (fx= hlen 6) (xar-module-at-p txt hp n)) 'module)
+                                   (t nil))))
+                      (xar-m-scan-top-form txt p hend kind n inlines seen-imps imps-rev))))))))
+          (t
+           (let ((end (xar-raw-skip-datum txt p n)))
+             (if (or (fx< end 0) (and (fx= (fx- end p) 1) (fx= c 46)))
+               (values 'fallback nil nil)
+               (xar-fast-scan-top txt end n inlines seen-imps imps-rev)))))))))
+
+;; Scan an Alien source file purely to extract its inline module names and import list, falling back to full `xar-parse-lisp` on syntax errors.
+(def xar-scan-file-imports ((path str) (txt str)) -> xar-Result
+  (let* ((n (len txt))
+         (start (xar-raw-skip-shebang txt n)))
+    (bind (st a b) (xar-fast-scan-top txt start n (map) (map) nil)
+      (cond
+        ((eq st 'ok) (cons t (vec a b)))
+        ((eq st 'err) (cons nil a))
+        (t
+         (xar-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
+           ((forms (xar-parse-lisp txt)))
+           (xar-scan-ast-mods-imports forms)))))))
+
+;; Iteratively resolve transitive external (import ...) dependencies in deterministic DFS post-order with cycle/depth/count guards.
+(def xar-resolve-dfs-loop ((stack (list any)) (visiting xar-StrSet) (active xar-StrList) (visited xar-StrSet) (cnt i64) (ordered-rev (list xar-VecRes)) (entry-dir str) (lib-dir any)) -> xar-Result (!fs-ro !try)
+  (if (null stack)
+    (cons t (reverse ordered-rev))
+    (let* ((fr (car stack))
+           (rem (cdr stack))
+           (tag (car fr))
+           (mname (nth 1 fr)))
+      (if (eq tag 'finish)
+        (let ((mpath (nth 2 fr))
+              (mtxt (nth 3 fr)))
+          (xar-resolve-dfs-loop
+            rem (del visiting mname) (cdr active)
+            (put visited mname t) cnt (cons (vec mname mpath mtxt) ordered-rev)
+            entry-dir lib-dir))
+        (let ((depth (nth 2 fr)))
+          (cond
+            ((has visited mname)
+             (xar-resolve-dfs-loop rem visiting active visited cnt ordered-rev entry-dir lib-dir))
+            ((has visiting mname)
+             (cons nil (cat "Module error: circular import detected: " (xar-format-cycle-loop active mname (list mname)))))
+            ((fx> depth 64)
+             (cons nil "Module error: import recursion depth exceeds limit (64)"))
+            ((fx>= cnt 256)
+             (cons nil "Module error: resolved module count exceeds limit (256)"))
+            (t
+             (xar-let-err-with (e (cons nil e))
+               ((mpath (xar-find-mod-file mname entry-dir lib-dir)))
+               (xar-let-ok ((mtxt (xar-try-read-file mpath))
+                            (info (xar-scan-file-imports mpath mtxt)))
+                 (let ((inlines (vec-get-or info 0 (map)))
+                       (imps (vec-get-or info 1 nil)))
+                   (cond
+                     ((not (has inlines mname))
+                      (cons nil (cat "Module error: file " mpath " must declare (module " mname " ...)")))
+                     ((xar-str-list-contains-p imps mname)
+                      (cons nil (cat "Module error: circular import detected: " mname " -> " mname)))
+                     (t
+                      (let* ((ext-imps (xar-filter-ext-imports-loop imps inlines nil))
+                             (st1 (cons (list 'finish mname mpath mtxt) rem))
+                             (st2 (xar-push-visit-frames (reverse ext-imps) (fx+ depth 1) st1)))
+                        (xar-resolve-dfs-loop
+                          st2 (put visiting mname t) (cons mname active)
+                          visited (fx+ cnt 1) ordered-rev entry-dir lib-dir))))))))))))))
+
+;; Read the script source and resolve all transitive imported modules into (t . #(src mods)).
+(def xar-collect-script-deps ((script-path str) (lib-dir any)) -> xar-Result (!fs-ro !try)
+  (xar-let-ok ((src (xar-try-read-file script-path)))
+    (if (not (xar-may-have-import-p src))
+      (cons t (vec src nil))
+      (xar-let-ok ((info (xar-scan-file-imports script-path src)))
+        (let* ((inlines (vec-get-or info 0 (map)))
+               (imps (vec-get-or info 1 nil))
+               (ext-imps (xar-filter-ext-imports-loop imps inlines nil)))
+          (if (null ext-imps)
+            (cons t (vec src nil))
+            (let* ((entry-dir (xar-dirname script-path))
+                   (init-st (xar-push-visit-frames (reverse ext-imps) 1 nil)))
+              (xar-let-ok ((mods (xar-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir)))
+                (cons t (vec src mods))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Script Entrypoint Diagnostics (fail closed instead of a silent exit 0)
+;; ---------------------------------------------------------------------------
+
+;; Classify a top-level definition head as 'pub (def/defun), 'priv (def-/defun-local), or nil for any other head.
+(def- xar-def-kind ((hd any)) -> any
+  (cond
+    ((or (eq hd 'def) (eq hd 'defun)) 'pub)
+    ((or (eq hd 'def-) (eq hd 'defun-local)) 'priv)
+    (t nil)))
+
+;; Return the name a `(def name ...)` or generic `(def (name tvar ...) ...)` form defines, or nil when it has none.
+(def- xar-def-name ((f any)) -> any
+  (if (not (pairp (cdr f)))
+    nil
+    (let ((h (cadr f)))
+      (cond
+        ((symbolp h) (str h))
+        ((and (pairp h) (symbolp (car h))) (str (car h)))
+        (t nil)))))
+
+;; Recognize declaration heads (functions, macros, types, exports, FFI) that never run code at program init.
+(def- xar-inert-head-p ((hd any)) -> bool
+  (or (not (null (xar-def-kind hd)))
+      (eq hd 'defmacro) (eq hd 'struct) (eq hd 'data) (eq hd 'type)
+      (eq hd 'export) (eq hd 'export-c) (eq hd 'extern-c)))
+
+;; True when every form of a list is a declaration or an `(import ...)`, so evaluating it at init runs no code.
+(def- xar-inert-forms-p ((forms any)) -> bool
+  (if (not (pairp forms))
+    (null forms)
+    (let ((f (car forms)))
+      (and (pairp f)
+           (or (xar-inert-head-p (car f)) (eq (car f) 'import))
+           (xar-inert-forms-p (cdr forms))))))
+
+;; Collect the compiler's export names from an `(export ...)` element list (it applies `str` to every element).
+(def- xar-export-names-loop ((xs any) (acc xar-StrList)) -> xar-StrList
+  (if (not (pairp xs))
+    acc
+    (let ((x (car xs)))
+      (xar-export-names-loop (cdr xs) (cons (if (or (symbolp x) (stringp x)) (str x) "") acc)))))
+
+;; True when a `(module name ...)` body directly defines xa-cli-main, which stays module-scoped and is never exported.
+(def- xar-mod-defines-cli-p ((forms any)) -> bool
+  (if (not (pairp forms))
+    nil
+    (let ((f (car forms)))
+      (or (and (pairp f)
+               (not (null (xar-def-kind (car f))))
+               (equal (xar-def-name f) "xa-cli-main"))
+          (xar-mod-defines-cli-p (cdr forms))))))
+
+;; Fold entry-script top-level forms into #(cli-kind cli-in-mod main-def export-names active-p), where active-p
+;; marks a form (expression, macro call, defvar, code-running module) that runs or may generate code at init.
+(def- xar-entry-scan-loop ((forms any) (cli-kind any) (cli-in-mod bool) (main-def bool) (exps xar-StrList) (active bool)) -> xar-VecRes
+  (if (not (pairp forms))
+    (vec cli-kind cli-in-mod main-def exps active)
+    (let* ((f (car forms))
+           (rest (cdr forms))
+           (hd (if (pairp f) (car f) nil))
+           (kind (xar-def-kind hd))
+           (nm (if (null kind) nil (xar-def-name f))))
+      (cond
+        ((not (pairp f)) (xar-entry-scan-loop rest cli-kind cli-in-mod main-def exps t))
+        ((and (not (null kind)) (equal nm "xa-cli-main"))
+         (xar-entry-scan-loop rest (if (eq cli-kind 'pub) 'pub kind) cli-in-mod main-def exps active))
+        ((and (not (null kind)) (equal nm "main"))
+         (xar-entry-scan-loop rest cli-kind cli-in-mod t exps active))
+        ((eq hd 'export)
+         (xar-entry-scan-loop rest cli-kind cli-in-mod main-def (xar-export-names-loop (cdr f) exps) active))
+        ((eq hd 'export-c)
+         (let ((afn (if (and (pairp (cdr f)) (pairp (cddr f)) (symbolp (car (cddr f)))) (str (car (cddr f))) "")))
+           (xar-entry-scan-loop rest cli-kind cli-in-mod main-def (cons afn exps) active)))
+        ((or (xar-inert-head-p hd) (eq hd 'import))
+         (xar-entry-scan-loop rest cli-kind cli-in-mod main-def exps active))
+        ((eq hd 'module)
+         (let ((body (if (pairp (cdr f)) (cddr f) nil)))
+           (xar-entry-scan-loop rest cli-kind (or cli-in-mod (xar-mod-defines-cli-p body)) main-def exps
+                                (or active (not (xar-inert-forms-p body))))))
+        (t (xar-entry-scan-loop rest cli-kind cli-in-mod main-def exps t))))))
+
+;; True when every transitively imported module source parses to declarations only (no init-time code).
+(def- xar-mods-inert-p ((mods (list xar-VecRes))) -> bool
+  (if (null mods)
+    t
+    (let ((r (try-parse-lisp (vec-get-or (car mods) 2 ""))))
+      (and (eq (vec-get-or r 0 'err) 'ok)
+           (xar-mods-forms-inert-p (vec-get-or r 1 nil))
+           (xar-mods-inert-p (cdr mods))))))
+
+;; True when a module file's top-level forms are declarations, imports, or `(module name ...)` forms of declarations.
+(def- xar-mods-forms-inert-p ((forms any)) -> bool
+  (if (not (pairp forms))
+    (null forms)
+    (let ((f (car forms)))
+      (and (pairp f)
+           (or (xar-inert-head-p (car f))
+               (eq (car f) 'import)
+               (and (eq (car f) 'module) (pairp (cdr f)) (xar-inert-forms-p (cddr f))))
+           (xar-mods-forms-inert-p (cdr forms))))))
+
+;; Diagnose an entry script whose compiled binary would never call an exported `(def xa-cli-main () ...)`: the
+;; runtime then runs only top-level init code and exits 0, so a `main`/private/unexported entry silently does nothing.
+;; Returns nil when xa-cli-main is exported, the source does not parse (the compiler reports it), or init code may run
+;; (mods-known nil means the imported modules were not resolved, so they may hold init code).
+(def xar-entry-diagnostic ((label str) (src str) (mods (list xar-VecRes)) (mods-known bool)) -> any
+  (let ((r (try-parse-lisp src)))
+    (if (not (eq (vec-get-or r 0 'err) 'ok))
+      nil
+      (let* ((sc (xar-entry-scan-loop (vec-get-or r 1 nil) nil nil nil nil nil))
+             (cli-kind (vec-get-or sc 0 nil))
+             (exps (vec-get-or sc 3 nil))
+             (active (vec-get-or sc 4 nil))
+             (listed (xar-str-list-contains-p exps "xa-cli-main"))
+             (pfx (cat label ": "))
+             (hint " (alien-run calls (def xa-cli-main () ...), whose integer result is the exit code)"))
+        (cond
+          ((and (eq cli-kind 'pub) (or (null exps) listed)) nil)
+          ((eq cli-kind 'pub)
+           (cat pfx "a top-level (export ...) or (export-c ...) form omits xa-cli-main, so it is not exported and"
+                " the script would exit 0 without running it; add xa-cli-main to the export list"))
+          ((eq cli-kind 'priv)
+           (cat pfx "xa-cli-main is defined with def- or defun-local, so it is not exported and the script would"
+                " exit 0 without running it; define it with def"))
+          ((vec-get-or sc 1 nil)
+           (cat pfx "xa-cli-main is defined inside a (module ...) form, where it is module-scoped and never run;"
+                " define it at top level"))
+          ((and (vec-get-or sc 2 nil) (not active))
+           (cat pfx "defines main but no xa-cli-main entrypoint, so the script would exit 0 without running main;"
+                " rename main to xa-cli-main" hint ", or run: alien --file " label " --run main"))
+          ((and (not active) mods-known (xar-mods-inert-p mods))
+           (cat pfx "defines no xa-cli-main entrypoint and no top-level expressions, so the script would exit 0"
+                " without running anything; define (def xa-cli-main () ...)" hint))
+          (t nil))))))
+
+;; Append length-framed module name and source byte entries onto the SHA-256 preimage list.
+(def xar-key-append-mods ((mods (list xar-VecRes)) (acc xar-StrList)) -> xar-StrList
+  (if (null mods)
+    (reverse acc)
+    (let* ((m (car mods))
+           (mname (vec-get-or m 0 ""))
+           (mtxt (vec-get-or m 2 ""))
+           (entry (bytes-concat (list "mod:" (str (len mname)) ":" mname ":" (str (len mtxt)) ":" mtxt "\n"))))
+      (xar-key-append-mods (cdr mods) (cons entry acc)))))
+
+;; Push length-framed module name and source byte pieces onto a reversed preimage list for a single `bytes-concat`.
+(def- xar-key-push-mods-rev ((mods (list xar-VecRes)) (acc xar-StrList)) -> xar-StrList
+  (if (null mods)
+    acc
+    (let* ((m (car mods))
+           (mname (vec-get-or m 0 ""))
+           (mtxt (vec-get-or m 2 "")))
+      (xar-key-push-mods-rev (cdr mods)
+        (cons "\n" (cons mtxt (cons ":" (cons (str (len mtxt)) (cons ":" (cons mname (cons ":" (cons (str (len mname)) (cons "mod:" acc)))))))))))))
+
+;; Pre-encode the shared `"script:<len>:<src>\n" + mods` SHA-256 preimage suffix in one flat `bytes-concat`.
+(def- xar-build-key-body-blob ((src str) (mods (list xar-VecRes))) -> str
+  (let ((acc0 (list "\n" src ":" (str (len src)) "script:")))
+    (bytes-concat (reverse (xar-key-push-mods-rev mods acc0)))))
+
+;; Compute an untrusted zero-fork speculative hint key reusing a pre-built script+mods payload blob.
+(def- xar-compute-hint-key-blob ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (body-blob str)) -> str
+  (let* ((fast-fp (cat rp1 ":" (str (nth 0 st1)) ":" (str (nth 1 st1)) ":" (str (nth 2 st1)) "\n"
+                       rp2 ":" (str (nth 0 st2)) ":" (str (nth 1 st2)) ":" (str (nth 2 st2))))
+         (tier (if (get-or opts "o2" nil) "O2" "O1"))
+         (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
+                   ((get-or opts "strict-types" nil) "strict")
+                   (t "tc")))
+         (caps (get-or opts "caps" nil))
+         (caps-k (if (null caps) "-" (cat "=" caps)))
+         (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
+         (fast-k (if (get-or opts "fast" nil) "1" "0"))
+         (shake-k (if (get-or opts "shake" nil) "1" "0"))
+         (parts (list
+                  "alien-run-hint-v1\n"
+                  "tier:" (str (len tier)) ":" tier "\n"
+                  "tc:" (str (len tc)) ":" tc "\n"
+                  "caps:" (str (len caps-k)) ":" caps-k "\n"
+                  "contracts:" (str (len cc-k)) ":" cc-k "\n"
+                  "fast:" (str (len fast-k)) ":" fast-k "\n"
+                  "shake:" (str (len shake-k)) ":" shake-k "\n"
+                  "tools:" (str (len fast-fp)) ":" fast-fp "\n"
+                  body-blob)))
+    (xar-sha256-hex (bytes-concat parts))))
+
+;; Compute an untrusted zero-fork speculative hint key to prefetch script-<key> in one combined stat call on warm hits.
+(def xar-compute-hint-key ((opts xar-Opts) (rp1 str) (st1 any) (rp2 str) (st2 any) (src str) (mods (list xar-VecRes))) -> str
+  (xar-compute-hint-key-blob opts rp1 st1 rp2 st2 (xar-build-key-body-blob src mods)))
+
+;; Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+;; entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
+(def- xar-compute-cache-key-blob ((opts xar-Opts) (tool-fp str) (body-blob str)) -> str
+  (let* ((tier (if (get-or opts "o2" nil) "O2" "O1"))
+         (tc (cond ((get-or opts "no-typecheck" nil) "no-tc")
+                   ((get-or opts "strict-types" nil) "strict")
+                   (t "tc")))
+         (caps (get-or opts "caps" nil))
+         (caps-k (if (null caps) "-" (cat "=" caps)))
+         (cc-k (if (get-or opts "check-contracts" nil) "1" "0"))
+         (fast-k (if (get-or opts "fast" nil) "1" "0"))
+         (shake-k (if (get-or opts "shake" nil) "1" "0"))
+         (parts (list
+                  "alien-run-v3\n"
+                  "tier:" (str (len tier)) ":" tier "\n"
+                  "tc:" (str (len tc)) ":" tc "\n"
+                  "caps:" (str (len caps-k)) ":" caps-k "\n"
+                  "contracts:" (str (len cc-k)) ":" cc-k "\n"
+                  "fast:" (str (len fast-k)) ":" fast-k "\n"
+                  "shake:" (str (len shake-k)) ":" shake-k "\n"
+                  "tools:" (str (len tool-fp)) ":" tool-fp "\n"
+                  body-blob)))
+    (xar-sha256-hex (bytes-concat parts))))
+
+;; Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+(def xar-compute-cache-key ((opts xar-Opts) (tool-fp str) (src str) (mods (list xar-VecRes))) -> str
+  (xar-compute-cache-key-blob opts tool-fp (xar-build-key-body-blob src mods)))

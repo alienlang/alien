@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B with T18A typed match: a (: v vec) pattern cannot take a dyn scrutinee member apart (opacity).
+
+(trait (Source s !e) (read-v ((x s)) -> i64 !e))
+(struct Mem (v i64))
+(impl (Source Mem) (def read-v ((x Mem)) -> i64 (Mem-v x)))
+(def peek ((x (or (dyn Source) i64))) -> any
+  (match x
+    ((: v vec) (vec-ref v 1))
+    (_ 0)))
+(def main () -> any (peek (pack-dyn Source (make-Mem 40))))

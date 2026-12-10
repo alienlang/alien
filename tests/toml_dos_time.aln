@@ -1,0 +1,56 @@
+;;; tests/toml_dos_time.aln -- Times toml parsing a 1 MiB header + 20,000 keys in < 1 s
+;;;
+;;; Guards against O(header_bytes * lines) quadratic header re-hashing regressions.
+;;; Verifies exact parse and key lookup across a 1 MiB [header] followed by 20,000 key-value lines
+;;; in under 1,000,000 us (best of 3 runs). Run with `--strict-types --caps io`.
+
+(import toml :as toml)
+(import result :as res)
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Generates n lines of the form "k<i>=1\n" in order.
+(def- gen-lines ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (gen-lines (fx+ i 1) n (cons (cat "k" (str i) "=1\n") acc))))
+
+;; Parses doc and verifies first and last keys exist under header key hdr.
+(def- parse-ok? ((doc str) (hdr str)) -> bool
+  (match (toml/toml-parse doc)
+    ((res/Err _) nil)
+    ((res/Ok v)
+     (let ((first-ok (match (toml/toml-get-path v (list hdr "k0"))
+                       ((res/Some (toml/TInt ti)) (fx= (toml/tomlint-val ti) 1))
+                       (_ nil)))
+           (last-ok (match (toml/toml-get-path v (list hdr "k19999"))
+                      ((res/Some (toml/TInt ti)) (fx= (toml/tomlint-val ti) 1))
+                      (_ nil))))
+       (and first-ok last-ok)))))
+
+;; Returns best wall time in microseconds across k runs, or -1 if any run fails verification.
+(def- best-us ((doc str) (hdr str) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (ok (parse-ok? doc hdr))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (if ok
+        (best-us doc hdr (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best))
+        -1))))
+
+;; Times parsing of a 1 MiB header + 20,000 key-value lines, requiring completion under 1 s.
+(def main () -> str !io
+  (let* ((hdr (rep "a" 1048576))
+         (doc (cat "[" hdr "]\n" (gen-lines 0 20000 nil)))
+         (us (best-us doc hdr 3 -1)))
+    (cond
+      ((fx< us 0) "FAIL: 1 MiB header + 20k lines failed to parse")
+      ((fx>= us 1000000) (cat "FAIL: 1 MiB header + 20k lines took " (str us) " us (limit 1000000)"))
+      (t (cat "TOML_DOS_OK best_us=" (str us))))))

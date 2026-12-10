@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,notc
+;; Wave-T15: supertraits applied to a permutation of the declaring trait's parameters (index maps).
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+(impl (Convert str i64)
+  (def convert ((x str)) -> i64 (string-to-number x)))
+(trait (Bijection a b) :super ((Convert a b) (Convert b a))
+  (def consistent-p ((x a) (y b)) -> bool
+    (and (equal (convert x) y) (equal (convert y) x))))
+(impl (Bijection i64 str))
+(trait (Flip a b) :super (Convert b a) (flip-tag ((x a) (y b)) -> str))
+(impl (Flip str i64) (def flip-tag ((x str) (y i64)) -> str (cat x (number-to-string y))))
+(def (round-trip a b :where (Bijection a b)) ((x a) (y0 b)) -> a
+  (let (((y b) (convert x))) (if (equal y y0) (convert y) x)))
+(def main () -> list (list (consistent-p 3 "3") (consistent-p 3 "4") (round-trip 12 "12") (flip-tag "k" 1)))

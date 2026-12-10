@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 review: pre-T15 keyword-map code keeps compiling: a get-or sentinel default on a literal record joins.
+(def main ()
+  (let* ((m (map ':a 1 ':b 2))
+         (v (get-or m ':a 'not-found))
+         (w (get-or m ':c 'not-found)))
+    (list v w)))

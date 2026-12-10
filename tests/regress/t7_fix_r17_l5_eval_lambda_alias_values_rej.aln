@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; R17 L-5: aliased (values ...) on a lambda parameter is rejected across compiled modes and alien-eval alike.
+(type Ret (values i64 str))
+
+;; Annotates a lambda parameter with an alias expanding to (values ...).
+(def main () (funcall (lambda ((x Ret)) 0) 1))

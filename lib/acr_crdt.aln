@@ -1,0 +1,865 @@
+;;; lib/acr_crdt.aln -- Pure-Alien State-Based CRDTs (CvRDTs) with Wire Serialization
+;;; Pure functional core (zero effects, --strict-types, --caps none compliant):
+;;;   - GCounter (Grow-Only Counter)
+;;;   - PNCounter (Positive-Negative Counter)
+;;;   - LWWRegister (Last-Write-Wins Register with deterministic (ts, replica, val) total order)
+;;;   - ORSet (Observed-Remove Add-Wins Set with unique (replica, seq) dot tags)
+;;;   - MVRegister (Multi-Value Register with vector-clock causality tracking)
+;;;   - CrdtVal tagged union + lossless length-prefixed wire encode/decode helpers.
+;;; Numeric domain: every counter, clock, dot sequence and wire integer lives in the
+;;; non-negative 61-bit fixnum range [0, 2^60 - 1] (timestamps in [-(2^60 - 1), 2^60 - 1]).
+;;; Local operations saturate at the cap instead of wrapping (orset-add and mvreg-set
+;;; refuse to mint past it), and decoders reject out-of-range, non-canonical, or
+;;; invariant-violating wire states fail-closed by returning nil.
+
+(module acr_crdt
+  (export
+    GCounter PNCounter LWWRegister ORSet MVEntry MVRegister CrdtVal
+    CrdtGCounter CrdtPNCounter CrdtLWW CrdtORSet CrdtMVReg
+    gcounter-new gcounter-inc gcounter-value gcounter-merge gcounter-encode gcounter-decode
+    pncounter-new pncounter-inc pncounter-dec pncounter-value pncounter-merge pncounter-encode pncounter-decode
+    lww-new lww-set lww-get lww-ts lww-replica lww-merge lww-encode lww-decode
+    orset-new orset-add orset-remove orset-contains orset-elements orset-merge orset-encode orset-decode
+    mvreg-new mvreg-set mvreg-get mvreg-merge mvreg-encode mvreg-decode
+    crdt-tag-rank crdt-same-variant crdt-merge crdt-encode crdt-decode
+    crdt-fx-cap crdt-mv-max-entries)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Data Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Grow-only counter mapping replica id to its non-negative local count.
+  (struct GCounter
+    (counts (map str i64)))
+
+  ;; Positive-negative counter represented as a pair of grow-only counters.
+  (struct PNCounter
+    (pos GCounter)
+    (neg GCounter))
+
+  ;; Last-write-wins register carrying a string value, timestamp, and replica id.
+  (struct LWWRegister
+    (val str)
+    (ts i64)
+    (replica str))
+
+  ;; Observed-remove add-wins set: per-element dot sets, tombstoned dots, and per-replica dot clocks.
+  (struct ORSet
+    (adds (map str (map str bool)))
+    (tombstones (map str bool))
+    (clocks (map str i64)))
+
+  ;; Single causally-tagged value entry inside a multi-value register.
+  (struct MVEntry
+    (vc (map str i64))
+    (val str))
+
+  ;; Multi-value register holding all mutually concurrent (vector-clock, value) entries.
+  (struct MVRegister
+    (entries (list MVEntry)))
+
+  ;; Tagged CRDT envelope for uniform wire transport and SWIM anti-entropy gossip.
+  (data CrdtVal
+    (CrdtGCounter (gc GCounter))
+    (CrdtPNCounter (pn PNCounter))
+    (CrdtLWW (reg LWWRegister))
+    (CrdtORSet (os ORSet))
+    (CrdtMVReg (mv MVRegister)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure Comparison, Sorting & Map Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compare two strings bytewise starting at index i; returns t iff a < b.
+  (def- str-lt-at ((a str) (b str) (i i64) (la i64) (lb i64)) -> bool
+    (cond
+      ((and (fx= i la) (fx= i lb)) nil)
+      ((fx= i la) t)
+      ((fx= i lb) nil)
+      (t
+       (let ((ba (byte a i))
+             (bb (byte b i)))
+         (cond
+           ((fx< ba bb) t)
+           ((fx> ba bb) nil)
+           (t (str-lt-at a b (fx+ i 1) la lb)))))))
+
+  ;; Strict lexicographic bytewise less-than on strings.
+  (def- str-lt ((a str) (b str)) -> bool
+    (str-lt-at a b 0 (len a) (len b)))
+
+  ;; Return the maximum of two fixnums.
+  (def- fx-max ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Largest non-negative 61-bit fixnum: every counter, clock, seq and wire integer is bounded by it.
+  (def crdt-fx-cap () -> i64
+    1152921504606846975)
+
+  ;; Maximum number of concurrent MV-Register entries admitted from the wire (bounds quadratic merge work).
+  (def crdt-mv-max-entries () -> i64
+    1024)
+
+  ;; Saturating addition of two non-negative fixnums, clamped at crdt-fx-cap instead of wrapping negative.
+  (def- sat-add ((a i64) (b i64)) -> i64
+    (if (fx> b (fx- (crdt-fx-cap) a)) (crdt-fx-cap) (fx+ a b)))
+
+  ;; Reverse-append a list of strings onto a tail list.
+  (def- rev-append-str ((xs (list str)) (tail (list str))) -> (list str)
+    (if (null xs) tail (rev-append-str (cdr xs) (cons (car xs) tail))))
+
+  ;; Merge two ascending lists of strings in O(n) time and O(1) stack.
+  (def- merge-str-lists ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (rev-append-str acc b))
+      ((null b) (rev-append-str acc a))
+      ((str-lt (car b) (car a)) (merge-str-lists a (cdr b) (cons (car b) acc)))
+      (t (merge-str-lists (cdr a) b (cons (car a) acc)))))
+
+  ;; Wrap each string in a singleton run for bottom-up merge sort.
+  (def- msort-str-init ((xs (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null xs) acc (msort-str-init (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Perform one pairwise merge pass over sorted string runs.
+  (def- msort-str-pass ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (msort-str-pass (cddr runs) (cons (merge-str-lists (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merge string runs until a single sorted list remains.
+  (def- msort-str-all ((runs (list (list str)))) -> (list str)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (msort-str-all (msort-str-pass runs nil)))))
+
+  ;; Sort a list of strings in ascending bytewise order.
+  (def- sort-strings ((xs (list str))) -> (list str)
+    (msort-str-all (msort-str-init xs nil)))
+
+  ;; Join a reversed list of string chunks into one string.
+  (def- join-chunks ((chunks (list str)) (acc str)) -> str
+    (if (null chunks) acc (join-chunks (cdr chunks) (cat (car chunks) acc))))
+
+  ;; Pointwise maximum merge of keys from ks in src into dst (keeping only positive entries).
+  (def- merge-i64-map-keys ((ks (list str)) (src (map str i64)) (dst (map str i64))) -> (map str i64)
+    (if (null ks)
+      dst
+      (let* ((k (car ks))
+             (sv (get-or src k 0))
+             (dv (get-or dst k 0))
+             (mv (fx-max sv dv)))
+        (merge-i64-map-keys (cdr ks) src (if (fx> mv 0) (put dst k mv) dst)))))
+
+  ;; Pointwise maximum of two non-negative (map str i64) maps.
+  (def- merge-i64-maps ((a (map str i64)) (b (map str i64))) -> (map str i64)
+    (merge-i64-map-keys (map-keys b) b (merge-i64-map-keys (map-keys a) a (map))))
+
+  ;; Union keys ks into a (map str bool) set.
+  (def- union-bool-keys ((ks (list str)) (dst (map str bool))) -> (map str bool)
+    (if (null ks)
+      dst
+      (union-bool-keys (cdr ks) (put dst (car ks) t))))
+
+  ;; Union two (map str bool) sets.
+  (def- union-bool-maps ((a (map str bool)) (b (map str bool))) -> (map str bool)
+    (union-bool-keys (map-keys b) (union-bool-keys (map-keys a) (map))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. G-Counter (Grow-Only Counter)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create an empty grow-only counter with zero count for all replicas.
+  (def gcounter-new () -> GCounter
+    (make-gcounter (map)))
+
+  ;; Increment replica's counter slot by delta, saturating at crdt-fx-cap (non-positive deltas are ignored).
+  (def gcounter-inc ((gc GCounter) (replica str) (delta i64)) -> GCounter
+    (if (fx<= delta 0)
+      gc
+      (let* ((m (gcounter-counts gc))
+             (cur (get-or m replica 0)))
+        (make-gcounter (put m replica (sat-add cur delta))))))
+
+  ;; Saturating sum of all values in a counter map over its key list.
+  (def- sum-counts-loop ((ks (list str)) (m (map str i64)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (sum-counts-loop (cdr ks) m (sat-add acc (get-or m (car ks) 0)))))
+
+  ;; Return the total value of a grow-only counter across all replicas (saturating at crdt-fx-cap).
+  (def gcounter-value ((gc GCounter)) -> i64
+    (let ((m (gcounter-counts gc)))
+      (sum-counts-loop (map-keys m) m 0)))
+
+  ;; Semilattice join of two grow-only counters via pointwise maximum.
+  (def gcounter-merge ((a GCounter) (b GCounter)) -> GCounter
+    (make-gcounter (merge-i64-maps (gcounter-counts a) (gcounter-counts b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. PN-Counter (Positive-Negative Counter)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create an empty positive-negative counter with value 0.
+  (def pncounter-new () -> PNCounter
+    (make-pncounter (gcounter-new) (gcounter-new)))
+
+  ;; Increment replica's positive counter by delta (non-positive deltas are ignored).
+  (def pncounter-inc ((pn PNCounter) (replica str) (delta i64)) -> PNCounter
+    (make-pncounter (gcounter-inc (pncounter-pos pn) replica delta) (pncounter-neg pn)))
+
+  ;; Increment replica's negative counter by delta (non-positive deltas are ignored).
+  (def pncounter-dec ((pn PNCounter) (replica str) (delta i64)) -> PNCounter
+    (make-pncounter (pncounter-pos pn) (gcounter-inc (pncounter-neg pn) replica delta)))
+
+  ;; Return the signed net value (pos - neg) of a PN-Counter.
+  (def pncounter-value ((pn PNCounter)) -> i64
+    (fx- (gcounter-value (pncounter-pos pn)) (gcounter-value (pncounter-neg pn))))
+
+  ;; Semilattice join of two PN-Counters by merging pos and neg G-Counters independently.
+  (def pncounter-merge ((a PNCounter) (b PNCounter)) -> PNCounter
+    (make-pncounter
+      (gcounter-merge (pncounter-pos a) (pncounter-pos b))
+      (gcounter-merge (pncounter-neg a) (pncounter-neg b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. LWW-Register (Last-Write-Wins Register)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create a new LWW-Register with initial value, timestamp, and replica id.
+  (def lww-new ((val str) (ts i64) (replica str)) -> LWWRegister
+    (make-lwwregister val ts replica))
+
+  ;; Strict total order on LWWRegister: (ts, replica, val) lexicographically.
+  (def- lww-lt ((a LWWRegister) (b LWWRegister)) -> bool
+    (let ((ta (lwwregister-ts a))
+          (tb (lwwregister-ts b)))
+      (cond
+        ((fx< ta tb) t)
+        ((fx> ta tb) nil)
+        (t
+         (let ((ra (lwwregister-replica a))
+               (rb (lwwregister-replica b)))
+           (cond
+             ((str-lt ra rb) t)
+             ((str-lt rb ra) nil)
+             (t (str-lt (lwwregister-val a) (lwwregister-val b)))))))))
+
+  ;; Semilattice join of two LWW-Registers using deterministic (ts, replica, val) ordering.
+  (def lww-merge ((a LWWRegister) (b LWWRegister)) -> LWWRegister
+    (if (lww-lt a b) b a))
+
+  ;; Monotonically update an LWW-Register by merging with a candidate (val, ts, replica) write.
+  (def lww-set ((reg LWWRegister) (val str) (ts i64) (replica str)) -> LWWRegister
+    (lww-merge reg (make-lwwregister val ts replica)))
+
+  ;; Read the current string value stored in an LWW-Register.
+  (def lww-get ((reg LWWRegister)) -> str
+    (lwwregister-val reg))
+
+  ;; Read the winning timestamp stored in an LWW-Register.
+  (def lww-ts ((reg LWWRegister)) -> i64
+    (lwwregister-ts reg))
+
+  ;; Read the winning replica id stored in an LWW-Register.
+  (def lww-replica ((reg LWWRegister)) -> str
+    (lwwregister-replica reg))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. OR-Set (Observed-Remove Add-Wins Set)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create an empty observed-remove set.
+  (def orset-new () -> ORSet
+    (make-orset (map) (map) (map)))
+
+  ;; Format a collision-free length-prefixed dot tag "(replica, seq)".
+  (def- make-dot ((replica str) (seq i64)) -> str
+    (cat (str (len replica)) ":" replica ":" (str seq)))
+
+  ;; Add elem to the OR-Set from replica, minting a fresh (replica, clocks[replica] + 1) dot.
+  ;; The decoder guarantees every dot is <= its replica clock, so the minted dot is fresh; a
+  ;; replica whose clock reached crdt-fx-cap cannot mint and the state is returned unchanged.
+  (def orset-add ((s ORSet) (replica str) (elem str)) -> ORSet
+    (let* ((clocks (orset-clocks s))
+           (cur-seq (get-or clocks replica 0)))
+      (if (fx>= cur-seq (crdt-fx-cap))
+        s
+        (let* ((next-seq (fx+ 1 cur-seq))
+               (dot (make-dot replica next-seq))
+               (adds (orset-adds s))
+               (cur-dots (get-or adds elem (map)))
+               (new-dots (put cur-dots dot t)))
+          (make-orset (put adds elem new-dots) (orset-tombstones s) (put clocks replica next-seq))))))
+
+  ;; Remove elem from the OR-Set by tombstoning all currently observed dots of elem.
+  (def orset-remove ((s ORSet) (elem str)) -> ORSet
+    (let ((adds (orset-adds s)))
+      (if (has adds elem)
+        (let* ((edots (get adds elem))
+               (new-tombs (union-bool-maps (orset-tombstones s) edots)))
+          (make-orset adds new-tombs (orset-clocks s)))
+        s)))
+
+  ;; Return t iff at least one dot in ds is absent from tombstones.
+  (def- any-live-dot ((ds (list str)) (tombs (map str bool))) -> bool
+    (cond
+      ((null ds) nil)
+      ((not (has tombs (car ds))) t)
+      (t (any-live-dot (cdr ds) tombs))))
+
+  ;; Return t iff elem is currently present (has at least one non-tombstoned dot).
+  (def orset-contains ((s ORSet) (elem str)) -> bool
+    (let ((adds (orset-adds s)))
+      (if (has adds elem)
+        (any-live-dot (map-keys (get adds elem)) (orset-tombstones s))
+        nil)))
+
+  ;; Collect all elements in ks that have at least one live dot.
+  (def- collect-live-elems ((ks (list str)) (adds (map str (map str bool)))
+                            (tombs (map str bool)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (let* ((e (car ks))
+             (edots (get adds e)))
+        (collect-live-elems (cdr ks) adds tombs
+          (if (any-live-dot (map-keys edots) tombs) (cons e acc) acc)))))
+
+  ;; Return the sorted list of all elements currently present in the OR-Set.
+  (def orset-elements ((s ORSet)) -> (list str)
+    (let ((adds (orset-adds s)))
+      (sort-strings (collect-live-elems (map-keys adds) adds (orset-tombstones s) nil))))
+
+  ;; Merge per-element dot sets from src into dst over keys ks.
+  (def- merge-adds-keys ((ks (list str)) (src (map str (map str bool)))
+                         (dst (map str (map str bool)))) -> (map str (map str bool))
+    (if (null ks)
+      dst
+      (let* ((k (car ks))
+             (sdots (get src k))
+             (ndots (if (has dst k) (union-bool-maps (get dst k) sdots) (union-bool-maps sdots (map)))))
+        (merge-adds-keys (cdr ks) src (put dst k ndots)))))
+
+  ;; Semilattice join of two OR-Sets: union of adds, union of tombstones, pointwise max of clocks.
+  (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
+    (let* ((adds1 (merge-adds-keys (map-keys (orset-adds a)) (orset-adds a) (map)))
+           (adds2 (merge-adds-keys (map-keys (orset-adds b)) (orset-adds b) adds1))
+           (tombs (union-bool-maps (orset-tombstones a) (orset-tombstones b)))
+           (clocks (merge-i64-maps (orset-clocks a) (orset-clocks b))))
+      (make-orset adds2 tombs clocks)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. MV-Register (Multi-Value Register with Vector Clocks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create an empty multi-value register with no concurrent values.
+  (def mvreg-new () -> MVRegister
+    (make-mvregister nil))
+
+  ;; Return t iff every key in ks has a[k] <= b[k].
+  (def- vc-leq-keys ((ks (list str)) (a (map str i64)) (b (map str i64))) -> bool
+    (cond
+      ((null ks) t)
+      ((fx> (get-or a (car ks) 0) (get-or b (car ks) 0)) nil)
+      (t (vc-leq-keys (cdr ks) a b))))
+
+  ;; Return t iff vector clock a is causally less-than-or-equal to b.
+  (def- vc-leq ((a (map str i64)) (b (map str i64))) -> bool
+    (vc-leq-keys (map-keys a) a b))
+
+  ;; Return t iff vector clock a is strictly dominated by b (a <= b and not b <= a).
+  (def- vc-lt ((a (map str i64)) (b (map str i64))) -> bool
+    (and (vc-leq a b) (not (vc-leq b a))))
+
+  ;; Compute the pointwise maximum vector clock across all entries in xs.
+  (def- vc-lub-entries ((xs (list MVEntry)) (acc (map str i64))) -> (map str i64)
+    (if (null xs)
+      acc
+      (vc-lub-entries (cdr xs) (merge-i64-maps acc (mventry-vc (car xs))))))
+
+  ;; Write val from replica, advancing the least upper bound of all observed vector clocks.
+  ;; A replica whose clock component reached crdt-fx-cap cannot advance; the register is returned unchanged.
+  (def mvreg-set ((reg MVRegister) (replica str) (val str)) -> MVRegister
+    (let* ((lub (vc-lub-entries (mvregister-entries reg) (map)))
+           (cur-c (get-or lub replica 0)))
+      (if (fx>= cur-c (crdt-fx-cap))
+        reg
+        (make-mvregister (list (make-mventry (put lub replica (fx+ 1 cur-c)) val))))))
+
+  ;; Extract the list of values from MVEntry records.
+  (def- mv-extract-vals ((xs (list MVEntry)) (acc (list str))) -> (list str)
+    (if (null xs) acc (mv-extract-vals (cdr xs) (cons (mventry-val (car xs)) acc))))
+
+  ;; Return the sorted list of all currently concurrent values in the MV-Register.
+  (def mvreg-get ((reg MVRegister)) -> (list str)
+    (sort-strings (mv-extract-vals (mvregister-entries reg) nil)))
+
+  ;; Build a canonical string representation of a vector clock for deterministic ordering.
+  (def- vc-canon-loop ((ks (list str)) (vc (map str i64)) (acc (list str))) -> str
+    (if (null ks)
+      (join-chunks acc "")
+      (let* ((k (car ks))
+             (v (get-or vc k 0))
+             (chunk (cat (str (len k)) ":" k "=" (str v) ";")))
+        (vc-canon-loop (cdr ks) vc (cons chunk acc)))))
+
+  ;; Canonical string key for an MVEntry so merged entry lists have deterministic order.
+  (def- mventry-key ((e MVEntry)) -> str
+    (let* ((vc (mventry-vc e))
+           (cks (vc-canon-loop (sort-strings (map-keys vc)) vc nil))
+           (v (mventry-val e)))
+      (cat (str (len cks)) ":" cks (str (len v)) ":" v)))
+
+  ;; Strict total order on MVEntry via canonical key.
+  (def- mventry-lt ((a MVEntry) (b MVEntry)) -> bool
+    (str-lt (mventry-key a) (mventry-key b)))
+
+  ;; Return t iff entry e is strictly dominated by any entry in all.
+  (def- mventry-dominated ((e MVEntry) (all (list MVEntry))) -> bool
+    (cond
+      ((null all) nil)
+      ((vc-lt (mventry-vc e) (mventry-vc (car all))) t)
+      (t (mventry-dominated e (cdr all)))))
+
+  ;; Filter entries xs, keeping only those not strictly dominated by any entry in all.
+  (def- filter-maximal ((xs (list MVEntry)) (all (list MVEntry)) (acc (list MVEntry))) -> (list MVEntry)
+    (if (null xs)
+      acc
+      (let ((e (car xs)))
+        (filter-maximal (cdr xs) all (if (mventry-dominated e all) acc (cons e acc))))))
+
+  ;; Reverse-append MVEntry list onto tail.
+  (def- rev-append-mv ((xs (list MVEntry)) (tail (list MVEntry))) -> (list MVEntry)
+    (if (null xs) tail (rev-append-mv (cdr xs) (cons (car xs) tail))))
+
+  ;; Append two MVEntry lists in O(1) stack via two tail-recursive reverse-appends.
+  (def- append-mventries ((a (list MVEntry)) (b (list MVEntry))) -> (list MVEntry)
+    (rev-append-mv (rev-append-mv a nil) b))
+
+  ;; Merge two ascending MVEntry lists.
+  (def- merge-mv-lists ((a (list MVEntry)) (b (list MVEntry)) (acc (list MVEntry))) -> (list MVEntry)
+    (cond
+      ((null a) (rev-append-mv acc b))
+      ((null b) (rev-append-mv acc a))
+      ((mventry-lt (car b) (car a)) (merge-mv-lists a (cdr b) (cons (car b) acc)))
+      (t (merge-mv-lists (cdr a) b (cons (car a) acc)))))
+
+  ;; Wrap each MVEntry in a singleton run for bottom-up merge sort.
+  (def- msort-mv-init ((xs (list MVEntry)) (acc (list (list MVEntry)))) -> (list (list MVEntry))
+    (if (null xs) acc (msort-mv-init (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Perform one pairwise merge pass over sorted MVEntry runs.
+  (def- msort-mv-pass ((runs (list (list MVEntry))) (acc (list (list MVEntry)))) -> (list (list MVEntry))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (msort-mv-pass (cddr runs) (cons (merge-mv-lists (car runs) (cadr runs) nil) acc)))))
+
+  ;; Repeatedly merge MVEntry runs until one sorted list remains.
+  (def- msort-mv-all ((runs (list (list MVEntry)))) -> (list MVEntry)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (msort-mv-all (msort-mv-pass runs nil)))))
+
+  ;; Deduplicate adjacent equal entries in a sorted MVEntry list.
+  (def- dedup-sorted-mv ((xs (list MVEntry)) (prev-key (? str)) (acc (list MVEntry))) -> (list MVEntry)
+    (if (null xs)
+      (rev-append-mv acc nil)
+      (let* ((e (car xs))
+             (k (mventry-key e)))
+        (if (and (not (null prev-key)) (equal k prev-key))
+          (dedup-sorted-mv (cdr xs) prev-key acc)
+          (dedup-sorted-mv (cdr xs) k (cons e acc))))))
+
+  ;; Canonical MV entry set: sort, deduplicate first, then keep only undominated entries in sorted order.
+  (def- mv-normalize ((xs (list MVEntry))) -> (list MVEntry)
+    (let* ((sorted (msort-mv-all (msort-mv-init xs nil)))
+           (uniq (dedup-sorted-mv sorted nil nil))
+           (maxed (filter-maximal uniq uniq nil)))
+      (rev-append-mv maxed nil)))
+
+  ;; Semilattice join of two MV-Registers: maximal undominated (vc, val) entries, sorted and deduplicated.
+  (def mvreg-merge ((a MVRegister) (b MVRegister)) -> MVRegister
+    (make-mvregister (mv-normalize (append-mventries (mvregister-entries a) (mvregister-entries b)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Pure Wire Serialization & Deserialization
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode a string with length prefix "<len>:<bytes>".
+  (def- enc-str ((s str)) -> str
+    (cat (str (len s)) ":" s))
+
+  ;; Encode a signed fixnum terminated by ";".
+  (def- enc-i64 ((n i64)) -> str
+    (cat (str n) ";"))
+
+  ;; Parse canonical unsigned decimal digits from pos up to byte delim (-1 means end of string),
+  ;; rejecting empty input, leading zeros, and any value above crdt-fx-cap before it can overflow.
+  (def- dec-uint-until ((s str) (pos i64) (n i64) (delim i64) (acc i64) (ndig i64)) -> (? (pair i64 i64))
+    (if (fx>= pos n)
+      (if (and (fx= delim -1) (fx> ndig 0)) (cons acc pos) nil)
+      (let ((b (byte s pos)))
+        (cond
+          ((fx= b delim) (if (fx> ndig 0) (cons acc (fx+ pos 1)) nil))
+          ((and (fx>= b 48) (fx<= b 57))
+           (let ((d (fx- b 48)))
+             (cond
+               ((and (fx= ndig 1) (fx= acc 0)) nil)
+               ((fx> acc (fx/ (fx- (crdt-fx-cap) d) 10)) nil)
+               (t (dec-uint-until s (fx+ pos 1) n delim (fx+ (fx* acc 10) d) (fx+ ndig 1))))))
+          (t nil)))))
+
+  ;; Decode a ";"-terminated canonical signed integer in [-cap, cap] starting at pos ("-0" is rejected).
+  (def- dec-i64 ((s str) (pos i64)) -> (? (pair i64 i64))
+    (let ((n (len s)))
+      (cond
+        ((fx>= pos n) nil)
+        ((fx= (byte s pos) 45)
+         (let ((r (dec-uint-until s (fx+ pos 1) n 59 0 0)))
+           (if (or (null r) (fx= (car r) 0)) nil (cons (fx- 0 (car r)) (cdr r)))))
+        (t (dec-uint-until s pos n 59 0 0)))))
+
+  ;; Decode a ";"-terminated element count, rejecting counts larger than the bytes remaining after it.
+  (def- dec-count ((s str) (pos i64)) -> (? (pair i64 i64))
+    (let ((r (dec-uint-until s pos (len s) 59 0 0)))
+      (if (or (null r) (fx> (car r) (fx- (len s) (cdr r)))) nil r)))
+
+  ;; Decode a length-prefixed string "<len>:<bytes>" starting at pos, bounds-checked without overflow.
+  (def- dec-str ((s str) (pos i64)) -> (? (pair str i64))
+    (let* ((n (len s))
+           (lr (dec-uint-until s pos n 58 0 0)))
+      (if (null lr)
+        nil
+        (let ((slen (car lr))
+              (start (cdr lr)))
+          (if (fx> slen (fx- n start))
+            nil
+            (cons (sub s start (fx+ start slen)) (fx+ start slen)))))))
+
+  ;; Return t iff key k may follow prev in a canonical strictly ascending (duplicate-free) key sequence.
+  (def- key-follows ((prev (? str)) (k str)) -> bool
+    (or (null prev) (str-lt prev k)))
+
+  ;; Encode sorted keys of a (map str i64) into chunks.
+  (def- enc-i64-map-loop ((ks (list str)) (m (map str i64)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (enc-i64-map-loop (cdr ks) m (cons (enc-i64 (get-or m k 0)) (cons (enc-str k) acc))))))
+
+  ;; Encode a (map str i64) deterministically with count prefix.
+  (def- enc-i64-map ((m (map str i64))) -> str
+    (let* ((ks (sort-strings (map-keys m)))
+           (chunks (enc-i64-map-loop ks m (list (enc-i64 (len ks))))))
+      (join-chunks chunks "")))
+
+  ;; Decode rem entries of a canonical (map str i64): strictly ascending keys, values in [1, cap].
+  (def- dec-i64-map-loop ((s str) (pos i64) (rem i64) (prev (? str))
+                          (acc (map str i64))) -> (? (pair (map str i64) i64))
+    (if (fx= rem 0)
+      (cons acc pos)
+      (let ((kr (dec-str s pos)))
+        (if (or (null kr) (not (key-follows prev (car kr))))
+          nil
+          (let ((vr (dec-i64 s (cdr kr))))
+            (if (or (null vr) (fx<= (car vr) 0))
+              nil
+              (dec-i64-map-loop s (cdr vr) (fx- rem 1) (car kr) (put acc (car kr) (car vr)))))))))
+
+  ;; Decode a count-prefixed canonical positive (map str i64) starting at pos.
+  (def- dec-i64-map ((s str) (pos i64)) -> (? (pair (map str i64) i64))
+    (let ((cr (dec-count s pos)))
+      (if (null cr)
+        nil
+        (dec-i64-map-loop s (cdr cr) (car cr) nil (map)))))
+
+  ;; Encode sorted keys of a (map str bool) set into chunks.
+  (def- enc-bool-map-loop ((ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (enc-bool-map-loop (cdr ks) (cons (enc-str (car ks)) acc))))
+
+  ;; Encode a (map str bool) set deterministically with count prefix.
+  (def- enc-bool-map ((m (map str bool))) -> str
+    (let* ((ks (sort-strings (map-keys m)))
+           (chunks (enc-bool-map-loop ks (list (enc-i64 (len ks))))))
+      (join-chunks chunks "")))
+
+  ;; Decode rem strictly ascending keys of a (map str bool) set starting at pos.
+  (def- dec-bool-map-loop ((s str) (pos i64) (rem i64) (prev (? str))
+                           (acc (map str bool))) -> (? (pair (map str bool) i64))
+    (if (fx= rem 0)
+      (cons acc pos)
+      (let ((kr (dec-str s pos)))
+        (if (or (null kr) (not (key-follows prev (car kr))))
+          nil
+          (dec-bool-map-loop s (cdr kr) (fx- rem 1) (car kr) (put acc (car kr) t))))))
+
+  ;; Decode a count-prefixed canonical (map str bool) set starting at pos.
+  (def- dec-bool-map ((s str) (pos i64)) -> (? (pair (map str bool) i64))
+    (let ((cr (dec-count s pos)))
+      (if (null cr)
+        nil
+        (dec-bool-map-loop s (cdr cr) (car cr) nil (map)))))
+
+  ;; Check whether wire string s begins with 4-byte magic prefix tag.
+  (def- has-magic ((s str) (tag str)) -> bool
+    (and (fx>= (len s) 4) (equal (sub s 0 4) tag)))
+
+  ;; Encode a GCounter to a canonical wire string.
+  (def gcounter-encode ((gc GCounter)) -> str
+    (cat "GC1;" (enc-i64-map (gcounter-counts gc))))
+
+  ;; Decode a GCounter from a wire string, returning nil on malformed or non-canonical input.
+  (def gcounter-decode ((s str)) -> (? GCounter)
+    (if (not (has-magic s "GC1;"))
+      nil
+      (let ((r (dec-i64-map s 4)))
+        (if (and (not (null r)) (fx= (cdr r) (len s)))
+          (make-gcounter (car r))
+          nil))))
+
+  ;; Encode a PNCounter to a canonical wire string.
+  (def pncounter-encode ((pn PNCounter)) -> str
+    (cat "PN1;"
+         (enc-i64-map (gcounter-counts (pncounter-pos pn)))
+         (enc-i64-map (gcounter-counts (pncounter-neg pn)))))
+
+  ;; Decode a PNCounter from a wire string, returning nil on malformed or non-canonical input.
+  (def pncounter-decode ((s str)) -> (? PNCounter)
+    (if (not (has-magic s "PN1;"))
+      nil
+      (let ((r1 (dec-i64-map s 4)))
+        (if (null r1)
+          nil
+          (let ((r2 (dec-i64-map s (cdr r1))))
+            (if (and (not (null r2)) (fx= (cdr r2) (len s)))
+              (make-pncounter (make-gcounter (car r1)) (make-gcounter (car r2)))
+              nil))))))
+
+  ;; Encode an LWWRegister to a canonical wire string.
+  (def lww-encode ((reg LWWRegister)) -> str
+    (cat "LW1;"
+         (enc-str (lwwregister-val reg))
+         (enc-i64 (lwwregister-ts reg))
+         (enc-str (lwwregister-replica reg))))
+
+  ;; Decode an LWWRegister from a wire string, returning nil on malformed or out-of-range input.
+  (def lww-decode ((s str)) -> (? LWWRegister)
+    (if (not (has-magic s "LW1;"))
+      nil
+      (let ((vr (dec-str s 4)))
+        (if (null vr)
+          nil
+          (let ((tr (dec-i64 s (cdr vr))))
+            (if (null tr)
+              nil
+              (let ((rr (dec-str s (cdr tr))))
+                (if (and (not (null rr)) (fx= (cdr rr) (len s)))
+                  (make-lwwregister (car vr) (car tr) (car rr))
+                  nil))))))))
+
+  ;; Encode sorted element->dots entries of an ORSet into chunks.
+  (def- enc-orset-adds-loop ((ks (list str)) (adds (map str (map str bool))) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (enc-orset-adds-loop (cdr ks) adds (cons (enc-bool-map (get adds k)) (cons (enc-str k) acc))))))
+
+  ;; Encode an ORSet to a canonical wire string.
+  (def orset-encode ((os ORSet)) -> str
+    (let* ((adds (orset-adds os))
+           (ks (sort-strings (map-keys adds)))
+           (chunks (enc-orset-adds-loop ks adds (list (enc-i64 (len ks)) "OR1;"))))
+      (cat (join-chunks chunks "")
+           (enc-bool-map (orset-tombstones os))
+           (enc-i64-map (orset-clocks os)))))
+
+  ;; Decode rem element->dots entries (strictly ascending elements, non-empty dot sets) starting at pos.
+  (def- dec-orset-adds-loop ((s str) (pos i64) (rem i64) (prev (? str))
+                             (acc (map str (map str bool)))) -> (? (pair (map str (map str bool)) i64))
+    (if (fx= rem 0)
+      (cons acc pos)
+      (let ((kr (dec-str s pos)))
+        (if (or (null kr) (not (key-follows prev (car kr))))
+          nil
+          (let ((dr (dec-bool-map s (cdr kr))))
+            (if (or (null dr) (null (map-keys (car dr))))
+              nil
+              (dec-orset-adds-loop s (cdr dr) (fx- rem 1) (car kr) (put acc (car kr) (car dr)))))))))
+
+  ;; Parse a canonical dot "<len>:<replica>:<seq>" into (replica . seq) with seq in [1, cap], or nil.
+  (def- parse-dot ((d str)) -> (? (pair str i64))
+    (let* ((n (len d))
+           (rr (dec-str d 0)))
+      (if (or (null rr) (fx>= (cdr rr) n) (not (fx= (byte d (cdr rr)) 58)))
+        nil
+        (let ((sr (dec-uint-until d (fx+ (cdr rr) 1) n -1 0 0)))
+          (if (or (null sr) (fx<= (car sr) 0)) nil (cons (car rr) (car sr)))))))
+
+  ;; Validate one element's dots (canonical, seq <= clocks[replica], not owned by another element),
+  ;; returning the extended set of owned dots or nil on the first violation.
+  (def- check-dots ((ds (list str)) (clocks (map str i64)) (seen (map str bool))) -> (? (map str bool))
+    (if (null ds)
+      seen
+      (let* ((d (car ds))
+             (pd (parse-dot d)))
+        (cond
+          ((null pd) nil)
+          ((fx> (cdr pd) (get-or clocks (car pd) 0)) nil)
+          ((has seen d) nil)
+          (t (check-dots (cdr ds) clocks (put seen d t)))))))
+
+  ;; Validate the dot sets of every element in ks, returning all owned dots or nil on violation.
+  (def- check-elem-dots ((ks (list str)) (adds (map str (map str bool))) (clocks (map str i64))
+                         (seen (map str bool))) -> (? (map str bool))
+    (if (null ks)
+      seen
+      (let ((r (check-dots (map-keys (get adds (car ks))) clocks seen)))
+        (if (null r) nil (check-elem-dots (cdr ks) adds clocks r)))))
+
+  ;; Return t iff every key in ks is present in the set m.
+  (def- all-keys-in ((ks (list str)) (m (map str bool))) -> bool
+    (cond
+      ((null ks) t)
+      ((not (has m (car ks))) nil)
+      (t (all-keys-in (cdr ks) m))))
+
+  ;; ORSet clock invariant: dots are canonical, owned by one element, covered by clocks (so orset-add
+  ;; always mints a fresh dot), and every tombstone is an observed dot.
+  (def- orset-wire-valid ((adds (map str (map str bool))) (tombs (map str bool)) (clocks (map str i64))) -> bool
+    (let ((seen (check-elem-dots (map-keys adds) adds clocks (map))))
+      (and (not (null seen)) (all-keys-in (map-keys tombs) seen))))
+
+  ;; Decode an ORSet from a wire string, returning nil on malformed input or a clock-invariant violation.
+  (def orset-decode ((s str)) -> (? ORSet)
+    (if (not (has-magic s "OR1;"))
+      nil
+      (let ((cr (dec-count s 4)))
+        (if (null cr)
+          nil
+          (let ((ar (dec-orset-adds-loop s (cdr cr) (car cr) nil (map))))
+            (if (null ar)
+              nil
+              (let ((tr (dec-bool-map s (cdr ar))))
+                (if (null tr)
+                  nil
+                  (let ((clr (dec-i64-map s (cdr tr))))
+                    (if (and (not (null clr))
+                             (fx= (cdr clr) (len s))
+                             (orset-wire-valid (car ar) (car tr) (car clr)))
+                      (make-orset (car ar) (car tr) (car clr))
+                      nil))))))))))
+
+  ;; Encode MVEntry list into chunks.
+  (def- enc-mv-entries-loop ((xs (list MVEntry)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((e (car xs)))
+        (enc-mv-entries-loop (cdr xs)
+          (cons (enc-str (mventry-val e)) (cons (enc-i64-map (mventry-vc e)) acc))))))
+
+  ;; Encode an MVRegister to a canonical wire string.
+  (def mvreg-encode ((mv MVRegister)) -> str
+    (let* ((xs (mvregister-entries mv))
+           (chunks (enc-mv-entries-loop xs (list (enc-i64 (len xs)) "MV1;"))))
+      (join-chunks chunks "")))
+
+  ;; Decode rem MVEntry items (each with a non-empty positive vector clock) starting at pos.
+  (def- dec-mv-entries-loop ((s str) (pos i64) (rem i64) (acc (list MVEntry))) -> (? (pair (list MVEntry) i64))
+    (if (fx= rem 0)
+      (cons acc pos)
+      (let ((vcr (dec-i64-map s pos)))
+        (if (or (null vcr) (null (map-keys (car vcr))))
+          nil
+          (let ((vr (dec-str s (cdr vcr))))
+            (if (null vr)
+              nil
+              (dec-mv-entries-loop s (cdr vr) (fx- rem 1) (cons (make-mventry (car vcr) (car vr)) acc))))))))
+
+  ;; Decode an MVRegister (at most crdt-mv-max-entries entries), normalizing to the canonical maximal
+  ;; antichain so decoded states merge associatively and idempotently; nil on malformed input.
+  (def mvreg-decode ((s str)) -> (? MVRegister)
+    (if (not (has-magic s "MV1;"))
+      nil
+      (let ((cr (dec-count s 4)))
+        (if (or (null cr) (fx> (car cr) (crdt-mv-max-entries)))
+          nil
+          (let ((er (dec-mv-entries-loop s (cdr cr) (car cr) nil)))
+            (if (and (not (null er)) (fx= (cdr er) (len s)))
+              (make-mvregister (mv-normalize (car er)))
+              nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Tagged CrdtVal Dispatch Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic variant rank (GCounter < PNCounter < LWW < ORSet < MVReg) used to totally order
+  ;; mismatched CrdtVal variants so crdt-merge stays commutative, associative and idempotent.
+  (def crdt-tag-rank ((v CrdtVal)) -> i64
+    (match v
+      ((CrdtGCounter _) 0)
+      ((CrdtPNCounter _) 1)
+      ((CrdtLWW _) 2)
+      ((CrdtORSet _) 3)
+      ((CrdtMVReg _) 4)))
+
+  ;; Return t iff a and b carry the same CrdtVal variant (so an update is a compatible merge).
+  (def crdt-same-variant ((a CrdtVal) (b CrdtVal)) -> bool
+    (fx= (crdt-tag-rank a) (crdt-tag-rank b)))
+
+  ;; Generate a typed join arm per variant; an unexpected second tag keeps the original state.
+  (defmacro crdt-join-variants (a b &rest variants)
+    (let ((arms (lambda (self xs)
+                  (if (null xs) nil
+                    (let* ((row (car xs)) (tag (car row)) (join (car (cdr row))))
+                      (cons `((,tag left)
+                              (match ,b ((,tag right) (,tag (,join left right))) (_ ,a)))
+                        (self self (cdr xs))))))))
+      `(match ,a ,@(arms arms variants))))
+
+  ;; Merge two states of the same variant with that variant's semilattice join.
+  (def- crdt-merge-same ((a CrdtVal) (b CrdtVal)) -> CrdtVal
+    (crdt-join-variants a b
+      (CrdtGCounter gcounter-merge)
+      (CrdtPNCounter pncounter-merge)
+      (CrdtLWW lww-merge)
+      (CrdtORSet orset-merge)
+      (CrdtMVReg mvreg-merge)))
+
+  ;; Join two tagged CrdtVal states as an ordinal sum: same variants merge, otherwise the higher
+  ;; crdt-tag-rank variant wins, so merge(a, b) == merge(b, a) and every gossip key converges.
+  (def crdt-merge ((a CrdtVal) (b CrdtVal)) -> CrdtVal
+    (let ((ra (crdt-tag-rank a))
+          (rb (crdt-tag-rank b)))
+      (cond
+        ((fx< ra rb) b)
+        ((fx> ra rb) a)
+        (t (crdt-merge-same a b)))))
+
+  ;; Encode any tagged CrdtVal to a canonical self-describing wire string.
+  (def crdt-encode ((v CrdtVal)) -> str
+    (match v
+      ((CrdtGCounter g) (gcounter-encode g))
+      ((CrdtPNCounter p) (pncounter-encode p))
+      ((CrdtLWW r) (lww-encode r))
+      ((CrdtORSet o) (orset-encode o))
+      ((CrdtMVReg m) (mvreg-encode m))))
+
+  ;; Decode any tagged CrdtVal from a self-describing wire string, returning nil on failure.
+  (def crdt-decode ((s str)) -> (? CrdtVal)
+    (cond
+      ((has-magic s "GC1;")
+       (let ((r (gcounter-decode s))) (if (null r) nil (CrdtGCounter r))))
+      ((has-magic s "PN1;")
+       (let ((r (pncounter-decode s))) (if (null r) nil (CrdtPNCounter r))))
+      ((has-magic s "LW1;")
+       (let ((r (lww-decode s))) (if (null r) nil (CrdtLWW r))))
+      ((has-magic s "OR1;")
+       (let ((r (orset-decode s))) (if (null r) nil (CrdtORSet r))))
+      ((has-magic s "MV1;")
+       (let ((r (mvreg-decode s))) (if (null r) nil (CrdtMVReg r))))
+      (t nil))))

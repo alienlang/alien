@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T24 paper cut B: a projected borrow cannot be stored as a pushed element.
+(newtype Scores f64-vec)
+(newtype Names (vec str))
+(def- stash ((n &Names) (acc (vec (vec str)))) -> i64 (vec-len (vec-push acc (names-val n))))
+(def main () (stash (make-names (vec "a")) (vec)))

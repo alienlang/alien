@@ -1,0 +1,718 @@
+;;; CR5-W4: compile real RecSys tensor programs to daemon plans, not BATCH_RUN fallback.
+;;; From the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr5_compile_fast_recsys_test.aln --bin /tmp/cr5-w4-recsys
+;;;   /tmp/cr5-w4-recsys --call main
+;;; On an exclusively allocated CUDA device (the test enables CUDA Graph capture):
+;;;   ALIEN_ML_CR5_CUDA=1 /tmp/cr5-w4-recsys --call main
+;;; ALIEN_ML_RT_BIN may select a prebuilt daemon. Otherwise build in a private temporary directory.
+
+(import ml.autograd :as ag)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse :as fu)
+(import ml.graph :as gr)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.nn :as nn)
+(import ml.ops :as ops)
+(import ml.philox :as ph)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+
+;; Two same-shaped feeds exercise changed input values without recompiling the graph.
+(struct Case
+  (name str)
+  (a (map str ten/Tensor))
+  (b (map str ten/Tensor))
+  (forward (fn ((map str ten/Tensor)) (list ten/Tensor)))
+  (reference (? (fn ((map str ten/Tensor)) (list ten/Tensor)))))
+
+;; Fails closed on numerical, protocol, or resource regressions.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "CR5-W4: " label))))
+
+;; Unwraps the daemon's tagged result without losing its diagnostic.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "CR5-W4 " label ": " (format-sexp (cdr r))))))
+
+;; Uses small signed dyadic values to make deterministic, nonuniform f32 feature tensors.
+(def- sample-loop ((n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx= n 0)
+    acc
+    (let ((v (fx- (fxmod (fx+ (fx* n (fx+ 13 seed)) seed) 41) 20)))
+      (sample-loop (fx- n 1) seed (cons (f64* 0.03125 (f64 v)) acc)))))
+
+;; Constructs one rank-2 feature or embedding tensor without daemon operations.
+(def- sample ((rows i64) (cols i64) (seed i64)) -> ten/Tensor
+  (ten/tensor-from-f32-list (list rows cols) (sample-loop (fx* rows cols) seed nil)))
+
+;; Packs explicit CSR metadata as an i64 tensor, not a captured f32 literal.
+(def- indices ((xs (list i64))) -> ten/Tensor
+  (ten/tensor-from-i64-list (list (len xs)) xs))
+
+;; Overlays disjoint groups of model parameters and features by name.
+(def- add-feed ((dst (map str ten/Tensor)) (src (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)
+  (if (null ks) dst (add-feed (put dst (car ks) (get src (car ks))) src (cdr ks))))
+
+;; DLRM has a two-layer bottom MLP, two embedding tables, and a two-layer logit head.
+(def- dlrm-cfg () -> rec/DlrmCfg
+  (rec/make-dlrmcfg 4 4 '("item" "shop") '(5 6) '(8 4) '(8 1) 'sum))
+
+;; Includes a repeated row and an empty bag; both tables feed the interaction.
+(def- dlrm-feed ((seed i64)) -> (map str ten/Tensor)
+  (let* ((p (rec/init-dlrm (dlrm-cfg) (ph/rng-key 8 0)))
+         (m (get p "dense"))
+         (m (put m "table.item" (get (get p "sparse") "item")))
+         (m (put m "table.shop" (get (get p "sparse") "shop")))
+         (m (put m "item.ids" (indices '(2 2 0 3))))
+         (m (put m "item.off" (indices '(0 2 2 4))))
+         (m (put m "shop.ids" (indices '(5 1 4 0 4))))
+         (m (put m "shop.off" (indices '(0 1 4 5)))))
+    (put m "dense" (sample 3 4 seed))))
+
+;; Runs CSR embedding bags and either the specialized interaction or an explicit Gram/gather oracle.
+(def- dlrm ((m (map str ten/Tensor)) (unfused bool)) -> ten/Tensor
+  (let* ((item (rec/make-csrbag 3 (get m "item.ids") (get m "item.off") nil))
+         (shop (rec/make-csrbag 3 (get m "shop.ids") (get m "shop.off") nil))
+         (i (rec/embedding-bag-csr-fwd (get m "table.item") item 'sum))
+         (j (rec/embedding-bag-csr-fwd (get m "table.shop") shop 'sum))
+         (sparse (ops/t-concat (list (ten/t-unsqueeze i 1) (ten/t-unsqueeze j 1)) 1)))
+    (if unfused
+      (let* ((d (rec/mlp-fwd m "dense_arch" 2 'relu t (get m "dense")))
+             (inter (rec/dlrm-interaction-fwd d sparse (rec/dlrm-triu-indices 2))))
+        (rec/mlp-fwd m "over_arch" 2 'relu nil inter))
+      (rec/dlrm-forward-tbe-embs (dlrm-cfg) m (get m "dense") sparse))))
+
+;; Uses two causal HSTU layers, two heads, and a per-head relative (Toeplitz) bias.
+(def- hstu-cfg () -> rec/HstuCfg
+  (rec/make-hstucfg 8 2 4 4 2 3 t 1.0e-4))
+
+;; Packs three different sequence lengths with their last-token indices for the flagship model.
+(def- hstu-feed ((seed i64)) -> (map str ten/Tensor)
+  (let* ((m (rec/init-hstu-stack (hstu-cfg) (ph/rng-key 10 0) "seq" (map)))
+         (m (put m "history" (sample 6 8 seed)))
+         (m (put m "relative" (sample 2 5 3)))
+         (m (put m "seq.off" (indices '(0 1 3 6)))))
+    (put m "seq.last" (indices '(0 2 5)))))
+
+;; An explicit all-ones attention mask forces the padded, composed reference without changing causality.
+(def- hstu ((m (map str ten/Tensor)) (unfused bool)) -> ten/Tensor
+  (rec/hstu-jagged-forward (hstu-cfg) m "seq" (get m "history") (get m "seq.off") (get m "relative")
+                           (if unfused (ten/tensor-ones '(1 1 3 3) 'f32) nil)))
+
+;; Returns sequence features, loss, and gradients through both layers, including the relative bias.
+(def- hstu-train ((m (map str ten/Tensor)) (unfused bool)) -> (list ten/Tensor)
+  (let* ((keys '("history" "relative" "seq.0.uvqk.w" "seq.1.uvqk.w"))
+         (trainable (add-feed (map) m keys))
+         (vg (ag/value-and-grad
+               (lambda (p)
+                 (let ((y (hstu (add-feed m p keys) unfused)))
+                   (ops/t-mul (ops/t-mean (ops/t-mul y y) nil nil) (ten/tensor-full '() 'f32 0.125))))
+               trainable))
+         (g (cdr vg)))
+    (list (hstu m unfused) (car vg) (get g "history") (get g "relative")
+          (get g "seq.0.uvqk.w") (get g "seq.1.uvqk.w"))))
+
+;; DCNv2 has two cross layers and a parallel deep branch; its projection feeds two MMoE tasks.
+(def- dcn-cfg ((width i64)) -> rm/DcnV2Cfg
+  (rm/make-dcnv2cfg width 2 '(8) 'parallel 6))
+
+;; Two experts and distinct learned gates and towers exercise more than one output register.
+(def- mmoe-cfg () -> rm/MmoeCfg
+  (rm/make-mmoecfg 6 2 '(6 4) 2 '(4) 1))
+
+;; Includes signed and non-unit per-index weights, a repeated row, and an empty TBE bag.
+(def- mtml-feed ((width i64) (seed i64)) -> (map str ten/Tensor)
+  (let* ((d (rm/init-dcnv2 (dcn-cfg width) (ph/rng-key 22 0)))
+         (m (rm/init-mmoe (mmoe-cfg) (ph/rng-key 23 0)))
+         (m (add-feed m d (map-keys d)))
+         (m (put m "tbe.table" (sample 11 4 4)))
+         (m (put m "tbe.rows" (indices '(0 5 11))))
+         (m (put m "tbe.ids" (indices '(2 2 0 3 5 1 4 0 4))))
+         (m (put m "tbe.off" (indices '(0 2 2 4 5 8 9)))))
+    (put m "tbe.psw" (ten/t-reshape (sample 1 9 seed) '(9)))))
+
+;; Weighted table-batched pooling produces one row per example for the MTML trunk.
+(def- tbe-features ((m (map str ten/Tensor))) -> ten/Tensor
+  (ten/t-reshape (ops/t-tbe-fwd (get m "tbe.table") (get m "tbe.rows") (get m "tbe.ids") (get m "tbe.off")
+                               (get m "tbe.psw") 3 2 4 'sum)
+                 '(3 8)))
+
+;; Equivalent unfused weighted features: one CSR pooling op for each table, then concatenate.
+(def- csr-features ((m (map str ten/Tensor))) -> ten/Tensor
+  (let* ((w (get m "tbe.table"))
+         (ix (get m "tbe.ids"))
+         (psw (get m "tbe.psw"))
+         (a (ops/t-embedding-bag (ten/t-slice w 0 0 5) (ten/t-slice ix 0 0 4)
+                                 (indices '(0 2 2 4)) (ten/t-slice psw 0 0 4) 'sum))
+         (b (ops/t-embedding-bag (ten/t-slice w 0 5 11) (ten/t-slice ix 0 4 9)
+                                 (indices '(0 1 4 5)) (ten/t-slice psw 0 4 9) 'sum)))
+    (ops/t-concat (list a b) 1)))
+
+;; Chains the DCNv2 projection directly into the shared expert trunk and task heads.
+(def- mtml ((m (map str ten/Tensor)) (features ten/Tensor) (width i64)) -> (list ten/Tensor)
+  (rm/mmoe-forward (mmoe-cfg) m (rm/dcnv2-forward (dcn-cfg width) m features)))
+
+;; Combines weighted sparse features, DLRM scores, and the final token of each HSTU sequence in one graph.
+(def- flagship ((m (map str ten/Tensor))) -> (list ten/Tensor)
+  (let* ((history (ops/t-embedding (hstu m nil) (get m "seq.last")))
+         (features (ops/t-concat (list (tbe-features m) (dlrm m nil) history) 1)))
+    (mtml m features 17)))
+
+;; Merges the three model inputs without staging any intermediate results on the host.
+(def- flagship-feed ((seed i64)) -> (map str ten/Tensor)
+  (let* ((d (dlrm-feed seed)) (h (hstu-feed seed)) (m (mtml-feed 17 seed)))
+    (add-feed (add-feed m d (map-keys d)) h (map-keys h))))
+
+;; Keeps HSTU forward and AD separate so capture assertions cover both executable plans.
+(def- cases () -> (list Case)
+  (let ((ha (hstu-feed 2)) (hb (hstu-feed 7)))
+    (list (make-case "DLRM-CSR" (dlrm-feed 2) (dlrm-feed 7)
+                    (lambda (m) (list (dlrm m nil))) (lambda (m) (list (dlrm m t))))
+          (make-case "HSTU-jagged" ha hb
+                     (lambda (m) (list (hstu m nil))) (lambda (m) (list (hstu m t))))
+          (make-case "HSTU-autograd" ha hb
+                     (lambda (m) (hstu-train m nil)) (lambda (m) (hstu-train m t)))
+          (make-case "weighted-TBE-DCNv2-MMoE" (mtml-feed 8 2) (mtml-feed 8 7)
+                     (lambda (m) (mtml m (tbe-features m) 8))
+                     (lambda (m) (mtml m (csr-features m) 8)))
+          (make-case "flagship" (flagship-feed 2) (flagship-feed 7) flagship nil))))
+
+;; The exact same order drives capture, uploads, and reconstruction of named inputs.
+(def- specs ((ks (list str)) (m (map str ten/Tensor))) -> (list any)
+  (if (null ks) nil
+    (let ((v (get m (car ks))))
+      (cons (list (car ks) (ten/tensor-dtype v) (ten/tensor-shape v)) (specs (cdr ks) m)))))
+
+;; Binds symbolic capture arguments back to the fields consumed by the model.
+(def- bind-feed ((ks (list str)) (xs (list ten/Tensor)) (m (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) m (bind-feed (cdr ks) (cdr xs) (put m (car ks) (car xs)))))
+
+;; Stages all inputs before PLAN_RUN so execution cannot take the BATCH_RUN fallback.
+(def- uploads! ((sess rt/RtSession) (ks (list str)) (m (map str ten/Tensor))) -> (list ten/Tensor)
+  (!io !fs !net !try)
+  (if (null ks) nil
+    (cons (ok (cat "upload " (car ks)) (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (get m (car ks)))))
+          (uploads! sess (cdr ks) m))))
+
+;; Checks every FREE RPC so a bad output handle cannot hide a broken lifetime.
+(def- release! ((sess rt/RtSession) (xs (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null xs) t
+    (let ((_free (ok "FREE" (rt/rt-free sess (ten/tensor-rt-handle (car xs))))))
+      (release! sess (cdr xs)))))
+
+;; Returns the exact integer field or -1 on malformed or missing counters.
+(def- field ((tokens (list str)) (prefix str)) -> i64
+  (cond
+    ((null tokens) -1)
+    ((s/starts-with (car tokens) prefix)
+     (let ((v (s/parse-int-strict (sub (car tokens) (len prefix) (len (car tokens))))))
+       (if (null v) -1 v)))
+    (t (field (cdr tokens) prefix))))
+
+;; Takes the leak counter from INFO, failing rather than equating two missing counters.
+(def- live! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((n (field (s/split-ws (ok "INFO" (rt/rt-raw-rpc sess "V1 95 INFO"))) "active_handles=")))
+    (check "INFO missing active_handles" (fx>= n 0))
+    n))
+
+;; Evaluates the pure oracle once per input batch.
+(def- host-values ((xs (list ten/Tensor))) -> (list (list f64))
+  (if (null xs) nil
+    (cons (ten/tensor-to-list (ten/ml-eval-pure (car xs))) (host-values (cdr xs)))))
+
+;; Absolute f32 parity bound. Ordered comparisons reject NaN and infinities, including Inf - Inf.
+(def- close? ((a f64) (b f64)) -> bool
+  (let* ((d (f64- a b))
+         (abs-d (if (f64< d 0.0) (f64- 0.0 d) d)))
+    (or (f64< abs-d 1.0e-5) (f64= abs-d 1.0e-5))))
+
+;; Returns the first differing element, or -1 if all values and the lengths agree.
+(def- first-diff ((a (list f64)) (b (list f64)) (i i64)) -> i64
+  (cond
+    ((or (null a) (null b)) (if (and (null a) (null b)) -1 i))
+    ((close? (car a) (car b)) (first-diff (cdr a) (cdr b) (fx+ i 1)))
+    (t i)))
+
+;; Compares output values and arity, identifying the first failing output register.
+(def- compare! ((label str) (xs (list (list f64))) (ys (list (list f64))) (i i64)) -> bool
+  (if (or (null xs) (null ys))
+    (check (cat label " output count") (and (null xs) (null ys)))
+    (let* ((_len (check (cat label " output " (str i) " length") (fx= (len (car xs)) (len (car ys)))))
+           (d (first-diff (car xs) (car ys) 0)))
+      (if (fx< d 0)
+        (compare! label (cdr xs) (cdr ys) (fx+ i 1))
+        (error (cat "CR5-W4 " label " output " (str i) " element " (str d)
+                    " differs (1e-5 abs tolerance): " (str (nth d (car xs))) " vs " (str (nth d (car ys)))))))))
+
+;; Ensures checking the second batch would detect a replay stuck on the first batch's inputs.
+(def- distinguishable? ((a (list (list f64))) (b (list (list f64)))) -> bool
+  (and (not (null a)) (or (fx>= (first-diff (car a) (car b) 0) 0) (distinguishable? (cdr a) (cdr b)))))
+
+;; Downloads outputs without changing handle ownership.
+(def- download! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list (list f64)) (!io !fs-ro !net !try)
+  (if (null xs) nil
+    (cons (ok "download" (xrt/ml-to-host-list! sess (car xs))) (download! sess (cdr xs)))))
+
+;; Validates a run before releasing its outputs, returning the values for cross-backend parity.
+(def- run-once! ((sess rt/RtSession) (cg frt/CompiledGraph) (label str) (xs (list ten/Tensor))
+                 (want (list (list f64)))) -> (list (list f64)) (!io !fs !fs-ro !net !try)
+  (let* ((out (ok (cat label " PLAN_RUN") (frt/ml-exec-compiled! sess cg xs nil)))
+         (got (download! sess out)))
+    (release! sess out)
+    (compare! label got want 0)
+    got))
+
+;; Alternates two resident input sets and validates every replay, not just the first capture.
+(def- replay! ((sess rt/RtSession) (cg frt/CompiledGraph) (label str)
+               (a (list ten/Tensor)) (b (list ten/Tensor))
+               (wa (list (list f64))) (wb (list (list f64))) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx= n 0) t
+    (let ((_got (run-once! sess cg (cat label " run " (str n)) a wa)))
+      (replay! sess cg label b a wb wa (fx- n 1)))))
+
+;; Rebuilds the exact tensor graph with symbolic placeholders and runs the baseline CUDA compiler.
+(def- baseline-placeholders ((specs (list any))) -> (list ten/Tensor)
+  (if (null specs) nil
+    (let ((s (car specs)))
+      (cons (ten/tensor-symbolic (at s 0) (at s 1) (at s 2)) (baseline-placeholders (cdr specs))))))
+
+;; Requires parity against the unfused CUDA plan as well as the independent CPU result.
+(def- check-cuda-baseline! ((sess rt/RtSession) (c Case) (ks (list str)) (xs (list ten/Tensor))
+                            (want (list (list f64))) (fused-ops i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((pins (baseline-placeholders (specs ks (case-a c))))
+         (g (funcall (case-forward c) (bind-feed ks pins (map))))
+         (p (ok "ml-plan-compile!" (xrt/ml-plan-compile! sess pins g)))
+         (n (op-count (case-name c) (ok "PLAN_INFO baseline" (rt/rt-plan-info sess (xrt/rtplan-plan-id p)))))
+         (out (ok "baseline PLAN_RUN" (xrt/ml-plan-run! sess p xs nil)))
+         (got (download! sess out)))
+    (release! sess out)
+    (ok "free baseline plan" (xrt/ml-plan-free! sess p))
+    (compare! (cat (case-name c) " unfused CUDA") got want 0)
+    (check (cat (case-name c) " expected fewer CUDA ops: " (str fused-ops) " vs " (str n)) (fx< fused-ops n))
+    (print (cat "[OK] " (case-name c) " CUDA fast ops=" (str fused-ops) " baseline ops=" (str n)))
+    t))
+
+;; Rejects plans that silently lowered to BATCH_RUN and returns the daemon-reported op count.
+(def- op-count ((label str) (info str)) -> i64
+  (let ((n (field (s/split-ws info) "ops=")))
+    (check (cat label " did not attach a daemon plan: " info) (fx> n 0))
+    n))
+
+;; Confirms that PLAN_FREE actually removed the plan, independently of active tensor handle counts.
+(def- free-plan! ((sess rt/RtSession) (cg frt/CompiledGraph)) -> bool (!io !net !try)
+  (ok "free compiled plan" (frt/ml-free-compiled! sess cg))
+  (check "PLAN_INFO still accepts freed plan" (eq (car (frt/ml-plan-info sess cg)) 'err)))
+
+;; Compiles an equivalent unfused CPU graph on the same inputs and requires strictly fewer fast ops.
+(def- check-unfused! ((sess rt/RtSession) (c Case) (ks (list str)) (ins (list ten/Tensor))
+                     (want (list (list f64))) (fast-ops i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((label (cat (case-name c) "-unfused"))
+         (ref (case-reference c)))
+    (if (null ref)
+      (error (cat label " missing reference"))
+      (let* ((cg (ok (cat "compile " label)
+                     (frt/ml-compile-fast sess label 1
+                                          (lambda (xs) (funcall ref (bind-feed ks xs (map))))
+                                          (specs ks (case-a c)) nil)))
+             (info (ok "unfused PLAN_INFO" (frt/ml-plan-info sess cg)))
+             (n (op-count label info)))
+        (run-once! sess cg label ins want)
+        (free-plan! sess cg)
+        (check (cat label " expected fewer fast ops: " (str fast-ops) " vs " (str n)) (fx< fast-ops n))
+        (print (cat "[OK] " (case-name c) " fast plan: " (str fast-ops) " ops vs " (str n) " unfused"))
+        t))))
+
+;; Keeps the two outputs together so CUDA compares directly to the corresponding CPU runs.
+(struct BatchResults (a (list (list f64))) (b (list (list f64))))
+
+;; Computes both pure results, checking the independent DLRM and HSTU paths when present.
+(def- oracle ((c Case)) -> BatchResults
+  (let* ((f (case-forward c)) (ref (case-reference c))
+         (a (host-values (funcall f (case-a c))))
+         (b (host-values (funcall f (case-b c)))))
+    (check (cat (case-name c) " batches are not distinguishable at test tolerance") (distinguishable? a b))
+    (if (not (null ref))
+      (progn
+        (compare! (cat (case-name c) " pure reference A") a (host-values (funcall ref (case-a c))) 0)
+        (compare! (cat (case-name c) " pure reference B") b (host-values (funcall ref (case-b c))) 0))
+      t)
+    (make-batchresults a b)))
+
+;; Creates one plan per case and backend and checks parity, capture counters, and cleanup.
+(def- verify-case! ((sess rt/RtSession) (c Case) (want BatchResults) (cuda bool)) -> BatchResults (!io !fs !fs-ro !net !try)
+  (let* ((label (cat (rt/rtsession-backend sess) " " (case-name c)))
+         (baseline (live! sess))
+         (ks (map-keys (case-a c)))
+         (f (case-forward c))
+         (cg (ok (cat label " compile-fast")
+                 (frt/ml-compile-fast sess (case-name c) 1
+                                      (lambda (xs) (funcall f (bind-feed ks xs (map))))
+                                      (specs ks (case-a c)) nil)))
+         (info (ok (cat label " PLAN_INFO") (frt/ml-plan-info sess cg)))
+         (n (op-count label info))
+         (a (uploads! sess ks (case-a c)))
+         (b (uploads! sess ks (case-b c)))
+         (ga (run-once! sess cg (cat label " batch A") a (batchresults-a want)))
+         (gb (run-once! sess cg (cat label " batch B") b (batchresults-b want))))
+    (cond
+      (cuda
+       (let* ((_runs (replay! sess cg label a b (batchresults-a want) (batchresults-b want) 12))
+              (post (ok (cat label " PLAN_INFO after runs") (frt/ml-plan-info sess cg)))
+              (tokens (s/split-ws post)))
+         (check (cat label " expected exactly one capture and >10 replays: " post)
+                (and (fx= (field tokens "cgraph=") 1) (fx= (field tokens "captures=") 1)
+                     (fx> (field tokens "replays=") 10)))
+         (print (cat "[OK] " label " " post))
+         (check-cuda-baseline! sess c ks a ga n)))
+      ((or (equal (case-name c) "DLRM-CSR") (equal (case-name c) "weighted-TBE-DCNv2-MMoE"))
+       (check-unfused! sess c ks a (batchresults-a want) n))
+      (t t))
+    (free-plan! sess cg)
+    (release! sess a)
+    (release! sess b)
+    (let ((after (live! sess)))
+      (check (cat label " leaked handles: " (str baseline) " -> " (str after)) (fx= baseline after)))
+    (print (cat "[OK] " label " parity and cleanup (" (str n) " ops)"))
+    (make-batchresults ga gb)))
+
+;; Runs CPU against the pure oracles and retains CPU results for the explicit CUDA gate.
+(def- cpu-cases! ((sess rt/RtSession) (cs (list Case))) -> (list BatchResults) (!io !fs !fs-ro !net !try)
+  (if (null cs) nil
+    (let ((got (verify-case! sess (car cs) (oracle (car cs)) nil)))
+      (cons got (cpu-cases! sess (cdr cs))))))
+
+;; Tests widened forward/backward stats and epsilon, plus the host-fed strided BATCH_RUN fallback.
+(def- layernorm-edges! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (ten/tensor-from-f32-list '(3 2) '(0.0 0.0 1.0e20 -1.0e20 2.0 2.0)))
+         (w (ten/tensor-ones '(2) 'f32))
+         (graph (lambda (xs)
+                  (let* ((x (ten/t-slice (car xs) 0 1 3)) (w (cadr xs))
+                         (dy (ten/tensor-ones '(2 2) 'f32)))
+                    (list (ops/t-layer-norm x w nil 1.0e-50)
+                          (ops/t-layer-norm-bwd dy x w 1.0e-50 nil)))))
+         (want (host-values (graph (list x w))))
+         (base (live! sess))
+         (cg (ok "edge LayerNorm compile" (frt/ml-compile-fast sess "layernorm-edges" 1 graph
+                                                             '((x f32 (3 2)) (w f32 (2))) nil)))
+         (xt (ok "upload x" (xrt/ml-upload-tensor! sess x)))
+         (wt (ok "upload w" (xrt/ml-upload-tensor! sess w))))
+    (run-once! sess cg "LayerNorm resident edge" (list xt wt) want)
+    (run-once! sess cg "LayerNorm BATCH_RUN edge" (list x w) want)
+    (free-plan! sess cg)
+    (release! sess (list xt wt))
+    (check "LayerNorm edge leaked handles" (fx= base (live! sess)))))
+
+;; Cancellation followed by a large gain makes reordered f64 additions visible in f32 outputs.
+(def- layernorm-order! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x (ten/tensor-from-f32-list '(1 4) '(1e20 1.0 -1e20 1.0)))
+         (w (ten/tensor-from-f32-list '(4) '(1.0 1e20 1.0 1e20)))
+         (graph (lambda (xs)
+                  (list (ops/t-layer-norm (car xs) (cadr xs) nil 1e-5)
+                        (ops/t-layer-norm-bwd (car xs) (ten/tensor-zeros '(1 4) 'f32)
+                                              (ten/tensor-ones '(4) 'f32) 1e-20 nil))))
+         (want (host-values (graph (list x w))))
+         (base (live! sess))
+         (cg (ok "strict LayerNorm compile" (frt/ml-compile-fast sess "layernorm-order" 1 graph
+                                                               '((x f32 (1 4)) (w f32 (4))) nil)))
+         (inputs (upload-list! sess (list x w))))
+    (run-once! sess cg "strict LayerNorm summation order" inputs want)
+    (free-plan! sess cg)
+    (release! sess inputs)
+    (check "strict LayerNorm leaked handles" (fx= base (live! sess)))))
+
+;; Uses one partial row tile and an odd width to check both affine stride variants.
+(def- layernorm-tiles! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base (live! sess))
+         (feeds (list (sample 129 37 4) (sample 129 37 7) (ten/t-reshape (sample 1 37 3) '(37))))
+         (graph (lambda (xs)
+                  (list (ops/t-layer-norm-bwd (car xs) (cadr xs) (at xs 2) 1e-5 nil)
+                        (ops/t-layer-norm-bwd (car xs) (cadr xs) (at xs 2) 1e-5 t))))
+         (want (host-values (graph feeds)))
+         (sp '((dy f32 (129 37)) (x f32 (129 37)) (w f32 (37))))
+         (cg (ok "compile tiled LayerNorm" (frt/ml-compile-fast sess "layernorm-tiles" 1 graph sp nil)))
+         (res (upload-list! sess feeds)))
+    (check "all five LayerNorm backward keys preloaded" (fx= 5 (len (frt/compiled-graph-kernel-ids cg))))
+    (run-once! sess cg "LayerNorm tiled resident" res want)
+    (run-once! sess cg "LayerNorm tiled replay" res want)
+    (run-once! sess cg "LayerNorm tiled host fallback" feeds want)
+    (free-plan! sess cg)
+    (release! sess res)
+    (check "LayerNorm tiled leaked handles" (fx= base (live! sess)))))
+
+;; Builds the benchmark's repeating 8–16-token jagged layout, with the final offset at the head.
+(def- large-hstu-offsets ((n i64) (pos i64) (acc (list i64))) -> (list i64)
+  (let ((out (cons pos acc)))
+    (if (fx= n 0) out (large-hstu-offsets (fx- n 1) (fx+ pos (fx+ 8 (fxmod n 9))) out))))
+
+;; Reproduces the B=512 training loss without computing unrelated parameter gradients in the oracle.
+(def- large-hstu-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base (live! sess))
+         (batch 512)
+         (cfg (rec/make-hstucfg 32 2 16 16 2 16 t 1e-5))
+         (params (rec/init-hstu-stack cfg (cons 101 7) "hstu" (map)))
+         (rev (large-hstu-offsets batch 0 nil))
+         (shape (list (car rev) 32))
+         (m (put (put (put (put params "history" (nn/init-normal-tensor (cons 109 4597) shape 0.5))
+                           "target" (nn/init-normal-tensor (cons 127 4597) shape 0.5))
+                      "seq.off" (ten/tensor-from-i32-list (list (fx+ batch 1)) (reverse rev)))
+                 "relative" (nn/init-normal-tensor (cons 113 4597) '(2 31) 0.05)))
+         (ks (map-keys m))
+         (loss (lambda (m)
+                 (let* ((y (rec/hstu-jagged-forward cfg m "hstu" (get m "history") (get m "seq.off")
+                                                  (get m "relative") nil))
+                        (d (ops/t-sub y (get m "target"))))
+                   (list (ops/t-mean (ops/t-mul d d) nil nil)))))
+         (want (host-values (loss m)))
+         (cg (ok "compile HSTU B=512" (frt/ml-compile-fast sess "hstu-large-loss" 1
+                                                        (lambda (xs) (loss (bind-feed ks xs (map)))) (specs ks m) nil)))
+         (ins (uploads! sess ks m))
+         (got (run-once! sess cg "HSTU B=512 loss vs pure" ins want)))
+    (run-once! sess cg "HSTU B=512 loss replay" ins want)
+    (check "HSTU B=512 did not capture" (fx= 1 (field (s/split-ws (ok "PLAN_INFO" (frt/ml-plan-info sess cg))) "captures=")))
+    (free-plan! sess cg)
+    (release! sess ins)
+    (check "HSTU B=512 leaked handles" (fx= base (live! sess)))
+    (print (cat "[OK] HSTU B=512 loss at 1e-5 absolute tolerance: CUDA=" (str (caar got)) " pure=" (str (caar want))))
+    t))
+
+;; Times warmed, synchronous graph replays while excluding handle cleanup from the samples.
+(def- replay-min-ns! ((sess rt/RtSession) (pa (? xrt/RtPlan)) (pb frt/CompiledGraph) (ins (list ten/Tensor))
+                      (n i64) (best i64)) -> i64 (!io !fs !net !try)
+  (if (fx= n 0) best
+    (let* ((start (sys-time-ns))
+           (out (ok "LayerNorm timed replay" (if (null pa) (frt/ml-exec-compiled! sess pb ins nil)
+                                               (xrt/ml-plan-run! sess pa ins nil))))
+           (ns (fx- (sys-time-ns) start)))
+      (release! sess out)
+      (check "nonpositive LayerNorm sample" (fx> ns 0))
+      (replay-min-ns! sess pa pb ins (fx- n 1) (if (fx< ns best) ns best)))))
+
+;; Requires the large backward shape to beat the unfused CUDA Graph, using ABBA order.
+(def- layernorm-perf! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base (live! sess))
+         (sp '(("dy" f32 (65536 32)) ("x" f32 (65536 32)) ("w" f32 (32))))
+         (graph (lambda (xs) (list (ops/t-layer-norm-bwd (car xs) (cadr xs) (at xs 2) 1e-5 nil))))
+         (pins (baseline-placeholders sp))
+         (pa (ok "compile unfused large LayerNorm" (xrt/ml-plan-compile! sess pins (graph pins))))
+         (pb (ok "compile fast large LayerNorm" (frt/ml-compile-fast sess "ln-bwd-large" 1 graph sp nil)))
+         (ins (list (ten/tensor-from-rt-handle (ok "fill dy" (rt/rt-fill sess 'f32 2097152 0.125)) 'f32 '(65536 32))
+                    (ten/tensor-from-rt-handle (ok "fill x" (rt/rt-fill sess 'f32 2097152 0.25)) 'f32 '(65536 32))
+                    (ten/tensor-from-rt-handle (ok "fill w" (rt/rt-fill sess 'f32 32 0.5)) 'f32 '(32))))
+         (inf 1000000000000)
+         (_wa (replay-min-ns! sess pa pb ins 3 inf))
+         (_wb (replay-min-ns! sess nil pb ins 3 inf))
+         (a0 (replay-min-ns! sess pa pb ins 6 inf))
+         (b0 (replay-min-ns! sess nil pb ins 6 inf))
+         (tb (replay-min-ns! sess nil pb ins 6 b0))
+         (ta (replay-min-ns! sess pa pb ins 6 a0))
+         (speed (f64/ (f64 ta) (f64 tb)))
+         (ia (ok "unfused LayerNorm PLAN_INFO" (rt/rt-plan-info sess (xrt/rtplan-plan-id pa))))
+         (ib (ok "fast LayerNorm PLAN_INFO" (frt/ml-plan-info sess pb))))
+    (check "large LayerNorm timings must be captured replays on both paths"
+           (and (fx>= (field (s/split-ws ia) "replays=") 12) (fx>= (field (s/split-ws ib) "replays=") 12)))
+    (ok "free unfused large LayerNorm" (xrt/ml-plan-free! sess pa))
+    (free-plan! sess pb)
+    (release! sess ins)
+    (check "large LayerNorm backward leaked handles" (fx= base (live! sess)))
+    (check (cat "65536x32 LayerNorm backward must exceed 1.3x, got " (str speed) "x") (f64> speed 1.3))
+    (print (cat "[OK] 65536x32 LayerNorm backward: unfused=" (str (f64/ (f64 ta) 1000.0)) " us, fast="
+                (str (f64/ (f64 tb) 1000.0)) " us, speedup=" (str speed) "x"))
+    t))
+
+;; Runs bias-free HSTU with a symbolic overlong sequence and compares against the padded pure path.
+(def- unbiased-hstu! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m (hstu-feed 2)) (ks (map-keys m))
+         (cfg (rec/make-hstucfg 8 2 4 4 2 2 t 1e-4))
+         (f (lambda (m) (list (rec/hstu-jagged-forward cfg m "seq" (get m "history") (get m "seq.off") nil nil))))
+         (g (lambda (xs) (f (bind-feed ks xs (map)))))
+         (want (host-values (f m)))
+         (base (live! sess))
+         (cg (ok "bias-free HSTU compile" (frt/ml-compile-fast sess "bias-free" 1 g (specs ks m) nil)))
+         (a (uploads! sess ks m)))
+    (replay! sess cg "bias-free HSTU truncation" a a want want 12)
+    (check "bias-free HSTU capture" (fx= 1 (field (s/split-ws (ok "PLAN_INFO" (frt/ml-plan-info sess cg))) "captures=")))
+    (free-plan! sess cg)
+    (release! sess a)
+    (check "bias-free HSTU leaked handles" (fx= base (live! sess)))))
+
+;; Covers compact embedding bag SUM/MEAN and both table gradients with repeated rows and empty bags.
+(def- embedding-variants ((xs any)) -> (list ten/Tensor)
+  (let* ((table (at xs 0)) (ids (at xs 1)) (offsets (at xs 2)) (w (at xs 3)) (dy (at xs 4))
+         (sum (ten/t-unsqueeze (ops/t-embedding-bag table ids offsets w 'sum) 1))
+         (mean (ten/t-unsqueeze (ops/t-embedding-bag table ids offsets nil 'mean) 1))
+         (empty (ten/t-slice sum 1 0 0)))
+    (list (ops/t-concat (list empty sum mean empty) 1)
+          (ops/t-embedding-bag-bwd dy ids offsets w 3 'sum)
+          (ops/t-embedding-bag-bwd dy ids offsets nil 3 'mean))))
+
+;; Compares the supported embedding modes and precisions against pure evaluation, with one captured plan each.
+(def- embedding-edges! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base (live! sess))
+         (specs '((table f32 (3 4)) (ids i32 (3)) (off i64 (3)) (psw f32 (3)) (dy f32 (2 4))))
+         (feeds (list (sample 3 4 9) (ten/tensor-from-i32-list '(3) '(1 1 2)) (indices '(0 3 3))
+                     (ten/tensor-from-f32-list '(3) '(0.25 0.5 -0.25)) (sample 2 4 3)))
+         (want (host-values (embedding-variants feeds)))
+         (cg (ok "compile embedding variants" (frt/ml-compile-fast sess "embedding-variants" 1 embedding-variants specs nil)))
+         (inputs (upload-list! sess feeds)))
+    (replay! sess cg "embedding variants" inputs inputs want want 12)
+    (check "embedding variants capture" (fx= 1 (field (s/split-ws (ok "PLAN_INFO" (frt/ml-plan-info sess cg))) "captures=")))
+    (free-plan! sess cg)
+    (release! sess inputs)
+    (check "embedding variants leaked handles" (fx= base (live! sess)))))
+
+;; Checks half-precision TBE table inputs still use native CUDA with f32 accumulation and outputs.
+(def- half-tbe! ((sess rt/RtSession) (dtype sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base (live! sess))
+         (f (lambda (xs) (list (ops/t-tbe-fwd (car xs) (at xs 1) (at xs 2) (at xs 3) nil 2 1 4 'mean))))
+         (specs (cons (list 'w dtype '(3 4)) '((rows i64 (2)) (ids i32 (3)) (bags i64 (3)))))
+         (feeds (list (ten/ml-eval-pure (ops/t-cast (sample 3 4 9) dtype)) (indices '(0 3))
+                      (ten/tensor-from-i32-list '(3) '(1 1 2)) (indices '(0 3 3))))
+         (want (host-values (f feeds)))
+         (cg (ok "compile half TBE" (frt/ml-compile-fast sess (str dtype) 1 f specs nil)))
+         (inputs (upload-list! sess feeds)))
+    (replay! sess cg (str dtype) inputs inputs want want 12)
+    (check "half TBE capture" (fx= 1 (field (s/split-ws (ok "PLAN_INFO" (frt/ml-plan-info sess cg))) "captures=")))
+    (free-plan! sess cg)
+    (release! sess inputs)
+    (check "half TBE leaked handles" (fx= base (live! sess)))))
+
+;; Computes both the forward value and dL/d(pooled) for L = sum(pooled^2) / 16.
+(def- tbe-train-graph ((xs any)) -> (list ten/Tensor)
+  (let ((pooled (ops/t-tbe-fwd (at xs 2) (at xs 0) (at xs 1) (at xs 3) (at xs 4) 1 1 4 'sum)))
+    (list pooled (ops/t-mul pooled (ten/tensor-scalar-f32 0.125)))))
+
+;; Advances the unfused reference once per compiled replay and checks the freshly read table value.
+(def- sparse-steps! ((sess rt/RtSession) (cg frt/CompiledGraph) (inputs (list ten/Tensor))
+                     (ref-w ten/Tensor) (ref-acc ten/Tensor) (n i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx= n 0) t
+    (let* ((wh (ten/tensor-rt-handle ref-w)) (ah (ten/tensor-rt-handle ref-acc))
+           (ro (ten/tensor-rt-handle (at inputs 0))) (ix (ten/tensor-rt-handle (at inputs 1)))
+           (bo (ten/tensor-rt-handle (at inputs 3))) (ps (ten/tensor-rt-handle (at inputs 4)))
+           (expect (ok "TBE_FWD reference" (rt/rt-tbe-fwd sess wh ro ix bo ps 1 1 4 0)))
+           (ref (ten/tensor-from-rt-handle expect 'f32 '(1 1 4)))
+           (outs (ok "sparse train PLAN_RUN" (frt/ml-exec-compiled! sess cg inputs nil)))
+           (actual (car outs)) (grad (cadr outs))
+           (ref-data (download! sess (list ref)))
+           (ref-pool (ten/tensor-from-f32-list '(1 1 4) (car ref-data)))
+           (host-grad (ops/t-mul ref-pool (ten/tensor-scalar-f32 0.125)))
+           (ref-grad (car (upload-list! sess (list host-grad)))))
+      (compare! "updated table seen by TBE forward" (download! sess (list actual)) ref-data 0)
+      (compare! "compiled pooled gradient" (download! sess (list grad)) (host-values (list host-grad)) 0)
+      (ok "TBE_BWD_ADAGRAD reference" (rt/rt-tbe-bwd-adagrad sess wh ah (ten/tensor-rt-handle ref-grad)
+                                                           ro ix bo ps 1 1 4 0.001 1e-8 0.0 0 t))
+      (release! sess (cons ref (cons ref-grad outs)))
+      (sparse-steps! sess cg inputs ref-w ref-acc (fx- n 1)))))
+
+;; Checks the stateful plan excludes its table from staging, warms without a double update, and replays in place.
+(def- sparse-optimizer! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((baseline (live! sess))
+         (w (sample 3 4 9)) (acc (ten/tensor-zeros '(3) 'f32))
+         (feeds (list (indices '(0 3)) (indices '(1 1 2)) w (indices '(0 3))
+                      (ten/tensor-from-f32-list '(3) '(0.25 0.5 -0.25))))
+         (inputs (upload-list! sess feeds))
+         (state (upload-list! sess (list acc w acc (ten/tensor-zeros '(1) 'f32))))
+         (weight (at inputs 2)) (sum (car state)) (ref-w (cadr state)) (ref-acc (at state 2))
+         (wh (ten/tensor-rt-handle weight)) (ah (ten/tensor-rt-handle sum))
+         (tx (cr/make-tbeupdate 2 1 0 1 3 4 0.001 1e-8 0.0 'sum))
+         (sp '((ro i64 (2)) (ii i64 (3)) (w f32 (3 4)) (bo i64 (2)) (ps f32 (3))))
+         (tiny (cr/make-tbeupdate 2 1 0 1 3 4 0.001 1e-50 0.0 'sum))
+         (bad (ten/tensor-rt-handle (at state 3)))
+         (cg (ok "compile TBE update" (frt/ml-compile-fast-tbe! sess "sparse-train" 1 tbe-train-graph sp nil tx wh ah))))
+    (check "sparse plan must reject an undersized accumulator"
+           (eq (car (frt/ml-compile-fast-tbe! sess "bad-acc" 1 tbe-train-graph sp nil tx wh bad)) 'err))
+    (check "sparse plan must reject a narrowed-to-zero epsilon"
+           (eq (car (frt/ml-compile-fast-tbe! sess "bad-eps" 1 tbe-train-graph sp nil tiny wh ah)) 'err))
+    (check "sparse plan must reject weight donation" (eq (car (frt/ml-exec-compiled! sess cg inputs (list weight))) 'err))
+    (check "sparse plan must reject accumulator donation" (eq (car (frt/ml-exec-compiled! sess cg inputs (list sum))) 'err))
+    (check "sparse plan must reject a replacement table"
+           (eq (car (frt/ml-exec-compiled! sess cg (list (at inputs 0) (at inputs 1) ref-w (at inputs 3) (at inputs 4)) nil)) 'err))
+    (check "sparse plan must reject host feeds" (eq (car (frt/ml-exec-compiled! sess cg feeds nil)) 'err))
+    (check "sparse plan must reject a short feed without throwing"
+           (eq (car (frt/ml-exec-compiled! sess cg (list (at inputs 0) (at inputs 1)) nil)) 'err))
+    (sparse-steps! sess cg inputs ref-w ref-acc 14)
+    (compare! "final sparse optimizer state" (download! sess (list weight sum)) (download! sess (list ref-w ref-acc)) 0)
+    (let* ((info (ok "sparse PLAN_INFO" (frt/ml-plan-info sess cg))) (tokens (s/split-ws info)))
+      (check (cat "sparse graph capture: " info)
+             (and (fx= 1 (field tokens "captures=")) (fx> (field tokens "replays=") 10)))
+      (print (cat "[OK] sparse optimizer " info)))
+    (free-plan! sess cg)
+    (release! sess (append inputs state))
+    (check "sparse optimizer leaked handles" (fx= baseline (live! sess)))))
+
+;; Uploads fixtures in positional order for explicit stateful optimizer plans.
+(def- upload-list! ((sess rt/RtSession) (xs (list ten/Tensor))) -> (list ten/Tensor) (!io !fs !net !try)
+  (if (null xs) nil
+    (cons (ok "upload fixture" (xrt/ml-upload-tensor! sess (ten/ml-eval-pure (car xs)))) (upload-list! sess (cdr xs)))))
+
+;; Inspects the strict plan so a K=1 epilogue never changes the GEMM signed-zero convention.
+(def- strict-k1 () -> bool
+  (let* ((f (lambda (xs) (list (ops/t-add (ops/t-matmul (car xs) (cadr xs)) (at xs 2)))))
+         (specs '((a f32 (1 1)) (b f32 (1 1)) (r f32 (1 1))))
+         (g (ok "capture K=1" (gr/ml-capture "k1" 1 f specs nil)))
+         (plan (ok "fuse K=1" (fu/fuse-graph-cuda g t))))
+    (check "strict K=1 must retain the GEMM and add" (fx= 2 (gr/graph-op-count (fu/fusedplan-graph plan))))))
+
+;; Runs all CUDA graphs against the CPU results; no requested CUDA case may silently skip.
+(def- cuda-cases! ((sess rt/RtSession) (cs (list Case)) (ws (list BatchResults))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null cs) t
+    (let ((_got (verify-case! sess (car cs) (car ws) t)))
+      (cuda-cases! sess (cdr cs) (cdr ws)))))
+
+;; Requires an exact backend and stops the daemon even when a test fails.
+(def- run-backend! ((bin str) (backend str) (cs (list Case)) (ws (list BatchResults))) -> any
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok (cat "start " backend) (rt/rt-start bin backend)))
+         (r (xa-try (lambda ()
+                      (check (cat "daemon did not start in " backend) (equal (rt/rtsession-backend sess) backend))
+                      (if (equal backend "cpu") (cpu-cases! sess cs)
+                        (progn (cuda-cases! sess cs ws) (layernorm-edges! sess) (layernorm-order! sess) (layernorm-tiles! sess)
+                               (unbiased-hstu! sess) (embedding-edges! sess) (half-tbe! sess 'bf16) (half-tbe! sess 'f16)
+                               (sparse-optimizer! sess) (large-hstu-parity! sess) (layernorm-perf! sess))))))
+         (stop (rt/rt-stop sess)))
+    (ok "daemon stop" stop)
+    (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1))))))
+
+;; Enables CUDA Graphs only for the test daemon, not for the caller or the CPU control.
+(def- cuda-launcher! ((dir str) (bin str)) -> str (!fs !exec !try)
+  (let* ((path (sh/path-join dir "cuda-daemon"))
+         (real (sh/realpath-existing bin))
+         (_ (check (cat "could not resolve daemon path: " bin) (stringp real)))
+         (quoted (cat "'" (s/replace-all real "'" "'\"'\"'") "'")))
+    (check "could not create CUDA daemon launcher"
+           (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec " quoted " \"$@\"\n") 448))
+    path))
+
+;; Runs CPU by default; CUDA is opt-in and fails closed if startup or capture is unavailable.
+(def- run-suite! ((bin str) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((_strict (strict-k1))
+         (cs (cases))
+         (ws (run-backend! bin "cpu" cs nil)))
+    (print "M13_CR5_COMPILE_FAST_RECSYS_CPU_PASSED")
+    (if (equal (sh/getenv "ALIEN_ML_CR5_CUDA") "1")
+      (progn
+        (run-backend! (cuda-launcher! dir bin) "cuda" cs ws)
+        (print "M13_CR5_COMPILE_FAST_RECSYS_ALL_PASSED"))
+      (print "[SKIP] CR5-W4 CUDA: set ALIEN_ML_CR5_CUDA=1 on a CUDA host"))
+    0))
+
+;; Uses an explicit daemon override or builds a source-matched daemon in the test directory.
+(def- choose-daemon! ((dir str)) -> (pair sym any) (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp bin) (fx> (len bin) 0))
+      (if (sh/exec-p bin) (cons 'ok bin) (cons 'err (cat "ALIEN_ML_RT_BIN is not executable: " bin)))
+      (rt/rt-build-daemon (sh/path-join dir "alien-ml-rt") nil))))
+
+;; Cleans up the private launcher and optional daemon build even on a failed assertion.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "cr5-w4-recsys"))
+         (r (xa-try (lambda ()
+                      (let ((build (choose-daemon! dir)))
+                        (if (eq (car build) 'no-cc)
+                          (progn (print (cat "[SKIP-SUITE] " (cdr build))) 0)
+                          (run-suite! (ok "daemon executable" build) dir))))))
+         (_clean (sh/rm-rf dir)))
+    (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1))))))

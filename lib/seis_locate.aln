@@ -1,0 +1,629 @@
+;;; Local Geiger earthquake inversion and double-couple source geometry (north/east/down).
+(module seis_locate
+  (import result :as r)
+  (import seis_ray :as ray)
+  (import ml.math_pure :as math)
+  (import orbit_kepler :as trig)
+  (export seis-hypocenter seis-sdr-to-mt seis-mt-to-sdr seis-auxiliary-plane seis-principal-axes seis-radiation-pattern)
+
+  ;; Manufacture a small packed record directly; no generic vector lane can be forged on input.
+  (defmacro packed (&rest xs)
+    (let ((go (lambda (self xs i out)
+                (if (null xs) out (self self (cdr xs) (fx+ i 1) `(put ,out ,i ,(car xs)))))))
+      (go go xs 0 `(f64-vec-make ,(len xs) 0.0))))
+
+  ;; Keep squared terms unboxed in the observation and focal-mechanism kernels.
+  (defmacro sq (x) `(let ((q# ,x)) (f64* q# q#)))
+
+  ;; Use a consistently ordered inner product in the north/east/down basis.
+  (defmacro dot3 (x y z a b c) `(f64+ (f64+ (f64* ,x ,a) (f64* ,y ,b)) (f64* ,z ,c)))
+
+  ;; Magnitudes are used for rank and relative-residual decisions.
+  (def- mag ((x f64)) -> f64 (if (f64< x 0.0) (f64* -1.0 x) x))
+
+  ;; Reject infinities and NaN before a result can leave a numerical kernel.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Reserve working precision for distance squares and time differences.
+  (def- coordinate? ((x f64)) -> bool (f64< (mag x) 1e10))
+
+  ;; Restrict station and event depths to the model's positive-down coordinate chart.
+  (def- depth? ((z f64)) -> bool (and (coordinate? z) (not (f64< z 0.0))))
+
+  ;; Validate the P/S discriminator and every lane of the caller's pick rows before solving.
+  (def- picks? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v))
+        (and (coordinate? (at v i)) (coordinate? (at v (fx+ i 1))) (depth? (at v (fx+ i 2)))
+             (coordinate? (at v (fx+ i 3)))
+             (let ((s (at v (fx+ i 4)))) (or (f64= s 0.0) (f64= s 1.0)))
+             (picks? v (fx+ i 5)))))
+
+  ;; Check a packed (x,y,z,t0) iterate without any coercion or structural cast.
+  (def- guess? ((v f64-vec)) -> bool
+    (and (fx= (len v) 4) (coordinate? (at v 0)) (coordinate? (at v 1)) (depth? (at v 2)) (coordinate? (at v 3))))
+
+  ;; Adds one product to an accumulator lane.
+  (defmacro acc (v i x) `(let (((v# !f64-vec) ,v)) (put v# ,i (f64+ (at v# ,i) ,x))))
+
+  ;; Pack the upper triangle of J^T J and J^T r for one Jacobian row into a fixed row-major accumulator.
+  ;; Keeping the other triangle unused makes the arithmetic order independent of optimization mode.
+  (def- row-products ((v !f64-vec) (j0 f64) (j1 f64) (j2 f64) (j3 f64) (e f64)) -> !f64-vec
+    (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc (acc v 0 (f64* j0 j0)) 1 (f64* j0 j1))
+      2 (f64* j0 j2)) 3 (f64* j0 j3)) 16 (f64* j0 e)) 5 (f64* j1 j1)) 6 (f64* j1 j2)) 7 (f64* j1 j3)) 17 (f64* j1 e))
+      10 (f64* j2 j2)) 11 (f64* j2 j3)) 18 (f64* j2 e)) 15 (f64* j3 j3)) 19 (f64* j3 e)) 20 (sq e)))
+
+  ;; Detect collinearity and coplanarity independently of the observed travel times.
+  (def- geometry ((s f64-vec) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i (len s)) v
+      (geometry s (fx+ i 5) (row-products v (f64- (at s i) (at s 0)) (f64- (at s (fx+ i 1)) (at s 1))
+                              (f64- (at s (fx+ i 2)) (at s 2)) 1.0 0.0))))
+
+  ;; Form one Geiger row from the travel time and its endpoint slowness derivatives.
+  (def- (normal a) ((m f64-vec) (s f64-vec) (g f64-vec) (l a) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i (len s)) v
+      (let* ((x (f64- (at g 0) (at s i))) (y (f64- (at g 1) (at s (fx+ i 1))))
+             (d (f64sqrt (f64+ (sq x) (sq y)))) (shear (f64= (at s (fx+ i 4)) 1.0)))
+        (match (ray/seis-ray-traveltime m shear d (at g 2) (at s (fx+ i 2)) 'direct 0 l)
+          ((r/Err _why) (f64-vec-make 0 0.0))
+          ((r/Ok f) (let* ((p (at f 1)) (q (if (f64> d 0.0) (f64/ p d) 0.0))
+                           (e (f64- (f64- (at s (fx+ i 3)) (at g 3)) (at f 0))))
+                      (normal m s g l (fx+ i 5) (row-products v (f64* q x) (f64* q y) (at f 2) 1.0 e))))))))
+
+  ;; Compute partial dot products of rows of the triangular factor.
+  (def- ldot ((l &f64-vec) (i i64) (j i64) (k i64) (n i64) (u f64)) -> f64
+    (if (fx= k n) u
+      (ldot l i j (fx+ k 1) n (f64+ u (f64* (at l (fx+ i k)) (at l (fx+ j k)))))))
+
+  ;; Factor the damped information matrix, using an identity lane for depth when constrained.
+  ;; The remaining rows and columns then solve the exact reduced (x,y,t0) system.
+  (def- factor ((a f64-vec) (damp f64) (active bool) (i i64) (j i64) (l !f64-vec)) -> f64-vec
+    (cond ((fx= i 4) l)
+          ((fx> j i) (factor a damp active (fx+ i 1) 0 l))
+          ((and active (or (fx= i 2) (fx= j 2)))
+           (factor a damp active i (fx+ j 1) (put l (fx+ (fx* 4 i) j) (if (fx= i j) 1.0 0.0))))
+          (t (let* ((ri (fx* 4 i)) (rj (fx* 4 j)) (diag (at a (fx+ ri i)))
+                    (v (f64- (at a (fx+ rj i)) (ldot l ri rj 0 j 0.0))))
+               (if (fx= i j)
+                 (let ((u (f64+ v (f64* damp diag))))
+                   (if (and (f64> u 0.0) (f64> u (f64* 1e-14 diag)))
+                     (factor a damp active i (fx+ j 1) (put l (fx+ ri j) (f64sqrt u))) (f64-vec-make 0 0.0)))
+                 (let ((u (f64/ v (at l (fx+ rj j)))))
+                   (factor a damp active i (fx+ j 1) (put l (fx+ ri j) u))))))))
+
+  ;; Solve L y=b followed by L^T x=y. Each substitution overwrites only completed lanes.
+  (def- substitution ((l f64-vec) (v !f64-vec) (forward bool) (i i64) (j i64) (u f64)) -> f64-vec
+    (cond ((fx= i 4) (substitution l v nil 3 3 0.0))
+          ((fx< i 0) v)
+          ((fx= j i)
+           (let* ((x (f64/ (f64- (at v i) u) (at l (fx* 5 i)))) (n (if forward (fx+ i 1) (fx- i 1))))
+             (substitution l (put v i x) forward n (if forward 0 3) 0.0)))
+          (t (let* ((idx (if forward (fx+ (fx* 4 i) j) (fx+ (fx* 4 j) i)))
+                    (s (f64+ u (f64* (at l idx) (at v j)))))
+               (substitution l v forward i (if forward (fx+ j 1) (fx- j 1)) s)))))
+
+  ;; Reuse the triangular factor for a proposal or a covariance column.
+  (def- solve ((l f64-vec) (b !f64-vec)) -> f64-vec
+    (substitution l b t 0 0 0.0))
+
+  ;; Bounds-check every completed inverse element on its way out.
+  (def- finite-lanes? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (finite? (at v i)) (finite-lanes? v (fx+ i 1)))))
+
+  ;; On an active surface, covariance is conditional on depth being fixed at zero.
+  (def- covariance ((l f64-vec) (scale f64) (active bool) (i i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i 4) out)
+          ((and active (fx= i 2)) (covariance l scale active 3 out))
+          (t (let* ((col (solve l (put (f64-vec-make 4 0.0) i 1.0)))
+                    ((v !f64-vec) (put (put (put (put out (fx+ 5 i) (f64* scale (at col 0)))
+                                          (fx+ 9 i) (f64* scale (at col 1)))
+                                     (fx+ 13 i) (f64* scale (at col 2)))
+                                (fx+ 17 i) (f64* scale (at col 3)))))
+               (covariance l scale active (fx+ i 1) v)))))
+
+  ;; The one-sided KKT condition distinguishes fixing the depth from releasing it inward.
+  (def- active-depth? ((g f64-vec) (a f64-vec)) -> bool
+    (and (f64= (at g 2) 0.0) (f64< (at a 18) 0.0)))
+
+  ;; Finish with undamped information on the free parameters; reject an unidentifiable fit.
+  (def- finish ((g f64-vec) (a f64-vec) (n i64)) -> (r/Result f64-vec str)
+    (let* ((active (active-depth? g a)) (free (if active 3 4)) (l (factor a 0.0 active 0 0 (f64-vec-make 16 0.0))))
+      (if (fx= (len l) 0) (r/Err "seis: singular final observation Jacobian")
+        (let* ((rss (at a 20)) (var (if (fx> n free) (f64/ rss (f64 (fx- n free))) 1.0))
+               ((v !f64-vec) (f64-vec-make 21 0.0)) (rms (f64sqrt (f64/ rss (f64 n))))
+               (out (covariance l var active 0 (put (put (put (put (put v 0 (at g 0)) 1 (at g 1)) 2 (at g 2)) 3 (at g 3)) 4 rms))))
+          (if (finite-lanes? out 0) (r/Ok out) (r/Err "seis: nonfinite covariance"))))))
+
+  ;; Clamp depth at the free surface, not the station datum or an internal interface.
+  (def- proposal ((g f64-vec) (s f64-vec)) -> f64-vec
+    (let ((z (f64+ (at g 2) (at s 2))))
+      (packed (f64+ (at g 0) (at s 0)) (f64+ (at g 1) (at s 1))
+              (if (f64< z 0.0) 0.0 z) (f64+ (at g 3) (at s 3)))))
+
+  ;; Detect roundoff-scale progress in all four dimensions without mixing their units.
+  (def- stationary? ((a f64-vec) (b f64-vec) (i i64)) -> bool
+    (or (fx= i 4)
+        (and (f64< (mag (f64- (at a i) (at b i))) (f64* 8e-15 (f64+ 1.0 (mag (at a i)))))
+             (stationary? a b (fx+ i 1)))))
+
+  ;; Compare projected J^T r with a tolerance scaled by Jacobian column length and residual norm.
+  (def- gradient-small? ((a f64-vec) (active bool) (scale f64) (i i64)) -> bool
+    (or (fx= i 4)
+        (let* ((v (mag (at a (fx+ 16 i)))) (tol (f64* scale (f64sqrt (at a (fx* 5 i))))))
+          (and (or (and active (fx= i 2)) (f64< v tol) (f64= v tol))
+               (gradient-small? a active scale (fx+ i 1))))))
+
+  ;; Scale stationarity by max(1, ||r||), keeping the tighter tolerance for exact arrivals.
+  (def- converged? ((a f64-vec) (g f64-vec) (tol f64)) -> bool
+    (let* ((rss (at a 20)) (s (if (f64> rss 1.0) (f64sqrt rss) 1.0)))
+      (gradient-small? a (active-depth? g a) (f64* tol s) 0)))
+
+  ;; Stop on roundoff-scale objective changes only after verifying projected stationarity.
+  (def- stalled? ((a f64-vec) (b f64-vec) (g f64-vec)) -> bool
+    (let* ((rss (at a 20)) (delta (mag (f64- rss (at b 20)))) (tol (f64* 8e-15 rss)))
+      (and (or (f64< delta tol) (f64= delta tol)) (converged? a g 1e-8))))
+
+  ;; Accept only improving LM steps and increase damping on rejected proposals.
+  (def- (iterate a) ((m f64-vec) (s f64-vec) (g f64-vec) (acc f64-vec) (l a) (d f64) (n i64))
+    -> (r/Result f64-vec str)
+    (cond ((fx= (len acc) 0) (r/Err "seis: unavailable direct ray"))
+          ((or (f64< (at acc 20) 1e-30) (converged? acc g 1e-12)) (finish g acc (fx/ (len s) 5)))
+          ((or (fx= n 0) (f64> d 1e16)) (r/Err "seis: hypocenter did not converge"))
+          (t (let* ((active (active-depth? g acc)) (f (factor acc d active 0 0 (f64-vec-make 16 0.0))))
+               (if (fx= (len f) 0) (r/Err "seis: singular observation Jacobian")
+                 (let* ((step (solve f (packed (at acc 16) (at acc 17) (if active 0.0 (at acc 18)) (at acc 19))))
+                        (p (proposal g step))
+                        (q (if (guess? p) (normal m s p l 0 (f64-vec-make 21 0.0)) (f64-vec-make 0 0.0)))
+                        (ok (fx= (len q) 21)))
+                   (cond ((and ok (f64< (at q 20) (at acc 20)))
+                          (if (or (stalled? q acc p) (and (stationary? g p 0) (converged? q p 1e-9)))
+                            (finish p q (fx/ (len s) 5))
+                            (iterate m s p q l (if (f64< d 1e-15) d (f64* d 0.25)) (fx- n 1))))
+                         ((and ok (stalled? acc q g)) (finish g acc (fx/ (len s) 5)))
+                         (t (iterate m s g acc l (f64* d 8.0) (fx- n 1))))))))))
+
+  ;; Keep an f64 parameter out of bare value positions so private callees retain the unboxed f64 ABI.
+  (defmacro fraw (x) `(f64- ,x 0.0))
+
+  ;; Zero ws[i .. stop) in place to reuse normal-equation slots across LM iterations.
+  (def- zero-ws! ((ws !f64-vec) (i i64) (stop i64)) -> !f64-vec
+    (if (fx>= i stop) ws (zero-ws! (f64-vec-set ws i 0.0) (fx+ i 1) stop)))
+
+  ;; Direct-ray overlap length inside one layer [lo, hi] for ordered endpoints a <= b.
+  (defmacro seg-overlap (a b lo hi)
+    `(let* ((x# (if (f64> ,a ,lo) ,a ,lo)) (y# (if (f64< ,b ,hi) ,b ,hi)))
+       (if (f64< x# y#) (f64- y# x#) 0.0)))
+
+  ;; In-place ws[idx] += delta helper for unified normal-equation accumulation.
+  (defmacro add-ws! (ws idx delta)
+    `(let* (((w# !f64-vec) ,ws) (i# ,idx)) (f64-vec-set w# i# (f64+ (f64-vec-ref w# i#) ,delta))))
+
+  ;; Accumulate upper-triangle J^T J, J^T r and RSS at offset o in ws with exact row-products order.
+  (def- row-products-ws! ((ws !f64-vec) (o i64) (j0 f64) (j1 f64) (j2 f64) (j3 f64) (e f64)) -> !f64-vec
+    (let* (((w0 !f64-vec) (add-ws! (add-ws! (add-ws! (add-ws! ws o (f64* j0 j0)) (fx+ o 1) (f64* j0 j1))
+                             (fx+ o 2) (f64* j0 j2)) (fx+ o 3) (f64* j0 j3)))
+           ((w1 !f64-vec) (add-ws! (add-ws! (add-ws! (add-ws! w0 (fx+ o 16) (f64* j0 e)) (fx+ o 5) (f64* j1 j1))
+                             (fx+ o 6) (f64* j1 j2)) (fx+ o 7) (f64* j1 j3)))
+           ((w2 !f64-vec) (add-ws! (add-ws! (add-ws! (add-ws! w1 (fx+ o 17) (f64* j1 e)) (fx+ o 10) (f64* j2 j2))
+                             (fx+ o 11) (f64* j2 j3)) (fx+ o 18) (f64* j2 e))))
+      (add-ws! (add-ws! (add-ws! w2 (fx+ o 15) (f64* j3 j3)) (fx+ o 19) (f64* j3 e)) (fx+ o 20) (sq e))))
+
+  ;; Find directional endpoint wave speed at depth src without boxing any f64 parameter.
+  (def- find-vsrc ((m &f64-vec) (s i64) (i i64) (nl i64) (down-eq bool) (src f64) (lo f64)) -> f64
+    (let ((hi (f64+ lo (f64-vec-ref m i))))
+      (if (or (fx= (fx+ i 4) nl) (f64< src hi) (and (not down-eq) (f64= src hi)))
+        (f64-vec-ref m (fx+ i s))
+        (find-vsrc m s (fx+ i 4) nl down-eq (fraw src) hi))))
+
+  ;; Compact entered layers [h, v] into ws[66..pos) using bounded scalar parameters.
+  (def- ray-legs! ((m &f64-vec) (ws !f64-vec) (s i64) (i i64) (nl i64) (pos i64)
+                   (a f64) (b f64) (lo f64) (vmax f64) (hmax f64)) -> !f64-vec
+    (if (fx>= i nl)
+      (f64-vec-set (f64-vec-set (f64-vec-set ws 62 (fraw vmax)) 63 (fraw hmax)) 65 (f64 pos))
+      (let* ((hi (if (fx= (fx+ i 4) nl) (fraw b) (f64+ lo (f64-vec-ref m i))))
+             (h (seg-overlap a b lo hi)))
+        (if (f64= h 0.0)
+          (ray-legs! m ws s (fx+ i 4) nl pos (fraw a) (fraw b) hi (fraw vmax) (fraw hmax))
+          (let* ((v (f64-vec-ref m (fx+ i s)))
+                 ((o !f64-vec) (f64-vec-set (f64-vec-set ws pos h) (fx+ pos 1) v)))
+            (cond
+              ((f64> v vmax) (ray-legs! m o s (fx+ i 4) nl (fx+ pos 4) (fraw a) (fraw b) hi v h))
+              ((f64= v vmax) (ray-legs! m o s (fx+ i 4) nl (fx+ pos 4) (fraw a) (fraw b) hi (fraw vmax) (f64+ hmax h)))
+              (t (ray-legs! m o s (fx+ i 4) nl (fx+ pos 4) (fraw a) (fraw b) hi (fraw vmax) (fraw hmax)))))))))
+
+  ;; Shared safeguarded Newton step macro for unrolled 2/3/4-layer ray shooters.
+  (defmacro shoot-step (x a b u n xx dx recurse)
+    `(let* ((e# (f64- ,x ,xx)) (tol# (f64* 2e-16 ,x)))
+       (if (or (f64= e# 0.0) (and (f64< e# tol#) (f64> e# (f64* -1.0 tol#)))) (fraw ,u)
+         (let* ((lo# (if (f64> e# 0.0) (fraw ,u) (fraw ,a)))
+                (hi# (if (f64> e# 0.0) (fraw ,b) (fraw ,u)))
+                (raw# (f64+ ,u (f64/ e# ,dx)))
+                (k# (if (and (f64< lo# raw#) (f64< raw# hi#)) raw# (f64* 0.5 (f64+ lo# hi#)))))
+           (cond ((or (f64= raw# ,u) (f64= k# lo#) (f64= k# hi#)) (fraw ,u))
+                 ((fx= ,n 1) k#)
+                 (t (,recurse ws (fx- ,n 1) (fraw ,x) lo# hi# k#)))))))
+
+  ;; Unrolled 2-layer Newton ray shooter avoiding inner loop branches.
+  (def- ray-shoot2 ((ws &f64-vec) (n i64) (x f64) (a f64) (b f64) (u f64)) -> f64
+    (let* ((u2 (f64* u u))
+           (w20 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 68)))) (w0 (f64sqrt w20)) (v0 (f64/ (f64-vec-ref ws 69) w0))
+           (w21 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 72)))) (w1 (f64sqrt w21)) (v1 (f64/ (f64-vec-ref ws 73) w1))
+           (xx (f64+ (f64* u v0) (f64* u v1)))
+           (dx (f64+ (f64/ v0 w20) (f64/ v1 w21))))
+      (shoot-step x a b u n xx dx ray-shoot2)))
+
+  ;; Unrolled 3-layer Newton ray shooter avoiding inner loop branches.
+  (def- ray-shoot3 ((ws &f64-vec) (n i64) (x f64) (a f64) (b f64) (u f64)) -> f64
+    (let* ((u2 (f64* u u))
+           (w20 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 68)))) (w0 (f64sqrt w20)) (v0 (f64/ (f64-vec-ref ws 69) w0))
+           (w21 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 72)))) (w1 (f64sqrt w21)) (v1 (f64/ (f64-vec-ref ws 73) w1))
+           (w22 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 76)))) (w2 (f64sqrt w22)) (v2 (f64/ (f64-vec-ref ws 77) w2))
+           (xx (f64+ (f64+ (f64* u v0) (f64* u v1)) (f64* u v2)))
+           (dx (f64+ (f64+ (f64/ v0 w20) (f64/ v1 w21)) (f64/ v2 w22))))
+      (shoot-step x a b u n xx dx ray-shoot3)))
+
+  ;; Unrolled 4-layer Newton ray shooter avoiding inner loop branches.
+  (def- ray-shoot4 ((ws &f64-vec) (n i64) (x f64) (a f64) (b f64) (u f64)) -> f64
+    (let* ((u2 (f64* u u))
+           (w20 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 68)))) (w0 (f64sqrt w20)) (v0 (f64/ (f64-vec-ref ws 69) w0))
+           (w21 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 72)))) (w1 (f64sqrt w21)) (v1 (f64/ (f64-vec-ref ws 73) w1))
+           (w22 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 76)))) (w2 (f64sqrt w22)) (v2 (f64/ (f64-vec-ref ws 77) w2))
+           (w23 (f64+ 1.0 (f64* u2 (f64-vec-ref ws 80)))) (w3 (f64sqrt w23)) (v3 (f64/ (f64-vec-ref ws 81) w3))
+           (xx (f64+ (f64+ (f64+ (f64* u v0) (f64* u v1)) (f64* u v2)) (f64* u v3)))
+           (dx (f64+ (f64+ (f64+ (f64/ v0 w20) (f64/ v1 w21)) (f64/ v2 w22)) (f64/ v3 w23))))
+      (shoot-step x a b u n xx dx ray-shoot4)))
+
+  ;; Fill each compacted entered leg's (1-s)(1+s) and h*s lanes in ws[66..end).
+  (def- ray-slow! ((ws !f64-vec) (i i64) (end i64) (vmax f64)) -> !f64-vec
+    (if (fx>= i end) ws
+      (let* ((h (f64-vec-ref ws i)) (s (f64/ (f64-vec-ref ws (fx+ i 1)) vmax)))
+        (ray-slow! (f64-vec-set (f64-vec-set ws (fx+ i 2) (f64* (f64- 1.0 s) (f64+ 1.0 s))) (fx+ i 3) (f64* h s))
+          (fx+ i 4) end (fraw vmax)))))
+
+  ;; Zero-allocation Newton ray shooter over compacted legs in ws[66..end) with all f64 values unboxed.
+  (def- ray-shoot ((ws &f64-vec) (end i64) (i i64) (n i64)
+                   (x f64) (a f64) (b f64) (u f64) (u2 f64) (xx f64) (dx f64)) -> f64
+    (if (fx< i end)
+      (let* ((w2 (f64+ 1.0 (f64* u2 (f64-vec-ref ws (fx+ i 2))))) (w (f64sqrt w2))
+             (v (f64/ (f64-vec-ref ws (fx+ i 3)) w)))
+        (ray-shoot ws end (fx+ i 4) n (fraw x) (fraw a) (fraw b) (fraw u) (fraw u2)
+          (f64+ xx (f64* u v)) (f64+ dx (f64/ v w2))))
+      (let* ((e (f64- x xx)) (tol (f64* 2e-16 x)))
+        (if (or (f64= e 0.0) (and (f64< e tol) (f64> e (f64* -1.0 tol)))) (fraw u)
+          (let* ((lo (if (f64> e 0.0) (fraw u) (fraw a))) (hi (if (f64> e 0.0) (f64- b 0.0) (fraw u)))
+                 (raw (f64+ u (f64/ e dx)))
+                 (k (if (and (f64< lo raw) (f64< raw hi)) raw (f64* 0.5 (f64+ lo hi)))))
+            (cond ((or (f64= raw u) (f64= k lo) (f64= k hi)) (fraw u))
+                  ((fx= n 1) k)
+                  (t (ray-shoot ws end 66 (fx- n 1) (fraw x) lo hi k (f64* k k) 0.0 0.0))))))))
+
+  ;; Zero-allocation intercept-time integration over compacted legs in ws[66..end) with hoisted u^2.
+  (def- ray-tau ((ws &f64-vec) (end i64) (i i64) (u2 f64) (den f64) (acc f64)) -> f64
+    (if (fx>= i end) (fraw acc)
+      (let* ((h (f64-vec-ref ws i))
+             (w (f64sqrt (f64+ 1.0 (f64* u2 (f64-vec-ref ws (fx+ i 2))))))
+             (q (f64/ (f64* h (f64/ w den)) (f64-vec-ref ws (fx+ i 1)))))
+        (ray-tau ws end (fx+ i 4) (fraw u2) (fraw den) (f64+ acc q)))))
+
+  ;; Evaluate one validated direct ray reusing ws, writing (time, p, qz) to ws[62..64].
+  (def- direct-ray-ws! ((m &f64-vec) (ws !f64-vec) (scol i64) (nl i64)
+                        (x f64) (src f64) (rec f64)) -> !f64-vec
+    (let* ((down (f64< src rec)) (lo (if down (fraw src) (fraw rec))) (hi (if down (fraw rec) (fraw src)))
+           (vsrc (find-vsrc m scol 0 nl (or down (f64= src rec)) (fraw src) 0.0))
+           ((w0 !f64-vec) (ray-legs! m ws scol 0 nl 66 lo hi 0.0 0.0 0.0))
+           (vmax (f64-vec-ref w0 62)) (hmax (f64-vec-ref w0 63))
+           (end (f64->int (f64-vec-ref w0 65))))
+      (if (f64= hmax 0.0)
+        (f64-vec-set (f64-vec-set (f64-vec-set w0 62 (f64/ x vsrc))
+                       63 (if (f64= x 0.0) 0.0 (f64/ 1.0 vsrc))) 64 0.0)
+        (let* ((upper (f64/ x hmax)) (bhi (if (f64< upper 1e60) upper 1e60))
+               (h (f64- hi lo)) (start (f64/ x h))
+               ((w1 !f64-vec) (ray-slow! w0 66 end vmax))
+               (u (cond ((or (f64= h hmax) (f64> start bhi)) bhi) ((f64= x 0.0) start)
+                        ((fx= end 74) (ray-shoot2 w1 256 (fraw x) 0.0 bhi start))
+                        ((fx= end 78) (ray-shoot3 w1 256 (fraw x) 0.0 bhi start))
+                        ((fx= end 82) (ray-shoot4 w1 256 (fraw x) 0.0 bhi start))
+                        (t (ray-shoot w1 end 66 256 (fraw x) 0.0 bhi start (f64* start start) 0.0 0.0))))
+               (u2 (f64* u u)) (den (f64sqrt (f64+ 1.0 u2)))
+               (p (f64/ (f64/ u den) vmax))
+               (sr (f64/ vsrc vmax))
+               (q (if (f64> sr 1.0) 0.0
+                    (f64/ (f64/ (f64sqrt (f64+ 1.0 (f64* u2 (f64* (f64- 1.0 sr) (f64+ 1.0 sr))))) den) vsrc)))
+               (time (f64+ (f64* p x) (ray-tau w1 end 66 u2 den 0.0))))
+          (f64-vec-set (f64-vec-set (f64-vec-set w1 62 time) 63 p) 64
+            (if down (f64* -1.0 q) q))))))
+
+  ;; Zero-allocation Geiger normal-equation assembly into ws[o..o+20] over all picks.
+  (def- normal-ws! ((m &f64-vec) (s &f64-vec) (ws !f64-vec) (o i64) (i i64) (ns i64) (nl i64)
+                    (g0 f64) (g1 f64) (g2 f64) (g3 f64)) -> !f64-vec
+    (if (fx>= i ns) ws
+      (let* ((x (f64- g0 (f64-vec-ref s i))) (y (f64- g1 (f64-vec-ref s (fx+ i 1))))
+             (d (f64sqrt (f64+ (sq x) (sq y))))
+             (scol (if (f64= (f64-vec-ref s (fx+ i 4)) 1.0) 2 1))
+             ((w1 !f64-vec) (direct-ray-ws! m ws scol nl d (fraw g2) (f64-vec-ref s (fx+ i 2))))
+             (t0 (f64-vec-ref w1 62)) (p (f64-vec-ref w1 63)) (qz (f64-vec-ref w1 64))
+             (q (if (f64> d 0.0) (f64/ p d) 0.0))
+             (e (f64- (f64- (f64-vec-ref s (fx+ i 3)) g3) t0)))
+        (normal-ws! m s (row-products-ws! w1 o (f64* q x) (f64* q y) qz 1.0 e) o (fx+ i 5) ns nl
+          (fraw g0) (fraw g1) (fraw g2) (fraw g3)))))
+
+  ;; Unboxed 4-coordinate stationarity test matching stationary? bit for bit.
+  (defmacro stationary4? (a0 a1 a2 a3 b0 b1 b2 b3)
+    `(and (f64< (mag (f64- ,a0 ,b0)) (f64* 8e-15 (f64+ 1.0 (mag ,a0))))
+          (f64< (mag (f64- ,a1 ,b1)) (f64* 8e-15 (f64+ 1.0 (mag ,a1))))
+          (f64< (mag (f64- ,a2 ,b2)) (f64* 8e-15 (f64+ 1.0 (mag ,a2))))
+          (f64< (mag (f64- ,a3 ,b3)) (f64* 8e-15 (f64+ 1.0 (mag ,a3))))))
+
+  ;; Unboxed 4-coordinate convergence test on ws[o..o+20] matching converged? bit for bit.
+  (def- converged-ws? ((ws &f64-vec) (o i64) (g2 f64) (tol f64)) -> bool
+    (let* ((active (and (f64= g2 0.0) (f64< (f64-vec-ref ws (fx+ o 18)) 0.0)))
+           (rss (f64-vec-ref ws (fx+ o 20))) (sc (f64* tol (if (f64> rss 1.0) (f64sqrt rss) 1.0)))
+           (v0 (mag (f64-vec-ref ws (fx+ o 16)))) (t0 (f64* sc (f64sqrt (f64-vec-ref ws o))))
+           (v1 (mag (f64-vec-ref ws (fx+ o 17)))) (t1 (f64* sc (f64sqrt (f64-vec-ref ws (fx+ o 5)))))
+           (v2 (mag (f64-vec-ref ws (fx+ o 18)))) (t2 (f64* sc (f64sqrt (f64-vec-ref ws (fx+ o 10)))))
+           (v3 (mag (f64-vec-ref ws (fx+ o 19)))) (t3 (f64* sc (f64sqrt (f64-vec-ref ws (fx+ o 15))))))
+      (and (or (f64< v0 t0) (f64= v0 t0))
+           (or (f64< v1 t1) (f64= v1 t1))
+           (or active (f64< v2 t2) (f64= v2 t2))
+           (or (f64< v3 t3) (f64= v3 t3)))))
+
+  ;; Unboxed objective stall predicate on ws[ao..ao+20] vs ws[bo..bo+20].
+  (def- stalled-ws? ((ws &f64-vec) (ao i64) (bo i64) (g2 f64)) -> bool
+    (let* ((rss (f64-vec-ref ws (fx+ ao 20))) (delta (mag (f64- rss (f64-vec-ref ws (fx+ bo 20)))))
+           (tol (f64* 8e-15 rss)))
+      (and (or (f64< delta tol) (f64= delta tol)) (converged-ws? ws ao (fraw g2) 1e-8))))
+
+  ;; In-place 4x4 Cholesky factor of ws[ao..ao+20] into ws[42..57]; sets ws[42]=0.0 on singular failure.
+  (def- factor4-ws! ((ws !f64-vec) (ao i64) (damp f64) (active bool)) -> !f64-vec
+    (let* ((a00 (f64-vec-ref ws ao)) (u0 (f64+ a00 (f64* damp a00))))
+      (if (not (and (f64> u0 0.0) (f64> u0 (f64* 1e-14 a00)))) (f64-vec-set ws 42 0.0)
+        (let* ((l00 (f64sqrt u0))
+               (l10 (f64/ (f64-vec-ref ws (fx+ ao 1)) l00))
+               (a11 (f64-vec-ref ws (fx+ ao 5))) (u1 (f64+ (f64- a11 (f64* l10 l10)) (f64* damp a11))))
+          (if (not (and (f64> u1 0.0) (f64> u1 (f64* 1e-14 a11)))) (f64-vec-set ws 42 0.0)
+            (let* ((l11 (f64sqrt u1))
+                   (l20 (if active 0.0 (f64/ (f64-vec-ref ws (fx+ ao 2)) l00)))
+                   (l21 (if active 0.0 (f64/ (f64- (f64-vec-ref ws (fx+ ao 6)) (f64* l20 l10)) l11)))
+                   (a22 (f64-vec-ref ws (fx+ ao 10)))
+                   (u2 (if active 1.0 (f64+ (f64- a22 (f64+ (f64* l20 l20) (f64* l21 l21))) (f64* damp a22)))))
+              (if (and (not active) (not (and (f64> u2 0.0) (f64> u2 (f64* 1e-14 a22))))) (f64-vec-set ws 42 0.0)
+                (let* ((l22 (if active 1.0 (f64sqrt u2)))
+                       (l30 (f64/ (f64-vec-ref ws (fx+ ao 3)) l00))
+                       (l31 (f64/ (f64- (f64-vec-ref ws (fx+ ao 7)) (f64* l30 l10)) l11))
+                       (l32 (if active 0.0 (f64/ (f64- (f64-vec-ref ws (fx+ ao 11)) (f64+ (f64* l30 l20) (f64* l31 l21))) l22)))
+                       (a33 (f64-vec-ref ws (fx+ ao 15)))
+                       (d3 (f64+ (f64+ (f64* l30 l30) (f64* l31 l31)) (f64* l32 l32)))
+                       (u3 (f64+ (f64- a33 d3) (f64* damp a33))))
+                  (if (not (and (f64> u3 0.0) (f64> u3 (f64* 1e-14 a33)))) (f64-vec-set ws 42 0.0)
+                    (let* ((l33 (f64sqrt u3))
+                           ((w0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws 42 l00) 46 l10) 47 l11) 50 l20))
+                           ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w0 51 l21) 52 l22) 54 l30) 55 l31)))
+                      (f64-vec-set (f64-vec-set w1 56 l32) 57 l33)))))))))))
+
+  ;; In-place 4x4 L L^T solve using ws[42..57], writing solution into ws[58..61] in exact substitution order.
+  (def- solve4-ws! ((ws !f64-vec) (b0 f64) (b1 f64) (b2 f64) (b3 f64)) -> !f64-vec
+    (let* ((l00 (f64-vec-ref ws 42)) (l10 (f64-vec-ref ws 46)) (l11 (f64-vec-ref ws 47))
+           (l20 (f64-vec-ref ws 50)) (l21 (f64-vec-ref ws 51)) (l22 (f64-vec-ref ws 52))
+           (l30 (f64-vec-ref ws 54)) (l31 (f64-vec-ref ws 55)) (l32 (f64-vec-ref ws 56)) (l33 (f64-vec-ref ws 57))
+           (y0 (f64/ (f64- b0 0.0) l00))
+           (y1 (f64/ (f64- b1 (f64+ 0.0 (f64* l10 y0))) l11))
+           (y2 (f64/ (f64- b2 (f64+ (f64+ 0.0 (f64* l20 y0)) (f64* l21 y1))) l22))
+           (y3 (f64/ (f64- b3 (f64+ (f64+ (f64+ 0.0 (f64* l30 y0)) (f64* l31 y1)) (f64* l32 y2))) l33))
+           (x3 (f64/ (f64- y3 0.0) l33))
+           (x2 (f64/ (f64- y2 (f64+ 0.0 (f64* l32 x3))) l22))
+           (x1 (f64/ (f64- y1 (f64+ (f64+ 0.0 (f64* l31 x3)) (f64* l21 x2))) l11))
+           (x0 (f64/ (f64- y0 (f64+ (f64+ (f64+ 0.0 (f64* l30 x3)) (f64* l20 x2)) (f64* l10 x1))) l00)))
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ws 58 x0) 59 x1) 60 x2) 61 x3)))
+
+  ;; Emit final [x,y,z,t0,rms] and 4x4 covariance from unboxed iterate and ws[ao..ao+20].
+  (def- finish-ws ((ws !f64-vec) (ao i64) (n i64) (g0 f64) (g1 f64) (g2 f64) (g3 f64)) -> (r/Result f64-vec str)
+    (let* ((active (and (f64= g2 0.0) (f64< (f64-vec-ref ws (fx+ ao 18)) 0.0))) (free (if active 3 4))
+           ((w0 !f64-vec) (factor4-ws! ws ao 0.0 active)))
+      (if (f64= (f64-vec-ref w0 42) 0.0) (r/Err "seis: singular final observation Jacobian")
+        (let* ((rss (f64-vec-ref w0 (fx+ ao 20))) (var (if (fx> n free) (f64/ rss (f64 (fx- n free))) 1.0))
+               (rms (f64sqrt (f64/ rss (f64 n))))
+               ((v !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 21 0.0) 0 (fraw g0))
+                                1 (fraw g1)) 2 (fraw g2)) 3 (fraw g3)) 4 rms))
+               ((w1 !f64-vec) (solve4-ws! w0 1.0 0.0 0.0 0.0))
+               ((v0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v 5 (f64* var (f64-vec-ref w1 58)))
+                                9 (f64* var (f64-vec-ref w1 59))) 13 (f64* var (f64-vec-ref w1 60)))
+                                17 (f64* var (f64-vec-ref w1 61))))
+               ((w2 !f64-vec) (solve4-ws! w1 0.0 1.0 0.0 0.0))
+               ((v1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v0 6 (f64* var (f64-vec-ref w2 58)))
+                                10 (f64* var (f64-vec-ref w2 59))) 14 (f64* var (f64-vec-ref w2 60)))
+                                18 (f64* var (f64-vec-ref w2 61))))
+               ((w3 !f64-vec) (if active w2 (solve4-ws! w2 0.0 0.0 1.0 0.0)))
+               ((v2 !f64-vec) (if active v1
+                                (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v1 7 (f64* var (f64-vec-ref w3 58)))
+                                  11 (f64* var (f64-vec-ref w3 59))) 15 (f64* var (f64-vec-ref w3 60)))
+                                  19 (f64* var (f64-vec-ref w3 61)))))
+               ((w4 !f64-vec) (solve4-ws! w3 0.0 0.0 0.0 1.0))
+               (out (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v2 8 (f64* var (f64-vec-ref w4 58)))
+                      12 (f64* var (f64-vec-ref w4 59))) 16 (f64* var (f64-vec-ref w4 60)))
+                      20 (f64* var (f64-vec-ref w4 61)))))
+          (if (finite-lanes? out 0) (r/Ok out) (r/Err "seis: nonfinite covariance"))))))
+
+  ;; Zero-allocation Levenberg-Marquardt loop swapping offsets ao/bo inside one unified workspace ws.
+  (def- iterate-ws! ((m &f64-vec) (s &f64-vec) (ws !f64-vec) (ao i64) (ns i64) (n-left i64)
+                     (g0 f64) (g1 f64) (g2 f64) (g3 f64) (d f64)) -> (r/Result f64-vec str)
+    (cond
+      ((or (f64< (f64-vec-ref ws (fx+ ao 20)) 1e-30) (converged-ws? ws ao (fraw g2) 1e-12))
+       (finish-ws ws ao (fx/ ns 5) (fraw g0) (fraw g1) (fraw g2) (fraw g3)))
+      ((or (fx= n-left 0) (f64> d 1e16)) (r/Err "seis: hypocenter did not converge"))
+      (t
+       (let* ((active (and (f64= g2 0.0) (f64< (f64-vec-ref ws (fx+ ao 18)) 0.0)))
+              ((w0 !f64-vec) (factor4-ws! ws ao (fraw d) active)))
+         (if (f64= (f64-vec-ref w0 42) 0.0) (r/Err "seis: singular observation Jacobian")
+           (let* ((b0 (f64-vec-ref w0 (fx+ ao 16))) (b1 (f64-vec-ref w0 (fx+ ao 17)))
+                  (b2 (if active 0.0 (f64-vec-ref w0 (fx+ ao 18)))) (b3 (f64-vec-ref w0 (fx+ ao 19)))
+                  ((w1 !f64-vec) (solve4-ws! w0 b0 b1 b2 b3))
+                  (p0 (f64+ g0 (f64-vec-ref w1 58))) (p1 (f64+ g1 (f64-vec-ref w1 59)))
+                  (pz (f64+ g2 (f64-vec-ref w1 60))) (p2 (if (f64< pz 0.0) 0.0 pz))
+                  (p3 (f64+ g3 (f64-vec-ref w1 61)))
+                  (valid-p (and (coordinate? p0) (coordinate? p1) (depth? p2) (coordinate? p3))))
+             (if (not valid-p)
+               (iterate-ws! m s w1 ao ns (fx- n-left 1) (fraw g0) (fraw g1) (fraw g2) (fraw g3) (f64* d 8.0))
+               (let* ((bo (fx- 21 ao))
+                      ((w2 !f64-vec) (normal-ws! m s (zero-ws! w1 bo (fx+ bo 21)) bo 0 ns (f64-vec-len m) p0 p1 p2 p3)))
+                 (cond
+                   ((f64< (f64-vec-ref w2 (fx+ bo 20)) (f64-vec-ref w2 (fx+ ao 20)))
+                    (if (or (stalled-ws? w2 bo ao p2) (and (stationary4? g0 g1 g2 g3 p0 p1 p2 p3) (converged-ws? w2 bo p2 1e-9)))
+                      (finish-ws w2 bo (fx/ ns 5) p0 p1 p2 p3)
+                      (iterate-ws! m s w2 bo ns (fx- n-left 1) p0 p1 p2 p3
+                        (if (f64< d 1e-15) (fraw d) (f64* d 0.25)))))
+                   ((stalled-ws? w2 ao bo (fraw g2))
+                    (finish-ws w2 ao (fx/ ns 5) (fraw g0) (fraw g1) (fraw g2) (fraw g3)))
+                   (t (iterate-ws! m s w2 ao ns (fx- n-left 1) (fraw g0) (fraw g1) (fraw g2) (f64- g3 0.0) (f64* d 8.0))))))))))))
+
+  ;; Accumulate station-geometry matrix in ws[0..20] without allocating a separate workspace.
+  (def- geometry-ws! ((s &f64-vec) (i i64) (ns i64) (ws !f64-vec)) -> !f64-vec
+    (if (fx>= i ns) ws
+      (geometry-ws! s (fx+ i 5) ns
+        (row-products-ws! ws 0 (f64- (f64-vec-ref s i) (f64-vec-ref s 0))
+          (f64- (f64-vec-ref s (fx+ i 1)) (f64-vec-ref s 1))
+          (f64- (f64-vec-ref s (fx+ i 2)) (f64-vec-ref s 2)) 1.0 0.0))))
+
+  ;; Invert local direct P/S arrivals; picks are [x,y,z,time,shear? (0 or 1)] rows.
+  ;; Result is [x,y,z,t0,rms] followed by the 16 row-major covariance entries.
+  (def (seis-hypocenter a) ((m f64-vec) (s f64-vec) (initial f64-vec) (iterations int) (l a)) -> (r/Result f64-vec str)
+    (let ((n (fx/ (len s) 5))
+          (nl (f64-vec-len m)))
+      (if (and (fixnump iterations) (ray/seis-iteration-count? l iterations)
+               (fx>= n 4) (fx= (len s) (fx* 5 n)) (ray/seis-station-count? l n)
+               (guess? initial) (not (= (ray/seis-layer-count m l) 0)) (picks? s 0))
+        (cond
+          ((fx<= (fx+ nl 66) 33554432)
+           (let* ((ns (f64-vec-len s))
+                  ((w0 !f64-vec) (geometry-ws! s 0 ns (f64-vec-make (fx+ nl 66) 0.0)))
+                  ((w1 !f64-vec) (factor4-ws! w0 0 0.0 nil)))
+             (if (f64= (f64-vec-ref w1 42) 0.0)
+               (r/Err "seis: coplanar or coincident station geometry")
+               (let* ((g0 (f64-vec-ref initial 0)) (g1 (f64-vec-ref initial 1))
+                      (g2 (f64-vec-ref initial 2)) (g3 (f64-vec-ref initial 3))
+                      ((w2 !f64-vec) (normal-ws! m s (zero-ws! w1 0 21) 0 0 ns nl g0 g1 g2 g3)))
+                 (iterate-ws! m s w2 0 ns iterations g0 g1 g2 g3 1e-3)))))
+          ((fx= (len (factor (geometry s 0 (f64-vec-make 21 0.0)) 0.0 nil 0 0 (f64-vec-make 16 0.0))) 0)
+           (r/Err "seis: coplanar or coincident station geometry"))
+          (t
+           (iterate m s initial (normal m s initial l 0 (f64-vec-make 21 0.0)) l 1e-3 iterations)))
+        (r/Err "seis: invalid hypocenter data or iteration budget"))))
+
+  ;; Radian ranges give a finite canonical plane chart, allowing wrapped strike 2*pi on input.
+  (def- angles? ((strike f64) (dip f64) (rake f64)) -> bool
+    (and (f64< (mag rake) 3.141592653589794) (f64< (mag strike) 6.283185307179587)
+         (not (f64< strike 0.0)) (f64< (mag dip) 1.570796326794897) (not (f64< dip 0.0))))
+
+  ;; Form the upward normal and the strike/up-dip slip vector in the NED convention.
+  (def- plane ((strike f64) (dip f64) (rake f64)) -> f64-vec
+    (let ((sf (math/sin strike)) (cf (math/cos strike)) (sd (math/sin dip)) (cd (math/cos dip))
+          (sr (math/sin rake)) (cr (math/cos rake)))
+      (packed (f64* -1.0 (f64* sf sd)) (f64* cf sd) (f64* -1.0 cd)
+              (f64+ (f64* cf cr) (f64* (f64* sf cd) sr))
+              (f64- (f64* sf cr) (f64* (f64* cf cd) sr)) (f64* -1.0 (f64* sd sr)))))
+
+  ;; Package M0*(n*l^T+l*n^T) in the order NN, EE, DD, NE, ND, ED.
+  (def seis-sdr-to-mt ((strike f64) (dip f64) (rake f64) (moment f64)) -> (r/Result f64-vec str)
+    (if (and (angles? strike dip rake) (f64> moment 0.0) (f64< moment 1e100))
+      (let* ((v (plane strike dip rake)) (a (at v 0)) (b (at v 1)) (c (at v 2)) (x (at v 3)) (y (at v 4)) (z (at v 5))
+             (nn (f64* 2.0 (f64* a x))) (ee (f64* 2.0 (f64* b y))))
+        (r/Ok (packed (f64* moment nn) (f64* moment ee) (f64* -1.0 (f64+ (f64* moment nn) (f64* moment ee)))
+                      (f64* moment (f64+ (f64* a y) (f64* b x)))
+                      (f64* moment (f64+ (f64* a z) (f64* c x))) (f64* moment (f64+ (f64* b z) (f64* c y))))))
+      (r/Err "seis: invalid source angles or moment")))
+
+  ;; Choose an upward normal, breaking the vertical-plane sign ambiguity lexicographically.
+  (def- sdr ((nx f64) (ny f64) (nz f64) (lx f64) (ly f64) (lz f64)) -> f64-vec
+    (let* ((vertical (f64< (mag nz) 1e-15))
+           (flip (if vertical (or (f64< ny 0.0) (and (f64= ny 0.0) (f64< nx 0.0))) (f64> nz 0.0)))
+           (s (if flip -1.0 1.0)) (a (f64* s nx)) (b (f64* s ny))
+           (c (if vertical 0.0 (f64* -1.0 (f64* s nz)))) (h (f64sqrt (f64+ (sq a) (sq b))))
+           (strike (if (f64< h 1e-15) 0.0 (trig/orbit-atan2 (f64* -1.0 a) b)))
+           (dip (trig/orbit-atan2 h c)) (sf (math/sin strike)) (cf (math/cos strike))
+           (cd (math/cos dip)) (sd (math/sin dip))
+           (rake (trig/orbit-atan2 (f64* -1.0 (dot3 lx ly lz (f64* -1.0 (f64* s (f64* sf cd)))
+                                                    (f64* s (f64* cf cd)) (f64* s sd)))
+                                 (f64* s (dot3 lx ly lz cf sf 0.0)))))
+      (packed (if (f64< strike 0.0) (f64+ strike 6.283185307179586) strike) dip rake)))
+
+  ;; Swapping slip and normal leaves the double couple invariant and returns its other nodal plane.
+  (def seis-auxiliary-plane ((strike f64) (dip f64) (rake f64)) -> (r/Result f64-vec str)
+    (if (angles? strike dip rake)
+      (let ((v (plane strike dip rake)))
+        (r/Ok (sdr (at v 3) (at v 4) (at v 5) (at v 0) (at v 1) (at v 2))))
+      (r/Err "seis: invalid source angles")))
+
+  ;; Scale the tensor before forming its invariants, including very small seismic moments.
+  (def- maximum ((v f64-vec) (i i64) (m f64)) -> f64
+    (if (fx= i (len v)) m
+      (let ((x (mag (at v i)))) (maximum v (fx+ i 1) (if (f64> x m) x m)))))
+
+  ;; Validate zero trace and determinant relative to the largest tensor component.
+  ;; Canonicalize to the unit scalar moment and return the full symmetric matrix for projector products.
+  (def- unit ((v f64-vec)) -> f64-vec
+    (if (or (not (fx= (len v) 6)) (not (finite-lanes? v 0))) (f64-vec-make 0 0.0)
+      (let ((s (maximum v 0 0.0)))
+        (if (not (f64> s 0.0)) (f64-vec-make 0 0.0)
+          (let* ((a (f64/ (at v 0) s)) (b (f64/ (at v 1) s)) (c (f64/ (at v 2) s))
+                 (d (f64/ (at v 3) s)) (e (f64/ (at v 4) s)) (f (f64/ (at v 5) s))
+                 (tr (f64+ (f64+ a b) c))
+                 (det (f64+ (f64+ (f64* a (f64- (f64* b c) (sq f))) (f64* d (f64- (f64* e f) (f64* d c))))
+                            (f64* e (f64- (f64* d f) (f64* b e)))))
+                 (norm (f64sqrt (f64+ (f64* 0.5 (f64+ (f64+ (sq a) (sq b)) (sq c)))
+                                      (f64+ (f64+ (sq d) (sq e)) (sq f))))))
+            (if (and (f64< (mag tr) 3e-14) (f64< (mag det) 3e-14))
+              (let ((x (f64/ a norm)) (y (f64/ b norm)) (z (f64/ c norm))
+                    (xy (f64/ d norm)) (xz (f64/ e norm)) (yz (f64/ f norm)))
+                (packed x xy xz xy y yz xz yz z))
+              (f64-vec-make 0 0.0)))))))
+
+  ;; Project onto the eigenvalue +1 or -1 of a valid unit double couple.
+  (def- projector ((m f64-vec) (s f64) (i i64) (j i64)) -> f64
+    (f64+ (dot3 (at m i) (at m (fx+ i 1)) (at m (fx+ i 2)) (at m j) (at m (fx+ j 1)) (at m (fx+ j 2)))
+          (f64* s (at m (fx+ i (fx/ j 3))))))
+
+  ;; Read the largest projector diagonal to avoid a nearly zero column and arbitrate the axis sign.
+  (def- axis ((m f64-vec) (s f64)) -> f64-vec
+    (let* ((x (projector m s 0 0))
+           (y (projector m s 3 3))
+           (z (projector m s 6 6))
+           (j
+             (cond
+               ((f64> z x) (if (f64> y z) 3 6))
+               ((f64> y x) 3)
+               (t 0)))
+           (a (projector m s 0 j))
+           (b (projector m s 3 j))
+           (c (projector m s 6 j))
+           (n (f64sqrt (f64+ (f64+ (sq a) (sq b)) (sq c)))))
+      (packed (f64/ a n) (f64/ b n) (f64/ c n))))
+
+  ;; Return P, T and B vectors (three NED lanes each); B completes a right-handed axial frame.
+  (def seis-principal-axes ((v f64-vec)) -> (r/Result f64-vec str)
+    (let ((m (unit v)))
+      (if (fx= (len m) 0) (r/Err "seis: moment tensor is not double couple")
+        (let* ((p (axis m -1.0)) (t0 (axis m 1.0)) (x (at p 0)) (y (at p 1)) (z (at p 2))
+               (a (at t0 0)) (b (at t0 1)) (c (at t0 2)))
+          (r/Ok (packed x y z a b c (f64- (f64* y c) (f64* z b)) (f64- (f64* z a) (f64* x c))
+                        (f64- (f64* x b) (f64* y a))))))))
+
+  ;; Reconstruct the two conjugate planes; a symmetric tensor cannot distinguish their order.
+  (def seis-mt-to-sdr ((v f64-vec)) -> (r/Result f64-vec str)
+    (let ((m (unit v)))
+      (if (fx= (len m) 0) (r/Err "seis: moment tensor is not double couple")
+        (let* ((p (axis m -1.0)) (t0 (axis m 1.0))
+               (x (f64+ (at t0 0) (at p 0))) (y (f64+ (at t0 1) (at p 1))) (z (f64+ (at t0 2) (at p 2)))
+               (a (f64- (at t0 0) (at p 0))) (b (f64- (at t0 1) (at p 1))) (c (f64- (at t0 2) (at p 2)))
+               (f (sdr x y z a b c)) (g (sdr a b c x y z)))
+          (r/Ok (packed (at f 0) (at f 1) (at f 2) (at g 0) (at g 1) (at g 2)))))))
+
+  ;; Project M*n onto (radial, increasing takeoff, increasing azimuth) for P, SV and SH.
+  ;; Azimuth is clockwise from north and takeoff is measured from down. Output is in moment units.
+  (def seis-radiation-pattern ((m f64-vec) (azimuth f64) (takeoff f64)) -> (r/Result f64-vec str)
+    (if (or (not (f64< (mag azimuth) 6.283185307179587)) (not (f64< (mag takeoff) 3.141592653589794))
+            (f64< takeoff 0.0) (fx= (len (unit m)) 0)) (r/Err "seis: invalid radiation direction or moment tensor")
+      (let* ((s (math/sin takeoff)) (c (math/cos takeoff)) (a (math/cos azimuth)) (b (math/sin azimuth))
+             (x (f64* s a)) (y (f64* s b))
+             (u (dot3 x y c (at m 0) (at m 3) (at m 4))) (v (dot3 x y c (at m 3) (at m 1) (at m 5)))
+             (w (dot3 x y c (at m 4) (at m 5) (at m 2)))
+             (out (packed (dot3 x y c u v w) (dot3 (f64* c a) (f64* c b) (f64* -1.0 s) u v w)
+                          (f64- (f64* a v) (f64* b u)))))
+        (if (finite-lanes? out 0) (r/Ok out) (r/Err "seis: radiation amplitude out of range"))))))

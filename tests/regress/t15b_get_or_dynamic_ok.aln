@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: `get-or` with an undeclared literal key on a literal record is the default's type; with a
+;; dynamic key on a closed record it joins every field type with the default.
+(def look ((k sym)) -> any (get-or (map ':a 1 ':b 2) k 0))
+(def main () (list (get-or (map ':a 1) ':zz "d") (look ':b) (look ':q)))

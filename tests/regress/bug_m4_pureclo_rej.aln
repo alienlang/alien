@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k
+;; Regression for M4 pureclop bug (rejection side): an impure closure call in
+;; a function WITHOUT `!dyn` must still be rejected by the capability checker,
+;; even after the pureclop fix that trusts per-function declared caps.
+
+;; This function calls its closure argument but lacks `!dyn`.
+(def- call-it ((f (fn () sym))) -> sym
+  (f))
+
+;; Effectful function: its escape sets module `?xe=1`.
+(def- impure-fn () -> sym !actors
+  (let ((_me (self))) 'ok))
+
+;; Entry: passes the impure closure to a function without `!dyn`.
+(def xa-cli-main () -> i64 (!actors !dyn)
+  (let ((_r (call-it impure-fn)))
+    0))

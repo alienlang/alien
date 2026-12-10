@@ -1,0 +1,100 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/r16_slp_multistore_test.aln -- multi-store SLP lane groups + commuted broadcasts gate
+;;; Checks, in order:
+;;;   1. `alien-compiler --call xa-air-opt-selftest` (its SLP fixtures: two lane groups, read-after-store and
+;;;      same-vector rejection, the dispatch NaN test of a commuted `f64` broadcast, an `i64` commute, and a two-latch
+;;;      two-group loop whose writability-probing dispatch ACR revocation removes).
+;;;   2. `alien -O2 --emit-air-l` on tests/regress/slp_multistore_bcast_bits.aln: the two-, three- and four-store
+;;;      kernels, the unrolled two-group kernel and the neighbor-read kernel store 2/3/4/2/2 vectors (in each arm of a
+;;;      dual-width `lv-avx2` loop), the recurrence and
+;;;      read-after-store kernels keep no vector store, and every kernel with a commuted `f64` invariant tests it with
+;;;      an ordered self-comparison in its dispatch.
+;;;   3. The x86-64 `--acr` -O2 build prints the checked-in expected output of that regress case.
+;;; The regress case itself runs every value check at -O1/-O2/GC64K/eval/AArch64/notc. Usage:
+;;;   [COMPILER=...] [ALIEN=...] ./tests/multi_target/r16_slp_multistore_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and a file name.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Runs a compiler `--call` self-test and checks that its printed result starts with `(t `.
+(def- check-call ((comp str) (fn-name str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list comp "--call" fn-name) ""))
+         (out (s/rstrip-nl (at r 1))))
+    (report (and (fx= (at r 0) 0) (s/starts-with out "(t ")) fn-name (s/trunc out 400 "..."))))
+
+;; Text of the AIR-L function `name` (from its header to the next function header), or "".
+(def- func-text ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Number of occurrences of `pat` in `txt` from index `i`.
+(def- count-of ((txt str) (pat str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find txt pat i)))
+    (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
+
+;; Checks the vector-store count of kernel `name` per vector arm (a dual-width `lv-avx2` loop stores its vectors once in
+;; its 128-bit arm and once in its x86-64 256-bit arm) and, when `nan` holds, that its dispatch has a NaN self-test.
+(def- check-fn ((air str) (name str) (stores i64) (nan bool)) -> i64 !io
+  (let* ((ft (func-text air name))
+         (vs (count-of ft "(v.store " 0 0))
+         (sel (count-of ft "lv-avx2" 0 0))
+         (nn (count-of ft "(l.fcmp (sym oeq) " 0 0)))
+    (report (and (fx> (len ft) 0) (fx= vs (fx* stores (fx+ 1 sel))) (or (not nan) (fx> nn 0)))
+            (cat "ir: " (cat name (cat " stores " (cat (str stores) (if nan " vectors, NaN-tested broadcast" " vectors")))))
+            (cat "v.store x" (cat (str vs) (cat ", dual-width selects x" (cat (str sel) (cat ", oeq tests x" (str nn)))))))))
+
+;; Emits the regress case's AIR-L at -O2 and checks every kernel's shape.
+(def- check-ir ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((out (join-path work "multistore.airl"))
+         (r (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" out) "")))
+    (if (not (fx= (at r 0) 0))
+      (report nil "emit-air-l" (cat (at r 1) (at r 2)))
+      (let ((air (read-file out)))
+        (fx+ (fx+ (fx+ (check-fn air "k-cmul" 2 nil) (check-fn air "k-rot3" 3 t))
+                  (fx+ (check-fn air "k-four" 4 t) (check-fn air "k-unr" 2 t)))
+             (fx+ (fx+ (check-fn air "k-nbr" 2 nil) (check-fn air "k-bc" 1 t))
+                  (fx+ (check-fn air "k-prev" 0 nil) (check-fn air "k-raw" 0 nil))))))))
+
+;; Builds the regress case with `--acr` at -O2 and compares its output with the expected file.
+(def- check-acr ((alien str) (src str) (exp str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((bin (join-path work "multistore-acr"))
+         (rb (sh/exec-cmd (list alien "--acr" "--no-actor-fastpath" "-O2" "--file" src "--bin" bin) "")))
+    (if (not (fx= (at rb 0) 0))
+      (report nil "x86-64 --acr -O2" (cat "build failed: " (at rb 2)))
+      (let* ((rr (sh/exec-cmd (list bin "--call" "main") ""))
+             (want (s/rstrip-nl (read-file exp)))
+             (got (s/rstrip-nl (at rr 1))))
+        (report (and (fx= (at rr 0) 0) (equal got want)) "x86-64 --acr -O2 matches the expected output"
+                (s/trunc (cat got (at rr 2)) 400 "..."))))))
+
+;; Entry point: runs every check and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/r16_slp_multistore_test"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (src "tests/regress/slp_multistore_bcast_bits.aln")
+         (exp "tests/regress/slp_multistore_bcast_bits.expected")
+         (_m (sh/mkdir-p work))
+         (fails (fx+ (check-call comp "xa-air-opt-selftest") (fx+ (check-ir alien src work) (check-acr alien src exp work)))))
+    (if (fx= fails 0)
+      (progn (print "r16_slp_multistore_test: PASS") 0)
+      (progn (print (cat "r16_slp_multistore_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

@@ -1,0 +1,638 @@
+;;; lib/mvc/sync.aln -- Universal AlienMVC authenticated model-delta sync protocol (mvc-delta-v1),
+;;; strict JSON/SSE wire codec, 3-state generation-qualified client SyncCursor (planned Lean M8),
+;;; principal-bound target-budgeted SyncOutbox, and universal client-session-gen callback fencing.
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wave R0 compliant.
+
+(module mvc.sync
+  (export
+    SYNC-MAX-SEQ SYNC-MAX-PAYLOAD-BYTES SYNC-MAX-FRAME-BYTES SYNC-MAX-JSON-DEPTH
+    SYNC-OUTBOX-MAX-COUNT SYNC-OUTBOX-MAX-BYTES OS-OUTBOX-MAX-COUNT OS-OUTBOX-MAX-BYTES SYNC-REJECTED-MAX
+    sync-watermark-key sync-channel-valid-p sync-model-valid-p sync-idem-key-valid-p
+    sync-json-depth-ok-p sync-no-escaped-nul-p sync-mutation-body-hash
+    SyncDelta syncdelta-p syncdelta-channel syncdelta-seq syncdelta-db-gen syncdelta-model
+    syncdelta-op syncdelta-pk syncdelta-actor-id syncdelta-payload-json
+    sync-delta-make sync-op-name sync-op-parse
+    SyncWireEvent SyncWireDelta SyncWireResync SyncWireRevoked SyncWireKeepalive SyncWireInvalid
+    sync-delta->sse sync-resync->sse sync-revoked->sse sync-keepalive->sse
+    sync-parse-sse-frame sync-parse-legacy-touch-op
+    SyncState SyncLive SyncNeedsResync SyncRevoked
+    SyncCursor synccursor-p synccursor-channel synccursor-last-seq synccursor-db-gen synccursor-state
+    sync-cursor-unhydrated sync-cursor-init sync-cursor-advance
+    sync-cursor-apply-snapshot sync-cursor-reauthorize
+    PendingMutation make-pendingmutation pendingmutation-p
+    pendingmutation-principal-id pendingmutation-session-gen pendingmutation-idem-key
+    pendingmutation-body-hash pendingmutation-model pendingmutation-op pendingmutation-pk
+    pendingmutation-expected-ver pendingmutation-payload-json pendingmutation-created-at
+    RejectedMutation make-rejectedmutation rejectedmutation-p
+    rejectedmutation-idem-key rejectedmutation-status rejectedmutation-reason
+    SyncOutbox syncoutbox-p syncoutbox-principal-id syncoutbox-session-gen
+    syncoutbox-max-count syncoutbox-max-bytes syncoutbox-cur-bytes
+    syncoutbox-pending syncoutbox-rejected
+    sync-outbox-new sync-outbox-new-os sync-outbox-enqueue sync-outbox-ack
+    sync-outbox-quarantine sync-outbox-purge sync-callback-valid-p sync-client-revoke-atomic)
+
+  (import result :as res)
+  (import json :as json)
+  (import json_scan :as scan)
+  (import web.sse :as sse)
+  (import mvc.core :as core)
+  (import touch.mvc :as touchmvc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Frozen Protocol Limits & Identifiers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unified cross-platform exact integer ceiling: 2^52 - 1 (exact in AlienOS, JS, AlienTouch I_MOB, Web).
+  (def SYNC-MAX-SEQ () -> i64 4503599627370495)
+  (def SYNC-MAX-PAYLOAD-BYTES () -> i64 65536)
+  (def SYNC-MAX-FRAME-BYTES () -> i64 73728)
+  (def SYNC-MAX-JSON-DEPTH () -> i64 16)
+  (def SYNC-OUTBOX-MAX-COUNT () -> i64 256)
+  (def SYNC-OUTBOX-MAX-BYTES () -> i64 262144)
+  (def OS-OUTBOX-MAX-COUNT () -> i64 16)
+  (def OS-OUTBOX-MAX-BYTES () -> i64 8192)
+  (def SYNC-REJECTED-MAX () -> i64 32)
+
+  ;; Structurally disjoint watermark keyspace (contains '/', which HTML stream-channel-valid-p rejects).
+  (def sync-watermark-key ((channel str)) -> str
+    (cat "v1/sync/" channel))
+
+  (def- lower-p ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
+  (def- upper-p ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  (def- chan-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (lower-p b) (digit-p b) (fx= b 58) (fx= b 95) (fx= b 45))
+          (chan-bytes-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Channel grammar: ^[a-z0-9:_-]{1,64}$ (matches mvc.types/stream-channel-valid-p).
+  (def sync-channel-valid-p ((ch str)) -> bool
+    (let ((n (len ch)))
+      (and (fx>= n 1) (fx<= n 64) (chan-bytes-p ch 0 n))))
+
+  (def- model-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (lower-p b) (digit-p b) (fx= b 95) (fx= b 45))
+          (model-bytes-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Model grammar: ^[a-z][a-z0-9_-]{0,31}$.
+  (def sync-model-valid-p ((m str)) -> bool
+    (let ((n (len m)))
+      (and (fx>= n 1) (fx<= n 32) (lower-p (byte m 0)) (model-bytes-p m 1 n))))
+
+  (def- idem-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (lower-p b) (upper-p b) (digit-p b) (fx= b 46) (fx= b 95) (fx= b 45))
+          (idem-bytes-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Idempotency key grammar: ^[A-Za-z0-9._-]{8,64}$.
+  (def sync-idem-key-valid-p ((k str)) -> bool
+    (let ((n (len k)))
+      (and (fx>= n 8) (fx<= n 64) (idem-bytes-p k 0 n))))
+
+  ;; Reject both raw NUL (0x00) and JSON escaped NUL (\u0000 / \U0000) inside JSON strings.
+  (def- no-esc-nul-loop ((s str) (i i64) (n i64) (in-str bool) (esc bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 0) nil)
+          ((not in-str) (no-esc-nul-loop s (fx+ i 1) n (fx= b 34) nil))
+          (esc
+           (if (and (or (fx= b 117) (fx= b 85)) (fx<= (fx+ i 5) n)
+                    (fx= (byte s (fx+ i 1)) 48) (fx= (byte s (fx+ i 2)) 48)
+                    (fx= (byte s (fx+ i 3)) 48) (fx= (byte s (fx+ i 4)) 48))
+             nil
+             (no-esc-nul-loop s (fx+ i 1) n t nil)))
+          ((fx= b 92) (no-esc-nul-loop s (fx+ i 1) n t t))
+          ((fx= b 34) (no-esc-nul-loop s (fx+ i 1) n nil nil))
+          (t (no-esc-nul-loop s (fx+ i 1) n t nil))))))
+
+  (def sync-no-escaped-nul-p ((s str)) -> bool
+    (and (scan/valid-utf8-p s) (no-esc-nul-loop s 0 (len s) nil nil)))
+
+  ;; Pre-scan JSON container nesting depth <= max-depth before calling json/parse-unique.
+  (def- json-depth-loop ((s str) (i i64) (n i64) (in-str bool) (esc bool) (depth i64) (max-d i64)) -> bool
+    (if (fx>= i n)
+      (and (not in-str) (fx= depth 0))
+      (let ((b (byte s i)))
+        (cond
+          (in-str
+           (cond
+             (esc (json-depth-loop s (fx+ i 1) n t nil depth max-d))
+             ((fx= b 92) (json-depth-loop s (fx+ i 1) n t t depth max-d))
+             ((fx= b 34) (json-depth-loop s (fx+ i 1) n nil nil depth max-d))
+             (t (json-depth-loop s (fx+ i 1) n t nil depth max-d))))
+          ((fx= b 34) (json-depth-loop s (fx+ i 1) n t nil depth max-d))
+          ((or (fx= b 123) (fx= b 91))
+           (let ((d1 (fx+ depth 1)))
+             (if (fx> d1 max-d) nil (json-depth-loop s (fx+ i 1) n nil nil d1 max-d))))
+          ((or (fx= b 125) (fx= b 93))
+           (if (fx<= depth 0) nil (json-depth-loop s (fx+ i 1) n nil nil (fx- depth 1) max-d)))
+          (t (json-depth-loop s (fx+ i 1) n nil nil depth max-d))))))
+
+  (def sync-json-depth-ok-p ((s str) (max-d i64)) -> bool
+    (json-depth-loop s 0 (len s) nil nil 0 max-d))
+
+  ;; Canonicalize a validated JSON object string into compact single-line JSON (<= max-bytes, depth <= 16).
+  (def- validate-compact-json-obj ((raw str) (max-bytes i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< (len raw) 2) (fx> (len raw) max-bytes))
+       (res/Err "sync: payload size out of bounds"))
+      ((not (sync-no-escaped-nul-p raw))
+       (res/Err "sync: invalid UTF-8 or NUL in JSON payload"))
+      ((not (sync-json-depth-ok-p raw (SYNC-MAX-JSON-DEPTH)))
+       (res/Err "sync: JSON nesting depth exceeds 16 or unbalanced"))
+      (t
+       (let ((pr (json/parse-unique raw)))
+         (cond
+           ((not (car pr)) (res/Err (cat "sync: invalid JSON: " (str (cdr pr)))))
+           ((not (mapp (cdr pr))) (res/Err "sync: payload must be a JSON object"))
+           (t
+            (let ((compact (json/stringify (cdr pr))))
+              (if (or (fx> (len compact) max-bytes) (not (sse/sse-field-safe-p compact)))
+                (res/Err "sync: compacted payload exceeds bounds or contains unsafe control bytes")
+                (res/Ok compact)))))))))
+
+  ;; Compute canonical SHA-256 body hash for (model, op, pk, expected-ver, compact-payload).
+  (def sync-mutation-body-hash ((model str) (op sym) (pk i64) (expected-ver i64) (payload-json str))
+      -> (res/Result str str)
+    (match (sync-op-name op)
+      ((res/Err e) (res/Err e))
+      ((res/Ok op-s)
+       (match (validate-compact-json-obj payload-json (SYNC-MAX-PAYLOAD-BYTES))
+         ((res/Err e) (res/Err e))
+         ((res/Ok compact)
+          (res/Ok (sha256 (cat model "|" op-s "|" (str pk) "|" (str expected-ver) "|" compact))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Authoritative Set-State SyncDelta & Wire Codec (mvc-delta-v1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validated authoritative model delta (constructor make-syncdelta intentionally unexported).
+  (struct SyncDelta
+    (channel str)
+    (seq i64)
+    (db-gen i64)
+    (model str)
+    (op sym)
+    (pk i64)
+    (actor-id i64)
+    (payload-json str))
+
+  (def sync-op-name ((op sym)) -> (res/Result str str)
+    (cond
+      ((eq op 'put) (res/Ok "put"))
+      ((eq op 'delete) (res/Ok "delete"))
+      ((eq op 'set-state) (res/Ok "set-state"))
+      (t (res/Err "sync: op must be 'put, 'delete, or 'set-state"))))
+
+  (def sync-op-parse ((s str)) -> (res/Result sym str)
+    (cond
+      ((equal s "put") (res/Ok 'put))
+      ((equal s "delete") (res/Ok 'delete))
+      ((equal s "set-state") (res/Ok 'set-state))
+      (t (res/Err "sync: unknown op"))))
+
+  ;; Smart constructor enforcing every wire and security invariant on SyncDelta.
+  (def sync-delta-make ((channel str) (seq i64) (db-gen i64) (model str) (op sym)
+                        (pk i64) (actor-id i64) (payload-json str)) -> (res/Result SyncDelta str)
+    (cond
+      ((not (sync-channel-valid-p channel)) (res/Err "sync-delta: invalid channel"))
+      ((or (fx< seq 1) (fx> seq (SYNC-MAX-SEQ))) (res/Err "sync-delta: seq out of [1, 2^52-1]"))
+      ((or (fx< db-gen 1) (fx> db-gen (SYNC-MAX-SEQ))) (res/Err "sync-delta: db-gen out of [1, 2^52-1]"))
+      ((not (sync-model-valid-p model)) (res/Err "sync-delta: invalid model name"))
+      ((or (fx< pk 0) (fx> pk (SYNC-MAX-SEQ))) (res/Err "sync-delta: pk out of [0, 2^52-1]"))
+      ((or (fx< actor-id 0) (fx> actor-id (SYNC-MAX-SEQ))) (res/Err "sync-delta: actor-id out of [0, 2^52-1]"))
+      (t
+       (match (sync-op-name op)
+         ((res/Err e) (res/Err e))
+         ((res/Ok _)
+          (match (validate-compact-json-obj payload-json (SYNC-MAX-PAYLOAD-BYTES))
+            ((res/Err e) (res/Err e))
+            ((res/Ok compact)
+             (res/Ok (make-syncdelta channel seq db-gen model op pk actor-id compact)))))))))
+
+  ;; Parsed downstream wire event on mvc-delta-v1 SSE stream.
+  (data SyncWireEvent
+    (SyncWireDelta (delta SyncDelta))
+    (SyncWireResync (channel str) (min-gen i64) (min-seq i64))
+    (SyncWireRevoked (reason str))
+    (SyncWireKeepalive)
+    (SyncWireInvalid (reason str)))
+
+  ;; Encode one validated SyncDelta as an mvc-delta-v1 SSE block via web.sse.
+  (def sync-delta->sse ((d SyncDelta)) -> (res/Result str str)
+    (match (sync-op-name (syncdelta-op d))
+      ((res/Err e) (res/Err e))
+      ((res/Ok op-s)
+       (let* ((id-s (cat (str (syncdelta-db-gen d)) "-" (str (syncdelta-seq d))))
+              (data (cat "{\"channel\":" (json/quote-str (syncdelta-channel d))
+                         ",\"gen\":" (str (syncdelta-db-gen d))
+                         ",\"seq\":" (str (syncdelta-seq d))
+                         ",\"model\":" (json/quote-str (syncdelta-model d))
+                         ",\"op\":" (json/quote-str op-s)
+                         ",\"pk\":" (str (syncdelta-pk d))
+                         ",\"actor\":" (str (syncdelta-actor-id d))
+                         ",\"payload\":" (syncdelta-payload-json d) "}")))
+         (sse/sse-event-bytes "mvc-delta-v1" data id-s)))))
+
+  ;; Encode an mvc-resync-v1 SSE block carrying generation-qualified (min-gen, min-seq).
+  (def sync-resync->sse ((channel str) (min-gen i64) (min-seq i64)) -> (res/Result str str)
+    (if (or (not (sync-channel-valid-p channel)) (fx< min-gen 1) (fx> min-gen (SYNC-MAX-SEQ))
+            (fx< min-seq 0) (fx> min-seq (SYNC-MAX-SEQ)))
+      (res/Err "sync-resync: invalid arguments")
+      (sse/sse-event-bytes "mvc-resync-v1"
+        (cat "{\"channel\":" (json/quote-str channel)
+             ",\"min_gen\":" (str min-gen)
+             ",\"min_seq\":" (str min-seq) "}")
+        "")))
+
+  ;; Encode an mvc-revoked-v1 SSE block.
+  (def sync-revoked->sse ((reason str)) -> (res/Result str str)
+    (let ((r (if (or (equal reason "revoked") (equal reason "expired")) reason "revoked")))
+      (sse/sse-event-bytes "mvc-revoked-v1" (cat "{\"reason\":" (json/quote-str r) "}") "")))
+
+  ;; Encode a keepalive comment SSE block.
+  (def sync-keepalive->sse () -> str ": keepalive\n\n")
+
+  ;; Split raw SSE block into lines on LF (0x0A), trimming optional trailing CR (0x0D).
+  (def- split-sse-lines ((src str) (i i64) (n i64) (st i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n)
+       (reverse (if (fx> i st) (cons (sub src st i) acc) acc)))
+      ((fx= (byte src i) 10)
+       (let* ((end (if (and (fx> i st) (fx= (byte src (fx- i 1)) 13)) (fx- i 1) i)))
+         (split-sse-lines src (fx+ i 1) n (fx+ i 1) (cons (sub src st end) acc))))
+      (t (split-sse-lines src (fx+ i 1) n st acc))))
+
+  (def- trim-lead-sp ((s str)) -> str
+    (if (and (fx> (len s) 0) (fx= (byte s 0) 32)) (sub s 1 (len s)) s))
+
+  (struct SseFrameAcc
+    (ev str)
+    (ev-cnt i64)
+    (id str)
+    (id-cnt i64)
+    (data-lines (list str))
+    (cmt bool)
+    (bad bool))
+
+  ;; Scan SSE lines strictly: rejects duplicate event:/id:, unknown fields, and non-comment garbage.
+  (def- scan-sse-frame ((ls (list str)) (a SseFrameAcc)) -> SseFrameAcc
+    (if (or (null ls) (sseframeacc-bad a))
+      a
+      (let ((ln (car ls)))
+        (cond
+          ((fx= (len ln) 0) (scan-sse-frame (cdr ls) a))
+          ((fx= (byte ln 0) 58)
+           (scan-sse-frame (cdr ls)
+             (make-sseframeacc (sseframeacc-ev a) (sseframeacc-ev-cnt a) (sseframeacc-id a)
+               (sseframeacc-id-cnt a) (sseframeacc-data-lines a) t nil)))
+          ((and (fx>= (len ln) 6) (string-eq-at ln 0 "event:"))
+           (let ((c1 (fx+ (sseframeacc-ev-cnt a) 1)))
+             (scan-sse-frame (cdr ls)
+               (make-sseframeacc (trim-lead-sp (sub ln 6 (len ln))) c1 (sseframeacc-id a)
+                 (sseframeacc-id-cnt a) (sseframeacc-data-lines a) (sseframeacc-cmt a) (fx> c1 1)))))
+          ((and (fx>= (len ln) 3) (string-eq-at ln 0 "id:"))
+           (let ((c1 (fx+ (sseframeacc-id-cnt a) 1)))
+             (scan-sse-frame (cdr ls)
+               (make-sseframeacc (sseframeacc-ev a) (sseframeacc-ev-cnt a)
+                 (trim-lead-sp (sub ln 3 (len ln))) c1 (sseframeacc-data-lines a)
+                 (sseframeacc-cmt a) (fx> c1 1)))))
+          ((and (fx>= (len ln) 5) (string-eq-at ln 0 "data:"))
+           (let* ((v (trim-lead-sp (sub ln 5 (len ln))))
+                  (dl (sseframeacc-data-lines a))
+                  (dl1 (if (null dl) (list v) (cons v (cons "\n" dl)))))
+             (scan-sse-frame (cdr ls)
+               (make-sseframeacc (sseframeacc-ev a) (sseframeacc-ev-cnt a) (sseframeacc-id a)
+                 (sseframeacc-id-cnt a) dl1 (sseframeacc-cmt a) nil))))
+          (t (make-sseframeacc "" 0 "" 0 nil nil t))))))
+
+  ;; Extract strict non-negative bounded fixnum from parsed JSON map.
+  (def- (json-strict-i64 v) ((m (map str v)) (k str) (lo i64) (hi i64)) -> (? i64)
+    (if (not (has m k))
+      nil
+      (let ((val (get m k)))
+        (if (not (fixnump val))
+          nil
+          (let ((n (core/parse-i64-strict (str val))))
+            (if (and (not (null n)) (fx>= n lo) (fx<= n hi)) n nil))))))
+
+  (def- (json-strict-str v) ((m (map str v)) (k str)) -> (? str)
+    (if (not (has m k))
+      nil
+      (let ((val (get m k)))
+        (if (stringp val) (str val) nil))))
+
+  ;; Parse and verify mvc-delta-v1 JSON object and SSE id: <gen>-<seq> binding.
+  (def- (parse-delta-obj v) ((id-s str) (obj (map str v))) -> SyncWireEvent
+    (let ((ch (json-strict-str obj "channel"))
+          (gen (json-strict-i64 obj "gen" 1 (SYNC-MAX-SEQ)))
+          (seq (json-strict-i64 obj "seq" 1 (SYNC-MAX-SEQ)))
+          (mdl (json-strict-str obj "model"))
+          (op-s (json-strict-str obj "op"))
+          (pk (json-strict-i64 obj "pk" 0 (SYNC-MAX-SEQ)))
+          (act (json-strict-i64 obj "actor" 0 (SYNC-MAX-SEQ)))
+          (pay (if (has obj "payload") (get obj "payload") nil)))
+      (cond
+        ((or (null ch) (null gen) (null seq) (null mdl) (null op-s) (null pk)
+             (null act) (not (mapp pay)) (not (fx= (len (map-keys obj)) 8)))
+         (SyncWireInvalid "missing, malformed, or extra delta fields"))
+        ((not (equal id-s (cat (str gen) "-" (str seq))))
+         (SyncWireInvalid "SSE id does not match gen-seq"))
+        (t
+         (match (sync-op-parse op-s)
+           ((res/Err e) (SyncWireInvalid e))
+           ((res/Ok op-sym)
+            (match (sync-delta-make ch seq gen mdl op-sym pk act (json/stringify pay))
+              ((res/Err e) (SyncWireInvalid e))
+              ((res/Ok d) (SyncWireDelta d)))))))))
+
+  ;; Parse one raw mvc-delta-v1 SSE block fail-closed.
+  (def sync-parse-sse-frame ((raw str)) -> SyncWireEvent
+    (cond
+      ((fx> (len raw) (SYNC-MAX-FRAME-BYTES)) (SyncWireInvalid "frame exceeds 72 KiB"))
+      ((not (sync-no-escaped-nul-p raw)) (SyncWireInvalid "invalid UTF-8 or NUL in frame"))
+      (t
+       (let ((a (scan-sse-frame (split-sse-lines raw 0 (len raw) 0 nil)
+                  (make-sseframeacc "" 0 "" 0 nil nil nil))))
+         (cond
+           ((sseframeacc-bad a) (SyncWireInvalid "duplicate or unrecognized SSE header"))
+           ((and (fx= (sseframeacc-ev-cnt a) 0) (null (sseframeacc-data-lines a)) (sseframeacc-cmt a))
+            (SyncWireKeepalive))
+           ((or (fx= (sseframeacc-ev-cnt a) 0) (null (sseframeacc-data-lines a)))
+            (SyncWireInvalid "incomplete SSE frame"))
+           (t
+            (let* ((ev (sseframeacc-ev a))
+                   (data (bytes-concat (reverse (sseframeacc-data-lines a)))))
+              (if (not (sync-json-depth-ok-p data (SYNC-MAX-JSON-DEPTH)))
+                (SyncWireInvalid "JSON nesting exceeds 16")
+                (let ((pr (json/parse-unique data)))
+                  (if (or (not (car pr)) (not (mapp (cdr pr))))
+                    (SyncWireInvalid "malformed or duplicate-key JSON data")
+                    (let ((obj (cdr pr)))
+                      (cond
+                        ((equal ev "mvc-delta-v1") (parse-delta-obj (sseframeacc-id a) obj))
+                        ((equal ev "mvc-resync-v1")
+                         (let ((ch (json-strict-str obj "channel"))
+                               (mg (json-strict-i64 obj "min_gen" 1 (SYNC-MAX-SEQ)))
+                               (ms (json-strict-i64 obj "min_seq" 0 (SYNC-MAX-SEQ))))
+                           (if (and (not (null ch)) (sync-channel-valid-p ch)
+                                    (not (null mg)) (not (null ms)) (fx= (len (map-keys obj)) 3))
+                             (SyncWireResync ch mg ms)
+                             (SyncWireInvalid "malformed mvc-resync-v1"))))
+                        ((equal ev "mvc-revoked-v1")
+                         (let ((r (json-strict-str obj "reason")))
+                           (if (and (not (null r)) (or (equal r "revoked") (equal r "expired"))
+                                    (fx= (len (map-keys obj)) 1))
+                             (SyncWireRevoked r)
+                             (SyncWireInvalid "malformed mvc-revoked-v1"))))
+                        (t (SyncWireInvalid (cat "unknown SSE event: " ev)))))))))))))))
+
+  ;; Distinct legacy adapter delegating to touch.mvc HTML mvc-op parser (never conflated with mvc-delta-v1).
+  (def sync-parse-legacy-touch-op ((raw str)) -> touchmvc/TouchSyncEvent
+    (touchmvc/parse-mvc-sse-frame raw))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Three-State Generation-Qualified SyncCursor (Planned Lean M8)
+  ;; ---------------------------------------------------------------------------
+
+  (data SyncState
+    (SyncLive)
+    (SyncNeedsResync (target-gen i64) (min-seq i64))
+    (SyncRevoked))
+
+  (struct SyncCursor
+    (channel str)
+    (last-seq i64)
+    (db-gen i64)
+    (state SyncState))
+
+  ;; Initial unhydrated cursor: must install an authenticated snapshot before applying deltas.
+  (def sync-cursor-unhydrated ((channel str)) -> SyncCursor
+    (make-synccursor channel 0 0 (SyncNeedsResync 0 0)))
+
+  ;; Hydrated live cursor initialized from an authenticated snapshot at (db-gen, snap-seq).
+  (def sync-cursor-init ((channel str) (db-gen i64) (snap-seq i64)) -> (res/Result SyncCursor str)
+    (if (or (not (sync-channel-valid-p channel)) (fx< db-gen 1) (fx> db-gen (SYNC-MAX-SEQ))
+            (fx< snap-seq 0) (fx> snap-seq (SYNC-MAX-SEQ)))
+      (res/Err "sync-cursor: invalid initial state")
+      (res/Ok (make-synccursor channel snap-seq db-gen (SyncLive)))))
+
+  ;; Lexicographic max of (g1, s1) and (g2, s2).
+  (def- resync-max ((g1 i64) (s1 i64) (g2 i64) (s2 i64)) -> SyncState
+    (cond
+      ((fx> g2 g1) (SyncNeedsResync g2 s2))
+      ((fx= g2 g1) (SyncNeedsResync g1 (if (fx> s2 s1) s2 s1)))
+      (t (SyncNeedsResync g1 s1))))
+
+  ;; Advance client cursor with one parsed wire event; returns (next-cursor . should-apply-delta?).
+  (def sync-cursor-advance ((cur SyncCursor) (ev SyncWireEvent)) -> (pair SyncCursor bool)
+    (let ((ch (synccursor-channel cur)) (ls (synccursor-last-seq cur))
+          (dg (synccursor-db-gen cur)) (st (synccursor-state cur)))
+      (match ev
+        ((SyncWireKeepalive) (cons cur nil))
+        ((SyncWireRevoked _) (cons (make-synccursor ch ls dg (SyncRevoked)) nil))
+        ((SyncWireInvalid _)
+         (match st
+           ((SyncLive) (cons (make-synccursor ch ls dg (SyncNeedsResync dg ls)) nil))
+           (_ (cons cur nil))))
+        ((SyncWireResync rch mg ms)
+         (if (not (equal rch ch))
+           (cons cur nil)
+           (match st
+             ((SyncRevoked) (cons cur nil))
+             ((SyncLive) (cons (make-synccursor ch ls dg (resync-max dg ls mg ms)) nil))
+             ((SyncNeedsResync tg ts) (cons (make-synccursor ch ls dg (resync-max tg ts mg ms)) nil)))))
+        ((SyncWireDelta d)
+         (if (not (equal (syncdelta-channel d) ch))
+           (cons cur nil)
+           (match st
+             ((SyncLive)
+              (let ((eg (syncdelta-db-gen d)) (es (syncdelta-seq d)))
+                (cond
+                  ((fx< eg dg) (cons (make-synccursor ch ls dg (SyncNeedsResync dg ls)) nil))
+                  ((fx> eg dg) (cons (make-synccursor ch ls dg (SyncNeedsResync eg es)) nil))
+                  ((fx<= es ls) (cons cur nil))
+                  ((and (fx< ls (SYNC-MAX-SEQ)) (fx= es (fx+ ls 1)))
+                   (cons (make-synccursor ch es dg (SyncLive)) t))
+                  (t (cons (make-synccursor ch ls dg (SyncNeedsResync dg es)) nil)))))
+             (_ (cons cur nil))))))))
+
+  ;; Apply an authenticated snapshot (replacing local channel partition atomically).
+  ;; Unconditionally rejects SyncRevoked, wrong channel, and stale (db-gen, snap-seq).
+  (def sync-cursor-apply-snapshot ((cur SyncCursor) (snap-channel str) (db-gen i64) (snap-seq i64))
+      -> (res/Result SyncCursor str)
+    (let ((ch (synccursor-channel cur)) (ls (synccursor-last-seq cur))
+          (dg (synccursor-db-gen cur)) (st (synccursor-state cur)))
+      (cond
+        ((not (equal snap-channel ch)) (res/Err "sync-snapshot: channel mismatch"))
+        ((or (fx< db-gen 1) (fx> db-gen (SYNC-MAX-SEQ)) (fx< snap-seq 0) (fx> snap-seq (SYNC-MAX-SEQ)))
+         (res/Err "sync-snapshot: generation or sequence out of bounds"))
+        (t
+         (match st
+           ((SyncRevoked) (res/Err "sync-snapshot: cursor revoked; explicit reauthorization required"))
+           (_
+            (let* ((tg (match st ((SyncNeedsResync g _) g) (_ dg)))
+                   (ts (match st ((SyncNeedsResync _ s) s) (_ ls)))
+                   (req-gen (if (fx> tg dg) tg dg))
+                   (eff-floor (if (fx= req-gen dg) (if (fx> ls ts) ls ts) ts)))
+              (cond
+                ((fx< db-gen req-gen) (res/Err "sync-snapshot: stale generation"))
+                ((and (fx= db-gen req-gen) (fx< snap-seq eff-floor))
+                 (res/Err "sync-snapshot: stale sequence below floor"))
+                (t (res/Ok (make-synccursor ch snap-seq db-gen (SyncLive))))))))))))
+
+  ;; Explicit reauthorization transition from SyncRevoked after fresh auth + authenticated snapshot.
+  (def sync-cursor-reauthorize ((cur SyncCursor) (snap-channel str) (db-gen i64) (snap-seq i64))
+      -> (res/Result SyncCursor str)
+    (let ((ch (synccursor-channel cur)) (ls (synccursor-last-seq cur))
+          (dg (synccursor-db-gen cur)) (st (synccursor-state cur)))
+      (cond
+        ((not (match st ((SyncRevoked) t) (_ nil)))
+         (res/Err "sync-reauth: cursor is not revoked"))
+        ((not (equal snap-channel ch)) (res/Err "sync-reauth: channel mismatch"))
+        ((or (fx< db-gen 1) (fx> db-gen (SYNC-MAX-SEQ)) (fx< snap-seq 0) (fx> snap-seq (SYNC-MAX-SEQ)))
+         (res/Err "sync-reauth: bounds error"))
+        ((fx< db-gen dg) (res/Err "sync-reauth: generation regression"))
+        ((and (fx= db-gen dg) (fx< snap-seq ls)) (res/Err "sync-reauth: sequence regression"))
+        (t (res/Ok (make-synccursor ch snap-seq db-gen (SyncLive)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Principal-Bound Offline SyncOutbox & Universal client-session-gen Fencing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pending offline mutation retaining expected-ver so retries match body-hash & CAS precondition.
+  (struct PendingMutation
+    (principal-id i64)
+    (session-gen i64)
+    (idem-key str)
+    (body-hash str)
+    (model str)
+    (op sym)
+    (pk i64)
+    (expected-ver i64)
+    (payload-json str)
+    (created-at i64))
+
+  ;; Permanently rejected mutation quarantined out of pending to prevent head-of-line blocking.
+  (struct RejectedMutation
+    (idem-key str)
+    (status i64)
+    (reason str))
+
+  ;; Bounded, principal-scoped offline mutation queue with local monotonic session-gen.
+  (struct SyncOutbox
+    (principal-id i64)
+    (session-gen i64)
+    (max-count i64)
+    (max-bytes i64)
+    (cur-bytes i64)
+    (pending (list PendingMutation))
+    (rejected (list RejectedMutation)))
+
+  ;; Create Desktop/AlienTouch outbox (256 entries, 256 KiB total).
+  (def sync-outbox-new ((principal-id i64) (session-gen i64)) -> SyncOutbox
+    (make-syncoutbox principal-id session-gen (SYNC-OUTBOX-MAX-COUNT) (SYNC-OUTBOX-MAX-BYTES) 0 nil nil))
+
+  ;; Create AlienOS outbox sized for 65,536 B FileCap snapshots (16 entries, 8 KiB total).
+  (def sync-outbox-new-os ((principal-id i64) (session-gen i64)) -> SyncOutbox
+    (make-syncoutbox principal-id session-gen (OS-OUTBOX-MAX-COUNT) (OS-OUTBOX-MAX-BYTES) 0 nil nil))
+
+  ;; Universal callback fence: every snapshot/mutation/grant/stream/SSE callback MUST pass this check.
+  (def sync-callback-valid-p ((ob SyncOutbox) (captured-session-gen i64)) -> bool
+    (fx= (syncoutbox-session-gen ob) captured-session-gen))
+
+  (def- find-idem ((xs (list PendingMutation)) (k str)) -> (? PendingMutation)
+    (cond
+      ((null xs) nil)
+      ((equal (pendingmutation-idem-key (car xs)) k) (car xs))
+      (t (find-idem (cdr xs) k))))
+
+  ;; Enqueue one mutation idempotently (rejecting same idem-key with different body-hash!).
+  (def sync-outbox-enqueue ((ob SyncOutbox) (m PendingMutation)) -> (res/Result SyncOutbox str)
+    (let ((sz (fx+ (len (pendingmutation-payload-json m)) (len (pendingmutation-idem-key m))))
+          (existing (find-idem (syncoutbox-pending ob) (pendingmutation-idem-key m))))
+      (cond
+        ((not (fx= (pendingmutation-principal-id m) (syncoutbox-principal-id ob)))
+         (res/Err "sync-outbox: principal mismatch"))
+        ((not (fx= (pendingmutation-session-gen m) (syncoutbox-session-gen ob)))
+         (res/Err "sync-outbox: stale session-gen"))
+        ((not (sync-idem-key-valid-p (pendingmutation-idem-key m)))
+         (res/Err "sync-outbox: invalid idem-key"))
+        ((or (not (sync-model-valid-p (pendingmutation-model m)))
+             (fx< (pendingmutation-pk m) 0) (fx> (pendingmutation-pk m) (SYNC-MAX-SEQ)))
+         (res/Err "sync-outbox: invalid model or pk"))
+        ((not (null existing))
+         (if (equal (pendingmutation-body-hash existing) (pendingmutation-body-hash m))
+           (res/Ok ob)
+           (res/Err "sync-outbox: idem-key body-hash conflict")))
+        ((fx>= (len (syncoutbox-pending ob)) (syncoutbox-max-count ob))
+         (res/Err "sync-outbox: count cap exceeded"))
+        ((fx> (fx+ (syncoutbox-cur-bytes ob) sz) (syncoutbox-max-bytes ob))
+         (res/Err "sync-outbox: byte cap exceeded"))
+        (t
+         (res/Ok (make-syncoutbox (syncoutbox-principal-id ob) (syncoutbox-session-gen ob)
+                   (syncoutbox-max-count ob) (syncoutbox-max-bytes ob)
+                   (fx+ (syncoutbox-cur-bytes ob) sz)
+                   (append (syncoutbox-pending ob) (list m))
+                   (syncoutbox-rejected ob)))))))
+
+  (def- drop-idem-loop ((xs (list PendingMutation)) (k str) (acc (list PendingMutation)) (freed i64))
+      -> (pair (list PendingMutation) i64)
+    (if (null xs)
+      (cons (reverse acc) freed)
+      (let ((m (car xs)))
+        (if (equal (pendingmutation-idem-key m) k)
+          (drop-idem-loop (cdr xs) k acc
+            (fx+ freed (fx+ (len (pendingmutation-payload-json m)) (len (pendingmutation-idem-key m)))))
+          (drop-idem-loop (cdr xs) k (cons m acc) freed)))))
+
+  ;; Remove an acknowledged mutation by idem-key (requires current session-gen).
+  (def sync-outbox-ack ((ob SyncOutbox) (captured-gen i64) (idem-key str)) -> SyncOutbox
+    (if (not (sync-callback-valid-p ob captured-gen))
+      ob
+      (let* ((r (drop-idem-loop (syncoutbox-pending ob) idem-key nil 0))
+             (nb (fx- (syncoutbox-cur-bytes ob) (cdr r))))
+        (make-syncoutbox (syncoutbox-principal-id ob) (syncoutbox-session-gen ob)
+          (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) (if (fx< nb 0) 0 nb)
+          (car r) (syncoutbox-rejected ob)))))
+
+  ;; Quarantine ONE permanently rejected pending entry (400/409/410/422 or 403 forbidden) for current session-gen.
+  (def sync-outbox-quarantine ((ob SyncOutbox) (captured-gen i64) (idem-key str)
+                               (status i64) (reason str)) -> SyncOutbox
+    (if (or (not (sync-callback-valid-p ob captured-gen))
+            (null (find-idem (syncoutbox-pending ob) idem-key)))
+      ob
+      (let* ((ob1 (sync-outbox-ack ob captured-gen idem-key))
+             (rej (cons (make-rejectedmutation idem-key status reason) (syncoutbox-rejected ob1)))
+             (trimmed (if (fx> (len rej) (SYNC-REJECTED-MAX)) (reverse (cdr (reverse rej))) rej)))
+        (make-syncoutbox (syncoutbox-principal-id ob1) (syncoutbox-session-gen ob1)
+          (syncoutbox-max-count ob1) (syncoutbox-max-bytes ob1) (syncoutbox-cur-bytes ob1)
+          (syncoutbox-pending ob1) trimmed))))
+
+  ;; Purge pending & rejected entries and bump session-gen for principal switch or logout.
+  (def sync-outbox-purge ((ob SyncOutbox) (new-principal-id i64)) -> SyncOutbox
+    (make-syncoutbox new-principal-id (fx+ (syncoutbox-session-gen ob) 1)
+      (syncoutbox-max-count ob) (syncoutbox-max-bytes ob) 0 nil nil))
+
+  ;; Atomic local revocation step (SSE mvc-revoked-v1, logout, principal switch, 401, or 403 revoked/expired):
+  ;; checks captured-gen first, then bumps session-gen, purges outbox, and transitions cursor to SyncRevoked.
+  (def sync-client-revoke-atomic ((ob SyncOutbox) (cur SyncCursor) (captured-gen i64) (new-principal-id i64))
+      -> (pair SyncOutbox SyncCursor)
+    (if (not (sync-callback-valid-p ob captured-gen))
+      (cons ob cur)
+      (cons (sync-outbox-purge ob new-principal-id)
+            (make-synccursor (synccursor-channel cur) (synccursor-last-seq cur)
+              (synccursor-db-gen cur) (SyncRevoked))))))

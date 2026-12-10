@@ -1,0 +1,817 @@
+// [Alien pure view (ts) | 40 fns, 0 structs | 9 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a: any, b: any): any { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out: number[] = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Print CLI usage and option descriptions for alien-opt. */
+/** @caps !io */
+export function xaoPrintHelp(): unknown {
+  print("Alien Proof-Carrying E-Graph AST Optimizer");
+  print("");
+  print("Usage: alien-opt [options]");
+  print("  --file <in.aln>                 Input Alien source file to optimize");
+  print("  --out <out.aln>                 Output optimized Alien path (default: stdout)");
+  print("  --lib-dir <dir>                 Module search root for (import ...) (repeatable)");
+  print("  --emit-lean-proof <out.lean>    Emit kernel-checkable Lean 4 optimization certificate");
+  print("  --laws <laws.aln>              Optional custom (law ...) / (bidi-law ...) file");
+  print("  --iters <N>                     Max e-graph saturation iterations (default: 4)");
+  print("  --node-cap <N>                  Max e-nodes per expression (default: 250)");
+  print("  --stats                         Print OPT stats line");
+  print("  --equiv-orig                    Output will be checked by alien-verify --equiv-orig: defer laws it does not model (literal map get)");
+  print("  --list-builtin-laws             List built-in rewrite law names (one per line)");
+  print("  --list-builtin-law-definitions  List exact built-in law definitions");
+  print("  --self-test                     Run built-in verification & parity test suite");
+  print("  --help, -h                      Show this help message");
+  return 0n;
+}
+
+/** Serialize a compiled built-in law's patterns and guards for --list-builtin-law-definitions. */
+export function xaoLawDefinition(law: unknown): unknown {
+  return [
+    xaoLawName(law),
+    xaoLawBidi(law),
+    xaoLawVars(law),
+    xaoLawLhs(law),
+    xaoLawRhs(law),
+    xaoLawFwdPure(law),
+    xaoLawBwdPure(law),
+    xaoLawFwdReqs(law),
+    xaoLawBwdReqs(law)
+  ];
+}
+
+/** Print each built-in rewrite law's name or full compiled definition. */
+/** @caps !io */
+export function xaoPrintBuiltinLawsLoop(laws: unknown, definitions: unknown): unknown {
+  if ((laws === null)) {
+    return 0n;
+  } else {
+    const law = head(laws);
+    print((al_truthy(definitions) ? formatSexp(xaoLawDefinition(law)) : al_str(xaoLawName(law))));
+    return xaoPrintBuiltinLawsLoop(tail(laws), definitions);
+  }
+}
+
+/** Entrypoint for --list-builtin-laws and --list-builtin-law-definitions. */
+/** @caps !io */
+export function xaoListBuiltinLaws(definitions: unknown): unknown {
+  return xaoPrintBuiltinLawsLoop(xaoBuiltinLaws(), definitions);
+}
+
+/** Construct the default CLI options map (iters=4, node-cap=250, lib-dirs=nil). */
+export function xaoDefaultOpts(): XaoOptsMap {
+  return mapPut(mapPut(mapPut(new Map(), "iters", 4n), "node-cap", 250n), "lib-dirs", null);
+}
+
+/** Consume a required string option value during CLI argument parsing. */
+export function xaoTakeStr(flag: string, rest: XaoStrList, opts: XaoOptsMap, key: string): [boolean, unknown] {
+  if ((rest === null)) {
+    return cons(null, ("missing value for " + flag));
+  } else {
+    return xaoParseArgsLoop(tail(rest), mapPut(opts, key, head(rest)));
+  }
+}
+
+/** Consume a repeatable --lib-dir option value, preserving CLI order after reversing on use. */
+export function xaoTakeLibDir(flag: string, rest: XaoStrList, opts: XaoOptsMap): [boolean, unknown] {
+  if ((rest === null)) {
+    return cons(null, ("missing value for " + flag));
+  } else {
+    const prev = (opts.get("lib-dirs") ?? null);
+    return xaoParseArgsLoop(tail(rest), mapPut(opts, "lib-dirs", cons(head(rest), prev)));
+  }
+}
+
+/** Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing. */
+export function xaoTakeUint(flag: string, rest: XaoStrList, opts: XaoOptsMap, key: string): [boolean, unknown] {
+  if ((rest === null)) {
+    return cons(null, ("missing integer value for " + flag));
+  } else {
+    const val = xaoParseUint(head(rest));
+    if (((val === null) || (val > 1000000n))) {
+      return cons(null, ("invalid non-negative integer for " + flag + " (expected 0..1000000): " + head(rest)));
+    } else {
+      return xaoParseArgsLoop(tail(rest), mapPut(opts, key, val));
+    }
+  }
+}
+
+/** Parse alien-opt CLI flags and option arguments into an options map. */
+export function xaoParseArgsLoop(args: XaoStrList, opts: XaoOptsMap): [boolean, unknown] {
+  if ((args === null)) {
+    return cons(true, opts);
+  } else {
+    const a = head(args);
+    const rest = tail(args);
+    if ((al_equal(a, "--help") || al_equal(a, "-h"))) {
+      return xaoParseArgsLoop(rest, mapPut(opts, "help", true));
+    } else if (al_equal(a, "--file")) {
+      return xaoTakeStr(a, rest, opts, "file");
+    } else if (al_equal(a, "--out")) {
+      return xaoTakeStr(a, rest, opts, "out");
+    } else if (al_equal(a, "--lib-dir")) {
+      return xaoTakeLibDir(a, rest, opts);
+    } else if (al_equal(a, "--emit-lean-proof")) {
+      return xaoTakeStr(a, rest, opts, "emit-lean-proof");
+    } else if (al_equal(a, "--laws")) {
+      return xaoTakeStr(a, rest, opts, "laws");
+    } else if (al_equal(a, "--iters")) {
+      return xaoTakeUint(a, rest, opts, "iters");
+    } else if (al_equal(a, "--node-cap")) {
+      return xaoTakeUint(a, rest, opts, "node-cap");
+    } else if (al_equal(a, "--stats")) {
+      return xaoParseArgsLoop(rest, mapPut(opts, "stats", true));
+    } else if (al_equal(a, "--equiv-orig")) {
+      return xaoParseArgsLoop(rest, mapPut(opts, "equiv-orig", true));
+    } else if (al_equal(a, "--list-builtin-laws")) {
+      return xaoParseArgsLoop(rest, mapPut(opts, "list-builtin-laws", true));
+    } else if (al_equal(a, "--list-builtin-law-definitions")) {
+      return xaoParseArgsLoop(rest, mapPut(opts, "list-builtin-law-definitions", true));
+    } else if (al_equal(a, "--self-test-in")) {
+      return xaoTakeStr(a, rest, opts, "self-test-in");
+    } else if (al_equal(a, "--self-test")) {
+      return xaoParseArgsLoop(rest, mapPut(opts, "self-test", true));
+    } else if (al_equal(a, "--")) {
+      return cons(true, opts);
+    } else {
+      return cons(null, ("unknown argument: " + a));
+    }
+  }
+}
+
+/** Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard. */
+export function xaoMgAddMacro(name: string, mname: unknown, alias: unknown, m: XaoSymSet): XaoSymSet {
+  const m1 = mapPut(m, name, true);
+  const m2 = ((mname === null) ? m1 : mapPut(m1, stringToSymbol((mname + "/" + al_str(name))), true));
+  if ((alias === null)) {
+    return m2;
+  } else {
+    return mapPut(m2, stringToSymbol((alias + "/" + al_str(name))), true);
+  }
+}
+
+/** Collect all defmacro names defined directly or inside nested (module ...) forms. */
+export function xaoMgCollect(forms: readonly unknown[], mname: unknown, alias: unknown, m: XaoSymSet): XaoSymSet {
+  if ((forms === null)) {
+    return m;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_eq(head(f), sym("defmacro")) && pairp(tail(f)) && symbolp(head(tail(f))))) {
+      return xaoMgCollect(tail(forms), mname, alias, xaoMgAddMacro(head(tail(f)), mname, alias, m));
+    } else if ((pairp(f) && al_eq(head(f), sym("module")) && al_truthy(xaoProperListP(f)))) {
+      const subm = ((pairp(tail(f)) && symbolp(head(tail(f)))) ? stringDowncase(al_str(head(tail(f)))) : mname);
+      const subAl = (((!(mname === null)) && al_equal(subm, mname)) ? alias : null);
+      return xaoMgCollect(tail(forms), mname, alias, xaoMgCollect(tail(tail(f)), subm, subAl, m));
+    } else {
+      return xaoMgCollect(tail(forms), mname, alias, m);
+    }
+  }
+}
+
+/** Collect defmacro names from an in-file `(module <target-mname> ...)` definition under both module and `:as` alias prefixes. */
+export function xaoMgCollectInFileMod(forms: readonly unknown[], targetMname: string, alias: unknown, m: XaoSymSet): XaoSymSet {
+  if ((forms === null)) {
+    return m;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      al_eq(head(f), sym("module")) &&
+      al_truthy(xaoProperListP(f)) &&
+      pairp(tail(f)) &&
+      symbolp(head(tail(f))))) {
+      const subm = stringDowncase(al_str(head(tail(f))));
+      const m1 = (
+        al_equal(subm, targetMname)
+          ? xaoMgCollect(tail(tail(f)), targetMname, alias, m)
+          : xaoMgCollectInFileMod(tail(tail(f)), targetMname, alias, m)
+      );
+      return xaoMgCollectInFileMod(tail(forms), targetMname, alias, m1);
+    } else {
+      return xaoMgCollectInFileMod(tail(forms), targetMname, alias, m);
+    }
+  }
+}
+
+/** all (import ...) forms, recursing into (module ...) bodies */
+export function xaoMgImports(forms: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) && al_eq(head(f), sym("import")))) {
+      return xaoMgImports(tail(forms), cons(f, acc));
+    } else if ((pairp(f) && al_eq(head(f), sym("module")) && al_truthy(xaoProperListP(f)))) {
+      return xaoMgImports(tail(forms), xaoMgImports(tail(tail(f)), acc));
+    } else {
+      return xaoMgImports(tail(forms), acc);
+    }
+  }
+}
+
+/** Check whether an imported module name is already defined inside the current source file. */
+export function xaoMgInFileModuleP(forms: readonly unknown[], mname: string): boolean {
+  if ((forms === null)) {
+    return null;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      al_eq(head(f), sym("module")) &&
+      al_truthy(xaoProperListP(f)) &&
+      symbolp(head(tail(f))))) {
+      return (
+        al_equal(stringDowncase(al_str(head(tail(f)))), mname)
+          ? true
+          : al_or(xaoMgInFileModuleP(tail(tail(f)), mname), () => xaoMgInFileModuleP(tail(forms), mname))
+      );
+    } else {
+      return xaoMgInFileModuleP(tail(forms), mname);
+    }
+  }
+}
+
+/** Return true if a string contains a '/' separator byte. */
+export function xaoStrHasSlash(s: string): boolean {
+  return xaoStrHasSlashLoop(s, 0n);
+}
+
+/** Byte-scan loop testing whether a string contains '/'. */
+export function xaoStrHasSlashLoop(s: string, i: bigint): boolean {
+  if ((i >= al_len(s))) {
+    return null;
+  } else if ((al_at(s, i) === 47n)) {
+    return true;
+  } else {
+    return xaoStrHasSlashLoop(s, al_wrap((i + 1n)));
+  }
+}
+
+/** Probe candidate search roots in order for a validated module relative path, failing closed on stat I/O errors. */
+/** @caps (!fs-ro !try) */
+export function xaoMgFindModInRoots(roots: XaoStrList, rel1: string, rel2: unknown): unknown {
+  if ((roots === null)) {
+    return null;
+  } else {
+    const root = head(roots);
+    const p1 = xaoPathJoin(root, rel1);
+    const r1 = xaoModFileProbe(p1);
+    if (al_eq(r1, sym("err"))) {
+      return sym("err");
+    } else if (al_eq(r1, true)) {
+      return p1;
+    } else if ((!(rel2 === null))) {
+      const p2 = xaoPathJoin(root, rel2);
+      const r2 = xaoModFileProbe(p2);
+      if (al_eq(r2, sym("err"))) {
+        return sym("err");
+      } else if (al_eq(r2, true)) {
+        return p2;
+      } else {
+        return xaoMgFindModInRoots(tail(roots), rel1, rel2);
+      }
+    } else {
+      return xaoMgFindModInRoots(tail(roots), rel1, rel2);
+    }
+  }
+}
+
+/** Locate an external module file across entry-dir and --lib-dir roots using dotted-to-path mapping. */
+/** @caps (!fs-ro !try) */
+export function xaoMgFindModFile(roots: XaoStrList, rawName: string, mname: string): unknown {
+  const rel1 = xaoModNameToRelpath(rawName);
+  const rel2 = (al_equal(rawName, mname) ? null : xaoModNameToRelpath(mname));
+  return xaoMgFindModInRoots(roots, rel1, rel2);
+}
+
+/** Collect exported type declarations from an external imported module file (wrapped or bare) into `mod-tdecls`, returning `(ok-p . updated-mod-tdecls)`. */
+// local
+function xaoCollectExtModTdecls(extForms: readonly unknown[], mname: string, modTdecls: unknown): unknown {
+  const ar = xaoCollectAndValidateAliasesWith(extForms, new Map(), modTdecls);
+  if ((al_at(ar, 0n) === null)) {
+    return cons(null, modTdecls);
+  } else {
+    const al = al_at(ar, 1n);
+    const mt1 = al_at(ar, 2n);
+    const seen = al_at(ar, 3n);
+    if (al_truthy(xaoHasTopModuleP(extForms, mname))) {
+      return cons(true, mt1);
+    } else {
+      const er = xaoCollectModBodyExps(extForms, new Map(), null);
+      const exptm = xaoProjectExportedTdeclsLoop(mapKeys(seen), al, head(er), tail(er), new Map());
+      return cons(true, mapPut(mt1, mname, exptm));
+    }
+  }
+}
+
+/**
+ * Read and parse one imported module file, reusing a parse already made in this resolution (the same path is
+ * imported by many modules and the result depends only on the file): returns (vec ok-p forms pcache).
+ */
+// local
+/** @caps (!fs-ro !try) */
+function xaoMgReadModule(path: string, pcache: unknown): readonly unknown[] {
+  const hit = al_map_get_or(pcache, path, null);
+  if ((!(hit === null))) {
+    return [true, hit, pcache];
+  } else {
+    const rd = xaTry(
+      (() => {
+        return readFile(path);
+      })
+    );
+    if ((!(al_eq(al_at(rd, 0n), sym("ok"))))) {
+      return [null, null, pcache];
+    } else {
+      const pr = xaoParseProgramRaw(al_at(rd, 1n));
+      if ((head(pr) === null)) {
+        return [null, null, pcache];
+      } else {
+        return [true, tail(pr), mapPut(pcache, path, tail(pr))];
+      }
+    }
+  }
+}
+
+/** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, exported module type declarations, and the module parse cache. */
+// local
+/** @caps (!fs-ro !try) */
+function xaoMgImportLoopT(imps: readonly unknown[], forms: readonly unknown[], searchRoots: XaoStrList, m: XaoSymSet, unres: boolean, modExps: XaoModExports, extTop: XaoShadowSet, extStrict: boolean, visited: XaoStrSet, modTdecls: unknown, pc: unknown): [XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet, unknown, unknown] {
+  if ((imps === null)) {
+    return [m, unres, modExps, extTop, extStrict, visited, modTdecls, pc];
+  } else {
+    const imp = head(imps);
+    const rawName = ((pairp(tail(imp)) && symbolp(head(tail(imp)))) ? al_str(head(tail(imp))) : null);
+    const mname = ((rawName === null) ? null : stringDowncase(rawName));
+    const opts = (
+      ((!(rawName === null)) && al_truthy(xaoProperListP(imp)))
+        ? xaoParseImportOptsStrict(tail(tail(imp)), null, null, null)
+        : [null, null, null, null]
+    );
+    const optsOk = al_at(opts, 0n);
+    const alias = al_at(opts, 1n);
+    if (((rawName === null) || (optsOk === null) || (!al_truthy(xaoValidModNameP(rawName))))) {
+      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls, pc);
+    } else if (al_truthy(xaoMgInFileModuleP(forms, mname))) {
+      const m1 = xaoMgCollectInFileMod(forms, mname, alias, m);
+      return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls, pc);
+    } else {
+      const path = xaoMgFindModFile(searchRoots, rawName, mname);
+      if (((path === null) || al_eq(path, sym("err")))) {
+        return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls, pc);
+      } else {
+        const rm = xaoMgReadModule(path, pc);
+        const pc1 = al_at(rm, 2n);
+        if ((al_at(rm, 0n) === null)) {
+          return xaoMgImportLoopT(tail(imps), forms, searchRoots, m, true, modExps, extTop, extStrict, visited, modTdecls, pc1);
+        } else {
+          const extForms = al_at(rm, 1n);
+          const m1 = xaoMgCollect(extForms, mname, alias, m);
+          if (visited.has(path)) {
+            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, unres, modExps, extTop, extStrict, visited, modTdecls, pc1);
+          } else if ((al_len(visited) >= 256n)) {
+            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m1, true, modExps, extTop, extStrict, visited, modTdecls, pc1);
+          } else {
+            const vis1 = mapPut(visited, path, true);
+            const subImps = xaoMgImports(extForms, null);
+            const [m2, unres2, me2, et2, es2, vis2, mt2, pc2] = xaoMgImportLoopT(subImps, extForms, searchRoots, m1, unres, modExps, extTop, extStrict, vis1, modTdecls, pc1);
+            const me3 = xaoCollectExtModExports(extForms, mname, me2);
+            const scExt = xaoMgScanToplevel(extForms, es2, m2);
+            const mtr = xaoCollectExtModTdecls(extForms, mname, mt2);
+            const es3 = al_or(scExt[0], () => al_bool((head(mtr) === null)));
+            const m3 = scExt[1];
+            const etLocal = xaoApplyImportsInBody(extForms, me3, xaoCollectTopShadow(extForms, new Map()));
+            const et3 = xaoShadowMergeOpOnly(et2, etLocal);
+            return xaoMgImportLoopT(tail(imps), forms, searchRoots, m3, unres2, me3, et3, es3, vis2, tail(mtr), pc2);
+          }
+        }
+      }
+    }
+  }
+}
+
+/** Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths. */
+/** @caps (!fs-ro !try) */
+export function xaoMgImportLoop(imps: readonly unknown[], forms: readonly unknown[], searchRoots: XaoStrList, m: XaoSymSet, unres: boolean, modExps: XaoModExports, extTop: XaoShadowSet, extStrict: boolean, visited: XaoStrSet): [XaoSymSet, boolean, XaoModExports, XaoShadowSet, boolean, XaoStrSet] {
+  const [m1, u1, me1, et1, es1, vis1, _mt1, _pc1] = xaoMgImportLoopT(imps, forms, searchRoots, m, unres, modExps, extTop, extStrict, visited, new Map(), new Map());
+  return [m1, u1, me1, et1, es1, vis1];
+}
+
+/**
+ * Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
+ * is also a case/cond/match clause or a binding named quote, and over-approximating only keeps more defs verbatim.
+ */
+export function xaoMgWalk(stk: readonly unknown[], macros: unknown): boolean {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    if ((!pairp(e))) {
+      return xaoMgWalk(tail(stk), macros);
+    } else if ((al_eq(head(e), sym("pack-dyn")) && pairp(tail(e)))) {
+      return xaoMgWalk(xaoMgPushElems(tail(tail(e)), tail(stk)), macros);
+    } else if ((symbolp(head(e)) && macros.has(head(e)))) {
+      return true;
+    } else {
+      return xaoMgWalk(xaoMgPushElems(e, tail(stk)), macros);
+    }
+  }
+}
+
+/** Push proper list elements onto the macro-guard traversal stack. */
+export function xaoMgPushElems(l: unknown, stk: readonly unknown[]): readonly unknown[] {
+  if (pairp(l)) {
+    return xaoMgPushElems(tail(l), cons(head(l), stk));
+  } else {
+    return stk;
+  }
+}
+
+/** Module form shape the optimizer recurses into (shared by the optimizer, the protect pass and the restore pass). */
+export function xaoOptModuleFormP(f: unknown): boolean {
+  return (
+    pairp(f) &&
+    (
+      al_eq(head(f), sym("module")) &&
+      (al_bool((xaoProperListLen(f) >= 2n)) && symbolp(head(tail(f))))
+    )
+  );
+}
+
+/**
+ * Trait declaration shape `(trait (TraitName tyvar ...) member-spec ...)` (Wave-T9C, and the Wave-T15 N-ary and
+ * associated-type forms): recognized only so the form is kept verbatim and its method names shadow same-named
+ * builtins. Any other `trait` form makes the guarded entry keep the whole program verbatim.
+ */
+export function xaoOptTraitFormP(f: unknown): boolean {
+  return xaoT15TraitFormP(f);
+}
+
+/**
+ * Concrete impl shape `(impl (TraitName T1 ... Tn) member ...)` the optimizer recurses into (shared by the optimizer,
+ * defun counting, the protect pass and the restore pass); each implemented type may be any type name, builtins
+ * included, or a container application such as `(list i64)`. The Wave-T15 shared rule keeps it apart from the
+ * parameterized shape.
+ */
+export function xaoOptImplFormP(f: unknown): boolean {
+  return xaoT15CimplFormP(f);
+}
+
+/**
+ * Recognize an implemented type in an impl header: a plain type name or a container application such as
+ * `(list i64)` or `(pair a b)`, never an empty or non-symbol-headed form.
+ */
+export function xaoImplTypeExprOkP(ty: unknown): boolean {
+  return al_or(
+    xaoNonNilSymP(ty),
+    () => (
+      pairp(ty)
+        ? (al_truthy(xaoProperListP(ty)) ? (pairp(tail(ty)) ? xaoNonNilSymP(head(ty)) : null) : null)
+        : null
+    )
+  );
+}
+
+/**
+ * Parameterized impl shape `(impl (a (b Trait ...) ...) (TraitName P1 ... Pn) member ...)`: the variable list (bare
+ * or trait-bounded) precedes the applied head. Recognized so its members optimize like a plain impl's while the
+ * variable list and head are reprinted verbatim; the Wave-T15 shared rule keeps it apart from the concrete shape.
+ */
+export function xaoOptParamImplFormP(f: unknown): boolean {
+  return xaoT15PimplFormP(f);
+}
+
+/**
+ * Member forms of a recognized impl block: a parameterized impl carries its constraint list and applied head type
+ * before the members, a plain Wave-T9C impl only its `(Trait Type)` header.
+ */
+export function xaoImplMemberForms(f: unknown): unknown {
+  if (al_truthy(xaoOptParamImplFormP(f))) {
+    return tail(tail(tail(f)));
+  } else {
+    return tail(tail(f));
+  }
+}
+
+/** Defun form shape the per-defun optimizer accepts, shared by the top-level branch, impl members and defun counting. */
+export function xaoOptDefunFormP(f: unknown): boolean {
+  return (
+    pairp(f)
+      ? (
+        al_truthy(xaoDefunHeadP(head(f)))
+          ? (
+            (xaoProperListLen(f) >= 4n)
+              ? (al_truthy(xaoFnHdrValidP(head(tail(f)))) ? xaoProperListP(nth(2n, f)) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim. */
+export function xaoMgGuardedDefP(f: unknown, macros: unknown): boolean {
+  return (
+    pairp(f)
+      ? (
+        al_truthy(xaoDefunHeadP(head(f)))
+          ? (
+            (xaoProperListLen(f) >= 4n)
+              ? (
+                al_truthy(xaoFnHdrValidP(head(tail(f))))
+                  ? (al_truthy(xaoProperListP(nth(2n, f))) ? xaoMgWalk(tail(tail(tail(f))), macros) : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * Swap each guarded def for a same-header placeholder with an atom body (never rewritten, still shadows its name);
+ * returns (values forms count). Nothing in-band marks it: the restore pass matches forms by position.
+ */
+export function xaoMgProtectLoop(forms: readonly unknown[], macros: unknown, acc: readonly unknown[], n: bigint): [readonly unknown[], bigint] {
+  if ((forms === null)) {
+    return [reverse(acc), n];
+  } else {
+    const f = head(forms);
+    if (al_truthy(xaoOptModuleFormP(f))) {
+      const [sub, n2] = xaoMgProtectLoop(tail(tail(f)), macros, null, n);
+      return xaoMgProtectLoop(tail(forms), macros, cons(cons(sym("module"), cons(head(tail(f)), sub)), acc), n2);
+    } else if (al_truthy(xaoOptImplFormP(f))) {
+      const [sub, n2] = xaoMgProtectLoop(tail(tail(f)), macros, null, n);
+      return xaoMgProtectLoop(tail(forms), macros, cons(cons(sym("impl"), cons(head(tail(f)), sub)), acc), n2);
+    } else if (al_truthy(xaoOptParamImplFormP(f))) {
+      const [sub, n2] = xaoMgProtectLoop(tail(tail(tail(f))), macros, null, n);
+      return xaoMgProtectLoop(tail(forms), macros, cons(cons(sym("impl"), cons(head(tail(f)), cons(nth(2n, f), sub))), acc), n2);
+    } else if (al_truthy(xaoMgGuardedDefP(f, macros))) {
+      return xaoMgProtectLoop(tail(forms), macros, cons([head(f), head(tail(f)), nth(2n, f), null], acc), al_wrap((n + 1n)));
+    } else {
+      return xaoMgProtectLoop(tail(forms), macros, cons(f, acc), n);
+    }
+  }
+}
+
+/**
+ * Walk original and optimized forms in lockstep (the optimizer keeps form count and order), putting every guarded
+ * def back verbatim; returns (ok . forms), ok = nil on any shape mismatch so the caller can fail closed.
+ */
+export function xaoMgRestoreLoop(forms: readonly unknown[], oforms: readonly unknown[], macros: unknown, acc: readonly unknown[]): [boolean, unknown] {
+  if ((forms === null)) {
+    if ((oforms === null)) {
+      return cons(true, reverse(acc));
+    } else {
+      return cons(null, null);
+    }
+  } else if ((!pairp(oforms))) {
+    return cons(null, null);
+  } else {
+    const f = head(forms);
+    const of_ = head(oforms);
+    if (al_truthy(xaoOptModuleFormP(f))) {
+      if ((pairp(of_) &&
+        al_eq(head(of_), sym("module")) &&
+        pairp(tail(of_)) &&
+        al_equal(head(tail(of_)), head(tail(f))))) {
+        const sub = xaoMgRestoreLoop(tail(tail(f)), tail(tail(of_)), macros, null);
+        if (al_truthy(sub[0])) {
+          return xaoMgRestoreLoop(tail(forms), tail(oforms), macros, cons(cons(sym("module"), cons(head(tail(f)), sub[1])), acc));
+        } else {
+          return sub;
+        }
+      } else {
+        return cons(null, null);
+      }
+    } else if (al_truthy(xaoOptImplFormP(f))) {
+      if ((pairp(of_) &&
+        al_eq(head(of_), sym("impl")) &&
+        pairp(tail(of_)) &&
+        al_equal(head(tail(of_)), head(tail(f))))) {
+        const sub = xaoMgRestoreLoop(tail(tail(f)), tail(tail(of_)), macros, null);
+        if (al_truthy(sub[0])) {
+          return xaoMgRestoreLoop(tail(forms), tail(oforms), macros, cons(cons(sym("impl"), cons(head(tail(f)), sub[1])), acc));
+        } else {
+          return sub;
+        }
+      } else {
+        return cons(null, null);
+      }
+    } else if (al_truthy(xaoOptParamImplFormP(f))) {
+      if ((pairp(of_) &&
+        al_eq(head(of_), sym("impl")) &&
+        (xaoProperListLen(of_) >= 3n) &&
+        al_equal(head(tail(of_)), head(tail(f))) &&
+        al_equal(nth(2n, of_), nth(2n, f)))) {
+        const sub = xaoMgRestoreLoop(tail(tail(tail(f))), tail(tail(tail(of_))), macros, null);
+        if (al_truthy(sub[0])) {
+          return xaoMgRestoreLoop(tail(forms), tail(oforms), macros, cons(cons(sym("impl"), cons(head(tail(f)), cons(nth(2n, f), sub[1]))), acc));
+        } else {
+          return sub;
+        }
+      } else {
+        return cons(null, null);
+      }
+    } else if (al_truthy(xaoMgGuardedDefP(f, macros))) {
+      return xaoMgRestoreLoop(tail(forms), tail(oforms), macros, cons(f, acc));
+    } else {
+      return xaoMgRestoreLoop(tail(forms), tail(oforms), macros, cons(of_, acc));
+    }
+  }
+}
+
+/**
+ * Top-level forms that can only define/declare something by themselves.  ANY other top-level form is a
+ * macro call (or unknown form) that may itself generate defmacro/def forms alien-opt cannot see, so the whole file
+ * then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
+ */
+export function xaoMgDeclHeadP(hd: string): boolean {
+  return al_or(
+    xaoDefunHeadP(hd),
+    () => (
+      al_eq(hd, sym("defmacro")) ||
+      (
+        al_eq(hd, sym("defstruct")) ||
+        (
+          al_eq(hd, sym("struct")) ||
+          (
+            al_eq(hd, sym("data")) ||
+            (
+              al_eq(hd, sym("newtype")) ||
+              (
+                al_eq(hd, sym("type")) ||
+                (
+                  al_eq(hd, sym("module")) ||
+                  (
+                    al_eq(hd, sym("import")) ||
+                    (al_eq(hd, sym("export")) || (al_eq(hd, sym("trait")) || al_eq(hd, sym("impl"))))
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Test whether a form mentions a given symbol anywhere in its tree, vectors included (used to spot macro-generating
+ * macros).
+ */
+export function xaoMgMentionsP(stk: readonly unknown[], sym_2: string): boolean {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    if (pairp(e)) {
+      return xaoMgMentionsP(cons(head(e), cons(tail(e), tail(stk))), sym_2);
+    } else if (vecp(e)) {
+      return xaoMgMentionsP(xaoPushVecElems(e, al_wrap((al_len(e) - 1n)), tail(stk)), sym_2);
+    } else if (al_eq(e, sym_2)) {
+      return true;
+    } else {
+      return xaoMgMentionsP(tail(stk), sym_2);
+    }
+  }
+}
+
+/**
+ * Every symbol atom under the forms, vectors included (an unquote inside a quasiquoted #(...) is code), is a possible
+ * generated macro name.
+ */
+export function xaoMgAddAtoms(stk: readonly unknown[], m: XaoSymSet): XaoSymSet {
+  if ((stk === null)) {
+    return m;
+  } else {
+    const e = head(stk);
+    if (pairp(e)) {
+      return xaoMgAddAtoms(cons(head(e), cons(tail(e), tail(stk))), m);
+    } else if (vecp(e)) {
+      return xaoMgAddAtoms(xaoPushVecElems(e, al_wrap((al_len(e) - 1n)), tail(stk)), m);
+    } else if ((symbolp(e) && (!(e === null)))) {
+      return xaoMgAddAtoms(tail(stk), mapPut(m, e, true));
+    } else {
+      return xaoMgAddAtoms(tail(stk), m);
+    }
+  }
+}
+
+/**
+ * Returns (cons strict-p macro-map). A form headed by a known macro is a macro call even when its name is a declaration
+ * keyword the compiler does not reserve for macros (`type`), so it makes the file strict.
+ */
+export function xaoMgScanToplevel(forms: readonly unknown[], strict: boolean, m: XaoSymSet): [boolean, XaoSymSet] {
+  if ((forms === null)) {
+    return cons(strict, m);
+  } else {
+    const f = head(forms);
+    if ((!pairp(f))) {
+      return xaoMgScanToplevel(tail(forms), strict, m);
+    } else if ((symbolp(head(f)) && al_eq(head(f), sym("module")) && al_truthy(xaoProperListP(f)))) {
+      const r = xaoMgScanToplevel(tail(tail(f)), strict, m);
+      return xaoMgScanToplevel(tail(forms), r[0], r[1]);
+    } else if ((symbolp(head(f)) &&
+      al_eq(head(f), sym("impl")) &&
+      (!m.has(head(f))) &&
+      al_truthy(xaoProperListP(f)))) {
+      const r = xaoMgScanToplevel(xaoT15DropAssocBindings(xaoImplMemberForms(f)), strict, m);
+      return xaoMgScanToplevel(tail(forms), r[0], r[1]);
+    } else if ((symbolp(head(f)) && al_truthy(xaoMgDeclHeadP(head(f))) && (!m.has(head(f))))) {
+      return xaoMgScanToplevel(tail(forms), (
+        al_truthy(strict)
+          ? strict
+          : (al_eq(head(f), sym("defmacro")) ? xaoMgMentionsP([tail(f)], sym("defmacro")) : null)
+      ), m);
+    } else {
+      return xaoMgScanToplevel(tail(forms), true, xaoMgAddAtoms([f], m));
+    }
+  }
+}
+
+/**
+ * Count valid defun forms at top level and inside modules and impls, parameterized impls included (for fail-closed
+ * stats when imports are unresolved).
+ */
+export function xaoCountDefuns(forms: readonly unknown[], acc: bigint): bigint {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      al_eq(head(f), sym("module")) &&
+      (xaoProperListLen(f) >= 2n) &&
+      symbolp(head(tail(f))))) {
+      return xaoCountDefuns(tail(forms), xaoCountDefuns(tail(tail(f)), acc));
+    } else if (al_truthy(xaoOptImplFormP(f))) {
+      return xaoCountDefuns(tail(forms), xaoCountDefuns(tail(tail(f)), acc));
+    } else if (al_truthy(xaoOptParamImplFormP(f))) {
+      return xaoCountDefuns(tail(forms), xaoCountDefuns(tail(tail(tail(f))), acc));
+    } else if (al_truthy(xaoOptDefunFormP(f))) {
+      return xaoCountDefuns(tail(forms), al_wrap((acc + 1n)));
+    } else {
+      return xaoCountDefuns(tail(forms), acc);
+    }
+  }
+}
+
+/**
+ * Resolve imports across dir and repeatable lib-dirs once for the guard and the ->> check:
+ * #(macros unresolved-p mod-exports ext-top-shadow ext-strict-p mod-tdecls).
+ */
+/** @caps (!fs-ro !try) */
+export function xaoMgResolve(forms: readonly unknown[], dir: string, libDirs: XaoStrList): readonly unknown[] {
+  const m0 = xaoMgCollect(forms, null, null, new Map());
+  const me0 = xaoCollectModExportsWithImps(forms, xaoCollectModExports(forms, new Map()));
+  const [m1, unres, modExps, extTop, extStrict, _vis, modTdecls, _pc] = xaoMgImportLoopT(xaoMgImports(forms, null), forms, cons(dir, libDirs), m0, null, me0, new Map(), null, new Map(), new Map(), new Map());
+  return [m1, unres, modExps, extTop, extStrict, modTdecls];
+}
+

@@ -1,0 +1,12 @@
+;;; tests/acr/t08_reject_hook_f64.aln -- Negative fixture: an unboxed $f64 hook stub must be rejected
+;;; rt_acr_trap_exit takes and returns tagged vals; an f64 stub used to read its argument from the wrong register
+;;; class and return a garbage f64 (3.14 on x86-64, 0.0 on AArch64, instead of 4.14).
+
+;; Forged unboxed f64 trap-exit hook stub.
+(def- __acr_rt_trap_exit ((x f64)) -> f64 (!actors)
+  (let ((s (self))) (+ x 1.0)))
+
+;; Entry point calling the forged stub so alien-acr fails closed at compile time.
+(def xa-cli-main () (!io !actors)
+  (print (format-sexp (list "got" (__acr_rt_trap_exit 3.14) (self))))
+  0)

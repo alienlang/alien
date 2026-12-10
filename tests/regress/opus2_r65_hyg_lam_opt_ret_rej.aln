@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R65 (R64 HIGH-3) guard: a lambda's `-> (? spec)` return is read through the `(? ...)` like a parameter. It
+;; used to be walked as a `(T pred)` return, its spec as code without its binder, which still found this capture.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((even-p (fn (i64) bool)) (x i64)) -> (? i64)
+  (funcall (lambda ((a i64)) -> (? (i64 q (= ((lambda ((w Even)) -> i64 w) q) q))) a) x))
+(def main () -> (? i64) (f (lambda ((z i64)) -> bool t) 3))

@@ -1,0 +1,677 @@
+;;; lib/ml/triton_autotune.aln -- Real ptxas -v / nvdisasm Occupancy & Spill Auto-Tuner.
+;;;
+;;; Compiles candidate TileOptConfigs to PTX 7.0/7.8 (sm_80 / sm_90), invokes real NVIDIA
+;;; ptxas --verbose and nvdisasm to extract exact register counts, smem bytes, spill counts,
+;;; and SASS instruction profiles (HMMA, LDGSTS, FFMA, LDS, STS, SHFL), computes exact
+;;; analytical sm_80 (A100) / sm_90 (H100) active warp occupancy, filters spills & bank
+;;; conflicts, ranks candidates, and provides a clean hook for live GPU cuEventElapsedTime.
+;;; ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override tool discovery (with the same ownership and permission
+;;; checks as PATH and CUDA_HOME); a failed live timing rejects the candidate instead of scoring it.
+
+(module ml.triton_autotune
+  (import str :as strx)
+  (import sh :as sh)
+  (import ml.gpu_ir :as ir)
+  (import ml.ptx_emit :as pe)
+  (import ml.triton :as tr)
+  (export PtxasStats make-ptxasstats ptxasstats-p
+          ptxasstats-regs ptxasstats-smem-bytes ptxasstats-stack-bytes
+          ptxasstats-spill-stores ptxasstats-spill-loads
+          ptxasstats-barriers ptxasstats-cmem-bytes ptxasstats-raw-log
+          SassStats make-sassstats sassstats-p
+          sassstats-hmma sassstats-ldgsts sassstats-ffma
+          sassstats-lds sassstats-sts sassstats-shfl
+          sassstats-bar sassstats-total-insts
+          OccupancyInfo make-occupancyinfo occupancyinfo-p
+          occupancyinfo-active-blocks occupancyinfo-active-warps
+          occupancyinfo-max-warps occupancyinfo-occupancy
+          AutotuneCandidate make-autotunecandidate autotunecandidate-p
+          autotunecandidate-label autotunecandidate-config autotunecandidate-arch
+          autotunecandidate-opt-report autotunecandidate-ptxas autotunecandidate-sass
+          autotunecandidate-occ autotunecandidate-arith-intensity
+          autotunecandidate-score autotunecandidate-valid-p
+          autotunecandidate-reject-reason autotunecandidate-live-ms
+          AutotuneResult make-autotuneresult autotuneresult-p
+          autotuneresult-kernel-name autotuneresult-arch
+          autotuneresult-winner autotuneresult-candidates autotuneresult-ranked
+          autotuneresult-ptxas-bin autotuneresult-nvdisasm-bin
+          resolve-cuda-tool resolve-cuda-tool-in-root
+          parse-ptxas-verbose parse-sass-counts
+          compute-sm-occupancy compute-arith-intensity
+          compile-and-measure-ptxas
+          default-matmul-autotune-grid
+          autotune-tile-kernel autotune-tile-kernel-live
+          format-autotune-leaderboard)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Auto-tuner telemetry, occupancy, candidate, and result structs
+  ;; ---------------------------------------------------------------------------
+
+  (struct PtxasStats
+    (regs i64)
+    (smem-bytes i64)
+    (stack-bytes i64)
+    (spill-stores i64)
+    (spill-loads i64)
+    (barriers i64)
+    (cmem-bytes i64)
+    (raw-log str))
+
+  (struct SassStats
+    (hmma i64)
+    (ldgsts i64)
+    (ffma i64)
+    (lds i64)
+    (sts i64)
+    (shfl i64)
+    (bar i64)
+    (total-insts i64))
+
+  (struct OccupancyInfo
+    (active-blocks i64)
+    (active-warps i64)
+    (max-warps i64)
+    (occupancy f64))
+
+  (struct AutotuneCandidate
+    (label str)
+    (config tr/TileOptConfig)
+    (arch sym)
+    (opt-report any)
+    (ptxas any)
+    (sass any)
+    (occ OccupancyInfo)
+    (arith-intensity f64)
+    (score f64)
+    (valid-p bool)
+    (reject-reason str)
+    (live-ms f64))
+
+  (struct AutotuneResult
+    (kernel-name str)
+    (arch sym)
+    (winner any)
+    (candidates (list AutotuneCandidate))
+    (ranked (list AutotuneCandidate))
+    (ptxas-bin str)
+    (nvdisasm-bin str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure numeric and parsing helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wraps value v in an ok result pair.
+  (def- ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Wraps error message msg in an err result pair.
+  (def- err ((msg str)) -> (pair sym any)
+    (cons 'err msg))
+
+  ;; Returns t iff r is an ok result pair.
+  (def- ok-p ((r any)) -> bool
+    (and (pairp r) (eq (car r) 'ok)))
+
+  ;; Computes ceiling division ceil(a / b) for positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0)
+      0
+      (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Rounds n upward to the nearest multiple of gran (positive).
+  (def- align-up ((n i64) (gran i64)) -> i64
+    (if (fx<= n 0)
+      0
+      (fx* (ceil-div n gran) gran)))
+
+  ;; Returns the minimum of two integers.
+  (def- min-i64 ((a i64) (b i64)) -> i64
+    (if (fx<= a b) a b))
+
+  ;; Returns the maximum of two integers.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx>= a b) a b))
+
+  ;; Parses the full decimal field, bounding it before fixed-width arithmetic.
+  (def- counter-field ((field str) (prefix str) (suffix str)) -> (? i64)
+    (let* ((start (len prefix))
+           (end (fx- (len field) (len suffix))))
+      (if (and (fx> end start) (fx<= (fx- end start) 18)
+               (strx/starts-with field prefix) (strx/ends-with field suffix))
+        (strx/parse-uint (sub field start end))
+        nil)))
+
+  ;; Extracts a recognized optional usage field without scanning unrelated diagnostic text.
+  (def- usage-counter ((fields (list str)) (prefix str) (suffix str)) -> (? i64)
+    (if (null fields)
+      0
+      (let ((field (strx/trim (car fields))))
+        (if (and (strx/starts-with field prefix) (strx/ends-with field suffix))
+          (counter-field field prefix suffix)
+          (usage-counter (cdr fields) prefix suffix)))))
+
+  ;; Recognizes only ptxas info records; warnings and unrelated output are not telemetry.
+  (def- info-payload ((line str)) -> str
+    (if (strx/starts-with line "ptxas info")
+      (let ((rest (strx/trim-left (sub line 10 (len line)))))
+        (if (strx/starts-with rest ":") (strx/trim-left (sub rest 1 (len rest))) ""))
+      ""))
+
+  ;; Sums resource totals without allowing out-of-range counters to wrap.
+  (def- add-counter ((a i64) (b i64)) -> (? i64)
+    (if (fx> b (fx- 1152921504606846975 a)) nil (fx+ a b)))
+
+  ;; Reads the indented continuation immediately following a Function properties record.
+  (def- add-function-counters ((line str) (stats PtxasStats)) -> (? PtxasStats)
+    (if (not (or (strx/starts-with line " ") (strx/starts-with line "\t")))
+      nil
+      (let ((fields (strx/split-str line ",")))
+        (if (not (fx= (length fields) 3))
+          nil
+          (let* ((stack (counter-field (strx/trim (car fields)) "" " bytes stack frame"))
+                 (stores (counter-field (strx/trim (cadr fields)) "" " bytes spill stores"))
+                 (loads (counter-field (strx/trim (nth 2 fields)) "" " bytes spill loads"))
+                 (ts (if (null stack) nil (add-counter (ptxasstats-stack-bytes stats) stack)))
+                 (tw (if (null stores) nil (add-counter (ptxasstats-spill-stores stats) stores)))
+                 (tr (if (null loads) nil (add-counter (ptxasstats-spill-loads stats) loads))))
+            (if (or (null ts) (null tw) (null tr))
+              nil
+              (make-ptxasstats (ptxasstats-regs stats) (ptxasstats-smem-bytes stats) ts tw tr
+                (ptxasstats-barriers stats) (ptxasstats-cmem-bytes stats) (ptxasstats-raw-log stats))))))))
+
+  ;; Keeps the worst per-function resources for occupancy while preserving spill totals.
+  (def- add-usage-counters ((payload str) (stats PtxasStats)) -> (? PtxasStats)
+    (let* ((fields (strx/split-str payload ","))
+           (regs (counter-field (strx/trim (car fields)) "Used " " registers"))
+           (smem (usage-counter (cdr fields) "" " bytes smem"))
+           (bars (usage-counter (cdr fields) "used " " barriers"))
+           (cmem (usage-counter (cdr fields) "" " bytes cmem[0]")))
+      (if (or (null regs) (null smem) (null bars) (null cmem))
+        nil
+        (make-ptxasstats (max-i64 (ptxasstats-regs stats) regs) (max-i64 (ptxasstats-smem-bytes stats) smem)
+          (ptxasstats-stack-bytes stats) (ptxasstats-spill-stores stats) (ptxasstats-spill-loads stats)
+          (max-i64 (ptxasstats-barriers stats) bars) (max-i64 (ptxasstats-cmem-bytes stats) cmem)
+          (ptxasstats-raw-log stats)))))
+
+  ;; Fails closed on incomplete properties records, missing usage, or oversized totals.
+  (def- read-ptxas-lines ((lines (list str)) (saw-frame bool) (stats PtxasStats)) -> (? PtxasStats)
+    (if (null lines)
+      (if (and saw-frame (fx> (ptxasstats-regs stats) 0)) stats nil)
+      (let ((payload (info-payload (car lines))))
+        (cond
+          ((strx/starts-with payload "Function properties for ")
+           (if (null (cdr lines))
+             nil
+             (let ((next (add-function-counters (cadr lines) stats)))
+               (if (null next) nil (read-ptxas-lines (cddr lines) t next)))))
+          ((strx/starts-with payload "Used ")
+           (let ((next (add-usage-counters payload stats)))
+             (if (null next) nil (read-ptxas-lines (cdr lines) saw-frame next))))
+          (t (read-ptxas-lines (cdr lines) saw-frame stats))))))
+
+  ;; Returns complete real telemetry or nil; a successful exit code alone is not a measurement.
+  (def- read-ptxas-stats ((raw-log str)) -> (? PtxasStats)
+    (read-ptxas-lines (strx/split-lines raw-log) nil (make-ptxasstats 0 0 0 0 0 0 0 raw-log)))
+
+  ;; Parses a ptxas log for display, returning zero counters if telemetry is incomplete.
+  (def parse-ptxas-verbose ((raw-log str)) -> PtxasStats
+    (let ((stats (read-ptxas-stats raw-log)))
+      (if (null stats) (make-ptxasstats 0 0 0 0 0 0 0 raw-log) stats)))
+
+  ;; Returns t iff a disassembled SASS line is an actual executable instruction inside .text.
+  (def- sass-inst-line-p ((line str)) -> bool
+    (and (strx/contains line "/*")
+         (strx/contains line "*/")
+         (not (strx/contains line ".byte"))
+         (not (strx/contains line ".word"))
+         (not (strx/contains line ".dword"))
+         (not (strx/contains line ".string"))
+         (not (strx/contains line ".short"))))
+
+  ;; Returns t iff SASS line uses an LDS shared-memory load opcode (excluding LDGSTS).
+  (def- sass-lds-p ((line str)) -> bool
+    (and (not (strx/contains line "LDGSTS"))
+         (or (strx/contains line "LDS.")
+             (strx/contains line "LDS ")
+             (strx/contains line "\tLDS"))))
+
+  ;; Returns t iff SASS line uses an STS shared-memory store opcode (excluding LDGSTS).
+  (def- sass-sts-p ((line str)) -> bool
+    (and (not (strx/contains line "LDGSTS"))
+         (or (strx/contains line "STS.")
+             (strx/contains line "STS ")
+             (strx/contains line "\tSTS"))))
+
+  ;; Walks lines of nvdisasm output accumulating hardware SASS instruction counts.
+  (def- parse-sass-lines ((lines (list str)) (in-text bool)
+                          (hmma i64) (ldgsts i64) (ffma i64)
+                          (lds i64) (sts i64) (shfl i64)
+                          (bar i64) (tot i64)) -> SassStats
+    (if (null lines)
+      (make-sassstats hmma ldgsts ffma lds sts shfl bar tot)
+      (let* ((ln (car lines))
+             (is-sec (or (strx/contains ln ".section\t")
+                         (strx/contains ln ".section ")))
+             (next-text (cond
+                          ((and is-sec (strx/contains ln ".text.")) t)
+                          (is-sec nil)
+                          (t in-text))))
+        (if (and next-text (sass-inst-line-p ln))
+          (parse-sass-lines
+            (cdr lines)
+            next-text
+            (if (strx/contains ln "HMMA") (fx+ hmma 1) hmma)
+            (if (strx/contains ln "LDGSTS") (fx+ ldgsts 1) ldgsts)
+            (if (strx/contains ln "FFMA") (fx+ ffma 1) ffma)
+            (if (sass-lds-p ln) (fx+ lds 1) lds)
+            (if (sass-sts-p ln) (fx+ sts 1) sts)
+            (if (strx/contains ln "SHFL") (fx+ shfl 1) shfl)
+            (if (strx/contains ln "BAR.SYNC") (fx+ bar 1) bar)
+            (fx+ tot 1))
+          (parse-sass-lines (cdr lines) next-text hmma ldgsts ffma lds sts shfl bar tot)))))
+
+  ;; Parses real nvdisasm SASS output into a SassStats instruction histogram.
+  (def parse-sass-counts ((sass-text str)) -> SassStats
+    (parse-sass-lines (strx/split-lines sass-text) nil 0 0 0 0 0 0 0 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact Analytical SM Occupancy Model (sm_80 A100 & sm_90 H100)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes exact active blocks/SM, active warps/SM, and warp occupancy for sm_80 or sm_90 using
+  ;; 4-subpartition register granularity (16384 regs per subpartition), the 1 KB per-block shared memory
+  ;; the driver reserves on sm_80+, and the per-block shared memory limit (163 KB / 227 KB).
+  (def compute-sm-occupancy ((arch sym) (threads-per-block i64) (regs-per-thread i64) (smem-bytes i64)) -> OccupancyInfo
+    (let* ((max-warps-sm 64)
+           (max-smem-sm (if (eq arch 'sm_90) 233472 167936))
+           (max-smem-blk (if (eq arch 'sm_90) 232448 166912)))
+      (if (or (not (or (eq arch 'sm_80) (eq arch 'sm_90)))
+              (fx> threads-per-block 1024) (fx<= threads-per-block 0)
+              (fx< regs-per-thread 0) (fx> regs-per-thread 255)
+              (fx< smem-bytes 0) (fx> smem-bytes max-smem-blk))
+        (make-occupancyinfo 0 0 max-warps-sm 0.0)
+        (let* ((regs-per-subp 16384)
+               (num-subp 4)
+               (reg-gran 256)
+               (smem-gran 128)
+               (max-blocks-sm 32)
+               (warps-per-blk (max-i64 1 (ceil-div threads-per-block 32)))
+               (blk-by-warps (fx/ max-warps-sm warps-per-blk))
+               (regs-per-warp (if (fx<= regs-per-thread 0)
+                                reg-gran
+                                (align-up (fx* regs-per-thread 32) reg-gran)))
+               (warps-per-subp (if (fx> regs-per-warp 0)
+                                 (fx/ regs-per-subp regs-per-warp)
+                                 0))
+               (blk-by-regs (fx/ (fx* warps-per-subp num-subp) warps-per-blk))
+               (smem-aligned (align-up (fx+ smem-bytes 1024) smem-gran))
+               (blk-by-smem (fx/ max-smem-sm smem-aligned))
+               (active-blks (min-i64 max-blocks-sm
+                                     (min-i64 blk-by-warps (min-i64 blk-by-regs blk-by-smem))))
+               (active-warps (fx* active-blks warps-per-blk))
+               (occ (f64/ (f64 active-warps) (f64 max-warps-sm))))
+          (make-occupancyinfo active-blks active-warps max-warps-sm occ)))))
+
+  ;; Computes arithmetic intensity (FLOPs/byte) for a TileSpec and TileOptConfig.
+  (def compute-arith-intensity ((spec tr/TileSpec) (cfg tr/TileOptConfig)) -> f64
+    (let ((bm (f64 (max-i64 1 (tr/tileoptconfig-block-m cfg))))
+          (bn (f64 (max-i64 1 (tr/tileoptconfig-block-n cfg)))))
+      (if (or (eq (tr/tilespec-kind spec) 'matmul-epilogue)
+              (eq (tr/tilespec-kind spec) 'flash-attn-fwd))
+        (f64/ (f64* bm bn) (f64* 2.0 (f64+ bm bn)))
+        1.5)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Real CUDA 13.3 ptxas & nvdisasm Tool Resolution and Execution
+  ;; ---------------------------------------------------------------------------
+
+  ;; Matches only the CUDA tools this module knows how to invoke.
+  (def- cuda-tool-name-p ((name str)) -> bool
+    (or (equal name "ptxas") (equal name "nvdisasm")))
+
+  ;; Rejects ambiguous user paths before canonical resolution.
+  (def- clean-cuda-path-p ((path str)) -> bool
+    (and (strx/starts-with path "/")
+         (fx< (bytes-find-byte path 0 0) 0)
+         (not (strx/contains path "\n"))
+         (not (strx/contains path "\r"))
+         (not (member ".." (strx/split-str path "/")))))
+
+  ;; Checks every original and symlink-target component, permitting only root/current-user
+  ;; ownership and no group/other writes (except root-owned sticky ancestor directories).
+  (def- cuda-tool-path-check () -> str
+    (cat "IFS=' \t\n'; set -f; unset -f '[' test printf 2>/dev/null; uid=$(/usr/bin/id -u) || exit 1; "
+         "trusted() { data=$(/usr/bin/stat -c '%u %a' -- \"$1\" 2>/dev/null) || return 1; "
+         "owner=${data% *}; mode=${data#* }; [ \"$owner\" = 0 ] || [ \"$owner\" = \"$uid\" ] || return 1; "
+         "[ \"$2\" = link ] && return 0; case \"$mode\" in ''|*[!0-7]*) return 1;; esac; "
+         "[ \"$((0$mode & 022))\" -eq 0 ] || { [ \"$2\" = dir ] && [ \"$owner\" = 0 ] && [ \"$((0$mode & 01000))\" -ne 0 ]; }; }; "
+         "nl='\n'; cr=$(printf '\\r'); rest=${1#/}; here=/; hops=0; trusted / dir || exit 1; "
+         "while [ -n \"$rest\" ]; do seg=${rest%%/*}; case \"$rest\" in */*) rest=${rest#*/};; *) rest=;; esac; "
+         "case \"$seg\" in ''|.) continue;; ..) here=${here%/*}; here=${here:-/}; continue;; esac; "
+         "next=${here%/}/$seg; if [ -L \"$next\" ]; then trusted \"$next\" link || exit 1; "
+         "hops=$((hops + 1)); [ \"$hops\" -le 40 ] || exit 1; "
+         "dst=$(/usr/bin/readlink -n -- \"$next\" 2>/dev/null && printf '.') || exit 1; dst=${dst%.}; "
+         "case \"$dst\" in ''|*\"$nl\"*|*\"$cr\"*) exit 1;; esac; "
+         "case \"$dst\" in /*) here=/; dst=${dst#/};; esac; rest=$dst${rest:+/$rest}; "
+         "elif [ -n \"$rest\" ]; then [ -d \"$next\" ] && trusted \"$next\" dir || exit 1; here=$next; "
+         "else [ -f \"$next\" ] && [ -x \"$next\" ] && trusted \"$next\" file || exit 1; "
+         "printf '%s' \"$next\"; exit 0; fi; done; exit 1"))
+
+  ;; Returns a canonical executable only when the trusted walk and realpath agree.
+  (def- trusted-cuda-tool-path ((path str)) -> (? str) !exec
+    (if (not (clean-cuda-path-p path))
+      nil
+      (let ((r (sh/exec-cmd (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "ENV" "-u" "BASH_ENV"
+                                "/bin/sh" "-c" (cuda-tool-path-check) "_" path) "")))
+        (if (not (fx= (at r 0) 0))
+          nil
+          (let ((rp (sh/realpath-existing path)))
+            (if (equal rp (at r 1)) rp nil))))))
+
+  ;; Resolves a named CUDA tool beneath a caller-selected installation root without running it.
+  (def resolve-cuda-tool-in-root ((tool-name str) (root str)) -> (? str) !exec
+    (if (and (cuda-tool-name-p tool-name) (clean-cuda-path-p root))
+      (trusted-cuda-tool-path (sh/path-join (sh/path-join root "bin") tool-name))
+      nil))
+
+  ;; Returns the non-empty ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override for tool-name, or nil.
+  (def- cuda-tool-override ((tool-name str)) -> any !exec
+    (let* ((var (cond
+                  ((equal tool-name "ptxas") "ALIEN_ML_PTXAS")
+                  ((equal tool-name "nvdisasm") "ALIEN_ML_NVDISASM")
+                  (t nil)))
+           (v (if (null var) nil (sh/getenv var))))
+      (if (and (stringp v) (fx> (len v) 0)) v nil)))
+
+  ;; Applies the same trust checks to an ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override, PATH hits, CUDA_HOME,
+  ;; and the system installation. A set override wins and yields nil unless it names a trusted absolute
+  ;; executable (never a silent fallback); nvdisasm then prefers the trusted sibling of an overriding ptxas.
+  (def resolve-cuda-tool ((tool-name str)) -> any (!fs-ro !exec)
+    (let ((override (if (cuda-tool-name-p tool-name) (cuda-tool-override tool-name) nil))
+          (ptxas-ovr (cuda-tool-override "ptxas")))
+      (cond
+        ((not (cuda-tool-name-p tool-name)) nil)
+        ((not (null override)) (trusted-cuda-tool-path override))
+        (t
+         (let* ((ptxas-dir (if (and (equal tool-name "nvdisasm") (not (null ptxas-ovr)))
+                             (let ((tp (trusted-cuda-tool-path ptxas-ovr)))
+                               (if (null tp) nil (sh/dirname tp)))
+                             nil))
+                (sib (if (null ptxas-dir) nil (trusted-cuda-tool-path (sh/path-join ptxas-dir tool-name))))
+                (hit (if (null sib) (sh/which tool-name) nil))
+                (trusted (cond
+                           ((not (null sib)) sib)
+                           ((stringp hit) (trusted-cuda-tool-path hit))
+                           (t nil))))
+           (if (not (null trusted))
+             trusted
+             (let* ((home (sh/getenv "CUDA_HOME"))
+                    (env-hit (if (stringp home) (resolve-cuda-tool-in-root tool-name home) nil)))
+               (if (null env-hit) (resolve-cuda-tool-in-root tool-name "/usr/local/cuda") env-hit))))))))
+
+  ;; Compiles and probes one kernel in an already-private directory, passing paths as argv.
+  (def- measure-ptxas-in-dir ((ptxas-bin str) (nvdisasm-bin any) (dir str)
+                              (arch sym) (tag str) (ptx-str str)) -> (pair sym any) (!fs !exec)
+    (let* ((ptx-path (sh/path-join dir "kernel.ptx"))
+           (cubin-path (sh/path-join dir "kernel.cubin"))
+           ;; Capture I/O failure without requiring existing M9 callers to grant !try.
+           (wr (sh/exec-cmd
+                 (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "ENV" "-u" "BASH_ENV"
+                       "/bin/sh" "-c" "umask 077; set -C; exec /usr/bin/cat > \"$1\"" "_" ptx-path)
+                 ptx-str)))
+      (if (not (fx= (at wr 0) 0))
+        (err (cat "could not write PTX for " tag ": " (at wr 2)))
+        (let* ((res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" (str arch)) "--verbose" ptx-path "-o" cubin-path) ""))
+               (rc (at res 0))
+               (combined (cat (at res 1) "\n" (at res 2)))
+               (pstats (read-ptxas-stats combined)))
+          (cond
+            ((not (fx= rc 0)) (err (cat "ptxas failed for " tag " (rc=" (str rc) "): " combined)))
+            ((null pstats) (err (cat "ptxas did not report complete register and spill counts for " tag)))
+            ((or (not (stringp nvdisasm-bin)) (equal nvdisasm-bin ""))
+             (ok (list pstats (make-sassstats 0 0 0 0 0 0 0 0) cubin-path)))
+            (t
+             (let* ((dres (sh/exec-cmd (list nvdisasm-bin cubin-path) ""))
+                    (drc (at dres 0)))
+               (if (not (fx= drc 0))
+                 (err (cat "nvdisasm failed for " tag " (rc=" (str drc) "): " (at dres 2)))
+                 (ok (list pstats (parse-sass-counts (at dres 1)) cubin-path))))))))))
+
+  ;; Measures a kernel in a unique private child of tmpdir. The caller owns successful artifacts.
+  (def compile-and-measure-ptxas ((ptxas-bin str) (nvdisasm-bin any) (tmpdir str)
+                                  (arch sym) (tag str) (ptx-str str)) -> (pair sym any) (!fs !exec)
+    (let* ((parent (sh/realpath-existing tmpdir))
+           (base (if (null parent) nil (sh/path-join parent "triton.XXXXXX"))))
+      (cond
+        ((not (or (eq arch 'sm_80) (eq arch 'sm_90))) (err "unsupported ptxas target"))
+        ((null base) (err "ptxas scratch directory does not exist"))
+        (t
+         (let* ((mk (sh/exec-cmd (list "mktemp" "-d" "--" base) ""))
+                (dir (strx/rstrip-nl (at mk 1))))
+           (if (or (not (fx= (at mk 0) 0)) (not (strx/starts-with dir "/")))
+             (err (cat "could not create ptxas scratch directory: " (at mk 2)))
+             (let ((res (measure-ptxas-in-dir ptxas-bin nvdisasm-bin dir arch tag ptx-str)))
+               (cond
+                 ((ok-p res) res)
+                 ((sh/rm-rf dir) res)
+                 (t (err (cat (cdr res) "; could not remove " dir)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Composite Scoring, Candidate Evaluation, and Ranking
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes the composite auto-tuner score for a valid candidate.
+  (def- score-candidate ((occ OccupancyInfo) (ai f64) (rep tr/TileOptReport)
+                         (sass SassStats) (live-ms f64)) -> f64
+    (if (f64> live-ms 0.0)
+      (f64/ 1000.0 live-ms)
+      (let* ((occ-pts (f64* (occupancyinfo-occupancy occ) 40.0))
+             (ai-cap (if (f64> ai 16.0) 16.0 ai))
+             (ai-pts (f64* ai-cap 2.5))
+             (hmma-pts (if (fx> (sassstats-hmma sass) 0) 25.0 0.0))
+             (ldgsts-pts (if (fx> (sassstats-ldgsts sass) 0) 12.0 0.0))
+             (bc-pts (if (fx<= (tr/tileoptreport-pass2-bank-conflicts-after rep) 1) 10.0 0.0))
+             (epi-pts (if (tr/tileoptreport-pass5-epilogue-fused rep) 5.0 0.0)))
+        (f64+ occ-pts (f64+ ai-pts (f64+ hmma-pts (f64+ ldgsts-pts (f64+ bc-pts epi-pts))))))))
+
+  ;; Inserts candidate c into sorted list xs in descending order of (valid-p, score).
+  (def- insert-ranked ((c AutotuneCandidate) (xs (list AutotuneCandidate))) -> (list AutotuneCandidate)
+    (if (null xs)
+      (list c)
+      (let* ((h (car xs))
+             (cv (autotunecandidate-valid-p c))
+             (hv (autotunecandidate-valid-p h))
+             (better (cond
+                       ((and cv (not hv)) t)
+                       ((and (not cv) hv) nil)
+                       (t (f64> (autotunecandidate-score c) (autotunecandidate-score h))))))
+        (if better
+          (cons c xs)
+          (cons h (insert-ranked c (cdr xs)))))))
+
+  ;; Sorts candidates in descending order of (valid-p, score).
+  (def- sort-candidates ((xs (list AutotuneCandidate)) (acc (list AutotuneCandidate))) -> (list AutotuneCandidate)
+    (if (null xs)
+      acc
+      (sort-candidates (cdr xs) (insert-ranked (car xs) acc))))
+
+  ;; Evaluates a single (label . TileOptConfig) candidate with real ptxas -v, nvdisasm, and optional live bench.
+  (def- (eval-one-candidate !e) ((spec tr/TileSpec) (label str) (cfg tr/TileOptConfig) (arch sym)
+                                 (ptxas-bin str) (nvdisasm-bin any) (tmpdir str)
+                                 (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e))))
+    -> AutotuneCandidate (!fs !exec !e)
+    (let ((zero-occ (make-occupancyinfo 0 0 64 0.0))
+          (ai (compute-arith-intensity spec cfg))
+          (cr (tr/compile-tile-kernel spec cfg)))
+      (if (not (ok-p cr))
+        (make-autotunecandidate label cfg arch nil nil nil zero-occ ai 0.0 nil
+                                (cat "compile: " (str (cdr cr))) 0.0)
+        (let* ((k (nth 0 (cdr cr)))
+               (rep (nth 1 (cdr cr)))
+               (er (pe/emit-ptx k arch)))
+          (if (not (ok-p er))
+            (make-autotunecandidate label cfg arch rep nil nil zero-occ ai 0.0 nil
+                                    (cat "ptx_emit: " (str (cdr er))) 0.0)
+            (let* ((ptx-str (cdr er))
+                   (mr (compile-and-measure-ptxas ptxas-bin nvdisasm-bin tmpdir arch label ptx-str)))
+              (if (not (ok-p mr))
+                (make-autotunecandidate label cfg arch rep nil nil zero-occ ai 0.0 nil
+                                        (cat "ptxas: " (str (cdr mr))) 0.0)
+                (let* ((pstats (nth 0 (cdr mr)))
+                       (sstats (nth 1 (cdr mr)))
+                       ;; The telemetry is already parsed, so drop this candidate's private scratch dir.
+                       (_rm (sh/rm-rf (sh/dirname (nth 2 (cdr mr)))))
+                       (threads (ir/gir-block-size k))
+                       (occ (compute-sm-occupancy arch threads
+                                                  (ptxasstats-regs pstats)
+                                                  (ptxasstats-smem-bytes pstats)))
+                       (spills (+ (ptxasstats-spill-stores pstats)
+                                  (ptxasstats-spill-loads pstats)))
+                       (bc-after (tr/tileoptreport-pass2-bank-conflicts-after rep))
+                       (rej (cond
+                              ((> spills 0) (cat "spills=" (str spills)))
+                              ((fx> bc-after 1) (cat "bank_conflicts=" (str bc-after) "x"))
+                              ((fx<= (occupancyinfo-active-blocks occ) 0) "zero_occupancy")
+                              (t "")))
+                       (static-ok (equal rej ""))
+                       (live-ms (if (and static-ok (not (null bench-fn)))
+                                  (funcall bench-fn k cfg)
+                                  0.0))
+                       ;; With a live benchmark every valid candidate must be timed, so scores never mix
+                       ;; 1000/ms with the analytical heuristic (a failed timing would otherwise win).
+                       (live-bad (and static-ok (not (null bench-fn))
+                                      (not (and (f64> live-ms 0.0) (f64< live-ms 1.0e300)))))
+                       (valid-p (and static-ok (not live-bad)))
+                       (rej2 (if live-bad (cat "live_bench_failed(ms=" (str live-ms) ")") rej))
+                       (sc (if valid-p (score-candidate occ ai rep sstats live-ms) 0.0)))
+                  (make-autotunecandidate label cfg arch rep pstats sstats occ ai sc valid-p rej2 live-ms)))))))))
+
+  ;; Evaluates a list of (label . TileOptConfig) candidates in sequence.
+  (def- (eval-candidates-loop !e) ((spec tr/TileSpec) (cands (list any)) (arch sym)
+                                   (ptxas-bin str) (nvdisasm-bin any) (tmpdir str)
+                                   (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e)))
+                                   (acc (list AutotuneCandidate)))
+    -> (list AutotuneCandidate) (!fs !exec !e)
+    (if (null cands)
+      (reverse acc)
+      (let* ((item (car cands))
+             (lbl (car item))
+             (cfg (cdr item))
+             (c (eval-one-candidate spec lbl cfg arch ptxas-bin nvdisasm-bin tmpdir bench-fn)))
+        (eval-candidates-loop spec (cdr cands) arch ptxas-bin nvdisasm-bin tmpdir bench-fn (cons c acc)))))
+
+  ;; Returns the first valid candidate from ranked list xs, or nil if none passed filtering.
+  (def- first-valid-cand ((xs (list AutotuneCandidate))) -> any
+    (cond
+      ((null xs) nil)
+      ((autotunecandidate-valid-p (car xs)) (car xs))
+      (t (first-valid-cand (cdr xs)))))
+
+  ;; Returns a diverse 8-candidate (label . TileOptConfig) search grid for tiled matmul + epilogue.
+  (def default-matmul-autotune-grid () -> (list (pair str tr/TileOptConfig))
+    (list
+      (cons "16x16x16_1w_1s_nopad_fma" (tr/make-tileoptconfig 16 16 16 1 1 0 nil t 1))
+      (cons "16x16x16_2w_1s_pad1_fma"  (tr/make-tileoptconfig 16 16 16 2 1 1 nil t 1))
+      (cons "16x16x16_2w_2s_pad1_fma"  (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+      (cons "32x16x16_4w_2s_pad1_fma"  (tr/make-tileoptconfig 32 16 16 4 2 1 nil t 1))
+      (cons "16x8x16_1w_1s_pad1_mma"   (tr/make-tileoptconfig 16  8 16 1 1 1 t   t 1))
+      (cons "16x16x16_2w_2s_pad1_mma"  (tr/make-tileoptconfig 16 16 16 2 2 1 t   t 1))
+      (cons "32x16x16_4w_2s_pad1_mma"  (tr/make-tileoptconfig 32 16 16 4 2 1 t   t 1))
+      (cons "32x32x16_4w_2s_pad1_mma"  (tr/make-tileoptconfig 32 32 16 4 2 1 t   t 1))))
+
+  ;; Returns t iff every candidate-grid entry is a (label-string . TileOptConfig) pair.
+  (def- grid-entries-ok-p ((xs any)) -> bool
+    (cond
+      ((null xs) t)
+      ((not (pairp xs)) nil)
+      ((and (pairp (car xs)) (stringp (car (car xs))) (tr/tileoptconfig-p (cdr (car xs))))
+       (grid-entries-ok-p (cdr xs)))
+      (t nil)))
+
+  ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning with an optional live GPU benchmark hook.
+  ;; An unusable ALIEN_ML_PTXAS / ALIEN_ML_NVDISASM override, a missing tmpdir, or a malformed grid is an error.
+  (def (autotune-tile-kernel-live !e) ((spec tr/TileSpec) (candidate-grid (list any)) (arch sym)
+                                       (tmpdir str)
+                                       (bench-fn (? (fn (ir/GirKernel tr/TileOptConfig) f64 !e))))
+    -> (pair sym any) (!fs !fs-ro !exec !e)
+    (let ((ptxas-bin (resolve-cuda-tool "ptxas"))
+          (nvdisasm-bin (resolve-cuda-tool "nvdisasm"))
+          (ptxas-ovr (cuda-tool-override "ptxas"))
+          (nvd-ovr (cuda-tool-override "nvdisasm")))
+      (cond
+        ((and (not (null ptxas-ovr)) (null ptxas-bin))
+         (err (cat "autotune-tile-kernel: ALIEN_ML_PTXAS does not name a trusted absolute executable ptxas: " ptxas-ovr)))
+        ((and (not (null nvd-ovr)) (null nvdisasm-bin))
+         (err (cat "autotune-tile-kernel: ALIEN_ML_NVDISASM does not name a trusted absolute executable nvdisasm: " nvd-ovr)))
+        ((null ptxas-bin)
+         (err "autotune-tile-kernel: ptxas not found in ALIEN_ML_PTXAS, PATH, CUDA_HOME/bin, or /usr/local/cuda/bin"))
+        ((not (sh/dir-p tmpdir)) (err (cat "autotune-tile-kernel: tmpdir is not a directory: " tmpdir)))
+        ((not (grid-entries-ok-p candidate-grid))
+         (err "autotune-tile-kernel: candidate-grid entries must be (label-string . TileOptConfig)"))
+        (t
+         (let* ((evaled (eval-candidates-loop spec candidate-grid arch ptxas-bin nvdisasm-bin tmpdir bench-fn nil))
+                (ranked (sort-candidates evaled nil))
+                (winner (first-valid-cand ranked)))
+           (ok (make-autotuneresult
+                 (tr/tilespec-name spec)
+                 arch
+                 winner
+                 evaled
+                 ranked
+                 ptxas-bin
+                 (if (stringp nvdisasm-bin) nvdisasm-bin ""))))))))
+
+  ;; Runs real ptxas -v + nvdisasm occupancy & spill auto-tuning (analytical SM occupancy scoring).
+  (def autotune-tile-kernel ((spec tr/TileSpec) (candidate-grid (list any)) (arch sym) (tmpdir str))
+    -> (pair sym any) (!fs !fs-ro !exec)
+    (autotune-tile-kernel-live spec candidate-grid arch tmpdir nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Leaderboard Table Formatter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats one AutotuneCandidate as a single aligned leaderboard row.
+  (def- format-cand-row ((rank i64) (c AutotuneCandidate)) -> str
+    (let* ((ps (autotunecandidate-ptxas c))
+           (ss (autotunecandidate-sass c))
+           (rep (autotunecandidate-opt-report c))
+           (occ (autotunecandidate-occ c))
+           (regs-s (if (null ps) "-" (str (ptxasstats-regs ps))))
+           (smem-s (if (null ps) "-" (str (ptxasstats-smem-bytes ps))))
+           (sp-s (if (null ps) "-" (str (+ (ptxasstats-spill-stores ps) (ptxasstats-spill-loads ps)))))
+           (bc-s (if (null rep) "-" (cat (str (tr/tileoptreport-pass2-bank-conflicts-after rep)) "x")))
+           (occ-pct (strx/fmt-f64-1 (f64* (occupancyinfo-occupancy occ) 100.0)))
+           (ai-s (strx/fmt-f64-2 (autotunecandidate-arith-intensity c)))
+           (hmma-s (if (null ss) "-" (str (sassstats-hmma ss))))
+           (ldg-s (if (null ss) "-" (str (sassstats-ldgsts ss))))
+           (sc-s (strx/fmt-f64-1 (autotunecandidate-score c)))
+           (st-s (if (autotunecandidate-valid-p c)
+                   (if (fx= rank 1) "WINNER" "OK")
+                   (cat "FILTER(" (autotunecandidate-reject-reason c) ")"))))
+      (cat (strx/pad-left (str rank) 4 " ") " | "
+           (strx/pad-right (autotunecandidate-label c) 26 " ") " | "
+           (strx/pad-left regs-s 4 " ") " | "
+           (strx/pad-left smem-s 5 " ") " | "
+           (strx/pad-left sp-s 6 " ") " | "
+           (strx/pad-left bc-s 4 " ") " | "
+           (strx/pad-left (cat occ-pct "%") 6 " ") " | "
+           (strx/pad-left ai-s 5 " ") " | "
+           (strx/pad-left hmma-s 4 " ") " | "
+           (strx/pad-left ldg-s 6 " ") " | "
+           (strx/pad-left sc-s 5 " ") " | "
+           st-s)))
+
+  ;; Builds all formatted leaderboard rows recursively.
+  (def- format-rows-loop ((xs (list AutotuneCandidate)) (rank i64) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (format-rows-loop (cdr xs) (fx+ rank 1) (cons (format-cand-row rank (car xs)) acc))))
+
+  ;; Formats an AutotuneResult as a clean aligned ASCII leaderboard table.
+  (def format-autotune-leaderboard ((res AutotuneResult)) -> str
+    (let* ((hdr (cat "=== Triton Auto-Tuner Leaderboard: " (autotuneresult-kernel-name res)
+                     " (" (str (autotuneresult-arch res)) ") ==="))
+           (cols "Rank | Config                     | Regs |  SMEM | Spills | Bank |   Occ% |    AI | HMMA | LDGSTS | Score | Status")
+           (sep  "-----+----------------------------+------+-------+--------+------+--------+-------+------+--------+-------+--------------------")
+           (rows (format-rows-loop (autotuneresult-ranked res) 1 nil)))
+      (string-join (cons hdr (cons cols (cons sep rows))) "\n"))))

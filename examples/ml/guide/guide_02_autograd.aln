@@ -1,0 +1,70 @@
+;;; examples/ml/guide/guide_02_autograd.aln -- Pure functional reverse-mode AD & higher-order grad
+
+(import ml.philox :as philox)
+(import ml.tensor :as ten)
+(import ml.ops :as F)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
+
+;; Checks that two f64 numbers agree within tolerance tol.
+(def approx-eq (a b tol)
+  (let ((d (f64- a b)))
+    (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+
+;; Builds a nested PyTree for a custom RMSNorm + SwiGLU MLP block.
+(def init-block (d-model d-ff)
+  (put (put (make-map) "norm" (nn/init-rmsnorm d-model))
+       "mlp" (nn/init-swiglu (philox/rng-key 7 1) d-model d-ff)))
+
+;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss.
+(def block-loss (params x target)
+  (let* ((mlp (get params "mlp"))
+         (h (nn/rmsnorm-fwd (get params "norm") 1e-5 x))
+         (out (F/t-add x (nn/swiglu-fwd (get mlp "w_gate") (get mlp "w_up") (get mlp "w_down") h)))
+         (diff (F/t-sub out target)))
+    (F/t-mean (F/t-mul diff diff) nil nil)))
+
+;; Evaluates a scalar Tensor purely in-process with zero runtime side effects.
+(def eval-scalar (t)
+  (car (ten/tensor-to-list (ten/ml-eval-pure t))))
+
+;; Verifies 1st-order PyTree AD, 2nd-order grad(grad(f)), tied weights, and nested TagLeaf isolation.
+(def main () -> str
+  (let* ((params (init-block 4 8))
+         (x (ten/tensor-from-f32-list '(2 4) '(0.5 -0.2 0.3 0.8 -0.4 0.6 -0.1 0.2)))
+         (target (ten/tensor-from-f32-list '(2 4) '(0.2 0.1 -0.3 0.5 0.1 0.3 0.2 -0.2)))
+         ;; 1. Reverse-mode AD over a nested PyTree (map of maps of Tensors)
+         (vg (ag/value-and-grad (lambda (p) (block-loss p x target)) params))
+         (loss-val (eval-scalar (car vg)))
+         (g-norm (ten/tensor-to-list (ten/ml-eval-pure (get (cdr vg) "norm"))))
+         (g-down (ten/tensor-to-list (ten/ml-eval-pure (get (get (cdr vg) "mlp") "w_down"))))
+         ;; 2. Tied weights: same TagLeaf used twice accumulates both paths -> d/dw sum(w*w + 3*w) = 2w + 3
+         (w0 (ten/tensor-from-f64-list '(2) '(2.0 -1.0)))
+         (three (ten/tensor-full '(2) 'f64 3.0))
+         (g-tied (ten/tensor-to-list
+                   (ten/ml-eval-pure
+                     (ag/grad (lambda (w) (F/t-sum (F/t-add (F/t-mul w w) (F/t-mul three w)) nil nil)) w0))))
+         ;; 3. Second-order derivative: d^2/dx^2 (x^3) = 6*x at x = 2.5 -> 15.0
+         (x0 (ten/tensor-full nil 'f64 2.5))
+         (d2x (eval-scalar
+                (ag/grad-tagged
+                  (lambda (z) (ag/grad-tagged (lambda (u) (F/t-mul (F/t-mul u u) u)) z "d1"))
+                  x0
+                  "d2")))
+         ;; 4. Siskind-Pearlmutter nested closure: distinct TagLeaf tags prevent perturbation confusion
+         ;;    d/dx [x * d/dy (x * y)] = d/dx [x * x] = 2*x = 2.0 at x=1, y=1
+         (one (ten/tensor-full nil 'f64 1.0))
+         (sp (eval-scalar
+               (ag/grad-tagged
+                 (lambda (a) (F/t-mul a (ag/grad-tagged (lambda (b) (F/t-mul a b)) one "inner")))
+                 one
+                 "outer"))))
+    (if (and (f64> loss-val 0.0)
+             (= (length g-norm) 4)
+             (= (length g-down) 32)
+             (approx-eq (nth 0 g-tied) 7.0 1e-9)
+             (approx-eq (nth 1 g-tied) 1.0 1e-9)
+             (approx-eq d2x 15.0 1e-9)
+             (approx-eq sp 2.0 1e-9))
+      (cat "loss=" (str loss-val) " d2(x^3)=" (str d2x) " nested_tag=" (str sp) " GUIDE_02_OK")
+      (error "GUIDE_02_FAILED"))))

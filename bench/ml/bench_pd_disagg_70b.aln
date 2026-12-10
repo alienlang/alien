@@ -1,0 +1,510 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_pd_disagg_70b.aln -- Wave 6 8-GPU Disaggregated Prefill/Decode
+;;; (4P + 4D) and DP=2xTP=4 Cluster Serving Benchmark on Real 80-Layer Llama-3.3-70B.
+;;;
+;;; Suites (--suite kv|sla|cluster|all):
+;;;   kv      -- 4-lane parallel GPU P2P KV transfer latency (ms) & bandwidth (GB/s)
+;;;              across S = 512, 2048, 4096, 8192 (BF16 bulk, FP8 bulk, BF16->FP8 wire,
+;;;              and layer-pipelined async prefill+KV overlap).
+;;;   sla     -- Zero-interference SLA proof on real 80-layer 70B: concurrent B_dec=8,16
+;;;              decode under continuous 4K/8K prefill arrivals (Colocated FCFS & Chunked
+;;;              vs Disaggregated 4P+4D Sync & Async background KV receive).
+;;;   cluster -- DP=2 x TP=4 multi-replica real 80-layer 70B cluster throughput across
+;;;              all 8 GPUs for B_total = 2, 8, 16, 32, 64, 128 and S = 512, 2048, 8192,
+;;;              plus single-replica TP=4 baseline for exact linear scaling efficiency.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.pd_disagg_70b :as pd)
+
+;; Unwraps (ok . v) or raises with context label.
+(def- must ((what str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" what "]: " (str (cdr r))))))
+
+;; Returns optional CLI flag value or default.
+(def- arg-or ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (arg-or (cdr args) flag default))))
+
+;; Parses integer in [lo, hi] strictly or raises.
+(def- req-int ((label str) (text str) (lo i64) (hi i64)) -> i64 !try
+  (let ((n (s/parse-int-strict text)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label ": " text)))))
+
+;; Synchronizes all 8 ranks via world barrier on pg 0.
+(def- wbar! ((sess rt/RtSession) (seq i64)) -> bool (!io !net !try)
+  (must (cat "wbar " (str seq)) (rt/rt-dist-barrier sess 0 seq))
+  t)
+
+;; World maximum of one i64 across all 8 ranks (slowest rank determines wall latency).
+(def- wmax8! ((sess rt/RtSession) (seq i64) (v i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((h (must "wmax8 up" (rt/rt-upload-f32 sess (f32-vec-make 1 (f64 v)))))
+         (_a (must "wmax8 ar" (rt/rt-dist-allreduce-into sess 0 seq "max" h h)))
+         (r (must "wmax8 dl" (rt/rt-download-f32 sess h))))
+    (rt/rt-free sess h)
+    (int (f32-vec-ref r 0))))
+
+;; Builds a reproducible token list of length n in [1..1000].
+(def- mk-tokens ((n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (mk-tokens n (fx+ i 1) (cons (fx+ 1 (fxmod (fx+ i 7) 1000)) acc))))
+
+;; Repeats value v n times.
+(def- rep-val ((n i64) (v i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-val (fx- n 1) v (cons v acc))))
+
+;; Prints a line on world rank 0 only.
+(def- say0 ((rank i64) (msg str)) -> bool !io
+  (if (fx= rank 0) (print msg) nil)
+  t)
+
+;; Prints a line on world rank 4 (decode leader) only.
+(def- say4 ((rank i64) (msg str)) -> bool !io
+  (if (fx= rank 4) (print msg) nil)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: 4-Lane Parallel GPU-to-GPU KV Transfer Latency & Bandwidth
+;; ---------------------------------------------------------------------------
+
+;; Runs n timed bulk/wire-fp8 KV transfers of seq-len tokens and returns median wall-us across trials.
+(def- kv-bulk-trials! ((sess rt/RtSession) (m pd/PdMesh) (seq-len i64) (send-mode str)
+                       (trials i64) (bseq i64) (acc (list i64))) -> (pair i64 i64) (!io !fs !fs-ro !net !try)
+  (if (fx<= trials 0)
+    (cons (pd/pd-percentile-i64 acc 50) 0)
+    (let* ((is-p (eq (pd/pdmesh-role m) 'prefill))
+           (lane (pd/pdmesh-lane-pg m))
+           (peer (pd/pdmesh-lane-peer m))
+           (_b (wbar! sess bseq))
+           (res (if is-p
+                  (let ((sr (must "kv send" (pd/kvx-send! sess lane peer 0 seq-len 42 send-mode))))
+                    (cons (nth 0 sr) (nth 1 sr)))
+                  (let ((rr (must "kv recv" (pd/kvx-recv! sess lane peer 0 nil "bulk"))))
+                    (cons (nth 0 rr) (nth 1 rr)))))
+           (worst-us (wmax8! sess (fx+ bseq 1) (car res)))
+           (bytes (cdr res)))
+      (if (fx= trials 1)
+        (cons (pd/pd-percentile-i64 (cons worst-us acc) 50) bytes)
+        (kv-bulk-trials! sess m seq-len send-mode (fx- trials 1) (fx+ bseq 2) (cons worst-us acc))))))
+
+;; Runs 1 warm + 2 timed layer-pipelined final-chunk prefill+KV transfers for seq-len tokens.
+;; Returns (total-us compute-us exposed-us bytes-per-rank).
+(def- kv-pipe-trial! ((sess rt/RtSession) (m pd/PdMesh) (seq-len i64) (bseq i64))
+  -> (list i64) (!io !fs !fs-ro !net !try)
+  (let* ((is-p (eq (pd/pdmesh-role m) 'prefill))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m))
+         (chunk (mk-tokens 16 0 nil))
+         (p (fx- seq-len 16))
+         (_b (wbar! sess bseq)))
+    (if is-p
+      (let* ((pr (must "kv pipe send" (pd/kvx-prefill-pipe! sess lane peer 0 p 16 chunk)))
+             (wt (wmax8! sess (fx+ bseq 1) (nth 0 pr)))
+             (wc (wmax8! sess (fx+ bseq 2) (nth 1 pr)))
+             (we (wmax8! sess (fx+ bseq 3) (nth 2 pr))))
+        (list wt wc we (nth 3 pr)))
+      (let* ((rr (must "kv pipe recv" (pd/kvx-recv-pipe! sess lane peer 0 nil)))
+             (wt (wmax8! sess (fx+ bseq 1) (nth 0 rr)))
+             (wc (wmax8! sess (fx+ bseq 2) 0))
+             (we (wmax8! sess (fx+ bseq 3) 0)))
+        (list wt wc we (nth 1 rr))))))
+
+;; Sweeps S in {512, 2048, 4096, 8192} for one KV dtype (bf16 or fp8).
+(def- suite-kv-dtype! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (kv str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-p (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (cap 8320)
+         (p-opts (cat "kv=" kv ",spec=16"))
+         (d-opts (cat "kv=" kv ",bi")))
+    (must (cat "kv open " kv)
+          (l3/l3-open-opts! sess tp "full" (if is-p 16 1) cap 1 weights (if is-p p-opts d-opts)))
+    (if is-p
+      (must "kv reset p" (l3/l3-reset! sess 8192 (rep-val 16 1 nil)))
+      (must "kv reset d" (l3/l3-reset! sess 0 (list 1))))
+    (wbar! sess bseq)
+    ;; Warmup transfer (512 tokens) to prime staging buffer and NCCL P2P lanes.
+    (kv-bulk-trials! sess m 512 "bulk" 1 (fx+ bseq 1) nil)
+    (kv-sweep-lens! sess m kv (list 512 2048 4096 8192) (fx+ bseq 10))
+    (must (cat "kv close " kv) (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 100))))
+
+;; Measures bulk, wire-fp8 (when kv=bf16), and layer-pipelined transfers for each length S.
+(def- kv-sweep-lens! ((sess rt/RtSession) (m pd/PdMesh) (kv str) (lens (list i64)) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null lens)
+    t
+    (let* ((rank (pd/pdmesh-world-rank m))
+           (s-len (car lens))
+           (bk (kv-bulk-trials! sess m s-len "bulk" 3 bseq nil))
+           (bk-us (car bk))
+           (bk-b (cdr bk))
+           (agg-bw (pd/pd-bw-gbps (fx* 4 bk-b) bk-us))
+           (lane-bw (pd/pd-bw-gbps bk-b bk-us)))
+      (say0 rank (cat "KV_XFER_ROW mode=" kv "_bulk S=" (str s-len) " wall_us=" (str bk-us)
+                      " bytes_rank=" (str bk-b) " bytes_agg=" (str (fx* 4 bk-b))
+                      " bw_lane_gbps=" (str lane-bw) " bw_agg_gbps=" (str agg-bw)))
+      (if (equal kv "bf16")
+        (let* ((wf (kv-bulk-trials! sess m s-len "bulk_fp8" 3 (fx+ bseq 10) nil))
+               (wf-us (car wf))
+               (wf-b (cdr wf)))
+          (say0 rank (cat "KV_XFER_ROW mode=bf16_wire_fp8 S=" (str s-len) " wall_us=" (str wf-us)
+                          " bytes_rank=" (str wf-b) " bytes_agg=" (str (fx* 4 wf-b))
+                          " bw_lane_gbps=" (str (pd/pd-bw-gbps wf-b wf-us))
+                          " bw_agg_gbps=" (str (pd/pd-bw-gbps (fx* 4 wf-b) wf-us)))))
+        nil)
+      (let* ((_pw (kv-pipe-trial! sess m s-len (fx+ bseq 20)))
+             (pp (kv-pipe-trial! sess m s-len (fx+ bseq 25))))
+        (say0 rank (cat "KV_PIPE_ROW kv=" kv " S=" (str s-len) " total_us=" (str (nth 0 pp))
+                        " compute_us=" (str (nth 1 pp)) " exposed_xfer_us=" (str (nth 2 pp))
+                        " bytes_rank=" (str (nth 3 pp)) " bytes_agg=" (str (fx* 4 (nth 3 pp))))))
+      (kv-sweep-lens! sess m kv (cdr lens) (fx+ bseq 40)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: Zero-Interference SLA Proof (Colocated TP=4 vs Disaggregated 4P+4D)
+;; ---------------------------------------------------------------------------
+
+;; Runs n-chunks of spec=16 prefill on prefill ranks and returns total wall us.
+(def- run-prefill-chunks! ((sess rt/RtSession) (tp-rank i64) (n-chunks i64) (pos i64) (chunk (list i64)))
+  -> bool (!io !net !try)
+  (if (fx<= n-chunks 0)
+    t
+    (let ((pass (if (fx= tp-rank 0) chunk (rep-val 16 0 nil))))
+      (must "sla prefill chunk" (l3/l3-spec! sess (if (fx= tp-rank 0) pos 0) pass))
+      (run-prefill-chunks! sess tp-rank (fx- n-chunks 1) (fx+ pos 16) chunk))))
+
+;; Measures one full prompt prefill (e.g. 256 chunks = 4096 tokens, 512 chunks = 8192 tokens)
+;; and 16-chunk (256-token) chunked-prefill slice on real 80-layer 70B.
+(def- measure-prefill-cost! ((sess rt/RtSession) (m pd/PdMesh) (prompt-len i64)) -> (pair i64 i64)
+  (!io !net !try)
+  (let* ((tp-r (pd/pdmesh-tp-rank m))
+         (chunk (mk-tokens 16 0 nil))
+         (n-chunks (fx/ prompt-len 16))
+         (_r0 (must "sla pf reset0" (l3/l3-reset! sess 0 (rep-val 16 0 nil))))
+         ;; Warmup 2 chunks
+         (_w (run-prefill-chunks! sess tp-r 2 0 chunk))
+         ;; Time one 256-token chunk (16 x spec=16)
+         (_r1 (must "sla pf reset1" (l3/l3-reset! sess 0 (rep-val 16 0 nil))))
+         (tc0 (sys-time-ns))
+         (_c (run-prefill-chunks! sess tp-r 16 0 chunk))
+         (chunk256-us (fx/ (fx- (sys-time-ns) tc0) 1000))
+         ;; Time full prompt prefill (4096 or 8192 tokens)
+         (_r2 (must "sla pf reset2" (l3/l3-reset! sess 0 (rep-val 16 0 nil))))
+         (tf0 (sys-time-ns))
+         (_f (run-prefill-chunks! sess tp-r n-chunks 0 chunk))
+         (full-us (fx/ (fx- (sys-time-ns) tf0) 1000)))
+    (cons full-us chunk256-us)))
+
+;; Builds colocated TPOT trace by injecting measured prefill stalls into real decode step latencies
+;; at exact arrival indices (every stride steps).
+(def- inject-stalls ((steps (list i64)) (i i64) (stride i64) (stall-us i64) (acc (list i64))) -> (list i64)
+  (if (null steps)
+    (reverse acc)
+    (let ((v (if (fx= (fxmod i stride) (fx- stride 1)) (fx+ (car steps) stall-us) (car steps))))
+      (inject-stalls (cdr steps) (fx+ i 1) stride stall-us (cons v acc)))))
+
+;; Collective max of one i64 across a rank's TP=4 pool (pg 1) for SPMD consensus.
+(def- tp4-max! ((sess rt/RtSession) (tp-pg i64) (seq i64) (v i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((h (must "tp4-max up" (rt/rt-upload-f32 sess (f32-vec-make 1 (f64 v)))))
+         (_a (must "tp4-max ar" (rt/rt-dist-allreduce-into sess tp-pg seq "max" h h)))
+         (r (must "tp4-max dl" (rt/rt-download-f32 sess h))))
+    (rt/rt-free sess h)
+    (int (f32-vec-ref r 0))))
+
+;; Runs live Decode CUDA-Graph steps continuously until all 4 KV transfer lanes finish receiving
+;; on kv_stream (SPMD consensus via tp4-max!), then commits the arrived KV cache.
+;; Returns (step-us-list . (commit-us . unpack-us)).
+(def- decode-until-kv-ready! ((sess rt/RtSession) (tp-pg i64) (seq i64) (max-steps i64)
+                              (acc (list i64))) -> (pair (list i64) (pair i64 i64)) (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (_r (must "sla async dec step" (l3/l3-run! sess 1)))
+         (dt (fx/ (fx- (sys-time-ns) t0) 1000))
+         (ready (must "sla async poll" (pd/kvx-recv-poll! sess)))
+         (any-busy (tp4-max! sess tp-pg seq (if ready 0 1))))
+    (if (or (fx= any-busy 0) (fx<= max-steps 1))
+      (let* ((tc0 (sys-time-ns))
+             (cm (must "sla async commit" (pd/kvx-recv-commit! sess 0 nil)))
+             (commit-us (fx/ (fx- (sys-time-ns) tc0) 1000)))
+        (cons (reverse (cons (fx+ dt commit-us) acc)) (cons commit-us (nth 1 cm))))
+      (decode-until-kv-ready! sess tp-pg (fx+ seq 1) (fx- max-steps 1) (cons dt acc)))))
+
+;; Runs one disaggregated SLA window with continuous real 4K/8K prefills on ranks 0..3
+;; while ranks 4..7 run live B_dec CUDA-Graph decode steps.
+;; If async-rx is true, Decode overlaps KV receive on kv_stream with live decode steps and
+;; commits the exact step all 4 lanes finish (zero waiting for prefill compute!).
+(def- disagg-sla-rounds! ((sess rt/RtSession) (m pd/PdMesh) (prompt-len i64) (rounds i64)
+                          (k-steps i64) (async-rx bool) (bseq i64) (lat-acc (list i64))
+                          (xfer-acc (list i64))) -> (pair (list i64) (list i64)) (!io !fs !fs-ro !net !try)
+  (if (fx<= rounds 0)
+    (cons lat-acc xfer-acc)
+    (let* ((is-p (eq (pd/pdmesh-role m) 'prefill))
+           (tp-pg (pd/pdmesh-tp-pg m))
+           (tp-r (pd/pdmesh-tp-rank m))
+           (lane (pd/pdmesh-lane-pg m))
+           (peer (pd/pdmesh-lane-peer m))
+           (n-chunks (fx/ prompt-len 16))
+           (chunk (mk-tokens 16 0 nil)))
+      (wbar! sess bseq)
+      (cond
+        (is-p
+         ;; Prefill ranks run a real 4K/8K prefill while Decode runs active CUDA Graph steps,
+         ;; then migrate the real 80-layer FP8 KV cache across all 4 parallel P2P lanes!
+         (let* ((_rs (must "sla p reset" (l3/l3-reset! sess 0 (rep-val 16 0 nil))))
+                (_pf (run-prefill-chunks! sess tp-r n-chunks 0 chunk))
+                (_b2 (if async-rx t (wbar! sess (fx+ bseq 1))))
+                (sr (must "sla p send" (pd/kvx-send! sess lane peer 0 prompt-len 42 "bulk"))))
+           (wbar! sess (fx+ bseq 2))
+           (disagg-sla-rounds! sess m prompt-len (fx- rounds 1) k-steps async-rx (fx+ bseq 500)
+                               lat-acc (cons (nth 0 sr) xfer-acc))))
+        (async-rx
+         (let* ((_ra (must "sla d async post" (pd/kvx-recv-async! sess lane peer prompt-len 2)))
+                (res (decode-until-kv-ready! sess tp-pg (fx+ bseq 10) 1000 nil)))
+           (wbar! sess (fx+ bseq 2))
+           (disagg-sla-rounds! sess m prompt-len (fx- rounds 1) k-steps async-rx (fx+ bseq 500)
+                               (append lat-acc (car res)) (cons (cdr (cdr res)) xfer-acc))))
+        (t
+         (let* ((lats (must "sla d dec sync" (pd/pd-decode-step-latencies! sess k-steps)))
+                (_b2 (wbar! sess (fx+ bseq 1)))
+                (rr (must "sla d recv sync" (pd/kvx-recv! sess lane peer 0 nil "bulk")))
+                (rx-us (nth 0 rr))
+                ;; Synchronous between-step KV arrival adds pure rx-us (excluding prefill wait) to boundary step.
+                (lats2 (append lats (list (fx+ (pd/pd-percentile-i64 lats 50) rx-us)))))
+           (wbar! sess (fx+ bseq 2))
+           (disagg-sla-rounds! sess m prompt-len (fx- rounds 1) k-steps async-rx (fx+ bseq 500)
+                               (append lat-acc lats2) (cons rx-us xfer-acc))))))))
+
+;; Runs full Colocated vs Disaggregated SLA comparison for one (B_dec, prompt_len) pair.
+(def- suite-sla-point! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (b-dec i64)
+                        (prompt-len i64) (bseq i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-p (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (cap 8320))
+    (must "sla open"
+          (l3/l3-open-opts! sess tp "full" (if is-p 16 b-dec) cap 1 weights
+                            (if is-p "kv=fp8,spec=16" "kv=fp8")))
+    (if (not is-p)
+      (progn
+        (must "sla d init" (l3/l3-reset! sess 2048 (mk-tokens b-dec 0 nil)))
+        (must "sla d warm" (l3/l3-run! sess 5)))
+      nil)
+    (wbar! sess bseq)
+
+    ;; 1. Measure real Prefill latency on ranks 0..3 AND pure Decode baseline on ranks 4..7 simultaneously!
+    (let* ((pf-cost (if is-p (measure-prefill-cost! sess m prompt-len) (cons 0 0)))
+           (dec-base (if (not is-p) (must "sla base dec" (pd/pd-decode-step-latencies! sess 40)) nil))
+           (full-pf-us (wmax8! sess (fx+ bseq 1) (car pf-cost)))
+           (chunk256-us (wmax8! sess (fx+ bseq 2) (cdr pf-cost))))
+      (if (fx= rank 4)
+        (let* ((colo-fcfs (inject-stalls dec-base 0 10 full-pf-us nil))
+               (colo-chk  (inject-stalls dec-base 0 4 chunk256-us nil)))
+          (print (cat "SLA_ROW mode=decode_isolated B_dec=" (str b-dec) " S_pf=" (str prompt-len)
+                      " p50_us=" (str (pd/pd-percentile-i64 dec-base 50))
+                      " p95_us=" (str (pd/pd-percentile-i64 dec-base 95))
+                      " p99_us=" (str (pd/pd-percentile-i64 dec-base 99))
+                      " pf_full_us=" (str full-pf-us) " pf_chk256_us=" (str chunk256-us)))
+          (print (cat "SLA_ROW mode=colocated_fcfs B_dec=" (str b-dec) " S_pf=" (str prompt-len)
+                      " p50_us=" (str (pd/pd-percentile-i64 colo-fcfs 50))
+                      " p95_us=" (str (pd/pd-percentile-i64 colo-fcfs 95))
+                      " p99_us=" (str (pd/pd-percentile-i64 colo-fcfs 99))))
+          (print (cat "SLA_ROW mode=colocated_chunk256 B_dec=" (str b-dec) " S_pf=" (str prompt-len)
+                      " p50_us=" (str (pd/pd-percentile-i64 colo-chk 50))
+                      " p95_us=" (str (pd/pd-percentile-i64 colo-chk 95))
+                      " p99_us=" (str (pd/pd-percentile-i64 colo-chk 99)))))
+        nil)
+      (wbar! sess (fx+ bseq 3))
+
+      ;; 2. Live Disaggregated 4P+4D (Sync KV migration between decode steps, 3 continuous arrival rounds).
+      (if (not is-p) (must "sla d reset sync" (l3/l3-reset! sess 2048 (mk-tokens b-dec 0 nil))) nil)
+      (let ((rs (disagg-sla-rounds! sess m prompt-len 3 15 nil (fx+ bseq 10) nil nil)))
+        (if (fx= rank 4)
+          (print (cat "SLA_ROW mode=disagg_4p4d_sync B_dec=" (str b-dec) " S_pf=" (str prompt-len)
+                      " steps=" (str (len (car rs)))
+                      " p50_us=" (str (pd/pd-percentile-i64 (car rs) 50))
+                      " p95_us=" (str (pd/pd-percentile-i64 (car rs) 95))
+                      " p99_us=" (str (pd/pd-percentile-i64 (car rs) 99))
+                      " xfer_p50_us=" (str (pd/pd-percentile-i64 (cdr rs) 50))
+                      " ttft_us=" (str (fx+ full-pf-us (pd/pd-percentile-i64 (cdr rs) 50)))))
+          nil))
+
+      ;; 3. Live Disaggregated 4P+4D (Async background KV receive on kv_stream overlapping CUDA Graph decode!).
+      (if (not is-p) (must "sla d reset async" (l3/l3-reset! sess 2048 (mk-tokens b-dec 0 nil))) nil)
+      (let ((ra (disagg-sla-rounds! sess m prompt-len 2 15 t (fx+ bseq 2000) nil nil)))
+        (if (fx= rank 4)
+          (print (cat "SLA_ROW mode=disagg_4p4d_async B_dec=" (str b-dec) " S_pf=" (str prompt-len)
+                      " steps=" (str (len (car ra)))
+                      " p50_us=" (str (pd/pd-percentile-i64 (car ra) 50))
+                      " p95_us=" (str (pd/pd-percentile-i64 (car ra) 95))
+                      " p99_us=" (str (pd/pd-percentile-i64 (car ra) 99))
+                      " unpack_p50_us=" (str (pd/pd-percentile-i64 (cdr ra) 50))
+                      " ttft_us=" (str (fx+ full-pf-us (pd/pd-percentile-i64 (cdr ra) 50)))))
+          nil)))
+    (must "sla close" (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 4000))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: DP=2 x TP=4 Multi-Replica Real 80-Layer 70B Cluster Throughput
+;; ---------------------------------------------------------------------------
+
+;; Runs one (B_per_replica, S) throughput point on BOTH TP=4 replicas simultaneously (DP=2xTP=4)
+;; and optionally on Replica 0 alone (Single TP=4 baseline) for exact linear scaling measurement.
+(def- cluster-point! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (b-rep i64) (ctx i64)
+                      (steps i64) (warmup i64) (measure-single bool) (bseq i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (cap (fx+ ctx (fx+ steps (fx+ warmup 16))))
+         (toks (mk-tokens b-rep 0 nil)))
+    (must "cl open" (l3/l3-open-opts! sess tp "full" b-rep cap 1 weights "kv=fp8"))
+    (must "cl warm reset" (l3/l3-reset! sess ctx toks))
+    (must "cl warm run" (l3/l3-run! sess warmup))
+    (wbar! sess bseq)
+
+    ;; Optional Single-Replica TP=4 baseline (Replica 0 active, Replica 1 idle at barrier).
+    (let ((single-us
+            (if measure-single
+              (let ((s-us (if is-r0
+                            (progn
+                              (must "cl s reset" (l3/l3-reset! sess ctx toks))
+                              (nth 0 (must "cl s run" (l3/l3-run! sess steps))))
+                            0)))
+                (wmax8! sess (fx+ bseq 1) s-us))
+              0)))
+      ;; Simultaneous DP=2 x TP=4 run across all 8 GPUs!
+      (must "cl dp2 reset" (l3/l3-reset! sess ctx toks))
+      (wbar! sess (fx+ bseq 2))
+      (let* ((tm (must "cl dp2 run" (l3/l3-run! sess steps)))
+             (wall-us (nth 0 tm))
+             (peak-b (nth 2 tm))
+             (worst-us (wmax8! sess (fx+ bseq 3) wall-us))
+             (max-peak (wmax8! sess (fx+ bseq 4) peak-b))
+             (r0-us (wmax8! sess (fx+ bseq 5) (if is-r0 wall-us 0)))
+             (r1-us (wmax8! sess (fx+ bseq 6) (if (not is-r0) wall-us 0)))
+             (tok-s-r0 (f64/ (f64 (fx* b-rep steps)) (f64/ (f64 r0-us) 1000000.0)))
+             (tok-s-r1 (f64/ (f64 (fx* b-rep steps)) (f64/ (f64 r1-us) 1000000.0)))
+             (tok-s-agg (f64/ (f64 (fx* (fx* 2 b-rep) steps)) (f64/ (f64 worst-us) 1000000.0)))
+             (tok-s-single (if (fx> single-us 0) (f64/ (f64 (fx* b-rep steps)) (f64/ (f64 single-us) 1000000.0)) 0.0))
+             (scale-pct (if (f64> tok-s-single 0.0) (f64* 100.0 (f64/ tok-s-agg (f64* 2.0 tok-s-single))) 0.0)))
+        (say0 rank (cat "CLUSTER_ROW B_total=" (str (fx* 2 b-rep)) " B_rep=" (str b-rep)
+                        " S=" (str ctx) " steps=" (str steps)
+                        " dp2_wall_us=" (str worst-us) " r0_us=" (str r0-us) " r1_us=" (str r1-us)
+                        " agg_tok_s=" (str tok-s-agg) " r0_tok_s=" (str tok-s-r0) " r1_tok_s=" (str tok-s-r1)
+                        " single_tp4_tok_s=" (str tok-s-single) " linear_scale_pct=" (str scale-pct)
+                        " peak_vram_mb=" (str (fx/ max-peak 1048576))))))
+    (must "cl close" (l3/l3-close! sess))
+    (wbar! sess (fx+ bseq 7))))
+
+;; Runs all (B_rep, S) combinations in pts.
+(def- cluster-sweep! ((sess rt/RtSession) (m pd/PdMesh) (weights str) (pts (list (list i64)))
+                      (steps i64) (warmup i64) (bseq i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (null pts)
+    t
+    (let ((pt (car pts)))
+      (cluster-point! sess m weights (nth 0 pt) (nth 1 pt) steps warmup (fx= (nth 2 pt) 1) bseq)
+      (cluster-sweep! sess m weights (cdr pts) steps warmup (fx+ bseq 10)))))
+
+;; Demonstrates prefix-aware load-balanced routing across DP=2 replicas for 64 synthetic arrivals.
+(def- demo-prefix-router! ((rank i64)) -> bool !io
+  (if (fx= rank 0)
+    (let ((res (route-sim 0 64 0 0 (map) 0)))
+      (print (cat "CLUSTER_ROUTER requests=64 replica0=" (str (nth 0 res))
+                  " replica1=" (str (nth 1 res)) " prefix_hits=" (str (nth 2 res)))))
+    nil)
+  t)
+
+;; Simulates 64 requests with 8 shared system prefixes routed via pd-route-request.
+(def- route-sim ((i i64) (n i64) (c0 i64) (c1 i64) (pm any) (hits i64)) -> (list i64)
+  (if (fx>= i n)
+    (list c0 c1 hits)
+    (let* ((pfx-id (fxmod i 8))
+           (toks (list 128000 (fx+ 100 pfx-id) (fx+ 200 pfx-id) (fx+ 300 pfx-id)))
+           (rt (pd/pd-route-request toks (list c0 c1) pm))
+           (rep (car rt))
+           (pm2 (put pm (str (pd/pd-prefix-hash toks)) rep)))
+      (route-sim (fx+ i 1) n (if (fx= rep 0) (fx+ c0 1) c0) (if (fx= rep 1) (fx+ c1 1) c1)
+                 pm2 (if (cdr rt) (fx+ hits 1) hits)))))
+
+;; ---------------------------------------------------------------------------
+;; Worker & 8-Rank Process Coordinator
+;; ---------------------------------------------------------------------------
+
+;; Runs selected suites on one GPU rank (0..7).
+(def- worker! ((rt-bin str) (rank i64) (port i64) (weights str) (suite str) (steps i64) (warmup i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start cuda" (rt/rt-start-device rt-bin "cuda" rank)))
+         (m (must "pd-mesh-init" (pd/pd-mesh-init! sess rank "127.0.0.1" port
+                                                   (cat "bench-pd-" (str port)) 300000)))
+         (_ipc (must "fast ipc" (rt/rt-enable-fast-ipc! sess))))
+    (if (or (equal suite "kv") (equal suite "all"))
+      (progn
+        (say0 rank "=== SUITE 1: 4-LANE PARALLEL KV TRANSFER LATENCY & BANDWIDTH (80L 70B) ===")
+        (suite-kv-dtype! sess m weights "bf16" 100)
+        (suite-kv-dtype! sess m weights "fp8"  300))
+      nil)
+    (if (or (equal suite "sla") (equal suite "all"))
+      (progn
+        (say0 rank "=== SUITE 2: ZERO-INTERFERENCE SLA (COLOCATED TP=4 vs DISAGG 4P+4D, 80L 70B) ===")
+        (suite-sla-point! sess m weights 8  4096 10000)
+        (suite-sla-point! sess m weights 16 4096 20000)
+        (suite-sla-point! sess m weights 8  8192 30000))
+      nil)
+    (if (or (equal suite "cluster") (equal suite "all"))
+      (progn
+        (say0 rank "=== SUITE 3: DP=2 x TP=4 REAL 80-LAYER 70B CLUSTER THROUGHPUT (8x A100) ===")
+        (demo-prefix-router! rank)
+        (cluster-sweep! sess m weights
+                        (list (list 1  512  1) (list 4  512  1) (list 8  512  1)
+                              (list 16 512  1) (list 32 512  1) (list 64 512  1)
+                              (list 1  2048 1) (list 4  2048 0) (list 8  2048 0)
+                              (list 16 2048 1) (list 32 2048 0) (list 64 2048 1)
+                              (list 1  8192 0) (list 8  8192 0) (list 16 8192 0)
+                              (list 32 8192 0) (list 64 8192 1))
+                        steps warmup 1000))
+      nil)
+    (must "pd-mesh-destroy" (pd/pd-mesh-destroy! sess m))
+    (if (fx= (must "rt-stop" (rt/rt-stop sess)) 0) 0 (error "daemon stop failed"))))
+
+;; Spawns 8 rank worker processes on GPUs 0..7.
+(def- spawn-all! ((exe str) (args (list str)) (port i64) (r i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx= r 8)
+    (reverse acc)
+    (let ((p (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str r)
+                                       "--port" (str port)) args))))
+      (spawn-all! exe args port (fx+ r 1) (cons p acc)))))
+
+;; Relays child stdout lines until exit and returns exit status.
+(def- relay! ((proc i64)) -> i64 (!io !exec)
+  (let ((ln (proc-read-line proc)))
+    (if (null ln) (proc-wait proc) (progn (print ln) (relay! proc)))))
+
+;; Waits for all 8 rank processes.
+(def- wait-all! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps)
+    (not failed)
+    (let ((st (relay! (car ps))))
+      (wait-all! (cdr ps) (or failed (not (fx= st 0)))))))
+
+;; Main entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rt-bin (arg-or args "--rt" "build/alien-ml-rt"))
+         (weights (arg-or args "--weights" "fixture"))
+         (suite (arg-or args "--suite" "all"))
+         (rank (req-int "rank" (arg-or args "--rank" "-1") -1 7))
+         (port (req-int "port" (arg-or args "--port" (str (fx+ 26000 (fxmod (sys-time-ns) 18000)))) 1024 65535))
+         (steps (req-int "steps" (arg-or args "--steps" "20") 2 128))
+         (warmup (req-int "warmup" (arg-or args "--warmup" "5") 1 64)))
+    (if (fx>= rank 0)
+      (worker! rt-bin rank port weights suite steps warmup)
+      (let* ((ws (spawn-all! (car (sys-argv)) args port 0 nil)))
+        (if (wait-all! ws nil)
+          (progn (print "BENCH_PD_DISAGG_70B_PASS") 0)
+          (error "one or more 8-GPU benchmark ranks failed"))))))
+
+;; Direct alien-run entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

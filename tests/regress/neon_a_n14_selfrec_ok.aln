@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; N-14 control: ordinary (monomorphic) self-recursion keeps its precise inferred return type.
+(def (count-down a) ((n i64) (x a)) (if (= n 0) x (count-down (- n 1) x)))
+(def len2 (xs acc) (if (null xs) acc (len2 (cdr xs) (+ acc 1))))
+(def main () (list (string-length (count-down 3 "abc")) (+ 1 (count-down 2 41)) (len2 (list 1 2 3) 0)))

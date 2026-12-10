@@ -1,0 +1,28 @@
+;;; tests/ml/fixtures/featprep_strict_caller.aln -- --strict-types external caller of ml.featprep dense fitting
+;;; Built and run by tests/ml/m10_ptx_hygiene_test.aln gate 3, which requires FEATPREP_STRICT_CALLER_OK.
+
+(import ml.featprep :as fp)
+
+;; Returns the fitted dense parameters or raises the fit diagnostic, narrowing the union with stringp.
+(def- fitted-or-error ((v (or f64-vec str))) -> f64-vec
+  (if (stringp v) (error v) v))
+
+;; Returns the diagnostic of a rejected fit, or "" for a successful one.
+(def- fit-diagnostic ((v (or f64-vec str))) -> str
+  (if (stringp v) v ""))
+
+;; Fits a z-score column strictly, checks the tagged API agrees, and checks a rejected fit.
+(def main () -> i64 !io
+  (let* ((params (f64-vec-from-list (list 0.0 -8.0 8.0 0.0 1.0 0.0 0.0 1.0e-6)))
+         (stats (f64-vec-from-list (list 4.0 2.5 11.0 1.0 5.0)))
+         (short (f64-vec-from-list (list 0.0)))
+         (v (fitted-or-error (fp/fit-dense-params-value params stats)))
+         (bad (fit-diagnostic (fp/fit-dense-params-value short stats))))
+    (if (and (f64= (at v 5) 2.5)
+             (equal (fp/fit-dense-params params stats) (cons 'ok v))
+             (equal bad "dense fit: invalid parameters or empty finite sample")
+             (equal (fp/fit-dense-params short stats) (cons 'err bad)))
+      (progn
+        (print "FEATPREP_STRICT_CALLER_OK")
+        0)
+      (error "featprep strict caller: unexpected fit result"))))

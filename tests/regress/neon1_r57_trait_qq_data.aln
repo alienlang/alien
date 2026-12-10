@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A nested quasiquote keeps its unquote forms as data, even when the name
+;; inside an unquote also names a local helper and a top-level trait method.
+(trait (Scorer a) (score ((value a)) -> i64))
+(impl (Scorer i64) (def score ((value i64)) -> i64 (+ value 1)))
+
+(module audit.quasiquote
+  (export data-only)
+  (def- score ((value i64)) -> i64 (+ value 100))
+  (def data-only () -> any
+    (quasiquote (quasiquote ((unquote (score 1)) (unquote-splicing (score 2)))))))
+
+(import audit.quasiquote :as q)
+
+;; Check both the retained syntax and top-level trait dispatch.
+(def main () -> i64
+  (if (equal (q/data-only) '(quasiquote ((unquote (score 1)) (unquote-splicing (score 2)))))
+    (score 41)
+    0))

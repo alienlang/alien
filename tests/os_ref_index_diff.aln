@@ -1,0 +1,480 @@
+#!/usr/bin/env alien-run
+;;; tests/os_ref_index_diff.aln -- Reproducible differential runner for os_ref vs indexed W6-B
+;;; Extracts the pre-index baseline from git history into a temporary staging tree (zero duplicated
+;;; baseline in git), compiles a single native -O2 lockstep binary against the candidate lib tree,
+;;; and verifies 0 diffs across targeted edge-case scenarios plus 100,000 randomized operations, checking the
+;;; candidate's held-frame index against a rebuild after every transition.
+;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree. The baseline trap
+;;; runs inside `os_ref_w16_spec`, which adds the later frame rules (tombstoned hand-offs, foreign handle
+;;; non-disclosure, per-domain frame quota, per-sender reservation cap) by plain scans of the authoritative
+;;; tables, and a dedicated lockstep probe exercises each of those rules on indexed and unindexed candidates.
+
+(import sh :as sh)
+(import str :as s)
+(export xa-cli-main)
+
+;; Run a bounded external command and return stdout, aborting on failure.
+(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((res (sh/exec-timeout secs nil argv nil)))
+    (if (fx= (at res 0) 0) (at res 1)
+      (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
+
+;; Strip legacy `exp.` module/import prefixes from historical git revisions before the lib/ flatten.
+(def- strip-legacy-exp ((src str)) -> str
+  (s/replace-all (s/replace-all src "(module exp." "(module ") "(import exp." "(import "))
+
+;; Read one baseline file from `--base-lib` or `git show <base-rev>:lib/<name>` (falling back to historical `lib/exp/`).
+(def- load-base-src ((base-rev str) (base-lib str) (name str)) -> str (!fs-ro !exec)
+  (strip-legacy-exp
+    (if (not (equal base-lib ""))
+      (let ((p (cat base-lib "/" name)))
+        (read-file (if (sh/file-p p) p (cat base-lib "/exp/" name))))
+      (let ((r (sh/exec-timeout 30 nil (list "git" "show" (cat base-rev ":lib/" name)) nil)))
+        (if (fx= (at r 0) 0) (at r 1)
+          (run 30 (list "git" "show" (cat base-rev ":lib/exp/" name))))))))
+
+;; Rewrite module and internal import names of the baseline triad into `os_ref*_base`.
+(def- rename-base-src ((src str) (name str)) -> str
+  (let* ((s0 (cond ((equal name "os_ref.aln")
+                    (s/replace-all (s/replace-all src "(module os_ref\n" "(module os_ref_base\n")
+                                   "(module os_ref " "(module os_ref_base "))
+                   ((equal name "os_ref_ipc.aln")
+                    (s/replace-all (s/replace-all src "(module os_ref_ipc\n" "(module os_ref_ipc_base\n")
+                                   "(module os_ref_ipc " "(module os_ref_ipc_base "))
+                   ((equal name "os_ref_life.aln")
+                    (s/replace-all (s/replace-all src "(module os_ref_life\n" "(module os_ref_life_base\n")
+                                   "(module os_ref_life " "(module os_ref_life_base "))
+                   (t src)))
+         (s1 (s/replace-all (s/replace-all s0 "(import os_ref " "(import os_ref_base ")
+                            "(import os_ref)" "(import os_ref_base)"))
+         (s2 (s/replace-all (s/replace-all s1 "(import os_ref_ipc " "(import os_ref_ipc_base ")
+                            "(import os_ref_ipc)" "(import os_ref_ipc_base)")))
+    (s/replace-all (s/replace-all s2 "(import os_ref_life " "(import os_ref_life_base ")
+                   "(import os_ref_life)" "(import os_ref_life_base)")))
+
+;; Lowercase ASCII letters in `text` so even escaped uppercase module symbols are caught.
+(def- ascii-lower-loop ((text str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len text)) (apply cat (reverse acc))
+    (let* ((b (byte text i))
+           (ch (if (and (fx>= b 65) (fx<= b 90))
+                 (sub "abcdefghijklmnopqrstuvwxyz" (fx- b 65) (fx- b 64))
+                 (sub text i (fx+ i 1)))))
+      (ascii-lower-loop text (fx+ i 1) (cons ch acc)))))
+
+;; Lowercase ASCII letters in a symbol name.
+(def- ascii-lower ((text str)) -> str
+  (ascii-lower-loop text 0 nil))
+
+;; True when `mod-name` is an unsuffixed `os_ref` or `os_ref_*` module reference.
+(def- unsuffixed-os-ref-p ((mod-name str)) -> bool
+  (and (or (equal mod-name "os_ref") (s/starts-with mod-name "os_ref_"))
+       (not (s/ends-with mod-name "_base"))))
+
+;; Recursively reject any unsuffixed `(import os_ref...)` form in a parsed AST.
+(def- check-base-imports ((forms (list any)) (file str)) -> nil
+  (if (null forms) nil
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (ascii-lower (str (car f))) "import") (pairp (cdr f)))
+        (let ((dep (ascii-lower (str (cadr f)))))
+          (if (unsuffixed-os-ref-p dep)
+            (error (cat "baseline " file " contains unsuffixed import: " dep)))))
+      (if (pairp f) (check-base-imports f file))
+      (check-base-imports (cdr forms) file))))
+
+;; Parse rewritten baseline source with `parse-lisp`, verifying module name and zero unsuffixed imports.
+(def- verify-base-src ((src str) (file str) (want-mod str)) -> str
+  (let ((forms (parse-lisp src)))
+    (if (not (and (pairp forms) (null (cdr forms)) (pairp (car forms))
+                  (equal (ascii-lower (str (car (car forms)))) "module")
+                  (pairp (cdr (car forms)))
+                  (equal (ascii-lower (str (cadr (car forms)))) want-mod)))
+      (error (cat "baseline " file " failed module header check (expected " want-mod ")")))
+    (check-base-imports (cdr (cdr (car forms))) file)
+    src))
+
+;; Copy one regular file from `src` to `dst` via read-file/write-file (never symlinks).
+(def- copy-file ((src str) (dst str)) -> nil (!fs-ro !fs)
+  (write-file dst (read-file src))
+  nil)
+
+;; Return the filename component after the last `/`.
+(def- base-name ((path str)) -> str
+  (let ((parts (s/split-char path "/")))
+    (if (null parts) path (car (reverse parts)))))
+
+;; Copy a list of support modules from `cand-lib` into `dst-lib`.
+(def- copy-fixed ((cand-exp str) (dst-exp str) (names (list str))) -> nil (!fs-ro !fs)
+  (if (null names) nil
+    (progn
+      (copy-file (cat cand-exp "/" (car names)) (cat dst-exp "/" (car names)))
+      (copy-fixed cand-exp dst-exp (cdr names)))))
+
+;; Copy all candidate `os_ref*.aln` modules (including `os_ref_index.aln`) into `dst-lib`.
+(def- copy-cand-os-ref ((paths (list str)) (dst-exp str)) -> nil (!fs-ro !fs)
+  (if (null paths) nil
+    (let* ((p (s/trim (car paths))) (bn (base-name p)))
+      (if (and (not (equal p "")) (not (s/ends-with bn "_base.aln")))
+        (copy-file p (cat dst-exp "/" bn)))
+      (copy-cand-os-ref (cdr paths) dst-exp))))
+
+;; Emit the thin compiled driver wiring baseline and candidate `KernelOps` into the diff core. The candidate
+;; trap additionally requires its maintained held-frame index (whenever one is attached) to equal a rebuild
+;; after every transition, and a post-suite probe fails closed if the candidate stops maintaining that index.
+(def- driver-source () -> str
+  (cat "(import os_ref_base :as rb)\n"
+       "(import os_ref_life_base :as lb)\n"
+       "(import os_ref :as rc)\n"
+       "(import os_ref_life :as lc)\n"
+       "(import os_ref_index :as ci)\n"
+       "(import os_sys :as y)\n"
+       "(import str :as s)\n"
+       "(import os_ref_index_diff_core :as core)\n"
+       "(import os_ref_w16_spec :as spec)\n"
+       "(export xa-cli-main)\n\n"
+       "(def- print-stats ((ks (list str)) (m (map str i64))) -> nil !io\n"
+       "  (if (null ks) nil\n"
+       "    (progn (print (cat \"  \" (car ks) \"=\" (str (get m (car ks)))))\n"
+       "           (print-stats (cdr ks) m))))\n\n"
+       "(def- cand-trap ((k any) (p y/Principal) (op str) (args (vec any))) -> (vec any)\n"
+       "  (let ((r (lc/ref-trap k p op args)))\n"
+       "    (if (mapp (at r 0))\n"
+       "      (let ((fo (ci/frame-index (at r 0))))\n"
+       "        (if (and (not (null (at fo 0))) (not (equal (at fo 0) (at fo 1))))\n"
+       "          (error (cat \"DIFF [held-frame] op=\" op \" maintained index drifted from a rebuild\")))))\n"
+       "    r))\n\n"
+       "(def- frame-index-live-p () -> bool\n"
+       "  (let* ((st (at (rc/ref-boot 1 0 nil) 1))\n"
+       "         (a (cand-trap st (rc/ref-principal-of st \"shell\") \"mem_alloc_pages\" (vec 2 \"fo\" \"x\")))\n"
+       "         (c (cand-trap (at a 0) (rc/ref-principal-of (at a 0) \"init\") \"domain_begin_crash\" (vec \"shell\")))\n"
+       "         (fo (ci/frame-index (at c 0))))\n"
+       "    (and (at a 1) (at c 1) (equal (ci/held-frames (at a 0)) (map \"f1\" t \"f2\" t))\n"
+       "         (mapp (at fo 0)) (equal (at fo 0) (at fo 1)) (equal (ci/held-frames (at c 0)) (map)))))\n\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((args (cdr (sys-argv)))\n"
+       "         (ops (if (fx>= (length args) 1) (int (car args)) 100000))\n"
+       "         (seed (if (fx>= (length args) 2) (int (cadr args)) 20261206))\n"
+       "         (ob (core/make-kernelops \"base\" rb/ref-boot spec/spec-trap lb/ref-drain\n"
+       "                                  rb/ref-mint-slot rb/ref-default-manifest rb/ref-principal-of))\n"
+       "         (oc (core/make-kernelops \"cand\" rc/ref-boot cand-trap lc/ref-drain\n"
+       "                                  rc/ref-mint-slot rc/ref-default-manifest rc/ref-principal-of))\n"
+       "         (t0 (sys-time-ns))\n"
+       "         (stats (core/run-diff-suite ob oc ops seed))\n"
+       "         (dt-ms (/ (fx- (sys-time-ns) t0) 1000000))\n"
+       "         (ft (get-or stats \"fuzz_transitions\" 0))\n"
+       "         (tt (get-or stats \"total_transitions\" 0)))\n"
+       "    (if (or (fx< ft ops) (fx< tt ft))\n"
+       "      (error (cat \"invalid transition counts: requested=\" (str ops) \" fuzz=\" (str ft) \" total=\" (str tt))))\n"
+       "    (if (not (frame-index-live-p)) (error \"DIFF [held-frame] candidate no longer maintains its held-frame index\"))\n"
+       "    (print (cat \"PASS os_ref_index_diff: diffs=0 requested_ops=\" (str ops) \" seed=\" (str seed)\n"
+       "                \" fuzz_transitions=\" (str ft) \" total_transitions=\" (str tt) \" held_frame_shadow=checked\"\n"
+       "                \" w16_probe_steps=\" (str (w16-probe)) \" w16_probe_steps_unindexed=\" (str (w16-probe-unindexed))\n"
+       "                \" elapsed_ms=\" (str dt-ms)))\n"
+       "    (print-stats (s/sort-strings (map-keys stats)) stats)\n"
+       "    0))\n"
+       (w16-probe-source)))
+
+;; Generated module sources below write each double quote as a single quote (they contain no quote forms).
+(def- unquote-src ((src str)) -> str
+  (s/replace-all src "'" "\""))
+
+;; Source of `os_ref_w16_spec`: the pre-index baseline trap plus the W16 frame rules, each computed by a plain scan
+;; of the authoritative tables, so the indexed candidate is still checked against an independent reference.
+(def- spec-source () -> str
+  "(module os_ref_w16_spec
+  (export spec-trap)
+  (import os_sys :as y)
+  (import os_ref_base :as rb)
+  (import os_ref_life_base :as lb)
+
+  ;; Live-frame quota: limits.dom_frames capped at the frame table, else half the table.
+  (def- frame-quota ((st (map str any))) -> i64
+    (let* ((lim (get st 'limits')) (n (get lim 'frames')) (q (get-or lim 'dom_frames' nil)))
+      (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))))
+
+  ;; Pending-reservation cap: limits.dom_xfers capped at the queue bound, else half of it.
+  (def- xfer-quota ((st (map str any))) -> i64
+    (let* ((lim (get st 'limits')) (n (get lim 'queue')) (q (get-or lim 'dom_xfers' nil)))
+      (if (and (fixnump q) (fx>= q 0)) (if (fx< q n) q n) (fx/ (fx+ n 1) 2))))
+
+  ;; Tombstone of dom on frame fr as #(incarnation last-generation-held), or nil.
+  (def- tomb-of ((fr (map str any)) (dom str)) -> any
+    (get-or (get-or fr 'tombs' (map)) dom nil))
+
+  ;; True when fr is charged to dom: owned or staged by it, or queued with dom as the sender of its last move.
+  (def- charged-p ((fr (map str any)) (dom str)) -> bool
+    (let ((s (get fr 'state')) (t1 (tomb-of fr dom)))
+      (or (and (equal (get fr 'owner') dom) (or (equal s 'owned') (equal s 'staged')))
+          (and (equal s 'queued') (vecp t1) (fx= (at t1 1) (fx- (get fr 'moves') 1))))))
+
+  ;; Frames charged to dom, by a full scan of the frame table.
+  (def- custody ((st (map str any)) (dom str)) -> i64
+    (map-fold (lambda ((c i64) (fid str) (fr (map str any))) -> i64 (if (charged-p fr dom) (fx+ c 1) c))
+              0 (get st 'frames')))
+
+  ;; Pending reservations sent by dom, by a full scan of the reservation table.
+  (def- pending ((st (map str any)) (dom str)) -> i64
+    (map-fold (lambda ((c i64) (k str) (x (map str any))) -> i64 (if (equal (get x 'src') dom) (fx+ c 1) c))
+              0 (get st 'xfers')))
+
+  ;; Canonical frame id of handle h, or an empty string (malformed handles keep the baseline verdict).
+  (def- canon-fid ((h str)) -> str
+    (let* ((fid (y/os-handle-fid h))
+           (n (if (and (fx>= (len fid) 2) (fx= (byte fid 0) 102)) (string-to-number (sub fid 1 (len fid))) -1)))
+      (if (and (fixnump n) (fx>= n 1) (fx>= (y/os-handle-gen h) 0) (equal fid (cat 'f' (str n)))) fid '')))
+
+  ;; Verdict for a handle whose frame is absent or foreign: ERR_MOVED for a tombstoned former owner presenting a
+  ;; generation it held, else one uniform ERR_PERM; empty when the caller owns the frame or the handle is malformed.
+  (def- foreign-err ((st (map str any)) (p y/Principal) (h str)) -> str
+    (let* ((fid (canon-fid h)) (me (y/principal-dom p))
+           (fr (if (equal fid '') nil (get-or (get st 'frames') fid nil))))
+      (cond ((equal fid '') '')
+            ((and (mapp fr) (equal (get fr 'owner') me)) '')
+            (t (let* ((t1 (if (mapp fr) (tomb-of fr me) nil))
+                      (kept (if (and (vecp t1) (fx= (at t1 0) (y/principal-gen p))) (at t1 1) -1)))
+                 (if (and (fx>= kept 0) (fx<= (y/os-handle-gen h) kept))
+                   (y/os-err 'ERR_MOVED' (cat 'handle ' h ' used after move'))
+                   (y/os-err 'ERR_PERM' (cat 'frame handle ' h ' is not held by caller'))))))))
+
+  ;; Handle verdict of a frame op once the principal and framed_ro gates (and for sends the sender slot) passed.
+  (def- handle-err ((st (map str any)) (p y/Principal) (op str) (args (vec any))) -> str
+    (cond ((and (or (equal op 'frame_read') (equal op 'mem_unmap') (equal op 'ipc_release_frame'))
+                (fx= (len args) 1) (stringp (at args 0)))
+           (foreign-err st p (at args 0)))
+          ((and (or (equal op 'ipc_send_move') (equal op 'ipc_reserve_move')) (fx= (len args) 3)
+                (stringp (at args 0)) (stringp (at args 1)) (stringp (at args 2)))
+           (let ((chk (rb/ref-slot-check st p (at args 0) 8)))
+             (if (and (at chk 0) (equal (get (rb/ref-obj st (get (at chk 1) 'obj')) 'kind') 'ipc-chan'))
+               (foreign-err st p (at args 1))
+               '')))
+          (t '')))
+
+  ;; Quota or cap error that replaces a successful (or table-limited) baseline allocation, receive or reservation.
+  (def- limit-err ((st (map str any)) (p y/Principal) (op str) (args (vec any)) (r (vec any))) -> str
+    (let* ((dom (y/principal-dom p)) (e (if (at r 1) '' (at r 2))))
+      (cond ((and (or (equal op 'mem_alloc_pages') (equal op 'dma_alloc_pinned'))
+                  (or (equal e '') (equal e (y/os-err 'ERR_LIMIT' 'frame table full'))))
+             (let ((n (at args (if (equal op 'mem_alloc_pages') 0 1))) (q (frame-quota st)) (used (custody st dom)))
+               (if (fx<= (fx+ used n) q) ''
+                 (y/os-err 'ERR_LIMIT' (cat dom ' holds ' (str used) ' of its ' (str q) ' frames')))))
+            ((and (equal op 'ipc_recv') (at r 1) (stringp (at r 2)) (fx> (fx+ (custody st dom) 1) (frame-quota st)))
+             (y/os-err 'ERR_LIMIT' (cat dom ' holds ' (str (custody st dom)) ' of its ' (str (frame-quota st)) ' frames')))
+            ((and (equal op 'ipc_reserve_move') (fx>= (pending st dom) (xfer-quota st))
+                  (or (equal e '') (equal e (y/os-err 'ERR_LIMIT' 'effect queue full'))
+                      (equal e (y/os-err 'ERR_LIMIT' 'ipc sequence exhausted'))))
+             (y/os-err 'ERR_LIMIT' 'sender holds its quota of pending reservations'))
+            (t ''))))
+
+  ;; After a send or commit by incarnation gen, tombstone the previous owner of every frame whose owner changed
+  ;; as #(gen previous-moves); crash reclaims tombstone nobody (the dead incarnation can never trap again).
+  (def- tomb-frames ((pre (map str any)) (post (map str any)) (op str) (gen i64)) -> (map str any)
+    (let ((f0 (get pre 'frames')) (f1 (get post 'frames')))
+      (if (or (eq f0 f1) (not (or (equal op 'ipc_send_move') (equal op 'ipc_commit_detach')))) post
+        (put post 'frames'
+             (map-fold (lambda ((acc (map str any)) (fid str) (fr (map str any))) -> (map str any)
+                         (let ((old (get-or f0 fid nil)))
+                           (if (and (mapp old) (not (equal (get old 'owner') (get fr 'owner'))))
+                             (put acc fid (put fr 'tombs' (put (get-or old 'tombs' (map)) (get old 'owner') (vec gen (get old 'moves')))))
+                             acc)))
+                       f1 f1)))))
+
+  ;; Baseline trap with the W16 rules applied around it; every failure returns the input state.
+  (def spec-trap ((k any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (if (not (and (mapp k) (has k 'boot_id') (equal (rb/ref-principal-err k p) '')
+                  (not (and (get k 'ro') (not (lb/ref-ro-allowed-p op))))))
+      (lb/ref-trap k p op args)
+      (let ((he (handle-err k p op args)))
+        (if (not (equal he '')) (vec k nil he)
+          (let* ((r (lb/ref-trap k p op args)) (le (limit-err k p op args r)))
+            (cond ((not (equal le '')) (vec k nil le))
+                  ((at r 1) (vec (tomb-frames k (at r 0) op (y/principal-gen p)) t (at r 2)))
+                  (t r))))))))
+")
+
+;; Driver functions for the W16 lockstep probe: a scripted trace through the spec baseline and the candidate that
+;; must hit every new rule (quota, foreign and former-owner probes, the reservation cap, crash tombstones).
+(def- w16-probe-source () -> str
+  (unquote-src "
+(def- w16-code ((r (vec any))) -> str
+  (if (at r 1) 'OK' (y/os-err-code (at r 2))))
+
+(def- w16-step ((ps (vec any)) (dom str) (op str) (args (vec any)) (want str)) -> (vec any)
+  (let* ((sb (at ps 0)) (sc (at ps 1)) (p (rb/ref-principal-of sb dom))
+         (rb (spec/spec-trap sb p op args)) (rc (cand-trap sc p op args)))
+    (if (not (and (equal (at rb 1) (at rc 1)) (equal (at rb 2) (at rc 2))))
+      (error (cat 'DIFF [w16] step=' (str (at ps 2)) ' op=' op ' dom=' dom ' base=' (str (at rb 2)) ' cand=' (str (at rc 2)))))
+    (if (not (equal (del (at rb 0) '_cap_index') (del (at rc 0) '_cap_index')))
+      (error (cat 'DIFF [w16] step=' (str (at ps 2)) ' op=' op ' state mismatch')))
+    (if (not (equal (w16-code rb) want))
+      (error (cat 'W16 PROBE FAIL step=' (str (at ps 2)) ' op=' op ' dom=' dom ' want ' want ' got ' (str (at rb 2)))))
+    (vec (at rb 0) (at rc 0) (fx+ (at ps 2) 1) (at rb 2))))
+
+(def- w16-steps ((ps (vec any)) (steps (list any))) -> (vec any)
+  (if (null steps) ps
+    (let ((x (car steps))) (w16-steps (w16-step ps (at x 0) (at x 1) (at x 2) (at x 3)) (cdr steps)))))
+
+(def- w16-repeat ((ps (vec any)) (dom str) (op str) (args (vec any)) (n i64)) -> (vec any)
+  (if (fx= n 0) ps (w16-repeat (w16-step ps dom op args 'OK') dom op args (fx- n 1))))
+
+(def- w16-reserve ((ps (vec any)) (dom str) (slot str) (dst str) (i i64) (end i64)) -> (vec any)
+  (if (fx> i end) ps
+    (w16-reserve (w16-step ps dom 'ipc_reserve_move' (vec slot (cat 'f' (str i) '@0') dst) 'OK') dom slot dst (fx+ i 1) end)))
+
+(def- w16-run ((drop bool)) -> i64
+  (let* ((sb (at (rb/ref-boot 7 0 nil) 1)) (sc0 (at (rc/ref-boot 7 0 nil) 1)) (sc (if drop (del sc0 '_cap_index') sc0))
+         (p0 (w16-repeat (vec sb sc 0 nil) 'sandbox' 'mem_alloc_pages' (vec 16 'hog' 'h') 8))
+         (p1 (w16-steps p0 (list (vec 'sandbox' 'mem_alloc_pages' (vec 1 'hog' 'h') 'ERR_LIMIT')
+                                 (vec 'sandbox' 'mem_unmap' (vec 'f128@0') 'OK')
+                                 (vec 'sandbox' 'mem_alloc_pages' (vec 2 'hog' 'h') 'ERR_LIMIT')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 2 'sh' 's') 'OK')
+                                 (vec 'shell' 'ipc_send_move' (vec 'c7' 'f129@0' 'ramfs') 'OK')
+                                 (vec 'sandbox' 'frame_read' (vec 'f129@0') 'ERR_PERM')
+                                 (vec 'sandbox' 'frame_read' (vec 'f129@1') 'ERR_PERM')
+                                 (vec 'shell' 'frame_read' (vec 'f128@0') 'ERR_PERM')
+                                 (vec 'sandbox' 'frame_read' (vec 'f128@0') 'ERR_MOVED')
+                                 (vec 'sandbox' 'frame_read' (vec 'f9999@0') 'ERR_PERM')
+                                 (vec 'shell' 'frame_read' (vec 'f129@0') 'ERR_MOVED')
+                                 (vec 'shell' 'frame_read' (vec 'f129@1') 'ERR_PERM')
+                                 (vec 'shell' 'frame_read' (vec 'f1@0') 'ERR_PERM')
+                                 (vec 'ramfs' 'ipc_recv' (vec 'c4') 'OK')
+                                 (vec 'ramfs' 'ipc_send_move' (vec 'c4' 'f129@1' 'shell') 'OK')
+                                 (vec 'shell' 'ipc_recv' (vec 'c7') 'OK')
+                                 (vec 'shell' 'mem_unmap' (vec 'f129@2') 'OK')
+                                 (vec 'ramfs' 'frame_read' (vec 'f129@1') 'ERR_MOVED')
+                                 (vec 'ramfs' 'frame_read' (vec 'f129@2') 'ERR_PERM')
+                                 (vec 'shell' 'frame_read' (vec 'f129@0') 'ERR_MOVED')
+                                 (vec 'shell' 'frame_read' (vec 'f129@2') 'ERR_MOVED')
+                                 (vec 'sandbox' 'ipc_release_frame' (vec 'f129@2') 'ERR_PERM')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 16 'sh' 's') 'OK')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 16 'sh' 's') 'OK'))))
+         (p2 (w16-reserve p1 'shell' 'c7' 'ramfs' 130 161))
+         (p3 (w16-steps p2 (list (vec 'shell' 'ipc_reserve_move' (vec 'c7' 'f162@0' 'ramfs') 'ERR_LIMIT')
+                                 (vec 'shell' 'ipc_send_move' (vec 'c7' 'f162@0' 'ramfs') 'OK')
+                                 (vec 'ramfs' 'mem_alloc_pages' (vec 1 'rf' 'r') 'OK')
+                                 (vec 'ramfs' 'ipc_reserve_move' (vec 'c4' 'f163@0' 'shell') 'OK')
+                                 (vec 'sandbox' 'frame_read' (vec 'f130@0') 'ERR_PERM')
+                                 (vec 'shell' 'frame_read' (vec 'f130@0') 'ERR_MOVED')
+                                 (vec 'shell' 'ipc_abort_move' (vec 'x:f130@0') 'OK')
+                                 (vec 'shell' 'ipc_reserve_move' (vec 'c7' 'f130@1' 'ramfs') 'OK')
+                                 (vec 'init' 'domain_begin_crash' (vec 'shell') 'OK')
+                                 (vec 'ramfs' 'frame_read' (vec 'f131@0') 'ERR_PERM')
+                                 (vec 'init' 'domain_begin_crash' (vec 'sandbox') 'OK')
+                                 (vec 'init' 'domain_begin_recovery' (vec 'sandbox') 'OK')
+                                 (vec 'init' 'domain_finish_respawn' (vec 'sandbox') 'OK')
+                                 (vec 'sandbox' 'frame_read' (vec 'f1@0') 'ERR_PERM')
+                                 (vec 'sandbox' 'frame_read' (vec 'f1@1') 'ERR_PERM')
+                                 (vec 'ramfs' 'frame_read' (vec 'f1@0') 'ERR_PERM')
+                                 (vec 'sandbox' 'mem_alloc_pages' (vec 16 'hog' 'h') 'OK')))))
+    (fx+ (at p3 2) (w16-inflight drop))))
+
+(def- w16-inflight ((drop bool)) -> i64
+  (let* ((sb (at (rb/ref-boot 8 0 nil) 1)) (sc0 (at (rc/ref-boot 8 0 nil) 1)) (sc (if drop (del sc0 '_cap_index') sc0))
+         (p0 (w16-repeat (vec sb sc 0 nil) 'shell' 'mem_alloc_pages' (vec 16 'sh' 's') 8))
+         (p1 (w16-steps p0 (list (vec 'shell' 'mem_alloc_pages' (vec 1 'sh' 's') 'ERR_LIMIT')
+                                 (vec 'shell' 'ipc_send_move' (vec 'c7' 'f1@0' 'ramfs') 'OK')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 1 'sh' 's') 'ERR_LIMIT')
+                                 (vec 'shell' 'ipc_reserve_move' (vec 'c7' 'f2@0' 'ramfs') 'OK')
+                                 (vec 'shell' 'ipc_commit_detach' (vec 'x:f2@0') 'OK')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 1 'sh' 's') 'ERR_LIMIT')
+                                 (vec 'shell' 'frame_read' (vec 'f2@0') 'ERR_MOVED'))))
+         (p2 (w16-repeat p1 'ramfs' 'mem_alloc_pages' (vec 16 'rf' 'r') 8))
+         (p3 (w16-steps p2 (list (vec 'ramfs' 'ipc_recv' (vec 'c4') 'ERR_LIMIT')
+                                 (vec 'ramfs' 'mem_unmap' (vec 'f129@0') 'OK')
+                                 (vec 'ramfs' 'ipc_recv' (vec 'c4') 'OK')
+                                 (vec 'ramfs' 'ipc_recv' (vec 'c4') 'ERR_LIMIT')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 1 'sh' 's') 'OK')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 1 'sh' 's') 'ERR_LIMIT')
+                                 (vec 'init' 'domain_begin_crash' (vec 'shell') 'OK')
+                                 (vec 'init' 'domain_begin_recovery' (vec 'shell') 'OK')
+                                 (vec 'init' 'domain_finish_respawn' (vec 'shell') 'OK')
+                                 (vec 'shell' 'frame_read' (vec 'f2@0') 'ERR_PERM')
+                                 (vec 'shell' 'mem_alloc_pages' (vec 16 'sh' 's') 'OK')
+                                 (vec 'ramfs' 'mem_unmap' (vec 'f130@0') 'OK')
+                                 (vec 'ramfs' 'ipc_recv' (vec 'c4') 'OK'))))
+         (p4 (w16-step p3 'nic' 'cap_derive' (vec 'c3' 'kernel' 8 0 '' '') 'OK'))
+         (p5 (w16-step p4 'kernel' 'mem_alloc_pages' (vec 1 'k' 'k') 'OK'))
+         (kh (at (at p5 3) 0))
+         (p6 (w16-step p5 'kernel' 'ipc_reserve_move' (vec (at p4 3) kh 'ramfs') 'OK'))
+         (p7 (w16-steps p6 (list (vec 'init' 'domain_begin_crash' (vec 'ramfs') 'OK')
+                                 (vec 'kernel' 'ipc_commit_detach' (vec (at p6 3)) 'OK')
+                                 (vec 'kernel' 'frame_read' (vec kh) 'ERR_MOVED')
+                                 (vec 'nic' 'frame_read' (vec kh) 'ERR_PERM')))))
+    (at p7 2)))
+
+(def- w16-probe () -> i64
+  (w16-run nil))
+
+(def- w16-probe-unindexed () -> i64
+  (w16-run t))
+"))
+
+;; Stage baseline + candidate modules and compile the native lockstep diff binary.
+(def- stage-and-run ((work str) (opts (map str any))) -> i64 (!fs-ro !fs !exec !io)
+  (let* ((base-rev (get opts "base_rev")) (base-lib (get opts "base_lib"))
+         (cand-lib (get opts "cand_lib")) (ops (get opts "ops")) (seed (get opts "seed"))
+         (lib-dir (cat work "/lib")))
+    (if (not (sh/mkdir-p lib-dir)) (error (cat "failed to create " lib-dir)))
+    (copy-fixed cand-lib lib-dir '("str.aln" "json.aln" "json_scan.aln" "os_sys.aln" "os_vfs.aln"))
+    (let ((found (s/split-lines (run 15 (list "find" cand-lib "-maxdepth" "1" "-type" "f" "-name" "os_ref*.aln")))))
+      (copy-cand-os-ref found lib-dir))
+    (write-file (cat lib-dir "/os_ref_base.aln")
+                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref.aln") "os_ref.aln")
+                                 "os_ref.aln" "os_ref_base"))
+    (write-file (cat lib-dir "/os_ref_ipc_base.aln")
+                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref_ipc.aln") "os_ref_ipc.aln")
+                                 "os_ref_ipc.aln" "os_ref_ipc_base"))
+    (write-file (cat lib-dir "/os_ref_life_base.aln")
+                (verify-base-src (rename-base-src (load-base-src base-rev base-lib "os_ref_life.aln") "os_ref_life.aln")
+                                 "os_ref_life.aln" "os_ref_life_base"))
+    (copy-file "tests/os_ref_index_diff_core.aln" (cat lib-dir "/os_ref_index_diff_core.aln"))
+    (write-file (cat lib-dir "/os_ref_w16_spec.aln") (unquote-src (spec-source)))
+    (let ((drv-src (cat work "/diff_driver.aln")) (drv-bin (cat work "/diff_driver")))
+      (write-file drv-src (driver-source))
+      (let ((clog (run 180 (list "./build/alien" "-O2" "--lib-dir" lib-dir "--file" drv-src "--out-elf" drv-bin))))
+        (if (not (equal (s/trim clog) "")) (print (s/trim clog))))
+      (let ((res (sh/exec-timeout 600 nil (list drv-bin (str ops) (str seed)) nil)))
+        (if (not (equal (at res 1) "")) (print (s/trim (at res 1))))
+        (if (not (equal (at res 2) "")) (print (s/trim (at res 2))))
+        (at res 0)))))
+
+;; Create a fresh unique staging subdirectory inside `parent` without ever removing `parent`.
+(def- run-in-work-subdir ((parent str) (opts (map str any))) -> i64 (!fs-ro !fs !exec !io !try)
+  (if (not (sh/mkdir-p parent)) (error (cat "failed to create " parent)))
+  (let* ((stage (s/trim (run 15 (list "mktemp" "-d" "--" (cat parent "/os-ref-diff.XXXXXX")))))
+         (keep (get opts "keep")))
+    (if (equal stage "") (error (cat "mktemp -d failed under " parent)))
+    (if keep
+      (progn (print (cat "keeping staging dir: " stage)) (stage-and-run stage opts))
+      (let* ((tr (xa-try (lambda () (stage-and-run stage opts))))
+             (_rm (sh/rm-rf stage)))
+        (if (eq (at tr 0) 'ok) (at tr 1) (error (at tr 1)))))))
+
+;; Parse CLI arguments into an options map.
+(def- parse-args ((xs (list str)) (opts (map str any))) -> (map str any)
+  (if (null xs) opts
+    (let ((a (car xs)))
+      (cond ((and (equal a "--base-rev") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "base_rev" (cadr xs))))
+            ((and (equal a "--base-lib") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "base_lib" (cadr xs))))
+            ((and (equal a "--cand-lib") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "cand_lib" (cadr xs))))
+            ((and (equal a "--ops") (pairp (cdr xs)))
+             (let ((n (s/parse-pos-int (cadr xs))))
+               (if (null n) (error (cat "--ops must be a positive integer: " (cadr xs)))
+                 (parse-args (cddr xs) (put opts "ops" n)))))
+            ((and (equal a "--seed") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "seed" (int (cadr xs)))))
+            ((and (equal a "--work") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "work" (cadr xs))))
+            ((equal a "--keep-work") (parse-args (cdr xs) (put opts "keep" t)))
+            (t (error (cat "unknown argument: " a)))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((defaults (map "base_rev" "12edc5a6a" "base_lib" "" "cand_lib" "lib"
+                        "ops" 100000 "seed" 20261206 "work" "" "keep" nil))
+         (opts (parse-args (cdr (sys-argv)) defaults))
+         (work (get opts "work")))
+    (cond
+      ((not (equal work "")) (run-in-work-subdir work opts))
+      ((get opts "keep")
+       (let ((d (sh/mktemp-dir "os-ref-diff")))
+         (if (null d) (error "mktemp-dir failed"))
+         (print (cat "keeping staging dir: " d))
+         (stage-and-run d opts)))
+      (t (sh/with-temp-dir "os-ref-diff" (lambda (d) (stage-and-run d opts)))))))

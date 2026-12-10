@@ -1,0 +1,258 @@
+;;; tests/touch/test_touch_mvc_sync.aln -- Full-stack real-time AlienPic sync
+;;; test unifying mvc Phase 2A (MvcRepo delta-replicated DiskDb + defmodel
+;;; + StreamBroker SSE actor) with pure touch.mvc SSE/delta sync across 3
+;;; concurrent clients (iOS 26, Android 15, Web/Wasm PWA).
+;;;
+;;; Run with:
+;;;   ./build/alien --acr --strict-types --lib-dir lib --file tests/touch/test_touch_mvc_sync.aln --run main
+
+(import result :as res)
+(import db.store :as db)
+(import db.types :as dbt)
+(import web.html :as wh)
+(import mvc.core :as mvcc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.types :as mt)
+(import mvc.stream :as ms)
+(import touch.mvc :as mmvc)
+
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Shared AlienMVC model persisted in delta-replicated MvcRepo.
+(mdl/defmodel AlienPicComment
+  (:table-id 31)
+  (:pk id i64 :auto t :expose t)
+  (:col photo-id i64 :permit () :expose t :index :ordered)
+  (:col author-id i64 :permit () :expose t)
+  (:col body str :permit (create) :expose t :validate ((required) (length 1 280))))
+
+(mig/defmigration m-001-alienpic-comments
+  (:version 1)
+  (:schema-key "alienpic:comments:v1")
+  (:up (lambda ((tx db/DbTxn)) -> (res/Result db/DbTxn dbt/DbErr)
+         (db/db-txn-create-table tx (alienpiccomment-schema)))))
+
+;; Wrap an encoded AlienPicDelta JSON payload inside a zero-XSS SafeHtmlFragment.
+(def- delta->frag ((d mmvc/AlienPicDelta)) -> wh/SafeHtmlFragment
+  (let ((txt (mmvc/encode-alienpic-delta d)))
+    (match (wh/safehtml-to-fragment
+             (wh/html-sb-finish
+               (wh/html-sb-close
+                 (wh/html-sb-text
+                   (wh/html-sb-open (wh/html-builder-new) 'span) txt))))
+      ((res/Ok f) f)
+      ((res/Err e) (error (cat "frag: " e))))))
+
+;; Build a validated mvc.types/StreamOp for AlienPic channel "alienpic:feed".
+(def- make-delta-op ((seq i64) (d mmvc/AlienPicDelta)) -> mt/StreamOp
+  (let ((tgt (cat "u-photo-" (str (mmvc/alienpicdelta-photo-id d)))))
+    (match (mt/stream-op-make "alienpic:feed" seq (mt/StreamUpdate) tgt (delta->frag d))
+      ((res/Ok op) op)
+      ((res/Err e) (error (cat "stream-op: " e))))))
+
+;; Collector message forwarding StreamSubEvent to test coordinator.
+(data ClientEv
+  (CEv (cid i64) (ev ms/StreamSubEvent)))
+
+(def- client-loop ((cid i64) (parent (pid ClientEv))) -> bool !actors
+  (recv-match
+    ((ms/SubOp op)
+     (send parent (CEv cid (ms/SubOp op)))
+     (client-loop cid parent))
+    ((ms/SubResync mn)
+     (send parent (CEv cid (ms/SubResync mn)))
+     (client-loop cid parent))
+    ((ms/SubRevoked)
+     (send parent (CEv cid (ms/SubRevoked)))
+     t)
+    ((ms/SubStop)
+     (send parent (CEv cid (ms/SubStop)))
+     t)
+    ((:after 10000) t)))
+
+(def- spawn-client ((cid i64)) -> (pid ms/StreamSubEvent) !actors
+  (let (((me (pid ClientEv)) (self)))
+    (spawn (lambda () -> bool (client-loop cid me)) nil)))
+
+(def- next-client-sse ((cid i64) (db-gen i64)) -> str !actors
+  (recv-match
+    ((CEv i ev) :when (= i cid)
+     (match ev
+       ((ms/SubOp op) (ms/stream-op->sse-bytes op db-gen))
+       ((ms/SubResync mn) (ms/stream-resync->sse-bytes "alienpic:feed" mn))
+       ((ms/SubRevoked) (ms/stream-revoked-sse-bytes))
+       ((ms/SubStop) "")))
+    ((:after 2000) "TIMEOUT")))
+
+;; Client-side replicated AlienPic feed state driven purely by SSE frames.
+(struct ClientState
+  (cur mmvc/TouchSyncCursor)
+  (likes i64)
+  (comments i64)
+  (follows i64)
+  (last-body str))
+
+(def- apply-sse ((st ClientState) (sse-raw str)) -> ClientState
+  (let* ((ev (mmvc/parse-mvc-sse-frame sse-raw))
+         (adv (mmvc/sync-cursor-advance (clientstate-cur st) ev))
+         (c1 (car adv))
+         (do-apply (cdr adv)))
+    (if (not do-apply)
+      (make-clientstate c1 (clientstate-likes st) (clientstate-comments st)
+                        (clientstate-follows st) (clientstate-last-body st))
+      (match ev
+        ((mmvc/SyncOp _ _ _ _ _ pl)
+         (match (mmvc/decode-alienpic-delta pl)
+           ((res/None) (make-clientstate c1 (clientstate-likes st) (clientstate-comments st)
+                                         (clientstate-follows st) (clientstate-last-body st)))
+           ((res/Some d)
+            (let ((k (mmvc/alienpicdelta-kind d)))
+              (cond
+                ((equal k "like")
+                 (make-clientstate c1 (+ (clientstate-likes st) (mmvc/alienpicdelta-value d))
+                                   (clientstate-comments st) (clientstate-follows st)
+                                   (clientstate-last-body st)))
+                ((equal k "comment")
+                 (make-clientstate c1 (clientstate-likes st) (+ (clientstate-comments st) 1)
+                                   (clientstate-follows st) (mmvc/alienpicdelta-body d)))
+                ((equal k "follow")
+                 (make-clientstate c1 (clientstate-likes st) (clientstate-comments st)
+                                   (+ (clientstate-follows st) (mmvc/alienpicdelta-value d))
+                                   (clientstate-last-body st)))
+                (t (make-clientstate c1 (clientstate-likes st) (clientstate-comments st)
+                                     (clientstate-follows st) (clientstate-last-body st))))))))
+        (_ (make-clientstate c1 (clientstate-likes st) (clientstate-comments st)
+                             (clientstate-follows st) (clientstate-last-body st)))))))
+
+(def- mint-and-attach ((brk ms/StreamBroker) (tok str) (uid i64) (sid str)
+                        (after-seq i64) (pid (pid ms/StreamSubEvent))) -> i64 (!io !actors)
+  (match (ms/stream-grant-make tok uid 1 sid "alienpic:feed" after-seq 100 30)
+    ((res/Err e) (error (cat "grant-make: " e)))
+    ((res/Ok g)
+     (let ((_m (ms/stream-grant-mint brk g 100)))
+       (match (ms/stream-attach brk
+                (ms/make-streamattachreq tok uid 1 sid "alienpic:feed" 100) pid)
+         ((res/Err e) (error (cat "attach: " e)))
+         ((res/Ok id) id))))))
+
+(def- drain-n ((cid i64) (n i64) (db-gen i64) (st ClientState)) -> ClientState !actors
+  (if (<= n 0)
+    st
+    (let ((sse (next-client-sse cid db-gen)))
+      (drain-n cid (- n 1) db-gen (apply-sse st sse)))))
+
+(def main () -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((ddb0 (match (mig/disk-db-create "" "1122334455667788" (mig/DurableMemory) 0)
+                 ((res/Ok d) d)
+                 ((res/Err e) (error (cat "disk-db-create: " (str e))))))
+         (mr (mig/migrate-up! ddb0 (list (m-001-alienpic-comments)) 1700001000))
+         (repo (match (mdl/mvc-repo-start (car mr) (list (alienpiccomment-table-meta)) 2 nil)
+                 ((res/Ok r) r)
+                 ((res/Err e) (error (cat "repo-start: " (mvcc/repo-err-msg e))))))
+         (brk (ms/stream-broker-start 16 128))
+         ;; Persist one validated comment row via shared defmodel + MvcRepo.
+         (raw-p (mvcc/rawparams-from-pairs (list (cons "body" "Europa sky looks surreal!"))))
+         (perm (match (alienpiccomment-permit-create raw-p)
+                 ((res/Ok p) p)
+                 ((res/Err _) (mvcc/permitted-empty))))
+         (cs (alienpiccomment-changeset-create perm 13 4))
+         (_okcs (chk "valid comment changeset" (mvcc/changeset-valid cs)))
+         (saved (match (alienpiccomment-create! repo cs)
+                  ((res/Ok c) c)
+                  ((res/Err e) (error (cat "comment-create: " (mvcc/repo-err-msg e))))))
+         (_okbody (chk "MvcRepo persisted comment body"
+                       (equal (alienpiccomment-body saved) "Europa sky looks surreal!")))
+         (rcnt (match (mdl/repo-count repo 31)
+                 ((res/Ok n) n)
+                 ((res/Err e) (error (cat "repo-count: " (mvcc/repo-err-msg e))))))
+         (_okcnt (chk "MvcRepo row count == 1" (= rcnt 1)))
+         (db-gen 1)
+         ;; Attach 3 simultaneous clients: iOS 26 (cid=1), Android 15 (cid=2), Web PWA (cid=3).
+         (p-ios (spawn-client 1))
+         (p-and (spawn-client 2))
+         (p-web (spawn-client 3))
+         (_id1 (mint-and-attach brk "tok-ios-10000000001" 101 "sid-ios" 0 p-ios))
+         (_id2 (mint-and-attach brk "tok-and-10000000002" 102 "sid-and" 0 p-and))
+         (_id3 (mint-and-attach brk "tok-web-10000000003" 103 "sid-web" 0 p-web))
+         ;; Publish 3 real-time deltas: like(+1), comment("Europa sky looks surreal!"), follow(+1).
+         (d1 (mmvc/make-alienpicdelta "like" 13 101 1 ""))
+         (d2 (mmvc/make-alienpicdelta "comment" 13 4 1 (alienpiccomment-body saved)))
+         (d3 (mmvc/make-alienpicdelta "follow" 13 102 1 ""))
+         (_p1 (ms/stream-publish brk (make-delta-op 1 d1)))
+         (_p2 (ms/stream-publish brk (make-delta-op 2 d2)))
+         (_p3 (ms/stream-publish brk (make-delta-op 3 d3)))
+         (s0 (make-clientstate (mmvc/sync-cursor-init "alienpic:feed" 0 db-gen) 0 0 0 ""))
+         (s-ios (drain-n 1 3 db-gen s0))
+         (s-and (drain-n 2 3 db-gen s0))
+         (s-web (drain-n 3 3 db-gen s0))
+         ;; Verify idempotent duplicate drop, keepalive, and fail-closed gap resync on pure cursor.
+         (dup-sse (ms/stream-op->sse-bytes (make-delta-op 2 d2) db-gen))
+         (s-ios-dup (apply-sse s-ios dup-sse))
+         (ka-sse (ms/stream-keepalive-bytes))
+         (s-ios-ka (apply-sse s-ios-dup ka-sse))
+         (gap-sse (ms/stream-op->sse-bytes (make-delta-op 9 d1) db-gen))
+         (s-ios-gap (apply-sse s-ios-ka gap-sse))
+         ;; Late-joining 4th device (Case C replay from seq 1 -> replays ops 2 & 3 automatically!).
+         (p-late (spawn-client 4))
+         (_id4 (mint-and-attach brk "tok-late-1000000004" 104 "sid-late" 1 p-late))
+         (s-late (drain-n 4 2 db-gen
+                   (make-clientstate (mmvc/sync-cursor-init "alienpic:feed" 1 db-gen) 1 0 0 "")))
+         ;; Live session revocation on Web client -> delivers SyncRevoked SSE frame!
+         (_rev (ms/stream-revoke brk 103 2 "sid-web" 5000))
+         (rev-sse (next-client-sse 3 db-gen))
+         (s-web-rev (apply-sse s-web rev-sse))
+         (_sb (ms/stream-broker-stop brk))
+         (_sr (mdl/mvc-repo-stop repo)))
+    (if (and (chk "iOS converged" (and (= (clientstate-likes s-ios) 1)
+                                       (= (clientstate-comments s-ios) 1)
+                                       (= (clientstate-follows s-ios) 1)
+                                       (equal (clientstate-last-body s-ios) "Europa sky looks surreal!")
+                                       (= (mmvc/touchsynccursor-last-seq (clientstate-cur s-ios)) 3)))
+             (chk "Android converged identically"
+                  (and (= (clientstate-likes s-and) 1)
+                       (= (clientstate-comments s-and) 1)
+                       (= (clientstate-follows s-and) 1)
+                       (equal (clientstate-last-body s-and) "Europa sky looks surreal!")))
+             (chk "Web PWA converged identically"
+                  (and (= (clientstate-likes s-web) 1)
+                       (= (clientstate-comments s-web) 1)
+                       (= (clientstate-follows s-web) 1)
+                       (equal (clientstate-last-body s-web) "Europa sky looks surreal!")))
+             (chk "duplicate SSE op dropped idempotently" (= (clientstate-comments s-ios-dup) 1))
+             (chk "keepalive SSE preserved cursor"
+                  (not (mmvc/touchsynccursor-needs-resync (clientstate-cur s-ios-ka))))
+             (chk "sequence gap triggers fail-closed resync"
+                  (mmvc/touchsynccursor-needs-resync (clientstate-cur s-ios-gap)))
+             (chk "late device caught up via Case-C ring replay"
+                  (and (= (clientstate-likes s-late) 1)
+                       (= (clientstate-comments s-late) 1)
+                       (= (clientstate-follows s-late) 1)
+                       (= (mmvc/touchsynccursor-last-seq (clientstate-cur s-late)) 3)))
+             (chk "session revoke delivered SyncRevoked"
+                  (mmvc/touchsynccursor-needs-resync (clientstate-cur s-web-rev)))
+             ;; Adversarial SSE/JSON hardening tests (w5-mvc-sse-fuzz closure)
+             (chk "reject embedded NUL byte in SSE"
+                  (match (mmvc/parse-mvc-sse-frame (cat "event: mvc-op\ndata: {\"ch\":\"a\"" (bytes-byte 0) "}\n\n"))
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject trailing garbage on integer seq"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":12abc,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject >15 digit overflowing seq"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":99999999999999999999,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject negative seq"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":-1,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject invalid JSON escape \\x"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"ch\":\"a\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"\\x41\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject spoofed key inside nested string value"
+                  (match (mmvc/parse-mvc-sse-frame "event: mvc-op\ndata: {\"h\":\"{\\\"ch\\\":\\\"spoof\\\"}\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\"}\n\n")
+                    ((mmvc/SyncInvalid _) t) (_ nil)))
+             (chk "reject unterminated quote in delta"
+                  (match (mmvc/decode-alienpic-delta "{\"k\":\"like\",\"p\":1,\"u\":1,\"v\":1,\"b\":\"unterminated}")
+                    ((res/None) t) (_ nil))))
+      (progn (print "[PASS] test_touch_mvc_sync: MvcRepo + StreamBroker + 3-platform SSE sync + adversarial fuzz OK") 42)
+      1)))

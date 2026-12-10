@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 Feature B: a checked literal must supply every required key.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type Config (record (:host str) (:port Port) (:tls (? bool)) (:timeout :opt i64)))
+(def main () -> i64 (let (((c Config) (map ':host "h" ':tls nil))) (get c ':port)))

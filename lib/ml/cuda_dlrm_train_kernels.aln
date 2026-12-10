@@ -1,0 +1,1054 @@
+;;; lib/ml/cuda_dlrm_train_kernels.aln -- Shared PTX primitives and fused small-K / output-backward kernels for DLRM training.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Emits zero-spill, 0-stack sm_80/sm_90 PTX:
+;;;   * Shared PTX emission primitives (header, params, fail-closed guards, scalar/vec4/vec128 loads & stores,
+;;;     2D vectorized tile setup, SMEM column reduction) imported by ml.cuda_dlrm_train_fused (zero duplication).
+;;;   * dlrm-smallk-bias-relu: fused Y[B, N] = max(0, X[B, K] @ W[N, K]^T + bias[N]) for small K <= 32
+;;;     (e.g. DLRM dense_arch.0 K=13) with 32x64 SMEM tiling, max.NaN.f32 ReLU, and 128-bit coalesced stores.
+;;;   * dlrm-out-bwd-relu-colsum (+ dlrm-out-bwd-final): fuses output-layer dW_out, dH_last, last-hidden
+;;;     ReLU backward dZ, and deterministic split-row FP32 db_last reduction in one 128-bit vectorized pass.
+
+(module ml.cuda_dlrm_train_kernels
+  (import ml.cuda_dlrm_fused :as df)
+  (export ptx-ins ptx-cat-lines ptx-rg ptx-decl-params ptx-head ptx-load-params ptx-guard ptx-elem-align-checks
+          ptx-addr ptx-ld-elem ptx-st-elem ptx-ld-elem4 ptx-ld-vec128 ptx-st-vec128 ptx-ld-smem-vec128
+          ptx-zero-fregs ptx-st-smem-fregs ptx-shfl-reduce32
+          ptx-vec2d-setup ptx-smem-col-reduce ptx-module-for
+          dlrm-out-bwd-relu-colsum-name dlrm-out-bwd-relu-colsum-threads dlrm-out-bwd-relu-colsum-grid
+          dlrm-out-bwd-relu-colsum-entry dlrm-out-bwd-relu-colsum-ptx dlrm-out-bwd-relu-colsum-ptx-for
+          dlrm-out-bwd-final-name dlrm-out-bwd-final-threads dlrm-out-bwd-final-grid
+          dlrm-out-bwd-final-entry dlrm-out-bwd-final-ptx dlrm-out-bwd-final-ptx-for
+          dlrm-smallk-bias-relu-name dlrm-smallk-bias-relu-threads dlrm-smallk-bias-relu-grid
+          dlrm-smallk-bias-relu-entry dlrm-smallk-bias-relu-ptx dlrm-smallk-bias-relu-ptx-for
+          dlrm-copy-cols-name dlrm-copy-cols-threads dlrm-copy-cols-grid
+          dlrm-copy-cols-entry dlrm-copy-cols-ptx dlrm-copy-cols-ptx-for
+          ptx-emit-tc-di-bwd)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared PTX emission primitives (zero bra.uni, zero stack, zero spill)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ceiling division of positive a by positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Fails closed when dt is not a supported floating dtype.
+  (def- check-dt! ((who str) (dt sym)) -> bool
+    (if (df/dlrm-dt-ok-p dt) t (error (cat who ": unsupported dtype " (str dt)))))
+
+  ;; Formats one indented PTX instruction line.
+  (def ptx-ins ((s str)) -> str (cat "  " s ";"))
+
+  ;; Tail accumulator for ptx-cat-lines.
+  (def- cat-acc ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) acc (cat-acc (cdr xs) (append (car xs) acc))))
+
+  ;; Flattens a list of line lists in order.
+  (def ptx-cat-lines ((xs (list (list str)))) -> (list str) (cat-acc (reverse xs) nil))
+
+  ;; Formats a list of raw PTX instructions into indented lines.
+  (def- map-ins ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (ptx-ins (car xs)) (map-ins (cdr xs)))))
+
+  ;; Joins entry line lists into a PTX module for target arch ("sm_80" -> PTX 7.1, "sm_90" -> PTX 8.0).
+  (def ptx-module-for ((arch str) (entries (list (list str)))) -> str
+    (let* ((ver (if (equal arch "sm_90") ".version 8.0" ".version 7.1"))
+           (tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80")))
+      (cat (string-join (append (list ver tgt ".address_size 64" "") (ptx-cat-lines entries)) "\n") "\n")))
+
+  ;; Register name %<pfx><i>.
+  (def ptx-rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  ;; Declares slice (ptr + len) and scalar (u32) PTX kernel parameters.
+  (def ptx-decl-params ((ps (list any))) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cons (if (eq k 'u32)
+                (cat ".param .u32 p_" n)
+                (cat ".param .u64 p_" n ", .param .u64 p_" n "_len"))
+              (ptx-decl-params (cdr ps))))))
+
+  ;; Emits .visible .entry header, register declarations, and optional aligned shared memory.
+  (def ptx-head ((name str) (params (list str)) (threads i64) (smem i64)) -> (list str)
+    (append
+      (list (cat ".visible .entry " name "(" (string-join params ", ") ")")
+            (cat ".maxntid " (str threads) ", 1, 1")
+            "{"
+            "  .reg .pred %p<32>;"
+            "  .reg .b16 %h<8>;"
+            "  .reg .b32 %r<96>;"
+            "  .reg .b64 %rd<40>;"
+            "  .reg .f32 %f<48>;")
+      (if (fx> smem 0) (list (cat "  .shared .align 16 .b8 dt_smem[" (str smem) "];")) nil)
+      (if (fx> smem 0) (list (ptx-ins "mov.u32 %r94, dt_smem") (ptx-ins "mov.b16 %h7, 0"))
+        (list (ptx-ins "mov.b16 %h7, 0")))))
+
+  ;; Loads slice pointers into %rd1.. with element counts into %rd20.. and u32 scalars into %r80..
+  (def ptx-load-params ((ps (list any)) (rd i64) (ru i64)) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (if (eq k 'u32)
+          (cons (ptx-ins (cat "ld.param.u32 " (ptx-rg "r" ru) ", [p_" n "]"))
+                (ptx-load-params (cdr ps) rd (fx+ ru 1)))
+          (let ((reg (ptx-rg "rd" rd)))
+            (append (list (ptx-ins (cat "ld.param.u64 " reg ", [p_" n "]"))
+                          (ptx-ins (cat "cvta.to.global.u64 " reg ", " reg))
+                          (ptx-ins (cat "ld.param.u64 " (ptx-rg "rd" (fx+ rd 19)) ", [p_" n "_len]")))
+                    (ptx-load-params (cdr ps) (fx+ rd 1) ru)))))))
+
+  ;; Or-s %p28 when %rd28 exceeds u32 max (2^32 - 1).
+  (def- ovf-lines () -> (list str)
+    (list (ptx-ins "setp.gt.u64 %p29, %rd28, 4294967295") (ptx-ins "or.pred %p28, %p28, %p29")))
+
+  ;; Multiplies %rd28 by each remaining u32 factor register or immediate.
+  (def- factor-lines ((fs (list str))) -> (list str)
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (append (if (equal (sub f 0 1) "%")
+                  (list (ptx-ins (cat "cvt.u64.u32 %rd29, " f)) (ptx-ins "mul.lo.u64 %rd28, %rd28, %rd29"))
+                  (list (ptx-ins (cat "mul.lo.u64 %rd28, %rd28, " f))))
+                (ovf-lines)
+                (factor-lines (cdr fs))))))
+
+  ;; Emits %rd28 = product of fs (u32 registers or integer immediates).
+  (def- product-lines ((fs (list str))) -> (list str)
+    (let ((f0 (car fs)))
+      (append (if (equal (sub f0 0 1) "%")
+                (list (ptx-ins (cat "cvt.u64.u32 %rd28, " f0)))
+                (list (ptx-ins (cat "mov.u64 %rd28, " f0))))
+              (factor-lines (cdr fs)))))
+
+  ;; Or-s %p28 for every (len-reg . factors) need whose factor list equals fs and whose slice is short.
+  (def- cmp-lines ((fs (list str)) (needs (list any))) -> (list str)
+    (cond ((null needs) nil)
+          ((equal (cdr (car needs)) fs)
+           (append (list (ptx-ins (cat "setp.lt.u64 %p29, " (car (car needs)) ", %rd28"))
+                         (ptx-ins "or.pred %p28, %p28, %p29"))
+                   (cmp-lines fs (cdr needs))))
+          (t (cmp-lines fs (cdr needs)))))
+
+  ;; True when fs is structurally equal to a member of done.
+  (def- seen-p ((fs (list str)) (done (list (list str)))) -> bool
+    (cond ((null done) nil) ((equal fs (car done)) t) (t (seen-p fs (cdr done)))))
+
+  ;; Emits each distinct factor product once and checks every slice length needing it.
+  (def- need-lines ((needs (list any)) (done (list (list str)))) -> (list str)
+    (cond ((null needs) nil)
+          ((seen-p (cdr (car needs)) done) (need-lines (cdr needs) done))
+          (t (let ((fs (cdr (car needs))))
+               (append (product-lines fs) (cmp-lines fs needs) (need-lines (cdr needs) (cons fs done)))))))
+
+  ;; Emits each extra bound check (whose last instruction sets %p29) or-ed into %p28.
+  (def- extra-lines ((xs (list (list str)))) -> (list str)
+    (if (null xs) nil
+      (append (map-ins (car xs)) (list (ptx-ins "or.pred %p28, %p28, %p29")) (extra-lines (cdr xs)))))
+
+  ;; Fail-closed CTA-uniform launch guard: traps unless blockDim == (256, 1, 1), gridDim.z == 1,
+  ;; all slices meet element counts, all products < 2^32, and all extra scalar/grid bounds hold.
+  (def ptx-guard ((needs (list any)) (extra (list (list str)))) -> (list str)
+    (append (list (ptx-ins "mov.u32 %r92, %ntid.x") (ptx-ins "setp.ne.u32 %p28, %r92, 256")
+                  (ptx-ins "mov.u32 %r92, %ntid.y") (ptx-ins "setp.ne.u32 %p29, %r92, 1") (ptx-ins "or.pred %p28, %p28, %p29")
+                  (ptx-ins "mov.u32 %r92, %ntid.z") (ptx-ins "setp.ne.u32 %p29, %r92, 1") (ptx-ins "or.pred %p28, %p28, %p29")
+                  (ptx-ins "mov.u32 %r92, %nctaid.z") (ptx-ins "setp.ne.u32 %p29, %r92, 1") (ptx-ins "or.pred %p28, %p28, %p29"))
+            (need-lines needs nil)
+            (extra-lines extra)
+            (list (ptx-ins "@%p28 trap"))))
+
+  ;; Extra guard checks trapping (719) when any slice pointer is not aligned to its element size (4B f32, 2B bf16/f16).
+  (def ptx-elem-align-checks ((ptrs (list any))) -> (list (list str))
+    (if (null ptrs) nil
+      (let* ((p (car ptrs))
+             (m (if (eq (cdr p) 'f32) "3" "1")))
+        (cons (list (cat "and.b64 %rd28, " (car p) ", " m) "setp.ne.u64 %p29, %rd28, 0")
+              (ptx-elem-align-checks (cdr ptrs))))))
+
+  ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
+  (def ptx-addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
+    (list (ptx-ins (cat "mul.wide.u32 " out ", " idx ", " (str esz)))
+          (ptx-ins (cat "add.u64 " out ", " out ", " base))))
+
+  ;; Cached (.nc) scalar global load of element idx from base (dtype dt) into f32 dst (clobbers %rd32, %h0).
+  (def ptx-ld-elem ((dt sym) (dst str) (base str) (idx str)) -> (list str)
+    (append (ptx-addr "%rd32" base idx (if (eq dt 'f32) 4 2))
+            (cond
+              ((eq dt 'f32) (list (ptx-ins (cat "ld.global.nc.f32 " dst ", [%rd32]"))))
+              ((eq dt 'bf16) (list (ptx-ins "ld.global.nc.b16 %h0, [%rd32]")
+                                   (ptx-ins (cat "mov.b32 " dst ", {%h7, %h0}"))))
+              (t (list (ptx-ins "ld.global.nc.b16 %h0, [%rd32]")
+                       (ptx-ins (cat "cvt.f32.f16 " dst ", %h0")))))))
+
+  ;; Stores f32 register src into element idx of global slice base (dtype dt; clobbers %rd33, %h1).
+  (def ptx-st-elem ((dt sym) (base str) (idx str) (src str)) -> (list str)
+    (append (ptx-addr "%rd33" base idx (if (eq dt 'f32) 4 2))
+            (if (eq dt 'f32)
+              (list (ptx-ins (cat "st.global.f32 [%rd33], " src)))
+              (list (ptx-ins (cat "cvt.rn." (str dt) ".f32 %h1, " src))
+                    (ptx-ins "st.global.b16 [%rd33], %h1")))))
+
+  ;; Unpacks one b32 pair of 16-bit elements into two f32 registers (clobbers %h0..1).
+  (def- unpack-h2 ((dt sym) (rsrc str) (fa str) (fb str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ptx-ins (cat "mov.b32 {%h0, %h1}, " rsrc))
+            (ptx-ins (cat "mov.b32 " fa ", {%h7, %h0}"))
+            (ptx-ins (cat "mov.b32 " fb ", {%h7, %h1}")))
+      (list (ptx-ins (cat "mov.b32 {%h0, %h1}, " rsrc))
+            (ptx-ins (cat "cvt.f32.f16 " fa ", %h0"))
+            (ptx-ins (cat "cvt.f32.f16 " fb ", %h1")))))
+
+  ;; Packs two f32 registers into one b32 pair of 16-bit elements (clobbers %h0..1).
+  (def- pack-h2 ((dt sym) (fa str) (fb str) (rdst str)) -> (list str)
+    (let ((op (if (eq dt 'bf16) "cvt.rn.bf16.f32" "cvt.rn.f16.f32")))
+      (list (ptx-ins (cat op " %h0, " fa))
+            (ptx-ins (cat op " %h1, " fb))
+            (ptx-ins (cat "mov.b32 " rdst ", {%h0, %h1}")))))
+
+  ;; Vectorized 4-element cached load from 4-aligned idx into f0..f3 (clobbers %rd32, %r90..91, %h0..1).
+  (def ptx-ld-elem4 ((dt sym) (f0 str) (f1 str) (f2 str) (f3 str) (base str) (idx str)) -> (list str)
+    (append (ptx-addr "%rd32" base idx (if (eq dt 'f32) 4 2))
+            (if (eq dt 'f32)
+              (list (ptx-ins (cat "ld.global.nc.v4.f32 {" f0 ", " f1 ", " f2 ", " f3 "}, [%rd32]")))
+              (ptx-cat-lines
+                (list (list (ptx-ins "ld.global.nc.v2.u32 {%r90, %r91}, [%rd32]"))
+                      (unpack-h2 dt "%r90" f0 f1)
+                      (unpack-h2 dt "%r91" f2 f3))))))
+
+  ;; 128-bit cached load from 16B-aligned ptr into f[base..base+V-1] (V=4 f32, V=8 bf16/f16; clobbers %r90..93, %h0..1).
+  (def ptx-ld-vec128 ((dt sym) (ptr str) (fbase i64)) -> (list str)
+    (if (eq dt 'f32)
+      (list (ptx-ins (cat "ld.global.nc.v4.f32 {" (ptx-rg "f" fbase) ", " (ptx-rg "f" (fx+ fbase 1)) ", "
+                          (ptx-rg "f" (fx+ fbase 2)) ", " (ptx-rg "f" (fx+ fbase 3)) "}, [" ptr "]")))
+      (ptx-cat-lines
+        (list (list (ptx-ins (cat "ld.global.nc.v4.u32 {%r90, %r91, %r92, %r93}, [" ptr "]")))
+              (unpack-h2 dt "%r90" (ptx-rg "f" fbase) (ptx-rg "f" (fx+ fbase 1)))
+              (unpack-h2 dt "%r91" (ptx-rg "f" (fx+ fbase 2)) (ptx-rg "f" (fx+ fbase 3)))
+              (unpack-h2 dt "%r92" (ptx-rg "f" (fx+ fbase 4)) (ptx-rg "f" (fx+ fbase 5)))
+              (unpack-h2 dt "%r93" (ptx-rg "f" (fx+ fbase 6)) (ptx-rg "f" (fx+ fbase 7)))))))
+
+  ;; 128-bit shared-memory load from 16B-aligned addr into f[base..base+V-1] (V=4 f32, V=8 bf16/f16).
+  (def ptx-ld-smem-vec128 ((dt sym) (addr str) (fbase i64)) -> (list str)
+    (if (eq dt 'f32)
+      (list (ptx-ins (cat "ld.shared.v4.f32 {" (ptx-rg "f" fbase) ", " (ptx-rg "f" (fx+ fbase 1)) ", "
+                          (ptx-rg "f" (fx+ fbase 2)) ", " (ptx-rg "f" (fx+ fbase 3)) "}, [" addr "]")))
+      (ptx-cat-lines
+        (list (list (ptx-ins (cat "ld.shared.v4.u32 {%r90, %r91, %r92, %r93}, [" addr "]")))
+              (unpack-h2 dt "%r90" (ptx-rg "f" fbase) (ptx-rg "f" (fx+ fbase 1)))
+              (unpack-h2 dt "%r91" (ptx-rg "f" (fx+ fbase 2)) (ptx-rg "f" (fx+ fbase 3)))
+              (unpack-h2 dt "%r92" (ptx-rg "f" (fx+ fbase 4)) (ptx-rg "f" (fx+ fbase 5)))
+              (unpack-h2 dt "%r93" (ptx-rg "f" (fx+ fbase 6)) (ptx-rg "f" (fx+ fbase 7)))))))
+
+  ;; 128-bit store from f[base..base+V-1] to 16B-aligned ptr (V=4 f32, V=8 bf16/f16; clobbers %r90..93, %h0..1).
+  (def ptx-st-vec128 ((dt sym) (ptr str) (fbase i64)) -> (list str)
+    (if (eq dt 'f32)
+      (list (ptx-ins (cat "st.global.v4.f32 [" ptr "], {" (ptx-rg "f" fbase) ", " (ptx-rg "f" (fx+ fbase 1)) ", "
+                          (ptx-rg "f" (fx+ fbase 2)) ", " (ptx-rg "f" (fx+ fbase 3)) "}")))
+      (ptx-cat-lines
+        (list (pack-h2 dt (ptx-rg "f" fbase) (ptx-rg "f" (fx+ fbase 1)) "%r90")
+              (pack-h2 dt (ptx-rg "f" (fx+ fbase 2)) (ptx-rg "f" (fx+ fbase 3)) "%r91")
+              (pack-h2 dt (ptx-rg "f" (fx+ fbase 4)) (ptx-rg "f" (fx+ fbase 5)) "%r92")
+              (pack-h2 dt (ptx-rg "f" (fx+ fbase 6)) (ptx-rg "f" (fx+ fbase 7)) "%r93")
+              (list (ptx-ins (cat "st.global.v4.u32 [" ptr "], {%r90, %r91, %r92, %r93}")))))))
+
+  ;; Zeroes f[base..base+n-1].
+  (def ptx-zero-fregs ((base i64) (n i64)) -> (list str)
+    (if (fx<= n 0) nil
+      (cons (ptx-ins (cat "mov.f32 " (ptx-rg "f" base) ", 0f00000000")) (ptx-zero-fregs (fx+ base 1) (fx- n 1)))))
+
+  ;; Stores f[base..base+n-1] to shared memory starting at byte addr %r95 + off.
+  (def ptx-st-smem-fregs ((base i64) (n i64) (off i64)) -> (list str)
+    (if (fx<= n 0) nil
+      (cons (ptx-ins (cat "st.shared.f32 [%r95+" (str off) "], " (ptx-rg "f" base)))
+            (ptx-st-smem-fregs (fx+ base 1) (fx- n 1) (fx+ off 4)))))
+
+  ;; Full-warp butterfly reduction of f32 register reg across 32 lanes (clobbers %f30).
+  (def ptx-shfl-reduce32 ((reg str)) -> (list str)
+    (list (ptx-ins (cat "shfl.sync.bfly.b32 %f30, " reg ", 16, 31, 0xffffffff"))
+          (ptx-ins (cat "add.rn.f32 " reg ", " reg ", %f30"))
+          (ptx-ins (cat "shfl.sync.bfly.b32 %f30, " reg ", 8, 31, 0xffffffff"))
+          (ptx-ins (cat "add.rn.f32 " reg ", " reg ", %f30"))
+          (ptx-ins (cat "shfl.sync.bfly.b32 %f30, " reg ", 4, 31, 0xffffffff"))
+          (ptx-ins (cat "add.rn.f32 " reg ", " reg ", %f30"))
+          (ptx-ins (cat "shfl.sync.bfly.b32 %f30, " reg ", 2, 31, 0xffffffff"))
+          (ptx-ins (cat "add.rn.f32 " reg ", " reg ", %f30"))
+          (ptx-ins (cat "shfl.sync.bfly.b32 %f30, " reg ", 1, 31, 0xffffffff"))
+          (ptx-ins (cat "add.rn.f32 " reg ", " reg ", %f30"))))
+
+  ;; Emits CTA-uniform 2D 128-bit vector eligibility check and lane/row setup; branches to lbl-sc on fallback.
+  ;; Sets %r10=col_base, %r11=tile_cols, %r12=nv, %r13=log2_nv, %r15=vcol, %r16=row_off, %r17=rstep,
+  ;; %r18=cur_r, %r19=col_elem, %rd15=step_bytes. Expects %r0=ctaid.x, %r1=tid, %r6=r_start, %r81=N.
+  (def ptx-vec2d-setup ((dt sym) (p0 str) (p1 str) (p2 str) (lbl-sc str)) -> (list str)
+    (let* ((v (if (eq dt 'f32) 4 8))
+           (vsh (if (eq dt 'f32) 2 3))
+           (esz (if (eq dt 'f32) 4 2)))
+      (list (ptx-ins "shl.b32 %r10, %r0, 8")
+            (ptx-ins "setp.ge.u32 %p1, %r10, %r81")
+            (ptx-ins (cat "@%p1 bra " lbl-sc))
+            (ptx-ins "sub.u32 %r11, %r81, %r10")
+            (ptx-ins "min.u32 %r11, %r11, 256")
+            (ptx-ins (cat "and.b32 %r22, %r81, " (str (fx- v 1))))
+            (ptx-ins "setp.ne.u32 %p1, %r22, 0")
+            (ptx-ins (cat "@%p1 bra " lbl-sc))
+            (ptx-ins (cat "setp.lt.u32 %p1, %r11, " (str v)))
+            (ptx-ins (cat "@%p1 bra " lbl-sc))
+            (ptx-ins (cat "and.b32 %r22, %r11, " (str (fx- v 1))))
+            (ptx-ins "setp.ne.u32 %p1, %r22, 0")
+            (ptx-ins (cat "@%p1 bra " lbl-sc))
+            (ptx-ins (cat "shr.u32 %r12, %r11, " (str vsh)))
+            (ptx-ins "sub.u32 %r14, %r12, 1")
+            (ptx-ins "and.b32 %r22, %r12, %r14")
+            (ptx-ins "setp.ne.u32 %p1, %r22, 0")
+            (ptx-ins (cat "@%p1 bra " lbl-sc))
+            (ptx-ins (cat "or.b64 %rd28, " p0 ", " p1))
+            (ptx-ins (cat "or.b64 %rd28, %rd28, " p2))
+            (ptx-ins "and.b64 %rd28, %rd28, 15")
+            (ptx-ins "setp.ne.u64 %p1, %rd28, 0")
+            (ptx-ins (cat "@%p1 bra " lbl-sc))
+            (ptx-ins "bfind.u32 %r13, %r12")
+            (ptx-ins "and.b32 %r15, %r1, %r14")
+            (ptx-ins "shr.u32 %r16, %r1, %r13")
+            (ptx-ins "mov.u32 %r17, 256")
+            (ptx-ins "shr.u32 %r17, %r17, %r13")
+            (ptx-ins "add.u32 %r18, %r6, %r16")
+            (ptx-ins (cat "shl.b32 %r19, %r15, " (str vsh)))
+            (ptx-ins "add.u32 %r19, %r19, %r10")
+            (ptx-ins "mul.wide.u32 %rd15, %r17, %r81")
+            (ptx-ins (cat "mul.lo.u64 %rd15, %rd15, " (str esz))))))
+
+  ;; Emits CTA SMEM column reduction over %r17 rows of stride %r11 floats at byte offset off -> dst[ctaid.y*N+col].
+  (def ptx-smem-col-reduce ((off i64) (dst-rd str) (lbl-lp str) (lbl-dn str)) -> (list str)
+    (list (ptx-ins "setp.ge.u32 %p1, %r1, %r11")
+          (ptx-ins (cat "@%p1 bra " lbl-dn))
+          (ptx-ins "mov.f32 %f0, 0f00000000")
+          (ptx-ins "mov.u32 %r23, 0")
+          (ptx-ins "mov.u32 %r24, %r1")
+          (cat lbl-lp ":")
+          (ptx-ins "setp.ge.u32 %p2, %r23, %r17")
+          (ptx-ins (cat "@%p2 bra " lbl-dn "_ST"))
+          (ptx-ins "shl.b32 %r25, %r24, 2")
+          (ptx-ins (cat "add.u32 %r25, %r25, " (str off)))
+          (ptx-ins "add.u32 %r95, %r94, %r25")
+          (ptx-ins "ld.shared.f32 %f1, [%r95]")
+          (ptx-ins "add.rn.f32 %f0, %f0, %f1")
+          (ptx-ins "add.u32 %r23, %r23, 1")
+          (ptx-ins "add.u32 %r24, %r24, %r11")
+          (ptx-ins (cat "bra " lbl-lp))
+          (cat lbl-dn "_ST:")
+          (ptx-ins "add.u32 %r26, %r10, %r1")
+          (ptx-ins "mad.lo.u32 %r9, %r3, %r81, %r26")
+          (ptx-ins "mul.wide.u32 %rd33, %r9, 4")
+          (ptx-ins (cat "add.u64 %rd33, %rd33, " dst-rd))
+          (ptx-ins "st.global.f32 [%rd33], %f0")
+          (cat lbl-dn ":")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel A: dlrm-out-bwd-relu-colsum (+ dlrm-out-bwd-final)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-out-bwd-relu-colsum for dtype dt.
+  (def dlrm-out-bwd-relu-colsum-name ((dt sym)) -> str
+    (let ((_d (check-dt! "dlrm-out-bwd-relu-colsum-name" dt)))
+      (cat "dlrm_out_bwd_relu_colsum_" (str dt))))
+
+  ;; Block thread count of dlrm-out-bwd-relu-colsum.
+  (def dlrm-out-bwd-relu-colsum-threads () -> i64 256)
+
+  ;; 2D grid dims (ceil(n/256), s, 1) for dlrm-out-bwd-relu-colsum.
+  (def dlrm-out-bwd-relu-colsum-grid ((n i64) (s i64)) -> (list i64)
+    (let ((gx (ceil-div n 256)))
+      (list (if (fx< gx 1) 1 gx) (if (fx< s 1) 1 s) 1)))
+
+  ;; Emits 2-element fused dW_out + ReLU backward + db_last on %f16, %f17 using packed W_out in wreg.
+  (def- emit-out-bwd-h2 ((dt sym) (rreg str) (wreg str) (k i64)) -> (list str)
+    (let ((fdb0 (ptx-rg "f" k)) (fdb1 (ptx-rg "f" (fx+ k 1)))
+          (fdw0 (ptx-rg "f" (fx+ 8 k))) (fdw1 (ptx-rg "f" (fx+ 9 k))))
+      (ptx-cat-lines
+        (list (unpack-h2 dt rreg "%f16" "%f17")
+              (unpack-h2 dt wreg "%f24" "%f25")
+              (list (ptx-ins (cat "fma.rn.f32 " fdw0 ", %f40, %f16, " fdw0))
+                    (ptx-ins "setp.gt.f32 %p3, %f16, 0f00000000")
+                    (ptx-ins "mul.rn.f32 %f16, %f40, %f24")
+                    (ptx-ins "selp.f32 %f16, %f16, 0f00000000, %p3")
+                    (ptx-ins (cat "add.rn.f32 " fdb0 ", " fdb0 ", %f16"))
+                    (ptx-ins (cat "fma.rn.f32 " fdw1 ", %f40, %f17, " fdw1))
+                    (ptx-ins "setp.gt.f32 %p3, %f17, 0f00000000")
+                    (ptx-ins "mul.rn.f32 %f17, %f40, %f25")
+                    (ptx-ins "selp.f32 %f17, %f17, 0f00000000, %p3")
+                    (ptx-ins (cat "add.rn.f32 " fdb1 ", " fdb1 ", %f17")))
+              (pack-h2 dt "%f16" "%f17" rreg)))))
+
+  ;; Emits 128-bit fused dW_out + ReLU backward + db_last load-compute-store step (0 spill).
+  (def- emit-out-bwd-vec-step ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (ptx-cat-lines
+        (list (ptx-ld-vec128 'f32 "%rd11" 16)
+              (emit-out-bwd-lanes 0 4)
+              (ptx-st-vec128 'f32 "%rd12" 16)))
+      (ptx-cat-lines
+        (list (list (ptx-ins "ld.global.nc.v4.u32 {%r90, %r91, %r92, %r93}, [%rd11]"))
+              (emit-out-bwd-h2 dt "%r90" "%r60" 0)
+              (emit-out-bwd-h2 dt "%r91" "%r61" 2)
+              (emit-out-bwd-h2 dt "%r92" "%r62" 4)
+              (emit-out-bwd-h2 dt "%r93" "%r63" 6)
+              (list (ptx-ins "st.global.v4.u32 [%rd12], {%r90, %r91, %r92, %r93}"))))))
+
+  ;; Emits V-element fused dW_out + ReLU backward + db_last lane updates for f32 (overwrites %f16.. with dZ).
+  (def- emit-out-bwd-lanes ((k i64) (v i64)) -> (list str)
+    (if (fx>= k v) nil
+      (let ((fh (ptx-rg "f" (fx+ 16 k))) (fw (ptx-rg "f" (fx+ 24 k)))
+            (fdb (ptx-rg "f" k)) (fdw (ptx-rg "f" (fx+ 8 k))))
+        (append (list (ptx-ins (cat "fma.rn.f32 " fdw ", %f40, " fh ", " fdw))
+                      (ptx-ins (cat "setp.gt.f32 %p3, " fh ", 0f00000000"))
+                      (ptx-ins (cat "mul.rn.f32 " fh ", %f40, " fw))
+                      (ptx-ins (cat "selp.f32 " fh ", " fh ", 0f00000000, %p3"))
+                      (ptx-ins (cat "add.rn.f32 " fdb ", " fdb ", " fh)))
+                (emit-out-bwd-lanes (fx+ k 1) v)))))
+
+  ;; PTX entry lines for dlrm-out-bwd-relu-colsum: 128-bit vectorized + scalar fallback.
+  (def dlrm-out-bwd-relu-colsum-entry ((dt sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-out-bwd-relu-colsum-entry" dt))
+           (ps (list (cons 'r "dlogit") (cons 'r "h") (cons 'r "w_out") (cons 'w "dz")
+                     (cons 'w "dw_part") (cons 'w "db_part")
+                     (cons 'u32 "m") (cons 'u32 "n") (cons 'u32 "s")))
+           (nm (dlrm-out-bwd-relu-colsum-name dt))
+           (v (if (eq dt 'f32) 4 8))
+           (vsh (if (eq dt 'f32) 2 3))
+           (esz (if (eq dt 'f32) 4 2))
+           (half-sm (fx* 256 (fx* v 4))))
+      (ptx-cat-lines
+        (list
+          (ptx-head nm (ptx-decl-params ps) 256 (fx* 2 half-sm))
+          (ptx-load-params ps 1 80)
+          (ptx-guard (list (list "%rd20" "%r80") (list "%rd21" "%r80" "%r81") (list "%rd22" "%r81")
+                           (list "%rd23" "%r80" "%r81") (list "%rd24" "%r82" "%r81") (list "%rd25" "%r82" "%r81"))
+                     (append (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.gt.u32 %p29, %r80, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r81, 0") (list "setp.gt.u32 %p29, %r81, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r82, 0") (list "setp.gt.u32 %p29, %r82, 65535")
+                                   (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, %r82")
+                                   (list "mov.u32 %r93, %nctaid.x" "mul.wide.u32 %rd28, %r93, 256"
+                                         "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29"))
+                             (ptx-elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt) (cons "%rd3" dt)
+                                                          (cons "%rd4" dt) (cons "%rd5" 'f32) (cons "%rd6" 'f32)))))
+          (list (ptx-ins "mov.u32 %r0, %ctaid.x") (ptx-ins "mov.u32 %r1, %tid.x") (ptx-ins "mov.u32 %r3, %ctaid.y")
+                (ptx-ins "add.u32 %r4, %r80, %r82") (ptx-ins "sub.u32 %r4, %r4, 1") (ptx-ins "div.u32 %r5, %r4, %r82")
+                (ptx-ins "mul.lo.u32 %r6, %r3, %r5") (ptx-ins "add.u32 %r7, %r6, %r5") (ptx-ins "min.u32 %r7, %r7, %r80"))
+          (ptx-vec2d-setup dt "%rd2" "%rd3" "%rd4" "L_OB_SCALAR")
+          (ptx-zero-fregs 0 v)
+          (ptx-zero-fregs 8 v)
+          (list (ptx-ins "setp.ge.u32 %p2, %r18, %r7")
+                (ptx-ins "@%p2 bra L_OB_V_SMEM")
+                (ptx-ins (cat "mul.wide.u32 %rd13, %r19, " (str esz)))
+                (ptx-ins "add.u64 %rd13, %rd3, %rd13"))
+          (if (eq dt 'f32)
+            (ptx-ld-vec128 'f32 "%rd13" 24)
+            (list (ptx-ins "ld.global.nc.v4.u32 {%r60, %r61, %r62, %r63}, [%rd13]")))
+          (list (ptx-ins "mad.lo.u32 %r20, %r18, %r81, %r19")
+                (ptx-ins (cat "mul.wide.u32 %rd14, %r20, " (str esz)))
+                (ptx-ins "add.u64 %rd11, %rd2, %rd14")
+                (ptx-ins "add.u64 %rd12, %rd4, %rd14")
+                "L_OB_V_LOOP:")
+          (ptx-ld-elem dt "%f40" "%rd1" "%r18")
+          (emit-out-bwd-vec-step dt)
+          (list (ptx-ins "add.u32 %r18, %r18, %r17")
+                (ptx-ins "add.u64 %rd11, %rd11, %rd15")
+                (ptx-ins "add.u64 %rd12, %rd12, %rd15")
+                (ptx-ins "setp.lt.u32 %p2, %r18, %r7")
+                (ptx-ins "@%p2 bra L_OB_V_LOOP")
+                "L_OB_V_SMEM:"
+                (ptx-ins (cat "shl.b32 %r21, %r15, " (str vsh)))
+                (ptx-ins "mad.lo.u32 %r21, %r16, %r11, %r21")
+                (ptx-ins "shl.b32 %r21, %r21, 2")
+                (ptx-ins "add.u32 %r95, %r94, %r21"))
+          (ptx-st-smem-fregs 0 v 0)
+          (ptx-st-smem-fregs 8 v half-sm)
+          (list (ptx-ins "bar.sync 0"))
+          (ptx-smem-col-reduce 0 "%rd6" "L_OB_V_RDB" "L_OB_V_EDB")
+          (ptx-smem-col-reduce half-sm "%rd5" "L_OB_V_RDW" "L_OB_V_EDW")
+          (list (ptx-ins "bra L_OB_DONE")
+                "L_OB_SCALAR:"
+                (ptx-ins "mad.lo.u32 %r2, %r0, 256, %r1")
+                (ptx-ins "setp.ge.u32 %p1, %r2, %r81")
+                (ptx-ins "@%p1 bra L_OB_DONE")
+                (ptx-ins "mov.f32 %f0, 0f00000000")
+                (ptx-ins "mov.f32 %f8, 0f00000000"))
+          (ptx-ld-elem dt "%f24" "%rd3" "%r2")
+          (list (ptx-ins "mad.lo.u32 %r8, %r6, %r81, %r2")
+                "L_OB_LOOP:"
+                (ptx-ins "setp.ge.u32 %p2, %r6, %r7")
+                (ptx-ins "@%p2 bra L_OB_ST"))
+          (ptx-ld-elem dt "%f40" "%rd1" "%r6")
+          (ptx-ld-elem dt "%f16" "%rd2" "%r8")
+          (list (ptx-ins "fma.rn.f32 %f8, %f40, %f16, %f8")
+                (ptx-ins "mul.rn.f32 %f32, %f40, %f24")
+                (ptx-ins "setp.gt.f32 %p3, %f16, 0f00000000")
+                (ptx-ins "selp.f32 %f32, %f32, 0f00000000, %p3")
+                (ptx-ins "add.rn.f32 %f0, %f0, %f32"))
+          (ptx-st-elem dt "%rd4" "%r8" "%f32")
+          (list (ptx-ins "add.u32 %r6, %r6, 1") (ptx-ins "add.u32 %r8, %r8, %r81") (ptx-ins "bra L_OB_LOOP")
+                "L_OB_ST:"
+                (ptx-ins "mad.lo.u32 %r9, %r3, %r81, %r2")
+                (ptx-ins "mul.wide.u32 %rd33, %r9, 4")
+                (ptx-ins "add.u64 %rd34, %rd33, %rd5") (ptx-ins "st.global.f32 [%rd34], %f8")
+                (ptx-ins "add.u64 %rd34, %rd33, %rd6") (ptx-ins "st.global.f32 [%rd34], %f0")
+                "L_OB_DONE:"
+                (ptx-ins "ret")
+                "}")))))
+
+  ;; Full PTX module for dlrm-out-bwd-relu-colsum targeting arch.
+  (def dlrm-out-bwd-relu-colsum-ptx-for ((arch str) (dt sym)) -> str
+    (ptx-module-for arch (list (dlrm-out-bwd-relu-colsum-entry dt))))
+
+  ;; Default sm_80 PTX module for dlrm-out-bwd-relu-colsum.
+  (def dlrm-out-bwd-relu-colsum-ptx ((dt sym)) -> str
+    (dlrm-out-bwd-relu-colsum-ptx-for "sm_80" dt))
+
+  ;; Entry name of dlrm-out-bwd-final for output weight dtype dt.
+  (def dlrm-out-bwd-final-name ((dt sym)) -> str
+    (let ((_d (check-dt! "dlrm-out-bwd-final-name" dt)))
+      (cat "dlrm_out_bwd_final_" (str dt))))
+
+  ;; Block thread count of dlrm-out-bwd-final.
+  (def dlrm-out-bwd-final-threads () -> i64 256)
+
+  ;; Grid dims (ceil(n/256), 1, 1) for dlrm-out-bwd-final.
+  (def dlrm-out-bwd-final-grid ((n i64)) -> (list i64)
+    (let ((gx (ceil-div n 256))) (list (if (fx< gx 1) 1 gx) 1 1)))
+
+  ;; PTX entry lines for dlrm-out-bwd-final: deterministic FP32 sum of dw_part -> dw_out (dt) and db_part -> db_out (f32).
+  (def dlrm-out-bwd-final-entry ((dt sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-out-bwd-final-entry" dt))
+           (ps (list (cons 'r "dw_part") (cons 'r "db_part") (cons 'w "dw_out") (cons 'w "db_out")
+                     (cons 'u32 "s") (cons 'u32 "n"))))
+      (ptx-cat-lines
+        (list
+          (ptx-head (dlrm-out-bwd-final-name dt) (ptx-decl-params ps) 256 0)
+          (ptx-load-params ps 1 80)
+          (ptx-guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r80" "%r81")
+                           (list "%rd22" "%r81") (list "%rd23" "%r81"))
+                     (append (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.gt.u32 %p29, %r80, 65535")
+                                   (list "setp.eq.u32 %p29, %r81, 0") (list "setp.gt.u32 %p29, %r81, 2147483647")
+                                   (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                                   (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216"
+                                         "or.pred %p28, %p28, %p29" "mul.wide.u32 %rd28, %r93, 256"
+                                         "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29"))
+                             (ptx-elem-align-checks (list (cons "%rd1" 'f32) (cons "%rd2" 'f32)
+                                                          (cons "%rd3" dt) (cons "%rd4" 'f32)))))
+          (list (ptx-ins "mov.u32 %r0, %ctaid.x") (ptx-ins "mov.u32 %r1, %tid.x")
+                (ptx-ins "mad.lo.u32 %r2, %r0, 256, %r1")
+                (ptx-ins "setp.ge.u32 %p1, %r2, %r81")
+                (ptx-ins "@%p1 bra L_OBF_DONE")
+                (ptx-ins "mov.f32 %f0, 0f00000000") (ptx-ins "mov.f32 %f1, 0f00000000")
+                (ptx-ins "mov.f32 %f2, 0f00000000") (ptx-ins "mov.f32 %f3, 0f00000000")
+                (ptx-ins "mov.f32 %f4, 0f00000000") (ptx-ins "mov.f32 %f5, 0f00000000")
+                (ptx-ins "mov.f32 %f6, 0f00000000") (ptx-ins "mov.f32 %f7, 0f00000000")
+                (ptx-ins "mul.wide.u32 %rd30, %r81, 4")
+                (ptx-ins "mul.wide.u32 %rd31, %r2, 4")
+                (ptx-ins "add.u64 %rd32, %rd31, %rd1")
+                (ptx-ins "add.u64 %rd33, %rd31, %rd2")
+                (ptx-ins "mov.u32 %r3, 0")
+                (ptx-ins "setp.lt.u32 %p2, %r80, 4")
+                (ptx-ins "@%p2 bra L_OBF_TAIL")
+                (ptx-ins "sub.u32 %r5, %r80, 3")
+                "L_OBF_LOOP4:"
+                (ptx-ins "setp.ge.u32 %p2, %r3, %r5")
+                (ptx-ins "@%p2 bra L_OBF_MERGE")
+                (ptx-ins "add.u64 %rd34, %rd32, %rd30") (ptx-ins "add.u64 %rd35, %rd34, %rd30") (ptx-ins "add.u64 %rd36, %rd35, %rd30")
+                (ptx-ins "ld.global.nc.f32 %f8, [%rd32]") (ptx-ins "ld.global.nc.f32 %f9, [%rd34]")
+                (ptx-ins "ld.global.nc.f32 %f10, [%rd35]") (ptx-ins "ld.global.nc.f32 %f11, [%rd36]")
+                (ptx-ins "add.u64 %rd32, %rd36, %rd30")
+                (ptx-ins "add.u64 %rd34, %rd33, %rd30") (ptx-ins "add.u64 %rd35, %rd34, %rd30") (ptx-ins "add.u64 %rd36, %rd35, %rd30")
+                (ptx-ins "ld.global.nc.f32 %f12, [%rd33]") (ptx-ins "ld.global.nc.f32 %f13, [%rd34]")
+                (ptx-ins "ld.global.nc.f32 %f14, [%rd35]") (ptx-ins "ld.global.nc.f32 %f15, [%rd36]")
+                (ptx-ins "add.u64 %rd33, %rd36, %rd30")
+                (ptx-ins "add.rn.f32 %f0, %f0, %f8") (ptx-ins "add.rn.f32 %f2, %f2, %f9")
+                (ptx-ins "add.rn.f32 %f4, %f4, %f10") (ptx-ins "add.rn.f32 %f6, %f6, %f11")
+                (ptx-ins "add.rn.f32 %f1, %f1, %f12") (ptx-ins "add.rn.f32 %f3, %f3, %f13")
+                (ptx-ins "add.rn.f32 %f5, %f5, %f14") (ptx-ins "add.rn.f32 %f7, %f7, %f15")
+                (ptx-ins "add.u32 %r3, %r3, 4")
+                (ptx-ins "bra L_OBF_LOOP4")
+                "L_OBF_MERGE:"
+                (ptx-ins "add.rn.f32 %f0, %f0, %f2") (ptx-ins "add.rn.f32 %f4, %f4, %f6") (ptx-ins "add.rn.f32 %f0, %f0, %f4")
+                (ptx-ins "add.rn.f32 %f1, %f1, %f3") (ptx-ins "add.rn.f32 %f5, %f5, %f7") (ptx-ins "add.rn.f32 %f1, %f1, %f5")
+                "L_OBF_TAIL:"
+                (ptx-ins "setp.ge.u32 %p2, %r3, %r80")
+                (ptx-ins "@%p2 bra L_OBF_ST")
+                (ptx-ins "ld.global.nc.f32 %f8, [%rd32]") (ptx-ins "add.rn.f32 %f0, %f0, %f8")
+                (ptx-ins "ld.global.nc.f32 %f9, [%rd33]") (ptx-ins "add.rn.f32 %f1, %f1, %f9")
+                (ptx-ins "add.u64 %rd32, %rd32, %rd30") (ptx-ins "add.u64 %rd33, %rd33, %rd30")
+                (ptx-ins "add.u32 %r3, %r3, 1")
+                (ptx-ins "bra L_OBF_TAIL")
+                "L_OBF_ST:")
+          (ptx-st-elem dt "%rd3" "%r2" "%f0")
+          (list (ptx-ins "mul.wide.u32 %rd33, %r2, 4")
+                (ptx-ins "add.u64 %rd33, %rd33, %rd4")
+                (ptx-ins "st.global.f32 [%rd33], %f1")
+                "L_OBF_DONE:"
+                (ptx-ins "ret")
+                "}")))))
+
+  ;; Full PTX module for dlrm-out-bwd-final targeting arch.
+  (def dlrm-out-bwd-final-ptx-for ((arch str) (dt sym)) -> str
+    (ptx-module-for arch (list (dlrm-out-bwd-final-entry dt))))
+
+  ;; Default sm_80 PTX module for dlrm-out-bwd-final.
+  (def dlrm-out-bwd-final-ptx ((dt sym)) -> str
+    (dlrm-out-bwd-final-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel B: dlrm-smallk-bias-relu (fused small-K <= 32 Linear + Bias + ReLU)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-smallk-bias-relu for dtype dt.
+  (def dlrm-smallk-bias-relu-name ((dt sym)) -> str
+    (let ((_d (check-dt! "dlrm-smallk-bias-relu-name" dt)))
+      (cat "dlrm_smallk_bias_relu_" (str dt))))
+
+  ;; Block thread count of dlrm-smallk-bias-relu (32 rows x 8 col-groups of 8 cols = 32x64 tile).
+  (def dlrm-smallk-bias-relu-threads () -> i64 256)
+
+  ;; 2D grid dims (ceil(b/32), ceil(n/64), 1) for dlrm-smallk-bias-relu (batch on grid.x up to 2^31-1).
+  (def dlrm-smallk-bias-relu-grid ((b i64) (n i64)) -> (list i64)
+    (let ((gx (ceil-div b 32)) (gy (ceil-div n 64)))
+      (list (if (fx< gx 1) 1 gx) (if (fx< gy 1) 1 gy) 1)))
+
+  ;; Emits 8 FMAs f[j] += %f40 * f[16+j] for j in [0, 8).
+  (def- emit-smallk-fmas ((j i64)) -> (list str)
+    (if (fx>= j 8) nil
+      (cons (ptx-ins (cat "fma.rn.f32 " (ptx-rg "f" j) ", %f40, " (ptx-rg "f" (fx+ 16 j)) ", " (ptx-rg "f" j)))
+            (emit-smallk-fmas (fx+ j 1)))))
+
+  ;; Emits 8 NaN-propagating ReLU ops max.NaN.f32 f[j], f[j], 0.0 for j in [0, 8).
+  (def- emit-smallk-relus ((j i64)) -> (list str)
+    (if (fx>= j 8) nil
+      (cons (ptx-ins (cat "max.NaN.f32 " (ptx-rg "f" j) ", " (ptx-rg "f" j) ", 0f00000000"))
+            (emit-smallk-relus (fx+ j 1)))))
+
+  ;; Emits scalar predicated writeback for columns c_base + j (j in [0, 8)) when col < N.
+  (def- emit-smallk-scalar-wb ((dt sym) (j i64)) -> (list str)
+    (if (fx>= j 8) nil
+      (let ((lbl (cat "L_SK_SWB_" (str j))))
+        (append (list (ptx-ins (cat "add.u32 %r22, %r14, " (str j)))
+                      (ptx-ins "setp.ge.u32 %p2, %r22, %r81")
+                      (ptx-ins (cat "@%p2 bra " lbl))
+                      (ptx-ins "mad.lo.u32 %r23, %r13, %r81, %r22"))
+                (ptx-st-elem dt "%rd4" "%r23" (ptx-rg "f" j))
+                (list (cat lbl ":"))
+                (emit-smallk-scalar-wb dt (fx+ j 1))))))
+
+  ;; Emits SMEM staging of X[32, K] (off 0), W^T[K, 64] (off 4096), and bias[64] (off 12288).
+  (def- emit-smallk-stage ((dt sym)) -> (list str)
+    (ptx-cat-lines
+      (list
+        (list (ptx-ins "mul.lo.u32 %r4, %r82, 32")
+              (ptx-ins "mov.u32 %r10, %r1")
+              "L_SK_STX:"
+              (ptx-ins "setp.ge.u32 %p1, %r10, %r4")
+              (ptx-ins "@%p1 bra L_SK_STW_INIT")
+              (ptx-ins "div.u32 %r11, %r10, %r82")
+              (ptx-ins "rem.u32 %r12, %r10, %r82")
+              (ptx-ins "add.u32 %r13, %r3, %r11")
+              (ptx-ins "mov.f32 %f0, 0f00000000")
+              (ptx-ins "setp.ge.u32 %p2, %r13, %r80")
+              (ptx-ins "@%p2 bra L_SK_STX_S")
+              (ptx-ins "mad.lo.u32 %r14, %r13, %r82, %r12"))
+        (ptx-ld-elem dt "%f0" "%rd1" "%r14")
+        (list "L_SK_STX_S:"
+              (ptx-ins "shl.b32 %r15, %r11, 5")
+              (ptx-ins "add.u32 %r15, %r15, %r12")
+              (ptx-ins "shl.b32 %r15, %r15, 2")
+              (ptx-ins "add.u32 %r95, %r94, %r15")
+              (ptx-ins "st.shared.f32 [%r95], %f0")
+              (ptx-ins "add.u32 %r10, %r10, 256")
+              (ptx-ins "bra L_SK_STX")
+              "L_SK_STW_INIT:"
+              (ptx-ins "mul.lo.u32 %r4, %r82, 64")
+              (ptx-ins "mov.u32 %r10, %r1")
+              "L_SK_STW:"
+              (ptx-ins "setp.ge.u32 %p1, %r10, %r4")
+              (ptx-ins "@%p1 bra L_SK_STB")
+              (ptx-ins "div.u32 %r11, %r10, %r82")
+              (ptx-ins "rem.u32 %r12, %r10, %r82")
+              (ptx-ins "add.u32 %r13, %r2, %r11")
+              (ptx-ins "mov.f32 %f0, 0f00000000")
+              (ptx-ins "setp.ge.u32 %p2, %r13, %r81")
+              (ptx-ins "@%p2 bra L_SK_STW_S")
+              (ptx-ins "mad.lo.u32 %r14, %r13, %r82, %r12"))
+        (ptx-ld-elem dt "%f0" "%rd2" "%r14")
+        (list "L_SK_STW_S:"
+              (ptx-ins "shl.b32 %r15, %r12, 6")
+              (ptx-ins "add.u32 %r15, %r15, %r11")
+              (ptx-ins "shl.b32 %r15, %r15, 2")
+              (ptx-ins "add.u32 %r15, %r15, 4096")
+              (ptx-ins "add.u32 %r95, %r94, %r15")
+              (ptx-ins "st.shared.f32 [%r95], %f0")
+              (ptx-ins "add.u32 %r10, %r10, 256")
+              (ptx-ins "bra L_SK_STW")
+              "L_SK_STB:"
+              (ptx-ins "setp.ge.u32 %p1, %r1, 64")
+              (ptx-ins "@%p1 bra L_SK_BAR")
+              (ptx-ins "add.u32 %r13, %r2, %r1")
+              (ptx-ins "mov.f32 %f0, 0f00000000")
+              (ptx-ins "setp.ge.u32 %p2, %r13, %r81")
+              (ptx-ins "@%p2 bra L_SK_STB_S"))
+        (ptx-ld-elem dt "%f0" "%rd3" "%r13")
+        (list "L_SK_STB_S:"
+              (ptx-ins "shl.b32 %r15, %r1, 2")
+              (ptx-ins "add.u32 %r15, %r15, 12288")
+              (ptx-ins "add.u32 %r95, %r94, %r15")
+              (ptx-ins "st.shared.f32 [%r95], %f0")
+              "L_SK_BAR:"
+              (ptx-ins "bar.sync 0")))))
+
+  ;; PTX entry lines for dlrm-smallk-bias-relu: Y[B, N] = max(0, X[B, K] @ W[N, K]^T + bias[N]) for K <= 32.
+  (def dlrm-smallk-bias-relu-entry ((dt sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-smallk-bias-relu-entry" dt))
+           (ps (list (cons 'r "x") (cons 'r "w") (cons 'r "bias") (cons 'w "y")
+                     (cons 'u32 "b") (cons 'u32 "n") (cons 'u32 "k")))
+           (nm (dlrm-smallk-bias-relu-name dt))
+           (esz (if (eq dt 'f32) 4 2)))
+      ;; %rd1=x, %rd2=w, %rd3=bias, %rd4=y, %rd20..23=lens, %r80=B, %r81=N, %r82=K
+      (ptx-cat-lines
+        (list
+          (ptx-head nm (ptx-decl-params ps) 256 12544)
+          (ptx-load-params ps 1 80)
+          (ptx-guard (list (list "%rd20" "%r80" "%r82") (list "%rd21" "%r81" "%r82")
+                           (list "%rd22" "%r81") (list "%rd23" "%r80" "%r81"))
+                     (append (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.gt.u32 %p29, %r80, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r81, 0") (list "setp.gt.u32 %p29, %r81, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r82, 0") (list "setp.gt.u32 %p29, %r82, 32")
+                                   (list "mov.u32 %r93, %nctaid.x" "mul.wide.u32 %rd28, %r93, 32"
+                                         "cvt.u64.u32 %rd29, %r80" "setp.lt.u64 %p29, %rd28, %rd29")
+                                   (list "mov.u32 %r93, %nctaid.y" "mul.wide.u32 %rd28, %r93, 64"
+                                         "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29"))
+                             (ptx-elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt)
+                                                          (cons "%rd3" dt) (cons "%rd4" dt)))))
+          (list (ptx-ins "mov.u32 %r3, %ctaid.x") (ptx-ins "shl.b32 %r3, %r3, 5")
+                (ptx-ins "mov.u32 %r1, %tid.x")
+                (ptx-ins "mov.u32 %r0, %ctaid.y") (ptx-ins "shl.b32 %r2, %r0, 6"))
+          (emit-smallk-stage dt)
+          (list (ptx-ins "shr.u32 %r11, %r1, 3")
+                (ptx-ins "and.b32 %r12, %r1, 7")
+                (ptx-ins "add.u32 %r13, %r3, %r11")
+                (ptx-ins "setp.ge.u32 %p1, %r13, %r80")
+                (ptx-ins "@%p1 bra L_SK_DONE")
+                (ptx-ins "shl.b32 %r16, %r12, 3")
+                (ptx-ins "add.u32 %r14, %r2, %r16")
+                (ptx-ins "setp.ge.u32 %p1, %r14, %r81")
+                (ptx-ins "@%p1 bra L_SK_DONE")
+                ;; Load 8 bias values from B_smem[col_g*8 .. col_g*8+7]
+                (ptx-ins "shl.b32 %r17, %r16, 2")
+                (ptx-ins "add.u32 %r17, %r17, 12288")
+                (ptx-ins "add.u32 %r95, %r94, %r17")
+                (ptx-ins "ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [%r95]")
+                (ptx-ins "ld.shared.v4.f32 {%f4, %f5, %f6, %f7}, [%r95+16]")
+                ;; Inner K loop (k = 0..K-1)
+                (ptx-ins "shl.b32 %r18, %r11, 7")
+                (ptx-ins "add.u32 %r18, %r18, %r94")
+                (ptx-ins "shl.b32 %r19, %r16, 2")
+                (ptx-ins "add.u32 %r19, %r19, 4096")
+                (ptx-ins "add.u32 %r19, %r19, %r94")
+                (ptx-ins "mov.u32 %r20, 0")
+                "L_SK_KLOOP:"
+                (ptx-ins "setp.ge.u32 %p2, %r20, %r82")
+                (ptx-ins "@%p2 bra L_SK_ACT")
+                (ptx-ins "ld.shared.f32 %f40, [%r18]")
+                (ptx-ins "ld.shared.v4.f32 {%f16, %f17, %f18, %f19}, [%r19]")
+                (ptx-ins "ld.shared.v4.f32 {%f20, %f21, %f22, %f23}, [%r19+16]"))
+          (emit-smallk-fmas 0)
+          (list (ptx-ins "add.u32 %r18, %r18, 4")
+                (ptx-ins "add.u32 %r19, %r19, 256")
+                (ptx-ins "add.u32 %r20, %r20, 1")
+                (ptx-ins "bra L_SK_KLOOP")
+                "L_SK_ACT:")
+          (emit-smallk-relus 0)
+          (list ;; Fast 128-bit coalesced writeback when N % 8 == 0 and y 16B aligned
+                (ptx-ins "and.b32 %r21, %r81, 7")
+                (ptx-ins "setp.ne.u32 %p2, %r21, 0")
+                (ptx-ins "@%p2 bra L_SK_SWB")
+                (ptx-ins "and.b64 %rd28, %rd4, 15")
+                (ptx-ins "setp.ne.u64 %p2, %rd28, 0")
+                (ptx-ins "@%p2 bra L_SK_SWB")
+                (ptx-ins "mad.lo.u32 %r23, %r13, %r81, %r14")
+                (ptx-ins (cat "mul.wide.u32 %rd33, %r23, " (str esz)))
+                (ptx-ins "add.u64 %rd33, %rd33, %rd4"))
+          (if (eq dt 'f32)
+            (append (ptx-st-vec128 dt "%rd33" 0)
+                    (list (ptx-ins "add.u64 %rd33, %rd33, 16"))
+                    (ptx-st-vec128 dt "%rd33" 4))
+            (ptx-st-vec128 dt "%rd33" 0))
+          (list (ptx-ins "bra L_SK_DONE")
+                "L_SK_SWB:")
+          (emit-smallk-scalar-wb dt 0)
+          (list "L_SK_DONE:" (ptx-ins "ret") "}")))))
+
+  ;; Full PTX module for dlrm-smallk-bias-relu targeting arch.
+  (def dlrm-smallk-bias-relu-ptx-for ((arch str) (dt sym)) -> str
+    (ptx-module-for arch (list (dlrm-smallk-bias-relu-entry dt))))
+
+  ;; Default sm_80 PTX module for dlrm-smallk-bias-relu.
+  (def dlrm-smallk-bias-relu-ptx ((dt sym)) -> str
+    (dlrm-smallk-bias-relu-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 6: dlrm-copy-cols (zero-pad or unpad matrix columns, bit-exact)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of dlrm-copy-cols for dtype dt.
+  (def dlrm-copy-cols-name ((dt sym)) -> str
+    (let ((_d (check-dt! "dlrm-copy-cols-name" dt)))
+      (cat "dlrm_copy_cols_" (str dt))))
+
+  ;; Block thread count of dlrm-copy-cols.
+  (def dlrm-copy-cols-threads () -> i64 256)
+
+  ;; 1D grid (min(ceil(m * dst_n / 256), 65535), 1, 1) for full-occupancy column copy/pad/unpad.
+  (def dlrm-copy-cols-grid ((m i64) (dst-n i64)) -> (list i64)
+    (let* ((tot (fx* m dst-n))
+           (g0 (ceil-div tot 256))
+           (gx (cond ((fx< g0 1) 1) ((fx> g0 65535) 65535) (t g0))))
+      (list gx 1 1)))
+
+  ;; PTX entry lines for dlrm-copy-cols (dt in {f32, bf16, f16}).
+  ;; Copies dst[r, c] = (c < src_n) ? src[r, c] : 0 using raw bit-exact u16/u32 loads and stores.
+  (def dlrm-copy-cols-entry ((dt sym)) -> (list str)
+    (let* ((_d (check-dt! "dlrm-copy-cols-entry" dt))
+           (esz (if (eq dt 'f32) 4 2))
+           (ps (list (cons 'r "src") (cons 'w "dst")
+                     (cons 'u32 "m") (cons 'u32 "src_n") (cons 'u32 "dst_n")))
+           (nm (dlrm-copy-cols-name dt)))
+      ;; %rd1=src, %rd2=dst, %rd20..21=lens, %r80=m, %r81=src_n, %r82=dst_n
+      (ptx-cat-lines
+        (list
+          (ptx-head nm (ptx-decl-params ps) 256 0)
+          (ptx-load-params ps 1 80)
+          (ptx-guard (list (list "%rd20" "%r80" "%r81") (list "%rd21" "%r80" "%r82"))
+                     (append (list (list "setp.eq.u32 %p29, %r80, 0")
+                                   (list "setp.gt.u32 %p29, %r80, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r81, 0")
+                                   (list "setp.gt.u32 %p29, %r81, 2147483647")
+                                   (list "setp.eq.u32 %p29, %r82, 0")
+                                   (list "setp.gt.u32 %p29, %r82, 2147483647")
+                                   (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
+                                   (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216"))
+                             (ptx-elem-align-checks (list (cons "%rd1" dt) (cons "%rd2" dt)))))
+          (list (ptx-ins "mul.wide.u32 %rd3, %r80, %r82")
+                (ptx-ins "mov.u32 %r1, %ctaid.x")
+                (ptx-ins "mul.wide.u32 %rd4, %r1, 256")
+                (ptx-ins "mov.u32 %r2, %tid.x")
+                (ptx-ins "cvt.u64.u32 %rd5, %r2")
+                (ptx-ins "add.u64 %rd4, %rd4, %rd5")
+                (ptx-ins "mov.u32 %r4, %nctaid.x")
+                (ptx-ins "mul.wide.u32 %rd5, %r4, 256")
+                "L_CC_LP:"
+                (ptx-ins "setp.ge.u64 %p0, %rd4, %rd3")
+                (ptx-ins "@%p0 bra L_CC_DONE")
+                (ptx-ins "cvt.u32.u64 %r3, %rd4")
+                (ptx-ins "div.u32 %r5, %r3, %r82")
+                (ptx-ins "rem.u32 %r6, %r3, %r82")
+                (ptx-ins (cat "mul.wide.u32 %rd30, %r3, " (str esz)))
+                (ptx-ins "add.u64 %rd30, %rd2, %rd30")
+                (ptx-ins "setp.ge.u32 %p1, %r6, %r81")
+                (ptx-ins "@%p1 bra L_CC_ZERO")
+                (ptx-ins "mad.lo.u32 %r8, %r5, %r81, %r6")
+                (ptx-ins (cat "mul.wide.u32 %rd31, %r8, " (str esz)))
+                (ptx-ins "add.u64 %rd31, %rd1, %rd31"))
+          (if (eq dt 'f32)
+            (list (ptx-ins "ld.global.u32 %r7, [%rd31]")
+                  (ptx-ins "st.global.u32 [%rd30], %r7")
+                  (ptx-ins "bra L_CC_NEXT")
+                  "L_CC_ZERO:"
+                  (ptx-ins "mov.u32 %r7, 0")
+                  (ptx-ins "st.global.u32 [%rd30], %r7"))
+            (list (ptx-ins "ld.global.u16 %h0, [%rd31]")
+                  (ptx-ins "st.global.u16 [%rd30], %h0")
+                  (ptx-ins "bra L_CC_NEXT")
+                  "L_CC_ZERO:"
+                  (ptx-ins "st.global.u16 [%rd30], %h7")))
+          (list "L_CC_NEXT:"
+                (ptx-ins "add.u64 %rd4, %rd4, %rd5")
+                (ptx-ins "bra L_CC_LP")
+                "L_CC_DONE:"
+                (ptx-ins "ret") "}")))))
+
+  ;; Full PTX module for dlrm-copy-cols targeting arch.
+  (def dlrm-copy-cols-ptx-for ((arch str) (dt sym)) -> str
+    (ptx-module-for arch (list (dlrm-copy-cols-entry dt))))
+
+  ;; Default sm_80 PTX module for dlrm-copy-cols.
+  (def dlrm-copy-cols-ptx ((dt sym)) -> str
+    (dlrm-copy-cols-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; TensorCore mma.sync.m16n8k16 fast path for dlrm-dot-interact-bwd (16-bit)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits SMEM staging for TensorCore dot-interact backward: X[32, D+8] at 0, G[32, 40] at 9216, d_bot_direct at 11776.
+  (def- ptx-emit-tc-di-bwd-stage () -> (list str)
+    (list
+      (ptx-ins "mov.u32 %r39, dt_smem")
+      (ptx-ins "add.u32 %r50, %r82, 8") (ptx-ins "shl.b32 %r50, %r50, 1")
+      (ptx-ins "add.u32 %r51, %r39, 9216")
+      (ptx-ins "add.u32 %r52, %r39, 11776")
+      (ptx-ins "shr.u32 %r11, %r1, 5") (ptx-ins "and.b32 %r12, %r1, 31")
+      ;; Stage X[0..31, 0..D) into dt_smem[0..] with stride %r50 (0-bank-conflict ldmatrix).
+      (ptx-ins "shr.u32 %r14, %r12, 3") (ptx-ins "mad.lo.u32 %r14, %r11, 4, %r14")
+      (ptx-ins "and.b32 %r15, %r12, 7") (ptx-ins "shl.b32 %r15, %r15, 3")
+      "L_TCB_XCOL:"
+      (ptx-ins "setp.ge.u32 %p4, %r15, %r82")
+      (ptx-ins "@%p4 bra L_TCB_DBOT")
+      (ptx-ins "mad.lo.u32 %r16, %r14, %r50, %r39")
+      (ptx-ins "shl.b32 %r17, %r15, 1") (ptx-ins "add.u32 %r16, %r16, %r17")
+      (ptx-ins "setp.ge.u32 %p5, %r14, %r2")
+      (ptx-ins "@%p5 bra L_TCB_XZERO")
+      (ptx-ins "setp.ne.u32 %p5, %r14, 0")
+      (ptx-ins "@%p5 bra L_TCB_XEMB")
+      (ptx-ins "add.u32 %r17, %r6, %r15")
+      (ptx-ins "mul.wide.u32 %rd28, %r17, 2") (ptx-ins "add.u64 %rd28, %rd28, %rd2")
+      (ptx-ins "ld.global.nc.v4.u32 {%r20, %r21, %r22, %r23}, [%rd28]")
+      (ptx-ins "bra L_TCB_XWR")
+      "L_TCB_XEMB:"
+      (ptx-ins "sub.u32 %r19, %r14, 1") (ptx-ins "mad.lo.u32 %r17, %r19, %r82, %r7")
+      (ptx-ins "add.u32 %r17, %r17, %r15")
+      (ptx-ins "mul.wide.u32 %rd28, %r17, 2") (ptx-ins "add.u64 %rd28, %rd28, %rd3")
+      (ptx-ins "ld.global.nc.v4.u32 {%r20, %r21, %r22, %r23}, [%rd28]")
+      (ptx-ins "bra L_TCB_XWR")
+      "L_TCB_XZERO:"
+      (ptx-ins "mov.u32 %r20, 0") (ptx-ins "mov.u32 %r21, 0")
+      (ptx-ins "mov.u32 %r22, 0") (ptx-ins "mov.u32 %r23, 0")
+      "L_TCB_XWR:"
+      (ptx-ins "st.shared.v4.u32 [%r16], {%r20, %r21, %r22, %r23}")
+      (ptx-ins "add.u32 %r15, %r15, 64")
+      (ptx-ins "bra L_TCB_XCOL")
+      ;; Stage d_bot_direct[0..D) into dt_smem[11776..].
+      "L_TCB_DBOT:"
+      (ptx-ins "shl.b32 %r15, %r1, 3")
+      (ptx-ins "setp.ge.u32 %p4, %r15, %r82")
+      (ptx-ins "@%p4 bra L_TCB_UNPACK")
+      (ptx-ins "add.u32 %r17, %r8, %r15")
+      (ptx-ins "mul.wide.u32 %rd28, %r17, 2") (ptx-ins "add.u64 %rd28, %rd28, %rd1")
+      (ptx-ins "ld.global.nc.v4.u32 {%r20, %r21, %r22, %r23}, [%rd28]")
+      (ptx-ins "shl.b32 %r16, %r15, 1") (ptx-ins "add.u32 %r16, %r52, %r16")
+      (ptx-ins "st.shared.v4.u32 [%r16], {%r20, %r21, %r22, %r23}")
+      ;; Unpack symmetric G[32, 40] (stride 80 bytes) into dt_smem[9216..].
+      "L_TCB_UNPACK:"
+      (ptx-ins "shl.b32 %r53, %r2, 1") (ptx-ins "sub.u32 %r53, %r53, 1")
+      (ptx-ins "mov.u32 %r9, %r1")
+      "L_TCB_GLOOP:"
+      (ptx-ins "setp.ge.u32 %p4, %r9, 1024")
+      (ptx-ins "@%p4 bra L_TCB_STG_DONE")
+      (ptx-ins "shr.u32 %r14, %r9, 5") (ptx-ins "and.b32 %r15, %r9, 31")
+      (ptx-ins "setp.eq.u32 %p5, %r14, %r15")
+      (ptx-ins "setp.ge.u32 %p6, %r14, %r2") (ptx-ins "or.pred %p5, %p5, %p6")
+      (ptx-ins "setp.ge.u32 %p6, %r15, %r2") (ptx-ins "or.pred %p5, %p5, %p6")
+      (ptx-ins "@%p5 bra L_TCB_GZERO")
+      (ptx-ins "min.u32 %r17, %r14, %r15") (ptx-ins "max.u32 %r18, %r14, %r15")
+      (ptx-ins "sub.u32 %r19, %r53, %r17") (ptx-ins "mul.lo.u32 %r19, %r17, %r19")
+      (ptx-ins "shr.u32 %r19, %r19, 1") (ptx-ins "add.u32 %r19, %r19, %r18")
+      (ptx-ins "sub.u32 %r19, %r19, %r17") (ptx-ins "sub.u32 %r19, %r19, 1")
+      (ptx-ins "add.u32 %r19, %r19, %r82") (ptx-ins "add.u32 %r19, %r19, %r8")
+      (ptx-ins "mul.wide.u32 %rd28, %r19, 2") (ptx-ins "add.u64 %rd28, %rd28, %rd1")
+      (ptx-ins "ld.global.nc.u16 %h0, [%rd28]")
+      (ptx-ins "bra L_TCB_GWR")
+      "L_TCB_GZERO:"
+      (ptx-ins "mov.u16 %h0, 0")
+      "L_TCB_GWR:"
+      (ptx-ins "mad.lo.u32 %r16, %r14, 80, %r51")
+      (ptx-ins "shl.b32 %r17, %r15, 1") (ptx-ins "add.u32 %r16, %r16, %r17")
+      (ptx-ins "st.shared.u16 [%r16], %h0")
+      (ptx-ins "add.u32 %r9, %r9, 256")
+      (ptx-ins "bra L_TCB_GLOOP")
+      "L_TCB_STG_DONE:"
+      (ptx-ins "bar.sync 0")))
+
+  ;; Emits TensorCore mma.sync.m16n8k16 fast path for dlrm-dot-interact-bwd (dt in {bf16, f16}).
+  ;; Computes dX[32, D] = G[32, 32] @ X[32, D] in 2 unrolled K-steps (k=0, 16) with 1 single bar.sync.
+  (def ptx-emit-tc-di-bwd ((dt sym)) -> (list str)
+    (let ((mma-op (if (eq dt 'bf16)
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "))
+          (pk (if (eq dt 'bf16) "cvt.rn.bf16x2.f32 " "cvt.rn.f16x2.f32 "))
+          (add-dbot (if (eq dt 'bf16)
+                      (list (ptx-ins "ld.shared.u32 %r20, [%r16]")
+                            (ptx-ins "shl.b32 %r21, %r20, 16")
+                            (ptx-ins "and.b32 %r22, %r20, 4294901760")
+                            (ptx-ins "mov.b32 %f4, %r21") (ptx-ins "mov.b32 %f5, %r22"))
+                      (list (ptx-ins "ld.shared.u16 %h0, [%r16]")
+                            (ptx-ins "ld.shared.u16 %h1, [%r16+2]")
+                            (ptx-ins "cvt.f32.f16 %f4, %h0") (ptx-ins "cvt.f32.f16 %f5, %h1")))))
+      (ptx-cat-lines
+        (list
+          (list
+            ;; Eligibility: M <= 32, 16 <= D <= 128, D % 16 == 0, istr % 8 == 0, all 5 ptrs 16B aligned.
+            (ptx-ins "setp.gt.u32 %p1, %r2, 32")
+            (ptx-ins "setp.lt.u32 %p2, %r82, 16") (ptx-ins "or.pred %p1, %p1, %p2")
+            (ptx-ins "setp.gt.u32 %p2, %r82, 128") (ptx-ins "or.pred %p1, %p1, %p2")
+            (ptx-ins "and.b32 %r9, %r82, 15") (ptx-ins "setp.ne.u32 %p2, %r9, 0") (ptx-ins "or.pred %p1, %p1, %p2")
+            (ptx-ins "and.b32 %r9, %r83, 7") (ptx-ins "setp.ne.u32 %p2, %r9, 0") (ptx-ins "or.pred %p1, %p1, %p2")
+            (ptx-ins "or.b64 %rd28, %rd1, %rd2") (ptx-ins "or.b64 %rd28, %rd28, %rd3")
+            (ptx-ins "or.b64 %rd28, %rd28, %rd4") (ptx-ins "or.b64 %rd28, %rd28, %rd5")
+            (ptx-ins "and.b64 %rd28, %rd28, 15") (ptx-ins "setp.ne.u64 %p2, %rd28, 0") (ptx-ins "or.pred %p1, %p1, %p2")
+            (ptx-ins "@%p1 bra L_BWD_SIMT"))
+          (ptx-emit-tc-di-bwd-stage)
+          (list
+            ;; Warps 0..3 -> m0 = 0, warps 4..7 -> m0 = 16; n0 = (warp & 3) * 8, step += 32.
+            (ptx-ins "shr.u32 %r26, %r11, 2") (ptx-ins "shl.b32 %r26, %r26, 4")
+            (ptx-ins "and.b32 %r27, %r11, 3") (ptx-ins "shl.b32 %r27, %r27, 3")
+            ;; Precompute A (G_smem) ldmatrix addresses for k=0 (%r30) and k=16 (%r31 = %r30 + 32).
+            (ptx-ins "and.b32 %r14, %r12, 15") (ptx-ins "add.u32 %r14, %r26, %r14")
+            (ptx-ins "shr.u32 %r15, %r12, 4") (ptx-ins "shl.b32 %r15, %r15, 4")
+            (ptx-ins "mad.lo.u32 %r30, %r14, 80, %r51") (ptx-ins "add.u32 %r30, %r30, %r15")
+            (ptx-ins "add.u32 %r31, %r30, 32")
+            ;; Precompute B (X_smem) row base for k=0 (%r54) and k=16 (%r55 = %r54 + 16*stride_b).
+            (ptx-ins "and.b32 %r14, %r12, 15")
+            (ptx-ins "mad.lo.u32 %r54, %r14, %r50, %r39")
+            (ptx-ins "shl.b32 %r15, %r50, 4") (ptx-ins "add.u32 %r55, %r54, %r15")
+            ;; Precompute output row r0 = m0 + (lane >> 2) (%r56), r1 = r0 + 8 (%r57), col_off = (lane & 3)*2 (%r58).
+            (ptx-ins "shr.u32 %r56, %r12, 2") (ptx-ins "add.u32 %r56, %r26, %r56")
+            (ptx-ins "add.u32 %r57, %r56, 8")
+            (ptx-ins "and.b32 %r58, %r12, 3") (ptx-ins "shl.b32 %r58, %r58, 1")
+            ;; Load G fragments once (reused across all n0 iterations!).
+            (ptx-ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r60, %r61, %r62, %r63}, [%r30]")
+            (ptx-ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r64, %r65, %r66, %r67}, [%r31]")
+            "L_TCB_NLOOP:"
+            (ptx-ins "setp.ge.u32 %p4, %r27, %r82")
+            (ptx-ins "@%p4 bra L_DONE")
+            (ptx-ins "shl.b32 %r15, %r27, 1")
+            (ptx-ins "add.u32 %r16, %r54, %r15") (ptx-ins "add.u32 %r17, %r55, %r15")
+            (ptx-ins "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r68, %r69}, [%r16]")
+            (ptx-ins "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%r70, %r71}, [%r17]")
+            (ptx-ins "mov.f32 %f0, 0.0") (ptx-ins "mov.f32 %f1, 0.0")
+            (ptx-ins "mov.f32 %f2, 0.0") (ptx-ins "mov.f32 %f3, 0.0")
+            (ptx-ins (cat mma-op "{%f0, %f1, %f2, %f3}, {%r60, %r61, %r62, %r63}, {%r68, %r69}, {%f0, %f1, %f2, %f3}"))
+            (ptx-ins (cat mma-op "{%f0, %f1, %f2, %f3}, {%r64, %r65, %r66, %r67}, {%r70, %r71}, {%f0, %f1, %f2, %f3}"))
+            ;; Store r0 pair (%f0, %f1) at col c0 = n0 + col_off.
+            (ptx-ins "add.u32 %r18, %r27, %r58")
+            (ptx-ins "setp.eq.u32 %p5, %r56, 0")
+            (ptx-ins "@!%p5 bra L_TCB_R0_EMB")
+            (ptx-ins "shl.b32 %r16, %r18, 1") (ptx-ins "add.u32 %r16, %r52, %r16"))
+          add-dbot
+          (list
+            (ptx-ins "add.rn.f32 %f0, %f0, %f4") (ptx-ins "add.rn.f32 %f1, %f1, %f5")
+            (ptx-ins (cat pk "%r20, %f1, %f0"))
+            (ptx-ins "add.u32 %r19, %r6, %r18")
+            (ptx-ins "mul.wide.u32 %rd28, %r19, 2") (ptx-ins "add.u64 %rd28, %rd28, %rd4")
+            (ptx-ins "st.global.cs.u32 [%rd28], %r20")
+            (ptx-ins "bra L_TCB_R1")
+            "L_TCB_R0_EMB:"
+            (ptx-ins "setp.ge.u32 %p5, %r56, %r2")
+            (ptx-ins "@%p5 bra L_TCB_R1")
+            (ptx-ins (cat pk "%r20, %f1, %f0"))
+            (ptx-ins "sub.u32 %r19, %r56, 1") (ptx-ins "mad.lo.u32 %r19, %r19, %r82, %r7")
+            (ptx-ins "add.u32 %r19, %r19, %r18")
+            (ptx-ins "mul.wide.u32 %rd28, %r19, 2") (ptx-ins "add.u64 %rd28, %rd28, %rd5")
+            (ptx-ins "st.global.cs.u32 [%rd28], %r20")
+            "L_TCB_R1:"
+            (ptx-ins "setp.ge.u32 %p5, %r57, %r2")
+            (ptx-ins "@%p5 bra L_TCB_NEXTN")
+            (ptx-ins (cat pk "%r20, %f3, %f2"))
+            (ptx-ins "sub.u32 %r19, %r57, 1") (ptx-ins "mad.lo.u32 %r19, %r19, %r82, %r7")
+            (ptx-ins "add.u32 %r19, %r19, %r18")
+            (ptx-ins "mul.wide.u32 %rd28, %r19, 2") (ptx-ins "add.u64 %rd28, %rd28, %rd5")
+            (ptx-ins "st.global.cs.u32 [%rd28], %r20")
+            "L_TCB_NEXTN:"
+            (ptx-ins "add.u32 %r27, %r27, 32")
+            (ptx-ins "bra L_TCB_NLOOP")
+            "L_BWD_SIMT:")))))
+)

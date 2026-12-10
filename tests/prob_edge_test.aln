@@ -1,0 +1,214 @@
+;;; Bounded randomized invalid inputs and hand-picked numerical regressions.
+(import hmm :as h)
+(import bayes_net :as b)
+(import mcmc :as mc)
+(import prob_limits :as p)
+(import prop :as rng)
+(import result :as r)
+
+;; Constructs an IEEE NaN without an unsafe integer conversion.
+(def- nan () -> f64 (f64/ 0.0 0.0))
+
+;; Provides a valid single-state model for malformed-observation checks.
+(def- model () -> h/Hmm
+  (h/make-hmm (f64-vec-make 1 1.0) (f64-vec-make 1 1.0) (h/hmm-categorical 2 (f64-vec-from-list '(1.0 0.0)))))
+
+;; Generates reversed-parent cycles with otherwise-valid CPTs.
+(def- cycle ((stock f64-vec)) -> (r/Result b/BnGraph str)
+  (b/bn-build (vec (b/bn-node 2 '(1) stock) (b/bn-node 2 '(0) stock)) (p/prob-limits)))
+
+;; Builds a small graph with a deterministic root for malformed and impossible evidence queries.
+(def- root () -> (r/Result b/BnGraph str)
+  (b/bn-build (vec (b/bn-node 2 nil (f64-vec-from-list '(1.0 0.0)))) (p/prob-limits)))
+
+;; Ensures an invalid observation cannot masquerade as an ordinary posterior.
+(def- bad-obs ((symbol i64)) -> bool
+  (let* ((obs (h/hmm-symbols (i32-vec-make 1 symbol))) (m (model)) (l (p/prob-limits)))
+    (and (r/err-p (h/hmm-forward m obs l)) (r/err-p (h/hmm-backward m obs l))
+         (r/err-p (h/hmm-posteriors m obs l)) (r/err-p (h/hmm-viterbi m obs l)))))
+
+;; Returns an invalid target for nonfinite, malformed shape, or oversized chain tests.
+(def- target ((q f64-vec)) -> (pair f64 f64-vec)
+  (cons 0.0 q))
+
+;; Exercises HMC target failure without allowing NaN or bad gradients to enter leapfrog.
+(def- bad-hmc ((kind i64) (size i64)) -> bool
+  (let* ((start (f64-vec-make size 0.0)) (l (p/prob-limits)) (opt (mc/mcmc-hmc-options 0 8 0.1 4 nil)))
+    (case kind
+      (0 (r/err-p (mc/mcmc-hmc (lambda ((q f64-vec)) -> (pair f64 f64-vec) (cons (nan) q)) start opt 1 0 l)))
+      (1 (r/err-p (mc/mcmc-hmc (lambda ((q f64-vec)) -> (pair f64 f64-vec) (cons 0.0 (f64-vec-make size (f64/ 1.0 0.0)))) start opt 1 0 l)))
+      (2 (r/err-p (mc/mcmc-hmc (lambda ((q f64-vec)) -> (pair f64 f64-vec) (cons 0.0 (f64-vec-make (fx+ size 1) 0.0))) start opt 1 0 l)))
+      (3 (r/err-p (mc/mcmc-hmc target start (mc/mcmc-hmc-options 0 8 0.0 4 t) 1 0 l)))
+      (else (r/err-p (mc/mcmc-hmc target start (mc/mcmc-hmc-options 0 1152921504606846975 0.1 4 nil) 1 0 l))))))
+
+;; Builds one random, by-construction-invalid case. Every branch requires a value-level error.
+(def- malformed ((seed i64) (c i64) (u i64)) -> bool
+  (let* ((l (p/prob-limits)) (n (fx+ u 1)) (empty (i32-vec-make 0 0)) (stock (f64-vec-make 4 0.5)))
+    (case c
+      (0 (bad-obs 1))
+      (1 (bad-obs (fx+ u 2)))
+      (2 (bad-obs (fx- 0 n)))
+      (3 (let* ((a (f64-vec-make 1 (f64* -0.01 (f64 n)))) (m (h/make-hmm a a (h/hmm-categorical 1 a))))
+           (r/err-p (h/hmm-forward m (h/hmm-symbols (i32-vec-make n 0)) l))))
+      (4 (let* ((a (f64-vec-make 1 1.0)) (g (h/hmm-diagonal-gaussian 1 (f64-vec-make 1 (nan)) a)))
+           (r/err-p (h/hmm-forward (h/make-hmm a a g) (h/hmm-gaussian-rows (f64-vec-make n 0.0)) l))))
+      (5 (r/err-p (h/hmm-forward (model) (h/hmm-symbols (i32-vec-make n 0)) (p/make-ProbLimits 33554433 1 100))))
+      (6 (r/err-p (cycle stock)))
+      (7 (r/err-p (b/bn-build (vec (b/bn-node 2 nil (f64-vec-make 2 (f64* 0.005 (f64 n))))) l)))
+      (8 (r/err-p (b/bn-build (vec (b/bn-node 2 (list n) stock)) l)))
+      (9 (match (root) ((r/Err _) nil) ((r/Ok g) (r/err-p (b/bn-query g nil (i32-vec-make 1 1))))))
+      (10 (match (root) ((r/Err _) nil) ((r/Ok g) (r/err-p (b/bn-map g (list n) (i32-vec-make 1 -1))))))
+      (11 (r/err-p (h/hmm-forward (model) (h/hmm-symbols empty) l)))
+      (12 (r/err-p (mc/mcmc-ess (vec (f64-vec-make n (nan)) (f64-vec-make n 1.0)) l)))
+      (13 (r/err-p (mc/mcmc-mh (lambda ((q f64-vec)) -> f64 (nan)) (f64-vec-make n 0.0)
+                     (mc/mcmc-mh-options 0 2 0.1) seed l)))
+      (else (bad-hmc (fxmod c 5) n)))))
+
+;; Seeds both the choice and its payload independently of the previous result.
+(def- fuzz ((i i64) (end i64) (seed rng/PropRng)) -> i64
+  (if (fx= i end) end
+    (let* ((z (rng/rng-next seed)) (c (rng/rng-below seed 19)) (u (rng/rng-below z 97))
+           (ok (with-arena (malformed i c u))))
+      (if ok (fuzz (fx+ i 1) end (rng/rng-next z)) i))))
+
+;; Six conditioned collider children moralize four binary roots into a clique of size 16.
+(def- wide () -> bool
+  (let* ((r0 (b/bn-node 2 nil (f64-vec-from-list '(0.6 0.4)))) (q (f64-vec-make 8 0.5))
+         (ns (vec r0 r0 r0 r0 (b/bn-node 2 '(0 1) q) (b/bn-node 2 '(0 2) q) (b/bn-node 2 '(0 3) q)
+              (b/bn-node 2 '(1 2) q) (b/bn-node 2 '(1 3) q) (b/bn-node 2 '(2 3) q)))
+         (e (i32-vec-from-list '(-1 -1 -1 -1 0 0 0 0 0 0))))
+    (match (b/bn-build ns (p/make-ProbLimits 1000 8 50000))
+      ((r/Err _) nil)
+      ((r/Ok g) (and (r/err-p (b/bn-query g nil e)) (r/err-p (b/bn-map g '(0 1) e)))))))
+
+;; Confirms failed finite-start proposals are rejected without losing the current draw.
+(def- divergent () -> bool
+  (let* ((x (f64-vec-make 2 0.0))
+         (f (lambda ((q f64-vec)) -> (pair f64 f64-vec)
+              (if (and (f64= 0.0 (f64-vec-ref q 0)) (f64= 0.0 (f64-vec-ref q 1))) (cons 0.0 q) (cons (nan) q))))
+         (o (mc/mcmc-hmc-options 5 8 0.1 2 t)))
+    (match (mc/mcmc-hmc f x o 57 0 (p/prob-limits))
+      ((r/Err _) nil)
+      ((r/Ok chain) (and (fx= 0 (mc/mcmcchain-accepted chain)) (fx= 8 (mc/mcmcchain-divergent chain))
+                     (f64= (f64-vec-ref (mc/mcmcchain-draws chain) 15) 0.0))))))
+
+;; Confirms map tie witnesses and Viterbi ties both take the deterministic lower state.
+(def- ties () -> bool
+  (let* ((l (p/prob-limits)) (pi (f64-vec-make 2 0.5)) (a (f64-vec-make 4 0.5))
+         (hmm (h/make-hmm pi a (h/hmm-categorical 1 (f64-vec-make 2 1.0))))
+         (obs (h/hmm-symbols (i32-vec-make 4 0))))
+    (match (h/hmm-viterbi hmm obs l)
+      ((r/Err _) nil)
+      ((r/Ok v)
+       (and (= 0 (i32-vec-sum (h/hmmpath-states v)))
+            (match (b/bn-build (vec (b/bn-node 2 nil pi) (b/bn-node 2 '(0) a)) l)
+              ((r/Err _) nil)
+              ((r/Ok g)
+               (match (b/bn-map g '(1 0) (i32-vec-make 2 -1))
+                 ((r/Err _) nil) ((r/Ok x) (= 0 (i32-vec-sum (b/bnmap-states x))))))))))))
+
+;; Rejects an initial Gaussian model below the floor rather than returning it unchanged.
+(def- below-floor? () -> bool
+  (let* ((one (f64-vec-make 1 1.0)) (zero (f64-vec-make 1 0.0))
+         (m (h/make-hmm one one (h/hmm-diagonal-gaussian 1 zero one))))
+    (r/err-p (h/hmm-baum-welch m (h/hmm-gaussian-rows zero) 0 0.0 2.0 (p/prob-limits)))))
+
+;; A specified split-chain autocovariance normalization yields exactly 16 effective draws.
+(def- review-ess? () -> bool
+  (let ((x (f64-vec-from-list '(0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0))))
+    (match (mc/mcmc-ess (vec x x) (p/prob-limits)) ((r/Ok v) (f64= v 16.0)) ((r/Err _) nil))))
+
+;; Fully constant data have undefined R-hat; different constant chains have infinite R-hat.
+(def- review-rhat? () -> bool
+  (let* ((x (f64-vec-make 8 2.0)) (y (f64-vec-make 8 3.0)) (l (p/prob-limits)))
+    (and (match (mc/mcmc-rhat (vec x x) l)
+           ((r/Err s) (equal s "mcmc: R-hat is undefined for constant draws")) ((r/Ok _) nil))
+         (match (mc/mcmc-rhat (vec x y) l)
+           ((r/Ok v) (f64= v (f64/ 1.0 0.0))) ((r/Err _) nil)))))
+
+;; Checks table cells in requested radix order, requiring exact zeros on incompatible assignments.
+(def- review-cells? ((v f64-vec) (expected (list f64)) (i i64)) -> bool
+  (if (null expected) (fx= i (f64-vec-len v))
+    (and (fx< i (f64-vec-len v))
+         (let* ((x (car expected)) (actual (f64-vec-ref v i)) (d (f64- actual x)))
+           (if (f64= x 0.0) (f64= actual 0.0) (and (f64< d 1e-13) (f64> d -1e-13))))
+         (review-cells? v (cdr expected) (fx+ i 1)))))
+
+;; Keeps the evidence mass unchanged when an observed coordinate appears in the output.
+(def- review-dist? ((x (r/Result b/BnDistribution str)) (expected (list f64))) -> bool
+  (match x
+    ((r/Err _) nil)
+    ((r/Ok v)
+     (let ((d (f64+ (b/bndistribution-log-mass v) 1.3862943611198906)))
+       (and (f64< d 1e-13) (f64> d -1e-13) (review-cells? (b/bndistribution-probabilities v) expected 0))))))
+
+;; Uses a binary root and a three-state child to distinguish both output axis orders.
+(def- review-net () -> (r/Result b/BnGraph str)
+  (b/bn-build (vec (b/bn-node 2 nil (f64-vec-from-list '(0.75 0.25)))
+                (b/bn-node 3 '(0) (f64-vec-from-list '(0.125 0.25 0.625 0.5 0.25 0.25))))
+    (p/prob-limits)))
+
+;; Covers the point mass, both mixed output orders, and duplicate-variable rejection.
+(def- review-query? ((g b/BnGraph) (e i32-vec)) -> bool
+  (and (review-dist? (b/bn-query g '(0) e) '(0.0 1.0))
+       (review-dist? (b/bn-query g '(1 0) e) '(0.0 0.0 0.0 0.5 0.25 0.25))
+       (review-dist? (b/bn-query g '(0 1) e) '(0.0 0.5 0.0 0.25 0.0 0.25))
+       (r/err-p (b/bn-query g '(0 0) e))))
+
+;; Pins the unnormalized joint output when the query contains evidence.
+(def- review-joint? ((g b/BnGraph) (e i32-vec)) -> bool
+  (and (review-dist? (b/bn-joint g '(0) e) '(0.0 0.25))
+       (review-dist? (b/bn-joint g '(0 1) e) '(0.0 0.125 0.0 0.0625 0.0 0.0625))))
+
+;; Checks the reason as well as the result when the fixed state has no mass.
+(def- (review-impossible-result? a) ((x (r/Result a str))) -> bool
+  (match x ((r/Err msg) (equal msg "bn: impossible evidence")) ((r/Ok _) nil)))
+
+;; Distinguishes impossible evidence from rejecting a valid query shape.
+(def- review-impossible? () -> bool
+  (match (root)
+    ((r/Err _) nil)
+    ((r/Ok g)
+     (let ((e (i32-vec-make 1 1)))
+       (and (review-impossible-result? (b/bn-query g '(0) e))
+            (review-impossible-result? (b/bn-joint g '(0) e))
+            (review-impossible-result? (b/bn-map g '(0) e)))))))
+
+;; Verifies that fixed evidence is copied rather than maximized, leaving nuisance states unset.
+(def- review-map-result? ((x (r/Result b/BnMap str)) (child i64) (logmass f64)) -> bool
+  (match x
+    ((r/Err _) nil)
+    ((r/Ok ans)
+     (let* ((s (b/bnmap-states ans)) (d (f64- (b/bnmap-log-joint ans) logmass)))
+       (and (fx= (i32-vec-len s) 2) (fx= (i32-vec-ref s 0) 1) (fx= (i32-vec-ref s 1) child)
+            (f64< d 1e-13) (f64> d -1e-13))))))
+
+;; Covers both observed-only and mixed observed/free MAP.
+(def- review-map? ((g b/BnGraph) (e i32-vec)) -> bool
+  (and (review-map-result? (b/bn-map g '(0) e) -1 -1.3862943611198906)
+       (review-map-result? (b/bn-map g '(1 0) e) 0 -2.0794415416798357)))
+
+;; Runs each review reproducer independently so the unfixed implementation shows every failure.
+(def main-review () -> str
+  (match (review-net)
+    ((r/Err s) s)
+    ((r/Ok g)
+     (let* ((e (i32-vec-from-list '(1 -1)))
+            (ess (review-ess?)) (rhat (review-rhat?)) (q (review-query? g e))
+            (j (review-joint? g e)) (m (review-map? g e)) (zero (review-impossible?))
+            (status (cat "ESS=" (str ess) " RHAT=" (str rhat) " QUERY=" (str q) " JOINT=" (str j)
+                      " MAP=" (str m) " IMPOSSIBLE=" (str zero))))
+       (if (and ess rhat q j m zero) (cat "PROB_REVIEW_OK " status) status)))))
+
+;; Runs every invalid trial under a pure compilation; any raise fails the enclosing process.
+(def main () -> str
+  (let ((review (main-review)))
+    (cond
+      ((not (wide)) "factor cap regression")
+      ((not (divergent)) "nonfinite proposal regression")
+      ((not (ties)) "tie witness regression")
+      ((not (below-floor?)) "variance floor regression")
+      ((or (fx< (len review) 14) (not (equal (sub review 0 14) "PROB_REVIEW_OK"))) review)
+      (t (let ((done (fuzz 0 60000 (rng/rng-from-seed 9037021))))
+           (if (fx= done 60000) "PROB_EDGE_OK 60000 invalid trials; 0 raises"
+             (cat "invalid trial not rejected: " (str done))))))))

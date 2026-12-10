@@ -1,0 +1,461 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p12_scalar_fp_los_test.aln -- P12-C2 scalar FP codegen, constant pooling & LOS vector-set gate
+;;; Checks, in order:
+;;;   1. IEEE-754 f64=/(not f64=)/= edge cases (NaN, quiet-NaN payload, literal -0.0, +0.0, +/-Inf, subnormals,
+;;;      both materialized and branched) plus SIMD+scalar upper-lane preservation across x86-64 and AArch64 -O1/-O2.
+;;;   2. x86-64 disassembly scoped strictly to user xfn_* functions (GNU objdump -d -r): adjacent pxor+cvtsi2sd
+;;;      and pxor+cross-reg sqrtsd pairs, ucomisd+jne+(jae|jb) branch ordering, RIP-relative movdqu FP constant
+;;;      pool deduplication across user xfn_* functions, and AArch64 xba_dfk_ pool deduplication.
+;;;   3. 4 MB LOS f64/f32/i64-vec-set: shared/aliased 4 MB CoW immutability + OOB index traps inside xa-try
+;;;      (sandbox mode 3), plus 0 B/set GC allocation under --gc-size 65536 (inside and outside xa-try).
+;;;   4. Cross-target object compilation: aarch64-apple-darwin (Mach-O), aarch64-android (ELF64),
+;;;      x86_64-windows (Win64 COFF), plus alien-ir-verify on both x86-64 and aarch64.
+;;; Missing optional tools print [SKIP]. Usage: [ALIEN=...] [IRV=...] ./tests/compiler/p12_scalar_fp_los_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and a file name.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Parses a non-negative base-10 integer starting at `i` in `txt`.
+(def- parse-u64-at ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte txt i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-u64-at txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Returns `ALLOC_BYTES` from `--gc-stats` combined stdout/stderr, or -1.
+(def- alloc-bytes-of ((txt str)) -> i64
+  (let ((pos (string-find txt "ALLOC_BYTES=" 0)))
+    (if (fx< pos 0) -1 (parse-u64-at txt (fx+ pos 12) (len txt) 0))))
+
+;; Counts non-overlapping occurrences of `needle` in `hay`.
+(def- count-substr ((hay str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find hay needle i)))
+    (if (fx< p 0) acc (count-substr hay needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; Test program 1 part A: IEEE-754 f64=/(not f64=)/=, -0.0, NaN payload, sqrt/cvtsi2sd, constant pooling & SIMD.
+(def- src-fp-edge-a () -> str
+  (cat
+    "(def- feq-br ((a f64) (b f64)) -> i64 (if (f64= a b) 1 0))\n"
+    "(def- fne-br ((a f64) (b f64)) -> i64 (if (not (f64= a b)) 1 0))\n"
+    "(def- fne-inv ((a f64) (b f64)) -> i64 (if (f64= a b) 0 1))\n"
+    "(def- feq-val ((a f64) (b f64)) -> bool (f64= a b))\n"
+    "(def- fne-val ((a f64) (b f64)) -> bool (not (f64= a b)))\n"
+    "(def- num-eq-f64 ((a f64) (b f64)) -> i64 (if (= a b) 1 0))\n"
+    "(def- neg-zero-lit () -> f64 -0.0)\n"
+    "(def- qnan-payload () -> f64 (bits->f64 9221120237041090561))\n"
+    "(def- qnan-canon () -> f64 (f64 \"nan\"))\n"
+    "(def- sqrt-loop ((n i64) (i i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc (sqrt-loop n (fx+ i 1) (f64+ acc (f64sqrt (f64+ (f64 i) 1.5))))))\n"
+    "(def- sqrt-pair ((x f64)) -> f64\n"
+    "  (let ((a (f64sqrt x)) (b (f64sqrt (f64+ x 2.5)))) (f64+ a b)))\n"
+    "(def- const-pool-a ((x f64)) -> f64\n"
+    "  (let* ((a (f64+ (f64* x 3.141592653589793) 2.718281828459045))\n"
+    "         (b (f64+ (f64* a 3.141592653589793) 2.718281828459045)))\n"
+    "    (f64+ b 1.618033988749895)))\n"
+    "(def- const-pool-b ((x f64)) -> f64\n"
+    "  (let* ((a (f64+ (f64* x 3.141592653589793) 2.718281828459045))\n"
+    "         (b (f64+ (f64* a 1.618033988749895) 3.141592653589793)))\n"
+    "    (f64+ b 2.718281828459045)))\n"
+    "(def- fcmp-scan ((n i64) (i i64) (tval f64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64 (fx- (fxand (fx* i 2654435761) 1023) 512)))\n"
+    "           (hit (if (f64= x tval) 1 0)))\n"
+    "      (fcmp-scan n (fx+ i 1) tval (fx+ acc hit)))))\n"
+    "(def- f64-daxpy ((dst !f64-vec) (a f64-vec) (b f64-vec) (al f64) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n) (f64-daxpy (f64-vec-set dst i (f64+ (f64* al (f64-vec-ref a i)) (f64-vec-ref b i))) a b al (fx+ i 1) n) dst))\n"
+    "(def- fill-seq ((v !f64-vec) (i i64) (n i64) (base f64)) -> !f64-vec\n"
+    "  (if (fx< i n) (fill-seq (f64-vec-set v i (f64+ base (f64 i))) (fx+ i 1) n base) v))\n"
+    "(def- sum-lanes ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx< i n) (sum-lanes v (fx+ i 1) n (f64+ acc (f64* (f64+ (f64 i) 1.0) (f64-vec-ref v i)))) acc))\n"
+    "(def- simd-mix ((n i64)) -> i64\n"
+    "  (let* (((a !f64-vec) (fill-seq (f64-vec-make n 0.0) 0 n 1.25))\n"
+    "         ((b !f64-vec) (fill-seq (f64-vec-make n 0.0) 0 n 0.5))\n"
+    "         ((d !f64-vec) (f64-vec-make n 0.0))\n"
+    "         (al (f64sqrt (f64 n)))\n"
+    "         (out (f64-daxpy d a b al 0 n)))\n"
+    "    (int (f64* (sum-lanes out 0 n 0.0) 10.0))))\n"))
+
+;; Test program 1 part B: driver verifying all IEEE-754 edge cases, -0.0, NaN payload, and SIMD upper lanes.
+(def- src-fp-edge () -> str
+  (cat
+    (src-fp-edge-a)
+    "(def- b2i ((b bool)) -> i64 (if b 1 0))\n"
+    "(def- run-edge () -> str\n"
+    "  (let* ((pz 0.0) (nz (neg-zero-lit))\n"
+    "         (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))\n"
+    "         (nan1 (f64/ 0.0 0.0)) (nan2 (qnan-payload)) (nan3 (qnan-canon))\n"
+    "         (sub1 5e-324) (sub2 1e-323)\n"
+    "         (nz-inv (f64/ 1.0 nz))\n"
+    "         (r0 (feq-br pz nz)) (r1 (fne-br pz nz))\n"
+    "         (r2 (feq-br nan1 nan1)) (r3 (fne-br nan1 nan1))\n"
+    "         (r4 (feq-br nan2 nan2)) (r5 (fne-inv nan2 0.0))\n"
+    "         (r6 (feq-br pinf pinf)) (r7 (feq-br pinf ninf))\n"
+    "         (r8 (feq-br ninf nz-inv)) (r9 (feq-br sub1 sub1))\n"
+    "         (r10 (feq-br sub1 sub2)) (r11 (feq-br sub1 0.0))\n"
+    "         (r12 (b2i (feq-val nan1 nan1))) (r13 (b2i (fne-val nan1 nan1)))\n"
+    "         (r14 (b2i (feq-val pz nz))) (r15 (num-eq-f64 nan3 nan3))\n"
+    "         (r16 (b2i (= (f64->bits nz) 9223372036854775808)))\n"
+    "         (r17 (b2i (= (f64->bits nan2) 9221120237041090561)))\n"
+    "         (r18 (fcmp-scan 4096 0 17.0 0))\n"
+    "         (s1 (int (f64* (sqrt-loop 100 0 0.0) 1000.0)))\n"
+    "         (s2 (int (f64* (sqrt-pair 4.0) 1000.0)))\n"
+    "         (cp (int (f64* (f64+ (const-pool-a 1.0) (const-pool-b 2.0)) 100.0)))\n"
+    "         (sm (simd-mix 37)))\n"
+    "    (cat (str r0) \",\" (str r1) \",\" (str r2) \",\" (str r3) \",\" (str r4) \",\" (str r5) \",\"\n"
+    "         (str r6) \",\" (str r7) \",\" (str r8) \",\" (str r9) \",\" (str r10) \",\" (str r11) \",\"\n"
+    "         (str r12) \",\" (str r13) \",\" (str r14) \",\" (str r15) \",\" (str r16) \",\" (str r17) \",\"\n"
+    "         (str r18) \",\" (str s1) \",\" (str s2) \",\" (str cp) \",\" (str sm))))\n"
+    "(let ((args (reverse (sys-argv))))\n"
+    "  (if (and (fx>= (len args) 2) (equal (nth 1 args) \"--\") (equal (nth 0 args) \"bench\"))\n"
+    "    (print (str (int (sqrt-loop 2000000 0 0.0))))\n"
+    "    (print (run-edge))))\n"))
+
+;; Test program 2 part A: 4 MB LOS scatter loops and full-vector immutability verifiers.
+(def- src-los-a () -> str
+  (cat
+    "(def- scatter-f64 ((v !f64-vec) (n i64) (i i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((idx (fxand (fx* i 2654435761) (fx- n 1))))\n"
+    "      (scatter-f64 (f64-vec-set v idx (f64+ (f64 i) 0.5)) n (fx+ i 1)))))\n"
+    "(def- scatter-f32 ((v !f32-vec) (n i64) (i i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((idx (fxand (fx* i 2654435761) (fx- n 1))))\n"
+    "      (scatter-f32 (f32-vec-set v idx (f64+ (f64 i) 0.5)) n (fx+ i 1)))))\n"
+    "(def- scatter-i64 ((v !i64-vec) (n i64) (i i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((idx (fxand (fx* i 2654435761) (fx- n 1))))\n"
+    "      (scatter-i64 (i64-vec-set v idx (fx+ i 1)) n (fx+ i 1)))))\n"
+    "(def- all-f64-eq ((v f64-vec) (i i64) (n i64) (want f64)) -> i64\n"
+    "  (if (fx>= i n) 1 (if (f64= (f64-vec-ref v i) want) (all-f64-eq v (fx+ i 1) n want) 0)))\n"
+    "(def- all-f32-eq ((v f32-vec) (i i64) (n i64) (want f64)) -> i64\n"
+    "  (if (fx>= i n) 1 (if (f64= (f32-vec-ref v i) want) (all-f32-eq v (fx+ i 1) n want) 0)))\n"
+    "(def- all-i64-eq ((v i64-vec) (i i64) (n i64) (want i64)) -> i64\n"
+    "  (if (fx>= i n) 1 (if (fx= (i64-vec-ref v i) want) (all-i64-eq v (fx+ i 1) n want) 0)))\n"
+    "(def- is-err ((r (vec any))) -> i64 (if (eq (vec-ref r 0) 'err) 1 0))\n"))
+
+;; Test program 2 part B: 4 MB LOS shared/aliased CoW + OOB traps inside xa-try, and 0 B/set unique loops.
+(def- src-los () -> str
+  (cat
+    (src-los-a)
+    "(def- cow-and-oob-check () -> str !try\n"
+    "  (let* ((n64 524288) (n32 1048576)\n"
+    "         (a (f64-vec-make n64 1.25)) (c (f32-vec-make n32 2.5)) (e (i64-vec-make n64 10))\n"
+    "         (mut (xa-try (lambda ()\n"
+    "                        (let* ((b0 (f64-vec-set a 0 99.5))\n"
+    "                               (b1 (f64-vec-set b0 524287 88.25))\n"
+    "                               (d0 (f32-vec-set c 0 77.25))\n"
+    "                               (d1 (f32-vec-set d0 1048575 66.5))\n"
+    "                               (f0 (i64-vec-set e 0 42))\n"
+    "                               (f1 (i64-vec-set f0 524287 99)))\n"
+    "                          (cat (str (f64-vec-ref b1 524287)) \",\"\n"
+    "                               (str (f32-vec-ref d1 1048575)) \",\" (str (i64-vec-ref f1 524287)))))))\n"
+    "         (o1 (is-err (xa-try (lambda () (f64-vec-set a (fx- -1 n64) 1.0)))))\n"
+    "         (o2 (is-err (xa-try (lambda () (f64-vec-set a n64 1.0)))))\n"
+    "         (o3 (is-err (xa-try (lambda () (f32-vec-set c (fx- -1 n32) 1.0)))))\n"
+    "         (o4 (is-err (xa-try (lambda () (f32-vec-set c n32 1.0)))))\n"
+    "         (o5 (is-err (xa-try (lambda () (i64-vec-set e (fx- -1 n64) 1)))))\n"
+    "         (o6 (is-err (xa-try (lambda () (i64-vec-set e n64 1)))))\n"
+    "         (o7 (is-err (xa-try (lambda () (let (((u !f64-vec) (f64-vec-make n64 0.0))) (f64-vec-set u n64 1.0))))))\n"
+    "         (o8 (is-err (xa-try (lambda () (let (((u !i64-vec) (i64-vec-make n64 0))) (i64-vec-set u (fx- -1 n64) 1))))))\n"
+    "         (ok-a (all-f64-eq a 0 n64 1.25))\n"
+    "         (ok-c (all-f32-eq c 0 n32 2.5))\n"
+    "         (ok-e (all-i64-eq e 0 n64 10)))\n"
+    "    (cat (str (vec-ref mut 1)) \",\" (str ok-a) \",\" (str ok-c) \",\" (str ok-e) \",\"\n"
+    "         (str (fx+ o1 (fx+ o2 (fx+ o3 (fx+ o4 (fx+ o5 (fx+ o6 (fx+ o7 o8)))))))))))\n"
+    "(def main () (!io !try)\n"
+    "  (let* ((args (reverse (sys-argv)))\n"
+    "         (mode (if (and (fx>= (len args) 2) (equal (nth 1 args) \"--\")) (nth 0 args) \"\")))\n"
+    "    (cond\n"
+    "      ((equal mode \"cow\") (print (cow-and-oob-check)))\n"
+    "      ((equal mode \"try\")\n"
+    "       (let* ((n 524288)\n"
+    "              (r1 (xa-try (lambda () (let* (((v !f64-vec) (f64-vec-make n 0.0)) (v1 (scatter-f64 v n 0))) (f64-vec-ref v1 0)))))\n"
+    "              (r2 (xa-try (lambda () (let* (((v !f32-vec) (f32-vec-make n 0.0)) (v1 (scatter-f32 v n 0))) (f32-vec-ref v1 0)))))\n"
+    "              (r3 (xa-try (lambda () (let* (((v !i64-vec) (i64-vec-make n 0)) (v1 (scatter-i64 v n 0))) (i64-vec-ref v1 0))))))\n"
+    "         (print (cat (str (vec-ref r1 1)) \",\" (str (vec-ref r2 1)) \",\" (str (vec-ref r3 1))))))\n"
+    "      (t\n"
+    "       (let* ((n 524288) ((v !f64-vec) (f64-vec-make n 0.0)) (v1 (scatter-f64 v n 0)))\n"
+    "         (print (str (f64-vec-ref v1 0))))))))\n"
+    "(main)\n"))
+
+;; Compiles `src-path` with `alien` and `flags`, returning the exec result tuple `(rc out err)`.
+(def- compile-bin ((alien str) (flags (list str)) (src-path str) (out-path str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (cons alien flags) (list "--file" src-path "--bin" out-path)) ""))
+
+;; Compiles `src-path` to an object file with `alien` and `flags`.
+(def- compile-obj ((alien str) (flags (list str)) (src-path str) (out-path str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (cons alien flags) (list "--file" src-path "--out-obj" out-path)) ""))
+
+;; Extracts only the disassembly lines belonging to user `xfn_*` functions from `objdump -d -r -M intel`.
+(def- extract-xfn-lines ((lines (list str)) (in-xfn bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (hdr (and (fx> (len ln) 2) (fx= (byte ln (fx- (len ln) 1)) 58) (fx= (byte ln (fx- (len ln) 2)) 62))))
+      (if hdr
+        (extract-xfn-lines (cdr lines) (fx>= (string-find ln "<xfn_" 0) 0) acc)
+        (extract-xfn-lines (cdr lines) in-xfn (if in-xfn (cons ln acc) acc))))))
+
+;; Parses an objdump instruction line into `(cons mnemonic operands)`, or nil for reloc/continuation lines.
+(def- parse-ins-line ((ln str)) -> (? (pair str str))
+  (let ((t1 (string-find ln "\t" 0)))
+    (if (fx< t1 0)
+      nil
+      (let ((t2 (string-find ln "\t" (fx+ t1 1))))
+        (if (or (fx< t2 0) (fx>= (string-find ln "R_X86_64_" 0) 0))
+          nil
+          (let* ((rest (s/trim (sub ln (fx+ t2 1) (len ln))))
+                 (sp (string-find rest " " 0)))
+            (cond
+              ((fx= (len rest) 0) nil)
+              ((fx< sp 0) (cons rest ""))
+              (t
+               (cons (sub rest 0 sp) (s/trim (sub rest (fx+ sp 1) (len rest))))))))))))
+
+;; Extracts the destination register name before `,` from an operand string, or "".
+(def- op-dst ((ops str)) -> str
+  (let ((c (string-find ops "," 0)))
+    (if (fx< c 0) "" (s/trim (sub ops 0 c)))))
+
+;; Extracts the second register name after `,` (stopping at whitespace), or "".
+(def- op-src ((ops str)) -> str
+  (let ((c (string-find ops "," 0)))
+    (if (fx< c 0)
+      ""
+      (let* ((r (s/trim (sub ops (fx+ c 1) (len ops))))
+             (sp (string-find r " " 0)))
+        (if (fx< sp 0) r (sub r 0 sp))))))
+
+;; Extracts the `.data+0x...` relocation target from an objdump reloc line, or "".
+(def- reloc-data-tgt ((ln str)) -> str
+  (let ((p (string-find ln ".data+" 0)))
+    (if (fx< p 0) "" (s/trim (sub ln p (len ln))))))
+
+;; True when string `x` is already in list `xs`.
+(def- str-mem-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-mem-p x (cdr xs)))))
+
+;; Value of the lowercase hex digits of `s` from `i`, or -1 at the first other byte.
+(def- hex-val ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let* ((c (byte s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1))))
+      (if (fx< d 0) -1 (hex-val s (fx+ i 1) (fx+ (fx* acc 16) d))))))
+
+;; Hex text of a section from `objdump -s` rows ` ADDR w0 w1 w2 w3  ascii` (16 bytes each, the four groups in a fixed
+;; 35-column field), or nil unless every row starts where the previous one ended, from address 0.
+(def- dump-hex ((lines (list str)) (next i64) (acc (list str))) -> (? str)
+  (if (null lines)
+    (string-join (reverse acc) "")
+    (let* ((ln (car lines))
+           (sp (if (and (fx> (len ln) 6) (fx= (byte ln 0) 32)) (string-find ln " " 1) -1))
+           (addr (if (fx> sp 1) (hex-val (sub ln 1 sp) 0 0) -1))
+           (e (if (fx< (len ln) (fx+ sp 36)) (len ln) (fx+ sp 36))))
+      (cond
+        ((fx< addr 0) (dump-hex (cdr lines) next acc))
+        ((not (fx= addr next)) nil)
+        (t (dump-hex (cdr lines) (fx+ next 16) (cons (s/replace-all (sub ln (fx+ sp 1) e) " " "") acc)))))))
+
+;; The 16 bytes (32 hex digits) a RIP-relative `movdqu` with PC32 reloc target `.data+0xOFF` loads (OFF + 4), or "".
+(def- pool-val ((hx str) (tgt str)) -> str
+  (let* ((p (string-find tgt "+0x" 0))
+         (off (if (fx< p 0) -1 (hex-val (sub tgt (fx+ p 3) (len tgt)) 0 0)))
+         (b (fx* (fx+ off 4) 2)))
+    (if (or (fx< off 0) (fx> (fx+ b 32) (len hx))) "" (sub hx b (fx+ b 32)))))
+
+;; Number of distinct non-empty 16-byte values the pool targets `ts` load (`acc` holds the values seen so far).
+(def- distinct-pool-vals ((hx str) (ts (list str)) (acc (list str))) -> i64
+  (if (null ts)
+    (len acc)
+    (let ((v (pool-val hx (car ts))))
+      (distinct-pool-vals hx (cdr ts) (if (or (equal v "") (str-mem-p v acc)) acc (cons v acc))))))
+
+;; Scans user `xfn_*` disassembly lines and returns `#(pxor-cvt pxor-sqrt ucom-jae ucom-jb pool-loads uniq-target-list)`.
+(def- scan-xfn-disasm ((lines (list str)) (p2 str) (p1m str) (p1o str) (want-rel bool)
+                       (pc i64) (ps i64) (uj i64) (ub i64) (pl i64) (ut (list str))) -> (vec any)
+  (if (null lines)
+    (vec pc ps uj ub pl ut)
+    (let* ((ln (car lines))
+           (ins (parse-ins-line ln)))
+      (if (null ins)
+        (let* ((tgt (if want-rel (reloc-data-tgt ln) ""))
+               (ut1 (if (and (fx> (len tgt) 0) (not (str-mem-p tgt ut))) (cons tgt ut) ut)))
+          (scan-xfn-disasm (cdr lines) p2 p1m p1o (if (fx> (len tgt) 0) nil want-rel) pc ps uj ub pl ut1))
+        (let* ((m (car ins))
+               (o (cdr ins))
+               (d (op-dst o))
+               (s2 (op-src o))
+               (p-pxor (and (equal p1m "pxor") (fx> (len d) 0) (equal p1o (cat d "," d))))
+               (pc1 (if (and (equal m "cvtsi2sd") p-pxor) (fx+ pc 1) pc))
+               (ps1 (if (and (equal m "sqrtsd") (not (equal d s2)) p-pxor) (fx+ ps 1) ps))
+               (uj1 (if (and (equal p2 "ucomisd") (equal p1m "jne") (equal m "jae")) (fx+ uj 1) uj))
+               (ub1 (if (and (equal p2 "ucomisd") (equal p1m "jne") (equal m "jb")) (fx+ ub 1) ub))
+               (is-pool (and (equal m "movdqu") (fx>= (string-find o "[rip+" 0) 0)))
+               (pl1 (if is-pool (fx+ pl 1) pl)))
+          (scan-xfn-disasm (cdr lines) p1m m o is-pool pc1 ps1 uj1 ub1 pl1 ut))))))
+
+;; Runs IEEE-754 parity checks (including -0.0, NaN payload, SIMD upper lanes) on x86-64 and AArch64 -O1/-O2.
+(def- check-ieee-parity ((alien str) (src str) (wd str) (qemu (? str))) -> i64 (!io !exec)
+  (let* ((b1 (join-path wd "fp_x64_o1"))
+         (b2 (join-path wd "fp_x64_o2"))
+         (c1 (compile-bin alien (list "-O1") src b1))
+         (c2 (compile-bin alien (list "-O2") src b2))
+         (f0 (report (fx= (at c1 0) 0) "x86-64 -O1 compile fp_edge" (at c1 2)))
+         (f1 (fx+ f0 (report (fx= (at c2 0) 0) "x86-64 -O2 compile fp_edge" (at c2 2))))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1) "") (vec 1 "" "")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2) "") (vec 1 "" "")))
+         (o1 (s/trim (at r1 1)))
+         (o2 (s/trim (at r2 1)))
+         ;; r0..r18: pz==nz=1, pz!=nz=0, nan==nan=0, nan!=nan=1, qnan==qnan=0, qnan!=0=1, +inf==+inf=1, +inf==-inf=0,
+         ;; -inf==1/-0=1, sub1==sub1=1, sub1==sub2=0, sub1==0=0, mat(nan==nan)=0, mat(nan!=nan)=1, mat(pz==nz)=1,
+         ;; num-eq(nan,nan)=0, bits(-0.0)==0x8000..=1, bits(qnan)==0x7ff8..01=1, fcmp-scan(4096, 17.0)=4.
+         (want-pfx "1,0,0,1,0,1,1,0,1,1,0,0,0,1,1,0,1,1,4,")
+         (f2 (fx+ f1 (report (and (fx= (at r1 0) 0) (string-eq-at o1 0 want-pfx))
+                       "x86-64 -O1 IEEE-754 + -0.0 + NaN payload + SIMD" o1)))
+         (f3 (fx+ f2 (report (and (fx= (at r2 0) 0) (equal o1 o2))
+                       "x86-64 -O2 == -O1 IEEE-754 + SIMD parity" (cat o1 " vs " o2))))
+         (ba1 (join-path wd "fp_a64_o1"))
+         (ba2 (join-path wd "fp_a64_o2"))
+         (ca1 (compile-bin alien (list "-O1" "--target" "aarch64-linux") src ba1))
+         (ca2 (compile-bin alien (list "-O2" "--target" "aarch64-linux") src ba2))
+         (f4 (fx+ f3 (report (and (fx= (at ca1 0) 0) (fx= (at ca2 0) 0))
+                       "aarch64-linux -O1/-O2 compile fp_edge" (cat (at ca1 2) (at ca2 2))))))
+    (if (null qemu)
+      (progn (print "[SKIP] AArch64 IEEE-754 parity: qemu-aarch64 not found") f4)
+      (let* ((ra1 (sh/exec-cmd (list qemu ba1) ""))
+             (ra2 (sh/exec-cmd (list qemu ba2) ""))
+             (oa1 (s/trim (at ra1 1)))
+             (oa2 (s/trim (at ra2 1)))
+             (f5 (fx+ f4 (report (and (fx= (at ra1 0) 0) (equal oa1 o1))
+                           "aarch64 -O1 == x86-64 IEEE-754 + SIMD parity" (cat oa1 " vs " o1)))))
+        (fx+ f5 (report (and (fx= (at ra2 0) 0) (equal oa2 o2))
+                  "aarch64 -O2 == x86-64 IEEE-754 + SIMD parity" (cat oa2 " vs " o2)))))))
+
+;; Checks user xfn_* disassembly for adjacent pxor pairs, ucomisd+jne+(jae|jb), and FP pool deduplication.
+(def- check-disasm-and-pool ((alien str) (src str) (wd str) (objdump (? str)) (nm-bin (? str))) -> i64 (!io !exec)
+  (let* ((obj-x64 (join-path wd "fp_edge_x64.o"))
+         (obj-a64 (join-path wd "fp_edge_a64.o"))
+         (cx (compile-obj alien (list "-O2") src obj-x64))
+         (ca (compile-obj alien (list "-O2" "--target" "aarch64-linux") src obj-a64))
+         (f0 (report (and (fx= (at cx 0) 0) (fx= (at ca 0) 0))
+               "compile fp_edge .o for x86-64 and aarch64" (cat (at cx 2) (at ca 2)))))
+    (if (or (null objdump) (null nm-bin))
+      (progn (print "[SKIP] disasm/pool checks: objdump or nm not found") f0)
+      (let* ((dis (at (sh/exec-cmd (list objdump "-d" "-r" "-M" "intel" obj-x64) "") 1))
+             (hx (dump-hex (s/split-lines (at (sh/exec-cmd (list objdump "-s" "-j" ".data" obj-x64) "") 1)) 0 nil))
+             (nma (at (sh/exec-cmd (list nm-bin obj-a64) "") 1))
+             (xlines (extract-xfn-lines (s/split-lines dis) nil nil))
+             (st (scan-xfn-disasm xlines "" "" "" nil 0 0 0 0 0 nil))
+             (n-pxor-cvt (at st 0))
+             (n-pxor-sqrt (at st 1))
+             (n-ucom-jae (at st 2))
+             (n-ucom-jb (at st 3))
+             (n-pl (at st 4))
+             (n-ut (len (at st 5)))
+             (n-uv (if (null hx) 0 (distinct-pool-vals hx (at st 5) nil)))
+             (n-a64-dfk (count-substr nma "xba_dfk_" 0 0))
+             (f1 (fx+ f0 (report (fx> n-pxor-cvt 0)
+                           (cat "user xfn_* disasm: adjacent pxor+cvtsi2sd pairs (" (str n-pxor-cvt) ")")
+                           "no adjacent pxor xmmN,xmmN + cvtsi2sd xmmN in xfn_*")))
+             (f2 (fx+ f1 (report (fx> n-pxor-sqrt 0)
+                           (cat "user xfn_* disasm: adjacent pxor+cross-reg sqrtsd pairs (" (str n-pxor-sqrt) ")")
+                           "no adjacent pxor xmmN,xmmN + sqrtsd xmmN,xmmM in xfn_*")))
+             (f3 (fx+ f2 (report (and (fx> n-ucom-jae 0) (fx>= (fx+ n-ucom-jae n-ucom-jb) 3))
+                           (cat "user xfn_* disasm: ucomisd+jne+jae=" (str n-ucom-jae) " jne+jb=" (str n-ucom-jb))
+                           (cat "jae=" (str n-ucom-jae) " jb=" (str n-ucom-jb)))))
+             (f4 (fx+ f3 (report (and (fx> n-pl n-ut) (fx> n-ut 0) (fx= n-uv n-ut))
+                           (cat "user xfn_* FP pool dedup: " (str n-pl) " movdqu loads -> " (str n-ut)
+                                " unique slots, each a distinct 16 B value")
+                           (cat "loads=" (str n-pl) " uniq=" (str n-ut) " distinct-values=" (str n-uv))))))
+        (fx+ f4 (report (and (fx> n-a64-dfk 0) (fx<= n-a64-dfk 8))
+                  (cat "AArch64 FP pool deduplication (xba_dfk_=" (str n-a64-dfk) " <= 8)")
+                  (cat "xba_dfk_=" (str n-a64-dfk))))))))
+
+;; Checks 4 MB LOS vector-set correctness, shared-LOS CoW + OOB traps inside xa-try, and 0 B/set GC allocation.
+(def- check-los-vec-set ((alien str) (src str) (wd str)) -> i64 (!io !exec)
+  (let* ((bin (join-path wd "los_x64_o2"))
+         (c0 (compile-bin alien (list "-O2") src bin))
+         (f0 (report (fx= (at c0 0) 0) "x86-64 -O2 compile 4MB LOS vec-set" (at c0 2)))
+         (rcow (sh/exec-cmd (list bin "--" "cow") ""))
+         (f1 (fx+ f0 (report (and (fx= (at rcow 0) 0) (equal (s/trim (at rcow 1)) "88.25,66.5,99,1,1,1,8"))
+                       "4MB LOS shared/aliased CoW immutability + 8 OOB traps inside xa-try"
+                       (s/trim (at rcow 1)))))
+         (rtry (sh/exec-timed (list bin "--gc-size" "65536" "--gc-stats" "--" "try") ""))
+         (ms-try (at rtry 3))
+         (ab-try (alloc-bytes-of (cat (at rtry 1) (at rtry 2))))
+         (f2 (fx+ f1 (report (and (fx= (at rtry 0) 0)
+                                  (equal (s/trim (at rtry 1)) "0.5,0.5,1")
+                                  (fx>= ab-try 10485760) (fx< ab-try 10600000))
+                       (cat "4MB LOS f64/f32/i64-vec-set inside xa-try: 0 B/set (ALLOC_BYTES="
+                            (str ab-try) ", wall=" (str ms-try) " ms)")
+                       (cat "out=" (s/trim (at rtry 1)) " ALLOC_BYTES=" (str ab-try)))))
+         (rdir (sh/exec-timed (list bin "--gc-size" "65536" "--gc-stats") ""))
+         (ms-dir (at rdir 3))
+         (ab-dir (alloc-bytes-of (cat (at rdir 1) (at rdir 2)))))
+    (fx+ f2 (report (and (fx= (at rdir 0) 0)
+                         (equal (s/trim (at rdir 1)) "0.5")
+                         (fx>= ab-dir 4194304) (fx< ab-dir 4260000))
+              (cat "4MB LOS f64-vec-set direct: 0 B/set (ALLOC_BYTES="
+                   (str ab-dir) ", wall=" (str ms-dir) " ms)")
+              (cat "out=" (s/trim (at rdir 1)) " ALLOC_BYTES=" (str ab-dir))))))
+
+;; Checks cross-target object compilation (Darwin Mach-O, Android ELF64, Win64 COFF) and alien-ir-verify.
+(def- check-cross-targets-and-irv ((alien str) (irv str) (src str) (wd str)) -> i64 (!io !exec)
+  (let* ((o-mac (join-path wd "fp_darwin.o"))
+         (o-and (join-path wd "fp_android.o"))
+         (o-win (join-path wd "fp_win64.obj"))
+         (cm (compile-obj alien (list "-O2" "--target" "aarch64-apple-darwin" "--lib") src o-mac))
+         (ca (compile-obj alien (list "-O2" "--target" "aarch64-linux-android" "--lib") src o-and))
+         (cw (compile-obj alien (list "-O2" "--target" "x86-64-pc-windows-msvc" "--lib") src o-win))
+         (f0 (report (fx= (at cm 0) 0) "cross-target compile: aarch64-apple-darwin Mach-O .o" (at cm 2)))
+         (f1 (fx+ f0 (report (fx= (at ca 0) 0) "cross-target compile: aarch64-linux-android ELF64 .o" (at ca 2))))
+         (f2 (fx+ f1 (report (fx= (at cw 0) 0) "cross-target compile: x86-64-pc-windows-msvc Win64 COFF .obj" (at cw 2))))
+         (ix (sh/exec-cmd (list irv "--file" src) ""))
+         (ia (sh/exec-cmd (list irv "--file" src "--arch" "aarch64") ""))
+         (f3 (fx+ f2 (report (fx= (at ix 0) 0) "alien-ir-verify x86-64 (-O1/-O2)" (at ix 2)))))
+    (fx+ f3 (report (fx= (at ia 0) 0) "alien-ir-verify aarch64 (-O1/-O2)" (at ia 2)))))
+
+;; Entrypoint: runs all P12-C2 checks and prints microbenchmark timing summary.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (wd (if (pairp args) (car args) "build/p12_scalar_fp_los_test"))
+         (fp-src (join-path wd "fp_edge.aln"))
+         (los-src (join-path wd "los_vec.aln"))
+         (qemu (sh/which "qemu-aarch64"))
+         (objdump (sh/which "objdump"))
+         (nm-bin (sh/which "nm")))
+    (sh/mkdir-p wd)
+    (write-file fp-src (src-fp-edge))
+    (write-file los-src (src-los))
+    (let* ((f0 (check-ieee-parity alien fp-src wd qemu))
+           (f1 (fx+ f0 (check-disasm-and-pool alien fp-src wd objdump nm-bin)))
+           (f2 (fx+ f1 (check-los-vec-set alien los-src wd)))
+           (f3 (fx+ f2 (check-cross-targets-and-irv alien irv fp-src wd)))
+           (tb (sh/exec-timed (list (join-path wd "fp_x64_o2") "--" "bench") "")))
+      (print (cat "[BENCH] sqrt-loop 2M iters x86-64 -O2: wall=" (str (at tb 3)) " ms"))
+      (if (fx= f3 0)
+        (progn (print "p12_scalar_fp_los_test: PASS") 0)
+        (progn (print (cat "p12_scalar_fp_los_test: FAIL (" (str f3) ")")) 1)))))

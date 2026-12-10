@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 MED-1): the compiler's carried-contract capture check knew no ADT variant, so the nullary `F1`
+;; pattern counted as a pattern variable that bound the arm's `(F1)` call, and an impl parameter `F1` waived the
+;; contract.
+(data Flag F1 F2)
+(def mkf ((n i64)) -> Flag (if (= n 0) (F1) (F2)))
+(trait (C a)
+  (m ((x a) (y i64) (z (fn () Flag))) -> i64
+    (requires (match (mkf y) (F1 (equal (mkf 1) (F1))) (F2 t)))))
+(impl (C i64)
+  (def m ((x i64) (y i64) (F1 (fn () Flag))) -> i64 y))
+(def main () -> i64 (m 0 0 (lambda () -> Flag (F2))))

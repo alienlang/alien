@@ -1,0 +1,89 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Sol-1 R5: pin the portable BigInt formatter's guarded 256-limb stack scratch and its >256-limb heap fallback
+;; (31..33, 255..257, 512 and 1024 u32 limbs, both signs) against an independent base-10^9 renderer, formatting
+;; at every depth across the 8 KiB stack-headroom guard under xa-try's clamped stack limit, and both paths inside
+;; with-arena and nested xa-try unwinds.
+
+;; Exact b^e by binary exponentiation.
+(def pw (b e acc)
+  (cond
+    ((= e 0) acc)
+    ((= (mod e 2) 1) (pw (* b b) (/ e 2) (* acc b)))
+    (t (pw (* b b) (/ e 2) acc))))
+
+;; 2^(32k): the smallest value with k+1 u32 limbs.
+(def limb-pow (k) (pw 4294967296 k 1))
+
+;; Left-pad a decimal chunk to nine digits.
+(def pad9 (s)
+  (if (>= (len s) 9) s (pad9 (cat "0" s))))
+
+;; Base-10^9 chunks of a non-negative integer, most significant first.
+(def chunks (x acc)
+  (if (< x 1000000000)
+    (cons (str x) acc)
+    (chunks (/ x 1000000000) (cons (pad9 (str (mod x 1000000000))) acc))))
+
+;; Independent decimal rendering that never formats more than nine digits at once.
+(def ref-str (x)
+  (if (< x 0)
+    (cat "-" (string-join (chunks (- 0 x) nil) ""))
+    (string-join (chunks x nil) "")))
+
+;; t iff the runtime formatter agrees with the reference and the string parses back to x.
+(def fmt-ok (x)
+  (let ((s (str x)))
+    (and (equal s (ref-str x)) (= (int s) x))))
+
+;; Check all-ones and lowest values of exactly k limbs, positive and negative.
+(def limb-case (k)
+  (let ((top (- (limb-pow k) 1))
+        (low (limb-pow (- k 1))))
+    (list k (fmt-ok top) (fmt-ok low) (fmt-ok (- 0 top)) (fmt-ok (- 0 low)) (len (str (- 0 top))))))
+
+;; Map limb-case over limb counts.
+(def limb-cases (ks acc)
+  (if (null ks) (reverse acc) (limb-cases (cdr ks) (cons (limb-case (car ks)) acc))))
+
+;; Recurse n frames, then format big at the bottom.
+(def deep (n big)
+  (if (= n 0)
+    (len (str big))
+    (+ 0 (deep (- n 1) big))))
+
+;; Formatted length at depth n, or -1 when the recursion exceeds the clamped stack limit.
+(def probe (n big) !try
+  (let ((r (xa-try (lambda () (deep n big)))))
+    (if (eq (at r 0) 'ok) (at r 1) -1)))
+
+;; Largest depth in [lo, hi) whose probe succeeds.
+(def bisect (lo hi big) !try
+  (if (<= (- hi lo) 1)
+    lo
+    (let ((mid (/ (+ lo hi) 2)))
+      (if (>= (probe mid big) 0) (bisect mid hi big) (bisect lo mid big)))))
+
+;; Depths in [d, stop] whose successful probe returned a wrong length.
+(def scan-bad (d stop big want acc) !try
+  (if (> d stop)
+    (reverse acc)
+    (let ((r (probe d big)))
+      (scan-bad (+ d 1) stop big want (if (and (>= r 0) (not (= r want))) (cons d acc) acc)))))
+
+;; Tag an xa-try result as ok, or keep its error message.
+(def tag (r) (if (eq (at r 0) 'ok) 'ok (at r 1)))
+
+;; Limb boundary cases, near-limit depth scan, and arena/xa-try unwinds; every flag must be t and `bad` nil.
+(def main () !try
+  (let* ((cases (limb-cases (list 31 32 33 255 256 257 512 1024) nil))
+         (big255 (- (limb-pow 255) 1))
+         (want255 (len (str big255)))
+         (maxd (bisect 1 4000000 7))
+         (bad (scan-bad (- maxd 320) (+ maxd 4) big255 want255 nil))
+         (big1024 (- 0 (- (limb-pow 1024) 1)))
+         (arena-heap (with-arena (fmt-ok big1024)))
+         (arena-stack (with-arena (fmt-ok big255)))
+         (try-div0 (tag (xa-try (lambda () (with-arena (len (str (/ big1024 0))))))))
+         (try-nested (xa-try (lambda () (xa-try (lambda () (error (sub (str big1024) 0 12)))))))
+         (try-err (at (xa-try (lambda () (with-arena (error (sub (str big255) 0 12))))) 1)))
+    (list cases (> maxd 1000) bad want255 arena-heap arena-stack try-div0 (tag try-nested) (tag (at try-nested 1)) try-err)))

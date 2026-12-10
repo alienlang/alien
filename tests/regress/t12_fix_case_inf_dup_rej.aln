@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 fix (Opus-2 R55) boundary: a repeated key stays an error under a catch-all on an inferred scrutinee.
+(def f ((c bool)) -> i64
+  (let ((m (if c 'get 'post)))
+    (case m ((get) 1) ((post) 2) ((get) 3) (t 0))))
+(def main () -> (list i64) (list (f t) (f nil)))

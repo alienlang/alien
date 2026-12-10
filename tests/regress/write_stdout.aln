@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression test for write-stdout: direct fd-1 byte write without trailing LF + type-error parity.
+
+;; Probe write-stdout under xa-try and normalize Expected string errors across eval and compiled modes.
+(def ws-try (th) (!io !try !dyn)
+  (let ((r (xa-try th)))
+    (if (eq (at r 0) 'ok)
+      r
+      (vec 'err (if (>= (string-find (at r 1) "Expected string" 0) 0) 'not-str (at r 1))))))
+
+;; Verify write-stdout writes exact raw bytes without trailing LF, returns t, and rejects non-strings.
+(def main () (!io !try !dyn)
+  (let* ((r1 (write-stdout "AB"))
+         (r2 (write-stdout ""))
+         (r3 (write-stdout "#!"))
+         (e1 (ws-try (lambda () (write-stdout 42))))
+         (e2 (ws-try (lambda () (write-stdout nil)))))
+    (list r1 r2 r3 e1 e2)))

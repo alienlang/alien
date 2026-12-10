@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T21 Pillar C: error precedence (1): non-vector first argument raises Runtime type error on all six builtins.
+(struct RawPt (x f64) (y f64))
+(struct RawI (a i64) (b i64))
+
+(def hide (x) x)
+(def err-msg (f) !try (at (xa-try f) 1))
+
+(def main () !try
+  (let ((rp (hide (make-rawpt 1.0 2.0)))
+        (ri (hide (make-rawi 1 2)))
+        (mp (hide (map ':a 1))))
+    (list
+      (err-msg (lambda () (vec-append (hide 42) (hide "bad"))))
+      (err-msg (lambda () (vec-append rp (vec 1))))
+      (err-msg (lambda () (vec-append ri (vec 1))))
+      (err-msg (lambda () (vec-push mp 1)))
+      (err-msg (lambda () (vec-sub (hide "abc") (hide "bad") (hide -1))))
+      (err-msg (lambda () (vec-take (hide nil) (hide "bad"))))
+      (err-msg (lambda () (vec-drop rp (hide -1))))
+      (err-msg (lambda () (vec-tail (hide 0)))))))

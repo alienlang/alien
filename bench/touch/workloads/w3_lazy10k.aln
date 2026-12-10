@@ -1,0 +1,19 @@
+;;; W3 lazy-list-10k-scroll bench workload: 10,000-item fixed-height feed
+;;; virtualized under a bounded overscan window, driven by scroll events.
+;;; Mirrors examples/touch/pulse_feed.aln (which is the matched compile suite
+;;; implementation); duplicated here so the runtime bench is self-contained.
+(struct State (items i64))
+
+;; Always 10,000 logical rows; scroll alone drives the visible window.
+(def init () -> State (make-State 10000))
+
+;; Scroll events never mutate state (the engine updates the list scroll offset).
+(def update ((s State) (ev Event)) (cons s nil))
+
+;; 40 pt rows, 2/4 base/max overscan, list id 42 is checked by the harness.
+(def view ((s State))
+  (v-lazy-list 1 (default-style) 42 (State-items s) 640 2 4 0 0 10))
+
+;; Row labels are computed from the logical index, never stored in memory.
+(def render-row ((s State) (list-id i64) (idx i64))
+  (v-text idx (default-style) (str-cat "Pulse " (int->str idx))))

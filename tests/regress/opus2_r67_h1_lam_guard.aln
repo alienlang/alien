@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R67 (R66 HIGH-1): in a `defun`-only unit a refined `lambda` parameter keeps its always-on guard (alien-eval
+;; models no lambda guard, so it has no eval mode); the skipped desugaring rejected the valid program outright.
+(defun main () -> i64
+  (funcall (lambda ((a (i64 p (> p 0)))) -> i64 a) -5))

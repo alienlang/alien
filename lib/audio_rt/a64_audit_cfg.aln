@@ -1,0 +1,733 @@
+;;; audio_rt.a64_audit_cfg -- decoded intra-function CFG, relocation-pair, dominator, natural-loop,
+;;; and AAPCS64 prologue/epilogue/frame auditor for direct AArch64 release objects
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 6.6, and 7.4). Pure (--caps none --strict-types).
+;;; Builds basic blocks over decoded `A64Insn` arrays, computes exact iterative dominators, checks reducible
+;;; natural loops against exact certified loop counts and loop-exit predicates, verifies closed `adrp`/`add`
+;;; relocation pairs with zero branch relocations, and enforces exact AAPCS64 frame/callee-saved templates.
+(module audio_rt.a64_audit_cfg
+  (export
+    CfgInfo make-cfginfo cfginfo-insns cfginfo-n cfginfo-relmap cfginfo-frame-sz cfginfo-prol-end
+    cfginfo-nbb cfginfo-bb-st cfginfo-bb-en cfginfo-pc-bb cfginfo-succs cfginfo-preds
+    cfginfo-loop-hdrs cfginfo-errs
+    audit-fn-cfg)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.opt_licm :as opt)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.a64_dec :as dec)
+  (import audio_rt.a64_obj_dec :as od)
+
+  ;; Decoded CFG, verified relocation map, frame size, prologue end, basic blocks, and CFG audit diagnostics.
+  (struct CfgInfo
+    (insns (vec dec/A64Insn)) (n i64) (relmap (map i64 str)) (frame-sz i64) (prol-end i64)
+    (nbb i64) (bb-st (vec i64)) (bb-en (vec i64)) (pc-bb (vec i64))
+    (succs (vec (list i64))) (preds (vec (list i64)))
+    (loop-hdrs (map i64 bool)) (errs (list str)))
+
+  ;; ---- Instruction & Relocation-Pair Validation ----
+
+  ;; Check all decoded instructions for `AIUnknown` or `AIRet(rn != 30)`.
+  (def- check-insns ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let ((e (match (at v i)
+                 ((dec/AIUnknown w r) (cat nm ": disallowed AArch64 insn #" (str i) " (" (str w) "): " r))
+                 ((dec/AIRet rn) (if (fx= rn 30) "" (cat nm ": ret must use x30 at insn #" (str i))))
+                 (_ ""))))
+        (check-insns nm v (fx+ i 1) n (if (equal e "") acc (cons e acc))))))
+
+  ;; Extract relocations inside `[fn-off, fn-off + fn-sz)` into `(map insn-idx DecReloc)` and collect errors.
+  (def- collect-fn-rels ((nm str) (rels (list od/DecReloc)) (fn-off i64) (fn-end i64) (is-elf bool)
+                         (rm (map i64 od/DecReloc)) (errs (list str)))
+      -> (pair (map i64 od/DecReloc) (list str))
+    (if (null rels) (cons rm (reverse errs))
+      (let* ((r (car rels))
+             (off (od/decreloc-offset r))
+             (sec (od/decreloc-sec-name r))
+             (is-txt (or (equal sec ".text") (equal sec "__TEXT,__text"))))
+        (if (or (not is-txt) (fx< off fn-off) (fx>= off fn-end))
+          (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf rm errs)
+          (let* ((rel-off (fx- off fn-off))
+                 (idx (fxshr rel-off 2))
+                 (rt (od/decreloc-rtype r))
+                 (ok-type (if is-elf (or (fx= rt 275) (fx= rt 277)) (or (fx= rt 3) (fx= rt 4))))
+                 (dup (not (null (map-get rm idx)))))
+            (cond
+              ((not (fx= (fxand rel-off 3) 0))
+               (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf rm (cons (cat nm ": unaligned reloc") errs)))
+              (dup
+               (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf rm (cons (cat nm ": duplicate reloc at #" (str idx)) errs)))
+              ((not ok-type)
+               (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf rm (cons (cat nm ": unsupported reloc type at #" (str idx)) errs)))
+              ((not (fx= (od/decreloc-addend r) 0))
+               (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf rm (cons (cat nm ": non-zero addend at #" (str idx)) errs)))
+              (t (collect-fn-rels nm (cdr rels) fn-off fn-end is-elf (map-put rm idx r) errs))))))))
+
+  ;; Strip Mach-O leading `_` from symbol name when `is-elf` is nil.
+  (def- norm-sym ((s str) (is-elf bool)) -> str
+    (if (and (not is-elf) (fx> (len s) 0) (fx= (byte s 0) 95)) (sub s 1 (len s)) s))
+
+  ;; Verify every relocation inside the function pairs adjacent `(AIAdrp rd 0)` + `(AIAddSubImm 1 0 0 rd rd 0 0)`
+  ;; targeting a certified `.rodata` symbol, and that every `AIAdrp` carries a relocation.
+  (def- check-reloc-pairs ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (is-elf bool)
+                           (rm (map i64 od/DecReloc)) (ro-syms (map str i64))
+                           (out (map i64 str)) (errs (list str))) -> (pair (map i64 str) (list str))
+    (if (fx>= i n) (cons out (reverse errs))
+      (let ((r (map-get rm i))
+            (ins (at v i))
+            (p21 (if is-elf 275 3))
+            (p12 (if is-elf 277 4)))
+        (cond
+          ((null r)
+           (match ins
+             ((dec/AIAdrp _ _)
+              (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out
+                                 (cons (cat nm ": unrelocated adrp at #" (str i)) errs)))
+             (_ (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out errs))))
+          ((fx= (od/decreloc-rtype r) p21)
+           (let* ((sn (norm-sym (od/decreloc-sym-name r) is-elf))
+                  (r2 (map-get rm (fx+ i 1)))
+                  (ok-adrp (match ins ((dec/AIAdrp rd pd) (if (fx= pd 0) rd -1)) (_ -1)))
+                  (ok-add (if (fx< (fx+ i 1) n)
+                            (match (at v (fx+ i 1))
+                              ((dec/AIAddSubImm sf op sb rd rn im sh)
+                               (and (fx= sf 1) (fx= op 0) (fx= sb 0) (fx= im 0) (fx= sh 0)
+                                    (fx= rd ok-adrp) (fx= rn ok-adrp)))
+                              (_ nil))
+                            nil))
+                  (ok-r2 (and (not (null r2)) (fx= (od/decreloc-rtype r2) p12)
+                              (equal (norm-sym (od/decreloc-sym-name r2) is-elf) sn)))
+                  (ok-sym (not (null (map-get ro-syms sn)))))
+             (if (and (fx>= ok-adrp 0) ok-add ok-r2 ok-sym)
+               (check-reloc-pairs nm v (fx+ i 2) n is-elf rm ro-syms (map-put out (fx+ i 1) sn) errs)
+               (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out
+                                  (cons (cat nm ": invalid adrp/add relocation pair for '" sn "' at #" (str i)) errs)))))
+          (t
+           (check-reloc-pairs nm v (fx+ i 1) n is-elf rm ro-syms out
+                              (cons (cat nm ": orphan or non-adrp relocation at #" (str i)) errs)))))))
+
+  ;; ---- Intra-Function Branches & Basic Block Construction ----
+
+  ;; Extract branch target index (or `-1` if not a branch) and whether instruction falls through.
+  (def- insn-branch-tgt ((ins dec/A64Insn) (i i64)) -> i64
+    (match ins
+      ((dec/AIB wd) (fx+ i wd))
+      ((dec/AIBCond _ wd) (fx+ i wd))
+      ((dec/AICbz _ _ _ wd) (fx+ i wd))
+      (_ -1)))
+
+  ;; True when `ins` is a CFG terminator (`b`, `b.<cc>`, `cbz`/`cbnz`, `ret`).
+  (def- insn-term-p ((ins dec/A64Insn)) -> bool
+    (match ins
+      ((dec/AIB _) t) ((dec/AIBCond _ _) t) ((dec/AICbz _ _ _ _) t) ((dec/AIRet _) t) (_ nil)))
+
+  ;; True when `ins` falls through to `i + 1`.
+  (def- insn-fall-p ((ins dec/A64Insn)) -> bool
+    (match ins ((dec/AIB _) nil) ((dec/AIRet _) nil) (_ t)))
+
+  ;; Validate all intra-function branch targets and mark basic-block leaders.
+  (def- mark-leaders ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (ldr (vec bool)) (errs (list str)))
+      -> (pair (vec bool) (list str))
+    (if (fx>= i n)
+      (let ((e-end (if (and (fx> n 0) (insn-fall-p (at v (fx- n 1))))
+                     (cons (cat nm ": function falls off end without ret/b") errs) errs)))
+        (cons ldr (reverse e-end)))
+      (let* ((ins (at v i))
+             (tgt (insn-branch-tgt ins i))
+             (ldr1 (if (and (insn-term-p ins) (fx< (fx+ i 1) n)) (vec-set ldr (fx+ i 1) t) ldr)))
+        (if (and (not (fx= tgt -1)) (or (fx< tgt 0) (fx>= tgt n)))
+          (mark-leaders nm v (fx+ i 1) n ldr1
+                        (cons (cat nm ": cross-function branch at #" (str i) " -> #" (str tgt)) errs))
+          (let ((ldr2 (if (fx>= tgt 0) (vec-set ldr1 tgt t) ldr1)))
+            (mark-leaders nm v (fx+ i 1) n ldr2 errs))))))
+
+  ;; Collect basic-block start indices from `ldr[0..n)`.
+  (def- collect-bb-starts ((ldr (vec bool)) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (collect-bb-starts ldr (fx+ i 1) n (if (at ldr i) (cons i acc) acc))))
+
+  ;; Fill `bb-st`, `bb-en`, and `pc-bb` vectors from sorted start list `sts`.
+  (def- fill-bbs ((sts (list i64)) (b i64) (n i64) (bst (vec i64)) (ben (vec i64)) (pbb (vec i64)))
+      -> (pair (vec i64) (pair (vec i64) (vec i64)))
+    (if (null sts) (cons bst (cons ben pbb))
+      (let* ((s (car sts))
+             (e (if (null (cdr sts)) n (car (cdr sts))))
+             (pbb1 (fill-pc-bb pbb s e b)))
+        (fill-bbs (cdr sts) (fx+ b 1) n (vec-set bst b s) (vec-set ben b e) pbb1))))
+
+  ;; Assign basic block id `b` to `pc-bb[i .. e)`.
+  (def- fill-pc-bb ((v (vec i64)) (i i64) (e i64) (b i64)) -> (vec i64)
+    (if (fx>= i e) v (fill-pc-bb (vec-set v i b) (fx+ i 1) e b)))
+
+  ;; Add unique edge `dst` to `v[src]`.
+  (def- add-edge ((v (vec (list i64))) (src i64) (dst i64)) -> (vec (list i64))
+    (let ((xs (at v src)))
+      (if (null (member dst xs)) (vec-set v src (cons dst xs)) v)))
+
+  ;; Populate `succs` and `preds` across basic blocks `0 .. nbb - 1`.
+  (def- build-edges ((v (vec dec/A64Insn)) (ben (vec i64)) (pbb (vec i64)) (b i64) (nbb i64) (n i64)
+                     (succs (vec (list i64))) (preds (vec (list i64))))
+      -> (pair (vec (list i64)) (vec (list i64)))
+    (if (fx>= b nbb) (cons succs preds)
+      (let* ((last (fx- (at ben b) 1))
+             (ins (at v last))
+             (tgt (insn-branch-tgt ins last))
+             (s1 (if (and (fx>= tgt 0) (fx< tgt n)) (add-edge succs b (at pbb tgt)) succs))
+             (p1 (if (and (fx>= tgt 0) (fx< tgt n)) (add-edge preds (at pbb tgt) b) preds))
+             (fok (and (insn-fall-p ins) (fx< (fx+ last 1) n)))
+             (s2 (if fok (add-edge s1 b (at pbb (fx+ last 1))) s1))
+             (p2 (if fok (add-edge p1 (at pbb (fx+ last 1)) b) p1)))
+        (build-edges v ben pbb (fx+ b 1) nbb n s2 p2))))
+
+  ;; ---- Iterative Dominators & Natural-Loop Structure Audit ----
+
+  ;; Intersect two sorted ascending block-id lists.
+  (def- intersect-sorted ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((or (null a) (null b)) (reverse acc))
+      ((fx= (car a) (car b)) (intersect-sorted (cdr a) (cdr b) (cons (car a) acc)))
+      ((fx< (car a) (car b)) (intersect-sorted (cdr a) b acc))
+      (t (intersect-sorted a (cdr b) acc))))
+
+  ;; Insert `x` into sorted ascending list without duplicates.
+  (def- insert-sorted ((x i64) (xs (list i64))) -> (list i64)
+    (cond
+      ((null xs) (list x))
+      ((fx= x (car xs)) xs)
+      ((fx< x (car xs)) (cons x xs))
+      (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+  ;; Intersect dominator sets across all reachable predecessors in `ps`.
+  (def- dom-meet ((ps (list i64)) (doms (vec (? (list i64)))) (cur (? (list i64)))) -> (? (list i64))
+    (if (null ps) cur
+      (let ((dp (at doms (car ps))))
+        (cond
+          ((null dp) (dom-meet (cdr ps) doms cur))
+          ((null cur) (dom-meet (cdr ps) doms dp))
+          (t (dom-meet (cdr ps) doms (intersect-sorted cur dp nil)))))))
+
+  ;; Run one pass of dominator fixed-point iteration across blocks `1 .. nbb - 1`.
+  (def- dom-pass ((preds (vec (list i64))) (doms (vec (? (list i64)))) (b i64) (nbb i64) (chg bool))
+      -> (pair (vec (? (list i64))) bool)
+    (if (fx>= b nbb) (cons doms chg)
+      (let ((mt (dom-meet (at preds b) doms nil)))
+        (if (null mt)
+          (dom-pass preds doms (fx+ b 1) nbb chg)
+          (let ((nd (insert-sorted b mt))
+                (od (at doms b)))
+            (if (equal nd od)
+              (dom-pass preds doms (fx+ b 1) nbb chg)
+              (dom-pass preds (vec-set doms b nd) (fx+ b 1) nbb t)))))))
+
+  ;; Iterate dominators to convergence (bounded by `nbb + 4` iterations).
+  (def- compute-doms ((preds (vec (list i64))) (nbb i64) (doms (vec (? (list i64)))) (fuel i64))
+      -> (vec (? (list i64)))
+    (if (fx<= fuel 0) doms
+      (let ((r (dom-pass preds doms 1 nbb nil)))
+        (if (cdr r) (compute-doms preds nbb (car r) (fx- fuel 1)) (car r)))))
+
+  ;; Compute natural loop body for back-edge `(u -> h)` via reverse worklist.
+  (def- nat-loop-body ((preds (vec (list i64))) (wl (list i64)) (body (map i64 bool))) -> (map i64 bool)
+    (if (null wl) body
+      (let ((cur (car wl)))
+        (nat-loop-body preds (push-unseen (at preds cur) body (cdr wl))
+                       (mark-unseen (at preds cur) body)))))
+
+  ;; Push predecessors not yet in `body` onto worklist.
+  (def- push-unseen ((ps (list i64)) (body (map i64 bool)) (wl (list i64))) -> (list i64)
+    (if (null ps) wl
+      (let ((p (car ps)))
+        (push-unseen (cdr ps) body (if (null (map-get body p)) (cons p wl) wl)))))
+
+  ;; Mark predecessors as present in `body`.
+  (def- mark-unseen ((ps (list i64)) (body (map i64 bool))) -> (map i64 bool)
+    (if (null ps) body (mark-unseen (cdr ps) (map-put body (car ps) t))))
+
+  ;; True when any block in `ks` has a successor outside `body`.
+  (def- loop-has-exit-p ((ks (list i64)) (succs (vec (list i64))) (body (map i64 bool))) -> bool
+    (if (null ks) nil
+      (or (any-outside (at succs (car ks)) body) (loop-has-exit-p (cdr ks) succs body))))
+
+  ;; True when any successor in `ss` is absent from `body`.
+  (def- any-outside ((ss (list i64)) (body (map i64 bool))) -> bool
+    (if (null ss) nil (or (null (map-get body (car ss))) (any-outside (cdr ss) body))))
+
+  ;; True when `v[pc]` is a valid non-off-by-one loop exit `b.<cc>` (rejects `b.gt`, `b.ls`, `b.le`, `b.lt`,
+  ;; and restricts `b.hi` strictly to planar 4-wide vector loop `add w3, w2, #4; cmp w3, w22; b.hi`).
+  (def- loop-exit-cc-ok-p ((v (vec dec/A64Insn)) (pc i64) (cc i64)) -> bool
+    (cond
+      ((or (fx= cc (enc/CC-CS)) (fx= cc (enc/CC-GE)) (fx= cc (enc/CC-CC))) t)
+      ((fx= cc (enc/CC-HI))
+       (and (fx>= pc 2)
+            (match (at v (fx- pc 1)) ((dec/AIAddSubReg 0 1 1 31 3 22 0) t) (_ nil))
+            (match (at v (fx- pc 2)) ((dec/AIAddSubImm 0 0 0 3 2 4 0) t) (_ nil))))
+      (t nil)))
+
+  ;; Check loop-exit predicate at back-edge block `b` (bottom-tested branch) or header `h` (top-tested loop).
+  (def- check-loop-pred ((nm str) (v (vec dec/A64Insn)) (ben (vec i64)) (pbb (vec i64))
+                         (h i64) (b i64) (body (map i64 bool)) (errs (list str))) -> (list str)
+    (let* ((last-b (fx- (at ben b) 1))
+           (top-tested (match (at v last-b) ((dec/AIB _) t) (_ nil)))
+           (eb (match (at v last-b)
+                 ((dec/AIBCond cc wd)
+                  (if (and (fx<= wd 0) (not (fx= cc (enc/CC-CC))))
+                    (cat nm ": off-by-one conditional back-edge cc=" (str cc) " at #" (str last-b))
+                    ""))
+                 (_ "")))
+           (last-h (fx- (at ben h) 1))
+           (eh (if (not top-tested) ""
+                 (match (at v last-h)
+                   ((dec/AIBCond cc wd)
+                    (let ((tgt-bb (at pbb (fx+ last-h wd))))
+                      (if (and (fx> wd 0) (null (map-get body tgt-bb)) (not (loop-exit-cc-ok-p v last-h cc)))
+                        (cat nm ": off-by-one or invalid loop exit predicate cc=" (str cc) " at #" (str last-h))
+                        "")))
+                   (_ ""))))
+           (e1 (if (equal eb "") errs (cons eb errs))))
+      (if (equal eh "") e1 (cons eh e1))))
+
+  ;; Scan all backward edges `(b -> s)` (`s <= b`), checking reducibility, back-edge multiplicity, exit existence,
+  ;; and exit predicates. Returns `(pair hdr-counts errs)`.
+  (def- audit-back-edges ((nm str) (v (vec dec/A64Insn)) (ben (vec i64)) (pbb (vec i64)) (succs (vec (list i64)))
+                          (preds (vec (list i64))) (doms (vec (? (list i64)))) (b i64) (nbb i64)
+                          (hcnt (map i64 i64)) (errs (list str))) -> (pair (map i64 i64) (list str))
+    (if (fx>= b nbb) (cons hcnt (reverse errs))
+      (let ((db (at doms b)))
+        (if (null db)
+          (audit-back-edges nm v ben pbb succs preds doms (fx+ b 1) nbb hcnt errs)
+          (let ((r (audit-bb-backs nm v ben pbb succs preds b db (at succs b) hcnt errs)))
+            (audit-back-edges nm v ben pbb succs preds doms (fx+ b 1) nbb (car r) (cdr r)))))))
+
+  ;; Inspect each successor `s` of block `b` for backward edges (`s <= b`).
+  (def- audit-bb-backs ((nm str) (v (vec dec/A64Insn)) (ben (vec i64)) (pbb (vec i64)) (succs (vec (list i64)))
+                        (preds (vec (list i64))) (b i64) (db (list i64)) (ss (list i64))
+                        (hcnt (map i64 i64)) (errs (list str))) -> (pair (map i64 i64) (list str))
+    (if (null ss)
+      (cons hcnt errs)
+      (let ((h (car ss)))
+        (cond
+          ((fx> h b)
+           (audit-bb-backs nm v ben pbb succs preds b db (cdr ss) hcnt errs))
+          ((null (member h db))
+           (audit-bb-backs nm v ben pbb succs preds b db (cdr ss) hcnt
+                           (cons (cat nm ": irreducible backward branch bb" (str b) " -> bb" (str h)) errs)))
+          (t
+           (let* ((body0 (map-put (map-put (map) h t) b t))
+                  (body (if (fx= h b) body0 (nat-loop-body preds (list b) body0)))
+                  (ks (map-keys body))
+                  (c1 (fx+ 1 (or (map-get hcnt h) 0)))
+                  (e1 (if (loop-has-exit-p ks succs body) errs
+                        (cons (cat nm ": infinite loop without exit at bb" (str h)) errs)))
+                  (e2 (check-loop-pred nm v ben pbb h b body e1)))
+             (audit-bb-backs nm v ben pbb succs preds b db (cdr ss) (map-put hcnt h c1) e2)))))))
+
+  ;; Check back-edge multiplicity per header (`<= 1`, or at most one 2-back-edge drain header in `process*`).
+  (def- check-hdr-counts ((nm str) (ks (list i64)) (hcnt (map i64 i64)) (allow-2 bool) (used-2 bool)
+                          (errs (list str))) -> (list str)
+    (if (null ks) (reverse errs)
+      (let* ((h (car ks)) (c (or (map-get hcnt h) 0)))
+        (cond
+          ((fx<= c 1) (check-hdr-counts nm (cdr ks) hcnt allow-2 used-2 errs))
+          ((and allow-2 (not used-2) (fx= c 2)) (check-hdr-counts nm (cdr ks) hcnt allow-2 t errs))
+          (t (check-hdr-counts nm (cdr ks) hcnt allow-2 used-2
+                               (cons (cat nm ": extra backward branch (" (str c) ") to loop header bb" (str h)) errs)))))))
+
+  ;; ---- Exact Expected Natural-Loop Count per ABI Entry ----
+
+  ;; Count `SFor` + `SLoopExit` statements recursively inside `ss`.
+  (def- count-stmt-loops ((ss (list ir/Stmt)) (acc i64)) -> i64
+    (if (null ss) acc
+      (let ((k (match (car ss)
+                 ((ir/SIf _ th el) (fx+ (count-stmt-loops th 0) (count-stmt-loops el 0)))
+                 ((ir/SFor _ _ body) (fx+ 1 (count-stmt-loops body 0)))
+                 ((ir/SLoopExit _ _ _ body) (fx+ 1 (count-stmt-loops body 0)))
+                 (_ 0))))
+        (count-stmt-loops (cdr ss) (fx+ acc k)))))
+
+  ;; Count non-empty reset-init loops for region list `rns`.
+  (def- count-reset-loops ((p sc/Program) (rns (list str)) (acc i64)) -> i64
+    (if (null rns) acc
+      (let* ((rn (car rns))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
+        (if (null r) (count-reset-loops p (cdr rns) acc)
+          (let* ((z (if (fx> (ir/region-bytes r) 0) 1 0))
+                 (ri (has-reset-p (sc/program-resets p) rn))
+                 (c (if ri 1 0)))
+            (count-reset-loops p (cdr rns) (fx+ acc (fx+ z c))))))))
+
+  ;; True when `rn` has a non-empty `ResetInit` in `rs`.
+  (def- has-reset-p ((rs (list sc/ResetInit)) (rn str)) -> bool
+    (cond
+      ((null rs) nil)
+      ((and (equal (sc/resetinit-region (car rs)) rn) (not (null (sc/resetinit-values (car rs))))) t)
+      (t (has-reset-p (cdr rs) rn))))
+
+  ;; Count `classify_unit` loops for `p`.
+  (def- classify-loops ((p sc/Program)) -> i64
+    (fx+ (if (fx> (len (sc/program-params p)) 0) 1 0)
+         (if (fx> (len (sc/program-banks p)) 0) 3 0)))
+
+  ;; Count `emit-start-xf` loops for crossfading bank `bk`.
+  (def- start-xf-loops ((p sc/Program) (bk sc/BankSpec)) -> i64
+    (let* ((k (sc/program-kernel p))
+           (hw (sc/bankspec-warm-hist bk))
+           (sb (sc/bank-xf-target-state bk))
+           (wl (if (fx<= hw 0) 0
+                 (fx+ 1 (count-stmt-loops (ir/step-body (nth (sc/bank-xf-step-idx k bk) (ir/kernel-steps k))) 0)))))
+      (fx+ 1 (fx+ (count-reset-loops p (list sb) 0) wl))))
+
+  ;; Count `emit-frame-steps` loops respecting the exact 2048-statement LICM unroll budget.
+  (def- frame-step-loops ((p sc/Program) (sts (list ir/Step)) (si i64) (rem-b i64) (acc i64)) -> i64
+    (if (null sts) acc
+      (let ((st (car sts)))
+        (match (ir/step-kind st)
+          ((ir/SKFrame)
+           (let* ((cap (if (fx< rem-b 512) rem-b 512))
+                  (spr (opt/step-split-licm-budget (sc/program-kernel p) st cap))
+                  (rem1 (fx- rem-b (fx- cap (cdr spr))))
+                  (l-a (count-stmt-loops (cdr (car spr)) 0))
+                  (xb (sc/step-xf-bank p si))
+                  (l-b (if (null xb) 0 (count-stmt-loops (ir/step-body st) 0))))
+             (frame-step-loops p (cdr sts) (fx+ si 1) rem1 (fx+ acc (fx+ l-a l-b)))))
+          (_ (frame-step-loops p (cdr sts) (fx+ si 1) rem-b acc))))))
+
+  ;; Count `process` bank-group + phase2-xf + periodic step loops.
+  (def- process-extra-loops ((p sc/Program) (bs (list sc/BankSpec)) (acc i64)) -> i64
+    (if (null bs) acc
+      (let* ((bk (car bs))
+             (fl (sc/bankspec-fade-len bk))
+             (bq (if (sc/bankspec-biquad-p bk) 1 0))
+             ;; bank-group: 1(copy)+1(overlay)+1(mag)+bq + commit
+             (bg (fx+ (fx+ 3 bq)
+                      (if (fx<= fl 0)
+                        (fx+ 1 (count-reset-loops p (sc/bankspec-state-regions bk) 0))
+                        (fx+ (start-xf-loops p bk) 1))))
+             ;; phase2-xf: if fl > 0: 2 copies + reset(sb) + start-xf
+             (p2 (if (fx<= fl 0) 0
+                   (fx+ 2 (fx+ (count-reset-loops p (list (sc/bank-xf-target-state bk)) 0)
+                               (start-xf-loops p bk))))))
+        (process-extra-loops p (cdr bs) (fx+ acc (fx+ bg p2))))))
+
+  ;; Count periodic (`SKBlock`/`SKControl`) step body loops.
+  (def- periodic-step-loops ((sts (list ir/Step)) (acc i64)) -> i64
+    (if (null sts) acc
+      (let ((st (car sts)))
+        (match (ir/step-kind st)
+          ((ir/SKFrame) (periodic-step-loops (cdr sts) acc))
+          (_ (periodic-step-loops (cdr sts) (fx+ acc (count-stmt-loops (ir/step-body st) 0))))))))
+
+  ;; True when `ows` are strictly direct 1-to-1 `WireOut 0 0 .. co-1`.
+  (def- cfg-direct-outs-p ((ows (list sc/Wire)) (ch i64) (co i64)) -> bool
+    (cond
+      ((null ows) (fx= ch co))
+      (t (match (car ows)
+           ((sc/WireOut si pt) (and (fx= si 0) (fx= pt ch) (cfg-direct-outs-p (cdr ows) (fx+ ch 1) co)))
+           (_ nil)))))
+
+  ;; True when `emit_a64` emits the 4-loop interchanged segment (+2 extra loops over `1 frame + 1 SFor`).
+  (def- cfg-sfi-p ((p sc/Program)) -> bool
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k)))
+      (if (and (fx= (len sts) 1) (fx= ci 0) (fx>= co 1)
+               (null (sc/program-delays p)) (null (sc/program-banks p))
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (cfg-direct-outs-p (sc/program-out-wires p) 0 co))
+        (let ((sp (car (opt/step-split-licm-budget k (car sts) 512))))
+          (not (null (opt/step-match-sfor-interchange k co (car sp) (cdr sp)))))
+        nil)))
+
+  ;; Exact expected number of natural loop headers emitted for ABI entry `role` (`"_init"`, `"_process"`, etc.).
+  (def- expected-loops ((p sc/Program) (role str)) -> i64
+    (let ((k (sc/program-kernel p)))
+      (cond
+        ((or (equal role "_position") (equal role "_param_set")) 0)
+        ((equal role "_prefault")
+         (fx+ (count-nonempty-consts p (sc/program-consts p) 0)
+              (fx+ (if (fx> (len (sc/program-params p)) 0) 1 0)
+                   (fx+ (len (sc/program-banks p))
+                        (count-nonempty-resets p (sc/program-resets p) 0)))))
+        ((equal role "_init")
+         (fx+ 1 (fx+ (count-nonempty-resets p (sc/program-resets p) 0)
+                     (fx+ (if (fx> (len (sc/program-params p)) 0) 1 0)
+                          (fx+ (count-tbl-init-loops (sc/program-tables p) 0)
+                               (count-bk-def-loops (sc/program-banks p) 0))))))
+        ((equal role "_table_set") (count-tbl-set-loops (sc/program-tables p) 0))
+        ((equal role "_bank_set") (count-bk-set-loops p (sc/program-banks p) 0))
+        ((equal role "_ring_push_n") (fx+ 2 (classify-loops p)))
+        ((or (equal role "_process") (equal role "_process_interleaved"))
+         (let* ((ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
+                (io (if (equal role "_process")
+                      (fx* 2 (fx+ ci co))
+                      (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0))))
+                (dr (fx+ 3 (classify-loops p)))
+                (seg (fx+ 4 (process-extra-loops p (sc/program-banks p) 0)))
+                (fr (fx+ (frame-step-loops p (ir/kernel-steps k) 0 2048 0) (if (cfg-sfi-p p) 2 0)))
+                (pr (periodic-step-loops (ir/kernel-steps k) 0)))
+           (fx+ io (fx+ dr (fx+ seg (fx+ fr pr))))))
+        (t 0))))
+
+  ;; Count non-empty `KConst` prefault loops.
+  (def- count-nonempty-consts ((p sc/Program) (cs (list sc/ConstInit)) (acc i64)) -> i64
+    (if (null cs) acc
+      (let ((r (ir/kernel-find-region (sc/program-kernel p) (sc/constinit-region (car cs)))))
+        (count-nonempty-consts p (cdr cs) (if (and (not (null r)) (fx>= (ir/region-bytes r) 2)) (fx+ acc 1) acc)))))
+
+  ;; Count non-empty `ResetInit` copy/prefault loops.
+  (def- count-nonempty-resets ((p sc/Program) (rs (list sc/ResetInit)) (acc i64)) -> i64
+    (if (null rs) acc
+      (let* ((ri (car rs)) (r (ir/kernel-find-region (sc/program-kernel p) (sc/resetinit-region ri))))
+        (count-nonempty-resets p (cdr rs)
+                               (if (and (not (null r)) (not (null (sc/resetinit-values ri)))) (fx+ acc 1) acc)))))
+
+  ;; Count `init` table copy + mirror loops.
+  (def- count-tbl-init-loops ((ts (list sc/TableSpec)) (acc i64)) -> i64
+    (if (null ts) acc
+      (let ((tb (car ts)))
+        (count-tbl-init-loops (cdr ts)
+          (if (null (sc/tablespec-defaults tb)) acc
+            (fx+ acc (fx+ 1 (if (fx> (sc/tablespec-mirror tb) 0) 1 0))))))))
+
+  ;; Count `init` bank default scatter loops.
+  (def- count-bk-def-loops ((bs (list sc/BankSpec)) (acc i64)) -> i64
+    (if (null bs) acc
+      (count-bk-def-loops (cdr bs) (if (null (sc/bankspec-defaults (car bs))) acc (fx+ acc 1)))))
+
+  ;; Count `table_set` copy + mirror loops.
+  (def- count-tbl-set-loops ((ts (list sc/TableSpec)) (acc i64)) -> i64
+    (if (null ts) acc
+      (count-tbl-set-loops (cdr ts) (fx+ acc (fx+ 1 (if (fx> (sc/tablespec-mirror (car ts)) 0) 1 0))))))
+
+  ;; Count `bank_set` validation, scatter, state-reset, and 16B rt-zero loops.
+  (def- count-bk-set-loops ((p sc/Program) (bs (list sc/BankSpec)) (acc i64)) -> i64
+    (if (null bs) acc
+      (let* ((bk (car bs))
+             (c (fx+ 3 (fx+ (if (sc/bankspec-biquad-p bk) 1 0)
+                            (count-reset-loops p (sc/bankspec-state-regions bk) 0)))))
+        (count-bk-set-loops p (cdr bs) (fx+ acc c)))))
+
+  ;; ---- AAPCS64 Prologue / Epilogue / Stack-Frame & Callee-Saved Verification ----
+
+  ;; True when `r` is a callee-saved GPR (`19..28`), `x29`, `x30`, or `REG-SP` (32).
+  (def- callee-gpr-p ((r i64)) -> bool (or (and (fx>= r 19) (fx<= r 30)) (fx= r (enc/REG-SP))))
+
+  ;; Check zero-stack entry touches zero `sp`, `x29`, `x30` (except `ret x30`), `x19..x28`, or `v8..v15`.
+  (def- check-zero-stack ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (let ((bad (match (at v i)
+                   ((dec/AIMovImm _ _ rd _ _) (callee-gpr-p rd))
+                   ((dec/AIAdrp rd _) (callee-gpr-p rd))
+                   ((dec/AIAddSubImm _ _ _ rd rn _ _) (or (callee-gpr-p rd) (callee-gpr-p rn)))
+                   ((dec/AIAddSubReg _ _ _ rd rn rm _) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
+                   ((dec/AILogReg _ _ _ rd rn rm) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
+                   ((dec/AIAndImmMask _ rd rn _) (or (callee-gpr-p rd) (callee-gpr-p rn)))
+                   ((dec/AIDp2 _ _ rd rn rm) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
+                   ((dec/AIBitfield _ _ rd rn _ _) (or (callee-gpr-p rd) (callee-gpr-p rn)))
+                   ((dec/AIClz _ rd rn) (or (callee-gpr-p rd) (callee-gpr-p rn)))
+                   ((dec/AIMulAcc _ _ rd rn rm ra) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm) (callee-gpr-p ra)))
+                   ((dec/AIMulHiLong _ rd rn rm) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
+                   ((dec/AICsel _ rd rn rm _) (or (callee-gpr-p rd) (callee-gpr-p rn) (callee-gpr-p rm)))
+                   ((dec/AICset _ rd _) (callee-gpr-p rd))
+                   ((dec/AILdrStrImm is-ld is-fp _ rt rn _)
+                    (or (callee-gpr-p rn) (if is-fp (and is-ld (fx>= rt 8) (fx<= rt 15)) (callee-gpr-p rt))))
+                   ((dec/AILdrStrReg is-ld is-fp _ rt rn rm)
+                    (or (callee-gpr-p rn) (callee-gpr-p rm) (if is-fp (and is-ld (fx>= rt 8) (fx<= rt 15)) (callee-gpr-p rt))))
+                   ((dec/AIPair _ _ _ _ _ _ _) t)
+                   ((dec/AIAtomic _ rt rn) (or (callee-gpr-p rt) (callee-gpr-p rn)))
+                   ((dec/AISysFp _ _ rt) (callee-gpr-p rt))
+                   ((dec/AIFcsel _ vd _ _ _) (and (fx>= vd 8) (fx<= vd 15)))
+                   ((dec/AIFpToGpr _ rd _) (callee-gpr-p rd))
+                   ((dec/AIVecPure vd) (and (fx>= vd 8) (fx<= vd 15)))
+                   (_ nil))))
+        (check-zero-stack nm v (fx+ i 1) n
+                          (if bad (cons (cat nm ": zero-stack leaf touches SP or callee-saved reg at #" (str i)) acc) acc)))))
+
+  ;; Parse 1- or 2-instruction `sub sp, sp, #frame_sz` prologue at `v[0..]`, returning `(pair next-pc frame-sz)`.
+  (def- parse-sub-sp ((v (vec dec/A64Insn)) (n i64)) -> (pair i64 i64)
+    (if (fx< n 16) (cons -1 0)
+      (match (at v 0)
+        ((dec/AIAddSubImm 1 1 0 32 32 im0 sh0)
+         (let ((d0 (if (fx= sh0 1) (fxshl im0 12) im0)))
+           (match (at v 1)
+             ((dec/AIAddSubImm 1 1 0 32 32 im1 0) (cons 2 (fx+ d0 im1)))
+             (_ (cons 1 d0)))))
+        (_ (cons -1 0)))))
+
+  ;; Verify exact 11-instruction callee-saved + frame-record save sequence starting at `v[p]`.
+  (def- check-prol-saves ((v (vec dec/A64Insn)) (p i64) (n i64)) -> bool
+    (and (fx<= (fx+ p 15) n)
+         (match (at v p) ((dec/AIPair nil nil 0 29 30 32 0) t) (_ nil))
+         (match (at v (fx+ p 1)) ((dec/AIAddSubImm 1 0 0 29 32 0 0) t) (_ nil))
+         (match (at v (fx+ p 2)) ((dec/AIPair nil nil 0 19 20 32 16) t) (_ nil))
+         (match (at v (fx+ p 3)) ((dec/AIPair nil nil 0 21 22 32 32) t) (_ nil))
+         (match (at v (fx+ p 4)) ((dec/AIPair nil nil 0 23 24 32 48) t) (_ nil))
+         (match (at v (fx+ p 5)) ((dec/AIPair nil nil 0 25 26 32 64) t) (_ nil))
+         (match (at v (fx+ p 6)) ((dec/AIPair nil nil 0 27 28 32 80) t) (_ nil))
+         (match (at v (fx+ p 7)) ((dec/AIPair nil t 0 8 9 32 96) t) (_ nil))
+         (match (at v (fx+ p 8)) ((dec/AIPair nil t 0 10 11 32 112) t) (_ nil))
+         (match (at v (fx+ p 9)) ((dec/AIPair nil t 0 12 13 32 128) t) (_ nil))
+         (match (at v (fx+ p 10)) ((dec/AIPair nil t 0 14 15 32 144) t) (_ nil))
+         (match (at v (fx+ p 11)) ((dec/AILogReg 1 1 0 19 31 0) t) (_ nil))
+         (match (at v (fx+ p 12)) ((dec/AILogReg 1 1 0 20 31 1) t) (_ nil))
+         (match (at v (fx+ p 13)) ((dec/AILogReg 1 1 0 21 31 2) t) (_ nil))
+         (match (at v (fx+ p 14)) ((dec/AILogReg 0 1 0 22 31 3) t) (_ nil))))
+
+  ;; Verify exact matching epilogue right before `AIRet(30)` at `v[ret-pc]`, returning epilogue start index or `-1`.
+  (def- check-epilogue-at ((v (vec dec/A64Insn)) (ret-pc i64) (fsz i64)) -> i64
+    (if (fx< ret-pc 12) -1
+      (let* ((a1 (match (at v (fx- ret-pc 1))
+                   ((dec/AIAddSubImm 1 0 0 32 32 im sh) (if (fx= sh 1) (fxshl im 12) im)) (_ -1)))
+             (a2 (if (and (fx>= a1 0) (fx< a1 fsz) (fx>= ret-pc 13))
+                   (match (at v (fx- ret-pc 2))
+                     ((dec/AIAddSubImm 1 0 0 32 32 im 1) (fxshl im 12)) (_ -1))
+                   0))
+             (sp-cnt (if (fx> a2 0) 2 1))
+             (ok-sp (and (fx>= a1 0) (fx= (fx+ a1 a2) fsz)))
+             (p (fx- (fx- ret-pc sp-cnt) 10)))
+        (if (and ok-sp (fx>= p 0)
+                 (match (at v p) ((dec/AIPair t t 0 14 15 32 144) t) (_ nil))
+                 (match (at v (fx+ p 1)) ((dec/AIPair t t 0 12 13 32 128) t) (_ nil))
+                 (match (at v (fx+ p 2)) ((dec/AIPair t t 0 10 11 32 112) t) (_ nil))
+                 (match (at v (fx+ p 3)) ((dec/AIPair t t 0 8 9 32 96) t) (_ nil))
+                 (match (at v (fx+ p 4)) ((dec/AIPair t nil 0 27 28 32 80) t) (_ nil))
+                 (match (at v (fx+ p 5)) ((dec/AIPair t nil 0 25 26 32 64) t) (_ nil))
+                 (match (at v (fx+ p 6)) ((dec/AIPair t nil 0 23 24 32 48) t) (_ nil))
+                 (match (at v (fx+ p 7)) ((dec/AIPair t nil 0 21 22 32 32) t) (_ nil))
+                 (match (at v (fx+ p 8)) ((dec/AIPair t nil 0 19 20 32 16) t) (_ nil))
+                 (match (at v (fx+ p 9)) ((dec/AIPair t nil 0 29 30 32 0) t) (_ nil)))
+          p
+          -1))))
+
+  ;; Verify no branch in `v[0..n)` targets the `add lo12` half of an `adrp`/`add` relocation pair in `relmap`.
+  (def- check-split-relocs ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (relmap (map i64 str))
+                            (errs (list str))) -> (list str)
+    (if (fx>= i n) (reverse errs)
+      (let ((tgt (insn-branch-tgt (at v i) i)))
+        (if (and (fx>= tgt 0) (not (null (map-get relmap tgt))))
+          (check-split-relocs nm v (fx+ i 1) n relmap
+                              (cons (cat nm ": branch splits adrp/add relocation pair at #" (str i) " -> #" (str tgt)) errs))
+          (check-split-relocs nm v (fx+ i 1) n relmap errs)))))
+
+  ;; Check body instructions `[prol-end, ep-start)` never modify `sp`, `x29`, `x30`, or `AIPair`, and every `ret`
+  ;; has a valid matching epilogue!
+  (def- check-stack-body ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (prol-end i64) (fsz i64)
+                          (ep-spans (list (pair i64 i64))) (errs (list str))) -> (list str)
+    (if (fx>= i n) (reverse errs)
+      (let ((in-ep (in-any-span i ep-spans)))
+        (if (or (fx< i prol-end) in-ep)
+          (check-stack-body nm v (fx+ i 1) n prol-end fsz ep-spans errs)
+          (let ((bad (match (at v i)
+                       ((dec/AIAddSubImm _ _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30) (fx= rd (enc/REG-SP))))
+                       ((dec/AIAddSubReg _ _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AILogReg _ _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIAndImmMask _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIDp2 _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIBitfield _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIClz _ rd _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIMulAcc _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIMulHiLong _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AICsel _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AICset _ rd _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIMovImm _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIAdrp rd _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIPair _ _ _ _ _ _ _) t)
+                       ((dec/AILdrStrImm is-ld is-fp _ rt _ _) (and is-ld (not is-fp) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AILdrStrReg is-ld is-fp _ rt _ _) (and is-ld (not is-fp) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AIAtomic is-st rt _) (and (not is-st) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AISysFp is-msr _ rt) (and (not is-msr) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AIFpToGpr _ rd _) (or (fx= rd 29) (fx= rd 30)))
+                       (_ nil))))
+            (check-stack-body nm v (fx+ i 1) n prol-end fsz ep-spans
+                              (if bad (cons (cat nm ": body illegally modifies sp/x29/x30/pair at #" (str i)) errs) errs)))))))
+
+  ;; Collect valid epilogue ranges `[ep-start, ret-pc]` for every `AIRet` in `v`, returning `(pair spans errs)`.
+  (def- find-epilogues ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (fsz i64)
+                        (acc (list (pair i64 i64))) (errs (list str)))
+      -> (pair (list (pair i64 i64)) (list str))
+    (if (fx>= i n)
+      (if (null acc) (cons nil (cons (cat nm ": missing ret epilogue") errs)) (cons acc errs))
+      (match (at v i)
+        ((dec/AIRet _)
+         (let ((es (check-epilogue-at v i fsz)))
+           (if (fx< es 0)
+             (find-epilogues nm v (fx+ i 1) n fsz acc (cons (cat nm ": invalid or mismatched epilogue at #" (str i)) errs))
+             (find-epilogues nm v (fx+ i 1) n fsz (cons (cons es (fx+ i 1)) acc) errs))))
+        (_ (find-epilogues nm v (fx+ i 1) n fsz acc errs)))))
+
+  ;; True when `i` lies in any `[lo, hi)` span of `sp`.
+  (def- in-any-span ((i i64) (sp (list (pair i64 i64)))) -> bool
+    (if (null sp) nil
+      (or (and (fx>= i (car (car sp))) (fx< i (cdr (car sp)))) (in-any-span i (cdr sp)))))
+
+  ;; Verify no branch in `v[0..n)` targets the interior of prologue `[1, prol-end)` or any epilogue `[ep-st, ep-en)`
+  ;; (prevents skipping callee-saved / frame / SP restores by jumping into the middle of an epilogue).
+  (def- check-prol-ep-branches ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (prol-end i64)
+                                (ep-spans (list (pair i64 i64))) (errs (list str))) -> (list str)
+    (if (fx>= i n) (reverse errs)
+      (let ((tgt (insn-branch-tgt (at v i) i)))
+        (cond
+          ((fx< tgt 0) (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans errs))
+          ((and (fx>= tgt 0) (fx< tgt prol-end))
+           (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans
+                                   (cons (cat nm ": branch jumps into prologue at #" (str i) " -> #" (str tgt)) errs)))
+          ((in-any-span tgt ep-spans)
+           (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans
+                                   (cons (cat nm ": branch jumps into epilogue interior (skipping restores) at #" (str i) " -> #" (str tgt)) errs)))
+          (t (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans errs))))))
+
+  ;; Audit AAPCS64 frame/prologue/epilogue/callee-saved rules, returning `(pair (pair frame-sz prol-end) errs)`.
+  (def- audit-frame ((nm str) (role str) (v (vec dec/A64Insn)) (n i64)) -> (pair (pair i64 i64) (list str))
+    (if (or (equal role "_process") (equal role "_process_interleaved"))
+      (let* ((sp (parse-sub-sp v n))
+             (p (car sp))
+             (fsz (cdr sp)))
+        (cond
+          ((or (fx< p 0) (fx< fsz 224) (fx> fsz 4096) (not (fx= (fxand fsz 15) 0)))
+           (cons (cons 0 0) (list (cat nm ": invalid AAPCS64 stack frame size " (str fsz) " (must be 16B aligned in [224, 4096])"))))
+          ((not (check-prol-saves v p n))
+           (cons (cons fsz (fx+ p 15)) (list (cat nm ": prologue frame-record (x29, x30) or callee-saved save template mismatch"))))
+          (t
+           (let* ((pe (fx+ p 15))
+                  (ep (find-epilogues nm v 0 n fsz nil nil))
+                  (e2 (check-stack-body nm v 0 n pe fsz (car ep) nil))
+                  (e3 (check-prol-ep-branches nm v 0 n pe (car ep) nil)))
+             (cons (cons fsz pe) (append (cdr ep) (append e2 e3)))))))
+      (cons (cons 0 0) (check-zero-stack nm v 0 n nil))))
+
+  ;; Convert `(map i64 i64)` header counts into `(map i64 bool)`.
+  (def- hcnt-to-set ((ks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks) acc (hcnt-to-set (cdr ks) (map-put acc (car ks) t))))
+
+  ;; Run complete Pass A (decode + reloc pairs + CFG + dominators + natural loops) and Pass B (AAPCS64 frame)
+  ;; on one decoded ABI function body.
+  (def audit-fn-cfg ((nm str) (role str) (fn-bytes str) (fn-off i64) (is-elf bool)
+                     (all-rels (list od/DecReloc)) (ro-syms (map str i64)) (p sc/Program)) -> CfgInfo
+    (let* ((v (dec/decode-a64-text fn-bytes))
+           (n (len v))
+           (e-ins (check-insns nm v 0 n nil))
+           (cr (collect-fn-rels nm all-rels fn-off (fx+ fn-off (len fn-bytes)) is-elf (map) nil))
+           (rp (check-reloc-pairs nm v 0 n is-elf (car cr) ro-syms (map) nil))
+           (e-sr (check-split-relocs nm v 0 n (car rp) nil))
+           (ldr0 (if (fx> n 0) (vec-set (vec-make n nil) 0 t) (vec-make 0 nil)))
+           (ml (mark-leaders nm v 0 n ldr0 nil))
+           (sts (collect-bb-starts (car ml) 0 n nil))
+           (nbb (len sts))
+           (fbs (fill-bbs sts 0 n (vec-make nbb 0) (vec-make nbb 0) (vec-make n 0)))
+           (bst (car fbs)) (ben (car (cdr fbs))) (pbb (cdr (cdr fbs)))
+           (ed (build-edges v ben pbb 0 nbb n (vec-make nbb nil) (vec-make nbb nil)))
+           (succs (car ed)) (preds (cdr ed))
+           (d0 (if (fx> nbb 0) (vec-set (vec-make nbb nil) 0 (list 0)) (vec-make 0 nil)))
+           (doms (compute-doms preds nbb d0 (fx+ nbb 4)))
+           (ab (audit-back-edges nm v ben pbb succs preds doms 0 nbb (map) nil))
+           (hcnt (car ab))
+           (hks (map-keys hcnt))
+           (is-proc (or (equal role "_process") (equal role "_process_interleaved")))
+           (e-hc (check-hdr-counts nm hks hcnt is-proc nil nil))
+           (want-lp (expected-loops p role))
+           (e-lc (if (fx= (len hks) want-lp) nil
+                   (list (cat nm ": loop count mismatch (got " (str (len hks)) ", expected " (str want-lp) ")"))))
+           (fr (audit-frame nm role v n))
+           (errs (append e-ins (append (cdr cr) (append (cdr rp) (append e-sr (append (cdr ml)
+                   (append (cdr ab) (append e-hc (append e-lc (cdr fr)))))))))))
+      (make-CfgInfo v n (car rp) (car (car fr)) (cdr (car fr)) nbb bst ben pbb succs preds (hcnt-to-set hks (map)) errs))))

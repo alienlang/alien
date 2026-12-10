@@ -1,0 +1,781 @@
+;;; lib/mvc/ratelimit.aln -- Bounded fixed-K two-actor slot-gate MVC rate limiter (--acr)
+;;; Implements Wave 7 §4.10 with zero unbounded front actor, zero per-call actor spawns,
+;;; zero per-call monitor registrations, dual-half slot liveness probes on bind and recycle,
+;;; HMAC-SHA256 56-bit sharding, shared web.ratelimit/rl-shard-decide, and fail-closed
+;;; /proc/self/environ mailbox/live-actor checks.
+
+(module mvc.ratelimit
+  (export
+    MvcRateCfg make-mvcratecfg mvcratecfg-policies mvcratecfg-table-cfg mvcratecfg-key-cfg
+    mvcratecfg-routes mvcratecfg-shards mvcratecfg-slots mvcratecfg-call-timeout-ms mvcratecfg-shard-key
+    MvcRateGateHandle mvc-rate-gate-pid mvc-rate-gate-start-handle mvc-rate-gate-start mvc-rate-gate-stop
+    mvc-rate-gate-check
+    mvc-rate-test-kill-shard! mvc-rate-test-kill-slot-call! mvc-rate-test-kill-slot-ctl!
+    mvc-rate-test-kill-supervisor! mvc-rate-test-kill-gate! mvc-rate-test-stall-shard!
+    mvc-rate-test-actor-alive-p mvc-rate-test-shard-checks mvc-rate-test-shard-peak-mbox
+    mvc-rate-test-gate-active-stats mvc-rate-test-slot-ctl-stats mvc-rate-test-reply-alive-p
+    mvc-rate-test-slot-call-pid mvc-rate-test-bind-fail-no-leak)
+
+  (import result :as res)
+  (import web.ratelimit_core :as rlc)
+  (import web.ratelimit :as wrl)
+  (import web.cache_attach :as ca)
+  (import web.http_cond :as hc)
+  (import web.types :as wt)
+  (import web.proxy :as proxy)
+  (import mvc.ext_core :as ext)
+  (import mvc.app :as app)
+  (import crypto :as crypto)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Configuration, Internal Shard Protocol & Handle Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Configuration for the bounded MVC rate-limit gate (call-timeout-ms 1..250, default 50).
+  (struct MvcRateCfg
+    (policies (list rlc/RatePolicy))
+    (table-cfg rlc/RateTableCfg)
+    (key-cfg rlc/RateKeyCfg)
+    (routes (list wrl/RateRoute))
+    (shards i64)
+    (slots i64)
+    (call-timeout-ms i64)
+    (shard-key str))
+
+  ;; Private request protocol received by MVC limiter shard actors.
+  (data MvcShardMsg
+    (MvcShardCheck (bind-id i64) (slot (pid app/MvcRateMsg)) (deadline-ns i64) (stage wrl/RlStage) (key rlc/RateKey))
+    (MvcShardStall (ms i64))
+    (MvcShardGetCount (reply-to (pid i64)))
+    (MvcShardGetPeakMbox (reply-to (pid i64)))
+    (MvcShardStop))
+
+  ;; Per-bind outcome returned by slot-await-call/slot-await-shard: stop flag, MvcRateCalls received, turn messages, and deferred caller reply.
+  (struct SlotTurnRes (stopped bool) (calls i64) (msgs i64) (reply (? app/MvcRateReply)))
+
+  ;; Private supervisor stop/ready and gate-init handshake messages.
+  (data MvcSupMsg (MvcSupStop))
+  (data MvcSupReady (MvcSupReadyOk (sp (pid MvcSupMsg))))
+  (data MvcGateInit (MvcGateInitOk (sp (pid MvcSupMsg)) (calls (vec (pid app/MvcRateMsg))) (ctls (vec (pid app/MvcRateMsg)))))
+
+  ;; Opaque handle retaining actor references for clean stop and controlled fault-injection tests.
+  (struct MvcRateGateHandle
+    (gate (pid app/MvcRateMsg))
+    (sup (pid MvcSupMsg))
+    (shards (vec (pid MvcShardMsg)))
+    (slot-calls (vec (pid app/MvcRateMsg)))
+    (slot-ctls (vec (pid app/MvcRateMsg))))
+
+  ;; Return the gate (pid app/MvcRateMsg) to install into MvcExtOpts.rate-gate.
+  (def mvc-rate-gate-pid ((h MvcRateGateHandle)) -> (pid app/MvcRateMsg)
+    (mvcrategatehandle-gate h))
+
+  ;; Non-inlinable hook rewritten by xa_acr_pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
+  ;; Registration-free local actor liveness probe.
+  (def- (pid-alive-p m) ((p (pid m))) -> bool !actors (__acr_rt_pid_alive p))
+
+  ;; Non-raising local send under xa-try returning t on enqueue.
+  (def- (safe-send a) ((p (pid a)) (msg a)) -> bool (!actors !try) (ca/safe-send p msg))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. HMAC-SHA256 56-Bit Sharding, Route Matching & Shared Shard Loop
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute shard index from first 7 bytes of HMAC-SHA256(key, rate-key-encode rk) mod shards.
+  (def- hmac-shard-of ((skey str) (rk rlc/RateKey) (n-shards i64)) -> i64
+    (let* ((mac (crypto/hmac-sha256 skey (rlc/rate-key-encode rk)))
+           (b0 (byte mac 0)) (b1 (byte mac 1)) (b2 (byte mac 2)) (b3 (byte mac 3))
+           (b4 (byte mac 4)) (b5 (byte mac 5)) (b6 (byte mac 6))
+           (v (fx+ (fxshl b0 48)
+                (fx+ (fxshl b1 40)
+                  (fx+ (fxshl b2 32)
+                    (fx+ (fxshl b3 24)
+                      (fx+ (fxshl b4 16) (fx+ (fxshl b5 8) b6))))))))
+      (fxmod v n-shards)))
+
+  ;; Find longest segment-boundary matching RateRoute in rs for path, or nil.
+  (def- match-rate-route ((rs (list wrl/RateRoute)) (path str) (best (? wrl/RateRoute)) (blen i64))
+      -> (? wrl/RateRoute)
+    (if (null rs)
+      best
+      (let* ((r (car rs)) (p (wrl/rateroute-prefix r)))
+        (if (and (fx> (len p) blen) (hc/path-prefix-match-p p path))
+          (match-rate-route (cdr rs) path r (len p))
+          (match-rate-route (cdr rs) path best blen)))))
+
+  ;; Non-blockingly drain queued shard messages right after a test stall to measure real mailbox depth.
+  (def- drain-shard-msgs ((acc (list MvcShardMsg)) (cnt i64)) -> (pair (list MvcShardMsg) i64) !actors
+    (recv-match
+      (m (drain-shard-msgs (cons m acc) (fx+ cnt 1)))
+      ((:after 0) (cons (reverse acc) cnt))))
+
+  ;; Execute one MvcShardCheck against st and notify slot with MvcRateShardTell or MvcRateShardExpired.
+  (def- shard-exec-check ((st wrl/RlShardState) (b i64) (slot (pid app/MvcRateMsg)) (dl i64)
+                          (stage wrl/RlStage) (rk rlc/RateKey)) -> wrl/RlShardState (!io !actors !try)
+    (let ((now (net/acr-monotonic-ns)))
+      (if (fx>= now dl)
+        (progn (safe-send slot (app/MvcRateShardExpired b)) st)
+        (let ((pr (wrl/rl-shard-decide st stage rk now)))
+          (match (car pr)
+            ((wrl/RateUnavailable)
+             (safe-send slot (app/MvcRateShardTell b nil nil 0 0 0 1)))
+            ((wrl/RateOk d _ovf)
+             (safe-send slot
+               (app/MvcRateShardTell b t (rlc/gcradecision-allowed d) (rlc/gcradecision-limit d)
+                 (rlc/gcradecision-remaining d) (rlc/gcradecision-reset-s d)
+                 (rlc/gcradecision-retry-after-s d)))))
+          (cdr pr)))))
+
+  ;; Process a FIFO list of drained shard messages after a test stall, then resume shard-loop.
+  (def- shard-run-drained ((ms (list MvcShardMsg)) (st wrl/RlShardState) (checks i64) (peak i64))
+      -> bool (!io !actors !try)
+    (if (null ms)
+      (shard-loop st checks peak)
+      (match (car ms)
+        ((MvcShardStop) t)
+        ((MvcShardGetCount rto) (safe-send rto checks) (shard-run-drained (cdr ms) st checks peak))
+        ((MvcShardGetPeakMbox rto) (safe-send rto peak) (shard-run-drained (cdr ms) st checks peak))
+        ((MvcShardStall tms)
+         (recv-match ((:after tms) t))
+         (let* ((dr (drain-shard-msgs nil 0))
+                (qlen (fx+ (cdr dr) (len (cdr ms))))
+                (pk1 (if (fx> qlen peak) qlen peak)))
+           (shard-run-drained (append (cdr ms) (car dr)) st checks pk1)))
+        ((MvcShardCheck b slot dl stage rk)
+         (shard-run-drained (cdr ms) (shard-exec-check st b slot dl stage rk) (fx+ checks 1) peak)))))
+
+  ;; Limiter shard actor loop wrapping the shared pure wrl/rl-shard-decide decision step.
+  (def- shard-loop ((st wrl/RlShardState) (checks i64) (peak i64)) -> bool (!io !actors !try)
+    (recv-match
+      ((MvcShardStop) t)
+      ((MvcShardGetCount rto)
+       (safe-send rto checks)
+       (shard-loop st checks peak))
+      ((MvcShardGetPeakMbox rto)
+       (safe-send rto peak)
+       (shard-loop st checks peak))
+      ((MvcShardStall ms)
+       (recv-match ((:after ms) t))
+       (let* ((dr (drain-shard-msgs nil 0))
+              (pk1 (if (fx> (cdr dr) peak) (cdr dr) peak)))
+         (shard-run-drained (car dr) st checks pk1)))
+      ((MvcShardCheck b slot dl stage rk)
+       (shard-loop (shard-exec-check st b slot dl stage rk) (fx+ checks 1) peak))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Two-Actor Slot (Caller-Facing Slot-Call Filter + Control-Only Slot-Ctl)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Slot-call filter actor: forwards at most one matching MvcRateCall per bind while caller is alive.
+  (def- slot-call-loop ((ctl (pid app/MvcRateMsg)) (b i64) (caller (? (pid app/MvcRateReply)))
+                        (bd i64) (fwd bool)) -> bool (!io !actors !try)
+    (recv-match
+      ((app/MvcRateStop _) t)
+      ((app/MvcRateArm b1 c1 bd1)
+       (slot-call-loop ctl b1 c1 bd1 nil))
+      ((app/MvcRateCall b1 c1 ten peer cip ctrust bearer uid usrc path)
+       (let ((alive (pid-alive-p c1)))
+         (if (and alive (not fwd) (fx> b 0) (fx= b1 b) (not (null caller)) (equal c1 caller)
+                  (fx< (net/acr-monotonic-ns) bd))
+           (progn
+             (safe-send ctl (app/MvcRateCall b1 c1 ten peer cip ctrust bearer uid usrc path))
+             (slot-call-loop ctl b caller bd t))
+           (progn
+             (if alive (safe-send c1 (app/MvcRateStale b1)) nil)
+             (slot-call-loop ctl b caller bd fwd)))))
+      (_ (slot-call-loop ctl b caller bd fwd))))
+
+  ;; Non-blockingly drain slot-ctl mailbox before sending MvcRateFree; returns (stop-seen . drained-count).
+  (def- drain-slot-ctl ((cnt i64)) -> (pair bool i64) (!actors !try)
+    (recv-match
+      ((app/MvcRateStop _) (cons t cnt))
+      ((app/MvcRateQuery _) (drain-slot-ctl cnt))
+      ((app/MvcRateCall b1 c1 _ _ _ _ _ _ _ _)
+       (if (pid-alive-p c1) (safe-send c1 (app/MvcRateStale b1)) nil)
+       (drain-slot-ctl (fx+ cnt 1)))
+      (_ (drain-slot-ctl (fx+ cnt 1)))
+      ((:after 0) (cons nil cnt))))
+
+  ;; Retry MvcRateFree in <= 10 ms slices when gate mailbox is full, honoring MvcRateStop immediately.
+  (def- retry-slot-free ((gate (pid app/MvcRateMsg)) (idx i64) (b i64)) -> bool (!io !actors !try)
+    (cond
+      ((not (pid-alive-p gate)) nil)
+      ((safe-send gate (app/MvcRateFree idx b)) nil)
+      (t
+       (recv-match
+         ((app/MvcRateStop _) t)
+         (_ (retry-slot-free gate idx b))
+         ((:after 10) (retry-slot-free gate idx b))))))
+
+  ;; Send optional deferred reply to caller after releasing the slot back to the gate.
+  (def- send-opt-reply ((caller (pid app/MvcRateReply)) (rep (? app/MvcRateReply))) -> bool (!actors !try)
+    (if (null rep) nil (safe-send caller rep)))
+
+  ;; Release slot back to gate BEFORE delivering the deferred reply to caller (prevents single-slot back-to-back race).
+  (def- release-slot-and-answer ((gate (pid app/MvcRateMsg)) (idx i64) (b i64)
+                                  (caller (pid app/MvcRateReply)) (rep (? app/MvcRateReply))
+                                  (stopped bool)) -> bool (!io !actors !try)
+    (cond
+      (stopped (send-opt-reply caller rep) t)
+      ((not (pid-alive-p gate)) (send-opt-reply caller rep) nil)
+      ((safe-send gate (app/MvcRateFree idx b)) (send-opt-reply caller rep) nil)
+      (t (send-opt-reply caller rep) (retry-slot-free gate idx b))))
+
+  ;; Await one shard terminal reply for bind b while shard is alive up to d-clamped; defers settled reply until slot return.
+  (def- slot-await-shard ((b i64) (caller (pid app/MvcRateReply)) (sh (pid MvcShardMsg))
+                          (d-clamped i64) (answered bool) (calls i64) (msgs i64)) -> SlotTurnRes (!io !actors !try)
+    (let* ((now (net/acr-monotonic-ns))
+           (dead (not (pid-alive-p sh)))
+           (exp (fx>= now d-clamped))
+           ;; On deadline expiry with a still-live stalled shard, answer early while holding the slot until the shard replies;
+           ;; when the shard is already dead, defer the unavailable reply so the slot returns to the gate first.
+           (ans1 (if (and (not answered) (not dead) exp)
+                   (progn (safe-send caller (app/MvcRateUnavailable b)) t)
+                   answered))
+           (slice (if dead 0 (ca/slice-ms-until now d-clamped nil))))
+      (recv-match
+        ((app/MvcRateStop _) (make-slotturnres t calls (fx+ msgs 1) (if ans1 nil (app/MvcRateUnavailable b))))
+        ((app/MvcRateShardTell b1 valid ok lim rem rs rts)
+          (if (fx= b1 b)
+            (let ((rep
+                    (cond
+                      (ans1 nil)
+                      (valid (app/MvcRateTell b ok lim rem rs rts))
+                      (t (app/MvcRateUnavailable b)))))
+              (make-slotturnres nil calls (fx+ msgs 1) rep))
+            (slot-await-shard b caller sh d-clamped ans1 calls (fx+ msgs 1))))
+        ((app/MvcRateShardExpired b1)
+         (if (fx= b1 b)
+           (make-slotturnres nil calls (fx+ msgs 1) (if ans1 nil (app/MvcRateUnavailable b)))
+           (slot-await-shard b caller sh d-clamped ans1 calls (fx+ msgs 1))))
+        ((app/MvcRateCall b1 c1 _ _ _ _ _ _ _ _)
+         (if (pid-alive-p c1) (safe-send c1 (app/MvcRateStale b1)) nil)
+         (slot-await-shard b caller sh d-clamped ans1 (fx+ calls 1) (fx+ msgs 1)))
+        ((app/MvcRateQuery rto)
+         (safe-send rto (cons calls msgs))
+         (slot-await-shard b caller sh d-clamped ans1 calls msgs))
+        (_ (slot-await-shard b caller sh d-clamped ans1 calls (fx+ msgs 1)))
+        ((:after slice)
+         (if dead
+           (make-slotturnres nil calls msgs (if ans1 nil (app/MvcRateUnavailable b)))
+           (slot-await-shard b caller sh d-clamped ans1 calls msgs))))))
+
+  ;; Build RateSubject and derive RateKey from an MVC call's separated identity components.
+  (def- derive-mvc-key ((plan wrl/RlStagePlan) (routes (list wrl/RateRoute)) (ten str) (peer str)
+                        (cip str) (ctrust bool) (bearer str) (uid i64) (path str))
+      -> (res/Result (? rlc/RateKey) str)
+    (let ((mr (match-rate-route routes path nil 0)))
+      (if (null mr)
+        (res/Ok nil)
+        (let* ((ps (wrl/rl-plan-policies plan))
+               (kp (wrl/rl-plan-key-plan plan))
+               (princ (cond ((fx> uid 0) (cat "uid:" (str uid))) ((not (equal bearer "")) (cat "bearer:" bearer)) (t "")))
+               (authp (not (equal princ "")))
+               (pol-s (if authp (wrl/rateroute-policy-id mr)
+                        (let ((ap (wrl/rateroute-anon-policy-id mr))) (if (equal ap "") (wrl/rateroute-policy-id mr) ap)))))
+          (match (rlc/rate-policy-id ps pol-s)
+            ((res/Err _) (res/Err "mvc-rl: unknown policy"))
+            ((res/Ok pid)
+             (let ((subj (rlc/make-ratesubject ten princ authp peer cip ctrust)))
+               (match (rlc/rate-key-derive kp subj pid)
+                 ((res/Err _) (res/Err "mvc-rl: bad key"))
+                 ((res/Ok rk) (res/Ok rk))))))))))
+
+  ;; Execute one forwarded MvcRateCall inside slot-ctl, returning SlotTurnRes with any deferred caller reply.
+  (def- slot-exec-call ((plan wrl/RlStagePlan) (routes (list wrl/RateRoute)) (skey str)
+                        (shards (vec (pid MvcShardMsg))) (b i64) (caller (pid app/MvcRateReply))
+                        (d-clamped i64) (ten str) (peer str) (cip str) (ctrust bool)
+                        (bearer str) (uid i64) (path str) (calls i64) (msgs i64)) -> SlotTurnRes (!io !actors !try)
+    (if (fx>= (net/acr-monotonic-ns) d-clamped)
+      (make-slotturnres nil calls msgs (app/MvcRateUnavailable b))
+      (match (derive-mvc-key plan routes ten peer cip ctrust bearer uid path)
+        ((res/Err _) (make-slotturnres nil calls msgs (app/MvcRateUnavailable b)))
+        ((res/Ok rk)
+         (if (null rk)
+           (make-slotturnres nil calls msgs (app/MvcRateTell b t 0 0 0 0))
+           (let* ((sid (hmac-shard-of skey rk (len shards)))
+                  (sh (at shards sid))
+                  ((me (pid app/MvcRateMsg)) (self)))
+             (if (or (not (pid-alive-p sh))
+                     (not (safe-send sh (MvcShardCheck b me d-clamped (wrl/RlStagePrincipal) rk))))
+               (make-slotturnres nil calls msgs (app/MvcRateUnavailable b))
+               (slot-await-shard b caller sh d-clamped nil calls msgs))))))))
+
+  ;; Wait for forwarded MvcRateCall up to bind deadline bd (stopping early on Unbind or caller death).
+  (def- slot-await-call ((plan wrl/RlStagePlan) (routes (list wrl/RateRoute)) (skey str)
+                         (shards (vec (pid MvcShardMsg))) (b i64) (caller (pid app/MvcRateReply))
+                         (d-clamped i64) (bd i64) (calls i64) (msgs i64)) -> SlotTurnRes (!io !actors !try)
+    (let* ((now (net/acr-monotonic-ns))
+           (done (or (not (pid-alive-p caller)) (fx>= now bd)))
+           (slice (ca/slice-ms-until now bd done)))
+      (recv-match
+        ((app/MvcRateStop _) (make-slotturnres t calls (fx+ msgs 1) nil))
+        ((app/MvcRateUnbind b1)
+         (if (fx= b1 b) (make-slotturnres nil calls (fx+ msgs 1) nil)
+           (slot-await-call plan routes skey shards b caller d-clamped bd calls (fx+ msgs 1))))
+        ((app/MvcRateCall b1 c1 ten peer cip ctrust bearer uid _usrc path)
+         (if (and (fx= b1 b) (equal c1 caller))
+           (slot-exec-call plan routes skey shards b caller d-clamped ten peer cip ctrust bearer uid path
+             (fx+ calls 1) (fx+ msgs 1))
+           (progn
+             (if (pid-alive-p c1) (safe-send c1 (app/MvcRateStale b1)) nil)
+             (slot-await-call plan routes skey shards b caller d-clamped bd (fx+ calls 1) (fx+ msgs 1)))))
+        ((app/MvcRateQuery rto)
+         (safe-send rto (cons calls msgs))
+         (slot-await-call plan routes skey shards b caller d-clamped bd calls msgs))
+        (_ (slot-await-call plan routes skey shards b caller d-clamped bd calls (fx+ msgs 1)))
+        ((:after slice)
+         (if done (make-slotturnres nil calls msgs nil)
+           (slot-await-call plan routes skey shards b caller d-clamped bd calls msgs))))))
+
+  ;; Control-only slot-ctl actor loop: serves one bind at a time, drains mailbox, returns slot, then answers caller.
+  (def- slot-ctl-loop ((idx i64) (gate (pid app/MvcRateMsg)) (plan wrl/RlStagePlan)
+                       (routes (list wrl/RateRoute)) (skey str) (shards (vec (pid MvcShardMsg)))
+                       (calls-seen i64) (peak-mbox i64)) -> bool (!io !actors !try)
+    (recv-match
+      ((app/MvcRateStop _) t)
+      ((app/MvcRateQuery rto)
+       (safe-send rto (cons calls-seen peak-mbox))
+       (slot-ctl-loop idx gate plan routes skey shards calls-seen peak-mbox))
+      ((app/MvcRateBind b caller d-clamped bd)
+       (let* ((tr (slot-await-call plan routes skey shards b caller d-clamped bd 0 1))
+              (dr (drain-slot-ctl 0))
+              (tmsgs (fx+ (slotturnres-msgs tr) (cdr dr)))
+              (c1 (fx+ calls-seen (slotturnres-calls tr)))
+              (pk1 (if (fx> tmsgs peak-mbox) tmsgs peak-mbox)))
+         (if (release-slot-and-answer gate idx b caller (slotturnres-reply tr)
+               (or (slotturnres-stopped tr) (car dr)))
+           t
+           (slot-ctl-loop idx gate plan routes skey shards c1 pk1))))
+      ((app/MvcRateCall b1 c1 _ _ _ _ _ _ _ _)
+       (if (pid-alive-p c1) (safe-send c1 (app/MvcRateStale b1)) nil)
+       (slot-ctl-loop idx gate plan routes skey shards (fx+ calls-seen 1) (if (fx> 1 peak-mbox) 1 peak-mbox)))
+      (_ (slot-ctl-loop idx gate plan routes skey shards calls-seen peak-mbox))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Bounded Permit Gate (Dual-Half Slot Probes, FIFO Free Pool) & Supervisor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Immutable actor directory held inside the MVC rate gate.
+  (struct MvcGateActors
+    (call-tmo-ms i64)
+    (shards (vec (pid MvcShardMsg)))
+    (calls (vec (pid app/MvcRateMsg)))
+    (ctls (vec (pid app/MvcRateMsg)))
+    (sup (pid MvcSupMsg)))
+
+  ;; Recursive gate state: FIFO pool, active bind-ids per slot, retired slots, live shards bitmask, peak active binds.
+  (struct MvcGateState
+    (actors MvcGateActors)
+    (pool ca/IntQueue)
+    (active (map i64 i64))
+    (retired (map i64 bool))
+    (live-shards i64)
+    (next-bind i64)
+    (peak-active i64))
+
+  ;; True iff both halves (slot-call and slot-ctl) of slot idx are alive.
+  (def- slot-both-alive-p ((st MvcGateState) (idx i64)) -> bool !actors
+    (let ((a (mvcgatestate-actors st)))
+      (and (pid-alive-p (at (mvcgateactors-calls a) idx))
+           (pid-alive-p (at (mvcgateactors-ctls a) idx)))))
+
+  ;; Permanently retire slot idx and send best-effort MvcRateStop to both halves.
+  (def- gate-retire-slot ((st MvcGateState) (idx i64)) -> MvcGateState (!actors !try)
+    (if (has (mvcgatestate-retired st) idx)
+      st
+      (let ((a (mvcgatestate-actors st)))
+        (safe-send (at (mvcgateactors-calls a) idx) (app/MvcRateStop 0))
+        (safe-send (at (mvcgateactors-ctls a) idx) (app/MvcRateStop 0))
+        (make-mvcgatestate a (mvcgatestate-pool st) (mvcgatestate-active st)
+          (put (mvcgatestate-retired st) idx t) (mvcgatestate-live-shards st)
+          (mvcgatestate-next-bind st) (mvcgatestate-peak-active st)))))
+
+  ;; Pop the first free slot whose both halves pass pid-alive-p, permanently retiring any dead slot encountered.
+  (def- gate-pop-live-slot ((st MvcGateState)) -> (pair (? i64) MvcGateState) (!actors !try)
+    (let ((pop (ca/iq-pop (mvcgatestate-pool st))))
+      (if (null pop)
+        (cons nil st)
+        (let* ((idx (car pop))
+               (st1 (make-mvcgatestate (mvcgatestate-actors st) (cdr pop) (mvcgatestate-active st)
+                      (mvcgatestate-retired st) (mvcgatestate-live-shards st)
+                      (mvcgatestate-next-bind st) (mvcgatestate-peak-active st))))
+          (cond
+            ((has (mvcgatestate-retired st1) idx) (gate-pop-live-slot st1))
+            ((slot-both-alive-p st1 idx) (cons idx st1))
+            (t (gate-pop-live-slot (gate-retire-slot st1 idx))))))))
+
+  ;; Recycle slot idx back to the free pool if both halves are still alive and unretired, else permanently retire it.
+  (def- gate-requeue-or-retire ((st MvcGateState) (idx i64)) -> MvcGateState (!actors !try)
+    (cond
+      ((has (mvcgatestate-retired st) idx) st)
+      ((slot-both-alive-p st idx)
+       (make-mvcgatestate (mvcgatestate-actors st) (ca/iq-push (mvcgatestate-pool st) idx)
+         (mvcgatestate-active st) (mvcgatestate-retired st) (mvcgatestate-live-shards st)
+         (mvcgatestate-next-bind st) (mvcgatestate-peak-active st)))
+      (t (gate-retire-slot st idx))))
+
+  ;; Bind popped slot idx for caller: if sending MvcRateBind to ctl-p fails, deny caller and requeue/retire idx
+  ;; without inserting idx into active or arming call-p.
+  (def- gate-bind-slot ((st1 MvcGateState) (idx i64) (ref i64) (now i64) (d-clamped i64)
+                        (caller (pid app/MvcRateReply))) -> MvcGateState (!actors !try)
+    (let* ((a (mvcgatestate-actors st1))
+           (tmo (mvcgateactors-call-tmo-ms a))
+           (b (mvcgatestate-next-bind st1))
+           (bd (fx+ now (fx* tmo 1000000)))
+           (call-p (at (mvcgateactors-calls a) idx))
+           (ctl-p (at (mvcgateactors-ctls a) idx)))
+      (if (not (and (pid-alive-p ctl-p) (safe-send ctl-p (app/MvcRateBind b caller d-clamped bd))))
+        (progn
+          (safe-send caller (app/MvcRateDenied ref))
+          (gate-requeue-or-retire st1 idx))
+        (let* ((act1 (put (mvcgatestate-active st1) idx b))
+               (pk0 (mvcgatestate-peak-active st1))
+               (pk1 (if (fx> (len act1) pk0) (len act1) pk0))
+               (st2 (make-mvcgatestate a (mvcgatestate-pool st1) act1
+                      (mvcgatestate-retired st1) (mvcgatestate-live-shards st1) (fx+ b 1) pk1)))
+          (if (not (safe-send call-p (app/MvcRateArm b caller bd)))
+            (progn (safe-send ctl-p (app/MvcRateUnbind b)) (safe-send caller (app/MvcRateDenied ref)) st2)
+            (progn
+              (if (not (safe-send caller (app/MvcRateBound ref b call-p ctl-p d-clamped)))
+                (safe-send ctl-p (app/MvcRateUnbind b))
+                nil)
+              st2))))))
+
+  ;; Handle one fixed-size MvcRateAsk ticket in amortized O(1).
+  (def- gate-handle-ask ((st MvcGateState) (ref i64) (d i64) (caller (pid app/MvcRateReply)))
+      -> MvcGateState (!io !actors !try)
+    (let* ((now (net/acr-monotonic-ns))
+           (a (mvcgatestate-actors st))
+           (tmo (mvcgateactors-call-tmo-ms a))
+           (d-cap (fx+ now (fx* tmo 1000000)))
+           (d-clamped (if (fx< d d-cap) d d-cap)))
+      (if (or (fx>= now d-clamped) (fx= (mvcgatestate-live-shards st) 0))
+        (progn (safe-send caller (app/MvcRateDenied ref)) st)
+        (let* ((pop (gate-pop-live-slot st)) (idx (car pop)) (st1 (cdr pop)))
+          (if (null idx)
+            (progn (safe-send caller (app/MvcRateDenied ref)) st1)
+            (gate-bind-slot st1 idx ref now d-clamped caller))))))
+
+  ;; Handle MvcRateFree: validate active bind-id, then probe BOTH slot halves before recycling to tail of pool.
+  (def- gate-handle-free ((st MvcGateState) (idx i64) (b i64)) -> MvcGateState (!actors !try)
+    (let ((cur (get (mvcgatestate-active st) idx)))
+      (if (or (null cur) (not (fx= cur b)))
+        st
+        (let* ((ab1 (del (mvcgatestate-active st) idx))
+               (st1 (make-mvcgatestate (mvcgatestate-actors st) (mvcgatestate-pool st) ab1
+                      (mvcgatestate-retired st) (mvcgatestate-live-shards st)
+                      (mvcgatestate-next-bind st) (mvcgatestate-peak-active st))))
+          (gate-requeue-or-retire st1 idx)))))
+
+  ;; Main MVC rate-gate actor event loop (amortized O(1), never waits).
+  (def- gate-loop ((st MvcGateState)) -> bool (!io !actors !try)
+    (let ((a (mvcgatestate-actors st)))
+      (recv-match
+        ((app/MvcRateStop _)
+         (ca/safe-send-vec (mvcgateactors-calls a) (app/MvcRateStop 0) 0 (len (mvcgateactors-calls a)))
+         (ca/safe-send-vec (mvcgateactors-ctls a) (app/MvcRateStop 0) 0 (len (mvcgateactors-ctls a)))
+         (ca/safe-send-vec (mvcgateactors-shards a) (MvcShardStop) 0 (len (mvcgateactors-shards a)))
+         (safe-send (mvcgateactors-sup a) (MvcSupStop))
+         t)
+        ((app/MvcRateQuery rto)
+         (safe-send rto (cons (len (mvcgatestate-active st)) (mvcgatestate-peak-active st)))
+         (gate-loop st))
+        ((app/MvcRateAsk ref d caller) (gate-loop (gate-handle-ask st ref d caller)))
+        ((app/MvcRateFree idx b) (gate-loop (gate-handle-free st idx b)))
+        ((app/MvcRateDown role idx)
+         (if (eq role 'shard)
+           (let ((live1 (fxand (mvcgatestate-live-shards st) (fxxor -1 (fxshl 1 idx)))))
+             (gate-loop (make-mvcgatestate a (mvcgatestate-pool st) (mvcgatestate-active st)
+                          (mvcgatestate-retired st) live1 (mvcgatestate-next-bind st)
+                          (mvcgatestate-peak-active st))))
+           (gate-loop (gate-retire-slot st idx))))
+        (_ (gate-loop st)))))
+
+  ;; Supervisor loop: monitors gate, shards, slot-calls, and slot-ctls once at start, forwarding MvcRateDown.
+  (def- sup-loop ((gate (pid app/MvcRateMsg)) (shards (vec (pid MvcShardMsg)))
+                  (calls (vec (pid app/MvcRateMsg))) (ctls (vec (pid app/MvcRateMsg)))
+                  (pending (list (pair sym i64)))) -> bool (!io !actors !try)
+    (let ((rem (flush-sup-downs gate pending nil)))
+      (recv-match
+        ((MvcSupStop) t)
+        ((list 'down who _)
+         (let* ((si (ca/find-pid-in-vec shards who 0 (len shards)))
+                (ci (if (fx>= si 0) -1 (ca/find-pid-in-vec calls who 0 (len calls))))
+                (li (if (or (fx>= si 0) (fx>= ci 0)) -1 (ca/find-pid-in-vec ctls who 0 (len ctls)))))
+           (cond
+             ((equal who gate)
+              (ca/safe-send-vec calls (app/MvcRateStop 0) 0 (len calls))
+              (ca/safe-send-vec ctls (app/MvcRateStop 0) 0 (len ctls))
+              (ca/safe-send-vec shards (MvcShardStop) 0 (len shards))
+              t)
+             ((fx>= si 0) (sup-loop gate shards calls ctls (cons (cons 'shard si) rem)))
+             ((fx>= ci 0) (sup-loop gate shards calls ctls (cons (cons 'slot ci) rem)))
+             ((fx>= li 0) (sup-loop gate shards calls ctls (cons (cons 'slot li) rem)))
+             (t (sup-loop gate shards calls ctls rem)))))
+        ((:after 10) (sup-loop gate shards calls ctls rem)))))
+
+  ;; Flush queued supervisor down notices to gate under xa-try, retaining unsent notices for next slice.
+  (def- flush-sup-downs ((gate (pid app/MvcRateMsg)) (xs (list (pair sym i64)))
+                         (rem (list (pair sym i64)))) -> (list (pair sym i64)) (!actors !try)
+    (if (null xs)
+      (reverse rem)
+      (let ((it (car xs)))
+        (if (or (not (pid-alive-p gate)) (safe-send gate (app/MvcRateDown (car it) (cdr it))))
+          (flush-sup-downs gate (cdr xs) rem)
+          (flush-sup-downs gate (cdr xs) (cons it rem))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Startup, Shutdown & Controlled Fault-Injection Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Spawn all limiter shard actors sequentially.
+  (def- spawn-shards ((plan wrl/RlStagePlan) (i i64) (n i64) (acc (list (pid MvcShardMsg))))
+      -> (vec (pid MvcShardMsg)) (!io !actors !try)
+    (if (fx>= i n)
+      (ca/list-to-vec (reverse acc))
+      (let* ((st0 (wrl/rl-shard-state-new plan i n))
+             ((sp (pid MvcShardMsg)) (spawn (lambda () -> bool (shard-loop st0 0 0)) nil)))
+        (spawn-shards plan (fx+ i 1) n (cons sp acc)))))
+
+  ;; Spawn K paired (slot-call, slot-ctl) actors bound to gate and shards.
+  (def- spawn-slots ((i i64) (k i64) (gate (pid app/MvcRateMsg)) (plan wrl/RlStagePlan)
+                     (routes (list wrl/RateRoute)) (skey str) (shards (vec (pid MvcShardMsg)))
+                     (calls (list (pid app/MvcRateMsg))) (ctls (list (pid app/MvcRateMsg))))
+      -> (pair (vec (pid app/MvcRateMsg)) (vec (pid app/MvcRateMsg))) (!io !actors !try)
+    (if (fx>= i k)
+      (cons (ca/list-to-vec (reverse calls)) (ca/list-to-vec (reverse ctls)))
+      (let* (((ctl (pid app/MvcRateMsg))
+              (spawn (lambda () -> bool (slot-ctl-loop i gate plan routes skey shards 0 0)) nil))
+             ((call-p (pid app/MvcRateMsg))
+              (spawn (lambda () -> bool (slot-call-loop ctl 0 nil 0 nil)) nil)))
+        (spawn-slots (fx+ i 1) k gate plan routes skey shards (cons call-p calls) (cons ctl ctls)))))
+
+  ;; Start bounded MVC rate gate, returning full handle (gate, supervisor, shards, and slots).
+  (def mvc-rate-gate-start-handle ((cfg MvcRateCfg)) -> (res/Result MvcRateGateHandle str) (!io !actors !fs-ro !try)
+    (let ((sh (mvcratecfg-shards cfg)) (sl (mvcratecfg-slots cfg))
+          (tmo (mvcratecfg-call-timeout-ms cfg)) (skey (mvcratecfg-shard-key cfg)))
+      (cond
+        ((or (fx< sh 1) (fx> sh 16)) (res/Err "mvc-rl: shards must be in 1..16"))
+        ((or (fx< sl 1) (fx> sl 256)) (res/Err "mvc-rl: slots must be in 1..256"))
+        ((or (fx< tmo 1) (fx> tmo 250)) (res/Err "mvc-rl: call-timeout-ms must be in 1..250"))
+        ((fx< (len skey) 32) (res/Err "mvc-rl: shard-key must be >= 32 bytes"))
+        (t
+         (match (wrl/rl-stages-plan (mvcratecfg-policies cfg) (mvcratecfg-table-cfg cfg)
+                  (mvcratecfg-key-cfg cfg) nil (mvcratecfg-routes cfg))
+           ((res/Err e) (res/Err e))
+           ((res/Ok plan)
+            (match (wrl/rl-plan-validate-shards plan sh)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (let ((fixed (fx+ sh (fx+ (fx* 2 sl) 2))))
+                 (match (ca/cache-runtime-env-check-impl (ca/read-proc-environ) fixed (fx+ sl 64))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok _)
+                    (let* ((sh-vec (spawn-shards plan 0 sh nil))
+                           (routes (wrl/rl-plan-principal-routes plan))
+                           ((init-me (pid MvcGateInit)) (self))
+                           ((gate (pid app/MvcRateMsg))
+                            (spawn (lambda () -> bool
+                                     (let* (((me (pid app/MvcRateMsg)) (self))
+                                            (spair (spawn-slots 0 sl me plan routes skey sh-vec nil nil))
+                                            (calls (car spair)) (ctls (cdr spair))
+                                            ((sup-r (pid MvcSupReady)) (self))
+                                            ((sp (pid MvcSupMsg))
+                                             (spawn (lambda () -> bool
+                                                      (monitor me)
+                                                      (ca/monitor-vec sh-vec 0 sh)
+                                                      (ca/monitor-vec calls 0 sl)
+                                                      (ca/monitor-vec ctls 0 sl)
+                                                      (send sup-r (MvcSupReadyOk (self)))
+                                                      (sup-loop me sh-vec calls ctls nil)) nil)))
+                                       (recv-match
+                                         ((MvcSupReadyOk sp1)
+                                          (send init-me (MvcGateInitOk sp1 calls ctls))
+                                          (gate-loop
+                                            (make-mvcgatestate
+                                              (make-mvcgateactors tmo sh-vec calls ctls sp1)
+                                              (ca/make-intqueue (ca/iota-list 0 sl nil) nil)
+                                              (map) (map) (fx- (fxshl 1 sh) 1) 1 0)))
+                                         ((:after 4500)
+                                          (ca/safe-send-vec calls (app/MvcRateStop 0) 0 sl)
+                                          (ca/safe-send-vec ctls (app/MvcRateStop 0) 0 sl)
+                                          (ca/safe-send-vec sh-vec (MvcShardStop) 0 sh)
+                                          (safe-send sp (MvcSupStop))
+                                          t)))) nil)))
+                      (recv-match
+                        ((MvcGateInitOk sp-pid calls ctls)
+                         (res/Ok (make-mvcrategatehandle gate sp-pid sh-vec calls ctls)))
+                        ((:after 5000)
+                         (sup/exit-actor gate 'kill)
+                         (ca/safe-send-vec sh-vec (MvcShardStop) 0 sh)
+                         (res/Err "mvc-rl: gate startup timeout")))))))))))))))
+
+  ;; Start bounded MVC rate gate and return its gate (pid app/MvcRateMsg) for MvcExtOpts.rate-gate.
+  (def mvc-rate-gate-start ((cfg MvcRateCfg)) -> (res/Result (pid app/MvcRateMsg) str) (!io !actors !fs-ro !try)
+    (res/result-map (mvc-rate-gate-start-handle cfg) mvc-rate-gate-pid))
+
+  ;; Stop a bounded MVC rate gate cooperatively until deadline-ns, force-killing on expiry.
+  (def mvc-rate-gate-stop ((gate (pid app/MvcRateMsg)) (deadline-ns i64)) -> bool (!io !actors !try)
+    (if (not (pid-alive-p gate))
+      t
+      (progn
+        (safe-send gate (app/MvcRateStop 0))
+        (if (await-gate-dead gate deadline-ns)
+          t
+          (progn (sup/exit-actor gate 'kill) (await-gate-dead gate (fx+ (net/acr-monotonic-ns) 200000000)))))))
+
+  ;; Wait in 10 ms slices until gate exits or dl-ns elapses.
+  (def- await-gate-dead ((gate (pid app/MvcRateMsg)) (dl-ns i64)) -> bool (!io !actors)
+    (cond
+      ((not (pid-alive-p gate)) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t (recv-match ((:after 10) (await-gate-dead gate dl-ns))))))
+
+  ;; Check one request against the shared bounded MVC rate gate (for pre-MVC hooks sharing MvcExtOpts.rate-gate).
+  ;; Returns nil when admitted, 429 with Retry-After when rate-limited, or 503 fail-closed when the gate is unavailable.
+  ;; Delegates to app/mvc-rate-gate-call so dispatch and pre-MVC hooks share one single slot-gate caller protocol.
+  (def mvc-rate-gate-check ((gate (pid app/MvcRateMsg)) (tproxy proxy/TrustedProxyCfg) (req wt/WebReq)
+                            (env wt/ReqEnv) (bearer str) (uid i64)) -> (? wt/WebResp) (!io !actors !try)
+    (let ((info (proxy/proxy-extract-client req tproxy)))
+      (app/mvc-rate-gate-call gate (wt/reqenv-tenant env) (wt/webreq-peer-addr req)
+        (proxy/clientinfo-client-ip info) (proxy/clientinfo-trusted-p info) bearer uid 'none (wt/webreq-path req))))
+
+  ;; Force-kill shard idx for fault-injection testing.
+  (def mvc-rate-test-kill-shard! ((h MvcRateGateHandle) (idx i64)) -> bool !actors
+    (if (or (fx< idx 0) (fx>= idx (len (mvcrategatehandle-shards h)))) nil
+      (sup/exit-actor (at (mvcrategatehandle-shards h) idx) 'kill)))
+
+  ;; Force-kill slot-call idx for fault-injection testing.
+  (def mvc-rate-test-kill-slot-call! ((h MvcRateGateHandle) (idx i64)) -> bool !actors
+    (if (or (fx< idx 0) (fx>= idx (len (mvcrategatehandle-slot-calls h)))) nil
+      (sup/exit-actor (at (mvcrategatehandle-slot-calls h) idx) 'kill)))
+
+  ;; Force-kill slot-ctl idx for fault-injection testing.
+  (def mvc-rate-test-kill-slot-ctl! ((h MvcRateGateHandle) (idx i64)) -> bool !actors
+    (if (or (fx< idx 0) (fx>= idx (len (mvcrategatehandle-slot-ctls h)))) nil
+      (sup/exit-actor (at (mvcrategatehandle-slot-ctls h) idx) 'kill)))
+
+  ;; Force-kill supervisor actor for fault-injection testing.
+  (def mvc-rate-test-kill-supervisor! ((h MvcRateGateHandle)) -> bool !actors
+    (sup/exit-actor (mvcrategatehandle-sup h) 'kill))
+
+  ;; Force-kill gate actor for fault-injection testing.
+  (def mvc-rate-test-kill-gate! ((h MvcRateGateHandle)) -> bool !actors
+    (sup/exit-actor (mvcrategatehandle-gate h) 'kill))
+
+  ;; Stall shard idx for ms milliseconds to verify shard backpressure and 503 fail-closed behavior.
+  (def mvc-rate-test-stall-shard! ((h MvcRateGateHandle) (idx i64) (ms i64)) -> bool (!actors !try)
+    (if (or (fx< idx 0) (fx>= idx (len (mvcrategatehandle-shards h)))) nil
+      (safe-send (at (mvcrategatehandle-shards h) idx) (MvcShardStall ms))))
+
+  ;; Query liveness of a named actor role ('gate, 'sup, 'shard, 'slot-call, 'slot-ctl).
+  (def mvc-rate-test-actor-alive-p ((h MvcRateGateHandle) (role sym) (idx i64)) -> bool !actors
+    (cond
+      ((eq role 'gate) (pid-alive-p (mvcrategatehandle-gate h)))
+      ((eq role 'sup) (pid-alive-p (mvcrategatehandle-sup h)))
+      ((and (eq role 'shard) (fx>= idx 0) (fx< idx (len (mvcrategatehandle-shards h))))
+       (pid-alive-p (at (mvcrategatehandle-shards h) idx)))
+      ((and (eq role 'slot-call) (fx>= idx 0) (fx< idx (len (mvcrategatehandle-slot-calls h))))
+       (pid-alive-p (at (mvcrategatehandle-slot-calls h) idx)))
+      ((and (eq role 'slot-ctl) (fx>= idx 0) (fx< idx (len (mvcrategatehandle-slot-ctls h))))
+       (pid-alive-p (at (mvcrategatehandle-slot-ctls h) idx)))
+      (t nil)))
+
+  ;; Query total MvcShardCheck messages received by shard idx (or -1 on error/timeout) for testing.
+  (def mvc-rate-test-shard-checks ((h MvcRateGateHandle) (idx i64)) -> i64 (!io !actors !try)
+    (let ((shs (mvcrategatehandle-shards h)))
+      (if (or (fx< idx 0) (fx>= idx (len shs)))
+        -1
+        (let (((me (pid i64)) (self)))
+          (if (not (safe-send (at shs idx) (MvcShardGetCount me)))
+            -1
+            (recv-match (n :when (fixnump n) n) ((:after 500) -1)))))))
+
+  ;; Query peak measured queued mailbox depth on shard idx during test stalls (or -1 on error/timeout).
+  (def mvc-rate-test-shard-peak-mbox ((h MvcRateGateHandle) (idx i64)) -> i64 (!io !actors !try)
+    (let ((shs (mvcrategatehandle-shards h)))
+      (if (or (fx< idx 0) (fx>= idx (len shs)))
+        -1
+        (let (((me (pid i64)) (self)))
+          (if (not (safe-send (at shs idx) (MvcShardGetPeakMbox me)))
+            -1
+            (recv-match (n :when (fixnump n) n) ((:after 500) -1)))))))
+
+  ;; Query gate (current-active-binds . peak-active-binds) for testing (or (-1 . -1) on error/timeout).
+  (def mvc-rate-test-gate-active-stats ((h MvcRateGateHandle)) -> (pair i64 i64) (!io !actors !try)
+    (let (((me (pid (pair i64 i64))) (self)))
+      (if (not (safe-send (mvcrategatehandle-gate h) (app/MvcRateQuery me)))
+        (cons -1 -1)
+        (recv-match ((cons a b) :when (and (fixnump a) (fixnump b)) (cons a b)) ((:after 500) (cons -1 -1))))))
+
+  ;; Query slot-ctl idx (calls-seen . peak-turn-msgs) for testing (or (-1 . -1) on error/timeout).
+  (def mvc-rate-test-slot-ctl-stats ((h MvcRateGateHandle) (idx i64)) -> (pair i64 i64) (!io !actors !try)
+    (let ((ctls (mvcrategatehandle-slot-ctls h)))
+      (if (or (fx< idx 0) (fx>= idx (len ctls)))
+        (cons -1 -1)
+        (let (((me (pid (pair i64 i64))) (self)))
+          (if (not (safe-send (at ctls idx) (app/MvcRateQuery me)))
+            (cons -1 -1)
+            (recv-match ((cons a b) :when (and (fixnump a) (fixnump b)) (cons a b)) ((:after 500) (cons -1 -1))))))))
+
+  ;; Check local liveness (rt_acr_pid_alive) of an MvcRateReply caller pid for killed-caller tests.
+  (def mvc-rate-test-reply-alive-p ((p (pid app/MvcRateReply))) -> bool !actors
+    (pid-alive-p p))
+
+  ;; Return slot-call pid idx for killed-caller burst and filter testing.
+  (def mvc-rate-test-slot-call-pid ((h MvcRateGateHandle) (idx i64)) -> (? (pid app/MvcRateMsg))
+    (let ((cs (mvcrategatehandle-slot-calls h)))
+      (if (or (fx< idx 0) (fx>= idx (len cs))) nil (at cs idx))))
+
+  ;; Wait up to 200 ms for a dummy test actor to exit.
+  (def- await-msg-dead ((p (pid app/MvcRateMsg)) (rem i64)) -> bool (!io !actors)
+    (cond
+      ((not (pid-alive-p p)) t)
+      ((fx<= rem 0) nil)
+      (t (recv-match ((:after 5) (await-msg-dead p (fx- rem 1)))))))
+
+  ;; Deterministic test hook for B-M2: when sending MvcRateBind to ctl-p fails, caller receives MvcRateDenied,
+  ;; active stays empty, call-p is never armed, dead ctl-p retires slot, and live halves recycle via gate-requeue-or-retire.
+  (def mvc-rate-test-bind-fail-no-leak () -> bool (!io !actors !try)
+    (let* (((probe (pid sym)) (self))
+           ((call-p (pid app/MvcRateMsg))
+            (spawn (lambda () -> bool
+                     (recv-match
+                       ((app/MvcRateArm _ _ _) (send probe 'armed) t)
+                       ((app/MvcRateStop _) (send probe 'stopped) t)
+                       ((:after 500) (send probe 'timeout) t))) nil))
+           ((ctl-dead (pid app/MvcRateMsg)) (spawn (lambda () -> bool t) nil))
+           ((sh-p (pid MvcShardMsg)) (spawn (lambda () -> bool (recv-match ((MvcShardStop) t) ((:after 500) t))) nil))
+           ((sup-p (pid MvcSupMsg)) (spawn (lambda () -> bool (recv-match ((MvcSupStop) t) ((:after 500) t))) nil))
+           (_dead (await-msg-dead ctl-dead 40))
+           ((caller (pid app/MvcRateReply)) (self))
+           (now (net/acr-monotonic-ns))
+           (st0 (make-mvcgatestate (make-mvcgateactors 50 (vec sh-p) (vec call-p) (vec ctl-dead) sup-p)
+                  (ca/make-intqueue nil nil) (map) (map) 1 1 0))
+           (st1 (gate-bind-slot st0 0 777 now (fx+ now 50000000) caller))
+           (got-denied (recv-match ((app/MvcRateDenied r) (fx= r 777)) ((:after 200) nil)))
+           (call-ev (recv-match (s :when (symbolp s) s) ((:after 200) 'none)))
+           ((call2 (pid app/MvcRateMsg)) (spawn (lambda () -> bool (recv-match ((app/MvcRateStop _) t) ((:after 500) t))) nil))
+           ((ctl2 (pid app/MvcRateMsg)) (spawn (lambda () -> bool (recv-match ((app/MvcRateStop _) t) ((:after 500) t))) nil))
+           (st-live0 (make-mvcgatestate (make-mvcgateactors 50 (vec sh-p) (vec call2) (vec ctl2) sup-p)
+                       (ca/make-intqueue nil nil) (map) (map) 1 1 0))
+           (st-live1 (gate-requeue-or-retire st-live0 0))
+           (popped (ca/iq-pop (mvcgatestate-pool st-live1))))
+      (safe-send call2 (app/MvcRateStop 0))
+      (safe-send ctl2 (app/MvcRateStop 0))
+      (safe-send sh-p (MvcShardStop))
+      (safe-send sup-p (MvcSupStop))
+      (and _dead
+        got-denied
+        (eq call-ev 'stopped)
+        (fx= (len (mvcgatestate-active st1)) 0)
+        (has (mvcgatestate-retired st1) 0)
+        (not (has (mvcgatestate-retired st-live1) 0))
+        (not (null popped))
+        (fx= (car popped) 0)))))

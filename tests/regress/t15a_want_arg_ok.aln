@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15: a return-only trait parameter is fixed by the declared type of the callee parameter it is passed to.
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+(impl (Convert str i64)
+  (def convert ((x str)) -> i64 (string-to-number x)))
+(def join2 ((x str) (y str)) -> str (cat x y))
+(def add1 ((n i64)) -> i64 (+ n 1))
+(def main () -> (list str) (list (join2 (convert 1) (convert 23)) (number-to-string (add1 (convert "9")))))

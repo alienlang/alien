@@ -1,0 +1,157 @@
+;;; tests/audio_rt/native_shim_test.aln -- effectful runner compiling and executing the CoreAudio, AAudio,
+;;; Oboe C++17, and section 8.6 lock-free callback gate concurrency suite under:
+;;;   1. Plain + LD_PRELOAD=libadsp_rt_interpose.so (zero malloc/lock/sleep/I/O inside every callback);
+;;;   2. AddressSanitizer + UndefinedBehaviorSanitizer (-fsanitize=address,undefined);
+;;;   3. ThreadSanitizer (-fsanitize=thread) over real multi-threaded gate/producer/restart races;
+;;;   4. Oboe C++17 comparator host (clang++ -std=c++17 -Wall -Wextra -Werror).
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.7, 8.1, 8.2, and 8.6). Prints `[SKIP]` when tools are absent.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.emit_c11 :as c11)
+
+;; Locate Alien checkout root from `ALIEN_AUDIO_RT_ROOT` or cwd.
+(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
+  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
+
+;; Walk upward looking for `ext/audio_rt/native/adsp_gate.h`.
+(def- find-root-up ((dir (? str))) -> str (!fs-ro)
+  (cond
+    ((or (null dir) (equal dir "")) ".")
+    ((sh/file-p (sh/path-join dir "ext/audio_rt/native/adsp_gate.h")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
+
+;; Probe a compiler binary on PATH (`clang` or `clang++`).
+(def- find-tool ((name str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      nil)))
+
+;; Build and run `native_shim_test.c` with optional `extra-cc` flags and optional `LD_PRELOAD` interposer.
+(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (tag str)
+                          (extra-cc (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
+         (inc (sh/path-join root "ext/audio_rt"))
+         (srcs (list (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                     (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                     (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
+                     (sh/path-join root "tests/audio_rt/native_shim_test.c")
+                     ksrc))
+         (cc-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                         (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
+         (cr (sh/exec-cmd cc-cmd "")))
+    (if (not (fx= (at cr 0) 0))
+      (if (or (s/contains (at cr 2) "libclang_rt.tsan") (s/contains (at cr 2) "libclang_rt.asan")
+              (s/contains (at cr 2) "cannot find -l"))
+        (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
+        (progn (print-err (cat "[FAIL] compile " tag ":\n" (at cr 2))) 1))
+      (let* ((run-cmd (if (equal preload "")
+                        (list bin)
+                        (list "sh" "-c" (cat "LD_PRELOAD=" preload " " bin))))
+             (rr (sh/exec-cmd run-cmd "")))
+        (if (fx= (at rr 0) 0)
+          (progn (print (cat "[OK] native_shim_test (" tag ")")) 0)
+          (progn (print-err (cat "[FAIL] run " tag " (rc=" (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) 1))))))
+
+;; Build and run `native_oboe_test.cc` (C++17 Oboe comparator host parity).
+(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str)) -> i64 (!io !fs-ro !exec)
+  (let* ((inc (sh/path-join root "ext/audio_rt"))
+         (o-gate (sh/path-join tmp "gate.o"))
+         (o-aa (sh/path-join tmp "aa.o"))
+         (o-k (sh/path-join tmp "k.o"))
+         (bin (sh/path-join tmp "oboe_test"))
+         (r1 (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c") "-o" o-gate) ""))
+         (r2 (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") "-o" o-aa) ""))
+         (r3 (sh/exec-cmd (list clang "-std=c11" "-O2" (cat "-I" inc) "-c" ksrc "-o" o-k) ""))
+         (r4 (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                (sh/path-join root "tests/audio_rt/native_oboe_test.cc")
+                                o-gate o-aa o-k "-pthread" "-lm" "-o" bin) "")))
+    (cond
+      ((or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
+       (progn (print-err (cat "[FAIL] oboe_test compile:\n" (at r1 2) (at r2 2) (at r3 2) (at r4 2))) 1))
+      (t
+       (let ((rr (sh/exec-cmd (list bin) "")))
+         (if (fx= (at rr 0) 0)
+           (progn (print "[OK] native_oboe_test (C++17)") 0)
+           (progn (print-err (cat "[FAIL] oboe_test run:\n" (at rr 1) (at rr 2))) 1)))))))
+
+;; Run `bin` under `valgrind --error-exitcode=42 --leak-check=full` when valgrind is available.
+(def- run-valgrind ((bin str)) -> i64 (!io !exec)
+  (if-some (vg (find-tool "valgrind"))
+    (let ((r (sh/exec-cmd (list vg "--error-exitcode=42" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible" bin) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print "[OK] native_shim_test (valgrind memcheck + leak-free)") 0)
+        (progn (print-err (cat "[FAIL] valgrind:\n" (at r 1) (at r 2))) 1)))
+    (progn (print "[SKIP] native_shim_test (valgrind): valgrind not found") 0)))
+
+;; Probe optional Android NDK, Apple SDK, and Oboe SDK headers for host adapter compile checks (M7).
+(def- probe-host-sdks ((root str) (tmp str)) -> i64 (!io !fs-ro !exec)
+  (let* ((ndk-cc (find-tool "aarch64-linux-android29-clang"))
+         (xcrun (find-tool "xcrun"))
+         (oboe-inc (sh/getenv "OBOE_INCLUDE_DIR"))
+         (inc (sh/path-join root "ext/audio_rt"))
+         (r-ndk (if-some (cc ndk-cc)
+                  (let ((r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                              "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
+                                              "-o" (sh/path-join tmp "aa_host.o")) "")))
+                    (if (fx= (at r 0) 0) (progn (print "[OK] native_shim_test (NDK API-29 adsp_aaudio_host.c)") 0)
+                      (progn (print-err (cat "[FAIL] NDK compile adsp_aaudio_host.c:\n" (at r 2))) 1)))
+                  (progn (print "[SKIP] native_shim_test (adsp_aaudio_host.c): aarch64-linux-android29-clang not found") 0)))
+         (r-apl (if-some (xc xcrun)
+                  (let ((r (sh/exec-cmd (list xc "clang" "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" (cat "-I" inc)
+                                              (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")) "")))
+                    (if (fx= (at r 0) 0) (progn (print "[OK] native_shim_test (Apple SDK adsp_coreaudio_host.c)") 0)
+                      (progn (print-err (cat "[FAIL] Apple SDK compile adsp_coreaudio_host.c:\n" (at r 2))) 1)))
+                  (progn (print "[SKIP] native_shim_test (adsp_coreaudio_host.c): Apple xcrun/SDK not found") 0)))
+         (r-ob (if (and (not (null oboe-inc)) (not (equal oboe-inc "")))
+                 (if-some (cxx (find-tool "clang++"))
+                   (let ((r (sh/exec-cmd (list cxx "-std=c++17" "-fsyntax-only" "-DADSP_HAS_OBOE"
+                                               (cat "-I" inc) "-isystem" oboe-inc
+                                               (sh/path-join root "tests/audio_rt/native_oboe_test.cc")) "")))
+                     (if (fx= (at r 0) 0) (progn (print "[OK] native_shim_test (ADSP_HAS_OBOE syntax)") 0)
+                       (progn (print-err (cat "[FAIL] ADSP_HAS_OBOE syntax:\n" (at r 2))) 1)))
+                   0)
+                 (progn (print "[SKIP] native_shim_test (ADSP_HAS_OBOE): OBOE_INCLUDE_DIR not set") 0))))
+    (fx+ r-ndk (fx+ r-apl r-ob))))
+
+;; Entry point: emit gain_mix C11, build RT interposer, run plain+interposer, trap-UBSan, Valgrind, ASan/TSan, Oboe C++17, and SDK probes.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (find-root (sh/cwd))))
+    (if-some (clang (find-tool "clang"))
+      (sh/with-temp-dir "adsp-native-shim"
+        (lambda ((tmp str)) -> i64
+          (match (c11/emit-c11 (kw1/w1-gain-mix t))
+            ((res/Err m) (progn (print-err (cat "[FAIL] emit-c11: " m)) 1))
+            ((res/Ok csrc)
+             (let* ((abs-tmp (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+                    (kpath (sh/path-join abs-tmp "adsp_w1_gain_mix.c"))
+                    (so-path (sh/path-join abs-tmp "libadsp_rt_interpose.so"))
+                    (_ (write-file kpath csrc))
+                    (iso (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra"
+                                            (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                                            "-ldl" "-pthread" "-o" so-path) "")))
+               (if (not (fx= (at iso 0) 0))
+                 (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
+                 (let* ((r-int (build-and-run-shim clang root abs-tmp kpath "rt_interpose"
+                                                   (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path
+                                                         (cat "-Wl,-rpath," abs-tmp))
+                                                   so-path))
+                        (r-ub (build-and-run-shim clang root abs-tmp kpath "ubsan_trap"
+                                                  (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") ""))
+                        (r-vg (if (fx= r-ub 0) (run-valgrind (sh/path-join abs-tmp "shim_ubsan_trap")) 1))
+                        (r-asan (build-and-run-shim clang root abs-tmp kpath "asan_ubsan"
+                                                    (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer") ""))
+                        (r-tsan (build-and-run-shim clang root abs-tmp kpath "tsan"
+                                                    (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") ""))
+                        (r-oboe (if-some (cxx (find-tool "clang++"))
+                                  (build-and-run-oboe cxx clang root abs-tmp kpath)
+                                  (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
+                        (r-sdk (probe-host-sdks root abs-tmp)))
+                   (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))
+      (progn (print "[SKIP] native_shim_test: clang not found") 0))))

@@ -1,0 +1,1016 @@
+;;; tests/os_ref_index_diff_core.aln -- Deterministic differential harness core for os_ref
+;;; Compares pre-index semantics against indexed W6-B over targeted edge-case scenarios and
+;;; randomized operation streams, verifying exact replies and authoritative state excluding `_cap_index`.
+
+(module os_ref_index_diff_core
+  (export KernelOps make-kernelops run-diff-suite)
+
+  (import str :as s)
+  (import json :as json)
+  (import os_sys :as y)
+
+  ;; Function bundle abstracting one reference kernel implementation (baseline or candidate).
+  (struct KernelOps
+    (name str)
+    (boot (fn (i64 i64 any) (vec any)))
+    (trap (fn (any y/Principal str (vec any)) (vec any)))
+    (drain (fn (any) (vec any)))
+    (mint (fn (any str str i64 str) (? (vec any))))
+    (default-manifest (fn () (map str any)))
+    (principal-of (fn (any str) y/Principal)))
+
+  ;; Lockstep state holding both kernel maps, step counter, PRNG state, and coverage counters.
+  (struct PairState
+    (b (map str any))
+    (c (map str any))
+    (step i64)
+    (rng i64)
+    (stats (map str i64))
+    (dyn-seq i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deterministic fixnum-safe PRNG (31-bit LCG, stays below 2^52 on all targets)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Advance the LCG state one step.
+  (def- rng-step ((s i64)) -> i64
+    (fxand (fx+ (fx* (fxand s 2147483647) 1664525) 1013904223) 2147483647))
+
+  ;; Return `#(next-rng val)` with `val` in `[0, bound)`.
+  (def- rng-int ((s i64) (bound i64)) -> (vec i64)
+    (let ((ns (rng-step s)))
+      (vec ns (if (fx<= bound 1) 0 (fxmod (fx/ ns 256) bound)))))
+
+  ;; Pick one element from a non-empty list using the PRNG.
+  (def- rng-pick ((s i64) (xs (list any))) -> (vec any)
+    (let* ((n (length xs)) (r (rng-int s n)))
+      (vec (at r 0) (nth (at r 1) xs))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Coverage counters and authoritative state equivalence
+  ;; ---------------------------------------------------------------------------
+
+  ;; Add `n` to one coverage counter in the stats map.
+  (def- add-stat ((stats (map str i64)) (k str) (n i64)) -> (map str i64)
+    (put stats k (fx+ (get-or stats k 0) n)))
+
+  ;; Increment one coverage counter in the stats map.
+  (def- inc ((stats (map str i64)) (k str)) -> (map str i64)
+    (add-stat stats k 1))
+
+  ;; Remove only the auxiliary `_cap_index` key so every authoritative key is compared.
+  (def- strip-aux ((st (map str any))) -> (map str any)
+    (del st "_cap_index"))
+
+  ;; Find a key present in `m1` but absent from `m2`, or "".
+  (def- missing-key ((ks (list str)) (m2 (map str any))) -> str
+    (cond ((null ks) "")
+          ((not (has m2 (car ks))) (car ks))
+          (t (missing-key (cdr ks) m2))))
+
+  ;; Delta-accelerated exact equality over `caps`, using immutable pointer identity on unchanged entries.
+  (def- caps-diff-loop ((ks (list str)) (cb (map str any)) (cc (map str any)) (pb (map str any)) (pc (map str any))) -> str
+    (if (null ks)
+      ""
+      (let ((k (car ks)))
+        (if (not (has cc k))
+          k
+          (let ((vb (get cb k))
+                (vc (get cc k)))
+            (cond
+              ((and (has pb k) (has pc k) (eq vb (get pb k)) (eq vc (get pc k)))
+               (caps-diff-loop (cdr ks) cb cc pb pc))
+              ((equal vb vc) (caps-diff-loop (cdr ks) cb cc pb pc))
+              (t k)))))))
+
+  ;; Exact comparison of `caps` maps with O(1) fast skip on unchanged slots.
+  (def- caps-diff ((cb (map str any)) (cc (map str any)) (pb (map str any)) (pc (map str any))) -> str
+    (cond ((and (eq cb pb) (eq cc pc)) "")
+          ((not (fx= (map-len cb) (map-len cc)))
+           (let ((m1 (missing-key (map-keys cb) cc)))
+             (if (not (equal m1 "")) (cat "missing-in-cand:" m1)
+               (cat "extra-in-cand:" (missing-key (map-keys cc) cb)))))
+          (t (caps-diff-loop (map-keys cb) cb cc pb pc))))
+
+  ;; Walk top-level authoritative keys (excluding only `_cap_index`), returning "" when identical.
+  (def- keys-diff ((ks (list str)) (sb (map str any)) (sc (map str any)) (pb (map str any)) (pc (map str any))) -> str
+    (if (null ks) ""
+      (let ((k (car ks)))
+        (if (not (has sc k)) (cat "missing-key:" k)
+          (let ((vb (get sb k)) (vc (get sc k)))
+            (cond ((and (has pb k) (has pc k) (eq vb (get pb k)) (eq vc (get pc k)))
+                   (keys-diff (cdr ks) sb sc pb pc))
+                  ((equal k "caps")
+                   (let ((d (caps-diff vb vc (get-or pb "caps" (map)) (get-or pc "caps" (map)))))
+                     (if (equal d "") (keys-diff (cdr ks) sb sc pb pc) (cat "caps." d))))
+                  ((equal vb vc) (keys-diff (cdr ks) sb sc pb pc))
+                  (t k)))))))
+
+  ;; Compare authoritative states excluding only `_cap_index`, returning "" when identical.
+  (def- state-diff ((sb (map str any)) (sc (map str any)) (pb (map str any)) (pc (map str any))) -> str
+    (let ((b0 (strip-aux sb)) (c0 (strip-aux sc)))
+      (if (not (fx= (map-len b0) (map-len c0)))
+        (let ((m1 (missing-key (map-keys b0) c0)))
+          (if (not (equal m1 "")) (cat "top-missing:" m1)
+            (cat "top-extra:" (missing-key (map-keys c0) b0))))
+        (keys-diff (map-keys b0) b0 c0 (strip-aux pb) (strip-aux pc)))))
+
+  ;; Full structural authoritative state check (no delta shortcut).
+  (def- assert-full-eq ((tag str) (step i64) (sb (map str any)) (sc (map str any))) -> nil
+    (if (equal (strip-aux sb) (strip-aux sc)) nil
+      (let ((d (state-diff sb sc (map) (map))))
+        (error (cat "DIFF [" tag "] step=" (str step) " full-eq mismatch at " d)))))
+
+  ;; Format and abort on any reply or authoritative state mismatch.
+  (def- fail-diff ((tag str) (step i64) (op str) (p y/Principal) (args (vec any)) (rb (vec any)) (rc (vec any)) (why str)) -> nil
+    (error (cat "DIFF [" tag "] step=" (str step) " op=" op " caller=" (y/os-principal-str p)
+                " args=" (str args) " why=" why
+                "\n  base=(" (str (at rb 1)) " " (str (at rb 2)) ")"
+                "\n  cand=(" (str (at rc 1)) " " (str (at rc 2)) ")")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lockstep operation wrappers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Boot both kernels, check that only the candidate has an index, then compare authoritative state.
+  (def- boot-pair ((ob KernelOps) (oc KernelOps) (boot-id i64) (flags i64) (man any) (seed i64) (stats (map str i64))) -> PairState
+    (let ((rb (funcall (KernelOps-boot ob) boot-id flags man))
+          (rc (funcall (KernelOps-boot oc) boot-id flags man)))
+      (if (not (and (equal (at rb 0) (at rc 0)) (at rb 0)))
+        (error (cat "DIFF [boot] base=" (str (at rb 0)) " cand=" (str (at rc 0)))))
+      (if (has (at rb 1) "_cap_index") (error "baseline must be the pre-index reference kernel"))
+      (if (null (get-or (at rc 1) "_cap_index" nil)) (error "candidate did not boot with a capability index"))
+      (assert-full-eq "boot" 0 (at rb 1) (at rc 1))
+      (make-pairstate (at rb 1) (at rc 1) 0 seed (inc stats "full_eq_checks") 0)))
+
+  ;; Track operation-specific coverage counters from a verified lockstep transition.
+  (def- update-stats ((stats (map str i64)) (prev-b (map str any)) (next-b (map str any)) (next-c (map str any))
+                      (op str) (ok bool) (payload any) (full-chk bool)) -> (map str i64)
+    (let* ((s0 (inc (inc (inc stats "total_transitions") "trap_ops") (if ok "ok" "err")))
+           (s1 (if (has next-c "_cap_index") (inc s0 "indexed_steps") s0))
+           (s2 (if full-chk (inc s1 "full_eq_checks") s1))
+           (evicted (and (fx= (map-len (get prev-b "caps")) (get (get prev-b "limits") "caps"))
+                         (fx> (get next-b "next_cap") (get prev-b "next_cap"))))
+           (s3 (if evicted (inc s2 "evictions") s2))
+           (s4 (if (and (not ok) (stringp payload) (equal (y/os-err-code payload) "ERR_LIMIT")
+                        (or (equal op "cap_derive") (equal op "domain_begin_recovery")))
+                 (inc s3 "limit_rejects") s3)))
+      (cond ((and ok (equal op "cap_derive")) (inc s4 "derives"))
+            ((and ok (equal op "cap_revoke")) (inc s4 "revokes"))
+            ((and ok (equal op "ipc_send_move")) (inc s4 "sends"))
+            ((and ok (equal op "ipc_reserve_move")) (inc s4 "reserves"))
+            ((and ok (equal op "ipc_commit_detach"))
+             (inc s4 (if (and (mapp payload) (equal (get-or payload "outcome" "") "quarantined")) "quarantines" "commits")))
+            ((and ok (equal op "ipc_abort_move")) (inc s4 "aborts"))
+            ((and ok (or (equal op "domain_begin_crash") (equal op "domain_kill"))) (inc s4 "crashes"))
+            ((and ok (equal op "domain_begin_recovery")) (inc s4 "recovers"))
+            ((and ok (equal op "domain_finish_respawn")) (inc s4 "respawns"))
+            ((and ok (equal op "domain_fail")) (inc s4 "fails"))
+            (t s4))))
+
+  ;; Execute one trap in lockstep on both kernels, asserting identical reply and authoritative state.
+  (def- step-trap ((ob KernelOps) (oc KernelOps) (ps PairState) (p y/Principal) (op str) (args (vec any)) (tag str)) -> (vec any)
+    (let* ((sb (PairState-b ps)) (sc (PairState-c ps)) (st-num (fx+ (PairState-step ps) 1))
+           (rb (funcall (KernelOps-trap ob) sb p op args))
+           (rc (funcall (KernelOps-trap oc) sc p op args)))
+      (if (not (and (equal (at rb 1) (at rc 1)) (equal (at rb 2) (at rc 2))))
+        (fail-diff tag st-num op p args rb rc "reply mismatch"))
+      (let ((d (state-diff (at rb 0) (at rc 0) sb sc)))
+        (if (not (equal d "")) (fail-diff tag st-num op p args rb rc (cat "state mismatch at " d))))
+      (let ((do-full (fx= (fxmod st-num 1000) 0)))
+        (if do-full (assert-full-eq tag st-num (at rb 0) (at rc 0)))
+        (let* ((stats (update-stats (PairState-stats ps) sb (at rb 0) (at rc 0) op (eq (at rb 1) t) (at rb 2) do-full))
+               (ps1 (make-pairstate (at rb 0) (at rc 0) st-num (PairState-rng ps) stats (PairState-dyn-seq ps))))
+          (vec ps1 (at rb 1) (at rb 2))))))
+
+  ;; Execute a trap as the current live principal of `dom`.
+  (def- trap-dom ((ob KernelOps) (oc KernelOps) (ps PairState) (dom str) (op str) (args (vec any)) (tag str)) -> (vec any)
+    (let ((p (funcall (KernelOps-principal-of ob) (PairState-b ps) dom)))
+      (step-trap ob oc ps p op args tag)))
+
+  ;; Assert that a lockstep trap succeeded and return `#(ps' payload)`.
+  (def- trap-ok ((ob KernelOps) (oc KernelOps) (ps PairState) (dom str) (op str) (args (vec any)) (tag str)) -> (vec any)
+    (let ((r (trap-dom ob oc ps dom op args tag)))
+      (if (at r 1) (vec (at r 0) (at r 2))
+        (error (cat "SCENARIO FAIL [" tag "] op=" op " dom=" dom " err=" (str (at r 2)))))))
+
+  ;; Assert that a lockstep trap failed with error code `want` and return `ps'`.
+  (def- trap-err ((ob KernelOps) (oc KernelOps) (ps PairState) (dom str) (op str) (args (vec any)) (want str) (tag str)) -> PairState
+    (let ((r (trap-dom ob oc ps dom op args tag)))
+      (if (and (not (at r 1)) (equal (y/os-err-code (at r 2)) want)) (at r 0)
+        (error (cat "SCENARIO FAIL [" tag "] op=" op " expected " want " got ok=" (str (at r 1)) " val=" (str (at r 2)))))))
+
+  ;; Execute `ref-drain` on both kernels and compare effects and state.
+  (def- step-drain ((ob KernelOps) (oc KernelOps) (ps PairState) (tag str)) -> PairState
+    (let* ((sb (PairState-b ps)) (sc (PairState-c ps)) (st-num (fx+ (PairState-step ps) 1))
+           (rb (funcall (KernelOps-drain ob) sb)) (rc (funcall (KernelOps-drain oc) sc)))
+      (if (not (equal (at rb 1) (at rc 1)))
+        (error (cat "DIFF [" tag "] step=" (str st-num) " drain effects mismatch")))
+      (let ((d (state-diff (at rb 0) (at rc 0) sb sc)))
+        (if (not (equal d "")) (error (cat "DIFF [" tag "] step=" (str st-num) " drain state mismatch at " d))))
+      (make-pairstate (at rb 0) (at rc 0) st-num (PairState-rng ps)
+                      (inc (inc (PairState-stats ps) "total_transitions") "drains") (PairState-dyn-seq ps))))
+
+  ;; Execute `ref-mint-slot` on both kernels and compare slot id and state.
+  (def- step-mint ((ob KernelOps) (oc KernelOps) (ps PairState) (oid str) (owner str) (rights i64) (prefix str) (tag str)) -> (vec any)
+    (let* ((sb (PairState-b ps)) (sc (PairState-c ps)) (st-num (fx+ (PairState-step ps) 1))
+           (rb (funcall (KernelOps-mint ob) sb oid owner rights prefix))
+           (rc (funcall (KernelOps-mint oc) sc oid owner rights prefix)))
+      (if (not (equal (null rb) (null rc)))
+        (error (cat "DIFF [" tag "] step=" (str st-num) " mint nil mismatch base=" (str (null rb)) " cand=" (str (null rc)))))
+      (if (or (null rb) (null rc))
+        (vec (make-pairstate sb sc st-num (PairState-rng ps)
+                             (inc (inc (PairState-stats ps) "total_transitions") "mint_rejects") (PairState-dyn-seq ps)) nil)
+        (progn
+          (if (not (equal (at rb 1) (at rc 1)))
+            (error (cat "DIFF [" tag "] step=" (str st-num) " mint id mismatch " (str (at rb 1)) " vs " (str (at rc 1)))))
+          (let ((d (state-diff (at rb 0) (at rc 0) sb sc)))
+            (if (not (equal d "")) (error (cat "DIFF [" tag "] step=" (str st-num) " mint state mismatch at " d))))
+          (let* ((s0 (inc (inc (PairState-stats ps) "total_transitions") "mints"))
+                 (ev (fx= (map-len (get sb "caps")) (get (get sb "limits") "caps")))
+                 (s1 (if ev (inc s0 "evictions") s0)))
+            (vec (make-pairstate (at rb 0) (at rc 0) st-num (PairState-rng ps) s1 (PairState-dyn-seq ps)) (at rb 1)))))))
+
+  ;; Perturb only the candidate index (0=drop, 1=nil, 2=bogus map, 3=stale caps witness).
+  (def- perturb-index ((st (map str any)) (mode i64)) -> (map str any)
+    (cond ((fx= mode 0) (del st "_cap_index"))
+          ((fx= mode 1) (put st "_cap_index" nil))
+          ((fx= mode 2) (put st "_cap_index" (map "deserialized" t)))
+          (t (let* ((caps (get st "caps")) (ks (map-keys caps)))
+               (if (null ks) (del st "_cap_index")
+                 (let ((k (car ks))) (put st "caps" (put (del caps k) k (get caps k)))))))))
+
+  ;; Verify that running a trap on a perturbed/missing index matches baseline identically.
+  (def- probe-missing-idx ((ob KernelOps) (oc KernelOps) (ps PairState) (p y/Principal) (op str) (args (vec any)) (mode i64) (tag str)) -> PairState
+    (let* ((sb (PairState-b ps)) (sc (perturb-index (PairState-c ps) mode))
+           (rb (funcall (KernelOps-trap ob) sb p op args))
+           (rc (funcall (KernelOps-trap oc) sc p op args)))
+      (if (not (and (equal (at rb 1) (at rc 1)) (equal (at rb 2) (at rc 2))))
+        (fail-diff (cat tag ":missing-" (str mode)) (PairState-step ps) op p args rb rc "missing-idx reply mismatch"))
+      (let ((d (state-diff (at rb 0) (at rc 0) sb sc)))
+        (if (not (equal d ""))
+          (fail-diff (cat tag ":missing-" (str mode)) (PairState-step ps) op p args rb rc (cat "missing-idx state mismatch at " d))))
+      (make-pairstate sb (PairState-c ps) (PairState-step ps) (PairState-rng ps)
+                      (inc (PairState-stats ps) "missing_idx_probes") (PairState-dyn-seq ps))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Manifest and helper loops for scenarios
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extended manifest with 11 domains, 2 IPC channels, and a high restart budget.
+  (def- rich-manifest ((ob KernelOps)) -> (map str any)
+    (let* ((m (funcall (KernelOps-default-manifest ob)))
+           (d0 (y/os-vec-list (get m "domains")))
+           (extra-d (list (map "name" "w0" "sup" "init" "role" "worker")
+                          (map "name" "w1" "sup" "init" "role" "worker")
+                          (map "name" "w2" "sup" "init" "role" "worker")
+                          (map "name" "w3" "sup" "init" "role" "worker")))
+           (o0 (y/os-vec-list (get m "objects")))
+           (extra-o (list (map "id" "o7" "kind" "ipc-chan" "name" "aux" "owner" "ramfs" "allowed_dst" (vec) "max_bytes" 4096)))
+           (c0 (y/os-vec-list (get m "default_caps")))
+           (extra-c (list (map "obj" "o2" "owner" "w0" "rights" 56 "prefix" "")
+                          (map "obj" "o7" "owner" "shell" "rights" 56 "prefix" "")
+                          (map "obj" "o7" "owner" "ramfs" "rights" 56 "prefix" ""))))
+      (put (put (put (put m "domains" (apply vec (append d0 extra-d)))
+                     "objects" (apply vec (append o0 extra-o)))
+                "default_caps" (apply vec (append c0 extra-c)))
+           "restart_budget" 100000)))
+
+  ;; Mint `n` slots distributed across `doms` until the table fills or `n` reaches 0.
+  (def- fill-table ((ob KernelOps) (oc KernelOps) (ps PairState) (n i64) (doms (vec str)) (oid str) (rights i64) (prefix str) (tag str)) -> PairState
+    (if (fx<= n 0) ps
+      (let* ((dom (at doms (fxmod n (len doms))))
+             (r (step-mint ob oc ps oid dom rights prefix tag)))
+        (fill-table ob oc (at r 0) (fx- n 1) doms oid rights prefix tag))))
+
+  ;; Fill the cap table to exact capacity (512/512) with valid slots across multiple domains.
+  (def- fill-to-cap ((ob KernelOps) (oc KernelOps) (ps PairState) (doms (vec str)) (tag str)) -> PairState
+    (let ((have (map-len (get (PairState-b ps) "caps")))
+          (lim (get (get (PairState-b ps) "limits") "caps")))
+      (fill-table ob oc ps (fx- lim have) doms "o1" 1 "/" tag)))
+
+  ;; Revoke a list of slot ids as `init` (operator).
+  (def- revoke-list ((ob KernelOps) (oc KernelOps) (ps PairState) (cids (list str)) (tag str)) -> PairState
+    (if (null cids) ps
+      (let ((r (trap-ok ob oc ps "init" "cap_revoke" (vec (car cids) "slot") tag)))
+        (revoke-list ob oc (at r 0) (cdr cids) tag))))
+
+  ;; Assert that the next `cids` mints evict `cids` in exact order.
+  (def- assert-evict-order ((ob KernelOps) (oc KernelOps) (ps PairState) (cids (list str)) (tag str)) -> PairState
+    (if (null cids) ps
+      (let* ((want (car cids))
+             (r (step-mint ob oc ps "o1" "uart" 1 "/" tag))
+             (ps1 (at r 0)))
+        (if (or (null (at r 1)) (has (get (PairState-b ps1) "caps") want))
+          (error (cat "SCENARIO FAIL [" tag "] expected eviction of " want)))
+        (assert-evict-order ob oc ps1 (cdr cids) tag))))
+
+  ;; Derive `n` slots from `src` (`parent`) to `dst` on VFS `/`.
+  (def- derive-n ((ob KernelOps) (oc KernelOps) (ps PairState) (src str) (parent str) (dst str) (rights i64) (n i64) (tag str)) -> PairState
+    (if (fx<= n 0) ps
+      (let ((r (trap-ok ob oc ps src "cap_derive" (vec parent dst rights 0 "" "") tag)))
+        (derive-n ob oc (at r 0) src parent dst rights (fx- n 1) tag))))
+
+  ;; Build a cross-domain derivation chain through `hops`, returning `#(ps' ids-list)`.
+  (def- build-chain ((ob KernelOps) (oc KernelOps) (ps PairState) (src str) (cid str) (hops (list str)) (acc (list str)) (tag str)) -> (vec any)
+    (if (null hops) (vec ps (reverse acc))
+      (let* ((dst (car hops))
+             (r (trap-ok ob oc ps src "cap_derive" (vec cid dst 56 0 "" "") tag)))
+        (build-chain ob oc (at r 0) dst (at r 1) (cdr hops) (cons (at r 1) acc) tag))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Targeted deterministic edge-case scenarios
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scenario A: full-table numeric eviction (`c9` before `c10`, `c99` before `c100`, `c200` last).
+  (def- scen-numeric-eviction ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 101 0 (rich-manifest ob) 1 stats))
+           (doms (vec "w0" "w1" "w2" "w3" "uart" "sandbox"))
+           (ps1 (fill-to-cap ob oc ps0 doms "scen-evict"))
+           (ps2 (trap-err ob oc ps1 "shell" "cap_derive" (vec "c1" "uart" 1 0 "" "") "ERR_LIMIT" "scen-evict"))
+           (m0 (step-mint ob oc ps2 "o1" "uart" 1 "/" "scen-evict"))
+           (_ (if (not (null (at m0 1))) (error "SCENARIO FAIL [scen-evict] full valid table allowed mint")))
+           (ps3 (revoke-list ob oc (at m0 0) '("c200" "c100" "c10" "c9" "c99" "c101" "c15") "scen-evict"))
+           (ps4 (assert-evict-order ob oc ps3 '("c9" "c10" "c15" "c99" "c100" "c101" "c200") "scen-evict"))
+           (m1 (step-mint ob oc ps4 "o1" "uart" 1 "/" "scen-evict")))
+      (if (not (null (at m1 1))) (error "SCENARIO FAIL [scen-evict] table should be full again"))
+      (assert-full-eq "scen-evict" (PairState-step (at m1 0)) (PairState-b (at m1 0)) (PairState-c (at m1 0)))
+      (PairState-stats (at m1 0))))
+
+  ;; Scenario B: depth-8 chains, cross-domain revocation, ancestor crash, per-domain 128 quota, parent eviction.
+  (def- scen-descendants ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 102 0 (rich-manifest ob) 2 stats))
+           (ch (build-chain ob oc ps0 "shell" "c7" '("w0" "w1" "w2" "w3" "sandbox" "uart" "nic" "ramfs") nil "scen-desc"))
+           (ps1 (at ch 0)) (ids (at ch 1))
+           (ps2 (trap-err ob oc ps1 "ramfs" "cap_derive" (vec (nth 7 ids) "shell" 8 0 "" "") "ERR_LIMIT" "scen-desc"))
+           (ps3 (derive-n ob oc ps2 "shell" "c1" "w3" 1 127 "scen-desc"))
+           (ps4 (trap-err ob oc ps3 "shell" "cap_derive" (vec "c1" "w3" 1 0 "" "") "ERR_LIMIT" "scen-desc"))
+           (r1 (trap-ok ob oc ps4 "w0" "cap_revoke" (vec (nth 1 ids) "slot") "scen-desc"))
+           (r2 (trap-ok ob oc (at r1 0) "shell" "cap_derive" (vec "c1" "w3" 1 0 "" "") "scen-desc"))
+           (ch2 (build-chain ob oc (at r2 0) "shell" "c7" '("w1" "w2" "sandbox") nil "scen-desc"))
+           (ids2 (at ch2 1))
+           (r3 (trap-ok ob oc (at ch2 0) "init" "domain_begin_crash" (vec "w1") "scen-desc"))
+           (ps5 (trap-err ob oc (at r3 0) "sandbox" "ipc_wait" (vec (nth 2 ids2)) "ERR_STALE" "scen-desc"))
+           (ps6 (fill-to-cap ob oc ps5 (vec "w0" "w2" "uart" "nic" "ramfs") "scen-desc"))
+           (m0 (step-mint ob oc ps6 "o1" "uart" 1 "/" "scen-desc"))
+           (r4 (trap-ok ob oc (at m0 0) "shell" "cap_revoke" (vec "c1" "obj") "scen-desc")))
+      (assert-full-eq "scen-desc" (PairState-step (at r4 0)) (PairState-b (at r4 0)) (PairState-c (at r4 0)))
+      (PairState-stats (at r4 0))))
+
+  ;; Scenario C: crash -> recover -> respawn, crash-during-recovery -> FAILED, mint on FAILED, op_revoked.
+  (def- scen-lifecycle ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 103 0 (rich-manifest ob) 3 stats))
+           (r1 (trap-ok ob oc ps0 "init" "domain_begin_crash" (vec "w0") "scen-life"))
+           (r2 (trap-ok ob oc (at r1 0) "init" "domain_begin_recovery" (vec "w0") "scen-life"))
+           (r3 (trap-ok ob oc (at r2 0) "init" "domain_begin_crash" (vec "w0") "scen-life"))
+           (m0 (step-mint ob oc (at r3 0) "o1" "w0" 1 "/" "scen-life"))
+           (ps1 (fill-to-cap ob oc (at m0 0) (vec "w1" "w2" "w3" "uart" "sandbox") "scen-life"))
+           (m1 (step-mint ob oc ps1 "o1" "uart" 1 "/" "scen-life"))
+           (ps2 (step-drain ob oc (at m1 0) "scen-life"))
+           (r4 (trap-ok ob oc ps2 "init" "cap_revoke" (vec "c2" "slot") "scen-life"))
+           (r5 (trap-ok ob oc (at r4 0) "init" "domain_begin_crash" (vec "sandbox") "scen-life"))
+           (r6 (trap-ok ob oc (at r5 0) "init" "domain_begin_recovery" (vec "sandbox") "scen-life"))
+           (r7 (trap-ok ob oc (at r6 0) "init" "domain_finish_respawn" (vec "sandbox") "scen-life"))
+           (r8 (trap-ok ob oc (at r7 0) "init" "domain_fail" (vec "w3") "scen-life")))
+      (assert-full-eq "scen-life" (PairState-step (at r8 0)) (PairState-b (at r8 0)) (PairState-c (at r8 0)))
+      (PairState-stats (at r8 0))))
+
+  ;; Scenario D: durable V refcounting, one-shot V rejection, ancestor invalidation, RECOVERING rejection.
+  (def- scen-durable-v ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 104 0 (rich-manifest ob) 4 stats))
+           (a1 (trap-ok ob oc ps0 "shell" "mem_alloc_pages" (vec 4 "vtest" "hi") "scen-v"))
+           (hs (at a1 1))
+           (ps1 (trap-err ob oc (at a1 0) "shell" "ipc_send_move" (vec "c7" (at hs 0) "sandbox") "ERR_PERM" "scen-v"))
+           (osv (trap-ok ob oc ps1 "shell" "cap_derive" (vec "c7" "sandbox" 16 1 (at hs 0) "") "scen-v"))
+           (ps2 (trap-err ob oc (at osv 0) "shell" "ipc_send_move" (vec "c7" (at hs 0) "sandbox") "ERR_PERM" "scen-v"))
+           (v1 (trap-ok ob oc ps2 "shell" "cap_derive" (vec "c7" "sandbox" 16 0 "" "") "scen-v"))
+           (vw (trap-ok ob oc (at v1 0) "shell" "cap_derive" (vec "c7" "w1" 48 0 "" "") "scen-v"))
+           (v2 (trap-ok ob oc (at vw 0) "w1" "cap_derive" (vec (at vw 1) "sandbox" 16 0 "" "") "scen-v"))
+           (s1 (trap-ok ob oc (at v2 0) "shell" "ipc_send_move" (vec "c7" (at hs 0) "sandbox") "scen-v"))
+           (rv1 (trap-ok ob oc (at s1 0) "sandbox" "cap_revoke" (vec (at v1 1) "slot") "scen-v"))
+           (rs1 (trap-ok ob oc (at rv1 0) "shell" "ipc_reserve_move" (vec "c7" (at hs 1) "sandbox") "scen-v"))
+           (cr1 (trap-ok ob oc (at rs1 0) "init" "domain_begin_crash" (vec "w1") "scen-v"))
+           (cm1 (trap-ok ob oc (at cr1 0) "shell" "ipc_commit_detach" (vec (at rs1 1)) "scen-v"))
+           (_ (if (not (equal (get (at cm1 1) "outcome") "quarantined")) (error "SCENARIO FAIL [scen-v] expected quarantine")))
+           (v3 (trap-ok ob oc (at cm1 0) "shell" "cap_derive" (vec "c7" "sandbox" 16 0 "" "") "scen-v"))
+           (rs2 (trap-ok ob oc (at v3 0) "shell" "ipc_reserve_move" (vec "c7" (at hs 2) "sandbox") "scen-v"))
+           (rv3 (trap-ok ob oc (at rs2 0) "sandbox" "cap_revoke" (vec (at v3 1) "slot") "scen-v"))
+           (v4 (trap-ok ob oc (at rv3 0) "shell" "cap_derive" (vec "c7" "sandbox" 16 0 "" "") "scen-v"))
+           (cm2 (trap-ok ob oc (at v4 0) "shell" "ipc_commit_detach" (vec (at rs2 1)) "scen-v"))
+           (_ (if (not (equal (get (at cm2 1) "outcome") "committed")) (error "SCENARIO FAIL [scen-v] expected commit")))
+           (cr2 (trap-ok ob oc (at cm2 0) "init" "domain_begin_crash" (vec "ramfs") "scen-v"))
+           (rc2 (trap-ok ob oc (at cr2 0) "init" "domain_begin_recovery" (vec "ramfs") "scen-v"))
+           (ps3 (trap-err ob oc (at rc2 0) "shell" "ipc_send_move" (vec "c7" (at hs 3) "ramfs") "ERR_PERM" "scen-v"))
+           (sp2 (trap-ok ob oc ps3 "init" "domain_finish_respawn" (vec "ramfs") "scen-v"))
+           (s2 (trap-ok ob oc (at sp2 0) "shell" "ipc_send_move" (vec "c7" (at hs 3) "ramfs") "scen-v")))
+      (assert-full-eq "scen-v" (PairState-step (at s2 0)) (PairState-b (at s2 0)) (PairState-c (at s2 0)))
+      (PairState-stats (at s2 0))))
+
+  ;; Scenario E part 1: multi-pin durable reservation and one-shot reservation pinning under full-table eviction.
+  (def- scen-pin-part1 ((ob KernelOps) (oc KernelOps) (ps0 PairState)) -> PairState
+    (let* ((a (trap-ok ob oc ps0 "shell" "mem_alloc_pages" (vec 4 "pin" "p") "scen-pin"))
+           (hs (at a 1))
+           (ds (trap-ok ob oc (at a 0) "shell" "cap_derive" (vec "c7" "shell" 8 0 "" "") "scen-pin"))
+           (cs (at ds 1))
+           (os1 (trap-ok ob oc (at ds 0) "shell" "cap_derive" (vec "c7" "shell" 8 1 (at hs 2) "") "scen-pin"))
+           (c1 (at os1 1))
+           (os2 (trap-ok ob oc (at os1 0) "shell" "cap_derive" (vec "c7" "shell" 8 1 (at hs 3) "") "scen-pin"))
+           (c2 (at os2 1))
+           (r1 (trap-ok ob oc (at os2 0) "shell" "ipc_reserve_move" (vec cs (at hs 0) "ramfs") "scen-pin"))
+           (r2 (trap-ok ob oc (at r1 0) "shell" "ipc_reserve_move" (vec cs (at hs 1) "ramfs") "scen-pin"))
+           (rv (trap-ok ob oc (at r2 0) "shell" "cap_revoke" (vec cs "slot") "scen-pin"))
+           (r3 (trap-ok ob oc (at rv 0) "shell" "ipc_reserve_move" (vec c1 (at hs 2) "ramfs") "scen-pin"))
+           (r4 (trap-ok ob oc (at r3 0) "shell" "ipc_reserve_move" (vec c2 (at hs 3) "ramfs") "scen-pin"))
+           (rv2 (trap-ok ob oc (at r4 0) "shell" "cap_revoke" (vec c2 "slot") "scen-pin"))
+           (ps1 (fill-to-cap ob oc (at rv2 0) (vec "w0" "w1" "w2" "w3" "uart" "sandbox") "scen-pin"))
+           (m0 (step-mint ob oc ps1 "o1" "uart" 1 "/" "scen-pin"))
+           (_ (if (not (null (at m0 1))) (error "SCENARIO FAIL [scen-pin] pinned invalid slots were evicted")))
+           (ab1 (trap-ok ob oc (at m0 0) "shell" "ipc_abort_move" (vec (at r1 1)) "scen-pin"))
+           (m1 (step-mint ob oc (at ab1 0) "o1" "uart" 1 "/" "scen-pin"))
+           (_ (if (not (null (at m1 1))) (error "SCENARIO FAIL [scen-pin] multi-pin slot evicted after first release")))
+           (cm2 (trap-ok ob oc (at m1 0) "shell" "ipc_commit_detach" (vec (at r2 1)) "scen-pin"))
+           (cm3 (trap-ok ob oc (at cm2 0) "shell" "ipc_commit_detach" (vec (at r3 1)) "scen-pin"))
+           (cm4 (trap-ok ob oc (at cm3 0) "shell" "ipc_commit_detach" (vec (at r4 1)) "scen-pin"))
+           (_ (if (not (and (equal (get (at cm3 1) "outcome") "committed")
+                            (equal (get (at cm4 1) "outcome") "quarantined")))
+                (error "SCENARIO FAIL [scen-pin] one-shot commit/quarantine mismatch"))))
+      (assert-evict-order ob oc (at cm4 0) (list cs c1 c2) "scen-pin")))
+
+  ;; Scenario E part 2: sender crash unpinning and ancestor crash while child send slot is pinned.
+  (def- scen-pin-part2 ((ob KernelOps) (oc KernelOps) (ps0 PairState)) -> PairState
+    (let* ((ps1 (step-drain ob oc ps0 "scen-pin2"))
+           (g1 (trap-ok ob oc ps1 "shell" "cap_derive" (vec "c7" "w1" 40 0 "" "") "scen-pin2"))
+           (g2 (trap-ok ob oc (at g1 0) "w1" "cap_derive" (vec (at g1 1) "w2" 8 0 "" "") "scen-pin2"))
+           (a2 (trap-ok ob oc (at g2 0) "w2" "mem_alloc_pages" (vec 1 "anc" "z") "scen-pin2"))
+           (r1 (trap-ok ob oc (at a2 0) "w2" "ipc_reserve_move" (vec (at g2 1) (at (at a2 1) 0) "ramfs") "scen-pin2"))
+           (cr1 (trap-ok ob oc (at r1 0) "init" "domain_begin_crash" (vec "w1") "scen-pin2"))
+           (ps2 (fill-to-cap ob oc (at cr1 0) (vec "w0" "w3" "uart" "sandbox") "scen-pin2"))
+           (m0 (step-mint ob oc ps2 "o1" "uart" 1 "/" "scen-pin2"))
+           (cm1 (trap-ok ob oc (at m0 0) "w2" "ipc_commit_detach" (vec (at r1 1)) "scen-pin2"))
+           (a3 (trap-ok ob oc (at cm1 0) "w0" "mem_alloc_pages" (vec 1 "src" "q") "scen-pin2"))
+           (r2 (trap-ok ob oc (at a3 0) "w0" "ipc_reserve_move" (vec "c13" (at (at a3 1) 0) "ramfs") "scen-pin2"))
+           (cr2 (trap-ok ob oc (at r2 0) "init" "domain_begin_crash" (vec "w0") "scen-pin2"))
+           (ps3 (fill-to-cap ob oc (at cr2 0) (vec "w2" "w3" "uart" "sandbox") "scen-pin2"))
+           (m1 (step-mint ob oc ps3 "o1" "uart" 1 "/" "scen-pin2")))
+      (if (null (at m1 1)) (error "SCENARIO FAIL [scen-pin2] crashed sender slot stayed pinned"))
+      (at m1 0)))
+
+  ;; Scenario E wrapper.
+  (def- scen-reservation-pinning ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 105 0 (rich-manifest ob) 5 stats))
+           (ps1 (scen-pin-part1 ob oc ps0))
+           (_ (assert-full-eq "scen-pin1" (PairState-step ps1) (PairState-b ps1) (PairState-c ps1)))
+           (ps2 (boot-pair ob oc 115 0 (rich-manifest ob) 15 (PairState-stats ps1)))
+           (ps3 (scen-pin-part2 ob oc ps2)))
+      (assert-full-eq "scen-pin2" (PairState-step ps3) (PairState-b ps3) (PairState-c ps3))
+      (PairState-stats ps3)))
+
+  ;; Scenario F: missing, nil, bogus, and stale-witness `_cap_index` across core transitions.
+  (def- scen-missing-indexes ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 106 0 (rich-manifest ob) 6 stats))
+           (a (trap-ok ob oc ps0 "shell" "mem_alloc_pages" (vec 2 "miss" "m") "scen-miss"))
+           (ps1 (fill-to-cap ob oc (at a 0) (vec "w0" "w1" "w2" "w3" "uart" "sandbox") "scen-miss"))
+           (ps2 (revoke-list ob oc ps1 '("c40" "c12") "scen-miss"))
+           (ps3 (missing-modes ob oc ps2 0 (at a 1))))
+      (assert-full-eq "scen-miss" (PairState-step ps3) (PairState-b ps3) (PairState-c ps3))
+      (PairState-stats ps3)))
+
+  ;; Verify that running `ref-mint-slot` on a perturbed/missing index matches baseline identically.
+  (def- probe-missing-mint ((ob KernelOps) (oc KernelOps) (ps PairState) (oid str) (owner str) (rights i64) (prefix str) (mode i64) (tag str)) -> PairState
+    (let* ((sb (PairState-b ps)) (sc (perturb-index (PairState-c ps) mode))
+           (rb (funcall (KernelOps-mint ob) sb oid owner rights prefix))
+           (rc (funcall (KernelOps-mint oc) sc oid owner rights prefix)))
+      (if (not (equal (null rb) (null rc)))
+        (error (cat "DIFF [" tag ":missing-mint-" (str mode) "] nil mismatch")))
+      (if (and (not (null rb)) (not (null rc)))
+        (progn
+          (if (not (equal (at rb 1) (at rc 1)))
+            (error (cat "DIFF [" tag ":missing-mint-" (str mode) "] id mismatch")))
+          (let ((d (state-diff (at rb 0) (at rc 0) sb sc)))
+            (if (not (equal d "")) (error (cat "DIFF [" tag ":missing-mint-" (str mode) "] state mismatch at " d))))))
+      (make-pairstate sb (PairState-c ps) (PairState-step ps) (PairState-rng ps)
+                      (inc (PairState-stats ps) "missing_idx_probes") (PairState-dyn-seq ps))))
+
+  ;; Apply an out-of-band authoritative mutation `f` to both states while leaving candidate's `_cap_index` stale.
+  (def- mutate-both ((ps PairState) (f (fn ((map str any)) (map str any)))) -> PairState
+    (make-pairstate (funcall f (PairState-b ps)) (funcall f (PairState-c ps))
+                    (PairState-step ps) (PairState-rng ps)
+                    (inc (PairState-stats ps) "stale_table_mutations") (PairState-dyn-seq ps)))
+
+  ;; Scenario G part 1: strong stale `caps` mutations (deactivate V + evictable, delete slot to free 128 quota).
+  (def- scen-stale-caps ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 107 0 (rich-manifest ob) 7 stats))
+           (a (trap-ok ob oc ps0 "shell" "mem_alloc_pages" (vec 2 "stale" "s") "scen-stale"))
+           (ps1 (fill-to-cap ob oc (at a 0) (vec "w0" "w1" "w2" "w3" "uart" "sandbox") "scen-stale"))
+           (ps-mut (mutate-both ps1
+                     (lambda ((st (map str any))) -> (map str any)
+                       (let ((caps (get st "caps")))
+                         (put st "caps" (put caps "c4" (put (get caps "c4") "active" nil)))))))
+           (ps2 (trap-err ob oc ps-mut "shell" "ipc_send_move" (vec "c7" (at (at a 1) 0) "ramfs") "ERR_PERM" "scen-stale"))
+           (m0 (step-mint ob oc ps2 "o1" "uart" 1 "/" "scen-stale"))
+           (_ (if (or (null (at m0 1)) (has (get (PairState-b (at m0 0)) "caps") "c4"))
+                (error "SCENARIO FAIL [scen-stale] stale caps deactivation did not trigger c4 eviction")))
+           (ps3 (boot-pair ob oc 108 0 (rich-manifest ob) 8 (PairState-stats (at m0 0))))
+           (ps4 (derive-n ob oc ps3 "shell" "c1" "w3" 1 128 "scen-stale"))
+           (ps5 (trap-err ob oc ps4 "shell" "cap_derive" (vec "c1" "w3" 1 0 "" "") "ERR_LIMIT" "scen-stale"))
+           (ps-del (mutate-both ps5
+                     (lambda ((st (map str any))) -> (map str any)
+                       (put st "caps" (del (get st "caps") "c20")))))
+           (d1 (trap-ok ob oc ps-del "shell" "cap_derive" (vec "c1" "w3" 1 0 "" "") "scen-stale")))
+      (assert-full-eq "scen-stale-caps" (PairState-step (at d1 0)) (PairState-b (at d1 0)) (PairState-c (at d1 0)))
+      (PairState-stats (at d1 0))))
+
+  ;; Scenario G part 2: strong stale `xfers`, `objs`, and `doms` mutations while `_cap_index` stays pre-mutation.
+  (def- scen-stale-other ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 109 0 (rich-manifest ob) 9 stats))
+           (a (trap-ok ob oc ps0 "shell" "mem_alloc_pages" (vec 3 "st2" "x") "scen-stale2"))
+           (hs (at a 1))
+           (ds (trap-ok ob oc (at a 0) "shell" "cap_derive" (vec "c7" "shell" 8 0 "" "") "scen-stale2"))
+           (cs (at ds 1))
+           (rs (trap-ok ob oc (at ds 0) "shell" "ipc_reserve_move" (vec cs (at hs 0) "ramfs") "scen-stale2"))
+           (xid (at rs 1))
+           (rv (trap-ok ob oc (at rs 0) "shell" "cap_revoke" (vec cs "slot") "scen-stale2"))
+           (ps1 (fill-to-cap ob oc (at rv 0) (vec "w0" "w1" "w2" "w3" "uart" "sandbox") "scen-stale2"))
+           (ps-xf (mutate-both ps1 (lambda ((st (map str any))) -> (map str any) (put st "xfers" (del (get st "xfers") xid)))))
+           (m0 (step-mint ob oc ps-xf "o1" "uart" 1 "/" "scen-stale2"))
+           (_ (if (or (null (at m0 1)) (has (get (PairState-b (at m0 0)) "caps") cs))
+                (error "SCENARIO FAIL [scen-stale2] stale xfers removal did not unpin slot")))
+           (ps-ob (mutate-both (at m0 0)
+                    (lambda ((st (map str any))) -> (map str any)
+                      (let ((objs (get st "objs")))
+                        (put st "objs" (put objs "o2" (put (get objs "o2") "epoch" (fx+ (get (get objs "o2") "epoch") 1))))))))
+           (ps2 (trap-err ob oc ps-ob "shell" "ipc_send_move" (vec "c7" (at hs 1) "ramfs") "ERR_STALE" "scen-stale2"))
+           (ps3 (boot-pair ob oc 110 0 (rich-manifest ob) 10 (PairState-stats ps2)))
+           (a2 (trap-ok ob oc ps3 "shell" "mem_alloc_pages" (vec 1 "st3" "y") "scen-stale3"))
+           (ps-dm (mutate-both (at a2 0)
+                    (lambda ((st (map str any))) -> (map str any)
+                      (let ((doms (get st "doms")))
+                        (put st "doms" (put doms "ramfs" (put (get doms "ramfs") "gen" (fx+ (get (get doms "ramfs") "gen") 1))))))))
+           (ps4 (trap-err ob oc ps-dm "shell" "ipc_send_move" (vec "c7" (at (at a2 1) 0) "ramfs") "ERR_PERM" "scen-stale3")))
+      (assert-full-eq "scen-stale-other" (PairState-step ps4) (PairState-b ps4) (PairState-c ps4))
+      (PairState-stats ps4)))
+
+  ;; Probe all four index-perturbation modes across derive, send, reserve, mint, and crash.
+  (def- missing-modes ((ob KernelOps) (oc KernelOps) (ps PairState) (mode i64) (hs (vec any))) -> PairState
+    (if (fx>= mode 4) ps
+      (let* ((p-sh (funcall (KernelOps-principal-of ob) (PairState-b ps) "shell"))
+             (p-in (funcall (KernelOps-principal-of ob) (PairState-b ps) "init"))
+             (p1 (probe-missing-idx ob oc ps p-sh "cap_derive" (vec "c1" "uart" 1 0 "" "") mode "scen-miss"))
+             (p2 (probe-missing-idx ob oc p1 p-sh "ipc_send_move" (vec "c7" (at hs 0) "ramfs") mode "scen-miss"))
+             (p3 (probe-missing-idx ob oc p2 p-sh "ipc_reserve_move" (vec "c7" (at hs 1) "ramfs") mode "scen-miss"))
+             (p4 (probe-missing-idx ob oc p3 p-in "domain_begin_crash" (vec "w0") mode "scen-miss"))
+             (p5 (probe-missing-mint ob oc p4 "o1" "uart" 1 "/" mode "scen-miss")))
+        (missing-modes ob oc p5 (fx+ mode 1) hs))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Randomized operation generator (100,000-op deterministic differential fuzzing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract keys of a sub-map inside the base kernel state.
+  (def- st-keys ((ps PairState) (field str)) -> (list str)
+    (map-keys (get (PairState-b ps) field)))
+
+  ;; Filter domains matching `want-state` (or all non-protected domains when `want-state` is "").
+  (def- filter-doms ((ks (list str)) (doms (map str any)) (want-state str) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let* ((k (car ks)) (d (get doms k)) (s (get d "state")))
+        (if (if (equal want-state "") (and (not (equal k "kernel")) (not (equal k "init"))) (equal s want-state))
+          (filter-doms (cdr ks) doms want-state (cons k acc))
+          (filter-doms (cdr ks) doms want-state acc)))))
+
+  ;; Collect frame handles currently in `owned` state as `(dom . handle)` pairs.
+  (def- owned-handles ((ks (list str)) (frames (map str any)) (acc (list any))) -> (list any)
+    (if (null ks) acc
+      (let ((fr (get frames (car ks))))
+        (if (equal (get fr "state") "owned")
+          (owned-handles (cdr ks) frames (cons (cons (get fr "owner") (y/os-handle-id (get fr "id") (get fr "moves"))) acc))
+          (owned-handles (cdr ks) frames acc)))))
+
+  ;; Collect slot ids owned by `dom` on object kind `want-kind` (or any when `want-kind` is "").
+  (def- owner-slots ((ks (list str)) (caps (map str any)) (objs (map str any)) (dom str) (want-kind str) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let* ((cid (car ks)) (c (get caps cid)) (ok-dom (or (equal dom "") (equal (get c "owner") dom)))
+             (ok-kind (or (equal want-kind "") (equal (get (get objs (get c "obj")) "kind") want-kind))))
+        (owner-slots (cdr ks) caps objs dom want-kind (if (and ok-dom ok-kind) (cons cid acc) acc)))))
+
+  ;; Choose a random caller principal (usually RUNNING, occasionally stale/wrong-gen for negative paths).
+  (def- pick-caller ((ob KernelOps) (ps PairState) (s i64)) -> (vec any)
+    (let* ((doms (get (PairState-b ps) "doms")) (running (filter-doms (map-keys doms) doms "RUNNING" nil))
+           (r0 (rng-pick s running)) (dom (at r0 1)) (r1 (rng-int (at r0 0) 30))
+           (p0 (funcall (KernelOps-principal-of ob) (PairState-b ps) dom))
+           (p (if (fx= (at r1 1) 0) (y/make-principal (y/principal-boot-id p0) dom (fx+ (y/principal-gen p0) 1)) p0)))
+      (vec (at r1 0) dom p)))
+
+  ;; Pick a random VFS path or prefix from a small canonical set plus one invalid path.
+  (def- pick-vfs-path ((s i64)) -> (vec any)
+    (rng-pick s '("/" "/docs" "/docs/hello.aln" "/etc" "/etc/motd" "/tmp/a" "/tmp/b" "/tmp/../bad")))
+
+  ;; Pick a random rights mask exercising R, W, S, V, G, K, I combinations.
+  (def- pick-rights ((s i64)) -> (vec any)
+    (rng-pick s '(1 3 8 16 24 40 48 56 99 128 255)))
+
+  ;; True when slot `c` looks locally live (active, matching object epoch, owner gen, RUNNING owner).
+  (def- fast-live-p ((sb (map str any)) (c (map str any))) -> bool
+    (let* ((d (get-or (get sb "doms") (get c "owner") nil))
+           (o (get-or (get sb "objs") (get c "obj") nil)))
+      (and (eq (get c "active") t) (mapp d) (equal (get d "state") "RUNNING")
+           (fx= (get c "owner_gen") (get d "gen"))
+           (mapp o) (eq (get o "active") t) (fx= (get c "obj_epoch") (get o "epoch")))))
+
+  ;; Filter caps to locally live durable slots with all bits in `req` set.
+  (def- live-caps-with ((ks (list str)) (sb (map str any)) (req i64) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let* ((cid (car ks)) (c (get (get sb "caps") cid)))
+        (if (and (fast-live-p sb c) (fx= (get c "flags") 0) (fx= (fxand (get c "rights") req) req))
+          (live-caps-with (cdr ks) sb req (cons cid acc))
+          (live-caps-with (cdr ks) sb req acc)))))
+
+  ;; Build a randomized `cap_derive` operation (biased toward live G-capable parents and RUNNING targets).
+  (def- gen-derive ((ob KernelOps) (ps PairState) (s i64)) -> (vec any)
+    (let* ((sb (PairState-b ps))
+           (caps (get sb "caps"))
+           (cks (map-keys caps)))
+      (if (null cks)
+        (vec s (funcall (KernelOps-principal-of ob) sb "shell") "clock_ns" (vec))
+        (let* ((rb (rng-int s 5))
+               (g-caps (if (fx< (at rb 1) 4) (live-caps-with cks sb 32 nil) nil))
+               (pool (if (null g-caps) cks g-caps))
+               (r0 (rng-pick (at rb 0) pool))
+               (cid (at r0 1))
+               (c (get caps cid))
+               (src (get c "owner"))
+               (running (filter-doms (map-keys (get sb "doms")) (get sb "doms") "RUNNING" nil))
+               (rdt (rng-int (at r0 0) 4))
+               (dpool (if (and (fx< (at rdt 1) 3) (not (null running))) running (map-keys (get sb "doms"))))
+               (r1 (rng-pick (at rdt 0) dpool))
+               (dst (at r1 1))
+               (r2 (pick-rights (at r1 0)))
+               (mask (at r2 1))
+               (r3 (rng-int (at r2 0) 5))
+               (kind (get (get (get sb "objs") (get c "obj")) "kind"))
+               (oneshot (if (and (fx= (at r3 1) 0) (or (equal kind "vfs") (equal kind "ipc-chan"))) 1 0))
+               (oh (owned-handles (map-keys (get sb "frames")) (get sb "frames") nil))
+               (r4
+                 (cond
+                   ((and (fx= oneshot 1) (equal kind "ipc-chan") (not (null oh)))
+                    (let ((p (rng-pick (at r3 0) oh))) (vec (at p 0) (cdr (at p 1)))))
+                   ((and (fx= oneshot 1) (equal kind "vfs"))
+                    (vec (at r3 0) "/docs/hello.aln"))
+                   (t (vec (at r3 0) ""))))
+               (r5 (if (equal kind "vfs") (rng-pick (at r4 0) '("" "/" "/docs" "/tmp")) (vec (at r4 0) ""))))
+          (vec (at r5 0) (funcall (KernelOps-principal-of ob) sb src) "cap_derive"
+               (vec cid dst mask oneshot (at r4 1) (at r5 1)))))))
+
+  ;; Build a randomized `cap_revoke` operation (mostly slot, occasional obj).
+  (def- gen-revoke ((ob KernelOps) (ps PairState) (s i64)) -> (vec any)
+    (let* ((sb (PairState-b ps)) (caps (get sb "caps")) (cks (map-keys caps)))
+      (if (null cks) (vec s (funcall (KernelOps-principal-of ob) sb "shell") "clock_ns" (vec))
+        (let* ((r0 (rng-pick s cks)) (cid (at r0 1)) (c (get caps cid))
+               (r1 (rng-int (at r0 0) 250))
+               (mode (if (fx= (at r1 1) 0) "obj" "slot"))
+               (r2 (rng-int (at r1 0) 4))
+               (caller (cond ((fx= (at r2 1) 0) "init") ((fx= (at r2 1) 1) "shell") (t (get c "owner")))))
+          (vec (at r2 0) (funcall (KernelOps-principal-of ob) sb caller) "cap_revoke" (vec cid mode))))))
+
+  ;; Collect locally live send-capable channel slots owned by `dom` matching `hd` when one-shot.
+  (def- send-slots ((ks (list str)) (sb (map str any)) (dom str) (hd str) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let* ((cid (car ks)) (c (get (get sb "caps") cid)) (objs (get sb "objs"))
+             (match (and (equal (get c "owner") dom) (fast-live-p sb c)
+                         (equal (get (get objs (get c "obj")) "kind") "ipc-chan")
+                         (not (fx= (fxand (get c "rights") 8) 0))
+                         (or (fx= (get c "flags") 0) (equal (get c "arg") hd)))))
+        (send-slots (cdr ks) sb dom hd (if match (cons cid acc) acc)))))
+
+  ;; Collect RUNNING domains other than `src` that hold a locally live durable V slot on `oid`.
+  (def- recv-doms ((ks (list str)) (sb (map str any)) (oid str) (src str) (acc (list str))) -> (list str)
+    (if (null ks) acc
+      (let* ((c (get (get sb "caps") (car ks))) (own (get c "owner")))
+        (if (and (equal (get c "obj") oid) (not (equal own src)) (fx= (get c "flags") 0)
+                 (not (fx= (fxand (get c "rights") 16) 0)) (fast-live-p sb c))
+          (recv-doms (cdr ks) sb oid src (cons own acc))
+          (recv-doms (cdr ks) sb oid src acc)))))
+
+  ;; Build a randomized `ipc_send_move` or `ipc_reserve_move` operation (high hit rate + negative paths).
+  (def- gen-ipc-send ((ob KernelOps) (ps PairState) (s i64) (op str)) -> (vec any)
+    (let* ((sb (PairState-b ps)) (oh (owned-handles (map-keys (get sb "frames")) (get sb "frames") nil)))
+      (if (null oh) (vec s (funcall (KernelOps-principal-of ob) sb "shell") "mem_alloc_pages" (vec 3 "auto" "data"))
+        (let* ((r0 (rng-pick s oh)) (pair (at r0 1)) (src (car pair)) (hd (cdr pair))
+               (rb (rng-int (at r0 0) 5))
+               (good-s (if (fx< (at rb 1) 4) (send-slots (map-keys (get sb "caps")) sb src hd nil) nil))
+               (slots (if (not (null good-s)) good-s (owner-slots (map-keys (get sb "caps")) (get sb "caps") (get sb "objs") src "ipc-chan" nil)))
+               (all-slots (if (null slots) (map-keys (get sb "caps")) slots))
+               (r1 (if (null all-slots) (vec (at rb 0) "c7") (rng-pick (at rb 0) all-slots)))
+               (cid (at r1 1)) (c (get-or (get sb "caps") cid nil))
+               (oid (if (mapp c) (get c "obj") "o2"))
+               (rd (rng-int (at r1 0) 4))
+               (good-d (if (fx< (at rd 1) 3) (recv-doms (map-keys (get sb "caps")) sb oid src nil) nil))
+               (dpool (if (null good-d) (map-keys (get sb "doms")) good-d))
+               (r2 (rng-pick (at rd 0) dpool)))
+          (vec (at r2 0) (funcall (KernelOps-principal-of ob) sb src) op (vec cid hd (at r2 1)))))))
+
+  ;; Build a randomized `ipc_commit_detach` or `ipc_abort_move` operation.
+  (def- gen-xfer-end ((ob KernelOps) (ps PairState) (s i64)) -> (vec any)
+    (let* ((sb (PairState-b ps)) (xfers (get sb "xfers")) (xks (map-keys xfers)))
+      (if (null xks) (gen-ipc-send ob ps s "ipc_reserve_move")
+        (let* ((r0 (rng-pick s xks)) (xid (at r0 1)) (x (get xfers xid))
+               (r1 (rng-int (at r0 0) 3))
+               (op (if (fx= (at r1 1) 0) "ipc_abort_move" "ipc_commit_detach")))
+          (vec (at r1 0) (funcall (KernelOps-principal-of ob) sb (get x "src")) op (vec xid))))))
+
+  ;; Build a randomized `ipc_recv` or `ipc_wait` operation.
+  (def- gen-ipc-recv ((ob KernelOps) (ps PairState) (s i64)) -> (vec any)
+    (let* ((sb (PairState-b ps)) (slots (owner-slots (map-keys (get sb "caps")) (get sb "caps") (get sb "objs") "" "ipc-chan" nil)))
+      (if (null slots) (vec s (funcall (KernelOps-principal-of ob) sb "shell") "clock_ns" (vec))
+        (let* ((r0 (rng-pick s slots)) (cid (at r0 1)) (c (get (get sb "caps") cid))
+               (r1 (rng-int (at r0 0) 3)) (op (if (fx= (at r1 1) 0) "ipc_wait" "ipc_recv")))
+          (vec (at r1 0) (funcall (KernelOps-principal-of ob) sb (get c "owner")) op (vec cid))))))
+
+  ;; Build a randomized lifecycle operation while keeping enough RUNNING domains active.
+  (def- gen-lifecycle ((ob KernelOps) (ps PairState) (s i64)) -> (vec any)
+    (let* ((sb (PairState-b ps))
+           (doms (get sb "doms"))
+           (ks (map-keys doms))
+           (run-doms (filter-doms ks doms "RUNNING" nil))
+           (q-doms (filter-doms ks doms "QUIESCING" nil))
+           (r-doms (filter-doms ks doms "RECOVERING" nil))
+           (p-init (funcall (KernelOps-principal-of ob) sb "init"))
+           (r0 (rng-int s 10)))
+      (cond
+        ((and (not (null r-doms)) (fx< (at r0 1) 8))
+         (let ((p (rng-pick (at r0 0) r-doms))) (vec (at p 0) p-init "domain_finish_respawn" (vec (at p 1)))))
+        ((and (not (null q-doms)) (fx< (at r0 1) 8))
+         (let ((p (rng-pick (at r0 0) q-doms))) (vec (at p 0) p-init "domain_begin_recovery" (vec (at p 1)))))
+        ((and (fx= (at r0 1) 8) (fx< (map-len doms) 28))
+         (vec (at r0 0) p-init "domain_spawn" (vec (cat "dyn" (str (PairState-dyn-seq ps))) "worker")))
+        ((and (fx= (at r0 1) 9) (fx> (length run-doms) 7))
+         (let* ((cands (filter-doms ks doms "" nil)) (p (rng-pick (at r0 0) cands)))
+           (vec (at p 0) p-init "domain_fail" (vec (at p 1)))))
+        (t
+         (let* ((cands
+                  (cond
+                    ((fx> (length run-doms) 5) (filter-doms ks doms "" nil))
+                    ((null q-doms) (filter-doms ks doms "" nil))
+                    (t q-doms)))
+                (p (rng-pick (at r0 0) cands))
+                (r1 (rng-int (at p 0) 3))
+                (op (if (fx= (at r1 1) 0) "domain_kill" "domain_begin_crash")))
+           (vec (at r1 0) p-init op (vec (at p 1))))))))
+
+  ;; Build a randomized frame or VFS/misc operation.
+  (def- gen-misc ((ob KernelOps) (ps PairState) (s i64)) -> (vec any)
+    (let* ((sb (PairState-b ps)) (r0 (rng-int s 8)) (k (at r0 1)) (rc (pick-caller ob ps (at r0 0)))
+           (s1 (at rc 0)) (dom (at rc 1)) (p (at rc 2)))
+      (cond ((fx= k 0) (vec s1 p "mem_alloc_pages" (vec 2 "fuzz" "payload")))
+            ((fx= k 1)
+             (let ((oh (owned-handles (map-keys (get sb "frames")) (get sb "frames") nil)))
+               (if (null oh) (vec s1 p "clock_ns" (vec))
+                 (let ((ph (rng-pick s1 oh)))
+                   (vec (at ph 0) (funcall (KernelOps-principal-of ob) sb (car (at ph 1))) "mem_unmap" (vec (cdr (at ph 1))))))))
+            ((fx= k 2)
+             (let ((cks (map-keys (get sb "caps"))))
+               (if (null cks) (vec s1 p "clock_ns" (vec))
+                 (let ((pc (rng-pick s1 cks))) (vec (at pc 0) p "cap_inspect" (vec (at pc 1)))))))
+            ((fx= k 3)
+             (let* ((vs (owner-slots (map-keys (get sb "caps")) (get sb "caps") (get sb "objs") "" "vfs" nil))
+                    (rp (pick-vfs-path s1)))
+               (if (null vs) (vec (at rp 0) p "yield" (vec 1))
+                 (let* ((pc (rng-pick (at rp 0) vs)) (c (get (get sb "caps") (at pc 1))))
+                   (vec (at pc 0) (funcall (KernelOps-principal-of ob) sb (get c "owner")) "fs_read" (vec (at pc 1) (at rp 1)))))))
+            ((fx= k 4)
+             (let ((vs (owner-slots (map-keys (get sb "caps")) (get sb "caps") (get sb "objs") "" "vfs" nil)))
+               (if (null vs) (vec s1 p "yield" (vec 1))
+                 (let* ((pc (rng-pick s1 vs)) (c (get (get sb "caps") (at pc 1))))
+                   (vec (at pc 0) (funcall (KernelOps-principal-of ob) sb (get c "owner")) "fs_write"
+                        (vec (at pc 1) "/tmp/fuzz" "v" (get sb "boot_id") 0 t))))))
+            ((fx= k 5) (vec s1 (funcall (KernelOps-principal-of ob) sb "nic") "irq_register" (vec "c6")))
+            ((fx= k 6) (vec s1 (funcall (KernelOps-principal-of ob) sb "nic") "irq_ack" (vec "c6")))
+            (t (vec s1 p "yield" (vec 3))))))
+
+  ;; Attempt a 2-step one-shot IPC reservation; falls back to `fuzz-trap` so no step is ever a no-op.
+  (def- fuzz-oneshot-reserve ((ob KernelOps) (oc KernelOps) (ps PairState) (roll i64) (s i64) (ro-ok bool)) -> PairState
+    (let* ((sb (PairState-b ps)) (oh (owned-handles (map-keys (get sb "frames")) (get sb "frames") nil)))
+      (if (null oh) (fuzz-trap ob oc ps roll s ro-ok)
+        (let* ((rh (rng-pick s oh)) (src (car (at rh 1))) (hd (cdr (at rh 1)))
+               (gs (send-slots (map-keys (get sb "caps")) sb src hd nil))
+               (g32 (live-caps-with gs sb 32 nil)))
+          (if (null g32) (fuzz-trap ob oc ps roll (at rh 0) ro-ok)
+            (let* ((rc (rng-pick (at rh 0) g32)) (cid (at rc 1))
+                   (oid (get (get (get sb "caps") cid) "obj"))
+                   (rdsts (recv-doms (map-keys (get sb "caps")) sb oid src nil)))
+              (if (null rdsts) (fuzz-trap ob oc ps roll (at rc 0) ro-ok)
+                (let* ((rd (rng-pick (at rc 0) rdsts)) (dst (at rd 1))
+                       (p (funcall (KernelOps-principal-of ob) sb src))
+                       (ps0 (make-pairstate (PairState-b ps) (PairState-c ps) (PairState-step ps) (at rd 0)
+                                            (PairState-stats ps) (PairState-dyn-seq ps)))
+                       (d1 (step-trap ob oc ps0 p "cap_derive" (vec cid src 8 1 hd "") "fuzz-os")))
+                  (if (not (at d1 1)) (at d1 0)
+                    (let* ((r1 (step-trap ob oc (at d1 0) p "ipc_reserve_move" (vec (at d1 2) hd dst) "fuzz-os"))
+                           (ps2 (at r1 0)))
+                      (if (not (at r1 1)) ps2
+                        (make-pairstate (PairState-b ps2) (PairState-c ps2) (PairState-step ps2) (PairState-rng ps2)
+                                        (inc (PairState-stats ps2) "oneshot_reserves") (PairState-dyn-seq ps2)))))))))))))
+
+  ;; Execute at least one real lockstep transition (drain, one-shot reserve, mint, or trap).
+  (def- fuzz-one ((ob KernelOps) (oc KernelOps) (ps PairState) (ro-ok bool)) -> PairState
+    (let* ((sb (PairState-b ps)) (s0 (PairState-rng ps))
+           (r-drain (rng-int s0 25))
+           (ps0 (if (and (fx>= (len (get sb "effects")) 56) (not (fx= (at r-drain 1) 0)))
+                  (step-drain ob oc (make-pairstate sb (PairState-c ps) (PairState-step ps) (at r-drain 0)
+                                                    (PairState-stats ps) (PairState-dyn-seq ps)) "fuzz")
+                  (make-pairstate sb (PairState-c ps) (PairState-step ps) (at r-drain 0)
+                                  (PairState-stats ps) (PairState-dyn-seq ps))))
+           (r1 (rng-int (PairState-rng ps0) 100)) (roll (at r1 1)) (s1 (at r1 0)))
+      (cond ((fx< roll 2) (step-drain ob oc (make-pairstate (PairState-b ps0) (PairState-c ps0) (PairState-step ps0) s1
+                                                            (PairState-stats ps0) (PairState-dyn-seq ps0)) "fuzz"))
+            ((fx< roll 6) (fuzz-oneshot-reserve ob oc ps0 roll s1 ro-ok))
+            ((fx< roll 12)
+             (let* ((ro (rng-pick s1 '("o1" "o2" "o7")))
+                    (running (filter-doms (st-keys ps0 "doms") (get (PairState-b ps0) "doms") "RUNNING" nil))
+                    (rm (rng-int (at ro 0) 6))
+                    (dpool (if (and (fx< (at rm 1) 5) (not (null running))) running (st-keys ps0 "doms")))
+                    (rd (rng-pick (at rm 0) dpool))
+                    (rr (pick-rights (at rd 0)))
+                    (pre (if (equal (at ro 1) "o1") "/" ""))
+                    (ps1 (make-pairstate (PairState-b ps0) (PairState-c ps0) (PairState-step ps0) (at rr 0)
+                                         (PairState-stats ps0) (PairState-dyn-seq ps0))))
+               (at (step-mint ob oc ps1 (at ro 1) (at rd 1) (at rr 1) pre "fuzz") 0)))
+            (t (fuzz-trap ob oc ps0 roll s1 ro-ok)))))
+
+  ;; Dispatch a generated trap operation and optionally run a side-branch missing-index probe.
+  (def- fuzz-trap ((ob KernelOps) (oc KernelOps) (ps0 PairState) (roll i64) (s1 i64) (ro-ok bool)) -> PairState
+    (let* ((g (cond ((and ro-ok (fx= roll 99))
+                     (vec s1 (funcall (KernelOps-principal-of ob) (PairState-b ps0) "init") "latch_ro" (vec)))
+                    ((fx< roll 38) (gen-derive ob ps0 s1))
+                    ((fx< roll 52) (gen-revoke ob ps0 s1))
+                    ((fx< roll 64) (gen-ipc-send ob ps0 s1 "ipc_send_move"))
+                    ((fx< roll 74) (gen-ipc-send ob ps0 s1 "ipc_reserve_move"))
+                    ((fx< roll 84) (gen-xfer-end ob ps0 s1))
+                    ((fx< roll 90) (gen-ipc-recv ob ps0 s1))
+                    ((fx< roll 96) (gen-lifecycle ob ps0 s1))
+                    (t (gen-misc ob ps0 s1))))
+           (s2 (at g 0)) (p (at g 1)) (op (at g 2)) (args (at g 3))
+           (r-probe (rng-int s2 50))
+           (ps1 (make-pairstate (PairState-b ps0) (PairState-c ps0) (PairState-step ps0) (at r-probe 0)
+                                (PairState-stats ps0)
+                                (if (equal op "domain_spawn") (fx+ (PairState-dyn-seq ps0) 1) (PairState-dyn-seq ps0))))
+           (ps2 (if (fx= (at r-probe 1) 0)
+                  (probe-missing-idx ob oc ps1 p op args (fxmod (PairState-step ps1) 4) "fuzz")
+                  ps1)))
+      (at (step-trap ob oc ps2 p op args "fuzz") 0)))
+
+  ;; Run randomized differential steps until `PairState-step` reaches `target-step`.
+  (def- fuzz-loop ((ob KernelOps) (oc KernelOps) (ps PairState) (target-step i64) (ro-ok bool)) -> PairState
+    (if (fx>= (PairState-step ps) target-step) ps
+      (fuzz-loop ob oc (fuzz-one ob oc ps ro-ok) target-step ro-ok)))
+
+  ;; Run one randomized fuzz epoch executing at least `n` real lockstep transitions, then verify full eq.
+  (def- run-epoch ((ob KernelOps) (oc KernelOps) (boot-id i64) (seed i64) (n i64) (ro-ok bool) (drop-idx bool) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc boot-id 0 (rich-manifest ob) seed stats))
+           (ps1 (fill-table ob oc ps0 470 (vec "w0" "w1" "w2" "w3" "uart" "sandbox" "nic" "ramfs") "o1" 99 "/" "warmup"))
+           (ps2 (fill-table ob oc ps1 20 (vec "w0" "w1" "w2" "w3" "shell" "ramfs") "o2" 56 "" "warmup"))
+           (ps2b (if drop-idx
+                   (make-pairstate (PairState-b ps2) (del (PairState-c ps2) "_cap_index")
+                                   (PairState-step ps2) (PairState-rng ps2) (PairState-stats ps2) (PairState-dyn-seq ps2))
+                   ps2))
+           (start-step (PairState-step ps2b))
+           (ps3 (fuzz-loop ob oc ps2b (fx+ start-step n) ro-ok))
+           (done (fx- (PairState-step ps3) start-step)))
+      (assert-full-eq (cat "epoch-" (str boot-id)) (PairState-step ps3) (PairState-b ps3) (PairState-c ps3))
+      (add-stat (PairState-stats ps3) "fuzz_transitions" done)))
+
+  ;; Spawn workers under `init` until the 64-domain table is saturated.
+  (def- spawn-to-64 ((ob KernelOps) (oc KernelOps) (ps PairState) (i i64) (tag str)) -> PairState
+    (if (fx>= (map-len (get (PairState-b ps) "doms")) 64) ps
+      (let ((r (trap-ok ob oc ps "init" "domain_spawn" (vec (cat "sp" (str i)) "worker") tag)))
+        (spawn-to-64 ob oc (at r 0) (fx+ i 1) tag))))
+
+  ;; Scenario H: multi-level supervisor spawn/kill tree, multi-pin eviction across mid-tree kill, and 64-domain saturation.
+  (def- scen-spawn-kill-churn ((ob KernelOps) (oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((ps0 (boot-pair ob oc 111 0 (rich-manifest ob) 11 stats))
+           (s1 (at (trap-ok ob oc ps0 "init" "domain_spawn" (vec "sup1" "supervisor") "scen-sk") 0))
+           (s2 (at (trap-ok ob oc s1 "sup1" "domain_spawn" (vec "sup2" "supervisor") "scen-sk") 0))
+           (s3 (at (trap-ok ob oc s2 "sup2" "domain_spawn" (vec "sup3" "supervisor") "scen-sk") 0))
+           (s4 (at (trap-ok ob oc s3 "sup3" "domain_spawn" (vec "kw1" "worker") "scen-sk") 0))
+           (s5 (at (trap-ok ob oc s4 "sup3" "domain_spawn" (vec "kw2" "worker") "scen-sk") 0))
+           (ch (build-chain ob oc s5 "shell" "c7" '("sup1" "sup2" "sup3" "kw1" "kw2" "uart" "sandbox") nil "scen-sk"))
+           (ids (at ch 1)) (pin-slot (nth 4 ids))
+           (a1 (trap-ok ob oc (at ch 0) "kw2" "mem_alloc_pages" (vec 2 "sk" "v") "scen-sk"))
+           (r1 (trap-ok ob oc (at a1 0) "kw2" "ipc_reserve_move" (vec pin-slot (at (at a1 1) 0) "sandbox") "scen-sk"))
+           (r2 (trap-ok ob oc (at r1 0) "kw2" "ipc_reserve_move" (vec pin-slot (at (at a1 1) 1) "sandbox") "scen-sk"))
+           (k1 (trap-ok ob oc (at r2 0) "sup1" "domain_kill" (vec "sup2") "scen-sk"))
+           (ps1 (fill-to-cap ob oc (at k1 0) (vec "w0" "w1" "w2" "w3" "uart" "sandbox") "scen-sk"))
+           (ps2 (assert-evict-order ob oc ps1 (list (nth 1 ids) (nth 2 ids) (nth 3 ids) (nth 5 ids) (nth 6 ids)) "scen-sk"))
+           (m0 (step-mint ob oc ps2 "o1" "uart" 1 "/" "scen-sk"))
+           (_ (if (not (null (at m0 1))) (error "SCENARIO FAIL [scen-sk] pinned mid-tree slot evicted")))
+           (cm1 (trap-ok ob oc (at m0 0) "kw2" "ipc_commit_detach" (vec (at r1 1)) "scen-sk"))
+           (_ (if (not (equal (get (at cm1 1) "outcome") "quarantined")) (error "SCENARIO FAIL [scen-sk] expected quarantine")))
+           (k2 (trap-ok ob oc (at cm1 0) "sup3" "domain_kill" (vec "kw2") "scen-sk"))
+           (ps3 (assert-evict-order ob oc (at k2 0) (list pin-slot) "scen-sk"))
+           (ps4 (step-drain ob oc ps3 "scen-sk"))
+           (ps5 (spawn-to-64 ob oc ps4 1 "scen-sk"))
+           (ps6 (trap-err ob oc ps5 "init" "domain_spawn" (vec "sp_over" "worker") "ERR_LIMIT" "scen-sk"))
+           (ps7 (at (trap-ok ob oc ps6 "init" "domain_fail" (vec "sp1") "scen-sk") 0))
+           (ps8 (trap-err ob oc ps7 "init" "domain_spawn" (vec "sp1" "worker") "ERR_EXIST" "scen-sk")))
+      (assert-full-eq "scen-sk" (PairState-step ps8) (PairState-b ps8) (PairState-c ps8))
+      (PairState-stats ps8)))
+
+  ;; Execute one candidate-only trap in lockstep against an unindexed copy of `st` and check code.
+  (def- cand-sync ((oc KernelOps) (st (map str any)) (dom str) (op str) (args (vec any)) (want str) (tag str)) -> (vec any)
+    (let* ((p (funcall (KernelOps-principal-of oc) st dom))
+           (ri (funcall (KernelOps-trap oc) st p op args))
+           (ru (funcall (KernelOps-trap oc) (put (del st "_cap_index") "evq" nil) p op args))
+           (got (if (at ri 1) "OK" (y/os-err-code (at ri 2)))))
+      (if (not (equal got want))
+        (error (cat "CAND FAIL [" tag "] op=" op " expected " want " got " got " val=" (str (at ri 2)))))
+      (if (not (and (equal (at ri 1) (at ru 1)) (equal (at ri 2) (at ru 2))))
+        (error (cat "CAND FAIL [" tag "] indexed/unindexed reply mismatch on " op)))
+      (if (not (equal (put (del (at ri 0) "_cap_index") "evq" nil) (put (del (at ru 0) "_cap_index") "evq" nil)))
+        (error (cat "CAND FAIL [" tag "] indexed/unindexed state mismatch on " op)))
+      (if (and (not (at ri 1)) (not (equal (at ri 0) st)))
+        (error (cat "CAND FAIL [" tag "] ERROR_STATE_DIRTY on failed " op)))
+      ri))
+
+  ;; Assert each malformed handle fails ERR_ARG cleanly across handle-accepting ops on candidate.
+  (def- cand-bad-handles ((oc KernelOps) (st (map str any)) (hs (list str)) (n i64)) -> i64
+    (if (null hs) n
+      (let ((h (car hs)))
+        (cand-sync oc st "shell" "frame_read" (vec h) "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "mem_unmap" (vec h) "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "ipc_send_move" (vec "c7" h "ramfs") "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "ipc_reserve_move" (vec "c7" h "ramfs") "ERR_ARG" (cat "cand-h:" h))
+        (cand-sync oc st "shell" "cap_derive" (vec "c7" "shell" 8 1 h "") "ERR_ARG" (cat "cand-h:" h))
+        (cand-bad-handles oc st (cdr hs) (fx+ n 5)))))
+
+  ;; Verify candidate-only fail-safe revoke-slot at exhausted `slot_epoch` for durable and staged one-shot slots.
+  (def- cand-exhausted-revoke ((oc KernelOps) (st0 (map str any)) (h0 str)) -> i64
+    (let* ((maxc (y/os-ctr-max))
+           ;; 1. Exhausted durable slot + descendant + operator hydration mark
+           (d1 (cand-sync oc st0 "shell" "cap_derive" (vec "c1" "sandbox" 33 0 "" "") "OK" "cand-ex-d1"))
+           (d2 (cand-sync oc (at d1 0) "sandbox" "cap_derive" (vec (at d1 2) "uart" 1 0 "" "") "OK" "cand-ex-d2"))
+           (caps0 (get (at d2 0) "caps"))
+           (st-d (put (at d2 0) "caps" (put (put caps0 "c2" (put (get caps0 "c2") "slot_epoch" maxc))
+                                            (at d1 2) (put (get caps0 (at d1 2)) "slot_epoch" maxc))))
+           (_ (cand-sync oc st-d "uart" "cap_revoke" (vec "c2" "slot") "ERR_PERM" "cand-ex-unauth"))
+           (rv-c2 (cand-sync oc st-d "init" "cap_revoke" (vec "c2" "slot") "OK" "cand-ex-c2"))
+           (st-d1 (at rv-c2 0)) (c2 (get (get st-d1 "caps") "c2"))
+           (_ (if (not (and (null (get c2 "active")) (eq (get c2 "slot_retired") t) (fx= (get c2 "slot_epoch") maxc)
+                            (eq (get-or (get st-d1 "op_revoked_slots") "sandbox#1" nil) t)))
+                (error "CAND FAIL [cand-ex-c2] exhausted durable retirement invariant violated")))
+           (_ (cand-sync oc st-d1 "sandbox" "fs_read" (vec "c2" "/etc/motd") "ERR_REVOKED" "cand-ex-c2-use"))
+           (rv-d1 (cand-sync oc st-d1 "sandbox" "cap_revoke" (vec (at d1 2) "slot") "OK" "cand-ex-d1-rv"))
+           (_ (cand-sync oc (at rv-d1 0) "uart" "fs_read" (vec (at d2 2) "/etc/motd") "ERR_REVOKED" "cand-ex-d2-use"))
+           ;; 2. Exhausted staged one-shot slot: reserve at max-1 -> revoke at max -> commit MUST quarantine
+           (os0 (cand-sync oc st0 "shell" "cap_derive" (vec "c7" "shell" 8 1 h0 "") "OK" "cand-ex-os"))
+           (osc (at os0 2)) (oscaps (get (at os0 0) "caps"))
+           (st-os-max (put (at os0 0) "caps" (put oscaps osc (put (get oscaps osc) "slot_epoch" maxc))))
+           (_ (cand-sync oc st-os-max "shell" "ipc_reserve_move" (vec osc h0 "ramfs") "ERR_LIMIT" "cand-ex-os-lim"))
+           (st-os-pre (put (at os0 0) "caps" (put oscaps osc (put (get oscaps osc) "slot_epoch" (fx- maxc 1)))))
+           (rs (cand-sync oc st-os-pre "shell" "ipc_reserve_move" (vec osc h0 "ramfs") "OK" "cand-ex-os-res"))
+           (rv-os (cand-sync oc (at rs 0) "shell" "cap_revoke" (vec osc "slot") "OK" "cand-ex-os-rv"))
+           (cm (cand-sync oc (at rv-os 0) "shell" "ipc_commit_detach" (vec (at rs 2)) "OK" "cand-ex-os-cm")))
+      (if (not (and (equal (get (at cm 2) "outcome") "quarantined")
+                    (equal (y/os-err-code (get (at cm 2) "error")) "ERR_REVOKED")))
+        (error "CAND FAIL [cand-ex-os] retired staged oneshot must quarantine with ERR_REVOKED"))
+      12))
+
+  ;; Candidate-only scenario for hardened behaviors that intentionally diverge from lenient pre-index BASE:
+  ;; one-shot kind precedence before empty arg, canonical fid+gen rejection, and fail-safe exhausted revoke-slot.
+  (def- scen-cand-hardening ((oc KernelOps) (stats (map str i64))) -> (map str i64)
+    (let* ((rb (funcall (KernelOps-boot oc) 112 0 (rich-manifest oc)))
+           (_ (if (not (at rb 0)) (error "CAND FAIL [scen-cand] boot failed")))
+           (a (cand-sync oc (at rb 1) "shell" "mem_alloc_pages" (vec 1 "ch" "cand") "OK" "cand-alloc"))
+           (st (at a 0)) (h0 (at (at a 2) 0))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c10" "shell" 1 1 "" "") "ERR_ONESHOT" "cand-os-kind-empty"))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c10" "shell" 1 1 "x" "") "ERR_ONESHOT" "cand-os-kind-arg"))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c1" "shell" 1 1 "" "") "ERR_ARG" "cand-os-vfs-empty"))
+           (_ (cand-sync oc st "shell" "cap_derive" (vec "c7" "shell" 8 1 "" "") "ERR_ARG" "cand-os-ipc-empty"))
+           (nh (cand-bad-handles oc st '("f01@0" "f+1@0" "f0@0" "f1@00" "f1@01" "f1@+0" "f1@+1" "f1@-1" "f1@ 0" "f1@0@0") 0))
+           (ne (cand-exhausted-revoke oc st h0)))
+      (add-stat stats "cand_hardening_checks" (fx+ 5 (fx+ nh ne)))))
+
+  ;; Run targeted scenarios plus at least `ops` real randomized transitions across three epochs.
+  (def run-diff-suite ((ob KernelOps) (oc KernelOps) (ops i64) (seed i64)) -> (map str i64)
+    (let* ((s0 (map))
+           (s1 (scen-numeric-eviction ob oc s0))
+           (s2 (scen-descendants ob oc s1))
+           (s3 (scen-lifecycle ob oc s2))
+           (s4 (scen-durable-v ob oc s3))
+           (s5 (scen-reservation-pinning ob oc s4))
+           (s6 (scen-missing-indexes ob oc s5))
+           (s7 (scen-stale-caps ob oc s6))
+           (s8 (scen-stale-other ob oc s7))
+           (s8b (scen-spawn-kill-churn ob oc s8))
+           (s8c (scen-cand-hardening oc s8b))
+           (s9 (put s8c "scenario_transitions" (get-or s8c "total_transitions" 0)))
+           (e1 (fx/ (fx* ops 85) 100))
+           (e2 (fx/ (fx* ops 10) 100))
+           (e3 (fx- ops (fx+ e1 e2)))
+           (s10 (run-epoch ob oc 201 seed e1 nil nil s9))
+           (s11 (run-epoch ob oc 202 (fx+ seed 9973) e2 t nil s10))
+           (s12 (run-epoch ob oc 203 (fx+ seed 19937) e3 nil t s11)))
+      (if (or (fx= (get-or s12 "indexed_steps" 0) 0)
+              (fx= (get-or s12 "evictions" 0) 0)
+              (fx< (get-or s12 "fuzz_transitions" 0) ops))
+        (error "differential suite did not meet indexing, eviction, or requested-transition gates"))
+      s12)))

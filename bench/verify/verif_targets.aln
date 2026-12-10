@@ -1,0 +1,149 @@
+;;; bench/verify/verif_targets.aln -- Pure Alien (--pure) Verification Targets
+;;; Five real Mini-Alien / compiler-verifier components:
+;;;   1. pure-audit-expr : static purity auditor rejecting defvar/setq anywhere in AST
+;;;   2. eval-arith      : symbolic exact-integer expression evaluator
+;;;   3. opt-factor / opt-cancel : algebraic rewrite rules on expression ASTs
+;;;   4. env-put / env-get       : immutable persistent environment update & lookup
+;;;   5. list-rev-acc / list-rev : tail-recursive list reversal accumulator
+
+;; ---------------------------------------------------------------------------
+;; Component 4: Immutable Persistent Environment (env-put / env-get)
+;; ---------------------------------------------------------------------------
+
+;; Variables in eval-arith have symbol names.
+(def env-put (env k v)
+  (if (symbolp k) (map-put env k v) env))
+
+(def env-get (env k)
+  (if (symbolp k) (get env k) nil))
+
+;; ---------------------------------------------------------------------------
+;; Component 1: Static Purity Auditor (rejects defvar / setq outside quote)
+;; ---------------------------------------------------------------------------
+
+(def pure-audit-list (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs)
+     (and (pure-audit-expr (car xs))
+          (pure-audit-list (cdr xs))))
+    (t t)))
+
+(def pure-audit-binds (binds)
+  (cond
+    ((null binds) t)
+    ((pairp binds)
+     (let ((b (car binds)))
+       (and (if (and (pairp b) (pairp (cdr b)))
+              (pure-audit-expr (cadr b))
+              t)
+            (pure-audit-binds (cdr binds)))))
+    (t t)))
+
+(def pure-audit-cond (clauses)
+  (cond
+    ((null clauses) t)
+    ((pairp clauses)
+     (and (pure-audit-list (car clauses))
+          (pure-audit-cond (cdr clauses))))
+    (t t)))
+
+(def pure-audit-case (clauses)
+  (cond
+    ((null clauses) t)
+    ((pairp clauses)
+     (let ((cl (car clauses)))
+       (and (if (pairp cl) (pure-audit-list (cdr cl)) t)
+            (pure-audit-case (cdr clauses)))))
+    (t t)))
+
+(def pure-audit-expr (expr)
+  (if (not (pairp expr))
+    t
+    (let ((hd (car expr)))
+      (cond
+        ((eq hd 'quote) t)
+        ((eq hd 'defvar) nil)
+        ((eq hd 'setq) nil)
+        ((or (eq hd 'let) (eq hd 'let*))
+         (and (pure-audit-binds (cadr expr))
+              (pure-audit-list (cddr expr))))
+        ((eq hd 'cond)
+         (pure-audit-cond (cdr expr)))
+        ((eq hd 'case)
+         (and (pure-audit-expr (cadr expr))
+              (pure-audit-case (cddr expr))))
+        (t
+         (pure-audit-list expr))))))
+
+;; ---------------------------------------------------------------------------
+;; Component 2: Symbolic Exact-Integer Expression Evaluator (eval-arith)
+;; AST tags: (const n), (var sym), (add e1 e2), (sub e1 e2), (mul e1 e2)
+;; ---------------------------------------------------------------------------
+
+(def eval-arith (expr env)
+  (cond
+    ((numberp expr) expr)
+    ((not (pairp expr)) nil)
+    (t
+     (let ((tag (car expr)))
+       (cond
+         ((eq tag 'const) (cadr expr))
+         ((eq tag 'var) (env-get env (cadr expr)))
+         ((eq tag 'add)
+          (+ (eval-arith (cadr expr) env)
+             (eval-arith (car (cddr expr)) env)))
+         ((eq tag 'sub)
+          (- (eval-arith (cadr expr) env)
+             (eval-arith (car (cddr expr)) env)))
+         ((eq tag 'mul)
+          (* (eval-arith (cadr expr) env)
+             (eval-arith (car (cddr expr)) env)))
+         (t nil))))))
+
+;; ---------------------------------------------------------------------------
+;; Component 3: Algebraic Rewrite Rules (opt-factor & opt-cancel)
+;;   opt-factor : (+ (* a b) (* a c)) -> (* a (+ b c))
+;;   opt-cancel : (- (+ x y) y)       -> x
+;; ---------------------------------------------------------------------------
+
+(def opt-factor (expr)
+  (if (and (pairp expr) (eq (car expr) 'add))
+    (let ((lhs (cadr expr))
+          (rhs (car (cddr expr))))
+      (if (and (pairp lhs) (eq (car lhs) 'mul)
+               (pairp rhs) (eq (car rhs) 'mul))
+        (let ((a1 (cadr lhs))
+              (b (car (cddr lhs)))
+              (a2 (cadr rhs))
+              (c (car (cddr rhs))))
+          (if (equal a1 a2)
+            (list 'mul a1 (list 'add b c))
+            expr))
+        expr))
+    expr))
+
+(def opt-cancel (expr)
+  (if (and (pairp expr) (eq (car expr) 'sub))
+    (let ((lhs (cadr expr))
+          (y2 (car (cddr expr))))
+      (if (and (pairp lhs) (eq (car lhs) 'add))
+        (let ((x (cadr lhs))
+              (y1 (car (cddr lhs))))
+          (if (equal y1 y2)
+            x
+            expr))
+        expr))
+    expr))
+
+;; ---------------------------------------------------------------------------
+;; Component 5: Tail-Recursive List Reversal Accumulator (list-rev-acc)
+;; ---------------------------------------------------------------------------
+
+(def list-rev-acc (xs acc)
+  (if (null xs)
+    acc
+    (list-rev-acc (cdr xs) (cons (car xs) acc))))
+
+(def list-rev (xs)
+  (list-rev-acc xs nil))

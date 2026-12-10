@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: (:k p) matches a present key whose value is nil; an absent key does not match.
+(def f (v) (match v ((record (:k k) &open) (list 'present k)) (_ 'absent)))
+(def main () (list (f (map ':k nil)) (f (map ':j 1)) (f (map ':k 2))))

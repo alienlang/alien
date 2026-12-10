@@ -1,0 +1,217 @@
+#!/usr/bin/env alien-run
+;;; Speculative decoding on the TP=4 Llama-3 W4A16 engine (ml.llama3_70b_spec): target-only greedy decoding vs a
+;;; draft model on rank 0 proposing K tokens that the target verifies in one K+1-row forward pass.
+;;; Compile with build/alien --out-elf and run the binary under the 4-GPU lock:
+;;;   bench --call main -- --weights <target HF dir> --draft <draft HF dir> --prompts <json>
+;;;         [--k 5] [--max-new 256] [--capacity 4096] [--kv bf16|int8|fp8] [--draft-head w4|bf16] [--only N]
+;;;         [--skip-baseline] [--baseline-gemv] [--print-tokens] [--no-warmup] [--rt build/alien-ml-rt]
+;;; The target-only baseline runs batch-invariant (INIT option bi, the kernels of the verify rows); --baseline-gemv uses
+;;; the default B = 1 engine (faster M = 1 GEMV, whose rounding differs from the batched GEMM in rare elements).
+;;; --draft none (default) drafts the last token repeated: still lossless, the verify engine then works as an R-wide
+;;; chunked prefill plus one-token decode.
+;;; The prompt file is {"prompts": [{"id": "...", "prompt_ids": [...]}, ...]} (token ids, no tokenizer needed).
+;;; Prints SPEC_BASE / SPEC_ROW / SPEC_SUMMARY lines; LLAMA3_70B_SPEC_BENCH_PASS when every prompt's speculative
+;;; tokens are identical to the target-only greedy tokens and all four ranks agree.
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.llama3_70b_spec :as sp)
+
+;; Unwraps (ok . v) or raises with the phase name.
+(def- must ((answer (pair sym any)) (what str)) -> any !try
+  (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
+
+;; Value of an optional flag.
+(def- option ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((equal (car args) flag) (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
+    (t (option (cdr args) flag default))))
+
+;; True when flag is present.
+(def- flag-p ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (flag-p (cdr args) flag))))
+
+;; Strict integer in [lo, hi].
+(def- number ((text str) (lo i64) (hi i64)) -> i64 !try
+  (let ((n (s/parse-int-strict text)))
+    (if (or (null n) (fx< n lo) (fx> n hi)) (error (cat "invalid integer: " text)) n)))
+
+;; JSON array vector -> i64 list.
+(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Reads (id . prompt-ids) pairs from the prompt file, keeping the first `only` (0 = all).
+(def- load-prompts ((path str) (only i64)) -> (list any) (!io !fs-ro !try)
+  (let* ((dec (must (sj/decode (read-file path)) "parse prompt file"))
+         (pv (sj/jget-vec dec "prompts" (vec)))
+         (n (if (and (fx> only 0) (fx< only (len pv))) only (len pv))))
+    (prompt-list pv 0 n nil)))
+;; Accumulator of load-prompts.
+(def- prompt-list ((pv any) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((item (at pv i)) (ids (sj/jget-vec item "prompt_ids" (vec))))
+      (prompt-list pv (fx+ i 1) n (cons (cons (sj/jget-str item "id" (cat "p" (str i))) (vec-ints ids 0 (len ids) nil))
+                                        acc)))))
+
+;; Space-joined token ids.
+(def- ids-text ((xs (list i64))) -> str
+  (string-join (ids-strs xs nil) " "))
+;; Stringified ids (reversed accumulation, restored order).
+(def- ids-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (ids-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Target-only greedy decode on a batch-1 engine: (tokens prefill-ns decode-ns).
+(def- base-gen! ((sess rt/RtSession) (prompt (list i64)) (max-new i64)) -> (list any) (!io !net !try)
+  (let* ((t0 (sys-time-ns))
+         (first (must (l3/l3-prefill-tokens! sess prompt) "target-only prefill"))
+         (t1 (sys-time-ns))
+         (toks (base-loop! sess (fx- max-new 1) (list first))))
+    (list toks (fx- t1 t0) (fx- (sys-time-ns) t1))))
+;; One-step decode loop collecting every sampled id.
+(def- base-loop! ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0) (reverse acc) (base-loop! sess (fx- n 1) (cons (nth 4 (must (l3/l3-run! sess 1) "decode")) acc))))
+
+;; Baseline phase: every prompt through the batch-1 engine; writes rank-<r>-base-<i>.txt.
+(def- run-base! ((sess rt/RtSession) (pg i64) (rank i64) (prompts (list any)) (i i64) (cfg (list any)) (dir str))
+  -> bool (!io !fs !net !try)
+  (if (null prompts)
+    t
+    (let* ((p (car prompts)) (g (base-gen! sess (cdr p) (nth 1 cfg))) (toks (nth 0 g))
+           (dec-s (f64/ (f64 (nth 2 g)) 1000000000.0)))
+      (sh/write-atomic (sh/path-join dir (cat "rank-" (str rank) "-base-" (str i) ".txt")) (ids-text toks) 384)
+      (if (fx= rank 0)
+        (print (cat "SPEC_BASE " (car p) " prompt=" (str (length (cdr p))) " gen=" (str (length toks))
+                    " prefill_ms=" (s/fmt-f64-1 (f64/ (f64 (nth 1 g)) 1000000.0))
+                    " tok_s=" (s/fmt-f64-2 (f64/ (f64 (fx- (length toks) 1)) dec-s))))
+        nil)
+      (run-base! sess pg rank (cdr prompts) (fx+ i 1) cfg dir))))
+
+;; Speculative phase: writes rank-<r>-spec-<i>.txt and prints one SPEC_ROW per prompt (rank 0).
+(def- run-spec! ((sess rt/RtSession) (rank i64) (draft any) (prompts (list any)) (i i64) (cfg (list any)) (dir str))
+  -> (list i64) (!io !fs !fs-ro !net !try)
+  (if (null prompts)
+    (list 0 0 0 0)
+    (let* ((p (car prompts)) (r (nth 0 cfg)) (k (fx- r 1))
+           (g (must (sp/sp-generate! sess rank r draft (cdr p) (nth 1 cfg) nil) "speculative generate"))
+           (toks (nth 0 g)) (rounds (nth 1 g)) (acc (nth 2 g)) (dec-ns (nth 4 g))
+           (dec-s (f64/ (f64 (if (fx> dec-ns 0) dec-ns 1)) 1000000000.0))
+           (rest (run-spec! sess rank draft (cdr prompts) (fx+ i 1) cfg dir)))
+      (sh/write-atomic (sh/path-join dir (cat "rank-" (str rank) "-spec-" (str i) ".txt")) (ids-text toks) 384)
+      (if (and (fx= rank 0) (nth 6 cfg)) (print (cat "SPEC_TOKENS " (car p) " " (ids-text toks))) nil)
+      (if (fx= rank 0)
+        (print (cat "SPEC_ROW " (car p) " gen=" (str (length toks)) " rounds=" (str rounds) " accepted=" (str acc)
+                    " alpha=" (s/fmt-f64-2 (f64/ (f64 acc) (f64 (if (fx> rounds 0) (fx* rounds k) 1))))
+                    " tok_per_round=" (s/fmt-f64-2 (f64/ (f64 (fx- (length toks) 1)) (f64 (if (fx> rounds 0) rounds 1))))
+                    " prefill_ms=" (s/fmt-f64-1 (f64/ (f64 (nth 3 g)) 1000.0))
+                    " verify_ms=" (s/fmt-f64-1 (f64/ (f64 (nth 5 g)) 1000.0))
+                    " tok_s=" (s/fmt-f64-2 (f64/ (f64 (fx- (length toks) 1)) dec-s))))
+        nil)
+      (list (fx+ (nth 0 rest) (fx- (length toks) 1)) (fx+ (nth 1 rest) dec-ns) (fx+ (nth 2 rest) rounds)
+            (fx+ (nth 3 rest) acc)))))
+
+;; One rank: baseline engine, then the spec engine (+ the draft on rank 0). cfg = (r max-new capacity kv draft-dir head).
+(def- worker! ((rt-bin str) (rank i64) (port i64) (weights str) (prompts (list any)) (cfg (list any)) (dir str)
+               (skip-base bool)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start CUDA rank"))
+         (pg (must (rt/rt-dist-init sess 0 rank 4 "nccl" "127.0.0.1" port (cat "llama3-spec-" (str port)) 180000)
+                   "start NCCL group"))
+         (_shm (must (rt/rt-enable-fast-ipc! sess) "attach SHM transport"))
+         (kv (nth 3 cfg)) (cap (nth 2 cfg)))
+    (if skip-base
+      nil
+      (progn
+        ;; Batch-invariant target-only engine (option bi: no M = 1 GEMV, the verify rows' kernels) unless --baseline-gemv.
+        (must (l3/l3-open-opts! sess pg "full" 1 cap 1 weights
+                                (cat "kv=" kv (if (nth 7 cfg) "" ",bi"))) "open target-only")
+        (run-base! sess pg rank prompts 0 cfg dir)
+        (must (l3/l3-close! sess) "close target-only")))
+    (must (sp/sp-open-target! sess pg (nth 0 cfg) cap weights kv) "open speculative target")
+    (let* ((draft (if (and (fx= rank 0) (not (equal (nth 4 cfg) "none")))
+                    (must (sp/sp-open-draft! sess (nth 4 cfg) cap (if (equal (nth 5 cfg) "bf16") 'bf16 'w4)) "open draft")
+                    nil))
+           ;; Warm-up generation (graphs, lazy modules, clocks) on the first prompt.
+           (_w (if (nth 8 cfg) nil (must (sp/sp-generate! sess rank (nth 0 cfg) draft (cdr (car prompts)) 16 nil) "warm-up")))
+           (tot (run-spec! sess rank draft prompts 0 cfg dir)))
+      (if (fx= rank 0)
+        (print (cat "SPEC_SUMMARY k=" (str (fx- (nth 0 cfg) 1)) " kv=" kv " tokens=" (str (nth 0 tot))
+                    " rounds=" (str (nth 2 tot)) " accepted=" (str (nth 3 tot))
+                    " alpha=" (s/fmt-f64-2 (f64/ (f64 (nth 3 tot)) (f64 (if (fx> (nth 2 tot) 0) (fx* (nth 2 tot) (fx- (nth 0 cfg) 1)) 1))))
+                    " tok_s=" (s/fmt-f64-2 (f64/ (f64 (nth 0 tot)) (f64/ (f64 (nth 1 tot)) 1000000000.0)))))
+        nil)
+      (if (and (fx= rank 0) (not (null draft))) (sp/sp-close-draft! sess draft) nil))
+    (must (l3/l3-close! sess) "close speculative target")
+    (must (rt/rt-dist-destroy sess pg) "destroy NCCL group")
+    (if (fx= (must (rt/rt-stop sess) "stop daemon") 0) 0 (error "daemon shutdown failed"))))
+
+;; Starts the four rank processes.
+(def- spawn! ((exe str) (args (list str)) (rank i64) (out (list i64))) -> (list i64) !exec
+  (if (fx= rank 4)
+    (reverse out)
+    (spawn! exe args (fx+ rank 1) (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank)) args)) out))))
+
+;; Relays a worker's output; returns its exit status.
+(def- relay! ((proc i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line proc)))
+    (if (null line) (proc-wait proc) (progn (print line) (relay! proc)))))
+
+;; Waits for every worker; true iff all exited 0.
+(def- collect! ((ws (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ws) (not failed) (collect! (cdr ws) (or failed (not (fx= (relay! (car ws)) 0))))))
+
+;; Compares the token files of prompt i: rank 0 spec == rank 0 base (unless skipped) and every rank's spec == rank 0's.
+(def- check-prompts ((dir str) (i i64) (n i64) (skip-base bool) (bad i64)) -> i64 (!io !fs-ro !try)
+  (if (fx>= i n)
+    bad
+    (let* ((f (lambda (r kind) (sh/path-join dir (cat "rank-" (str r) "-" kind "-" (str i) ".txt"))))
+           (same-base (or skip-base (sh/files-equal-p (funcall f 0 "base") (funcall f 0 "spec"))))
+           (ranks (and (sh/files-equal-p (funcall f 0 "spec") (funcall f 1 "spec"))
+                       (sh/files-equal-p (funcall f 0 "spec") (funcall f 2 "spec"))
+                       (sh/files-equal-p (funcall f 0 "spec") (funcall f 3 "spec")))))
+      (print
+        (cat "SPEC_IDENTITY prompt="
+          (str i)
+          " spec==target_only="
+          (cond
+            (skip-base "skipped")
+            (same-base "yes")
+            (t "NO"))
+          " ranks_agree="
+          (if ranks "yes" "NO")))
+      (check-prompts dir (fx+ i 1) n skip-base (if (and same-base ranks) bad (fx+ bad 1))))))
+
+;; Entry point: coordinator (no --rank) or one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rt-bin (option args "--rt" "build/alien-ml-rt"))
+         (rank (number (option args "--rank" "-1") -1 3))
+         (k (number (option args "--k" "5") 1 15))
+         (max-new (number (option args "--max-new" "256") 1 4096))
+         (cap (number (option args "--capacity" "4096") 64 131072))
+         (kv (option args "--kv" "bf16"))
+         (only (number (option args "--only" "0") 0 1000))
+         (skip-base (flag-p args "--skip-baseline"))
+         (cfg (list (fx+ k 1) max-new cap kv (option args "--draft" "none") (option args "--draft-head" "w4")
+                    (flag-p args "--print-tokens") (flag-p args "--baseline-gemv") (flag-p args "--no-warmup")))
+         (dir (option args "--dir" "")))
+    (if (fx>= rank 0)
+      (worker! rt-bin rank (number (option args "--port" "0") 1024 65535) (option args "--weights" "")
+               (load-prompts (option args "--prompts" "") only) cfg dir skip-base)
+      (let* ((port (fx+ 21000 (fxmod (sys-time-ns) 9000)))
+             (scratch (cat "/tmp/llama3-spec-bench-" (str (fxand (sys-time-ns) 1073741823))))
+             (n (length (load-prompts (option args "--prompts" "") only)))
+             (_mk (sh/mkdir-p scratch))
+             (ok (collect! (spawn! (car (sys-argv)) (append args (list "--port" (str port) "--dir" scratch)) 0 nil) nil))
+             (bad (if ok (check-prompts scratch 0 n skip-base 0) 1)))
+        (sh/rm-rf scratch)
+        (if (and ok (fx= bad 0))
+          (progn (print "LLAMA3_70B_SPEC_BENCH_PASS") 0)
+          (error (cat "speculative benchmark failed: workers_ok=" (if ok "yes" "no") " mismatched_prompts=" (str bad))))))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

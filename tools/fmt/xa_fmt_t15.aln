@@ -1,0 +1,404 @@
+;;; xa_fmt_t15.aln -- Wave-T15 formatting helpers and self-tests for alien-fmt.
+;;; Multi-parameter traits, `:where` generic constraints, associated types `(:type ...)` / `(Elem c)`,
+;;; N-ary concrete and parameterized impls, and typed structural records `(record ...)` / `(!record ...)`.
+
+;;; ============================================================================
+;;; Shared Wave-T15 CST classification predicates
+;;; ============================================================================
+
+;; True when `hn` names a structural record type head (`record` or `!record`).
+(def xaf-t15-record-head-p (hn) -> bool
+  (or (equal hn "record") (equal hn "!record")))
+
+;; True when `s` is a keyword symbol name (`:foo`, length >= 2).
+(def xaf-t15-kw-sym-p (s) -> bool
+  (and (stringp s) (fx> (len s) 1) (fx= (byte s 0) 58)))
+
+;; True when `nd` is an associated type entry `(:type Name ...)` inside a `trait` or `impl`.
+(def xaf-t15-assoc-entry-p (nd) -> bool
+  (and (eq (at nd 0) 'list)
+       (pairp (at nd 1))
+       (equal (xaf-sym-low (xaf-item-node (car (at nd 1)))) ":type")))
+
+;; Lowercase associated type member name declared by `(:type Name ...)`, or nil.
+(def xaf-t15-assoc-member-name (nd)
+  (if (and (xaf-t15-assoc-entry-p nd) (pairp (cdr (at nd 1))))
+    (xaf-sym-low (xaf-item-node (cadr (at nd 1))))
+    nil))
+
+;; Collect bare lowercase type variable names from a list of symbol items into a map.
+(def- xaf-t15-bare-tyvar-set (items acc)
+  (cond
+    ((null items) acc)
+    ((xaf-impl-tyvar-sym-p (xaf-item-node (car items)))
+     (xaf-t15-bare-tyvar-set (cdr items) (put acc (xaf-sym-low (xaf-item-node (car items))) t)))
+    (t nil)))
+
+;; True when any CST node under `nd` mentions a symbol present in `vset`.
+(def- xaf-t15-node-uses-var-p (nd vset) -> bool
+  (cond
+    ((xaf-is-sym-node nd) (has vset (at nd 2)))
+    ((eq (at nd 0) 'list)
+     (xaf-any-p (at nd 1) (lambda (it) (xaf-t15-node-uses-var-p (xaf-item-node it) vset))))
+    (t nil)))
+
+;; Shared parameterized-impl header predicate (Section 2.2): `a1` must be a list whose head is neither a
+;; defun head nor a keyword (`:type`), and `a0` must be a constraint list `((a T) ...)` / `(a)` or bare
+;; tyvar list `(a b ...)` whose variables appear in an N-ary trait target `a1`.
+(def xaf-t15-pimpl-hdr-p ((a0 vec) (a1 vec)) -> bool
+  (and (eq (at a1 0) 'list)
+       (pairp (at a1 1))
+       (pairp (cdr (at a1 1)))
+       (let ((h1 (xaf-sym-low (xaf-item-node (car (at a1 1))))))
+         (and (not (null h1))
+              (not (xaf-defun-head-p h1))
+              (not (xaf-t15-kw-sym-p h1))
+              (or (xaf-t18b-impl-prefix-p a0) (xaf-impl-cons-shape-p a0)
+                  (and (eq (at a0 0) 'list)
+                       (pairp (at a0 1))
+                       (pairp (cdr (at a0 1)))
+                       (let ((vset (xaf-t15-bare-tyvar-set (at a0 1) (map))))
+                         (and (not (null vset))
+                              (xaf-any-p (cdr (at a1 1))
+                                (lambda (it) (xaf-t15-node-uses-var-p (xaf-item-node it) vset)))))))))))
+
+;; True when a trait or impl form is N-ary (>= 2 type arguments) or carries `:type` associated-type entries,
+;; preventing macro folding inside its members while preserving Wave-T11 unary folding behavior.
+(def xaf-t15-no-fold-trait-impl-p ((hn str) (hdr (list vec)) (members (list vec))) -> bool
+  (or (xaf-any-p members (lambda (it) (xaf-t15-assoc-entry-p (xaf-item-node it))))
+      (let* ((app-it (if (and (equal hn "impl") (pairp (cdr hdr))) (cadr hdr) (car hdr)))
+             (app-nd (xaf-item-node app-it)))
+        (and (eq (at app-nd 0) 'list)
+             (fx>= (xaf-list-len (at app-nd 1)) 3)))))
+
+;; Return a copy of `flags` with macro folding (slots 4 and 5) disabled for protected Wave-T15 trait/impl bodies.
+(def xaf-t15-flags-no-fold ((flags vec)) -> vec
+  (vec (at flags 0) (at flags 1) (at flags 2) (at flags 3) nil nil))
+
+;;; ============================================================================
+;;; Record type and `:where` header transforms
+;;; ============================================================================
+
+;; Construct a rebuilt record type CST list node tagged `'type-rec` so the emitter formats it with record layout.
+(def- xaf-t15-mk-rec-node (items trail)
+  (vec 'list items trail -1 -1 -1 'type-rec))
+
+;; Construct a rebuilt generic header CST list node tagged `'t15-where-hdr` so the emitter wraps `:where` clauses.
+(def- xaf-t15-mk-where-hdr-node (items trail)
+  (vec 'list items trail -1 -1 -1 't15-where-hdr))
+
+;; Transform one field entry `(:k T)` or `(:k :opt T)` inside a `(record ...)` type node.
+(def- xaf-t15-xform-rec-field (it bound flags)
+  (let ((nd (xaf-item-node it)))
+    (if (not (eq (at nd 0) 'list))
+      (values nil it)
+      (let ((xs (at nd 1)))
+        (cond
+          ((and (fx= (xaf-list-len xs) 2) (xaf-t15-kw-sym-p (xaf-sym-low (xaf-item-node (car xs)))))
+           (bind (chg ty2) (xaf-xform-type-node (xaf-item-node (cadr xs)) bound flags)
+             (if chg
+               (values t (xaf-item-with-node it
+                           (xaf-mk-list-node (list (car xs) (xaf-item-with-node (cadr xs) ty2)) (at nd 2))))
+               (values nil it))))
+          ((and (fx= (xaf-list-len xs) 3)
+                (xaf-t15-kw-sym-p (xaf-sym-low (xaf-item-node (car xs))))
+                (equal (xaf-sym-low (xaf-item-node (cadr xs))) ":opt"))
+           (bind (chg ty2) (xaf-xform-type-node (xaf-item-node (nth 2 xs)) bound flags)
+             (if chg
+               (values t (xaf-item-with-node it
+                           (xaf-mk-list-node (list (car xs) (cadr xs) (xaf-item-with-node (nth 2 xs) ty2))
+                             (at nd 2))))
+               (values nil it))))
+          (t (values nil it)))))))
+
+;; Transform every field entry of a `(record ...)` or `(!record ...)` argument list.
+(def- xaf-t15-xform-rec-args (args bound flags acc any-chg)
+  (if (null args)
+    (values any-chg (reverse acc))
+    (bind (chg it2) (xaf-t15-xform-rec-field (car args) bound flags)
+      (xaf-t15-xform-rec-args (cdr args) bound flags (cons it2 acc) (or any-chg chg)))))
+
+;; Transform a `(record ...)` or `(!record ...)` type node, wrapping multi-field forms that exceed 88 columns.
+(def xaf-t15-xform-record-type (nd items bound flags src)
+  (let ((hd-it (car items))
+        (args (cdr items)))
+    (bind (chg args2) (xaf-t15-xform-rec-args args bound flags nil nil)
+      (let* ((new-args (if chg args2 args))
+             (wrap-p (and (not chg)
+                          (pairp args)
+                          (pairp (cdr args))
+                          (xaf-node-over-col-p nd src 88))))
+        (if (or chg wrap-p)
+          (values t (xaf-t15-mk-rec-node (cons hd-it new-args) (at nd 2)))
+          (values nil nd))))))
+
+;; Split a generic header item list at `:where`, returning `(values before where-it constraints)`.
+(def xaf-t15-split-where (items acc)
+  (cond
+    ((null items) (values (reverse acc) nil nil))
+    ((equal (xaf-sym-low (xaf-item-node (car items))) ":where")
+     (values (reverse acc) (car items) (cdr items)))
+    (t (xaf-t15-split-where (cdr items) (cons (car items) acc)))))
+
+;; Tag a generic `def` header containing `:where` when its single-line span exceeds 80 columns so `:where` wraps.
+(def xaf-t15-xform-where-hdr (hdr-nd bound)
+  (if (not (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1))))
+    (values nil hdr-nd)
+    (bind (_pre w-it ctrs) (xaf-t15-split-where (at hdr-nd 1) nil)
+      (if (and (not (null w-it))
+               (pairp ctrs)
+               (or (xaf-node-over-col-p hdr-nd (get bound "__xaf_src__") 80)
+                   (xaf-t18b-trait-hdr-change-p ctrs bound)))
+        (values t (xaf-t15-mk-where-hdr-node (at hdr-nd 1) (at hdr-nd 2)))
+        (values nil hdr-nd)))))
+
+;;; ============================================================================
+;;; Record type and `:where` header emitters
+;;; ============================================================================
+
+;; Emit record field lines at `fcol`, keeping `&open` and an optional row variable `r` together on the final line.
+(def- xaf-t15-emit-rec-lines (src args fcol acc)
+  (if (null args)
+    (string-join (reverse acc) "\n")
+    (let* ((it (car args))
+           (rem (cdr args))
+           (hn (xaf-sym-low (xaf-item-node it))))
+      (if (and (equal hn "&open")
+               (pairp rem)
+               (null (cdr rem))
+               (fx= (len (xaf-item-eol it)) 0)
+               (null (xaf-item-triv (car rem))))
+        (let* ((tr (xaf-emit-triv (xaf-item-triv it) fcol nil))
+               (a-s (xaf-emit-item-body src it fcol))
+               (r-s (xaf-emit-item-body src (car rem) (fx+ fcol (fx+ (len a-s) 1)))))
+          (xaf-t15-emit-rec-lines src nil fcol (cons (cat tr (xaf-spaces fcol) a-s " " r-s) acc)))
+        (let* ((tr (xaf-emit-triv (xaf-item-triv it) fcol nil))
+               (bs (xaf-emit-item-body src it fcol)))
+          (xaf-t15-emit-rec-lines src rem fcol (cons (cat tr (xaf-spaces fcol) bs) acc)))))))
+
+;; Pretty-print a `(record ...)` or `(!record ...)` node inline when <= 88 columns, else one field per line.
+(def xaf-t15-emit-record (src nd hd-s args trail col)
+  (let ((inl (if (and (null trail) (not (xaf-has-nl hd-s)))
+               (xaf-emit-inline-args src args (+ col 1 (len hd-s)) nil)
+               nil)))
+    (cond
+      ((and (not (null inl)) (fx<= (+ col 2 (len hd-s) (len inl)) 88))
+       (cat "(" hd-s inl ")"))
+      ((null args)
+       (xaf-emit-close (cat "(" hd-s) trail (fx+ col 2)))
+      (t
+       (xaf-emit-close
+         (cat "(" hd-s "\n" (xaf-t15-emit-rec-lines src args (fx+ col 2) nil))
+         trail (fx+ col 2))))))
+
+;; Emit `:where` constraints one per line aligned at `ccol`.
+(def- xaf-t15-emit-where-ctrs (src ctrs ccol acc)
+  (if (null ctrs)
+    (bytes-concat (reverse acc))
+    (let* ((it (car ctrs))
+           (tr (xaf-emit-triv (xaf-item-triv it) ccol nil))
+           (bs (xaf-t18b-emit-trait-hdr-item src it ccol)))
+      (xaf-t15-emit-where-ctrs src (cdr ctrs) ccol (cons (cat "\n" tr (xaf-spaces ccol) bs) acc)))))
+
+;; Pretty-print a generic `def` header `(name tp ... :where c1 c2 ...)` inline when <= 80 cols, else one
+;; constraint per line aligned under the first constraint.
+(def xaf-t15-emit-where-hdr (src nd col)
+  (let* ((items (at nd 1))
+         (trail (at nd 2))
+         (flat (xaf-t18b-flat-effect-header src nd col))
+         (inl (if (null trail) (xaf-emit-inline-args src items (fx+ col 1) nil) nil)))
+    (cond
+      ((and (not (null flat)) (fx<= (fx+ col (len flat)) 80)) flat)
+      ((and (not (null inl)) (fx<= (+ col 1 (len inl)) 80)) (cat "(" (sub inl 1 (len inl)) ")"))
+      (t
+        (bind (pre w-it ctrs) (xaf-t15-split-where items nil)
+        (let* ((pre-inl (xaf-emit-inline-args src pre (fx+ col 1) nil))
+               (pre-s (if (not (null pre-inl))
+                        (sub pre-inl 1 (len pre-inl))
+                        (xaf-emit-lines-loop src pre (fx+ col 2) nil)))
+               (w-s (xaf-emit-item-body src w-it (fx+ col 2)))
+               (c0 (car ctrs))
+               (on-same-col (+ col 3 (len pre-s) (len w-s)))
+               (c0-same (if (and (not (null pre-inl)) (null (xaf-item-triv w-it)) (null (xaf-item-triv c0))
+                                 (fx= (len (xaf-item-eol w-it)) 0))
+                          (xaf-t18b-emit-trait-hdr-item src c0 on-same-col)
+                          nil))
+               (same-ok (and (not (null c0-same)) (not (xaf-has-nl c0-same))
+                             (fx<= (fx+ on-same-col (len c0-same)) 80))))
+          (if same-ok
+            (let ((rest-s (xaf-t15-emit-where-ctrs src (cdr ctrs) on-same-col nil)))
+              (xaf-emit-close (cat "(" pre-s " " w-s " " c0-same rest-s) trail on-same-col))
+            (let* ((wcol (fx+ col 2))
+                   (wtr (xaf-emit-triv (xaf-item-triv w-it) wcol nil))
+                   (ccol (fx+ wcol (fx+ (len w-s) 1)))
+                   (c0-s (xaf-t18b-emit-trait-hdr-item src c0 ccol))
+                   (rest-s (xaf-t15-emit-where-ctrs src (cdr ctrs) ccol nil)))
+              (xaf-emit-close (cat "(" pre-s "\n" wtr (xaf-spaces wcol) w-s " " c0-s rest-s) trail ccol)))))))))
+
+;;; ============================================================================
+;;; Wave-T15 self-test suite
+;;; ============================================================================
+
+;; Self-test part 1: multi-parameter traits, N-ary concrete and parameterized impls, `(def- ...)` concrete impl,
+;; and `:where` constraints (both short inline and long wrapped) stay clean and idempotent.
+(def- xaf-st-t15-traits () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil)))
+    (xaf-all-pass
+      (xaf-st-unchanged "t15-mp-trait-impl-where-inline"
+        (cat
+          "(trait (Convert a b)\n"
+          "  (convert ((x a)) -> b))\n"
+          "(impl (Convert i64 str)\n"
+          "  (def convert ((x i64)) -> str (number-to-string x)))\n"
+          "(impl ((a Show) (b Show)) (Convert (pair a b) str)\n"
+          "  (def convert ((x (pair a b))) -> str (cat (shw (car x)) (shw (cdr x)))))\n"
+          "(impl (a b) (Convert (pair a b) i64)\n"
+          "  (def convert ((x (pair a b))) -> i64 0))\n"
+          "(impl (a b) (Show (pair a b))\n"
+          "  (def show ((x (pair a b))) -> str \"p\"))\n"
+          "(trait (Bijection a b) :super ((Convert a b) (Convert b a))\n"
+          "  (def consistent-p ((x a) (y b)) -> bool\n"
+          "    (and (equal (convert x) y) (equal (convert y) x))))\n"
+          "(def (to-pair a b :where (Convert a b)) ((x a)) -> (pair a b)\n"
+          "  (cons x (convert x)))\n")
+        all)
+      (xaf-st-case "t15-impl-defminus-is-concrete"
+        (cat
+          "(impl (Show i64)\n"
+          "  (def- helper ((x i64)) -> str (let ((s (number-to-string x))) (let ((t2 (cat s \"!\"))) t2)))\n"
+          "  (def show ((x i64)) -> str (helper x)))\n")
+        (cat
+          "(impl (Show i64)\n"
+          "  (def- helper ((x i64)) -> str\n"
+          "    (let* ((s (number-to-string x))\n"
+          "           (t2 (cat s \"!\")))\n"
+          "      t2))\n"
+          "  (def show ((x i64)) -> str (helper x)))\n")
+        all)
+      (xaf-st-case "t15-where-long-wraps-under-first"
+        (cat
+          "(def (transform-seq-values a b c :where (Convert a b) (Convert b c) (Show a) (Show c)) ((x a)) -> c\n"
+          "  (convert (convert x)))\n")
+        (cat
+          "(def (transform-seq-values a b c :where (Convert a b)\n"
+          "                                        (Convert b c)\n"
+          "                                        (Show a)\n"
+          "                                        (Show c))\n"
+          "  ((x a)) -> c\n"
+          "  (convert (convert x)))\n")
+        all)
+      (xaf-st-unchanged "t15-nary-impl-no-fold"
+        (cat
+          "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n"
+          "(impl (Convert i64 i64)\n"
+          "  (def convert ((x i64)) -> i64 (+ (* x 2) 1)))\n"
+          "(impl ((a Show) (b Show)) (Convert (pair a b) i64)\n"
+          "  (def convert ((x (pair a b))) -> i64 (+ (* 3 2) 1)))\n")
+        all-fold))))
+
+;; Self-test part 2: associated types `(:type Elem)`, bounds, bindings, `(Elem c)` projections,
+;; equality constraints, member shadowing, and no false discovery.
+(def- xaf-st-t15-assoc () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil))
+        (dcfg-low (vec t "auto-mac-" 1 15 nil))
+        (dcfg-ho (vec t "auto-mac-" 1 15 t)))
+    (xaf-all-pass
+      (xaf-st-unchanged "t15-assoc-types-and-eq-constraints"
+        (cat
+          "(trait (Seq c)\n"
+          "  (:type Elem Show)\n"
+          "  (seq-head ((xs c)) -> (? Elem))\n"
+          "  (seq-len ((xs c)) -> i64))\n"
+          "(impl (a) (Seq (list a))\n"
+          "  (:type Elem a)\n"
+          "  (def seq-head ((xs (list a))) -> (? a) (if (null xs) nil (car xs)))\n"
+          "  (def seq-len ((xs (list a))) -> i64 (len xs)))\n"
+          "(impl (Seq str)\n"
+          "  (:type Elem i64)\n"
+          "  (def seq-head ((xs str)) -> (? i64) (if (fx= (len xs) 0) nil (byte xs 0)))\n"
+          "  (def seq-len ((xs str)) -> i64 (len xs)))\n"
+          "(def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)\n"
+          "  (let ((h (seq-head xs))) (if (null h) d h)))\n"
+          "(def (sum-seq c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64\n"
+          "  (seq-len xs))\n")
+        all)
+      (xaf-st-unchanged "t15-assoc-no-fold-and-member-shadow"
+        (cat
+          "(defmacro inc1 (x) `(+ (* ,x 2) 1))\n"
+          "(defmacro elem (x) `(+ ,x 10))\n"
+          "(trait (Seq c)\n"
+          "  (:type Elem)\n"
+          "  (seq-len ((xs c)) -> i64))\n"
+          "(impl (Seq str)\n"
+          "  (:type Elem i64)\n"
+          "  (def seq-len ((xs str)) -> i64 (+ (* (len xs) 2) 1)))\n"
+          "(def use-it ((x i64)) -> i64 (+ x 10))\n")
+        all-fold)
+      (xaf-st-no-type-candidates "t15-assoc-no-false-discover" "t15-assoc.aln"
+        (cat
+          "(trait (Seq c)\n"
+          "  (:type Elem Show)\n"
+          "  (seq-head ((xs c)) -> (? Elem)))\n"
+          "(impl (Seq str)\n"
+          "  (:type Elem i64)\n"
+          "  (def seq-head ((xs str)) -> (? i64) nil))\n")
+        dcfg-low dcfg-ho))))
+
+;; Self-test part 3: typed structural records `(record ...)` and `(!record ...)`, optional keys, `&open r`,
+;; wrapping when over 88 cols, uniqueness threading safety, comment preservation, and stream-mode parity.
+(def- xaf-st-t15-records () (!io !fs !exec)
+  (let* ((all (vec t t t t nil nil))
+         (s-rec-inline
+           (cat
+             "(type Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+             "(type Config (record (:host str) (:port Port) (:tls (? bool)) (:timeout :opt i64)))\n"
+             "(def (get-host r) ((cfg (record (:host str) &open r))) -> str (get cfg ':host))\n"
+             "(def (with-host r) ((cfg (record (:host str) &open r)) (h str))\n"
+             "  -> (record (:host str) &open r)\n"
+             "  (put cfg ':host h))\n"
+             "(def bump ((c (!record (:host str) (:port i64)))) -> (!record (:host str) (:port i64))\n"
+             "  (put c ':port 443))\n"))
+         (s-rec-long
+           "(type BigCfg (record (:host str) (:port i64) (:tls (? bool)) (:timeout :opt i64) (:retries :opt i64) &open r))\n")
+         (s-rec-long-out
+           (cat
+             "(type BigCfg\n"
+             "  (record\n"
+             "    (:host str)\n"
+             "    (:port i64)\n"
+             "    (:tls (? bool))\n"
+             "    (:timeout :opt i64)\n"
+             "    (:retries :opt i64)\n"
+             "    &open r))\n")))
+    (xaf-all-pass
+      (xaf-st-unchanged "t15-records-inline-and-open-row" s-rec-inline all)
+      (xaf-st-case "t15-records-long-wraps-with-open-last" s-rec-long s-rec-long-out all)
+      (xaf-st-thread-typing "t15-record-uniq-threading-safety" all
+        "(import ext)\n"
+        ("(def f-rec ((c (record (:k str)))) -> (record (:k str))" "c" "a" "b" nil)
+        ("(def f-urec ((c (!record (:k str)))) -> (!record (:k str))" "c" "a" "b" t))
+      (xaf-st-cmt-ok "t15-records-and-where-comments-preserved"
+        (cat
+          ";; Config record\n"
+          "(type Cfg (record (:host str) ; hostname\n"
+          "                  (:timeout :opt i64) ; ms\n"
+          "                  &open r))\n"
+          "(def (f a b :where (Convert a b)) ((x a)) -> b ; return-only\n"
+          "  (let ((y (convert x))) (let ((z y)) z)))\n")
+        all)
+      (let* ((pad (xaf-st-repeat 60 ";; xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n" nil))
+             (big-src (cat pad s-rec-long)))
+        (bind (ok1 chg1 out1) (xaf-format-source big-src all)
+          (bind (ok2 chg2 out2) (xaf-format-source out1 all)
+            (if (and ok1 chg1 (equal out1 (cat pad s-rec-long-out)) ok2 (not chg2) (equal out2 out1))
+              (progn (print "  [PASS] t15-stream-mode-parity-and-idempotence") t)
+              (progn (print (cat "[FAIL] t15-stream-mode-parity-and-idempotence:\n" out1)) nil))))))))
+
+;; Run all Wave-T15 formatting self-test groups.
+(def xaf-run-wave-t15-self-tests () (!io !fs !exec)
+  (xaf-all-pass
+    (xaf-st-t15-traits)
+    (xaf-st-t15-assoc)
+    (xaf-st-t15-records)))

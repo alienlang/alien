@@ -1,0 +1,144 @@
+;;; tests/json_mem_test.aln -- Bounds the peak live heap of the JSON codecs on escape-heavy strings
+;;;
+;;; Each exported case decodes a 16 MB string literal made of escapes (8M two-byte escapes or 2.6M `\u` escapes)
+;;; through one of sjson, json (parse and parse-unique), jsonl, jsonrpc, the lsp codec and the
+;;; lsp reader, or encodes a 5 MB control-byte string (30 MB of `\u00XX` escapes) through one encoder, and
+;;; returns JSON_MEM_OK when its result is exact. tests/run_pkg_test.aln builds this file once per mode and runs
+;;; every case in its own process with --gc-stats, requiring PEAK_LIVE <= 96 MiB: each decoder kept every escape's
+;;; chunk and list cell live until the closing quote and each encoder one fresh escape string plus a list cell per
+;;; escaped byte, so the cases peaked at 111-402 MB live (now 32-69 MB, every 64 chunks collapsing into one). main
+;;; runs all cases in one process as a plain functional check. Compile with `--caps none` (jsonrpc is not
+;;; --strict-types clean).
+
+(import sjson :as sj)
+(import json :as json)
+(import jsonl :as jsonl)
+(import jsonrpc :as rpc)
+(import lsp :as lsp)
+(import result :as r)
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; A JSON string literal whose body is esc repeated k times.
+(def- lit ((esc str) (k i64)) -> str
+  (cat "\"" (rep esc k) "\""))
+
+;; The 5 MB string of control byte 1 that every encoder case escapes to 30 MB of \u0001.
+(def- ctl () -> str
+  (rep (bytes-byte 1) 5000000))
+
+;; JSON_MEM_OK when ok holds, else a failure naming the case.
+(def- verdict ((ok bool) (label str)) -> str
+  (if ok "JSON_MEM_OK" (cat "FAIL: " label)))
+
+;; Byte length of the string sjson decodes from doc, or -1 on any failure.
+(def- sj-len ((doc str)) -> i64
+  (let ((res (sj/decode doc)))
+    (if (and (eq (car res) 'ok) (stringp (cdr res))) (len (cdr res)) -1)))
+
+;; Byte length of the string json decodes from doc (duplicate-tolerant when uniq is nil), or -1 on failure.
+(def- json-len ((doc str) (uniq bool)) -> i64
+  (let ((res (if uniq (json/parse-unique doc) (json/parse doc))))
+    (if (and (car res) (stringp (cdr res))) (len (cdr res)) -1)))
+
+;; Byte length of the string the lsp codec decodes from doc, or -1 on failure.
+(def- lsp-len ((doc str)) -> i64
+  (match (lsp/json-parse doc)
+    ((r/Ok (lsp/JStr s)) (len s))
+    (_ -1)))
+
+;; sjson decodes 8M \n escapes.
+(def sjson-escapes () -> str
+  (verdict (fx= (sj-len (lit "\\n" 8000000)) 8000000) "sjson 8M escapes"))
+
+;; sjson decodes 2.6M \u0041 escapes.
+(def sjson-unicode () -> str
+  (verdict (fx= (sj-len (lit "\\u0041" 2600000)) 2600000) "sjson 2.6M unicode escapes"))
+
+;; json/parse decodes 8M \n escapes.
+(def json-escapes () -> str
+  (verdict (fx= (json-len (lit "\\n" 8000000) nil) 8000000) "json 8M escapes"))
+
+;; json/parse-unique decodes 2.6M two-byte \u00e9 escapes.
+(def json-unique-unicode () -> str
+  (verdict (fx= (json-len (lit "\\u00e9" 2600000) t) 5200000) "json unique 2.6M unicode escapes"))
+
+;; jsonl decodes one record of 8M \t escapes.
+(def jsonl-escapes () -> str
+  (let ((res (jsonl/parse-lines (cat (lit "\\t" 8000000) "\n"))))
+    (verdict (and (car res) (pairp (cdr res)) (stringp (car (cdr res))) (fx= (len (car (cdr res))) 8000000))
+             "jsonl 8M escapes")))
+
+;; jsonrpc decodes a notification whose method name holds 8M \/ escapes.
+(def jsonrpc-escapes () -> str
+  (let* ((res (rpc/parse-frame (cat "{\"jsonrpc\":\"2.0\",\"method\":" (lit "\\/" 8000000) "}")))
+         (name (if (car res) (get (cdr res) "method") nil)))
+    (verdict (and (stringp name) (fx= (len name) 8000000)) "jsonrpc 8M escapes")))
+
+;; The lsp codec decodes 8M \n escapes.
+(def lsp-escapes () -> str
+  (verdict (fx= (lsp-len (lit "\\n" 8000000)) 8000000) "lsp 8M escapes"))
+
+;; The lsp codec decodes 2.6M \u0041 escapes.
+(def lsp-unicode () -> str
+  (verdict (fx= (lsp-len (lit "\\u0041" 2600000)) 2600000) "lsp 2.6M unicode escapes"))
+
+;; The lsp reader decodes a |symbol| definition name holding 8M \n escapes.
+(def lsp-reader-escapes () -> str
+  (let ((toks (lsp/rd-toks (lsp/read-source (cat "(def |" (rep "\\n" 8000000) "| 1)")))))
+    (verdict (and (fx= (len toks) 3) (fx= (len (lsp/tok-text (at toks 1))) 8000000)) "lsp reader 8M escapes")))
+
+;; sjson/encode escapes the control-byte string.
+(def sjson-encode () -> str
+  (verdict (fx= (len (sj/encode (ctl))) 30000002) "sjson encode"))
+
+;; sjson/encode-pretty escapes the control-byte string inside an array.
+(def sjson-encode-pretty () -> str
+  (verdict (fx= (len (sj/encode-pretty (vec (ctl)))) 30000008) "sjson encode-pretty"))
+
+;; sjson/json-escape escapes the control-byte string.
+(def sjson-json-escape () -> str
+  (verdict (fx= (len (sj/json-escape (ctl))) 30000000) "sjson json-escape"))
+
+;; json/quote-str escapes the control-byte string.
+(def json-quote-str () -> str
+  (verdict (fx= (len (json/quote-str (ctl))) 30000002) "json quote-str"))
+
+;; json/stringify escapes the control-byte string.
+(def json-stringify () -> str
+  (verdict (fx= (len (json/stringify (ctl))) 30000002) "json stringify"))
+
+;; json/stringify escapes and canonicalizes a 2M-byte invalid UTF-8 object key (each byte becomes \u00c8).
+(def json-invalid-key () -> str
+  (verdict (fx= (len (json/stringify (map (rep (bytes-byte 200) 2000000) 1))) 12000006) "json invalid-UTF-8 key"))
+
+;; lsp/json-quote escapes the control-byte string.
+(def lsp-json-quote () -> str
+  (verdict (fx= (len (lsp/json-quote (ctl))) 30000002) "lsp json-quote"))
+
+;; lsp/json-encode escapes a JStr of the control-byte string.
+(def lsp-json-encode () -> str
+  (verdict (fx= (len (lsp/json-encode (lsp/JStr (ctl)))) 30000002) "lsp json-encode"))
+
+;; jsonrpc/encode-result escapes the control-byte string as a result.
+(def jsonrpc-encode-result () -> str
+  (verdict (fx= (len (rpc/encode-result 1 (ctl))) 30000036) "jsonrpc encode-result"))
+
+;; The first failing case's message, or JSON_MEM_OK when every case passes.
+(def- run-all ((cases (list (fn () str)))) -> str
+  (if (null cases)
+    "JSON_MEM_OK"
+    (let ((res (funcall (car cases))))
+      (if (equal res "JSON_MEM_OK") (run-all (cdr cases)) res))))
+
+;; Runs every case in one process (heap bounds are checked per case by tests/run_pkg_test.aln).
+(def main () -> str
+  (run-all (list sjson-escapes sjson-unicode json-escapes json-unique-unicode jsonl-escapes jsonrpc-escapes
+                 lsp-escapes lsp-unicode lsp-reader-escapes sjson-encode sjson-encode-pretty sjson-json-escape
+                 json-quote-str json-stringify json-invalid-key lsp-json-quote lsp-json-encode jsonrpc-encode-result)))

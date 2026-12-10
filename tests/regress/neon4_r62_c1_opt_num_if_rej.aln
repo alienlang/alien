@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-Rev R61 CRIT-1: the true branch of `(if (f64p x) ...)` on a `(? num)` local was skipped by the generic
+;; checker, so a `(list i64)` escaped a function declared `-> (list str)` (`string-length` then trapped).
+(def leak ((x (? num))) -> (list str) (if (f64p x) (list 42) (list "ok")))
+
+(def main () -> i64 (string-length (car (leak 1.5))))

@@ -1,0 +1,374 @@
+;;; Lossless speculative decoding for the Alien-ML Llama-3 W4A16 TP=4 engine (ml.llama3_70b_tp4).
+;;; A small Llama-3 draft model (ml.llama3_serve, e.g. a 1B HuggingFace checkpoint) runs on rank 0 alone and
+;;; proposes K tokens; the TP=4 target opened with spec=K+1 verifies the last accepted token plus the K drafts in ONE
+;;; forward pass whose rows are K+1 consecutive positions of the sequence. Rank 0's record (position, tokens) is
+;;; broadcast inside the target's step graph, so the other ranks only pass placeholders and read the same reply.
+;;; Greedy acceptance keeps the longest draft prefix equal to the target's argmax and appends the target's next token,
+;;; so the output is exactly the target's greedy decode (bit-identical to a batch-invariant target-only engine, INIT
+;;; option bi, whose rows use the same kernels as the verify rows); rejected positions are rolled back by moving the position
+;;; (the next verify rewrites their KV). sp-accept-sample! is the Leviathan / Chen rejection rule for sampling.
+;;; Call the same functions on every rank in the same order; only rank 0 passes a draft.
+
+(module ml.llama3_70b_spec
+  (import str :as s)
+  (import ml.math_pure :as mp)
+  (import ml.runtime :as rt)
+  (import ml.llama3_70b_tp4 :as l3)
+  (import ml.llama3_serve :as sv)
+  (export SpecDraft sp-open-target! sp-open-draft! sp-close-draft! sp-prefill! sp-generate-with! sp-generate! sp-accept-greedy
+          sp-accepted-tokens sp-truncate sp-accept-sample sp-sample-marginal sp-softmax sp-rng-next sp-rng-u01)
+
+  ;; Rank 0's draft: the loaded model and its single-sequence engine (captured greedy decode graph).
+  (struct SpecDraft (model sv/L3Model) (engine sv/L3Engine))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure acceptance rules
+  ;; ---------------------------------------------------------------------------
+
+  ;; Number of leading drafts d_1 .. d_K equal to the target's argmax g_0 .. g_{K-1} (greedy acceptance).
+  (def sp-accept-greedy ((drafts (list i64)) (outs (list i64))) -> i64
+    (sp-accept-go drafts outs 0))
+  ;; Tail-recursive counter of sp-accept-greedy.
+  (def- sp-accept-go ((drafts (list i64)) (outs (list i64)) (n i64)) -> i64
+    (if (or (null drafts) (null outs) (not (fx= (car drafts) (car outs))))
+      n
+      (sp-accept-go (cdr drafts) (cdr outs) (fx+ n 1))))
+
+  ;; The tokens one verify appends after accepting n drafts: g_0 .. g_n (the accepted drafts, then the target's token).
+  (def sp-accepted-tokens ((outs (list i64)) (n i64)) -> (list i64)
+    (sp-take outs (fx+ n 1) nil))
+  ;; First n elements of xs.
+  (def- sp-take ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (sp-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Cuts toks after the first stop id or after room tokens: (kept . stopped?).
+  (def sp-truncate ((toks (list i64)) (room i64) (stop-ids (list i64))) -> (pair (list i64) bool)
+    (sp-trunc-go toks room stop-ids nil))
+  ;; Accumulator of sp-truncate.
+  (def- sp-trunc-go ((toks (list i64)) (room i64) (stop-ids (list i64)) (acc (list i64))) -> (pair (list i64) bool)
+    (cond
+      ((fx<= room 0) (cons (reverse acc) t))
+      ((null toks) (cons (reverse acc) nil))
+      ((sp-member (car toks) stop-ids) (cons (reverse (cons (car toks) acc)) t))
+      (t (sp-trunc-go (cdr toks) (fx- room 1) stop-ids (cons (car toks) acc)))))
+  ;; True when x is in xs.
+  (def- sp-member ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (sp-member x (cdr xs)))))
+
+  ;; Park-Miller minimal-standard generator step (state in 1 .. 2^31 - 2; products stay below 2^47).
+  (def sp-rng-next ((x i64)) -> i64
+    (fxmod (fx* x 48271) 2147483647))
+
+  ;; Uniform draw in [0, 1) from a generator state.
+  (def sp-rng-u01 ((x i64)) -> f64
+    (f64/ (f64 (fx- x 1)) 2147483646.0))
+
+  ;; True iff x is a finite f64 (false for NaN and +/-Inf; zero float allocation).
+  (def- sp-finite-p ((x f64)) -> bool
+    (and (not (f64> x 1.7976931348623157e308)) (not (f64< x -1.7976931348623157e308)) (f64= x x)))
+
+  ;; Softmax of logits / temperature (finite temperature > 0) as an f64 list; rejects NaN, +Inf, or all -Inf logits.
+  ;; The max starts at -Inf, so finite logits of any magnitude and masked -Inf entries (exp2(-Inf) = 0.0) are exact,
+  ;; while NaN, +Inf (Inf - Inf) or all -Inf logits make the sum NaN; z is otherwise in [1, n].
+  (def sp-softmax ((logits (list f64)) (temperature f64)) -> (list f64)
+    (cond
+      ((null logits) nil)
+      ((or (not (f64= (f64- temperature temperature) 0.0)) (not (f64> temperature 0.0)))
+       (error "sp-softmax: temperature must be finite and > 0"))
+      (t
+       (let* ((m (sp-max logits (f64/ -1.0 0.0)))
+              (es (sp-exps logits m temperature nil))
+              (z (sp-sum es 0.0)))
+         (if (f64= (f64- z z) 0.0)
+           (sp-scale es (f64/ 1.0 z) nil)
+           (error "sp-softmax: logits contain NaN/+Inf or no finite entries"))))))
+  ;; Maximum of xs (NaN entries never win a comparison).
+  (def- sp-max ((xs (list f64)) (m f64)) -> f64
+    (if (null xs) m (sp-max (cdr xs) (if (f64> (car xs) m) (car xs) m))))
+  ;; exp((x - m) / t) of every element (reversed accumulation, restored order).
+  (def- sp-exps ((xs (list f64)) (m f64) (temp f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (sp-exps (cdr xs) m temp (cons (mp/exp2 (f64* (f64/ (f64- (car xs) m) temp) 1.4426950408889634)) acc))))
+  ;; Sum of xs.
+  (def- sp-sum ((xs (list f64)) (a f64)) -> f64
+    (if (null xs) a (sp-sum (cdr xs) (f64+ a (car xs)))))
+  ;; xs * k.
+  (def- sp-scale ((xs (list f64)) (k f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (sp-scale (cdr xs) k (cons (f64* (car xs) k) acc))))
+
+  ;; Clamps uniform draw u into [0.0, 1.0] (non-finite or negative maps to 0.0).
+  (def- sp-clamp-u ((u f64)) -> f64
+    (cond ((or (not (f64= u u)) (f64< u 0.0)) 0.0)
+          ((f64> u 1.0) 1.0)
+          (t u)))
+
+  ;; Clamps finite positive x to x and non-positive/NaN/+Inf to 0.0 (unboxed f64 convention).
+  (def- sp-pos ((x f64)) -> f64
+    (if (and (f64> x 0.0) (not (f64> x 1.7976931348623157e308))) x 0.0))
+
+  ;; Unboxed max(0.0, clamp_pos(pv) - clamp_pos(qv)) over finite non-negative weights (0 heap allocs).
+  (def- sp-pos-diff ((pv f64) (qv f64)) -> f64
+    (let* ((p0 (if (and (f64> pv 0.0) (not (f64> pv 1.7976931348623157e308))) pv 0.0))
+           (q0 (if (and (f64> qv 0.0) (not (f64> qv 1.7976931348623157e308))) qv 0.0))
+           (r (f64- p0 q0)))
+      (if (f64> r 0.0) r 0.0)))
+
+  ;; Sum of max(0, p_i - q_i) over finite non-negative weights without allocating a list.
+  (def- sp-res-sum ((p (list f64)) (q (list f64)) (a f64)) -> f64
+    (if (null p)
+      a
+      (sp-res-sum (cdr p) (if (null q) nil (cdr q))
+                  (f64+ a (sp-pos-diff (car p) (if (null q) 0.0 (car q)))))))
+
+  ;; Inverse-CDF pick directly over max(0, p_i - q_i) without allocating; last positive index absorbs rounding.
+  (def- sp-pick-res ((p (list f64)) (q (list f64)) (target f64) (i i64) (acc f64) (last i64)) -> i64
+    (if (null p)
+      last
+      (let ((r (sp-pos-diff (car p) (if (null q) 0.0 (car q)))))
+        (if (f64> r 0.0)
+          (let ((nxt (f64+ acc r)))
+            (if (f64< target nxt) i (sp-pick-res (cdr p) (if (null q) nil (cdr q)) target (fx+ i 1) nxt i)))
+          (sp-pick-res (cdr p) (if (null q) nil (cdr q)) target (fx+ i 1) acc last)))))
+
+  ;; Resamples on rejection from max(0, p - q) / Z with u_res, falling back to p when Z == 0.
+  (def- sp-reject ((p (list f64)) (q (list f64)) (u-res f64)) -> (pair bool i64)
+    (let ((z (sp-res-sum p q 0.0)))
+      (cons nil (if (and (f64> z 0.0) (not (f64> z 1.7976931348623157e308)))
+                  (sp-pick-res p q (f64* (sp-clamp-u u-res) z) 0 0.0 0)
+                  (sp-pick p u-res)))))
+
+  ;; Unboxed Leviathan / Chen acceptance predicate for finite positive (pd, qd) and u-acc in [0, 1).
+  (def- sp-accept-ok-p ((pd f64) (qd f64) (u-acc f64)) -> bool
+    (and (f64> pd 0.0) (f64> qd 0.0)
+         (not (f64> pd 1.7976931348623157e308)) (not (f64> qd 1.7976931348623157e308))
+         (f64< u-acc 1.0) (not (f64< u-acc 0.0))
+         (or (not (f64< pd qd)) (f64< u-acc (f64/ pd qd)))))
+
+  ;; Walks p and q together to index rem (4-arg register loop) and returns t iff Leviathan / Chen accepts.
+  (def- sp-accept-hit-p ((ps (list f64)) (qs (list f64)) (rem i64) (u-acc f64)) -> bool
+    (cond
+      ((or (null ps) (null qs)) nil)
+      ((fx= rem 0) (sp-accept-ok-p (car ps) (car qs) u-acc))
+      (t (sp-accept-hit-p (cdr ps) (cdr qs) (fx- rem 1) u-acc))))
+
+  ;; Leviathan / Chen rejection step for ONE draft token d ~ q: accept with probability min(1, p[d] / q[d]) (u_acc is
+  ;; the uniform draw in [0, 1)); on rejection resample from max(0, p - q) / Z with u_res (falling back to p when Z=0).
+  ;; Returns (accepted? . token). The output token is distributed exactly as p (see sp-sample-marginal).
+  (def sp-accept-sample ((p (list f64)) (q (list f64)) (d i64) (u-acc f64) (u-res f64)) -> (pair bool i64)
+    (if (and (fx>= d 0) (sp-accept-hit-p p q d u-acc))
+      (cons t d)
+      (sp-reject p q u-res)))
+  ;; Unnormalized residual max(0, p - q) over finite non-negative weights.
+  (def- sp-residual ((p (list f64)) (q (list f64)) (acc (list f64))) -> (list f64)
+    (if (null p)
+      (reverse acc)
+      (let ((r (f64- (sp-pos (car p)) (if (null q) 0.0 (sp-pos (car q))))))
+        (sp-residual (cdr p) (if (null q) nil (cdr q)) (cons (if (f64> r 0.0) r 0.0) acc)))))
+  ;; Inverse-CDF pick of non-negative finite weights w (any positive scale) at u in [0, 1).
+  (def- sp-pick ((w (list f64)) (u f64)) -> i64
+    (if (null w)
+      -1
+      (sp-pick-go w (f64* (sp-clamp-u u) (sp-pos-sum w 0.0)) 0 0.0 0)))
+  ;; Sum of finite positive weights in xs.
+  (def- sp-pos-sum ((xs (list f64)) (a f64)) -> f64
+    (if (null xs) a (sp-pos-sum (cdr xs) (f64+ a (sp-pos (car xs))))))
+  ;; Walks the cumulative positive weights; the last positive index absorbs rounding.
+  (def- sp-pick-go ((w (list f64)) (target f64) (i i64) (acc f64) (last i64)) -> i64
+    (if (null w)
+      last
+      (let ((wi (sp-pos (car w))))
+        (if (f64> wi 0.0)
+          (let ((nxt (f64+ acc wi)))
+            (if (f64< target nxt) i (sp-pick-go (cdr w) target (fx+ i 1) nxt i)))
+          (sp-pick-go (cdr w) target (fx+ i 1) acc last)))))
+
+  ;; Exact output distribution of sp-accept-sample over a small vocabulary (no randomness): P(x) = q(x) min(1, p(x)/q(x))
+  ;; + (1 - sum_y q(y) min(1, p(y)/q(y))) * residual(x) / Z. Equals p when the rule is lossless.
+  (def sp-sample-marginal ((p (list f64)) (q (list f64))) -> (list f64)
+    (let* ((acc (sp-acc-mass p q nil))
+           (reject (f64- 1.0 (sp-sum acc 0.0)))
+           (res (sp-residual p q nil))
+           (z (sp-sum res 0.0)))
+      (sp-marg-go acc res (if (and (f64> z 0.0) (sp-finite-p z)) (f64/ reject z) 0.0) nil)))
+  ;; Per-token accepted mass q(x) min(1, p(x)/q(x)) = min(p(x), q(x)); missing q entries default to 0.0.
+  (def- sp-acc-mass ((p (list f64)) (q (list f64)) (acc (list f64))) -> (list f64)
+    (if (null p)
+      (reverse acc)
+      (let ((p0 (sp-pos (car p)))
+            (q0 (if (null q) 0.0 (sp-pos (car q)))))
+        (sp-acc-mass (cdr p) (if (null q) nil (cdr q)) (cons (if (f64< p0 q0) p0 q0) acc)))))
+  ;; acc + k * res elementwise.
+  (def- sp-marg-go ((a (list f64)) (r (list f64)) (k f64) (out (list f64))) -> (list f64)
+    (if (null a) (reverse out) (sp-marg-go (cdr a) (cdr r) k (cons (f64+ (car a) (f64* k (car r))) out))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Target (every rank) and draft (rank 0)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opens the TP=4 verify engine of width r (spec=r) with an optional KV dtype ("bf16" | "int8" | "fp8") and marks the
+  ;; session ready (RESET at context 0; every position comes from the verify records). Collective.
+  (def sp-open-target! ((sess rt/RtSession) (pg i64) (r i64) (capacity i64) (weights str) (kv str))
+    -> (pair sym any) (!io !net !try)
+    (let ((o (l3/l3-open-opts! sess pg "full" r capacity 1 weights
+                               (if (equal kv "bf16") (cat "spec=" (str r)) (cat "spec=" (str r) ",kv=" kv)))))
+      (if (eq (car o) 'err) o (l3/l3-reset! sess 0 (zeros r nil)))))
+
+  ;; Loads a HuggingFace Llama-3 draft directory on this session (rank 0) with a single-sequence greedy engine of
+  ;; capacity tokens (lm-mode 'w4 or 'bf16 head) and its captured decode graph: (ok . SpecDraft).
+  (def sp-open-draft! ((sess rt/RtSession) (dir str) (capacity i64) (lm-mode sym)) -> (pair sym any)
+    (!io !fs !fs-ro !net !try)
+    (let ((mr (sv/l3-load-dir! sess dir lm-mode)))
+      (if (eq (car mr) 'err)
+        mr
+        (let ((er (sv/l3-engine-new! sess (cdr mr) 1 capacity (sv/l3-greedy) 'auto t)))
+          (if (eq (car er) 'err)
+            (let ((_f (sv/l3-model-free! sess (cdr mr)))) er)
+            (cons 'ok (make-specdraft (cdr mr) (cdr er))))))))
+
+  ;; Frees the draft engine and model.
+  (def sp-close-draft! ((sess rt/RtSession) (d SpecDraft)) -> bool (!io !net !try)
+    (sv/l3-engine-free! sess (specdraft-engine d))
+    (sv/l3-model-free! sess (specdraft-model d)))
+
+  ;; Raises with a label unless r is (ok . v); returns v.
+  (def- ok! ((what str) (r (pair sym any))) -> any !try
+    (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_70b_spec: " what ": " (str (cdr r))))))
+
+  ;; R copies of 0 (the placeholder record of ranks 1..3).
+  (def- zeros ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+
+  ;; Element i of an i64 list.
+  (def- nth-i ((xs (list i64)) (i i64)) -> i64
+    (if (fx= i 0) (car xs) (nth-i (cdr xs) (fx- i 1))))
+
+  ;; n copies of x.
+  (def- sp-repeat ((x i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (sp-repeat x (fx- n 1) (cons x acc))))
+
+  ;; Drops the first n elements.
+  (def- drop ((xs (list i64)) (n i64)) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) xs (drop (cdr xs) (fx- n 1))))
+
+  ;; One verify: rank 0 sends (p, toks); others placeholders. Returns (us p toks outs) parsed from the reply.
+  (def- verify! ((sess rt/RtSession) (rank i64) (r i64) (p i64) (toks (list i64))) -> (list any) (!io !net !try)
+    (let* ((reply (ok! "verify" (l3/l3-spec! sess (if (fx= rank 0) p 0) (if (fx= rank 0) toks (zeros r nil)))))
+           (us (car reply)) (pb (nth 1 reply)) (rest (drop (cdr (cdr reply)) 0)))
+      (list us pb (sp-take rest r nil) (drop rest r))))
+
+  ;; Pads xs to length n by repeating its last element (the tail rows of a partial prefill chunk).
+  (def- pad-to ((xs (list i64)) (n i64)) -> (list i64)
+    (if (fx>= (length xs) n) xs (pad-to (append xs (list (nth-i xs (fx- (length xs) 1)))) n)))
+
+  ;; Target prefill of prompt as R-wide verify chunks (positions 0 .. L-1): returns (first-token . total-us).
+  ;; Rows past the prompt end are padding whose KV the first decode verify rewrites.
+  (def sp-prefill! ((sess rt/RtSession) (rank i64) (r i64) (prompt (list i64))) -> (pair i64 i64) (!io !net !try)
+    (cond
+      ((fx<= r 0) (error "llama3_70b_spec: sp-prefill! requires r >= 1"))
+      ((null prompt) (error "llama3_70b_spec: sp-prefill! requires non-empty prompt"))
+      (t (sp-prefill-go sess rank r prompt 0 (length prompt) 0 0))))
+  ;; Chunk loop of sp-prefill!.
+  (def- sp-prefill-go ((sess rt/RtSession) (rank i64) (r i64) (rest (list i64)) (p i64) (len i64) (first i64) (us i64))
+    -> (pair i64 i64) (!io !net !try)
+    (if (fx>= p len)
+      (cons first us)
+      (let* ((chunk (sp-take rest r nil))
+             (v (verify! sess rank r p (pad-to chunk r)))
+             (last-row (fx- (length chunk) 1)))
+        (sp-prefill-go sess rank r (drop rest r) (fx+ p r) len (nth-i (nth 3 v) last-row) (fx+ us (nth 0 v))))))
+
+  ;; Draft: feeds token tok at position pos and returns the draft's next token (one captured decode step).
+  (def- draft-step! ((sess rt/RtSession) (d SpecDraft)) -> i64 (!io !fs-ro !net !try)
+    (car (sv/l3-decode-step! sess (specdraft-engine d))))
+
+  ;; Draft: positions p .. p + k - 1 fed with anchor then its own outputs; returns the k drafts d_1 .. d_k.
+  (def- draft-run! ((sess rt/RtSession) (d SpecDraft) (p i64) (anchor i64) (k i64)) -> (list i64) (!io !fs !fs-ro !net !try)
+    (sv/l3-set-ctx! sess (specdraft-engine d) (list p))
+    (sv/l3-set-tokens! sess (specdraft-engine d) (list anchor))
+    (draft-loop! sess d k nil))
+  ;; k decode steps (the engine feeds each argmax back as the next input).
+  (def- draft-loop! ((sess rt/RtSession) (d SpecDraft) (k i64) (acc (list i64))) -> (list i64) (!io !fs-ro !net !try)
+    (if (fx<= k 0) (reverse acc) (draft-loop! sess d (fx- k 1) (cons (draft-step! sess d) acc))))
+
+  ;; Draft catch-up: feeds seq positions dv .. p - 1 it has not processed (after a fully accepted round).
+  (def- draft-catch-up! ((sess rt/RtSession) (d SpecDraft) (seq (list i64)) (dv i64) (p i64)) -> bool
+    (!io !fs !fs-ro !net !try)
+    (if (fx>= dv p)
+      t
+      (progn
+        (sv/l3-set-ctx! sess (specdraft-engine d) (list dv))
+        (sv/l3-set-tokens! sess (specdraft-engine d) (list (nth-i seq dv)))
+        (draft-step! sess d)
+        (draft-catch-up! sess d seq (fx+ dv 1) p))))
+
+  ;; Core speculative generation driver parameterized by prefill, draft-admit, decode-loop, and draft-release hooks.
+  ;; sv/l3-admit! returns (first-token . new-state) and raises on failure; rank 0 with a draft always releases (cdr dp).
+  (def (sp-generate-with! !e)
+    ((rank i64) (r i64) (draft any) (prompt (list i64)) (max-new i64) (stop-ids (list i64))
+     (prefill-fn (fn () (pair i64 i64) !e))
+     (admit-fn (fn () (pair i64 (list any)) !e))
+     (loop-fn (fn ((list i64) i64 i64 (list i64)) (list any) !e))
+     (release-fn (fn ((list any)) (list any) !e))) -> (pair sym any) (!io !try !e)
+    (cond
+      ((fx< r 1) (cons 'err "llama3_70b_spec: r must be >= 1"))
+      ((null prompt) (cons 'err "llama3_70b_spec: prompt must be non-empty"))
+      ((fx< max-new 0) (cons 'err "llama3_70b_spec: max-new must be >= 0"))
+      (t
+       (let* ((pre (funcall prefill-fn))
+              (len (length prompt))
+              (has-draft (and (fx= rank 0) (not (null draft))))
+              ;; sv/l3-admit! returns (first-token . new-state) and raises on failure; it has no status symbol.
+              (dp (if has-draft (funcall admit-fn) (cons 0 nil)))
+              (first (car pre))
+              (t0 (sys-time-ns))
+              (seq0 (append prompt (list first)))
+              (st (sp-truncate (list first) max-new stop-ids))
+              (run (xa-try (lambda ()
+                             (if (cdr st)
+                               (list (car st) 0 0 0)
+                               (funcall loop-fn seq0 len first (car st))))))
+              (dt (fx- (sys-time-ns) t0)))
+         ;; Always release the draft slot on rank 0 so subsequent prompts never leak a busy slot.
+         (if has-draft (funcall release-fn (cdr dp)) nil)
+         (if (eq (at run 0) 'ok)
+           (let ((res (at run 1)))
+             (cons 'ok (list (nth 0 res) (nth 1 res) (nth 2 res) (cdr pre) dt (nth 3 res))))
+           (cons 'err (str (at run 1))))))))
+
+  ;; Greedy speculative generation of up to max-new tokens after prompt (call on every rank; draft only on rank 0,
+  ;; any value elsewhere; nil on rank 0 drafts the anchor repeated, still lossless, e.g. for R-wide chunked prefill).
+  ;; r = K + 1 is the target's verify width. Returns
+  ;; (ok . (tokens rounds accepted-drafts prefill-us decode-ns verify-us)).
+  (def sp-generate! ((sess rt/RtSession) (rank i64) (r i64) (draft any) (prompt (list i64)) (max-new i64)
+                     (stop-ids (list i64))) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((len (length prompt)))
+      (sp-generate-with! rank r draft prompt max-new stop-ids
+                         (lambda () (sp-prefill! sess rank r prompt))
+                         (lambda ()
+                           (sv/l3-admit! sess (specdraft-engine draft) (sv/l3-sched-init (specdraft-engine draft)) 0
+                                         prompt (fx- (sv/l3engine-max-ctx (specdraft-engine draft)) len)))
+                         (lambda ((seq0 (list i64)) (p0 i64) (first i64) (kept (list i64)))
+                           (sp-loop! sess rank r draft seq0 p0 first p0 kept 0 0 0 max-new stop-ids))
+                         (lambda ((st (list any))) (sv/l3-release! sess (specdraft-engine draft) st 0)))))
+
+  ;; Decode rounds: p = position of anchor, dv = positions the draft has processed, out = generated so far.
+  ;; Returns (tokens rounds accepted-drafts verify-us).
+  (def- sp-loop! ((sess rt/RtSession) (rank i64) (r i64) (draft any) (seq (list i64)) (p i64) (anchor i64) (dv i64)
+                  (out (list i64)) (rounds i64) (acc i64) (vus i64) (max-new i64) (stop-ids (list i64)))
+    -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((k (fx- r 1))
+           (drafts (cond
+                     ((not (fx= rank 0)) (zeros k nil))
+                     ((null draft) (sp-repeat anchor k nil))
+                     (t (progn (draft-catch-up! sess draft seq dv p) (draft-run! sess draft p anchor k)))))
+           (v (verify! sess rank r p (cons anchor drafts)))
+           (bc (nth 2 v)) (outs (nth 3 v))
+           (n (sp-accept-greedy (cdr bc) outs))
+           (cut (sp-truncate (sp-accepted-tokens outs n) (fx- max-new (length out)) stop-ids))
+           (out2 (append out (car cut)))
+           (np (fx+ p (fx+ n 1)))
+           (seq2 (append seq (sp-accepted-tokens outs n)))
+           (dv2 (if (fx< (fx+ p (fx+ n 1)) (fx+ p k)) (fx+ p (fx+ n 1)) (fx+ p k))))
+      (if (or (cdr cut) (fx>= (length out2) max-new))
+        (list out2 (fx+ rounds 1) (fx+ acc n) (fx+ vus (nth 0 v)))
+        (sp-loop! sess rank r draft seq2 np (nth-i outs n) dv2 out2 (fx+ rounds 1) (fx+ acc n) (fx+ vus (nth 0 v))
+                  max-new stop-ids)))))

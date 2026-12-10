@@ -1,0 +1,445 @@
+;;; lib/hnsw_core.aln -- Core HNSW data structures, AVX2/NEON SIMD distance kernels, and hardened binary snapshot codec.
+;;;
+;;; 100% pure (`--caps none --strict-types`). All SIMD distances use Alien's bit-identical f32-vec-dot kernel.
+;;; Snapshot decoding validates all dimensions, limits, finite IEEE-754 floats, and graph invariants before allocation.
+
+(module hnsw_core
+  (export HnswMetric metric-to-code code-to-metric
+          HnswConfig make-hnswconfig hnswconfig-p
+          hnswconfig-metric hnswconfig-m hnswconfig-ef-construction hnswconfig-ef-search
+          hnswconfig-seed hnswconfig-limits
+          hnswconfig-with-metric hnswconfig-with-m hnswconfig-with-ef-construction
+          hnswconfig-with-ef-search hnswconfig-with-seed hnswconfig-with-limits
+          default-hnsw-config hnsw-config hnsw-validate-config
+          HnswHit make-hnswhit hnswhit-p hnswhit-id hnswhit-dist hnswhit-score
+          HnswIndex make-hnswindex hnswindex-p
+          hnswindex-cfg hnswindex-metric-code hnswindex-n hnswindex-dim
+          hnswindex-m hnswindex-m0 hnswindex-max-layer hnswindex-entry-point hnswindex-up-slots
+          hnswindex-vecs hnswindex-norms2 hnswindex-inv-norms
+          hnswindex-node-level hnswindex-up-off hnswindex-l0 hnswindex-up
+          vec-norm2 vec-finite? inv-norm-of
+          dist-l2-exact dist-raw dist-to-score dist-worse? dist-better?
+          hnsw-encode hnsw-encode-limits hnsw-decode hnsw-decode-limits)
+  (import result :as res)
+  (import search_limits :as lim)
+  (import ml.bin_codec :as bc)
+
+  ;; Closed union of supported HNSW vector distance metrics.
+  (type HnswMetric (or 'cosine 'ip 'l2))
+
+  ;; HNSW construction and query configuration.
+  (struct HnswConfig
+    (metric HnswMetric)
+    (m i64)
+    (ef-construction i64)
+    (ef-search i64)
+    (seed i64)
+    (limits lim/SearchLimits))
+
+  ;; One vector search result: id, minimized distance, and maximized similarity score.
+  (struct HnswHit
+    (id i64)
+    (dist f64)
+    (score f64))
+
+  ;; Immutable flat-adjacency HNSW index with precomputed norms for SIMD Cosine/IP/L2 evaluation.
+  (struct HnswIndex
+    (cfg HnswConfig)
+    (metric-code i64)
+    (n i64)
+    (dim i64)
+    (m i64)
+    (m0 i64)
+    (max-layer i64)
+    (entry-point i64)
+    (up-slots i64)
+    (vecs (vec f32-vec))
+    (norms2 f64-vec)
+    (inv-norms f64-vec)
+    (node-level i32-vec)
+    (up-off i32-vec)
+    (l0 i32-vec)
+    (up i32-vec))
+
+  ;; Maps HnswMetric symbol to compact integer dispatch code (0=cosine, 1=ip, 2=l2).
+  (def metric-to-code ((m HnswMetric)) -> i64
+    (case m
+      ((cosine) 0)
+      ((ip) 1)
+      ((l2) 2)))
+
+  ;; Maps integer code back to HnswMetric symbol, rejecting unknown codes.
+  (def code-to-metric ((c i64)) -> (res/Result HnswMetric str)
+    (case c
+      ((0) (let (((m HnswMetric) 'cosine)) (res/Ok m)))
+      ((1) (let (((m HnswMetric) 'ip)) (res/Ok m)))
+      ((2) (let (((m HnswMetric) 'l2)) (res/Ok m)))
+      (else (res/Err "hnsw: unknown distance metric code"))))
+
+  ;; Default HNSW configuration (Cosine, M=16, ef-construction=128, ef-search=64, deterministic seed).
+  (def default-hnsw-config () -> HnswConfig
+    (make-hnswconfig 'cosine 16 128 64 20261205 (lim/default-search-limits)))
+
+  ;; Convenience constructor for HnswConfig with default SearchLimits.
+  (def hnsw-config ((metric HnswMetric) (m i64) (ef-c i64) (ef-s i64) (seed i64)) -> HnswConfig
+    (make-hnswconfig metric m ef-c ef-s seed (lim/default-search-limits)))
+
+  ;; Validates HNSW hyperparameters and sanitizes resource limits.
+  (def hnsw-validate-config ((cfg HnswConfig)) -> (res/Result HnswConfig str)
+    (let* ((sl (lim/sanitize-limits (hnswconfig-limits cfg)))
+           (m (hnswconfig-m cfg))
+           (efc (hnswconfig-ef-construction cfg))
+           (efs (hnswconfig-ef-search cfg)))
+      (cond
+        ((or (fx< m 2) (fx> m (lim/searchlimits-max-m sl)))
+         (res/Err "hnsw: M out of allowed range"))
+        ((or (fx< efc 1) (fx> efc (lim/searchlimits-max-ef sl)))
+         (res/Err "hnsw: ef-construction out of allowed range"))
+        ((or (fx< efs 1) (fx> efs (lim/searchlimits-max-ef sl)))
+         (res/Err "hnsw: ef-search out of allowed range"))
+        (t (res/Ok (hnswconfig-with-limits cfg sl))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SIMD Distance Kernels (bit-identical across x86-64 AVX2 and AArch64 NEON)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes squared L2 norm via AVX2/NEON f32-vec-dot (finite iff every lane is finite).
+  (def vec-norm2 ((v f32-vec)) -> f64
+    (f32-vec-dot v v))
+
+  ;; True iff every lane of f32-vec v is finite (neither NaN nor +/-Inf), proved via widened f64 norm2.
+  (def vec-finite? ((v f32-vec)) -> bool
+    (lim/f64-finite? (f32-vec-dot v v)))
+
+  ;; Computes inverse L2 norm 1 / sqrt(n2), returning 0.0 for zero-norm vectors.
+  (def inv-norm-of ((n2 f64)) -> f64
+    (if (f64> n2 0.0) (f64/ 1.0 (f64sqrt n2)) 0.0))
+
+  ;; Exact elementwise squared L2 distance fallback avoiding catastrophic cancellation for near-identical vectors.
+  (def dist-l2-exact ((a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
+    (if (fx>= i dim)
+      acc
+      (let ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
+        (dist-l2-exact a b (fx+ i 1) dim (f64+ acc (f64* d d))))))
+
+  ;; Evaluates minimized distance for metric code (0=cosine, 1=ip, 2=l2) using AVX2/NEON f32-vec-dot.
+  (def dist-raw ((mcode i64) (q f32-vec) (qn2 f64) (qinv f64)
+                 (v f32-vec) (vn2 f64) (vinv f64)) -> f64
+    (cond
+      ((fx= mcode 0)
+       (if (or (f64= qinv 0.0) (f64= vinv 0.0))
+         1.0
+         (f64- 1.0 (f64* (f32-vec-dot q v) (f64* qinv vinv)))))
+      ((fx= mcode 1)
+       (f64- 0.0 (f32-vec-dot q v)))
+      (t
+       (let* ((dot (f32-vec-dot q v))
+              (sum2 (f64+ qn2 vn2))
+              (d2 (f64- sum2 (f64* 2.0 dot))))
+         (if (f64< d2 (f64* 1e-6 sum2))
+           (dist-l2-exact q v 0 (f32-vec-len q) 0.0)
+           d2)))))
+
+  ;; Converts minimized distance to higher-is-better similarity score.
+  (def dist-to-score ((mcode i64) (d f64)) -> f64
+    (if (fx= mcode 0) (f64- 1.0 d) (f64- 0.0 d)))
+
+  ;; True iff (da, ia) is strictly worse (farther, or equal distance with larger id) than (db, ib).
+  (def dist-worse? ((da f64) (ia i64) (db f64) (ib i64)) -> bool
+    (or (f64> da db) (and (f64= da db) (fx> ia ib))))
+
+  ;; True iff (da, ia) is strictly better (closer, or equal distance with smaller id) than (db, ib).
+  (def dist-better? ((da f64) (ia i64) (db f64) (ib i64)) -> bool
+    (or (f64< da db) (and (f64= da db) (fx< ia ib))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hardened Binary Snapshot Codec ("AHNS" v1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Appends all n i32 lanes of v to sb as little-endian u32 words.
+  (def- push-i32-vec! ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (push-i32-vec! v (fx+ i 1) n (strbuf-push-u32! sb (lim/i32-to-u32 (i32-vec-ref v i))))))
+
+  ;; Appends all dim f32 lanes of one vector v into sb as IEEE-754 little-endian u32 bits.
+  (def- push-f32-lanes! ((v f32-vec) (j i64) (dim i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= j dim)
+      sb
+      (push-f32-lanes! v (fx+ j 1) dim (strbuf-push-u32! sb (bc/f32-to-bits (f32-vec-ref v j))))))
+
+  ;; Appends all n vectors into sb.
+  (def- push-all-vecs! ((vs (vec f32-vec)) (i i64) (n i64) (dim i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (push-all-vecs! vs (fx+ i 1) n dim (push-f32-lanes! (vec-ref vs i) 0 dim sb))))
+
+  ;; Computes exact serialized byte length of an HNSW snapshot, or -1 if it exceeds max-b.
+  (def- hnsw-encoded-size ((idx HnswIndex) (max-b i64)) -> i64
+    (let* ((n (hnswindex-n idx))
+           (dim (hnswindex-dim idx))
+           (m (hnswindex-m idx))
+           (m0 (hnswindex-m0 idx))
+           (us (hnswindex-up-slots idx))
+           (hdr 56)
+           (rem (fx- max-b hdr)))
+      (if (or (fx< rem 0)
+              (not (lim/safe-mul-le? n dim (fx/ rem 4)))
+              (not (lim/safe-mul-le? n (fx+ m0 1) (fx/ rem 4)))
+              (not (lim/safe-mul-le? us (fx+ m 1) (fx/ rem 4))))
+        -1
+        (let* ((w-vecs (fx* n dim))
+               (w-l0 (fx* n (fx+ m0 1)))
+               (w-up (fx* us (fx+ m 1)))
+               (w-tot (fx+ (fx+ w-vecs (fxshl n 1)) (fx+ w-l0 w-up))))
+          (if (not (lim/safe-mul-le? w-tot 4 rem))
+            -1
+            (fx+ hdr (fxshl w-tot 2)))))))
+
+  ;; Encodes an HnswIndex into a binary snapshot under limits (never raises).
+  (def hnsw-encode-limits ((idx HnswIndex) (raw-lim lim/SearchLimits)) -> (res/Result str str)
+    (let* ((sl (lim/sanitize-limits raw-lim))
+           (sz (hnsw-encoded-size idx (lim/searchlimits-max-bytes sl))))
+      (if (fx< sz 0)
+        (res/Err "hnsw: encoded snapshot exceeds max-bytes limit")
+        (let* ((cfg (hnswindex-cfg idx))
+               (n (hnswindex-n idx))
+               (dim (hnswindex-dim idx))
+               (m (hnswindex-m idx))
+               (m0 (hnswindex-m0 idx))
+               (us (hnswindex-up-slots idx))
+               (seed (hnswconfig-seed cfg))
+               ((sb !strbuf) (strbuf-new sz))
+               ((sb !strbuf) (strbuf-push-str! sb "AHNS"))
+               ((sb !strbuf) (strbuf-push-u32! sb 1))
+               ((sb !strbuf) (strbuf-push-u32! sb (hnswindex-metric-code idx)))
+               ((sb !strbuf) (strbuf-push-u32! sb n))
+               ((sb !strbuf) (strbuf-push-u32! sb dim))
+               ((sb !strbuf) (strbuf-push-u32! sb m))
+               ((sb !strbuf) (strbuf-push-u32! sb m0))
+               ((sb !strbuf) (strbuf-push-u32! sb (hnswconfig-ef-construction cfg)))
+               ((sb !strbuf) (strbuf-push-u32! sb (hnswconfig-ef-search cfg)))
+               ((sb !strbuf) (strbuf-push-u32! sb (hnswindex-max-layer idx)))
+               ((sb !strbuf) (strbuf-push-u32! sb (lim/i32-to-u32 (hnswindex-entry-point idx))))
+               ((sb !strbuf) (strbuf-push-u32! sb us))
+               ((sb !strbuf) (strbuf-push-u64! sb seed))
+               ((sb !strbuf) (push-all-vecs! (hnswindex-vecs idx) 0 n dim sb))
+               ((sb !strbuf) (push-i32-vec! (hnswindex-node-level idx) 0 n sb))
+               ((sb !strbuf) (push-i32-vec! (hnswindex-up-off idx) 0 n sb))
+               ((sb !strbuf) (push-i32-vec! (hnswindex-l0 idx) 0 (fx* n (fx+ m0 1)) sb))
+               ((sb !strbuf) (push-i32-vec! (hnswindex-up idx) 0 (fx* us (fx+ m 1)) sb)))
+          (res/Ok (strbuf-to-str sb))))))
+
+  ;; Encodes an HnswIndex using the index's configured SearchLimits.
+  (def hnsw-encode ((idx HnswIndex)) -> (res/Result str str)
+    (hnsw-encode-limits idx (hnswconfig-limits (hnswindex-cfg idx))))
+
+  ;; Reads dim finite IEEE-754 f32 entries at off in s into out, rejecting NaN/Inf.
+  (def- read-f32-vec ((s str) (off i64) (j i64) (dim i64) (out !f32-vec)) -> (res/Result f32-vec str)
+    (if (fx>= j dim)
+      (res/Ok out)
+      (let ((bits (bytes-u32-at s (fx+ off (fxshl j 2)))))
+        (if (not (lim/f32-bits-finite? bits))
+          (res/Err "hnsw: non-finite vector entry in snapshot")
+          (read-f32-vec s off (fx+ j 1) dim (f32-vec-set out j (bc/bits-to-f32 bits)))))))
+
+  ;; Decodes all n finite f32 vectors into a list (reversed at end) and computes norms2 / inv-norms.
+  (def- decode-vecs-loop ((s str) (off i64) (i i64) (n i64) (dim i64)
+                          (acc (list f32-vec)) (n2 !f64-vec) (invs !f64-vec))
+                          -> (res/Result (tuple (vec f32-vec) f64-vec f64-vec) str)
+    (if (fx>= i n)
+      (res/Ok (vec (apply vec (reverse acc)) n2 invs))
+      (match (read-f32-vec s (fx+ off (fxshl (fx* i dim) 2)) 0 dim (f32-vec-make dim 0.0))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v)
+         (let* ((sq (vec-norm2 v))
+                (iv (inv-norm-of sq))
+                ((n2-1 !f64-vec) (f64-vec-set n2 i sq))
+                ((invs-1 !f64-vec) (f64-vec-set invs i iv)))
+           (decode-vecs-loop s off (fx+ i 1) n dim (cons v acc) n2-1 invs-1))))))
+
+  ;; Reads n signed 32-bit integers from s starting at off.
+  (def- read-signed-i32-vec ((s str) (off i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      out
+      (read-signed-i32-vec s off (fx+ i 1) n (i32-vec-set out i (lim/u32-to-i32 (bytes-u32-at s (fx+ off (fxshl i 2))))))))
+
+  ;; Marks upper-layer slots [slot..slot+cnt) in used bitmap, rejecting overlaps, then resumes validate-levels.
+  (def- mark-up-slots ((nl i32-vec) (uoff i32-vec) (next-i i64) (n i64) (max-l i64) (us i64)
+                       (slot i64) (cnt i64) (used !u8-vec)) -> (res/Result bool str)
+    (cond
+      ((fx<= cnt 0) (validate-levels nl uoff next-i n max-l us used))
+      ((not (fx= (u8-vec-ref used slot) 0))
+       (res/Err "hnsw: overlapping upper-layer slot offsets"))
+      (t
+       (mark-up-slots nl uoff next-i n max-l us (fx+ slot 1) (fx- cnt 1) (u8-vec-set used slot 1)))))
+
+  ;; Validates node-level and up-off ranges and disjoint upper-layer slot ownership.
+  (def- validate-levels ((nl i32-vec) (uoff i32-vec) (i i64) (n i64) (max-l i64) (us i64)
+                         (used !u8-vec)) -> (res/Result bool str)
+    (if (fx>= i n)
+      (res/Ok t)
+      (let ((lv (i32-vec-ref nl i))
+            (uo (i32-vec-ref uoff i)))
+        (cond
+          ((or (fx< lv 0) (fx> lv max-l)) (res/Err "hnsw: node level out of range"))
+          ((fx= lv 0)
+           (if (not (fx= uo -1))
+             (res/Err "hnsw: layer-0 node must have up-off = -1")
+             (validate-levels nl uoff (fx+ i 1) n max-l us used)))
+          ((or (fx< uo 0) (fx> lv (fx- us uo)))
+           (res/Err "hnsw: upper-layer offset out of bounds"))
+          (t
+           (mark-up-slots nl uoff (fx+ i 1) n max-l us uo lv used))))))
+
+  ;; Checks whether nb already appears in adj[base+1 .. base+k).
+  (def- has-dup-nb? ((adj i32-vec) (base i64) (j i64) (k i64) (nb i64)) -> bool
+    (cond
+      ((fx>= j k) nil)
+      ((fx= (i32-vec-ref adj (fx+ base j)) nb) t)
+      (t (has-dup-nb? adj base (fx+ j 1) k nb))))
+
+  ;; Validates one adjacency list at base with max degree cap, requiring 0 <= nb < n, nb != u, no duplicates, and optional min-lvl.
+  (def- validate-adj-list ((adj i32-vec) (nl i32-vec) (u i64) (n i64) (base i64) (deg i64) (min-lvl i64) (k i64)) -> (res/Result bool str)
+    (if (fx> k deg)
+      (res/Ok t)
+      (let ((nb (i32-vec-ref adj (fx+ base k))))
+        (cond
+          ((or (fx< nb 0) (fx>= nb n)) (res/Err "hnsw: neighbor id out of bounds"))
+          ((fx= nb u) (res/Err "hnsw: self-loop neighbor id"))
+          ((and (fx> min-lvl 0) (fx< (i32-vec-ref nl nb) min-lvl))
+           (res/Err "hnsw: upper-layer neighbor has insufficient level"))
+          ((has-dup-nb? adj base 1 k nb) (res/Err "hnsw: duplicate neighbor id"))
+          (t (validate-adj-list adj nl u n base deg min-lvl (fx+ k 1)))))))
+
+  ;; Validates every node's layer-0 adjacency list in l0.
+  (def- validate-l0 ((l0 i32-vec) (nl i32-vec) (u i64) (n i64) (m0 i64)) -> (res/Result bool str)
+    (if (fx>= u n)
+      (res/Ok t)
+      (let* ((base (fx* u (fx+ m0 1)))
+             (deg (i32-vec-ref l0 base)))
+        (if (or (fx< deg 0) (fx> deg m0))
+          (res/Err "hnsw: layer-0 degree out of bounds")
+          (match (validate-adj-list l0 nl u n base deg 0 1)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _) (validate-l0 l0 nl (fx+ u 1) n m0)))))))
+
+  ;; Validates all upper layers 1..lv for node u.
+  (def- validate-up-node ((up i32-vec) (nl i32-vec) (u i64) (n i64) (m i64) (uo i64) (lvl i64) (lv i64)) -> (res/Result bool str)
+    (if (fx> lvl lv)
+      (res/Ok t)
+      (let* ((slot (fx+ uo (fx- lvl 1)))
+             (base (fx* slot (fx+ m 1)))
+             (deg (i32-vec-ref up base)))
+        (if (or (fx< deg 0) (fx> deg m))
+          (res/Err "hnsw: upper-layer degree out of bounds")
+          (match (validate-adj-list up nl u n base deg lvl 1)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _) (validate-up-node up nl u n m uo (fx+ lvl 1) lv)))))))
+
+  ;; Validates every node's upper-layer adjacency lists in up.
+  (def- validate-up ((up i32-vec) (nl i32-vec) (uoff i32-vec) (u i64) (n i64) (m i64)) -> (res/Result bool str)
+    (if (fx>= u n)
+      (res/Ok t)
+      (let ((lv (i32-vec-ref nl u)))
+        (if (fx<= lv 0)
+          (validate-up up nl uoff (fx+ u 1) n m)
+          (match (validate-up-node up nl u n m (i32-vec-ref uoff u) 1 lv)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _) (validate-up up nl uoff (fx+ u 1) n m)))))))
+
+  ;; Decodes body sections of a pre-validated HNSW snapshot.
+  (def- decode-hnsw-body ((data str) (cfg HnswConfig) (mcode i64) (n i64) (dim i64) (m i64) (m0 i64)
+                          (max-l i64) (ep i64) (us i64)) -> (res/Result HnswIndex str)
+    (let* ((off-vecs 56)
+           (off-nl (fx+ off-vecs (fxshl (fx* n dim) 2)))
+           (off-uo (fx+ off-nl (fxshl n 2)))
+           (off-l0 (fx+ off-uo (fxshl n 2)))
+           (off-up (fx+ off-l0 (fxshl (fx* n (fx+ m0 1)) 2)))
+           (nl (read-signed-i32-vec data off-nl 0 n (i32-vec-make n 0)))
+           (uoff (read-signed-i32-vec data off-uo 0 n (i32-vec-make n -1))))
+      (cond
+        ((and (fx> n 0) (not (fx= (i32-vec-ref nl ep) max-l)))
+         (res/Err "hnsw: entry-point level does not match max-layer"))
+        (t
+         (match (validate-levels nl uoff 0 n max-l us (u8-vec-make us 0))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (let ((l0 (read-signed-i32-vec data off-l0 0 (fx* n (fx+ m0 1)) (i32-vec-make (fx* n (fx+ m0 1)) 0)))
+                  (up (read-signed-i32-vec data off-up 0 (fx* us (fx+ m 1)) (i32-vec-make (fx* us (fx+ m 1)) 0))))
+              (match (validate-l0 l0 nl 0 n m0)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (match (validate-up up nl uoff 0 n m)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok _)
+                    (match (decode-vecs-loop data off-vecs 0 n dim nil (lim/f64-vec-zeros n) (lim/f64-vec-zeros n))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok vt)
+                       (res/Ok (make-hnswindex cfg mcode n dim m m0 max-l ep us
+                                               (at vt 0) (at vt 1) (at vt 2) nl uoff l0 up)))))))))))))))
+
+  ;; Validates HNSW header fields against SearchLimits and exact snapshot byte size before any allocation.
+  (def hnsw-decode-limits ((data str) (raw-lim lim/SearchLimits)) -> (res/Result HnswIndex str)
+    (let* ((sl (lim/sanitize-limits raw-lim))
+           (slen (len data)))
+      (cond
+        ((fx> slen (lim/searchlimits-max-bytes sl)) (res/Err "hnsw: snapshot exceeds max-bytes limit"))
+        ((fx< slen 56) (res/Err "hnsw: truncated header"))
+        ((not (string-eq-at data 0 "AHNS")) (res/Err "hnsw: invalid magic"))
+        ((not (fx= (bytes-u32-at data 4) 1)) (res/Err "hnsw: unsupported format version"))
+        (t
+         (let* ((mcode (bytes-u32-at data 8))
+                (n (bytes-u32-at data 12))
+                (dim (bytes-u32-at data 16))
+                (m (bytes-u32-at data 20))
+                (m0 (bytes-u32-at data 24))
+                (efc (bytes-u32-at data 28))
+                (efs (bytes-u32-at data 32))
+                (max-l (bytes-u32-at data 36))
+                (ep (lim/u32-to-i32 (bytes-u32-at data 40)))
+                (us (bytes-u32-at data 44))
+                (seed-lo (bytes-u32-at data 48))
+                (seed-hi (bytes-u32-at data 52)))
+           (match (code-to-metric mcode)
+             ((res/Err e) (res/Err e))
+             ((res/Ok met)
+              (cond
+                ((fx> n (lim/searchlimits-max-docs sl)) (res/Err "hnsw: num-vectors exceeds limit"))
+                ((or (fx< dim 1) (fx> dim (lim/searchlimits-max-dim sl))) (res/Err "hnsw: dim out of bounds"))
+                ((or (fx< m 2) (fx> m (lim/searchlimits-max-m sl))) (res/Err "hnsw: M out of bounds"))
+                ((not (fx= m0 (fxshl m 1))) (res/Err "hnsw: M0 must equal 2*M"))
+                ((or (fx< efc 1) (fx> efc (lim/searchlimits-max-ef sl))) (res/Err "hnsw: ef-construction out of bounds"))
+                ((or (fx< efs 1) (fx> efs (lim/searchlimits-max-ef sl))) (res/Err "hnsw: ef-search out of bounds"))
+                ((fx> max-l (lim/searchlimits-max-layer sl)) (res/Err "hnsw: max-layer exceeds limit"))
+                ((and (fx= n 0) (or (not (fx= ep -1)) (not (fx= max-l 0)) (not (fx= us 0))))
+                 (res/Err "hnsw: invalid empty-index header"))
+                ((and (fx> n 0) (or (fx< ep 0) (fx>= ep n))) (res/Err "hnsw: entry-point out of bounds"))
+                ((not (lim/safe-mul-le? n (lim/max-i64 max-l 1) 134217720)) (res/Err "hnsw: upper slot count overflow"))
+                ((fx> us (fx* n max-l)) (res/Err "hnsw: up-slots exceeds n * max-layer"))
+                ((not (lim/safe-mul-le? n (fx+ m0 1) (lim/i32-vec-limit)))
+                 (res/Err "hnsw: layer-0 adjacency exceeds i32-vec capacity"))
+                ((not (lim/safe-mul-le? us (fx+ m 1) (lim/i32-vec-limit)))
+                 (res/Err "hnsw: upper-layer adjacency exceeds i32-vec capacity"))
+                (t
+                 (let* ((rem (fx- slen 56))
+                        (wcap (fx/ rem 4)))
+                   (if (or (not (fx= (fxand rem 3) 0))
+                           (not (lim/safe-mul-le? n dim wcap))
+                           (not (lim/safe-mul-le? n (fx+ m0 1) wcap))
+                           (not (lim/safe-mul-le? us (fx+ m 1) wcap)))
+                     (res/Err "hnsw: snapshot byte length mismatch")
+                     (let* ((w-tot (fx+ (fx+ (fx* n dim) (fxshl n 1))
+                                        (fx+ (fx* n (fx+ m0 1)) (fx* us (fx+ m 1)))))
+                            (raw-seed (fxor seed-lo (fxshl (fxand seed-hi 268435455) 32)))
+                            (seed (if (fx>= seed-hi 2147483648)
+                                    (fx- (fx- raw-seed 1152921504606846975) 1)
+                                    raw-seed)))
+                       (if (not (fx= w-tot wcap))
+                         (res/Err "hnsw: snapshot byte length mismatch")
+                         (let ((cfg (make-hnswconfig met m efc efs seed sl)))
+                           (decode-hnsw-body data cfg mcode n dim m m0 max-l ep us)))))))))))))))
+
+  ;; Decodes an HNSW binary snapshot using default SearchLimits.
+  (def hnsw-decode ((data str)) -> (res/Result HnswIndex str)
+    (hnsw-decode-limits data (lim/default-search-limits))))

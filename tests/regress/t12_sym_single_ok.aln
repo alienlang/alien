@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 Feature 4: a quoted symbol literal names a singleton type in a parameter and a return slot.
+(def ack ((m 'get)) -> 'ok 'ok)
+(def name ((s 'ok)) -> str (str s))
+(def main () -> str (name (ack 'get)))

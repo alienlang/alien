@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Two identical literal subpatterns of one variant are a duplicate arm.
+(data Color (Red) (Green) (Blue))
+(data (Opt q) (Some (v q)) (Non))
+(def f (c) (match c ((Some 1) 1) ((Some 1) 2) (_ 3)))
+(def main () (f (Non)))

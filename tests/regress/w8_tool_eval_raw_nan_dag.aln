@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-8 evaluator parity: deep list equal, raw-struct length/elt, NaN map keys, DAG send, case #(...) datum, ADT T-p.
+(struct P1 (a i64))
+(struct P4 (a i64) (b i64) (c i64) (d i64))
+(struct F4 (a f64) (b f64) (c f64) (d f64))
+(struct Pt (x i64) (y i64))
+(data MyT (MkA (x i64)) (MkB (x i64) (y i64)))
+
+;; Erases static type so runtime elt and ADT predicate checks execute identically across AOT and eval.
+(def id (x) x)
+
+;; Builds a flat list of n ones tail-recursively to exercise spine-iterative equal beyond depth 512.
+(def mk-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (= n 0) acc (mk-list (- n 1) (cons 1 acc))))
+
+;; Builds a shared binary cons DAG of depth n with a raw-struct leaf for wire-packing stress.
+(def mk-dag ((n i64) leaf)
+  (if (= n 0)
+    leaf
+    (let ((s (mk-dag (- n 1) leaf)))
+      (cons s s))))
+
+;; Walks n car links down a shared cons DAG to recover the leaf raw struct.
+(def walk-dag ((n i64) x)
+  (if (= n 0) x (walk-dag (- n 1) (car x))))
+
+;; Exercises EVAL-1, EVAL-2, EVAL-3, EVAL-6, EVAL-8, EVAL-9, and EVAL-10 in one deterministic tuple.
+(def main () !actors
+  (let* ((eq-deep (equal (mk-list 600 nil) (mk-list 600 nil)))
+         (lens (list (length (make-P1 1))
+                     (length (make-P4 1 2 3 4))
+                     (length (make-F4 1.0 2.0 3.0 4.0))))
+         (p (id (make-Pt 10 20)))
+         (elts (list (elt p 0) (elt p 1) (elt p 2)))
+         (nan-m (put (map) (f64/ 0.0 0.0) (make-Pt 1 2)))
+         (_s1 (send (self) nan-m))
+         (nan-got (recv))
+         (dag (mk-dag 20 (make-Pt 7 8)))
+         (_s2 (send (self) dag))
+         (dag-x (Pt-x (walk-dag 20 (recv))))
+         (cs (list (case #(1 2) (#(1 2) 'hit-vec) (else 'miss-vec))
+                   (case '__xa_vec_lit (#(1 2) 'hit-sym) (else 'miss-sym))
+                   (case 1 (#(1 2) 'hit-1) (else 'miss-1))))
+         (a (MkA 1))
+         (bad (id (vec (vec-ref a 0) 1 2 3)))
+         (adt-ps (list (MyT-p a) (MyT-p bad))))
+    (list eq-deep lens elts (len nan-got) dag-x cs adt-ps)))

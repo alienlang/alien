@@ -1,0 +1,581 @@
+;;; tests/db/dw_bridge_test.aln -- End-to-end tests for AlienDB <-> AlienDW bridge & live ACR HTAP
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/dw_bridge_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as dbst)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.db_bridge :as dwb)
+(import db.dw_bridge :as br)
+(import testkit :as tk)
+
+;; Print failure diagnostic and return nil when assertion ok is false.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " name)) nil)))
+
+;; Build standard 4-column orders TableSchema (id, region, amount, qty).
+(def- make-orders-schema () -> dbt/TableSchema
+  (dbt/make-tableschema
+    1 "orders" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "region" 'i64 nil "")
+          (dbt/make-coldef "amount" 'i64 t "")
+          (dbt/make-coldef "qty" 'i64 nil ""))
+    nil 'local))
+
+;; Build a mixed-type TableSchema (id: i64, score: f64, tag: str, active: bool).
+(def- make-mixed-schema () -> dbt/TableSchema
+  (dbt/make-tableschema
+    2 "mixed" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "score" 'f64 nil "")
+          (dbt/make-coldef "tag" 'str nil "")
+          (dbt/make-coldef "active" 'bool nil ""))
+    nil 'local))
+
+;; Populate n deterministic orders rows into DbSnap (with occasional NULL amount when with-nulls is true).
+(def- seed-orders-loop ((snap dbst/DbSnap) (i i64) (n i64) (with-nulls bool)) -> dbst/DbSnap
+  (if (fx>= i n)
+    snap
+    (let* ((pk (fx+ i 1))
+           (reg (fxmod i 8))
+           (amt (if (and with-nulls (fx= (fxmod i 11) 0))
+                  (dbt/DbNull)
+                  (dbt/DbInt (fx+ 10 (fxmod (fx* pk 37) 500)))))
+           (qty (fx+ 1 (fxmod pk 10)))
+           (row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt reg) amt (dbt/DbInt qty))))
+           (s2 (res/result-unwrap-or (dbst/db-snap-put snap 1 row) snap)))
+      (seed-orders-loop s2 (fx+ i 1) n with-nulls))))
+
+;; Extract all rows from a DwTable as a list of (pvec DwVal) for bit-exact verification.
+(def- extract-chunk-rows ((sc dws/DwSchema) (ch dwc/DwChunk) (r i64) (n i64) (acc (list (pvec dws/DwVal))))
+    -> (list (pvec dws/DwVal))
+  (if (fx>= r n)
+    acc
+    (let ((row (extract-one-row sc (dwc/dwchunk-cols ch) r 0 (dws/dw-schema-col-count sc) (pvec-empty))))
+      (extract-chunk-rows sc ch (fx+ r 1) n (cons row acc)))))
+
+;; Extract one row r across columns [c..nc) from DwColChunk pvec.
+(def- extract-one-row ((sc dws/DwSchema) (cols (pvec dwc/DwColChunk)) (r i64) (c i64) (nc i64)
+                       (acc (pvec dws/DwVal))) -> (pvec dws/DwVal)
+  (if (fx>= c nc)
+    acc
+    (let ((ty (dws/dwcoldef-type (pvec-ref (dws/dwschema-cols sc) c))))
+      (extract-one-row sc cols r (fx+ c 1) nc (pvec-push acc (dwc/dw-col-val-at ty (pvec-ref cols c) r))))))
+
+;; Extract all rows across chunks [ci..nc).
+(def- extract-chunks-rows ((sc dws/DwSchema) (chs (pvec dwc/DwChunk)) (ci i64) (nc i64)
+                           (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+  (if (fx>= ci nc)
+    acc
+    (let ((ch (pvec-ref chs ci)))
+      (extract-chunks-rows sc chs (fx+ ci 1) nc
+                           (extract-chunk-rows sc ch 0 (dwc/dwchunk-rows ch) acc)))))
+
+;; Extract all rows across stripes [si..ns) of a DwTable.
+(def- dw-table->rows ((tbl dwc/DwTable)) -> (list (pvec dws/DwVal))
+  (let* ((sc (dwc/dwtable-schema tbl))
+         (stripes (dwc/dwtable-stripes tbl)))
+    (reverse (extract-stripes-rows sc stripes 0 (pvec-len stripes) nil))))
+
+;; Fold stripes [si..ns) into accumulated row list.
+(def- extract-stripes-rows ((sc dws/DwSchema) (stripes (pvec dwc/DwStripe)) (si i64) (ns i64)
+                            (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+  (if (fx>= si ns)
+    acc
+    (let ((chs (dwc/dwstripe-chunks (pvec-ref stripes si))))
+      (extract-stripes-rows sc stripes (fx+ si 1) ns
+                            (extract-chunks-rows sc chs 0 (pvec-len chs) acc)))))
+
+;; Build a map of pk -> (pvec DwVal) from a DwTable row list for order-independent comparison.
+(def- dw-rows->pk-map ((rows (list (pvec dws/DwVal))) (m (map i64 (pvec dws/DwVal))))
+    -> (map i64 (pvec dws/DwVal))
+  (if (null rows)
+    m
+    (let* ((r (car rows))
+           (pk (match (pvec-ref r 0) ((dws/DwValI64 x) x) (_ -1))))
+      (dw-rows->pk-map (cdr rows) (put m pk r)))))
+
+;; Compare one DbRow against a DwVal row cell-by-cell.
+(def- dbrow-eq-dwrow-loop ((vs (vec dbt/DbVal)) (dw (pvec dws/DwVal)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((ok (match (at vs i)
+                (dbt/DbNull (dws/dw-val-null-p (pvec-ref dw i)))
+                ((dbt/DbInt x) (match (pvec-ref dw i) ((dws/DwValI64 y) (fx= x y)) (_ nil)))
+                ((dbt/DbReal x) (match (pvec-ref dw i) ((dws/DwValF64 y) (f64= x y)) (_ nil)))
+                ((dbt/DbText x) (match (pvec-ref dw i) ((dws/DwValStr y) (equal x y)) (_ nil)))
+                ((dbt/DbBool x) (match (pvec-ref dw i) ((dws/DwValBool y) (eq x y)) (_ nil)))
+                ((dbt/DbBytes x) (match (pvec-ref dw i) ((dws/DwValBytes y) (equal x y)) (_ nil))))))
+      (if ok (dbrow-eq-dwrow-loop vs dw (fx+ i 1) n) nil))))
+
+;; Verify every DbRow in db-rows appears identically in dw-map with matching total row count.
+(def- dbrows-match-dwmap-loop ((db-rows (list dbt/DbRow)) (dw-map (map i64 (pvec dws/DwVal)))) -> bool
+  (if (null db-rows)
+    t
+    (let* ((r (car db-rows))
+           (pk (dbt/dbrow-pk r))
+           (dw (get dw-map pk)))
+      (if (and (not (null dw))
+               (fx= (len (dbt/dbrow-vals r)) (pvec-len dw))
+               (dbrow-eq-dwrow-loop (dbt/dbrow-vals r) dw 0 (len (dbt/dbrow-vals r))))
+        (dbrows-match-dwmap-loop (cdr db-rows) dw-map)
+        nil))))
+
+;; Check bit-exact row-for-row parity between a DwTable and live AlienDB DbSnap table.
+(def- dw-matches-dbsnap-p ((tbl dwc/DwTable) (snap dbst/DbSnap) (tid i64)) -> bool
+  (let* ((db-rows (dbst/db-snap-all-rows snap tid))
+         (dw-rows (dw-table->rows tbl))
+         (dw-map (dw-rows->pk-map dw-rows (map))))
+    (and (fx= (dwc/dwtable-total-rows tbl) (len db-rows))
+         (fx= (len dw-rows) (len db-rows))
+         (fx= (len dw-map) (len db-rows))
+         (dbrows-match-dwmap-loop db-rows dw-map))))
+
+;; Compute reference GROUP BY region SUM(amount) directly over live AlienDB DbSnap rows.
+(def- ref-group-sums-loop ((rows (list dbt/DbRow)) (gcol i64) (vcol i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (null rows)
+    m
+    (let* ((vs (dbt/dbrow-vals (car rows)))
+           (g (match (at vs gcol) ((dbt/DbInt x) x) (_ -1)))
+           (v (match (at vs vcol) ((dbt/DbInt x) x) (_ 0)))
+           (cur (if (has m g) (get m g) 0)))
+      (ref-group-sums-loop (cdr rows) gcol vcol (put m g (fx+ cur v))))))
+
+;; Check that htap-query-sum-by-group output matches reference map exactly.
+(def- group-pairs-match-ref-p ((pairs (list (pair dws/DwVal dws/DwVal))) (ref (map i64 i64))) -> bool
+  (and (fx= (len pairs) (len ref))
+       (group-pairs-check-loop pairs ref)))
+
+;; Verify each (DwValI64 g . DwValI64 s) pair against ref map.
+(def- group-pairs-check-loop ((pairs (list (pair dws/DwVal dws/DwVal))) (ref (map i64 i64))) -> bool
+  (if (null pairs)
+    t
+    (let* ((pr (car pairs))
+           (g (match (car pr) ((dws/DwValI64 x) x) (_ -999999)))
+           (s (match (cdr pr) ((dws/DwValI64 x) x) (_ -999999))))
+      (if (and (has ref g) (fx= (get ref g) s))
+        (group-pairs-check-loop (cdr pairs) ref)
+        nil))))
+
+;; Compute reference COUNT(*) WHERE lo <= col <= hi directly over AlienDB DbSnap rows.
+(def- ref-count-where-loop ((rows (list dbt/DbRow)) (fcol i64) (lo i64) (hi i64) (acc i64)) -> i64
+  (if (null rows)
+    acc
+    (let* ((v (at (dbt/dbrow-vals (car rows)) fcol))
+           (hit (match v ((dbt/DbInt x) (and (fx>= x lo) (fx<= x hi))) (_ nil))))
+      (ref-count-where-loop (cdr rows) fcol lo hi (if hit (fx+ acc 1) acc)))))
+
+;; 1. Test db-colseg->dw-stripe and db-snap->dw-table-fast (zero-copy, nullable, hybrid, fallback).
+(def- test-fast-columnar-handoff () -> bool !io
+  (let* ((s0 (res/result-unwrap-or (dbst/db-create-table (dbst/db-empty-snap "0123456789abcdef") (make-orders-schema))
+                                   (dbst/db-empty-snap "0123456789abcdef")))
+         (s1 (seed-orders-loop s0 0 120 t))
+         ;; Fallback path (no ColSegments materialized yet)
+         (fb-res (br/db-snap->dw-table-fast s1 1))
+         ;; Materialize ColSegments for columns 1, 2, 3
+         (s2 (res/result-unwrap-or (dbst/db-ensure-col-segment s1 1 1) s1))
+         (s3 (res/result-unwrap-or (dbst/db-ensure-col-segment s2 1 2) s2))
+         (s4 (res/result-unwrap-or (dbst/db-ensure-col-segment s3 1 3) s3))
+         ;; Zero-copy ColSegment fast path
+         (fast-res (br/db-snap->dw-table-fast s4 1))
+         ;; Reference dw-db-ingest-snap
+         (ref-res (dwb/dw-db-ingest-snap (dws/dw-sbbf-make-table) s4 "orders"))
+         ;; Direct db-colseg->dw-stripe test (2-column schema: pk + amount with NULLs)
+         (seg2 (res/result-unwrap-or (dbst/db-build-col-segment s4 1 2)
+                                     (dbst/make-colsegment "" 1 0 2 (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0))))
+         (sc2 (res/result-unwrap-or
+                (dws/dw-make-schema "orders_amt"
+                                    (dws/dw-pvec-from-list (list (dws/make-dwcoldef "id" (dws/DwI64) nil)
+                                                                 (dws/make-dwcoldef "amount" (dws/DwI64) t)))
+                                    (dws/dw-pvec-from-list (list 0)))
+                (dws/make-dwschema "" (pvec-empty) (pvec-empty) 0)))
+         (st-res (br/db-colseg->dw-stripe sc2 seg2))
+         ;; Hybrid table with ColSegment on col 0 + non-i64 cols (f64, str, bool)
+         (m0 (res/result-unwrap-or (dbst/db-create-table (dbst/db-empty-snap "fedcba9876543210") (make-mixed-schema))
+                                   (dbst/db-empty-snap "fedcba9876543210")))
+         (m1 (res/result-unwrap-or (dbst/db-snap-put m0 2 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbReal 3.5) (dbt/DbText "alpha") (dbt/DbBool t)))) m0))
+         (m2 (res/result-unwrap-or (dbst/db-snap-put m1 2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbReal 7.25) (dbt/DbText "beta") (dbt/DbBool nil)))) m1))
+         (m3 (res/result-unwrap-or (dbst/db-ensure-col-segment m2 2 0) m2))
+         (mix-res (br/db-snap->dw-table-fast m3 2)))
+    (and (chk "fast-fallback-ok" (res/ok-p fb-res))
+         (chk "fast-colseg-ok" (res/ok-p fast-res))
+         (chk "ref-ingest-ok" (res/ok-p ref-res))
+         (chk "fast-matches-dbsnap-exact"
+              (match fast-res ((res/Ok tbl) (dw-matches-dbsnap-p tbl s4 1)) ((res/Err _) nil)))
+         (chk "fallback-matches-dbsnap-exact"
+              (match fb-res ((res/Ok tbl) (dw-matches-dbsnap-p tbl s1 1)) ((res/Err _) nil)))
+         (chk "ref-matches-dbsnap-exact"
+              (match ref-res ((res/Ok pr) (dw-matches-dbsnap-p (car pr) s4 1)) ((res/Err _) nil)))
+         (chk "colseg-to-stripe-ok-and-zone"
+              (match st-res
+                ((res/Ok st)
+                 (let ((zm-pk (pvec-ref (dwc/dwstripe-zones st) 0))
+                       (zm-amt (pvec-ref (dwc/dwstripe-zones st) 1)))
+                   (and (fx= (dwc/dwstripe-rows st) 120)
+                        (match zm-pk ((dwc/IntZone mn mx nn nc _) (and (fx= mn 1) (fx= mx 120) (fx= nn 120) (fx= nc 0))) (_ nil))
+                        (match zm-amt ((dwc/IntZone _ _ nn nc _) (and (fx= (fx+ nn nc) 120) (fx> nc 0))) (_ nil)))))
+                ((res/Err _) nil)))
+         (chk "hybrid-mixed-types-exact"
+              (match mix-res ((res/Ok tbl) (dw-matches-dbsnap-p tbl m3 2)) ((res/Err _) nil))))))
+
+;; Execute one transaction on DbEngine and apply its translated DwCdcTx to HtapView.
+(def- exec-and-bridge-txn ((eng dbst/DbEngine) (view br/HtapView)
+                           (body (fn (dbst/DbTxn) (res/Result (pair dbst/DbTxn bool) dbt/DbErr))))
+    -> (res/Result (pair dbst/DbEngine br/HtapView) str)
+  (let ((prev-tx (dbst/dbsnap-tx-id (dbst/dbengine-snap eng))))
+    (match (dbst/db-exec-txn eng body)
+      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+      ((res/Ok tup)
+       (let* ((eng2 (vec-ref tup 0))
+              (ops (vec-ref tup 2))
+              (new-tx (dbst/dbsnap-tx-id (dbst/dbengine-snap eng2)))
+              (cdc-tx (br/db-cdc-events->dw-tx prev-tx new-tx ops)))
+         (match (br/htap-apply-cdc-tx view cdc-tx)
+           ((res/Err de) (res/Err (dws/dw-err-msg de)))
+           ((res/Ok view2) (res/Ok (cons eng2 view2)))))))))
+
+;; Helper to build an orders DbRow.
+(def- mk-order ((pk i64) (reg i64) (amt i64) (qty i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt reg) (dbt/DbInt amt) (dbt/DbInt qty))))
+
+;; 2. Test multi-transaction CDC stream (Put, Update, Delete, Del+Reinsert, Put+Del, fence errors, compaction).
+(def- test-cdc-stream-and-htap-queries () -> bool !io
+  (let* ((e0 (dbst/db-empty-engine "0123456789abcdef" 100000))
+         ;; Tx 1: create table & seed 20 baseline rows
+         (r1 (dbst/db-exec-txn e0
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-create-table tx (make-orders-schema))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (seed-txn-loop tx1 1 20))))))
+         (e1 (match r1 ((res/Ok tup) (vec-ref tup 0)) ((res/Err _) e0)))
+         ;; Materialize ColSegments on baseline snap and open HtapView
+         (bs0 (dbst/dbengine-snap e1))
+         (bs1 (res/result-unwrap-or (dbst/db-ensure-col-segment bs0 1 1) bs0))
+         (bs2 (res/result-unwrap-or (dbst/db-ensure-col-segment bs1 1 2) bs1))
+         (bs3 (res/result-unwrap-or (dbst/db-ensure-col-segment bs2 1 3) bs2))
+         (v0 (match (br/htap-open bs3 1) ((res/Ok v) v) ((res/Err _) (br/make-htapview 1 1 1 0 (dwc/dw-table-from-stripes (dws/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty)) nil (pvec-empty) 0))))
+         ;; Tx 2: Insert new rows pk=21, 22
+         (p2 (exec-and-bridge-txn e1 v0
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-put tx 1 (mk-order 21 3 500 5))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (match (dbst/db-txn-put tx1 1 (mk-order 22 4 600 6))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx2) (res/Ok (cons tx2 t)))))))))
+         (e2 (match p2 ((res/Ok pr) (car pr)) ((res/Err _) e1)))
+         (v2 (match p2 ((res/Ok pr) (cdr pr)) ((res/Err _) v0)))
+         ;; Tx 3: Update base row pk=5 and delta row pk=21
+         (p3 (exec-and-bridge-txn e2 v2
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-put tx 1 (mk-order 5 2 999 9))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (match (dbst/db-txn-put tx1 1 (mk-order 21 3 777 7))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx2) (res/Ok (cons tx2 t)))))))))
+         (e3 (match p3 ((res/Ok pr) (car pr)) ((res/Err _) e2)))
+         (v3 (match p3 ((res/Ok pr) (cdr pr)) ((res/Err _) v2)))
+         ;; Tx 4: Delete base row pk=10 and delta row pk=22
+         (p4 (exec-and-bridge-txn e3 v3
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-del tx 1 10)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (match (dbst/db-txn-del tx1 1 22)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx2) (res/Ok (cons tx2 t)))))))))
+         (e4 (match p4 ((res/Ok pr) (car pr)) ((res/Err _) e3)))
+         (v4 (match p4 ((res/Ok pr) (cdr pr)) ((res/Err _) v3)))
+         ;; Tx 5: Delete + Re-insert pk=3 in SAME tx, AND Put + Delete pk=25 in SAME tx!
+         (p5 (exec-and-bridge-txn e4 v4
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-del tx 1 3)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (match (dbst/db-txn-put tx1 1 (mk-order 3 7 888 8))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx2)
+                       (match (dbst/db-txn-put tx2 1 (mk-order 25 1 123 1))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok tx3)
+                          (match (dbst/db-txn-del tx3 1 25)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok tx4) (res/Ok (cons tx4 t)))))))))))))
+         (e5 (match p5 ((res/Ok pr) (car pr)) ((res/Err _) e4)))
+         (v5 (match p5 ((res/Ok pr) (cdr pr)) ((res/Err _) v4)))
+         ;; Fence checks: gap tx (prev=99, tx=100) MUST be rejected; duplicate tx (tx=5) MUST be idempotent!
+         (gap-res (br/htap-apply-cdc-tx v5 (br/db-cdc-events->dw-tx 99 100 (list (dbst/TxnDel 1 999)))))
+         (dup-res (br/htap-apply-cdc-tx v5 (br/db-cdc-events->dw-tx 4 5 (list (dbst/TxnDel 1 999)))))
+         ;; Materialize & verify row-for-row against live DbSnap!
+         (mat5 (br/htap-materialize-dw v5))
+         (snap5 (dbst/dbengine-snap e5))
+         ;; Vectorized GROUP BY region SUM(amount) and COUNT(*) WHERE amount BETWEEN 100 AND 900
+         (agg5 (br/htap-query-sum-by-group v5 1 2))
+         (cnt5 (br/htap-query-count-where v5 2 100 900))
+         (ref-rows (dbst/db-snap-all-rows snap5 1))
+         (ref-agg (ref-group-sums-loop ref-rows 1 2 (map)))
+         (ref-cnt (ref-count-where-loop ref-rows 2 100 900 0))
+         ;; Compact v5, apply Tx 6, and verify again!
+         (vc5 (res/result-unwrap-or (br/htap-compact v5) v5))
+         (p6 (exec-and-bridge-txn e5 vc5
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-put tx 1 (mk-order 1 0 4242 2))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1) (res/Ok (cons tx1 t)))))))
+         (e6 (match p6 ((res/Ok pr) (car pr)) ((res/Err _) e5)))
+         (v6 (match p6 ((res/Ok pr) (cdr pr)) ((res/Err _) vc5)))
+         (mat6 (br/htap-materialize-dw v6)))
+    (and (chk "cdc-tx2-ok" (res/ok-p p2))
+         (chk "cdc-tx3-ok" (res/ok-p p3))
+         (chk "cdc-tx4-ok" (res/ok-p p4))
+         (chk "cdc-tx5-ok" (res/ok-p p5))
+         (chk "cdc-gap-rejected"
+              (match gap-res ((res/Err (dws/DwErrCdcGap _)) t) (_ nil)))
+         (chk "cdc-duplicate-idempotent"
+              (match dup-res ((res/Ok vd) (fx= (br/htapview-last-tx-id vd) (br/htapview-last-tx-id v5))) (_ nil)))
+         (chk "cdc-mat5-matches-dbsnap-row-for-row"
+              (match mat5 ((res/Ok tbl) (dw-matches-dbsnap-p tbl snap5 1)) ((res/Err _) nil)))
+         (chk "cdc-agg5-matches-ref"
+              (match agg5 ((res/Ok pairs) (group-pairs-match-ref-p pairs ref-agg)) ((res/Err _) nil)))
+         (chk "cdc-count-where-matches-ref"
+              (match cnt5 ((res/Ok c) (fx= c ref-cnt)) ((res/Err _) nil)))
+         (chk "cdc-post-compact-tx6-matches-dbsnap"
+              (match mat6 ((res/Ok tbl) (dw-matches-dbsnap-p tbl (dbst/dbengine-snap e6) 1)) ((res/Err _) nil))))))
+
+;; Seed rows [i..n] into a DbTxn.
+(def- seed-txn-loop ((tx dbst/DbTxn) (i i64) (n i64)) -> (res/Result (pair dbst/DbTxn bool) dbt/DbErr)
+  (if (fx> i n)
+    (res/Ok (cons tx t))
+    (match (dbst/db-txn-put tx 1 (mk-order i (fxmod i 4) (fx* i 10) (fx+ 1 (fxmod i 5))))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx1) (seed-txn-loop tx1 (fx+ i 1) n)))))
+
+;; Concurrent OLTP writer actor pushing n-txs transactions to both local DbEngine and HTAP actor.
+(def- oltp-writer-loop ((eng dbst/DbEngine) (apid (pid br/HtapCmd)) (i i64) (n i64) (ok bool))
+    -> (pair dbst/DbEngine bool) !actors
+  (if (fx>= i n)
+    (cons eng ok)
+    (let* ((prev-tx (dbst/dbsnap-tx-id (dbst/dbengine-snap eng)))
+           (pk (fx+ 1 (fxmod (fx* i 7) 40)))
+           (reg (fxmod i 4))
+           (amt (fx+ 100 (fx* i 3)))
+           (res (dbst/db-exec-txn eng
+                  (lambda ((tx dbst/DbTxn))
+                    (if (fx= (fxmod i 9) 0)
+                      (match (dbst/db-txn-del tx 1 pk)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx1) (res/Ok (cons tx1 t))))
+                      (match (dbst/db-txn-put tx 1 (mk-order pk reg amt 1))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx1) (res/Ok (cons tx1 t)))))))))
+      (match res
+        ((res/Err _) (oltp-writer-loop eng apid (fx+ i 1) n nil))
+        ((res/Ok tup)
+         (let* ((eng2 (vec-ref tup 0))
+                (ops (vec-ref tup 2))
+                (new-tx (dbst/dbsnap-tx-id (dbst/dbengine-snap eng2)))
+                (cdc (br/db-cdc-events->dw-tx prev-tx new-tx ops))
+                (push-ok (res/ok-p (br/htap-actor-push-cdc apid cdc))))
+           (oltp-writer-loop eng2 apid (fx+ i 1) n (and ok push-ok))))))))
+
+;; Completion message sent by concurrent writer and reader test actors.
+(data HtapTestDone
+  (WriterDone (eng dbst/DbEngine) (ok bool))
+  (ReaderDone (ok bool)))
+
+;; Spawned OLTP writer entry sending final WriterDone back to coordinator.
+(def- oltp-writer-entry ((eng dbst/DbEngine) (apid (pid br/HtapCmd)) (n i64)
+                         (reply-to (pid HtapTestDone))) -> bool !actors
+  (let* ((res (oltp-writer-loop eng apid 0 n t))
+         (_ (send reply-to (WriterDone (car res) (cdr res)))))
+    t))
+
+;; Concurrent OLAP reader actor running n-queries rollups while OLTP writes stream in.
+(def- olap-reader-loop ((apid (pid br/HtapCmd)) (i i64) (n i64) (ok bool)) -> bool !actors
+  (if (fx>= i n)
+    ok
+    (let ((q-ok (res/ok-p (br/htap-actor-query-agg apid 1 2))))
+      (olap-reader-loop apid (fx+ i 1) n (and ok q-ok)))))
+
+;; Spawned OLAP reader entry reporting ReaderDone back to coordinator.
+(def- olap-reader-entry ((apid (pid br/HtapCmd)) (n i64) (reply-to (pid HtapTestDone))) -> bool !actors
+  (let* ((ok (olap-reader-loop apid 0 n t))
+         (_ (send reply-to (ReaderDone ok))))
+    t))
+
+;; Collect both WriterDone and ReaderDone replies in any completion order.
+(def- await-both-done ((rem i64) (eng dbst/DbEngine) (w-ok bool) (r-ok bool))
+    -> (tuple dbst/DbEngine bool bool) !actors
+  (if (fx<= rem 0)
+    (vec eng w-ok r-ok)
+    (recv-match
+      ((WriterDone e2 ok) (await-both-done (fx- rem 1) e2 ok r-ok))
+      ((ReaderDone ok) (await-both-done (fx- rem 1) eng w-ok ok))
+      ((:after 10000) (vec eng nil nil)))))
+
+;; Build a 3-column (id, nullable region, amount) schema for dense GROUP BY parity checks.
+(def- make-dense-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "dense" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "region" 'i64 t "")
+          (dbt/make-coldef "amount" 'i64 nil ""))
+    nil 'local))
+
+;; Put (region . amount) rows with pks 1.. into table 1 of snap.
+(def- seed-dense-loop ((snap dbst/DbSnap) (rows (list (pair dbt/DbVal i64))) (pk i64)) -> dbst/DbSnap
+  (if (null rows)
+    snap
+    (let ((row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (car (car rows)) (dbt/DbInt (cdr (car rows)))))))
+      (seed-dense-loop (res/result-unwrap-or (dbst/db-snap-put snap 1 row) snap) (cdr rows) (fx+ pk 1)))))
+
+;; Run GROUP BY region SUM(amount) over rows through htap-open and htap-query-sum-by-group.
+(def- dense-query ((rows (list (pair dbt/DbVal i64)))) -> (res/Result (list (pair dws/DwVal dws/DwVal)) dws/DwErr)
+  (let* ((s0 (res/result-unwrap-or (dbst/db-create-table (dbst/db-empty-snap "abcdef0123456789") (make-dense-schema))
+                                   (dbst/db-empty-snap "abcdef0123456789")))
+         (s1 (seed-dense-loop s0 rows 1)))
+    (match (br/htap-open s1 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok v) (br/htap-query-sum-by-group v 1 2)))))
+
+;; Drop the group whose key is the far DwValI64 marker used to force the general path.
+(def- drop-far-group ((ps (list (pair dws/DwVal dws/DwVal))) (acc (list (pair dws/DwVal dws/DwVal))))
+    -> (list (pair dws/DwVal dws/DwVal))
+  (cond
+    ((null ps) (reverse acc))
+    ((match (car (car ps)) ((dws/DwValI64 g) (fx= g 5000)) (_ nil)) (drop-far-group (cdr ps) acc))
+    (t (drop-far-group (cdr ps) (cons (car ps) acc)))))
+
+;; True when the dense-eligible query on rows equals the general path forced by an extra key-5000 row.
+(def- dense-matches-general-p ((rows (list (pair dbt/DbVal i64)))) -> bool
+  (let ((dense (dense-query rows))
+        (general (dense-query (append rows (list (cons (dbt/DbInt 5000) 1))))))
+    (match dense
+      ((res/Ok dps) (match general ((res/Ok gps) (equal dps (drop-far-group gps nil))) (_ nil)))
+      ((res/Err (dws/DwErrOverflow _)) (match general ((res/Err (dws/DwErrOverflow _)) t) (_ nil)))
+      (_ nil))))
+
+;; True when res is the exact general-path DwErrOverflow for an out-of-range integer SUM.
+(def- sum-overflow-p ((res (res/Result (list (pair dws/DwVal dws/DwVal)) dws/DwErr))) -> bool
+  (match res ((res/Err (dws/DwErrOverflow _)) t) (_ nil)))
+
+;; 2b. Dense DirectArray GROUP BY must match the general path: 61-bit SUM overflow is DwErrOverflow (never
+;; a wrapped sum), a cancelling transient overflow is exact, and NULL group keys form their own group.
+(def- test-dense-group-sum-parity () -> bool !io
+  (let* ((big 576460752303423488)
+         (r0 (dbt/DbInt 0))
+         (ov (list (cons r0 big) (cons r0 big)))
+         (neg (list (cons r0 (fx- 0 big)) (cons r0 (fx- 0 big)) (cons r0 -1)))
+         (cancel (list (cons r0 big) (cons r0 big) (cons r0 (fx- 0 big))))
+         (nulls (list (cons r0 10) (cons (dbt/DbNull) 20) (cons (dbt/DbInt 3) 5) (cons (dbt/DbNull) 7)))
+         (cancel-res (dense-query cancel))
+         (null-res (dense-query nulls))
+         (c1 (chk "dense-sum-overflow-is-dwerr" (sum-overflow-p (dense-query ov))))
+         (c2 (chk "dense-sum-underflow-is-dwerr" (sum-overflow-p (dense-query neg))))
+         (c3 (chk "dense-overflow-matches-general" (dense-matches-general-p ov)))
+         (c4 (chk "dense-cancelling-transient-overflow-exact"
+                  (match cancel-res
+                    ((res/Ok ps) (equal ps (list (cons (dws/DwValI64 0) (dws/DwValI64 big)))))
+                    (_ nil))))
+         (c5 (chk "dense-cancel-matches-general" (dense-matches-general-p cancel)))
+         (c6 (chk "dense-null-group-present"
+                  (match null-res
+                    ((res/Ok ps) (and (fx= (len ps) 3)
+                                      (equal (cdr (nth 2 ps)) (dws/DwValI64 27))
+                                      (dws/dw-val-null-p (car (nth 2 ps)))))
+                    (_ nil))))
+         (c7 (chk "dense-null-group-matches-general" (dense-matches-general-p nulls)))
+         (c8 (chk "dense-plain-matches-general"
+                  (dense-matches-general-p (list (cons r0 4) (cons (dbt/DbInt 7) 9) (cons r0 -2)
+                                                 (cons (dbt/DbInt 4095) 1)))))
+         ;; Zone-proven safe stripe (|v| <= (2^60 - 1) / rows) and the checked edge summing to exactly 2^60 - 1.
+         (edge (list (cons r0 (fx- big 1)) (cons r0 big)))
+         (safe (list (cons r0 (fx- big 1)) (cons r0 (fx- big 1))))
+         (c9 (chk "dense-checked-edge-sums-to-i61-max"
+                  (match (dense-query edge)
+                    ((res/Ok ps) (equal ps (list (cons (dws/DwValI64 0) (dws/DwValI64 1152921504606846975)))))
+                    (_ nil))))
+         (c10 (chk "dense-safe-stripe-exact"
+                   (match (dense-query safe)
+                     ((res/Ok ps) (equal ps (list (cons (dws/DwValI64 0) (dws/DwValI64 1152921504606846974)))))
+                     (_ nil))))
+         (c11 (chk "dense-edge-and-safe-match-general"
+                   (and (dense-matches-general-p edge) (dense-matches-general-p safe)))))
+    (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11)))
+
+;; 3. Test live --acr HTAP background actor with concurrent OLTP writer + OLAP reader.
+(def- test-acr-htap-actor () -> bool (!io !actors)
+  (let* ((e0 (dbst/db-empty-engine "1111222233334444" 100000))
+         (r1 (dbst/db-exec-txn e0
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-create-table tx (make-orders-schema))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1) (seed-txn-loop tx1 1 30))))))
+         (e1 (match r1 ((res/Ok tup) (vec-ref tup 0)) ((res/Err _) e0)))
+         (v0 (match (br/htap-open (dbst/dbengine-snap e1) 1)
+               ((res/Ok v) v)
+               ((res/Err _) (br/make-htapview 1 1 1 0 (dwc/dw-table-from-stripes (dws/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty)) nil (pvec-empty) 0))))
+         (apid (br/htap-actor-start v0))
+         ;; Spawn concurrent writer (50 txns) and reader (15 rollups) simultaneously!
+         (me (self))
+         (_wp (spawn oltp-writer-entry (list e1 apid 50 me)))
+         (_rp (spawn olap-reader-entry (list apid 15 me)))
+         (done (await-both-done 2 e1 nil nil))
+         (e-final (vec-ref done 0))
+         (w-ok (vec-ref done 1))
+         (r-ok (vec-ref done 2))
+         (final-agg (br/htap-actor-query-agg apid 1 2))
+         (final-cnt (br/htap-actor-query-count apid 2 0 1000000))
+         (final-snap-res (br/htap-actor-get-snap apid))
+         (stop-ok (br/htap-actor-stop apid))
+         (ref-rows (dbst/db-snap-all-rows (dbst/dbengine-snap e-final) 1))
+         (ref-agg (ref-group-sums-loop ref-rows 1 2 (map))))
+    (and (chk "acr-writer-ok" w-ok)
+         (chk "acr-reader-ok" r-ok)
+         (chk "acr-final-agg-exact"
+              (match final-agg ((res/Ok pairs) (group-pairs-match-ref-p pairs ref-agg)) ((res/Err _) nil)))
+         (chk "acr-final-count-exact"
+              (match final-cnt ((res/Ok c) (fx= c (len ref-rows))) ((res/Err _) nil)))
+         (chk "acr-final-snap-row-for-row"
+              (match final-snap-res ((res/Ok pr) (dw-matches-dbsnap-p (cdr pr) (dbst/dbengine-snap e-final) 1)) ((res/Err _) nil)))
+         (chk "acr-actor-stop-ok" stop-ok))))
+
+;; Regression test for late-reply mailbox isolation (R64): stale HtapAggRes in caller mailbox must never corrupt next query.
+(def- test-acr-htap-stale-reply-isolation () -> bool (!io !actors)
+  (let* ((e0 (dbst/db-empty-engine "1111222233334444" 100000))
+         (r1 (dbst/db-exec-txn e0
+               (lambda ((tx dbst/DbTxn))
+                 (match (dbst/db-txn-create-table tx (make-orders-schema))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1) (seed-txn-loop tx1 1 10))))))
+         (e1 (match r1 ((res/Ok tup) (vec-ref tup 0)) ((res/Err _) e0)))
+         (v0 (match (br/htap-open (dbst/dbengine-snap e1) 1)
+               ((res/Ok v) v)
+               ((res/Err _) (br/make-htapview 1 1 1 0 (dwc/dw-table-from-stripes (dws/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty)) nil (pvec-empty) 0))))
+         (apid (br/htap-actor-start v0))
+         ;; Inject stale late replies matching both legacy ref 2 and ref 1 directly into caller's own mailbox.
+         (_s1 (send (self) (br/HtapAggRes 2 999 (list (cons (dws/DwValI64 0) (dws/DwValI64 4242))))))
+         (_s2 (send (self) (br/HtapAggRes 1 999 (list (cons (dws/DwValI64 0) (dws/DwValI64 4242))))))
+         (agg-res (br/htap-actor-query-agg apid 1 2))
+         (cnt-res (br/htap-actor-query-count apid 2 0 1000000))
+         (stop-ok (br/htap-actor-stop apid))
+         (ref-rows (dbst/db-snap-all-rows (dbst/dbengine-snap e1) 1))
+         (ref-agg (ref-group-sums-loop ref-rows 1 2 (map))))
+    (and (chk "r64-htap-stale-agg-isolated"
+              (match agg-res ((res/Ok pairs) (group-pairs-match-ref-p pairs ref-agg)) ((res/Err _) nil)))
+         (chk "r64-htap-stale-count-exact"
+              (match cnt-res ((res/Ok c) (fx= c 10)) ((res/Err _) nil)))
+         (chk "r64-htap-stop-ok" stop-ok))))
+
+;; Run all AlienDB <-> AlienDW bridge and live ACR HTAP tests.
+(def main () -> i64 (!io !actors)
+  (let ((ok (and (test-fast-columnar-handoff)
+                 (test-cdc-stream-and-htap-queries)
+                 (test-dense-group-sum-parity)
+                 (test-acr-htap-actor)
+                 (test-acr-htap-stale-reply-isolation))))
+    (tk/finish! ok "[PASS] dw_bridge_test: all AlienDB <-> AlienDW & ACR HTAP checks passed" "dw_bridge_test"))
+)

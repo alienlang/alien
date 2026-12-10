@@ -1,0 +1,88 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-3 R2 (Lead #6): inside a Tier-1 sandbox, interning a symbol name over 1024 bytes is a memory-limit error
+;; ("Sandbox memory limit exceeded", even when the symbol already exists); the runtime once accepted any length.
+;; rt_intern_buf_long and rt_b_string_to_symbol apply the 1 KiB cap. Each
+;; runtime entry is called directly inside the sandbox through a JIT trampoline (as in opus3_sb_hash_eq_cmp_fuel).
+
+;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Custom sandbox compiler hook resolving a named runtime entry point into an arch-appropriate trampoline.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Runs runtime entry nm (arity ar) on args inside a Tier-1 sandbox with 8 MiB of memory and ample fuel.
+(def run-sb (nm ar args) !jit (xa-jit-sandbox (list nm ar) "run" args "none" 8388608 1000000))
+
+;; Reduces a sandbox result to (ok <symbol name length>) / mem / other so every runtime prints the same line.
+(def tag (r)
+  (cond
+    ((and (vecp r) (eq (at r 0) 'ok)) (list 'ok (len (str (at r 1)))))
+    ((and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "Sandbox memory limit exceeded")) 'mem)
+    (t (list 'other r))))
+
+;; Doubles string s n times.
+(def dbl (s n) (if (= n 0) s (dbl (cat s s) (- n 1))))
+
+(def main () !jit
+  (let* ((s (dbl "abcdefgh" 8))
+         (pre (sym (sub s 0 2000))))
+    (list
+      (tag (run-sb "rt_b_string_to_symbol" 1 (list (sub s 0 1000))))
+      (tag (run-sb "rt_b_string_to_symbol" 1 (list (sub s 0 1024))))
+      (tag (run-sb "rt_b_string_to_symbol" 1 (list (sub s 0 1025))))
+      (tag (run-sb "rt_b_string_to_symbol" 1 (list (sub s 1 2001))))
+      (tag (run-sb "rt_b_string_to_symbol" 1 (list (sub s 0 2000))))
+      (tag (run-sb "rt_b_slice_to_symbol" 1 (list (slice s 0 1024))))
+      (tag (run-sb "rt_b_slice_to_symbol" 1 (list (slice s 3 1500))))
+      (len (str pre)) (len (str (sym (sub s 1 2001)))))))

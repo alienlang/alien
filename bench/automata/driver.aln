@@ -1,0 +1,130 @@
+;;; Shared benchmark fixtures and Alien workload arm. Timed regions exclude fixture I/O and untimed index builds.
+(import result :as r)
+(import suffix_array :as sa)
+(import fm_index :as fm)
+(import aho_corasick :as ac)
+(import fst :as fst)
+
+;; Makes failures in the native implementation visible to the checksum gate.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; All arms consume the very same LCG-generated data files from the runner's scratch directory.
+(def- rng ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; The text's 16-symbol alphabet produces repeat/shared-prefix cases at the full workload size.
+(def- corpus ((n i64) (seed i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((x (rng seed))) (corpus (fx- n 1) x (strbuf-push-byte! out (fx+ 97 (fxshr x 28)))))))
+
+;; Writes literal substring keys, interspersing independently generated absent queries if requested.
+(def- slices ((s str) (n i64) (seed i64) (noise bool) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let* ((x (rng seed)) (at (fxmod (fxshr x 4) (fx- (len s) 7)))
+           (p (if (and noise (fx= (fxand n 3) 0)) (corpus 8 x (strbuf-new 8)) (sub s at (fx+ at 8)))))
+      (slices s (fx- n 1) x noise (strbuf-push-str! out p)))))
+
+;; Three base-37 bytes make 50,000 eight-byte keys unique and sorted; five more spread fuzzy neighborhoods.
+(def- word ((i i64)) -> str
+  (cat (bytes-byte (fx+ 48 (fx/ i 1369))) (bytes-byte (fx+ 48 (fxmod (fx/ i 37) 37)))
+    (bytes-byte (fx+ 48 (fxmod i 37))) (corpus 5 (rng i) (strbuf-new 5))))
+
+;; Concatenates a dictionary of fixed-width binary records.
+(def- dict ((i i64) (out !strbuf)) -> str
+  (if (fx= i 50000) (strbuf-to-str out) (dict (fx+ i 1) (strbuf-push-str! out (word i)))))
+
+;; Cycles through 0, 1 and 3 substitutions to include both hits and misses at radius two.
+(def- fuzz-keys ((i i64) (seed i64) (out !strbuf)) -> str
+  (if (fx= i 5000) (strbuf-to-str out)
+    (let* ((x (rng seed)) (w (word (fxmod (fxshr x 5) 50000)))
+           (p (case (fxmod i 3) ((0) w) ((1) (cat "?" (sub w 1 8))) (else (cat "?" (sub w 1 6) "!?")))))
+      (fuzz-keys (fx+ i 1) x (strbuf-push-str! out p)))))
+
+;; Creates exact-size inputs once, before any of the interleaved rounds.
+(def- prepare ((dir str)) -> i64 !fs
+  (let* ((s (corpus 2097152 4407 (strbuf-new 2097152))) (half (sub s 0 1048576)))
+    (write-file (cat dir "/text.bin") s)
+    (write-file (cat dir "/patterns.bin") (slices s 2000 9291 nil (strbuf-new 16000)))
+    (write-file (cat dir "/exact.bin") (slices half 50000 4713 t (strbuf-new 400000)))
+    (write-file (cat dir "/words.bin") (dict 0 (strbuf-new 400000)))
+    (write-file (cat dir "/fuzzy.bin") (fuzz-keys 0 2911 (strbuf-new 40000)))
+    0))
+
+;; Each arm hashes the same logical records using unsigned 32-bit arithmetic.
+(def- mix ((h i64) (x i64)) -> i64 (fxand (fx+ (fx* h 65599) x) 4294967295))
+
+;; Hashes every suffix offset and every corresponding LCP, including the sentinel row.
+(def- suffix-hash ((a i32-vec) (b i32-vec) (i i64) (h i64)) -> i64
+  (if (fx= i (len a)) h
+    (suffix-hash a b (fx+ i 1) (mix (mix h (i32-vec-ref a i)) (i32-vec-ref b i)))))
+
+;; Timings in nanoseconds are reported separately from the checksum.
+(def- report ((ns i64) (hash i64)) -> i64 !io
+  (progn (print (cat (str hash) " " (str ns))) 0))
+
+;; Times SA-IS and Kasai together, excluding result hashing.
+(def- run-sa ((s str)) -> i64 !io
+  (let* ((start (sys-time-ns)) (a (ok (sa/sa-build s))) (b (sa/sa-lcp a)) (dt (fx- (sys-time-ns) start)))
+    (report dt (suffix-hash (sa/sa-order a) b 0 0))))
+
+;; Measures 50,000 backward searches against a previously built index.
+(def- exact ((idx fm/FmIndex) (q str) (i i64) (h i64)) -> i64
+  (if (fx= i (len q)) h
+    (exact idx q (fx+ i 8) (mix h (fm/fm-count idx (sub q i (fx+ i 8)))))))
+
+;; Index construction and query-file reading are outside the timed loop.
+(def- run-fm ((s str) (queries str)) -> i64 !io
+  (let* ((idx (ok (fm/fm-build s))) (start (sys-time-ns)) (h (exact idx queries 0 0)))
+    (report (fx- (sys-time-ns) start) h)))
+
+;; Splits fixed-size patterns while retaining their original order and IDs.
+(def- patterns ((s str) (i i64) (out (list str))) -> (list str)
+  (if (fx< i 0) out (patterns s (fx- i 8) (cons (sub s i (fx+ i 8)) out))))
+
+;; Hashes exact overlapping spans after the timed scan.
+(def- match-hash ((hits (list ac/AcMatch)) (h i64)) -> i64
+  (if (null hits) h
+    (let ((m (car hits)))
+      (match-hash (cdr hits) (mix (mix (mix h (ac/acmatch-start m)) (ac/acmatch-end m)) (ac/acmatch-pat-id m))))))
+
+;; Measures one overlapping AC scan of the two-MiB corpus.
+(def- run-ac ((s str) (keys str)) -> i64 !io
+  (let* ((m (ok (ac/ac-compile (patterns keys (fx- (len keys) 8) nil)))) (start (sys-time-ns))
+         (hits (ok (ac/ac-find-all m s))) (dt (fx- (sys-time-ns) start)))
+    (report dt (match-hash hits 0))))
+
+;; Sorted dictionary values are their zero-based file record positions.
+(def- words ((s str) (i i64) (out (!vec (pair str i64)))) -> (vec (pair str i64))
+  (if (fx= i (len out)) out
+    (let ((p (fxshl i 3))) (words s (fx+ i 1) (put out i (cons (sub s p (fx+ p 8)) i))))))
+
+;; Include payload IDs and true distances, not just fuzzy result counts.
+(def- hit-hash ((hits (list (fst/FstHit i64))) (h i64)) -> i64
+  (if (null hits) h
+    (let ((m (car hits))) (hit-hash (cdr hits) (mix (mix h (fst/fsthit-value m)) (fst/fsthit-distance m))))))
+
+;; A delimiter distinguishes query results even when successive queries return identical hits.
+(def- fuzzy ((idx (fst/Fst i64)) (q str) (i i64) (h i64)) -> i64
+  (if (fx= i (len q)) h
+    (let* ((end (fx+ i 8)) (hits (ok (fst/fst-fuzzy-search idx (sub q i end) 2))))
+      (fuzzy idx q end (mix (hit-hash hits h) 4294967295)))))
+
+;; Measures the query batch after constructing the 50,000-word trie.
+(def- run-fst ((keys str) (q str)) -> i64 !io
+  (let* ((idx (ok (fst/fst-build (words keys 0 (vec-make (fxshr (len keys) 3) (cons "" 0))))))
+         (start (sys-time-ns)) (h (fuzzy idx q 0 0)))
+    (report (fx- (sys-time-ns) start) h)))
+
+;; Finds real CLI arguments without accidentally interpreting the runtime's --call option as data.
+(def- args ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (args (cdr xs)))))
+
+;; Dispatches one fixture build or exactly one timed workload per process.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((xs (args (sys-argv))) (w (car xs)) (dir (cadr xs)))
+    (cond ((equal w "prepare") (prepare dir))
+          ((equal w "sa") (run-sa (sub (read-file (cat dir "/text.bin")) 0 1048576)))
+          ((equal w "fm") (run-fm (sub (read-file (cat dir "/text.bin")) 0 1048576) (read-file (cat dir "/exact.bin"))))
+          ((equal w "ac") (run-ac (read-file (cat dir "/text.bin")) (read-file (cat dir "/patterns.bin"))))
+          ((equal w "fst") (run-fst (read-file (cat dir "/words.bin")) (read-file (cat dir "/fuzzy.bin"))))
+          (t (error "unknown benchmark workload")))))

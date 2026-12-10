@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error in g: argument to f expected struct:holder2, got any

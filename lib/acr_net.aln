@@ -1,0 +1,1178 @@
+;;; lib/acr_net.aln -- Non-blocking ACR IPv4/IPv6 TCP, UDP, and Pure-Alien RFC-1035 DNS library
+;;; Backed by sharded Linux epoll + eventfd2 reactor threads in src/xa_acr_reactor.aln.
+;;; Usage:
+;;;   (import acr_net)
+;;;   Compile with: alien --acr --lib-dir lib --file app.aln ...
+
+(module acr_net
+  (export
+    acr-tcp-listen acr-tcp-accept acr-tcp-connect acr-tcp-read acr-tcp-write acr-tcp-close acr-tcp-peer-addr
+    acr-signal-arm acr-signal-wait
+    acr-tcp6-listen acr-tcp6-connect acr-net-sendfile acr-net-sendfile-with-head acr-net-sendfile-status
+    acr-udp-bind acr-udp-send-to acr-udp-recv-from acr-udp-close acr-net-splice acr-net-uring-probe acr-net-uring-shards
+    acr-tcp-listen-opt acr-tcp-accept-opt acr-tcp-connect-opt acr-tcp-read-opt acr-tcp-write-opt
+    acr-tcp-listen-reuseport acr-tcp-listen-reuseport-opt
+    acr-tcp6-listen-opt acr-tcp6-connect-opt
+    acr-tcp6-listen-reuseport acr-tcp6-listen-reuseport-opt
+    acr-udp-bind-opt acr-udp-send-to-opt acr-udp-recv-from-opt
+    udp-recv-batch udp-send-batch acr-udp-set-gro acr-udp-send-gso acr-udp-recv-gro
+    acr-dns-query-server acr-dns-resolve acr-monotonic-ns acr-tcp-owner-cas)
+
+  ;; Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
+  (type FdPort (pair i64 i64))
+
+  ;; UDP datagram list carrying payload string, peer IP string, and peer port integer.
+  (type UdpDatagram (pair str (pair str (list i64))))
+
+  ;; Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
+  (type ParsePosVal (pair i64 i64))
+
+  ;; Parsed RFC-1035 DNS answer section pairing next byte offset with resolved IP strings.
+  (type DnsAnswersRes (pair i64 (list str)))
+
+  ;; Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
+  (type DnsParsedResp (pair sym (list str)))
+
+  ;; ============================================================================
+  ;; 1. Non-Inlinable Runtime Hook Stubs (rewritten by src/xa_acr_pass.aln)
+  ;; ============================================================================
+
+  ;; Expand to the exact gradual `compat` wrapper body for one hook call, preserving its dead branch.
+  (defmacro acr-net-compat (call)
+    `(let ((v# (if (fx= 0 1) 'compat ,call)))
+       v#))
+
+  ;; Expand to the exact `if` hook stub body, adding the caller's extra nil condition when given.
+  ;; Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+  (defmacro acr-net-hook-if (extra success)
+    (if (null extra)
+      `(let ((_t# (,(sym "sys-time-ns"))))
+         (if (fx= _t# 0) nil ,success))
+      `(let ((_t# (,(sym "sys-time-ns"))))
+         (if (or (fx= _t# 0) ,extra) nil ,success))))
+
+  ;; Expand to the exact `cond` hook stub body, guarding the success value and falling back otherwise.
+  ;; Splicing sys-time-ns dynamically keeps the builtin name unqualified in the expanded AST.
+  (defmacro acr-net-hook-cond (guard success failure)
+    `(let ((_t# (,(sym "sys-time-ns"))))
+       (cond
+         ((fx= _t# 0) nil)
+         (,guard ,success)
+         (t ,failure))))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp_listen ((port i64)) -> (? FdPort) !io
+    (acr-net-hook-if nil (cons port 0)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_accept) lfd timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp_accept ((lfd i64) (timeout-ms i64)) -> (? i64) !io
+    (acr-net-hook-cond (fx< timeout-ms 0) lfd 0))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_connect) host port timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp_connect ((host str) (port i64) (timeout-ms i64)) -> (? i64) !io
+    (acr-net-hook-cond (and (stringp host) (fx>= timeout-ms -1)) port 0))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
+    (acr-net-hook-cond (and (fx>= fd 0) (fx>= max-bytes 0) (fx>= timeout-ms -1)) "" nil))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp_write ((fd i64) (data (or str XferSpec)) (timeout-ms i64)) -> (? i64) !io
+    (acr-net-hook-cond (and (fx>= fd 0) (stringp data) (fx>= timeout-ms -1)) 0 nil))
+
+  ;; Non-inlinable file transfer hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_sendfile) fd
+  ;; spec timeout-ms). It opens paths, so acr-pass requires it (and so every caller) to hold !io and !fs-ro.
+  (def- __acr_rt_tcp_sendfile ((fd i64) (spec XferSpec) (timeout-ms i64)) -> (? i64) (!io !fs-ro)
+    (acr-net-hook-cond (and (fx>= fd 0) (fx= (at spec 0) 1) (fx>= timeout-ms -1)) 0 nil))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_close) fd).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp_close ((fd i64)) -> bool !io
+    (acr-net-hook-if nil (fx>= fd 0)))
+
+  ;; Late-bound address lookup. Keep the effectful call site available to ACR; stock fails closed.
+  (def- __acr_rt_tcp_peer_addr ((_fd i64)) -> (? str) !io
+    (let ((_clock (sys-time-ns))) nil))
+
+  ;; Late-bound opt-in signal handling. Stock never changes process signal dispositions.
+  (def- __acr_rt_signal_arm () -> bool !io
+    (let ((_clock (sys-time-ns))) nil))
+
+  ;; Late-bound cooperative wait. Stock has no ACR timer and returns nil without waiting.
+  (def- __acr_rt_signal_wait ((_timeout-ms i64)) -> (? i64) !io
+    (let ((_clock (sys-time-ns))) nil))
+
+  ;; Non-inlinable runtime hook. Without ACR it fails closed rather than claiming an unchecked owner epoch.
+  (def- __acr_rt_tcp_owner_cas ((fd i64) (lane i64) (expect i64) (new i64)) -> bool !io
+    (acr-net-hook-cond (and (fx< fd -1) (fx= lane 9) (fx= expect new)) t nil))
+
+  ;; Non-inlinable clock hook rewritten to the ACR CLOCK_MONOTONIC runtime routine.
+  (def- __acr_rt_monotonic_ns ((unused i64)) -> i64 !io
+    (fx+ (sys-time-ns) unused))
+
+  ;; Returns monotonic nanoseconds for idle expiry and deadlines, never wall-clock time.
+  (def acr-monotonic-ns () -> i64 !io
+    (__acr_rt_monotonic_ns 0))
+
+  ;; Return the remote IP and port of a live ACR TCP handle, or nil if no IP peer is available.
+  (def acr-tcp-peer-addr ((fd i64)) -> (? str) !io
+    (__acr_rt_tcp_peer_addr fd))
+
+  ;; Opt in process-wide to collecting SIGINT and SIGTERM until process exit. Call before advertising readiness.
+  (def acr-signal-arm () -> bool !io
+    (__acr_rt_signal_arm))
+
+  ;; Consume a pending SIGINT (2) or SIGTERM (15), waiting cooperatively if needed.
+  ;; Negative waits indefinitely, zero polls, and expiration or error returns nil.
+  (def acr-signal-wait ((timeout-ms i64)) -> (? i64) !io
+    (__acr_rt_signal_wait timeout-ms))
+
+  ;; Non-inlinable hook stub for SO_REUSEPORT IPv4 TCP listen.
+  (def- __acr_rt_tcp_listen_reuseport ((port i64)) -> (? FdPort) !io
+    (acr-net-hook-if nil (cons port 0)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp6_listen ((port i64)) -> (? FdPort) !io
+    (acr-net-hook-if nil (cons port 0)))
+
+  ;; Non-inlinable hook stub for SO_REUSEPORT IPv6 TCP listen.
+  (def- __acr_rt_tcp6_listen_reuseport ((port i64)) -> (? FdPort) !io
+    (acr-net-hook-if nil (cons port 0)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_connect) host port timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_tcp6_connect ((host str) (port i64) (timeout-ms i64)) -> (? i64) !io
+    (acr-net-hook-cond (and (stringp host) (fx>= timeout-ms -1)) port 0))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_bind) host port).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_udp_bind ((host str) (port i64)) -> (? FdPort) !io
+    (acr-net-hook-if (not (stringp host)) (cons port 0)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_to) fd host port data timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_udp_send_to ((fd i64) (host str) (port i64) (data str) (timeout-ms i64)) -> (? i64) !io
+    (acr-net-hook-cond (and (fx>= fd 0) (stringp host) (fx> port 0) (stringp data) (fx>= timeout-ms -1)) 0 nil))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_from) fd max-bytes timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_udp_recv_from ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? UdpDatagram) !io
+    (acr-net-hook-cond (and (fx>= fd 0) (fx>= max-bytes 0) (fx>= timeout-ms -1)) (cons "" (cons "" (cons 0 nil))) nil))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_batch) fd max-bytes max-count timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_udp_recv_batch ((fd i64) (max-bytes i64) (max-count i64) (timeout-ms i64)) -> (list UdpDatagram) !io
+    (acr-net-hook-cond (and (fx>= fd 0) (fx>= max-bytes 0) (fx> max-count 0) (fx>= timeout-ms -1))
+      (cons (cons "" (cons "" (cons 0 nil))) nil) nil))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_batch) fd host port pkts timeout-ms).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_udp_send_batch ((fd i64) (host str) (port i64) (pkts (list str)) (timeout-ms i64)) -> i64 !io
+    (let ((_t (sys-time-ns)))
+      (cond
+        ((or (fx= _t 0) (fx< fd 0) (not (stringp host)) (fx<= port 0) (fx< timeout-ms -1))
+         -1)
+        ((null pkts) 0)
+        (t 1))))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_set_gro) fd enable).
+  (def- __acr_rt_udp_set_gro ((fd i64) (enable bool)) -> bool !io
+    (acr-net-hook-if enable (fx>= fd 0)))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_gso) fd host port data seg-size timeout-ms).
+  (def- __acr_rt_udp_send_gso ((fd i64) (host str) (port i64) (data str) (seg-size i64) (timeout-ms i64)) -> i64 !io
+    (let ((_t (sys-time-ns)))
+      (if (or (fx= _t 0) (fx< fd 0) (not (stringp host)) (fx<= port 0) (not (stringp data)) (fx<= seg-size 0) (fx< timeout-ms -1))
+        -22
+        (len data))))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_gro) fd max-bytes timeout-ms).
+  (def- __acr_rt_udp_recv_gro ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (list UdpDatagram) !io
+    (acr-net-hook-cond (and (fx>= fd 0) (fx> max-bytes 0) (fx>= timeout-ms -1))
+      (cons (cons "" (cons "" (cons 0 nil))) nil) nil))
+
+  ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
+  ;; Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+  (def- __acr_rt_udp_close ((fd i64)) -> bool !io
+    (acr-net-hook-if nil (fx>= fd 0)))
+
+  ;; ============================================================================
+  ;; 2. Public TCP (IPv4 & IPv6) and UDP Primitives
+  ;; ============================================================================
+
+  ;; Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
+  ;; Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+  (def acr-tcp-listen-opt ((port i64)) -> (? FdPort) !io
+    (__acr_rt_tcp_listen port))
+
+  ;; Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+  ;; Strict Wave-T7 nullable variant returning (? i64).
+  (def acr-tcp-accept-opt ((lfd i64) (timeout-ms i64)) -> (? i64) !io
+    (__acr_rt_tcp_accept lfd timeout-ms))
+
+  ;; Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
+  ;; Strict Wave-T7 nullable variant returning (? i64).
+  (def acr-tcp-connect-opt ((host str) (port i64) (timeout-ms i64)) -> (? i64) !io
+    (__acr_rt_tcp_connect host port timeout-ms))
+
+  ;; Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
+  ;; Strict Wave-T7 nullable variant returning (? str) ("" on EOF, nil on timeout/error).
+  (def acr-tcp-read-opt ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
+    (__acr_rt_tcp_read fd max-bytes timeout-ms))
+
+  ;; Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
+  ;; Strict Wave-T7 nullable variant returning (? i64).
+  (def acr-tcp-write-opt ((fd i64) (data str) (timeout-ms i64)) -> (? i64) !io
+    (__acr_rt_tcp_write fd data timeout-ms))
+
+  ;; Listen on IPv4 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+  ;; Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+  (def acr-tcp-listen-reuseport-opt ((port i64)) -> (? FdPort) !io
+    (__acr_rt_tcp_listen_reuseport port))
+
+  ;; Listen on IPv4 TCP with SO_REUSEPORT (gradual result).
+  (def (acr-tcp-listen-reuseport r) ((port i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp_listen_reuseport port)))
+
+  ;; Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+  ;; Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+  (def acr-tcp6-listen-opt ((port i64)) -> (? FdPort) !io
+    (__acr_rt_tcp6_listen port))
+
+  ;; Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+  ;; Strict Wave-T7 nullable variant returning (? i64).
+  (def acr-tcp6-connect-opt ((host str) (port i64) (timeout-ms i64)) -> (? i64) !io
+    (__acr_rt_tcp6_connect host port timeout-ms))
+
+  ;; Listen on IPv6 TCP with SO_REUSEPORT, allowing multiple sockets on the same port.
+  ;; Strict Wave-T7 nullable variant.
+  (def acr-tcp6-listen-reuseport-opt ((port i64)) -> (? FdPort) !io
+    (__acr_rt_tcp6_listen_reuseport port))
+
+  ;; Listen on IPv6 TCP with SO_REUSEPORT (gradual result).
+  (def (acr-tcp6-listen-reuseport r) ((port i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp6_listen_reuseport port)))
+
+  ;; Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+  ;; Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+  (def acr-udp-bind-opt ((host str) (port i64)) -> (? FdPort) !io
+    (__acr_rt_udp_bind host port))
+
+  ;; Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+  ;; Strict Wave-T7 nullable variant returning (? i64).
+  (def acr-udp-send-to-opt ((fd i64) (host str) (port i64) (data str) (timeout-ms i64)) -> (? i64) !io
+    (__acr_rt_udp_send_to fd host port data timeout-ms))
+
+  ;; Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+  ;; Strict Wave-T7 nullable variant returning (? (pair str (pair str (list i64)))).
+  (def acr-udp-recv-from-opt ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? UdpDatagram) !io
+    (__acr_rt_udp_recv_from fd max-bytes timeout-ms))
+
+  ;; Receive up to max-count (1..64) UDP datagrams in one recvmmsg(2) syscall (recvfrom fallback on non-Linux).
+  ;; Returns datagrams in arrival order as (list (list payload peer-ip peer-port)), or nil on timeout/error.
+  (def udp-recv-batch ((fd i64) (max-bytes i64) (max-count i64) (timeout-ms i64)) -> (list UdpDatagram) !io
+    (__acr_rt_udp_recv_batch fd max-bytes max-count timeout-ms))
+
+  ;; Send a list of UDP datagram payloads to host:port via sendmmsg(2) (sendto fallback on non-Linux).
+  ;; Returns the count of datagrams transmitted (>= 0), or -1 on invalid socket/address.
+  (def udp-send-batch ((fd i64) (host str) (port i64) (pkts (list str)) (timeout-ms i64)) -> i64 !io
+    (__acr_rt_udp_send_batch fd host port pkts timeout-ms))
+
+  ;; Enable or disable Linux UDP_GRO (SOL_UDP=17, UDP_GRO=104) on socket fd; nil when unsupported.
+  (def acr-udp-set-gro ((fd i64) (enable bool)) -> bool !io
+    (__acr_rt_udp_set_gro fd enable))
+
+  ;; Send a coalesced UDP GSO payload via sendmsg(2) with UDP_SEGMENT=seg-size; returns bytes sent or negative errno.
+  (def acr-udp-send-gso ((fd i64) (host str) (port i64) (data str) (seg-size i64) (timeout-ms i64)) -> i64 !io
+    (__acr_rt_udp_send_gso fd host port data seg-size timeout-ms))
+
+  ;; Receive one UDP datagram or coalesced UDP_GRO super-datagram, splitting segments into arrival-order UdpDatagrams.
+  (def acr-udp-recv-gro ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (list UdpDatagram) !io
+    (__acr_rt_udp_recv_gro fd max-bytes timeout-ms))
+
+  ;; Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
+  ;; Returns (cons listener-fd bound-port) on success, or nil on error.
+  (def (acr-tcp-listen r) ((port i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp_listen port)))
+
+  ;; Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+  ;; Returns client fd on success, or nil on timeout/error.
+  (def (acr-tcp-accept r) ((lfd i64) (timeout-ms i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp_accept lfd timeout-ms)))
+
+  ;; Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
+  ;; Returns connected client fd on success, or nil on timeout/error.
+  (def (acr-tcp-connect r) ((host str) (port i64) (timeout-ms i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp_connect host port timeout-ms)))
+
+  ;; Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
+  ;; Returns a string ("" on EOF), or nil on timeout/error.
+  (def (acr-tcp-read r) ((fd i64) (max-bytes i64) (timeout-ms i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp_read fd max-bytes timeout-ms)))
+
+  ;; Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
+  ;; Returns total bytes written on success, or nil on timeout/error.
+  (def (acr-tcp-write r) ((fd i64) (data str) (timeout-ms i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp_write fd data timeout-ms)))
+
+  ;; Atomically claim, split or retire the socket epoch. Lane 0 is the original owner; lanes 1 (TX) and 2 (RX)
+  ;; are reserved for owners after a duplex handoff. Stale or invalid transitions return nil.
+  (def acr-tcp-owner-cas ((fd i64) (lane i64) (expect i64) (new i64)) -> bool !io
+    (__acr_rt_tcp_owner_cas fd lane expect new))
+
+  ;; Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
+  (def acr-tcp-close ((fd i64)) -> bool !io
+    (__acr_rt_tcp_close fd))
+
+  ;; Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+  ;; Returns (cons listener-fd bound-port) on success, or nil on error.
+  (def (acr-tcp6-listen r) ((port i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp6_listen port)))
+
+  ;; Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+  ;; Returns connected client fd on success, or nil on timeout/error.
+  (def (acr-tcp6-connect r) ((host str) (port i64) (timeout-ms i64)) -> r !io
+    (acr-net-compat (__acr_rt_tcp6_connect host port timeout-ms)))
+
+  ;; Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+  ;; Returns (cons fd bound-port) on success, or nil on error.
+  (def (acr-udp-bind r) ((host str) (port i64)) -> r !io
+    (acr-net-compat (__acr_rt_udp_bind host port)))
+
+  ;; Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+  ;; Returns bytes sent on success, or nil on timeout/error.
+  (def (acr-udp-send-to r) ((fd i64) (host str) (port i64) (data str) (timeout-ms i64)) -> r !io
+    (acr-net-compat (__acr_rt_udp_send_to fd host port data timeout-ms)))
+
+  ;; Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+  ;; Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
+  (def (acr-udp-recv-from r) ((fd i64) (max-bytes i64) (timeout-ms i64)) -> r !io
+    (acr-net-compat (__acr_rt_udp_recv_from fd max-bytes timeout-ms)))
+
+  ;; Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
+  (def acr-udp-close ((fd i64)) -> bool !io
+    (__acr_rt_udp_close fd))
+
+  ;; ============================================================================
+  ;; 3. Pure-Alien IPv4 / IPv6 Literal Validators
+  ;; ============================================================================
+
+  ;; Scan dotted-decimal IPv4 octets in s[pos..end) without allocating intermediate pairs.
+  (def- ipv4-lit-scan ((s str) (pos i64) (end i64) (oct i64) (acc i64) (nd i64)) -> bool
+    (if (fx>= pos end)
+      (and (fx= oct 3) (fx> nd 0))
+      (let ((c (byte s pos)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+             (if (or (fx> nv 255) (fx>= nd 3))
+               nil
+               (ipv4-lit-scan s (fx+ pos 1) end oct nv (fx+ nd 1)))))
+          ((and (fx= c 46) (fx> nd 0) (fx< oct 3))
+           (ipv4-lit-scan s (fx+ pos 1) end (fx+ oct 1) 0 0))
+          (t nil)))))
+
+  ;; Return t iff s[start..end) is a valid dotted-decimal IPv4 literal without allocating substrings.
+  (def- ipv4-lit-range-p ((s str) (start i64) (end i64)) -> bool
+    (let ((n (fx- end start)))
+      (if (or (fx< n 7) (fx> n 15))
+        nil
+        (ipv4-lit-scan s start end 0 0 0))))
+
+  ;; Return t iff already-validated IPv4 literal s has no leading zeros in any octet (already canonical).
+  (def- ipv4-canonical-p ((s str) (pos i64) (n i64) (at-start bool)) -> bool
+    (if (fx>= pos n)
+      t
+      (let ((c (byte s pos)))
+        (cond
+          ((fx= c 46) (ipv4-canonical-p s (fx+ pos 1) n t))
+          ((and at-start (fx= c 48) (fx< (fx+ pos 1) n) (not (fx= (byte s (fx+ pos 1)) 46)))
+           nil)
+          (t (ipv4-canonical-p s (fx+ pos 1) n nil))))))
+
+  ;; Return t iff s contains any ASCII uppercase letter A..Z.
+  (def- dns-has-upper-p ((s str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let ((c (byte s pos)))
+        (if (and (fx>= c 65) (fx<= c 90))
+          t
+          (dns-has-upper-p s (fx+ pos 1) n)))))
+
+  ;; Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1").
+  (def- ipv4-literal-p ((s str)) -> bool
+    (ipv4-lit-range-p s 0 (len s)))
+
+  ;; Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
+  (def- ipv4-parse-oct ((s str) (pos i64) (n i64) (acc i64) (nd i64)) -> (? ParsePosVal)
+    (if (fx>= pos n)
+      (if (fx> nd 0) (cons pos acc) nil)
+      (let ((c (byte s pos)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
+             (if (or (fx> nv 255) (fx>= nd 3))
+               nil
+               (ipv4-parse-oct s (fx+ pos 1) n nv (fx+ nd 1)))))
+          ((fx> nd 0) (cons pos acc))
+          (t nil)))))
+
+  ;; Return t iff byte c is an ASCII hexadecimal digit.
+  (def- hex-digit-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 97) (fx<= c 102))
+        (and (fx>= c 65) (fx<= c 70))))
+
+  ;; Scan 1..4 ASCII hex digits in s[pos..end), returning the next byte offset or -1 if invalid.
+  (def- ipv6-scan-hex-end ((s str) (pos i64) (end i64) (nd i64)) -> i64
+    (cond
+      ((fx>= pos end) (if (fx> nd 0) pos -1))
+      ((hex-digit-p (byte s pos))
+       (if (fx>= nd 4)
+         -1
+         (ipv6-scan-hex-end s (fx+ pos 1) end (fx+ nd 1))))
+      ((fx> nd 0) pos)
+      (t -1)))
+
+  ;; Validate IPv6 groups in s[pos..end) with ng groups seen and has-dc tracking "::", zero allocations.
+  (def- ipv6-lit-loop ((s str) (pos i64) (end i64) (ng i64) (has-dc bool)) -> bool
+    (cond
+      ((fx>= pos end) (if has-dc (fx< ng 8) (fx= ng 8)))
+      ((fx>= ng 8) nil)
+      (t
+       (let ((npos (ipv6-scan-hex-end s pos end 0)))
+         (cond
+           ((fx< npos 0) nil)
+           ((and (fx< npos end) (fx= (byte s npos) 46))
+            (and (or (fx> ng 0) has-dc)
+                 (fx<= ng 6)
+                 (ipv4-lit-range-p s pos end)
+                 (if has-dc (fx< (fx+ ng 2) 8) (fx= (fx+ ng 2) 8))))
+           ((fx= npos end)
+            (if has-dc (fx< (fx+ ng 1) 8) (fx= (fx+ ng 1) 8)))
+           ((not (fx= (byte s npos) 58))
+            nil)
+           ((fx= (fx+ npos 1) end)
+            nil)
+           ((fx= (byte s (fx+ npos 1)) 58)
+            (if has-dc
+              nil
+              (ipv6-lit-loop s (fx+ npos 2) end (fx+ ng 1) t)))
+           (t
+            (ipv6-lit-loop s (fx+ npos 1) end (fx+ ng 1) has-dc)))))))
+
+  ;; Return t iff s[start..end) is a valid IPv6 literal without allocating substrings.
+  (def- ipv6-lit-range-p ((s str) (start i64) (end i64)) -> bool
+    (let ((n (fx- end start)))
+      (cond
+        ((or (fx< n 2) (fx> n 45)) nil)
+        ((fx= (byte s start) 58)
+         (if (fx= (byte s (fx+ start 1)) 58)
+           (ipv6-lit-loop s (fx+ start 2) end 0 t)
+           nil))
+        (t
+         (ipv6-lit-loop s start end 0 nil)))))
+
+  ;; Return t iff s is a valid IPv6 literal (full, compressed ::, or IPv4-mapped).
+  (def- ipv6-literal-p ((s str)) -> bool
+    (ipv6-lit-range-p s 0 (len s)))
+
+  ;; Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
+  (def- ipv4-octets ((s str) (pos i64) (n i64) (acc (list i64))) -> (list i64)
+    (let ((r (ipv4-parse-oct s pos n 0 0)))
+      (if (null r)
+        (reverse acc)
+        (let ((npos (car r))
+              (acc1 (cons (cdr r) acc)))
+          (if (fx< npos n)
+            (ipv4-octets s (fx+ npos 1) n acc1)
+            (reverse acc1))))))
+
+  ;; ============================================================================
+  ;; 4. Pure-Alien /etc/hosts and /etc/resolv.conf Parsers
+  ;; ============================================================================
+
+  ;; Safely read a file via ACR dirty-pool read-file, returning "" on I/O error.
+  (def- dns-read-file-safe ((path str)) -> str (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> str (read-file path)))))
+      (if (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1)))
+        (at r 1)
+        "")))
+
+  ;; Return t iff byte c is horizontal whitespace (space, tab, or CR).
+  (def- dns-ws-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 13)))
+
+  ;; Skip horizontal whitespace in s[pos..end).
+  (def- dns-skip-ws ((s str) (pos i64) (end i64)) -> i64
+    (if (or (fx>= pos end) (not (dns-ws-p (byte s pos))))
+      pos
+      (dns-skip-ws s (fx+ pos 1) end)))
+
+  ;; Scan one non-whitespace token in s[pos..end).
+  (def- dns-scan-tok ((s str) (pos i64) (end i64)) -> i64
+    (if (or (fx>= pos end) (dns-ws-p (byte s pos)))
+      pos
+      (dns-scan-tok s (fx+ pos 1) end)))
+
+  ;; Find the comment cutoff (# or optionally ;) within s[pos..end).
+  (def- dns-strip-comment ((s str) (pos i64) (end i64) (semi-p bool)) -> i64
+    (if (fx>= pos end)
+      end
+      (let ((c (byte s pos)))
+        (if (or (fx= c 35) (and semi-p (fx= c 59)))
+          pos
+          (dns-strip-comment s (fx+ pos 1) end semi-p)))))
+
+  ;; Find the next newline byte (10) in s[pos..n), returning n if none.
+  (def- dns-find-nl ((s str) (pos i64) (n i64)) -> i64
+    (let ((idx (bytes-find-byte s pos 10)))
+      (if (fx< idx 0) n idx)))
+
+  ;; Return t iff string x already appears in xs.
+  (def- dns-str-mem-p ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (dns-str-mem-p x (cdr xs)))))
+
+  ;; Return t iff s[pos..pos+tlen) equals already-lowercased target-lc ASCII case-insensitively.
+  (def- dns-ascii-eq-lc-p ((s str) (pos i64) (target-lc str) (ti i64) (tlen i64)) -> bool
+    (if (fx>= ti tlen)
+      t
+      (let* ((c0 (byte s (fx+ pos ti)))
+             (c (if (and (fx>= c0 65) (fx<= c0 90)) (fx+ c0 32) c0)))
+        (if (fx= c (byte target-lc ti))
+          (dns-ascii-eq-lc-p s pos target-lc (fx+ ti 1) tlen)
+          nil))))
+
+  ;; Scan whitespace-separated hostname tokens in txt[pos..lim) for an ASCII case-insensitive match to target-lc.
+  (def- dns-hosts-line-match-p ((txt str) (pos i64) (lim i64) (target-lc str) (tlen i64)) -> bool
+    (let ((p0 (dns-skip-ws txt pos lim)))
+      (if (fx>= p0 lim)
+        nil
+        (let ((p1 (dns-scan-tok txt p0 lim)))
+          (if (and (fx= (fx- p1 p0) tlen) (dns-ascii-eq-lc-p txt p0 target-lc 0 tlen))
+            t
+            (dns-hosts-line-match-p txt p1 lim target-lc tlen))))))
+
+  ;; Scan /etc/hosts lines collecting all IP addresses matching target-lc without allocating on skipped lines.
+  (def- dns-hosts-loop ((txt str) (pos i64) (n i64) (target-lc str) (tlen i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((nl (dns-find-nl txt pos n))
+             (lim (dns-strip-comment txt pos nl nil))
+             (next-pos (if (fx< nl n) (fx+ nl 1) n))
+             (ip0 (dns-skip-ws txt pos lim)))
+        (if (fx>= ip0 lim)
+          (dns-hosts-loop txt next-pos n target-lc tlen acc)
+          (let ((ip1 (dns-scan-tok txt ip0 lim)))
+            (if (and (fx< ip1 lim)
+                     (dns-hosts-line-match-p txt ip1 lim target-lc tlen)
+                     (or (ipv4-lit-range-p txt ip0 ip1) (ipv6-lit-range-p txt ip0 ip1)))
+              (let ((ip (sub txt ip0 ip1)))
+                (if (dns-str-mem-p ip acc)
+                  (dns-hosts-loop txt next-pos n target-lc tlen acc)
+                  (dns-hosts-loop txt next-pos n target-lc tlen (cons ip acc))))
+              (dns-hosts-loop txt next-pos n target-lc tlen acc)))))))
+
+  ;; Look up host in /etc/hosts via ACR dirty read-file, returning matching IP strings or nil.
+  (def- dns-lookup-hosts ((host str)) -> (list str) (!fs-ro !try)
+    (let ((txt (dns-read-file-safe "/etc/hosts")))
+      (if (fx= (len txt) 0)
+        nil
+        (let* ((hlen (len host))
+               (lc (if (dns-has-upper-p host 0 hlen) (string-downcase host) host)))
+          (dns-hosts-loop txt 0 (len txt) lc hlen nil)))))
+
+  ;; Scan /etc/resolv.conf lines collecting valid nameserver IP strings without allocating on skipped lines.
+  (def- dns-resolv-loop ((txt str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((nl (dns-find-nl txt pos n))
+             (lim (dns-strip-comment txt pos nl t))
+             (next-pos (if (fx< nl n) (fx+ nl 1) n))
+             (k0 (dns-skip-ws txt pos lim)))
+        (if (fx>= k0 lim)
+          (dns-resolv-loop txt next-pos n acc)
+          (let ((k1 (dns-scan-tok txt k0 lim)))
+            (if (and (fx= (fx- k1 k0) 10) (string-eq-at txt k0 "nameserver"))
+              (let ((v0 (dns-skip-ws txt k1 lim)))
+                (if (fx>= v0 lim)
+                  (dns-resolv-loop txt next-pos n acc)
+                  (let ((v1 (dns-scan-tok txt v0 lim)))
+                    (if (or (ipv4-lit-range-p txt v0 v1) (ipv6-lit-range-p txt v0 v1))
+                      (let ((ip (sub txt v0 v1)))
+                        (if (dns-str-mem-p ip acc)
+                          (dns-resolv-loop txt next-pos n acc)
+                          (dns-resolv-loop txt next-pos n (cons ip acc))))
+                      (dns-resolv-loop txt next-pos n acc)))))
+              (dns-resolv-loop txt next-pos n acc)))))))
+
+  ;; Parse nameserver IPs from /etc/resolv.conf via ACR dirty read-file.
+  (def- dns-parse-resolv-conf () -> (list str) (!fs-ro !try)
+    (let ((txt (dns-read-file-safe "/etc/resolv.conf")))
+      (if (fx= (len txt) 0)
+        nil
+        (dns-resolv-loop txt 0 (len txt) nil))))
+
+  ;; ============================================================================
+  ;; 5. Pure-Alien RFC-1035 DNS Wire Encoder & Decoder
+  ;; ============================================================================
+
+  ;; Read an unsigned 16-bit big-endian integer from pkt at byte offset off.
+  (def- dns-read-u16 ((pkt str) (off i64)) -> i64
+    (fxor (fxshl (byte pkt off) 8)
+          (byte pkt (fx+ off 1))))
+
+  ;; Return t iff s[pos..end) contains no NUL, ASCII control characters, whitespace, or DEL.
+  (def- dns-bytes-clean-p ((s str) (pos i64) (end i64)) -> bool
+    (if (fx>= pos end)
+      t
+      (let ((c (byte s pos)))
+        (if (or (fx<= c 32) (fx= c 127))
+          nil
+          (dns-bytes-clean-p s (fx+ pos 1) end)))))
+
+  ;; Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks, rejecting empty or control bytes.
+  (def- dns-encode-labels ((s str) (pos i64) (n i64) (acc (list str))) -> (? str)
+    (if (fx>= pos n)
+      (bytes-concat (reverse (cons (bytes-byte 0) acc)))
+      (let* ((dot0 (bytes-find-byte s pos 46))
+             (dot (if (and (fx>= dot0 0) (fx< dot0 n)) dot0 -1))
+             (end (if (fx< dot 0) n dot))
+             (llen (fx- end pos)))
+        (if (or (fx<= llen 0) (fx> llen 63) (not (dns-bytes-clean-p s pos end)))
+          nil
+          (let ((acc1 (cons (sub s pos end) (cons (bytes-byte llen) acc))))
+            (if (fx< dot 0)
+              (bytes-concat (reverse (cons (bytes-byte 0) acc1)))
+              (dns-encode-labels s (fx+ dot 1) n acc1)))))))
+
+  ;; Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname, empty labels, or control bytes.
+  (def- dns-encode-qname ((host str)) -> (? str)
+    (let* ((n0 (len host))
+           (n (if (and (fx> n0 0) (fx= (byte host (fx- n0 1)) 46)) (fx- n0 1) n0)))
+      (if (or (fx<= n 0) (fx> n 253) (fx= (byte host (fx- n 1)) 46))
+        nil
+        (dns-encode-labels host 0 n nil))))
+
+  ;; Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1) from an encoded qname.
+  (def- dns-build-query-qname ((txid i64) (qname str) (qtype i64)) -> str
+    (let ((hdr0 (bytes-u32 (fxor (fxand (fxshr txid 8) 255)
+                             (fxor (fxshl (fxand txid 255) 8) 65536))))
+          (hdr1 (bytes-u64 256))
+          (tail (bytes-u32 (fxor (fxand (fxshr qtype 8) 255)
+                             (fxor (fxshl (fxand qtype 255) 8) 16777216)))))
+      (cat hdr0 hdr1 qname tail)))
+
+  ;; Validate a DNS name chain at off with segment lower bound base, cumulative wire length nlen <= 255,
+  ;; and strictly backward compression pointers (12 <= ptr < base, max 16 hops) preventing loops and forward jumps.
+  (def- dns-validate-name ((pkt str) (off i64) (base i64) (plen i64) (nlen i64) (jumps i64)) -> bool
+    (cond
+      ((or (fx< off 12) (fx>= off plen) (fx> jumps 16)) nil)
+      (t
+       (let ((b (byte pkt off)))
+         (cond
+           ((fx= b 0) (fx<= (fx+ nlen 1) 255))
+           ((fx= (fxand b 192) 192)
+            (if (fx>= (fx+ off 1) plen)
+              nil
+              (let ((ptr (fxor (fxshl (fxand b 63) 8) (byte pkt (fx+ off 1)))))
+                (if (or (fx< ptr 12) (fx>= ptr base))
+                  nil
+                  (dns-validate-name pkt ptr ptr plen nlen (fx+ jumps 1))))))
+           ((fx= (fxand b 192) 0)
+            (let ((nlen1 (fx+ (fx+ nlen 1) b))
+                  (next (fx+ (fx+ off 1) b)))
+              (if (or (fx> nlen1 254) (fx>= next plen))
+                nil
+                (dns-validate-name pkt next base plen nlen1 jumps))))
+           (t nil))))))
+
+  ;; Skip an RFC-1035 domain name starting at off (segment start base, cumulative wire length nlen <= 255),
+  ;; rejecting forward/header/looping compression pointers and truncated labels. Returns next offset or -1.
+  (def- dns-skip-name ((pkt str) (off i64) (base i64) (plen i64) (nlen i64)) -> i64
+    (cond
+      ((or (fx< off 12) (fx>= off plen)) -1)
+      (t
+       (let ((b (byte pkt off)))
+         (cond
+           ((fx= b 0) (if (fx<= (fx+ nlen 1) 255) (fx+ off 1) -1))
+           ((fx= (fxand b 192) 192)
+            (if (fx>= (fx+ off 1) plen)
+              -1
+              (let ((ptr (fxor (fxshl (fxand b 63) 8) (byte pkt (fx+ off 1)))))
+                (cond
+                  ((or (fx< ptr 12) (fx>= ptr base)) -1)
+                  ((dns-validate-name pkt ptr ptr plen nlen 1) (fx+ off 2))
+                  (t -1)))))
+           ((fx= (fxand b 192) 0)
+            (let ((nlen1 (fx+ (fx+ nlen 1) b))
+                  (next (fx+ (fx+ off 1) b)))
+              (if (or (fx> nlen1 254) (fx>= next plen))
+                -1
+                (dns-skip-name pkt next base plen nlen1))))
+           (t -1))))))
+
+  ;; Compare rem label bytes in pkt[po..) and qname[qo..) ASCII case-insensitively.
+  (def- dns-label-eq-ci-p ((pkt str) (po i64) (qname str) (qo i64) (rem i64)) -> bool
+    (if (fx<= rem 0)
+      t
+      (let* ((a0 (byte pkt po))
+             (b0 (byte qname qo))
+             (a (if (and (fx>= a0 65) (fx<= a0 90)) (fx+ a0 32) a0))
+             (b (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
+        (if (fx= a b)
+          (dns-label-eq-ci-p pkt (fx+ po 1) qname (fx+ qo 1) (fx- rem 1))
+          nil))))
+
+  ;; Verify that the uncompressed Question QNAME at pkt[off..plen) matches wire qname case-insensitively.
+  ;; Returns the byte offset immediately after the Question QNAME, or -1 on mismatch or truncation.
+  (def- dns-match-qname ((pkt str) (off i64) (plen i64) (qname str) (qoff i64) (qlen i64)) -> i64
+    (if (or (fx>= qoff qlen) (fx>= off plen))
+      -1
+      (let ((qb (byte qname qoff))
+            (pb (byte pkt off)))
+        (cond
+          ((not (fx= qb pb)) -1)
+          ((fx= qb 0) (if (fx= (fx+ qoff 1) qlen) (fx+ off 1) -1))
+          ((or (fx> (fx+ (fx+ qoff 1) qb) qlen) (fx>= (fx+ (fx+ off 1) pb) plen)) -1)
+          ((not (dns-label-eq-ci-p pkt (fx+ off 1) qname (fx+ qoff 1) qb)) -1)
+          (t (dns-match-qname pkt (fx+ (fx+ off 1) pb) plen qname (fx+ (fx+ qoff 1) qb) qlen))))))
+
+  ;; Format 4 bytes of A-record RDATA at pkt[off..off+4) as dotted-decimal IPv4 string.
+  (def- dns-fmt-ipv4-rdata ((pkt str) (off i64)) -> str
+    (cat (str (byte pkt off)) "."
+         (str (byte pkt (fx+ off 1))) "."
+         (str (byte pkt (fx+ off 2))) "."
+         (str (byte pkt (fx+ off 3)))))
+
+  ;; Map a 4-bit nibble 0..15 to its lowercase ASCII hex byte code.
+  (def- dns-hex-nib ((nib i64)) -> i64
+    (if (fx< nib 10) (fx+ 48 nib) (fx+ 87 nib)))
+
+  ;; Format a 16-bit integer v in lowercase hexadecimal without leading zeros using at most one slice.
+  (def- dns-hex16 ((v i64)) -> str
+    (if (fx< v 16)
+      (bytes-byte (dns-hex-nib v))
+      (let* ((c0 (dns-hex-nib (fxand (fxshr v 12) 15)))
+             (c1 (dns-hex-nib (fxand (fxshr v 8) 15)))
+             (c2 (dns-hex-nib (fxand (fxshr v 4) 15)))
+             (c3 (dns-hex-nib (fxand v 15)))
+             (w4 (bytes-u32 (fxor c0 (fxor (fxshl c1 8) (fxor (fxshl c2 16) (fxshl c3 24)))))))
+        (cond
+          ((fx>= v 4096) w4)
+          ((fx>= v 256) (sub w4 1 4))
+          (t (sub w4 2 4))))))
+
+  ;; Drop k leading elements from a list of 16-bit words.
+  (def- dns-drop-words ((ws (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null ws))
+      ws
+      (dns-drop-words (cdr ws) (fx- k 1))))
+
+  ;; Extract the 8 big-endian 16-bit groups of an AAAA record at pkt[off..off+16).
+  (def- dns-ipv6-words ((pkt str) (off i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i 8)
+      (reverse acc)
+      (dns-ipv6-words pkt off (fx+ i 1)
+        (cons (dns-read-u16 pkt (fx+ off (fx* i 2))) acc))))
+
+  ;; Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len).
+  (def- dns-ipv6-best-run ((ws (list i64)) (i i64) (cur-pos i64) (cur-len i64) (best-pos i64) (best-len i64)) -> ParsePosVal
+    (cond
+      ((null ws) (cons best-pos best-len))
+      ((fx= (car ws) 0)
+       (let* ((cp (if (fx< cur-pos 0) i cur-pos))
+              (cl (fx+ cur-len 1))
+              (better (and (fx>= cl 2) (fx> cl best-len))))
+         (dns-ipv6-best-run (cdr ws) (fx+ i 1) cp cl
+           (if better cp best-pos)
+           (if better cl best-len))))
+      (t (dns-ipv6-best-run (cdr ws) (fx+ i 1) -1 0 best-pos best-len))))
+
+  ;; Emit canonical RFC-5952 IPv6 text chunks from remaining 16-bit groups starting at index i.
+  (def- dns-fmt-ipv6-loop ((ws (list i64)) (i i64) (bpos i64) (blen i64) (acc (list str))) -> str
+    (cond
+      ((or (fx>= i 8) (null ws)) (bytes-concat (reverse acc)))
+      ((and (fx>= blen 2) (fx= i bpos))
+       (dns-fmt-ipv6-loop (dns-drop-words ws blen) (fx+ i blen) bpos blen (cons "::" acc)))
+      (t
+       (let* ((need-sep (and (fx> i 0) (not (and (fx>= blen 2) (fx= i (fx+ bpos blen))))))
+              (grp (dns-hex16 (car ws)))
+              (acc1 (if need-sep (cons grp (cons ":" acc)) (cons grp acc))))
+         (dns-fmt-ipv6-loop (cdr ws) (fx+ i 1) bpos blen acc1)))))
+
+  ;; Format 16 bytes of AAAA-record RDATA at pkt[off..off+16) as a canonical IPv6 string.
+  (def- dns-fmt-ipv6-rdata ((pkt str) (off i64)) -> str
+    (let* ((ws (dns-ipv6-words pkt off 0 nil))
+           (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
+      (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil)))
+
+  ;; Skip and validate rem Authority/Additional RRs starting at off, returning next offset or -1 on error.
+  (def- dns-skip-rrs ((pkt str) (off i64) (plen i64) (rem i64)) -> i64
+    (if (fx<= rem 0)
+      off
+      (let ((off1 (dns-skip-name pkt off off plen 0)))
+        (if (or (fx< off1 0) (fx> (fx+ off1 10) plen))
+          -1
+          (let* ((rdlen (dns-read-u16 pkt (fx+ off1 8)))
+                 (next (fx+ (fx+ off1 10) rdlen)))
+            (if (fx> next plen)
+              -1
+              (dns-skip-rrs pkt next plen (fx- rem 1))))))))
+
+  ;; Parse rem DNS answer RRs starting at off, returning (cons next-off ips) or nil on any malformed RR.
+  ;; Rejects truncated RRs, bad names, and IN A / AAAA records with invalid RDLENGTH.
+  (def- dns-parse-answers ((pkt str) (off i64) (plen i64) (rem i64) (want-qtype i64) (acc (list str))) -> (? DnsAnswersRes)
+    (if (fx<= rem 0)
+      (cons off (reverse acc))
+      (let ((off1 (dns-skip-name pkt off off plen 0)))
+        (if (or (fx< off1 0) (fx> (fx+ off1 10) plen))
+          nil
+          (let* ((rtype (dns-read-u16 pkt off1))
+                 (rclass (dns-read-u16 pkt (fx+ off1 2)))
+                 (rdlen (dns-read-u16 pkt (fx+ off1 8)))
+                 (rdata (fx+ off1 10))
+                 (next (fx+ rdata rdlen)))
+            (cond
+              ((fx> next plen) nil)
+              ((and (fx= rclass 1) (fx= rtype 1) (not (fx= rdlen 4))) nil)
+              ((and (fx= rclass 1) (fx= rtype 28) (not (fx= rdlen 16))) nil)
+              (t
+               (let ((acc1 (cond
+                             ((and (fx= rclass 1) (fx= rtype 1)
+                                   (or (fx= want-qtype 0) (fx= want-qtype 1)))
+                              (let ((ip (dns-fmt-ipv4-rdata pkt rdata)))
+                                (if (dns-str-mem-p ip acc) acc (cons ip acc))))
+                             ((and (fx= rclass 1) (fx= rtype 28)
+                                   (or (fx= want-qtype 0) (fx= want-qtype 28)))
+                              (let ((ip (dns-fmt-ipv6-rdata pkt rdata)))
+                                (if (dns-str-mem-p ip acc) acc (cons ip acc))))
+                             (t acc))))
+                 (dns-parse-answers pkt next plen (fx- rem 1) want-qtype acc1)))))))))
+
+  ;; Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
+  ;; Rejects non-zero OPCODE/RCODE, TC=1, QDCOUNT > 1, mismatched questions, impossible header counts,
+  ;; and truncated or malformed Answer, Authority, or Additional RRs.
+  (def- dns-parse-response ((pkt str) (expected-txid i64) (expected-qname str) (want-qtype i64)) -> (? DnsParsedResp)
+    (let ((plen (len pkt)))
+      (if (fx< plen 12)
+        nil
+        (let ((txid (dns-read-u16 pkt 0))
+              (flags (dns-read-u16 pkt 2)))
+          (cond
+            ((or (not (fx= txid expected-txid))
+                 (fx= (fxand flags 32768) 0))
+             nil)
+            ((or (not (fx= (fxand flags 30720) 0))
+                 (not (fx= (fxand flags 15) 0))
+                 (not (fx= (fxand flags 512) 0)))
+             (cons 'ok nil))
+            (t
+             (let* ((qdcount (dns-read-u16 pkt 4))
+                    (ancount (dns-read-u16 pkt 6))
+                    (nscount (dns-read-u16 pkt 8))
+                    (arcount (dns-read-u16 pkt 10))
+                    (aoff (cond
+                            ((fx= qdcount 0) 12)
+                            ((fx= qdcount 1)
+                             (let ((qend (dns-match-qname pkt 12 plen expected-qname 0 (len expected-qname))))
+                               (if (or (fx< qend 0) (fx> (fx+ qend 4) plen))
+                                 -1
+                                 (let ((qtype (dns-read-u16 pkt qend))
+                                       (qclass (dns-read-u16 pkt (fx+ qend 2))))
+                                   (if (and (fx= qclass 1)
+                                            (or (fx= want-qtype 0) (fx= qtype want-qtype)))
+                                     (fx+ qend 4)
+                                     -1)))))
+                            (t -1)))
+                    (total-rrs (fx+ ancount (fx+ nscount arcount))))
+               (if (or (fx< aoff 0) (fx> (fx* total-rrs 11) (fx- plen aoff)))
+                 (cons 'ok nil)
+                 (let ((ans (dns-parse-answers pkt aoff plen ancount want-qtype nil)))
+                   (cond
+                     ((null ans) (cons 'ok nil))
+                     ((fx< (dns-skip-rrs pkt (car ans) plen (fx+ nscount arcount)) 0)
+                      (cons 'ok nil))
+                     (t (cons 'ok (cdr ans)))))))))))))
+
+  ;; ============================================================================
+  ;; 6. Public Non-Blocking DNS Query & Resolver Functions
+  ;; ============================================================================
+
+  ;; Parse one hexadecimal value in s[pos..end) into an i64.
+  (def- dns-parse-hex-val ((s str) (pos i64) (end i64) (acc i64)) -> i64
+    (if (fx>= pos end)
+      acc
+      (let* ((c (byte s pos))
+             (d (cond
+                  ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                  ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                  (t (fx- c 55)))))
+        (dns-parse-hex-val s (fx+ pos 1) end (fxor (fxshl acc 4) d)))))
+
+  ;; Prepend n zero 16-bit words onto acc.
+  (def- dns-prepend-zeros ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0)
+      acc
+      (dns-prepend-zeros (fx- n 1) (cons 0 acc))))
+
+  ;; Parse a dotted-decimal IPv4 tail starting at pos into two 16-bit big-endian words.
+  (def- dns-parse-ipv4-words ((s str) (pos i64) (n i64)) -> (list i64)
+    (let ((r0 (ipv4-parse-oct s pos n 0 0)))
+      (if (null r0)
+        (list 0 0)
+        (let ((r1 (ipv4-parse-oct s (fx+ (car r0) 1) n 0 0)))
+          (if (null r1)
+            (list 0 0)
+            (let ((r2 (ipv4-parse-oct s (fx+ (car r1) 1) n 0 0)))
+              (if (null r2)
+                (list 0 0)
+                (let ((r3 (ipv4-parse-oct s (fx+ (car r2) 1) n 0 0)))
+                  (if (null r3)
+                    (list 0 0)
+                    (list (fxor (fxshl (cdr r0) 8) (cdr r1))
+                          (fxor (fxshl (cdr r2) 8) (cdr r3))))))))))))
+
+  ;; Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
+  (def- dns-parse-ipv6-groups ((s str) (pos i64) (n i64) (in-tail bool) (head (list i64)) (tail (list i64))) -> (pair (list i64) (list i64))
+    (if (fx>= pos n)
+      (cons head tail)
+      (let ((npos (ipv6-scan-hex-end s pos n 0)))
+        (cond
+          ((fx< npos 0) (cons head tail))
+          ((and (fx< npos n) (fx= (byte s npos) 46))
+           (let* ((ws (dns-parse-ipv4-words s pos n))
+                  (w0 (nth 0 ws))
+                  (w1 (nth 1 ws)))
+             (if in-tail
+               (cons head (cons w1 (cons w0 tail)))
+               (cons (cons w1 (cons w0 head)) tail))))
+          (t
+           (let* ((w (dns-parse-hex-val s pos npos 0))
+                  (head1 (if in-tail head (cons w head)))
+                  (tail1 (if in-tail (cons w tail) tail)))
+             (cond
+               ((fx>= npos n) (cons head1 tail1))
+               ((and (fx< (fx+ npos 1) n) (fx= (byte s (fx+ npos 1)) 58))
+                (dns-parse-ipv6-groups s (fx+ npos 2) n t head1 tail1))
+               (t
+                (dns-parse-ipv6-groups s (fx+ npos 1) n in-tail head1 tail1)))))))))
+
+  ;; Canonicalize a validated nameserver literal into rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 form
+  ;; without re-validating or allocating when already canonical (e.g. "127.0.0.1", "::1", "::").
+  (def- dns-canonical-ip ((ip str) (is-v4 bool) (is-v6 bool)) -> str
+    (cond
+      ((equal ip "localhost") "127.0.0.1")
+      (is-v4
+       (let ((n (len ip)))
+         (if (ipv4-canonical-p ip 0 n t)
+           ip
+           (let ((os (ipv4-octets ip 0 n nil)))
+             (cat (str (nth 0 os)) "." (str (nth 1 os)) "." (str (nth 2 os)) "." (str (nth 3 os)))))))
+      ((not is-v6) ip)
+      ((or (equal ip "::1") (equal ip "::")) ip)
+      (t
+       (let* ((n (len ip))
+              (starts-dc (and (fx>= n 2) (fx= (byte ip 0) 58) (fx= (byte ip 1) 58)))
+              (parsed (if starts-dc
+                        (dns-parse-ipv6-groups ip 2 n t nil nil)
+                        (dns-parse-ipv6-groups ip 0 n nil nil nil)))
+              (head (reverse (car parsed)))
+              (tail (reverse (cdr parsed)))
+              (zcnt (fx- 8 (fx+ (len head) (len tail))))
+              (ws (append head (dns-prepend-zeros zcnt tail)))
+              (br (dns-ipv6-best-run ws 0 -1 0 -1 0)))
+         (dns-fmt-ipv6-loop ws 0 (car br) (cdr br) nil)))))
+
+  ;; Clamp a positive millisecond timeout to [1, 86400000] (24h) so ns conversion never overflows 61-bit fixnums.
+  (def- dns-clamp-timeout ((timeout-ms i64) (default-ms i64)) -> i64
+    (cond
+      ((fx<= timeout-ms 0) default-ms)
+      ((fx> timeout-ms 86400000) 86400000)
+      (t timeout-ms)))
+
+  ;; Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+  ;; Accepts only datagrams from server-ip:server-port; counts skips-left only on bad packets from
+  ;; the queried server so spoofed traffic from unrelated ports cannot abort the query early.
+  (def- dns-recv-loop ((fd i64) (txid i64) (qname str) (qtype i64) (server-ip str) (server-port i64) (deadline-ns i64) (skips-left i64)) -> (list str) !io
+    (let* ((now (sys-time-ns))
+           (rem-ns (fx- deadline-ns now)))
+      (if (or (fx<= rem-ns 0) (fx<= skips-left 0))
+        nil
+        (let* ((rem-ms0 (fx/ (fx+ rem-ns 999999) 1000000))
+               (rem-ms (if (fx< rem-ms0 1) 1 rem-ms0))
+               (rec (acr-udp-recv-from-opt fd 4096 rem-ms)))
+          (if (null rec)
+            nil
+            (let ((peer-ip (nth 1 rec))
+                  (peer-port (nth 2 rec)))
+              (if (or (not (equal peer-ip server-ip)) (not (fx= peer-port server-port)))
+                (dns-recv-loop fd txid qname qtype server-ip server-port deadline-ns skips-left)
+                (let ((parsed (dns-parse-response (car rec) txid qname qtype)))
+                  (if (pairp parsed)
+                    (cdr parsed)
+                    (dns-recv-loop fd txid qname qtype server-ip server-port deadline-ns (fx- skips-left 1)))))))))))
+
+  ;; Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
+  ;; Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/malformed input or response.
+  (def acr-dns-query-server ((host str) (server-ip str) (server-port i64) (qtype i64) (timeout-ms i64)) -> (list str) !io
+    (if (or (fx< server-port 1) (fx> server-port 65535) (fx< qtype 0) (fx> qtype 65535))
+      nil
+      (let* ((is-v4 (ipv4-literal-p server-ip))
+             (is-v6 (if is-v4 nil (ipv6-literal-p server-ip)))
+             (srv-ok (or is-v4 is-v6 (equal server-ip "localhost"))))
+        (if (not srv-ok)
+          nil
+          (let ((qname (dns-encode-qname host)))
+            (if (null qname)
+              nil
+              (let* ((tmo (dns-clamp-timeout timeout-ms 2000))
+                     (now (sys-time-ns))
+                     (txid0 (fxand (fxor (fxshr now 4) (fxshr now 20)) 65535))
+                     (txid (if (fx= txid0 0) 1 txid0))
+                     (pkt (dns-build-query-qname txid qname qtype))
+                     (canon-srv (dns-canonical-ip server-ip is-v4 is-v6))
+                     (bind-host (if is-v6 "::" "0.0.0.0"))
+                     (bp (acr-udp-bind-opt bind-host 0)))
+                (if (null bp)
+                  nil
+                  (let* ((fd (car bp))
+                         (sent (acr-udp-send-to-opt fd canon-srv server-port pkt tmo)))
+                    (if (or (null sent) (not (fx= sent (len pkt))))
+                      (progn (acr-udp-close fd) nil)
+                      (let ((res (dns-recv-loop fd txid qname qtype canon-srv server-port
+                                   (fx+ (sys-time-ns) (fx* tmo 1000000)) 256)))
+                        (acr-udp-close fd)
+                        res)))))))))))
+
+  ;; Collect elements of ys not present in xs or acc (in reverse order).
+  (def- dns-merge-filter ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ys) (reverse acc))
+      ((or (dns-str-mem-p (car ys) xs) (dns-str-mem-p (car ys) acc))
+       (dns-merge-filter xs (cdr ys) acc))
+      (t (dns-merge-filter xs (cdr ys) (cons (car ys) acc)))))
+
+  ;; Append elements of ys not already in xs (preserving order in linear time).
+  (def- dns-merge-ips ((xs (list str)) (ys (list str))) -> (list str)
+    (cond
+      ((null ys) xs)
+      ((null xs) (dns-merge-filter nil ys nil))
+      (t
+       (let ((extra (dns-merge-filter xs ys nil)))
+         (if (null extra) xs (append xs extra))))))
+
+  ;; Split remaining budget rem-ns evenly across slots without overflowing 61-bit fixnums.
+  (def- dns-slot-timeout-ms ((rem-ns i64) (slots i64)) -> i64
+    (let* ((rem-ms (fx/ (fx+ rem-ns 999999) 1000000))
+           (s (if (fx< slots 1) 1 slots))
+           (per (fx/ (fx+ rem-ms (fx- s 1)) s)))
+      (if (fx< per 1) 1 per)))
+
+  ;; Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
+  ;; splitting the remaining timeout budget across all remaining servers so failover can proceed.
+  (def- dns-try-servers ((host str) (servers (list str)) (deadline-ns i64)) -> (list str) !io
+    (if (null servers)
+      nil
+      (let ((rem-ns (fx- deadline-ns (sys-time-ns))))
+        (if (fx<= rem-ns 0)
+          nil
+          (let* ((nsrv (len servers))
+                 (slots4 (fx* nsrv 2))
+                 (per-ms (dns-slot-timeout-ms rem-ns slots4))
+                 (srv (car servers))
+                 (ips4 (acr-dns-query-server host srv 53 1 per-ms))
+                 (rem2-ns (fx- deadline-ns (sys-time-ns)))
+                 (slots6 (fx- slots4 1))
+                 (ips6 (if (fx> rem2-ns 0)
+                         (acr-dns-query-server host srv 53 28 (dns-slot-timeout-ms rem2-ns slots6))
+                         nil))
+                 (merged (dns-merge-ips ips4 ips6)))
+            (if (pairp merged)
+              merged
+              (dns-try-servers host (cdr servers) deadline-ns)))))))
+
+  ;; Resolve host to a list of IPv4/IPv6 address strings without blocking OS worker threads.
+  ;; Checks: (1) direct IPv4/IPv6 literal, (2) /etc/hosts, (3) RFC-1035 UDP queries to /etc/resolv.conf.
+  (def acr-dns-resolve ((host str) (timeout-ms i64)) -> (list str) (!io !fs-ro !try)
+    (let ((hlen (len host)))
+      (cond
+        ((or (fx<= hlen 0) (fx> hlen 254) (not (dns-bytes-clean-p host 0 hlen)))
+         nil)
+        ((or (ipv4-literal-p host) (ipv6-literal-p host))
+         (list host))
+        (t
+         (let ((from-hosts (dns-lookup-hosts host)))
+           (if (pairp from-hosts)
+             from-hosts
+             (let ((servers (dns-parse-resolv-conf)))
+               (if (null servers)
+                 nil
+                 (let ((tmo (dns-clamp-timeout timeout-ms 3000)))
+                   (dns-try-servers host servers (fx+ (sys-time-ns) (fx* tmo 1000000))))))))))))
+
+  ;; ============================================================================
+  ;; 7. Zero-Copy Transfers (sendfile, splice) and io_uring Probe
+  ;; ============================================================================
+
+  ;; Zero-copy transfer spec #(op path a b head): __acr_rt_tcp_sendfile takes op 1 (write head, then
+  ;; sendfile b bytes of path from offset a); __acr_rt_tcp_write accepts op 2 (splice b bytes from TCP
+  ;; handle a) and op 3 (probe io_uring) in place of bytes.
+  (type XferSpec (tuple i64 str i64 i64 str))
+
+  ;; Zero-copy send of count bytes (count < 0 = to EOF) of regular file path from byte offset onto TCP
+  ;; socket fd via sendfile(2), with one timeout-ms deadline for the whole transfer (< 0 infinite).
+  ;; Returns bytes sent (fewer only if the file shrank meanwhile), or nil when path cannot be opened as a
+  ;; regular file holding count bytes past offset (nothing is sent then), or the socket fails, times
+  ;; out or the actor is killed. FIFOs and devices are rejected without blocking; cold files may still
+  ;; block the worker on disk reads, as with any sendfile(2) server.
+  (def acr-net-sendfile ((fd i64) (path str) (offset i64) (count i64) (timeout-ms i64)) -> (? i64) (!io !fs-ro)
+    (acr-net-sendfile-with-head fd "" path offset count timeout-ms))
+
+  ;; Like acr-net-sendfile, but first writes head (e.g. HTTP response headers) corked with MSG_MORE so
+  ;; it shares packets with the file bytes. head is only written once path proved to be a regular file
+  ;; holding count bytes past offset. Returns head length plus file bytes sent, or nil.
+  (def acr-net-sendfile-with-head ((fd i64) (head str) (path str) (offset i64) (count i64) (timeout-ms i64))
+                                  -> (? i64) (!io !fs-ro)
+    (let ((r (acr-net-sendfile-status fd head path offset count timeout-ms)))
+      (if (and (not (null r)) (fx< r 0)) nil r)))
+
+  ;; Like acr-net-sendfile-with-head, but tells a file that cannot be served apart from a socket failure:
+  ;; returns head length plus file bytes sent, -1 when path is not a regular file holding count bytes past
+  ;; offset (or the total would not fit a fixnum) and nothing was written, so the caller may still send an
+  ;; error response, or nil when the socket fails, times out or the actor is killed.
+  (def acr-net-sendfile-status ((fd i64) (head str) (path str) (offset i64) (count i64) (timeout-ms i64))
+                               -> (? i64) (!io !fs-ro)
+    (if (or (fx< offset 0) (fx= (len path) 0))
+      -1
+      (__acr_rt_tcp_sendfile fd (vec 1 path offset count head) timeout-ms)))
+
+  ;; Zero-copy relay of up to count bytes (count < 0 = until EOF) from TCP socket src-fd onto TCP socket
+  ;; dst-fd through a kernel pipe via splice(2), with one timeout-ms deadline for the whole relay (< 0
+  ;; infinite). Closing either socket ends the relay. Returns bytes delivered (fewer when src-fd reached
+  ;; EOF first), or nil on error, timeout or a kill of the relaying actor.
+  (def acr-net-splice ((src-fd i64) (dst-fd i64) (count i64) (timeout-ms i64)) -> (? i64) !io
+    (if (fx= src-fd dst-fd)
+      nil
+      (__acr_rt_tcp_write dst-fd (vec 2 "" src-fd count "") timeout-ms)))
+
+  ;; Probe whether the kernel grants io_uring rings to this process: 1 when it does, else the negative
+  ;; errno io_uring_setup(2) returned (-38 ENOSYS, -1 EPERM under a sysctl/seccomp policy, ...).
+  ;; This does not select the backend; use acr-net-uring-shards to check what is running.
+  (def acr-net-uring-probe () -> i64 !io
+    (let ((r (__acr_rt_tcp_write 0 (vec 3 "" 0 0 "") 0)))
+      (if (null r) -38 r)))
+
+  ;; Count active io_uring shards without initializing the reactor (0 = inactive or all epoll).
+  (def acr-net-uring-shards () -> i64 !io
+    (let ((r (__acr_rt_tcp_write 0 (vec 4 "" 0 0 "") 0)))
+      (if (null r) 0 r))))

@@ -1,0 +1,226 @@
+;;; bench/ann/alien_arm.aln -- Alien -O2 ANN benchmark arm & deterministic shared fixture generator.
+;;; Usage:
+;;;   <bin> --call main -- gen <dir>
+;;;   <bin> --call main -- hnsw <dir>
+;;;   <bin> --call main -- pq <dir>
+;;;   <bin> --call main -- exact1c <dir>
+;;;   <bin> --call main -- exact8c <dir>
+
+(import result :as res)
+(import ann :as ann)
+
+;; Unwraps Ok or aborts with context.
+(def- (must-ok a) ((tag str) (r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat tag ": " e)))))
+
+;; Deterministic 60-bit PRNG step.
+(def- rng-step ((s i64)) -> (pair i64 i64)
+  (let* ((s1 (fxand (fx+ s 704602925438635313) 1152921504606846975))
+         (z1 (fxand (fx* (fxxor s1 (fxshr s1 30)) 692096980949156205) 1152921504606846975))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 965449036638838211) 1152921504606846975)))
+    (cons s1 (fxand (fxxor z2 (fxshr z2 31)) 1152921504606846975))))
+
+;; Uniform double in (0, 1].
+(def- rng-unit ((s i64)) -> (pair i64 f64)
+  (let ((st (rng-step s)))
+    (cons (car st) (f64/ (f64+ (f64 (fxand (cdr st) 4503599627370495)) 1.0) 4503599627370496.0))))
+
+;; Irwin-Hall standard normal sample.
+(def- rand-gauss ((s i64) (rem i64) (acc f64)) -> (pair i64 f64)
+  (if (fx<= rem 0)
+    (cons s (f64* (f64- acc 3.0) 1.4142135623730951))
+    (let ((st (rng-unit s)))
+      (rand-gauss (car st) (fx- rem 1) (f64+ acc (cdr st))))))
+
+;; Fills tot Gaussian f32 lanes in place.
+(def- fill-gauss! ((i i64) (tot i64) (s i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (if (fx>= i tot)
+    (cons s out)
+    (let ((g (rand-gauss s 6 0.0)))
+      (fill-gauss! (fx+ i 1) tot (car g) (f32-vec-set out i (cdr g))))))
+
+;; Fills n * dim clustered Gaussian vectors around nc centers.
+(def- fill-clustered! ((cents f32-vec) (nc i64) (i i64) (n i64) (j i64) (dim i64)
+                       (sig f64) (s i64) (ci i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (cond
+    ((fx>= i n) (cons s out))
+    ((fx>= j dim)
+     (let ((st (rng-step s)))
+       (fill-clustered! cents nc (fx+ i 1) n 0 dim sig (car st) (fxmod (cdr st) nc) out)))
+    (t
+     (let* ((g (rand-gauss s 6 0.0))
+            (c (f32-vec-ref cents (fx+ (fx* ci dim) j)))
+            (v (f64+ c (f64* sig (cdr g)))))
+       (fill-clustered! cents nc i n (fx+ j 1) dim sig (car g) ci
+         (f32-vec-set out (fx+ (fx* i dim) j) v))))))
+
+;; Generates n clustered vectors around nc centers.
+(def- gen-clustered ((cents f32-vec) (nc i64) (n i64) (dim i64) (sig f64) (seed i64)) -> (pair i64 f32-vec)
+  (let ((st (rng-step seed)))
+    (fill-clustered! cents nc 0 n 0 dim sig (car st) (fxmod (cdr st) nc) (f32-vec-make (fx* n dim) 0.0))))
+
+;; Packs (n, dim) header + raw f32-vec bytes.
+(def- pack-f32-mat ((v f32-vec) (n i64) (dim i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new (fx+ 8 (fx* (fx* n dim) 4))))
+         ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb0 n) dim))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (bytes-from-tvec v 0 (fx* n dim)))))
+    (strbuf-to-str sb2)))
+
+;; Packs one query's top-k hit ids as u32s into sb.
+(def- pack-hit-row! ((hs (vec ann/AnnHit)) (j i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    sb
+    (let ((id (if (fx< j (len hs)) (ann/annhit-id (vec-ref hs j)) -1)))
+      (pack-hit-row! hs (fx+ j 1) k (strbuf-push-u32! sb id)))))
+
+;; Packs batch ground truth (nq, k) header + nq*k i32 ids.
+(def- pack-truth ((bs (vec (vec ann/AnnHit))) (i i64) (nq i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i nq)
+    (strbuf-to-str sb)
+    (pack-truth bs (fx+ i 1) nq k (pack-hit-row! (vec-ref bs i) 0 k sb))))
+
+;; Loads exact truth ids from truth1k.bin into (vec (vec AnnHit)).
+(def- load-truth-row ((raw str) (off i64) (j i64) (k i64) (acc (list ann/AnnHit))) -> (vec ann/AnnHit)
+  (if (fx>= j k)
+    (apply vec (reverse acc))
+    (load-truth-row raw off (fx+ j 1) k
+      (cons (ann/make-annhit (bytes-u32-at raw (fx+ off (fxshl j 2))) 0.0) acc))))
+
+;; Loads all nq ground-truth top-k rows from raw binary bytes.
+(def- load-truth-all ((raw str) (i i64) (nq i64) (k i64) (acc (list (vec ann/AnnHit)))) -> (vec (vec ann/AnnHit))
+  (if (fx>= i nq)
+    (apply vec (reverse acc))
+    (load-truth-all raw (fx+ i 1) nq k
+      (cons (load-truth-row raw (fx+ 8 (fxshl (fx* i k) 2)) 0 k nil) acc))))
+
+;; 32-bit FNV-1a mixer over integer hit ids for exact cross-language verification.
+(def- mix32 ((h i64) (x int)) -> i64
+  (let ((lo (if (fixnump x) (fxand x 4294967295) (mod x 4294967296))))
+    (fxand (fx* (fxxor h (if (fixnump lo) lo 0)) 16777619) 4294967295)))
+
+;; Hashes top-k hit ids for one query.
+(def- hash-row ((hs (vec ann/AnnHit)) (j i64) (h i64)) -> i64
+  (if (fx>= j (len hs)) h (hash-row hs (fx+ j 1) (mix32 h (ann/annhit-id (vec-ref hs j))))))
+
+;; Hashes top-k hit ids across a whole batch of queries.
+(def- hash-batch ((bs (vec (vec ann/AnnHit))) (i i64) (h i64)) -> i64
+  (if (fx>= i (len bs)) h (hash-batch bs (fx+ i 1) (hash-row (vec-ref bs i) 0 h))))
+
+;; Formats a [0, 1] recall ratio with 4 decimal places.
+(def- fmt4 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 10000.0) 0.5)))
+         (ip (fx/ sc 10000))
+         (fp (fxmod sc 10000))
+         (pad (cond ((fx< fp 10) "000") ((fx< fp 100) "00") ((fx< fp 1000) "0") (t ""))))
+    (cat (str ip) "." pad (str fp))))
+
+;; Generates all shared benchmark binary fixtures under dir.
+(def- do-gen ((dir str)) -> str (!io !fs)
+  (let* ((lim (ann/default-ann-limits))
+         (cp0 (fill-gauss! 0 (fx* 16 128) 20261206 (f32-vec-make (fx* 16 128) 0.0)))
+         (p10k (gen-clustered (cdr cp0) 16 10000 128 0.65 (car cp0)))
+         (pq1k (gen-clustered (cdr cp0) 16 1000 128 0.70 (car p10k)))
+         (base10k (cdr p10k))
+         (q1k (cdr pq1k))
+         (truth1k (must-ok "truth1k" (ann/ann-exact-topk-batch-par base10k 128 q1k 10 'l2 lim 8)))
+         ((sb-t !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx+ 8 (fx* 1000 40))) 1000) 10))
+         (traw (pack-truth truth1k 0 1000 10 sb-t))
+         ;; 50,000 x 128-dim dataset trained with PQ-16 (K=256, dsub=8) for exact shared ADC scan benchmark.
+         (p50k (gen-clustered (cdr cp0) 16 50000 128 0.65 (car pq1k)))
+         (pqi (must-ok "pq50k" (ann/pq-build (cdr p50k) 128 (ann/pq-config 16 256 8 42))))
+         (cents (ann/pqindex-centroids pqi))
+         (codes (ann/pqindex-codes pqi))
+         ((sb-c !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32!
+                           (strbuf-new (fx+ 12 (fx* (f64-vec-len cents) 8))) 16) 256) 8))
+         (craw (strbuf-to-str (strbuf-push-str! sb-c (bytes-from-tvec cents 0 (f64-vec-len cents)))))
+         ((sb-k !strbuf) (strbuf-push-u32! (strbuf-push-u32!
+                           (strbuf-new (fx+ 8 (u8-vec-len codes))) 50000) 16))
+         (kraw (strbuf-to-str (strbuf-push-str! sb-k (bytes-from-tvec codes 0 (u8-vec-len codes)))))
+         (q200 (bytes-to-f32-vec (bytes-from-tvec q1k 0 (fx* 200 128)) 0 (fx* 200 128))))
+    (bytes-write-file (pack-f32-mat base10k 10000 128) (cat dir "/base10k.bin") 420)
+    (bytes-write-file (pack-f32-mat q1k 1000 128) (cat dir "/q1k.bin") 420)
+    (bytes-write-file traw (cat dir "/truth1k.bin") 420)
+    (bytes-write-file craw (cat dir "/pq50k_cents.bin") 420)
+    (bytes-write-file kraw (cat dir "/pq50k_codes.bin") 420)
+    (bytes-write-file (pack-f32-mat q200 200 128) (cat dir "/pq50k_q200.bin") 420)
+    "GEN_OK"))
+
+;; Runs Workload 1: HNSW Build (10k x 128d, M=16, efC=128) + 1,000 Top-10 Queries (efS=64).
+(def- do-hnsw ((dir str)) -> str (!io !fs-ro)
+  (let* ((braw (read-file (cat dir "/base10k.bin")))
+         (qraw (read-file (cat dir "/q1k.bin")))
+         (traw (read-file (cat dir "/truth1k.bin")))
+         (n (bytes-u32-at braw 0))
+         (dim (bytes-u32-at braw 4))
+         (nq (bytes-u32-at qraw 0))
+         (k (bytes-u32-at traw 4))
+         (base (bytes-to-f32-vec braw 8 (fx* n dim)))
+         (qs (bytes-to-f32-vec qraw 8 (fx* nq dim)))
+         (truth (load-truth-all traw 0 nq k nil))
+         (cfg (ann/hnsw-config 'l2 16 128 64 42))
+         (t0 (sys-time-ns))
+         (idx (must-ok "hnsw-build" (ann/hnsw-build base dim cfg)))
+         (t1 (sys-time-ns))
+         (hits (must-ok "hnsw-q" (ann/hnsw-search-batch idx qs 10 64)))
+         (t2 (sys-time-ns))
+         (rec (must-ok "rec" (ann/ann-recall-at-k hits truth 10)))
+         (chk (hash-batch hits 0 2166136261)))
+    (if (f64< rec 0.96)
+      (error (cat "HNSW recall@10 below 0.96: " (fmt4 rec)))
+      (progn
+        (print (cat "hnsw " (str (fx- t1 t0)) " " (str (fx- t2 t1)) " " (fmt4 rec) " " (str chk)))
+        "OK"))))
+
+;; Runs Workload 2: 50,000 x 128-dim PQ-16 ADC Scan x 200 queries.
+(def- do-pq ((dir str)) -> str (!io !fs-ro)
+  (let* ((craw (read-file (cat dir "/pq50k_cents.bin")))
+         (kraw (read-file (cat dir "/pq50k_codes.bin")))
+         (qraw (read-file (cat dir "/pq50k_q200.bin")))
+         (m (bytes-u32-at craw 0))
+         (ks (bytes-u32-at craw 4))
+         (dsub (bytes-u32-at craw 8))
+         (n (bytes-u32-at kraw 0))
+         (nq (bytes-u32-at qraw 0))
+         (dim (fx* m dsub))
+         (cents (bytes-to-f64-vec craw 12 (fx* (fx* m ks) dsub)))
+         (codes (u8-vec-copy-str (u8-vec-make (fx* n m) 0) 0 (sub kraw 8 (fx+ 8 (fx* n m)))))
+         (qs (bytes-to-f32-vec qraw 8 (fx* nq dim)))
+         (pqi (must-ok "pq-load" (ann/pq-from-codes n dim m ks cents codes (ann/default-ann-limits))))
+         (t0 (sys-time-ns))
+         (hits (must-ok "pq-scan" (ann/pq-search-batch pqi qs 10 0)))
+         (t1 (sys-time-ns))
+         (chk (hash-batch hits 0 2166136261)))
+    (print (cat "pq " (str (fx- t1 t0)) " " (str chk)))
+    "OK"))
+
+;; Runs Workload 3: Exact Brute-Force 10,000 x 128-dim L2 Top-10 x 200 queries (1c or 8c pmap-vec).
+(def- do-exact ((dir str) (threads i64) (label str)) -> str (!io !fs-ro)
+  (let* ((braw (read-file (cat dir "/base10k.bin")))
+         (qraw (read-file (cat dir "/pq50k_q200.bin")))
+         (n (bytes-u32-at braw 0))
+         (dim (bytes-u32-at braw 4))
+         (nq (bytes-u32-at qraw 0))
+         (base (bytes-to-f32-vec braw 8 (fx* n dim)))
+         (qs (bytes-to-f32-vec qraw 8 (fx* nq dim)))
+         (lim (ann/default-ann-limits))
+         (t0 (sys-time-ns))
+         (hits (if (fx> threads 1)
+                 (must-ok "ex-par" (ann/ann-exact-topk-batch-par base dim qs 10 'l2 lim threads))
+                 (must-ok "ex-1c" (ann/ann-exact-topk-batch base dim qs 10 'l2 lim))))
+         (t1 (sys-time-ns))
+         (chk (hash-batch hits 0 2166136261)))
+    (print (cat label " " (str (fx- t1 t0)) " " (str chk)))
+    "OK"))
+
+;; Entry point dispatching gen, hnsw, pq, exact1c, or exact8c.
+(def main () -> str (!io !fs)
+  (let* ((args (cli-args))
+         (cmd (if (pairp args) (car args) "hnsw"))
+         (dir (if (and (pairp args) (pairp (cdr args))) (car (cdr args)) "/tmp/ann_bench")))
+    (cond
+      ((equal cmd "gen") (do-gen dir))
+      ((equal cmd "hnsw") (do-hnsw dir))
+      ((equal cmd "pq") (do-pq dir))
+      ((equal cmd "exact1c") (do-exact dir 1 "exact1c"))
+      ((equal cmd "exact8c") (do-exact dir 8 "exact8c"))
+      (t (error (cat "unknown command: " cmd))))))

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Merge-review C1: an effect-polymorphic container of callbacks returned as `any` hides its effect, so the
+;; untyped dynamic call that reads a callback back out of it must demand !dyn.
+(def io-fn ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+
+(def (smuggle !e) ((fs (list (fn (i64) i64 !e)))) -> any !e fs)
+
+(def pure-call ((xs any)) -> i64 (funcall (car xs) 41))
+
+(def main () -> i64 !io (pure-call (smuggle (list io-fn))))

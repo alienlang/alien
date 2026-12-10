@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; A negative relation traps independently of the kind and the actual count.
+(def (cut N) ((base (u8-vec N)) (suffix (u8-vec (- N 2)))) -> i64
+  (len suffix))
+
+(def hide (x) x)
+
+(def main () !try
+  (list (cut (hide (u8-vec-make 3 0)) (hide (u8-vec-make 1 0)))
+        (at (xa-try (lambda () (cut (hide (u8-vec-make 1 0)) (hide (u8-vec-make 0 0))))) 1)))

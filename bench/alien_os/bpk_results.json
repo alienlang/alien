@@ -1,0 +1,343 @@
+{
+  "c_openssl_ref": {
+    "aosa1_decode_us": {
+      "batch": 200,
+      "p50": 0.43,
+      "p50_ns": 428.45,
+      "p99": 0.64,
+      "p99_ns": 637.57,
+      "samples": 50
+    },
+    "blob_1m_ms": {
+      "batch": 1,
+      "p50": 0.83,
+      "p50_ns": 827512.0,
+      "p99": 0.84,
+      "p99_ns": 836587.0,
+      "samples": 25
+    },
+    "compiler": "gcc -O3 -march=native + OpenSSL 3.5.9 29 Sep 2026",
+    "kdf_derive_subkey_us": {
+      "batch": 500,
+      "p50": 2.94,
+      "p50_ns": 2943.21,
+      "p99": 4.0,
+      "p99_ns": 3998.91,
+      "samples": 50
+    },
+    "os_init_64svc_plan_us": {
+      "batch": 20,
+      "p50": 1.77,
+      "p50_ns": 1771.7,
+      "p99": 3.11,
+      "p99_ns": 3114.75,
+      "samples": 40
+    },
+    "roots_5_ns": {
+      "batch": 20000,
+      "p50": 15.66,
+      "p50_ns": 15.66,
+      "p99": 22.64,
+      "p99_ns": 22.64,
+      "samples": 60
+    },
+    "sig_hybrid_verify_us": {
+      "batch": 5,
+      "p50": 411.79,
+      "p50_ns": 411793.6,
+      "p99": 505.89,
+      "p99_ns": 505890.0,
+      "samples": 40
+    }
+  },
+  "compiler": "build/alien -O2",
+  "footprint": {
+    "bare_obj_text_bytes": 4712,
+    "footprint_targets_status": "checked_shaken_x64_full_rt: tree-shaken native ELF64 (--shake -O2 -g) module symbol bytes measured; freestanding XIP targets (<=12/48/320/640 KiB) await no-runtime XIP codegen",
+    "linked_crypto_bytes": {
+      "stage1_real_elf_crypto_symbol_bytes": 306471,
+      "stage1_wasm_crypto_code_bytes": 66356,
+      "stage1_wasm_total_code_bytes": 638570,
+      "t0_elf_crypto_symbol_bytes": 0,
+      "t1_offline_elf_crypto_symbol_bytes": 0,
+      "t1_udp_elf_crypto_symbol_bytes": 0,
+      "t2_host_elf_crypto_symbol_bytes": 1151239,
+      "t2_native_notpm_elf_crypto_symbol_bytes": 298773,
+      "t2_tpm_elf_crypto_symbol_bytes": 653227,
+      "t3_hw_elf_crypto_symbol_bytes": 653227,
+      "t3_wasm_crypto_code_bytes": 41656,
+      "t3_wasm_total_code_bytes": 286389,
+      "t3_wasm_unnamed_thunk_bytes": 415,
+      "t3_wasm_unnamed_thunk_count": 12
+    },
+    "note": "ELF64 LE ET_REL .o probes (unshaken) and ET_EXEC --shake probes (tree-shaken) verified with full SHT_SYMTAB/.strtab/extent bounds & positive anchors; bpk_wasm.wasm & s1_tree.wasm are tree-shaken; builtin sha256 lives in compiler runtime",
+    "os_boot_access_obj_text_delta_bytes": 41968,
+    "shaken_elf_x64": {
+      "bare_shaken_elf_text_bytes": 15839,
+      "os_boot_access_bpk_exec_st_size_sum_bytes": 41905,
+      "os_boot_access_elf_text_delta_bytes": 152834,
+      "stage1_bpk_exec_st_size_sum_bytes": 1198521,
+      "stage1_elf_text_delta_bytes": 2106894,
+      "t0_bpk_exec_st_size_sum_bytes": 776281,
+      "t0_elf_text_delta_bytes": 1118486,
+      "t1_bpk_exec_st_size_sum_bytes": 1597408,
+      "t1_elf_text_delta_bytes": 1971870,
+      "t2_notpm_bpk_exec_st_size_sum_bytes": 1473815,
+      "t2_notpm_elf_text_delta_bytes": 6756930
+    },
+    "stage1_peak_working_memory": "not_checked: requires instrumented freestanding board allocator",
+    "stage1_real_obj_text_delta_bytes": 1675107,
+    "t0_obj_text_delta_bytes": 1106038,
+    "t0_t1_defined_crypto_symbol_bytes": 0,
+    "t1_obj_text_delta_bytes": 1840358,
+    "t2_native_notpm_obj_text_delta_bytes": 6064723
+  },
+  "hardware_legs": {
+    "kvm_stage1_boot": "not run: no embedded board KVM Stage-1 benchmark adapter",
+    "nor_flash_readback": "not run: no physical SPI-NOR benchmark adapter",
+    "tpm2_hw_commands": "not run: no hardware TPM 2.0 benchmark adapter"
+  },
+  "native_x64": {
+    "aosa1_decode_us": {
+      "batch": 200,
+      "p50": 0.73,
+      "p50_ns": 733.31,
+      "p99": 1.5,
+      "p99_ns": 1501.37,
+      "samples": 50
+    },
+    "blob_1m_ms": {
+      "batch": 1,
+      "p50": 0.82,
+      "p50_ns": 820812.0,
+      "p99": 0.85,
+      "p99_ns": 848614.0,
+      "samples": 25
+    },
+    "boot_commit_c2_c6_us": {
+      "batch": 50,
+      "p50": 259.97,
+      "p50_ns": 259970.86,
+      "p99": 274.07,
+      "p99_ns": 274066.04,
+      "samples": 40
+    },
+    "kdf_derive_subkey_us": {
+      "batch": 500,
+      "p50": 5.51,
+      "p50_ns": 5512.14,
+      "p99": 8.88,
+      "p99_ns": 8882.54,
+      "samples": 50
+    },
+    "os_init_64svc_plan_us": {
+      "batch": 20,
+      "p50": 4.98,
+      "p50_ns": 4975.05,
+      "p99": 5.61,
+      "p99_ns": 5611.0,
+      "samples": 40
+    },
+    "os_init_launch_us": {
+      "batch": 50,
+      "p50": 11.42,
+      "p50_ns": 11415.88,
+      "p99": 11.93,
+      "p99_ns": 11926.64,
+      "samples": 40
+    },
+    "root_14_ns": {
+      "batch": 20000,
+      "p50": 23.6,
+      "p50_ns": 23.6,
+      "p99": 24.62,
+      "p99_ns": 24.62,
+      "samples": 60
+    },
+    "root_16_ns": {
+      "batch": 20000,
+      "p50": 3.22,
+      "p50_ns": 3.22,
+      "p99": 3.71,
+      "p99_ns": 3.71,
+      "samples": 60
+    },
+    "root_17_ns": {
+      "batch": 20000,
+      "p50": 2.88,
+      "p50_ns": 2.88,
+      "p99": 3.81,
+      "p99_ns": 3.81,
+      "samples": 60
+    },
+    "root_5_ns": {
+      "batch": 20000,
+      "p50": 4.07,
+      "p50_ns": 4.07,
+      "p99": 8.31,
+      "p99_ns": 8.31,
+      "samples": 60
+    },
+    "root_8_ns": {
+      "batch": 20000,
+      "p50": 6.28,
+      "p50_ns": 6.28,
+      "p99": 6.83,
+      "p99_ns": 6.83,
+      "samples": 60
+    },
+    "roots_5_ns": {
+      "batch": 20000,
+      "p50": 35.44,
+      "p50_ns": 35.44,
+      "p99": 38.48,
+      "p99_ns": 38.48,
+      "samples": 60
+    },
+    "sig_hybrid_16entry_ms": {
+      "batch": 1,
+      "p50": 2.93,
+      "p50_ns": 2934415.0,
+      "p99": 2.96,
+      "p99_ns": 2957458.0,
+      "samples": 20
+    },
+    "sig_hybrid_prepare_3key_verify_us": {
+      "batch": 2,
+      "p50": 416.91,
+      "p50_ns": 416906.0,
+      "p99": 440.15,
+      "p99_ns": 440147.0,
+      "samples": 30
+    },
+    "sig_hybrid_rotate_2_us": {
+      "batch": 2,
+      "p50": 1168.7,
+      "p50_ns": 1168695.0,
+      "p99": 1209.06,
+      "p99_ns": 1209061.0,
+      "samples": 30
+    },
+    "sig_hybrid_verify_us": {
+      "batch": 5,
+      "p50": 183.25,
+      "p50_ns": 183245.6,
+      "p99": 189.35,
+      "p99_ns": 189350.6,
+      "samples": 40
+    },
+    "stage1_ram_2m_e2e_ms": {
+      "batch": 1,
+      "p50": 2.61,
+      "p50_ns": 2607869.0,
+      "p99": 2.68,
+      "p99_ns": 2684074.0,
+      "samples": 15
+    }
+  },
+  "percentile_formula": "idx=(n-1)*num/den",
+  "schema": "alien-os-bpk-bench-v1",
+  "targets_status": {
+    "aosa1_decode_native_p50_le_10us": true,
+    "blob_native_le_1_5ms_per_mib": true,
+    "blob_wasm_le_12ms_per_mib": false,
+    "kdf_derive_subkey_le_20us": true,
+    "os_init_64svc_plan_le_100us": true,
+    "os_init_launch_le_2ms": true,
+    "roots_5_each_native_p50_le_80ns": true,
+    "sig_hybrid_native_le_300us": true,
+    "sig_hybrid_wasm_le_4ms": true,
+    "stage1_ram_2m_le_8ms": true,
+    "t0_t1_zero_crypto_bytes": true
+  },
+  "wasm32": {
+    "neg_checks_passed": true,
+    "node_crypto_ref": {
+      "blob_per_mib_ms": {
+        "batch": 1,
+        "p50": 0.79,
+        "p50_ns": 791116,
+        "p99": 0.84,
+        "p99_ns": 835464,
+        "samples": 25
+      },
+      "ed25519_only_verify_us": {
+        "batch": 20,
+        "p50": 136.05,
+        "p50_ns": 136047.55,
+        "p99": 141.32,
+        "p99_ns": 141320.5,
+        "samples": 40
+      },
+      "timing_scope": "separate_post_wasm_cpu"
+    },
+    "ops": {
+      "aosa1_decode_sha256": {
+        "batch": 50,
+        "p50_ms": 0.01,
+        "p50_ns": 8872.22,
+        "p50_us": 8.87,
+        "p99_ms": 0.01,
+        "p99_ns": 11643.84,
+        "p99_us": 11.64,
+        "samples": 40,
+        "sink": "2500"
+      },
+      "blob_256k_stream": {
+        "batch": 1,
+        "p50_ms": 5.16,
+        "p50_ns": 5156629,
+        "p50_us": 5156.63,
+        "p99_ms": 5.41,
+        "p99_ns": 5409402,
+        "p99_us": 5409.4,
+        "samples": 25,
+        "sink": "9175040"
+      },
+      "blob_per_mib_ms": {
+        "p50": 20.63,
+        "p50_ns": 20626516,
+        "p99": 21.64,
+        "p99_ns": 21637608
+      },
+      "boot_init_e2e": {
+        "batch": 1,
+        "p50_ms": 6.74,
+        "p50_ns": 6743912,
+        "p50_us": 6743.91,
+        "p99_ms": 7.09,
+        "p99_ns": 7092701,
+        "p99_us": 7092.7,
+        "samples": 25,
+        "sink": "35"
+      },
+      "roots_5": {
+        "batch": 5000,
+        "p50_ms": 0,
+        "p50_ns": 87.83,
+        "p50_us": 0.09,
+        "p99_ms": 0,
+        "p99_ns": 94.32,
+        "p99_us": 0.09,
+        "samples": 40,
+        "sink": "250000"
+      },
+      "sig_hybrid_verify": {
+        "batch": 1,
+        "p50_ms": 1.32,
+        "p50_ns": 1322693,
+        "p50_us": 1322.69,
+        "p99_ms": 1.49,
+        "p99_ns": 1489605,
+        "p99_us": 1489.61,
+        "samples": 25,
+        "sink": "35"
+      }
+    },
+    "pre_init_guards_passed": true,
+    "runtime": "node v24.19.0",
+    "timing_scope": "post_init_warm_interleaved_cpu",
+    "wasm_gzip_bytes": 146859,
+    "wasm_raw_bytes": 339139
+  }
+}

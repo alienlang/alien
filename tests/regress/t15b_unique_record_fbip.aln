@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: `(!record ...)` is a unique record backed by `!map`: `put` updates in place, a non-empty
+;; `map` literal is fresh and so satisfies a `!record` parameter, and the persistent `del` result is still unique.
+(def bump ((r (!record (:n i64) (:t :opt i64)))) -> (!record (:n i64) (:t :opt i64)) (put r ':n (fx+ (get r ':n) 1)))
+(def drop-t ((r (!record (:n i64) (:t :opt i64)))) -> (!record (:n i64) (:t :opt i64)) (del r ':t))
+(def spin ((r (!record (:n i64) (:t :opt i64))) (k i64))
+  -> (!record (:n i64) (:t :opt i64))
+  (if (fx= k 0) r (spin (bump r) (fx- k 1))))
+(def main () (list (get (spin (map ':n 0 ':t 5) 100000) ':n) (len (drop-t (spin (map ':n 0 ':t 5) 3)))))

@@ -1,0 +1,401 @@
+;;; lib/web/ws.aln -- Pure RFC 6455 WebSocket handshake, SHA-1/Base64, and frame codec
+;;; 100% pure (--caps none --strict-types). Implements RFC 3174 SHA-1, RFC 6455 section 1.3
+;;; Sec-WebSocket-Accept derivation, fail-closed upgrade validation with mandatory Origin
+;;; allowlist, canonical 101/error response serialization, and strict frame encoding/decoding.
+
+(module web.ws
+  (export
+    WS-GUID WS-OP-CONT WS-OP-TEXT WS-OP-BIN WS-OP-CLOSE WS-OP-PING WS-OP-PONG
+    WsFrameData make-wsframedata wsframedata-fin wsframedata-opcode wsframedata-masked wsframedata-payload
+    WsDecodeResult WsFrame WsNeedMore WsErr
+    WsFragment ws-fragment-new ws-fragment-step ws-decode-message-frame
+    ws-sha1 ws-base64 ws-base64-decode ws-accept-key
+    ws-upgrade-validate ws-upgrade-response-bytes ws-upgrade-error-response-bytes
+    ws-encode-close-payload ws-encode-frame ws-encode-masked-frame ws-decode-frame ws-decode-server-frame)
+
+  (import result :as res)
+  (import json_scan :as scan)
+  (import crypto :as crypto)
+  (import web.types :as wt)
+
+  ;; RFC 6455 section 1.3 WebSocket handshake GUID constant.
+  (def WS-GUID () -> str "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+
+  ;; RFC 6455 opcode constants.
+  (def WS-OP-CONT () -> i64 0)
+  (def WS-OP-TEXT () -> i64 1)
+  (def WS-OP-BIN () -> i64 2)
+  (def WS-OP-CLOSE () -> i64 8)
+  (def WS-OP-PING () -> i64 9)
+  (def WS-OP-PONG () -> i64 10)
+
+  ;; Decoded RFC 6455 WebSocket frame with unmasked payload bytes.
+  (struct WsFrameData
+    (fin bool)
+    (opcode i64)
+    (masked bool)
+    (payload str))
+
+  ;; Structured result of incremental RFC 6455 frame decoding.
+  (data WsDecodeResult
+    (WsFrame (frame WsFrameData) (consumed i64))
+    (WsNeedMore (needed i64))
+    (WsErr (code i64) (msg str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Big-Endian Wire Helpers & RFC 6455 Handshake SHA-1 (Legacy Compatibility)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode an unsigned 32-bit integer as 4 big-endian bytes.
+  (def- u32-be-bytes ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Read an unsigned 16-bit big-endian integer from s at offset i.
+  (def- u16-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 8) (byte s (fx+ i 1))))
+
+  ;; Read an unsigned 32-bit big-endian integer from s at offset i.
+  (def- u32-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (u16-be-at s i) 16) (u16-be-at s (fx+ i 2))))
+
+  ;; Compute the raw 20-byte SHA-1 digest of msg for RFC 6455 Sec-WebSocket-Accept.
+  (def ws-sha1 ((msg str)) -> str
+    (bytes-sha1 msg))
+
+  ;; Encode raw bytes using standard RFC 4648 Base64 with '=' padding.
+  (def ws-base64 ((data str)) -> str
+    (crypto/base64-encode data))
+
+  ;; Decode standard RFC 4648 Base64, failing closed on malformed input.
+  (def ws-base64-decode ((b64 str)) -> (res/Result str str)
+    (crypto/base64-decode b64))
+
+  ;; Compute the RFC 6455 Sec-WebSocket-Accept header value from client-key.
+  (def ws-accept-key ((client-key str)) -> str
+    (ws-base64 (ws-sha1 (cat client-key (WS-GUID)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. RFC 6455 Handshake Upgrade Validation & 101 Response Serialization
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan a comma-separated HTTP header value for an exact case-insensitive token.
+  (def- header-has-token-loop ((val str) (pos i64) (n i64) (want-lc str)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((c0 (bytes-find-byte val pos 44))
+             (end (if (fx< c0 0) n c0))
+             (tok (wt/ascii-lower (wt/trim-ows (sub val pos end)))))
+        (if (equal tok want-lc)
+          t
+          (header-has-token-loop val (fx+ end 1) n want-lc)))))
+
+  ;; True iff any value in header list hs contains the case-insensitive token want-lc.
+  (def- headers-have-token-p ((hs (list str)) (want-lc str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((header-has-token-loop (car hs) 0 (len (car hs)) want-lc) t)
+      (t (headers-have-token-p (cdr hs) want-lc))))
+
+  ;; True iff s appears in list xs.
+  (def- str-in-list-p ((s str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) s) t)
+      (t (str-in-list-p s (cdr xs)))))
+
+  ;; Validate Sec-WebSocket-Key decodes to an exact 16-byte nonce per RFC 6455 section 4.1.
+  (def- valid-ws-key-p ((key str)) -> bool
+    (and (fx= (len key) 24)
+         (match (ws-base64-decode key)
+           ((res/Ok raw) (fx= (len raw) 16))
+           ((res/Err _) nil))))
+
+  ;; True iff header key appears more than once (RFC 6455 4.2.1 / RFC 6454 7.3 single-value headers).
+  (def- header-repeated-p ((req wt/WebReq) (key str)) -> bool
+    (fx> (len (wt/req-headers-all req key)) 1))
+
+  ;; Validate an HTTP/1.1 WebSocket upgrade request with a mandatory fail-closed Origin allowlist.
+  (def ws-upgrade-validate ((req wt/WebReq) (allowed-origins (list str))) -> (res/Result str wt/WebErr)
+    (let* ((upgs (wt/req-headers-all req "upgrade"))
+           (conns (wt/req-headers-all req "connection"))
+           (ver0 (wt/req-header-get req "sec-websocket-version"))
+           (key0 (wt/req-header-get req "sec-websocket-key"))
+           (orig0 (wt/req-header-get req "origin"))
+           (ver (if (null ver0) "" (wt/trim-ows ver0)))
+           (key (if (null key0) "" (wt/trim-ows key0))))
+      (cond
+        ((not (equal (wt/webreq-method req) "GET"))
+         (res/Err (wt/WebErrMethodNotAllowed "GET")))
+        ((not (headers-have-token-p upgs "websocket"))
+         (res/Err (wt/WebErrBadRequest "missing Upgrade: websocket header")))
+        ((not (headers-have-token-p conns "upgrade"))
+         (res/Err (wt/WebErrBadRequest "missing Connection: Upgrade header")))
+        ((or (header-repeated-p req "sec-websocket-key") (header-repeated-p req "origin"))
+         (res/Err (wt/WebErrBadRequest "duplicate Sec-WebSocket-Key or Origin header")))
+        ((header-repeated-p req "sec-websocket-version")
+         (res/Err (wt/WebErrBadRequest "duplicate Sec-WebSocket-Version header")))
+        ((not (equal ver "13"))
+         (res/Err (wt/WebErrBadRequest "unsupported Sec-WebSocket-Version (expected 13)")))
+        ((not (valid-ws-key-p key))
+         (res/Err (wt/WebErrBadRequest "invalid Sec-WebSocket-Key (must be 16-byte base64)")))
+        ((and (not (null orig0)) (not (wt/valid-header-val-p orig0)))
+         (res/Err (wt/WebErrBadRequest "malformed Origin header")))
+        ((null allowed-origins)
+         (res/Err (wt/WebErrForbidden "WebSocket Origin allowlist is empty (fail-closed)")))
+        ((or (null orig0) (not (str-in-list-p (wt/trim-ows orig0) allowed-origins)))
+         (res/Err (wt/WebErrForbidden "Origin not permitted by WebSocket allowlist")))
+        (t (res/Ok (ws-accept-key key))))))
+
+  ;; Serialize a canonical HTTP/1.1 101 Switching Protocols WebSocket upgrade response.
+  (def ws-upgrade-response-bytes ((accept-key str)) -> str
+    (cat "HTTP/1.1 101 Switching Protocols\r\n"
+         "Upgrade: websocket\r\n"
+         "Connection: Upgrade\r\n"
+         "Sec-WebSocket-Accept: " accept-key "\r\n\r\n"))
+
+  ;; Serialize an HTTP/1.1 WebSocket upgrade rejection response, including Sec-WebSocket-Version: 13 on version mismatch.
+  (def ws-upgrade-error-response-bytes ((e wt/WebErr)) -> str
+    (let* ((msg (wt/web-err-msg e))
+           (ver-mismatch (fx>= (string-find msg "Sec-WebSocket-Version" 0) 0))
+           (st (if ver-mismatch 426 (wt/web-err-status e)))
+           (reason (if ver-mismatch "Upgrade Required" (wt/http-status-reason st)))
+           (extra-hdr (cond
+                        (ver-mismatch "Sec-WebSocket-Version: 13\r\n")
+                        ((match e ((wt/WebErrMethodNotAllowed _) t) (_ nil)) "Allow: GET\r\n")
+                        (t ""))))
+      (cat "HTTP/1.1 " (str st) " " reason "\r\n"
+           extra-hdr
+           "Content-Type: text/plain; charset=utf-8\r\n"
+           "Content-Length: " (str (len msg)) "\r\n"
+           "Connection: close\r\n\r\n"
+           msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RFC 6455 Frame Encoder & Strict Frame Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode an unsigned 16-bit big-endian integer as 2 bytes.
+  (def- u16-be-bytes ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encode an unsigned 64-bit big-endian integer (within 61-bit fixnum) as 8 bytes.
+  (def- u64-be-bytes ((v i64)) -> str
+    (cat (u32-be-bytes (fxand (fxshr v 32) 4294967295))
+         (u32-be-bytes (fxand v 4294967295))))
+
+  ;; XOR payload bytes with a 4-byte RFC 6455 masking key into a single !strbuf.
+  (def- xor-mask-loop ((data str) (off i64) (n i64) (m0 i64) (m1 i64) (m2 i64) (m3 i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((k (case (fxand i 3) (0 m0) (1 m1) (2 m2) (else m3)))
+             (b (fxxor (byte data (fx+ off i)) k)))
+        (xor-mask-loop data off n m0 m1 m2 m3 (fx+ i 1) (strbuf-push-byte! sb b)))))
+
+  ;; Apply RFC 6455 4-byte XOR mask to data[off..off+n).
+  (def- xor-mask-slice ((data str) (off i64) (n i64) (mask-key str)) -> str
+    (xor-mask-loop data off n (byte mask-key 0) (byte mask-key 1) (byte mask-key 2) (byte mask-key 3) 0 (strbuf-new n)))
+
+  ;; True iff code may appear on the wire per RFC 6455 7.4 and the IANA registry: 1000-1003, 1007-1014, 3000-4999.
+  ;; Kept local (mirroring acr_ws_wire) so this module stays importable under --caps none.
+  (def- valid-close-code-p ((code i64)) -> bool
+    (or (and (fx>= code 1000) (fx<= code 1003))
+        (and (fx>= code 1007) (fx<= code 1014))
+        (and (fx>= code 3000) (fx<= code 4999))))
+
+  ;; Retreat cut past trailing UTF-8 continuation bytes so s[0..cut) ends on a code point boundary.
+  (def- utf8-cut-loop ((s str) (cut i64)) -> i64
+    (cond
+      ((fx<= cut 0) 0)
+      ((fx= (fxand (byte s cut) 192) 128) (utf8-cut-loop s (fx- cut 1)))
+      (t cut)))
+
+  ;; Encode a close status and truncate its reason only at a UTF-8 character boundary; a status that may not
+  ;; appear on the wire (0-999, 1004-1006, 1015, unassigned 1016-2999, 5000+) yields an empty status-less payload.
+  (def ws-encode-close-payload ((code i64) (reason str)) -> str
+    (if (valid-close-code-p code)
+      (let ((r (if (scan/valid-utf8-p reason) reason "")))
+        (cat (u16-be-bytes code) (if (fx<= (len r) 123) r (sub r 0 (utf8-cut-loop r 123)))))
+      ""))
+
+  ;; Clamp a control frame payload to what a peer accepts: a close payload drops a lone status byte (RFC 6455 5.5.1
+  ;; forbids a 1-byte body) and keeps its 2-byte status while cutting the reason at a UTF-8 boundary within 125 bytes;
+  ;; other control payloads are cut at 125 bytes.
+  (def- control-payload ((op i64) (payload str)) -> str
+    (let ((n (len payload)))
+      (cond
+        ((and (fx= op (WS-OP-CLOSE)) (fx= n 1)) "")
+        ((fx<= n 125) payload)
+        ((fx= op (WS-OP-CLOSE))
+         (let ((r (sub payload 2 n))) (cat (sub payload 0 2) (sub r 0 (utf8-cut-loop r 123)))))
+        (t (sub payload 0 125)))))
+
+  ;; Encode an unmasked server-to-client RFC 6455 frame supporting 7-bit, 16-bit, and 64-bit lengths (control payloads
+  ;; clamped by control-payload, so the frame is never one this module's own decoder rejects for its length).
+  (def ws-encode-frame ((fin bool) (opcode i64) (payload str)) -> str
+    (let* ((op (fxand opcode 15))
+           (eff-payload (if (fx>= op 8) (control-payload op payload) payload))
+           (b0 (fxor (if fin 128 0) op))
+           (plen (len eff-payload))
+           (len-hdr (cond
+                      ((fx<= plen 125) (bytes-byte plen))
+                      ((fx<= plen 65535) (cat (bytes-byte 126) (u16-be-bytes plen)))
+                      (t (cat (bytes-byte 127) (u64-be-bytes plen))))))
+      (cat (bytes-byte b0) len-hdr eff-payload)))
+
+  ;; Encode a masked client-to-server RFC 6455 frame; fails closed if mask-key is not 4 bytes or control payload exceeds 125 bytes.
+  (def ws-encode-masked-frame ((fin bool) (opcode i64) (mask-key str) (payload str)) -> (res/Result str str)
+    (let* ((op (fxand opcode 15))
+           (plen (len payload)))
+      (cond
+        ((not (fx= (len mask-key) 4))
+         (res/Err "ws: mask-key must be exactly 4 bytes"))
+        ((and (fx>= op 8) (fx> plen 125))
+         (res/Err "ws: control frame payload exceeds 125 bytes"))
+        (t
+         (let* ((b0 (fxor (if fin 128 0) op))
+                (len-hdr (cond
+                           ((fx<= plen 125) (bytes-byte (fxor 128 plen)))
+                           ((fx<= plen 65535) (cat (bytes-byte (fxor 128 126)) (u16-be-bytes plen)))
+                           (t (cat (bytes-byte (fxor 128 127)) (u64-be-bytes plen))))))
+           (res/Ok (cat (bytes-byte b0) len-hdr mask-key (xor-mask-slice payload 0 plen mask-key))))))))
+
+  ;; True iff opcode is a defined RFC 6455 data or control opcode.
+  (def- valid-opcode-p ((op i64)) -> bool
+    (or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 8) (fx= op 9) (fx= op 10)))
+
+  ;; Decode the canonical extended length before checking the caller's frame limit.
+  (def- decode-len64 ((buf str)) -> (res/Result i64 WsDecodeResult)
+    (let ((b2 (byte buf 2)))
+      (if (fx>= b2 128)
+        (res/Err (WsErr 1002 "64-bit payload length MSB must be zero"))
+        (let ((hi (u32-be-at buf 2))
+              (lo (u32-be-at buf 6)))
+          (if (fx> hi 268435455)
+            (res/Err (WsErr 1009 "frame payload length overflows fixnum limit"))
+            (let ((plen (fxor (fxshl hi 32) lo)))
+              (if (fx<= plen 65535)
+                (res/Err (WsErr 1002 "non-minimal 64-bit payload length"))
+                (res/Ok plen))))))))
+
+  ;; Validate semantics that do not require state from preceding frames.
+  (def- checked-frame ((fin bool) (op i64) (masked bool) (pl str) (consumed i64)) -> WsDecodeResult
+    (cond
+      ((and (fx= op (WS-OP-CLOSE)) (fx>= (len pl) 2))
+       (cond
+         ((not (valid-close-code-p (u16-be-at pl 0))) (WsErr 1002 "invalid close status"))
+         ((not (scan/valid-utf8-p (sub pl 2 (len pl)))) (WsErr 1007 "invalid close reason"))
+         (t (WsFrame (make-wsframedata fin op masked pl) consumed))))
+      ((and fin (fx= op (WS-OP-TEXT)) (not (scan/valid-utf8-p pl)))
+       (WsErr 1007 "invalid UTF-8 text"))
+      (t (WsFrame (make-wsframedata fin op masked pl) consumed))))
+
+  ;; Finalize frame decoding once header length and payload length are validated.
+  (def- decode-frame-payload ((buf str) (blen i64) (fin bool) (op i64) (masked bool)
+                              (hdr-len i64) (plen i64) (max-frame i64)) -> WsDecodeResult
+    (cond
+      ((or (fx> plen max-frame) (fx> plen (fx- 1152921504606846975 hdr-len)))
+       (WsErr 1009 "frame payload exceeds max-frame limit"))
+      ((fx< blen (fx+ hdr-len plen)) (WsNeedMore (fx+ hdr-len plen)))
+      (masked
+       (let* ((mk (sub buf (fx- hdr-len 4) hdr-len))
+              (pl (xor-mask-slice buf hdr-len plen mk)))
+         (checked-frame fin op t pl (fx+ hdr-len plen))))
+      (t
+       (checked-frame fin op nil (sub buf hdr-len (fx+ hdr-len plen)) (fx+ hdr-len plen)))))
+
+  ;; Decode RFC 6455 framing, optionally checking the opcode against message state first; mask-policy 1 requires a
+  ;; masked (client-to-server) frame, -1 forbids masking (server-to-client, RFC 6455 5.1), and 0 accepts both.
+  (def- ws-decode-frame-core ((buf str) (mask-policy i64) (max-frame i64) (message-op i64)) -> WsDecodeResult
+    (let ((blen (len buf)))
+      (if (fx< blen 2)
+        (WsNeedMore 2)
+        (let* ((b0 (byte buf 0))
+               (b1 (byte buf 1))
+               (fin (not (fx= (fxand b0 128) 0)))
+               (rsv (fxand b0 112))
+               (op (fxand b0 15))
+               (masked (not (fx= (fxand b1 128) 0)))
+               (len7 (fxand b1 127))
+               (is-ctrl (fx>= op 8))
+               (mask-sz (if masked 4 0)))
+          (cond
+            ((not (fx= rsv 0)) (WsErr 1002 "non-zero RSV bits"))
+            ((not (valid-opcode-p op)) (WsErr 1002 "invalid WebSocket opcode"))
+            ((and (fx= message-op 0) (fx= op (WS-OP-CONT))) (WsErr 1002 "unexpected continuation"))
+            ((and (fx> message-op 0) (or (fx= op (WS-OP-TEXT)) (fx= op (WS-OP-BIN))))
+             (WsErr 1002 "interleaved data frame"))
+            ((and is-ctrl (not fin)) (WsErr 1002 "fragmented control frame"))
+            ((and is-ctrl (fx> len7 125)) (WsErr 1002 "control frame payload exceeds 125 bytes"))
+            ((and (fx= op (WS-OP-CLOSE)) (fx= len7 1)) (WsErr 1002 "close frame payload cannot be 1 byte"))
+            ((and (fx> mask-policy 0) (not masked)) (WsErr 1002 "client frame must be masked"))
+            ((and (fx< mask-policy 0) masked) (WsErr 1002 "server frame must not be masked"))
+            ((fx<= len7 125)
+             (decode-frame-payload buf blen fin op masked (fx+ 2 mask-sz) len7 max-frame))
+            ((fx= len7 126)
+             (let ((hdr-len (fx+ 4 mask-sz)))
+               (if (fx< blen hdr-len)
+                 (WsNeedMore hdr-len)
+                 (let ((plen (u16-be-at buf 2)))
+                   (if (fx< plen 126)
+                     (WsErr 1002 "non-minimal 16-bit payload length")
+                     (decode-frame-payload buf blen fin op masked hdr-len plen max-frame))))))
+            (t
+             (let ((hdr-len (fx+ 10 mask-sz)))
+               (if (fx< blen hdr-len)
+                 (WsNeedMore hdr-len)
+                 (match (decode-len64 buf)
+                   ((res/Err e) e)
+                   ((res/Ok plen) (decode-frame-payload buf blen fin op masked hdr-len plen max-frame)))))))))))
+
+  ;; Decode a standalone frame without assuming anything about preceding fragments.
+  (def ws-decode-frame ((buf str) (require-mask bool) (max-frame i64)) -> WsDecodeResult
+    (ws-decode-frame-core buf (if require-mask 1 0) max-frame -1))
+
+  ;; Decode a standalone frame received by a client, failing closed with 1002 on any masked frame.
+  (def ws-decode-server-frame ((buf str) (max-frame i64)) -> WsDecodeResult
+    (ws-decode-frame-core buf -1 max-frame -1))
+
+  ;; Track the current message and retain only bounded, nonempty text fragments.
+  (struct WsFragment (opcode i64) (size i64) (text (list str)))
+
+  ;; Reject sequencing errors at the header, before checking a new frame's payload semantics.
+  (def ws-decode-message-frame ((buf str) (require-mask bool) (max-frame i64) (state WsFragment)) -> WsDecodeResult
+    (ws-decode-frame-core buf (if require-mask 1 0) max-frame (wsfragment-opcode state)))
+
+  ;; Start a connection with no fragmented message in progress.
+  (def ws-fragment-new () -> WsFragment
+    (make-wsfragment 0 0 nil))
+
+  ;; Check a continuation against the message bound and validate text after the final fragment.
+  (def- ws-fragment-continue ((state WsFragment) (f WsFrameData) (max-message i64)) -> (res/Result WsFragment i64)
+    (let* ((op (wsfragment-opcode state))
+           (size (wsfragment-size state))
+           (pl (wsframedata-payload f)))
+      (cond
+        ((fx= op 0) (res/Err 1002))
+        ((or (fx> size max-message) (fx> (len pl) (fx- max-message size))) (res/Err 1009))
+        (t
+         (let ((parts (if (and (fx= op (WS-OP-TEXT)) (fx> (len pl) 0))
+                        (cons pl (wsfragment-text state))
+                        (wsfragment-text state))))
+           (cond
+             ((not (wsframedata-fin f)) (res/Ok (make-wsfragment op (fx+ size (len pl)) parts)))
+             ((and (fx= op (WS-OP-TEXT)) (not (scan/valid-utf8-p (bytes-concat (reverse parts)))))
+              (res/Err 1007))
+             (t (res/Ok (ws-fragment-new)))))))))
+
+  ;; Validate message sequencing on decoded frames; control frames do not interrupt a message.
+  (def ws-fragment-step ((state WsFragment) (f WsFrameData) (max-message i64)) -> (res/Result WsFragment i64)
+    (let* ((op (wsframedata-opcode f))
+           (pl (wsframedata-payload f)))
+      (cond
+        ((fx>= op 8) (res/Ok state))
+        ((fx= op (WS-OP-CONT)) (ws-fragment-continue state f max-message))
+        ((not (fx= (wsfragment-opcode state) 0)) (res/Err 1002))
+        ((fx> (len pl) max-message) (res/Err 1009))
+        ((wsframedata-fin f) (res/Ok state))
+        (t (res/Ok (make-wsfragment op (len pl)
+                     (if (and (fx= op (WS-OP-TEXT)) (fx> (len pl) 0)) (list pl) nil))))))))

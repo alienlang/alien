@@ -1,0 +1,114 @@
+;;; tests/acr/t31_acr_shm_ring_dio.aln -- shm-ring-call through the ACR dirty I/O bridge
+;;; Run: ALIEN_ACR_WORKERS=1 /tmp/t31
+;;; A green actor blocks in shm-ring-call on a v2 ring with no server while a ping/pong pair keeps running on the
+;;; same scheduler worker: the cross-process FUTEX_WAIT must run on a dirty I/O worker (never the scheduler), the
+;;; call must still honor its timeout, the timed-out handle must then fail closed at once, and the first-class
+;;; shm-ring-call closure must take the same bridged path.
+
+;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t31 FAIL: " label))))
+
+;; Repeat acc by doubling until it reaches n bytes.
+(def- repeat-bytes ((acc str) (n i64)) -> str
+  (if (fx>= (len acc) n)
+    (sub acc 0 n)
+    (repeat-bytes (cat acc acc) n)))
+
+;; Build a valid 64 KiB v2 XALNSHM1 ring image (64-byte header, no liveness flock, zeroed buffers).
+(def- ring-image () -> str
+  (cat (bytes-u32 1313620312) (bytes-u32 827148371) (bytes-u32 2) (bytes-u32 0)
+       (bytes-u32 64) (bytes-u32 32704) (bytes-u32 32768) (bytes-u32 32768)
+       (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+       (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)
+       (repeat-bytes (bytes-byte 0) (fx- 65536 64))))
+
+;; Caller actor: blocks in shm-ring-call (through the first-class closure when fc) for up to tmo ms, then checks
+;; that the poisoned handle fails closed at once, and reports both results with their wall-clock durations.
+(def- caller-actor ((parent pid) (h i64) (tmo i64) (fc bool)) (!io !net !actors !dyn)
+  (let* ((f shm-ring-call)
+         (t0 (sys-time-ns))
+         (r1 (if fc (funcall f h "V1 1 PING" tmo) (shm-ring-call h "V1 1 PING" tmo)))
+         (t1 (sys-time-ns))
+         (r2 (shm-ring-call h "V1 2 PING" 5000))
+         (t2 (sys-time-ns)))
+    (send parent (list 'call-done (null r1) (/ (- t1 t0) 1000000) (null r2) (/ (- t2 t1) 1000000)))))
+
+;; Pong actor replying to ping probes until 'stop.
+(def- pong-actor () !actors
+  (let ((msg (recv)))
+    (cond
+      ((eq msg 'stop) nil)
+      ((and (pairp msg) (eq (nth 0 msg) 'ping))
+       (send (nth 1 msg) (list 'pong (nth 2 msg)))
+       (pong-actor))
+      (t (pong-actor)))))
+
+;; Ping until deadline-ns with ~2 ms pauses, returning (rounds . max round-trip us).
+(def- ping-loop ((pong-pid pid) (me pid) (i i64) (deadline-ns i64) (max-us i64)) -> (pair i64 i64) (!io !actors)
+  (if (>= (sys-time-ns) deadline-ns)
+    (cons i max-us)
+    (let* ((t0 (sys-time-ns))
+           (_s (send pong-pid (list 'ping me i)))
+           (rep (recv-timeout 10000))
+           (t1 (sys-time-ns)))
+      (if (null rep)
+        (error (cat "t31 FAIL: ping timed out at round " (str i)))
+        (let* ((dt-us (if (> t1 t0) (/ (- t1 t0) 1000) 0))
+               (_pause (recv-timeout 2)))
+          (ping-loop pong-pid me (fx+ i 1) deadline-ns (if (> dt-us max-us) dt-us max-us)))))))
+
+;; Ping monitor actor running for dur-ms beside the blocked caller on the same scheduler worker.
+(def- ping-actor ((pong-pid pid) (parent pid) (dur-ms i64)) (!io !actors)
+  (let ((res (ping-loop pong-pid (self) 0 (+ (sys-time-ns) (* dur-ms 1000000)) 0)))
+    (send pong-pid 'stop)
+    (send parent (list 'ping-done (car res) (cdr res)))))
+
+;; Collect the call-done and ping-done reports for one phase as #(call-msg ping-msg).
+(def- await-phase (call-m ping-m) !actors
+  (if (and (not (null call-m)) (not (null ping-m)))
+    (vec call-m ping-m)
+    (let ((r (recv-timeout 30000)))
+      (if (null r)
+        (error "t31 FAIL: timed out waiting for phase reports")
+        (let ((m (cdr r)))
+          (cond
+            ((and (pairp m) (eq (nth 0 m) 'call-done)) (await-phase m ping-m))
+            ((and (pairp m) (eq (nth 0 m) 'ping-done)) (await-phase call-m m))
+            (t (error (cat "t31 FAIL: unexpected message: " (format-sexp m))))))))))
+
+;; Run one phase on a fresh ring file: the caller blocks for 1500 ms while the monitor pings for 2000 ms.
+(def- run-phase ((label str) (fc bool)) -> str (!io !fs !net !actors !try !dyn)
+  (let* ((path (cat "/tmp/acr-t31-" label "-" (str (sys-time-ns)) ".shm"))
+         (_w (write-file path (ring-image)))
+         (h (shm-ring-attach path))
+         (_u (xa-try (lambda () (sys-unlink path))))
+         (_h (assert-ok (cat label ": attach") (and (numberp h) (fx> h 0))))
+         (me (self))
+         (pong (spawn pong-actor nil))
+         (_pa (spawn ping-actor (list pong me 2000)))
+         (_ca (spawn caller-actor (list me h 1500 fc)))
+         (res (await-phase nil nil))
+         (cm (at res 0))
+         (pm (at res 1))
+         (call-ms (nth 2 cm))
+         (poison-ms (nth 4 cm))
+         (rounds (nth 1 pm))
+         (max-us (nth 2 pm)))
+    (assert-ok (cat label ": timed-out call returns nil") (nth 1 cm))
+    (assert-ok (cat label ": call honored its timeout (" (str call-ms) " ms)") (and (>= call-ms 1000) (< call-ms 15000)))
+    (assert-ok (cat label ": poisoned call returns nil") (nth 3 cm))
+    (assert-ok (cat label ": poisoned call fails fast (" (str poison-ms) " ms)") (< poison-ms 1000))
+    (assert-ok (cat label ": scheduler never starved (max ping rtt " (str max-us) " us)") (< max-us 1000000))
+    (assert-ok (cat label ": pings kept flowing (" (str rounds) " rounds)") (> rounds 10))
+    (assert-ok (cat label ": close") (eq (shm-ring-close h) t))
+    (cat label "_call_ms=" (str call-ms) " " label "_ping_rounds=" (str rounds) " " label "_ping_max_us=" (str max-us))))
+
+;; Entry point running the direct and first-class shm-ring-call phases.
+(def xa-cli-main () (!io !fs !net !actors !try !dyn)
+  (let* ((p1 (run-phase "direct" nil))
+         (p2 (run-phase "closure" t)))
+    (print (cat "PASS t31_acr_shm_ring_dio: " p1 " " p2))
+    0))

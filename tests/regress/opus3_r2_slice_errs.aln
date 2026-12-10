@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-3 R2 (Lead #1): a non-slice argument to slice-len, slice-ref (also the inline -O1/-O2 slice-ref guard),
+;; slice-to-string and slice-to-symbol must report "Expected slice", as alien-eval does, rather than "Index out of
+;; bounds". Real index errors keep "Index out of bounds".
+;; Hides a value's static type so the runtime checks run.
+(def hide ((x any)) -> any x)
+;; Returns the error message of a failed xa-try, or the value of a successful one.
+(def msg (r) (if (eq (at r 0) 'err) (at r 1) (list 'ok (at r 1))))
+;; Calls slice-ref on an untyped value (exercises the inline guard and the runtime routine).
+(def sref (s i) (slice-ref s i))
+(def main () (!try !dyn)
+  (list
+    (msg (xa-try (lambda () (slice-len (hide "abc")))))
+    (msg (xa-try (lambda () (slice-len (hide 5)))))
+    (msg (xa-try (lambda () (slice-ref (hide "abc") 0))))
+    (msg (xa-try (lambda () (slice-ref (hide (vec 1)) 0))))
+    (msg (xa-try (lambda () (sref (hide 'sym) 1))))
+    (msg (xa-try (lambda () (funcall (hide slice-ref) (hide nil) 0))))
+    (msg (xa-try (lambda () (slice-to-string (hide "abc")))))
+    (msg (xa-try (lambda () (slice-to-string (hide nil)))))
+    (msg (xa-try (lambda () (slice-to-symbol (hide "abc")))))
+    (msg (xa-try (lambda () (slice-to-symbol (hide 'q)))))
+    (msg (xa-try (lambda () (funcall (hide slice-len) (hide (list 1))))))
+    (msg (xa-try (lambda () (slice-ref (slice "abc" 0 3) (hide 7)))))
+    (msg (xa-try (lambda () (sref (hide (slice "abcdef" 1 4)) -1))))
+    (msg (xa-try (lambda () (slice-to-symbol (hide (slice "xyzw" 1 3))))))
+    (msg (xa-try (lambda () (slice-len (hide (slice "abcdef" 2 5))))))))

@@ -1,0 +1,151 @@
+#!/usr/bin/env alien-run
+;;; bench/pdf/run_pdf_bench.aln -- Head-to-head benchmark of pdf against Python fpdf2 (writing) and pypdf (reading):
+;;; a deterministic 200-page report (headings with bookmarks, wrapped paragraphs, bordered zebra tables, bar and line
+;;; charts, FlateDecode) is written by bench/pdf/pdf_report.aln (Alien -O2) and bench/pdf/pdf_report.py (fpdf2), and the
+;;; text of both reports is extracted by each reader. Arms run one process at a time, interleaved with a rotating start,
+;;; pinned to one CPU with taskset when available; GNU time supplies user+system CPU and peak RSS, a monotonic clock
+;;; around each process supplies wall time. Prints medians, ratios, uptime/load before and after, and writes JSON.
+;;; Usage: build/alien-run -O2 bench/pdf/run_pdf_bench.aln [--reps N] [--cpu K] [--pages N] [--gc-size BYTES] [--out PATH]
+;;;   The Alien arms run with a 4 MiB GC nursery by default (--gc-size; the runtime default is 32 MiB, which a run
+;;;   allocating hundreds of MB touches completely, so peak RSS then sits near 35 MiB).
+;;;   Python comes from ALIEN_PYTHON_BIN (else python3 on PATH) and needs fpdf2 and pypdf importable (PYTHONPATH).
+(import sh :as sh)
+(import str :as s)
+
+;; One timed sample: wall ms, CPU ms (user + system), peak RSS KiB, exit status and the program's stdout.
+(struct Sample (wall f64) (cpu f64) (rss i64) (rc i64) (out str))
+
+;; One arm: label, task (write or read), argv.
+(struct Arm (label str) (task str) (argv (list str)))
+
+;; Parses a decimal "12.34" into f64 (0.0 when malformed).
+(def- num ((t1 str)) -> f64 (if (fx> (len t1) 0) (f64 t1) 0.0))
+
+;; Runs argv under taskset (when cpu >= 0) and GNU time.
+(def- run-sample ((argv (list str)) (cpu i64)) -> Sample (!io !exec)
+  (let* ((timed (append (list "/usr/bin/time" "-f" "TIME %U %S %M") argv))
+         (full (if (fx>= cpu 0) (append (list "/usr/bin/taskset" "-c" (str cpu)) timed) timed))
+         (t0 (sys-time-ns)) (res (sh/exec-cmd full "")) (wall (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+         (err (at res 2)) (p (string-find err "TIME " 0))
+         (fields (if (fx< p 0) nil (s/split-ws (s/trim (sub err (fx+ p 5) (len err)))))))
+    (if (fx< (length fields) 3) (make-sample wall 0.0 0 (at res 0) (at res 1))
+      (make-sample wall (f64* 1000.0 (f64+ (num (nth 0 fields)) (num (nth 1 fields)))) (int (nth 2 fields)) (at res 0) (at res 1)))))
+
+;; Median of reals.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (sort-f64 xs))
+         (n (length v)))
+    (cond
+      ((fx= n 0) 0.0)
+      ((fx= (fxand n 1) 1) (nth (fx/ n 2) v))
+      (t (f64/ (f64+ (nth (fx- (fx/ n 2) 1) v) (nth (fx/ n 2) v)) 2.0)))))
+
+;; Insertion sort of reals.
+(def- sort-f64 ((xs (list f64))) -> (list f64) (if (null xs) nil (insert-f64 (car xs) (sort-f64 (cdr xs)))))
+
+;; Inserts into a sorted list.
+(def- insert-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (insert-f64 x (cdr xs))))))
+
+;; Rotates a list left by k.
+(def- rotate ((xs (list Arm)) (k i64)) -> (list Arm) (if (fx<= k 0) xs (rotate (append (cdr xs) (list (car xs))) (fx- k 1))))
+
+;; Runs one round of every arm (start rotated by the round number) and conses samples onto per-arm lists.
+(def- round ((arms (list Arm)) (cpu i64) (acc (map str (list Sample)))) -> (map str (list Sample)) (!io !exec)
+  (if (null arms) acc
+    (let ((smp (run-sample (arm-argv (car arms)) cpu)))
+      (if (not (fx= (sample-rc smp) 0)) (print (cat "  [warn] " (arm-label (car arms)) " exited " (str (sample-rc smp)))) nil)
+      (round (cdr arms) cpu (put acc (arm-label (car arms)) (cons smp (get-or acc (arm-label (car arms)) nil)))))))
+
+;; Runs reps rounds.
+(def- rounds ((arms (list Arm)) (cpu i64) (k i64) (reps i64) (acc (map str (list Sample)))) -> (map str (list Sample)) (!io !exec)
+  (if (fx>= k reps) acc (rounds arms cpu (fx+ k 1) reps (round (rotate arms (fxmod k (length arms))) cpu acc))))
+
+;; Medians of one arm's samples: wall, CPU and RSS (KiB).
+(def- medians ((xs (list Sample))) -> (vec f64)
+  (vec (median (map-wall xs nil)) (median (map-cpu xs nil)) (median (map-rss xs nil))))
+
+;; Field lists.
+(def- map-wall ((xs (list Sample)) (acc (list f64))) -> (list f64) (if (null xs) acc (map-wall (cdr xs) (cons (sample-wall (car xs)) acc))))
+
+;; CPU field list.
+(def- map-cpu ((xs (list Sample)) (acc (list f64))) -> (list f64) (if (null xs) acc (map-cpu (cdr xs) (cons (sample-cpu (car xs)) acc))))
+
+;; RSS field list (as reals).
+(def- map-rss ((xs (list Sample)) (acc (list f64))) -> (list f64) (if (null xs) acc (map-rss (cdr xs) (cons (f64 (sample-rss (car xs))) acc))))
+
+;; One decimal ("-" for NaN, infinities and values outside 0..1e15).
+(def- f1 ((x f64)) -> str
+  (if (not (and (f64> x -0.05) (f64< x 1.0e15))) "-" (let ((v (f64->int (f64+ (f64* x 10.0) 0.5)))) (cat (str (fx/ v 10)) "." (str (fxmod v 10))))))
+
+;; a / b, or NaN when b is not positive (a ratio that cannot be measured prints as "-").
+(def- ratio ((a f64) (b f64)) -> f64 (if (f64> b 0.0) (f64/ a b) (f64 "nan")))
+
+;; Result row for a pair of arms (Alien first).
+(def- row ((task str) (a (vec f64)) (b (vec f64)) (blabel str)) -> str
+  (cat "| " task " | " (f1 (at a 0)) " / " (f1 (at a 1)) " / " (f1 (f64/ (at a 2) 1024.0)) " | " (f1 (at b 0)) " / " (f1 (at b 1)) " / "
+       (f1 (f64/ (at b 2) 1024.0)) " | " blabel " | " (f1 (ratio (at b 0) (at a 0))) "x wall, " (f1 (ratio (at b 1) (at a 1))) "x CPU, "
+       (f1 (ratio (at b 2) (at a 2))) "x RSS |"))
+
+;; JSON object for one arm.
+(def- arm-json ((label str) (m (vec f64))) -> str
+  (cat "{\"arm\": \"" label "\", \"wall_ms\": " (jnum (at m 0)) ", \"cpu_ms\": " (jnum (at m 1)) ", \"rss_kib\": " (jnum (at m 2)) "}"))
+
+;; A JSON number with one decimal (null when not finite).
+(def- jnum ((x f64)) -> str (let ((s (f1 x))) (if (equal s "-") "null" s)))
+
+;; Value of an option, or the default.
+(def- opt ((args (list str)) (name str) (default str)) -> str
+  (cond ((or (null args) (null (cdr args))) default) ((equal (car args) name) (car (cdr args))) (t (opt (cdr args) name default))))
+
+;; First line of a file (uptime/load snapshot).
+(def- first-line ((path str)) -> str !fs-ro (if (sh/file-p path) (car (s/split-lines (read-file path))) "?"))
+
+;; CPU model from /proc/cpuinfo.
+(def- cpu-model () -> str !fs-ro
+  (let* ((c (if (sh/file-p "/proc/cpuinfo") (read-file "/proc/cpuinfo") "")) (p (string-find c "model name" 0)))
+    (if (fx< p 0) "?" (let* ((q (string-find c ":" p)) (e (string-find c "\n" q))) (s/trim (sub c (fx+ q 1) (if (fx< e 0) (len c) e)))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv))) (reps (int (opt args "--reps" "5"))) (cpu (int (opt args "--cpu" "7"))) (pages (opt args "--pages" "200"))
+         (out (opt args "--out" "bench/pdf/results.json")) (pe (sh/getenv "ALIEN_PYTHON_BIN"))
+         (py (if (and (stringp pe) (fx> (len pe) 0)) pe (sh/which "python3"))) (alien (if (sh/file-p "build/alien") "build/alien" (sh/which "alien")))
+         (pin (if (sh/file-p "/usr/bin/taskset") cpu -1)))
+    (cond
+      ((not (sh/file-p "/usr/bin/time")) (progn (print "[SKIP] pdf bench: /usr/bin/time (GNU time) not found") 0))
+      ((null py) (progn (print "[SKIP] pdf bench: python3 not found") 0))
+      ((null alien) (progn (print "[SKIP] pdf bench: alien not found") 0))
+      ((not (fx= (at (sh/exec-cmd (list py "-c" "import fpdf, pypdf") "") 0) 0)) (progn (print "[SKIP] pdf bench: fpdf2 or pypdf not importable") 0))
+      (t (run-bench alien py reps pin pages out (opt args "--gc-size" "4194304"))))))
+
+;; Builds the Alien binary, prepares the inputs and runs the interleaved rounds.
+(def- run-bench ((alien str) (py str) (reps i64) (cpu i64) (pages str) (out str) (gc str)) -> i64 (!io !fs !exec)
+  (let* ((dir (sh/mktemp-dir "pdf_bench")) (bin (cat dir "/pdf_report")) (ra (cat dir "/report_alien.pdf")) (rf (cat dir "/report_fpdf2.pdf"))
+         (build (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" "bench/pdf/pdf_report.aln" "--bin" bin) ""))
+         (wargs (lambda ((out str)) -> (list str) (list bin "--gc-size" gc "--call" "write-report" "--args" (cat "(\"" out "\" " pages ")"))))
+         (rargs (lambda ((in str)) -> (list str) (list bin "--gc-size" gc "--call" "read-report" "--arg" in)))
+         (_g1 (sh/exec-cmd (funcall wargs ra) "")) (_g2 (sh/exec-cmd (list py "bench/pdf/pdf_report.py" "write" rf pages) ""))
+         (arms (list (make-arm "alien-write" "write" (funcall wargs (cat dir "/w_alien.pdf")))
+                     (make-arm "fpdf2-write" "write" (list py "bench/pdf/pdf_report.py" "write" (cat dir "/w_fpdf2.pdf") pages))
+                     (make-arm "alien-read-alien" "read" (funcall rargs ra)) (make-arm "pypdf-read-alien" "read" (list py "bench/pdf/pdf_report.py" "read" ra))
+                     (make-arm "alien-read-fpdf2" "read" (funcall rargs rf)) (make-arm "pypdf-read-fpdf2" "read" (list py "bench/pdf/pdf_report.py" "read" rf))))
+         (up0 (first-line "/proc/loadavg")) (res (rounds arms cpu 0 reps (map))) (up1 (first-line "/proc/loadavg"))
+         (m (lambda ((k str)) -> (vec f64) (medians (get-or res k nil)))))
+    (if (not (fx= (at build 0) 0)) (progn (print (cat "build failed: " (at build 2))) 1)
+      (let ((lines (list (cat "pdf vs fpdf2/pypdf, " pages " pages, " (str reps) " interleaved rounds, cpu " (if (fx>= cpu 0) (str cpu) "unpinned") ", Alien --gc-size " gc ", " (cpu-model))
+                         (cat "loadavg before: " up0 "  after: " up1)
+                         "| task | Alien wall / CPU ms / RSS MiB | Python wall / CPU ms / RSS MiB | Python | Alien advantage |"
+                         "|---|---|---|---|---|"
+                         (row (cat "write " pages "-page report") (funcall m "alien-write") (funcall m "fpdf2-write") "fpdf2")
+                         (row "extract text (Alien-written report)" (funcall m "alien-read-alien") (funcall m "pypdf-read-alien") "pypdf")
+                         (row "extract text (fpdf2-written report)" (funcall m "alien-read-fpdf2") (funcall m "pypdf-read-fpdf2") "pypdf"))))
+        (print (string-join lines "\n"))
+        (write-file out (cat "{\"pages\": " pages ", \"reps\": " (str reps) ", \"alien_gc_size\": " gc ", \"cpu\": \"" (cpu-model) "\", \"loadavg_before\": \"" up0 "\", \"loadavg_after\": \"" up1 "\", \"arms\": ["
+                             (string-join (list (arm-json "alien-write" (funcall m "alien-write")) (arm-json "fpdf2-write" (funcall m "fpdf2-write"))
+                                                (arm-json "alien-read-alien" (funcall m "alien-read-alien")) (arm-json "pypdf-read-alien" (funcall m "pypdf-read-alien"))
+                                                (arm-json "alien-read-fpdf2" (funcall m "alien-read-fpdf2")) (arm-json "pypdf-read-fpdf2" (funcall m "pypdf-read-fpdf2")))
+                                          ", ")
+                             "]}\n"))
+        (sh/rm-rf dir)
+        0))))

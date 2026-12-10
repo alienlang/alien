@@ -1,0 +1,1388 @@
+;;; lib/browser/net_svc.aln -- Trusted AlienBrowser Network Service Root (os_ref domain "net" / dom = 5).
+;;;
+;;; Owned by anet-v2-3. Exact imports: browser.os_browser, browser.net_tab, os_net_abi, os_net_client,
+;;; os_sys, result (ZERO os_net_core*, ZERO acr_*, ZERO crypto_secret).
+;;; Scoped to the hosted/reference single-process BrowserOS model over host and mock backends strictly
+;;; (T3-Wasm browser-live V2 TabFetchTicket fails closed ERR_NOSYS with zero Fetch calls).
+;;; Enforces ch-<slot>-net-in & ch-net-dec sole-SEND confinement, both provenance-mediated navigation
+;;; data legs (ch-net-val + ch-<dest-slot>-in) and chrome control metadata (NavResult + CapRequest),
+;;; cause-based terminal-peer-derived authenticated direct poll/ack at 0 available frames, 128-frame
+;;; inbound+outbound budget (12*6 + 16 + 8 + 8 + 24), and ipc_send_move_gen contract stub.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 6.1, 6.2, 6.3, 9.2, Appendix A.5.
+
+(module browser.net_svc
+  (export
+    ;; Provenance & caller auth constants and structs
+    SINK-IPC-LOCAL
+    AuthTabCaller make-authtabcaller authtabcaller-p authtabcaller-auth-slot authtabcaller-auth-gen
+    ProvLabel make-provlabel provlabel-p provlabel-hwm-cls provlabel-foreign-hwm provlabel-sinks-ceil
+    DomProvState make-domprovstate domprovstate-p
+    domprovstate-hwm-cls domprovstate-foreign-hwm domprovstate-sinks-ceil
+    DestDeliveryTicket make-destdeliveryticket destdeliveryticket-p
+    destdeliveryticket-nav-id destdeliveryticket-raw-sha256 destdeliveryticket-canonical-sha256
+    destdeliveryticket-dest-slot destdeliveryticket-dest-gen destdeliveryticket-dest-nav-token-str
+    destdeliveryticket-prov-label destdeliveryticket-remaining-credits
+    ValJob make-valjob valjob-p valjob-nav-id valjob-ticket-id valjob-raw-bytes
+    valjob-nav-result valjob-prov-floor valjob-merged-into-val
+    NavAdmitResult make-navadmitresult navadmitresult-p
+    navadmitresult-svc navadmitresult-policy navadmitresult-close-reqs
+    GrantHopLock make-granthoplock granthoplock-p
+    granthoplock-slot-id granthoplock-slot-epoch granthoplock-owner-ticket-id
+    IpcFrameBudget make-ipcframebudget ipcframebudget-p
+    ipcframebudget-slot-queued ipcframebudget-dec-queued ipcframebudget-chrome-queued
+    ipcframebudget-val-queued ipcframebudget-inbound-custody ipcframebudget-global-used
+    ipcframebudget-global-max
+    BrowserNetSvcState make-browsernetsvcstate browsernetsvcstate-p
+    browsernetsvcstate-bs browsernetsvcstate-backend-kind browsernetsvcstate-tab-table
+    browsernetsvcstate-dest-tickets browsernetsvcstate-val-jobs browsernetsvcstate-dom-prov
+    browsernetsvcstate-ipc-prov-enabled browsernetsvcstate-budget browsernetsvcstate-hop-locks
+    browsernetsvcstate-grant-durable-map browsernetsvcstate-grant-max-redirects-map
+    browsernetsvcstate-grant-slot-epoch-map browsernetsvcstate-ipc-gen-override
+    browsernetsvcstate-suppressed-terminals browsernetsvcstate-staged-deliveries
+    browsernetsvcstate-decode-deliveries browsernetsvcstate-val-deliveries
+    browsernetsvcstate-dest-tab-deliveries browsernetsvcstate-allow-loopback
+    browsernetsvcstate-decode-gen browsernetsvcstate-validator-gen
+    ;; Boot, configuration & live kernel generation helpers
+    net-svc-boot net-svc-with-bs net-svc-with-dom-prov net-svc-with-ipc-prov-enabled
+    net-svc-with-grant-meta net-svc-with-budget net-svc-with-gen-override
+    net-svc-with-allow-loopback net-svc-with-service-gens
+    net-svc-live-principal-gen net-svc-dom-prov-of
+    ;; Provenance helpers & ipc_send_move_gen contract stub
+    prov-join net-svc-check-egress-and-merge net-svc-ipc-send-move-gen
+    ;; Frame budget & inbound receive custody
+    net-svc-budget-new net-svc-budget-used-net net-svc-max-recv-bytes
+    net-svc-acquire-inbound-frame net-svc-free-inbound-frame
+    net-svc-release-slot-frames net-svc-release-dec-frames net-svc-release-val-frames
+    ;; Authoritative fetch admission, broker completion, delivery & K13 redirect continuation
+    net-svc-build-policy-view net-svc-fetch-begin net-svc-record-pre-dispatch-err
+    net-svc-bind-handle net-svc-on-no-handle-final net-svc-on-close-retired
+    net-svc-deliver-fetch-response net-svc-redirect-hop
+    net-svc-acquire-hop-lock net-svc-release-hop-lock
+    ;; Navigation Leg 1 (net -> validator), chrome control metadata & Leg 2 (validator -> dest-tab)
+    net-svc-val-begin-job net-svc-admit-and-deliver-nav
+    ;; Authenticated frame-free poll/ack, drain-deadline & lifecycle reconciliation
+    net-svc-poll-ticket net-svc-ack-ticket net-svc-on-zero-progress
+    net-svc-reconcile net-svc-recycle-slot net-svc-drain-slot)
+
+  (import browser.os_browser :as ob)
+  (import browser.net_tab :as nt)
+  (import os_net_abi :as abi)
+  (import os_net_client :as cli)
+  (import os_sys :as y)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Provenance, Auth & Service State Structures (Sections 6.1, 6.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; AlienFS local IPC egress sink bit (SINK-IPC-LOCAL).
+  (def SINK-IPC-LOCAL () -> i64 1)
+
+  ;; Host-authenticated tab caller identity derived by the trusted orchestrator (never untrusted payload).
+  (struct AuthTabCaller
+    (auth-slot str)
+    (auth-gen i64))
+
+  ;; Authenticated provenance label attached to IPC frames and validation jobs.
+  (struct ProvLabel
+    (hwm-cls i64)
+    (foreign-hwm i64)
+    (sinks-ceil i64))
+
+  ;; Per-domain provenance state enforced across SINK-IPC-LOCAL egress and os-acc-hwm-recv ingress.
+  (struct DomProvState
+    (hwm-cls i64)
+    (foreign-hwm i64)
+    (sinks-ceil i64))
+
+  ;; Post-validation net_svc-side validation/credit-retirement record (NO canonical-doc field).
+  (struct DestDeliveryTicket
+    (nav-id i64)
+    (raw-sha256 str)
+    (canonical-sha256 str)
+    (dest-slot str)
+    (dest-gen i64)
+    (dest-nav-token-str str)
+    (prov-label ProvLabel)
+    (remaining-credits i64))
+
+  ;; Active validator job holding Leg 1 raw bytes, full authenticated NavResult, and ProvLabel floor.
+  (struct ValJob
+    (nav-id i64)
+    (ticket-id i64)
+    (raw-bytes str)
+    (nav-result ob/NavResult)
+    (prov-floor ProvLabel)
+    (merged-into-val bool))
+
+  ;; Result of admitting and delivering a navigation, preserving reconcile close-reqs.
+  (struct NavAdmitResult
+    (svc BrowserNetSvcState)
+    (policy ob/TabPolicy)
+    (close-reqs (list cli/NetClientReq)))
+
+  ;; Service-local per-grant hop reservation lock serialized through S4.
+  (struct GrantHopLock
+    (slot-id i64)
+    (slot-epoch i64)
+    (owner-ticket-id i64))
+
+  ;; Explicit inbound + outbound "net" 128-frame budget (12*6 + 16 + 8 + 8 + 24 = 128) & 256 global cap.
+  (struct IpcFrameBudget
+    (slot-queued (map str i64))
+    (dec-queued i64)
+    (chrome-queued i64)
+    (val-queued i64)
+    (inbound-custody i64)
+    (global-used i64)
+    (global-max i64))
+
+  ;; Authoritative Trusted Browser Network Service state (os_ref domain "net" / AlienNet dom = 5).
+  (struct BrowserNetSvcState
+    (bs ob/BrowserOsState)
+    (backend-kind i64)
+    (tab-table nt/TabFetchTable)
+    (dest-tickets (map i64 DestDeliveryTicket))
+    (val-jobs (map i64 ValJob))
+    (dom-prov (map str DomProvState))
+    (ipc-prov-enabled bool)
+    (budget IpcFrameBudget)
+    (hop-locks (map i64 GrantHopLock))
+    (grant-durable-map (map i64 bool))
+    (grant-max-redirects-map (map i64 i64))
+    (grant-slot-epoch-map (map i64 i64))
+    (ipc-gen-override (map str i64))
+    (suppressed-terminals (map i64 bool))
+    (staged-deliveries (map str (list str)))
+    (decode-deliveries (list str))
+    (val-deliveries (list str))
+    (dest-tab-deliveries (map str (list str)))
+    (allow-loopback bool)
+    (decode-gen i64)
+    (validator-gen i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Boot, State Updaters & Live Kernel Generation Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Default clean DomProvState with SINK-IPC-LOCAL enabled (cls=0, foreign=0, sinks=63).
+  (def- default-dom-prov () -> DomProvState
+    (make-domprovstate 0 0 63))
+
+  ;; Build initial DomProvState map covering service domains and all 12 pool slots.
+  (def- init-dom-prov-map () -> (map str DomProvState)
+    (let ((d (default-dom-prov)))
+      (map "net" d "validator" d "chrome" d "decode" d "compositor" d "storage" d
+           "tab-0" d "tab-1" d "tab-2" d "tab-3" d "tab-4" d "tab-5" d "tab-6" d "tab-7" d
+           "embed-0" d "embed-1" d "embed-2" d "embed-3" d)))
+
+  ;; Create an empty 128-frame "net" / 256-frame global IpcFrameBudget.
+  (def net-svc-budget-new () -> IpcFrameBudget
+    (make-ipcframebudget (map) 0 0 0 0 0 256))
+
+  ;; Read live kernel y/principal-gen for domain dom from BrowserOsState.kst.
+  (def- kst-live-gen ((bs ob/BrowserOsState) (dom str)) -> i64
+    (let* ((kst (ob/browserosstate-kst bs))
+           (bid (let ((b (get-or kst "boot_id" 1))) (if (fixnump b) b 1)))
+           (doms (get-or kst "doms" nil))
+           (drec (if (mapp doms) (get-or doms dom nil) nil))
+           (g (if (mapp drec) (let ((gv (get-or drec "gen" 0))) (if (fixnump gv) gv 0)) 0)))
+      (y/principal-gen (y/make-principal bid dom g))))
+
+  ;; Boot a fresh Trusted Browser Network Service over the 60-object, 218-cap browser-os-boot-v2 manifest.
+  (def net-svc-boot ((boot-id i64) (entropy-seed str) (backend-kind i64))
+      -> (res/Result BrowserNetSvcState str)
+    (match (ob/browser-os-boot-v2 boot-id entropy-seed)
+      ((res/Err e) (res/Err e))
+      ((res/Ok bs)
+       (res/Ok
+         (make-browsernetsvcstate
+           bs backend-kind (nt/tab-table-new boot-id) (map) (map) (init-dom-prov-map) t
+           (net-svc-budget-new) (map) (map 1 t) (map 1 5) (map 1 1) (map) (map)
+           (map) nil nil (map) nil (kst-live-gen bs "decode") (kst-live-gen bs "validator"))))))
+
+  ;; Return copy of svc with updated BrowserOsState.
+  (def net-svc-with-bs ((svc BrowserNetSvcState) (bs ob/BrowserOsState)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      bs (browsernetsvcstate-backend-kind svc) (browsernetsvcstate-tab-table svc)
+      (browsernetsvcstate-dest-tickets svc) (browsernetsvcstate-val-jobs svc)
+      (browsernetsvcstate-dom-prov svc) (browsernetsvcstate-ipc-prov-enabled svc)
+      (browsernetsvcstate-budget svc) (browsernetsvcstate-hop-locks svc)
+      (browsernetsvcstate-grant-durable-map svc) (browsernetsvcstate-grant-max-redirects-map svc)
+      (browsernetsvcstate-grant-slot-epoch-map svc) (browsernetsvcstate-ipc-gen-override svc)
+      (browsernetsvcstate-suppressed-terminals svc) (browsernetsvcstate-staged-deliveries svc)
+      (browsernetsvcstate-decode-deliveries svc) (browsernetsvcstate-val-deliveries svc)
+      (browsernetsvcstate-dest-tab-deliveries svc) (browsernetsvcstate-allow-loopback svc)
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Return copy of svc with updated TabFetchTable.
+  (def- with-table ((svc BrowserNetSvcState) (tbl nt/TabFetchTable)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc) tbl
+      (browsernetsvcstate-dest-tickets svc) (browsernetsvcstate-val-jobs svc)
+      (browsernetsvcstate-dom-prov svc) (browsernetsvcstate-ipc-prov-enabled svc)
+      (browsernetsvcstate-budget svc) (browsernetsvcstate-hop-locks svc)
+      (browsernetsvcstate-grant-durable-map svc) (browsernetsvcstate-grant-max-redirects-map svc)
+      (browsernetsvcstate-grant-slot-epoch-map svc) (browsernetsvcstate-ipc-gen-override svc)
+      (browsernetsvcstate-suppressed-terminals svc) (browsernetsvcstate-staged-deliveries svc)
+      (browsernetsvcstate-decode-deliveries svc) (browsernetsvcstate-val-deliveries svc)
+      (browsernetsvcstate-dest-tab-deliveries svc) (browsernetsvcstate-allow-loopback svc)
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Return copy of svc updating provenance state for domain dom.
+  (def net-svc-with-dom-prov ((svc BrowserNetSvcState) (dom str) (dp DomProvState)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (put (browsernetsvcstate-dom-prov svc) dom dp)
+      (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+      (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+      (browsernetsvcstate-grant-max-redirects-map svc) (browsernetsvcstate-grant-slot-epoch-map svc)
+      (browsernetsvcstate-ipc-gen-override svc) (browsernetsvcstate-suppressed-terminals svc)
+      (browsernetsvcstate-staged-deliveries svc) (browsernetsvcstate-decode-deliveries svc)
+      (browsernetsvcstate-val-deliveries svc) (browsernetsvcstate-dest-tab-deliveries svc)
+      (browsernetsvcstate-allow-loopback svc) (browsernetsvcstate-decode-gen svc)
+      (browsernetsvcstate-validator-gen svc)))
+
+  ;; Toggle the qualified IPC provenance mediation gate (SINK-IPC-LOCAL + os-acc-hwm-recv).
+  (def net-svc-with-ipc-prov-enabled ((svc BrowserNetSvcState) (en bool)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc) en
+      (browsernetsvcstate-budget svc) (browsernetsvcstate-hop-locks svc)
+      (browsernetsvcstate-grant-durable-map svc) (browsernetsvcstate-grant-max-redirects-map svc)
+      (browsernetsvcstate-grant-slot-epoch-map svc) (browsernetsvcstate-ipc-gen-override svc)
+      (browsernetsvcstate-suppressed-terminals svc) (browsernetsvcstate-staged-deliveries svc)
+      (browsernetsvcstate-decode-deliveries svc) (browsernetsvcstate-val-deliveries svc)
+      (browsernetsvcstate-dest-tab-deliveries svc) (browsernetsvcstate-allow-loopback svc)
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Configure certified boot AOSN1 grant metadata (durable, max_redirects, slot_epoch) for cap-slot.
+  (def net-svc-with-grant-meta ((svc BrowserNetSvcState) (cap-slot i64) (durable bool)
+                                (max-redirs i64) (slot-epoch i64)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+      (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+      (browsernetsvcstate-hop-locks svc)
+      (put (browsernetsvcstate-grant-durable-map svc) cap-slot durable)
+      (put (browsernetsvcstate-grant-max-redirects-map svc) cap-slot max-redirs)
+      (put (browsernetsvcstate-grant-slot-epoch-map svc) cap-slot slot-epoch)
+      (browsernetsvcstate-ipc-gen-override svc) (browsernetsvcstate-suppressed-terminals svc)
+      (browsernetsvcstate-staged-deliveries svc) (browsernetsvcstate-decode-deliveries svc)
+      (browsernetsvcstate-val-deliveries svc) (browsernetsvcstate-dest-tab-deliveries svc)
+      (browsernetsvcstate-allow-loopback svc) (browsernetsvcstate-decode-gen svc)
+      (browsernetsvcstate-validator-gen svc)))
+
+  ;; Return copy of svc with updated IpcFrameBudget.
+  (def net-svc-with-budget ((svc BrowserNetSvcState) (b IpcFrameBudget)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+      (browsernetsvcstate-ipc-prov-enabled svc) b (browsernetsvcstate-hop-locks svc)
+      (browsernetsvcstate-grant-durable-map svc) (browsernetsvcstate-grant-max-redirects-map svc)
+      (browsernetsvcstate-grant-slot-epoch-map svc) (browsernetsvcstate-ipc-gen-override svc)
+      (browsernetsvcstate-suppressed-terminals svc) (browsernetsvcstate-staged-deliveries svc)
+      (browsernetsvcstate-decode-deliveries svc) (browsernetsvcstate-val-deliveries svc)
+      (browsernetsvcstate-dest-tab-deliveries svc) (browsernetsvcstate-allow-loopback svc)
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Override live kernel generation observed by ipc_send_move_gen (for testing async generation-bump races).
+  (def net-svc-with-gen-override ((svc BrowserNetSvcState) (dom str) (gen i64)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+      (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+      (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+      (browsernetsvcstate-grant-max-redirects-map svc) (browsernetsvcstate-grant-slot-epoch-map svc)
+      (put (browsernetsvcstate-ipc-gen-override svc) dom gen)
+      (browsernetsvcstate-suppressed-terminals svc) (browsernetsvcstate-staged-deliveries svc)
+      (browsernetsvcstate-decode-deliveries svc) (browsernetsvcstate-val-deliveries svc)
+      (browsernetsvcstate-dest-tab-deliveries svc) (browsernetsvcstate-allow-loopback svc)
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Toggle loopback test mode on svc.
+  (def net-svc-with-allow-loopback ((svc BrowserNetSvcState) (allow bool)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+      (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+      (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+      (browsernetsvcstate-grant-max-redirects-map svc) (browsernetsvcstate-grant-slot-epoch-map svc)
+      (browsernetsvcstate-ipc-gen-override svc) (browsernetsvcstate-suppressed-terminals svc)
+      (browsernetsvcstate-staged-deliveries svc) (browsernetsvcstate-decode-deliveries svc)
+      (browsernetsvcstate-val-deliveries svc) (browsernetsvcstate-dest-tab-deliveries svc) allow
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Update expected decode and validator service generations (e.g. after controlled service respawn).
+  (def net-svc-with-service-gens ((svc BrowserNetSvcState) (dgen i64) (vgen i64)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+      (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+      (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+      (browsernetsvcstate-grant-max-redirects-map svc) (browsernetsvcstate-grant-slot-epoch-map svc)
+      (browsernetsvcstate-ipc-gen-override svc) (browsernetsvcstate-suppressed-terminals svc)
+      (browsernetsvcstate-staged-deliveries svc) (browsernetsvcstate-decode-deliveries svc)
+      (browsernetsvcstate-val-deliveries svc) (browsernetsvcstate-dest-tab-deliveries svc)
+      (browsernetsvcstate-allow-loopback svc) dgen vgen))
+
+  ;; Read live kernel y/principal-gen for domain dom from BrowserOsState.kst (with optional race override).
+  (def net-svc-live-principal-gen ((svc BrowserNetSvcState) (dom str)) -> i64
+    (let ((ovr (browsernetsvcstate-ipc-gen-override svc)))
+      (if (has ovr dom)
+        (get ovr dom)
+        (kst-live-gen (browsernetsvcstate-bs svc) dom))))
+
+  ;; Read current DomProvState for domain dom.
+  (def net-svc-dom-prov-of ((svc BrowserNetSvcState) (dom str)) -> DomProvState
+    (get-or (browsernetsvcstate-dom-prov svc) dom (default-dom-prov)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Provenance Mediation (SINK-IPC-LOCAL + os-acc-hwm-recv) & ipc_send_move_gen
+  ;; ---------------------------------------------------------------------------
+
+  ;; Monotone join of two provenance labels: max(hwm_cls), max(foreign_hwm), bitand(sinks_ceil).
+  (def prov-join ((a ProvLabel) (b ProvLabel)) -> ProvLabel
+    (let ((c (if (fx> (provlabel-hwm-cls a) (provlabel-hwm-cls b))
+               (provlabel-hwm-cls a) (provlabel-hwm-cls b)))
+          (f (if (fx> (provlabel-foreign-hwm a) (provlabel-foreign-hwm b))
+               (provlabel-foreign-hwm a) (provlabel-foreign-hwm b)))
+          (s (fxand (provlabel-sinks-ceil a) (provlabel-sinks-ceil b))))
+      (make-provlabel c f s)))
+
+  ;; Convert DomProvState to ProvLabel.
+  (def- dom-to-label ((dp DomProvState)) -> ProvLabel
+    (make-provlabel (domprovstate-hwm-cls dp) (domprovstate-foreign-hwm dp)
+                    (domprovstate-sinks-ceil dp)))
+
+  ;; Enforce SINK-IPC-LOCAL egress on src-dom (joined with optional extra-floor) and merge
+  ;; into dst-dom via monotone os-acc-hwm-recv BEFORE recipient can observe frame/metadata/status.
+  (def net-svc-check-egress-and-merge ((svc BrowserNetSvcState) (src-dom str) (dst-dom str)
+                                       (extra-floor (? ProvLabel)))
+      -> (res/Result BrowserNetSvcState str)
+    (if (not (browsernetsvcstate-ipc-prov-enabled svc))
+      (res/Err "ERR_RIGHTS")
+      (let* ((src-lbl0 (dom-to-label (net-svc-dom-prov-of svc src-dom)))
+             (out-lbl (if (null extra-floor) src-lbl0 (prov-join src-lbl0 extra-floor))))
+        (if (fx= (fxand (provlabel-sinks-ceil out-lbl) (SINK-IPC-LOCAL)) 0)
+          (res/Err "ERR_RIGHTS")
+          (let* ((dst-lbl (dom-to-label (net-svc-dom-prov-of svc dst-dom)))
+                 (merged (prov-join dst-lbl out-lbl))
+                 (dp1 (make-domprovstate (provlabel-hwm-cls merged)
+                                         (provlabel-foreign-hwm merged)
+                                         (provlabel-sinks-ceil merged))))
+            (res/Ok (net-svc-with-dom-prov svc dst-dom dp1)))))))
+
+  ;; Contract stub for kernel-level generation-checked ipc_send_move_gen(dst, expected_gen, frame).
+  ;; Verifies live y/principal-gen of dst-dom == expected-gen atomically before os-browser-send-frame.
+  (def net-svc-ipc-send-move-gen ((svc BrowserNetSvcState) (src-dom str) (chan-obj str)
+                                  (handle str) (dst-dom str) (expected-gen i64))
+      -> (res/Result BrowserNetSvcState str)
+    (let ((live-gen (net-svc-live-principal-gen svc dst-dom)))
+      (if (not (fx= live-gen expected-gen))
+        (res/Err "ERR_STALE")
+        (match (ob/os-browser-send-frame (browsernetsvcstate-bs svc) src-dom chan-obj handle dst-dom)
+          ((res/Err e) (res/Err (nt/map-browser-err-to-abi e)))
+          ((res/Ok bs1) (res/Ok (net-svc-with-bs svc bs1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Inbound + Outbound 128-Frame Budget Accounting (Section 6.2 Step 3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sum all queued frames across per-slot ch-<slot>-net-in channels.
+  (def- sum-slot-frames-loop ((ks (list str)) (m (map str i64)) (acc i64)) -> i64
+    (if (null ks)
+      acc
+      (sum-slot-frames-loop (cdr ks) m (fx+ acc (get m (car ks))))))
+
+  ;; Total frames currently charged to "net"'s 128-frame dom-frame-quota (outbound + inbound custody).
+  (def net-svc-budget-used-net ((b IpcFrameBudget)) -> i64
+    (let ((sq (ipcframebudget-slot-queued b)))
+      (fx+ (sum-slot-frames-loop (map-keys sq) sq 0)
+           (fx+ (ipcframebudget-dec-queued b)
+                (fx+ (ipcframebudget-chrome-queued b)
+                     (fx+ (ipcframebudget-val-queued b)
+                          (ipcframebudget-inbound-custody b)))))))
+
+  ;; Compute max-bytes bound for net-recv pull on slot:
+  ;; min((6 - slot_unread_frames) * 4072, net_free_outbound_quota * 4072, free_global_frames * 4072).
+  (def net-svc-max-recv-bytes ((svc BrowserNetSvcState) (slot str)) -> i64
+    (let* ((b (browsernetsvcstate-budget svc))
+           (s-used (get-or (ipcframebudget-slot-queued b) slot 0))
+           (s-free (if (fx< s-used (nt/TAB-SLOT-FRAME-CAP)) (fx- (nt/TAB-SLOT-FRAME-CAP) s-used) 0))
+           (n-used (net-svc-budget-used-net b))
+           (n-free (if (fx< n-used (nt/NET-DOM-FRAME-QUOTA)) (fx- (nt/NET-DOM-FRAME-QUOTA) n-used) 0))
+           (g-used (ipcframebudget-global-used b))
+           (g-max (ipcframebudget-global-max b))
+           (g-free (if (fx< g-used g-max) (fx- g-max g-used) 0))
+           (m1 (if (fx< s-free n-free) s-free n-free))
+           (m2 (if (fx< m1 g-free) m1 g-free)))
+      (fx* m2 (nt/IPC-RECORD-MAX-PAYLOAD))))
+
+  ;; Reserve one inbound receive-custody frame inside "net"'s 24-frame inbound custody bucket.
+  (def net-svc-acquire-inbound-frame ((svc BrowserNetSvcState)) -> (res/Result BrowserNetSvcState str)
+    (let* ((b (browsernetsvcstate-budget svc))
+           (inb (ipcframebudget-inbound-custody b))
+           (n-used (net-svc-budget-used-net b))
+           (g-used (ipcframebudget-global-used b)))
+      (if (or (fx>= inb (nt/NET-INBOUND-CUSTODY-CAP))
+              (fx>= n-used (nt/NET-DOM-FRAME-QUOTA))
+              (fx>= g-used (ipcframebudget-global-max b)))
+        (res/Err "ERR_LIMIT")
+        (res/Ok (net-svc-with-budget svc
+                  (make-ipcframebudget
+                    (ipcframebudget-slot-queued b) (ipcframebudget-dec-queued b)
+                    (ipcframebudget-chrome-queued b) (ipcframebudget-val-queued b)
+                    (fx+ inb 1) (fx+ g-used 1) (ipcframebudget-global-max b)))))))
+
+  ;; Free one received request frame from inbound custody before allocating outbound response frames.
+  (def net-svc-free-inbound-frame ((svc BrowserNetSvcState)) -> BrowserNetSvcState
+    (let* ((b (browsernetsvcstate-budget svc))
+           (inb (ipcframebudget-inbound-custody b))
+           (g-used (ipcframebudget-global-used b)))
+      (if (fx<= inb 0)
+        svc
+        (net-svc-with-budget svc
+          (make-ipcframebudget
+            (ipcframebudget-slot-queued b) (ipcframebudget-dec-queued b)
+            (ipcframebudget-chrome-queued b) (ipcframebudget-val-queued b)
+            (fx- inb 1) (if (fx> g-used 0) (fx- g-used 1) 0)
+            (ipcframebudget-global-max b))))))
+
+  ;; Release nframes consumed from slot's ch-<slot>-net-in bucket and drop consumed staged records.
+  (def- drop-n-list ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) xs (drop-n-list (cdr xs) (fx- n 1))))
+
+  ;; Release up to nframes consumed by slot from slot-queued and global-used budgets.
+  (def net-svc-release-slot-frames ((svc BrowserNetSvcState) (slot str) (nframes i64)) -> BrowserNetSvcState
+    (if (fx<= nframes 0)
+      svc
+      (let* ((b (browsernetsvcstate-budget svc))
+             (sq (ipcframebudget-slot-queued b))
+             (cur (get-or sq slot 0))
+             (rel (if (fx> nframes cur) cur nframes))
+             (gu (ipcframebudget-global-used b))
+             (b1 (make-ipcframebudget
+                   (put sq slot (fx- cur rel)) (ipcframebudget-dec-queued b)
+                   (ipcframebudget-chrome-queued b) (ipcframebudget-val-queued b)
+                   (ipcframebudget-inbound-custody b)
+                   (if (fx> gu rel) (fx- gu rel) 0) (ipcframebudget-global-max b)))
+             (sd (browsernetsvcstate-staged-deliveries svc))
+             (rem-sd (drop-n-list (get-or sd slot nil) rel))
+             (sd1 (if (null rem-sd) (if (has sd slot) (del sd slot) sd) (put sd slot rem-sd))))
+        (make-browsernetsvcstate
+          (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+          (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+          (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+          (browsernetsvcstate-ipc-prov-enabled svc) b1 (browsernetsvcstate-hop-locks svc)
+          (browsernetsvcstate-grant-durable-map svc) (browsernetsvcstate-grant-max-redirects-map svc)
+          (browsernetsvcstate-grant-slot-epoch-map svc) (browsernetsvcstate-ipc-gen-override svc)
+          (browsernetsvcstate-suppressed-terminals svc) sd1
+          (browsernetsvcstate-decode-deliveries svc) (browsernetsvcstate-val-deliveries svc)
+          (browsernetsvcstate-dest-tab-deliveries svc) (browsernetsvcstate-allow-loopback svc)
+          (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))))
+
+  ;; Release up to nframes consumed by "decode" from ch-net-dec and global-used budgets.
+  (def net-svc-release-dec-frames ((svc BrowserNetSvcState) (nframes i64)) -> BrowserNetSvcState
+    (if (fx<= nframes 0)
+      svc
+      (let* ((b (browsernetsvcstate-budget svc))
+             (cur (ipcframebudget-dec-queued b))
+             (rel (if (fx> nframes cur) cur nframes))
+             (gu (ipcframebudget-global-used b)))
+        (net-svc-with-budget svc
+          (make-ipcframebudget
+            (ipcframebudget-slot-queued b) (fx- cur rel)
+            (ipcframebudget-chrome-queued b) (ipcframebudget-val-queued b)
+            (ipcframebudget-inbound-custody b)
+            (if (fx> gu rel) (fx- gu rel) 0) (ipcframebudget-global-max b))))))
+
+  ;; Release up to nframes consumed by "validator" from ch-net-val and global-used budgets.
+  (def net-svc-release-val-frames ((svc BrowserNetSvcState) (nframes i64)) -> BrowserNetSvcState
+    (if (fx<= nframes 0)
+      svc
+      (let* ((b (browsernetsvcstate-budget svc))
+             (cur (ipcframebudget-val-queued b))
+             (rel (if (fx> nframes cur) cur nframes))
+             (gu (ipcframebudget-global-used b)))
+        (net-svc-with-budget svc
+          (make-ipcframebudget
+            (ipcframebudget-slot-queued b) (ipcframebudget-dec-queued b)
+            (ipcframebudget-chrome-queued b) (fx- cur rel)
+            (ipcframebudget-inbound-custody b)
+            (if (fx> gu rel) (fx- gu rel) 0) (ipcframebudget-global-max b))))))
+
+  ;; Charge nframes onto slot's ch-<slot>-net-in bucket (<= 6 total including kind=4 terminal frames).
+  (def- charge-slot-frames ((svc BrowserNetSvcState) (slot str) (nframes i64))
+      -> (res/Result BrowserNetSvcState str)
+    (let* ((b (browsernetsvcstate-budget svc))
+           (sq (ipcframebudget-slot-queued b))
+           (cur (get-or sq slot 0))
+           (n-used (net-svc-budget-used-net b))
+           (g-used (ipcframebudget-global-used b)))
+      (if (or (fx> (fx+ cur nframes) (nt/TAB-SLOT-FRAME-CAP))
+              (fx> (fx+ n-used nframes) (nt/NET-DOM-FRAME-QUOTA))
+              (fx> (fx+ g-used nframes) (ipcframebudget-global-max b)))
+        (res/Err "ERR_LIMIT")
+        (res/Ok (net-svc-with-budget svc
+                  (make-ipcframebudget
+                    (put sq slot (fx+ cur nframes)) (ipcframebudget-dec-queued b)
+                    (ipcframebudget-chrome-queued b) (ipcframebudget-val-queued b)
+                    (ipcframebudget-inbound-custody b) (fx+ g-used nframes)
+                    (ipcframebudget-global-max b)))))))
+
+  ;; Charge nframes onto ch-net-dec bucket (<= 16 frames).
+  (def- charge-dec-frames ((svc BrowserNetSvcState) (nframes i64))
+      -> (res/Result BrowserNetSvcState str)
+    (let* ((b (browsernetsvcstate-budget svc))
+           (cur (ipcframebudget-dec-queued b))
+           (n-used (net-svc-budget-used-net b))
+           (g-used (ipcframebudget-global-used b)))
+      (if (or (fx> (fx+ cur nframes) (nt/NET-DEC-FRAME-CAP))
+              (fx> (fx+ n-used nframes) (nt/NET-DOM-FRAME-QUOTA))
+              (fx> (fx+ g-used nframes) (ipcframebudget-global-max b)))
+        (res/Err "ERR_LIMIT")
+        (res/Ok (net-svc-with-budget svc
+                  (make-ipcframebudget
+                    (ipcframebudget-slot-queued b) (fx+ cur nframes)
+                    (ipcframebudget-chrome-queued b) (ipcframebudget-val-queued b)
+                    (ipcframebudget-inbound-custody b) (fx+ g-used nframes)
+                    (ipcframebudget-global-max b)))))))
+
+  ;; Charge nframes onto ch-net-val bucket (<= 8 frames).
+  (def- charge-val-frames ((svc BrowserNetSvcState) (nframes i64))
+      -> (res/Result BrowserNetSvcState str)
+    (let* ((b (browsernetsvcstate-budget svc))
+           (cur (ipcframebudget-val-queued b))
+           (n-used (net-svc-budget-used-net b))
+           (g-used (ipcframebudget-global-used b)))
+      (if (or (fx> (fx+ cur nframes) (nt/NET-VAL-FRAME-CAP))
+              (fx> (fx+ n-used nframes) (nt/NET-DOM-FRAME-QUOTA))
+              (fx> (fx+ g-used nframes) (ipcframebudget-global-max b)))
+        (res/Err "ERR_LIMIT")
+        (res/Ok (net-svc-with-budget svc
+                  (make-ipcframebudget
+                    (ipcframebudget-slot-queued b) (ipcframebudget-dec-queued b)
+                    (ipcframebudget-chrome-queued b) (fx+ cur nframes)
+                    (ipcframebudget-inbound-custody b) (fx+ g-used nframes)
+                    (ipcframebudget-global-max b)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Authoritative TabPolicyView Construction & Fetch Admission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Select active UrlPolicy based on svc's allow-loopback flag.
+  (def- active-url-policy ((svc BrowserNetSvcState)) -> any
+    (if (browsernetsvcstate-allow-loopback svc)
+      (nt/tab-dev-url-policy)
+      (nt/tab-default-url-policy)))
+
+  ;; Build authoritative TabPolicyView synchronously from BrowserOsState + live y/principal-gen,
+  ;; pre-evaluating os-browser-check-net-req (RES-FETCH-XHR/RES-IMG) or os-browser-aosn1-zone-ok (RES-EMBED/RES-DOC-NAV).
+  (def net-svc-build-policy-view ((svc BrowserNetSvcState) (slot str) (target-url str)
+                                  (resource-kind i64)) -> nt/TabPolicyView
+    (let* ((bs (browsernetsvcstate-bs svc))
+           (tp (get-or (ob/browserosstate-policies bs) slot nil))
+           (upol (active-url-policy svc)))
+      (if (null tp)
+        (nt/make-tabpolicyview slot nil 0 0 "" (ob/tabpolicy-origin
+          (ob/make-tabpolicy "" 0 0 (match (nt/tab-parse-url-origin "https://invalid.invalid" upol)
+                                      ((res/Ok o) o)
+                                      ((res/Err _) (match (nt/tab-parse-url-origin "https://example.org" upol)
+                                                     ((res/Ok o2) o2)
+                                                     ((res/Err _) nil))))
+            0 0 nil nil nil ""))
+          0 nil nil nil "ERR_POLICY")
+        (let* ((live-gen (net-svc-live-principal-gen svc slot))
+               (gen-ok (fx= live-gen (ob/tabpolicy-gen tp)))
+               (ntok (ob/tabpolicy-nav-token tp))
+               (orig (ob/tabpolicy-origin tp))
+               (orig-s (nt/tab-origin-to-str orig))
+               (verdict
+                 (cond
+                   ((not gen-ok) "ERR_STALE")
+                   ((or (fx= resource-kind (nt/RES-FETCH-XHR))
+                        (fx= resource-kind (nt/RES-IMG)))
+                    (match (ob/os-browser-check-net-req bs slot live-gen ntok target-url
+                                                        (fx= resource-kind (nt/RES-IMG)) upol)
+                      ((res/Ok _) "OK")
+                      ((res/Err e) e)))
+                   (t
+                    (match (nt/tab-parse-url-host target-url upol)
+                      ((res/Err e) e)
+                      ((res/Ok host)
+                       (if (ob/os-browser-aosn1-zone-ok host (browsernetsvcstate-allow-loopback svc))
+                         "OK"
+                         "ERR_AOSN1_ZONE")))))))
+          (nt/make-tabpolicyview
+            slot gen-ok live-gen ntok orig-s orig (ob/tabpolicy-cap-mask tp)
+            (ob/tabpolicy-net-origins tp) (ob/tabpolicy-img-origins tp)
+            (ob/tabpolicy-embed-origins tp) verdict)))))
+
+  ;; Acquire service-local per-grant hop reservation lock serialized through S4.
+  (def net-svc-acquire-hop-lock ((svc BrowserNetSvcState) (cap-slot i64) (slot-epoch i64)
+                                 (ticket-id i64)) -> (res/Result BrowserNetSvcState str)
+    (let ((locks (browsernetsvcstate-hop-locks svc)))
+      (if (and (has locks cap-slot)
+               (not (fx= (granthoplock-owner-ticket-id (get locks cap-slot)) ticket-id)))
+        (res/Err "ERR_LIMIT")
+        (res/Ok
+          (make-browsernetsvcstate
+            (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+            (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+            (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+            (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+            (put locks cap-slot (make-granthoplock cap-slot slot-epoch ticket-id))
+            (browsernetsvcstate-grant-durable-map svc)
+            (browsernetsvcstate-grant-max-redirects-map svc)
+            (browsernetsvcstate-grant-slot-epoch-map svc)
+            (browsernetsvcstate-ipc-gen-override svc)
+            (browsernetsvcstate-suppressed-terminals svc)
+            (browsernetsvcstate-staged-deliveries svc)
+            (browsernetsvcstate-decode-deliveries svc)
+            (browsernetsvcstate-val-deliveries svc)
+            (browsernetsvcstate-dest-tab-deliveries svc)
+            (browsernetsvcstate-allow-loopback svc)
+            (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc))))))
+
+  ;; Release service-local per-grant hop reservation lock for cap-slot.
+  (def net-svc-release-hop-lock ((svc BrowserNetSvcState) (cap-slot i64)) -> BrowserNetSvcState
+    (let ((locks (browsernetsvcstate-hop-locks svc)))
+      (if (not (has locks cap-slot))
+        svc
+        (make-browsernetsvcstate
+          (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+          (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+          (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+          (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+          (del locks cap-slot) (browsernetsvcstate-grant-durable-map svc)
+          (browsernetsvcstate-grant-max-redirects-map svc)
+          (browsernetsvcstate-grant-slot-epoch-map svc)
+          (browsernetsvcstate-ipc-gen-override svc)
+          (browsernetsvcstate-suppressed-terminals svc)
+          (browsernetsvcstate-staged-deliveries svc)
+          (browsernetsvcstate-decode-deliveries svc)
+          (browsernetsvcstate-val-deliveries svc)
+          (browsernetsvcstate-dest-tab-deliveries svc)
+          (browsernetsvcstate-allow-loopback svc)
+          (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))))
+
+  ;; Release any hop lock owned by ticket-id.
+  (def- release-hop-lock-for-ticket-loop ((ks (list i64)) (svc BrowserNetSvcState)
+                                          (tid i64)) -> BrowserNetSvcState
+    (if (null ks)
+      svc
+      (let* ((cs (car ks))
+             (locks (browsernetsvcstate-hop-locks svc))
+             (svc1 (if (and (has locks cs)
+                            (fx= (granthoplock-owner-ticket-id (get locks cs)) tid))
+                     (net-svc-release-hop-lock svc cs)
+                     svc)))
+        (release-hop-lock-for-ticket-loop (cdr ks) svc1 tid))))
+
+  (def- release-hop-lock-for-ticket ((svc BrowserNetSvcState) (tid i64)) -> BrowserNetSvcState
+    (release-hop-lock-for-ticket-loop (map-keys (browsernetsvcstate-hop-locks svc)) svc tid))
+
+  ;; Admit a per-tab fetch through net_svc (sole dom = 5 admission scheduler).
+  ;; Fails closed ERR_NOSYS on T3-Wasm browser-live with zero Fetch calls; fails closed ERR_RIGHTS
+  ;; when cap-slot lacks certified boot grant metadata; frees inbound custody before outbound alloc.
+  (def net-svc-fetch-begin ((svc BrowserNetSvcState) (slot str) (nav-token-str str)
+                            (resource-kind i64) (target-url str) (method str)
+                            (headers (list (pair str str))) (body str)
+                            (fetch-mode i64) (creds-mode i64) (tab-initiated bool)
+                            (cap-slot i64))
+      -> (res/Result (pair BrowserNetSvcState (pair i64 cli/NetClientReq)) str)
+    (cond
+      ((fx= (browsernetsvcstate-backend-kind svc) (nt/BACKEND-BROWSER-LIVE))
+       (res/Err "ERR_NOSYS"))
+      ((has (browsernetsvcstate-hop-locks svc) cap-slot)
+       (res/Err "ERR_LIMIT"))
+      ((or (not (has (browsernetsvcstate-grant-durable-map svc) cap-slot))
+           (not (has (browsernetsvcstate-grant-max-redirects-map svc) cap-slot))
+           (not (has (browsernetsvcstate-grant-slot-epoch-map svc) cap-slot)))
+       (res/Err "ERR_RIGHTS"))
+      (t
+       (let* ((svc0 (net-svc-free-inbound-frame svc))
+              (pv (net-svc-build-policy-view svc0 slot target-url resource-kind))
+              (dur (get (browsernetsvcstate-grant-durable-map svc0) cap-slot))
+              (mred (get (browsernetsvcstate-grant-max-redirects-map svc0) cap-slot))
+              (sep (get (browsernetsvcstate-grant-slot-epoch-map svc0) cap-slot))
+              (upol (active-url-policy svc0)))
+         (match (nt/os-net-tab-fetch-begin
+                  (browsernetsvcstate-tab-table svc0) (browsernetsvcstate-backend-kind svc0)
+                  pv nav-token-str resource-kind target-url method headers body
+                  fetch-mode creds-mode tab-initiated cap-slot sep dur mred upol)
+           ((res/Err e) (res/Err e))
+           ((res/Ok br)
+            (res/Ok (cons (with-table svc0 (nt/tabbeginresult-table br))
+                          (cons (nt/tabbeginresult-ticket-id br) (nt/tabbeginresult-req br))))))))))
+
+  ;; Record a PRE-DISPATCH-LOCAL terminal error on ticket-id (terminal-peer-derived = false),
+  ;; releasing inflight credit once while keeping the ticket pollable until acknowledged.
+  (def net-svc-record-pre-dispatch-err ((svc BrowserNetSvcState) (ticket-id i64)
+                                        (term-status i64) (code str)) -> BrowserNetSvcState
+    (let ((svc1 (release-hop-lock-for-ticket svc ticket-id)))
+      (with-table svc1 (nt/tab-ticket-record-pre-dispatch-err
+                         (browsernetsvcstate-tab-table svc1) ticket-id term-status code))))
+
+  ;; Bind broker-installed NetHandle to ticket-id for dispatch-id; releases any hop lock owned by
+  ;; ticket-id and emits NetReqCloseRetire immediately if missing, mismatched, or cancelled in flight.
+  (def net-svc-bind-handle ((svc BrowserNetSvcState) (ticket-id i64) (dispatch-id i64)
+                            (h cli/NetHandle) (deadline-ms i64))
+      -> (pair BrowserNetSvcState (? cli/NetClientReq))
+    (let* ((svc0 (release-hop-lock-for-ticket svc ticket-id))
+           (p (nt/tab-ticket-bind-handle (browsernetsvcstate-tab-table svc0) ticket-id dispatch-id
+                                         h deadline-ms)))
+      (cons (with-table svc0 (car p)) (cdr p))))
+
+  ;; Consume broker-confirmed NoHandleFinal(dispatch-id, err-code) idempotently (releases credit & hop lock).
+  (def net-svc-on-no-handle-final ((svc BrowserNetSvcState) (ticket-id i64) (dispatch-id i64)
+                                   (err-code str)) -> BrowserNetSvcState
+    (let ((svc0 (release-hop-lock-for-ticket svc ticket-id)))
+      (with-table svc0 (nt/tab-ticket-on-no-handle-final
+                         (browsernetsvcstate-tab-table svc0) ticket-id dispatch-id err-code))))
+
+  ;; Consume broker-confirmed CloseRetired(dispatch-id, handle-id) receipt idempotently.
+  (def net-svc-on-close-retired ((svc BrowserNetSvcState) (ticket-id i64) (dispatch-id i64)
+                                 (handle-id i64)) -> BrowserNetSvcState
+    (with-table svc (nt/tab-ticket-on-close-retired
+                      (browsernetsvcstate-tab-table svc) ticket-id dispatch-id handle-id)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Per-Resource-Kind Delivery Confinement & 4 KiB IPC Framing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Serialize filtered response headers into bounded wire head string for REC-KIND-HEAD-PART.
+  (def- serialize-resp-head-loop ((hs (list (pair str str))) (acc str)) -> str
+    (if (null hs)
+      acc
+      (let ((p (car hs)))
+        (serialize-resp-head-loop (cdr hs) (cat acc (car p) ": " (cdr p) "\r\n")))))
+
+  ;; Append delivered framed records to staged-deliveries map for slot.
+  (def- append-staged-deliveries ((svc BrowserNetSvcState) (slot str) (frames (list str)))
+      -> BrowserNetSvcState
+    (let* ((sd (browsernetsvcstate-staged-deliveries svc))
+           (prev (get-or sd slot nil)))
+      (make-browsernetsvcstate
+        (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+        (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+        (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+        (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+        (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+        (browsernetsvcstate-grant-max-redirects-map svc)
+        (browsernetsvcstate-grant-slot-epoch-map svc)
+        (browsernetsvcstate-ipc-gen-override svc) (browsernetsvcstate-suppressed-terminals svc)
+        (put sd slot (append prev frames)) (browsernetsvcstate-decode-deliveries svc)
+        (browsernetsvcstate-val-deliveries svc) (browsernetsvcstate-dest-tab-deliveries svc)
+        (browsernetsvcstate-allow-loopback svc)
+        (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc))))
+
+  ;; Append delivered frame bytes to decode-deliveries (ch-net-dec).
+  (def- append-decode-delivery ((svc BrowserNetSvcState) (payload str)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+      (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+      (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+      (browsernetsvcstate-grant-max-redirects-map svc)
+      (browsernetsvcstate-grant-slot-epoch-map svc)
+      (browsernetsvcstate-ipc-gen-override svc) (browsernetsvcstate-suppressed-terminals svc)
+      (browsernetsvcstate-staged-deliveries svc)
+      (append (browsernetsvcstate-decode-deliveries svc) (list payload))
+      (browsernetsvcstate-val-deliveries svc) (browsernetsvcstate-dest-tab-deliveries svc)
+      (browsernetsvcstate-allow-loopback svc)
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Send one framed IPC payload over chan-obj via os-browser-alloc-frame + ipc_send_move_gen.
+  (def- send-one-ipc-record ((svc BrowserNetSvcState) (src-dom str) (chan-obj str)
+                             (dst-dom str) (expected-gen i64) (label str) (payload str))
+      -> (res/Result BrowserNetSvcState str)
+    (match (ob/os-browser-alloc-frame (browsernetsvcstate-bs svc) src-dom label payload)
+      ((res/Err e) (res/Err (nt/map-browser-err-to-abi e)))
+      ((res/Ok pair-bh)
+       (let ((svc1 (net-svc-with-bs svc (car pair-bh)))
+             (h (cdr pair-bh)))
+         (net-svc-ipc-send-move-gen svc1 src-dom chan-obj h dst-dom expected-gen)))))
+
+  ;; Deliver all framed records in fs over chan-obj to dst-dom with expected-gen.
+  (def- send-ipc-records-loop ((svc BrowserNetSvcState) (chan-obj str) (dst-dom str)
+                               (expected-gen i64) (fs (list str)))
+      -> (res/Result BrowserNetSvcState str)
+    (if (null fs)
+      (res/Ok svc)
+      (match (send-one-ipc-record svc "net" chan-obj dst-dom expected-gen "net-ipc" (car fs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok svc1) (send-ipc-records-loop svc1 chan-obj dst-dom expected-gen (cdr fs))))))
+
+  ;; Emit NetReqCloseRetire for ticket's bound handle if present.
+  (def- close-req-if-bound ((tkt nt/TabFetchTicket) (deadline-ms i64)) -> (? cli/NetClientReq)
+    (let ((h (nt/tabfetchticket-net-handle tkt)))
+      (if (null h) nil (cli/net-req-close-retire h deadline-ms))))
+
+  ;; Deliver a fetch response according to per-resource-kind confinement (using ticket's bound URL
+  ;; and tainted-null flag), CORS header filtering, provenance mediation, 4 KiB framing & budget.
+  ;; Returns Ok (svc . optional-close-req) so CORS denial and staged overflow record terminal status.
+  (def net-svc-deliver-fetch-response ((svc BrowserNetSvcState) (ticket-id i64) (status i64)
+                                       (resp-hdrs (list (pair str str))) (body str)
+                                       (is-redirect-hop bool) (deadline-ms i64))
+      -> (res/Result (pair BrowserNetSvcState (? cli/NetClientReq)) str)
+    (let* ((tbl (browsernetsvcstate-tab-table svc))
+           (tkt (nt/tab-table-get-ticket tbl ticket-id))
+           (upol (active-url-policy svc)))
+      (cond
+        ((null tkt) (res/Err "ERR_STALE"))
+        ((nt/tabfetchticket-cancelled tkt) (res/Err "ERR_STALE"))
+        ((not (fx= (net-svc-live-principal-gen svc (nt/tabfetchticket-tab-slot tkt))
+                   (nt/tabfetchticket-tab-gen tkt)))
+         (res/Err "ERR_STALE"))
+        (t
+         (match (nt/tab-parse-url-origin (nt/tabfetchticket-url tkt) upol)
+           ((res/Err e) (res/Err (nt/map-url-err-caller e)))
+           ((res/Ok targ-orig)
+            (let* ((rk (nt/tabfetchticket-resource-kind tkt))
+                   (slot (nt/tabfetchticket-tab-slot tkt))
+                   (tgen (nt/tabfetchticket-tab-gen tkt))
+                   (same? (and (not (nt/tabfetchticket-tainted-null tkt))
+                               (nt/tab-origin-same-p (nt/tabfetchticket-effective-cors-origin tkt) targ-orig))))
+              (cond
+                ;; Cross-origin (or tainted) RES-IMG: NEVER send raw bytes to ch-<slot>-net-in; route to "decode".
+                ((and (fx= rk (nt/RES-IMG)) (not same?))
+                 (match (net-svc-check-egress-and-merge svc "net" "decode" nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok svc1)
+                    (match (charge-dec-frames svc1 1)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok svc2)
+                       (let ((dgen (browsernetsvcstate-decode-gen svc2)))
+                         (match (send-one-ipc-record svc2 "net" "ch-net-dec" "decode" dgen "img-dec" body)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok svc3)
+                            (let ((svc4 (append-decode-delivery svc3 body)))
+                              (res/Ok (cons (with-table svc4
+                                              (nt/tab-ticket-record-terminal
+                                                (browsernetsvcstate-tab-table svc4) ticket-id
+                                                (nt/TERM-OK-DONE) "ok" (nt/CAUSE-POST-DISPATCH-PEER)))
+                                            nil)))))))))))
+                ;; RES-EMBED / RES-DOC-NAV: NEVER send raw bytes to ch-<slot>-net-in (must use validator path).
+                ((or (fx= rk (nt/RES-EMBED)) (fx= rk (nt/RES-DOC-NAV)))
+                 (res/Err "ERR_RIGHTS"))
+                ;; RES-FETCH-XHR (and same-origin untainted RES-IMG): CORS check + header filter + 4 KiB framing.
+                (t
+                 (let ((cors-ok (if (fx= rk (nt/RES-FETCH-XHR))
+                                  (nt/tab-cors-check-response tkt targ-orig resp-hdrs)
+                                  (res/Ok t))))
+                   (match cors-ok
+                     ((res/Err ce)
+                      ;; CORS denial is POST-DISPATCH-PEER (peer response headers influenced outcome).
+                      (let ((svc-d (with-table svc
+                                     (nt/tab-ticket-record-terminal
+                                       tbl ticket-id (nt/TERM-ERR-RIGHTS) ce
+                                       (nt/CAUSE-POST-DISPATCH-PEER)))))
+                        (res/Ok (cons svc-d (close-req-if-bound tkt deadline-ms)))))
+                     ((res/Ok _)
+                      (let* ((fhdrs (nt/tab-filter-response-headers tkt same? is-redirect-hop resp-hdrs))
+                             (head-str (cat "HTTP/1.1 " (str status) "\r\n"
+                                            (serialize-resp-head-loop fhdrs "") "\r\n"))
+                             (staged-tot (fx+ (nt/tabfetchticket-staged-bytes tkt)
+                                              (fx+ (len head-str) (len body)))))
+                        (if (fx> staged-tot (nt/MAX-TAB-STAGED-BACKLOG))
+                          (let* ((tbl1 (nt/tab-ticket-set-staged tbl ticket-id 0))
+                                 (tbl2 (nt/tab-ticket-record-terminal
+                                         tbl1 ticket-id (nt/TERM-ERR-LIMIT) "ERR_LIMIT"
+                                         (nt/CAUSE-POST-DISPATCH-PEER))))
+                            (res/Ok (cons (with-table svc tbl2) (close-req-if-bound tkt deadline-ms))))
+                          (match (net-svc-check-egress-and-merge svc "net" slot nil)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok svc1)
+                             (match (nt/tab-chunk-ipc-frames ticket-id 0 (nt/REC-KIND-HEAD-PART)
+                                                             tgen head-str nil)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok hp)
+                                (match (nt/tab-chunk-ipc-frames ticket-id (cdr hp) (nt/REC-KIND-BODY-PART)
+                                                                tgen body t)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok bp)
+                                   (let* ((all-fs (append (car hp) (car bp)))
+                                          (nf (length all-fs)))
+                                     (match (charge-slot-frames svc1 slot nf)
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok svc2)
+                                        (let ((chan (cat "ch-" slot "-net-in")))
+                                          (match (send-ipc-records-loop svc2 chan slot tgen all-fs)
+                                            ((res/Err e) (res/Err e))
+                                            ((res/Ok svc3)
+                                             (let ((svc4 (append-staged-deliveries svc3 slot all-fs)))
+                                               (if is-redirect-hop
+                                                 (res/Ok (cons svc4 nil))
+                                                 (res/Ok (cons (with-table svc4
+                                                                 (nt/tab-ticket-record-terminal
+                                                                   (browsernetsvcstate-tab-table svc4)
+                                                                   ticket-id (nt/TERM-OK-DONE) "ok"
+                                                                   (nt/CAUSE-POST-DISPATCH-PEER)))
+                                                               nil))))))))))))))))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. K13 Redirect Continuation Inside net_svc
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map redirect denial ABI error code to matching TabFetchTicket terminal status.
+  (def- redirect-err-to-term-status ((code str)) -> i64
+    (cond
+      ((equal code "ERR_LIMIT") (nt/TERM-ERR-LIMIT))
+      ((equal code "ERR_STALE") (nt/TERM-ERR-STALE))
+      ((equal code "ERR_PERM") (nt/TERM-ERR-PERM))
+      ((or (equal code "ERR_RIGHTS") (equal code "ERR_REVOKED")) (nt/TERM-ERR-RIGHTS))
+      (t (nt/TERM-ERR-NET))))
+
+  ;; Evaluate and continue a K13 redirect hop on qualifying host/mock backends under redirect_limit = 0.
+  ;; Derives policy view directly from resp-hdrs Location (zero caller hint), acquires per-grant hop
+  ;; lock before continuing, and requires prior hop CloseRetired consumed.
+  (def net-svc-redirect-hop ((svc BrowserNetSvcState) (ticket-id i64) (broker-code str)
+                             (status i64) (resp-hdrs (list (pair str str)))
+                             (cap-still-live bool)) -> (pair BrowserNetSvcState nt/TabRedirectStep)
+    (let* ((tbl (browsernetsvcstate-tab-table svc))
+           (tkt (nt/tab-table-get-ticket tbl ticket-id)))
+      (if (null tkt)
+        (cons svc (nt/TabRedirectDenied tbl "ERR_STALE" "unknown ticket"))
+        (let* ((loc (nt/tab-extract-single-location resp-hdrs))
+               (eval-url (if (null loc) (nt/tabfetchticket-url tkt) loc))
+               (pv (net-svc-build-policy-view svc (nt/tabfetchticket-tab-slot tkt)
+                                              eval-url (nt/tabfetchticket-resource-kind tkt)))
+               (step (nt/os-net-tab-fetch-redirect
+                       tbl (browsernetsvcstate-backend-kind svc) pv ticket-id broker-code
+                       status resp-hdrs cap-still-live (active-url-policy svc))))
+          (match step
+            ((nt/TabRedirectContinue tbl1 _ _)
+             (match (net-svc-acquire-hop-lock svc (nt/tabfetchticket-net-cap-slot tkt)
+                                              (nt/tabfetchticket-net-cap-slot-epoch tkt) ticket-id)
+               ((res/Err le)
+                (let* ((tbl2 (nt/tab-ticket-record-terminal tbl ticket-id (nt/TERM-ERR-LIMIT) le
+                                                            (nt/CAUSE-POST-DISPATCH-PEER))))
+                  (cons (with-table svc tbl2) (nt/TabRedirectDenied tbl2 le "hop lock contention"))))
+               ((res/Ok svc1) (cons (with-table svc1 tbl1) step))))
+            ((nt/TabRedirectReturnAsIs tbl1 _ _)
+             (cons (with-table (release-hop-lock-for-ticket svc ticket-id) tbl1) step))
+            ((nt/TabRedirectDenied tbl1 code _)
+             (let* ((svc0 (release-hop-lock-for-ticket svc ticket-id))
+                    (tst (redirect-err-to-term-status code))
+                    (tbl2 (nt/tab-ticket-record-terminal tbl1 ticket-id tst code
+                                                         (nt/CAUSE-POST-DISPATCH-PEER))))
+               (cons (with-table svc0 tbl2) step))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Navigation Legs: net -> validator (ch-net-val) & validator -> dest-tab (ch-<dest-slot>-in)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff ticket tkt's initiating (tab-slot, tab-gen, nav-token-str) is still live in BrowserOsState.
+  (def- ticket-live-in-bs-p ((svc BrowserNetSvcState) (tkt nt/TabFetchTicket)) -> bool
+    (let* ((slot (nt/tabfetchticket-tab-slot tkt))
+           (tp (get-or (ob/browserosstate-policies (browsernetsvcstate-bs svc)) slot nil))
+           (live-gen (net-svc-live-principal-gen svc slot)))
+      (if (or (null tp) (not (fx= live-gen (ob/tabpolicy-gen tp)))
+              (not (fx= live-gen (nt/tabfetchticket-tab-gen tkt))))
+        nil
+        (match (nt/nav-token-parse-str (nt/tabfetchticket-nav-token-str tkt))
+          ((res/Err _) nil)
+          ((res/Ok tok) (fx= tok (ob/tabpolicy-nav-token tp)))))))
+
+  ;; Leg 1 (net -> validator over ch-net-val): validates RES-DOC-NAV/RES-EMBED kind, live initiating
+  ;; ticket gen/token, NavResult final-url/final-origin/raw-sha256 binding, SINK-IPC-LOCAL egress,
+  ;; merges provenance into "validator" BEFORE raw bytes are read, and uses stored validator-gen.
+  (def net-svc-val-begin-job ((svc BrowserNetSvcState) (ticket-id i64) (nav-res ob/NavResult)
+                              (raw-bytes str)) -> (res/Result BrowserNetSvcState str)
+    (let ((tkt (nt/tab-table-get-ticket (browsernetsvcstate-tab-table svc) ticket-id)))
+      (cond
+        ((null tkt) (res/Err "ERR_STALE"))
+        ((nt/tabfetchticket-cancelled tkt) (res/Err "ERR_STALE"))
+        ((not (or (fx= (nt/tabfetchticket-resource-kind tkt) (nt/RES-DOC-NAV))
+                  (fx= (nt/tabfetchticket-resource-kind tkt) (nt/RES-EMBED))))
+         (res/Err "ERR_RIGHTS"))
+        ((not (ticket-live-in-bs-p svc tkt)) (res/Err "ERR_STALE"))
+        ((not (equal (ob/navresult-final-url nav-res) (nt/tabfetchticket-url tkt)))
+         (res/Err "ERR_RIGHTS"))
+        ((not (equal (ob/navresult-raw-sha256 nav-res) (sha256 raw-bytes)))
+         (res/Err "ERR_RIGHTS"))
+        (t
+         (match (nt/tab-parse-url-origin (nt/tabfetchticket-url tkt) (active-url-policy svc))
+           ((res/Err e) (res/Err (nt/map-url-err-caller e)))
+           ((res/Ok tkt-orig)
+            (if (not (nt/tab-origin-same-p (ob/navresult-final-origin nav-res) tkt-orig))
+              (res/Err "ERR_RIGHTS")
+              (let ((floor-lbl (dom-to-label (net-svc-dom-prov-of svc "net"))))
+                (match (net-svc-check-egress-and-merge svc "net" "validator" floor-lbl)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok svc1)
+                   (match (charge-val-frames svc1 1)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok svc2)
+                      (let ((vgen (browsernetsvcstate-validator-gen svc2)))
+                        (match (send-one-ipc-record svc2 "net" "ch-net-val" "validator" vgen "val-raw" raw-bytes)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok svc3)
+                           (let* ((nid (ob/navresult-nav-id nav-res))
+                                  (job (make-valjob nid ticket-id raw-bytes nav-res floor-lbl t))
+                                  (svc4 (make-browsernetsvcstate
+                                          (browsernetsvcstate-bs svc3)
+                                          (browsernetsvcstate-backend-kind svc3)
+                                          (browsernetsvcstate-tab-table svc3)
+                                          (browsernetsvcstate-dest-tickets svc3)
+                                          (put (browsernetsvcstate-val-jobs svc3) nid job)
+                                          (browsernetsvcstate-dom-prov svc3)
+                                          (browsernetsvcstate-ipc-prov-enabled svc3)
+                                          (browsernetsvcstate-budget svc3)
+                                          (browsernetsvcstate-hop-locks svc3)
+                                          (browsernetsvcstate-grant-durable-map svc3)
+                                          (browsernetsvcstate-grant-max-redirects-map svc3)
+                                          (browsernetsvcstate-grant-slot-epoch-map svc3)
+                                          (browsernetsvcstate-ipc-gen-override svc3)
+                                          (browsernetsvcstate-suppressed-terminals svc3)
+                                          (browsernetsvcstate-staged-deliveries svc3)
+                                          (browsernetsvcstate-decode-deliveries svc3)
+                                          (append (browsernetsvcstate-val-deliveries svc3) (list raw-bytes))
+                                          (browsernetsvcstate-dest-tab-deliveries svc3)
+                                          (browsernetsvcstate-allow-loopback svc3)
+                                          (browsernetsvcstate-decode-gen svc3)
+                                          (browsernetsvcstate-validator-gen svc3))))
+                             (res/Ok svc4)))))))))))))))))
+
+  ;; Leg 2 (validator -> dest-tab over ch-<dest-slot>-in): verifies live (dest-slot, dest-gen),
+  ;; enforces SINK-IPC-LOCAL + os-acc-hwm-recv of val-joined, delivers canonical bytes, checks
+  ;; recipient sha256(canonical_bytes) == tabpolicy-doc-sha256, and retires DestDeliveryTicket credits.
+  (def- deliver-nav-leg2 ((svc5 BrowserNetSvcState) (nav-id i64) (nav-res ob/NavResult)
+                          (cap-req ob/CapRequest) (dest-slot str) (tp ob/TabPolicy)
+                          (dtok-str str) (val-joined ProvLabel) (canonical-bytes str)
+                          (close-reqs (list cli/NetClientReq)))
+      -> (res/Result NavAdmitResult str)
+    (let ((dgen (ob/tabpolicy-gen tp))
+          (live-dgen (net-svc-live-principal-gen svc5 dest-slot)))
+      (cond
+        ((not (fx= live-dgen dgen)) (res/Err "ERR_STALE"))
+        ((not (equal (sha256 canonical-bytes) (ob/tabpolicy-doc-sha256 tp)))
+         (res/Err "ERR_RIGHTS"))
+        (t
+         (match (net-svc-check-egress-and-merge svc5 "validator" dest-slot val-joined)
+           ((res/Err e) (res/Err e))
+           ((res/Ok svc6)
+            (let ((chan (cat "ch-" dest-slot "-in")))
+              (match (send-one-ipc-record svc6 "validator" chan dest-slot dgen "canon-doc" canonical-bytes)
+                ((res/Err e) (res/Err e))
+                ((res/Ok svc7)
+                 (let* ((dtd (browsernetsvcstate-dest-tab-deliveries svc7))
+                        (prev (get-or dtd dest-slot nil))
+                        (ddt-done (make-destdeliveryticket
+                                    nav-id (ob/navresult-raw-sha256 nav-res)
+                                    (ob/caprequest-canonical-sha256 cap-req)
+                                    dest-slot dgen dtok-str val-joined 0))
+                        (svc8 (make-browsernetsvcstate
+                                (browsernetsvcstate-bs svc7) (browsernetsvcstate-backend-kind svc7)
+                                (browsernetsvcstate-tab-table svc7)
+                                (put (browsernetsvcstate-dest-tickets svc7) nav-id ddt-done)
+                                (browsernetsvcstate-val-jobs svc7) (browsernetsvcstate-dom-prov svc7)
+                                (browsernetsvcstate-ipc-prov-enabled svc7)
+                                (browsernetsvcstate-budget svc7) (browsernetsvcstate-hop-locks svc7)
+                                (browsernetsvcstate-grant-durable-map svc7)
+                                (browsernetsvcstate-grant-max-redirects-map svc7)
+                                (browsernetsvcstate-grant-slot-epoch-map svc7)
+                                (browsernetsvcstate-ipc-gen-override svc7)
+                                (browsernetsvcstate-suppressed-terminals svc7)
+                                (browsernetsvcstate-staged-deliveries svc7)
+                                (browsernetsvcstate-decode-deliveries svc7)
+                                (browsernetsvcstate-val-deliveries svc7)
+                                (put dtd dest-slot (append prev (list canonical-bytes)))
+                                (browsernetsvcstate-allow-loopback svc7)
+                                (browsernetsvcstate-decode-gen svc7)
+                                (browsernetsvcstate-validator-gen svc7))))
+                   (res/Ok (make-navadmitresult svc8 tp close-reqs))))))))))))
+
+  ;; True when dest-slot's existing TabPolicy (if any) matches live kernel gen (not mid-recycle).
+  (def- dest-slot-gen-live-p ((svc BrowserNetSvcState) (dest-slot str)) -> bool
+    (let ((tp (get-or (ob/browserosstate-policies (browsernetsvcstate-bs svc)) dest-slot nil)))
+      (if (null tp)
+        t
+        (fx= (net-svc-live-principal-gen svc dest-slot) (ob/tabpolicy-gen tp)))))
+
+  ;; Complete chrome control-metadata provenance mediation (NavResult + CapRequest), Section 6.1(b)
+  ;; live-ticket & target recheck, os-browser-admit-nav, reconcile (preserving close-reqs!), and Leg 2.
+  (def net-svc-admit-and-deliver-nav ((svc BrowserNetSvcState) (nav-id i64) (dest-slot str)
+                                      (cap-req ob/CapRequest) (canonical-bytes str)
+                                      (deadline-ms i64))
+      -> (res/Result NavAdmitResult str)
+    (let ((job (get-or (browsernetsvcstate-val-jobs svc) nav-id nil)))
+      (if (or (null job) (not (valjob-merged-into-val job)))
+        (res/Err "ERR_STATE")
+        (let* ((tid (valjob-ticket-id job))
+               (tkt (nt/tab-table-get-ticket (browsernetsvcstate-tab-table svc) tid))
+               (nav-res (valjob-nav-result job))
+               ;; Monotone join of job ProvLabel floor + validator's live DomProvState at commit.
+               (val-joined (prov-join (valjob-prov-floor job)
+                                      (dom-to-label (net-svc-dom-prov-of svc "validator")))))
+          (cond
+            ((or (null tkt) (nt/tabfetchticket-cancelled tkt)) (res/Err "ERR_STALE"))
+            ((or (not (ticket-live-in-bs-p svc tkt)) (not (dest-slot-gen-live-p svc dest-slot)))
+             (res/Err "ERR_STALE"))
+            ((not (equal (ob/navresult-raw-sha256 nav-res) (ob/caprequest-raw-sha256 cap-req)))
+             (res/Err "ERR_RIGHTS"))
+            ((not (equal (sha256 canonical-bytes) (ob/caprequest-canonical-sha256 cap-req)))
+             (res/Err "ERR_RIGHTS"))
+            (t
+             ;; Control-metadata provenance mediation into chrome: NavResult (net -> chrome)
+             ;; AND CapRequest (validator -> chrome with val-joined) BEFORE chrome acts or recycles!
+             (match (net-svc-check-egress-and-merge svc "net" "chrome" (valjob-prov-floor job))
+               ((res/Err e) (res/Err e))
+               ((res/Ok svc1)
+                (match (net-svc-check-egress-and-merge svc1 "validator" "chrome" val-joined)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok svc2)
+                   (match (ob/os-browser-admit-nav (browsernetsvcstate-bs svc2) dest-slot
+                                                   nav-res cap-req (active-url-policy svc2))
+                     ((res/Err e) (res/Err (nt/map-browser-err-to-abi e)))
+                     ((res/Ok pair-bt)
+                      (let* ((bs1 (car pair-bt))
+                             (tp (cdr pair-bt))
+                             (svc3 (net-svc-with-bs svc2 bs1))
+                             (dgen (ob/tabpolicy-gen tp)))
+                        (match (nt/nav-token-to-str (ob/tabpolicy-nav-token tp))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok dtok-str)
+                           (let* ((ddt (make-destdeliveryticket
+                                         nav-id (ob/navresult-raw-sha256 nav-res)
+                                         (ob/caprequest-canonical-sha256 cap-req)
+                                         dest-slot dgen dtok-str val-joined 1))
+                                  (svc4 (make-browsernetsvcstate
+                                          (browsernetsvcstate-bs svc3)
+                                          (browsernetsvcstate-backend-kind svc3)
+                                          (browsernetsvcstate-tab-table svc3)
+                                          (put (browsernetsvcstate-dest-tickets svc3) nav-id ddt)
+                                          (del (browsernetsvcstate-val-jobs svc3) nav-id)
+                                          (browsernetsvcstate-dom-prov svc3)
+                                          (browsernetsvcstate-ipc-prov-enabled svc3)
+                                          (browsernetsvcstate-budget svc3)
+                                          (browsernetsvcstate-hop-locks svc3)
+                                          (browsernetsvcstate-grant-durable-map svc3)
+                                          (browsernetsvcstate-grant-max-redirects-map svc3)
+                                          (browsernetsvcstate-grant-slot-epoch-map svc3)
+                                          (browsernetsvcstate-ipc-gen-override svc3)
+                                          (browsernetsvcstate-suppressed-terminals svc3)
+                                          (browsernetsvcstate-staged-deliveries svc3)
+                                          (browsernetsvcstate-decode-deliveries svc3)
+                                          (browsernetsvcstate-val-deliveries svc3)
+                                          (browsernetsvcstate-dest-tab-deliveries svc3)
+                                          (browsernetsvcstate-allow-loopback svc3)
+                                          (browsernetsvcstate-decode-gen svc3)
+                                          (browsernetsvcstate-validator-gen svc3)))
+                                  (rec-pair (net-svc-reconcile svc4 deadline-ms))
+                                  (svc5 (clear-slot-frames-and-staged (car rec-pair) dest-slot))
+                                  (creqs (nt/tabreconcileresult-close-reqs (cdr rec-pair))))
+                             (deliver-nav-leg2 svc5 nav-id nav-res cap-req dest-slot
+                                               tp dtok-str val-joined canonical-bytes creqs)))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Authenticated Frame-Free Direct Poll/Ack, Drain-Deadline & Reconciliation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Private raw ticket lookup (NEVER exported; callers must use AuthTabCaller-gated poll/ack).
+  (def- raw-ticket-lookup ((svc BrowserNetSvcState) (ticket-id i64)) -> (? nt/TabFetchTicket)
+    (nt/tab-table-get-ticket (browsernetsvcstate-tab-table svc) ticket-id))
+
+  ;; Record a suppressed peer-derived terminal on ticket-id so it is silently discarded on recycle.
+  (def- mark-suppressed ((svc BrowserNetSvcState) (ticket-id i64)) -> BrowserNetSvcState
+    (make-browsernetsvcstate
+      (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+      (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+      (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+      (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+      (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+      (browsernetsvcstate-grant-max-redirects-map svc)
+      (browsernetsvcstate-grant-slot-epoch-map svc)
+      (browsernetsvcstate-ipc-gen-override svc)
+      (put (browsernetsvcstate-suppressed-terminals svc) ticket-id t)
+      (browsernetsvcstate-staged-deliveries svc) (browsernetsvcstate-decode-deliveries svc)
+      (browsernetsvcstate-val-deliveries svc) (browsernetsvcstate-dest-tab-deliveries svc)
+      (browsernetsvcstate-allow-loopback svc)
+      (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+
+  ;; Authenticated frame-free direct ticket poll (works at 0 available frames).
+  ;; Returns uniform ERR_RIGHTS for unknown AND cross-slot/stale-gen callers (zero existence oracle).
+  ;; POST-DISPATCH-PEER outcomes require SINK-IPC-LOCAL + os-acc-hwm-recv into the polling tab,
+  ;; returning indistinguishable (TERM-ACTIVE . "active") if egress is denied.
+  (def net-svc-poll-ticket ((svc BrowserNetSvcState) (caller AuthTabCaller) (ticket-id i64))
+      -> (pair BrowserNetSvcState (pair i64 str))
+    (let ((tkt (raw-ticket-lookup svc ticket-id)))
+      (cond
+        ((or (null tkt)
+             (not (equal (authtabcaller-auth-slot caller) (nt/tabfetchticket-tab-slot tkt)))
+             (not (fx= (authtabcaller-auth-gen caller) (nt/tabfetchticket-tab-gen tkt))))
+         (cons svc (cons (nt/TERM-ERR-RIGHTS) "ERR_RIGHTS")))
+        ((nt/tabfetchticket-cancelled tkt)
+         (cons svc (cons (nt/TERM-ERR-STALE) "ERR_STALE")))
+        ((fx= (nt/tabfetchticket-terminal-status tkt) (nt/TERM-ACTIVE))
+         (cons svc (cons (nt/TERM-ACTIVE) "active")))
+        ((not (nt/tabfetchticket-terminal-peer-derived tkt))
+         (cons svc (cons (nt/tabfetchticket-terminal-status tkt)
+                         (nt/tabfetchticket-terminal-code tkt))))
+        (t
+         (match (net-svc-check-egress-and-merge svc "net" (authtabcaller-auth-slot caller) nil)
+           ((res/Err _)
+            ;; Denied egress on peer-derived terminal -> indistinguishable ACTIVE (zero disclosure).
+            (cons (mark-suppressed svc ticket-id) (cons (nt/TERM-ACTIVE) "active")))
+           ((res/Ok svc1)
+            (cons svc1 (cons (nt/tabfetchticket-terminal-status tkt)
+                             (nt/tabfetchticket-terminal-code tkt)))))))))
+
+  ;; Authenticated frame-free ticket terminal acknowledgement (enforces AuthTabCaller, refuses ACTIVE
+  ;; with ERR_STATE, and enforces identical SINK-IPC-LOCAL egress gate on peer-derived terminals so
+  ;; ack cannot distinguish a suppressed peer-derived terminal from a still-ACTIVE ticket).
+  (def net-svc-ack-ticket ((svc BrowserNetSvcState) (caller AuthTabCaller) (ticket-id i64))
+      -> (res/Result BrowserNetSvcState str)
+    (let ((tkt (raw-ticket-lookup svc ticket-id)))
+      (cond
+        ((or (null tkt)
+             (not (equal (authtabcaller-auth-slot caller) (nt/tabfetchticket-tab-slot tkt)))
+             (not (fx= (authtabcaller-auth-gen caller) (nt/tabfetchticket-tab-gen tkt))))
+         (res/Err "ERR_RIGHTS"))
+        ((nt/tabfetchticket-cancelled tkt) (res/Err "ERR_STALE"))
+        ((fx= (nt/tabfetchticket-terminal-status tkt) (nt/TERM-ACTIVE)) (res/Err "ERR_STATE"))
+        ((nt/tabfetchticket-terminal-peer-derived tkt)
+         (match (net-svc-check-egress-and-merge svc "net" (authtabcaller-auth-slot caller) nil)
+           ((res/Err _) (res/Err "ERR_STATE"))
+           ((res/Ok svc1)
+            (match (nt/tab-ticket-ack (browsernetsvcstate-tab-table svc1) ticket-id)
+              ((res/Err e) (res/Err e))
+              ((res/Ok tbl1) (res/Ok (with-table svc1 tbl1)))))))
+        (t
+         (match (nt/tab-ticket-ack (browsernetsvcstate-tab-table svc) ticket-id)
+           ((res/Err e) (res/Err e))
+           ((res/Ok tbl1) (res/Ok (with-table svc tbl1))))))))
+
+  ;; Advance zero-progress drain deadline on ANY sustained zero-progress condition.
+  ;; Skips cancelled or already-terminal tickets; past TAB-DRAIN-DEADLINE-MS (5000 ms), records
+  ;; POST-DISPATCH-PEER ERR_LIMIT and emits NetReqCloseRetire for any bound handle.
+  (def net-svc-on-zero-progress ((svc BrowserNetSvcState) (ticket-id i64) (now-ms i64)
+                                 (deadline-ms i64))
+      -> (pair BrowserNetSvcState (? cli/NetClientReq))
+    (let ((tkt (raw-ticket-lookup svc ticket-id)))
+      (if (or (null tkt) (nt/tabfetchticket-cancelled tkt)
+              (not (fx= (nt/tabfetchticket-terminal-status tkt) (nt/TERM-ACTIVE))))
+        (cons svc nil)
+        (let ((since (nt/tabfetchticket-drain-zero-since-ms tkt)))
+          (cond
+            ((fx<= since 0)
+             (cons (with-table svc (nt/tab-ticket-set-drain-since
+                                     (browsernetsvcstate-tab-table svc) ticket-id now-ms))
+                   nil))
+            ((fx>= (fx- now-ms since) (nt/TAB-DRAIN-DEADLINE-MS))
+             (let* ((tbl1 (nt/tab-ticket-set-staged (browsernetsvcstate-tab-table svc) ticket-id 0))
+                    (tbl2 (nt/tab-ticket-record-terminal
+                            tbl1 ticket-id (nt/TERM-ERR-LIMIT) "ERR_LIMIT"
+                            (nt/CAUSE-POST-DISPATCH-PEER))))
+               (cons (with-table svc tbl2) (close-req-if-bound tkt deadline-ms))))
+            (t (cons svc nil)))))))
+
+  ;; Clear all queued slot frames (refunding global-used) and staged-deliveries for slot.
+  (def- clear-slot-frames-and-staged ((svc BrowserNetSvcState) (slot str)) -> BrowserNetSvcState
+    (let* ((b (browsernetsvcstate-budget svc))
+           (sq (ipcframebudget-slot-queued b))
+           (cur (get-or sq slot 0))
+           (gu (ipcframebudget-global-used b))
+           (b1 (make-ipcframebudget
+                 (if (has sq slot) (del sq slot) sq) (ipcframebudget-dec-queued b)
+                 (ipcframebudget-chrome-queued b) (ipcframebudget-val-queued b)
+                 (ipcframebudget-inbound-custody b)
+                 (if (fx> gu cur) (fx- gu cur) 0) (ipcframebudget-global-max b)))
+           (sd (browsernetsvcstate-staged-deliveries svc))
+           (sd1 (if (has sd slot) (del sd slot) sd)))
+      (make-browsernetsvcstate
+        (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+        (browsernetsvcstate-tab-table svc) (browsernetsvcstate-dest-tickets svc)
+        (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+        (browsernetsvcstate-ipc-prov-enabled svc) b1 (browsernetsvcstate-hop-locks svc)
+        (browsernetsvcstate-grant-durable-map svc) (browsernetsvcstate-grant-max-redirects-map svc)
+        (browsernetsvcstate-grant-slot-epoch-map svc) (browsernetsvcstate-ipc-gen-override svc)
+        (browsernetsvcstate-suppressed-terminals svc) sd1
+        (browsernetsvcstate-decode-deliveries svc) (browsernetsvcstate-val-deliveries svc)
+        (browsernetsvcstate-dest-tab-deliveries svc) (browsernetsvcstate-allow-loopback svc)
+        (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc))))
+
+  ;; Collect slot names of cancelled ticket IDs from pre-reconcile table and clear their frames/staged/locks.
+  (def- cleanup-cancelled-loop ((cids (list i64)) (old-tbl nt/TabFetchTable)
+                                (svc BrowserNetSvcState)) -> BrowserNetSvcState
+    (if (null cids)
+      svc
+      (let* ((tid (car cids))
+             (svc1 (release-hop-lock-for-ticket svc tid))
+             (old-tkt (nt/tab-table-get-ticket old-tbl tid))
+             (svc2 (if (null old-tkt)
+                     svc1
+                     (clear-slot-frames-and-staged svc1 (nt/tabfetchticket-tab-slot old-tkt)))))
+        (cleanup-cancelled-loop (cdr cids) old-tbl svc2))))
+
+  ;; Build live TabPolicyView map for all currently registered pool slots in BrowserOsState.
+  (def- build-live-views-loop ((svc BrowserNetSvcState) (slots (list str))
+                               (acc (map str nt/TabPolicyView))) -> (map str nt/TabPolicyView)
+    (if (null slots)
+      acc
+      (let* ((sl (car slots))
+             (pv (net-svc-build-policy-view svc sl "https://example.org" (nt/RES-DOC-NAV))))
+        (build-live-views-loop svc (cdr slots) (put acc sl pv)))))
+
+  ;; Purge suppressed terminal markers for any cancelled ticket IDs.
+  (def- purge-suppressed-loop ((cids (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null cids)
+      m
+      (purge-suppressed-loop (cdr cids) (if (has m (car cids)) (del m (car cids)) m))))
+
+  ;; Self-reconcile TabFetchTable against live BrowserOsState + y/principal-gen, discarding suppressed
+  ;; terminals, staged deliveries, slot frame budgets, and hop locks on cancelled slots.
+  (def net-svc-reconcile ((svc BrowserNetSvcState) (deadline-ms i64))
+      -> (pair BrowserNetSvcState nt/TabReconcileResult)
+    (let* ((old-tbl (browsernetsvcstate-tab-table svc))
+           (pols (ob/browserosstate-policies (browsernetsvcstate-bs svc)))
+           (views (build-live-views-loop svc (map-keys pols) (map)))
+           (rr (nt/os-net-tab-reconcile old-tbl views deadline-ms))
+           (cids (nt/tabreconcileresult-cancelled-ids rr))
+           (sup1 (purge-suppressed-loop cids (browsernetsvcstate-suppressed-terminals svc)))
+           (svc1 (make-browsernetsvcstate
+                   (browsernetsvcstate-bs svc) (browsernetsvcstate-backend-kind svc)
+                   (nt/tabreconcileresult-table rr) (browsernetsvcstate-dest-tickets svc)
+                   (browsernetsvcstate-val-jobs svc) (browsernetsvcstate-dom-prov svc)
+                   (browsernetsvcstate-ipc-prov-enabled svc) (browsernetsvcstate-budget svc)
+                   (browsernetsvcstate-hop-locks svc) (browsernetsvcstate-grant-durable-map svc)
+                   (browsernetsvcstate-grant-max-redirects-map svc)
+                   (browsernetsvcstate-grant-slot-epoch-map svc)
+                   (browsernetsvcstate-ipc-gen-override svc) sup1
+                   (browsernetsvcstate-staged-deliveries svc)
+                   (browsernetsvcstate-decode-deliveries svc)
+                   (browsernetsvcstate-val-deliveries svc)
+                   (browsernetsvcstate-dest-tab-deliveries svc)
+                   (browsernetsvcstate-allow-loopback svc)
+                   (browsernetsvcstate-decode-gen svc) (browsernetsvcstate-validator-gen svc)))
+           (svc2 (cleanup-cancelled-loop cids old-tbl svc1)))
+      (cons svc2 rr)))
+
+  ;; Recycle pool slot via os-browser-recycle-slot-ext and reconcile TabFetchTable atomically.
+  (def net-svc-recycle-slot ((svc BrowserNetSvcState) (slot str) (deadline-ms i64))
+      -> (res/Result (pair BrowserNetSvcState nt/TabReconcileResult) str)
+    (match (ob/os-browser-recycle-slot-ext (browsernetsvcstate-bs svc) slot)
+      ((res/Err e) (res/Err (nt/map-browser-err-to-abi e)))
+      ((res/Ok oc)
+       (let* ((bs1 (match oc
+                     ((ob/RecycleOk b) b)
+                     ((ob/RecycleRetired b _) b)))
+              (rp (net-svc-reconcile (net-svc-with-bs svc bs1) deadline-ms)))
+         (res/Ok (cons (clear-slot-frames-and-staged (car rp) slot) (cdr rp)))))))
+
+  ;; Drain pool slot via os-browser-drain-slot and reconcile TabFetchTable atomically.
+  (def net-svc-drain-slot ((svc BrowserNetSvcState) (slot str) (deadline-ms i64))
+      -> (pair BrowserNetSvcState nt/TabReconcileResult)
+    (let* ((bs1 (ob/os-browser-drain-slot (browsernetsvcstate-bs svc) slot))
+           (rp (net-svc-reconcile (net-svc-with-bs svc bs1) deadline-ms)))
+      (cons (clear-slot-frames-and-staged (car rp) slot) (cdr rp)))))

@@ -1,0 +1,81 @@
+;;; bench/dw/bench_w5a_gpu_olap.aln -- Wave 5A Native Alien PTX/CUDA GPU OLAP Benchmark (60,000,000 rows!)
+;;; Runs live on NVIDIA A100 via `dw.gpu_exec` + `dw.gpu_kernels` (`sm_80` PTX):
+;;;   1. W5A_GPU_Q6_60M        : 60M-row TPC-H SF10 Q6 (bit-exact parity vs DuckDB/Polars/CPU: 277075028.37)
+;;;   2. W5A_GPU_Q1_60M        : 60M-row TPC-H SF10 Q1 6-bucket GROUP BY (bit-exact: c0=9368000, r0=78022071844.59)
+;;;   3. W5A_GPU_GROUP_100K_60M: 60M-row High-Cardinality GROUP BY 100K keys SUM(f32) via hardware atomics
+;;;   4. W5A_GPU_SEMIJOIN_60M  : 60M-row Fact x 1.5M-row Filtered Dimension Semi-Join Revenue Agg
+
+(import result)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+
+(def- (fold a b) ((fn (fn (a b) a)) (acc a) (xs (list b))) -> a
+  (if (null xs) acc (fold fn (fn acc (car xs)) (cdr xs))))
+
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+(def- median-f64 ((xs (list f64))) -> f64
+  (let ((s (fold (lambda ((a (list f64)) (v f64)) (ins-f64 v a)) nil xs)))
+    (nth (fx/ (length s) 2) s)))
+
+(defmacro bench5 (name expr)
+  `(let* ((_w1 ,expr) (_w2 ,expr)
+          (t0 (sys-time-ns)) (c1 ,expr) (d1 (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+          (t1 (sys-time-ns)) (c2 ,expr) (d2 (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0))
+          (t2 (sys-time-ns)) (c3 ,expr) (d3 (f64/ (f64 (fx- (sys-time-ns) t2)) 1000000.0))
+          (t3 (sys-time-ns)) (c4 ,expr) (d4 (f64/ (f64 (fx- (sys-time-ns) t3)) 1000000.0))
+          (t4 (sys-time-ns)) (c5 ,expr) (d5 (f64/ (f64 (fx- (sys-time-ns) t4)) 1000000.0)))
+     (progn (print "GPU_BENCH|" ,name "|p50_ms=" (median-f64 (list d1 d2 d3 d4 d5)) "|chk=" c5) 0)))
+
+;; 1.5M dimension semi-join bitmask (20% selectivity: every 5th order passes).
+(def- fill-dim-mask ((i i64) (n i64) (v !i32-vec)) -> i32-vec
+  (if (fx>= i n) v (fill-dim-mask (fx+ i 1) n (if (fx= (fxmod i 5) 0) (i32-vec-set v i 1) v))))
+
+(def- sum-f32-all ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-f32-all v (fx+ i 1) n (f64+ acc (f32-vec-ref v i)))))
+
+;; Main GPU OLAP 60M-row benchmark entry point (generates 60M rows directly inside A100 VRAM!)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (match (ge/dw-gpu-build-daemon "/tmp/alien-dw-gpu-ml-rt")
+                   ((result/Ok p) p) ((result/Err e) (error (s/dw-err-msg e)))))
+         (ctx (match (ge/dw-gpu-open rt-bin "cuda" 0 1024)
+                ((result/Ok c) c) ((result/Err e) (error (s/dw-err-msg e)))))
+         (n 60000000)
+         (_msg (print "Allocating & synthesizing 60,000,000 TPC-H SF10 rows directly inside NVIDIA A100 VRAM..."))
+         (h-sd (match (ge/dw-gpu-alloc-i32 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-qty (match (ge/dw-gpu-alloc-i32 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-rf (match (ge/dw-gpu-alloc-i32 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-ls (match (ge/dw-gpu-alloc-i32 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-fk (match (ge/dw-gpu-alloc-i32 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-gk (match (ge/dw-gpu-alloc-i32 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-ep (match (ge/dw-gpu-alloc-f64 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-dc (match (ge/dw-gpu-alloc-f64 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (h-fv (match (ge/dw-gpu-alloc-f32 ctx n) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (_syn (match (ge/dw-gpu-synth-sf10-vram ctx h-sd h-qty h-rf h-ls h-fk h-gk h-ep h-dc h-fv n)
+                 ((result/Ok _) 0) ((result/Err e) (error (s/dw-err-msg e)))))
+         (dm (fill-dim-mask 0 1500000 (i32-vec-make 1500000 0)))
+         (h-dm (match (ge/dw-gpu-upload-i32 ctx dm) ((result/Ok h) h) ((result/Err e) (error (s/dw-err-msg e)))))
+         (_b1 (bench5 "W5A_GPU_Q6_60M"
+                (match (ge/dw-gpu-q6-exec ctx h-sd h-qty h-ep h-dc n 730 1094 24 0.04999999 0.07000001)
+                  ((result/Ok v) (str v)) ((result/Err e) (error (s/dw-err-msg e))))))
+         (_b2 (bench5 "W5A_GPU_Q1_60M"
+                (match (ge/dw-gpu-q1-exec ctx h-sd h-rf h-ls h-ep h-dc n 2400)
+                  ((result/Ok pr) (cat "0,0," (str (i64-vec-ref (car pr) 0)) "," (str (f64-vec-ref (cdr pr) 0))))
+                  ((result/Err e) (error (s/dw-err-msg e))))))
+         (_b3 (bench5 "W5A_GPU_GROUP_100K_60M"
+                (match (ge/dw-gpu-group-sum-f32-exec ctx h-gk h-fv n 100000)
+                  ((result/Ok ov) (str (sum-f32-all ov 0 100000 0.0)))
+                  ((result/Err e) (error (s/dw-err-msg e))))))
+         (_b4 (bench5 "W5A_GPU_SEMIJOIN_60M"
+                (match (ge/dw-gpu-join-agg-exec ctx h-fk h-ep h-dc h-dm n 1500000)
+                  ((result/Ok v) (str v)) ((result/Err e) (error (s/dw-err-msg e))))))
+         ;; Adversarial live-A100 safety regressions: i32 overflow rejected, n<0 rejected, hardware OOB (n=len+1) rejected!
+         (ovf-rej (result/err-p (ge/dw-gpu-q6-exec ctx h-sd h-qty h-ep h-dc n 730 5000000000 24 0.05 0.07)))
+         (neg-rej (result/err-p (ge/dw-gpu-q1-exec ctx h-sd h-rf h-ls h-ep h-dc -1 2400)))
+         (oob-rej (result/err-p (ge/dw-gpu-q6-exec ctx h-sd h-qty h-ep h-dc (fx+ n 1024) 730 1094 24 0.05 0.07)))
+         (_s2 (match (ge/dw-gpu-synth-sf10-vram ctx h-sd h-qty h-rf h-ls h-fk h-gk h-ep h-dc h-fv 1024)
+                ((result/Ok _) 0) ((result/Err e) (error (s/dw-err-msg e)))))
+         (_p (print "GPU_SAFETY_REGRESSIONS_OK=" (and ovf-rej neg-rej oob-rej)))
+         (_cl (match (ge/dw-gpu-close ctx) ((result/Ok _) 0) ((result/Err e) (error (s/dw-err-msg e))))))
+    (if (and ovf-rej neg-rej oob-rej) 0 1)))

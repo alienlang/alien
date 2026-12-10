@@ -1,0 +1,2049 @@
+/*
+ * AlienDB Mobile Native C11 Core: End-to-End Multi-Profile Engine Integration
+ * (profile_core_native, profile_search_native, profile_full_native) & Multi-Process
+ * fork()/SIGKILL flock Exclusion + Crash-Recovery Test.
+ *
+ * Links ext/db_mobile/core/{adm_crc32c,adm_store_posix,adm_core}.c directly with
+ * compiled lib/db_mobile/profile_{core,search,full}_native.o.
+ *
+ * Modes:
+ *   - Default (profile 1 = core): full core E2E, undersized-buffer drain, close/reopen,
+ *     fork()/SIGKILL cross-process flock exclusion + recovery, destroy.
+ *   - Default (profile 2 = search): create DB, insert docs, register search index, live
+ *     OP-SEARCH (ranked + keystroke cache hit) & OP-SEARCH-MATCHES (unranked), flush &
+ *     encode ADMF/ADMD segments, checkpoint STRUCT-KIND-SEARCH to manifest, close, reopen,
+ *     verify persisted search results survive reopen!
+ *   - Default (profile 3 = full): create DB, insert docs, register search + vector sidecar,
+ *     vec-put, live OP-SEARCH & OP-VECTOR-SEARCH, checkpoint, close, reopen cleanly, destroy.
+ *   - `--keep-root <dir>`: (profile 2) keep the search-indexed DB under <dir> for cross-profile
+ *     rejection testing.
+ *   - `--expect-reject <dir> <db_name>`: (profile 1) open <db_name> under <dir> and assert
+ *     adm_db_open fails closed with ADM_ERR_UNSUPPORTED_PLATFORM (STATUS-UNSUPPORTED-PROFILE).
+ */
+#if !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#include "adm_core.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static int g_checks = 0;
+static int g_fails = 0;
+
+#define CHECK(cond, msg)                                                                  \
+    do {                                                                                  \
+        g_checks++;                                                                       \
+        if (!(cond)) {                                                                    \
+            fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));             \
+            g_fails++;                                                                    \
+        }                                                                                 \
+    } while (0)
+
+/* --------------------------------------------------------------------------
+ * Minimal ADMQ/ADMR Mv encoder & decoder (matching lib/db_mobile/proto.aln)
+ * -------------------------------------------------------------------------- */
+typedef struct Buf {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} Buf;
+
+static void buf_init(Buf *b, size_t cap) {
+    b->data = (uint8_t *)malloc(cap);
+    b->len = 0u;
+    b->cap = cap;
+}
+
+static void buf_free(Buf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = 0u;
+    b->cap = 0u;
+}
+
+static void buf_reserve(Buf *b, size_t add) {
+    if (b->len + add <= b->cap) {
+        return;
+    }
+    size_t ncap = b->cap * 2u + add + 256u;
+    b->data = (uint8_t *)realloc(b->data, ncap);
+    b->cap = ncap;
+}
+
+static void buf_put(Buf *b, const void *p, size_t n) {
+    buf_reserve(b, n);
+    memcpy(b->data + b->len, p, n);
+    b->len += n;
+}
+
+static void buf_u8(Buf *b, uint8_t v) { buf_put(b, &v, 1u); }
+static void buf_u32(Buf *b, uint32_t v) {
+    uint8_t t[4];
+    adm_put_le32(t, v);
+    buf_put(b, t, 4u);
+}
+static void buf_i64(Buf *b, int64_t v) {
+    uint8_t t[8];
+    adm_put_le64(t, (uint64_t)v);
+    buf_put(b, t, 8u);
+}
+
+static void mv_null(Buf *b) { buf_u8(b, 0u); }
+static void mv_bool(Buf *b, bool v) { buf_u8(b, v ? 2u : 1u); }
+static void mv_int(Buf *b, int64_t v) { buf_u8(b, 3u); buf_i64(b, v); }
+static void mv_real(Buf *b, double v) {
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    buf_u8(b, 4u);
+    uint8_t t[8];
+    adm_put_le64(t, bits);
+    buf_put(b, t, 8u);
+}
+static void mv_str(Buf *b, const char *s) {
+    uint32_t n = (uint32_t)strlen(s);
+    buf_u8(b, 5u);
+    buf_u32(b, n);
+    buf_put(b, s, n);
+}
+static void mv_bytes(Buf *b, const uint8_t *p, size_t n) {
+    buf_u8(b, 6u);
+    buf_u32(b, (uint32_t)n);
+    if (n > 0u) buf_put(b, p, n);
+}
+static void mv_list(Buf *b, uint32_t cnt) { buf_u8(b, 7u); buf_u32(b, cnt); }
+
+static void finish_admq(Buf *msg, uint32_t op, const Buf *body) {
+    msg->len = 0u;
+    uint32_t total = (uint32_t)(16u + body->len + 4u);
+    buf_put(msg, "ADMQ", 4u);
+    buf_u32(msg, 1u);
+    buf_u32(msg, total);
+    buf_u32(msg, op);
+    buf_put(msg, body->data, body->len);
+    uint32_t crc = adm_crc32c(msg->data, msg->len);
+    buf_u32(msg, crc);
+}
+
+typedef struct MvCur {
+    const uint8_t *p;
+    size_t len;
+    size_t pos;
+} MvCur;
+
+static bool admr_header_ok(const uint8_t *resp, size_t len, uint32_t *out_status, MvCur *cur) {
+    if (len < 21u || memcmp(resp, "ADMR", 4u) != 0) return false;
+    if (adm_get_le32(resp + 4) != 1u || adm_get_le32(resp + 8) != (uint32_t)len) return false;
+    if (adm_get_le32(resp + len - 4u) != adm_crc32c(resp, len - 4u)) return false;
+    *out_status = adm_get_le32(resp + 12);
+    cur->p = resp + 16;
+    cur->len = len - 20u;
+    cur->pos = 0u;
+    return true;
+}
+
+static bool mv_rd_list(MvCur *c, uint32_t *cnt) {
+    if (c->pos + 5u > c->len || c->p[c->pos] != 7u) return false;
+    *cnt = adm_get_le32(c->p + c->pos + 1u);
+    c->pos += 5u;
+    return true;
+}
+
+static bool mv_rd_bool(MvCur *c, bool *v) {
+    if (c->pos + 1u > c->len || (c->p[c->pos] != 1u && c->p[c->pos] != 2u)) return false;
+    *v = (c->p[c->pos] == 2u);
+    c->pos += 1u;
+    return true;
+}
+
+static bool mv_rd_int(MvCur *c, int64_t *v) {
+    if (c->pos + 9u > c->len || c->p[c->pos] != 3u) return false;
+    *v = (int64_t)adm_get_le64(c->p + c->pos + 1u);
+    c->pos += 9u;
+    return true;
+}
+
+static bool mv_rd_real(MvCur *c, double *v) {
+    if (c->pos + 9u > c->len || c->p[c->pos] != 4u) return false;
+    uint64_t bits = adm_get_le64(c->p + c->pos + 1u);
+    memcpy(v, &bits, sizeof(*v));
+    c->pos += 9u;
+    return true;
+}
+
+static bool mv_rd_bytes_or_str(MvCur *c, uint8_t want_tag, const uint8_t **out_p, size_t *out_n) {
+    if (c->pos + 5u > c->len || c->p[c->pos] != want_tag) return false;
+    uint32_t n = adm_get_le32(c->p + c->pos + 1u);
+    c->pos += 5u;
+    if (c->pos + n > c->len) return false;
+    *out_p = c->p + c->pos;
+    *out_n = n;
+    c->pos += n;
+    return true;
+}
+
+static bool exec_ok(AdmDbHandle *db, uint32_t op, const Buf *body, uint8_t *resp, size_t rcap,
+                    size_t *rlen, MvCur *cur) {
+    Buf msg;
+    buf_init(&msg, body->len + 32u);
+    finish_admq(&msg, op, body);
+    int32_t st = adm_db_exec_raw(db, msg.data, msg.len, resp, rcap, rlen);
+    buf_free(&msg);
+    if (st != ADM_OK) return false;
+    uint32_t status = 999u;
+    if (!admr_header_ok(resp, *rlen, &status, cur)) return false;
+    if (status != 0u) {
+        fprintf(stderr, "ADMR op=%u status=%u\n", op, status);
+        return false;
+    }
+    return true;
+}
+
+static void build_create_3col_table(Buf *msg, const char *tbl_name, const uint8_t salt[8]) {
+    Buf body;
+    buf_init(&body, 2048u);
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1);
+      mv_str(&body, tbl_name);
+      mv_int(&body, 1);
+      mv_str(&body, "id");
+      mv_int(&body, 0);
+      mv_int(&body, 0);
+      mv_list(&body, 3u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "title"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 3); mv_str(&body, "rank"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_int(&body, ADM_DUR_MODE_FULL);
+    mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, INT64_C(8) * 1024 * 1024);
+    mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_bytes(&body, salt, 8u);
+    mv_int(&body, 1);
+    finish_admq(msg, 1u, &body);
+    buf_free(&body);
+}
+
+static bool do_checkpoint(AdmDbHandle *db, int64_t ckpt_id, uint8_t *resp, size_t rcap) {
+    (void)ckpt_id;
+    size_t rlen = 0u;
+    return adm_db_maintain_checkpoint(db, resp, rcap, &rlen) == ADM_OK;
+}
+
+typedef struct DurFenceCtx {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool entered;
+    bool release;
+    uint64_t *heap_magic;
+    uint64_t observed_after_sleep;
+    AdmDbHandle *db;
+    bool unreg_returned_early;
+} DurFenceCtx;
+
+static void dur_fence_cb(void *u, uint64_t from_lsn, uint64_t to_lsn) {
+    (void)from_lsn;
+    (void)to_lsn;
+    DurFenceCtx *c = (DurFenceCtx *)u;
+    pthread_mutex_lock(&c->mu);
+    c->entered = true;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->release) {
+        pthread_cond_wait(&c->cv, &c->mu);
+    }
+    pthread_mutex_unlock(&c->mu);
+    /* Read heap-allocated context AFTER unreg thread started waiting; must still be intact! */
+    c->observed_after_sleep = *(c->heap_magic);
+}
+
+static void *dur_unreg_thread(void *u) {
+    DurFenceCtx *c = (DurFenceCtx *)u;
+    pthread_mutex_lock(&c->mu);
+    while (!c->entered) {
+        pthread_cond_wait(&c->cv, &c->mu);
+    }
+    pthread_mutex_unlock(&c->mu);
+    /* Unregister MUST block until dur_fence_cb exits; then freeing heap_magic is 100% UAF-free. */
+    (void)adm_db_set_durability_lost_cb(c->db, NULL, NULL);
+    pthread_mutex_lock(&c->mu);
+    if (!c->release) {
+        c->unreg_returned_early = true;
+    }
+    pthread_mutex_unlock(&c->mu);
+    *(c->heap_magic) = UINT64_C(0xDEADDEADDEADDEAD);
+    free(c->heap_magic);
+    c->heap_magic = NULL;
+    return NULL;
+}
+
+static void *dur_release_thread(void *u) {
+    DurFenceCtx *c = (DurFenceCtx *)u;
+    pthread_mutex_lock(&c->mu);
+    while (!c->entered) {
+        pthread_cond_wait(&c->cv, &c->mu);
+    }
+    pthread_mutex_unlock(&c->mu);
+    /* Give unreg_thread time to enter adm_db_set_durability_lost_cb and block on the fence. */
+    struct timespec ts = { 0, 25000000L }; /* 25 ms */
+    nanosleep(&ts, NULL);
+    pthread_mutex_lock(&c->mu);
+    c->release = true;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+    return NULL;
+}
+
+static void rm_rf_dir(const char *path) {
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
+    int r = system(cmd);
+    (void)r;
+}
+
+struct DirectCrossThreadCtx {
+    AdmShell *sh;
+    AdmDbHandle *db;
+    int32_t rc_get;
+    int32_t rc_close;
+    int32_t rc_destroy;
+};
+
+static void *wrong_thread_direct_all_fn(void *arg) {
+    struct DirectCrossThreadCtx *c = (struct DirectCrossThreadCtx *)arg;
+    uint8_t buf[64];
+    size_t n = 0u;
+    c->rc_get = adm_db_get_pk(c->db, 1, 42, buf, sizeof(buf), &n);
+    c->rc_close = adm_db_close(c->db);
+    c->rc_destroy = adm_shell_destroy(c->sh);
+    return NULL;
+}
+
+struct SelfCloseCbCtx {
+    AdmDbHandle *db;
+    int32_t close_rc;
+    int calls;
+};
+
+static void self_close_dur_cb(void *vctx, uint64_t from_lsn, uint64_t to_lsn) {
+    struct SelfCloseCbCtx *c = (struct SelfCloseCbCtx *)vctx;
+    (void)from_lsn;
+    (void)to_lsn;
+    c->calls++;
+    c->close_rc = adm_db_close(c->db);
+}
+
+static void run_direct_shell_test(const AdmConfig *cfg) {
+    AdmShell *dsh = NULL;
+    CHECK(adm_shell_create_direct(cfg, &dsh) == ADM_OK && dsh != NULL, "adm_shell_create_direct");
+    adm_shell_store(dsh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt[8] = {11, 22, 33, 44, 55, 66, 77, 88};
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1); mv_str(&body, "items"); mv_int(&body, 1); mv_str(&body, "id");
+      mv_int(&body, 0); mv_int(&body, 0);
+      mv_list(&body, 2u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "name"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 256);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1); mv_int(&body, ADM_DUR_MODE_FULL); mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, UINT64_C(8) * 1024u * 1024u); mv_int(&body, 0); mv_int(&body, 1);
+    mv_bytes(&body, salt, sizeof(salt)); mv_int(&body, 1);
+    finish_admq(&msg, 1u, &body);
+    CHECK(adm_db_create(dsh, "direct_r1_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "direct shell adm_db_create");
+
+    AdmDbHandle *ddb = NULL;
+    int32_t dw = 0, dd = 0;
+    CHECK(adm_db_open(dsh, "direct_r1_db", 1, &ddb, &dw, &dd) == ADM_OK && dw == 1,
+          "direct shell adm_db_open");
+
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 42);
+        mv_list(&body, 2u); mv_int(&body, 42); mv_str(&body, "direct-r1");
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(ddb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+          "direct shell adm_db_write_raw");
+
+    size_t dlen = 0u;
+    CHECK(adm_db_get_pk(ddb, 1, 42, resp, 262144u, &dlen) == ADM_OK && dlen > 7u,
+          "direct shell adm_db_get_pk succeeds on owner thread");
+    size_t rglen = 0u;
+    CHECK(adm_db_range_pk(ddb, 1, 40, 45, 10, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+          "direct shell adm_db_range_pk succeeds on owner thread");
+
+    /* Disjoint short-buffer size-probe ABI regression (must report CAPACITY_EXCEEDED + exact 7 / 5, NOT POISONED/BAD_RECORD). */
+    size_t need_get = 0u, need_rng = 0u;
+    CHECK(adm_db_get_pk(ddb, 1, 999999, NULL, 0u, &need_get) == ADM_ERR_CAPACITY_EXCEEDED && need_get == 7u,
+          "short-buf probe on missing PK returns CAPACITY_EXCEEDED with exact len=7");
+    CHECK(adm_db_range_pk(ddb, 1, 500, 510, 10, NULL, 0u, &need_rng) == ADM_ERR_CAPACITY_EXCEEDED && need_rng == 5u,
+          "short-buf probe on empty range returns CAPACITY_EXCEEDED with exact len=5");
+    CHECK(adm_db_get_pk(ddb, 999, 42, resp, 262144u, &dlen) == ADM_ERR_NOT_FOUND,
+          "direct get on missing table returns ADM_ERR_NOT_FOUND");
+
+    /* Overflow-safe delta range scan across extreme i61 bounds (must return PK=42 without trapping). */
+    const int64_t i61_min = -(INT64_C(1) << 60);
+    const int64_t i61_max = (INT64_C(1) << 60) - 1;
+    CHECK(adm_db_range_pk(ddb, 1, i61_min, i61_max, 50, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+          "wide delta range [-2^60 .. 2^60-1] returns visible rows");
+    CHECK(adm_db_range_pk(ddb, 1, i61_min, i61_max - 199, 50, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+          "wide delta range [-2^60 .. 2^60-200] returns visible rows without strbuf trap");
+    CHECK(adm_db_range_pk(ddb, 1, i61_min - 1, 100, 50, resp, 262144u, &rglen) == ADM_ERR_BAD_ARG,
+          "out-of-i61 lo rejected with ADM_ERR_BAD_ARG");
+
+    /* Non-owner thread must fail closed with ADM_ERR_LOCKED on get, close, AND destroy without mutating state. */
+    struct DirectCrossThreadCtx cctx = { dsh, ddb, 0, 0, 0 };
+    pthread_t wth;
+    CHECK(pthread_create(&wth, NULL, wrong_thread_direct_all_fn, &cctx) == 0, "spawn wrong-thread direct check");
+    pthread_join(wth, NULL);
+    CHECK(cctx.rc_get == ADM_ERR_LOCKED && cctx.rc_close == ADM_ERR_LOCKED && cctx.rc_destroy == ADM_ERR_LOCKED,
+          "direct shell fails closed with ADM_ERR_LOCKED on non-owner get/close/destroy");
+    CHECK(adm_db_get_pk(ddb, 1, 42, resp, 262144u, &dlen) == ADM_OK && dlen > 7u,
+          "direct handle remains intact on owner thread after rejected non-owner close");
+
+    /* Reentrant self-close inside durability-loss callback must return ADM_ERR_LOCKED without deadlock/UAF. */
+    struct SelfCloseCbCtx scctx = { ddb, 0, 0 };
+    CHECK(adm_db_set_durability_lost_cb(ddb, self_close_dur_cb, &scctx) == ADM_OK,
+          "register self-close durability-loss callback");
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 43);
+        mv_list(&body, 2u); mv_int(&body, 43); mv_str(&body, "dur-loss-test");
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    adm_shell_store(dsh)->faults.fail_op = ADM_FAULT_FILE_FLUSH;
+    adm_shell_store(dsh)->faults.fail_countdown = 0;
+    adm_shell_store(dsh)->faults.fail_once = true;
+    int32_t wloss_rc = adm_db_write_raw(ddb, msg.data, msg.len, 1, resp, 262144u, &rlen);
+    adm_shell_store(dsh)->faults.fail_op = ADM_FAULT_NONE;
+    CHECK(wloss_rc == ADM_ERR_DURABILITY_LOST || wloss_rc == ADM_ERR_IO,
+          "write with fail_fsync reports durability loss");
+    CHECK(scctx.calls >= 1 && scctx.close_rc == ADM_ERR_LOCKED,
+          "self-close inside durability-loss callback returned ADM_ERR_LOCKED without deadlock/UAF");
+    CHECK(adm_db_set_durability_lost_cb(ddb, NULL, NULL) == ADM_OK, "clear durability-loss callback");
+
+    CHECK(adm_db_close(ddb) == ADM_OK, "direct shell close db");
+    CHECK(adm_db_destroy(dsh, "direct_r1_db") == ADM_OK, "direct shell destroy db");
+    CHECK(adm_shell_destroy(dsh) == ADM_OK, "direct shell destroy");
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
+/* --------------------------------------------------------------------------
+ * Profile 1 (core) end-to-end + fork()/SIGKILL flock recovery
+ * -------------------------------------------------------------------------- */
+static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt1[8];
+    CHECK(adm_shell_random_bytes(salt1, sizeof(salt1)) == ADM_OK, "random salt");
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1);
+      mv_str(&body, "items");
+      mv_int(&body, 1);
+      mv_str(&body, "id");
+      mv_int(&body, 0);
+      mv_int(&body, 0);
+      mv_list(&body, 2u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "title"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_int(&body, ADM_DUR_MODE_FULL);
+    mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, INT64_C(8) * 1024 * 1024);
+    mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_bytes(&body, salt1, sizeof(salt1));
+    mv_int(&body, 1);
+    finish_admq(&msg, 1u, &body);
+
+    CHECK(adm_db_create(sh, "real_e2e_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "public adm_db_create executes OP-CREATE + S4 storage");
+    CHECK(rlen >= ADM_ADMP_MIN_BYTES, "adm_db_create returned ADMR response");
+    CHECK(adm_shell_reserved_slots(sh) == 0u && adm_shell_reserved_bytes(sh) == 0u,
+          "adm_db_create released reservations");
+
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "public adm_db_open completes full recovery internally");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "opened handle is writable and not degraded");
+    CHECK(adm_shell_destroy(sh) == ADM_ERR_LOCKED, "adm_shell_destroy rejects while DB open");
+
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u);
+      mv_int(&body, 1);
+      mv_int(&body, 1);
+      mv_list(&body, 2u);
+        mv_int(&body, 42);
+        mv_list(&body, 2u);
+          mv_int(&body, 42);
+          mv_str(&body, "hello-native-core");
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+
+    MvCur cur;
+    uint32_t cnt = 0u;
+    finish_admq(&msg, 16u, &body);
+    /* Regression (Opus M1): adm_db_exec_raw MUST reject raw OP-WRITE, OP-PERSISTED, OP-FLUSHED, and OP-MAINTAIN 1/2! */
+    CHECK(adm_db_exec_raw(db, msg.data, msg.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+          "adm_db_exec_raw rejects raw OP-WRITE (16) fail-closed");
+    {
+        Buf b2, m2;
+        buf_init(&b2, 64u); buf_init(&m2, 96u);
+        mv_list(&b2, 1u); mv_int(&b2, 1);
+        finish_admq(&m2, 64u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-PERSISTED (64)");
+        finish_admq(&m2, 65u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-FLUSHED (65)");
+        b2.len = 0u; mv_list(&b2, 3u); mv_int(&b2, 1); mv_int(&b2, 9); mv_int(&b2, INT64_C(64) * 1024 * 1024);
+        finish_admq(&m2, 70u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-MAINTAIN action 1 (ckpt-start)");
+        b2.len = 0u; mv_list(&b2, 3u); mv_int(&b2, 2); mv_int(&b2, 9); mv_bytes(&b2, salt1, 8u);
+        finish_admq(&m2, 70u, &b2);
+        CHECK(adm_db_exec_raw(db, m2.data, m2.len, resp, 262144u, &rlen) == ADM_ERR_BAD_ARG,
+              "adm_db_exec_raw rejects raw OP-MAINTAIN action 2 (rotate-start)");
+        buf_free(&m2); buf_free(&b2);
+    }
+
+    uint32_t wst0 = 999u;
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &wst0, &cur) && wst0 == 0u,
+          "real engine adm_db_write_raw immediately after adm_db_open");
+
+    /* Test undersized response buffer on OP-GET -> CAPACITY_EXCEEDED -> adm_db_read_response drains cleanly! */
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
+    finish_admq(&msg, 18u, &body);
+    uint8_t tiny[8];
+    size_t need_len = 0u;
+    CHECK(adm_db_exec_raw(db, msg.data, msg.len, tiny, sizeof(tiny), &need_len) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need_len >= ADM_ADMP_MIN_BYTES,
+          "undersized resp_cap returns CAPACITY_EXCEEDED with exact needed length");
+    size_t drained_len = 0u;
+    CHECK(adm_db_read_response(db, resp, 262144u, &drained_len) == ADM_OK && drained_len == need_len,
+          "adm_db_read_response drains pending response cleanly without wedging slot");
+    uint32_t st_code = 999u;
+    bool found = false;
+    CHECK(admr_header_ok(resp, drained_len, &st_code, &cur) && st_code == 0u &&
+              mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
+          "row 42 decoded from drained response");
+
+    CHECK(adm_db_close(db) == ADM_OK, "close real_e2e_db");
+    db = NULL;
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "reopen real_e2e_db completes log-2 replay internally");
+    CHECK(writable == 1 && degraded == 0, "reopened handle writable");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
+    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "real engine OP-GET #2 after reopen");
+    found = false;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
+          "row 42 survived close & public adm_db_open reopen");
+
+    /* Direct R1 in-process read APIs: adm_db_get_pk & adm_db_range_pk (hit, miss, undersized, bad range). */
+    {
+        size_t glen = 0u;
+        CHECK(adm_db_get_pk(db, 1, 42, resp, 262144u, &glen) == ADM_OK && glen > 7u,
+              "adm_db_get_pk returns hit for pk=42");
+        MvCur gcur = { resp, glen, 0u };
+        uint32_t gcnt = 0u, gpair = 0u, gcols = 0u;
+        bool gfound = false;
+        int64_t gpk = 0, grpk = 0;
+        CHECK(mv_rd_list(&gcur, &gcnt) && gcnt == 2u && mv_rd_bool(&gcur, &gfound) && gfound &&
+                  mv_rd_list(&gcur, &gpair) && gpair == 2u && mv_rd_int(&gcur, &gpk) && gpk == 42 &&
+                  mv_rd_list(&gcur, &gcols) && gcols == 2u && mv_rd_int(&gcur, &grpk) && grpk == 42,
+              "adm_db_get_pk decoded pk=42 cleanly");
+        size_t mlen = 0u;
+        CHECK(adm_db_get_pk(db, 1, 999, resp, 262144u, &mlen) == ADM_OK && mlen == 7u,
+              "adm_db_get_pk returns 7-byte miss for pk=999");
+        uint8_t tiny_g[4];
+        size_t need_g = 0u;
+        CHECK(adm_db_get_pk(db, 1, 42, tiny_g, sizeof(tiny_g), &need_g) == ADM_ERR_CAPACITY_EXCEEDED &&
+                  need_g == glen,
+              "adm_db_get_pk undersized buffer returns CAPACITY_EXCEEDED with exact need");
+
+        size_t rglen = 0u;
+        CHECK(adm_db_range_pk(db, 1, 40, 45, 50, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+              "adm_db_range_pk [40..45] succeeds");
+        MvCur rgcur = { resp, rglen, 0u };
+        uint32_t rgcnt = 0u;
+        CHECK(mv_rd_list(&rgcur, &rgcnt) && rgcnt == 1u,
+              "adm_db_range_pk [40..45] returned 1 row");
+        size_t need_rg = 0u;
+        CHECK(adm_db_range_pk(db, 1, 40, 45, 50, tiny_g, sizeof(tiny_g), &need_rg) == ADM_ERR_CAPACITY_EXCEEDED &&
+                  need_rg == rglen,
+              "adm_db_range_pk undersized buffer returns CAPACITY_EXCEEDED with exact need");
+        CHECK(adm_db_range_pk(db, 1, 50, 40, 50, resp, 262144u, &rglen) == ADM_ERR_BAD_ARG,
+              "adm_db_range_pk rejects lo > hi with BAD_ARG");
+    }
+    CHECK(adm_db_close(db) == ADM_OK, "close reopened real_e2e_db");
+
+    /* Part B: Real multi-process fork() / kill(SIGKILL) cross-process flock exclusion & crash recovery! */
+    int pfd[2] = {-1, -1};
+    bool pipe_ok = (pipe(pfd) == 0);
+    CHECK(pipe_ok, "pipe for fork sync");
+    if (pipe_ok) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[0]);
+            AdmStore child_st;
+            if (adm_store_init(&child_st, root, tmpdir) != ADM_OK) _exit(2);
+            child_st.faults.override_class = ADM_DUR_CLASS_POWER;
+            AdmStoreHandle ch;
+            AdmStoreOpenOpts coo = {true, false};
+            if (adm_store_open_edition(&child_st, "real_e2e_db", &coo, &ch) != ADM_OK) _exit(3);
+            char ready = 'R';
+            ssize_t wn = write(pfd[1], &ready, 1u);
+            (void)wn;
+            close(pfd[1]);
+            for (;;) pause();
+            _exit(0);
+        }
+        close(pfd[1]);
+        if (pid > 0) {
+            char ready = 0;
+            CHECK(read(pfd[0], &ready, 1u) == 1 && ready == 'R', "child acquired cross-process flock");
+            close(pfd[0]);
+
+            AdmDbHandle *locked_db = NULL;
+            CHECK(adm_db_open(sh, "real_e2e_db", 1, &locked_db, &writable, &degraded) == ADM_ERR_LOCKED,
+                  "cross-process flock blocks parent open with ADM_ERR_LOCKED");
+
+            CHECK(kill(pid, SIGKILL) == 0, "SIGKILL child");
+            int wstatus = 0;
+            CHECK(waitpid(pid, &wstatus, 0) == pid && WIFSIGNALED(wstatus) && WTERMSIG(wstatus) == SIGKILL,
+                  "child killed by SIGKILL");
+        } else {
+            close(pfd[0]);
+            CHECK(0, "fork failed for cross-process flock test");
+        }
+    }
+
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "parent opens & recovers after SIGKILL");
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 42);
+    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "row 42 readable after SIGKILL recovery");
+    CHECK(adm_db_close(db) == ADM_OK, "close after SIGKILL recovery");
+
+    CHECK(adm_db_destroy(sh, "real_e2e_db") == ADM_OK, "destroy real_e2e_db");
+    CHECK(adm_db_open(sh, "real_e2e_db", 1, &db, &writable, &degraded) == ADM_ERR_NOT_FOUND,
+          "open after destroy -> NOT_FOUND");
+
+    /* --- Storage-command pump E2E: adm_db_write_raw -> adm_db_flush -> adm_db_maintain_checkpoint -> reopen --- */
+    {
+        uint8_t psalt[8];
+        CHECK(adm_shell_random_bytes(psalt, sizeof(psalt)) == ADM_OK, "pump: random salt");
+        body.len = 0u;
+        mv_list(&body, 9u);
+        mv_list(&body, 1u);
+          mv_list(&body, 7u);
+          mv_int(&body, 1); mv_str(&body, "notes"); mv_int(&body, 1); mv_str(&body, "id");
+          mv_int(&body, 0); mv_int(&body, 0);
+          mv_list(&body, 2u);
+            mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+            mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+            mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+            mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "body"); mv_int(&body, 3);
+            mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+            mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_int(&body, 1);
+        mv_int(&body, ADM_DUR_MODE_NORMAL);
+        mv_int(&body, ADM_DUR_CLASS_POWER);
+        mv_int(&body, INT64_C(8) * 1024 * 1024);
+        mv_int(&body, 0);
+        mv_int(&body, 11);
+        mv_bytes(&body, psalt, sizeof(psalt));
+        mv_int(&body, 1);
+        finish_admq(&msg, 1u, &body);
+
+        CHECK(adm_db_create(sh, "pump_normal_db", ADM_DUR_MODE_NORMAL, UINT64_C(8) * 1024u * 1024u,
+                            msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "pump: create normal-mode db");
+
+        AdmDbHandle *pdb = NULL;
+        CHECK(adm_db_open(sh, "pump_normal_db", 1, &pdb, &writable, &degraded) == ADM_OK,
+              "pump: open normal-mode db");
+
+        /* Write row pk=100 without explicit flush -> published=1, durable=0, then adm_db_flush -> flushed=1. */
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 100);
+            mv_list(&body, 2u); mv_int(&body, 100); mv_str(&body, "pump-row-100");
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(pdb, msg.data, msg.len, 0, resp, 262144u, &rlen) == ADM_OK,
+              "pump: adm_db_write_raw (normal, no explicit flush)");
+        uint32_t wst = 999u;
+        int64_t pub_lsn = 0, dur_fr = 0;
+        CHECK(admr_header_ok(resp, rlen, &wst, &cur) && wst == 0u &&
+                  mv_rd_list(&cur, &cnt) && cnt == 3u &&
+                  mv_rd_int(&cur, &pub_lsn) && pub_lsn == 1 &&
+                  mv_rd_int(&cur, &dur_fr) && dur_fr == 0,
+              "pump: normal-mode write published=1 durable=0 before flush");
+
+        uint64_t fl_lsn = 0u;
+        CHECK(adm_db_flush(pdb, &fl_lsn) == ADM_OK && fl_lsn == 1u, "pump: adm_db_flush advances to lsn=1");
+
+        /* Write row pk=101 with explicit_flush=1 -> published=2, durable=2. */
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 101);
+            mv_list(&body, 2u); mv_int(&body, 101); mv_str(&body, "pump-row-101");
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(pdb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+              "pump: adm_db_write_raw (normal, explicit_flush=1)");
+        CHECK(admr_header_ok(resp, rlen, &wst, &cur) && wst == 0u &&
+                  mv_rd_list(&cur, &cnt) && cnt == 3u &&
+                  mv_rd_int(&cur, &pub_lsn) && pub_lsn == 2 &&
+                  mv_rd_int(&cur, &dur_fr) && dur_fr == 2,
+              "pump: explicit_flush=1 publishes and flushes lsn=2");
+
+        /* Run full durable checkpoint via adm_db_maintain_checkpoint, close, reopen, verify both rows. */
+        CHECK(adm_db_maintain_checkpoint(pdb, resp, 262144u, &rlen) == ADM_OK,
+              "pump: adm_db_maintain_checkpoint");
+        CHECK(admr_header_ok(resp, rlen, &wst, &cur) && wst == 0u,
+              "pump: checkpoint returned OK ADMR");
+        CHECK(adm_db_close(pdb) == ADM_OK, "pump: close after checkpoint");
+
+        pdb = NULL;
+        CHECK(adm_db_open(sh, "pump_normal_db", 1, &pdb, &writable, &degraded) == ADM_OK,
+              "pump: reopen after checkpoint");
+        body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 100);
+        CHECK(exec_ok(pdb, 18u, &body, resp, 262144u, &rlen, &cur), "pump: OP-GET 100 after reopen");
+        bool f100 = false;
+        CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &f100) && f100,
+              "pump: pk=100 survived checkpoint+reopen");
+        body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 101);
+        CHECK(exec_ok(pdb, 18u, &body, resp, 262144u, &rlen, &cur), "pump: OP-GET 101 after reopen");
+        bool f101 = false;
+        CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &f101) && f101,
+              "pump: pk=101 survived checkpoint+reopen");
+
+        /* Regression (Sol HIGH-3): adm_db_set_durability_lost_cb(db, NULL, NULL) MUST fence in-flight callback! */
+        {
+            DurFenceCtx fc;
+            memset(&fc, 0, sizeof(fc));
+            pthread_mutex_init(&fc.mu, NULL);
+            pthread_cond_init(&fc.cv, NULL);
+            fc.heap_magic = (uint64_t *)malloc(sizeof(uint64_t));
+            *(fc.heap_magic) = UINT64_C(0xCAFEBABE12345678);
+            fc.db = pdb;
+            CHECK(adm_db_set_durability_lost_cb(pdb, dur_fence_cb, &fc) == ADM_OK,
+                  "fence: register pausing durability-lost cb");
+
+            body.len = 0u;
+            mv_list(&body, 2u);
+            mv_list(&body, 1u);
+              mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+              mv_list(&body, 2u); mv_int(&body, 102);
+                mv_list(&body, 2u); mv_int(&body, 102); mv_str(&body, "fence-row");
+            mv_int(&body, INT64_C(100) * 1024 * 1024);
+            finish_admq(&msg, 16u, &body);
+            CHECK(adm_db_write_raw(pdb, msg.data, msg.len, 0, resp, 262144u, &rlen) == ADM_OK,
+                  "fence: stage unflushed row 102");
+
+            pthread_t th_unreg, th_rel;
+            CHECK(pthread_create(&th_unreg, NULL, dur_unreg_thread, &fc) == 0, "fence: spawn unreg thread");
+            CHECK(pthread_create(&th_rel, NULL, dur_release_thread, &fc) == 0, "fence: spawn release thread");
+
+            AdmStore *fstore = adm_shell_store(sh);
+            fstore->faults.fail_op = ADM_FAULT_FILE_FLUSH;
+            fstore->faults.fail_errno = EIO;
+            fstore->faults.fail_countdown = 0;
+            fstore->faults.fail_once = true;
+            uint64_t fl_fail = 0u;
+            CHECK(adm_db_flush(pdb, &fl_fail) == ADM_ERR_DURABILITY_LOST,
+                  "fence: injected flush failure returns ADM_ERR_DURABILITY_LOST");
+            fstore->faults.fail_op = ADM_FAULT_NONE;
+            fstore->faults.fail_once = false;
+
+            pthread_join(th_rel, NULL);
+            pthread_join(th_unreg, NULL);
+            CHECK(fc.entered && !fc.unreg_returned_early &&
+                      fc.observed_after_sleep == UINT64_C(0xCAFEBABE12345678) &&
+                      fc.heap_magic == NULL,
+                  "fence: unreg blocked until callback exited (0 UAF)");
+            pthread_cond_destroy(&fc.cv);
+            pthread_mutex_destroy(&fc.mu);
+        }
+
+        CHECK(adm_db_close(pdb) == ADM_OK, "pump: final close");
+        CHECK(adm_db_destroy(sh, "pump_normal_db") == ADM_OK, "pump: destroy normal db");
+    }
+
+    /* --- None-mode zero-flush invariant across write_raw, flush, checkpoint, close --- */
+    {
+        uint8_t nsalt[8];
+        CHECK(adm_shell_random_bytes(nsalt, sizeof(nsalt)) == ADM_OK, "none: random salt");
+        body.len = 0u;
+        mv_list(&body, 9u);
+        mv_list(&body, 1u);
+          mv_list(&body, 7u);
+          mv_int(&body, 1); mv_str(&body, "scratch"); mv_int(&body, 1); mv_str(&body, "id");
+          mv_int(&body, 0); mv_int(&body, 0);
+          mv_list(&body, 2u);
+            mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+            mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+            mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+            mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "v"); mv_int(&body, 3);
+            mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+            mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_int(&body, 1);
+        mv_int(&body, ADM_DUR_MODE_NONE);
+        mv_int(&body, ADM_DUR_CLASS_NONE);
+        mv_int(&body, INT64_C(8) * 1024 * 1024);
+        mv_int(&body, 0);
+        mv_int(&body, 12);
+        mv_bytes(&body, nsalt, sizeof(nsalt));
+        mv_int(&body, 1);
+        finish_admq(&msg, 1u, &body);
+
+        AdmStore *st_store = adm_shell_store(sh);
+        st_store->faults.flush_file_count = 0u;
+        CHECK(adm_db_create(sh, "pump_none_db", ADM_DUR_MODE_NONE, UINT64_C(8) * 1024u * 1024u,
+                            msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "none: create none-mode db");
+        AdmDbHandle *ndb = NULL;
+        CHECK(adm_db_open(sh, "pump_none_db", 1, &ndb, &writable, &degraded) == ADM_OK,
+              "none: open none-mode db");
+
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 7);
+            mv_list(&body, 2u); mv_int(&body, 7); mv_str(&body, "ephemeral");
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(ndb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+              "none: adm_db_write_raw");
+        uint64_t fl0 = 99u;
+        CHECK(adm_db_flush(ndb, &fl0) == ADM_OK && fl0 == 0u, "none: adm_db_flush is no-op (0)");
+        CHECK(adm_db_maintain_checkpoint(ndb, resp, 262144u, &rlen) == ADM_OK,
+              "none: adm_db_maintain_checkpoint");
+        CHECK(adm_db_close(ndb) == ADM_OK, "none: close");
+        CHECK(st_store->faults.flush_file_count == 0u, "none: zero file flush syscalls across lifecycle");
+        CHECK(adm_db_destroy(sh, "pump_none_db") == ADM_OK, "none: destroy");
+    }
+
+    /* --- Two-replica durable CRDT sync convergence via adm_db_sync_step_durable --- */
+    {
+        uint8_t sa[8], sb[8];
+        CHECK(adm_shell_random_bytes(sa, sizeof(sa)) == ADM_OK, "sync: salt A");
+        CHECK(adm_shell_random_bytes(sb, sizeof(sb)) == ADM_OK, "sync: salt B");
+
+        const char *rep_names[2] = { "sync_rep_a", "sync_rep_b" };
+        int64_t rep_ids[2] = { 101, 202 };
+        const uint8_t *salts[2] = { sa, sb };
+        for (int r = 0; r < 2; r++) {
+            body.len = 0u;
+            mv_list(&body, 9u);
+            mv_list(&body, 1u);
+              mv_list(&body, 7u);
+              mv_int(&body, 1); mv_str(&body, "tasks"); mv_int(&body, 1); mv_str(&body, "id");
+              mv_int(&body, 1); /* SyncCell */ mv_int(&body, 0);
+              mv_list(&body, 2u);
+                mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+                mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+                mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+                mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "title"); mv_int(&body, 3);
+                mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 256);
+                mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+            mv_int(&body, 1);
+            mv_int(&body, ADM_DUR_MODE_FULL);
+            mv_int(&body, ADM_DUR_CLASS_POWER);
+            mv_int(&body, INT64_C(8) * 1024 * 1024);
+            mv_int(&body, 0);
+            mv_int(&body, rep_ids[r]);
+            mv_bytes(&body, salts[r], 8u);
+            mv_int(&body, 1);
+            finish_admq(&msg, 1u, &body);
+            CHECK(adm_db_create(sh, rep_names[r], ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                                msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+                  "sync: create synced replica");
+        }
+
+        AdmDbHandle *dba = NULL, *dbb = NULL;
+        CHECK(adm_db_open(sh, "sync_rep_a", 1, &dba, &writable, &degraded) == ADM_OK, "sync: open A");
+        CHECK(adm_db_open(sh, "sync_rep_b", 1, &dbb, &writable, &degraded) == ADM_OK, "sync: open B");
+
+        /* Bind group 777 durably on A (OP-SYNC-CREATE-GROUP=48) and B (OP-SYNC-JOIN=49). */
+        body.len = 0u;
+        mv_list(&body, 2u); mv_int(&body, 777); mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 48u, &body);
+        CHECK(adm_db_sync_step_durable(dba, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "sync: A create group 777 durable");
+        uint32_t sst = 999u;
+        CHECK(admr_header_ok(resp, rlen, &sst, &cur) && sst == 0u, "sync: A create group OK");
+
+        finish_admq(&msg, 49u, &body);
+        CHECK(adm_db_sync_step_durable(dbb, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "sync: B join group 777 durable");
+        CHECK(admr_header_ok(resp, rlen, &sst, &cur) && sst == 0u, "sync: B join group OK");
+
+        /* Write pk=1 on A and pk=2 on B via adm_db_write_raw. */
+        body.len = 0u;
+        mv_list(&body, 3u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 1);
+            mv_list(&body, 2u); mv_int(&body, 1); mv_str(&body, "from-replica-A");
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        mv_int(&body, 1000);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(dba, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+              "sync: A write pk=1");
+
+        body.len = 0u;
+        mv_list(&body, 3u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 2);
+            mv_list(&body, 2u); mv_int(&body, 2); mv_str(&body, "from-replica-B");
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        mv_int(&body, 1001);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(dbb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+              "sync: B write pk=2");
+
+        /* Start requester sync pass on A -> drive round trips with B via adm_db_sync_step_durable! */
+        body.len = 0u;
+        mv_list(&body, 3u); mv_str(&body, "repB"); mv_int(&body, 1); mv_int(&body, 16);
+        finish_admq(&msg, 50u, &body);
+        CHECK(adm_db_sync_step_durable(dba, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "sync: A OP-SYNC-PASS");
+
+        int64_t kind = 0;
+        const uint8_t *wire_p = NULL;
+        size_t wire_n = 0u;
+        CHECK(admr_header_ok(resp, rlen, &sst, &cur) && sst == 0u &&
+                  mv_rd_list(&cur, &cnt) && cnt == 6u &&
+                  mv_rd_int(&cur, &kind) && kind == 1 &&
+                  mv_rd_bytes_or_str(&cur, 6u, &wire_p, &wire_n) && wire_n > 0u,
+              "sync: A pass emitted initial ADMC request");
+
+        for (int rt = 0; rt < 16 && kind == 1 && wire_n > 0u; rt++) {
+            uint8_t *req_copy = (uint8_t *)malloc(wire_n);
+            memcpy(req_copy, wire_p, wire_n);
+
+            /* Responder B processes A's request (role=0). */
+            body.len = 0u;
+            mv_list(&body, 6u);
+            mv_int(&body, 0); mv_str(&body, "repA"); mv_bytes(&body, req_copy, wire_n);
+            mv_int(&body, 2000 + rt); mv_int(&body, 256); mv_int(&body, INT64_C(100) * 1024 * 1024);
+            free(req_copy);
+            finish_admq(&msg, 51u, &body);
+            CHECK(adm_db_sync_step_durable(dbb, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+                  "sync: B responder sync_step_durable");
+            const uint8_t *rw_p = NULL;
+            size_t rw_n = 0u;
+            CHECK(admr_header_ok(resp, rlen, &sst, &cur) && sst == 0u &&
+                      mv_rd_list(&cur, &cnt) && cnt == 6u &&
+                      mv_rd_bytes_or_str(&cur, 6u, &rw_p, &rw_n) && rw_n > 0u,
+                  "sync: B emitted ADMC response");
+
+            uint8_t *resp_copy = (uint8_t *)malloc(rw_n);
+            memcpy(resp_copy, rw_p, rw_n);
+
+            /* Requester A consumes B's response (role=1). */
+            body.len = 0u;
+            mv_list(&body, 6u);
+            mv_int(&body, 1); mv_str(&body, "repB"); mv_bytes(&body, resp_copy, rw_n);
+            mv_int(&body, 2100 + rt); mv_int(&body, 256); mv_int(&body, INT64_C(100) * 1024 * 1024);
+            free(resp_copy);
+            finish_admq(&msg, 51u, &body);
+            CHECK(adm_db_sync_step_durable(dba, msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+                  "sync: A requester sync_step_durable");
+            CHECK(admr_header_ok(resp, rlen, &sst, &cur) && sst == 0u &&
+                      mv_rd_list(&cur, &cnt) && cnt == 6u && mv_rd_int(&cur, &kind),
+                  "sync: A requester step decoded");
+            wire_p = NULL;
+            wire_n = 0u;
+            if (kind == 1) {
+                CHECK(mv_rd_bytes_or_str(&cur, 6u, &wire_p, &wire_n) && wire_n > 0u,
+                      "sync: A next request wire");
+            }
+        }
+        CHECK(kind == 2, "sync: two-replica pass converged (kind=2 Done)");
+
+        /* Checkpoint both synced replicas (writes ADMS + ADRG register segments), close, reopen, verify! */
+        CHECK(adm_db_maintain_checkpoint(dba, resp, 262144u, &rlen) == ADM_OK, "sync: checkpoint A (with ADRG)");
+        CHECK(adm_db_maintain_checkpoint(dbb, resp, 262144u, &rlen) == ADM_OK, "sync: checkpoint B (with ADRG)");
+        CHECK(adm_db_close(dba) == ADM_OK, "sync: close A");
+        CHECK(adm_db_close(dbb) == ADM_OK, "sync: close B");
+        dba = NULL;
+        dbb = NULL;
+
+        CHECK(adm_db_open(sh, "sync_rep_a", 1, &dba, &writable, &degraded) == ADM_OK, "sync: reopen A");
+        CHECK(adm_db_open(sh, "sync_rep_b", 1, &dbb, &writable, &degraded) == ADM_OK, "sync: reopen B");
+        AdmDbHandle *both[2] = { dba, dbb };
+        for (int r = 0; r < 2; r++) {
+            for (int64_t pk = 1; pk <= 2; pk++) {
+                body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, pk);
+                CHECK(exec_ok(both[r], 18u, &body, resp, 262144u, &rlen, &cur), "sync: OP-GET after reopen");
+                bool ok_f = false;
+                CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &ok_f) && ok_f,
+                      "sync: both replicas hold pk=1 and pk=2 after checkpoint+reopen");
+            }
+        }
+        CHECK(adm_db_close(dba) == ADM_OK, "sync: final close A");
+        CHECK(adm_db_close(dbb) == ADM_OK, "sync: final close B");
+        CHECK(adm_db_destroy(sh, "sync_rep_a") == ADM_OK, "sync: destroy A");
+        CHECK(adm_db_destroy(sh, "sync_rep_b") == ADM_OK, "sync: destroy B");
+    }
+
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
+/* --------------------------------------------------------------------------
+ * Profile 2 (search) end-to-end: OP-SEARCH + OP-SEARCH-MATCHES + persist/reopen
+ * -------------------------------------------------------------------------- */
+static void run_search_tests(AdmShell *sh, const char *db_name, bool keep_db) {
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt[8];
+    CHECK(adm_shell_random_bytes(salt, sizeof(salt)) == ADM_OK, "search: random salt");
+    build_create_3col_table(&msg, "docs", salt);
+
+    CHECK(adm_db_create(sh, db_name, ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "search: adm_db_create");
+
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, db_name, 1, &db, &writable, &degraded) == ADM_OK, "search: adm_db_open");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "search: writable & not degraded");
+
+    /* Insert 3 docs in one transaction via OP-WRITE. */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 3u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 1);
+        mv_list(&body, 3u); mv_int(&body, 1); mv_str(&body, "alpine database engine"); mv_int(&body, 100);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 2);
+        mv_list(&body, 3u); mv_int(&body, 2); mv_str(&body, "alpha search index"); mv_int(&body, 50);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 3);
+        mv_list(&body, 3u); mv_int(&body, 3); mv_str(&body, "zebra mobile storage"); mv_int(&body, 200);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+
+    MvCur cur;
+    uint32_t cnt = 0u;
+    uint32_t swst = 999u;
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK &&
+              admr_header_ok(resp, rlen, &swst, &cur) && swst == 0u,
+          "search: adm_db_write_raw 3 docs");
+
+    /* Register search index via OP-MAINTAIN action 10: [10, tid=1, def_ver=1, [[1, 2.0]], true, 2, true]. */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10);
+    mv_int(&body, 1);
+    mv_int(&body, 1);
+    mv_list(&body, 1u);
+      mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 2.0);
+    mv_bool(&body, true);
+    mv_int(&body, 2);
+    mv_bool(&body, true);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "search: register search index");
+    int64_t live_n = 0, sgen = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_int(&cur, &live_n) && mv_rd_int(&cur, &sgen) &&
+              live_n == 3,
+          "search: register backfilled 3 docs");
+
+    /* Live OP-SEARCH (ranked, unr=false) for "alp" -> 2 hits (pk 1 & pk 2). */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alp"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH ranked 'alp'");
+    int64_t hid = 0, slsn = 0;
+    uint32_t hcnt = 0u;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 2u,
+          "search: ranked 'alp' returns 2 hits");
+
+    /* Live OP-SEARCH keystroke continuation "alpi" -> 1 hit (pk=1) + cache_hit=true! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alpi"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH ranked 'alpi'");
+    uint32_t hit_pair_cnt = 0u;
+    int64_t top_pk = 0;
+    double top_score = 0.0;
+    bool cache_hit = false;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 1u &&
+              mv_rd_list(&cur, &hit_pair_cnt) && hit_pair_cnt == 2u &&
+              mv_rd_int(&cur, &top_pk) && top_pk == 1 && mv_rd_real(&cur, &top_score) &&
+              mv_rd_bool(&cur, &cache_hit) && cache_hit,
+          "search: ranked 'alpi' returns pk=1 with cache_hit=true");
+
+    /* Live OP-SEARCH-MATCHES (unranked, unr=true) for "alp" -> 2 PKs (1 and 2). */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alp"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, true);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH-MATCHES 'alp'");
+    int64_t pk_a = 0, pk_b = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 2u && mv_rd_int(&cur, &pk_a) && mv_rd_int(&cur, &pk_b) &&
+              ((pk_a == 1 && pk_b == 2) || (pk_a == 2 && pk_b == 1)),
+          "search: OP-SEARCH-MATCHES returns exact PKs {1, 2}");
+
+    /* Flush search delta (act 11) + checkpoint (persists STRUCT-KIND-SEARCH in manifest!). */
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 11); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "search: flush delta segment");
+    CHECK(do_checkpoint(db, 1, resp, 262144u), "search: checkpoint persists STRUCT-KIND-SEARCH in manifest");
+
+    /* Close and reopen via public adm_db_open! */
+    CHECK(adm_db_close(db) == ADM_OK, "search: close before reopen");
+    db = NULL;
+    CHECK(adm_db_open(sh, db_name, 1, &db, &writable, &degraded) == ADM_OK,
+          "search: reopen after checkpoint");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "search: reopened handle writable");
+
+    /* Re-register search index on reopened DB (backfills from persisted checkpoint+logs!). */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10);
+    mv_int(&body, 1);
+    mv_int(&body, 1);
+    mv_list(&body, 1u);
+      mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 2.0);
+    mv_bool(&body, true);
+    mv_int(&body, 2);
+    mv_bool(&body, true);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "search: register after reopen");
+    live_n = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_int(&cur, &live_n) && live_n == 3,
+          "search: reopened index has all 3 persisted docs");
+
+    /* Verify persisted search results survive reopen via both OP-SEARCH and OP-SEARCH-MATCHES! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alpi"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH after reopen");
+    top_pk = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 1u &&
+              mv_rd_list(&cur, &hit_pair_cnt) && hit_pair_cnt == 2u &&
+              mv_rd_int(&cur, &top_pk) && top_pk == 1,
+          "search: persisted ranked hit pk=1 survived reopen");
+
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "alp"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, true);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "search: OP-SEARCH-MATCHES after reopen");
+    pk_a = 0; pk_b = 0;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 5u && mv_rd_int(&cur, &hid) && mv_rd_int(&cur, &slsn) &&
+              mv_rd_list(&cur, &hcnt) && hcnt == 2u && mv_rd_int(&cur, &pk_a) && mv_rd_int(&cur, &pk_b) &&
+              ((pk_a == 1 && pk_b == 2) || (pk_a == 2 && pk_b == 1)),
+          "search: persisted OP-SEARCH-MATCHES {1, 2} survived reopen");
+
+    CHECK(adm_db_close(db) == ADM_OK, "search: final close");
+    if (!keep_db) {
+        CHECK(adm_db_destroy(sh, db_name) == ADM_OK, "search: destroy");
+    }
+
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
+/* --------------------------------------------------------------------------
+ * Profile 3 (full) end-to-end: search + vector sidecar + checkpoint + reopen
+ * -------------------------------------------------------------------------- */
+typedef struct ConcurrentReaderArg {
+    AdmDbHandle *db;
+    int iters;
+    int errors;
+} ConcurrentReaderArg;
+
+static void *concurrent_reader_thread(void *varg) {
+    ConcurrentReaderArg *a = (ConcurrentReaderArg *)varg;
+    uint8_t *rbuf = (uint8_t *)malloc(65536u);
+    Buf body, msg;
+    buf_init(&body, 64u);
+    buf_init(&msg, 128u);
+    if (rbuf == NULL) {
+        a->errors++;
+        return NULL;
+    }
+    for (int i = 0; i < a->iters; i++) {
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_int(&body, 1);
+        mv_int(&body, 10);
+        finish_admq(&msg, 18u, &body);
+        size_t rlen = 0u;
+        int32_t st = adm_db_exec_raw(a->db, msg.data, msg.len, rbuf, 65536u, &rlen);
+        uint32_t ast = 999u;
+        MvCur cur;
+        if (st != ADM_OK || !admr_header_ok(rbuf, rlen, &ast, &cur) || ast != 0u) {
+            a->errors++;
+        }
+        if ((i % 4) == 0) {
+            if (adm_db_flush(a->db, NULL) != ADM_OK) {
+                a->errors++;
+            }
+        }
+    }
+    buf_free(&msg);
+    buf_free(&body);
+    free(rbuf);
+    return NULL;
+}
+
+static void run_full_tests(AdmShell *sh) {
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt[8];
+    CHECK(adm_shell_random_bytes(salt, sizeof(salt)) == ADM_OK, "full: random salt");
+    build_create_3col_table(&msg, "items", salt);
+
+    CHECK(adm_db_create(sh, "full_e2e_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "full: adm_db_create");
+
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, "full_e2e_db", 1, &db, &writable, &degraded) == ADM_OK, "full: adm_db_open");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "full: writable & not degraded");
+
+    /* Insert 2 rows (pk=10 and pk=20) via adm_db_write_raw! */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 2u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 10);
+        mv_list(&body, 3u); mv_int(&body, 10); mv_str(&body, "quantum vector engine"); mv_int(&body, 10);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 20);
+        mv_list(&body, 3u); mv_int(&body, 20); mv_str(&body, "solar wind turbine"); mv_int(&body, 20);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+
+    MvCur cur;
+    uint32_t cnt = 0u;
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+          "full: adm_db_write_raw 2 rows");
+    uint32_t fst = 999u;
+    CHECK(admr_header_ok(resp, rlen, &fst, &cur) && fst == 0u, "full: adm_db_write_raw OK");
+
+    /* Register search index (sid=1 on tid=1). */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
+    mv_list(&body, 1u); mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 1.0);
+    mv_bool(&body, false); mv_int(&body, 0); mv_bool(&body, false);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: register search index");
+
+    /* Register vector sidecar (act 20: [20, sid=2, metric=2(Cosine), dim=4, max_bytes=4MiB, tid=1]). */
+    body.len = 0u;
+    mv_list(&body, 6u);
+    mv_int(&body, 20); mv_int(&body, 2); mv_int(&body, 2); mv_int(&body, 4);
+    mv_int(&body, INT64_C(4) * 1024 * 1024); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: register vector sidecar");
+
+    /* Put vectors for pk=10 and pk=20 (act 21). */
+    body.len = 0u;
+    mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 10);
+    mv_list(&body, 4u); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 1); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vec-put pk=10");
+
+    body.len = 0u;
+    mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 20);
+    mv_list(&body, 4u); mv_real(&body, 0.0); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vec-put pk=20");
+
+    /* Execute OP-SEARCH for "quant" -> pk=10. */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "quant"); mv_int(&body, 5); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "full: OP-SEARCH 'quant'");
+
+    /* Execute OP-VECTOR-SEARCH (op=21) near [0.95, 0.05, 0, 0] -> top hit pk=10. */
+    body.len = 0u;
+    mv_list(&body, 8u);
+    mv_int(&body, 2);
+    mv_list(&body, 4u); mv_real(&body, 0.95); mv_real(&body, 0.05); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, true);
+    mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
+    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: OP-VECTOR-SEARCH");
+    uint32_t outer_c = 0u, hits_c = 0u, pair_c = 0u;
+    int64_t v_pk = 0;
+    double v_sc = 0.0;
+    CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
+              mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
+              mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
+              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc),
+          "full: OP-VECTOR-SEARCH top hit is pk=10");
+
+    /* Flush & encode search segments (act 11 + 13) and vector sidecar (act 25) before checkpoint! */
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 11); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: search flush-delta");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 13); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: search encode-segs");
+    uint32_t enc_c = 0u, pairs_c = 0u, sp_c = 0u;
+    int64_t s_gen = 0, s_next_id = 0, s_seg_id = 0;
+    const uint8_t *admf_p = NULL, *admd_p = NULL;
+    size_t admf_n = 0u, admd_n = 0u;
+    CHECK(mv_rd_list(&cur, &enc_c) && enc_c == 3u &&
+              mv_rd_int(&cur, &s_gen) && mv_rd_int(&cur, &s_next_id) &&
+              mv_rd_list(&cur, &pairs_c) && pairs_c == 1u &&
+              mv_rd_list(&cur, &sp_c) && sp_c == 3u &&
+              mv_rd_int(&cur, &s_seg_id) &&
+              mv_rd_bytes_or_str(&cur, 6u, &admf_p, &admf_n) && admf_n > 0u &&
+              mv_rd_bytes_or_str(&cur, 6u, &admd_p, &admd_n) && admd_n > 0u,
+          "full: parsed encoded ADMF/ADMD search segment");
+    uint8_t *admf_copy = (uint8_t *)malloc(admf_n > 0u ? admf_n : 1u);
+    uint8_t *admd_copy = (uint8_t *)malloc(admd_n > 0u ? admd_n : 1u);
+    if (admf_copy != NULL && admf_n > 0u) memcpy(admf_copy, admf_p, admf_n);
+    if (admd_copy != NULL && admd_n > 0u) memcpy(admd_copy, admd_p, admd_n);
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 25); mv_int(&body, 2);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector encode-seg (ADMV)");
+    uint32_t venc_c = 0u;
+    const uint8_t *admv_p = NULL;
+    size_t admv_n = 0u;
+    CHECK(mv_rd_list(&cur, &venc_c) && venc_c == 1u &&
+              mv_rd_bytes_or_str(&cur, 6u, &admv_p, &admv_n) && admv_n > 0u,
+          "full: parsed encoded ADMV vector segment");
+    uint8_t *admv_copy = (uint8_t *)malloc(admv_n > 0u ? admv_n : 1u);
+    if (admv_copy != NULL && admv_n > 0u) memcpy(admv_copy, admv_p, admv_n);
+
+    /* Checkpoint both STRUCT-KIND-SEARCH + STRUCT-KIND-VECTOR via adm_db_maintain_checkpoint! */
+    CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK,
+          "full: adm_db_maintain_checkpoint with search + vector structs");
+    CHECK(adm_db_close(db) == ADM_OK, "full: close before reopen");
+    db = NULL;
+    CHECK(adm_db_open(sh, "full_e2e_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "full: reopen with search + vector manifest succeeds");
+    CHECK(db != NULL && writable == 1 && degraded == 0, "full: reopened handle writable");
+
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 10);
+    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "full: OP-GET pk=10 after reopen");
+    bool found = false;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
+          "full: pk=10 survived reopen");
+
+    /* Restore search (act 10 + act 14) and vector (act 26) sidecars and assert LIVE queries after reopen! */
+    body.len = 0u;
+    mv_list(&body, 7u);
+    mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
+    mv_list(&body, 1u); mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 1.0);
+    mv_bool(&body, false); mv_int(&body, 0); mv_bool(&body, false);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: re-register search def after reopen");
+
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 14); mv_int(&body, 1); mv_int(&body, s_gen); mv_int(&body, s_next_id);
+    mv_list(&body, 1u); mv_list(&body, 3u); mv_int(&body, s_seg_id);
+    mv_bytes(&body, admf_copy, admf_n); mv_bytes(&body, admd_copy, admd_n);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: search reopen-segs after reopen");
+
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 26); mv_int(&body, 2); mv_int(&body, INT64_C(4) * 1024 * 1024);
+    mv_bytes(&body, admv_copy, admv_n); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector reopen-seg (ADMV) after reopen");
+
+    free(admf_copy);
+    free(admd_copy);
+    free(admv_copy);
+
+    /* Assert LIVE OP-SEARCH after checkpoint -> close -> reopen! */
+    body.len = 0u;
+    mv_list(&body, 5u);
+    mv_int(&body, 1); mv_str(&body, "quant"); mv_int(&body, 5); mv_bool(&body, false); mv_bool(&body, false);
+    CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "full: LIVE OP-SEARCH 'quant' after reopen");
+    uint32_t sr_c = 0u, sh_c = 0u, shp_c = 0u;
+    int64_t sr_hid = 0, sr_lsn = 0, sr_pk = 0;
+    double sr_sc = 0.0;
+    CHECK(mv_rd_list(&cur, &sr_c) && sr_c == 5u &&
+              mv_rd_int(&cur, &sr_hid) && mv_rd_int(&cur, &sr_lsn) &&
+              mv_rd_list(&cur, &sh_c) && sh_c == 1u &&
+              mv_rd_list(&cur, &shp_c) && shp_c == 2u &&
+              mv_rd_int(&cur, &sr_pk) && sr_pk == 10 && mv_rd_real(&cur, &sr_sc),
+          "full: LIVE OP-SEARCH after reopen returns pk=10");
+
+    /* Assert LIVE OP-VECTOR-SEARCH after checkpoint -> close -> reopen! */
+    body.len = 0u;
+    mv_list(&body, 8u);
+    mv_int(&body, 2);
+    mv_list(&body, 4u); mv_real(&body, 0.95); mv_real(&body, 0.05); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, true);
+    mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
+    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: LIVE OP-VECTOR-SEARCH after reopen");
+    outer_c = 0u; hits_c = 0u; pair_c = 0u; v_pk = 0; v_sc = 0.0;
+    CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
+              mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
+              mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
+              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc),
+          "full: LIVE OP-VECTOR-SEARCH after reopen returns top hit pk=10");
+
+    /* Regression (Item 7): undersized resp_cap on adm_db_write_raw preserves committed ADMR for adm_db_read_response! */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 30);
+        mv_list(&body, 3u); mv_int(&body, 30); mv_str(&body, "small-buffer-pump-recovery"); mv_int(&body, 30);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    uint8_t tiny[4];
+    size_t need_len = 0u;
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, tiny, sizeof(tiny), &need_len) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need_len >= 16u,
+          "full: undersized adm_db_write_raw returns CAPACITY_EXCEEDED with need_len");
+    size_t need_len2 = 0u;
+    CHECK(adm_db_read_response(db, tiny, sizeof(tiny), &need_len2) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need_len2 == need_len,
+          "full: undersized adm_db_read_response keeps preserved pump response");
+    CHECK(adm_db_read_response(db, resp, 262144u, &rlen) == ADM_OK && rlen == need_len &&
+              admr_header_ok(resp, rlen, &fst, &cur) && fst == 0u,
+          "full: adm_db_read_response drains preserved committed pump response cleanly");
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 30);
+    CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "full: OP-GET pk=30 after pump recovery");
+    found = false;
+    CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
+          "full: pk=30 committed once and readable");
+
+    /* Regression (Item 1): concurrent per-handle serialization across threads (op_mu). */
+    ConcurrentReaderArg ra1 = { db, 12, 0 };
+    ConcurrentReaderArg ra2 = { db, 12, 0 };
+    pthread_t th1, th2;
+    CHECK(pthread_create(&th1, NULL, concurrent_reader_thread, &ra1) == 0, "full: spawn concurrent worker 1");
+    CHECK(pthread_create(&th2, NULL, concurrent_reader_thread, &ra2) == 0, "full: spawn concurrent worker 2");
+    pthread_join(th1, NULL);
+    pthread_join(th2, NULL);
+    CHECK(ra1.errors == 0 && ra2.errors == 0, "full: concurrent per-handle ops had 0 errors");
+
+    CHECK(adm_db_close(db) == ADM_OK, "full: final close");
+    CHECK(adm_db_destroy(sh, "full_e2e_db") == ADM_OK, "full: destroy");
+
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
+#ifdef ADM_HAS_SEAL
+static void build_dummy_admc_c(uint8_t out[68], uint8_t kind, uint64_t gid) {
+    memset(out, 0, 68u);
+    out[0] = 'A'; out[1] = 'D'; out[2] = 'M'; out[3] = 'C';
+    out[4] = 1u; out[5] = kind;
+    adm_put_le64(out + 8u, gid);
+    for (size_t i = 0u; i < 32u; i++) out[16u + i] = (uint8_t)('0' + (i % 10u));
+    adm_put_le64(out + 48u, 1u);
+    adm_put_le64(out + 56u, 1u);
+    adm_put_le32(out + 64u, adm_crc32c(out, 64u));
+}
+
+static bool seal_write_row_c(AdmDbHandle *db, int64_t pk, const char *title, int64_t rank,
+                             uint8_t *resp, size_t rcap) {
+    Buf body, req;
+    buf_init(&body, 256u);
+    buf_init(&req, 320u);
+    mv_list(&body, 3u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u);
+      mv_int(&body, 1); /* insert */
+      mv_int(&body, 1); /* tid */
+      mv_list(&body, 2u);
+        mv_int(&body, pk);
+        mv_list(&body, 3u);
+          mv_int(&body, pk);
+          mv_str(&body, title);
+          mv_int(&body, rank);
+    mv_int(&body, INT64_C(64) * 1024 * 1024);
+    mv_int(&body, 1000 + pk);
+    finish_admq(&req, 16u, &body);
+    buf_free(&body);
+    size_t rlen = 0u;
+    int32_t st = adm_db_write_raw(db, req.data, req.len, 1, resp, rcap, &rlen);
+    buf_free(&req);
+    uint32_t ast = 999u;
+    MvCur cur;
+    return st == ADM_OK && admr_header_ok(resp, rlen, &ast, &cur) && ast == 0u;
+}
+
+static bool seal_get_row_c(AdmDbHandle *db, int64_t pk, const char *expect_title, int64_t expect_rank,
+                           uint8_t *resp, size_t rcap) {
+    Buf body;
+    buf_init(&body, 64u);
+    mv_list(&body, 2u);
+    mv_int(&body, 1);
+    mv_int(&body, pk);
+    size_t rlen = 0u;
+    MvCur cur;
+    bool ok = exec_ok(db, 18u, &body, resp, rcap, &rlen, &cur);
+    buf_free(&body);
+    if (!ok) return false;
+    uint32_t cnt = 0u, rcnt = 0u, vcnt = 0u;
+    bool found = false;
+    int64_t got_pk = 0, got_id = 0, got_rank = 0;
+    const uint8_t *tp = NULL;
+    size_t tn = 0u;
+    if (!mv_rd_list(&cur, &cnt) || cnt != 2u || !mv_rd_bool(&cur, &found) || !found) return false;
+    if (!mv_rd_list(&cur, &rcnt) || rcnt != 2u || !mv_rd_int(&cur, &got_pk) || got_pk != pk) return false;
+    if (!mv_rd_list(&cur, &vcnt) || vcnt != 3u || !mv_rd_int(&cur, &got_id) || got_id != pk) return false;
+    if (!mv_rd_bytes_or_str(&cur, 5u, &tp, &tn) || tn != strlen(expect_title) ||
+        memcmp(tp, expect_title, tn) != 0) return false;
+    if (!mv_rd_int(&cur, &got_rank) || got_rank != expect_rank) return false;
+    return true;
+}
+
+/* Compute an order-independent fingerprint over all files under dir_path (path + size + CRC32C). */
+static uint64_t hash_dir_tree_rec(const char *dir_path, const char *rel_prefix) {
+    DIR *dp = opendir(dir_path);
+    if (dp == NULL) return 0u;
+    uint64_t acc = 0u;
+    struct dirent *de = NULL;
+    while ((de = readdir(dp)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char full[1024], rel[1024];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+        snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            uint64_t sub = hash_dir_tree_rec(full, rel);
+            acc += (sub ^ (uint64_t)adm_crc32c((const uint8_t *)rel, strlen(rel)));
+        } else if (S_ISREG(st.st_mode)) {
+            uint32_t fcrc = 0u;
+            FILE *fp = fopen(full, "rb");
+            if (fp != NULL) {
+                uint8_t *buf = (uint8_t *)malloc((size_t)(st.st_size > 0 ? st.st_size : 1));
+                if (buf != NULL) {
+                    size_t nr = fread(buf, 1u, (size_t)st.st_size, fp);
+                    fcrc = adm_crc32c(buf, nr);
+                    free(buf);
+                }
+                fclose(fp);
+            }
+            uint32_t pcrc = adm_crc32c((const uint8_t *)rel, strlen(rel));
+            uint64_t entry = (((uint64_t)pcrc << 32) | (uint64_t)fcrc) ^ ((uint64_t)st.st_size * 0x9E3779B97F4A7C15ULL);
+            acc += entry;
+        }
+    }
+    closedir(dp);
+    return acc;
+}
+
+static void build_create_sync_table_c(Buf *msg, const char *tbl_name, int64_t replica_id, const uint8_t salt[8]) {
+    Buf body;
+    buf_init(&body, 2048u);
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1);
+      mv_str(&body, tbl_name);
+      mv_int(&body, 1);
+      mv_str(&body, "id");
+      mv_int(&body, 1); /* sync_granularity = cell */
+      mv_int(&body, 0); /* extra_local_structs = 0 */
+      mv_list(&body, 3u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "title"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 256);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 3); mv_str(&body, "rank"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_int(&body, ADM_DUR_MODE_FULL);
+    mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, INT64_C(8) * 1024 * 1024);
+    mv_int(&body, replica_id);
+    mv_int(&body, 1);
+    mv_bytes(&body, salt, 8u);
+    mv_int(&body, 1);
+    finish_admq(msg, 1u, &body);
+    buf_free(&body);
+}
+
+typedef struct SealXThreadCtx {
+    AdmDbHandle *db;
+    bool ok;
+} SealXThreadCtx;
+
+static void *seal_xthread_worker(void *arg) {
+    SealXThreadCtx *ctx = (SealXThreadCtx *)arg;
+    uint8_t *resp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
+    if (resp == NULL) {
+        ctx->ok = false;
+        return NULL;
+    }
+    bool ok = seal_write_row_c(ctx->db, 5, "xthread-row-5", 50, resp, ADM_ADMR_MAX_BYTES);
+    if (ok) {
+        ok = seal_get_row_c(ctx->db, 5, "xthread-row-5", 50, resp, ADM_ADMR_MAX_BYTES);
+    }
+    if (ok) {
+        uint8_t admc[68], env[256], pt[128];
+        size_t env_n = 0u, pt_n = 0u;
+        build_dummy_admc_c(admc, 1u, 42u);
+        ok = (adm_db_sync_seal(ctx->db, ADM_ADME_SYNC_DIR_REQ, admc, sizeof(admc),
+                               env, sizeof(env), &env_n) == ADM_OK) &&
+             (adm_db_sync_open(ctx->db, ADM_ADME_SYNC_DIR_REQ, env, env_n,
+                               pt, sizeof(pt), &pt_n) == ADM_OK) &&
+             pt_n == sizeof(admc) && memcmp(pt, admc, sizeof(admc)) == 0;
+    }
+    if (ok) {
+        ok = (adm_db_close(ctx->db) == ADM_OK);
+    }
+    free(resp);
+    ctx->ok = ok;
+    return NULL;
+}
+
+static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
+    uint8_t *resp = (uint8_t *)malloc(ADM_ADMR_MAX_BYTES);
+    CHECK(resp != NULL, "seal: alloc resp");
+
+    uint8_t db_id[32], dek_ar[32], dek_sy[32], wrong_ar[32];
+    for (size_t i = 0u; i < 32u; i++) {
+        db_id[i] = (uint8_t)(0x11u + i);
+        dek_ar[i] = (uint8_t)(0x41u + i);
+        dek_sy[i] = (uint8_t)(0x81u + i);
+        wrong_ar[i] = (uint8_t)(0xC1u + i);
+    }
+
+    AdmSealKeyConfig scfg;
+    memset(&scfg, 0, sizeof(scfg));
+    scfg.db_id = db_id;
+    scfg.db_id_len = sizeof(db_id);
+    scfg.dek_atrest = dek_ar;
+    scfg.dek_atrest_len = sizeof(dek_ar);
+    scfg.group_id = 42u;
+    scfg.dek_sync = dek_sy;
+    scfg.dek_sync_len = sizeof(dek_sy);
+
+    /* 1. Reject all-zero key fail-closed on create. */
+    uint8_t zero_key[32];
+    memset(zero_key, 0, sizeof(zero_key));
+    AdmSealKeyConfig zcfg = scfg;
+    zcfg.dek_atrest = zero_key;
+    Buf cre;
+    buf_init(&cre, 2048u);
+    uint8_t salt8[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    build_create_3col_table(&cre, "sealed_items", salt8);
+    size_t rlen = 0u;
+    CHECK(adm_db_create_sealed(sh, "seal_zero_db", ADM_DUR_MODE_FULL, 0u, &zcfg,
+                               cre.data, cre.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_ERR_WRONG_KEY,
+          "seal: all-zero DEK rejected fail-closed");
+
+    /* 2. Create sealed DB -> open -> write -> flush -> checkpoint -> write -> sync -> close. */
+    CHECK(adm_db_create_sealed(sh, "sealed_c_db", ADM_DUR_MODE_FULL, 0u, &scfg,
+                               cre.data, cre.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal: adm_db_create_sealed ok");
+
+    AdmDbHandle *db = NULL;
+    int32_t w = 0, d = 0;
+    uint64_t mgen = 0u;
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &scfg, &db, &w, &d) == ADM_OK && db != NULL && w == 1,
+          "seal: adm_db_open_sealed ok");
+    CHECK(adm_db_manifest_generation(db, &mgen) == ADM_OK && mgen >= 2u,
+          "seal: adm_db_manifest_generation >= 2 after writable open");
+    CHECK(seal_write_row_c(db, 1, "sealed-row-1", 10, resp, ADM_ADMR_MAX_BYTES), "seal: write row 1");
+    CHECK(seal_write_row_c(db, 2, "sealed-row-2", 20, resp, ADM_ADMR_MAX_BYTES), "seal: write row 2");
+    CHECK(do_checkpoint(db, 1, resp, ADM_ADMR_MAX_BYTES), "seal: maintain_checkpoint ok");
+    uint64_t mgen_ckpt = 0u;
+    CHECK(adm_db_manifest_generation(db, &mgen_ckpt) == ADM_OK && mgen_ckpt > mgen,
+          "seal: manifest_generation advances after checkpoint");
+    CHECK(seal_write_row_c(db, 3, "post-ckpt-3", 30, resp, ADM_ADMR_MAX_BYTES), "seal: write row 3 post-ckpt");
+
+    /* 3. Sealed ADMC sync envelope round-trip + tamper & wrong-direction rejection. */
+    uint8_t req_admc[68], resp_admc[68];
+    build_dummy_admc_c(req_admc, 1u, 42u);
+    build_dummy_admc_c(resp_admc, 2u, 42u);
+    uint8_t env_req[256], env_resp[256], out_pt[256];
+    size_t env_req_n = 0u, env_resp_n = 0u, out_pt_n = 0u;
+    CHECK(adm_db_sync_seal(db, ADM_ADME_SYNC_DIR_REQ, req_admc, sizeof(req_admc),
+                           env_req, sizeof(env_req), &env_req_n) == ADM_OK && env_req_n == 68u + 64u,
+          "seal: adm_db_sync_seal Req ok");
+    CHECK(adm_db_sync_seal(db, ADM_ADME_SYNC_DIR_RESP, resp_admc, sizeof(resp_admc),
+                           env_resp, sizeof(env_resp), &env_resp_n) == ADM_OK && env_resp_n == 68u + 64u,
+          "seal: adm_db_sync_seal Resp ok");
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_REQ, env_req, env_req_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) == ADM_OK &&
+          out_pt_n == sizeof(req_admc) && memcmp(out_pt, req_admc, sizeof(req_admc)) == 0,
+          "seal: adm_db_sync_open Req round-trip bit-exact");
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_RESP, env_resp, env_resp_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) == ADM_OK &&
+          out_pt_n == sizeof(resp_admc) && memcmp(out_pt, resp_admc, sizeof(resp_admc)) == 0,
+          "seal: adm_db_sync_open Resp round-trip bit-exact");
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_RESP, env_req, env_req_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) != ADM_OK,
+          "seal: wrong sync direction rejected fail-closed");
+    env_req[env_req_n - 1u] ^= 0xFFu;
+    CHECK(adm_db_sync_open(db, ADM_ADME_SYNC_DIR_REQ, env_req, env_req_n,
+                           out_pt, sizeof(out_pt), &out_pt_n) == ADM_ERR_AUTH_FAILED,
+          "seal: tampered sync ciphertext rejected with ADM_ERR_AUTH_FAILED");
+
+    CHECK(adm_db_close(db) == ADM_OK, "seal: close db1");
+    db = NULL;
+
+    /* 4. Snapshot storage directory hash BEFORE rejected opens to prove byte-for-byte zero mutation! */
+    uint64_t hash_before = hash_dir_tree_rec(root_dir, "");
+
+    /* Unsealed open of sealed DB MUST fail closed with ADM_ERR_UNSUPPORTED_PROFILE. */
+    CHECK(adm_db_open(sh, "sealed_c_db", 1, &db, &w, &d) == ADM_ERR_UNSUPPORTED_PROFILE && db == NULL,
+          "seal: unsealed open of sealed DB fails closed");
+
+    /* 5. Wrong-key open MUST fail closed with ADM_ERR_AUTH_FAILED without mutating state. */
+    AdmSealKeyConfig wcfg = scfg;
+    wcfg.dek_atrest = wrong_ar;
+    int32_t wrc = adm_db_open_sealed(sh, "sealed_c_db", 1, &wcfg, &db, &w, &d);
+    CHECK((wrc == ADM_ERR_AUTH_FAILED || wrc == ADM_ERR_WRONG_KEY) && db == NULL,
+          "seal: wrong-key open fails closed");
+
+    /* min_generation rollback floor above current generation MUST fail closed. */
+    AdmSealKeyConfig rbcfg = scfg;
+    rbcfg.min_generation = mgen_ckpt + 10u;
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &rbcfg, &db, &w, &d) == ADM_ERR_AUTH_FAILED && db == NULL,
+          "seal: min_generation rollback floor rejects stale manifest");
+
+    /* Out-of-range min_generation (UINT64_MAX) MUST fail closed with ADM_ERR_BAD_ARG. */
+    AdmSealKeyConfig oobcfg = scfg;
+    oobcfg.min_generation = UINT64_MAX;
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &oobcfg, &db, &w, &d) == ADM_ERR_BAD_ARG && db == NULL,
+          "seal: UINT64_MAX min_generation rejected with ADM_ERR_BAD_ARG");
+
+    uint64_t hash_after = hash_dir_tree_rec(root_dir, "");
+    CHECK(hash_after == hash_before, "seal: rejected opens mutated ZERO bytes on disk");
+
+    /* 6. Reopen with correct key and min_generation == mgen_ckpt; verify exact row parity. */
+    AdmSealKeyConfig okmincfg = scfg;
+    okmincfg.min_generation = mgen_ckpt;
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &okmincfg, &db, &w, &d) == ADM_OK && db != NULL,
+          "seal: reopen with correct key and valid min_generation ok");
+    CHECK(seal_get_row_c(db, 1, "sealed-row-1", 10, resp, ADM_ADMR_MAX_BYTES), "seal: row 1 parity");
+    CHECK(seal_get_row_c(db, 2, "sealed-row-2", 20, resp, ADM_ADMR_MAX_BYTES), "seal: row 2 parity");
+    CHECK(seal_get_row_c(db, 3, "post-ckpt-3", 30, resp, ADM_ADMR_MAX_BYTES), "seal: row 3 parity");
+
+    /* 7. Sealed crash-recovery: write row 4, append torn tail bytes to active log, reopen -> row 4 survives! */
+    CHECK(seal_write_row_c(db, 4, "before-crash-4", 40, resp, ADM_ADMR_MAX_BYTES), "seal: write row 4");
+    uint8_t torn_tail[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02};
+    AdmStoreHandle *sth = adm_db_store_handle(db);
+    CHECK(adm_store_handle_append_log(sth, 3u, 999u, torn_tail, sizeof(torn_tail)) == ADM_OK,
+          "seal: append torn tail to active log");
+    CHECK(adm_db_close(db) == ADM_OK, "seal: close db2 after torn tail");
+    db = NULL;
+
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &scfg, &db, &w, &d) == ADM_OK && db != NULL,
+          "seal: crash-recovery reopen ignores torn tail and recovers valid frames");
+    CHECK(seal_get_row_c(db, 1, "sealed-row-1", 10, resp, ADM_ADMR_MAX_BYTES), "seal: post-crash row 1");
+    CHECK(seal_get_row_c(db, 3, "post-ckpt-3", 30, resp, ADM_ADMR_MAX_BYTES), "seal: post-crash row 3");
+    CHECK(seal_get_row_c(db, 4, "before-crash-4", 40, resp, ADM_ADMR_MAX_BYTES), "seal: post-crash row 4");
+
+    /* 8. Cross-thread native test: opened on Thread A, write + sync_seal/open + close on Thread B! */
+    SealXThreadCtx xt;
+    xt.db = db;
+    xt.ok = false;
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, seal_xthread_worker, &xt) == 0, "seal: spawn cross-thread worker");
+    CHECK(pthread_join(th, NULL) == 0 && xt.ok, "seal: cross-thread write/sync/close succeeded");
+    db = NULL;
+
+    CHECK(adm_db_open_sealed(sh, "sealed_c_db", 1, &scfg, &db, &w, &d) == ADM_OK && db != NULL,
+          "seal: reopen after cross-thread close ok");
+    CHECK(seal_get_row_c(db, 5, "xthread-row-5", 50, resp, ADM_ADMR_MAX_BYTES), "seal: row 5 survived cross-thread");
+    CHECK(adm_db_close(db) == ADM_OK, "seal: close db4");
+    db = NULL;
+
+    CHECK(adm_db_destroy(sh, "sealed_c_db") == ADM_OK, "seal: destroy sealed_c_db");
+
+    /* 9. openSealed against an unsealed plaintext DB MUST fail closed! */
+    CHECK(adm_db_create(sh, "plain_c_db", ADM_DUR_MODE_FULL, 0u,
+                        cre.data, cre.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal: create plaintext DB ok");
+    buf_free(&cre);
+    int32_t ps_rc = adm_db_open_sealed(sh, "plain_c_db", 1, &scfg, &db, &w, &d);
+    CHECK(ps_rc != ADM_OK && db == NULL, "seal: adm_db_open_sealed on plaintext DB fails closed");
+    CHECK(adm_db_destroy(sh, "plain_c_db") == ADM_OK, "seal: destroy plain_c_db");
+
+    /* 10. Real two-replica bidirectional sealed sync (sync_pass_sealed + sync_step_sealed) + plaintext downgrade refusal! */
+    uint8_t db_id_a[32], db_id_b[32], dek_ar_a[32], dek_ar_b[32], shared_sy[32];
+    for (size_t i = 0u; i < 32u; i++) {
+        db_id_a[i] = (uint8_t)(0x21u + i);
+        db_id_b[i] = (uint8_t)(0x31u + i);
+        dek_ar_a[i] = (uint8_t)(0x51u + i);
+        dek_ar_b[i] = (uint8_t)(0x61u + i);
+        shared_sy[i] = (uint8_t)(0x91u + i);
+    }
+    AdmSealKeyConfig scfg_a, scfg_b;
+    memset(&scfg_a, 0, sizeof(scfg_a));
+    memset(&scfg_b, 0, sizeof(scfg_b));
+    scfg_a.db_id = db_id_a; scfg_a.db_id_len = 32u;
+    scfg_a.dek_atrest = dek_ar_a; scfg_a.dek_atrest_len = 32u;
+    scfg_a.group_id = 777u; scfg_a.dek_sync = shared_sy; scfg_a.dek_sync_len = 32u;
+    scfg_b.db_id = db_id_b; scfg_b.db_id_len = 32u;
+    scfg_b.dek_atrest = dek_ar_b; scfg_b.dek_atrest_len = 32u;
+    scfg_b.group_id = 777u; scfg_b.dek_sync = shared_sy; scfg_b.dek_sync_len = 32u;
+
+    Buf cre_a, cre_b;
+    buf_init(&cre_a, 2048u);
+    buf_init(&cre_b, 2048u);
+    build_create_sync_table_c(&cre_a, "tasks", 101, salt8);
+    build_create_sync_table_c(&cre_b, "tasks", 202, salt8);
+    CHECK(adm_db_create_sealed(sh, "sealed_sync_a", ADM_DUR_MODE_FULL, 0u, &scfg_a,
+                               cre_a.data, cre_a.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal-sync: create replica A ok");
+    CHECK(adm_db_create_sealed(sh, "sealed_sync_b", ADM_DUR_MODE_FULL, 0u, &scfg_b,
+                               cre_b.data, cre_b.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal-sync: create replica B ok");
+    buf_free(&cre_a);
+    buf_free(&cre_b);
+
+    AdmDbHandle *dbA = NULL, *dbB = NULL;
+    CHECK(adm_db_open_sealed(sh, "sealed_sync_a", 1, &scfg_a, &dbA, &w, &d) == ADM_OK && dbA != NULL,
+          "seal-sync: open replica A ok");
+    CHECK(adm_db_open_sealed(sh, "sealed_sync_b", 1, &scfg_b, &dbB, &w, &d) == ADM_OK && dbB != NULL,
+          "seal-sync: open replica B ok");
+
+    /* Bind sync group 777 on A (OP-SYNC-CREATE-GROUP=48) and B (OP-SYNC-JOIN=49). */
+    Buf sg_body, sg_req;
+    buf_init(&sg_body, 64u); buf_init(&sg_req, 128u);
+    mv_list(&sg_body, 2u); mv_int(&sg_body, 777); mv_int(&sg_body, INT64_C(64) * 1024 * 1024);
+    finish_admq(&sg_req, 48u, &sg_body);
+    CHECK(adm_db_sync_step_durable(dbA, sg_req.data, sg_req.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal-sync: sync_create_group A ok");
+    sg_req.len = 0u;
+    finish_admq(&sg_req, 49u, &sg_body);
+    CHECK(adm_db_sync_step_durable(dbB, sg_req.data, sg_req.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_OK,
+          "seal-sync: sync_join B ok");
+    buf_free(&sg_body); buf_free(&sg_req);
+
+    CHECK(seal_write_row_c(dbA, 1, "from-c-A", 11, resp, ADM_ADMR_MAX_BYTES), "seal-sync: write row 1 on A");
+    CHECK(seal_write_row_c(dbB, 2, "from-c-B", 22, resp, ADM_ADMR_MAX_BYTES), "seal-sync: write row 2 on B");
+
+    /* Plaintext downgrade refusal: adm_db_sync_step_durable with OP-SYNC-PASS(50) on sealed handle MUST fail closed! */
+    Buf pp_body, pp_req;
+    buf_init(&pp_body, 64u); buf_init(&pp_req, 128u);
+    mv_list(&pp_body, 3u); mv_str(&pp_body, "repB"); mv_int(&pp_body, 1); mv_int(&pp_body, 16);
+    finish_admq(&pp_req, 50u, &pp_body);
+    CHECK(adm_db_sync_step_durable(dbA, pp_req.data, pp_req.len, resp, ADM_ADMR_MAX_BYTES, &rlen) == ADM_ERR_UNSUPPORTED_PROFILE,
+          "seal-sync: plaintext adm_db_sync_step_durable(OP-SYNC-PASS) refused on sealed DB");
+    buf_free(&pp_body); buf_free(&pp_req);
+
+    /* Run full bidirectional sealed sync pass A <-> B until kind == 2 (Done). */
+    uint8_t *wire_a = (uint8_t *)malloc(256u * 1024u);
+    uint8_t *wire_b = (uint8_t *)malloc(256u * 1024u);
+    CHECK(wire_a != NULL && wire_b != NULL, "seal-sync: alloc wire buffers");
+    size_t wire_a_n = 0u, wire_b_n = 0u;
+    int32_t kind_a = 0, skew_a = 0, chg_b = 0, skew_b = 0;
+    CHECK(adm_db_sync_pass_sealed(dbA, "repB", 1, 16, wire_a, 256u * 1024u, &wire_a_n, &kind_a, &skew_a) == ADM_OK &&
+          kind_a == 1 && wire_a_n > 4u && memcmp(wire_a, "ADME", 4u) == 0,
+          "seal-sync: adm_db_sync_pass_sealed emitted ADME envelope");
+
+    for (int rt = 0; rt < 16 && kind_a == 1 && wire_a_n > 0u; rt++) {
+        CHECK(adm_db_sync_step_sealed(dbB, 0, "repA", wire_a, wire_a_n, 2000 + rt, 256,
+                                      wire_b, 256u * 1024u, &wire_b_n, &chg_b, &skew_b) == ADM_OK &&
+              wire_b_n > 4u && memcmp(wire_b, "ADME", 4u) == 0,
+              "seal-sync: responder adm_db_sync_step_sealed ok");
+        CHECK(adm_db_sync_step_sealed(dbA, 1, "repB", wire_b, wire_b_n, 2100 + rt, 256,
+                                      wire_a, 256u * 1024u, &wire_a_n, &kind_a, &skew_a) == ADM_OK,
+              "seal-sync: initiator adm_db_sync_step_sealed ok");
+    }
+    CHECK(kind_a == 2, "seal-sync: bidirectional sealed sync converged to Done (kind=2)");
+    CHECK(seal_get_row_c(dbA, 2, "from-c-B", 22, resp, ADM_ADMR_MAX_BYTES), "seal-sync: A received row 2 from B");
+    CHECK(seal_get_row_c(dbB, 1, "from-c-A", 11, resp, ADM_ADMR_MAX_BYTES), "seal-sync: B received row 1 from A");
+
+    free(wire_a);
+    free(wire_b);
+    CHECK(adm_db_close(dbA) == ADM_OK, "seal-sync: close A");
+    CHECK(adm_db_close(dbB) == ADM_OK, "seal-sync: close B");
+    CHECK(adm_db_destroy(sh, "sealed_sync_a") == ADM_OK, "seal-sync: destroy A");
+    CHECK(adm_db_destroy(sh, "sealed_sync_b") == ADM_OK, "seal-sync: destroy B");
+
+    adm_seal_wipe_bytes(db_id_a, sizeof(db_id_a));
+    adm_seal_wipe_bytes(db_id_b, sizeof(db_id_b));
+    adm_seal_wipe_bytes(dek_ar_a, sizeof(dek_ar_a));
+    adm_seal_wipe_bytes(dek_ar_b, sizeof(dek_ar_b));
+    adm_seal_wipe_bytes(shared_sy, sizeof(shared_sy));
+    adm_seal_wipe_bytes(db_id, sizeof(db_id));
+    adm_seal_wipe_bytes(dek_ar, sizeof(dek_ar));
+    adm_seal_wipe_bytes(dek_sy, sizeof(dek_sy));
+    adm_seal_wipe_bytes(wrong_ar, sizeof(wrong_ar));
+    free(resp);
+}
+#endif
+
+int main(int argc, char **argv) {
+    /* Optional mode: --expect-reject <container_dir> <db_name> */
+    if (argc == 4 && strcmp(argv[1], "--expect-reject") == 0) {
+        const char *cdir = argv[2];
+        const char *dbname = argv[3];
+        char root[512];
+        snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", cdir);
+
+        AdmConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.root_dir = root;
+        cfg.container_dir = cdir;
+        AdmShell *sh = NULL;
+        CHECK(adm_shell_create(&cfg, &sh) == ADM_OK, "reject-check: shell_create");
+        CHECK(adm_db_profile_level(sh) == 1, "reject-check: profile_core_native level == 1");
+        adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+        AdmDbHandle *db = NULL;
+        int32_t w = 0, d = 0;
+        int32_t rc = adm_db_open(sh, dbname, 1, &db, &w, &d);
+        CHECK(rc == ADM_ERR_UNSUPPORTED_PLATFORM && db == NULL,
+              "profile_core_native fails closed with unsupported-profile on search-indexed DB");
+        CHECK(adm_shell_reserved_slots(sh) == 0u && adm_shell_reserved_bytes(sh) == 0u,
+              "reject-check: open failure released all reservations");
+        CHECK(adm_shell_destroy(sh) == ADM_OK, "reject-check: shell_destroy");
+
+        if (g_fails != 0) {
+            fprintf(stderr, "[FAIL] c_core_integration_test(reject): %d/%d checks failed\n", g_fails, g_checks);
+            return 1;
+        }
+        printf("[PASS] c_core_integration_test(profile_core_rejects_search) (%d checks, 0 failures)\n", g_checks);
+        return 0;
+    }
+
+    bool keep_root = (argc == 3 && strcmp(argv[1], "--keep-root") == 0);
+    char tmpdir_buf[] = "/tmp/adm_int_XXXXXX";
+    const char *tmpdir = NULL;
+    if (keep_root) {
+        tmpdir = argv[2];
+    } else {
+        if (mkdtemp(tmpdir_buf) == NULL) {
+            fprintf(stderr, "[FAIL] mkdtemp failed\n");
+            return 1;
+        }
+        tmpdir = tmpdir_buf;
+    }
+
+    char root[512];
+    snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", tmpdir);
+
+    AdmConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.root_dir = root;
+    cfg.container_dir = tmpdir;
+
+    /* Test adm_shell_create_direct in a fresh pre-init child process (alien_lib_shutdown is one-shot per process). */
+    if (!keep_root) {
+        pid_t dpid = fork();
+        if (dpid == 0) {
+            run_direct_shell_test(&cfg);
+            _exit((g_fails == 0) ? 0 : 1);
+        }
+        int dwst = 0;
+        CHECK(dpid > 0 && waitpid(dpid, &dwst, 0) == dpid && WIFEXITED(dwst) && WEXITSTATUS(dwst) == 0,
+              "direct R1 shell child suite passed");
+    }
+
+    AdmShell *sh = NULL;
+    CHECK(adm_shell_create(&cfg, &sh) == ADM_OK, "real native shell_create");
+    int32_t prof = adm_db_profile_level(sh);
+    CHECK(prof >= 1 && prof <= 3, "valid profile level 1..3");
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+    const char *prof_name = (prof == 1) ? "core" : ((prof == 2) ? "search" : "full");
+#ifdef ADM_HAS_SEAL
+    if (argc == 2 && strcmp(argv[1], "--seal-only") == 0) {
+        run_sealed_e2e_tests(sh, root);
+    } else
+#endif
+    if (prof == 1) {
+        run_core_tests(sh, root, tmpdir);
+#ifdef ADM_HAS_SEAL
+        run_sealed_e2e_tests(sh, root);
+#endif
+    } else if (prof == 2) {
+        run_search_tests(sh, "search_e2e_db", keep_root);
+    } else {
+        run_full_tests(sh);
+    }
+
+    CHECK(adm_shell_destroy(sh) == ADM_OK, "adm_shell_destroy ok after all DBs closed");
+    if (!keep_root) {
+        rm_rf_dir(tmpdir);
+    }
+
+    if (g_fails != 0) {
+        fprintf(stderr, "[FAIL] c_core_integration_test(%s): %d/%d checks failed\n", prof_name, g_fails, g_checks);
+        return 1;
+    }
+    printf("[PASS] c_core_integration_test(%s) (%d checks, 0 failures)\n", prof_name, g_checks);
+    return 0;
+}

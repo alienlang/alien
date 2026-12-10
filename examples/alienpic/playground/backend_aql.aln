@@ -1,0 +1,1120 @@
+;;; examples/alienpic/playground/backend_aql.aln -- Pure wasm32-web AlienQL (AQL) engine for AlienDB
+;;; 100% pure (--caps none --strict-types). AlienDB executes AlienQL (AQL) only; SQL text exists
+;;; strictly as rendered export output via db.sql_render. Supports:
+;;;   - (tables)
+;;;   - (query :from <table> [:where <pred>] [:group (<col>...)] [:select (<item>...)]
+;;;            [:order ((asc|desc <col>)...)] [:limit <n>])
+;;;   - (render-sql [:postgres|:sqlite] (query ...))
+;;;   - (render-ddl [:postgres|:sqlite] <table>)
+;;;   - (insert <table> (<v1> <v2> ...))
+;;;   - (update <table> :set ((<col> <val>) ...) [:where <pred>])
+;;;   - (delete <table> [:where <pred>])
+
+(module backend_aql
+  (export
+    AqlRes make-aqlres aqlres-cols aqlres-rows aqlres-affected aqlres-engine aqlres-ops
+    aqlres-rendered-sql aqlres-rendered-params aqlres-explain
+    aql-is-read-only-p run-aql-stmt)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as dbs)
+  (import db.aql :as aql)
+  (import db.sql_render :as sr)
+
+  ;; Result returned by executing one interactive AlienQL statement against AlienDB.
+  (struct AqlRes
+    (cols (list str))
+    (rows (list (list str)))
+    (affected i64)
+    (engine dbs/DbEngine)
+    (ops (list dbs/TxnOp))
+    (rendered-sql str)
+    (rendered-params (list str))
+    (explain str))
+
+  ;; Pure S-expression node produced by the AlienQL parser.
+  (data AqlSexp
+    (SAtom (s str))
+    (SStr (s str))
+    (SInt (n i64))
+    (SList (xs (list AqlSexp))))
+
+  ;; Parser cursor returning one parsed node and next byte index.
+  (struct ParseOut
+    (val AqlSexp)
+    (pos i64))
+
+  ;; Extended AQL predicate combining db.aql AqlPred with case-insensitive LIKE/ILIKE.
+  (data DbPred
+    (PBase (p aql/AqlPred))
+    (PLike (col i64) (pat str))
+    (PAnd (a DbPred) (b DbPred))
+    (POr (a DbPred) (b DbPred))
+    (PNot (a DbPred)))
+
+  ;; Aggregate projection item inside grouped or global :select clauses.
+  (struct AggItem
+    (kind str)
+    (col i64)
+    (col-name str)
+    (alias str))
+
+  ;; Parsed clauses for a (query ...) statement.
+  (struct QClauses
+    (from str)
+    (where-sx (? AqlSexp))
+    (group-cols (list str))
+    (select-xs (list AqlSexp))
+    (order-xs (list AqlSexp))
+    (lim i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Pure S-Expression Scanner & Parser (Zero SQL Execution!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when ASCII byte b is whitespace.
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; True when ASCII byte b terminates an unquoted atom.
+  (def- delim-p ((b i64)) -> bool
+    (or (ws-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59)))
+
+  ;; True when ASCII byte b is decimal digit 0..9.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Lowercase ASCII characters in s without changing non-ASCII bytes.
+  (def- ascii-lc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (c (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))
+
+  ;; Lowercase an ASCII string.
+  (def- ascii-lc ((s str)) -> str
+    (ascii-lc-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Skip whitespace and ';' line comments.
+  (def- skip-ws-comm ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) i)
+      ((ws-p (byte s i)) (skip-ws-comm s (fx+ i 1) n))
+      ((fx= (byte s i) 59)
+       (let ((nl (string-find s "\n" i)))
+         (if (fx< nl 0) n (skip-ws-comm s (fx+ nl 1) n))))
+      (t i)))
+
+  ;; Scan a double-quoted string literal with backslash escapes.
+  (def- scan-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result ParseOut str)
+    (cond
+      ((fx>= i n) (res/Err "aql: unterminated string literal"))
+      ((fx= (byte s i) 34) (res/Ok (make-parseout (SStr (strbuf-to-str sb)) (fx+ i 1))))
+      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n))
+       (let* ((nb (byte s (fx+ i 1)))
+              (out-b (cond ((fx= nb 110) 10) ((fx= nb 116) 9) ((fx= nb 114) 13) (t nb))))
+         (scan-str-loop s (fx+ i 2) n (strbuf-push-byte! sb out-b))))
+      (t (scan-str-loop s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+
+  ;; Scan end index of an unquoted atom.
+  (def- scan-atom-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (delim-p (byte s i))) i (scan-atom-end s (fx+ i 1) n)))
+
+  ;; True iff s[i..n) consists solely of decimal digits.
+  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) (fx> n 0))
+      ((digit-p (byte s i)) (all-digits-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Parse decimal integer with exact 61-bit signed fixnum overflow guard (max +1152921504606846975).
+  (def- parse-int-loop ((s str) (i i64) (n i64) (acc i64)) -> (res/Result i64 str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx> acc 115292150460684697)
+                (and (fx= acc 115292150460684697) (fx> d 5)))
+          (res/Err "aql: integer literal exceeds 61-bit range")
+          (parse-int-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+  ;; Parse a signed decimal integer string.
+  (def- parse-signed-int ((tok str)) -> (res/Result i64 str)
+    (let ((neg (fx= (byte tok 0) 45)))
+      (match (parse-int-loop tok (if neg 1 0) (len tok) 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (res/Ok (if neg (fx- 0 v) v))))))
+
+  ;; True iff token text is a signed decimal integer literal.
+  (def- int-lit-p ((tok str)) -> bool
+    (let ((n (len tok)))
+      (cond
+        ((fx= n 0) nil)
+        ((fx= (byte tok 0) 45) (and (fx> n 1) (all-digits-p tok 1 n)))
+        (t (all-digits-p tok 0 n)))))
+
+  ;; Parse items of a parenthesized list until ')'.
+  (def- parse-list-loop ((s str) (i i64) (n i64) (depth i64) (acc (list AqlSexp))) -> (res/Result ParseOut str)
+    (let ((p (skip-ws-comm s i n)))
+      (cond
+        ((fx>= p n) (res/Err "aql: unterminated '(' list"))
+        ((fx= (byte s p) 41) (res/Ok (make-parseout (SList (reverse acc)) (fx+ p 1))))
+        (t
+         (match (parse-sexp-at s p n (fx+ depth 1))
+           ((res/Err e) (res/Err e))
+           ((res/Ok po) (parse-list-loop s (parseout-pos po) n depth (cons (parseout-val po) acc))))))))
+
+  ;; Parse one S-expression starting at byte index i (max nesting depth 48).
+  (def- parse-sexp-at ((s str) (i i64) (n i64) (depth i64)) -> (res/Result ParseOut str)
+    (if (fx> depth 48)
+      (res/Err "aql: expression nesting depth > 48")
+      (let ((p (skip-ws-comm s i n)))
+        (cond
+          ((fx>= p n) (res/Err "aql: empty AlienQL statement"))
+          ((fx= (byte s p) 40) (parse-list-loop s (fx+ p 1) n depth nil))
+          ((fx= (byte s p) 34) (scan-str-loop s (fx+ p 1) n (strbuf-new 32)))
+          ((fx= (byte s p) 41) (res/Err "aql: unexpected ')'"))
+          (t
+           (let* ((e (scan-atom-end s p n))
+                  (tok (sub s p e)))
+             (if (int-lit-p tok)
+               (match (parse-signed-int tok)
+                 ((res/Err err) (res/Err err))
+                 ((res/Ok v) (res/Ok (make-parseout (SInt v) e))))
+               (res/Ok (make-parseout (SAtom tok) e)))))))))
+
+  ;; Parse a single AlienQL form, rejecting raw SQL or trailing multi-form statements.
+  (def- parse-aql-form ((src str)) -> (res/Result AqlSexp str)
+    (let* ((n (len src))
+           (p0 (skip-ws-comm src 0 n)))
+      (cond
+        ((fx>= p0 n) (res/Err "aql: empty AlienQL statement"))
+        ((not (fx= (byte src p0) 40))
+         (res/Err "aql: AlienDB executes AlienQL (AQL) only (SQL execution removed); try (query :from posts :order ((desc likes)) :limit 10)"))
+        (t
+         (match (parse-sexp-at src p0 n 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok po)
+            (let ((rest (skip-ws-comm src (parseout-pos po) n)))
+              (if (fx< rest n)
+                (res/Err "aql: only one AlienQL form may be executed per statement")
+                (res/Ok (parseout-val po))))))))))
+
+  ;; Extract atom text from an SAtom or nil otherwise.
+  (def- atom-str ((x AqlSexp)) -> (? str)
+    (match x ((SAtom s) s) (_ nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Value Conversion, Schema Lookups & Predicates
+  ;; ---------------------------------------------------------------------------
+
+  ;; Format a DbVal for tabular JSON display.
+  (def- dbval-str ((v dbt/DbVal)) -> str
+    (match v
+      (dbt/DbNull "NULL")
+      ((dbt/DbInt n) (str n))
+      ((dbt/DbReal r) (str r))
+      ((dbt/DbText s) s)
+      ((dbt/DbBool b) (if b "true" "false"))
+      ((dbt/DbBytes s) (cat "<" (str (len s)) "B>"))))
+
+  ;; Convert a list of DbVals into display strings.
+  (def- dbvals-to-strs ((vs (list dbt/DbVal)) (acc (list str))) -> (list str)
+    (if (null vs) (reverse acc) (dbvals-to-strs (cdr vs) (cons (dbval-str (car vs)) acc))))
+
+  ;; Convert one S-expression literal into a DbVal.
+  (def- sexp-to-dbval ((x AqlSexp)) -> (res/Result dbt/DbVal str)
+    (match x
+      ((SInt n) (res/Ok (dbt/DbInt n)))
+      ((SStr s) (res/Ok (dbt/DbText s)))
+      ((SAtom w)
+       (let ((lw (ascii-lc w)))
+         (cond
+           ((or (equal lw "true") (equal lw "t")) (res/Ok (dbt/DbBool t)))
+           ((or (equal lw "false") (equal lw "nil")) (res/Ok (dbt/DbBool nil)))
+           ((equal lw "null") (res/Ok (dbt/DbNull)))
+           (t (res/Err (cat "aql: unexpected literal " w " (quote strings with \"...\")"))))))
+      (_ (res/Err "aql: expected literal value (integer, \"string\", true/false, or null)"))))
+
+  ;; Find 0-based column index of want in TableSchema cols, or -1.
+  (def- col-index ((cols (list dbt/ColDef)) (want str) (i i64)) -> i64
+    (cond
+      ((null cols) -1)
+      ((equal (ascii-lc (dbt/coldef-name (car cols))) want) i)
+      (t (col-index (cdr cols) want (fx+ i 1)))))
+
+  ;; Return the ColDef at 0-based index idx.
+  (def- nth-coldef ((cols (list dbt/ColDef)) (idx i64)) -> (? dbt/ColDef)
+    (cond ((null cols) nil) ((fx= idx 0) (car cols)) (t (nth-coldef (cdr cols) (fx- idx 1)))))
+
+  ;; Collect all column names from a TableSchema.
+  (def- schema-col-names ((cols (list dbt/ColDef)) (acc (list str))) -> (list str)
+    (if (null cols) (reverse acc) (schema-col-names (cdr cols) (cons (dbt/coldef-name (car cols)) acc))))
+
+  ;; True when DbVal matches declared TableSchema column type.
+  (def- val-type-ok-p ((cdef dbt/ColDef) (v dbt/DbVal)) -> bool
+    (let ((ct (dbt/coldef-type cdef)))
+      (match v
+        (dbt/DbNull (dbt/coldef-nullable cdef))
+        ((dbt/DbInt _) (eq ct 'i64))
+        ((dbt/DbText _) (eq ct 'str))
+        ((dbt/DbBool _) (eq ct 'bool))
+        ((dbt/DbReal _) (eq ct 'f64))
+        ((dbt/DbBytes _) (eq ct 'bytes)))))
+
+  ;; Validate a list of insert values against TableSchema columns.
+  (def- validate-insert-vals ((cols (list dbt/ColDef)) (vs (list dbt/DbVal))) -> (res/Result bool str)
+    (cond
+      ((and (null cols) (null vs)) (res/Ok t))
+      ((or (null cols) (null vs)) (res/Err "aql: insert row column count mismatch"))
+      ((not (val-type-ok-p (car cols) (car vs)))
+       (res/Err (cat "aql: type mismatch for column " (dbt/coldef-name (car cols)))))
+      (t (validate-insert-vals (cdr cols) (cdr vs)))))
+
+  ;; Case-insensitive LIKE/ILIKE matcher supporting exact, prefix ('a%'), suffix ('%a'), and contains ('%a%').
+  (def- like-match-p ((hay str) (pat str)) -> bool
+    (let* ((hl (ascii-lc hay))
+           (pl (ascii-lc pat))
+           (n (len pl))
+           (lead (and (fx> n 0) (fx= (byte pl 0) 37)))
+           (trail (and (fx> n 1) (fx= (byte pl (fx- n 1)) 37)))
+           (s0 (if lead 1 0))
+           (e0 (if trail (fx- n 1) n))
+           (subp (if (fx<= s0 e0) (sub pl s0 e0) ""))
+           (hl-len (len hl))
+           (sub-len (len subp)))
+      (cond
+        ((and lead trail) (fx>= (string-find hl subp 0) 0))
+        (lead (and (fx>= hl-len sub-len) (string-eq-at hl (fx- hl-len sub-len) subp)))
+        (trail (and (fx>= hl-len sub-len) (string-eq-at hl 0 subp)))
+        (t (equal hl subp)))))
+
+  ;; Evaluate a DbPred over one value vector using db.aql/aql-pred-eval.
+  (def- eval-db-pred ((p DbPred) (row (vec dbt/DbVal))) -> bool
+    (match p
+      ((PBase ap) (fx= (aql/aql-pred-eval ap row) 1))
+      ((PLike ci pat)
+       (if (or (fx< ci 0) (fx>= ci (len row))) nil (like-match-p (dbval-str (at row ci)) pat)))
+      ((PAnd a b) (and (eval-db-pred a row) (eval-db-pred b row)))
+      ((POr a b) (or (eval-db-pred a row) (eval-db-pred b row)))
+      ((PNot a) (not (eval-db-pred a row)))))
+
+  ;; Filter value vectors by DbPred.
+  (def- filter-val-rows ((rows (list (vec dbt/DbVal))) (p DbPred) (acc (list (vec dbt/DbVal))))
+      -> (list (vec dbt/DbVal))
+    (if (null rows)
+      (reverse acc)
+      (filter-val-rows (cdr rows) p (if (eval-db-pred p (car rows)) (cons (car rows) acc) acc))))
+
+  ;; Parse a list of literal values for (in col (v1 v2 ...)).
+  (def- parse-lit-list ((xs (list AqlSexp)) (acc (list dbt/DbVal))) -> (res/Result (list dbt/DbVal) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (sexp-to-dbval (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (parse-lit-list (cdr xs) (cons v acc))))))
+
+  ;; Parse an AQL :where predicate into both executable DbPred and optional render-only sr/PredExpr.
+  (def- parse-pred ((cols (list dbt/ColDef)) (sx AqlSexp))
+      -> (res/Result (pair DbPred (? sr/PredExpr)) str)
+    (match sx
+      ((SAtom w)
+       (let ((lw (ascii-lc w)))
+         (if (or (equal lw "true") (equal lw "t"))
+           (res/Ok (cons (PBase (aql/AqlTrue)) (sr/PredTrue)))
+           (res/Err (cat "aql: invalid predicate atom " w)))))
+      ((SList xs)
+       (if (null xs)
+         (res/Err "aql: empty predicate")
+         (let ((op0 (atom-str (car xs)))
+               (args (cdr xs)))
+           (if (null op0)
+             (res/Err "aql: predicate head must be operator")
+             (let ((op (ascii-lc op0)))
+               (cond
+                 ((equal op "and")
+                  (if (null args) (res/Err "aql: (and ...) requires at least one predicate")
+                    (parse-and-preds cols args nil nil)))
+                 ((equal op "or")
+                  (if (null args) (res/Err "aql: (or ...) requires at least one predicate")
+                    (parse-or-preds cols args nil nil)))
+                 ((and (equal op "not") (fx= (len args) 1))
+                  (match (parse-pred cols (car args))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (let ((rp (cdr pr)))
+                       (res/Ok (cons (PNot (car pr)) (if (null rp) nil (sr/PredNot rp))))))))
+                 ((and (equal op "is-null") (fx= (len args) 1))
+                  (let ((cn (atom-str (car args))))
+                    (if (null cn) (res/Err "aql: is-null expects column name")
+                      (let ((ci (col-index cols (ascii-lc cn) 0)))
+                        (if (fx< ci 0) (res/Err (cat "aql: unknown WHERE column " cn))
+                          (res/Ok (cons (PBase (aql/AqlIsNull ci)) nil)))))))
+                 ((and (equal op "between") (fx= (len args) 3))
+                  (parse-between-pred cols (car args) (car (cdr args)) (car (cdr (cdr args)))))
+                 ((and (equal op "in") (fx= (len args) 2))
+                  (parse-in-pred cols (car args) (car (cdr args))))
+                 ((and (or (equal op "like") (equal op "ilike")) (fx= (len args) 2))
+                  (let ((cn (atom-str (car args))))
+                    (if (null cn) (res/Err "aql: like expects column name")
+                      (let ((ci (col-index cols (ascii-lc cn) 0)))
+                        (if (fx< ci 0) (res/Err (cat "aql: unknown WHERE column " cn))
+                          (match (car (cdr args))
+                            ((SStr pat) (res/Ok (cons (PLike ci pat) nil)))
+                            (_ (res/Err "aql: like expects quoted pattern string"))))))))
+                 ((and (or (equal op "=") (equal op "!=") (equal op "<>") (equal op "<")
+                           (equal op "<=") (equal op ">") (equal op ">="))
+                       (fx= (len args) 2))
+                  (parse-cmp-pred cols op (car args) (car (cdr args))))
+                 (t (res/Err (cat "aql: unsupported WHERE operator " op)))))))))
+      (_ (res/Err "aql: WHERE predicate must be an S-expression"))))
+
+  ;; Fold (and p1 p2 ...) predicates.
+  (def- parse-and-preds ((cols (list dbt/ColDef)) (xs (list AqlSexp)) (acc (? DbPred)) (racc (? sr/PredExpr)))
+      -> (res/Result (pair DbPred (? sr/PredExpr)) str)
+    (if (null xs)
+      (res/Ok (cons (if (null acc) (PBase (aql/AqlTrue)) acc)
+                    (if (null acc) (sr/PredTrue) racc)))
+      (match (parse-pred cols (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((rp (cdr pr))
+                (na (if (null acc) (car pr) (PAnd acc (car pr))))
+                (nr (cond ((null acc) rp)
+                          ((or (null racc) (null rp)) nil)
+                          (t (sr/PredAnd racc rp)))))
+           (parse-and-preds cols (cdr xs) na nr))))))
+
+  ;; Fold (or p1 p2 ...) predicates.
+  (def- parse-or-preds ((cols (list dbt/ColDef)) (xs (list AqlSexp)) (acc (? DbPred)) (racc (? sr/PredExpr)))
+      -> (res/Result (pair DbPred (? sr/PredExpr)) str)
+    (if (null xs)
+      (res/Ok (cons (if (null acc) (PBase (aql/AqlTrue)) acc)
+                    (if (null acc) (sr/PredTrue) racc)))
+      (match (parse-pred cols (car xs))
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let* ((rp (cdr pr))
+                (na (if (null acc) (car pr) (POr acc (car pr))))
+                (nr (cond ((null acc) rp)
+                          ((or (null racc) (null rp)) nil)
+                          (t (sr/PredOr racc rp)))))
+           (parse-or-preds cols (cdr xs) na nr))))))
+
+  ;; Parse (between col lo hi) predicate.
+  (def- parse-between-pred ((cols (list dbt/ColDef)) (cx AqlSexp) (lox AqlSexp) (hix AqlSexp))
+      -> (res/Result (pair DbPred (? sr/PredExpr)) str)
+    (let ((cn (atom-str cx)))
+      (if (null cn) (res/Err "aql: between expects column name")
+        (let ((ci (col-index cols (ascii-lc cn) 0)))
+          (if (fx< ci 0) (res/Err (cat "aql: unknown WHERE column " cn))
+            (match (sexp-to-dbval lox)
+              ((res/Err e) (res/Err e))
+              ((res/Ok lo)
+               (match (sexp-to-dbval hix)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok hi)
+                  (res/Ok (cons (PBase (aql/AqlBetween ci lo hi)) (sr/PredBetween (ascii-lc cn) lo hi))))))))))))
+
+  ;; Parse (in col (v1 v2 ...)) predicate.
+  (def- parse-in-pred ((cols (list dbt/ColDef)) (cx AqlSexp) (vx AqlSexp))
+      -> (res/Result (pair DbPred (? sr/PredExpr)) str)
+    (let ((cn (atom-str cx)))
+      (if (null cn) (res/Err "aql: in expects column name")
+        (let ((ci (col-index cols (ascii-lc cn) 0)))
+          (if (fx< ci 0) (res/Err (cat "aql: unknown WHERE column " cn))
+            (match vx
+              ((SList ls)
+               (match (parse-lit-list ls nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok vs) (res/Ok (cons (PBase (aql/AqlIn ci vs)) nil)))))
+              (_ (res/Err "aql: in expects list of literal values"))))))))
+
+  ;; Parse binary comparison (= col val), (>= col val), etc.
+  (def- parse-cmp-pred ((cols (list dbt/ColDef)) (op str) (cx AqlSexp) (vx AqlSexp))
+      -> (res/Result (pair DbPred (? sr/PredExpr)) str)
+    (let ((cn (atom-str cx)))
+      (if (null cn) (res/Err "aql: comparison expects column name")
+        (let* ((lcn (ascii-lc cn))
+               (ci (col-index cols lcn 0)))
+          (if (fx< ci 0) (res/Err (cat "aql: unknown WHERE column " cn))
+            (match (sexp-to-dbval vx)
+              ((res/Err e) (res/Err e))
+              ((res/Ok v)
+               (cond
+                 ((equal op "=") (res/Ok (cons (PBase (aql/AqlEq ci v)) (sr/PredEq lcn v))))
+                 ((or (equal op "!=") (equal op "<>")) (res/Ok (cons (PBase (aql/AqlNe ci v)) (sr/PredNe lcn v))))
+                 ((equal op "<") (res/Ok (cons (PBase (aql/AqlLt ci v)) (sr/PredLt lcn v))))
+                 ((equal op "<=") (res/Ok (cons (PBase (aql/AqlLe ci v)) (sr/PredLe lcn v))))
+                 ((equal op ">") (res/Ok (cons (PBase (aql/AqlGt ci v)) (sr/PredGt lcn v))))
+                 (t (res/Ok (cons (PBase (aql/AqlGe ci v)) (sr/PredGe lcn v))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Query Clauses, Grouping, Projection & Render-Only SQL Export
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parse a list of column identifier atoms.
+  (def- parse-ident-list ((xs (list AqlSexp)) (acc (list str))) -> (res/Result (list str) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (let ((nm (atom-str (car xs))))
+        (if (null nm) (res/Err "aql: expected column name")
+          (parse-ident-list (cdr xs) (cons (ascii-lc nm) acc))))))
+
+  ;; Parse keyword-value clauses of a (query ...) form, rejecting duplicate clause keywords fail-closed.
+  (def- parse-query-clauses ((xs (list AqlSexp)) (qc QClauses) (seen (map str bool))) -> (res/Result QClauses str)
+    (cond
+      ((null xs) (res/Ok qc))
+      ((null (cdr xs)) (res/Err "aql: missing value after keyword clause"))
+      (t
+       (let ((kw0 (atom-str (car xs)))
+             (v (car (cdr xs)))
+             (rest (cdr (cdr xs))))
+         (if (null kw0)
+           (res/Err "aql: expected keyword clause (:from, :where, :group, :select, :order, :limit)")
+           (let ((kw (ascii-lc kw0)))
+             (if (has seen kw)
+               (res/Err (cat "aql: duplicate query clause " kw))
+               (let ((seen1 (put seen kw t)))
+                 (cond
+                   ((equal kw ":from")
+                    (let ((tn (atom-str v)))
+                      (if (null tn) (res/Err "aql: :from expects table name")
+                        (parse-query-clauses rest (qclauses-with-from qc (ascii-lc tn)) seen1))))
+                   ((equal kw ":where")
+                    (parse-query-clauses rest (qclauses-with-where-sx qc v) seen1))
+                   ((equal kw ":group")
+                    (match v
+                      ((SList gs)
+                       (match (parse-ident-list gs nil)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok gns) (parse-query-clauses rest (qclauses-with-group-cols qc gns) seen1))))
+                      (_ (res/Err "aql: :group expects list of column names"))))
+                   ((equal kw ":select")
+                    (match v
+                      ((SList ss) (parse-query-clauses rest (qclauses-with-select-xs qc ss) seen1))
+                      (_ (res/Err "aql: :select expects list"))))
+                   ((equal kw ":order")
+                    (match v
+                      ((SList os) (parse-query-clauses rest (qclauses-with-order-xs qc os) seen1))
+                      (_ (res/Err "aql: :order expects list of (asc|desc col)"))))
+                   ((equal kw ":limit")
+                    (match v
+                      ((SInt n)
+                       (if (and (fx>= n 0) (fx<= n 500))
+                         (parse-query-clauses rest (qclauses-with-lim qc n) seen1)
+                         (res/Err "aql: :limit must be in 0..500")))
+                      (_ (res/Err "aql: :limit expects integer"))))
+                   (t (res/Err (cat "aql: unknown query clause " kw))))))))))))
+
+  ;; True iff an S-expression inside :select is an aggregate expression (count/sum/avg/min/max or (as ...)).
+  (def- agg-item-p ((sx AqlSexp)) -> bool
+    (match sx
+      ((SList xs)
+       (if (null xs) nil
+         (let ((h (atom-str (car xs))))
+           (if (null h) nil
+             (let ((lh (ascii-lc h)))
+               (or (equal lh "count") (equal lh "sum") (equal lh "avg") (equal lh "min") (equal lh "max")
+                   (and (equal lh "as") (fx>= (len xs) 2) (agg-item-p (car (cdr xs))))))))))
+      (_ nil)))
+
+  ;; True iff any item in xs is an aggregate expression.
+  (def- any-agg-p ((xs (list AqlSexp))) -> bool
+    (cond
+      ((null xs) nil)
+      ((agg-item-p (car xs)) t)
+      (t (any-agg-p (cdr xs)))))
+
+  ;; Parse one aggregate item (count *), (sum likes), (as (sum likes) total_likes), etc.
+  (def- parse-agg-item ((cols (list dbt/ColDef)) (sx AqlSexp) (al-in str)) -> (res/Result AggItem str)
+    (match sx
+      ((SList xs)
+       (let ((h (atom-str (car xs)))
+             (args (cdr xs)))
+         (if (null h) (res/Err "aql: expected aggregate operator")
+           (let ((op (ascii-lc h)))
+             (cond
+               ((and (equal op "as") (fx= (len args) 2))
+                (let ((al (atom-str (car (cdr args)))))
+                  (if (null al) (res/Err "aql: as expects alias identifier")
+                    (parse-agg-item cols (car args) al))))
+               ((equal op "count")
+                (if (or (null args) (equal (let ((t0 (atom-str (car args)))) (if (null t0) "" t0)) "*"))
+                  (res/Ok (make-aggitem "count" -1 "*" (if (fx> (len al-in) 0) al-in "count")))
+                  (let ((cn (atom-str (car args))))
+                    (if (null cn) (res/Err "aql: count expects * or column")
+                      (let ((ci (col-index cols (ascii-lc cn) 0)))
+                        (if (fx< ci 0) (res/Err (cat "aql: unknown column " cn))
+                          (res/Ok (make-aggitem "count_col" ci (ascii-lc cn)
+                                                (if (fx> (len al-in) 0) al-in "count")))))))))
+               ((and (or (equal op "sum") (equal op "avg") (equal op "min") (equal op "max")) (fx= (len args) 1))
+                (let ((cn (atom-str (car args))))
+                  (if (null cn) (res/Err (cat "aql: " op " expects column name"))
+                    (let ((ci (col-index cols (ascii-lc cn) 0)))
+                      (if (fx< ci 0) (res/Err (cat "aql: unknown column " cn))
+                        (res/Ok (make-aggitem op ci (ascii-lc cn) (if (fx> (len al-in) 0) al-in op))))))))
+               (t (res/Err (cat "aql: unsupported aggregate " op))))))))
+      (_ (res/Err "aql: expected aggregate expression"))))
+
+  ;; True iff column name want appears in xs.
+  (def- name-in-list-p ((xs (list str)) (want str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) want) t) (t (name-in-list-p (cdr xs) want))))
+
+  ;; Collect all aggregate items in :select list, failing closed on any non-aggregate item not in :group.
+  (def- parse-agg-items ((cols (list dbt/ColDef)) (gcols (list str)) (xs (list AqlSexp)) (acc (list AggItem)))
+      -> (res/Result (list AggItem) str)
+    (cond
+      ((null xs) (res/Ok (reverse acc)))
+      ((agg-item-p (car xs))
+       (match (parse-agg-item cols (car xs) "")
+         ((res/Err e) (res/Err e))
+         ((res/Ok item) (parse-agg-items cols gcols (cdr xs) (cons item acc)))))
+      (t
+       (match (car xs)
+         ((SAtom cn)
+          (if (name-in-list-p gcols (ascii-lc cn))
+            (parse-agg-items cols gcols (cdr xs) acc)
+            (res/Err (cat "aql: grouped :select column " cn " must appear in :group"))))
+         ((SList ys)
+          (if (and (fx= (len ys) 2)
+                   (equal (ascii-lc (let ((h (atom-str (car ys)))) (if (null h) "" h))) "col"))
+            (let ((cn (atom-str (car (cdr ys)))))
+              (if (and (not (null cn)) (name-in-list-p gcols (ascii-lc cn)))
+                (parse-agg-items cols gcols (cdr xs) acc)
+                (res/Err "aql: grouped :select (col ...) must appear in :group")))
+            (res/Err "aql: unsupported item in grouped :select")))
+         (_ (res/Err "aql: invalid item in grouped :select"))))))
+
+  ;; Resolve a list of column names to 0-based indices.
+  (def- resolve-col-idxs ((cols (list dbt/ColDef)) (want (list str)) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (null want)
+      (res/Ok (reverse acc))
+      (let ((ci (col-index cols (car want) 0)))
+        (if (fx< ci 0) (res/Err (cat "aql: unknown column " (car want)))
+          (resolve-col-idxs cols (cdr want) (cons ci acc))))))
+
+  ;; Find 0-based index of target name in a list of output column names.
+  (def- find-name-idx ((nms (list str)) (want str) (i i64)) -> i64
+    (cond
+      ((null nms) -1)
+      ((equal (ascii-lc (car nms)) want) i)
+      (t (find-name-idx (cdr nms) want (fx+ i 1)))))
+
+  ;; Parse :order ((desc likes) (asc id)) against output column names.
+  (def- parse-order-specs ((out-nms (list str)) (xs (list AqlSexp))
+                           (acc-k (list (pair i64 bool))) (acc-s (list sr/OrderSpec)))
+      -> (res/Result (pair (list (pair i64 bool)) (list sr/OrderSpec)) str)
+    (if (null xs)
+      (res/Ok (cons (reverse acc-k) (reverse acc-s)))
+      (match (car xs)
+        ((SList os)
+         (if (not (fx= (len os) 2))
+           (res/Err "aql: :order item expects (asc|desc col)")
+           (let ((d0 (atom-str (car os)))
+                 (c0 (car (cdr os))))
+             (if (null d0) (res/Err "aql: :order direction must be asc or desc")
+               (let ((dir (ascii-lc d0)))
+                 (if (not (or (equal dir "asc") (equal dir "desc")))
+                   (res/Err (cat "aql: :order direction must be asc or desc, got " dir))
+                   (match c0
+                     ((SInt ci)
+                      (if (or (fx< ci 0) (fx>= ci (len out-nms)))
+                        (res/Err "aql: :order index out of bounds")
+                        (let ((cn (nth-str out-nms ci)))
+                          (parse-order-specs out-nms (cdr xs)
+                            (cons (cons ci (equal dir "desc")) acc-k)
+                            (cons (sr/make-orderspec cn (equal dir "desc")) acc-s)))))
+                     ((SAtom cn)
+                      (let ((ci (find-name-idx out-nms (ascii-lc cn) 0)))
+                        (if (fx< ci 0) (res/Err (cat "aql: unknown :order column " cn))
+                          (parse-order-specs out-nms (cdr xs)
+                            (cons (cons ci (equal dir "desc")) acc-k)
+                            (cons (sr/make-orderspec (ascii-lc cn) (equal dir "desc")) acc-s)))))
+                     (_ (res/Err "aql: :order column must be name or index")))))))))
+        (_ (res/Err "aql: :order item must be (asc|desc col)")))))
+
+  ;; Return the idx-th string in xs.
+  (def- nth-str ((xs (list str)) (idx i64)) -> str
+    (cond ((null xs) "") ((fx= idx 0) (car xs)) (t (nth-str (cdr xs) (fx- idx 1)))))
+
+  ;; Format a list of value vectors as string rows for JSON output.
+  (def- vec-rows-to-strs ((rows (list (vec dbt/DbVal))) (acc (list (list str)))) -> (list (list str))
+    (if (null rows)
+      (reverse acc)
+      (vec-rows-to-strs (cdr rows) (cons (vec-to-strs (car rows) 0 (len (car rows)) nil) acc))))
+
+  ;; Format one value vector as a list of display strings.
+  (def- vec-to-strs ((v (vec dbt/DbVal)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc) (vec-to-strs v (fx+ i 1) n (cons (dbval-str (at v i)) acc))))
+
+  ;; Evaluate one AggItem over a group's rows using db.aql/aql-agg.
+  (def- eval-agg-item ((rows (list (vec dbt/DbVal))) (it AggItem)) -> (res/Result dbt/DbVal str)
+    (let ((k (aggitem-kind it))
+          (ci (aggitem-col it)))
+      (cond
+        ((equal k "count") (res/Ok (dbt/DbInt (len rows))))
+        (t
+         (match (aql/aql-agg rows ci)
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
+           ((res/Ok ag)
+            (cond
+              ((equal k "count_col") (res/Ok (dbt/DbInt (aql/aqlagg-count ag))))
+              ((equal k "min") (res/Ok (aql/aqlagg-min ag)))
+              ((equal k "max") (res/Ok (aql/aqlagg-max ag)))
+              ((equal k "sum")
+               (match (aql/aql-agg-sum ag)
+                 ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                 ((res/Ok v) (res/Ok v))))
+              (t
+               (match (aql/aql-agg-avg ag)
+                 ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                 ((res/Ok v) (res/Ok v)))))))))))
+
+  ;; Evaluate all AggItems over one group bucket.
+  (def- eval-agg-list ((rows (list (vec dbt/DbVal))) (its (list AggItem)) (acc (list dbt/DbVal)))
+      -> (res/Result (list dbt/DbVal) str)
+    (if (null its)
+      (res/Ok (reverse acc))
+      (match (eval-agg-item rows (car its))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (eval-agg-list rows (cdr its) (cons v acc))))))
+
+  ;; Partition rows into keyed buckets by group column indices gidxs (preserving first-seen order).
+  (def- bucket-rows ((rows (list (vec dbt/DbVal))) (gidxs (list i64))
+                     (m (map str (list (vec dbt/DbVal)))) (ord (list str)))
+      -> (pair (map str (list (vec dbt/DbVal))) (list str))
+    (if (null rows)
+      (cons m (reverse ord))
+      (let* ((r (car rows))
+             (k (aql/aql-row-key r gidxs))
+             (cur (get m k)))
+        (bucket-rows (cdr rows) gidxs (put m k (cons r cur)) (if (null cur) (cons k ord) ord)))))
+
+  ;; Extract projected group key values from one representative row.
+  (def- row-key-vals ((row (vec dbt/DbVal)) (gidxs (list i64)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (null gidxs)
+      (reverse acc)
+      (row-key-vals row (cdr gidxs) (cons (at row (car gidxs)) acc))))
+
+  ;; Materialize aggregated output rows for each group bucket.
+  (def- build-group-rows ((m (map str (list (vec dbt/DbVal)))) (ks (list str)) (gidxs (list i64))
+                          (its (list AggItem)) (acc (list (vec dbt/DbVal))))
+      -> (res/Result (list (vec dbt/DbVal)) str)
+    (if (null ks)
+      (res/Ok (reverse acc))
+      (let* ((brows (reverse (get m (car ks))))
+             (gvs (row-key-vals (car brows) gidxs nil)))
+        (match (eval-agg-list brows its nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok avs)
+           (build-group-rows m (cdr ks) gidxs its (cons (apply vec (append gvs avs)) acc)))))))
+
+  ;; Collect aliases from AggItems.
+  (def- agg-aliases ((its (list AggItem)) (acc (list str))) -> (list str)
+    (if (null its) (reverse acc) (agg-aliases (cdr its) (cons (aggitem-alias (car its)) acc))))
+
+  ;; Parse plain (non-aggregate) :select items (supporting `col` or `(col name)`).
+  (def- parse-plain-select ((xs (list AqlSexp)) (acc (list str))) -> (res/Result (list str) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (car xs)
+        ((SAtom c) (parse-plain-select (cdr xs) (cons (ascii-lc c) acc)))
+        ((SList ys)
+         (if (and (fx= (len ys) 2) (equal (ascii-lc (let ((h (atom-str (car ys)))) (if (null h) "" h))) "col"))
+           (let ((cn (atom-str (car (cdr ys)))))
+             (if (null cn) (res/Err "aql: (col ...) expects column name")
+               (parse-plain-select (cdr xs) (cons (ascii-lc cn) acc))))
+           (res/Err "aql: invalid :select item")))
+        (_ (res/Err "aql: :select item must be column name")))))
+
+  ;; Render optional export-only SQL + EXPLAIN via db.sql_render for a non-grouped query.
+  (def- render-export-sql ((d sr/SqlDialect) (sch dbt/TableSchema) (tname str) (sel-cols (list str))
+                           (rpred (? sr/PredExpr)) (ospecs (list sr/OrderSpec)) (lim i64))
+      -> (vec any)
+    (if (null rpred)
+      (vec "" nil "")
+      (let* ((qast (sr/make-queryast "aliendb-aql-export" tname sel-cols rpred ospecs lim (sr/AggNone) ""))
+             (exp-s (sr/db-render-explain sch qast)))
+        (match (sr/db-render-query d qast)
+          ((res/Err _) (vec "" nil exp-s))
+          ((res/Ok rs) (vec (sr/renderedsql-sql rs) (dbvals-to-strs (sr/renderedsql-params rs) nil) exp-s))))))
+
+  ;; Execute a parsed (query ...) against AlienDB via db.aql (+ render-only SQL export via db.sql_render).
+  (def- exec-query ((eng dbs/DbEngine) (xs (list AqlSexp)) (dialect sr/SqlDialect) (render-only bool))
+      -> (res/Result AqlRes str)
+    (let ((snap (dbs/dbengine-snap eng)))
+      (match (parse-query-clauses xs (make-qclauses "" nil nil nil nil 100) (map))
+        ((res/Err e) (res/Err e))
+        ((res/Ok qc)
+         (let ((tname (qclauses-from qc)))
+           (if (fx= (len tname) 0)
+             (res/Err "aql: (query ...) requires :from <table>")
+             (match (dbs/db-table-by-name snap tname)
+               ((res/Err _) (res/Err (cat "aql: table not found: " tname)))
+               ((res/Ok td)
+                (let* ((sch (dbs/tabledata-schema td))
+                       (cols (dbt/tableschema-cols sch))
+                       (tid (dbt/tableschema-id sch))
+                       (wsx (qclauses-where-sx qc))
+                       (w-res (if (null wsx) (res/Ok (cons (PBase (aql/AqlTrue)) (sr/PredTrue)))
+                                (parse-pred cols wsx))))
+                  (match w-res
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok wpr)
+                     (let* ((pred (car wpr))
+                            (rpred (cdr wpr))
+                            (gcols (qclauses-group-cols qc))
+                            (sxs (qclauses-select-xs qc))
+                            (is-agg (or (not (null gcols)) (any-agg-p sxs))))
+                       (if is-agg
+                         (exec-query-agg eng snap tid cols tname gcols sxs (qclauses-order-xs qc)
+                                         (qclauses-lim qc) pred render-only)
+                         (exec-query-plain eng snap sch tid cols tname sxs (qclauses-order-xs qc)
+                                           (qclauses-lim qc) pred rpred dialect render-only))))))))))))))
+
+  ;; Execute a non-grouped query via db.aql + render export SQL via db.sql_render.
+  (def- exec-query-plain ((eng dbs/DbEngine) (snap dbs/DbSnap) (sch dbt/TableSchema) (tid i64)
+                          (cols (list dbt/ColDef)) (tname str) (sxs (list AqlSexp))
+                          (oxs (list AqlSexp)) (lim i64) (pred DbPred) (rpred (? sr/PredExpr))
+                          (dialect sr/SqlDialect) (render-only bool)) -> (res/Result AqlRes str)
+    (let ((sel-res (if (null sxs) (res/Ok (schema-col-names cols nil)) (parse-plain-select sxs nil))))
+      (match sel-res
+        ((res/Err e) (res/Err e))
+        ((res/Ok sel-cols)
+         (match (resolve-col-idxs cols sel-cols nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok sel-idxs)
+            (let ((all-nms (schema-col-names cols nil)))
+              (match (parse-order-specs all-nms oxs nil nil)
+                ((res/Err e) (res/Err e))
+                ((res/Ok opr)
+                 (let* ((ord-keys (car opr))
+                        (ord-specs (cdr opr))
+                        (rv (render-export-sql dialect sch tname sel-cols rpred ord-specs lim))
+                        (rsql (at rv 0))
+                        (rparams (at rv 1))
+                        (rexpl (at rv 2)))
+                   (if render-only
+                     (if (fx= (len rsql) 0)
+                       (res/Err "aql: query predicate cannot be rendered to dialect SQL (use standard comparisons)")
+                       (res/Ok (make-aqlres (list "rendered_sql" "params" "explain")
+                                            (list (list rsql (string-join rparams ", ") rexpl))
+                                            1 eng nil rsql rparams rexpl)))
+                     (let* ((scanned (aql/aql-scan snap tid))
+                            (filt (filter-val-rows scanned pred nil))
+                            (sorted (if (null ord-keys) filt (aql/aql-order-by filt ord-keys)))
+                            (capped (aql/aql-limit sorted 0 lim))
+                            (proj (aql/aql-project capped sel-idxs))
+                            (out-rows (vec-rows-to-strs proj nil)))
+                       (res/Ok (make-aqlres sel-cols out-rows (len out-rows) eng nil rsql rparams rexpl))))))))))))))
+
+  ;; Execute a grouped or global-aggregate query via db.aql/aql-agg.
+  (def- exec-query-agg ((eng dbs/DbEngine) (snap dbs/DbSnap) (tid i64) (cols (list dbt/ColDef))
+                        (tname str) (gcols (list str)) (sxs (list AqlSexp)) (oxs (list AqlSexp))
+                        (lim i64) (pred DbPred) (render-only bool)) -> (res/Result AqlRes str)
+    (if render-only
+      (res/Err "aql: render-sql currently renders non-grouped queries (remove :group to export SQL)")
+      (match (resolve-col-idxs cols gcols nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok gidxs)
+         (match (parse-agg-items cols gcols sxs nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok aits)
+            (if (null aits)
+              (res/Err "aql: grouped query requires at least one aggregate in :select")
+              (let* ((out-nms (append gcols (agg-aliases aits nil)))
+                     (scanned (aql/aql-scan snap tid))
+                     (filt (filter-val-rows scanned pred nil)))
+                (match (parse-order-specs out-nms oxs nil nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok opr)
+                   (let ((rows-res
+                           (if (null gidxs)
+                             (match (eval-agg-list filt aits nil)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok avs) (res/Ok (list (apply vec avs)))))
+                             (let ((bpr (bucket-rows filt gidxs (map) nil)))
+                               (build-group-rows (car bpr) (cdr bpr) gidxs aits nil)))))
+                     (match rows-res
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok grows)
+                        (let* ((sorted (if (null (car opr)) grows (aql/aql-order-by grows (car opr))))
+                               (capped (aql/aql-limit sorted 0 lim))
+                               (out-rows (vec-rows-to-strs capped nil)))
+                          (res/Ok (make-aqlres out-nms out-rows (len out-rows) eng nil "" nil ""))))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Read-Only Metadata, Render-Only SQL Export & ACID DML (Insert/Update/Delete)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Execute (tables) listing all AlienDB tables with live row & index counts.
+  (def- exec-tables ((eng dbs/DbEngine)) -> (res/Result AqlRes str)
+    (let* ((snap (dbs/dbengine-snap eng))
+           (rows (list (list "posts" (str (dbs/db-snap-count snap 1)) "2")
+                       (list "comments" (str (dbs/db-snap-count snap 2)) "1")
+                       (list "bookmarks" (str (dbs/db-snap-count snap 3)) "1")
+                       (list "users" (str (dbs/db-snap-count snap 4)) "0"))))
+      (res/Ok (make-aqlres (list "table" "rows" "indexes") rows 4 eng nil "" nil ""))))
+
+  ;; Parse optional SQL dialect keyword (:postgres or :sqlite).
+  (def- parse-dialect ((sx AqlSexp)) -> (? sr/SqlDialect)
+    (let ((w (atom-str sx)))
+      (if (null w) nil
+        (let ((lw (ascii-lc w)))
+          (cond
+            ((or (equal lw ":postgres") (equal lw "postgres")) (sr/DialectPostgres))
+            ((or (equal lw ":sqlite") (equal lw "sqlite")) (sr/DialectSqlite))
+            (t nil))))))
+
+  ;; Execute (render-sql [:postgres|:sqlite] (query ...)) without running SQL.
+  (def- exec-render-sql ((eng dbs/DbEngine) (args (list AqlSexp))) -> (res/Result AqlRes str)
+    (cond
+      ((fx= (len args) 1)
+       (match (car args)
+         ((SList qs)
+          (if (and (not (null qs)) (equal (ascii-lc (let ((h (atom-str (car qs)))) (if (null h) "" h))) "query"))
+            (exec-query eng (cdr qs) (sr/DialectPostgres) t)
+            (res/Err "aql: render-sql expects (query ...)")))
+         (_ (res/Err "aql: render-sql expects (query ...)"))))
+      ((fx= (len args) 2)
+       (let ((d (parse-dialect (car args))))
+         (if (null d)
+           (res/Err "aql: render-sql dialect must be :postgres or :sqlite")
+           (match (car (cdr args))
+             ((SList qs)
+              (if (and (not (null qs)) (equal (ascii-lc (let ((h (atom-str (car qs)))) (if (null h) "" h))) "query"))
+                (exec-query eng (cdr qs) d t)
+                (res/Err "aql: render-sql expects (query ...)")))
+             (_ (res/Err "aql: render-sql expects (query ...)"))))))
+      (t (res/Err "aql: render-sql expects (render-sql [:postgres|:sqlite] (query ...))"))))
+
+  ;; Execute (render-ddl [:postgres|:sqlite] <table>) using db.sql_render/db-render-ddl.
+  (def- exec-render-ddl ((eng dbs/DbEngine) (args (list AqlSexp))) -> (res/Result AqlRes str)
+    (let* ((snap (dbs/dbengine-snap eng))
+           (pr (cond
+                 ((fx= (len args) 1) (cons (sr/DialectPostgres) (atom-str (car args))))
+                 ((fx= (len args) 2) (cons (parse-dialect (car args)) (atom-str (car (cdr args)))))
+                 (t (cons nil nil))))
+           (d0 (car pr))
+           (tn0 (cdr pr)))
+      (cond
+        ((null d0) (res/Err "aql: render-ddl dialect must be :postgres or :sqlite"))
+        ((null tn0) (res/Err "aql: render-ddl expects table name"))
+        (t
+         (match (dbs/db-table-by-name snap (ascii-lc tn0))
+           ((res/Err _) (res/Err (cat "aql: table not found: " tn0)))
+           ((res/Ok td)
+            (match (sr/db-render-ddl d0 (dbs/tabledata-schema td))
+              ((res/Err e) (res/Err (dbt/db-err-msg e)))
+              ((res/Ok ddl)
+               (res/Ok (make-aqlres (list "table" "rendered_ddl")
+                                    (list (list (ascii-lc tn0) ddl))
+                                    1 eng nil ddl nil ""))))))))))
+
+  ;; Execute (insert <table> (<v1> <v2> ...)) as an ACID single-writer transaction.
+  (def- exec-insert ((eng dbs/DbEngine) (args (list AqlSexp))) -> (res/Result AqlRes str)
+    (if (not (fx= (len args) 2))
+      (res/Err "aql: insert expects (insert <table> (<v1> <v2> ...))")
+      (let ((tn (atom-str (car args))))
+        (if (null tn) (res/Err "aql: insert expects table name")
+          (match (dbs/db-table-by-name (dbs/dbengine-snap eng) (ascii-lc tn))
+            ((res/Err _) (res/Err (cat "aql: table not found: " tn)))
+            ((res/Ok td)
+             (match (car (cdr args))
+               ((SList vxs)
+                (match (parse-lit-list vxs nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok vs)
+                   (let* ((sch (dbs/tabledata-schema td))
+                          (tid (dbt/tableschema-id sch))
+                          (cols (dbt/tableschema-cols sch)))
+                     (match (validate-insert-vals cols vs)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _)
+                        (match (car vs)
+                          ((dbt/DbInt pk)
+                           (match (dbs/db-exec-txn eng
+                                    (lambda ((tx dbs/DbTxn))
+                                      (match (dbs/db-txn-put tx tid (dbt/make-dbrow pk (apply vec vs)))
+                                        ((res/Ok tx1) (res/Ok (cons tx1 1)))
+                                        ((res/Err e) (res/Err e)))))
+                             ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                             ((res/Ok r3)
+                              (res/Ok (make-aqlres (list "affected") (list (list "1")) 1
+                                                   (at r3 0) (at r3 2) "" nil "")))))
+                          (_ (res/Err "aql: first column (PK) must be an integer")))))))))
+               (_ (res/Err "aql: insert expects value list (...)")))))))))
+
+  ;; Parse ((col val) ...) assignments for (update <table> :set (...) [:where ...]).
+  (def- parse-set-list ((cols (list dbt/ColDef)) (xs (list AqlSexp)) (acc (list (pair i64 dbt/DbVal))))
+      -> (res/Result (list (pair i64 dbt/DbVal)) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (car xs)
+        ((SList kv)
+         (if (not (fx= (len kv) 2))
+           (res/Err "aql: :set assignment must be (col val)")
+           (let ((cn (atom-str (car kv))))
+             (if (null cn) (res/Err "aql: :set column must be identifier")
+               (let ((ci (col-index cols (ascii-lc cn) 0)))
+                 (cond
+                   ((fx< ci 0) (res/Err (cat "aql: unknown :set column " cn)))
+                   ((fx= ci 0) (res/Err "aql: updating primary key column is not permitted"))
+                   (t
+                    (match (sexp-to-dbval (car (cdr kv)))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok v)
+                       (let ((cd (nth-coldef cols ci)))
+                         (if (and (not (null cd)) (not (val-type-ok-p cd v)))
+                           (res/Err (cat "aql: type mismatch for :set column " cn))
+                           (parse-set-list cols (cdr xs) (cons (cons ci v) acc)))))))))))))
+        (_ (res/Err "aql: :set assignment must be (col val)")))))
+
+  ;; Apply column assignments to one row value vector.
+  (def- apply-set-pairs ((vs (vec dbt/DbVal)) (ps (list (pair i64 dbt/DbVal)))) -> (vec dbt/DbVal)
+    (if (null ps) vs (apply-set-pairs (put vs (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+  ;; Write updated rows inside one ACID DbTxn.
+  (def- txn-put-rows ((tx dbs/DbTxn) (tid i64) (rows (list dbt/DbRow)) (ps (list (pair i64 dbt/DbVal))) (n i64))
+      -> (res/Result (pair dbs/DbTxn i64) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (cons tx n))
+      (let* ((r (car rows))
+             (r2 (dbt/make-dbrow (dbt/dbrow-pk r) (apply-set-pairs (dbt/dbrow-vals r) ps))))
+        (match (dbs/db-txn-put tx tid r2)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx1) (txn-put-rows tx1 tid (cdr rows) ps (fx+ n 1)))))))
+
+  ;; Filter DbRows by DbPred.
+  (def- filter-db-rows ((rows (list dbt/DbRow)) (pred DbPred) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (null rows)
+      (reverse acc)
+      (filter-db-rows (cdr rows) pred (if (eval-db-pred pred (dbt/dbrow-vals (car rows))) (cons (car rows) acc) acc))))
+
+  ;; Execute (update <table> :set ((col val) ...) [:where <pred>]).
+  (def- exec-update ((eng dbs/DbEngine) (args (list AqlSexp))) -> (res/Result AqlRes str)
+    (if (fx< (len args) 3)
+      (res/Err "aql: update expects (update <table> :set ((col val) ...) [:where <pred>])")
+      (let ((tn (atom-str (car args)))
+            (kw (atom-str (car (cdr args))))
+            (rest (cdr (cdr args))))
+        (cond
+          ((null tn) (res/Err "aql: update expects table name"))
+          ((or (null kw) (not (equal (ascii-lc kw) ":set"))) (res/Err "aql: update expects :set clause"))
+          (t
+           (match (dbs/db-table-by-name (dbs/dbengine-snap eng) (ascii-lc tn))
+             ((res/Err _) (res/Err (cat "aql: table not found: " tn)))
+             ((res/Ok td)
+              (let* ((sch (dbs/tabledata-schema td))
+                     (tid (dbt/tableschema-id sch))
+                     (cols (dbt/tableschema-cols sch)))
+                (match (car rest)
+                  ((SList sxs)
+                   (match (parse-set-list cols sxs nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pairs)
+                      (let ((rem (cdr rest)))
+                        (match (cond
+                                 ((null rem) (res/Ok (PBase (aql/AqlTrue))))
+                                 ((and (fx= (len rem) 2)
+                                       (equal (ascii-lc (let ((w0 (atom-str (car rem)))) (if (null w0) "" w0))) ":where"))
+                                  (match (parse-pred cols (car (cdr rem)))
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok pr) (res/Ok (car pr)))))
+                                 (t (res/Err "aql: update accepts optional :where <pred> only")))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pred)
+                           (let ((targets (filter-db-rows (dbs/db-snap-all-rows (dbs/dbengine-snap eng) tid) pred nil)))
+                             (match (dbs/db-exec-txn eng (lambda ((tx dbs/DbTxn)) (txn-put-rows tx tid targets pairs 0)))
+                               ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                               ((res/Ok r3)
+                                (let ((cnt (at r3 1)))
+                                  (res/Ok (make-aqlres (list "affected") (list (list (str cnt))) cnt
+                                                       (at r3 0) (at r3 2) "" nil ""))))))))))))
+                  (_ (res/Err "aql: :set expects list of (col val) pairs")))))))))))
+
+  ;; Delete matched rows inside one ACID DbTxn.
+  (def- txn-del-rows ((tx dbs/DbTxn) (tid i64) (rows (list dbt/DbRow)) (n i64))
+      -> (res/Result (pair dbs/DbTxn i64) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (cons tx n))
+      (match (dbs/db-txn-del tx tid (dbt/dbrow-pk (car rows)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx1) (txn-del-rows tx1 tid (cdr rows) (fx+ n 1))))))
+
+  ;; Execute (delete <table> [:where <pred>]).
+  (def- exec-delete ((eng dbs/DbEngine) (args (list AqlSexp))) -> (res/Result AqlRes str)
+    (if (null args)
+      (res/Err "aql: delete expects (delete <table> [:where <pred>])")
+      (let ((tn (atom-str (car args)))
+            (rem (cdr args)))
+        (if (null tn) (res/Err "aql: delete expects table name")
+          (match (dbs/db-table-by-name (dbs/dbengine-snap eng) (ascii-lc tn))
+            ((res/Err _) (res/Err (cat "aql: table not found: " tn)))
+            ((res/Ok td)
+             (let* ((sch (dbs/tabledata-schema td))
+                    (tid (dbt/tableschema-id sch))
+                    (cols (dbt/tableschema-cols sch)))
+               (match (cond
+                        ((null rem) (res/Ok (PBase (aql/AqlTrue))))
+                        ((and (fx= (len rem) 2)
+                              (equal (ascii-lc (let ((w0 (atom-str (car rem)))) (if (null w0) "" w0))) ":where"))
+                         (match (parse-pred cols (car (cdr rem)))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok pr) (res/Ok (car pr)))))
+                        (t (res/Err "aql: delete accepts optional :where <pred> only")))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pred)
+                  (let ((targets (filter-db-rows (dbs/db-snap-all-rows (dbs/dbengine-snap eng) tid) pred nil)))
+                    (match (dbs/db-exec-txn eng (lambda ((tx dbs/DbTxn)) (txn-del-rows tx tid targets 0)))
+                      ((res/Err e) (res/Err (dbt/db-err-msg e)))
+                      ((res/Ok r3)
+                       (let ((cnt (at r3 1)))
+                         (res/Ok (make-aqlres (list "affected") (list (list (str cnt))) cnt
+                                              (at r3 0) (at r3 2) "" nil "")))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Public Entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff AlienQL statement is a single valid read-only form (query, tables, render-sql, or render-ddl).
+  (def aql-is-read-only-p ((src str)) -> bool
+    (match (parse-aql-form src)
+      ((res/Err _) nil)
+      ((res/Ok sx)
+       (match sx
+         ((SList xs)
+          (if (null xs) nil
+            (let ((h (atom-str (car xs))))
+              (if (null h) nil
+                (let ((lh (ascii-lc h)))
+                  (or (equal lh "query") (equal lh "tables")
+                      (equal lh "render-sql") (equal lh "render-ddl")))))))
+         (_ nil)))))
+
+  ;; Parse and execute one interactive AlienQL statement against AlienDB DbEngine.
+  (def run-aql-stmt ((eng dbs/DbEngine) (src str)) -> (res/Result AqlRes str)
+    (match (parse-aql-form src)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sx)
+       (match sx
+         ((SList xs)
+          (if (null xs)
+            (res/Err "aql: empty AlienQL form")
+            (let ((h (atom-str (car xs))))
+              (if (null h)
+                (res/Err "aql: statement head must be an AlienQL verb")
+                (let ((verb (ascii-lc h)))
+                  (cond
+                    ((equal verb "tables") (exec-tables eng))
+                    ((equal verb "query") (exec-query eng (cdr xs) (sr/DialectPostgres) nil))
+                    ((equal verb "render-sql") (exec-render-sql eng (cdr xs)))
+                    ((equal verb "render-ddl") (exec-render-ddl eng (cdr xs)))
+                    ((equal verb "insert") (exec-insert eng (cdr xs)))
+                    ((equal verb "update") (exec-update eng (cdr xs)))
+                    ((equal verb "delete") (exec-delete eng (cdr xs)))
+                    (t (res/Err (cat "aql: unsupported AlienQL verb " verb
+                                     " (use query, tables, render-sql, render-ddl, insert, update, delete)")))))))))
+         (_ (res/Err "aql: AlienQL statement must be a parenthesized form")))))))

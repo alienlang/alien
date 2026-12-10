@@ -1,0 +1,502 @@
+;;; xa_opt_guard.aln -- alien-opt shard 9: CLI argument parsing and the macro-call / import guard.
+;;; Concatenated after xa_opt_selftest_b.aln into build/xa_opt_all.aln (Makefile OPT_MODULES).
+
+;;; ============================================================================
+;;; Section 10: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
+;;; ============================================================================
+
+;; Print CLI usage and option descriptions for alien-opt.
+(def xao-print-help () !io
+  (progn
+    (print "Alien Proof-Carrying E-Graph AST Optimizer")
+    (print "")
+    (print "Usage: alien-opt [options]")
+    (print "  --file <in.aln>                 Input Alien source file to optimize")
+    (print "  --out <out.aln>                 Output optimized Alien path (default: stdout)")
+    (print "  --lib-dir <dir>                 Module search root for (import ...) (repeatable)")
+    (print "  --emit-lean-proof <out.lean>    Emit kernel-checkable Lean 4 optimization certificate")
+    (print "  --laws <laws.aln>              Optional custom (law ...) / (bidi-law ...) file")
+    (print "  --iters <N>                     Max e-graph saturation iterations (default: 4)")
+    (print "  --node-cap <N>                  Max e-nodes per expression (default: 250)")
+    (print "  --stats                         Print OPT stats line")
+    (print "  --equiv-orig                    Output will be checked by alien-verify --equiv-orig: defer laws it does not model (literal map get)")
+    (print "  --list-builtin-laws             List built-in rewrite law names (one per line)")
+    (print "  --list-builtin-law-definitions  List exact built-in law definitions")
+    (print "  --self-test                     Run built-in verification & parity test suite")
+    (print "  --help, -h                      Show this help message")
+    0))
+
+;; Serialize a compiled built-in law's patterns and guards for --list-builtin-law-definitions.
+(def xao-law-definition (law)
+  ;; Sizes are derived from the patterns. Record the patterns and every guard
+  ;; in the representation the matcher and proof replay actually use.
+  (list (xao-law-name law) (xao-law-bidi law) (xao-law-vars law)
+        (xao-law-lhs law) (xao-law-rhs law)
+        (xao-law-fwd-pure law) (xao-law-bwd-pure law)
+        (xao-law-fwd-reqs law) (xao-law-bwd-reqs law)))
+
+;; Print each built-in rewrite law's name or full compiled definition.
+(def xao-print-builtin-laws-loop (laws definitions) !io
+  (if (null laws)
+    0
+    (let ((law (car laws)))
+      (print (if definitions (format-sexp (xao-law-definition law)) (str (xao-law-name law))))
+      (xao-print-builtin-laws-loop (cdr laws) definitions))))
+
+;; Entrypoint for --list-builtin-laws and --list-builtin-law-definitions.
+(def xao-list-builtin-laws (definitions) !io
+  (xao-print-builtin-laws-loop (xao-builtin-laws) definitions))
+
+;; Construct the default CLI options map (iters=4, node-cap=250, lib-dirs=nil).
+(def xao-default-opts () -> xao-opts-map
+  (put (put (put (map) "iters" 4) "node-cap" 250) "lib-dirs" nil))
+
+;; Consume a required string option value during CLI argument parsing.
+(def xao-take-str ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag))
+    (xao-parse-args-loop (cdr rest) (put opts key (car rest)))))
+
+;; Consume a repeatable --lib-dir option value, preserving CLI order after reversing on use.
+(def xao-take-lib-dir ((flag str) (rest xao-str-list) (opts xao-opts-map)) -> (pair bool any)
+  (if (null rest)
+    (cons nil (cat "missing value for " flag))
+    (let ((prev (get opts "lib-dirs")))
+      (xao-parse-args-loop (cdr rest) (put opts "lib-dirs" (cons (car rest) prev))))))
+
+;; Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
+(def xao-take-uint ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
+  (if (null rest)
+    (cons nil (cat "missing integer value for " flag))
+    (let ((val (xao-parse-uint (car rest))))
+      (if (or (null val) (> val 1000000))
+        (cons nil (cat "invalid non-negative integer for " flag " (expected 0..1000000): " (car rest)))
+        (xao-parse-args-loop (cdr rest) (put opts key val))))))
+
+;; Parse alien-opt CLI flags and option arguments into an options map.
+(def xao-parse-args-loop ((args xao-str-list) (opts xao-opts-map)) -> (pair bool any)
+  (if (null args)
+    (cons t opts)
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h"))
+         (xao-parse-args-loop rest (put opts "help" t)))
+        ((equal a "--file")
+         (xao-take-str a rest opts "file"))
+        ((equal a "--out")
+         (xao-take-str a rest opts "out"))
+        ((equal a "--lib-dir")
+         (xao-take-lib-dir a rest opts))
+        ((equal a "--emit-lean-proof")
+         (xao-take-str a rest opts "emit-lean-proof"))
+        ((equal a "--laws")
+         (xao-take-str a rest opts "laws"))
+        ((equal a "--iters")
+         (xao-take-uint a rest opts "iters"))
+        ((equal a "--node-cap")
+         (xao-take-uint a rest opts "node-cap"))
+        ((equal a "--stats")
+         (xao-parse-args-loop rest (put opts "stats" t)))
+        ((equal a "--equiv-orig")
+         (xao-parse-args-loop rest (put opts "equiv-orig" t)))
+        ((equal a "--list-builtin-laws")
+         (xao-parse-args-loop rest (put opts "list-builtin-laws" t)))
+        ((equal a "--list-builtin-law-definitions")
+         (xao-parse-args-loop rest (put opts "list-builtin-law-definitions" t)))
+        ((equal a "--self-test-in")
+         (xao-take-str a rest opts "self-test-in"))
+        ((equal a "--self-test")
+         (xao-parse-args-loop rest (put opts "self-test" t)))
+        ((equal a "--")
+         (cons t opts))
+        (t
+         (cons nil (cat "unknown argument: " a)))))))
+
+;;; ============================================================================
+;;; Macro-call and import guard: alien-opt runs on pre-expansion source, so
+;;; macro arguments are unevaluated syntax and external imports can shadow any
+;;; built-in (via module exports or bundled top-level definitions). When any
+;;; import is unresolved or malformed, or a top-level macro call / macro-
+;;; generating macro (in this file or an imported one) could define or shadow
+;;; anything, alien-opt fails closed (rewritten=0, verified=0, no Lean proof).
+;;; Otherwise any def calling a known macro is kept verbatim: a placeholder is
+;;; optimized in its place and the original is restored by position.
+;;; ============================================================================
+
+;; Record a macro name in unqualified, module-qualified, and alias-qualified forms for the macro-call guard.
+(def xao-mg-add-macro ((name sym) mname alias (m xao-sym-set)) -> xao-sym-set
+  (let* ((m1 (put m name t))
+         (m2 (if (null mname) m1 (put m1 (sym (cat mname "/" (str name))) t))))
+    (if (null alias) m2 (put m2 (sym (cat alias "/" (str name))) t))))
+
+;; Collect all defmacro names defined directly or inside nested (module ...) forms.
+(def xao-mg-collect ((forms (list any)) mname alias (m xao-sym-set)) -> xao-sym-set
+  (if (null forms)
+    m
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'defmacro) (pairp (cdr f)) (symbolp (cadr f)))
+         (xao-mg-collect (cdr forms) mname alias (xao-mg-add-macro (cadr f) mname alias m)))
+        ((and (pairp f) (eq (car f) 'module) (xao-proper-list-p f))
+         (let* ((subm (if (and (pairp (cdr f)) (symbolp (cadr f)))
+                        (string-downcase (str (cadr f)))
+                        mname))
+                (sub-al (if (and (not (null mname)) (equal subm mname)) alias nil)))
+           (xao-mg-collect (cdr forms) mname alias (xao-mg-collect (cddr f) subm sub-al m))))
+        (t (xao-mg-collect (cdr forms) mname alias m))))))
+
+;; Collect defmacro names from an in-file `(module <target-mname> ...)` definition under both module and `:as` alias prefixes.
+(def xao-mg-collect-in-file-mod ((forms (list any)) (target-mname str) alias (m xao-sym-set)) -> xao-sym-set
+  (if (null forms)
+    m
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'module) (xao-proper-list-p f)
+               (pairp (cdr f)) (symbolp (cadr f)))
+        (let* ((subm (string-downcase (str (cadr f))))
+               (m1 (if (equal subm target-mname)
+                     (xao-mg-collect (cddr f) target-mname alias m)
+                     (xao-mg-collect-in-file-mod (cddr f) target-mname alias m))))
+          (xao-mg-collect-in-file-mod (cdr forms) target-mname alias m1))
+        (xao-mg-collect-in-file-mod (cdr forms) target-mname alias m)))))
+
+;; all (import ...) forms, recursing into (module ...) bodies
+(def xao-mg-imports ((forms (list any)) (acc (list any))) -> (list any)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'import)) (xao-mg-imports (cdr forms) (cons f acc)))
+        ((and (pairp f) (eq (car f) 'module) (xao-proper-list-p f))
+         (xao-mg-imports (cdr forms) (xao-mg-imports (cddr f) acc)))
+        (t (xao-mg-imports (cdr forms) acc))))))
+
+;; Check whether an imported module name is already defined inside the current source file.
+(def xao-mg-in-file-module-p ((forms (list any)) (mname str)) -> bool
+  (if (null forms)
+    nil
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (xao-proper-list-p f) (symbolp (cadr f)))
+         (or (equal (string-downcase (str (cadr f))) mname)
+             (xao-mg-in-file-module-p (cddr f) mname)
+             (xao-mg-in-file-module-p (cdr forms) mname)))
+        (t (xao-mg-in-file-module-p (cdr forms) mname))))))
+
+;; Return true if a string contains a '/' separator byte.
+(def xao-str-has-slash ((s str)) -> bool
+  (xao-str-has-slash-loop s 0))
+;; Byte-scan loop testing whether a string contains '/'.
+(def xao-str-has-slash-loop ((s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) nil)
+        ((fx= (at s i) 47) t)
+        (t (xao-str-has-slash-loop s (fx+ i 1)))))
+
+;; Probe candidate search roots in order for a validated module relative path, failing closed on stat I/O errors.
+(def xao-mg-find-mod-in-roots ((roots xao-str-list) (rel1 str) rel2) (!fs-ro !try)
+  (if (null roots)
+    nil
+    (let* ((root (car roots))
+           (p1 (xao-path-join root rel1))
+           (r1 (xao-mod-file-probe p1)))
+      (cond
+        ((eq r1 'err) 'err)
+        ((eq r1 t) p1)
+        ((not (null rel2))
+         (let* ((p2 (xao-path-join root rel2))
+                (r2 (xao-mod-file-probe p2)))
+           (cond
+             ((eq r2 'err) 'err)
+             ((eq r2 t) p2)
+             (t (xao-mg-find-mod-in-roots (cdr roots) rel1 rel2)))))
+        (t (xao-mg-find-mod-in-roots (cdr roots) rel1 rel2))))))
+
+;; Locate an external module file across entry-dir and --lib-dir roots using dotted-to-path mapping.
+(def xao-mg-find-mod-file ((roots xao-str-list) (raw-name str) (mname str)) (!fs-ro !try)
+  (let ((rel1 (xao-mod-name-to-relpath raw-name))
+        (rel2 (if (equal raw-name mname) nil (xao-mod-name-to-relpath mname))))
+    (xao-mg-find-mod-in-roots roots rel1 rel2)))
+
+;; Collect exported type declarations from an external imported module file (wrapped or bare) into `mod-tdecls`, returning `(ok-p . updated-mod-tdecls)`.
+(def- xao-collect-ext-mod-tdecls ((ext-forms (list any)) (mname str) mod-tdecls)
+  (let ((ar (xao-collect-and-validate-aliases-with ext-forms (map) mod-tdecls)))
+    (if (null (at ar 0))
+      (cons nil mod-tdecls)
+      (let* ((al (at ar 1))
+             (mt1 (at ar 2))
+             (seen (at ar 3)))
+        (if (xao-has-top-module-p ext-forms mname)
+          (cons t mt1)
+          (let* ((er (xao-collect-mod-body-exps ext-forms (map) nil))
+                 (exptm (xao-project-exported-tdecls-loop (map-keys seen) al (car er) (cdr er) (map))))
+            (cons t (put mt1 mname exptm))))))))
+
+;; Read and parse one imported module file, reusing a parse already made in this resolution (the same path is
+;; imported by many modules and the result depends only on the file): returns (vec ok-p forms pcache).
+(def- xao-mg-read-module ((path str) pcache) -> vec (!fs-ro !try)
+  (let ((hit (get-or pcache path nil)))
+    (if (not (null hit))
+      (vec t hit pcache)
+      (let ((rd (xa-try (lambda () (read-file path)))))
+        (if (not (eq (at rd 0) 'ok))
+          (vec nil nil pcache)
+          (let ((pr (xao-parse-program-raw (at rd 1))))
+            (if (null (car pr))
+              (vec nil nil pcache)
+              (vec t (cdr pr) (put pcache path (cdr pr))))))))))
+
+;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, exported module type declarations, and the module parse cache.
+(def- xao-mg-import-loop-t ((imps (list any)) (forms (list any)) (search-roots xao-str-list) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set) mod-tdecls pc) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set any any) (!fs-ro !try)
+  (if (null imps)
+    (values m unres mod-exps ext-top ext-strict visited mod-tdecls pc)
+    (let* ((imp (car imps))
+           (raw-name (if (and (pairp (cdr imp)) (symbolp (cadr imp)))
+                       (str (cadr imp))
+                       nil))
+           (mname (if (null raw-name) nil (string-downcase raw-name)))
+           (opts (if (and (not (null raw-name)) (xao-proper-list-p imp))
+                   (xao-parse-import-opts-strict (cddr imp) nil nil nil)
+                   (vec nil nil nil nil)))
+           (opts-ok (at opts 0))
+           (alias (at opts 1)))
+      (cond
+        ((or (null raw-name) (null opts-ok) (not (xao-valid-mod-name-p raw-name)))
+         (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc))
+        ((xao-mg-in-file-module-p forms mname)
+         (let ((m1 (xao-mg-collect-in-file-mod forms mname alias m)))
+           (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc)))
+        (t
+         (let ((path (xao-mg-find-mod-file search-roots raw-name mname)))
+           (if (or (null path) (eq path 'err))
+             (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc)
+             (let* ((rm (xao-mg-read-module path pc))
+                    (pc1 (at rm 2)))
+               (if (null (at rm 0))
+                 (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc1)
+                 (let* ((ext-forms (at rm 1))
+                        (m1 (xao-mg-collect ext-forms mname alias m)))
+                   (cond
+                     ((has visited path)
+                      (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc1))
+                     ((fx>= (len visited) 256)
+                      (xao-mg-import-loop-t (cdr imps) forms search-roots m1 t mod-exps ext-top ext-strict visited mod-tdecls pc1))
+                     (t
+                      (let ((vis1 (put visited path t))
+                            (sub-imps (xao-mg-imports ext-forms nil)))
+                        (bind (m2 unres2 me2 et2 es2 vis2 mt2 pc2)
+                          (xao-mg-import-loop-t sub-imps ext-forms search-roots m1 unres mod-exps ext-top ext-strict vis1 mod-tdecls pc1)
+                          (let* ((me3 (xao-collect-ext-mod-exports ext-forms mname me2))
+                                 (sc-ext (xao-mg-scan-toplevel ext-forms es2 m2))
+                                 (mtr (xao-collect-ext-mod-tdecls ext-forms mname mt2))
+                                 (es3 (or (car sc-ext) (null (car mtr))))
+                                 (m3 (cdr sc-ext))
+                                 (et-local (xao-apply-imports-in-body ext-forms me3 (xao-collect-top-shadow ext-forms (map))))
+                                 (et3 (xao-shadow-merge-op-only et2 et-local)))
+                            (xao-mg-import-loop-t (cdr imps) forms search-roots m3 unres2 me3 et3 es3 vis2 (cdr mtr) pc2))))))))))))))))
+
+;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, and visited paths.
+(def xao-mg-import-loop ((imps (list any)) (forms (list any)) (search-roots xao-str-list) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set)) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set) (!fs-ro !try)
+  (bind (m1 u1 me1 et1 es1 vis1 _mt1 _pc1)
+    (xao-mg-import-loop-t imps forms search-roots m unres mod-exps ext-top ext-strict visited (map) (map))
+    (values m1 u1 me1 et1 es1 vis1)))
+
+;; Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
+;; is also a case/cond/match clause or a binding named quote, and over-approximating only keeps more defs verbatim.
+(def xao-mg-walk ((stk (list any)) (macros any)) -> bool
+  (if (null stk)
+    nil
+    (let ((e (car stk)))
+      (cond
+        ((not (pairp e)) (xao-mg-walk (cdr stk) macros))
+        ((and (eq (car e) 'pack-dyn) (pairp (cdr e))) (xao-mg-walk (xao-mg-push-elems (cddr e) (cdr stk)) macros))
+        ((and (symbolp (car e)) (has macros (car e))) t)
+        (t (xao-mg-walk (xao-mg-push-elems e (cdr stk)) macros))))))
+
+;; Push proper list elements onto the macro-guard traversal stack.
+(def xao-mg-push-elems (l (stk (list any))) -> (list any)
+  (if (pairp l)
+    (xao-mg-push-elems (cdr l) (cons (car l) stk))
+    stk))
+
+;; Module form shape the optimizer recurses into (shared by the optimizer, the protect pass and the restore pass).
+(def xao-opt-module-form-p (f) -> bool
+  (and (pairp f) (eq (car f) 'module) (fx>= (xao-proper-list-len f) 2) (symbolp (cadr f))))
+
+;; Trait declaration shape `(trait (TraitName tyvar ...) member-spec ...)` (Wave-T9C, and the Wave-T15 N-ary and
+;; associated-type forms): recognized only so the form is kept verbatim and its method names shadow same-named
+;; builtins. Any other `trait` form makes the guarded entry keep the whole program verbatim.
+(def xao-opt-trait-form-p (f) -> bool
+  (xao-t15-trait-form-p f))
+
+;; Concrete impl shape `(impl (TraitName T1 ... Tn) member ...)` the optimizer recurses into (shared by the optimizer,
+;; defun counting, the protect pass and the restore pass); each implemented type may be any type name, builtins
+;; included, or a container application such as `(list i64)`. The Wave-T15 shared rule keeps it apart from the
+;; parameterized shape.
+(def xao-opt-impl-form-p (f) -> bool
+  (xao-t15-cimpl-form-p f))
+
+;; Recognize an implemented type in an impl header: a plain type name or a container application such as
+;; `(list i64)` or `(pair a b)`, never an empty or non-symbol-headed form.
+(def xao-impl-type-expr-ok-p (ty) -> bool
+  (or (xao-non-nil-sym-p ty)
+      (and (pairp ty) (xao-proper-list-p ty) (pairp (cdr ty)) (xao-non-nil-sym-p (car ty)))))
+
+;; Parameterized impl shape `(impl (a (b Trait ...) ...) (TraitName P1 ... Pn) member ...)`: the variable list (bare
+;; or trait-bounded) precedes the applied head. Recognized so its members optimize like a plain impl's while the
+;; variable list and head are reprinted verbatim; the Wave-T15 shared rule keeps it apart from the concrete shape.
+(def xao-opt-param-impl-form-p (f) -> bool
+  (xao-t15-pimpl-form-p f))
+
+;; Member forms of a recognized impl block: a parameterized impl carries its constraint list and applied head type
+;; before the members, a plain Wave-T9C impl only its `(Trait Type)` header.
+(def xao-impl-member-forms (f)
+  (if (xao-opt-param-impl-form-p f) (cdr (cddr f)) (cddr f)))
+
+;; Defun form shape the per-defun optimizer accepts, shared by the top-level branch, impl members and defun counting.
+(def xao-opt-defun-form-p (f) -> bool
+  (and (pairp f) (xao-defun-head-p (car f)) (fx>= (xao-proper-list-len f) 4)
+       (xao-fn-hdr-valid-p (cadr f)) (xao-proper-list-p (nth 2 f))))
+
+;; Def form the optimizer would rewrite whose tail mentions a known macro call, so it must be kept verbatim.
+(def xao-mg-guarded-def-p (f (macros any)) -> bool
+  (and (pairp f) (xao-defun-head-p (car f)) (fx>= (xao-proper-list-len f) 4)
+       (xao-fn-hdr-valid-p (cadr f)) (xao-proper-list-p (nth 2 f))
+       (xao-mg-walk (cdr (cddr f)) macros)))
+
+;; Swap each guarded def for a same-header placeholder with an atom body (never rewritten, still shadows its name);
+;; returns (values forms count). Nothing in-band marks it: the restore pass matches forms by position.
+(def xao-mg-protect-loop ((forms (list any)) (macros any) (acc (list any)) (n i64)) -> (values (list any) i64)
+  (if (null forms)
+    (values (reverse acc) n)
+    (let ((f (car forms)))
+      (cond
+        ((xao-opt-module-form-p f)
+         (bind (sub n2) (xao-mg-protect-loop (cddr f) macros nil n)
+           (xao-mg-protect-loop (cdr forms) macros (cons (cons 'module (cons (cadr f) sub)) acc) n2)))
+        ((xao-opt-impl-form-p f)
+         (bind (sub n2) (xao-mg-protect-loop (cddr f) macros nil n)
+           (xao-mg-protect-loop (cdr forms) macros (cons (cons 'impl (cons (cadr f) sub)) acc) n2)))
+        ((xao-opt-param-impl-form-p f)
+         (bind (sub n2) (xao-mg-protect-loop (cdr (cddr f)) macros nil n)
+           (xao-mg-protect-loop (cdr forms) macros
+             (cons (cons 'impl (cons (cadr f) (cons (nth 2 f) sub))) acc) n2)))
+        ((xao-mg-guarded-def-p f macros)
+         (xao-mg-protect-loop (cdr forms) macros (cons (list (car f) (cadr f) (nth 2 f) nil) acc) (fx+ n 1)))
+        (t (xao-mg-protect-loop (cdr forms) macros (cons f acc) n))))))
+
+;; Walk original and optimized forms in lockstep (the optimizer keeps form count and order), putting every guarded
+;; def back verbatim; returns (ok . forms), ok = nil on any shape mismatch so the caller can fail closed.
+(def xao-mg-restore-loop ((forms (list any)) (oforms (list any)) (macros any) (acc (list any))) -> (pair bool any)
+  (cond
+    ((null forms) (if (null oforms) (cons t (reverse acc)) (cons nil nil)))
+    ((not (pairp oforms)) (cons nil nil))
+    (t
+     (let ((f (car forms))
+           (of (car oforms)))
+       (cond
+         ((xao-opt-module-form-p f)
+          (if (and (pairp of) (eq (car of) 'module) (pairp (cdr of)) (equal (cadr of) (cadr f)))
+            (let ((sub (xao-mg-restore-loop (cddr f) (cddr of) macros nil)))
+              (if (car sub)
+                (xao-mg-restore-loop (cdr forms) (cdr oforms) macros
+                  (cons (cons 'module (cons (cadr f) (cdr sub))) acc))
+                sub))
+            (cons nil nil)))
+         ((xao-opt-impl-form-p f)
+          (if (and (pairp of) (eq (car of) 'impl) (pairp (cdr of)) (equal (cadr of) (cadr f)))
+            (let ((sub (xao-mg-restore-loop (cddr f) (cddr of) macros nil)))
+              (if (car sub)
+                (xao-mg-restore-loop (cdr forms) (cdr oforms) macros
+                  (cons (cons 'impl (cons (cadr f) (cdr sub))) acc))
+                sub))
+            (cons nil nil)))
+         ((xao-opt-param-impl-form-p f)
+          (if (and (pairp of) (eq (car of) 'impl) (fx>= (xao-proper-list-len of) 3)
+                   (equal (cadr of) (cadr f)) (equal (nth 2 of) (nth 2 f)))
+            (let ((sub (xao-mg-restore-loop (cdr (cddr f)) (cdr (cddr of)) macros nil)))
+              (if (car sub)
+                (xao-mg-restore-loop (cdr forms) (cdr oforms) macros
+                  (cons (cons 'impl (cons (cadr f) (cons (nth 2 f) (cdr sub)))) acc))
+                sub))
+            (cons nil nil)))
+         ((xao-mg-guarded-def-p f macros)
+          (xao-mg-restore-loop (cdr forms) (cdr oforms) macros (cons f acc)))
+         (t (xao-mg-restore-loop (cdr forms) (cdr oforms) macros (cons of acc))))))))
+
+;; Top-level forms that can only define/declare something by themselves.  ANY other top-level form is a
+;; macro call (or unknown form) that may itself generate defmacro/def forms alien-opt cannot see, so the whole file
+;; then falls back to strict mode (every call head must be a core form/builtin or defined by a literal def here).
+(def xao-mg-decl-head-p ((hd sym)) -> bool
+  (or (xao-defun-head-p hd) (eq hd 'defmacro) (eq hd 'defstruct) (eq hd 'struct) (eq hd 'data) (eq hd 'newtype)
+      (eq hd 'type) (eq hd 'module) (eq hd 'import) (eq hd 'export)
+      (eq hd 'trait) (eq hd 'impl)))
+
+;; Test whether a form mentions a given symbol anywhere in its tree, vectors included (used to spot macro-generating
+;; macros).
+(def xao-mg-mentions-p ((stk (list any)) (sym sym)) -> bool
+  (if (null stk)
+    nil
+    (let ((e (car stk)))
+      (cond
+        ((pairp e) (xao-mg-mentions-p (cons (car e) (cons (cdr e) (cdr stk))) sym))
+        ((vecp e) (xao-mg-mentions-p (xao-push-vec-elems e (fx- (len e) 1) (cdr stk)) sym))
+        ((eq e sym) t)
+        (t (xao-mg-mentions-p (cdr stk) sym))))))
+
+;; Every symbol atom under the forms, vectors included (an unquote inside a quasiquoted #(...) is code), is a possible
+;; generated macro name.
+(def xao-mg-add-atoms ((stk (list any)) (m xao-sym-set)) -> xao-sym-set
+  (if (null stk)
+    m
+    (let ((e (car stk)))
+      (cond
+        ((pairp e) (xao-mg-add-atoms (cons (car e) (cons (cdr e) (cdr stk))) m))
+        ((vecp e) (xao-mg-add-atoms (xao-push-vec-elems e (fx- (len e) 1) (cdr stk)) m))
+        ((and (symbolp e) (not (null e))) (xao-mg-add-atoms (cdr stk) (put m e t)))
+        (t (xao-mg-add-atoms (cdr stk) m))))))
+
+;; Returns (cons strict-p macro-map). A form headed by a known macro is a macro call even when its name is a declaration
+;; keyword the compiler does not reserve for macros (`type`), so it makes the file strict.
+(def xao-mg-scan-toplevel ((forms (list any)) (strict bool) (m xao-sym-set)) -> (pair bool xao-sym-set)
+  (if (null forms)
+    (cons strict m)
+    (let ((f (car forms)))
+      (cond
+        ((not (pairp f)) (xao-mg-scan-toplevel (cdr forms) strict m))
+        ((and (symbolp (car f)) (eq (car f) 'module) (xao-proper-list-p f))
+         (let ((r (xao-mg-scan-toplevel (cddr f) strict m)))
+           (xao-mg-scan-toplevel (cdr forms) (car r) (cdr r))))
+        ((and (symbolp (car f)) (eq (car f) 'impl) (not (has m (car f))) (xao-proper-list-p f))
+         (let ((r (xao-mg-scan-toplevel (xao-t15-drop-assoc-bindings (xao-impl-member-forms f)) strict m)))
+           (xao-mg-scan-toplevel (cdr forms) (car r) (cdr r))))
+        ((and (symbolp (car f)) (xao-mg-decl-head-p (car f)) (not (has m (car f))))
+         (xao-mg-scan-toplevel (cdr forms)
+           (or strict (and (eq (car f) 'defmacro) (xao-mg-mentions-p (list (cdr f)) 'defmacro)))
+           m))
+        (t (xao-mg-scan-toplevel (cdr forms) t (xao-mg-add-atoms (list f) m)))))))
+
+;; Count valid defun forms at top level and inside modules and impls, parameterized impls included (for fail-closed
+;; stats when imports are unresolved).
+(def xao-count-defuns ((forms (list any)) (acc i64)) -> i64
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'module) (fx>= (xao-proper-list-len f) 2) (symbolp (cadr f)))
+         (xao-count-defuns (cdr forms) (xao-count-defuns (cddr f) acc)))
+        ((xao-opt-impl-form-p f)
+         (xao-count-defuns (cdr forms) (xao-count-defuns (cddr f) acc)))
+        ((xao-opt-param-impl-form-p f)
+         (xao-count-defuns (cdr forms) (xao-count-defuns (cdr (cddr f)) acc)))
+        ((xao-opt-defun-form-p f)
+         (xao-count-defuns (cdr forms) (fx+ acc 1)))
+        (t (xao-count-defuns (cdr forms) acc))))))
+
+;; Resolve imports across dir and repeatable lib-dirs once for the guard and the ->> check:
+;; #(macros unresolved-p mod-exports ext-top-shadow ext-strict-p mod-tdecls).
+(def xao-mg-resolve ((forms (list any)) (dir str) (lib-dirs xao-str-list)) -> vec (!fs-ro !try)
+  (let ((m0 (xao-mg-collect forms nil nil (map)))
+        (me0 (xao-collect-mod-exports-with-imps forms (xao-collect-mod-exports forms (map)))))
+    (bind (m1 unres mod-exps ext-top ext-strict _vis mod-tdecls _pc)
+      (xao-mg-import-loop-t (xao-mg-imports forms nil) forms (cons dir lib-dirs) m0 nil me0 (map) nil (map) (map) (map))
+      (vec m1 unres mod-exps ext-top ext-strict mod-tdecls))))

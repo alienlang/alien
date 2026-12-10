@@ -1,0 +1,217 @@
+;; regress: modes=o1,noa64
+;; Opus-2 R63 live gate for the R62 findings and the Wave-T14-6 reconciliation, at every tier: -O1, and -O1, -O2,
+;; GC64K and AArch64 (qemu) under `--check-contracts`, then alien-eval without and with `--check-contracts`. The
+;; regress harness passes no flags, so this case drives `./build/alien` and `./build/alien-eval` itself:
+;; - R62 HIGH-1: alien-eval read the holes of a vector template `` `#(,y) `` as data, so a free `y`, a captured
+;;   `even-p`, a self-naming alias and a captured trait contract passed every static check (the compiler rejects any
+;;   `#(...)` in a refinement predicate as a forbidden internal op).
+;; - R62 MED-1: list tails read as forms: `(list quasiquote (lambda ...))` hid a refined lambda and a typed `let`, whose
+;;   check marker was then never lowered ("Unbound variable: __xa_contract_assert").
+;; - R62 MED-2: a carried trait contract reading `even-p` by value was captured by an impl parameter `even-p`.
+;; - R62 MED-3: a refinement binder naming a type parameter of its scope is an arity error at every depth, in returns
+;;   and trait or impl signatures too, while a generic struct's parameter is no type parameter of a plain definition.
+;; - R62 LOW-1: an impl return keeps the trait's signature predicate exactly; a restated one is still enforced.
+;; - Wave-T14-6: typed `let` / `bind` inline refinements, trait `(values ...)` returns and the hygiene of the new
+;;   positions (`let` binders, `(? T)` returns) behave alike in every build and in alien-eval.
+
+;; Case table: a name, a program and seven expectations, one per tier (O1, O1+CC, O2+CC, GC64K+CC, AArch64+CC,
+;; alien-eval, alien-eval+CC). `=V` is a whole output line, `*` is not checked (alien-eval models no lambda
+;; guard), `A||B` accepts either substring, and anything else is a substring of the output.
+(def- r63-cases () -> (list (list str))
+  (list
+    (list "spine-let"
+      "(type Port (i64 p (> p 0)))
+(def g ((x i64)) -> i64 (let ((quasiquote 1)) (car (cdr (list quasiquote (let (((y Port) x)) y))))))
+(def main () -> i64 (g 0))"
+      "=0" "let binder y failed refinement check" "let binder y failed refinement check" "let binder y failed refinement check"
+      "let binder y failed refinement check" "=0" "Contract violation (let) in let")
+    (list "spine-lam"
+      "(def main () -> i64 (let ((quasiquote 1)) (funcall (car (cdr (list quasiquote (lambda ((x (i64 p (> p 0)))) -> i64 x)))) -5)))"
+      "lambda parameter x failed refinement check" "lambda parameter x failed refinement check" "lambda parameter x failed refinement check" "lambda parameter x failed refinement check"
+      "lambda parameter x failed refinement check" "*" "*")
+    (list "let-inline"
+      "(def f ((y i64)) -> i64 (let (((z (i64 p (> p 0))) y)) z))
+(def g ((y i64)) -> i64 (bind ((z (i64 p (> p 0))) (w i64)) (values y 1) (+ z w)))
+(def main () -> i64 (+ (f 0) (g 4)))"
+      "=5" "let binder z failed refinement check" "let binder z failed refinement check" "let binder z failed refinement check"
+      "let binder z failed refinement check" "=5" "Contract violation (let) in let")
+    (list "bind-inline"
+      "(def f ((y i64)) -> i64 (let (((z (i64 p (> p 0))) y)) z))
+(def g ((y i64)) -> i64 (bind ((z (i64 p (> p 0))) (w i64)) (values y 1) (+ z w)))
+(def main () -> i64 (+ (f 3) (g 0)))"
+      "=4" "bind binder z failed refinement check" "bind binder z failed refinement check" "bind binder z failed refinement check"
+      "bind binder z failed refinement check" "=4" "Contract violation (bind) in bind")
+    (list "trait-values"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(trait (C a) (mk ((x a)) -> (values Even i64)))
+(impl (C i64) (def mk ((x i64)) -> (values i64 i64) (values x 1)))
+(def main () -> i64 (bind (a b) (mk 3) (+ a b)))"
+      "=4" "Contract violation: ensures in __xat_impl_c_i64_mk" "Contract violation: ensures in __xat_impl_c_i64_mk" "Contract violation: ensures in __xat_impl_c_i64_mk"
+      "Contract violation: ensures in __xat_impl_c_i64_mk" "=4" "Contract violation (ensures) in mk")
+    (list "trait-default-values"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(trait (C a) (mk ((x a)) -> i64) (def two ((x a)) -> (values i64 Even) (values 1 (mk x))))
+(impl (C i64) (def mk ((x i64)) -> i64 x))
+(def main () -> i64 (bind (a b) (two 3) (+ a b)))"
+      "=4" "Contract violation: ensures in __xat_impl_c_i64_two" "Contract violation: ensures in __xat_impl_c_i64_two" "Contract violation: ensures in __xat_impl_c_i64_two"
+      "Contract violation: ensures in __xat_impl_c_i64_two" "=4" "Contract violation (ensures) in two")
+    (list "tp-implicit-param"
+      "(struct (Box E) (v E))
+(type Pos (i64 q (> q 0)))
+(def f ((x (i64 E (> E 0)))) -> i64 x)
+(def main () -> i64 (+ (box-v (make-box 1)) (f 0)))"
+      "=1" "Contract violation: requires in f" "Contract violation: requires in f" "Contract violation: requires in f"
+      "Contract violation: requires in f" "=1" "Contract violation (requires) in f")
+    (list "tp-implicit-let"
+      "(struct (Box E) (v E))
+(type Pos (i64 q (> q 0)))
+(def h ((x i64)) -> i64 (let (((y (i64 E (> E 0))) x)) y))
+(def main () -> i64 (+ (box-v (make-box 1)) (h 0)))"
+      "=1" "let binder y failed refinement check" "let binder y failed refinement check" "let binder y failed refinement check"
+      "let binder y failed refinement check" "=1" "Contract violation (let) in let")
+    (list "trait-funcall"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(trait (C a) (mk ((x a) (g (fn (i64) bool))) -> i64 (requires (funcall even-p 3))))
+(impl (C i64) (def mk ((x i64) (even-p (fn (i64) bool))) -> i64 1))
+(def main () -> i64 (mk 1 (lambda ((n i64)) -> bool t)))"
+      "references even-p, which an impl parameter of the same name shadows there" "references even-p, which an impl parameter of the same name shadows there" "references even-p, which an impl parameter of the same name shadows there" "references even-p, which an impl parameter of the same name shadows there"
+      "references even-p, which an impl parameter of the same name shadows there" "references even-p, which an impl parameter of the same name shadows there" "references even-p, which an impl parameter of the same name shadows there")
+    (list "qq-vec-trait"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(trait (C a) (mk ((x a) (y i64)) -> i64 (requires (at `#(,(even-p y)) 0))))
+(impl (C i64) (def mk ((x i64) (even-p i64)) -> i64 even-p))
+(def main () -> i64 (mk 1 4))"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||calls even-p, which an impl parameter" "Forbidden internal compiler op in user code: __xa_vec_lit||calls even-p, which an impl parameter" "Forbidden internal compiler op in user code: __xa_vec_lit||calls even-p, which an impl parameter" "Forbidden internal compiler op in user code: __xa_vec_lit||calls even-p, which an impl parameter"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||calls even-p, which an impl parameter" "calls even-p, which an impl parameter of the same name shadows there" "calls even-p, which an impl parameter of the same name shadows there")
+    (list "qq-vec-free"
+      "(type Big (i64 p (> p (at `#(,y) 0))))
+(def f ((x Big) (y i64)) -> i64 x)
+(def main () -> i64 (f 5 -100))"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||references free variable y" "Forbidden internal compiler op in user code: __xa_vec_lit||references free variable y" "Forbidden internal compiler op in user code: __xa_vec_lit||references free variable y" "Forbidden internal compiler op in user code: __xa_vec_lit||references free variable y"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||references free variable y" "references free variable y" "references free variable y")
+    (list "qq-vec-hyg"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (at `#(,(even-p p)) 0)))
+(def f ((x Even) (even-p (fn (i64) bool))) -> i64 x)
+(def main () -> i64 (f 3 (lambda ((n i64)) -> bool t)))"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||def f calls even-p" "Forbidden internal compiler op in user code: __xa_vec_lit||def f calls even-p" "Forbidden internal compiler op in user code: __xa_vec_lit||def f calls even-p" "Forbidden internal compiler op in user code: __xa_vec_lit||def f calls even-p"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||def f calls even-p" "def f calls even-p, which a local binding of the same name shadows there" "def f calls even-p, which a local binding of the same name shadows there")
+    (list "qq-vec-self"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (and (even-p p) (> (len `(a #(,(lambda ((z Even)) -> i64 z)))) 0))))
+(def f ((x Even)) -> i64 x)
+(def main () -> i64 (f 4))"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||may not name the refined type alias even" "Forbidden internal compiler op in user code: __xa_vec_lit||may not name the refined type alias even" "Forbidden internal compiler op in user code: __xa_vec_lit||may not name the refined type alias even" "Forbidden internal compiler op in user code: __xa_vec_lit||may not name the refined type alias even"
+      "Forbidden internal compiler op in user code: __xa_vec_lit||may not name the refined type alias even" "may not name the refined type alias even" "may not name the refined type alias even")
+    (list "impl-ret2"
+      "(trait (C a) (mk ((x a)) -> i64))
+(impl (C i64) (def mk ((x i64)) -> (i64 (> result 0)) x))
+(def main () -> i64 (mk -5))"
+      "Impl error: method mk of trait c for i64 must return i64" "Impl error: method mk of trait c for i64 must return i64" "Impl error: method mk of trait c for i64 must return i64" "Impl error: method mk of trait c for i64 must return i64"
+      "Impl error: method mk of trait c for i64 must return i64" "Impl error: method mk of trait c for i64 must return i64" "Impl error: method mk of trait c for i64 must return i64")
+    (list "impl-ret2-restated"
+      "(trait (C a) (mk ((x a)) -> (i64 (> result 0))))
+(impl (C i64) (def mk ((x i64)) -> (i64 (> result 0)) x))
+(def main () -> i64 (mk -5))"
+      "=-5" "Contract violation: ensures in __xat_impl_c_i64_mk" "Contract violation: ensures in __xat_impl_c_i64_mk" "Contract violation: ensures in __xat_impl_c_i64_mk"
+      "Contract violation: ensures in __xat_impl_c_i64_mk" "=-5" "Contract violation (ensures) in mk")
+    (list "tp-def-ret"
+      "(def (f E) ((x E)) -> (i64 E (> E 0)) 1)
+(def main () -> i64 (f 3))"
+      "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2"
+      "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2")
+    (list "tp-trait-ret"
+      "(trait (C a) (m ((x a)) -> (i64 a (> a 0))))
+(impl (C i64) (def m ((x i64)) -> i64 x))
+(def main () -> i64 (m 3))"
+      "must return (i64 i64 (> i64 0))" "must return (i64 i64 (> i64 0))" "must return (i64 i64 (> i64 0))" "must return (i64 i64 (> i64 0))"
+      "must return (i64 i64 (> i64 0))" "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2")
+    (list "tp-pimpl-ret"
+      "(trait (C a) (m ((x a)) -> i64))
+(impl ((a C)) (C (list a)) (def m ((x (list a))) -> (i64 a (> a 0)) 1))
+(impl (C i64) (def m ((x i64)) -> i64 x))
+(def main () -> i64 (m (list 3)))"
+      "for (list a) must return i64" "for (list a) must return i64" "for (list a) must return i64" "for (list a) must return i64"
+      "for (list a) must return i64" "Type i64 expects 0 type arguments, got 2" "Type i64 expects 0 type arguments, got 2")
+    (list "let-hyg-nested"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((k i64)) -> i64 (let ((even-p 5)) (let (((x Even) 4)) (+ x even-p))))
+(def main () -> i64 (f 1))"
+      "let binder x calls even-p, which a local binding of the same name shadows there" "let binder x calls even-p, which a local binding of the same name shadows there" "let binder x calls even-p, which a local binding of the same name shadows there" "let binder x calls even-p, which a local binding of the same name shadows there"
+      "let binder x calls even-p, which a local binding of the same name shadows there" "let binder x calls even-p, which a local binding of the same name shadows there" "let binder x calls even-p, which a local binding of the same name shadows there")
+    (list "opt-ret-hyg"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((even-p (fn (i64) bool))) -> (? Even) 3)
+(def main () -> i64 (f (lambda ((n i64)) -> bool t)))"
+      "def f calls even-p, which a local binding of the same name shadows there" "def f calls even-p, which a local binding of the same name shadows there" "def f calls even-p, which a local binding of the same name shadows there" "def f calls even-p, which a local binding of the same name shadows there"
+      "def f calls even-p, which a local binding of the same name shadows there" "def f calls even-p, which a local binding of the same name shadows there" "def f calls even-p, which a local binding of the same name shadows there")
+    (list "let-sibling-ok"
+      "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((k i64)) -> i64 (let (((x Even) 4) (even-p 5)) (+ x even-p)))
+(def g ((k i64)) -> i64 (let (((x Even) k)) x))
+(def main () -> i64 (+ (f 1) (g 3)))"
+      "=12" "let binder x failed refinement check" "let binder x failed refinement check" "let binder x failed refinement check"
+      "let binder x failed refinement check" "=12" "Contract violation (let) in let")))
+
+;; stdout plus stderr of one subprocess run.
+(def- r63-out ((argv (list str))) -> str !exec
+  (let ((r (sys-exec argv "")))
+    (cat (cadr r) (nth 2 r))))
+
+;; The command line of tier `i` (see `r63-cases`) on the program at `p`.
+(def- r63-argv ((i i64) (p str)) -> (list str)
+  (cond
+    ((fx= i 0) (list "./build/alien" "--file" p "--run" "main"))
+    ((fx= i 1) (list "./build/alien" "--file" p "--check-contracts" "--run" "main"))
+    ((fx= i 2) (list "./build/alien" "--file" p "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 3) (list "./build/alien" "--file" p "--gc-size" "65536" "--check-contracts" "--run" "main"))
+    ((fx= i 4) (list "./build/alien" "--file" p "--target" "aarch64-linux" "-O2" "--check-contracts" "--run" "main"))
+    ((fx= i 5) (list "./build/alien-eval" "--eval-file" p "--call" "main"))
+    (t (list "./build/alien-eval" "--check-contracts" "--eval-file" p "--call" "main"))))
+
+;; True when `needle` occurs in `hay`.
+(def- r63-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when the output `out` of one tier meets its expectation `e` (see `r63-cases`).
+(def- r63-meets-p ((out str) (e str)) -> bool
+  (let ((k (string-find e "||" 0)))
+    (cond
+      ((equal e "*") t)
+      ((and (> (len e) 0) (string-eq-at e 0 "=")) (r63-has (cat "\n" out) (cat "\n" (cat (sub e 1 (len e)) "\n"))))
+      ((< k 0) (r63-has out e))
+      (t (or (r63-has out (sub e 0 k)) (r63-has out (sub e (+ k 2) (len e))))))))
+
+;; True when `qemu-aarch64` is on the host, so the AArch64 tier runs instead of a reported skip.
+(def- r63-qemu-p () -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v qemu-aarch64 >/dev/null 2>&1") "")) 0))
+
+;; Labels `name/T<i>` of the tiers from `i` on of one case whose output misses its expectation, pushed onto `acc`.
+(def- r63-tier-fails ((c (list str)) (p str) (q bool) (i i64) (acc (list str))) -> (list str) (!io !fs !exec)
+  (cond
+    ((fx> i 6) acc)
+    ((or (and (fx= i 4) (not q)) (equal (nth (+ i 2) c) "*")) (r63-tier-fails c p q (+ i 1) acc))
+    ((r63-meets-p (r63-out (r63-argv i p)) (nth (+ i 2) c)) (r63-tier-fails c p q (+ i 1) acc))
+    (t (r63-tier-fails c p q (+ i 1) (cons (cat (car c) (cat "/T" (str i))) acc)))))
+
+;; Every failing `name/T<i>` label of the cases `cs`, each program written to `p` before its tiers run.
+(def- r63-all-fails ((cs (list (list str))) (p str) (q bool) (acc (list str))) -> (list str) (!io !fs !exec)
+  (if (null cs)
+    (reverse acc)
+    (let ((_w (write-file p (nth 1 (car cs)))))
+      (r63-all-fails (cdr cs) p q (r63-tier-fails (car cs) p q 0 acc)))))
+
+;; Runs every case at every tier and returns `(all-passed failing-labels)`.
+(def main () -> (list any) (!io !fs !exec !try)
+  (let* ((stamp (str (sys-time-ns)))
+         (p (cat "/tmp/alien_opus2_r63_live_" (cat stamp ".aln")))
+         (q (r63-qemu-p))
+         (_sk (if q t (print "[SKIP] opus2_r63_ref_live AArch64 tier: qemu-aarch64 not found")))
+         (fails (r63-all-fails (r63-cases) p q nil))
+         (_r (xa-try (lambda () (sys-unlink p)))))
+    (list (null fails) fails)))

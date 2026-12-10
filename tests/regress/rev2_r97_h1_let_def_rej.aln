@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R96 HIGH-1: `(let () (def mb/pub ...))` at top level skipped the authorization of qualified definitions, so
+;; alien-eval replaced module mb's exported `pub` (main printed (0 99)); a nested `def` is an unbound call now.
+(module mb (export pub b-get) (def pub (x) 1) (def b-get () (pub 0)))
+(import mb)
+(let () (def mb/pub (x) 99))
+(def main () (list 0 (b-get)))

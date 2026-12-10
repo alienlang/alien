@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: lambda parameter and return record guards are inlined (no predicate reference) and catch a
+;; forged map at runtime, also under --no-typecheck.
+(def forge (x) x)
+(def chk (f v) !try (let ((r (xa-try (lambda () (funcall f (forge v)))))) (if (eq (vec-ref r 0) 'ok) (vec-ref r 1) 'trap)))
+(def main () !try
+  (let ((pf (lambda ((r (record (:a i64) (:b :opt (record (:c str)))))) (get r ':a)))
+        (rf (lambda (x) -> (record (:a i64)) x)))
+    (list (chk pf (map ':a 1)) (chk pf (map ':a 1 ':b (map ':c "s"))) (chk pf (map ':a 1 ':b (map ':c 2)))
+          (chk pf (map ':a 1 ':x 0)) (len (chk rf (map ':a 1))) (chk rf (map ':a "no")))))

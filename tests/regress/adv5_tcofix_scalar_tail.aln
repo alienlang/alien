@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; M1: a declared-single-return function tail-calling an undeclared callee that provably returns one value keeps the tail jump (3,000,000-deep mutual recursion); a callee that may return several values is still truncated
+(def ft ((n i64)) -> i64 (if (= n 0) 0 (gu (- n 1))))
+(def gu (n) (if (= n 0) 1 (ft (- n 1))))
+(def a3 ((n i64)) -> any (if (= n 0) (values 1 2) (b3 (- n 1))))
+(def b3 (n) (if (= n 0) (values 5 6) (a3 (- n 1))))
+(def a4 ((n i64)) -> any (c4 n))
+(def c4 (n) (funcall (lambda (m) (values m 9)) n))
+(def a5 ((n i64)) -> any (d5 n))
+(def d5 (n) (if (= n 0) (values 7 8) (e5 n)))
+(def e5 (n) (values n n))
+(def main ()
+  (list (ft 3000000)
+        (mv-let (x y) (a3 10) (list x y))
+        (mv-let (x y) (a3 11) (list x y))
+        (mv-let (x y) (a4 3) (list x y))
+        (mv-let (x y) (a5 0) (list x y))
+        (mv-let (x y) (a5 2) (list x y))))

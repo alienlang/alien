@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; A real field accessor of a top-level 1-field struct referencing an imported type still conflicts with an
+;; unqualified import of the same name.
+(module a
+  (export Score)
+  (type Score i64))
+(module b
+  (export wrap-x)
+  ;; Collides with Wrap's real `wrap-x` accessor.
+  (def wrap-x () 99))
+(import a)
+(import b)
+(struct Wrap (x Score))
+
+;; Never reached: compilation must fail.
+(def main () (wrap-x (make-wrap 7)))

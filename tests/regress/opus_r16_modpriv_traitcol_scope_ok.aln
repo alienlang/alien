@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Opus 5ecd84c6 MEDIUM): no capture without a call: a module may define a function named like a top-level
+;; trait method it never calls, import it qualified next to the method, or declare its own trait with that method.
+(trait (Foo a) (bar ((x a)) -> i64))
+(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
+(module mb (export bar) (def bar ((x i64)) -> i64 (+ x 100)))
+(module mc (export f) (import mb :as b) (def f () -> i64 (+ (bar 5) (b/bar 5))))
+(module md
+  (export g)
+  (trait (Baz a) (bar ((x a)) -> i64))
+  (impl (Baz bool) (def bar ((x bool)) -> i64 (if x 7 8)))
+  (def g () -> i64 (bar t)))
+(import mc)
+(import md :as d)
+(def main () -> (list i64) (list (f) (d/g) (bar 5)))

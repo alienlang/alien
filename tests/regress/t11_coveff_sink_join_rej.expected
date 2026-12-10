@@ -1,0 +1,1 @@
+COMPILE-ERROR: branches disagree on the invariant effect argument () vs !io

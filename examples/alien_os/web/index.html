@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; require-trusted-types-for 'script'" />
+  <meta name="referrer" content="no-referrer" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>AlienOS: Zero-Server WebAssembly Microkernel Demo</title>
+  <link rel="stylesheet" href="./os_demo.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>AlienOS</h1>
+      <span class="badge">wasm32-web · pure Alien microkernel · 0 server</span>
+    </div>
+    <div id="stats-bar" class="stats-bar">Booting alien_os.wasm...</div>
+  </header>
+
+  <section class="scenarios" aria-label="Interactive scenarios">
+    <button class="danger" data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-recover;; cap ks-mint;; cap ks-commit export.log;; cap vtpm-lab;; cap status">V2.1 vTPM CRB + AOSKBLK1 Attack Lab</button>
+    <button data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-recover;; cap ks-mint;; cap ks-commit export.log;; cap aosw-audit">AOSW1: Whole-OS Audit (20 Roots)</button>
+    <button class="danger" data-tab="capstone" data-cmds="cap vtpm-boot;; cap aosw-neg;; cap status">AOSW1: Negative Probes (ERR_WOS_*)</button>
+    <button data-tab="capstone" data-cmds="cap boot;; cap consent sunset 450;; cap export h1 10.42.0.1 alien-pic;; cap status">Capstone V2: Boot + Consent + LAN Export</button>
+    <button class="danger" data-tab="capstone" data-cmds="cap boot;; cap consent sunset 100;; cap consent sunset 450;; cap export h1 169.254.169.254 alien-pic;; cap export h1 10.42.0.1 alien-ai;; cap export h1 10.42.0.1 alien-pic;; cap export h1 10.42.0.1 alien-pic;; cap consent secret 450;; cap export h2 10.42.0.1 alien-pic;; cap status">Capstone V2: Replay / SSRF / Secret-Class-2 Attacks</button>
+    <button data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-mint;; cap ks-seal export.log;; cap ks-commit export.log;; cap status">Capstone V2.1: vTPM S0..S6 + KeystoreCap + AOSKBLK1 CoW</button>
+    <button class="danger" data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-mint;; cap ks-commit export.log;; cap neg-rollback 1;; cap neg-unseal alien-pic;; cap ks-mint alien-pic;; cap status">Capstone V2.1: NEG-11 Rollback + NEG-12 Unseal/Mint Attacks</button>
+    <button data-tab="frames" data-cmds="uam-demo">Linear IPC + UAM Trap</button>
+    <button class="danger" data-tab="domains" data-cmds="crash nic">Crash NIC Driver (Supervisor Restart)</button>
+    <button data-tab="caps" data-cmds="grant c1 sandbox 3;; check-cap c8 2;; revoke-obj o1;; check-cap c8 1">Cap Attenuation + O(1) Revoke-All</button>
+    <button data-tab="domains" data-cmds="write /etc/motd sandbox pwned;; cat /etc/motd sandbox">Sandbox Write Denied (Cap Check)</button>
+    <button data-tab="audit" data-cmds="mir-demo jtbl-ok;; mir-demo jtbl-test-ri;; mir-demo rt-pal-mprotect;; mir-demo staged-overrun">MIR V1 Policy Simulation</button>
+    <button data-tab="caps" data-cmds="apps;; run app-cat;; run app-pipe;; run app-monitor 25">SDK Apps (os: cat, pipe, monitor)</button>
+    <button data-tab="domains" data-cmds="reset">Reboot OS</button>
+  </section>
+
+  <main class="main-grid">
+    <section class="terminal-pane">
+      <div id="term-output" class="term-output"></div>
+      <div class="term-input-row">
+        <span class="prompt">alien-os&gt;</span>
+        <input id="cmd-input" type="text" placeholder="Type 'help' or 'cap aosw-audit'" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="send" />
+        <button id="cmd-send" type="button" class="cmd-send" aria-label="Run command">Run</button>
+      </div>
+    </section>
+
+    <aside class="inspector-pane">
+      <nav class="tabs">
+        <button class="active" data-tab="domains">Domains &amp; FS</button>
+        <button data-tab="capstone">Capstone V2.1</button>
+        <button data-tab="caps">Capabilities</button>
+        <button data-tab="frames">Frames &amp; IPC</button>
+        <button data-tab="audit">Audit Log</button>
+      </nav>
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
+  </main>
+
+  <script type="module" src="./os_demo.mjs"></script>
+</body>
+</html>

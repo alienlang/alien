@@ -1,0 +1,1 @@
+(t t t t t t t t "reg.txt" nil nil nil t t "missing_target.txt" "line1\n" "line1\nline2\n" t "line1\nline2\nline3\n" t t t t t t 4095 t t t #(err "Expected string\n") #(err "Expected string\n") #(err "File I/O error\n") #(err "File I/O error\n") nil nil nil nil t #(err "File I/O error\n") #(err "File I/O error\n"))

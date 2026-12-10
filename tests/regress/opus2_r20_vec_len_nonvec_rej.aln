@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; vec-len on a statically known string must be rejected instead of compiling to a guaranteed runtime failure.
+
+;; Asks a string for its flat-vector length.
+(def- str-len ((s str)) -> i64 (vec-len s))
+
+;; Typed entry with a parameterized annotation so the generic checker runs in every mode.
+(def main () -> (list i64) (list (str-len "abc")))

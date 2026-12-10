@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 HIGH-2) negative space: a binder spec naming its own binder, an earlier `let*` binder, another `bind`
+;; variable or a lambda parameter, and a lambda spec calling a function, read nothing from the use site.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Ok1 (i64 p (= (let (((a (i64 q (= q p))) p)) a) p)))
+(type Ok2 (i64 p (= (let* ((k p) ((a (i64 q (= q k))) k)) a) p)))
+(type Ok3 (i64 p (= (bind ((a (i64 q (> q b))) b) (values p 0) a) p)))
+(type Ok4
+  (i64 p
+    (= ((lambda ((a (? (i64 q (even-p q))))) -> (? (i64 r (= r a))) a) p) p)))
+(def f ((x Ok1) (y Ok2) (z Ok3) (w Ok4)) -> i64 (+ x y z w))
+(def main () -> i64 (f 1 2 3 4))

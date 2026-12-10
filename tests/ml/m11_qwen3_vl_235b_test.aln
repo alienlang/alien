@@ -1,0 +1,423 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_qwen3_vl_235b_test.aln -- Wave 6: Qwen3-VL-MoE multimodal serving on 8 GPUs (skips on < 8 GPUs).
+;;;
+;;; Synthetic Qwen3-VL-MoE checkpoint (fused experts, 4-block ViT with 3 DeepStack mergers, 4 MoE decoder layers that
+;;; shard as TP = 8 attention / EP 2 x TP 4 experts), one fixed 32 x 32 RGB image inside a multimodal prompt:
+;;;   REF  one GPU, W = 1 (every head and expert local): visual features, greedy tokens and the logits of the prefill
+;;;        and every decode step.
+;;;   HF   independent oracle (when $PYTHON3 has torch + transformers): transformers' Qwen3VLMoe model in fp32 on the
+;;;        same checkpoint and image with the runtime's W4 quantization emulated gives the same greedy tokens and every
+;;;        row's logits within 5% of its max |logit| (the runtime keeps activations in bf16).
+;;;   VIS  every rank's replicated ViT output and 3 DeepStack tensors equal the 1-GPU reference bit for bit.
+;;;   MM   8 ranks, CUDA-Graph decode: tokens equal the 1-GPU tokens and every row of logits (prefill + 7 decode
+;;;        steps) is within 3% of that row's max |logit| of the reference (each rank's attention / MoE partial is
+;;;        rounded to bf16 before the f32 all-reduce, where the 1-GPU path rounds once); CUDA Graph == eager bit for
+;;;        bit; the B = 8 engine's row 0 matches B = 1; 8-rank bit-exact consensus of tokens and logits.
+;;;   every rank ends with zero live handles, blobs and graphs.
+;;; Optional live checkpoint: --ckpt-dir DIR (Qwen3-VL-235B-A22B-Instruct): a 448 x 448 white image with a red square,
+;;; "What color is the square in this image? Answer with one word." must answer "Red" on all 8 ranks.
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_qwen3_vl_235b_test.aln --out-elf /tmp/m11_vl235
+;;;   /tmp/m11_vl235 --call main -- [--ckpt-dir DIR]
+;;; Prints M11_QWEN3_VL_235B_PASSED (or M11_QWEN3_VL_235B_SKIPPED with "8 CUDA GPUs required").
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.safetensors :as st)
+(import ml.qwen3_serve :as q3)
+(import ml.qwen3_tp8 :as q8)
+(import ml.qwen3_vl_serve :as vlm)
+(import ml.qwen3_vl_235b_tp8 :as v8)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) reply or raises with its label.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label " failed: " (str (cdr r))))))
+
+;; Stops the test at the first violated invariant.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error (cat "FAILED: " label))))
+
+;; Value after `key`, or `fallback`.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; Strict integer in [lo, hi].
+(def- req-int ((label str) (v str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict v)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label " " v)))))
+
+;; Decimal strings of xs.
+(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Lanes [0, i] of v as decimals.
+(def- f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
+
+;; True when x is an element of xs.
+(def- member-p ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-p x (cdr xs)))))
+
+;; Absolute value.
+(def- fabs1 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Max |a[i] - b[i]| over [i, n).
+(def- mad ((a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n) best
+      (let ((d (fabs1 (f64- (f32-vec-ref a i) (f32-vec-ref b i))))) (mad a b (fx+ i 1) n (if (f64> d best) d best)))))
+
+;; Max |v[i]| over [i, n).
+(def- amax ((v f32-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n) best (amax v (fx+ i 1) n (let ((a (fabs1 (f32-vec-ref v i)))) (if (f64> a best) a best)))))
+
+;; Milliseconds since t0.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Writes `text` to dir/name (0600).
+(def- emit ((dir str) (name str) (text str)) -> bool (!fs !try)
+  (check (cat "write " name) (sh/write-atomic (sh/path-join dir name) text 384)))
+
+;; Zero live handles, blobs and graphs.
+(def- check-no-leaks ((sess rt/RtSession) (what str)) -> bool (!io !net !try)
+  (let ((info (must "info" (rt/rt-info sess))))
+    (check (cat what ": runtime leaked handles, blobs or graphs (" (get-or info "active_handles" "?") "/"
+                (get-or info "active_blobs" "?") "/" (get-or info "live_graphs" "?") ")")
+           (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "active_blobs" "") "0")
+                (equal (get-or info "live_graphs" "") "0")))))
+
+;; Fills v[i..n) with f(i) bytes.
+(def- fill-u8 ((v !u8-vec) (i i64) (n i64) (f (fn (i64) i64))) -> !u8-vec
+  (if (fx>= i n) v (let (((v1 !u8-vec) (put v i (f i)))) (fill-u8 v1 (fx+ i 1) n f))))
+
+;; Uploads an RGB u8 image [h, w, 3] whose byte i is f(i).
+(def- upload-rgb! ((sess rt/RtSession) (h i64) (w i64) (f (fn (i64) i64))) -> i64 (!io !fs !net !try)
+  (let* ((n (fx* h (fx* w 3))) ((v !u8-vec) (u8-vec-make n 0)))
+    (must "upload rgb" (rt/rt-upload-bytes sess "u8" n (fill-u8 v 0 n f)))))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic multimodal fixture
+;; ---------------------------------------------------------------------------
+
+;; Pseudo-random image bytes.
+(def- noise-byte ((i i64)) -> i64
+  (fxmod (fx+ (fx* i 37) (fx+ 13 (fx/ i 97))) 256))
+
+;; The 32 x 32 image covers an 8 x 8 patch grid (patch 4) = 16 merged visual tokens; the prompt wraps them in
+;; <|vision_start|> (248) / <|vision_end|> (249) with text before and after (23 tokens: the grouped MoE prefill path).
+(def- mm-prompt () -> (list i64)
+  (append (list 1 7 248) (append (rep-i 250 16 nil) (list 249 13 29 41))))
+
+;; Repeats v n times.
+(def- rep-i ((v i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-i v (fx- n 1) (cons v acc))))
+
+;; Number of generated tokens per run.
+(def- n-gen () -> i64 8)
+
+;; Greedy run on a fresh engine (graph or eager, batch b) from the plan's visual features: (tokens . logits rows),
+;; row 0 = the prefill's last-token logits, row i = decode step i.
+(def- mm-run ((sess rt/RtSession) (md v8/V8Model) (p vlm/VlmVitPlan) (graph bool) (b i64))
+  -> (pair (list i64) (list f32-vec)) (!io !fs !fs-ro !net !try)
+  (let* ((e (must "engine" (v8/v8-engine-new! sess md b 64 graph)))
+         (first (v8/v8-start! sess e (mm-prompt) (vlm/vlmvitplan-vis-out p) (vlm/vlmvitplan-ds-outs p)
+                              (vlm/vlmvitplan-grid-h p) (vlm/vlmvitplan-grid-w p) (n-gen)))
+         (row0 (must "logits" (rt/rt-download-f32 sess (v8/v8engine-logits e))))
+         (r (mm-steps sess e 1 (n-gen) (list first) (list row0))))
+    (v8/v8-engine-free! sess e)
+    r))
+
+;; Decode steps i..n-1.
+(def- mm-steps ((sess rt/RtSession) (e v8/V8Engine) (i i64) (n i64) (toks (list i64)) (rows (list f32-vec)))
+  -> (pair (list i64) (list f32-vec)) (!io !fs-ro !net !try)
+  (if (fx>= i n)
+    (cons (reverse toks) (reverse rows))
+    (let* ((tk (car (v8/v8-decode-step! sess e 1)))
+           (lg (must "logits" (rt/rt-download-f32 sess (v8/v8engine-logits e)))))
+      (mm-steps sess e (fx+ i 1) n (cons tk toks) (cons lg rows)))))
+
+;; Max mad between two row lists over the first v lanes.
+(def- rows-mad ((a (list f32-vec)) (b (list f32-vec)) (v i64) (best f64)) -> f64
+  (if (or (null a) (null b)) best
+      (rows-mad (cdr a) (cdr b) v (let ((d (mad (car a) (car b) 0 v 0.0))) (if (f64> d best) d best)))))
+
+;; Tokens and rows as text (rank consensus).
+(def- rows-text ((toks (list i64)) (rows (list f32-vec)) (v i64) (acc (list str))) -> str
+  (if (null rows)
+    (cat (string-join (int-strs toks nil) " ") "\n" (string-join (reverse acc) "\n") "\n")
+    (rows-text toks (cdr rows) v (cons (string-join (f32-strs (car rows) (fx- v 1) nil) "\t") acc))))
+
+;; Saves rows ("p<i>") and the visual features ("vis", "ds<k>") of the reference.
+(def- save-ref! ((sess rt/RtSession) (path str) (rows (list f32-vec)) (p vlm/VlmVitPlan) (v i64) (d i64))
+  -> bool (!io !fs !net !try)
+  (let* ((wid (must "save begin" (st/st-save-begin! sess path)))
+         (_e (rt/rt-epoch-push sess))
+         (r (xa-try (lambda ()
+                      (save-rows! sess wid rows 0 v)
+                      (must "save vis" (st/st-save-add! sess wid "vis" (list (vlm/vlmvitplan-n-vis p) d) (vlm/vlmvitplan-vis-out p)))
+                      (save-ds! sess wid (vlm/vlmvitplan-ds-outs p) 0 (vlm/vlmvitplan-n-vis p) d)
+                      (must "save commit" (st/st-save-commit! sess wid)))))
+         (_p (rt/rt-epoch-pop sess nil)))
+    (check (cat "reference save: " (str (at r 1))) (eq (at r 0) 'ok))))
+
+;; Uploads and adds every row.
+(def- save-rows! ((sess rt/RtSession) (wid i64) (rows (list f32-vec)) (i i64) (v i64)) -> bool (!io !fs !net !try)
+  (if (null rows)
+    t
+    (let ((h (must "upload row" (rt/rt-upload-f32 sess (car rows)))))
+      (must "save row" (st/st-save-add! sess wid (cat "p" (str i)) (list v) h))
+      (save-rows! sess wid (cdr rows) (fx+ i 1) v))))
+
+;; Adds the DeepStack tensors.
+(def- save-ds! ((sess rt/RtSession) (wid i64) (ds (list i64)) (k i64) (nv i64) (d i64)) -> bool (!io !net !try)
+  (if (null ds)
+    t
+    (progn (must "save ds" (st/st-save-add! sess wid (cat "ds" (str k)) (list nv d) (car ds)))
+           (save-ds! sess wid (cdr ds) (fx+ k 1) nv d))))
+
+;; 1-GPU reference (coordinator, GPU 0): checkpoint, W = 1 run, saved rows and visual features; returns the tokens.
+(def- reference! ((runtime str) (dir str)) -> (list i64) (!io !fs !fs-ro !net !exec !try)
+  (let* ((c (v8/v8-config-tiny)) (v (q3/q3config-vocab (v8/v8config-txt c))) (d (q3/q3config-dim (v8/v8config-txt c)))
+         (sess (must "start reference" (rt/rt-start-device runtime "cuda" 0)))
+         (idx (must "make checkpoint" (v8/v8-make-random-checkpoint! sess c dir 42)))
+         (md (must "reference load" (v8/v8-load! sess c idx 0 1 0 0)))
+         (p (must "reference vit plan" (v8/v8-vit-plan-new! sess md 32 32 t)))
+         (rgb (upload-rgb! sess 32 32 noise-byte))
+         (_v (v8/v8-vit-encode! sess p rgb))
+         (g (mm-run sess md p t 1)))
+    (emit dir "ref.rgb" (must "download rgb" (rt/rt-download-bytes sess rgb)))
+    (save-ref! sess (sh/path-join dir "v8_ref.safetensors") (cdr g) p v d)
+    (rt/rt-free sess rgb)
+    (vlm/vlm-vit-plan-free! sess p)
+    (v8/v8-model-free! sess md)
+    (check-no-leaks sess "reference")
+    (must "stop reference" (rt/rt-stop sess))
+    (emit dir "v8-ref-tokens.txt" (string-join (int-strs (car g) nil) " "))
+    (emit dir "v8-ref-prompt.txt" (string-join (int-strs (mm-prompt) nil) ","))
+    (car g)))
+
+;; Independent oracle: transformers' Qwen3VLMoeForConditionalGeneration on the same checkpoint and image with the
+;; runtime's W4 quantization emulated (bench/ml/w6/w6_vl_oracle.py, fp32) must give the same greedy tokens and logits
+;; within 5% of each row's max |logit| of the 1-GPU reference (bf16 activations). [SKIP] when $PYTHON3 lacks torch /
+;; transformers.
+(def- oracle! ((dir str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((py (sh/getenv-or "PYTHON3" "/usr/bin/python3"))
+         (probe (sh/exec-cmd (list py "-c" "import torch, transformers, safetensors, numpy, PIL") "")))
+    (if (not (fx= (at probe 0) 0))
+      (progn (print "[SKIP] HF Qwen3VLMoe oracle: $PYTHON3 lacks torch / transformers / safetensors / PIL") t)
+      (let ((r (sh/exec-cmd (list py "bench/ml/w6/w6_vl_oracle.py" "--ckpt-dir" dir "--rgb" (sh/path-join dir "ref.rgb")
+                                  "--height" "32" "--width" "32"
+                                  "--prompt" (read-file (sh/path-join dir "v8-ref-prompt.txt"))
+                                  "--tokens" (read-file (sh/path-join dir "v8-ref-tokens.txt"))
+                                  "--ref" (sh/path-join dir "v8_ref.safetensors") "--tol" "0.05") "")))
+        (check (cat "HF oracle vs 1-GPU reference:\n" (at r 1) (at r 2))
+               (and (fx= (at r 0) 0) (s/contains (at r 1) "ORACLE PASS")))
+        (print (cat "[PASS] " (s/rstrip-nl (at r 1))))
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Rank sections
+;; ---------------------------------------------------------------------------
+
+;; Max mad of a downloaded slot against reference tensor `name` (both read as f32).
+(def- vs-ref ((sess rt/RtSession) (fid i64) (name str) (h i64)) -> f64 (!io !fs-ro !net !try)
+  (let* ((rh (must "ref load" (st/st-load! sess fid name "f32")))
+         (rv (must "ref dl" (rt/rt-download-f32 sess rh)))
+         (mv (must "dl" (rt/rt-download-bf16 sess h))))
+    (rt/rt-free sess rh)
+    (mad rv mv 0 (f32-vec-len rv) 0.0)))
+
+;; Max mad of the DeepStack tensors against the reference.
+(def- ds-vs-ref ((sess rt/RtSession) (fid i64) (ds (list i64)) (k i64) (best f64)) -> f64 (!io !fs-ro !net !try)
+  (if (null ds) best
+      (let ((m (vs-ref sess fid (cat "ds" (str k)) (car ds)))) (ds-vs-ref sess fid (cdr ds) (fx+ k 1) (if (f64> m best) m best)))))
+
+;; Rows against the reference rows p0.. over v lanes: (max mad . max of mad / max |reference logit| per step).
+(def- rows-vs-ref ((sess rt/RtSession) (fid i64) (rows (list f32-vec)) (i i64) (v i64) (best (pair f64 f64)))
+  -> (pair f64 f64) (!io !fs-ro !net !try)
+  (if (null rows)
+    best
+    (let* ((h (must "ref load" (st/st-load! sess fid (cat "p" (str i)) "f32")))
+           (rv (must "ref dl" (rt/rt-download-f32 sess h)))
+           (dd (mad (car rows) rv 0 v 0.0)) (rel (f64/ dd (amax rv 0 v 0.000001))))
+      (rt/rt-free sess h)
+      (rows-vs-ref sess fid (cdr rows) (fx+ i 1) v
+                   (cons (if (f64> dd (car best)) dd (car best)) (if (f64> rel (cdr best)) rel (cdr best)))))))
+
+;; The synthetic multimodal section of one rank.
+(def- mm-section! ((sess rt/RtSession) (pg i64) (rank i64) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((c (v8/v8-config-tiny)) (v (q3/q3config-vocab (v8/v8config-txt c)))
+         (md (must "load" (v8/v8-load! sess c (sh/path-join dir "model.safetensors.index.json") rank 8 pg 0)))
+         (sh (v8/v8model-shard md))
+         (_pl (check (cat "plan: TP 8 attention (2 Q heads, KV head " (str (q8/q8shard-kvh0 sh)) "), EP 2 x expert-TP 4 (el "
+                          (str (q8/q8shard-el sh)) ", il " (str (q8/q8shard-il sh)) ")")
+                     (and (fx= (q8/q8shard-hq sh) 2) (fx= (q8/q8shard-etp sh) 4) (fx= (q8/q8shard-il sh) 128)
+                          (fx= (q8/q8shard-el sh) 16))))
+         (p (must "vit plan" (v8/v8-vit-plan-new! sess md 32 32 t)))
+         (rgb (upload-rgb! sess 32 32 noise-byte))
+         (_v (v8/v8-vit-encode! sess p rgb))
+         (fid (car (must "ref open" (st/st-open! sess (sh/path-join dir "v8_ref.safetensors")))))
+         (dvis (vs-ref sess fid "vis" (vlm/vlmvitplan-vis-out p)))
+         (dds (ds-vs-ref sess fid (vlm/vlmvitplan-ds-outs p) 0 0.0))
+         (g (mm-run sess md p t 1))
+         (e (mm-run sess md p nil 1))
+         (g8 (mm-run sess md p t 8))
+         (ref (s/split-ws (read-file (sh/path-join dir "v8-ref-tokens.txt"))))
+         (dref (rows-vs-ref sess fid (cdr g) 0 v (cons 0.0 0.0)))
+         (dge (rows-mad (cdr g) (cdr e) v 0.0))
+         (d8 (rows-mad (cdr g) (cdr g8) v 0.0)))
+    (must "ref close" (st/st-close! sess fid))
+    (rt/rt-free sess rgb)
+    (vlm/vlm-vit-plan-free! sess p)
+    (v8/v8-model-free! sess md)
+    (check (cat "VIS replicated ViT + 3 DeepStack tensors == 1-GPU reference bit for bit (mad " (str dvis) ", " (str dds) ")")
+           (and (f64= dvis 0.0) (f64= dds 0.0)))
+    (check (cat "MM tokens == 1-GPU tokens (" (string-join (int-strs (car g) nil) " ") ")") (equal (int-strs (car g) nil) ref))
+    (check (cat "MM logits vs 1-GPU: every step's mad <= 3% of its max |logit| (max mad " (str (car dref)) ", max ratio "
+                (str (cdr dref)) ")")
+           (not (f64> (cdr dref) 0.03)))
+    (check (cat "MM CUDA Graph == eager bit for bit (mad " (str dge) ")") (and (equal (car g) (car e)) (f64= dge 0.0)))
+    (check (cat "MM B=8 row 0 == B=1: tokens equal, mad " (str d8) " <= 2e-2") (and (equal (car g) (car g8)) (not (f64> d8 0.02))))
+    (emit dir (cat "v8-" (str rank) ".txt") (rows-text (car g) (cdr g) v nil))
+    (if (fx= rank 0)
+      (print (cat "[PASS] VIS replicated ViT + DeepStack == 1-GPU bit for bit; MM TP=8 / EP 2 x TP 4 vs 1 GPU: tokens equal, mad "
+                  (str (car dref)) " (" (str (cdr dref)) " of max |logit|), graph vs eager mad " (str dge) ", B=8 row 0 vs B=1 mad " (str d8)))
+      nil)
+    (check-no-leaks sess "MM section")))
+
+;; Live image byte i: white 448 x 448 with a red square over [112, 336) x [112, 336).
+(def- red-square ((i i64)) -> i64
+  (let* ((px (fx/ i 3)) (ch (fxmod i 3)) (y (fx/ px 448)) (x (fxmod px 448))
+         (in (and (fx>= x 112) (fx< x 336) (fx>= y 112) (fx< y 336))))
+    (cond ((not in) 255) ((fx= ch 0) 220) (t 30))))
+
+;; Live prompt: user turn with the image (196 visual tokens) and the question, then the assistant header.
+(def- live-prompt () -> (list i64)
+  (append (list 151644 872 198 151652)
+          (append (rep-i 151655 196 nil)
+                  (list 151653 3838 1894 374 279 9334 304 419 2168 30 21806 448 825 3409 13 151645 198 151644 77091 198))))
+
+;; Live Qwen3-VL-235B-A22B-Instruct smoke: "Red" (6033 / 1151 / 3731 / 2518) within 8 tokens on every rank.
+(def- live! ((sess rt/RtSession) (pg i64) (rank i64) (dir str) (ckpt str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns))
+         (md (must "load 235B" (v8/v8-load-dir! sess ckpt rank 8 pg 0)))
+         (load-ms (ms-since t0))
+         (p (must "vit plan" (v8/v8-vit-plan-new! sess md 448 448 t)))
+         (rgb (upload-rgb! sess 448 448 red-square))
+         (vit-ns (v8/v8-vit-encode! sess p rgb))
+         (e (must "engine" (v8/v8-engine-new! sess md 1 512 t)))
+         (r (must "generate" (v8/v8-generate! sess e (live-prompt) (vlm/vlmvitplan-vis-out p) (vlm/vlmvitplan-ds-outs p)
+                                              (vlm/vlmvitplan-grid-h p) (vlm/vlmvitplan-grid-w p) 8 (list 151645))))
+         (ids (car r)))
+    (v8/v8-engine-free! sess e)
+    (rt/rt-free sess rgb)
+    (vlm/vlm-vit-plan-free! sess p)
+    (v8/v8-model-free! sess md)
+    (emit dir (cat "live-" (str rank) ".txt") (string-join (int-strs ids nil) " "))
+    (check (cat "live Qwen3-VL-235B-A22B answers Red (" (string-join (int-strs ids nil) " ") ")")
+           (or (member-p 6033 ids) (member-p 1151 ids) (member-p 3731 ids) (member-p 2518 ids)))
+    (if (fx= rank 0)
+      (print (cat "[PASS] live Qwen3-VL-235B-A22B TP=8 / EP 2 x TP 4: Red; load " (str load-ms) " ms, ViT 448x448 "
+                  (str (fx/ vit-ns 1000)) " us, TTFT " (str (fx/ (nth 1 r) 1000000)) " ms, ids " (string-join (int-strs ids nil) " ")))
+      nil)
+    (check-no-leaks sess "live 235B")))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; One rank: daemon, the 8-rank group (pg 0), the sections, teardown.
+(def- rank-main ((args (list str)) (rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))) "cuda" rank)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank 8 "nccl" "127.0.0.1" port (cat "m11vl235_" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_ng (must "negotiate" (rt/rt-dist-barrier sess pg 1)))
+         (ck (opt args "--ckpt-dir" "")))
+    (mm-section! sess pg rank dir)
+    (if (equal ck "") nil (live! sess pg rank dir ck))
+    (must "destroy" (rt/rt-dist-destroy sess pg))
+    (check-no-leaks sess "teardown")
+    (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
+    (print (cat "RANK " (str rank) " M11_VL235_RANK_PASS handles=0 blobs=0 graphs=0"))
+    0))
+
+;; Spawns the 8 ranks.
+(def- spawn! ((args (list str)) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) (!io !exec)
+  (if (fx= rank 8)
+    (reverse out)
+    (spawn! args port dir (fx+ rank 1)
+            (cons (proc-spawn (append (list (car (sys-argv)) "--call" "main" "--" "--rank" (str rank) "--port" (str port)
+                                            "--dir" dir) args)) out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r.
+(def- consensus ((dir str) (prefix str) (suffix str) (r i64)) -> bool (!fs-ro !try)
+  (cond ((fx>= r 8) t)
+        ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
+         (consensus dir prefix suffix (fx+ r 1)))
+        (t nil)))
+
+;; Number of CUDA devices that start a daemon (stops at the first failure, at most 8).
+(def- gpu-count ((runtime str) (d i64)) -> i64 (!io !fs !net !exec !try)
+  (if (fx>= d 8)
+    8
+    (let ((r (rt/rt-start-device runtime "cuda" d)))
+      (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (gpu-count runtime (fx+ d 1))) d))))
+
+;; Coordinator: GPU check, the 1-GPU reference, the 8 ranks, cross-rank checks.
+(def- coordinator ((args (list str)) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((runtime (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) ""))))))))
+    (if (fx< (gpu-count runtime 0) 8)
+      (progn (print "[SKIP] m11_qwen3_vl_235b_test: 8 CUDA GPUs required") (print "M11_QWEN3_VL_235B_SKIPPED") 0)
+      (let ((ref (reference! runtime dir)))
+        (print (cat "[PASS] 1-GPU (W = 1) multimodal reference: tokens " (string-join (int-strs ref nil) " ")))
+        (oracle! dir)
+        (check "a CUDA rank failed" (collect! (spawn! args port dir 0 nil) nil))
+        (check "MM ranks agree bit for bit (tokens + logits)" (consensus dir "v8-" ".txt" 1))
+        (print "[PASS] 8-rank bit-exact consensus: multimodal tokens + logits of every step")
+        (if (equal (opt args "--ckpt-dir" "") "") nil
+            (progn (check "live 235B ranks agree" (consensus dir "live-" ".txt" 1))
+                   (print "[PASS] live 235B: 8-rank bit-exact consensus")))
+        (print "M11_QWEN3_VL_235B_PASSED")
+        0))))
+
+;; Entry: coordinator without --rank, else one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt args "--rank" ""))
+         (port (req-int "port" (opt args "--port" (str (fx+ 21000 (fxmod (sys-time-ns) 20000)))) 1024 65000)))
+    (if (equal rank "")
+      (sh/with-temp-dir "m11-vl235" (lambda (dir) (coordinator args port dir)))
+      (rank-main args (req-int "rank" rank 0 7) port (opt args "--dir" "")))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

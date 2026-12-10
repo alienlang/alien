@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T9C, revised by Wave-T15: a trait header may declare several type parameters, but a trait can never take
+;; a builtin type name such as `pair` (alien-eval joins the eval mode once its Wave-T15 parity lands).
+(trait (Pair a b) (f ((x a)) -> b))
+(def main () -> i64 0)

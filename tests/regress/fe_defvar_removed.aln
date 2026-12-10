@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; L4: defvar removal message
+(defvar zz 1)
+(def main () zz)

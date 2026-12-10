@@ -1,0 +1,91 @@
+#!/usr/bin/env alien-run
+;;; examples/ml/typed_retrieval_demo.aln -- Wave-T12 typed ML building blocks in one small CPU demo
+;;;
+;;; Shows the three Wave-T12 type features on the Alien-ML library:
+;;;   1. closed singleton unions with exhaustive case: mp/Activation, ann/AnnMetric, ann/AnnKind
+;;;   2. polymorphic length-indexed vectors: ann-dist-n over (f32-vec N), activation-apply-n over (f64-vec N),
+;;;      and sr/flat-offset-n over (i64-vec N), where a length mismatch is a compile error
+;;;   3. refined aliases and field invariants: opt/AdamWCfg rejects bad hyperparameters under
+;;;      --check-contracts, and sr/tile-extent carries PosDim / Dim contracts
+;;;
+;;; Run from repo root:
+;;;   build/alien-run -O2 examples/ml/typed_retrieval_demo.aln
+;;;   build/alien -O2 --check-contracts --lib-dir lib --file examples/ml/typed_retrieval_demo.aln --run xa-cli-main
+
+(import ml.shape_rank :as sr)
+(import ml.math_pure :as mp)
+(import ml.ann :as ann)
+(import ml.tensor :as ten)
+(import ml.optim :as opt)
+
+;; A 4-dimensional item embedding; every item and the query share this static length.
+(type Emb (f32-vec 4))
+
+;; Gradual boundary: the Emb return guard checks the lane count of dynamically built vectors.
+(def- dyn ((x any)) -> any
+  x)
+
+;; Builds an embedding from four lanes.
+(def- emb ((a f64) (b f64) (c f64) (d f64)) -> Emb
+  (dyn (f32-vec-from-list (list a b c d))))
+
+;; Five activation inputs; the (f64-vec 5) return guard checks the lane count.
+(def- act-inputs () -> (f64-vec 5)
+  (dyn (f64-vec-from-list (list -2.0 -0.5 0.0 0.5 2.0))))
+
+;; A rank-3 index or stride vector.
+(def- rank3 ((a i64) (b i64) (c i64)) -> (i64-vec 3)
+  (dyn (i64-vec-from-list (list a b c))))
+
+;; Synthetic item corpus: (id . embedding) pairs.
+(def- corpus () -> (list (pair i64 Emb))
+  (list (cons 0 (emb 1.0 0.0 0.0 0.0))
+        (cons 1 (emb 0.0 1.0 0.0 0.0))
+        (cons 2 (emb 0.7 0.7 0.0 0.0))
+        (cons 3 (emb 0.0 0.0 1.0 0.5))))
+
+;; Exact top-1 search under a typed metric; ties keep the smaller id, like ann-exact-topk.
+(def- top1-loop ((metric ann/AnnMetric) (q Emb) (items (list (pair i64 Emb))) (best-id i64) (best f64)) -> (pair i64 f64)
+  (if (null items)
+    (cons best-id best)
+    (let ((s (ann/ann-score-n metric q (cdr (car items)))))
+      (if (f64< s best)
+        (top1-loop metric q (cdr items) (car (car items)) s)
+        (top1-loop metric q (cdr items) best-id best)))))
+
+;; Returns the best (id . reported distance) for the query.
+(def- top1 ((metric ann/AnnMetric) (q Emb)) -> (pair i64 f64)
+  (let ((r (top1-loop metric q (corpus) -1 1e300)))
+    (cons (car r) (ann/ann-score-output (cdr r) metric))))
+
+;; Formats one activation row over a fixed 5-lane input.
+(def- activation-row ((act mp/Activation)) -> str
+  (let ((ys (mp/activation-apply-n act (act-inputs))))
+    (cat (str act) ": " (str (f64-vec-ref ys 0)) " " (str (f64-vec-ref ys 1)) " "
+         (str (f64-vec-ref ys 3)) " " (str (f64-vec-ref ys 4)))))
+
+;; One typed AdamW step on a 2-element parameter; returns the updated values.
+(def- adamw-demo () -> (list f64)
+  (let* ((p (ten/tensor-from-f64-list '(2) '(1.0 -1.0)))
+         (g (ten/tensor-from-f64-list '(2) '(0.5 -0.25)))
+         (cfg (opt/make-adamwcfg 0.01 0.9 0.999 1e-8 0.1)))
+    (ten/tensor-to-list (car (opt/adamw-step-cfg p g (opt/adamw-init p) cfg)))))
+
+;; Prints each section of the demo.
+(def xa-cli-main () -> i64 !io
+  (let ((q (emb 0.9 0.6 0.0 0.0)))
+    (print "== Typed retrieval (AnnMetric x (f32-vec 4)) ==")
+    (print (cat "index tokens: " (ann/ann-kind-token 'hnsw) " " (ann/ann-metric-token 'ip)))
+    (print (cat "l2 top-1: " (format-sexp (top1 'l2 q))))
+    (print (cat "ip top-1: " (format-sexp (top1 'ip q))))
+    (print "== Activations ((f64-vec 5) -> (f64-vec 5)) ==")
+    (print (activation-row 'relu))
+    (print (activation-row 'silu))
+    (print (activation-row 'gelu))
+    (print "== Rank-3 offsets ((i64-vec 3)) ==")
+    (print (cat "offset of (1 2 3) in strides (12 4 1): "
+                (str (sr/flat-offset-n (rank3 1 2 3) (rank3 12 4 1)))))
+    (print (cat "ragged tail tile: " (str (sr/tile-extent 32 7))))
+    (print "== Typed AdamW (AdamWCfg) ==")
+    (print (cat "params after one step: " (format-sexp (adamw-demo))))
+    0))

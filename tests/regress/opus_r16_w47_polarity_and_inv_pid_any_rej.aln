@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-47 HIGH-3 (Opus R16): `(pid M)` is `'strict`, so `xa-gtyp-push-g-args` pushes its argument pair BOTH ways
+;; and the unknown-versus-claim guard must read the protocol in both polarities. A protocol whose claim is only
+;; negative, here the `!pure` callback the actor hands the message it receives, let `(pid any)` pass for
+;; `(pid HO)`: every sender then trusted a promise the receiving actor never made.
+(def cast-any ((p (pid any))) -> (pid (fn ((fn (i64) i64 !pure)) i64 !dyn)) p)
+
+(def main () -> i64 0)

@@ -1,0 +1,1 @@
+COMPILE-ERROR: Struct error: duplicate field name a in foo

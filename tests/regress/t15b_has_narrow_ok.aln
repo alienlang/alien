@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: `(has r ':k)` narrows an optional key to required in the true branch.
+(def f ((r (record (:a i64) (:t :opt i64)))) -> i64 (if (has r ':t) (+ (get r ':t) (get r ':a)) (get r ':a)))
+(def main () (list (f (map ':a 1)) (f (map ':a 1 ':t 41))))

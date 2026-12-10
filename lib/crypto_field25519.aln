@@ -1,0 +1,544 @@
+;;; crypto_field25519: Shared fixed-width field arithmetic for X25519 and Ed25519 used by crypto and the ACR
+;;; TLS stack. The Lean-extracted Field kernels keep radix-2^51 limbs; the X25519 ladder, the Ed25519 base-point comb
+;;; (tables computed at compile time with exact integers) and verification run as `i64-vec-ecc` field VM programs
+;;; (BMI2 + ADX leaves on x86-64, portable 4 x 64-bit runtime code elsewhere). Internal to the crypto libraries.
+
+(module crypto_field25519
+  (import crypto_ecc_vm :as vm)
+  (export Field make-field field-v0 field-v1 field-v2 field-v3 field-v4
+          fp-small fp-load fp-to-bytes fp-add fp-sub fp-mul fp-square
+          fp-inv fp-squares fp-chain250 fp-select x25519-raw x25519-base-raw x25519-clamp-scalar ed-d2 ed-d ed-bx ed-by ed-sqrt-minus-one
+          ed-base-encode5
+          ed-point-status5 ed-decode-valid5 ed-verify-flat5)
+
+  ;; Store radix R = 2^51 limbs; each is below R except limb 1, which is below R + 128.
+  (struct Field (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64))
+
+  ;; Construct a constant in [0, R).
+  (def fp-small ((x i64)) -> Field (make-field x 0 0 0 0))
+
+  ;; Load exactly 32 bytes, ignoring bit 255 per RFC 7748. The middle limb straddles bytes 12..19.
+  (def fp-load ((s str)) -> Field
+    (make-field
+      (fxand (bytes-u56-at s 0) 2251799813685247)
+      (fxand (fxshr (bytes-u56-at s 6) 3) 2251799813685247)
+      (fxor (fxshr (bytes-u56-at s 12) 6) (fxshl (fxand (byte s 19) 1) 50))
+      (fxand (fxshr (bytes-u56-at s 19) 1) 2251799813685247)
+      (fxand (fxshr (bytes-u56-at s 25) 4) 2251799813685247)))
+
+  ;; Pack the canonical limbs in 56-bit chunks. Each append discards bits above its word width.
+  (def- fp-store ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
+    (let* (((buf !strbuf) (strbuf-new 32))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor v0 (fxshl v1 51))))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor (fxshr v1 5) (fxshl v2 46))))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor (fxshr v2 10) (fxshl v3 41))))
+           ((buf !strbuf) (strbuf-push-u56! buf (fxor (fxshr v3 15) (fxshl v4 36))))
+           ((buf !strbuf) (strbuf-push-u32! buf (fxshr v4 20))))
+      (strbuf-to-str buf)))
+
+  ;; Add 19 tentatively. Since 0 <= a < 2p, the carry out is exactly [a >= p].
+  ;; Add 19 times that carry and drop bit 255 to encode a mod p with no conditional branch.
+  (def fp-to-bytes ((a Field)) -> str
+    (let* ((m 2251799813685247)
+           (v0 (field-v0 a)) (v1 (field-v1 a)) (v2 (field-v2 a)) (v3 (field-v3 a)) (v4 (field-v4 a))
+           (c0 (fxshr (fx+ v0 19) 51)) (c1 (fxshr (fx+ v1 c0) 51))
+           (c2 (fxshr (fx+ v2 c1) 51)) (c3 (fxshr (fx+ v3 c2) 51)) (q (fxshr (fx+ v4 c3) 51))
+           (w0 (fx+ v0 (fx* 19 q))) (w1 (fx+ v1 (fxshr w0 51))) (w2 (fx+ v2 (fxshr w1 51)))
+           (w3 (fx+ v3 (fxshr w2 51))) (w4 (fx+ v4 (fxshr w3 51))))
+      (fp-store (fxand w0 m) (fxand w1 m) (fxand w2 m) (fxand w3 m) (fxand w4 m))))
+
+  ;; Carry five coefficients lo[i] + R*hi[i], then fold R^5 to 19 and carry once from limb 0.
+  ;; A convolution has <= 5 low pieces per coefficient and weight <= 77, so lo < 5R and hi < 78R
+  ;; (77*(R+127)^2/R < 78R). Each incoming carry is < 79R, hence lo + carry < 84R < 2^58.
+  ;; The last coefficient has weight 5, so h4 < 5*(R+127)^2/R + 84 < 6R. Folding it adds < 114R
+  ;; to a limb < R. The last carry is < 115, keeping limb 1 strictly below R + 128.
+  ;; Expanded inline into every field operation (no call, no ten-argument frame); each piece is evaluated once.
+  (defmacro fp-carry (l0 h0 l1 h1 l2 h2 l3 h3 l4 h4)
+    `(let* ((cl0 ,l0) (ch0 ,h0) (cl1 ,l1) (ch1 ,h1) (cl2 ,l2) (ch2 ,h2) (cl3 ,l3) (ch3 ,h3) (cl4 ,l4) (ch4 ,h4)
+            (cv1 (fx+ cl1 (fx+ ch0 (fxshr cl0 51))))
+            (cv2 (fx+ cl2 (fx+ ch1 (fxshr cv1 51))))
+            (cv3 (fx+ cl3 (fx+ ch2 (fxshr cv2 51))))
+            (cv4 (fx+ cl4 (fx+ ch3 (fxshr cv3 51))))
+            (cv0 (fx+ (fxand cl0 2251799813685247) (fx* 19 (fx+ ch4 (fxshr cv4 51))))))
+       (make-field (fxand cv0 2251799813685247) (fx+ (fxand cv1 2251799813685247) (fxshr cv0 51))
+                   (fxand cv2 2251799813685247) (fxand cv3 2251799813685247) (fxand cv4 2251799813685247))))
+
+  ;; Unroll a limb-wise operation, then reduce once. For subtraction use a-b+2p, keeping each limb nonnegative.
+  (defmacro fp-binop (op a b &rest readers)
+    (let* ((collect (lambda (self i acc)
+                      (if (< i 0) acc
+                        (let* ((read-limb (nth i readers))
+                               (x (list op (list read-limb a) (list read-limb b)))
+                               (x (if (eq op 'fx+) x (list 'fx+ x (if (= i 0) 4503599627370458 4503599627370494)))))
+                          (self self (- i 1) (cons x (cons 0 acc))))))))
+      (cons 'fp-carry (collect collect 4 nil))))
+
+  ;; Add bounded field elements and return to the limb invariant.
+  (def fp-add ((a Field) (b Field)) -> Field (fp-binop fx+ a b field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Subtract bounded field elements without a sign-dependent carry path.
+  (def fp-sub ((a Field) (b Field)) -> Field (fp-binop fx- a b field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Unroll the five folded schoolbook coefficients. Squaring visits each unordered pair once.
+  ;; Each term is an exact product of nonnegative fixnums (at most 38*(R+127) times R+127).
+  ;; fx* wraps modulo 2^61. Its bits 0..50 give the low piece; bits 51..59 plus
+  ;; 2^9*fxmulhi give the high piece, since fxmulhi is floor(product / 2^60).
+  (defmacro fp-wide (a b mode &rest readers)
+    (let* ((name (lambda (p i) (sym (cat p (str i)))))
+           (sum (lambda (self x xs) (if (null xs) x (self self (list 'fx+ x (car xs)) (cdr xs)))))
+           (loads (lambda (self i acc)
+                    (if (< i 0) acc
+                      (let* ((rd (nth i readers)) (av (name "a" i)) (bv (name "b" i))
+                             (acc (append (list (list (name "a2_" i) (list 'fx* av 2))
+                                               (list (name "b19_" i) (list 'fx* bv 19))) acc)))
+                        (self self (- i 1) (append (list (list av (list rd a)) (list bv (list rd b))) acc))))))
+           (parts (lambda (self k i binds lows mids highs)
+                    (if (= i 5)
+                      (list binds (sum sum (car lows) (cdr lows))
+                            (list 'fx+ (sum sum (car mids) (cdr mids))
+                                  (list 'fxshl (sum sum (car highs) (cdr highs)) 9)))
+                      (let ((j (mod (+ 5 (- k i)) 5)))
+                        (if (or (and (eq mode 'sq) (> i j)) (and (eq mode 'scale) (not (= i k))))
+                          (self self k (+ i 1) binds lows mids highs)
+                          (let* ((x (name (if (and (eq mode 'sq) (< i j)) "a2_" "a") i))
+                                 (y (if (eq mode 'scale) 121665 (name (if (>= (+ i j) 5) "b19_" "b") j)))
+                                 (p (name "p" (+ (* 5 k) i))))
+                            (self self k (+ i 1) (cons (list p (list 'fx* x y)) binds)
+                                  (cons (list 'fxand p 2251799813685247) lows)
+                                  (cons (list 'fxand (list 'fxshr p 51) 511) mids)
+                                  (cons (list 'fxmulhi x y) highs))))))))
+           (coeffs (lambda (self k binds args)
+                     (if (< k 0) (list 'let* binds (cons 'fp-carry args))
+                       (let ((p (parts parts k 0 nil nil nil nil)))
+                         (self self (- k 1) (append binds (car p)) (cons (nth 1 p) (cons (nth 2 p) args))))))))
+      (coeffs coeffs 4 (loads loads 4 nil) nil)))
+
+  ;; Multiply modulo p with 25 split products and a fixed carry schedule.
+  (def fp-mul ((a Field) (b Field)) -> Field (fp-wide a b mul field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Square modulo p with 15 split products rather than 25.
+  (def fp-square ((a Field)) -> Field (fp-wide a a sq field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Multiply by the public Montgomery ladder constant using five split products.
+  (def- fp-a24 ((a Field)) -> Field (fp-wide a a scale field-v0 field-v1 field-v2 field-v3 field-v4))
+
+  ;; Select a limb with an all-zero or all-ones mask instead of a branch.
+  (def- fp-mask ((x i64) (y i64) (mask i64)) -> i64 (fxxor x (fxand mask (fxxor x y))))
+
+  ;; Select the first field element for bit 0 and the second for bit 1.
+  (def fp-select ((a Field) (b Field) (bit i64)) -> Field
+    (let ((m (fx- bit)))
+      (make-field (fp-mask (field-v0 a) (field-v0 b) m) (fp-mask (field-v1 a) (field-v1 b) m)
+                  (fp-mask (field-v2 a) (field-v2 b) m) (fp-mask (field-v3 a) (field-v3 b) m)
+                  (fp-mask (field-v4 a) (field-v4 b) m))))
+
+  ;; Repeat squaring for a public addition-chain segment length.
+  (def fp-squares ((a Field) (count i64)) -> Field
+    (if (fx= count 0) a (fp-squares (fp-square a) (fx- count 1))))
+
+  ;; Compute z^(2^250-1) and z^11, the common chain for inversion and the Edwards square root.
+  (def fp-chain250 ((z Field)) -> (pair Field Field)
+    (let* ((z2 (fp-square z)) (z8 (fp-squares z2 2))
+           (z9 (fp-mul z z8)) (z11 (fp-mul z2 z9))
+           (p5 (fp-mul (fp-square z11) z9))
+           (p10 (fp-mul (fp-squares p5 5) p5))
+           (p20 (fp-mul (fp-squares p10 10) p10))
+           (p40 (fp-mul (fp-squares p20 20) p20))
+           (p50 (fp-mul (fp-squares p40 10) p10))
+           (p100 (fp-mul (fp-squares p50 50) p50))
+           (p200 (fp-mul (fp-squares p100 100) p100))
+           (p250 (fp-mul (fp-squares p200 50) p50)))
+      (cons p250 z11)))
+
+  ;; Invert with the fixed exponent p-2; zero maps to zero for X25519.
+  (def fp-inv ((z Field)) -> Field
+    (let ((chain (fp-chain250 z))) (fp-mul (fp-squares (car chain) 5) (cdr chain))))
+
+  ;; Read a scalar bit with a byte address determined only by the public loop index.
+  (def scalar-bit ((s str) (i i64)) -> i64 (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1))
+
+  ;; Inline store of five bounded limbs into st[off..off+4] with a 52-bit identity mask (zero call overhead).
+  (defmacro fp5-put! (st off v0 v1 v2 v3 v4)
+    `(let* ((_o ,off)
+            ((_s !i64-vec) (put ,st _o (fxand ,v0 4503599627370495)))
+            ((_s !i64-vec) (put _s (fx+ _o 1) (fxand ,v1 4503599627370495)))
+            ((_s !i64-vec) (put _s (fx+ _o 2) (fxand ,v2 4503599627370495)))
+            ((_s !i64-vec) (put _s (fx+ _o 3) (fxand ,v3 4503599627370495))))
+       (put _s (fx+ _o 4) (fxand ,v4 4503599627370495))))
+
+  ;; Canonicalize five bounded limbs modulo p and serialize to 32 little-endian bytes, ORing sign-bit (0 or 1)
+  ;; into bit 255 (bit 51 of limb 4 -> bit 31 of the final u32).
+  (def- fp5-to-bytes-sign ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (sign-bit i64)) -> str
+    (let* ((m 2251799813685247)
+           (c0 (fxshr (fx+ v0 19) 51)) (c1 (fxshr (fx+ v1 c0) 51))
+           (c2 (fxshr (fx+ v2 c1) 51)) (c3 (fxshr (fx+ v3 c2) 51)) (q (fxshr (fx+ v4 c3) 51))
+           (w0 (fx+ v0 (fx* 19 q))) (w1 (fx+ v1 (fxshr w0 51))) (w2 (fx+ v2 (fxshr w1 51)))
+           (w3 (fx+ v3 (fxshr w2 51))) (w4 (fx+ v4 (fxshr w3 51))))
+      (fp-store (fxand w0 m) (fxand w1 m) (fxand w2 m) (fxand w3 m)
+                (fxor (fxand w4 m) (fxshl (fxand sign-bit 1) 51)))))
+
+  ;; Canonicalize five bounded limbs modulo p and serialize to 32 little-endian bytes.
+  (def- fp5-to-bytes ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
+    (fp5-to-bytes-sign v0 v1 v2 v3 v4 0))
+
+  ;; Field VM instruction helper for GF(2^255 - 19) with c = e = 0.
+  (def- w0 ((op sym) (d int) (a int) (b int)) -> int (vm/ecc-w 0 op d a b 0 0))
+
+  ;; Field VM addition chain z -> out = z^(2^250 - 1)^(2^k) * m over the 7-slot chain region at base
+  ;; (i2, i9, i11, i5, i10, i50, it, ia at base + 0..28; k = 5, m = i11: inversion; k = 2, m = z: (p - 5) / 8 power).
+  (def- fe-chain-prog ((base int) (z int) (out int) (k int) (m int)) -> (list int)
+    (let ((i2 base) (i9 (+ base 4)) (i11 (+ base 8)) (i5 (+ base 12)) (i10 (+ base 16)) (i50 (+ base 20))
+          (it (+ base 24)) (ia (+ base 28)))
+      (list (w0 'sqr i2 z 1) (w0 'sqr it i2 2) (w0 'mul i9 z it) (w0 'mul i11 i2 i9) (w0 'sqr it i11 1)
+            (w0 'mul i5 it i9) (w0 'sqr it i5 5) (w0 'mul i10 it i5) (w0 'sqr it i10 10) (w0 'mul ia it i10)
+            (w0 'sqr it ia 20) (w0 'mul ia it ia) (w0 'sqr it ia 10) (w0 'mul i50 it i10) (w0 'sqr it i50 50)
+            (w0 'mul ia it i50) (w0 'sqr it ia 100) (w0 'mul ia it ia) (w0 'sqr it ia 50) (w0 'mul ia it i50)
+            (w0 'sqr it ia k) (w0 'mul out it m))))
+
+  ;; X25519 programs: init (u from the limb lanes, x2 = 1, x3 = u, z3 = 1), one RFC 7748 ladder step after the
+  ;; masked swap on lane sw, and the final swap, inversion and x2 / z2 into the limb lanes.
+  ;; Data blocks: slot 0 = one (1), slot 1 = a24 (121665).
+  (def- x25519-progs () -> (list (pair sym (list int)))
+    (let ((u 0) (x2 4) (z2 8) (x3 12) (z3 16) (ta 20) (aa 24) (tb 28) (bb 32) (te 36) (tc 40)
+          (td 44) (da 48) (cb 52) (k24 56) (sw 92) (lim 93))
+      (list (cons 'init (list (w0 'pack u lim 0) (w0 'ldc x2 0 0) (w0 'copy x3 u 0) (w0 'ldc z3 0 0) (w0 'ldc k24 1 0)))
+            (cons 'step (list (vm/ecc-w 0 'cswap sw x2 x3 2 0) (w0 'add ta x2 z2) (w0 'sub tb x2 z2)
+                              (w0 'add tc x3 z3) (w0 'sub td x3 z3) (w0 'sqr aa ta 1) (w0 'sqr bb tb 1)
+                              (w0 'mul da td ta) (w0 'mul cb tc tb) (w0 'add x3 da cb) (w0 'sub z3 da cb)
+                              (w0 'sqr x3 x3 1) (w0 'sqr z3 z3 1) (w0 'mul z3 z3 u) (w0 'mul x2 aa bb)
+                              (w0 'sub te aa bb) (w0 'mul ta te k24) (w0 'add ta ta aa) (w0 'mul z2 te ta)))
+            (cons 'fin (append (list (vm/ecc-w 0 'cswap sw x2 x3 2 0))
+                               (append (fe-chain-prog 60 z2 ta 5 68)
+                                       (list (w0 'mul ta ta x2) (w0 'unpack lim ta 0))))))))
+
+  ;; The X25519 program string (with the constants 1 and 121665) as one static constant.
+  (defmacro x25519-code () (vm/ecc-assemble (x25519-progs) (list (cons 'one '(1)) (cons 'a24 '(121665)))))
+  (def- x25519-code-str () -> str (x25519-code))
+
+  ;; Run X25519 program name on st.
+  (defmacro x25519-run (st name)
+    `(i64-vec-ecc ,st (x25519-code-str) ,(vm/ecc-range (x25519-progs) name 0) ,(vm/ecc-range (x25519-progs) name 1)))
+
+  ;; Run X25519 program name on st and sanitize all lanes to 52-bit fixnum range (bit 4096 on hi).
+  (defmacro x25519-run-san (st name)
+    `(i64-vec-ecc ,st (x25519-code-str) ,(vm/ecc-range (x25519-progs) name 0) ,(+ 4096 (vm/ecc-range (x25519-progs) name 1))))
+
+  ;; Advance the RFC 7748 Montgomery ladder from bit i down to 0 with masked swaps in the field VM, then encode u.
+  (def- x25519-ladder ((scalar str) (st !i64-vec) (i i64) (swap i64)) -> str
+    (if (fx< i 0)
+      (let (((st !i64-vec) (x25519-run-san (put st 92 swap) fin)))
+        (fp5-to-bytes (at st 93) (at st 94) (at st 95) (at st 96) (at st 97)))
+      (let ((bit (scalar-bit scalar i)))
+        (x25519-ladder scalar (x25519-run (put st 92 (fxxor swap bit)) step) (fx- i 1) bit))))
+
+  ;; Copy 32 scalar bytes into sb with RFC 7748 clamping on bytes 0 and 31 (public loop indices only).
+  (def- x25519-clamp-loop ((k str) (i i64) (sb !strbuf)) -> str
+    (if (fx= i 32) (strbuf-to-str sb)
+      (let* ((b (byte k i))
+             (c (cond ((fx= i 0) (fxand b 248)) ((fx= i 31) (fxor (fxand b 127) 64)) (t b))))
+        (x25519-clamp-loop k (fx+ i 1) (strbuf-push-byte! sb c)))))
+
+  ;; Clamp a 32-byte scalar as required by the RFC 7748 Montgomery ladder and fixed-base multiplication.
+  (def x25519-clamp-scalar ((k str)) -> str
+    (x25519-clamp-loop k 0 (strbuf-new 32)))
+
+  ;; Compute the raw RFC 7748 value on two 32-byte strings. The caller owns length and all-zero checks.
+  (def x25519-raw ((k str) (u str)) -> str
+    (let* ((u0 (fxand (bytes-u56-at u 0) 2251799813685247))
+           (u1 (fxand (fxshr (bytes-u56-at u 6) 3) 2251799813685247))
+           (u2 (fxor (fxshr (bytes-u56-at u 12) 6) (fxshl (fxand (byte u 19) 1) 50)))
+           (u3 (fxand (fxshr (bytes-u56-at u 19) 1) 2251799813685247))
+           (u4 (fxand (fxshr (bytes-u56-at u 25) 4) 2251799813685247))
+           ((st !i64-vec) (fp5-put! (i64-vec-make 98 0) 93 u0 u1 u2 u3 u4)))
+      (x25519-ladder (x25519-clamp-scalar k) (x25519-run st init) 254 0)))
+
+  ;; Fused extended Edwards doubling of (x=0, y=4, z=8, tt=12) repeated n times (plus T = E H when want-t).
+  (def- ed-dbl-prog ((n int) (want-t bool)) -> (list int)
+    (list (vm/ecc-w 0 'pdbl 0 0 n 0 (if want-t 1 0))))
+
+  ;; Fused mixed addition of Niels operand at lane q (neg lane = 8191 for +Q, 8190 for -Q, or lane index).
+  (def- ed-madd-prog ((q int) (neg-lane int) (want-t bool)) -> (list int)
+    (list (vm/ecc-w 0 'pmadd 0 q neg-lane 0 (if want-t 1 0))))
+
+  ;; Fused addition of cached operand (Y+X, Y-X, 2Z, 2dT) at lane o (neg lane = 8191 for +Q, 8190 for -Q).
+  (def- ed-addc-prog ((o int) (neg bool) (want-t bool)) -> (list int)
+    (list (vm/ecc-w 0 'pmadd 0 o (if neg 8190 8191) 0 (if want-t 3 2))))
+
+  ;; Store the cached form of (x y z tt) at lane base o (cd2 at lane 112).
+  (def- ed-cache-prog ((o int)) -> (list int)
+    (list (w0 'add o 4 0) (w0 'sub (+ o 4) 4 0) (w0 'add (+ o 8) 8 8) (w0 'mul (+ o 12) 12 112)))
+
+  ;; Comb pass steps j..31 for odd (par = 1) or even (par = 0) nibbles: masked lookup + fused Niels mixed add.
+  (def- ed-comb-pass ((j int) (par int)) -> (list int)
+    (if (= j 32) nil
+      (let ((di (+ (* 2 j) par)))
+        (cons (vm/ecc-w 0 'lookup 16 (* 27 j) (+ 120 di) 3 9)
+              (cons (vm/ecc-w 0 'pmadd 0 16 (+ 184 di) 0 (if (and (= par 0) (= j 31)) 0 1))
+                    (ed-comb-pass (+ j 1) par))))))
+
+  ;; Fixed-base Ed25519 / X25519 field VM programs (signing, key generation): single-call comb (32 odd rows,
+  ;; dbl4, 32 even rows) and the two encodings. Data blocks: r0..r31 at 27*j (0..863), then one=864..csm1=867.
+  (def- ed-base-progs () -> (list (pair sym (list int)))
+    (let ((x 0) (y 4) (z 8) (ta 28) (tb 32) (tc 36) (lim 62) (lim2 67) (one 104) (b-one 864))
+      (list (cons 'comb (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'ldc y b-one 0) (w0 'ldc z b-one 0))
+                                (ed-comb-pass 0 1) (ed-dbl-prog 4 t) (ed-comb-pass 0 0)))
+            (cons 'enc (append (fe-chain-prog 72 z tc 5 80)
+                               (list (w0 'mul ta x tc) (w0 'mul tb y tc) (w0 'unpack lim ta 0) (w0 'unpack lim2 tb 0))))
+            (cons 'xb (append (list (w0 'add ta z y) (w0 'sub tb z y))
+                              (fe-chain-prog 72 tb tc 5 80)
+                              (list (w0 'mul tc tc ta) (w0 'unpack lim tc 0)))))))
+
+  ;; Public-data Ed25519 verification programs (kept in their own string so fixed-base users never link them):
+  ;; decompression, the small-order test, the -A table and single-call Straus verification.
+  ;; Data blocks: b0..b31 at 3*i (0..95), then one=96, cd=97, cd2=98, csm1=99.
+  (def- ed-vfy-progs () -> (list (pair sym (list int)))
+    (let ((x 0) (y 4) (z 8) (tt 12) (ta 28) (tb 32) (tc 36) (td 40) (te 44) (lim 62) (lim2 67) (one 104) (cd 108)
+          (sm1 116) (rx 248) (ry 252) (u 256) (v 260) (w 264) (sx 268) (zz 300) (lim3 304) (b-one 96))
+      (list (cons 'dec (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'pack ry lim2 0) (w0 'sqr w ry 1)
+                                     (w0 'sub u w one) (w0 'mul v w cd) (w0 'add v v one) (w0 'sqr ta v 1)
+                                     (w0 'mul ta ta v) (w0 'sqr tb ta 1) (w0 'mul tb tb v) (w0 'mul tb tb u))
+                               (fe-chain-prog 72 tb tc 2 tb)
+                               (list (w0 'mul td u ta) (w0 'mul rx td tc) (w0 'sqr te rx 1) (w0 'mul te te v)
+                                     (w0 'unpack lim te 0) (w0 'unpack lim2 u 0) (w0 'sub w zz u) (w0 'unpack lim3 w 0))))
+            (cons 'decx (list (w0 'unpack lim rx 0)))
+            (cons 'decsq (list (w0 'mul rx rx sm1) (w0 'unpack lim rx 0)))
+            (cons 'decneg (list (w0 'sub rx zz rx) (w0 'unpack lim rx 0)))
+            (cons 'so (append (list (w0 'copy x rx 0) (w0 'copy y ry 0) (w0 'ldc z b-one 0))
+                              (ed-dbl-prog 3 nil)
+                              (list (w0 'unpack lim x 0) (w0 'sub ta y z) (w0 'unpack lim2 ta 0))))
+            (cons 'vrun (append (list (vm/ecc-w 0 'ldc one b-one 0 4 0) (w0 'pack ta lim 0) (w0 'pack y lim2 0)
+                                      (w0 'sub x zz ta) (w0 'ldc z b-one 0) (w0 'mul tt x y))
+                                (ed-cache-prog 120) (list (vm/ecc-w 0 'copy sx x 0 4 0)) (ed-dbl-prog 1 t)
+                                (ed-cache-prog 284) (list (vm/ecc-w 0 'copy x sx 0 4 0)) (ed-atab-fill 1)
+                                (list (w0 'copy x zz 0) (w0 'ldc y b-one 0) (w0 'ldc z b-one 0) (w0 'copy tt zz 0)
+                                      (vm/ecc-w 0 'straus 310 0 566 0 0))))
+            (cons 'vfin (list (w0 'pack ta lim 0) (w0 'pack tb lim2 0) (w0 'mul tc ta z) (w0 'sub tc tc x)
+                              (w0 'unpack lim tc 0) (w0 'mul td tb z) (w0 'sub td td y) (w0 'unpack lim2 td 0))))))
+
+  ;; -A table entries j..7: (x y z tt) += cached 2(-A), cache into lane 120 + 16 j.
+  (def- ed-atab-fill ((j int)) -> (list int)
+    (if (= j 8) nil (append (ed-addc-prog 284 nil t) (append (ed-cache-prog (+ 120 (* 16 j))) (ed-atab-fill (+ j 1))))))
+
+  ;; The program list (base or verification) holding program name.
+  (def- ed-progs-of ((name sym)) -> (list (pair sym (list int)))
+    (if (null (assoc name (ed-base-progs))) (ed-vfy-progs) (ed-base-progs)))
+
+  ;; One assembled Ed25519 program string as a static constant: which = base (programs, comb rows, constants) or
+  ;; vfy (programs, wNAF odd-multiple table, constants).
+  (defmacro ed-code (which)
+    (let* ((p 57896044618658097711785492504343953926634992332820282019728792003956564819949)
+           (pow (lambda (self b e acc)
+                  (if (= e 0) acc (self self (mod (* b b) p) (/ e 2) (if (= (mod e 2) 1) (mod (* acc b) p) acc)))))
+           (egcd (lambda (self r0 r1 s0 s1) (if (= r1 0) s0 (self self r1 (mod r0 r1) s1 (- s0 (* (/ r0 r1) s1))))))
+           (inv (lambda (x) (mod (egcd egcd (mod x p) p 1 0) p)))
+           (d (mod (* -121665 (inv 121666)) p))
+           (add (lambda (a b)
+                  (let* ((x1 (car a)) (y1 (cdr a)) (x2 (car b)) (y2 (cdr b))
+                         (k (mod (* d x1 x2 y1 y2) p))
+                         (q (inv (* (+ 1 k) (- 1 k)))))
+                    (cons (mod (* (+ (* x1 y2) (* y1 x2)) (- 1 k) q) p)
+                          (mod (* (+ (* y1 y2) (* x1 x2)) (+ 1 k) q) p)))))
+           (niels (lambda (pt) (list (mod (+ (cdr pt) (car pt)) p) (mod (- (cdr pt) (car pt)) p)
+                                     (mod (* 2 d (car pt) (cdr pt)) p))))
+           (bpt (cons 15112221349535400772501151409588531511454012693041857206046113283949847762202
+                      46316835694926478169428394003475163141307993866256225615783033603165251855960))
+           (dbl (lambda (self pt n) (if (= n 0) pt (self self (add pt pt) (- n 1)))))
+           (row (lambda (self base cur k acc)
+                  (if (> k 8) (reverse acc) (self self base (add cur base) (+ k 1) (append (reverse (niels cur)) acc)))))
+           (rows (lambda (self base j acc)
+                   (if (= j 32) (reverse acc)
+                     (self self (dbl dbl base 8) (+ j 1)
+                           (cons (cons (sym (cat "r" (str j))) (append '(1 1 0) (row row base base 1 nil))) acc)))))
+           (b2 (add bpt bpt))
+           (odd (lambda (self cur i acc)
+                  (if (= i 32) (reverse acc) (self self (add cur b2) (+ i 1) (cons (cons (sym (cat "b" (str i))) (niels cur)) acc)))))
+           (consts (list (cons 'one '(1)) (cons 'cd (list d)) (cons 'cd2 (list (mod (* 2 d) p)))
+                         (cons 'csm1 (list (pow pow 2 (/ (- p 1) 4) 1))))))
+      (if (eq which 'base)
+        (vm/ecc-assemble (ed-base-progs) (append (rows rows bpt 0 nil) consts))
+        (vm/ecc-assemble (ed-vfy-progs) (append (odd odd bpt 0 nil) consts)))))
+  (def- ed-base-str () -> str (ed-code base))
+  (def- ed-vfy-str () -> str (ed-code vfy))
+
+  ;; The static program string call holding program name.
+  (def- ed-str-of ((name sym)) (if (null (assoc name (ed-base-progs))) '(ed-vfy-str) '(ed-base-str)))
+
+  ;; Run Ed25519 program name on st.
+  (defmacro ed-run (st name)
+    `(i64-vec-ecc ,st ,(ed-str-of name) ,(vm/ecc-range (ed-progs-of name) name 0) ,(vm/ecc-range (ed-progs-of name) name 1)))
+
+  ;; Run Ed25519 program name on st and sanitize all lanes to 52-bit fixnum range (bit 4096 on hi).
+  (defmacro ed-run-san (st name)
+    `(i64-vec-ecc ,st ,(ed-str-of name) ,(vm/ecc-range (ed-progs-of name) name 0)
+                  ,(+ 4096 (vm/ecc-range (ed-progs-of name) name 1))))
+
+  ;; Run variant i (public) of the equal-length program family name0, name1, ... (consecutive ranges).
+  (defmacro ed-run-at (st name i)
+    (let* ((n0 (sym (cat (str name) "0")))
+           (ps (ed-progs-of n0))
+           (lo (vm/ecc-range ps n0 0))
+           (sz (- (vm/ecc-range ps n0 1) lo)))
+      `(let ((j# ,i))
+         (i64-vec-ecc ,st ,(ed-str-of n0) (fx+ ,lo (fx* j# ,sz)) (fx+ ,lo (fx* (fx+ j# 1) ,sz))))))
+
+  ;; Recode a scalar below 2^255 into 64 signed radix-16 digits and write (|d|, sign) directly into st[120..247]
+  ;; with arithmetic carries only (no secret branches or secret-indexed memory accesses).
+  (def- ed-comb-load ((s str) (i i64) (carry i64) (st !i64-vec)) -> !i64-vec
+    (if (fx>= i 64) st
+      (let* ((mask (if (fx= i 63) 7 15))
+             (v (fx+ (fxand (fxshr (byte s (fxshr i 1)) (fxshl (fxand i 1) 2)) mask) carry))
+             (c (if (fx= i 63) 0 (fxshr (fx+ v 8) 4)))
+             (dg (fx- v (fxshl c 4)))
+             (ng (fxxor (fxshr (fx+ dg 16) 4) 1))
+             ((st !i64-vec) (put (put st (fx+ 120 i) (fx- dg (fx* (fx* 2 ng) dg))) (fx+ 184 i) ng)))
+        (ed-comb-load s (fx+ i 1) c st))))
+
+  ;; All-ones when a equals b (both in 0..15), else zero, without a branch. Kept as a Lean extraction root
+  ;; (Field25519ExtractedProof.lean proves it exact), so `make verify-crypto-lean` needs it.
+  (def- ct-eq-mask ((a i64) (b i64)) -> i64
+    (fx- 0 (fxand (fxshr (fx- (fxxor a b) 1) 8) 1)))
+
+  ;; Constant-time fixed-base [s]B for a 32-byte scalar below 2^255 as a field VM state (single VM call).
+  (def- ed-comb-mul ((s str)) -> !i64-vec
+    (if (not (fx= (len s) 32))
+      (error "Ed25519 comb scalar must be 32 bytes")
+      (ed-run (ed-comb-load s 0 0 (i64-vec-make 256 0)) comb)))
+
+  ;; Constant-time X25519 base-point multiplication (u = 9) via [clamp(k)]B and u = (Z + Y) / (Z - Y).
+  (def x25519-base-raw ((k str)) -> str
+    (let (((st i64-vec) (ed-run-san (ed-comb-mul (x25519-clamp-scalar k)) xb)))
+      (fp5-to-bytes (at st 62) (at st 63) (at st 64) (at st 65) (at st 66))))
+
+  ;; Constant-time RFC 8032 encoding of [s]B for a 32-byte scalar s < 2^255.
+  (def ed-base-encode5 ((s str)) -> str
+    (let (((st i64-vec) (ed-run-san (ed-comb-mul s) enc)))
+      (fp5-to-bytes-sign (at st 67) (at st 68) (at st 69) (at st 70) (at st 71) (fxand (at st 62) 1))))
+
+  ;; Edwards curve constant d = -121665/121666 mod p.
+  (def ed-d () -> Field (make-field 929955233495203 466365720129213 1662059464998953 2033849074728123 1442794654840575))
+
+  ;; Twice d for the extended-coordinate addition formula.
+  (def ed-d2 () -> Field (make-field 1859910466990425 932731440258426 1072319116312658 1815898335770999 633789495995903))
+
+  ;; RFC 8032 square root of -1, for recovering the other square-root candidate.
+  (def ed-sqrt-minus-one () -> Field (make-field 1718705420411056 234908883556509 2233514472574048 2117202627021982 765476049583133))
+
+  ;; RFC 8032 base point x coordinate.
+  (def ed-bx () -> Field (make-field 1738742601995546 1146398526822698 2070867633025821 562264141797630 587772402128613))
+
+  ;; RFC 8032 base point y coordinate (4/5 mod p).
+  (def ed-by () -> Field (make-field 1801439850948184 1351079888211148 450359962737049 900719925474099 1801439850948198))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ed25519 decompression and Straus wNAF verification on the field VM (public data)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when the five lanes at a and b of st hold equal (canonical) limbs.
+  (def- ed-lanes-eq ((st i64-vec) (a i64) (b i64)) -> bool
+    (and (fx= (at st a) (at st b)) (fx= (at st (fx+ a 1)) (at st (fx+ b 1))) (fx= (at st (fx+ a 2)) (at st (fx+ b 2)))
+         (fx= (at st (fx+ a 3)) (at st (fx+ b 3))) (fx= (at st (fx+ a 4)) (at st (fx+ b 4)))))
+
+  ;; True when the five lanes at a of st are all zero.
+  (def- ed-lanes-zero ((st i64-vec) (a i64)) -> bool
+    (fx= (fxor (fxor (at st a) (at st (fx+ a 1))) (fxor (at st (fx+ a 2)) (fxor (at st (fx+ a 3)) (at st (fx+ a 4))))) 0))
+
+  ;; Copy the five lanes at a of src into dst at b.
+  (def- ed-copy5 ((dst !i64-vec) (b i64) (src i64-vec) (a i64)) -> !i64-vec
+    (fp5-put! dst b (at src a) (at src (fx+ a 1)) (at src (fx+ a 2)) (at src (fx+ a 3)) (at src (fx+ a 4))))
+
+  ;; Strictly decompress a 32-byte RFC 8032 point in-place on a VM state, returning (cons st 10-limb-pt) or nil.
+  ;; Leaves (rx, ry) in st so `ed-small-order-st` can check [8]P without allocating or re-packing.
+  (def- ed-decode-st ((s str)) -> (? (pair i64-vec i64-vec))
+    (let* ((m 2251799813685247)
+           (y0 (fxand (bytes-u56-at s 0) m))
+           (y1 (fxand (fxshr (bytes-u56-at s 6) 3) m))
+           (y2 (fxor (fxshr (bytes-u56-at s 12) 6) (fxshl (fxand (byte s 19) 1) 50)))
+           (y3 (fxand (fxshr (bytes-u56-at s 19) 1) m))
+           (y4 (fxand (fxshr (bytes-u56-at s 25) 4) m))
+           (x-sign (fxshr (fxand (byte s 31) 128) 7)))
+      (if (and (fx= y4 m) (fx= y3 m) (fx= y2 m) (fx= y1 m) (fx>= y0 2251799813685229))
+        nil
+        (let* (((st i64-vec) (ed-run (fp5-put! (i64-vec-make 310 0) 67 y0 y1 y2 y3 y4) dec))
+               (ok (ed-lanes-eq st 62 67))
+               ((st (? i64-vec)) (cond (ok (ed-run st decx)) ((ed-lanes-eq st 62 304) (ed-run st decsq)) (t nil))))
+          (cond
+            ((null st) nil)
+            ((and (ed-lanes-zero st 62) (fx= x-sign 1)) nil)
+            (t (let (((st i64-vec) (if (fx= (fxand (at st 62) 1) x-sign) st (ed-run st decneg))))
+                 (cons st (fp5-put! (ed-copy5 (i64-vec-make 10 0) 0 st 62) 5 y0 y1 y2 y3 y4)))))))))
+
+  ;; True iff [8]P is the neutral element for the decoded point (rx, ry) already live in VM state st.
+  (def- ed-small-order-st ((st i64-vec)) -> bool
+    (let (((q i64-vec) (ed-run st so)))
+      (and (ed-lanes-zero q 62) (ed-lanes-zero q 67))))
+
+  ;; Classify a public 32-byte RFC 8032 point encoding as 'invalid, 'small-order, or 'valid.
+  (def ed-point-status5 ((wire str)) -> sym
+    (if (not (fx= (len wire) 32))
+      'invalid
+      (let ((d (ed-decode-st wire)))
+        (cond ((null d) 'invalid) ((ed-small-order-st (car d)) 'small-order) (t 'valid)))))
+
+  ;; Decode a 32-byte RFC 8032 point into ten limbs (x, y), returning nil if invalid or pure torsion.
+  (def ed-decode-valid5 ((wire str)) -> (? i64-vec)
+    (if (not (fx= (len wire) 32))
+      nil
+      (let ((d (ed-decode-st wire)))
+        (if (or (null d) (ed-small-order-st (car d))) nil (cdr d)))))
+
+  ;; Write signed width-w NAF digits of (l0..l4) (radix 2^51, < 2^255) into naf[base..base+255].
+  (def- ed-wnaf-loop ((l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64)
+                      (mask i64) (half i64) (full i64) (naf !i64-vec) (base i64) (i i64)) -> !i64-vec
+    (cond
+      ((fx= (fxor (fxor l0 l1) (fxor l2 (fxor l3 l4))) 0) naf)
+      ((fx= (fxand l0 1) 0)
+       (ed-wnaf-loop (fxor (fxshr l0 1) (fxshl (fxand l1 1) 50))
+                     (fxor (fxshr l1 1) (fxshl (fxand l2 1) 50))
+                     (fxor (fxshr l2 1) (fxshl (fxand l3 1) 50))
+                     (fxor (fxshr l3 1) (fxshl (fxand l4 1) 50))
+                     (fxshr l4 1) mask half full naf base (fx+ i 1)))
+      (t
+       (let ((u (fxand l0 mask)))
+         (if (fx>= u half)
+           (let* ((m 2251799813685247)
+                  ((naf !i64-vec) (put naf (fx+ base i) (fx- u full)))
+                  (t0 (fx+ l0 (fx- full u))) (c0 (fxshr t0 51)) (r0 (fxand t0 m))
+                  (t1 (fx+ l1 c0)) (c1 (fxshr t1 51)) (r1 (fxand t1 m))
+                  (t2 (fx+ l2 c1)) (c2 (fxshr t2 51)) (r2 (fxand t2 m))
+                  (t3 (fx+ l3 c2)) (c3 (fxshr t3 51)) (r3 (fxand t3 m))
+                  (r4 (fx+ l4 c3)))
+             (ed-wnaf-loop (fxor (fxshr r0 1) (fxshl (fxand r1 1) 50))
+                           (fxor (fxshr r1 1) (fxshl (fxand r2 1) 50))
+                           (fxor (fxshr r2 1) (fxshl (fxand r3 1) 50))
+                           (fxor (fxshr r3 1) (fxshl (fxand r4 1) 50))
+                           (fxshr r4 1) mask half full naf base (fx+ i 1)))
+           (let* (((naf !i64-vec) (put naf (fx+ base i) u))
+                  (r0 (fx- l0 u)))
+             (ed-wnaf-loop (fxor (fxshr r0 1) (fxshl (fxand l1 1) 50))
+                           (fxor (fxshr l1 1) (fxshl (fxand l2 1) 50))
+                           (fxor (fxshr l2 1) (fxshl (fxand l3 1) 50))
+                           (fxor (fxshr l3 1) (fxshl (fxand l4 1) 50))
+                           (fxshr l4 1) mask half full naf base (fx+ i 1))))))))
+
+  ;; Write width-w signed NAF of a 32-byte public scalar < 2^255 directly into st[base..base+255].
+  (def- ed-wnaf-into ((st !i64-vec) (base i64) (s str) (w i64)) -> !i64-vec
+    (let* ((m 2251799813685247)
+           (l0 (fxand (bytes-u56-at s 0) m))
+           (l1 (fxand (fxshr (bytes-u56-at s 6) 3) m))
+           (l2 (fxor (fxshr (bytes-u56-at s 12) 6) (fxshl (fxand (byte s 19) 1) 50)))
+           (l3 (fxand (fxshr (bytes-u56-at s 19) 1) m))
+           (l4 (fxand (fxshr (bytes-u56-at s 25) 4) m))
+           (full (fxshl 1 w)))
+      (ed-wnaf-loop l0 l1 l2 l3 l4 (fx- full 1) (fxshr full 1) full st base 0)))
+
+  ;; True when both limb areas of the final verification state are zero (X = x_R Z and Y = y_R Z).
+  (def- ed-final-ok ((st i64-vec)) -> bool (and (ed-lanes-zero st 62) (ed-lanes-zero st 67)))
+
+  ;; Variable-time Ed25519 equation check [S]B - [k]A == R for decoded limb points r-pt, a-pt (ten limbs x, y).
+  ;; Caller owns S < L, SHA-512 challenge k mod L, and non-torsion decoding of R and A.
+  (def ed-verify-flat5 ((r-pt i64-vec) (a-pt i64-vec) (s-bytes str) (k-bytes str)) -> bool
+    (let* (((st !i64-vec) (ed-copy5 (ed-copy5 (i64-vec-make 824 0) 62 a-pt 0) 67 a-pt 5))
+           ((st !i64-vec) (ed-wnaf-into (ed-wnaf-into st 310 s-bytes 7) 566 k-bytes 5))
+           ((st !i64-vec) (ed-run st vrun))
+           ((st !i64-vec) (ed-run (ed-copy5 (ed-copy5 st 62 r-pt 0) 67 r-pt 5) vfin)))
+      (ed-final-ok st))))

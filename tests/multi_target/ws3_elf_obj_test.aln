@@ -1,0 +1,319 @@
+;;; tests/multi_target/ws3_elf_obj_test.aln -- WS-3 ELF64 ET_REL, x86-64 call.ext/call.ext.raw & C-export trampoline tests
+;;; Stage-0 compliant. Append to src/xa_compiler_all.aln and run via --call ws3-run-all.
+
+;; Assert predicate ok with descriptive label, failing closed with an error if nil.
+(def ws3-assert (name ok)
+  (if ok t (error (cat "WS-3 ASSERT FAILED: " name))))
+
+;; Assert that zero-arg thunk f raises an error whose message contains needle.
+(def ws3-assert-err (name needle f) !try
+  (let ((r (xa-try f)))
+    (cond
+      ((eq (at r 0) 'ok) (error (cat "WS-3 EXPECTED ERROR BUT SUCCEEDED: " name)))
+      ((fx< (string-find (str (at r 1)) needle 0) 0)
+       (error (cat "WS-3 ERROR MISMATCH (" (cat name (cat "): expected '" (cat needle (cat "', got: " (str (at r 1)))))))))
+      (t t))))
+
+;; Check whether an IR instruction list contains any instruction whose opcode is in ops.
+(def ws3-ir-has-any-op (ir ops)
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (not (null (member (car (car ir)) ops)))) t)
+    (t (ws3-ir-has-any-op (cdr ir) ops))))
+
+;; Check whether an IR instruction list contains an exact instruction tuple pat.
+(def ws3-ir-has-exact (ir pat)
+  (cond
+    ((null ir) nil)
+    ((equal (car ir) pat) t)
+    (t (ws3-ir-has-exact (cdr ir) pat))))
+
+;; Verify exact byte encodings of rdgsbase and wrgsbase across low (rax/rdx) and high (r11) GPRs.
+(def ws3-test-gsbase-enc ()
+  (let* ((ir (list (list "rdgsbase" 0) (list "rdgsbase" 11) (list "wrgsbase" 2) (list "wrgsbase" 11)))
+         (b (xa-emit-x64-obj-bundle ir nil 0 nil nil nil))
+         (bs (xa-obj-b-text b)))
+    (ws3-assert "gsbase-len" (fx= (xa-list-len bs) 20))
+    ;; rdgsbase rax: F3 48 0F AE C8 (243 72 15 174 200)
+    (ws3-assert "rdgsbase-rax" (equal (list (nth 0 bs) (nth 1 bs) (nth 2 bs) (nth 3 bs) (nth 4 bs)) '(243 72 15 174 200)))
+    ;; rdgsbase r11: F3 49 0F AE CB (243 73 15 174 203)
+    (ws3-assert "rdgsbase-r11" (equal (list (nth 5 bs) (nth 6 bs) (nth 7 bs) (nth 8 bs) (nth 9 bs)) '(243 73 15 174 203)))
+    ;; wrgsbase rdx: F3 48 0F AE DA (243 72 15 174 218)
+    (ws3-assert "wrgsbase-rdx" (equal (list (nth 10 bs) (nth 11 bs) (nth 12 bs) (nth 13 bs) (nth 14 bs)) '(243 72 15 174 218)))
+    ;; wrgsbase r11: F3 49 0F AE DB (243 73 15 174 219)
+    (ws3-assert "wrgsbase-r11" (equal (list (nth 15 bs) (nth 16 bs) (nth 17 bs) (nth 18 bs) (nth 19 bs)) '(243 73 15 174 219)))
+    t))
+
+;; Verify fail-closed ELF64 object validation: missing internal target, duplicate globals, collisions, alignment, bounds.
+(def ws3-test-elf-fail-closed () !try
+  ;; 1. Missing internal reloc target
+  (ws3-assert-err "missing-local-sym" "no_such_lbl"
+    (lambda ()
+      (xa-obj-elf-emit
+        (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
+          '(72 141 5 0 0 0 0 195) nil 0
+          (list (xa-obj-mk-treloc 3 'x64-pc32 'data "no_such_lbl" 0 7))
+          nil nil nil nil))))
+  ;; 2. Duplicate global symbol
+  (ws3-assert-err "dup-global" "dup_fn"
+    (lambda ()
+      (xa-obj-elf-emit
+        (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
+          '(195) nil 0 nil nil nil
+          (list (xa-obj-mk-sym "dup_fn" 'text 0 1 'func)
+                (xa-obj-mk-sym "dup_fn" 'text 0 1 'func))
+          nil))))
+  ;; 3. External/global symbol collision
+  (ws3-assert-err "ext-global-collision" "clash_fn"
+    (lambda ()
+      (xa-obj-elf-emit
+        (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
+          '(195) nil 0 nil nil nil
+          (list (xa-obj-mk-sym "clash_fn" 'text 0 1 'func))
+          (list "clash_fn")))))
+  ;; 4. AArch64 misaligned LDST64 target
+  (ws3-assert-err "a64-ldst64-misalign" "misaligned"
+    (lambda ()
+      (xa-obj-elf-emit
+        (xa-obj-mk-bundle "aarch64" "linux" "elf64" nil "" 0 0
+          '(0 0 0 0 192 3 95 214) '(1 2 3 4 5 6 7 8) 0
+          (list (xa-obj-mk-treloc 0 'a64-ldst64-lo12 'data "odd_sym" 0 4))
+          nil (list (xa-obj-mk-sym "odd_sym" 'data 4 4 'obj)) nil nil))))
+  ;; 5. Section size exceeding small-PIC 2 GiB
+  (ws3-assert-err "bss-overflow" "2 GiB"
+    (lambda ()
+      (xa-obj-elf-emit
+        (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
+          '(195) nil 2147483648 nil nil nil nil nil))))
+  t)
+
+;; Emit a synthetic AArch64 ELF64 ET_REL object exercising all AArch64 relocation kinds and write it to path.
+(def ws3-emit-a64-test-obj (path) !fs-rw
+  (let* ((text-bs '(0 0 0 148    ;; bl ext_fn   (0: a64-call26)
+                    0 0 0 20     ;; b ext_tail  (4: a64-jump26)
+                    0 0 0 144    ;; adrp x0, d  (8: a64-adrp)
+                    0 0 0 145    ;; add x0,x0,d (12: a64-add-lo12)
+                    0 0 64 249   ;; ldr x0,[x0] (16: a64-ldst64-lo12)
+                    0 0 64 185   ;; ldr w0,[x0] (20: a64-ldst32-lo12)
+                    0 0 64 121   ;; ldrh w0,[x0](24: a64-ldst16-lo12)
+                    0 0 64 57    ;; ldrb w0,[x0](28: a64-ldst8-lo12)
+                    192 3 95 214)) ;; ret       (32)
+         (data-bs '(0 0 0 0 0 0 0 0
+                    0 0 0 0 0 0 0 0))
+         (trelocs (list
+                    (xa-obj-mk-treloc 0 'a64-call26 'ext "c_ext_fn" 0 4)
+                    (xa-obj-mk-treloc 4 'a64-jump26 'ext "c_ext_tail" 0 8)
+                    (xa-obj-mk-treloc 8 'a64-adrp 'data "a64_d8" 0 12)
+                    (xa-obj-mk-treloc 12 'a64-add-lo12 'data "a64_d8" 0 16)
+                    (xa-obj-mk-treloc 16 'a64-ldst64-lo12 'data "a64_d8" 0 20)
+                    (xa-obj-mk-treloc 20 'a64-ldst32-lo12 'data "a64_d4" 0 24)
+                    (xa-obj-mk-treloc 24 'a64-ldst16-lo12 'data "a64_d2" 0 28)
+                    (xa-obj-mk-treloc 28 'a64-ldst8-lo12 'data "a64_d1" 0 32)))
+         (drelocs (list (xa-obj-mk-dreloc 0 'text "a64_entry" 0)))
+         (locals (list
+                   (xa-obj-mk-sym "a64_entry" 'text 0 36 'func)
+                   (xa-obj-mk-sym "a64_d8" 'data 0 8 'obj)
+                   (xa-obj-mk-sym "a64_d4" 'data 4 4 'obj)
+                   (xa-obj-mk-sym "a64_d2" 'data 6 2 'obj)
+                   (xa-obj-mk-sym "a64_d1" 'data 7 1 'obj)))
+         (globals (list (xa-obj-mk-sym "a64_entry" 'text 0 36 'func)))
+         (exts (list "c_ext_fn" "c_ext_tail"))
+         (b (xa-obj-mk-bundle "aarch64" "linux" "elf64" t "" 0 0
+              text-bs data-bs 64 trelocs drelocs locals globals exts))
+         (elf (xa-obj-elf-emit b)))
+    (ws3-assert "a64-elf-str" (stringp elf))
+    (ws3-assert "a64-elf-magic" (equal (list (byte elf 0) (byte elf 1) (byte elf 2) (byte elf 3)) '(127 69 76 70)))
+    (ws3-assert "a64-e-machine" (fx= (byte elf 18) 183))
+    (xa-obj-write-file path elf)
+    t))
+
+;; Test AIR-L call.ext.raw and call.ext lowering (normal + --lib mode), clobbers, and gs: discipline.
+(def ws3-test-air-call-ext ()
+  (let* ((src-raw
+           "(air-module ws3_raw
+              (attrs privileged)
+              (func raw_caller ((a i64) (b i64)) -> (i64)
+                (attrs noguard (effects read write trap) (caps))
+                (block entry ((a i64) (b i64))
+                  (= (r i64) (call.ext.raw (sym c_host_callback) (i 0) a b))
+                  (ret r))))")
+         (src-ext
+           "(air-module ws3_ext
+              (attrs privileged)
+              (func ext_caller ((v val) (x i64) (y i64)) -> (i64)
+                (attrs noguard (effects read write alloc move hp trap div) (caps))
+                (block entry ((v val) (x i64) (y i64))
+                  (= (r i64) (call.ext (sym c_host_callback) (i 2) x y))
+                  (ret r))))")
+         (pr-raw (xa-air-parse-str src-raw))
+         (pr-ext (xa-air-parse-str src-ext)))
+    (ws3-assert "parse-raw" (car pr-raw))
+    (ws3-assert "parse-ext" (car pr-ext))
+    (let* ((m-raw (cdr pr-raw))
+           (m-ext (cdr pr-ext))
+           (vr-raw (xa-air-verify-mod-opts m-raw t))
+           (vr-ext (xa-air-verify-mod-opts m-ext t)))
+      (ws3-assert (cat "verify-raw: " (str (nth 1 vr-raw))) (car vr-raw))
+      (ws3-assert (cat "verify-ext: " (str (nth 1 vr-ext))) (car vr-ext))
+      ;; Compile call.ext.raw
+      (let* ((fn-raw (car (xa-air-mod-funcs m-raw)))
+             (cmod0 (xa-cmod-new))
+             (r-raw (xa-be-x64-compile-fn fn-raw (map) (map) cmod0 nil)))
+        (ws3-assert "compile-raw" (not (xa-air-err-p r-raw)))
+        (let ((ir-raw (nth 0 (cdr r-raw))))
+          ;; call.ext.raw must have ZERO gs: accesses (opcodes 70, 71, 150)
+          (ws3-assert (cat "raw-no-gs: " (str ir-raw)) (not (ws3-ir-has-any-op ir-raw '(70 71 150))))
+          (ws3-assert "raw-has-call" (ws3-ir-has-exact ir-raw '(9 "c_host_callback")))))
+      ;; Compile call.ext in --lib mode (mt-opts at cflags slot 9: #(tgt out-obj-p lib-p ...))
+      (let* ((fn-ext (car (xa-air-mod-funcs m-ext)))
+             (cmod1 (xa-cmod-set-cflags (xa-cmod-new)
+                      (list nil nil nil nil nil nil nil nil nil
+                            (list (xa-tgt-lookup "x86-64-linux") t t "" 0 0))))
+             (mir-ext (xa-be-x64-build-mir fn-ext (xa-air-ra-target-x64)))
+             (r-ext (xa-be-x64-compile-fn fn-ext (map) (map) cmod1 nil)))
+        (ws3-assert (cat "compile-ext-lib: " (str (cdr r-ext))) (not (xa-air-err-p r-ext)))
+        (let ((ir-ext (nth 0 (cdr r-ext))))
+          ;; call.ext in --lib mode must touch gs:[70056], gs:[70016], gs:[70024], gs:[70032], wrgsbase (178), syscall (53)
+          (ws3-assert "ext-fp-chain" (ws3-ir-has-exact ir-ext '(70 11 70056)))
+          (ws3-assert "ext-hp-flush" (ws3-ir-has-exact ir-ext '(71 70016 12)))
+          (ws3-assert "ext-hl-flush" (ws3-ir-has-exact ir-ext '(71 70024 13)))
+          (ws3-assert "ext-old-gs" (ws3-ir-has-exact ir-ext '(70 10 70032)))
+          (ws3-assert "ext-wrgsbase" (ws3-ir-has-any-op ir-ext '(178)))
+          (ws3-assert "ext-prctl-syscall" (ws3-ir-has-any-op ir-ext '(53)))
+          (ws3-assert "ext-has-call" (ws3-ir-has-exact ir-ext '(9 "c_host_callback")))
+          ;; Variadic nfixed=2 sets rax/eax = 0 (0 FP args; peephole may fold mov rax,0 -> xor eax,eax)
+          (ws3-assert (cat "ext-variadic-al: " (str ir-ext))
+            (or (ws3-ir-has-exact ir-ext '(4 0 0)) (ws3-ir-has-exact ir-ext '(163 0 0))))
+          ;; Verify MIR clobbers include rbx, r14, r15
+          (let* ((mfn (nth 0 mir-ext))
+                 (mblk (vec-ref (xa-air-ra-mfn-blks mfn) 0))
+                 (mi0 (vec-ref (xa-air-ra-mblk-minsts mblk) 0))
+                 (clobs (xa-air-ra-minst-clobbers mi0)))
+            (ws3-assert "ext-clob-rbx" (not (null (member "rbx" clobs))))
+            (ws3-assert "ext-clob-r14" (not (null (member "r14" clobs))))
+            (ws3-assert "ext-clob-r15" (not (null (member "r15" clobs))))))))
+    t))
+
+;; Test x86-64 C-export trampoline and 5 lifecycle wrapper IR generation per §§5.3-5.4.
+(def ws3-test-export-tramp-ir ()
+  (let* ((decl (xa-ffi-mk-export "ws3_compute" "xa_my_compute" '(("a" . "i64") ("b" . "f64")) "f64"))
+         (tir (xa-be-x64-emit-export-c-tramp decl "ws3_"))
+         (lir (xa-be-x64-emit-lib-lifecycle-wrappers "ws3_")))
+    ;; Counted inner frame: [tramp_fp] = 0, [tramp_fp - 8] = 2, nil-fill both slots
+    (ws3-assert "tramp-entry" (ws3-ir-has-exact tir '(0 "ws3_compute")))
+    (ws3-assert "tramp-fp-zero" (ws3-ir-has-exact tir '(20 0)))
+    (ws3-assert "tramp-slot-cnt" (ws3-ir-has-exact tir '(20 2)))
+    (ws3-assert "tramp-nil-0" (ws3-ir-has-exact tir '(142 5 -16 7)))
+    (ws3-assert "tramp-nil-1" (ws3-ir-has-exact tir '(142 5 -24 7)))
+    ;; Preserves TC+368 (never written) while saving/restoring TC+208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064
+    (ws3-assert "tramp-preserve-368" (not (ws3-ir-has-exact tir '(71 368 11))))
+    (ws3-assert "tramp-save-208" (ws3-ir-has-exact tir '(70 11 208)))
+    (ws3-assert "tramp-save-63392" (ws3-ir-has-exact tir '(70 11 63392)))
+    (ws3-assert "tramp-save-70064" (ws3-ir-has-exact tir '(70 11 70064)))
+    ;; Catch path scrubs rbx/r14/r15 to 7, calls rt_ffi_set_last_err, rt_arena_unwind_to_depth, rt_ffi_cleanup_unwind, sets TC[70048]=1
+    (ws3-assert "tramp-scrub-rbx" (ws3-ir-has-exact tir '(4 3 7)))
+    (ws3-assert "tramp-scrub-r14" (ws3-ir-has-exact tir '(4 14 7)))
+    (ws3-assert "tramp-scrub-r15" (ws3-ir-has-exact tir '(4 15 7)))
+    (ws3-assert "tramp-set-err" (ws3-ir-has-exact tir '(9 "rt_ffi_set_last_err_val")))
+    (ws3-assert "tramp-arena-unwind" (ws3-ir-has-exact tir '(9 "rt_arena_unwind_to_depth")))
+    (ws3-assert "tramp-cleanup" (ws3-ir-has-exact tir '(9 "rt_ffi_cleanup_unwind")))
+    (ws3-assert "tramp-err-flag-1" (ws3-ir-has-exact tir '(150 70048 1)))
+    ;; 5 lifecycle exports present
+    (ws3-assert "lc-abi-ver" (ws3-ir-has-exact lir '(0 "ws3_alien_abi_version")))
+    (ws3-assert "lc-init" (ws3-ir-has-exact lir '(0 "ws3_alien_lib_init")))
+    (ws3-assert "lc-detach" (ws3-ir-has-exact lir '(0 "ws3_alien_lib_thread_detach")))
+    (ws3-assert "lc-shutdown" (ws3-ir-has-exact lir '(0 "ws3_alien_lib_shutdown")))
+    (ws3-assert "lc-lasterr" (ws3-ir-has-exact lir '(0 "ws3_alien_last_error")))
+    t))
+
+;; Emit a live linkable x86-64 ELF64 .o file exercising intra-text calls, RIP-relative .data/.bss,
+;; .data quad-label pointers, external C callback via call.ext.raw, and lifecycle abi_version export.
+(def ws3-emit-x64-link-obj (path) !fs-rw
+  (let* ((src-cb
+           "(air-module ws3_live
+              (attrs privileged)
+              (func ws3_call_c_cb ((a i64) (b i64)) -> (i64)
+                (attrs noguard (effects read write trap) (caps))
+                (block entry ((a i64) (b i64))
+                  (= (r i64) (call.ext.raw (sym c_host_callback) (i 0) a b))
+                  (= (r2 i64) (l.add r (i 1)))
+                  (ret r2))))")
+         (pr (xa-air-parse-str src-cb))
+         (_ (ws3-assert "live-parse" (car pr)))
+         (fn-cb (car (xa-air-mod-funcs (cdr pr))))
+         (cr (xa-be-x64-compile-fn fn-cb (map) (map) (xa-cmod-new) nil))
+         (_ (ws3-assert "live-compile" (not (xa-air-err-p cr))))
+         (cb-ir (cons (list 0 "ws3_call_c_cb") (nth 0 (cdr cr))))
+         (code-ir
+           (append
+             (list
+               ;; ws3_add(a, b) -> a + b + helper(10)
+               (list 0 "ws3_add")
+               (list 1 0 7)
+               (list 23 0 6)
+               (list 18 0)
+               (list 4 7 10)
+               (list 9 "ws3_internal_helper")
+               (list 19 11)
+               (list 23 0 11)
+               (list 21)
+               ;; internal helper (not exported, intra-text call)
+               (list 0 "ws3_internal_helper")
+               (list 1 0 7)
+               (list 11 0 5)
+               (list 21)
+               ;; ws3_read_data() -> loads qword from .data via x64-pc32
+               (list 0 "ws3_read_data")
+               (list 16 0 "ws3_const_val")
+               (list 21)
+               ;; ws3_inc_bss(delta) -> adds delta to .bss counter via x64-pc32 and returns new value
+               (list 0 "ws3_inc_bss")
+               (list 15 11 "xa_bss_base")
+               (list 2 0 11 0)
+               (list 23 0 7)
+               (list 3 11 0 0)
+               (list 21)
+               ;; ws3_via_fn_ptr(x) -> loads function pointer from .data quad-label table and calls it
+               (list 0 "ws3_via_fn_ptr")
+               (list 16 11 "ws3_fn_ptr_slot")
+               (list 60 11)
+               ;; abi version export
+               (list 0 "ws3_alien_abi_version")
+               (list 4 0 1)
+               (list 21))
+             cb-ir))
+         (data-ir
+           (list
+             (list 0 "ws3_const_val")
+             (list 46 123456789)
+             (list 0 "ws3_fn_ptr_slot")
+             (list 47 "ws3_internal_helper")))
+         (bundle (xa-emit-x64-obj-bundle
+                   code-ir data-ir 64
+                   (list "ws3_add" "ws3_read_data" "ws3_inc_bss" "ws3_via_fn_ptr" "ws3_call_c_cb" "ws3_alien_abi_version")
+                   (list "c_host_callback")
+                   (list (cons 'lib-p t) (cons 'lib-pfx "ws3_"))))
+         (elf (xa-obj-elf-emit bundle)))
+    (ws3-assert "x64-elf-str" (stringp elf))
+    (ws3-assert "x64-elf-magic" (equal (list (byte elf 0) (byte elf 1) (byte elf 2) (byte elf 3)) '(127 69 76 70)))
+    (ws3-assert "x64-e-machine" (fx= (byte elf 18) 62))
+    (xa-obj-write-file path elf)
+    t))
+
+;; Create and return a fresh time-suffixed scratch directory under /tmp, so concurrent runs never share artifacts.
+(def ws3-tmp-dir () (!io !fs-rw)
+  (let ((d (cat "/tmp/ws3_elf_obj_" (str (sys-time-ns)))))
+    (sys-mkdir d)
+    d))
+
+;; Run all WS-3 unit, fail-closed, AIR lowering, trampoline, and ELF64 .o emission tests.
+(def ws3-run-all () (!io !fs-rw !try)
+  (ws3-test-gsbase-enc)
+  (ws3-test-elf-fail-closed)
+  (ws3-test-air-call-ext)
+  (ws3-test-export-tramp-ir)
+  (let ((dir (ws3-tmp-dir)))
+    (ws3-emit-a64-test-obj (cat dir "/ws3_a64.o"))
+    (ws3-emit-x64-link-obj (cat dir "/ws3_x64.o")))
+  (print "WS-3_TESTS_OK")
+  0)

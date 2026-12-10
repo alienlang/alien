@@ -1,0 +1,38 @@
+;; GraphQL resource-limit clamping and saturating metric arithmetic.
+(module graphql_limits
+  (export sat-cap imin clamp-limit s+ s* imax int-sat)
+
+  ;; Saturation ceiling of every counter and metric (2^53 - 1, exact in f64 and in JavaScript).
+  (def- sat-cap () -> i64
+    9007199254740991)
+
+  ;; Clamps any value to 0..ceiling without raising: exact integers (BigInts too) saturate, others give 0. Every
+  ;; ceiling is at most 2^53 - 1, so comparing in f64 cannot change the result.
+  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
+    (if (and (numberp n) (not (f64p n)))
+      (let ((v (f64 n)))
+        (cond ((f64> v (f64 ceiling)) ceiling) ((f64> v 0.0) (f64->int v)) (t 0)))
+      0))
+
+  ;; Saturating addition on 0..2^53-1.
+  (def- s+ ((a i64) (b i64)) -> i64
+    (if (fx> a (fx- (sat-cap) b)) (sat-cap) (fx+ a b)))
+
+  ;; Saturating multiplication on 0..2^53-1.
+  (def- s* ((a i64) (b i64)) -> i64
+    (cond ((or (fx= a 0) (fx= b 0)) 0) ((fx> a (fx/ (sat-cap) b)) (sat-cap)) (t (fx* a b))))
+
+  ;; Larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Smaller of two integers.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Decimal digits of raw from i, saturating at 2^53-1.
+  (def- int-sat ((raw str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len raw))
+      acc
+      (let ((d (fx- (byte raw i) 48)))
+        (int-sat raw (fx+ i 1) (if (fx> acc (fx/ (fx- (sat-cap) d) 10)) (sat-cap) (fx+ (fx* acc 10) d)))))))

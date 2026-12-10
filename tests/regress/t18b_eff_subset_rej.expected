@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: impl show for i64 has effects !io incompatible with !pure required by pshow (covariant effect parameter !e)

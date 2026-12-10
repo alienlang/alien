@@ -1,0 +1,93 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Sandbox fuel accounting off-by-one: rt_sandbox_tick traps on (< fuel 0), so N ticks with fuel=N succeed and with fuel=N-1 fail.
+(def- mk-x64-tick-pkg (tick-addr jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     ;; offset 0: xa_init_program = ret + 15 nops
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     ;; offset 16: tick_n(rdi = tagged fixnum n<<3) -> 42 (336)
+                     (bytes-byte 85)                                ;; push rbp
+                     (bytes-byte 72) (bytes-byte 137) (bytes-byte 229) ;; mov rbp, rsp
+                     (bytes-byte 83)                                ;; push rbx
+                     (bytes-byte 72) (bytes-byte 131) (bytes-byte 236) (bytes-byte 8) ;; sub rsp, 8
+                     (bytes-byte 72) (bytes-byte 137) (bytes-byte 251) ;; mov rbx, rdi
+                     (bytes-byte 72) (bytes-byte 133) (bytes-byte 219) ;; test rbx, rbx
+                     (bytes-byte 126) (bytes-byte 18)               ;; jle .done (+18)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 tick-addr) ;; movabs rax, rt_sandbox_tick
+                     (bytes-byte 255) (bytes-byte 208)              ;; call rax
+                     (bytes-byte 72) (bytes-byte 131) (bytes-byte 235) (bytes-byte 8) ;; sub rbx, 8
+                     (bytes-byte 235) (bytes-byte 233)              ;; jmp .loop (-23)
+                     (bytes-byte 184) (bytes-u32 336)               ;; mov eax, 336 (42<<3)
+                     (bytes-byte 72) (bytes-byte 131) (bytes-byte 196) (bytes-byte 8) ;; add rsp, 8
+                     (bytes-byte 91)                                ;; pop rbx
+                     (bytes-byte 93)                                ;; pop rbp
+                     (bytes-byte 195))))                            ;; ret
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "tick_n" (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 1) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def- mk-a64-tick-pkg (tick-addr jitvbase)
+  (let* ((w0 (fxand tick-addr 65535))
+         (w1 (fxand (fxshr tick-addr 16) 65535))
+         (w2 (fxand (fxshr tick-addr 32) 65535))
+         (w3 (fxand (fxshr tick-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     ;; offset 0: xa_init_program = ret
+                     (bytes-u32 3596551104)
+                     ;; offset 4: tick_n(x0 = tagged fixnum n<<3) -> 42 (336)
+                     (bytes-u32 2847800317)             ;; stp x29, x30, [sp, #-32]!
+                     (bytes-u32 2432697341)             ;; mov x29, sp
+                     (bytes-u32 2835440631)             ;; stp x23, x24, [sp, #16]
+                     (bytes-u32 2852127735)             ;; mov x23, x0
+                     (bytes-u32 (+ 3531603992 (* w0 32))) ;; movz x24, #w0
+                     (bytes-u32 (+ 4070572056 (* w1 32))) ;; movk x24, #w1, lsl #16
+                     (bytes-u32 (+ 4072669208 (* w2 32))) ;; movk x24, #w2, lsl #32
+                     (bytes-u32 (+ 4074766360 (* w3 32))) ;; movk x24, #w3, lsl #48
+                     (bytes-u32 4043309823)             ;; cmp x23, #0
+                     (bytes-u32 1409286285)             ;; b.le +4 (.done)
+                     (bytes-u32 3594453760)             ;; blr x24
+                     (bytes-u32 3506447095)             ;; sub x23, x23, #8
+                     (bytes-u32 402653180)              ;; b -4 (.loop)
+                     (bytes-u32 3531614720)             ;; movz x0, #336 (42<<3)
+                     (bytes-u32 2839634935)             ;; ldp x23, x24, [sp, #16]
+                     (bytes-u32 2831318013)             ;; ldp x29, x30, [sp], #32
+                     (bytes-u32 3596551104))))          ;; ret
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "tick_n" (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 1) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 1)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let ((th (assoc "rt_sandbox_tick" symalist)))
+    (cond
+      ((null th) (error "missing rt_sandbox_tick in rt_jit_symtab"))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tick-pkg (cdr th) jitvbase))
+      (t (mk-x64-tick-pkg (cdr th) jitvbase)))))
+
+(def main () !jit
+  (list
+    ;; 1 tick with fuel=1 must succeed (1 - 1 = 0, not < 0); 2 ticks with fuel=1 must fail
+    (xa-jit-sandbox nil "tick_n" (list 1) "none" 1048576 1)
+    (xa-jit-sandbox nil "tick_n" (list 2) "none" 1048576 1)
+    ;; 5 ticks with fuel=5 must succeed; 5 ticks with fuel=4 must fail; 5 ticks with fuel=6 must succeed
+    (xa-jit-sandbox nil "tick_n" (list 5) "none" 1048576 5)
+    (xa-jit-sandbox nil "tick_n" (list 5) "none" 1048576 4)
+    (xa-jit-sandbox nil "tick_n" (list 5) "none" 1048576 6)))

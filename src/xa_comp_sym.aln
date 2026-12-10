@@ -1,0 +1,714 @@
+;;; xa_comp_sym.aln -- Wave-T12 literal (singleton) symbol types, closed symbol unions & exhaustive `case`
+;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
+
+;;; ============================================================================
+;;; 1. Singleton Symbol Type Descriptors (`"sym:<name>"`)
+;;; ============================================================================
+
+;; Tests whether a normalized type code is the canonical singleton symbol descriptor `"sym:<name>"`, the one
+;; representation both the mono pass and the generic unifier carry for a quoted symbol literal type.
+(def xa-sym-lit-p (tp)
+  (and (stringp tp) (> (len tp) 4) (equal (sub tp 0 4) "sym:")))
+
+;; Exact symbol name a singleton descriptor carries (the `(symbol->string s)` bytes of the literal).
+(def xa-sym-lit-name (tp)
+  (sub tp 4 (len tp)))
+
+;; Builds the canonical singleton descriptor for the symbol named `nm`.
+(def xa-sym-mk (nm)
+  (cat "sym:" nm))
+
+;; Surface spelling of a singleton symbol type for diagnostics (`"sym:get"` reads back as `'get`).
+(def xa-sym-disp (tp)
+  (cat "'" (xa-sym-lit-name tp)))
+
+;; One-way widening of the feature: every singleton symbol type flows into plain `sym` (so no existing `sym`
+;; code breaks), and `sym` never flows back into a singleton without a flow-sensitive narrowing.
+(def xa-sym-widen-ok-p (t1 t2)
+  (and (xa-sym-lit-p t1) (equal t2 "sym")))
+
+;; Tests whether a generic-pass target type accepts every plain `sym`: `sym` itself, a nullable `(? T)` whose
+;; inner type does, or a closed union listing `sym` (`(or sym str)`), so a singleton union widens into each.
+(def xa-sym-target-accepts-sym-p (db)
+  (cond
+    ((equal db "sym") t)
+    ((and (pairp db) (equal (car db) "?") (pairp (cdr db))) (xa-sym-target-accepts-sym-p (nth 1 db)))
+    ((and (pairp db) (equal (car db) "or") (pairp (cdr db)) (pairp (nth 1 db)))
+     (xa-sym-str-member-p "sym" (nth 1 db)))
+    (t nil)))
+
+;; One-way widening of a closed singleton symbol union (`(or 'ok 'err)`) to a `sym`-accepting target (`sym`,
+;; `(? sym)`, `(or sym str)`) inside immutable and covariant containers (`pair`, `tuple`, `list`, `vec`, `pvec`,
+;; `future`, `map`); a nullable `(? (or 'ok 'err))` widens only into a nullable target, so it never reaches a
+;; non-nullable `sym`. Strict invariant positions (`pid`, user invariant/contravariant generics) use
+;; `xa-gtyp-inv-eq-loop` and never widen through this helper.
+(def xa-sym-union-widen-ok-p (da db)
+  (cond
+    ((and (pairp da) (equal (car da) "?") (pairp (cdr da)))
+     (if (and (pairp db) (equal (car db) "?") (pairp (cdr db)))
+       (xa-sym-union-widen-ok-p (nth 1 da) (nth 1 db))
+       nil))
+    ((null (xa-sym-members-gen da)) nil)
+    (t (xa-sym-target-accepts-sym-p db))))
+
+;; Container element, key and value types, and every type a fresh unification variable absorbs, infer the
+;; widened `sym`: a literal's exact symbol type survives only where an annotation asks for it, so
+;; `(list 'a 'b)` stays a `(list sym)` and `(map 'a 1 'b 2)` a `(map sym i64)` exactly as before Wave-T12.
+(def xa-sym-widen-elem (tp)
+  (if (xa-sym-lit-p tp) "sym" tp))
+
+;; Node budget of the deep widening walk, bounding the work one container element type can cost; a term past
+;; the budget is handed back unchanged from that node down, which only ever keeps the shallow widening.
+(def xa-sym-wd-lim () 512)
+
+;; Container constructors whose ARGUMENT positions a literal's inferred element type may widen through: the
+;; builtin covariant product and collection shapes only. `fn`, `pid`, `or`, a rigid `("tp" ...)` parameter, a
+;; `("uv" ...)` variable, a length-indexed `("vn" ...)` term and every user nominal stay opaque, because
+;; widening a contravariant or invariant position would let a value reach a callee that never agreed to take
+;; it (a `(fn ('get) i64)` element of a list must not become a `(fn (sym) i64)`).
+(def xa-sym-wd-ctor-p (c)
+  (xa-str-in c "pair" "tuple" "list" "vec" "pvec" "map" "future"))
+
+;; Tests whether a type term is a parameterized builtin container node (`("g"|"m" ctor (args ...) ...)`) the
+;; widening may descend into. Only the argument list is rewritten; the tag, the constructor name and any
+;; trailing per-slot literal metadata are copied verbatim, so no name slot can be mistaken for a type.
+(def xa-sym-wd-cont-node-p (tp)
+  (and (pairp tp) (or (equal (car tp) "g") (equal (car tp) "m"))
+    (pairp (cdr tp)) (pairp (cdr (cdr tp))) (xa-proper-list-p tp)
+    (stringp (nth 1 tp))
+    (xa-sym-wd-ctor-p (nth 1 tp))
+    (pairp (nth 2 tp))))
+
+;; Tests whether a type term is a nullable `("?" T ...)` node, whose inner type is a covariant position.
+(def xa-sym-wd-opt-node-p (tp)
+  (and (pairp tp) (equal (car tp) "?") (pairp (cdr tp)) (xa-proper-list-p tp)))
+
+;; Tests whether a type term is a multi-value `("values" (T ...) ...)` node, whose slots are covariant.
+(def xa-sym-wd-values-node-p (tp)
+  (and (pairp tp) (equal (car tp) "values") (pairp (cdr tp)) (xa-proper-list-p tp)
+    (pairp (nth 1 tp))))
+
+;; Explicit-stack pre-scan over exactly the nodes the rewriter descends into, so a term that would not change
+;; is returned as is instead of being rebuilt.
+(def xa-sym-wd-has-p (stk n)
+  (cond
+    ((null stk) nil)
+    ((> n (xa-sym-wd-lim)) nil)
+    (t
+     (let ((t0 (car stk))
+           (rem (cdr stk)))
+       (cond
+         ((xa-sym-lit-p t0) t)
+         ((xa-sym-wd-cont-node-p t0) (xa-sym-wd-has-p (xa-rev-prepend (nth 2 t0) rem) (+ n 1)))
+         ((xa-sym-wd-opt-node-p t0) (xa-sym-wd-has-p (cons (nth 1 t0) rem) (+ n 1)))
+         ((xa-sym-wd-values-node-p t0) (xa-sym-wd-has-p (xa-rev-prepend (nth 1 t0) rem) (+ n 1)))
+         (t (xa-sym-wd-has-p rem (+ n 1))))))))
+
+;; Grammar-aware explicit-stack rewriter replacing every singleton symbol descriptor in a covariant container
+;; argument with plain `sym`. Frame kind 0 rebuilds a container's argument list, 1 a `("?" ...)` node and 2 a
+;; `("values" ...)` node; every other term, including a closed symbol union, is handed back untouched.
+(def xa-sym-wd-ev (tp kstk n)
+  (cond
+    ((> n (xa-sym-wd-lim)) (xa-sym-wd-cont tp kstk n))
+    ((xa-sym-lit-p tp) (xa-sym-wd-cont "sym" kstk (+ n 1)))
+    ((xa-sym-wd-cont-node-p tp)
+     (let ((as (nth 2 tp)))
+       (xa-sym-wd-ev (car as)
+         (cons (list 0 (car tp) (nth 1 tp) nil (cdr as) (cdr (cdr (cdr tp)))) kstk) (+ n 1))))
+    ((xa-sym-wd-opt-node-p tp)
+     (xa-sym-wd-ev (nth 1 tp) (cons (list 1 (cdr (cdr tp))) kstk) (+ n 1)))
+    ((xa-sym-wd-values-node-p tp)
+     (let ((ts (nth 1 tp)))
+       (xa-sym-wd-ev (car ts) (cons (list 2 nil (cdr ts) (cdr (cdr tp))) kstk) (+ n 1))))
+    (t (xa-sym-wd-cont tp kstk (+ n 1)))))
+
+;; Continuation step of the deep widening rewriter, filling one slot of the node on top of the frame stack and
+;; rebuilding that node once its last slot is done.
+(def xa-sym-wd-cont (val kstk n)
+  (if (null kstk)
+    val
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((equal kind 0)
+         (let ((ndone (cons val (nth 3 fr)))
+               (todo (nth 4 fr)))
+           (if (pairp todo)
+             (xa-sym-wd-ev (car todo) (cons (list 0 (nth 1 fr) (nth 2 fr) ndone (cdr todo) (nth 5 fr)) rem) n)
+             (xa-sym-wd-cont
+               (cons (nth 1 fr) (cons (nth 2 fr) (cons (reverse ndone) (nth 5 fr)))) rem n))))
+        ((equal kind 1)
+         (xa-sym-wd-cont (cons "?" (cons val (nth 1 fr))) rem n))
+        (t
+         (let ((ndone (cons val (nth 1 fr)))
+               (todo (nth 2 fr)))
+           (if (pairp todo)
+             (xa-sym-wd-ev (car todo) (cons (list 2 ndone (cdr todo) (nth 3 fr)) rem) n)
+             (xa-sym-wd-cont (cons "values" (cons (reverse ndone) (nth 3 fr))) rem n))))))))
+
+;; Deep form of `xa-sym-widen-elem` for container element, key and value types: a literal pair, tuple or
+;; nested covariant container of quoted symbols infers the same widened `sym` slots it did before Wave-T12, so
+;; `(list (cons 'x 'fix) (cons 'y 'total))` stays one `(list (pair sym sym))` instead of splitting into a
+;; heterogeneous list. A closed symbol union is an annotation's type, never a literal's, so it is left exact,
+;; and so is every contravariant, invariant or opaque position (`xa-sym-wd-ctor-p`).
+(def xa-sym-widen-deep (tp)
+  (cond
+    ((xa-sym-lit-p tp) "sym")
+    ((null (pairp tp)) tp)
+    ((null (xa-sym-wd-has-p (list tp) 0)) tp)
+    (t (xa-sym-wd-ev tp nil 0))))
+
+;; Coarse mono-pass symbol compatibility: plain `sym` and a singleton interoperate in BOTH directions, because
+;; the legacy pass has no flow-sensitive narrowing; `xa-gtyp-check-mod-lim` applies the one-way rule precisely.
+(def xa-sym-mono-compat-p (t1 t2)
+  (or (and (xa-sym-lit-p t1) (equal t2 "sym"))
+    (and (equal t1 "sym") (xa-sym-lit-p t2))))
+
+;; Runtime kind a singleton descriptor behaves as, so predicate narrowing and union partitioning keep
+;; treating `'get` as a `sym` (`nil` for every other type code).
+(def xa-sym-kind (m)
+  (if (xa-sym-lit-p m) "sym" nil))
+
+;; Tests whether a string already occurs in a plain list of strings.
+(def xa-sym-str-member-p (s xs)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (xa-sym-str-member-p s (cdr xs)))))
+
+;; Tests whether every member of a union member list is a singleton symbol type, which is what makes the
+;; union closed enough for exhaustive `case` checking.
+(def xa-sym-all-lit-p (ms)
+  (cond
+    ((null ms) nil)
+    ((null (xa-sym-lit-p (car ms))) nil)
+    ((null (cdr ms)) t)
+    (t (xa-sym-all-lit-p (cdr ms)))))
+
+;; Tests whether a union member list holds the singleton named `nm`.
+(def xa-sym-name-member-p (nm ms)
+  (cond
+    ((null ms) nil)
+    ((and (xa-sym-lit-p (car ms)) (equal (xa-sym-lit-name (car ms)) nm)) t)
+    (t (xa-sym-name-member-p nm (cdr ms)))))
+
+;; Member list with the singleton named `nm` removed, used by false-branch `(eq x 'nm)` narrowing.
+(def xa-sym-drop-name (ms nm acc)
+  (cond
+    ((null ms) (reverse acc))
+    ((and (xa-sym-lit-p (car ms)) (equal (xa-sym-lit-name (car ms)) nm))
+     (xa-sym-drop-name (cdr ms) nm acc))
+    (t (xa-sym-drop-name (cdr ms) nm (cons (car ms) acc)))))
+
+;; Closed singleton symbol members of a GENERIC-pass type (`"sym:x"` or `("or" (...))`), else `nil`.
+(def xa-sym-members-gen (tp)
+  (cond
+    ((xa-sym-lit-p tp) (list tp))
+    ((and (pairp tp) (equal (car tp) "or") (xa-sym-all-lit-p (nth 1 tp))) (nth 1 tp))
+    (t nil)))
+
+;; Closed singleton symbol members of a MONO-pass type (`"sym:x"`, `(or m ...)`, or narrowed `(or-inf m ...)`), else `nil`.
+(def xa-sym-members-mono (tp)
+  (cond
+    ((xa-sym-lit-p tp) (list tp))
+    ((and (pairp tp) (or (eq (car tp) 'or) (eq (car tp) 'or-inf)) (xa-sym-all-lit-p (cdr tp))) (cdr tp))
+    (t nil)))
+
+;; Tests whether a generic closed-union descriptor carries the `'inf` provenance marker added by branch joins
+;; and flow-sensitive narrowing, distinguishing inferred unions from declared annotations.
+(def xa-sym-or-inf-p (tp)
+  (and (pairp tp) (equal (car tp) "or") (not (null (xa-nth-safe 2 tp)))))
+
+;; Maximum number of members a joined closed symbol union keeps before widening to plain `sym`, bounding the
+;; descriptors a long chain of symbol-returning branches can build.
+(def xa-sym-join-lim () 24)
+
+;; Folds one member list into a reversed deduplicated accumulator.
+(def xa-sym-union-add (ms acc)
+  (cond
+    ((null ms) acc)
+    ((xa-sym-str-member-p (car ms) acc) (xa-sym-union-add (cdr ms) acc))
+    (t (xa-sym-union-add (cdr ms) (cons (car ms) acc)))))
+
+;; Deduplicated union of two singleton member lists in first-seen order.
+(def xa-sym-union2 (a b)
+  (reverse (xa-sym-union-add b (xa-sym-union-add a nil))))
+
+;; Tests whether a generic-pass type is plain `sym` or a closed singleton symbol type or union, the family a
+;; symbol branch join stays inside.
+(def xa-sym-symish-p (tp)
+  (or (equal tp "sym") (not (null (xa-sym-members-gen tp)))))
+
+;; Branch join of two generic-pass singleton symbol types or closed symbol unions: `(if c 'get 'post)` joins
+;; to `("or" ("sym:get" "sym:post") 'inf)`, mixing with non-singleton `sym` (or overflowing the union budget)
+;; widens cleanly to `sym`, and joining two identical DECLARED closed unions preserves declared provenance.
+(def xa-sym-join-gen (d1 d2)
+  (cond
+    ((and (equal d1 "sym") (xa-sym-symish-p d2)) "sym")
+    ((and (equal d2 "sym") (xa-sym-symish-p d1)) "sym")
+    ((and (xa-gtyp-or-p d1) (xa-gtyp-or-p d2)
+          (null (xa-sym-or-inf-p d1)) (null (xa-sym-or-inf-p d2))
+          (xa-sym-all-lit-p (nth 1 d1)) (xa-sym-all-lit-p (nth 1 d2))
+          (xa-gtyp-or-set-eq-p (nth 1 d1) (nth 1 d2)))
+     d1)
+    (t
+     (let ((a (xa-sym-members-gen d1))
+           (b (xa-sym-members-gen d2)))
+       (if (or (null a) (null b))
+         nil
+         (let ((ms (xa-sym-union2 a b)))
+           (cond
+             ((> (xa-list-len ms) (xa-sym-join-lim)) "sym")
+             ((null (cdr ms)) (car ms))
+             (t (list "or" ms 'inf)))))))))
+
+;; Branch-join result for the generic join's union arm: the exact closed symbol union when both sides are
+;; symbol types, else the ordinary `(or d1 d2)` descriptor.
+(def xa-sym-join-or (d1 d2)
+  (let ((sj (xa-sym-join-gen d1 d2)))
+    (if (null sj) (xa-gtyp-mk-or (list d1 d2)) sj)))
+
+;;; ============================================================================
+;;; 2. Quoted Symbol Literals in Type Position
+;;; ============================================================================
+
+;; Recognizes `(quote <x>)` written in a type position; the reader parses `'ok` into exactly this shape.
+(def xa-sym-type-quote-p (typ)
+  (and (pairp typ)
+    (symbolp (car typ))
+    (equal (string-downcase (str (car typ))) "quote")
+    (pairp (cdr typ))
+    (null (cdr (cdr typ)))))
+
+;; Exact symbol name of a quoted type literal, rejecting every non-symbol quote (`'123`, `'"s"`, `'(a b)`,
+;; `'nil`, `'t`) and the EMPTY pipe-quoted symbol `'||` with a `Type error`, because only a non-empty symbol
+;; names a singleton symbol type (`alien-verify` and `alien-lean` reject `'||` the same way).
+(def xa-sym-type-quote-name (typ)
+  (let ((qv (nth 1 typ)))
+    (cond
+      ((null qv) (error "Type error: invalid quoted type 'nil, expected a symbol literal"))
+      ((eq qv t) (error "Type error: invalid quoted type 't, expected a symbol literal"))
+      ((and (symbolp qv) (> (len (str qv)) 0)) (str qv))
+      (t
+       (error
+         (cat "Type error: invalid quoted type '"
+           (cat (format-sexp qv) ", expected a symbol literal")))))))
+
+;; Normalizes a quoted symbol type annotation to its canonical `"sym:<name>"` runtime descriptor.
+(def xa-sym-type-quote-norm (typ)
+  (xa-sym-mk (xa-sym-type-quote-name typ)))
+
+;; Singleton symbol names of a union's member list, in source order; every other member is skipped, so a
+;; repeat is caught whether or not the union is closed, exactly as `alien-lean` catches it.
+(def xa-sym-union-lit-names (ms acc)
+  (if (null (pairp ms))
+    (reverse acc)
+    (xa-sym-union-lit-names (cdr ms)
+      (if (xa-sym-type-quote-p (car ms))
+        (cons (xa-sym-type-quote-name (car ms)) acc)
+        acc))))
+
+;; First name of `names` that already appeared, or nil when they are pairwise distinct.
+(def xa-sym-first-dup (names seen)
+  (cond
+    ((null names) nil)
+    ((not (null (xa-sb-has-p (car names) seen))) (car names))
+    (t (xa-sym-first-dup (cdr names) (xa-avl-put (car names) t seen)))))
+
+;; Rejects a union that repeats a singleton symbol member. The reader folds symbol case, so `'ok` and `'OK`
+;; are one and the same member and `(or 'ok 'OK)` is the same mistake as `(or 'ok 'ok)`: the second arm is
+;; unreachable, and `case` exhaustiveness over the union would otherwise count one member twice. The
+;; wording matches `alien-verify` and `alien-lean`, so all three tools reject the same source.
+(def xa-sym-chk-union-dups (ms)
+  (let ((dup (xa-sym-first-dup (xa-sym-union-lit-names ms nil) nil)))
+    (if (null dup)
+      t
+      (error
+        (cat "Type error: duplicate member '"
+          (cat dup (cat " in singleton symbol union " (format-sexp (cons 'or ms)))))))))
+
+;;; ============================================================================
+;;; 3. Runtime Guard Lowering
+;;; ============================================================================
+
+;; Runtime guard predicate of a singleton descriptor: the value must be a symbol AND `eq` to that exact
+;; symbol, so a wrong symbol and every non-symbol both trap with `Runtime type error`.
+(def xa-sym-guard-ast (vsym nm)
+  (list 'and
+    (list '__xa_b_symbolp vsym)
+    (list '__xa_b_eq vsym (list 'quote (string-to-symbol nm)))))
+
+;; Guard predicate for a normalized type code when (and only when) it is a singleton symbol descriptor.
+(def xa-sym-guard-for (vsym pt)
+  (if (xa-sym-lit-p pt) (xa-sym-guard-ast vsym (xa-sym-lit-name pt)) nil))
+
+;;; ============================================================================
+;;; 4. Flow-Sensitive `(eq x 'name)` / `(equal x 'name)` Narrowing
+;;; ============================================================================
+
+;; Symbol name of a `(quote <sym>)` VALUE expression, or `nil` for every other expression, so an equality
+;; test against a quoted symbol literal can narrow the other operand.
+(def xa-sym-quote-expr-name (e)
+  (if (null (xa-sym-type-quote-p e))
+    nil
+    (let ((qv (nth 1 e)))
+      (if (and (symbolp qv) (not (null qv)) (not (eq qv t))) (str qv) nil))))
+
+;; Positive `(eq x 'name)` narrowing of a plain `sym` (or still-unknown) local to the singleton it must hold,
+;; matching the mono pass (`xa-typ-pred-refine-one`), which narrows an `any` local the same way.
+(def xa-sym-narrow-wide (cur nm truth)
+  (if (and truth (or (null cur) (equal cur "sym") (equal cur "__err__")))
+    (cons t (xa-sym-mk nm))
+    nil))
+
+;; Narrowing of a non-nullable type through `(eq x 'nm)`: the true branch keeps the single member and the
+;; false branch drops it (`"__err__"` when nothing survives, which marks the branch unreachable). A multi-member
+;; narrowed remainder carries the `'inf` provenance marker so a catch-all `case` in that branch stays open.
+(def xa-sym-narrow-in (cur nm truth)
+  (let ((ms (xa-sym-members-gen cur)))
+    (cond
+      ((null ms) (xa-sym-narrow-wide cur nm truth))
+      (truth
+       (if (xa-sym-name-member-p nm ms) (cons t (xa-sym-mk nm)) (cons t "__err__")))
+      (t
+       (let ((rest (xa-sym-drop-name ms nm nil)))
+         (cond
+           ((equal (xa-list-len rest) (xa-list-len ms)) nil)
+           ((null rest) (cons t "__err__"))
+           ((null (cdr rest)) (cons t (car rest)))
+           (t (cons t (list "or" rest 'inf)))))))))
+
+;; Flow-sensitive narrowing of a local's generic type through a symbol equality test, carrying a nullable
+;; `(? T)` wrapper into the false branch (the test says nothing about `nil` there).
+(def xa-sym-narrow-eq (cur nm truth)
+  (let* ((isopt (and (pairp cur) (equal (car cur) "?")))
+         (inner (if isopt (nth 1 cur) cur))
+         (r (xa-sym-narrow-in inner nm truth)))
+    (cond
+      ((null r) nil)
+      ((and isopt (null truth)) (cons t (xa-gtyp-mk-opt (cdr r))))
+      (t r))))
+
+;; Splits an unshadowed 2-argument `eq`/`equal` test into `(local-name . symbol-name)` when exactly one side
+;; is a quoted symbol literal and the other an unmutated local variable, else `nil`.
+(def xa-sym-eq-test-pair (args mset)
+  (let* ((a (car args))
+         (b (nth 1 args))
+         (an (xa-sym-quote-expr-name a))
+         (bn (xa-sym-quote-expr-name b))
+         (v (cond
+              ((and (null an) (not (null bn))) a)
+              ((and (null bn) (not (null an))) b)
+              (t nil)))
+         (nm (if (null an) bn an)))
+    (if (or (null nm) (null v) (null (symbolp v)) (not (null (xa-sb-has-p (str v) mset))))
+      nil
+      (cons (str v) nm))))
+
+;; Mono-pass fact an unshadowed 2-argument `eq`/`equal` test against a quoted symbol literal proves about an
+;; unmutated local: `(local . "sym:<name>")` on its TRUE branch and `(local . (sym-not . <name>))` on its FALSE
+;; branch, or `nil` when the test proves nothing.
+(def xa-sym-mono-eq-fact (hn args env funs mset truth)
+  (cond
+    ((null (xa-str-in (xa-bi-name hn) "eq" "equal")) nil)
+    ((and (null (xa-bi-alias-p hn)) (or (xa-sb-has-p hn env) (xa-sb-has-p hn funs))) nil)
+    ((null (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))) nil)
+    (t
+     (let ((pr (xa-sym-eq-test-pair args mset)))
+       (if (or (null pr) (null (xa-sb-has-p (car pr) env)))
+         nil
+         (cons (car pr) (if truth (xa-sym-mk (cdr pr)) (cons 'sym-not (cdr pr)))))))))
+
+;; Narrowing of a mono-pass local descriptor through a positive singleton equality (`"sym:<name>"`) or negative
+;; subtraction (`(sym-not . <name>)`), preserving an outer `(opt ...)` wrapper on the false branch.
+(def xa-sym-mono-refine (tp tgt)
+  (let* ((isopt (and (pairp tp) (eq (car tp) 'opt)))
+         (isopt-s (and (stringp tp) (xa-typ-is-opt-p tp)))
+         (inner (cond (isopt (cdr tp)) (isopt-s (xa-typ-opt-inner tp)) (t tp)))
+         (ms (xa-sym-members-mono inner)))
+    (if (and (pairp tgt) (eq (car tgt) 'sym-not))
+      (if (null ms)
+        tp
+        (let ((rest (xa-sym-drop-name ms (cdr tgt) nil)))
+          (cond
+            ((equal (xa-list-len rest) (xa-list-len ms)) tp)
+            ((null rest) (if (or isopt isopt-s) "nil" 'dead))
+            ((null (cdr rest))
+             (if (or isopt isopt-s) (cat "opt:" (car rest)) (car rest)))
+            (t
+             (let ((u (cons 'or-inf rest)))
+               (if (or isopt isopt-s) (cons 'opt u) u))))))
+      (let ((nm (xa-sym-lit-name tgt)))
+        (cond
+          ((not (null ms)) (if (xa-sym-name-member-p nm ms) tgt 'dead))
+          ((or (null inner) (equal inner 0) (equal inner "sym") (equal inner "__err__")) tgt)
+          (t tp))))))
+
+;; Refines the flow environment of one branch of an `(eq x 'name)` / `(equal x 'name)` test, leaving it
+;; untouched when the test names no unmutated local or the local's type learns nothing.
+(def xa-sym-narrow-eq-env (args env state dyn truth)
+  (let ((pr (xa-sym-eq-test-pair args (vec-ref state 4))))
+    (if (null pr)
+      env
+      (let ((hit (xa-avl-get (car pr) (car env))))
+        (if (null hit)
+          env
+          (let ((r (xa-sym-narrow-eq (xa-gtyp-deref (cdr hit) (car dyn)) (cdr pr) truth)))
+            (if (null r) env (xa-gtyp-env-put (car pr) (cdr r) env))))))))
+
+;;; ============================================================================
+;;; 5. Exhaustive `case` Checking
+;;; ============================================================================
+
+;; Surface spelling of a closed singleton symbol scrutinee type for the Wave-T12 `case` diagnostics.
+(def xa-sym-desc-disp (ms)
+  (if (and (pairp ms) (null (cdr ms)))
+    (xa-sym-disp (car ms))
+    (cat "(or" (cat (xa-sym-disp-join ms "") ")"))))
+
+;; Appends space-separated surface spellings of every singleton member onto `acc`.
+(def xa-sym-disp-join (ms acc)
+  (if (null ms)
+    acc
+    (xa-sym-disp-join (cdr ms) (cat acc (cat " " (xa-sym-disp (car ms)))))))
+
+;; Keys a `case` clause head names: a bare atom head is one key, a list head is its key list.
+(def xa-sym-case-keys (hd)
+  (if (pairp hd) hd (list hd)))
+
+;; Displays one `case` key for the unreachable-arm diagnostic (`'geet` for a symbol, the raw datum else).
+(def xa-sym-key-disp (k)
+  (if (symbolp k) (cat "'" (str k)) (format-sexp k)))
+
+;; Tests whether a `case` clause is the `else`/`t` catch-all arm.
+(def xa-sym-case-def-p (cl)
+  (and (pairp cl) (pairp (cdr cl)) (xa-case-is-def-head-p (car cl))))
+
+;; A `case` key is an UNEVALUATED datum, so a quoted symbol key `'get` compares against the two-element list
+;; `(quote get)` and can never match a symbol scrutinee; it is rejected with the spelling the author meant.
+(def xa-sym-quoted-key-err (k)
+  (let ((qn (xa-sym-quote-expr-name k)))
+    (error
+      (cat "Type error: quoted case key '"
+        (cat qn (cat " cannot match symbol scrutinee; write bare key (" (cat qn ")")))))))
+
+;; Validates one clause's keys against the scrutinee's closed members, raising `quoted case key`,
+;; `duplicate case arm` and `unreachable case arm` with the exact Wave-T12 wording, and returns the
+;; extended covered-name list.
+(def xa-sym-case-keys-scan (ks ms covered)
+  (if (null (pairp ks))
+    covered
+    (let* ((k (car ks))
+           (nm (if (and (symbolp k) (not (null k)) (not (eq k t))) (str k) nil)))
+      (cond
+        ((and (null nm) (not (null (xa-sym-quote-expr-name k)))) (xa-sym-quoted-key-err k))
+        ((or (null nm) (null (xa-sym-name-member-p nm ms)))
+         (error
+           (cat "Type error: unreachable case arm "
+             (cat (xa-sym-key-disp k) (cat " not in " (xa-sym-desc-disp ms))))))
+        ((xa-sym-str-member-p nm covered)
+         (error (cat "Type error: duplicate case arm '" nm)))
+        (t (xa-sym-case-keys-scan (cdr ks) ms (cons nm covered)))))))
+
+;; Collects one clause's keys WITHOUT raising, used by the inference probe that only needs coverage.
+(def xa-sym-case-keys-safe (ks ms covered)
+  (if (null (pairp ks))
+    covered
+    (let* ((k (car ks))
+           (nm (if (and (symbolp k) (not (null k)) (not (eq k t))) (str k) nil)))
+      (xa-sym-case-keys-safe (cdr ks) ms
+        (if (and (not (null nm)) (xa-sym-name-member-p nm ms)) (cons nm covered) covered)))))
+
+;; Open-dispatch key scan of a `case` that HAS a catch-all over an inferred closed type: a key outside the
+;; type is dead but legal (a macro-generated dispatch table, or a scrutinee narrowed by `(eq x 'get)`), so only
+;; an always-wrong quoted key (`'get`, and the never-symbol `'nil`, `'t`, `'3`) and a repeated symbol key are
+;; rejected. Returns the extended seen-name list.
+(def xa-sym-case-keys-open (ks ms covered)
+  (if (null (pairp ks))
+    covered
+    (let* ((k (car ks))
+           (nm (if (and (symbolp k) (not (null k)) (not (eq k t))) (str k) nil)))
+      (cond
+        ((and (null nm) (not (null (xa-sym-quote-expr-name k)))) (xa-sym-quoted-key-err k))
+        ((and (null nm) (xa-sym-type-quote-p k))
+         (error
+           (cat "Type error: unreachable case arm "
+             (cat (xa-sym-key-disp k) (cat " not in " (xa-sym-desc-disp ms))))))
+        ((null nm) (xa-sym-case-keys-open (cdr ks) ms covered))
+        ((xa-sym-str-member-p nm covered) (error (cat "Type error: duplicate case arm '" nm)))
+        (t (xa-sym-case-keys-open (cdr ks) ms (cons nm covered)))))))
+
+;; Scans every clause of a `case` over a closed singleton symbol scrutinee, returning
+;; `(covered-names . has-catch-all)`. `mode` 0 raises every diagnostic, 1 is the non-raising inference probe
+;; and 2 the open-dispatch scan (`xa-sym-case-keys-open`, whose seen names are not a coverage set).
+(def xa-sym-case-scan (cls ms covered hasdef mode)
+  (cond
+    ((null cls) (cons covered hasdef))
+    ((null (pairp (car cls))) (cons covered hasdef))
+    ((xa-sym-case-def-p (car cls)) (xa-sym-case-scan (cdr cls) ms covered t mode))
+    ((null (pairp (cdr (car cls)))) (cons covered hasdef))
+    (t
+     (let ((ks (xa-sym-case-keys (car (car cls)))))
+       (xa-sym-case-scan (cdr cls) ms
+         (cond
+           ((equal mode 1) (xa-sym-case-keys-safe ks ms covered))
+           ((equal mode 2) (xa-sym-case-keys-open ks ms covered))
+           (t (xa-sym-case-keys-scan ks ms covered)))
+         hasdef mode)))))
+
+;; Tests whether a `case` reaches a `t`/`else` catch-all arm, stopping at the first malformed clause exactly as
+;; `xa-sym-case-scan` (and `xa-gtyp-case-has-def-p`) do.
+(def xa-sym-case-any-def-p (cls)
+  (cond
+    ((null (pairp cls)) nil)
+    ((null (pairp (car cls))) nil)
+    ((xa-sym-case-def-p (car cls)) t)
+    ((null (pairp (cdr (car cls)))) nil)
+    (t (xa-sym-case-any-def-p (cdr cls)))))
+
+;; First member of the scrutinee's closed union no arm covers, or `nil` when every member is matched.
+(def xa-sym-case-missing (ms covered)
+  (cond
+    ((null ms) nil)
+    ((xa-sym-str-member-p (xa-sym-lit-name (car ms)) covered) (xa-sym-case-missing (cdr ms) covered))
+    (t (car ms))))
+
+;; A literal `(quote ...)` scrutinee keeps the legacy `case` behaviour: its singleton type IS the literal, so
+;; every other arm would read as unreachable, which is noise rather than a bug in the program.
+(def xa-sym-case-scrut-ok-p (scrut)
+  (null (xa-sym-type-quote-p scrut)))
+
+;; Full Wave-T12 `case` check: raises `duplicate case arm`, `unreachable case arm` and `non-exhaustive case`,
+;; and returns `t` when the form leaves no implicit `nil` fallthrough (statically total, or a catch-all). A
+;; `case` with a catch-all is an open dispatch: unless `strictdef` says the closed type was declared, its keys
+;; get only the open scan, so an inferred type never turns a legal legacy arm into a compile error.
+(def xa-sym-case-verify (ms cls strictdef)
+  (let* ((isopen (and (null strictdef) (xa-sym-case-any-def-p cls)))
+         (sc (xa-sym-case-scan cls ms nil nil (if isopen 2 0)))
+         (miss (if isopen nil (xa-sym-case-missing ms (car sc)))))
+    (cond
+      ((null miss) t)
+      ((not (null (cdr sc))) t)
+      (t
+       (error
+         (cat "Type error: non-exhaustive case on "
+           (cat (xa-sym-desc-disp ms) (cat ": missing " (xa-sym-disp miss)))))))))
+
+;; Non-raising exhaustiveness probe so type INFERENCE keeps the exact join of a statically total `case`
+;; (returning `t`) without turning a speculative inference round into a compile error.
+(def xa-sym-case-exh-p (ms cls)
+  (let ((sc (xa-sym-case-scan cls ms nil nil 1)))
+    (or (not (null (cdr sc))) (null (xa-sym-case-missing ms (car sc))))))
+
+;; Generic-pass entry: verifies a `case` whose scrutinee has a closed singleton symbol type and reports
+;; whether the form is total; every other scrutinee keeps the caller's `hasdef`. Declared closed unions of
+;; two or more members (`("or" ms)` without `'inf`) keep the unreachable-arm typo check even under a catch-all,
+;; while inferred branch joins and narrowed unions (`("or" ms 'inf)`) and lone singletons keep the open scan.
+(def xa-sym-case-chk-gen (scrut vt cls hasdef)
+  (if (null (xa-sym-case-scrut-ok-p scrut))
+    hasdef
+    (let ((ms (xa-sym-members-gen vt)))
+      (if (null ms)
+        hasdef
+        (or (xa-sym-case-verify ms cls (and (pairp (cdr ms)) (null (xa-sym-or-inf-p vt)))) hasdef)))))
+
+;; Generic-pass inference entry: the non-raising exhaustiveness probe behind the exact `case` join.
+(def xa-sym-case-exh-gen (scrut vt cls hasdef)
+  (if (or (not (null hasdef)) (null (xa-sym-case-scrut-ok-p scrut)))
+    hasdef
+    (let ((ms (xa-sym-members-gen vt)))
+      (if (null ms) hasdef (xa-sym-case-exh-p ms cls)))))
+
+;; Expression-position entry of the generic pass. A `case` in value position is reached through
+;; `xa-gtyp-eval`, which must raise the same missing / unreachable / quoted-key diagnostics the statement
+;; position raises; only a SPECULATIVE inference round (`isinf`, the return-type fixpoint and the bottom
+;; probe, which re-run a body and throw the result away) keeps the non-raising probe, so a round that is
+;; discarded can never fail a build.
+(def xa-sym-case-chk-eval (scrut vt cls hasdef isinf)
+  (if (null isinf)
+    (xa-sym-case-chk-gen scrut vt cls hasdef)
+    (xa-sym-case-exh-gen scrut vt cls hasdef)))
+
+;; Mono-pass entry: raises the Wave-T12 `case` diagnostics (the legacy pass runs first, so it owns the
+;; message) and reports that a statically total `case` leaves no implicit `nil` fallthrough to check. Declared
+;; multi-member unions `(or ...)` keep the unreachable-arm check under a catch-all, while false-branch narrowed
+;; `(or-inf ...)` unions and lone singletons get the open scan.
+(def xa-sym-case-exh-mono (scrut cls env state)
+  (if (null (xa-sym-case-scrut-ok-p scrut))
+    nil
+    (let* ((vt (xa-typ-infer-val scrut env state))
+           (ms (xa-sym-members-mono vt))
+           (isinf (and (pairp vt) (eq (car vt) 'or-inf))))
+      (if (null ms) nil (xa-sym-case-verify ms cls (and (pairp (cdr ms)) (null isinf)))))))
+
+;;; ============================================================================
+;;; 6. Mono-Pass Compatibility Helpers (relocated from `xa_comp_mac.aln`)
+;;; ============================================================================
+
+;; Coarse mono-pass compatibility between a length-indexed vector descriptor and another type code: a
+;; length-indexed vector interoperates with its own unindexed kind (and `vec` with tuples/structs), while
+;; precise length agreement is enforced by the generic checker.
+(def xa-typ-vecn-compat-p (t1 t2)
+  (let ((k1 (xa-typ-vecn-kind t1))
+        (k2 (xa-typ-vecn-kind t2)))
+    (cond
+      ((and (not (null k1)) (not (null k2))) (equal k1 k2))
+      ((not (null k1))
+       (or (equal t2 k1)
+         (and (equal k1 "vec") (or (xa-typ-is-tup-p t2) (xa-typ-is-struct-p t2)))))
+      (t
+       (or (equal t1 k2)
+         (and (equal k2 "vec") (or (xa-typ-is-tup-p t1) (xa-typ-is-struct-p t1))))))))
+
+;; Tests whether `nil` inhabits some member of a mono union descriptor (`nil`, `bool`, `list`, or a
+;; nullable `opt:` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
+(def xa-typ-nil-ok-some-p (ms)
+  (cond
+    ((null ms) nil)
+    ((or (equal (car ms) "nil") (equal (car ms) "bool") (equal (car ms) "list")
+       (xa-typ-is-opt-p (car ms))
+       (and (pairp (car ms)) (eq (car (car ms)) 'opt)))
+     t)
+    (t (xa-typ-nil-ok-some-p (cdr ms)))))
+
+;; Tests whether actual type `ta` is mono-compatible with some member of an expected union descriptor,
+;; keeping the widening direction (`i64` flows into `(or int str)`, `int` does not flow into `(or i64 str)`).
+(def xa-typ-compat-into-some-p (ms ta)
+  (cond
+    ((null ms) nil)
+    ((xa-typ-compat-p ta (car ms)) t)
+    (t (xa-typ-compat-into-some-p (cdr ms) ta))))
+
+;; Tests whether any member of a union descriptor is mono-compatible with `tk`.
+(def xa-typ-compat-some-p (ms tk)
+  (cond
+    ((null ms) nil)
+    ((xa-typ-compat-p (car ms) tk) t)
+    (t (xa-typ-compat-some-p (cdr ms) tk))))
+
+;;; ============================================================================
+;;; 7. Numeric Widening Lattice (relocated from `xa_comp_types.aln`)
+;;; ============================================================================
+
+;; Exact-integer and numeric widening lattice shared by unification, container element positions and branch
+;; joins: `i64 <: int <: num` and `f64 <: num` hold one way only, so narrowing (`int -> i64`, `num -> int`,
+;; `num -> f64`) stays statically rejected and only a predicate refinement recovers the narrower type.
+(def xa-gtyp-num-widen-ok-p (t1 t2)
+  (cond
+    ((equal t2 "num") (xa-str-in t1 "i64" "int" "f64" "num"))
+    ((equal t2 "int") (xa-str-in t1 "i64" "int"))
+    (t nil)))
+
+;; Tests whether a normalized base name is one of the four numeric scalars.
+(def xa-gtyp-num-base-p (s)
+  (xa-str-in s "i64" "int" "f64" "num"))
+
+;; Least upper bound of two numeric scalar bases, or `nil` when the pair has no `int`/`num` member (keeping the
+;; legacy `i64` vs `f64` join, which widens to gradual `any` rather than collapsing to `num`).
+(def xa-gtyp-num-join-base (s1 s2)
+  (cond
+    ((null (and (xa-gtyp-num-base-p s1) (xa-gtyp-num-base-p s2))) nil)
+    ((and (null (xa-str-in s1 "int" "num")) (null (xa-str-in s2 "int" "num"))) nil)
+    ((and (xa-str-in s1 "i64" "int") (xa-str-in s2 "i64" "int")) "int")
+    (t "num")))

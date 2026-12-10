@@ -1,0 +1,49 @@
+#!/usr/bin/env alien-run
+;; From the repo root: bench/alien_os/layer0_build.aln WORKDIR
+;; Emits layer0-x86-64 and layer0-aarch64. Each runs as ELF {ring|cap|frame} N.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Runs the native emitter and requires its success sentinel before returning to the driver.
+(def- emit-layer0 ((emitter str) (work str) (target str)) -> bool (!io !exec)
+  (let* ((out (cat work "/layer0-" target))
+         (args (str (list target out)))
+         (r (sh/exec-cmd (list emitter "--call" "xa-l0-emit" "--args" args) "")))
+    (if (and (= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "\"ok\""))
+      t
+      (progn (print-err (cat "Layer-0 " target " emit failed: " (at r 1) (at r 2))) nil))))
+
+;; Resolves the bootstrap compiler before issuing any build subprocesses.
+(def- compiler-path ((name str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((< (string-find name "/" 0) 0) (sh/which name))
+    ((and (sh/file-p name) (sh/exec-p name)) name)
+    (t nil)))
+
+;; Builds the emitter from the assembled compiler, the actual self-test leaves, and the benchmark.
+(def- build-layer0 ((compiler str) (work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((src (cat work "/layer0-emitter.aln"))
+         (elf (cat work "/layer0-emitter"))
+         (combined (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (read-file "bench/alien_os/layer0_emit.aln") "\n")))
+         (_ (write-file src combined))
+         (r (sh/exec-cmd (list compiler "--call" "xa-compile-air-m4b-elf-packed"
+                               "--aln-file-arg" src "--out-elf" elf) "")))
+    (if (and (= (at r 0) 0) (sh/exec-p elf))
+      (and (emit-layer0 elf work "x86-64") (emit-layer0 elf work "aarch64"))
+      (progn (print-err (cat "Layer-0 emitter compile failed: " (at r 1) (at r 2))) nil))))
+
+;; Accepts a single scratch directory and emits the two standalone Linux ELF images there.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+  (let* ((args (cdr (sys-argv)))
+         (name (sh/getenv-or "COMPILER" "build/alien-compiler"))
+         (compiler (compiler-path name)))
+    (cond
+      ((or (null args) (not (null (cdr args))))
+       (print-err "usage: bench/alien_os/layer0_build.aln WORKDIR") 2)
+      ((not compiler) (print-err (cat "Layer-0 compiler not found: " name)) 1)
+      ((not (sh/mkdir-p (car args))) (print-err (cat "Cannot create " (car args))) 1)
+      ((build-layer0 compiler (car args)) 0)
+      (t 1))))

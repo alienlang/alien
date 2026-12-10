@@ -1,0 +1,395 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/seal_native_test.aln -- Native SecretSlot parity, slab wipe audit, and seal profile ABI tests
+;;; for AlienDB Mobile ADME v1 (`seal.aln` + `seal_key_native.aln` + `seal_key_wasm.aln` + `profile_seal*.aln`).
+;;; Verifies:
+;;; (1) 100% byte-for-byte parity between native SecretSlot and Wasm32 Option 6A across all 4 ADME v1 classes,
+;;;     plus native wiped-ring SealKeyWiped handling and 400-byte filename rejection (zero abort).
+;;; (2) Live /proc/self/mem scan verifying 0 residual key bytes in the native SecretSlot slab after
+;;;     immediate wipe (DEK_atrest, PRK_atrest, K_sync, K_log) and after seal-keyring-wipe! (role PRKs).
+;;; (3) Compilation and live execution of both profile_seal.aln (Wasm32) and profile_seal_native.aln (native .o),
+;;;     asserting adm_seal_version==1, adm_seal_suite==1, adm_seal_self_test==0, and magic/manifest detectors.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import db_mobile.segment :as sg)
+(import db_mobile.seal :as sl)
+(import db_mobile.seal_key_native :as skn)
+(import db_mobile.seal_key_wasm :as skw)
+
+;; Fail-closed assertion helper.
+(def- chk ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "seal_native_test FAIL: " msg))))
+
+;; Build deterministic byte range [start, start + n).
+(def- seq-bytes-loop ((start i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (seq-bytes-loop start (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ start i) 255)))))
+
+;; Return n deterministic bytes starting at start.
+(def- seq-bytes ((start i64) (n i64)) -> str
+  (seq-bytes-loop start 0 n (strbuf-new n)))
+
+;; Extract SealErr integer code (0 when Ok).
+(def- (err-code a) ((r (res/Result a sl/SealErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sl/seal-err-code e))))
+
+;; Unwrap SealOut bytes or raise.
+(def- unwrap-out ((r (res/Result sl/SealOut sl/SealErr)) (who str)) -> str
+  (match r ((res/Ok o) (sl/sealout-bytes o)) ((res/Err e) (error (cat who ": " (sl/seal-err-msg e))))))
+
+;; Unwrap Ok str or raise.
+(def- unwrap-str ((r (res/Result str sl/SealErr)) (who str)) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat who ": " (sl/seal-err-msg e))))))
+
+;; Build a minimal valid 68-byte ADMC v1 raw message for kind (1=Req, 2=Resp) and group gid.
+(def- mk-dummy-admc ((kind i64) (gid i64)) -> str
+  (let ((hdr (cat "ADMC" (bytes-byte 1) (bytes-byte kind) (bytes-byte 0) (bytes-byte 0)
+                  (bytes-u64 gid) "0123456789abcdef0123456789abcdef" (bytes-u64 1) (bytes-u64 1))))
+    (cat hdr (bytes-u32 (bytes-crc32c hdr 0 64)))))
+
+;; Return n zero bytes.
+(def- zeros-loop ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (zeros-loop (fx- n 1) (strbuf-push-byte! sb 0))))
+
+;; Return a string of n zero bytes.
+(def- zeros ((n i64)) -> str
+  (zeros-loop n (strbuf-new n)))
+
+;; Build a valid ADMS v1 segment for kind, checkpoint_id, and payload.
+(def- mk-adms ((kind i64) (cid i64) (payload str)) -> str
+  (let ((oid (if (or (fx= kind 4) (fx= kind 5) (fx= kind 6)) 1 0))
+        (dv (if (or (fx= kind 4) (fx= kind 5) (fx= kind 6)) 1 0)))
+    (match (sg/adms-encode (sg/make-segheader kind "0123456789abcdef0123456789abcdef" 1 oid dv 10 (len payload) cid)
+                           payload)
+      ((res/Ok b) b)
+      ((res/Err e) (error (sg/seg-err-msg e))))))
+
+;; Verify 100% byte-for-byte parity between native SecretSlot and Wasm32 Option 6A, wiped-ring errors, and long names.
+(def- test-native-wasm-parity () -> bool !io
+  (let* ((did (seq-bytes 16 32))
+         (dek (seq-bytes 32 32))
+         (ks (seq-bytes 80 32))
+         (msalt (seq-bytes 1 24))
+         (ssalt (seq-bytes 49 24))
+         (lsalt (seq-bytes 97 24))
+         (rsalt (seq-bytes 129 24))
+         (be-n (skn/seal-backend-native))
+         (be-w (skw/seal-backend-wasm))
+         (sep-n (sl/seal-keyring-new be-n 1 did dek 42 dek))
+         (kr-n (match (sl/seal-keyring-new be-n 1 did dek 42 ks) ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (kr-w (match (sl/seal-keyring-new be-w 1 did dek 42 ks) ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (man (sl/make-sealedmanifest 7 1 2 16777216 did msalt "0123456789abcdef0123456789abcdef" 1 10 12 2
+                (list (sg/make-structentry 1 1 1 t))
+                (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+                (list (sl/make-sealedlogentry 2 "log-2.adml" lsalt 11 0))))
+         (man-n (unwrap-out (sl/seal-manifest kr-n man) "man-n"))
+         (man-w (unwrap-out (sl/seal-manifest kr-w man) "man-w"))
+         (seg-pt (seq-bytes 7 5000))
+         (seg-n (unwrap-out (sl/seal-segment kr-n 2 "seg-1-0.adms" ssalt 4096 seg-pt) "seg-n"))
+         (seg-w (unwrap-out (sl/seal-segment kr-w 2 "seg-1-0.adms" ssalt 4096 seg-pt) "seg-w"))
+         (seg-hdr (match (sl/open-segment-header seg-n) ((res/Ok h) h) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (lh-n (unwrap-out (sl/seal-log-header kr-n 2 11 lsalt) "lh-n"))
+         (lh-w (unwrap-out (sl/seal-log-header kr-w 2 11 lsalt) "lh-w"))
+         (fr-n (unwrap-str (sl/seal-log-frame kr-n 2 lsalt 100 11 1 "hello-native-slot") "fr-n"))
+         (fr-w (unwrap-str (sl/seal-log-frame kr-w 2 lsalt 100 11 1 "hello-native-slot") "fr-w"))
+         (sy-n (unwrap-out (sl/seal-sync-msg kr-n 1 rsalt (mk-dummy-admc 1 42)) "sy-n"))
+         (sy-w (unwrap-out (sl/seal-sync-msg kr-w 1 rsalt (mk-dummy-admc 1 42)) "sy-w"))
+         (long-name (seq-bytes 97 400)))
+    (chk (fx= (err-code sep-n) 2) "native DEK == K_sync rejected")
+    (chk (equal man-n man-w) "ADMN native vs wasm parity")
+    (chk (equal seg-n seg-w) "ADMS native vs wasm parity")
+    (chk (equal lh-n lh-w) "ADML header native vs wasm parity")
+    (chk (equal fr-n fr-w) "ADML frame native vs wasm parity")
+    (chk (equal sy-n sy-w) "ADMC sync native vs wasm parity")
+    (chk (equal (unwrap-str (sl/open-segment kr-n 2 "seg-1-0.adms" seg-w) "open-seg") seg-pt) "cross-open ADMS")
+    (chk (equal (unwrap-str (sl/open-sync-msg kr-n 1 sy-w) "open-sy") (mk-dummy-admc 1 42)) "cross-open ADMC")
+    ;; Opus M2: 400-byte filename must return SealBadHeader (14) on native SecretSlot without aborting!
+    (chk (fx= (err-code (sl/seal-segment kr-n 2 long-name (seq-bytes 58 24) 4096 "x")) 14) "native 400B seal-segment")
+    (chk (fx= (err-code (sl/open-segment kr-n 2 long-name seg-n)) 14) "native 400B open-segment")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 long-name seg-hdr 0 (sub seg-n 80 (fx+ 80 4112)))) 14)
+         "native 400B open-segment-chunk")
+    (chk (fx= (sl/seal-self-test be-n) 0) "native seal-self-test")
+    ;; Wiped ring returned by seal-keyring-wipe! must cleanly return SealKeyWiped (19) on native and wasm.
+    (let ((wn (sl/seal-keyring-wipe! kr-n))
+          (ww (sl/seal-keyring-wipe! kr-w)))
+      (chk (and (sl/sealkeyring-wiped wn) (sl/sealkeyring-wiped ww)) "both keyrings wiped")
+      (chk (fx= (err-code (sl/seal-manifest wn man)) 19) "native wiped seal-manifest")
+      (chk (fx= (err-code (sl/seal-segment wn 2 "seg-1-0.adms" ssalt 4096 "x")) 19) "native wiped seal-segment")
+      (chk (fx= (err-code (sl/seal-log-header wn 2 11 lsalt)) 19) "native wiped seal-log-header")
+      (chk (fx= (err-code (sl/seal-sync-msg wn 1 rsalt (mk-dummy-admc 1 42))) 19) "native wiped seal-sync-msg")
+      (chk (fx= (err-code (sl/open-sync-msg wn 1 sy-n)) 19) "native wiped open-sync-msg"))
+    (print "  [parity] native SecretSlot == Wasm32 Option 6A: ADMN, ADMS, ADML, ADMC 100% bit-exact")
+    t))
+
+;; Verify Gate G-CRYPTO native SecretSlot regressions: forged SealedSegHeader, all-zero keys, and ADMS cross-checks.
+(def- test-native-crypto-regressions () -> bool !io
+  (let* ((did (seq-bytes 16 32))
+         (dek (seq-bytes 32 32))
+         (ks (seq-bytes 80 32))
+         (ssalt (seq-bytes 49 24))
+         (be-n (skn/seal-backend-native))
+         (be-w (skw/seal-backend-wasm))
+         (kr-n (match (sl/seal-keyring-new be-n 1 did dek 42 ks) ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (kr-w (match (sl/seal-keyring-new be-w 1 did dek 42 ks) ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         ;; HIGH-1 forged SealedSegHeader reproducers
+         (hdr-400-salt (sl/make-sealedsegheader 2 did (seq-bytes 1 400) 4096 1 100))
+         (hdr-zero-salt (sl/make-sealedsegheader 2 did (zeros 24) 4096 1 100))
+         (hdr-bad-cnt (sl/make-sealedsegheader 2 did ssalt 4096 10 100))
+         ;; MEDIUM-2 ADMS inner cross-check fixtures
+         (adms-rows (mk-adms 2 7 "native-adms-rows-payload"))
+         (adms-gen (mk-adms 1 0 "native-adms-genesis-payload"))
+         (adms-kind3 (mk-adms 3 7 "native-adms-reg-payload"))
+         (adms-cid9 (mk-adms 2 9 "native-adms-wrong-cid"))
+         (env-rows-n (unwrap-out (sl/seal-adms-segment kr-n 2 "seg-7-0.adms" (seq-bytes 61 24) 4096 adms-rows) "adms-n"))
+         (env-rows-w (unwrap-out (sl/seal-adms-segment kr-w 2 "seg-7-0.adms" (seq-bytes 61 24) 4096 adms-rows) "adms-w"))
+         (env-gen-n (unwrap-out (sl/seal-adms-segment kr-n 1 "genesis.adms" (seq-bytes 62 24) 4096 adms-gen) "gen-n"))
+         (forged-kind (unwrap-out (sl/seal-segment kr-n 2 "seg-7-0.adms" (seq-bytes 63 24) 4096 adms-kind3) "fk"))
+         (forged-cid (unwrap-out (sl/seal-segment kr-n 2 "seg-7-0.adms" (seq-bytes 64 24) 4096 adms-cid9) "fc"))
+         (hdr-rows (match (sl/open-segment-header env-rows-n) ((res/Ok h) h) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (c0-rows (sub env-rows-n 80 (fx- (len env-rows-n) 4))))
+    ;; MEDIUM-1: all-zero 32-byte DEK_atrest or K_sync rejected on native SecretSlot
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 did (zeros 32) 0 nil)) 3) "native all-zero DEK_atrest")
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 nil nil 42 (zeros 32))) 3) "native all-zero K_sync")
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 did (zeros 32) 42 ks)) 3) "native all-zero DEK in combined ring")
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 did dek 42 (zeros 32))) 3) "native all-zero K_sync in combined ring")
+    ;; HIGH-1: all 3 forged SealedSegHeader reproducers return res/Err safely (zero SecretSlot abort, zero neg len)
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 "seg-1-0.adms" hdr-400-salt 0 (zeros 116))) 4)
+         "native 400B salt in SealedSegHeader")
+    (chk (fx= (err-code (sl/seal-segment-chunk-range hdr-400-salt 0)) 4) "native range 400B salt")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 "seg-1-0.adms" hdr-zero-salt 0 (zeros 116))) 4)
+         "native all-zero salt in SealedSegHeader")
+    (chk (fx= (err-code (sl/seal-segment-chunk-range hdr-zero-salt 0)) 4) "native range all-zero salt")
+    (chk (fx= (err-code (sl/seal-segment-chunk-range hdr-bad-cnt 9)) 14) "native range chunk_count mismatch")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 "seg-1-0.adms" hdr-bad-cnt 9 (zeros 16))) 14)
+         "native open-chunk chunk_count mismatch")
+    ;; MEDIUM-2: seal-adms-segment / open-adms-segment parity + expected-seg-kind / inner kind / checkpoint_id checks
+    (chk (equal env-rows-n env-rows-w) "ADMS seal-adms-segment native vs wasm parity")
+    (chk (equal (unwrap-str (sl/open-adms-segment kr-n 2 "seg-7-0.adms" env-rows-n) "open-adms-rows") adms-rows)
+         "native open-adms-segment rows")
+    (chk (equal (unwrap-str (sl/open-adms-segment kr-n 1 "genesis.adms" env-gen-n) "open-adms-gen") adms-gen)
+         "native open-adms-segment genesis")
+    (chk (fx= (err-code (sl/open-segment kr-n 3 "seg-7-0.adms" env-rows-n)) 14) "native open-segment kind mismatch")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 3 "seg-7-0.adms" hdr-rows 0 c0-rows)) 14)
+         "native open-segment-chunk kind mismatch")
+    (chk (fx= (err-code (sl/seal-adms-segment kr-n 2 "seg-7-0.adms" (seq-bytes 65 24) 4096 adms-kind3)) 14)
+         "native seal-adms-segment inner kind mismatch")
+    (chk (fx= (err-code (sl/seal-adms-segment kr-n 2 "seg-7-0.adms" (seq-bytes 66 24) 4096 adms-cid9)) 14)
+         "native seal-adms-segment checkpoint_id mismatch")
+    (chk (fx= (err-code (sl/open-adms-segment kr-n 2 "seg-7-0.adms" forged-kind)) 14)
+         "native open-adms-segment forged inner kind mismatch")
+    (chk (fx= (err-code (sl/open-adms-segment kr-n 2 "seg-7-0.adms" forged-cid)) 14)
+         "native open-adms-segment forged checkpoint_id mismatch")
+    (sl/seal-keyring-wipe! kr-n)
+    (sl/seal-keyring-wipe! kr-w)
+    (print "  [g-crypto] native forged-header, zero-key, and ADMS cross-check regressions passed")
+    t))
+
+;; Count occurrences of needle in fd over [addr..end), skipping unreadable ranges.
+(def- scan-mem-region ((fd i64) (addr i64) (end i64) (needle str) (hits i64)) -> i64 (!io !fs-ro !try)
+  (if (fx>= addr end)
+    hits
+    (let* ((rem (fx- end addr))
+           (chunk (if (fx> rem 65536) 65536 rem))
+           (r (xa-try (lambda () (fd-pread fd chunk addr)))))
+      (if (not (and (vecp r) (eq (at r 0) 'ok)))
+        (scan-mem-region fd (fx+ addr chunk) end needle hits)
+        (let ((raw (str (at r 1))))
+          (if (fx<= (len raw) 0)
+            hits
+            (let ((h (if (fx>= (string-find raw needle 0) 0) (fx+ hits 1) hits)))
+              (scan-mem-region fd (fx+ addr (len raw)) end needle h))))))))
+
+;; Decode lowercase hex nibble or -1.
+(def- hex-val ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        (t -1)))
+
+;; Parse hex substring s[i..end) to i64.
+(def- parse-hex ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (let ((d (hex-val (byte s i))))
+      (if (fx< d 0) -1 (parse-hex s (fx+ i 1) end (fx+ (fxshl acc 4) d))))))
+
+;; Scan anonymous rw-p mappings matching the SecretSlot (512 KiB) or merged (576 KiB) slab sizes.
+(def- scan-sslot-slabs ((fd i64) (lines (list str)) (needle str) (hits i64)) -> i64 (!io !fs-ro !try)
+  (if (null lines)
+    hits
+    (let* ((ln (car lines))
+           (dash (string-find ln "-" 0))
+           (sp (if (fx> dash 0) (string-find ln " " dash) -1)))
+      (if (and (fx> dash 0) (fx> sp dash) (s/contains ln " rw-p ") (not (s/contains ln "/")) (not (s/contains ln "[")))
+        (let* ((a0 (parse-hex ln 0 dash 0))
+               (a1 (parse-hex ln (fx+ dash 1) sp 0))
+               (sz (fx- a1 a0))
+               (h (if (and (fx> a0 0) (or (fx= sz 524288) (fx= sz 589824)))
+                    (scan-mem-region fd a0 a1 needle hits) hits)))
+          (scan-sslot-slabs fd (cdr lines) needle h))
+        (scan-sslot-slabs fd (cdr lines) needle hits)))))
+
+;; Compute reference HKDF-Expand-SHA256(prk, info, 32) for /proc/self/mem needle matching.
+(def- ref-hkdf ((prk str) (info str)) -> str
+  (hmac-sha256 prk (cat info (bytes-byte 1))))
+
+;; Live /proc/self/mem audit verifying 0 residual key bytes in the native SecretSlot slab after seal-keyring-wipe!.
+(def- test-secret-slot-slab-wipe () -> bool (!io !fs !fs-ro !try)
+  (let* ((seed (cat "adme-residue-" (str (sys-time-ns)) "-9876543210"))
+         (did (sha256 (cat seed ":db")))
+         (dek (sha256 (cat seed ":dek")))
+         (ks (sha256 (cat seed ":sync")))
+         (lsalt (sub (sha256 (cat seed ":lsalt")) 0 24))
+         (prk-ar (ref-hkdf dek (cat "adme-v1-prk-atrest" did)))
+         (prk-man (ref-hkdf prk-ar "adme-v1-prk-manifest"))
+         (prk-seg (ref-hkdf prk-ar "adme-v1-prk-segment"))
+         (prk-log (ref-hkdf prk-ar "adme-v1-prk-log"))
+         (prk-sy (ref-hkdf ks (cat "adme-v1-prk-sync" (bytes-u64 77))))
+         (k-log (ref-hkdf prk-log (cat "adme-v1-log-key" did (bytes-u64 3) lsalt)))
+         (kr (match (sl/seal-keyring-new (skn/seal-backend-native) 1 did dek 77 ks)
+               ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (_lh (unwrap-out (sl/seal-log-header kr 3 1 lsalt) "res-lh"))
+         (_fr (unwrap-str (sl/seal-log-frame kr 3 lsalt 100 1 1 "zero-residue-frame") "res-fr"))
+         (maps-fd (fd-open "/proc/self/mem" 0 0)))
+    (if (fx< maps-fd 0)
+      (progn (sl/seal-keyring-wipe! kr) (error "seal_native_test FAIL: /proc/self/mem could not be opened on Linux"))
+      (let* ((lines (s/split-char (read-file "/proc/self/maps") 10))
+             ;; DEK_atrest, PRK_atrest, K_sync, and ephemeral K_log MUST ALREADY be 0 hits in SecretSlot slab.
+             (h-dek (scan-sslot-slabs maps-fd lines dek 0))
+             (h-ar (scan-sslot-slabs maps-fd lines prk-ar 0))
+             (h-ks (scan-sslot-slabs maps-fd lines ks 0))
+             (h-klog (scan-sslot-slabs maps-fd lines k-log 0))
+             ;; Role PRKs MUST be present inside the SecretSlot slab before wipe!
+             (b-man (scan-sslot-slabs maps-fd lines prk-man 0))
+             (b-seg (scan-sslot-slabs maps-fd lines prk-seg 0))
+             (b-log (scan-sslot-slabs maps-fd lines prk-log 0))
+             (b-sy (scan-sslot-slabs maps-fd lines prk-sy 0))
+             (_wiped (sl/seal-keyring-wipe! kr))
+             ;; Role PRKs MUST ALL have 0 residual key bytes in the native SecretSlot slab after seal-keyring-wipe!
+             (a-man (scan-sslot-slabs maps-fd lines prk-man 0))
+             (a-seg (scan-sslot-slabs maps-fd lines prk-seg 0))
+             (a-log (scan-sslot-slabs maps-fd lines prk-log 0))
+             (a-sy (scan-sslot-slabs maps-fd lines prk-sy 0))
+             (_cl (fd-close maps-fd)))
+        (chk (and (fx= h-dek 0) (fx= h-ar 0) (fx= h-ks 0) (fx= h-klog 0))
+             "DEK_atrest/PRK_atrest/K_sync/K_log must be wiped immediately from SecretSlot slab")
+        (chk (and (fx>= b-man 1) (fx>= b-seg 1) (fx>= b-log 1) (fx>= b-sy 1))
+             "PRK_manifest/segment/log/sync must live in SecretSlot slab before wipe")
+        (chk (and (fx= a-man 0) (fx= a-seg 0) (fx= a-log 0) (fx= a-sy 0))
+             "0 residual key bytes must remain in native SecretSlot slab after seal-keyring-wipe!")
+        (print (cat "  [/proc/self/mem] SecretSlot slab verified: 0 residual key bytes after wipe "
+                    "(pre-wipe PRKs: man=" (str b-man) " seg=" (str b-seg) " log=" (str b-log) " sync=" (str b-sy)
+                    ", post-wipe: 0/0/0/0)"))
+        t))))
+
+;; Locate Alien checkout root containing lib/db_mobile/profile_seal.aln.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/profile_seal.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Build and execute lib/db_mobile/profile_seal.aln (Wasm32) via Node WebAssembly.
+(def- test-wasm-seal-profile ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (wasm (sh/path-join wd "profile_seal.wasm"))
+         (src (sh/path-join root "lib/db_mobile/profile_seal.aln"))
+         (r-build (sh/exec-cmd (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-strip" "--wasm-no-eh"
+                                     "--wasm-compact" "--lib-dir" (sh/path-join root "lib") "--out-obj" wasm
+                                     "--file" src) nil)))
+    (chk (fx= (at r-build 0) 0) (cat "compile profile_seal.aln wasm32: " (at r-build 2)))
+    (if (equal (sh/getenv "DB_MOBILE_NO_WASM") "1")
+      (progn (print "[SKIP] profile_seal wasm32 exec: DB_MOBILE_NO_WASM=1") t)
+      (let ((node (sh/sys-which "node")))
+        (if (null node)
+          (progn (print "[SKIP] profile_seal wasm32 exec: node not found") t)
+          (let* ((mjs (sh/path-join wd "run_seal_wasm.mjs"))
+                 (js (cat "import fs from 'node:fs';\n"
+                          "const bytes = fs.readFileSync(process.argv[2]);\n"
+                          "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+                          "const e = instance.exports;\n"
+                          "if (Number(e.adm_seal_version()) !== 1) process.exit(2);\n"
+                          "if (Number(e.adm_seal_suite()) !== 1) process.exit(3);\n"
+                          "if (Number(e.adm_seal_self_test()) !== 0) process.exit(4);\n"
+                          "const mem = new Uint8Array(e.memory.buffer);\n"
+                          "const p = 1048576;\n"
+                          "mem.set([0x41,0x44,0x4d,0x45], p);\n"
+                          "if (Number(e.adm_seal_is_sealed_magic(p, 4n)) !== 1) process.exit(5);\n"
+                          "mem.set([0x41,0x44,0x4d,0x43], p);\n"
+                          "if (Number(e.adm_seal_is_sealed_magic(p, 4n)) !== 0) process.exit(6);\n"
+                          "mem.fill(0, p, p + 65536);\n"
+                          "mem.set([0x41,0x44,0x4d,0x4e, 1,0,0,0], p);\n"
+                          "mem[p + 18] = 3;\n"
+                          "if (Number(e.adm_seal_is_sealed_manifest(p, 65536n)) !== 1) process.exit(7);\n"
+                          "mem[p + 18] = 0;\n"
+                          "if (Number(e.adm_seal_is_sealed_manifest(p, 65536n)) !== 0) process.exit(8);\n"
+                          "console.log('wasm_bytes=' + bytes.length);\n"))
+                 (_w (write-file mjs js))
+                 (r-run (sh/exec-cmd (list node mjs wasm) nil)))
+            (chk (fx= (at r-run 0) 0) (cat "run profile_seal.wasm: " (at r-run 2)))
+            (print (cat "  [profile_seal.wasm] adm_seal_self_test=0 " (s/rstrip-nl (at r-run 1))))
+            t))))))
+
+;; Build and execute lib/db_mobile/profile_seal_native.aln (native .o) via a minimal C11 test driver.
+(def- test-native-seal-profile ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (obj (sh/path-join wd "profile_seal_native.o"))
+         (src (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
+         (r-build (sh/exec-cmd (list alien "--lib" "--lib-dir" (sh/path-join root "lib") "--out-obj" obj
+                                     "--file" src) nil)))
+    (chk (fx= (at r-build 0) 0) (cat "compile profile_seal_native.aln .o: " (at r-build 2)))
+    (let ((cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang"))))
+      (if (null cc)
+        (progn (print "[SKIP] profile_seal_native exec: cc not found") t)
+        (let* ((cfile (sh/path-join wd "driver.c"))
+               (exe (sh/path-join wd "driver"))
+               (csrc (cat "#include <stdint.h>\n"
+                          "#include <string.h>\n"
+                          "extern int64_t adm_seal_version(void);\n"
+                          "extern int64_t adm_seal_suite(void);\n"
+                          "extern int64_t adm_seal_is_sealed_manifest(const void *p, int64_t n);\n"
+                          "extern int64_t adm_seal_is_sealed_magic(const void *p, int64_t n);\n"
+                          "extern int64_t adm_seal_self_test(void);\n"
+                          "int main(void) {\n"
+                          "  if (adm_seal_version() != 1) return 2;\n"
+                          "  if (adm_seal_suite() != 1) return 3;\n"
+                          "  if (adm_seal_self_test() != 0) return 4;\n"
+                          "  uint8_t m1[4] = {'A','D','M','E'};\n"
+                          "  uint8_t m2[4] = {'A','D','M','C'};\n"
+                          "  if (adm_seal_is_sealed_magic(m1, 4) != 1) return 5;\n"
+                          "  if (adm_seal_is_sealed_magic(m2, 4) != 0) return 6;\n"
+                          "  if (adm_seal_is_sealed_magic(0, 4) != -1) return 7;\n"
+                          "  static uint8_t slot[65536];\n"
+                          "  memset(slot, 0, sizeof(slot));\n"
+                          "  slot[0]='A'; slot[1]='D'; slot[2]='M'; slot[3]='N'; slot[4]=1; slot[18]=3;\n"
+                          "  if (adm_seal_is_sealed_manifest(slot, 65536) != 1) return 8;\n"
+                          "  slot[18]=0;\n"
+                          "  if (adm_seal_is_sealed_manifest(slot, 65536) != 0) return 9;\n"
+                          "  return 0;\n"
+                          "}\n"))
+               (_w (write-file cfile csrc))
+               (r-cc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" exe cfile obj) nil))
+               (_chk1 (chk (fx= (at r-cc 0) 0) (cat "link profile_seal_native.o: " (at r-cc 2))))
+               (r-run (sh/exec-cmd (list exe) nil)))
+          (chk (fx= (at r-run 0) 0) (cat "run profile_seal_native driver rc=" (str (at r-run 0))))
+          (print "  [profile_seal_native.o] adm_seal_self_test=0 & C-ABI detectors passed")
+          t)))))
+
+;; Entry point for native SecretSlot parity, slab wipe verification, and seal profile ABI tests.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (test-native-wasm-parity)
+  (test-native-crypto-regressions)
+  (test-secret-slot-slab-wipe)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
+    (if (null root)
+      (error "seal_native_test FAIL: could not locate Alien checkout root")
+      (let ((wd (sh/mktemp-dir "dbm-seal-prof")))
+        (test-wasm-seal-profile root wd)
+        (test-native-seal-profile root wd)
+        (sh/rm-rf wd))))
+  (print "PASS seal_native_test: native SecretSlot parity, slab wipe audit, and Wasm32+native profile ABIs verified")
+  (print 0)
+  0)

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Produce an AIR-L raw-f64 call in addition to the boxed AIR-H call.
+(def float-text ((x f64)) (f64->str x))
+
+;; Match the native shortest-round-trip representation at IEEE-754 edges.
+(def main ()
+  (list (float-text -0.0) (f64->str (f64 "5e-324"))
+        (f64->str (f64 "inf")) (f64->str (f64 "nan"))
+        (f64->str 1152921504606846976)))
+
+;; Defer argument validation to the runtime conversion.
+(def float-text-dynamic (x) (f64->str x))

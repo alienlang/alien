@@ -1,0 +1,34 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T10 (M1): match and recv-match pattern variables shadow constrained generics in guards and bodies,
+;; while let* sequential shadowing and bind body shadowing preserve lexical scope.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(def (max-of (a Ord)) ((x a) (y a)) -> a
+  (if (> (cmp x y) 0) x y))
+
+;; Exercises bare, guarded, and nested match pattern binders shadowing `max-of`, plus recv-match, let*, and bind.
+(def main () -> (list i64) !actors
+  (let ((me (self)))
+    (progn
+      (send me 39)
+      (list
+        (match (lambda ((x i64)) -> i64 (* x 10))
+          (max-of (max-of 4)))
+        (match (lambda ((x i64)) -> i64 (* x 10))
+          (max-of :when (= (max-of 1) 10) (max-of 4))
+          (_ 0))
+        (match (cons (lambda ((x i64)) -> i64 (* x 10)) 1)
+          ((cons max-of _) (max-of 4))
+          (_ 0))
+        (recv-match
+          (max-of :when (> max-of 0) (+ max-of 1))
+          ((:after 100) 0))
+        (let* ((max-of (lambda ((x i64)) -> i64 (+ x 1)))
+               (r (max-of 5)))
+          r)
+        (bind (max-of) (values (lambda ((x i64)) -> i64 (* x 10)))
+          (max-of 4))))))

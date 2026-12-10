@@ -1,0 +1,32 @@
+;;; examples/media/wasm_camera_demo.aln -- H4 Wasm32 zero-import NV21->RGBA camera demo entrypoint (Wave 6).
+;;; Build:
+;;;   build/alien --target wasm32-web -O2 --wasm-strip --wasm-max-pages 4096 \
+;;;     --strict-types --caps ffi --lib-dir lib \
+;;;     --file examples/media/wasm_camera_demo.aln --out-obj wasm_camera_demo.wasm
+
+(import media_wasm_demo :as h4)
+
+;; Eagerly initializes cached lut-g5-reference-33 and clears last-error; returns 0.
+(def media-wasm-init () -> i64 (!ffi)
+  (h4/media-wasm-init))
+
+;; Processes caller-owned NV21 linear-memory spans into packed RGBA8 under two-phase 64 MiB admission.
+(def media-wasm-process-nv21-rgba ((y-ptr int) (y-stride int) (uv-ptr int) (uv-stride int)
+                                   (src-w int) (src-h int) (preset-id int) (frame-seed int)
+                                   (dst-ptr int) (dst-cap int) (dst-w int) (dst-h int)) -> i64 (!ffi)
+  (h4/media-wasm-process-nv21-rgba y-ptr y-stride uv-ptr uv-stride src-w src-h preset-id frame-seed
+                                   dst-ptr dst-cap dst-w dst-h))
+
+;; Copies last UTF-8 diagnostic into out-ptr[0..out-cap); returns bytes written, -1, or -65536 - needed.
+(def media-wasm-last-error ((out-ptr int) (out-cap int)) -> i64 (!ffi)
+  (h4/media-wasm-last-error out-ptr out-cap))
+
+(export-c "media_wasm_init" media-wasm-init () -> i64 :on-error -4)
+(export-c "media_wasm_process_nv21_rgba" media-wasm-process-nv21-rgba
+          ((y-ptr c-ptr) (y-stride i64) (uv-ptr c-ptr) (uv-stride i64)
+           (src-w i64) (src-h i64) (preset-id i64) (frame-seed i64)
+           (dst-ptr c-ptr) (dst-cap i64) (dst-w i64) (dst-h i64)) -> i64 :on-error -2)
+(export-c "media_wasm_last_error" media-wasm-last-error ((out-ptr c-ptr) (out-cap i64)) -> i64 :on-error -2)
+
+;; Unused native/Wasm entrypoint (host invokes exported C-ABI functions directly).
+(def main () -> i64 0)

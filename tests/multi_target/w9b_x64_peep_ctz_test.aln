@@ -1,0 +1,201 @@
+#!/usr/bin/env alien-run
+;;; Verification of generalized dead in-place movs{b,w,l}q peephole and non-zero guarded
+;;; bsf/bsr cmove elimination on x86-64, plus cross-target parity (x86-64 -O1/-O2/GC64K,
+;;; AArch64 QEMU) for JSON string scan/copy, special-byte scan, and ctz/clz edge paths.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Serialize a list of top-level forms into compilable Alien source text.
+(def- fixture-source ((forms (list any))) -> str
+  (if (null forms) "" (cat (format-sexp (car forms)) "\n" (fixture-source (cdr forms)))))
+
+;; Build the multi-target fixture exercising scan-copy lengths 0..32, find-json-special,
+;; and BigInt/f64 paths that depend on ctz/clz.
+(def- fixture-forms () -> (list any)
+  '((def- check ((ok bool) (msg str)) -> bool !io
+      (if ok t (progn (print-err msg) nil)))
+    (def- fill-payload ((p int) (off i64) (i i64) (n i64)) -> () !ffi
+      (if (= i n) ()
+        (progn (ffi-write-u8 p (+ off i) (+ 65 (mod i 26)))
+               (fill-payload p off (+ i 1) n))))
+    (def- check-payload ((q int) (off i64) (i i64) (n i64)) -> bool !ffi
+      (if (= i n) t
+        (and (= (ffi-read-u8 q (+ off i)) (+ 65 (mod i 26)))
+             (check-payload q off (+ i 1) n))))
+    (def- check-fill ((q int) (off i64) (i i64) (n i64) (v i64)) -> bool !ffi
+      (if (= i n) t
+        (and (= (ffi-read-u8 q (+ off i)) v)
+             (check-fill q off (+ i 1) n v))))
+    (def- scan-copy-len ((p int) (q int) (n i64)) -> bool (!ffi !io)
+      (ffi-memset p 120 128)
+      (ffi-write-u8 p 4 34)
+      (fill-payload p 5 0 n)
+      (ffi-write-u8 p (+ 5 n) 34)
+      (ffi-memset q 171 128)
+      (let ((r (ffi-scan-copy-json-str q 8 (+ 8 n) p 4 128)))
+        (check (and (= r (+ 6 n))
+                    (check-payload q 8 0 n)
+                    (check-fill q 0 0 8 171)
+                    (check-fill q (+ 8 n) 0 8 171))
+               (cat "scan-copy-len n=" (str n) " got=" (str r)))))
+    (def- scan-copy-lens ((p int) (q int) (n i64)) -> bool (!ffi !io)
+      (if (> n 32) t (and (scan-copy-len p q n) (scan-copy-lens p q (+ n 1)))))
+    (def- scan-copy-errs ((p int) (q int)) -> bool (!ffi !io)
+      (ffi-memset p 120 128)
+      (ffi-write-bytes p 128 "\"ab\\ncd\"xxxxxxxxxxxxxxxx")
+      (ffi-memset q 171 128)
+      (let ((r1 (ffi-scan-copy-json-str q 8 40 p 0 24)))
+        (ffi-memset p 120 128)
+        (ffi-write-bytes p 128 "\"123456\"xxxxxxxxxxxxxxxx")
+        (let ((r2 (ffi-scan-copy-json-str q 8 13 p 0 24)))
+          (ffi-memset p 120 128)
+          (ffi-write-bytes p 128 "\"unterminatedxxxxxxxxxxx")
+          (let ((r3 (ffi-scan-copy-json-str q 8 40 p 0 24)))
+            (check (and (= r1 -1) (= r2 -4) (= r3 -2) (check-fill q 0 0 64 171))
+                   (cat "scan-copy-errs r1=" (str r1) " r2=" (str r2) " r3=" (str r3)))))))
+    (def- find-special-at ((p int) (pos i64) (ch i64)) -> bool (!ffi !io)
+      (ffi-memset p 97 64)
+      (ffi-write-u8 p pos ch)
+      (let ((r (ffi-find-json-special p 0 48)))
+        (check (= r pos)
+               (cat "find-special pos=" (str pos) " ch=" (str ch) " got=" (str r)))))
+    (def- find-special-loop ((p int) (pos i64)) -> bool (!ffi !io)
+      (if (> pos 31) t
+        (and (find-special-at p pos 34)
+             (find-special-at p pos 92)
+             (find-special-at p pos 1)
+             (find-special-at p pos 195)
+             (find-special-loop p (+ pos 1)))))
+    (def- find-special-miss ((p int)) -> bool (!ffi !io)
+      (ffi-memset p 97 64)
+      (let ((r1 (ffi-find-json-special p 0 48))
+            (r2 (ffi-find-json-special p 12 12)))
+        (check (and (= r1 48) (= r2 12))
+               (cat "find-special-miss r1=" (str r1) " r2=" (str r2)))))
+    (def- clz-edge-cases () -> bool !io
+      (let* ((a 1267650600228229401496703205376)
+             (b 1234567890123456789012345)
+             (q (/ a b))
+             (m (mod a b))
+             (s1 (f64->str (f64 "5e-324")))
+             (s2 (f64->str (f64 "1.7976931348623157e308"))))
+        (check (and (= (+ (* q b) m) a)
+                    (equal s1 "5.0e-324")
+                    (equal s2 "1.7976931348623157e+308"))
+               (cat "clz-edge-cases s1=" s1 " s2=" s2))))
+    (def xa-cli-main () -> i64 (!io !ffi)
+      (let* ((p (ffi-alloc-buf 128))
+             (q (ffi-alloc-buf 128))
+             (ok (and (scan-copy-lens p q 0)
+                      (scan-copy-errs p q)
+                      (find-special-loop p 0)
+                      (find-special-miss p)
+                      (clz-edge-cases))))
+        (ffi-free-buf q 128)
+        (ffi-free-buf p 128)
+        (if ok (progn (print "W9B_X64_PEEP_CTZ_OK") 0) 1)))))
+
+;; Run one subprocess and report full diagnostics on failure.
+(def- run ((label str) (cmd (list str)) (expected str)) -> bool (!io !exec)
+  (let* ((r (sys-exec cmd ""))
+         (ok (and (= (nth 0 r) 0) (or (equal expected "") (equal (s/trim (nth 1 r)) expected)))))
+    (if ok (print (cat "[PASS] " label))
+      (print-err (cat "[FAIL] " label ": " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r))))
+    ok))
+
+;; Verify x86-64 disassembly invariants on rt_ffi_scan_copy_json_str and rt_ffi_find_json_special.
+(def- check-disasm ((src str) (obj str)) -> bool (!io !fs-ro !exec)
+  (let ((dump (sh/which "objdump")))
+    (if (null dump)
+      (progn (print "[SKIP] x86-64 disassembly checks: objdump not found") t)
+      (and
+        (run "x86-64 object compile"
+          (list "build/alien" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")
+        (run "disasm rt_ffi_scan_copy_json_str (0 movslq, 0 movsbq, bsf/tzcnt, 0 cmov)"
+          (list "sh" "-c"
+                "out=$(\"$1\" -d --disassemble=rt_ffi_scan_copy_json_str \"$2\") || exit 1
+                 printf '%s\\n' \"$out\" | grep -F '<rt_ffi_scan_copy_json_str>:' >/dev/null || exit 1
+                 if printf '%s\\n' \"$out\" | grep -E '[[:space:]]movs[bl]q[[:space:]]'; then exit 1; fi
+                 printf '%s\\n' \"$out\" | grep -E '[[:space:]](bsf|tzcnt)[[:space:]]' >/dev/null || exit 1
+                 if printf '%s\\n' \"$out\" | grep -E '[[:space:]]cmov[a-z]+[[:space:]]'; then exit 1; fi"
+                "sh" dump obj) "")
+        (run "disasm rt_ffi_find_json_special (bsf/tzcnt, 0 cmov)"
+          (list "sh" "-c"
+                "out=$(\"$1\" -d --disassemble=rt_ffi_find_json_special \"$2\") || exit 1
+                 printf '%s\\n' \"$out\" | grep -F '<rt_ffi_find_json_special>:' >/dev/null || exit 1
+                 printf '%s\\n' \"$out\" | grep -E '[[:space:]](bsf|tzcnt)[[:space:]]' >/dev/null || exit 1
+                 if printf '%s\\n' \"$out\" | grep -E '[[:space:]]cmov[a-z]+[[:space:]]'; then exit 1; fi"
+                "sh" dump obj) "")))))
+
+;; Verify AIR-L ctz/clz edge cases (0 -> 64, 1 -> 0/63, 0x8000000000000000 -> 63/0) via build/alien-air-eval.
+(def- check-ctz-edges ((tmp str)) -> bool (!io !fs !exec)
+  (let ((air-src (cat tmp "/ctz_edges.air")))
+    (write-file air-src
+      (cat "(air-module ctz_edges\n"
+           "  (func main () -> (i64)\n"
+           "    (block entry ()\n"
+           "      (= (m i64) (l.shl (i 1) (i 63)))\n"
+           "      (= (z0 i64) (l.ctz (i 0)))\n"
+           "      (= (z1 i64) (l.ctz (i 1)))\n"
+           "      (= (z63 i64) (l.ctz m))\n"
+           "      (= (l0 i64) (l.clz (i 0)))\n"
+           "      (= (l1 i64) (l.clz (i 1)))\n"
+           "      (= (l63 i64) (l.clz m))\n"
+           "      (= (t0 i64) (l.mul z0 (i 1000000)))\n"
+           "      (= (t1 i64) (l.mul z1 (i 10000)))\n"
+           "      (= (t2 i64) (l.mul z63 (i 100)))\n"
+           "      (= (s0 i64) (l.add t0 t1))\n"
+           "      (= (s1 i64) (l.add s0 t2))\n"
+           "      (= (s2 i64) (l.add s1 l0))\n"
+           "      (= (t3 i64) (l.mul s2 (i 10000)))\n"
+           "      (= (t4 i64) (l.mul l1 (i 100)))\n"
+           "      (= (t5 i64) (l.add t4 l63))\n"
+           "      (= (s3 i64) (l.add t3 t5))\n"
+           "      (ret s3))))\n"))
+    (and
+      (run "x64 peephole unit selftests (sext + ctz)"
+        (list "build/alien-compiler" "--call" "xa-be-x64-peep-sext-selftest") "t")
+      (run "x64 ctz/clz guard unit selftest"
+        (list "build/alien-compiler" "--call" "xa-be-x64-peep-ctz-selftest") "t")
+      (run "AIR-L ctz/clz edge cases (0, 1, 0x8000000000000000)"
+        (list "build/alien-air-eval" "--file" air-src) "640063646300"))))
+
+;; Cross-build and run on a given target and optimization level.
+(def- linux-mode ((src str) (out str) (target str) (opt str) (runner (list str))) -> bool (!io !exec)
+  (and (run (cat target " " opt " compile")
+         (list "build/alien" opt "--target" target "--file" src "--out-elf" out) "")
+       (if (null runner)
+         (progn (print (cat "[SKIP] " target " " opt " run: qemu-aarch64 not found")) t)
+         (run (cat target " " opt " run") (append runner (list out)) "W9B_X64_PEEP_CTZ_OK"))))
+
+;; Execute full disassembly, ctz/clz edge-case, and multi-target parity suite inside a temporary directory.
+(def- run-suite ((tmp str)) -> bool (!io !fs !exec)
+  (let* ((src (cat tmp "/w9b_fixture.aln"))
+         (o1 (cat tmp "/w9b-o1"))
+         (o2 (cat tmp "/w9b-o2"))
+         (a64 (cat tmp "/w9b-a64"))
+         (obj (cat tmp "/w9b.o"))
+         (qemu (sh/which "qemu-aarch64"))
+         (arm-runner (if (null qemu) nil (list "timeout" "120" qemu)))
+         (native-runner (list "timeout" "120")))
+    (write-file src (fixture-source (fixture-forms)))
+    (let* ((dis (check-disasm src obj))
+           (edg (check-ctz-edges tmp))
+           (x1 (linux-mode src o1 "x86-64-linux" "-O1" native-runner))
+           (x2 (linux-mode src o2 "x86-64-linux" "-O2" native-runner))
+           (gc (and x2 (run "x86-64 GC64K" (append native-runner (list o2 "--gc-size" "65536")) "W9B_X64_PEEP_CTZ_OK")))
+           (a1 (linux-mode src a64 "aarch64-linux" "-O1" arm-runner))
+           (a2 (linux-mode src a64 "aarch64-linux" "-O2" arm-runner))
+           (agc (if (null arm-runner)
+                  (progn (print "[SKIP] AArch64 GC64K: qemu-aarch64 not found") t)
+                  (and a2 (run "AArch64 GC64K" (append arm-runner (list a64 "--gc-size" "65536")) "W9B_X64_PEEP_CTZ_OK")))))
+      (and dis edg x1 x2 gc a1 a2 agc))))
+
+;; Entrypoint: clean up temporary files on pass, retain on failure for diagnosis.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "alien-w9b-x64-peep-ctz")))
+    (cond
+      ((null tmp) (progn (print-err "could not create a private test directory") 1))
+      ((run-suite tmp) (progn (sys-exec (list "rm" "-rf" "--" tmp) "") 0))
+      (t (progn (print-err (cat "test files retained at " tmp)) 1)))))

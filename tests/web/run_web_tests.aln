@@ -1,0 +1,304 @@
+#!/usr/bin/env alien-run
+;;; Run from the checkout: build/alien-run tests/web/run_web_tests.aln [--fast|--full] [-j N]
+;;; Set NODE_BIN to an absolute path to select a different Node.js executable.
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Command metadata, kept with the result even when a parallel worker fails.
+(type web-case (tuple str str))
+;; Environment overrides for a single command.
+(type web-env (list (pair str str)))
+;; A timed sh job and its captured result.
+(type web-job (tuple web-case (list str) (? web-env) str i64))
+(type web-result (tuple web-case i64 str str i64))
+;; Passed suites, failed suites, skipped suites, skipped individual checks.
+(type web-counts (tuple i64 i64 i64 i64))
+
+;; Declare only web-specific options; bound concurrency to the sh worker pool.
+(def- web-options ()
+  (list (list "fast" 'flag nil nil "Run the default regression suite")
+        (list "full" 'flag nil nil "Also run long fuzzers and deterministic stress tests")
+        (list "jobs" 'pos-int "-j" 1 "Parallel pure suites (1..32); ACR and Node suites run serially")))
+
+;; Locate the checkout from the working directory or the script path supplied by alien-run.
+(def- web-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir ".")) nil)
+    ((sh/file-p (sh/path-join dir "tests/web/run_web_tests.aln")) dir)
+    ((equal dir (sh/dirname dir)) nil)
+    (t (web-root (sh/dirname dir)))))
+
+;; Set per-suite timeouts around compilation and execution together.
+(def- aln-job-opt ((root str) (name str) (opt str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> web-job
+  (vec (vec (cat name ".aln" (if (equal opt "-O2") "" (cat " " opt))) marker)
+       (append (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" opt)
+               flags (list "--file" (cat "tests/web/" name ".aln") "--run" entry))
+       env root secs))
+
+;; Default existing regression jobs to the optimizing compiler.
+(def- aln-job ((root str) (name str) (flags (list str)) (entry str) (marker str) (env (? web-env)) (secs i64)) -> web-job
+  (aln-job-opt root name "-O2" flags entry marker env secs))
+
+;; Most main entrypoints print their return value without setting the process status.
+(def- pure-job ((root str) (name str) (marker str)) -> web-job
+  (aln-job root name (list "--caps" "none") "main" marker nil 120))
+
+;; Run the Battery 1 semantic regressions with and without the optimizer.
+(def- w7-pure-jobs ((root str) (names (list str))) -> (list web-job)
+  (if (null names) nil
+    (let* ((name (car names)) (marker (cat "PASS " name)))
+      (cons (pure-job root name marker)
+        (cons (aln-job-opt root name "-O1" (list "--caps" "none") "main" marker nil 120)
+          (w7-pure-jobs root (cdr names)))))))
+
+;; Run a pure suite under tight 64 KiB GC nursery stress to catch rooting or write-barrier issues.
+(def- gc64k-pure-job ((root str) (name str) (marker str)) -> web-job
+  (vec (vec (cat name ".aln gc64k") marker)
+       (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" "-O2"
+             "--caps" "none" "--gc-size" "65536" "--file" (cat "tests/web/" name ".aln") "--run" "main")
+       nil root 120))
+
+;; Pure suites and the upload memory check (which only needs a procfs read).
+(def- pure-jobs ((root str)) -> (list web-job)
+  (append (w7-pure-jobs root (list "w7_http_cond_pure_test" "w7_compress_pure_test"
+                                 "w7_compress_req_pure_test" "w7_static_conformance_test"
+                                 "w8_brotli_pure_test" "w8_compress_stream_pure_test"
+                                 "w8_client_pure_test"))
+    (list (gc64k-pure-job root "w8_brotli_pure_test" "PASS w8_brotli_pure_test")
+        (gc64k-pure-job root "w8_compress_stream_pure_test" "PASS w8_compress_stream_pure_test")
+        (gc64k-pure-job root "w8_client_pure_test" "PASS w8_client_pure_test")
+        (pure-job root "pure_web_test" "42")
+        (pure-job root "auth_test" "0")
+        (pure-job root "otel_test" "0")
+        (pure-job root "openapi_oidc_test" "0")
+        (pure-job root "webhook_pure_test" "0")
+        (pure-job root "upload_test" "0")
+        (aln-job root "upload_mem_test" (list "--caps" "fs-ro") "main" "UPLOAD_MEM_OK grew_kib=" nil 120)
+        (pure-job root "html_perf_test" "42")
+        (pure-job root "static_bundle_range_test" "0")
+        (pure-job root "fuzz_w7_hostile_test" "1500")
+        (pure-job root "fuzz_w8_hostile_test" "42")
+        (aln-job-opt root "fuzz_w8_hostile_test" "-O1" (list "--caps" "none") "main" "42" nil 120)
+        (gc64k-pure-job root "fuzz_w8_hostile_test" "42")
+        (pure-job root "w7_cache_ratelimit_pure_test" "0")
+        (aln-job-opt root "w7_cache_ratelimit_pure_test" "-O1" (list "--caps" "none") "main" "0" nil 120)
+        ;; The Autobahn suite throws on failure and returns a growing case count.
+        (pure-job root "fuzz_ws_autobahn_test" ""))))
+
+;; Run the normal ACR regressions with the entrypoint each suite exports.
+(def- acr-job ((root str) (name str) (entry str) (marker str)) -> web-job
+  (aln-job root name (list "--acr") entry marker nil 120))
+
+;; Keep live and timing-sensitive suites out of the parallel wave.
+(def- acr-jobs ((root str)) -> (list web-job)
+  (list (aln-job root "w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 180)
+        (aln-job-opt root "w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 180)
+        (aln-job root "w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
+        (aln-job-opt root "w8_verify_neg_test" "-O1" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
+        (aln-job root "w8_static_gates_test" (list "--caps" "fs-ro") "main" "42" nil 120)
+        (acr-job root "acr_web_test" "main" "42")
+        (acr-job root "proxy_unified_test" "main" "PASS proxy_unified_test")
+        (acr-job root "w7_compress_acr_test" "main" "PASS w7_compress_acr_test")
+        (aln-job-opt root "w7_compress_acr_test" "-O1" (list "--acr") "main" "PASS w7_compress_acr_test" nil 120)
+        (acr-job root "w8_compress_acr_test" "main" "PASS w8_compress_acr_test")
+        (aln-job-opt root "w8_compress_acr_test" "-O1" (list "--acr") "main" "PASS w8_compress_acr_test" nil 180)
+        (acr-job root "w75_transport_rfc_test" "main" "PASS w75_transport_rfc_test")
+        (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
+        (acr-job root "w8_pool_ex_acr_test" "main" "PASS w8_pool_ex_acr_test")
+        ;; Real-browser AlienLive checks; prints [SKIP] w8_browser_test: headless browser not found when none is on PATH.
+        (aln-job root "w8_browser_test" nil "main" "PASS w8_browser_test" nil 120)
+        (aln-job-opt root "w8_pool_ex_acr_test" "-O1" (list "--acr") "main" "PASS w8_pool_ex_acr_test" nil 120)
+        (aln-job root "w8_client_acr_test" (list "--acr") "main" "PASS w8_client_acr_test"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job-opt root "w8_client_acr_test" "-O1" (list "--acr") "main" "PASS w8_client_acr_test"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job root "w8_client_acr_test" (list "--acr") "main-no-env" "0"
+          (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "0")) 120)
+        (acr-job root "w7_cache_ratelimit_acr_test" "main" "0")
+        (aln-job-opt root "w7_cache_ratelimit_acr_test" "-O1" (list "--acr") "main" "0" nil 120)
+        (acr-job root "ws_devhost_test" "main" "0")
+        (aln-job root "webhook_acr_test" (list "--acr") "main" "PASS webhook_acr_test"
+          (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job root "webhook_acr_test" (list "--acr") "main-no-env" "0"
+          (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "0")) 120)
+        (acr-job root "h3_server_test" "xa-cli-main" "PASS h3_server_test:")
+        (acr-job root "tls_perf_test" "xa-cli-main" "")
+        (acr-job root "data_perf_test" "main" "42")
+        (acr-job root "cdc_perf_test" "main" "42")
+        (acr-job root "perf_http_alnr_test" "main" "PASS: HTTP/1.1 and ALNR buffered pipelines")
+        (acr-job root "slice_w_dev_reload_test" "main" "slice_w_dev_reload_test: ALL PASS")
+        (acr-job root "r101_web_typing_regress_test" "xa-cli-main" "PASS r101_web_typing_regress_test:")
+        (acr-job root "r101_h3_target_regress_test" "xa-cli-main" "PASS r101_h3_target_regress_test:")
+        (acr-job root "r101_cdc_columns_regress_test" "main" "42")
+        (acr-job root "r103_cdc_evict_regress_test" "main" "42")
+        (acr-job root "fuzz_ws_html_builder_test" "main" "PASS: WebSocket, SSE, HTML and socket lifecycle")
+        (acr-job root "fuzz_wave5_adversarial_test" "main" "PASS fuzz_wave5_adversarial_test")
+        (acr-job root "fuzz_w7_adversarial_test" "main" "PASS fuzz_w7_adversarial_test")
+        (aln-job-opt root "fuzz_w7_adversarial_test" "-O1" (list "--acr") "main" "PASS fuzz_w7_adversarial_test" nil 120)
+        (aln-job root "fuzz_webhook_adversarial_test" (list "--acr") "main" "PASS fuzz_webhook_adversarial_test"
+          (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 120)
+        (aln-job root "dst_chaos_test" (list "--acr") "main" "42" (list (cons "ALIEN_ACR_SIM_SEED" "1")) 120)))
+
+;; Full mode adds the longer fuzzers and pins the full 20-workload DST sweep.
+(def- full-jobs ((root str)) -> (list web-job)
+  (list (pure-job root "fuzz_proto_huff_test" "42")
+        (aln-job root "fuzz_smuggling_test" (list "--acr") "main" "42" nil 240)
+        (aln-job root "dst_stress_20seed_test" (list "--acr") "main" "ALL DST 20-SEED STRESS TESTS PASSED (20 seeds)"
+                 (list (cons "ALIEN_ACR_SIM_SEED" "1") (cons "DST_ROUNDS" "20")) 240)))
+
+;; Build and own the server within the timed command's process group, including on client failure.
+(def- wasm-rpc-command () -> str
+  (cat "set -eu\n"
+       "alien=$1; dir=$2; node=$3; sleep=$4\n"
+       "\"$alien\" --target wasm32-web --lib-dir lib --file lib/web/wasm_rpc.aln --out-obj \"$dir/client.wasm\"\n"
+       "\"$alien\" --acr --strict-types -O2 --lib-dir lib --file tests/web/wasm_rpc_srv.aln --out-elf \"$dir/server\"\n"
+       "pid=\n"
+       "trap 'if [ -n \"$pid\" ]; then kill \"$pid\" 2>/dev/null || :; wait \"$pid\" 2>/dev/null || :; fi' EXIT\n"
+       "trap 'exit 1' HUP INT TERM\n"
+       "\"$dir/server\" > \"$dir/ready\" & pid=$!\n"
+       "i=0\n"
+       "while kill -0 \"$pid\" 2>/dev/null && [ \"$i\" -lt 200 ]; do\n"
+       "  if [ -s \"$dir/ready\" ] && read -r tag port schema < \"$dir/ready\" && [ \"$tag\" = READY ]; then\n"
+       "    \"$node\" tests/web/wasm_rpc_e2e.mjs \"$dir/client.wasm\" \"http://127.0.0.1:$port\" \"$schema\"\n"
+       "    exit 0\n"
+       "  fi\n"
+       "  i=$((i + 1)); \"$sleep\" 0.05\n"
+       "done\n"
+       "printf '%s\\n' 'Wasm RPC server did not announce READY' >&2\n"
+       "exit 1\n"))
+
+;; Readable terminal output also preserves reasons for optional checks skipped by children.
+(def- print-lines ((lines (list str))) -> bool !io
+  (if (null lines) t
+    (progn (print (car lines)) (print-lines (cdr lines)))))
+
+;; Match numerical results as whole lines; other markers are test-specific banners or prefixes.
+(def- passed-output-p ((out str) (marker str)) -> bool
+  (cond
+    ((equal marker "") t)
+    ((s/digits-p marker) (tk/has-output-line out marker))
+    (t (s/contains out marker))))
+
+;; Fail closed on timeouts, assertions or a missing success marker. Keep the command's output on failure.
+(def- report-result ((r web-result) (counts web-counts)) -> web-counts !io
+  (let* ((label (cat (at (at r 0) 0) " (" (str (at r 4)) " ms)"))
+         (marker (at (at r 0) 1))
+         (rc (at r 1))
+         (out (cat (at r 2) "\n" (at r 3)))
+         (skips (tk/skip-scan out))
+         (skip-count (fx+ (at counts 3) (len skips)))
+         (why (cond
+                ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
+                ((not (fx= rc 0)) (cat "exit " (str rc)))
+                ((not (null (tk/fail-lines out))) "reported a failure")
+                ((not (passed-output-p (at r 2) marker)) (cat "missing success marker: " marker))
+                (t ""))))
+    (if (equal why "")
+      (progn
+        (print (cat "[PASS] " label))
+        (print-lines skips)
+        (vec (fx+ (at counts 0) 1) (at counts 1) (at counts 2) skip-count))
+      (progn
+        (print (cat "[FAIL] " label ": " why))
+        (print (s/rstrip-nl out))
+        (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) skip-count)))))
+
+;; Serial execution reports each result as soon as its timed command finishes.
+(def- run-job ((timeout str) (job web-job) (counts web-counts)) -> web-counts (!io !exec)
+  (let* ((start (sys-time-ns))
+         (argv (append (list timeout "-k" "2" (str (at job 4))) (at job 1)))
+         (r (sh/exec-in-dir (at job 3) (at job 2) argv ""))
+         (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
+    (report-result (vec (at job 0) (at r 0) (at r 1) (at r 2) ms) counts)))
+
+;; Sequential gates isolate timing assertions and resource-heavy processes.
+(def- run-serial ((timeout str) (jobs (list web-job)) (counts web-counts)) -> web-counts (!io !exec)
+  (if (null jobs) counts
+    (run-serial timeout (cdr jobs) (run-job timeout (car jobs) counts))))
+
+;; Preserve manifest order when displaying results from the worker pool.
+(def- report-results ((results (list web-result)) (counts web-counts)) -> web-counts !io
+  (if (null results) counts
+    (report-results (cdr results) (report-result (car results) counts))))
+
+;; Keep build products private and clean them up even on test failure.
+(def- run-wasm-rpc ((root str) (timeout str) (node str) (sleep str) (counts web-counts)) -> web-counts (!io !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-web-rpc"
+    (lambda ((dir str)) -> web-counts
+      (run-job timeout
+        (vec (vec "wasm_rpc_e2e.mjs" "[PASS] wasm32-web live E2E")
+             (list "/bin/sh" "-c" (wasm-rpc-command) "wasm-rpc" (sh/path-join root "build/alien") dir node sleep)
+             nil root 180)
+        counts))))
+
+;; Missing Node skips three entire suites; other skips are reported by the child tests.
+(def- run-node ((root str) (timeout str) (counts web-counts)) -> web-counts (!io !fs-ro !exec !try)
+  (let* ((override (sh/getenv "NODE_BIN"))
+         (node (if (null override) (sh/which "node") override)))
+    (cond
+      ((null node)
+       (print "[SKIP] slice_w_host_test.mjs: node not found")
+       (print "[SKIP] browser_e2e_test.mjs: node not found")
+       (print "[SKIP] wasm_rpc_e2e.mjs: node not found")
+       (vec (at counts 0) (at counts 1) (fx+ (at counts 2) 3) (at counts 3)))
+      ((not (and (s/starts-with node "/") (sh/file-p node) (sh/exec-p node)))
+       (print "[FAIL] NODE_BIN must name an executable at an absolute path")
+       (vec (at counts 0) (fx+ (at counts 1) 1) (at counts 2) (at counts 3)))
+      (t
+       (let* ((jobs (list
+                      (vec (vec "slice_w_host_test.mjs" " passed, 0 failed,") (list node "tests/web/slice_w_host_test.mjs") nil root 90)
+                      (vec (vec "browser_e2e_test.mjs" " passed, 0 failed,") (list node "tests/web/browser_e2e_test.mjs") nil root 180)))
+              (next (run-serial timeout jobs counts))
+              (sleep (sh/which "sleep")))
+         (if (null sleep)
+           (progn (print "[FAIL] wasm_rpc_e2e.mjs: sleep not found")
+                  (vec (at next 0) (fx+ (at next 1) 1) (at next 2) (at next 3)))
+           (run-wasm-rpc root timeout node sleep next)))))))
+
+;; Run all selected suites even after a test failure and return a CI-compatible status.
+(def- run-web ((root str) (timeout str) (full bool) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((start (sys-time-ns))
+         (initial (vec 0 0 0 0))
+         (_header (print (cat "AlienWeb " (if full "full" "fast") " (pure jobs: " (str workers) ")")))
+         (pure (if (fx= workers 1)
+                 (run-serial timeout (pure-jobs root) initial)
+                 (report-results (sh/run-parallel workers (pure-jobs root)) initial)))
+         (acr (run-serial timeout (acr-jobs root) pure))
+         (native (if full (run-serial timeout (full-jobs root) acr) acr))
+         (counts (run-node root timeout native))
+         (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
+    (print (cat "AlienWeb: " (str (at counts 0)) " suites passed, " (str (at counts 1)) " failed, "
+                (str (at counts 2)) " skipped; " (str (at counts 3)) " checks skipped (" (str ms) " ms)"))
+    (if (fx= (at counts 1) 0) 0 1)))
+
+;; Validate the minimal toolchain before running any suite.
+(def- preflight ((full bool) (workers i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (web-root (sh/cwd)) (if (null script) nil (web-root (sh/dirname script)))))
+         (timeout (sh/sys-which "timeout")))
+    (cond
+      ((null root) (print-err "[FAIL] AlienWeb: run from the Alien checkout") 1)
+      ((let ((alien (sh/path-join root "build/alien")))
+         (not (and (sh/file-p alien) (sh/exec-p alien))))
+       (print-err "[FAIL] AlienWeb: build/alien not found or not executable") 1)
+      ((null timeout) (print-err "[FAIL] AlienWeb: timeout not found (refusing unbounded runs)") 1)
+      (t (run-web root timeout full workers)))))
+
+;; Select the fast default or the full suite; reject extra arguments and conflicting flags.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((specs (web-options))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cdr parsed)) 2)
+      (let* ((opts (cdr parsed))
+             (fast (get opts "fast"))
+             (full (get opts "full"))
+             (jobs (get opts "jobs")))
+        (cond
+          ((get opts "help") (print (cli/format-usage "run_web_tests.aln" "AlienWeb test runner" specs)) 0)
+          ((or (get opts "_pos") (and fast full) (< jobs 1) (> jobs 32))
+           (print-err "Usage: run_web_tests.aln [--fast|--full] [-j N (1..32)]") 2)
+          (t (preflight full jobs)))))))

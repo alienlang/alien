@@ -1,0 +1,1568 @@
+;;; lib/ml/cuda_mmoe_ple_fused.aln -- Pure-Alien fused Multi-Task MMoE & PLE (Progressive Layered Extraction).
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Emits zero-spill, 0-stack sm_80/sm_90 PTX
+;;; kernels (f32, bf16, f16) and compiles replayable CUDA-Graph PLAN_CREATE plans for Multi-Task
+;;; MMoE (E_t == 0) and PLE (E_s >= 1 shared + E_t >= 1 task-specific experts, T in 1..16,
+;;; E_k = E_s + E_t <= 32):
+;;;   * mmoe-gate-combine-ptx: fuses numerically stable FP32 softmax(gate_logits) (canonicalizing NaN
+;;;     to -Inf and handling all--Inf with uniform 1/E_k weights -> zero NaN weights) + coalesced
+;;;     weighted expert combine Y[t, b, d] = sum_e g[t, b, e] * ExpertOut[b, e_idx, d] with 128-bit
+;;;     vectorization and runtime scalar fallback for odd D or element-aligned DLPack slices.
+;;;   * mmoe-mt-loss-bwd-ptx + mmoe-mt-loss-final-ptx: deterministic 2-stage zero-atomic multi-task
+;;;     weighted BCE-with-logits / MSE loss + exact dlogit[t, b] across all T tasks (finite BCE logits
+;;;     up to +-1e4 are overflow-free; infinite +-Inf logits yield NaN via max(x,0)-x*y).
+;;;   * mmoe-gate-combine-bwd-exp-ptx + mmoe-gate-combine-bwd-gate-ptx: zero-atomic exact backward
+;;;     computing d_ExpertOut and exact softmax Jacobian d_gate_logits (bit-identical A2 == A1 replay).
+;;;   * mmoe-relu-fwd-ptx / mmoe-relu-bwd-ptx / mmoe-add-elem-ptx: zero-atomic ReLU forward (keeping
+;;;     NaN through max.NaN.f32, matching rt_relu_f32 and cuda_dlrm_fused.aln), ReLU backward, and add.
+;;;   * mmoe-ple-plan-compile! / mmoe-ple-train-plan-compile! / mmoe-ple-plan-run! / mmoe-ple-plan-free!:
+;;;     effect-polymorphic CUDA-Graph plan lifecycle compiling expert MLPs, gate projections, fused
+;;;     gate-combine, per-task towers, and multi-task loss/backward into one replayable CUDA Graph.
+
+(module ml.cuda_mmoe_ple_fused
+  (export MmoePleCfg make-mmoeplecfg mmoeplecfg-p
+          mmoeplecfg-dt mmoeplecfg-loss-kind mmoeplecfg-b mmoeplecfg-in-dim
+          mmoeplecfg-d-dim mmoeplecfg-tw mmoeplecfg-n-task mmoeplecfg-n-shared mmoeplecfg-n-task-exp
+          MmoePleKSpec make-mmoeplekspec mmoeplekspec-p
+          mmoeplekspec-name mmoeplekspec-ptx mmoeplekspec-threads
+          MmoePlePlan make-mmoepleplan mmoepleplan-p
+          mmoepleplan-lines mmoepleplan-out-regs mmoepleplan-out-names mmoepleplan-regs
+          MmoePleHandle make-mmoeplehandle mmoeplehandle-p
+          mmoeplehandle-pid mmoeplehandle-plan mmoeplehandle-kids
+          mmoe-ple-dt-ok-p mmoe-ple-loss-ok-p mmoe-ple-index-ok-p
+          mmoe-ple-e-k mmoe-ple-e-total mmoe-ple-cfg-ok-p
+          mmoe-ple-ptx-module-for mmoe-ple-ptx-module
+          mmoe-gate-combine-name mmoe-gate-combine-threads mmoe-gate-combine-grid
+          mmoe-gate-combine-ptx-for mmoe-gate-combine-ptx
+          mmoe-mt-loss-bwd-name mmoe-mt-loss-bwd-threads mmoe-mt-loss-bwd-grid
+          mmoe-mt-loss-bwd-ptx-for mmoe-mt-loss-bwd-ptx
+          mmoe-mt-loss-final-name mmoe-mt-loss-final-threads mmoe-mt-loss-final-grid
+          mmoe-mt-loss-final-ptx-for mmoe-mt-loss-final-ptx
+          mmoe-gate-combine-bwd-exp-name mmoe-gate-combine-bwd-exp-threads mmoe-gate-combine-bwd-exp-grid
+          mmoe-gate-combine-bwd-exp-ptx-for mmoe-gate-combine-bwd-exp-ptx
+          mmoe-gate-combine-bwd-gate-name mmoe-gate-combine-bwd-gate-threads mmoe-gate-combine-bwd-gate-grid
+          mmoe-gate-combine-bwd-gate-ptx-for mmoe-gate-combine-bwd-gate-ptx
+          mmoe-relu-bwd-name mmoe-relu-bwd-threads mmoe-relu-bwd-grid
+          mmoe-relu-bwd-ptx-for mmoe-relu-bwd-ptx
+          mmoe-relu-fwd-name mmoe-relu-fwd-ptx-for mmoe-relu-fwd-ptx
+          mmoe-add-elem-name mmoe-add-elem-ptx-for mmoe-add-elem-ptx
+          mmoe-ple-input-keys mmoe-ple-train-input-keys
+          mmoe-ple-output-keys mmoe-ple-train-output-keys
+          mmoe-ple-kernels-for mmoe-ple-kernels
+          mmoe-ple-train-kernels-for mmoe-ple-train-kernels mmoe-ple-all-kernels-for
+          mmoe-ple-packed-kernels-for mmoe-ple-packed-kernels
+          mmoe-ple-packed-train-kernels-for mmoe-ple-packed-train-kernels
+          mmoe-ple-plan-build mmoe-ple-train-plan-build
+          mmoe-ple-packed-plan-build mmoe-ple-packed-serve-plan-build mmoe-ple-packed-train-plan-build
+          mmoe-ple-plan-compile! mmoe-ple-train-plan-compile!
+          mmoe-ple-packed-plan-compile! mmoe-ple-packed-serve-plan-compile! mmoe-ple-packed-train-plan-compile!
+          mmoe-ple-plan-run! mmoe-ple-plan-free!)
+  (import ml.cuda_mmoe_ple_packed :as pk)
+  (import ml.cuda_mmoe_ple_packed :only
+    (ceil-div check-dt! check-arch! dt-vec-w dt-esz
+     ins map-ins cat-lines for-n rg
+     decl-params head load-params
+     ptr-align-chk guard
+     addr ld-elem st-elem unpack2 pack2 shfl-sum8 shfl-sum32 shfl-max32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration, structs, and fail-closed validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; MMoE/PLE layer config: dtype ('f32/'bf16/'f16), loss ('bce/'mse), batch B, input dim,
+  ;; expert output dim D, tower hidden dim tw, T tasks (1..16), E_s shared experts (>= 1),
+  ;; and E_t task-specific experts per task (>= 0, E_s + E_t <= 32; E_t == 0 is MMoE).
+  (struct MmoePleCfg
+    (dt sym) (loss-kind sym) (b i64) (in-dim i64) (d-dim i64) (tw i64)
+    (n-task i64) (n-shared i64) (n-task-exp i64))
+
+  ;; One PTX kernel module to load: entry symbol, PTX source text, and block thread count.
+  (struct MmoePleKSpec (name str) (ptx str) (threads i64))
+
+  ;; Pure compiled plan: PLAN_CREATE lines, output register indices, output names, and reg map.
+  (struct MmoePlePlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle returned by mmoe-ple-plan-compile! / mmoe-ple-train-plan-compile!.
+  (struct MmoePleHandle (pid i64) (plan MmoePlePlan) (kids (map str i64)))
+
+  ;; True when dt is one of the supported storage dtypes ('f32, 'bf16, 'f16).
+  (def mmoe-ple-dt-ok-p ((dt sym)) -> bool
+    (pk/dt-ok-p dt))
+
+  ;; True when loss-kind is a supported multi-task loss ('bce or 'mse).
+  (def mmoe-ple-loss-ok-p ((lk sym)) -> bool
+    (or (eq lk 'bce) (eq lk 'mse)))
+
+  ;; True when a * b is non-negative and fits in unsigned 32-bit element index math (< 2^32).
+  (def mmoe-ple-index-ok-p ((a i64) (b i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0) (or (fx= a 0) (fx<= b (fx/ 4294967295 a)))))
+
+  ;; Per-task gated expert count E_k = E_s + E_t.
+  (def mmoe-ple-e-k ((c MmoePleCfg)) -> i64
+    (fx+ (mmoeplecfg-n-shared c) (mmoeplecfg-n-task-exp c)))
+
+  ;; Total expert count E_total = E_s + T * E_t.
+  (def mmoe-ple-e-total ((c MmoePleCfg)) -> i64
+    (fx+ (mmoeplecfg-n-shared c) (fx* (mmoeplecfg-n-task c) (mmoeplecfg-n-task-exp c))))
+
+  ;; Fails closed when loss-kind is unsupported.
+  (def- check-loss! ((who str) (lk sym)) -> bool
+    (if (mmoe-ple-loss-ok-p lk) t (error (cat who ": unsupported loss-kind " (str lk)))))
+
+  ;; True when c satisfies all MMoE/PLE bounds, CUDA grid ceilings, and 32-bit index limits.
+  (def mmoe-ple-cfg-ok-p ((c MmoePleCfg)) -> bool
+    (let* ((dt (mmoeplecfg-dt c))
+           (lk (mmoeplecfg-loss-kind c))
+           (bb (mmoeplecfg-b c))
+           (id (mmoeplecfg-in-dim c))
+           (dd (mmoeplecfg-d-dim c))
+           (tw (mmoeplecfg-tw c))
+           (tt (mmoeplecfg-n-task c))
+           (es (mmoeplecfg-n-shared c))
+           (et (mmoeplecfg-n-task-exp c)))
+      (and (mmoe-ple-dt-ok-p dt) (mmoe-ple-loss-ok-p lk)
+           (fx>= bb 1) (fx<= bb 2147483647)
+           (fx>= id 1) (fx<= id 2147483647)
+           (fx>= dd 1) (fx<= dd 2147483647)
+           (fx>= tw 1) (fx<= tw 2147483647)
+           (fx>= tt 1) (fx<= tt 16)
+           (fx>= es 1) (fx<= es 32)
+           (fx>= et 0) (fx<= et 32)
+           (let* ((ek (fx+ es et))
+                  (etot (fx+ es (fx* tt et)))
+                  (vw (dt-vec-w dt))
+                  (d-gy (if (fx= (fxmod dd vw) 0) (ceil-div dd (fx* 256 vw)) (ceil-div dd 256))))
+             (and (fx>= ek 1) (fx<= ek 32)
+                  (fx<= d-gy 65535)
+                  (mmoe-ple-index-ok-p bb id)
+                  (mmoe-ple-index-ok-p bb etot)
+                  (fx<= (fx* bb etot) 2147483647)
+                  (mmoe-ple-index-ok-p etot dd)
+                  (fx<= (fx* etot dd) 2147483647)
+                  (mmoe-ple-index-ok-p (fx* bb etot) dd)
+                  (mmoe-ple-index-ok-p (fx* etot dd) id)
+                  (mmoe-ple-index-ok-p bb tt)
+                  (fx<= (fx* bb tt) 2147483647)
+                  (mmoe-ple-index-ok-p (fx* bb tt) ek)
+                  (mmoe-ple-index-ok-p (fx* tt ek) id)
+                  (mmoe-ple-index-ok-p (fx* tt bb) dd)
+                  (mmoe-ple-index-ok-p (fx* tt bb) tw)
+                  (mmoe-ple-index-ok-p (fx* tt tw) dd))))))
+
+  ;; Fails closed on an invalid MmoePleCfg.
+  (def- check-cfg! ((who str) (c MmoePleCfg)) -> bool
+    (if (mmoe-ple-cfg-ok-p c) t
+      (error (cat who ": invalid MmoePleCfg dt=" (str (mmoeplecfg-dt c))
+                  " loss=" (str (mmoeplecfg-loss-kind c))
+                  " B=" (str (mmoeplecfg-b c)) " in=" (str (mmoeplecfg-in-dim c))
+                  " D=" (str (mmoeplecfg-d-dim c)) " tw=" (str (mmoeplecfg-tw c))
+                  " T=" (str (mmoeplecfg-n-task c)) " Es=" (str (mmoeplecfg-n-shared c))
+                  " Et=" (str (mmoeplecfg-n-task-exp c))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX module wrapper (shared PTX/guard/math helpers imported from ml.cuda_mmoe_ple_packed)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.4, "sm_90" -> PTX 8.0).
+  (def mmoe-ple-ptx-module-for ((arch str) (entries (list (list str)))) -> str
+    (pk/mmoe-packed-ptx-module-for arch entries))
+
+  ;; Default portable sm_80 PTX 7.4 module builder.
+  (def mmoe-ple-ptx-module ((entries (list (list str)))) -> str
+    (pk/mmoe-packed-ptx-module-for "sm_80" entries))
+
+  ;; Emits 256-thread block sum reduction of %f0 into %f5 on thread 0 (uses ple_smem[0..31]).
+  ;; Expects %r3 = %tid.x; clobbers %r11..%r13, %p4..%p6, %f44.
+  (def- block-sum256 ((lbl str)) -> (list str)
+    (cat-lines
+      (list
+        (shfl-sum32 "%f0")
+        (map-ins (list "shr.u32 %r11, %r3, 5" "and.b32 %r12, %r3, 31"
+                       "setp.ne.u32 %p4, %r12, 0" (cat "@%p4 bra " lbl "_w0")
+                       "shl.b32 %r13, %r11, 2" "add.u32 %r13, %r94, %r13"
+                       "st.shared.f32 [%r13], %f0"))
+        (list (cat lbl "_w0:") (ins "bar.sync 0")
+              (ins "mov.f32 %f5, 0f00000000")
+              (ins "setp.ne.u32 %p5, %r11, 0") (ins (cat "@%p5 bra " lbl "_rd"))
+              (ins "setp.ge.u32 %p6, %r12, 8") (ins (cat "@%p6 bra " lbl "_wr"))
+              (ins "shl.b32 %r13, %r12, 2") (ins "add.u32 %r13, %r94, %r13")
+              (ins "ld.shared.f32 %f5, [%r13]")
+              (cat lbl "_wr:"))
+        (shfl-sum8 "%f5")
+        (list (cat lbl "_rd:")))))
+
+  ;; Emits gridDim.y exact-match check against ceil_div(D, 256*vw) (when D%vw==0) else ceil_div(D, 256).
+  (def- gridy-exact-chk ((d-reg str) (vw i64)) -> (list str)
+    (let ((vmask (fx- vw 1)) (vtile (fx* 256 vw)))
+      (list (cat "and.b32 %r90, " d-reg ", " (str vmask))
+            "setp.eq.u32 %p27, %r90, 0"
+            (cat "selp.u32 %r91, " (str vtile) ", 256, %p27")
+            (cat "cvt.u64.u32 %rd30, " d-reg)
+            "cvt.u64.u32 %rd31, %r91"
+            "add.u64 %rd30, %rd30, %rd31"
+            "sub.u64 %rd30, %rd30, 1"
+            "div.u64 %rd30, %rd30, %rd31"
+            "mov.u32 %r91, %nctaid.y"
+            "cvt.u64.u32 %rd31, %r91"
+            "setp.ne.u64 %p29, %rd31, %rd30")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: mmoe-gate-combine-ptx (stable FP32 softmax + coalesced combine)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe-gate-combine for dtype dt.
+  (def mmoe-gate-combine-name ((dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-name" dt)))
+      (cat "mmoe_gate_combine_" (str dt))))
+
+  ;; Block thread count of mmoe-gate-combine.
+  (def mmoe-gate-combine-threads () -> i64 256)
+
+  ;; Grid dims (B gy 1) for mmoe-gate-combine on (dt, B, D).
+  (def mmoe-gate-combine-grid ((dt sym) (bb i64) (dd i64)) -> (list i64)
+    (let* ((_d (check-dt! "mmoe-gate-combine-grid" dt))
+           (vw (dt-vec-w dt))
+           (gy (if (fx= (fxmod dd vw) 0) (ceil-div dd (fx* 256 vw)) (ceil-div dd 256))))
+      (list bb gy 1)))
+
+  ;; Emits softmax stage inside mmoe-gate-combine: warps 0..7 compute FP32 softmax for all tasks t,
+  ;; canonicalizing NaN -> -Inf and all--Inf -> uniform 1/E_k, storing to ple_smem and probs_out.
+  (def- gc-softmax-stage ((dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %ctaid.y" "mov.u32 %r3, %tid.x"
+                   "shr.u32 %r4, %r3, 5" "and.b32 %r5, %r3, 31"
+                   "mov.u32 %r6, %r4"))
+        (list "Lgc_tlp:" (ins "setp.ge.u32 %p0, %r6, %r82") (ins "@%p0 bra Lgc_tdone")
+              (ins "mov.f32 %f1, 0fFF800000")
+              (ins "setp.ge.u32 %p1, %r5, %r85") (ins "@%p1 bra Lgc_smax")
+              (ins "mad.lo.u32 %r7, %r1, %r82, %r6")
+              (ins "mad.lo.u32 %r8, %r7, %r85, %r5"))
+        (ld-elem dt "%f1" "%rd1" "%r8")
+        (list (ins "setp.nan.f32 %p2, %f1, %f1")
+              (ins "selp.f32 %f1, 0fFF800000, %f1, %p2")
+              "Lgc_smax:" (ins "mov.f32 %f2, %f1"))
+        (shfl-max32 "%f2")
+        (map-ins '("mov.f32 %f3, 0f00000000"
+                   "setp.eq.f32 %p3, %f2, 0fFF800000"
+                   "@%p1 bra Lgc_ssum"
+                   "@%p3 bra Lgc_ssum"
+                   "setp.eq.f32 %p4, %f1, %f2"
+                   "sub.rn.f32 %f4, %f1, %f2"
+                   "selp.f32 %f4, 0f00000000, %f4, %p4"
+                   "mul.rn.f32 %f4, %f4, 0f3FB8AA3B"
+                   "ex2.approx.f32 %f3, %f4"))
+        (list "Lgc_ssum:" (ins "mov.f32 %f6, %f3"))
+        (shfl-sum32 "%f6")
+        (map-ins '("@%p1 bra Lgc_tnext"
+                   "setp.le.f32 %p5, %f6, 0f00000000"
+                   "or.pred %p5, %p3, %p5"
+                   "cvt.rn.f32.u32 %f7, %r85"
+                   "div.rn.f32 %f8, 0f3F800000, %f7"
+                   "div.rn.f32 %f9, %f3, %f6"
+                   "selp.f32 %f9, %f8, %f9, %p5"
+                   "mad.lo.u32 %r9, %r6, %r85, %r5"
+                   "shl.b32 %r10, %r9, 2" "add.u32 %r10, %r94, %r10"
+                   "st.shared.f32 [%r10], %f9"
+                   "setp.ne.u32 %p6, %r2, 0" "@%p6 bra Lgc_tnext"
+                   "mad.lo.u32 %r7, %r1, %r82, %r6"
+                   "mad.lo.u32 %r8, %r7, %r85, %r5"))
+        (addr "%rd33" "%rd4" "%r8" 4)
+        (list (ins "st.global.f32 [%rd33], %f9")
+              "Lgc_tnext:" (ins "add.u32 %r6, %r6, 8") (ins "bra Lgc_tlp")
+              "Lgc_tdone:" (ins "bar.sync 0")))))
+
+  ;; Emits 128-bit vectorized inner combine loop for one task %r12 and base %r15 = d0.
+  ;; %r1 = b, %r80 = B, %r81 = D, %r82 = T, %r83 = E_s, %r84 = E_t, %r85 = E_k, %r86 = E_total.
+  (def- gc-vec-task-body ((dt sym)) -> (list str)
+    (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
+      (cat-lines
+        (list
+          (for-n vw (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" (fx+ 10 i)) ", 0f00000000")))))
+          (list (ins "mov.u32 %r16, 0")
+                "Lgc_velp:" (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgc_vedone")
+                (ins "mad.lo.u32 %r17, %r12, %r85, %r16")
+                (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r94, %r18")
+                (ins "ld.shared.f32 %f20, [%r18]")
+                (ins "setp.lt.u32 %p11, %r16, %r83")
+                (ins "sub.u32 %r19, %r16, %r83")
+                (ins "mad.lo.u32 %r20, %r12, %r84, %r83")
+                (ins "add.u32 %r20, %r20, %r19")
+                (ins "selp.u32 %r21, %r16, %r20, %p11")
+                (ins "mad.lo.u32 %r22, %r1, %r86, %r21")
+                (ins "mad.lo.u32 %r22, %r22, %r81, %r15"))
+          (addr "%rd32" "%rd2" "%r22" esz)
+          (if (eq dt 'f32)
+            (list (ins "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]")
+                  (ins "fma.rn.f32 %f10, %f20, %f21, %f10")
+                  (ins "fma.rn.f32 %f11, %f20, %f22, %f11")
+                  (ins "fma.rn.f32 %f12, %f20, %f23, %f12")
+                  (ins "fma.rn.f32 %f13, %f20, %f24, %f13"))
+            (cat-lines
+              (list
+                (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
+                (for-n 4 (lambda ((i i64))
+                           (let ((br (rg "r" (fx+ 30 i)))
+                                 (a0 (rg "f" (fx+ 10 (fx* 2 i))))
+                                 (a1 (rg "f" (fx+ 11 (fx* 2 i)))))
+                             (append (unpack2 dt "%f21" "%f22" br)
+                                     (list (ins (cat "fma.rn.f32 " a0 ", %f20, %f21, " a0))
+                                           (ins (cat "fma.rn.f32 " a1 ", %f20, %f22, " a1))))))))))
+          (list (ins "add.u32 %r16, %r16, 1") (ins "bra Lgc_velp")
+                "Lgc_vedone:"
+                (ins "mad.lo.u32 %r23, %r12, %r80, %r1")
+                (ins "mad.lo.u32 %r23, %r23, %r81, %r15"))
+          (addr "%rd33" "%rd3" "%r23" esz)
+          (if (eq dt 'f32)
+            (list (ins "st.global.v4.f32 [%rd33], {%f10, %f11, %f12, %f13}"))
+            (cat-lines
+              (list
+                (for-n 4 (lambda ((i i64))
+                           (pack2 dt (rg "r" (fx+ 34 i))
+                                  (rg "f" (fx+ 10 (fx* 2 i))) (rg "f" (fx+ 11 (fx* 2 i))))))
+                (list (ins "st.global.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))))))
+
+  ;; Emits scalar combine loop over all tasks t for feature coordinate in %r24.
+  (def- gc-scalar-loop ((dt sym) (lbl str)) -> (list str)
+    (cat-lines
+      (list
+        (list (ins "mov.u32 %r12, 0")
+              (cat lbl "_t:") (ins "setp.ge.u32 %p9, %r12, %r82") (ins (cat "@%p9 bra " lbl "_td"))
+              (ins "mov.f32 %f10, 0f00000000")
+              (ins "mov.u32 %r16, 0")
+              (cat lbl "_e:") (ins "setp.ge.u32 %p10, %r16, %r85") (ins (cat "@%p10 bra " lbl "_ed"))
+              (ins "mad.lo.u32 %r17, %r12, %r85, %r16")
+              (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r94, %r18")
+              (ins "ld.shared.f32 %f20, [%r18]")
+              (ins "setp.lt.u32 %p11, %r16, %r83")
+              (ins "sub.u32 %r19, %r16, %r83")
+              (ins "mad.lo.u32 %r20, %r12, %r84, %r83")
+              (ins "add.u32 %r20, %r20, %r19")
+              (ins "selp.u32 %r21, %r16, %r20, %p11")
+              (ins "mad.lo.u32 %r22, %r1, %r86, %r21")
+              (ins "mad.lo.u32 %r22, %r22, %r81, %r24"))
+        (ld-elem dt "%f21" "%rd2" "%r22")
+        (list (ins "fma.rn.f32 %f10, %f20, %f21, %f10")
+              (ins "add.u32 %r16, %r16, 1") (ins (cat "bra " lbl "_e"))
+              (cat lbl "_ed:")
+              (ins "mad.lo.u32 %r23, %r12, %r80, %r1")
+              (ins "mad.lo.u32 %r23, %r23, %r81, %r24"))
+        (st-elem dt "%rd3" "%r23" "%f10")
+        (list (ins "add.u32 %r12, %r12, 1") (ins (cat "bra " lbl "_t"))
+              (cat lbl "_td:")))))
+
+  ;; Emits the PTX entry lines for mmoe-gate-combine.
+  ;; Params: gate_logits [B,T,E_k], expert_out [B,E_total,D], y_out [T,B,D], probs_out [B,T,E_k] f32,
+  ;;         B, D, T, E_s, E_t.
+  (def- gate-combine-entry ((dt sym)) -> (list str)
+    (let* ((vw (dt-vec-w dt)) (vmask (fx- vw 1)) (amask (fx- (dt-esz dt) 1))
+           (ps (list '(s . "gate_logits") '(s . "expert_out") '(s . "y_out") '(s . "probs_out")
+                     '(u32 . "B") '(u32 . "D") '(u32 . "T") '(u32 . "E_s") '(u32 . "E_t")))
+           ;; %rd1=gate_logits, %rd2=expert_out, %rd3=y_out, %rd4=probs_out
+           ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; derived: %r85=E_k, %r86=E_total
+           (needs (list '("%rd20" "%r80" "%r82" "%r85")
+                        '("%rd21" "%r80" "%r86" "%r81")
+                        '("%rd22" "%r82" "%r80" "%r81")
+                        '("%rd23" "%r80" "%r82" "%r85")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.eq.u32 %p29, %r82, 0")
+                        '("setp.gt.u32 %p29, %r82, 16")
+                        '("setp.eq.u32 %p29, %r83, 0")
+                        '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
+                          "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
+                        '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r80")
+                        (gridy-exact-chk "%r81" vw)
+                        (ptr-align-chk "%rd1" amask)
+                        (ptr-align-chk "%rd2" amask)
+                        (ptr-align-chk "%rd3" amask)
+                        (ptr-align-chk "%rd4" 3))))
+      (cat-lines
+        (list
+          (head (mmoe-gate-combine-name dt) (decl-params ps) 256 2048)
+          (load-params ps 1 80)
+          (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
+          (guard needs extra)
+          (gc-softmax-stage dt)
+          (map-ins (list "mad.lo.u32 %r14, %r2, 256, %r3"
+                         (cat "and.b32 %r15, %r81, " (str vmask))
+                         "setp.ne.u32 %p7, %r15, 0" "@%p7 bra Lgc_sc1"
+                         (cat "mul.lo.u32 %r15, %r14, " (str vw))
+                         "setp.ge.u32 %p8, %r15, %r81" "@%p8 bra Lgc_end"
+                         "or.b64 %rd30, %rd2, %rd3" "and.b64 %rd30, %rd30, 15"
+                         "setp.ne.u64 %p8, %rd30, 0" "@%p8 bra Lgc_un"
+                         "mov.u32 %r12, 0"))
+          (list "Lgc_vt:" (ins "setp.ge.u32 %p9, %r12, %r82") (ins "@%p9 bra Lgc_end"))
+          (gc-vec-task-body dt)
+          (list (ins "add.u32 %r12, %r12, 1") (ins "bra Lgc_vt")
+                "Lgc_un:" (ins "mov.u32 %r25, 0")
+                "Lgc_unlp:" (ins (cat "setp.ge.u32 %p12, %r25, " (str vw))) (ins "@%p12 bra Lgc_end")
+                (ins "add.u32 %r24, %r15, %r25"))
+          (gc-scalar-loop dt "Lgc_u")
+          (list (ins "add.u32 %r25, %r25, 1") (ins "bra Lgc_unlp")
+                "Lgc_sc1:" (ins "setp.ge.u32 %p8, %r14, %r81") (ins "@%p8 bra Lgc_end")
+                (ins "mov.u32 %r24, %r14"))
+          (gc-scalar-loop dt "Lgc_s")
+          (list "Lgc_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for mmoe-gate-combine targeting arch ("sm_80" or "sm_90").
+  (def mmoe-gate-combine-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-ptx-for" dt)))
+      (mmoe-ple-ptx-module-for arch (list (gate-combine-entry dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-gate-combine.
+  (def mmoe-gate-combine-ptx ((dt sym)) -> str
+    (mmoe-gate-combine-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2a: mmoe-mt-loss-bwd-ptx (stage-1 zero-atomic BCE/MSE loss + dlogit)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe-mt-loss-bwd for loss-kind ('bce or 'mse) and dtype dt.
+  (def mmoe-mt-loss-bwd-name ((lk sym) (dt sym)) -> str
+    (let ((_l (check-loss! "mmoe-mt-loss-bwd-name" lk))
+          (_d (check-dt! "mmoe-mt-loss-bwd-name" dt)))
+      (cat "mmoe_mt_loss_bwd_" (str lk) "_" (str dt))))
+
+  ;; Block thread count of mmoe-mt-loss-bwd.
+  (def mmoe-mt-loss-bwd-threads () -> i64 256)
+
+  ;; Grid dims (gx 1 1) for mmoe-mt-loss-bwd on (T, B).
+  (def mmoe-mt-loss-bwd-grid ((tt i64) (bb i64)) -> (list i64)
+    (list (ceil-div (fx* tt bb) 256) 1 1))
+
+  ;; Emits per-element loss into %f3 and dlogit into %f4 from %f1=logit, %f2=target, %f7=w*inv_B.
+  ;; BCE handles finite logits up to +-1e4 without overflow; +-Inf logits produce NaN in max(x,0)-x*y.
+  (def- mt-loss-elem-body ((lk sym)) -> (list str)
+    (if (eq lk 'bce)
+      (map-ins '("abs.f32 %f8, %f1"
+                 "neg.f32 %f8, %f8"
+                 "mul.rn.f32 %f8, %f8, 0f3FB8AA3B"
+                 "ex2.approx.f32 %f8, %f8"
+                 "add.rn.f32 %f9, %f8, 0f3F800000"
+                 "lg2.approx.f32 %f9, %f9"
+                 "mul.rn.f32 %f9, %f9, 0f3F317218"
+                 "max.f32 %f10, %f1, 0f00000000"
+                 "mul.rn.f32 %f11, %f1, %f2"
+                 "sub.rn.f32 %f10, %f10, %f11"
+                 "add.rn.f32 %f3, %f10, %f9"
+                 "mul.rn.f32 %f3, %f3, %f7"
+                 "add.rn.f32 %f12, %f8, 0f3F800000"
+                 "rcp.rn.f32 %f12, %f12"
+                 "mul.rn.f32 %f13, %f8, %f12"
+                 "setp.ge.f32 %p2, %f1, 0f00000000"
+                 "selp.f32 %f12, %f12, %f13, %p2"
+                 "sub.rn.f32 %f4, %f12, %f2"
+                 "mul.rn.f32 %f4, %f4, %f7"))
+      (map-ins '("sub.rn.f32 %f8, %f1, %f2"
+                 "mul.rn.f32 %f3, %f8, %f8"
+                 "mul.rn.f32 %f3, %f3, %f7"
+                 "mul.rn.f32 %f4, %f8, 0f40000000"
+                 "mul.rn.f32 %f4, %f4, %f7"))))
+
+  ;; Emits the PTX entry lines for mmoe-mt-loss-bwd.
+  ;; Params: logits [T,B] dt, targets [T,B] f32, task_w [T] f32, dlogit [T,B] dt,
+  ;;         partials [nctaid.x] f32, T, B.
+  (def- mt-loss-bwd-entry ((lk sym) (dt sym)) -> (list str)
+    (let* ((amask (fx- (dt-esz dt) 1))
+           (ps (list '(s . "logits") '(s . "targets") '(s . "task_w")
+                     '(s . "dlogit") '(s . "partials") '(u32 . "T") '(u32 . "B")))
+           ;; %rd1=logits, %rd2=targets, %rd3=task_w, %rd4=dlogit, %rd5=partials; %r80=T, %r81=B
+           (needs (list '("%rd20" "%r80" "%r81") '("%rd21" "%r80" "%r81")
+                        '("%rd22" "%r80") '("%rd23" "%r80" "%r81")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.gt.u32 %p29, %r80, 16")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
+                        '("mul.wide.u32 %rd30, %r80, %r81" "add.u64 %rd30, %rd30, 255"
+                          "shr.u64 %rd30, %rd30, 8" "mov.u32 %r91, %nctaid.x"
+                          "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                        '("mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd30, %r91"
+                          "setp.lt.u64 %p29, %rd24, %rd30")
+                        (ptr-align-chk "%rd1" amask)
+                        (ptr-align-chk "%rd2" 3)
+                        (ptr-align-chk "%rd3" 3)
+                        (ptr-align-chk "%rd4" amask)
+                        (ptr-align-chk "%rd5" 3))))
+      (cat-lines
+        (list
+          (head (mmoe-mt-loss-bwd-name lk dt) (decl-params ps) 256 32)
+          (load-params ps 1 80)
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r3, %tid.x"
+                     "mad.lo.u32 %r4, %r1, 256, %r3"
+                     "mul.lo.u32 %r5, %r80, %r81"
+                     "mov.f32 %f0, 0f00000000"
+                     "setp.ge.u32 %p0, %r4, %r5" "@%p0 bra Lml_red"
+                     "div.u32 %r6, %r4, %r81"))
+          (ld-elem dt "%f1" "%rd1" "%r4")
+          (addr "%rd32" "%rd2" "%r4" 4)
+          (addr "%rd33" "%rd3" "%r6" 4)
+          (map-ins '("ld.global.nc.f32 %f2, [%rd32]"
+                     "ld.global.nc.f32 %f6, [%rd33]"
+                     "cvt.rn.f32.u32 %f7, %r81"
+                     "div.rn.f32 %f7, %f6, %f7"))
+          (mt-loss-elem-body lk)
+          (list (ins "mov.f32 %f0, %f3"))
+          (st-elem dt "%rd4" "%r4" "%f4")
+          (list "Lml_red:")
+          (block-sum256 "Lml")
+          (list (ins "setp.ne.u32 %p7, %r3, 0") (ins "@%p7 bra Lml_end"))
+          (addr "%rd33" "%rd5" "%r1" 4)
+          (list (ins "st.global.f32 [%rd33], %f5")
+                "Lml_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for mmoe-mt-loss-bwd targeting arch ("sm_80" or "sm_90").
+  (def mmoe-mt-loss-bwd-ptx-for ((arch str) (lk sym) (dt sym)) -> str
+    (let ((_l (check-loss! "mmoe-mt-loss-bwd-ptx-for" lk))
+          (_d (check-dt! "mmoe-mt-loss-bwd-ptx-for" dt)))
+      (mmoe-ple-ptx-module-for arch (list (mt-loss-bwd-entry lk dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-mt-loss-bwd.
+  (def mmoe-mt-loss-bwd-ptx ((lk sym) (dt sym)) -> str
+    (mmoe-mt-loss-bwd-ptx-for "sm_80" lk dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2b: mmoe-mt-loss-final-ptx (stage-2 deterministic 1-CTA reduction)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe-mt-loss-final.
+  (def mmoe-mt-loss-final-name () -> str "mmoe_mt_loss_final_f32")
+
+  ;; Block thread count of mmoe-mt-loss-final.
+  (def mmoe-mt-loss-final-threads () -> i64 256)
+
+  ;; Grid dims (1 1 1) for mmoe-mt-loss-final.
+  (def mmoe-mt-loss-final-grid () -> (list i64) '(1 1 1))
+
+  ;; Emits the PTX entry lines for mmoe-mt-loss-final.
+  ;; Params: partials [N] f32, loss_out [1] f32, N.
+  (def- mt-loss-final-entry () -> (list str)
+    (let* ((ps (list '(s . "partials") '(s . "loss_out") '(u32 . "N")))
+           ;; %rd1=partials, %rd2=loss_out; %r80=N
+           (needs (list '("%rd20" "%r80") '("%rd21" "1")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.gt.u32 %p29, %r80, 4294967040")
+                        '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, 1")
+                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
+                        (ptr-align-chk "%rd1" 3)
+                        (ptr-align-chk "%rd2" 3))))
+      (cat-lines
+        (list
+          (head (mmoe-mt-loss-final-name) (decl-params ps) 256 32)
+          (load-params ps 1 80)
+          (guard needs extra)
+          (map-ins '("mov.u32 %r3, %tid.x" "mov.f32 %f0, 0f00000000" "mov.u32 %r4, %r3"))
+          (list "Lmf_lp:" (ins "setp.ge.u32 %p0, %r4, %r80") (ins "@%p0 bra Lmf_red"))
+          (addr "%rd32" "%rd1" "%r4" 4)
+          (list (ins "ld.global.nc.f32 %f1, [%rd32]")
+                (ins "add.rn.f32 %f0, %f0, %f1")
+                (ins "add.u32 %r4, %r4, 256") (ins "bra Lmf_lp")
+                "Lmf_red:")
+          (block-sum256 "Lmf")
+          (list (ins "setp.ne.u32 %p7, %r3, 0") (ins "@%p7 bra Lmf_end")
+                (ins "st.global.f32 [%rd2], %f5")
+                "Lmf_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for mmoe-mt-loss-final targeting arch ("sm_80" or "sm_90").
+  (def mmoe-mt-loss-final-ptx-for ((arch str)) -> str
+    (mmoe-ple-ptx-module-for arch (list (mt-loss-final-entry))))
+
+  ;; Portable sm_80 PTX module for mmoe-mt-loss-final.
+  (def mmoe-mt-loss-final-ptx () -> str
+    (mmoe-mt-loss-final-ptx-for "sm_80"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: mmoe-gate-combine-bwd-exp-ptx (zero-atomic d_ExpertOut)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe-gate-combine-bwd-exp for dtype dt.
+  (def mmoe-gate-combine-bwd-exp-name ((dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-bwd-exp-name" dt)))
+      (cat "mmoe_gate_combine_bwd_exp_" (str dt))))
+
+  ;; Block thread count of mmoe-gate-combine-bwd-exp.
+  (def mmoe-gate-combine-bwd-exp-threads () -> i64 256)
+
+  ;; Grid dims (B*E_total gy 1) for mmoe-gate-combine-bwd-exp.
+  (def mmoe-gate-combine-bwd-exp-grid ((dt sym) (bb i64) (dd i64) (etot i64)) -> (list i64)
+    (let* ((_d (check-dt! "mmoe-gate-combine-bwd-exp-grid" dt))
+           (vw (dt-vec-w dt))
+           (gy (if (fx= (fxmod dd vw) 0) (ceil-div dd (fx* 256 vw)) (ceil-div dd 256))))
+      (list (fx* bb etot) gy 1)))
+
+  ;; Emits 128-bit vectorized accumulation of d_ExpertOut for shared (%p1=true) or task-specific expert.
+  ;; %r4=b, %r5=e_g, %r15=d0, %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t, %r85=E_k, %r86=E_total.
+  (def- bwd-exp-vec-body ((dt sym)) -> (list str)
+    (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
+      (cat-lines
+        (list
+          (for-n vw (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" (fx+ 10 i)) ", 0f00000000")))))
+          (list (ins "setp.ge.u32 %p2, %r5, %r83") (ins "@%p2 bra Lbe_vspec")
+                (ins "mov.u32 %r16, 0")
+                "Lbe_vtlp:" (ins "setp.ge.u32 %p3, %r16, %r82") (ins "@%p3 bra Lbe_vst")
+                (ins "mad.lo.u32 %r17, %r4, %r82, %r16")
+                (ins "mad.lo.u32 %r17, %r17, %r85, %r5"))
+          (addr "%rd32" "%rd2" "%r17" 4)
+          (list (ins "ld.global.nc.f32 %f20, [%rd32]")
+                (ins "mad.lo.u32 %r18, %r16, %r80, %r4")
+                (ins "mad.lo.u32 %r18, %r18, %r81, %r15"))
+          (addr "%rd32" "%rd1" "%r18" esz)
+          (if (eq dt 'f32)
+            (list (ins "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]")
+                  (ins "fma.rn.f32 %f10, %f20, %f21, %f10")
+                  (ins "fma.rn.f32 %f11, %f20, %f22, %f11")
+                  (ins "fma.rn.f32 %f12, %f20, %f23, %f12")
+                  (ins "fma.rn.f32 %f13, %f20, %f24, %f13"))
+            (cat-lines
+              (list
+                (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
+                (for-n 4 (lambda ((i i64))
+                           (let ((br (rg "r" (fx+ 30 i)))
+                                 (a0 (rg "f" (fx+ 10 (fx* 2 i))))
+                                 (a1 (rg "f" (fx+ 11 (fx* 2 i)))))
+                             (append (unpack2 dt "%f21" "%f22" br)
+                                     (list (ins (cat "fma.rn.f32 " a0 ", %f20, %f21, " a0))
+                                           (ins (cat "fma.rn.f32 " a1 ", %f20, %f22, " a1))))))))))
+          (list (ins "add.u32 %r16, %r16, 1") (ins "bra Lbe_vtlp")
+                "Lbe_vspec:"
+                (ins "sub.u32 %r19, %r5, %r83")
+                (ins "div.u32 %r20, %r19, %r84")
+                (ins "rem.u32 %r21, %r19, %r84")
+                (ins "add.u32 %r21, %r21, %r83")
+                (ins "mad.lo.u32 %r17, %r4, %r82, %r20")
+                (ins "mad.lo.u32 %r17, %r17, %r85, %r21"))
+          (addr "%rd32" "%rd2" "%r17" 4)
+          (list (ins "ld.global.nc.f32 %f20, [%rd32]")
+                (ins "mad.lo.u32 %r18, %r20, %r80, %r4")
+                (ins "mad.lo.u32 %r18, %r18, %r81, %r15"))
+          (addr "%rd32" "%rd1" "%r18" esz)
+          (if (eq dt 'f32)
+            (list (ins "ld.global.nc.v4.f32 {%f21, %f22, %f23, %f24}, [%rd32]")
+                  (ins "mul.rn.f32 %f10, %f20, %f21")
+                  (ins "mul.rn.f32 %f11, %f20, %f22")
+                  (ins "mul.rn.f32 %f12, %f20, %f23")
+                  (ins "mul.rn.f32 %f13, %f20, %f24"))
+            (cat-lines
+              (list
+                (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
+                (for-n 4 (lambda ((i i64))
+                           (let ((br (rg "r" (fx+ 30 i)))
+                                 (a0 (rg "f" (fx+ 10 (fx* 2 i))))
+                                 (a1 (rg "f" (fx+ 11 (fx* 2 i)))))
+                             (append (unpack2 dt "%f21" "%f22" br)
+                                     (list (ins (cat "mul.rn.f32 " a0 ", %f20, %f21"))
+                                           (ins (cat "mul.rn.f32 " a1 ", %f20, %f22"))))))))))
+          (list "Lbe_vst:"
+                (ins "mad.lo.u32 %r22, %r1, %r81, %r15"))
+          (addr "%rd33" "%rd3" "%r22" esz)
+          (if (eq dt 'f32)
+            (list (ins "st.global.v4.f32 [%rd33], {%f10, %f11, %f12, %f13}"))
+            (cat-lines
+              (list
+                (for-n 4 (lambda ((i i64))
+                           (pack2 dt (rg "r" (fx+ 34 i))
+                                  (rg "f" (fx+ 10 (fx* 2 i))) (rg "f" (fx+ 11 (fx* 2 i))))))
+                (list (ins "st.global.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))))))
+
+  ;; Emits scalar d_ExpertOut body for feature coordinate in %r24.
+  (def- bwd-exp-scalar-body ((dt sym) (lbl str)) -> (list str)
+    (cat-lines
+      (list
+        (list (ins "mov.f32 %f10, 0f00000000")
+              (ins "setp.ge.u32 %p2, %r5, %r83") (ins (cat "@%p2 bra " lbl "_sp"))
+              (ins "mov.u32 %r16, 0")
+              (cat lbl "_t:") (ins "setp.ge.u32 %p3, %r16, %r82") (ins (cat "@%p3 bra " lbl "_st"))
+              (ins "mad.lo.u32 %r17, %r4, %r82, %r16")
+              (ins "mad.lo.u32 %r17, %r17, %r85, %r5"))
+        (addr "%rd32" "%rd2" "%r17" 4)
+        (list (ins "ld.global.nc.f32 %f20, [%rd32]")
+              (ins "mad.lo.u32 %r18, %r16, %r80, %r4")
+              (ins "mad.lo.u32 %r18, %r18, %r81, %r24"))
+        (ld-elem dt "%f21" "%rd1" "%r18")
+        (list (ins "fma.rn.f32 %f10, %f20, %f21, %f10")
+              (ins "add.u32 %r16, %r16, 1") (ins (cat "bra " lbl "_t"))
+              (cat lbl "_sp:")
+              (ins "sub.u32 %r19, %r5, %r83")
+              (ins "div.u32 %r20, %r19, %r84")
+              (ins "rem.u32 %r21, %r19, %r84")
+              (ins "add.u32 %r21, %r21, %r83")
+              (ins "mad.lo.u32 %r17, %r4, %r82, %r20")
+              (ins "mad.lo.u32 %r17, %r17, %r85, %r21"))
+        (addr "%rd32" "%rd2" "%r17" 4)
+        (list (ins "ld.global.nc.f32 %f20, [%rd32]")
+              (ins "mad.lo.u32 %r18, %r20, %r80, %r4")
+              (ins "mad.lo.u32 %r18, %r18, %r81, %r24"))
+        (ld-elem dt "%f21" "%rd1" "%r18")
+        (list (ins "mul.rn.f32 %f10, %f20, %f21")
+              (cat lbl "_st:")
+              (ins "mad.lo.u32 %r22, %r1, %r81, %r24"))
+        (st-elem dt "%rd3" "%r22" "%f10"))))
+
+  ;; Emits the PTX entry lines for mmoe-gate-combine-bwd-exp.
+  ;; Params: dY [T,B,D], probs [B,T,E_k] f32, d_expert_out [B,E_total,D], B, D, T, E_s, E_t.
+  (def- bwd-exp-entry ((dt sym)) -> (list str)
+    (let* ((vw (dt-vec-w dt)) (vmask (fx- vw 1)) (amask (fx- (dt-esz dt) 1))
+           (ps (list '(s . "dy") '(s . "probs") '(s . "d_expert_out")
+                     '(u32 . "B") '(u32 . "D") '(u32 . "T") '(u32 . "E_s") '(u32 . "E_t")))
+           ;; %rd1=dy, %rd2=probs, %rd3=d_expert_out
+           ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
+           (needs (list '("%rd20" "%r82" "%r80" "%r81")
+                        '("%rd21" "%r80" "%r82" "%r85")
+                        '("%rd22" "%r80" "%r86" "%r81")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.eq.u32 %p29, %r82, 0")
+                        '("setp.gt.u32 %p29, %r82, 16")
+                        '("setp.eq.u32 %p29, %r83, 0")
+                        '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
+                          "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
+                        '("mul.wide.u32 %rd30, %r80, %r86" "mov.u32 %r91, %nctaid.x"
+                          "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                        (gridy-exact-chk "%r81" vw)
+                        (ptr-align-chk "%rd1" amask)
+                        (ptr-align-chk "%rd2" 3)
+                        (ptr-align-chk "%rd3" amask))))
+      (cat-lines
+        (list
+          (head (mmoe-gate-combine-bwd-exp-name dt) (decl-params ps) 256 0)
+          (load-params ps 1 80)
+          (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
+          (guard needs extra)
+          (map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %ctaid.y" "mov.u32 %r3, %tid.x"
+                         "div.u32 %r4, %r1, %r86" "rem.u32 %r5, %r1, %r86"
+                         "mad.lo.u32 %r14, %r2, 256, %r3"
+                         (cat "and.b32 %r15, %r81, " (str vmask))
+                         "setp.ne.u32 %p7, %r15, 0" "@%p7 bra Lbe_sc1"
+                         (cat "mul.lo.u32 %r15, %r14, " (str vw))
+                         "setp.ge.u32 %p8, %r15, %r81" "@%p8 bra Lbe_end"
+                         "or.b64 %rd30, %rd1, %rd3" "and.b64 %rd30, %rd30, 15"
+                         "setp.ne.u64 %p8, %rd30, 0" "@%p8 bra Lbe_un"))
+          (bwd-exp-vec-body dt)
+          (list (ins "bra Lbe_end")
+                "Lbe_un:" (ins "mov.u32 %r25, 0")
+                "Lbe_unlp:" (ins (cat "setp.ge.u32 %p12, %r25, " (str vw))) (ins "@%p12 bra Lbe_end")
+                (ins "add.u32 %r24, %r15, %r25"))
+          (bwd-exp-scalar-body dt "Lbe_u")
+          (list (ins "add.u32 %r25, %r25, 1") (ins "bra Lbe_unlp")
+                "Lbe_sc1:" (ins "setp.ge.u32 %p8, %r14, %r81") (ins "@%p8 bra Lbe_end")
+                (ins "mov.u32 %r24, %r14"))
+          (bwd-exp-scalar-body dt "Lbe_s")
+          (list "Lbe_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for mmoe-gate-combine-bwd-exp targeting arch ("sm_80" or "sm_90").
+  (def mmoe-gate-combine-bwd-exp-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-bwd-exp-ptx-for" dt)))
+      (mmoe-ple-ptx-module-for arch (list (bwd-exp-entry dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-gate-combine-bwd-exp.
+  (def mmoe-gate-combine-bwd-exp-ptx ((dt sym)) -> str
+    (mmoe-gate-combine-bwd-exp-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 4: mmoe-gate-combine-bwd-gate-ptx (exact softmax Jacobian, 0 atomics)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe-gate-combine-bwd-gate for dtype dt.
+  (def mmoe-gate-combine-bwd-gate-name ((dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-bwd-gate-name" dt)))
+      (cat "mmoe_gate_combine_bwd_gate_" (str dt))))
+
+  ;; Block thread count of mmoe-gate-combine-bwd-gate.
+  (def mmoe-gate-combine-bwd-gate-threads () -> i64 256)
+
+  ;; Grid dims (B*T 1 1) for mmoe-gate-combine-bwd-gate.
+  (def mmoe-gate-combine-bwd-gate-grid ((bb i64) (tt i64)) -> (list i64)
+    (list (fx* bb tt) 1 1))
+
+  ;; Emits the PTX entry lines for mmoe-gate-combine-bwd-gate.
+  ;; Params: dY [T,B,D], expert_out [B,E_total,D], probs [B,T,E_k] f32, d_gate_logits [B,T,E_k],
+  ;;         B, D, T, E_s, E_t.
+  (def- bwd-gate-entry ((dt sym)) -> (list str)
+    (let* ((amask (fx- (dt-esz dt) 1))
+           (ps (list '(s . "dy") '(s . "expert_out") '(s . "probs") '(s . "d_gate_logits")
+                     '(u32 . "B") '(u32 . "D") '(u32 . "T") '(u32 . "E_s") '(u32 . "E_t")))
+           ;; %rd1=dy, %rd2=expert_out, %rd3=probs, %rd4=d_gate_logits
+           ;; %r80=B, %r81=D, %r82=T, %r83=E_s, %r84=E_t; %r85=E_k, %r86=E_total
+           (needs (list '("%rd20" "%r82" "%r80" "%r81")
+                        '("%rd21" "%r80" "%r86" "%r81")
+                        '("%rd22" "%r80" "%r82" "%r85")
+                        '("%rd23" "%r80" "%r82" "%r85")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967040")
+                        '("setp.eq.u32 %p29, %r82, 0")
+                        '("setp.gt.u32 %p29, %r82, 16")
+                        '("setp.eq.u32 %p29, %r83, 0")
+                        '("cvt.u64.u32 %rd30, %r83" "cvt.u64.u32 %rd31, %r84"
+                          "add.u64 %rd30, %rd30, %rd31" "setp.gt.u64 %p29, %rd30, 32")
+                        '("mul.wide.u32 %rd30, %r80, %r82" "mov.u32 %r91, %nctaid.x"
+                          "cvt.u64.u32 %rd31, %r91" "setp.ne.u64 %p29, %rd31, %rd30")
+                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
+                        (ptr-align-chk "%rd1" amask)
+                        (ptr-align-chk "%rd2" amask)
+                        (ptr-align-chk "%rd3" 3)
+                        (ptr-align-chk "%rd4" amask))))
+      (cat-lines
+        (list
+          (head (mmoe-gate-combine-bwd-gate-name dt) (decl-params ps) 256 160)
+          (load-params ps 1 80)
+          (map-ins '("add.u32 %r85, %r83, %r84" "mad.lo.u32 %r86, %r82, %r84, %r83"))
+          (guard needs extra)
+          (map-ins '("mov.u32 %r1, %ctaid.x" "mov.u32 %r3, %tid.x"
+                     "div.u32 %r4, %r1, %r82" "rem.u32 %r5, %r1, %r82"
+                     "mad.lo.u32 %r6, %r5, %r80, %r4" "mul.lo.u32 %r6, %r6, %r81"
+                     "mov.u32 %r16, 0"))
+          (list "Lbg_elp:" (ins "setp.ge.u32 %p0, %r16, %r85") (ins "@%p0 bra Lbg_edone")
+                (ins "setp.lt.u32 %p1, %r16, %r83")
+                (ins "sub.u32 %r17, %r16, %r83")
+                (ins "mad.lo.u32 %r18, %r5, %r84, %r83")
+                (ins "add.u32 %r18, %r18, %r17")
+                (ins "selp.u32 %r19, %r16, %r18, %p1")
+                (ins "mad.lo.u32 %r20, %r4, %r86, %r19") (ins "mul.lo.u32 %r20, %r20, %r81")
+                (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r21, %r3")
+                "Lbg_dlp:" (ins "setp.ge.u32 %p2, %r21, %r81") (ins "@%p2 bra Lbg_ddone")
+                (ins "add.u32 %r22, %r6, %r21") (ins "add.u32 %r23, %r20, %r21"))
+          (ld-elem dt "%f1" "%rd1" "%r22")
+          (ld-elem dt "%f2" "%rd2" "%r23")
+          (list (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
+                (ins "add.u32 %r21, %r21, 256") (ins "bra Lbg_dlp")
+                "Lbg_ddone:")
+          (block-sum256 "Lbg")
+          (list (ins "setp.ne.u32 %p7, %r3, 0") (ins "@%p7 bra Lbg_enext")
+                (ins "shl.b32 %r24, %r16, 2") (ins "add.u32 %r24, %r94, %r24")
+                (ins "st.shared.f32 [%r24+32], %f5")
+                "Lbg_enext:" (ins "bar.sync 0")
+                (ins "add.u32 %r16, %r16, 1") (ins "bra Lbg_elp")
+                "Lbg_edone:"
+                (ins "setp.ge.u32 %p8, %r3, 32") (ins "@%p8 bra Lbg_end")
+                (ins "mov.f32 %f6, 0f00000000") (ins "mov.f32 %f7, 0f00000000")
+                (ins "mov.f32 %f8, 0f00000000")
+                (ins "setp.ge.u32 %p9, %r3, %r85") (ins "@%p9 bra Lbg_jred")
+                (ins "mad.lo.u32 %r25, %r1, %r85, %r3"))
+          (addr "%rd32" "%rd3" "%r25" 4)
+          (list (ins "ld.global.nc.f32 %f7, [%rd32]")
+                (ins "shl.b32 %r24, %r3, 2") (ins "add.u32 %r24, %r94, %r24")
+                (ins "ld.shared.f32 %f8, [%r24+32]")
+                (ins "mul.rn.f32 %f6, %f7, %f8")
+                "Lbg_jred:")
+          (shfl-sum32 "%f6")
+          (list (ins "@%p9 bra Lbg_end")
+                (ins "sub.rn.f32 %f9, %f8, %f6")
+                (ins "mul.rn.f32 %f9, %f7, %f9"))
+          (st-elem dt "%rd4" "%r25" "%f9")
+          (list "Lbg_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for mmoe-gate-combine-bwd-gate targeting arch ("sm_80" or "sm_90").
+  (def mmoe-gate-combine-bwd-gate-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-bwd-gate-ptx-for" dt)))
+      (mmoe-ple-ptx-module-for arch (list (bwd-gate-entry dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-gate-combine-bwd-gate.
+  (def mmoe-gate-combine-bwd-gate-ptx ((dt sym)) -> str
+    (mmoe-gate-combine-bwd-gate-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 5: mmoe-relu-bwd-ptx (128-bit vectorized ReLU backward + scalar fallback)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe-relu-bwd for dtype dt.
+  (def mmoe-relu-bwd-name ((dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-relu-bwd-name" dt)))
+      (cat "mmoe_relu_bwd_" (str dt))))
+
+  ;; Entry name of mmoe-relu-fwd for dtype dt.
+  (def mmoe-relu-fwd-name ((dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-relu-fwd-name" dt)))
+      (cat "mmoe_relu_fwd_" (str dt))))
+
+  ;; Entry name of mmoe-add-elem for dtype dt.
+  (def mmoe-add-elem-name ((dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-add-elem-name" dt)))
+      (cat "mmoe_add_elem_" (str dt))))
+
+  ;; Block thread count of mmoe-relu-bwd / mmoe-relu-fwd / mmoe-add-elem.
+  (def mmoe-relu-bwd-threads () -> i64 256)
+
+  ;; Grid dims (gx 1 1) for 1D elementwise kernels on N elements.
+  (def mmoe-relu-bwd-grid ((dt sym) (n i64)) -> (list i64)
+    (let* ((_d (check-dt! "mmoe-relu-bwd-grid" dt))
+           (vw (dt-vec-w dt))
+           (gx (if (fx= (fxmod n vw) 0) (ceil-div n (fx* 256 vw)) (ceil-div n 256))))
+      (list gx 1 1)))
+
+  ;; Emits 1-element op (op in 'relu-fwd, 'relu-bwd, 'add) from (a, b) into dst.
+  ;; ReLU forward uses max.NaN.f32 so NaN inputs propagate as NaN (matching rt_relu_f32).
+  (def- elem-op ((op sym) (dst str) (a str) (b str)) -> (list str)
+    (cond
+      ((eq op 'relu-fwd) (list (ins (cat "max.NaN.f32 " dst ", " a ", 0f00000000"))))
+      ((eq op 'add) (list (ins (cat "add.rn.f32 " dst ", " a ", " b))))
+      (t (list (ins (cat "setp.gt.f32 %p10, " b ", 0f00000000"))
+               (ins (cat "selp.f32 " dst ", " a ", 0f00000000, %p10"))))))
+
+  ;; Emits 128-bit vectorized body for binary/unary 1D elementwise op.
+  (def- elem-vec-body ((op sym) (dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (cat-lines
+        (list
+          (list (ins "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd32]")
+                (ins "ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd34]"))
+          (for-n 4 (lambda ((i i64)) (elem-op op (rg "f" (fx+ 8 i)) (rg "f" i) (rg "f" (fx+ 4 i)))))
+          (list (ins "st.global.v4.f32 [%rd33], {%f8, %f9, %f10, %f11}"))))
+      (cat-lines
+        (list
+          (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]")
+                (ins "ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd34]"))
+          (for-n 4 (lambda ((i i64))
+                     (let ((gr (rg "r" (fx+ 20 i))) (yr (rg "r" (fx+ 24 i))) (dr (rg "r" (fx+ 28 i))))
+                       (cat-lines (list (unpack2 dt "%f0" "%f1" gr) (unpack2 dt "%f2" "%f3" yr)
+                                        (elem-op op "%f4" "%f0" "%f2")
+                                        (elem-op op "%f5" "%f1" "%f3")
+                                        (pack2 dt dr "%f4" "%f5"))))))
+          (list (ins "st.global.v4.b32 [%rd33], {%r28, %r29, %r30, %r31}"))))))
+
+  ;; Emits the PTX entry lines for 1D elementwise op ('relu-fwd, 'relu-bwd, 'add).
+  ;; Params: a [N], b [N], out [N], N.
+  (def- bin-elem-entry ((op sym) (name str) (dt sym)) -> (list str)
+    (let* ((esz (dt-esz dt)) (vw (dt-vec-w dt)) (vmask (fx- vw 1)) (amask (fx- esz 1))
+           (vtile (fx* 256 vw))
+           (ps (list '(s . "a") '(s . "b") '(s . "out") '(u32 . "N")))
+           ;; %rd1=a, %rd2=b, %rd3=out; %r80=N
+           (needs (list '("%rd20" "%r80") '("%rd21" "%r80") '("%rd22" "%r80")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
+                        (list (cat "and.b32 %r90, %r80, " (str vmask))
+                              "setp.eq.u32 %p27, %r90, 0"
+                              (cat "selp.u32 %r91, " (str vtile) ", 256, %p27")
+                              "cvt.u64.u32 %rd30, %r80" "cvt.u64.u32 %rd31, %r91"
+                              "add.u64 %rd30, %rd30, %rd31" "sub.u64 %rd30, %rd30, 1"
+                              "div.u64 %rd30, %rd30, %rd31"
+                              "mov.u32 %r91, %nctaid.x" "cvt.u64.u32 %rd31, %r91"
+                              "setp.ne.u64 %p29, %rd31, %rd30")
+                        (ptr-align-chk "%rd1" amask)
+                        (ptr-align-chk "%rd2" amask)
+                        (ptr-align-chk "%rd3" amask))))
+      (cat-lines
+        (list
+          (head name (decl-params ps) 256 0)
+          (load-params ps 1 80)
+          (guard needs extra)
+          (map-ins (list "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
+                         "mad.lo.u32 %r3, %r1, 256, %r2"
+                         (cat "and.b32 %r4, %r80, " (str vmask))
+                         "setp.ne.u32 %p0, %r4, 0" "@%p0 bra Lrb_sc1"
+                         (cat "mul.lo.u32 %r5, %r3, " (str vw))
+                         "setp.ge.u32 %p1, %r5, %r80" "@%p1 bra Lrb_end"
+                         "or.b64 %rd30, %rd1, %rd2" "or.b64 %rd30, %rd30, %rd3"
+                         "and.b64 %rd30, %rd30, 15"
+                         "setp.ne.u64 %p2, %rd30, 0" "@%p2 bra Lrb_un"))
+          (addr "%rd32" "%rd1" "%r5" esz)
+          (addr "%rd34" "%rd2" "%r5" esz)
+          (addr "%rd33" "%rd3" "%r5" esz)
+          (elem-vec-body op dt)
+          (list (ins "bra Lrb_end")
+                "Lrb_un:" (ins "mov.u32 %r6, 0")
+                "Lrb_unlp:" (ins (cat "setp.ge.u32 %p3, %r6, " (str vw))) (ins "@%p3 bra Lrb_end")
+                (ins "add.u32 %r7, %r5, %r6"))
+          (ld-elem dt "%f0" "%rd1" "%r7") (ld-elem dt "%f1" "%rd2" "%r7")
+          (elem-op op "%f2" "%f0" "%f1")
+          (st-elem dt "%rd3" "%r7" "%f2")
+          (list (ins "add.u32 %r6, %r6, 1") (ins "bra Lrb_unlp")
+                "Lrb_sc1:" (ins "setp.ge.u32 %p1, %r3, %r80") (ins "@%p1 bra Lrb_end"))
+          (ld-elem dt "%f0" "%rd1" "%r3") (ld-elem dt "%f1" "%rd2" "%r3")
+          (elem-op op "%f2" "%f0" "%f1")
+          (st-elem dt "%rd3" "%r3" "%f2")
+          (list "Lrb_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for mmoe-relu-bwd targeting arch ("sm_80" or "sm_90").
+  (def mmoe-relu-bwd-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-relu-bwd-ptx-for" dt)))
+      (mmoe-ple-ptx-module-for arch (list (bin-elem-entry 'relu-bwd (mmoe-relu-bwd-name dt) dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-relu-bwd.
+  ;; ReLU forward propagates NaN via max.NaN.f32; backward uses setp.gt (NaN pre-activations mask to 0 grad while forward/loss still carry NaN).
+  (def mmoe-relu-bwd-ptx ((dt sym)) -> str
+    (mmoe-relu-bwd-ptx-for "sm_80" dt))
+
+  ;; Full PTX module for mmoe-relu-fwd targeting arch ("sm_80" or "sm_90").
+  (def mmoe-relu-fwd-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-relu-fwd-ptx-for" dt)))
+      (mmoe-ple-ptx-module-for arch (list (bin-elem-entry 'relu-fwd (mmoe-relu-fwd-name dt) dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-relu-fwd.
+  (def mmoe-relu-fwd-ptx ((dt sym)) -> str
+    (mmoe-relu-fwd-ptx-for "sm_80" dt))
+
+  ;; Full PTX module for mmoe-add-elem targeting arch ("sm_80" or "sm_90").
+  (def mmoe-add-elem-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-add-elem-ptx-for" dt)))
+      (mmoe-ple-ptx-module-for arch (list (bin-elem-entry 'add (mmoe-add-elem-name dt) dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-add-elem.
+  (def mmoe-add-elem-ptx ((dt sym)) -> str
+    (mmoe-add-elem-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure CUDA-Graph PLAN_CREATE builders & effect-polymorphic lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emitted plan lines (reversed) and next register index.
+  (struct PlePe (rev (list str)) (n i64))
+
+  ;; Appends one PLAN_CREATE op line.
+  (def- emit ((p PlePe) (line str)) -> PlePe
+    (make-plepe (cons line (plepe-rev p)) (fx+ (plepe-n p) 1)))
+
+  ;; Most recently emitted register index.
+  (def- last-reg ((p PlePe)) -> i64 (fx- (plepe-n p) 1))
+
+  ;; Register reference token "r:<i>".
+  (def- rref ((i i64)) -> str (cat "r:" (str i)))
+
+  ;; Emits ALLOC dt n [UNINIT].
+  (def- alloc ((p PlePe) (dt sym) (n i64) (zero bool)) -> PlePe
+    (emit p (cat "ALLOC " (str dt) " " (str n) (if zero "" " UNINIT"))))
+
+  ;; Emits GEMM a b m n k ta tb.
+  (def- gemm ((p PlePe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> PlePe
+    (emit p (string-join (list "GEMM" a b (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
+
+  ;; Emits BMM a b batch m n k ta tb.
+  (def- bmm ((p PlePe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> PlePe
+    (emit p (string-join (list "BMM" a b (str batch) (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
+
+  ;; Emits cuBLASLt LT_GEMM ep a b none m n k ta tb.
+  (def- lt-gemm ((p PlePe) (ep str) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> PlePe
+    (emit p (string-join (list "LT_GEMM" ep a b "none" (str m) (str n) (str k)
+                               (if ta "1" "0") (if tb "1" "0")) " ")))
+
+  ;; Emits cuBLASLt LT_GEMM_ACC none a b none c m n k ta tb (beta = 1.0 residual accumulate).
+  (def- lt-gemm-acc ((p PlePe) (a str) (b str) (c str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> PlePe
+    (emit p (string-join (list "LT_GEMM_ACC" "none" a b "none" c (str m) (str n) (str k)
+                               (if ta "1" "0") (if tb "1" "0")) " ")))
+
+  ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed if missing.
+  (def- klaunch ((p PlePe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> PlePe
+    (let ((kid (map-get-or kids name -1)))
+      (if (fx< kid 1)
+        (error (cat "mmoe-ple-plan-build: missing kernel id for " name))
+        (emit p (string-join
+                  (append (list "KERNEL_LAUNCH" (str kid)
+                                (str (car grid)) (str (car (cdr grid))) (str (car (cdr (cdr grid))))
+                                (str bx) "1" "1" "0" (str (length args)))
+                          args)
+                  " ")))))
+
+  ;; Looks up a required input ref, failing closed if absent.
+  (def- ref-of ((refs (map str str)) (k str)) -> str
+    (let ((v (map-get-or refs k "")))
+      (if (fx> (len v) 0) v (error (cat "mmoe-ple-plan-build: missing input ref for " k)))))
+
+  ;; Ordered input keys expected by mmoe-ple-plan-build / mmoe-ple-plan-compile!.
+  (def mmoe-ple-input-keys () -> (list str)
+    (list "x" "w_exp" "w_gate" "w_t0" "w_t1"))
+
+  ;; Ordered input keys expected by mmoe-ple-train-plan-build / mmoe-ple-train-plan-compile!.
+  (def mmoe-ple-train-input-keys () -> (list str)
+    (list "x" "targets" "task_w" "w_exp" "w_gate" "w_t0" "w_t1"))
+
+  ;; Ordered output keys produced by mmoe-ple-plan-build / mmoe-ple-plan-compile!.
+  (def mmoe-ple-output-keys () -> (list str)
+    (list "logits" "probs" "y_mix"))
+
+  ;; Ordered output keys produced by mmoe-ple-train-plan-build / mmoe-ple-train-plan-compile!.
+  (def mmoe-ple-train-output-keys () -> (list str)
+    (list "loss" "logits" "probs" "d_x" "d_w_exp" "d_w_gate" "d_w_t0" "d_w_t1"))
+
+  ;; Forward PTX kernels required by mmoe-ple-plan-build targeting arch ("sm_80" or "sm_90").
+  (def mmoe-ple-kernels-for ((arch str) (c MmoePleCfg)) -> (list MmoePleKSpec)
+    (let ((_a (check-arch! "mmoe-ple-kernels-for" arch))
+          (_c (check-cfg! "mmoe-ple-kernels-for" c))
+          (dt (mmoeplecfg-dt c)))
+      (list (make-mmoeplekspec (mmoe-gate-combine-name dt) (mmoe-gate-combine-ptx-for arch dt) 256)
+            (make-mmoeplekspec (mmoe-relu-fwd-name dt) (mmoe-relu-fwd-ptx-for arch dt) 256))))
+
+  ;; Portable sm_80 forward PTX kernels for mmoe-ple-plan-build.
+  (def mmoe-ple-kernels ((c MmoePleCfg)) -> (list MmoePleKSpec)
+    (mmoe-ple-kernels-for "sm_80" c))
+
+  ;; Forward + backward PTX kernels required by mmoe-ple-train-plan-build targeting arch.
+  (def mmoe-ple-train-kernels-for ((arch str) (c MmoePleCfg)) -> (list MmoePleKSpec)
+    (let ((_a (check-arch! "mmoe-ple-train-kernels-for" arch))
+          (_c (check-cfg! "mmoe-ple-train-kernels-for" c))
+          (dt (mmoeplecfg-dt c))
+          (lk (mmoeplecfg-loss-kind c)))
+      (list (make-mmoeplekspec (mmoe-gate-combine-name dt) (mmoe-gate-combine-ptx-for arch dt) 256)
+            (make-mmoeplekspec (mmoe-relu-fwd-name dt) (mmoe-relu-fwd-ptx-for arch dt) 256)
+            (make-mmoeplekspec (mmoe-mt-loss-bwd-name lk dt) (mmoe-mt-loss-bwd-ptx-for arch lk dt) 256)
+            (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
+            (make-mmoeplekspec (mmoe-gate-combine-bwd-exp-name dt) (mmoe-gate-combine-bwd-exp-ptx-for arch dt) 256)
+            (make-mmoeplekspec (mmoe-gate-combine-bwd-gate-name dt) (mmoe-gate-combine-bwd-gate-ptx-for arch dt) 256)
+            (make-mmoeplekspec (mmoe-relu-bwd-name dt) (mmoe-relu-bwd-ptx-for arch dt) 256)
+            (make-mmoeplekspec (mmoe-add-elem-name dt) (mmoe-add-elem-ptx-for arch dt) 256))))
+
+  ;; Portable sm_80 training PTX kernels for mmoe-ple-train-plan-build.
+  (def mmoe-ple-train-kernels ((c MmoePleCfg)) -> (list MmoePleKSpec)
+    (mmoe-ple-train-kernels-for "sm_80" c))
+
+  ;; Forward PTX kernels required by mmoe-ple-packed-plan-build targeting arch ("sm_80" or "sm_90").
+  (def mmoe-ple-packed-kernels-for ((arch str) (c MmoePleCfg)) -> (list MmoePleKSpec)
+    (let ((_a (check-arch! "mmoe-ple-packed-kernels-for" arch))
+          (_c (check-cfg! "mmoe-ple-packed-kernels-for" c))
+          (dt (mmoeplecfg-dt c)))
+      (list (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt)
+                               (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
+            (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt)
+                               (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256))))
+
+  ;; Portable sm_80 forward PTX kernels for mmoe-ple-packed-plan-build.
+  (def mmoe-ple-packed-kernels ((c MmoePleCfg)) -> (list MmoePleKSpec)
+    (mmoe-ple-packed-kernels-for "sm_80" c))
+
+  ;; Forward + backward PTX kernels required by mmoe-ple-packed-train-plan-build targeting arch.
+  (def mmoe-ple-packed-train-kernels-for ((arch str) (c MmoePleCfg)) -> (list MmoePleKSpec)
+    (let* ((_a (check-arch! "mmoe-ple-packed-train-kernels-for" arch))
+           (_c (check-cfg! "mmoe-ple-packed-train-kernels-for" c))
+           (dt (mmoeplecfg-dt c))
+           (lk (mmoeplecfg-loss-kind c))
+           (fused-bwd (and (fx= (mmoeplecfg-n-task-exp c) 0) (fx<= (mmoeplecfg-n-task c) 4))))
+      (append
+        (list (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt) (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
+              (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)
+              (make-mmoeplekspec (mmoe-mt-loss-bwd-name lk dt) (mmoe-mt-loss-bwd-ptx-for arch lk dt) 256)
+              (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
+              (make-mmoeplekspec (pk/mmoe-tower1-bwd-fused-name dt) (pk/mmoe-tower1-bwd-fused-ptx-for arch dt) 256)
+              (make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt) (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256))
+        (if fused-bwd
+          (list (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
+                                   (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256))
+          (list (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
+                                   (pk/mmoe-gate-combine-bwd-exp-relu-ptx-for arch dt) 256)
+                (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
+                                   (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256))))))
+
+  ;; Portable sm_80 training PTX kernels for mmoe-ple-packed-train-plan-build.
+  (def mmoe-ple-packed-train-kernels ((c MmoePleCfg)) -> (list MmoePleKSpec)
+    (mmoe-ple-packed-train-kernels-for "sm_80" c))
+
+  ;; Every forward + backward PTX kernel variant for arch (used for ptxas verification).
+  (def mmoe-ple-all-kernels-for ((arch str)) -> (list MmoePleKSpec)
+    (let ((_a (check-arch! "mmoe-ple-all-kernels-for" arch)))
+      (cons (make-mmoeplekspec (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-ptx-for arch) 256)
+            (cat-kspecs (list 'f32 'bf16 'f16) arch))))
+
+  ;; Builds dtype-parameterized kernel specs for dts (all 48 per-dtype kernel variants (49 total with loss-final)).
+  (def- cat-kspecs ((dts (list sym)) (arch str)) -> (list MmoePleKSpec)
+    (if (null dts) nil
+      (let ((dt (car dts)))
+        (append (list (make-mmoeplekspec (mmoe-gate-combine-name dt) (mmoe-gate-combine-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (mmoe-relu-fwd-name dt) (mmoe-relu-fwd-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (mmoe-mt-loss-bwd-name 'bce dt) (mmoe-mt-loss-bwd-ptx-for arch 'bce dt) 256)
+                      (make-mmoeplekspec (mmoe-mt-loss-bwd-name 'mse dt) (mmoe-mt-loss-bwd-ptx-for arch 'mse dt) 256)
+                      (make-mmoeplekspec (mmoe-gate-combine-bwd-exp-name dt) (mmoe-gate-combine-bwd-exp-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (mmoe-gate-combine-bwd-gate-name dt) (mmoe-gate-combine-bwd-gate-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (mmoe-relu-bwd-name dt) (mmoe-relu-bwd-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (mmoe-add-elem-name dt) (mmoe-add-elem-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt) (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-tower1-bwd-dpre-name dt) (pk/mmoe-tower1-bwd-dpre-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-tower1-bwd-fused-name dt) (pk/mmoe-tower1-bwd-fused-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt) (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
+                                         (pk/mmoe-gate-combine-bwd-exp-relu-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
+                                         (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256)
+                      (make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
+                                         (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256))
+                (cat-kspecs (cdr dts) arch)))))
+
+  ;; Shared forward pass emitter: expert MLP -> gate proj -> fused gate-combine -> per-task towers.
+  (def- emit-fwd ((c MmoePleCfg) (kids (map str i64)) (refs (map str str)) (p0 PlePe)) -> (pair PlePe (map str i64))
+    (let* ((dt (mmoeplecfg-dt c))
+           (dts (str dt))
+           (bb (mmoeplecfg-b c))
+           (id (mmoeplecfg-in-dim c))
+           (dd (mmoeplecfg-d-dim c))
+           (tw (mmoeplecfg-tw c))
+           (tt (mmoeplecfg-n-task c))
+           (es (mmoeplecfg-n-shared c))
+           (et (mmoeplecfg-n-task-exp c))
+           (ek (mmoe-ple-e-k c))
+           (etot (mmoe-ple-e-total c))
+           (rx (ref-of refs "x"))
+           (rwe (ref-of refs "w_exp"))
+           (rwg (ref-of refs "w_gate"))
+           (rwt0 (ref-of refs "w_t0"))
+           (rwt1 (ref-of refs "w_t1"))
+           (nexp (fx* (fx* bb etot) dd))
+           (nt0 (fx* (fx* tt bb) tw))
+           (p1 (gemm p0 rx rwe bb (fx* etot dd) id nil t))
+           (r-epre (last-reg p1))
+           (p1a (alloc p1 dt nexp nil))
+           (r-eout (last-reg p1a))
+           (p2 (klaunch p1a kids (mmoe-relu-fwd-name dt) (mmoe-relu-bwd-grid dt nexp) 256
+                        (list (cat "r:" dts ":" (rref r-epre)) (cat "r:" dts ":" (rref r-epre))
+                              (cat "w:" dts ":" (rref r-eout)) (cat "s:u32:" (str nexp)))))
+           (p3 (gemm p2 rx rwg bb (fx* tt ek) id nil t))
+           (r-gl (last-reg p3))
+           (p4 (alloc p3 dt (fx* (fx* tt bb) dd) nil))
+           (r-ymix (last-reg p4))
+           (p5 (alloc p4 'f32 (fx* (fx* bb tt) ek) nil))
+           (r-pr (last-reg p5))
+           (p6 (klaunch p5 kids (mmoe-gate-combine-name dt) (mmoe-gate-combine-grid dt bb dd) 256
+                        (list (cat "r:" dts ":" (rref r-gl)) (cat "r:" dts ":" (rref r-eout))
+                              (cat "w:" dts ":" (rref r-ymix)) (cat "w:f32:" (rref r-pr))
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et)))))
+           (p7 (bmm p6 (rref r-ymix) rwt0 tt bb tw dd nil t))
+           (r-t0p (last-reg p7))
+           (p7a (alloc p7 dt nt0 nil))
+           (r-t0 (last-reg p7a))
+           (p8 (klaunch p7a kids (mmoe-relu-fwd-name dt) (mmoe-relu-bwd-grid dt nt0) 256
+                        (list (cat "r:" dts ":" (rref r-t0p)) (cat "r:" dts ":" (rref r-t0p))
+                              (cat "w:" dts ":" (rref r-t0)) (cat "s:u32:" (str nt0)))))
+           (p9 (bmm p8 (rref r-t0) rwt1 tt bb 1 tw nil t)))
+      (->> p9
+        last-reg
+        (put
+          (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
+               "t0" r-t0)
+          "logits")
+        (cons p9))))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for MMoE / PLE multi-task inference.
+  (def mmoe-ple-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
+    (let* ((_c (check-cfg! "mmoe-ple-plan-build" c))
+           (fr (emit-fwd c kids refs (make-plepe nil 0)))
+           (pe (car fr)) (rm (cdr fr))
+           (r-log (map-get-or rm "logits" -1))
+           (r-pr (map-get-or rm "probs" -1))
+           (r-ymix (map-get-or rm "y_mix" -1)))
+      (make-mmoepleplan (reverse (plepe-rev pe))
+                        (list r-log r-pr r-ymix)
+                        (mmoe-ple-output-keys) rm)))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for MMoE / PLE multi-task training (0 atomics, bit-exact replay).
+  (def mmoe-ple-train-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
+    (let* ((_c (check-cfg! "mmoe-ple-train-plan-build" c))
+           (dt (mmoeplecfg-dt c)) (dts (str dt)) (lk (mmoeplecfg-loss-kind c))
+           (bb (mmoeplecfg-b c)) (id (mmoeplecfg-in-dim c)) (dd (mmoeplecfg-d-dim c))
+           (tw (mmoeplecfg-tw c)) (tt (mmoeplecfg-n-task c))
+           (es (mmoeplecfg-n-shared c)) (et (mmoeplecfg-n-task-exp c))
+           (ek (mmoe-ple-e-k c)) (etot (mmoe-ple-e-total c))
+           (rx (ref-of refs "x")) (rtgt (ref-of refs "targets")) (rtw (ref-of refs "task_w"))
+           (rwe (ref-of refs "w_exp")) (rwg (ref-of refs "w_gate"))
+           (rwt0 (ref-of refs "w_t0")) (rwt1 (ref-of refs "w_t1"))
+           (fr (emit-fwd c kids refs (make-plepe nil 0)))
+           (p0 (car fr)) (rm0 (cdr fr))
+           (r-eout (map-get-or rm0 "exp_out" -1)) (r-ymix (map-get-or rm0 "y_mix" -1))
+           (r-pr (map-get-or rm0 "probs" -1)) (r-t0 (map-get-or rm0 "t0" -1))
+           (r-log (map-get-or rm0 "logits" -1))
+           ;; 1. Deterministic 2-stage multi-task loss + dlogit
+           (lgrid (mmoe-mt-loss-bwd-grid tt bb)) (nblk (car lgrid))
+           (p1 (alloc p0 dt (fx* tt bb) nil)) (r-dlog (last-reg p1))
+           (p2 (alloc p1 'f32 nblk nil)) (r-part (last-reg p2))
+           (p3 (klaunch p2 kids (mmoe-mt-loss-bwd-name lk dt) lgrid 256
+                        (list (cat "r:" dts ":" (rref r-log)) (cat "r:f32:" rtgt) (cat "r:f32:" rtw)
+                              (cat "w:" dts ":" (rref r-dlog)) (cat "w:f32:" (rref r-part))
+                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb)))))
+           (p4 (alloc p3 'f32 1 nil)) (r-loss (last-reg p4))
+           (p5 (klaunch p4 kids (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-grid) 256
+                        (list (cat "r:f32:" (rref r-part)) (cat "w:f32:" (rref r-loss))
+                              (cat "s:u32:" (str nblk)))))
+           ;; 2. Tower backward
+           (p6 (bmm p5 (rref r-dlog) (rref r-t0) tt 1 tw bb t nil)) (r-dwt1 (last-reg p6))
+           (p7 (bmm p6 (rref r-dlog) rwt1 tt bb tw 1 nil nil)) (r-dt0 (last-reg p7))
+           (nt0 (fx* (fx* tt bb) tw))
+           (p8 (alloc p7 dt nt0 nil)) (r-dt0p (last-reg p8))
+           (p9 (klaunch p8 kids (mmoe-relu-bwd-name dt) (mmoe-relu-bwd-grid dt nt0) 256
+                        (list (cat "r:" dts ":" (rref r-dt0)) (cat "r:" dts ":" (rref r-t0))
+                              (cat "w:" dts ":" (rref r-dt0p)) (cat "s:u32:" (str nt0)))))
+           (p10 (bmm p9 (rref r-dt0p) (rref r-ymix) tt tw dd bb t nil)) (r-dwt0 (last-reg p10))
+           (p11 (bmm p10 (rref r-dt0p) rwt0 tt bb dd tw nil nil)) (r-dym (last-reg p11))
+           ;; 3. Gate-combine backward (0 atomics)
+           (nexp (fx* (fx* bb etot) dd))
+           (p12 (alloc p11 dt nexp nil)) (r-deout (last-reg p12))
+           (p13 (klaunch p12 kids (mmoe-gate-combine-bwd-exp-name dt)
+                         (mmoe-gate-combine-bwd-exp-grid dt bb dd etot) 256
+                         (list (cat "r:" dts ":" (rref r-dym)) (cat "r:f32:" (rref r-pr))
+                               (cat "w:" dts ":" (rref r-deout))
+                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et)))))
+           (p14 (alloc p13 dt nexp nil)) (r-depre (last-reg p14))
+           (p15 (klaunch p14 kids (mmoe-relu-bwd-name dt) (mmoe-relu-bwd-grid dt nexp) 256
+                         (list (cat "r:" dts ":" (rref r-deout)) (cat "r:" dts ":" (rref r-eout))
+                               (cat "w:" dts ":" (rref r-depre)) (cat "s:u32:" (str nexp)))))
+           (p16 (alloc p15 dt (fx* (fx* bb tt) ek) nil)) (r-dgl (last-reg p16))
+           (p17 (klaunch p16 kids (mmoe-gate-combine-bwd-gate-name dt)
+                         (mmoe-gate-combine-bwd-gate-grid bb tt) 256
+                         (list (cat "r:" dts ":" (rref r-dym)) (cat "r:" dts ":" (rref r-eout))
+                               (cat "r:f32:" (rref r-pr)) (cat "w:" dts ":" (rref r-dgl))
+                               (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                               (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et)))))
+           ;; 4. Expert + gate GEMM backward
+           (p18 (gemm p17 (rref r-depre) rx (fx* etot dd) id bb t nil)) (r-dwe (last-reg p18))
+           (p19 (gemm p18 (rref r-dgl) rx (fx* tt ek) id bb t nil)) (r-dwg (last-reg p19))
+           (p20 (gemm p19 (rref r-depre) rwe bb id (fx* etot dd) nil nil)) (r-dxe (last-reg p20))
+           (p21 (gemm p20 (rref r-dgl) rwg bb id (fx* tt ek) nil nil)) (r-dxg (last-reg p21))
+           (nx (fx* bb id))
+           (p21a (alloc p21 dt nx nil)) (r-dx (last-reg p21a))
+           (p22 (klaunch p21a kids (mmoe-add-elem-name dt) (mmoe-relu-bwd-grid dt nx) 256
+                         (list (cat "r:" dts ":" (rref r-dxe)) (cat "r:" dts ":" (rref r-dxg))
+                               (cat "w:" dts ":" (rref r-dx)) (cat "s:u32:" (str nx)))))
+           (rm (put (put (put (put (put (put rm0 "loss" r-loss) "d_x" r-dx) "d_w_exp" r-dwe)
+                              "d_w_gate" r-dwg) "d_w_t0" r-dwt0) "d_w_t1" r-dwt1)))
+      (make-mmoepleplan (reverse (plepe-rev p22))
+                        (list r-loss r-log r-pr r-dx r-dwe r-dwg r-dwt0 r-dwt1)
+                        (mmoe-ple-train-output-keys) rm)))
+
+  ;; Loads every kernel spec via load-fn (name ptx threads -> (ok . kid)) into a name -> kid map.
+  (def- (load-all-kernels! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                (ks (list MmoePleKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks))
+             (nm (mmoeplekspec-name k))
+             (r (funcall load-fn nm (mmoeplekspec-ptx k) (mmoeplekspec-threads k))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx> (cdr r) 0))
+           (cons 'err (cat "mmoe-ple-plan-compile!: non-positive kernel id for " nm)))
+          (t (load-all-kernels! load-fn (cdr ks) (put acc nm (cdr r))))))))
+
+  ;; Returns the first missing input ref key in refs, or "" when all keys are present.
+  (def- first-missing-ref ((ks (list str)) (refs (map str str))) -> str
+    (if (null ks) ""
+      (let ((v (map-get-or refs (car ks) "")))
+        (if (fx> (len v) 0) (first-missing-ref (cdr ks) refs) (car ks)))))
+
+  ;; Shared effect-polymorphic compiler helper for inference and training plans.
+  (def- (compile-plan-impl! !e) ((who str) (req-keys (list str))
+                                 (ks (list MmoePleKSpec))
+                                 (build-fn (fn (MmoePleCfg (map str i64) (map str str)) MmoePlePlan))
+                                 (load-fn (fn (str str i64) (pair sym any) !e))
+                                 (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                 (c MmoePleCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (cond
+      ((not (mmoe-ple-cfg-ok-p c)) (cons 'err (cat who ": invalid MmoePleCfg")))
+      ((fx< n-in 0) (cons 'err (cat who ": negative n-in")))
+      (t (let ((miss (first-missing-ref req-keys refs)))
+           (if (fx> (len miss) 0)
+             (cons 'err (cat who ": missing input ref for " miss))
+             (let ((kr (load-all-kernels! load-fn ks (map))))
+               (if (eq (car kr) 'err) kr
+                 (let* ((kids (cdr kr))
+                        (plan (funcall build-fn c kids refs))
+                        (pr (funcall create-fn n-in (mmoepleplan-out-regs plan) (mmoepleplan-lines plan))))
+                   (cond
+                     ((eq (car pr) 'err) pr)
+                     ((not (fx> (cdr pr) 0))
+                      (cons 'err (cat who ": non-positive plan id")))
+                     (t (cons 'ok (make-mmoeplehandle (cdr pr) plan kids))))))))))))
+
+  ;; Compiles a live CUDA-Graph-capturable MMoE / PLE inference plan via caller-supplied callbacks.
+  (def (mmoe-ple-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                    (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                    (c MmoePleCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (if (not (mmoe-ple-cfg-ok-p c))
+      (cons 'err "mmoe-ple-plan-compile!: invalid MmoePleCfg")
+      (compile-plan-impl! "mmoe-ple-plan-compile!" (mmoe-ple-input-keys)
+                          (mmoe-ple-kernels c) mmoe-ple-plan-build
+                          load-fn create-fn c refs n-in)))
+
+  ;; Compiles a live CUDA-Graph-capturable MMoE / PLE training plan via caller-supplied callbacks.
+  (def (mmoe-ple-train-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                          (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                          (c MmoePleCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (if (not (mmoe-ple-cfg-ok-p c))
+      (cons 'err "mmoe-ple-train-plan-compile!: invalid MmoePleCfg")
+      (compile-plan-impl! "mmoe-ple-train-plan-compile!" (mmoe-ple-train-input-keys)
+                          (mmoe-ple-train-kernels c) mmoe-ple-train-plan-build
+                          load-fn create-fn c refs n-in)))
+
+  ;; Emits packed expert + gate projections without ReLU epilogue (max.NaN.f32 ReLU is fused inside
+  ;; mmoe-gate-combine-packed and mmoe-gate-combine-bwd-gate-packed for IEEE NaN propagation).
+  (def- emit-packed-projs ((c MmoePleCfg) (kids (map str i64)) (rx str) (rwe str) (rwg str) (p0 PlePe)) -> (list any)
+    (let* ((bb (mmoeplecfg-b c)) (id (mmoeplecfg-in-dim c)) (dd (mmoeplecfg-d-dim c))
+           (tt (mmoeplecfg-n-task c)) (ek (mmoe-ple-e-k c)) (etot (mmoe-ple-e-total c))
+           (p1 (lt-gemm p0 "none" rx rwe bb (fx* etot dd) id nil t)) (r-epre (last-reg p1))
+           (p2 (lt-gemm p1 "none" rx rwg bb (fx* tt ek) id nil t)))
+      (list p2 r-epre (last-reg p2))))
+
+  ;; Packed high-batch forward emitter: single expert pack + gate + 8-warp/CTA gate-combine-packed +
+  ;; batched BMM tower-0 + fused ReLU+GEMV tower-1.
+  (def- emit-packed-fwd ((c MmoePleCfg) (kids (map str i64)) (refs (map str str)) (p0 PlePe)) -> (pair PlePe (map str i64))
+    (let* ((dt (mmoeplecfg-dt c)) (dts (str dt))
+           (bb (mmoeplecfg-b c)) (dd (mmoeplecfg-d-dim c))
+           (tw (mmoeplecfg-tw c)) (tt (mmoeplecfg-n-task c))
+           (es (mmoeplecfg-n-shared c)) (et (mmoeplecfg-n-task-exp c))
+           (ek (mmoe-ple-e-k c))
+           (rx (ref-of refs "x")) (rwe (ref-of refs "w_exp")) (rwg (ref-of refs "w_gate"))
+           (rwt0 (ref-of refs "w_t0")) (rwt1 (ref-of refs "w_t1"))
+           (pr (emit-packed-projs c kids rx rwe rwg p0))
+           (p2 (car pr)) (r-eout (car (cdr pr))) (r-gl (car (cdr (cdr pr))))
+           (p3 (alloc p2 dt (fx* (fx* tt bb) dd) nil)) (r-ymix (last-reg p3))
+           (p4 (alloc p3 'f32 (fx* (fx* bb tt) ek) nil)) (r-pr (last-reg p4))
+           (p5 (klaunch p4 kids (pk/mmoe-gate-combine-packed-name dt) (pk/mmoe-gate-combine-packed-grid bb) 256
+                        (list (cat "r:" dts ":" (rref r-gl)) (cat "r:" dts ":" (rref r-eout))
+                              (cat "w:" dts ":" (rref r-ymix)) (cat "w:f32:" (rref r-pr))
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et)))))
+           (p6 (bmm p5 (rref r-ymix) rwt0 tt bb tw dd nil t))
+           (r-t0p (last-reg p6))
+           (p7 (alloc p6 dt (fx* tt bb) nil)) (r-log (last-reg p7))
+           (p8 (klaunch p7 kids (pk/mmoe-relu-tower1-fwd-name dt) (pk/mmoe-relu-tower1-fwd-grid bb tt) 256
+                        (list (cat "r:" dts ":" (rref r-t0p)) (cat "r:" dts ":" rwt1)
+                              (cat "w:" dts ":" (rref r-log))
+                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb)) (cat "s:u32:" (str tw))))))
+      (cons p8 (put (put (put (put (put (map) "exp_out" r-eout) "y_mix" r-ymix) "probs" r-pr)
+                         "t0_pre" r-t0p) "logits" r-log))))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for packed high-batch MMoE / PLE inference (logits, probs, y_mix).
+  (def mmoe-ple-packed-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
+    (let* ((_c (check-cfg! "mmoe-ple-packed-plan-build" c))
+           (fr (emit-packed-fwd c kids refs (make-plepe nil 0)))
+           (pe (car fr)) (rm (cdr fr))
+           (r-log (map-get-or rm "logits" -1))
+           (r-pr (map-get-or rm "probs" -1))
+           (r-ymix (map-get-or rm "y_mix" -1)))
+      (make-mmoepleplan (reverse (plepe-rev pe))
+                        (list r-log r-pr r-ymix)
+                        (mmoe-ple-output-keys) rm)))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for packed serving (returns only logits; avoids copying y_mix).
+  (def mmoe-ple-packed-serve-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
+    (let* ((_c (check-cfg! "mmoe-ple-packed-serve-plan-build" c))
+           (fr (emit-packed-fwd c kids refs (make-plepe nil 0)))
+           (pe (car fr)) (rm (cdr fr))
+           (r-log (map-get-or rm "logits" -1)))
+      (make-mmoepleplan (reverse (plepe-rev pe))
+                        (list r-log)
+                        (list "logits") rm)))
+
+  ;; Pure CUDA-Graph PLAN_CREATE builder for packed high-batch MMoE / PLE training (0 atomics, bit-exact).
+  (def mmoe-ple-packed-train-plan-build ((c MmoePleCfg) (kids (map str i64)) (refs (map str str))) -> MmoePlePlan
+    (let* ((_c (check-cfg! "mmoe-ple-packed-train-plan-build" c))
+           (dt (mmoeplecfg-dt c)) (dts (str dt)) (lk (mmoeplecfg-loss-kind c))
+           (bb (mmoeplecfg-b c)) (id (mmoeplecfg-in-dim c)) (dd (mmoeplecfg-d-dim c))
+           (tw (mmoeplecfg-tw c)) (tt (mmoeplecfg-n-task c))
+           (es (mmoeplecfg-n-shared c)) (et (mmoeplecfg-n-task-exp c))
+           (ek (mmoe-ple-e-k c)) (etot (mmoe-ple-e-total c))
+           (rx (ref-of refs "x")) (rtgt (ref-of refs "targets")) (rtw (ref-of refs "task_w"))
+           (rwe (ref-of refs "w_exp")) (rwg (ref-of refs "w_gate"))
+           (rwt0 (ref-of refs "w_t0")) (rwt1 (ref-of refs "w_t1"))
+           (fr (emit-packed-fwd c kids refs (make-plepe nil 0)))
+           (p0 (car fr)) (rm0 (cdr fr))
+           (r-eout (map-get-or rm0 "exp_out" -1)) (r-ymix (map-get-or rm0 "y_mix" -1))
+           (r-pr (map-get-or rm0 "probs" -1)) (r-t0p (map-get-or rm0 "t0_pre" -1))
+           (r-log (map-get-or rm0 "logits" -1))
+           (nt0 (fx* (fx* tt bb) tw))
+           (lgrid (mmoe-mt-loss-bwd-grid tt bb)) (nblk (car lgrid))
+           (p1 (alloc p0 dt (fx* tt bb) nil)) (r-dlog (last-reg p1))
+           (p2 (alloc p1 'f32 nblk nil)) (r-part (last-reg p2))
+           (p3 (klaunch p2 kids (mmoe-mt-loss-bwd-name lk dt) lgrid 256
+                        (list (cat "r:" dts ":" (rref r-log)) (cat "r:f32:" rtgt) (cat "r:f32:" rtw)
+                              (cat "w:" dts ":" (rref r-dlog)) (cat "w:f32:" (rref r-part))
+                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb)))))
+           (p4 (alloc p3 'f32 1 nil)) (r-loss (last-reg p4))
+           (p5 (klaunch p4 kids (mmoe-mt-loss-final-name) (mmoe-mt-loss-final-grid) 256
+                        (list (cat "r:f32:" (rref r-part)) (cat "w:f32:" (rref r-loss))
+                              (cat "s:u32:" (str nblk)))))
+           (s1 (pk/mmoe-tower1-bwd-splits bb))
+           (p6 (alloc p5 dt nt0 nil)) (r-dt0p (last-reg p6))
+           (p6a (alloc p6 'f32 (fx* (fx* tt s1) tw) nil)) (r-dwp (last-reg p6a))
+           (p7 (klaunch p6a kids (pk/mmoe-tower1-bwd-fused-name dt)
+                        (pk/mmoe-tower1-bwd-fused-grid tw tt s1) 256
+                        (list (cat "r:" dts ":" (rref r-dlog)) (cat "r:" dts ":" rwt1)
+                              (cat "r:" dts ":" (rref r-t0p)) (cat "w:" dts ":" (rref r-dt0p))
+                              (cat "w:f32:" (rref r-dwp))
+                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str bb))
+                              (cat "s:u32:" (str tw)) (cat "s:u32:" (str s1)))))
+           (p7a (alloc p7 dt (fx* tt tw) nil)) (r-dwt1 (last-reg p7a))
+           (p8 (klaunch p7a kids (pk/mmoe-tower1-bwd-final-name dt)
+                        (pk/mmoe-tower1-bwd-final-grid tw tt) 256
+                        (list (cat "r:f32:" (rref r-dwp)) (cat "w:" dts ":" (rref r-dwt1))
+                              (cat "s:u32:" (str tt)) (cat "s:u32:" (str s1)) (cat "s:u32:" (str tw)))))
+           (p9 (bmm p8 (rref r-dt0p) (rref r-ymix) tt tw dd bb t nil)) (r-dwt0 (last-reg p9))
+           (p10 (bmm p9 (rref r-dt0p) rwt0 tt bb dd tw nil nil)) (r-dym (last-reg p10))
+           (nexp (fx* (fx* bb etot) dd))
+           (fused-bwd (and (fx= et 0) (fx<= tt 4)))
+           (p11 (alloc p10 dt nexp nil)) (r-depre (last-reg p11))
+           (p12 (if fused-bwd p11
+                  (klaunch p11 kids (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
+                           (pk/mmoe-gate-combine-bwd-exp-relu-grid bb etot) 256
+                           (list (cat "r:" dts ":" (rref r-dym)) (cat "r:f32:" (rref r-pr))
+                                 (cat "r:" dts ":" (rref r-eout)) (cat "w:" dts ":" (rref r-depre))
+                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
+           (p13 (alloc p12 dt (fx* (fx* bb tt) ek) nil)) (r-dgl (last-reg p13))
+           (p14 (if fused-bwd
+                  (klaunch p13 kids (pk/mmoe-gate-combine-bwd-fused-name dt)
+                           (pk/mmoe-gate-combine-bwd-fused-grid bb) 256
+                           (list (cat "r:" dts ":" (rref r-dym)) (cat "r:" dts ":" (rref r-eout))
+                                 (cat "r:f32:" (rref r-pr)) (cat "w:" dts ":" (rref r-depre))
+                                 (cat "w:" dts ":" (rref r-dgl))
+                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es))))
+                  (klaunch p13 kids (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
+                           (pk/mmoe-gate-combine-bwd-gate-packed-grid bb tt) 256
+                           (list (cat "r:" dts ":" (rref r-dym)) (cat "r:" dts ":" (rref r-eout))
+                                 (cat "r:f32:" (rref r-pr)) (cat "w:" dts ":" (rref r-dgl))
+                                 (cat "s:u32:" (str bb)) (cat "s:u32:" (str dd))
+                                 (cat "s:u32:" (str tt)) (cat "s:u32:" (str es)) (cat "s:u32:" (str et))))))
+           (p15 (lt-gemm p14 "none" (rref r-depre) rx (fx* etot dd) id bb t nil)) (r-dwe (last-reg p15))
+           (p16 (lt-gemm p15 "none" (rref r-dgl) rx (fx* tt ek) id bb t nil)) (r-dwg (last-reg p16))
+           (p17 (lt-gemm p16 "none" (rref r-depre) rwe bb id (fx* etot dd) nil nil)) (r-dxe (last-reg p17))
+           (p18 (lt-gemm-acc p17 (rref r-dgl) rwg (rref r-dxe) bb id (fx* tt ek) nil nil)) (r-dx (last-reg p18))
+           (rm (put (put (put (put (put (put rm0 "loss" r-loss) "d_x" r-dx) "d_w_exp" r-dwe)
+                              "d_w_gate" r-dwg) "d_w_t0" r-dwt0) "d_w_t1" r-dwt1)))
+      (make-mmoepleplan (reverse (plepe-rev p18))
+                        (list r-loss r-log r-pr r-dx r-dwe r-dwg r-dwt0 r-dwt1)
+                        (mmoe-ple-train-output-keys) rm)))
+
+  ;; Compiles a live CUDA-Graph-capturable packed MMoE / PLE inference plan via caller callbacks.
+  (def (mmoe-ple-packed-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                           (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                           (c MmoePleCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (if (not (mmoe-ple-cfg-ok-p c))
+      (cons 'err "mmoe-ple-packed-plan-compile!: invalid MmoePleCfg")
+      (compile-plan-impl! "mmoe-ple-packed-plan-compile!" (mmoe-ple-input-keys)
+                          (mmoe-ple-packed-kernels c) mmoe-ple-packed-plan-build
+                          load-fn create-fn c refs n-in)))
+
+  ;; Compiles a live CUDA-Graph-capturable packed MMoE / PLE serving plan (logits output only).
+  (def (mmoe-ple-packed-serve-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                                 (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                                 (c MmoePleCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (if (not (mmoe-ple-cfg-ok-p c))
+      (cons 'err "mmoe-ple-packed-serve-plan-compile!: invalid MmoePleCfg")
+      (compile-plan-impl! "mmoe-ple-packed-serve-plan-compile!" (mmoe-ple-input-keys)
+                          (mmoe-ple-packed-kernels c) mmoe-ple-packed-serve-plan-build
+                          load-fn create-fn c refs n-in)))
+
+  ;; Compiles a live CUDA-Graph-capturable packed MMoE / PLE training plan via caller callbacks.
+  (def (mmoe-ple-packed-train-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                                 (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                                 (c MmoePleCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (if (not (mmoe-ple-cfg-ok-p c))
+      (cons 'err "mmoe-ple-packed-train-plan-compile!: invalid MmoePleCfg")
+      (compile-plan-impl! "mmoe-ple-packed-train-plan-compile!" (mmoe-ple-train-input-keys)
+                          (mmoe-ple-packed-train-kernels c) mmoe-ple-packed-train-plan-build
+                          load-fn create-fn c refs n-in)))
+
+  ;; Executes a compiled MmoePleHandle via run-fn (pid in-hs donate-hs -> (ok . out-hs) | (err . msg)).
+  (def (mmoe-ple-plan-run! !e) ((run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+                                (h MmoePleHandle) (in-hs (list i64)) (donate-hs (list i64)))
+    -> (pair sym any) !e
+    (funcall run-fn (mmoeplehandle-pid h) in-hs donate-hs))
+
+  ;; Releases a compiled MmoePleHandle via free-fn (pid -> (ok . any) | (err . msg)).
+  (def (mmoe-ple-plan-free! !e) ((free-fn (fn (i64) (pair sym any) !e)) (h MmoePleHandle))
+    -> (pair sym any) !e
+    (funcall free-fn (mmoeplehandle-pid h))))

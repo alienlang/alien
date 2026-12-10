@@ -1,0 +1,530 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_qdecode_llamacpp.aln -- Quantized Llama CPU inference head-to-head: Alien-ML vs llama.cpp.
+;;;
+;;; For each GGUF model (Q8_0 / Q4_0 blocks) and thread count, measures prefill (one batch of --prompt-len
+;;; tokens) and decode (--gen greedy tokens after a 1-token prompt) throughput and peak RSS for the Alien-ML
+;;; daemon (exact GGUF blocks packed for QGEMM ggml_q8_0 / ggml_q4_0, a captured decode plan replayed by the
+;;; in-daemon greedy loop PLAN_DECODE_GREEDY) and for
+;;; llama.cpp's llama-bench, alternating the two engines rep by rep on the same CPU list (the most idle CPUs
+;;; sampled from /proc/stat, or --cpus). It then compares greedy decoding of --prompt in both engines
+;;; (bench/ml/llamacpp_greedy.c built against --llama-cpp): the free-running id sequences, and teacher-forced
+;;; top-1 agreement where Alien predicts every step from llama.cpp's own prefix and any disagreement must be a
+;;; near-tie (llama.cpp's top-2 logit gap and Alien's margin both below 0.1). Both engines quantize every
+;;; activation row to Q8_0, so a rounding-level difference (llama.cpp's f16 KV cache and fused multiply-adds,
+;;; or merely Alien's KV page size) can move an int8 code by one step; on Llama-3.2-1B Q8_0 that shifts the
+;;; gap between two candidate logits by up to about 0.09, which bounds what counts as a near-tie. A missing model or
+;;; llama.cpp build prints [SKIP] for the affected arm; no weights are stored in the repository.
+;;;
+;;; Run from repo root:
+;;;   ./bench/ml/bench_qdecode_llamacpp.aln --model /m/llama32-1b-q8_0.gguf,/m/llama32-1b-q4_0.gguf \
+;;;     --llama-cpp /path/to/llama.cpp --threads 1,8,16 --prompt-len 128 --gen 128 --reps 5 --json /tmp/qd.json
+;;; Same weights for both engines (pure files, every 2-D tensor in the named format):
+;;;   llama-quantize --pure Llama-3.2-1B-Instruct-BF16.gguf llama32-1b-q8_0.gguf Q8_0   (likewise Q4_0)
+;;; --rt-bin <daemon> measures a prebuilt alien_ml_rt binary instead of building ext/ml from this tree.
+
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.infer_model :as mdl)
+(import ml.gguf :as gg)
+(import ml.static_gen :as sg)
+
+;; ---------------------------------------------------------------------------
+;; Small helpers: CLI, lists, numbers
+;; ---------------------------------------------------------------------------
+
+;; Returns the value after flag key in argv, or dflt.
+(def- cli-opt ((argv (list str)) (key str) (dflt str)) -> str
+  (cond ((or (null argv) (null (cdr argv))) dflt)
+        ((equal (car argv) key) (cadr argv))
+        (t (cli-opt (cdr argv) key dflt))))
+
+;; Returns the integer value after flag key, or dflt.
+(def- cli-int ((argv (list str)) (key str) (dflt i64)) -> i64
+  (let ((v (strx/parse-int-strict (cli-opt argv key "")))) (if (fixnump v) v dflt)))
+
+;; Splits a comma separated list, dropping empty items.
+(def- csv ((s str)) -> (list str)
+  (filter-nonempty (strx/split-char s 44) nil))
+
+;; Keeps the non-empty strings of xs in order.
+(def- filter-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((fx= (len (car xs)) 0) (filter-nonempty (cdr xs) acc))
+        (t (filter-nonempty (cdr xs) (cons (car xs) acc)))))
+
+;; Parses a list of decimal integers, dropping malformed items.
+(def- ints ((xs (list str)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc)
+    (let ((v (strx/parse-int-strict (car xs)))) (ints (cdr xs) (if (fixnump v) (cons v acc) acc)))))
+
+;; First n elements of xs.
+(def- take ((xs (list any)) (n i64)) -> (list any)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; Joins integers with commas.
+(def- join-ints ((xs (list i64))) -> str
+  (string-join (map-strs xs nil) ","))
+
+;; Renders each integer as a string.
+(def- map-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Median of a non-empty f64 list (0.0 when empty).
+(def- median ((xs (list f64))) -> f64
+  (let ((m (strx/median-f64 xs))) (if (null m) 0.0 m)))
+
+;; Formats x with one decimal.
+(def- f1 ((x f64)) -> str
+  (strx/fmt-f64-1 x))
+
+;; Current 1-minute load average from /proc/loadavg (0.0 when unreadable).
+(def- loadavg () -> f64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/loadavg")))))
+    (if (eq (at r 0) 'ok)
+      (let ((v (string-to-number (car (strx/split-ws (at r 1)))))) (if (numberp v) (f64 v) 0.0))
+      0.0)))
+
+;; ---------------------------------------------------------------------------
+;; CPU selection: the most idle CPUs, shared by both engines
+;; ---------------------------------------------------------------------------
+
+;; Parses /proc/stat into (cpu . idle+iowait ticks) pairs.
+(def- idle-ticks ((lines (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null lines) acc
+    (let* ((ws (strx/split-ws (car lines)))
+           (name (if (null ws) "" (car ws))))
+      (if (and (strx/starts-with name "cpu") (fx> (len name) 3) (fx>= (length ws) 6))
+        (let ((cpu (strx/parse-int-strict (sub name 3 (len name))))
+              (idle (strx/parse-int-strict (nth 4 ws)))
+              (io (strx/parse-int-strict (nth 5 ws))))
+          (idle-ticks (cdr lines) (if (and (fixnump cpu) (fixnump idle) (fixnump io)) (cons (cons cpu (fx+ idle io)) acc) acc)))
+        (idle-ticks (cdr lines) acc)))))
+
+;; Idle tick delta per CPU between two samples (CPUs present in both).
+(def- idle-deltas ((a (list (pair i64 i64))) (b (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null a) acc
+    (let ((cur (map-get-or b (car (car a)) -1)))
+      (idle-deltas (cdr a) b (if (fx< cur 0) acc (cons (cons (car (car a)) (fx- cur (cdr (car a)))) acc))))))
+
+;; Inserts (cpu . delta) keeping the list sorted by delta descending, then cpu ascending.
+(def- insert-by-idle ((x (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond ((null xs) (list x))
+        ((or (fx> (cdr x) (cdr (car xs))) (and (fx= (cdr x) (cdr (car xs))) (fx< (car x) (car (car xs))))) (cons x xs))
+        (t (cons (car xs) (insert-by-idle x (cdr xs))))))
+
+;; Sorts the deltas by idleness.
+(def- sort-idle ((xs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null xs) acc (sort-idle (cdr xs) (insert-by-idle (car xs) acc))))
+
+;; Builds a cpu -> ticks map from pairs.
+(def- tick-map ((xs (list (pair i64 i64))) (m (map i64 i64))) -> (map i64 i64)
+  (if (null xs) m (tick-map (cdr xs) (put m (car (car xs)) (cdr (car xs))))))
+
+;; Returns the n most idle CPUs over a 1 s /proc/stat sample (CPU order), or 0..n-1 when unreadable.
+(def- idle-cpus ((n i64)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r0 (xa-try (lambda () (read-file "/proc/stat"))))
+         (_s (sh/exec-cmd (list "/bin/sleep" "1") ""))
+         (r1 (xa-try (lambda () (read-file "/proc/stat")))))
+    (if (or (not (eq (at r0 0) 'ok)) (not (eq (at r1 0) 'ok))) (range-list 0 n)
+      (let* ((a (idle-ticks (strx/split-lines (at r0 1)) nil))
+             (b (tick-map (idle-ticks (strx/split-lines (at r1 1)) nil) (map)))
+             (best (take (sort-idle (idle-deltas a b nil) nil) n)))
+        (if (fx< (length best) n) (range-list 0 n) (strx/sort-i64s (cars best nil)))))))
+
+;; The cars of a pair list.
+(def- cars ((xs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (cars (cdr xs) (cons (car (car xs)) acc))))
+
+;; Integers [a, b).
+(def- range-list ((a i64) (b i64)) -> (list i64)
+  (if (fx>= a b) nil (cons a (range-list (fx+ a 1) b))))
+
+;; Expands "a-b,c" CPU list syntax into integers.
+(def- parse-cpus ((spec str)) -> (list i64)
+  (expand-ranges (csv spec) nil))
+
+;; Expands each "a" or "a-b" item.
+(def- expand-ranges ((items (list str)) (acc (list i64))) -> (list i64)
+  (if (null items) acc
+    (let* ((it (car items))
+           (dash (strx/index-of it "-"))
+           (lo (strx/parse-int-strict (if (fx> dash 0) (sub it 0 dash) it)))
+           (hi (strx/parse-int-strict (if (fx> dash 0) (sub it (fx+ dash 1) (len it)) it))))
+      (expand-ranges (cdr items) (if (and (fixnump lo) (fixnump hi)) (append acc (range-list lo (fx+ hi 1))) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Alien-ML arm
+;; ---------------------------------------------------------------------------
+
+;; Live Alien arm: session, daemon pid, model weights, and generator.
+(struct AlienArm (sess rt/RtSession) (pid i64) (gen sg/StaticGen) (load-ms f64))
+
+;; Writes an executable daemon wrapper that pins the process to cpus and sets the pool size.
+(def- daemon-wrapper! ((dir str) (bin str) (cpus (list i64)) (threads i64)) -> str (!fs !exec)
+  (let* ((path (sh/path-join dir (cat "rt_t" (str threads) ".sh")))
+         (pin (if (sh/file-p "/usr/bin/taskset") (cat "/usr/bin/taskset -c " (join-ints cpus) " ") ""))
+         (_w (write-file path (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\nexec " pin "'" bin "' \"$@\"\n")))
+         (_c (sh/exec-cmd (list "/bin/chmod" "+x" path) "")))
+    path))
+
+;; Daemon pid parsed from its session directory name (alien-ml-<uid>-<pid>-<nonce>), or 0.
+(def- daemon-pid ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((ri (rt/rt-info sess)))
+    (if (eq (car ri) 'err) 0
+      (let* ((sd (map-get-or (cdr ri) "session_dir" ""))
+             (base (sh/basename sd))
+             (parts (strx/split-char base 45)))
+        (if (fx>= (length parts) 5)
+          (let ((p (strx/parse-int-strict (nth 3 parts)))) (if (fixnump p) p 0))
+          0)))))
+
+;; Peak resident set (VmHWM, MiB) of pid from /proc, or 0.0.
+(def- vm-hwm-mb ((pid i64)) -> f64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file (cat "/proc/" (if (fx> pid 0) (str pid) "self") "/status"))))))
+    (if (not (eq (at r 0) 'ok)) 0.0 (hwm-line (strx/split-lines (at r 1))))))
+
+;; Extracts the VmHWM value in MiB from status lines.
+(def- hwm-line ((lines (list str))) -> f64
+  (cond ((null lines) 0.0)
+        ((strx/starts-with (car lines) "VmHWM:")
+         (let ((v (strx/parse-int-strict (cadr (strx/split-ws (car lines)))))) (if (fixnump v) (f64/ (f64 v) 1024.0) 0.0)))
+        (t (hwm-line (cdr lines)))))
+
+;; Starts a pinned daemon, loads the GGUF, and builds a generator for prompt-len + gen tokens.
+(def- alien-start! ((dir str) (bin str) (model str) (cpus (list i64)) (threads i64) (ctx i64)) -> (pair sym any)
+  (!io !fs !fs-ro !net !exec !try)
+  (let ((rs (rt/rt-start (daemon-wrapper! dir bin cpus threads) "cpu")))
+    (if (eq (car rs) 'err) rs
+      (let* ((sess (cdr rs))
+             (_p (rt/rt-batch-run sess nil (list 0) (list "CPU_POOL_PIN idle")))
+             (t0 (sys-time-ns))
+             (rg (gg/gguf-open-rt sess model))
+             (rw (if (eq (car rg) 'err) rg (gg/gguf-load-llama! sess (cdr rg))))
+             (t1 (sys-time-ns))
+             (rgen (if (eq (car rw) 'err) rw (sg/static-gen-init! sess (cdr rw) ctx 64))))
+        (if (eq (car rgen) 'err) (let ((_s (rt/rt-stop sess))) rgen)
+          (cons 'ok (make-alienarm sess (daemon-pid sess) (cdr rgen) (f64/ (f64 (fx- t1 t0)) 1.0e6))))))))
+
+;; Deterministic in-vocabulary prompt of n tokens starting with BOS.
+(def- bench-prompt ((n i64) (bos i64)) -> (list i64)
+  (cons bos (prompt-tail (fx- n 1) nil)))
+
+;; Pseudo-random token ids (well inside every Llama vocabulary).
+(def- prompt-tail ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (prompt-tail (fx- n 1) (cons (fx+ 1000 (fxmod (fx* n 7919) 30000)) acc))))
+
+;; One Alien rep: (prefill tok/s . decode tok/s).
+(def- alien-rep! ((a AlienArm) (plen i64) (gen i64) (bos i64)) -> (pair f64 f64) (!io !fs !fs-ro !net !try)
+  (let* ((g (alienarm-gen a))
+         (t0 (sys-time-ns))
+         (rp (sg/static-gen-prefill! g (bench-prompt plen bos)))
+         (t1 (sys-time-ns))
+         (rd (sg/static-gen-generate! g (list bos) gen)))
+    (if (or (eq (car rp) 'err) (eq (car rd) 'err)) (error (cat "alien rep failed: " (format-sexp (if (eq (car rp) 'err) rp rd))))
+      (cons (f64/ (f64* (f64 plen) 1.0e9) (f64 (fx- t1 t0)))
+            (f64/ (f64* (f64 (fx- gen 1)) 1.0e9) (f64 (nth 2 (cdr rd))))))))
+
+;; ---------------------------------------------------------------------------
+;; llama.cpp arm
+;; ---------------------------------------------------------------------------
+
+;; Command line of one llama-bench run on cpus.
+(def- llama-argv ((lb str) (model str) (cpus (list i64)) (threads i64) (plen i64) (gen i64) (reps i64)) -> (list str) !fs-ro
+  (append (if (sh/file-p "/usr/bin/taskset") (list "/usr/bin/taskset" "-c" (join-ints cpus)) nil)
+          (list lb "-m" model "-t" (str threads) "-p" (str plen) "-n" (str gen) "-r" (str reps) "-o" "json")))
+
+;; Extracts (pp tok/s . tg tok/s) from llama-bench JSON output.
+(def- llama-rates ((out str)) -> (pair f64 f64)
+  (let ((d (sjson/decode out)))
+    (if (or (eq (car d) 'err) (not (vecp (cdr d)))) (error (cat "llama-bench output: " (strx/trunc out 300 "...")))
+      (rates-of (cdr d) 0 0.0 0.0))))
+
+;; Scans llama-bench rows for the prompt and generation rates.
+(def- rates-of ((rows (vec any)) (i i64) (pp f64) (tg f64)) -> (pair f64 f64)
+  (if (fx>= i (len rows)) (cons pp tg)
+    (let* ((r (at rows i))
+           (np (sjson/jget-int r "n_prompt" 0))
+           (ts (sjson/jget-f64 r "avg_ts" 0.0)))
+      (rates-of rows (fx+ i 1) (if (fx> np 0) ts pp) (if (fx= np 0) ts tg)))))
+
+;; One llama.cpp rep: (pp tok/s . tg tok/s).
+(def- llama-rep! ((lb str) (model str) (cpus (list i64)) (threads i64) (plen i64) (gen i64)) -> (pair f64 f64) (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (llama-argv lb model cpus threads plen gen 1) "")))
+    (if (not (fx= (at r 0) 0)) (error (cat "llama-bench failed: " (strx/trunc (at r 2) 400 "...")))
+      (llama-rates (at r 1)))))
+
+;; Peak RSS (MiB) of one llama-bench run under GNU time, or 0.0 when GNU time is unavailable.
+(def- llama-rss-mb ((lb str) (model str) (cpus (list i64)) (threads i64) (plen i64) (gen i64)) -> f64 (!fs-ro !exec)
+  (let ((gt (sh/find-gnu-time)))
+    (if (null gt) 0.0
+      (let* ((r (sh/exec-cmd (cons gt (cons "-f" (cons "QDRSS %M" (llama-argv lb model cpus threads plen gen 1)))) ""))
+             (ln (last-matching (strx/split-lines (at r 2)) "QDRSS " ""))
+             (v (strx/parse-int-strict (if (fx> (len ln) 6) (sub ln 6 (len ln)) ""))))
+        (if (fixnump v) (f64/ (f64 v) 1024.0) 0.0)))))
+
+;; The last line starting with prefix, or dflt.
+(def- last-matching ((lines (list str)) (prefix str) (dflt str)) -> str
+  (cond ((null lines) dflt)
+        ((strx/starts-with (car lines) prefix) (last-matching (cdr lines) prefix (car lines)))
+        (t (last-matching (cdr lines) prefix dflt))))
+
+;; ---------------------------------------------------------------------------
+;; Interleaved measurement of one (model, threads) cell
+;; ---------------------------------------------------------------------------
+
+;; Samples collected for one cell.
+(struct Cell (a-pp (list f64)) (a-tg (list f64)) (l-pp (list f64)) (l-tg (list f64)) (loads (list f64)))
+
+;; Runs reps alternating which engine goes first; lb "" skips llama.cpp.
+(def- cell-loop! ((a AlienArm) (lb str) (model str) (cpus (list i64)) (threads i64) (plen i64) (gen i64) (bos i64)
+                  (i i64) (reps i64) (c Cell)) -> Cell (!io !fs !fs-ro !net !exec !try)
+  (if (fx>= i reps)
+    c
+    (let* ((ld (loadavg))
+           (a-first (fx= (fxmod i 2) 0))
+           (r1
+             (cond
+               (a-first (alien-rep! a plen gen bos))
+               ((equal lb "") (cons 0.0 0.0))
+               (t (llama-rep! lb model cpus threads plen gen))))
+           (r2 (if a-first (if (equal lb "") (cons 0.0 0.0) (llama-rep! lb model cpus threads plen gen)) (alien-rep! a plen gen bos)))
+           (ra (if a-first r1 r2))
+           (rl (if a-first r2 r1))
+           (_p (print (cat "    rep " (str (fx+ i 1)) "/" (str reps) " load=" (f1 ld)
+                           "  alien pp=" (f1 (car ra)) " tg=" (f1 (cdr ra))
+                           (if (equal lb "") "" (cat "  llama.cpp pp=" (f1 (car rl)) " tg=" (f1 (cdr rl))))))))
+      (cell-loop! a lb model cpus threads plen gen bos (fx+ i 1) reps
+                  (make-cell (cons (car ra) (cell-a-pp c)) (cons (cdr ra) (cell-a-tg c))
+                             (if (equal lb "") (cell-l-pp c) (cons (car rl) (cell-l-pp c)))
+                             (if (equal lb "") (cell-l-tg c) (cons (cdr rl) (cell-l-tg c)))
+                             (cons ld (cell-loads c)))))))
+
+;; Converts a list of f64 to a JSON array vector.
+(def- jv ((xs (list f64))) -> (vec any)
+  (apply vec (reverse xs)))
+
+;; Measures one (model, threads) cell and returns its JSON row.
+(def- run-cell! ((dir str) (bin str) (lb str) (model str) (cpus (list i64)) (threads i64) (plen i64) (gen i64)
+                 (reps i64)) -> (map str any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((use (take cpus threads))
+         (_h (print (cat "\n== " (sh/basename model) "  threads=" (str threads) "  cpus=" (join-ints use))))
+         (ra (alien-start! dir bin model use threads (fx+ plen (fx+ gen 2)))))
+    (if (eq (car ra) 'err) (let ((_p (print (cat "  [FAIL] alien: " (format-sexp (cdr ra)))))) (map "model" model "threads" threads "error" (format-sexp (cdr ra))))
+      (let* ((a (cdr ra))
+             (bos (mdl/infermodelconfig-bos-id (mdl/modelweights-cfg (sg/staticgen-mw (alienarm-gen a)))))
+             (_w (alien-rep! a (if (fx< plen 16) plen 16) 8 bos))
+             (c (cell-loop! a lb model use threads plen gen bos 0 reps (make-cell nil nil nil nil nil)))
+             (a-rss (vm-hwm-mb (alienarm-pid a)))
+             (_f (sg/static-gen-free! (alienarm-gen a)))
+             (_s (rt/rt-stop (alienarm-sess a)))
+             (l-rss (if (equal lb "") 0.0 (llama-rss-mb lb model use threads plen gen))))
+        (map "model" (sh/basename model) "threads" threads "cpus" (apply vec use)
+             "alien" (map "prefill_tok_s" (jv (cell-a-pp c)) "decode_tok_s" (jv (cell-a-tg c))
+                          "prefill_tok_s_median" (median (cell-a-pp c)) "decode_tok_s_median" (median (cell-a-tg c))
+                          "daemon_rss_mib" a-rss "load_ms" (alienarm-load-ms a))
+             "llamacpp" (if (equal lb "") (sjson/json-null)
+                          (map "prefill_tok_s" (jv (cell-l-pp c)) "decode_tok_s" (jv (cell-l-tg c))
+                               "prefill_tok_s_median" (median (cell-l-pp c)) "decode_tok_s_median" (median (cell-l-tg c))
+                               "rss_mib" l-rss))
+             "loadavg" (jv (cell-loads c)))))))
+
+;; ---------------------------------------------------------------------------
+;; Greedy token-id agreement
+;; ---------------------------------------------------------------------------
+
+;; Builds llamacpp_greedy against the llama.cpp tree, returning its path or "".
+(def- build-greedy! ((dir str) (llama str)) -> str (!io !fs-ro !exec)
+  (let* ((cc (sh/which "cc"))
+         (out (sh/path-join dir "llamacpp_greedy"))
+         (libdir (sh/path-join llama "build/bin")))
+    (if (null cc) (let ((_p (print "[SKIP] token check: cc not found"))) "")
+      (let ((r (sh/exec-cmd (list (str cc) "-O2" "-Wno-deprecated-declarations" "bench/ml/llamacpp_greedy.c"
+                                  (cat "-I" (sh/path-join llama "include")) (cat "-I" (sh/path-join llama "ggml/include"))
+                                  (cat "-L" libdir) "-lllama" (cat "-Wl,-rpath," libdir) "-o" out) "")))
+        (if (fx= (at r 0) 0) out (let ((_p (print (cat "[SKIP] token check: build failed: " (strx/trunc (at r 2) 300 "..."))))) ""))))))
+
+;; Parses the comma separated ids after label in the harness output.
+(def- harness-ids ((out str) (label str)) -> (list i64)
+  (let ((ln (last-matching (strx/split-lines out) (cat label " ") "")))
+    (if (equal ln "") nil (ints (csv (sub ln (fx+ (len label) 1) (len ln))) nil))))
+
+;; Index of the first difference of two id lists, or -1 when equal.
+(def- first-diff ((a (list i64)) (b (list i64)) (i i64)) -> i64
+  (cond ((and (null a) (null b)) -1)
+        ((or (null a) (null b) (not (fx= (car a) (car b)))) i)
+        (t (first-diff (cdr a) (cdr b) (fx+ i 1)))))
+
+;; Decimal floats of a harness line (GEN_GAPS).
+(def- harness-f64s ((out str) (label str)) -> (list f64)
+  (let ((ln (last-matching (strx/split-lines out) (cat label " ") "")))
+    (if (equal ln "") nil (f64s (csv (sub ln (fx+ (len label) 1) (len ln))) nil))))
+
+;; Parses one decimal number with the S-expression reader (string-to-number reads integers only), or -1.
+(def- parse-num ((x str)) -> f64
+  (let ((r (try-parse-lisp x)))
+    (if (or (not (eq (at r 0) 'ok)) (null (at r 1))) -1.0
+      (let ((v (car (at r 1)))) (cond ((f64p v) v) ((fixnump v) (f64 v)) (t -1.0))))))
+
+;; Parses each item as a float (unparsable items become -1).
+(def- f64s ((xs (list str)) (acc (list f64))) -> (list f64)
+  (if (null xs) (reverse acc) (f64s (cdr xs) (cons (parse-num (car xs)) acc))))
+
+;; Index of the largest lane (lowest index among equal maxima), like the in-plan greedy probe.
+(def- argmax-f32 ((x f32-vec) (i i64) (best i64)) -> i64
+  (cond ((fx>= i (f32-vec-len x)) best)
+        ((f64> (f32-vec-ref x i) (f32-vec-ref x best)) (argmax-f32 x (fx+ i 1) i))
+        (t (argmax-f32 x (fx+ i 1) best))))
+
+;; Teacher-forced steps [i, n): Alien predicts step i from llama.cpp's prefix (lids[i-1] fed at pos), pushing
+;; (step alien-id llama-id llama-top2-gap alien-margin) for every disagreement onto acc.
+(def- forced-steps! ((g sg/StaticGen) (lids (list i64)) (gaps (list f64)) (i i64) (n i64) (pos i64) (acc (list any)))
+  -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx>= i n) (reverse acc)
+    (let* ((r (sg/static-gen-logits! g (nth (fx- i 1) lids) pos))
+           (lid (nth i lids)))
+      (if (eq (car r) 'err) (reverse (cons (list i -1 lid 0.0 0.0) acc))
+        (let* ((lg (cdr r))
+               (aid (argmax-f32 lg 1 0)))
+          (forced-steps! g lids gaps (fx+ i 1) n (fx+ pos 1)
+                         (if (fx= aid lid) acc
+                           (cons (list i aid lid (nth i gaps) (f64- (f32-vec-ref lg aid) (f32-vec-ref lg lid))) acc))))))))
+
+;; JSON rows of teacher-forced disagreements.
+(def- forced-rows ((ds (list any)) (acc (list any))) -> (list any)
+  (if (null ds) (reverse acc)
+    (let ((d (car ds)))
+      (forced-rows (cdr ds) (cons (map "step" (nth 0 d) "alien_id" (nth 1 d) "llamacpp_id" (nth 2 d)
+                                       "llamacpp_top2_gap" (nth 3 d) "alien_margin" (nth 4 d)) acc)))))
+
+;; t iff every disagreement is a near-tie: llama.cpp's own top-2 gap and Alien's margin both below tol.
+(def- near-ties-p ((ds (list any)) (tol f64)) -> bool
+  (or (null ds)
+      (and (f64< (nth 3 (car ds)) tol) (f64< (nth 4 (car ds)) tol) (fx>= (nth 1 (car ds)) 0) (near-ties-p (cdr ds) tol))))
+
+;; Compares both engines for one model: free-running greedy ids (first divergence) and teacher-forced top-1
+;; agreement, where each disagreement must be a near-tie (both engines' logit gaps below 0.1) to pass.
+(def- token-check! ((dir str) (bin str) (greedy str) (model str) (cpus (list i64)) (prompt str) (n i64))
+  -> (map str any) (!io !fs !fs-ro !net !exec !try)
+  (let* ((r (sh/exec-cmd (list greedy model (str (length cpus)) (str n) prompt) ""))
+         (pids (harness-ids (at r 1) "PROMPT_IDS"))
+         (lids (harness-ids (at r 1) "GEN_IDS"))
+         (gaps (harness-f64s (at r 1) "GEN_GAPS")))
+    (if (or (not (fx= (at r 0) 0)) (null pids) (not (fx= (length lids) n)) (not (fx= (length gaps) n)))
+      (map "model" (sh/basename model) "error" (strx/trunc (at r 2) 300 "..."))
+      (let ((ra (alien-start! dir bin model cpus (length cpus) (fx+ (length pids) (fx+ n 2)))))
+        (if (eq (car ra) 'err) (map "model" (sh/basename model) "error" (format-sexp (cdr ra)))
+          (let* ((a (cdr ra))
+                 (g (alienarm-gen a))
+                 (rg (sg/static-gen-generate! g pids n))
+                 (aids (if (eq (car rg) 'err) nil (nth 0 (cdr rg))))
+                 (d (first-diff aids lids 0))
+                 (r0 (sg/static-gen-prefill! g pids))
+                 (d0 (if (and (eq (car r0) 'ok) (fx= (cdr r0) (car lids))) nil (list (list 0 (if (eq (car r0) 'ok) (cdr r0) -1) (car lids) (car gaps) 0.0))))
+                 (ds (append d0 (forced-steps! g lids gaps 1 n (length pids) nil)))
+                 (_s (rt/rt-stop (alienarm-sess a)))
+                 (ok (near-ties-p ds 0.1)))
+            (print (cat "  " (sh/basename model) ": free-running " (if (fx< d 0) (cat "MATCH " (str n) "/" (str n))
+                                                                      (cat "first divergence at token " (str d)))
+                        "; teacher-forced top-1 " (str (fx- n (length ds))) "/" (str n)
+                        (if (null ds) "" (cat " (disagreements are near-ties: " (if ok "yes" "NO") ", " (format-sexp ds) ")"))))
+            (map "model" (sh/basename model) "prompt_ids" (apply vec pids) "llamacpp_ids" (apply vec lids)
+                 "alien_ids" (apply vec aids) "first_mismatch" d "match" (sjson/json-bool (fx< d 0))
+                 "teacher_forced_agree" (fx- n (length ds)) "teacher_forced_n" n
+                 "teacher_forced_disagreements" (apply vec (forced-rows ds nil))
+                 "within_tolerance" (sjson/json-bool ok) "tolerance_logit_gap" 0.1)))))))
+
+;; Runs the token check over every model.
+(def- token-checks! ((dir str) (bin str) (greedy str) (models (list str)) (cpus (list i64)) (prompt str) (n i64)
+                     (acc (list any))) -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (if (null models) (reverse acc)
+    (token-checks! dir bin greedy (cdr models) cpus prompt n
+                   (cons (token-check! dir bin greedy (car models) cpus prompt n) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Report
+;; ---------------------------------------------------------------------------
+
+;; Ratio a / b formatted as "1.23x", or "-" when b is not positive.
+(def- ratio ((a f64) (b f64)) -> str
+  (if (f64> b 0.0) (cat (strx/fmt-f64-2 (f64/ a b)) "x") "-"))
+
+;; One table row for a measured cell.
+(def- table-row ((c (map str any))) -> (list str)
+  (let* ((a (sjson/jget-map c "alien" (map)))
+         (l (sjson/jget-map c "llamacpp" (map)))
+         (app (sjson/jget-f64 a "prefill_tok_s_median" 0.0)) (atg (sjson/jget-f64 a "decode_tok_s_median" 0.0))
+         (lpp (sjson/jget-f64 l "prefill_tok_s_median" 0.0)) (ltg (sjson/jget-f64 l "decode_tok_s_median" 0.0)))
+    (list (sjson/jget-str c "model" "?") (str (sjson/jget-int c "threads" 0))
+          (f1 atg) (f1 ltg) (ratio atg ltg) (f1 app) (f1 lpp) (ratio app lpp)
+          (f1 (sjson/jget-f64 a "daemon_rss_mib" 0.0)) (f1 (sjson/jget-f64 l "rss_mib" 0.0)))))
+
+;; Collects table rows for every successful cell.
+(def- table-rows ((cells (list any)) (acc (list (list str)))) -> (list (list str))
+  (cond ((null cells) (reverse acc))
+        ((has (car cells) "error") (table-rows (cdr cells) acc))
+        (t (table-rows (cdr cells) (cons (table-row (car cells)) acc)))))
+
+;; Runs every thread count for one model.
+(def- run-threads! ((dir str) (bin str) (lb str) (model str) (cpus (list i64)) (ts (list i64)) (plen i64) (gen i64)
+                    (reps i64) (acc (list any))) -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (if (null ts) acc
+    (run-threads! dir bin lb model cpus (cdr ts) plen gen reps
+                  (cons (run-cell! dir bin lb model cpus (car ts) plen gen reps) acc))))
+
+;; Runs every model.
+(def- run-models! ((dir str) (bin str) (lb str) (models (list str)) (cpus (list i64)) (ts (list i64)) (plen i64)
+                   (gen i64) (reps i64) (acc (list any))) -> (list any) (!io !fs !fs-ro !net !exec !try)
+  (if (null models) (reverse acc)
+    (run-models! dir bin lb (cdr models) cpus ts plen gen reps
+                 (run-threads! dir bin lb (car models) cpus ts plen gen reps acc))))
+
+;; Keeps the model paths that exist, printing [SKIP] for the others.
+(def- existing-models ((ms (list str)) (acc (list str))) -> (list str) (!io !fs-ro)
+  (cond ((null ms) (reverse acc))
+        ((sh/file-p (car ms)) (existing-models (cdr ms) (cons (car ms) acc)))
+        (t (let ((_p (print (cat "[SKIP] model not found: " (car ms))))) (existing-models (cdr ms) acc)))))
+
+;; Entry point: parses flags, measures every cell, checks tokens, and prints the table (and JSON).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (cdr (sys-argv)))
+         (models (existing-models (csv (cli-opt argv "--model" (sh/getenv-or "ALIEN_QD_MODELS" ""))) nil))
+         (llama (cli-opt argv "--llama-cpp" (sh/getenv-or "LLAMA_CPP_DIR" "")))
+         (lb-path (sh/path-join llama "build/bin/llama-bench"))
+         (lb (if (and (fx> (len llama) 0) (sh/file-p lb-path)) lb-path ""))
+         (_l (if (equal lb "") (print "[SKIP] llama.cpp arm: pass --llama-cpp <dir with build/bin/llama-bench>") nil))
+         (ts (ints (csv (cli-opt argv "--threads" "1,8,16")) nil))
+         (plen (cli-int argv "--prompt-len" 128))
+         (gen (cli-int argv "--gen" 128))
+         (reps (cli-int argv "--reps" 5))
+         (spec (cli-opt argv "--cpus" "auto"))
+         (cpus (if (equal spec "auto") (idle-cpus (strx/max-i64 ts)) (parse-cpus spec)))
+         (dir (sh/mktemp-dir "qdecode-bench."))
+         (rt-bin (cli-opt argv "--rt-bin" ""))
+         (rb (if (fx> (len rt-bin) 0) (cons 'ok rt-bin) (rt/rt-build-daemon "." nil))))
+    (cond
+      ((null models) (let ((_p (print "[SKIP] bench_qdecode_llamacpp: no GGUF model (pass --model a.gguf,b.gguf)"))) 0))
+      ((eq (car rb) 'err) (let ((_p (print (cat "[FAIL] daemon build: " (cdr rb))))) 1))
+      ((fx< (length cpus) (strx/max-i64 ts)) (let ((_p (print "[FAIL] fewer CPUs than the largest thread count"))) 1))
+      (t
+       (let* ((_c (print (cat "CPUs (most idle first-come order): " (join-ints cpus) "   load=" (f1 (loadavg)))))
+              (cells (run-models! dir (cdr rb) lb models cpus ts plen gen reps nil))
+              (greedy (if (equal lb "") "" (build-greedy! dir llama)))
+              (n-chk (cli-int argv "--token-check" 32))
+              (_t (print "\nGreedy token-id agreement (Alien vs llama.cpp, same GGUF):"))
+              (checks (if (equal greedy "") nil
+                        (token-checks! dir (cdr rb) greedy models (take cpus (strx/max-i64 ts))
+                                       (cli-opt argv "--prompt" "The capital of France is") n-chk nil)))
+              (_h (print (cat "\nMedians over " (str reps) " interleaved reps (tok/s; prefill = " (str plen)
+                              "-token batch, decode = " (str gen) " greedy tokens):")))
+              (_r (print (strx/fmt-table (list "model" "thr" "alien tg" "llama tg" "tg x" "alien pp" "llama pp" "pp x"
+                                                "alien RSS MiB" "llama RSS MiB")
+                                          (table-rows cells nil))))
+              (doc (map "bench" "qdecode_vs_llamacpp" "prompt_len" plen "gen" gen "reps" reps
+                        "cpus" (apply vec cpus) "cells" (apply vec cells) "token_checks" (apply vec checks)
+                        "client_rss_mib" (vm-hwm-mb 0)))
+              (out (cli-opt argv "--json" "")))
+         (if (fx> (len out) 0) (let ((_w (write-file out (sjson/encode-pretty doc)))) (print (cat "wrote " out))) nil)
+         (sh/rm-rf dir)
+         0)))))

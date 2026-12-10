@@ -1,0 +1,159 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Zero-copy strbuf-to-str of a consumed affine builder (rt_fbip_strbuf_to_str) and loop-carried writable flags for
+;; strbuf appends. A builder dead after its strbuf-to-str is retagged in place; one that is read again (a later
+;; append, length, second to-str, a loop that keeps it) keeps the copying snapshot, so every snapshot keeps its bytes.
+;; Freezes cover every length mod 8 (NUL padding), an exactly full builder (copy), a tiny string in a large builder,
+;; arenas, xa-try, par-let and pmap-vec. Append loops of each width start tiny and grow, with string garbage between
+;; appends so GC64K moves the builder mid-loop.
+
+;; Append bytes 97.. (16-byte period) to an affine builder.
+(def- fill ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (fill (strbuf-push-byte! sb (fx+ 97 (fxand i 15))) (fx+ i 1) n)))
+
+;; Order-sensitive 60-bit checksum of a string.
+(def- digest ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (digest s (fx+ i 1) (fxand (fx+ (fx* acc 31) (byte s i)) 1152921504606846975))))
+
+;; Builder snapshot taken before the builder is extended: the snapshot keeps the old bytes.
+(def- borrow-then-push ((k i64)) -> (list str)
+  (let* (((sb !strbuf) (fill (strbuf-new 8) 0 k))
+         (s1 (strbuf-to-str sb))
+         ((sb2 !strbuf) (strbuf-push-byte! sb 90)))
+    (list s1 (strbuf-to-str sb2))))
+
+;; Two snapshots of one builder, then its length after a snapshot.
+(def- twice ((sb !strbuf)) -> (list str) (let* ((a (strbuf-to-str sb)) (b (strbuf-to-str sb))) (list a b)))
+(def- snap-len ((sb !strbuf)) -> list (let ((s (strbuf-to-str sb))) (list s (strbuf-len sb))))
+
+;; A snapshot inside a loop that keeps the builder (loop-carried: never frozen).
+(def- keep-loop ((sb !strbuf) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 3)
+    acc
+    (let ((s (strbuf-to-str sb))) (keep-loop (strbuf-push-byte! sb (fx+ 48 i)) (fx+ i 1) (cons s acc)))))
+
+;; Frozen on one branch, copied on the other.
+(def- branchy ((sb !strbuf) (c i64)) -> list
+  (if (fx= c 0) (list (strbuf-to-str sb)) (let ((s (strbuf-to-str sb))) (list s (strbuf-len sb)))))
+
+;; Frozen strings of lengths 0..40 equal the same bytes built by sub; returns the lengths that matched.
+(def- lens ((k i64) (acc (list i64))) -> (list i64)
+  (if (fx> k 40)
+    (reverse acc)
+    (let* ((s (strbuf-to-str (fill (strbuf-new 8) 0 k)))
+           (r (sub "abcdefghijklmnopabcdefghijklmnopabcdefghijklmnop" 0 k)))
+      (lens (fx+ k 1) (cons (if (and (equal s r) (equal (sym s) (sym r))) (len s) -1) acc)))))
+
+;; n strings of length k from fresh builders with junk strings between them, all kept.
+(def- many ((i i64) (n i64) (k i64) (junk (list str)) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    acc
+    (let* ((s (strbuf-to-str (fill (strbuf-new (fx+ 1 (fxand i 7))) 0 (fx+ k (fxand i 3)))))
+           (g (cons (cat "junk-" (str i)) (if (fx> (len junk) 6) nil junk))))
+      (many (fx+ i 1) n k g (cons s acc)))))
+
+;; Sum of the digests of a list of strings.
+(def- sum-digests ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (sum-digests (cdr xs) (fxand (fx+ (fx* acc 7) (digest (car xs) 0 3)) 1152921504606846975))))
+
+;; Ten bytes frozen out of a builder with 4 MiB of spare capacity, and the same after the builder is cleared.
+(def- tiny-in-big () -> list
+  (let* ((a (strbuf-to-str (fill (strbuf-new 4194304) 0 10)))
+         (b (strbuf-to-str (fill (strbuf-clear! (fill (strbuf-new 65536) 0 60000)) 0 11))))
+    (list a b (len a) (len b))))
+
+;; Push one value of width k (each width lowers to its own inline append).
+(def- push-k ((sb !strbuf) (k i64) (v i64)) -> !strbuf
+  (cond ((fx= k 1) (strbuf-push-byte! sb (fxand v 255)))
+        ((fx= k 2) (strbuf-push-u16! sb v))
+        ((fx= k 4) (strbuf-push-u32! sb v))
+        ((fx= k 7) (strbuf-push-u56! sb v))
+        (t (strbuf-push-u64! sb v))))
+
+;; n appends of width k into a builder that starts with room for 1 byte, string garbage every 16 appends.
+(def- grow ((sb !strbuf) (i i64) (n i64) (k i64) (junk (list str))) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((g (if (fx= (fxand i 15) 0) (cons (cat "g" (str i)) (if (fx> (len junk) 4) nil junk)) junk)))
+      (grow (push-k sb k (fx- (fx* i 1180591620717411) 13)) (fx+ i 1) n k g))))
+
+;; Tight append loops, one inline append each: after the first in-place append the loop-carried flag skips the
+;; sandbox and ownership checks; a growth append (the cold call) clears it again.
+(def- tb ((sb !strbuf) (i i64) (n i64)) -> !strbuf (if (fx>= i n) sb (tb (strbuf-push-byte! sb (fxand (fx* i 7) 255)) (fx+ i 1) n)))
+(def- t16 ((sb !strbuf) (i i64) (n i64)) -> !strbuf (if (fx>= i n) sb (t16 (strbuf-push-u16! sb (fx* i 40503)) (fx+ i 1) n)))
+(def- t32 ((sb !strbuf) (i i64) (n i64)) -> !strbuf (if (fx>= i n) sb (t32 (strbuf-push-u32! sb (fx* i 2654435761)) (fx+ i 1) n)))
+(def- t56 ((sb !strbuf) (i i64) (n i64)) -> !strbuf (if (fx>= i n) sb (t56 (strbuf-push-u56! sb (fx* i 72057594037)) (fx+ i 1) n)))
+(def- t64 ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb (t64 (strbuf-push-u64! sb (fx- 0 (fx* i 1180591620717411))) (fx+ i 1) n)))
+
+;; A tight loop that allocates a string every 16th iteration: the allocation (a GC safepoint that can move the
+;; builder) clears the flag, so the next append checks again.
+(def- tg ((sb !strbuf) (i i64) (n i64) (junk (list str))) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((j (if (fx= (fxand i 15) 0) (cons (cat "g" (str i)) (if (fx> (len junk) 4) nil junk)) junk)))
+      (tg (strbuf-push-u56! (strbuf-push-byte! sb (fxand i 127)) (fx* i 72057594037)) (fx+ i 1) n j))))
+
+;; Length and digest of a frozen string.
+(def- ld ((s str)) -> (list i64) (list (len s) (digest s 0 7)))
+
+;; Every width as a grow run (through push-k) and a tight run, each starting with a builder too small for it.
+(def- runs () -> list
+  (list (ld (strbuf-to-str (grow (strbuf-new 1) 0 700 1 nil))) (ld (strbuf-to-str (grow (strbuf-new 1) 0 700 2 nil)))
+        (ld (strbuf-to-str (grow (strbuf-new 1) 0 700 4 nil))) (ld (strbuf-to-str (grow (strbuf-new 1) 0 700 7 nil)))
+        (ld (strbuf-to-str (grow (strbuf-new 1) 0 700 8 nil)))
+        (ld (strbuf-to-str (tb (strbuf-new 3) 0 900))) (ld (strbuf-to-str (t16 (strbuf-new 3) 0 900)))
+        (ld (strbuf-to-str (t32 (strbuf-new 3) 0 900))) (ld (strbuf-to-str (t56 (strbuf-new 3) 0 900)))
+        (ld (strbuf-to-str (t64 (strbuf-new 3) 0 900))) (ld (strbuf-to-str (tg (strbuf-new 2) 0 1500 nil)))))
+
+;; A failing append inside xa-try leaves the builder's earlier bytes intact.
+(def- try-intact () !try
+  (let* ((sb (fill (strbuf-new 8) 0 6))
+         (e1 (xa-try (lambda () (strbuf-push-slice! sb "abc" 2 9))))
+         (e2 (xa-try (lambda () (strbuf-push-backref! sb 99 3))))
+         (e3 (xa-try (lambda () (strbuf-new 300000000)))))
+    (list e1 e2 e3 (strbuf-to-str sb))))
+
+;; Freezes inside with-arena, xa-try, par-let and pmap-vec.
+(def- regions () !try
+  (list (with-arena (strbuf-to-str (fill (strbuf-new 64) 0 21)))
+        (xa-try (lambda () (strbuf-to-str (fill (strbuf-new 16) 0 5))))
+        (xa-try (lambda () (let ((s (strbuf-to-str (fill (strbuf-new 16) 0 3)))) (error (cat "boom " s)))))
+        (par-let ((a (strbuf-to-str (fill (strbuf-new 32) 0 11)))
+                  (b (strbuf-to-str (fill (strbuf-new 32) 0 13))))
+          (cat a b))
+        (let ((v (pmap-vec (lambda (k) (strbuf-to-str (fill (strbuf-new 8) 0 k))) (vec 1 2 17 40))))
+          (list (at v 0) (at v 1) (at v 2) (len (at v 3))))))
+
+;; Review loops (424d72ff): each trip appends to its first container and passes the second one back in as the next
+;; first container, so a flag must never carry a proof of the old binding across the back edge.
+(def- swap-sb ((sb !strbuf) (other !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 3) sb (let (((p !strbuf) (strbuf-push-byte! sb (fx+ 65 i)))) (swap-sb other p (fx+ i 1)))))
+(def- swap-vec ((v !i64-vec) (w !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 3) v (let (((p !i64-vec) (i64-vec-set v 0 (fx+ i 7)))) (swap-vec w p (fx+ i 1)))))
+(def- inner-join ((sb !strbuf) (other !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 3)
+    sb
+    (let (((q !strbuf) (if (fx= (fxand i 1) 0) (strbuf-push-byte! sb 65) (strbuf-push-byte! sb 66))))
+      (inner-join other q (fx+ i 1)))))
+
+;; The review loops inside with-arena with a large pre-arena second container, and a freeze whose capacity stays live.
+(def- review () -> list
+  (let* (((pre !strbuf) (strbuf-push-str! (strbuf-new 70000) "ORIG"))
+         ((pre2 !strbuf) (strbuf-push-str! (strbuf-new 70000) "PRE"))
+         ((pv !i64-vec) (i64-vec-make 9000 3))
+         (a (with-arena (strbuf-to-str (swap-sb (strbuf-new 8) pre 0))))
+         (b (with-arena (strbuf-to-str (inner-join (strbuf-new 8) pre2 0))))
+         (v (with-arena (swap-vec (i64-vec-make 4 0) pv 0)))
+         (n 16)
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new n) "hello")))
+    (list a b (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-len v) (strbuf-to-str sb) n)))
+
+(def main () !try
+  (let ((xs (many 0 3000 20 nil nil)))
+    (list (borrow-then-push 5) (twice (fill (strbuf-new 8) 0 4)) (snap-len (fill (strbuf-new 8) 0 6))
+          (keep-loop (fill (strbuf-new 8) 0 2) 0 nil) (branchy (fill (strbuf-new 8) 0 3) 0)
+          (branchy (fill (strbuf-new 8) 0 3) 1) (lens 0 nil)
+          (strbuf-to-str (fill (strbuf-new 32) 0 32)) (strbuf-to-str (strbuf-new 4))
+          (len xs) (sum-digests xs 1) (tiny-in-big)
+          (runs)
+          (try-intact) (regions) (review))))

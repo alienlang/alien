@@ -1,0 +1,362 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; rev-3 R5-H1: recv-match :when guards must track message identity, not value, when a guard's nested receive pulls
+;; mailbox messages into the stash. Each duplicate-symbol (or fixnum/nil) case runs next to its unique box twin
+;; `(cons 'a id)`; both must give the same outcome (dup results are the box results with the ids dropped).
+
+;; Counter actor returning monotonically increasing call indices; sends 'noise first when the call index equals `at`.
+(def r8-counter ((n i64) (at i64)) !actors
+  (recv-match
+    ((cons 'next pid) (if (= n at) (send pid 'noise) nil) (send pid (cons 'cnt n)) (r8-counter (+ n 1) at))
+    ((cons 'get pid) (send pid (cons 'total n)))
+    ('stop nil)))
+
+;; Synchronous RPC to the counter; its nested recv-match rebuilds the caller's stash around the guard's view.
+(def r8-ask ((cpid pid)) !actors
+  (send cpid (cons 'next (self)))
+  (recv-match ((cons 'cnt n) n)))
+
+;; Drains all immediately available messages in FIFO order.
+(def r8-drain (acc) !actors
+  (let ((got (recv-timeout 0)))
+    (if (null got) (reverse acc) (r8-drain (cons (cdr got) acc)))))
+
+;; Asks the counter for its call total, after draining.
+(def r8-total ((cpid pid)) !actors
+  (send cpid (cons 'get (self)))
+  (recv-match ((cons 'total n) n)))
+
+;; Message lost: the guard pops the peeked 1st 'a, then a nested recv-match stashes the 2nd 'a; it must survive.
+(def r8-lost-dup ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (r (recv-match
+              ('a :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) t) 'matched)
+              ((:after 100) 'timeout))))
+    (send parent (list 'lost-dup r (r8-drain nil)))))
+
+;; Box twin of `r8-lost-dup`.
+(def r8-lost-box ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me (cons 'a 1)))
+         (_2 (send me (cons 'a 2)))
+         (r (recv-match
+              ((cons 'a _) :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) t) 'matched)
+              ((:after 100) 'timeout))))
+    (send parent (list 'lost-box r (r8-drain nil)))))
+
+;; Untested message: the 1st guard run pops the peeked 'a; the 2nd 'a (stashed by the RPC) must still be tested.
+(def r8-untested-dup ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 -1)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (r (recv-match
+              ('a :when (if (= (r8-ask cpid) 0) (progn (recv) nil) t) 'matched-2nd)
+              ((:after 100) 'timeout)))
+         (rem (r8-drain nil)))
+    (send parent (list 'untested-dup r rem (r8-total cpid)))))
+
+;; Box twin of `r8-untested-dup`.
+(def r8-untested-box ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 -1)))
+         (_1 (send me (cons 'a 1)))
+         (_2 (send me (cons 'a 2)))
+         (r (recv-match
+              ((cons 'a _) :when (if (= (r8-ask cpid) 0) (progn (recv) nil) t) 'matched-2nd)
+              ((:after 100) 'timeout)))
+         (rem (r8-drain nil)))
+    (send parent (list 'untested-box r rem (r8-total cpid)))))
+
+;; R2-04 Case B with three 'a and a 'noise arriving during the 2nd RPC: the 3rd 'a must be tested and matched.
+(def r8-case-b-dup ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 1)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (_3 (send me 'a))
+         (r (recv-match
+              ('a :when (let ((k (r8-ask cpid))) (cond ((= k 0) nil) ((= k 1) (progn (recv) nil)) (t t)))
+                  'matched-on-3rd)
+              ((:after 100) 'timeout)))
+         (rem (r8-drain nil)))
+    (send parent (list 'case-b-dup r rem (r8-total cpid)))))
+
+;; Box twin of `r8-case-b-dup`.
+(def r8-case-b-box ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 1)))
+         (_1 (send me (cons 'a 1)))
+         (_2 (send me (cons 'a 2)))
+         (_3 (send me (cons 'a 3)))
+         (r (recv-match
+              ((cons 'a _) :when (let ((k (r8-ask cpid))) (cond ((= k 0) nil) ((= k 1) (progn (recv) nil)) (t t)))
+                  'matched-on-3rd)
+              ((:after 100) 'timeout)))
+         (rem (r8-drain nil)))
+    (send parent (list 'case-b-box r rem (r8-total cpid)))))
+
+;; Same as `r8-untested-dup` without :after: mistaking the 2nd 'a for the stolen 1st would block forever.
+(def r8-no-after-dup ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 -1)))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (r (recv-match ('a :when (if (= (r8-ask cpid) 0) (progn (recv) nil) t) 'matched-2nd)))
+         (rem (r8-drain nil)))
+    (send cpid 'stop)
+    (send parent (list 'no-after-dup r rem))))
+
+;; Box twin of `r8-no-after-dup`.
+(def r8-no-after-box ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 -1)))
+         (_1 (send me (cons 'a 1)))
+         (_2 (send me (cons 'a 2)))
+         (r (recv-match ((cons 'a _) :when (if (= (r8-ask cpid) 0) (progn (recv) nil) t) 'matched-2nd)))
+         (rem (r8-drain nil)))
+    (send cpid 'stop)
+    (send parent (list 'no-after-box r rem))))
+
+;; Stolen message: a falsy guard that popped the peeked 'a must not offer it to the next arm.
+(def r8-next-arm-dup ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (r (recv-match
+              ('a :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) nil) 'arm0)
+              ('a 'arm1)
+              ((:after 0) 'timeout))))
+    (send parent (list 'next-arm-dup r (r8-drain nil)))))
+
+;; Box twin of `r8-next-arm-dup`.
+(def r8-next-arm-box ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me (cons 'a 1)))
+         (_2 (send me (cons 'a 2)))
+         (r (recv-match
+              ((cons 'a _) :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) nil) 'arm0)
+              ((cons 'a _) 'arm1)
+              ((:after 0) 'timeout))))
+    (send parent (list 'next-arm-box r (r8-drain nil)))))
+
+;; Fixnum and nil duplicates: the same lost-message and next-arm shapes with `eq` immediates other than symbols.
+(def r8-imm-dup ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me 7))
+         (_2 (send me 7))
+         (r1 (recv-match
+               (7 :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) t) 'matched)
+               ((:after 0) 'timeout)))
+         (rem1 (r8-drain nil))
+         (_3 (send me nil))
+         (_4 (send me nil))
+         (r2 (recv-match
+               (nil :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) nil) 'arm0)
+               (nil 'arm1)
+               ((:after 0) 'timeout)))
+         (rem2 (r8-drain nil)))
+    (send parent (list 'imm-dup r1 rem1 r2 rem2))))
+
+;; Box twin of `r8-imm-dup`.
+(def r8-imm-box ((parent pid)) !actors
+  (let* ((me (self))
+         (_1 (send me (cons 7 1)))
+         (_2 (send me (cons 7 2)))
+         (r1 (recv-match
+               ((cons 7 _) :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) t) 'matched)
+               ((:after 0) 'timeout)))
+         (rem1 (r8-drain nil))
+         (_3 (send me (cons nil 3)))
+         (_4 (send me (cons nil 4)))
+         (r2 (recv-match
+               ((cons nil _) :when (progn (recv) (recv-match ('zz 'never) ((:after 0) nil)) nil) 'arm0)
+               ((cons nil _) 'arm1)
+               ((:after 0) 'timeout)))
+         (rem2 (r8-drain nil)))
+    (send parent (list 'imm-box r1 rem1 r2 rem2))))
+
+;; Three nested guard levels: on the 2nd outer 'a an innermost guard (after RPC stash rebuilds) pops a skipped 'a, the
+;; middle arm consumes 'b, and the outer peeked 'a must stay tested in place rather than be confused with its twins.
+(def r8-deep-dup ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 -1)))
+         (_1 (send me 'a))
+         (_2 (send me 'b))
+         (_3 (send me 'go))
+         (_4 (send me 'a))
+         (_5 (send me 'a))
+         (_g (recv-match ('go 'ok)))
+         (r (recv-match
+              ('a :when (let ((k (r8-ask cpid)))
+                          (and (> k 0)
+                               (recv-match
+                                 ('b :when (recv-match
+                                             ('a :when (progn (r8-ask cpid) (recv) t) 'inner)
+                                             ((:after 0) nil))
+                                     t)
+                                 ((:after 0) nil))
+                               nil))
+                  'outer)
+              ((:after 0) 'timeout)))
+         (rem (r8-drain nil)))
+    (send parent (list 'deep-dup r rem (r8-total cpid)))))
+
+;; Box twin of `r8-deep-dup`.
+(def r8-deep-box ((parent pid)) !actors
+  (let* ((me (self))
+         (cpid (spawn r8-counter (list 0 -1)))
+         (_1 (send me (cons 'a 1)))
+         (_2 (send me (cons 'b 2)))
+         (_3 (send me 'go))
+         (_4 (send me (cons 'a 3)))
+         (_5 (send me (cons 'a 4)))
+         (_g (recv-match ('go 'ok)))
+         (r (recv-match
+              ((cons 'a _) :when (let ((k (r8-ask cpid)))
+                                   (and (> k 0)
+                                        (recv-match
+                                          ((cons 'b _) :when (recv-match
+                                                               ((cons 'a _) :when (progn (r8-ask cpid) (recv) t) 'inner)
+                                                               ((:after 0) nil))
+                                           t)
+                                          ((:after 0) nil))
+                                        nil))
+                           'outer)
+              ((:after 0) 'timeout)))
+         (rem (r8-drain nil)))
+    (send parent (list 'deep-box r rem (r8-total cpid)))))
+
+;; xa-try unwinds: an error escaping a nested guard (after it popped a duplicate) and an error escaping the outer
+;; guard itself must leave every remaining duplicate exactly once, in FIFO order.
+(def r8-unwind-dup ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (_1 (send me 'a))
+         (_2 (send me 'a))
+         (_3 (send me 'a))
+         (r1 (recv-match
+               ('a :when (progn
+                           (xa-try (lambda ()
+                                     (recv-match
+                                       ('a :when (progn (recv) (error "inner")) 'never)
+                                       ((:after 0) nil))))
+                           (recv-match ('zz 'never) ((:after 0) nil))
+                           nil)
+                   'never-outer)
+               ((:after 0) 'timeout)))
+         (rem1 (r8-drain nil))
+         (_4 (send me 'a))
+         (_5 (send me 'b))
+         (_6 (send me 'a))
+         (r2 (xa-try (lambda ()
+                       (recv-match
+                         ('b :when (progn (recv) (error "outer")) 'never-b)
+                         ((:after 0) 'timeout)))))
+         (rem2 (r8-drain nil)))
+    (send parent (list 'unwind-dup r1 rem1 (vec-ref r2 1) rem2))))
+
+;; Box twin of `r8-unwind-dup`.
+(def r8-unwind-box ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (_1 (send me (cons 'a 1)))
+         (_2 (send me (cons 'a 2)))
+         (_3 (send me (cons 'a 3)))
+         (r1 (recv-match
+               ((cons 'a _) :when (progn
+                                    (xa-try (lambda ()
+                                              (recv-match
+                                                ((cons 'a _) :when (progn (recv) (error "inner")) 'never)
+                                                ((:after 0) nil))))
+                                    (recv-match ('zz 'never) ((:after 0) nil))
+                                    nil)
+                   'never-outer)
+               ((:after 0) 'timeout)))
+         (rem1 (r8-drain nil))
+         (_4 (send me (cons 'a 4)))
+         (_5 (send me (cons 'b 5)))
+         (_6 (send me (cons 'a 6)))
+         (r2 (xa-try (lambda ()
+                       (recv-match
+                         ((cons 'b _) :when (progn (recv) (error "outer")) 'never-b)
+                         ((:after 0) 'timeout)))))
+         (rem2 (r8-drain nil)))
+    (send parent (list 'unwind-box r1 rem1 (vec-ref r2 1) rem2))))
+
+;; An xa-try that aborts a nested recv-match inside a guard (its own guard raises at once) leaves the stash rebuilt
+;; around the peeked message; the outer truthy guard must still consume exactly that message (box twin too).
+(def r8-abort-dup ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (_1 (send me 'c))
+         (_2 (send me 'c))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (r (recv-match
+              ('c :when (progn
+                          (xa-try (lambda () (recv-match (x :when (error "abort") 'never) ((:after 0) nil))))
+                          t)
+                  'matched)
+              ((:after 0) 'timeout))))
+    (send parent (list 'abort-dup r (r8-drain nil)))))
+
+;; Box twin of `r8-abort-dup` (fa7f497 duplicated the consumed box here as well).
+(def r8-abort-box ((parent pid)) (!actors !try)
+  (let* ((me (self))
+         (_1 (send me (cons 'c 1)))
+         (_2 (send me (cons 'c 2)))
+         (_g (send me 'go))
+         (_w (recv-match ('go 'ok)))
+         (r (recv-match
+              ((cons 'c _) :when (progn
+                                   (xa-try (lambda () (recv-match (x :when (error "abort") 'never) ((:after 0) nil))))
+                                   t)
+                  'matched)
+              ((:after 0) 'timeout))))
+    (send parent (list 'abort-box r (r8-drain nil)))))
+
+;; Unwraps `recv-timeout` results into case reports, marking a missing report as `hang`.
+(def r8-reports (rs acc)
+  (if (null rs)
+    (reverse acc)
+    (r8-reports (cdr rs) (cons (if (null (car rs)) 'hang (cdr (car rs))) acc))))
+
+;; Runs every duplicate case next to its box twin, each in its own actor (5 s budget per case, `hang` when exceeded).
+(def main () (!actors !try)
+  (let* ((me (self))
+         (_1 (spawn r8-lost-dup (list me)))
+         (r1 (recv-timeout 5000))
+         (_2 (spawn r8-lost-box (list me)))
+         (r2 (recv-timeout 5000))
+         (_3 (spawn r8-untested-dup (list me)))
+         (r3 (recv-timeout 5000))
+         (_4 (spawn r8-untested-box (list me)))
+         (r4 (recv-timeout 5000))
+         (_5 (spawn r8-case-b-dup (list me)))
+         (r5 (recv-timeout 5000))
+         (_6 (spawn r8-case-b-box (list me)))
+         (r6 (recv-timeout 5000))
+         (_7 (spawn r8-no-after-dup (list me)))
+         (r7 (recv-timeout 5000))
+         (_8 (spawn r8-no-after-box (list me)))
+         (r8 (recv-timeout 5000))
+         (_9 (spawn r8-next-arm-dup (list me)))
+         (r9 (recv-timeout 5000))
+         (_10 (spawn r8-next-arm-box (list me)))
+         (r10 (recv-timeout 5000))
+         (_11 (spawn r8-imm-dup (list me)))
+         (r11 (recv-timeout 5000))
+         (_12 (spawn r8-imm-box (list me)))
+         (r12 (recv-timeout 5000))
+         (_13 (spawn r8-deep-dup (list me)))
+         (r13 (recv-timeout 5000))
+         (_14 (spawn r8-deep-box (list me)))
+         (r14 (recv-timeout 5000))
+         (_15 (spawn r8-unwind-dup (list me)))
+         (r15 (recv-timeout 5000))
+         (_16 (spawn r8-unwind-box (list me)))
+         (r16 (recv-timeout 5000))
+         (_17 (spawn r8-abort-dup (list me)))
+         (r17 (recv-timeout 5000))
+         (_18 (spawn r8-abort-box (list me)))
+         (r18 (recv-timeout 5000)))
+    (r8-reports (list r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18) nil)))

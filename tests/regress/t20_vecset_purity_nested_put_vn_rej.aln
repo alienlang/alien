@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k
+;; T20 vec-set purity (review): a map value join of an obligated vector with a fixed-length vector inside a pair keeps the obligation.
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+;; Entry point running the laundering attempt.
+(def main () -> i64 (!io !dyn)
+  (let* ((v1 (vec-set (vec 1 "a") 0 pure-g))
+         (v2 (vec-make 2 0))
+         (m0 (put (make-map) 1 (cons pure-g v1)))
+         (m1 (put m0 2 (cons pure-g v2))))
+    (funcall (at (cdr (get m1 1)) 0) io-cb)))

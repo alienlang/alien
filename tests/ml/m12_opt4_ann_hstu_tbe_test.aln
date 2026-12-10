@@ -1,0 +1,701 @@
+;;; tests/ml/m12_opt4_ann_hstu_tbe_test.aln -- ML-OPT4 regression, determinism, and ISA parity suite
+;;;
+;;; Verifies bit-exact AVX-512 vs scalar (-mno-avx512f) and 1T vs 8T parity across all optimized
+;;; paths in ext/ml/rt_ann_ops.h, ext/ml/rt_hstu_ops.h, and ext/ml/rt_tbe_ops.h, plus edge cases
+;;; (non-multiple dims, causal Inf isolation, extreme quant ranges, CSR bounds, active_handles==0).
+;;;
+;;; Run: build/alien -O1 --lib-dir lib --file tests/ml/m12_opt4_ann_hstu_tbe_test.aln --run main
+;;; Optional env: ALIEN_ML_RT_BIN=<daemon> (e.g. ASan+UBSan or TSan build).
+
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+(import ml.tbe_rt :as tbrt)
+
+;; ---------------------------------------------------------------------------
+;; Assertions, deterministic data generators, and daemon lifecycle helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) or aborts with a descriptive test label.
+(def- assert-ok ((label str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "OPT4 FAIL [" label "]: " (format-sexp res)))))
+
+;; Asserts that res is an (err . msg) whose message contains needle.
+(def- assert-err ((label str) (res any) (needle str)) -> bool
+  (if (and (pairp res) (eq (car res) 'err))
+    (if (or (equal needle "") (not (null (string-find (str (cdr res)) needle 0))))
+      t
+      (error (cat "OPT4 FAIL [" label "]: expected '" needle "' in " (str (cdr res)))))
+    (error (cat "OPT4 FAIL [" label "]: expected err, got " (format-sexp res)))))
+
+;; Asserts that a boolean predicate holds.
+(def- assert-true ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "OPT4 FAIL [" label "]"))))
+
+;; Asserts exact equality between two values.
+(def- assert-eq ((label str) (want any) (got any)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "OPT4 FAIL [" label "]: want=" (format-sexp want) " got=" (format-sexp got)))))
+
+;; Computes the absolute value of an f64.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Computes max absolute diff between two f32-vecs and fails on non-finite values.
+(def- max-diff-f32v-loop ((label str) (a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let* ((x (f32-vec-ref a i))
+           (y (f32-vec-ref b i))
+           (d (f64-abs (f64- x y))))
+      (if (or (not (f64= x x)) (not (f64= y y)) (f64> d 1e30))
+        (error (cat "OPT4 FAIL [" label "]: non-finite or huge diff at i=" (str i) " x=" (str x) " y=" (str y)))
+        (max-diff-f32v-loop label a b (fx+ i 1) n (if (f64> d best) d best))))))
+
+;; Computes max absolute diff between two equal-length f32-vecs.
+(def- max-diff-f32v ((label str) (a f32-vec) (b f32-vec)) -> f64
+  (let ((na (f32-vec-len a)) (nb (f32-vec-len b)))
+    (if (not (fx= na nb))
+      (error (cat "OPT4 FAIL [" label "]: len mismatch " (str na) " vs " (str nb)))
+      (max-diff-f32v-loop label a b 0 na 0.0))))
+
+;; Returns true iff x is IEEE-754 negative zero (-0.0).
+(def- f64-is-neg-zero ((x f64)) -> bool
+  (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+
+;; Asserts exact bit-level equality between two f32-vecs (also catching -0.0 vs +0.0 and NaNs).
+(def- assert-f32v-exact-loop ((label str) (a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((va (f32-vec-ref a i))
+          (vb (f32-vec-ref b i)))
+      (if (and (equal va vb) (eq (f64-is-neg-zero va) (f64-is-neg-zero vb)))
+        (assert-f32v-exact-loop label a b (fx+ i 1) n)
+        (error (cat "OPT4 FAIL [" label "]: bit mismatch at i=" (str i)
+                    " a=" (str va) " (neg0=" (str (f64-is-neg-zero va)) ")"
+                    " b=" (str vb) " (neg0=" (str (f64-is-neg-zero vb)) ")"))))))
+
+;; Checks length and exact bit equality of two f32-vecs.
+(def- assert-f32v-exact ((label str) (a f32-vec) (b f32-vec)) -> bool
+  (let ((na (f32-vec-len a)) (nb (f32-vec-len b)))
+    (if (not (fx= na nb))
+      (error (cat "OPT4 FAIL [" label "]: f32-vec len " (str na) " vs " (str nb)))
+      (assert-f32v-exact-loop label a b 0 na))))
+
+;; Asserts exact equality of two i64-vecs.
+(def- assert-i64v-exact-loop ((label str) (a i64-vec) (b i64-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (i64-vec-ref a i) (i64-vec-ref b i))
+     (assert-i64v-exact-loop label a b (fx+ i 1) n))
+    (t
+     (error (cat "OPT4 FAIL [" label "]: i64 mismatch at i=" (str i)
+                 " a=" (str (i64-vec-ref a i)) " b=" (str (i64-vec-ref b i)))))))
+
+;; Checks length and exact equality of two i64-vecs.
+(def- assert-i64v-exact ((label str) (a i64-vec) (b i64-vec)) -> bool
+  (let ((na (i64-vec-len a)) (nb (i64-vec-len b)))
+    (if (not (fx= na nb))
+      (error (cat "OPT4 FAIL [" label "]: i64-vec len " (str na) " vs " (str nb)))
+      (assert-i64v-exact-loop label a b 0 na))))
+
+;; Advances deterministic 31-bit LCG state.
+(def- lcg-next ((st i64)) -> i64
+  (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+
+;; Builds a deterministic f32 list of length n in [-amp, amp].
+(def- det-f32-list-loop ((i i64) (n i64) (st i64) (amp f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((st1 (lcg-next st))
+           (u (f64- (f64/ (f64 (fxand (fxshr st1 8) 65535)) 32768.0) 1.0))
+           (v (num/f32-round (f64* u amp))))
+      (det-f32-list-loop (fx+ i 1) n st1 amp (cons v acc)))))
+
+;; Builds a deterministic f32-vec of cnt elements.
+(def- det-f32-vec ((cnt i64) (seed i64) (amp f64)) -> f32-vec
+  (f32-vec-from-list (det-f32-list-loop 0 cnt seed amp nil)))
+
+;; Extracts a key=val field from INFO reply map.
+(def- info-field! ((sess rt/RtSession) (key str)) -> str (!io !net !try)
+  (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) key ""))
+
+;; Verifies that a daemon session has zero leaked handles.
+(def- assert-no-leaks! ((label str) (sess rt/RtSession)) -> bool (!io !net !try)
+  (assert-eq (cat label " active_handles") "0" (info-field! sess "active_handles")))
+
+;; Starts a daemon binary via a tiny shell wrapper setting env-assigns (e.g. ALIEN_ML_THREADS=8).
+(def- start-daemon-env! ((rt-bin str) (tmpdir str) (tag str) (env-assigns str)) -> rt/RtSession (!io !fs !fs-ro !net !exec !try)
+  (let* ((wpath (sh/path-join tmpdir (cat "wrap_" tag ".sh")))
+         (body (cat "#!/bin/sh\nexec env " env-assigns " \"" rt-bin "\" \"$@\"\n"))
+         (_wr (write-file wpath body))
+         (_ch (sh/exec-cmd (list "chmod" "+x" wpath) "")))
+    (assert-ok (cat "rt-start " tag) (rt/rt-start wpath "cpu"))))
+
+;; Compiles ext/ml/alien_ml_rt.c with explicit flags into out-path.
+(def- build-rt-with-flags! ((out-path str) (extra-flags (list str))) -> str (!fs-ro !exec)
+  (let* ((cc (let ((g (sh/which "gcc"))) (if (null g) (sh/which "cc") g)))
+         (_ck (if (null cc) (error "OPT4 FAIL: no C compiler found") nil))
+         (argv (append (list cc "-std=c11")
+                       (append extra-flags
+                               (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                     "ext/ml/alien_ml_rt.c" "-o" out-path "-pthread" "-ldl" "-lm"))))
+         (res (sh/exec-cmd argv "")))
+    (if (fx= (at res 0) 0)
+      out-path
+      (error (cat "OPT4 FAIL: compile " out-path " failed: " (at res 2))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: ANN (Flat multi-query, IVF-Flat, IVF-PQ train/add/search, HNSW)
+;; ---------------------------------------------------------------------------
+
+;; Runs Flat search on one session and returns (cons dists-f32v labels-i64v).
+(def- ann-flat-run! ((sess rt/RtSession) (metric sym) (d i64) (n i64) (x f32-vec)
+                     (ids (? i64-vec)) (q f32-vec) (nq i64) (k i64)
+                     (flt (? (list i64))) (fbits i64)) -> (pair f32-vec i64-vec) (!io !fs !fs-ro !net !try)
+  (let* ((idx (assert-ok "flat create" (art/ann-rt-create sess (ann/ann-flat-spec metric d))))
+         (_a (assert-ok "flat add" (art/ann-rt-add-vecs sess idx x n ids)))
+         (fh (if (null flt) nil (assert-ok "flat flt" (art/ann-rt-upload-bitmap sess flt fbits))))
+         (res (assert-ok "flat search" (art/ann-rt-search-vecs sess idx q nq (ann/ann-search-params k 1 16 0) fh nil)))
+         (_ff (if (null fh) nil (assert-ok "flat free flt" (rt/rt-free sess fh))))
+         (_fi (assert-ok "flat free" (art/ann-rt-free sess idx))))
+    res))
+
+;; Runs IVF-Flat or IVF-PQ train+add+search on one session and returns (list centroids codebooks dists labels).
+(def- ann-ivf-run! ((sess rt/RtSession) (spec ann/AnnSpec) (n i64) (x f32-vec) (q f32-vec) (nq i64)
+                    (k i64) (nprobe i64) (rerank i64) (has-pq bool)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((idx (assert-ok "ivf create" (art/ann-rt-create sess spec)))
+         (_tr (assert-ok "ivf train" (art/ann-rt-train-vecs sess idx x n)))
+         (_ad (assert-ok "ivf add" (art/ann-rt-add-vecs sess idx x n nil)))
+         (ch (assert-ok "ivf exp c" (art/ann-rt-export sess idx 'centroids)))
+         (cc (assert-ok "dl c" (rt/rt-download-f32 sess ch)))
+         (_fc (assert-ok "free c" (rt/rt-free sess ch)))
+         (cb (if has-pq
+               (let* ((bh (assert-ok "pq exp cb" (art/ann-rt-export sess idx 'codebook)))
+                      (v (assert-ok "dl cb" (rt/rt-download-f32 sess bh)))
+                      (_fb (assert-ok "free cb" (rt/rt-free sess bh))))
+                 v)
+               (det-f32-vec 1 1 0.0)))
+         (res (assert-ok "ivf search" (art/ann-rt-search-vecs sess idx q nq (ann/ann-search-params k nprobe 16 rerank) nil nil)))
+         (_fi (assert-ok "ivf free" (art/ann-rt-free sess idx))))
+    (list cc cb (car res) (cdr res))))
+
+;; Runs HNSW build, save, and search on one session; returns (list file-bytes dists labels).
+(def- ann-hnsw-run! ((sess rt/RtSession) (metric sym) (d i64) (n i64) (x f32-vec) (q f32-vec) (nq i64)
+                     (k i64) (ef i64) (save-path str)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((idx (assert-ok "hnsw create" (art/ann-rt-create sess (ann/ann-hnsw-spec metric d 8 32 777))))
+         (_ad (assert-ok "hnsw add" (art/ann-rt-add-vecs sess idx x n nil)))
+         (_sv (assert-ok "hnsw save" (art/ann-rt-save sess idx save-path)))
+         (res (assert-ok "hnsw search" (art/ann-rt-search-vecs sess idx q nq (ann/ann-search-params k 1 ef 0) nil nil)))
+         (_fi (assert-ok "hnsw free" (art/ann-rt-free sess idx))))
+    (list (read-file save-path) (car res) (cdr res))))
+
+;; Builds an unsorted custom i64-vec of n ids to exercise tie-breaking and unsorted HNSW/Flat paths.
+(def- make-unsorted-ids-loop ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (make-unsorted-ids-loop (fx+ i 1) n (cons (fx+ 1000 (fxmod (fx* i 37) n)) acc))))
+
+;; Gate 1: verifies ANN Flat/IVF-Flat/IVF-PQ/HNSW bit-exactness across AVX-512 vs scalar and 1T vs 8T.
+(def- gate1-ann! ((s-opt8 rt/RtSession) (s-opt1 rt/RtSession) (s-sca rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !try)
+  (print "[Gate 1] ANN AVX-512 vs scalar & 1T vs 8T bit-exact parity (Flat, IVF-Flat, IVF-PQ, HNSW)...")
+  ;; 1a. Multi-query Flat (L2 & IP, n=135 non-mult-16, d=35 odd, nq in {1, 7, 8, 17}, unsorted ids + filter)
+  (let* ((n 135)
+         (d 35)
+         (x (det-f32-vec (fx* n d) 101 1.5))
+         (q17 (det-f32-vec (fx* 17 d) 202 1.5))
+         (ids (i64-vec-from-list (make-unsorted-ids-loop 0 n nil)))
+         (flt (list 1001 1005 1011 1017 1023 1029 1035 1041 1047 1053 1059 1065 1071))
+         (r-opt-l2 (ann-flat-run! s-opt8 'l2 d n x ids q17 17 5 flt 1200))
+         (r-sca-l2 (ann-flat-run! s-sca 'l2 d n x ids q17 17 5 flt 1200))
+         (r-opt-ip (ann-flat-run! s-opt8 'ip d n x nil q17 17 5 nil 0))
+         (r-sca-ip (ann-flat-run! s-sca 'ip d n x nil q17 17 5 nil 0))
+         (q8 (det-f32-vec (fx* 8 d) 209 1.5))
+         (r-opt-q8 (ann-flat-run! s-opt8 'l2 d n x nil q8 8 4 nil 0))
+         (r-opt1-q8 (ann-flat-run! s-opt1 'l2 d n x nil q8 8 4 nil 0)))
+    (assert-f32v-exact "flat l2 d35 opt vs sca dist" (car r-opt-l2) (car r-sca-l2))
+    (assert-i64v-exact "flat l2 d35 opt vs sca ids" (cdr r-opt-l2) (cdr r-sca-l2))
+    (assert-f32v-exact "flat ip d35 opt vs sca dist" (car r-opt-ip) (car r-sca-ip))
+    (assert-i64v-exact "flat ip d35 opt vs sca ids" (cdr r-opt-ip) (cdr r-sca-ip))
+    (assert-f32v-exact "flat l2 q8 8T vs 1T dist" (car r-opt-q8) (car r-opt1-q8))
+    (assert-i64v-exact "flat l2 q8 8T vs 1T ids" (cdr r-opt-q8) (cdr r-opt1-q8)))
+  ;; 1b. IVF-Flat & IVF-PQ (n=400, d=64, nlist=19 non-mult-16, M=8, nprobe=7, rerank=20, nq=16 -> coarse_q8 + pq_lut_4)
+  (let* ((n 400) (d 64) (nq 16)
+         (x (det-f32-vec (fx* n d) 303 1.2))
+         (q (det-f32-vec (fx* nq d) 404 1.2))
+         (sf-l2 (ann/ann-ivf-flat-spec 'l2 d 19 42 5))
+         (sp-l2 (ann/ann-ivf-pq-spec 'l2 d 19 8 t 42 5))
+         (sp-ip (ann/ann-ivf-pq-spec 'ip d 19 8 t 42 5)))
+    (let ((o8 (ann-ivf-run! s-opt8 sf-l2 n x q nq 6 7 0 nil))
+          (o1 (ann-ivf-run! s-opt1 sf-l2 n x q nq 6 7 0 nil))
+          (sc (ann-ivf-run! s-sca sf-l2 n x q nq 6 7 0 nil)))
+      (assert-f32v-exact "ivf-flat cent opt8 vs sca" (at o8 0) (at sc 0))
+      (assert-f32v-exact "ivf-flat dist opt8 vs sca" (at o8 2) (at sc 2))
+      (assert-i64v-exact "ivf-flat ids opt8 vs sca" (at o8 3) (at sc 3))
+      (assert-f32v-exact "ivf-flat dist opt8 vs opt1" (at o8 2) (at o1 2)))
+    (let ((o8 (ann-ivf-run! s-opt8 sp-l2 n x q nq 6 7 0 t))
+          (o1 (ann-ivf-run! s-opt1 sp-l2 n x q nq 6 7 0 t))
+          (sc (ann-ivf-run! s-sca sp-l2 n x q nq 6 7 0 t)))
+      (assert-f32v-exact "ivf-pq l2 cent opt8 vs sca" (at o8 0) (at sc 0))
+      (assert-f32v-exact "ivf-pq l2 cb opt8 vs sca" (at o8 1) (at sc 1))
+      (assert-f32v-exact "ivf-pq l2 dist opt8 vs sca" (at o8 2) (at sc 2))
+      (assert-i64v-exact "ivf-pq l2 ids opt8 vs sca" (at o8 3) (at sc 3))
+      (assert-f32v-exact "ivf-pq l2 cb opt8 vs opt1" (at o8 1) (at o1 1))
+      (assert-f32v-exact "ivf-pq l2 dist opt8 vs opt1" (at o8 2) (at o1 2)))
+    (let ((o8 (ann-ivf-run! s-opt8 sp-l2 n x q nq 6 7 20 t))
+          (sc (ann-ivf-run! s-sca sp-l2 n x q nq 6 7 20 t)))
+      (assert-f32v-exact "ivf-pq l2 rr20 dist opt8 vs sca" (at o8 2) (at sc 2))
+      (assert-i64v-exact "ivf-pq l2 rr20 ids opt8 vs sca" (at o8 3) (at sc 3)))
+    (let ((o8 (ann-ivf-run! s-opt8 sp-ip n x q nq 6 7 0 t))
+          (sc (ann-ivf-run! s-sca sp-ip n x q nq 6 7 0 t)))
+      (assert-f32v-exact "ivf-pq ip cent opt8 vs sca" (at o8 0) (at sc 0))
+      (assert-f32v-exact "ivf-pq ip cb opt8 vs sca" (at o8 1) (at sc 1))
+      (assert-f32v-exact "ivf-pq ip dist opt8 vs sca" (at o8 2) (at sc 2))
+      (assert-i64v-exact "ivf-pq ip ids opt8 vs sca" (at o8 3) (at sc 3))))
+  ;; 1c. HNSW (n=600 triggers radix sort ne>=256, d=37 odd & d=64, L2 & IP)
+  (let* ((n 600) (d 37) (nq 12)
+         (x (det-f32-vec (fx* n d) 505 1.0))
+         (q (det-f32-vec (fx* nq d) 606 1.0))
+         (p8 (sh/path-join tmpdir "hnsw_opt8.ann"))
+         (p1 (sh/path-join tmpdir "hnsw_opt1.ann"))
+         (ps (sh/path-join tmpdir "hnsw_sca.ann"))
+         (o8 (ann-hnsw-run! s-opt8 'l2 d n x q nq 6 32 p8))
+         (o1 (ann-hnsw-run! s-opt1 'l2 d n x q nq 6 32 p1))
+         (sc (ann-hnsw-run! s-sca 'l2 d n x q nq 6 32 ps)))
+    (assert-eq "hnsw l2 file opt8 vs sca" (at sc 0) (at o8 0))
+    (assert-eq "hnsw l2 file opt8 vs opt1" (at o1 0) (at o8 0))
+    (assert-f32v-exact "hnsw l2 dist opt8 vs sca" (at o8 1) (at sc 1))
+    (assert-i64v-exact "hnsw l2 ids opt8 vs sca" (at o8 2) (at sc 2)))
+  (let* ((n 400) (d 64) (nq 10)
+         (x (det-f32-vec (fx* n d) 707 1.0))
+         (q (det-f32-vec (fx* nq d) 808 1.0))
+         (p8 (sh/path-join tmpdir "hnsw_ip8.ann"))
+         (ps (sh/path-join tmpdir "hnsw_ips.ann"))
+         (o8 (ann-hnsw-run! s-opt8 'ip d n x q nq 5 24 p8))
+         (sc (ann-hnsw-run! s-sca 'ip d n x q nq 5 24 ps)))
+    (assert-eq "hnsw ip file opt8 vs sca" (at sc 0) (at o8 0))
+    (assert-f32v-exact "hnsw ip dist opt8 vs sca" (at o8 1) (at sc 1))
+    (assert-i64v-exact "hnsw ip ids opt8 vs sca" (at o8 2) (at sc 2)))
+  (assert-no-leaks! "gate1 opt8" s-opt8)
+  (assert-no-leaks! "gate1 opt1" s-opt1)
+  (assert-no-leaks! "gate1 sca" s-sca)
+  (print "  [OK] Gate 1 passed: ANN Flat/IVF-Flat/IVF-PQ/HNSW bit-exact across AVX-512 vs scalar and 1T vs 8T")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Flash-HSTU (dense bias, rel bias, no bias, D in {16,24,32,64,80}, Inf)
+;; ---------------------------------------------------------------------------
+
+;; Computes CSR offsets from a list of sequence lengths.
+(def- csr-from-lens ((lens (list i64)) (cur i64) (acc (list i64))) -> (list i64)
+  (if (null lens) (reverse (cons cur acc)) (csr-from-lens (cdr lens) (fx+ cur (car lens)) (cons cur acc))))
+
+;; Returns max element of a non-empty list of i64.
+(def- max-i64 ((xs (list i64)) (best i64)) -> i64
+  (if (null xs) best (max-i64 (cdr xs) (if (fx> (car xs) best) (car xs) best))))
+
+;; Runs one HSTU fwd+bwd case on a session and returns (cons out-f32v bwd-f32v).
+(def- hstu-run-one! ((sess rt/RtSession) (lens (list i64)) (h i64) (d i64) (bias-h i64)
+                     (causal bool) (qv f32-vec) (kv f32-vec) (vv f32-vec)
+                     (dov f32-vec) (bv (? f32-vec))) -> (pair f32-vec f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((b (length lens))
+         (offs (csr-from-lens lens 0 nil))
+         (tot (at offs b))
+         (max-s (max-i64 lens 1))
+         (scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (qh (assert-ok "up q" (rt/rt-upload-f32 sess qv)))
+         (kh (assert-ok "up k" (rt/rt-upload-f32 sess kv)))
+         (vh (assert-ok "up v" (rt/rt-upload-f32 sess vv)))
+         (doh (assert-ok "up do" (rt/rt-upload-f32 sess dov)))
+         (offh (assert-ok "up off" (rt/rt-upload-i64 sess (i64-vec-from-list offs))))
+         (bh (if (null bv) nil (assert-ok "up bias" (rt/rt-upload-f32 sess bv))))
+         (oh (assert-ok "hstu fwd" (rt/rt-hstu-attn-fwd sess qh kh vh offh bh b tot h d max-s bias-h scale 1 causal)))
+         (bwdh (assert-ok "hstu bwd" (rt/rt-hstu-attn-bwd sess doh qh kh vh offh bh b tot h d max-s bias-h scale 1 causal)))
+         (out-v (assert-ok "dl o" (rt/rt-download-f32 sess oh)))
+         (bwd-v (assert-ok "dl bwd" (rt/rt-download-f32 sess bwdh)))
+         (_f0 (assert-ok "free q" (rt/rt-free sess qh)))
+         (_f1 (assert-ok "free k" (rt/rt-free sess kh)))
+         (_f2 (assert-ok "free v" (rt/rt-free sess vh)))
+         (_f3 (assert-ok "free do" (rt/rt-free sess doh)))
+         (_f4 (assert-ok "free off" (rt/rt-free sess offh)))
+         (_f5 (if (null bh) nil (assert-ok "free b" (rt/rt-free sess bh))))
+         (_f6 (assert-ok "free o" (rt/rt-free sess oh)))
+         (_f7 (assert-ok "free bwd" (rt/rt-free sess bwdh))))
+    (cons out-v bwd-v)))
+
+;; Tests one HSTU configuration for 8T==1T bit-exactness and tight AVX-512 vs scalar parity.
+(def- check-hstu-cfg! ((label str) (s-opt8 rt/RtSession) (s-opt1 rt/RtSession) (s-sca rt/RtSession)
+                       (lens (list i64)) (h i64) (d i64) (bias-h i64) (causal bool) (seed i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b (length lens))
+         (offs (csr-from-lens lens 0 nil))
+         (tot (at offs b))
+         (max-s (max-i64 lens 1))
+         (nqkv (fx* tot (fx* h d)))
+         (qv (det-f32-vec nqkv seed 0.4))
+         (kv (det-f32-vec nqkv (fx+ seed 17) 0.4))
+         (vv (det-f32-vec nqkv (fx+ seed 31) 0.4))
+         (dov (det-f32-vec nqkv (fx+ seed 53) 0.4))
+         (bnumel (cond
+                   ((fx= bias-h 0) 0)
+                   ((fx= bias-h -1) (fx* max-s max-s))
+                   ((fx= bias-h -2) (fx* h (fx* max-s max-s)))
+                   ((fx= bias-h -3) (fx* b (fx* max-s max-s)))
+                   ((fx= bias-h -4) (fx* b (fx* h (fx* max-s max-s))))
+                   (t (fx* bias-h (fx- (fx* 2 max-s) 1)))))
+         (bv (if (fx= bnumel 0) nil (det-f32-vec bnumel (fx+ seed 71) 0.2)))
+         (r8 (hstu-run-one! s-opt8 lens h d bias-h causal qv kv vv dov bv))
+         (r1 (hstu-run-one! s-opt1 lens h d bias-h causal qv kv vv dov bv))
+         (rs (hstu-run-one! s-sca lens h d bias-h causal qv kv vv dov bv))
+         (_e1 (assert-f32v-exact (cat label " fwd 8T==1T") (car r8) (car r1)))
+         (_e2 (assert-f32v-exact (cat label " bwd 8T==1T") (cdr r8) (cdr r1)))
+         (df (max-diff-f32v (cat label " fwd vs sca") (car r8) (car rs)))
+         (db (max-diff-f32v (cat label " bwd vs sca") (cdr r8) (cdr rs))))
+    (assert-true (cat label " fwd diff=" (str df)) (f64< df 5e-5))
+    (assert-true (cat label " bwd diff=" (str db)) (f64< db 5e-4))))
+
+;; Replaces index pos in xs with val (tail-recursive helper).
+(def- list-set-at-loop ((xs (list f64)) (pos i64) (val f64) (acc (list f64))) -> (list f64)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= pos 0) (append (reverse acc) (cons val (cdr xs))))
+    (t (list-set-at-loop (cdr xs) (fx- pos 1) val (cons (car xs) acc)))))
+
+;; Replaces index pos in xs with val.
+(def- list-set-at ((xs (list f64)) (pos i64) (val f64)) -> (list f64)
+  (list-set-at-loop xs pos val nil))
+
+;; Verifies that the first n floats of an f32-vec are finite.
+(def- assert-first-finite-v ((label str) (v f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((x (f32-vec-ref v i)))
+      (if (and (f64= x x) (f64< (f64-abs x) 1e30))
+        (assert-first-finite-v label v (fx+ i 1) n)
+        (error (cat "OPT4 FAIL [" label "]: non-finite value at i=" (str i) " v=" (str x)))))))
+
+;; Gate 2: verifies HSTU dense/rel/no-bias fwd+bwd across jagged dims and causal Inf isolation.
+(def- gate2-hstu! ((s-opt8 rt/RtSession) (s-opt1 rt/RtSession) (s-sca rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (print "[Gate 2] Flash-HSTU 8T==1T bit-exactness, AVX-512 vs scalar parity, and causal Inf isolation...")
+  ;; D=16 (8-row WV), D=24 (masked tail), D=32 & D=64 (hoisted K_T/V_T + L1 tiles), D=80 (>HSTU_DC), H=1 & H=4
+  (check-hstu-cfg! "hstu d16 dense-1" s-opt8 s-opt1 s-sca (list 5 16 23 32) 4 16 -1 t 11)
+  (check-hstu-cfg! "hstu d24 rel-H" s-opt8 s-opt1 s-sca (list 7 19 35) 3 24 3 t 23)
+  (check-hstu-cfg! "hstu d32 dense-4 noncausal" s-opt8 s-opt1 s-sca (list 11 32 45) 4 32 -4 nil 37)
+  (check-hstu-cfg! "hstu d32 rel-1" s-opt8 s-opt1 s-sca (list 13 33 67) 4 32 1 t 41)
+  (check-hstu-cfg! "hstu d64 dense-2" s-opt8 s-opt1 s-sca (list 9 37 64) 4 64 -2 t 59)
+  (check-hstu-cfg! "hstu d80 nobias H=1" s-opt8 s-opt1 s-sca (list 15 39) 1 80 0 t 73)
+  ;; Causal +Inf in last token of K and V must not poison earlier rows in O or dQ.
+  (let* ((lens (list 37)) (h 2) (d 32) (tot 37) (nqkv (fx* tot (fx* h d)))
+         (qv (det-f32-vec nqkv 91 0.3))
+         (kv (f32-vec-from-list (list-set-at (det-f32-list-loop 0 nqkv 93 0.3 nil) (fx- nqkv 1) (f64/ 1.0 0.0))))
+         (vv (f32-vec-from-list (list-set-at (det-f32-list-loop 0 nqkv 95 0.3 nil) (fx- nqkv 1) (f64/ 1.0 0.0))))
+         (dov (det-f32-vec nqkv 97 0.3))
+         (bv (det-f32-vec (fx* 37 37) 99 0.1))
+         (res (hstu-run-one! s-opt8 lens h d -1 t qv kv vv dov bv)))
+    (assert-first-finite-v "hstu causal Inf O[0..35]" (car res) 0 (fx* 36 (fx* h d)))
+    (assert-first-finite-v "hstu causal Inf dQ[0..35]" (cdr res) 0 (fx* 36 (fx* h d))))
+  (assert-no-leaks! "gate2 opt8" s-opt8)
+  (assert-no-leaks! "gate2 opt1" s-opt1)
+  (assert-no-leaks! "gate2 sca" s-sca)
+  (print "  [OK] Gate 2 passed: Flash-HSTU 8T==1T exact, AVX-512 vs scalar tight, causal Inf isolated")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: TBE v2 (FWD, BWD Adagrad + Philox SR, QUANT_PACK, QUANT_FWD, CSR)
+;; ---------------------------------------------------------------------------
+
+;; Builds uniform table_row_offsets [0, v, 2v, ..., t*v].
+(def- uniform-offs ((i i64) (n i64) (step i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n) (reverse acc) (uniform-offs (fx+ i 1) n step (cons (fx* i step) acc))))
+
+;; Builds deterministic bag_offsets including empty bags (every 5th bag has length 0).
+(def- build-bag-offs-loop ((i i64) (tb i64) (cur i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i tb)
+    (reverse (cons cur acc))
+    (let ((sz (if (fx= (fxmod i 5) 0) 0 (fx+ 1 (fxmod i 4)))))
+      (build-bag-offs-loop (fx+ i 1) tb (fx+ cur sz) (cons cur acc)))))
+
+;; Builds deterministic Zipf-like indices in [0, v) of length nnz.
+(def- build-indices-loop ((i i64) (nnz i64) (v i64) (st i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i nnz)
+    (reverse acc)
+    (let* ((st1 (lcg-next st))
+           (idx (if (fx< (fxmod st1 3) 1) (fxmod (fxshr st1 4) (if (fx< v 4) v 4)) (fxmod st1 v))))
+      (build-indices-loop (fx+ i 1) nnz v st1 (cons idx acc)))))
+
+;; Runs TBE_FWD and TBE_QUANT_PACK + TBE_QUANT_FWD (INT8 + INT4) for one D across opt8 and sca.
+(def- check-tbe-fwd-quant-d! ((s-opt8 rt/RtSession) (s-sca rt/RtSession) (d i64) (rows-per-t i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((tables 6) (b 16) (tot-rows (fx* tables rows-per-t))
+         (ro-v (i64-vec-from-list (uniform-offs 0 tables rows-per-t nil)))
+         (bo-l (build-bag-offs-loop 0 (fx* tables b) 0 nil))
+         (nnz (at bo-l (fx* tables b)))
+         (bo-v (i64-vec-from-list bo-l))
+         (ix-v (i64-vec-from-list (build-indices-loop 0 nnz rows-per-t (fx+ 300 d) nil)))
+         (psw-v (det-f32-vec nnz (fx+ 500 d) 1.5))
+         ;; Inject extreme finite row 0 ([-3e38, 3e38]) to exercise the quant double-precision overflow fallback.
+         (wl0 (det-f32-list-loop 0 (fx* tot-rows d) (fx+ 700 d) 1.0 nil))
+         (wl1 (list-set-at (list-set-at wl0 0 -3.0e38) (if (fx> d 1) 1 0) 3.0e38))
+         (w-v (f32-vec-from-list wl1))
+         ;; Upload to opt8 and sca
+         (wo (assert-ok "wo" (rt/rt-upload-f32 s-opt8 w-v)))
+         (roo (assert-ok "roo" (rt/rt-upload-i64 s-opt8 ro-v)))
+         (ixo (assert-ok "ixo" (rt/rt-upload-i64 s-opt8 ix-v)))
+         (boo (assert-ok "boo" (rt/rt-upload-i64 s-opt8 bo-v)))
+         (pswo (assert-ok "pswo" (rt/rt-upload-f32 s-opt8 psw-v)))
+         (ws (assert-ok "ws" (rt/rt-upload-f32 s-sca w-v)))
+         (ros (assert-ok "ros" (rt/rt-upload-i64 s-sca ro-v)))
+         (ixs (assert-ok "ixs" (rt/rt-upload-i64 s-sca ix-v)))
+         (bos (assert-ok "bos" (rt/rt-upload-i64 s-sca bo-v)))
+         (psws (assert-ok "psws" (rt/rt-upload-f32 s-sca psw-v)))
+         ;; 1. TBE_FWD f32 (unweighted mean + weighted sum)
+         (fo1 (assert-ok "fo1" (rt/rt-tbe-fwd s-opt8 wo roo ixo boo nil b tables d 1)))
+         (fs1 (assert-ok "fs1" (rt/rt-tbe-fwd s-sca ws ros ixs bos nil b tables d 1)))
+         (fo2 (assert-ok "fo2" (rt/rt-tbe-fwd s-opt8 wo roo ixo boo pswo b tables d 0)))
+         (fs2 (assert-ok "fs2" (rt/rt-tbe-fwd s-sca ws ros ixs bos psws b tables d 0)))
+         (_c1 (assert-f32v-exact (cat "tbe_fwd mean d=" (str d))
+                                 (assert-ok "dl fo1" (rt/rt-download-f32 s-opt8 fo1))
+                                 (assert-ok "dl fs1" (rt/rt-download-f32 s-sca fs1))))
+         (_c2 (assert-f32v-exact (cat "tbe_fwd psw d=" (str d))
+                                 (assert-ok "dl fo2" (rt/rt-download-f32 s-opt8 fo2))
+                                 (assert-ok "dl fs2" (rt/rt-download-f32 s-sca fs2))))
+         ;; 2. TBE_QUANT_PACK + TBE_QUANT_FWD INT8 & INT4
+         (q8o (assert-ok "q8o" (rt/rt-tbe-quant-pack s-opt8 wo tot-rows d 8)))
+         (q8s (assert-ok "q8s" (rt/rt-tbe-quant-pack s-sca ws tot-rows d 8)))
+         (qf8o (assert-ok "qf8o" (rt/rt-tbe-quant-fwd s-opt8 (car q8o) (cdr q8o) roo ixo boo pswo b tables d 8 1)))
+         (qf8s (assert-ok "qf8s" (rt/rt-tbe-quant-fwd s-sca (car q8s) (cdr q8s) ros ixs bos psws b tables d 8 1)))
+         (_c3 (assert-f32v-exact (cat "tbe_q8_fwd d=" (str d))
+                                 (assert-ok "dl qf8o" (rt/rt-download-f32 s-opt8 qf8o))
+                                 (assert-ok "dl qf8s" (rt/rt-download-f32 s-sca qf8s))))
+         (q4o (assert-ok "q4o" (rt/rt-tbe-quant-pack s-opt8 wo tot-rows d 4)))
+         (q4s (assert-ok "q4s" (rt/rt-tbe-quant-pack s-sca ws tot-rows d 4)))
+         (qf4o (assert-ok "qf4o" (rt/rt-tbe-quant-fwd s-opt8 (car q4o) (cdr q4o) roo ixo boo nil b tables d 4 0)))
+         (qf4s (assert-ok "qf4s" (rt/rt-tbe-quant-fwd s-sca (car q4s) (cdr q4s) ros ixs bos nil b tables d 4 0)))
+         (_c4 (assert-f32v-exact (cat "tbe_q4_fwd d=" (str d))
+                                 (assert-ok "dl qf4o" (rt/rt-download-f32 s-opt8 qf4o))
+                                 (assert-ok "dl qf4s" (rt/rt-download-f32 s-sca qf4s))))
+         ;; Free all handles cleanly
+         (_fa (list (rt/rt-free s-opt8 fo1) (rt/rt-free s-opt8 fo2) (rt/rt-free s-opt8 qf8o) (rt/rt-free s-opt8 qf4o)
+                    (rt/rt-free s-opt8 (car q8o)) (rt/rt-free s-opt8 (cdr q8o)) (rt/rt-free s-opt8 (car q4o)) (rt/rt-free s-opt8 (cdr q4o))
+                    (rt/rt-free s-opt8 wo) (rt/rt-free s-opt8 roo) (rt/rt-free s-opt8 ixo) (rt/rt-free s-opt8 boo) (rt/rt-free s-opt8 pswo)
+                    (rt/rt-free s-sca fs1) (rt/rt-free s-sca fs2) (rt/rt-free s-sca qf8s) (rt/rt-free s-sca qf4s)
+                    (rt/rt-free s-sca (car q8s)) (rt/rt-free s-sca (cdr q8s)) (rt/rt-free s-sca (car q4s)) (rt/rt-free s-sca (cdr q4s))
+                    (rt/rt-free s-sca ws) (rt/rt-free s-sca ros) (rt/rt-free s-sca ixs) (rt/rt-free s-sca bos) (rt/rt-free s-sca psws))))
+    t))
+
+;; Runs TBE_BWD_ADAGRAD_SR (f32, bf16 SR, f16 SR) on one session and returns (list f32-w bf16-f32-w f16-f32-w acc).
+(def- run-tbe-bwd-sr-one! ((sess rt/RtSession) (tables i64) (rows-per-t i64) (b i64) (d i64)
+                           (wd f64) (w-v f32-vec) (do-v f32-vec)
+                           (ro-v i64-vec) (ix-v i64-vec) (bo-v i64-vec)) -> (list f32-vec) (!io !fs !fs-ro !net !try)
+  (let* ((tot-rows (fx* tables rows-per-t))
+         (zacc (f32-vec-make tot-rows 0.0))
+         (wf (assert-ok "up wf" (rt/rt-upload-f32 sess w-v)))
+         (wbf (assert-ok "cast bf" (rt/rt-cast sess 'bf16 wf)))
+         (wf16 (assert-ok "cast f16" (rt/rt-cast sess 'f16 wf)))
+         (a0 (assert-ok "up a0" (rt/rt-upload-f32 sess zacc)))
+         (a1 (assert-ok "up a1" (rt/rt-upload-f32 sess zacc)))
+         (a2 (assert-ok "up a2" (rt/rt-upload-f32 sess zacc)))
+         (doh (assert-ok "up do" (rt/rt-upload-f32 sess do-v)))
+         (roh (assert-ok "up ro" (rt/rt-upload-i64 sess ro-v)))
+         (ixh (assert-ok "up ix" (rt/rt-upload-i64 sess ix-v)))
+         (boh (assert-ok "up bo" (rt/rt-upload-i64 sess bo-v)))
+         (_r0 (assert-ok "bwd f32" (tbrt/tbe-bwd-adagrad-sr! sess wf a0 doh roh ixh boh nil b tables d 0.05 1e-4 wd 0 t 0 0 0)))
+         (_r1 (assert-ok "bwd bf16 sr" (tbrt/tbe-bwd-adagrad-sr! sess wbf a1 doh roh ixh boh nil b tables d 0.05 1e-4 wd 0 t 1 12345 7)))
+         (_r2 (assert-ok "bwd f16 sr" (tbrt/tbe-bwd-adagrad-sr! sess wf16 a2 doh roh ixh boh nil b tables d 0.05 1e-4 wd 0 t 1 12345 7)))
+         (wbf32 (assert-ok "bf->f32" (rt/rt-cast sess 'f32 wbf)))
+         (wf1632 (assert-ok "f16->f32" (rt/rt-cast sess 'f32 wf16)))
+         (v0 (assert-ok "dl w0" (rt/rt-download-f32 sess wf)))
+         (v1 (assert-ok "dl w1" (rt/rt-download-f32 sess wbf32)))
+         (v2 (assert-ok "dl w2" (rt/rt-download-f32 sess wf1632)))
+         (va (assert-ok "dl a1" (rt/rt-download-f32 sess a1)))
+         (_ff (list (rt/rt-free sess wf) (rt/rt-free sess wbf) (rt/rt-free sess wf16)
+                    (rt/rt-free sess wbf32) (rt/rt-free sess wf1632)
+                    (rt/rt-free sess a0) (rt/rt-free sess a1) (rt/rt-free sess a2)
+                    (rt/rt-free sess doh) (rt/rt-free sess roh) (rt/rt-free sess ixh) (rt/rt-free sess boh))))
+    (list v0 v1 v2 va)))
+
+;; Returns element (r, c) of the 5-row signed-zero TBE_QUANT_PACK test matrix.
+(def- signed-zero-quant-elem ((r i64) (c i64)) -> f64
+  (cond
+    ;; Row 0: all +0.0 with -0.0 at lane 15 -> first zero is +0.0
+    ((fx= r 0) (if (fx= c 15) -0.0 0.0))
+    ;; Row 1: -0.0 at lane 0, rest +0.0 -> first zero is -0.0
+    ((fx= r 1) (if (fx= c 0) -0.0 0.0))
+    ;; Row 2: positive values, +0.0 at lane 3, -0.0 at lane 11 -> first zero is +0.0
+    ((fx= r 2)
+     (cond
+       ((fx= c 3) 0.0)
+       ((fx= c 11) -0.0)
+       (t (f64+ 0.25 (f64* 0.125 (f64 (fx+ c 1)))))))
+    ;; Row 3: positive values, -0.0 at lane 2, +0.0 at lane 9 -> first zero is -0.0
+    ((fx= r 3)
+     (cond
+       ((fx= c 2) -0.0)
+       ((fx= c 9) 0.0)
+       (t (f64+ 0.25 (f64* 0.125 (f64 (fx+ c 1)))))))
+    ;; Row 4: positive values, +0.0 at lane 14, -0.0 at lane 15 -> first zero is +0.0
+    (t
+     (cond
+       ((fx= c 14) 0.0)
+       ((fx= c 15) -0.0)
+       (t (f64+ 0.25 (f64* 0.125 (f64 (fx+ c 1)))))))))
+
+;; Builds the flattened 5-row signed-zero test matrix list in row-major order.
+(def- build-sz-quant-list ((r i64) (c i64) (d i64) (acc (list f64))) -> (list f64)
+  (cond
+    ((fx>= r 5) (reverse acc))
+    ((fx>= c d) (build-sz-quant-list (fx+ r 1) 0 d acc))
+    (t (build-sz-quant-list r (fx+ c 1) d (cons (signed-zero-quant-elem r c) acc)))))
+
+;; Builds a 5-row matrix of width d exercising signed-zero minimum tie-breaks for TBE_QUANT_PACK.
+(def- make-signed-zero-quant-rows ((d i64)) -> f32-vec
+  (f32-vec-from-list (build-sz-quant-list 0 0 d nil)))
+
+;; Checks TBE_QUANT_PACK preserves scalar signed-zero bias tie-breaking for INT8 & INT4 at width d >= 16.
+(def- check-tbe-quant-signed-zero! ((s-opt8 rt/RtSession) (s-opt1 rt/RtSession) (s-sca rt/RtSession)
+                                    (d i64) (bits i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows 5)
+         (wv (make-signed-zero-quant-rows d))
+         (wo8 (assert-ok "sz wo8" (rt/rt-upload-f32 s-opt8 wv)))
+         (wo1 (assert-ok "sz wo1" (rt/rt-upload-f32 s-opt1 wv)))
+         (ws (assert-ok "sz ws" (rt/rt-upload-f32 s-sca wv)))
+         (qo8 (assert-ok "sz qo8" (rt/rt-tbe-quant-pack s-opt8 wo8 rows d bits)))
+         (qo1 (assert-ok "sz qo1" (rt/rt-tbe-quant-pack s-opt1 wo1 rows d bits)))
+         (qs (assert-ok "sz qs" (rt/rt-tbe-quant-pack s-sca ws rows d bits)))
+         (po8 (assert-ok "sz dl po8" (rt/rt-download-f32 s-opt8 (cdr qo8))))
+         (po1 (assert-ok "sz dl po1" (rt/rt-download-f32 s-opt1 (cdr qo1))))
+         (ps (assert-ok "sz dl ps" (rt/rt-download-f32 s-sca (cdr qs))))
+         (tag (cat "tbe_qpack_sz d=" (str d) " b=" (str bits))))
+    ;; Bit-exact q_params (including -0.0 vs +0.0 bias sign bit) across 8T AVX-512, 1T AVX-512, and scalar
+    (assert-f32v-exact (cat tag " opt8 vs sca") po8 ps)
+    (assert-f32v-exact (cat tag " opt8 vs opt1") po8 po1)
+    ;; Explicit sign-bit assertions on bias = params[2*r + 1]
+    (assert-eq (cat tag " r0 bias +0.0") nil (f64-is-neg-zero (f32-vec-ref po8 1)))
+    (assert-eq (cat tag " r1 bias -0.0") t (f64-is-neg-zero (f32-vec-ref po8 3)))
+    (assert-eq (cat tag " r2 bias +0.0") nil (f64-is-neg-zero (f32-vec-ref po8 5)))
+    (assert-eq (cat tag " r3 bias -0.0") t (f64-is-neg-zero (f32-vec-ref po8 7)))
+    (assert-eq (cat tag " r4 bias +0.0") nil (f64-is-neg-zero (f32-vec-ref po8 9)))
+    (list (rt/rt-free s-opt8 (car qo8)) (rt/rt-free s-opt8 (cdr qo8)) (rt/rt-free s-opt8 wo8)
+          (rt/rt-free s-opt1 (car qo1)) (rt/rt-free s-opt1 (cdr qo1)) (rt/rt-free s-opt1 wo1)
+          (rt/rt-free s-sca (car qs)) (rt/rt-free s-sca (cdr qs)) (rt/rt-free s-sca ws))
+    t))
+
+;; Tests AVX-512 CSR validation fails closed on negative and out-of-range indices at SIMD boundaries.
+(def- check-tbe-csr-bounds! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w (assert-ok "w" (rt/rt-upload-f32 sess (f32-vec-make 160 0.0))))
+         (ro (assert-ok "ro" (rt/rt-upload-i64 sess (i64-vec-from-list '(0 10)))))
+         (bo (assert-ok "bo" (rt/rt-upload-i64 sess (i64-vec-from-list '(0 20)))))
+         (base-ix (list 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9))
+         (neg-ix (list 0 1 2 3 4 5 6 -1 8 9 0 1 2 3 4 5 6 7 8 9))
+         (oob-ix (list 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 10 8 9))
+         (ix-neg (assert-ok "ix-neg" (rt/rt-upload-i64 sess (i64-vec-from-list neg-ix))))
+         (ix-oob (assert-ok "ix-oob" (rt/rt-upload-i64 sess (i64-vec-from-list oob-ix))))
+         (ix-ok (assert-ok "ix-ok" (rt/rt-upload-i64 sess (i64-vec-from-list base-ix)))))
+    (assert-err "csr neg idx at lane 7" (rt/rt-tbe-fwd sess w ro ix-neg bo nil 1 1 16 0) "ERR_RANGE")
+    (assert-err "csr oob idx at lane 17" (rt/rt-tbe-fwd sess w ro ix-oob bo nil 1 1 16 0) "ERR_RANGE")
+    (let ((ok-h (assert-ok "csr ok" (rt/rt-tbe-fwd sess w ro ix-ok bo nil 1 1 16 0))))
+      (assert-ok "free ok" (rt/rt-free sess ok-h)))
+    (list (rt/rt-free sess w) (rt/rt-free sess ro) (rt/rt-free sess bo)
+          (rt/rt-free sess ix-neg) (rt/rt-free sess ix-oob) (rt/rt-free sess ix-ok))
+    t))
+
+;; Gate 3: verifies TBE FWD, BWD Adagrad + Philox SR, QUANT_PACK, QUANT_FWD, and CSR bounds.
+(def- gate3-tbe! ((s-opt8 rt/RtSession) (s-opt1 rt/RtSession) (s-sca rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (print "[Gate 3] TBE v2 AVX-512 vs scalar & 8T==1T bit-exact parity (FWD, BWD+Philox SR, QUANT, CSR)...")
+  ;; 3a. FWD + QUANT_PACK + QUANT_FWD across odd, pow2, and >128 dims (plus parallel pack on rows=512*6=3072)
+  (check-tbe-fwd-quant-d! s-opt8 s-sca 1 16)
+  (check-tbe-fwd-quant-d! s-opt8 s-sca 15 16)
+  (check-tbe-fwd-quant-d! s-opt8 s-sca 17 16)
+  (check-tbe-fwd-quant-d! s-opt8 s-sca 48 32)
+  (check-tbe-fwd-quant-d! s-opt8 s-sca 64 512)
+  (check-tbe-fwd-quant-d! s-opt8 s-sca 77 16)
+  (check-tbe-fwd-quant-d! s-opt8 s-sca 144 16)
+  ;; 3a-sz. Signed-zero (+0.0 vs -0.0) minimum tie-break bias parity across D >= 16 (INT8 & INT4)
+  (check-tbe-quant-signed-zero! s-opt8 s-opt1 s-sca 16 8)
+  (check-tbe-quant-signed-zero! s-opt8 s-opt1 s-sca 16 4)
+  (check-tbe-quant-signed-zero! s-opt8 s-opt1 s-sca 24 8)
+  (check-tbe-quant-signed-zero! s-opt8 s-opt1 s-sca 24 4)
+  (check-tbe-quant-signed-zero! s-opt8 s-opt1 s-sca 64 8)
+  (check-tbe-quant-signed-zero! s-opt8 s-opt1 s-sca 64 4)
+  ;; 3b. BWD_ADAGRAD_SR (f32, bf16 SR, f16 SR) across D=64 (16-way Philox + ZMM path), D=37 (4-way + tail),
+  ;;     wd=0.0 and wd=0.01, Path A (multi-table) and Path B (single-table), including subnormals/zeros/edge floats.
+  (let* ((tables 8) (v 32) (b 24) (d 64)
+         (tot-rows (fx* tables v))
+         (ro-v (i64-vec-from-list (uniform-offs 0 tables v nil)))
+         (bo-l (build-bag-offs-loop 0 (fx* tables b) 0 nil))
+         (nnz (at bo-l (fx* tables b)))
+         (bo-v (i64-vec-from-list bo-l))
+         (ix-v (i64-vec-from-list (build-indices-loop 0 nnz v 909 nil)))
+         ;; Inject 0.0, -0.0, subnormal 1e-7 (f16 subnormal!), and large 65500.0 (near f16 overflow!)
+         (wl0 (det-f32-list-loop 0 (fx* tot-rows d) 1011 1.5 nil))
+         (wl1 (list-set-at (list-set-at (list-set-at (list-set-at wl0 0 0.0) 1 -0.0) 2 1.0e-7) 3 65500.0))
+         (w-v (f32-vec-from-list wl1))
+         (do-v (det-f32-vec (fx* b (fx* tables d)) 1117 0.25)))
+    ;; Path A, D=64, wd=0.0
+    (let ((o8 (run-tbe-bwd-sr-one! s-opt8 tables v b d 0.0 w-v do-v ro-v ix-v bo-v))
+          (o1 (run-tbe-bwd-sr-one! s-opt1 tables v b d 0.0 w-v do-v ro-v ix-v bo-v))
+          (sc (run-tbe-bwd-sr-one! s-sca tables v b d 0.0 w-v do-v ro-v ix-v bo-v)))
+      (assert-f32v-exact "tbe bwd d64 wd0 f32 opt8 vs sca" (at o8 0) (at sc 0))
+      (assert-f32v-exact "tbe bwd d64 wd0 bf16-sr opt8 vs sca" (at o8 1) (at sc 1))
+      (assert-f32v-exact "tbe bwd d64 wd0 f16-sr opt8 vs sca" (at o8 2) (at sc 2))
+      (assert-f32v-exact "tbe bwd d64 wd0 acc opt8 vs sca" (at o8 3) (at sc 3))
+      (assert-f32v-exact "tbe bwd d64 wd0 bf16-sr 8T vs 1T" (at o8 1) (at o1 1))
+      (assert-f32v-exact "tbe bwd d64 wd0 f16-sr 8T vs 1T" (at o8 2) (at o1 2)))
+    ;; Path A, D=64, wd=0.01
+    (let ((o8 (run-tbe-bwd-sr-one! s-opt8 tables v b d 0.01 w-v do-v ro-v ix-v bo-v))
+          (sc (run-tbe-bwd-sr-one! s-sca tables v b d 0.01 w-v do-v ro-v ix-v bo-v)))
+      (assert-f32v-exact "tbe bwd d64 wd001 f32 opt8 vs sca" (at o8 0) (at sc 0))
+      (assert-f32v-exact "tbe bwd d64 wd001 bf16-sr opt8 vs sca" (at o8 1) (at sc 1))
+      (assert-f32v-exact "tbe bwd d64 wd001 f16-sr opt8 vs sca" (at o8 2) (at sc 2))))
+  ;; Path B (T=1 single-table cyclic row-block) with odd D=37 (4-way AVX-512 Philox + scalar tail)
+  (let* ((tables 1) (v 128) (b 64) (d 37)
+         (ro-v (i64-vec-from-list (list 0 v)))
+         (bo-l (build-bag-offs-loop 0 b 0 nil))
+         (nnz (at bo-l b))
+         (bo-v (i64-vec-from-list bo-l))
+         (ix-v (i64-vec-from-list (build-indices-loop 0 nnz v 1313 nil)))
+         (w-v (det-f32-vec (fx* v d) 1417 1.2))
+         (do-v (det-f32-vec (fx* b d) 1519 0.2))
+         (o8 (run-tbe-bwd-sr-one! s-opt8 tables v b d 0.0 w-v do-v ro-v ix-v bo-v))
+         (o1 (run-tbe-bwd-sr-one! s-opt1 tables v b d 0.0 w-v do-v ro-v ix-v bo-v))
+         (sc (run-tbe-bwd-sr-one! s-sca tables v b d 0.0 w-v do-v ro-v ix-v bo-v)))
+    (assert-f32v-exact "tbe bwd pathB d37 f32 opt8 vs sca" (at o8 0) (at sc 0))
+    (assert-f32v-exact "tbe bwd pathB d37 bf16-sr opt8 vs sca" (at o8 1) (at sc 1))
+    (assert-f32v-exact "tbe bwd pathB d37 f16-sr opt8 vs sca" (at o8 2) (at sc 2))
+    (assert-f32v-exact "tbe bwd pathB d37 bf16-sr 8T vs 1T" (at o8 1) (at o1 1)))
+  ;; 3c. CSR bounds validation
+  (check-tbe-csr-bounds! s-opt8)
+  (assert-no-leaks! "gate3 opt8" s-opt8)
+  (assert-no-leaks! "gate3 opt1" s-opt1)
+  (assert-no-leaks! "gate3 sca" s-sca)
+  (print "  [OK] Gate 3 passed: TBE v2 FWD/BWD/Philox-SR/QUANT/CSR bit-exact across AVX-512 vs scalar and 1T vs 8T")
+  t)
+
+;; Entry point: builds native + scalar daemons, runs all 3 OPT4 gates, and cleans up temp files.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m12_opt4_test"))
+         (env-rt (sh/getenv "ALIEN_ML_RT_BIN"))
+         (opt-bin (if (and (not (null env-rt)) (not (equal env-rt "")))
+                    env-rt
+                    (build-rt-with-flags! (sh/path-join tmpdir "rt_opt") (list "-O3" "-march=native"))))
+         (sca-bin (build-rt-with-flags! (sh/path-join tmpdir "rt_sca") (list "-O2" "-mno-avx512f")))
+         (s-opt8 (start-daemon-env! opt-bin tmpdir "opt8" "ALIEN_ML_THREADS=8"))
+         (s-opt1 (start-daemon-env! opt-bin tmpdir "opt1" "ALIEN_ML_THREADS=1"))
+         (s-sca (start-daemon-env! sca-bin tmpdir "sca" "ALIEN_ML_THREADS=1"))
+         (tr (xa-try (lambda ()
+                       (gate1-ann! s-opt8 s-opt1 s-sca tmpdir)
+                       (gate2-hstu! s-opt8 s-opt1 s-sca)
+                       (gate3-tbe! s-opt8 s-opt1 s-sca)
+                       t))))
+    (xa-try (lambda () (rt/rt-stop s-opt8)))
+    (xa-try (lambda () (rt/rt-stop s-opt1)))
+    (xa-try (lambda () (rt/rt-stop s-sca)))
+    (sh/exec-cmd (list "rm" "-rf" tmpdir) "")
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print "M12_OPT4_ALL_PASSED")
+        0)
+      (error (cat "M12_OPT4_TEST FAILED: " (str (at tr 1)))))))

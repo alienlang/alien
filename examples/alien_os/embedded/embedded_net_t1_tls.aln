@@ -1,0 +1,103 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/embedded/embedded_net_t1_tls.aln -- T1-TLS (PROFILE-T1-TLS = 2) profile root.
+;;;
+;;; Executable T1-TLS profile root linking ONLY the T1-TLS closure: os_net_t1_tls_loop,
+;;; os_net_tls_native, os_net_tcp, os_net_tcp_access, os_net_http1_codec, os_net_hal_link,
+;;; os_net_native_core, os_net_core_pipe, os_net_core_v2, os_net_core_route, os_net_entropy_hal,
+;;; os_dev_access, and base T1 modules (0 B os_net_virtio, 0 B os_net_dns, 0 B dns,
+;;; 0 B os_net_flow*, 0 B os_net_timed, 0 B os_time, 0 B os_net_host_*, 0 B crypto*).
+;;; Enters strictly via os_net_core_v2/net-request-v2 and verifies the 129,520 B <= 128 KiB
+;;; logical static buffer envelope and fail-closed production ERR_NOSYS gate.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 1.3, 7.2, 9.2.
+
+(import result :as res)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_core_state :as cs)
+(import os_net_entropy_hal :as ent)
+(import os_net_t1_tls_loop :as t1tls)
+
+;; Build a certified T1-TLS policy (PROFILE-T1-TLS = 2, BACKEND-NATIVE, tls_mode = 3 PIN-only,
+;; zone_mask = 2 LAN-only, scheme_mask = 1 https-only, max_redirects = 0, max_conns = 1).
+(def- build-t1-tls-policy () -> prof/NetPolicy
+  (let* ((aosp1 (prof/os-net-zero-digest32))
+         (pin (cat "0123456789abcdef" "0123456789abcdef"))
+         (doms (list (prof/make-netdomainspec 9 nil t)))
+         (ifcs (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                                 (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (pins (list (prof/make-netpinset 1 (list pin))))
+         (hm (list (prof/make-nethostmapentry "sensor.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))))
+         (grants (list (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 0
+                                               4096 65536 1 63 0 "" "sensor.lan"))))
+    (prof/make-netpolicy (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 4 aosp1
+                         (prof/os-net-zero-digest32) doms ifcs nil pins hm grants)))
+
+;; Find the first endpoint slot ID owned by dom-id in slots map.
+(def- find-dom-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks))
+           (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom) (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-dom-slot-loop (cdr ks) slots dom kind)))))
+
+;; Run the T1-TLS smoke demo: validate policy, confirm production boot fails closed ERR_NOSYS,
+;; verify 129,520 B <= 131,072 B static buffer envelope, and verify net-request-v2 admission.
+(def- run-t1-tls-demo () -> bool (!io !fs-ro !try)
+  (let* ((pol (build-t1-tls-policy))
+         (v-r (prof/os-net-policy-validate pol)))
+    (match v-r
+      ((res/Err e)
+       (progn (print-err (cat "[FAIL] embedded_net_t1_tls: policy invalid: " e)) nil))
+      ((res/Ok _)
+       (let ((boot-r (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (match boot-r
+           ((res/Err e)
+            (progn (print-err (cat "[FAIL] embedded_net_t1_tls: broker boot failed: " e)) nil))
+           ((res/Ok br)
+            (let* ((seed (cat "0123456789abcdef" "fedcba9876543210"))
+                   (e2 (ent/hal-entropy-v2-test-new 11 22 1 seed))
+                   (prod-r (t1tls/t1-tls-boot-production br e2 (res/None) 1000))
+                   (prod-nosys (match prod-r
+                                 ((res/Err code) (equal code "ERR_NOSYS"))
+                                 ((res/Ok _) nil)))
+                   (bufs (t1tls/t1-tls-touch-backing-pages (t1tls/t1-tls-static-bufs-new)))
+                   (env-ok (t1tls/t1-tls-envelope-valid-p bufs))
+                   (slot-id (find-dom-slot-loop (map-keys (cs/netbrokerstate-slots br))
+                                                (cs/netbrokerstate-slots br) 9
+                                                (cs/NET-CAP-KIND-ENDPOINT)))
+                   (stub-r (t1tls/t1-tls-boot-test-stub br e2 (res/None) 1000)))
+              (match stub-r
+                ((res/Err e)
+                 (progn (print-err (cat "[FAIL] embedded_net_t1_tls: stub boot failed: " e)) nil))
+                ((res/Ok loop0)
+                 (let* ((caller (cs/make-netcaller 1 9 1))
+                        (ok-sub (t1tls/t1-tls-loop-submit-request
+                                  loop0 caller slot-id 1 "https://sensor.lan/ping" "GET" nil "" 0))
+                        (redir-sub (t1tls/t1-tls-loop-submit-request
+                                     (t1tls/t1tlsreqout-state ok-sub) caller slot-id 1
+                                     "https://sensor.lan/ping" "GET" nil "" 1))
+                        (smaps-b (t1tls/t1-tls-read-smaps-anon-gc-bytes)))
+                   (if (and prod-nosys env-ok (t1tls/t1tlsreqout-ok ok-sub)
+                            (not (t1tls/t1tlsreqout-ok redir-sub))
+                            (equal (t1tls/t1tlsreqout-code redir-sub) "ERR_ARG")
+                            (fx> smaps-b 0)
+                            (fx<= smaps-b (t1tls/T1-TLS-STEADY-HEAP-LIMIT-BYTES)))
+                     (progn
+                       (print (cat "[PASS] embedded_net_t1_tls: T1-TLS envelope (129,520 B <= 128 KiB), prod ERR_NOSYS, net-request-v2 & smaps="
+                                   (str smaps-b) " B OK"))
+                       t)
+                     (progn
+                       (print-err (cat "[FAIL] embedded_net_t1_tls: prod=" (str prod-nosys)
+                                       " env=" (str env-ok)
+                                       " ok=" (str (t1tls/t1tlsreqout-ok ok-sub))
+                                       " code=" (t1tls/t1tlsreqout-code ok-sub)
+                                       " redir=" (t1tls/t1tlsreqout-code redir-sub)
+                                       " smaps=" (str smaps-b)))
+                       nil)))))))))))))
+
+;; CLI entry point for the T1-TLS profile root.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (if (run-t1-tls-demo) 0 1))

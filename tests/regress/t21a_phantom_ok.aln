@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; A phantom parameter: (Id User) and (Id Order) are distinct types that both erase to i64.
+(struct User (name str))
+(struct Order (n i64))
+(newtype (Id a) i64)
+(def- uid ((n i64)) -> (Id User) (make-id n))
+(def- next-uid ((u (Id User))) -> (Id User) (make-id (+ (id-val u) 1)))
+(def main () (id-val (next-uid (uid 9))))

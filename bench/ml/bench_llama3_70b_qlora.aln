@@ -1,0 +1,433 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_llama3_70b_qlora.aln -- Real 80-layer Llama-3.3-70B-Instruct 8-GPU QLoRA fine-tuning & scaling bench
+;;;
+;;; Modes:
+;;;   --mode finetune --ckpt-dir DIR --batch-dir DIR --adapter-out FILE --out-dir DIR
+;;;       [--tp 4] [--dp 2] [--steps 30] [--lr 0.0004] [--max-new 48] [--port 29900]
+;;;       Loads real 80L Llama-3.3-70B-Instruct sharded across TP x DP GPUs, runs BEFORE greedy
+;;;       generation (B=0), trains N steps on prompt-masked SFT batches split across DP replicas,
+;;;       checks 8-rank bit-exact parameter consensus, saves full ~828 MB PEFT .safetensors adapter,
+;;;       proves zero -> Step-0 revert and hot-reload -> final-loss exact restoration, and runs AFTER
+;;;       greedy generation using the hot-reloaded adapter.
+;;;
+;;;   --mode bench --ckpt-dir DIR --tp TP --dp DP --seqs 512,1024,2048 [--batch 1] [--warmup 2]
+;;;       [--steps 5] [--lm-chunk 512] [--port 29950] [--out-csv FILE]
+;;;       Loads real 80L Llama-3.3-70B-Instruct once per topology and benchmarks training throughput
+;;;       (wall ms/step, GPU ms/step, global tok/s, peak slot GiB/GPU, total VRAM GiB/GPU) across seqs.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_70b_qlora :as ql70)
+
+;; Raises a labelled error when a result pair is not (ok . val).
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "bench_llama3_70b_qlora [" label "]: " (str (cdr r))))))
+
+;; Returns the CLI option value following flag, or fallback.
+(def- opt-str ((args (list str)) (flag str) (fallback str)) -> str
+  (cond
+    ((or (null args) (null (cdr args))) fallback)
+    ((equal (car args) flag) (cadr args))
+    (t (opt-str (cdr args) flag fallback))))
+
+;; Parses an integer CLI option with fallback.
+(def- opt-int ((args (list str)) (flag str) (fallback i64)) -> i64
+  (let ((v (s/parse-int-strict (opt-str args flag (str fallback)))))
+    (if (null v) (error (cat "invalid integer for " flag)) v)))
+
+;; Parses an f64 CLI option with fallback.
+(def- opt-f64 ((args (list str)) (flag str) (fallback f64)) -> f64
+  (f64 (opt-str args flag (str fallback))))
+
+;; Parses a comma-separated line of integers into a list of i64.
+(def- parse-csv-ints ((line str)) -> (list i64)
+  (let ((tline (s/trim line)))
+    (if (fx= (len tline) 0) nil (parse-csv-go (s/split-char tline ",") nil))))
+
+;; Tail-recursive CSV integer parser.
+(def- parse-csv-go ((toks (list str)) (acc (list i64))) -> (list i64)
+  (if (null toks)
+    (reverse acc)
+    (let ((v (s/parse-int-strict (s/trim (car toks)))))
+      (if (null v) (error (cat "bad csv int: " (car toks))) (parse-csv-go (cdr toks) (cons v acc))))))
+
+;; Reads a file of one comma-separated integer list per non-empty line.
+(def- read-csv-rows ((path str)) -> (list (list i64)) (!io !fs-ro)
+  (parse-rows-go (s/split-lines (read-file path)) nil))
+
+;; Accumulates parsed non-empty CSV lines.
+(def- parse-rows-go ((lines (list str)) (acc (list (list i64)))) -> (list (list i64))
+  (if (null lines)
+    (reverse acc)
+    (let ((l (s/trim (car lines))))
+      (if (fx= (len l) 0)
+        (parse-rows-go (cdr lines) acc)
+        (parse-rows-go (cdr lines) (cons (parse-csv-ints l) acc))))))
+
+;; Formats a list of i64 as a comma-separated string.
+(def- ints-csv ((xs (list i64))) -> str
+  (string-join (ints-strs xs nil) ","))
+
+;; Tail-recursive integer stringifier.
+(def- ints-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (ints-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Flattens a list of integer lists.
+(def- flatten-i64 ((xss (list (list i64))) (acc (list i64))) -> (list i64)
+  (if (null xss) (reverse acc) (flatten-i64 (cdr xss) (rev-prepend (car xss) acc))))
+
+;; Prepends elements of xs onto acc in reverse order.
+(def- rev-prepend ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+;; Slices rows [start, start+count) from a list of rows.
+(def- slice-rows ((rows (list (list i64))) (start i64) (count i64) (i i64) (acc (list (list i64))))
+  -> (list (list i64))
+  (cond
+    ((or (null rows) (fx>= i (fx+ start count))) (reverse acc))
+    ((fx< i start) (slice-rows (cdr rows) start count (fx+ i 1) acc))
+    (t (slice-rows (cdr rows) start count (fx+ i 1) (cons (car rows) acc)))))
+
+;; Monotonic clock in milliseconds.
+(def- now-ms () -> f64 !io
+  (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+;; Builds deterministic synthetic tokens of length n modulo vocab.
+(def- synth-tokens ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (synth-tokens (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* i 37) seed) v) acc))))
+
+;; Builds shifted causal targets for synth-tokens.
+(def- synth-targets ((i i64) (n i64) (v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (synth-targets (fx+ i 1) n v seed (cons (fxmod (fx+ (fx* (fx+ i 1) 37) seed) v) acc))))
+
+;; Parses an integer counter from rt-info.
+(def- info-int ((info (map str str)) (key str)) -> i64
+  (let ((v (s/parse-int-strict (get info key))))
+    (if (null v) (error (cat "malformed INFO field " key)) v)))
+
+;; Generates greedy completions for every prompt and returns one CSV line per prompt.
+(def- gen-all! ((sess rt/RtSession) (model ql70/Qlora70Model) (prompts (list (list i64))) (max-new i64)
+                (stops (list i64)) (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null prompts)
+    (reverse acc)
+    (let ((ids (must "qlora70 generate" (ql70/qlora70-generate! sess model (car prompts) max-new stops))))
+      (gen-all! sess model (cdr prompts) max-new stops (cons (ints-csv ids) acc)))))
+
+;; Runs N steps of live 8-GPU 70B QLoRA training and collects step,loss,grad_norm,step_ms CSV lines.
+(def- train-curve! ((sess rt/RtSession) (tr ql70/Qlora70Trainer) (rank i64) (step i64) (total i64)
+                    (lr f64) (acc (list str))) -> (list str) (!io !fs !fs-ro !net !try)
+  (if (fx>= step total)
+    (reverse acc)
+    (let* ((t0 (now-ms))
+           (st1 (must (cat "step " (str step)) (ql70/qlora70-step! sess tr lr)))
+           (ms (f64- (now-ms) t0))
+           (loss (car st1)) (gnorm (cdr st1))
+           (line (cat (str step) "," (str loss) "," (str gnorm) "," (str ms))))
+      (if (fx= rank 0)
+        (print (cat "STEP " (str step) " loss=" (str loss) " grad_norm=" (str gnorm) " ms=" (str ms)))
+        nil)
+      (train-curve! sess tr rank (fx+ step 1) total lr (cons line acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 1: Real 80L 70B Fine-Tuning Proof Worker (BEFORE/AFTER + Save/Reload)
+;; ---------------------------------------------------------------------------
+
+;; Executes one worker rank of real 80-layer 70B QLoRA fine-tuning and BEFORE/AFTER evaluation.
+(def- worker-finetune! ((rtbin str) (ckpt-dir str) (batch-dir str) (adapter-out str) (out-dir str)
+                        (rank i64) (tp i64) (dp i64) (steps i64) (lr f64) (max-new i64) (port i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((world (fx* tp dp))
+         (sess (must "start ft" (rt/rt-start-device rtbin "cuda" rank)))
+         (res (xa-try (lambda ()
+                        (let* ((mesh (must "init mesh" (ql70/qlora70-init-mesh! sess rank world tp dp port "ft70b")))
+                               (tok-rows (read-csv-rows (cat batch-dir "/train_tokens.csv")))
+                               (tgt-rows (read-csv-rows (cat batch-dir "/train_targets.csv")))
+                               (prompts (read-csv-rows (cat batch-dir "/eval_prompts.csv")))
+                               (b-glob (length tok-rows))
+                               (b-loc (fx/ b-glob dp))
+                               (seq (length (car tok-rows)))
+                               (dpr (ql70/qloramesh-dp-rank mesh))
+                               (my-toks (flatten-i64 (slice-rows tok-rows (fx* dpr b-loc) b-loc 0 nil) nil))
+                               (my-tgts (flatten-i64 (slice-rows tgt-rows (fx* dpr b-loc) b-loc 0 nil) nil))
+                               (qcfg (ql/make-qloraconfig 16 2.0 128 t lr 0.9 0.999 0.00000001 0.01 1.0 512))
+                               (model (must "load 70B" (ql70/qlora70-load-dir! sess mesh ckpt-dir qcfg 20261205)))
+                               (stops (list 128001 128008 128009)))
+                          (if (fx= rank 0)
+                            (print (cat "LOADED_70B load_ms=" (str (ql70/qlora70model-load-ms model))
+                                        " w4_bytes=" (str (ql70/qlora70model-w4-bytes model))
+                                        " weight_bytes=" (str (ql70/qlora70model-weight-bytes model))
+                                        " lora_bytes=" (str (ql70/qlora70model-lora-bytes model))
+                                        " trainable_params=" (str (ql70/qlora70model-trainable-params model))))
+                            nil)
+                          ;; BEFORE generation split across DP replicas (all 8 GPUs run in parallel!).
+                          (let* ((np (length prompts))
+                                 (p-per (fx/ (fx+ np (fx- dp 1)) dp))
+                                 (my-prompts (slice-rows prompts (fx* dpr p-per) p-per 0 nil))
+                                 (before-lines (gen-all! sess model my-prompts max-new stops nil)))
+                            (if (fx= (ql70/qloramesh-tp-rank mesh) 0)
+                              (write-file (cat out-dir "/before_dp" (str dpr) ".csv") (string-join before-lines "\n"))
+                              nil)
+                            (if (fx= rank 0) (print "BEFORE_GEN_DONE") nil))
+                          (must "pre-train barrier" (rt/rt-dist-barrier sess (ql70/qloramesh-world-pg mesh) 80001))
+                          ;; Train for steps iterations on the prompt-masked SFT batch.
+                          (let* ((tr0 (must "trainer new" (ql70/qlora70-trainer-new! sess model b-loc seq)))
+                                 (tr (ql70/qlora70-set-batch-masked! sess tr0 my-toks my-tgts))
+                                 (loss-step0 (must "eval step0" (ql70/qlora70-fwd-bwd-only! sess tr)))
+                                 (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+                                 (t0 (now-ms))
+                                 (curve (train-curve! sess tr rank 0 steps lr nil))
+                                 (train-ms (f64- (now-ms) t0))
+                                 (loss-post (must "eval post" (ql70/qlora70-fwd-bwd-only! sess tr)))
+                                 (info (must "INFO" (rt/rt-info sess)))
+                                 (peak-slot (info-int info "peak_bytes"))
+                                 (vram-used (fx- (info-int info "vram_total") (info-int info "vram_free")))
+                                 (dig (ql70/qlora70-param-digest! sess model))
+                                 (saved-bytes (must "save 70B adapter" (ql70/qlora70-save-adapter! sess model adapter-out))))
+                            (write-file (cat out-dir "/r" (str rank) "_digest.txt")
+                                        (cat (str (car dig)) " " (str (cdr dig)) " "
+                                             (str peak-slot) " " (str vram-used)))
+                            ;; Prove zeroing B snaps back to Step-0, hot-reload snaps back to final trained loss!
+                            (must "zero adapter" (ql70/qlora70-zero-adapter! sess model))
+                            (let* ((loss-zero (must "eval zeroed" (ql70/qlora70-fwd-bwd-only! sess tr)))
+                                   (_rl (must "reload adapter" (ql70/qlora70-load-adapter! sess model adapter-out)))
+                                   (loss-reloaded (must "eval reloaded" (ql70/qlora70-fwd-bwd-only! sess tr)))
+                                   (dig-rl (ql70/qlora70-param-digest! sess model)))
+                              (if (not (equal dig dig-rl))
+                                (error "hot-reload param digest mismatch!")
+                                nil)
+                              (if (fx= rank 0)
+                                (progn
+                                  (write-file (cat out-dir "/loss_curve.csv")
+                                              (cat "step,loss,grad_norm,step_ms\n" (string-join curve "\n") "\n"))
+                                  (write-file (cat out-dir "/summary.txt")
+                                              (cat "load_ms=" (str (ql70/qlora70model-load-ms model)) "\n"
+                                                   "w4_bytes=" (str (ql70/qlora70model-w4-bytes model)) "\n"
+                                                   "weight_bytes=" (str (ql70/qlora70model-weight-bytes model)) "\n"
+                                                   "lora_bytes=" (str (ql70/qlora70model-lora-bytes model)) "\n"
+                                                   "trainable_params=" (str (ql70/qlora70model-trainable-params model)) "\n"
+                                                   "saved_bytes=" (str saved-bytes) "\n"
+                                                   "train_ms=" (str train-ms) "\n"
+                                                   "loss_step0=" (str loss-step0) "\n"
+                                                   "loss_trained=" (str loss-post) "\n"
+                                                   "loss_zeroed=" (str loss-zero) "\n"
+                                                   "loss_reloaded=" (str loss-reloaded) "\n"
+                                                   "peak_slot_bytes=" (str peak-slot) "\n"
+                                                   "vram_used_bytes=" (str vram-used) "\n"))
+                                  (print (cat "ADAPTER_PROOF saved_bytes=" (str saved-bytes)
+                                              " loss_step0=" (str loss-step0)
+                                              " loss_trained=" (str loss-post)
+                                              " loss_zeroed=" (str loss-zero)
+                                              " loss_reloaded=" (str loss-reloaded)
+                                              " train_ms=" (str train-ms))))
+                                nil)
+                              (if (and (f64< (num/f64-abs (f64- loss-zero loss-step0)) 0.0005)
+                                       (f64< (num/f64-abs (f64- loss-reloaded loss-post)) 0.0005))
+                                nil
+                                (error "adapter zero/hot-reload loss restoration proof failed")))
+                            (ql70/qlora70-trainer-free! sess tr))
+                          (must "pre-after barrier" (rt/rt-dist-barrier sess (ql70/qloramesh-world-pg mesh) 80002))
+                          ;; AFTER generation split across DP replicas using the hot-reloaded .safetensors adapter!
+                          (let* ((np (length prompts))
+                                 (p-per (fx/ (fx+ np (fx- dp 1)) dp))
+                                 (my-prompts (slice-rows prompts (fx* dpr p-per) p-per 0 nil))
+                                 (after-lines (gen-all! sess model my-prompts max-new stops nil)))
+                            (if (fx= (ql70/qloramesh-tp-rank mesh) 0)
+                              (write-file (cat out-dir "/after_dp" (str dpr) ".csv") (string-join after-lines "\n"))
+                              nil)
+                            (if (fx= rank 0) (print "AFTER_GEN_DONE") nil))
+                          (must "final barrier" (rt/rt-dist-barrier sess (ql70/qloramesh-world-pg mesh) 80003))
+                          (ql70/qlora70-model-free! sess model)
+                          (ql70/qlora70-destroy-mesh! sess mesh)
+                          (ql70/qlora70-check-clean! sess))))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok) 0 (progn (print-err (cat "ft r" (str rank) " ERR: " (str (at res 1)))) 1))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 2: Real 80L 70B Throughput & Memory Scaling Benchmark Worker
+;; ---------------------------------------------------------------------------
+
+;; Sweeps sequence lengths seqs on an already-loaded 80L 70B Qlora70Model.
+(def- bench-sweep! ((sess rt/RtSession) (model ql70/Qlora70Model) (rank i64) (tp i64) (dp i64)
+                    (batch i64) (seqs (list i64)) (warmup i64) (steps i64) (acc (list str)))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (if (null seqs)
+    (reverse acc)
+    (let* ((seq (car seqs))
+           (m-loc (fx* batch seq))
+           (tok-glob (fx* (fx* batch dp) seq))
+           (tr0 (must (cat "tr S=" (str seq)) (ql70/qlora70-trainer-new! sess model batch seq)))
+           (seed (fx+ 1000 (fx* (ql70/qloramesh-dp-rank (ql70/qlora70model-mesh model)) 500)))
+           (toks (synth-tokens 0 m-loc 128000 seed nil))
+           (tgts (synth-targets 0 m-loc 128000 seed nil))
+           (tr (ql70/qlora70-set-batch! sess tr0 toks tgts))
+           (res (must (cat "bench S=" (str seq)) (ql70/qlora70-bench-steps! sess tr warmup steps)))
+           (wall (nth 0 res)) (gpu (nth 1 res)) (loss (nth 2 res))
+           (peak-b (nth 3 res)) (vram-b (nth 4 res))
+           (toks-s (f64/ (f64* (f64 tok-glob) 1000.0) wall))
+           (peak-gib (f64/ (f64 peak-b) 1073741824.0))
+           (vram-gib (f64/ (f64 vram-b) 1073741824.0))
+           (line (cat "TP=" (str tp) "xDP=" (str dp) "," (str (fx* tp dp)) "," (str batch) "," (str seq) ","
+                      (str tok-glob) "," (str wall) "," (str gpu) "," (str toks-s) ","
+                      (str peak-gib) "," (str vram-gib) "," (str loss))))
+      (ql70/qlora70-trainer-free! sess tr)
+      (if (fx= rank 0)
+        (print (cat "BENCH TP=" (str tp) "xDP=" (str dp) " gpus=" (str (fx* tp dp))
+                    " B_loc=" (str batch) " S=" (str seq) " tok/step=" (str tok-glob)
+                    " wall_ms=" (str wall) " gpu_ms=" (str gpu) " tok/s=" (str toks-s)
+                    " peak_slot_GiB=" (str peak-gib) " vram_GiB=" (str vram-gib)))
+        nil)
+      (bench-sweep! sess model rank tp dp batch (cdr seqs) warmup steps (cons line acc)))))
+
+;; Executes one worker rank of the 80L 70B scaling sweep.
+(def- worker-bench! ((rtbin str) (ckpt-dir str) (out-csv str) (rank i64) (tp i64) (dp i64)
+                     (batch i64) (seqs (list i64)) (warmup i64) (steps i64) (lm-chunk i64) (port i64))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((world (fx* tp dp))
+         (sess (must "start bench" (rt/rt-start-device rtbin "cuda" rank)))
+         (res (xa-try (lambda ()
+                        (let* ((mesh (must "init mesh" (ql70/qlora70-init-mesh! sess rank world tp dp port "bench70b")))
+                               (qcfg (ql/make-qloraconfig 16 2.0 128 t 0.0002 0.9 0.999 0.00000001 0.01 1.0 lm-chunk))
+                               (model (must "load 70B" (ql70/qlora70-load-dir! sess mesh ckpt-dir qcfg 20261205))))
+                          (if (fx= rank 0)
+                            (print (cat "BENCH_LOADED TP=" (str tp) "xDP=" (str dp)
+                                        " load_ms=" (str (ql70/qlora70model-load-ms model))
+                                        " w4_GiB=" (str (f64/ (f64 (ql70/qlora70model-w4-bytes model)) 1073741824.0))
+                                        " total_w_GiB=" (str (f64/ (f64 (ql70/qlora70model-weight-bytes model)) 1073741824.0))
+                                        " lora_GiB=" (str (f64/ (f64 (ql70/qlora70model-lora-bytes model)) 1073741824.0))
+                                        " trainable=" (str (ql70/qlora70model-trainable-params model))))
+                            nil)
+                          (let ((rows (bench-sweep! sess model rank tp dp batch seqs warmup steps nil)))
+                            (if (and (fx= rank 0) (fx> (len out-csv) 0))
+                              (write-file out-csv (cat "topo,gpus,b_loc,seq,tok_per_step,wall_ms,gpu_ms,tok_s,peak_slot_gib,vram_gib,loss\n"
+                                                       (string-join rows "\n") "\n"))
+                              nil))
+                          (ql70/qlora70-model-free! sess model)
+                          (ql70/qlora70-destroy-mesh! sess mesh)
+                          (ql70/qlora70-check-clean! sess))))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok) 0 (progn (print-err (cat "bench r" (str rank) " ERR: " (str (at res 1)))) 1))))
+
+;; ---------------------------------------------------------------------------
+;; Process Spawner & Coordinator Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Spawns ranks [r, world) of self with extra arguments.
+(def- spawn-ranks! ((self str) (r i64) (world i64) (extra (list str)) (acc (list any)))
+  -> (list any) (!io !exec !try)
+  (if (fx>= r world)
+    (reverse acc)
+    (spawn-ranks! self (fx+ r 1) world extra
+                  (cons (proc-spawn (append (list self "--call" "main" "--")
+                                            (append extra (list "--rank" (str r))))) acc))))
+
+;; Waits for all spawned worker processes.
+(def- wait-all! ((ps (list any)) (acc (list i64))) -> (list i64) (!io !exec !try)
+  (if (null ps) (reverse acc) (wait-all! (cdr ps) (cons (proc-wait (car ps)) acc))))
+
+;; True when every exit code is 0.
+(def- all-zero ((xs (list i64))) -> bool
+  (cond ((null xs) t) ((fx= (car xs) 0) (all-zero (cdr xs))) (t nil)))
+
+;; Concatenates per-DP generation CSV files into one ordered CSV file.
+(def- merge-dp-csv! ((out-dir str) (pfx str) (dp i64) (i i64) (acc (list str))) -> bool (!io !fs !fs-ro)
+  (if (fx>= i dp)
+    (progn (write-file (cat out-dir "/" pfx "_ids.csv") (cat (string-join (reverse acc) "\n") "\n")) t)
+    (let ((chunk (s/trim (read-file (cat out-dir "/" pfx "_dp" (str i) ".csv")))))
+      (merge-dp-csv! out-dir pfx dp (fx+ i 1) (if (fx> (len chunk) 0) (cons chunk acc) acc)))))
+
+;; Verifies 8-rank bit-exact DP consensus and TP replicated-param identity after finetune.
+(def- verify-ft-consensus! ((out-dir str) (tp i64) (dp i64)) -> bool (!io !fs !fs-ro)
+  (merge-dp-csv! out-dir "before" dp 0 nil)
+  (merge-dp-csv! out-dir "after" dp 0 nil)
+  (let ((world (fx* tp dp)))
+    (->> (s/split-ws (s/trim (read-file (cat out-dir "/r0_digest.txt"))))
+      (nth 1)
+      (verify-ft-go! out-dir tp dp 0 world))))
+
+;; Walks ranks 0..world-1 to confirm bit-exact consensus.
+(def- verify-ft-go! ((out-dir str) (tp i64) (dp i64) (r i64) (world i64) (rep0 str)) -> bool (!io !fs-ro)
+  (if (fx>= r world)
+    (progn (print (cat "CONSENSUS_OK world=" (str world) " rep_digest=" rep0)) t)
+    (let* ((dr (s/split-ws (s/trim (read-file (cat out-dir "/r" (str r) "_digest.txt")))))
+           (sh-r (nth 0 dr)) (rep-r (nth 1 dr)))
+      (if (not (equal rep-r rep0))
+        (error (cat "replicated param mismatch on rank " (str r) ": " rep-r " vs " rep0))
+        nil)
+      (if (and (fx> dp 1) (fx>= r tp))
+        (let ((peer (s/split-ws (s/trim (read-file (cat out-dir "/r" (str (fx- r tp)) "_digest.txt"))))))
+          (if (not (and (equal sh-r (nth 0 peer)) (equal rep-r (nth 1 peer))))
+            (error (cat "DP replica mismatch rank " (str r) " vs " (str (fx- r tp))))
+            nil))
+        nil)
+      (verify-ft-go! out-dir tp dp (fx+ r 1) world rep0))))
+
+;; CLI entrypoint supporting coordinator and spawned multi-GPU worker roles.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (sys-argv))
+         (self (car args))
+         (role (opt-str args "--role" "coord"))
+         (mode (opt-str args "--mode" "finetune"))
+         (rtbin (opt-str args "--rt" "build/alien-ml-rt"))
+         (ckpt-dir (opt-str args "--ckpt-dir" ""))
+         (tp (opt-int args "--tp" 4))
+         (dp (opt-int args "--dp" 2))
+         (port (opt-int args "--port" 29900))
+         (world (fx* tp dp)))
+    (cond
+      ((equal role "worker-finetune")
+       (worker-finetune! rtbin ckpt-dir (opt-str args "--batch-dir" "")
+                         (opt-str args "--adapter-out" "") (opt-str args "--out-dir" "")
+                         (opt-int args "--rank" 0) tp dp (opt-int args "--steps" 30)
+                         (opt-f64 args "--lr" 0.0004) (opt-int args "--max-new" 48) port))
+      ((equal role "worker-bench")
+       (worker-bench! rtbin ckpt-dir (opt-str args "--out-csv" "")
+                      (opt-int args "--rank" 0) tp dp (opt-int args "--batch" 1)
+                      (parse-csv-ints (opt-str args "--seqs" "512,1024,2048"))
+                      (opt-int args "--warmup" 2) (opt-int args "--steps" 5)
+                      (opt-int args "--lm-chunk" 512) port))
+      ((equal mode "finetune")
+       (let ((out-dir (opt-str args "--out-dir" "")))
+         (sh/mkdir-p out-dir)
+         (let* ((ps (spawn-ranks! self 0 world
+                      (list "--role" "worker-finetune" "--rt" rtbin "--ckpt-dir" ckpt-dir
+                            "--batch-dir" (opt-str args "--batch-dir" "")
+                            "--adapter-out" (opt-str args "--adapter-out" "")
+                            "--out-dir" out-dir "--tp" (str tp) "--dp" (str dp)
+                            "--steps" (str (opt-int args "--steps" 30))
+                            "--lr" (opt-str args "--lr" "0.0004")
+                            "--max-new" (str (opt-int args "--max-new" 48))
+                            "--port" (str port)) nil))
+                (rcs (wait-all! ps nil)))
+           (if (not (all-zero rcs))
+             (error (cat "finetune workers failed: " (str rcs)))
+             (progn
+               (verify-ft-consensus! out-dir tp dp)
+               (print "BENCH_LLAMA3_70B_FINETUNE_DONE")
+               0)))))
+      ((equal mode "bench")
+       (let* ((ps (spawn-ranks! self 0 world
+                    (list "--role" "worker-bench" "--rt" rtbin "--ckpt-dir" ckpt-dir
+                          "--out-csv" (opt-str args "--out-csv" "")
+                          "--tp" (str tp) "--dp" (str dp)
+                          "--batch" (str (opt-int args "--batch" 1))
+                          "--seqs" (opt-str args "--seqs" "512,1024,2048")
+                          "--warmup" (str (opt-int args "--warmup" 2))
+                          "--steps" (str (opt-int args "--steps" 5))
+                          "--lm-chunk" (str (opt-int args "--lm-chunk" 512))
+                          "--port" (str port)) nil))
+              (rcs (wait-all! ps nil)))
+         (if (not (all-zero rcs))
+           (error (cat "bench workers failed: " (str rcs)))
+           (progn (print "BENCH_LLAMA3_70B_SCALE_DONE") 0))))
+      (t (error (cat "unknown mode: " mode))))))
+
+;; Shebang runner alias.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

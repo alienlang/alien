@@ -1,0 +1,756 @@
+;;; tests/html5_test.aln -- Pure conformance suite for the WHATWG HTML5 parser, serializer, DOM API, CSS
+;;; selector engine and allowlist sanitizer (lib/html5*.aln and lib/css_selector*.aln).
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K and aarch64-linux (qemu-aarch64). Expected tree
+;;; serializations, fragment results, document modes and selector matches come from independent implementations
+;;; (parse5 8.1 and css-select 5.1) adjudicated against the WHATWG and Selectors 4 texts; the sanitizer section adds
+;;; 56 XSS payloads whose outputs are re-parsed and checked structurally. A SHA-256 digest of every observed value
+;;; pins cross-mode parity.
+
+(import result :as res)
+(import html5 :as h)
+(import html5_ent :as ent)
+(import html5_sanitize :as sz)
+(import css_selector :as css)
+
+;; ---------------------------------------------------------------------------
+;; Tally and assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Checks executed so far, failure descriptions (newest first), and digest material.
+(struct Tally (n i64) (fails (list str)) (dig (list str)))
+
+;; Records one boolean assertion.
+(def- ckb ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl))) (tally-dig tl)))
+
+;; Asserts string equality and folds the observed value into the parity digest.
+(def- ck ((label str) (want str) (got str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1)
+    (if (equal want got) (tally-fails tl) (cons (cat label ": want " (format-sexp want) " got " (format-sexp got)) (tally-fails tl)))
+    (cons got (tally-dig tl))))
+
+;; Serializes the document parsed from src, or "ERR <message>".
+(def- ser ((src str)) -> str
+  (match (h/html-parse src)
+    ((res/Err e) (cat "ERR " e))
+    ((res/Ok doc) (match (h/html-serialize doc) ((res/Ok x) x) ((res/Err e) (cat "SERR " e))))))
+
+;; Serializes the fragment parsed from src in the context element named ctx.
+(def- ser-frag ((ctx str) (src str)) -> str
+  (match (h/html-parse-fragment-opts src ctx (h/html-default-limits))
+    ((res/Err e) (cat "ERR " e))
+    ((res/Ok doc) (match (h/html-inner-html doc (h/html-document doc)) ((res/Ok x) x) ((res/Err e) (cat "SERR " e))))))
+
+;; Parses a document that must succeed (test inputs are valid strings, so Err is a test failure upstream).
+(def- must ((src str)) -> h/HtmlDoc
+  (match (h/html-parse src) ((res/Ok d) d) ((res/Err e) (error e))))
+
+;; Value of an ASCII hex digit.
+(def- hexv ((c i64)) -> i64
+  (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Decodes pairs of hex digits from i into sb.
+(def- bx-loop ((h str) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= (fx+ i 1) (len h)) sb
+    (bx-loop h (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 (hexv (byte h i))) (hexv (byte h (fx+ i 1))))))))
+
+;; Decodes a hex string into raw bytes, so non-ASCII and control-character test data keeps this file ASCII.
+(def- bx ((h str)) -> str
+  (strbuf-to-str (bx-loop h 0 (strbuf-new (fx+ (fxshr (len h) 1) 1)))))
+
+;; True when r is an Err.
+(def- (err? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+;; ---------------------------------------------------------------------------
+;; Generated conformance data
+;; ---------------------------------------------------------------------------
+
+;; Document inputs and their WHATWG serializations (expected values from parse5 8.1) (part 1).
+(def- doc-cases-1 () -> (list (pair str str))
+  (list
+        (cons "" "<html><head></head><body></body></html>")
+        (cons "<p>Hello" "<html><head></head><body><p>Hello</p></body></html>")
+        (cons "<!DOCTYPE html><title>T</title><p>x" "<!DOCTYPE html><html><head><title>T</title></head><body><p>x</p></body></html>")
+        (cons "<b>1<i>2</b>3</i>4" "<html><head></head><body><b>1<i>2</i></b><i>3</i>4</body></html>")
+        (cons "<a>1<p>2</a>3</p>" "<html><head></head><body><a>1</a><p><a>2</a>3</p></body></html>")
+        (cons "<table><tr><td>1<td>2<tr><td>3</table>" "<html><head></head><body><table><tbody><tr><td>1</td><td>2</td></tr><tr><td>3</td></tr></tbody></table></body></html>")
+        (cons "<table>x<tr><td>y</table>" "<html><head></head><body>x<table><tbody><tr><td>y</td></tr></tbody></table></body></html>")
+        (cons "<p>1<div>2</div>3" "<html><head></head><body><p>1</p><div>2</div>3</body></html>")
+        (cons "<ul><li>a<li>b</ul>" "<html><head></head><body><ul><li>a</li><li>b</li></ul></body></html>")
+        (cons "<dl><dt>a<dd>b<dt>c</dl>" "<html><head></head><body><dl><dt>a</dt><dd>b</dd><dt>c</dt></dl></body></html>")
+        (cons "<h1>a<h2>b</h1>c" "<html><head></head><body><h1>a</h1><h2>b</h2>c</body></html>")
+        (cons "<form><form>x</form>y" "<html><head></head><body><form>x</form>y</body></html>")
+        (cons "<button>a<button>b" "<html><head></head><body><button>a</button><button>b</button></body></html>")
+        (cons "<p><table>" "<html><head></head><body><p><table></table></p></body></html>")
+        (cons "<svg><circle/><foreignObject><p>x</p></foreignObject></svg>" "<html><head></head><body><svg><circle></circle><foreignObject><p>x</p></foreignObject></svg></body></html>")
+        (cons "<math><mi>x</mi><annotation-xml encoding='text/html'><div>y</div></annotation-xml></math>" "<html><head></head><body><math><mi>x</mi><annotation-xml encoding=\"text/html\"><div>y</div></annotation-xml></math></body></html>")
+        (cons "<svg><desc><b>x</b></desc></svg>" "<html><head></head><body><svg><desc><b>x</b></desc></svg></body></html>")
+        (cons "<svg viewbox='0 0 1 1'><path d=x /><clippath/></svg>" "<html><head></head><body><svg viewBox=\"0 0 1 1\"><path d=\"x\"></path><clipPath></clipPath></svg></body></html>")
+        (cons "<script>a<b</script><style>b>c</style>" "<html><head><script>a<b</script><style>b>c</style></head><body></body></html>")
+        (cons "<textarea>\nx</textarea>" "<html><head></head><body><textarea>x</textarea></body></html>")
+        (cons "<pre>\n\nx</pre>" "<html><head></head><body><pre>\nx</pre></body></html>")
+        (cons "<title>a&amp;b<c></title>" "<html><head><title>a&amp;b&lt;c&gt;</title></head><body></body></html>")
+        (cons "<noscript><p>x</p></noscript>" "<html><head><noscript></noscript></head><body><p>x</p></body></html>")
+        (cons "<head><noscript><link></noscript>" "<html><head><noscript><link></noscript></head><body></body></html>")
+        (cons "<frameset><frame></frameset>" "<html><head></head><frameset><frame></frameset></html>")
+        (cons "<body><frameset>" "<html><head></head><body></body></html>")
+        (cons "<template><tr><td>x</td></tr></template>" "<html><head><template><tr><td>x</td></tr></template></head><body></body></html>")
+        (cons "<template><template>a</template></template>" "<html><head><template><template>a</template></template></head><body></body></html>")
+        (cons "<table><caption>x<td>y</table>" "<html><head></head><body><table><caption>x</caption><tbody><tr><td>y</td></tr></tbody></table></body></html>")
+        (cons "<table><colgroup><col></colgroup><tbody></tbody></table>" "<html><head></head><body><table><colgroup><col></colgroup><tbody></tbody></table></body></html>")
+        (cons "<image src=x>" "<html><head></head><body><img src=\"x\"></body></html>")
+        (cons "<plaintext><b>x</b>" "<html><head></head><body><plaintext><b>x</b></plaintext></body></html>")
+        (cons "<xmp><b></xmp>" "<html><head></head><body><xmp><b></xmp></body></html>")
+        (cons "<iframe><b></iframe>" "<html><head></head><body><iframe><b></iframe></body></html>")
+        (cons "<listing>\nx</listing>" "<html><head></head><body><listing>x</listing></body></html>")
+        (cons "<nobr>a<nobr>b" "<html><head></head><body><nobr>a</nobr><nobr>b</nobr></body></html>")
+        (cons "<marquee><p>x</marquee>" "<html><head></head><body><marquee><p>x</p></marquee></body></html>")
+        (cons "<object><param></object>" "<html><head></head><body><object><param></object></body></html>")
+        (cons "<a href=x><a href=y>z" "<html><head></head><body><a href=\"x\"></a><a href=\"y\">z</a></body></html>")
+        (cons "<b><table><td></b><i></table>x" "<html><head></head><body><b><table><tbody><tr><td><i></i></td></tr></tbody></table>x</b></body></html>")))
+
+;; Document inputs and their WHATWG serializations (expected values from parse5 8.1) (part 2).
+(def- doc-cases-2 () -> (list (pair str str))
+  (list
+        (cons "<div><b><i>a</div>b" "<html><head></head><body><div><b><i>a</i></b></div><b><i>b</i></b></body></html>")
+        (cons "x<!-- c -->y" "<html><head></head><body>x<!-- c -->y</body></html>")
+        (cons "<!--a--!>b" "<!--a--><html><head></head><body>b</body></html>")
+        (cons "<!-->x" "<!----><html><head></head><body>x</body></html>")
+        (cons "<!--->x" "<!----><html><head></head><body>x</body></html>")
+        (cons "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\">x" "<!DOCTYPE html><html><head></head><body>x</body></html>")
+        (cons "</br>" "<html><head></head><body><br></body></html>")
+        (cons "</p>" "<html><head></head><body></body></html>")
+        (cons "<p></p></p>" "<html><head></head><body><p></p><p></p></body></html>")
+        (cons (cat "a" (bx "00") "b") "<html><head></head><body>ab</body></html>")
+        (cons (cat "<svg>" (bx "00") "</svg>") (cat "<html><head></head><body><svg>" (bx "efbfbd") "</svg></body></html>"))
+        (cons "&notit; &notin; &amp &AMP; &#X41; &#128; &#xD800; &#0; &#x110000;" (cat "<html><head></head><body>" (bx "c2ac") "it; " (bx "e28889") " &amp; &amp; A " (bx "e282ac") " " (bx "efbfbd") " " (bx "efbfbd") " " (bx "efbfbd") "</body></html>"))
+        (cons "<a title='&amp &ampx &amp; &notit'>" "<html><head></head><body><a title=\"&amp; &amp;ampx &amp; &amp;notit\"></a></body></html>")
+        (cons "<div id=a id=b class=c>" "<html><head></head><body><div id=\"a\" class=\"c\"></div></body></html>")
+        (cons "<P CLASS=X>" "<html><head></head><body><p class=\"X\"></p></body></html>")
+        (cons "<br/>x" "<html><head></head><body><br>x</body></html>")
+        (cons "<div/>x" "<html><head></head><body><div>x</div></body></html>")
+        (cons "<p>a<p>b" "<html><head></head><body><p>a</p><p>b</p></body></html>")
+        (cons "<td>x" "<html><head></head><body>x</body></html>")
+        (cons "<html><head></head><body></body></html>" "<html><head></head><body></body></html>")
+        (cons "<body a=1><body b=2 a=3>" "<html><head></head><body a=\"1\" b=\"2\"></body></html>")
+        (cons "<html lang=en>" "<html lang=\"en\"><head></head><body></body></html>")
+        (cons "</html>x" "<html><head></head><body>x</body></html>")
+        (cons "<math><mtext><b>x</b></mtext></math>" "<html><head></head><body><math><mtext><b>x</b></mtext></math></body></html>")
+        (cons "<svg><title><b>x</b></title></svg>" "<html><head></head><body><svg><title><b>x</b></title></svg></body></html>")
+        (cons "<svg><p>" "<html><head></head><body><svg></svg><p></p></body></html>")
+        (cons "<svg><font color=red>" "<html><head></head><body><svg></svg><font color=\"red\"></font></body></html>")
+        (cons "<svg><font>x</font></svg>" "<html><head></head><body><svg><font>x</font></svg></body></html>")
+        (cons "<ruby>a<rt>b<rp>c</ruby>" "<html><head></head><body><ruby>a<rt>b</rt><rp>c</rp></ruby></body></html>")
+        (cons "<p>x<hr>y" "<html><head></head><body><p>x</p><hr>y</body></html>")
+        (cons "<li>a<ul><li>b</ul>" "<html><head></head><body><li>a<ul><li>b</li></ul></li></body></html>")
+        (cons "<table><td><table><td></table></table>" "<html><head></head><body><table><tbody><tr><td><table><tbody><tr><td></td></tr></tbody></table></td></tr></tbody></table></body></html>")
+        (cons "<table><tr><td><svg><desc><td>" "<html><head></head><body><table><tbody><tr><td><svg><desc></desc></svg></td><td></td></tr></tbody></table></body></html>")
+        (cons "<a><b>c</a>d" "<html><head></head><body><a><b>c</b></a><b>d</b></body></html>")
+        (cons "<b>a<p>b</b>c" "<html><head></head><body><b>a</b><p><b>b</b>c</p></body></html>")
+        (cons "<span><div></span></div>" "<html><head></head><body><span><div></div></span></body></html>")
+        (cons "<em><strong>a</em>b</strong>" "<html><head></head><body><em><strong>a</strong></em><strong>b</strong></body></html>")
+        (cons "<keygen>x" "<html><head></head><body><keygen>x</body></html>")
+        (cons "<input type=hidden><input>" "<html><head></head><body><input type=\"hidden\"><input></body></html>")
+        (cons "<wbr><area><embed>" "<html><head></head><body><wbr><area><embed></body></html>")))
+
+;; Document inputs and their WHATWG serializations (expected values from parse5 8.1) (part 3).
+(def- doc-cases-3 () -> (list (pair str str))
+  (list
+        (cons "<colgroup>x" "<html><head></head><body>x</body></html>")
+        (cons "<caption>x" "<html><head></head><body>x</body></html>")
+        (cons "<base href=x><link rel=y>" "<html><head><base href=\"x\"><link rel=\"y\"></head><body></body></html>")
+        (cons "<p>a\r\nb\rc" "<html><head></head><body><p>a\nb\nc</p></body></html>")
+        (cons "<div>&nbsp;&lt;&gt;&quot;</div>" "<html><head></head><body><div>&nbsp;&lt;&gt;\"</div></body></html>")
+        (cons "<a href=\"a&b\" title=\"x&quot;y\">t</a>" "<html><head></head><body><a href=\"a&amp;b\" title=\"x&quot;y\">t</a></body></html>")
+        (cons "<svg><a xlink:href=x xml:lang=en>t</a></svg>" "<html><head></head><body><svg><a xlink:href=\"x\" xml:lang=\"en\">t</a></svg></body></html>")
+        (cons "<math definitionURL=x><mi>y</mi></math>" "<html><head></head><body><math definitionURL=\"x\"><mi>y</mi></math></body></html>")
+        (cons "<b><b><b><b>x</b></b></b></b>" "<html><head></head><body><b><b><b><b>x</b></b></b></b></body></html>")
+        (cons "<p><b><i><u><s>x</p>y" "<html><head></head><body><p><b><i><u><s>x</s></u></i></b></p><b><i><u><s>y</s></u></i></b></body></html>")
+        (cons "<table><tbody><tr><th>h</table>" "<html><head></head><body><table><tbody><tr><th>h</th></tr></tbody></table></body></html>")
+        (cons "<div>a<!--x-->b</div>" "<html><head></head><body><div>a<!--x-->b</div></body></html>")
+        (cons "<!DOCTYPE html><html><body>&#x1F600;&copy;</body></html>" (cat "<!DOCTYPE html><html><head></head><body>" (bx "f09f9880c2a9") "</body></html>"))
+        (cons "<details><summary>s</summary>d</details>" "<html><head></head><body><details><summary>s</summary>d</details></body></html>")
+        (cons "<main><search>x</search></main>" "<html><head></head><body><main><search>x</search></main></body></html>")
+        (cons "<p><search>x</search>" "<html><head></head><body><p></p><search>x</search></body></html>")
+        (cons "<select-like>x</select-like>" "<html><head></head><body><select-like>x</select-like></body></html>")
+        (cons "<custom-el a=1>y</custom-el>" "<html><head></head><body><custom-el a=\"1\">y</custom-el></body></html>")
+        (cons "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>" "<html><head></head><body><table><tbody><tr><td>a</td></tr><tr><td>b</td></tr></tbody></table></body></html>")
+        (cons "<ol><li><p>a<li>b</ol>" "<html><head></head><body><ol><li><p>a</p></li><li>b</li></ol></body></html>")
+        (cons "<dd>a<dt>b" "<html><head></head><body><dd>a</dd><dt>b</dt></body></html>")
+        (cons "<h2><h3>x</h3></h2>" "<html><head></head><body><h2></h2><h3>x</h3></body></html>")
+        (cons "<address><p>a</address>b" "<html><head></head><body><address><p>a</p></address>b</body></html>")))
+
+;; Fragment context, input and innerHTML serialization (expected values from parse5 8.1) (part 1).
+(def- frag-cases-1 () -> (list (pair str str))
+  (list
+        (cons "div|<p>a<p>b" "<p>a</p><p>b</p>")
+        (cons "table|<tr><td>x" "<tbody><tr><td>x</td></tr></tbody>")
+        (cons "tr|<td>a<td>b" "<td>a</td><td>b</td>")
+        (cons "textarea|</textarea>x" "&lt;/textarea&gt;x")
+        (cons "title|a<b>&amp;" "a&lt;b&gt;&amp;")
+        (cons "script|<!-- x -->" "&lt;!-- x --&gt;")
+        (cons "style|a{}</style>" "a{}&lt;/style&gt;")
+        (cons "svg|<rect/><p>x" "<rect></rect><p>x</p>")
+        (cons "math|<mi>x</mi>" "<mi>x</mi>")
+        (cons "template|<tr><td>x" "<tr><td>x</td></tr>")
+        (cons "body|<html><head><body>x" "x")
+        (cons "ul|<li>a<li>b" "<li>a</li><li>b</li>")
+        (cons "pre|\nx" "\nx")
+        (cons "plaintext|<b>" "&lt;b&gt;")
+        (cons "td|x</td>y" "xy")
+        (cons "span|<b>1<i>2</b>3" "<b>1<i>2</i></b><i>3</i>")
+        (cons "colgroup|<col>x" "<col>")
+        (cons "caption|a<td>b" "ab")
+        (cons "tbody|<tr>x" "<tr></tr>x")
+        (cons "p|<div>x" "<div>x</div>")))
+
+;; Doctypes and the document mode they select (0 no-quirks, 1 quirks, 2 limited-quirks; parse5 8.1) (part 1).
+(def- mode-cases-1 () -> (list (pair str str))
+  (list
+        (cons "<!DOCTYPE html>" "0")
+        (cons "<!doctype HTML>" "0")
+        (cons "" "1")
+        (cons "<!DOCTYPE html SYSTEM \"about:legacy-compat\">" "0")
+        (cons "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\">" "0")
+        (cons "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">" "0")
+        (cons "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">" "1")
+        (cons "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">" "2")
+        (cons "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"x\">" "2")
+        (cons "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\" \"x\">" "0")
+        (cons "<!DOCTYPE foo>" "1")
+        (cons "<!DOCTYPE html PUBLIC \"-//IETF//DTD HTML 2.0//EN\">" "1")
+        (cons "<!DOCTYPE html SYSTEM \"http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd\">" "1")))
+
+;; Selectors and the document-order indices of the elements they match in css-doc (css-select 5.1, adjudicated) (part 1).
+(def- css-cases-1 () -> (list (pair str str))
+  (list
+        (cons "*" "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62")
+        (cons "div" "4,44,53,57,58")
+        (cons "DIV" "4,44,53,57,58")
+        (cons "p" "6,42,43,45,47,49,62")
+        (cons "li" "10,11,12,13,15")
+        (cons "td" "23,24,26,27,29,30")
+        (cons "#top" "4")
+        (cons "#t1" "5")
+        (cons "#list" "9")
+        (cons ".i" "10,11,12,13,15")
+        (cons ".i.first" "10")
+        (cons ".first.i" "10")
+        (cons ".Page" "3")
+        (cons ".page" "")
+        (cons ".hdr.wide" "4")
+        (cons "div.box" "44,53")
+        (cons "p.n" "45,47")
+        (cons ".n" "45,46,47")
+        (cons "ul#list > li" "10,11,12,13,15")
+        (cons "ul li span" "14")
+        (cons "body > div" "4,57,58")
+        (cons "div p" "6,45,47")
+        (cons "div > p" "6,45,47")
+        (cons "h1 + p" "6")
+        (cons "h2 ~ div" "44,53")
+        (cons "h2 ~ p" "42,43")
+        (cons "li + li" "11,12,13,15")
+        (cons "li ~ li" "11,12,13,15")
+        (cons "li:first-child" "10")
+        (cons "li:last-child" "15")
+        (cons "span:only-child" "14")
+        (cons "td:empty" "30")
+        (cons "p:empty" "43")
+        (cons "li:empty" "15")
+        (cons ":root" "0")
+        (cons "html" "0")
+        (cons "li:nth-child(2)" "11")
+        (cons "li:nth-child(odd)" "10,12,15")
+        (cons "li:nth-child(even)" "11,13")
+        (cons "li:nth-child(2n+1)" "10,12,15")))
+
+;; Selectors and the document-order indices of the elements they match in css-doc (css-select 5.1, adjudicated) (part 2).
+(def- css-cases-2 () -> (list (pair str str))
+  (list
+        (cons "li:nth-child(-n+3)" "10,11,12")
+        (cons "li:nth-child(n+4)" "13,15")
+        (cons "li:nth-last-child(2)" "13")
+        (cons "li:nth-last-child(odd)" "10,12,15")
+        (cons "td:nth-child(2)" "24,27,30")
+        (cons "tr:nth-child(2n)" "25")
+        (cons "tbody tr:nth-of-type(2)" "25")
+        (cons "p:first-of-type" "6,42,45,49,62")
+        (cons "p:last-of-type" "6,43,47,49,62")
+        (cons "p:only-of-type" "6,49,62")
+        (cons "p:nth-of-type(2)" "43,47")
+        (cons "p:nth-last-of-type(1)" "6,43,47,49,62")
+        (cons "h2:only-of-type" "41,52")
+        (cons "[data-x]" "4")
+        (cons "[data-x='Alpha Beta']" "4")
+        (cons "[data-x~=Beta]" "4")
+        (cons "[data-x~=beta]" "")
+        (cons "[data-x~=beta i]" "4")
+        (cons "[data-x^=Alp]" "4")
+        (cons "[data-x$=eta]" "4")
+        (cons "[data-x*='a B']" "4")
+        (cons "[lang|=en]" "0")
+        (cons "[data-lang|=en]" "51")
+        (cons "[title='x-y']" "4")
+        (cons "[title|=x]" "4")
+        (cons "[href^='https']" "7")
+        (cons "[href^=http]" "7,8")
+        (cons "[href$='.example']" "8")
+        (cons "[href*=example]" "7,8,56")
+        (cons "a[href]" "7,8,56")
+        (cons "a:not([href])" "55")
+        (cons "[hreflang=en]" "56")
+        (cons "[hreflang=en s]" "")
+        (cons "[type=CHECKBOX]" "32")
+        (cons "[class~=i]" "10,11,12,13,15")
+        (cons "[class~=I]" "")
+        (cons "li:not(.first)" "11,12,13,15")
+        (cons "li:not(.first):not(.last)" "11,12,13")
+        (cons "li:not(.first, .last)" "11,12,13")
+        (cons "p:not(.n, .lead)" "42,43,49,62")))
+
+;; Selectors and the document-order indices of the elements they match in css-doc (css-select 5.1, adjudicated) (part 3).
+(def- css-cases-3 () -> (list (pair str str))
+  (list
+        (cons ":not(div)" "0,1,2,3,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,45,46,47,48,49,50,51,52,54,55,56,59,60,61,62")
+        (cons ":is(h1, h2)" "5,41,52")
+        (cons ":where(h1, h2)" "5,41,52")
+        (cons ":is(ul, table) > :first-child" "10,17")
+        (cons "section :is(p, span).n" "45,46,47")
+        (cons "div:has(> p)" "4,44")
+        (cons "div:has(p)" "4,44")
+        (cons "section:has(h2.Title)" "51")
+        (cons "ul:has(> li.special)" "9")
+        (cons "li:has(+ li.special)" "11")
+        (cons "li:has(~ li.last)" "10,11,12,13")
+        (cons "section:has(img)" "51")
+        (cons "div:not(:has(*))" "53,57,58")
+        (cons "h1, h2" "5,41,52")
+        (cons "li.first, li.last, td:empty" "10,15,30")
+        (cons "#top p a" "7,8")
+        (cons "#top > p > a.ext" "8")
+        (cons "table td" "23,24,26,27,29,30")
+        (cons "table > tr" "")
+        (cons "table > tbody > tr > td" "23,24,26,27,29,30")
+        (cons "thead th:last-child" "20")
+        (cons "tr.r.odd td" "26,27")
+        (cons "form input" "32,33,34")
+        (cons "input:checked" "32")
+        (cons "input:disabled" "34")
+        (cons "input:enabled" "32,33")
+        (cons "option:checked" "36")
+        (cons "button:enabled" "38")
+        (cons "a:link" "7,8,56")
+        (cons "a:any-link" "7,8,56")
+        (cons "#\\31 23" "58")
+        (cons "#\\31\\32\\33" "58")
+        (cons ".a\\&b" "57")
+        (cons ".x\\:y" "58")
+        (cons "[id='123']" "58")
+        (cons "svg circle" "60")
+        (cons "circle.c" "60")
+        (cons "foreignObject p" "62")
+        (cons "foreignobject p" "")
+        (cons "p.fo" "62")))
+
+;; Selectors and the document-order indices of the elements they match in css-doc (css-select 5.1, adjudicated) (part 4).
+(def- css-cases-4 () -> (list (pair str str))
+  (list
+        (cons "svg *" "60,61,62")
+        (cons "body *:first-child" "4,5,7,10,14,17,18,19,22,23,26,29,32,36,41,45,49,50,52,60,62")
+        (cons "section > *:last-child" "48,56")
+        (cons "div.box > :nth-child(2)" "46")
+        (cons "div.box :nth-child(odd)" "45,47")
+        (cons "li:nth-child(3 of .i)" "12")
+        (cons "li:nth-child(even of .i)" "11,13")
+        (cons "li:nth-last-child(1 of .i)" "15")
+        (cons "p:nth-child(2 of p)" "43,47")
+        (cons "*:not(p):not(div):not(li):not(td)" "0,1,2,3,5,7,8,9,14,16,17,18,19,20,21,22,25,28,31,32,33,34,35,36,37,38,39,40,41,46,48,50,51,52,54,55,56,59,60,61")
+        (cons "article p em" "50")
+        (cons "section article > p" "49")
+        (cons "section > p ~ div" "44")
+        (cons "h2 + p + p" "43")
+        (cons "p + div.box" "44")
+        (cons "body > section:nth-of-type(2)" "51")
+        (cons "section:nth-of-type(2) > h2" "52")
+        (cons "section:last-of-type h2" "52")
+        (cons "ul > li:nth-child(5):empty" "15")
+        (cons "li:nth-child(n):nth-last-child(n)" "10,11,12,13,15")
+        (cons "td:nth-child(1):nth-last-child(2)" "23,26,29")
+        (cons "tr:only-child" "18")
+        (cons "thead tr:only-child" "18")
+        (cons "html > body" "3")
+        (cons "head title" "2")
+        (cons "title" "2")
+        (cons ":empty" "15,30,32,33,34,43,53,54,60")
+        (cons "a:not(:link)" "55")
+        (cons "[data-n]" "12")
+        (cons "[data-n='3']" "12")
+        (cons "[DATA-N='3']" "12")
+        (cons ":FIRST-CHILD.i" "10")
+        (cons "LI:Nth-Child(ODD)" "10,12,15")
+        (cons "ul > li.i:nth-child( 2n + 1 )" "10,12,15")
+        (cons "li:nth-child(+2n-1)" "10,12,15")
+        (cons "li:nth-child(-2n+5)" "10,12,15")
+        (cons "li:nth-child(0n+3)" "12")
+        (cons "li:nth-child(3n)" "12")
+        (cons "li:nth-child(-n)" "")
+        (cons "li:nth-child(100)" "")))
+
+;; Selectors and the document-order indices of the elements they match in css-doc (css-select 5.1, adjudicated) (part 5).
+(def- css-cases-5 () -> (list (pair str str))
+  (list
+        (cons "div#top.hdr[data-x]" "4")
+        (cons "*#top" "4")
+        (cons "*.i" "10,11,12,13,15")
+        (cons "section#s2 > a[href]" "56")
+        (cons "body section div.box.empty" "53")))
+
+;; The selector test document.
+(def- css-doc () -> str
+  "<!DOCTYPE html><html lang='en-US'><head><title>T</title></head><body class='Page main'><div id='top' class='hdr wide' data-x='Alpha Beta' title='x-y'><h1 id='t1'>Title</h1><p class='lead'>Intro <a href='https://a.example/x'>a1</a> <a href='http://b.example' class='ext'>a2</a></p></div><ul id='list' lang='fr'><li class='i first'>one</li><li class='i'>two</li><li class='i special' data-n='3'>three</li><li class='i'><span>four</span></li><li class='i last'></li></ul><table id='tbl'><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr class='r'><td>1</td><td>2</td></tr><tr class='r odd'><td>3</td><td>4</td></tr><tr class='r'><td>5</td><td></td></tr></tbody></table><form id='f'><input type='checkbox' checked id='c1'><input type='radio' id='c2'><input type='text' disabled id='c3'><select id='s'><option selected>o1</option><option>o2</option></select><button>b</button><textarea>t</textarea></form><section id='s1'><h2>S1</h2><p id='p1'>x<!-- c --></p><p id='p2'></p><div class='box'><p class='n'>n1</p><span class='n'>n2</span><p class='n'>n3</p></div><article><p>deep <em>e</em></p></article></section><section id='s2' data-tags='a b c' data-lang='en-GB'><h2 class='Title'>S2</h2><div class='box empty'></div><img src='x.png' alt='pic'><a name='anchor'>no href</a><a href='mailto:z@example.com' hreflang='EN'>mail</a></section><div id='\\31 23' class='a&amp;b'>esc</div><div id='123' class='x:y'>esc2</div><svg id='g'><circle class='c'></circle><foreignObject><p class='fo'>f</p></foreignObject></svg></body></html>")
+
+;; Every generated document case.
+(def- all-doc-cases () -> (list (pair str str))
+  (append (doc-cases-1) (doc-cases-2) (doc-cases-3)))
+
+;; Every generated fragment case.
+(def- all-frag-cases () -> (list (pair str str))
+  (append (frag-cases-1)))
+
+;; Every generated document-mode case.
+(def- all-mode-cases () -> (list (pair str str))
+  (append (mode-cases-1)))
+
+;; Every generated selector case.
+(def- all-css-cases () -> (list (pair str str))
+  (append (css-cases-1) (css-cases-2) (css-cases-3) (css-cases-4) (css-cases-5)))
+;; XSS payloads and their reviewed sanitized output with the default allowlist (part 1).
+(def- xss-cases-1 () -> (list (pair str str))
+  (list
+        (cons "<script>alert(1)</script>ok" "ok")
+        (cons "<img src=x onerror=alert(1)>" "<img src=\"x\">")
+        (cons "<svg onload=alert(1)>" "")
+        (cons "<body onload=alert(1)>b" "b")
+        (cons "<iframe src=\"javascript:alert(1)\"></iframe>i" "i")
+        (cons "<a href=\"javascript:alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"JaVaScRiPt:alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\" &#14; javascript:alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"java&#x09;script:alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"java&#x0A;script:alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"java&#x0D;script:alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"&#106;&#97;&#118;&#97;&#115;&#99;&#114;&#105;&#112;&#116;&#58;alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"&#x6A;avascript:alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"javascript&colon;alert(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"vbscript:msgbox(1)\">x</a>" "<a>x</a>")
+        (cons "<a href=\"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==\">x</a>" "<a>x</a>")
+        (cons "<img src=\"data:image/svg+xml,<svg onload=alert(1)>\">" "<img>")
+        (cons "<div style=\"background:url(javascript:alert(1))\">x</div>" "<div>x</div>")
+        (cons "<math><mtext><table><mglyph><style><img src=x onerror=alert(1)>" "")
+        (cons "<svg><style><img src=x onerror=alert(1)></style></svg>" "<img src=\"x\">")
+        (cons "<noscript><p title=\"</noscript><img src=x onerror=alert(1)>\">" "")
+        (cons "<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>" "")
+        (cons "<template><script>alert(1)</script></template>t" "t")
+        (cons "<object data=\"javascript:alert(1)\"></object>o" "o")
+        (cons "<embed src=\"javascript:alert(1)\">" "")
+        (cons "<input onfocus=alert(1) autofocus>" "")
+        (cons "<details open ontoggle=alert(1)><summary>s</summary></details>" "<details><summary>s</summary></details>")
+        (cons "<video><source onerror=alert(1)></video>" "")
+        (cons "<a href=\"https://ok.example/\" onmouseover=\"alert(1)\">ok</a>" "<a href=\"https://ok.example/\">ok</a>")
+        (cons "<scr<script>ipt>alert(1)</scr</script>ipt>" "ipt&gt;alert(1)ipt&gt;")))
+
+;; XSS payloads and their reviewed sanitized output with the default allowlist (part 2).
+(def- xss-cases-2 () -> (list (pair str str))
+  (list
+        (cons "<<script>alert(1)//<</script>" "&lt;")
+        (cons "<img \"\"\"><script>alert(1)</script>\">" "<img>\"&gt;")
+        (cons "<img src=x:alert(alt) onerror=eval(src) alt=0>" "<img alt=\"0\">")
+        (cons "<a href=\"  mailto:a@b.c\">m</a>" "<a href=\"  mailto:a@b.c\">m</a>")
+        (cons "<a href=\"/relative?x=1&y=2\">r</a>" "<a href=\"/relative?x=1&amp;y=2\">r</a>")
+        (cons "<a href=\"//evil.example\">p</a>" "<a href=\"//evil.example\">p</a>")
+        (cons "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>" "<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>")
+        (cons "<!--<script>alert(1)</script>-->c" "c")
+        (cons "<xmp><script>alert(1)</script></xmp>x" "x")
+        (cons "<plaintext><script>alert(1)" "")
+        (cons "<meta http-equiv=\"refresh\" content=\"0;url=javascript:alert(1)\">m" "m")
+        (cons "<base href=\"javascript:alert(1)//\">" "")
+        (cons "<link rel=stylesheet href=\"javascript:alert(1)\">" "")
+        (cons "<style>@import 'javascript:alert(1)';</style>s" "s")
+        (cons (cat "<a href=\"java" (bx "00") "script:alert(1)\">n</a>") (cat "<a href=\"java" (bx "efbfbd") "script:alert(1)\">n</a>"))
+        (cons "<a href=\"&#0;javascript:alert(1)\">z</a>" (cat "<a href=\"" (bx "efbfbd") "javascript:alert(1)\">z</a>"))
+        (cons "<svg><a xlink:href=\"javascript:alert(1)\"><text>x</text></a></svg>" "")
+        (cons "<a title=\"&quot;onmouseover=alert(1)\" href=\"#\">q</a>" "<a title=\"&quot;onmouseover=alert(1)\" href=\"#\">q</a>")
+        (cons "<img src=\"https://x.example/a.png\" srcset=\"javascript:alert(1)\" alt=\"a\">" "<img src=\"https://x.example/a.png\" alt=\"a\">")
+        (cons "<table background=\"javascript:alert(1)\"><tr><td>t</td></tr></table>" "<table><tbody><tr><td>t</td></tr></tbody></table>")
+        (cons "<a href=\"&#x26;#106;avascript:alert(1)\">dbl</a>" "<a href=\"&amp;#106;avascript:alert(1)\">dbl</a>")
+        (cons (cat "<a href=\"" (bx "0102") "javascript:alert(1)\">ctl</a>") "<a>ctl</a>")
+        (cons "<blockquote cite=\"javascript:alert(1)\">q</blockquote>" "<blockquote>q</blockquote>")
+        (cons "<p onclick=\"x\" class=\"c\" id=\"i\" title=\"t\">keep</p>" "<p class=\"c\" id=\"i\" title=\"t\">keep</p>")
+        (cons "<b>bold<i>both</b>italic</i>" "<b>bold<i>both</i></b><i>italic</i>")
+        (cons "<a href=\"https://a.example/?q=1&amp;r=2\">amp</a>" "<a href=\"https://a.example/?q=1&amp;r=2\">amp</a>")))
+
+;; Every sanitizer payload case.
+(def- all-xss-cases () -> (list (pair str str))
+  (append (xss-cases-1) (xss-cases-2)))
+
+;; ---------------------------------------------------------------------------
+;; Sections
+;; ---------------------------------------------------------------------------
+
+;; Splits a "ctx|src" fragment key at its first bar into (values ctx src).
+(def- split-bar ((k str)) -> (values str str)
+  (let ((i (string-find k "|" 0))) (values (sub k 0 i) (sub k (fx+ i 1) (len k)))))
+
+;; Tree construction and serialization of every document case.
+(def- t-docs ((xs (list (pair str str))) (tl Tally)) -> Tally
+  (if (null xs) tl
+    (t-docs (cdr xs) (ck (cat "doc " (format-sexp (car (car xs)))) (cdr (car xs)) (ser (car (car xs))) tl))))
+
+;; Serialization is a fixpoint after one round trip: serialize(parse(s)) == s for every serialized document s
+;; (PLAINTEXT, which swallows its own end tag, is the one construct whose serialization cannot round-trip).
+(def- t-roundtrip ((xs (list (pair str str))) (tl Tally)) -> Tally
+  (cond
+    ((null xs) tl)
+    ((fx>= (string-find (car (car xs)) "plaintext" 0) 0) (t-roundtrip (cdr xs) tl))
+    (t (let* ((s1 (ser (cdr (car xs)))) (s2 (ser s1)))
+         (t-roundtrip (cdr xs) (ck (cat "roundtrip " (format-sexp (car (car xs)))) s1 s2 tl))))))
+
+;; Maps nodes to their tag names.
+(def- names ((doc h/HtmlDoc) (xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (names doc (cdr xs) (cons (h/html-tag-name doc (car xs)) acc))))
+
+;; Fragment parsing (13.4) of every fragment case.
+(def- t-frags ((xs (list (pair str str))) (tl Tally)) -> Tally
+  (if (null xs) tl
+    (bind (ctx src) (split-bar (car (car xs)))
+      (t-frags (cdr xs) (ck (cat "fragment " ctx " " (format-sexp src)) (cdr (car xs)) (ser-frag ctx src) tl)))))
+
+;; Document mode selection (no-quirks, quirks, limited-quirks) from the DOCTYPE token.
+(def- t-modes ((xs (list (pair str str))) (tl Tally)) -> Tally
+  (if (null xs) tl
+    (t-modes (cdr xs) (ck (cat "mode " (car (car xs))) (cdr (car xs))
+                         (str (h/htmldoc-quirks (must (cat (car (car xs)) "<p>x")))) tl))))
+
+;; Maps node ids to their document-order element positions.
+(def- index-map ((xs (list i64)) (k i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (null xs) acc (index-map (cdr xs) (fx+ k 1) (put acc (car xs) k))))
+
+;; Formats matched nodes as comma-separated element positions.
+(def- fmt-ids ((xs (list i64)) (ix (map i64 i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) ",") (fmt-ids (cdr xs) ix (cons (str (get-or ix (car xs) -1)) acc))))
+
+;; querySelectorAll of every selector case against the selector document.
+(def- t-css ((doc h/HtmlDoc) (ix (map i64 i64)) (xs (list (pair str str))) (tl Tally)) -> Tally
+  (if (null xs) tl
+    (let ((got (match (css/css-query-all doc (car (car xs))) ((res/Ok ns) (fmt-ids ns ix nil)) ((res/Err e) (cat "ERR " e)))))
+      (t-css doc ix (cdr xs) (ck (cat "css " (car (car xs))) (cdr (car xs)) got tl)))))
+
+;; Returns the first node matching sel in doc (the selector must match).
+(def- one ((doc h/HtmlDoc) (sel str)) -> i64
+  (match (css/css-query-one doc sel) ((res/Ok n) n) ((res/Err e) (error e))))
+
+;; DOM navigation and accessor API, including rejection of foreign handles.
+(def- t-api ((tl Tally)) -> Tally
+  (let* ((doc (must "<!DOCTYPE html><html lang=en><body><div id=a class='x y'>t1<b>b</b><!--c-->t2</div><p>p</p><svg><circle r=1></circle></svg></body></html>"))
+         (root (h/html-root-element doc)) (dv (one doc "#a")) (b (one doc "b")) (c (one doc "circle"))
+         (dt (car (h/html-children doc (h/html-document doc)))))
+    (->> tl
+      (ck "api root name" "html" (h/html-tag-name doc root))
+      (ckb "api root kind" (eq (h/html-node-kind doc root) 'element))
+      (ckb "api document kind" (eq (h/html-node-kind doc (h/html-document doc)) 'document))
+      (ckb "api doctype kind" (eq (h/html-node-kind doc dt) 'doctype))
+      (ck "api doctype name" "html" (h/html-tag-name doc dt))
+      (ck "api attr" "en" (match (h/html-attr doc root "LANG") ((res/Some v) v) ((res/None) "none")))
+      (ckb "api attr missing" (match (h/html-attr doc root "dir") ((res/Some _) nil) ((res/None) t)))
+      (ck "api attrs" "((\"id\" . \"a\") (\"class\" . \"x y\"))" (format-sexp (h/html-attrs doc dv)))
+      (ck "api attr names" "(\"id\" \"class\")" (format-sexp (h/html-attr-names doc dv)))
+      (ck "api child count" "4" (str (length (h/html-children doc dv))))
+      (ck "api element children" "(\"b\")" (format-sexp (names doc (h/html-element-children doc dv) nil)))
+      (ck "api text content" "t1bt2" (h/html-text-content doc dv))
+      (ck "api comment text" "c" (h/html-text doc (car (cdr (cdr (h/html-children doc dv))))))
+      (ckb "api parent" (fx= (h/html-parent doc b) dv))
+      (ckb "api namespace" (eq (h/html-namespace doc c) 'svg))
+      (ck "api descendants" "10" (str (length (h/html-descendants doc (one doc "body")))))
+      (ck "api outer" "<b>b</b>" (match (h/html-outer-html doc b) ((res/Ok x) x) ((res/Err e) e)))
+      (ck "api inner" "t1<b>b</b><!--c-->t2" (match (h/html-inner-html doc dv) ((res/Ok x) x) ((res/Err e) e)))
+      (ckb "api foreign handle" (and (not (h/html-node? doc -5)) (not (h/html-node? doc 999999999)) (not (h/html-node? doc 3))))
+      (ckb "api invalid name" (equal (h/html-tag-name doc -1) ""))
+      (ckb "api invalid children" (null (h/html-children doc 999999999)))
+      (ckb "api invalid kind" (eq (h/html-node-kind doc 7) 'invalid))
+      (ckb "api non-string input" (err? (h/html-parse 42)))
+      (ckb "api inner invalid" (err? (h/html-inner-html doc -3))))))
+
+;; Builds n nested open tags of name t.
+(def- nest ((t0 str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (string-join acc "") (nest t0 (fx- n 1) (cons (cat "<" t0 ">") acc))))
+
+;; Builds an element with n distinct attributes.
+(def- many-attrs ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (cat "<div" (string-join acc "") ">") (many-attrs (fx- n 1) (cons (cat " a" (str n) "=1") acc))))
+
+;; Limits are enforced before allocation and reported as Err: depth, nodes, attributes, input and output bytes.
+(def- t-limits ((tl Tally)) -> Tally
+  (let ((dflt (h/html-default-limits)))
+    (->> tl
+      (ckb "limit depth 600 > 512" (err? (h/html-parse-opts (nest "div" 600 nil) dflt)))
+      (ckb "limit depth 500 ok" (not (err? (h/html-parse-opts (nest "div" 500 nil) dflt))))
+      (ckb "limit depth raised" (not (err? (h/html-parse-opts (nest "div" 600 nil) (h/html-limits 1000000 1000 100000 256 1000000)))))
+      (ckb "limit nodes" (err? (h/html-parse-opts (nest "p" 50 nil) (h/html-limits 1000000 512 20 256 1000000))))
+      (ckb "limit attrs 300 > 256" (err? (h/html-parse-opts (many-attrs 300 nil) dflt)))
+      (ckb "limit attrs raised" (not (err? (h/html-parse-opts (many-attrs 300 nil) (h/html-limits 1000000 512 1000 4096 1000000)))))
+      (ckb "limit input bytes" (err? (h/html-parse-opts "<p>0123456789" (h/html-limits 5 512 1000 256 1000))))
+      (ckb "limit output bytes" (err? (h/html-serialize-opts (must "<p>0123456789</p>") (h/html-limits 1000 512 1000 256 10))))
+      (ckb "limit fragment depth" (err? (h/html-parse-fragment-opts (nest "span" 600 nil) "div" dflt)))
+      (ckb "limit clamp negative" (err? (h/html-parse-opts "x" (h/html-limits -5 -1 -1 -1 -1)))))))
+
+;; Decodes s with the given attribute rule.
+(def- dec ((s str) (attr? bool)) -> str
+  (ent/html-decode-refs s 0 (len s) attr?))
+
+;; Named and numeric character references (13.2.5.72-80), including legacy prefixes and the attribute rule.
+(def- t-entities ((tl Tally)) -> Tally
+  (->> tl
+    (ck "ent basic" "&<>\"'" (dec "&amp;&lt;&gt;&quot;&apos;" nil))
+    (ck "ent legacy prefix" (cat (bx "c2ac") "it;") (dec "&notit;" nil))
+    (ck "ent full name" (bx "e28889") (dec "&notin;" nil))
+    (ck "ent no semicolon text" "&x" (dec "&ampx" nil))
+    (ck "ent no semicolon attr" "&ampx" (dec "&ampx" t))
+    (ck "ent attr equals" "&amp=" (dec "&amp=" t))
+    (ck "ent attr end" "<" (dec "&lt" t))
+    (ck "ent uppercase legacy" "&" (dec "&AMP" nil))
+    (ck "ent windows-1252" (bx "e282ace28093") (dec "&#x80;&#150;" nil))
+    (ck "ent surrogate" (bx "efbfbd") (dec "&#xD800;" nil))
+    (ck "ent zero" (bx "efbfbd") (dec "&#0;" nil))
+    (ck "ent too large" (bx "efbfbd") (dec "&#x110000;" nil))
+    (ck "ent saturating" (bx "efbfbd") (dec "&#99999999999999999999999;" nil))
+    (ck "ent no digits" "&#x;" (dec "&#x;" nil))
+    (ck "ent bare" "&; & &" (dec "&; & &" nil))
+    (ck "ent unknown" "&zzzz;" (dec "&zzzz;" nil))
+    (ck "ent longest" (bx "e288b3") (dec "&CounterClockwiseContourIntegral;" nil))
+    (ck "ent two code points" (bx "e28982ccb8") (dec "&NotEqualTilde;" nil))
+    (ck "ent decimal no semicolon" "A!" (dec "&#65!" nil))
+    (ck "ent hex mixed case" (bx "f09f9880") (dec "&#X1f600;" nil))
+    (ck "ent C1 unmapped" (bx "c281") (dec "&#x81;" nil))
+    (ck "ent noncharacter kept" (bx "efbfbf") (dec "&#xFFFF;" nil))))
+
+;; Allowlist URL schemes used by the structural sanitizer checks.
+(def- schemes () -> (map str bool)
+  (put (put (put (make-map) "http" t) "https" t) "mailto" t))
+
+;; True when every attribute of a sanitized element is allowlisted, not on*, and URL values are safe.
+(def- attrs-safe? ((xs (list (pair str str)))) -> bool
+  (or (null xs)
+      (let ((nm (car (car xs))) (v (cdr (car xs))))
+        (and (not (string-eq-at (bytes-ascii-downcase nm) 0 "on"))
+             (not (member nm (list "style" "srcset" "formaction" "action" "background")))
+             (or (not (member nm (list "href" "src" "cite" "poster" "data"))) (sz/html-url-safe? v (schemes)))
+             (attrs-safe? (cdr xs))))))
+
+;; True when no element of xs is dangerous after re-parsing sanitized markup.
+(def- tree-safe? ((doc h/HtmlDoc) (xs (list i64))) -> bool
+  (or (null xs)
+      (let ((e (car xs)))
+        (and (eq (h/html-namespace doc e) 'html)
+             (not (member (h/html-tag-name doc e)
+                          (list "script" "style" "iframe" "frame" "frameset" "object" "embed" "applet" "svg" "math"
+                                "template" "noscript" "noembed" "noframes" "xmp" "plaintext" "base" "link" "meta" "form"
+                                "input" "textarea" "select" "title")))
+             (attrs-safe? (h/html-attrs doc e))
+             (tree-safe? doc (cdr xs))))))
+
+;; Sanitizes with the default allowlist and fixpoint verification.
+(def- san ((src str)) -> str
+  (match (sz/html-sanitize-opts src (sz/sanitize-opts-with-verify (sz/sanitize-default-opts) t)) ((res/Ok o) o) ((res/Err e) (cat "ERR " e))))
+
+;; XSS payloads: exact reviewed output, a re-parse of the output contains nothing dangerous, and the output is a
+;; fixpoint of the sanitizer.
+(def- t-xss ((xs (list (pair str str))) (tl Tally)) -> Tally
+  (if (null xs) tl
+    (let* ((src (car (car xs))) (out (san src))
+           (safe (match (h/html-parse-fragment out) ((res/Ok d) (tree-safe? d (h/html-elements d))) ((res/Err _) nil))))
+      (t-xss (cdr xs)
+        (->> tl
+          (ck (cat "xss " (format-sexp src)) (cdr (car xs)) out)
+          (ckb (cat "xss reparse safe " (format-sexp src)) safe)
+          (ck (cat "xss fixpoint " (format-sexp src)) out (san out)))))))
+
+;; Sanitizer options and edge cases.
+(def- t-sanitize-opts ((tl Tally)) -> Tally
+  (let ((only-b (sz/sanitize-opts (list "b" "A") (list "href") (list "https") t)))
+    (->> tl
+      (ck "san custom tags" "<b>x</b>y" (match (sz/html-sanitize-opts "<b>x</b><i>y</i>" only-b) ((res/Ok o) o) ((res/Err e) e)))
+      (ck "san custom scheme" "<a>m</a><a href=\"https://x\">h</a>"
+          (match (sz/html-sanitize-opts "<a href='mailto:q'>m</a><a href='https://x'>h</a>" only-b) ((res/Ok o) o) ((res/Err e) e)))
+      (ck "san comments kept" "<!--ok-->" (match (sz/html-sanitize-opts "<!--ok-->" only-b) ((res/Ok o) o) ((res/Err e) e)))
+      (ck "san unsafe comment dropped" "" (match (sz/html-sanitize-opts "<!--a--b-->" only-b) ((res/Ok o) o) ((res/Err e) e)))
+      (ck "san forbidden stays forbidden" "" (match (sz/html-sanitize-opts "<script>x</script>" (sz/sanitize-opts (list "script") nil nil nil)) ((res/Ok o) o) ((res/Err e) e)))
+      (ckb "san non-string" (err? (sz/html-sanitize 7)))
+      (ck "san nbsp" "a&nbsp;b" (san "a&nbsp;b"))
+      (ck "san url helper" "t" (if (and (sz/html-url-safe? "/x" (schemes)) (not (sz/html-url-safe? "\tjAvA\nscript:x" (schemes)))) "t" "nil")))))
+
+;; Builds n nested :not( ... ) wrappers around a type selector.
+(def- nest-not ((n i64)) -> str
+  (cat (string-join (repeat-str ":not(" n nil) "") "a" (string-join (repeat-str ")" n nil) "")))
+
+;; Returns n copies of s.
+(def- repeat-str ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Specificity, invalid selectors, single-element APIs and hostile selector bounds.
+(def- t-css-api ((doc h/HtmlDoc) (tl Tally)) -> Tally
+  (let ((ul (one doc "#list")))
+    (->> tl
+      (ck "spec list" "((0 0 0) (0 0 1) (1 0 0) (0 1 0) (0 1 0) (0 2 1) (1 1 1) (0 0 4) (1 0 0) (0 0 0) (1 0 0) (1 1 1) (1 0 0) (0 0 1) (1 1 0) (1 3 3) (1 0 1))"
+          (format-sexp (spec-all (list "*" "li" "#a" ".a" "[x]" "li.a.b" "#a .b c" "ul > li + li ~ li" ":is(#a, .b)" ":where(#a, .b)"
+                                       ":not(#a, .b)" "li:nth-child(2n of #a)" ":has(> #a, .b)" "a, #b .c"
+                                       "html body div#x.y[z]:first-child" "div:not(:is(.a, #b))") nil)))
+      (ckb "css invalid selectors" (all-err? doc (list "" " " "div," ",div" "div >" "> div" "a[" "a[x" "a[x=" "a[x='y'" "a[x=y z]" "#" "." ":"
+                                                      "::" ":nth-child(" ":nth-child(x)" ":nth-child(2n+)" ":not(" ":has()" ":has(:has(a))"
+                                                      ":unknown" "a::after" "a::before" "div!" "a b +" "#1x" ".1x" "[1x]" "a:nth-child(2n 1)" "*|*")))
+      (ck "css query-one first" "ul" (h/html-tag-name doc (one doc "li, ul")))
+      (ck "css query-one none" "-1" (str (match (css/css-query-one doc "blink") ((res/Ok n) n) ((res/Err _) -2))))
+      (ckb "css matches" (and (css/css-matches? doc ul "ul#list[lang|=fr]") (not (css/css-matches? doc ul "ol")) (not (css/css-matches? doc ul "["))))
+      (ck "css within" "3" (str (length (match (css/css-select-within doc ul (match (css/css-compile "li:nth-child(odd)") ((res/Ok s) s) ((res/Err e) (error e)))) ((res/Ok xs) xs) ((res/Err _) nil)))))
+      (ck "css huge An+B" "0" (str (length (match (css/css-query-all doc ":nth-child(1152921504606846976n+1152921504606846977)") ((res/Ok xs) xs) ((res/Err _) (list -1 -1))))))
+      (ckb "css 10000 nested :not is Err" (err? (css/css-query-all doc (nest-not 10000))))
+      (ckb "css 32 nested :not ok" (not (err? (css/css-query-all doc (nest-not 31)))))
+      (ckb "css :has over everything" (not (err? (css/css-query-all doc "*:has(*) *:not(:has(*))"))))
+      (ckb "css pseudo-element specificity Err" (err? (css/css-specificity "a::before"))))))
+
+;; Specificities of a selector list, flattened.
+(def- spec-all ((xs (list str)) (acc (list (list i64)))) -> (list (list i64))
+  (if (null xs) (reverse acc)
+    (spec-all (cdr xs) (append (reverse (match (css/css-specificity (car xs)) ((res/Ok v) v) ((res/Err _) (list (list -1 -1 -1))))) acc))))
+
+;; True when every selector of xs is rejected with Err.
+(def- all-err? ((doc h/HtmlDoc) (xs (list str))) -> bool
+  (or (null xs) (and (err? (css/css-query-all doc (car xs))) (all-err? doc (cdr xs)))))
+
+;; Lowercase hex encoding of the bytes of s from i.
+(def- hex ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Runs every section and reports the tally with the cross-mode SHA-256 digest.
+(def main () -> str
+  (let* ((cdoc (must (css-doc)))
+         (ix (index-map (h/html-elements cdoc) 0 (make-map)))
+         (tl (->> (make-tally 0 nil nil)
+               (t-docs (all-doc-cases))
+               (t-roundtrip (all-doc-cases))
+               (t-frags (all-frag-cases))
+               (t-modes (all-mode-cases))
+               (t-api)
+               (t-limits)
+               (t-entities)
+               (t-xss (all-xss-cases))
+               (t-sanitize-opts)
+               (t-css cdoc ix (all-css-cases))
+               (t-css-api cdoc)))
+         (digest (hex (sha256 (bytes-concat (reverse (tally-dig tl)))) 0 (strbuf-new 64))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks DIGEST=" digest)
+      (cat "FAIL " (str (length (tally-fails tl))) ": " (string-join (reverse (tally-fails tl)) "; ")))))

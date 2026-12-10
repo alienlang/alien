@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus-1 R21: a heterogeneous literal only fits `(list (or ...))` when EVERY element is a union member, so a
+;; stray symbol is still rejected at the call site.
+(def tally ((xs (list (or i64 str)))) -> i64 (len xs))
+
+(def main () -> i64 (tally (list 1 "a" (quote stray))))

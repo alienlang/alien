@@ -1,0 +1,181 @@
+;;; tests/ml/m13_bp_bug18_recsys_test.aln -- BP-Bug18 ML/RecSys !dyn capability-isolation regressions:
+;;;   1. ml.llm_pretrain_4gpu: pt-comm-only! called (funcall (nth 2 it) 0) on tagged host-op lists
+;;;      instead of (run-host-op! e (nth 2 it) 0), breaking !dyn isolation (and crashing at runtime) for
+;;;      llm_pretrain_4gpu, cp_train_8gpu, elastic_ft_8gpu, ep8_moe_train, fsdp2_8gpu, and pp_1f1b_8gpu.
+;;;   2. ml.cuda_checkpoint: CheckpointLayer / realize-activation! / checkpoint-forward! /
+;;;      checkpoint-backward! / checkpoint-sequential are now effect-polymorphic (CheckpointLayerOf !e).
+;;;   3. ml.qwen3_tts_serve: tts-prompt-rows eliminated its local closure + funcall g (also fixing
+;;;      ml.qwen3_omni_serve and ml.qwen3_omni_talker).
+;;;   4. ml.qwen3_omni_talker: pf-layer! eliminated its local closure + 30+ funcall b calls.
+;;;   5. ml.spec_decode: ModelStepper / spec-decode-generate are now effect-polymorphic
+;;;      (ModelStepperOf !e), preserving pure ModelStepper under --caps none while accepting effectful steppers.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug18_recsys_test.aln --run main
+
+(import sh :as sh)
+(import str :as s)
+(import ml.sampling :as samp)
+(import ml.spec_decode :as spec)
+(import ml.qwen3_tts_serve :as tts)
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "m13_bp_bug18_recsys_test: " label))))
+
+;; Applies an effectful callback so effectful closures escape and whole-program !dyn isolation applies.
+(def apply-io (f x) (!io !dyn)
+  (funcall f x))
+
+;; Unwraps an (ok . v) result, aborting with label on (err . msg).
+(def- ok-val ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "m13_bp_bug18_recsys_test: " label ": " (str (cdr r))))))
+
+;; Builds a list of n copies of a fixed logit row for deterministic stepper testing.
+(def- repeat-rows ((row (list f64)) (n i64) (acc (list (list f64)))) -> (list (list f64))
+  (if (fx<= n 0) acc (repeat-rows row (fx- n 1) (cons row acc))))
+
+;; Deterministic pure step-fn returning fixed logits per input token.
+(def- pure-step-fn ((st any) (toks (list i64)) (_pos (list i64))) -> (pair sym any)
+  (let* ((kv (car st))
+         (row (cdr st))
+         (n (len toks)))
+    (cons 'ok (cons (cons (fx+ kv n) row) (repeat-rows row n nil)))))
+
+;; Deterministic pure trunc-fn rolling back KV length.
+(def- pure-trunc-fn ((st any) (new-kv i64)) -> (pair sym any)
+  (cons 'ok (cons new-kv (cdr st))))
+
+;; Bug 5: spec-decode-generate with effectful !io ModelStepperOf matches pure ModelStepper exactly.
+(def- check-spec-decode-dyn () -> bool (!io !dyn)
+  (let* ((cfg (samp/make-samplingconfig 0.0 0 1.0 1.0 1.0 0.0 0.0 42 nil nil))
+         (d-row (list 0.1 2.5 0.2 0.3))
+         (t-row (list 0.1 0.2 3.0 0.3))
+         (draft-p (spec/make-modelstepper 4 (cons 0 d-row) pure-step-fn pure-trunc-fn))
+         (target-p (spec/make-modelstepper 4 (cons 0 t-row) pure-step-fn pure-trunc-fn))
+         (res-p (ok-val "pure spec-decode" (spec/spec-decode-generate draft-p target-p (list 0 1) cfg nil 2 4)))
+         (io-step (lambda ((st any) (toks (list i64)) (pos (list i64))) -> (pair sym any)
+                    (progn (print (cat "  [trace] step n=" (str (len toks))))
+                           (pure-step-fn st toks pos))))
+         (io-trunc (lambda ((st any) (new-kv i64)) -> (pair sym any)
+                     (progn (print (cat "  [trace] trunc kv=" (str new-kv)))
+                            (pure-trunc-fn st new-kv))))
+         (draft-e (spec/make-modelstepper 4 (cons 0 d-row) io-step io-trunc))
+         (target-e (spec/make-modelstepper 4 (cons 0 t-row) io-step io-trunc))
+         (res-e (ok-val "effectful spec-decode" (spec/spec-decode-generate draft-e target-e (list 0 1) cfg nil 2 4))))
+    (check "pure spec-decode emits target argmax tokens"
+           (equal (spec/specdecoderesult-tokens res-p) (list 2 2 2 2)))
+    (check "effectful spec-decode matches pure tokens"
+           (equal (spec/specdecoderesult-tokens res-e) (spec/specdecoderesult-tokens res-p)))
+    (check "effectful spec-decode matches pure accepted count"
+           (fx= (spec/specdecoderesult-accepted-count res-e) (spec/specdecoderesult-accepted-count res-p)))
+    (check "effectful spec-decode matches pure rounds"
+           (fx= (spec/specdecoderesult-rounds res-e) (spec/specdecoderesult-rounds res-p)))
+    (check "effectful spec-decode matches pure finish reason"
+           (eq (spec/specdecoderesult-finish-reason res-e) (spec/specdecoderesult-finish-reason res-p)))
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.spec_decode ModelStepperOf !dyn isolation")
+    t))
+
+;; Bug 3: qwen3_tts_serve tts-prompt-rows produces exact text and codec rows under !dyn isolation.
+(def- check-tts-prompt-rows-dyn () -> bool (!io !dyn)
+  (let* ((cfg (tts/tts-config-tiny))
+         (ids (list 10 11 12 20 21 30 31 32 33 34))
+         (r-auto (tts/tts-prompt-rows cfg ids "tiny" "auto"))
+         (r-en (tts/tts-prompt-rows cfg ids "tiny" "english")))
+    (check "tts-prompt-rows auto text row"
+           (equal (car r-auto) (list 10 11 12 7 7 7 7 5 20 21 6 7)))
+    (check "tts-prompt-rows auto codec row"
+           (equal (cdr r-auto) (list -1 -1 -1 1004 1005 1006 1010 1000 1000 1000 1000 1001)))
+    (check "tts-prompt-rows english text row"
+           (equal (car r-en) (list 10 11 12 7 7 7 7 7 5 20 21 6 7)))
+    (check "tts-prompt-rows english codec row"
+           (equal (cdr r-en) (list -1 -1 -1 1003 1005 1020 1006 1010 1000 1000 1000 1000 1001)))
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.qwen3_tts_serve tts-prompt-rows !dyn isolation")
+    t))
+
+;; Source line that makes a probe program !dyn-isolated and prints the probe marker.
+(def- probe-main () -> str
+  (cat "(def apply-io (f x) (!io !dyn) (funcall f x))\n"
+       "(def main () -> i64 (!io !dyn) (apply-io (lambda (m) (print m)) \"BP18_PROBE_OK\") 0)\n"))
+
+;; Probe passing effectful callbacks through cuda_checkpoint APIs under !dyn isolation.
+(def- cuda-checkpoint-callbacks-src () -> str
+  (cat "(import ml.cuda_checkpoint :as ck)\n"
+       "(import ml.tensor :as ten)\n"
+       "(def- run-ckpt (sess x p) (!io !fs !net !try)\n"
+       "  (let ((layer (ck/checkpoint-layer (lambda ((w any) (a ten/Tensor)) -> ten/Tensor\n"
+       "                                      (progn (print \"fwd\") a)) p)))\n"
+       "    (ck/checkpoint-forward! sess layer x)\n"
+       "    (ck/checkpoint-backward! sess layer x x)\n"
+       "    (ck/checkpoint-sequential sess (list layer) x\n"
+       "      (lambda ((y ten/Tensor)) -> ten/Tensor (progn (print \"loss\") y)))))\n"
+       (probe-main)))
+
+;; Probe verifying pure ModelStepper stays --caps none compatible.
+(def- spec-decode-pure-caps-src () -> str
+  (cat "(import ml.sampling :as samp)\n"
+       "(import ml.spec_decode :as spec)\n"
+       "(def- step-fn ((st any) (toks (list i64)) (_p (list i64))) -> (pair sym any)\n"
+       "  (cons 'ok (cons st (list (list 0.1 2.0)))))\n"
+       "(def- trunc-fn ((st any) (_k i64)) -> (pair sym any) (cons 'ok st))\n"
+       "(def main () -> i64\n"
+       "  (let* ((cfg (samp/make-samplingconfig 0.0 0 1.0 1.0 1.0 0.0 0.0 1 nil nil))\n"
+       "         (m (spec/make-modelstepper 2 0 step-fn trunc-fn))\n"
+       "         (r (spec/spec-decode-generate m m (list 0) cfg nil 1 1)))\n"
+       "    (if (and (eq (car r) 'ok) (equal (spec/specdecoderesult-tokens (cdr r)) (list 1))) 0 1)))\n"))
+
+;; Probe importing module m into a !dyn-isolated program.
+(def- import-src ((m str)) -> str
+  (cat "(import ml." m " :as mm)\n" (probe-main)))
+
+;; Builds one probe compile+run job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
+(def- probe-job ((id str) (path str) (extra (list str))) -> any
+  (vec id (append (list "build/alien" "-O1") (append extra (list "--lib-dir" "lib" "--file" path "--run" "main")))
+       nil nil 900))
+
+;; Writes the probe sources into tmp and returns their job specs.
+(def- probe-jobs ((tmp str) (mods (list str)) (acc (list any))) -> (list any) (!fs !try)
+  (if (null mods)
+    (let ((p-ck (sh/path-join tmp "cuda_checkpoint_callbacks.aln"))
+          (p-sd (sh/path-join tmp "spec_decode_pure_caps.aln")))
+      (sh/write-atomic p-ck (cuda-checkpoint-callbacks-src) 384)
+      (sh/write-atomic p-sd (spec-decode-pure-caps-src) 384)
+      (reverse (cons (probe-job "spec_decode --caps none" p-sd (list "--caps" "none"))
+                     (cons (probe-job "cuda_checkpoint effectful callbacks" p-ck nil) acc))))
+    (let ((p (sh/path-join tmp (cat "import_" (car mods) ".aln"))))
+      (sh/write-atomic p (import-src (car mods)) 384)
+      (probe-jobs tmp (cdr mods)
+                  (cons (probe-job (cat "import ml." (car mods) " --no-shake") p (list "--no-shake"))
+                        acc)))))
+
+;; Prints each line of lines with the prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (print (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Checks every probe result, relaying the stderr of failures; returns the number of failed probes.
+(def- check-probes ((results (list any)) (bad i64)) -> i64 !io
+  (if (null results)
+    bad
+    (let* ((r (car results))
+           (id (at r 0))
+           (pure-p (s/contains id "--caps none"))
+           (good (and (fx= (at r 1) 0) (or pure-p (s/contains (at r 2) "BP18_PROBE_OK")))))
+      (print (cat (if good "[PASS] probe " "[FAIL] probe ") id))
+      (if good nil (relay-lines "  " (s/split-lines (at r 3))))
+      (check-probes (cdr results) (if good bad (fx+ bad 1))))))
+
+;; Runs the in-process checks, then compiles and runs every !dyn-isolated probe in parallel.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
+  (let* ((_sd (check-spec-decode-dyn))
+         (_tts (check-tts-prompt-rows-dyn))
+         (_root (check "run from the repo root (build/alien not found)" (sh/file-p "build/alien")))
+         (tmp (sh/mktemp-dir "alien-m13-bp18"))
+         (mods (list "llm_pretrain_4gpu" "cp_train_8gpu" "elastic_ft_8gpu" "ep8_moe_train"
+                     "fsdp2_8gpu" "pp_1f1b_8gpu" "cuda_checkpoint" "qwen3_tts_serve"
+                     "qwen3_omni_serve" "qwen3_omni_talker" "spec_decode"))
+         (bad (check-probes (sh/run-parallel 8 (probe-jobs tmp mods nil)) 0)))
+    (print (cat "[SUMMARY] probes failed=" (str bad)))
+    (check (cat (str bad) " probe(s) failed; sources kept in " tmp) (fx= bad 0))
+    (sh/rm-rf tmp)
+    (print "M13_BP_BUG18_RECSYS_TEST_OK")
+    0))

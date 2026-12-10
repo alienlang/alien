@@ -1,0 +1,130 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; P2-O2PERF: -O2 register allocation, direct ALU targeting, peephole ALU/mov folds,
+;; and slice/vec/string operations parity across -O1, -O2, GC64K, eval, air, m4b, and a64.
+
+;; Identity helper for testing dynamic non-constant values.
+(def id (x) x)
+
+;; 1. Pure fx* arithmetic and bitwise chains (compound + atom, atom + compound, compound + compound)
+(def- test-fx-chains (x y z)
+  (let* ((c1 (fxand (fxor (fx+ x y) (fx- x y)) z))
+         (c2 (fxxor (fxshl (fxand c1 255) 2) (fxshr c1 1)))
+         (c3 (fx- 1000 (fxand (fx+ c2 50) 511)))
+         (c4 (fx* (fx+ c3 (fx- c3 10)) 3)))
+    (list c1 c2 c3 c4)))
+
+;; 2. Popcount-style 56-bit bitwise sequence
+(def- test-popcount56 ((x i64)) -> i64
+  (let* ((x0 (fx- x (fxand (fxshr x 1) 192153584101141160)))
+         (x1 (fx+ (fxand x0 115292150460684696) (fxand (fxshr x0 2) 115292150460684696)))
+         (x2 (fxand (fx+ x1 (fxshr x1 4)) 33909456017848440))
+         (x3 (fx+ x2 (fxshr x2 8)))
+         (x4 (fx+ x3 (fxshr x3 16)))
+         (x5 (fx+ x4 (fxshr x4 32))))
+    (fxand x5 127)))
+
+;; 3. 7-parameter self-TCO tail loop (testing extended register allocation and parameter ordering)
+(def- test-7param-loop ((a i64) (b i64) (c i64) (d i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((step (fxand (fxor (fx+ a b) (fx- c d)) 15)))
+      (test-7param-loop a b c d (fx+ i 1) n (fx+ acc (fx+ step (fxand i 7)))))))
+
+;; 4. String, slice, and vector fast paths
+(def- test-str-slice-vec ()
+  (let* (((v0 !i64-vec) (i64-vec-make 8 0))
+         ((v1 !i64-vec) (put v0 0 100))
+         ((v2 !i64-vec) (put v1 1 200))
+         ((v3 !i64-vec) (put v2 7 700))
+         (s "Hello, Alien World!")
+         (sl (slice s 7 12))
+         (sl-eq-same (slice-eq sl (slice s 7 12)))
+         (sl-eq-diff (slice-eq sl (slice s 0 5)))
+         (seq-at-true (string-eq-at s 7 "Alien"))
+         (seq-at-false (string-eq-at s 7 "World"))
+         (seq-at-oob (string-eq-at s 25 "Alien")))
+    (list (at v3 0) (at v3 1) (at v3 7) (len v3)
+          (len sl) (slice-ref sl 0) (slice-ref sl 4)
+          sl-eq-same sl-eq-diff seq-at-true seq-at-false seq-at-oob)))
+
+;; 5. Edge cases: negative slice indices, bounds traps, and type checks under xa-try
+(def- test-edge-traps () !try
+  (let ((s "0123456789")
+        (sl (slice "0123456789" 2 7)))
+    (list
+      (slice-ref sl -1)
+      (slice-ref sl -5)
+      (xa-try (lambda () (slice-ref sl -6)))
+      (xa-try (lambda () (slice-ref sl 10)))
+      (xa-try (lambda () (char-code-at s 20)))
+      (xa-try (lambda () (at (i64-vec-make 4 0) 5)))
+      (xa-try (lambda () (fx+ (id "bad") 1)))
+      (xa-try (lambda () (fxand (id 1) (id "bad")))))))
+
+;; 6. Semispace GC stress across tight allocations
+(def- test-gc-stress (count acc)
+  (if (fx<= count 0)
+    acc
+    (let* ((v (vec count (str count) (list count)))
+           (s (cat "num:" (str count)))
+           (sl (slice s 4 (len s)))
+           (n (int (str sl))))
+      (test-gc-stress (fx- count 1) (fx+ acc n)))))
+
+;; 7. Audit live repros: 2-param and 7-param negation and multiplication TCO loops
+(def- loop-neg2 ((x i64) (n i64)) -> i64
+  (if (fx<= n 0) x (loop-neg2 (fx- x) (fx- n 1))))
+
+(def- loop-mul3 ((x i64) (n i64)) -> i64
+  (if (fx<= n 0) x (loop-mul3 (fx* x 3) (fx- n 1))))
+
+(def- loop-neg-7 ((a i64) (b i64) (c i64) (d i64) (x i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) (fx+ x acc)
+    (loop-neg-7 a b c d (fx- x) (fx- n 1) (fx+ acc x))))
+
+(def- loop-mul-7 ((a i64) (b i64) (c i64) (d i64) (x i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) (fx+ x acc)
+    (loop-mul-7 a b c d (fx* x 3) (fx- n 1) (fx+ acc x))))
+
+;; 8. Additional barrier / folding coverage: imul-rr, cmovcc, shl-rcl/sar-rcl, i32-vec-ref in TCO loops
+(def- test-imul-rr-loop ((x i64) (y i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (test-imul-rr-loop (fx+ x 1) (fx+ y 2) (fx- n 1) (fx+ acc (fx* x y)))))
+
+(def- test-cmovcc-loop ((x i64) (y i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((c (if (fx= x y) 10 20))
+          (m (if (fx> x 0) 5 1)))
+      (test-cmovcc-loop (fx+ x 1) (fx+ y 1) (fx- n 1) (fx+ acc (fx+ c m))))))
+
+(def- test-shift-cl-loop ((x i64) (s i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((x1 (fxshl x (fxand s 3)))
+          (x2 (fxshr x (fxand s 3))))
+      (test-shift-cl-loop (fx+ x 1) (fx+ s 1) (fx- n 1) (fx+ acc (fx+ x1 x2))))))
+
+(def- test-i32-vec-loop (v (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (test-i32-vec-loop v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+(def main () !try
+  (let ((v (i32-vec-from-list '(10 20 30 40 50))))
+    (list
+      (test-fx-chains 42 17 255)
+      (test-popcount56 0)
+      (test-popcount56 1)
+      (test-popcount56 192153584101141160)
+      (test-popcount56 72057594037927935)
+      (test-7param-loop 10 20 30 40 0 1000 0)
+      (test-str-slice-vec)
+      (test-edge-traps)
+      (test-gc-stress 500 0)
+      (list
+        (loop-neg2 5 2)
+        (loop-mul3 2 4)
+        (loop-neg-7 1 2 3 4 5 3 0)
+        (loop-mul-7 1 2 3 4 2 4 0)
+        (test-imul-rr-loop 2 3 5 0)
+        (test-cmovcc-loop 0 0 5 0)
+        (test-shift-cl-loop 10 1 5 0)
+        (test-i32-vec-loop v 0 5 0)))))

@@ -1,0 +1,225 @@
+;;; Pure fail-closed hostile-input, wide-integer, overflow, and forged-struct validation suite
+;;; for netflow_{max,mincost,match}. Exercises 57,600 trials across 64 distinct categories
+;;; with zero raises, zero NaNs in Ok payloads, zero hangs, and bounded RSS.
+
+(import result :as r)
+(import netflow_max :as nf)
+(import netflow_mincost :as mc)
+(import netflow_match :as nm)
+
+;; Deterministic 32-bit LCG step for trial variation.
+(def- rng ((s i64)) -> i64
+  (fxand (fx+ (fx* 1664525 s) 1013904223) 4294967295))
+
+;; Cycle across wide non-fixnum 64-bit boundaries and arbitrary-precision BigInts (+/- 10^30).
+(def- wide-int ((i i64)) -> int
+  (case (fxand i 7)
+    ((0) 1152921504606846976)
+    ((1) 4611686018427387904)
+    ((2) -9223372036854775808)
+    ((3) 1000000000000000000000000000000)
+    ((4) -1000000000000000000000000000000)
+    ((5) -1152921504606846977)
+    ((6) 9223372036854775807)
+    (t 33554433)))
+
+;; Build a 1-lane i64-vec containing a signed 64-bit value outside 61-bit fixnum range.
+(def- packed-wide-1 ((k i64)) -> i64-vec
+  (let ((v (case (fxmod k 3)
+             ((0) 1152921504606846976)
+             ((1) 4611686018427387904)
+             (t -9223372036854775808))))
+    (bytes-to-i64-vec (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) v)) 0 1)))
+
+;; Cycle across +Inf, -Inf, quiet NaN, and negative NaN payloads via raw IEEE-754 bits.
+(def- nonfinite ((i i64)) -> f64
+  (case (fxand i 3)
+    ((0) (bits->f64 9218868437227405312))
+    ((1) (bits->f64 18442240474082181120))
+    ((2) (bits->f64 9221120237041090626))
+    (t (bits->f64 18444492273895866369))))
+
+;; True iff x is a finite binary64.
+(def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+;; Check every lane of an f64-vec is finite (no NaN or Inf in any Ok payload).
+(def- all-finite? ((v f64-vec) (i i64) (n i64)) -> bool
+  (if (fx= i n) t (and (finite? (f64-vec-ref v i)) (all-finite? v (fx+ i 1) n))))
+
+;; Build forged NetflowLimits vectors via parse-lisp (wrong arity, over-cap, wide int, bad field).
+(def- (forged-lim a) ((k i64)) -> (list a)
+  (case (fxmod k 6)
+    ((0) (parse-lisp "#(__struct_netflow_max/netflowlimits 10)"))
+    ((1) (parse-lisp "#(__struct_netflow_max/netflowlimits 33554433 10)"))
+    ((2) (parse-lisp "#(__struct_netflow_max/netflowlimits 1152921504606846976 10)"))
+    ((3) (parse-lisp "#(__struct_netflow_max/netflowlimits bad 10)"))
+    ((4) (parse-lisp "#(__struct_netflow_max/netflowlimits 10 -9223372036854775808)"))
+    (t (parse-lisp "42"))))
+
+;; Build forged result structs via parse-lisp for all seven public verifiers.
+(def- (forged-res a) ((k i64)) -> (list a)
+  (case (fxmod k 8)
+    ((0) (parse-lisp "#(__struct_netflow_max/maxflowresult 1 1)"))
+    ((1) (parse-lisp "#(__struct_netflow_max/maxflowresult 4611686018427387904 1 bad bad)"))
+    ((2) (parse-lisp "#(__struct_netflow_max/globalmincutresult 1 bad bad)"))
+    ((3) (parse-lisp "#(__struct_netflow_mincost/mincostresult 1 1 bad bad)"))
+    ((4) (parse-lisp "#(__struct_netflow_match/blossomresult 1 bad bad 0)"))
+    ((5) (parse-lisp "#(__struct_netflow_match/bipartitematchresult 1 bad bad bad bad)"))
+    ((6) (parse-lisp "#(__struct_netflow_match/assignmentresult 0 bad bad bad bad)"))
+    (t (parse-lisp "#(__struct_netflow_match/assignmentf64result 0.0 bad bad bad bad)"))))
+
+;; Prebuilt reusable fixtures keeping 57,600 trials in constant nursery memory.
+(struct Fix
+  (lim nf/NetflowLimits) (tiny nf/NetflowLimits) (iter1 nf/NetflowLimits)
+  (u1 i32-vec) (v1 i32-vec) (c1 i64-vec) (w1 i64-vec)
+  (u2 i32-vec) (v2 i32-vec) (c-ovf i64-vec) (w-ovf i64-vec)
+  (u-sl i32-vec) (v-sl i32-vec) (u-oob i32-vec) (c-neg i64-vec)
+  (pw0 i64-vec) (pw1 i64-vec) (pw2 i64-vec)
+  (nc-u i32-vec) (nc-v i32-vec) (nc-c i64-vec) (nc-w i64-vec)
+  (lsa-ovf i64-vec) (lsa-fbig f64-vec) (lsa-ok f64-vec) (lsa-iok i64-vec)
+  (e0 i32-vec) (c0 i64-vec) (f0 f64-vec))
+
+;; Construct all prebuilt valid and hostile fixtures once before the fuzz loop.
+(def- build-fix () -> Fix
+  (let* ((lim (nf/netflow-default-limits))
+         (tiny (r/result-unwrap-or (nf/netflow-limits 10 100) lim))
+         (iter1 (r/result-unwrap-or (nf/netflow-limits 4096 1) lim))
+         (u1 (i32-vec-from-list (list 0))) (v1 (i32-vec-from-list (list 1)))
+         (c1 (i64-vec-from-list (list 5))) (w1 (i64-vec-from-list (list 3)))
+         (u2 (i32-vec-from-list (list 0 0))) (v2 (i32-vec-from-list (list 1 1)))
+         (c-ovf (i64-vec-from-list (list 288230376151711745 288230376151711745)))
+         (w-ovf (i64-vec-from-list (list 72057594037927936 72057594037927936)))
+         (u-sl (i32-vec-from-list (list 0))) (v-sl (i32-vec-from-list (list 0)))
+         (u-oob (i32-vec-from-list (list 5))) (c-neg (i64-vec-from-list (list -1)))
+         (pw0 (packed-wide-1 0)) (pw1 (packed-wide-1 1)) (pw2 (packed-wide-1 2))
+         (nc-u (i32-vec-from-list (list 0 1 2 2))) (nc-v (i32-vec-from-list (list 1 2 1 3)))
+         (nc-c (i64-vec-from-list (list 2 2 2 2))) (nc-w (i64-vec-from-list (list 1 -5 -5 1)))
+         (lsa-ovf (i64-vec-make 16 72057594037927936))
+         (lsa-fbig (f64-vec-make 16 1.0e308))
+         (lsa-ok (f64-vec-from-list (list 1.5 -2.5 3.0 0.5 -1.0 4.25)))
+         (lsa-iok (i64-vec-from-list (list 3 -2 7 1 5 -4)))
+         (e0 (i32-vec-make 0 0)) (c0 (i64-vec-make 0 0)) (f0 (f64-vec-make 0 0.0)))
+    (make-fix lim tiny iter1 u1 v1 c1 w1 u2 v2 c-ovf w-ovf u-sl v-sl u-oob c-neg
+      pw0 pw1 pw2 nc-u nc-v nc-c nc-w lsa-ovf lsa-fbig lsa-ok lsa-iok e0 c0 f0)))
+
+;; Pick one of the three packed wide 64-bit i64-vec fixtures by trial index.
+(def- pick-pw ((fx Fix) (r i64)) -> i64-vec
+  (case (fxmod r 3) ((0) (fix-pw0 fx)) ((1) (fix-pw1 fx)) (t (fix-pw2 fx))))
+
+;; Categories 0..31: wide scalar ints, wide i64-vec lanes, capacity/cost overflows, and forged limits.
+(def- trial-a ((k i64) (rnd i64) (fx Fix)) -> bool
+  (let ((w (wide-int rnd)) (pw (pick-pw fx rnd)) (lim (fix-lim fx))
+        (u1 (fix-u1 fx)) (v1 (fix-v1 fx)) (c1 (fix-c1 fx)) (w1 (fix-w1 fx)))
+    (case k
+      ((0) (r/err-p (nf/netflow-limits w 100)))
+      ((1) (r/err-p (nf/netflow-limits 100 w)))
+      ((2) (r/err-p (nf/netflow-limits 0 100)))
+      ((3) (r/err-p (nf/netflow-limits 100 -5)))
+      ((4) (r/err-p (nf/netflow-dinic w u1 v1 c1 0 1 nil lim)))
+      ((5) (r/err-p (nf/netflow-dinic 2 u1 v1 c1 w 1 t lim)))
+      ((6) (r/err-p (nf/netflow-dinic 2 u1 v1 c1 0 w nil lim)))
+      ((7) (r/err-p (nf/netflow-push-relabel w u1 v1 c1 0 1 lim)))
+      ((8) (r/err-p (nf/netflow-push-relabel 2 u1 v1 c1 w 1 lim)))
+      ((9) (r/err-p (nf/netflow-global-mincut w u1 v1 c1 lim)))
+      ((10) (r/err-p (mc/netflow-mincost-max-flow w u1 v1 c1 w1 0 1 lim)))
+      ((11) (r/err-p (mc/netflow-mincost-flow 2 u1 v1 c1 w1 0 1 w lim)))
+      ((12) (r/err-p (nm/netflow-blossom-matching w u1 v1 lim)))
+      ((13) (r/err-p (nm/netflow-bipartite-matching w 2 u1 v1 lim)))
+      ((14) (r/err-p (nm/netflow-bipartite-matching 2 w u1 v1 lim)))
+      ((15) (r/err-p (nm/netflow-linear-assignment c1 w 1 nil lim)))
+      ((16) (r/err-p (nm/netflow-linear-assignment c1 1 w nil lim)))
+      ((17) (r/err-p (nm/netflow-linear-assignment-f64 (fix-lsa-ok fx) w 3 nil lim)))
+      ((18) (r/err-p (nf/netflow-dinic 2 u1 v1 pw 0 1 t lim)))
+      ((19) (r/err-p (nf/netflow-push-relabel 2 u1 v1 pw 0 1 lim)))
+      ((20) (r/err-p (nf/netflow-global-mincut 2 u1 v1 pw lim)))
+      ((21) (r/err-p (mc/netflow-mincost-max-flow 2 u1 v1 pw w1 0 1 lim)))
+      ((22) (r/err-p (mc/netflow-mincost-max-flow 2 u1 v1 c1 pw 0 1 lim)))
+      ((23) (r/err-p (nm/netflow-linear-assignment pw 1 1 nil lim)))
+      ((24) (r/err-p (nf/netflow-dinic 2 (fix-u2 fx) (fix-v2 fx) (fix-c-ovf fx) 0 1 t lim)))
+      ((25) (r/err-p (nf/netflow-push-relabel 2 (fix-u2 fx) (fix-v2 fx) (fix-c-ovf fx) 0 1 lim)))
+      ((26) (r/err-p (nf/netflow-global-mincut 2 (fix-u2 fx) (fix-v2 fx) (fix-c-ovf fx) lim)))
+      ((27) (r/err-p (mc/netflow-mincost-max-flow 2 (fix-u2 fx) (fix-v2 fx) (fix-c-ovf fx) (fix-w-ovf fx) 0 1 lim)))
+      ((28) (r/err-p (mc/netflow-mincost-max-flow 2 (fix-u2 fx) (fix-v2 fx) (i64-vec-from-list (list 1 1)) (fix-w-ovf fx) 0 1 lim)))
+      ((29) (r/err-p (nm/netflow-linear-assignment (fix-lsa-ovf fx) 4 4 nil lim)))
+      ((30) (r/err-p (nm/netflow-linear-assignment-f64 (fix-lsa-fbig fx) 4 4 nil lim)))
+      (t (let ((fl (car (forged-lim rnd))))
+           (and (fx= (nf/netflow-limits-cells fl) 0)
+                (fx= (nf/netflow-limits-iters fl) 0)
+                (r/err-p (nf/netflow-dinic 2 u1 v1 c1 0 1 nil fl))
+                (r/err-p (nf/netflow-push-relabel 2 u1 v1 c1 0 1 fl))
+                (r/err-p (nf/netflow-global-mincut 2 u1 v1 c1 fl))
+                (r/err-p (mc/netflow-mincost-max-flow 2 u1 v1 c1 w1 0 1 fl))
+                (r/err-p (nm/netflow-blossom-matching 2 u1 v1 fl))
+                (r/err-p (nm/netflow-bipartite-matching 2 2 u1 v1 fl))
+                (r/err-p (nm/netflow-linear-assignment c1 1 1 nil fl))
+                (r/err-p (nm/netflow-linear-assignment-f64 (fix-lsa-ok fx) 2 3 nil fl))))))))
+
+;; Categories 32..63: s==t, OOB, negative cap, self-loop, NaN/Inf, tiny limits, forged results, valid Ok checks.
+(def- trial-b ((k i64) (rnd i64) (fx Fix)) -> bool
+  (let ((lim (fix-lim fx)) (tiny (fix-tiny fx)) (iter1 (fix-iter1 fx))
+        (u1 (fix-u1 fx)) (v1 (fix-v1 fx)) (c1 (fix-c1 fx)) (w1 (fix-w1 fx)))
+    (case k
+      ((32) (r/err-p (nf/netflow-dinic 2 u1 v1 c1 0 0 nil lim)))
+      ((33) (r/err-p (nf/netflow-push-relabel 2 u1 v1 c1 1 1 lim)))
+      ((34) (r/err-p (mc/netflow-mincost-max-flow 2 u1 v1 c1 w1 0 0 lim)))
+      ((35) (r/err-p (nf/netflow-dinic 2 (fix-u-oob fx) v1 c1 0 1 nil lim)))
+      ((36) (r/err-p (nf/netflow-push-relabel 2 u1 (fix-u-oob fx) c1 0 1 lim)))
+      ((37) (r/err-p (nf/netflow-global-mincut 2 (fix-u-oob fx) v1 c1 lim)))
+      ((38) (r/err-p (mc/netflow-mincost-max-flow 2 (fix-u-oob fx) v1 c1 w1 0 1 lim)))
+      ((39) (r/err-p (nm/netflow-blossom-matching 2 (fix-u-oob fx) v1 lim)))
+      ((40) (r/err-p (nm/netflow-bipartite-matching 2 2 (fix-u-oob fx) v1 lim)))
+      ((41) (r/err-p (nf/netflow-dinic 2 u1 v1 (fix-c-neg fx) 0 1 nil lim)))
+      ((42) (r/err-p (nf/netflow-push-relabel 2 u1 v1 (fix-c-neg fx) 0 1 lim)))
+      ((43) (r/err-p (nf/netflow-global-mincut 2 u1 v1 (fix-c-neg fx) lim)))
+      ((44) (r/err-p (mc/netflow-mincost-max-flow 2 u1 v1 (fix-c-neg fx) w1 0 1 lim)))
+      ((45) (r/err-p (nf/netflow-dinic 2 (fix-u-sl fx) (fix-v-sl fx) c1 0 1 nil lim)))
+      ((46) (r/err-p (nf/netflow-push-relabel 2 (fix-u-sl fx) (fix-v-sl fx) c1 0 1 lim)))
+      ((47) (r/err-p (nf/netflow-global-mincut 2 (fix-u-sl fx) (fix-v-sl fx) c1 lim)))
+      ((48) (r/err-p (mc/netflow-mincost-max-flow 2 (fix-u-sl fx) (fix-v-sl fx) c1 w1 0 1 lim)))
+      ((49) (r/err-p (nm/netflow-blossom-matching 2 (fix-u-sl fx) (fix-v-sl fx) lim)))
+      ((50) (r/err-p (mc/netflow-mincost-max-flow 4 (fix-nc-u fx) (fix-nc-v fx) (fix-nc-c fx) (fix-nc-w fx) 0 3 lim)))
+      ((51) (r/err-p (mc/netflow-mincost-flow 4 (fix-nc-u fx) (fix-nc-v fx) (fix-nc-c fx) (fix-nc-w fx) 0 3 0 lim)))
+      ((52) (r/err-p (mc/netflow-mincost-flow 2 u1 v1 c1 w1 0 1 -1 lim)))
+      ((53) (r/err-p (nm/netflow-linear-assignment-f64 (f64-vec-make 4 (nonfinite rnd)) 2 2 nil lim)))
+      ((54) (r/err-p (nm/netflow-linear-assignment-f64 (put (f64-vec-make 4 1.0) (fxand rnd 3) (nonfinite rnd)) 2 2 t lim)))
+      ((55) (r/err-p (nf/netflow-dinic 20 u1 v1 c1 0 1 nil tiny)))
+      ((56) (r/err-p (nf/netflow-global-mincut 4 u1 v1 c1 tiny)))
+      ((57) (r/err-p (mc/netflow-mincost-max-flow 10 u1 v1 c1 w1 0 1 tiny)))
+      ((58) (r/err-p (nm/netflow-blossom-matching 10 u1 v1 tiny)))
+      ((59) (r/err-p (nm/netflow-linear-assignment (fix-lsa-iok fx) 2 3 nil tiny)))
+      ((60) (r/err-p (mc/netflow-mincost-max-flow 4 (fix-nc-u fx) (fix-nc-v fx) (fix-nc-c fx) (fix-nc-w fx) 0 3 iter1)))
+      ((61) (let ((fr (car (forged-res rnd))) (w (wide-int rnd)))
+              (and (not (nf/netflow-verify-maxflow fr 2 u1 v1 c1 0 1))
+                   (not (nf/netflow-verify-global-mincut fr 2 u1 v1 c1))
+                   (not (mc/netflow-verify-mincost fr 2 u1 v1 c1 w1 0 1))
+                   (not (mc/netflow-verify-mincost-flow fr 2 u1 v1 c1 w1 0 1 w))
+                   (not (nm/netflow-verify-blossom fr 2 u1 v1))
+                   (not (nm/netflow-verify-bipartite fr 2 2 u1 v1))
+                   (not (nm/netflow-verify-assignment fr c1 1 1 nil))
+                   (not (nm/netflow-verify-assignment-f64 fr (fix-lsa-ok fx) 2 3 nil))
+                   (not (nf/netflow-check-directed-edges w u1 v1))
+                   (r/err-p (nf/netflow-check-caps c1 w)))))
+      ((62) (match (nm/netflow-linear-assignment-f64 (fix-lsa-ok fx) 2 3 (fx= (fxand rnd 1) 1) lim)
+              ((r/Err _) nil)
+              ((r/Ok ok)
+               (and (finite? (nm/assignmentf64result-total-cost ok))
+                    (all-finite? (nm/assignmentf64result-u ok) 0 2)
+                    (all-finite? (nm/assignmentf64result-v ok) 0 3)))))
+      (t (and (r/ok-p (nf/netflow-dinic 2 (fix-e0 fx) (fix-e0 fx) (fix-c0 fx) 0 1 nil lim))
+              (r/ok-p (nf/netflow-global-mincut 2 (fix-e0 fx) (fix-e0 fx) (fix-c0 fx) lim))
+              (r/ok-p (nm/netflow-blossom-matching 0 (fix-e0 fx) (fix-e0 fx) lim))
+              (r/ok-p (nm/netflow-bipartite-matching 0 0 (fix-e0 fx) (fix-e0 fx) lim))
+              (r/ok-p (nm/netflow-linear-assignment (fix-c0 fx) 0 3 nil lim))
+              (r/ok-p (nm/netflow-linear-assignment-f64 (fix-f0 fx) 3 0 t lim)))))))
+
+;; Run 57,600 deterministic trials cycling cleanly over all 64 categories.
+(def- fuzz-loop ((i i64) (s i64) (fx Fix)) -> str
+  (if (fx= i 57600) "NETFLOW_EDGE_OK TRIALS=57600 RAISES=0"
+    (let* ((k (fxand i 63))
+           (ok (if (fx< k 32) (trial-a k s fx) (trial-b k s fx))))
+      (if ok (fuzz-loop (fx+ i 1) (rng s) fx)
+        (cat "FAIL trial=" (str i) " cat=" (str k) " seed=" (str s))))))
+
+;; Pure entry point: any raise or failed category aborts with diagnostic.
+(def main () -> str
+  (fuzz-loop 0 2463534242 (build-fix)))

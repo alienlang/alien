@@ -1,0 +1,100 @@
+;;; Internal, macro-free validation for publishing inference snapshots.
+;;; Engine state and ownership policy stay in ml.infer_engine.
+
+(module ml.infer_engine_publish
+  (import str :as s)
+  (import ml.num :as num)
+  (import ml.tensor :as ten)
+  (import ml.lora :as lora)
+  (import ml.infer_model :as mdl)
+  (export resident-param-handles bound-handle-in-set-p validate-lora-publish)
+
+  ;; Collects only caller-supplied runtime handles; host tensors get fresh handles at binding.
+  (def resident-param-handles ((params (map str ten/Tensor))) -> (map i64 bool)
+    (resident-param-handles-loop params (map-keys params) (map)))
+
+  ;; Walks the remaining named tensors, excluding any weights that have not been uploaded.
+  (def- resident-param-handles-loop ((params (map str ten/Tensor)) (ks (list str)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks) acc
+      (let ((tv (get params (car ks))))
+        (resident-param-handles-loop params (cdr ks)
+          (if (ten/tensor-is-rt-p tv) (put acc (ten/tensor-rt-handle tv) t) acc)))))
+
+  ;; Finds overlap with named bindings when a publish would take ownership from existing borrowers.
+  (def bound-handle-in-set-p ((handles (map str i64)) (ids (map i64 bool))) -> bool
+    (bound-handle-in-set-loop handles (map-keys handles) ids))
+
+  ;; Stops scanning bindings as soon as a caller-supplied handle is found.
+  (def- bound-handle-in-set-loop ((handles (map str i64)) (ks (list str)) (ids (map i64 bool))) -> bool
+    (and (not (null ks))
+         (or (has ids (get handles (car ks))) (bound-handle-in-set-loop handles (cdr ks) ids))))
+
+  ;; Restricts bytewise adapter IDs to a safe namespace alphabet.
+  (def- adapter-id-chars-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 46) (fx= b 95))
+          (adapter-id-chars-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Excludes the reserved base model namespace and the special IDs "." and "..".
+  (def- valid-adapter-id-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx> n 0) (fx<= n 128) (not (equal id ".")) (not (equal id ".."))
+           (adapter-id-chars-p id 0 n))))
+
+  ;; Validates one half of a LoRA pair against a real projection before binding any handles.
+  ;; Accepts canonical or PEFT layouts, but not both for the same projection.
+  (def- validate-lora-tensor ((cfg mdl/InferModelConfig) (lora-cfg lora/LoraConfig)
+                              (params (map str ten/Tensor)) (k str)) -> (? str)
+    (let* ((is-a (s/ends-with k ".lora_A"))
+           (is-b (s/ends-with k ".lora_B"))
+           (base (if (or is-a is-b) (sub k 0 (fx- (len k) 7)) ""))
+           (canon-dims (if (or is-a is-b) (mdl/infer-proj-dims cfg base) nil))
+           (peft (null canon-dims))
+           (w-key (if peft (cat base ".weight") base))
+           (dims (cond ((not (or is-a is-b)) nil)
+                       (peft (mdl/infer-proj-dims cfg w-key))
+                       (t canon-dims)))
+           (rank (lora/loraconfig-rank lora-cfg))
+           (other (cat base (if is-a ".lora_B" ".lora_A")))
+           ;; [rank, in] is canonical lora_B or PEFT lora_A; [out, rank] is the other half.
+           (want (cond ((null dims) nil)
+                       ((if peft is-a is-b) (list rank (cdr dims)))
+                       (t (list (car dims) rank)))))
+      (cond
+        ((not (or is-a is-b)) (cat "adapter key is not a .lora_A/.lora_B tensor: " k))
+        ((null dims) (cat "adapter targets no model projection: " base))
+        ((not (lora/lora-target-key-p w-key lora-cfg))
+         (cat "adapter tensor for a key outside lora target-suffixes: " w-key))
+        ((not (has params other)) (cat "adapter is missing the paired tensor for " base))
+        ((and peft (or (has params (cat w-key ".lora_A")) (has params (cat w-key ".lora_B"))))
+         (cat "adapter mixes canonical and PEFT tensors for " w-key))
+        ((not (equal (ten/tensor-shape (get params k)) want))
+         (cat "adapter tensor shape mismatch for " k))
+        (t nil))))
+
+  ;; Checks every adapter tensor in map-key order, preserving the first validation failure.
+  (def- validate-lora-params ((cfg mdl/InferModelConfig) (lora-cfg lora/LoraConfig)
+                              (params (map str ten/Tensor)) (ks (list str))) -> (pair sym any)
+    (if (null ks) (cons 'ok t)
+      (let ((msg (validate-lora-tensor cfg lora-cfg params (car ks))))
+        (if (null msg) (validate-lora-params cfg lora-cfg params (cdr ks)) (cons 'err msg)))))
+
+  ;; Rejects invalid adapter metadata and tensor layouts before changing any snapshot state.
+  (def validate-lora-publish ((cfg mdl/InferModelConfig) (adapter-id str) (lora-cfg lora/LoraConfig)
+                              (params (map str ten/Tensor))) -> (pair sym any)
+    (let ((rank (lora/loraconfig-rank lora-cfg))
+          (alpha (lora/loraconfig-alpha lora-cfg)))
+      (cond
+        ((not (valid-adapter-id-p adapter-id))
+         (cons 'err "adapter id must be 1..128 chars in [A-Za-z0-9._-] and not . or .."))
+        ((fx< rank 1) (cons 'err "lora rank must be >= 1"))
+        ((or (not (num/f64-finite-p alpha)) (f64< alpha 0.0)
+             (not (num/f64-finite-p (f64/ alpha (f64 rank))))
+             (f64> (f64/ alpha (f64 rank)) 3.4028234663852886e38))
+         (cons 'err "lora alpha must be finite and >= 0 (with alpha/rank finite in f32)"))
+        ((fx= (len params) 0) (cons 'err "adapter has no tensors"))
+        (t (validate-lora-params cfg lora-cfg params (map-keys params)))))))

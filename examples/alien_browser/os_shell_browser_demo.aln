@@ -1,0 +1,154 @@
+;;; examples/alien_browser/os_shell_browser_demo.aln -- Live AlienOS Tier-1 `app-browser` Execution Demo
+;;; Runs `examples/alien_browser/os_app_browser.aln` (`--caps none` Tier-1 user-space browser app) inside
+;;; the scoped AlienOS host adapter (`os_host/os-host-run`) with explicit capability rights (35 = READ|STAT|GRANT),
+;;; verifying:
+;;;   1. Attenuated read-only DirCap opens and audits a local `.aml` page -> canonical `.amlb` v1 encoding.
+;;;   2. Tampering write via RO DirCap is trapped with `ERR_RIGHTS`.
+;;;   3. Parent traversal `../` is trapped with `ERR_PATH`.
+;;;   4. 20-domain AlienOS browser slot boot + crash/recover/respawn lifecycle stays healthy.
+;;;   5. AlienOS Desktop Shell AOSD1 tab-surface & media-cap gates + AlienNet AOSN1 zone egress gate pass E2E.
+;;; Build & run:
+;;;   build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin /tmp/ab_os && /tmp/ab_os --call main
+
+(import result :as res)
+(import sh :as sh)
+(import os_host :as h)
+(import os_ui_access :as ui)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.storage :as bstor)
+(import browser.storage_wal :as wal)
+(import browser.os_browser :as ob)
+(import os_app_browser :as bapp)
+
+;; Verify AOSD1 tab surface, AOSD1 media cap, and AOSN1 zone egress gates (positive + negative cases).
+(def- verify-aosd1-aosn1 () -> bool
+  (let* ((surf-ok (ob/os-browser-aosd1-tab-surface-ok
+                    (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0 1 0 1 5 1 1 0 4096 100 5000))
+         (surf-bad-in (ob/os-browser-aosd1-tab-surface-ok
+                        (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 1 1 0 1 5 1 1 0 4096 100 5000))
+         (surf-bad-layer (ob/os-browser-aosd1-tab-surface-ok
+                           (ui/KIND-SUB) (ui/LAYER-SECURE) (ui/HOLDER-UNTRUSTED) 0 1 0 1 5 1 1 0 4096 100 5000))
+         (surf-bad-quar (ob/os-browser-aosd1-tab-surface-ok
+                          (ui/KIND-SUB) (ui/LAYER-APP) (ui/HOLDER-UNTRUSTED) 0 1 1 1 5 1 1 0 4096 100 5000))
+         (media-cam (ob/os-browser-aosd1-media-cap-ok
+                      (ui/CAP-CAMERA) (ui/HOLDER-MEDIA) 1 0 1 0 1 16 16 1 1 100 5000))
+         (media-mic (ob/os-browser-aosd1-media-cap-ok
+                      (ui/CAP-MIC) (ui/HOLDER-MEDIA) 1 0 1 0 1 16 16 1 1 100 5000))
+         (media-spk (ob/os-browser-aosd1-media-cap-ok
+                      (ui/CAP-SPEAKER) (ui/HOLDER-MEDIA) 1 0 1 0 1 16 16 1 1 100 0))
+         (media-bad-holder (ob/os-browser-aosd1-media-cap-ok
+                             (ui/CAP-CAMERA) (ui/HOLDER-UNTRUSTED) 1 0 1 0 1 16 16 1 1 100 5000))
+         (media-expired (ob/os-browser-aosd1-media-cap-ok
+                          (ui/CAP-MIC) (ui/HOLDER-MEDIA) 1 0 1 0 1 16 16 1 1 6000 5000))
+         (zone-pub-v4 (ob/os-browser-aosn1-zone-ok "93.184.216.34" nil))
+         (zone-pub-v6 (ob/os-browser-aosn1-zone-ok "2606:2800:220:1:248:1893:25c8:1946" nil))
+         (zone-pub-dns (ob/os-browser-aosn1-zone-ok "example.com" nil))
+         (zone-lo-allow (ob/os-browser-aosn1-zone-ok "127.0.0.1" t))
+         (zone-lo-deny (ob/os-browser-aosn1-zone-ok "127.0.0.1" nil))
+         (zone-imds-v4 (ob/os-browser-aosn1-zone-ok "169.254.169.254" t))
+         (zone-lan-v4 (ob/os-browser-aosn1-zone-ok "10.0.0.1" t))
+         (zone-imds-v6 (ob/os-browser-aosn1-zone-ok "fd00:ec2::254" t))
+         (zone-gua-deny (ob/os-browser-aosn1-zone-ok "2001:db8::1" t))
+         (zone-special (ob/os-browser-aosn1-zone-ok "svc.internal" t)))
+    (and surf-ok (not surf-bad-in) (not surf-bad-layer) (not surf-bad-quar)
+         media-cam media-mic media-spk (not media-bad-holder) (not media-expired)
+         zone-pub-v4 zone-pub-v6 zone-pub-dns zone-lo-allow
+         (not zone-lo-deny) (not zone-imds-v4) (not zone-lan-v4)
+         (not zone-imds-v6) (not zone-gua-deny) (not zone-special))))
+
+;; Verify wired tab admission, AOSD1 frame allocation, and AOSN1 egress enforcement on a booted BrowserOsState.
+(def- verify-os-tab-lifecycle ((bs ob/BrowserOsState)) -> bool
+  (let* ((upol (u/make-urlpolicy nil nil nil 2048))
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "app.example" 443 nil))
+         (hraw (sha256 "aml-doc-v10"))
+         (nav (ob/make-navresult 1 "https://app.example/" orig "application/vnd.alien.aml+sexp" hraw))
+         (req (ob/make-caprequest 1 hraw hraw 1 (lim/CAP-NET-SAME-ORIGIN) 0 nil nil nil)))
+    (match (ob/os-browser-admit-nav bs "tab-0" nav req upol)
+      ((res/Err _) nil)
+      ((res/Ok pr)
+       (let ((bs1 (car pr)) (tp (cdr pr)))
+         (match (ob/os-browser-alloc-frame bs1 "tab-0" "surf-0" "rgba-frame")
+           ((res/Err _) nil)
+           ((res/Ok fpr)
+            (let* ((bs2 (car fpr))
+                   (ok-egress (res/ok-p (ob/os-browser-check-net-req bs2 "tab-0" (ob/tabpolicy-gen tp)
+                                          (ob/tabpolicy-nav-token tp) "https://app.example/api" nil upol)))
+                   (bad-egress (res/err-p (ob/os-browser-check-net-req bs2 "tab-0" (ob/tabpolicy-gen tp)
+                                            (ob/tabpolicy-nav-token tp) "https://169.254.169.254/latest" nil upol))))
+              (and ok-egress bad-egress)))))))))
+
+;; Build a string of at least min-len bytes by repeated doubling for oversized-WAL rejection testing.
+(def- grow-str ((s str) (min-len i64)) -> str
+  (if (fx>= (len s) min-len) s (grow-str (cat s s) min-len)))
+
+;; Flip one byte at index idx in raw string s to simulate on-disk WAL bit-flip tampering.
+(def- flip-byte-at ((s str) (idx i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) 1)) (sub s (fx+ idx 1) (len s))))
+
+;; Verify ADML v1 WAL export/import round-trip, tamper/truncation/salt/size rejection, and afs-2 confinement.
+(def- verify-wal-and-afs2 () -> bool
+  (let* ((salt "SALT1234")
+         (bad-salt "SALT9999")
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "app.example" 443 nil))
+         (st0 (bstor/storage-new))
+         (st1 (match (bstor/storage-kv-set st0 orig orig (lim/CAP-STORAGE) 65536 "theme" "dark")
+                ((res/Ok s) s) ((res/Err _) st0)))
+         (st2 (match (bstor/storage-bookmark-add st1 "https://app.example/docs" "Docs" "work" 1000)
+                ((res/Ok s) s) ((res/Err _) st1)))
+         (st3 (match (bstor/storage-history-record st2 "https://app.example/home" "Home" 2000)
+                ((res/Ok s) s) ((res/Err _) st2)))
+         (wal-ok
+           (match (bstor/storage-export-wal st3 salt)
+             ((res/Err _) nil)
+             ((res/Ok raw)
+              (let* ((rt-ok
+                       (match (bstor/storage-import-wal raw salt)
+                         ((res/Err _) nil)
+                         ((res/Ok st-rt)
+                          (let ((kv-ok (match (bstor/storage-kv-get st-rt orig orig (lim/CAP-STORAGE) "theme")
+                                         ((res/Ok v) (equal v "dark")) ((res/Err _) nil)))
+                                (bm-ok (fx= (len (bstor/storage-bookmark-list st-rt "")) 1))
+                                (hi-ok (fx= (len (bstor/storage-history-search st-rt "home" 10)) 1)))
+                            (and kv-ok bm-ok hi-ok)))))
+                     (trunc-rej (res/err-p (bstor/storage-import-wal (sub raw 0 (fx- (len raw) 1)) salt)))
+                     (flip-rej (res/err-p (bstor/storage-import-wal (flip-byte-at raw (fx- (len raw) 2)) salt)))
+                     (salt-rej (res/err-p (bstor/storage-import-wal raw bad-salt)))
+                     (over-rej (res/err-p (wal/browser-wal-decode (grow-str "ADML0123456789abcdef" 2097153) salt)))
+                     (clr-ok (match (wal/browser-wal-decode raw salt)
+                               ((res/Ok wst)
+                                (let* ((pk "https://app.example|https://app.example")
+                                       (wst2 (wal/browser-wal-clear-origin-kv wst pk)))
+                                  (and (fx= (len (wal/browserwalstate-kv wst2)) 0)
+                                       (fx>= (string-find (wal/browser-wal-to-json wst) "\"last_lsn\":3" 0) 0))))
+                               ((res/Err _) nil))))
+                (and rt-ok trunc-rej flip-rej salt-rej over-rej clr-ok)))))
+         (afs2-ok
+           (and (ob/os-browser-afs2-space-ok 5 t 16777216 4096)
+                (not (ob/os-browser-afs2-space-ok 6 t 16777216 4096))
+                (not (ob/os-browser-afs2-space-ok 5 nil 16777216 4096))
+                (not (ob/os-browser-afs2-space-ok 5 t 16777217 4096))
+                (not (ob/os-browser-afs2-space-ok 5 t 16777216 4097))
+                (not (ob/os-browser-afs2-space-ok 5 t 0 4096)))))
+    (and wal-ok afs2-ok)))
+
+(def main () -> i64 (!io !exec !fs-ro !fs !try)
+  (let* ((dir "/tmp/alien_os_browser_vfs_v4")
+         (_ (sh/exec-cmd (list "mkdir" "-p" dir) ""))
+         (aml "(aml 1 (head (title \"AlienOS Shell Page\") (caps none) (theme (style r (bg #0e1116) (fg #e6edf3) (pad 12px)))) (view (page :style r (h1 \"Launched from AlienOS\") (p \"Zero ambient authority.\"))))")
+         (_ (write-file (cat dir "/page.aml") aml))
+         (r (h/os-host-run dir (bapp/os-app-browser) (list "page.aml") 35))
+         (exit-code (at r 0))
+         (msg (str (at r 1)))
+         (ok-gates (verify-aosd1-aosn1))
+         (ok-wal (verify-wal-and-afs2))
+         (ok-os (match (ob/browser-os-boot 1 "os-shell-v4")
+                  ((res/Err _) nil)
+                  ((res/Ok bs)
+                   (match (ob/os-browser-recycle-slot bs "tab-0")
+                     ((res/Ok bs1) (verify-os-tab-lifecycle bs1))
+                     ((res/Err _) nil))))))
+    (if (and (= exit-code 0) ok-gates ok-wal ok-os)
+      (progn (print (cat "[PASS] os_shell_browser_demo: " msg " + AOSD1/AOSN1/ADML-WAL/AFS2 E2E OK\n")) 0)
+      (progn (print (cat "[FAIL] os_shell_browser_demo: code=" (str exit-code) " gates=" (str ok-gates) " wal=" (str ok-wal) " os=" (str ok-os) " msg=" msg "\n")) 1))))

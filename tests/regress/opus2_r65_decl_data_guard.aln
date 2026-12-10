@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R65 (R64 HIGH-4): `(data (+ 0 Even) ...)` in an expression calls the local `data`. The lambda pass read `(+ 0
+;; Even)` as a generic header, made `Even` a type parameter and erased the always-on `Even` guard of the lambda in the
+;; call's arguments, so an odd 3 passed at -O1. alien-eval treats `data` as a declaration form everywhere.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((data (fn (i64 i64) i64)) (Even i64)) -> i64
+  (data (+ 0 Even) (funcall (lambda ((a Even)) -> i64 a) Even)))
+(def main () -> i64 (f (lambda ((u i64) (v i64)) -> i64 v) 3))

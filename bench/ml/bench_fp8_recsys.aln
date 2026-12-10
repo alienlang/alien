@@ -1,0 +1,229 @@
+#!/usr/bin/env alien-run
+;;; E4M3FN vs F32/BF16/INT8. Each format gets a fresh daemon and its own warm-up.
+;;; Measures eager RPC latency including synchronization, not device-kernel time.
+;;; Use ALIEN_ML_FP8_GPU=1 only inside an exclusive GPU allocation.
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.fp8 :as fp)
+(import ml.cuda_quant :as cq)
+(import ml.cuda_graph :as cg)
+
+;; Describes a timed RPC and its persistent bytes, without storing an effectful closure.
+(struct Case (label str) (weight-bytes i64) (op sym) (handles (list i64)) (prealloc i64) (bf-out bool))
+
+;; Stops on a daemon error instead of incorporating a failed call into a timing.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FP8 benchmark: " (str (cdr r))))))
+
+;; Fills data deterministically outside the timed regions, using a fixed 32-bit LCG.
+(def- random-fill ((v !f32-vec) (i i64) (n i64) (state i64)) -> !f32-vec
+  (if (fx= i n) v
+    (let* ((x (fxand (fx+ (fx* state 1664525) 1013904223) 4294967295))
+           ((next !f32-vec) (put v i (f64- (f64/ (f64 (fxshr x 8)) 8388608.0) 1.0))))
+      (random-fill next (fx+ i 1) n x))))
+
+;; Produces bounded, nonuniform F32 values with a repeatable seed.
+(def- random-f32 ((n i64) (seed i64)) -> f32-vec
+  (random-fill (f32-vec-make n 0.0) 0 n seed))
+
+;; Builds uniform CSR offsets in increasing order.
+(def- offsets ((i i64) (step i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (offsets (fx- i 1) step (cons (fx* step i) acc))))
+
+;; Builds a deterministic lookup stream over all rows.
+(def- indices ((i i64) (rows i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc
+    (indices (fx- i 1) rows (cons (fxmod (fx+ (fx* i 4051) 173) rows) acc))))
+
+;; Uses identical deterministic TBE inputs but prepares only the format being measured.
+(def- tbe-case ((s rt/RtSession) (format sym)) -> Case (!io !fs !net !try)
+  (let* ((r 8192) (d 64) (b 256) (l 8) (cells (fx* r d))
+         (w (ok (rt/rt-upload-f32 s (random-f32 cells 7))))
+         (ro (ok (rt/rt-upload-i64 s (i64-vec-from-list (list 0 r)))))
+         (ix (ok (rt/rt-upload-i32 s (i32-vec-from-list (indices (fx- (fx* b l) 1) r nil)))))
+         (bo (ok (rt/rt-upload-i32 s (i32-vec-from-list (offsets b l nil))))))
+    (cond
+      ((eq format 'fp32) (make-case "FP32" (fx* cells 4) 'tbe (list w ro ix bo) 0 nil))
+      ((eq format 'bf16)
+       (let ((wb (ok (rt/rt-cast s 'bf16 w))))
+         (make-case "BF16" (fx* cells 2) 'tbe (list wb ro ix bo) 0 nil)))
+      ((eq format 'int8)
+       (let ((p (ok (rt/rt-tbe-quant-pack s w r d 8))))
+         (make-case "INT8" (fx+ cells (fx* r 8)) 'tbe8 (list (car p) ro ix bo (cdr p)) 0 nil)))
+      ((eq format 'fp8)
+       (let ((p (ok (fp/rt-pack s w r d))))
+         (make-case "FP8" (fx+ cells (fx* r 4)) 'tbefp8 (list (car p) ro ix bo (cdr p)) 0 nil)))
+      (t (error "unknown TBE format")))))
+
+;; Uses the established INT8 paths (CPU q8_0 or CUDA W8 dequant-GEMM).
+(def- int8-case ((s rt/RtSession) (a i64) (w i64) (m i64) (n i64) (k i64)) -> Case (!io !fs !net !try)
+  (let ((bytes (fx* n (fx+ k 4))))
+    (if (equal (rt/rtsession-backend s) "cuda")
+      (let* ((p (ok (cq/quant-pack-w8! s w n k)))
+             (out (ok (cg/cg-alloc! s "f32" (fx* m n)))))
+        (make-case "INT8/prealloc" bytes 'wgpu (list a (car p) (cadr p)) out nil))
+      (let ((q (ok (rt/rt-quant-pack-w! s 'q8_0 w n k 0)))
+            (sc (ok (rt/rt-quant-pack-s! s 'q8_0 w n k 0))))
+        (make-case "INT8" bytes 'wcpu (list a q sc) 0 nil)))))
+
+;; Prepares just the selected projection format from identical deterministic F32 data.
+(def- gemm-case ((s rt/RtSession) (format sym)) -> Case (!io !fs !net !try)
+  (let* ((m 32) (n 256) (k 256) (cells (fx* n k))
+         (a (ok (rt/rt-upload-f32 s (random-f32 (fx* m k) 13))))
+         (w (ok (rt/rt-upload-f32 s (random-f32 cells 23)))))
+    (cond
+      ((eq format 'fp32) (make-case "FP32" (fx* cells 4) 'gemm (list a w) 0 nil))
+      ((eq format 'bf16)
+       (let ((ab (ok (rt/rt-cast s 'bf16 a))) (wb (ok (rt/rt-cast s 'bf16 w))))
+         (make-case "BF16" (fx* cells 2) 'gemm (list ab wb) 0 t)))
+      ((eq format 'int8) (int8-case s a w m n k))
+      ((eq format 'fp8)
+       (let ((p (ok (fp/rt-pack s w n k))))
+         (make-case "FP8" (fx+ cells (fx* n 4)) 'wfp8 (list a (car p) (cdr p)) 0 nil)))
+      (t (error "unknown GEMM format")))))
+
+;; Dispatches one eager operation at the benchmark's fixed geometry.
+(def- run-case ((s rt/RtSession) (c Case)) -> i64 (!io !net !try)
+  (let* ((hs (case-handles c)) (op (case-op c)) (a (car hs)) (b (cadr hs)))
+    (cond
+      ((eq op 'tbe) (ok (rt/rt-tbe-fwd s a b (nth 2 hs) (nth 3 hs) nil 256 1 64 0)))
+      ((eq op 'tbe8) (ok (rt/rt-tbe-quant-fwd s a (nth 4 hs) b (nth 2 hs) (nth 3 hs) nil 256 1 64 8 0)))
+      ((eq op 'tbefp8) (ok (fp/rt-tbe-fwd s a (nth 4 hs) b (nth 2 hs) (nth 3 hs) nil 256 1 64 0)))
+      ((eq op 'gemm) (ok (rt/rt-gemm s a b 32 256 256 nil t)))
+      ((eq op 'wcpu) (ok (rt/rt-qgemm! s 'q8_0 a b (nth 2 hs) 32 256 256)))
+      ((eq op 'wfp8) (ok (fp/rt-qgemm s a b (nth 2 hs) 32 256 256)))
+      ((eq op 'wgpu)
+       (let ((h (case-prealloc c)))
+         (ok (cq/quant-linear-w8-into! s a b (nth 2 hs) h 32 256 256 0 0))
+         h))
+      (t (error "unknown benchmark case")))))
+
+;; Frees outputs except those explicitly reused by an in-place benchmark case.
+(def- release ((s rt/RtSession) (c Case) (h i64)) -> bool (!io !net !try)
+  (if (fx> (case-prealloc c) 0) t (ok (rt/rt-free s h))))
+
+;; Times one launch/RPC and synchronization, excluding download and handle free.
+(def- tick ((s rt/RtSession) (c Case)) -> i64 (!io !net !try)
+  (let* ((t0 (sys-time-ns)) (h (run-case s c))
+         (_s (ok (rt/rt-sync s))) (delta (fx- (sys-time-ns) t0)))
+    (release s c h)
+    delta))
+
+;; Takes consecutive measurements of just one case in this daemon.
+(def- samples ((s rt/RtSession) (c Case) (left i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx= left 0) acc (samples s c (fx- left 1) (cons (tick s c) acc))))
+
+;; Takes a separate output snapshot for the error report after measurement.
+(def- snapshot ((s rt/RtSession) (c Case)) -> f32-vec (!io !fs-ro !net !try)
+  (let* ((h (run-case s c))
+         (v (ok (if (case-bf-out c) (rt/rt-download-bf16 s h) (rt/rt-download-f32 s h)))))
+    (release s c h)
+    v))
+
+;; Accumulates global relative L2 error and worst absolute deviation.
+(def- errors ((a f32-vec) (b f32-vec) (i i64) (ref f64) (err f64) (peak f64)) -> (pair f64 f64)
+  (if (fx= i (len a)) (cons (f64sqrt (f64/ err ref)) peak)
+    (let* ((x (at a i)) (d (num/f64-abs (f64- x (at b i)))))
+      (errors a b (fx+ i 1) (f64+ ref (f64* x x)) (f64+ err (f64* d d)) (if (f64> d peak) d peak)))))
+
+;; Returns the nearest-rank p95 of a nonempty block in nanoseconds.
+(def- p95 ((xs (list i64))) -> f64
+  (let ((rank (fx/ (fx+ (fx* 95 (len xs)) 99) 100)))
+    (f64 (nth (fx- rank 1) (s/sort-ints xs)))))
+
+;; Reports end-to-end eager latency and throughput, not an isolated kernel time.
+(def- report ((kind sym) (c Case) (recheck bool) (xs (list i64)) (err (pair f64 f64))) -> str
+  (let* ((ns (f64 (bench/median-i64 xs))) (work (if (eq kind 'tbe) 16384.0 4194304.0)))
+    (cat (if (eq kind 'tbe) "TBE(elements)" "GEMM(FLOPs)") " " (case-label c) (if recheck "/recheck" "")
+         " weight_bytes=" (str (case-weight-bytes c)) " samples=" (str (len xs))
+         " median_us=" (str (f64/ ns 1000.0)) " p95_us=" (str (f64/ (p95 xs) 1000.0))
+         " eager_sync_work_per_s=" (str (f64/ (f64* work 1.0e9) ns))
+         " rel_l2=" (str (car err)) " max_abs=" (str (cdr err)))))
+
+;; Warms and measures just this format. A snapshot, download and comparison stay outside the timed block.
+(def- measure ((s rt/RtSession) (kind sym) (format sym) (ref (? f32-vec))) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((recheck (eq format 'fp32-recheck))
+         (fmt (if recheck 'fp32 format))
+         (c (if (eq kind 'tbe) (tbe-case s fmt) (gemm-case s fmt)))
+         (_warmup (samples s c 20 nil))
+         (xs (samples s c 100 nil))
+         (got (snapshot s c))
+         (err (cond
+                ((null ref) (cons 0.0 0.0))
+                ((fx= (len ref) (len got)) (errors ref got 0 0.0 0.0 0.0))
+                (t (error "variant output shape disagrees with FP32")))))
+    (print (report kind c recheck xs err))
+    got))
+
+;; Keeps the session identity so the same daemon cannot be reused for a different measurement block.
+(def- new-session ((id str) (seen (list str))) -> bool
+  (and (not (equal id "")) (or (null seen) (and (not (equal id (car seen))) (new-session id (cdr seen))))))
+
+;; Starts and reaps a fresh daemon for exactly one workload/format, including on failure.
+(def- block ((bin str) (backend str) (kind sym) (format sym) (ref (? f32-vec)) (seen (list str)))
+  -> (pair str f32-vec) (!io !fs !fs-ro !net !exec !try)
+  (let* ((s (ok (rt/rt-start bin backend))) (id (rt/rtsession-dir s))
+         (r (xa-try (lambda ()
+                      (if (not (and (equal (rt/rtsession-backend s) backend) (new-session id seen)))
+                        (error "measurement block requires a fresh daemon on the requested backend") t)
+                      (if (null seen)
+                        (print (cat "backend=" backend " arch=" (get (ok (rt/rt-info s)) "sm_arch")
+                                    " measurement=eager-rpc-plus-sync blocks=fresh-daemon-per-format")) t)
+                      (let ((v (ok (rt/with-ml-epoch s (lambda () (measure s kind format ref)) nil))))
+                        (if (equal (get (ok (rt/rt-info s)) "active_handles") "0") v
+                          (error "benchmark block leaked handles")))))))
+    (ok (rt/rt-stop s))
+    (if (eq (at r 0) 'ok) (cons id (at r 1)) (error (str (at r 1))))))
+
+;; Carries only FP32 output data, not any runtime state, from one format block into the next.
+(def- blocks ((bin str) (backend str) (kind sym) (formats (list sym)) (ref (? f32-vec)) (seen (list str)))
+  -> (list str) (!io !fs !fs-ro !net !exec !try)
+  (if (null formats) seen
+    (let* ((r (block bin backend kind (car formats) ref seen)) (next-ref (if (null ref) (cdr r) ref)))
+      (blocks bin backend kind (cdr formats) next-ref (cons (car r) seen)))))
+
+;; Brackets the four-format comparison with independent FP32 blocks to make drift visible.
+(def- bench-backend ((bin str) (backend str)) -> (list str) (!io !fs !fs-ro !net !exec !try)
+  (let* ((formats (list 'fp32 'bf16 'int8 'fp8 'fp32-recheck))
+         (seen (blocks bin backend 'tbe formats nil nil)))
+    (blocks bin backend 'gemm formats nil seen)))
+
+;; Builds descending unsorted times so the regression detects wrong rank or missing sorting.
+(def- demo-times ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx> i 100) acc (demo-times (fx+ i 1) (cons (fx* i 2000) acc))))
+
+;; Runs the actual CPU blocks, testing process isolation without relying on speed measurements.
+(def- self-test ((bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((c (make-case "FP32" 64 'gemm nil 0 nil)) (line (report 'gemm c t (demo-times 1 nil) (cons 0.0 0.0))))
+    (if (not (and (s/contains line "FP32/recheck") (s/contains line "samples=100 median_us=101.0 p95_us=190.0")))
+      (error line) t)
+    (if (not (fx= (len (bench-backend bin "cpu")) 10)) (error "expected ten fresh CPU measurement blocks") t)
+    (print "M13_FP8_BENCH_TEST_PASSED")
+    t))
+
+;; Uses only the verified build or an explicit daemon override.
+(def- daemon ((ov str)) -> str (!fs !fs-ro !exec)
+  (cond
+    ((equal ov "") (ok (rt/rt-build-daemon "." nil)))
+    ((sh/exec-p ov) ov)
+    (t (error "ALIEN_ML_RT_BIN is not executable"))))
+
+;; Runs a CPU-only regression or the benchmark, whose CUDA blocks require explicit opt-in.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((args (cli-args)) (ov (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((and (equal args (list "--self-test")) (equal ov "") (null (sh/which "cc")))
+       (print "[SKIP] FP8 benchmark regression: cc not found"))
+      ((equal args (list "--self-test")) (self-test (daemon ov)))
+      ((not (null args)) (error "usage: bench_fp8_recsys.aln [--self-test]"))
+      (t (let ((bin (daemon ov)))
+           (bench-backend bin "cpu")
+           (cond
+             ((not (equal (sh/getenv-or "ALIEN_ML_FP8_GPU" "0") "1"))
+              (print "[SKIP] FP8 CUDA benchmark: set ALIEN_ML_FP8_GPU=1 within an exclusive GPU allocation"))
+             ((equal (sh/getenv-or "ALIEN_ML_ALLOW_MOCK" "0") "1") (error "live CUDA benchmark cannot allow a mock"))
+             (t (bench-backend bin "cuda")))))))
+  0)

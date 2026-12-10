@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T12 Feature 4: a `case` on a plain `sym` keeps its exact pre-Wave behaviour (no exhaustiveness
+;; obligation, unknown arms stay legal, the fallthrough is still `nil`).
+(def route ((s sym)) -> i64 (case s ((get) 1) ((anything) 2) (t 0)))
+(def main () -> i64 (+ (route 'get) (+ (route 'anything) (route 'zzz))))

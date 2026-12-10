@@ -1,0 +1,94 @@
+;;; lib/jpeg_huff.aln -- Canonical JPEG DHT Huffman table builder (10-bit standard + fused tables)
+;;; Internal shard imported by jpeg; compiles with --caps none --strict-types.
+;;; Layout (2336 i64 entries):
+;;;   0..1023   : standard 10-bit peek table: (sym << 5) | len, or 0 for slow/unused
+;;;   1024..1039: exclusive maxcode upper bound for length 1..16 (-1 if empty)
+;;;   1040..1055: valoffset (idx - first_code) for length 1..16
+;;;   1056..1311: huffval symbols
+;;;   1312..2335: fused 10-bit baseline peek table:
+;;;               0 = slow (huff_len > 10)
+;;;               bit 5 = 1 -> fused value hit: tot_bits = e&31, run = (e>>6)&15, val = (e>>10) - 2048
+;;;               bit 5 = 0 -> unfused symbol hit: huff_len = e&31, sym = e>>6
+
+(module jpeg_huff
+  (export build-huff-table)
+
+  (import result :as res)
+
+  ;; Sums the 16 code-length counts starting at data[off .. off+16).
+  (def- sum-counts ((data str) (off i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i 16) acc (sum-counts data off (fx+ i 1) (fx+ acc (byte data (fx+ off i))))))
+
+  ;; Copies the total symbol bytes into tab[1056 .. 1056+total).
+  (def- copy-vals ((data str) (voff i64) (i i64) (total i64) (tab !i64-vec)) -> !i64-vec
+    (if (fx>= i total)
+      tab
+      (copy-vals data voff (fx+ i 1) total (i64-vec-set tab (fx+ 1056 i) (byte data (fx+ voff i))))))
+
+  ;; Fills fast-table range [k .. end) with entry e.
+  (def- fill-fast-range ((tab !i64-vec) (k i64) (end i64) (e i64)) -> !i64-vec
+    (if (fx>= k end) tab (fill-fast-range (i64-vec-set tab k e) (fx+ k 1) end e)))
+
+  ;; Populates fused table slots at tab[1312..] for all 2^sz extra-bit combinations v in 0..(1<<sz)-1.
+  (def- fill-fused-vals ((tab !i64-vec) (cd i64) (l i64) (r i64) (sz i64) (v i64) (vlim i64)) -> !i64-vec
+    (if (fx>= v vlim)
+      tab
+      (let* ((tot (fx+ l sz))
+             (sh (fx- 10 tot))
+             (pref (fxor (fxshl cd sz) v))
+             (lo (fx+ 1312 (fxshl pref sh)))
+             (hi (fx+ lo (fxshl 1 sh)))
+             (ext (if (fx< v (fxshl 1 (fx- sz 1))) (fx+ v (fx+ (fxshl -1 sz) 1)) v))
+             (ent (fxor (fxor tot 32) (fxor (fxshl r 6) (fxshl (fx+ ext 2048) 10)))))
+        (fill-fused-vals (fill-fast-range tab lo hi ent) cd l r sz (fx+ v 1) vlim))))
+
+  ;; Fills standard (0..1023) and fused (1312..2335) fast-table entries for cnt codes of length l (1..10).
+  (def- fill-fast-len ((tab !i64-vec) (tc i64) (l i64) (cd i64) (idx i64) (cnt i64)) -> !i64-vec
+    (if (fx<= cnt 0)
+      tab
+      (let* ((sym (i64-vec-ref tab (fx+ 1056 idx)))
+             (sh (fx- 10 l))
+             (lo (fxshl cd sh))
+             (hi (fx+ lo (fxshl 1 sh)))
+             (ent (fxor (fxshl sym 5) l))
+             ((t1 !i64-vec) (fill-fast-range tab lo hi ent))
+             (sz (if (fx= tc 0) sym (fxand sym 15)))
+             (r (if (fx= tc 0) 0 (fxshr sym 4)))
+             ((t2 !i64-vec)
+              (cond
+                ((and (fx= tc 0) (fx= sz 0))
+                 (fill-fast-range t1 (fx+ 1312 lo) (fx+ 1312 hi) (fxor (fxor l 32) (fxshl 2048 10))))
+                ((and (fx> sz 0) (fx<= sz 11) (fx<= (fx+ l sz) 10))
+                 (fill-fused-vals t1 cd l r sz 0 (fxshl 1 sz)))
+                (t (fill-fast-range t1 (fx+ 1312 lo) (fx+ 1312 hi) (fxor (fxshl sym 6) l))))))
+        (fill-fast-len t2 tc l (fx+ cd 1) (fx+ idx 1) (fx- cnt 1)))))
+
+  ;; Populates maxcode, valoffset, and 10-bit standard + fused fast tables for lengths l = 1..16, validating Kraft bound.
+  (def- build-lens ((data str) (off i64) (tc i64) (l i64) (code i64) (idx i64)
+                    (tab !i64-vec)) -> (res/Result i64-vec str)
+    (if (fx> l 16)
+      (res/Ok tab)
+      (let* ((cnt (byte data (fx+ off (fx- l 1))))
+             (next-code (fx+ code cnt))
+             (cap (fxshl 1 l)))
+        (if (fx> next-code cap)
+          (res/Err "jpeg: oversubscribed Huffman table")
+          (let* ((lim (if (fx= cnt 0) -1 next-code))
+                 ((t1 !i64-vec) (i64-vec-set tab (fx+ 1024 (fx- l 1)) lim))
+                 ((t2 !i64-vec) (i64-vec-set t1 (fx+ 1040 (fx- l 1)) (fx- idx code)))
+                 ((t3 !i64-vec) (if (and (fx<= l 10) (fx> cnt 0)) (fill-fast-len t2 tc l code idx cnt) t2)))
+            (build-lens data off tc (fx+ l 1) (fxshl next-code 1) (fx+ idx cnt) t3))))))
+
+  ;; Builds a validated JPEG Huffman decode table (tc=0 DC, tc=1 AC) with standard and fused 10-bit fast tables.
+  ;; Returns (Ok (cons next-off table)) or (Err msg).
+  (def build-huff-table ((data str) (off i64) (end i64) (tc i64)) -> (res/Result (pair i64 i64-vec) str)
+    (if (fx> (fx+ off 16) end)
+      (res/Err "jpeg: truncated DHT table counts")
+      (let ((total (sum-counts data off 0 0)))
+        (cond
+          ((fx> total 256) (res/Err "jpeg: DHT table exceeds 256 symbols"))
+          ((fx> (fx+ (fx+ off 16) total) end) (res/Err "jpeg: truncated DHT symbol values"))
+          (t (let (((t0 !i64-vec) (copy-vals data (fx+ off 16) 0 total (i64-vec-make 2336 0))))
+               (match (build-lens data off tc 1 0 0 t0)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tb) (res/Ok (cons (fx+ (fx+ off 16) total) tb)))))))))))

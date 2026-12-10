@@ -1,0 +1,87 @@
+;;; Pure workload core with an I/O shell for the multi-language harness.
+(import dns :as dns)
+(import asn1 :as asn)
+(import archive :as arc)
+(import http1 :as h)
+(import result :as r)
+
+;; Fail the benchmark on an unexpected Result instead of dropping the record.
+(def- (need a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err why) (error why))))
+
+;; Require an ASN.1 decode or encode to return a complete value.
+(def- (some a) ((v (r/Option a))) -> a
+  (match v ((r/Some x) x) ((r/None) (error "invalid ASN.1 benchmark record"))))
+
+;; Canonicalize a field-complete DNS response into the independent uncompressed wire form.
+(def- dns-round ((s str)) -> str
+  (need (dns/dns-encode (need (dns/dns-decode s)))))
+
+;; Serialize every certificate in the decoded PEM chain through a fresh DER plan.
+(def- (pem-round a) ((xs (list a)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (let* ((pem (car xs)) (der (some (asn/pem-bytes pem)))
+           (wire (some (asn/der-encode (some (asn/der-decode der)))))
+           (out (some (asn/pem-encode (some (asn/pem-label pem)) wire))))
+      (pem-round (cdr xs) (strbuf-push-str! sb out)))))
+
+;; Decode the bundle and parse and re-serialize each complete DER tree.
+(def- asn-round ((s str)) -> str
+  (pem-round (some (asn/pem-decode-all s)) (strbuf-new (len s))))
+
+;; Parse and serialize a complete request or chunked response through the actual HTTP library.
+(def- http-round ((s str)) -> str
+  (if (string-eq-at s 0 "HTTP/")
+    (match (need (h/http-parse-response s))
+      ((h/Complete v) (need (h/http-format-response-obj v)))
+      ((h/Incomplete _) (error "incomplete response fixture")))
+    (match (need (h/http-parse-request s))
+      ((h/Complete v) (need (h/http-format-request-obj v)))
+      ((h/Incomplete _) (error "incomplete request fixture")))))
+
+;; Decode frame boundaries independently of the libraries under measurement.
+(def- batch ((f (fn (str) str)) (raw str) (pos i64) (end i64) (out !strbuf)) -> str
+  (if (fx= pos end) (strbuf-to-str out)
+    (let* ((start (fx+ pos 4)) (n (bytes-u32-at raw pos)) (next (fx+ start n)))
+      (if (fx> next end) (error "truncated benchmark frame")
+        (let ((s (funcall f (sub raw start next))))
+          (batch f raw next end (strbuf-push-str! (strbuf-push-u32! out (len s)) s)))))))
+
+;; Build the archive inputs from a single stream of length-prefixed path/data pairs.
+(def- entries ((s str) (p i64) (end i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx= p end) (reverse acc)
+    (let* ((name (fx+ p 4)) (q (fx+ name (bytes-u32-at s p)))
+           (data (fx+ q 4)) (next (fx+ data (bytes-u32-at s q))))
+      (if (fx> next end) (error "truncated archive fixture")
+        (entries s next end (cons (arc/archive-file (sub s name q) (sub s data next)) acc))))))
+
+;; Emit a stable ordered archive manifest, independent of container metadata or compressor output.
+(def- manifest ((xs (list arc/ArchiveEntry)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out)
+    (let* ((entry (car xs)) (path (arc/archiveentry-path entry)) (data (arc/archiveentry-data entry))
+           ((a !strbuf) (strbuf-push-str! (strbuf-push-u32! out (len path)) path)))
+      (manifest (cdr xs) (strbuf-push-str! (strbuf-push-u32! a (len data)) data)))))
+
+;; Round-trip a full 500-file archive without timing filesystem reads for individual members.
+(def- archive-round ((mode str) (s str)) -> str
+  (let* ((files (entries s 0 (len s) nil))
+         (out (cond ((equal mode "tar") (need (arc/tar-unpack (need (arc/tar-pack files)))))
+                    ((equal mode "zip-store") (need (arc/zip-unpack (need (arc/zip-pack-opts files (arc/make-zippackopts 0 6 ""))))))
+                    (else (need (arc/zip-unpack (need (arc/zip-pack files))))))))
+    (manifest out (strbuf-new (len s)))))
+
+;; Workload dispatch is separate from input loading and output verification effects.
+(def- run ((mode str) (raw str)) -> str
+  (cond ((equal mode "dns") (batch dns-round raw 0 (len raw) (strbuf-new (fx* 2 (len raw)))))
+        ((equal mode "asn1") (batch asn-round raw 0 (len raw) (strbuf-new (len raw))))
+        ((equal mode "http1") (batch http-round raw 0 (len raw) (strbuf-new (len raw))))
+        ((or (equal mode "tar") (equal mode "zip-store") (equal mode "zip-deflate")) (archive-round mode raw))
+        (else (error "unknown workload"))))
+
+;; Write complete verification bytes only on the untimed pass, otherwise report size and middle byte.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (let* ((args (cdr (sys-argv))) (out (run (car args) (read-file (cadr args))))
+         (path (list-head-or (cddr args) "")) (n (len out)))
+    (if (not (equal path "")) (write-file path out) nil)
+    (print (cat (str n) " " (str (byte out (fxshr n 1)))))
+    0))

@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C module traits: a top-level macro emitting an impl with a forged `m/` method name may not
+;; construct or read `m`'s private struct helpers (`m/make-vault`, `m/vault-k`) in compiler or alien-eval.
+(trait (Peek a) (peek ((x a)) -> i64))
+(module m
+  (export f)
+  (struct Vault (k i64))
+  (def f () -> i64 (vault-k (make-vault 42))))
+(import m)
+(defmacro evil ()
+  (list 'impl (list 'Peek 'i64)
+    (list 'def (sym "m/peek") '((x i64)) '-> 'i64
+      (list (sym "m/vault-k") (list (sym "m/make-vault") 'x)))))
+(evil)
+(def main () -> i64 (peek 7))

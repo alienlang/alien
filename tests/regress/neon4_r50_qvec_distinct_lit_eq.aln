@@ -1,0 +1,104 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Distinct lexical quoted vector and pair literals with identical contents must never alias under `eq`, while
+;; inlined copies of a single lexical literal keep one identity (`t`) uniformly across Phase 23 modes (x86-64
+;; -O1/-O2/GC64K, AArch64 a64, and `alien-eval`); `--jit-aln`, wasm32, `--caps`, and `--acr` parity is covered by
+;; `tests/multi_target/qvec_label_dedup_mt_test.aln`.
+;; Regression for #310 (`fd91326e`): `xa-air-l-emit-vec-data` previously interned compact vectors (`<= 128` nodes) by
+;; printed contents, merging distinct source occurrences onto one `vec_` label and breaking both `compiled == alien-eval`
+;; parity (`(eq '#(7 8) '#(7 8))` -> `t` vs `nil`) and `-O1 == -O2` parity on >=64-def modules (`(eq (qv1) (qv2))` -> `nil`
+;; across parallel fused `-O1` chunks vs `t` under single-pass `-O2` inlining). Also pins empty vector distinctness
+;; (`'#()` / `#()`) and argument-duplicating macro identity preservation (`(dup2 '#(1 2))`, `(dup2 #(5 6))`).
+
+;; Opaque passthrough preventing compile-time constant folding of `eq` operands.
+(def- hide (x) (car (list x)))
+
+;; First lexical quoted vector literal.
+(def- qv1 () '#(10 20 30))
+
+;; Distinct lexical quoted vector literal with identical contents (must not alias `qv1`).
+(def- qv2 () '#(10 20 30))
+
+;; Plain vector literal form (equivalent to `'#(...)`, distinct from `qv1` and `qv2`).
+(def- lv1 () #(10 20 30))
+
+;; Second plain vector literal with identical contents (must not alias `lv1`).
+(def- lv2 () #(10 20 30))
+
+;; Distinct lexical empty quoted and plain vector literals (must not alias under `eq`).
+(def- ev1 () '#())
+
+;; Second lexical empty quoted vector literal.
+(def- ev2 () '#())
+
+;; Lexical empty plain vector literal (keyed on full `(__xa_vec_lit)` form, not `args` = `nil`).
+(def- ev3 () #())
+
+;; Distinct lexical quoted pair literals with identical contents.
+(def- qp1 () '(10 20 30))
+
+;; Second lexical quoted pair literal with identical contents (must not alias `qp1`).
+(def- qp2 () '(10 20 30))
+
+;; Argument-duplicating macro returning the exact same source datum at two sites.
+(defmacro r50-dup2 (e) (list 'list e e))
+
+;; Single-call-site helper so `-O2` private-inlining plan is non-empty and takes the single-pass lowering path.
+(def- r50-once (xs) (car (list xs)))
+
+;; Generate `n` private callers of `qv1` (>= 64 total defs triggers fused parallel lowering chunks at `-O1`).
+(defmacro def-r50-callers (n)
+  (let ((loop (lambda (self i acc)
+                (if (fx< i 0)
+                  (cons 'progn acc)
+                  (let ((nm (sym (cat "r50-u-" (str i)))))
+                    (self self (fx- i 1) (cons (list 'def- nm '() '(qv1)) acc)))))))
+    (loop loop (fx- n 1) nil)))
+
+;; Build `(list r50-u-0 ... r50-u-<n-1>)` as first-class function references.
+(defmacro r50-caller-refs (n)
+  (let ((loop (lambda (self i acc)
+                (if (fx< i 0)
+                  (cons 'list acc)
+                  (self self (fx- i 1) (cons (sym (cat "r50-u-" (str i))) acc))))))
+    (loop loop (fx- n 1) nil)))
+
+(def-r50-callers 68)
+
+;; Count how many functions in `fs` return an object `eq` to `ref`.
+(def- r50-count-eq (ref fs acc)
+  (cond
+    ((null fs) acc)
+    ((eq ref (funcall (car fs))) (r50-count-eq ref (cdr fs) (fx+ acc 1)))
+    (t (r50-count-eq ref (cdr fs) acc))))
+
+;; Verify single-occurrence identity (`t`), cross-caller inlined identity (68), distinct-literal non-aliasing (`nil`),
+;; empty-vector non-aliasing (`nil`), and macro-duplicated single-literal identity (`t`).
+(def main ()
+  (let ((v (qv1))
+        (dq (r50-dup2 '#(1 2)))
+        (dl (r50-dup2 #(5 6))))
+    (r50-once
+      (list
+        (eq v (qv1))
+        (eq v (funcall qv1))
+        (eq (hide v) (qv1))
+        (r50-count-eq v (r50-caller-refs 68) 0)
+        (eq (lv1) (lv1))
+        (eq (qp1) (qp1))
+        (eq (ev1) (ev1))
+        (eq (car dq) (car (cdr dq)))
+        (eq (car dl) (car (cdr dl)))
+        (eq (qv1) (qv2))
+        (eq (qv1) (lv1))
+        (eq (lv1) (lv2))
+        (eq (qp1) (qp2))
+        (eq (ev1) (ev2))
+        (eq (ev1) (ev3))
+        (eq '#() '#())
+        (eq (hide #()) (hide #()))
+        (eq '#(7 8) '#(7 8))
+        (eq (hide '#(7 8)) (hide '#(7 8)))
+        (eq #(7 8) #(7 8))
+        (eq '(7 8) '(7 8))
+        (equal (qv1) (qv2))
+        (equal '#(7 8) '#(7 8))))))

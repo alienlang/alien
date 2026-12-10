@@ -1,0 +1,906 @@
+;;; tests/ml/m12_client_inproc_speed_r16_test.aln -- Client graph, fused autograd/clip+AdamW, and zero-IPC in-process runtime parity suite
+;;;
+;;; Verifies:
+;;;   T1: Unboxed 120-bit hashing, fast shape/view helpers, and overflow/zero-dim edge cases
+;;;   T2: Fast ops and GPT-2 precomputed layer keys (layers 0..25), cached constants (-0.0 vs +0.0)
+;;;   T3: 1st-order and 2nd-order grad(grad(...)) parity with fused backward GEMM_EPI accumulation
+;;;   T4: Iterative affine-memo CPU lowerer, 0-ULP clip-grad-norm + CPU_ADAMW_M/V fusion, fast pvec upload
+;;;   T5: Zero-IPC in-process libalien_ml_rt.so (ml-run-cpu-via! + rtf-plan-run-direct) vs daemon SHM IPC
+;;;       exact parity on GPT-2 16-token KV decode, MiniGPT training, and compiled RtPlan replay (0 leaks),
+;;;       transport-bound plans, f16/bf16 in-process downloads and round-to-nearest-even f32 uploads
+;;;   T6: K = 0 matmuls at ranks 2..4 (plain, transposed weight, broadcast add) on fused, portable and plan paths
+;;;   T7: Merge-review e3d968be regressions: huge-inner-dim contiguity, zero-dim matmul overflow, custom view
+;;;       attrs and slice-matmul VJP IDs equal to main, order-insensitive axis swaps, BigInt deferral, and
+;;;       malformed user CPU fusion hints returning main's errors with 0 leaked handles
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.shape :as shml)
+(import ml.shape_fast :as shf)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; Unwraps an (ok . v) result or raises an error naming the failing step.
+(def- ok-or-err ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (str (cdr r))))))
+
+;; Asserts cond is truthy or aborts with a descriptive message.
+(def- must ((label str) (cond bool)) -> bool
+  (if cond t (error (cat "m12_client_inproc_speed_r16_test FAIL: " label))))
+
+;; Compares two flat lists of floats for exact bit equality via f64-to-bits.
+(def- f64-lists-bit-eq-p ((xs (list any)) (ys (list any))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    ((equal (bc/f64-to-bits (car xs)) (bc/f64-to-bits (car ys)))
+     (f64-lists-bit-eq-p (cdr xs) (cdr ys)))
+    (t nil)))
+
+;; Computes maximum absolute difference between two flat numeric lists.
+(def- max-abs-diff ((xs (list any)) (ys (list any)) (acc f64)) -> f64
+  (cond
+    ((and (null xs) (null ys)) acc)
+    ((or (null xs) (null ys)) 1e9)
+    (t
+     (let* ((d0 (f64- (car xs) (car ys)))
+            (d (if (f64< d0 0.0) (f64- 0.0 d0) d0))
+            (m (if (f64> d acc) d acc)))
+       (max-abs-diff (cdr xs) (cdr ys) m)))))
+
+;; Extracts map values in key order ks.
+(def- map-vals-in-order ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+  (if (null ks) nil (cons (get m (car ks)) (map-vals-in-order m (cdr ks)))))
+
+;; Uploads every Tensor in map m onto daemon RtSession.
+(def- upload-map! ((sess rt/RtSession) (m (map str ten/Tensor)) (ks (list str))
+                   (acc (map str ten/Tensor))) -> (map str ten/Tensor) (!io !fs !net !try)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (u (ok-or-err (cat "upload " k) (xrt/ml-upload-tensor! sess (get m k)))))
+      (upload-map! sess m (cdr ks) (put acc k u)))))
+
+;; Frees every rt-handle Tensor in a list on daemon RtSession.
+(def- free-tensors! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (let ((_r (ok-or-err "rt-free" (rt/rt-free sess (ten/tensor-rt-handle (car ts))))))
+      (free-tensors! sess (cdr ts)))))
+
+;; Wraps a flat list of realized output tensors back into a parameter map keyed by ks.
+(def- zip-map ((ks (list str)) (ts (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (zip-map (cdr ks) (cdr ts) (put acc (car ks) (car ts)))))
+
+;; Splits list xs into (first-n . rest).
+(def- split-n ((xs (list ten/Tensor)) (n i64) (acc (list ten/Tensor))) -> (pair (list ten/Tensor) (list ten/Tensor))
+  (if (or (fx<= n 0) (null xs))
+    (cons (reverse acc) xs)
+    (split-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Returns t iff fn raises an error under xa-try.
+(def- raises-p ((f (fn () any))) -> bool !try
+  (not (eq (at (xa-try f) 0) 'ok)))
+
+;; Returns the error message fn raises under xa-try, or "" when it returns normally.
+(def- raises-msg ((f (fn () any))) -> str !try
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) "" (str (at r 1)))))
+
+;; Builds a pure-buf Tensor straight from f64 storage values, skipping the constructors' rounding.
+(def- raw-pure-tensor ((dt sym) (vals (list f64))) -> ten/Tensor
+  (ten/make-tensor 4242 (length vals) dt (list (length vals)) '(1) 0
+                   (list 'pure-buf (raw-pvec vals (pvec-empty))) '(const)))
+
+;; Pushes vals onto pv in order.
+(def- raw-pvec ((vals (list f64)) (pv any)) -> any
+  (if (null vals) pv (raw-pvec (cdr vals) (pvec-push pv (car vals)))))
+
+;; T1: verifies fast shape/view helpers, zero-dim/overflow guards, and 120-bit unboxed hashing parity.
+(def- test-t1-tensor-fast-paths () -> bool !try
+  (let* ((_c1 (must "strides rank 0..5"
+                    (and (equal (ten/fast-contiguous-strides '()) (shml/shape-contiguous-strides '()))
+                         (equal (ten/fast-contiguous-strides '(7)) (shml/shape-contiguous-strides '(7)))
+                         (equal (ten/fast-contiguous-strides '(3 4)) (shml/shape-contiguous-strides '(3 4)))
+                         (equal (ten/fast-contiguous-strides '(2 3 4)) (shml/shape-contiguous-strides '(2 3 4)))
+                         (equal (ten/fast-contiguous-strides '(2 3 4 5)) (shml/shape-contiguous-strides '(2 3 4 5)))
+                         (equal (ten/fast-contiguous-strides '(2 3 4 5 6)) (shml/shape-contiguous-strides '(2 3 4 5 6))))))
+         (_c2 (must "numel rank 0..5"
+                    (and (fx= (ten/fast-shape-numel '()) 1)
+                         (fx= (ten/fast-shape-numel '(0 5 3)) 0)
+                         (fx= (ten/fast-shape-numel '(2 3 4 5)) 120))))
+         (_c3 (must "is-contiguous-p edge cases"
+                    (and (ten/fast-is-contiguous-p '(2 1 4) '(4 99 1))
+                         (ten/fast-is-contiguous-p '(2 0 4) '(99 99 99))
+                         (not (ten/fast-is-contiguous-p '(2 3) '(1 2))))))
+         (z0 (ten/tensor-zeros '(0 4) 'f32))
+         (_c4 (must "zero-dim reshape overflow still rejected"
+                    (raises-p (lambda () (ten/t-reshape z0 '(0 1000000 1000000 1000000))))))
+         (x (ten/tensor-from-f32-list '(2 3 4)
+              '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0
+                13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)))
+         (sl (ten/t-slice x -1 1 3))
+         (tr (ten/t-transpose sl 0 2))
+         (rs (ten/t-reshape (ten/t-contiguous tr) '(-1 6)))
+         (_c5 (must "slice/transpose/reshape shapes"
+                    (and (equal (ten/tensor-shape sl) '(2 3 2))
+                         (equal (ten/tensor-shape tr) '(2 3 2))
+                         (equal (ten/tensor-shape rs) '(2 6)))))
+         (h1 (ten/h120-mix-str-pair (num/hash120-init) "test-key-0123456789"))
+         (h2 (num/hash120-mix-str (num/hash120-init) "test-key-0123456789"))
+         (h3 (ten/h120-mix-id-pair h1 (ten/tensor-id-lo x) (ten/tensor-id-hi x)))
+         (h4 (num/hash120-mix-id h2 (ten/tensor-id x)))
+         (_c6 (must "unboxed h120 mix parity" (and (equal h1 h2) (equal h3 h4))))
+         (_c7 (must "out-of-range i64 constants keep the runtime i64 overflow error"
+                    (s/contains (raises-msg (lambda () (ten/tensor-from-i64-list '(1) (list 9223372036854775807))))
+                                "i64 overflow")))
+         (_c8 (must "BigInt reshape dims keep the exact shape error, not a fixnum type error"
+                    (s/contains (raises-msg (lambda () (ten/t-reshape z0 (list 9223372036854775807))))
+                                "invalid target shape")))
+         (_c9 (must "BigInt keepdim reduction axes keep the runtime i64 overflow error"
+                    (and (s/contains (raises-msg (lambda () (ops/t-mean x 9223372036854775807 t))) "i64 overflow")
+                         (s/contains (raises-msg (lambda () (ops/t-sum x 9223372036854775807 t))) "i64 overflow")))))
+    t))
+
+;; T2: verifies fast ops, cached scale/gelu constants (+0.0 vs -0.0), and GPT-2 >24-layer fallback keys.
+(def- test-t2-ops-and-gpt2-keys () -> bool
+  (let* ((q (ten/tensor-full '(1 2 1 4) 'f32 0.25))
+         (k (ten/tensor-full '(1 2 3 4) 'f32 0.5))
+         (v (ten/tensor-full '(1 2 3 4) 'f32 0.75))
+         (ap (ops/t-decode-attention-cached q k v 0.0 nil))
+         (an (ops/t-decode-attention-cached q k v (f64* -1.0 0.0) (cdr ap)))
+         (_c1 (must "+0.0 and -0.0 decode scale caches stay distinct"
+                    (not (equal (ten/tensor-id (car ap)) (ten/tensor-id (car an))))))
+         ;; Build a 26-layer tiny GPT-2 to exercise both static table (0..23) and dynamic fallback (24..25).
+         (cfg26 (gpt2/make-gpt2config 16 8 8 26 2 1e-5 nil))
+         (params26 (gpt2/gpt2-init-params cfg26 (ph/rng-key 11 22)))
+         (pf (gpt2/gpt2-prefill cfg26 params26 '(1 2)))
+         (dc (gpt2/gpt2-decode-step cfg26 params26 3 (cdr pf)))
+         (_c2 (must "26-layer GPT-2 prefill + decode shapes"
+                    (and (equal (ten/tensor-shape (car pf)) '(1 2 16))
+                         (equal (ten/tensor-shape (car dc)) '(1 1 16)))))
+         ;; Softmax builds its broadcast views directly only for the last axis; any other axis (even one
+         ;; whose trailing dims are all 1) must keep the composed graph's canonical view IDs.
+         (x231 (ten/tensor-from-f64-list '(2 3 1) '(0.5 -1.0 2.0 0.25 3.0 -0.5)))
+         (e231 (ops/t-exp (ops/t-sub x231 (ops/t-reduce-max x231 1 t))))
+         (x34 (ten/tensor-from-f32-list '(3 4) '(0.5 -1.0 2.0 0.25 3.0 -0.5 1.5 -2.0 0.0 1.0 -0.25 0.75)))
+         (e34 (ops/t-exp (ops/t-sub x34 (ops/t-reduce-max x34 -1 t))))
+         (_c3 (must "non-last-axis softmax keeps the composed graph's view IDs"
+                    (equal (ten/tensor-id (ops/t-softmax x231 1))
+                           (ten/tensor-id (ops/t-div e231 (ops/t-sum e231 1 t))))))
+         (_c4 (must "last-axis softmax fast path matches the composed graph ID"
+                    (equal (ten/tensor-id (ops/t-softmax x34 -1))
+                           (ten/tensor-id (ops/t-div e34 (ops/t-sum e34 -1 t)))))))
+    t))
+
+;; T3: verifies 1st-order and 2nd-order grad(grad(...)) parity with fused backward GEMM_EPI accumulation.
+(def- test-t3-second-order-and-gemm-epi-bwd ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x0 (ten/tensor-from-f32-list '(2 3 4)
+               '(0.2 -0.3 0.5 -0.1 0.4 0.1 -0.2 0.6 -0.5 0.3 0.2 -0.4
+                 0.1 -0.2 0.3 0.5 -0.4 0.6 -0.1 0.2 0.3 -0.5 0.4 -0.3)))
+         (w1 (ten/tensor-from-f32-list '(4 4)
+               '(0.3 -0.1 0.2 0.4 -0.2 0.5 -0.3 0.1 0.1 0.2 -0.4 0.3 -0.3 0.1 0.2 -0.2)))
+         (w2 (ten/tensor-from-f32-list '(4 4)
+               '(-0.2 0.4 0.1 -0.3 0.5 -0.1 0.2 0.3 -0.4 0.2 0.3 -0.1 0.2 -0.3 0.1 0.4)))
+         (w3 (ten/tensor-from-f32-list '(4 4)
+               '(0.1 0.3 -0.2 0.2 -0.4 0.2 0.5 -0.1 0.2 -0.3 0.1 0.4 0.3 -0.2 -0.1 0.5)))
+         (dir (ten/tensor-from-f32-list '(2 3 4)
+                '(0.5 -0.2 0.1 0.3 -0.4 0.2 0.6 -0.1 0.2 -0.3 0.4 -0.5
+                  -0.1 0.3 -0.2 0.4 0.2 -0.5 0.3 -0.2 0.1 0.4 -0.3 0.2)))
+         ;; Multi-consumer linear block (like Q/K/V sharing h): triggers backward GEMM_EPI accumulation!
+         (loss-fn (lambda (x)
+                    (let* ((a (ops/t-linear x w1 nil))
+                           (b (ops/t-linear x w2 nil))
+                           (c (ops/t-linear x w3 nil)))
+                      (ops/t-sum (ops/t-add (ops/t-mul a b) (ops/t-mul c c)) nil nil))))
+         ;; 1st-order grad: fused vs portable vs pure
+         (g1 (cdr (ag/value-and-grad loss-fn x0)))
+         (g1-pure (ten/tensor-to-list (ten/ml-eval-pure g1)))
+         (g1-fused-t (car (ok-or-err "g1 fused" (xrt/ml-run! sess (list g1) nil))))
+         (g1-port-t (car (ok-or-err "g1 port" (xrt/ml-run-fused! sess (list g1) nil nil))))
+         (g1-fused (ok-or-err "dl g1 fused" (xrt/ml-to-host-list! sess g1-fused-t)))
+         (g1-port (ok-or-err "dl g1 port" (xrt/ml-to-host-list! sess g1-port-t)))
+         (_f1 (free-tensors! sess (list g1-fused-t g1-port-t)))
+         (_c1 (must "1st-order multi-consumer linear grad fused == portable == pure"
+                    (and (f64< (max-abs-diff g1-fused g1-port 0.0) 1e-6)
+                         (f64< (max-abs-diff g1-fused g1-pure 0.0) 1e-5))))
+         ;; 2nd-order HVP: grad(x -> sum(grad(loss)(x) * dir))
+         (hvp-fn (lambda (x) (ops/t-sum (ops/t-mul (cdr (ag/value-and-grad loss-fn x)) dir) nil nil)))
+         (g2 (cdr (ag/value-and-grad hvp-fn x0)))
+         (g2-pure (ten/tensor-to-list (ten/ml-eval-pure g2)))
+         (g2-fused-t (car (ok-or-err "g2 fused" (xrt/ml-run! sess (list g2) nil))))
+         (g2-port-t (car (ok-or-err "g2 port" (xrt/ml-run-fused! sess (list g2) nil nil))))
+         (g2-fused (ok-or-err "dl g2 fused" (xrt/ml-to-host-list! sess g2-fused-t)))
+         (g2-port (ok-or-err "dl g2 port" (xrt/ml-to-host-list! sess g2-port-t)))
+         (_f2 (free-tensors! sess (list g2-fused-t g2-port-t)))
+         (_c2 (must "2nd-order HVP multi-consumer linear fused == portable == pure"
+                    (and (f64< (max-abs-diff g2-fused g2-port 0.0) 1e-5)
+                         (f64< (max-abs-diff g2-fused g2-pure 0.0) 1e-4)))))
+    t))
+
+;; Counts lines whose verb equals prefix (followed by a space).
+(def- count-verb ((ops (list str)) (prefix str) (acc i64)) -> i64
+  (cond
+    ((null ops) acc)
+    ((s/starts-with (car ops) prefix) (count-verb (cdr ops) prefix (fx+ acc 1)))
+    (t (count-verb (cdr ops) prefix acc))))
+
+;; Verifies two lists of downloaded tensor values are 0-ULP bit-identical.
+(def- check-tensor-lists-bit-eq! ((sess rt/RtSession) (as (list ten/Tensor)) (bs (list ten/Tensor)) (idx i64)) -> bool (!io !fs-ro !net !try)
+  (if (null as)
+    t
+    (let* ((va (ok-or-err "dl a" (xrt/ml-to-host-list! sess (car as))))
+           (vb (ok-or-err "dl b" (xrt/ml-to-host-list! sess (car bs)))))
+      (if (f64-lists-bit-eq-p va vb)
+        (check-tensor-lists-bit-eq! sess (cdr as) (cdr bs) (fx+ idx 1))
+        (error (cat "T4 clip+AdamW bit mismatch at tensor #" (str idx)
+                    " max_diff=" (str (max-abs-diff va vb 0.0))))))))
+
+;; T4: verifies clip-grad-norm + CPU_ADAMW_M/V 0-ULP fusion, op count drop, and fast pvec upload parity.
+(def- test-t4-clip-adamw-fusion-and-upload ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cfg (nn/make-minigptcfg 64 32 4 2 64 16 10000.0 1e-5))
+         (init-p (nn/init-minigpt cfg (ph/rng-key 7 13)))
+         (ks (map-keys init-p))
+         (init-o (opt/adamw-init init-p))
+         (rp (upload-map! sess init-p ks (make-map)))
+         (rm (upload-map! sess (opt/adamstate-m init-o) ks (make-map)))
+         (rv (upload-map! sess (opt/adamstate-v init-o) ks (make-map)))
+         (ro (opt/make-adamstate 0 rm rv))
+         (x-t (ok-or-err "up x" (xrt/ml-upload-tensor! sess (ten/tensor-from-i64-list '(2 16)
+                                  '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16
+                                    17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)))))
+         (y-t (ok-or-err "up y" (xrt/ml-upload-tensor! sess (ten/tensor-from-i64-list '(2 16)
+                                  '(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+                                    18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33)))))
+         (vg (ag/value-and-grad (lambda (p) (nn/minigpt-loss cfg p x-t y-t -100)) rp))
+         ;; Use max-norm = 0.05 so clipping is GUARANTEED active (norm >> 0.05)!
+         (clipped (opt/clip-grad-norm (cdr vg) 0.05))
+         (upd (opt/adamw-step rp (car clipped) ro 0.001 0.9 0.999 1e-8 0.01))
+         (np (car upd))
+         (no (cdr upd))
+         (outs (cons (car vg)
+                     (append (map-vals-in-order np ks)
+                             (append (map-vals-in-order (opt/adamstate-m no) ks)
+                                     (map-vals-in-order (opt/adamstate-v no) ks)))))
+         ;; Inspect lowered batch ops via ml-run-cpu-via! dry-run
+         (_op-check
+          (xrt/ml-run-cpu-via! outs nil t
+            (lambda ((tn ten/Tensor)) -> (pair sym any) (cons 'err "unexpected upload"))
+            (lambda ((don (list i64)) (oregs (list i64)) (ops-list (list str))) -> (pair sym any)
+              (let ((n-ops (length ops-list))
+                    (n-cast (count-verb ops-list "CAST " 0))
+                    (n-gepi (count-verb ops-list "GEMM_EPI " 0)))
+                (must (cat "MiniGPT lowered ops <= 220 (got " (str n-ops) ")") (fx<= n-ops 220))
+                (must (cat "MiniGPT lowered CAST == 0 (got " (str n-cast) ")") (fx= n-cast 0))
+                (must (cat "MiniGPT lowered GEMM_EPI == 10 (got " (str n-gepi) ")") (fx= n-gepi 10))
+                (cons 'err "dry-ok")))
+            (lambda ((h i64)) -> (pair sym any) (cons 'ok t))))
+         ;; The op-count checks live in the batch callback: prove lowering reached it (no upload, no error).
+         (_op-ran (must (cat "MiniGPT dry-run reached the batch callback (got " (str _op-check) ")")
+                        (and (eq (car _op-check) 'err) (equal (cdr _op-check) "dry-ok"))))
+         ;; Run fused clip+AdamW vs forced-unfused (pre-lowering every clipped grad first disables fusion)
+         (res-fused (ok-or-err "fused mg step" (xrt/ml-run! sess outs nil)))
+         (clip-outs (map-vals-in-order (car clipped) ks))
+         (res-unfused-all (ok-or-err "unfused mg step" (xrt/ml-run! sess (append clip-outs outs) nil)))
+         (unfused-split (split-n res-unfused-all (length clip-outs) nil))
+         (_bit-eq (check-tensor-lists-bit-eq! sess res-fused (cdr unfused-split) 0))
+         ;; Also test fast pvec upload across f32, f64, i32, i64, bool, and prefix-sliced pure-buf view
+         (pf32 (ten/tensor-from-f32-list '(4) '(1.25 -2.5 0.0 3.75)))
+         (psl (ten/t-slice pf32 0 0 2))
+         (pf64 (ten/tensor-from-f64-list '(3) '(1.5 -2.25 4.125)))
+         (pi32 (ten/tensor-from-i32-list '(3) '(-7 0 42)))
+         (pi64 (ten/tensor-from-i64-list '(3) '(-100 0 999999)))
+         (pb (ten/tensor-from-bool-list '(3) '(t nil t)))
+         (uf32 (ok-or-err "up f32" (xrt/ml-upload-tensor! sess pf32)))
+         (usl (ok-or-err "up sl" (xrt/ml-upload-tensor! sess psl)))
+         (uf64 (ok-or-err "up f64" (xrt/ml-upload-tensor! sess pf64)))
+         (ui32 (ok-or-err "up i32" (xrt/ml-upload-tensor! sess pi32)))
+         (ui64 (ok-or-err "up i64" (xrt/ml-upload-tensor! sess pi64)))
+         (ub (ok-or-err "up bool" (xrt/ml-upload-tensor! sess pb)))
+         (_ucheck
+          (must "fast pvec upload parity across dtypes and prefix slice"
+                (and (f64-lists-bit-eq-p (ok-or-err "dl f32" (xrt/ml-to-host-list! sess uf32)) '(1.25 -2.5 0.0 3.75))
+                     (f64-lists-bit-eq-p (ok-or-err "dl sl" (xrt/ml-to-host-list! sess usl)) '(1.25 -2.5))
+                     (f64-lists-bit-eq-p (ok-or-err "dl f64" (xrt/ml-to-host-list! sess uf64)) '(1.5 -2.25 4.125))
+                     (equal (ok-or-err "dl i32" (xrt/ml-to-host-list! sess ui32)) '(-7 0 42))
+                     (equal (ok-or-err "dl i64" (xrt/ml-to-host-list! sess ui64)) '(-100 0 999999))
+                     (equal (ok-or-err "dl bool" (xrt/ml-to-host-list! sess ub)) '(t nil t)))))
+         ;; Unrounded make-tensor f32 storage rounds to nearest even on upload; half dtypes round-trip exactly.
+         (unr (ok-or-err "up unrounded f32" (xrt/ml-upload-tensor! sess (raw-pure-tensor 'f32 '(0.1 0.3 -1e-46)))))
+         (u16 (ok-or-err "up f16" (xrt/ml-upload-tensor! sess (raw-pure-tensor 'f16 '(1.5 -0.25 2048.0)))))
+         (ub16 (ok-or-err "up bf16" (xrt/ml-upload-tensor! sess (raw-pure-tensor 'bf16 '(1.5 -0.25 65536.0)))))
+         (_hcheck
+          (must "daemon f32 RNE upload and f16/bf16 round trips"
+                (and (f64-lists-bit-eq-p (ok-or-err "dl unr" (xrt/ml-to-host-list! sess unr))
+                                         (list (num/f32-round 0.1) (num/f32-round 0.3) (f64* -1.0 0.0)))
+                     (f64-lists-bit-eq-p (ok-or-err "dl f16" (xrt/ml-to-host-list! sess u16)) '(1.5 -0.25 2048.0))
+                     (f64-lists-bit-eq-p (ok-or-err "dl bf16" (xrt/ml-to-host-list! sess ub16)) '(1.5 -0.25 65536.0)))))
+         (_fh (free-tensors! sess (list unr u16 ub16)))
+         (_f1 (free-tensors! sess res-fused))
+         (_f2 (free-tensors! sess res-unfused-all))
+         (_f3 (free-tensors! sess (list x-t y-t uf32 usl uf64 ui32 ui64 ub)))
+         (_f4 (free-tensors! sess (map-vals-in-order rp ks)))
+         (_f5 (free-tensors! sess (map-vals-in-order rm ks)))
+         (_f6 (free-tensors! sess (map-vals-in-order rv ks))))
+    t))
+
+;; Downloads each realized tensor and compares it bit-for-bit with the pure evaluator's result for expr.
+(def- check-vs-pure! ((sess rt/RtSession) (label str) (ts (list ten/Tensor)) (exprs (list ten/Tensor)) (idx i64))
+  -> bool (!io !fs-ro !net !try)
+  (if (null ts)
+    t
+    (let* ((got (ok-or-err (cat label " dl") (xrt/ml-to-host-list! sess (car ts))))
+           (want (ten/tensor-to-list (ten/ml-eval-pure (car exprs))))
+           (_m (must (cat label " #" (str idx) " shape/value parity with ml-eval-pure (" (str (length got)) " vs "
+                          (str (length want)) " elems)")
+                     (and (equal (ten/tensor-shape (car ts)) (ten/tensor-shape (car exprs)))
+                          (fx= (length got) (ten/tensor-numel (car exprs)))
+                          (f64-lists-bit-eq-p got want)))))
+      (check-vs-pure! sess label (cdr ts) (cdr exprs) (fx+ idx 1)))))
+
+;; T6: K = 0 matmuls at ranks 2..4 (plain, transposed weight, broadcast add) keep their full (.., M, N)
+;; buffers on the fused, portable and plan paths, and lower to GEMMs whose M folds A's leading dims.
+(def- test-t6-k0-matmul ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((one (ten/tensor-full '() 'f32 1.0))
+         (b (ten/tensor-zeros '(0 4) 'f32))
+         (w (ten/tensor-zeros '(4 0) 'f32))
+         (a3 (ten/tensor-zeros '(2 3 0) 'f32))
+         (cases (list (ops/t-matmul (ten/tensor-zeros '(3 0) 'f32) b)
+                      (ops/t-matmul a3 b)
+                      (ops/t-matmul (ten/tensor-zeros '(2 2 3 0) 'f32) b)
+                      (ops/t-linear a3 w nil)
+                      (ops/t-linear (ten/tensor-zeros '(2 2 3 0) 'f32) w nil)
+                      (ops/t-add (ops/t-matmul a3 b) one)
+                      (ops/t-add (ops/t-linear (ten/tensor-zeros '(2 2 3 0) 'f32) w nil) one)
+                      (ops/t-matmul a3 (ten/tensor-zeros '(2 0 4) 'f32))))
+         (fused (ok-or-err "k0 fused" (xrt/ml-run! sess cases nil)))
+         (_cf (check-vs-pure! sess "K=0 fused" fused cases 0))
+         (port (ok-or-err "k0 portable" (xrt/ml-run-fused! sess cases nil nil)))
+         (_cp (check-vs-pure! sess "K=0 portable" port cases 0))
+         (_fr (free-tensors! sess (append fused port)))
+         ;; Plan path: an uploaded (2 3 0) operand is the plan input.
+         (a3p (ten/tensor-from-f32-list '(2 3 0) nil))
+         (pexpr (ops/t-add (ops/t-matmul a3p b) one))
+         (pl (ok-or-err "k0 plan" (xrt/ml-plan-compile! sess (list a3p) (list pexpr))))
+         (au (ok-or-err "k0 plan up" (xrt/ml-upload-tensor! sess a3p)))
+         (po (ok-or-err "k0 plan run" (xrt/ml-plan-run! sess pl (list au) nil)))
+         (_pp (check-vs-pure! sess "K=0 plan" po (list pexpr) 0))
+         (_fp (free-tensors! sess (cons au po)))
+         (_fpl (ok-or-err "k0 plan free" (xrt/ml-plan-free! sess pl)))
+         ;; Lowering: (2 3 0) @ (0 4) and its transposed-weight twin are one 6x4x0 GEMM each.
+         (dry (xrt/ml-run-cpu-via! (list (ops/t-matmul a3 b) (ops/t-linear a3 w nil)) nil t
+                (lambda ((tn ten/Tensor)) -> (pair sym any) (cons 'err "unexpected upload"))
+                (lambda ((don (list i64)) (oregs (list i64)) (ops-list (list str))) -> (pair sym any)
+                  (cons 'err (count-suffix ops-list " 6 4 0 0 0" (count-suffix ops-list " 6 4 0 0 1" 0))))
+                (lambda ((h i64)) -> (pair sym any) (cons 'ok t)))))
+    (must (cat "K=0 rank-3 GEMMs keep M = 6 (got " (str (cdr dry)) ")") (equal (cdr dry) 2))))
+
+;; Counts op lines ending in suffix (added to acc).
+(def- count-suffix ((ops (list str)) (suffix str) (acc i64)) -> i64
+  (cond
+    ((null ops) acc)
+    ((s/ends-with (car ops) suffix) (count-suffix (cdr ops) suffix (fx+ acc 1)))
+    (t (count-suffix (cdr ops) suffix acc))))
+
+;; Returns t iff every shape in shs builds a contiguous zeros Tensor that t-contiguous leaves untouched.
+(def- all-contiguous-p ((shs (list (list i64)))) -> bool
+  (or (null shs)
+      (let ((z (ten/tensor-zeros (car shs) 'f32)))
+        (and (ten/tensor-contiguous-p z) (eq (ten/t-contiguous z) z) (all-contiguous-p (cdr shs))))))
+
+;; Returns fn's result or raised message, as a string, so fast helpers can be compared with ml.shape.
+(def- outcome-str ((f (fn () any))) -> str !try
+  (str (at (xa-try f) 1)))
+
+;; T7 (pure): merge-review e3d968be regressions in the fast shape, matmul, view-hash and VJP paths.
+(def- test-t7-review-pure () -> bool !try
+  (let* ((_c1 (must "valid contiguous rank-3/4 tensors with an inner dim >= 2^30 stay contiguous"
+                    (all-contiguous-p (list '(2 1 1073741824) '(2 2 2000000000) '(1 2 1073741824 1)
+                                            '(2 2 2 1073741824)))))
+         (_c2 (must "huge-dim contiguity agrees with ml.shape on contiguous and permuted strides"
+                    (and (shf/fast-is-contiguous-p '(2 2 2000000000) '(4000000000 2000000000 1))
+                         (equal (shf/fast-is-contiguous-p '(2 1073741824 3) '(3 6 1))
+                                (shml/shape-is-contiguous-p '(2 1073741824 3) '(3 6 1))))))
+         (_c3 (must "zero-dim batched matmuls keep main's output-overflow errors"
+                    (and (s/contains (raises-msg (lambda () (ops/t-matmul (ten/tensor-zeros '(0 1000000000 1) 'f32)
+                                                                          (ten/tensor-zeros '(1 1000000000) 'f32))))
+                                     "output shape overflow")
+                         (s/contains (raises-msg (lambda () (ops/t-matmul (ten/tensor-zeros '(1000000000 0 1) 'f32)
+                                                                          (ten/tensor-zeros '(1 1000000000) 'f32))))
+                                     "output shape overflow")
+                         (s/contains (raises-msg (lambda () (ops/t-matmul (ten/tensor-zeros '(0 1000000000 30000 1) 'f32)
+                                                                          (ten/tensor-zeros '(0 1000000000 1 30000) 'f32))))
+                                     "output shape overflow")
+                         (equal (ten/tensor-shape (ops/t-matmul (ten/tensor-zeros '(0 3 2) 'f32) (ten/tensor-zeros '(2 4) 'f32)))
+                                '(0 3 4)))))
+         (x (ten/tensor-from-f32-list '(2 3) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         ;; IDs pinned from origin/main 3800eb7c (generic h120-any-mv attr encoding).
+         (_c4 (must "make-view-tensor with custom attrs hashes like main instead of raising"
+                    (and (equal (ten/tensor-id (ten/make-view-tensor 'reshape x '(2 3) '(3 1) 0 (list 42)))
+                                '(85025728056772495 . 676578794292943963))
+                         (equal (ten/tensor-id (ten/make-view-tensor 'transpose x '(3 2) '(1 3) 0 (list "a" "b")))
+                                '(569809368892349945 . 207627983369137423))
+                         (equal (ten/tensor-id (ten/make-view-tensor 'slice x '(1 3) '(3 1) 3 (list 0 1.5 2)))
+                                '(47934586395101557 . 831670628348228023)))))
+         (xs (ten/tensor-from-f32-list '(4 2 3) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0
+                                                 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0)))
+         (w (ten/tensor-from-f32-list '(3 2) '(0.5 -1.0 0.25 2.0 -0.75 1.5)))
+         (g (ag/grad (lambda (p) (ops/t-sum (ops/t-matmul (ten/t-slice xs 0 1 3) (get p "w")) nil nil))
+                     (put (make-map) "w" w)))
+         (_c5 (must "matmul VJP over a contiguous non-zero-offset slice keeps main's weight-grad ID"
+                    (equal (ten/tensor-id (get g "w")) '(317999637306209488 . 1001850890310247396))))
+         (_c6 (must "fast-swap-axes is order-insensitive and defers out-of-range axes"
+                    (and (equal (shf/fast-swap-axes '(2 3 4) 3 2 0) '(4 3 2))
+                         (equal (shf/fast-swap-axes '(2 3 4 5) 4 3 1) '(2 5 4 3))
+                         (null (shf/fast-swap-axes '(2 3 4) 3 0 3)))))
+         (big (list 2 9223372036854775807 3))
+         (_c7 (must "BigInt dims defer to ml.shape instead of a fixnum type error"
+                    (and (equal (outcome-str (lambda () (ten/fast-contiguous-strides big)))
+                                (outcome-str (lambda () (shml/shape-contiguous-strides big))))
+                         (equal (outcome-str (lambda () (ten/fast-shape-numel big)))
+                                (outcome-str (lambda () (shml/shape-numel big))))
+                         (equal (outcome-str (lambda () (ten/fast-shape-numel (list 9223372036854775807))))
+                                (outcome-str (lambda () (shml/shape-numel (list 9223372036854775807)))))))))
+    t))
+
+;; Runs one hinted output through ml-run! and returns its result paired with the daemon's active-handle delta.
+(def- run-counted! ((sess rt/RtSession) (out ten/Tensor)) -> (pair any i64) (!io !fs !net !try)
+  (let* ((a0 (s/parse-int-strict (map-get-or (ok-or-err "info" (rt/rt-info sess)) "active_handles" "-1")))
+         (r (xrt/ml-run! sess (list out) nil))
+         (a1 (s/parse-int-strict (map-get-or (ok-or-err "info" (rt/rt-info sess)) "active_handles" "-1"))))
+    (cons r (fx- a1 a0))))
+
+;; T7 (daemon): malformed user CPU fusion hints return main's errors without leaking uploads, and a plan
+;; input with a huge inner dim passes the client contiguity check (the daemon then rejects the fake handle).
+(def- test-t7-review-daemon ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x8 (ten/tensor-from-f32-list '(2 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (w4 (ten/tensor-from-f32-list '(4) '(1.0 1.0 1.0 1.0)))
+         (base (ops/t-add x8 x8))
+         (cases (list (run-counted! sess (ops/with-cpu-fusion base 'rmsnorm-fwd (list x8 w4) (list 2)))
+                      (run-counted! sess (ops/with-cpu-fusion base 'gelu-tanh-fwd (list nil) nil))
+                      (run-counted! sess (ops/with-cpu-fusion base 'rmsnorm-fwd (list x8 w4) (list "2 4 0x3ee4f8b588e368f1" 4 1e-5)))
+                      (run-counted! sess (ops/with-cpu-fusion base 'gelu-tanh-fwd (list x8) (list 123)))
+                      (run-counted! sess (ops/with-cpu-fusion base 'ce-fwd (list x8 w4) (list 2 4 9223372036854775808)))))
+         (_c1 (must (cat "malformed CPU fusion hints return main's errors with 0 leaked handles (" (str cases) ")")
+                    (equal cases (list (cons '(err . "CPU fusion: wrong argument count") 0)
+                                       (cons '(err . "CPU fusion: invalid wire argument") 0)
+                                       (cons '(err . "CPU fusion: invalid wire argument") 0)
+                                       (cons '(err . "CPU fusion: wrong argument count") 0)
+                                       (cons '(err . "CPU fusion: invalid wire argument") 0)))))
+         (pl (ok-or-err "t7 plan" (xrt/ml-plan-compile! sess (list x8) (list base))))
+         (pr (xrt/ml-plan-run! sess pl (list (ten/tensor-from-rt-handle 999999 'f32 '(2 1 1073741824))) nil))
+         (_fp (ok-or-err "t7 plan free" (xrt/ml-plan-free! sess pl))))
+    (must (cat "huge-inner-dim plan input passes the client contiguity check (got " (str pr) ")")
+          (and (eq (car pr) 'err) (s/contains (str (cdr pr)) "ERR_STALE_HANDLE")))))
+
+;; Source of a program that lets an effectful closure over ml-run! escape as a first-class value: the CPU
+;; lowerer's callbacks must stay statically tracked so such programs compile without !dyn in ml.
+(def- escaping-closure-probe-src () -> str
+  "(import ml.tensor :as ten)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; Calls a first-class effectful thunk.
+(def- call! ((f (fn () (pair sym any)))) -> (pair sym any) (!io !net !try !dyn)
+  (f))
+
+;; Compile-only probe: never started against a real daemon.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let ((sr (rt/rt-start \"/nonexistent/alien-ml-rt\" \"cpu\")))
+    (if (eq (car sr) 'ok)
+      (progn (print (str (call! (lambda () (xrt/ml-run! (cdr sr) (list (ten/tensor-zeros '(2) 'f32)) nil))))) 0)
+      0)))
+")
+
+;; T7 (compile): the escaping-closure probe type-checks and lowers to AIR against this tree's ml.
+(def- test-t7-escaping-closure-compile () -> bool (!io !fs !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m12_r16_t7"))
+         (src (sh/path-join tmp "probe.aln"))
+         (_w (write-file src (escaping-closure-probe-src)))
+         (r (sh/exec-cmd (list "build/alien" "-O1" "--lib-dir" "lib" "--file" src "--emit-air"
+                               "--out" (sh/path-join tmp "probe.air")) ""))
+         (_rm (sh/rm-rf tmp)))
+    (must (cat "program with an escaping effectful closure over ml-run! compiles (rc=" (str (at r 0)) "): " (at r 2))
+          (fx= (at r 0) 0))))
+
+;; Source code of the --link-exe driver verifying zero-IPC libalien_ml_rt.so vs daemon SHM IPC parity.
+(def- inproc-driver-source () -> str
+  "(import str :as s)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.runtime :as rt)
+(import ml.runtime_ffi :as rf)
+(import ml.exec_rt :as xrt)
+
+;; Unwraps (ok . v) or aborts with lbl.
+(def- ok ((lbl str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat lbl \": \" (str (cdr r))))))
+
+;; Aborts with lbl unless c holds.
+(def- must ((lbl str) (c bool)) -> bool (if c t (error (cat \"INPROC_FAIL: \" lbl))))
+
+;; Checks exact IEEE-754 bit equality of two float lists.
+(def- bit-eq-p ((xs (list any)) (ys (list any))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    ((equal (bc/f64-to-bits (car xs)) (bc/f64-to-bits (car ys))) (bit-eq-p (cdr xs) (cdr ys)))
+    (t nil)))
+
+;; Uploads a pure Tensor into the in-process FFI session via exec_rt transport hooks.
+(def- ffi-up! ((fs rf/RtFfiSession) (tn ten/Tensor)) -> (pair sym any) !ffi
+  (xrt/ml-upload-via! tn
+    (lambda ((dt any) (n i64) (raw any)) -> (pair sym any) (rf/rtf-upload-bytes fs dt n raw))
+    (lambda ((v f64-vec)) -> (pair sym any) (rf/rtf-upload-f64 fs v))
+    (lambda ((v i32-vec)) -> (pair sym any) (rf/rtf-upload-i32 fs v))
+    (lambda ((v i64-vec)) -> (pair sym any) (rf/rtf-upload-i64 fs v))))
+
+;; Uploads a pure Tensor and returns its raw FFI handle.
+(def- ffi-up-h! ((fs rf/RtFfiSession) (tn ten/Tensor)) -> (pair sym any) !ffi
+  (let ((r (ffi-up! fs tn))) (if (eq (car r) 'err) r (cons 'ok (ten/tensor-rt-handle (cdr r))))))
+
+;; Downloads a realized FFI Tensor into a flat Alien list.
+(def- ffi-dl! ((fs rf/RtFfiSession) (tn ten/Tensor)) -> (pair sym any) !ffi
+  (xrt/ml-to-host-list-via! tn
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-download-bytes fs h))
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-download-f32 fs h))
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-download-f64 fs h))
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-download-i32 fs h))
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-download-i64 fs h))))
+
+;; Lowers and runs a lazy CPU DAG in-process with zero IPC.
+(def- ffi-run! ((fs rf/RtFfiSession) (outs (list ten/Tensor)) (don (list ten/Tensor))) -> (pair sym any) (!ffi !fs)
+  (xrt/ml-run-cpu-via! outs don (rf/rtffisession-has-cpu-fused fs)
+    (lambda ((tn ten/Tensor)) -> (pair sym any) (ffi-up-h! fs tn))
+    (lambda ((d (list i64)) (o (list i64)) (ops (list str))) -> (pair sym any) (rf/rtf-batch-run fs d o ops))
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-free fs h))))
+
+;; Compiles a CPU DAG into an in-process RtPlan bound to this session with zero IPC.
+(def- ffi-plan-compile! ((fs rf/RtFfiSession) (ins (list ten/Tensor)) (outs (list ten/Tensor)) (fused bool)) -> (pair sym any) (!ffi !fs)
+  (xrt/ml-plan-compile-cpu-via! (rf/rtffisession-dir fs) ins outs fused
+    (lambda ((tn ten/Tensor)) -> (pair sym any) (ffi-up-h! fs tn))
+    (lambda ((nin i64) (o (list i64)) (ops (list str))) -> (pair sym any) (rf/rtf-plan-create fs nin o ops))
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-free fs h))))
+
+;; Runs a compiled RtPlan via direct C handle-array ABI (zero wire formatting, zero IPC).
+(def- ffi-plan-run! ((fs rf/RtFfiSession) (pl xrt/RtPlan) (ins (list ten/Tensor)) (don (list ten/Tensor))) -> (pair sym any) !ffi
+  (xrt/ml-plan-run-via! (rf/rtffisession-dir fs) pl ins don
+    (lambda ((pid i64) (ih (list i64)) (dh (list i64))) -> (pair sym any) (rf/rtf-plan-run-direct fs pid ih dh))))
+
+;; Releases a compiled in-process RtPlan and its captured constant handles.
+(def- ffi-plan-free! ((fs rf/RtFfiSession) (pl xrt/RtPlan)) -> (pair sym any) !ffi
+  (xrt/ml-plan-free-via! (rf/rtffisession-dir fs) pl
+    (lambda ((pid i64)) -> (pair sym any) (rf/rtf-plan-free fs pid))
+    (lambda ((h i64)) -> (pair sym any) (rf/rtf-free fs h))))
+
+;; Extracts map values in key order ks.
+(def- map-vals ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+  (if (null ks) nil (cons (get m (car ks)) (map-vals m (cdr ks)))))
+
+;; Builds a parameter map from keys ks and realized tensors ts.
+(def- zip-m ((ks (list str)) (ts (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (zip-m (cdr ks) (cdr ts) (put acc (car ks) (car ts)))))
+
+;; Splits list xs into (first-n . rest).
+(def- split-n ((xs (list ten/Tensor)) (n i64) (acc (list ten/Tensor))) -> (pair (list ten/Tensor) (list ten/Tensor))
+  (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (split-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Uploads every Tensor in m to daemon RtSession.
+(def- up-map-d! ((ds rt/RtSession) (m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor) (!io !fs !net !try)
+  (if (null ks) acc (up-map-d! ds m (cdr ks) (put acc (car ks) (ok \"up-d\" (xrt/ml-upload-tensor! ds (get m (car ks))))))))
+
+;; Uploads every Tensor in m to in-process RtFfiSession.
+(def- up-map-f! ((fs rf/RtFfiSession) (m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor) !ffi
+  (if (null ks) acc (up-map-f! fs m (cdr ks) (put acc (car ks) (ok \"up-f\" (ffi-up! fs (get m (car ks))))))))
+
+;; Frees every rt-handle Tensor in ts on daemon RtSession.
+(def- free-d! ((ds rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts) t (progn (ok \"fd\" (rt/rt-free ds (ten/tensor-rt-handle (car ts)))) (free-d! ds (cdr ts)))))
+
+;; Frees every rt-handle Tensor in ts on in-process RtFfiSession.
+(def- free-f! ((fs rf/RtFfiSession) (ts (list ten/Tensor))) -> bool !ffi
+  (if (null ts) t (progn (ok \"ff\" (rf/rtf-free fs (ten/tensor-rt-handle (car ts)))) (free-f! fs (cdr ts)))))
+
+;; Flattens per-layer (k . v) pairs into a single Tensor list.
+(def- flat-kv ((ls (list (pair ten/Tensor ten/Tensor)))) -> (list ten/Tensor)
+  (if (null ls) nil (cons (car (car ls)) (cons (cdr (car ls)) (flat-kv (cdr ls))))))
+
+;; Reconstructs per-layer (k . v) pairs from a flat Tensor list.
+(def- unflat-kv ((ts (list ten/Tensor))) -> (list (pair ten/Tensor ten/Tensor))
+  (if (null ts) nil (cons (cons (car ts) (cadr ts)) (unflat-kv (cddr ts)))))
+
+;; Runs rem GPT-2 KV decode steps on daemon RtSession with donation.
+(def- gpt2-decode-d! ((ds rt/RtSession) (cfg gpt2/Gpt2Config) (pm (map str ten/Tensor))
+                      (kv gpt2/KvCache) (tok i64) (rem i64)) -> (pair ten/Tensor gpt2/KvCache) (!io !fs !net !try)
+  (let* ((step (gpt2/gpt2-decode-step cfg pm tok kv))
+         (outs (cons (car step) (flat-kv (gpt2/kvcache-layers (cdr step)))))
+         (don (flat-kv (gpt2/kvcache-layers kv)))
+         (r (ok \"gd-d\" (xrt/ml-run! ds outs don)))
+         (nkv (gpt2/make-kvcache (unflat-kv (cdr r)) (gpt2/kvcache-seq-len (cdr step)) (gpt2/kvcache-batch-size (cdr step)))))
+    (if (fx<= rem 1)
+      (cons (car r) nkv)
+      (progn (ok \"fd-l\" (rt/rt-free ds (ten/tensor-rt-handle (car r))))
+             (gpt2-decode-d! ds cfg pm nkv (fxmod (fx+ tok 1) 64) (fx- rem 1))))))
+
+;; Runs rem GPT-2 KV decode steps on in-process RtFfiSession with donation.
+(def- gpt2-decode-f! ((fs rf/RtFfiSession) (cfg gpt2/Gpt2Config) (pm (map str ten/Tensor))
+                      (kv gpt2/KvCache) (tok i64) (rem i64)) -> (pair ten/Tensor gpt2/KvCache) (!ffi !fs)
+  (let* ((step (gpt2/gpt2-decode-step cfg pm tok kv))
+         (outs (cons (car step) (flat-kv (gpt2/kvcache-layers (cdr step)))))
+         (don (flat-kv (gpt2/kvcache-layers kv)))
+         (r (ok \"gd-f\" (ffi-run! fs outs don)))
+         (nkv (gpt2/make-kvcache (unflat-kv (cdr r)) (gpt2/kvcache-seq-len (cdr step)) (gpt2/kvcache-batch-size (cdr step)))))
+    (if (fx<= rem 1)
+      (cons (car r) nkv)
+      (progn (ok \"ff-l\" (rf/rtf-free fs (ten/tensor-rt-handle (car r))))
+             (gpt2-decode-f! fs cfg pm nkv (fxmod (fx+ tok 1) 64) (fx- rem 1))))))
+
+;; Runs rem MiniGPT fused training steps on daemon RtSession with donation.
+(def- mg-steps-d! ((ds rt/RtSession) (cfg nn/MiniGptCfg) (ks (list str)) (p (map str ten/Tensor))
+                   (st opt/AdamState) (xi ten/Tensor) (yi ten/Tensor) (rem i64)) -> (pair (list any) (pair (map str ten/Tensor) opt/AdamState)) (!io !fs !fs-ro !net !try)
+  (let* ((vg (ag/value-and-grad (lambda (pm) (nn/minigpt-loss cfg pm xi yi -100)) p))
+         (cl (opt/clip-grad-norm (cdr vg) 1.0))
+         (up (opt/adamw-step p (car cl) st 0.001 0.9 0.999 1e-8 0.01))
+         (nk (length ks))
+         (outs (cons (car vg) (append (map-vals (car up) ks)
+                                      (append (map-vals (opt/adamstate-m (cdr up)) ks)
+                                              (map-vals (opt/adamstate-v (cdr up)) ks)))))
+         (don (append (map-vals p ks) (append (map-vals (opt/adamstate-m st) ks) (map-vals (opt/adamstate-v st) ks))))
+         (res (ok \"mg-d\" (xrt/ml-run! ds outs don)))
+         (loss-v (ok \"mg-dl-d\" (xrt/ml-to-host-list! ds (car res))))
+         (_fl (ok \"mg-fl-d\" (rt/rt-free ds (ten/tensor-rt-handle (car res)))))
+         (sp1 (split-n (cdr res) nk nil))
+         (sp2 (split-n (cdr sp1) nk nil))
+         (np (zip-m ks (car sp1) (make-map)))
+         (ns (opt/make-adamstate (opt/adamstate-step (cdr up)) (zip-m ks (car sp2) (make-map)) (zip-m ks (cdr sp2) (make-map)))))
+    (if (fx<= rem 1) (cons loss-v (cons np ns)) (mg-steps-d! ds cfg ks np ns xi yi (fx- rem 1)))))
+
+;; Runs rem MiniGPT fused training steps on in-process RtFfiSession with donation.
+(def- mg-steps-f! ((fs rf/RtFfiSession) (cfg nn/MiniGptCfg) (ks (list str)) (p (map str ten/Tensor))
+                   (st opt/AdamState) (xi ten/Tensor) (yi ten/Tensor) (rem i64)) -> (pair (list any) (pair (map str ten/Tensor) opt/AdamState)) (!ffi !fs)
+  (let* ((vg (ag/value-and-grad (lambda (pm) (nn/minigpt-loss cfg pm xi yi -100)) p))
+         (cl (opt/clip-grad-norm (cdr vg) 1.0))
+         (up (opt/adamw-step p (car cl) st 0.001 0.9 0.999 1e-8 0.01))
+         (nk (length ks))
+         (outs (cons (car vg) (append (map-vals (car up) ks)
+                                      (append (map-vals (opt/adamstate-m (cdr up)) ks)
+                                              (map-vals (opt/adamstate-v (cdr up)) ks)))))
+         (don (append (map-vals p ks) (append (map-vals (opt/adamstate-m st) ks) (map-vals (opt/adamstate-v st) ks))))
+         (res (ok \"mg-f\" (ffi-run! fs outs don)))
+         (loss-v (ok \"mg-dl-f\" (ffi-dl! fs (car res))))
+         (_fl (ok \"mg-fl-f\" (rf/rtf-free fs (ten/tensor-rt-handle (car res)))))
+         (sp1 (split-n (cdr res) nk nil))
+         (sp2 (split-n (cdr sp1) nk nil))
+         (np (zip-m ks (car sp1) (make-map)))
+         (ns (opt/make-adamstate (opt/adamstate-step (cdr up)) (zip-m ks (car sp2) (make-map)) (zip-m ks (cdr sp2) (make-map)))))
+    (if (fx<= rem 1) (cons loss-v (cons np ns)) (mg-steps-f! fs cfg ks np ns xi yi (fx- rem 1)))))
+
+;; Replays a compiled RtPlan rem times on daemon RtSession.
+(def- plan-loop-d! ((ds rt/RtSession) (pl xrt/RtPlan) (x ten/Tensor) (rem i64)) -> ten/Tensor (!io !fs !net !try)
+  (let ((o (car (ok \"pd\" (xrt/ml-plan-run! ds pl (list x) nil)))))
+    (if (fx<= rem 1) o (progn (ok \"fdp\" (rt/rt-free ds (ten/tensor-rt-handle o))) (plan-loop-d! ds pl x (fx- rem 1))))))
+
+;; Replays a compiled RtPlan rem times on in-process RtFfiSession via rtf-plan-run-direct.
+(def- plan-loop-f! ((fs rf/RtFfiSession) (pl xrt/RtPlan) (x ten/Tensor) (rem i64)) -> ten/Tensor !ffi
+  (let ((o (car (ok \"pf\" (ffi-plan-run! fs pl (list x) nil)))))
+    (if (fx<= rem 1) o (progn (ok \"ffp\" (rf/rtf-free fs (ten/tensor-rt-handle o))) (plan-loop-f! fs pl x (fx- rem 1))))))
+
+;; Builds a deterministic small f32 ramp list for RtPlan parity checks.
+(def- f32-ramp ((i i64) (n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (f32-ramp (fx+ i 1) n seed (cons (f64* 0.05 (f64 (fx- (fxmod (fx+ (fx* i 17) seed) 23) 11))) acc))))
+
+;; Builds a pure-buf Tensor of dtype dt straight from f64 storage, skipping the constructors' rounding.
+(def- raw-half ((dt sym) (vals (list f64))) -> ten/Tensor
+  (ten/make-tensor 4243 (length vals) dt (list (length vals)) '(1) 0 (list 'pure-buf (raw-pv vals (pvec-empty))) '(const)))
+
+;; Pushes vals onto pv in order.
+(def- raw-pv ((vals (list f64)) (pv any)) -> any
+  (if (null vals) pv (raw-pv (cdr vals) (pvec-push pv (car vals)))))
+
+;; Returns a list of n 1.0 values.
+(def- k0-ones ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (k0-ones (fx- n 1) (cons 1.0 acc))))
+
+;; Runs GPT-2 KV decode, MiniGPT training, and compiled RtPlan parity across daemon and in-process runtimes.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !ffi !try)
+  (let* ((rt-bin (ok \"build-rt\" (rt/rt-build-daemon \".\" nil)))
+         (ds (ok \"start-d\" (rt/rt-start rt-bin \"cpu\")))
+         (fs (ok \"start-f\" (rf/rtf-start \"cpu\" 0)))
+         ;; 1. GPT-2 16-token KV decode: daemon vs zero-IPC in-process
+         (gcfg (gpt2/make-gpt2config 64 32 64 2 4 1e-5 t))
+         (gp0 (gpt2/gpt2-init-params gcfg (ph/rng-key 42 7)))
+         (gks (map-keys gp0))
+         (gp-d (up-map-d! ds gp0 gks (make-map)))
+         (gp-f (up-map-f! fs gp0 gks (make-map)))
+         (prompt '(1 2 3 4 5 6 7 8))
+         (t0 (sys-time-ns))
+         (pfd (gpt2/gpt2-prefill gcfg gp-d prompt))
+         (pfdr (ok \"pfd\" (xrt/ml-run! ds (cons (car pfd) (flat-kv (gpt2/kvcache-layers (cdr pfd)))) nil)))
+         (_fl0 (ok \"fl0\" (rt/rt-free ds (ten/tensor-rt-handle (car pfdr)))))
+         (kvd0 (gpt2/make-kvcache (unflat-kv (cdr pfdr)) (gpt2/kvcache-seq-len (cdr pfd)) (gpt2/kvcache-batch-size (cdr pfd))))
+         (dd (gpt2-decode-d! ds gcfg gp-d kvd0 9 16))
+         (t1 (sys-time-ns))
+         (pff (gpt2/gpt2-prefill gcfg gp-f prompt))
+         (pffr (ok \"pff\" (ffi-run! fs (cons (car pff) (flat-kv (gpt2/kvcache-layers (cdr pff)))) nil)))
+         (_fl1 (ok \"fl1\" (rf/rtf-free fs (ten/tensor-rt-handle (car pffr)))))
+         (kvf0 (gpt2/make-kvcache (unflat-kv (cdr pffr)) (gpt2/kvcache-seq-len (cdr pff)) (gpt2/kvcache-batch-size (cdr pff))))
+         (df (gpt2-decode-f! fs gcfg gp-f kvf0 9 16))
+         (t2 (sys-time-ns))
+         (log-d (ok \"log-d\" (xrt/ml-to-host-list! ds (car dd))))
+         (log-f (ok \"log-f\" (ffi-dl! fs (car df))))
+         (_cg (must \"GPT-2 16-tok KV decode daemon == in-process bit-exact\" (bit-eq-p log-d log-f)))
+         (_fg1 (free-d! ds (cons (car dd) (append (flat-kv (gpt2/kvcache-layers (cdr dd))) (map-vals gp-d gks)))))
+         (_fg2 (free-f! fs (cons (car df) (append (flat-kv (gpt2/kvcache-layers (cdr df))) (map-vals gp-f gks)))))
+         ;; 2. MiniGPT 3-step training (fused autograd + clip+AdamW + donation): daemon vs zero-IPC in-process
+         (mcfg (nn/make-minigptcfg 64 32 4 2 64 16 10000.0 1e-5))
+         (mp0 (nn/init-minigpt mcfg (ph/rng-key 9 19)))
+         (mks (map-keys mp0))
+         (mo0 (opt/adamw-init mp0))
+         (mp-d (up-map-d! ds mp0 mks (make-map)))
+         (ms-d (opt/make-adamstate 0 (up-map-d! ds (opt/adamstate-m mo0) mks (make-map)) (up-map-d! ds (opt/adamstate-v mo0) mks (make-map))))
+         (mp-f (up-map-f! fs mp0 mks (make-map)))
+         (ms-f (opt/make-adamstate 0 (up-map-f! fs (opt/adamstate-m mo0) mks (make-map)) (up-map-f! fs (opt/adamstate-v mo0) mks (make-map))))
+         (xi0 (ten/tensor-from-i64-list '(2 16) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32)))
+         (yi0 (ten/tensor-from-i64-list '(2 16) '(2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33)))
+         (xi-d (ok \"xid\" (xrt/ml-upload-tensor! ds xi0)))
+         (yi-d (ok \"yid\" (xrt/ml-upload-tensor! ds yi0)))
+         (xi-f (ok \"xif\" (ffi-up! fs xi0)))
+         (yi-f (ok \"yif\" (ffi-up! fs yi0)))
+         (t3 (sys-time-ns))
+         (mgd (mg-steps-d! ds mcfg mks mp-d ms-d xi-d yi-d 3))
+         (t4 (sys-time-ns))
+         (mgf (mg-steps-f! fs mcfg mks mp-f ms-f xi-f yi-f 3))
+         (t5 (sys-time-ns))
+         (_cm (must \"MiniGPT 3-step loss daemon == in-process bit-exact\" (bit-eq-p (car mgd) (car mgf))))
+         (_fm1 (free-d! ds (cons xi-d (cons yi-d (append (map-vals (car (cdr mgd)) mks)
+                                                         (append (map-vals (opt/adamstate-m (cdr (cdr mgd))) mks)
+                                                                 (map-vals (opt/adamstate-v (cdr (cdr mgd))) mks)))))))
+         (_fm2 (free-f! fs (cons xi-f (cons yi-f (append (map-vals (car (cdr mgf)) mks)
+                                                         (append (map-vals (opt/adamstate-m (cdr (cdr mgf))) mks)
+                                                                 (map-vals (opt/adamstate-v (cdr (cdr mgf))) mks)))))))
+         ;; 3. Compiled RtPlan replay: daemon rt-plan-run vs zero-IPC rtf-plan-run-direct (C array ABI!)
+         (px0 (ten/tensor-from-f32-list '(4 32) (f32-ramp 0 128 3 nil)))
+         (pw1 (ten/tensor-from-f32-list '(32 32) (f32-ramp 0 1024 7 nil)))
+         (pw2 (ten/tensor-from-f32-list '(32 32) (f32-ramp 0 1024 13 nil)))
+         (px-d (ok \"pxd\" (xrt/ml-upload-tensor! ds px0)))
+         (px-f (ok \"pxf\" (ffi-up! fs px0)))
+         (p-expr (ops/t-linear (ops/t-relu (ops/t-linear px0 pw1 nil)) pw2 nil))
+         (pl-d (ok \"pld\" (xrt/ml-plan-compile! ds (list px0) (list p-expr))))
+         (pl-f (ok \"plf\" (ffi-plan-compile! fs (list px0) (list p-expr) nil)))
+         (t6 (sys-time-ns))
+         (po-d (plan-loop-d! ds pl-d px-d 100))
+         (t7 (sys-time-ns))
+         (po-f (plan-loop-f! fs pl-f px-f 100))
+         (t8 (sys-time-ns))
+         (pv-d (ok \"pvd\" (xrt/ml-to-host-list! ds po-d)))
+         (pv-f (ok \"pvf\" (ffi-dl! fs po-f)))
+         (_cp (must \"Compiled RtPlan replay daemon == in-process rtf-plan-run-direct bit-exact\" (bit-eq-p pv-d pv-f)))
+         ;; Plan ids are per runtime (both number them 257, 514, ...): plans stay bound to their session.
+         (_xm1 (must \"daemon plan refused by the in-process runtime\"
+                     (s/contains (str (cdr (ffi-plan-run! fs pl-d (list px-f) nil))) \"different runtime session\")))
+         (_xm2 (must \"in-process plan refused by the daemon\"
+                     (s/contains (str (cdr (xrt/ml-plan-run! ds pl-f (list px-d) nil))) \"different runtime session\")))
+         (_xm3 (must \"foreign plan frees refused\"
+                     (and (eq (car (ffi-plan-free! fs pl-d)) 'err) (eq (car (xrt/ml-plan-free! ds pl-f)) 'err))))
+         (_xm4 (must \"cpu-fused plan compile rejected with a clear error\"
+                     (s/contains (str (cdr (ffi-plan-compile! fs (list px0) (list p-expr) t))) \"cpu-fused plans are unsupported\")))
+         (_xm5 (must \"empty plan owner rejected\"
+                     (eq (car (xrt/ml-plan-compile-cpu-via! \"\" (list px0) (list p-expr) nil
+                               (lambda ((tn ten/Tensor)) -> (pair sym any) (ffi-up-h! fs tn))
+                               (lambda ((nin i64) (o (list i64)) (ops (list str))) -> (pair sym any) (rf/rtf-plan-create fs nin o ops))
+                               (lambda ((h i64)) -> (pair sym any) (rf/rtf-free fs h))))
+                         'err)))
+         ;; f16/bf16 download in-process (raw bytes decoded host-side), RNE f32 upload, and a K=0 run.
+         (h16 (ok \"h16\" (ffi-up! fs (raw-half 'f16 (list 1.5 -0.25 2048.0)))))
+         (hb16 (ok \"hb16\" (ffi-up! fs (raw-half 'bf16 (list 1.5 -0.25 65536.0)))))
+         (hunr (ok \"hunr\" (ffi-up! fs (raw-half 'f32 (list 0.1 0.3)))))
+         (k0 (car (ok \"k0-f\" (ffi-run! fs (list (ops/t-add (ops/t-matmul (ten/tensor-zeros '(2 3 0) 'f32) (ten/tensor-zeros '(0 4) 'f32))
+                                                             (ten/tensor-full '() 'f32 1.0)))
+                                          nil))))
+         (_ch (must \"in-process f16/bf16 downloads, RNE f32 upload and K=0 matmul\"
+                    (and (bit-eq-p (ok \"dl16\" (ffi-dl! fs h16)) (list 1.5 -0.25 2048.0))
+                         (bit-eq-p (ok \"dlb16\" (ffi-dl! fs hb16)) (list 1.5 -0.25 65536.0))
+                         (bit-eq-p (ok \"dlunr\" (ffi-dl! fs hunr)) (list (num/f32-round 0.1) (num/f32-round 0.3)))
+                         (equal (ten/tensor-shape k0) '(2 3 4))
+                         (bit-eq-p (ok \"dlk0\" (ffi-dl! fs k0)) (k0-ones 24 nil)))))
+         (_fh (free-f! fs (list h16 hb16 hunr k0)))
+         (_fp1 (ok \"fpd\" (xrt/ml-plan-free! ds pl-d)))
+         (_fp2 (ok \"fpf\" (ffi-plan-free! fs pl-f)))
+         (_fp3 (free-d! ds (list px-d po-d)))
+         (_fp4 (free-f! fs (list px-f po-f)))
+         (ah-d (s/parse-int-strict (map-get-or (ok \"info-d\" (rt/rt-info ds)) \"active_handles\" \"-1\")))
+         (ah-f (rf/rtf-active-handles fs))
+         (_cd (must (cat \"daemon active_handles == 0 (got \" (str ah-d) \")\") (fx= ah-d 0)))
+         (_cf (must (cat \"inproc active_handles == 0 (got \" (str ah-f) \")\") (fx= ah-f 0)))
+         (_sd (rt/rt-stop ds))
+         (_sf (rf/rtf-stop fs)))
+    (print (cat \"  [INPROC] GPT-2 16-tok: daemon=\" (str (fx/ (fx- t1 t0) 1000)) \" us, inproc=\" (str (fx/ (fx- t2 t1) 1000)) \" us (bit-exact)\"))
+    (print (cat \"  [INPROC] MiniGPT 3-step: daemon=\" (str (fx/ (fx- t4 t3) 1000)) \" us, inproc=\" (str (fx/ (fx- t5 t4) 1000)) \" us (bit-exact)\"))
+    (print (cat \"  [INPROC] RtPlan x100: daemon=\" (str (fx/ (fx- t7 t6) 1000)) \" us, inproc=\" (str (fx/ (fx- t8 t7) 1000)) \" us (bit-exact)\"))
+    (print \"INPROC_DRIVER_ALL_PASSED\")
+    0))
+")
+
+;; Ensures libalien_ml_rt.so is built in dir and returns its directory, or "" if cc is unavailable.
+(def- ensure-inproc-lib ((tmp str)) -> str (!io !fs !fs-ro !exec)
+  (if (sh/file-p "ext/ml/build/libalien_ml_rt.so")
+    "ext/ml/build"
+    (let* ((cc0 (sh/which "gcc"))
+           (cc (if (null cc0) (sh/which "cc") cc0)))
+      (if (null cc)
+        ""
+        (let* ((so (sh/path-join tmp "libalien_ml_rt.so"))
+               (r (sh/exec-cmd (list cc "-O3" "-march=native" "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                                     "-fPIC" "-shared" "-fvisibility=hidden"
+                                     "ext/ml/alien_ml_rt_lib.c" "-o" so "-pthread" "-ldl" "-lm") "")))
+          (if (fx= (at r 0) 0) tmp (error (cat "build libalien_ml_rt.so failed: " (at r 2)))))))))
+
+;; T5: builds and runs the --link-exe zero-IPC in-process vs daemon parity driver.
+(def- test-t5-inproc-ffi-parity () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m12_inproc_r16"))
+         (lib-dir (ensure-inproc-lib tmp)))
+    (if (equal lib-dir "")
+      (progn
+        (sh/rm-rf tmp)
+        (print "[SKIP] T5 zero-IPC in-process libalien_ml_rt.so driver: gcc/cc not found")
+        t)
+      (let* ((src (sh/path-join tmp "inproc_driver.aln"))
+             (exe (sh/path-join tmp "inproc_driver"))
+             (_w (write-file src (inproc-driver-source)))
+             (cr (sh/exec-cmd (list "build/alien" "-O1" "--lib-dir" "lib" "--file" src
+                                    "--link-exe" exe "--link-lib" "alien_ml_rt" "--link-dir" lib-dir) "")))
+        (if (not (fx= (at cr 0) 0))
+          (progn
+            (sh/rm-rf tmp)
+            (error (cat "T5 link-exe build failed: " (at cr 1) "\n" (at cr 2))))
+          (let* ((rr (sh/exec-timeout 600 (list (cons "LD_LIBRARY_PATH" lib-dir)) (list exe) ""))
+                 (_rm (sh/rm-rf tmp)))
+            (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "INPROC_DRIVER_ALL_PASSED"))
+              (progn
+                (print (s/rstrip-nl (at rr 1)))
+                t)
+              (error (cat "T5 in-process driver failed (rc=" (str (at rr 0)) "):\n"
+                          (at rr 1) "\n" (at rr 2))))))))))
+
+;; Runs all seven targeted tests (T1..T7) and verifies zero handle leaks on daemon and in-process runtimes.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((_t1 (test-t1-tensor-fast-paths))
+         (_p1 (print "  [OK] T1 fast tensor hashing/shape/view helpers and overflow guards"))
+         (_t7a (test-t7-review-pure))
+         (_t7c (test-t7-escaping-closure-compile))
+         (_t2 (test-t2-ops-and-gpt2-keys))
+         (_p2 (print "  [OK] T2 fast ops, +/-0.0 decode scale caches, and 26-layer GPT-2 key dispatch"))
+         (rt-bin (ok-or-err "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (sess (ok-or-err "rt-start" (rt/rt-start rt-bin "cpu")))
+         (_t3 (test-t3-second-order-and-gemm-epi-bwd sess))
+         (_p3 (print "  [OK] T3 1st-order and 2nd-order HVP multi-consumer GEMM_EPI backward parity"))
+         (_t4 (test-t4-clip-adamw-fusion-and-upload sess))
+         (_p4 (print "  [OK] T4 0-ULP clip-grad-norm + CPU_ADAMW_M/V fusion (<=220 ops, 0 CAST) and fast pvec upload"))
+         (_t6 (test-t6-k0-matmul sess))
+         (_p6 (print "  [OK] T6 K=0 matmul ranks 2-4 (fused, portable, transposed weight, plan) keep full buffers"))
+         (_t7b (test-t7-review-daemon sess))
+         (_p7 (print "  [OK] T7 merge-review regressions (huge-dim contiguity, zero-dim matmul overflow, view/VJP IDs, fusion hints)"))
+         (ah (s/parse-int-strict (map-get-or (ok-or-err "rt-info" (rt/rt-info sess)) "active_handles" "-1")))
+         (_ah (must (cat "daemon active_handles == 0 (got " (str ah) ")") (fx= ah 0)))
+         (_stop (rt/rt-stop sess))
+         (_t5 (test-t5-inproc-ffi-parity))
+         (_p5 (print "  [OK] T5 zero-IPC libalien_ml_rt.so vs daemon parity (GPT-2 KV, MiniGPT, RtPlan, 0 leaks)")))
+    (print "M12_CLIENT_INPROC_SPEED_R16_ALL_PASSED")
+    0))

@@ -1,0 +1,774 @@
+;;; tests/acr/t56_acr_https_security.aln -- HTTPS stream hand-off nonce safety and producer hygiene (audit 76641909)
+;;; Wire-decrypting reproducers for HIGH-2: a handler that drains its own mailbox (recv-timeout or a wildcard
+;;; recv-match) after acr-http-stream-start, then returns a plain response or starts a second stream, must never
+;;; make the server reuse an AES-GCM (or ChaCha20-Poly1305) nonce. MEDIUM-2: an actor that writes chunks to a
+;;; stream it did not start must not collect one down notice per chunk, and must still fail fast once the
+;;; stream ended or its connection closed. Also checks keep-alive after a drain, FD hygiene, gate exit (on time
+;;; under continuous producer traffic) and, in a re-executed ALIEN_ACR_MAX_MBOX=1 child, producer pacing.
+;;; Run: build/alien --acr --strict-types --lib-dir lib --file tests/acr/t56_acr_https_security.aln --bin /tmp/t56
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_http :as http)
+
+;; Abort the fixture with a diagnostic when ok is false.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "  [ok] " label)) t)
+    (error (cat "t56_acr_https_security FAIL: " label))))
+
+;; Current monotonic time in milliseconds.
+(def- now-ms () -> i64 !io
+  (fx/ (sys-time-ns) 1000000))
+
+;; Current monotonic time in microseconds.
+(def- now-us () -> i64 !io
+  (fx/ (sys-time-ns) 1000))
+
+;; Sleep the calling actor for ms milliseconds.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Whether s begins with prefix.
+(def- starts-with ((s str) (prefix str)) -> bool
+  (and (fx>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
+
+;; ---------------------------------------------------------------------------
+;; TLS 1.3 record helpers: seal client records and open server records by sequence number
+;; ---------------------------------------------------------------------------
+
+;; Raw TCP descriptor behind a TLSConnection (all 11 positions, fd first).
+(def- tls-fd ((conn tls/TLSConnection)) -> i64
+  (match conn
+    ((tls/TLSConnection fd _c _ck _civ _sk _siv _cs _ss _csec _ssec _m) fd)))
+
+;; Client write SecretSlot handle of a TLSConnection (zero GC key copy).
+(def- tls-c-key ((conn tls/TLSConnection)) -> i64
+  (at (tls/acr-tls-dir-slots conn) 1))
+
+;; Client write IV of a TLSConnection.
+(def- tls-c-iv ((conn tls/TLSConnection)) -> str
+  (match conn
+    ((tls/TLSConnection _fd _c _ck civ _sk _siv _cs _ss _csec _ssec _m) civ)))
+
+;; Server write SecretSlot handle of a TLSConnection (zero GC key copy).
+(def- tls-s-key ((conn tls/TLSConnection)) -> i64
+  (at (tls/acr-tls-dir-slots conn) 2))
+
+;; Server write IV of a TLSConnection.
+(def- tls-s-iv ((conn tls/TLSConnection)) -> str
+  (match conn
+    ((tls/TLSConnection _fd _c _ck _civ _sk siv _cs _ss _csec _ssec _m) siv)))
+
+;; XOR the right-aligned 8-byte record sequence number into a 12-byte IV (RFC 8446 5.3).
+(def- rec-nonce ((iv str) (seq i64)) -> str
+  (nonce-loop iv seq 0 nil))
+
+;; Build the nonce byte by byte, XORing the sequence number into the last 8 positions.
+(def- nonce-loop ((iv str) (seq i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i 12)
+    (bytes-concat (reverse acc))
+    (let* ((shift (fx* (fx- 11 i) 8))
+           (sb (if (fx< i 4) 0 (fxand (fxshr seq shift) 255))))
+      (nonce-loop iv seq (fx+ i 1) (cons (bytes-byte (fxxor (byte iv i) sb)) acc)))))
+
+;; TLS 1.3 record header for an application data record of clen ciphertext bytes.
+(def- rec-header ((clen i64)) -> str
+  (bytes-concat (list (bytes-byte 23) (bytes-byte 3) (bytes-byte 3)
+                      (bytes-byte (fxand (fxshr clen 8) 255)) (bytes-byte (fxand clen 255)))))
+
+;; Seal one TLS 1.3 application data record (inner content type 23) under key SecretSlot/iv at seq.
+(def- rec-seal ((cipher i64) (key i64) (iv str) (seq i64) (payload str)) -> str
+  (let* ((inner (cat payload (bytes-byte 23)))
+         (hdr (rec-header (fx+ (len inner) 16)))
+         (nonce (rec-nonce iv seq))
+         (alg (if (fx= cipher 4865) 1 3))
+         (ct (secret-slot-aead-seal alg key nonce hdr inner)))
+    (cat hdr ct)))
+
+;; Open one sealed record body, returning its plaintext without the inner content type, or nil.
+(def- rec-open ((cipher i64) (key i64) (iv str) (seq i64) (hdr str) (body str)) -> (? str)
+  (let* ((nonce (rec-nonce iv seq))
+         (alg (if (fx= cipher 4865) 1 3))
+         (pt (secret-slot-aead-open alg key nonce hdr body)))
+    (if (or (null pt) (fx= (len pt) 0))
+      nil
+      (sub pt 0 (fx- (len pt) 1)))))
+
+;; Read one complete TLS record from fd starting with buf, tagged 'ok, 'eof (peer FIN) or 'timeout.
+(def- read-record-tag ((fd i64) (buf str) (deadline i64)) -> (pair sym (? (pair str str))) !io
+  (if (and (fx>= (len buf) 5)
+           (fx>= (len buf) (fx+ 5 (fxor (fxshl (byte buf 3) 8) (byte buf 4)))))
+    (let ((end (fx+ 5 (fxor (fxshl (byte buf 3) 8) (byte buf 4)))))
+      (cons 'ok (cons (sub buf 0 end) (sub buf end (len buf)))))
+    (let ((rem (fx- deadline (now-ms))))
+      (if (fx<= rem 0)
+        (cons 'timeout nil)
+        (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem 500) rem 500))))
+          (cond
+            ((null chunk) (read-record-tag fd buf deadline))
+            ((fx= (len chunk) 0) (cons 'eof nil))
+            (t (read-record-tag fd (cat buf chunk) deadline))))))))
+
+;; First sequence number below limit under which a record body opens, or -1.
+(def- find-seq ((cipher i64) (key i64) (iv str) (hdr str) (body str) (sq i64) (limit i64)) -> i64
+  (cond
+    ((fx>= sq limit) -1)
+    ((not (null (rec-open cipher key iv sq hdr body))) sq)
+    (t (find-seq cipher key iv hdr body (fx+ sq 1) limit))))
+
+;; Read records until EOF or timeout, returning (vec records reused got-eof): how many arrived, how many
+;; opened only under a sequence number an earlier record already used (AEAD nonce reuse), and 1 on true EOF.
+(def- scan-seqs ((fd i64) (cipher i64) (key i64) (iv str) (buf str) (i i64) (reused i64) (deadline i64))
+                -> (vec i64) !io
+  (let* ((res (read-record-tag fd buf deadline))
+         (tag (car res))
+         (rd (cdr res)))
+    (if (or (not (eq tag 'ok)) (null rd))
+      (vec i reused (if (eq tag 'eof) 1 0))
+      (let* ((rec (car rd))
+             (sq (find-seq cipher key iv (sub rec 0 5) (sub rec 5 (len rec)) 0 (fx+ i 1))))
+        (scan-seqs fd cipher key iv (cdr rd) (fx+ i 1) (if (fx= sq i) reused (fx+ reused 1)) deadline)))))
+
+;; Pinned TLS 1.3 connect offering only suite ("aes128gcm" or "chacha20").
+(def- connect-suite ((port i64) (pin str) (suite str)) -> (? tls/TLSConnection) (!io !fs-ro)
+  (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'cipher-pref suite 'timeout-ms "10000")))
+
+;; Send one GET for path under suite with the given Connection header, then scan every server record until EOF,
+;; returning (vec records reused got-eof cipher) or nil on connect failure.
+(def- probe-https-wire ((port i64) (pin str) (path str) (conn-hdr str) (suite str)) -> (? (vec i64)) (!io !fs-ro)
+  (let ((conn (connect-suite port pin suite)))
+    (if (null conn)
+      nil
+      (let* ((fd (tls-fd conn))
+             (cipher (tls/acr-tls-cipher conn))
+             (req (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: " conn-hdr "\r\n\r\n"))
+             (_w (net/acr-tcp-write-opt fd (rec-seal cipher (tls-c-key conn) (tls-c-iv conn) 0 req) 5000))
+             (r (scan-seqs fd cipher (tls-s-key conn) (tls-s-iv conn) "" 0 0 (fx+ (now-ms) 5000))))
+        (tls/acr-tls-scrub conn)
+        (net/acr-tcp-close fd)
+        (vec (at r 0) (at r 1) (at r 2) cipher)))))
+
+;; Issue n keep-alive probes against path and return how many saw 0 nonce reuse and prompt wire EOF.
+(def- probe-wire-burst ((port i64) (pin str) (path str) (n i64) (ok i64)) -> i64 (!io !fs-ro)
+  (if (fx<= n 0)
+    ok
+    (let ((r (probe-https-wire port pin path "keep-alive" "aes128gcm")))
+      (probe-wire-burst port pin path (fx- n 1)
+        (if (and (not (null r)) (fx= (at r 1) 0) (fx= (at r 2) 1)) (fx+ ok 1) ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Server handler
+;; ---------------------------------------------------------------------------
+
+;; Reports producer actors and handlers send the fixture's main actor.
+(data T56Report
+  (ProdReport (ok-n i64) (late bool) (late-us i64) (downs i64) (strays i64))
+  (GateReport (gate (pid http/TlsGateCmd)))
+  (StressCount (kind sym) (n i64))
+  (SpamReport (writes i64) (worst-us i64) (downs i64) (strays i64))
+  (PaceReport (ok-n i64) (worst-ms i64) (downs i64) (strays i64)))
+
+;; Handler and producer control protocol for the MEDIUM-2 reproducers and the concurrency phase.
+(data T56Ctl
+  (ProdWrote (n i64))
+  (StreamEnded)
+  (ProdEnded (n i64)))
+
+;; Count and discard every (down pid reason) notice already queued in this actor's mailbox.
+(def- count-downs ((n i64)) -> i64 !actors
+  (if (recv-match ((list 'down _p _r) t) ((:after 0) nil)) (count-downs (fx+ n 1)) n))
+
+;; Count and discard every other message already queued in this actor's mailbox.
+(def- count-any ((n i64)) -> i64 !actors
+  (if (null (recv-timeout 0)) n (count-any (fx+ n 1))))
+
+;; Send k junk symbols to this actor's own mailbox.
+(def- self-junk ((me (pid sym)) (k i64)) -> bool !actors
+  (if (fx<= k 0) t (progn (send me 'junk) (self-junk me (fx- k 1)))))
+
+;; Write n chunks to stream st, returning how many writes reported success.
+(def- write-chunks ((st http/HttpStreamHandle) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    ok
+    (write-chunks st (fx- n 1) (if (http/acr-http-stream-chunk st "x") (fx+ ok 1) ok))))
+
+;; Producer for /producer-*: writes 50 chunks to a stream it did not start, waits for the handler to end it (plus
+;; settle ms), writes once more, and reports successes, the late chunk's result and latency, and its mailbox.
+(def- run-producer ((st http/HttpStreamHandle) (owner (pid T56Ctl)) (main (pid T56Report)) (settle i64))
+                   -> sym (!io !actors)
+  (let ((ok-n (write-chunks st 50 0)))
+    (send owner (ProdWrote ok-n))
+    (recv-match ((StreamEnded) t) ((:after 10000) nil))
+    (sleep-ms settle)
+    (let* ((t0 (now-us))
+           (late (http/acr-http-stream-chunk st "late"))
+           (us (fx- (now-us) t0))
+           (downs (count-downs 0))
+           (strays (count-any 0)))
+      (send main (ProdReport ok-n late us downs strays))
+      'done)))
+
+;; Producer for /s-prod: writes 5 chunks, ends the stream itself (cross-actor end), and reports to the handler.
+(def- end-producer ((st http/HttpStreamHandle) (owner (pid T56Ctl))) -> sym (!io !actors)
+  (let ((ok (write-chunks st 5 0)))
+    (http/acr-http-stream-end st)
+    (send owner (ProdEnded ok))
+    'done))
+
+;; Spam producer for /linger-spam: watches the gate and writes 1-byte chunks back to back until it exits (or
+;; stop-at), then reports its writes, its slowest single write and what its mailbox still holds.
+(def- spammer ((st http/HttpStreamHandle) (main (pid T56Report)) (stop-at i64)) -> sym (!io !actors)
+  (if (has st ':tls-gate)
+    (let ((gate (get st ':tls-gate)))
+      (monitor gate)
+      (let ((r (spam-loop st gate stop-at 0 0)))
+        (send main (SpamReport (car r) (cdr r) (count-downs 0) (count-any 0)))
+        'done))
+    'no-gate))
+
+;; Write until the gate's down notice arrives (consuming it) or stop-at, returning (cons writes slowest-us).
+(def- spam-loop ((st http/HttpStreamHandle) (gate (pid http/TlsGateCmd)) (stop-at i64) (n i64) (worst i64))
+                -> (pair i64 i64) (!io !actors)
+  (if (or (fx>= (now-ms) stop-at) (recv-match ((list 'down p _) :when (equal p gate) t) ((:after 0) nil)))
+    (cons n worst)
+    (let* ((t0 (now-us))
+           (_ok (http/acr-http-stream-chunk st "s"))
+           (us (fx- (now-us) t0)))
+      (spam-loop st gate stop-at (fx+ n 1) (if (fx> us worst) us worst)))))
+
+;; Spawn k spammers on stream st.
+(def- spawn-spammers ((st http/HttpStreamHandle) (main (pid T56Report)) (stop-at i64) (k i64)) -> bool (!io !actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn (lambda () (spammer st main stop-at)) nil)
+      (spawn-spammers st main stop-at (fx- k 1)))))
+
+;; acc doubled until it holds at least n bytes.
+(def- grow-block ((acc str) (n i64)) -> str
+  (if (fx>= (len acc) n) acc (grow-block (cat acc acc) n)))
+
+;; One 64 KiB pacing chunk of "Z" bytes.
+(def- pace-chunk () -> str
+  (grow-block "Z" 65536))
+
+;; Write k copies of chunk, returning (cons successes slowest-ms).
+(def- pace-loop ((st http/HttpStreamHandle) (chunk str) (k i64) (ok i64) (worst i64)) -> (pair i64 i64) (!io !actors)
+  (if (fx<= k 0)
+    (cons ok worst)
+    (let* ((t0 (now-ms))
+           (good (http/acr-http-stream-chunk st chunk))
+           (ms (fx- (now-ms) t0)))
+      (pace-loop st chunk (fx- k 1) (if good (fx+ ok 1) ok) (if (fx> ms worst) ms worst)))))
+
+;; Producer for /producer-pace: writes 96 chunks of 64 KiB, tells the handler how many succeeded, then reports
+;; its slowest write and what its mailbox still holds to main.
+(def- pace-producer ((st http/HttpStreamHandle) (owner (pid T56Ctl)) (main (pid T56Report))) -> sym (!io !actors)
+  (let ((r (pace-loop st (pace-chunk) 96 0 0)))
+    (send owner (ProdEnded (car r)))
+    (send main (PaceReport (car r) (cdr r) (count-downs 0) (count-any 0)))
+    'done))
+
+;; HTTPS handler; the per-path comments name each scenario: mailbox drains then a plain reply or second stream
+;; (HIGH-2), producer streams (MEDIUM-2), gate reports, and keep-alive streams for the concurrency phase.
+(def- t56-handler ((main (pid T56Report)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (let* ((path (get req ':path))
+         (hdrs (map "content-type" "text/plain"))
+         ((me (pid sym)) (self)))
+    (cond
+      ;; HIGH-2: start a stream, drain the mailbox (recv-timeout, wildcard recv-match, junk plus a full drain),
+      ;; then answer plain.
+      ((equal path "/recv-plain")
+       (let ((_st (http/acr-http-stream-start req 200 hdrs)))
+         (recv-timeout 50)
+         (http/acr-http-text 500 "STALE-NONCE-AFTER-RECV")))
+      ((equal path "/match-plain")
+       (let ((_st (http/acr-http-stream-start req 200 hdrs)))
+         (recv-match (_ t) ((:after 50) nil))
+         (http/acr-http-text 500 "STALE-NONCE-AFTER-MATCH")))
+      ((equal path "/junk-drain-plain")
+       (self-junk me 3)
+       (let ((_st (http/acr-http-stream-start req 200 hdrs)))
+         (count-any 0)
+         (http/acr-http-text 200 "STALE-NONCE-AFTER-DRAIN")))
+      ;; HIGH-2: drain, then start a second stream on the same request.
+      ((equal path "/recv-twice")
+       (let ((_s1 (http/acr-http-stream-start req 200 hdrs)))
+         (recv-timeout 50)
+         (let ((s2 (http/acr-http-stream-start req 200 hdrs)))
+           (http/acr-http-stream-chunk s2 "SECOND-STREAM")
+           (http/acr-http-stream-end s2))))
+      ((equal path "/junk-twice")
+       (self-junk me 2)
+       (let ((s1 (http/acr-http-stream-start req 200 hdrs)))
+         (http/acr-http-stream-chunk s1 "first")
+         (count-any 0)
+         (let ((s2 (http/acr-http-stream-start req 200 hdrs)))
+           (http/acr-http-stream-chunk s2 "SECOND-STREAM")
+           (http/acr-http-stream-end s2))))
+      ;; Drains around a complete stream: the refused second start writes nothing and keep-alive continues.
+      ((equal path "/recv-end-ka")
+       (let ((s1 (http/acr-http-stream-start req 200 hdrs)))
+         (recv-timeout 20)
+         (http/acr-http-stream-chunk s1 "ka-chunk")
+         (let ((r1 (http/acr-http-stream-end s1)))
+           (recv-timeout 20)
+           (let ((s2 (http/acr-http-stream-start req 200 hdrs)))
+             (http/acr-http-stream-chunk s2 "SECOND-STREAM")
+             r1))))
+      ;; MEDIUM-2: another actor writes 50 chunks, then one late chunk after the stream ended.
+      ((or (equal path "/producer-ka") (equal path "/producer-gone") (equal path "/producer-dead")
+           (equal path "/producer-crash"))
+       (let* (((owner (pid T56Ctl)) (self))
+              (st (http/acr-http-stream-start req 200 hdrs))
+              ;; Late chunk timing: live gate, lingering gate (connection closed), exited gate, crashed handler.
+              (settle (cond ((equal path "/producer-ka") 50) ((equal path "/producer-dead") 900) (t 100)))
+              ((prod (pid T56Ctl)) (spawn (lambda () (run-producer st owner main settle)) nil))
+              (n (recv-match ((ProdWrote k) k) ((:after 10000) -1))))
+         (if (equal path "/producer-crash")
+           (progn
+             (send prod (StreamEnded))
+             (error "t56 intentional handler crash with an open stream"))
+           (let ((r (http/acr-http-stream-end st)))
+             (send prod (StreamEnded))
+             (if (fx= n 50) r (http/acr-http-text 500 (cat "producer-wrote:" (str n))))))))
+      ;; Report the connection's gate after a finished stream, an aborted stream, or a plain reply.
+      ((equal path "/gate-report")
+       (let ((st (http/acr-http-stream-start req 200 hdrs)))
+         (if (has st ':tls-gate) (send main (GateReport (get st ':tls-gate))) nil)
+         (http/acr-http-stream-chunk st "gate")
+         (http/acr-http-stream-end st)))
+      ((equal path "/gate-abort")
+       (let ((st (http/acr-http-stream-start req 200 hdrs)))
+         (if (has st ':tls-gate) (send main (GateReport (get st ':tls-gate))) nil)
+         (recv-timeout 10)
+         (http/acr-http-text 500 "STALE-NONCE-GATE-ABORT")))
+      ((equal path "/gate-plain")
+       (if (has req ':tls-gate) (send main (GateReport (get req ':tls-gate))) nil)
+       (http/acr-http-text 200 "plain"))
+      ;; Keep-alive streams for the concurrency phase (/s-prod: another actor writes and ends the stream).
+      ((equal path "/s-stream")
+       (let ((st (http/acr-http-stream-start req 200 hdrs)))
+         (http/acr-http-stream-chunk st "a")
+         (http/acr-http-stream-chunk st "b")
+         (http/acr-http-stream-chunk st "c")
+         (http/acr-http-stream-end st)))
+      ((equal path "/s-prod")
+       (let* (((owner (pid T56Ctl)) (self))
+              (st (http/acr-http-stream-start req 200 hdrs))
+              (_p (spawn (lambda () (end-producer st owner)) nil))
+              (n (recv-match ((ProdEnded k) k) ((:after 10000) -1)))
+              ;; The producer already ended the stream: return a streamed marker of our own.
+              ((done http/HttpStreamDone) (map ':streamed t ':keep-alive t ':ok t)))
+         (if (fx= n 5) done (http/acr-http-text 500 "s-prod-failed"))))
+      ((equal path "/s-drain-end")
+       (let ((s1 (http/acr-http-stream-start req 200 hdrs)))
+         (recv-timeout 0)
+         (http/acr-http-stream-chunk s1 "d")
+         (let ((r1 (http/acr-http-stream-end s1)))
+           (recv-timeout 0)
+           (http/acr-http-stream-start req 200 hdrs)
+           r1)))
+      ;; MEDIUM-3: /linger-spam-<k> starts k spammers that keep writing while the stream ends and the connection
+      ;; closes, so the gate lingers under continuous producer traffic.
+      ((starts-with path "/linger-spam-")
+       (let ((st (http/acr-http-stream-start req 200 hdrs)))
+         (spawn-spammers st main (fx+ (now-ms) 2500) (int (sub path 13 (len path))))
+         (if (has st ':tls-gate) (send main (GateReport (get st ':tls-gate))) nil)
+         (http/acr-http-stream-chunk st "spam-start")
+         (sleep-ms 20)
+         (http/acr-http-stream-end st)))
+      ;; Tight cap: another actor writes 96 x 64 KiB to a client that reads late, then reports to main.
+      ((equal path "/producer-pace")
+       (let* (((owner (pid T56Ctl)) (self))
+              (st (http/acr-http-stream-start req 200 hdrs))
+              (_p (spawn (lambda () (pace-producer st owner main)) nil))
+              (n (recv-match ((ProdEnded k) k) ((:after 30000) -1))))
+         (if (fx= n 96) (http/acr-http-stream-end st) (http/acr-http-text 500 "pace-failed"))))
+      (t (http/acr-http-text 200 "pong")))))
+
+;; ---------------------------------------------------------------------------
+;; HIGH-2: mailbox drains after a stream hand-off never reuse an AEAD nonce
+;; ---------------------------------------------------------------------------
+
+;; One path under one suite: exactly want records arrive (the first stream's own records; the stale plain
+;; response or second stream header is never written), no nonce is reused, and the server closes promptly.
+(def- check-drain-path ((port i64) (pin str) (path str) (suite str) (want i64)) -> bool (!io !fs-ro)
+  (let ((r (probe-https-wire port pin path "keep-alive" suite)))
+    (check (cat "HIGH-2 " path " [" suite "] connect") (not (null r)))
+    (if (null r)
+      nil
+      (check (cat "HIGH-2 " path " [" suite " cipher=" (str (at r 3)) "] records=" (str (at r 0))
+                  " reused_nonces=" (str (at r 1)) " eof=" (str (at r 2)))
+        (and (fx= (at r 1) 0) (fx= (at r 0) want) (fx= (at r 2) 1))))))
+
+;; Every drain reproducer under AES-128-GCM, the recv-timeout ones under ChaCha20-Poly1305 too.
+(def- test-high2-drains ((port i64) (pin str)) -> bool (!io !fs-ro)
+  (check-drain-path port pin "/recv-plain" "aes128gcm" 1)
+  (check-drain-path port pin "/recv-twice" "aes128gcm" 1)
+  (check-drain-path port pin "/match-plain" "aes128gcm" 1)
+  (check-drain-path port pin "/junk-drain-plain" "aes128gcm" 1)
+  (check-drain-path port pin "/junk-twice" "aes128gcm" 2)
+  (check-drain-path port pin "/recv-plain" "chacha20" 1)
+  (check-drain-path port pin "/recv-twice" "chacha20" 1))
+
+;; Draining around a complete stream keeps the keep-alive session usable (a refused second start writes
+;; nothing), and the client's strictly increasing read sequence decrypts every record.
+(def- test-high2-keepalive ((port i64) (pin str)) -> bool (!io !fs-ro)
+  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000)))
+    (check "HIGH-2 keep-alive pinned session" (not (null sess)))
+    (if (null sess)
+      nil
+      (let ((k1 (http/acr-https-session-request sess "GET" "/recv-end-ka" (map) "" 10000)))
+        (check "HIGH-2 /recv-end-ka streamed body after drains"
+          (and (not (null k1)) (equal (get (cdr k1) ':body) "ka-chunk")))
+        (if (null k1)
+          nil
+          (let ((k2 (http/acr-https-session-request (car k1) "GET" "/ping" (map) "" 10000)))
+            (check "HIGH-2 keep-alive follow-up served after drained stream"
+              (and (not (null k2)) (equal (get (cdr k2) ':body) "pong")))
+            (if (null k2) nil (http/acr-https-session-close (car k2)))))))))
+
+;; Bursts of every abort path leave no server socket open (each probe sees EOF) and no FD growth.
+(def- test-high2-fd-hygiene ((port i64) (pin str)) -> bool (!io !fs-ro)
+  (let* ((fd0 (len (sys-readdir "/proc/self/fd")))
+         (a (probe-wire-burst port pin "/recv-plain" 12 0))
+         (b (probe-wire-burst port pin "/recv-twice" 12 0))
+         (c (probe-wire-burst port pin "/junk-twice" 12 0))
+         (fd1 (len (sys-readdir "/proc/self/fd"))))
+    (check (cat "HIGH-2 36 aborted connections saw 0 reuse + EOF (" (str a) "," (str b) "," (str c) ")")
+      (and (fx= a 12) (fx= b 12) (fx= c 12)))
+    (check (cat "HIGH-2 server FDs bounded (before=" (str fd0) " after=" (str fd1) ")")
+      (fx<= fd1 (fx+ fd0 4)))))
+
+;; ---------------------------------------------------------------------------
+;; MEDIUM-2: non-owner producers keep a clean mailbox
+;; ---------------------------------------------------------------------------
+
+;; Wait for the producer's report.
+(def- await-report () -> (? T56Report) !actors
+  (recv-match
+    ((ProdReport a b c d e) (ProdReport a b c d e))
+    ((:after 15000) nil)))
+
+;; One producer run on path: 50 chunks succeed, and the late chunk fails fast with 0 down notices and 0 stray
+;; messages left in the producer's mailbox (a crashed handler sends no body, so want-body is nil there).
+(def- check-producer ((port i64) (pin str) (path str) (conn-hdr str) (want-body bool) (max-us i64))
+                     -> bool (!io !fs-ro !actors)
+  (let ((sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000)))
+    (check (cat "MEDIUM-2 " path " pinned session") (not (null sess)))
+    (if (null sess)
+      nil
+      (let* ((k1 (http/acr-https-session-request sess "GET" path (map "connection" conn-hdr) "" 10000))
+             (body (if (null k1) "" (get (cdr k1) ':body))))
+        (check (cat "MEDIUM-2 " path " response (body bytes=" (str (len body)) ")")
+          (if want-body (equal body (bytes-concat (repeat-str "x" 50))) (null k1)))
+        ;; The session stays open until the producer reported, so /producer-ka's late chunk meets a live gate.
+        (let ((rep (await-report)))
+          (if (not (null k1)) (http/acr-https-session-close (car k1)) nil)
+          (match rep
+            ((ProdReport ok-n late us downs strays)
+             (check (cat "MEDIUM-2 " path " 50/50 chunks ok, late chunk failed=" (str (not late)) " in " (str us)
+                         " us, stale downs=" (str downs) " strays=" (str strays))
+               (and (fx= ok-n 50) (not late) (fx< us max-us) (fx= downs 0) (fx= strays 0))))
+            (_ (check (cat "MEDIUM-2 " path " producer report") nil))))))))
+
+;; n copies of s.
+(def- repeat-str ((s str) (n i64)) -> (list str)
+  (if (fx<= n 0) nil (cons s (repeat-str s (fx- n 1)))))
+
+;; Every producer shape: live gate on a keep-alive connection, gate lingering after the connection closed, gate
+;; already exited (found dead by a probe), and gate lingering after the handler crashed with the stream open.
+(def- test-medium2-producers ((port i64) (pin str)) -> bool (!io !fs-ro !actors)
+  (check-producer port pin "/producer-ka" "keep-alive" t 20000)
+  (check-producer port pin "/producer-gone" "close" t 20000)
+  (check-producer port pin "/producer-dead" "close" t 100000)
+  (check-producer port pin "/producer-crash" "keep-alive" nil 20000))
+
+;; The connection's gate exits once a Connection: close request on path completes (no actor leak); a gate that
+;; never streamed skips the producer grace period. Prints the exit latency.
+(def- check-gate-exit ((port i64) (pin str) (path str)) -> bool (!io !fs-ro !actors)
+  (let* ((sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000))
+         (k1 (if (null sess) nil (http/acr-https-session-request sess "GET" path (map "connection" "close") "" 10000)))
+         (t0 (now-ms)))
+    (if (not (null k1)) (http/acr-https-session-close (car k1)) nil)
+    (let ((g (recv-match ((GateReport gp) gp) ((:after 5000) nil))))
+      (check (cat "GATE " path " gate pid reported") (not (null g)))
+      (if (null g)
+        nil
+        (progn
+          (monitor g)
+          (let ((down (recv-match
+                        ((list 'down p _) :when (equal p g) t)
+                        ((:after 5000) nil))))
+            (check (cat "GATE " path " gate exits " (str (fx- (now-ms) t0)) " ms after its connection closed") down)))))))
+
+;; Gate exit after a plain response, a finished stream and an aborted one.
+(def- test-gate-exits ((port i64) (pin str)) -> bool (!io !fs-ro !actors)
+  (let* ((sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000))
+         (k1 (if (null sess) nil (http/acr-https-session-request sess "GET" "/ping" (map) "" 10000))))
+    (check "GATE keep-alive warm-up" (and (not (null k1)) (equal (get (cdr k1) ':body) "pong")))
+    (if (not (null k1)) (http/acr-https-session-close (car k1)) nil))
+  (check-gate-exit port pin "/gate-plain")
+  (check-gate-exit port pin "/gate-report")
+  (check-gate-exit port pin "/gate-abort"))
+
+;; ---------------------------------------------------------------------------
+;; Concurrency: keep-alive streams and aborts racing on many connections
+;; ---------------------------------------------------------------------------
+
+;; Keep-alive path for request i of a session, cycling plain, streamed, drained, and producer-ended responses.
+(def- ka-path ((i i64)) -> str
+  (let ((k (fxmod i 5)))
+    (cond ((fx= k 0) "/ping") ((fx= k 1) "/s-stream") ((fx= k 2) "/s-drain-end") ((fx= k 3) "/recv-end-ka")
+          (t "/s-prod"))))
+
+;; Body ka-path i must return.
+(def- ka-body ((i i64)) -> str
+  (let ((k (fxmod i 5)))
+    (cond ((fx= k 0) "pong") ((fx= k 1) "abc") ((fx= k 2) "d") ((fx= k 3) "ka-chunk") (t "xxxxx"))))
+
+;; Run m keep-alive requests from index i on sess, returning how many decrypted with the expected body (the
+;; client reads records at strictly increasing sequence numbers, so any reused server nonce fails a request).
+(def- ka-session ((sess (? http/HttpsSession)) (m i64) (i i64) (ok i64)) -> i64 !io
+  (if (or (null sess) (fx<= m 0))
+    (progn (if (null sess) nil (http/acr-https-session-close sess)) ok)
+    (let ((r (http/acr-https-session-request sess "GET" (ka-path i) (map) "" 10000)))
+      (if (or (null r) (not (equal (get (cdr r) ':body) (ka-body i))))
+        (progn (print (cat "  [concurrency] keep-alive mismatch on " (ka-path i))) ok)
+        (ka-session (car r) (fx- m 1) (fx+ i 1) (fx+ ok 1))))))
+
+;; Abort path for probe i: drained plain reply, drained second start, or a second start after a chunk.
+(def- ab-path ((i i64)) -> str
+  (let ((k (fxmod i 3)))
+    (cond ((fx= k 0) "/recv-plain") ((fx= k 1) "/recv-twice") (t "/junk-twice"))))
+
+;; Run r wire probes from index i, returning how many saw the first stream's exact records, 0 reuse and EOF.
+(def- ab-probes ((port i64) (pin str) (r i64) (i i64) (ok i64)) -> i64 (!io !fs-ro)
+  (if (fx<= r 0)
+    ok
+    (let* ((res (probe-https-wire port pin (ab-path i) "keep-alive" (if (fx= (fxmod i 2) 0) "aes128gcm" "chacha20")))
+           (want (if (fx= (fxmod i 3) 2) 2 1))
+           (good (and (not (null res)) (fx= (at res 1) 0) (fx= (at res 2) 1) (fx= (at res 0) want))))
+      (ab-probes port pin (fx- r 1) (fx+ i 1) (if good (fx+ ok 1) ok)))))
+
+;; Spawn k session actors and k probe actors that report their counts to main.
+(def- spawn-racers ((main (pid T56Report)) (port i64) (pin str) (k i64) (m i64) (r i64)) -> bool (!io !fs-ro !actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn (lambda ()
+               (send main (StressCount 'ka (ka-session (http/acr-https-connect-pinned "127.0.0.1" port pin 10000) m k 0))))
+             nil)
+      (spawn (lambda () (send main (StressCount 'ab (ab-probes port pin r k 0)))) nil)
+      (spawn-racers main port pin (fx- k 1) m r))))
+
+;; Sum n StressCount reports into (cons keep-alive-ok abort-ok).
+(def- collect-racers ((n i64) (ka i64) (ab i64)) -> (pair i64 i64) !actors
+  (if (fx<= n 0)
+    (cons ka ab)
+    (recv-match
+      ((StressCount kind c) (if (eq kind 'ka) (collect-racers (fx- n 1) (fx+ ka c) ab) (collect-racers (fx- n 1) ka (fx+ ab c))))
+      ((:after 60000) (cons ka ab)))))
+
+;; ALIEN_ACR_MAX_MBOX from this process's environment, or the runtime default 1000000 when unset.
+(def- mbox-cap () -> i64 !fs-ro
+  (let* ((env (cat (bytes-byte 0) (read-file "/proc/self/environ")))
+         (key (cat (bytes-byte 0) "ALIEN_ACR_MAX_MBOX="))
+         (k (string-find env key 0)))
+    (if (fx< k 0)
+      1000000
+      (let* ((start (fx+ k (len key)))
+             (end (bytes-find-byte env start 0))
+             (v (int (sub env start (if (fx< end 0) (len env) end)))))
+        (if (fx> v 0) v 1000000)))))
+
+;; 8 keep-alive sessions x 25 mixed requests race 8 probers x 6 aborted connections: every response decrypts,
+;; every abort shows 0 reused nonces and EOF, and no server FD is left open. Under a tiny ALIEN_ACR_MAX_MBOX the
+;; server's accept and reaper fan-in cannot take concurrent connects, so one session and one prober run in turn.
+(def- test-concurrency ((main (pid T56Report)) (port i64) (pin str)) -> bool (!io !fs-ro !actors)
+  (let* ((fd0 (len (sys-readdir "/proc/self/fd")))
+         (serial (fx< (mbox-cap) 64))
+         (res (if serial
+                (let ((ka (ka-session (http/acr-https-connect-pinned "127.0.0.1" port pin 10000) 25 0 0)))
+                  (cons ka (ab-probes port pin 6 0 0)))
+                (progn
+                  (spawn-racers main port pin 8 25 6)
+                  (collect-racers 16 0 0))))
+         (want-ka (if serial 25 200))
+         (want-ab (if serial 6 48))
+         (fd1 (len (sys-readdir "/proc/self/fd"))))
+    (check (cat "RACE" (if serial " (serial: small mailbox cap)" "") " " (str want-ka) " keep-alive responses ok="
+                (str (car res)) ", " (str want-ab) " aborts with 0 reuse + EOF ok=" (str (cdr res)))
+      (and (fx= (car res) want-ka) (fx= (cdr res) want-ab)))
+    (check (cat "RACE server FDs bounded (before=" (str fd0) " after=" (str fd1) ")") (fx<= fd1 (fx+ fd0 4)))))
+
+;; ---------------------------------------------------------------------------
+;; MEDIUM-3: the post-close grace period ends on time under continuous producer traffic
+;; ---------------------------------------------------------------------------
+
+;; Sum n SpamReports into #(writes worst-us downs strays).
+(def- collect-spam ((n i64) (writes i64) (worst i64) (downs i64) (strays i64)) -> (vec i64) !actors
+  (if (fx<= n 0)
+    (vec writes worst downs strays)
+    (recv-match
+      ((SpamReport w u d s)
+       (collect-spam (fx- n 1) (fx+ writes w) (if (fx> u worst) u worst) (fx+ downs d) (fx+ strays s)))
+      ((:after 10000) (vec writes worst -1 -1)))))
+
+;; k producers keep writing to a stream whose connection closes: the gate must still exit about 500 ms after the
+;; close (before the fix each command restarted the linger receive, so traffic kept it alive until the spam
+;; stopped 2.5 s in), and every producer must be released promptly with a clean mailbox.
+(def- test-linger-spam ((port i64) (pin str) (k i64)) -> bool (!io !fs-ro !actors)
+  (let* ((path (cat "/linger-spam-" (str k)))
+         (sess (http/acr-https-connect-pinned "127.0.0.1" port pin 10000))
+         (k1 (if (null sess) nil (http/acr-https-session-request sess "GET" path (map "connection" "close") "" 10000)))
+         (t0 (now-ms)))
+    (if (not (null k1)) (http/acr-https-session-close (car k1)) nil)
+    (check (cat "LINGER " path " streamed")
+      (and (not (null k1)) (fx>= (string-find (get (cdr k1) ':body) "spam-start" 0) 0)))
+    (let ((g (recv-match ((GateReport gp) gp) ((:after 5000) nil))))
+      (check "LINGER gate pid reported" (not (null g)))
+      (if (null g)
+        nil
+        (progn
+          (monitor g)
+          (let* ((down (recv-match ((list 'down p _) :when (equal p g) t) ((:after 5000) nil)))
+                 (dt (fx- (now-ms) t0))
+                 (r (collect-spam k 0 0 0 0)))
+            (check (cat "LINGER gate exits " (str dt) " ms after close under " (str k) " spamming producers (< 1300 ms)")
+              (and down (fx< dt 1300)))
+            (check (cat "LINGER " (str (at r 0)) " spam writes, slowest " (str (at r 1)) " us, stale downs="
+                        (str (at r 2)) " strays=" (str (at r 3)))
+              (and (fx> (at r 0) 0) (fx< (at r 1) 500000) (fx= (at r 2) 0) (fx= (at r 3) 0)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Tight mailbox cap (ALIEN_ACR_MAX_MBOX=1): the gate protocol adds no message beyond each reply
+;; ---------------------------------------------------------------------------
+
+;; Read records, pausing pause-ms after each so the sender keeps blocking, until the zero-length terminating chunk
+;; ends the response; returns the plaintext or nil.
+(def- read-chunked ((conn tls/TLSConnection) (pause-ms i64) (parts (list str)) (tail str)) -> (? str) (!io !actors)
+  (if (equal tail "0\r\n\r\n")
+    (bytes-concat (reverse parts))
+    (let ((rd (tls/acr-tls-read conn 10000)))
+      (if (or (null rd) (eq (cdr rd) 'eof))
+        nil
+        (let* ((d (cdr rd))
+               (t2 (cat tail (if (fx> (len d) 5) (sub d (fx- (len d) 5) (len d)) d))))
+          (sleep-ms pause-ms)
+          (read-chunked (car rd) pause-ms (cons d parts) (sub t2 (if (fx> (len t2) 5) (fx- (len t2) 5) 0) (len t2))))))))
+
+;; GET path on a pinned TLS connection, start reading only after delay-ms and then pause-ms per record so the
+;; server's writes block throughout, and return the whole response or nil.
+(def- slow-fetch ((port i64) (pin str) (path str) (delay-ms i64) (pause-ms i64)) -> (? str) (!io !fs-ro !actors)
+  (let ((conn (tls/acr-tls-connect-pinned "127.0.0.1" port pin 10000)))
+    (if (null conn)
+      nil
+      (let ((c1 (tls/acr-tls-write conn (cat "GET " path " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))))
+        (sleep-ms delay-ms)
+        (let ((r (if (null c1) nil (read-chunked c1 pause-ms nil ""))))
+          (net/acr-tcp-close (tls-fd conn))
+          r)))))
+
+;; The chunked body /producer-pace must deliver: 96 chunks of 64 KiB plus the terminator.
+(def- pace-body () -> str
+  (let ((frame (cat "10000\r\n" (pace-chunk) "\r\n")))
+    (cat (bytes-concat (repeat-str frame 96)) "0\r\n\r\n")))
+
+;; Under a mailbox cap of 1 a non-starter producer streams 6 MiB to a client that reads after 300 ms, so its
+;; waits outlast many slices: the runtime liveness check sends no message, so the gate's replies are never
+;; crowded out (a reply to a full mailbox would kill the gate) and no write stalls. A fresh connection then
+;; repeats the drain reproducer with 0 reused nonces.
+(def- test-tight ((port i64) (pin str)) -> bool (!io !fs-ro !actors)
+  (let* ((resp0 (slow-fetch port pin "/producer-pace" 300 1))
+         (resp (if (null resp0) "" resp0))
+         (hdr-end (string-find resp "\r\n\r\n" 0))
+         (body (if (fx< hdr-end 0) "" (sub resp (fx+ hdr-end 4) (len resp)))))
+    (check (cat "TIGHT /producer-pace delivered " (str (len body)) " body bytes intact") (equal body (pace-body)))
+    (match (recv-match ((PaceReport a b c d) (PaceReport a b c d)) ((:after 10000) nil))
+      ((PaceReport ok-n worst downs strays)
+       (check (cat "TIGHT producer 96/96 writes ok=" (str ok-n) ", slowest " (str worst) " ms (< 1500 ms), stale downs="
+                   (str downs) " strays=" (str strays))
+         (and (fx= ok-n 96) (fx< worst 1500) (fx= downs 0) (fx= strays 0))))
+      (_ (check "TIGHT producer report" nil)))
+    ;; Let the reaper drain the first connection's notices: under a cap of 1 its accept hand-off has no slack.
+    (sleep-ms 200)
+    (check-drain-path port pin "/recv-twice" "aes128gcm" 1)))
+
+;; A child-launch dependency that is a regular executable file.
+(def- executable-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; An executable qemu-aarch64 (QEMU_AARCH64, then PATH), or nil.
+(def- find-qemu () -> (? str) (!io !fs-ro !exec)
+  (if (not (executable-p "/bin/sh"))
+    nil
+    (let* ((script (cat "q=${QEMU_AARCH64-}; "
+                        "if ! { [ -f \"$q\" ] && [ -x \"$q\" ]; }; then q=$(command -v qemu-aarch64) || exit 1; fi; "
+                        "case $q in /*) printf '%s' \"$q\";; *) printf './%s' \"$q\";; esac"))
+           (r (sys-exec (list "/bin/sh" "-c" script) "")))
+      (if (fx= (car r) 0) (car (cdr r)) nil))))
+
+;; Command prefix that re-executes this fixture, through qemu-user for an AArch64 ELF; nil without the emulator.
+(def- exec-prefix ((exe str)) -> (? (list str)) (!io !fs-ro !exec)
+  (if (fx= (byte (read-file exe) 18) 183)
+    (let ((q (find-qemu)))
+      (if (null q) nil (list q exe)))
+    (list exe)))
+
+;; Re-run this fixture in tight mode under ALIEN_ACR_MAX_MBOX=1, returning 'ok, or 'skip when /usr/bin/env or the
+;; emulator is missing (printed as [SKIP]).
+(def- run-tight-child () -> sym (!io !fs-ro !exec)
+  (let ((prefix (if (executable-p "/usr/bin/env") (exec-prefix (car (sys-argv))) nil)))
+    (if (null prefix)
+      (progn (print "[SKIP] ALIEN_ACR_MAX_MBOX=1 child: /usr/bin/env or qemu-aarch64 not found") 'skip)
+      (let* ((r (sys-exec (append (list "/usr/bin/env" "ALIEN_ACR_MAX_MBOX=1") (append prefix (list "--" "tight"))) ""))
+             (out (car (cdr r)))
+             (ok (and (fx= (car r) 0) (fx>= (string-find out "TIGHT-OK" 0) 0))))
+        (check (cat "TIGHT child under ALIEN_ACR_MAX_MBOX=1 passed (rc=" (str (car r)) ")"
+                    (if ok "" (cat " out=" out " err=" (nth 2 r))))
+          ok)
+        'ok))))
+
+;; Entry point. The full suite runs against one HTTPS server and then re-executes this fixture under
+;; ALIEN_ACR_MAX_MBOX=1; that child (argument "tight"), or any run under a cap below 4 where the full suite's own
+;; fan-in cannot fit, runs only the tight-cap phase and leaves the server running (process exit tears it down).
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec)
+  (let* (((main (pid T56Report)) (self))
+         (args (cli-args))
+         (child (and (not (null args)) (equal (car args) "tight")))
+         (cap (mbox-cap))
+         (cp (tls/acr-tls-self-signed-cert))
+         (cert-der (car cp))
+         (seed (cdr cp))
+         (pin (tls/acr-tls-cert-pubkey cert-der))
+         (srv (http/acr-https-serve-opts 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (t56-handler main req))
+                cert-der seed
+                (map ':handshake-timeout-ms 4000 ':read-timeout-ms 4000 ':write-timeout-ms 4000
+                     ':accept-poll-ms 50))))
+    (check "https server started" (and (mapp srv) (not (null pin))))
+    (cond
+      ((null pin) 1)
+      ((or child (fx< cap 4))
+       (test-tight (http/acr-http-port srv) pin)
+       (print (cat (if child "TIGHT-OK" "PASS t56_acr_https_security") ": mailbox_cap=" (str cap)
+                   " producer_pace=96/96 drain_reuse=0"))
+       0)
+      (t
+       (let ((port (http/acr-http-port srv)))
+         (test-high2-drains port pin)
+         (test-high2-keepalive port pin)
+         (test-high2-fd-hygiene port pin)
+         (test-medium2-producers port pin)
+         (test-gate-exits port pin)
+         (test-linger-spam port pin (if (fx< cap 64) 2 512))
+         (test-concurrency main port pin)
+         (check "https server stopped" (http/acr-http-stop srv))
+         (let ((tight (run-tight-child)))
+           (print (cat "PASS t56_acr_https_security: high2_drain_reuse=0 high2_twice=refused keepalive=ok "
+                       "fd_hygiene=ok medium2_producer_downs=0 gate_exit=ok linger_spam=bounded race=ok "
+                       "mbox1_child=" (str tight))))
+         0)))))

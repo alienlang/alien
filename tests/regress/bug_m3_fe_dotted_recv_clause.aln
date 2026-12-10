@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Dotted recv-match clauses must fail with a syntax error instead of crashing xa-mac-rw-cont.
+(def main () (recv-match (x . 1)))

@@ -1,0 +1,51 @@
+;;; tests/r24_typed_surface_test.aln -- Round-24 regressions for the Wave-T9A str / bench typed surfaces
+;;; (run by tests/run_pkg_test.aln)
+;;;
+;;; Covers documented calls that the closed-union port (66ee77b) turned into compile-time type errors, because a
+;;; heterogeneous list literal only unifies with (list any):
+;;;   - str fmt-table rows and headers mixing strings, numbers, symbols, t and nil (any cell value renders)
+;;;   - bench min-f64 over a mixed integer/f64 sample list ("accepts f64 or integers")
+
+(import str :as s)
+(import bench :as bench)
+
+;; Folds one named equality check into the running (passed . failed) tally, printing a diagnostic on failure.
+(def check (label got want acc) !io
+  (if (equal got want)
+    (cons (fx+ (car acc) 1) (cdr acc))
+    (progn
+      (print (cat "[FAIL] " label ": got " (format-sexp got) ", want " (format-sexp want)))
+      (cons (car acc) (fx+ (cdr acc) 1)))))
+
+;; Runs every check and prints ALL_TESTS_PASSED, raising on any failure.
+(def main () !io
+  (let* ((a0 (cons 0 0))
+         (a1 (check "fmt-table str/int row" (s/fmt-table (list "Lang" "Ms") (list (list "C" 10))) "Lang  Ms\n----  --\nC     10" a0))
+         (a2 (check "fmt-table mixed rows"
+               (s/fmt-table (list "a" "b") (list (list 1 "x") (list "y" 2)))
+               "a  b\n-  -\n1  x\ny  2" a1))
+         (a3 (check "fmt-table numeric header" (s/fmt-table (list "Lang" 1) nil) "Lang  1\n----  -" a2))
+         (a4 (check "fmt-table symbol, t, nil and f64 cells"
+               (s/fmt-table (list "a" 'b) (list (list 1 2.5) (list t nil) (list 'sym 100000000000000000000)))
+               "a    b\n---  ---------------------\n1    2.5\nt    nil\nsym  100000000000000000000" a3))
+         (a5 (check "bench min-f64 mixed ints and f64" (bench/min-f64 (list 3 1.5 2)) 1.5 a4))
+         (a6 (check "bench min-f64 ints only" (bench/min-f64 (list 3 7 2)) 2.0 a5))
+         (a7 (check "bench median-f64 mixed" (bench/median-f64 (list 3 1.5 2)) 2.0 a6))
+         ;; Wave-T12 polymorphic length-indexed (f64-vec N) paired A/B statistics helpers.
+         (v-old (f64-vec-from-list (list 10.0 20.0 30.0)))
+         (v-new (f64-vec-from-list (list 12.0 17.0 30.0)))
+         (v-delta (bench/paired-delta-f64 v-old v-new))
+         (v-ws (f64-vec-from-list (list 1.0 2.0 1.0)))
+         (v-zero (f64-vec-from-list (list 0.0 0.0 0.0)))
+         (a8 (check "bench paired-delta-f64 preserves length and signs"
+               (list (f64-vec-ref v-delta 0) (f64-vec-ref v-delta 1) (f64-vec-ref v-delta 2))
+               (list 2.0 -3.0 0.0) a7))
+         (a9 (check "bench paired-sum-sq-diff-f64" (bench/paired-sum-sq-diff-f64 v-old v-new) 13.0 a8))
+         (a10 (check "bench weighted-mean-f64" (bench/weighted-mean-f64 v-old v-ws) 20.0 a9))
+         (a11 (check "bench weighted-mean-f64 zero weight sum -> nil" (bench/weighted-mean-f64 v-old v-zero) nil a10))
+         (a12 (check "bench weighted-mean-f64 empty -> nil"
+                (bench/weighted-mean-f64 (f64-vec-from-list nil) (f64-vec-from-list nil)) nil a11)))
+    (print (cat "EXP_R24_TYPED_SURFACE_TEST: " (str (car a12)) " passed, " (str (cdr a12)) " failed"))
+    (if (fx> (cdr a12) 0)
+      (error (cat "r24_typed_surface_test failed with " (str (cdr a12)) " failures"))
+      (progn (print "ALL_TESTS_PASSED") 0))))

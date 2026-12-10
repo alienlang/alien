@@ -1,0 +1,302 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_cr6_graph_topk_multitbe.aln -- ABBA A100 benchmark for CR6-W3:
+;;;   (1) ESR 2-stage retrieve->rank: BEFORE (5-RPC: GEMM, FILL, TOPK_F32, gather, rank + 5 frees)
+;;;       vs AFTER (1-Graph in-plan TOPK_F32 + 3 frees)
+;;;   (2) Dual-TBE training step: BEFORE (2-RPC single-TBE + extra TBE RPC) vs AFTER (1-RPC multi-TBE graph)
+
+(import ml.autograd :as ag)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+(import ml.graph :as gr)
+(import ml.ops :as ops)
+(import ml.plan_opt_rt :as popt)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+
+;; Unwraps a tagged (ok . v) result or raises an error.
+(def- ok! ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "bench_cr6 " label ": " (format-sexp (cdr r))))))
+
+;; Frees a list of resident daemon handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (ok! "free" (rt/rt-free sess (car hs))))) (free-hs! sess (cdr hs)))))
+
+;; Builds a deterministic dyadic f32 list of length n.
+(def- sample-f32 ((n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0)
+    acc
+    (let ((v (fx- (fxmod (fx+ (fx* n (fx+ 13 seed)) seed) 37) 18)))
+      (sample-f32 (fx- n 1) seed (cons (f64* 0.03125 (f64 v)) acc)))))
+
+;; Builds 0..n inclusive for 1-element EMBEDDING_BAG gather offsets.
+(def- iota-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n) (reverse acc) (iota-list (fx+ i 1) n (cons i acc))))
+
+;; Builds deterministic bag offsets of length (n-bags + 1) with stride k-per-bag.
+(def- uniform-offsets ((i i64) (n-bags i64) (stride i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n-bags) (reverse acc) (uniform-offsets (fx+ i 1) n-bags stride (cons (fx* i stride) acc))))
+
+;; Builds deterministic TBE indices in [0, rows-per-table).
+(def- uniform-ids ((i i64) (n i64) (mod-v i64) (seed i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (uniform-ids (fx+ i 1) n mod-v seed (cons (fxmod (fx+ (fx* i 17) seed) mod-v) acc))))
+
+;; Inserts an f64 value into a sorted ascending list.
+(def- insert-sorted ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((f64< x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+;; Sorts a list of f64 values ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (insert-sorted (car xs) acc))))
+
+;; Computes the median of a non-empty list of f64 values.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((s (sort-f64 xs nil))
+         (n (length s)))
+    (nth (fx/ n 2) s)))
+
+;; Executes one BEFORE (5-RPC) ESR step and frees temporary outputs.
+(def- esr-step-before! ((gpu rt/RtSession) (hq i64) (hc i64) (ho i64) (hw1 i64) (hb1 i64)
+                        (hw2 i64) (hb2 i64) (pid-gather i64) (pid-rank i64)
+                        (b i64) (n i64) (d i64) (k i64) (bk i64)) -> bool (!io !net !try)
+  (let* ((hs (ok! "b-gemm" (rt/rt-gemm gpu hq hc b n d nil t)))
+         (hi (ok! "b-idx" (rt/rt-fill gpu 'i64 bk 0)))
+         (hv (ok! "b-topk" (popt/rt-topk-f32! gpu hs b n k hi)))
+         (hg (car (ok! "b-gath" (rt/rt-plan-run gpu pid-gather (list hc hi ho) nil))))
+         (hr (car (ok! "b-rank" (rt/rt-plan-run gpu pid-rank (list hg hw1 hb1 hw2 hb2) nil)))))
+    (free-hs! gpu (list hs hi hv hg hr))))
+
+;; Executes one AFTER (1-Graph) ESR step and frees outputs.
+(def- esr-step-after! ((gpu rt/RtSession) (pid-esr i64) (ins (list i64))) -> bool (!io !net !try)
+  (free-hs! gpu (ok! "a-esr" (rt/rt-plan-run gpu pid-esr ins nil))))
+
+;; Runs ABBA timing blocks for ESR BEFORE vs AFTER returning (median-before . median-after) in us.
+(def- esr-abba-loop! ((n-blk i64) (warm bool) (gpu rt/RtSession) (hq i64) (hc i64) (ho i64)
+                      (hw1 i64) (hb1 i64) (hw2 i64) (hb2 i64) (pid-gather i64) (pid-rank i64)
+                      (pid-esr i64) (ins (list i64)) (b i64) (n i64) (d i64) (k i64) (bk i64)
+                      (as (list f64)) (bs (list f64))) -> (pair f64 f64) (!io !net !try)
+  (if (fx<= n-blk 0)
+    (if warm (cons 0.0 0.0) (cons (median-f64 as) (median-f64 bs)))
+    (let* ((t0 (sys-time-ns))
+           (_a1 (esr-step-before! gpu hq hc ho hw1 hb1 hw2 hb2 pid-gather pid-rank b n d k bk))
+           (t1 (sys-time-ns))
+           (_b1 (esr-step-after! gpu pid-esr ins))
+           (t2 (sys-time-ns))
+           (_b2 (esr-step-after! gpu pid-esr ins))
+           (t3 (sys-time-ns))
+           (_a2 (esr-step-before! gpu hq hc ho hw1 hb1 hw2 hb2 pid-gather pid-rank b n d k bk))
+           (t4 (sys-time-ns)))
+      (esr-abba-loop! (fx- n-blk 1) warm gpu hq hc ho hw1 hb1 hw2 hb2 pid-gather pid-rank pid-esr ins b n d k bk
+                      (if warm as (cons (f64* 0.001 (f64 (fx- t4 t3))) (cons (f64* 0.001 (f64 (fx- t1 t0))) as)))
+                      (if warm bs (cons (f64* 0.001 (f64 (fx- t3 t2))) (cons (f64* 0.001 (f64 (fx- t2 t1))) bs)))))))
+
+;; Builds a temporary daemon binary if ALIEN_ML_RT_BIN is unset.
+(def- resolve-daemon! () -> (pair str (? str)) (!io !fs !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (fx> (len env) 0)
+      (cons env nil)
+      (let* ((dir (sh/mktemp-dir "cr6w3_bench_rt"))
+             (bin (cat dir "/alien-ml-rt"))
+             (r (sh/exec-cmd (list "gcc" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                   "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/ml"
+                                   "ext/ml/alien_ml_rt.c" "-lm" "-ldl" "-o" bin)
+                             "")))
+        (if (fx= (at r 0) 0)
+          (cons bin dir)
+          (error (cat "bench_cr6: daemon build failed: " (at r 2))))))))
+
+;; Starts a CUDA daemon with ALIEN_ML_PLAN_CGRAPH=1 enabled.
+(def- start-cuda! ((bin str) (wrap-dir str)) -> rt/RtSession (!io !fs !net !exec !try)
+  (let* ((wp (cat wrap-dir "/rt_cgraph.sh"))
+         (_w (sh/write-atomic wp (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec \"" bin "\" \"$@\"\n") 448)))
+    (ok! "start-cuda" (rt/rt-start wp "cuda"))))
+
+;; ---------------------------------------------------------------------------
+;; 1. ESR 2-stage Retrieve -> Rank ABBA Benchmark (5-RPC BEFORE vs 1-Graph AFTER)
+;; ---------------------------------------------------------------------------
+
+;; Benchmarks 5-RPC ESR vs 1-Graph ESR on A100 for given (B, N, D, K, H).
+(def- bench-esr! ((gpu rt/RtSession) (b i64) (n i64) (d i64) (k i64) (h i64) (blocks i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((bk (fx* b k))
+         (hq (ok! "q" (rt/rt-upload-f32 gpu (f32-vec-from-list (sample-f32 (fx* b d) 3 nil)))))
+         (hc (ok! "c" (rt/rt-upload-f32 gpu (f32-vec-from-list (sample-f32 (fx* n d) 7 nil)))))
+         (ho (ok! "o" (rt/rt-upload-i64 gpu (i64-vec-from-list (iota-list 0 bk nil)))))
+         (hw1 (ok! "w1" (rt/rt-upload-f32 gpu (f32-vec-from-list (sample-f32 (fx* d h) 11 nil)))))
+         (hb1 (ok! "b1" (rt/rt-upload-f32 gpu (f32-vec-from-list (sample-f32 h 13 nil)))))
+         (hw2 (ok! "w2" (rt/rt-upload-f32 gpu (f32-vec-from-list (sample-f32 h 17 nil)))))
+         (hb2 (ok! "b2" (rt/rt-upload-f32 gpu (f32-vec-from-list (sample-f32 1 19 nil)))))
+         ;; BEFORE: 5 compute RPCs (GEMM -> FILL -> TOPK_F32 -> EMBEDDING_BAG -> ranker MLP plan).
+         (pid-rank (ok! "rank-plan"
+                        (rt/rt-plan-create gpu 5 '(1)
+                                           (list (popt/gemm-epi-plan-line 'relu "p:0" "p:1" "p:2" "none" bk h d nil nil)
+                                                 (popt/gemm-epi-plan-line 'none "r:0" "p:3" "p:4" "none" bk 1 h nil nil)))))
+         (pid-gather (ok! "gather-plan"
+                          (rt/rt-plan-create gpu 3 '(0)
+                                             (list (cat "EMBEDDING_BAG p:0 p:1 p:2 none " (str n) " " (str bk) " " (str d) " 0")))))
+         ;; AFTER: 1 single compiled CUDA Graph plan (GEMM + ALLOC + TOPK_F32 + EMBEDDING_BAG + 2x GEMM_EPI).
+         (pid-esr (ok! "esr-plan"
+                       (rt/rt-plan-create gpu 7 '(2 1 5)
+                                          (list
+                                            (cat "GEMM p:0 p:1 " (str b) " " (str n) " " (str d) " 0 1")
+                                            (popt/alloc-plan-line 'i64 bk)
+                                            (popt/topk-f32-plan-line "r:0" b n k "r:1")
+                                            (cat "EMBEDDING_BAG p:1 r:1 p:2 none " (str n) " " (str bk) " " (str d) " 0")
+                                            (popt/gemm-epi-plan-line 'relu "r:3" "p:3" "p:4" "none" bk h d nil nil)
+                                            (popt/gemm-epi-plan-line 'none "r:4" "p:5" "p:6" "none" bk 1 h nil nil)))))
+         (ins-esr (list hq hc ho hw1 hb1 hw2 hb2))
+         (_w (esr-abba-loop! 4 t gpu hq hc ho hw1 hb1 hw2 hb2 pid-gather pid-rank pid-esr ins-esr b n d k bk nil nil))
+         (res (esr-abba-loop! blocks nil gpu hq hc ho hw1 hb1 hw2 hb2 pid-gather pid-rank pid-esr ins-esr b n d k bk nil nil))
+         (tb (car res))
+         (ta (cdr res))
+         (spd (f64/ tb ta))
+         (info (ok! "esr-info" (rt/rt-plan-info gpu pid-esr)))
+         (_p (print (cat "[BENCH] ESR B=" (str b) " N=" (str n) " D=" (str d) " K=" (str k) " H=" (str h)
+                         ": BEFORE(5-RPC)=" (str tb) " us  AFTER(1-Graph)=" (str ta) " us  speedup=" (str spd)
+                         "x  (" info ")")))
+         (_f1 (ok! "free-p1" (rt/rt-plan-free gpu pid-rank)))
+         (_f2 (ok! "free-p2" (rt/rt-plan-free gpu pid-gather)))
+         (_f3 (ok! "free-p3" (rt/rt-plan-free gpu pid-esr))))
+    (free-hs! gpu ins-esr)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Dual-TBE Training Step ABBA Benchmark (2-RPC BEFORE vs 1-RPC AFTER)
+;; ---------------------------------------------------------------------------
+
+;; Builds a dual-TBE training step function for batch B, T1/T2 tables of dim D, hidden H.
+(def- make-dual-tbe-fn ((b i64) (t1 i64) (t2 i64) (d i64)) -> (fn ((list ten/Tensor)) (list ten/Tensor))
+  (let ((w1 (fx* t1 d))
+        (w2 (fx* t2 d)))
+    (lambda (ins)
+      (let* ((wa (nth 0 ins)) (roa (nth 1 ins)) (ixa (nth 2 ins)) (boa (nth 3 ins))
+             (wb (nth 4 ins)) (rob (nth 5 ins)) (ixb (nth 6 ins)) (bob (nth 7 ins))
+             (wp1 (nth 8 ins)) (wp2 (nth 9 ins))
+             (pa (ops/t-tbe-fwd wa roa ixa boa nil b t1 d 'sum))
+             (pb (ops/t-tbe-fwd wb rob ixb bob nil b t2 d 'sum))
+             (vg (ag/value-and-grad
+                   (lambda (p)
+                     (let* ((ea (ten/t-reshape (get p "a") (list b w1)))
+                            (eb (ten/t-reshape (get p "b") (list b w2)))
+                            (cat1 (ops/t-concat (list ea eb) 1))
+                            (h1 (ops/t-relu (ops/t-matmul cat1 wp1)))
+                            (y (ops/t-matmul h1 wp2)))
+                       (ops/t-mul (ops/t-mean (ops/t-mul y y) nil nil) (ten/tensor-full '() 'f32 0.25))))
+                   (put (put (map) "a" pa) "b" pb)))
+             (gs (cdr vg)))
+        (list (car vg) (get gs "a") (get gs "b"))))))
+
+;; Executes one BEFORE (2-RPC) dual-TBE training step.
+(def- tbe-step-before! ((gpu rt/RtSession) (cg frt/CompiledGraph) (ins (list ten/Tensor))
+                        (wb-h i64) (accb-h i64) (rob-h i64) (ixb-h i64) (bob-h i64)
+                        (b i64) (t2 i64) (d i64)) -> bool (!io !fs !net !try)
+  (let* ((os (ok! "b-step" (frt/ml-exec-compiled! gpu cg ins nil)))
+         (gb-h (ten/tensor-rt-handle (nth 2 os)))
+         (_ub (ok! "b-tbe2" (rt/rt-tbe-bwd-adagrad gpu wb-h accb-h gb-h rob-h ixb-h bob-h nil b t2 d 0.01 1.0e-4 0.0 0 t))))
+    (free-hs! gpu (list (ten/tensor-rt-handle (nth 0 os)) (ten/tensor-rt-handle (nth 1 os)) gb-h))))
+
+;; Executes one AFTER (1-Graph) multi-TBE training step.
+(def- tbe-step-after! ((gpu rt/RtSession) (cg frt/CompiledGraph) (ins (list ten/Tensor))) -> bool (!io !fs !net !try)
+  (let ((os (ok! "a-step" (frt/ml-exec-compiled! gpu cg ins nil))))
+    (free-hs! gpu (list (ten/tensor-rt-handle (nth 0 os))
+                        (ten/tensor-rt-handle (nth 1 os))
+                        (ten/tensor-rt-handle (nth 2 os))))))
+
+;; Runs ABBA timing blocks for Dual-TBE BEFORE vs AFTER returning (median-before . median-after) in us.
+(def- tbe-abba-loop! ((n-blk i64) (warm bool) (gpu rt/RtSession) (cg-b frt/CompiledGraph) (cg-a frt/CompiledGraph)
+                      (ins (list ten/Tensor)) (wb-h i64) (accb-h i64) (rob-h i64) (ixb-h i64) (bob-h i64)
+                      (b i64) (t2 i64) (d i64) (as (list f64)) (bs (list f64)))
+  -> (pair f64 f64) (!io !fs !net !try)
+  (if (fx<= n-blk 0)
+    (if warm (cons 0.0 0.0) (cons (median-f64 as) (median-f64 bs)))
+    (let* ((t0 (sys-time-ns))
+           (_a1 (tbe-step-before! gpu cg-b ins wb-h accb-h rob-h ixb-h bob-h b t2 d))
+           (t1 (sys-time-ns))
+           (_b1 (tbe-step-after! gpu cg-a ins))
+           (t2-ns (sys-time-ns))
+           (_b2 (tbe-step-after! gpu cg-a ins))
+           (t3 (sys-time-ns))
+           (_a2 (tbe-step-before! gpu cg-b ins wb-h accb-h rob-h ixb-h bob-h b t2 d))
+           (t4 (sys-time-ns)))
+      (tbe-abba-loop! (fx- n-blk 1) warm gpu cg-b cg-a ins wb-h accb-h rob-h ixb-h bob-h b t2 d
+                      (if warm as (cons (f64* 0.001 (f64 (fx- t4 t3))) (cons (f64* 0.001 (f64 (fx- t1 t0))) as)))
+                      (if warm bs (cons (f64* 0.001 (f64 (fx- t3 t2-ns))) (cons (f64* 0.001 (f64 (fx- t2-ns t1))) bs)))))))
+
+;; Benchmarks BEFORE (2-RPC: 1-TBE plan + separate TBE_BWD_ADAGRAD RPC) vs AFTER (1-RPC multi-TBE CUDA Graph).
+(def- bench-dual-tbe! ((gpu rt/RtSession) (b i64) (t1 i64) (t2 i64) (d i64) (h i64) (blocks i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rows-t 1024)
+         (rows-a (fx* t1 rows-t))
+         (rows-b (fx* t2 rows-t))
+         (nnz-a (fx* b (fx* t1 2)))
+         (nnz-b (fx* b (fx* t2 2)))
+         (w-in (fx* (fx+ t1 t2) d))
+         (specs (list (list "wa" 'f32 (list rows-a d)) (list "roa" 'i64 (list (fx+ t1 1)))
+                      (list "ixa" 'i64 (list nnz-a)) (list "boa" 'i64 (list (fx+ (fx* b t1) 1)))
+                      (list "wb" 'f32 (list rows-b d)) (list "rob" 'i64 (list (fx+ t2 1)))
+                      (list "ixb" 'i64 (list nnz-b)) (list "bob" 'i64 (list (fx+ (fx* b t2) 1)))
+                      (list "wp1" 'f32 (list w-in h)) (list "wp2" 'f32 (list h 1))))
+         (wa-h (ok! "wa" (rt/rt-fill gpu 'f32 (fx* rows-a d) 0.01)))
+         (acca-h (ok! "acca" (rt/rt-fill gpu 'f32 rows-a 0.0)))
+         (wb-h (ok! "wb" (rt/rt-fill gpu 'f32 (fx* rows-b d) 0.01)))
+         (accb-h (ok! "accb" (rt/rt-fill gpu 'f32 rows-b 0.0)))
+         (roa-h (ok! "roa" (rt/rt-upload-i64 gpu (i64-vec-from-list (uniform-offsets 0 t1 rows-t nil)))))
+         (ixa-h (ok! "ixa" (rt/rt-upload-i64 gpu (i64-vec-from-list (uniform-ids 0 nnz-a rows-t 3 nil)))))
+         (boa-h (ok! "boa" (rt/rt-upload-i64 gpu (i64-vec-from-list (uniform-offsets 0 (fx* b t1) 2 nil)))))
+         (rob-h (ok! "rob" (rt/rt-upload-i64 gpu (i64-vec-from-list (uniform-offsets 0 t2 rows-t nil)))))
+         (ixb-h (ok! "ixb" (rt/rt-upload-i64 gpu (i64-vec-from-list (uniform-ids 0 nnz-b rows-t 7 nil)))))
+         (bob-h (ok! "bob" (rt/rt-upload-i64 gpu (i64-vec-from-list (uniform-offsets 0 (fx* b t2) 2 nil)))))
+         (wp1-h (ok! "wp1" (rt/rt-fill gpu 'f32 (fx* w-in h) 0.02)))
+         (wp2-h (ok! "wp2" (rt/rt-fill gpu 'f32 h 0.02)))
+         (ins (list (ten/tensor-from-rt-handle wa-h 'f32 (list rows-a d))
+                    (ten/tensor-from-rt-handle roa-h 'i64 (list (fx+ t1 1)))
+                    (ten/tensor-from-rt-handle ixa-h 'i64 (list nnz-a))
+                    (ten/tensor-from-rt-handle boa-h 'i64 (list (fx+ (fx* b t1) 1)))
+                    (ten/tensor-from-rt-handle wb-h 'f32 (list rows-b d))
+                    (ten/tensor-from-rt-handle rob-h 'i64 (list (fx+ t2 1)))
+                    (ten/tensor-from-rt-handle ixb-h 'i64 (list nnz-b))
+                    (ten/tensor-from-rt-handle bob-h 'i64 (list (fx+ (fx* b t2) 1)))
+                    (ten/tensor-from-rt-handle wp1-h 'f32 (list w-in h))
+                    (ten/tensor-from-rt-handle wp2-h 'f32 (list h 1))))
+         (step-fn (make-dual-tbe-fn b t1 t2 d))
+         (upd-a (cr/make-tbeupdate 0 1 1 2 3 nil 0.01 1.0e-4 0.0 'sum))
+         (upd-b (cr/make-tbeupdate 4 2 5 6 7 nil 0.01 1.0e-4 0.0 'sum))
+         ;; BEFORE: 1-TBE compiled plan + separate TBE_BWD_ADAGRAD RPC for table B (2 RPCs/step).
+         (cg-before (ok! "compile-before" (frt/ml-compile-fast-tbe! gpu "dual_before" 1 step-fn specs nil upd-a wa-h acca-h)))
+         ;; AFTER: 2-TBE compiled plan (1 RPC/step, single CUDA Graph).
+         (cg-after (ok! "compile-after"
+                        (frt/ml-compile-fast-multi-tbe! gpu "dual_after" 1 step-fn specs nil
+                                                        (list (list upd-a wa-h acca-h) (list upd-b wb-h accb-h)))))
+         (_w (tbe-abba-loop! 4 t gpu cg-before cg-after ins wb-h accb-h rob-h ixb-h bob-h b t2 d nil nil))
+         (res (tbe-abba-loop! blocks nil gpu cg-before cg-after ins wb-h accb-h rob-h ixb-h bob-h b t2 d nil nil))
+         (tb (car res))
+         (ta (cdr res))
+         (spd (f64/ tb ta))
+         (info (ok! "after-info" (frt/ml-plan-info gpu cg-after)))
+         (_p (print (cat "[BENCH] Dual-TBE B=" (str b) " T=" (str t1) "+" (str t2) " D=" (str d)
+                         ": BEFORE(2-RPC)=" (str tb) " us  AFTER(1-Graph)=" (str ta) " us  speedup=" (str spd)
+                         "x  (" info ")")))
+         (_f1 (ok! "free-b" (frt/ml-free-compiled! gpu cg-before)))
+         (_f2 (ok! "free-a" (frt/ml-free-compiled! gpu cg-after))))
+    (free-hs! gpu (list wa-h acca-h wb-h accb-h roa-h ixa-h boa-h rob-h ixb-h bob-h wp1-h wp2-h))))
+
+;; Main CLI entry point for A100 GPU 2 ABBA benchmarks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dm (resolve-daemon!))
+         (bin (car dm))
+         (tmpdir (cdr dm))
+         (wrap-dir (sh/mktemp-dir "cr6w3_bench_wrap"))
+         (gpu (start-cuda! bin wrap-dir))
+         (_e1 (bench-esr! gpu 16 4096 64 100 64 25))
+         (_e2 (bench-esr! gpu 64 10000 64 100 64 25))
+         (_t1 (bench-dual-tbe! gpu 256 8 4 32 128 25))
+         (_t2 (bench-dual-tbe! gpu 512 16 8 32 256 25))
+         (_st (rt/rt-stop gpu))
+         (_rw (sh/rm-rf wrap-dir))
+         (_rm (if (null tmpdir) t (sh/rm-rf tmpdir))))
+    0))

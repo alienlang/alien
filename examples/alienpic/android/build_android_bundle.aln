@@ -1,0 +1,89 @@
+#!/usr/bin/env alien-run
+;;; examples/alienpic/android/build_android_bundle.aln
+;;; Build AlienPic Android bundle from examples/alienpic/alienpic.aln.
+;;; Usage: build_android_bundle.aln [--direct-arm64] [OUT_DIR]
+;;; Pure Alien replacement for the deprecated build_android_bundle.sh wrapper.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Resolve repo root (four dirnames up from examples/alienpic/android/*.aln).
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (rp (if (stringp sp) (let ((r (sh/realpath sp))) (if (null r) sp r)) nil)))
+    (if (stringp rp)
+      (sh/dirname (sh/dirname (sh/dirname (sh/dirname rp))))
+      (sh/getenv-or "PWD" "."))))
+
+(struct Opts
+  (direct bool)
+  (out str)
+  (has-out bool)
+  (help bool)
+  (err bool))
+
+(def- parse-opts ((args (list str)) (acc Opts)) -> Opts !io
+  (cond
+    ((null args) acc)
+    ((equal (car args) "--direct-arm64")
+     (parse-opts (cdr args) (make-opts t (opts-out acc) (opts-has-out acc) (opts-help acc) (opts-err acc))))
+    ((or (equal (car args) "-h") (equal (car args) "--help"))
+     (make-opts (opts-direct acc) (opts-out acc) (opts-has-out acc) t (opts-err acc)))
+    ((s/starts-with (car args) "-")
+     (progn (print-err (cat "Unknown flag: " (car args)))
+            (make-opts (opts-direct acc) (opts-out acc) (opts-has-out acc) nil t)))
+    ((opts-has-out acc)
+     (progn (print-err (cat "Unexpected extra argument: " (car args)))
+            (make-opts (opts-direct acc) (opts-out acc) (opts-has-out acc) nil t)))
+    (t (parse-opts (cdr args) (make-opts (opts-direct acc) (car args) t (opts-help acc) (opts-err acc))))))
+
+(def- run-cmd ((label str) (argv (list str))) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
+    (if (fx> (len (at r 2)) 0) (print-err (at r 2)) nil)
+    (if (fx= rc 0) 0
+      (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ")")) rc))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((root (repo-root))
+         (opts (parse-opts (cdr (sys-argv)) (make-opts nil "" nil nil nil)))
+         (out-dir (if (opts-has-out opts) (opts-out opts) (sh/path-join root "build/alienpic-android")))
+         (app-src (sh/path-join root "examples/alienpic/alienpic.aln")))
+    (cond
+      ((opts-err opts)
+       (print-err "Usage: build_android_bundle.aln [--direct-arm64] [OUT_DIR]")
+       2)
+      ((opts-help opts)
+       (print "Usage: build_android_bundle.aln [--direct-arm64] [OUT_DIR]")
+       0)
+      ((not (sh/file-p app-src))
+       (print-err (cat "AlienPic source not found: " app-src))
+       1)
+      (t
+       (progn
+         (sh/mkdir-p out-dir)
+         (print (cat "==> Compiling " app-src " -> " (sh/path-join out-dir "alienpic.ambc")))
+         (let ((rc1 (run-cmd "emit bytecode"
+                      (list (sh/path-join root "build/alien-run")
+                            "--lib-dir" (sh/path-join root "lib")
+                            (sh/path-join root "examples/touch/emit_bytecode.aln")
+                            app-src (sh/path-join out-dir "alienpic.ambc")))))
+           (if (not (fx= rc1 0))
+             rc1
+             (let ((rc2 (if (opts-direct opts)
+                          (progn
+                            (print (cat "==> Emitting zero-clang Direct ARM64 ELF64 -> "
+                                        (sh/path-join out-dir "alienpic_android_arm64.o")))
+                            (run-cmd "emit Direct ARM64 ELF64"
+                              (list (sh/path-join root "build/alien-run")
+                                    "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "examples/touch/emit_arm64.aln")
+                                    app-src (sh/path-join out-dir "alienpic_android_arm64.o")
+                                    "alien_touch_aot" "android" "wave3")))
+                          0)))
+               (if (fx= rc2 0)
+                 (let ((ls (sh/exec-cmd (list "ls" "-lh" out-dir) "")))
+                   (if (fx> (len (at ls 1)) 0) (print (at ls 1)) nil)
+                   0)
+                 rc2)))))))))

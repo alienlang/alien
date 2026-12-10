@@ -1,0 +1,958 @@
+;;; ============================================================================
+;;; xa_comp_rec_ty.aln -- Wave-T15 Feature B: typed structural record maps, checker half.
+;;;
+;;; A record is a generic-checker term `("g" " rec:<shape>" (T1 ... Tn ROW MODE))`: the existing application
+;;; shape with a reserved, injective, length-prefixed name (a leading space no user constructor can spell), so
+;;; every generic walker traverses the field types. ROW is `" rec-nil"` or a row variable term (`("tp" r)` in its
+;;; own body, an instantiated unification variable at a call site); MODE is `" rec-rigid"` (from an annotation)
+;;; or `" rec-lit"` (inferred from a literal), a leaf every equality and subtyping test ignores.
+;;;
+;;; Rows carry their lacks sets implicitly: a row variable only ever occurs in the ROW slot of a record term whose
+;;; shape names its explicit labels, so binding it checks those labels and flattening (`xa-gtrec-flat`) rejects
+;;; any duplicate label a shared row could still introduce.
+;;;
+;;; Section 1: term encoding, views and flattening.
+;;; Section 2: raw annotation evaluation (`(record ...)` / `(!record ...)` surface types).
+;;; Section 3: subtyping / unification, invariant equality and the unguarded-cast rules.
+;;; Section 4: joins.
+;;; Section 5: literal inference and operation typing (`get`, `get-or`, `has`, `put`, `del`, `len`, `map-keys`,
+;;;            `map-merge`), `has` narrowing.
+;;; Section 6: diagnostics (formatting and mismatch explanations).
+;;; ============================================================================
+
+;;; ---------------------------------------------------------------------------
+;;; Section 1: term encoding, views and flattening
+;;; ---------------------------------------------------------------------------
+
+;; True for a reserved record term name (`" rec:<shape>"`).
+(def xa-gtrec-name-p (nm)
+  (and (stringp nm) (>= (len nm) 6) (string-eq-at nm 0 " rec:")))
+
+;; True for a record term `("g" " rec:<shape>" args)`.
+(def xa-gtrec-term-p (t0)
+  (and (pairp t0) (equal (car t0) "g") (pairp (cdr t0)) (xa-gtrec-name-p (nth 1 t0))))
+
+;; Mode leaf of a record built from an annotation (rigid: unknown keys are errors).
+(def xa-gtrec-rigid () " rec-rigid")
+
+;; Mode leaf of a record inferred from a literal (growable by `put`).
+(def xa-gtrec-lit () " rec-lit")
+
+;; Appends the `:<len>:<key>:<r|o>` segment of every sorted field to the shape string `acc`.
+(def xa-gtrec-shape-loop (fields acc)
+  (if (null fields)
+    acc
+    (let ((k (car (car fields))))
+      (xa-gtrec-shape-loop (cdr fields)
+        (cat acc (cat ":" (cat (str (len k)) (cat ":" (cat k (xa-gtrec-req-tag (nth 1 (car fields))))))))))))
+
+;; Shape tag of a field's requiredness: `:r` required, `:h` required only by `has` narrowing (still deletable),
+;; `:o` optional.
+(def xa-gtrec-req-tag (rq)
+  (cond
+    ((eq rq 'has) ":h")
+    (rq ":r")
+    (t ":o")))
+
+;; Injective shape name of a record: open flag, then each sorted key length-prefixed with its requiredness.
+(def xa-gtrec-shape (fields open-p)
+  (xa-gtrec-shape-loop fields (cat " rec:" (if open-p "o" "c"))))
+
+;; Field types of a field list, in order.
+(def xa-gtrec-field-types (fields acc)
+  (if (null fields)
+    (reverse acc)
+    (xa-gtrec-field-types (cdr fields) (cons (nth 2 (car fields)) acc))))
+
+;; Builds a record term from sorted fields `((key req type) ...)`, the open flag, the row (nil when none) and
+;; the mode leaf. A row variable makes the record open.
+(def xa-gtrec-mk (fields open-p row mode)
+  (list "g" (xa-gtrec-shape fields (or open-p (not (null row))))
+    (xa-append-fast (xa-gtrec-field-types fields nil) (list (if (null row) " rec-nil" row) mode))))
+
+;; Parses the `:<len>:<key>:<r|o>` segments of a shape name from index `i` into `((key req) ...)`.
+(def xa-gtrec-shape-fields (nm i acc)
+  (if (>= i (len nm))
+    (reverse acc)
+    (let* ((j (string-find nm ":" (+ i 1)))
+           (kl (xa-parse-uint-str (sub nm (+ i 1) j) 0 0))
+           (k (sub nm (+ j 1) (+ j (+ 1 kl))))
+           (rq (at nm (+ j (+ 2 kl)))))
+      (xa-gtrec-shape-fields nm (+ j (+ 3 kl)) (cons (list k (cond ((equal rq 114) t) ((equal rq 104) 'has) (t nil))) acc)))))
+
+;; Zips parsed `(key req)` pairs with their argument types into fields; returns `(fields . rest-args)`.
+(def xa-gtrec-zip (krs args acc)
+  (if (null krs)
+    (cons (reverse acc) args)
+    (xa-gtrec-zip (cdr krs) (cdr args) (cons (list (car (car krs)) (nth 1 (car krs)) (car args)) acc))))
+
+;; Unflattened view `(fields open-p row mode)` of a record term (`row` nil when the slot holds `" rec-nil"`).
+(def xa-gtrec-view (t0)
+  (let* ((nm (nth 1 t0))
+         (z (xa-gtrec-zip (xa-gtrec-shape-fields nm 6 nil) (nth 2 t0) nil))
+         (rest (cdr z))
+         (row (if (pairp rest) (car rest) nil))
+         (mode (if (and (pairp rest) (pairp (cdr rest))) (nth 1 rest) (xa-gtrec-rigid))))
+    (list (car z) (equal (at nm 5) 111) (if (equal row " rec-nil") nil row) mode)))
+
+;; Display name of a row variable term for diagnostics.
+(def xa-gtrec-row-name (row)
+  (if (and (pairp row) (equal (car row) "tp")) (str (nth 1 row)) "r"))
+
+;; Inserts field `f` into sorted fields `xs`, raising the row-label clash when the key is already present.
+(def xa-gtrec-merge-one (f xs pre row)
+  (cond
+    ((null xs) (xa-rev-prepend pre (list f)))
+    ((equal (car f) (car (car xs)))
+     (error (cat "Type error: row " (cat (xa-gtrec-row-name row) (cat " already lacks key " (car f))))))
+    ((xa-rec-str-lt (car f) (car (car xs))) (xa-rev-prepend pre (cons f xs)))
+    (t (xa-gtrec-merge-one f (cdr xs) (cons (car xs) pre) row))))
+
+;; Merges the fields a bound row contributes into the outer fields (duplicate labels rejected).
+(def xa-gtrec-merge-fields (fields extra row)
+  (if (null extra)
+    fields
+    (xa-gtrec-merge-fields (xa-gtrec-merge-one (car extra) fields nil row) (cdr extra) row)))
+
+;; Flattening worker: follows bound rows, merging their fields, until an unbound row variable, a rigid row, an
+;; anonymous open tail (`any`), or the end of a closed record.
+(def xa-gtrec-flat-loop (fields open-p row mode subst n)
+  (if (null row)
+    (list fields open-p nil mode)
+    (let ((d (xa-gtyp-deref row subst)))
+      (cond
+        ((> n 64) (error "Type error: record row chain exceeds the type size budget"))
+        ((xa-gtrec-term-p d)
+         (let ((v (xa-gtrec-view d)))
+           (xa-gtrec-flat-loop (xa-gtrec-merge-fields fields (nth 0 v) row) (nth 1 v) (nth 2 v) mode subst (+ n 1))))
+        ((or (null d) (stringp d)) (list fields t nil mode))
+        (t (list fields t d mode))))))
+
+;; Flattened view `(fields open-p row mode)` of a record term under `subst`: bound rows are merged in, so `row` is
+;; nil (closed or anonymous open) or an unbound / rigid row variable.
+(def xa-gtrec-flat (t0 subst)
+  (let ((v (xa-gtrec-view t0)))
+    (xa-gtrec-flat-loop (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) subst 0)))
+
+;; Fields of a flattened view.
+(def xa-gtrec-f-fields (fv) (nth 0 fv))
+
+;; True when a flattened view is open (an anonymous tail or a row variable).
+(def xa-gtrec-f-open (fv) (or (nth 1 fv) (not (null (nth 2 fv)))))
+
+;; Row variable of a flattened view, or nil.
+(def xa-gtrec-f-row (fv) (nth 2 fv))
+
+;; True when a flattened view comes from an annotation (rigid mode).
+(def xa-gtrec-f-rigid-p (fv) (not (equal (nth 3 fv) " rec-lit")))
+
+;; Rebuilds a term from a flattened view.
+(def xa-gtrec-of-flat (fv)
+  (xa-gtrec-mk (nth 0 fv) (nth 1 fv) (nth 2 fv) (nth 3 fv)))
+
+;; Normalizes a resolved record term (every row already substituted) into one flat term, so `xa-gtyp-resolve-eval`
+;; never leaves a record nested in another's row slot; any other term is returned unchanged.
+(def xa-gtrec-resolved-fix (t0)
+  (if (and (xa-gtrec-term-p t0) (xa-gtrec-term-p (nth 2 (xa-gtrec-view t0))))
+    (xa-gtrec-of-flat (xa-gtrec-flat t0 nil))
+    t0))
+
+;; Field of key `k` in sorted fields, or nil.
+(def xa-gtrec-field (fields k)
+  (cond
+    ((null fields) nil)
+    ((equal (car (car fields)) k) (car fields))
+    (t (xa-gtrec-field (cdr fields) k))))
+
+;; Fields with the entry of key `k` replaced (or inserted) by `(k req tp)`.
+(def xa-gtrec-field-put (fields k req tp pre)
+  (cond
+    ((null fields) (xa-rev-prepend pre (list (list k req tp))))
+    ((equal (car (car fields)) k) (xa-rev-prepend pre (cons (list k req tp) (cdr fields))))
+    ((xa-rec-str-lt k (car (car fields))) (xa-rev-prepend pre (cons (list k req tp) fields)))
+    (t (xa-gtrec-field-put (cdr fields) k req tp (cons (car fields) pre)))))
+
+;; Fields without key `k`.
+(def xa-gtrec-field-del (fields k acc)
+  (cond
+    ((null fields) (reverse acc))
+    ((equal (car (car fields)) k) (xa-rev-prepend acc (cdr fields)))
+    (t (xa-gtrec-field-del (cdr fields) k (cons (car fields) acc)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 2: raw annotation evaluation
+;;; ---------------------------------------------------------------------------
+
+;; Row term of a raw row variable name: its binding in `tmap` (an instantiated variable at a call site, a skolem in
+;; its own body, `xa-gtyp-lr-get`), else a rigid `("tp" r)` when it is a declared type parameter, else nil (anonymous).
+(def xa-gtrec-raw-row (rv tmap st0)
+  (if (null rv)
+    nil
+    (let ((hit (xa-gtyp-lr-get rv tmap)))
+      (cond
+        ((not (null hit)) (cdr hit))
+        ((xa-sb-has-p rv (xa-sb-get-val " ?all_tparams" st0)) (list "tp" rv))
+        (t nil)))))
+
+;; Starts evaluating a raw record annotation: parses it, then evaluates each field type through the raw
+;; evaluator's frame kind 11 (`xa-gtrec-raw-cont`), building `("g" " rec:<shape>" ...)` in rigid mode.
+(def xa-gtrec-raw-start (rawt tmap st0 kstk)
+  (let* ((pr (xa-rec-parse rawt))
+         (fields (xa-rec-p-fields pr))
+         (row (xa-gtrec-raw-row (xa-rec-p-row pr) tmap st0))
+         (open-p (xa-rec-p-open pr)))
+    (if (null fields)
+      (xa-gtyp-raw-cont (xa-gtrec-mk nil open-p row (xa-gtrec-rigid)) tmap st0 kstk)
+      (xa-gtyp-raw-eval (nth 2 (car fields)) tmap st0
+        (cons (list 11 fields nil (cdr fields) open-p row) kstk)))))
+
+;; Frame kind 11 of `xa-gtyp-raw-cont`: records the evaluated type of the current field and either evaluates the
+;; next field type or assembles the record term.
+(def xa-gtrec-raw-cont (val tmap st0 fr rem)
+  (let ((done (cons val (nth 2 fr)))
+        (todo (nth 3 fr)))
+    (if (null todo)
+      (xa-gtyp-raw-cont (xa-gtrec-mk (xa-gtrec-zip-types (nth 1 fr) (reverse done) nil) (nth 4 fr) (nth 5 fr) (xa-gtrec-rigid))
+        tmap st0 rem)
+      (xa-gtyp-raw-eval (nth 2 (car todo)) tmap st0 (cons (list 11 (nth 1 fr) done (cdr todo) (nth 4 fr) (nth 5 fr)) rem)))))
+
+;; Pairs parsed raw fields `(key req rawT)` with their evaluated types.
+(def xa-gtrec-zip-types (fields ts acc)
+  (if (null fields)
+    (reverse acc)
+    (xa-gtrec-zip-types (cdr fields) (cdr ts) (cons (list (car (car fields)) (nth 1 (car fields)) (car ts)) acc))))
+
+;; Generic term of a record mono code (`"rec:<canon>"`), for signatures the checker reads from the mono table.
+(def xa-gtrec-from-code (c)
+  (xa-gtyp-raw-eval (xa-rec-code-tree c) nil nil nil))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 3: subtyping / unification and the unguarded-cast rules
+;;; ---------------------------------------------------------------------------
+
+;; Walks two sorted field lists (actual `as`, expected `es`) into `(ok pairs extra-actual missing-expected)`;
+;; `ok` turns nil when an expected required key is only optional in the actual.
+(def xa-gtrec-cmp (as es ok pairs extra missing)
+  (cond
+    ((and (null as) (null es)) (list ok pairs (reverse extra) (reverse missing)))
+    ((or (null es) (and (not (null as)) (xa-rec-str-lt (car (car as)) (car (car es)))))
+     (xa-gtrec-cmp (cdr as) es ok pairs (cons (car as) extra) missing))
+    ((or (null as) (xa-rec-str-lt (car (car es)) (car (car as))))
+     (xa-gtrec-cmp as (cdr es) ok pairs extra (cons (car es) missing)))
+    (t
+     (let ((a (car as))
+           (e (car es)))
+       (xa-gtrec-cmp (cdr as) (cdr es)
+         (and ok (or (null (nth 1 e)) (nth 1 a)))
+         (cons (cons (nth 2 a) (nth 2 e)) pairs) extra missing)))))
+
+;; True when every field of `fs` is optional.
+(def xa-gtrec-all-opt-p (fs)
+  (cond
+    ((null fs) t)
+    ((nth 1 (car fs)) nil)
+    (t (xa-gtrec-all-opt-p (cdr fs)))))
+
+;; Pushes every `(actual . expected)` pair onto the unifier worklist.
+(def xa-gtrec-push-pairs (ps rem)
+  (if (null ps) rem (xa-gtrec-push-pairs (cdr ps) (cons (car ps) rem))))
+
+;; True when unbound row variable `rv` occurs in the actual's field types or row.
+(def xa-gtrec-row-occurs-p (rv fa subst)
+  (and (pairp rv) (equal (car rv) "uv")
+    (xa-gtyp-occurs-p (nth 1 rv) (cons (if (null (xa-gtrec-f-row fa)) " rec-nil" (xa-gtrec-f-row fa))
+                                   (xa-gtrec-field-types (xa-gtrec-f-fields fa) nil)) subst)))
+
+;; Record-against-record subtyping (Section 4.3): width rules for closed / open / row-polymorphic expected
+;; records, optional-key rules, row binding (a rigid row absorbs no label), then covariant field pairs. An extra
+;; actual field owing a negative effect claim is never forgotten: neither an anonymous `&open` tail nor a row
+;; variable (whose generic body may widen it to a map) may absorb it, so the tail of every open record owes none.
+(def xa-gtrec-unify-rr (fa fe rem subst n)
+  (let* ((c (xa-gtrec-cmp (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fe) t nil nil nil))
+         (extra (nth 2 c))
+         (missing (nth 3 c))
+         (a-open (xa-gtrec-f-open fa))
+         (erow (xa-gtrec-f-row fe))
+         (arow (xa-gtrec-f-row fa)))
+    (cond
+      ((null (nth 0 c)) (cons nil subst))
+      ((null (xa-gtrec-all-opt-p missing)) (cons nil subst))
+      ((and (not (null missing)) a-open) (cons nil subst))
+      ((and (null (xa-gtrec-f-open fe)) (or a-open (not (null extra)))) (cons nil subst))
+      ((xa-gtrec-neg-claim-p extra subst) (cons nil subst))
+      ((null erow) (xa-gtyp-unify-loop-n (xa-gtrec-push-pairs (nth 1 c) rem) subst n))
+      ((equal (car erow) "uv")
+       (if (xa-gtrec-row-occurs-p erow fa subst)
+         (cons nil subst)
+         (xa-gtyp-unify-loop-n (xa-gtrec-push-pairs (nth 1 c) rem)
+           (xa-avl-put (xa-gtyp-uv-key (nth 1 erow)) (xa-gtrec-mk extra (nth 1 fa) arow (nth 3 fa)) subst) n)))
+      ((and (null extra) (not (null arow)) (equal (xa-gtyp-deref arow subst) erow))
+       (xa-gtyp-unify-loop-n (xa-gtrec-push-pairs (nth 1 c) rem) subst n))
+      (t (cons nil subst)))))
+
+;; True when some field type of a record makes a NEGATIVE effect claim, which widening to a map would erase.
+(def xa-gtrec-neg-claim-p (fields subst)
+  (cond
+    ((null fields) nil)
+    ((xa-gtyp-eff-claim-neg-p (nth 2 (car fields)) subst) t)
+    (t (xa-gtrec-neg-claim-p (cdr fields) subst))))
+
+;; Common type of all field types when they are equal, else nil (gradual `any`); the value type a closed record
+;; binds an open `(map K V)` value variable to.
+(def xa-gtrec-common-type (fields subst acc)
+  (cond
+    ((null fields) acc)
+    ((eq acc 'none) (xa-gtrec-common-type (cdr fields) subst (xa-gtyp-resolve-eval (nth 2 (car fields)) subst nil)))
+    ((equal (xa-gtyp-resolve-eval (nth 2 (car fields)) subst nil) acc) (xa-gtrec-common-type (cdr fields) subst acc))
+    (t nil)))
+
+;; Pushes `(field-type . v)` for every field.
+(def xa-gtrec-push-to-one (fields v rem)
+  (if (null fields) rem (xa-gtrec-push-to-one (cdr fields) v (cons (cons (nth 2 (car fields)) v) rem))))
+
+;; True when a type is unknown or an unbound unification variable.
+(def xa-gtrec-open-or-any-p (d)
+  (or (null d) (and (pairp d) (equal (car d) "uv"))))
+
+;; Record actual against a non-record expected type: widening to bare `map` (and `any`), to `(map K V)` for closed
+;; records (`sym <: K`, fields `<: V`), to `(map any any)` only for open ones, never when a field makes a negative
+;; effect claim.
+(def xa-gtrec-unify-rm (t1 t2 rem subst n)
+  (let* ((fa (xa-gtrec-flat t1 subst))
+         (fs (xa-gtrec-f-fields fa)))
+    (cond
+      ((xa-gtrec-neg-claim-p fs subst) (cons nil subst))
+      ((equal t2 "map") (xa-gtyp-unify-loop-n rem subst n))
+      ((and (pairp t2) (or (equal (car t2) "g") (equal (car t2) "m")) (equal (nth 1 t2) "map")
+            (equal (xa-list-len (nth 2 t2)) 2))
+       (let ((dk (xa-gtyp-deref (nth 0 (nth 2 t2)) subst))
+             (dv (xa-gtyp-deref (nth 1 (nth 2 t2)) subst)))
+         (cond
+           ((xa-gtrec-f-open fa)
+            (if (and (xa-gtrec-open-or-any-p dk) (xa-gtrec-open-or-any-p dv))
+              (xa-gtyp-unify-loop-n (cons (cons nil dk) (cons (cons nil dv) rem)) subst n)
+              (cons nil subst)))
+           ((and (pairp dv) (equal (car dv) "uv"))
+            (let ((ct (xa-gtrec-common-type fs subst 'none)))
+              (xa-gtyp-unify-loop-n (cons (cons "sym" dk) rem)
+                (xa-avl-put (xa-gtyp-uv-key (nth 1 dv)) (if (eq ct 'none) nil ct) subst) n)))
+           (t (xa-gtyp-unify-loop-n (cons (cons "sym" dk) (xa-gtrec-push-to-one fs dv rem)) subst n)))))
+      (t (cons nil subst)))))
+
+;; True for an empty inferred map builder `("m" "map" (uv uv))` (a fresh `(make-map)`), which is exactly the
+;; closed empty record.
+(def xa-gtrec-empty-builder-p (t1 subst)
+  (and (pairp t1) (equal (car t1) "m") (equal (nth 1 t1) "map") (equal (xa-list-len (nth 2 t1)) 2)
+    (xa-gtrec-open-or-any-p (xa-gtyp-deref (nth 0 (nth 2 t1)) subst))
+    (xa-gtrec-open-or-any-p (xa-gtyp-deref (nth 1 (nth 2 t1)) subst))))
+
+;; Non-record actual against an expected record nested inside a type: an empty builder is the closed empty record;
+;; anything else (a bare or typed map) proves no key and is rejected. A bare `map` is accepted only at a top-level
+;; guarded boundary (`xa-gtrec-map-boundary-p`, from `xa-gtyp-unify-one`).
+(def xa-gtrec-unify-mr (t1 t2 rem subst n)
+  (cond
+    ((xa-gtrec-empty-builder-p t1 subst)
+     (xa-gtrec-unify-rr (list nil nil nil " rec-lit") (xa-gtrec-flat t2 subst) rem subst n))
+    (t (cons nil subst))))
+
+;; Entry of `xa-gtyp-unify-loop-n` when either side is a record (`t1` actual, `t2` expected, both dereferenced).
+(def xa-gtrec-unify (t1 t2 rem subst n)
+  (cond
+    ((and (xa-gtrec-term-p t1) (xa-gtrec-term-p t2))
+     (xa-gtrec-unify-rr (xa-gtrec-flat t1 subst) (xa-gtrec-flat t2 subst) rem subst n))
+    ((xa-gtrec-term-p t1) (xa-gtrec-unify-rm t1 t2 rem subst n))
+    (t (xa-gtrec-unify-mr t1 t2 rem subst n))))
+
+;; Key-paired children of two record terms for the any-against-claim walk (`xa-gtyp-any-claim-push`): records of
+;; different shapes pair field types by key, never by position, and share their row slots.
+(def xa-gtrec-claim-pairs (a b rem)
+  (let* ((va (xa-gtrec-view a))
+         (vb (xa-gtrec-view b))
+         (c (xa-gtrec-cmp (nth 0 va) (nth 0 vb) t nil nil nil))
+         (rows (if (and (not (null (nth 2 va))) (not (null (nth 2 vb)))) (cons (cons (nth 2 va) (nth 2 vb)) rem) rem)))
+    (xa-gtrec-push-pairs (nth 1 c) rows)))
+
+;; Invariant (`(pid ...)`) equality of two records: same keys, requiredness and openness, identical row, field
+;; types compared pairwise; returns the extended worklist or `'fail`. The mode leaf is ignored, so a literal record
+;; meets the same declared record.
+(def xa-gtrec-inv-eq-push (a b subst rem)
+  (let* ((fa (xa-gtrec-flat a subst))
+         (fb (xa-gtrec-flat b subst))
+         (c (xa-gtrec-cmp (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fb) t nil nil nil))
+         (ra (xa-gtrec-f-row fa))
+         (rb (xa-gtrec-f-row fb)))
+    (if (and (nth 0 c) (null (nth 2 c)) (null (nth 3 c))
+             (equal (xa-gtrec-f-open fa) (xa-gtrec-f-open fb))
+             (xa-gtrec-req-eq-p (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fb))
+             (or (equal ra rb) (and (pairp ra) (equal (car ra) "uv")) (and (pairp rb) (equal (car rb) "uv"))))
+      (xa-gtrec-push-pairs (nth 1 c) rem)
+      'fail)))
+
+;; True when two key-equal sorted field lists agree on requiredness.
+(def xa-gtrec-req-eq-p (as bs)
+  (cond
+    ((or (null as) (null bs)) t)
+    ((not (equal (null (nth 1 (car as))) (null (nth 1 (car bs))))) nil)
+    (t (xa-gtrec-req-eq-p (cdr as) (cdr bs)))))
+
+;; Explicit-stack test that a type holds a record somewhere an unchecked value would forge it: a record with a
+;; named row (at any depth, even directly at a guarded boundary), or any record nested inside a container (whose
+;; shallow guard never checks elements, length-indexed vectors included) or returned by a function type (a `functionp`
+;; guard never checks results). `(? record)` at the top keeps the boundary guard and is allowed, and a `(pid M)` holds
+;; no message value (its senders are checked), so it is not a container here.
+(def xa-gtrec-cast-bad-loop (stk subst n)
+  (if (or (null stk) (> n 4096))
+    nil
+    (let* ((t0 (xa-gtyp-deref (car (car stk)) subst))
+           (inside (cdr (car stk)))
+           (rem (cdr stk)))
+      (cond
+        ((xa-gtrec-term-p t0)
+         (let ((fv (xa-gtrec-flat t0 subst)))
+           (if (or inside (xa-gtrec-row-var-p (nth 2 (xa-gtrec-view t0))) (not (null (xa-gtrec-f-row fv))))
+             t
+             (xa-gtrec-cast-bad-loop (xa-gtrec-push-inside (xa-gtrec-field-types (xa-gtrec-f-fields fv) nil) nil rem) subst (+ n 1)))))
+        ((and (pairp t0) (equal (car t0) "?")) (xa-gtrec-cast-bad-loop (cons (cons (nth 1 t0) inside) rem) subst (+ n 1)))
+        ((and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pid")) (xa-gtrec-cast-bad-loop rem subst (+ n 1)))
+        ((and (pairp t0) (equal (car t0) "vn")) (xa-gtrec-cast-bad-loop (cons (cons (nth 2 t0) t) rem) subst (+ n 1)))
+        ((and (pairp t0) (equal (car t0) "fn")) (xa-gtrec-cast-bad-loop (cons (cons (nth 2 t0) t) rem) subst (+ n 1)))
+        ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "m") (equal (car t0) "h")))
+         (xa-gtrec-cast-bad-loop (xa-gtrec-push-inside (if (equal (car t0) "h") (xa-gtyp-het-elems t0) (nth 2 t0)) t rem)
+           subst (+ n 1)))
+        ((and (pairp t0) (or (equal (car t0) "or") (equal (car t0) "values")))
+         (xa-gtrec-cast-bad-loop (xa-gtrec-push-inside (nth 1 t0) inside rem) subst (+ n 1)))
+        (t (xa-gtrec-cast-bad-loop rem subst (+ n 1)))))))
+
+;; True when a record's row slot holds a row variable term (instantiated or rigid), whatever it is bound to: the
+;; cast checks run after an unknown actual already bound open variables to `any`.
+(def xa-gtrec-row-var-p (row)
+  (and (pairp row) (or (equal (car row) "uv") (equal (car row) "tp"))))
+
+;; Pushes each type of `xs` with the inside-container flag.
+(def xa-gtrec-push-inside (xs inside rem)
+  (if (null (pairp xs)) rem (xa-gtrec-push-inside (cdr xs) inside (cons (cons (car xs) inside) rem))))
+
+;; True when no unknown value may be cast to `t2` even at a guarded boundary (a named row, or a record nested in
+;; a container); joined into `xa-gtyp-eff-cast-bad-p`.
+(def xa-gtrec-cast-bad-p (t2 subst)
+  (xa-gtrec-cast-bad-loop (list (cons t2 nil)) subst 0))
+
+;; True when a declared type holds a record at the top (directly, nullable, or as a union member), the binder
+;; positions that reject an implicit cast.
+(def xa-gtrec-top-rec-p (declt subst)
+  (xa-gtrec-top-any-p (list declt) subst 'rec 0))
+
+;; Explicit-stack test that some member of the types in `stk`, looking through `?` and `or`, is a record (`what`
+;; `'rec`) or an unchecked map-like actual (`'unchecked`: unknown, bare `map`, or a typed/inferred map).
+(def xa-gtrec-top-any-p (stk subst what n)
+  (if (or (null stk) (> n 256))
+    nil
+    (let ((d (xa-gtyp-deref (car stk) subst)))
+      (cond
+        ((and (eq what 'rec) (xa-gtrec-term-p d)) t)
+        ((and (eq what 'unchecked)
+              (or (null d) (equal d "map")
+                  (and (pairp d) (or (equal (car d) "g") (equal (car d) "m")) (equal (nth 1 d) "map"))))
+         t)
+        ((and (pairp d) (equal (car d) "?")) (xa-gtrec-top-any-p (cons (nth 1 d) (cdr stk)) subst what (+ n 1)))
+        ((xa-gtyp-or-p d) (xa-gtrec-top-any-p (xa-append-fast (nth 1 d) (cdr stk)) subst what (+ n 1)))
+        (t (xa-gtrec-top-any-p (cdr stk) subst what (+ n 1)))))))
+
+;; True when a bare `map` (or `(? map)`) actual meets a record (or `(? record)`) at a top-level guarded boundary
+;; (parameter, return or struct field): the runtime predicate checks it, so the gradual cast is allowed there.
+(def xa-gtrec-map-boundary-p (t1 t2 subst)
+  (let ((d1 (xa-gtyp-deref t1 subst))
+        (d2 (xa-gtyp-deref t2 subst)))
+    (and (or (equal d1 "map") (and (pairp d1) (equal (car d1) "?") (equal (xa-gtyp-deref (nth 1 d1) subst) "map")))
+         (or (xa-gtrec-term-p d2) (and (pairp d2) (equal (car d2) "?") (xa-gtrec-term-p (xa-gtyp-deref (nth 1 d2) subst))))
+         (null (xa-gtyp-eff-cast-bad-p d2 subst)))))
+
+;; True for an actual a record binder cannot accept without a runtime guard: unknown, a bare `map`, or a typed or
+;; inferred non-record map, also as a nullable or union member.
+(def xa-gtrec-uncheck-actual-p (cval subst)
+  (or (null (xa-gtyp-deref cval subst)) (xa-gtrec-top-any-p (list cval) subst 'unchecked 0)))
+
+;; Rejects an implicit cast of an unchecked value into a record at an unguarded binder (`let`, `bind`, `setq`):
+;; only parameters, returns and struct fields carry the runtime guard a cast needs.
+(def xa-gtrec-chk-binder-cast (cval declt subst what)
+  (if (and (xa-gtrec-top-rec-p declt subst) (xa-gtrec-uncheck-actual-p cval subst))
+    (error (cat "Type error: cannot cast an untyped value into (record ...) at a " (cat what "; pass it through a typed function parameter")))
+    t))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 4: joins
+;;; ---------------------------------------------------------------------------
+
+;; Joins the fields of two closed records: union of keys, a key on one side only (or optional on either) optional,
+;; field types joined. Returns `(fields . dyn)`.
+(def xa-gtrec-join-closed (as bs dyn strict-p acc)
+  (cond
+    ((and (null as) (null bs)) (cons (reverse acc) dyn))
+    ((or (null bs) (and (not (null as)) (xa-rec-str-lt (car (car as)) (car (car bs)))))
+     (xa-gtrec-join-closed (cdr as) bs dyn strict-p (cons (list (car (car as)) nil (nth 2 (car as))) acc)))
+    ((or (null as) (xa-rec-str-lt (car (car bs)) (car (car as))))
+     (xa-gtrec-join-closed as (cdr bs) dyn strict-p (cons (list (car (car bs)) nil (nth 2 (car bs))) acc)))
+    (t
+     (let ((jr (xa-gtyp-join2-strict (nth 2 (car as)) (nth 2 (car bs)) dyn strict-p)))
+       (xa-gtrec-join-closed (cdr as) (cdr bs) (cdr jr) strict-p
+         (cons (list (car (car as)) (if (and (nth 1 (car as)) (nth 1 (car bs))) t nil) (car jr)) acc))))))
+
+;; Joins the common explicit keys of two records with an open side (keys on one side only drop into the open tail).
+(def xa-gtrec-join-common (as bs dyn strict-p acc)
+  (cond
+    ((or (null as) (null bs)) (cons (reverse acc) dyn))
+    ((xa-rec-str-lt (car (car as)) (car (car bs))) (xa-gtrec-join-common (cdr as) bs dyn strict-p acc))
+    ((xa-rec-str-lt (car (car bs)) (car (car as))) (xa-gtrec-join-common as (cdr bs) dyn strict-p acc))
+    (t
+     (let ((jr (xa-gtyp-join2-strict (nth 2 (car as)) (nth 2 (car bs)) dyn strict-p)))
+       (xa-gtrec-join-common (cdr as) (cdr bs) (cdr jr) strict-p
+         (cons (list (car (car as)) (if (and (nth 1 (car as)) (nth 1 (car bs))) t nil) (car jr)) acc))))))
+
+;; Join of two records (Section 4.3): closed with closed over the union of keys; with an open side over the common
+;; keys, keeping a row only when both rows are the same variable and no key was dropped (a dropped key would let the
+;; shared row later claim it at another type). Mode is rigid iff both are rigid. Never fails.
+(def xa-gtrec-join-rr (d1 d2 dyn strict-p)
+  (let* ((f1 (xa-gtrec-flat d1 (car dyn)))
+         (f2 (xa-gtrec-flat d2 (car dyn)))
+         (mode (if (and (xa-gtrec-f-rigid-p f1) (xa-gtrec-f-rigid-p f2)) (xa-gtrec-rigid) (xa-gtrec-lit))))
+    (if (and (null (xa-gtrec-f-open f1)) (null (xa-gtrec-f-open f2)))
+      (let ((jr (xa-gtrec-join-closed (xa-gtrec-f-fields f1) (xa-gtrec-f-fields f2) dyn strict-p nil)))
+        (cons (xa-gtrec-mk (car jr) nil nil mode) (cdr jr)))
+      (let* ((jr (xa-gtrec-join-common (xa-gtrec-f-fields f1) (xa-gtrec-f-fields f2) dyn strict-p nil))
+             (r1 (xa-gtrec-f-row f1))
+             (nj (xa-list-len (car jr)))
+             (row (if (and (not (null r1)) (equal r1 (xa-gtrec-f-row f2))
+                           (equal nj (xa-list-len (xa-gtrec-f-fields f1))) (equal nj (xa-list-len (xa-gtrec-f-fields f2))))
+                    r1
+                    nil)))
+        (cons (xa-gtrec-mk (car jr) t row mode) (cdr jr))))))
+
+;; Join of a record with any other type: two records join structurally; a record with a map widens to bare `map`;
+;; with a closed union it joins into the union (as does a record whose fields make a negative effect claim, which
+;; widening would erase); anything else is gradual `any`, exactly as the map literal a record
+;; literal replaces joined before Wave-T15 (so `(if c 'streamed (map ':streamed t))` keeps compiling).
+(def xa-gtrec-join (d1 d2 dyn strict-p)
+  (cond
+    ((and (xa-gtrec-term-p d1) (xa-gtrec-term-p d2)) (xa-gtrec-join-rr d1 d2 dyn strict-p))
+    ((xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat (if (xa-gtrec-term-p d1) d1 d2) (car dyn))) (car dyn))
+     (cons (xa-gtyp-mk-or-in (list d1 d2) (car dyn)) dyn))
+    ((or (equal d1 "map") (equal d2 "map")) (cons "map" dyn))
+    ((or (and (pairp d1) (or (equal (car d1) "g") (equal (car d1) "m")) (equal (nth 1 d1) "map"))
+         (and (pairp d2) (or (equal (car d2) "g") (equal (car d2) "m")) (equal (nth 1 d2) "map")))
+     (cons "map" dyn))
+    ((or (xa-gtyp-or-p d1) (xa-gtyp-or-p d2)) (cons (xa-gtyp-mk-or-in (list d1 d2) (car dyn)) dyn))
+    (t (cons nil dyn))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 5: literal inference and operation typing
+;;; ---------------------------------------------------------------------------
+
+;; Record operation a (builtin-resolved) call name denotes, or nil.
+(def xa-gtrec-op-name (hn)
+  (cond
+    ((xa-str-in hn "get" "map-get") "get")
+    ((xa-str-in hn "get-or" "map-get-or") "get-or")
+    ((xa-str-in hn "has" "map-has") "has")
+    ((xa-str-in hn "put" "map-put") "put")
+    ((xa-str-in hn "del" "map-del") "del")
+    ((xa-str-in hn "len" "map-len") "len")
+    ((equal hn "map-keys") "keys")
+    ((equal hn "map-merge") "merge")
+    (t nil)))
+
+;; Arity each record operation takes.
+(def xa-gtrec-op-arity (op)
+  (cond
+    ((xa-str-in op "get" "has" "del" "merge") 2)
+    ((xa-str-in op "get-or" "put") 3)
+    (t 1)))
+
+;; Keyword name a key's type pins (`"sym::host"` -> `":host"`), else nil.
+(def xa-gtrec-key-lit (kt subst)
+  (let ((d (xa-gtyp-deref kt subst)))
+    (if (and (xa-sym-lit-p d) (> (len (xa-sym-lit-name d)) 1) (equal (at (xa-sym-lit-name d) 0) 58))
+      (xa-sym-lit-name d)
+      nil)))
+
+;; True for an empty map literal `(make-map)` / `(map)` (unshadowed spelling), the start of a literal chain.
+(def xa-gtrec-empty-map-expr-p (e)
+  (and (pairp e) (null (cdr e)) (symbolp (car e)) (xa-str-in (xa-bi-name (str (car e))) "make-map" "map")))
+
+;; True when a call is a record operation site: a record operation of the right arity whose map argument is a
+;; record, or the first `put` of a keyword-key literal chain. `user-p` marks a user definition of the name.
+(def xa-gtrec-op-site-p (hn argc args_orig arg_vals user-p subst)
+  (let ((op (xa-gtrec-op-name (xa-bi-name hn))))
+    (and (not (null op)) (null user-p) (equal argc (xa-gtrec-op-arity op))
+      (or (xa-gtrec-term-p (xa-gtyp-deref (car arg_vals) subst))
+          (and (equal op "merge") (xa-gtrec-term-p (xa-gtyp-deref (nth 1 arg_vals) subst)))
+          (and (equal op "put") (pairp args_orig) (xa-gtrec-empty-map-expr-p (car args_orig))
+               (not (null (xa-gtrec-key-lit (nth 1 arg_vals) subst))))))))
+
+;; Raises a record diagnostic inside function `fn`.
+(def xa-gtrec-err (state msg)
+  (error (cat "Type error in " (cat (vec-ref state 0) (cat ": " msg)))))
+
+;; `record has no key :k (declared keys: ...)`.
+(def xa-gtrec-no-key (state k fields)
+  (xa-gtrec-err state
+    (cat "record has no key " (cat k (cat " (declared keys: " (cat (xa-rec-join-keys (xa-rec-field-keys fields nil) "") ")"))))))
+
+;; Value type of a field read: the field type, nullable when the key is optional.
+(def xa-gtrec-read-type (f)
+  (if (nth 1 f) (nth 2 f) (xa-gtyp-mk-opt (nth 2 f))))
+
+;; Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
+(def xa-gtrec-join-all (fields acc dyn)
+  (cond
+    ((null fields) (cons (if (eq acc 'none) "nil" acc) dyn))
+    ((eq acc 'none) (xa-gtrec-join-all (cdr fields) (nth 2 (car fields)) dyn))
+    (t (let ((jr (xa-gtyp-join2-strict acc (nth 2 (car fields)) dyn nil)))
+         (xa-gtrec-join-all (cdr fields) (car jr) (cdr jr))))))
+
+;; Keyword names of a closed union of keyword singletons (`(or ':a ':b)`), else nil.
+(def xa-gtrec-key-union (kt subst)
+  (let* ((d (xa-gtyp-deref kt subst))
+         (ms (xa-sym-members-gen d)))
+    (if (and (xa-gtyp-or-p d) (pairp ms)) (xa-gtrec-lit-names ms nil) nil)))
+
+;; Names of singleton members.
+(def xa-gtrec-lit-names (ms acc)
+  (if (null ms) (reverse acc) (xa-gtrec-lit-names (cdr ms) (cons (xa-sym-lit-name (car ms)) acc))))
+
+;; `get` over a union of keys: the join of the named fields' read types; an undeclared member is an error on a
+;; rigid record and contributes `nil` on a literal one.
+(def xa-gtrec-get-union (ks fv acc state dyn)
+  (if (null ks)
+    (cons (if (eq acc 'none) "nil" acc) dyn)
+    (let* ((f (xa-gtrec-field (xa-gtrec-f-fields fv) (car ks)))
+           (tp (cond
+                 ((not (null f)) (xa-gtrec-read-type f))
+                 ((xa-gtrec-f-rigid-p fv) (xa-gtrec-no-key state (car ks) (xa-gtrec-f-fields fv)))
+                 (t "nil")))
+           (jr (if (eq acc 'none) (cons tp dyn) (xa-gtyp-join2-strict acc tp dyn t))))
+      (xa-gtrec-get-union (cdr ks) fv (car jr) state (cdr jr)))))
+
+;; Types `(get r k)` (Section 4.4).
+(def xa-gtrec-op-get (fv kt state dyn)
+  (let* ((k (xa-gtrec-key-lit kt (car dyn)))
+         (ks (if (null k) (xa-gtrec-key-union kt (car dyn)) nil))
+         (fs (xa-gtrec-f-fields fv)))
+    (cond
+      ((not (null k))
+       (let ((f (xa-gtrec-field fs k)))
+         (cond
+           ((not (null f)) (cons (xa-gtrec-read-type f) dyn))
+           ((xa-gtrec-f-rigid-p fv) (xa-gtrec-no-key state k fs))
+           (t (cons "nil" dyn)))))
+      ((not (null ks)) (xa-gtrec-get-union ks fv 'none state dyn))
+      ((and (xa-gtrec-f-open fv) (vec-ref state 10))
+       (xa-gtrec-err state "dynamic-key read of an open record is any, rejected under --strict-types"))
+      ((xa-gtrec-f-open fv) (cons nil dyn))
+      (t (let ((jr (xa-gtrec-join-all fs 'none dyn)))
+           (cons (xa-gtyp-mk-opt (car jr)) (cdr jr)))))))
+
+;; Checks that a value of type `vt` fits field type `ft`, returning the updated dyn or nil. `put` and `get-or` carry
+;; no runtime guard, so an unchecked value never fits a record-typed field, and an unknown one never fits a type
+;; making an effect claim, a named row or a record inside a container (`xa-gtyp-eff-cast-bad-p`).
+(def xa-gtrec-fits (vt ft dyn)
+  (let ((d (xa-gtyp-deref vt (car dyn))))
+    (cond
+      ((equal d "__err__") dyn)
+      ((and (xa-gtrec-top-rec-p ft (car dyn)) (xa-gtrec-uncheck-actual-p vt (car dyn))) nil)
+      ((null d) (if (xa-gtyp-eff-cast-bad-p ft (car dyn)) nil dyn))
+      (t (let ((ur (xa-gtyp-compat-one vt ft dyn)))
+           (if (car ur) (cdr ur) nil))))))
+
+;; Types `(get-or r k d)` (Section 4.4): presence-based, the default must fit the field's type on a declared record;
+;; on an inferred literal record (pre-Wave-T15 map code such as a `'not-found` sentinel) the two types join.
+(def xa-gtrec-op-get-or (fv kt dt state dyn)
+  (let* ((k (xa-gtrec-key-lit kt (car dyn)))
+         (fs (xa-gtrec-f-fields fv))
+         (dd (xa-gtyp-deref dt (car dyn))))
+    (cond
+      ((and (null k) (xa-gtrec-f-open fv) (vec-ref state 10))
+       (xa-gtrec-err state "dynamic-key read of an open record is any, rejected under --strict-types"))
+      ((null k)
+       (if (xa-gtrec-f-open fv) (cons nil dyn) (xa-gtrec-join-all fs dt dyn)))
+      ((null (xa-gtrec-field fs k))
+       (if (xa-gtrec-f-rigid-p fv) (xa-gtrec-no-key state k fs) (cons dt dyn)))
+      (t
+       (let* ((f (xa-gtrec-field fs k))
+              (ft (nth 2 f))
+              (fit (if (equal dd "nil") dyn (xa-gtrec-fits dt ft dyn))))
+         (cond
+           ((and (null (nth 1 f)) (xa-gtyp-ja-wash-p dt ft (car dyn)))
+            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
+           ((and (null fit) (null (xa-gtrec-f-rigid-p fv)) (null (xa-gtyp-eff-cast-bad-p ft (car dyn))))
+            (xa-gtyp-join2-strict (xa-gtrec-read-type f) dt dyn nil))
+           ((null fit)
+            (xa-gtrec-err state (cat "default for record key " (cat k (cat " expects " (cat (xa-gtyp-fmt-eval ft (car dyn) nil)
+              (cat ", got " (xa-gtyp-fmt-eval dt (car dyn) nil))))))))
+           ((and (equal dd "nil") (null (nth 1 f))) (cons (xa-gtyp-mk-opt ft) fit))
+           (t (cons ft fit))))))))
+
+;; `record key :k expects T, got V`.
+(def xa-gtrec-bad-val (state k ft vt subst)
+  (xa-gtrec-err state
+    (cat "record key " (cat k (cat " expects " (cat (xa-gtyp-fmt-eval ft subst nil) (cat ", got " (xa-gtyp-fmt-eval vt subst nil))))))))
+
+;; Checks `put` of value type `vt` into every named key of a rigid record (a literal or a union key).
+(def xa-gtrec-put-rigid-keys (ks fv vt state dyn)
+  (if (null ks)
+    dyn
+    (let ((f (xa-gtrec-field (xa-gtrec-f-fields fv) (car ks))))
+      (if (null f)
+        (xa-gtrec-no-key state (car ks) (xa-gtrec-f-fields fv))
+        (let ((d1 (xa-gtrec-fits vt (nth 2 f) dyn)))
+          (if (null d1)
+            (xa-gtrec-bad-val state (car ks) (nth 2 f) vt (car dyn))
+            (xa-gtrec-put-rigid-keys (cdr ks) fv vt state d1)))))))
+
+;; Map type a literal record widens to once a non-literal key is written: `(map (K join sym) (V join fields))`.
+(def xa-gtrec-widen-map (fs kt vt dyn)
+  (if (xa-gtrec-neg-claim-p fs (car dyn))
+    (error "Type error: a record whose fields make a negative effect claim cannot widen to a map")
+    (let* ((jk (xa-gtyp-join2-strict kt "sym" dyn nil))
+           (jv (if (eq vt 'none) (xa-gtrec-join-all fs 'none (cdr jk)) (xa-gtrec-join-all fs vt (cdr jk)))))
+      (cons (list "g" "map" (list (car jk) (car jv))) (cdr jv)))))
+
+;; Types `(put r k v)` (Section 4.4): rigid records keep their type and check the value; literal records grow or
+;; replace the field; a non-literal key widens a literal record to a map.
+(def xa-gtrec-op-put (t0 fv kt vt state dyn)
+  (let* ((k (xa-gtrec-key-lit kt (car dyn)))
+         (ks (if (null k) (xa-gtrec-key-union kt (car dyn)) (list k)))
+         (pv (xa-gtyp-primary-type vt (car dyn))))
+    (cond
+      ((xa-gtrec-f-rigid-p fv)
+       (if (null ks)
+         (xa-gtrec-err state (cat "put on a record needs a declared key, got " (xa-gtyp-fmt-eval kt (car dyn) nil)))
+         (cons (xa-gtyp-resolve-eval t0 (car dyn) nil) (xa-gtrec-put-rigid-keys ks fv pv state dyn))))
+      ((not (null k))
+       (cons (xa-gtrec-mk (xa-gtrec-field-put (xa-gtrec-f-fields fv) k t pv nil) (nth 1 fv) (nth 2 fv) (nth 3 fv)) dyn))
+      (t (xa-gtrec-widen-map (xa-gtrec-f-fields fv) kt pv dyn)))))
+
+;; Types `(del r k)` (Section 4.4): a rigid record may drop only an optional declared key; a literal record removes
+;; the field functionally.
+(def xa-gtrec-op-del (t0 fv kt state dyn)
+  (let* ((k (xa-gtrec-key-lit kt (car dyn)))
+         (fs (xa-gtrec-f-fields fv))
+         (f (if (null k) nil (xa-gtrec-field fs k))))
+    (cond
+      ((and (null k) (xa-gtrec-f-rigid-p fv))
+       (xa-gtrec-err state (cat "del on a record needs a declared key, got " (xa-gtyp-fmt-eval kt (car dyn) nil))))
+      ((null k) (xa-gtrec-widen-map fs kt 'none dyn))
+      ((and (null f) (xa-gtrec-f-rigid-p fv)) (xa-gtrec-no-key state k fs))
+      ((null f) (cons t0 dyn))
+      ((and (xa-gtrec-f-rigid-p fv) (eq (nth 1 f) 'has))
+       (cons (xa-gtrec-mk (xa-gtrec-field-put fs k nil (nth 2 f) nil) (nth 1 fv) (nth 2 fv) (nth 3 fv)) dyn))
+      ((xa-gtrec-f-rigid-p fv)
+       (if (nth 1 f)
+         (xa-gtrec-err state (cat "cannot delete required record key " k))
+         (cons (xa-gtyp-resolve-eval t0 (car dyn) nil) dyn)))
+      (t (cons (xa-gtrec-mk (xa-gtrec-field-del fs k nil) (nth 1 fv) (nth 2 fv) (nth 3 fv)) dyn)))))
+
+;; Singleton key types of a field list.
+(def xa-gtrec-key-types (fields acc)
+  (if (null fields) (reverse acc) (xa-gtrec-key-types (cdr fields) (cons (xa-sym-mk (car (car fields))) acc))))
+
+;; Types `(map-keys r)`: a closed record lists the closed union of its keys (marked inferred for a literal record,
+;; so the Wave-T12 open-dispatch rule applies under a catch-all); an open record lists `any`.
+(def xa-gtrec-op-keys (fv dyn)
+  (cond
+    ((xa-gtrec-f-open fv) (cons (list "g" "list" (list nil)) dyn))
+    ((null (xa-gtrec-f-fields fv)) (cons "nil" dyn))
+    (t (cons (list "g" "list" (list (xa-gtyp-mk-or-k (xa-gtrec-key-types (xa-gtrec-f-fields fv) nil)
+                                     (if (xa-gtrec-f-rigid-p fv) nil 'inf))))
+         dyn))))
+
+;; Merges two closed records' fields (Section 4.4): a key in one side keeps that side's field; in both with a
+;; required right field takes the right field; with an optional right field joins both value types and is
+;; required iff it is required in either input.
+(def xa-gtrec-merge-closed (as bs dyn acc)
+  (cond
+    ((and (null as) (null bs)) (cons (reverse acc) dyn))
+    ((or (null bs) (and (not (null as)) (xa-rec-str-lt (car (car as)) (car (car bs)))))
+     (xa-gtrec-merge-closed (cdr as) bs dyn (cons (car as) acc)))
+    ((or (null as) (xa-rec-str-lt (car (car bs)) (car (car as))))
+     (xa-gtrec-merge-closed as (cdr bs) dyn (cons (car bs) acc)))
+    ((nth 1 (car bs)) (xa-gtrec-merge-closed (cdr as) (cdr bs) dyn (cons (car bs) acc)))
+    (t
+     (let ((jr (xa-gtyp-join2-strict (nth 2 (car as)) (nth 2 (car bs)) dyn t)))
+       (xa-gtrec-merge-closed (cdr as) (cdr bs) (cdr jr)
+         (cons (list (car (car as)) (nth 1 (car as)) (car jr)) acc))))))
+
+;; Types `(map-merge r1 r2)`: two closed records merge per key; anything else widens to `map`.
+(def xa-gtrec-op-merge (t1 t2 dyn)
+  (let ((d1 (xa-gtyp-deref t1 (car dyn)))
+        (d2 (xa-gtyp-deref t2 (car dyn))))
+    (if (and (xa-gtrec-term-p d1) (xa-gtrec-term-p d2)
+             (null (xa-gtrec-f-open (xa-gtrec-flat d1 (car dyn)))) (null (xa-gtrec-f-open (xa-gtrec-flat d2 (car dyn)))))
+      (let* ((f1 (xa-gtrec-flat d1 (car dyn)))
+             (f2 (xa-gtrec-flat d2 (car dyn)))
+             (mr (xa-gtrec-merge-closed (xa-gtrec-f-fields f1) (xa-gtrec-f-fields f2) dyn nil)))
+        (cons (xa-gtrec-mk (car mr) nil nil
+                (if (and (xa-gtrec-f-rigid-p f1) (xa-gtrec-f-rigid-p f2)) (xa-gtrec-rigid) (xa-gtrec-lit)))
+          (cdr mr)))
+      (xa-gtrec-merge-widen d1 d2 dyn))))
+
+;; `map-merge` result that widens to `map`; a record operand whose fields make a negative effect claim refuses.
+(def xa-gtrec-merge-widen (d1 d2 dyn)
+  (if (or (and (xa-gtrec-term-p d1) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat d1 (car dyn))) (car dyn)))
+          (and (xa-gtrec-term-p d2) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat d2 (car dyn))) (car dyn))))
+    (error "Type error: a record whose fields make a negative effect claim cannot widen to a map")
+    (cons "map" dyn)))
+
+;; Type a unification variable binds to for actual `t1`: a closed literal record (inferred from `(map ':k v ...)`)
+;; widens to `(map sym V)` like the map literal it replaces, so generic code over keyword maps (`(pick (map ':a 1)
+;; (map ':b 2))`, a fold accumulator) keeps typing as before Wave-T15; declared records and negative claims stay.
+(def xa-gtrec-bind-widen (t1 subst)
+  (if (null (xa-gtrec-term-p t1))
+    t1
+    (let ((fv (xa-gtrec-flat t1 subst)))
+      (if (or (xa-gtrec-f-rigid-p fv) (xa-gtrec-f-open fv) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields fv) subst))
+        t1
+        (let ((ct (xa-gtrec-common-type (xa-gtrec-f-fields fv) subst 'none)))
+          (list "g" "map" (list "sym" (if (eq ct 'none) nil ct))))))))
+
+;; Types a record operation site (`xa-gtrec-op-site-p`); returns `(type . dyn)`. The first `put` of a literal
+;; chain `(map ':k v ...)` starts a closed literal record.
+(def xa-gtrec-op (hn args_orig arg_vals state dyn)
+  (let* ((op (xa-gtrec-op-name (xa-bi-name hn)))
+         (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+    (cond
+      ((equal op "merge") (xa-gtrec-op-merge (nth 0 arg_vals) (nth 1 arg_vals) dyn))
+      ((and (equal op "put") (null (xa-gtrec-term-p t0)))
+       (cons (xa-gtrec-mk (list (list (xa-gtrec-key-lit (nth 1 arg_vals) (car dyn)) t
+                                  (xa-gtyp-primary-type (nth 2 arg_vals) (car dyn))))
+               nil nil (xa-gtrec-lit))
+         dyn))
+      (t
+       (let ((fv (xa-gtrec-flat t0 (car dyn))))
+         (cond
+           ((equal op "get") (xa-gtrec-op-get fv (nth 1 arg_vals) state dyn))
+           ((equal op "get-or") (xa-gtrec-op-get-or fv (nth 1 arg_vals) (nth 2 arg_vals) state dyn))
+           ((equal op "has") (cons "bool" dyn))
+           ((equal op "put") (xa-gtrec-op-put t0 fv (nth 1 arg_vals) (nth 2 arg_vals) state dyn))
+           ((equal op "del") (xa-gtrec-op-del t0 fv (nth 1 arg_vals) state dyn))
+           ((equal op "len") (cons "i64" dyn))
+           (t (xa-gtrec-op-keys fv dyn))))))))
+
+;; `has` narrowing (Section 4.4.1): in the true branch of `(has r ':k)` on a local record `r`, an optional `:k`
+;; becomes required (tagged `'has`, so `del` may still drop it). Returns the narrowed type, or nil when nothing narrows.
+(def xa-gtrec-narrow-has (cur k subst)
+  (let ((d (xa-gtyp-deref cur subst)))
+    (if (null (xa-gtrec-term-p d))
+      nil
+      (let* ((fv (xa-gtrec-flat d subst))
+             (f (xa-gtrec-field (xa-gtrec-f-fields fv) k)))
+        (if (or (null f) (nth 1 f))
+          nil
+          (xa-gtrec-mk (xa-gtrec-field-put (xa-gtrec-f-fields fv) k 'has (nth 2 f) nil) (nth 1 fv) (nth 2 fv) (nth 3 fv)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Section 6: diagnostics
+;;; ---------------------------------------------------------------------------
+
+;; Formats the fields of a record for diagnostics (`(:host str) (:timeout :opt i64)`).
+(def xa-gtrec-fmt-fields (fields subst acc)
+  (if (null fields)
+    acc
+    (let* ((f (car fields))
+           (s (cat "(" (cat (car f) (cat (if (nth 1 f) " " " :opt ") (cat (xa-gtyp-fmt-eval (nth 2 f) subst nil) ")"))))))
+      (xa-gtrec-fmt-fields (cdr fields) subst (if (equal acc "") s (cat acc (cat " " s)))))))
+
+;; Surface spelling of a record term (`(record (:host str) (:port i64) &open)`).
+(def xa-gtrec-fmt (t0 subst)
+  (let* ((fv (xa-gtrec-flat t0 subst))
+         (body (xa-gtrec-fmt-fields (xa-gtrec-f-fields fv) subst ""))
+         (tail (cond
+                 ((not (null (xa-gtrec-f-row fv))) (cat "&open " (xa-gtrec-row-name (xa-gtrec-f-row fv))))
+                 ((xa-gtrec-f-open fv) "&open")
+                 (t ""))))
+    (cat "(record" (cat (if (equal body "") "" (cat " " body)) (cat (if (equal tail "") "" (cat " " tail)) ")")))))
+
+;; First field type mismatch between paired actual/expected field types, as a `record key :k expects ...` message.
+(def xa-gtrec-why-pairs (as es subst)
+  (cond
+    ((or (null as) (null es)) nil)
+    ((xa-rec-str-lt (car (car as)) (car (car es))) (xa-gtrec-why-pairs (cdr as) es subst))
+    ((xa-rec-str-lt (car (car es)) (car (car as))) (xa-gtrec-why-pairs as (cdr es) subst))
+    ((null (car (xa-gtyp-unify-loop (list (cons (nth 2 (car as)) (nth 2 (car es)))) subst)))
+     (or (xa-gtrec-why (nth 2 (car as)) (nth 2 (car es)) subst)
+         (cat "record key " (cat (car (car es)) (cat " expects " (cat (xa-gtyp-fmt-eval (nth 2 (car es)) subst nil)
+           (cat ", got " (xa-gtyp-fmt-eval (nth 2 (car as)) subst nil))))))))
+    (t (xa-gtrec-why-pairs (cdr as) (cdr es) subst))))
+
+;; First required expected field missing from the actual, or an optional one an open actual cannot rule out.
+(def xa-gtrec-why-missing (missing a-open)
+  (cond
+    ((null missing) nil)
+    ((nth 1 (car missing)) (cat "record is missing required key " (car (car missing))))
+    (a-open (cat "open record may hold key " (cat (car (car missing)) " at another type")))
+    (t (xa-gtrec-why-missing (cdr missing) a-open))))
+
+;; First expected required key that is only optional in the actual.
+(def xa-gtrec-why-optreq (as es)
+  (cond
+    ((or (null as) (null es)) nil)
+    ((xa-rec-str-lt (car (car as)) (car (car es))) (xa-gtrec-why-optreq (cdr as) es))
+    ((xa-rec-str-lt (car (car es)) (car (car as))) (xa-gtrec-why-optreq as (cdr es)))
+    ((and (nth 1 (car es)) (null (nth 1 (car as))))
+     (cat "optional record key " (cat (car (car as)) (cat " cannot satisfy required key " (car (car es))))))
+    (t (xa-gtrec-why-optreq (cdr as) (cdr es)))))
+
+;; Explanation of why actual record `fa` does not fit expected record `fe`, or nil.
+(def xa-gtrec-why-rr (fa fe subst)
+  (let* ((c (xa-gtrec-cmp (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fe) t nil nil nil))
+         (a-open (xa-gtrec-f-open fa)))
+    (or (xa-gtrec-why-optreq (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fe))
+        (xa-gtrec-why-missing (nth 3 c) a-open)
+        (if (and (null (xa-gtrec-f-open fe)) (pairp (nth 2 c)))
+          (cat "closed record does not accept key " (car (car (nth 2 c))))
+          nil)
+        (if (and (null (xa-gtrec-f-open fe)) a-open)
+          (cat "open record " (cat (xa-gtrec-fmt (xa-gtrec-of-flat fa) subst) " does not fit a closed record"))
+          nil)
+        (if (and (pairp (xa-gtrec-f-row fe)) (equal (car (xa-gtrec-f-row fe)) "tp") (pairp (nth 2 c)))
+          (cat "row " (cat (xa-gtrec-row-name (xa-gtrec-f-row fe)) (cat " is rigid and absorbs no key; got " (car (car (nth 2 c))))))
+          nil)
+        (xa-gtrec-why-neg-extra (nth 2 c) subst)
+        (xa-gtrec-why-pairs (xa-gtrec-f-fields fa) (xa-gtrec-f-fields fe) subst))))
+
+;; First extra actual field owing a negative effect claim, which an open expected record or row would forget.
+(def xa-gtrec-why-neg-extra (extra subst)
+  (cond
+    ((null extra) nil)
+    ((xa-gtyp-eff-claim-neg-p (nth 2 (car extra)) subst)
+     (cat "record key " (cat (car (car extra)) " carries a negative effect claim and cannot be forgotten by an open record or row")))
+    (t (xa-gtrec-why-neg-extra (cdr extra) subst))))
+
+;; Explanation of a record-related mismatch between an actual and an expected type (or nil when neither side is a
+;; record): missing / extra / optional keys, wrong field types, and maps that prove no record key.
+(def xa-gtrec-why (ta te subst)
+  (let ((a (xa-gtyp-deref ta subst))
+        (e (xa-gtyp-deref te subst)))
+    (cond
+      ((and (pairp e) (equal (car e) "?") (xa-gtrec-term-p (xa-gtyp-deref (nth 1 e) subst)))
+       (xa-gtrec-why a (nth 1 e) subst))
+      ((and (xa-gtrec-term-p a) (xa-gtrec-term-p e))
+       (xa-gtrec-why-rr (xa-gtrec-flat a subst) (xa-gtrec-flat e subst) subst))
+      ((and (xa-gtrec-term-p e) (pairp a) (or (equal (car a) "g") (equal (car a) "m")) (equal (nth 1 a) "map"))
+       (cat (xa-gtyp-fmt-eval a subst nil) (cat " does not prove the keys of " (xa-gtrec-fmt e subst))))
+      ((and (xa-gtrec-term-p a) (xa-gtrec-neg-claim-p (xa-gtrec-f-fields (xa-gtrec-flat a subst)) subst))
+       (cat "record " (cat (xa-gtrec-fmt a subst) " carries a negative effect claim and cannot widen to a map")))
+      (t nil))))
+
+;; Raises the precise record mismatch message for an actual/expected pair when one applies (prefixed by the
+;; checker's usual `Type error in <fn>:`), else returns nil so the caller raises its generic mismatch.
+(def xa-gtrec-raise-why (state ta te subst)
+  (let ((w (xa-gtrec-why ta te subst)))
+    (if (null w) nil (xa-gtrec-err state w))))
+
+;; Rebinds local `vnm` to its `has`-narrowed record type in `env` (unchanged when nothing narrows).
+(def xa-gtrec-narrow-has-env (vnm k env dyn)
+  (let ((hit (xa-avl-get vnm (car env))))
+    (if (null hit)
+      env
+      (let ((nt (xa-gtrec-narrow-has (cdr hit) k (car dyn))))
+        (if (null nt) env (xa-gtyp-env-put vnm nt env))))))

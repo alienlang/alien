@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; The exact ±32 KiB / ±1 MiB branch cases are in xa-be-a64-r16-branch-selftest.
+;; Keep this fixture small: it exercises emitted arithmetic, memory and branches in all four modes.
+
+;; Hold a mix of raw adjacent words across the calls in main.
+(struct r16-words (a i64) (b i64) (c i64) (d i64))
+
+;; Read both pairs using different arithmetic and independent live branch inputs.
+(def r16-mix ((w r16-words) (x i64) (y i64)) -> i64
+  (let* ((a (r16-words-a w))
+         (b (r16-words-b w))
+         (c (r16-words-c w))
+         (d (r16-words-d w))
+         (k (fx+ (fx* a x) (fxshl b 3)))
+         (l (fx- d (fx* c y))))
+    (cond
+      ((= x 0) (if (= (fxand y 4) 0) k l))
+      ((= (fxand x 8) 0) (fx+ k l))
+      (t (fx- k l)))))
+
+;; Check zero/nonzero tests, clear/set bit tests, and signed arithmetic on the same frame.
+(def main () -> (list i64)
+  (let ((w (make-r16-words -3 11 7 -13)))
+    (list (r16-mix w 0 2) (r16-mix w 0 12) (r16-mix w 5 -4) (r16-mix w 8 6))))

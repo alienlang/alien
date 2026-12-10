@@ -1,0 +1,138 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Deterministic (non-timing) companion to rt2_symbol_intern_hash_pattern.aln that runs on ALL modes
+;; including aarch64 under qemu-aarch64 and alien-eval.
+;; Verifies:
+;;   1. Pathological p6 trailing-digit family ("ab" + 6 digits, 1500 symbols > 1024 portable buckets):
+;;      exact intern identity (eq), case-folding equivalence ("AB..." == "ab..."), parse-lisp cross-path
+;;      agreement (rt_intern_buf vs rt_b_string_to_symbol), symbol-to-string round-trip, and zero false
+;;      collisions when inserted as HAMT map keys (map-len == 1500 + exact lookups).
+;;   2. Long shared-prefix family (25-byte shared prefix + trailing digits, 512 symbols) & middle-differing
+;;      shared-prefix + shared-suffix family (256 symbols): exact uniqueness and HAMT map integrity.
+;;   3. 512-byte intern buffer boundary (511/512/513/600-byte symbols sharing a 500-byte prefix):
+;;      sym vs parse-lisp |...| agreement and collision-free distinctness.
+;;   4. Deterministic FNV-1a 64-bit bucket-distribution check (zero wall-clock timing) over the p6 family
+;;      across 256 buckets: proves high occupancy (>= 220/256) and bounded max chain (<= 16).
+
+(def rep-str (s n)
+  (cond
+    ((<= n 0) "")
+    ((= n 1) s)
+    (t (let ((h (rep-str s (fxshr n 1))))
+         (if (= (fxand n 1) 1) (cat h h s) (cat h h))))))
+
+(def p6-name (pfx i)
+  (cat pfx
+       (str (mod i 10))
+       (str (mod (/ i 10) 10))
+       (str (mod (/ i 100) 10))
+       (str (mod (/ i 1000) 10))
+       (str (mod (/ i 10000) 10))
+       (str (/ i 100000))))
+
+;; Build HAMT map { (sym (p6-name "ab" i)) -> i } and verify case-folding + parse-lisp on sampled entries
+(def build-p6 (i n m ok)
+  (if (>= i n)
+    (list m ok)
+    (let* ((lo (p6-name "ab" i))
+           (up (p6-name "AB" i))
+           (s-lo (sym lo))
+           (s-up (sym up))
+           (eq1 (eq s-lo s-up))
+           (eq2 (equal (symbol-to-string s-lo) lo))
+           ;; Cross-check parse-lisp (rt_intern_buf) vs sym (rt_b_string_to_symbol) every 5th symbol
+           (eq3 (if (= (mod i 5) 0) (eq (car (parse-lisp lo)) s-lo) t))
+           (ok2 (if (and ok eq1 eq2 eq3) t nil)))
+      (build-p6 (+ i 1) n (map-put m s-lo i) ok2))))
+
+(def verify-p6 (i n m ok)
+  (if (>= i n)
+    ok
+    (let* ((s-up (sym (p6-name "AB" i)))
+           (hit (map-get m s-up)))
+      (verify-p6 (+ i 1) n m (if (and ok (equal hit i)) t nil)))))
+
+;; Long shared prefix (25 bytes) + trailing digits, and shared prefix + shared suffix
+(def build-family (i n pfx sfx m)
+  (if (>= i n)
+    m
+    (let ((s (sym (cat pfx (str i) sfx))))
+      (build-family (+ i 1) n pfx sfx (map-put m s (+ i 10000))))))
+
+(def verify-family (i n pfx sfx m ok)
+  (if (>= i n)
+    ok
+    (let* ((s (sym (cat pfx (str i) sfx)))
+           (hit (map-get m s)))
+      (verify-family (+ i 1) n pfx sfx m (if (and ok (equal hit (+ i 10000))) t nil)))))
+
+;; 512-byte intern buffer boundary check
+(def check-long-syms ()
+  (let* ((p500 (rep-str "k" 500))
+         (s511a (cat p500 "0123456789a"))
+         (s511b (cat p500 "0123456789b"))
+         (s512a (cat p500 "01234567890a"))
+         (s512b (cat p500 "01234567890b"))
+         (s513a (cat p500 "012345678901a"))
+         (s513b (cat p500 "012345678901b"))
+         (s600a (cat (rep-str "m" 599) "a"))
+         (s600b (cat (rep-str "m" 599) "b"))
+         (y511a (sym s511a)) (y511b (sym s511b))
+         (y512a (sym s512a)) (y512b (sym s512b))
+         (y513a (sym s513a)) (y513b (sym s513b))
+         (y600a (sym s600a)) (y600b (sym s600b))
+         (m (map-put (map-put (map-put (map-put
+              (map-put (map-put (map-put (map-put (make-map)
+                y511a 1) y511b 2) y512a 3) y512b 4)
+                y513a 5) y513b 6) y600a 7) y600b 8)))
+    (and (= (map-len m) 8)
+         (eq y511a (car (parse-lisp (cat "|" s511a "|"))))
+         (eq y512a (car (parse-lisp (cat "|" s512a "|"))))
+         (eq y513a (car (parse-lisp (cat "|" s513a "|"))))
+         (eq y600a (car (parse-lisp (cat "|" s600a "|"))))
+         (not (eq y511a y511b))
+         (not (eq y512a y512b))
+         (not (eq y513a y513b))
+         (not (eq y600a y600b))
+         (= (map-get m y512a) 3)
+         (= (map-get m y513b) 6)
+         (= (map-get m y600b) 8))))
+
+;; Deterministic 32-bit FNV-1a bucket-distribution check (exact integer arithmetic, zero timing)
+(def fnv32-loop (s i n h)
+  (if (>= i n)
+    h
+    (let* ((c0 (char-code-at s i))
+           (c (if (and (>= c0 65) (<= c0 90)) (+ c0 32) c0))
+           (h1 (fxand (fx* (fxxor h c) 16777619) 4294967295)))
+      (fnv32-loop s (+ i 1) n h1))))
+
+(def bkt-count-loop (i n bkts max-c)
+  (if (>= i n)
+    (list (map-len bkts) max-c)
+    (let* ((h (fnv32-loop (p6-name "ab" i) 0 8 2166136261))
+           (b (fxand h 255))
+           (prev (map-get bkts b))
+           (c (if (null prev) 1 (+ prev 1)))
+           (mc (if (> c max-c) c max-c)))
+      (bkt-count-loop (+ i 1) n (map-put bkts b c) mc))))
+
+(def mk-garbage (k acc)
+  (if (<= k 0) (len acc) (mk-garbage (- k 1) (cons k acc))))
+
+(def main ()
+  (let* ((r-p6 (build-p6 0 1500 (make-map) t))
+         (m-p6 (car r-p6))
+         ;; Trigger GC across live symbol-table buckets & HAMT maps before verification
+         (_gc (mk-garbage 4000 nil))
+         (p6-ok (and (cadr r-p6) (= (map-len m-p6) 1500) (verify-p6 0 1500 m-p6 t)))
+         (m-pfx (build-family 0 512 "shared_prefix_0123456789_" "" (make-map)))
+         (pfx-ok (and (= (map-len m-pfx) 512) (verify-family 0 512 "shared_prefix_0123456789_" "" m-pfx t)))
+         (m-mid (build-family 0 256 "pfx_01234567_" "_sfx_89abcdef" (make-map)))
+         (mid-ok (and (= (map-len m-mid) 256) (verify-family 0 256 "pfx_01234567_" "_sfx_89abcdef" m-mid t)))
+         (long-ok (and (check-long-syms)
+                       (eq (sym "t") t)
+                       (eq (sym "T") t)
+                       (not (eq (sym "a") (sym "aa")))))
+         (dist (bkt-count-loop 0 1024 (make-map) 0))
+         (dist-ok (and (>= (car dist) 220) (<= (cadr dist) 16))))
+    (list p6-ok pfx-ok mid-ok long-ok dist-ok)))

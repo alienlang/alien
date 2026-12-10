@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: Residual-based admissibility after an earlier record arm: (: m (map str i64)) after the Cfg arm.
+(type Cfg (record (:name str)))
+(def f ((v (or Cfg (map str i64)))) -> i64 (match v ((: c Cfg) (len (get c ':name))) ((: m (map str i64)) (len m))))
+(def main () (list (f (map ':name "abc")) (f (map "x" 1 "y" 2))))

@@ -1,0 +1,134 @@
+;;; bench/slp_multistore_bench.aln -- multi-store SLP and hoisted-broadcast microbenchmark (`--call main -- <kernel> [reps]`).
+;;; cmul:  in-place complex multiply by a unit phasor (two stored vectors per iteration).
+;;; rot3:  in-place rotation of (x, y) plus a scale of z with invariant coefficients (three stored vectors).
+;;; four:  four output vectors from one source with invariant offsets and scales (four stored vectors).
+;;; unr2:  a source-unrolled (4x) two-latch update of two vectors with an invariant coefficient (two lane groups).
+;;; bcast: a one-store stencil `d[i] = d[i] + k * (s[i + 1] - s[i])` whose invariant coefficient comes first.
+;;; A kernel updating several vectors returns them in a list, so each repetition copies them back into unique vectors;
+;;; KMS counts only the kernel calls (the copies run outside the timed calls), over vectors of 4096 elements.
+
+;; In-place complex multiply: (ar, ai) = (ar * br - ai * bi, ar * bi + ai * br).
+(def- cmul ((ar !f64-vec) (ai !f64-vec) (br f64-vec) (bi f64-vec) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list ar ai)
+    (let* ((xr (f64-vec-ref ar i)) (xi (f64-vec-ref ai i)) (yr (f64-vec-ref br i)) (yi (f64-vec-ref bi i)))
+      (cmul (f64-vec-set ar i (f64- (f64* xr yr) (f64* xi yi))) (f64-vec-set ai i (f64+ (f64* xr yi) (f64* xi yr)))
+            br bi (fx+ i 1) n))))
+
+;; In-place rotation by (c, s) of (x, y) and scale of z by k.
+(def- rot3 ((x !f64-vec) (y !f64-vec) (z !f64-vec) (c f64) (s f64) (k f64) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list x y z)
+    (let* ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)) (w (f64-vec-ref z i)))
+      (rot3 (f64-vec-set x i (f64- (f64* c a) (f64* s b))) (f64-vec-set y i (f64+ (f64* s a) (f64* c b)))
+            (f64-vec-set z i (f64* k w)) c s k (fx+ i 1) n))))
+
+;; Four outputs from one source: s[i] + p, s[i] * q, s[i + 1] - s[i], q * (s[i + 1] + s[i]).
+(def- four ((o1 !f64-vec) (o2 !f64-vec) (o3 !f64-vec) (o4 !f64-vec) (s f64-vec) (p f64) (q f64) (i i64) (n i64)) -> list
+  (if (fx>= i n)
+    (list o1 o2 o3 o4)
+    (let* ((a (f64-vec-ref s i)) (b (f64-vec-ref s (fx+ i 1))))
+      (four (f64-vec-set o1 i (f64+ a p)) (f64-vec-set o2 i (f64* a q)) (f64-vec-set o3 i (f64- b a))
+            (f64-vec-set o4 i (f64* q (f64+ b a))) s p q (fx+ i 1) n))))
+
+;; One lane of unr2's first output: a[k] + c * s[k].
+(defmacro unr2-lane (a s c k) `(f64+ (f64-vec-ref ,a ,k) (f64* ,c (f64-vec-ref ,s ,k))))
+
+;; Source-unrolled (4x) two-latch update: a[k] += c * s[k], b[k] = s[k] - a[k] (old a), one-lane remainder.
+(def- unr2 ((a !f64-vec) (b !f64-vec) (s f64-vec) (c f64) (k i64) (n i64)) -> list
+  (cond
+    ((fx<= (fx+ k 4) n)
+     (let* ((k1 (fx+ k 1)) (k2 (fx+ k 2)) (k3 (fx+ k 3))
+            (v0 (unr2-lane a s c k)) (v1 (unr2-lane a s c k1)) (v2 (unr2-lane a s c k2)) (v3 (unr2-lane a s c k3))
+            (w0 (f64- (f64-vec-ref s k) (f64-vec-ref a k))) (w1 (f64- (f64-vec-ref s k1) (f64-vec-ref a k1)))
+            (w2 (f64- (f64-vec-ref s k2) (f64-vec-ref a k2))) (w3 (f64- (f64-vec-ref s k3) (f64-vec-ref a k3))))
+       (unr2 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a k v0) k1 v1) k2 v2) k3 v3)
+             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set b k w0) k1 w1) k2 w2) k3 w3) s c (fx+ k 4) n)))
+    ((fx< k n)
+     (let ((v (unr2-lane a s c k)) (w (f64- (f64-vec-ref s k) (f64-vec-ref a k))))
+       (unr2 (f64-vec-set a k v) (f64-vec-set b k w) s c (fx+ k 1) n)))
+    (t (list a b))))
+
+;; One-store stencil with an invariant first operand: d[i] = d[i] + k * (s[i + 1] - s[i]).
+(def- bcast ((d !f64-vec) (s f64-vec) (k f64) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    d
+    (bcast (f64-vec-set d i (f64+ (f64-vec-ref d i) (f64* k (f64- (f64-vec-ref s (fx+ i 1)) (f64-vec-ref s i)))))
+           s k (fx+ i 1) n)))
+
+;; Vector of n values in [0, 1) from a fixed LCG with seed s.
+(def- fill ((v !f64-vec) (i i64) (n i64) (s i64)) -> !f64-vec
+  (if (fx>= i n)
+    v
+    (let ((s2 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)))
+      (fill (f64-vec-set v i (f64/ (f64 s2) 2147483648.0)) (fx+ i 1) n s2))))
+
+;; Fresh vector of n LCG values with seed s.
+(def- rnd ((n i64) (s i64)) -> !f64-vec (fill (f64-vec-make n 0.0) 0 n s))
+
+;; Sum of the lanes of v.
+(def- vsum ((v f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i (len v)) acc (vsum v (fx+ i 1) (f64+ acc (f64-vec-ref v i)))))
+
+;; Sum of the lane sums of the vectors of vs.
+(def- vsums ((vs list) (acc f64)) -> f64
+  (if (null vs) acc (vsums (cdr vs) (f64+ acc (vsum (car vs) 0 0.0)))))
+
+;; Elements [i, n) of s copied into d.
+(def- copy-into ((d !f64-vec) (s f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) d (copy-into (f64-vec-set d i (f64-vec-ref s i)) s (fx+ i 1) n)))
+
+;; Fresh unique copy of v.
+(def- clone ((v f64-vec)) -> !f64-vec (copy-into (f64-vec-make (len v) 0.0) v 0 (len v)))
+
+;; Nanoseconds since `t0` added to `acc`.
+(def- lap ((t0 i64) (acc i64)) -> i64 !io (fx+ acc (fx- (sys-time-ns) t0)))
+
+;; r repetitions of cmul on (ar, ai): returns (kernel-ns . checksum).
+(def- rep-cmul ((ar !f64-vec) (ai !f64-vec) (br f64-vec) (bi f64-vec) (r i64) (ns i64)) -> pair !io
+  (let* ((t0 (sys-time-ns)) (p (cmul ar ai br bi 0 (len br))) (ns2 (lap t0 ns)))
+    (if (fx<= r 1) (cons ns2 (vsums p 0.0)) (rep-cmul (clone (car p)) (clone (cadr p)) br bi (fx- r 1) ns2))))
+
+;; r repetitions of rot3 on (x, y, z): the rotation keeps the magnitude of (x, y) and z shrinks by 1 - 2^-40 per pass.
+(def- rep-rot3 ((x !f64-vec) (y !f64-vec) (z !f64-vec) (r i64) (ns i64)) -> pair !io
+  (let* ((n (len x)) (t0 (sys-time-ns)) (p (rot3 x y z 0.8 0.6 0.9999999999990905 0 n)) (ns2 (lap t0 ns)))
+    (if (fx<= r 1)
+      (cons ns2 (vsums p 0.0))
+      (rep-rot3 (clone (car p)) (clone (cadr p)) (clone (car (cddr p))) (fx- r 1) ns2))))
+
+;; r repetitions of four into reused outputs.
+(def- rep-four ((o1 !f64-vec) (o2 !f64-vec) (o3 !f64-vec) (o4 !f64-vec) (s f64-vec) (r i64) (ns i64)) -> pair !io
+  (let* ((n (len o1)) (t0 (sys-time-ns)) (p (four o1 o2 o3 o4 s 0.25 -1.5 0 n)) (ns2 (lap t0 ns)))
+    (if (fx<= r 1)
+      (cons ns2 (vsums p 0.0))
+      (rep-four (clone (car p)) (clone (cadr p)) (clone (car (cddr p)))
+        (clone (car (cdr (cddr p)))) s (fx- r 1) ns2))))
+
+;; r repetitions of unr2 on (a, b).
+(def- rep-unr2 ((a !f64-vec) (b !f64-vec) (s f64-vec) (r i64) (ns i64)) -> pair !io
+  (let* ((n (len a)) (t0 (sys-time-ns)) (p (unr2 a b s 0.5 0 n)) (ns2 (lap t0 ns)))
+    (if (fx<= r 1) (cons ns2 (vsums p 0.0)) (rep-unr2 (clone (car p)) (clone (cadr p)) s (fx- r 1) ns2))))
+
+;; r repetitions of bcast on d (one unique vector, so no copies).
+(def- rep-bcast ((d !f64-vec) (s f64-vec) (r i64) (ns i64)) -> pair !io
+  (let* ((n (len d)) (t0 (sys-time-ns)) ((d2 !f64-vec) (bcast d s 0.375 0 n)) (ns2 (lap t0 ns)))
+    (if (fx<= r 1) (cons ns2 (vsum d2 0 0.0)) (rep-bcast d2 s (fx- r 1) ns2))))
+
+;; Kernel `k` repeated r times over vectors of n elements: (kernel-ns . checksum).
+(def- run ((k str) (n i64) (r i64)) -> pair !io
+  (cond
+    ((equal k "cmul") (rep-cmul (rnd n 11) (rnd n 13) (f64-vec-make n 0.8) (f64-vec-make n 0.6) r 0))
+    ((equal k "rot3") (rep-rot3 (rnd n 3) (rnd n 5) (rnd n 9) r 0))
+    ((equal k "four") (rep-four (rnd n 0) (rnd n 1) (rnd n 2) (rnd n 4) (rnd (fx+ n 1) 7) r 0))
+    ((equal k "unr2") (rep-unr2 (rnd n 17) (rnd n 19) (rnd n 23) r 0))
+    (t (rep-bcast (rnd n 29) (rnd (fx+ n 1) 31) r 0))))
+
+;; CLI entry: `--call main -- <cmul|rot3|four|unr2|bcast> [reps]`; prints the kernel time and the checksum bits.
+(def main () -> i64 !io
+  (let* ((args (cli-args))
+         (k (if (pairp args) (car args) "cmul"))
+         (reps (if (and (pairp args) (pairp (cdr args))) (int (car (cdr args))) 20000))
+         (r (run k 4096 reps))
+         (ms (f64/ (f64 (car r)) 1000000.0)))
+    (print (cat "KMS=" (str ms) " kernel=" k " sum=" (str (cdr r)) " bits=" (str (f64->bits (cdr r)))))
+    0))

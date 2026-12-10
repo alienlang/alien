@@ -1,0 +1,47 @@
+;;; Shared byte readers and limits for the library compression codecs.
+(module compress_bytes
+  (export le le16 fcs64 bit-length min-size clamp-output limit-message skip-frame repeat-byte repeat-pattern)
+
+  ;; Reads a checked little-endian field of up to five bytes.
+  (def le ((s str) (p i64) (n i64)) -> i64
+    (if (fx= n 0) 0 (fxor (byte s p) (fxshl (le s (fx+ p 1) (fx- n 1)) 8))))
+
+  ;; Reads a checked 16-bit little-endian field on the match hot path.
+  (def le16 ((s str) (p i64)) -> i64
+    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+
+  ;; Saturates a checked u64 size above the string limit before allocating or narrowing it.
+  (def fcs64 ((s str) (p i64)) -> i64
+    (if (fx= (bytes-u32-at s (fx+ p 4)) 0) (bytes-u32-at s p) 67108865))
+
+  ;; Counts significant bits of a nonnegative value for bitstream markers and tables.
+  (def bit-length ((n i64)) -> i64
+    (let* ((a (if (fx>= n 4294967296) 32 0)) (x (fxshr n a))
+           (c (if (fx>= x 65536) 16 0)) (y (fxshr x c))
+           (d (if (fx>= y 256) 8 0)) (z (fxshr y d))
+           (e (if (fx>= z 16) 4 0)) (w (fxshr z e)))
+      (fx+ (fx+ (fx+ a c) (fx+ d e)) (cond ((fx>= w 8) 4) ((fx>= w 4) 3) ((fx>= w 2) 2) (t w)))))
+
+  ;; Chooses the stricter of two bounds.
+  (def min-size ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Keeps every budget inside the single-string representation limit.
+  (def clamp-output ((n i64)) -> i64 (cond ((fx< n 0) 0) (t (min-size n 67108864))))
+
+  ;; Distinguishes the runtime string ceiling from a lower caller-provided cap.
+  (def limit-message ((cap i64)) -> str
+    (if (fx= cap 67108864) "String length limit exceeded (limit 67108864 bytes)" "compression: output exceeds limit"))
+
+  ;; Skips a checked skippable-frame magic, returning -1 for a truncated payload.
+  (def skip-frame ((s str) (p i64)) -> i64
+    (if (fx> (fx+ p 8) (len s)) -1
+      (let ((end (fx+ (fx+ p 8) (bytes-u32-at s (fx+ p 4)))))
+        (if (fx> end (len s)) -1 end))))
+
+  ;; Doubles a nonempty binary pattern until the requested prefix is available.
+  (def repeat-pattern ((s str) (n i64)) -> str
+    (cond ((fx= (len s) n) s) ((fx> (len s) n) (sub s 0 n))
+          (t (repeat-pattern (cat s s) n))))
+
+  ;; Produces an RLE run without one allocation per byte.
+  (def repeat-byte ((b i64) (n i64)) -> str (repeat-pattern (bytes-byte b) n)))

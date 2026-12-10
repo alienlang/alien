@@ -1,0 +1,59 @@
+;; regress: modes=o1,noa64
+;; rev sol2-r61 MED-2, `--strict-types` only (the harness cannot pass the flag, so this driver compiles each program
+;; with `./build/alien-compiler --strict-types`). Generic instantiation binds a type variable on first sight and only
+;; checks later arguments gradually against it, so a variable bound to the bare `pid` of `(self)` used to erase the
+;; protocol of a later `(pid i64)` argument: through user generic functions (one or two type parameters, covariant
+;; `(list a)` / `(vec a)` / `(? a)` wrappers, one argument holding both pids), generic struct constructors and
+;; `-with-` updaters, and generic ADT constructors. Each `send` of a `str` through the result must now be rejected,
+;; and two protocols meeting through `(self)` are rejected at the call as in any other argument order.
+
+;; Programs compiled one per process: 14 laundering attempts, all rejected.
+(def- pid-gen-srcs ()
+  (list
+    "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))\n(def bad ((p (pid i64)) (c bool)) -> i64 !actors (progn (send (pick c (self) p) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (const2 a) ((x a) (y a)) -> a y)\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (const2 (self) p) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (two a) ((x a) (y a)) -> (list a) (list x y))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (cadr (two (self) p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (choose a) ((xs (list a)) (y a)) -> a y)\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (choose (list (self)) p) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (vlast a) ((v (vec a)) (y a)) -> a y)\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (vlast (vec (self)) p) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (or-else a) ((x (? a)) (y a)) -> a (if (null x) y y))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (or-else (self) p) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (sel a b) ((x a) (y b) (z a)) -> a z)\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (sel (self) 1 p) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (sel2 a b) ((x a) (y b) (z b)) -> b z)\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (sel2 1 (self) p) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (fst2 a) ((x (pair a a))) -> a (car x))\n(def bad ((p (pid i64))) -> i64 !actors (progn (send (fst2 (cons (self) p)) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(def (pick a) ((c bool) (x a) (y a)) -> a (if c x y))\n(def bad ((p (pid i64)) (c bool)) -> i64 !actors (progn (send (car (pick c (list (self)) (list p))) \"hi\") 0))\n(def main () -> i64 0)\n"
+    "(struct (Two a) (l a) (r a))\n(def bad ((p (pid i64))) -> i64 !actors (let ((b (make-two (self) p))) (progn (send (two-r b) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    "(struct (Box a) (val a))\n(def bad ((p (pid i64))) -> i64 !actors (let ((b (box-with-val (make-box (self)) p))) (progn (send (box-val b) \"hi\") 0)))\n(def main () -> i64 0)\n"
+    "(data (Duo a) (Du (x a) (y a)))\n(def bad ((p (pid i64))) -> i64 !actors (match (Du (self) p) ((Du u v) (progn (send v \"hi\") 0))))\n(def main () -> i64 0)\n"
+    "(def (pick3 a) ((x a) (y a) (z a)) -> a z)\n(def bad ((p (pid i64)) (q (pid str))) -> i64 !actors (progn (send (pick3 (self) p q) 5) 0))\n(def main () -> i64 0)\n"))
+
+;; The `Type error in <fn>: ...` diagnostic of a failed compile with the `Type error in <fn>: ` prefix dropped, or `ok`.
+(def- pid-gen-verdict (out)
+  (let ((i (string-find out "Type error in " 0)))
+    (if (fx< i 0)
+      (if (fx< (string-find out "rror" 0) 0) "ok" "other-error")
+      (let* ((c (string-find out ": " i))
+             (nl (string-find out "\n" i)))
+        (sub out (fx+ c 2) (if (fx< nl 0) (len out) nl))))))
+
+;; Compiles one program under `--strict-types`, returning its first type diagnostic or `ok`.
+(def- pid-gen-run (src p b) (!fs !exec)
+  (let* ((_w (write-file p src))
+         (r (sys-exec (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                            "--aln-file-arg" p "--out-elf" b)
+                      ""))
+         (_u (sys-unlink p))
+         (_v (if (fx= (car r) 0) (sys-unlink b) nil)))
+    (if (fx= (car r) 0)
+      "ok"
+      (pid-gen-verdict (cat (cadr r) (nth 2 r))))))
+
+;; Compiles every program in order, each from its own temp file.
+(def- pid-gen-loop (srcs i ts acc) (!fs !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let ((base (cat "/tmp/alien_sol2_r62_pid_gen_rej_" ts "_" (str i))))
+      (pid-gen-loop (cdr srcs) (fx+ i 1) ts
+        (cons (pid-gen-run (car srcs) (cat base ".aln") (cat base ".bin")) acc)))))
+
+;; Collects the strict verdict of every program.
+(def main () (!io !fs !exec)
+  (pid-gen-loop (pid-gen-srcs) 0 (str (sys-time-ns)) nil))

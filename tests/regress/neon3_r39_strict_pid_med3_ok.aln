@@ -1,0 +1,155 @@
+;; regress: modes=o1,noa64
+;; rev-1-r57 MED-3 positive & live controls under `--strict-types`: well-typed sends through `fn`, `tuple` (het/hom),
+;; `or`, `values`, constrained generics + `fn`, generic `struct`/`data` ctors & `-with-` updaters with `fn`/`tuple`
+;; fields, and `(mk-id p)` / `(mk-id (self))` all compile and run cleanly at -O1 and -O2; all 6 live str-to-(pid i64)
+;; delivery vectors (`STR_VIA_FN`, `STR_VIA_TUPLE`, `VIA_OR`, `VIA_MKID_CLOSURE`, `VIA_STRUCT_FN`, `VIA_STRUCT_TUPLE`)
+;; are rejected under `--strict-types` before they can run.
+
+;; 43 well-typed programs under `--strict-types` (including F09, well-typed `apply`/`spawn`, 0-arg `functionp` calls, recursive pid-free structs, r52 HIGH-1 `cons` `pair` returns, and r54 LOW-1 OK01..OK09 generic `apply`/`spawn` controls).
+(def- med3-ok-srcs ()
+  (list
+    "(def (call-both a) ((x a) (f (fn () a !pure))) -> a (f))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (call-both (self) (lambda () -> (pid i64) p)) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (apply-to a) ((x a) (f (fn (a) a !pure))) -> a (f x))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (apply-to (self) (lambda ((q (pid i64))) -> (pid i64) p)) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (from-tup a) ((x a) (t (tuple i64 a))) -> a (vec-ref t 1))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (from-tup (self) (vec 1 p)) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (snd-tup a) ((x a) (t (tuple a a))) -> a (vec-ref t 1))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (snd-tup (self) (vec p p)) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (pick-or2 a) ((x a) (y (or a str))) -> a (if (stringp y) x y))\n(def ok ((p (pid i64))) -> i64 !actors (let ((u (if t p \"x\"))) (progn (send (pick-or2 (self) u) 5) 0)))\n(def main () -> i64 0)\n"
+    "(trait (Show a) (show ((x a)) -> str))\n(impl (Show i64) (def show ((x i64)) -> str (str x)))\n(def (tpickf (k Show) a) ((n k) (x a) (f (fn () a !pure))) -> a (f))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (tpickf 1 (self) (lambda () -> (pid i64) p)) 5) 0))\n(def main () -> i64 0)\n"
+    "(def (mk-id a) ((x a)) -> (fn (a) a !pure) (lambda ((y a)) -> a y))\n(def ok ((p (pid i64))) -> i64 !actors (let ((f (mk-id p))) (progn (send (f p) 5) 0)))\n(def main () -> i64 0)\n"
+    "(def (mk-id a) ((x a)) -> (fn (a) a !pure) (lambda ((y a)) -> a y))\n(def ok () -> i64 !actors (let ((f (mk-id (self)))) (progn (send (f (self)) 5) 0)))\n(def main () -> i64 0)\n"
+    "(def (pair-vals a) ((x a) (f (fn () (values i64 a) !pure))) -> a (bind (k v) (f) v))\n(def ok ((p (pid i64))) -> i64 !actors (progn (send (pair-vals (self) (lambda () -> (values i64 (pid i64)) (values 1 p))) 5) 0))\n(def main () -> i64 0)\n"
+    "(struct (Wrap a) (seed a) (mk (fn () a !pure)))\n(def ok ((p (pid i64))) -> i64 !actors (let* ((s (self)) (w0 (make-wrap s (lambda () s))) (w1 (wrap-with-mk w0 (lambda () -> (pid i64) p)))) (progn (send ((wrap-mk w1)) 5) 0)))\n(def main () -> i64 0)\n"
+    "(struct (PairT a) (seed a) (tup (tuple i64 a)))\n(def ok ((p (pid i64))) -> i64 !actors (let* ((w0 (make-pairt (self) (vec 1 (self)))) (w1 (pairt-with-tup w0 (vec 1 p)))) (progn (send (vec-ref (pairt-tup w1) 1) 5) 0)))\n(def main () -> i64 0)\n"
+    "(data (BoxF a) (BF (seed a) (mk (fn () a !pure))))\n(def ok ((p (pid i64))) -> i64 !actors (match (BF (self) (lambda () -> (pid i64) p)) ((BF s f) (progn (send (f) 5) 0))))\n(def main () -> i64 0)\n"
+    "(def (count-lits a) ((input a) (n i64)) -> i64 (let ((xs (vec-ref (vec 0 input) 1))) (cond ((null xs) n) ((not (pairp xs)) -1) (t (count-lits (cdr xs) (fx+ n 1))))))\n(def main () -> i64 (count-lits (list 1 2 3) 0))\n"
+    "(def (first-or a) ((input a)) -> i64 (let ((xs (at (vec 0 input) 1))) (if (pairp xs) (let ((h (car xs))) (if (fixnump h) h 0)) 0)))\n(def main () -> i64 (first-or (list 7 8)))\n"
+    "(def f ((s str)) -> i64 (let ((x (vec-ref (vec 0 s) 1))) (if (stringp x) (len x) 0)))\n(def main () -> i64 (f \"abc\"))\n"
+    "(def (keep-str a) ((x a)) -> a (if (stringp x) (progn (cat x \"!\") x) x))\n(def (add-f64 a) ((x a)) -> f64 (if (f64p x) (f64+ x 1.0) 0.0))\n(def (keep-nil a) ((x a)) -> a (if (null x) x x))\n(def main () -> i64 (fx+ (len (keep-str \"hi\")) (if (f64= (add-f64 2.5) 3.5) (if (null (keep-nil nil)) 1 0) 0)))\n"
+    "(def (f a) ((raw a)) -> i64 (let ((v (vec-ref (vec 0 raw) 1))) (if (fixnump v) (fx+ v 1) 0)))\n(def main () -> i64 (f 41))\n"
+    "(struct Pt (x i64))\n(def (f a) ((raw a)) -> i64 (let ((v (vec-ref (vec 0 raw) 1))) (if (pt-p v) (pt-x v) 0)))\n(def main () -> i64 (f (make-pt 3)))\n"
+    "(def (f a) ((v a)) -> i64 (if (fixnump v) (fx+ v 1) 0))\n(def main () -> i64 (f 41))\n"
+    "(struct Pt (x i64))\n(def (f a) ((v a)) -> i64 (if (pt-p v) (pt-x v) 0))\n(def main () -> i64 (f (make-pt 3)))\n"
+    "(def (f a) ((raw a)) -> str (let ((v (vec-ref (vec 0 raw) 1))) (if (symbolp v) (str v) \"\")))\n(def main () -> i64 (len (f 'abc)))\n"
+    "(def (f a) ((raw a)) -> (? str) (let ((v (vec-ref (vec 0 raw) 1))) (if (stringp v) v nil)))\n(def main () -> i64 0)\n"
+    "(def (idf a#0) ((y a#0)) -> a#0 y)\n(def main () -> i64 (idf 7))\n"
+    "(def- send2 ((q (pid i64)) (p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def- go ((p (pid i64))) -> i64 !actors (apply send2 (list p p)))\n(def main () -> i64 0)\n"
+    "(def- send2 ((n i64) (p (pid i64))) -> i64 !actors (progn (send p n) 0))\n(def- go ((p (pid i64))) -> i64 !actors (apply send2 1 (list p)))\n(def main () -> i64 0)\n"
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def- go ((ps (list (pid i64)))) -> i64 !actors (apply send1 ps))\n(def main () -> i64 0)\n"
+    "(struct (Box m) (h (pid m)))\n(def- use ((b (Box i64))) -> i64 !actors (progn (send (box-h b) 42) 0))\n(def ok ((p (pid i64))) -> i64 !actors (apply use (list (make-box p))))\n(def main () -> i64 0)\n"
+    "(def (call0 a) ((f a)) -> i64 (if (functionp f) (progn (f) 1) 0))\n(def main () -> i64 (call0 (lambda () -> i64 7)))\n"
+    "(def (apply0 a) ((f a)) -> i64 (if (functionp f) (progn (apply f (list)) 1) 0))\n(def main () -> i64 (apply0 (lambda () -> i64 7)))\n"
+    "(struct (Chain a) (v a) (next (? (Chain a))))\n(def- sum-c ((c (Chain i64))) -> i64 (chain-v c))\n(def main () -> i64 (apply sum-c (list (make-chain 7 nil))))\n"
+    "(struct M (p (pid i64)))\n(def f ((xs (list M))) -> (pair (? M) (list M)) (cons nil xs))\n(def main () -> i64 0)\n"
+    "(def f ((p (pid i64)) (xs (list (pid str)))) -> (pair (pid i64) (list (pid str))) (cons p xs))\n(def main () -> i64 0)\n"
+    "(def f ((xs (list (pid str)))) -> (pair (? (pid str)) (list (pid str))) (cons nil xs))\n(def main () -> i64 0)\n"
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def ok ((p (pid i64))) -> i64 !actors (progn (spawn send1 (list p)) 0))\n(def main () -> i64 0)\n"
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch2 a) ((f (fn (a) i64 !actors)) (ys (list a))) -> i64 !actors (apply f ys))\n(def- go ((p (pid i64))) -> i64 !actors (launch2 send1 (list p)))\n(def main () -> i64 0)\n"
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch2 a) ((f (fn (a) i64 !actors)) (ys (list a))) -> i64 !actors (progn (spawn f ys) 0))\n(def- go ((p (pid i64))) -> i64 !actors (launch2 send1 (list p)))\n(def main () -> i64 0)\n"
+    "(def- send1 ((p (pid i64))) -> i64 !actors (progn (send p 42) 0))\n(def (launch5 a) ((f (fn (a) i64 !actors)) (y a)) -> i64 !actors (progn (spawn f (list y)) 0))\n(def- go ((p (pid i64))) -> i64 !actors (launch5 send1 p))\n(def main () -> i64 0)\n"
+    "(def (app2 a b) ((f (fn (a) b)) (xs (list a))) -> b (apply f xs))\n(def- inc ((x i64)) -> i64 (fx+ x 1))\n(def main () -> i64 (app2 inc (list 41)))\n"
+    "(def (app3 a b c) ((f (fn (a b) c)) (x a) (y b)) -> c (apply f (list x y)))\n(def- add2 ((x i64) (y i64)) -> i64 (fx+ x y))\n(def main () -> i64 (app3 add2 40 2))\n"
+    "(def (app4 a b) ((f (fn (a a) b)) (x a) (ys (list a))) -> b (apply f x ys))\n(def- add2 ((x i64) (y i64)) -> i64 (fx+ x y))\n(def main () -> i64 (app4 add2 40 (list 2)))\n"
+    "(def (app5 b) ((f (fn () b))) -> b (apply f (list)))\n(def- k42 () -> i64 42)\n(def main () -> i64 (app5 k42))\n"
+    "(struct (Box m) (v m))\n(def (app6 a b) ((f (fn ((Box a)) b)) (x (Box a))) -> b (apply f (list x)))\n(def- unb ((b (Box i64))) -> i64 (box-v b))\n(def main () -> i64 (app6 unb (make-box 42)))\n"
+    "(def (sendv m) ((p (pid m)) (v m)) -> i64 !actors (progn (send p v) 0))\n(def (launch6 m) ((p (pid m)) (v m)) -> i64 !actors (progn (spawn sendv (list p v)) 0))\n(def- go ((p (pid i64))) -> i64 !actors (launch6 p 42))\n(def main () -> i64 0)\n"))
+
+;; Gradual-mode (no `--strict-types`) box-idiom parity program covering `pairp`/`mapp`/`functionp`/`futurep`/`vecp`/`pvecp`
+;; reads (r46 LOW-1 GR01..GR09), which must compile and run cleanly in plain gradual mode.
+(def- med3-grad-src () -> str
+  (string-join
+    (list
+      "(def (g-pair-car a) ((input a)) -> i64 (let ((xs (vec-ref (vec 0 input) 1))) (if (pairp xs) (car xs) 0)))"
+      "(def (g-map-get a) ((input a)) -> i64 (let ((m (vec-ref (vec 0 input) 1))) (if (mapp m) (get m \"k\") 0)))"
+      "(def (g-fn-call a) ((input a)) -> i64 (let ((f (vec-ref (vec 0 input) 1))) (if (functionp f) (f) 0)))"
+      "(def (g-fut-force a) ((input a)) -> i64 (let ((f (vec-ref (vec 0 input) 1))) (if (futurep f) (force f) 0)))"
+      "(def (g-vec-ref a) ((input a)) -> i64 (let ((v (vec-ref (vec 0 input) 1))) (if (vecp v) (vec-ref v 0) 0)))"
+      "(def (g-pair-at a) ((input a)) -> i64 (let ((v (vec-ref (vec 0 input) 1))) (if (pairp v) (at v 0) 0)))"
+      "(def (g-pair-nth a) ((input a)) -> i64 (let ((v (vec-ref (vec 0 input) 1))) (if (pairp v) (nth 0 v) 0)))"
+      "(def (g-pvec-ref a) ((input a)) -> i64 (let ((v (vec-ref (vec 0 input) 1))) (if (pvecp v) (pvec-ref v 0) 0)))"
+      "(def main () -> i64 !io"
+      "  (let ((s (fx+ (g-pair-car (list 7 8))"
+      "                (fx+ (g-map-get (put (make-map) \"k\" 5))"
+      "                     (fx+ (g-fn-call (lambda () -> i64 9))"
+      "                          (fx+ (g-fut-force (future 11))"
+      "                               (fx+ (g-vec-ref (vec 13))"
+      "                                    (fx+ (g-pair-at (list 15))"
+      "                                         (fx+ (g-pair-nth (list 17))"
+      "                                              (g-pvec-ref (pvec-push (pvec-empty) 19)))))))))))"
+      "    (progn (print (cat \"GRAD_SUM=\" (str s))) (if (fx= s 96) 0 1))))")
+    "\n"))
+
+;; Live program sending 1..6 through fn, tuple, or, values, struct-fn, and struct-tuple plus G1/G2 under `--strict-types`.
+(def- med3-live-src () -> str
+  (string-join
+    (list
+      "(def (call-both a) ((x a) (f (fn () a !pure))) -> a (f))"
+      "(def (from-tup a) ((x a) (t (tuple i64 a))) -> a (vec-ref t 1))"
+      "(def (pick-or2 a) ((x a) (y (or a str))) -> a (if (stringp y) x y))"
+      "(def (pair-vals a) ((x a) (f (fn () (values i64 a) !pure))) -> a (bind (k v) (f) v))"
+      "(def (count-lits a) ((input a) (n i64)) -> i64 (let ((xs (vec-ref (vec 0 input) 1))) (cond ((null xs) n) ((not (pairp xs)) -1) (t (count-lits (cdr xs) (fx+ n 1))))))"
+      "(def (first-or a) ((input a)) -> i64 (let ((xs (at (vec 0 input) 1))) (if (pairp xs) (let ((h (car xs))) (if (fixnump h) h 0)) 0)))"
+      "(struct (Wrap a) (seed a) (mk (fn () a !pure)))"
+      "(struct (PairT a) (seed a) (tup (tuple i64 a)))"
+      "(def- collect ((k i64) (acc i64)) -> i64 !actors"
+      "  (if (fx= k 0) acc (let ((m (recv))) (collect (fx- k 1) (fx+ acc (if (numberp m) m 1000))))))"
+      "(def- sends ((p (pid i64))) -> i64 !actors"
+      "  (let ((u (if t p \"x\")))"
+      "    (progn"
+      "      (send (call-both (self) (lambda () -> (pid i64) p)) 1)"
+      "      (send (from-tup (self) (vec 1 p)) 2)"
+      "      (send (pick-or2 (self) u) 3)"
+      "      (send (pair-vals (self) (lambda () -> (values i64 (pid i64)) (values 9 p))) 4)"
+      "      (send ((wrap-mk (make-wrap (self) (lambda () -> (pid i64) p)))) 5)"
+      "      (send (vec-ref (pairt-tup (make-pairt (self) (vec 1 p))) 1) 6)"
+      "      0)))"
+      "(def main () -> i64 (!io !actors)"
+      "  (let* ((me (self)) (_s (sends me)) (total (collect 6 0))"
+      "         (g1 (count-lits (list 1 2 3) 0)) (g2 (first-or (list 7 8))))"
+      "    (progn (print (cat \"MED3_LIVE total=\" (str total) \" g1=\" (str g1) \" g2=\" (str g2)))"
+      "           (if (and (fx= total 21) (fx= g1 3) (fx= g2 7)) 0 1))))")
+    "\n"))
+
+;; Compile one program under `--strict-types`: `ok`, or the first error line.
+(def- med3-ok-run (src p b) (!fs !exec)
+  (let* ((_w (write-file p src))
+         (r (sys-exec (list "./build/alien-compiler" "--strict-types" "--call" "xa-compile-air-m4b-elf-packed"
+                            "--aln-file-arg" p "--out-elf" b)
+                      ""))
+         (_u (sys-unlink p))
+         (_v (if (fx= (car r) 0) (sys-unlink b) nil)))
+    (if (fx= (car r) 0)
+      "ok"
+      (let* ((out (cat (cadr r) (nth 2 r)))
+             (nl (string-find out "\n" 0)))
+        (sub out 0 (if (fx< nl 0) (len out) nl))))))
+
+;; Compile every well-typed program in order.
+(def- med3-ok-loop (srcs i ts acc) (!fs !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let ((base (cat "/tmp/alien_neon3_r39_med3_ok_" ts "_" (str i))))
+      (med3-ok-loop (cdr srcs) (fx+ i 1) ts
+        (cons (med3-ok-run (car srcs) (cat base ".aln") (cat base ".bin")) acc)))))
+
+;; `t` when `path` builds under `--strict-types` with `extra` flags, runs, and prints `MED3_LIVE total=21 g1=3 g2=7`.
+(def- med3-live-p ((path str) (extra (list str))) -> bool !exec
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path "--strict-types") (append extra (list "--run" "main")))
+             "")))
+    (and (fx= (car r) 0) (fx>= (string-find (cadr r) "MED3_LIVE total=21 g1=3 g2=7" 0) 0))))
+
+;; `t` when `path` builds in plain gradual mode, runs, and prints `GRAD_SUM=96`.
+(def- med3-grad-p ((path str)) -> bool !exec
+  (let ((r (sys-exec (list "./build/alien" "--file" path "--run" "main") "")))
+    (and (fx= (car r) 0) (fx>= (string-find (cadr r) "GRAD_SUM=96" 0) 0))))
+
+;; Collect compile verdicts, live strict -O1/-O2 runs, and gradual-mode parity run.
+(def main () (!io !fs !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (live (cat "/tmp/alien_neon3_r39_med3_live_" ts ".aln"))
+         (grad (cat "/tmp/alien_neon3_r39_med3_grad_" ts ".aln"))
+         (_wl (write-file live (med3-live-src)))
+         (_wg (write-file grad (med3-grad-src)))
+         (verdicts (med3-ok-loop (med3-ok-srcs) 0 ts nil))
+         (res (list (med3-live-p live nil) (med3-live-p live (list "-O2")) (med3-grad-p grad)))
+         (_ul (sys-unlink live))
+         (_ug (sys-unlink grad)))
+    (append verdicts res)))

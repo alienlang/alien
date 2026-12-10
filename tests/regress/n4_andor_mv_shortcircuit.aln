@@ -1,0 +1,71 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify non-final short-circuit operands of `or`/`and` clear stale multi-value state in `mv-let`,
+;; `with-arena`, `catch-return`, and inlined wrappers while preserving final-operand MV returns.
+
+;; Recursive two-value producer yielding `(x + n, 99)` to defeat constant folding.
+(def mv2-rec ((n i64) (x i64))
+  (if (fx<= n 0)
+    (values x 99)
+    (mv2-rec (fx- n 1) (fx+ x 1))))
+
+;; Recursive two-value producer yielding `(nil, 88)` for `and` short-circuit tests.
+(def mv-nil-rec ((n i64))
+  (if (fx<= n 0)
+    (values nil 88)
+    (mv-nil-rec (fx- n 1))))
+
+;; Small inlineable wrapper exercising `or` short-circuiting when inlined into `mv-let`.
+(def wrap-or ((n i64) (x i64))
+  (or (mv2-rec n x) 0))
+
+;; Small inlineable wrapper exercising `and` short-circuiting when inlined into `mv-let`.
+(def wrap-and ((n i64))
+  (and (mv-nil-rec n) 1))
+
+;; `with-arena` body short-circuiting a non-final `or` MV operand (must evacuate only 1 value).
+(def arena-or ((n i64) (x i64))
+  (with-arena (or (mv2-rec n x) 0)))
+
+;; `with-arena` body short-circuiting a non-final `and` MV operand (must evacuate only 1 value).
+(def arena-and ((n i64))
+  (with-arena (and (mv-nil-rec n) 1)))
+
+;; `with-arena` body forwarding a final-operand `or` MV return.
+(def arena-or-last ((n i64) (x i64))
+  (with-arena (or nil (mv2-rec n x))))
+
+;; `with-arena` body forwarding a final-operand `and` MV return.
+(def arena-and-last ((n i64) (x i64))
+  (with-arena (and t (mv2-rec n x))))
+
+;; `catch-return` body short-circuiting a non-final `or` MV operand.
+(def catch-or ((n i64) (x i64))
+  (catch-return (or (mv2-rec n x) 0)))
+
+;; `catch-return` body short-circuiting a non-final `and` MV operand.
+(def catch-and ((n i64))
+  (catch-return (and (mv-nil-rec n) 1)))
+
+;; Scalar-annotated tail call through a known closure returning multiple values (must truncate).
+(def trunc-clo ((n i64) (x i64)) -> any
+  (let ((f (lambda (a b) (mv2-rec a b))))
+    (funcall f n x)))
+
+;; Exercise all short-circuit and final-operand MV cases and return a single summary list.
+(def main ()
+  (list
+    (bind (a b) (or (mv2-rec 3 2) 0) (list a b))
+    (bind (a b) (and (mv-nil-rec 3) 1) (list a b))
+    (bind (a b) (or nil (mv2-rec 3 2)) (list a b))
+    (bind (a b) (and t (mv2-rec 3 2)) (list a b))
+    (bind (a b) (or (mv2-rec 3 2)) (list a b))
+    (bind (a b) (and (mv2-rec 3 2)) (list a b))
+    (bind (a b) (wrap-or 3 2) (list a b))
+    (bind (a b) (wrap-and 3) (list a b))
+    (bind (a b) (arena-or 3 2) (list a b))
+    (bind (a b) (arena-and 3) (list a b))
+    (bind (a b) (arena-or-last 3 2) (list a b))
+    (bind (a b) (arena-and-last 3 2) (list a b))
+    (bind (a b) (catch-or 3 2) (list a b))
+    (bind (a b) (catch-and 3) (list a b))
+    (bind (a b) (trunc-clo 3 2) (list a b))))

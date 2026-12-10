@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+(data (Box a) (Boxed (value a)))
+;; Reaching the default clause proves that its result is a float, which cannot satisfy a.
+(def project ((fallback a) x) -> a
+  (cond
+    ((not (f64p x)) fallback)
+    (t x)))
+;; A string fallback makes the incompatible return observable.
+(def main () (project "word" (f64 2)))

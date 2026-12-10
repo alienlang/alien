@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression: bind and mv-let preserve declared binder types for trait-method and constrained-generic dispatch.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(def (max-of (a Ord)) ((x a) (y a)) -> a
+  (if (> (cmp x y) 0) x y))
+
+(def main () -> (list i64)
+  (bind ((x i64) (y i64)) (values 1 2)
+    (mv-let ((p i64) (q i64)) (values 9 4)
+      (list (cmp x y) (max-of x y) (cmp p q) (max-of p q)))))

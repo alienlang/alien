@@ -1,0 +1,332 @@
+;;; tests/crypto/hw_aead_v2_test.aln -- AES-128/256-GCM hardware leaves vs the portable path vs OpenSSL 3.x
+;;;
+;;;   build/alien --strict-types --lib-dir lib -O2 [--target aarch64-linux] \
+;;;     --file tests/crypto/hw_aead_v2_test.aln --bin /tmp/hw_aead_v2
+;;;   [ALIEN_NO_HW_AEAD=1] [qemu-aarch64] /tmp/hw_aead_v2 [--gc-size 65536] --call main
+;;;   build/alien-run tests/crypto/hw_aead_v2_test.aln    # same as --call main (exit 0 on PASS)
+;;;   /tmp/hw_aead_v2 --call digests      # one `n sha256(seal256) sha256(seal128)` line per full-sweep length
+;;;
+;;; main checks FIPS 197 / SP 800-38A AES-128 ECB blocks, NIST SP 800-38D AES-128 test cases 1-4 and AES-256 test
+;;; cases 13-16 (empty, 16, 64 and 60 bytes + AAD), OpenSSL 3.5.9 pinned 65 / 256 / 4096 / 16384-byte vectors
+;;; (crossing the 4-block pipeline boundary and tails), tamper rejection (ciphertext, tag, AAD and nonce bit flips,
+;;; truncation), wrong key and nonce lengths, an OpenSSL-pinned aggregate digest over 328 swept lengths in 0..16384,
+;;; and prints 16 KiB seal/open MB/s. It returns "HW_AEAD_V2 PASS checks=<n>" or raises with every failure.
+;;; tests/crypto/hw_aead_v2_driver.aln runs the full sweep on every target against a live OpenSSL oracle.
+
+(import crypto :as c)
+(import result :as res)
+
+;; Count of checks run and failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; One OpenSSL-pinned extended vector: SHA-256(ct || tag) and tag for AES-128 and AES-256.
+(struct Ext (n i64) (d128 str) (t128 str) (d256 str) (t256 str))
+
+;; ---------------------------------------------------------------------------
+;; 1. Shared fixtures and sweep definition (mirrored by the OpenSSL oracle in the driver)
+;; ---------------------------------------------------------------------------
+
+;; Decode a hex fixture, aborting only on malformed test input.
+(def- hx ((h str)) -> str
+  (match (c/hex-decode h)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "hw_aead_v2_test: bad hex: " e)))))
+
+;; Deterministic test bytes: byte i is (7 i + seed + (i >> 8)) mod 256, non-periodic across 16-byte blocks.
+(def- pat-loop ((n i64) (seed i64) (i i64) (b !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str b)
+    (pat-loop n seed (fx+ i 1) (strbuf-push-byte! b (fxand (fx+ (fx* i 7) (fx+ seed (fxshr i 8))) 255)))))
+
+;; `n` deterministic bytes for `seed`.
+(def- pat ((n i64) (seed i64)) -> str
+  (pat-loop n seed 0 (strbuf-new 16)))
+
+;; Lengths of the full sweep: all of 0..1024, every 61st length above, and the 2^k +- 1 boundaries.
+(def- full-len-p ((n i64)) -> bool
+  (or (fx<= n 1024)
+      (fx= (fxmod (fx- n 1025) 61) 0)
+      (member n (list 2047 2048 2049 4095 4096 4097 8191 8192 8193 16320 16383 16384))))
+
+;; Lengths of the quick sweep used for the slow emulated portable path.
+(def- quick-len-p ((n i64)) -> bool
+  (or (fx<= n 320) (member n (list 1023 1024 1025 4095 4096 4097 16384))))
+
+;; Ascending swept lengths in 0..16384.
+(def- sweep-loop ((quick bool) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx< n 0)
+    acc
+    (sweep-loop quick (fx- n 1) (if (if quick (quick-len-p n) (full-len-p n)) (cons n acc) acc))))
+
+;; Flip bit `bit` of byte `i` in `x`.
+(def- flip ((x str) (i i64) (bit i64)) -> str
+  (cat (sub x 0 i) (bytes-byte (fxxor (byte x i) (fxshl 1 bit))) (sub x (fx+ i 1) (len x))))
+
+
+;; ---------------------------------------------------------------------------
+;; 2. KAT, tamper and length-error checks
+;; ---------------------------------------------------------------------------
+
+;; Record one boolean assertion.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+
+;; Hex text of an optional byte string for failure messages.
+(def- show ((got (? str))) -> str
+  (if (null got) "nil" (c/hex-encode got)))
+
+;; Assert that `got` is exactly the byte string `want`.
+(def- ck ((label str) (want str) (got (? str)) (tl Tally)) -> Tally
+  (record (and (not (null got)) (equal want got)) (cat label ": want " (c/hex-encode want) " got " (show got)) tl))
+
+;; Assert that an open was rejected (nil).
+(def- rej ((label str) (got (? str)) (tl Tally)) -> Tally
+  (record (null got) (cat label ": forged input was accepted") tl))
+
+;; Assert that the printed `xa-try` result `txt` is an error whose text contains `needle`.
+(def- raises ((label str) (txt str) (needle str) (tl Tally)) -> Tally
+  (record (and (string-eq-at txt 0 "#(err") (fx>= (string-find txt needle 0) 0)) (cat label ": got " txt) tl))
+
+;; FIPS 197 / SP 800-38A AES-128 ECB blocks, then NIST SP 800-38D (GCM spec appendix B) test cases 1-4 (AES-128)
+;; and 13-16 (AES-256): seal and open.
+(def- t-nist ((tl Tally)) -> Tally
+  (let* ((k (hx "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"))
+         (k16 (sub k 0 16))
+         (iv (hx "cafebabefacedbaddecaf888"))
+         (p (hx (cat "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                     "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255")))
+         (a (hx "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+         (c128 (hx (cat "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+                        "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f5985")))
+         (c256 (hx (cat "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
+                        "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad")))
+         (tc3 (cat c128 (hx "4d5c2af327cd64a62cf35abd2ba6fab4")))
+         (tc4 (cat (sub c128 0 60) (hx "5bc94fbc3221a5db94fae95ae7121a47")))
+         (tc15 (cat c256 (hx "b094dac5d93471bdec1a502270e3cc6c")))
+         (tc16 (cat (sub c256 0 60) (hx "76fc6ece0f4e1768cddf8853bb2d551b")))
+         (z12 (pat 0 0)))
+    (->> tl
+      (ck "FIPS 197 C.1 AES-128 ECB block" (hx "69c4e0d86a7b0430d8cdb78070b4c55a")
+        (bytes-aes128-ecb-block (hx "000102030405060708090a0b0c0d0e0f") (hx "00112233445566778899aabbccddeeff")))
+      (ck "SP 800-38A F.1.1 AES-128 ECB block" (hx "3ad77bb40d7a3660a89ecaf32466ef97")
+        (bytes-aes128-ecb-block (hx "2b7e151628aed2a6abf7158809cf4f3c") (hx "6bc1bee22e409f96e93d7e117393172a")))
+      (ck "TC1 AES-128 empty" (hx "58e2fccefa7e3061367f1d57a4e7455a")
+        (bytes-aes128-gcm-seal (hx "00000000000000000000000000000000") (hx "000000000000000000000000") z12 z12))
+      (ck "TC2 AES-128 16B" (hx "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf")
+        (bytes-aes128-gcm-seal (hx "00000000000000000000000000000000") (hx "000000000000000000000000") ""
+          (hx "00000000000000000000000000000000")))
+      (ck "TC3 AES-128 64B" tc3 (bytes-aes128-gcm-seal k16 iv "" p))
+      (ck "TC4 AES-128 60B+AAD" tc4 (bytes-aes128-gcm-seal k16 iv a (sub p 0 60)))
+      (ck "TC3 open" p (bytes-aes128-gcm-open k16 iv "" tc3))
+      (ck "TC4 open" (sub p 0 60) (bytes-aes128-gcm-open k16 iv a tc4))
+      (ck "TC13 AES-256 empty" (hx "530f8afbc74536b9a963b4f1c4cb738b")
+        (bytes-aes256-gcm-seal (pat-zero 32) (pat-zero 12) "" ""))
+      (ck "TC14 AES-256 16B" (hx "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")
+        (bytes-aes256-gcm-seal (pat-zero 32) (pat-zero 12) "" (pat-zero 16)))
+      (ck "TC15 AES-256 64B" tc15 (bytes-aes256-gcm-seal k iv "" p))
+      (ck "TC16 AES-256 60B+AAD" tc16 (bytes-aes256-gcm-seal k iv a (sub p 0 60)))
+      (ck "TC13 open" "" (bytes-aes256-gcm-open (pat-zero 32) (pat-zero 12) "" (hx "530f8afbc74536b9a963b4f1c4cb738b")))
+      (ck "TC15 open" p (bytes-aes256-gcm-open k iv "" tc15))
+      (ck "TC16 open" (sub p 0 60) (bytes-aes256-gcm-open k iv a tc16)))))
+
+;; `n` zero bytes.
+(def- pat-zero ((n i64)) -> str
+  (pat-zero-loop n (strbuf-new 16)))
+
+;; Accumulate `n` zero bytes.
+(def- pat-zero-loop ((n i64) (b !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str b) (pat-zero-loop (fx- n 1) (strbuf-push-byte! b 0))))
+
+;; Pinned SHA-256(ct || tag) and tag of the extended vectors (NIST TC15 key/IV and TC16 AAD, `pat n 3` plaintext),
+;; produced by OpenSSL 3.5.9.
+(def- ext-vectors () -> (list Ext)
+  (list
+    (make-ext 65 "d08e817e4f66f1db22d3d26c2ce9384eeea163f6af240319a86fcb6523c72df6" "f907cd1f46f89621112916402dec0dc4"
+      "9e3a8e6923e9d97aac45f14fcc34ca54172e5d812c7bfc20ceda78b5b0707ea4" "e370d40974625f80646af79d04dd4be4")
+    (make-ext 256 "24ffd8ffd349806382c54bd771e5d2c5f27f52ed1690c65fd06243489a062712" "be7a008e2f3bb8c21bf51726f464e551"
+      "8366417ef857be6812be80ac44dba67348f8f91c17223518068a5e14a5211cbb" "bf79e6c6cf46710554f828c356528cfb")
+    (make-ext 4096 "3f89c3898e961f9144e208fd26b9b8db6bb97e0f4a0bd87df8864cd284260f4e" "b761094dae01b7cbbe97fe58e3609cb4"
+      "7ab22cd81fbdf6a365a58c7f550d618916fc7e12d3c1e2911f9107053ce41491" "8721fcedfe41921c4e607fe05fc48b4f")
+    (make-ext 16384 "949c89fb1b2592d83934753b57e3a28cfbd5e7a00fff610d606592077cbe62e2" "ff170e90cfd20e99d615cb8624834a08"
+      "8d3da6cfba164dc0ec30982f292ef4d1251271be60bd26ce32a791b9974cbc1e" "f097b3a17cc6f6cdaf7046c4820630f3")))
+
+;; AES-GCM open for a 32-byte (AES-256) or 16-byte (AES-128) key, so one checker serves both sizes.
+(def- gcm-open ((key str) (iv str) (a str) (ct str)) -> (? str)
+  (if (fx= (len key) 32) (bytes-aes256-gcm-open key iv a ct) (bytes-aes128-gcm-open key iv a ct)))
+
+;; Check one sealed extended vector against its pinned digest and tag, then its open and nine forgeries.
+(def- t-ext-one ((label str) (key str) (n i64) (sealed str) (dg str) (tag str) (tl Tally)) -> Tally
+  (let* ((iv (hx "cafebabefacedbaddecaf888"))
+         (a (hx "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+         (p (pat n 3))
+         (m (fx/ n 2)))
+    (->> tl
+      (ck (cat label " digest") (hx dg) (sha256 sealed))
+      (ck (cat label " tag") (hx tag) (sub sealed n (fx+ n 16)))
+      (ck (cat label " open") p (gcm-open key iv a sealed))
+      (rej (cat label " ciphertext bit 0") (gcm-open key iv a (flip sealed 0 0)))
+      (rej (cat label " ciphertext middle bit") (gcm-open key iv a (flip sealed m 5)))
+      (rej (cat label " last ciphertext bit") (gcm-open key iv a (flip sealed (fx- n 1) 7)))
+      (rej (cat label " tag first bit") (gcm-open key iv a (flip sealed n 0)))
+      (rej (cat label " tag last bit") (gcm-open key iv a (flip sealed (fx+ n 15) 7)))
+      (rej (cat label " AAD bit") (gcm-open key iv (flip a 3 2) sealed))
+      (rej (cat label " AAD extended") (gcm-open key iv (cat a "x") sealed))
+      (rej (cat label " nonce bit") (gcm-open key (flip iv 11 0) a sealed))
+      (rej (cat label " truncated tag") (gcm-open key iv a (sub sealed 0 (fx+ n 15)))))))
+
+;; Extended pinned vectors for both key sizes.
+(def- t-ext ((vs (list Ext)) (tl Tally)) -> Tally
+  (if (null vs)
+    tl
+    (let* ((v (car vs))
+           (n (ext-n v))
+           (k (hx "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"))
+           (k16 (sub k 0 16))
+           (iv (hx "cafebabefacedbaddecaf888"))
+           (a (hx "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+           (p (pat n 3))
+           (t1 (t-ext-one (cat "AES-128 " (str n) "B") k16 n (bytes-aes128-gcm-seal k16 iv a p) (ext-d128 v)
+                 (ext-t128 v) tl)))
+      (t-ext (cdr vs)
+        (t-ext-one (cat "AES-256 " (str n) "B") k n (bytes-aes256-gcm-seal k iv a p) (ext-d256 v) (ext-t256 v) t1)))))
+
+;; Printed `xa-try` outcome of calling `f` (an `#(err ...)` vector when it raised).
+(def- try-text ((f (fn () (? str)))) -> str !try
+  (format-sexp (xa-try f)))
+
+;; Short inputs and wrong key or nonce lengths: opens reject short input; bad lengths raise.
+(def- t-lengths ((tl Tally)) -> Tally !try
+  (let ((k32 (pat 32 1))
+        (k16 (pat 16 1))
+        (iv (pat 12 2)))
+    (->> tl
+      (rej "AES-128 open of 15-byte input" (bytes-aes128-gcm-open k16 iv "" (pat 15 0)))
+      (rej "AES-256 open of 15-byte input" (bytes-aes256-gcm-open k32 iv "" (pat 15 0)))
+      (rej "AES-256 open of empty input" (bytes-aes256-gcm-open k32 iv "" ""))
+      (raises "AES-256 seal 16-byte key" (try-text (lambda () (bytes-aes256-gcm-seal k16 iv "" "x"))) "key length")
+      (raises "AES-256 seal 31-byte key" (try-text (lambda () (bytes-aes256-gcm-seal (pat 31 1) iv "" "x")))
+        "key length")
+      (raises "AES-256 open 33-byte key" (try-text (lambda () (bytes-aes256-gcm-open (pat 33 1) iv "" (pat 20 0))))
+        "key length")
+      (raises "AES-128 seal 32-byte key" (try-text (lambda () (bytes-aes128-gcm-seal k32 iv "" "x"))) "key length")
+      (raises "AES-128 open 15-byte key" (try-text (lambda () (bytes-aes128-gcm-open (pat 15 1) iv "" (pat 20 0))))
+        "key length")
+      (raises "AES-256 seal 11-byte nonce" (try-text (lambda () (bytes-aes256-gcm-seal k32 (pat 11 2) "" "x")))
+        "nonce length")
+      (raises "AES-256 open 13-byte nonce" (try-text (lambda () (bytes-aes256-gcm-open k32 (pat 13 2) "" (pat 20 0))))
+        "nonce length")
+      (raises "AES-128 seal 16-byte nonce" (try-text (lambda () (bytes-aes128-gcm-seal k16 (pat 16 2) "" "x")))
+        "nonce length"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Swept-length digests (OpenSSL parity) and throughput
+;; ---------------------------------------------------------------------------
+
+;; One digest line for length `n` (per-length key, nonce and AAD), or a FAIL line when open or tamper checks fail.
+(def- digest-line ((n i64)) -> str
+  (let* ((p (pat n 3))
+         (k (pat 32 (fx+ 11 n)))
+         (k16 (pat 16 (fx+ 17 n)))
+         (iv (pat 12 (fx+ 5 n)))
+         (a (pat (fxmod n 41) 7))
+         (c256 (bytes-aes256-gcm-seal k iv a p))
+         (c128 (bytes-aes128-gcm-seal k16 iv a p))
+         (ok
+           (and (equal (bytes-aes256-gcm-open k iv a c256) p)
+             (equal (bytes-aes128-gcm-open k16 iv a c128) p)
+             (null (bytes-aes256-gcm-open k iv a (flip c256 (fx+ n 15) 7)))
+             (null (bytes-aes128-gcm-open k16 iv a (flip c128 (fx+ n (fxmod n 16)) 1))))))
+    (if ok
+      (cat (str n) " " (c/hex-encode (sha256 c256)) " " (c/hex-encode (sha256 c128)))
+      (cat "FAIL open/tamper at length " (str n)))))
+
+;; Accumulate the digest lines of `ns`, each followed by a newline.
+(def- digest-text ((ns (list i64)) (b !strbuf)) -> str
+  (if (null ns)
+    (strbuf-to-str b)
+    (digest-text (cdr ns) (strbuf-push-str! (strbuf-push-str! b (digest-line (car ns))) "\n"))))
+
+;; SHA-256 of the quick-sweep digest text, computed from OpenSSL 3.5.9 output by the driver's oracle (328 lengths).
+(def- quick-sweep-sha256 () -> str
+  "e0a83349da60e54ad389e39cfdf023d4994e3fbe89e47be3267bd1f53cf77a51")
+
+;; Quick sweep (0..320 and the 1K / 4K / 16K boundaries +- 1): open/tamper per length and the pinned aggregate.
+(def- t-sweep ((tl Tally)) -> Tally
+  (let ((txt (digest-text (sweep-loop t 16384 nil) (strbuf-new 4096))))
+    (->> tl
+      (record (fx< (string-find txt "FAIL" 0) 0) (cat "sweep open/tamper: " (sub txt 0 (if (fx< (len txt) 400) (len txt) 400))))
+      (ck "quick sweep aggregate vs OpenSSL 3.5.9" (hx (quick-sweep-sha256)) (sha256 txt)))))
+
+;; Run `f` on the 16 KiB message until at least 200 ms pass; return the rate in KB/s (1000-byte units).
+(def- bench-loop ((f (fn () (? str))) (t0 i64) (bytes i64)) -> i64 !io
+  (let* ((out (funcall f))
+         (nb (fx+ bytes (if (null out) 0 (len out))))
+         (dt (fx- (sys-time-ns) t0)))
+    (if (and (fx>= dt 200000000) (fx>= nb 32768)) (fx/ (fx* nb 1000000) dt) (bench-loop f t0 nb))))
+
+;; Print one `MBPS <label> <MB/s>` line (three decimals) for 16 KiB operations; true when the rate is positive.
+(def- bench ((label str) (f (fn () (? str)))) -> bool !io
+  (let* ((kbps (bench-loop f (sys-time-ns) 0))
+         (frac (str (fx+ 1000 (fxmod kbps 1000)))))
+    (print (cat "MBPS " label " " (str (fx/ kbps 1000)) "." (sub frac 1 4)))
+    (fx> kbps 0)))
+
+;; Throughput sanity on 16 KiB messages for AES-128-GCM and AES-256-GCM seal and open.
+(def- t-throughput ((tl Tally)) -> Tally !io
+  (let* ((p (pat 16384 3))
+         (k (pat 32 9))
+         (k16 (pat 16 9))
+         (iv (pat 12 4))
+         (s128 (bytes-aes128-gcm-seal k16 iv "" p))
+         (s256 (bytes-aes256-gcm-seal k iv "" p))
+         (b1 (bench "aes128-gcm-seal-16k" (lambda () (bytes-aes128-gcm-seal k16 iv "" p))))
+         (b2 (bench "aes128-gcm-open-16k" (lambda () (bytes-aes128-gcm-open k16 iv "" s128))))
+         (b3 (bench "aes256-gcm-seal-16k" (lambda () (bytes-aes256-gcm-seal k iv "" p))))
+         (b4 (bench "aes256-gcm-open-16k" (lambda () (bytes-aes256-gcm-open k iv "" s256)))))
+    (record (and b1 b2 b3 b4) "throughput loop" tl)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Entry points
+;; ---------------------------------------------------------------------------
+
+;; Print the digest line of each length in `ns`.
+(def- print-digests ((ns (list i64))) -> i64 !io
+  (if (null ns)
+    0
+    (progn (print (digest-line (car ns))) (print-digests (cdr ns)))))
+
+;; Driver entry: print the digest line of every full-sweep length.
+(def digests () -> i64 !io
+  (print-digests (sweep-loop nil 16384 nil)))
+
+;; Driver entry: print the digest line of every quick-sweep length (slow emulated portable path).
+(def digests-quick () -> i64 !io
+  (print-digests (sweep-loop t 16384 nil)))
+
+;; Join failure messages one per line.
+(def- join-lines ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join-lines (cdr xs) (cat acc "\n  " (car xs)))))
+
+;; Run every check; return the PASS marker or raise listing every failure (non-zero exit).
+(def main () -> str (!io !try)
+  (let* ((tl (->> (make-tally 0 nil) (t-nist) (t-ext (ext-vectors)) (t-lengths) (t-sweep) (t-throughput)))
+         (fails (reverse (tally-fails tl))))
+    (if (null fails)
+      (cat "HW_AEAD_V2 PASS checks=" (str (tally-n tl)))
+      (error (cat "HW_AEAD_V2 FAIL " (str (len fails)) "/" (str (tally-n tl)) (join-lines fails ""))))))
+
+;; Entry name following `--call` in argv, or "main" (an exported xa-cli-main owns argv, so dispatch here).
+(def- call-target ((a (list str))) -> str
+  (cond
+    ((or (null a) (null (cdr a))) "main")
+    ((equal (car a) "--call") (car (cdr a)))
+    (t (call-target (cdr a)))))
+
+;; alien-run and binary entry: `--call digests|digests-quick` prints digest lines; otherwise run main, print its
+;; PASS marker and exit 0 (a failing check raises, exiting non-zero).
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((fn (call-target (sys-argv))))
+    (cond
+      ((equal fn "digests") (digests))
+      ((equal fn "digests-quick") (digests-quick))
+      (t (progn (print (main)) 0)))))

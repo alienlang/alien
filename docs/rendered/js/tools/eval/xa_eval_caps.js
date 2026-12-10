@@ -1,0 +1,974 @@
+// [Alien pure view (js) | 51 fns, 0 structs | 0 effectful]
+// integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
+// mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+// Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
+const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/** Every capability, outside any `!dyn` region: the context of top-level code, `--call`, actors and jit units. */
+/** @returns {bigint} */
+function xaeCapsAll() {
+  return 767n;
+}
+
+/** Bit marking a `!dyn` trust region, in which calls keep the `!dyn` function's capabilities. */
+/** @returns {bigint} */
+function xaeCapsDynBit() {
+  return 256n;
+}
+
+/**
+ * Mask of one capability name without its `!` (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16, `actors`=32,
+ * `jit`=64, `try`=128, `dyn`=256, `ffi`=512 and the composites), or -1 for a name it does not know.
+ */
+/** @param {string} c @returns {bigint} */
+function xaeCapNameMask(c) {
+  if (al_equal(c, "io")) {
+    return 1n;
+  } else if (al_equal(c, "fs-ro")) {
+    return 2n;
+  } else if (al_equal(c, "fs-rw")) {
+    return 4n;
+  } else if (al_equal(c, "fs")) {
+    return 6n;
+  } else if (al_equal(c, "net")) {
+    return 8n;
+  } else if (al_equal(c, "exec")) {
+    return 16n;
+  } else if (al_equal(c, "actors")) {
+    return 32n;
+  } else if (al_equal(c, "jit")) {
+    return 64n;
+  } else if (al_equal(c, "try")) {
+    return 128n;
+  } else if (al_equal(c, "dyn")) {
+    return 256n;
+  } else if (al_equal(c, "ffi")) {
+    return 512n;
+  } else if (al_equal(c, "io+ffi")) {
+    return 513n;
+  } else if (al_equal(c, "io+fs-ro")) {
+    return 3n;
+  } else if (al_equal(c, "io+fs-rw")) {
+    return 5n;
+  } else if (al_equal(c, "pure")) {
+    return 0n;
+  } else {
+    return -1n;
+  }
+}
+
+/** Mask of one capability-clause symbol: a capability, or -1 for an effect variable, an unknown name or a non-symbol. */
+/** @returns {bigint} */
+function xaeCapSymMask(x, effset) {
+  if ((!(symbolp(x) && (!(x === null)) && al_truthy(xaeSymBangP(x))))) {
+    return -1n;
+  } else {
+    const s = stringDowncase(al_str(x));
+    if (effset.has(s)) {
+      return -1n;
+    } else {
+      return xaeCapNameMask(al_sub(s, 1n, al_len(s)));
+    }
+  }
+}
+
+/** OR of the masks of a capability list, or -1 when any element is not a known capability. */
+/** @param {bigint} acc @returns {bigint} */
+function xaeCapListMask(xs, effset, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if ((!pairp(xs))) {
+    return -1n;
+  } else {
+    const m = xaeCapSymMask(head(xs), effset);
+    if ((m < 0n)) {
+      return -1n;
+    } else {
+      return xaeCapListMask(tail(xs), effset, (acc | m));
+    }
+  }
+}
+
+/** True when some parameter of a parameter list carries a type annotation. */
+/** @returns {boolean} */
+function xaeCapsTypedParamsP(ps) {
+  if ((!pairp(ps))) {
+    return null;
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))))) {
+    return true;
+  } else {
+    return xaeCapsTypedParamsP(tail(ps));
+  }
+}
+
+/**
+ * Capability mask of a capability clause (a `!cap` symbol or a list of them), or `typed`'s default when there is no
+ * clause: 0 (pure) for typed code, -1 (keep the caller's context) for wholly untyped code. A clause naming an effect
+ * variable or an unknown capability is -1.
+ */
+/** @param {boolean} typed @returns {bigint} */
+function xaeCapsSpecMask(spec, effset, typed) {
+  if ((spec === null)) {
+    if (al_truthy(typed)) {
+      return 0n;
+    } else {
+      return -1n;
+    }
+  } else if (symbolp(spec)) {
+    return xaeCapSymMask(spec, effset);
+  } else {
+    return xaeCapListMask(spec, effset, 0n);
+  }
+}
+
+/** Capability clause at the head of a definition tail (after any `-> RetType`), or nil. */
+function xaeCapsClause(after1) {
+  if ((pairp(after1) &&
+    pairp(tail(after1)) &&
+    (al_truthy(xaeSymBangP(head(after1))) ||
+      (pairp(head(after1)) && al_truthy(xaeSymBangP(head(head(after1)))))))) {
+    return head(after1);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Capability narrowing a `def` carries: its declared clause's mask, 0 (pure) for a typed definition without one,
+ * -1 (keep the caller's context) for a wholly untyped definition without one (gradual code, which alien-eval runs
+ * without capability checks) or a clause naming an unknown capability. An effect-polymorphic header yields
+ * #(concrete-mask effect-param-indices): a call narrows to the clause's concrete capabilities plus the effects of
+ * the arguments bound to its effect variables (`xae-caps-resolve`), or keeps the caller's context when the clause
+ * or an argument's effects are unknown.
+ */
+/** @param {boolean} typed */
+function xaeCapsOfDef(after1, effset, eps, typed, params, wcons) {
+  const spec = xaeCapsClause(after1);
+  if ((eps === null)) {
+    return xaeCapsSpecMask(spec, new Map(), typed);
+  } else {
+    const conc = xaeCapsConcrete(spec, effset);
+    const idxs = xaeCapsEffIdxs(params, effset, 0n, null);
+    if (((spec === null) || (conc < 0n))) {
+      return -1n;
+    } else if (al_truthy(xaeCapsUnboundVarP((pairp(spec) ? spec : [spec]), params, effset))) {
+      return [conc, idxs, xaeT18bCapsWspec(wcons, params, effset, null)];
+    } else if ((idxs === null)) {
+      return conc;
+    } else {
+      return [conc, idxs];
+    }
+  }
+}
+
+/**
+ * True when a clause names an effect variable no parameter annotation mentions: one a Wave-T18 `:where` constraint
+ * determines from the instance's effects (`(def (f a !e :where (Store a !e)) ...)`). The call then narrows to the
+ * clause's concrete capabilities plus the effects of the instances the constraints select for the arguments
+ * (`xae-t18b-caps-wspec-ub`), never to the caller's whole context.
+ */
+/** @returns {boolean} */
+function xaeCapsUnboundVarP(xs, params, effset) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((symbolp(head(xs)) &&
+    (!(head(xs) === null)) &&
+    effset.has(stringDowncase(al_str(head(xs)))) &&
+    (!(al_truthy(xaeCapsParamsMentionP(params, stringDowncase(al_str(head(xs))))))))) {
+    return true;
+  } else {
+    return xaeCapsUnboundVarP(tail(xs), params, effset);
+  }
+}
+
+/** True when some parameter annotation mentions the effect variable named `v`. */
+/** @param {string} v @returns {boolean} */
+function xaeCapsParamsMentionP(ps, v) {
+  if ((!pairp(ps))) {
+    return null;
+  } else if ((pairp(head(ps)) &&
+    pairp(tail(head(ps))) &&
+    al_truthy(xaeCapsMentionsP([head(tail(head(ps)))], mapPut(new Map(), v, true))))) {
+    return true;
+  } else {
+    return xaeCapsParamsMentionP(tail(ps), v);
+  }
+}
+
+/** OR of the concrete capabilities of a clause, skipping its effect variables, or -1 for an unknown capability. */
+/** @returns {bigint} */
+function xaeCapsConcrete(spec, effset) {
+  if ((spec === null)) {
+    return 0n;
+  } else if (symbolp(spec)) {
+    if (effset.has(stringDowncase(al_str(spec)))) {
+      return 0n;
+    } else {
+      return xaeCapSymMask(spec, effset);
+    }
+  } else {
+    return xaeCapsConcreteList(spec, effset, 0n);
+  }
+}
+
+/** Worker of `xae-caps-concrete` over a clause list. */
+/** @param {bigint} acc @returns {bigint} */
+function xaeCapsConcreteList(xs, effset, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if ((!pairp(xs))) {
+    return -1n;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)) && effset.has(stringDowncase(al_str(head(xs)))))) {
+    return xaeCapsConcreteList(tail(xs), effset, acc);
+  } else {
+    const m = xaeCapSymMask(head(xs), effset);
+    if ((m < 0n)) {
+      return -1n;
+    } else {
+      return xaeCapsConcreteList(tail(xs), effset, (acc | m));
+    }
+  }
+}
+
+/** Indices of the parameters whose annotation mentions one of the header's effect variables. */
+/** @param {bigint} i */
+function xaeCapsEffIdxs(ps, effset, i, acc) {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else if ((pairp(head(ps)) &&
+    pairp(tail(head(ps))) &&
+    al_truthy(xaeCapsMentionsP([head(tail(head(ps)))], effset)))) {
+    return xaeCapsEffIdxs(tail(ps), effset, al_wrap((i + 1n)), cons(i, acc));
+  } else {
+    return xaeCapsEffIdxs(tail(ps), effset, al_wrap((i + 1n)), acc);
+  }
+}
+
+/** True when a type expression mentions a name of `effset`. */
+/** @returns {boolean} */
+function xaeCapsMentionsP(stk, effset) {
+  if ((!pairp(stk))) {
+    return null;
+  } else if (symbolp(head(stk))) {
+    if (((!(head(stk) === null)) && effset.has(stringDowncase(al_str(head(stk)))))) {
+      return true;
+    } else {
+      return xaeCapsMentionsP(tail(stk), effset);
+    }
+  } else if (pairp(head(stk))) {
+    return xaeCapsMentionsP(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), effset);
+  } else {
+    return xaeCapsMentionsP(tail(stk), effset);
+  }
+}
+
+/**
+ * Effective capabilities of a context: `!fs-rw` implies `!fs-ro`, as in the compiler's `xa-cap-allowed-p` and
+ * `xa-air-cap-allowed-p`.
+ */
+/** @param {bigint} ctx @returns {bigint} */
+function xaeCapsEff(ctx) {
+  if (((ctx & 4n) === 0n)) {
+    return ctx;
+  } else {
+    return (ctx | 2n);
+  }
+}
+
+/**
+ * Context a call runs in: unchanged for a callee that does not narrow (-1) and inside a `!dyn` region (whose dynamic
+ * calls run with the `!dyn` function's own capabilities, the documented trust boundary), else the intersection of the
+ * caller's effective context with the callee's capabilities, marked as a `!dyn` region when the callee declares
+ * `!dyn`. A definition whose own body uses an undeclared capability is refused statically
+ * (`xae-t12c-chk-direct`), so a `!dyn` region only runs what reaches it through first-class values.
+ */
+/** @param {bigint} ctx @param {bigint} c @returns {bigint} */
+function xaeCapsNarrow(ctx, c) {
+  if ((c < 0n)) {
+    return ctx;
+  } else if ((!((ctx & xaeCapsDynBit()) === 0n))) {
+    return ctx;
+  } else if ((!((c & xaeCapsDynBit()) === 0n))) {
+    return ((xaeCapsEff(ctx) & c) | xaeCapsDynBit());
+  } else {
+    return (xaeCapsEff(ctx) & c);
+  }
+}
+
+/** True when a callee's capability narrowing `c` (an int, or an effect-polymorphic record) certainly keeps `ctx`. */
+/** @param {bigint} ctx @returns {boolean} */
+function xaeCapsKeepsP(ctx, c) {
+  return (al_bool((!vecp(c))) && al_bool((xaeCapsNarrow(ctx, c) === ctx)));
+}
+
+/**
+ * Narrowing of a call: an int stays itself; an effect-polymorphic record `#(concrete idxs)` becomes its concrete
+ * capabilities plus the effect upper bounds of the arguments at `idxs`, or -1 when one of them is unknown.
+ */
+/** @returns {bigint} */
+function xaeCapsResolve(c, argVals, genv) {
+  if ((!vecp(c))) {
+    return c;
+  } else if ((al_len(c) > 2n)) {
+    const u = xaeCapsResolveIdxs(al_at(c, 1n), argVals, 0n, genv, al_at(c, 0n));
+    if ((u < 0n)) {
+      return (al_at(c, 0n) | xaeT18bCapsWspecUb(al_at(c, 2n), argVals, genv));
+    } else {
+      return (u | xaeT18bCapsWspecUb(al_at(c, 2n), argVals, genv));
+    }
+  } else {
+    return xaeCapsResolveIdxs(al_at(c, 1n), argVals, 0n, genv, al_at(c, 0n));
+  }
+}
+
+/** Worker of `xae-caps-resolve` over the effect-parameter indices. */
+/** @param {bigint} i @param {bigint} acc @returns {bigint} */
+function xaeCapsResolveIdxs(idxs, args, i, genv, acc) {
+  if ((idxs === null)) {
+    return acc;
+  } else if ((!pairp(args))) {
+    return -1n;
+  } else if ((i < head(idxs))) {
+    return xaeCapsResolveIdxs(idxs, tail(args), al_wrap((i + 1n)), genv, acc);
+  } else {
+    const u = xaeCapsValUb(head(args), genv);
+    if ((u < 0n)) {
+      return -1n;
+    } else {
+      return xaeCapsResolveIdxs(tail(idxs), tail(args), al_wrap((i + 1n)), genv, (acc | u));
+    }
+  }
+}
+
+/**
+ * Upper bound on the capabilities calling a function value can use, or -1 when unknown: a builtin's table entry, 0
+ * for a constructor, a typed definition's declared capabilities, a lambda's direct effects (`xae-caps-lam-ub`).
+ */
+/** @returns {bigint} */
+function xaeCapsValUb(v, genv) {
+  if ((!al_truthy(functionp(v)))) {
+    return -1n;
+  } else {
+    const desc = v();
+    const k = al_at(desc, 0n);
+    if (al_eq(k, sym("xae-builtin"))) {
+      return xaeCapsBiUb(al_str(al_at(desc, 1n)));
+    } else if (al_eq(k, sym("xae-raw-ctor"))) {
+      return 0n;
+    } else if ((!(al_eq(k, sym("xae-clo"))))) {
+      return -1n;
+    } else {
+      const c = al_vec_get_or(desc, 13n, -1n);
+      if (vecp(c)) {
+        return -1n;
+      } else if ((c >= xaeCapsDynBit())) {
+        if (((c & xaeCapsDynBit()) === 0n)) {
+          return c;
+        } else {
+          return -1n;
+        }
+      } else if ((c >= 0n)) {
+        return c;
+      } else if (al_equal(al_at(desc, 5n), "<lambda>")) {
+        return xaeCapsLamUb(desc, genv);
+      } else {
+        return -1n;
+      }
+    }
+  }
+}
+
+/** Capability mask a builtin's call needs, or -1 for `funcall` / `apply` (which run another function). */
+/** @param {string} nm @returns {bigint} */
+function xaeCapsBiUb(nm) {
+  if ((al_equal(nm, "funcall") || al_equal(nm, "apply"))) {
+    return -1n;
+  } else {
+    const cn = xaeBiCapName(nm);
+    if ((cn === null)) {
+      return 0n;
+    } else {
+      return xaeCapNameMask(cn);
+    }
+  }
+}
+
+/**
+ * Upper bound on the capabilities a lambda's body uses directly, or -1 when it calls anything this scan cannot bound
+ * (a local or captured function, an unmodeled form) or is larger than the scan budget.
+ */
+/** @returns {bigint} */
+function xaeCapsLamUb(desc, genv) {
+  return xaeCapsScan(xaeCapsPushForms(al_at(desc, 2n), xaeCapsParamNames(al_at(desc, 1n), null), null), al_at(desc, 3n), genv, 0n, 0n);
+}
+
+/** Lowercase-insensitive names a parameter or binder list introduces. */
+function xaeCapsParamNames(ps, acc) {
+  if ((!pairp(ps))) {
+    return acc;
+  } else if (symbolp(head(ps))) {
+    return xaeCapsParamNames(tail(ps), cons(head(ps), acc));
+  } else if ((pairp(head(ps)) && symbolp(head(head(ps))))) {
+    return xaeCapsParamNames(tail(ps), cons(head(head(ps)), acc));
+  } else {
+    return xaeCapsParamNames(tail(ps), acc);
+  }
+}
+
+/** Pushes each form of a body as a `(form . locals)` scan item. */
+function xaeCapsPushForms(fs, locals, rem) {
+  if ((!pairp(fs))) {
+    return rem;
+  } else {
+    return xaeCapsPushForms(tail(fs), locals, cons(cons(head(fs), locals), rem));
+  }
+}
+
+/** True when `h` names a local of the scan or a binding of the closure's captured environment. */
+/** @returns {boolean} */
+function xaeCapsLocalP(h, locals, clenv) {
+  return al_or(xaeMemq(h, locals), () => al_bool((!(xaeLenvFind(h, clenv) === null))));
+}
+
+/** Special forms the lambda scan reads through (their operands are expressions). */
+/** @param {string} s @returns {boolean} */
+function xaeCapsPlainFormP(s) {
+  return (
+    al_equal(s, "if") ||
+    (
+      al_equal(s, "progn") ||
+      (
+        al_equal(s, "and") ||
+        (
+          al_equal(s, "or") ||
+          (
+            al_equal(s, "values") ||
+            (
+              al_equal(s, "with-arena") ||
+              (
+                al_equal(s, "catch-return") ||
+                (al_equal(s, "return-val") || (al_equal(s, "__xa_vec_lit") || al_equal(s, "future")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Worklist scan of a lambda body for `xae-caps-lam-ub` (budget 64 compound forms). */
+/** @param {bigint} n @param {bigint} acc @returns {bigint} */
+function xaeCapsScan(stk, clenv, genv, n, acc) {
+  if ((!pairp(stk))) {
+    return acc;
+  } else if ((n > 64n)) {
+    return -1n;
+  } else {
+    const e = head(head(stk));
+    const locals = tail(head(stk));
+    const rem = tail(stk);
+    if ((!pairp(e))) {
+      return xaeCapsScan(rem, clenv, genv, n, acc);
+    } else if ((!(symbolp(head(e)) && (!(head(e) === null))))) {
+      return -1n;
+    } else if (al_truthy(xaeCapsLocalP(head(e), locals, clenv))) {
+      return -1n;
+    } else {
+      return xaeCapsScanForm(head(e), stringDowncase(al_str(head(e))), e, locals, rem, clenv, genv, n, acc);
+    }
+  }
+}
+
+/** One compound form of the lambda scan, by head. */
+/** @param {string} s @param {bigint} n @param {bigint} acc @returns {bigint} */
+function xaeCapsScanForm(h, s, e, locals, rem, clenv, genv, n, acc) {
+  if (al_equal(s, "quote")) {
+    return xaeCapsScan(rem, clenv, genv, al_wrap((n + 1n)), acc);
+  } else if (al_truthy(xaeCapsPlainFormP(s))) {
+    return xaeCapsScan(xaeCapsPushForms(tail(e), locals, rem), clenv, genv, al_wrap((n + 1n)), acc);
+  } else if (al_equal(s, "cond")) {
+    return xaeCapsScan(xaeCapsPushClauses(tail(e), locals, rem), clenv, genv, al_wrap((n + 1n)), acc);
+  } else if ((al_equal(s, "lambda") && pairp(tail(e)))) {
+    return xaeCapsScan(xaeCapsPushForms(xaeT12sBody(tail(tail(e))), xaeCapsParamNames(head(tail(e)), locals), rem), clenv, genv, al_wrap((n + 1n)), acc);
+  } else if (((al_equal(s, "let") || al_equal(s, "let*")) && pairp(tail(e)))) {
+    const l2 = xaeCapsParamNames(head(tail(e)), locals);
+    return xaeCapsScan(xaeCapsPushInits(head(tail(e)), l2, xaeCapsPushForms(tail(tail(e)), l2, rem)), clenv, genv, al_wrap((n + 1n)), acc);
+  } else {
+    const g = (xaeGenvBindings(genv).get(h) ?? null);
+    const u = ((g === null) ? -1n : (((al_equal(s, "funcall") || al_equal(s, "apply")) && pairp(tail(e))) ? xaeCapsCalleeUb(head(tail(e)), locals, clenv, genv) : xaeCapsValUbFlat(g)));
+    if ((u < 0n)) {
+      return -1n;
+    } else {
+      return xaeCapsScan(xaeCapsPushForms(((al_equal(s, "funcall") || al_equal(s, "apply")) ? tail(tail(e)) : tail(e)), locals, rem), clenv, genv, al_wrap((n + 1n)), (acc | u));
+    }
+  }
+}
+
+/** Upper bound of a global function value without scanning further lambdas. */
+/** @returns {bigint} */
+function xaeCapsValUbFlat(g) {
+  if ((al_truthy(functionp(g)) &&
+    al_eq(al_at(g(), 0n), sym("xae-clo")) &&
+    (vecp(al_vec_get_or(g(), 13n, -1n)) || (al_vec_get_or(g(), 13n, -1n) < 0n)))) {
+    return -1n;
+  } else {
+    return xaeCapsValUb(g, null);
+  }
+}
+
+/** Upper bound of the callee operand of `funcall` / `apply` in a lambda scan: a global function name, else unknown. */
+/** @returns {bigint} */
+function xaeCapsCalleeUb(f, locals, clenv, genv) {
+  if ((symbolp(f) && (!(f === null)) && (!(al_truthy(xaeCapsLocalP(f, locals, clenv)))))) {
+    const g = (xaeGenvBindings(genv).get(f) ?? null);
+    if ((g === null)) {
+      return -1n;
+    } else {
+      return xaeCapsValUbFlat(g);
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/** Pushes the elements of every `cond` clause. */
+function xaeCapsPushClauses(cls, locals, rem) {
+  if ((!pairp(cls))) {
+    return rem;
+  } else {
+    return xaeCapsPushClauses(tail(cls), locals, (pairp(head(cls)) ? xaeCapsPushForms(head(cls), locals, rem) : rem));
+  }
+}
+
+/** Pushes every binding initializer of a `let` binding list. */
+function xaeCapsPushInits(bnds, locals, rem) {
+  if ((!pairp(bnds))) {
+    return rem;
+  } else {
+    return xaeCapsPushInits(tail(bnds), locals, (
+      (pairp(head(bnds)) && pairp(tail(head(bnds))))
+        ? cons(cons(head(tail(head(bnds))), locals), rem)
+        : rem
+    ));
+  }
+}
+
+/**
+ * Capability a builtin requires, mirroring `xa-op-required-cap` in src/xa_comp_traits_prepass.aln (keep in sync), or
+ * nil for a pure builtin.
+ */
+/** @param {string} nm */
+function xaeBiCapName(nm) {
+  if ((al_len(nm) < 4n)) {
+    return null;
+  } else if ((al_equal(nm, "print") ||
+    al_equal(nm, "print-err") ||
+    al_equal(nm, "read-line") ||
+    al_equal(nm, "cli-args") ||
+    al_equal(nm, "sys-argv") ||
+    al_equal(nm, "sys-time-ns") ||
+    al_equal(nm, "sys-wall-seconds") ||
+    al_equal(nm, "write-stdout"))) {
+    return "io";
+  } else if ((al_equal(nm, "read-file") ||
+    al_equal(nm, "mmap-file") ||
+    al_equal(nm, "sys-stat") ||
+    al_equal(nm, "sys-readdir") ||
+    al_equal(nm, "sys-lstat") ||
+    al_equal(nm, "sys-readlink") ||
+    al_equal(nm, "sys-getcwd") ||
+    al_equal(nm, "sys-random-bytes"))) {
+    return "fs-ro";
+  } else if ((al_equal(nm, "write-file") ||
+    al_equal(nm, "append-file") ||
+    al_equal(nm, "bytes-write-file") ||
+    al_equal(nm, "sys-mkdir") ||
+    al_equal(nm, "sys-rename") ||
+    al_equal(nm, "sys-unlink") ||
+    al_equal(nm, "xa-write-elf-raw"))) {
+    return "fs-rw";
+  } else if ((al_equal(nm, "spawn") ||
+    al_equal(nm, "self") ||
+    al_equal(nm, "send") ||
+    al_equal(nm, "recv") ||
+    al_equal(nm, "recv-timeout") ||
+    al_equal(nm, "monitor") ||
+    al_equal(nm, "pmap"))) {
+    return "actors";
+  } else if ((al_equal(nm, "make-pid") || al_equal(nm, "node-listen") || al_equal(nm, "node-connect"))) {
+    return "net";
+  } else if ((al_equal(nm, "sys-exec") ||
+    al_equal(nm, "proc-spawn") ||
+    al_equal(nm, "proc-write") ||
+    al_equal(nm, "proc-read-line") ||
+    al_equal(nm, "proc-wait"))) {
+    return "exec";
+  } else if (al_equal(nm, "xa-try")) {
+    return "try";
+  } else if ((al_equal(nm, "xa-jit-call") ||
+    al_equal(nm, "xa-jit-sandbox") ||
+    al_equal(nm, "xa-jit-sandbox-stats") ||
+    al_equal(nm, "xa-jit-sandbox-isolated"))) {
+    return "jit";
+  } else {
+    return xaeBiCapName2(nm);
+  }
+}
+
+/**
+ * Second half of `xae-bi-cap-name`: the prefix families (`ffi-`, `fd-`, `unix-`, `uring-`, `shm-ring-`) and the
+ * raw-fd builtins.
+ */
+/** @param {string} nm */
+function xaeBiCapName2(nm) {
+  if (al_equal(nm, "sys-fd-read-bytes")) {
+    return "io+fs-ro";
+  } else if (al_equal(nm, "sys-fd-write-bytes")) {
+    return "io+fs-rw";
+  } else if ((al_equal(nm, "sys-fd-read-ptr") ||
+    al_equal(nm, "sys-fd-read-exact-ptr") ||
+    al_equal(nm, "sys-fd-write-ptr"))) {
+    return "io+ffi";
+  } else if ((al_truthy(xaeStrPfxP(nm, "ffi-")) &&
+    (!(al_equal(nm, "ffi-null-ptr"))) &&
+    (!(al_equal(nm, "ffi-ptr-null?"))) &&
+    (!(al_equal(nm, "ffi-callback"))))) {
+    return "ffi";
+  } else if ((al_equal(nm, "fd-pread") ||
+    al_equal(nm, "fd-pread-u8") ||
+    al_equal(nm, "fd-size") ||
+    al_truthy(xaeStrPfxP(nm, "fd-mmap")) ||
+    al_equal(nm, "fd-munmap"))) {
+    return "fs-ro";
+  } else if (al_truthy(xaeStrPfxP(nm, "fd-"))) {
+    return "fs-rw";
+  } else if ((al_truthy(xaeStrPfxP(nm, "unix-")) || al_truthy(xaeStrPfxP(nm, "shm-ring-")))) {
+    return "net";
+  } else if ((al_equal(nm, "uring-batch-pwrite-sync") || al_equal(nm, "uring-ring-pwrite-sync"))) {
+    return "fs-rw";
+  } else if (al_truthy(xaeStrPfxP(nm, "uring-"))) {
+    return "fs-ro";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for a raw-fd byte builtin call on a literal stdio fd (0, 1 or 2), which needs only `io`, as the compiler's
+ * `xa-op-call-required-cap` reads it.
+ */
+/** @param {string} nm @returns {boolean} */
+function xaeBiStdioCallP(nm, args) {
+  return (
+    (al_equal(nm, "sys-fd-read-bytes") || al_equal(nm, "sys-fd-write-bytes")) &&
+    (
+      pairp(args) &&
+      (
+        numberp(head(args)) &&
+        (al_bool((!f64p(head(args)))) && (al_bool((head(args) >= 0n)) && al_bool((head(args) <= 2n))))
+      )
+    )
+  );
+}
+
+/**
+ * Raises the capability error when the running function's context does not allow builtin `bname`'s capability, so
+ * the effect never runs; returns t otherwise. Pure builtins and an unrestricted context pass at once; `!fs-rw`
+ * grants `!fs-ro` (`xae-caps-eff`).
+ */
+function xaeCapsCheck(bname, args, genv) {
+  const ctx = xaeCapsEff(xaeGenvCaps(genv));
+  if ((ctx === xaeCapsAll())) {
+    return true;
+  } else {
+    const nm = al_str(bname);
+    const cn = (al_truthy(xaeBiStdioCallP(nm, args)) ? "io" : xaeBiCapName(nm));
+    const m = ((cn === null) ? 0n : xaeCapNameMask(cn));
+    if (((m <= 0n) || ((ctx & m) === m))) {
+      return true;
+    } else {
+      return xaeRaise(("Capability error: " + nm + " requires !" + cn + ", which the running function does not declare (functions are pure by default; an effect" + " reached through a first-class value is charged to the function that runs it)"));
+    }
+  }
+}
+
+/** Display of a capability clause as the compiler prints it (`!dyn`, `(!actors !try)`). */
+/** @returns {string} */
+function xaeT12cClauseDisp(spec) {
+  return stringDowncase(xaeFormatSexp(spec));
+}
+
+/** Raises the compiler's capability diagnostic for a definition whose own body needs capability `cn`. */
+/** @param {string} fname @param {string} cn */
+function xaeT12cFail(fname, cn, spec) {
+  return xaeRaise(
+    (
+      (spec === null)
+        ? ("Capability error in " + fname + ": requires !" + cn + " (functions are pure by default; annotate !" + cn + " if intended)")
+        : ("Capability error in " + fname + ": requires !" + cn + " not in " + xaeT12cClauseDisp(spec))
+    )
+  );
+}
+
+/**
+ * First part of capability name `cn` (`io`, or the parts of a composite such as `io+fs-rw`) that effective mask
+ * `m` does not grant, or nil when it grants every part.
+ */
+/** @param {string} cn @param {bigint} m */
+function xaeT12cMissingPart(cn, m) {
+  const parts = xaeT12eCapParts(cn, 0n, 0n, null);
+  return xaeT12cMissingLoop(parts, m);
+}
+
+/** Worker of `xae-t12c-missing-part` over `!`-prefixed part names. */
+/** @param {bigint} m */
+function xaeT12cMissingLoop(ps, m) {
+  if ((!pairp(ps))) {
+    return null;
+  } else {
+    const nm = al_sub(head(ps), 1n, al_len(head(ps)));
+    const pm = xaeCapNameMask(nm);
+    if (((pm >= 0n) && ((m & pm) === pm))) {
+      return xaeT12cMissingLoop(tail(ps), m);
+    } else {
+      return nm;
+    }
+  }
+}
+
+/** Capability an unshadowed call head needs (with the stdio raw-fd rule), or nil. */
+/** @param {string} hn */
+function xaeT12cHeadCap(hn, args, shadow, cx) {
+  if ((shadow.has(hn) ||
+    (al_map_get_or(xaeT12sCxCounts(cx), hn, 0n) > 0n) ||
+    xaeT12sCxSigs(cx).has(hn))) {
+    return null;
+  } else if (al_truthy(xaeBiStdioCallP(hn, args))) {
+    return "io";
+  } else if (((al_equal(hn, "funcall") || al_equal(hn, "apply")) &&
+    pairp(args) &&
+    symbolp(head(args)) &&
+    (!(head(args) === null)))) {
+    return xaeT12cHeadCap(stringDowncase(al_str(head(args))), null, shadow, cx);
+  } else {
+    return xaeBiCapName(hn);
+  }
+}
+
+/** Scope extended with every name a binder list introduces. */
+function xaeT12cShadowBinders(bs, shadow) {
+  if ((!pairp(bs))) {
+    return shadow;
+  } else if (al_truthy(xaeT12sNm(head(bs)))) {
+    return xaeT12cShadowBinders(tail(bs), mapPut(shadow, xaeT12sNm(head(bs)), true));
+  } else if (pairp(head(bs))) {
+    return xaeT12cShadowBinders(tail(bs), xaeT12sBindAllSyms([head(head(bs))], shadow));
+  } else {
+    return xaeT12cShadowBinders(tail(bs), shadow);
+  }
+}
+
+/** Pushes each form with scope `shadow` onto the direct-effect scan worklist. */
+function xaeT12cPush(fs, shadow, rem) {
+  if ((!pairp(fs))) {
+    return rem;
+  } else {
+    return xaeT12cPush(tail(fs), shadow, cons(cons(head(fs), shadow), rem));
+  }
+}
+
+/** Pushes the bodies of `case` / `match` clauses (never `case` keys); `pat` binds each clause's pattern symbols. */
+/** @param {boolean} pat */
+function xaeT12cPushArms(cls, shadow, pat, rem) {
+  if ((!pairp(cls))) {
+    return rem;
+  } else {
+    return xaeT12cPushArms(tail(cls), shadow, pat, (
+      pairp(head(cls))
+        ? xaeT12cPush(tail(head(cls)), (al_truthy(pat) ? xaeT12sBindAllSyms([head(head(cls))], shadow) : shadow), rem)
+        : rem
+    ));
+  }
+}
+
+/**
+ * Worklist scan of a definition body for the capabilities it needs directly (lambda bodies and `xa-try` thunks
+ * included, as the compiler charges them to the enclosing definition); calls the checker `k` on each one.
+ */
+/** @param {string} fname @param {bigint} m */
+function xaeT12cScan(stk, cx, fname, m, spec) {
+  if ((!pairp(stk))) {
+    return true;
+  } else {
+    const e = head(head(stk));
+    const sh = tail(head(stk));
+    const rem = tail(stk);
+    const hn = xaeT12sHd(e);
+    if ((!pairp(e))) {
+      return xaeT12cScan(rem, cx, fname, m, spec);
+    } else if ((hn === null)) {
+      return xaeT12cScan(xaeT12cPush(e, sh, rem), cx, fname, m, spec);
+    } else if (sh.has(hn)) {
+      return xaeT12cScan(xaeT12cPush(tail(e), sh, rem), cx, fname, m, spec);
+    } else {
+      return xaeT12cScan(xaeT12cStep(hn, e, sh, rem, cx, fname, m, spec), cx, fname, m, spec);
+    }
+  }
+}
+
+/** One form of `xae-t12c-scan`: returns the new worklist, raising on a capability the definition does not declare. */
+/** @param {string} hn @param {string} fname @param {bigint} m */
+function xaeT12cStep(hn, e, sh, rem, cx, fname, m, spec) {
+  if ((al_truthy(xaeT12sOpaqueP(hn)) ||
+    al_truthy(xaeT12sDefHeadP(hn)) ||
+    al_equal(hn, "requires") ||
+    al_equal(hn, "ensures") ||
+    al_equal(hn, "decreases"))) {
+    return rem;
+  } else if ((al_equal(hn, "lambda") && pairp(tail(e)))) {
+    return xaeT12cPush(xaeT12sBody(tail(tail(e))), xaeT12cShadowBinders(head(tail(e)), sh), rem);
+  } else if (((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let")) && pairp(tail(e)))) {
+    const s2 = xaeT12cShadowBinders(head(tail(e)), sh);
+    return xaeT12cPush(tail(tail(e)), s2, xaeT12cPush(xaeT12cInits(head(tail(e)), null), s2, rem));
+  } else if (((al_equal(hn, "bind") || al_equal(hn, "mv-let")) && pairp(tail(e)) && pairp(tail(tail(e))))) {
+    return cons(
+      cons(nth(2n, e), sh),
+      xaeT12cPush(tail(tail(tail(e))), xaeT12cShadowBinders(head(tail(e)), sh), rem)
+    );
+  } else if ((al_equal(hn, "case") && pairp(tail(e)))) {
+    return cons(cons(head(tail(e)), sh), xaeT12cPushArms(tail(tail(e)), sh, null, rem));
+  } else if ((al_equal(hn, "match") && pairp(tail(e)))) {
+    return cons(cons(head(tail(e)), sh), xaeT12cPushArms(tail(tail(e)), sh, true, rem));
+  } else if (al_equal(hn, "recv-match")) {
+    return xaeT12cPushArms(tail(e), sh, true, rem);
+  } else {
+    const cn = xaeT12cHeadCap(hn, tail(e), sh, cx);
+    const miss = ((cn === null) ? null : xaeT12cMissingPart(cn, m));
+    if ((miss === null)) {
+      return xaeT12cPush(tail(e), sh, rem);
+    } else {
+      return xaeT12cFail(fname, miss, spec);
+    }
+  }
+}
+
+/** Initializer expressions of a binding list. */
+function xaeT12cInits(bnds, acc) {
+  if ((!pairp(bnds))) {
+    return acc;
+  } else {
+    return xaeT12cInits(tail(bnds), ((pairp(head(bnds)) && pairp(tail(head(bnds)))) ? cons(head(tail(head(bnds))), acc) : acc));
+  }
+}
+
+/**
+ * Static check of one definition's own body: a typed or capability-annotated definition that directly uses an
+ * effectful builtin its clause does not grant (effect variables grant nothing concrete, `!dyn` grants no
+ * capability, `!fs-rw` grants `!fs-ro`) is refused with the compiler's diagnostic. Wholly untyped definitions
+ * without a clause (gradual code), names defined more than once and clauses naming unknown capabilities are skipped.
+ */
+/** @param {string} fname @param {boolean} typed */
+function xaeT12cChkDef(fname, params, tail_2, effset, typed, cx) {
+  const rest = xaeT12sBody(tail_2);
+  const spec = xaeCapsClause(rest);
+  const conc = xaeCapsConcrete(spec, effset);
+  if ((((spec === null) && (!al_truthy(typed))) ||
+    (conc < 0n) ||
+    (al_map_get_or(xaeT12sCxCounts(cx), stringDowncase(fname), 0n) > 1n))) {
+    return true;
+  } else {
+    return xaeT12cScan(xaeT12cPush(((spec === null) ? rest : tail(rest)), xaeT12cShadowBinders(params, new Map()), null), cx, fname, xaeCapsEff((conc & (xaeCapsAll() ^ xaeCapsDynBit()))), spec);
+  }
+}
+
+/**
+ * Static check of a concrete single-type `(impl (Trait Type) (def m ...) ...)`: each method's own body, named as
+ * the compiler names the lowered method (`__xat_impl_<trait>_<type>_<m>`).
+ */
+function xaeT12cChkImpl(args, cx) {
+  const hdr = (pairp(args) ? head(args) : null);
+  if ((pairp(hdr) &&
+    al_truthy(xaeT12sNm(head(hdr))) &&
+    pairp(tail(hdr)) &&
+    al_truthy(xaeT12sNm(head(tail(hdr)))) &&
+    (tail(tail(hdr)) === null))) {
+    return xaeT12cChkImplDefs(tail(args), ("__xat_impl_" + xaeT12sNm(head(hdr)) + "_" + xaeT12sNm(head(tail(hdr))) + "_"), cx);
+  } else {
+    return true;
+  }
+}
+
+/** Checks every `def` member of an impl body. */
+/** @param {string} pfx */
+function xaeT12cChkImplDefs(ds, pfx, cx) {
+  if ((!pairp(ds))) {
+    return true;
+  } else {
+    const d = head(ds);
+    if ((al_truthy(xaeT12sDefHeadP(xaeT12sHd(d))) &&
+      pairp(tail(d)) &&
+      al_truthy(xaeT12sNm(head(tail(d)))) &&
+      pairp(tail(tail(d))))) {
+      xaeT12cChkDef((pfx + xaeT12sNm(head(tail(d)))), nth(2n, d), tail(tail(tail(d))), new Map(), true, cx);
+    } else {
+      true;
+    }
+    return xaeT12cChkImplDefs(tail(ds), pfx, cx);
+  }
+}
+

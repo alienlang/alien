@@ -1,0 +1,381 @@
+;;; examples/ml/train_ddp_minigpt.aln -- Whole-stack multi-rank DDP MiniGPT showcase
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_ddp_minigpt.aln --run main
+;;;   build/alien -O1 --lib-dir lib --file examples/ml/train_ddp_minigpt.aln --out-elf /tmp/train_ddp_minigpt
+;;;   /tmp/train_ddp_minigpt --call main -- --backend cuda --transport nccl --world 2
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.dist :as dist)
+(import ml.graph :as gr)
+(import ml.fuse :as fu)
+(import ml.gpu_verify :as gv)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_parse :as pi)
+
+;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED in " name ": " (format-sexp res)))))
+
+;; Asserts that cond-val is truthy, raising an error with name otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED: " name))))
+
+;; Returns t if path is a non-empty string pointing to an existing file.
+(def exe-path-p (p) !fs-ro
+  (and (stringp p) (fx> (len p) 0) (sh/file-p p)))
+
+;; Launch arguments default only when the option is absent, not when its value is missing.
+(def- cli-get ((args (list str)) (flag str)) -> (? str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag)
+     (if (null (cdr args))
+       (error (cat "Missing value for " flag))
+       (car (cdr args))))
+    (t (cli-get (cdr args) flag))))
+
+;; Returns t if flag is present anywhere in args.
+(def cli-has-p (args flag)
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (cli-has-p (cdr args) flag))))
+
+;; Returns t if backend is one of "cpu", "cuda", or "auto".
+(def valid-backend-p (b)
+  (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
+
+;; Returns t if transport is one of "tcp" or "nccl".
+(def valid-transport-p (tr)
+  (or (equal tr "tcp") (equal tr "nccl")))
+
+;; Parses a strict base-10 integer CLI flag and enforces a minimum bound min-val.
+(def parse-int-flag (flag raw min-val)
+  (let ((v (strx/parse-int-strict raw)))
+    (if (and (not (null v)) (fx>= v min-val))
+      v
+      (error (cat "Invalid " flag " value (expected integer >= " (str min-val) "): " raw)))))
+
+;; Collects values from map m in the exact order of key list ks.
+(def map-vals-by-keys (m ks)
+  (if (null ks)
+    nil
+    (cons (get m (car ks)) (map-vals-by-keys m (cdr ks)))))
+
+;; Builds a string-keyed map from parallel key list ks and value list vs.
+(def map-from-keys-vals-loop (ks vs acc)
+  (if (null ks)
+    acc
+    (map-from-keys-vals-loop (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
+
+;; Builds a map from key list ks and value list vs.
+(def map-from-keys-vals (ks vs)
+  (map-from-keys-vals-loop ks vs (make-map)))
+
+;; Uploads every Tensor in list ts to sess and returns the list of rt-backed Tensors.
+(def upload-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let ((rt-t (assert-ok "ml-upload-tensor!" (xrt/ml-upload-tensor! sess (car ts)))))
+      (cons rt-t (upload-list! sess (cdr ts))))))
+
+;; Uploads a string-keyed map of Tensors to sess preserving keys ks.
+(def upload-param-map! (sess m ks) (!io !fs !fs-ro !net !try)
+  (map-from-keys-vals ks (upload-list! sess (map-vals-by-keys m ks))))
+
+;; Downloads a list of rt-backed Tensors into a flat list of f32 value lists.
+(def download-vals-list! (sess ts) (!io !fs !fs-ro !net !try)
+  (if (null ts)
+    nil
+    (let ((vals (assert-ok "ml-to-host-list!" (xrt/ml-to-host-list! sess (car ts)))))
+      (cons vals (download-vals-list! sess (cdr ts))))))
+
+;; Frees every rt-backed Tensor in list ts on sess.
+(def free-tensor-list! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (let* ((t (car ts))
+           (_f (if (ten/tensor-is-rt-p t)
+                 (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle t)))
+                 t)))
+      (free-tensor-list! sess (cdr ts)))))
+
+;; Builds a synthetic MiniGPT batch for rank with deliberate unequal valid-token padding.
+(def make-rank-batch (rank batch-size seq-len vocab-size)
+  (let* ((total (fx* batch-size seq-len))
+         (pad-count (if (fx= rank 0) 1 3))
+         (in-vals (make-rank-tokens 0 total rank vocab-size 0 0 nil))
+         (tgt-vals (make-rank-tokens 0 total rank vocab-size 1 pad-count nil))
+         (in-t (ten/tensor-from-i64-list (list batch-size seq-len) in-vals))
+         (tgt-t (ten/tensor-from-i64-list (list batch-size seq-len) tgt-vals)))
+    (cons in-t tgt-t)))
+
+;; Recursively constructs flat token ids with trailing -100 ignore tokens for targets.
+(def make-rank-tokens (i total rank vocab-size shift pad-count acc)
+  (if (fx>= i total)
+    (reverse acc)
+    (let ((tok (if (and (fx> pad-count 0) (fx>= i (fx- total pad-count)))
+                 -100
+                 (fxmod (fx+ (fx* rank 11) (fx+ (fx* (fx+ i shift) 3) 1)) vocab-size))))
+      (make-rank-tokens (fx+ i 1) total rank vocab-size shift pad-count (cons tok acc)))))
+
+;; Runs n DDP MiniGPT steps on pg and returns (list loss-first loss-last params opt seq).
+(def ddp-train-loop! (sess pg seq cfg ks params opt-state x-ids y-ids step total-steps loss-first loss-last) (!io !fs !fs-ro !net !try)
+  (if (fx> step total-steps)
+    (list loss-first loss-last params opt-state seq)
+    (let* ((res (assert-ok (cat "ddp-minigpt-step! " (str step))
+                  (dist/ddp-minigpt-step! pg seq cfg params opt-state x-ids y-ids -100 0.03 0.9 0.999 1e-8 0.01)))
+           (lv (nth 0 res))
+           (p1 (nth 1 res))
+           (o1 (nth 2 res))
+           (seq1 (nth 3 res))
+           (_fp (free-tensor-list! sess (map-vals-by-keys params ks)))
+           (_fm (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-m opt-state) ks)))
+           (_fv (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-v opt-state) ks)))
+           (lf (if (fx= step 1) lv loss-first)))
+      (ddp-train-loop! sess pg seq1 cfg ks p1 o1 x-ids y-ids (fx+ step 1) total-steps lf lv))))
+
+;; Runs one distributed worker rank for the DDP MiniGPT showcase and writes its result sexp.
+(def run-worker! (rank world port rt-bin out-path backend transport device) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (assert-ok "worker rt-start"
+                 (if (fx>= device 0)
+                   (rt/rt-start-device rt-bin backend device)
+                   (rt/rt-start rt-bin backend))))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((pg (assert-ok "worker dist-init!"
+                              (dist/dist-init! sess 0 rank world transport "127.0.0.1" port "ddp_showcase_tok" 15000)))
+                        (cfg (nn/make-minigptcfg 32 16 2 2 32 8 10000.0 1e-5))
+                        (init-params (nn/init-minigpt cfg (ph/rng-key 42 7)))
+                        (ks (map-keys init-params))
+                        (init-opt (opt/adamw-init init-params))
+                        (rt-params (upload-param-map! sess init-params ks))
+                        (rt-m (upload-param-map! sess (opt/adamstate-m init-opt) ks))
+                        (rt-v (upload-param-map! sess (opt/adamstate-v init-opt) ks))
+                        (rt-opt (opt/make-adamstate 0 rt-m rt-v))
+                        (batch (make-rank-batch rank 2 8 32))
+                        (x-ids (assert-ok "upload x" (xrt/ml-upload-tensor! sess (car batch))))
+                        (y-ids (assert-ok "upload y" (xrt/ml-upload-tensor! sess (cdr batch))))
+                        (res (ddp-train-loop! sess pg 1 cfg ks rt-params rt-opt x-ids y-ids 1 6 0.0 0.0))
+                        (loss-first (nth 0 res))
+                        (loss-last (nth 1 res))
+                        (final-params (nth 2 res))
+                        (final-opt (nth 3 res))
+                        (param-vals (download-vals-list! sess (map-vals-by-keys final-params ks)))
+                        (_fp (free-tensor-list! sess (map-vals-by-keys final-params ks)))
+                        (_fm (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-m final-opt) ks)))
+                        (_fv (free-tensor-list! sess (map-vals-by-keys (opt/adamstate-v final-opt) ks)))
+                        (_fx (free-tensor-list! sess (list x-ids y-ids)))
+                        (_dd (assert-ok "worker dist-destroy!" (dist/dist-destroy! pg)))
+                        (payload (list loss-first loss-last param-vals)))
+                   (write-file out-path (format-sexp payload))
+                   t))))
+         (_st (rt/rt-stop sess)))
+    (if (eq (at tr 0) 'ok)
+      0
+      (error (cat "DDP showcase worker rank " (str rank) " failed: " (str (at tr 1)))))))
+
+;; Finds ptxas at an explicit absolute path or through the usual safe host probes.
+(def find-ptxas () (!fs-ro !exec)
+  (let ((override (sh/getenv "ALIEN_ML_PTXAS")))
+    (if (and (stringp override) (fx> (len override) 0))
+      (if (and (strx/starts-with override "/") (exe-path-p override))
+        override
+        (error "ALIEN_ML_PTXAS must name an executable absolute path"))
+      (let ((from-path (sh/which "ptxas"))
+            (u0 "/usr/local/cuda/bin/ptxas")
+            (u13 "/usr/local/cuda-13.3/bin/ptxas")
+            (u12 "/usr/local/cuda-12.0/bin/ptxas"))
+        (cond
+          ((exe-path-p from-path) from-path)
+          ((exe-path-p u0) u0)
+          ((exe-path-p u13) u13)
+          ((exe-path-p u12) u12)
+          (t ""))))))
+
+;; Compiles PTX text with real ptxas for arch ("sm_80" or "sm_90") in tmpdir.
+(def run-ptxas-check! (ptxas-bin tmpdir name arch ptx-text) (!fs !exec)
+  (let* ((ptx-path (cat tmpdir "/" name "_" arch ".ptx"))
+         (cubin-path (cat tmpdir "/" name "_" arch ".cubin"))
+         (_w (write-file ptx-path ptx-text))
+         (res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" arch) ptx-path "-o" cubin-path) ""))
+         (rc (at res 0)))
+    (if (fx= rc 0)
+      t
+      (error (cat "ptxas FAILED for " name " (" arch ", rc=" (str rc) "):\n"
+                  (at res 1) "\n" (at res 2))))))
+
+;; Verifies a GirKernel through gv/verify-kernel, ptx_emit, ptx-parse, and ptxas sm_80/sm_90.
+(def verify-kernel-ptx! (ptxas-bin tmpdir label k) (!io !fs !exec)
+  (let* ((_vk (assert-ok (cat label " gv/verify-kernel") (gv/verify-kernel k)))
+         (p80 (assert-ok (cat label " emit-ptx sm_80") (pe/emit-ptx k 'sm_80)))
+         (p90 (assert-ok (cat label " emit-ptx sm_90") (pe/emit-ptx k 'sm_90)))
+         (_pp80 (assert-ok (cat label " ptx-parse sm_80") (pi/ptx-parse p80)))
+         (_pp90 (assert-ok (cat label " ptx-parse sm_90") (pi/ptx-parse p90)))
+         (ident (pe/ptx-ident label)))
+    (if (equal ptxas-bin "")
+      (print (cat "  [SKIP] ptxas not found for " label))
+      (progn
+        (run-ptxas-check! ptxas-bin tmpdir ident "sm_80" p80)
+        (run-ptxas-check! ptxas-bin tmpdir ident "sm_90" p90)))
+    t))
+
+;; Verifies all synthesized kernels in a FusedPlan through ptx_emit + ptxas sm_80/sm_90.
+(def verify-plan-kernels-loop! (ptxas-bin tmpdir prefix ks idx) (!io !fs !exec)
+  (if (null ks)
+    t
+    (let* ((entry (car ks))
+           (kname (car entry))
+           (gir (car (cdr entry)))
+           (_v (verify-kernel-ptx! ptxas-bin tmpdir (cat prefix "_" kname "_" (str idx)) gir)))
+      (verify-plan-kernels-loop! ptxas-bin tmpdir prefix (cdr ks) (fx+ idx 1)))))
+
+;; Captures a fused MiniGPT subgraph and reports parsing separately from optional assembly.
+(def verify-minigpt-fused-ptx! (tmpdir) (!io !fs !fs-ro !exec)
+  (let* ((ptxas-bin (find-ptxas))
+         (sub-fn (lambda (ins)
+                   (let* ((x (nth 0 ins))
+                          (w1 (nth 1 ins))
+                          (g (nth 2 ins))
+                          (u (nth 3 ins))
+                          (rn (ops/t-rmsnorm x w1 1e-5))
+                          (sm (ops/t-softmax rn -1))
+                          (sw (ops/t-mul (ops/t-silu (ops/t-add g sm)) u)))
+                     (ops/t-add sw x))))
+         (specs (list (list "x" 'f32 '(2 8 16))
+                      (list "w1" 'f32 '(16))
+                      (list "g" 'f32 '(2 8 16))
+                      (list "u" 'f32 '(2 8 16))))
+         (cap (assert-ok "gr/ml-capture ddp_minigpt" (gr/ml-capture "ddp_minigpt" 1 sub-fn specs nil)))
+         (plan (assert-ok "fu/fuse-graph ddp_minigpt" (fu/fuse-graph cap)))
+         (fks (fu/fusedplan-fused-kernels plan))
+         (_kcnt (assert-true "ddp_minigpt fused >= 1 kernel" (fx>= (length fks) 1)))
+         (_vks (verify-plan-kernels-loop! ptxas-bin tmpdir "ddp_minigpt" fks 0)))
+    (print (cat "  [OK] Fused MiniGPT subgraph into " (str (length fks)) " IR-verified PTX kernel(s)"
+                (if (equal ptxas-bin "") "" "; ptxas checked sm_80 and sm_90")))
+    t))
+
+;; Spawns world DDP worker processes, pinning ALIEN_ML_DEVICE_ID=rank on cuda/auto backends.
+(def spawn-ddp-workers! (worker-bin rt-bin tmpdir rank world port backend transport acc) (!exec)
+  (if (fx>= rank world)
+    (reverse acc)
+    (let* ((out-path (sh/path-join tmpdir (cat "rank" (str rank) ".sexp")))
+           (base-argv (list worker-bin "--call" "main" "--" "--worker"
+                            "--rank" (str rank) "--world" (str world)
+                            "--port" (str port) "--rt" rt-bin "--out" out-path
+                            "--backend" backend "--transport" transport
+                            "--device" (str rank)))
+           (argv (if (equal backend "cpu")
+                   base-argv
+                   (cons "/usr/bin/env" (cons (cat "ALIEN_ML_DEVICE_ID=" (str rank)) base-argv))))
+           (ph (proc-spawn argv)))
+      (spawn-ddp-workers! worker-bin rt-bin tmpdir (fx+ rank 1) world port backend transport
+                          (cons (cons ph out-path) acc)))))
+
+;; Waits on all spawned worker handles before any assertion so no worker is orphaned.
+(def wait-ddp-workers! (entries acc) (!exec)
+  (if (null entries)
+    (reverse acc)
+    (let* ((entry (car entries))
+           (rc (proc-wait (car entry))))
+      (wait-ddp-workers! (cdr entries) (cons (cons rc (cdr entry)) acc)))))
+
+;; Asserts every worker exited 0 and parses each worker's output S-expr into a list.
+(def parse-worker-results! (rc-entries rank acc) (!fs-ro)
+  (if (null rc-entries)
+    (reverse acc)
+    (let* ((entry (car rc-entries))
+           (rc (car entry))
+           (out-path (cdr entry))
+           (_r (assert-true (cat "rank " (str rank) " exit 0, got " (str rc)) (fx= rc 0)))
+           (sexp (car (parse-lisp (read-file out-path)))))
+      (parse-worker-results! (cdr rc-entries) (fx+ rank 1) (cons sexp acc)))))
+
+;; Verifies finite decreasing loss on all ranks and bit-identical weights across all ranks.
+(def verify-worker-results (results ref-w rank)
+  (if (null results)
+    t
+    (let* ((res (car results))
+           (l-first (nth 0 res))
+           (l-last (nth 1 res))
+           (w (nth 2 res))
+           (_eq (if (fx> rank 0)
+                  (assert-true (cat "rank 0 and rank " (str rank) " weights bit-identical")
+                               (equal ref-w w))
+                  t))
+           (_fin (assert-true (cat "rank " (str rank) " final loss finite")
+                              (and (f64= l-last l-last) (f64< l-last 1e30) (f64> l-last -1e30))))
+           (_dec (assert-true (cat "rank " (str rank) " DDP MiniGPT loss decreased")
+                              (f64< l-last l-first))))
+      (verify-worker-results (cdr results) ref-w (fx+ rank 1)))))
+
+;; Runs the multi-rank DDP MiniGPT coordinator showcase and fused PTX verification.
+(def run-coordinator! (rt-override backend transport world) (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "ddp-minigpt-showcase"))
+         (tr (xa-try
+               (lambda ()
+                 (let* ((rt-bin (if (and (stringp rt-override) (fx> (len rt-override) 0))
+                                  rt-override
+                                  (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))
+                        (worker-bin (sh/path-join tmpdir "ddp_minigpt_worker"))
+                        (comp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib"
+                                                 "--file" "examples/ml/train_ddp_minigpt.aln"
+                                                 "--out-elf" worker-bin)
+                                           ""))
+                        (_crc (assert-true (cat "compile worker failed: " (at comp 2)) (fx= (at comp 0) 0)))
+                        (port (fx+ 20000 (fxmod (sys-time-ns) 8000)))
+                        (_hdr (print (cat "Launching " (str world) "-rank DDP MiniGPT showcase (backend="
+                                          backend ", transport=" transport ") on port " (str port) "...")))
+                        (spawned (spawn-ddp-workers! worker-bin rt-bin tmpdir 0 world port backend transport nil))
+                        (waited (wait-ddp-workers! spawned nil))
+                        (results (parse-worker-results! waited 0 nil))
+                        (res0 (car results))
+                        (l0-first (nth 0 res0))
+                        (l0-last (nth 1 res0))
+                        (w0 (nth 2 res0))
+                        (_ver (verify-worker-results results w0 0))
+                        (_log (print (cat "  [OK] " (str world) "-rank DDP MiniGPT loss: "
+                                          (str l0-first) " -> " (str l0-last))))
+                        (_ptx (verify-minigpt-fused-ptx! tmpdir)))
+                   t))))
+         (_rm (sh/rm-rf tmpdir)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print "DDP_MINIGPT_SHOWCASE_OK")
+        0)
+      (error (cat "DDP_MINIGPT_SHOWCASE FAILED: " (str (at tr 1)))))))
+
+;; Entry point supporting coordinator mode (default) and --worker rank mode.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (backend (or (cli-get args "--backend") "cpu"))
+         (_vb (assert-true (cat "valid --backend (cpu|cuda|auto), got " backend)
+                           (valid-backend-p backend)))
+         (transport (or (cli-get args "--transport") "tcp"))
+         (_vt (assert-true (cat "valid --transport (tcp|nccl), got " transport)
+                           (valid-transport-p transport)))
+         (world (parse-int-flag "--world" (or (cli-get args "--world") "2") 1)))
+    (if (cli-has-p args "--worker")
+      (let* ((rank (parse-int-flag "--rank" (or (cli-get args "--rank") "0") 0))
+             (port (parse-int-flag "--port" (or (cli-get args "--port") "29100") 1))
+             (rt-bin (or (cli-get args "--rt") ""))
+             (out-path (or (cli-get args "--out") ""))
+             (raw-device (cli-get args "--device"))
+             (device (cond
+                       ((not (null raw-device)) (parse-int-flag "--device" raw-device 0))
+                       ((not (equal backend "cpu")) rank)
+                       (t -1))))
+        (run-worker! rank world port rt-bin out-path backend transport device))
+      (run-coordinator! (or (cli-get args "--rt") "") backend transport world))))

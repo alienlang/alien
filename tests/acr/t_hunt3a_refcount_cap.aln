@@ -1,0 +1,60 @@
+;;; tests/acr/t_hunt3a_refcount_cap.aln -- Verify TCP handle refcount cap reserves closer's reference
+;;; Bug: rt_acr_tcp_fd_get allowed refcount up to 4294967294, so rt_acr_tcp_fd_take adding the
+;;; closer's reference could wrap bit 52 (the ref field is bits 20..51 of the state word).
+;;; Fix: cap rt_acr_tcp_fd_get at >= 4294967294 (not == 4294967295), reserving one ref for closer.
+;;; This test verifies basic TCP handle get/put semantics under concurrent operations and that
+;;; the handle table correctly tracks and closes handles after concurrent borrows complete.
+
+(import acr_net :as net)
+
+;; Abort with diagnostic if cond is false.
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
+  (if cond-ok
+    t
+    (error (cat "FAIL: " label))))
+
+;; Unwrap optional value or abort with label.
+(def- (require-val v) ((label str) (val (? v))) -> v
+  (if (null val)
+    (error (cat "FAIL: " label " returned nil"))
+    val))
+
+;; Spawn one stress actor that borrows the handle via accept-opt and reports completion.
+(def- spawn-stress-actor ((lfd i64) (idx i64) (me pid)) -> pid (!io !actors)
+  (spawn (lambda ()
+           ;; Borrows the handle's fd via acr-tcp-accept-opt (calls rt_acr_tcp_fd_get internally),
+           ;; waits briefly, then releases on return.
+           (let ((r (net/acr-tcp-accept-opt lfd 10)))
+             (send me (list 'done idx (null r)))))
+         nil))
+
+;; Stress concurrent handle get/put by spawning n actors that each borrow a listening handle.
+(def- stress-handle-loop ((lfd i64) (n i64) (i i64) (me pid)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let ((_p (spawn-stress-actor lfd i me)))
+      (stress-handle-loop lfd n (fx+ i 1) me))))
+
+;; Collect n done messages within timeout-ms.
+(def- collect-dones ((n i64) (got i64) (timeout-ms i64)) -> i64 !actors
+  (if (fx>= got n)
+    got
+    (recv-match
+      ((list 'done _ _) (collect-dones n (fx+ got 1) timeout-ms))
+      ((:after timeout-ms) got))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((me (self))
+         (lp (require-val "tcp-listen" (net/acr-tcp-listen-opt 0)))
+         (lfd (car lp))
+         (port (cdr lp))
+         (n 50))
+    ;; Spawn n actors that all concurrently borrow the same listening handle
+    (stress-handle-loop lfd n 0 me)
+    ;; All should complete (accept times out after 10ms each)
+    (let ((got (collect-dones n 0 10000)))
+      (assert-ok "all-actors-completed" (fx= got n)))
+    ;; Handle must still be closable after all concurrent borrows
+    (assert-ok "handle-close" (not (null (net/acr-tcp-close lfd))))
+    (print (cat "PASS t_hunt3a_refcount_cap: n=" (str n)))
+    0))

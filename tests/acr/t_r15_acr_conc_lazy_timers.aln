@@ -1,0 +1,232 @@
+;;; tests/acr/t_r15_acr_conc_lazy_timers.aln -- Regression test for lazily armed recv-timeout deadlines (r15).
+;;; A green (recv-timeout ms) hands its timeout to its worker unarmed and the worker arms it at its next timer scan,
+;;; while a fired timer marks the woken receiver (act+128 = -1). Gates:
+;;;   A) a timeout never fires early (elapsed >= ms on the same monotonic clock) and still fires promptly, for
+;;;      1..50 ms, on idle workers and on workers saturated by preemptible CPU hogs;
+;;;   B) mail that arrives before the deadline wins and returns (ok . msg);
+;;;   C) a fired timer's marker never leaks into a later timed or untimed wait;
+;;;   D) 200 concurrent waiters all time out on time (many unarmed entries per worker scan);
+;;;   E) a peer racing its messages against the receiver's 1-2 ms deadlines loses and duplicates nothing;
+;;;   F) recv-match :after (absolute deadlines) still times out after skipping unmatched mail, keeping its order;
+;;;   G) killing an actor parked on an unarmed deadline exits it promptly with (down pid error).
+;;; Run: alien --acr --lib-dir lib --file tests/acr/t_r15_acr_conc_lazy_timers.aln --bin /tmp/t && ALIEN_ACR_WORKERS=4 /tmp/t
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Abort with label unless ok holds.
+(def- assert-ok ((label str) ok) -> bool
+  (if ok t (error (cat "t_r15_acr_conc_lazy_timers FAIL: " label))))
+
+;; Wait on an empty mailbox for ms milliseconds, returning the elapsed monotonic nanoseconds (fails on mail).
+(def- timed-wait ((ms i64)) -> i64 (!io !actors)
+  (let* ((t0 (net/acr-monotonic-ns))
+         (r (recv-timeout ms))
+         (dt (fx- (net/acr-monotonic-ns) t0)))
+    (assert-ok (cat "A: unexpected mail during a " (str ms) " ms wait") (null r))
+    dt))
+
+;; Check each timeout in mss never fires early and fires within slack-ms of its deadline.
+(def- check-waits ((tag str) (mss (list i64)) (slack-ms i64)) -> bool (!io !actors)
+  (if (null mss)
+    t
+    (let* ((ms (car mss))
+           (dt (timed-wait ms)))
+      (assert-ok (cat tag ": " (str ms) " ms timeout fired early after " (str dt) " ns") (fx>= dt (fx* ms 1000000)))
+      (assert-ok (cat tag ": " (str ms) " ms timeout late (" (str dt) " ns)") (fx< dt (fx* (fx+ ms slack-ms) 1000000)))
+      (check-waits tag (cdr mss) slack-ms))))
+
+;; Green prober running the gate-A waits and reporting completion to parent.
+(def- gate-a-prober ((parent pid) (tag str) (slack-ms i64)) (!io !actors)
+  (check-waits tag (list 1 2 5 10 20 50 1 1 3) slack-ms)
+  (send parent (list 'a-done tag)))
+
+;; Preemptible CPU hog: spins in chunks, polling its mailbox without blocking until it sees 'stop.
+(def- hog ((parent pid) (n i64)) (!io !actors)
+  (if (fx= (hog-spin 20000 0) -1)
+    nil
+    (let ((m (recv-timeout 0)))
+      (if (and (pairp m) (eq (cdr m) 'stop))
+        (send parent 'hog-done)
+        (hog parent (fx+ n 1))))))
+
+;; Busy arithmetic loop of k iterations (a loop header the ACR pass preempts).
+(def- hog-spin ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (hog-spin (fx- k 1) (fxand (fx+ (fx* acc 31) k) 1048575))))
+
+;; Spawn n hogs, returning their pids.
+(def- spawn-hogs ((parent pid) (n i64) (acc (list pid))) -> (list pid) (!io !actors)
+  (if (fx<= n 0)
+    acc
+    (spawn-hogs parent (fx- n 1) (cons (spawn hog (list parent 0)) acc))))
+
+;; Send msg to every pid in pids.
+(def- send-all ((pids (list pid)) msg) !actors
+  (if (null pids)
+    t
+    (progn
+      (send (car pids) msg)
+      (send-all (cdr pids) msg))))
+
+;; Receive exactly n messages equal to want within to-ms each, failing on anything else.
+(def- expect-n ((label str) (n i64) want (to-ms i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (let ((r (recv-timeout to-ms)))
+      (assert-ok (cat label ": timed out") (pairp r))
+      (assert-ok (cat label ": unexpected " (format-sexp (cdr r))) (equal (cdr r) want))
+      (expect-n label (fx- n 1) want to-ms))))
+
+;; Wait for a monitored gate actor's want report and then its normal exit, so a failed assertion (an error exit)
+;; fails the test at once and no stray down notice reaches a later gate.
+(def- await-gate ((label str) want (to-ms i64)) -> bool !actors
+  (let ((r (recv-timeout to-ms)))
+    (assert-ok (cat label ": no report") (pairp r))
+    (assert-ok (cat label ": gate failed: " (format-sexp (cdr r))) (equal (cdr r) want)))
+  (let ((d (recv-timeout to-ms)))
+    (assert-ok (cat label ": gate did not exit normally")
+      (and (pairp d) (pairp (cdr d)) (eq (car (cdr d)) 'down) (eq (nth 2 (cdr d)) 'normal)))))
+
+;; Sleep delay-ms (an empty-mailbox timed wait), then send msg to dst.
+(def- delayed-sender ((dst pid) (delay-ms i64) msg) (!io !actors)
+  (recv-timeout delay-ms)
+  (send dst msg))
+
+;; Gate B and C on a fresh green actor; reports 'bc-done.
+(def- gate-bc ((parent pid)) (!io !actors)
+  (let* ((me (self))
+         ;; B: mail before the deadline returns (ok . msg) long before 5 s.
+         (t0 (net/acr-monotonic-ns))
+         (_s (spawn delayed-sender (list me 5 'early)))
+         (r (recv-timeout 5000))
+         (dt (fx- (net/acr-monotonic-ns) t0)))
+    (assert-ok "B: early mail" (and (pairp r) (eq (car r) 'ok) (eq (cdr r) 'early)))
+    (assert-ok "B: early mail took the whole timeout" (fx< dt 4000000000))
+    ;; C1: a fired timer, then mail already queued: the next timed wait returns the mail.
+    (assert-ok "C1: fired" (null (recv-timeout 1)))
+    (send me 'queued)
+    (let ((r2 (recv-timeout 1000)))
+      (assert-ok "C1: queued mail after a fired timer" (and (pairp r2) (eq (cdr r2) 'queued))))
+    ;; C2: a fired timer, then an untimed recv must block until real mail arrives (>= the sender's own 20 ms).
+    (assert-ok "C2: fired" (null (recv-timeout 2)))
+    (let* ((t1 (net/acr-monotonic-ns))
+           (_s2 (spawn delayed-sender (list me 20 'late)))
+           (m (recv))
+           (dt2 (fx- (net/acr-monotonic-ns) t1)))
+      (assert-ok "C2: untimed recv returned the wrong message" (eq m 'late))
+      (assert-ok (cat "C2: untimed recv returned early after " (str dt2) " ns") (fx>= dt2 20000000)))
+    ;; C3: a fired timer, then a long timed wait woken by mail, then a short wait that must time out again.
+    (assert-ok "C3: fired" (null (recv-timeout 1)))
+    (spawn delayed-sender (list me 3 'mid))
+    (let ((r3 (recv-timeout 3000)))
+      (assert-ok "C3: mid mail" (and (pairp r3) (eq (cdr r3) 'mid))))
+    (assert-ok "C3: refire" (null (recv-timeout 1)))
+    (send parent 'bc-done)))
+
+;; Gate D waiter: one 30 ms timed wait, reporting its elapsed nanoseconds.
+(def- d-waiter ((parent pid)) (!io !actors)
+  (let* ((t0 (net/acr-monotonic-ns))
+         (r (recv-timeout 30))
+         (dt (fx- (net/acr-monotonic-ns) t0)))
+    (send parent (list 'd-done (null r) dt))))
+
+;; Collect n gate-D reports, checking every waiter timed out after at least 30 ms and within the slack.
+(def- collect-d ((n i64) (slack-ms i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (let ((r (recv-timeout 20000)))
+      (assert-ok "D: missing report" (pairp r))
+      (let ((m (cdr r)))
+        (assert-ok "D: bad report" (and (pairp m) (eq (car m) 'd-done)))
+        (assert-ok "D: waiter got mail" (nth 1 m))
+        (assert-ok (cat "D: early timeout " (str (nth 2 m)) " ns") (fx>= (nth 2 m) 30000000))
+        (assert-ok (cat "D: late timeout " (str (nth 2 m)) " ns") (fx< (nth 2 m) (fx* (fx+ 30 slack-ms) 1000000)))
+        (collect-d (fx- n 1) slack-ms)))))
+
+;; Spawn n gate-D waiters.
+(def- spawn-d ((parent pid) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (spawn d-waiter (list parent))
+      (spawn-d parent (fx- n 1)))))
+
+;; Gate E receiver: 1-2 ms timed waits until 'stop, summing the ids it received; reports (sum . timeouts).
+(def- e-receiver ((parent pid) (sum i64) (tmo i64) (k i64)) (!io !actors)
+  (let ((r (recv-timeout (fx+ 1 (fxand k 1)))))
+    (cond
+      ((null r) (e-receiver parent sum (fx+ tmo 1) (fx+ k 1)))
+      ((eq (cdr r) 'stop) (send parent (list 'e-done sum tmo)))
+      (t (e-receiver parent (fx+ sum (cdr r)) tmo (fx+ k 1))))))
+
+;; Gate E sender: sends ids 1..n to dst with 0-2 ms pauses so deliveries race the receiver's deadlines.
+(def- e-sender ((dst pid) (i i64) (n i64) (parent pid)) (!io !actors)
+  (if (fx> i n)
+    (progn
+      (send dst 'stop)
+      (send parent 'e-sent))
+    (progn
+      (recv-timeout (fxand i 3))
+      (send dst i)
+      (e-sender dst (fx+ i 1) n parent))))
+
+;; Gate F on a fresh green actor: recv-match :after skips unmatched mail, times out, and keeps FIFO order.
+(def- gate-f ((parent pid)) (!io !actors)
+  (let* ((me (self))
+         (_n1 (send me 'noise1))
+         (_n2 (send me 'noise2))
+         (t0 (net/acr-monotonic-ns))
+         (r (recv-match
+              ('wanted 'got)
+              ((:after 30) 'timeout)))
+         (dt (fx- (net/acr-monotonic-ns) t0)))
+    (assert-ok "F: recv-match result" (eq r 'timeout))
+    (assert-ok (cat "F: recv-match :after early (" (str dt) " ns)") (fx>= dt 30000000))
+    (assert-ok "F: noise order 1" (eq (recv) 'noise1))
+    (assert-ok "F: noise order 2" (eq (recv) 'noise2))
+    (send parent 'f-done)))
+
+;; Gate G victim: parks on a 100 s unarmed deadline after announcing itself.
+(def- g-victim ((parent pid)) (!io !actors)
+  (send parent 'g-ready)
+  (recv-timeout 100000)
+  (send parent 'g-woke))
+
+;; Run every gate from native main (each green-actor gate on fresh actors), printing PASS at the end.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((me (self)))
+    ;; A on idle workers, then with 8 preemptible hogs saturating every worker.
+    (monitor (spawn gate-a-prober (list me "A-idle" 3000)))
+    (await-gate "A-idle" (list 'a-done "A-idle") 60000)
+    (let ((hogs (spawn-hogs me 8 nil)))
+      (monitor (spawn gate-a-prober (list me "A-busy" 5000)))
+      (await-gate "A-busy" (list 'a-done "A-busy") 120000)
+      (send-all hogs 'stop)
+      (expect-n "A-busy hogs" 8 'hog-done 60000))
+    (monitor (spawn gate-bc (list me)))
+    (await-gate "BC" 'bc-done 60000)
+    (spawn-d me 200)
+    (collect-d 200 5000)
+    (let ((rx (spawn e-receiver (list me 0 0 0))))
+      (spawn e-sender (list rx 1 400 me))
+      (let* ((a (recv-timeout 60000))
+             (b (recv-timeout 60000))
+             (done (if (and (pairp a) (pairp (cdr a)) (eq (car (cdr a)) 'e-done)) (cdr a) (cdr b))))
+        (assert-ok "E: reports" (and (pairp a) (pairp b) (pairp done) (eq (car done) 'e-done)))
+        (assert-ok (cat "E: lost or duplicated ids, sum " (str (nth 1 done))) (fx= (nth 1 done) 80200))))
+    (monitor (spawn gate-f (list me)))
+    (await-gate "F" 'f-done 60000)
+    (let ((vic (spawn g-victim (list me))))
+      (monitor vic)
+      (expect-n "G ready" 1 'g-ready 60000)
+      (recv-timeout 20)
+      (let ((t0 (net/acr-monotonic-ns)))
+        (sup/exit-actor vic 'kill)
+        (let ((dm (recv-timeout 5000)))
+          (assert-ok "G: down notice" (and (pairp dm) (pairp (cdr dm)) (eq (car (cdr dm)) 'down)
+                                           (eq (nth 2 (cdr dm)) 'error)))
+          (assert-ok "G: kill was not prompt" (fx< (fx- (net/acr-monotonic-ns) t0) 4000000000)))))
+    (print "PASS t_r15_acr_conc_lazy_timers")
+    0))

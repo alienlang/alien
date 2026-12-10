@@ -1,0 +1,203 @@
+;;; tests/acr/t_perf_acr_compile.aln -- ACR compile-speed, tree-shaking, CFG soundness, and delegation test
+;;; Run: build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln (make test-acr runs it after run-acr-tests.aln)
+
+(import sh :as sh)
+
+;; Abort with a descriptive error if ok is falsy.
+(def- assert-ok ((label str) ok)
+  (if ok
+    t
+    (error (cat "t_perf_acr_compile FAIL: " label))))
+
+;; Execute argv via sys-exec and assert exit code 0, returning stdout.
+(def- run-ok ((label str) argv) -> str (!exec)
+  (let* ((res (sys-exec argv ""))
+         (rc (car res))
+         (out (cadr res))
+         (err (nth 2 res)))
+    (if (fx= rc 0)
+      out
+      (error (cat "t_perf_acr_compile FAIL [" label "] rc=" (str rc) " err=" err " out=" out)))))
+
+;; Execute argv via sys-exec and assert a non-zero exit code.
+(def- run-expect-fail ((label str) argv) -> bool (!exec)
+  (let* ((res (sys-exec argv ""))
+         (rc (car res)))
+    (assert-ok (cat label " must fail closed") (not (fx= rc 0)))))
+
+;; Return true iff substring needle occurs in haystack.
+(def- str-has-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Return the file size in bytes via sys-stat, or fail closed.
+(def- file-size ((path str)) -> i64 (!fs-ro)
+  (let ((st (sys-stat path)))
+    (assert-ok (cat "stat " path) (and (pairp st) (not (null st))))
+    (nth 0 st)))
+
+;; Accumulate the n little-endian bytes of s starting at off, most significant byte first.
+(def- le-uint-loop ((s str) (off i64) (i i64) (acc i64)) -> i64
+  (if (fx< i 0)
+    acc
+    (le-uint-loop s off (fx- i 1) (fx+ (fx* acc 256) (byte s (fx+ off i))))))
+
+;; Read an n-byte little-endian unsigned field of an ELF image, failing closed past its end.
+(def- le-uint ((s str) (off i64) (n i64)) -> i64
+  (progn
+    (assert-ok (cat "ELF field at " (str off) " inside file") (fx<= (fx+ off n) (len s)))
+    (le-uint-loop s off (fx- n 1) 0)))
+
+;; Check the 2-PT_LOAD AArch64 ELF layout: the RW segment follows the code in the file without zero padding up to
+;; a 64 KiB boundary, keeps p_offset congruent to p_vaddr modulo p_align, and starts past the code's last page.
+(def- check-a64-elf-layout ((label str) (path str)) -> bool (!fs-ro)
+  (let* ((img (read-file path))
+         (phoff (le-uint img 32 8))
+         (phnum (le-uint img 56 2))
+         (c0 (fx+ phoff 0))
+         (d0 (fx+ phoff 56))
+         (code-sz (le-uint img (fx+ c0 32) 8))
+         (code-va (le-uint img (fx+ c0 16) 8))
+         (data-off (le-uint img (fx+ d0 8) 8))
+         (data-va (le-uint img (fx+ d0 16) 8))
+         (data-sz (le-uint img (fx+ d0 32) 8))
+         (align (le-uint img (fx+ d0 48) 8)))
+    (assert-ok (cat label " has 2 PT_LOAD headers") (and (fx= phnum 2) (fx= (le-uint img c0 4) 1) (fx= (le-uint img d0 4) 1)))
+    (assert-ok (cat label " data segment is unpadded") (and (fx>= data-off code-sz) (fx< (fx- data-off code-sz) 16)))
+    (assert-ok (cat label " data p_offset == p_vaddr mod p_align") (and (fx= align 65536) (fx= (mod (fx- data-va data-off) align) 0)))
+    (assert-ok (cat label " data starts past the code pages") (fx>= data-va (fx+ code-va (fx* (fx/ (fx+ code-sz 65535) 65536) 65536))))
+    (assert-ok (cat label " file ends with the data segment") (fx= (len img) (fx+ data-off data-sz)))))
+
+;; Locates qemu-aarch64: $QEMU_AARCH64 when it names a safe executable (sh/safe-exe-p), else sh/which (the
+;; system directories, then PATH entries such as ~/bin); "" when none is found.
+(def- find-qemu-a64 () -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv-or "QEMU_AARCH64" ""))
+         (ap (if (fx> (len env) 0) (sh/abs-path env) nil))
+         (w (sh/which "qemu-aarch64")))
+    (cond
+      ((and (stringp ap) (sh/safe-exe-p ap)) ap)
+      ((stringp w) w)
+      (t ""))))
+
+;; Generate a 24-function actor program to exercise parallel user codegen (>= 16 functions) on x86-64 and AArch64.
+(def- gen-par-user-src ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    (cat acc
+      "(def- sum-all ((x i64)) -> i64 "
+      "(fx+ (f0 x) (fx+ (f1 x) (fx+ (f2 x) (fx+ (f3 x) (fx+ (f4 x) (fx+ (f5 x) "
+      "(fx+ (f6 x) (fx+ (f7 x) (fx+ (f8 x) (fx+ (f9 x) (fx+ (f10 x) (fx+ (f11 x) "
+      "(fx+ (f12 x) (fx+ (f13 x) (fx+ (f14 x) (fx+ (f15 x) (fx+ (f16 x) (fx+ (f17 x) "
+      "(fx+ (f18 x) (fx+ (f19 x) (fx+ (f20 x) (fx+ (f21 x) (fx+ (f22 x) (f23 x)))))))))))))))))))))))))"
+      "(def- worker ((p pid) (x i64)) !actors (send p (sum-all x)))"
+      "(def xa-cli-main () (!io !actors) "
+      "(let* ((me (self)) (c (spawn worker (list me 10))) (r (recv))) "
+      "(if (fx= r 516) (print \"PAR-USER-OK\") (error (cat \"bad=\" (str r)))) 0))")
+    (gen-par-user-src (fx+ i 1) n
+      (cat acc "(def- f" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n"))))
+
+;; Verify post-RA CFG verifier soundness (x86-64 and AArch64 selftests + negative reject fixtures).
+(def- check-cfg-and-rejects ((wd str)) -> bool (!exec)
+  (let* ((s1 (run-ok "selftest-all" (list "build/alien-compiler" "--call" "xa-acr-selftest-all" "--args" "()")))
+         (s2 (run-ok "selftest-a64" (list "build/alien-compiler" "--call" "xa-acr-selftest-a64" "--args" "()"))))
+    (assert-ok "selftest-all ok" (str-has-p s1 "acr-selftest-all ok"))
+    (assert-ok "selftest-a64 ok" (str-has-p s2 "acr-a64-selftest ok"))
+    (run-expect-fail "reject-jit-x64"
+      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_jit.aln" "--bin" (sh/path-join wd "rej-jit-x64")))
+    (run-expect-fail "reject-jit-a64"
+      (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t08_reject_jit.aln"
+        "--bin" (sh/path-join wd "rej-jit-a64")))
+    (run-expect-fail "reject-mmap-x64"
+      (list "build/alien" "--acr" "--file" "tests/acr/t08_reject_mmap_file.aln" "--bin" (sh/path-join wd "rej-mmap-x64")))
+    (run-expect-fail "reject-mmap-a64"
+      (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t08_reject_mmap_file.aln"
+        "--bin" (sh/path-join wd "rej-mmap-a64")))))
+
+;; Verify parallel user codegen (>= 24 functions) compiles and runs on both x86-64 and AArch64.
+(def- check-par-user-codegen ((wd str) (qemu str)) -> bool (!fs !exec)
+  (let ((src-path (sh/path-join wd "par24.aln"))
+        (bin-x64 (sh/path-join wd "par24-x64"))
+        (bin-a64 (sh/path-join wd "par24-a64")))
+    (write-file src-path (gen-par-user-src 0 24 ""))
+    (run-ok "build-par24-x64" (list "build/alien" "--acr" "--file" src-path "--bin" bin-x64))
+    (assert-ok "run-par24-x64" (str-has-p (run-ok "exec-par24-x64" (list bin-x64)) "PAR-USER-OK"))
+    (run-ok "build-par24-a64"
+      (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" src-path "--bin" bin-a64))
+    (if (fx> (len qemu) 0)
+      (assert-ok "run-par24-a64" (str-has-p (run-ok "exec-par24-a64" (list qemu bin-a64)) "PAR-USER-OK"))
+      t)))
+
+;; Verify pre-lowering tree-shaking shrinks actor-only binaries while keeping first-class bclos and par routines intact.
+(def- check-tree-shaking ((wd str) (qemu str)) -> bool (!fs-ro !exec)
+  (let ((t01-x64 (sh/path-join wd "shake-t01-x64"))
+        (t01-a64 (sh/path-join wd "shake-t01-a64"))
+        (t06-x64 (sh/path-join wd "shake-t06-x64"))
+        (t06-a64 (sh/path-join wd "shake-t06-a64"))
+        (t15-x64 (sh/path-join wd "shake-t15-x64"))
+        (t15-a64 (sh/path-join wd "shake-t15-a64")))
+    (run-ok "build-t01-x64" (list "build/alien" "--acr" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" t01-x64))
+    (run-ok "build-t01-a64"
+      (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t01_basic_ping_pong.aln" "--bin" t01-a64))
+    (run-ok "build-t06-x64" (list "build/alien" "--acr" "--file" "tests/acr/t06_first_class_bclos.aln" "--bin" t06-x64))
+    (run-ok "build-t06-a64"
+      (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t06_first_class_bclos.aln" "--bin" t06-a64))
+    (run-ok "build-t15-x64" (list "build/alien" "--acr" "--file" "tests/acr/t15_acr_par_future.aln" "--bin" t15-x64))
+    (run-ok "build-t15-a64"
+      (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t15_acr_par_future.aln" "--bin" t15-a64))
+    ;; The actor-only runtime does not retain distributed transport or the reactor. Leave headroom
+    ;; for core changes while staying below the old 436 KB (x64) and 449+ KB (AArch64) images.
+    (let ((sx (file-size t01-x64))
+          (sa (file-size t01-a64)))
+      (assert-ok (cat "t01-x64-shaken-size " (str sx) " < 380000") (fx< sx 380000))
+      (assert-ok (cat "t01-a64-shaken-size " (str sa) " < 400000") (fx< sa 400000)))
+    (check-a64-elf-layout "t01-a64" t01-a64)
+    (check-a64-elf-layout "t06-a64" t06-a64)
+    (check-a64-elf-layout "t15-a64" t15-a64)
+    (run-ok "run-t01-x64" (list t01-x64))
+    (run-ok "run-t06-x64" (list t06-x64))
+    (run-ok "run-t15-x64" (list t15-x64))
+    (if (fx> (len qemu) 0)
+      (progn
+        (run-ok "run-t01-a64" (list qemu t01-a64))
+        (run-ok "run-t06-a64" (list qemu t06-a64))
+        (run-ok "run-t15-a64" (list qemu t15-a64))
+        t)
+      t)))
+
+;; Verify actor-free stock delegation under --acr and case-folded rejection of SPAWN from delegation.
+(def- check-actor-free-delegation ((wd str)) -> bool (!fs !exec)
+  (let ((af-src (sh/path-join wd "actorfree.aln"))
+        (af-fp (sh/path-join wd "actorfree-fp"))
+        (af-no (sh/path-join wd "actorfree-no"))
+        (up-src (sh/path-join wd "upperspawn.aln"))
+        (up-bin (sh/path-join wd "upperspawn-bin")))
+    (write-file af-src "(def xa-cli-main () (!io) (print (str (fx+ 20 22))) 0)\n")
+    (let* ((o1 (run-ok "build-af-fp" (list "build/alien" "--acr" "--file" af-src "--bin" af-fp)))
+           (o2 (run-ok "build-af-no" (list "build/alien" "--acr" "--no-actor-fastpath" "--file" af-src "--bin" af-no)))
+           (r1 (run-ok "run-af-fp" (list af-fp)))
+           (r2 (run-ok "run-af-no" (list af-no))))
+      (assert-ok "af-delegated-stock" (str-has-p o1 "backend=x86-64"))
+      (assert-ok "af-no-fastpath-acr" (str-has-p o2 "backend=acr"))
+      (assert-ok "af-same-output" (and (equal r1 r2) (str-has-p r1 "42"))))
+    (write-file up-src
+      "(def- w ((p pid)) !actors (send p 99))\n(def xa-cli-main () (!io !actors) (let ((c (SPAWN w (list (self))))) (print (str (recv))) 0))\n")
+    (let* ((o3 (run-ok "build-upper-spawn" (list "build/alien" "--acr" "--file" up-src "--bin" up-bin)))
+           (r3 (run-ok "run-upper-spawn" (list up-bin))))
+      (assert-ok "upper-spawn-not-delegated" (str-has-p o3 "backend=acr"))
+      (assert-ok "upper-spawn-runs" (str-has-p r3 "99")))))
+
+;; Run all ACR compile-speed, codegen, tree-shaking, CFG verifier, and delegation checks inside a private scratch
+;; directory, so concurrent runs from other worktrees never overwrite or measure each other's binaries.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let ((qemu (find-qemu-a64)))
+    (assert-ok "every check returned t"
+      (sh/with-temp-dir "acr-perf-compile"
+        (lambda ((wd str)) -> bool
+          (and (check-cfg-and-rejects wd)
+               (check-par-user-codegen wd qemu)
+               (check-tree-shaking wd qemu)
+               (check-actor-free-delegation wd)))))
+    (if (fx= (len qemu) 0)
+      (print "[SKIP] t_perf_acr_compile AArch64 run checks: qemu-aarch64 not found (set QEMU_AARCH64 or add it to PATH)")
+      nil)
+    (print (cat "PASS t_perf_acr_compile: cfg=ok par24=ok shake=ok delegation=ok qemu_a64="
+                (if (fx> (len qemu) 0) "yes" "skip")))
+    0))

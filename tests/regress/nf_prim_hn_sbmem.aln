@@ -1,0 +1,112 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; NF #15: DAG-safe NaN-aware equal (rt_has_nan / rt_w1d_has_nan) checks the Tier-1 sandbox memory budget against the
+;; peak scratch mapping while growing (new table + sibling buffer + the old table that stays mapped during the rehash or
+;; copy); a budget that only fits new + sibling must fail, the exact peak must fit, and repeated failures stay clean.
+
+;; Build an x86-64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Build an AArch64 JIT trampoline package invoking runtime helper fn-addr with arity args.
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+;; Custom sandbox compiler hook resolving a named runtime entry point into an arch-appropriate trampoline.
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+;; Returns the number of currently open file descriptors in /proc/self/fd.
+
+;; Builds a list of n copies of x.
+(def mk-list (n x acc) (if (<= n 0) acc (mk-list (- n 1) x (cons x acc))))
+
+;; Builds a list of n one-element vectors (each child is pushed on the has-nan worklist).
+(def mk-vnest (n acc) (if (<= n 0) acc (mk-vnest (- n 1) (cons (vec n) acc))))
+
+;; Builds a list of n one-element lists (grows both the visited table and the worklist).
+(def mk-nest (n acc) (if (<= n 0) acc (mk-nest (- n 1) (cons (list n) acc))))
+
+;; Runs (equal xs xs) inside a Tier-1 sandbox with mb bytes of memory and ample fuel.
+(def run-eq (xs mb) !jit (xa-jit-sandbox (list "rt_b_equal" 2) "run" (list xs xs) "none" mb 1000000))
+
+;; Collapses a sandbox result: 'ok for #(ok t), 'mem for the memory-limit error, else the raw result.
+(def sb-class (r)
+  (cond
+    ((and (vecp r) (eq (at r 0) 'ok) (eq (at r 1) t)) 'ok)
+    ((and (vecp r) (eq (at r 0) 'err) (equal (at r 1) "Sandbox memory limit exceeded")) 'mem)
+    (t r)))
+
+;; Counts the sandboxed calls among k that report the memory-limit error.
+(def mem-fails (k xs mb acc) !jit
+  (if (<= k 0) acc (mem-fails (- k 1) xs mb (if (eq (sb-class (run-eq xs mb)) 'mem) (+ acc 1) acc))))
+
+(def main () !jit
+  (let* ((x300 (mk-list 300 7 nil))
+         (v600 (apply vec (mk-vnest 600 nil)))
+         (n600 (mk-nest 600 nil)))
+    (list
+      ;; visited table 512 -> 1024 entries: peak 4 KiB old + 8 KiB new
+      (sb-class (run-eq x300 8192))
+      (sb-class (run-eq x300 12280))
+      (sb-class (run-eq x300 12288))
+      ;; worklist then visited growth: last step maps 16 KiB new + 8 KiB worklist + 8 KiB old visited
+      (sb-class (run-eq v600 24576))
+      (sb-class (run-eq v600 32760))
+      (sb-class (run-eq v600 32768))
+      ;; interleaved growth of both buffers: peak 32 KiB new + 8 KiB worklist + 16 KiB old visited
+      (sb-class (run-eq n600 40960))
+      (sb-class (run-eq n600 57336))
+      (sb-class (run-eq n600 57344))
+      ;; repeated failures release their scratch and leave the sandbox usable
+      (mem-fails 64 x300 8192 0)
+      (mem-fails 64 n600 57336 0)
+      (sb-class (run-eq x300 12288))
+      (sb-class (run-eq n600 57344))
+      ;; unsandboxed equality is unaffected
+      (equal x300 x300)
+      (equal n600 n600))))

@@ -1,0 +1,104 @@
+;;; bench/pdf/pdf_report.aln -- Alien side of the pdf benchmark: writes a deterministic 200-page report (heading
+;;; with bookmark, two wrapped paragraphs, a bordered zebra-striped four-column table and a bar or line chart per page,
+;;; FlateDecode content) and extracts the text of any PDF. bench/pdf/pdf_report.py does the same with fpdf2 and pypdf
+;;; from the identical word stream.
+;;; Usage: pdf_report [--gc-size N] --call write-report --args '("OUT.pdf" 200)'  |  pdf_report --call read-report --arg IN.pdf
+;;;   Build: build/alien -O2 --lib-dir lib --file bench/pdf/pdf_report.aln --bin pdf_report
+(import pdf_write :as pw)
+(import pdf_layout :as pl)
+(import pdf :as pdf)
+(import result :as r)
+
+;; The 64-word vocabulary shared with the Python baseline.
+(def- words () -> (vec str)
+  (vec "data" "system" "report" "quarter" "revenue" "growth" "market" "region" "product" "service" "customer" "value" "network"
+       "process" "analysis" "result" "metric" "forecast" "budget" "capacity" "latency" "storage" "compute" "pipeline" "release"
+       "quality" "signal" "model" "index" "summary" "target" "trend" "volume" "margin" "channel" "segment" "platform" "partner"
+       "strategy" "outcome" "review" "update" "feature" "stable" "rapid" "global" "local" "annual" "monthly" "weekly" "steady"
+       "strong" "modest" "careful" "clear" "early" "final" "major" "minor" "new" "core" "key" "broad" "deep"))
+
+;; Next state of the shared 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Word from a generator state.
+(def- word ((x i64)) -> str (at (words) (fxmod (fxshr x 7) 64)))
+
+;; A sentence of 8 + (state mod 7) words, capitalized, ending with a period; returns it and the next state.
+(def- sentence ((x0 i64)) -> (values str i64)
+  (let* ((x1 (lcg x0)) (n (fx+ 8 (fxmod (fxshr x1 7) 7))))
+    (bind ((ws (list str)) (x2 i64)) (words-n x1 n nil)
+      (let ((s (string-join ws " "))) (values (cat (string-upcase-first s) ".") x2)))))
+
+;; n words.
+(def- words-n ((x i64) (n i64) (acc (list str))) -> (values (list str) i64)
+  (if (fx<= n 0) (values (reverse acc) x) (let ((x2 (lcg x))) (words-n x2 (fx- n 1) (cons (word x2) acc)))))
+
+;; Uppercases the first ASCII letter.
+(def- string-upcase-first ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx>= (byte s 0) 97) (fx<= (byte s 0) 122)) (cat (bytes-byte (fx- (byte s 0) 32)) (sub s 1 (len s))) s))
+
+;; A paragraph of 6 sentences.
+(def- paragraph-text ((x i64)) -> (values str i64) (para-loop x 6 nil))
+
+;; Accumulates sentences.
+(def- para-loop ((x i64) (k i64) (acc (list str))) -> (values str i64)
+  (if (fx<= k 0) (values (string-join (reverse acc) " ") x) (bind ((s str) (x2 i64)) (sentence x) (para-loop x2 (fx- k 1) (cons s acc)))))
+
+;; Eight table rows of generated values.
+(def- table-rows ((x i64) (k i64) (acc (list (list str)))) -> (values (list (list str)) i64)
+  (if (fx<= k 0) (values (reverse acc) x)
+    (let* ((x1 (lcg x)) (x2 (lcg x1)) (x3 (lcg x2)) (x4 (lcg x3)))
+      (table-rows x4 (fx- k 1)
+                  (cons (list (cat (string-upcase-first (word x1)) " " (word x2)) (str (fxmod (fxshr x2 4) 1000)) (cat (str (fxmod (fxshr x3 4) 100000)) ".00")
+                              (cat (word x4) " " (word x3) " " (word x1)))
+                        acc)))))
+
+;; Chart values from the generator.
+(def- values-n ((x i64) (k i64) (acc (list f64))) -> (values (list f64) i64)
+  (if (fx<= k 0) (values (reverse acc) x) (let ((x2 (lcg x))) (values-n x2 (fx- k 1) (cons (f64 (fxmod (fxshr x2 5) 100)) acc)))))
+
+;; One report page.
+(def- page ((i i64) (x0 i64) (w0 pw/Writer)) -> (values pw/Writer i64)
+  (bind ((title (list str)) (x1 i64)) (words-n x0 3 nil)
+    (bind ((p1 str) (x2 i64)) (paragraph-text x1)
+      (bind ((p2 str) (x3 i64)) (paragraph-text x2)
+        (bind ((rows (list (list str))) (x4 i64)) (table-rows x3 8 nil)
+          (bind ((v1 (list f64)) (x5 i64)) (values-n x4 8 nil)
+            (bind ((v2 (list f64)) (x6 i64)) (values-n x5 8 nil)
+              (let* ((w1 (->> w0 (pl/new-page) (pl/heading (cat "Section " (str (fx+ i 1)) ": " (string-join (map-cap title nil) " ")) 1)
+                              (pl/paragraph p1 (pl/default-para)) (pl/paragraph p2 (pl/default-para))
+                              (pl/table (list (pl/make-column "Region" 120.0 'left) (pl/make-column "Units" 60.0 'right) (pl/make-column "Revenue" 80.0 'right)
+                                              (pl/make-column "Notes" 208.0 'left))
+                                        rows (pl/default-table))))
+                     (cy (f64- (pw/writer-y w1) 190.0)))
+                (values (if (fx= (fxand i 1) 0)
+                          (pl/bar-chart 100.0 cy 380.0 150.0 "Units by month" v1 (list "Jan" "Feb" "Mar" "Apr" "May" "Jun" "Jul" "Aug") w1)
+                          (pl/line-chart 100.0 cy 380.0 150.0 "Latency trend" (list v1 v2) w1))
+                        x6)))))))))
+
+;; Capitalizes each word.
+(def- map-cap ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (map-cap (cdr xs) (cons (string-upcase-first (car xs)) acc))))
+
+;; Builds n pages.
+(def- pages ((i i64) (n i64) (x i64) (w pw/Writer)) -> pw/Writer
+  (if (fx>= i n) w (bind ((w2 pw/Writer) (x2 i64)) (page i x w) (pages (fx+ i 1) n x2 w2))))
+
+;; The report bytes.
+(def- report ((n i64)) -> (r/Result str str)
+  (pw/render (pages 0 n 12345 (->> (pw/new-writer) (pw/set-info "Title" "Benchmark report") (pw/set-info "Author" "pdf bench")))))
+
+;; Writes an n-page report to path; prints its size. Run as: pdf_report --gc-size 4194304 --call write-report --args '("out.pdf" 200)'
+(def write-report ((path str) (n i64)) -> i64 (!io !fs)
+  (match (report n)
+    ((r/Ok b) (progn (bytes-write-file b path 420) (print (cat "wrote " (str (len b)) " bytes")) 0))
+    ((r/Err e) (progn (print-err e) 1))))
+
+;; Extracts the text of every page of path; prints the page and character counts. Run as:
+;; pdf_report --gc-size 4194304 --call read-report --arg in.pdf
+(def read-report ((path str)) -> i64 (!io !fs-ro)
+  (match (pdf/document-text (read-file path))
+    ((r/Ok xs) (progn (print (cat "pages " (str (length xs)) " chars " (str (total xs 0)))) 0))
+    ((r/Err e) (progn (print-err e) 1))))
+
+;; Total length of page texts.
+(def- total ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (fx+ acc (len (car xs))))))

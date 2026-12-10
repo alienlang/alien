@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Rev1-H1 & Rev1-H2: symbol-to-string accepts bool (t/nil); map-from-pairs & map-merge accept heterogeneous/inferred maps.
+(def (id a) ((x a)) -> a x)
+(def check ((b bool) (xs list) (m map))
+  (let* ((s1 (symbol-to-string t))
+         (s2 (symbol-to-string nil))
+         (s3 (symbol-to-string b))
+         (mp (map-from-pairs (list (cons 'x 10) (cons "y" 20) (cons 'x 77))))
+         (ml (map-from-pairs xs))
+         (m1 (put (map) "a" 1))
+         (m2 (put (map) 'b "two"))
+         (mm1 (map-merge m1 m2))
+         (mm2 (map-merge m m1)))
+    (list s1 s2 s3 (map-len mp) (map-len ml) (map-len mm1) (map-len mm2))))
+(def main () (check t (list (cons 'k 1)) (map)))

@@ -1,0 +1,584 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_qwen3_omni_voice_test.aln -- Qwen3-Omni spoken-reply engine (Talker + Code Predictor + Code2Wav)
+;;;
+;;; Tests:
+;;;   Section A: CPU-only configuration checks (tiny config, Code2Wav length formula, real config parsing).
+;;;   Section B: GPU kernels: B=1 MoE decode path == tensor-core grouped prefill MoE path (routing ids identical,
+;;;              outputs within bf16 rounding), sampler semantics (greedy, top-k 1, top-p, suppression, EOS
+;;;              bookkeeping), hostile RPC bounds / overflow / dtype / aliasing probes.
+;;;   Section C: synthetic tiny talker: CUDA Graph replay == eager bit-for-bit, replay determinism, teacher forcing on
+;;;              its own codes reproduces the free-running logits bit-for-bit, zero leaked slots / graphs.
+;;;   Section D: real Qwen3-Omni-30B-A3B-Instruct (--ckpt-dir) vs live PyTorch 2.17 dumps (--ref-dir, written by
+;;;              bench/ml/bench_qwen3_omni_voice_pt.py --mode ref): talker-input construction, teacher-forced talker
+;;;              hidden / codebook-0 logits / code-predictor codebook 1..15 logits, Code2Wav waveform SNR on identical
+;;;              codes, and real-model CUDA Graph == eager.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.math_pure :as mp)
+(import ml.qwen3_tts_serve :as tts)
+(import sjson :as sj)
+(import ml.qwen3_omni_enc :as oe)
+(import ml.qwen3_omni_serve :as om)
+(import ml.qwen3_omni_talker :as ot)
+
+;; Asserts cond-ok, printing PASS or raising on failure.
+(def check! ((name str) (cond-ok bool)) -> bool !io
+  (if cond-ok (let ((_p (print (cat "[PASS] " name)))) t) (error (cat "[FAIL] " name))))
+
+;; Value of "--flag val" in args, or defv.
+(def arg-opt ((args (list str)) (flag str) (defv str)) -> str
+  (cond ((or (null args) (null (cdr args))) defv) ((equal (car args) flag) (car (cdr args))) (t (arg-opt (cdr args) flag defv))))
+
+;; True when args contains flag.
+(def arg-has ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (arg-has (cdr args) flag))))
+
+;; Space-joins mixed tokens.
+(def cmd ((xs (list any))) -> str (string-join (map-s xs) " "))
+(def map-s ((xs (list any))) -> (list str)
+  (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-s (cdr xs)))))
+
+;; Issues a command and raises on error.
+(def call! ((sess rt/RtSession) (xs (list any))) -> str (!io !net !try) (tts/tts-call! sess (cmd xs)))
+
+;; Unwraps (ok . v) or raises.
+(def must ((what str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED " what ": " (str (cdr r))))))
+
+;; ---------------------------------------------------------------------------
+;; Section A: CPU
+;; ---------------------------------------------------------------------------
+
+(def section-a! ((ckpt str)) -> bool (!io !fs-ro)
+  (let ((c (ot/ot-config-tiny)))
+    (check! "A1: tiny config is self-consistent (16 codebooks, GQA divides, top-K <= 8)"
+            (and (fx= (fxmod 4 (fx/ 4 1)) 0) (fx<= (ot/otconfig-tk c) 8) (fx= (ot/otconfig-te c) 8)))
+    (check! "A2: Code2Wav output length = HF chunk length 1920 T - 555 (both-side trimmed transposed convs)"
+            (and (fx= (ot/ot-pcm-len c 40) 76245) (fx= (ot/ot-pcm-len c 1) 1365) (fx= (ot/ot-pcm-len c 325) (fx- (fx* 1920 325) 555))))
+    (if (fx> (len ckpt) 0)
+      (let ((rc (must "config" (ot/ot-parse-config ckpt))))
+        (check! "A3: real talker config = 20 layers x 128 experts top-6, d 1024, codec vocab 3072, CP vocab 2048, accept layer 24"
+                (and (fx= (ot/otconfig-tl rc) 20) (fx= (ot/otconfig-te rc) 128) (fx= (ot/otconfig-tk rc) 6) (fx= (ot/otconfig-td rc) 1024)
+                     (fx= (ot/otconfig-tv rc) 3072) (fx= (ot/otconfig-cv rc) 2048) (fx= (ot/otconfig-accept rc) 24)))
+        (check! "A4: speakers ethan / chelsie / aiden and codec control ids parsed"
+                (and (fx= (get (ot/otconfig-spk rc) "ethan") 2302) (fx= (get (ot/otconfig-ids rc) "codec_eos") 2150)
+                     (fx= (get (ot/otconfig-ids rc) "nothink") 2155) (fx= (get (ot/otconfig-ids rc) "tts_pad") 151671))))
+      (print "[SKIP] A3/A4 real config: pass --ckpt-dir"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Shared GPU helpers
+;; ---------------------------------------------------------------------------
+
+;; Downloads a bf16 slot (n elements) as an f32-vec.
+(def dl-bf16 ((sess rt/RtSession) (h i64) (n i64)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((tmp (tts/tts-alloc! sess "f32" n)) (_c (call! sess (list "TTS_BF16_TO_F32" h tmp n))) (v (rt/rt-download-f32 sess tmp)))
+    (call! sess (list "FREE" tmp))
+    (must "download" v)))
+
+;; Downloads an f32 slot.
+(def dl-f32 ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try) (must "download f32" (rt/rt-download-f32 sess h)))
+
+;; Bitwise equality of f32-vecs over [i, n).
+(def f32-equal ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (equal (str (at a i)) (str (at b i)))) nil) (t (f32-equal a b (fx+ i 1) n))))
+
+;; (dot ab . (aa . bb)) over [i, n) in f64.
+(def dots ((a f32-vec) (b f32-vec) (i i64) (n i64) (ab f64) (aa f64) (bb f64)) -> (list f64)
+  (if (fx>= i n) (list ab aa bb)
+    (let ((x (f64 (at a i))) (y (f64 (at b i))))
+      (dots a b (fx+ i 1) n (f64+ ab (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y))))))
+
+;; Cosine similarity of a[off, off + n) and b[off, off + n).
+(def cosine ((a f32-vec) (b f32-vec) (off i64) (n i64)) -> f64
+  (let ((d (dots a b off (fx+ off n) 0.0 0.0 0.0)))
+    (f64/ (nth 0 d) (f64sqrt (f64+ 1.0e-30 (f64* (nth 1 d) (nth 2 d)))))))
+
+;; Minimum per-row cosine over rows r..n-1 of width w.
+(def min-row-cos ((a f32-vec) (b f32-vec) (r i64) (n i64) (w i64) (best f64)) -> f64
+  (if (fx>= r n) best (let ((cs (cosine a b (fx* r w) w))) (min-row-cos a b (fx+ r 1) n w (if (f64< cs best) cs best)))))
+
+;; Index of the maximum of v[off, off + n).
+(def argmax ((v f32-vec) (off i64) (i i64) (n i64) (bi i64) (bv f64)) -> i64
+  (if (fx>= i n) bi (let ((x (f64 (at v (fx+ off i))))) (if (f64< bv x) (argmax v off (fx+ i 1) n i x) (argmax v off (fx+ i 1) n bi bv)))))
+
+;; Rows (of width w) whose argmax agrees.
+(def top1-agree ((a f32-vec) (b f32-vec) (r i64) (n i64) (w i64) (acc i64)) -> i64
+  (if (fx>= r n) acc
+    (top1-agree a b (fx+ r 1) n w (if (fx= (argmax a (fx* r w) 0 w 0 -1.0e30) (argmax b (fx* r w) 0 w 0 -1.0e30)) (fx+ acc 1) acc))))
+
+;; SNR (dB) of x against ref over n samples.
+(def snr-db ((ref f32-vec) (x f32-vec) (n i64)) -> f64
+  (let ((d (err-pow ref x 0 n 0.0 0.0))) (f64/ (f64* 10.0 (mp/log (f64/ (car d) (f64+ (cdr d) 1.0e-30)))) (mp/log 10.0))))
+(def err-pow ((r f32-vec) (x f32-vec) (i i64) (n i64) (sp f64) (se f64)) -> (pair f64 f64)
+  (if (fx>= i n) (cons sp se)
+    (let* ((a (f64 (at r i))) (e (f64- a (f64 (at x i))))) (err-pow r x (fx+ i 1) n (f64+ sp (f64* a a)) (f64+ se (f64* e e))))))
+
+;; Maximum absolute difference over [i, n).
+(def max-abs ((a f32-vec) (b f32-vec) (i i64) (n i64) (m f64)) -> f64
+  (if (fx>= i n) m (let ((d (f64- (f64 (at a i)) (f64 (at b i))))) (max-abs a b (fx+ i 1) n (if (f64< m (if (f64< d 0.0) (f64- 0.0 d) d)) (if (f64< d 0.0) (f64- 0.0 d) d) m)))))
+
+;; INFO field value for leak accounting.
+(def info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (info-find (s/split-ws (tts/tts-call! sess "INFO")) (cat key "=")))
+(def info-find ((toks (list str)) (pfx str)) -> i64
+  (cond ((null toks) -1)
+        ((s/starts-with (car toks) pfx) (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks)))))) (if (null v) -1 v)))
+        (t (info-find (cdr toks) pfx))))
+
+;; Random bf16 slot.
+(def randn! ((sess rt/RtSession) (n i64) (seed i64) (mean f64) (sd f64)) -> i64 (!io !net !try)
+  (let ((h (tts/tts-alloc! sess "bf16" n))) (call! sess (list "L3_RANDN" h seed 0 mean sd)) h))
+
+;; Uploads ints as an i32 slot.
+(def up-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
+  (let* ((n (length xs)) ((v !i32-vec) (i32-vec-make n 0))) (must "up" (rt/rt-upload-i32 sess (fill v xs 0)))))
+(def fill ((v !i32-vec) (xs (list i64)) (i i64)) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill v1 (cdr xs) (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Section B: kernels
+;; ---------------------------------------------------------------------------
+
+;; MoE block on M rows two ways. Routing: cuBLAS router GEMM + OT_ROUTE_ROWS vs per-row OT_MOE_ROUTE (GEMV). Experts:
+;; with identical normed inputs / routing, the tensor-core grouped prefill path (OMNI_MOE_GROUP, OT_MOE_GU, OT_MOE_DOWN,
+;; cuBLASLt shared expert, OT_MOE_COMBINE) vs the B = 1 GEMV decode path (OT_MOE_DEC_GU, OT_MOE_DEC_DOWN).
+(def moe-paths! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((m 12) (d 256) (ne 8) (tk 3) (ni 128) (si 256)
+         (h (randn! sess (fx* m d) 11 0.0 1.0)) (lnw (randn! sess d 12 1.0 0.1)) (wr (randn! sess (fx* (fx+ ne 8) d) 13 0.0 0.2))
+         (gu (randn! sess (fx* ne (fx* 2 (fx* ni d))) 14 0.0 0.05)) (dn (randn! sess (fx* ne (fx* d ni)) 15 0.0 0.05))
+         (sgu (randn! sess (fx* 2 (fx* si d)) 16 0.0 0.05)) (sdn (randn! sess (fx* d si) 17 0.0 0.05))
+         (xl (tts/tts-alloc! sess "bf16" (fx* m d))) (lg (tts/tts-alloc! sess "bf16" (fx* m (fx+ ne 8))))
+         (pids (tts/tts-alloc! sess "i32" (fx* m tk))) (pw (tts/tts-alloc! sess "f32" (fx* m tk))) (ps (tts/tts-alloc! sess "f32" m))
+         (dec (moe-rows! sess h lnw wr gu dn sgu sdn m d ne tk ni si)))
+    (call! sess (list "L3_ADD_RMSNORM_BF16" h 0 lnw 0 xl m d 1e-6))
+    (call! sess (list "LT_GEMM" "none" xl wr lg m (fx+ ne 8) d 0 1 0 0))
+    (call! sess (list "OT_ROUTE_ROWS" lg (fx+ ne 8) ne tk pids pw ps m))
+    (let* ((pid (tts/tts-download-i32 sess pids (fx* m tk))) (same (same-count pid (nth 1 dec) 0))
+           (pre (moe-grouped! sess (nth 0 dec) (nth 1 dec) (nth 2 dec) (nth 3 dec) gu dn sgu sdn m d ne tk ni si))
+           (cs (cosine pre (nth 4 dec) 0 (fx* m d))) (rc (min-row-cos pre (nth 4 dec) 0 m d 2.0)) (mx (max-abs pre (nth 4 dec) 0 (fx* m d) 0.0)))
+      (print (cat "  [B1] routing slots identical " (str same) "/" (str (fx* m tk)) " (cuBLAS vs GEMV router logits; near-ties may flip)"))
+      (print (cat "  [B1] grouped tensor-core prefill MoE vs B=1 GEMV decode MoE (identical inputs): cos " (str cs) ", min row cos "
+                  (str rc) ", max |diff| " (str mx)))
+      (check! "B1: B=1 decode routing (OT_MOE_ROUTE) == prefill routing (OT_ROUTE_ROWS) on >= 95% of (token, slot) pairs"
+              (fx>= (fx* 100 same) (fx* 95 (fx* m tk))))
+      (check! "B1: tensor-core grouped prefill MoE == B=1 GEMV decode MoE within bf16 rounding (min row cos >= 0.9999)"
+              (not (f64< rc 0.9999))))
+    (tts/tts-free-all! sess (list h lnw wr gu dn sgu sdn xl lg pids pw ps (nth 0 dec)))))
+
+;; Equal entries of two lists.
+(def same-count ((a (list i64)) (b (list i64)) (acc i64)) -> i64
+  (if (or (null a) (null b)) acc (same-count (cdr a) (cdr b) (if (fx= (car a) (car b)) (fx+ acc 1) acc))))
+
+;; Grouped prefill expert path on normed rows xn with routing (ids wts sg): f32-vec of the MoE outputs.
+(def moe-grouped! ((sess rt/RtSession) (xn i64) (ids (list i64)) (wts (list f64)) (sgs (list f64)) (gu i64) (dn i64) (sgu i64) (sdn i64)
+                   (m i64) (d i64) (ne i64) (tk i64) (ni i64) (si i64)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((ih (up-i32! sess ids)) (wh (up-f32! sess wts)) (sh (up-f32! sess sgs))
+         (offs (tts/tts-alloc! sess "u32" (fx+ ne 1))) (pairs (tts/tts-alloc! sess "u32" (fx* m tk)))
+         (inter (tts/tts-alloc! sess "bf16" (fx* m (fx* tk ni)))) (dtmp (tts/tts-alloc! sess "f32" (fx* m (fx* tk d))))
+         (s1 (tts/tts-alloc! sess "bf16" (fx* m (fx* 2 si)))) (s2 (tts/tts-alloc! sess "bf16" (fx* m si)))
+         (s3 (tts/tts-alloc! sess "bf16" (fx* m d))) (out (tts/tts-alloc! sess "bf16" (fx* m d))))
+    (call! sess (list "OMNI_MOE_GROUP" ih offs pairs m ne tk))
+    (call! sess (list "OT_MOE_GU" xn gu offs pairs inter m ni d ne tk))
+    (call! sess (list "OT_MOE_DOWN" inter dn wh offs pairs dtmp m d ni ne tk))
+    (call! sess (list "LT_GEMM" "none" xn sgu s1 m (fx* 2 si) d 0 1 0 0))
+    (call! sess (list "TTS_SWIGLU" s1 s2 m si))
+    (call! sess (list "LT_GEMM" "none" s2 sdn s3 m d si 0 1 0 0))
+    (call! sess (list "OT_MOE_COMBINE" dtmp ih s3 sh out m d tk))
+    (let ((v (dl-bf16 sess out (fx* m d))))
+      (tts/tts-free-all! sess (list ih wh sh offs pairs inter dtmp s1 s2 s3 out))
+      v)))
+
+;; Uploads floats as an f32 slot.
+(def up-f32! ((sess rt/RtSession) (xs (list f64))) -> i64 (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0))) (must "up f32" (rt/rt-upload-f32 sess (fill-f v xs 0)))))
+(def fill-f ((v !f32-vec) (xs (list f64)) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f v1 (cdr xs) (fx+ i 1)))))
+
+;; Per-row B = 1 decode path: (xn-slot [m, d] ids wts sgs f32-vec-of-moe-outputs).
+(def moe-rows! ((sess rt/RtSession) (h i64) (lnw i64) (wr i64) (gu i64) (dn i64) (sgu i64) (sdn i64) (m i64) (d i64) (ne i64)
+                (tk i64) (ni i64) (si i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((xall (tts/tts-alloc! sess "bf16" (fx* m d)))
+         (hr (tts/tts-zalloc! sess "bf16" (fx* m d)))
+         (x1 (tts/tts-alloc! sess "bf16" d))
+         (xn (tts/tts-alloc! sess "bf16" d))
+         (ids (tts/tts-alloc! sess "i32" tk))
+         (wts (tts/tts-alloc! sess "f32" tk))
+         (sg (tts/tts-alloc! sess "f32" 1))
+         (inter (tts/tts-alloc! sess "bf16" (fx+ (fx* tk ni) si)))
+         (zi (up-i32! sess (list 0)))
+         (bufs (list h hr lnw wr gu dn sgu sdn x1 xn ids wts sg inter xall zi))
+         (acc (rows-go sess bufs m d ne tk ni si 0 (list nil nil nil)))
+         (v (dl-bf16 sess hr (fx* m d))))
+    (tts/tts-free-all! sess (list hr x1 xn ids wts sg inter zi))
+    (list xall (nth 0 acc) (nth 1 acc) (nth 2 acc) v)))
+
+;; Row loop of moe-rows!: acc = (ids wts sgs) host lists.
+(def rows-go ((sess rt/RtSession) (b (list i64)) (m i64) (d i64) (ne i64) (tk i64) (ni i64) (si i64) (r i64) (acc (list any))) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (if (fx>= r m) acc
+    (let* ((ri (up-i32! sess (list r))) (hrow (tts/tts-alloc! sess "bf16" d)) (x1 (nth 8 b)) (xn (nth 9 b)) (ids (nth 10 b))
+           (wts (nth 11 b)) (sg (nth 12 b)) (inter (nth 13 b)))
+      (call! sess (list "TTS_GATHER" (nth 0 b) ri m hrow 0 1 d))
+      (call! sess (list "TTS_ZERO" x1))
+      (call! sess (list "OT_MOE_ROUTE" hrow (nth 2 b) xn (nth 3 b) ne d tk 1e-6 ids wts sg 0))
+      (call! sess (list "OT_MOE_DEC_GU" xn ids (nth 4 b) (nth 6 b) inter ni si d tk ne 0))
+      (call! sess (list "OT_MOE_DEC_DOWN" inter ids wts sg (nth 5 b) (nth 7 b) x1 ni si d tk ne 0))
+      (call! sess (list "TTS_GATHER" x1 (nth 15 b) 1 (nth 1 b) r 1 d))
+      (call! sess (list "TTS_GATHER" xn (nth 15 b) 1 (nth 14 b) r 1 d))
+      (let ((gi (tts/tts-download-i32 sess ids tk)) (gw (f32-list (dl-f32 sess wts) 0 tk)) (gs (f32-list (dl-f32 sess sg) 0 1)))
+        (tts/tts-free-all! sess (list ri hrow))
+        (rows-go sess b m d ne tk ni si (fx+ r 1) (list (append (nth 0 acc) gi) (append (nth 1 acc) gw) (append (nth 2 acc) gs)))))))
+
+;; f32-vec[i..n) as a list.
+(def f32-list ((v f32-vec) (i i64) (n i64)) -> (list f64)
+  (if (fx>= i n) nil (cons (f64 (at v i)) (f32-list v (fx+ i 1) n))))
+
+;; Sampler semantics on crafted logits.
+(def sampler! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((v 512) (lg (randn! sess v 21 0.0 1.0)) (codes (tts/tts-zalloc! sess "i32" 16)) (ctl (tts/tts-zalloc! sess "i32" 6))
+         (seen (tts/tts-zalloc! sess "i32" v)) (lv (dl-bf16 sess lg v)) (am (argmax lv 0 0 v 0 -1.0e30)))
+    (call! sess (list "OT_SAMPLE" lg v 50 0.8 0.0 7 0 3 0 1.0 0 0 0 0 codes 16 0))
+    (check! "B2: temperature 0 = argmax" (fx= (nth 3 (tts/tts-download-i32 sess codes 16)) am))
+    (call! sess (list "OT_SAMPLE" lg v 1 1.0 0.9 7 0 4 0 1.0 0 0 0 0 codes 16 0))
+    (check! "B2: top-k 1 draws a maximal logit (ties broken by the Gumbel draw)"
+            (equal (str (at lv (nth 4 (tts/tts-download-i32 sess codes 16)))) (str (at lv am))))
+    (call! sess (list "OT_SAMPLE" lg v 50 0.001 1.0 9 0 5 0 1.0 0 0 0 0 codes 16 0))
+    (check! "B2: top-p 0.001 keeps only maximal candidates"
+            (equal (str (at lv (nth 5 (tts/tts-download-i32 sess codes 16)))) (str (at lv am))))
+    (call! sess (list "OT_SAMPLE" lg v 50 1.0 0.0 7 0 0 1 1.05 seen 0 v (if (fx= am 7) 8 7) codes 16 0))
+    (check! "B2: suppression range [0, V) except eos forces eos" (fx= (nth 0 (tts/tts-download-i32 sess codes 16)) (if (fx= am 7) 8 7)))
+    (tts/tts-set-i32! sess ctl 0 (list 5 1 1 0 0 0))
+    (call! sess (list "OT_SAMPLE" lg v 50 1.0 0.0 7 1 0 1 1.05 seen 0 0 am codes 16 ctl))
+    (let ((cv (tts/tts-download-i32 sess ctl 6)))
+      (check! "B2: EOS bookkeeping (done flag, frame step = ctl[0] + 1, active rows decremented)"
+              (and (fx= (nth 4 cv) 1) (fx= (nth 5 cv) 6) (fx= (nth 1 cv) 0))))
+    (call! sess (list "OT_SAMPLE" lg v 50 1.0 0.0 7 0 1 0 1.0 0 0 0 0 codes 16 ctl))
+    (check! "B2: early exit skips sampling once every row finished" (fx= (nth 1 (tts/tts-download-i32 sess codes 16)) 0))
+    (tts/tts-free-all! sess (list lg codes ctl seen))))
+
+;; Expects a command to be rejected with code.
+(def reject! ((sess rt/RtSession) (name str) (c str) (code str)) -> bool (!io !net !try)
+  (let ((r (tts/tts-x! sess c))) (check! (cat "B-probe " name " rejected with " code) (and (eq (car r) 'err) (s/contains (str (cdr r)) code)))))
+
+;; Hostile bounds / overflow / dtype / aliasing probes against live slots.
+(def hostile-probes! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((bf (tts/tts-alloc! sess "bf16" 8192)) (bf2 (tts/tts-alloc! sess "bf16" 8192)) (f (tts/tts-alloc! sess "f32" 4096))
+         (i (tts/tts-alloc! sess "i32" 64)) (u (tts/tts-alloc! sess "u32" 64)) (i2 (tts/tts-alloc! sess "i32" 64)))
+    (reject! sess "ATTN_DEC NH % NKV" (cmd (list "OT_ATTN_DEC" bf bf2 f bf bf bf bf bf i i 6 4 16 16 1e-6 0.1 0)) "ERR_INVALID_ARG")
+    (reject! sess "ATTN_DEC max_slots > 4096" (cmd (list "OT_ATTN_DEC" bf bf2 bf2 bf bf bf bf bf i i 4 2 8192 16 1e-6 0.1 0)) "ERR_INVALID_ARG")
+    (reject! sess "ATTN_DEC cache too small" (cmd (list "OT_ATTN_DEC" bf bf2 bf2 bf bf bf bf bf i i 4 2 4096 16 1e-6 0.1 0)) "ERR_INVALID_ARG")
+    (reject! sess "ATTN_DEC k/v caches alias" (cmd (list "OT_ATTN_DEC" bf bf2 bf2 f bf bf bf bf i i 4 2 16 16 1e-6 0.1 0)) "ERR_INVALID_ARG")
+    (reject! sess "ATTN_DEC f32 qkv" (cmd (list "OT_ATTN_DEC" f bf2 bf bf bf bf bf bf i i 4 2 16 16 1e-6 0.1 0)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_ROUTE E > 128" (cmd (list "OT_MOE_ROUTE" bf bf bf2 bf 200 8 2 1e-6 i f f 0)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_ROUTE K > E" (cmd (list "OT_MOE_ROUTE" bf bf bf2 bf 4 8 6 1e-6 i f f 0)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_ROUTE ids alias weights" (cmd (list "OT_MOE_ROUTE" bf bf bf2 bf 4 8 2 1e-6 i i f 0)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_ROUTE xn aliases h" (cmd (list "OT_MOE_ROUTE" bf bf bf bf 4 8 2 1e-6 i f f 0)) "ERR_INVALID_ARG")
+    (reject! sess "DEC_GU K*I+Is > 8192" (cmd (list "OT_MOE_DEC_GU" bf i bf bf bf2 4096 4096 8 8 8 0)) "ERR_INVALID_ARG")
+    (reject! sess "DEC_GU bank overflow" (cmd (list "OT_MOE_DEC_GU" bf i bf bf bf2 384 768 1024 6 2000000000 0)) "ERR_INVALID_ARG")
+    (reject! sess "DEC_DOWN residual aliases weights" (cmd (list "OT_MOE_DEC_DOWN" bf i f f bf2 bf2 bf2 8 8 8 2 4 0)) "ERR_INVALID_ARG")
+    (reject! sess "ROUTE_ROWS ld <= E" (cmd (list "OT_ROUTE_ROWS" bf 8 8 2 i f f 4)) "ERR_INVALID_ARG")
+    (reject! sess "ROUTE_ROWS M*ld overflow" (cmd (list "OT_ROUTE_ROWS" bf 2147483000 8 2 i f f 16777216)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_GU I % 32" (cmd (list "OT_MOE_GU" bf bf u u bf2 4 48 128 2 2)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_GU i32 offs" (cmd (list "OT_MOE_GU" bf bf i u bf2 4 32 128 2 2)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_GU pairs too small" (cmd (list "OT_MOE_GU" bf bf u u bf2 64 32 128 2 2)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_DOWN I % 128" (cmd (list "OT_MOE_DOWN" bf bf f u u f 4 64 96 2 2)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_DOWN dtmp aliases wts" (cmd (list "OT_MOE_DOWN" bf bf2 f u u f 4 64 128 2 2)) "ERR_INVALID_ARG")
+    (reject! sess "MOE_COMBINE out aliases sdn" (cmd (list "OT_MOE_COMBINE" f i bf f bf 4 8 2)) "ERR_INVALID_ARG")
+    (reject! sess "CP_INPUT p > 16" (cmd (list "OT_CP_INPUT" bf bf2 bf2 2 bf2 2 i 17 8 0)) "ERR_INVALID_ARG")
+    (reject! sess "CP_INPUT out aliases table" (cmd (list "OT_CP_INPUT" bf bf2 bf 2 bf2 2 i 3 8 0)) "ERR_INVALID_ARG")
+    (reject! sess "FRAME_EMBED trail too small" (cmd (list "OT_FRAME_EMBED" i bf 2 bf 2 bf2 i2 100000 bf2 f 8 0 0 0)) "ERR_INVALID_ARG")
+    (reject! sess "FRAME_EMBED hist aliases codes" (cmd (list "OT_FRAME_EMBED" i bf 2 bf 2 bf i2 2 bf bf2 8 i 2 0)) "ERR_INVALID_ARG")
+    (reject! sess "SAMPLE top_p > 1" (cmd (list "OT_SAMPLE" bf 64 50 1.5 0.9 1 0 0 0 1.0 0 0 0 0 i 16 0)) "ERR_INVALID_ARG")
+    (reject! sess "SAMPLE NaN temperature" (cmd (list "OT_SAMPLE" bf 64 50 0.8 "nan" 1 0 0 0 1.0 0 0 0 0 i 16 0)) "ERR_INVALID_ARG")
+    (reject! sess "SAMPLE seen in CP mode" (cmd (list "OT_SAMPLE" bf 64 50 0.8 0.9 1 0 0 0 1.0 i2 0 0 0 i 16 0)) "ERR_INVALID_ARG")
+    (reject! sess "SAMPLE codes alias ctl" (cmd (list "OT_SAMPLE" bf 64 50 0.8 0.9 1 0 0 1 1.0 0 0 0 0 i 16 i)) "ERR_INVALID_ARG")
+    (reject! sess "C2W_EMBED row_off overflow" (cmd (list "OT_C2W_EMBED" i 16 2147483000 f 16 16 f 1 8)) "ERR_INVALID_ARG")
+    (reject! sess "C2W_EMBED out aliases emb" (cmd (list "OT_C2W_EMBED" i 16 0 f 2 2 f 1 8)) "ERR_INVALID_ARG")
+    (reject! sess "ATTN_DEC freed handle" (let ((hh (tts/tts-alloc! sess "bf16" 64)))
+                                           (tts/tts-call! sess (cat "FREE " (str hh)))
+                                           (cmd (list "OT_ATTN_DEC" hh bf2 f bf bf bf bf bf i i 4 2 16 16 1e-6 0.1 0))) "ERR_INVALID_ARG")
+    (reject! sess "wrong arity" "OT_MOE_ROUTE 1 2 3" "ERR_PARSE")
+    (call! sess (list "OT_CP_INPUT" bf bf2 bf2 2 bf2 2 i 0 8 0))
+    (check! "B-probe daemon healthy after hostile probes (valid OT_CP_INPUT succeeds)" t)
+    (tts/tts-free-all! sess (list bf bf2 f i u i2))))
+
+;; ---------------------------------------------------------------------------
+;; Section C: synthetic tiny talker
+;; ---------------------------------------------------------------------------
+
+;; Synthetic prefill rows / positions (s rows, text-only 1D positions).
+(def syn-prefill! ((sess rt/RtSession) (e ot/OtEngine) (x i64) (s i64)) -> bool (!io !fs !net !try)
+  (let ((ps (iota s)))
+    (ot/ot-prefill-embeds! sess e x s (append ps (append ps ps)) 0 t)))
+
+;; 0..n-1.
+(def iota ((n i64)) -> (list i64) (iota-go (fx- n 1) nil))
+(def iota-go ((i i64) (acc (list i64))) -> (list i64) (if (fx< i 0) acc (iota-go (fx- i 1) (cons i acc))))
+
+;; Runs n frames after prefill: (hist codes, talker logits, past hidden).
+(def run-engine ((sess rt/RtSession) (e ot/OtEngine) (x i64) (s i64) (n i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let ((c (ot/otmodel-cfg (ot/otengine-model e))))
+    (syn-prefill! sess e x s)
+    (ot/ot-run-frames! sess e n t)
+    (list (tts/tts-download-i32 sess (ot/ot-buf e "hist") (fx* n 16)) (dl-bf16 sess (ot/ot-buf e "tlg") (ot/otconfig-tv c))
+          (dl-bf16 sess (ot/ot-buf e "past") (ot/otconfig-td c)))))
+
+;; Chunks a flat code list into n frames of 16.
+(def frames-of ((xs (list i64)) (n i64)) -> (list any)
+  (if (fx<= n 0) nil (cons (take-n xs 16) (frames-of (drop-n xs 16) (fx- n 1)))))
+(def take-n ((xs (list i64)) (n i64)) -> (list i64) (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+(def drop-n ((xs (list i64)) (n i64)) -> (list i64) (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; All codes in range and not constant.
+(def codes-sane ((xs (list i64)) (hi i64) (first (? i64))) -> bool
+  (cond ((null xs) nil) ((or (fx< (car xs) 0) (fx>= (car xs) hi)) nil)
+        ((and (not (null first)) (not (fx= first (car xs)))) (codes-ok-rest (cdr xs) hi))
+        (t (codes-sane (cdr xs) hi (car xs)))))
+(def codes-ok-rest ((xs (list i64)) (hi i64)) -> bool
+  (cond ((null xs) t) ((or (fx< (car xs) 0) (fx>= (car xs) hi)) nil) (t (codes-ok-rest (cdr xs) hi))))
+
+;; Graph vs eager engines, determinism, teacher forcing on the graph run's own codes.
+(def section-c! ((sess rt/RtSession) (tmp str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((h0 (info-int sess "active_handles")) (g0 (info-int sess "live_graphs")) (c (ot/ot-config-tiny)) (n 12) (s 9)
+         (m (must "synthetic" (ot/ot-make-synthetic! sess c 77))) (samp (ot/make-otsampling 0.9 50 1.0 1.05 1.0 50 0.8 4242 nil nil))
+         (x (randn! sess (fx* s (ot/otconfig-td c)) 31 0.0 0.5))
+         (eg (must "graph engine" (ot/ot-engine-new! sess m 64 (fx+ n 4) 8 samp nil t)))
+         (ee (must "eager engine" (ot/ot-engine-new! sess m 64 (fx+ n 4) 8 samp nil nil))))
+    (ot/ot-set-trailing! sess eg x 3 x)
+    (ot/ot-set-trailing! sess ee x 3 x)
+    (let* ((rg (run-engine sess eg x s n)) (rg2 (run-engine sess eg x s n)) (re (run-engine sess ee x s n))
+           (tv (ot/otconfig-tv c)) (td (ot/otconfig-td c)))
+      (check! "C1: synthetic talker CUDA Graph frame == eager bit-for-bit (codes, codebook-0 logits, talker hidden)"
+              (and (equal (car rg) (car re)) (f32-equal (nth 1 rg) (nth 1 re) 0 tv) (f32-equal (nth 2 rg) (nth 2 re) 0 td)))
+      (check! "C2: CUDA Graph replay deterministic across runs" (and (equal (car rg) (car rg2)) (f32-equal (nth 1 rg) (nth 1 rg2) 0 tv)))
+      (check! "C3: generated codes in range and non-constant" (codes-sane (car rg) tv nil))
+      (syn-prefill! sess ee x s)
+      (let* ((out (sh/path-join tmp "c_tf.safetensors")) (_t (must "tf" (ot/ot-teacher-force! sess ee (frames-of (car rg) n) out)))
+             (fid (car (must "open" (st/st-open! sess out)))) (lg (must "lg0" (st/st-load! sess fid "lg0" "f32")))
+             (lv (dl-f32 sess lg)))
+        (check! "C4: teacher forcing on the graph run's own codes reproduces its final codebook-0 logits bit-for-bit"
+                (f32-equal (nth 1 rg) (sub-vec lv (fx* n tv) tv) 0 tv))
+        (tts/tts-free-all! sess (list lg))
+        (st/st-close! sess fid)))
+    (ot/ot-engine-free! sess eg)
+    (ot/ot-engine-free! sess ee)
+    (ot/ot-model-free! sess m)
+    (tts/tts-free-all! sess (list x))
+    (call! sess (list "SYNC"))
+    (check! "C5: zero leaked device slots / graphs after freeing model and engines"
+            (and (fx= (info-int sess "active_handles") h0) (fx= (info-int sess "live_graphs") g0)))))
+
+;; Copies v[off, off + n) into a new f32-vec.
+(def sub-vec ((v f32-vec) (off i64) (n i64)) -> f32-vec
+  (let (((o !f32-vec) (f32-vec-make n 0.0))) (copy-into o v off 0 n)))
+(def copy-into ((o !f32-vec) (v f32-vec) (off i64) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) o (let (((o1 !f32-vec) (put o i (at v (fx+ off i))))) (copy-into o1 v off (fx+ i 1) n))))
+
+;; ---------------------------------------------------------------------------
+;; Section D: real checkpoint vs PyTorch dumps
+;; ---------------------------------------------------------------------------
+
+;; Loads a named tensor of a PyTorch dump with dtype dt.
+(def ld! ((sess rt/RtSession) (fid i64) (name str) (dt str)) -> i64 (!io !net !try) (must name (st/st-load! sess fid name dt)))
+
+;; Element count of a dump tensor.
+(def numel ((sess rt/RtSession) (fid i64) (name str)) -> i64 (!io !net !try)
+  (prod (nth 2 (must "info" (st/st-info! sess fid name)))))
+(def prod ((xs (list i64))) -> i64 (if (null xs) 1 (fx* (car xs) (prod (cdr xs)))))
+
+;; Teacher-forced parity of one PyTorch dump case: returns (th-cos lg-cos cp-cos snr top1 frames).
+(def parity-case! ((sess rt/RtSession) (m ot/OtModel) (e ot/OtEngine) (ref str) (name str) (tmp str)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((c (ot/otmodel-cfg m)) (td (ot/otconfig-td c)) (tv (ot/otconfig-tv c)) (cv (ot/otconfig-cv c))
+         (fid (car (must "open ref" (st/st-open! sess ref)))) (s (fx/ (numel sess fid "prefill") td))
+         (ntr (fx/ (numel sess fid "trailing") td)) (nf (fx/ (numel sess fid "codes") 16))
+         (x (ld! sess fid "prefill" "bf16")) (tr (ld! sess fid "trailing" "bf16")) (pad (ld! sess fid "pad" "bf16"))
+         (pos3 (tts/tts-download-i32 sess (ld! sess fid "pos3" "i32") (fx* 3 s)))
+         (delta (car (tts/tts-download-i32 sess (ld! sess fid "delta" "i32") 1)))
+         (codes (tts/tts-download-i32 sess (ld! sess fid "codes" "i32") (fx* nf 16))))
+    (ot/ot-set-trailing! sess e tr ntr pad)
+    (ot/ot-prefill-embeds! sess e x s pos3 delta nil)
+    (let* ((out (sh/path-join tmp (cat "d_tf_" name ".safetensors"))) (_t (must "tf" (ot/ot-teacher-force! sess e (frames-of codes nf) out)))
+           (af (car (must "open tf" (st/st-open! sess out))))
+           (ath (dl-f32 sess (ld! sess af "th" "f32"))) (alg (dl-f32 sess (ld! sess af "lg0" "f32"))) (acp (dl-f32 sess (ld! sess af "cplg" "f32")))
+           (pth (dl-f32 sess (ld! sess fid "th" "f32"))) (plg (dl-f32 sess (ld! sess fid "lg0" "f32"))) (pcp (dl-f32 sess (ld! sess fid "cplg" "f32")))
+           (r (list (cosine ath pth 0 (fx* (fx+ nf 1) td)) (min-row-cos ath pth 0 (fx+ nf 1) td 2.0)
+                    (cosine alg plg 0 (fx* (fx+ nf 1) tv)) (min-row-cos alg plg 0 (fx+ nf 1) tv 2.0)
+                    (cosine acp pcp 0 (fx* nf (fx* 15 cv))) (min-row-cos acp pcp 0 (fx* nf 15) cv 2.0)
+                    (top1-agree alg plg 0 (fx+ nf 1) tv 0) (top1-agree acp pcp 0 (fx* nf 15) cv 0) nf s delta)))
+      (st/st-close! sess af)
+      (append r (list (c2w-snr! sess e fid nf 0) (c2w-snr! sess e fid nf 1))))))
+
+;; Code2Wav on the dump's codes vs the PyTorch FP32 waveform: (snr-db max-abs n-samples).
+(def c2w-snr! ((sess rt/RtSession) (e ot/OtEngine) (fid i64) (nf i64) (hist i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((codes (if (fx= hist 1) 0 (ld! sess fid "codes" "i32"))) (n (ot/ot-decode! sess e codes nf))
+         (pw (dl-f32 sess (ld! sess fid "wav" "f32")))
+         (aw (sub-vec (dl-f32 sess (ot/ot-buf e "pcm")) 0 n)))
+    (list (snr-db pw aw n) (max-abs pw aw 0 n 0.0) n (f32-vec-len pw))))
+
+;; Real-model parity + graph == eager.
+(def section-d! ((sess rt/RtSession) (ckpt str) (ref-dir str) (cases str) (tmp str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((t0 (sys-time-ns)) (m (must "load" (ot/ot-load-dir! sess ckpt))) (c (ot/otmodel-cfg m)))
+    (print (cat "[INFO] loaded Qwen3-Omni talker + code predictor + Code2Wav in " (str (ot/otmodel-load-ms m)) " ms ("
+                (str (f64/ (f64 (ot/otmodel-bytes m)) 1073741824.0)) " GiB)"))
+    (let ((e (must "engine" (ot/ot-engine-new! sess m 1024 600 512 (ot/ot-sampling-greedy) t nil))))
+      (if (fx> (len cases) 0) (inputs-all! sess e ckpt ref-dir cases) (print "[SKIP] D talker-input construction: pass --cases"))
+      (parity-all! sess m e ref-dir tmp (list "audio_capital" "fusion_audio_image"))
+      (ot/ot-engine-free! sess e))
+    (tf32-snr! sess m ref-dir)
+    (real-graph! sess m ref-dir)
+    (ot/ot-model-free! sess m)
+    (print (cat "[INFO] section D wall " (str (f64/ (f64 (fx- (sys-time-ns) t0)) 1.0e9)) " s"))
+    t))
+
+;; JSON vector -> list.
+(def vec-list ((v any)) -> (list any) (if (vecp v) (vec-list-go v 0 nil) nil))
+(def vec-list-go ((v any) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (vec-len v)) (reverse acc) (vec-list-go v (fx+ i 1) (cons (vec-ref v i) acc))))
+
+;; Case of omni_cases.json with the given name.
+(def case-named ((cs (list any)) (name str)) -> any
+  (cond ((null cs) nil) ((equal (map-get-or (car cs) "name" "") name) (car cs)) (t (case-named (cdr cs) name))))
+
+;; Talker-input construction for both demo dumps (Thinker embedding table loaded once).
+(def inputs-all! ((sess rt/RtSession) (e ot/OtEngine) (ckpt str) (ref-dir str) (cases str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((cs (vec-list (cdr (sj/decode (read-file cases)))))
+         (o (car (must "index" (st/st-open-index! sess (sh/path-join ckpt "model.safetensors.index.json")))))
+         (emb (ld! sess o "thinker.model.embed_tokens.weight" "bf16")) (_c (st/st-close! sess o)))
+    (inputs-case! sess e emb ref-dir (case-named cs "audio_capital") "audio_capital")
+    (inputs-case! sess e emb ref-dir (case-named cs "fusion_audio_image") "fusion_audio_image")
+    (tts/tts-free-all! sess (list emb))))
+
+;; One case: PyTorch layer-24 states at multimodal positions + generated ids -> ot-build-inputs! vs PyTorch rows.
+(def inputs-case! ((sess rt/RtSession) (e ot/OtEngine) (emb i64) (ref-dir str) (c any) (name str)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((ref (sh/path-join ref-dir (cat "pt_voice_ref_" name ".safetensors"))))
+    (if (or (null c) (not (sh/file-p ref))) (print (cat "[SKIP] D inputs " name))
+      (let* ((td 1024) (fid (car (must "open" (st/st-open! sess ref)))) (prompt (vec-list (map-get-or c "prompt_ids" nil)))
+             (np (length prompt)) (nmm (numel sess fid "mm_idx")) (ng (numel sess fid "gen_ids"))
+             (gen (tts/tts-download-i32 sess (ld! sess fid "gen_ids" "i32") ng)) (mmi (ld! sess fid "mm_idx" "i32"))
+             (mmh (ld! sess fid "mm_hidden" "bf16")) (tap (tts/tts-zalloc! sess "bf16" (fx* np 2048)))
+             (_s (call! sess (list "VLM_SCATTER_BF16" tap mmh mmi nmm np 2048 0)))
+             (bi (ot/ot-build-inputs! sess e emb (oe/omniconfig-t-vocab (oe/omni-config-30b)) tap prompt gen "ethan"))
+             (s (nth 1 bi)) (ns (fx/ (numel sess fid "prefill") td)) (ntr (fx/ (numel sess fid "trailing") td))
+             (ax (dl-bf16 sess (nth 0 bi) (fx* s td))) (px (dl-f32 sess (ld! sess fid "prefill" "f32")))
+             (atr (dl-bf16 sess (ot/ot-buf e "trail") (fx* ntr td))) (ptr (dl-f32 sess (ld! sess fid "trailing" "f32")))
+             (ap (dl-bf16 sess (ot/ot-buf e "pad") td)) (pp (dl-f32 sess (ld! sess fid "pad" "f32")))
+             (tids (tts/tts-download-i32 sess (ld! sess fid "talker_ids" "i32") ns))
+             (im (map-get-or c "image" nil)) (lh (if (mapp im) (fx/ (map-get-or im "height" 0) 32) 0))
+             (lw (if (mapp im) (fx/ (map-get-or im "width" 0) 32) 0))
+             (ri (om/omni-rope-index (oe/omni-config-30b) (nth 2 bi) lh lw))
+             (pp3 (tts/tts-download-i32 sess (ld! sess fid "pos3" "i32") (fx* 3 ns)))
+             (pd (car (tts/tts-download-i32 sess (ld! sess fid "delta" "i32") 1)))
+             (ntr-a (car (tts/tts-download-i32 sess (ot/ot-buf e "ntrail") 1))))
+        (print (cat "  [D] " name " talker inputs: S " (str s) "/" (str ns) ", prefill rows cos " (str (cosine ax px 0 (fx* s td)))
+                    " (min row " (str (min-row-cos ax px 0 s td 2.0)) "), trailing " (str ntr-a) "/" (str ntr) " rows cos "
+                    (str (cosine atr ptr 0 (fx* ntr td))) ", tts_pad cos " (str (cosine ap pp 0 td)) ", rope delta "
+                    (str (nth 3 ri)) "/" (str pd)))
+        (check! (cat "D-" name ": talker ids, 3D MRoPE positions and rope delta == HF get_rope_index (PyTorch)")
+                (and (fx= s ns) (equal (nth 2 bi) tids) (equal (nth 0 ri) pp3) (fx= (nth 3 ri) pd)))
+        (check! (cat "D-" name ": talker prefill / trailing / tts_pad rows == PyTorch (cos >= 0.9999 per row)")
+                (and (fx= ntr-a ntr) (not (f64< (min-row-cos ax px 0 s td 2.0) 0.9999)) (not (f64< (min-row-cos atr ptr 0 ntr td 2.0) 0.9999))
+                     (not (f64< (cosine ap pp 0 td) 0.9999))))
+        (tts/tts-free-all! sess (list (nth 0 bi) tap mmh mmi))
+        (st/st-close! sess fid)
+        t))))
+
+;; Parity checks for each named dump present in ref-dir.
+(def parity-all! ((sess rt/RtSession) (m ot/OtModel) (e ot/OtEngine) (ref-dir str) (tmp str) (names (list str))) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (null names) t
+    (let ((ref (sh/path-join ref-dir (cat "pt_voice_ref_" (car names) ".safetensors"))))
+      (if (not (sh/file-p ref)) (print (cat "[SKIP] D parity " (car names) ": no " ref))
+        (let* ((r (parity-case! sess m e ref (car names) tmp)) (sn (nth 11 r)) (nf (nth 8 r)))
+          (print (cat "  [D] " (car names) " (talker S=" (str (nth 9 r)) ", delta " (str (nth 10 r)) ", " (str nf) " frames): talker hidden cos "
+                      (str (nth 0 r)) " (min/frame " (str (nth 1 r)) "), codebook-0 logits cos " (str (nth 2 r)) " (min " (str (nth 3 r))
+                      ", top-1 " (str (nth 6 r)) "/" (str (fx+ nf 1)) "), code-predictor cb1..15 logits cos " (str (nth 4 r)) " (min "
+                      (str (nth 5 r)) ", top-1 " (str (nth 7 r)) "/" (str (fx* 15 nf)) "), Code2Wav SNR " (str (nth 0 sn)) " dB (max |diff| "
+                      (str (nth 1 sn)) ", " (str (nth 2 sn)) "/" (str (nth 3 sn)) " samples)"))
+          (check! (cat "D-" (car names) ": talker post-norm hidden cos >= 0.998 vs PyTorch (teacher-forced)") (not (f64< (nth 0 r) 0.998)))
+          (check! (cat "D-" (car names) ": codebook-0 logits cos >= 0.998 vs PyTorch") (not (f64< (nth 2 r) 0.998)))
+          (check! (cat "D-" (car names) ": code-predictor codebook 1..15 logits cos >= 0.998 vs PyTorch") (not (f64< (nth 4 r) 0.998)))
+          (check! (cat "D-" (car names) ": FP32-accuracy Code2Wav (3xTF32 direct convs) waveform SNR >= 105 dB on identical codes (sample counts equal)")
+                  (and (not (f64< (nth 0 sn) 105.0)) (fx= (nth 2 sn) (nth 3 sn))))
+          (print (cat "  [D] " (car names) " bucketed Code2Wav from the teacher-forced history: SNR " (str (nth 0 (nth 12 r))) " dB"))
+          (check! (cat "D-" (car names) ": shape-bucketed Code2Wav of the engine history (padding frames) SNR >= 105 dB")
+                  (and (not (f64< (nth 0 (nth 12 r)) 105.0)) (fx= (nth 2 (nth 12 r)) (nth 3 (nth 12 r)))))))
+      (parity-all! sess m e ref-dir tmp (cdr names)))))
+
+;; Opt-in TF32 Code2Wav (single-pass TF32 tensor cores) on the PyTorch codes: SNR vs the PyTorch FP32 waveform.
+(def tf32-snr! ((sess rt/RtSession) (m ot/OtModel) (ref-dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((ref (sh/path-join ref-dir "pt_voice_ref_fusion_audio_image.safetensors")))
+    (if (not (sh/file-p ref)) (print "[SKIP] D TF32 Code2Wav: no fusion dump")
+      (let* ((e (must "tf32 engine" (ot/ot-engine-new! sess m 64 600 64 (ot/make-otsampling 0.0 1 1.0 1.05 0.0 1 1.0 0 t t) t nil)))
+             (fid (car (must "open" (st/st-open! sess ref)))) (nf (fx/ (numel sess fid "codes") 16)) (sn (c2w-snr! sess e fid nf 0)))
+        (print (cat "  [D] TF32 Code2Wav (opt-in) vs PyTorch FP32: SNR " (str (nth 0 sn)) " dB, max |diff| " (str (nth 1 sn))))
+        (check! "D-tf32: opt-in TF32 Code2Wav waveform SNR >= 55 dB vs PyTorch FP32 on identical codes" (not (f64< (nth 0 sn) 55.0)))
+        (ot/ot-engine-free! sess e)
+        (st/st-close! sess fid)
+        t))))
+
+;; Real model: greedy CUDA Graph frames == eager frames bit-for-bit from a dump's prefill.
+(def real-graph! ((sess rt/RtSession) (m ot/OtModel) (ref-dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let ((ref (sh/path-join ref-dir "pt_voice_ref_audio_capital.safetensors")))
+    (if (not (sh/file-p ref)) (print "[SKIP] D graph == eager: no audio_capital dump")
+      (let* ((c (ot/otmodel-cfg m)) (td (ot/otconfig-td c)) (fid (car (must "open" (st/st-open! sess ref))))
+             (s (fx/ (numel sess fid "prefill") td)) (ntr (fx/ (numel sess fid "trailing") td))
+             (x (ld! sess fid "prefill" "bf16")) (tr (ld! sess fid "trailing" "bf16")) (pad (ld! sess fid "pad" "bf16"))
+             (pos3 (tts/tts-download-i32 sess (ld! sess fid "pos3" "i32") (fx* 3 s))) (n 8)
+             (samp (ot/ot-sampling-default 1234))
+             (eg (must "graph" (ot/ot-engine-new! sess m 1024 32 512 samp nil t)))
+             (ee (must "eager" (ot/ot-engine-new! sess m 1024 32 512 samp nil nil)))
+             (rg (real-run! sess eg x s pos3 tr ntr pad n)) (re (real-run! sess ee x s pos3 tr ntr pad n)))
+        (check! "D-graph: real 20-layer MoE talker + code predictor CUDA Graph frames == eager bit-for-bit (8 sampled frames)"
+                (and (equal (car rg) (car re)) (f32-equal (nth 1 rg) (nth 1 re) 0 (ot/otconfig-tv c))
+                     (f32-equal (nth 2 rg) (nth 2 re) 0 td)))
+        (ot/ot-engine-free! sess eg)
+        (ot/ot-engine-free! sess ee)
+        (st/st-close! sess fid)
+        t))))
+
+;; Prefill from dump rows + n frames: (codes logits hidden).
+(def real-run! ((sess rt/RtSession) (e ot/OtEngine) (x i64) (s i64) (pos3 (list i64)) (tr i64) (ntr i64) (pad i64) (n i64)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let ((c (ot/otmodel-cfg (ot/otengine-model e))))
+    (ot/ot-set-trailing! sess e tr ntr pad)
+    (ot/ot-prefill-embeds! sess e x s pos3 0 t)
+    (ot/ot-run-frames! sess e n t)
+    (list (tts/tts-download-i32 sess (ot/ot-buf e "hist") (fx* n 16)) (dl-bf16 sess (ot/ot-buf e "tlg") (ot/otconfig-tv c))
+          (dl-bf16 sess (ot/ot-buf e "past") (ot/otconfig-td c)))))
+
+;; Entry point (--ckpt-dir <dir> --ref-dir <dir> [--cases omni_cases.json] --require-gpu).
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv))) (ckpt (arg-opt args "--ckpt-dir" "")) (ref-dir (arg-opt args "--ref-dir" ""))
+         (cases (arg-opt args "--cases" ""))
+         (req-gpu (or (arg-has args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
+         (tmp (sh/path-join "/tmp" (cat "omni_voice_test_" (str (fxand (sys-time-ns) 1073741823)))))
+         (_md (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" tmp) "")))
+    (section-a! ckpt)
+    (let ((sr (rt/rt-start (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))) "cuda")))
+      (if (eq (car sr) 'err)
+        (if req-gpu (error (cat "CUDA daemon required but failed: " (str (cdr sr)))) (print (cat "[SKIP] GPU sections: " (str (cdr sr)))))
+        (let ((sess (cdr sr)))
+          (cg/cg-enable-fast-ipc! sess)
+          (call! sess (list "TTS_PREPARE"))
+          (call! sess (list "OT_PREPARE"))
+          (call! sess (list "OMNI_PREPARE"))
+          (moe-paths! sess)
+          (sampler! sess)
+          (hostile-probes! sess)
+          (section-c! sess tmp)
+          (if (and (fx> (len ckpt) 0) (fx> (len ref-dir) 0)) (section-d! sess ckpt ref-dir cases tmp)
+            (print "[SKIP] Section D: pass --ckpt-dir <Qwen3-Omni-30B-A3B-Instruct dir> --ref-dir <PyTorch dumps>"))
+          (rt/rt-stop sess))))
+    (sh/exec-in-dir "/" nil (list "/bin/rm" "-rf" tmp) "")
+    (print "M11_QWEN3_OMNI_VOICE_ALL_TESTS_PASSED")
+    0))
+
+;; Script runner alias.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

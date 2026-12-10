@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 eval parity: a typed record let binder accepts an associated-type generic return (Elem c) for list and
+;; struct receivers without an unguarded cast.
+(trait (Seq c) (:type Elem) (seq-head ((xs c)) -> Elem))
+(impl (a) (Seq (list a))
+  (:type Elem a)
+  (def seq-head ((xs (list a))) -> a (car xs)))
+(struct Bag (items (list (record (:k i64)))))
+(impl (Seq Bag)
+  (:type Elem (record (:k i64)))
+  (def seq-head ((b Bag)) -> (record (:k i64)) (car (bag-items b))))
+(def (first c :where (Seq c)) ((xs c)) -> (Elem c) (seq-head xs))
+(def f ((xs (list (record (:k i64) (:n str)))) (b Bag)) -> i64
+  (let* (((r (record (:k i64) (:n str))) (first xs))
+         ((s (record (:k i64))) (first b)))
+    (+ (get r (quote :k)) (get s (quote :k)))))
+(def main () -> i64 (f (list (map (quote :k) 4 (quote :n) "a")) (make-bag (list (map (quote :k) 5)))))

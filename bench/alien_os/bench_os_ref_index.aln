@@ -1,0 +1,196 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/bench_os_ref_index.aln -- Pinned before/after benchmark for os_ref W6-B index
+;;; Extracts pre-index baseline from git history into a temp staging dir (zero duplicated baseline in
+;;; git), builds separate -O2 native binaries for base and candidate, runs interleaved pinned rounds
+;;; with checksum verification, and reports median ns/op and speedup across all five workloads.
+;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree.
+
+(import bench :as b)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+(export xa-cli-main)
+
+;; Run a bounded external command and return stdout, aborting on failure.
+(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((res (sh/exec-timeout secs nil argv nil)))
+    (if (fx= (at res 0) 0) (at res 1)
+      (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
+
+;; Copy one regular file from `src` to `dst` via read/write (zero symlinks).
+(def- copy-file ((src str) (dst str)) -> nil (!fs-ro !fs)
+  (write-file dst (read-file src))
+  nil)
+
+;; Stage shared support modules so only the reference kernel differs between arms.
+(def- copy-fixed ((src-lib str) (dst-lib str) (names (list str))) -> nil (!fs-ro !fs)
+  (if (null names) nil
+    (progn (copy-file (cat src-lib "/" (car names)) (cat dst-lib "/" (car names)))
+           (copy-fixed src-lib dst-lib (cdr names)))))
+
+;; Copy all candidate `os_ref*.aln` modules except saved baselines.
+(def- copy-os-ref ((paths (list str)) (dst-lib str)) -> nil (!fs-ro !fs)
+  (if (null paths) nil
+    (let* ((p (car paths)) (bn (sh/basename p)))
+      (if (and (not (equal p "")) (not (s/ends-with bn "_base.aln")))
+        (copy-file p (cat dst-lib "/" bn)))
+      (copy-os-ref (cdr paths) dst-lib))))
+
+;; Locate the historical kernel directory without assuming a historical repository layout.
+(def- unique-ref-dir ((paths (list str)) (found (? str))) -> str
+  (cond ((null paths) (if (not (null found)) found (error "baseline has no os_ref.aln")))
+        ((not (equal (sh/basename (car paths)) "os_ref.aln")) (unique-ref-dir (cdr paths) found))
+        ((not (null found)) (error "ambiguous baseline: multiple os_ref.aln files"))
+        (t (unique-ref-dir (cdr paths) (sh/dirname (car paths))))))
+
+;; Prefer modules at the flat library root; otherwise require one unambiguous historical tree.
+(def- baseline-dir ((rev str) (lib str)) -> str (!fs-ro !exec)
+  (cond
+    ((equal lib "")
+     (let ((paths (s/split-lines (run 30 (list "git" "ls-tree" "-r" "--name-only" rev "--" "lib")))))
+       (if (member "lib/os_ref.aln" paths) "lib" (unique-ref-dir paths nil))))
+    ((sh/file-p (cat lib "/os_ref.aln")) lib)
+    (t
+     (unique-ref-dir (s/split-lines (run 30 (list "find" lib "-maxdepth" "2" "-type" "f" "-name" "os_ref.aln"))) nil))))
+
+;; Read all historical kernel modules from the same tree, never from the candidate.
+(def- load-base-src ((rev str) (lib str) (from-git bool) (name str)) -> str (!fs-ro !exec)
+  (let ((path (sh/path-join lib name)))
+    (if from-git (run 30 (list "git" "show" (cat rev ":" path))) (read-file path))))
+
+;; Derive the historical qualifier from the module declaration, not from its directory name.
+(def- base-module-prefix ((src str)) -> str
+  (let* ((decl (car (parse-lisp src))) (name (if (eq (car decl) 'module) (str (cadr decl)) "")))
+    (cond ((equal name "os_ref") "")
+          ((s/ends-with name ".os_ref") (sub name 0 (fx- (len name) 6)))
+          (t (error "baseline os_ref.aln has an unexpected module declaration")))))
+
+;; Normalize the historical declaration and imports for the flat staging directory.
+(def- write-base-src ((dst str) (src str) (prefix str)) -> nil !fs
+  (write-file dst (if (equal prefix "") src
+    (s/replace-all (s/replace-all src (cat "(module " prefix) "(module ") (cat "(import " prefix) "(import ")))
+  nil)
+
+;; Emit the tiny main wrapper calling `bench_os_ref_index_core/run-bench-cli`.
+(def- bench-main-src ((is-base bool)) -> str
+  (cat "(import bench_os_ref_index_core :as core)\n"
+       "(export xa-cli-main)\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (core/run-bench-cli (cdr (sys-argv)) " (if is-base "nil" "t") "))\n"))
+
+;; Build one isolated `-O2` benchmark binary in `arm-dir` (`is-base` selects git/base-lib vs cand-lib).
+(def- build-arm ((arm-dir str) (is-base bool) (opts (map str any))) -> str (!fs-ro !fs !exec !io)
+  (let* ((lib-dir (cat arm-dir "/lib")) (cand-lib (get opts "cand_lib"))
+         (main-src (cat arm-dir "/bench_main.aln")) (out-bin (cat arm-dir "/bench_bin")))
+    (if (not (sh/mkdir-p lib-dir)) (error (cat "failed to create " lib-dir)))
+    (copy-fixed cand-lib lib-dir '("str.aln" "json.aln" "json_scan.aln" "os_sys.aln" "os_vfs.aln"))
+    (if is-base
+      (let* ((rev (get opts "base_rev")) (blib (get opts "base_lib")) (from-git (equal blib ""))
+             (src-lib (baseline-dir rev blib)) (core (load-base-src rev src-lib from-git "os_ref.aln"))
+             (prefix (base-module-prefix core)))
+        (write-base-src (cat lib-dir "/os_ref.aln") core prefix)
+        (write-base-src (cat lib-dir "/os_ref_ipc.aln") (load-base-src rev src-lib from-git "os_ref_ipc.aln") prefix)
+        (write-base-src (cat lib-dir "/os_ref_life.aln") (load-base-src rev src-lib from-git "os_ref_life.aln") prefix))
+      (let ((found (s/split-lines (run 15 (list "find" cand-lib "-maxdepth" "1" "-type" "f" "-name" "os_ref*.aln")))))
+        (copy-os-ref found lib-dir)))
+    (copy-file "bench/alien_os/bench_os_ref_index_core.aln" (cat lib-dir "/bench_os_ref_index_core.aln"))
+    (write-file main-src (bench-main-src is-base))
+    (let ((clog (run 180 (list "./build/alien" "-O2" "--lib-dir" lib-dir "--file" main-src "--out-elf" out-bin))))
+      (if (not (equal (s/trim clog) "")) (print (s/trim clog))))
+    out-bin))
+
+;; Verify that `taskset -c <pin>` actually binds the requested CPU set in `/proc/self/status`.
+(def- check-pin ((taskset str) (grep str) (pin str)) -> str (!fs-ro !exec)
+  (let* ((line (s/trim (run 10 (list taskset "-c" pin grep "^Cpus_allowed_list:" "/proc/self/status"))))
+         (parts (s/split-ws line)))
+    (if (fx< (length parts) 2) (error (cat "failed to parse Cpus_allowed_list: " line)) (cadr parts))))
+
+;; Execute one pinned, env-isolated sample returning `#(ns ops checksum)`.
+(def- sample-one ((taskset str) (pin str) (bin str) (wl str) (batches i64)) -> (vec i64) (!fs-ro !exec)
+  (let* ((argv (list taskset "-c" pin "/usr/bin/env" "-i" "LC_ALL=C" bin wl (str batches)))
+         (parts (s/split-ws (run 120 argv))))
+    (if (not (fx= (length parts) 3))
+      (error (cat "malformed bench output for " wl ": " (str parts)))
+      (vec (int (car parts)) (int (cadr parts)) (int (nth 2 parts))))))
+
+;; Run `rounds + 1` interleaved rotating rounds (round 0 is warmup); returns `#(base-ns-list cand-ns-list ops chk)`.
+(def- run-rounds ((taskset str) (pin str) (b-bin str) (c-bin str) (wl str) (batches i64)
+                  (r i64) (end i64) (bs (list i64)) (cs (list i64)) (ops i64) (chk i64)) -> (vec any) (!fs-ro !exec)
+  (if (fx>= r end) (vec (reverse bs) (reverse cs) ops chk)
+    (let* ((flip (fx= (fxmod r 2) 1))
+           (s1 (sample-one taskset pin (if flip c-bin b-bin) wl batches))
+           (s2 (sample-one taskset pin (if flip b-bin c-bin) wl batches))
+           (sb (if flip s2 s1)) (sc (if flip s1 s2)))
+      (if (or (not (fx= (at sb 1) (at sc 1))) (not (fx= (at sb 2) (at sc 2))))
+        (error (cat "checksum/ops mismatch on " wl ": base=" (str sb) " cand=" (str sc))))
+      (if (fx= r 0)
+        (run-rounds taskset pin b-bin c-bin wl batches (fx+ r 1) end nil nil (at sb 1) (at sb 2))
+        (run-rounds taskset pin b-bin c-bin wl batches (fx+ r 1) end
+                    (cons (at sb 0) bs) (cons (at sc 0) cs) (at sb 1) (at sb 2))))))
+
+;; Format a ratio `num / den` with two decimal places using pure integer arithmetic.
+(def- fmt-ratio ((num i64) (den i64)) -> str
+  (if (fx<= den 0) "inf"
+    (let* ((x100 (/ (* num 100) den)) (whole (/ x100 100)) (frac (fxmod x100 100)))
+      (cat (str whole) "." (if (fx< frac 10) "0" "") (str frac) "x"))))
+
+;; Measure all five workloads and return the list of result maps.
+(def- measure-suite ((wls (list any)) (taskset str) (pin str) (b-bin str) (c-bin str) (rounds i64)
+                     (acc (list map))) -> (list map) (!fs-ro !exec !io)
+  (if (null wls) (reverse acc)
+    (let* ((w (car wls)) (name (car w)) (batches (cdr w))
+           (res (run-rounds taskset pin b-bin c-bin name batches 0 (fx+ rounds 1) nil nil 0 0))
+           (bs (at res 0)) (cs (at res 1)) (ops (at res 2)) (chk (at res 3))
+           (bm (b/median-i64 bs)) (cm (b/median-i64 cs))
+           (b-ns-op (/ bm ops)) (c-ns-op (/ cm ops))
+           (sp (fmt-ratio bm cm))
+           (row (map "workload" name "batches" batches "ops" ops "checksum" chk
+                     "base_median_ns" bm "cand_median_ns" cm
+                     "base_ns_per_op" b-ns-op "cand_ns_per_op" c-ns-op
+                     "speedup" sp
+                     "base_samples_ns" (apply vec bs) "cand_samples_ns" (apply vec cs))))
+      (print (cat "  " name ": ops=" (str ops) " base=" (str b-ns-op) " ns/op (med " (str (/ bm 1000)) " us)"
+                  " -> cand=" (str c-ns-op) " ns/op (med " (str (/ cm 1000)) " us) speedup=" sp))
+      (measure-suite (cdr wls) taskset pin b-bin c-bin rounds (cons row acc)))))
+
+;; Execute the full pinned before/after benchmark inside `work`.
+(def- run-bench ((work str) (opts (map str any))) -> i64 (!fs-ro !fs !exec !io)
+  (let ((ts (sh/which "taskset")) (gp (sh/which "grep")))
+    (if (or (null ts) (null gp))
+      (error "required tools taskset/grep not found")
+      (let* ((taskset (if (stringp ts) ts "")) (grep (if (stringp gp) gp ""))
+             (pin (get opts "pin")) (rounds (get opts "rounds"))
+             (mask (check-pin taskset grep pin))
+             (b-bin (build-arm (cat work "/base") t opts))
+             (c-bin (build-arm (cat work "/cand") nil opts))
+             (wls (list (cons "steady_derive" 50) (cons "steady_send" 100)
+                        (cons "staged_commit" 100) (cons "staged_send_commit" 80)
+                        (cons "full_table_mint" 50))))
+        (print (cat "=== os_ref W6-B Index Benchmark (pin=" pin " allowed=" mask " rounds=" (str rounds) ") ==="))
+        (let* ((rows (measure-suite wls taskset pin b-bin c-bin rounds nil))
+               (out-json (get opts "out_json")))
+          (if (not (equal out-json ""))
+            (let ((doc (map "base_rev" (get opts "base_rev") "pin" pin "allowed_mask" mask
+                            "rounds" rounds "workloads" (apply vec rows))))
+              (write-file out-json (cat (json/encode doc) "\n"))
+              (print (cat "wrote " out-json))))
+          0)))))
+
+;; Parse CLI flags into an options map.
+(def- parse-args ((xs (list str)) (opts (map str any))) -> (map str any)
+  (if (null xs) opts
+    (let ((a (car xs)))
+      (cond ((and (equal a "--base-rev") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "base_rev" (cadr xs))))
+            ((and (equal a "--base-lib") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "base_lib" (cadr xs))))
+            ((and (equal a "--cand-lib") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "cand_lib" (cadr xs))))
+            ((and (equal a "--pin") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "pin" (cadr xs))))
+            ((and (equal a "--rounds") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "rounds" (int (cadr xs)))))
+            ((and (equal a "--out-json") (pairp (cdr xs))) (parse-args (cddr xs) (put opts "out_json" (cadr xs))))
+            (t (error (cat "unknown argument: " a)))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((defaults (map "base_rev" "12edc5a6a" "base_lib" "" "cand_lib" "lib"
+                        "pin" "28,29" "rounds" 9 "out_json" ""))
+         (opts (parse-args (cdr (sys-argv)) defaults)))
+    (sh/with-temp-dir "os-ref-bench" (lambda (d) (run-bench d opts)))))

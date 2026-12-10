@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15 merge review NC2: a map-merge result keeps the negative-claim field, so upcasting it to &open is rejected.
+(def pure-runner ((g (fn (i64) i64 !pure))) -> i64 (funcall g 41))
+(def to-open ((r (record (:a i64) &open))) -> (record (:a i64) &open) r)
+(def main () -> i64 (!io !dyn)
+  (let* (((r (record (:a i64) (:cb (fn ((fn (i64) i64 !pure)) i64)))) (map ':a 1 ':cb pure-runner))
+         (m (map-merge (map ':a 2) r))
+         (o (to-open m)))
+    (get o ':a)))

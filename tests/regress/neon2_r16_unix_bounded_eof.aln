@@ -1,0 +1,40 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Neon-2 R16: unix-read-line-bounded must reject premature EOF without LF (returning nil instead
+;; of a truncated partial frame), while honoring CRLF, empty lines, max-bytes limits, and keeping
+;; unbounded unix-read-line partial-on-EOF behavior intact.
+
+;; Exercise bounded and unbounded Unix domain socket line framing over a temporary socket path.
+(def- check-unix-framing ((path str)) (!net !fs)
+  (let* ((lfd (unix-listen path))
+         (c1 (unix-connect path))
+         (s1 (unix-accept lfd))
+         (_w1 (unix-write-bounded c1 (cat "hello" (bytes-byte 10) "partial") 1000))
+         (b1 (unix-read-line-bounded s1 16 1000))
+         (_cl1 (unix-close c1))
+         (b2 (unix-read-line-bounded s1 16 1000))
+         (_cs1 (unix-close s1))
+         (c2 (unix-connect path))
+         (s2 (unix-accept lfd))
+         (_w2 (unix-write-bounded c2 (cat (bytes-byte 10) "crlf" (bytes-byte 13) (bytes-byte 10) "123456" (bytes-byte 10)) 1000))
+         (e1 (unix-read-line-bounded s2 16 1000))
+         (e2 (unix-read-line-bounded s2 16 1000))
+         (e3 (unix-read-line-bounded s2 5 1000))
+         (_cl2 (unix-close c2))
+         (e4 (unix-read-line-bounded s2 16 1000))
+         (e5 (unix-read-line-bounded s2 16 1000))
+         (_cs2 (unix-close s2))
+         (c3 (unix-connect path))
+         (s3 (unix-accept lfd))
+         (_w3 (unix-write-bounded c3 (cat "hi" (bytes-byte 10) "tail") 1000))
+         (_cl3 (unix-close c3))
+         (u1 (unix-read-line s3))
+         (u2 (unix-read-line s3))
+         (u3 (unix-read-line s3))
+         (_cs3 (unix-close s3))
+         (_clf (unix-close lfd))
+         (_un (sys-unlink path)))
+    (list b1 b2 e1 e2 e3 e4 e5 u1 u2 u3)))
+
+;; Run Unix bounded and unbounded line-framing regression checks.
+(def main () (!io !net !fs)
+  (check-unix-framing (cat "/tmp/alien_r16_ux_" (str (sys-time-ns)) ".sock")))

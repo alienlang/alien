@@ -1,0 +1,218 @@
+;;; tests/dw/dw_r54_regress_test.aln -- Round-54 AlienDW regressions (AlienQL binder, LEFT JOIN rewrite,
+;;; numeric comparison, zone-map pruning, checked arithmetic). Pure: runs with --strict-types --caps none.
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.exec_scan :as es)
+(import dw.aql :as aql)
+(import dw.codec_iceberg :as ice)
+(import dw.codec_csv :as csv)
+
+(def- row-str ((r (pvec s/DwVal)) (i i64) (acc str)) -> str
+  (if (fx>= i (pvec-len r)) acc
+    (row-str r (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (s/dw-val-to-str (pvec-ref r i))))))
+
+(def- rows-str ((rs (list (pvec s/DwVal))) (acc str)) -> str
+  (if (null rs) acc (rows-str (cdr rs) (cat acc "[" (row-str (car rs) 0 "") "]"))))
+
+(def- row3 ((a s/DwVal) (b s/DwVal) (d s/DwVal)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list (list a b d)))
+
+;; Table t(id i64, g i32 nullable, v f64 nullable) with a NULL group, a NULL value and a 61-bit extreme id.
+(def- table-t () -> c/DwTable
+  (let ((sc (match (s/dw-make-schema "t"
+                     (s/dw-pvec-from-list
+                       (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                             (s/make-dwcoldef "g" (s/DwI32) t)
+                             (s/make-dwcoldef "v" (s/DwF64) t)))
+                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema t")))))
+    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+      (s/dw-pvec-from-list
+        (list (row3 (s/DwValI64 1) (s/DwValI32 1) (s/DwValF64 1.5))
+              (row3 (s/DwValI64 2) (s/DwValI32 1) (s/DwValF64 2.5))
+              (row3 (s/DwValI64 3) (s/DwValI32 2) (s/DwValNull))
+              (row3 (s/DwValI64 4) (s/DwValNull) (s/DwValF64 4.0))
+              (row3 (s/DwValI64 5) (s/DwValI32 2) (s/DwValF64 0.5))
+              (row3 (s/DwValI64 -1152921504606846975) (s/DwValI32 1) (s/DwValF64 3.71871))))
+      0)))
+
+;; Table t2(id2 i64, g2 i32 nullable, v2 f64 nullable) for self/LEFT/INNER join tests.
+(def- table-t2 () -> c/DwTable
+  (let ((sc (match (s/dw-make-schema "t2"
+                     (s/dw-pvec-from-list
+                       (list (s/make-dwcoldef "id2" (s/DwI64) nil)
+                             (s/make-dwcoldef "g2" (s/DwI32) t)
+                             (s/make-dwcoldef "v2" (s/DwF64) t)))
+                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema t2")))))
+    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+      (s/dw-pvec-from-list
+        (list (row3 (s/DwValI64 1) (s/DwValI32 1) (s/DwValF64 1.5))
+              (row3 (s/DwValI64 2) (s/DwValI32 1) (s/DwValF64 2.5))
+              (row3 (s/DwValI64 3) (s/DwValI32 2) (s/DwValNull))
+              (row3 (s/DwValI64 4) (s/DwValNull) (s/DwValF64 4.0))
+              (row3 (s/DwValI64 5) (s/DwValI32 2) (s/DwValF64 0.5))
+              (row3 (s/DwValI64 -1152921504606846975) (s/DwValI32 1) (s/DwValF64 3.71871))))
+      0)))
+
+;; Table d(price dec64(2)) holding 1.50.
+(def- table-d () -> c/DwTable
+  (let ((sc (match (s/dw-make-schema "d" (s/dw-pvec-from-list (list (s/make-dwcoldef "price" (s/DwDec64 2) nil)))
+                                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema d")))))
+    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+      (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2))))) 0)))
+
+(def- cat-tabs () -> (map str c/DwTable)
+  (map-put (map-put (make-map) "t" (table-t)) "t2" (table-t2)))
+
+(def- q ((aql-str str)) -> str
+  (match (aql/dw-aql-query (s/dw-default-config) (cat-tabs) aql-str)
+    ((res/Ok qr) (rows-str (aql/dwaqlresult-rows qr) ""))
+    ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
+
+(def- expect ((label str) (aql-str str) (want str)) -> bool
+  (let ((got (q aql-str)))
+    (if (equal got want) t (error (cat label ": " aql-str " => " got " (want " want ")")))))
+
+(def- reject ((label str) (aql-str str) (prefix str)) -> bool
+  (let ((got (q aql-str)))
+    (if (and (fx>= (len got) (len prefix)) (equal (sub got 0 (len prefix)) prefix)) t
+      (error (cat label ": " aql-str " => " got " (want " prefix "...)")))))
+
+(def binder () -> bool
+  (and (expect "limit with offset" "(query :from t :select (id) :order ((asc id)) :limit 1 :offset 4)" "[4]")
+       (expect "order by output alias" "(query :from t :where (= g 1) :select ((as v out_v)) :order ((asc out_v)))" "[1.5][2.5][3.71871]")
+       (expect "aggregate select order" "(query :from t :group (g) :select ((count *)) :order ((asc g)))" "[1,3][2,2][NULL,1]")
+       (expect "negative literals in IN list" "(query :from t :where (in id (-1152921504606846975 4 -2)) :select (id) :order ((asc id)))"
+               "[-1152921504606846975][4]")
+       (reject "unknown column fails closed" "(query :from t :select (nonexistent_col))" "ERR corrupt:")))
+
+(def joins () -> bool
+  (and (expect "left join keeps unmatched rows under WHERE"
+               "(query :from t :join ((left t2 :on (= t.id t2.g2))) :where (> t.id 3) :select (t.id t2.v2) :order ((asc 0)))"
+               "[4,NULL][5,NULL]")
+       (expect "left join with right-side IS NULL WHERE"
+               "(query :from t :join ((left t2 :on (= t.id t2.g2))) :where (is-null t2.id2) :select (t.id t2.id2) :order ((asc 0)))"
+               "[-1152921504606846975,NULL][3,NULL][4,NULL][5,NULL]")
+       (expect "inner join with right-side pushdown"
+               "(query :from t :join ((inner t2 :on (= t.id t2.g2))) :where (> t2.v2 1) :select (t.id t2.id2) :order ((asc 1)))"
+               "[1,-1152921504606846975][1,1][1,2]")))
+
+(def numeric-compare () -> bool
+  (and (expect "float column vs integer literal" "(query :from t :where (> v 1) :select (id) :order ((asc id)))"
+               "[-1152921504606846975][1][2][4]")
+       (expect "integer equality across variants" "(query :from t :where (= v 4) :select (id))" "[4]")
+       (expect "integer column vs float literal" "(query :from t :where (and (< id 2.5) (> id 0)) :select (id) :order ((asc id)))" "[1][2]")
+       (expect "IN list across variants" "(query :from t :where (in v (4 1.5)) :select (id) :order ((asc id)))" "[1][4]")
+       (expect "literal equality is not unsatisfiable" "(query :from t :where (= 1 1.0) :select ((count *)))" "[6]")
+       (fx= (s/dw-val-cmp (s/DwValF64 0.5) (s/DwValI64 1)) -1)
+       (fx= (s/dw-val-cmp (s/DwValI64 1) (s/DwValF64 0.5)) 1)
+       (fx= (s/dw-val-cmp (s/DwValDec64 150 2) (s/DwValI64 2)) -1)
+       (fx= (s/dw-val-cmp (s/DwValI32 2) (s/DwValDec64 150 2)) 1)
+       (fx= (s/dw-val-cmp (s/DwValDec64 150 2) (s/DwValF64 1.5)) 0)
+       (fx= (s/dw-val-cmp (s/DwValI64 7) (s/DwValF64 (s/dw-f64-nan))) -1)))
+
+(def zones () -> bool
+  (let* ((iz (c/IntZone 1 10 5 0 0))
+         (fz (c/FltZone 0.5 4.0 4 0 0 0))
+         (dt (table-d))
+         (pred (p/PredCmp (p/CmpLt) (p/ExprCol 0) (p/ExprLit (s/DwValI64 2))))
+         (rows (match (es/dw-scan-table-filtered dt (s/dw-pvec-from-list (list 0)) pred)
+                 ((res/Ok chs) (pvec-len chs)) ((res/Err _) -1))))
+    (and (c/dw-zone-may-match iz (c/ZmLt) (s/DwValF64 1.5) (s/DwValNull))
+         (c/dw-zone-may-match fz (c/ZmLt) (s/DwValI64 1) (s/DwValNull))
+         (not (c/dw-zone-may-match iz (c/ZmLt) (s/DwValI64 1) (s/DwValNull)))
+         (not (c/dw-zone-may-match fz (c/ZmLt) (s/DwValF64 0.5) (s/DwValNull)))
+         (if (fx= rows 1) t (error (cat "dec64 zone pruning kept " (str rows) " chunks"))))))
+
+(def arithmetic () -> bool
+  (let ((row (s/dw-pvec-from-list (list (s/DwValI64 -1152921504606846976)))))
+    (and (reject "multiply overflow" "(query :from t :where (= id 2) :select ((* id 1000000000000000000)))" "ERR overflow:")
+         (reject "subtract overflow" "(query :from t :where (< id 0) :select ((- id 2)))" "ERR overflow:")
+         (expect "in-range arithmetic" "(query :from t :where (= id 2) :select ((+ (* id 1000) 1)))" "[2001]")
+         (match (es/dw-eval-expr-row (p/ExprNeg (p/ExprCol 0)) row)
+           ((res/Err (s/DwErrOverflow _)) t) (_ (error "negating -2^60 must overflow")))
+         (match (es/dw-eval-expr-row (p/ExprBin (p/BinDivSafe) (p/ExprCol 0) (p/ExprLit (s/DwValI64 -1))) row)
+           ((res/Err (s/DwErrOverflow _)) t) (_ (error "-2^60 / -1 must overflow")))
+         (match (es/dw-eval-expr-row (p/ExprBin (p/BinAdd) (p/ExprLit (s/DwValDec64 150 2)) (p/ExprLit (s/DwValDec64 15 1)))
+                                     (pvec-empty))
+           ((res/Ok v) (if (s/dw-val-eq v (s/DwValDec64 300 2)) t (error (cat "dec64 add: " (s/dw-val-to-str v)))))
+           ((res/Err e) (error (s/dw-err-msg e)))))))
+
+;; NEON-H2: evolved Iceberg current-schema-id > 0 selects matching schema; missing schema-id fails closed.
+(def iceberg-schema-id () -> bool
+  (let* ((base "{\"format-version\":2,\"table-uuid\":\"u1\",\"location\":\"s3://b/t\",\"last-sequence-number\":2,\"last-updated-ms\":1000,\"current-snapshot-id\":-1")
+         (schemas ",\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"old_col\",\"required\":true,\"type\":\"int\"}]},{\"type\":\"struct\",\"schema-id\":1,\"fields\":[{\"id\":1,\"name\":\"old_col\",\"required\":true,\"type\":\"int\"},{\"id\":2,\"name\":\"new_col\",\"required\":false,\"type\":\"string\"}]}]}")
+         (mj-ok (cat base ",\"current-schema-id\":1" schemas))
+         (mj-miss (cat base ",\"current-schema-id\":99" schemas))
+         (ok-match
+           (match (ice/dw-iceberg-decode-metadata mj-ok "ice_evol")
+             ((res/Ok meta)
+              (let ((cols (s/dwschema-cols (ice/dwicebergmeta-schema meta))))
+                (and (fx= (pvec-len cols) 2)
+                     (equal (s/dwcoldef-name (pvec-ref cols 0)) "old_col")
+                     (equal (s/dwcoldef-name (pvec-ref cols 1)) "new_col"))))
+             ((res/Err e) (error (cat "iceberg evolved schema failed: " (s/dw-err-msg e))))))
+         (miss-rej
+           (match (ice/dw-iceberg-decode-metadata mj-miss "ice_miss")
+             ((res/Err (s/DwErrCorrupt _)) t)
+             (_ (error "iceberg missing current-schema-id must return DwErrCorrupt")))))
+    (and ok-match miss-rej)))
+
+;; Build a string of `n` ASCII '0' characters.
+(def- mk-zeros ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (mk-zeros (fx- n 1) (cat acc "0"))))
+
+;; NEON-H3 & SOL-11: CSV integer overflow, i32/date32 bounds, malformed fractional signs, >20 frac digits, and 1e-301.
+(def csv-parsing-guards () -> bool
+  (let* ((sbbf (i64-vec-make 0 0))
+         (mk-sc (lambda ((nm str) (ty s/DwType)) -> s/DwSchema
+                  (match (s/dw-make-schema "c" (s/dw-pvec-from-list (list (s/make-dwcoldef nm ty nil))) (pvec-empty))
+                    ((res/Ok sc) sc) ((res/Err _) (error "csv schema")))))
+         (sc-f64 (mk-sc "f" (s/DwF64)))
+         (sc-i64 (mk-sc "x" (s/DwI64)))
+         (sc-i32 (mk-sc "i" (s/DwI32)))
+         (sc-dt (mk-sc "d" (s/DwDate32)))
+         (bad-f1 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.-5\n" nil 44) ((res/Err _) t) (_ (error "1.-5 must fail"))))
+         (bad-f2 (match (csv/dw-csv-parse-table sbbf sc-f64 "1.+5\n" nil 44) ((res/Err _) t) (_ (error "1.+5 must fail"))))
+         (bad-f3 (match (csv/dw-csv-parse-table sbbf sc-f64 ".\n" nil 44) ((res/Err _) t) (_ (error "bare . must fail"))))
+         (bad-f4 (match (csv/dw-csv-parse-table sbbf sc-f64 "1e\n" nil 44) ((res/Err _) t) (_ (error "bare 1e must fail"))))
+         (bad-i64 (match (csv/dw-csv-parse-table sbbf sc-i64 "99999999999999999999\n" nil 44)
+                    ((res/Err (s/DwErrOverflow _)) t) (_ (error "i64 overflow must return DwErrOverflow"))))
+         (ok-i61-min (match (csv/dw-csv-parse-table sbbf sc-i64 "-1152921504606846976\n" nil 44)
+                       ((res/Ok _) t) ((res/Err e) (error (cat "DW-I61-MIN failed: " (s/dw-err-msg e))))))
+         (bad-i32-hi (match (csv/dw-csv-parse-table sbbf sc-i32 "2147483648\n" nil 44)
+                       ((res/Err (s/DwErrOverflow _)) t) (_ (error "i32 > max must return DwErrOverflow"))))
+         (bad-i32-lo (match (csv/dw-csv-parse-table sbbf sc-i32 "-2147483649\n" nil 44)
+                       ((res/Err (s/DwErrOverflow _)) t) (_ (error "i32 < min must return DwErrOverflow"))))
+         (bad-dt-hi (match (csv/dw-csv-parse-table sbbf sc-dt "2147483648\n" nil 44)
+                      ((res/Err (s/DwErrOverflow _)) t) (_ (error "date32 > max must return DwErrOverflow"))))
+         (ok-long-frac
+           (match (csv/dw-csv-parse-table sbbf sc-f64 "1.1234567890123456789012345\n" nil 44)
+             ((res/Ok tbl)
+              (let ((col0 (pvec-ref (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0)) 0)))
+                (match col0
+                  ((c/ChunkF64 fv _)
+                   (let ((d (f64- (f64-vec-ref fv 0) 1.1234567890123457)))
+                     (and (f64> d -1.0e-12) (f64< d 1.0e-12))))
+                  (_ nil))))
+             ((res/Err e) (error (cat ">20 frac digits failed: " (s/dw-err-msg e))))))
+         (ok-tiny-frac
+           (match (csv/dw-csv-parse-table sbbf sc-f64 (cat "0." (mk-zeros 300 "") "1\n") nil 44)
+             ((res/Ok tbl)
+              (let ((col0 (pvec-ref (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes tbl) 0)) 0)) 0)))
+                (match col0
+                  ((c/ChunkF64 fv _)
+                   (let ((v (f64-vec-ref fv 0)))
+                     (and (f64> v 0.0) (f64= v 1.0e-301))))
+                  (_ nil))))
+             ((res/Err e) (error (cat "1e-301 frac failed: " (s/dw-err-msg e)))))))
+    (and bad-f1 bad-f2 bad-f3 bad-f4 bad-i64 ok-i61-min bad-i32-hi bad-i32-lo bad-dt-hi ok-long-frac ok-tiny-frac)))
+
+(def main () -> str
+  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards))
+    "DW_R54_OK ALL_TESTS_PASSED"
+    "FAIL dw r54"))

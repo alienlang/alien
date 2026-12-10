@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: a symbolic length inside `(list (f64-vec N))` keeps the index through the container.
+(def (one N) ((a (f64-vec N))) -> (list (f64-vec N)) (list a))
+(def main () -> i64 (f64-vec-len (car (one (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0))))))

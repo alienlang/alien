@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; W10-Render: two type parameters sharing the same trait (with and without an effect variable).
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (fx- x y)))
+
+(impl (Ord bool)
+  (def cmp ((x bool) (y bool)) -> i64 (if (equal x y) 0 1)))
+
+(def (both (a Ord) (b Ord)) ((x a) (y b)) -> i64
+  (fx+ (cmp x x) (cmp y y)))
+
+(def (both-eff (a Ord) (b Ord) !e) ((x a) (y b)) -> i64 !e
+  (fx+ (cmp x x) (fx+ (cmp y y) (cmp 5 2))))
+
+(def main () -> i64
+  (fx+ (both 10 t) (both-eff 7 t)))

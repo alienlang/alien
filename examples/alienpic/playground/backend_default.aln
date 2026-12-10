@@ -1,0 +1,47 @@
+;;; backend.aln -- Live-Editable AlienWeb + AlienDB Configuration & Custom Routes
+;;; Runs inside alienpic_backend.wasm (real web.router + web.html + db.store + db.wal).
+;;; Edit any (config ...), (def ...), (route ...), or (html-route ...) and press Ctrl/Cmd+Enter!
+
+;; 1. Live AlienWeb + AlienDB behavior settings (take effect immediately on next request)
+(config :site-title "AlienPic: Full-Stack Wasm")
+(config :like-step 1)
+(config :default-sort "newest")     ;; "newest" | "top-likes" | "oldest"
+(config :feed-limit 24)
+(config :caption-prefix "")         ;; try "[LIVE] " and see every card update!
+(config :ml-rank-mode "off")        ;; "off" | "engagement" | "virality" (online Alien-ML ranking!)
+(config :rate-limit-cap 120)
+(config :require-auth nil)          ;; set to t to enforce HS256 JWT + CSRF on writes
+(config :ssr-banner "Rendered by AlienWeb SafeHtml + AlienDB MVCC in WebAssembly")
+
+;; 2. Pure Alien helper function callable from custom routes
+(def avg-likes (total count)
+  (if (> count 0) (/ total count) 0))
+
+;; 3. Custom AlienWeb JSON route (compiled into real web.router radix trie)
+(route "GET" "/api/stats"
+  (let* ((n (db-count "posts"))
+         (likes (db-total-likes)))
+    (json-obj
+      "posts" n
+      "comments" (db-count "comments")
+      "bookmarks" (db-count "bookmarks")
+      "total_likes" likes
+      "avg_likes" (avg-likes likes n)
+      "tx_id" (db-tx)
+      "europa_posts" (db-world-count "Europa")
+      "titan_posts" (db-world-count "Titan"))))
+
+;; 4. Parameterized custom route using web.router :world capture
+(route "GET" "/api/worlds/:world"
+  (let ((w (param "world")))
+    (json-obj
+      "world" w
+      "posts" (db-world-count w)
+      "db_tx" (db-tx))))
+
+;; 5. Custom XSS-safe SafeHtml SSR route (rendered by web.html)
+(html-route "/hello/:name"
+  (h-el "article"
+    (h-el "h1" (cat "Welcome, " (param "name") "!"))
+    (h-el "p" (cat "AlienDB currently holds " (str (db-count "posts"))
+                   " posts across 6 worlds at tx #" (str (db-tx)) "."))))
