@@ -31,12 +31,4 @@ os_ui_profiles
 os_vfs
 result
 str
-unicode
-unicode_case
-unicode_data_case
-unicode_data_norm
 unicode_data_prop
-unicode_data_seg
-unicode_norm
-unicode_seg
-unicode_utf8
