@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 222 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,6 +49,13 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -3034,6 +3041,8 @@ function xavEnvAMem(ins) {
 function xavEnvAUseMask(tgt) {
   if ((!(stringp(tgt) && al_truthy(stringEqAt(tgt, 0n, "rt_"))))) {
     return 255n;
+  } else if (al_equal(tgt, "rt_tail_guard_chk")) {
+    return 1n;
   } else {
     const m = xavAmirRtUseMask(tgt);
     if ((!((m & 2049n) === 0n))) {
@@ -3051,7 +3060,6 @@ function xavEnvAUseMask(tgt) {
  * `ldur-x t c 12; cbnz t` proves K arguments; a label, call, other write or the scan limit `rem` first leaves all
  * eight (255).
  */
-// local
 /** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} rem @param {bigint} r @param {boolean} code @returns {bigint} */
 function xavEnvACloUse(imap, i, rem, r, code) {
   if (((i < 0n) || (rem < 0n))) {
@@ -3264,7 +3272,6 @@ function xavA64EnvExtents(cfgs, env, acc) {
  * following `mov-rr` copies): the label of an `adr-lbl` (`want-lbl`) or the constant of a `movz`, else nil (a label,
  * branch, call, any other write or the limit first).
  */
-// local
 /** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} r @param {bigint} rem @param {boolean} wantLbl */
 function xavA64BlkRegSrc(imap, i, r, rem, wantLbl) {
   if (((i < 0n) || (rem < 0n))) {
@@ -3304,10 +3311,83 @@ function xavA64ArgReadMask(ins) {
 }
 
 /**
+ * True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
+ * `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
+ * which preserves `x0..x7` identically without consuming dead argument lanes.
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} e @returns {boolean} */
+function xavA64ArenaUwBracketP(imap, i, e) {
+  return (
+    al_bool((al_wrap((i + 13n)) <= e)) &&
+    (
+      al_equal(al_at(imap, i), [sym("stp-pre"), 0n, 1n, 31n, -2n]) &&
+      (
+        al_equal(al_at(imap, al_wrap((i + 1n))), [sym("stp-pre"), 2n, 3n, 31n, -2n]) &&
+        (
+          al_equal(al_at(imap, al_wrap((i + 2n))), [sym("stp-pre"), 4n, 5n, 31n, -2n]) &&
+          (
+            al_equal(al_at(imap, al_wrap((i + 3n))), [sym("stp-pre"), 6n, 7n, 31n, -2n]) &&
+            (
+              al_equal(al_at(imap, al_wrap((i + 4n))), [sym("stp-pre"), 9n, 30n, 31n, -2n]) &&
+              (
+                al_equal(al_at(imap, al_wrap((i + 5n))), [sym("ldr-x"), 0n, 9n, 8n]) &&
+                (
+                  al_equal(al_at(imap, al_wrap((i + 6n))), [sym("mov-rr"), 1n, 9n]) &&
+                  (
+                    al_equal(al_at(imap, al_wrap((i + 7n))), [sym("bl"), "rt_arena_unwind_to"]) &&
+                    (
+                      al_equal(al_at(imap, al_wrap((i + 8n))), [sym("ldp-post"), 9n, 30n, 31n, 2n]) &&
+                      (
+                        al_equal(al_at(imap, al_wrap((i + 9n))), [sym("ldp-post"), 6n, 7n, 31n, 2n]) &&
+                        (
+                          al_equal(al_at(imap, al_wrap((i + 10n))), [sym("ldp-post"), 4n, 5n, 31n, 2n]) &&
+                          (
+                            al_equal(al_at(imap, al_wrap((i + 11n))), [sym("ldp-post"), 2n, 3n, 31n, 2n]) &&
+                            al_equal(al_at(imap, al_wrap((i + 12n))), [sym("ldp-post"), 0n, 1n, 31n, 2n])
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when `imap[s..i)` contains a multi-value count store `[x28 + 216]` (whose delivered lanes `x1..x(K-1)` were
+ * already recorded by `xav-a64-arg-xfer-use`).
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} s @param {bigint} i @returns {boolean} */
+function xavA64BlkHasMvCntStoreP(imap, s, i) {
+  if ((s >= i)) {
+    return null;
+  } else {
+    const ins = al_at(imap, s);
+    if ((pairp(ins) &&
+      (al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) &&
+      al_equal(xavI2(ins), 28n) &&
+      al_equal(xavI3(ins), 216n))) {
+      return true;
+    } else {
+      return xavA64BlkHasMvCntStoreP(imap, al_wrap((s + 1n)), i);
+    }
+  }
+}
+
+/**
  * Argument registers (x0..x7 mask) the transfer `ins` = `imap[i]` of the block starting at `s` passes beyond its value
  * operands to a non-user target: a runtime routine's arguments (rt_tail_guard: the arity guard of the code word in
- * x10), a closure call or tail its guarded arity (a verified jump-table `br` none), `ret` x0, a multi-value count
- * store [x28 + 216] of an adjacent `movz` count K x1..x(K-1) (else x1..x7); 0 for anything else.
+ * x10), a closure call or tail its guarded arity (a verified jump-table `br` none; an inline catch unwind tail `x0`
+ * once `[x28 + 216]` was stored in the block, else all eight), `ret` x0, a multi-value count store [x28 + 216] of an
+ * adjacent `movz` count K x1..x(K-1) (else x1..x7); 0 for anything else.
  */
 // local
 /** @param {readonly unknown[]} imap @param {bigint} s @param {bigint} i @param {readonly unknown[]} ins @param {unknown} op @param {unknown} tgt @param {boolean} rt @returns {bigint} */
@@ -3326,6 +3406,12 @@ function xavA64ArgXferUse(imap, s, i, ins, op, tgt, rt) {
     const [jt, _l, _r] = xavA64MatchJtblBr(imap, s, i, xavI1(ins));
     if (al_truthy(jt)) {
       return 0n;
+    } else if ((xavA64CatchUnwindLen(imap, s, al_wrap((i + 1n))) > 0n)) {
+      if (al_truthy(xavA64BlkHasMvCntStoreP(imap, s, i))) {
+        return 1n;
+      } else {
+        return 255n;
+      }
     } else if (al_truthy(fixnump(xavI1(ins)))) {
       return xavEnvACloUse(imap, al_wrap((i - 1n)), 32n, xavI1(ins), true);
     } else {
@@ -3336,15 +3422,9 @@ function xavA64ArgXferUse(imap, s, i, ins, op, tgt, rt) {
   } else if (((al_eq(op, sym("str-x")) || al_eq(op, sym("stur-x"))) &&
     al_equal(xavI2(ins), 28n) &&
     al_equal(xavI3(ins), 216n))) {
-    const pv = ((i > 0n) ? al_at(imap, al_wrap((i - 1n))) : null);
-    if ((pairp(pv) &&
-      al_eq(head(pv), sym("movz")) &&
-      al_equal(xavI1(pv), xavI1(ins)) &&
-      al_equal(xavI3(pv), 0n) &&
-      al_truthy(fixnump(xavI2(pv))) &&
-      (xavI2(pv) >= 1n) &&
-      (xavI2(pv) <= 8n))) {
-      return al_wrap((xavBit(xavI2(pv)) - 2n));
+    const k = ((i > 0n) ? xavA64BlkRegSrc(imap, al_wrap((i - 1n)), xavI1(ins), 64n, null) : null);
+    if ((al_truthy(fixnump(k)) && (k >= 1n) && (k <= 8n))) {
+      return al_wrap((xavBit(k) - 2n));
     } else {
       return 254n;
     }
@@ -3356,7 +3436,8 @@ function xavA64ArgXferUse(imap, s, i, ins, op, tgt, rt) {
 /**
  * Argument summary of AArch64 block `imap[i..e)` (start `s`): (values use def callees), `use` the x0..x7 it reads before
  * writing them, `def` those it writes (a call all eight) and `callees` its `(user-target . available-mask)` calls and
- * tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one).
+ * tail transfers (an `rt_tail_guard` to a same-block `adr-lbl x10` of a user function counts as one; a verified
+ * `rt_arena_unwind_to` save/restore bracket is a transparent identity on `x0..x7`).
  */
 // local
 /** @param {readonly unknown[]} imap @param {bigint} s @param {bigint} i @param {bigint} e @param {XaiStrIntMap} l2b @param {bigint} use @param {bigint} def_2 @param {readonly unknown[]} cs @returns {[bigint, bigint, readonly unknown[]]} */
@@ -3366,46 +3447,50 @@ function xavA64ArgBlk(imap, s, i, e, l2b, use, def_2, cs) {
   } else {
     const ins = al_at(imap, i);
     const op = head(ins);
-    const avail = (255n & (def_2 ^ -1n));
-    const tgt = (() => {
-      switch (op) {
-        case sym("b"):
-        case sym("bl"):
-        {
-          return xavI1(ins);
+    if ((al_eq(op, sym("stp-pre")) && al_truthy(xavA64ArenaUwBracketP(imap, i, e)))) {
+      return xavA64ArgBlk(imap, s, al_wrap((i + 13n)), e, l2b, use, def_2, cs);
+    } else {
+      const avail = (255n & (def_2 ^ -1n));
+      const tgt = (() => {
+        switch (op) {
+          case sym("b"):
+          case sym("bl"):
+          {
+            return xavI1(ins);
+          }
+          case sym("bcond"):
+          case sym("cbz"):
+          case sym("cbnz"):
+          {
+            return xavI2(ins);
+          }
+          case sym("tbz"):
+          case sym("tbnz"):
+          {
+            return xavI3(ins);
+          }
+          default:
+          {
+            return null;
+          }
         }
-        case sym("bcond"):
-        case sym("cbz"):
-        case sym("cbnz"):
-        {
-          return xavI2(ins);
-        }
-        case sym("tbz"):
-        case sym("tbnz"):
-        {
-          return xavI3(ins);
-        }
-        default:
-        {
-          return null;
-        }
-      }
-    })();
-    const far = (stringp(tgt) && al_bool((!l2b.has(xavLblKey(tgt)))));
-    const rt = (al_truthy(far) ? stringEqAt(tgt, 0n, "rt_") : null);
-    const tg = (
-      (al_truthy(rt) && al_equal(tgt, "rt_tail_guard"))
-        ? xavA64BlkRegSrc(imap, al_wrap((i - 1n)), 10n, 256n, true)
-        : null
-    );
-    const tgu = (stringp(tg) && al_bool((!(al_truthy(stringEqAt(tg, 0n, "rt_"))))));
-    const xu = (al_truthy(tgu) ? 0n : xavA64ArgXferUse(imap, s, i, ins, op, tgt, rt));
-    const u1 = (use | (((xavA64ArgReadMask(ins) & 255n) | xu) & avail));
-    return xavA64ArgBlk(imap, s, al_wrap((i + 1n)), e, l2b, u1, (
-      (al_eq(op, sym("bl")) || al_eq(op, sym("blr")))
-        ? (def_2 | 255n)
-        : (def_2 | (xavA64GprWriteMask(ins) & 255n))
-    ), (al_truthy(tgu) ? cons(cons(tg, avail), cs) : ((al_truthy(far) && (!al_truthy(rt))) ? cons(cons(tgt, avail), cs) : cs)));
+      })();
+      const far = (stringp(tgt) && al_bool((!l2b.has(xavLblKey(tgt)))));
+      const rt = (al_truthy(far) ? stringEqAt(tgt, 0n, "rt_") : null);
+      const tg = (
+        (al_truthy(rt) && al_equal(tgt, "rt_tail_guard"))
+          ? xavA64BlkRegSrc(imap, al_wrap((i - 1n)), 10n, 256n, true)
+          : null
+      );
+      const tgu = (stringp(tg) && al_bool((!(al_truthy(stringEqAt(tg, 0n, "rt_"))))));
+      const xu = (al_truthy(tgu) ? 0n : xavA64ArgXferUse(imap, s, i, ins, op, tgt, rt));
+      const u1 = (use | (((xavA64ArgReadMask(ins) & 255n) | xu) & avail));
+      return xavA64ArgBlk(imap, s, al_wrap((i + 1n)), e, l2b, u1, (
+        (al_eq(op, sym("bl")) || al_eq(op, sym("blr")))
+          ? (def_2 | 255n)
+          : (def_2 | (xavA64GprWriteMask(ins) & 255n))
+      ), (al_truthy(tgu) ? cons(cons(tg, avail), cs) : ((al_truthy(far) && (!al_truthy(rt))) ? cons(cons(tgt, avail), cs) : cs)));
+    }
   }
 }
 
@@ -3495,51 +3580,97 @@ function xavA64ArgFn(bs, addr, masks, lin, k) {
   }
 }
 
-/** One round of the dump's argument masks over `sums` (`(name bs addr)`): (values masks changed). */
+/** Add unique valid in-module callees from `tgts` of caller `nm` into `callers` map and count them into `deg`. */
 // local
-/** @param {readonly unknown[]} sums @param {XaiStrIntMap} masks @param {boolean} chg @returns {[XaiStrIntMap, boolean]} */
-function xavA64ArgRound(sums, masks, chg) {
-  if ((sums === null)) {
-    return [masks, chg];
+/** @param {string} nm @param {readonly unknown[]} tgts @param {ReadonlyMap<unknown, unknown>} cfgm @param {XaiStrSet} seen @param {ReadonlyMap<unknown, unknown>} callers @param {bigint} deg @returns {[ReadonlyMap<unknown, unknown>, bigint]} */
+function xavA64CgAddEdges(nm, tgts, cfgm, seen, callers, deg) {
+  if ((tgts === null)) {
+    return [callers, deg];
   } else {
-    const e = head(sums);
-    const ov = al_map_get_or(masks, nth(0n, e), 0n);
-    const nv = (ov | xavA64ArgFn(nth(1n, e), nth(2n, e), masks, new Map(), al_wrap((2n + al_len(nth(1n, e))))));
-    if ((nv === ov)) {
-      return xavA64ArgRound(tail(sums), masks, chg);
+    const t0 = head(tgts);
+    if (((!stringp(t0)) || al_equal(t0, nm) || seen.has(t0) || (!cfgm.has(t0)))) {
+      return xavA64CgAddEdges(nm, tail(tgts), cfgm, seen, callers, deg);
     } else {
-      return xavA64ArgRound(tail(sums), mapPut(masks, nth(0n, e), nv), true);
+      return xavA64CgAddEdges(nm, tail(tgts), cfgm, mapPut(seen, t0, true), mapPut(callers, t0, cons(nm, al_map_get_or(callers, t0, null))), al_wrap((deg + 1n)));
     }
   }
 }
 
-/** Iterate xav-a64-arg-round to the least fixed point; unconverged after `k` rounds, every function reads all eight. */
+/** Build `(values callers outdeg)` across `cfgs` over in-module direct/address-taken edges (`nth 6 cfg`). */
 // local
-/** @param {readonly unknown[]} sums @param {XaiStrIntMap} masks @param {bigint} k @returns {XaiStrIntMap} */
-function xavA64ArgFix(sums, masks, k) {
-  const [m2, chg] = xavA64ArgRound(sums, masks, null);
-  if ((!al_truthy(chg))) {
-    return m2;
-  } else if ((k > 0n)) {
-    return xavA64ArgFix(sums, m2, al_wrap((k - 1n)));
+/** @param {readonly unknown[]} cfgs @param {ReadonlyMap<unknown, unknown>} cfgm @param {ReadonlyMap<unknown, unknown>} callers @param {XaiStrIntMap} outdeg @returns {[ReadonlyMap<unknown, unknown>, XaiStrIntMap]} */
+function xavA64CgBuild(cfgs, cfgm, callers, outdeg) {
+  if ((cfgs === null)) {
+    return [callers, outdeg];
   } else {
-    return xavListFold(
-      ((acc, e) => {
-        return mapPut(acc, nth(0n, e), 255n);
-      }),
-      m2,
-      sums
-    );
+    const c = head(cfgs);
+    const nm = head(c);
+    const cfg = tail(c);
+    if ((!pairp(cfg))) {
+      return xavA64CgBuild(tail(cfgs), cfgm, callers, outdeg);
+    } else {
+      const [c1, d] = xavA64CgAddEdges(nm, nth(6n, cfg), cfgm, new Map(), callers, 0n);
+      return xavA64CgBuild(tail(cfgs), cfgm, c1, mapPut(outdeg, nm, d));
+    }
   }
 }
 
-/** Entry argument masks (x0..x7) of every function of the liveness CFGs `cfgs` (`(name . cfg)` pairs). */
-/** @param {readonly unknown[]} cfgs @returns {XaiStrIntMap} */
-function xavA64ArgMasks(cfgs) {
-  const sums = xavListFold(
+/** Decrement Kahn out-degrees for `cs` (callers of a finished callee), pushing newly zero-degree callers onto `qb`. */
+// local
+/** @param {readonly unknown[]} cs @param {XaiStrIntMap} outdeg @param {readonly unknown[]} qb @returns {[XaiStrIntMap, readonly unknown[]]} */
+function xavA64CgKahnDec(cs, outdeg, qb) {
+  if ((cs === null)) {
+    return [outdeg, qb];
+  } else {
+    const c = head(cs);
+    const d = al_wrap((al_map_get_or(outdeg, c, 1n) - 1n));
+    return xavA64CgKahnDec(tail(cs), mapPut(outdeg, c, d), ((d === 0n) ? cons(c, qb) : qb));
+  }
+}
+
+/** Kahn callee-first topological sort loop over FIFO queue `(qf, qb)`, returning `(values ord-rev done)`. */
+// local
+/** @param {readonly unknown[]} qf @param {readonly unknown[]} qb @param {ReadonlyMap<unknown, unknown>} callers @param {XaiStrIntMap} outdeg @param {readonly unknown[]} ordRev @param {XaiStrSet} done @returns {[readonly unknown[], XaiStrSet]} */
+function xavA64CgKahnLoop(qf, qb, callers, outdeg, ordRev, done) {
+  if (((qf === null) && (qb === null))) {
+    return [ordRev, done];
+  } else if ((qf === null)) {
+    return xavA64CgKahnLoop(reverse(qb), null, callers, outdeg, ordRev, done);
+  } else {
+    const u = head(qf);
+    if (done.has(u)) {
+      return xavA64CgKahnLoop(tail(qf), qb, callers, outdeg, ordRev, done);
+    } else {
+      const [od1, qb1] = xavA64CgKahnDec(al_map_get_or(callers, u, null), outdeg, qb);
+      return xavA64CgKahnLoop(tail(qf), qb1, callers, od1, cons(u, ordRev), mapPut(done, u, true));
+    }
+  }
+}
+
+/** Append any cyclic functions of `cfgs` not yet in `done` to `ord-rev` and return callee-first list. */
+// local
+/** @param {readonly unknown[]} cfgs @param {XaiStrSet} done @param {readonly unknown[]} ordRev @returns {readonly unknown[]} */
+function xavA64CgAppendRem(cfgs, done, ordRev) {
+  if ((cfgs === null)) {
+    return reverse(ordRev);
+  } else {
+    const c = head(cfgs);
+    const nm = head(c);
+    return xavA64CgAppendRem(tail(cfgs), done, ((pairp(tail(c)) && (!done.has(nm))) ? cons(nm, ordRev) : ordRev));
+  }
+}
+
+/**
+ * Compute `(values order callers)` in O(V + E): `order` lists functions callee-before-caller via Kahn's algorithm
+ * (appending cycle members last), and `callers` maps each callee name to its unique in-module callers.
+ */
+/** @param {readonly unknown[]} cfgs @param {ReadonlyMap<unknown, unknown>} cfgm @returns {[readonly unknown[], ReadonlyMap<unknown, unknown>]} */
+function xavA64CgOrderCallers(cfgs, cfgm) {
+  const [callers, outdeg] = xavA64CgBuild(cfgs, cfgm, new Map(), new Map());
+  const q0 = xavListFold(
     ((acc, c) => {
-      if (pairp(tail(c))) {
-        return cons([head(c), vec(...(reverse(xavA64ArgSums(tail(c), 0n, null)))), nth(4n, tail(c))], acc);
+      if ((pairp(tail(c)) && (al_map_get_or(outdeg, head(c), 1n) === 0n))) {
+        return cons(head(c), acc);
       } else {
         return acc;
       }
@@ -3547,13 +3678,102 @@ function xavA64ArgMasks(cfgs) {
     null,
     cfgs
   );
-  return xavA64ArgFix(sums, xavListFold(
-    ((acc, e) => {
-      return mapPut(acc, nth(0n, e), 0n);
+  const [ordRev, done] = xavA64CgKahnLoop(q0, null, callers, outdeg, null, new Map());
+  return [xavA64CgAppendRem(cfgs, done, ordRev), callers];
+}
+
+/** Enqueue callers `cs` that exist in `smap` and are not yet in `inq` onto FIFO tail `qb`. */
+// local
+/** @param {readonly unknown[]} cs @param {ReadonlyMap<unknown, unknown>} smap @param {readonly unknown[]} qb @param {XaiStrSet} inq @returns {[readonly unknown[], XaiStrSet]} */
+function xavA64WlPushNames(cs, smap, qb, inq) {
+  if ((cs === null)) {
+    return [qb, inq];
+  } else {
+    const c = head(cs);
+    if ((inq.has(c) || (!smap.has(c)))) {
+      return xavA64WlPushNames(tail(cs), smap, qb, inq);
+    } else {
+      return xavA64WlPushNames(tail(cs), smap, cons(c, qb), mapPut(inq, c, true));
+    }
+  }
+}
+
+/**
+ * Amortized-O(1) FIFO worklist computing entry argument masks (x0..x7) in callee-first order; fails closed to 255 on
+ * fuel exhaustion.
+ */
+// local
+/** @param {readonly unknown[]} qf @param {readonly unknown[]} qb @param {XaiStrSet} inq @param {ReadonlyMap<unknown, unknown>} smap @param {ReadonlyMap<unknown, unknown>} callers @param {XaiStrIntMap} masks @param {readonly unknown[]} order @param {bigint} fuel @returns {XaiStrIntMap} */
+function xavA64ArgWl(qf, qb, inq, smap, callers, masks, order, fuel) {
+  if (((qf === null) && (qb === null))) {
+    return masks;
+  } else if ((fuel <= 0n)) {
+    return xavListFold(
+      ((acc, nm) => {
+        return mapPut(acc, nm, 255n);
+      }),
+      masks,
+      order
+    );
+  } else if ((qf === null)) {
+    return xavA64ArgWl(reverse(qb), null, inq, smap, callers, masks, order, fuel);
+  } else {
+    const nm = head(qf);
+    const qf1 = tail(qf);
+    const inq1 = mapDel(inq, nm);
+    const e = (smap.get(nm) ?? null);
+    const ov = al_map_get_or(masks, nm, 0n);
+    const nv = (ov | xavA64ArgFn(head(e), tail(e), masks, new Map(), al_wrap((2n + al_len(head(e))))));
+    if ((nv === ov)) {
+      return xavA64ArgWl(qf1, qb, inq1, smap, callers, masks, order, al_wrap((fuel - 1n)));
+    } else {
+      const [qb1, inq2] = xavA64WlPushNames(al_map_get_or(callers, nm, null), smap, qb, inq1);
+      return xavA64ArgWl(qf1, qb1, inq2, smap, callers, mapPut(masks, nm, nv), order, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Entry argument masks (x0..x7) of every function of the liveness CFGs `cfgs` (`(name . cfg)` pairs) in linear time. */
+/** @param {readonly unknown[]} cfgs @returns {XaiStrIntMap} */
+function xavA64ArgMasks(cfgs) {
+  const cfgm = xavListFold(
+    ((acc, c) => {
+      if (pairp(tail(c))) {
+        return mapPut(acc, head(c), tail(c));
+      } else {
+        return acc;
+      }
     }),
     new Map(),
-    sums
-  ), al_wrap((2n + al_wrap((8n * xavListLen(sums))))));
+    cfgs
+  );
+  const smap = xavListFold(
+    ((acc, c) => {
+      if (pairp(tail(c))) {
+        return mapPut(acc, head(c), cons(vec(...(reverse(xavA64ArgSums(tail(c), 0n, null)))), nth(4n, tail(c))));
+      } else {
+        return acc;
+      }
+    }),
+    new Map(),
+    cfgs
+  );
+  const [order, callers] = xavA64CgOrderCallers(cfgs, cfgm);
+  const inq0 = xavListFold(
+    ((acc, nm) => {
+      return mapPut(acc, nm, true);
+    }),
+    new Map(),
+    order
+  );
+  const m0 = xavListFold(
+    ((acc, nm) => {
+      return mapPut(acc, nm, 0n);
+    }),
+    new Map(),
+    order
+  );
+  return xavA64ArgWl(order, null, inq0, smap, callers, m0, order, al_wrap((64n + al_wrap((16n * xavListLen(order))))));
 }
 
 /** Number of argument registers x0..x(K-1) up to the last one x0..x7 mask `m` holds. */
@@ -3653,11 +3873,11 @@ function xavA64AllocRootsLoop(cfgs, env, ext, am, strictP, roots) {
 /**
  * Environment roots `roots` (xav-a64-env-roots) plus every function of `cfgs` whose rt_alloc_clo under-declares the
  * arity or the captured slots of its closure body (xav-a64-alloc-first-err), mapped to the diagnostic suffix; reported
- * like a root once the function's own body verifies (xav-a64-verify-fns-loop). The argument masks are computed only
- * for a dump with an rt_alloc_clo site.
+ * like a root once the function's own body verifies (xav-a64-verify-fns-loop). Reuses precomputed argument masks `am`
+ * when non-nil, else computes them only for a dump with an rt_alloc_clo site.
  */
-/** @param {readonly unknown[]} cfgs @param {XaiStrSet} env @param {XaiStrIntMap} ext @param {boolean} strictP @returns {ReadonlyMap<unknown, unknown>} */
-function xavA64AllocRoots(cfgs, env, ext, strictP, roots) {
+/** @param {readonly unknown[]} cfgs @param {XaiStrSet} env @param {XaiStrIntMap} ext @param {unknown} am @param {boolean} strictP @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64AllocRootsWithAm(cfgs, env, ext, am, strictP, roots) {
   if ((!(al_truthy(xavListFold(
     ((acc, c) => {
       return (
@@ -3681,7 +3901,75 @@ function xavA64AllocRoots(cfgs, env, ext, strictP, roots) {
   ))))) {
     return roots;
   } else {
-    return xavA64AllocRootsLoop(cfgs, env, ext, xavA64ArgMasks(cfgs), strictP, roots);
+    return xavA64AllocRootsLoop(cfgs, env, ext, ((am === null) ? xavA64ArgMasks(cfgs) : am), strictP, roots);
+  }
+}
+
+/** Compatibility wrapper for `xav-a64-alloc-roots-with-am` computing argument masks lazily only when `rt_alloc_clo` is present. */
+/** @param {readonly unknown[]} cfgs @param {XaiStrSet} env @param {XaiStrIntMap} ext @param {boolean} strictP @returns {ReadonlyMap<unknown, unknown>} */
+function xavA64AllocRoots(cfgs, env, ext, strictP, roots) {
+  return xavA64AllocRootsWithAm(cfgs, env, ext, null, strictP, roots);
+}
+
+/** Compute `(values roots am)` where `am` is the dump's entry argument-mask map when `rt_alloc_clo` is present, else nil. */
+/** @param {readonly unknown[]} cfgs @param {XaiStrSet} env @param {XaiStrIntMap} ext @param {boolean} strictP @returns {[ReadonlyMap<unknown, unknown>, unknown]} */
+function xavA64AllocRootsAm(cfgs, env, ext, strictP, roots) {
+  if ((!(al_truthy(xavListFold(
+    ((acc, c) => {
+      return (
+        al_truthy(acc)
+          ? acc
+          : (
+            pairp(tail(c))
+              ? xavListFold(
+                ((a, x) => {
+                  return (al_truthy(a) ? a : fixnump(x));
+                }),
+                null,
+                nth(8n, tail(c))
+              )
+              : null
+          )
+      );
+    }),
+    null,
+    cfgs
+  ))))) {
+    return [roots, null];
+  } else {
+    const am = xavA64ArgMasks(cfgs);
+    return [xavA64AllocRootsLoop(cfgs, env, ext, am, strictP, roots), am];
+  }
+}
+
+/** Collect the `(name . cfg)` subgraph of `cfgm` reachable from worklist `wl` via each CFG's `tgts` (slot 6). */
+// local
+/** @param {readonly unknown[]} wl @param {ReadonlyMap<unknown, unknown>} cfgm @param {XaiStrSet} seen @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xavA64ReachCfgs(wl, cfgm, seen, acc) {
+  if ((wl === null)) {
+    return acc;
+  } else {
+    const nm = head(wl);
+    if (((!stringp(nm)) || seen.has(nm) || (!cfgm.has(nm)))) {
+      return xavA64ReachCfgs(tail(wl), cfgm, seen, acc);
+    } else {
+      const cfg = (cfgm.get(nm) ?? null);
+      if ((!pairp(cfg))) {
+        return xavA64ReachCfgs(tail(wl), cfgm, mapPut(seen, nm, true), acc);
+      } else {
+        return xavA64ReachCfgs(append(nth(6n, cfg), tail(wl)), cfgm, mapPut(seen, nm, true), cons(cons(nm, cfg), acc));
+      }
+    }
+  }
+}
+
+/** Exact entry `x0..x7` live-in bitmask of `tgt` on demand over the reachable subgraph of `cfgm` (255 if absent). */
+/** @param {string} tgt @param {ReadonlyMap<unknown, unknown>} cfgm @returns {bigint} */
+function xavA64ArgMaskFor(tgt, cfgm) {
+  if ((!cfgm.has(tgt))) {
+    return 255n;
+  } else {
+    return al_map_get_or(xavA64ArgMasks(xavA64ReachCfgs([tgt], cfgm, new Map(), null)), tgt, 255n);
   }
 }
 
@@ -3726,7 +4014,7 @@ function xavA64EnvEnP(st) {
 function xavA64EnvEntryWhy(st, selfP) {
   if (((al_at(st, 11n) & 512n) === 0n)) {
     return "with an x9 that is not a guarded closure";
-  } else if ((!((al_at(st, 25n) & 512n) === 0n))) {
+  } else if ((!((al_at(st, 25n) & 549755814400n) === 0n))) {
     return "with a static closure record in x9 (no captured slots)";
   } else if (al_truthy(selfP)) {
     return "again with an x9 other than its unmodified entry closure";
@@ -5071,6 +5359,574 @@ function xavAmirComputeIpra(fents, mirNhr, icache) {
         return xavAmirIpraLfpFix(edges1, w1, al_wrap((2n + al_wrap((16n * al_len(w1))))));
       }
     }
+  }
+}
+
+/**
+ * True when TC byte span `[lo, hi)` overlaps any user-writable data TC slot (`extra-argc` 200, `mv-count` 216,
+ * `mv-roots` [232, 264), `extra-args` [512, 8704), or FFI scratch [70016, 70064)).
+ */
+/** @param {bigint} lo @param {bigint} hi @returns {boolean} */
+function xavA64TcWrOverlapP(lo, hi) {
+  return (
+    (al_bool((lo < 208n)) && al_bool((hi > 200n))) ||
+    (
+      (al_bool((lo < 224n)) && al_bool((hi > 216n))) ||
+      (
+        (al_bool((lo < 264n)) && al_bool((hi > 232n))) ||
+        (
+          (al_bool((lo < 8704n)) && al_bool((hi > 512n))) ||
+          (al_bool((lo < 70064n)) && al_bool((hi > 70016n)))
+        )
+      )
+    )
+  );
+}
+
+/** True when TC word map `tcf` holds static-label taint in any writable TC slot (or callee sentinel `-16`). */
+/** @param {XaiIntIntMap} tcf @returns {boolean} */
+function xavA64TcfHasSaP(tcf) {
+  return (
+    (al_len(tcf) > 0n)
+      ? (
+        tcf.has(-16n)
+          ? true
+          : al_map_fold(((acc, k, v) => {
+            return (al_truthy(acc) ? acc : (al_bool((k >= 0n)) && al_bool((!((v & 2n) === 0n)))));
+          }), null, tcf)
+      )
+      : null
+  );
+}
+
+/** Format diagnostic when static-label-tainted input mask `hit` (bits 0..7 GPR, bit 8 FP, bit 9 TC) enters `who`. */
+/** @param {bigint} hit @param {string} who @param {string} fnName @param {bigint} idx @returns {string} */
+function xavA64SaSinkMsg(hit, who, fnName, idx) {
+  return (fnName + "@" + al_str(idx) + ": forbidden static code/data label address passed in " + ((!((hit & 255n) === 0n)) ? ("x" + al_str(xavA64FirstBit((hit & 255n), 0n))) : ((!((hit & 256n) === 0n)) ? "fp" : "tc")) + " to " + who + " (stores through parameter)");
+}
+
+/** Clear clean-overwrite bit 16 on every key in `tcf` when a callee sets sentinel `-16` (`tc-out`). */
+/** @param {XaiIntIntMap} tcf @returns {XaiIntIntMap} */
+function xavA64TcfClrOvr(tcf) {
+  if ((al_len(tcf) === 0n)) {
+    return tcf;
+  } else {
+    return al_map_fold(((m, k, v) => {
+      if (((v & 16n) === 0n)) {
+        return m;
+      } else {
+        const nv = (v & 15n);
+        if ((nv === 0n)) {
+          return mapDel(m, k);
+        } else {
+          return mapPut(m, k, nv);
+        }
+      }
+    }), tcf, tcf);
+  }
+}
+
+/**
+ * True when `tcf` has static-label taint on any TC slot read by mask `tcrd` (bits 0..31 = `[512+8k]`, bit 32 = any other);
+ * respects bit 16 clean overwrites performed after a callee set sentinel `-16`.
+ */
+/** @param {XaiIntIntMap} tcf @param {bigint} tcrd @returns {boolean} */
+function xavA64TcfHitsRdP(tcf, tcrd) {
+  if (((tcrd === 0n) || (al_len(tcf) === 0n))) {
+    return null;
+  } else if ((!((tcrd & 4294967296n) === 0n))) {
+    return xavA64TcfHasSaP(tcf);
+  } else {
+    const k = xavA64FirstBit(tcrd, 0n);
+    const lo = al_wrap((512n + al_wrap((k * 8n))));
+    const v = al_map_get_or(tcf, lo, 0n);
+    if (((!((v & 2n) === 0n)) || (tcf.has(-16n) && ((v & 16n) === 0n)))) {
+      return true;
+    } else {
+      return xavA64TcfHitsRdP(tcf, (tcrd & al_wrap((tcrd - 1n))));
+    }
+  }
+}
+
+/**
+ * Read the 12-bit provenance mask of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 regs per word).
+ * Extract 12-bit provenance of GPR `r` (0..29) from packed 60-bit words `p0..p5` (5 lanes per word) via balanced split.
+ */
+/** @param {bigint} r @param {bigint} p0 @param {bigint} p1 @param {bigint} p2 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @returns {bigint} */
+function xavA64PGet(r, p0, p1, p2, p3, p4, p5) {
+  if ((r < 15n)) {
+    if ((r < 5n)) {
+      if (((r < 0n) || (p0 === 0n))) {
+        return 0n;
+      } else {
+        return ((p0 >> (al_wrap((r * 12n)) & 63n)) & 4095n);
+      }
+    } else if ((r < 10n)) {
+      if ((p1 === 0n)) {
+        return 0n;
+      } else {
+        return ((p1 >> (al_wrap((al_wrap((r - 5n)) * 12n)) & 63n)) & 4095n);
+      }
+    } else {
+      if ((p2 === 0n)) {
+        return 0n;
+      } else {
+        return ((p2 >> (al_wrap((al_wrap((r - 10n)) * 12n)) & 63n)) & 4095n);
+      }
+    }
+  } else if ((r < 20n)) {
+    if ((p3 === 0n)) {
+      return 0n;
+    } else {
+      return ((p3 >> (al_wrap((al_wrap((r - 15n)) * 12n)) & 63n)) & 4095n);
+    }
+  } else if ((r < 25n)) {
+    if ((p4 === 0n)) {
+      return 0n;
+    } else {
+      return ((p4 >> (al_wrap((al_wrap((r - 20n)) * 12n)) & 63n)) & 4095n);
+    }
+  } else if ((r < 30n)) {
+    if ((p5 === 0n)) {
+      return 0n;
+    } else {
+      return ((p5 >> (al_wrap((al_wrap((r - 25n)) * 12n)) & 63n)) & 4095n);
+    }
+  } else {
+    return 0n;
+  }
+}
+
+/** Replace 12-bit slot `idx` (0..4) in packed 60-bit word `w` with `v`. */
+/** @param {bigint} w @param {bigint} idx @param {bigint} v @returns {bigint} */
+function xavA64PPutW(w, idx, v) {
+  const sh = al_wrap((idx * 12n));
+  const clr = (al_wrap((4095n << (sh & 63n))) ^ 1152921504606846975n);
+  return ((w & clr) | al_wrap(((v & 4095n) << (sh & 63n))));
+}
+
+/** Return updated `(p0..p5)` with GPR `r` (0..29) set to 12-bit provenance `v`. */
+/** @param {bigint} r @param {bigint} v @param {bigint} p0 @param {bigint} p1 @param {bigint} p2 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @returns {[bigint, bigint, bigint, bigint, bigint, bigint]} */
+function xavA64PSet(r, v, p0, p1, p2, p3, p4, p5) {
+  if (((r < 0n) || (r >= 30n))) {
+    return [p0, p1, p2, p3, p4, p5];
+  } else if ((r < 5n)) {
+    return [xavA64PPutW(p0, r, v), p1, p2, p3, p4, p5];
+  } else if ((r < 10n)) {
+    return [p0, xavA64PPutW(p1, al_wrap((r - 5n)), v), p2, p3, p4, p5];
+  } else if ((r < 15n)) {
+    return [p0, p1, xavA64PPutW(p2, al_wrap((r - 10n)), v), p3, p4, p5];
+  } else if ((r < 20n)) {
+    return [p0, p1, p2, xavA64PPutW(p3, al_wrap((r - 15n)), v), p4, p5];
+  } else if ((r < 25n)) {
+    return [p0, p1, p2, p3, xavA64PPutW(p4, al_wrap((r - 20n)), v), p5];
+  } else {
+    return [p0, p1, p2, p3, p4, xavA64PPutW(p5, al_wrap((r - 25n)), v)];
+  }
+}
+
+/** Union of 12-bit provenances across all GPRs set in 30-bit mask `rm`. */
+/** @param {bigint} rm @param {bigint} p0 @param {bigint} p1 @param {bigint} p2 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @param {bigint} acc @returns {bigint} */
+function xavA64PReadMask(rm, p0, p1, p2, p3, p4, p5, acc) {
+  if ((rm === 0n)) {
+    return acc;
+  } else {
+    const r = xavA64FirstBit(rm, 0n);
+    return xavA64PReadMask((rm & al_wrap((rm - 1n))), p0, p1, p2, p3, p4, p5, (acc | xavA64PGet(r, p0, p1, p2, p3, p4, p5)));
+  }
+}
+
+/** Write 12-bit provenance `v` into every GPR set in 30-bit mask `wm`. */
+/** @param {bigint} wm @param {bigint} v @param {bigint} p0 @param {bigint} p1 @param {bigint} p2 @param {bigint} p3 @param {bigint} p4 @param {bigint} p5 @returns {[bigint, bigint, bigint, bigint, bigint, bigint]} */
+function xavA64PSetMask(wm, v, p0, p1, p2, p3, p4, p5) {
+  if ((wm === 0n)) {
+    return [p0, p1, p2, p3, p4, p5];
+  } else {
+    const r = xavA64FirstBit(wm, 0n);
+    const [q0, q1, q2, q3, q4, q5] = xavA64PSet(r, v, p0, p1, p2, p3, p4, p5);
+    return xavA64PSetMask((wm & al_wrap((wm - 1n))), v, q0, q1, q2, q3, q4, q5);
+  }
+}
+
+/** Read 12-bit provenance of FP register `d` (0..31) from `(fp0, fp1, fph)`. */
+/** @param {bigint} d @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @returns {bigint} */
+function xavA64FpGet(d, fp0, fp1, fph) {
+  if (((d < 0n) || (d >= 32n))) {
+    return 0n;
+  } else if ((d < 5n)) {
+    return ((fp0 >> (al_wrap((d * 12n)) & 63n)) & 4095n);
+  } else if ((d < 8n)) {
+    return ((fp1 >> (al_wrap((al_wrap((d - 5n)) * 12n)) & 63n)) & 4095n);
+  } else if ((d < 16n)) {
+    return ((fp1 >> 48n) & 4095n);
+  } else {
+    return ((((fph & xavBit(al_wrap((d - 16n)))) === 0n) ? 0n : ((fp1 >> 36n) & 4095n)) | (((fph & xavBit(d)) === 0n) ? 0n : 256n));
+  }
+}
+
+/** Union of 12-bit provenances across all FP registers set in 32-bit mask `fm`. */
+/** @param {bigint} fm @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @param {bigint} acc @returns {bigint} */
+function xavA64FpReadMask(fm, fp0, fp1, fph, acc) {
+  if ((fm === 0n)) {
+    return acc;
+  } else {
+    const d = xavA64FirstBit(fm, 0n);
+    return xavA64FpReadMask((fm & al_wrap((fm - 1n))), fp0, fp1, fph, (acc | xavA64FpGet(d, fp0, fp1, fph)));
+  }
+}
+
+/** Write 12-bit provenance `v` into FP register `d` (0..31) in `(fp0, fp1, fph)`. */
+/** @param {bigint} d @param {bigint} v @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @returns {[bigint, bigint, bigint]} */
+function xavA64FpSet(d, v, fp0, fp1, fph) {
+  if (((d < 0n) || (d >= 32n))) {
+    return [fp0, fp1, fph];
+  } else if ((d < 5n)) {
+    return [xavA64PPutW(fp0, d, v), fp1, fph];
+  } else if ((d < 8n)) {
+    return [fp0, xavA64PPutW(fp1, al_wrap((d - 5n)), v), fph];
+  } else if ((d < 16n)) {
+    return [fp0, (fp1 | al_wrap(((v & 4095n) << 48n))), fph];
+  } else {
+    const gb = xavBit(al_wrap((d - 16n)));
+    const ib = xavBit(d);
+    const h0 = (fph & (ib ^ 4294967295n));
+    if ((v === 0n)) {
+      return [fp0, fp1, (h0 & (gb ^ 4294967295n))];
+    } else {
+      return [fp0, (fp1 | al_wrap(((v & 4095n) << 36n))), (h0 | gb)];
+    }
+  }
+}
+
+/** Write 12-bit provenance `v` into every FP register set in 32-bit mask `dm`. */
+/** @param {bigint} dm @param {bigint} v @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @returns {[bigint, bigint, bigint]} */
+function xavA64FpSetMask(dm, v, fp0, fp1, fph) {
+  if ((dm === 0n)) {
+    return [fp0, fp1, fph];
+  } else {
+    const d = xavA64FirstBit(dm, 0n);
+    const [q0, q1, qh] = xavA64FpSet(d, v, fp0, fp1, fph);
+    return xavA64FpSetMask((dm & al_wrap((dm - 1n))), v, q0, q1, qh);
+  }
+}
+
+/** Union of all caller-saved FP provenances (`d0..d7` and active `d16..d31`) for passing `fp-in` into a callee. */
+/** @param {bigint} fp0 @param {bigint} fp1 @param {bigint} fph @returns {bigint} */
+function xavA64FpCallerUnion(fp0, fp1, fph) {
+  return ((fp0 & 4095n) | (((fp0 >> 12n) & 4095n) | (((fp0 >> 24n) & 4095n) | (((fp0 >> 36n) & 4095n) | (((fp0 >> 48n) & 4095n) | ((fp1 & 4095n) | (((fp1 >> 12n) & 4095n) | (((fp1 >> 24n) & 4095n) | ((((fph & 65535n) === 0n) ? 0n : ((fp1 >> 36n) & 4095n)) | (((fph >> 16n) === 0n) ? 0n : 256n))))))))));
+}
+
+/** Apply a 10-bit callee input dependency mask `dep` to caller's current `(p0, p1, afp, atc)` -> 12-bit provenance. */
+/** @param {bigint} dep @param {bigint} p0 @param {bigint} p1 @param {bigint} afp @param {bigint} atc @returns {bigint} */
+function xavA64SaApplyDep(dep, p0, p1, afp, atc) {
+  if ((dep === 0n)) {
+    return 0n;
+  } else {
+    return (((((dep & 1n) === 0n) ? 0n : (p0 & 4095n)) | ((((dep & 2n) === 0n) ? 0n : ((p0 >> 12n) & 4095n)) | ((((dep & 4n) === 0n) ? 0n : ((p0 >> 24n) & 4095n)) | ((((dep & 8n) === 0n) ? 0n : ((p0 >> 36n) & 4095n)) | (((dep & 16n) === 0n) ? 0n : ((p0 >> 48n) & 4095n)))))) | ((((dep & 32n) === 0n) ? 0n : (p1 & 4095n)) | ((((dep & 64n) === 0n) ? 0n : ((p1 >> 12n) & 4095n)) | ((((dep & 128n) === 0n) ? 0n : ((p1 >> 24n) & 4095n)) | ((((dep & 256n) === 0n) ? 0n : afp) | (((dep & 512n) === 0n) ? 0n : atc))))));
+  }
+}
+
+/** Union of 12-bit provenances in `x29`-slot map `sp-sa` whose 8-byte word overlaps `[lo, lo + w)`, plus `sp-unk`. */
+/** @param {bigint} spUnk @param {bigint} lo @param {bigint} w @returns {bigint} */
+function xavA64SaStkRead(spSa, spUnk, lo, w) {
+  if ((spSa === null)) {
+    return spUnk;
+  } else {
+    const hi = al_wrap((lo + w));
+    return al_map_fold(((acc, k, v) => {
+      if (((k < hi) && (al_wrap((k + 8n)) > lo))) {
+        return (acc | v);
+      } else {
+        return acc;
+      }
+    }), spUnk, spSa);
+  }
+}
+
+/** Union of all 12-bit provenances stored anywhere in `sp-sa` plus `sp-unk` (for unknown-offset `sp`/`spm` loads). */
+/** @param {bigint} spUnk @returns {bigint} */
+function xavA64SaStkAll(spSa, spUnk) {
+  if ((spSa === null)) {
+    return spUnk;
+  } else {
+    return al_map_fold(((acc, _k, v) => {
+      return (acc | v);
+    }), spUnk, spSa);
+  }
+}
+
+/** Update one exact 8-byte `x29` stack slot `lo` in `sp-sa` to 12-bit provenance `v` (dropping 0 entries). */
+/** @param {bigint} lo @param {bigint} v */
+function xavA64SaStkPut(spSa, lo, v) {
+  if ((v === 0n)) {
+    if (((!(spSa === null)) && spSa.has(lo))) {
+      const m1 = mapDel(spSa, lo);
+      if ((al_len(m1) === 0n)) {
+        return null;
+      } else {
+        return m1;
+      }
+    } else {
+      return spSa;
+    }
+  } else if ((spSa === null)) {
+    return mapPut(new Map(), lo, v);
+  } else {
+    return mapPut(spSa, lo, v);
+  }
+}
+
+/** Join two `x29`-slot provenance maps by pointwise bitwise OR of 12-bit masks. */
+function xavA64SaStkJoin(a, b) {
+  if ((a === null)) {
+    return b;
+  } else if ((b === null)) {
+    return a;
+  } else if (al_eq(a, b)) {
+    return a;
+  } else {
+    return al_map_fold(((acc, k, v) => {
+      const ov = al_map_get_or(acc, k, 0n);
+      if (((ov | v) === ov)) {
+        return acc;
+      } else {
+        return mapPut(acc, k, (ov | v));
+      }
+    }), a, b);
+  }
+}
+
+/** Exact equality of two `x29`-slot provenance maps. */
+/** @returns {boolean} */
+function xavA64SaStkEqP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if (((a === null) || (b === null))) {
+    return null;
+  } else if ((!(al_len(a) === al_len(b)))) {
+    return null;
+  } else {
+    return al_map_fold(((acc, k, v) => {
+      return (al_truthy(acc) ? al_bool((al_map_get_or(b, k, -1n) === v)) : null);
+    }), true, a);
+  }
+}
+
+/** Accumulate a single 12-bit provenance `v` for return GPR lane `r` (0..7) into `(gen, g0, g1)`. */
+/** @param {bigint} r @param {bigint} v @param {bigint} gen @param {bigint} g0 @param {bigint} g1 @returns {[bigint, bigint, bigint]} */
+function xavA64SaAccGpr(r, v, gen, g0, g1) {
+  if ((v === 0n)) {
+    return [gen, g0, g1];
+  } else {
+    const ng = (((v & 1024n) === 0n) ? gen : (gen | xavBit(r)));
+    const d = ((v & 1023n) | (((v & 2048n) === 0n) ? 0n : 512n));
+    if ((r < 4n)) {
+      return [ng, (g0 | al_wrap((d << (al_wrap((r * 10n)) & 63n)))), g1];
+    } else {
+      return [ng, g0, (g1 | al_wrap((d << (al_wrap((al_wrap((r - 4n)) * 10n)) & 63n))))];
+    }
+  }
+}
+
+/** Accumulate a single 12-bit provenance `v` for return FP lane `d` (0..7) into `(gen, f0, f1)`. */
+/** @param {bigint} d @param {bigint} v @param {bigint} gen @param {bigint} f0 @param {bigint} f1 @returns {[bigint, bigint, bigint]} */
+function xavA64SaAccFp(d, v, gen, f0, f1) {
+  if ((v === 0n)) {
+    return [gen, f0, f1];
+  } else {
+    const ng = (((v & 1024n) === 0n) ? gen : (gen | xavBit(al_wrap((d + 8n)))));
+    const dep = ((v & 1023n) | (((v & 2048n) === 0n) ? 0n : 512n));
+    if ((d < 4n)) {
+      return [ng, (f0 | al_wrap((dep << (al_wrap((d * 10n)) & 63n)))), f1];
+    } else {
+      return [ng, f0, (f1 | al_wrap((dep << (al_wrap((al_wrap((d - 4n)) * 10n)) & 63n))))];
+    }
+  }
+}
+
+/** Union of all 12-bit provenances written to TC slots in `tc` (`nil` or `(cons tc-map tc-unk)`). */
+/** @returns {bigint} */
+function xavA64SaTcOut(tc) {
+  if ((tc === null)) {
+    return 0n;
+  } else {
+    return al_map_fold(((acc, _k, v) => {
+      return (acc | v);
+    }), tail(tc), head(tc));
+  }
+}
+
+/**
+ * Convert TC read `[lo, lo + w)` to a 33-bit read mask (bits 0..31 = exact 8B slots `[512..768)`, bit 32 = any other);
+ * `[216, 224)` (`mv-count`) is tracked lazily via provenance bit 11 (`2048`) and promotes to bit 32 only if it reaches
+ * a store, call argument, or return.
+ */
+/** @param {bigint} lo @param {bigint} w @returns {bigint} */
+function xavA64SaTcRdBit(lo, w) {
+  if ((!(al_truthy(xavA64TcWrOverlapP(lo, al_wrap((lo + w))))))) {
+    return 0n;
+  } else if (((lo === 216n) && (w === 8n))) {
+    return 0n;
+  } else if (((w === 8n) && (lo >= 512n) && (lo < 768n) && ((lo & 7n) === 0n))) {
+    return xavBit((al_wrap((lo - 512n)) >> 3n));
+  } else {
+    return 4294967296n;
+  }
+}
+
+/**
+ * Compute `(values atc pass-tcrd)` for a callee reading TC slot mask `tcrd` under caller TC state `tc`: slots
+ * overwritten in `tc` pass their stored provenance (not `tc-in`), while unwritten slots pass `512` (or exact slot bit
+ * `1 << k` when `tc-probe` is set for `k < 8`) and propagate upward.
+ */
+/** @param {bigint} tcrd @param {bigint} accV @param {bigint} accR @param {bigint} tcProbe @returns {[bigint, bigint]} */
+function xavA64SaTcArgFor(tc, tcrd, accV, accR, tcProbe) {
+  if ((tcrd === 0n)) {
+    return [accV, accR];
+  } else if ((!((tcrd & 4294967296n) === 0n))) {
+    return [(accV | (512n | xavA64SaTcOut(tc))), (accR | 4294967296n)];
+  } else {
+    const k = xavA64FirstBit(tcrd, 0n);
+    const lo = al_wrap((512n + al_wrap((k * 8n))));
+    const rest = (tcrd & al_wrap((tcrd - 1n)));
+    const ib = (((tcProbe === 1n) && (k < 8n)) ? xavBit(k) : (((tcProbe === 2n) && (k >= 8n) && (k < 16n)) ? xavBit(al_wrap((k - 8n))) : 512n));
+    if (((!(tc === null)) && head(tc).has(lo))) {
+      return xavA64SaTcArgFor(tc, rest, (accV | ((head(tc).get(lo) ?? null) | tail(tc))), accR, tcProbe);
+    } else {
+      return xavA64SaTcArgFor(tc, rest, (accV | (ib | ((tc === null) ? 0n : tail(tc)))), (accR | xavBit(k)), tcProbe);
+    }
+  }
+}
+
+/**
+ * Read `(values prov rd-bit)` for TC bytes `[lo, lo + w)` under `tc`: overwritten exact slots yield their stored
+ * provenance and `rd-bit = 0`, `[216, 224)` yields lazy bit 11 (`2048`), and other untouched writable slots yield `512`
+ * (or exact slot bit `1 << (k - 8*(tc-probe - 1))` when `tc-probe` is `1` for `0..7` or `2` for `8..15`).
+ */
+/** @param {bigint} lo @param {bigint} w @param {bigint} tcProbe @returns {[bigint, bigint]} */
+function xavA64SaTcReadInfo(tc, lo, w, tcProbe) {
+  const isMv = (al_bool((lo === 216n)) && al_bool((w === 8n)));
+  const inEa = xavA64TcWrOverlapP(lo, al_wrap((lo + w)));
+  const inBit = (al_truthy(isMv) ? 2048n : (((tcProbe === 1n) && (w === 8n) && (lo >= 512n) && (lo < 576n) && ((lo & 7n) === 0n)) ? xavBit((al_wrap((lo - 512n)) >> 3n)) : (((tcProbe === 2n) && (w === 8n) && (lo >= 576n) && (lo < 640n) && ((lo & 7n) === 0n)) ? xavBit(al_wrap(((al_wrap((lo - 512n)) >> 3n) - 8n))) : (al_truthy(inEa) ? 512n : 0n))));
+  if ((tc === null)) {
+    if ((inBit === 0n)) {
+      return [0n, 0n];
+    } else {
+      return [inBit, xavA64SaTcRdBit(lo, w)];
+    }
+  } else if (((w === 8n) && head(tc).has(lo))) {
+    return [((head(tc).get(lo) ?? null) | tail(tc)), 0n];
+  } else {
+    return [(inBit | tail(tc)), ((inBit === 0n) ? 0n : xavA64SaTcRdBit(lo, w))];
+  }
+}
+
+/** Record an exact 8-byte TC extra-arg store at `lo` with provenance `v` (preserving 0 to clear `tc-in` at `lo`). */
+/** @param {bigint} lo @param {bigint} v */
+function xavA64SaTcPut(tc, lo, v) {
+  if ((tc === null)) {
+    return cons(mapPut(new Map(), lo, v), 0n);
+  } else {
+    return cons(mapPut(head(tc), lo, v), tail(tc));
+  }
+}
+
+/** Record an unknown-offset or callee-returned TC taint `v` into `tc`. */
+/** @param {bigint} v */
+function xavA64SaTcOrUnk(tc, v) {
+  if ((v === 0n)) {
+    return tc;
+  } else if ((tc === null)) {
+    return cons(new Map(), v);
+  } else {
+    return cons(head(tc), (tail(tc) | v));
+  }
+}
+
+/** Sound join of two TC state representations `a` and `b` (an extra-arg slot overwritten on only one edge keeps `512`). */
+function xavA64SaTcJoin(a, b) {
+  if (al_eq(a, b)) {
+    return a;
+  } else if ((a === null)) {
+    return cons(
+      al_map_fold(((m, k, v) => {
+        return mapPut(m, k, (v | 512n));
+      }), new Map(), head(b)),
+      tail(b)
+    );
+  } else if ((b === null)) {
+    return cons(
+      al_map_fold(((m, k, v) => {
+        return mapPut(m, k, (v | 512n));
+      }), new Map(), head(a)),
+      tail(a)
+    );
+  } else {
+    const ma = head(a);
+    const mb = head(b);
+    const m1 = al_map_fold(((m, k, va) => {
+      return mapPut(m, k, (va | (mb.has(k) ? (mb.get(k) ?? null) : 512n)));
+    }), new Map(), ma);
+    const m2 = al_map_fold(((m, k, vb) => {
+      if (m.has(k)) {
+        return m;
+      } else {
+        return mapPut(m, k, (vb | 512n));
+      }
+    }), m1, mb);
+    return cons(m2, (tail(a) | tail(b)));
+  }
+}
+
+/** Exact equality of two TC state representations `a` and `b`. */
+/** @returns {boolean} */
+function xavA64SaTcEqP(a, b) {
+  if (al_eq(a, b)) {
+    return true;
+  } else if (((a === null) || (b === null))) {
+    return null;
+  } else if ((!(tail(a) === tail(b)))) {
+    return null;
+  } else {
+    return xavA64SaStkEqP(head(a), head(b));
+  }
+}
+
+/**
+ * Flat-lattice join for `err-k` (slot 6 of 7-vec summary): `-281474976710658` = empty (no tainted-`x1` return yet),
+ * any 48-bit constant (`xav-a64-k48-p`) = single proven `x0` discriminant, `-281474976710657` = multiple/unknown.
+ */
+/** @param {bigint} a @param {bigint} b @returns {bigint} */
+function xavA64SaErrkJoin(a, b) {
+  if ((a === -281474976710658n)) {
+    return b;
+  } else if ((b === -281474976710658n)) {
+    return a;
+  } else if ((a === b)) {
+    return a;
+  } else {
+    return -281474976710657n;
+  }
+}
+
+/** Update tracked exact 48-bit `x0` constant `x0k` (`-281474976710657` = unknown) across `movz`/`movk` on `x0`. */
+/** @param {string} op @param {readonly unknown[]} ins @param {bigint} x0k @returns {bigint} */
+function xavA64SaStepX0k(op, ins, x0k) {
+  if ((!(al_equal(xavI1(ins), 0n)))) {
+    return x0k;
+  } else if ((al_eq(op, sym("movz")) && (xavI3(ins) <= 2n))) {
+    return al_wrap((xavI2(ins) << (al_wrap((xavI3(ins) * 16n)) & 63n)));
+  } else if ((al_eq(op, sym("movk")) && al_truthy(xavA64K48P(x0k)) && (xavI3(ins) <= 2n))) {
+    const hw = xavI3(ins);
+    const lo = (x0k & 281474976710655n);
+    const nlo = ((lo & (al_wrap((65535n << (al_wrap((hw * 16n)) & 63n))) ^ 281474976710655n)) | al_wrap((xavI2(ins) << (al_wrap((hw * 16n)) & 63n))));
+    if ((x0k < 0n)) {
+      return al_wrap((nlo - 281474976710656n));
+    } else {
+      return nlo;
+    }
+  } else {
+    return -281474976710657n;
   }
 }
 

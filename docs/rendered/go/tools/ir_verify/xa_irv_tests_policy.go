@@ -9404,7 +9404,10 @@ func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 																xavPolNegBsxCases(),
 																append(
 																	append(xavPolNegLinkCasesA(), xavPolNegLinkCasesB()),
-																	append(xavPolNegLinkAdrCases(), append(xavPolNegVscrCases(), xavPolNegVscrExtCases())),
+																	append(
+																		xavPolNegLinkAdrCases(),
+																		append(xavPolNegVscrCases(), append(xavPolNegVscrExtCases(), xavPolNegR191Low4Cases())),
+																	),
 																),
 															),
 														),

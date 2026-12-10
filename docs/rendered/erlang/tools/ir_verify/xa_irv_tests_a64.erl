@@ -1363,6 +1363,7 @@ xav_a64_neg_b4_cases_a() ->
                     ['mov-rr', 29, 31],
                     ['sub-i', 31, 31, 16],
                     ['stur-x', 19, 29, -16],
+                    ['stur-x', 0, 29, -8],
                     [movz, 19, 1, 0],
                     ['ldur-x', 19, 29, -8],
                     ['mov-rr', 31, 29],
@@ -1811,6 +1812,9 @@ xav_a64_w6_clo_call(Fname, Pre) ->
             ['and-bm', 17, 0, 0, 2],
             ['cmp-i', 17, 4],
             [bcond, "ne", ".Lx"],
+            ['ldur-x', 17, 0, 12],
+            ['cmp-i', 17, 1],
+            [bcond, "ne", ".Lx"],
             ['mov-rr', 9, 0],
             ['ldur-x', 16, 0, 4],
             [blr, 16],
@@ -1934,7 +1938,7 @@ xav_a64_neg_w6_a7_cases_a() ->
             "a64-neg-w6-a7-stack-uninit",
             true,
             xav_a64_w6_clo_call("xfn_w6a9", [['ldur-x', 0, 29, -16]]),
-            "unvalidated indirect call blr x16"
+            "read of unwritten stack bytes"
         ],
         [
             "a64-neg-w6-a7-stack-partial",
@@ -2385,6 +2389,7 @@ xav_a64_neg_w6_a6_cases() ->
                     ['stp-pre', 29, 30, 31, -2],
                     ['mov-rr', 29, 31],
                     ['sub-i', 31, 31, 16],
+                    ['stp-off', 0, 1, 29, -2],
                     ['ldp-d-off', 10, 11, 29, -2],
                     ['mov-rr', 31, 29],
                     ['ldp-post', 29, 30, 31, 2],
@@ -2404,6 +2409,7 @@ xav_a64_neg_w6_a6_cases() ->
                     ['mov-rr', 29, 31],
                     ['sub-i', 31, 31, 16],
                     ['stur-d', 8, 29, -16],
+                    ['stur-x', 0, 29, -8],
                     ['fmov-dx', 8, 0],
                     ['ldur-d', 8, 29, -8],
                     ['mov-rr', 31, 29],
@@ -3498,6 +3504,7 @@ xav_a64_w6_pos_cases() ->
                     ['stur-x', 0, 29, -16],
                     [bl, "rt_b_car"],
                     ['ldur-x', 0, 29, -16],
+                    [movz, 1, 7, 0],
                     [bl, "rt_b_cons"]
                 ]
             )
@@ -3589,6 +3596,7 @@ xav_a64_w6_pos_cases() ->
                     ['adr-lbl', 16, ".Lh"],
                     ['stp-off', 0, 16, 2, 2],
                     ['str-x', 2, 28, 208],
+                    [movz, 0, 7, 0],
                     [bl, "rt_b_car"],
                     ['ldr-x', 16, 28, 208],
                     ['ldr-x', 16, 16, 0],
@@ -3816,10 +3824,12 @@ xav_a64_neg_w7_fuel_cases() ->
                     ['stp-pre', 29, 30, 31, -2],
                     ['mov-rr', 29, 31],
                     ['sub-i', 31, 31, 32],
-                    ['ldr-x', 12, 28, 328],
-                    ['subs-i', 12, 12, 1],
+                    ['stur-x', 19, 29, -16],
+                    ['ldr-x', 19, 28, 328],
+                    ['subs-i', 19, 19, 1],
                     [bl, "rt_b_cons"],
-                    ['str-x', 12, 28, 328],
+                    ['str-x', 19, 28, 328],
+                    ['ldur-x', 19, 29, -16],
                     ['mov-rr', 31, 29],
                     ['ldp-post', 29, 30, 31, 2],
                     [ret]
@@ -4984,6 +4994,9 @@ xav_a64_w87_call(Fname, Pre, More) ->
                 ['and-bm', 17, 0, 0, 2],
                 ['cmp-i', 17, 4],
                 [bcond, "ne", ".Lx"],
+                ['ldur-x', 17, 0, 12],
+                ['cmp-i', 17, 1],
+                [bcond, "ne", ".Lx"],
                 ['mov-rr', 9, 0],
                 ['ldur-x', 16, 0, 4],
                 [blr, 16],
@@ -5756,7 +5769,7 @@ xav_a64_w93_clo_reader(Fname, K) ->
 % local
 % -spec xav_a64_w93_own_call() -> list().
 xav_a64_w93_own_call() ->
-    [['ldur-x', 16, 0, 4], [blr, 16]].
+    [['ldur-x', 17, 0, 12], ['cmp-i', 17, 1], [bcond, "ne", ".Lw93x"], ['ldur-x', 16, 0, 4], [blr, 16]].
 
 %% Negative W9-3 fixtures (direct entry): a function that reads x9 on entry is entered only through the code word of
 %% its own closure or by itself with its unmodified entry x9, so another function's guarded heap closure (a direct,
@@ -5866,7 +5879,7 @@ xav_a64_neg_w93_entry_cases() ->
                     xav_a64_w87_reader("xfn_lam_9386")
                 ]
             ),
-            ("xfn_w93a6@8: function xfn_lam_9386 " ++ Rd)
+            "xfn_w93a6@8: function xfn_lam_9386 reads x9 as its closure environment but is entered with a static closure record in x9 (no captured slots)"
         ],
         [
             "a64-neg-w93-launder-heap-store",
@@ -7101,7 +7114,24 @@ xav_a64_neg_tc_link_cases() ->
                     ['str-x', 0, 9, 8]
                 ]
             ),
-            ("xfn_tcla06@7: " ++ Fp)
+            "xfn_tcla06@6: forbidden MV count/marker store through non-x28 TC copy [x28 + 224]"
+        ],
+        [
+            "a64-neg-tcl-fp-tc-alias-load",
+            true,
+            xav_a64_w6_framed(
+                "xfn_tcla06b",
+                [
+                    ['ldr-x', 16, 29, 0],
+                    ['str-x', 16, 28, 224],
+                    ['add-i', 11, 28, 224],
+                    ['ldr-d', 0, 11, 0],
+                    ['fmov-xd', 9, 0],
+                    [movz, 0, 4096, 0],
+                    ['str-x', 0, 9, 8]
+                ]
+            ),
+            ("xfn_tcla06b@7: " ++ Fp)
         ],
         [
             "a64-neg-tcl-fp-own-x29",
@@ -8321,11 +8351,11 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ (xav_a64_neg_r181b_cases() ++ (xav_a64_w2_d4a_neg_cases() ++ xav_a64_neg_csp_cases())))))))))))))))))))))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ (xav_a64_neg_r181b_cases() ++ (xav_a64_w2_d4a_neg_cases() ++ (xav_a64_neg_r191_staged_cases() ++ (xav_a64_neg_r191_unwritten_cases() ++ (xav_a64_neg_r191b_cd_cases() ++ (xav_a64_neg_r191c_cases_a() ++ (xav_a64_neg_r191c_cases_b() ++ (xav_a64_neg_r191d_cases_a() ++ (xav_a64_neg_r191d_cases_b() ++ (xav_a64_neg_r191e_cases_a() ++ (xav_a64_neg_r191e_cases_b() ++ (xav_a64_neg_r191f_cases_a() ++ (xav_a64_neg_r191f_cases_b() ++ (xav_a64_neg_r191g_cases_a() ++ (xav_a64_neg_r191g_cases_b() ++ (xav_a64_neg_r191h_cases_a() ++ (xav_a64_neg_r191h_cases_b() ++ (xav_a64_neg_r191h_cases_c() ++ (xav_a64_neg_r191i_cases() ++ xav_a64_neg_csp_cases()))))))))))))))))))))))))))))))))))))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
-        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ (xav_a64_r181b_pos_cases() ++ (xav_a64_w2_d4a_pos_cases() ++ xav_a64_csp_pos_cases()))))))))))))))))
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ (xav_a64_r181b_pos_cases() ++ (xav_a64_w2_d4a_pos_cases() ++ (xav_a64_r191_pos_cases() ++ (xav_a64_r191d_pos_cases() ++ (xav_a64_r191e_pos_cases() ++ (xav_a64_r191f_pos_cases() ++ (xav_a64_r191g_pos_cases() ++ (xav_a64_r191h_pos_cases() ++ xav_a64_csp_pos_cases()))))))))))))))))))))))
     ),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, xav_a64_csp_legacy_tbls(RtA), xav_a64_csp_legacy_tbls(RtB), 0),
     case (Okp =:= nil orelse Okp =:= []) of

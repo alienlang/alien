@@ -8838,6 +8838,7 @@ function xavA64R159bPosCases(): readonly unknown[] {
       "a64-pos-r159b-large-off-save-x16",
       true,
       xavA64R159bCallFn("xfn_r159bp3", [
+        [sym("stur-x"), 0n, 29n, -8n],
         [sym("ldur-x"), 17n, 29n, -8n],
         [sym("sub-i"), 31n, 31n, 16n],
         [sym("str-x"), 16n, 31n, 0n],
@@ -8890,8 +8891,7 @@ function xavA64R159cFn(fname: string, body: readonly unknown[]): readonly unknow
  */
 // local
 function xavA64NegR159cCases(): readonly unknown[] {
-  const un = "store through unknown-offset frame/TC pointer x";
-  const sa = "forbidden store through static code/data label address x";
+  const uw = "read of unwritten stack bytes";
   const bnc = [[sym("add-i"), 31n, 31n, 16n], [sym("sub-i"), 31n, 31n, 16n]];
   const esc = [
     [sym("sub-i12"), 17n, 17n, 15n],
@@ -8904,7 +8904,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
       "a64-neg-r159c-postcall-x17-bounce",
       null,
       xavA64R159bCallFn("xfn_r159c01", append([[sym("str-x"), 17n, 31n, 0n]], append(bnc, cons([sym("ldr-x"), 17n, 31n, 0n], esc)))),
-      ("xfn_r159c01@11: " + un + "17")
+      ("xfn_r159c01@8: " + uw)
     ],
     [
       "a64-neg-r159c-handler-x17-bounce",
@@ -8914,16 +8914,16 @@ function xavA64NegR159cCases(): readonly unknown[] {
         [[sym("bl"), "rt_b_car"]],
         append([[sym("str-x"), 17n, 31n, 0n]], append(bnc, cons([sym("ldr-x"), 17n, 31n, 0n], esc)))
       ),
-      ("xfn_r159c02@42: " + un + "17")
+      ("xfn_r159c02@39: " + uw)
     ],
     [
       "a64-neg-r159c-twofn-fp-x11-bounce",
       null,
-      xavA64R159bThrow("xfn_r159ct03", [[sym("ldr-x"), 11n, 29n, 0n]], "xfn_r159ck03", append(
+      xavA64R159bThrow("xfn_r159ct03", [[sym("ldr-x"), 11n, 29n, 0n]], "xfn_r159bk03", append(
         [[sym("str-x"), 11n, 31n, 0n]],
         append(bnc, [[sym("ldr-x"), 11n, 31n, 0n], [sym("movz"), 0n, 0n, 0n], [sym("str-x"), 0n, 11n, 8n]])
       )),
-      ("xfn_r159ck03@41: " + un + "11")
+      ("xfn_r159bk03@39: " + uw)
     ],
     [
       "a64-neg-r159c-bounce-fp-reload",
@@ -8941,7 +8941,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
           ]
         )
       )),
-      "xfn_r159c04@8: saved frame link escapes into an FP/SIMD register"
+      ("xfn_r159c04@8: " + uw)
     ],
     [
       "a64-neg-r159c-label-spill-bounce",
@@ -8950,7 +8950,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
         [[sym("adr-lbl"), 1n, "xfn_r159c05"], [sym("str-x"), 1n, 31n, 0n]],
         append(bnc, [[sym("ldr-x"), 1n, 31n, 0n], [sym("movz"), 0n, 0n, 0n], [sym("str-x"), 0n, 1n, 0n]])
       )),
-      ("xfn_r159c05@10: " + sa + "1")
+      ("xfn_r159c05@8: " + uw)
     ],
     [
       "a64-neg-r159c-ldp-post-bounce",
@@ -8964,7 +8964,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
         ],
         esc
       )),
-      ("xfn_r159c06@11: " + un + "17")
+      ("xfn_r159c06@6: " + uw)
     ],
     [
       "a64-neg-r159c-mov-sp-fp-bounce",
@@ -8978,13 +8978,13 @@ function xavA64NegR159cCases(): readonly unknown[] {
         ],
         esc
       )),
-      ("xfn_r159c07@11: " + un + "17")
+      ("xfn_r159c07@8: " + uw)
     ],
     [
       "a64-neg-r159c-bounce-return-x0",
       null,
       xavA64R159bCallFn("xfn_r159c08", append([[sym("str-x"), 17n, 31n, 0n]], append(bnc, [[sym("ldr-x"), 0n, 31n, 0n]]))),
-      "xfn_r159c08@11: ret returns a frame/stack/TC pointer in x0"
+      ("xfn_r159c08@8: " + uw)
     ],
     [
       "a64-neg-r159c-add-i12-bounce",
@@ -9006,7 +9006,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
           append(esc, [[sym("mov-rr"), 31n, 29n], [sym("ldp-post"), 29n, 30n, 31n, 2n], [sym("ret")]])
         )
       ),
-      ("xfn_r159c09@11: " + un + "17")
+      ("xfn_r159c09@8: " + uw)
     ],
     [
       "a64-neg-r159c-add-ext-bounce",
@@ -9021,7 +9021,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
         ],
         esc
       )),
-      ("xfn_r159c10@12: " + un + "17")
+      ("xfn_r159c10@9: " + uw)
     ],
     [
       "a64-neg-r159c-below-sp-reload-respill",
@@ -9047,7 +9047,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
         ],
         esc
       )),
-      ("xfn_r159c12@12: " + un + "17")
+      ("xfn_r159c12@9: " + uw)
     ],
     [
       "a64-neg-r159c-label-pair-bounce",
@@ -9059,7 +9059,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
           [[sym("ldp-off"), 2n, 3n, 31n, 0n], [sym("movz"), 0n, 0n, 0n], [sym("str-x"), 0n, 3n, 0n]]
         )
       )),
-      ("xfn_r159c13@10: " + sa + "3")
+      ("xfn_r159c13@8: " + uw)
     ],
     [
       "a64-neg-r159c-unwind-releases-label",
@@ -9081,7 +9081,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
           [sym("add-i"), 31n, 31n, 16n]
         ]
       ),
-      ("xfn_r159c14@43: " + sa + "3")
+      ("xfn_r159c14@41: " + uw)
     ],
     [
       "a64-neg-r159c-released-word-not-eligible",
@@ -9090,7 +9090,7 @@ function xavA64NegR159cCases(): readonly unknown[] {
         [[sym("str-x"), 0n, 31n, 0n]],
         append(bnc, [[sym("ldr-x"), 0n, 31n, 0n], [sym("movz"), 1n, 0n, 0n], [sym("bl"), "rt_call_clo"]])
       )),
-      "xfn_r159c18@9: closure dispatcher rt_call_clo called with an unverified closure value in x0"
+      ("xfn_r159c18@7: " + uw)
     ]
   ];
 }
@@ -9200,6 +9200,7 @@ function xavA64R159cPosCases(): readonly unknown[] {
       "a64-pos-r159c-released-dead-slot-rewritten",
       true,
       xavA64R159bCallFn("xfn_r159cp3", [
+        [sym("stur-x"), 0n, 29n, -8n],
         [sym("ldur-x"), 17n, 29n, -8n],
         [sym("sub-i"), 31n, 31n, 16n],
         [sym("str-x"), 16n, 31n, 0n],
