@@ -307,6 +307,13 @@ template <typename T> inline bool al_is_pair(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
@@ -2495,6 +2502,7 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     al_truthy(xa_be_a64_cmp0_tst_selftest()) &&
     al_truthy(xa_be_a64_shcmp_reuse_selftest()) &&
     al_truthy(xa_be_a64_r12_selftest()) &&
+    al_is_str(xa_be_a64_leaf_selftest()) &&
     al_is_null(al_head(bad_chk)) &&
     al_is_null(al_head(bad_big)) &&
     al_is_null(al_head(bad_stl)) &&

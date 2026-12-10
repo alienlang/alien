@@ -212,12 +212,13 @@ function xaAirRtW1dHmacInitRawRoutine() {
             ],
             [
               sym("progn"),
-              [sym("call-void"), "rt_w1d_sha256_block_scalar", sym("op"), [sym("ptr->i64"), sym("scratch")]],
+              [sym("call-void"), "rt_w1d_sha256_blocks_scalar", sym("op"), [sym("ptr->i64"), sym("scratch")], 1n],
               [
                 sym("call-void"),
-                "rt_w1d_sha256_block_scalar",
+                "rt_w1d_sha256_blocks_scalar",
                 [sym("ptr+"), sym("op"), 32n],
-                [sym("+"), [sym("ptr->i64"), sym("scratch")], 64n]
+                [sym("+"), [sym("ptr->i64"), sym("scratch")], 64n],
+                1n
               ]
             ]
           ]
@@ -387,22 +388,10 @@ function xaAirRtW1dHmacMacRawRoutine() {
             [
               sym("if"),
               [sym("!="), sym("shani"), 0n],
-              [
-                sym("progn"),
-                [sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
-                [sym("set!"), sym("pos"), [sym("shl"), sym("nblks"), 6n]]
-              ],
-              [
-                sym("let"),
-                [[sym("end_p"), sym("i64"), [sym("shl"), sym("nblks"), 6n]]],
-                [
-                  sym("while"),
-                  [sym("<"), sym("pos"), sym("end_p")],
-                  [sym("call-void"), "rt_w1d_sha256_block_scalar", sym("scratch"), [sym("+"), sym("mp"), sym("pos")]],
-                  [sym("set!"), sym("pos"), [sym("+"), sym("pos"), 64n]]
-                ]
-              ]
-            ]
+              [sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
+              [sym("call-void"), "rt_w1d_sha256_blocks_scalar", sym("scratch"), sym("mp"), sym("nblks")]
+            ],
+            [sym("set!"), sym("pos"), [sym("shl"), sym("nblks"), 6n]]
           ]
         ],
         [
@@ -460,19 +449,11 @@ function xaAirRtW1dHmacMacRawRoutine() {
                   2n
                 ],
                 [
-                  sym("progn"),
-                  [
-                    sym("call-void"),
-                    "rt_w1d_sha256_block_scalar",
-                    sym("scratch"),
-                    [sym("+"), [sym("ptr->i64"), sym("scratch")], 32n]
-                  ],
-                  [
-                    sym("call-void"),
-                    "rt_w1d_sha256_block_scalar",
-                    sym("scratch"),
-                    [sym("+"), [sym("ptr->i64"), sym("scratch")], 96n]
-                  ]
+                  sym("call-void"),
+                  "rt_w1d_sha256_blocks_scalar",
+                  sym("scratch"),
+                  [sym("+"), [sym("ptr->i64"), sym("scratch")], 32n],
+                  2n
                 ]
               ]
             ],
@@ -521,9 +502,10 @@ function xaAirRtW1dHmacMacRawRoutine() {
                 ],
                 [
                   sym("call-void"),
-                  "rt_w1d_sha256_block_scalar",
+                  "rt_w1d_sha256_blocks_scalar",
                   sym("scratch"),
-                  [sym("+"), [sym("ptr->i64"), sym("scratch")], 32n]
+                  [sym("+"), [sym("ptr->i64"), sym("scratch")], 32n],
+                  1n
                 ]
               ]
             ]
@@ -629,9 +611,10 @@ function xaAirRtW1dHmacMacRawRoutine() {
           ],
           [
             sym("call-void"),
-            "rt_w1d_sha256_block_scalar",
+            "rt_w1d_sha256_blocks_scalar",
             sym("scratch"),
-            [sym("+"), [sym("ptr->i64"), sym("scratch")], 32n]
+            [sym("+"), [sym("ptr->i64"), sym("scratch")], 32n],
+            1n
           ]
         ],
         [

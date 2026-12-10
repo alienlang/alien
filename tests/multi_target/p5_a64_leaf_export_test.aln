@@ -1,0 +1,304 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/p5_a64_leaf_export_test.aln
+;;; End-to-end verification of AArch64 TC-free leaf export-c fast path across all 5 library targets
+;;; (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android):
+;;;   1. Disassembly proof (ldar/ldarb acquire guards, zero bl/x18/callee-saved spills on fast path,
+;;;      including x16/IP0 boolean comparisons and 64-bit constants, plus non-qualifying slow-path controls),
+;;;   2. Live qemu-aarch64 C-harness execution (uninitialized, initialized fast path, out-of-range INT64_MAX/MIN,
+;;;      active error fallback, bool non-0/1 ingress, :on-error sentinel, f64 NaN/-0.0/subnormal edge cases),
+;;;   3. Mach-O -g DWARF verification (llvm-dwarfdump --verify "No errors." + 0-byte __TEXT,__text drift).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS or fail immediately on a violated invariant.
+(def- p5-check ((name str) (ok bool)) -> bool !io
+  (if ok
+    (progn (print (cat "[PASS] " name)) t)
+    (error (cat "[FAIL] " name))))
+
+;; Run command argv and return stdout, raising on non-zero exit.
+(def- p5-run ((argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Locate an optional host executable via env override, PATH, or absolute fallback.
+(def- p5-tool ((env str) (name str) (fallback str)) -> (? str) (!fs-ro !exec)
+  (let* ((v (sh/getenv env)) (p (sh/which name)))
+    (cond ((and (stringp v) (sh/file-p v)) v)
+          ((stringp p) p)
+          ((and (fx> (len fallback) 0) (sh/file-p fallback)) fallback)
+          (t nil))))
+
+;; Build Alien library source covering leaf exports (including x16 bool/imm64, loops, 6+ args, :on-error) and controls.
+(def- p5-source () -> str
+  (cat
+    "(def add-i64 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+    "(def add-huge ((x i64)) -> i64 (fx+ x 100000000000))\n"
+    "(def is-gt ((a i64) (b i64)) -> bool (fx> a b))\n"
+    "(def is-eq ((a i64) (b i64)) -> bool (fx= a b))\n"
+    "(def bool-id ((b bool)) -> bool b)\n"
+    "(def mix6 ((a i64) (b i64) (c i64) (d bool) (e i64) (f i64)) -> i64\n"
+    "  (if d (fx+ (fx+ a b) c) (fx- e f)))\n"
+    "(def sum-loop ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (sum-loop (fx- n 1) (fx+ acc n))))\n"
+    "(def on-err-fn ((x i64)) -> i64 (fx+ x 7))\n"
+    "(def noop-void ((x i64)) nil)\n"
+    "(def id-i64 (x) x)\n"
+    "(def add-f64 ((a f64) (b f64)) -> f64 (f64+ a b))\n"
+    "(def cstr-len ((s str)) -> i64 (len s))\n"
+    "(def alloc-pair ((x i64)) -> i64 (car (cons x 1)))\n"
+    "(def throw-err ((x i64)) -> i64 (error \"p5-boom\"))\n"
+    "(def helper-fn ((x i64)) -> i64 (fx+ x 1))\n"
+    "(def call-other ((x i64)) -> i64 (helper-fn (alloc-pair x)))\n"
+    "(export-c \"leaf_add_i64\" add-i64 ((a i64) (b i64)) -> i64)\n"
+    "(export-c \"leaf_add_int\" add-i64 ((a int) (b int)) -> int)\n"
+    "(export-c \"leaf_add_huge\" add-huge ((x i64)) -> i64)\n"
+    "(export-c \"leaf_is_gt\" is-gt ((a i64) (b i64)) -> bool)\n"
+    "(export-c \"leaf_is_eq\" is-eq ((a i64) (b i64)) -> bool)\n"
+    "(export-c \"leaf_bool_id\" bool-id ((b bool)) -> bool)\n"
+    "(export-c \"leaf_mix6\" mix6 ((a i64) (b i32) (c u32) (d bool) (e i64) (f i64)) -> i64)\n"
+    "(export-c \"leaf_sum_loop\" sum-loop ((n i64) (acc i64)) -> i64)\n"
+    "(export-c \"leaf_on_err\" on-err-fn ((x i64)) -> i64 :on-error -77)\n"
+    "(export-c \"leaf_noop\" noop-void ((x i64)) -> void)\n"
+    "(export-c \"leaf_id\" id-i64 ((x i64)) -> i64)\n"
+    "(export-c \"gen_f64_add\" add-f64 ((a f64) (b f64)) -> f64)\n"
+    "(export-c \"gen_cstr_len\" cstr-len ((s c-str)) -> i64)\n"
+    "(export-c \"gen_alloc\" alloc-pair ((x i64)) -> i64)\n"
+    "(export-c \"gen_throw\" throw-err ((x i64)) -> i64 :on-error -99)\n"
+    "(export-c \"gen_call\" call-other ((x i64)) -> i64)\n"))
+
+;; Resolve a symbol's hex address from llvm-objdump -t output.
+(def- p5-sym-addr ((rows (list str)) (sym str)) -> (? str)
+  (cond
+    ((null rows) nil)
+    ((s/ends-with (s/trim (car rows)) (cat " " sym)) (car (s/split-ws (car rows))))
+    (t (p5-sym-addr (cdr rows) sym))))
+
+;; Slice disassembly lines starting immediately after the header for hex address addr.
+(def- p5-sym-body ((rows (list str)) (addr str)) -> (list str)
+  (cond
+    ((null rows) nil)
+    ((s/starts-with (car rows) (cat addr " <")) (cdr rows))
+    (t (p5-sym-body (cdr rows) addr))))
+
+;; Parse an instruction line into (mnemonic . operand-tokens), or nil for non-instruction lines.
+(def- p5-inst ((line str)) -> (list str)
+  (let* ((ts (s/split-ws line)) (a (car ts)) (op (nth 1 ts)))
+    (if (and (stringp a) (stringp op) (s/ends-with a ":")
+             (not (s/starts-with op "ARM64_RELOC_")) (not (s/starts-with op "R_AARCH64_")))
+      (cdr ts)
+      nil)))
+
+;; Report whether line is the general trampoline frame allocation `sub sp, sp, ...`.
+(def- p5-slow-start ((line str)) -> bool
+  (let ((i (p5-inst line)))
+    (and (equal (car i) "sub") (equal (nth 1 i) "sp,") (equal (nth 2 i) "sp,"))))
+
+;; Collect disassembly lines from the fast entry up to the general trampoline prologue.
+(def- p5-prefix ((rows (list str)) (fuel i64) (acc (list str))) -> (list str)
+  (cond
+    ((or (null rows) (fx<= fuel 0)) nil)
+    ((p5-slow-start (car rows)) (reverse acc))
+    (t (p5-prefix (cdr rows) (fx- fuel 1) (cons (car rows) acc)))))
+
+;; Count occurrences of instruction mnemonic op across rows.
+(def- p5-op-count ((rows (list str)) (op str) (n i64)) -> i64
+  (if (null rows) n (p5-op-count (cdr rows) op (if (equal (car (p5-inst (car rows))) op) (fx+ n 1) n))))
+
+;; Strip punctuation from an AArch64 operand token.
+(def- p5-reg-tok ((tok str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all tok "[" "") "]" "") "," "") "!" ""))
+
+;; Report whether any operand before comments names a register in bad.
+(def- p5-bad-reg ((args (list str)) (bad (list str))) -> bool
+  (cond
+    ((or (null args) (s/starts-with (car args) "//") (s/starts-with (car args) ";")) nil)
+    ((member (p5-reg-tok (car args)) bad) t)
+    (t (p5-bad-reg (cdr args) bad))))
+
+;; Verify no instruction in rows uses a forbidden mnemonic or register.
+(def- p5-clean ((rows (list str)) (ops (list str)) (regs (list str))) -> bool
+  (or (null rows)
+      (let ((i (p5-inst (car rows))))
+        (and (not (member (car i) ops)) (not (p5-bad-reg (cdr i) regs)) (p5-clean (cdr rows) ops regs)))))
+
+;; Audit one exported symbol for either the TC-free leaf fast path or the general trampoline.
+(def- p5-audit-sym ((sym str) (table (list str)) (rows (list str)) (apple bool) (leaf bool)) -> bool !io
+  (let* ((addr (p5-sym-addr table (if apple (cat "_" sym) sym)))
+         (body (if (null addr) nil (p5-sym-body rows addr)))
+         (pre (if leaf (p5-prefix body 250 nil) nil)))
+    (p5-check (cat (if leaf "leaf " "slow ") sym)
+      (and (pairp body)
+           (if (not leaf) (p5-slow-start (car body))
+             (and (pairp pre) (equal (car (p5-inst (car pre))) "adrp")
+                  (fx= (p5-op-count pre "ldar" 0) 2)
+                  (fx= (p5-op-count pre "ldarb" 0) 1)
+                  (fx> (p5-op-count pre "ret" 0) 0)
+                  (p5-clean pre '("svc" "brk" "bl" "blr" "br" "str" "strb" "stur" "stp" "stlr" "ldp" "mrs" "msr" "sdiv" "udiv")
+                    '("sp" "wsp" "x18" "w18" "x19" "x20" "x21" "x22" "x23" "x24" "x25" "x26" "x27" "x28" "x29" "x30"))))))))
+
+;; Audit a list of exported symbols.
+(def- p5-audit-syms ((syms (list str)) (table (list str)) (rows (list str)) (apple bool) (leaf bool)) -> bool !io
+  (or (null syms)
+      (and (p5-audit-sym (car syms) table rows apple leaf) (p5-audit-syms (cdr syms) table rows apple leaf))))
+
+;; Compile and audit one AArch64 --lib target, returning the built object path.
+(def- p5-audit-target ((alien str) (od (? str)) (dir str) (src str) (target str)) -> str (!io !exec)
+  (let* ((apple (s/contains target "-apple-"))
+         (obj (cat dir "/" target ".o")))
+    (p5-run (list alien "-O1" "--target" target "--lib" "--out-obj" obj "--file" src))
+    (print (cat "=== " target " --lib ==="))
+    (if (null od) (print "[SKIP] disassembly: llvm-objdump not found")
+      (let* ((table (s/split-lines (p5-run (list od "-t" obj))))
+             (rows (s/split-lines (p5-run (list od "-d" "-r" "--no-show-raw-insn" obj)))))
+        (if apple (p5-check "Mach-O zero svc and x18/w18" (p5-clean rows '("svc") '("x18" "w18"))) nil)
+        (p5-audit-syms '("leaf_add_i64" "leaf_add_int" "leaf_add_huge" "leaf_is_gt" "leaf_is_eq"
+                         "leaf_bool_id" "leaf_mix6" "leaf_sum_loop" "leaf_on_err" "leaf_noop" "leaf_id")
+          table rows apple t)
+        (p5-audit-syms '("gen_f64_add" "gen_cstr_len" "gen_alloc" "gen_throw" "gen_call")
+          table rows apple nil)))
+    obj))
+
+;; Audit a list of AArch64 targets.
+(def- p5-audit-targets ((targets (list str)) (alien str) (od (? str)) (dir str) (src str)) -> bool (!io !exec)
+  (if (null targets)
+    t
+    (progn (p5-audit-target alien od dir src (car targets))
+      (p5-audit-targets (cdr targets) alien od dir src))))
+
+;; Freestanding C host prologue and pthread stubs for qemu-aarch64 live verification.
+(def- p5-c-host-head () -> str
+  (cat
+    "typedef long i64; typedef unsigned long u64;\n"
+    "u64 entry_sp; static void *tls; static unsigned reads;\n"
+    "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+    "u64 pthread_self(void) { return 1; }\n"
+    "int pthread_getattr_np(u64 t,void *a) { return 0; }\n"
+    "int pthread_attr_getstack(void *a,void **b,u64 *n) { *n=4ul<<20; *b=(void*)((entry_sp&~4095ul)-*n); return 0; }\n"
+    "int pthread_attr_destroy(void *a) { return 0; }\n"
+    "int pthread_key_create(unsigned *k,void(*d)(void*)) { *k=0; return 0; }\n"
+    "int pthread_key_delete(unsigned k) { tls=0; return 0; }\n"
+    "void *pthread_getspecific(unsigned k) { reads++; return tls; }\n"
+    "int pthread_setspecific(unsigned k,const void *p) { tls=(void*)p; return 0; }\n"
+    "int pthread_join(u64 t,void **r) { if(r)*r=0; return 0; }\n"
+    "int alien_lib_init(void),alien_lib_shutdown(void),alien_lib_thread_detach(void);\n"
+    "const char *alien_last_error(void);\n"
+    "i64 leaf_add_i64(i64,i64),leaf_add_int(i64,i64),leaf_add_huge(i64);\n"
+    "i64 leaf_is_gt(i64,i64),leaf_is_eq(i64,i64),leaf_bool_id(u64);\n"
+    "i64 leaf_mix6(i64,u64,u64,u64,i64,i64),leaf_sum_loop(i64,i64),leaf_on_err(i64),leaf_id(i64);\n"
+    "void leaf_noop(i64);\n"
+    "double gen_f64_add(double,double); i64 gen_throw(i64),gen_alloc(i64);\n"
+    "static u64 f2u(double d) { union { double d; u64 u; } x; x.d = d; return x.u; }\n"
+    "static double u2f(u64 u) { union { double d; u64 u; } x; x.u = u; return x.d; }\n"
+    "static void report(const char *s, u64 n) { register u64 x0 __asm__(\"x0\")=1,x1 __asm__(\"x1\")=(u64)s,x2 __asm__(\"x2\")=n,x8 __asm__(\"x8\")=64; __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\"); }\n"
+    "#define CHECK(x) do { if (!(x)) { report(#x \"\\n\", sizeof(#x)); return __LINE__; } } while (0)\n"
+    "#define FAST(e,v) do { unsigned r=reads; CHECK((e)==(v)); CHECK(reads==r); } while (0)\n"
+    "#define SLOW(e,v) do { unsigned r=reads; CHECK((e)==(v)); CHECK(reads>r); } while (0)\n"))
+
+;; Freestanding C host main exercising fast path, fallbacks, :on-error, bool ingress, and f64 edge cases.
+(def- p5-c-host-main () -> str
+  (cat
+    "#define I64_MAX 9223372036854775807L\n"
+    "#define I64_MIN (-9223372036854775807L - 1L)\n"
+    "int main(void) {\n"
+    "  /* Uninitialized call falls back cleanly to general trampoline (auto-init). */\n"
+    "  SLOW(leaf_add_i64(20, 22), 42);\n"
+    "  /* Initialized calls execute via TC-free fast path (0 pthread_getspecific calls). */\n"
+    "  FAST(leaf_add_i64(100, -58), 42);\n"
+    "  FAST(leaf_add_int(17, 25), 42);\n"
+    "  FAST(leaf_add_huge(5), 100000000005L);\n"
+    "  FAST(leaf_is_gt(10, 3), 1); FAST(leaf_is_gt(3, 10), 0); FAST(leaf_is_gt(5, 5), 0);\n"
+    "  FAST(leaf_is_eq(7, 7), 1); FAST(leaf_is_eq(7, 8), 0);\n"
+    "  /* bool non-0/1 ingress (2 -> t -> 1, dirty upper bits ignored). */\n"
+    "  FAST(leaf_bool_id(2), 1); FAST(leaf_bool_id(0x123456789abcde02UL), 1);\n"
+    "  FAST(leaf_bool_id(0x123456789abcde00UL), 0);\n"
+    "  FAST(leaf_mix6(10, 0xffffffffUL, 0x80000000UL, 2, 100, 50), 2147483657L);\n"
+    "  FAST(leaf_mix6(10, 0xffffffffUL, 0x80000000UL, 0, 100, 50), 50);\n"
+    "  FAST(leaf_sum_loop(100, 0), 5050);\n"
+    "  FAST(leaf_on_err(35), 42);\n"
+    "  { unsigned r=reads; leaf_noop(123); CHECK(reads==r); }\n"
+    "  /* Out-of-fixnum-range INT64_MAX/INT64_MIN fall back cleanly with args intact. */\n"
+    "  SLOW(leaf_id(I64_MAX), I64_MAX);\n"
+    "  SLOW(leaf_id(I64_MIN), I64_MIN);\n"
+    "  /* Active error from throwing export forces fallback to clear error, then fast resumes. */\n"
+    "  CHECK(gen_throw(1) == -99);\n"
+    "  { const char *e = alien_last_error(); CHECK(e && e[0] == 'p'); }\n"
+    "  SLOW(leaf_add_i64(1, 2), 3);\n"
+    "  CHECK(alien_last_error() == 0);\n"
+    "  FAST(leaf_add_i64(1, 2), 3);\n"
+    "  /* f64 edge cases: NaN, -0.0, subnormals via general trampoline. */\n"
+    "  { double nan_r = gen_f64_add(u2f(0x7ff8000000000000UL), 1.0); CHECK(nan_r != nan_r); }\n"
+    "  { double nz_r = gen_f64_add(u2f(0x8000000000000000UL), u2f(0x8000000000000000UL)); CHECK(f2u(nz_r) == 0x8000000000000000UL); }\n"
+    "  { double sub_r = gen_f64_add(u2f(1UL), u2f(1UL)); CHECK(f2u(sub_r) == 2UL); }\n"
+    "  CHECK(gen_alloc(99) == 99);\n"
+    "  /* Shutdown preserves :on-error sentinel on fallback. */\n"
+    "  CHECK(alien_lib_thread_detach() == 0);\n"
+    "  CHECK(alien_lib_shutdown() == 0);\n"
+    "  CHECK(leaf_on_err(5) == -77);\n"
+    "  CHECK(alien_last_error() != 0);\n"
+    "  report(\"P5_ALL_OK\\n\", 10); return 0;\n}\n"))
+
+;; Compile and run the freestanding AArch64 C harness under qemu-aarch64 when tools exist.
+(def- p5-run-live ((dir str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((clang (p5-tool "CLANG" "clang" "/usr/bin/clang"))
+         (bundled (sh/exec-cmd (list "/bin/sh" "-c" "for f in \"$HOME\"/.local/opt/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done") ""))
+         (lld (p5-tool "LLD" "ld.lld" (at bundled 1)))
+         (qemu (sh/find-qemu-aarch64))
+         (limit (sh/which "timeout")))
+    (cond
+      ((null clang) (progn (print "[SKIP] qemu live: clang not found") t))
+      ((null lld) (progn (print "[SKIP] qemu live: ld.lld not found") t))
+      ((null qemu) (progn (print "[SKIP] qemu live: qemu-aarch64 not found") t))
+      ((null limit) (progn (print "[SKIP] qemu live: timeout not found") t))
+      (t (let* ((host (cat dir "/p5_host.c")) (ho (cat dir "/p5_host.o")) (exe (cat dir "/p5_host")))
+           (write-file host (cat (p5-c-host-head) (p5-c-host-main)))
+           (p5-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" host "-o" ho))
+           (p5-run (list lld "-static" "-o" exe ho obj))
+           (p5-check "qemu-aarch64 live harness (fast path, INT64_MAX/MIN, bool, :on-error, active err, f64)"
+             (s/contains (p5-run (list limit "60" qemu exe)) "P5_ALL_OK")))))))
+
+;; Hash raw __TEXT,__text bytes from a Mach-O object via llvm-objdump -s | sha256sum (avoids stdout buffer caps).
+(def- p5-macho-text-hash ((od str) (obj str)) -> str (!io !exec)
+  (let ((cmd (cat "set -e; out=\"$(" od " -s --section=__text '" obj "' | sed -n '/^Contents of section __TEXT,__text:/,$p')\"; "
+                  "test -n \"$out\"; printf '%s' \"$out\" | sha256sum | awk '{print $1}'")))
+    (s/trim (p5-run (list "/bin/sh" "-c" cmd)))))
+
+;; Verify Mach-O -g DWARF integrity and 0-byte __TEXT,__text drift on a --lib object with leaf exports.
+(def- p5-check-macho-dwarf ((alien str) (od (? str)) (dd (? str)) (dir str) (src str) (plain-obj str)) -> bool (!io !exec)
+  (let ((dbg-obj (cat dir "/aarch64-apple-darwin-g.o")))
+    (p5-run (list alien "-O1" "-g" "--target" "aarch64-apple-darwin" "--lib" "--out-obj" dbg-obj "--file" src))
+    (if (null dd)
+      (print "[SKIP] Mach-O DWARF verify: llvm-dwarfdump not found")
+      (p5-check "Mach-O -g llvm-dwarfdump --verify No errors."
+        (s/contains (p5-run (list dd "--verify" dbg-obj)) "No errors.")))
+    (if (null od)
+      (print "[SKIP] Mach-O -g text drift: llvm-objdump not found")
+      (p5-check "Mach-O -g 0-byte __TEXT,__text drift vs non-g"
+        (let ((h0 (p5-macho-text-hash od plain-obj))
+              (h1 (p5-macho-text-hash od dbg-obj)))
+          (and (fx= (len h0) 64) (equal h0 h1)))))
+    t))
+
+;; Run the full Phase 5 AArch64 leaf export-c verification suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-build (sh/getenv "BUILD"))
+         (build (if (and (stringp env-build) (fx> (len env-build) 0)) env-build "build"))
+         (alien (cat (sh/abs-path build) "/alien"))
+         (comp (cat alien "-compiler"))
+         (dir (sh/mktemp-dir "p5-a64-leaf-export"))
+         (od (p5-tool "LLVM_OBJDUMP" "llvm-objdump" "/opt/llvm/bin/llvm-objdump"))
+         (dd (p5-tool "LLVM_DWARFDUMP" "llvm-dwarfdump" "/opt/llvm/bin/llvm-dwarfdump"))
+         (src (cat dir "/p5_leaf.aln")))
+    (p5-check "native compiler and CLI available" (and (sh/file-p alien) (sh/file-p comp)))
+    (p5-check "xa-be-a64-leaf-selftest OK" (s/contains (p5-run (list comp "--call" "xa-be-a64-leaf-selftest")) "OK "))
+    (write-file src (p5-source))
+    (let ((linux-obj (p5-audit-target alien od dir src "aarch64-linux"))
+          (mac-obj (p5-audit-target alien od dir src "aarch64-apple-darwin")))
+      (p5-audit-targets '("aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-linux-android") alien od dir src)
+      (p5-run-live dir linux-obj)
+      (p5-check-macho-dwarf alien od dd dir src mac-obj))
+    (sh/rm-rf dir)
+    (print "=== P5 AArch64 leaf export-c verification complete ===")
+    0))

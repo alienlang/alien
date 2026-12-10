@@ -3747,6 +3747,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env,
       wd,
       int64_t{180}
+    ),
+    xrt_cmd_job(
+      "p5-a64-leaf-export",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
     )
   );
 }

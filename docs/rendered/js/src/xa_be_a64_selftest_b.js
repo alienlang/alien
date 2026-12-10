@@ -1717,6 +1717,7 @@ function xaBeA64Selftest() {
     al_truthy(xaBeA64Cmp0TstSelftest()) &&
     al_truthy(xaBeA64ShcmpReuseSelftest()) &&
     al_truthy(xaBeA64R12Selftest()) &&
+    stringp(xaBeA64LeafSelftest()) &&
     (head(badChk) === null) &&
     (head(badBig) === null) &&
     (head(badStl) === null) &&
