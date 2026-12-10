@@ -248,15 +248,33 @@
   (check "sm_90a unavailable on sm_80" (not (h90/hstu-sm90a-available-p "sm_80")))
   (check "all-kernels-for sm_80 is nil" (null (h90/hstu-sm90a-all-kernels-for "sm_80")))
   (check "all-kernels-for sm_90a has 9 kernels" (fx= (length (h90/hstu-sm90a-all-kernels-for "sm_90a")) 9))
-  ;; Pure PLAN_CREATE builder test
+  ;; Pure PLAN_CREATE builder test (exact ext/ml/rt_plan.h grammar + host cfg bounds)
   (let* ((cfg (h90/make-hstusm90acfg 'bf16 2 4 96 64 64 t nil 0.125 0.015625))
-         (refs (put (put (put (put (make-map) "q" "in0") "k" "in1") "v" "in2") "offsets" "in3"))
+         (refs (put (put (put (put (make-map) "q" "p:0") "k" "p:1") "v" "p:2") "offsets" "p:3"))
          (kids (put (make-map) (h90/hstu-sm90a-pipe-fwd-name 'bf16 64) 7))
          (plan (h90/hstu-sm90a-plan-build cfg refs kids))
-         (lns (h90/hstusm90aplan-lines plan)))
-    (check "plan has 2 lines (ALLOC + KLAUNCH)" (fx= (length lns) 2))
-    (check "plan ALLOC f32" (s/starts-with (at lns 0) "ALLOC 1 f32 "))
-    (check "plan KLAUNCH kid 7" (s/starts-with (at lns 1) "KLAUNCH 7 1 4 2 128 1 1 0 "))
+         (lns (h90/hstusm90aplan-lines plan))
+         (exp0 "ALLOC f32 24576 UNINIT")
+         (exp1 (cat "KERNEL_LAUNCH 7 1 4 2 128 1 1 0 13 "
+                    "r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 r:i32:p:3 w:f32:r:0 "
+                    "s:u32:2 s:u32:4 s:u32:96 s:u32:64 s:u32:64 s:u32:1 s:f32:0.125 s:f32:0.015625")))
+    (check "plan has 2 lines (ALLOC + KERNEL_LAUNCH)" (fx= (length lns) 2))
+    (check (cat "plan line0 exact: " (at lns 0)) (equal (at lns 0) exp0))
+    (check (cat "plan line1 exact: " (at lns 1)) (equal (at lns 1) exp1))
+    (check "plan out-regs == (0)" (and (fx= (length (h90/hstusm90aplan-out-regs plan)) 1)
+                                       (fx= (car (h90/hstusm90aplan-out-regs plan)) 0)))
+    (let* ((c-sub (h90/make-hstusm90acfg 'fp8_e4m3 1 1 64 64 64 t t 1.0e-50 0.5))
+           (k-ws (put (make-map) (h90/hstu-sm90a-ws-fwd-name 'fp8_e4m3) 9))
+           (p-sub (h90/hstu-sm90a-plan-build c-sub refs k-ws)))
+      (check "ws fp8 plan uses u8 + 256t + flushes sub-f32 underflow to 0.0"
+             (and (s/contains (at (h90/hstusm90aplan-lines p-sub) 1) "KERNEL_LAUNCH 9 1 1 1 256 1 1 0 13 r:u8:p:0")
+                  (s/contains (at (h90/hstusm90aplan-lines p-sub) 1) "s:f32:0.0 s:f32:0.5"))))
+    (check "cfg accepts FLT_MAX scale" (h90/hstu-sm90a-cfg-ok-p (h90/make-hstusm90acfg 'bf16 1 1 64 64 64 t nil 3.4028234663852886e38 1.0)))
+    (check "cfg rejects f32-overflow scale" (not (h90/hstu-sm90a-cfg-ok-p (h90/make-hstusm90acfg 'bf16 1 1 64 64 64 t nil 3.4028235677973366e38 1.0))))
+    (check "cfg rejects -f32-overflow inv_norm" (not (h90/hstu-sm90a-cfg-ok-p (h90/make-hstusm90acfg 'bf16 1 1 64 64 64 t nil 1.0 -3.4028235677973366e38))))
+    (check "cfg rejects NaN scale" (not (h90/hstu-sm90a-cfg-ok-p (h90/make-hstusm90acfg 'bf16 1 1 64 64 64 t nil (f64/ 0.0 0.0) 1.0))))
+    (check "cfg rejects >64GiB n-out" (not (h90/hstu-sm90a-cfg-ok-p (h90/make-hstusm90acfg 'bf16 1 65535 16777216 64 128 t nil 1.0 1.0))))
+    (check "cfg accepts exact 64GiB n-out" (h90/hstu-sm90a-cfg-ok-p (h90/make-hstusm90acfg 'bf16 1 8 16777216 64 128 t nil 1.0 1.0)))
     (check "bad prec rejected" (fails-p (lambda () (h90/hstu-sm90a-pipe-fwd-ptx 'f32 64))))
     (check "bad dim rejected" (fails-p (lambda () (h90/hstu-sm90a-pipe-fwd-ptx 'bf16 32))))
     (check "bad cfg rejected by plan-build"
@@ -327,6 +345,24 @@
           ((sh/exec-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
           (t ""))))
 
+;; Parses integer after "Used " in ptxas -v output, or -1 if absent.
+(def- parse-ptxas-regs ((txt str)) -> i64
+  (let ((i (string-find txt "Used " 0)))
+    (if (fx< i 0) -1
+      (let* ((st (fx+ i 5))
+             (sp (string-find txt " " st)))
+        (if (fx< sp 0) -1 (int (sub txt st sp)))))))
+
+;; Register ceiling per Hopper Flash-HSTU kernel (prevents spill/occupancy regressions across ptxas).
+(def- hstu-reg-cap ((nm str)) -> i64
+  (cond
+    ((s/contains nm "fp8_e4m3_d128") 152)
+    ((s/contains nm "_d128") 156)
+    ((s/starts-with nm "hstu_sm90a_ws_fwd_fp8") 112)
+    ((s/starts-with nm "hstu_sm90a_ws_") 96)
+    ((s/contains nm "fp8_e4m3_d64") 96)
+    (t 114)))
+
 ;; Runs ptxas -v -arch=sm_90a and cuobjdump --dump-sass on one kernel spec.
 (def- check-ptxas-sass-one! ((ptxas str) (cuobj str) (dir str) (k s90/RecsysSm90aKSpec)) -> bool (!fs !exec !try)
   (let* ((nm (s90/recsyssm90akspec-name k))
@@ -334,11 +370,15 @@
          (cub-p (sh/path-join dir (cat nm ".cubin")))
          (_w (write-file ptx-p (s90/recsyssm90akspec-ptx k)))
          (r (sh/exec-cmd (list ptxas "-v" "-arch=sm_90a" ptx-p "-o" cub-p) ""))
-         (err (at r 2)))
+         (err (at r 2))
+         (regs (parse-ptxas-regs err))
+         (cap (hstu-reg-cap nm)))
     (check (cat "ptxas sm_90a failed for " nm ": " err) (fx= (at r 0) 0))
     (check (cat "ptxas sm_90a non-zero stack/spill for " nm ": " err)
            (s/contains err "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
     (check (cat "ptxas sm_90a warning for " nm ": " err) (not (s/contains err "warning")))
+    (check (cat "ptxas sm_90a regs " (str regs) " > cap " (str cap) " for " nm)
+           (and (fx> regs 0) (fx<= regs cap)))
     (if (equal cuobj "") t
       (let* ((rs (sh/exec-cmd (list cuobj "--dump-sass" cub-p) ""))
              (sass (at rs 1))
@@ -378,6 +418,390 @@
                  "[PASS] Gate 1d: ptxas -v -arch=sm_90a 9/9 clean (0 stack/0 spill/0 warn); [SKIP] cuobjdump not found"
                  "[PASS] Gate 1d: ptxas -v -arch=sm_90a (0 stack/0 spill/0 warn) + cuobjdump Hopper SASS 9/9 verified"))
         t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1e: Pure GPU-Free Semantic PTX Guard & SiLU Evaluator
+;; ---------------------------------------------------------------------------
+
+;; Exact 64-bit unsigned integer represented as (hi32 . lo32) fixnum pair.
+(def- u64-mk ((hi i64) (lo i64)) -> (pair i64 i64)
+  (cons (fxand hi 4294967295) (fxand lo 4294967295)))
+
+;; Converts non-negative fixnum x into a (hi32 . lo32) u64 pair.
+(def- u64-of ((x i64)) -> (pair i64 i64)
+  (u64-mk (fxshr x 32) x))
+
+;; Adds two (hi32 . lo32) u64 pairs modulo 2^64.
+(def- u64-add ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (let* ((lo (fx+ (cdr a) (cdr b)))
+         (c (fxshr lo 32)))
+    (u64-mk (fx+ (fx+ (car a) (car b)) c) lo)))
+
+;; Shifts (hi32 . lo32) left by k bits (0 <= k < 32).
+(def- u64-shl ((a (pair i64 i64)) (k i64)) -> (pair i64 i64)
+  (if (fx= k 0) a
+    (u64-mk (fxor (fxshl (car a) k) (fxshr (cdr a) (fx- 32 k))) (fxshl (cdr a) k))))
+
+;; Shifts (hi32 . lo32) right logically by k bits (0 <= k < 64).
+(def- u64-shr ((a (pair i64 i64)) (k i64)) -> (pair i64 i64)
+  (cond
+    ((fx= k 0) a)
+    ((fx>= k 32) (u64-mk 0 (fxshr (car a) (fx- k 32))))
+    (t (u64-mk (fxshr (car a) k) (fxor (fxshr (cdr a) k) (fxshl (car a) (fx- 32 k)))))))
+
+;; Bitwise OR/AND and unsigned comparisons on (hi32 . lo32) u64 pairs.
+(def- u64-or ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (u64-mk (fxor (car a) (car b)) (fxor (cdr a) (cdr b))))
+
+;; Bitwise AND on (hi32 . lo32) u64 pairs.
+(def- u64-and ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (u64-mk (fxand (car a) (car b)) (fxand (cdr a) (cdr b))))
+
+;; Unsigned equality on (hi32 . lo32) u64 pairs.
+(def- u64-eq ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+  (and (fx= (car a) (car b)) (fx= (cdr a) (cdr b))))
+
+;; Unsigned less-than on (hi32 . lo32) u64 pairs.
+(def- u64-lt ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+  (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cdr a) (cdr b)))))
+
+;; Multiplies two 32-bit unsigned ints into a 64-bit (hi32 . lo32) pair.
+(def- u64-mul32 ((a i64) (b i64)) -> (pair i64 i64)
+  (let* ((a0 (fxand a 65535)) (a1 (fxand (fxshr a 16) 65535))
+         (b0 (fxand b 65535)) (b1 (fxand (fxshr b 16) 65535))
+         (p0 (fx* a0 b0))
+         (pm (fx+ (fx* a0 b1) (fx* a1 b0)))
+         (p2 (fx* a1 b1))
+         (lo (fx+ p0 (fxshl (fxand pm 65535) 16)))
+         (hi (fx+ (fx+ p2 (fxshr pm 16)) (fxshr lo 32))))
+    (u64-mk hi lo)))
+
+;; Multiplies (hi32 . lo32) a by small u32 factor b (mod 2^64).
+(def- u64-mul-lo ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (let* ((p0 (u64-mul32 (cdr a) (cdr b)))
+         (hi (fx+ (car p0) (fx+ (fx* (car a) (cdr b)) (fx* (cdr a) (car b))))))
+    (u64-mk hi (cdr p0))))
+
+;; Upper 64 bits of 64x64 unsigned product (exact for 32-bit-bounded factors in guard).
+(def- u64-mul-hi ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (if (and (fx= (car a) 0) (fx= (car b) 0)) (u64-mk 0 0)
+    (let* ((p0 (u64-mul32 (cdr a) (cdr b)))
+           (p1 (u64-mul32 (car a) (cdr b)))
+           (p2 (u64-mul32 (cdr a) (car b)))
+           (p3 (u64-mul32 (car a) (car b)))
+           (mid (fx+ (fx+ (car p0) (cdr p1)) (cdr p2)))
+           (c (fxshr mid 32)))
+      (u64-add p3 (u64-of (fx+ (fx+ (car p1) (car p2)) c))))))
+
+;; Splits semicolon-separated PTX statements from prologue lines starting at ld.param.u64 up to stop-marker.
+(def- hstu-prologue-stmts ((lines (list str)) (started bool) (stop str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not started)
+         (if (s/contains ln "ld.param.u64")
+           (hstu-prologue-stmts (cdr lines) t stop (push-semis (s/split-str ln ";") acc))
+           (hstu-prologue-stmts (cdr lines) nil stop acc)))
+        ((s/contains ln stop) (reverse acc))
+        (t (hstu-prologue-stmts (cdr lines) t stop (push-semis (s/split-str ln ";") acc)))))))
+
+;; Appends trimmed non-empty statements from parts onto acc.
+(def- push-semis ((parts (list str)) (acc (list str))) -> (list str)
+  (if (null parts) acc
+    (let ((p (s/trim (car parts))))
+      (push-semis (cdr parts) (if (or (equal p "") (s/starts-with p ".") (s/starts-with p "//") (equal p "}")) acc (cons p acc))))))
+
+;; Splits operand list on commas and trims each token.
+(def- split-ops ((s str)) -> (list str)
+  (map-trim (s/split-str s ",") nil))
+
+;; Trims each string in xs.
+(def- map-trim ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-trim (cdr xs) (cons (s/trim (car xs)) acc))))
+
+;; Signed 32-bit view of u32 value x.
+(def- u32->s32 ((x i64)) -> i64
+  (let ((u (fxand x 4294967295))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Reads u32 register or decimal literal from u32 map r32.
+(def- rd-u32 ((r32 (map str i64)) (tok str)) -> i64
+  (if (s/starts-with tok "%") (map-get-or r32 tok 0) (fxand (int tok) 4294967295)))
+
+;; Reads u64 register or literal from u64 map r64.
+(def- rd-u64 ((r64 (map str (pair i64 i64))) (tok str)) -> (pair i64 i64)
+  (if (s/starts-with tok "%") (map-get-or r64 tok (u64-mk 0 0)) (u64-of (int tok))))
+
+;; Reads f32 register or 0fXXXXXXXX hex literal from f32 map rf.
+(def- rd-f32 ((rf (map str f64)) (tok str)) -> f64
+  (cond
+    ((s/starts-with tok "%") (map-get-or rf tok 0.0))
+    ((equal tok "0f00000000") 0.0)
+    ((equal tok "0f3F800000") 1.0)
+    ((equal tok "0fC2F00000") -120.0)
+    ((equal tok "0fBFB8AA3B") -1.4426950216293335)
+    ((equal tok "0f41800000") 16.0)
+    (t 0.0)))
+
+;; Evaluates a PTX float32 comparison predicate.
+(def- cmp-f32 ((op str) (a f64) (b f64)) -> bool
+  (let ((nanp (or (not (f64= a a)) (not (f64= b b)))))
+    (cond
+      ((equal op "setp.neu.f32") (or nanp (not (f64= a b))))
+      ((equal op "setp.le.f32") (and (not nanp) (not (f64> a b))))
+      (t nil))))
+
+;; Evaluates a PTX integer comparison predicate on u32/s32/u64.
+(def- cmp-int ((op str) (r32 (map str i64)) (r64 (map str (pair i64 i64))) (a str) (b str)) -> bool
+  (cond
+    ((equal op "setp.eq.u32") (fx= (rd-u32 r32 a) (rd-u32 r32 b)))
+    ((equal op "setp.ne.u32") (not (fx= (rd-u32 r32 a) (rd-u32 r32 b))))
+    ((equal op "setp.gt.u32") (fx> (rd-u32 r32 a) (rd-u32 r32 b)))
+    ((equal op "setp.ge.u32") (fx>= (rd-u32 r32 a) (rd-u32 r32 b)))
+    ((equal op "setp.lt.u32") (fx< (rd-u32 r32 a) (rd-u32 r32 b)))
+    ((equal op "setp.le.u32") (fx<= (rd-u32 r32 a) (rd-u32 r32 b)))
+    ((equal op "setp.ne.s32") (not (fx= (u32->s32 (rd-u32 r32 a)) (u32->s32 (rd-u32 r32 b)))))
+    ((equal op "setp.lt.s32") (fx< (u32->s32 (rd-u32 r32 a)) (u32->s32 (rd-u32 r32 b))))
+    ((equal op "setp.eq.u64") (u64-eq (rd-u64 r64 a) (rd-u64 r64 b)))
+    ((equal op "setp.ne.u64") (not (u64-eq (rd-u64 r64 a) (rd-u64 r64 b))))
+    ((equal op "setp.lt.u64") (u64-lt (rd-u64 r64 a) (rd-u64 r64 b)))
+    (t (error (cat "hstu-sem: unsupported cmp " op)))))
+
+;; Reads simulated CSR offsets[idx] from off-base + 4*idx, trapping on unmapped addr.
+(def- ld-csr-off ((r64 (map str (pair i64 i64))) (off-base (pair i64 i64)) (offs i32-vec) (arg str)) -> i64
+  (let* ((inner (sub arg 1 (fx- (len arg) 1)))
+         (plus (string-find inner "+" 0))
+         (reg (if (fx< plus 0) inner (sub inner 0 plus)))
+         (disp (if (fx< plus 0) 0 (int (sub inner (fx+ plus 1) (len inner)))))
+         (addr (u64-add (rd-u64 r64 reg) (u64-of disp))))
+    (if (not (fx= (car addr) (car off-base)))
+      (error "hstu-sem: unmapped CSR load (guard bypassed!)")
+      (let* ((d (fx- (cdr addr) (cdr off-base)))
+             (idx (fx/ d 4)))
+        (if (or (fx< d 0) (not (fx= (fxand d 3) 0)) (fx>= idx (len offs)))
+          (error "hstu-sem: OOB CSR load (guard bypassed!)")
+          (fxand (at offs idx) 4294967295))))))
+
+;; Evaluates HSTU PTX guard prologue statements, returning 'ok, 'trap, or 'ret.
+(def- eval-hstu-stmts ((stmts (list str)) (r32 (map str i64)) (r64 (map str (pair i64 i64)))
+                       (rf (map str f64)) (rp (map str bool)) (off-base (pair i64 i64)) (offs i32-vec)) -> sym
+  (if (null stmts)
+    'ok
+    (let ((st (car stmts))
+          (rest (cdr stmts)))
+      (cond
+        ((s/starts-with st "@")
+         (let* ((sp (string-find st " " 0))
+                (ptok (sub st 1 sp))
+                (body (s/trim (sub st (fx+ sp 1) (len st))))
+                (pv (map-get-or rp ptok nil)))
+           (cond
+             ((not pv) (eval-hstu-stmts rest r32 r64 rf rp off-base offs))
+             ((equal body "trap") 'trap)
+             ((equal body "ret") 'ret)
+             (t (eval-hstu-stmts (cons body rest) r32 r64 rf rp off-base offs)))))
+        (t
+         (let* ((sp (string-find st " " 0))
+                (op (if (fx< sp 0) st (sub st 0 sp)))
+                (ops (if (fx< sp 0) nil (split-ops (sub st (fx+ sp 1) (len st))))))
+           (cond
+             ((equal op "ld.param.u64")
+              (let ((pn (sub (at ops 1) 1 (fx- (len (at ops 1)) 1))))
+                (eval-hstu-stmts rest r32 (put r64 (at ops 0) (map-get-or r64 pn (u64-mk 0 0))) rf rp off-base offs)))
+             ((equal op "ld.param.u32")
+              (let ((pn (sub (at ops 1) 1 (fx- (len (at ops 1)) 1))))
+                (eval-hstu-stmts rest (put r32 (at ops 0) (map-get-or r32 pn 0)) r64 rf rp off-base offs)))
+             ((equal op "ld.param.f32")
+              (let ((pn (sub (at ops 1) 1 (fx- (len (at ops 1)) 1))))
+                (eval-hstu-stmts rest r32 r64 (put rf (at ops 0) (map-get-or rf pn 0.0)) rp off-base offs)))
+             ((equal op "mov.u32")
+              (eval-hstu-stmts rest (put r32 (at ops 0) (rd-u32 r32 (at ops 1))) r64 rf rp off-base offs))
+             ((equal op "add.u32")
+              (eval-hstu-stmts rest (put r32 (at ops 0) (fxand (fx+ (rd-u32 r32 (at ops 1)) (rd-u32 r32 (at ops 2))) 4294967295)) r64 rf rp off-base offs))
+             ((equal op "sub.u32")
+              (eval-hstu-stmts rest (put r32 (at ops 0) (fxand (fx- (rd-u32 r32 (at ops 1)) (rd-u32 r32 (at ops 2))) 4294967295)) r64 rf rp off-base offs))
+             ((equal op "mul.lo.u32")
+              (eval-hstu-stmts rest (put r32 (at ops 0) (fxand (fx* (rd-u32 r32 (at ops 1)) (rd-u32 r32 (at ops 2))) 4294967295)) r64 rf rp off-base offs))
+             ((equal op "shl.b32")
+              (eval-hstu-stmts rest (put r32 (at ops 0) (fxand (fxshl (rd-u32 r32 (at ops 1)) (rd-u32 r32 (at ops 2))) 4294967295)) r64 rf rp off-base offs))
+             ((equal op "shr.u32")
+              (eval-hstu-stmts rest (put r32 (at ops 0) (fxshr (rd-u32 r32 (at ops 1)) (rd-u32 r32 (at ops 2)))) r64 rf rp off-base offs))
+             ((equal op "min.u32")
+              (let ((a (rd-u32 r32 (at ops 1))) (b (rd-u32 r32 (at ops 2))))
+                (eval-hstu-stmts rest (put r32 (at ops 0) (if (fx< a b) a b)) r64 rf rp off-base offs)))
+             ((equal op "selp.u32")
+              (let ((v (if (map-get-or rp (at ops 3) nil) (rd-u32 r32 (at ops 1)) (rd-u32 r32 (at ops 2)))))
+                (eval-hstu-stmts rest (put r32 (at ops 0) v) r64 rf rp off-base offs)))
+             ((equal op "cvt.u64.u32")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-mk 0 (rd-u32 r32 (at ops 1)))) rf rp off-base offs))
+             ((equal op "mul.wide.u32")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-mul32 (rd-u32 r32 (at ops 1)) (rd-u32 r32 (at ops 2)))) rf rp off-base offs))
+             ((equal op "mul.lo.u64")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-mul-lo (rd-u64 r64 (at ops 1)) (rd-u64 r64 (at ops 2)))) rf rp off-base offs))
+             ((equal op "mul.hi.u64")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-mul-hi (rd-u64 r64 (at ops 1)) (rd-u64 r64 (at ops 2)))) rf rp off-base offs))
+             ((equal op "add.u64")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-add (rd-u64 r64 (at ops 1)) (rd-u64 r64 (at ops 2)))) rf rp off-base offs))
+             ((equal op "shl.b64")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-shl (rd-u64 r64 (at ops 1)) (rd-u32 r32 (at ops 2)))) rf rp off-base offs))
+             ((equal op "shr.u64")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-shr (rd-u64 r64 (at ops 1)) (rd-u32 r32 (at ops 2)))) rf rp off-base offs))
+             ((equal op "or.b64")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-or (rd-u64 r64 (at ops 1)) (rd-u64 r64 (at ops 2)))) rf rp off-base offs))
+             ((equal op "and.b64")
+              (eval-hstu-stmts rest r32 (put r64 (at ops 0) (u64-and (rd-u64 r64 (at ops 1)) (rd-u64 r64 (at ops 2)))) rf rp off-base offs))
+             ((equal op "and.pred")
+              (eval-hstu-stmts rest r32 r64 rf (put rp (at ops 0) (and (map-get-or rp (at ops 1) nil) (map-get-or rp (at ops 2) nil))) off-base offs))
+             ((equal op "sub.rn.f32")
+              (eval-hstu-stmts rest r32 r64 (put rf (at ops 0) (f64- (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2)))) rp off-base offs))
+             ((equal op "ld.global.nc.s32")
+              (let ((v (ld-csr-off r64 off-base offs (at ops 1))))
+                (eval-hstu-stmts rest (put r32 (at ops 0) v) r64 rf rp off-base offs)))
+             ((s/starts-with op "setp.")
+              (let ((v (if (s/contains op ".f32")
+                         (cmp-f32 op (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2)))
+                         (cmp-int op r32 r64 (at ops 1) (at ops 2)))))
+                (eval-hstu-stmts rest r32 r64 rf (put rp (at ops 0) v) off-base offs)))
+             (t (error (cat "hstu-sem: unsupported op " op))))))))))
+
+;; Evaluates the emitted Stage-B SiLU block from ptx on (s0, scale, p-val), returning f64 result.
+(def- eval-hstu-silu-ptx ((ptx str) (s0 f64) (scale f64) (p-val bool)) -> f64
+  (let* ((start (string-find ptx "mul.rn.f32 %f_p0, %s0, %f_scale;" 0))
+         (end (string-find ptx "selp.f32 %f_p0, %f_p0, 0f00000000, %p_val;" start))
+         (end2 (string-find ptx "\n" end))
+         (block (sub ptx start end2))
+         (stmts (reverse (push-semis (s/split-str (string-join (s/split-lines block) ";") ";") nil)))
+         (rf0 (put (put (make-map) "%s0" s0) "%f_scale" scale))
+         (rp0 (put (make-map) "%p_val" p-val)))
+    (eval-silu-stmts stmts rf0 rp0)))
+
+;; Simulates f32 rounding/overflow for SiLU evaluator.
+(def- to-f32-sim ((x f64)) -> f64
+  (cond ((not (f64= x x)) x)
+        ((f64> x 3.4028234663852886e38) (f64/ 1.0 0.0))
+        ((f64< x -3.4028234663852886e38) (f64/ -1.0 0.0))
+        (t x)))
+
+;; Steps emitted SiLU statements on f32 register map rf and pred map rp.
+(def- eval-silu-stmts ((stmts (list str)) (rf (map str f64)) (rp (map str bool))) -> f64
+  (if (null stmts) (map-get-or rf "%f_p0" 0.0)
+    (let* ((st (car stmts)) (rest (cdr stmts))
+           (sp (string-find st " " 0))
+           (op (sub st 0 sp))
+           (ops (split-ops (sub st (fx+ sp 1) (len st)))))
+      (cond
+        ((equal op "mul.rn.f32")
+         (eval-silu-stmts rest (put rf (at ops 0) (to-f32-sim (f64* (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))) rp))
+        ((equal op "add.rn.f32")
+         (eval-silu-stmts rest (put rf (at ops 0) (to-f32-sim (f64+ (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))) rp))
+        ((equal op "setp.le.f32")
+         (eval-silu-stmts rest rf (put rp (at ops 0) (cmp-f32 op (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2))))))
+        ((equal op "selp.f32")
+         (let ((v (if (map-get-or rp (at ops 3) nil) (rd-f32 rf (at ops 1)) (rd-f32 rf (at ops 2)))))
+           (eval-silu-stmts rest (put rf (at ops 0) v) rp)))
+        ((equal op "ex2.approx.f32")
+         (let* ((a (rd-f32 rf (at ops 1)))
+                (v (cond ((not (f64= a a)) a)
+                         ((f64> a 128.0) (f64/ 1.0 0.0))
+                         ((f64< a -150.0) 0.0)
+                         (t (to-f32-sim (mp/exp (f64* a 0.6931471805599453)))))))
+           (eval-silu-stmts rest (put rf (at ops 0) v) rp)))
+        ((equal op "rcp.approx.f32")
+         (let* ((a (rd-f32 rf (at ops 1)))
+                (v (cond ((not (f64= a a)) a)
+                         ((not (f64= (f64- a a) 0.0)) 0.0)
+                         (t (to-f32-sim (f64/ 1.0 a))))))
+           (eval-silu-stmts rest (put rf (at ops 0) v) rp)))
+        (t (error (cat "hstu-silu-sem: unsupported op " op)))))))
+
+;; Builds default valid launch state maps (r32, r64, rf) for a Hopper Flash-HSTU kernel.
+(def- mk-hstu-env ((d i64) (blk i64)) -> (list any)
+  (let* ((n (fx* 4 d))
+         (r32 (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "%ntid.x" blk) "%ntid.y" 1) "%ntid.z" 1)
+                  "%nctaid.x" 1) "%nctaid.y" 1) "%nctaid.z" 1)
+                  "%ctaid.x" 0) "%ctaid.y" 0) "%ctaid.z" 0)
+                  "p_b" 1) "p_h" 1) "p_total_tokens" 4) "p_max_seq" 4))
+         (r32b (put (put r32 "p_d" d) "p_causal" 1))
+         (r64 (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "p_q" (u64-mk 0 1048576)) "p_q_len" (u64-of n))
+                  "p_k" (u64-mk 0 2097152)) "p_k_len" (u64-of n))
+                  "p_v" (u64-mk 0 3145728)) "p_v_len" (u64-of n))
+                  "p_offsets" (u64-mk 0 4194304)) "p_offsets_len" (u64-of 2))
+                  "p_out" (u64-mk 0 5242880)) "p_out_len" (u64-of n)))
+         (rf (put (put (make-map) "p_scale" 0.125) "p_inv_norm" 0.25)))
+    (list r32b r64 rf)))
+
+;; Runs one semantic guard case on stmts and checks outcome == exp ('ok, 'trap, or 'ret).
+(def- run-hstu-guard-case ((label str) (stmts (list str)) (r32 (map str i64)) (r64 (map str (pair i64 i64)))
+                           (rf (map str f64)) (offs i32-vec) (exp sym)) -> bool
+  (let ((got (eval-hstu-stmts stmts r32 r64 rf (make-map) (map-get-or r64 "p_offsets" (u64-mk 0 0)) offs)))
+    (check (cat label ": expected " (str exp) " got " (str got)) (eq got exp))))
+
+;; Runs all semantic guard cases for one HSTU kernel PTX.
+(def- check-hstu-guard-matrix ((tag str) (ptx str) (d i64) (blk i64) (eb i64)) -> bool
+  (let* ((stmts (hstu-prologue-stmts (s/split-lines ptx) nil "mov.u32 %smem_base" nil))
+         (env (mk-hstu-env d blk))
+         (r32 (at env 0)) (r64 (at env 1)) (rf (at env 2))
+         (offs (put (put (i32-vec-make 2 0) 0 0) 1 4))
+         (wrap-p (u64-mk 4294967295 4294967280))
+         (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)))
+    (run-hstu-guard-case (cat tag " valid") stmts r32 r64 rf offs 'ok)
+    ;; All 5 NULL pointer traps
+    (run-hstu-guard-case (cat tag " null q") stmts r32 (put r64 "p_q" (u64-mk 0 0)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " null k") stmts r32 (put r64 "p_k" (u64-mk 0 0)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " null v") stmts r32 (put r64 "p_v" (u64-mk 0 0)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " null off") stmts r32 (put r64 "p_offsets" (u64-mk 0 0)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " null out") stmts r32 (put r64 "p_out" (u64-mk 0 0)) rf offs 'trap)
+    ;; All 5 64-bit ptr+len wraparound traps
+    (run-hstu-guard-case (cat tag " wrap q") stmts r32 (put r64 "p_q" wrap-p) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " wrap k") stmts r32 (put r64 "p_k" wrap-p) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " wrap v") stmts r32 (put r64 "p_v" wrap-p) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " wrap off") stmts r32 (put r64 "p_offsets" (u64-mk 4294967295 4294967292)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " wrap out") stmts r32 (put r64 "p_out" wrap-p) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " wrap alias") stmts r32 (put (put r64 "p_q" wrap-p) "p_out" wrap-p) rf offs 'trap)
+    ;; All 4 output aliasing traps + alignment + short slices
+    (run-hstu-guard-case (cat tag " alias q") stmts r32 (put r64 "p_out" (u64-mk 0 1048576)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " alias k") stmts r32 (put r64 "p_out" (u64-mk 0 2097152)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " alias v") stmts r32 (put r64 "p_out" (u64-mk 0 3145728)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " alias off") stmts r32 (put r64 "p_out" (u64-mk 0 4194304)) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " unalign out") stmts r32 (put r64 "p_out" (u64-mk 0 5242882)) rf offs 'trap)
+    (if (fx= eb 2) (run-hstu-guard-case (cat tag " unalign q") stmts r32 (put r64 "p_q" (u64-mk 0 1048577)) rf offs 'trap) t)
+    (run-hstu-guard-case (cat tag " short q") stmts r32 (put r64 "p_q_len" (u64-of (fx- (fx* 4 d) 1))) rf offs 'trap)
+    (run-hstu-guard-case (cat tag " short out") stmts r32 (put r64 "p_out_len" (u64-of (fx- (fx* 4 d) 1))) rf offs 'trap)
+    ;; Scalar, grid, and CSR offset traps
+    (run-hstu-guard-case (cat tag " bad ntid.x") stmts (put r32 "%ntid.x" 64) r64 rf offs 'trap)
+    (run-hstu-guard-case (cat tag " bad nctaid.x") stmts (put r32 "%nctaid.x" 2) r64 rf offs 'trap)
+    (run-hstu-guard-case (cat tag " NaN scale") stmts r32 r64 (put rf "p_scale" nan) offs 'trap)
+    (run-hstu-guard-case (cat tag " Inf inv_norm") stmts r32 r64 (put rf "p_inv_norm" inf) offs 'trap)
+    (run-hstu-guard-case (cat tag " bad off0") stmts r32 r64 rf (put (put (i32-vec-make 2 0) 0 1) 1 4) 'trap)
+    (run-hstu-guard-case (cat tag " bad offB") stmts r32 r64 rf (put (put (i32-vec-make 2 0) 0 0) 1 3) 'trap)
+    (run-hstu-guard-case (cat tag " reversed off") stmts (put (put r32 "p_b" 2) "%nctaid.z" 2) (put r64 "p_offsets_len" (u64-of 3)) rf (put (put (put (i32-vec-make 3 0) 0 0) 1 5) 2 4) 'trap)
+    (run-hstu-guard-case (cat tag " seq>ms") stmts (put r32 "p_max_seq" 3) r64 rf offs 'trap)
+    (run-hstu-guard-case (cat tag " empty seq ret") stmts (put (put (put r32 "p_b" 2) "%nctaid.z" 2) "%ctaid.z" 1) (put r64 "p_offsets_len" (u64-of 3)) rf (put (put (put (i32-vec-make 3 0) 0 0) 1 4) 2 4) 'ret)
+    t))
+
+;; Gate 1e: GPU-free semantic PTX guard & SiLU(-Inf)/NaN verification across pipe + ws kernels.
+(def- gate1e-ptx-sem! () -> bool !io
+  (let ((p-bf64 (h90/hstu-sm90a-pipe-fwd-ptx 'bf16 64))
+        (p-fp8128 (h90/hstu-sm90a-pipe-fwd-ptx 'fp8_e4m3 128))
+        (p-ws64 (h90/hstu-sm90a-ws-fwd-ptx 'bf16))
+        (nan (f64/ 0.0 0.0)))
+    (check-hstu-guard-matrix "pipe_bf16_d64" p-bf64 64 128 2)
+    (check-hstu-guard-matrix "pipe_fp8_d128" p-fp8128 128 128 1)
+    (check-hstu-guard-matrix "ws_bf16_d64" p-ws64 64 256 2)
+    ;; Semantic SiLU(-Inf)=0.0, NaN propagation, causal mask, and normal value
+    (let ((v-ninf (eval-hstu-silu-ptx p-bf64 -1.0e38 10.0 t))
+          (v-ninf-ws (eval-hstu-silu-ptx p-ws64 -1.0e38 10.0 t))
+          (v-nan (eval-hstu-silu-ptx p-bf64 nan 1.0 t))
+          (v-mask (eval-hstu-silu-ptx p-bf64 nan 1.0 nil))
+          (v-norm (eval-hstu-silu-ptx p-bf64 1.0 1.0 t)))
+      (check (cat "SiLU(-Inf) pipe == 0.0, got " (str v-ninf)) (f64= v-ninf 0.0))
+      (check (cat "SiLU(-Inf) ws == 0.0, got " (str v-ninf-ws)) (f64= v-ninf-ws 0.0))
+      (check "SiLU(NaN) propagates NaN" (not (f64= v-nan v-nan)))
+      (check "causal-masked NaN zeroes to 0.0" (f64= v-mask 0.0))
+      (check "SiLU(1.0) in (0.73, 0.732)" (and (f64> v-norm 0.73) (f64< v-norm 0.732))))
+    (print "[PASS] Gate 1e: GPU-free semantic PTX guards (NULL/wrap/alias/CSR) & SiLU(-Inf)/NaN pins")
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live GPU Arch-Gate Safety (sm_80) & Full FP64 Parity (sm_90+ H100)
@@ -625,6 +1049,7 @@
                   (gate1a-caps!)
                   (gate1b-formal!)
                   (gate1cd-ptxas-sass! dir)
+                  (gate1e-ptx-sem!)
                   (gate2-gpu! dir)
                   0))))
     (sh/rm-rf dir)
