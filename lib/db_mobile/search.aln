@@ -991,10 +991,13 @@
              (term-ub (fx+ 20 tlen)))
         (seg-terms-bytes-upper tvec pvec (fx+ ti 1) nt nf (fx+ acc (fx+ term-ub post-ub))))))
 
-  ;; Conservative subadditive upper bound on `ADMF` v1 payload bytes contributed by segment `sg` (excl. 92B framing).
+  ;; Conservative subadditive upper bound on `ADMF` v1 payload bytes segment `sg` contributes to a merged output
+  ;; (excl. 92B framing); a merge drops tombstoned docs, so their doc records are not counted.
   (def- seg-admf-payload-upper ((sg SearchSeg) (nf i64)) -> i64
     (match sg
-      ((SegCompact bx) (sv/cseg-admf-payload-upper (compactsegbox-cs bx)))
+      ((SegCompact bx)
+       (let* ((cs (compactsegbox-cs bx)) (stride (fx+ 24 (fxand (fx+ (sv/compactseg-nf cs) 7) -8))))
+         (fx- (sv/cseg-admf-payload-upper cs) (fx* (fx- (sv/compactseg-nd cs) (sv/compactseg-live-n cs)) stride))))
       ((SegMat m)
        (let* ((ln (seg-live-count sg)) (stride (fx+ 24 (fxand (fx+ nf 7) -8)))
               (tvec (searchsegmat-terms m)) (nt (vec-len tvec))
