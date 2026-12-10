@@ -1,0 +1,954 @@
+;;; audio_rt.emit_x64_rt -- direct x86-64 AVX2/FMA runtime ABI emitters for `audio_rt.emit_x64`
+;;; (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md sections 2.1 and 2.2). Pure (--caps none --strict-types).
+;;; Emits all 9 zero-memory constant getters (`movabs rax` for 64-bit `_layout_hash`), the 4 non-FP
+;;; entries (`_prefault`, `_position`, `_table_set`, `_ring_push_n`, zero FP/VEX ops), the 3 FP setup
+;;; entries (`_init`, `_param_set`, `_bank_set`, with canonical MXCSR isolation + `vzeroupper`), and
+;;; shared inline runtime blocks (`emit-check-slab`, `emit-bump-stat`, `emit-apply-param-inline`,
+;;; `emit-bank-state-resets`, `emit-validate-bank-stage`, `emit-drain-inline`).
+(module audio_rt.emit_x64_rt
+  (export
+    MXCSR-OFF
+    bank-sched-base ro-pack-runtime-tables
+    emit-fp-prologue emit-fp-epilogue emit-nonfp-prologue emit-nonfp-epilogue
+    emit-getters emit-prefault emit-position emit-init emit-param-set emit-table-set emit-bank-set emit-ring-push-n
+    emit-check-slab emit-bump-stat emit-apply-param-inline emit-bank-state-resets emit-validate-bank-stage
+    emit-drain-inline)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.x64_enc :as enc)
+
+  ;; Fixed protected stack offset for saved caller `MXCSR` across all 5 FP-touching entries (`[rsp + 40]`).
+  (def MXCSR-OFF () -> i64 40)
+
+  ;; Resolve slab offset of region `rn`.
+  (def- slab-off ((p sc/Program) (rn str)) -> i64
+    (if-some (pl (lay/layout-find (sc/program-layout p) rn))
+      (lay/placed-offset pl)
+      (error (cat "emit_x64_rt: missing slab region " rn))))
+
+  ;; Split `p`'s 60-bit `layout-hash` into `(lo32 . hi32)`.
+  (def- layout-hash-halves ((p sc/Program)) -> (pair i64 i64)
+    (let ((h (lay/layout-hash (sc/program-layout p))))
+      (cons (fxand h 4294967295) (fxshr h 32))))
+
+  ;; Count steps with kind `SKBlock` or `SKControl`.
+  (def- count-periodic ((sts (list ir/Step)) (acc i64)) -> i64
+    (if (null sts) acc
+      (count-periodic (cdr sts)
+        (match (ir/step-kind (car sts)) ((ir/SKBlock _) (fx+ acc 1)) ((ir/SKControl _) (fx+ acc 1)) (_ acc)))))
+
+  ;; Starting `i32` index of bank runtime quadruples `[hp, fading, prog, has_pending]` inside `_adsp_sched`.
+  (def bank-sched-base ((p sc/Program)) -> i64
+    (fx+ 1 (fx+ (len (sc/program-delays p)) (count-periodic (ir/kernel-steps (sc/program-kernel p)) 0))))
+
+  ;; Lookup `ResetInit` for region `rn`.
+  (def- find-reset ((rs (list sc/ResetInit)) (rn str)) -> (? sc/ResetInit)
+    (cond ((null rs) nil) ((equal (sc/resetinit-region (car rs)) rn) (car rs)) (t (find-reset (cdr rs) rn))))
+
+  ;; Pack all `ResetInit` images into `rp` as `Lreset_<rn>`.
+  (def- pack-resets ((p sc/Program) (rs (list sc/ResetInit)) (rp enc/RoPool)) -> enc/RoPool
+    (if (null rs) rp
+      (let* ((ri (car rs))
+             (rn (sc/resetinit-region ri))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
+        (if (or (null r) (null (sc/resetinit-values ri)))
+          (pack-resets p (cdr rs) rp)
+          (pack-resets p (cdr rs) (enc/ro-add rp (cat "Lreset_" rn) 16
+                                              (enc/ro-pack-vals (ir/region-elem r) (sc/resetinit-values ri))))))))
+
+  ;; Pack non-empty `TableSpec` default arrays into `rp` as `Ltbl_def_<id>`.
+  (def- pack-tbl-defs ((ts (list sc/TableSpec)) (rp enc/RoPool)) -> enc/RoPool
+    (if (null ts) rp
+      (let ((tb (car ts)))
+        (if (null (sc/tablespec-defaults tb))
+          (pack-tbl-defs (cdr ts) rp)
+          (pack-tbl-defs (cdr ts) (enc/ro-add rp (cat "Ltbl_def_" (str (sc/tablespec-id tb))) 16
+                                              (enc/ro-pack-f32s (sc/tablespec-defaults tb))))))))
+
+  ;; Pack non-empty `BankSpec` default coefficient arrays into `rp` as `Lbk_def_<id>`.
+  (def- pack-bk-defs ((bs (list sc/BankSpec)) (rp enc/RoPool)) -> enc/RoPool
+    (if (null bs) rp
+      (let ((bk (car bs)))
+        (if (null (sc/bankspec-defaults bk))
+          (pack-bk-defs (cdr bs) rp)
+          (pack-bk-defs (cdr bs) (enc/ro-add rp (cat "Lbk_def_" (str (sc/bankspec-id bk))) 16
+                                             (enc/ro-pack-f32s (sc/bankspec-defaults bk))))))))
+
+  ;; Pack all `.rodata` tables (standard x64 constants + `KConst` + `Lparam_meta` + `Lbank_l2p_*` + resets + defaults).
+  (def ro-pack-runtime-tables ((p sc/Program)) -> enc/RoPool
+    (let* ((rp0 (enc/ro-pack-x64-consts (enc/ro-new)))
+           (rp1 (enc/ro-pack-const-inits p (sc/program-consts p) rp0))
+           (rp2 (enc/ro-pack-param-meta p rp1))
+           (rp3 (enc/ro-pack-bank-l2p (sc/program-banks p) rp2))
+           (rp4 (pack-resets p (sc/program-resets p) rp3))
+           (rp5 (pack-tbl-defs (sc/program-tables p) rp4)))
+      (pack-bk-defs (sc/program-banks p) rp5)))
+
+  ;; ---- Canonical System V AMD64 Prologues & Epilogues ----
+
+  ;; Emit standard frame prologue saving `rbp, rbx, r12..r15` in `[rsp+0..39]` (zero FP/VEX ops).
+  ;; `frame-bytes` must be a multiple of 16 (`>= 48`, `<= 4080`). Preserves all argument registers.
+  (def emit-nonfp-prologue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (let* ((b1 (enc/x-mov-rr (enc/x-push b (enc/RBP)) 1 (enc/RBP) (enc/RSP)))
+           (b2 (enc/x-alu-ri b1 5 1 (enc/RSP) frame-bytes))
+           (b3 (enc/x-mov-mr b2 1 (enc/RSP) 0 (enc/RBX)))
+           (b4 (enc/x-mov-mr b3 1 (enc/RSP) 8 (enc/R12)))
+           (b5 (enc/x-mov-mr b4 1 (enc/RSP) 16 (enc/R13)))
+           (b6 (enc/x-mov-mr b5 1 (enc/RSP) 24 (enc/R14))))
+      (enc/x-mov-mr b6 1 (enc/RSP) 32 (enc/R15))))
+
+  ;; Emit standard frame epilogue restoring `rbx, r12..r15, rbp` and returning (zero FP/VEX ops; preserves `eax`).
+  (def emit-nonfp-epilogue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (let* ((b1 (enc/x-mov-rm b 1 (enc/RBX) (enc/RSP) 0))
+           (b2 (enc/x-mov-rm b1 1 (enc/R12) (enc/RSP) 8))
+           (b3 (enc/x-mov-rm b2 1 (enc/R13) (enc/RSP) 16))
+           (b4 (enc/x-mov-rm b3 1 (enc/R14) (enc/RSP) 24))
+           (b5 (enc/x-mov-rm b4 1 (enc/R15) (enc/RSP) 32))
+           (b6 (enc/x-alu-ri b5 0 1 (enc/RSP) frame-bytes)))
+      (enc/x-ret (enc/x-pop b6 (enc/RBP)))))
+
+  ;; Emit FP-entry prologue: callee-saves + dominating canonical MXCSR setup (`0x1F80`) at `[rsp + 40]`.
+  ;; Preserves all incoming ABI arguments (`rdi, rsi, rdx, rcx, xmm0`). Clobbers only `eax`.
+  (def emit-fp-prologue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (let* ((b0 (emit-nonfp-prologue b frame-bytes))
+           (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+           (b2 (enc/x-vstmxcsr-m b1 (enc/RSP) (MXCSR-OFF)))
+           (b3 (enc/x-mov-rm b2 0 (enc/RAX) (enc/RSP) (MXCSR-OFF)))
+           (b4 (enc/x-alu-ri b3 4 0 (enc/RAX) 65472))               ;; and eax, 0xFFC0
+           (b5 (enc/x-alu-ri b4 7 0 (enc/RAX) 8064))                ;; cmp eax, 0x1F80
+           (b6 (enc/x-jcc b5 (enc/CC-E) l-ok))
+           (b7 (enc/x-vldmxcsr-rip b6 "Lx64_mxcsr_1f80")))
+      (enc/buf-def-lbl b7 l-ok)))
+
+  ;; Emit FP-entry epilogue: `vzeroupper` + unconditional `vldmxcsr [rsp + 40]` + callee-save restore + `ret`.
+  (def emit-fp-epilogue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (emit-nonfp-epilogue (enc/x-vldmxcsr-m (enc/x-vzeroupper b) (enc/RSP) (MXCSR-OFF)) frame-bytes))
+
+  ;; ---- Shared Inline Primitives (slab check, stat bump, param apply, zero/copy, bank validation) ----
+
+  ;; Emit slab NULL, alignment, magic (`0x50534441`), init (`1`), 64-bit `layout_hash`, and `slab_bytes` checks
+  ;; on `r-slab`; jumps to `l-err` on failure. Clobbers `rax`, `r10`.
+  (def emit-check-slab ((b enc/X64Buf) (p sc/Program) (r-slab i64) (l-err i64)) -> enc/X64Buf
+    (let* ((lay (sc/program-layout p))
+           (al (lay/layout-slab-align lay))
+           (sb (lay/layout-slab-bytes lay))
+           (lh (layout-hash-halves p))
+           (b1 (enc/x-jcc (enc/x-test-rr b 1 r-slab r-slab) (enc/CC-E) l-err))
+           (b2 (enc/x-jcc (enc/x-test-ri b1 1 r-slab (fx- al 1)) (enc/CC-NE) l-err))
+           ;; magic @ 0 == 0x50534441 (1347634241)
+           (b3 (enc/x-mov-rm b2 0 (enc/RAX) r-slab 0))
+           (b4 (enc/x-jcc (enc/x-alu-ri b3 7 0 (enc/RAX) 1347634241) (enc/CC-NE) l-err))
+           ;; init @ 4 == 1
+           (b5 (enc/x-mov-rm b4 0 (enc/RAX) r-slab 4))
+           (b6 (enc/x-jcc (enc/x-alu-ri b5 7 0 (enc/RAX) 1) (enc/CC-NE) l-err))
+           ;; layout_hash @ 8 == 64-bit lh
+           (b7 (enc/x-mov-rm b6 1 (enc/RAX) r-slab 8))
+           (b8 (enc/x-movabs b7 (enc/R10) (car lh) (cdr lh)))
+           (b9 (enc/x-jcc (enc/x-alu-rr b8 7 1 (enc/RAX) (enc/R10)) (enc/CC-NE) l-err))
+           ;; slab_size @ 16 == sb
+           (b10 (enc/x-mov-rm b9 0 (enc/RAX) r-slab 16)))
+      (enc/x-jcc (enc/x-alu-ri b10 7 0 (enc/RAX) sb) (enc/CC-NE) l-err)))
+
+  ;; Emit `_adsp_stats[idx] += r64[r-delta]` on `r-slab`. Clobbers `rax`.
+  (def emit-bump-stat ((b enc/X64Buf) (p sc/Program) (r-slab i64) (idx i64) (r-delta i64)) -> enc/X64Buf
+    (let* ((off (fx+ (slab-off p (sc/program-stats p)) (fx* idx 8)))
+           (b1 (enc/x-mov-rm b 1 (enc/RAX) r-slab off))
+           (b2 (enc/x-alu-rr b1 0 1 (enc/RAX) r-delta)))
+      (enc/x-mov-mr b2 1 r-slab off (enc/RAX))))
+
+  ;; Emit zeroing of `nbytes` (multiple of 2) starting at `[r-slab + dst-off]`. Clobbers `rax, rcx, rdx`.
+  (def- emit-zero-span ((b enc/X64Buf) (r-slab i64) (dst-off i64) (nbytes i64)) -> enc/X64Buf
+    (if (fx<= nbytes 0) b
+      (let* ((step (if (fx= (fxand nbytes 3) 0) 4 2))
+             (b1 (enc/x-lea-rm b (enc/RCX) r-slab dst-off))
+             (b2 (enc/x-mov-ri32 b1 0 (enc/RDX) nbytes))
+             (b3 (enc/x-alu-rr b2 6 0 (enc/RAX) (enc/RAX)))
+             (lt-p (enc/buf-new-lbl b3)) (lt (car lt-p)) (b4 (cdr lt-p))
+             (b5 (enc/x-alu-ri (enc/buf-def-lbl b4 lt) 5 1 (enc/RDX) step))
+             (b6 (if (fx= step 4)
+                   (enc/x-mov-sibr b5 0 (enc/RCX) (enc/RDX) 1 0 (enc/RAX))
+                   (enc/x-mov-sibr16 b5 (enc/RCX) (enc/RDX) 1 0 (enc/RAX)))))
+        (enc/x-jcc (enc/x-test-rr b6 1 (enc/RDX) (enc/RDX)) (enc/CC-NE) lt))))
+
+  ;; Copy `nbytes` (multiple of 2) from `.rodata` symbol `sym` into `[r-slab + dst-off]`. Clobbers `rax, rcx, rdx, r10`.
+  (def- emit-copy-rodata ((b enc/X64Buf) (r-slab i64) (dst-off i64) (sym str) (nbytes i64)) -> enc/X64Buf
+    (if (fx<= nbytes 0) b
+      (let* ((step (if (fx= (fxand nbytes 3) 0) 4 2))
+             (b1 (enc/x-lea-rip b (enc/R10) sym))
+             (b2 (enc/x-lea-rm b1 (enc/RCX) r-slab dst-off))
+             (b3 (enc/x-mov-ri32 b2 0 (enc/RDX) nbytes))
+             (lt-p (enc/buf-new-lbl b3)) (lt (car lt-p)) (b4 (cdr lt-p))
+             (b5 (enc/x-alu-ri (enc/buf-def-lbl b4 lt) 5 1 (enc/RDX) step))
+             (b6 (if (fx= step 4)
+                   (enc/x-mov-sibr (enc/x-mov-rsib b5 0 (enc/RAX) (enc/R10) (enc/RDX) 1 0) 0 (enc/RCX) (enc/RDX) 1 0 (enc/RAX))
+                   (enc/x-mov-sibr16 (enc/x-movsx-r16-rsib b5 (enc/RAX) (enc/R10) (enc/RDX) 1 0) (enc/RCX) (enc/RDX) 1 0 (enc/RAX)))))
+        (enc/x-jcc (enc/x-test-rr b6 1 (enc/RDX) (enc/RDX)) (enc/CC-NE) lt))))
+
+  ;; Reset a list of bank state region names (`zero` + optional `Lreset_<rn>`). Clobbers `rax, rcx, rdx, r10`.
+  (def emit-bank-state-resets ((b enc/X64Buf) (p sc/Program) (r-slab i64) (rns (list str))) -> enc/X64Buf
+    (if (null rns) b
+      (let* ((rn (car rns))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
+        (if (null r) (emit-bank-state-resets b p r-slab (cdr rns))
+          (let* ((off (slab-off p rn))
+                 (nb (ir/region-bytes r))
+                 (b1 (emit-zero-span b r-slab off nb))
+                 (ri (find-reset (sc/program-resets p) rn))
+                 (b2 (if (or (null ri) (null (sc/resetinit-values ri))) b1
+                       (emit-copy-rodata b1 r-slab off (cat "Lreset_" rn)
+                                         (fx* (len (sc/resetinit-values ri)) (ir/elem-bytes (ir/region-elem r)))))))
+            (emit-bank-state-resets b2 p r-slab (cdr rns)))))))
+
+  ;; Emit O(1) parameter clamp & store using `Lparam_meta`: `r-id` (u32), `xmm[r-val]` (f64), `r-slab`.
+  ;; Zero-extends `r-id` before 64-bit indexing; branches to `l-bad` if `id >= np`. Clobbers `rax, rcx, rdx, xmm1..xmm4`.
+  (def emit-apply-param-inline ((b enc/X64Buf) (p sc/Program) (r-slab i64) (r-id i64) (r-val i64) (l-bad i64))
+      -> enc/X64Buf
+    (let ((np (len (sc/program-params p))))
+      (if (fx= np 0) (enc/x-jmp b l-bad)
+        (let* ((b1 (enc/x-mov-rr b 0 (enc/RAX) r-id))               ;; zero-extend u32 id -> rax
+               (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/RAX) np) (enc/CC-AE) l-bad))
+               (b3 (enc/x-shift-ri b2 4 1 (enc/RAX) 5))             ;; rax = id * 32
+               (b4 (enc/x-alu-rr (enc/x-lea-rip b3 (enc/RCX) "Lparam_meta") 0 1 (enc/RCX) (enc/RAX)))
+               ;; `xmm1 = lo`, `xmm2 = hi`, `xmm3 = def`, `eax = slab_off`, `edx = f32_p`
+               (b5 (enc/x-vmov-rm b4 8 1 (enc/RCX) 0))
+               (b6 (enc/x-vmov-rm b5 8 2 (enc/RCX) 8))
+               (b7 (enc/x-vmov-rm b6 8 3 (enc/RCX) 16))
+               (b8 (enc/x-mov-rm b7 0 (enc/RAX) (enc/RCX) 24))
+               (b9 (enc/x-mov-rm b8 0 (enc/RDX) (enc/RCX) 28))
+               ;; If `r-val` is NaN -> `def` (`xmm3`): `vcmpsd xmm4, r-val, r-val, EQ_OQ; vblendvpd xmm3, xmm3, r-val, xmm4`
+               (b10 (enc/x-vblendv-rr (enc/x-vcmp-rr b9 3 4 r-val r-val (enc/CMP-EQ-OQ)) t 3 3 r-val 4))
+               ;; Clamp `< lo`: `vcmpsd xmm4, xmm3, xmm1, LT_OQ; vblendvpd xmm3, xmm3, xmm1, xmm4`
+               (b11 (enc/x-vblendv-rr (enc/x-vcmp-rr b10 3 4 3 1 (enc/CMP-LT-OQ)) t 3 3 1 4))
+               ;; Clamp `> hi`: `vcmpsd xmm4, xmm2, xmm3, LT_OQ; vblendvpd xmm3, xmm3, xmm2, xmm4`
+               (b12 (enc/x-vblendv-rr (enc/x-vcmp-rr b11 3 4 2 3 (enc/CMP-LT-OQ)) t 3 3 2 4))
+               (lf-p (enc/buf-new-lbl b12)) (l-f64 (car lf-p)) (b13 (cdr lf-p))
+               (ld-p (enc/buf-new-lbl b13)) (l-dn (car ld-p)) (b14 (cdr ld-p))
+               (b15 (enc/x-jcc (enc/x-test-rr b14 0 (enc/RDX) (enc/RDX)) (enc/CC-E) l-f64))
+               (b16 (enc/x-vmov-sibr (enc/x-vcvtsd2ss b15 3 3 3) 4 r-slab (enc/RAX) 1 0 3))
+               (b17 (enc/buf-def-lbl (enc/x-jmp b16 l-dn) l-f64))
+               (b18 (enc/x-vmov-sibr b17 8 r-slab (enc/RAX) 1 0 3)))
+          (enc/buf-def-lbl b18 l-dn)))))
+
+  ;; Emit bank stability validation over staged slab `f32` coefficients for bank `bk` (`r-slab`).
+  ;; Branches to `l-fail` if magnitude bound or biquad Schur-Cohn margin fails. Clobbers `rax, rcx, rdx, r10, r11, xmm0..xmm5`.
+  (def emit-validate-bank-stage ((b enc/X64Buf) (p sc/Program) (bk sc/BankSpec) (r-slab i64) (l-fail i64)) -> enc/X64Buf
+    (let* ((id (str (sc/bankspec-id bk)))
+           (sz (sc/bankspec-size bk))
+           (soff (slab-off p (sc/bankspec-stage bk)))
+           (mb-bits (fe/f32-bits (sc/bankspec-mag-bound bk)))
+           (mg-bits (fe/f32-bits (sc/bankspec-margin bk)))
+           (b1 (enc/x-lea-rm b (enc/R10) r-slab soff))
+           (b2 (enc/x-vmovd-xr (enc/x-mov-ri32 b1 0 (enc/RAX) mb-bits) 2 (enc/RAX))) ;; xmm2 = mag_bound
+           (b3 (enc/x-alu-rr b2 6 0 (enc/RCX) (enc/RCX)))                            ;; rcx = i = 0
+           (lm-p (enc/buf-new-lbl b3)) (lm (car lm-p)) (b4 (cdr lm-p))
+           (b5 (enc/x-vmov-rsib (enc/buf-def-lbl b4 lm) 4 0 (enc/R10) (enc/RCX) 4 0))
+           (b6 (enc/x-vint-rip b5 1 219 0 0 "Lx64_abs_f32"))                         ;; |stage[i]|
+           ;; Fail if `|c| > mb` OR `|c|` is NaN (`ja l-fail; jp l-fail`)!
+           (b7 (enc/x-jcc (enc/x-jcc (enc/x-vucomi-rr b6 0 0 2) (enc/CC-A) l-fail) (enc/CC-P) l-fail))
+           (b8 (enc/x-alu-ri b7 0 0 (enc/RCX) 1))
+           (b9 (enc/x-jcc (enc/x-alu-ri b8 7 0 (enc/RCX) sz) (enc/CC-B) lm)))
+      (if (not (sc/bankspec-biquad-p bk)) b9
+        (let* ((b10 (enc/x-lea-rip b9 (enc/R11) (cat "Lbank_l2p_" id)))
+               (b11 (enc/x-vmovd-xr (enc/x-mov-ri32 b10 0 (enc/RAX) 1065353216) 3 (enc/RAX))) ;; xmm3 = 1.0f
+               (b12 (enc/x-vmovd-xr (enc/x-mov-ri32 b11 0 (enc/RAX) mg-bits) 4 (enc/RAX)))    ;; xmm4 = margin
+               (b13 (enc/x-vfp-rr b12 2 92 5 3 4))                                            ;; xmm5 = 1.0f - margin
+               (b14 (enc/x-alu-rr b13 6 0 (enc/RCX) (enc/RCX)))
+               (lb-p (enc/buf-new-lbl b14)) (lb (car lb-p)) (b15 (cdr lb-p))
+               (b16 (enc/buf-def-lbl b15 lb))
+               ;; `a1 = stage[l2p[s+3]]`, `a2 = stage[l2p[s+4]]`
+               (b17 (enc/x-mov-rsib b16 0 (enc/RAX) (enc/R11) (enc/RCX) 4 12))
+               (b18 (enc/x-vmov-rsib b17 4 0 (enc/R10) (enc/RAX) 4 0))
+               (b19 (enc/x-mov-rsib b18 0 (enc/RAX) (enc/R11) (enc/RCX) 4 16))
+               (b20 (enc/x-vmov-rsib b19 4 1 (enc/R10) (enc/RAX) 4 0))
+               ;; `!(|a2| < lim2)` -> `jae l-fail; jp l-fail`
+               (b21 (enc/x-vint-rip b20 1 219 2 1 "Lx64_abs_f32"))
+               (b22 (enc/x-jcc (enc/x-jcc (enc/x-vucomi-rr b21 0 2 5) (enc/CC-AE) l-fail) (enc/CC-P) l-fail))
+               ;; `lim1 = (1.0f + a2) - margin`; `!(|a1| < lim1)` -> `jae l-fail; jp l-fail`
+               (b23 (enc/x-vfp-rr (enc/x-vfp-rr b22 2 88 2 3 1) 2 92 2 2 4))
+               (b24 (enc/x-vint-rip b23 1 219 0 0 "Lx64_abs_f32"))
+               (b25 (enc/x-jcc (enc/x-jcc (enc/x-vucomi-rr b24 0 0 2) (enc/CC-AE) l-fail) (enc/CC-P) l-fail))
+               (b26 (enc/x-alu-ri b25 0 0 (enc/RCX) 5)))
+          (enc/x-jcc (enc/x-alu-ri b26 7 0 (enc/RCX) sz) (enc/CC-B) lb)))))
+
+  ;; ---- 9 Zero-Memory Leaf Getters ----
+
+  ;; Emit a `u32` constant getter `mov eax, val; ret`.
+  (def- getter-u32 ((val i64)) -> enc/X64Buf
+    (enc/x-ret (enc/x-mov-ri32 (enc/buf-new) 0 (enc/RAX) val)))
+
+  ;; Emit a 64-bit constant getter `movabs rax, imm64; ret`.
+  (def- getter-u64 ((pr (pair i64 i64))) -> enc/X64Buf
+    (enc/x-ret (enc/x-movabs (enc/buf-new) (enc/RAX) (car pr) (cdr pr))))
+
+  ;; Build `(list (pair suffix X64Buf))` for all 9 leaf ABI getters.
+  (def emit-getters ((p sc/Program)) -> (list (pair str enc/X64Buf))
+    (let* ((k (sc/program-kernel p))
+           (lay (sc/program-layout p)))
+      (list (cons "_abi_version" (getter-u32 (sc/ABI-VERSION)))
+            (cons "_layout_hash" (getter-u64 (layout-hash-halves p)))
+            (cons "_slab_bytes" (getter-u32 (lay/layout-slab-bytes lay)))
+            (cons "_slab_align" (getter-u32 (lay/layout-slab-align lay)))
+            (cons "_max_frames" (getter-u32 (ir/kernel-max-frames k)))
+            (cons "_channels_in" (getter-u32 (ir/kernel-chans-in k)))
+            (cons "_channels_out" (getter-u32 (ir/kernel-chans-out k)))
+            (cons "_latency_frames" (getter-u32 (sc/program-latency p)))
+            (cons "_ring_capacity" (getter-u32 (fxshl 1 (ir/kernel-ring-log2 k)))))))
+
+  ;; ---- 4 Non-FP Control/Setup Entries (`_prefault`, `_position`, `_table_set`, `_ring_push_n`) ----
+
+  ;; Touch every 4 KiB page and final 2-byte word of `.rodata` symbol `sym` (`nb` bytes). Clobbers `rax, rcx, rdx`.
+  (def- emit-prefault-sym ((b enc/X64Buf) (sym str) (nb i64)) -> enc/X64Buf
+    (if (fx< nb 2) b
+      (let* ((b1 (enc/x-lea-rip b (enc/RCX) sym))
+             (b2 (enc/x-alu-rr b1 6 0 (enc/RDX) (enc/RDX)))
+             (lt-p (enc/buf-new-lbl b2)) (lt (car lt-p)) (b3 (cdr lt-p))
+             (b4 (enc/x-movsx-r16-rsib (enc/buf-def-lbl b3 lt) (enc/RAX) (enc/RCX) (enc/RDX) 1 0))
+             (b5 (enc/x-alu-ri b4 0 1 (enc/RDX) 4096))
+             (b6 (enc/x-jcc (enc/x-alu-ri b5 7 1 (enc/RDX) nb) (enc/CC-B) lt)))
+        (enc/x-movsx-r16-rm b6 (enc/RAX) (enc/RCX) (fx- nb 2)))))
+
+  ;; Emit 4 KiB page-touch loops over all `KConst` tables.
+  (def- emit-prefault-consts ((b enc/X64Buf) (p sc/Program) (cs (list sc/ConstInit))) -> enc/X64Buf
+    (if (null cs) b
+      (let* ((rn (sc/constinit-region (car cs)))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
+        (if (or (null r) (fx<= (ir/region-bytes r) 0))
+          (emit-prefault-consts b p (cdr cs))
+          (emit-prefault-consts (emit-prefault-sym b (cat "Lconst_" rn) (ir/region-bytes r)) p (cdr cs))))))
+
+  ;; Emit 4 KiB page-touch loops over `Lbank_l2p_*` tables.
+  (def- emit-prefault-l2p ((b enc/X64Buf) (bs (list sc/BankSpec))) -> enc/X64Buf
+    (if (null bs) b
+      (let ((bk (car bs)))
+        (emit-prefault-l2p (emit-prefault-sym b (cat "Lbank_l2p_" (str (sc/bankspec-id bk)))
+                                              (fx* (sc/bankspec-size bk) 4)) (cdr bs)))))
+
+  ;; Emit 4 KiB page-touch loops over `Lreset_*` images.
+  (def- emit-prefault-resets ((b enc/X64Buf) (p sc/Program) (rs (list sc/ResetInit))) -> enc/X64Buf
+    (if (null rs) b
+      (let* ((ri (car rs))
+             (rn (sc/resetinit-region ri))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
+        (if (or (null r) (null (sc/resetinit-values ri)))
+          (emit-prefault-resets b p (cdr rs))
+          (emit-prefault-resets
+            (emit-prefault-sym b (cat "Lreset_" rn)
+                               (fx* (len (sc/resetinit-values ri)) (ir/elem-bytes (ir/region-elem r))))
+            p (cdr rs))))))
+
+  ;; Emit `<p>_prefault(const void *slab) -> i32` (zero FP/VEX ops).
+  (def emit-prefault ((p sc/Program)) -> enc/X64Buf
+    (let* ((b0 (emit-nonfp-prologue (enc/buf-new) 48))
+           (le-p (enc/buf-new-lbl b0)) (l-err (car le-p)) (b1 (cdr le-p))
+           (lr-p (enc/buf-new-lbl b1)) (l-ret (car lr-p)) (b2 (cdr lr-p))
+           (b3 (emit-check-slab b2 p (enc/RDI) l-err))
+           (b4 (emit-prefault-consts b3 p (sc/program-consts p)))
+           (b5 (if (null (sc/program-params p)) b4
+                 (emit-prefault-sym b4 "Lparam_meta" (fx* (len (sc/program-params p)) 32))))
+           (b6 (emit-prefault-resets (emit-prefault-l2p b5 (sc/program-banks p)) p (sc/program-resets p)))
+           (b7 (enc/x-jmp (enc/x-alu-rr b6 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           (b8 (enc/x-mov-ri32 (enc/buf-def-lbl b7 l-err) 0 (enc/RAX) -1)))
+      (emit-nonfp-epilogue (enc/buf-def-lbl b8 l-ret) 48)))
+
+  ;; Emit `<p>_position(const void *slab, uint32_t *pos) -> i32` (zero FP/VEX ops).
+  (def emit-position ((p sc/Program)) -> enc/X64Buf
+    (let* ((b0 (emit-nonfp-prologue (enc/buf-new) 48))
+           (ls-p (enc/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
+           (la-p (enc/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
+           (lr-p (enc/buf-new-lbl b2)) (l-ret (car lr-p)) (b3 (cdr lr-p))
+           (b4 (emit-check-slab b3 p (enc/RDI) l-slab))
+           (b5 (enc/x-jcc (enc/x-test-rr b4 1 (enc/RSI) (enc/RSI)) (enc/CC-E) l-arg))
+           (b6 (enc/x-jcc (enc/x-test-ri b5 1 (enc/RSI) 3) (enc/CC-NE) l-arg))
+           (b7 (enc/x-mov-rm b6 0 (enc/RAX) (enc/RDI) 260))
+           (b8 (enc/x-mov-mr b7 0 (enc/RSI) 0 (enc/RAX)))
+           (b9 (enc/x-jmp (enc/x-alu-rr b8 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           (b10 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b9 l-slab) 0 (enc/RAX) -1) l-ret))
+           (b11 (enc/x-mov-ri32 (enc/buf-def-lbl b10 l-arg) 0 (enc/RAX) -2)))
+      (emit-nonfp-epilogue (enc/buf-def-lbl b11 l-ret) 48)))
+
+  ;; Emit dispatch cases for `table_set` (`rbx=slab, r12d=tid, r13=data, r14d=n`).
+  (def- emit-table-set-cases ((b enc/X64Buf) (p sc/Program) (ts (list sc/TableSpec))
+                              (l-ok i64) (l-arg i64)) -> enc/X64Buf
+    (if (null ts) (enc/x-jmp b l-arg)
+      (let* ((tb (car ts))
+             (tid (sc/tablespec-id tb))
+             (tlen (sc/tablespec-length tb))
+             (mir (sc/tablespec-mirror tb))
+             (toff (slab-off p (sc/tablespec-region tb)))
+             (ln-p (enc/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R12) tid) (enc/CC-NE) l-next))
+             (b3 (enc/x-jcc (enc/x-alu-ri b2 7 0 (enc/R14) tlen) (enc/CC-NE) l-arg))
+             (b4 (enc/x-lea-rm b3 (enc/RCX) (enc/RBX) toff))
+             (b5 (enc/x-mov-ri32 b4 0 (enc/RDX) (fx* tlen 4)))
+             (lc-p (enc/buf-new-lbl b5)) (lc (car lc-p)) (b6 (cdr lc-p))
+             (b7 (enc/x-alu-ri (enc/buf-def-lbl b6 lc) 5 1 (enc/RDX) 4))
+             (b8 (enc/x-mov-sibr (enc/x-mov-rsib b7 0 (enc/RAX) (enc/R13) (enc/RDX) 1 0) 0 (enc/RCX) (enc/RDX) 1 0 (enc/RAX)))
+             (b9 (enc/x-jcc (enc/x-test-rr b8 1 (enc/RDX) (enc/RDX)) (enc/CC-NE) lc))
+             (b10 (if (fx<= mir 0) b9
+                    (let* ((ba (enc/x-lea-rm b9 (enc/R10) (enc/RBX) (fx+ toff (fx* tlen 4))))
+                           (bb (enc/x-mov-ri32 ba 0 (enc/RDX) (fx* mir 4)))
+                           (lm-p (enc/buf-new-lbl bb)) (lm (car lm-p)) (bc (cdr lm-p))
+                           (bd (enc/x-alu-ri (enc/buf-def-lbl bc lm) 5 1 (enc/RDX) 4))
+                           (be (enc/x-mov-sibr (enc/x-mov-rsib bd 0 (enc/RAX) (enc/RCX) (enc/RDX) 1 0) 0 (enc/R10) (enc/RDX) 1 0 (enc/RAX))))
+                      (enc/x-jcc (enc/x-test-rr be 1 (enc/RDX) (enc/RDX)) (enc/CC-NE) lm))))
+             (b11 (enc/buf-def-lbl (enc/x-jmp b10 l-ok) l-next)))
+        (emit-table-set-cases b11 p (cdr ts) l-ok l-arg))))
+
+  ;; Emit `<p>_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n) -> i32` (zero FP/VEX ops).
+  (def emit-table-set ((p sc/Program)) -> enc/X64Buf
+    (let* ((b0 (emit-nonfp-prologue (enc/buf-new) 48))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI))
+                                                         0 (enc/R12) (enc/RSI))
+                                           1 (enc/R13) (enc/RDX))
+                             0 (enc/R14) (enc/RCX)))
+           (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
+           (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
+           (lo-p (enc/buf-new-lbl b3)) (l-ok (car lo-p)) (b4 (cdr lo-p))
+           (lr-p (enc/buf-new-lbl b4)) (l-ret (car lr-p)) (b5 (cdr lr-p))
+           (b6 (emit-check-slab b5 p (enc/RBX) l-slab))
+           (b7 (enc/x-jcc (enc/x-test-rr b6 1 (enc/R13) (enc/R13)) (enc/CC-E) l-arg))
+           (b8 (enc/x-jcc (enc/x-test-ri b7 1 (enc/R13) 3) (enc/CC-NE) l-arg))
+           (b9 (emit-table-set-cases b8 p (sc/program-tables p) l-ok l-arg))
+           (b10 (enc/x-jmp (enc/x-alu-rr (enc/buf-def-lbl b9 l-ok) 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           (b11 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b10 l-slab) 0 (enc/RAX) -1) l-ret))
+           (b12 (enc/x-mov-ri32 (enc/buf-def-lbl b11 l-arg) 0 (enc/RAX) -2)))
+      (emit-nonfp-epilogue (enc/buf-def-lbl b12 l-ret) 48)))
+
+  ;; ---- 3 FP Setup Entries (`_init`, `_param_set`, `_bank_set`) ----
+
+  ;; Emit allowed sample-rate checks (`r12d == rate -> l-ok`).
+  (def- emit-rate-checks ((b enc/X64Buf) (rates (list i64)) (l-ok i64)) -> enc/X64Buf
+    (if (null rates) b
+      (emit-rate-checks (enc/x-jcc (enc/x-alu-ri b 7 0 (enc/R12) (car rates)) (enc/CC-E) l-ok) (cdr rates) l-ok)))
+
+  ;; Emit all `ResetInit` copies during `_init` (`rbx = slab`).
+  (def- emit-init-resets ((b enc/X64Buf) (p sc/Program) (rs (list sc/ResetInit))) -> enc/X64Buf
+    (if (null rs) b
+      (let* ((ri (car rs))
+             (rn (sc/resetinit-region ri))
+             (r (ir/kernel-find-region (sc/program-kernel p) rn)))
+        (if (or (null r) (null (sc/resetinit-values ri)))
+          (emit-init-resets b p (cdr rs))
+          (emit-init-resets
+            (emit-copy-rodata b (enc/RBX) (slab-off p rn) (cat "Lreset_" rn)
+                              (fx* (len (sc/resetinit-values ri)) (ir/elem-bytes (ir/region-elem r))))
+            p (cdr rs))))))
+
+  ;; Emit O(1) default parameter loop over `Lparam_meta` during `_init` (`rbx = slab`).
+  (def- emit-init-params ((b enc/X64Buf) (p sc/Program)) -> enc/X64Buf
+    (let ((np (len (sc/program-params p))))
+      (if (fx= np 0) b
+        (let* ((b1 (enc/x-lea-rip b (enc/R10) "Lparam_meta"))
+               (b2 (enc/x-alu-rr b1 6 0 (enc/RCX) (enc/RCX)))
+               (lt-p (enc/buf-new-lbl b2)) (lt (car lt-p)) (b3 (cdr lt-p))
+               (lf-p (enc/buf-new-lbl b3)) (lf64 (car lf-p)) (b4 (cdr lf-p))
+               (ln-p (enc/buf-new-lbl b4)) (lnext (car ln-p)) (b5 (cdr ln-p))
+               (b6 (enc/x-mov-rr (enc/buf-def-lbl b5 lt) 1 (enc/RDX) (enc/RCX)))
+               (b7 (enc/x-alu-rr (enc/x-shift-ri b6 4 1 (enc/RDX) 5) 0 1 (enc/RDX) (enc/R10)))
+               (b8 (enc/x-vmov-rm b7 8 0 (enc/RDX) 16))
+               (b9 (enc/x-mov-rm b8 0 (enc/RAX) (enc/RDX) 24))
+               (b10 (enc/x-mov-rm b9 0 (enc/R11) (enc/RDX) 28))
+               (b11 (enc/x-jcc (enc/x-test-rr b10 0 (enc/R11) (enc/R11)) (enc/CC-E) lf64))
+               (b12 (enc/x-vmov-sibr (enc/x-vcvtsd2ss b11 1 0 0) 4 (enc/RBX) (enc/RAX) 1 0 1))
+               (b13 (enc/buf-def-lbl (enc/x-jmp b12 lnext) lf64))
+               (b14 (enc/x-vmov-sibr b13 8 (enc/RBX) (enc/RAX) 1 0 0))
+               (b15 (enc/x-alu-ri (enc/buf-def-lbl b14 lnext) 0 0 (enc/RCX) 1)))
+          (enc/x-jcc (enc/x-alu-ri b15 7 0 (enc/RCX) np) (enc/CC-B) lt)))))
+
+  ;; Emit default table copies + mirror tails during `_init` (`rbx = slab`).
+  (def- emit-init-tables ((b enc/X64Buf) (p sc/Program) (ts (list sc/TableSpec))) -> enc/X64Buf
+    (if (null ts) b
+      (let* ((tb (car ts)) (ds (sc/tablespec-defaults tb)))
+        (if (null ds) (emit-init-tables b p (cdr ts))
+          (let* ((toff (slab-off p (sc/tablespec-region tb)))
+                 (tlen (sc/tablespec-length tb))
+                 (mir (sc/tablespec-mirror tb))
+                 (b1 (emit-copy-rodata b (enc/RBX) toff (cat "Ltbl_def_" (str (sc/tablespec-id tb))) (fx* (len ds) 4)))
+                 (b2 (if (fx<= mir 0) b1
+                       (let* ((ba (enc/x-lea-rm b1 (enc/RCX) (enc/RBX) toff))
+                              (bb (enc/x-lea-rm ba (enc/R10) (enc/RBX) (fx+ toff (fx* tlen 4))))
+                              (bc (enc/x-mov-ri32 bb 0 (enc/RDX) (fx* mir 4)))
+                              (lm-p (enc/buf-new-lbl bc)) (lm (car lm-p)) (bd (cdr lm-p))
+                              (be (enc/x-alu-ri (enc/buf-def-lbl bd lm) 5 1 (enc/RDX) 4))
+                              (bf (enc/x-mov-sibr (enc/x-mov-rsib be 0 (enc/RAX) (enc/RCX) (enc/RDX) 1 0) 0 (enc/R10) (enc/RDX) 1 0 (enc/RAX))))
+                         (enc/x-jcc (enc/x-test-rr bf 1 (enc/RDX) (enc/RDX)) (enc/CC-NE) lm)))))
+            (emit-init-tables b2 p (cdr ts)))))))
+
+  ;; Emit default bank scatters via `Lbk_def_<id>` + `Lbank_l2p_<id>` during `_init` (`rbx = slab`).
+  (def- emit-init-banks ((b enc/X64Buf) (p sc/Program) (bs (list sc/BankSpec))) -> enc/X64Buf
+    (if (null bs) b
+      (let* ((bk (car bs)) (ds (sc/bankspec-defaults bk)))
+        (if (null ds) (emit-init-banks b p (cdr bs))
+          (let* ((id (str (sc/bankspec-id bk)))
+                 (aoff (slab-off p (sc/bankspec-active bk)))
+                 (b1 (enc/x-lea-rip b (enc/R10) (cat "Lbk_def_" id)))
+                 (b2 (enc/x-lea-rip b1 (enc/R11) (cat "Lbank_l2p_" id)))
+                 (b3 (enc/x-lea-rm b2 (enc/R13) (enc/RBX) aoff))
+                 (b4 (enc/x-alu-rr b3 6 0 (enc/RCX) (enc/RCX)))
+                 (lt-p (enc/buf-new-lbl b4)) (lt (car lt-p)) (b5 (cdr lt-p))
+                 (b6 (enc/x-mov-rsib (enc/buf-def-lbl b5 lt) 0 (enc/RAX) (enc/R10) (enc/RCX) 4 0))
+                 (b7 (enc/x-mov-rsib b6 0 (enc/RDX) (enc/R11) (enc/RCX) 4 0))
+                 (b8 (enc/x-mov-sibr b7 0 (enc/R13) (enc/RDX) 4 0 (enc/RAX)))
+                 (b9 (enc/x-alu-ri b8 0 0 (enc/RCX) 1))
+                 (b10 (enc/x-jcc (enc/x-alu-ri b9 7 0 (enc/RCX) (len ds)) (enc/CC-B) lt)))
+            (emit-init-banks b10 p (cdr bs)))))))
+
+  ;; Emit `<p>_init(void *slab, uint32_t sample_rate) -> i32` (with MXCSR isolation + `vzeroupper`).
+  (def emit-init ((p sc/Program)) -> enc/X64Buf
+    (let* ((lay (sc/program-layout p))
+           (al (lay/layout-slab-align lay))
+           (sb (lay/layout-slab-bytes lay))
+           (lh (layout-hash-halves p))
+           (sched-off (slab-off p (sc/program-sched p)))
+           (b0 (emit-fp-prologue (enc/buf-new) 48))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI)) 0 (enc/R12) (enc/RSI)))
+           (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
+           (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
+           (lo-p (enc/buf-new-lbl b3)) (l-ok (car lo-p)) (b4 (cdr lo-p))
+           (lr-p (enc/buf-new-lbl b4)) (l-ret (car lr-p)) (b5 (cdr lr-p))
+           (b6 (enc/x-jcc (enc/x-test-rr b5 1 (enc/RBX) (enc/RBX)) (enc/CC-E) l-slab))
+           (b7 (enc/x-jcc (enc/x-test-ri b6 1 (enc/RBX) (fx- al 1)) (enc/CC-NE) l-slab))
+           (b8 (enc/x-jmp (emit-rate-checks b7 (ir/kernel-rates (sc/program-kernel p)) l-ok) l-arg))
+           (b9 (emit-zero-span (enc/buf-def-lbl b8 l-ok) (enc/RBX) 0 sb))
+           (b10 (emit-init-resets b9 p (sc/program-resets p)))
+           (b11 (emit-init-params b10 p))
+           (b12 (emit-init-tables b11 p (sc/program-tables p)))
+           (b13 (emit-init-banks b12 p (sc/program-banks p)))
+           (b14 (enc/x-mov-mr b13 0 (enc/RBX) sched-off (enc/R12)))
+           ;; Header: magic @ 0, layout_hash @ 8, slab_size @ 16, atomic 0 @ 128/256/260, init=1 @ 4
+           (b15 (enc/x-mov-mr (enc/x-mov-ri32 b14 0 (enc/RAX) 1347634241) 0 (enc/RBX) 0 (enc/RAX)))
+           (b16 (enc/x-mov-mr (enc/x-movabs b15 (enc/RAX) (car lh) (cdr lh)) 1 (enc/RBX) 8 (enc/RAX)))
+           (b17 (enc/x-mov-mr (enc/x-mov-ri32 b16 0 (enc/RAX) sb) 0 (enc/RBX) 16 (enc/RAX)))
+           (b18 (enc/x-alu-rr b17 6 0 (enc/RAX) (enc/RAX)))
+           (b19 (enc/x-mov-mr (enc/x-mov-mr (enc/x-mov-mr b18 0 (enc/RBX) 128 (enc/RAX)) 0 (enc/RBX) 256 (enc/RAX))
+                              0 (enc/RBX) 260 (enc/RAX)))
+           (b20 (enc/x-mov-mr (enc/x-mov-ri32 b19 0 (enc/RAX) 1) 0 (enc/RBX) 4 (enc/RAX)))
+           (b21 (enc/x-jmp (enc/x-alu-rr b20 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           (b22 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b21 l-slab) 0 (enc/RAX) -1) l-ret))
+           (b23 (enc/x-mov-ri32 (enc/buf-def-lbl b22 l-arg) 0 (enc/RAX) -2)))
+      (emit-fp-epilogue (enc/buf-def-lbl b23 l-ret) 48)))
+
+  ;; Emit `<p>_param_set(void *slab, uint32_t id, double value) -> i32` (with MXCSR isolation + `vzeroupper`).
+  (def emit-param-set ((p sc/Program)) -> enc/X64Buf
+    (let* ((b0 (emit-fp-prologue (enc/buf-new) 48))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI)) 0 (enc/R12) (enc/RSI)))
+           (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
+           (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
+           (lr-p (enc/buf-new-lbl b3)) (l-ret (car lr-p)) (b4 (cdr lr-p))
+           (b5 (emit-check-slab b4 p (enc/RBX) l-slab))
+           (b6 (emit-apply-param-inline b5 p (enc/RBX) (enc/R12) 0 l-arg))
+           (b7 (enc/x-jmp (enc/x-alu-rr b6 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           (b8 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b7 l-slab) 0 (enc/RAX) -1) l-ret))
+           (b9 (enc/x-mov-ri32 (enc/buf-def-lbl b8 l-arg) 0 (enc/RAX) -2)))
+      (emit-fp-epilogue (enc/buf-def-lbl b9 l-ret) 48)))
+
+  ;; Validate host `const double *coeffs` (`r13`) directly without mutating slab `stage`.
+  (def- emit-validate-bank-coeffs ((b enc/X64Buf) (bk sc/BankSpec) (l-fail i64)) -> enc/X64Buf
+    (let* ((sz (sc/bankspec-size bk))
+           (mb-bits (fe/f32-bits (sc/bankspec-mag-bound bk)))
+           (mg-bits (fe/f32-bits (sc/bankspec-margin bk)))
+           (b1 (enc/x-vmovd-xr (enc/x-mov-ri32 b 0 (enc/RAX) mb-bits) 2 (enc/RAX)))
+           (b2 (enc/x-alu-rr b1 6 0 (enc/RCX) (enc/RCX)))
+           (lm-p (enc/buf-new-lbl b2)) (lm (car lm-p)) (b3 (cdr lm-p))
+           (b4 (enc/x-vmov-rsib (enc/buf-def-lbl b3 lm) 8 0 (enc/R13) (enc/RCX) 8 0))
+           (b5 (enc/x-vint-rip (enc/x-vcvtsd2ss b4 0 0 0) 1 219 0 0 "Lx64_abs_f32"))
+           (b6 (enc/x-jcc (enc/x-jcc (enc/x-vucomi-rr b5 0 0 2) (enc/CC-A) l-fail) (enc/CC-P) l-fail))
+           (b7 (enc/x-alu-ri b6 0 0 (enc/RCX) 1))
+           (b8 (enc/x-jcc (enc/x-alu-ri b7 7 0 (enc/RCX) sz) (enc/CC-B) lm)))
+      (if (not (sc/bankspec-biquad-p bk)) b8
+        (let* ((b9 (enc/x-vmovd-xr (enc/x-mov-ri32 b8 0 (enc/RAX) 1065353216) 3 (enc/RAX)))
+               (b10 (enc/x-vmovd-xr (enc/x-mov-ri32 b9 0 (enc/RAX) mg-bits) 4 (enc/RAX)))
+               (b11 (enc/x-vfp-rr b10 2 92 5 3 4))
+               (b12 (enc/x-alu-rr b11 6 0 (enc/RCX) (enc/RCX)))
+               (lb-p (enc/buf-new-lbl b12)) (lb (car lb-p)) (b13 (cdr lb-p))
+               (b14 (enc/x-vcvtsd2ss (enc/x-vmov-rsib (enc/buf-def-lbl b13 lb) 8 0 (enc/R13) (enc/RCX) 8 24) 0 0 0))
+               (b15 (enc/x-vcvtsd2ss (enc/x-vmov-rsib b14 8 1 (enc/R13) (enc/RCX) 8 32) 1 1 1))
+               (b16 (enc/x-vint-rip b15 1 219 2 1 "Lx64_abs_f32"))
+               (b17 (enc/x-jcc (enc/x-jcc (enc/x-vucomi-rr b16 0 2 5) (enc/CC-AE) l-fail) (enc/CC-P) l-fail))
+               (b18 (enc/x-vfp-rr (enc/x-vfp-rr b17 2 88 2 3 1) 2 92 2 2 4))
+               (b19 (enc/x-vint-rip b18 1 219 0 0 "Lx64_abs_f32"))
+               (b20 (enc/x-jcc (enc/x-jcc (enc/x-vucomi-rr b19 0 0 2) (enc/CC-AE) l-fail) (enc/CC-P) l-fail))
+               (b21 (enc/x-alu-ri b20 0 0 (enc/RCX) 5)))
+          (enc/x-jcc (enc/x-alu-ri b21 7 0 (enc/RCX) sz) (enc/CC-B) lb)))))
+
+  ;; Emit dispatch cases for `bank_set` (`rbx=slab, r12d=bid, r13=coeffs, r14d=n`).
+  (def- emit-bank-set-cases ((b enc/X64Buf) (p sc/Program) (bs (list sc/BankSpec)) (sbase i64)
+                             (l-ok i64) (l-arg i64) (l-unst i64)) -> enc/X64Buf
+    (if (null bs) (enc/x-jmp b l-arg)
+      (let* ((bk (car bs))
+             (id (sc/bankspec-id bk))
+             (sz (sc/bankspec-size bk))
+             (aoff (slab-off p (sc/bankspec-active bk)))
+             (boff (fx+ (slab-off p (sc/program-sched p)) (fx* (fx+ sbase (fx* 4 id)) 4)))
+             (ln-p (enc/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R12) id) (enc/CC-NE) l-next))
+             (b3 (enc/x-jcc (enc/x-alu-ri b2 7 0 (enc/R14) sz) (enc/CC-NE) l-arg))
+             (b4 (emit-validate-bank-coeffs b3 bk l-unst))
+             (b5 (enc/x-lea-rip b4 (enc/R10) (cat "Lbank_l2p_" (str id))))
+             (b6 (enc/x-lea-rm b5 (enc/R11) (enc/RBX) aoff))
+             (b7 (enc/x-alu-rr b6 6 0 (enc/RCX) (enc/RCX)))
+             (ls-p (enc/buf-new-lbl b7)) (ls (car ls-p)) (b8 (cdr ls-p))
+             (b9 (enc/x-vcvtsd2ss (enc/x-vmov-rsib (enc/buf-def-lbl b8 ls) 8 0 (enc/R13) (enc/RCX) 8 0) 0 0 0))
+             (b10 (enc/x-mov-rsib b9 0 (enc/RAX) (enc/R10) (enc/RCX) 4 0))
+             (b11 (enc/x-vmov-sibr b10 4 (enc/R11) (enc/RAX) 4 0 0))
+             (b12 (enc/x-alu-ri b11 0 0 (enc/RCX) 1))
+             (b13 (enc/x-jcc (enc/x-alu-ri b12 7 0 (enc/RCX) sz) (enc/CC-B) ls))
+             (b14 (emit-zero-span (emit-bank-state-resets b13 p (enc/RBX) (sc/bankspec-state-regions bk)) (enc/RBX) boff 16))
+             (b15 (enc/buf-def-lbl (enc/x-jmp b14 l-ok) l-next)))
+        (emit-bank-set-cases b15 p (cdr bs) sbase l-ok l-arg l-unst))))
+
+  ;; Emit `<p>_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n) -> i32` (MXCSR + `vzeroupper`).
+  (def emit-bank-set ((p sc/Program)) -> enc/X64Buf
+    (let* ((b0 (emit-fp-prologue (enc/buf-new) 48))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI))
+                                                         0 (enc/R12) (enc/RSI))
+                                           1 (enc/R13) (enc/RDX))
+                             0 (enc/R14) (enc/RCX)))
+           (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
+           (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
+           (lu-p (enc/buf-new-lbl b3)) (l-unst (car lu-p)) (b4 (cdr lu-p))
+           (lo-p (enc/buf-new-lbl b4)) (l-ok (car lo-p)) (b5 (cdr lo-p))
+           (lr-p (enc/buf-new-lbl b5)) (l-ret (car lr-p)) (b6 (cdr lr-p))
+           (b7 (emit-check-slab b6 p (enc/RBX) l-slab))
+           (b8 (enc/x-jcc (enc/x-test-rr b7 1 (enc/R13) (enc/R13)) (enc/CC-E) l-arg))
+           (b9 (enc/x-jcc (enc/x-test-ri b8 1 (enc/R13) 7) (enc/CC-NE) l-arg))
+           (b10 (emit-bank-set-cases b9 p (sc/program-banks p) (bank-sched-base p) l-ok l-arg l-unst))
+           (b11 (enc/x-jmp (enc/x-alu-rr (enc/buf-def-lbl b10 l-ok) 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           (b12 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b11 l-slab) 0 (enc/RAX) -1) l-ret))
+           (b13 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b12 l-arg) 0 (enc/RAX) -2) l-ret))
+           (b14 (enc/x-mov-ri32 (enc/buf-def-lbl b13 l-unst) 0 (enc/RAX) -5)))
+      (emit-fp-epilogue (enc/buf-def-lbl b14 l-ret) 48)))
+
+  ;; ---- Event Unit Classification (`ring_push_n` stride=24 & `drain` stride=32) ----
+
+  ;; Compute `dst = base + (u64)idx32 * stride` (`stride` in `{24, 32}`). Clobbers `rax` if `dst != rax`.
+  (def- emit-ev-ptr ((b enc/X64Buf) (dst i64) (r-base i64) (r-idx i64) (stride i64)) -> enc/X64Buf
+    (let ((b1 (enc/x-mov-rr b 0 dst r-idx)))
+      (if (fx= stride 32)
+        (enc/x-alu-rr (enc/x-shift-ri b1 4 1 dst 5) 0 1 dst r-base)
+        (enc/x-alu-rr (enc/x-imul-rri b1 1 dst dst 24) 0 1 dst r-base))))
+
+  ;; Emit custom single-event check (`r8d=kind`, `r9d=target` -> `l-ok`).
+  (def- emit-custom-checks ((b enc/X64Buf) (cs (list (pair i64 i64))) (l-ok i64)) -> enc/X64Buf
+    (if (null cs) b
+      (let* ((c (car cs))
+             (ln-p (enc/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R8) (car c)) (enc/CC-NE) l-next))
+             (b3 (enc/x-jcc (enc/x-alu-ri b2 7 0 (enc/R9) (cdr c)) (enc/CC-B) l-ok)))
+        (emit-custom-checks (enc/buf-def-lbl b3 l-next) (cdr cs) l-ok))))
+
+  ;; Emit bank metadata lookup for `r9d = bid` -> `esi=bsz, edi=bus, ecx=bpart`, else `l-bad`.
+  (def- emit-bank-meta ((b enc/X64Buf) (bs (list sc/BankSpec)) (l-got i64) (l-bad i64)) -> enc/X64Buf
+    (if (null bs) (enc/x-jmp b l-bad)
+      (let* ((bk (car bs))
+             (ln-p (enc/buf-new-lbl b)) (l-next (car ln-p)) (b1 (cdr ln-p))
+             (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R9) (sc/bankspec-id bk)) (enc/CC-NE) l-next))
+             (b3 (enc/x-mov-ri32 b2 0 (enc/RSI) (sc/bankspec-size bk)))
+             (b4 (enc/x-mov-ri32 b3 0 (enc/RDI) (sc/bankspec-unit-size bk)))
+             (b5 (enc/x-mov-ri32 b4 0 (enc/RCX) (if (sc/bankspec-partial-p bk) 1 0))))
+        (emit-bank-meta (enc/buf-def-lbl (enc/x-jmp b5 l-got) l-next) (cdr bs) l-got l-bad))))
+
+  ;; Emit `EV_BANK` (`kind == 3`) whole-bank and partial-bank member validation.
+  ;; Expects `r8d=kind`, `r9d=bid`, `r10d=when`, `r11d=group`, `arr` in `[rsp+tmp+48]`, `off` in `[rsp+tmp+56]`.
+  (def- emit-classify-bank-group ((b enc/X64Buf) (p sc/Program) (stride i64) (cslot i64)
+                                  (l-ok i64) (l-bad i64)) -> enc/X64Buf
+    (if (fx= (len (sc/program-banks p)) 0)
+      (enc/x-jmp b l-bad)
+      (let* ((b1 (enc/x-jcc (enc/x-alu-ri b 7 0 (enc/R8) 3) (enc/CC-NE) l-bad))
+             (lg-p (enc/buf-new-lbl b1)) (l-got (car lg-p)) (b2 (cdr lg-p))
+             (b3 (enc/buf-def-lbl (emit-bank-meta b2 (sc/program-banks p) l-got l-bad) l-got))
+             ;; `esi=bsz, edi=bus, ecx=bpart`; `r8d = nm = group - 1`
+             (b4 (enc/x-alu-ri (enc/x-mov-rr b3 0 (enc/R8) (enc/R11)) 5 0 (enc/R8) 1))
+             (lp-p (enc/buf-new-lbl b4)) (l-part (car lp-p)) (b5 (cdr lp-p))
+             (b6 (enc/x-jcc (enc/x-test-rr b5 0 (enc/RCX) (enc/RCX)) (enc/CC-NE) l-part))
+             ;; Whole-bank: `nm == bsz`, `j = 0..bsz-1` (`ecx = j`)
+             (b7 (enc/x-jcc (enc/x-alu-rr b6 7 0 (enc/R8) (enc/RSI)) (enc/CC-NE) l-bad))
+             (b8 (enc/x-alu-rr b7 6 0 (enc/RCX) (enc/RCX)))
+             (lw-p (enc/buf-new-lbl b8)) (l-wl (car lw-p)) (b9 (cdr lw-p))
+             (b10 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b9 l-wl) 7 0 (enc/RCX) (enc/RSI)) (enc/CC-AE) l-ok))
+             (b11 (enc/x-alu-ri (enc/x-alu-rr (enc/x-mov-rm b10 0 (enc/RAX) (enc/RSP) (fx+ cslot 8)) 0 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) 1))
+             (b12 (emit-ev-ptr (enc/x-mov-rm b11 1 (enc/RDX) (enc/RSP) cslot) (enc/RAX) (enc/RDX) (enc/RAX) stride))
+             ;; `(flags=2 << 16) | (kind=4) == 131076`, group==0, when==r10d, target==j(ecx)
+             (b13 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm b12 0 (enc/RDX) (enc/RAX) 0) 7 0 (enc/RDX) 131076) (enc/CC-NE) l-bad))
+             (b14 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b13 0 (enc/RDX) (enc/RAX) 12) 0 (enc/RDX) (enc/RDX)) (enc/CC-NE) l-bad))
+             (b15 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm b14 0 (enc/RDX) (enc/RAX) 8) 7 0 (enc/RDX) (enc/R10)) (enc/CC-NE) l-bad))
+             (b16 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm b15 0 (enc/RDX) (enc/RAX) 4) 7 0 (enc/RDX) (enc/RCX)) (enc/CC-NE) l-bad))
+             (b17 (enc/x-jmp (enc/x-alu-ri b16 0 0 (enc/RCX) 1) l-wl))
+             ;; Partial-bank: `nm > 0 && nm % bus == 0`, strictly increasing aligned units
+             (b18 (enc/x-jcc (enc/x-test-rr (enc/buf-def-lbl b17 l-part) 0 (enc/R8) (enc/R8)) (enc/CC-E) l-bad))
+             (b19 (enc/x-div (enc/x-alu-rr (enc/x-mov-rr b18 0 (enc/RAX) (enc/R8)) 6 0 (enc/RDX) (enc/RDX)) (enc/RDI)))
+             (b20 (enc/x-jcc (enc/x-test-rr b19 0 (enc/RDX) (enc/RDX)) (enc/CC-NE) l-bad))
+             ;; Save `prev_end = -1` (i64) at `[rsp+cslot+16]`, `j = 0` at `[rsp+cslot+24]`
+             (b21 (enc/x-mov-mr (enc/x-mov-ri32 b20 1 (enc/RAX) -1) 1 (enc/RSP) (fx+ cslot 16) (enc/RAX)))
+             (b22 (enc/x-mov-mr (enc/x-alu-rr b21 6 0 (enc/RAX) (enc/RAX)) 0 (enc/RSP) (fx+ cslot 24) (enc/RAX)))
+             (lpo-p (enc/buf-new-lbl b22)) (l-po (car lpo-p)) (b23 (cdr lpo-p))
+             (b24 (enc/x-mov-rm (enc/buf-def-lbl b23 l-po) 0 (enc/RCX) (enc/RSP) (fx+ cslot 24)))
+             (b25 (enc/x-jcc (enc/x-alu-rr b24 7 0 (enc/RCX) (enc/R8)) (enc/CC-AE) l-ok))
+             ;; `r9d = start_idx = arr[off + j + 1].target`
+             (b26 (enc/x-alu-ri (enc/x-alu-rr (enc/x-mov-rm b25 0 (enc/RAX) (enc/RSP) (fx+ cslot 8)) 0 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) 1))
+             (b27 (enc/x-mov-rm (emit-ev-ptr (enc/x-mov-rm b26 1 (enc/RDX) (enc/RSP) cslot) (enc/RAX) (enc/RDX) (enc/RAX) stride)
+                                0 (enc/R9) (enc/RAX) 4))
+             (b28 (enc/x-jcc (enc/x-alu-rr b27 7 0 (enc/R9) (enc/RSI)) (enc/CC-AE) l-bad))
+             (b29 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm b28 1 (enc/RAX) (enc/RSP) (fx+ cslot 16)) 7 1 (enc/R9) (enc/RAX)) (enc/CC-LE) l-bad))
+             (b30 (enc/x-div (enc/x-alu-rr (enc/x-mov-rr b29 0 (enc/RAX) (enc/R9)) 6 0 (enc/RDX) (enc/RDX)) (enc/RDI)))
+             (b31 (enc/x-jcc (enc/x-test-rr b30 0 (enc/RDX) (enc/RDX)) (enc/CC-NE) l-bad))
+             (b32 (enc/x-jcc (enc/x-alu-rr (enc/x-alu-rr (enc/x-mov-rr b31 1 (enc/RAX) (enc/R9)) 0 1 (enc/RAX) (enc/RDI))
+                                           7 1 (enc/RAX) (enc/RSI)) (enc/CC-A) l-bad))
+             ;; Inner unit check `k = 0..bus-1` (`ecx = k`)
+             (b33 (enc/x-alu-rr b32 6 0 (enc/RCX) (enc/RCX)))
+             (lpi-p (enc/buf-new-lbl b33)) (l-pi (car lpi-p)) (b34 (cdr lpi-p))
+             (lpe-p (enc/buf-new-lbl b34)) (l-pe (car lpe-p)) (b35 (cdr lpe-p))
+             (b36 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b35 l-pi) 7 0 (enc/RCX) (enc/RDI)) (enc/CC-AE) l-pe))
+             ;; Reload `j` into `edx`, compute `off + j + k + 1` cleanly
+             (bi0 (enc/x-mov-rm b36 0 (enc/RDX) (enc/RSP) (fx+ cslot 24)))
+             (bi1 (enc/x-alu-rr (enc/x-mov-rm bi0 0 (enc/RAX) (enc/RSP) (fx+ cslot 8)) 0 0 (enc/RAX) (enc/RDX)))
+             (bi2 (enc/x-alu-ri (enc/x-alu-rr bi1 0 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) 1))
+             (bi3 (emit-ev-ptr (enc/x-mov-rm bi2 1 (enc/RDX) (enc/RSP) cslot) (enc/RAX) (enc/RDX) (enc/RAX) stride))
+             (bi4 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm bi3 0 (enc/RDX) (enc/RAX) 0) 7 0 (enc/RDX) 131076) (enc/CC-NE) l-bad))
+             (bi5 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm bi4 0 (enc/RDX) (enc/RAX) 12) 0 (enc/RDX) (enc/RDX)) (enc/CC-NE) l-bad))
+             (bi6 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm bi5 0 (enc/RDX) (enc/RAX) 8) 7 0 (enc/RDX) (enc/R10)) (enc/CC-NE) l-bad))
+             (bi7 (enc/x-alu-rr (enc/x-mov-rr bi6 0 (enc/RDX) (enc/R9)) 0 0 (enc/RDX) (enc/RCX)))
+             (bi8 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm bi7 0 (enc/RAX) (enc/RAX) 4) 7 0 (enc/RAX) (enc/RDX)) (enc/CC-NE) l-bad))
+             (bi9 (enc/x-jmp (enc/x-alu-ri bi8 0 0 (enc/RCX) 1) l-pi))
+             ;; Update `prev_end = start_idx + bus - 1`, `j += bus`
+             (bi10 (enc/x-alu-ri (enc/x-alu-rr (enc/x-mov-rr (enc/buf-def-lbl bi9 l-pe) 1 (enc/RAX) (enc/R9)) 0 1 (enc/RAX) (enc/RDI)) 5 1 (enc/RAX) 1))
+             (bi11 (enc/x-mov-mr bi10 1 (enc/RSP) (fx+ cslot 16) (enc/RAX)))
+             (bi12 (enc/x-alu-rr (enc/x-mov-rm bi11 0 (enc/RAX) (enc/RSP) (fx+ cslot 24)) 0 0 (enc/RAX) (enc/RDI)))
+             (bi13 (enc/x-mov-mr bi12 0 (enc/RSP) (fx+ cslot 24) (enc/RAX))))
+        (enc/x-jmp bi13 l-po))))
+
+  ;; Emit inline section 5.5 event-unit classifier over array `r-arr` (`stride` in `{24, 32}`),
+  ;; index `r-off`, remaining `r-avail`, using 32-byte scratch `[rsp+cslot..cslot+31]`.
+  ;; On valid unit: writes `sz` -> `eax`, `wh` -> `edx` and falls through; on malformed: jumps to `l-bad`.
+  ;; Preserves callee-saved `rbx, r12..r15`.
+  (def- emit-classify-unit ((b enc/X64Buf) (p sc/Program) (r-arr i64) (stride i64) (r-off i64)
+                            (r-avail i64) (cslot i64) (l-bad i64)) -> enc/X64Buf
+    (let* ((k (sc/program-kernel p))
+           (gg (ir/kernel-group-g k))
+           (np (len (sc/program-params p)))
+           (lo-p (enc/buf-new-lbl b)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+           (lh-p (enc/buf-new-lbl b1)) (l-head (car lh-p)) (b2 (cdr lh-p))
+           (lbg-p (enc/buf-new-lbl b2)) (l-bgrp (car lbg-p)) (b3 (cdr lbg-p))
+           ;; Save `arr` (@ cslot+0), `off` (@ cslot+8), `avail` (@ cslot+12)
+           (b4 (enc/x-mov-mr (enc/x-mov-mr (enc/x-mov-mr b3 1 (enc/RSP) cslot r-arr)
+                                           0 (enc/RSP) (fx+ cslot 8) r-off)
+                             0 (enc/RSP) (fx+ cslot 12) r-avail))
+           (b5 (enc/x-jcc (enc/x-test-rr b4 0 r-avail r-avail) (enc/CC-E) l-bad))
+           ;; Load head event: `r8d=kind`, `ecx=flags`, `r9d=target`, `r10d=when`, `r11d=group`
+           (b6 (emit-ev-ptr b5 (enc/RAX) r-arr r-off stride))
+           (b7 (enc/x-mov-rm b6 0 (enc/R8) (enc/RAX) 0))
+           (b8 (enc/x-shift-ri (enc/x-mov-rr b7 0 (enc/RCX) (enc/R8)) 5 0 (enc/RCX) 16))
+           (b9 (enc/x-movzx-r32-r16 b8 (enc/R8) (enc/R8)))
+           (b10 (enc/x-mov-rm b9 0 (enc/R9) (enc/RAX) 4))
+           (b11 (enc/x-mov-rm b10 0 (enc/R10) (enc/RAX) 8))
+           (b12 (enc/x-mov-rm b11 0 (enc/R11) (enc/RAX) 12))
+           (b13 (enc/x-jcc (enc/x-test-rr b12 0 (enc/RCX) (enc/RCX)) (enc/CC-NE) l-head))
+           ;; ---- flags == 0 (SINGLE) ----
+           (b14 (enc/x-jcc (enc/x-test-rr b13 0 (enc/R11) (enc/R11)) (enc/CC-NE) l-bad))
+           (b15 (enc/x-jcc (enc/x-alu-ri b14 7 0 (enc/R8) 2) (enc/CC-E) l-bad))
+           (b16 (enc/x-jcc (enc/x-alu-ri b15 7 0 (enc/R8) 3) (enc/CC-E) l-bad))
+           (b17 (enc/x-jcc (enc/x-alu-ri b16 7 0 (enc/R8) 4) (enc/CC-E) l-bad))
+           (b18 (enc/x-mov-ri32 b17 0 (enc/R11) 1)) ;; sz = 1
+           (lc-p (enc/buf-new-lbl b18)) (l-cust (car lc-p)) (b19 (cdr lc-p))
+           (b20 (enc/x-jcc (enc/x-alu-ri b19 7 0 (enc/R8) 1) (enc/CC-NE) l-cust))
+           (b21 (if (fx= np 0) (enc/x-jmp b20 l-bad)
+                  (enc/x-jmp (enc/x-jcc (enc/x-alu-ri b20 7 0 (enc/R9) np) (enc/CC-B) l-ok) l-bad)))
+           (b22 (enc/x-jmp (emit-custom-checks (enc/buf-def-lbl b21 l-cust) (sc/program-custom-events p) l-ok) l-bad))
+           ;; ---- flags == 1 (HEAD) ----
+           (b23 (enc/x-jcc (enc/x-alu-ri (enc/buf-def-lbl b22 l-head) 7 0 (enc/RCX) 1) (enc/CC-NE) l-bad))
+           (b24 (enc/x-jcc (enc/x-test-rr b23 0 (enc/R11) (enc/R11)) (enc/CC-E) l-bad))
+           (b25 (enc/x-jcc (enc/x-alu-ri b24 7 0 (enc/R11) gg) (enc/CC-A) l-bad))
+           (b26 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm b25 0 (enc/RAX) (enc/RSP) (fx+ cslot 12)) 7 0 (enc/R11) (enc/RAX)) (enc/CC-A) l-bad))
+           (b27 (enc/x-jcc (enc/x-alu-ri b26 7 0 (enc/R8) 2) (enc/CC-NE) l-bgrp))
+           ;; ---- EV_PARAM_GROUP (kind == 2): check `j = 1 .. gr - 1` ----
+           (b28 (if (fx= np 0)
+                  (enc/x-jmp (enc/x-jcc (enc/x-alu-ri b27 7 0 (enc/R11) 1) (enc/CC-E) l-ok) l-bad)
+                  (let* ((ba (enc/x-mov-ri32 b27 0 (enc/RCX) 1))
+                         (lp-p (enc/buf-new-lbl ba)) (lp (car lp-p)) (bb (cdr lp-p))
+                         (bc (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl bb lp) 7 0 (enc/RCX) (enc/R11)) (enc/CC-AE) l-ok))
+                         (bd (enc/x-alu-rr (enc/x-mov-rm bc 0 (enc/RAX) (enc/RSP) (fx+ cslot 8)) 0 0 (enc/RAX) (enc/RCX)))
+                         (be (emit-ev-ptr (enc/x-mov-rm bd 1 (enc/RDX) (enc/RSP) cslot) (enc/RAX) (enc/RDX) (enc/RAX) stride))
+                         (bf (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm be 0 (enc/RDX) (enc/RAX) 0) 7 0 (enc/RDX) 131073) (enc/CC-NE) l-bad))
+                         (bg (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm bf 0 (enc/RDX) (enc/RAX) 12) 0 (enc/RDX) (enc/RDX)) (enc/CC-NE) l-bad))
+                         (bh (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm bg 0 (enc/RDX) (enc/RAX) 8) 7 0 (enc/RDX) (enc/R10)) (enc/CC-NE) l-bad))
+                         (bi (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm bh 0 (enc/RDX) (enc/RAX) 4) 7 0 (enc/RDX) np) (enc/CC-AE) l-bad)))
+                    (enc/x-jmp (enc/x-alu-ri bi 0 0 (enc/RCX) 1) lp))))
+           ;; ---- EV_BANK (kind == 3) ----
+           (b29 (emit-classify-bank-group (enc/buf-def-lbl b28 l-bgrp) p stride cslot l-ok l-bad))
+           ;; `l-ok`: return `eax = r11d (sz)`, `edx = r10d (wh)`
+           (b30 (enc/x-mov-rr (enc/buf-def-lbl b29 l-ok) 0 (enc/RAX) (enc/R11))))
+      (enc/x-mov-rr b30 0 (enc/RDX) (enc/R10))))
+
+  ;; Emit `<p>_ring_push_n(void *slab, const struct adsp_event *evs, uint32_t n) -> i32` (zero FP/VEX ops).
+  (def emit-ring-push-n ((p sc/Program)) -> enc/X64Buf
+    (let* ((k (sc/program-kernel p))
+           (gg (ir/kernel-group-g k))
+           (rcap (fxshl 1 (ir/kernel-ring-log2 k)))
+           (rmask (fx- rcap 1))
+           (roff (slab-off p (sc/program-ring p)))
+           ;; Frame 96 bytes: `[rsp+0..39]` saves, `[rsp+48..79]` classify scratch
+           (b0 (emit-nonfp-prologue (enc/buf-new) 96))
+           ;; `rbx=slab, r12=evs, r13d=n, r14d=off`
+           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI)) 1 (enc/R12) (enc/RSI)) 0 (enc/R13) (enc/RDX)))
+           (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
+           (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
+           (lm-p (enc/buf-new-lbl b3)) (l-malf (car lm-p)) (b4 (cdr lm-p))
+           (lf-p (enc/buf-new-lbl b4)) (l-full (car lf-p)) (b5 (cdr lf-p))
+           (lr-p (enc/buf-new-lbl b5)) (l-ret (car lr-p)) (b6 (cdr lr-p))
+           (b7 (emit-check-slab b6 p (enc/RBX) l-slab))
+           (b8 (enc/x-jcc (enc/x-test-rr b7 1 (enc/R12) (enc/R12)) (enc/CC-E) l-arg))
+           (b9 (enc/x-jcc (enc/x-test-ri b8 1 (enc/R12) 7) (enc/CC-NE) l-arg))
+           (b10 (enc/x-jcc (enc/x-test-rr b9 0 (enc/R13) (enc/R13)) (enc/CC-E) l-arg))
+           (b11 (enc/x-jcc (enc/x-alu-ri b10 7 0 (enc/R13) gg) (enc/CC-A) l-arg))
+           ;; Validate all units in `evs[0..n)` (`r14d = off = 0`)
+           (b12 (enc/x-alu-rr b11 6 0 (enc/R14) (enc/R14)))
+           (lv-p (enc/buf-new-lbl b12)) (l-val (car lv-p)) (b13 (cdr lv-p))
+           (lvd-p (enc/buf-new-lbl b13)) (l-vdn (car lvd-p)) (b14 (cdr lvd-p))
+           (b15 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b14 l-val) 7 0 (enc/R14) (enc/R13)) (enc/CC-AE) l-vdn))
+           (b16 (enc/x-alu-rr (enc/x-mov-rr b15 0 (enc/R15) (enc/R13)) 5 0 (enc/R15) (enc/R14))) ;; r15d = avail = n - off
+           (b17 (emit-classify-unit b16 p (enc/R12) 24 (enc/R14) (enc/R15) 48 l-malf))
+           (b18 (enc/x-jcc (enc/x-test-rr b17 0 (enc/RAX) (enc/RAX)) (enc/CC-E) l-malf))
+           (b19 (enc/x-jcc (enc/x-alu-rr b18 7 0 (enc/RAX) (enc/R15)) (enc/CC-A) l-malf))
+           (b20 (enc/x-jmp (enc/x-alu-rr b19 0 0 (enc/R14) (enc/RAX)) l-val))
+           ;; Check ring space: `r14d = prod`, `ecx = cons`, `eax = occ = prod - cons`
+           (b21 (enc/x-mov-rm (enc/buf-def-lbl b20 l-vdn) 0 (enc/R14) (enc/RBX) 128))
+           (b22 (enc/x-mov-rm b21 0 (enc/RCX) (enc/RBX) 256))
+           (b23 (enc/x-alu-rr (enc/x-mov-rr b22 0 (enc/RAX) (enc/R14)) 5 0 (enc/RAX) (enc/RCX)))
+           (b24 (enc/x-jcc (enc/x-alu-ri b23 7 0 (enc/RAX) rcap) (enc/CC-A) l-full))
+           (b25 (enc/x-alu-rr (enc/x-mov-ri32 b24 0 (enc/RDX) rcap) 5 0 (enc/RDX) (enc/RAX)))
+           (b26 (enc/x-jcc (enc/x-alu-rr b25 7 0 (enc/R13) (enc/RDX)) (enc/CC-A) l-full))
+           ;; Copy `n` 24-byte events to `slab + roff + ((prod + k) & rmask) * 24` (`r15d = k`)
+           (b27 (enc/x-lea-rm b26 (enc/R10) (enc/RBX) roff))
+           (b28 (enc/x-alu-rr b27 6 0 (enc/R15) (enc/R15)))
+           (lcp-p (enc/buf-new-lbl b28)) (l-cp (car lcp-p)) (b29 (cdr lcp-p))
+           (lcd-p (enc/buf-new-lbl b29)) (l-cd (car lcd-p)) (b30 (cdr lcd-p))
+           (b31 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b30 l-cp) 7 0 (enc/R15) (enc/R13)) (enc/CC-AE) l-cd))
+           (b32 (emit-ev-ptr b31 (enc/RSI) (enc/R12) (enc/R15) 24))
+           (b33 (enc/x-alu-ri (enc/x-alu-rr (enc/x-mov-rr b32 0 (enc/RAX) (enc/R14)) 0 0 (enc/RAX) (enc/R15)) 4 0 (enc/RAX) rmask))
+           (b34 (emit-ev-ptr b33 (enc/RDI) (enc/R10) (enc/RAX) 24))
+           (b35 (enc/x-mov-mr (enc/x-mov-rm b34 1 (enc/RAX) (enc/RSI) 0) 1 (enc/RDI) 0 (enc/RAX)))
+           (b36 (enc/x-mov-mr (enc/x-mov-rm b35 1 (enc/RAX) (enc/RSI) 8) 1 (enc/RDI) 8 (enc/RAX)))
+           (b37 (enc/x-mov-mr (enc/x-mov-rm b36 1 (enc/RAX) (enc/RSI) 16) 1 (enc/RDI) 16 (enc/RAX)))
+           (b38 (enc/x-jmp (enc/x-alu-ri b37 0 0 (enc/R15) 1) l-cp))
+           ;; Publish `prod + n` at `[slab + 128]` (32-bit TSO store) AFTER payload copy!
+           (b39 (enc/x-alu-rr (enc/buf-def-lbl b38 l-cd) 0 0 (enc/R14) (enc/R13)))
+           (b40 (enc/x-mov-mr b39 0 (enc/RBX) 128 (enc/R14)))
+           (b41 (enc/x-jmp (enc/x-alu-rr b40 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           (b42 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b41 l-slab) 0 (enc/RAX) -1) l-ret))
+           (b43 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b42 l-arg) 0 (enc/RAX) -2) l-ret))
+           (b44 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b43 l-malf) 0 (enc/RAX) -4) l-ret))
+           (b45 (enc/x-mov-ri32 (enc/buf-def-lbl b44 l-full) 0 (enc/RAX) -3)))
+      (emit-nonfp-epilogue (enc/buf-def-lbl b45 l-ret) 96)))
+
+  ;; ---- Inline Event Ring Drain (`process` / `process_interleaved`) ----
+
+  ;; Emit inline event ring drain (`rbx=slab, r14d=frames, r15d=pos`).
+  ;; Uses 80-byte scratch `[rsp+tmp-off..tmp-off+79]`:
+  ;;   +0=cur(u32), +4=rem(u32), +8=budget(u32), +12=last_fr(u32), +16=malf(i64), +24=late(i64),
+  ;;   +32=staged(u32), +36=pos_save(u32), +48..79=classify scratch.
+  ;; Writes final `staged` count into `[rsp+tmp-off+32]`; preserves `rbx, r12..r14`.
+  (def emit-drain-inline ((b enc/X64Buf) (p sc/Program) (tmp-off i64)) -> enc/X64Buf
+    (let* ((k (sc/program-kernel p))
+           (gg (ir/kernel-group-g k))
+           (be (ir/kernel-budget-e k))
+           (rmask (fx- (fxshl 1 (ir/kernel-ring-log2 k)) 1))
+           (roff (slab-off p (sc/program-ring p)))
+           (esoff (slab-off p (sc/program-event-stage p)))
+           (cslot (fx+ tmp-off 48))
+           ;; Save `pos` (`r15d`), load `prod` @ 128, `cur` @ 256, `rem = prod - cur`
+           (b0 (enc/x-mov-mr b 0 (enc/RSP) (fx+ tmp-off 36) (enc/R15)))
+           (b1 (enc/x-mov-rm b0 0 (enc/RAX) (enc/RBX) 128))
+           (b2 (enc/x-mov-rm b1 0 (enc/RCX) (enc/RBX) 256))
+           (b3 (enc/x-alu-rr (enc/x-mov-rr b2 0 (enc/RDX) (enc/RAX)) 5 0 (enc/RDX) (enc/RCX)))
+           (b4 (enc/x-mov-mr (enc/x-mov-mr b3 0 (enc/RSP) tmp-off (enc/RCX)) 0 (enc/RSP) (fx+ tmp-off 4) (enc/RDX)))
+           (b5 (enc/x-mov-mr (enc/x-mov-ri32 b4 0 (enc/RAX) be) 0 (enc/RSP) (fx+ tmp-off 8) (enc/RAX)))
+           (b6 (enc/x-alu-rr b5 6 0 (enc/RAX) (enc/RAX)))
+           (b7 (enc/x-mov-mr (enc/x-mov-mr (enc/x-mov-mr (enc/x-mov-mr b6 0 (enc/RSP) (fx+ tmp-off 12) (enc/RAX))
+                                                         1 (enc/RSP) (fx+ tmp-off 16) (enc/RAX))
+                                           1 (enc/RSP) (fx+ tmp-off 24) (enc/RAX))
+                             0 (enc/RSP) (fx+ tmp-off 32) (enc/RAX)))
+           ;; `r15d = staged = 0` throughout drain loop!
+           (b8 (enc/x-alu-rr b7 6 0 (enc/R15) (enc/R15)))
+           (lt-p (enc/buf-new-lbl b8)) (l-top (car lt-p)) (b9 (cdr lt-p))
+           (ld-p (enc/buf-new-lbl b9)) (l-dn (car ld-p)) (b10 (cdr ld-p))
+           (lb-p (enc/buf-new-lbl b10)) (l-bad (car lb-p)) (b11 (cdr lb-p))
+           ;; `if (rem == 0 || budget == 0) break`
+           (b12 (enc/x-mov-rm (enc/buf-def-lbl b11 l-top) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 4)))
+           (b13 (enc/x-jcc (enc/x-test-rr b12 0 (enc/RAX) (enc/RAX)) (enc/CC-E) l-dn))
+           (b14 (enc/x-mov-rm b13 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 8)))
+           (b15 (enc/x-jcc (enc/x-test-rr b14 0 (enc/RCX) (enc/RCX)) (enc/CC-E) l-dn))
+           ;; `r8d = avail = min(rem, G)`
+           (b16 (enc/x-mov-ri32 b15 0 (enc/R8) gg))
+           (b17 (enc/x-cmovcc (enc/x-alu-rr b16 7 0 (enc/RAX) (enc/R8)) (enc/CC-B) 0 (enc/R8) (enc/RAX)))
+           ;; Copy `avail` events from ring to `_adsp_ev_stage[staged + k]` (stride 32)
+           (b18 (enc/x-mov-rm b17 0 (enc/R9) (enc/RSP) tmp-off))     ;; cur
+           (b19 (enc/x-lea-rm b18 (enc/R10) (enc/RBX) roff))
+           (b20 (enc/x-lea-rm b19 (enc/R11) (enc/RBX) esoff))
+           (b21 (enc/x-alu-rr b20 6 0 (enc/RCX) (enc/RCX)))         ;; k = 0
+           (lcp-p (enc/buf-new-lbl b21)) (l-cp (car lcp-p)) (b22 (cdr lcp-p))
+           (lcd-p (enc/buf-new-lbl b22)) (l-cd (car lcd-p)) (b23 (cdr lcd-p))
+           (b24 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b23 l-cp) 7 0 (enc/RCX) (enc/R8)) (enc/CC-AE) l-cd))
+           (b25 (enc/x-alu-ri (enc/x-alu-rr (enc/x-mov-rr b24 0 (enc/RAX) (enc/R9)) 0 0 (enc/RAX) (enc/RCX)) 4 0 (enc/RAX) rmask))
+           (b26 (emit-ev-ptr b25 (enc/RSI) (enc/R10) (enc/RAX) 24))
+           (b27 (enc/x-alu-rr (enc/x-mov-rr b26 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) (enc/RCX)))
+           (b28 (emit-ev-ptr b27 (enc/RDI) (enc/R11) (enc/RAX) 32))
+           (b29 (enc/x-mov-mr (enc/x-mov-rm b28 1 (enc/RAX) (enc/RSI) 0) 1 (enc/RDI) 0 (enc/RAX)))
+           (b30 (enc/x-mov-mr (enc/x-mov-rm b29 1 (enc/RAX) (enc/RSI) 8) 1 (enc/RDI) 8 (enc/RAX)))
+           (b31 (enc/x-mov-mr (enc/x-mov-rm b30 1 (enc/RAX) (enc/RSI) 16) 1 (enc/RDI) 16 (enc/RAX)))
+           (b32 (enc/x-jmp (enc/x-alu-ri b31 0 0 (enc/RCX) 1) l-cp))
+           ;; Classify unit at `r11 = ev_stage`, `r15d = staged`, `r8d = avail` -> `eax = sz`, `edx = wh`
+           (b33 (emit-classify-unit (enc/buf-def-lbl b32 l-cd) p (enc/R11) 32 (enc/R15) (enc/R8) cslot l-bad))
+           ;; `ecx = delta = (i32)(wh - pos)`; if `delta >= (i32)frames` break!
+           (b35 (enc/x-mov-rm b33 0 (enc/R8) (enc/RSP) (fx+ tmp-off 36)))
+           (b36 (enc/x-alu-rr (enc/x-mov-rr b35 0 (enc/RCX) (enc/RDX)) 5 0 (enc/RCX) (enc/R8)))
+           (b37 (enc/x-jcc (enc/x-alu-rr b36 7 0 (enc/RCX) (enc/R14)) (enc/CC-GE) l-dn))
+           ;; `if (budget < sz) break`
+           (b38 (enc/x-mov-rm b37 0 (enc/R9) (enc/RSP) (fx+ tmp-off 8)))
+           (b39 (enc/x-jcc (enc/x-alu-rr b38 7 0 (enc/R9) (enc/RAX)) (enc/CC-B) l-dn))
+           ;; `r8d = cl = clamp32(delta, 0, frames - 1)`, `fr = max(cl, last_fr)`
+           (b40 (enc/x-alu-rr (enc/x-mov-rr b39 0 (enc/R8) (enc/RCX)) 6 0 (enc/RDX) (enc/RDX)))
+           (b41 (enc/x-cmovcc (enc/x-test-rr b40 0 (enc/R8) (enc/R8)) (enc/CC-L) 0 (enc/R8) (enc/RDX)))
+           (b42 (enc/x-alu-ri (enc/x-mov-rr b41 0 (enc/RDX) (enc/R14)) 5 0 (enc/RDX) 1))
+           (b43 (enc/x-cmovcc (enc/x-alu-rr b42 7 0 (enc/R8) (enc/RDX)) (enc/CC-G) 0 (enc/R8) (enc/RDX)))
+           (b44 (enc/x-mov-rm b43 0 (enc/RDX) (enc/RSP) (fx+ tmp-off 12)))
+           (b45 (enc/x-cmovcc (enc/x-alu-rr b44 7 0 (enc/R8) (enc/RDX)) (enc/CC-B) 0 (enc/R8) (enc/RDX)))
+           ;; If `(i64)(u64)fr > (i64)(i32)delta`: `late += 1`
+           (b46 (enc/x-movsxd b45 (enc/RDX) (enc/RCX)))
+           (lnl-p (enc/buf-new-lbl b46)) (l-nl (car lnl-p)) (b47 (cdr lnl-p))
+           (b48 (enc/x-jcc (enc/x-alu-rr b47 7 1 (enc/R8) (enc/RDX)) (enc/CC-LE) l-nl))
+           (b49 (enc/x-mov-mr (enc/x-alu-ri (enc/x-mov-rm b48 1 (enc/RDX) (enc/RSP) (fx+ tmp-off 24)) 0 1 (enc/RDX) 1)
+                              1 (enc/RSP) (fx+ tmp-off 24) (enc/RDX)))
+           ;; Stamp `fr` (@ +24) and `(k==0 ? sz : 0)` (@ +28) for `k = 0 .. sz - 1` (`ecx = k`, `eax = sz`, `r8d = fr`)
+           (b50 (enc/x-lea-rm (enc/buf-def-lbl b49 l-nl) (enc/R10) (enc/RBX) esoff))
+           (b51 (enc/x-alu-rr b50 6 0 (enc/RCX) (enc/RCX)))
+           (lst-p (enc/buf-new-lbl b51)) (l-st (car lst-p)) (b52 (cdr lst-p))
+           (lsd-p (enc/buf-new-lbl b52)) (l-sd (car lsd-p)) (b53 (cdr lsd-p))
+           (b54 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b53 l-st) 7 0 (enc/RCX) (enc/RAX)) (enc/CC-AE) l-sd))
+           (b55 (enc/x-alu-rr (enc/x-mov-rr b54 0 (enc/RDX) (enc/R15)) 0 0 (enc/RDX) (enc/RCX)))
+           (b56 (emit-ev-ptr b55 (enc/RSI) (enc/R10) (enc/RDX) 32))
+           (b57 (enc/x-mov-mr b56 0 (enc/RSI) 24 (enc/R8)))
+           (b58 (enc/x-cmovcc (enc/x-test-rr (enc/x-alu-rr b57 6 0 (enc/RDX) (enc/RDX)) 0 (enc/RCX) (enc/RCX))
+                              (enc/CC-E) 0 (enc/RDX) (enc/RAX)))
+           (b59 (enc/x-jmp (enc/x-alu-ri (enc/x-mov-mr b58 0 (enc/RSI) 28 (enc/RDX)) 0 0 (enc/RCX) 1) l-st))
+           ;; Advance `staged += sz`, `cur += sz`, `rem -= sz`, `budget -= sz`, `last_fr = fr`
+           (b60 (enc/x-alu-rr (enc/buf-def-lbl b59 l-sd) 0 0 (enc/R15) (enc/RAX)))
+           (b61 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rm b60 0 (enc/RDX) (enc/RSP) tmp-off) 0 0 (enc/RDX) (enc/RAX)) 0 (enc/RSP) tmp-off (enc/RDX)))
+           (b62 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rm b61 0 (enc/RDX) (enc/RSP) (fx+ tmp-off 4)) 5 0 (enc/RDX) (enc/RAX)) 0 (enc/RSP) (fx+ tmp-off 4) (enc/RDX)))
+           (b63 (enc/x-mov-mr (enc/x-alu-rr b62 5 0 (enc/R9) (enc/RAX)) 0 (enc/RSP) (fx+ tmp-off 8) (enc/R9)))
+           (b64 (enc/x-jmp (enc/x-mov-mr b63 0 (enc/RSP) (fx+ tmp-off 12) (enc/R8)) l-top))
+           ;; Malformed unit: `malf += 1`, `cur += 1`, `rem -= 1`, `budget -= 1`, continue
+           (b65 (enc/x-mov-mr (enc/x-alu-ri (enc/x-mov-rm (enc/buf-def-lbl b64 l-bad) 1 (enc/RDX) (enc/RSP) (fx+ tmp-off 16)) 0 1 (enc/RDX) 1)
+                              1 (enc/RSP) (fx+ tmp-off 16) (enc/RDX)))
+           (b66 (enc/x-mov-mr (enc/x-alu-ri (enc/x-mov-rm b65 0 (enc/RDX) (enc/RSP) tmp-off) 0 0 (enc/RDX) 1) 0 (enc/RSP) tmp-off (enc/RDX)))
+           (b67 (enc/x-mov-mr (enc/x-alu-ri (enc/x-mov-rm b66 0 (enc/RDX) (enc/RSP) (fx+ tmp-off 4)) 5 0 (enc/RDX) 1) 0 (enc/RSP) (fx+ tmp-off 4) (enc/RDX)))
+           (b68 (enc/x-jmp (enc/x-mov-mr (enc/x-alu-ri (enc/x-mov-rm b67 0 (enc/RDX) (enc/RSP) (fx+ tmp-off 8)) 5 0 (enc/RDX) 1)
+                                         0 (enc/RSP) (fx+ tmp-off 8) (enc/RDX)) l-top))
+           ;; Done: save `staged`, publish `cur` -> `[slab + 256]` (AFTER event_stage writes!), bump `malf` & `late`
+           (b69 (enc/x-mov-mr (enc/buf-def-lbl b68 l-dn) 0 (enc/RSP) (fx+ tmp-off 32) (enc/R15)))
+           (b70 (enc/x-mov-mr (enc/x-mov-rm b69 0 (enc/RCX) (enc/RSP) tmp-off) 0 (enc/RBX) 256 (enc/RCX)))
+           (b71 (emit-bump-stat (enc/x-mov-rm b70 1 (enc/RCX) (enc/RSP) (fx+ tmp-off 16)) p (enc/RBX) 1 (enc/RCX)))
+           (b72 (emit-bump-stat (enc/x-mov-rm b71 1 (enc/RCX) (enc/RSP) (fx+ tmp-off 24)) p (enc/RBX) 2 (enc/RCX))))
+      b72)))
