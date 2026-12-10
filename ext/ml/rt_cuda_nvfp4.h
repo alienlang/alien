@@ -3720,6 +3720,8 @@ static int rt_nvfp4_matmul(RtState *st, bool allow_gemm, char **a, char *errcode
     CUdeviceptr po = out->dev_ptr;
     uint32_t um = (uint32_t)M, un = (uint32_t)N, uk = (uint32_t)K;
     if (M == 1) {
+        int fast_rc = rt_fp4_try_gemv_m1_fast(st, px, pw, ps1, ps2, pr, po, un, uk, errcode, errbuf, errsz);
+        if (fast_rc != 0) return fast_rc;
         unsigned gx = (unsigned)(((uint64_t)N + 3ULL) / 4ULL);
         void *params[] = {&px, &pw, &ps1, &ps2, &pr, &po, &un, &uk};
         return rt_nvfp4_launch(st, RT_NVFP4_FN_GEMV_M1, gx, 1u, 128u, params, errcode, errbuf, errsz);
