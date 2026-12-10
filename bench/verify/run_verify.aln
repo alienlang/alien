@@ -3591,6 +3591,12 @@
     (vec "OsBootAccessSafety" 'proof "bench/verify/os/OsBootAccessSafety.lean" nil nil)
     (vec "OsBootAccessObligations" 'proof "bench/verify/os/OsBootAccessObligations.lean" nil nil)
     (vec "AlienOsBootCert" 'proof "bench/verify/os/AlienOsBootCert.lean" nil nil)
+    (vec "OsBootSmExtracted" 'extracted "bench/verify/os/OsBootSmExtracted.lean" "lib/os_boot_sm.aln"
+         (rv-os-boot-sm-roots))
+    (vec "OsBootCtlSafety" 'proof "bench/verify/os/OsBootCtlSafety.lean" nil nil)
+    (vec "OsBootCommitSafety" 'proof "bench/verify/os/OsBootCommitSafety.lean" nil nil)
+    (vec "OsKeystoreSafety" 'proof "bench/verify/os/OsKeystoreSafety.lean" nil nil)
+    (vec "OsInitSafety" 'proof "bench/verify/os/OsInitSafety.lean" nil nil)
     (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os_dev_access.aln"
          (rv-os-dev-access-roots))
     (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
@@ -3673,6 +3679,16 @@
 ;; alien-lean roots of OsBootAccessExtracted: the 24 pure boot, package and keystore decision roots in
 ;; lib/os_boot_access.aln (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.2), extracted from the parsed module
 ;; itself (no declaration slicing), so the extracted bodies are exactly the ones Alien compiles.
+(def rv-os-boot-sm-roots ()
+  (cat "os_boot_sm/sm-ctl-mirror-winner,os_boot_sm/sm-ctl-trial-next-state,"
+       "os_boot_sm/sm-ctl-trial-next-tries,os_boot_sm/sm-ctl-seq-next,os_boot_sm/sm-ctl-anchor-copy-safe,"
+       "os_boot_sm/sm-com-claim-admit,os_boot_sm/sm-com-c3-next-latch,os_boot_sm/sm-com-c2-confirm-ok,"
+       "os_boot_sm/sm-com-c6-ram-ok,os_boot_sm/sm-com-unit-precedence,"
+       "os_boot_sm/sm-ks-freeze-next,os_boot_sm/sm-ks-prepare-ok,os_boot_sm/sm-ks-commit-ok,"
+       "os_boot_sm/sm-ks-abort-next-reconciled,os_boot_sm/sm-ks-oneshot-next-active,os_boot_sm/sm-ks-cap-live,"
+       "os_boot_sm/sm-init-svc-next,os_boot_sm/sm-init-health-ok,os_boot_sm/sm-init-launch-cut-ok,"
+       "os_boot_sm/sm-init-kahn-step-ok,os_boot_sm/sm-init-kahn-next-rem"))
+
 (def rv-os-boot-access-roots ()
   (cat "os_boot_access/os-ba-valid-id-p,os_boot_access/os-ba-valid-ctr-p,"
        "os_boot_access/os-ba-release-admit-core,os_boot_access/os-ba-update-admit-core,"
