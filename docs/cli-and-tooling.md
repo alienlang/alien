@@ -63,11 +63,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 
 - **`make all`:**
   - Builds `build/alien-compiler` (**Stage-2 == Stage-3 fixed point**: Stage 1 via C Stage-0 VM, Stage 2 via Stage 1, Stage 3 via Stage 2; Stage 2 and Stage 3 are byte-identical).
-  - Builds all 15 native tools (`build/alien*`) and incrementally re-renders changed `.aln` files into [`docs/rendered/`](rendered/) (pass `NO_RENDER=1` to skip rendering).
+  - Builds all 16 native tools (`build/alien*`) and incrementally re-renders changed `.aln` files into [`docs/rendered/`](rendered/) (pass `NO_RENDER=1` to skip rendering).
 - **`make render-src`:** Incrementally re-renders changed modular `.aln` files (`src/xa_*.aln` excluding [`xa_compiler_all.aln`](../src/xa_compiler_all.aln), `tools/xa_*.aln`, `lib/*.aln`, `examples/*.aln`) into all 9 languages under [`docs/rendered/`](rendered/) via [`./tools/scripts/render-src.aln`](../tools/scripts/render-src.aln) (`RENDER_JOBS=4`; override with `$RENDER_LANGS` or `--langs`).
 - **`make compiler`:** Builds `build/alien-compiler` from [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln), verifying exact byte-for-byte **Stage-2 == Stage-3**. Uses a SHA-256-checked `.build_cache` entry when present; pass `NO_CACHE=1` to bypass the cache and re-verify the fixed point.
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch.
-- **`make tools`:** Builds all 15 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`.
+- **`make tools`:** Builds all 16 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
 - **`make assemble`:** Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 199 modules in `COMPILER_MODULES` (`179` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
@@ -913,7 +913,7 @@ build/alien-fmt --fold-discovered combined.aln > folded.aln
 
 ## 9. Standalone Toolchain Reference
 
-All 15 native tools are written in pure-by-default Alien, compile to zero-libc static ELF64 binaries, and live in `build/`.
+All 16 native tools are written in pure-by-default Alien, compile to zero-libc static ELF64 binaries, and live in `build/`.
 
 - **`alien`:**
   - **Source:** [`tools/xa_cli.aln`](../tools/xa_cli.aln)
@@ -1014,12 +1014,12 @@ build/alien-run --self-test
 `build/alien-pkg` (built by `make build/alien-pkg` or `make tools` from [`tools/scripts/alien-pkg.aln`](../tools/scripts/alien-pkg.aln)) builds and checks AlienOS boot-pkg artifacts ([AlienOS Boot, Packages & Keystore Design](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md) Sections 4, 5 and 9.1, Appendix B) over the shared codecs, so its envelope, signature and CID checks are the boot path's own; `verify` is codec-level slot verification and does not cover executable image admission or the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
 
 ```bash
-PATH="$PWD/build:$PATH" ./tools/scripts/alien-pkg.aln anchors --epoch 1 --device-class 1 --thr 1,1,1,1 --pin <aosbs1> --key demo:1 --key demo:2 --key demo:3 --key demo:4 --out aost1.bin
-PATH="$PWD/build:$PATH" ./tools/scripts/alien-pkg.aln build --spec files.spec --out files.bundle
-PATH="$PWD/build:$PATH" ./tools/scripts/alien-pkg.aln release --spec release.spec --out slot.bin --first-release --history-out releases.txt
-PATH="$PWD/build:$PATH" ./tools/scripts/alien-pkg.aln release --spec next.spec --out slot2.bin --history releases.txt --history-out releases2.txt
-PATH="$PWD/build:$PATH" ./tools/scripts/alien-pkg.aln verify --slot slot.bin --anchors aost1.bin --partition-size 1048576 --tier 1 --stage1-version 1 --svn-bound 4294967295
-PATH="$PWD/build:$PATH" ./tools/scripts/alien-pkg.aln inspect slot.bin
+./build/alien-pkg anchors --epoch 1 --device-class 1 --thr 1,1,1,1 --pin <aosbs1> --key demo:1 --key demo:2 --key demo:3 --key demo:4 --out aost1.bin
+./build/alien-pkg build --spec files.spec --out files.bundle
+./build/alien-pkg release --spec release.spec --out slot.bin --first-release --history-out releases.txt
+./build/alien-pkg release --spec next.spec --out slot2.bin --history releases.txt --history-out releases2.txt
+./build/alien-pkg verify --slot slot.bin --anchors aost1.bin --partition-size 1048576 --tier 1 --stage1-version 1 --svn-bound 4294967295
+./build/alien-pkg inspect slot.bin
 ```
 
 - **Subcommands**:
