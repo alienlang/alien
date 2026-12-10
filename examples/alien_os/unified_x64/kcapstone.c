@@ -5,6 +5,12 @@
 #include "ktpm.h"
 #include "kkeystore.h"
 #include "capstone_policy_tables.h"
+#if defined(CAPSTONE_PQ_STAGE1) && (CAPSTONE_PQ_STAGE1 != 0)
+#include "cap_mldsa65_verify.h"
+#define CAP_PQ_STAGE1_ACTIVE 1
+#else
+#define CAP_PQ_STAGE1_ACTIVE 0
+#endif
 
 #define CAP_SLOT_A_SECTOR 16ull
 #define CAP_SLOT_A_CAP 2097152ull
@@ -165,6 +171,23 @@ static u8 cap_aosu1_buf[65540];
 static u8 cap_sig_buf[55296];
 static u8 cap_scratch[8192];
 static u8 cap_aosc_buf[8192];
+#if CAP_PQ_STAGE1_ACTIVE
+static u8 cap_pq_msg_and_sig[4 + 40 + 3309];
+static u64 g_pq_verify_cycles;
+static u64 g_pq_verify_count;
+#endif
+
+static inline u64 cap_rdtsc_ser(void) {
+    __asm__ volatile("lfence" ::: "memory");
+    u64 v = rdtsc();
+    __asm__ volatile("lfence" ::: "memory");
+    return v;
+}
+
+static void cap_zero_bytes(void *p, u64 n) {
+    volatile u8 *b = (volatile u8 *)p;
+    for (u64 i = 0; i < n; ++i) b[i] = 0;
+}
 
 static inline u8 *pa_ptr(u64 pa) { return (u8 *)(uintptr_t)pa; }
 static inline u8 *caps_of(unsigned d) { return caps_all + d * CAPS_DOM; }
@@ -3308,18 +3331,76 @@ _Noreturn void capstone_boot_stage1(void) {
     memcpy(stmt, "AOSTS1\0", 7);
     stmt[7] = 2u; /* BPK_KIND_RELEASE */
     memcpy(stmt + 8, aosu1_hash, 32);
+    u64 sig_entries_5x[16 * 5];
+    memset(sig_entries_5x, 0, sizeof sig_entries_5x);
     u64 n_valid = 0;
+    int ed_fail = 0;
+    int pq_fail = 0;
+    u64 prev_ord = 0;
+#if CAP_PQ_STAGE1_ACTIVE
+    g_pq_verify_cycles = 0;
+    g_pq_verify_count = 0;
+    if ((((u64)(uintptr_t)cap_pq_scratch) & 4095ull) != 0ull ||
+        (u64)(uintptr_t)cap_pq_scratch + sizeof cap_pq_scratch > G_POOL)
+        boot_err("ERR_CORRUPT", "pq_scratch_bounds");
+#endif
     for (unsigned i = 0; i < sig_cnt; ++i) {
         const u8 *ent = cap_sig_buf + 1 + (u64)i * 3405ull;
-        if (!mem_eq(ent, CAP_AOST1_KEY_ID, 32)) continue; /* skip unknown / wrong-role keys (allows mixed_role) */
-        u8 pksig[96];
-        memcpy(pksig, CAP_AOST1_ED_PK, 32);
-        memcpy(pksig + 32, ent + 32, 64);
-        if (cap_ed25519_verify(pksig, 96, stmt, 40, cap_scratch, sizeof cap_scratch) != 1)
-            boot_err("ERR_SIG", "ed25519");
-        ++n_valid;
+        u64 ord_id = 0;
+        if (i > 0) {
+            const u8 *prev = cap_sig_buf + 1 + (u64)(i - 1) * 3405ull;
+            if (mem_lt(prev, ent, 32)) ord_id = prev_ord + 1ull;
+            else if (mem_eq(prev, ent, 32)) ord_id = prev_ord;
+            else ord_id = 0ull;
+        }
+        prev_ord = ord_id;
+        int is_rel_key = mem_eq(ent, CAP_AOST1_KEY_ID, 32);
+        int is_plat_key = mem_eq(ent, CAP_AOST1_PLAT_KEY_ID, 32);
+        u64 is_known = (is_rel_key || is_plat_key) ? 1ull : 0ull;
+        u64 is_rel = is_rel_key ? 1ull : 0ull;
+        u64 ed_ok = 0ull;
+        u64 pq_ok = 0ull;
+        if (is_rel_key) {
+            u8 pksig[96];
+            memcpy(pksig, CAP_AOST1_ED_PK, 32);
+            memcpy(pksig + 32, ent + 32, 64);
+            ed_ok = (cap_ed25519_verify(pksig, 96, stmt, 40, cap_scratch, sizeof cap_scratch) == 1) ? 1ull : 0ull;
+            cap_zero_bytes(pksig, sizeof pksig);
+            if (!ed_ok) {
+                ed_fail = 1;
+            }
+#if CAP_PQ_STAGE1_ACTIVE
+            else {
+                p32(cap_pq_msg_and_sig, 0, 40u);
+                memcpy(cap_pq_msg_and_sig + 4, stmt, 40);
+                memcpy(cap_pq_msg_and_sig + 44, ent + 96, 3309);
+                u64 pq_t0 = cap_rdtsc_ser();
+                i64 pq_rc = cap_mldsa65_verify(CAP_AOST1_ML_PK, CAP_MLDSA65_PK_BYTES,
+                                               cap_pq_msg_and_sig, sizeof cap_pq_msg_and_sig,
+                                               cap_pq_scratch, sizeof cap_pq_scratch);
+                u64 pq_t1 = cap_rdtsc_ser();
+                cap_zero_bytes(cap_pq_msg_and_sig, sizeof cap_pq_msg_and_sig);
+                g_pq_verify_cycles += (pq_t1 - pq_t0);
+                ++g_pq_verify_count;
+                pq_ok = (pq_rc == 0) ? 1ull : 0ull;
+                if (!pq_ok) pq_fail = 1;
+            }
+#endif
+        }
+        sig_entries_5x[(u64)i * 5ull + 0ull] = ord_id;
+        sig_entries_5x[(u64)i * 5ull + 1ull] = is_known;
+        sig_entries_5x[(u64)i * 5ull + 2ull] = is_rel;
+        sig_entries_5x[(u64)i * 5ull + 3ull] = ed_ok;
+        sig_entries_5x[(u64)i * 5ull + 4ull] = pq_ok;
+        if (is_known && is_rel && ed_ok && (CAP_PQ_STAGE1_ACTIVE ? pq_ok : 1ull)) ++n_valid;
     }
-    if (n_valid < CAP_THR_RELEASE) boot_err("ERR_SIG", "threshold");
+    if (kkeystore_stage1_verify_sigs(1, (u64)sig_cnt, (u64)CAP_THR_RELEASE,
+                                     sig_entries_5x, CAP_PQ_STAGE1_ACTIVE) != 1) {
+        if (ed_fail) boot_err("ERR_SIG", "ed25519");
+        if (pq_fail) boot_err("ERR_PQ_SIG", "mldsa65");
+        boot_err("ERR_SIG", "threshold");
+    }
+    (void)cap_rdtsc_ser;
 
     /* 5. Parse & validate signed AOSU1_wire + Root 3 cap_ba_release_admit + kernel_cid + 6 policy digests. */
     if (n1 < 389 || mem_eq(cap_aosu1_buf, (const u8 *)"AOSU1\0", 6) == 0 || rd_u16(cap_aosu1_buf, 6) != 1)
@@ -3350,7 +3431,7 @@ _Noreturn void capstone_boot_stage1(void) {
         if (bi->test_mode == 2106ull) boot_err("ERR_PQ_SIG", "inject_pq_reject");
 #endif
         const char *tpm_err = "ERR_TPM_FAULT", *tpm_reason = "tpm_init";
-        if (ktpm_stage1_init(aosu1_hash, rel_svn, (bi->flags & G_BOOT_INFO_FLAG_PQ_STAGE1) ? 1u : 0u,
+        if (ktpm_stage1_init(aosu1_hash, rel_svn, (u8)CAP_PQ_STAGE1_ACTIVE,
                              &tpm_err, &tpm_reason) != 0)
             boot_err(tpm_err, tpm_reason);
         g_floor_svn = g_tpm_effective_svn;
@@ -3541,6 +3622,13 @@ _Noreturn void capstone_boot_stage1(void) {
     kv("apps", app_cnt);
     kv("multi", (u64)g_multi_caller);
     print("\n");
+#if CAP_PQ_STAGE1_ACTIVE
+    print("CAP_PQ1_VERIFIED cyc=");
+    num(g_pq_verify_cycles);
+    kv("sigs", g_pq_verify_count);
+    kv("pcr13_pq", (bi->flags & G_BOOT_INFO_FLAG_TPM) ? 1ull : 0ull);
+    print("\n");
+#endif
 
 #ifdef CAPSTONE_W1_TESTS
     if (bi->test_mode == 154 || bi->test_mode == 161 || bi->test_mode == 162 ||
