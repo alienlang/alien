@@ -785,6 +785,7 @@ export class AlienDBWorkerHost {
         session,
         reservation: rsv,
         activeLogName,
+        nextCkptId: (openOut.maxCkptId ?? 0n) + 1n,
         logLedger: new Map([[activeLogName, { appendedLsn: finalLsn, flushedLsn: finalLsn }]]),
         inFlightStorageOps: new Set(),
         pendingQueue: [],
@@ -860,7 +861,7 @@ export class AlienDBWorkerHost {
     );
 
     let inspRes = bridge.exec(OP.INSPECT, [engineFiles, [], 64n], { throwOnError: true });
-    let [maxLogSeq, _maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
+    let [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
 
     while (Array.isArray(suspects) && suspects.length > 0) {
       const samples = [];
@@ -876,7 +877,7 @@ export class AlienDBWorkerHost {
         samples.push([seq, rv.bytes]);
       }
       inspRes = bridge.exec(OP.INSPECT, [null, samples, 64n], { throwOnError: true });
-      [maxLogSeq, _maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
+      [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects] = inspRes.body;
     }
 
     for (const seg of segs) {
@@ -914,6 +915,7 @@ export class AlienDBWorkerHost {
       heapBudget,
       selGen,
       activeLogSeq,
+      maxCkptId,
       finalLsn,
       beginBody: begRes.body,
       endBody: endRes.body,
@@ -1268,6 +1270,251 @@ export class AlienDBWorkerHost {
     });
   }
 
+  async _pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish, explicitFlush = false) {
+    const logName = db.activeLogName;
+    try {
+      await this.trackStorageOp(dbId, db.session.appendLog(logName, frameBytes));
+      const ledger = db.logLedger.get(logName) ?? { appendedLsn: 0n, flushedLsn: 0n };
+      if (stageLsn > ledger.appendedLsn) ledger.appendedLsn = stageLsn;
+      db.logLedger.set(logName, ledger);
+    } catch (err) {
+      this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+      throw err;
+    }
+
+    let pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.PERSISTED, [stageLsn]);
+    if (!pubBody) {
+      throw new AlienDBError('unknown-outcome', 'handle retired before publication');
+    }
+
+    const shouldFlush =
+      db.durMode !== DUR_MODE_NONE &&
+      (db.durMode === DUR_MODE_FULL || Boolean(flushBeforePublish) || explicitFlush === true);
+
+    if (shouldFlush) {
+      try {
+        await this.trackStorageOp(dbId, db.session.flushFile(logName));
+        const ledger = db.logLedger.get(logName);
+        if (ledger && stageLsn > ledger.flushedLsn) ledger.flushedLsn = stageLsn;
+      } catch (err) {
+        this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+        throw err;
+      }
+      pubBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [stageLsn]);
+      if (!pubBody) {
+        throw new AlienDBError('unknown-outcome', 'handle retired before flush publication');
+      }
+    }
+
+    await this._notifyDirtySubscriptions(db, pubBody[2]);
+    return pubBody;
+  }
+
+  /** Execute complete durable checkpoint protocol (OP-MAINTAIN -> OPFS segments -> OP-WRITTEN -> manifest -> cleanup). */
+  async maintainCheckpoint(dbId) {
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const doFlush = db.durMode !== DUR_MODE_NONE;
+
+      // Flush pending appended log frames first so published == durable (required for synced ADRG checkpoints).
+      if (doFlush) {
+        const logName = db.activeLogName;
+        const ledger = db.logLedger.get(logName);
+        if (ledger && ledger.appendedLsn > ledger.flushedLsn) {
+          const targetLsn = ledger.appendedLsn;
+          try {
+            await this.trackStorageOp(dbId, db.session.flushFile(logName));
+            ledger.flushedLsn = targetLsn;
+          } catch (err) {
+            this.deliverStorageReport(dbId, capIncarnation, OP.PERSIST_FAILED, null);
+            throw err;
+          }
+          const flBody = this.deliverStorageReport(dbId, capIncarnation, OP.FLUSHED, [targetLsn]);
+          if (flBody) {
+            await this._notifyDirtySubscriptions(db, flBody[2]);
+          }
+        }
+      }
+
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const ckptId = db.nextCkptId ?? 1n;
+      const [segName, segBytes, targetSlotBg, manifestGen, manifestBytes, regSegName, regSegBytes] =
+        this._execEngine(db, OP.MAINTAIN, [1n, ckptId, freeBytes]);
+
+      const hasRegSeg = typeof regSegName === 'string' && regSegName.length > 0;
+      try {
+        await this.trackStorageOp(dbId, db.session.writeFile(segName, segBytes, { truncate: true }));
+        if (doFlush) {
+          await this.trackStorageOp(dbId, db.session.flushFile(segName));
+        }
+        if (hasRegSeg) {
+          await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regSegBytes, { truncate: true }));
+          if (doFlush) {
+            await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
+          }
+        }
+      } catch (err) {
+        try { this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [3n]); } catch { /* ignore */ }
+        try { await db.session.deleteFile(segName); } catch { /* ignore */ }
+        if (hasRegSeg) {
+          try { await db.session.deleteFile(regSegName); } catch { /* ignore */ }
+        }
+        throw err;
+      }
+
+      const writtenBody = this.deliverStorageReport(dbId, capIncarnation, OP.WRITTEN, null);
+      if (!writtenBody) {
+        throw new AlienDBError('unknown-outcome', 'handle retired before OP-WRITTEN');
+      }
+
+      try {
+        await this.trackStorageOp(
+          dbId,
+          db.session.writeManifestSlot(Number(targetSlotBg), manifestBytes, doFlush),
+        );
+      } catch (err) {
+        try { this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_FAILED, [manifestGen]); } catch { /* ignore */ }
+        try { await db.session.deleteFile(segName); } catch { /* ignore */ }
+        if (hasRegSeg) {
+          try { await db.session.deleteFile(regSegName); } catch { /* ignore */ }
+        }
+        throw err;
+      }
+
+      const pubRes = this.deliverStorageReport(dbId, capIncarnation, OP.MANIFEST_PUBLISHED, [manifestGen]);
+      if (!pubRes) {
+        throw new AlienDBError('unknown-outcome', 'handle retired before OP-MANIFEST-PUBLISHED');
+      }
+      db.nextCkptId = ckptId + 1n;
+
+      const obsoleteFiles = Array.isArray(pubRes[0]) ? pubRes[0] : [];
+      let deletedBytes = 0n;
+      for (const obs of obsoleteFiles) {
+        try {
+          const rv = await this.adapter._readFileVal(db.session.edDir, obs);
+          if (rv.kind === 'ok') deletedBytes += BigInt(rv.bytes.length);
+        } catch {
+          // Best-effort size probe.
+        }
+        try {
+          await db.session.deleteFile(obs);
+        } catch {
+          // Best-effort obsolete deletion.
+        }
+      }
+      if (obsoleteFiles.length > 0) {
+        try {
+          this.deliverStorageReport(dbId, capIncarnation, OP.MAINTAIN, [5n, deletedBytes, false]);
+        } catch {
+          // Best-effort obsolete-deleted accounting.
+        }
+      }
+
+      return {
+        checkpointId: ckptId,
+        manifestGen,
+        segmentName: segName,
+        registerSegmentName: hasRegSeg ? regSegName : null,
+        obsoleteFiles,
+      };
+    });
+  }
+
+  async syncCreateGroup(dbId, groupId) {
+    const gid61 = assertI61(groupId, 'groupId');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const [gid, lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.SYNC_CREATE_GROUP, [
+        gid61,
+        freeBytes,
+      ]);
+      if (lsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, lsn, frameBytes, flushBeforePublish);
+      }
+      return { groupId: gid, lsn, flushBeforePublish: Boolean(flushBeforePublish) };
+    });
+  }
+
+  async syncJoin(dbId, groupId) {
+    const gid61 = assertI61(groupId, 'groupId');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const [gid, lsn, frameBytes, flushBeforePublish] = this._execEngine(db, OP.SYNC_JOIN, [
+        gid61,
+        freeBytes,
+      ]);
+      if (lsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, lsn, frameBytes, flushBeforePublish);
+      }
+      return { groupId: gid, lsn, flushBeforePublish: Boolean(flushBeforePublish) };
+    });
+  }
+
+  async syncPass(dbId, peerId, passId, budgetRoundTrips = 16n) {
+    const pid = assertI61(passId, 'passId');
+    const bud = assertI61(budgetRoundTrips, 'budgetRoundTrips');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const [kind, wire, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
+        db,
+        OP.SYNC_PASS,
+        [peerId, pid, bud],
+      );
+      if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
+      }
+      return {
+        kind,
+        wire: wire ?? null,
+        clockSkew: Boolean(clockSkew),
+        stageLsn,
+      };
+    });
+  }
+
+  async syncStep(dbId, req) {
+    const role = assertI61(req.role, 'syncStep.role');
+    const ptMs = assertU60(req.physicalTimeMs ?? 0n, 'syncStep.physicalTimeMs');
+    const maxRespRows = assertI61(req.maxRespRows ?? 256n, 'syncStep.maxRespRows');
+    return await this._enqueue(dbId, async (db) => {
+      const capIncarnation = db.incarnation;
+      const freeBytes = await this.adapter.sampleFreeSpace(false);
+      const [elem0, elem1, clockSkew, stageLsn, frameBytes, flushBeforePublish] = this._execEngine(
+        db,
+        OP.SYNC_STEP,
+        [role, req.peerId, req.wire, ptMs, maxRespRows, freeBytes],
+      );
+      if (stageLsn > 0n && frameBytes && frameBytes.length > 0) {
+        await this._pumpStagedFrame(db, dbId, capIncarnation, stageLsn, frameBytes, flushBeforePublish);
+      }
+      if (role === 0n) {
+        return {
+          role: 0n,
+          responseWire: elem0 ?? null,
+          changed: Boolean(elem1),
+          clockSkew: Boolean(clockSkew),
+          stageLsn,
+        };
+      }
+      return {
+        role: 1n,
+        kind: elem0,
+        wire: elem1 ?? null,
+        clockSkew: Boolean(clockSkew),
+        stageLsn,
+      };
+    });
+  }
+
+  async syncAbort(dbId, peerId) {
+    return await this._enqueue(dbId, async (db) => {
+      const [remainingPasses] = this._execEngine(db, OP.SYNC_ABORT, [peerId]);
+      return { remainingPasses };
+    });
+  }
+
   async stats(dbId) {
     return await this._enqueue(dbId, async (db) => {
       const body = this._execEngine(db, OP.STATS, null);
@@ -1478,6 +1725,18 @@ export class AlienDBWorkerHost {
           result = await this.vectorSearch(args.dbId, args.req);
         } else if (cmd === 'maintain') {
           result = await this.maintain(args.dbId, args.args);
+        } else if (cmd === 'maintainCheckpoint') {
+          result = await this.maintainCheckpoint(args.dbId);
+        } else if (cmd === 'syncCreateGroup') {
+          result = await this.syncCreateGroup(args.dbId, args.groupId);
+        } else if (cmd === 'syncJoin') {
+          result = await this.syncJoin(args.dbId, args.groupId);
+        } else if (cmd === 'syncPass') {
+          result = await this.syncPass(args.dbId, args.peerId, args.passId, args.budgetRoundTrips);
+        } else if (cmd === 'syncStep') {
+          result = await this.syncStep(args.dbId, args.req);
+        } else if (cmd === 'syncAbort') {
+          result = await this.syncAbort(args.dbId, args.peerId);
         } else if (cmd === 'stats') {
           result = await this.stats(args.dbId);
         } else if (cmd === 'poll') {

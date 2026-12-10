@@ -299,6 +299,43 @@ export interface PollResult {
   rebuildFencePending: boolean;
 }
 
+export interface CheckpointResult {
+  checkpointId: bigint;
+  manifestGen: bigint;
+  segmentName: string;
+  registerSegmentName: string | null;
+  obsoleteFiles: string[];
+}
+
+export interface SyncBindResult {
+  groupId: bigint;
+  lsn: bigint;
+  flushBeforePublish: boolean;
+}
+
+export interface SyncPassResult {
+  kind: bigint;
+  wire: Uint8Array | null;
+  clockSkew: boolean;
+  stageLsn: bigint;
+}
+
+export interface SyncStepRequest {
+  role: bigint;
+  peerId: string;
+  wire: Uint8Array;
+  physicalTimeMs?: bigint;
+  maxRespRows?: bigint;
+}
+
+export type SyncStepResult =
+  | { role: 0n; responseWire: Uint8Array | null; changed: boolean; clockSkew: boolean; stageLsn: bigint }
+  | { role: 1n; kind: bigint; wire: Uint8Array | null; clockSkew: boolean; stageLsn: bigint };
+
+export interface SyncAbortResult {
+  remainingPasses: bigint;
+}
+
 export interface PlatformSupportResult {
   supported: boolean;
   missing: string[];
@@ -349,6 +386,12 @@ export class AlienDBMobile {
   search(req: SearchRequest): Promise<SearchResult>;
   vectorSearch(req: VectorSearchRequest): Promise<VectorHit[]>;
   maintain(args: MvValue[]): Promise<MvValue>;
+  maintainCheckpoint(): Promise<CheckpointResult>;
+  syncCreateGroup(groupId: bigint): Promise<SyncBindResult>;
+  syncJoin(groupId: bigint): Promise<SyncBindResult>;
+  syncPass(peerId: string, passId: bigint, budgetRoundTrips?: bigint): Promise<SyncPassResult>;
+  syncStep(req: SyncStepRequest): Promise<SyncStepResult>;
+  syncAbort(peerId: string): Promise<SyncAbortResult>;
   stats(): Promise<DbStats>;
   poll(): Promise<PollResult>;
   subscribe(spec: SubscribeSpec): AsyncIterable<SubscribeEvent>;
