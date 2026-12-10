@@ -15,7 +15,7 @@
           sec-ip-blocked? sec-host-is-private? sec-punycode-decode-label sec-host-homograph?)
 
   (import result :as res)
-  (import unicode :as uc)
+  (import unicode_data_prop :as udp)
   (import browser.verify_sec :as vs)
 
   ;; URL admission policy controlled exclusively by chrome/operator (never by documents).
@@ -444,7 +444,9 @@
     (if (null cps)
       nil
       (let* ((cp (car cps))
-             (sc (uc/script-name (uc/script cp))))
+             (sc (if (and (fx>= cp 0) (fx<= cp 1114111))
+                   (udp/script-long-name (udp/script-of cp))
+                   "Unknown")))
         (cond
           ((or (equal sc "Common") (equal sc "Inherited") (equal sc "Unknown"))
            (cps-mixed-script? (cdr cps) seen))

@@ -10,7 +10,7 @@
           css-parse-stylesheet css-parse-stylesheet-forgiving css-parse-inline-decls css-specificity-of
           css-color-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var
           css-rule-bucket-key css-index-rules css-cascade-decls-for-html-node css-cascade-decls-for-elem
-          css-compile-sheet-selectors
+          css-compile-sheet-selectors css-wrap-sheet-rules
           css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node
           css-match-html-node css-apply-rules-decls
           css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli css-opacity-q8
@@ -330,15 +330,81 @@
           nil
           (simple-spec-sel? s (fx+ i 1) n)))))
 
-  ;; Compute CSS Selectors Level 4 specificity key (`spec-key` of the (a, b, c) triple) via css_selector,
-  ;; using fast zero-alloc spec-scan on simple tag/.class/#id/descendant selectors and falling back on complex syntax.
+  ;; Pure CSS Selectors Level 4 specificity scanner (bounded depth <= 8; handles #id, .class, [attr], :pseudo, ::pseudo, :where/:is/:not).
+  (def- spec-l4-arm ((s str) (i i64) (end i64) (a i64) (b i64) (c i64) (in-where bool) (dep i64)) -> i64
+    (if (or (fx>= i end) (fx> dep 8))
+      (spec-key a b c)
+      (let ((ch (byte s i)))
+        (cond
+          ((or (fx= ch 34) (fx= ch 39))
+           (spec-l4-arm s (fx+ (css-string-end s (fx+ i 1) end ch) 1) end a b c in-where dep))
+          ((fx= ch 91)
+           (let ((rb (find-b s (fx+ i 1) end 93)))
+             (spec-l4-arm s (if (fx< rb 0) end (fx+ rb 1)) end a (if in-where b (fx+ b 1)) c in-where dep)))
+          ((fx= ch 35)
+           (spec-l4-arm s (sel-name-end s (fx+ i 1) end) end (if in-where a (fx+ a 1)) b c in-where dep))
+          ((fx= ch 46)
+           (spec-l4-arm s (sel-name-end s (fx+ i 1) end) end a (if in-where b (fx+ b 1)) c in-where dep))
+          ((fx= ch 58)
+           (if (and (fx< (fx+ i 1) end) (fx= (byte s (fx+ i 1)) 58))
+             (spec-l4-arm s (sel-name-end s (fx+ i 2) end) end a b (if in-where c (fx+ c 1)) in-where dep)
+             (let* ((ne (sel-name-end s (fx+ i 1) end))
+                    (nm (bytes-ascii-downcase (sub s (fx+ i 1) ne))))
+               (if (and (fx< ne end) (fx= (byte s ne) 40))
+                 (let ((rp (find-close-p s (fx+ ne 1) end 1)))
+                   (cond
+                     ((equal nm "where") (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a b c in-where dep))
+                     ((or (equal nm "is") (equal nm "not") (equal nm "has"))
+                      (let* ((sub-sc (if (fx>= dep 8) 0 (spec-l4-list s (fx+ ne 1) (if (fx< rp 0) end rp) 0 (fx+ dep 1))))
+                             (sa (fxshr sub-sc 16)) (sb (fxand (fxshr sub-sc 8) 255)) (sc0 (fxand sub-sc 255)))
+                        (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end
+                          (if in-where a (fx+ a sa)) (if in-where b (fx+ b sb)) (if in-where c (fx+ c sc0)) in-where dep)))
+                     (t (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a (if in-where b (fx+ b 1)) c in-where dep))))
+                 (spec-l4-arm s ne end a (if in-where b (fx+ b 1)) c in-where dep)))))
+          ((and (or (fx= i 0) (ws? (byte s (fx- i 1))) (fx= (byte s (fx- i 1)) 62)
+                    (fx= (byte s (fx- i 1)) 43) (fx= (byte s (fx- i 1)) 126) (fx= (byte s (fx- i 1)) 40) (fx= (byte s (fx- i 1)) 44))
+                (or (and (fx>= ch 97) (fx<= ch 122)) (and (fx>= ch 65) (fx<= ch 90))))
+           (spec-l4-arm s (sel-name-end s i end) end a b (if in-where c (fx+ c 1)) in-where dep))
+          (t (spec-l4-arm s (fx+ i 1) end a b c in-where dep))))))
+
+  (def- find-close-p ((s str) (i i64) (end i64) (d i64)) -> i64
+    (if (fx>= i end) -1
+      (let ((b (byte s i)))
+        (cond ((fx= b 40) (find-close-p s (fx+ i 1) end (fx+ d 1)))
+              ((fx= b 41) (if (fx= d 1) i (find-close-p s (fx+ i 1) end (fx- d 1))))
+              (t (find-close-p s (fx+ i 1) end d))))))
+
+  (def- find-top-cm ((s str) (i i64) (end i64) (d i64)) -> i64
+    (if (fx>= i end) -1
+      (let ((b (byte s i)))
+        (cond ((or (fx= b 40) (fx= b 91)) (find-top-cm s (fx+ i 1) end (fx+ d 1)))
+              ((or (fx= b 41) (fx= b 93)) (find-top-cm s (fx+ i 1) end (if (fx> d 0) (fx- d 1) 0)))
+              ((and (fx= b 44) (fx= d 0)) i)
+              (t (find-top-cm s (fx+ i 1) end d))))))
+
+  (def- spec-l4-list ((s str) (i i64) (end i64) (best i64) (dep i64)) -> i64
+    (if (or (fx>= i end) (fx> dep 8))
+      best
+      (let* ((cm (find-top-cm s i end 0))
+             (ae (if (fx< cm 0) end cm))
+             (sc (spec-l4-arm s i ae 0 0 0 nil dep))
+             (b1 (if (fx> sc best) sc best)))
+        (if (fx< cm 0) b1 (spec-l4-list s (fx+ cm 1) end b1 dep)))))
+
+  ;; Compute CSS Selectors Level 4 specificity key (`spec-key` of the (a, b, c) triple) cleanly with zero css_selector dep.
   (def css-specificity-of ((sel str)) -> i64
     (let* ((tr (trim sel)) (n (len tr)))
-      (if (and (fx> n 0) (simple-spec-sel? tr 0 n))
-        (spec-scan tr 0 n 0 0 0)
-        (match (cs/css-specificity tr)
-          ((res/Ok xs) (spec-triple-max xs 0))
-          ((res/Err _) (spec-scan tr 0 n 0 0 0))))))
+      (cond
+        ((fx= n 0) 0)
+        ((simple-spec-sel? tr 0 n) (spec-scan tr 0 n 0 0 0))
+        (t (spec-l4-list tr 0 n 0 0)))))
+
+  ;; Wrap stylesheet rules without invoking css_selector compilation (fast cold-path Diet Wave 6 + Perf Wave 10).
+  (def- wrap-rules-loop ((rs (list CssRule)) (acc (list CompiledRule))) -> (list CompiledRule)
+    (if (null rs) (reverse acc) (wrap-rules-loop (cdr rs) (cons (make-compiledrule (car rs) nil) acc))))
+
+  (def css-wrap-sheet-rules ((sheet CssSheet)) -> (list CompiledRule)
+    (wrap-rules-loop (csssheet-rules sheet) nil))
 
   ;; Pre-compile every rule's selector in a stylesheet once for O(1) reuse across DOM nodes.
   (def- compile-rules-loop ((rs (list CssRule)) (acc (list CompiledRule))) -> (list CompiledRule)
@@ -1147,8 +1213,7 @@
          (if (fx< rel-px 0) (css-len-none) (fx/ (fx* v rel-px) 100000)))
         (t (css-len-none)))))
 
-  ;; Resolved length in whole pixels of one CSS length token: px, em, rem, %, vw/vh, pt, ch, simple calc(),
-  ;; and unitless 0; `css-len-none` for auto/none/unknown units or complex calc().
+  ;; Resolved length in whole pixels of one CSS length token: px, em, rem, %, vw/vh, pt, ch, simple calc(), and unitless 0; `css-len-none` for auto/none/unknown units or complex calc().
   (def css-len-px ((raw str) (font-px i64) (rel-px i64)) -> i64
     (let* ((s (fast-lo (trim raw))) (n (len s)))
       (if (and (fx> n 6) (equal (sub s 0 5) "calc(") (fx= (byte s (fx- n 1)) 41))
@@ -1175,8 +1240,7 @@
         ((= k 3) (vec (at ts 0) (at ts 1) (at ts 2) (at ts 1)))
         (t (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3))))))
 
-  ;; Column template summary of `grid-template-columns`: (count . min-px) where `repeat(N, ...)` gives N,
-  ;; `repeat(auto-fill|auto-fit, minmax(Mpx, 1fr))` gives (0 . M), and a track list counts its tracks (capped at 24).
+  ;; Column template summary of `grid-template-columns`: (count . min-px) where `repeat(N, ...)` gives N, `repeat(auto-fill|auto-fit, minmax(Mpx, 1fr))` gives (0 . M), and a track list counts its tracks (capped at 24).
   (def css-grid-template ((raw str)) -> (pair i64 i64)
     (let* ((s (bytes-ascii-downcase (trim raw))) (n (len s)))
       (if (and (> n 7) (equal (sub s 0 7) "repeat("))
@@ -1192,28 +1256,22 @@
   (def css-resolve-var ((val str) (vars (map str str))) -> str
     (resolve-css-var val vars 0))
 
+  ;; Compact packed table of 56 named CSS colors ("name:RRGGBBAA;" -- eliminates 12 KB of cond branches).
+  (def- named-color-tab () -> str
+    ";black:000000ff;white:ffffffff;red:ff0000ff;green:008000ff;blue:0000ffff;transparent:00000000;gray:808080ff;grey:808080ff;silver:c0c0c0ff;yellow:ffff00ff;orange:ffa500ff;purple:800080ff;navy:000080ff;teal:008080ff;maroon:800000ff;olive:808000ff;lime:00ff00ff;aqua:00ffffff;cyan:00ffffff;fuchsia:ff00ffff;magenta:ff00ffff;pink:ffc0cbff;brown:a52a2aff;gold:ffd700ff;indigo:4b0082ff;violet:ee82eeff;darkgray:a9a9a9ff;darkgrey:a9a9a9ff;lightgray:d3d3d3ff;lightgrey:d3d3d3ff;whitesmoke:f5f5f5ff;gainsboro:dcdcdcff;crimson:dc143cff;tomato:ff6347ff;coral:ff7f50ff;salmon:fa8072ff;darkblue:00008bff;darkgreen:006400ff;darkred:8b0000ff;steelblue:4682b4ff;royalblue:4169e1ff;dodgerblue:1e90ffff;skyblue:87ceebff;slategray:708090ff;dimgray:696969ff;beige:f5f5dcff;ivory:fffff0ff;linen:faf0e6ff;lavender:e6e6faff;orchid:da70d6ff;tan:d2b48cff;khaki:f0e68cff;chocolate:d2691eff;firebrick:b22222ff;seagreen:2e8b57ff;")
+
+  (def- find-named-hex ((tab str) (tn i64) (key str) (kn i64) (i i64)) -> i64
+    (if (fx> (fx+ i (fx+ kn 9)) tn)
+      -1
+      (if (and (fx= (byte tab i) 59) (string-eq-at tab (fx+ i 1) key) (fx= (byte tab (fx+ i (fx+ kn 1))) 58))
+        (let ((h0 (fx+ i (fx+ kn 2)))) (hex-val tab h0 (fx+ h0 8) 0))
+        (let ((nx (find-b tab (fx+ i 1) tn 59)))
+          (if (fx< nx 0) -1 (find-named-hex tab tn key kn nx))))))
+
   ;; Packed 0xRRGGBBAA of an extended named CSS color, or -1.
   (def- named-color ((s str)) -> i64
-    (cond
-      ((equal s "black") 255) ((equal s "white") 4294967295) ((equal s "red") 4278190335)
-      ((equal s "green") 8388863) ((equal s "blue") 65535) ((equal s "transparent") 0)
-      ((or (equal s "gray") (equal s "grey")) 2155905279) ((equal s "silver") 3233857791)
-      ((equal s "yellow") 4294902015) ((equal s "orange") 4289003775) ((equal s "purple") 2147516671)
-      ((equal s "navy") 33023) ((equal s "teal") 8421631) ((equal s "maroon") 2147483903)
-      ((equal s "olive") 2155872511) ((equal s "lime") 16711935) ((or (equal s "aqua") (equal s "cyan")) 16777215)
-      ((or (equal s "fuchsia") (equal s "magenta")) 4278255615) ((equal s "pink") 4290825215)
-      ((equal s "brown") 2771004159) ((equal s "gold") 4292280575) ((equal s "indigo") 1258324735)
-      ((equal s "violet") 4001558271) ((or (equal s "darkgray") (equal s "darkgrey")) 2846468607)
-      ((or (equal s "lightgray") (equal s "lightgrey")) 3553874943) ((equal s "whitesmoke") 4126537215)
-      ((equal s "gainsboro") 3705462015) ((equal s "crimson") 3692313855) ((equal s "tomato") 4284696575)
-      ((equal s "coral") 4286533887) ((equal s "salmon") 4202722047) ((equal s "darkblue") 35839)
-      ((equal s "darkgreen") 6553855) ((equal s "darkred") 2332033279) ((equal s "steelblue") 1182971135)
-      ((equal s "royalblue") 1097458175) ((equal s "dodgerblue") 512819199) ((equal s "skyblue") 2278484991)
-      ((equal s "slategray") 1887473919) ((equal s "dimgray") 1768516095) ((equal s "beige") 4126530815)
-      ((equal s "ivory") 4294963455) ((equal s "linen") 4210091775) ((equal s "lavender") 3873897215)
-      ((equal s "orchid") 3664828159) ((equal s "tan") 3535047935) ((equal s "khaki") 4041641215)
-      ((equal s "chocolate") 3530104575) ((equal s "firebrick") 2988581631) ((equal s "seagreen") 780883967)
-      (t -1)))
+    (let ((n (len s)))
+      (if (or (fx< n 3) (fx> n 12)) -1 (let ((tab (named-color-tab))) (find-named-hex tab (len tab) s n 0)))))
 
   ;; Clamp to [0, 255].
   (def- c255 ((x i64)) -> i64 (cond ((< x 0) 0) ((> x 255) 255) (t x)))
@@ -1277,8 +1335,10 @@
                        (fxor (fxshl (fx* b 17) 8) 255))))))
       (t -1)))
 
-  ;; Packed 0xRRGGBBAA of any CSS color value (named, #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(),
-  ;; hsla()), or -1 for unknown values (currentColor, gradients, system colors).
+  (def- hex-ok-range? ((s str) (i i64) (e i64)) -> bool
+    (cond ((fx>= i e) t) ((hex-byte? (byte s i)) (hex-ok-range? s (fx+ i 1) e)) (t nil)))
+
+  ;; Packed 0xRRGGBBAA of any CSS color value (named, #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla()), or -1.
   (def css-color-rgba ((raw str)) -> i64
     (let* ((s0 (trim raw)) (n (len s0)))
       (if (and (fx> n 0) (fx= (byte s0 0) 35) (or (fx= n 7) (fx= n 4)))
@@ -1287,11 +1347,13 @@
           (cond
             ((= n 0) -1)
             ((= (byte s 0) 35)
-             (if (= n 5)
-               (match (st/parse-color-rgba (sub s 0 4))
-                 ((res/Ok c) (if (hex-byte? (byte s 4)) (fxor (fxand c (fx- -1 255)) (* (hex-val s 4 5 0) 17)) -1))
-             ((res/Err _) -1))
-           (match (st/parse-color-rgba s) ((res/Ok c) c) ((res/Err _) -1))))
+             (cond
+               ((and (fx= n 5) (hex-ok-range? s 1 5))
+                (fxor (fxshl (fx* (hex-val s 1 2 0) 17) 24)
+                      (fxor (fxshl (fx* (hex-val s 2 3 0) 17) 16)
+                            (fxor (fxshl (fx* (hex-val s 3 4 0) 17) 8) (fx* (hex-val s 4 5 0) 17)))))
+               ((and (fx= n 9) (hex-ok-range? s 1 9)) (hex-val s 1 9 0))
+               (t -1)))
         ((and (> n 5) (= (byte s (- n 1)) 41) (or (equal (sub s 0 4) "rgb(") (equal (sub s 0 5) "rgba(")))
          (let* ((lp (find-b s 0 n 40)) (as (color-args s (+ lp 1) (- n 1) (+ lp 1) nil)))
            (if (< (len as) 3)
@@ -1333,8 +1395,7 @@
   (def- sel-name-end ((s str) (i i64) (n i64)) -> i64
     (if (and (< i n) (ident-byte? (byte s i))) (sel-name-end s (+ i 1) n) i))
 
-  ;; Index bucket of a selector's rightmost compound, a necessary condition for any element it matches: `#id`,
-  ;; `.class` (first class), `t:tag`, or `*` (universal / attribute-only / pseudo-only compounds).
+  ;; Index bucket of a selector's rightmost compound, a necessary condition for any element it matches: `#id`, `.class` (first class), `t:tag`, or `*` (universal / attribute-only / pseudo-only compounds).
   (def css-rule-bucket-key ((sel str)) -> str
     (let* ((s (trim sel)) (n (len s))
            (c0 (+ (last-combinator s 0 n 0 -1) 1))
@@ -1348,9 +1409,7 @@
         ((and (< c0 n) (ident-start-byte? (byte s c0))) (cat "t:" (bytes-ascii-downcase (sub s c0 (sel-name-end s c0 n)))))
         (t "*"))))
 
-  ;; Cascade-ordered declarations for an html5 element from candidate compiled rules: normal rule declarations by
-  ;; (specificity, order), inline normal, !important rules, inline !important. Never fails: an exhausted selector
-  ;; work budget keeps only the inline declarations.
+  ;; Cascade-ordered declarations for an html5 element from candidate compiled rules: normal rule declarations by (specificity, order), inline normal, !important rules, inline !important. Never fails: an exhausted selector work budget keeps only the inline declarations.
   (def css-cascade-decls-for-html-node ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                                         (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
     (if (null crs)
@@ -1365,9 +1424,7 @@
              (isp (split-imp inline-decls)))
         (append (car pr) (append (car isp) (append (cdr pr) (cdr isp)))))))
 
-  ;; Cascade-ordered declarations for an element described by (tag, id, classes) using the bucketed rule index
-  ;; and simple compound matcher (`css-selector-matches-elem?`), for elements whose classes changed after parsing.
-  ;; Never fails: an exhausted selector work budget keeps only the inline declarations.
+  ;; Cascade-ordered declarations for an element described by (tag, id, classes) using the bucketed rule index and simple compound matcher (`css-selector-matches-elem?`), for elements whose classes changed after parsing. Never fails: an exhausted selector work budget keeps only the inline declarations.
   (def css-cascade-decls-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
                                    (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
     (if (null (csssheet-rules sheet))

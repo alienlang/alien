@@ -21,7 +21,7 @@
           select-options select-default-val select-label-for select-next-val)
 
   (import html5 :as h5)
-  (import css_selector :as cs)
+  (import browser.web_v16 :as w16)
   (import browser.limits :as lim)
   (import browser.legacy_html :as lh)
   (import browser.css_parse :as css)
@@ -117,36 +117,23 @@
               (sty-fg st) (sty-fs st) (sty-lh st) (sty-disp st) (sty-align st) (set-bit (sty-flags st) bit v)
               (sty-list-ty st) (sty-op st)))
 
-  ;; Style with key k set to v (zero HAMT allocation for hot keys).
+  ;; Style with key k set to v (single make-sty call site, zero HAMT allocation for hot keys).
   (def sp ((st Sty) (k str) (v i64)) -> Sty
-    (cond
-      ((equal k "fg") (make-sty (sty-s st) (sty-has-box st) (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                                (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                                v (sty-fs st) (sty-lh st) (sty-disp st) (sty-align st) (sty-flags st) (sty-list-ty st) (sty-op st)))
-      ((equal k "fs") (make-sty (sty-s st) (sty-has-box st) (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                                (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                                (sty-fg st) v (sty-lh st) (sty-disp st) (sty-align st) (sty-flags st) (sty-list-ty st) (sty-op st)))
-      ((equal k "lh") (make-sty (sty-s st) (sty-has-box st) (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                                (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                                (sty-fg st) (sty-fs st) v (sty-disp st) (sty-align st) (sty-flags st) (sty-list-ty st) (sty-op st)))
-      ((equal k "disp") (make-sty (sty-s st) (sty-has-box st) (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                                  (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                                  (sty-fg st) (sty-fs st) (sty-lh st) v (sty-align st) (sty-flags st) (sty-list-ty st) (sty-op st)))
-      ((equal k "align") (make-sty (sty-s st) (sty-has-box st) (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                                   (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                                   (sty-fg st) (sty-fs st) (sty-lh st) (sty-disp st) v (sty-flags st) (sty-list-ty st) (sty-op st)))
-      ((equal k "list") (make-sty (sty-s st) (sty-has-box st) (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                                  (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                                  (sty-fg st) (sty-fs st) (sty-lh st) (sty-disp st) (sty-align st) (sty-flags st) v (sty-op st)))
-      ((equal k "op") (make-sty (sty-s st) (sty-has-box st) (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                                (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                                (sty-fg st) (sty-fs st) (sty-lh st) (sty-disp st) (sty-align st) (sty-flags st) (sty-list-ty st) v))
-      ((equal k "bold") (sp-bit st 1 v)) ((equal k "mono") (sp-bit st 2 v)) ((equal k "ul") (sp-bit st 4 v))
-      ((equal k "pre") (sp-bit st 8 v)) ((equal k "upper") (sp-bit st 16 v)) ((equal k "link") (sp-bit st 32 v))
-      ((equal k "shadow") (sp-bit st 64 v))
-      (t (make-sty (put (sty-s st) k v) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                   (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                   (sty-fg st) (sty-fs st) (sty-lh st) (sty-disp st) (sty-align st) (sty-flags st) (sty-list-ty st) (sty-op st)))))
+    (let* ((s0 (sty-s st)) (hb (sty-has-box st))
+           (fg (sty-fg st)) (fs (sty-fs st)) (lh (sty-lh st)) (dp (sty-disp st))
+           (al (sty-align st)) (fl (sty-flags st)) (lt (sty-list-ty st)) (op (sty-op st)))
+      (cond
+        ((equal k "bold") (sp-bit st 1 v)) ((equal k "mono") (sp-bit st 2 v)) ((equal k "ul") (sp-bit st 4 v))
+        ((equal k "pre") (sp-bit st 8 v)) ((equal k "upper") (sp-bit st 16 v)) ((equal k "link") (sp-bit st 32 v))
+        ((equal k "shadow") (sp-bit st 64 v))
+        (t
+         (let ((is-fg (equal k "fg")) (is-fs (equal k "fs")) (is-lh (equal k "lh"))
+               (is-dp (equal k "disp")) (is-al (equal k "align")) (is-lt (equal k "list")) (is-op (equal k "op")))
+           (let ((hot (or is-fg is-fs is-lh is-dp is-al is-lt is-op)))
+             (make-sty (if hot s0 (put s0 k v)) (if hot hb t)
+               (sty-vars st) (sty-href st) (sty-click st) (sty-anc st) (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
+               (if is-fg v fg) (if is-fs v fs) (if is-lh v lh) (if is-dp v dp)
+               (if is-al v al) fl (if is-lt v lt) (if is-op v op))))))))
 
   ;; Style with all four margins (k "m") or paddings (k "p") set in a single Sty allocation.
   (def sp4 ((st Sty) (k str) (t0 i64) (r0 i64) (b0 i64) (l0 i64)) -> Sty
@@ -242,104 +229,30 @@
   (def- fast-lo ((s str)) -> str
     (if (has-upper? s 0 (len s)) (bytes-ascii-downcase s) s))
 
+  (def- tag-in? ((tab str) (tg str)) -> bool
+    (and (fx> (len tg) 0) (fx<= (len tg) 12) (fx>= (string-find tab (cat "|" tg "|") 0) 0)))
+
   ;; Elements never rendered in visual flow (metadata, scripts, embedded documents and vector graphics).
   (def skip-tag? ((tg str)) -> bool
-    (if (= (len tg) 0)
-      nil
-      (let ((b0 (byte tg 0)))
-        (cond
-          ((= b0 115) (or (equal tg "style") (equal tg "script") (equal tg "source")))
-          ((= b0 109) (or (equal tg "meta") (equal tg "map") (equal tg "math")))
-          ((= b0 116) (or (equal tg "title") (equal tg "template") (equal tg "track")))
-          ((= b0 104) (equal tg "head"))
-          ((= b0 110) (equal tg "noscript"))
-          ((= b0 105) (equal tg "iframe"))
-          ((= b0 108) (equal tg "link"))
-          ((= b0 111) (equal tg "object"))
-          ((= b0 101) (equal tg "embed"))
-          ((= b0 99) (equal tg "canvas"))
-          ((= b0 118) (equal tg "video"))
-          ((= b0 97) (equal tg "audio"))
-          ((= b0 100) (equal tg "dialog"))
-          ((= b0 98) (equal tg "base"))
-          ((= b0 112) (or (equal tg "picture") (equal tg "param")))
-          (t nil)))))
+    (tag-in? "|style|script|source|meta|map|math|title|template|track|head|noscript|iframe|link|object|embed|canvas|video|audio|dialog|base|picture|param|" tg))
 
-  ;; Block-level HTML elements (first-byte dispatched for O(1) lookup).
+  ;; Block-level HTML elements.
   (def block-tag? ((tg str)) -> bool
-    (if (= (len tg) 0)
-      nil
-      (let ((b0 (byte tg 0)))
-        (cond
-          ((= b0 100) (or (equal tg "div") (equal tg "details") (equal tg "dl") (equal tg "dt") (equal tg "dd")))
-          ((= b0 112) (or (equal tg "p") (equal tg "pre")))
-          ((= b0 104) (or (equal tg "h1") (equal tg "h2") (equal tg "h3") (equal tg "h4") (equal tg "h5")
-                          (equal tg "h6") (equal tg "header") (equal tg "hgroup")))
-          ((= b0 115) (or (equal tg "section") (equal tg "summary") (equal tg "search")))
-          ((= b0 97) (or (equal tg "article") (equal tg "aside") (equal tg "address")))
-          ((= b0 102) (or (equal tg "footer") (equal tg "figure") (equal tg "figcaption") (equal tg "form") (equal tg "fieldset")))
-          ((= b0 109) (or (equal tg "main") (equal tg "menu")))
-          ((= b0 117) (equal tg "ul"))
-          ((= b0 111) (equal tg "ol"))
-          ((= b0 98) (equal tg "blockquote"))
-          ((= b0 110) (equal tg "nav"))
-          ((= b0 99) (equal tg "center"))
-          ((= b0 108) (equal tg "legend"))
-          (t nil)))))
+    (tag-in? "|div|details|dl|dt|dd|p|pre|h1|h2|h3|h4|h5|h6|header|hgroup|section|summary|search|article|aside|address|footer|figure|figcaption|form|fieldset|main|menu|ul|ol|blockquote|nav|center|legend|" tg))
 
-  ;; Inline (phrasing) HTML elements (first-byte dispatched).
+  ;; Inline (phrasing) HTML elements.
   (def inline-tag? ((tg str)) -> bool
-    (if (= (len tg) 0)
-      nil
-      (let ((b0 (byte tg 0)))
-        (cond
-          ((= b0 97) (or (equal tg "a") (equal tg "abbr")))
-          ((= b0 115) (or (equal tg "span") (equal tg "strong") (equal tg "small") (equal tg "sup") (equal tg "sub")
-                          (equal tg "samp") (equal tg "s") (equal tg "strike")))
-          ((= b0 98) (or (equal tg "b") (equal tg "big") (equal tg "bdi") (equal tg "bdo")))
-          ((= b0 105) (or (equal tg "i") (equal tg "ins")))
-          ((= b0 99) (or (equal tg "code") (equal tg "cite")))
-          ((= b0 101) (equal tg "em"))
-          ((= b0 116) (or (equal tg "tt") (equal tg "time")))
-          ((= b0 100) (or (equal tg "del") (equal tg "dfn") (equal tg "data")))
-          ((= b0 107) (equal tg "kbd"))
-          ((= b0 113) (equal tg "q"))
-          ((= b0 109) (equal tg "mark"))
-          ((= b0 117) (equal tg "u"))
-          ((= b0 102) (equal tg "font"))
-          ((= b0 108) (equal tg "label"))
-          ((= b0 118) (equal tg "var"))
-          ((= b0 111) (equal tg "output"))
-          ((= b0 110) (equal tg "nobr"))
-          (t nil)))))
+    (tag-in? "|a|abbr|span|strong|small|sup|sub|samp|s|strike|b|big|bdi|bdo|i|ins|code|cite|em|tt|time|del|dfn|data|kbd|q|mark|u|font|label|var|output|nobr|" tg))
 
-  ;; True for the HTML elements this engine knows how to lay out (first-byte dispatched).
+  ;; True for the HTML elements this engine knows how to lay out.
   (def known-tag? ((tg str)) -> bool
     (or (block-tag? tg) (inline-tag? tg) (skip-tag? tg)
-        (let ((b0 (if (= (len tg) 0) 0 (byte tg 0))))
-          (cond
-            ((= b0 116) (or (equal tg "td") (equal tg "tr") (equal tg "th") (equal tg "table") (equal tg "thead")
-                            (equal tg "tbody") (equal tg "tfoot") (equal tg "textarea")))
-            ((= b0 108) (equal tg "li"))
-            ((= b0 105) (or (equal tg "img") (equal tg "input")))
-            ((= b0 98) (or (equal tg "br") (equal tg "body") (equal tg "button")))
-            ((= b0 104) (or (equal tg "hr") (equal tg "html")))
-            ((= b0 115) (or (equal tg "select") (equal tg "svg")))
-            ((= b0 111) (equal tg "option"))
-            ((= b0 99) (or (equal tg "caption") (equal tg "col") (equal tg "colgroup")))
-            ((= b0 112) (equal tg "progress"))
-            ((= b0 109) (equal tg "meter"))
-            ((= b0 119) (equal tg "wbr"))
-            ((= b0 35) (equal tg "#anon"))
-            (t nil)))))
+        (tag-in? "|td|tr|th|table|thead|tbody|tfoot|textarea|li|img|input|br|body|button|hr|html|select|svg|option|caption|col|colgroup|progress|meter|wbr|#anon|" tg)))
 
   ;; True for tags counted as ignored: unknown elements and embedded content the engine does not render.
   (def ignored-tag? ((tg str)) -> bool
-    (or (= (len tg) 0)
-        (not (known-tag? tg))
-        (equal tg "svg") (equal tg "canvas") (equal tg "video") (equal tg "audio")
-        (equal tg "iframe") (equal tg "object") (equal tg "embed")
-        (equal tg "noscript") (equal tg "template")))
+    (or (= (len tg) 0) (not (known-tag? tg))
+        (tag-in? "|svg|canvas|video|audio|iframe|object|embed|noscript|template|" tg)))
 
   ;; Display codes: 0 block, 1 inline, 2 none, 3 flex, 4 grid, 5 inline-block, 6 list-item, 7 table.
   (def display-code ((v str)) -> i64
@@ -350,17 +263,13 @@
       ((equal v "block") 0)
       (t -1)))
 
-  ;; Strip non-inherited V15 gradient/shadow metadata from sty-vars (zero HAMT ops when absent).
   (def- inh-vars ((v0 (map str str))) -> (map str str)
-    (let ((v1 (if (has v0 " __v15_grad") (del v0 " __v15_grad") v0))) (if (has v1 " __v15_sh") (del v1 " __v15_sh") v1)))
+    (let* ((v1 (if (has v0 " __v15_grad") (del v0 " __v15_grad") v0)) (v2 (if (has v1 " __v15_sh") (del v1 " __v15_sh") v1))
+           (v3 (if (has v2 " __v16_xf") (del v2 " __v16_xf") v2))) (if (has v3 " __v16_flt") (del v3 " __v16_flt") v3)))
   (def inherit ((p Sty)) -> Sty
     (let* ((cd (if (sty-has-box p) (get-or (sty-s p) "cdepth" 0) 0)) (m (if (= cd 0) (map) (map "cdepth" cd))))
-      (make-sty m (not (= cd 0)) (inh-vars (sty-vars p)) (sty-href p) (sty-click p) (sty-anc p)
-                (sty-anc-cls p) (sty-anc-tag p) (+ (sty-depth p) 1) (sty-fg p) (sty-fs p) (sty-lh p) 0 (sty-align p) (fxand (sty-flags p) 63) (sty-list-ty p) (sty-op p))))
-
-  ;; Page root style: default text color, 16px sans, line-height 1.55.
-  (def root-style ((d bool)) -> Sty
-    (make-sty (map) nil (map) "" "" 0 (map) (map) 0 (c-text d) 16 155 0 0 0 0 255))
+      (make-sty m (not (= cd 0)) (inh-vars (sty-vars p)) (sty-href p) (sty-click p) (sty-anc p) (sty-anc-cls p) (sty-anc-tag p) (+ (sty-depth p) 1) (sty-fg p) (sty-fs p) (sty-lh p) 0 (sty-align p) (fxand (sty-flags p) 63) (sty-list-ty p) (sty-op p))))
+  (def root-style ((d bool)) -> Sty (make-sty (map) nil (map) "" "" 0 (map) (map) 0 (c-text d) 16 155 0 0 0 0 255))
 
   ;; Default display of an element tag before CSS (first-byte dispatched).
   (def default-display ((tg str)) -> i64
@@ -377,77 +286,18 @@
   (def heading-level ((tg str)) -> i64
     (if (and (= (len tg) 2) (= (byte tg 0) 104) (>= (byte tg 1) 49) (<= (byte tg 1) 54)) (- (byte tg 1) 48) 0))
 
-  ;; Pre-built UA box map for `<td>` default cell padding.
-  (def- ua-td-map () -> (map str i64) (map "pt" 6 "pr" 10 "pb" 6 "pl" 10))
-  ;; Pre-built UA box map for `<p>` default vertical margins.
-  (def- ua-p-map () -> (map str i64) (map "mt" 14 "mb" 14))
-  ;; Pre-built UA box map for `<li>` default bottom margin.
-  (def- ua-li-map () -> (map str i64) (map "mb" 4))
-  ;; Fast fused `inherit` + `ua-style` for a child element (single Sty allocation on common tags, first-byte dispatched).
-  (def- ua-style-from-parent ((tg str) (p Sty) (d bool)) -> Sty
-    (let* ((cd (if (sty-has-box p) (get-or (sty-s p) "cdepth" 0) 0))
-           (hb (not (= cd 0)))
-           (m0 (if hb (map "cdepth" cd) (map)))
-           (fs (sty-fs p)) (lh (sty-lh p)) (fg (sty-fg p)) (al (sty-align p))
-           (fl (fxand (sty-flags p) 63)) (lt (sty-list-ty p)) (op (sty-op p))
-           (vars (inh-vars (sty-vars p))) (href (sty-href p)) (clk (sty-click p))
-           (anc (sty-anc p)) (acls (sty-anc-cls p)) (atag (sty-anc-tag p)) (dp (+ (sty-depth p) 1))
-           (b0 (if (= (len tg) 0) 0 (byte tg 0))))
-      (cond
-        ((and (= b0 97) (equal tg "a"))
-         (make-sty m0 hb vars href clk anc acls atag dp (c-link d) fs lh 1 al (fxor fl 36) lt op))
-        ((and (= b0 112) (equal tg "p"))
-         (make-sty (if hb (put (put m0 "mt" 14) "mb" 14) (ua-p-map)) t vars href clk anc acls atag dp fg fs lh 0 al fl lt op))
-        ((and (= b0 100) (equal tg "div"))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 0 al fl lt op))
-        ((and (= b0 115) (equal tg "span"))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
-        ((and (= b0 108) (equal tg "li"))
-         (make-sty (if hb (put m0 "mb" 4) (ua-li-map)) t vars href clk anc acls atag dp fg fs lh 6 al fl lt op))
-        ((and (= b0 116) (equal tg "td"))
-         (make-sty (if hb (put (put (put (put m0 "pt" 6) "pr" 10) "pb" 6) "pl" 10) (ua-td-map)) t
-                   vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
-        ((and (= b0 116) (or (equal tg "tr") (equal tg "tbody") (equal tg "thead") (equal tg "tfoot")))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
-        ((or (and (= b0 98) (equal tg "b")) (and (= b0 115) (equal tg "strong")))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al (fxor fl 1) lt op))
-        ((or (and (= b0 105) (equal tg "i")) (and (= b0 101) (equal tg "em")))
-         (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 1 al fl lt op))
-        (t (ua-style tg (make-sty m0 hb vars href clk anc acls atag dp fg fs lh 0 al fl lt op) d)))))
+  (def- ua-style-from-parent ((tg str) (p Sty) (d bool)) -> Sty (ua-style tg (inherit p) d))
 
   ;; User-agent default styling of an element (clean modern browser defaults), applied before author CSS.
   (def ua-style ((tg str) (st0 Sty) (d bool)) -> Sty
-    (let* ((disp (default-display tg)) (fs (sty-fs st0)) (hb (sty-has-box st0)) (op (sty-op st0))
-           (st (make-sty (sty-s st0) hb (sty-vars st0) (sty-href st0) (sty-click st0) (sty-anc st0)
-                         (sty-anc-cls st0) (sty-anc-tag st0) (sty-depth st0)
-                         (sty-fg st0) fs (sty-lh st0) disp (sty-align st0) (sty-flags st0) (sty-list-ty st0) op)))
+    (let* ((disp (default-display tg)) (fs (sty-fs st0))
+           (st (sp st0 "disp" disp)))
       (cond
-        ((or (equal tg "span") (equal tg "div") (equal tg "tr") (equal tg "tbody") (equal tg "thead") (equal tg "tfoot")
-             (equal tg "i") (equal tg "em") (equal tg "section") (equal tg "article") (equal tg "main") (equal tg "nav")
-             (equal tg "header") (equal tg "footer") (equal tg "aside"))
-         st)
-        ((equal tg "a")
-         (make-sty (sty-s st) hb (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                   (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                   (c-link d) fs (sty-lh st) disp (sty-align st) (fxor (sty-flags st) 36) (sty-list-ty st) op))
-        ((equal tg "td")
-         (if hb (sp4 st "p" 6 10 6 10)
-           (make-sty (ua-td-map) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                     (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)))
-        ((equal tg "li")
-         (if hb (sp st "mb" 4)
-           (make-sty (ua-li-map) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                     (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)))
-        ((equal tg "p")
-         (if hb
-           (make-sty (put (put (sty-s st) "mt" 14) "mb" 14) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                     (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)
-           (make-sty (ua-p-map) t (sty-vars st) (sty-href st) (sty-click st) (sty-anc st)
-                     (sty-anc-cls st) (sty-anc-tag st) (sty-depth st)
-                     (sty-fg st) fs (sty-lh st) disp (sty-align st) (sty-flags st) (sty-list-ty st) op)))
+        ((equal tg "a") (sp-bit (sp-bit (sp st "fg" (c-link d)) 32 1) 4 1))
+        ((equal tg "td") (sp4 st "p" 6 10 6 10))
+        ((equal tg "li") (sp st "mb" 4))
+        ((or (equal tg "p") (equal tg "dl") (equal tg "fieldset") (equal tg "address") (equal tg "details"))
+         (sp (sp st "mt" 14) "mb" 14))
         ((or (equal tg "strong") (equal tg "b") (equal tg "dt") (equal tg "summary") (equal tg "legend")) (sp-bit st 1 1))
         ((or (equal tg "sup") (equal tg "sub")) (sp st "fs" (imax 10 (/ (* fs 3) 4))))
         ((equal tg "th") (sp-bit (sp (sp4 st "p" 6 10 6 10) "bg" (c-code d)) 1 1))
@@ -456,8 +306,6 @@
                 (hfs (cond ((= hl 1) 30) ((= hl 2) 24) ((= hl 3) 19) ((= hl 4) 16) ((= hl 5) 14) (t 13))))
            (sp-bit (sp (sp (sp (sp st "mt" (/ (* hfs 2) 3)) "mb" (/ hfs 2)) "fs" hfs) "lh" 125) 1 1)))
         ((equal tg "body") (sp4 st "m" 8 8 8 8))
-        ((or (equal tg "dl") (equal tg "fieldset") (equal tg "address") (equal tg "details"))
-         (sp (sp st "mt" 14) "mb" 14))
         ((or (equal tg "code") (equal tg "kbd") (equal tg "samp") (equal tg "tt") (equal tg "var"))
          (sp-bit (sp (sp (sp st "bg" (if (= (fxand (sty-flags st) 8) 0) (c-code d) 0)) "rad" 4) "fs" (imax 10 (/ (* fs 7) 8))) 2 1))
         ((equal tg "pre")
@@ -756,9 +604,10 @@
               (sp st "pos" (cond ((equal v "sticky") 1) ((equal v "fixed") 2) ((equal v "absolute") 3) ((equal v "relative") 4) (t 0))))
              (t st)))
           ((= b0 102)
-           (if (or (equal p "font") (equal p "font-size") (equal p "font-weight") (equal p "font-family"))
-             (apply-font st p v)
-             (apply-layout st p v vw)))
+           (cond
+             ((or (equal p "font") (equal p "font-size") (equal p "font-weight") (equal p "font-family")) (apply-font st p v))
+             ((equal p "filter") (if (or (equal v "none") (fx= (len v) 0)) (del-var st " __v16_flt") (set-vars st (put (put (sty-vars st) " __v16_flt" v) " __v16_anc_flt" "1"))))
+             (t (apply-layout st p v vw))))
           ((= b0 116)
            (cond
              ((equal p "text-align")
@@ -770,12 +619,12 @@
              ((equal p "text-transform") (sp-bit st 16 (if (equal v "uppercase") 1 0)))
              ((equal p "text-overflow") (sp st "tovf" (w14/v14-parse-text-overflow v)))
              ((equal p "transform")
-              (let ((tr (w14/v14-parse-transform v vw 600)))
-                (if (or (w14/v14-transform-active? tr) (sty-has-box st))
-                  (sp (sp (sp (sp (sp (sp st "tr_x" (w14/transform2d-tx tr)) "tr_y" (w14/transform2d-ty tr))
+              (let ((tr (w14/v14-parse-transform v vw 600)) (stx (if (or (equal v "none") (fx= (len v) 0)) (del-var st " __v16_xf") (set-vars st (put (sty-vars st) " __v16_xf" v)))))
+                (if (or (w14/v14-transform-active? tr) (sty-has-box stx))
+                  (sp (sp (sp (sp (sp (sp stx "tr_x" (w14/transform2d-tx tr)) "tr_y" (w14/transform2d-ty tr))
                                   "tr_xp" (w14/transform2d-tx-pct tr)) "tr_yp" (w14/transform2d-ty-pct tr))
                           "tr_sx" (w14/transform2d-sx-pct tr)) "tr_sy" (w14/transform2d-sy-pct tr))
-                  st)))
+                  stx)))
              ((equal p "top")
               (if (equal v "auto") st (let ((lx (len-px-vp v fs vw vw))) (if (= lx -999999) st (sp st "top" (clampi lx 0 2048))))))
              (t st)))
@@ -1094,11 +943,12 @@
       (make-rulebuckets univ btag bid bcls
                         (not (null univ)) (not (null (map-keys btag)))
                         (not (null (map-keys bid))) (not (null (map-keys bcls))))
-      (let ((cr (car crs)))
-        (if (null (css/compiledrule-sel cr))
+      (let* ((cr (car crs))
+             (sel (css/cssrule-selector (css/compiledrule-rule cr))))
+        (if (not (w16/v16-selector-valid? sel))
           (bucketize-go (cdr crs) univ btag bid bcls)
           (let* ((ent (classify-rule cr))
-                 (k (css/css-rule-bucket-key (css/cssrule-selector (css/compiledrule-rule cr))))
+                 (k (css/css-rule-bucket-key sel))
                  (kn (len k)))
             (cond
               ((and (fx> kn 2) (fx= (byte k 0) 116) (fx= (byte k 1) 58))
@@ -1151,12 +1001,12 @@
                     (let ((d1 (get-or acls (ruleentry-fast-sub e) 0)) (d2 (get-or acls (ruleentry-fast-anc2 e) 0)))
                       (cond ((or (fx= d1 0) (fx= d2 0)) nil)
                             ((fx< d1 d2) t)
-                            (t (let ((csel (css/compiledrule-sel cr))) (if (null csel) nil (cs/css-matches-compiled? hdoc nid csel))))))))
+                            (t (w16/h5-matches-selector? hdoc nid (css/cssrule-selector (css/compiledrule-rule cr))))))))
                  (t
                   (let ((rc (ruleentry-fast-anc2 e)))
                     (if (or (not (fx= (fxand anc req) req)) (and (not quirks) (fx> (len rc) 0) (fx= (get-or acls rc 0) 0)))
                       nil
-                      (let ((csel (css/compiledrule-sel cr))) (if (null csel) nil (cs/css-matches-compiled? hdoc nid csel)))))))))
+                      (w16/h5-matches-selector? hdoc nid (css/cssrule-selector (css/compiledrule-rule cr)))))))))
         (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks (fx+ work 1) max-work
                       (if hit (cons (css/compiledrule-rule cr) acc) acc)))))
 

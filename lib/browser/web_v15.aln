@@ -672,18 +672,18 @@
   (def- isqrt ((n i64)) -> i64
     (cond ((fx<= n 0) 0) ((fx= n 1) 1) (t (isqrt-go n (fx+ (fxshr n 1) 1)))))
 
-  ;; Paint solid clipped rectangle using exact straight-alpha blend.
+  (def- pack-le-opaque ((r i64) (g i64) (b i64)) -> i64
+    (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
+
+  ;; Paint solid clipped rectangle using exact straight-alpha blend (single in-place u8-vec-set-u32 per pixel!).
   (def- blend-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
     (if (fx>= x x1) buf
-      (let* ((dr (at buf off)) (dg (at buf (fx+ off 1))) (db (at buf (fx+ off 2)))
+      (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
              (nr (v15-blend-channel sr dr sa))
              (ng (v15-blend-channel sg dg sa))
              (nb (v15-blend-channel sb db sa))
-             ((b1 !u8-vec) (u8-vec-set buf off nr))
-             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb))
-             ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-        (blend-row! b4 (fx+ off 4) (fx+ x 1) x1 sr sg sb sa))))
+             ((b1 !u8-vec) (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))))
+        (blend-row! b1 (fx+ off 4) (fx+ x 1) x1 sr sg sb sa))))
 
   (def- blend-rect! ((buf !u8-vec) (bw i64) (x0 i64) (y i64) (x1 i64) (y1 i64) (rgba i64) (eff-op i64)) -> !u8-vec
     (if (fx>= y y1) buf
@@ -722,15 +722,12 @@
              (sr (fxand (fxshr col 24) 255)) (sg (fxand (fxshr col 16) 255)) (sb (fxand (fxshr col 8) 255)))
         (if (fx= sa 0)
           (grad-row! buf (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op)
-          (let* ((dr (at buf off)) (dg (at buf (fx+ off 1))) (db (at buf (fx+ off 2)))
+          (let* ((dr (u8-vec-ref buf off)) (dg (u8-vec-ref buf (fx+ off 1))) (db (u8-vec-ref buf (fx+ off 2)))
                  (nr (v15-blend-channel sr dr sa))
                  (ng (v15-blend-channel sg dg sa))
                  (nb (v15-blend-channel sb db sa))
-                 ((b1 !u8-vec) (u8-vec-set buf off nr))
-                 ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) ng))
-                 ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) nb))
-                 ((b4 !u8-vec) (u8-vec-set b3 (fx+ off 3) 255)))
-            (grad-row! b4 (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op))))))
+                 ((b1 !u8-vec) (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))))
+            (grad-row! b1 (fx+ off 4) (fx+ x 1) x1 y bx by gw gh g eff-op))))))
 
   (def- grad-rows! ((buf !u8-vec) (bw i64) (x0 i64) (y i64) (x1 i64) (y1 i64)
                     (bx i64) (by i64) (gw i64) (gh i64) (g CssGradient) (eff-op i64)) -> !u8-vec

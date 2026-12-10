@@ -7,17 +7,21 @@
 ;;;          --file examples/alien_browser/browser_wasm_web.aln --out-obj alien_browser_web.wasm
 
 (import result :as res)
-(import json :as json)
-(import raster :as r)
+(import raster_scan :as r)
 (import browser.verify_sec :as vs)
 (import browser.limits :as lim)
 (import browser.sec_url :as u)
-(import browser.paint :as pt)
+(import browser.bitmap_types :as pt)
 (import browser.glyph_atlas :as ga)
 (import ttf :as ttf)
 (import browser.web_engine_core :as we)
 (import browser.web_media_core :as wm)
 (import browser.web_style :as ws)
+(import browser.web_v16 :as w16)
+
+;; Quote string as JSON using zero-dep wm/web-json-escape (removes 22 KB lib/json from cold Wasm).
+(def- qstr ((s str)) -> str
+  (cat "\"" (wm/web-json-escape s) "\""))
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -42,10 +46,10 @@
        (let ((raw (ffi-read-str in-ptr in-len)))
          (match (u/sec-url-parse raw (u/url-default-policy))
            ((res/Err e)
-            (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+            (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-buf out-cap))
            ((res/Ok su)
-            (write-out (cat "{\"ok\":true,\"canonical\":" (json/quote-str (u/safeurl-canonical su))
-                            ",\"origin\":" (json/quote-str (u/origin-to-str (u/safeurl-origin su))) "}")
+            (write-out (cat "{\"ok\":true,\"canonical\":" (qstr (u/safeurl-canonical su))
+                            ",\"origin\":" (qstr (u/origin-to-str (u/safeurl-origin su))) "}")
                        out-buf out-cap))))))))
 
 ;; Return lightweight zero-os_ref V15 runtime capability & security metadata JSON (full live AlienOS
@@ -54,7 +58,7 @@
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
-    (write-out "{\"ok\":true,\"version\":\"15.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":611,\"security_assertions\":1020,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+    (write-out "{\"ok\":true,\"version\":\"16.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":683,\"security_assertions\":1185,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
                out-buf out-cap)))
 
 (export-c "browser_audit_url_json" browser-audit-url-json
@@ -328,12 +332,11 @@
     0
     (let* ((h (if (fx< (fx- r1 r) srows) (fx- r1 r) srows))
            (nb (fx* (fx* pw h) 4))
-           (wrote (with-arena
-                    (let* (((b0 !u8-vec) (r/buf-make pw h))
-                           ((b1 !u8-vec) (we/web-paint-page! b0 pw h dq (fx+ sy (fx/ (fx* r 16) dq)) (we/web-page-with-strip-offset pg (fx/ (fx* r 16) dq))
-                                           (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
-                                           (bwstate-f2 st) (bwstate-a2 st))))
-                      (if (fx= (u8-vec-len b1) nb) (ffi-write-bytes (ffi-ptr-add out (fx* (fx* r pw) 4)) nb b1) -1)))))
+           ((b0 !u8-vec) (pt/buf-make pw h))
+           ((b1 !u8-vec) (we/web-paint-page! b0 pw h dq (fx+ sy (fx/ (fx* r 16) dq)) (we/web-page-with-strip-offset pg (fx/ (fx* r 16) dq))
+                           (bwstate-f0 st) (bwstate-a0 st) (bwstate-f1 st) (bwstate-a1 st)
+                           (bwstate-f2 st) (bwstate-a2 st)))
+           (wrote (if (fx= (u8-vec-len b1) nb) (ffi-write-bytes (ffi-ptr-add out (fx* (fx* r pw) 4)) nb b1) -1)))
       (if (fx= wrote nb) (paint-strips st pg pw dq sy (fx+ r h) r1 srows out) -1))))
 
 ;; Back buffer able to hold `need` bytes: the current mapping when large enough, else a fresh `ffi-alloc-buf`. The
@@ -416,7 +419,7 @@
           (ffi-copy-at out-buf (fx* (fx* (at plan 3) pw) 4) (bwframe-ptr fb) (fx* (fx* (at plan 2) pw) 4)
             (fx* (fx* (at plan 4) pw) 4))
           0)
-        (if (fx< (if (fx< r0 r1) (with-arena (paint-strips st2 (visible-page pg s0 s1) pw dq sy r0 r1 (strip-rows pw u) out-buf)) 0) 0)
+        (if (fx< (if (fx< r0 r1) (paint-strips st2 (visible-page pg s0 s1) pw dq sy r0 r1 (strip-rows pw u) out-buf) 0) 0)
           -1
           (progn
             (if (and (fx> (bwframe-ptr fb) 0) (fx>= (bwframe-cap fb) need))
@@ -611,13 +614,13 @@
               (changed (at r 3))
               (kind (click-kind pg x (fx+ y sy) (at r 1) changed))
               (info-pg (if (and changed (or (equal kind "summary") (equal kind "select"))) pg1 pg))
-              (js (cat "{\"ok\":true,\"nav_url\":" (json/quote-str (at r 1))
-                       ",\"hit_id\":" (json/quote-str (at r 2))
+              (js (cat "{\"ok\":true,\"nav_url\":" (qstr (at r 1))
+                       ",\"hit_id\":" (qstr (at r 2))
                        ",\"changed\":" (if changed "true" "false")
                        ",\"needs_js\":" (if (at r 4) "true" "false")
-                       ",\"title\":" (json/quote-str (we/webpage-title pg1))
+                       ",\"title\":" (qstr (we/webpage-title pg1))
                        ",\"content_h\":" (str (we/webpage-content-h pg1))
-                       ",\"kind\":" (json/quote-str kind)
+                       ",\"kind\":" (qstr kind)
                        ",\"info\":" (we/web-click-info-json-vp info-pg x y sy) "}")))
          (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
            (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
@@ -634,7 +637,7 @@
       (t
        (with-arena
          (let ((h (we/web-hover-url pg (clampi x-px -65536 65536) (clampi y-px -65536 65536) (clampi scroll-y 0 1073741824))))
-           (write-out (cat "{\"href\":" (json/quote-str (car h))
+           (write-out (cat "{\"href\":" (qstr (car h))
                            ",\"interactive\":" (if (cdr h) "true" "false") "}")
                       out-buf out-cap)))))))
 
@@ -642,7 +645,7 @@
 (def- logs-json ((xs (list str)) (first bool) (acc str)) -> str
   (if (null xs)
     (cat acc "]")
-    (logs-json (cdr xs) nil (cat acc (if first "" ",") (json/quote-str (car xs))))))
+    (logs-json (cdr xs) nil (cat acc (if first "" ",") (qstr (car xs))))))
 
 ;; Report cached-page metadata plus the read-only DevTools inspector summary as JSON.
 
@@ -664,8 +667,8 @@
         (write-out (cat "{\"ok\":false,\"fonts_loaded\":" nf ",\"loads\":" (str (bwstate-loads st)) "}")
                    out-buf out-cap)
         (with-arena
-          (write-out (cat "{\"ok\":true,\"title\":" (json/quote-str (we/webpage-title pg))
-                          ",\"url\":" (json/quote-str (we/webpage-url pg))
+          (write-out (cat "{\"ok\":true,\"title\":" (qstr (we/webpage-title pg))
+                          ",\"url\":" (qstr (we/webpage-url pg))
                           ",\"content_h\":" (str (we/webpage-content-h pg))
                           ",\"boxes\":" (str (len (we/webpage-boxes pg)))
                           ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg))
@@ -783,7 +786,7 @@
        (if (not (fx= (vs/sec-subresource-img-ok (clampi cnt0 -1 1000000) (clampi base-px -1 100000000) new-px) 1))
          -1
          (let* ((raw (ffi-read-str rgba-ptr rgba-len))
-                ((buf !u8-vec) (u8-vec-copy-str (r/buf-make w h) 0 raw))
+                ((buf !u8-vec) (u8-vec-copy-str (pt/buf-make w h) 0 raw))
                 (bm (pt/make-bitmapasset 0 "web" 1 w h buf)))
            (if replacing
              (let ((sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
@@ -804,7 +807,7 @@
       (if (fx= (len raw) 0)
         (write-out "[]" out-ptr out-cap)
         (with-arena
-          (write-out (wm/web-collect-inline-media-json raw 32) out-ptr out-cap))))))
+          (write-out (wm/web-h5-inline-media-json raw 32) out-ptr out-cap))))))
 
 ;; V12 bounded live Find-in-Page over the active WebPage returning `{ok, query, count, truncated, matches:[...]}`.
 (def browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
@@ -827,10 +830,7 @@
       (if (fx= (len (bwsub-raw-html sb)) 0)
         (write-out "{\"stylesheets\":[],\"images\":[],\"audios\":[]}" out-buf out-cap)
         (with-arena
-          (let* ((base (wm/web-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24))
-                 (auds (wm/web-extract-audio-subresources (bwsub-url sb) (bwsub-raw-html sb) 16)))
-            (write-out (cat (sub base 0 (fx- (len base) 1)) ",\"audios\":" (logs-json auds t "[") "}")
-                       out-buf out-cap)))))))
+          (write-out (wm/web-h5-subresources-json (bwsub-url sb) (bwsub-raw-html sb) 8 24 16) out-buf out-cap))))))
 
 ;; Form-value storage key of a control: uniquely scoped by parse generation and DOM node ID (`n:<gen>:<nid>` for
 ;; normal controls, `p:<gen>:<nid>` for password controls) so page attributes or stale renders can never collide.
@@ -898,7 +898,7 @@
                 (wm/web-encode-form-get-url (we/webpage-url pg) act vals (if btn? (we/webcontrol-name c) "")
                   (if btn? (we/webcontrol-value c) "")))))
     (if (fx= (vs/sec-form-url-ok (url-scheme-code url) (clampi (len url) 0 1000000000)) 1)
-      (cat "{\"ok\":true,\"action\":\"navigate\",\"url\":" (json/quote-str url) "}")
+      (cat "{\"ok\":true,\"action\":\"navigate\",\"url\":" (qstr url) "}")
       "{\"ok\":false,\"action\":\"blocked\",\"error\":\"form action blocked by URL policy\"}")))
 
 ;; Commit live value `val` (ignored for buttons) and focus `id` for control `c` of `pg` to the V9 cache only when
@@ -1193,32 +1193,282 @@
     ((equal (we/webcontrol-id (at cs i)) fid) (equal (we/webcontrol-kind (at cs i)) "password"))
     (t (ctl-is-password? cs (fx+ i 1) n fid))))
 
-;; Translate `browser_wasm_js.wasm` DOM diff keys (`d:t:<id>` -> `d:<id>`, `d:a:<len>:<id>:<attr>` -> `a:<id>\x01<attr>`)
-;; while preserving all original keys for roundtrip state restoration.
-(def- norm-js-state-go ((m (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
-  (if (null ks) acc
-    (let* ((k (car ks)) (rv (get m k)))
-      (if (not (stringp rv))
-        (norm-js-state-go m (cdr ks) acc)
-        (let* ((v rv) (kl (len k)) (a1 (put acc k v))
-               (a2 (cond
-                     ((and (fx> kl 4) (equal (sub k 0 4) "d:t:"))
-                      (put a1 (cat "d:" (sub k 4 kl)) v))
-                     ((and (fx> kl 5) (equal (sub k 0 4) "d:a:"))
-                      (let* ((c1 (string-find k ":" 4))
-                             (idlen (if (fx> c1 4) (parse-dec-v13 k 4 c1 0) -1))
-                             (id-end (fx+ (fx+ c1 1) idlen)))
-                        (if (or (fx<= idlen 0) (fx< id-end (fx+ c1 1)) (fx>= (fx+ id-end 1) kl))
-                          a1
-                          (put a1 (cat "a:" (sub k (fx+ c1 1) id-end) (bytes-byte 1) (sub k (fx+ id-end 1) kl)) v))))
-                     (t a1))))
-          (norm-js-state-go m (cdr ks) a2))))))
+;; Zero-dep flat JSON reader for browser_web_apply_js_state_json (removes 22 KB lib/json from cold Wasm).
+(def- jskip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+    (jskip-ws s (fx+ i 1) n) i))
 
-;; Extract a `(list str)` from a JSON array value, ignoring non-string entries.
-(def- json-vec-to-strs ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n) (reverse acc)
-    (let ((x (at v i)))
-      (json-vec-to-strs v (fx+ i 1) n (if (stringp x) (cons x acc) acc)))))
+(def- jhex-dig ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t -1)))
+
+(def- jpush-u8 ((sb !strbuf) (cp i64)) -> !strbuf
+  (cond
+    ((fx< cp 128) (strbuf-push-byte! sb cp))
+    ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6))) (fx+ 128 (fxand cp 63))))
+    (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12)))
+         (fx+ 128 (fxand (fxshr cp 6) 63))) (fx+ 128 (fxand cp 63))))))
+
+(def- jread-str-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx>= i n) (cons "" -1)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
+        ((fx= b 92)
+         (if (fx>= (fx+ i 1) n) (cons "" -1)
+           (let ((e (byte s (fx+ i 1))))
+             (cond
+               ((or (fx= e 34) (fx= e 92) (fx= e 47)) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb e)))
+               ((fx= e 110) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+               ((fx= e 114) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+               ((fx= e 116) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+               ((fx= e 98) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+               ((fx= e 102) (jread-str-go s (fx+ i 2) n (strbuf-push-byte! sb 12)))
+               ((and (fx= e 117) (fx<= (fx+ i 6) n))
+                (let ((h0 (jhex-dig (byte s (fx+ i 2)))) (h1 (jhex-dig (byte s (fx+ i 3))))
+                      (h2 (jhex-dig (byte s (fx+ i 4)))) (h3 (jhex-dig (byte s (fx+ i 5)))))
+                  (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0)) (cons "" -1)
+                    (jread-str-go s (fx+ i 6) n (jpush-u8 sb (fx+ (fxshl h0 12) (fx+ (fxshl h1 8) (fx+ (fxshl h2 4) h3))))))))
+               (t (cons "" -1))))))
+        (t (jread-str-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+(def- jread-str ((s str) (i i64) (n i64)) -> (pair str i64)
+  (if (or (fx>= i n) (not (fx= (byte s i) 34))) (cons "" -1) (jread-str-go s (fx+ i 1) n (strbuf-new 32))))
+
+(def- jskip-val ((s str) (i0 i64) (n i64) (d i64)) -> i64
+  (let ((i (jskip-ws s i0 n)))
+    (if (or (fx>= i n) (fx> d 16)) -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (cdr (jread-str s i n)))
+          ((or (fx= b 123) (fx= b 91))
+           (jskip-bal s (fx+ i 1) n (if (fx= b 123) 125 93) 1 nil nil))
+          (t (jskip-prim s i n)))))))
+
+(def- jskip-bal ((s str) (i i64) (n i64) (close i64) (dep i64) (ins bool) (esc bool)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    (ins (let ((b (byte s i)))
+           (cond (esc (jskip-bal s (fx+ i 1) n close dep t nil))
+                 ((fx= b 92) (jskip-bal s (fx+ i 1) n close dep t t))
+                 ((fx= b 34) (jskip-bal s (fx+ i 1) n close dep nil nil))
+                 (t (jskip-bal s (fx+ i 1) n close dep t nil)))))
+    (t (let ((b (byte s i)))
+         (cond
+           ((fx= b 34) (jskip-bal s (fx+ i 1) n close dep t nil))
+           ((or (fx= b 123) (fx= b 91)) (jskip-bal s (fx+ i 1) n close (fx+ dep 1) nil nil))
+           ((or (fx= b 125) (fx= b 93))
+            (if (fx= dep 1) (if (fx= b close) (fx+ i 1) -1) (jskip-bal s (fx+ i 1) n close (fx- dep 1) nil nil)))
+           (t (jskip-bal s (fx+ i 1) n close dep nil nil)))))))
+
+(def- jskip-prim ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (byte s i)))
+      (if (or (fx= b 44) (fx= b 125) (fx= b 93) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) i
+        (jskip-prim s (fx+ i 1) n)))))
+
+(def- jparse-str-map-go ((s str) (i0 i64) (n i64) (acc (map str str))) -> (pair (map str str) i64)
+  (let ((i (jskip-ws s i0 n)))
+    (cond
+      ((fx>= i n) (cons acc -1))
+      ((fx= (byte s i) 125) (cons acc (fx+ i 1)))
+      (t
+       (let* ((kp (jread-str s i n)) (k (car kp)))
+         (if (fx< (cdr kp) 0) (cons acc -1)
+           (let ((c0 (jskip-ws s (cdr kp) n)))
+             (if (or (fx>= c0 n) (not (fx= (byte s c0) 58))) (cons acc -1)
+               (let* ((v0 (jskip-ws s (fx+ c0 1) n))
+                      (is-s (and (fx< v0 n) (fx= (byte s v0) 34)))
+                      (vp (if is-s (jread-str s v0 n) (cons "" (jskip-val s v0 n 0))))
+                      (vn (cdr vp)))
+                 (if (fx< vn 0) (cons acc -1)
+                   (let* ((acc1 (if is-s (put-norm-kv acc k (car vp)) acc))
+                          (nx (jskip-ws s vn n)))
+                     (cond
+                       ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-str-map-go s (fx+ nx 1) n acc1))
+                       ((and (fx< nx n) (fx= (byte s nx) 125)) (cons acc1 (fx+ nx 1)))
+                       (t (cons acc1 -1))))))))))))))
+
+(def- put-norm-kv ((acc (map str str)) (k str) (v str)) -> (map str str)
+  (let* ((kl (len k)) (a1 (put acc k v)))
+    (cond
+      ((and (fx> kl 4) (equal (sub k 0 4) "d:t:"))
+       (put a1 (cat "d:" (sub k 4 kl)) v))
+      ((and (fx> kl 5) (equal (sub k 0 4) "d:a:"))
+       (let* ((c1 (string-find k ":" 4))
+              (idlen (if (fx> c1 4) (parse-dec-v13 k 4 c1 0) -1))
+              (id-end (fx+ (fx+ c1 1) idlen)))
+         (if (or (fx<= idlen 0) (fx< id-end (fx+ c1 1)) (fx>= (fx+ id-end 1) kl))
+           a1
+           (put a1 (cat "a:" (sub k (fx+ c1 1) id-end) (bytes-byte 1) (sub k (fx+ id-end 1) kl)) v))))
+      (t a1))))
+
+(def- jparse-str-list-go ((s str) (i0 i64) (n i64) (acc (list str))) -> (pair (list str) i64)
+  (let ((i (jskip-ws s i0 n)))
+    (cond
+      ((fx>= i n) (cons (reverse acc) -1))
+      ((fx= (byte s i) 93) (cons (reverse acc) (fx+ i 1)))
+      (t
+       (let* ((is-s (fx= (byte s i) 34))
+              (vp (if is-s (jread-str s i n) (cons "" (jskip-val s i n 0))))
+              (vn (cdr vp)))
+         (if (fx< vn 0) (cons (reverse acc) -1)
+           (let* ((acc1 (if is-s (cons (car vp) acc) acc))
+                  (nx (jskip-ws s vn n)))
+             (cond
+               ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-str-list-go s (fx+ nx 1) n acc1))
+               ((and (fx< nx n) (fx= (byte s nx) 93)) (cons (reverse acc1) (fx+ nx 1)))
+               (t (cons (reverse acc1) -1))))))))))
+
+;; V16 internal NUL-prefixed canvas/header metadata keys (disjoint from sec_url keys, which reject NUL bytes).
+(def- v16-canvas-meta-key ((uid i64)) -> str (cat (bytes-byte 0) "cmeta:" (str uid)))
+(def- v16-canvas-bmp-key ((uid i64)) -> str (cat (bytes-byte 0) "cbmp:" (str uid)))
+(def- v16-reg-hdr-key () -> str (cat (bytes-byte 0) "v16hdr"))
+
+(def- parse-pipe-i64 ((s str) (idx i64) (want i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0
+    (let ((p (let ((f (string-find s "|" i))) (if (fx< f 0) n f))))
+      (if (fx= idx want) (parse-dec-v13 s i p 0) (parse-pipe-i64 s (fx+ idx 1) want (fx+ p 1) n)))))
+
+(def- purge-nul-prefix-go ((ks (list str)) (m (map str pt/BitmapAsset)) (out (map str pt/BitmapAsset))) -> (map str pt/BitmapAsset)
+  (if (null ks) out
+    (let ((k (car ks)))
+      (if (and (fx> (len k) 0) (fx= (byte k 0) 0))
+        (purge-nul-prefix-go (cdr ks) m out)
+        (purge-nul-prefix-go (cdr ks) m (put out k (get m k)))))))
+
+(def- purge-nul-str-go ((ks (list str)) (m (map str str)) (out (map str str))) -> (map str str)
+  (if (null ks) out
+    (let ((k (car ks)))
+      (if (and (fx> (len k) 0) (fx= (byte k 0) 0))
+        (purge-nul-str-go (cdr ks) m out)
+        (purge-nul-str-go (cdr ks) m (put out k (get m k)))))))
+
+(struct CanvasDesc (uid i64) (gen i64) (cturn i64) (w i64) (h i64))
+
+(def- jparse-cdesc-obj ((s str) (i0 i64) (n i64) (uid i64) (gen i64) (cturn i64) (w i64) (h i64)) -> (pair CanvasDesc i64)
+  (let ((i (jskip-ws s i0 n)))
+    (cond
+      ((fx>= i n) (cons (make-canvasdesc -1 0 0 0 0) -1))
+      ((fx= (byte s i) 125) (cons (make-canvasdesc uid gen cturn w h) (fx+ i 1)))
+      (t
+       (let* ((kp (jread-str s i n)) (k (car kp)))
+         (if (fx< (cdr kp) 0) (cons (make-canvasdesc -1 0 0 0 0) -1)
+           (let ((c0 (jskip-ws s (cdr kp) n)))
+             (if (or (fx>= c0 n) (not (fx= (byte s c0) 58))) (cons (make-canvasdesc -1 0 0 0 0) -1)
+               (let* ((v0 (jskip-ws s (fx+ c0 1) n))
+                      (ve (jskip-prim s v0 n))
+                      (iv (parse-dec-v13 s v0 ve 0))
+                      (nx (jskip-ws s ve n))
+                      (u1 (if (equal k "uid") iv uid))
+                      (g1 (if (equal k "gen") iv gen))
+                      (t1 (if (equal k "content_turn_id") iv cturn))
+                      (w1 (if (equal k "w") iv w))
+                      (h1 (if (equal k "h") iv h)))
+                 (cond
+                   ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-cdesc-obj s (fx+ nx 1) n u1 g1 t1 w1 h1))
+                   ((and (fx< nx n) (fx= (byte s nx) 125)) (cons (make-canvasdesc u1 g1 t1 w1 h1) (fx+ nx 1)))
+                   (t (cons (make-canvasdesc -1 0 0 0 0) -1))))))))))))
+
+(def- jparse-canv-list-go ((s str) (i0 i64) (n i64) (acc (list CanvasDesc))) -> (pair (list CanvasDesc) i64)
+  (let ((i (jskip-ws s i0 n)))
+    (cond
+      ((fx>= i n) (cons nil -1))
+      ((fx= (byte s i) 93) (cons (reverse acc) (fx+ i 1)))
+      ((not (fx= (byte s i) 123)) (cons nil -1))
+      (t
+       (let* ((op (jparse-cdesc-obj s (fx+ i 1) n -1 0 0 0 0)) (vn (cdr op)))
+         (if (fx< vn 0) (cons nil -1)
+           (let ((acc1 (if (and (fx>= (canvasdesc-uid (car op)) 0) (fx< (len acc) 8)) (cons (car op) acc) acc))
+                 (nx (jskip-ws s vn n)))
+             (cond
+               ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-canv-list-go s (fx+ nx 1) n acc1))
+               ((and (fx< nx n) (fx= (byte s nx) 93)) (cons (reverse acc1) (fx+ nx 1)))
+               (t (cons nil -1))))))))))
+
+(struct JsStateEnv
+  (ok bool) (st (map str str)) (logs (list str)) (ckeys (list str)) (dp bool) (ran i64)
+  (has-v16 bool) (nav-seq i64) (inc i64) (st-turn i64) (canvases (list CanvasDesc)))
+
+(def- env-err () -> JsStateEnv (make-jsstateenv nil (map) nil nil nil 0 nil 0 0 0 nil))
+
+(def- env-with ((e JsStateEnv) (st (map str str)) (lg (list str)) (ck (list str)) (dp bool) (rn i64)
+                (v16 bool) (ns i64) (inc i64) (tn i64) (cv (list CanvasDesc))) -> JsStateEnv
+  (make-jsstateenv t st lg ck dp rn v16 ns inc tn cv))
+
+(def- jparse-env-kv ((s str) (k str) (v0 i64) (n i64) (e JsStateEnv)) -> (pair JsStateEnv i64)
+  (let ((st (jsstateenv-st e)) (lg (jsstateenv-logs e)) (ck (jsstateenv-ckeys e)) (dp (jsstateenv-dp e))
+        (rn (jsstateenv-ran e)) (v16 (jsstateenv-has-v16 e)) (ns (jsstateenv-nav-seq e))
+        (inc (jsstateenv-inc e)) (tn (jsstateenv-st-turn e)) (cv (jsstateenv-canvases e)))
+    (cond
+      ((and (equal k "state") (fx< v0 n) (fx= (byte s v0) 123))
+       (let ((mp (jparse-str-map-go s (fx+ v0 1) n (map)))) (cons (env-with e (car mp) lg ck dp rn v16 ns inc tn cv) (cdr mp))))
+      ((and (equal k "logs") (fx< v0 n) (fx= (byte s v0) 91))
+       (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil))) (cons (env-with e st (car lp) ck dp rn v16 ns inc tn cv) (cdr lp))))
+      ((and (equal k "click_keys") (fx< v0 n) (fx= (byte s v0) 91))
+       (let ((lp (jparse-str-list-go s (fx+ v0 1) n nil))) (cons (env-with e st lg (car lp) dp rn v16 ns inc tn cv) (cdr lp))))
+      ((equal k "default_prevented")
+       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck (equal (sub s v0 ve) "true") rn v16 ns inc tn cv) ve)))
+      ((equal k "scripts_ran")
+       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp (clampi (parse-dec-v13 s v0 ve 0) 0 100000) v16 ns inc tn cv) ve)))
+      ((equal k "nav_seq")
+       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp rn t (parse-dec-v13 s v0 ve 0) inc tn cv) ve)))
+      ((equal k "realm_incarnation")
+       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp rn t ns (parse-dec-v13 s v0 ve 0) tn cv) ve)))
+      ((equal k "state_turn_id")
+       (let ((ve (jskip-prim s v0 n))) (cons (env-with e st lg ck dp rn t ns inc (parse-dec-v13 s v0 ve 0) cv) ve)))
+      ((and (equal k "canvases") (fx< v0 n) (fx= (byte s v0) 91))
+       (let ((cp (jparse-canv-list-go s (fx+ v0 1) n nil))) (cons (env-with e st lg ck dp rn t ns inc tn (car cp)) (cdr cp))))
+      (t (cons e (jskip-val s v0 n 0))))))
+
+(def- jparse-env-go ((s str) (i0 i64) (n i64) (env JsStateEnv)) -> JsStateEnv
+  (let ((i (jskip-ws s i0 n)))
+    (cond
+      ((fx>= i n) (env-err))
+      ((fx= (byte s i) 125) (if (fx= (jskip-ws s (fx+ i 1) n) n) env (env-err)))
+      (t
+       (let* ((kp (jread-str s i n)) (k (car kp)))
+         (if (fx< (cdr kp) 0) (env-err)
+           (let ((c0 (jskip-ws s (cdr kp) n)))
+             (if (or (fx>= c0 n) (not (fx= (byte s c0) 58))) (env-err)
+               (let ((res (jparse-env-kv s k (jskip-ws s (fx+ c0 1) n) n env)))
+                 (if (fx< (cdr res) 0) (env-err)
+                   (let ((nx (jskip-ws s (cdr res) n)))
+                     (cond
+                       ((and (fx< nx n) (fx= (byte s nx) 44)) (jparse-env-go s (fx+ nx 1) n (car res)))
+                       ((and (fx< nx n) (fx= (byte s nx) 125)) (if (fx= (jskip-ws s (fx+ nx 1) n) n) (car res) (env-err)))
+                       (t (env-err))))))))))))))
+
+(def- parse-js-state-env ((raw str)) -> JsStateEnv
+  (let* ((n (len raw)) (i0 (jskip-ws raw 0 n)))
+    (if (or (fx>= i0 n) (not (fx= (byte raw i0) 123)))
+      (env-err)
+      (jparse-env-go raw (fx+ i0 1) n (make-jsstateenv t (map) nil nil nil 0 nil 0 0 0 nil)))))
+
+(def- reconcile-canv-go ((cs (list CanvasDesc)) (inc i64) (old-fv (map str str)) (old-im (map str pt/BitmapAsset))
+                         (new-fv (map str str)) (new-im (map str pt/BitmapAsset)) (miss (list str)))
+                        -> (pair (pair (map str str) (map str pt/BitmapAsset)) (list str))
+  (if (null cs)
+    (cons (cons new-fv new-im) (reverse miss))
+    (let* ((c (car cs)) (uid (canvasdesc-uid c)) (gen (canvasdesc-gen c)) (ct (canvasdesc-cturn c))
+           (w (canvasdesc-w c)) (h (canvasdesc-h c))
+           (mk (v16-canvas-meta-key uid)) (bk (v16-canvas-bmp-key uid))
+           (mval (cat (str inc) "|" (str ct) "|" (str gen) "|" (str w) "|" (str h)))
+           (same (and (equal (get-or old-fv mk "") mval) (has old-im bk)))
+           (fv1 (put new-fv mk mval))
+           (im1 (if same (put new-im bk (get old-im bk)) new-im))
+           (miss1 (if same miss
+                    (cons (cat "{\"uid\":" (str uid) ",\"gen\":" (str gen)
+                               ",\"content_turn_id\":" (str ct) ",\"w\":" (str w) ",\"h\":" (str h) "}") miss))))
+      (reconcile-canv-go (cdr cs) inc old-fv old-im fv1 im1 miss1))))
+
+(def- join-raw-list ((xs (list str)) (first bool) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* (((b1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((b2 !strbuf) (strbuf-push-str! b1 (car xs))))
+      (join-raw-list (cdr xs) nil b2))))
 
 ;; Return 1 if raw HTML contains `<script` tags or inline `on*=` event handlers, else 0.
 (def browser-web-has-scripts ((in-ptr any) (in-len i64)) -> i64 !ffi
@@ -1227,8 +1477,9 @@
     (with-arena
       (if (we/web-has-scripts? (ffi-read-str in-ptr in-len)) 1 0))))
 
-;; Apply JSON `{state, logs, scripts_ran, click_keys, default_prevented}` returned by lazy `alien_browser_js.wasm`
-;; onto the active page and re-layout without re-fetching.
+;; Apply JSON `{state, logs, scripts_ran, click_keys, default_prevented, [nav_seq, realm_incarnation, state_turn_id, canvases]}`
+;; onto the active page, enforcing V16 lexicographic `(realm_incarnation, state_turn_id)` monotonic watermark &
+;; complete-snapshot canvas reconciliation returning `missing_canvases`.
 (def browser-web-apply-js-state-json ((state-ptr any) (state-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((st0 (bw-state))
          (pg (if (fx< out-cap 0) nil (cur-page st0)))
@@ -1240,34 +1491,61 @@
       (t
        (let* ((raw (if (fx= state-len 0) "{}" (ffi-read-str state-ptr state-len)))
               (depth-ok? (json-depth-ok-v13? raw 0 (len raw) 0 16 nil nil))
-              (pr (if depth-ok? (json/parse raw) (cons nil nil))))
-         (if (or (not (car pr)) (not (mapp (cdr pr))))
+              (env (if depth-ok? (parse-js-state-env raw) (env-err))))
+         (if (not (jsstateenv-ok env))
            (write-out "{\"ok\":false,\"error\":\"invalid js state json\"}" out-buf out-cap)
-           (let* ((obj (cdr pr))
-                  (st-raw (if (has obj "state") (get obj "state") nil))
-                  (st-map0 (if (mapp st-raw) (norm-js-state-go st-raw (map-keys st-raw) (map)) (map)))
-                  (dp? (json/get-bool obj "default_prevented" nil))
-                  (st-map (if dp? (put st-map0 "t:prev" "1") st-map0))
-                  (logs-raw (if (has obj "logs") (get obj "logs") nil))
-                  (logs (if (vecp logs-raw) (json-vec-to-strs logs-raw 0 (len logs-raw) nil) nil))
-                  (ck-raw (if (has obj "click_keys") (get obj "click_keys") nil))
-                  (ckeys (if (vecp ck-raw) (json-vec-to-strs ck-raw 0 (len ck-raw) nil) nil))
-                  (ran (clampi (json/get-int obj "scripts_ran" 0) 0 100000))
-                  (sb (bwstate-sub st))
-                  (pg1 (we/web-render-page-nojs (we/webpage-url pg) (we/webpage-raw-html pg) (bwsub-ext-css sb)
-                         (bwsub-imgs sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb) (we/webpage-vw pg) (we/webpage-vh pg)
-                         (bwstate-dark st) (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st)
-                         (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits) pg st-map logs ran ckeys
-                         (we/webpage-parse-gen pg)))
-                  (out (cat "{\"ok\":true,\"title\":" (json/quote-str (we/webpage-title pg1))
-                            ",\"content_h\":" (str (we/webpage-content-h pg1))
-                            ",\"boxes\":" (str (len (we/webpage-boxes pg1)))
-                            ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg1))
-                            ",\"default_prevented\":" (if dp? "true" "false") "}")))
-             (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
-               (ffi-state-set (bw-with-page st pg1 (bwstate-dark st) 0))
-               nil)
-             (write-out out out-buf out-cap))))))))
+           (let* ((sb0 (bwstate-sub st)) (fv0 (bwsub-form-vals sb0)) (im0 (bwsub-imgs sb0))
+                  (v16? (jsstateenv-has-v16 env))
+                  (has-hdr? (has fv0 (v16-reg-hdr-key)))
+                  (hdr0 (get-or fv0 (v16-reg-hdr-key) "0|0|0"))
+                  (c-nav (parse-pipe-i64 hdr0 0 0 0 (len hdr0)))
+                  (c-inc (parse-pipe-i64 hdr0 0 1 0 (len hdr0)))
+                  (c-turn (parse-pipe-i64 hdr0 0 2 0 (len hdr0)))
+                  (n-nav (jsstateenv-nav-seq env)) (n-inc (jsstateenv-inc env)) (n-turn (jsstateenv-st-turn env))
+                  (bad-bounds? (and v16?
+                                    (or (fx< n-nav 0) (fx> n-nav 4503599627370496)
+                                        (fx<= n-inc 0) (fx> n-inc 4503599627370496)
+                                        (fx< n-turn 0) (fx> n-turn 4503599627370496))))
+                  ;; Once a V16 fence/header exists, unversioned V15 payloads are rejected and ONLY the fence may advance (nav, inc)!
+                  (stale? (or (and has-hdr? (not v16?))
+                              bad-bounds?
+                              (and v16? has-hdr?
+                                   (or (not (fx= n-nav c-nav))
+                                       (not (fx= n-inc c-inc))
+                                       (fx<= n-turn c-turn))))))
+             (if stale?
+               (write-out "{\"ok\":false,\"error\":\"ERR_STALE_STATE_TURN\"}" out-buf out-cap)
+               (let* ((inc-bump? (and v16? (not has-hdr?)))
+                      (base-fv (if v16? (put (purge-nul-str-go (map-keys fv0) fv0 (map)) (v16-reg-hdr-key)
+                                          (cat (str n-nav) "|" (str n-inc) "|" (str n-turn))) fv0))
+                      (base-im (if v16? (purge-nul-prefix-go (map-keys im0) im0 (map)) im0))
+                      (rec (if v16?
+                             (reconcile-canv-go (jsstateenv-canvases env) n-inc
+                               (if inc-bump? (map) fv0) (if inc-bump? (map) im0) base-fv base-im nil)
+                             (cons (cons base-fv base-im) nil)))
+                      (fv1 (car (car rec))) (im1 (cdr (car rec)))
+                      (miss-json (join-raw-list (cdr rec) t (strbuf-push-byte! (strbuf-new 32) 91)))
+                      (sb (make-bwsub (bwsub-url sb0) (bwsub-raw-html sb0) (bwsub-ext-css sb0) (bwsub-css-count sb0)
+                            (bwsub-css-bytes sb0) (bwsub-css-urls sb0) im1 (bwsub-img-count sb0) (bwsub-img-px sb0)
+                            fv1 (bwsub-focus-ctl sb0) (bwsub-dirty sb0)))
+                      (dp? (jsstateenv-dp env))
+                      (st-map (if dp? (put (jsstateenv-st env) "t:prev" "1") (jsstateenv-st env)))
+                      (logs (jsstateenv-logs env)) (ckeys (jsstateenv-ckeys env)) (ran (jsstateenv-ran env))
+                      (pg1 (we/web-render-page-nojs (we/webpage-url pg) (we/webpage-raw-html pg) (bwsub-ext-css sb)
+                             (bwsub-imgs sb) (bwsub-form-vals sb) (bwsub-focus-ctl sb) (we/webpage-vw pg) (we/webpage-vh pg)
+                             (bwstate-dark st) (bwstate-f0 st) (bwstate-m0 st) (bwstate-f1 st) (bwstate-m1 st)
+                             (bwstate-f2 st) (bwstate-m2 st) (lim/browser-default-limits) pg st-map logs ran ckeys
+                             (we/webpage-parse-gen pg)))
+                      (out (cat "{\"ok\":true,\"title\":" (qstr (we/webpage-title pg1))
+                                ",\"content_h\":" (str (we/webpage-content-h pg1))
+                                ",\"boxes\":" (str (len (we/webpage-boxes pg1)))
+                                ",\"scripts_ran\":" (str (we/webpage-scripts-ran pg1))
+                                ",\"default_prevented\":" (if dp? "true" "false")
+                                ",\"missing_canvases\":" miss-json "}")))
+                 (if (and (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
+                   (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0) sb))
+                   nil)
+                 (write-out out out-buf out-cap))))))))))
 
 ;; Dispatch a keyboard key (`Tab`, `Shift+Tab`, `Enter`, `Backspace`, or printable UTF-8 char) into the focused
 ;; control / `<textarea>` on the active page and return `{ok, focused_id, value, changed}`.
@@ -1287,8 +1565,8 @@
               (pg1 (at r 0)) (fv1 (at r 1)) (fid (at r 2)) (val0 (at r 3)) (chg (at r 4))
               (cs1 (we/webpage-controls pg1))
               (val (if (ctl-is-password? cs1 0 (len cs1) fid) "" val0))
-              (out (cat "{\"ok\":true,\"focused_id\":" (json/quote-str fid)
-                        ",\"value\":" (json/quote-str val)
+              (out (cat "{\"ok\":true,\"focused_id\":" (qstr fid)
+                        ",\"value\":" (qstr val)
                         ",\"changed\":" (if chg "true" "false") "}")))
          (if (and chg (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len out)))
            (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
@@ -1304,3 +1582,107 @@
 
 (export-c "browser_web_key_json" browser-web-key-json
   ((key-ptr c-ptr) (key-len i64) (shift i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; V16 Dedicated Canvas Compositor Slot, Explicit Realm Reset Fence & Bounded Scroll-At Routing
+;; ---------------------------------------------------------------------------
+
+;; Explicit V16 renderer reset fence: advances `(nav_seq, last_inc := new_inc, last_turn := 0)` and
+;; atomically purges ALL expected canvas descriptors and uploaded canvas bitmaps. Returns 1 on accept, 0 on stale.
+(def browser-web-fence-realm-incarnation ((nav-seq i64) (new-inc i64)) -> i64 !ffi
+  (if (or (fx< nav-seq 0) (fx> nav-seq 4503599627370496) (fx<= new-inc 0) (fx> new-inc 4503599627370496))
+    0
+    (let* ((st (bw-state)) (sb (bwstate-sub st))
+           (fv (bwsub-form-vals sb)) (hdr (get-or fv (v16-reg-hdr-key) "0|0|0"))
+           (cur-nav (parse-pipe-i64 hdr 0 0 0 (len hdr)))
+           (cur-inc (parse-pipe-i64 hdr 0 1 0 (len hdr))))
+      (if (or (fx< nav-seq cur-nav) (and (fx= nav-seq cur-nav) (fx<= new-inc cur-inc)))
+        0
+        (let* ((fv1 (put (purge-nul-str-go (map-keys fv) fv (map)) (v16-reg-hdr-key)
+                      (cat (str nav-seq) "|" (str new-inc) "|0")))
+               (im1 (purge-nul-prefix-go (map-keys (bwsub-imgs sb)) (bwsub-imgs sb) (map)))
+               (sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
+                      (bwsub-css-bytes sb) (bwsub-css-urls sb) im1 (bwsub-img-count sb) (bwsub-img-px sb)
+                      fv1 (bwsub-focus-ctl sb) t)))
+          (ffi-state-set (bw-with-sub st sb1))
+          1)))))
+
+;; Dedicated non-URL V16 canvas RGBA compositor upload enforcing EXACT 6-field match against expected canvas state
+;; (`nav_seq`, `realm_incarnation`, `content_turn_id`, `canvas_gen`, `w`, `h`). Returns 1 on accept, 0 on stale/mismatch, -1 on invalid args.
+(def browser-web-put-canvas-rgba ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (cgen i64)
+                                  (w i64) (h i64) (rgba-ptr any) (rgba-len i64)) -> i64 !ffi
+  (cond
+    ((or (fx< nav-seq 0) (fx<= inc 0) (fx< cturn 0) (fx< uid 0) (fx<= cgen 0)
+         (fx< w 1) (fx> w 1024) (fx< h 1) (fx> h 1024) (fx> (fx* w h) 262144)
+         (ffi-ptr-null? rgba-ptr) (not (fx= rgba-len (fxshl (fx* w h) 2)))) -1)
+    (t
+     (let* ((st (bw-state)) (sb (bwstate-sub st)) (fv (bwsub-form-vals sb))
+            (hdr (get-or fv (v16-reg-hdr-key) "0|0|0"))
+            (cur-nav (parse-pipe-i64 hdr 0 0 0 (len hdr)))
+            (cur-inc (parse-pipe-i64 hdr 0 1 0 (len hdr)))
+            (mk (v16-canvas-meta-key uid))
+            (mstr (get-or fv mk "")))
+       (if (or (not (fx= nav-seq cur-nav)) (not (fx= inc cur-inc)) (fx= (len mstr) 0))
+         0
+         (let ((e-inc (parse-pipe-i64 mstr 0 0 0 (len mstr)))
+               (e-ct (parse-pipe-i64 mstr 0 1 0 (len mstr)))
+               (e-gen (parse-pipe-i64 mstr 0 2 0 (len mstr)))
+               (e-w (parse-pipe-i64 mstr 0 3 0 (len mstr)))
+               (e-h (parse-pipe-i64 mstr 0 4 0 (len mstr))))
+           (if (not (and (fx= inc e-inc) (fx= cturn e-ct) (fx= cgen e-gen) (fx= w e-w) (fx= h e-h)))
+             0
+             (let* ((raw (ffi-read-str rgba-ptr rgba-len))
+                    ((buf !u8-vec) (u8-vec-copy-str (pt/buf-make w h) 0 raw))
+                    (bm (pt/make-bitmapasset uid "canvas" cgen w h buf))
+                    (im1 (put (bwsub-imgs sb) (v16-canvas-bmp-key uid) bm))
+                    (sb1 (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb)
+                           (bwsub-css-bytes sb) (bwsub-css-urls sb) im1 (bwsub-img-count sb) (bwsub-img-px sb)
+                           fv (bwsub-focus-ctl sb) t)))
+               (ffi-state-set (bw-with-sub st sb1))
+               1))))))))
+
+;; V16 bounded scroll-at routing ABI (`expected_frame_id` + preflight `<= 4096` & `dev_w*dev_h <= 8847360`
+;; + zero-mutation resize retry `-1 - needed` + mismatch refuses input delta while clamping bounds).
+(def browser-web-scroll-at-rgba ((exp-fid i64) (x-css i64) (y-css i64) (dx-css i64) (dy-css i64)
+                                 (w-css i64) (h-css i64) (dpr-q4 i64) (dark-flags i64)
+                                 (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< w-css 1) (fx> w-css 4096) (fx< h-css 1) (fx> h-css 4096)
+         (fx< x-css 0) (fx>= x-css w-css) (fx< y-css 0) (fx>= y-css h-css)
+         (fx< dx-css -65536) (fx> dx-css 65536) (fx< dy-css -65536) (fx> dy-css 65536)
+         (fx< dpr-q4 16) (fx> dpr-q4 48) (fx< dark-flags 0) (fx> dark-flags 3) (fx< out-cap 0)) -1)
+    (t
+     (let* ((dev-w (fx/ (fx* w-css dpr-q4) 16))
+            (dev-h (fx/ (fx* h-css dpr-q4) 16)))
+       (if (or (fx<= dev-w 0) (fx<= dev-h 0) (fx> (fx* dev-w dev-h) 8847360))
+         -1
+         (let ((needed (fxshl (fx* dev-w dev-h) 2)))
+           (if (or (ffi-ptr-null? out-buf) (fx< out-cap needed))
+             (fx- -1 needed)
+             (let* ((st (bw-state)) (pg (cur-page st)) (fb (bwstate-fb st))
+                    (dark? (not (fx= (fxand dark-flags 1) 0)))
+                    (cur-fid (bwstate-gen st))
+                    (match-ok (and (not (null pg))
+                                   (fx= exp-fid cur-fid)
+                                   (fx= (we/webpage-vw pg) w-css)
+                                   (fx= (we/webpage-vh pg) h-css)
+                                   (fx= (bwframe-dq fb) dpr-q4)
+                                   (equal (bwstate-dark st) dark?)))
+                    (cur-sy (if (fx>= (bwframe-scroll fb) 0) (bwframe-scroll fb) 0))
+                    (max-sy (if (null pg) 0 (let ((m (fx- (we/webpage-content-h pg) h-css))) (if (fx> m 0) m 0))))
+                    (sy1 (if match-ok
+                           (let* ((nsy (clampi (fx+ cur-sy dy-css) 0 max-sy))
+                                  (uy (fx- nsy cur-sy)))
+                             (if (w16/v16-norm2-128-le? 0 (fx* uy 65536) (fx* dx-css 65536) (fx* dy-css 65536)) nsy cur-sy))
+                           (clampi cur-sy 0 max-sy))))
+               (browser-web-scroll-rgba sy1 w-css h-css dpr-q4 out-buf out-cap)))))))))
+
+(export-c "browser_web_fence_realm_incarnation" browser-web-fence-realm-incarnation
+  ((nav-seq i64) (new-inc i64)) -> i64)
+
+(export-c "browser_web_put_canvas_rgba" browser-web-put-canvas-rgba
+  ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (cgen i64) (w i64) (h i64) (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
+
+(export-c "browser_web_scroll_at_rgba" browser-web-scroll-at-rgba
+  ((exp-fid i64) (x-css i64) (y-css i64) (dx-css i64) (dy-css i64)
+   (w-css i64) (h-css i64) (dpr-q4 i64) (dark-flags i64) (out-buf c-ptr) (out-cap i64)) -> i64)

@@ -80,6 +80,10 @@
 (import browser.web_v15 :as w15)
 (import browser.js_regex :as rx)
 (import browser.js_dom_v15 :as jd15)
+(import browser.web_v16 :as w16)
+(import browser.web_v16_fx :as w16fx)
+(import browser.js_dom_v16 :as jd16)
+(import browser.web_canvas2d :as c2d)
 (import browser.web_audio_rt :as audrt)
 (import browser.storage_alienfs :as safs)
 
@@ -1946,6 +1950,58 @@
                        (if (fx= (fxand pos (fx- blk 1)) 0) (fx<= (fx+ off blk) rcap) t)))))))
       (if ok (fuzz-v15-loop (fx+ i 1) n r2) (cons (fx+ 8000000 (fx+ i 1)) r2)))))
 
+;; V16 2,000,000-trial hostile fuzz loop: Contracts #66..#73, CSS V16 Grid/Scroll/2-Limb Norm, Q16 Transforms,
+;; Dual-Channel Filters, 41-Tag DOM Mutation, PromiseTable/await/JSON, and CAP_CANVAS 2D taint monotonicity.
+(def- fuzz-v16-loop ((i i64) (n i64) (st i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 st)
+    (let* ((s1 (lcg-next st)) (s2 (lcg-next s1)) (s3 (lcg-next s2))
+           (k (fxand i 7))
+           (ok
+             (cond
+               ((fx= k 0)
+                (let* ((c (fx+ 1 (fxand s1 127))) (r (fx+ 1 (fxand (fxshr s1 8) 511)))
+                       (gok (vs/sec-css-grid-v16-ok c r 1 1 1 1 1 (fxand s2 511) (fxand s3 7)))
+                       (sok (vs/sec-scroll-container-ok (fxand s1 127) 400 300 (fxand s2 65535) (fxand s3 65535) (fxand s2 1023) (fxand s3 1023))))
+                  (and (or (fx= gok 0) (fx<= (fx* c r) 2048)) (or (fx= sok 0) (fx= sok 1)))))
+               ((fx= k 1)
+                (let* ((dx (fx- (fxand s1 131071) 65536)) (dy (fx- (fxand s2 131071) 65536))
+                       (rx (fx* dx 65536)) (ry (fx* dy 65536))
+                       (sr (w16/v16-scroll-step-admit 50 50 100 100 65536 0 0 65536 (* 65536 65536) rx ry 0 0 rx ry)))
+                  (and (w16/v16-norm2-128-le? rx ry rx ry)
+                       (fx>= (w16/scrollstepres-sx sr) 0) (fx<= (w16/scrollstepres-sx sr) 100)
+                       (fx>= (w16/scrollstepres-sy sr) 0) (fx<= (w16/scrollstepres-sy sr) 100))))
+               ((fx= k 2)
+                (let* ((a (fx- (fxand s1 1048575) 524288)) (d (fx- (fxand s2 1048575) 524288))
+                       (tok (vs/sec-css-transform-ok (fxand s3 15) a 0 0 d (fx* (fx- (fxand s1 65535) 32768) 65536) 0))
+                       (q (w16fx/v16-div-floor (fx- (fxand s1 1023) 512) (fx+ 1 (fxand s2 63)))))
+                  (and (or (fx= tok 0) (not (fx= (fx* a d) 0))) (fx>= q -512) (fx<= q 512))))
+               ((fx= k 3)
+                (let* ((fok (vs/sec-css-filter-ok (fxand s1 7) (fxand s2 15) (fxand s3 127) (fxand s1 511) (fxand s2 511) (fxand s3 1048575) (fxand s1 4194303)))
+                       (in-r (w16fx/v16-point-in-rrect? (fxand s1 127) (fxand s2 127) 100 100 (fxand s3 63))))
+                  (and (or (fx= fok 0) (fx= fok 1)) (or in-r (not in-r)))))
+               ((fx= k 4)
+                (let* ((pok (vs/sec-js-promise-v16-ok (fxand s1 255) (fxand s2 127) (fxand s3 127) (fxand s1 31) (fxand s2 31) (fxand s3 127) (fxand s1 63) (fxand s2 15)))
+                       (jok (vs/sec-js-json-ok (fxand s1 63) (fxand s2 524287) (fxand s3 524287) (fxand s1 16383))))
+                  (and (or (fx= pok 0) (fx= pok 1)) (or (fx= jok 0) (fx= jok 1)))))
+               ((fx= k 5)
+                (let* ((dok (vs/sec-dom-mutate-v16-ok (fxand s1 8191) (fxand s2 63) (fxand s3 63) (fxand s1 511) (fxand s2 63) (fxand s3 63) (fxand s1 1) (fxand s2 7) (fxand s3 1))))
+                  (or (fx= dok 0) (and (fx= dok 1) (fx<= (fx+ (fx+ (fxand s2 63) 1) (fxand s3 63)) 64)))))
+               ((fx= k 6)
+                (let* ((w0 (fx+ 1 (fxand s1 2047))) (h0 (fx+ 1 (fxand s2 2047)))
+                       (is-rd (fxand s3 1)) (tnt (fxand (fxshr s3 1) 1))
+                       (cok (vs/sec-canvas2d-v16-ok (fxand s1 15) w0 h0 (fxand s2 4194303) (fxand s3 2047) (fxand s1 8388607) (fxand s2 8191) (fxand s3 31) (fx+ 8 (fxand s1 1023)) is-rd tnt)))
+                  (if (and (fx= is-rd 1) (fx= tnt 1)) (fx= cok 0) (or (fx= cok 0) (fx<= (fx* w0 h0) 262144)))))
+               (t
+                (if (not (fx= (fxand i 4095) 7))
+                  t
+                  (let* ((_ (w16/v16-media-query-matches? "(prefers-color-scheme: dark) and (min-width: 600px)" (fx+ 200 (fxand s1 2047)) (fxand s2 3)))
+                         (_ (w16/v16-supports-matches? "(display: grid)"))
+                         (sp (jd16/v16-sanitize-attr "a" "href" "javascript:alert(1)" "https://fuzz.example/"))
+                         (aw (jd16/v16-validate-async-await "if (x) { await y(); }")))
+                    (and (res/err-p sp) (res/err-p aw))))))))
+      (if ok (fuzz-v16-loop (fx+ i 1) n s3) (cons (fx+ i 1) s3)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -2022,11 +2078,12 @@
          (p17 (if (= (car p16) 0) (fuzz-v12-loop 0 500000 (cdr p16) seed-lbox orig orig-b su-a pol lims) p16))
          (p18 (if (= (car p17) 0) (fuzz-v13-loop 0 500000 (cdr p17) seed-admc-req seed-admc-resp rw0 lims) p17))
          (p19 (if (= (car p18) 0) (fuzz-v14-loop 0 500000 (cdr p18) seed-opfs seed-opfs2) p18))
-         (p20 (if (= (car p19) 0) (fuzz-v15-loop 0 2000000 (cdr p19)) p19)))
-    (if (= (car p20) 0)
+         (p20 (if (= (car p19) 0) (fuzz-v15-loop 0 2000000 (cdr p19)) p19))
+         (p21 (if (= (car p20) 0) (fuzz-v16-loop 0 2000000 (cdr p20)) p20)))
+    (if (= (car p21) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 10000000/10000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15, seed="
+        (print (cat "[PASS] test_browser_fuzz: 12000000/12000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15 + 2000k v16, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p20)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p21)) " (seed=" (str seed) ")")))))

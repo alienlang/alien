@@ -29,6 +29,7 @@
   (import raster :as r)
   (import ttf :as ttf)
   (import browser.verify_sec :as vs)
+  (import browser.bitmap_types :as bt)
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
   (import browser.layout :as lay)
@@ -69,14 +70,17 @@
     (cmds (list DisplayCmd))
     (hits (list HitEntry)))
 
-  ;; Verified decoded RGBA bitmap registered in compositor via chrome-brokered DecodeJob.
-  (struct BitmapAsset
-    (asset-id i64)
-    (owner-dom str)
-    (owner-gen i64)
-    (w i64)
-    (h i64)
-    (rgba u8-vec))
+  ;; Re-export BitmapAsset from browser.bitmap_types (100% type-identical, zero external API churn).
+  (type BitmapAsset bt/BitmapAsset)
+  (def make-bitmapasset ((asset-id i64) (owner-dom str) (owner-gen i64) (w i64) (h i64) (rgba u8-vec)) -> BitmapAsset
+    (bt/make-bitmapasset asset-id owner-dom owner-gen w h rgba))
+  (def bitmapasset-p ((v BitmapAsset)) -> bool (bt/bitmapasset-p v))
+  (def bitmapasset-asset-id ((v BitmapAsset)) -> i64 (bt/bitmapasset-asset-id v))
+  (def bitmapasset-owner-dom ((v BitmapAsset)) -> str (bt/bitmapasset-owner-dom v))
+  (def bitmapasset-owner-gen ((v BitmapAsset)) -> i64 (bt/bitmapasset-owner-gen v))
+  (def bitmapasset-w ((v BitmapAsset)) -> i64 (bt/bitmapasset-w v))
+  (def bitmapasset-h ((v BitmapAsset)) -> i64 (bt/bitmapasset-h v))
+  (def bitmapasset-rgba ((v BitmapAsset)) -> u8-vec (bt/bitmapasset-rgba v))
 
   ;; Owner-namespaced full-SHA-256 bounded FIFO glyph cache.
   (struct GlyphCache

@@ -23,14 +23,14 @@
 
   (import result :as res)
   (import ttf :as ttf)
-  (import raster :as r)
+  (import raster_scan :as r)
   (import html5 :as h5)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.sec_validate :as sv)
   (import browser.glyph_atlas :as ga)
-  (import browser.paint :as pt)
+  (import browser.bitmap_types :as pt)
   (import browser.legacy_html :as lh)
   (import browser.web_style :as ws)
   (import browser.web_media_core :as wm)
@@ -216,15 +216,16 @@
         (let (((b1 !u8-vec) (fill-span! buf off0 rbytes rgba)))
           (if (fx> rh 1) (u8-vec-blit-2d b1 (fx+ off0 stride) stride b1 off0 0 rbytes (fx- rh 1)) b1)))))
 
-  ;; Alpha-blend n pixels from byte offset off.
+  ;; Alpha-blend n pixels from byte offset off (single in-place u8-vec-set-u32 per pixel!).
   (def- blend-px! ((buf !u8-vec) (off i64) (n i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (if (fx<= n 0)
       buf
       (let* ((inv (fx- 255 aa))
-             ((b1 !u8-vec) (u8-vec-set buf off (fxshr (fx+ (fx* rr aa) (fx* (at buf off) inv)) 8)))
-             ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) (fxshr (fx+ (fx* gg aa) (fx* (at b1 (fx+ off 1)) inv)) 8)))
-             ((b3 !u8-vec) (u8-vec-set b2 (fx+ off 2) (fxshr (fx+ (fx* bb aa) (fx* (at b2 (fx+ off 2)) inv)) 8))))
-        (blend-px! (u8-vec-set b3 (fx+ off 3) 255) (fx+ off 4) (fx- n 1) rr gg bb aa))))
+             (nr (fxshr (fx+ (fx* rr aa) (fx* (u8-vec-ref buf off) inv)) 8))
+             (ng (fxshr (fx+ (fx* gg aa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 8))
+             (nb (fxshr (fx+ (fx* bb aa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 8))
+             (px (fxor nr (fxor (fxshl ng 8) (fxor (fxshl nb 16) (fxshl 255 24))))))
+        (blend-px! (u8-vec-set-u32 buf off px) (fx+ off 4) (fx- n 1) rr gg bb aa))))
 
   ;; Blend a span of n pixels on each row of [y, y1).
   (def- blend-rows! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (n i64) (rgba i64)) -> !u8-vec
@@ -708,11 +709,10 @@
                           (if (and (fx>= hi 0) (fx<= (fx+ hi 7) (len xml)))
                             (parse-hex6 (sub xml hi (fx+ hi 7)))
                             0)))))
-               ((v0 !u8-vec) (r/buf-make bw bh))
+               ((v0 !u8-vec) (pt/buf-make bw bh))
                ((v1 !u8-vec)
                 (if (and (fx<= (fx* bw bh) 16384) (not (fx= (fxand col 255) 0)))
-                  (r/buf-clear v0 (r/rgba (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255)
-                                          (fxand (fxshr col 8) 255) (fxand col 255)))
+                  (pt/buf-clear-rgba! v0 bw bh col)
                   v0)))
           (pt/make-bitmapasset 0 "web" 1 bw bh v1)))))
 

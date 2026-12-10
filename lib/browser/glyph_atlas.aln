@@ -25,8 +25,7 @@
           theme-dark theme-light)
 
   (import result :as res)
-  (import raster :as r)
-  (import raster_scan :as sc)
+  (import raster_scan :as r)
   (import raster_path :as rp)
   (import ttf :as ttf)
   (import browser.limits :as lim)
@@ -371,19 +370,22 @@
                               (blit-glyph-interior! buf base stride row-step sc scb mask sp1 sp2 sp3))))
          (draw-str-interior! b1 (fx+ base advb) stride row-step sc scb advb ro txt (fx+ i 1) n sp1 sp2 sp3)))))
 
-  ;; Clipped fallback pixel blender for edge-straddling or translucent 3x5 glyphs.
+  (def- pack-rgb-u32 ((r i64) (g i64) (b i64)) -> i64
+    (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
+
+  ;; Clipped fallback pixel blender for edge-straddling or translucent 3x5 glyphs (in-place u8-vec-set-u32).
   (def- blend-px-clipped! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
                            (x i64) (y i64) (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (if (or (fx< x cx0) (fx>= x cx1) (fx< y cy0) (fx>= y cy1))
       buf
       (let ((off (fxshl (fx+ (fx* y w) x) 2)))
         (if (fx= aa 255)
-          (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg) (fx+ off 2) bb) (fx+ off 3) 255)
+          (u8-vec-set-u32 buf off (pack-rgb-u32 rr gg bb))
           (let* ((inv (fx- 255 aa))
-                 (nr (fxshr (fx+ (fx* rr aa) (fx* (at buf off) inv)) 8))
-                 (ng (fxshr (fx+ (fx* gg aa) (fx* (at buf (fx+ off 1)) inv)) 8))
-                 (nb (fxshr (fx+ (fx* bb aa) (fx* (at buf (fx+ off 2)) inv)) 8)))
-            (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng) (fx+ off 2) nb) (fx+ off 3) 255))))))
+                 (nr (fxshr (fx+ (fx* rr aa) (fx* (u8-vec-ref buf off) inv)) 8))
+                 (ng (fxshr (fx+ (fx* gg aa) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 8))
+                 (nb (fxshr (fx+ (fx* bb aa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 8)))
+            (u8-vec-set-u32 buf off (pack-rgb-u32 nr ng nb)))))))
 
   ;; Clipped single-cell scaled square fill for edge-straddling or translucent glyphs.
   (def- fill-cell-clipped! ((buf !u8-vec) (w i64) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
@@ -482,25 +484,125 @@
   (def- px-alpha ((v i64)) -> i64 (fxand (fxshr v 24) 255))
 
   ;; Tight coverage bounds of a white-on-transparent packed RGBA glyph cell as `x0 | y0<<8 | x1<<16 | y1<<24`
-  ;; (inclusive, all < 256 since glyph cells are clamped to 128x192), or -1 when every pixel is transparent. Only the
-  ;; rows `[y, ry1)` and columns `[rx0, rx1)` are scanned (`i` indexes `(x, y)`): the caller passes the outline's
-  ;; edge box widened by a pixel, outside of which the scan converter never writes coverage.
-  (def- rect-bounds-loop ((src i32-vec) (gw i64) (rx0 i64) (rx1 i64) (ry1 i64) (i i64) (x i64) (y i64)
-                          (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
+  ;; Pure analytic nonzero-winding scanline alpha rasterizer over rp/Edges (eliminates 97 KB raster_scan from cold Wasm).
+  (def- ga-floor ((v f64)) -> i64
+    (let ((iv (f64->int v)))
+      (if (and (f64< v 0.0) (not (f64= v (f64 iv)))) (fx- iv 1) iv)))
+
+  (def- f64-vec-zero! ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (f64-vec-zero! (f64-vec-set v i 0.0) (fx+ i 1) n)))
+
+  ;; Add trapezoidal signed area & winding delta into single packed `!f64-vec` `ca` (cov=[0..gw), area=[gw..2*gw)).
+  (def- ga-edge-cols! ((ca !f64-vec) (gw i64) (ax f64) (bx f64) (dx f64) (dh f64) (dir f64)
+                       (col i64) (end-col i64)) -> !f64-vec
+    (if (fx> col end-col)
+      ca
+      (let* ((lo (if (f64< ax bx) ax bx))
+             (hi (if (f64> ax bx) ax bx))
+             (x0 (let ((fc (f64 col))) (if (f64> fc lo) fc lo)))
+             (x1 (let ((fc1 (f64 (fx+ col 1)))) (if (f64< fc1 hi) fc1 hi)))
+             (span (f64- x1 x0))
+             (absdx (if (f64< dx 0.0) (f64- 0.0 dx) dx))
+             (sub-h (if (not (f64> absdx 1e-9)) 0.0 (f64* dh (f64/ span absdx))))
+             (w (f64* dir sub-h)))
+        (cond
+          ((fx< col 0)
+           (ga-edge-cols! (f64-vec-set ca 0 (f64+ (f64-vec-ref ca 0) w)) gw ax bx dx dh dir (fx+ col 1) end-col))
+          ((fx>= col gw) ca)
+          (t
+           (let* ((mid (f64- (f64* 0.5 (f64+ x0 x1)) (f64 col)))
+                  (ai (fx+ gw col))
+                  ((ca1 !f64-vec) (f64-vec-set ca ai (f64+ (f64-vec-ref ca ai) (f64* w (f64- 1.0 mid)))))
+                  ((ca2 !f64-vec) (if (fx< (fx+ col 1) gw)
+                                    (f64-vec-set ca1 (fx+ col 1) (f64+ (f64-vec-ref ca1 (fx+ col 1)) w))
+                                    ca1)))
+             (ga-edge-cols! ca2 gw ax bx dx dh dir (fx+ col 1) end-col)))))))
+
+  (def- ga-edge-seg! ((ca !f64-vec) (gw i64) (ax f64) (bx f64) (dh f64) (dir f64)) -> !f64-vec
+    (if (or (not (f64= ax ax)) (not (f64= bx bx)) (not (f64= dh dh)) (f64< ax -1000000.0) (f64> ax 1000000.0)
+            (f64< bx -1000000.0) (f64> bx 1000000.0))
+      ca
+      (let* ((lo (if (f64< ax bx) ax bx))
+             (hi (if (f64> ax bx) ax bx))
+             (c0 (ga-floor lo))
+             (c1 (ga-floor hi)))
+        (cond
+          ((fx< c1 0) (f64-vec-set ca 0 (f64+ (f64-vec-ref ca 0) (f64* dir dh))))
+          ((fx>= c0 gw) ca)
+          ((fx= c0 c1)
+           (let* ((mid (f64- (f64* 0.5 (f64+ ax bx)) (f64 c0)))
+                  (w (f64* dir dh))
+                  (ai (fx+ gw c0))
+                  ((ca1 !f64-vec) (f64-vec-set ca ai (f64+ (f64-vec-ref ca ai) (f64* w (f64- 1.0 mid))))))
+             (if (fx< (fx+ c0 1) gw)
+               (f64-vec-set ca1 (fx+ c0 1) (f64+ (f64-vec-ref ca1 (fx+ c0 1)) w))
+               ca1)))
+          (t
+           ;; Fold ALL x < 0 span into ca[0] in O(1), then walk strictly [max(0, c0) .. min(gw-1, c1)] (<= 128 cols)!
+           (let* ((dx (f64- bx ax))
+                  (absdx (if (f64< dx 0.0) (f64- 0.0 dx) dx))
+                  (left-h (if (and (fx< c0 0) (f64> absdx 1e-9)) (f64* dh (f64/ (f64- 0.0 lo) absdx)) 0.0))
+                  ((ca0 !f64-vec) (if (fx< c0 0) (f64-vec-set ca 0 (f64+ (f64-vec-ref ca 0) (f64* dir left-h))) ca))
+                  (sc0 (if (fx< c0 0) 0 c0))
+                  (sc1 (if (fx>= c1 gw) (fx- gw 1) c1)))
+             (ga-edge-cols! ca0 gw ax bx dx dh dir sc0 sc1)))))))
+
+  (def- ga-accum-row! ((edata f64-vec) (i i64) (end i64) (yf f64) (yf1 f64) (gw i64) (ca !f64-vec)) -> !f64-vec
+    (if (fx>= i end)
+      ca
+      (let* ((x0 (f64-vec-ref edata i))
+             (y0 (f64-vec-ref edata (fx+ i 1)))
+             (x1 (f64-vec-ref edata (fx+ i 2)))
+             (y1 (f64-vec-ref edata (fx+ i 3)))
+             (up? (f64> y0 y1))
+             (ax (if up? x1 x0)) (ay (if up? y1 y0))
+             (bx (if up? x0 x1)) (by (if up? y0 y1)))
+        (if (or (not (f64= x0 x0)) (not (f64= y0 y0)) (not (f64= x1 x1)) (not (f64= y1 y1))
+                (not (f64> by yf)) (not (f64< ay yf1)) (f64= ay by))
+          (ga-accum-row! edata (fx+ i 4) end yf yf1 gw ca)
+          (let* ((sy0 (if (f64> ay yf) ay yf))
+                 (sy1 (if (f64< by yf1) by yf1))
+                 (dh (f64- sy1 sy0))
+                 (inv (f64/ 1.0 (f64- by ay)))
+                 (dx (f64- bx ax))
+                 (ex0 (f64+ ax (f64* dx (f64* (f64- sy0 ay) inv))))
+                 (ex1 (f64+ ax (f64* dx (f64* (f64- sy1 ay) inv))))
+                 ((ca1 !f64-vec) (ga-edge-seg! ca gw ex0 ex1 dh (if up? -1.0 1.0))))
+            (ga-accum-row! edata (fx+ i 4) end yf yf1 gw ca1))))))
+
+  (def- ga-write-row! ((dst !u8-vec) (off i64) (x i64) (gw i64) (w f64) (ca f64-vec)) -> !u8-vec
+    (if (fx>= x gw)
+      dst
+      (let* ((w1 (f64+ w (f64-vec-ref ca x)))
+             (c0 (f64+ w1 (f64-vec-ref ca (fx+ gw x))))
+             (ac (if (f64< c0 0.0) (f64- 0.0 c0) c0))
+             (cl (if (f64> ac 1.0) 1.0 ac))
+             (av (f64->int (f64+ (f64* cl 255.0) 0.5)))
+             (avc (cond ((fx< av 0) 0) ((fx> av 255) 255) (t av))))
+        (ga-write-row! (if (fx> avc 0) (u8-vec-set dst (fx+ off x) avc) dst)
+          off (fx+ x 1) gw w1 ca))))
+
+  (def- ga-raster-rows! ((dst !u8-vec) (edata f64-vec) (end i64) (gw i64) (y i64) (ry1 i64)) -> u8-vec
+    (if (fx>= y ry1)
+      dst
+      (let* ((ca1 (ga-accum-row! edata 5 end (f64 y) (f64 (fx+ y 1)) gw (f64-vec-make (fxshl gw 1) 0.0)))
+             ((d1 !u8-vec) (ga-write-row! dst (fx* y gw) 0 gw 0.0 ca1)))
+        (ga-raster-rows! d1 edata end gw (fx+ y 1) ry1))))
+
+  (def- ga-alpha-bounds ((src u8-vec) (gw i64) (rx0 i64) (rx1 i64) (ry1 i64) (i i64) (x i64) (y i64)
+                         (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
     (cond
       ((fx>= y ry1) (if (fx< x1 0) -1 (fxor (fxor x0 (fxshl y0 8)) (fxor (fxshl x1 16) (fxshl y1 24)))))
-      ((fx>= x rx1) (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i (fx- (fx+ gw rx0) rx1)) rx0 (fx+ y 1) x0 y0 x1 y1))
-      ((fx= (px-alpha (at src i)) 0) (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y x0 y0 x1 y1))
-      (t (rect-bounds-loop src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y (if (fx< x x0) x x0) (if (fx< y y0) y y0)
+      ((fx>= x rx1) (ga-alpha-bounds src gw rx0 rx1 ry1 (fx+ i (fx- (fx+ gw rx0) rx1)) rx0 (fx+ y 1) x0 y0 x1 y1))
+      ((fx= (u8-vec-ref src i) 0) (ga-alpha-bounds src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y x0 y0 x1 y1))
+      (t (ga-alpha-bounds src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y (if (fx< x x0) x x0) (if (fx< y y0) y y0)
            (if (fx> x x1) x x1) y))))
 
-  ;; Extract the cropped `cw`-wide alpha plane of a `gw`-wide packed RGBA glyph cell row by row, `si` indexing the
-  ;; source pixel of output byte `di` (column `x` of the crop).
-  (def- extract-crop-loop! ((src i32-vec) (dst !u8-vec) (gw i64) (cw i64) (si i64) (x i64) (di i64) (n i64)) -> u8-vec
+  (def- ga-crop-alpha! ((src u8-vec) (dst !u8-vec) (gw i64) (cw i64) (si i64) (x i64) (di i64) (n i64)) -> u8-vec
     (cond
       ((fx>= di n) dst)
-      ((fx>= x cw) (extract-crop-loop! src dst gw cw (fx+ si (fx- gw cw)) 0 di n))
-      (t (extract-crop-loop! src (u8-vec-set dst di (px-alpha (at src si))) gw cw (fx+ si 1) (fx+ x 1) (fx+ di 1) n))))
+      ((fx>= x cw) (ga-crop-alpha! src dst gw cw (fx+ si (fx- gw cw)) 0 di n))
+      (t (ga-crop-alpha! src (u8-vec-set dst di (u8-vec-ref src si)) gw cw (fx+ si 1) (fx+ x 1) (fx+ di 1) n))))
 
   ;; `v` clamped into `[lo, hi]`.
   (def- clamp-i ((v i64) (lo i64) (hi i64)) -> i64
@@ -510,29 +612,23 @@
   (def- blank-glyph ((gid i64) (px i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
     (make-atlasglyph gid px 0 0 2 asc adv-q4 (u8-vec-make 0 0)))
 
-  ;; Compact AtlasGlyph from a rasterized `gw`-wide packed RGBA cell with coverage bounds `bb` (`rect-bounds-loop`):
-  ;; the alpha mask is cropped to the tight box and the bearings shift so blits stay pixel-identical.
-  (def- crop-glyph ((cell i32-vec) (bb i64) (gid i64) (px i64) (gw i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
-    (if (fx< bb 0)
-      (blank-glyph gid px asc adv-q4)
-      (let* ((x0 (fxand bb 255)) (y0 (fxand (fxshr bb 8) 255))
-             (cw (fx+ (fx- (fxand (fxshr bb 16) 255) x0) 1))
-             (ch (fx+ (fx- (fxand (fxshr bb 24) 255) y0) 1))
-             (n (fx* cw ch)))
-        (make-atlasglyph gid px cw ch (fx- 2 x0) (fx- asc y0) adv-q4
-          (extract-crop-loop! cell (u8-vec-make n 0) gw cw (fx+ (fx* y0 gw) x0) 0 0 n)))))
-
-  ;; Fill flattened outline `ed` white-on-transparent into a packed `gw x gh` RGBA cell (same coverage as
-  ;; `ttf-draw-text-buf`, minus its RGBA<->packed scratch conversions) and crop it, scanning only the edge box.
+  ;; Fill flattened outline `ed` directly into a 1-channel `gw x gh` alpha buffer and crop it (zero raster_scan).
   (def- fill-crop-glyph ((ed rp/Edges) (gid i64) (px i64) (gw i64) (gh i64) (asc i64) (adv-q4 i64)) -> AtlasGlyph
-    (let* ((cell (sc/px32-fill-edges (i32-vec-make (fx* gw gh) 0) gw gh (r/clip-rect 0 0 gw gh) ed 'nonzero
-                   (r/paint-solid (r/rgba 255 255 255 255))))
-           (rx0 (clamp-i (fx- (f64->int (rp/edges-min-x ed)) 1) 0 gw))
+    (let* ((rx0 (clamp-i (fx- (f64->int (rp/edges-min-x ed)) 1) 0 gw))
            (ry0 (clamp-i (fx- (f64->int (rp/edges-min-y ed)) 1) 0 gh))
            (rx1 (clamp-i (fx+ (f64->int (rp/edges-max-x ed)) 2) rx0 gw))
-           (ry1 (clamp-i (fx+ (f64->int (rp/edges-max-y ed)) 2) ry0 gh)))
-      (crop-glyph cell (rect-bounds-loop cell gw rx0 rx1 ry1 (fx+ (fx* ry0 gw) rx0) rx0 ry0 gw gh -1 -1)
-        gid px gw asc adv-q4)))
+           (ry1 (clamp-i (fx+ (f64->int (rp/edges-max-y ed)) 2) ry0 gh))
+           (end (fx+ 5 (fxshl (rp/edges-count ed) 2)))
+           (cell (ga-raster-rows! (u8-vec-make (fx* gw gh) 0) (rp/edges-data ed) end gw ry0 ry1))
+           (bb (ga-alpha-bounds cell gw rx0 rx1 ry1 (fx+ (fx* ry0 gw) rx0) rx0 ry0 gw gh -1 -1)))
+      (if (fx< bb 0)
+        (blank-glyph gid px asc adv-q4)
+        (let* ((x0 (fxand bb 255)) (y0 (fxand (fxshr bb 8) 255))
+               (cw (fx+ (fx- (fxand (fxshr bb 16) 255) x0) 1))
+               (ch (fx+ (fx- (fxand (fxshr bb 24) 255) y0) 1))
+               (n (fx* cw ch)))
+          (make-atlasglyph gid px cw ch (fx- 2 x0) (fx- asc y0) adv-q4
+            (ga-crop-alpha! cell (u8-vec-make n 0) gw cw (fx+ (fx* y0 gw) x0) 0 0 n))))))
 
   ;; Rasterize glyph `gid` with its pen at x = 2 and its baseline at y = `asc` of a `gw x gh` cell into a compact
   ;; cropped AtlasGlyph. Outline errors and empty outlines (space) give a blank glyph.
@@ -540,7 +636,7 @@
     (match (ttf/ttf-glyph-path font gid 2.0 (f64 asc) (f64 px))
       ((res/Err _) (blank-glyph gid px asc adv-q4))
       ((res/Ok p)
-       (match (r/path-flatten-edges p 0.15 (r/raster-default-limits))
+       (match (rp/path-flatten-edges p 0.15 (rp/raster-default-limits))
          ((res/Err _) (blank-glyph gid px asc adv-q4))
          ((res/Ok ed)
           (if (fx<= (rp/edges-count ed) 0)
@@ -862,17 +958,15 @@
                  (let* ((eff (if (fx= aa 255) cov (fxshr (fx+ (fx* cov aa) 128) 8)))
                         (off (fxshl (fx+ (fx* dy w) dx) 2)))
                    (if (fx= eff 255)
-                     (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg)
-                       (fx+ off 2) bb) (fx+ off 3) 255)
+                     (u8-vec-set-u32 buf off (pack-rgb-u32 rr gg bb))
                      (let* ((inv (fx- 255 eff))
-                            (nr (fxshr (fx+ (fx+ (fx* rr eff) (fx* (at buf off) inv)) 128) 8))
-                            (ng (fxshr (fx+ (fx+ (fx* gg eff) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
-                            (nb (fxshr (fx+ (fx+ (fx* bb eff) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
-                       (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng)
-                         (fx+ off 2) nb) (fx+ off 3) 255)))))))
+                            (nr (fxshr (fx+ (fx+ (fx* rr eff) (fx* (u8-vec-ref buf off) inv)) 128) 8))
+                            (ng (fxshr (fx+ (fx+ (fx* gg eff) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 128) 8))
+                            (nb (fxshr (fx+ (fx+ (fx* bb eff) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 128) 8)))
+                       (u8-vec-set-u32 buf off (pack-rgb-u32 nr ng nb))))))))
         (blit-atlas-row! b1 w cx0 cx1 dy gx alpha gw sy (fx+ sx 1) rr gg bb aa))))
 
-  ;; Specialized interior fast row blender for opaque text (aa == 255): zero aa checks, incremental offsets, fast shift-blend.
+  ;; Specialized interior fast row blender for opaque text (aa == 255): single in-place u8-vec-set-u32 per pixel!
   (def- blit-atlas-row-interior-opaque! ((buf !u8-vec) (off i64) (alpha u8-vec) (ai i64) (rem i64)
                                          (rr i64) (gg i64) (bb i64)) -> !u8-vec
     (if (fx<= rem 0)
@@ -881,19 +975,16 @@
              ((b1 !u8-vec)
                (cond
                  ((fx= cov 0) buf)
-                 ((fx= cov 255)
-                  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg)
-                    (fx+ off 2) bb) (fx+ off 3) 255))
+                 ((fx= cov 255) (u8-vec-set-u32 buf off (pack-rgb-u32 rr gg bb)))
                  (t
                   (let* ((inv (fx- 255 cov))
-                         (nr (fxshr (fx+ (fx+ (fx* rr cov) (fx* (at buf off) inv)) 128) 8))
-                         (ng (fxshr (fx+ (fx+ (fx* gg cov) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
-                         (nb (fxshr (fx+ (fx+ (fx* bb cov) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
-                    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng)
-                      (fx+ off 2) nb) (fx+ off 3) 255))))))
+                         (nr (fxshr (fx+ (fx+ (fx* rr cov) (fx* (u8-vec-ref buf off) inv)) 128) 8))
+                         (ng (fxshr (fx+ (fx+ (fx* gg cov) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 128) 8))
+                         (nb (fxshr (fx+ (fx+ (fx* bb cov) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 128) 8)))
+                    (u8-vec-set-u32 buf off (pack-rgb-u32 nr ng nb)))))))
         (blit-atlas-row-interior-opaque! b1 (fx+ off 4) alpha (fx+ ai 1) (fx- rem 1) rr gg bb))))
 
-  ;; Interior fast row blender when `[gx .. gx + gw)` lies strictly inside `[cx0 .. cx1)` (fast shift-blend).
+  ;; Interior fast row blender when `[gx .. gx + gw)` lies strictly inside `[cx0 .. cx1)` (in-place u8-vec-set-u32!).
   (def- blit-atlas-row-interior! ((buf !u8-vec) (row-off i64) (alpha u8-vec) (a-off i64) (sx i64) (gw i64)
                                   (rr i64) (gg i64) (bb i64) (aa i64)) -> !u8-vec
     (cond
@@ -908,14 +999,12 @@
                   (let* ((eff (fxshr (fx+ (fx* cov aa) 128) 8))
                          (off (fx+ row-off (fxshl sx 2))))
                     (if (fx= eff 255)
-                      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off rr) (fx+ off 1) gg)
-                        (fx+ off 2) bb) (fx+ off 3) 255)
+                      (u8-vec-set-u32 buf off (pack-rgb-u32 rr gg bb))
                       (let* ((inv (fx- 255 eff))
-                             (nr (fxshr (fx+ (fx+ (fx* rr eff) (fx* (at buf off) inv)) 128) 8))
-                             (ng (fxshr (fx+ (fx+ (fx* gg eff) (fx* (at buf (fx+ off 1)) inv)) 128) 8))
-                             (nb (fxshr (fx+ (fx+ (fx* bb eff) (fx* (at buf (fx+ off 2)) inv)) 128) 8)))
-                        (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf off nr) (fx+ off 1) ng)
-                          (fx+ off 2) nb) (fx+ off 3) 255)))))))
+                             (nr (fxshr (fx+ (fx+ (fx* rr eff) (fx* (u8-vec-ref buf off) inv)) 128) 8))
+                             (ng (fxshr (fx+ (fx+ (fx* gg eff) (fx* (u8-vec-ref buf (fx+ off 1)) inv)) 128) 8))
+                             (nb (fxshr (fx+ (fx+ (fx* bb eff) (fx* (u8-vec-ref buf (fx+ off 2)) inv)) 128) 8)))
+                        (u8-vec-set-u32 buf off (pack-rgb-u32 nr ng nb))))))))
          (blit-atlas-row-interior! b1 row-off alpha a-off (fx+ sx 1) gw rr gg bb aa)))))
 
   ;; Compute exact Q4 advance width for an uncached glyph via TrueType hMetrics (fallback px/2 if upem <= 0).
@@ -974,11 +1063,15 @@
                  (ag (glyph-atlas-lookup at0 gid px)))
             (if (null ag)
               (let* ((adv-q4 (glyph-advance-fallback-q4 font gid px upem))
+                     (gw0 (clamp-i (fx+ (fxshr adv-q4 4) (fx+ (fxshr px 1) 6)) 12 128))
+                     (gh0 (clamp-i (fx+ px (fx+ (fxshr px 1) 6)) 16 192))
+                     (asc0 (clamp-i (fx+ px 2) 8 (fx- gh0 4)))
                      ((b1 !u8-vec) (if (fx= ch 32)
                                      buf
-                                     (ttf/ttf-draw-text-buf buf w h clip (r/raster-default-limits)
-                                       font (cp-to-utf8-str ch) (f64/ (f64 p1) 16.0) (f64 base-y) (f64 px)
-                                       (r/paint-solid (r/rgba rr gg bb aa))))))
+                                     (let* ((ag1 (raster-compact-glyph font gid gw0 gh0 asc0 px adv-q4))
+                                            (gx1 (fx- (fxshr p1 4) (atlasglyph-off-x ag1)))
+                                            (gy1 (fx- base-y (atlasglyph-off-y ag1))))
+                                       (blit-atlas-glyph! buf w cx0 cy0 cx1 cy1 gx1 gy1 ag1 0 rr gg bb aa)))))
                 (atlas-draw-loop! b1 w h clip cx0 cy0 cx1 cy1 at0 avec has-avec font px upem txt ni n
                   (fx+ p1 adv-q4) base-y gid rr gg bb aa))
               (let* ((gx (fx- (fxshr p1 4) (atlasglyph-off-x ag)))

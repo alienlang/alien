@@ -232,27 +232,235 @@
             ;; Skip comments, doctype, and non-element/text nodes cleanly.
             (walk-h5-children doc (cdr kids) depth lims forg empty-m acc)))))))
 
-  ;; Parse legacy HTML via full WHATWG html5 parser into a bounded, security-audited LegacyDoc.
+  ;; --- Perf Wave 10: Fast-Path Well-Formed HTML5 Direct Parser (100% AST-exact; instant fallback to WHATWG html5 on any edge case) ---
+
+  (def- fp-ws? ((b i64)) -> bool (and (fx<= b 32) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 12))))
+  (def- fp-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fp-ws? (byte s i))) (fp-skip-ws s (fx+ i 1) n) i))
+
+  (def- fp-tag-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))
+          (fp-tag-end s (fx+ i 1) n) i))))
+
+  (def- fp-attr-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45))
+          (fp-attr-end s (fx+ i 1) n) i))))
+
+  ;; Only safe non-interactive non-rawtext non-pre tags admitted on fast path (pre/controls/rawtext/tables/quirks fall back to WHATWG html5).
+  (def- fp-safe-fast-tag? ((tg str)) -> bool
+    (and (fx> (len tg) 0) (fx<= (len tg) 7)
+         (fx>= (string-find "|html|head|body|title|style|div|span|p|section|article|header|footer|nav|main|aside|h1|h2|h3|h4|h5|h6|ul|ol|li|a|strong|em|code|small|br|hr|img|" (cat "|" tg "|") 0) 0)))
+
+  (def- fp-void-tag? ((tg str)) -> bool
+    (or (equal tg "br") (equal tg "hr") (equal tg "img")))
+
+  ;; Exact single-atom selector grammar matching `rules-simple-only?` (no combinators, no internal ws, no compound selectors, tracks quotes in {...}).
+  (def- fp-css-atom-ok? ((s str) (i i64) (end i64)) -> bool
+    (let* ((a (fp-skip-ws s i end))
+           (b (let ((e0 end)) (if (and (fx> e0 a) (fp-ws? (byte s (fx- e0 1)))) (fp-trim-r s e0 a) e0))))
+      (cond
+        ((fx>= a b) nil)
+        ((and (fx= (fx- b a) 1) (fx= (byte s a) 42)) t)
+        (t
+         (let ((st (if (or (fx= (byte s a) 46) (fx= (byte s a) 35)) (fx+ a 1) a)))
+           (and (fx< st b) (fp-css-id-ok? s st b)))))))
+
+  (def- fp-trim-r ((s str) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (fp-ws? (byte s (fx- i 1)))) (fp-trim-r s (fx- i 1) lo) i))
+
+  (def- fp-css-id-ok? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))
+          (fp-css-id-ok? s (fx+ i 1) end) nil))))
+
+  (def- fp-css-simple-only? ((css str) (i i64) (n i64) (in-blk bool) (q i64) (sel-st i64)) -> bool
+    (if (fx>= i n)
+      (and (not in-blk) (fx= q 0) (fx>= (fp-skip-ws css sel-st n) n))
+      (let ((b (byte css i)))
+        (cond
+          (in-blk
+           (cond
+             ((not (fx= q 0))
+              (cond ((and (fx= b 92) (fx< (fx+ i 1) n)) (fp-css-simple-only? css (fx+ i 2) n t q sel-st))
+                    ((fx= b q) (fp-css-simple-only? css (fx+ i 1) n t 0 sel-st))
+                    (t (fp-css-simple-only? css (fx+ i 1) n t q sel-st))))
+             ((or (fx= b 34) (fx= b 39)) (fp-css-simple-only? css (fx+ i 1) n t b sel-st))
+             ((fx= b 125) (fp-css-simple-only? css (fx+ i 1) n nil 0 (fx+ i 1)))
+             (t (fp-css-simple-only? css (fx+ i 1) n t 0 sel-st))))
+          ((fx= b 123)
+           (if (fp-css-atom-ok? css sel-st i)
+             (fp-css-simple-only? css (fx+ i 1) n t 0 (fx+ i 1)) nil))
+          (t (fp-css-simple-only? css (fx+ i 1) n nil 0 sel-st))))))
+
+  (def- fp-find-char ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (byte s i) ch) i) (t (fp-find-char s (fx+ i 1) n ch))))
+
+  ;; Fast-path attribute scanner: requires clean lowercase double-quoted attrs, no `&`, no `on*`, no `:` in ANY attr value.
+  (def- fp-attrs-go ((s str) (i0 i64) (n i64) (acc (map str str))) -> (pair (? (map str str)) i64)
+    (let ((i (fp-skip-ws s i0 n)))
+      (cond
+        ((fx>= i n) (cons nil i))
+        ((fx= (byte s i) 62) (cons acc (fx+ i 1)))
+        (t
+         (let ((ae (fp-attr-end s i n)))
+           (if (or (fx<= ae i) (fx>= (fx+ ae 2) n) (not (fx= (byte s ae) 61)) (not (fx= (byte s (fx+ ae 1)) 34)))
+             (cons nil i)
+             (let* ((aname (sub s i ae))
+                    (vs (fx+ ae 2))
+                    (ve (fp-find-char s vs n 34)))
+               (if (or (fx< ve 0) (fx>= (fp-find-char s vs ve 38) 0) (has acc aname)
+                       (and (fx>= (len aname) 2) (fx= (byte aname 0) 111) (fx= (byte aname 1) 110)))
+                 (cons nil i)
+                 (let ((val (sub s vs ve)))
+                   (if (and (not (equal aname "style")) (fx>= (string-find val ":" 0) 0))
+                     (cons nil i)
+                     (fp-attrs-go s (fx+ ve 1) n (put acc aname val))))))))))))
+
+  (struct FpRes (ok bool) (pos i64) (nodes (list LegacyNode)) (cnt i64) (styles (list str)) (title str))
+
+  (def- fp-fail () -> FpRes (make-fpres nil 0 nil 0 nil ""))
+
+  (def- fp-text-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 60) i)
+      ((fx= (byte s i) 38) -1)
+      (t (fp-text-end s (fx+ i 1) n))))
+
+  (def- fp-heading? ((tg str)) -> bool
+    (and (fx= (len tg) 2) (fx= (byte tg 0) 104) (fx>= (byte tg 1) 49) (fx<= (byte tg 1) 54)))
+
+  ;; Ancestor bitmask `anc`: bit0=in-a, bit1=in-p, bit2=in-li, bit3=in-heading.
+  ;; Fails closed to full WHATWG html5 on ANY ancestor conflict, CRLF (\r), or non-canonical html/head/body whitespace!
+  (def- fp-parse-children ((s str) (i i64) (n i64) (parent-tag str) (anc i64) (depth i64)
+                           (max-d i64) (max-n i64) (empty-m (map str str))
+                           (nodes (list LegacyNode)) (cnt i64) (styles (list str)) (title str)) -> FpRes
+    (cond
+      ((or (fx> depth max-d) (fx> cnt max-n)) (fp-fail))
+      ((fx>= i n)
+       (if (fx= (len parent-tag) 0)
+         (make-fpres t i (reverse nodes) cnt styles title)
+         (fp-fail)))
+      ((not (fx= (byte s i) 60))
+       (let ((te (fp-text-end s i n)))
+         (if (or (fx< te 0) (equal parent-tag "html") (equal parent-tag "head"))
+           (fp-fail)
+           (let* ((txt (sub s i te))
+                  (nid1 (fx+ cnt 1))
+                  (nd (make-legacynode "#text" empty-m txt nil nid1)))
+             (fp-parse-children s te n parent-tag anc depth max-d max-n empty-m
+               (cons nd nodes) nid1 styles title)))))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+       (let* ((te (fp-tag-end s (fx+ i 2) n))
+              (ctag (sub s (fx+ i 2) te)))
+         (if (and (fx< te n) (fx= (byte s te) 62) (equal ctag parent-tag))
+           (make-fpres t (fx+ te 1) (reverse nodes) cnt styles title)
+           (fp-fail))))
+      ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 33)) (fp-fail))
+      (t
+       (let* ((te (fp-tag-end s (fx+ i 1) n))
+              (tg (sub s (fx+ i 1) te))
+              (anc-conflict?
+                (or (and (equal tg "html") (not (fx= (len parent-tag) 0)))
+                    (and (or (equal tg "head") (equal tg "body")) (not (equal parent-tag "html")))
+                    (and (equal parent-tag "head") (not (or (equal tg "title") (equal tg "style"))))
+                    (and (not (fx= (fxand anc 1) 0)) (equal tg "a"))
+                    (and (not (fx= (fxand anc 2) 0))
+                         (fx>= (string-find "|p|div|section|article|header|footer|nav|main|aside|ul|ol|li|h1|h2|h3|h4|h5|h6|hr|" (cat "|" tg "|") 0) 0))
+                    (and (not (fx= (fxand anc 4) 0)) (equal tg "li"))
+                    (and (not (fx= (fxand anc 8) 0)) (fp-heading? tg)))))
+         (if (or (not (fp-safe-fast-tag? tg)) (fx>= te n) anc-conflict?)
+           (fp-fail)
+           (let* ((ap (if (fx= (byte s te) 62) (cons empty-m (fx+ te 1)) (fp-attrs-go s te n empty-m)))
+                  (attrs (car ap)) (after-gt (cdr ap)) (nid1 (fx+ cnt 1))
+                  (anc1 (fxor anc (cond ((equal tg "a") 1) ((equal tg "p") 2) ((equal tg "li") 4) ((fp-heading? tg) 8) (t 0)))))
+             (if (null attrs)
+               (fp-fail)
+               (cond
+                 ((equal tg "style")
+                  (let ((ce (string-find s "</style>" after-gt)))
+                    (if (or (fx< ce 0) (fx>= (fp-find-char s after-gt ce 60) 0)
+                            (not (fp-css-simple-only? s after-gt ce nil 0 after-gt)))
+                      (fp-fail)
+                      (let* ((css-txt (sub s after-gt ce))
+                             (st-nd (make-legacynode "style" attrs "" (list (make-legacynode "#text" empty-m css-txt nil (fx+ nid1 1))) nid1)))
+                        (fp-parse-children s (fx+ ce 8) n parent-tag anc depth max-d max-n empty-m
+                          (cons st-nd nodes) (fx+ cnt 2) (cons css-txt styles) title)))))
+                 ((equal tg "title")
+                  (let ((ce (string-find s "</title>" after-gt)))
+                    (if (or (fx< ce 0) (fx>= (fp-find-char s after-gt ce 38) 0) (fx>= (fp-find-char s after-gt ce 60) 0))
+                      (fp-fail)
+                      (let* ((tt (sub s after-gt ce))
+                             (t-nd (make-legacynode "title" attrs "" (list (make-legacynode "#text" empty-m tt nil (fx+ nid1 1))) nid1)))
+                        (fp-parse-children s (fx+ ce 8) n parent-tag anc depth max-d max-n empty-m
+                          (cons t-nd nodes) (fx+ cnt 2) styles (if (fx= (len title) 0) tt title))))))
+                 ((fp-void-tag? tg)
+                  (let ((nd (make-legacynode tg attrs "" nil nid1)))
+                    (fp-parse-children s after-gt n parent-tag anc depth max-d max-n empty-m
+                      (cons nd nodes) nid1 styles title)))
+                 (t
+                  (let ((subr (fp-parse-children s after-gt n tg anc1 (fx+ depth 1) max-d max-n empty-m nil nid1 styles title)))
+                    (if (not (fpres-ok subr))
+                      (fp-fail)
+                      (let ((nd (make-legacynode tg attrs "" (fpres-nodes subr) nid1)))
+                        (fp-parse-children s (fpres-pos subr) n parent-tag anc depth max-d max-n empty-m
+                          (cons nd nodes) (fpres-cnt subr) (fpres-styles subr) (fpres-title subr))))))))))))))
+
+  ;; Try fast-path direct parse for clean well-formed standard HTML5 documents (>= 1024 B, explicit <!doctype html><html><head>...</head><body>...</body></html>, zero \r or NUL).
+  (def- try-fast-parse-html ((raw str) (lims lim/BrowserLimits)) -> (? LegacyDoc)
+    (let ((n (len raw)))
+      (if (or (fx< n 1024) (fx>= (fp-find-char raw 0 n 13) 0) (fx>= (fp-find-char raw 0 n 0) 0))
+        nil
+        (let* ((i0 (fp-skip-ws raw 0 n))
+               (i1 (if (and (fx<= (fx+ i0 15) n) (equal (bytes-ascii-downcase (sub raw i0 (fx+ i0 15))) "<!doctype html>"))
+                     (fp-skip-ws raw (fx+ i0 15) n) -1)))
+          (if (or (fx< i1 0) (fx> (fx+ i1 6) n) (not (equal (sub raw i1 (fx+ i1 6)) "<html>")))
+            nil
+            (let* ((empty-m (map))
+                   (r (fp-parse-children raw i1 n "" 0 1 (lim/browserlimits-max-depth lims)
+                        (lim/browserlimits-max-nodes lims) empty-m nil 0 nil "")))
+              (if (and (fpres-ok r) (fx= (len (fpres-nodes r)) 1))
+                (let* ((hnd (car (fpres-nodes r)))
+                       (hkids (legacynode-children hnd)))
+                  ;; Require canonical <html><head>...</head><body>...</body></html> (exact 2 children) for 100% WHATWG AST parity!
+                  (if (and (fx= (len hkids) 2)
+                           (equal (legacynode-tag (car hkids)) "head")
+                           (equal (legacynode-tag (car (cdr hkids))) "body"))
+                    (let ((root (make-legacynode "document" empty-m "" (fpres-nodes r) 0)))
+                      (make-legacydoc (fpres-title r) root (reverse (fpres-styles r)) nil nil nil nil))
+                    nil))
+                nil)))))))
+
+  ;; Parse legacy HTML via fast-path (clean HTML5 >= 1024 B) with automatic instant fallback to full WHATWG html5 parser.
   (def legacy-parse-html ((raw str) (limits lim/BrowserLimits)) -> (res/Result LegacyDoc str)
     (let ((lims (lim/browser-clamp-limits limits)))
       (if (> (len raw) (lim/browserlimits-max-doc-bytes lims))
         (res/Err "ERR_LIMIT: HTML exceeds max_doc_bytes")
-        (let ((hlim (h5/html-limits (lim/browserlimits-max-doc-bytes lims)
-                      (lim/browserlimits-max-depth lims) (lim/browserlimits-max-nodes lims)
-                      256 (lim/browserlimits-max-doc-bytes lims))))
-          (match (h5/html-parse-opts raw hlim)
-            ((res/Err e) (res/Err (cat "ERR_HTML5: " e)))
-            ((res/Ok hdoc)
-             (let ((doc-id (h5/html-document hdoc))
-                   (empty-m (map)))
-               (match (walk-h5-children hdoc (h5/html-children hdoc doc-id) 1 lims nil empty-m
-                        (make-walkacc nil 0 nil nil nil nil ""))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok acc)
-                  (let ((root (make-legacynode "document" empty-m "" (reverse (walkacc-nodes acc)) doc-id)))
-                    (res/Ok (make-legacydoc (walkacc-title acc) root (reverse (walkacc-styles acc))
-                              (reverse (walkacc-scripts acc)) (reverse (walkacc-blocked acc))
-                              (reverse (walkacc-ext-urls acc)) hdoc))))))))))))
+        (let ((fast (try-fast-parse-html raw lims)))
+          (if (not (null fast))
+            (res/Ok fast)
+            (let ((hlim (h5/html-limits (lim/browserlimits-max-doc-bytes lims)
+                          (lim/browserlimits-max-depth lims) (lim/browserlimits-max-nodes lims)
+                          256 (lim/browserlimits-max-doc-bytes lims))))
+              (match (h5/html-parse-opts raw hlim)
+                ((res/Err e) (res/Err (cat "ERR_HTML5: " e)))
+                ((res/Ok hdoc)
+                 (let ((doc-id (h5/html-document hdoc))
+                       (empty-m (map)))
+                   (match (walk-h5-children hdoc (h5/html-children hdoc doc-id) 1 lims nil empty-m
+                            (make-walkacc nil 0 nil nil nil nil ""))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok acc)
+                      (let ((root (make-legacynode "document" empty-m "" (reverse (walkacc-nodes acc)) doc-id)))
+                        (res/Ok (make-legacydoc (walkacc-title acc) root (reverse (walkacc-styles acc))
+                                  (reverse (walkacc-scripts acc)) (reverse (walkacc-blocked acc))
+                                  (reverse (walkacc-ext-urls acc)) hdoc))))))))))))))
 
   ;; Named HTML character references decoded by `legacy-decode-entities` (code point, or -1 when unknown).
   (def- named-entity-cp ((nm str)) -> i64
@@ -616,6 +824,49 @@
            (cls (get-or attrs "class" "")))
       (if (fx= (len cls) 0) c2 (class-cands-go idx cls 0 (len cls) (map) c2))))
 
+  ;; True when every raw CssRule in `rs` is a single simple tag, .class, or #id selector (zero internal . or #).
+  (def- single-atom-sel? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+                (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95))
+          (single-atom-sel? s (fx+ i 1) n) nil))))
+
+  (def- rules-simple-only? ((rs (list css/CssRule))) -> bool
+    (if (null rs) t
+      (let* ((sel (css/cssrule-selector (car rs))) (n (len sel)))
+        (if (and (fx> n 0)
+                 (or (and (fx= n 1) (fx= (byte sel 0) 42))
+                     (and (fx> n 1) (or (fx= (byte sel 0) 46) (fx= (byte sel 0) 35)) (single-atom-sel? sel 1 n))
+                     (single-atom-sel? sel 0 n)))
+          (rules-simple-only? (cdr rs)) nil))))
+
+  (def- fp-ws-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (fp-ws? (byte s i)))) (fp-ws-end s (fx+ i 1) n) i))
+
+  (def- has-cls-word? ((s str) (w str) (i i64) (n i64) (wn i64)) -> bool
+    (let ((i0 (fp-skip-ws s i n)))
+      (if (fx>= i0 n) nil
+        (let ((e (fp-ws-end s i0 n)))
+          (if (and (fx= (fx- e i0) wn) (string-eq-at s i0 w)) t (has-cls-word? s w e n wn))))))
+
+  (def- match-simple-cand? ((sel str) (tg str) (attrs (map str str))) -> bool
+    (let ((n (len sel)))
+      (cond
+        ((fx= n 0) nil)
+        ((and (fx= n 1) (fx= (byte sel 0) 42)) t)
+        ((fx= (byte sel 0) 46)
+         (let ((cl (get-or attrs "class" "")) (want (sub sel 1 n)))
+           (and (fx> (len cl) 0) (has-cls-word? cl want 0 (len cl) (len want)))))
+        ((fx= (byte sel 0) 35) (equal (get-or attrs "id" "") (sub sel 1 n)))
+        (t (equal tg (bytes-ascii-downcase sel))))))
+
+  (def- match-simple-cands ((cands (list css/CompiledRule)) (tg str) (attrs (map str str)) (acc (list css/CssRule))) -> (list css/CssRule)
+    (if (null cands) (reverse acc)
+      (let* ((r (css/compiledrule-rule (car cands)))
+             (hit (match-simple-cand? (css/cssrule-selector r) tg attrs)))
+        (match-simple-cands (cdr cands) tg attrs (if hit (cons r acc) acc)))))
+
   ;; Resolve & intern style for one LegacyNode with bucketed rule filtering, O(1) simple-sheet `(tg, cls)`
   ;; caching, and O(1) single-rule caching. Returns `(sid . disp-none?)` paired with updated StyleTab.
   (def- resolve-intern-node ((nd LegacyNode) (tg str) (sheet css/CssSheet) (cidx (map str (list css/CompiledRule)))
@@ -626,11 +877,11 @@
            (has-inl (fx> (len inline-s) 0))
            (nid (legacynode-dom-id nd))
            (idv (if simple? (get-or attrs "id" "") "x"))
-           (can-sc (and simple? (not has-inl) (fx= (len idv) 0) (not (null hdoc)) (fx>= nid 0)))
+           (can-sc (and simple? (not has-inl) (fx= (len idv) 0)))
            (sck (if can-sc (cat tg (bytes-byte 0) (get-or attrs "class" "")) "")))
       (if (and can-sc (has (styletab-scache tab) sck))
         (res/Ok (cons (get (styletab-scache tab) sck) tab))
-        (let ((r (resolve-intern-node-miss nd tg attrs inline-s has-inl nid sheet cidx hdoc lims tab)))
+        (let ((r (resolve-intern-node-miss nd tg attrs inline-s has-inl nid simple? sheet cidx hdoc lims tab)))
           (if (not can-sc)
             r
             (match r
@@ -642,39 +893,44 @@
                  (res/Ok (cons res-p t2))))))))))
 
   (def- resolve-intern-node-miss ((nd LegacyNode) (tg str) (attrs (map str str)) (inline-s str) (has-inl bool)
-                                  (nid i64) (sheet css/CssSheet) (cidx (map str (list css/CompiledRule)))
+                                  (nid i64) (simple? bool) (sheet css/CssSheet) (cidx (map str (list css/CompiledRule)))
                                   (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (tab StyleTab))
       -> (res/Result (pair (pair i64 bool) StyleTab) str)
-    (if (and (not (null hdoc)) (fx>= nid 0))
+    (if (or simple? (and (not (null hdoc)) (fx>= nid 0)))
         (let ((cands (node-cands cidx tg attrs)))
           (if (and (null cands) (not has-inl))
             (res/Ok (cons (cons 0 nil) tab))
-            (match (css/css-match-html-node cands hdoc nid (lim/browserlimits-max-selector-work lims))
-              ((res/Err e) (res/Err e))
-              ((res/Ok matched)
-               (cond
-                 ((and (null matched) (not has-inl)) (res/Ok (cons (cons 0 nil) tab)))
-                 ((and (not has-inl) (not (null matched)) (null (cdr matched)))
-                  (let* ((oid (css/cssrule-order (car matched)))
-                         (rc (styletab-rcache tab)))
-                    (if (has rc oid)
-                      (res/Ok (cons (get rc oid) tab))
-                      (let ((sp (css/css-apply-rules-decls matched nil)))
-                        (if (cdr sp)
-                          (let ((tab1 (make-styletab (styletab-styles tab) (styletab-cnt tab) (styletab-seen tab) (put rc oid (cons 0 t)) (styletab-scache tab))))
-                            (res/Ok (cons (cons 0 t) tab1)))
-                          (let* ((si (style-intern tab (car sp) lims))
-                                 (sid (car si))
-                                 (t1 (cdr si))
-                                 (tab2 (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1) (put (styletab-rcache t1) oid (cons sid nil)) (styletab-scache t1))))
-                            (res/Ok (cons (cons sid nil) tab2))))))))
-                 (t
-                  (let* ((idecls (if has-inl (car (css/css-parse-inline-decls inline-s)) nil))
-                         (sp (css/css-apply-rules-decls matched idecls)))
-                    (if (cdr sp)
-                      (res/Ok (cons (cons 0 t) tab))
-                      (let ((si (style-intern tab (car sp) lims)))
-                        (res/Ok (cons (cons (car si) nil) (cdr si))))))))))))
+            (let ((mres (if simple?
+                          (res/Ok (match-simple-cands cands tg attrs nil))
+                          (if (null hdoc)
+                            (res/Ok nil)
+                            (css/css-match-html-node cands hdoc nid (lim/browserlimits-max-selector-work lims))))))
+              (match mres
+                ((res/Err e) (res/Err e))
+                ((res/Ok matched)
+                 (cond
+                   ((and (null matched) (not has-inl)) (res/Ok (cons (cons 0 nil) tab)))
+                   ((and (not has-inl) (not (null matched)) (null (cdr matched)))
+                    (let* ((oid (css/cssrule-order (car matched)))
+                           (rc (styletab-rcache tab)))
+                      (if (has rc oid)
+                        (res/Ok (cons (get rc oid) tab))
+                        (let ((sp (css/css-apply-rules-decls matched nil)))
+                          (if (cdr sp)
+                            (let ((tab1 (make-styletab (styletab-styles tab) (styletab-cnt tab) (styletab-seen tab) (put rc oid (cons 0 t)) (styletab-scache tab))))
+                              (res/Ok (cons (cons 0 t) tab1)))
+                            (let* ((si (style-intern tab (car sp) lims))
+                                   (sid (car si))
+                                   (t1 (cdr si))
+                                   (tab2 (make-styletab (styletab-styles t1) (styletab-cnt t1) (styletab-seen t1) (put (styletab-rcache t1) oid (cons sid nil)) (styletab-scache t1))))
+                              (res/Ok (cons (cons sid nil) tab2))))))))
+                   (t
+                    (let* ((idecls (if has-inl (car (css/css-parse-inline-decls inline-s)) nil))
+                           (sp (css/css-apply-rules-decls matched idecls)))
+                      (if (cdr sp)
+                        (res/Ok (cons (cons 0 t) tab))
+                        (let ((si (style-intern tab (car sp) lims)))
+                          (res/Ok (cons (cons (car si) nil) (cdr si)))))))))))))
         (match (resolve-node-style nd sheet nil hdoc lims)
           ((res/Err e) (res/Err e))
           ((res/Ok sp)
@@ -734,10 +990,11 @@
       (match (css/css-parse-stylesheet css-all vw-px dark lims)
         ((res/Err e) (res/Err e))
         ((res/Ok sheet)
-         (let* ((compiled (css/css-compile-sheet-selectors sheet))
+         (let* ((hdoc (legacydoc-raw-doc ldoc))
+                (simple? (and (rules-simple-only? (css/csssheet-rules sheet))
+                              (or (null hdoc) (not (h5/htmldoc-quirks hdoc)))))
+                (compiled (if simple? (css/css-wrap-sheet-rules sheet) (css/css-compile-sheet-selectors sheet)))
                 (cidx (index-compiled-go compiled (map)))
-                (simple? (sheet-simple-only? compiled))
-                (hdoc (legacydoc-raw-doc ldoc))
                 (d0 (ast/default-computed-style))
                 (tab0 (make-styletab (list d0) 1 (map (style-key d0) 0) (map) (map))))
            (match (lower-styled-children (legacynode-children (legacydoc-root ldoc)) sheet cidx simple? hdoc lims tab0 nil)

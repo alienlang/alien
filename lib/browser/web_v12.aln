@@ -20,11 +20,12 @@
           clip-point-visible? clip-rect-visible?
           clip-needs-scrollbar? clip-scrollbar-rect view-remap-clips-if-safe)
 
-  (import raster :as r)
+  (import raster_scan :as r)
   (import browser.verify_sec :as vs)
   (import browser.legacy_html :as lh)
   (import browser.web_style :as ws)
   (import browser.web_media_core :as wm)
+  (import browser.web_v16 :as w16)
 
   ;; Maximum number of Find-in-Page matches returned per query.
   (def FIND-MAX-MATCHES () -> i64 256)
@@ -348,12 +349,37 @@
            (vh1 (if ok-vp vh-g (ws/clampi vh-g 1 8192))))
       (eval-media-query-checked? query vw1 vh1 dark)))
 
-  ;; Linear `@media` pre-pass loop: bulk-copies literal CSS slices and unwraps/strips `@media` blocks cleanly.
+  ;; True when s[i, n) begins with `@supports` followed by whitespace or `(`.
+  (def- at-supports-here? ((s str) (i i64) (n i64)) -> bool
+    (and (fx<= (fx+ i 9) n)
+         (equal (bytes-ascii-downcase (sub s i (fx+ i 9))) "@supports")
+         (or (fx= (fx+ i 9) n)
+             (let ((c (byte s (fx+ i 9)))) (or (ws/ws? c) (fx= c 40))))))
+
+  ;; Linear `@media` + `@supports` pre-pass loop: bulk-copies literal CSS slices and unwraps/strips blocks cleanly.
   (def- eval-media-go ((s str) (i i64) (n i64) (st i64) (vw i64) (vh i64) (dark bool) (depth i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
       (if (fx> n st) (strbuf-push-slice! sb s st n) sb)
       (let ((b (byte s i)))
         (cond
+          ((and (fx= b 64) (at-supports-here? s i n))
+           (let* (((s0 !strbuf) (if (fx> i st) (strbuf-push-slice! sb s st i) sb))
+                  (hstart (fx+ i 9))
+                  (lb (scan-media-hdr s hstart (ws/imin n (fx+ hstart 512)) 0 0)))
+             (if (fx< lb 0)
+               (let ((nxt (skip-bad-at s hstart n 0 0 nil)))
+                 (eval-media-go s nxt n nxt vw vh dark depth s0))
+               (let ((rb (find-block-close s (fx+ lb 1) n 1)))
+                 (if (fx< rb 0)
+                   s0
+                   (let* ((hdr (sub s hstart lb))
+                          (ok (and (fx< depth (MEDIA-MAX-DEPTH)) (w16/v16-supports-matches? hdr)))
+                          ((s1 !strbuf)
+                           (if ok
+                             (eval-media-go s (fx+ lb 1) rb (fx+ lb 1) vw vh dark (fx+ depth 1) s0)
+                             s0))
+                          (nxt (fx+ rb 1)))
+                     (eval-media-go s nxt n nxt vw vh dark depth s1)))))))
           ((and (fx= b 64) (at-media-here? s i n))
            (let* (((s0 !strbuf) (if (fx> i st) (strbuf-push-slice! sb s st i) sb))
                   (hstart (fx+ i 6))
