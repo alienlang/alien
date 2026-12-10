@@ -183,8 +183,8 @@ Every link below points to real Lean 4 proofs checked with `0 sorry` and `0 sorr
 - **Built-in self-test auto-proofs:**
   - **Source `.aln`:** [`tools/xa_lean.aln`](../tools/xa_lean.aln) & [`tools/xa_verify.aln`](../tools/xa_verify.aln)
   - **Lean 4 File:** Live kernel checks on every `make test`
-  - **Lean Self-Test Scope:** **38** Lean 4 self-test blocks (`alien-lean --self-test`), covering auto-discharged contract/`decreases` theorems, generics, refinements, traits, record/type patterns, borrow erasure, and byte-exact models.
-  - **Native Verifier Scope:** **32** native verifier suites (`alien-verify --self-test`), covering traits, refinements, typed ADT `match` binders, and rejection checks for invalid contracts and proof certificates.
+  - **Lean Self-Test Scope:** **41** Lean 4 self-test blocks (`alien-lean --self-test`), covering auto-discharged contract/`decreases` theorems, generics, refinements, traits, record/type patterns, borrow erasure, and byte-exact models.
+  - **Native Verifier Scope:** **35** native verifier suites (`alien-verify --self-test`), covering traits, refinements, typed ADT `match` binders, and rejection checks for invalid contracts and proof certificates.
 - **Core Security & Runtime Suites (`make verify`):**
   - **Source `.aln`:** Compiler, runtime, optimizer & macro modules
   - **Lean 4 Files:**
