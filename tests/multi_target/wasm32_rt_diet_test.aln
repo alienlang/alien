@@ -414,11 +414,46 @@
             (error (cat "alien-air-eval mismatch for " fn ": want " want ", got " got)))))
       (wd-check-air-eval air (cdr cases)))))
 
-;; Compile and verify pconst-wrap, rt-subtypes, ffi-read-bytes, and raw-AIR compare/divrem parity across engines.
+;; Regression fixture for --wasm-compact negative-index typed-vec setters, singleton bytes-concat, and guard-tail SSA closure.
+(def- wd-compact-fixes-src () -> str
+  (cat
+    "(data TagBox (TbA int) (TbB str))\n"
+    "(def- use-adt ((b TagBox)) -> int (match b ((TbA n) n) ((TbB s) (len s))))\n"
+    "(def- check-guard-ext ((x any)) -> int\n"
+    "  (let ((is-s (stringp x)))\n"
+    "    (if is-s (+ (len x) (if is-s 10 0)) (if (integerp x) (+ x 1) 0))))\n"
+    "(def- affine-set-i32 ((v !i32-vec)) -> !i32-vec\n"
+    "  (i32-vec-set (i32-vec-set v -1 99) -3 77))\n"
+    "(def- affine-set-u8 ((v !u8-vec)) -> !u8-vec\n"
+    "  (u8-vec-set (u8-vec-set v -1 250) -3 11))\n"
+    "(def- affine-set-f32 ((v !f32-vec)) -> !f32-vec\n"
+    "  (f32-vec-set (f32-vec-set v -1 3.5) -3 1.25))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((iv (i32-vec-set (i32-vec-set (i32-vec-make 3 0) -1 42) -3 10))\n"
+    "         (uv (u8-vec-set (u8-vec-set (u8-vec-make 3 0) -1 200) -3 5))\n"
+    "         (fv (f32-vec-set (f32-vec-set (f32-vec-make 3 0.0) -1 2.5) -3 0.5))\n"
+    "         (aiv (affine-set-i32 (i32-vec-make 3 0)))\n"
+    "         (auv (affine-set-u8 (u8-vec-make 3 0)))\n"
+    "         (afv (affine-set-f32 (f32-vec-make 3 0.0)))\n"
+    "         (s1 (bytes-concat (list \"singleton-ok\")))\n"
+    "         (s0 (bytes-concat nil))\n"
+    "         (g1 (check-guard-ext \"hello\"))\n"
+    "         (g2 (check-guard-ext 41))\n"
+    "         (t1 (use-adt (TbA 12)))\n"
+    "         (t2 (use-adt (TbB \"abcd\"))))\n"
+    "    (print (list (i32-vec-ref iv 0) (i32-vec-ref iv 2) (u8-vec-ref uv 0) (u8-vec-ref uv 2)\n"
+    "                 (f32-vec-ref fv 0) (f32-vec-ref fv 2)\n"
+    "                 (i32-vec-ref aiv 0) (i32-vec-ref aiv 2) (u8-vec-ref auv 0) (u8-vec-ref auv 2)\n"
+    "                 (f32-vec-ref afv 0) (f32-vec-ref afv 2)\n"
+    "                 s1 (len s0) g1 g2 t1 t2))\n"
+    "    0))\n"))
+
+;; Compile and verify pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, and raw-AIR compare/divrem parity across engines.
 (def- wd-run-diet-soundness ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)
   (let* ((s-pc (cat dir "/r_pconst.aln"))
          (s-st (cat dir "/r_subtypes.aln"))
          (s-ff (cat dir "/r_ffi_bytes.aln"))
+         (s-cf (cat dir "/r_compact_fixes.aln"))
          (s-ev (cat dir "/r_raw_eval.air"))
          (s-rw (cat dir "/r_raw_wasm.air"))
          (eval-cases (list (list "c_cmp_narrow" "111") (list "c_eq_narrow" "222") (list "c_cmp_mixed" "222")
@@ -430,26 +465,31 @@
     (write-file s-pc (wd-pconst-wrap-src))
     (write-file s-st (wd-rt-subtypes-src))
     (write-file s-ff (wd-rt-ffi-bytes-src))
+    (write-file s-cf (wd-compact-fixes-src))
     (write-file s-ev (wd-rawair-mod nil))
     (write-file s-rw (wd-rawair-mod t))
     (wd-check-air-eval s-ev eval-cases)
     (wd-exec-ok "nat-pc" (list "./build/alien" "-O2" "--file" s-pc "--out-elf" (cat dir "/r_pc_nat")))
     (wd-exec-ok "nat-st" (list "./build/alien" "-O2" "--file" s-st "--out-elf" (cat dir "/r_st_nat")))
     (wd-exec-ok "nat-ff" (list "./build/alien" "-O2" "--file" s-ff "--out-elf" (cat dir "/r_ff_nat")))
+    (wd-exec-ok "nat-cf" (list "./build/alien" "-O2" "--file" s-cf "--out-elf" (cat dir "/r_cf_nat")))
     (let* ((w-pc (wd-exec-ok "run-pc-nat" (list (cat dir "/r_pc_nat"))))
            (w-st (wd-exec-ok "run-st-nat" (list (cat dir "/r_st_nat"))))
-           (w-ff (wd-exec-ok "run-ff-nat" (list (cat dir "/r_ff_nat")))))
+           (w-ff (wd-exec-ok "run-ff-nat" (list (cat dir "/r_ff_nat"))))
+           (w-cf (wd-exec-ok "run-cf-nat" (list (cat dir "/r_cf_nat")))))
       (wd-exec-ok "w-pc-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-pc "--out-obj" (cat dir "/r_pc_o1.wasm")))
       (wd-exec-ok "w-pc-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-pc "--out-obj" (cat dir "/r_pc_o2.wasm")))
       (wd-exec-ok "w-st-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-st "--out-obj" (cat dir "/r_st_o1.wasm")))
       (wd-exec-ok "w-st-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-st "--out-obj" (cat dir "/r_st_o2.wasm")))
       (wd-exec-ok "w-ff-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-ff "--out-obj" (cat dir "/r_ff_o1.wasm")))
       (wd-exec-ok "w-ff-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-ff "--out-obj" (cat dir "/r_ff_o2.wasm")))
+      (wd-exec-ok "w-cf-o1" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O1" "--file" s-cf "--out-obj" (cat dir "/r_cf_o1.wasm")))
+      (wd-exec-ok "w-cf-o2" (list "./build/alien" "--target" "wasm32-web" "--wasm-compact" "--wasm-strip" "-O2" "--file" s-cf "--out-obj" (cat dir "/r_cf_o2.wasm")))
       (wd-exec-ok "w-rawair" (list "./build/alien-compiler" "--call" "xa-be-wasm-sdot-fixture-cli" "--" s-rw (cat dir "/r_raw.wasm") "fp16"))
-      (wd-run-soundness-engines engines runner dir w-pc w-st w-ff))))
+      (wd-run-soundness-engines engines runner dir w-pc w-st w-ff w-cf))))
 
-;; Execute pconst-wrap, rt-subtypes, ffi-read-bytes, and raw-AIR parity checks across every discovered JS engine.
-(def- wd-run-soundness-engines ((engines (list str)) (runner str) (dir str) (w-pc str) (w-st str) (w-ff str)) -> i64 (!io !exec)
+;; Execute pconst-wrap, rt-subtypes, ffi-read-bytes, compact-fixes, and raw-AIR parity checks across every discovered JS engine.
+(def- wd-run-soundness-engines ((engines (list str)) (runner str) (dir str) (w-pc str) (w-st str) (w-ff str) (w-cf str)) -> i64 (!io !exec)
   (if (null engines)
     0
     (let ((eng (car engines)))
@@ -459,9 +499,11 @@
       (wd-run-js eng runner "run" (cat dir "/r_st_o2.wasm") w-st)
       (wd-run-js eng runner "run" (cat dir "/r_ff_o1.wasm") w-ff)
       (wd-run-js eng runner "run" (cat dir "/r_ff_o2.wasm") w-ff)
+      (wd-run-js eng runner "run" (cat dir "/r_cf_o1.wasm") w-cf)
+      (wd-run-js eng runner "run" (cat dir "/r_cf_o2.wasm") w-cf)
       (wd-run-js eng runner "raw-air" (cat dir "/r_raw.wasm") "")
-      (print (cat "[PASS] " eng ": regress(pconst-wrap-O1/O2 + rt-subtypes-O1/O2 + ffi-read-bytes-O1/O2 + raw-air-cmp/divrem-18)"))
-      (wd-run-soundness-engines (cdr engines) runner dir w-pc w-st w-ff))))
+      (print (cat "[PASS] " eng ": regress(pconst-wrap + rt-subtypes + ffi-read-bytes + compact-fixes + raw-air-18)"))
+      (wd-run-soundness-engines (cdr engines) runner dir w-pc w-st w-ff w-cf))))
 
 ;; Compile and verify all adversarial regression suites on each JS engine against x86-64 -O2.
 (def- wd-run-regress-suite ((dir str) (runner str) (engines (list str))) -> i64 (!io !exec !fs)

@@ -15,6 +15,7 @@
 (import db_mobile.sync_persist :as sp)
 (import db_mobile.ffi_slot :as sl)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
 (import db_mobile.step_local :as loc)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
@@ -934,7 +935,69 @@
          (chk "q-live-clock-not-advanced" (and (not (null live)) (fx= (rg/hlc-ms (sy/syncreplica-hlc live)) 1050000000)))
          (chk "q-replay-equals-live" (same-hlc-p live (core/corestate-sync-rep re))))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..10.
+;; Helper: build an `n`-byte ASCII string via strbuf.
+(def- repeat-a ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 97))))
+
+;; Test 11: Wave A fast-path regressions (overflow-safe delta range, typed fast errors, fast OP-WRITE preflight & metadata parity).
+(def- test-wave-a-fast-path-parity () -> bool
+  (let* ((st0 (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+         (r-cr (l-call st0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltW001" 1)))
+         (st1 (car r-cr))
+         ;; Insert PK=10 and PK=20 in one ascending batch: compare fast path vs generic path exact response bytes!
+         (batch2-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 "a" 1)))
+                                                      (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 20 "b" 2)))))
+                                      (pr/MvInt 67108864))))
+         (batch2-raw (enc-req (pr/OP-WRITE) batch2-body))
+         (batch2-msg (match (pr/admq-decode batch2-raw (pr/ADMP-MAX-HEAP-BYTES))
+                       ((res/Ok m) m)
+                       ((res/Err _) (error "step_test: batch2-raw decode"))))
+         (o-fast (loc/local-step-raw st1 batch2-raw))
+         (o-gen (loc/local-step-msg st1 batch2-msg))
+         (resp-eq (equal (loc/local-stepout-resp o-fast) (loc/local-stepout-resp o-gen)))
+         (st2p (car (l-call (loc/local-stepout-state o-fast) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1))))))
+         (st2 (car (l-call st2p (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+         ;; Overflow-safe fast-range-body on delta-only table with extreme i61 bounds [-2^60 .. 2^60-1] and 2^60-200!
+         (i61-min -1152921504606846976)
+         (i61-max 1152921504606846975)
+         (rg1 (loc/fast-range-body st2 1 i61-min i61-max 50))
+         (rg2 (loc/fast-range-body st2 1 i61-min (fx- i61-max 199) 50))
+         (rg-nf (loc/fast-range-body st2 999 0 10 50))
+         (gt-nf (loc/fast-get-body st2 999 10))
+         ;; Absent-key kind-2 upsert must NOT record an incarnation drop (matches generic path)!
+         (ups-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 30 "c" 3)))))
+                                   (pr/MvInt 67108864))))
+         (ups-raw (enc-req (pr/OP-WRITE) ups-body))
+         (ups-msg (match (pr/admq-decode ups-raw (pr/ADMP-MAX-HEAP-BYTES))
+                    ((res/Ok m) m)
+                    ((res/Err _) (error "step_test: ups-raw decode"))))
+         (o-uf (loc/local-step-raw st2 ups-raw))
+         (o-ug (loc/local-step-msg st2 ups-msg))
+         (st-uf (car (l-call (loc/local-stepout-state o-uf) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 2))))))
+         (st-ug (car (l-call (loc/local-stepout-state o-ug) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 2))))))
+         (drops-ok (and (null (ss/corestate-last-dropped-pks st-uf))
+                        (null (ss/corestate-last-dropped-pks st-ug))))
+         ;; Tight budget (3072 B) with 4 KiB string field must reject with STATUS-OVER-BUDGET (same as generic)!
+         (big4k (repeat-a 4096 (strbuf-new 4096)))
+         (big-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 40 big4k 4)))))
+                                   (pr/MvInt 67108864))))
+         (o-bud (loc/local-step-raw-budget st2 (enc-req (pr/OP-WRITE) big-body) 3072))
+         (bud-code (pr/msg-code (dec-resp (loc/local-stepout-resp o-bud))))
+         ;; Existing PK=10 + malformed tail (negative free-b) must return BAD-REQUEST, NOT DUPLICATE-KEY!
+         (bad-tail-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 10 "dup" 1)))))
+                                        (pr/MvStr "not-an-int"))))
+         (o-bt (loc/local-step-raw st2 (enc-req (pr/OP-WRITE) bad-tail-body)))
+         (bt-code (pr/msg-code (dec-resp (loc/local-stepout-resp o-bt)))))
+    (and (chk "fast-vs-gen-tids-resp-eq" resp-eq)
+         (chk "fast-range-i61-max" (match rg1 ((res/Ok s) (fx> (len s) 5)) (_ nil)))
+         (chk "fast-range-i61-max-200" (match rg2 ((res/Ok s) (fx> (len s) 5)) (_ nil)))
+         (chk "fast-range-typed-not-found" (match rg-nf ((res/Err c) (fx= c -10)) (_ nil)))
+         (chk "fast-get-typed-not-found" (match gt-nf ((res/Err c) (fx= c -10)) (_ nil)))
+         (chk "fast-absent-upsert-no-drop" drops-ok)
+         (chk "fast-4k-under-3072-budget-rejected" (fx= bud-code (sc/status-from-proto (pr/ProtoOverBudget))))
+         (chk "fast-dup-pk-bad-tail-is-bad-req" (fx= bt-code (sc/STATUS-BAD-REQUEST))))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..11.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -947,4 +1010,5 @@
     ((not (test-local-profile)) 8)
     ((not (test-sync-persist-hardening)) 9)
     ((not (test-sync-merge-quarantine-replay)) 10)
+    ((not (test-wave-a-fast-path-parity)) 11)
     (t 0)))
