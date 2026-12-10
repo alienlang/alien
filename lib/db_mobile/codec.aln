@@ -16,7 +16,8 @@
     adsc-encode adsc-decode
     admw-encode admw-encode-validated admw-decode
     admm-encode admm-decode
-    adrs-encode adrs-decode)
+    adrs-encode adrs-decode
+    mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -811,4 +812,79 @@
                         (res/Err (CodecBadPayload))
                         (match (dec-adrs-tables raw (fx+ p 4) n nt 0 (adscpayload-tables sc) nil)
                           ((res/Err e) (res/Err e))
-                          ((res/Ok trs) (res/Ok (make-adrspayload sb sc trs))))))))))))))))
+                          ((res/Ok trs) (res/Ok (make-adrspayload sb sc trs)))))))))))))))
+
+  ;; True iff col type requires a declared max-bytes limit on migration (str or bytes per section 6.9).
+  (def mig-col-limit-ok-p ((col dbt/ColDef) (lim val/ColLimit)) -> bool
+    (match (val/col-kind-of (dbt/coldef-type col))
+      ((val/ColStr) (val/collimit-has-max-bytes lim))
+      ((val/ColBytes) (val/collimit-has-max-bytes lim))
+      ((val/ColInt) t)
+      ((val/ColReal) t)
+      ((val/ColBool) t)
+      (_ nil)))
+
+  ;; True iff two column type symbols map to the same canonical validate ColKind.
+  (def- col-type-eq-p ((ta sym) (tb sym)) -> bool
+    (match (val/col-kind-of ta)
+      ((val/ColInt) (match (val/col-kind-of tb) ((val/ColInt) t) (_ nil)))
+      ((val/ColReal) (match (val/col-kind-of tb) ((val/ColReal) t) (_ nil)))
+      ((val/ColBool) (match (val/col-kind-of tb) ((val/ColBool) t) (_ nil)))
+      ((val/ColStr) (match (val/col-kind-of tb) ((val/ColStr) t) (_ nil)))
+      ((val/ColBytes) (match (val/col-kind-of tb) ((val/ColBytes) t) (_ nil)))
+      (_ nil)))
+
+  ;; True iff old-cols is an exact name/type/nullable prefix of new-cols with a valid trailing nullable col.
+  (def mig-cols-extend-ok-p ((ocs (list dbt/ColDef)) (ncs (list dbt/ColDef)) (lim-last val/ColLimit)) -> bool
+    (cond
+      ((null ocs)
+       (and (not (null ncs)) (null (cdr ncs)) (dbt/coldef-nullable (car ncs)) (mig-col-limit-ok-p (car ncs) lim-last)))
+      ((null ncs) nil)
+      (t (let ((a (car ocs)) (b (car ncs)))
+           (if (and (equal (dbt/coldef-name a) (dbt/coldef-name b))
+                    (col-type-eq-p (dbt/coldef-type a) (dbt/coldef-type b))
+                    (eq (dbt/coldef-nullable a) (dbt/coldef-nullable b)))
+             (mig-cols-extend-ok-p (cdr ocs) (cdr ncs) lim-last)
+             nil)))))
+
+  ;; True iff old prefix of col-ids and limits [i..n) are bit-identical between old-mt and new-mt (tail-rec).
+  (def mig-prefix-vecs-ok-p ((ocids (vec i64)) (ncids (vec i64)) (olims (vec val/ColLimit))
+                             (nlims (vec val/ColLimit)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((la (vec-ref olims i)) (lb (vec-ref nlims i)))
+        (if (and (fx= (vec-ref ocids i) (vec-ref ncids i))
+                 (eq (val/collimit-has-max-bytes la) (val/collimit-has-max-bytes lb))
+                 (fx= (val/collimit-max-bytes la) (val/collimit-max-bytes lb))
+                 (eq (val/collimit-has-int-range la) (val/collimit-has-int-range lb))
+                 (fx= (val/collimit-min-int la) (val/collimit-min-int lb))
+                 (fx= (val/collimit-max-int la) (val/collimit-max-int lb)))
+          (mig-prefix-vecs-ok-p ocids ncids olims nlims (fx+ i 1) n)
+          nil))))
+
+  ;; True iff two MobileTables are byte-identical in canonical ADSC v1 encoding (used to verify non-target tables).
+  (def mt-exact-eq-p ((a val/MobileTable) (b val/MobileTable)) -> bool
+    (match (adsc-encode 1 (list a))
+      ((res/Err _) nil)
+      ((res/Ok ba) (match (adsc-encode 1 (list b)) ((res/Err _) nil) ((res/Ok bb) (equal ba bb))))))
+
+  ;; True iff two SyncGran values are identical.
+  (def sync-gran-eq-p ((a val/SyncGran) (b val/SyncGran)) -> bool
+    (match a
+      ((val/SyncLocal) (match b ((val/SyncLocal) t) (_ nil)))
+      ((val/SyncCell) (match b ((val/SyncCell) t) (_ nil)))
+      ((val/SyncRow) (match b ((val/SyncRow) t) (_ nil)))))
+
+  ;; True iff two MobileIndex lists match element-for-element (100% tail-recursive).
+  (def mobile-idxs-eq-p ((a (list val/MobileIndex)) (b (list val/MobileIndex))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      (t (let* ((ia (car a)) (ib (car b)) (da (val/mobileindex-def ia)) (db (val/mobileindex-def ib)))
+           (if (and (equal (dbt/indexdef-name da) (dbt/indexdef-name db))
+                    (equal (dbt/indexdef-col da) (dbt/indexdef-col db))
+                    (eq (dbt/indexdef-ordered da) (dbt/indexdef-ordered db))
+                    (eq (val/mobileindex-unique ia) (val/mobileindex-unique ib))
+                    (fx= (val/mobileindex-def-version ia) (val/mobileindex-def-version ib)))
+             (mobile-idxs-eq-p (cdr a) (cdr b))
+             nil))))))

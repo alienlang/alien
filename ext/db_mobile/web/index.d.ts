@@ -31,7 +31,9 @@ export type DbErrorCode =
   | 'read-only'
   | 'protocol-error'
   | 'wrong-key'
-  | 'auth-failed';
+  | 'auth-failed'
+  | 'busy'
+  | 'aborted';
 
 export class AlienDBError extends Error {
   readonly code: DbErrorCode;
