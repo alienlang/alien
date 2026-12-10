@@ -86,7 +86,7 @@
         "--export=ampk_wasm_budget_prefix" "--export=ampk_budget" "--export=ampk_open_reader"
         "--export=ampk_close" "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample"
         "--export=ampk_decode" "--export=ampk_reset" "--export=ampk_logits" "--export=ampk_tokenize"
-        "--export=ampk_token_bytes" "--export=ampk_verify_hash"))
+        "--export=ampk_token_bytes" "--export=ampk_verify_hash" "--export=ampk_metal_active_profile"))
 
 ;; Exported entry points for speech and full WebAssembly modules (adds audio_encode, vad_step, vad_reset).
 (def- wasm-speech-exports () -> (list str)

@@ -38,10 +38,11 @@ static pthread_mutex_t g_mtl_hook_mu = PTHREAD_MUTEX_INITIALIZER;
 #define MTL_HOOK_UNLOCK() ((void)0)
 #endif
 
-/* Built-in Section 8.4 qualification table: entries are added only after physical GPU conformance
- * and footprint qualification pass on the target (device_model_prefix, os_build, msl_hash). */
+/* Built-in Section 8.4 qualification table: entries are added only after bare-metal physical GPU
+ * conformance and footprint qualification pass on the target (device_model_prefix, os_build, msl_hash). */
 static const ampk_metal_qual_entry g_builtin_qual_table[1] = {
-    {NULL, NULL, NULL, 0u, NULL, 0u, {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}}
+    {NULL, NULL, NULL, 0u, NULL, 0u, 0u, 0u, NULL, {0u, 0u, 0u, 0u, 0u, {0u, 0u, 0u}},
+     {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}}
 };
 
 /* Test hooks state (guarded by g_mtl_hook_mu on hosted builds). */
@@ -53,6 +54,13 @@ static ampk_metal_create_cb_fn g_test_create_cb = NULL;
 static void *g_test_create_ctx = NULL;
 static ampk_metal_footprint_hook_fn g_test_fp_hook = NULL;
 static void *g_test_fp_ctx = NULL;
+
+static size_t mtl_str_len(const char *s) {
+    size_t n = 0u;
+    if (!s) return 0u;
+    while (s[n]) n++;
+    return n;
+}
 
 static int mtl_str_eq(const char *a, const char *b) {
     if (!a || !b) return 0;
@@ -70,6 +78,79 @@ static int mtl_str_prefix(const char *pfx, const char *s) {
         if (*s != *pfx) return 0;
         pfx++;
         s++;
+    }
+    return 1;
+}
+
+/* Exact model string ("Mac16,1" != "Mac16,10") or comma-terminated family prefix ("Mac16,"). */
+static int mtl_model_match(const char *pat, const char *dev) {
+    if (!pat || !dev || !pat[0] || !dev[0]) return 0;
+    size_t plen = mtl_str_len(pat);
+    if (pat[plen - 1u] == ',') {
+        if (plen < 2u) return 0;
+        return mtl_str_prefix(pat, dev) && dev[plen] != '\0';
+    }
+    return mtl_str_eq(pat, dev);
+}
+
+/* True iff some valid non-empty host model string can match both pat_a and pat_b. */
+static int mtl_matchers_intersect(const char *a, const char *b) {
+    if (!a || !b || !a[0] || !b[0]) return 0;
+    size_t al = mtl_str_len(a), bl = mtl_str_len(b);
+    int ap = (al >= 2u && a[al - 1u] == ',');
+    int bp = (bl >= 2u && b[bl - 1u] == ',');
+    if (!ap && !bp) return mtl_str_eq(a, b);
+    if (ap && !bp) return mtl_model_match(a, b);
+    if (!ap && bp) return mtl_model_match(b, a);
+    return mtl_str_prefix(a, b) || mtl_str_prefix(b, a);
+}
+
+int ampk_metal_ftz_params_valid(const ampk_metal_ftz_params *p) {
+    if (!p) return 0;
+    if (p->input_daz > 1u || p->tininess_rule > AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT ||
+        p->compare_daz > 1u) return 0;
+    if (p->input_daz == 0u) {
+        if (p->daz_sign != AMPK_FTZ_SIGN_NA) return 0;
+    } else if (p->daz_sign != AMPK_FTZ_SIGN_SIGNED && p->daz_sign != AMPK_FTZ_SIGN_PLUS_ZERO) {
+        return 0;
+    }
+    if (p->ftz_sign != AMPK_FTZ_SIGN_SIGNED && p->ftz_sign != AMPK_FTZ_SIGN_PLUS_ZERO) return 0;
+    return 1;
+}
+
+int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e) {
+    if (!e || !e->device_model_prefix || !e->device_model_prefix[0]) return 0;
+    size_t plen = mtl_str_len(e->device_model_prefix);
+    if (e->device_model_prefix[plen - 1u] == ',' && plen < 2u) return 0;
+    if (!e->os_build || !e->os_build[0] || !e->compile_opts_tag || !e->compile_opts_tag[0]) return 0;
+    if (e->highest_apple_gpu_family < AMPK_MTL_FAMILY_APPLE1) return 0;
+    if (!e->mtl_device_name || !e->mtl_device_name[0]) return 0;
+    if (e->profile == AMPK_MTL_PROF_STRICT) return 1;
+    if (e->profile == AMPK_MTL_PROF_FTZ_V1) return ampk_metal_ftz_params_valid(&e->ftz);
+    return 0;
+}
+
+static int mtl_pair_compatible(const ampk_metal_qual_entry *a, const ampk_metal_qual_entry *b) {
+    return mtl_str_eq(a->device_model_prefix, b->device_model_prefix) &&
+           a->highest_apple_gpu_family == b->highest_apple_gpu_family &&
+           mtl_str_eq(a->mtl_device_name, b->mtl_device_name) &&
+           a->profile != b->profile;
+}
+
+int ampk_metal_qual_table_valid(const ampk_metal_qual_entry *tab, size_t cnt) {
+    if (cnt == 0u) return 1;
+    if (!tab) return 0;
+    for (size_t i = 0u; i < cnt; i++) {
+        if (!ampk_metal_qual_entry_valid(&tab[i])) return 0;
+    }
+    for (size_t i = 0u; i < cnt; i++) {
+        for (size_t j = i + 1u; j < cnt; j++) {
+            const ampk_metal_qual_entry *a = &tab[i], *b = &tab[j];
+            if (!mtl_str_eq(a->os_build, b->os_build) || a->msl_hash != b->msl_hash ||
+                !mtl_str_eq(a->compile_opts_tag, b->compile_opts_tag)) continue;
+            if (mtl_matchers_intersect(a->device_model_prefix, b->device_model_prefix) &&
+                !mtl_pair_compatible(a, b)) return 0;
+        }
     }
     return 1;
 }
@@ -206,11 +287,23 @@ int ampk_metal_test_skip_msl_hash(void) {
     return sk;
 }
 
+int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name) {
+    MTL_HOOK_LOCK();
+    int hit = g_test_env.active && g_test_env.has_live_device_mock;
+    if (hit) {
+        if (out_fam) *out_fam = g_test_env.live_gpu_family;
+        if (out_name) *out_name = g_test_env.live_device_name;
+    }
+    MTL_HOOK_UNLOCK();
+    return hit;
+}
+
 void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason,
                            uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe) {
     if (!st) return;
     AMPK_MEMSET(st, 0, sizeof(*st));
     st->active = active;
+    st->profile = (active && qe) ? qe->profile : AMPK_MTL_PROF_NONE;
     st->fallback_reason = reason;
     st->object_created = obj_created;
     st->residual_bytes = residual;
@@ -227,16 +320,17 @@ int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out) {
     return AMPK_OK;
 }
 
-/* Search qualification table for (dev_model, os_build, AMPK_METAL_MSL_XXH64). */
+/* Search qualification table for (dev_model, os_build, AMPK_METAL_MSL_XXH64) under policy.
+ * Prefers STRICT over FTZ_V1 under AMPK_METAL_POLICY_ANY; enforces cross-profile compatibility. */
 static int lookup_qual_table(const ampk_metal_qual_entry *tab, size_t cnt, const char *dev,
-                             const char *os_b, int skip_hash, ampk_metal_qual_entry *out_qe,
-                             uint32_t *out_reason) {
-    int seen_dev = 0;
-    int seen_hash_err = 0;
-    int seen_no_allow = 0;
+                             const char *os_b, int skip_hash, uint32_t policy,
+                             ampk_metal_qual_entry *out_qe, uint32_t *out_reason) {
+    int seen_dev = 0, seen_hash_err = 0, seen_no_allow = 0, seen_bad_prof = 0, seen_policy = 0;
+    int match_count = 0;
+    const ampk_metal_qual_entry *first_match = NULL, *best = NULL;
     for (size_t i = 0u; i < cnt; i++) {
         const ampk_metal_qual_entry *e = &tab[i];
-        if (!e->device_model_prefix || !mtl_str_prefix(e->device_model_prefix, dev)) continue;
+        if (!e->device_model_prefix || !mtl_model_match(e->device_model_prefix, dev)) continue;
         seen_dev = 1;
         if (!e->os_build || !mtl_str_eq(e->os_build, os_b)) continue;
         if (!skip_hash && (e->msl_hash != AMPK_METAL_MSL_XXH64 ||
@@ -244,15 +338,36 @@ static int lookup_qual_table(const ampk_metal_qual_entry *tab, size_t cnt, const
             seen_hash_err = 1;
             continue;
         }
+        if (!ampk_metal_qual_entry_valid(e)) {
+            seen_bad_prof = 1;
+            continue;
+        }
+        if (match_count >= 2 || (match_count == 1 && !mtl_pair_compatible(first_match, e))) {
+            *out_reason = AMPK_MTL_REJ_BAD_PROFILE;
+            return 0;
+        }
+        if (match_count == 0) first_match = e;
+        match_count++;
         if (e->allowance_bytes == 0u) {
             seen_no_allow = 1;
             continue;
         }
-        *out_qe = *e;
+        if (policy == AMPK_METAL_POLICY_STRICT_ONLY && e->profile != AMPK_MTL_PROF_STRICT) {
+            seen_policy = 1;
+            continue;
+        }
+        if (!best || (e->profile == AMPK_MTL_PROF_STRICT && best->profile != AMPK_MTL_PROF_STRICT)) {
+            best = e;
+        }
+    }
+    if (best) {
+        *out_qe = *best;
         *out_reason = AMPK_MTL_OK;
         return 1;
     }
-    if (seen_no_allow) *out_reason = AMPK_MTL_REJ_NO_ALLOWANCE;
+    if (seen_policy) *out_reason = AMPK_MTL_REJ_POLICY;
+    else if (seen_bad_prof) *out_reason = AMPK_MTL_REJ_BAD_PROFILE;
+    else if (seen_no_allow) *out_reason = AMPK_MTL_REJ_NO_ALLOWANCE;
     else if (seen_hash_err) *out_reason = AMPK_MTL_REJ_MSL_HASH;
     else if (seen_dev) *out_reason = AMPK_MTL_REJ_UNQUALIFIED_OS;
     else *out_reason = AMPK_MTL_REJ_UNQUALIFIED_DEVICE;
@@ -267,6 +382,11 @@ int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int i
     uint32_t reason = AMPK_MTL_OK;
     if (!pi || !pi->meta || !cpu_bi || !out_qe) {
         if (out_reason) *out_reason = AMPK_MTL_REJ_NOT_TEXT;
+        return 0;
+    }
+    uint32_t policy = opts ? opts->metal_profile_policy : AMPK_METAL_POLICY_ANY;
+    if (policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        if (out_reason) *out_reason = AMPK_MTL_REJ_POLICY;
         return 0;
     }
     if (ampk_meta32(pi, AMPK_M_MODEL_KIND) != AMPK_KIND_TEXT) {
@@ -294,8 +414,16 @@ int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int i
             if (out_reason) *out_reason = AMPK_MTL_REJ_MSL_HASH;
             return 0;
         }
+        if (!ampk_metal_qual_entry_valid(&qe)) {
+            if (out_reason) *out_reason = AMPK_MTL_REJ_BAD_PROFILE;
+            return 0;
+        }
         if (qe.allowance_bytes == 0u) {
             if (out_reason) *out_reason = AMPK_MTL_REJ_NO_ALLOWANCE;
+            return 0;
+        }
+        if (policy == AMPK_METAL_POLICY_STRICT_ONLY && qe.profile != AMPK_MTL_PROF_STRICT) {
+            if (out_reason) *out_reason = AMPK_MTL_REJ_POLICY;
             return 0;
         }
     } else {
@@ -310,7 +438,8 @@ int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int i
         const ampk_metal_qual_entry *tab = (tenv.active && tenv.custom_table)
                                                ? tenv.custom_table : ampk_metal_qual_table(&tcnt);
         if (tenv.active && tenv.custom_table) tcnt = tenv.custom_table_count;
-        if (!lookup_qual_table(tab, tcnt, dev, osb, tenv.active && tenv.skip_msl_hash_check, &qe, &reason)) {
+        if (!lookup_qual_table(tab, tcnt, dev, osb, tenv.active && tenv.skip_msl_hash_check,
+                               policy, &qe, &reason)) {
             if (out_reason) *out_reason = reason;
             return 0;
         }
@@ -537,6 +666,11 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
     ampk_metal_open_lock();
 
     uint32_t reason = AMPK_MTL_OK;
+    if (!ampk_metal_qual_entry_valid(qe)) {
+        ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_BAD_PROFILE, 0u, 0u, qe);
+        ampk_metal_open_unlock();
+        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "invalid Metal qualification profile or binding");
+    }
     if (!ampk_metal_plan_eligible(m, &qe->env, NULL, &reason)) {
         ampk_metal_fill_stats(&m->metal_stats, 0u, reason, 0u, 0u, qe);
         ampk_metal_open_unlock();
@@ -552,6 +686,16 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
     int has_fp = ampk_metal_test_measure_footprint(&fp_before);
     if (out_obj_created) *out_obj_created = 1;
     ampk_metal_test_notify_create();
+
+    uint32_t live_fam = 0u;
+    const char *live_name = NULL;
+    if (ampk_metal_test_get_live_device_mock(&live_fam, &live_name)) {
+        if (live_fam != qe->highest_apple_gpu_family || !mtl_str_eq(live_name, qe->mtl_device_name)) {
+            ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_DEVICE_BIND, 1u, 0u, qe);
+            ampk_metal_open_unlock();
+            return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "live Metal device family or name mismatch");
+        }
+    }
 
     uint64_t max_buf = ampk_metal_test_get_max_buf_hook();
     if (max_buf > 0u) {
@@ -633,6 +777,8 @@ void ampk_metal_close(ampk_model *m) {
     if (!m) return;
     m->metal_ctx = NULL;
     m->metal_active = 0u;
+    m->metal_stats.active = 0u;
+    m->metal_stats.profile = AMPK_MTL_PROF_NONE;
 }
 #elif !defined(AMPK_METAL_APPLE_STRONG)
 /* Weak Apple fallback stubs used only when linking C-only test binaries against libampk.a without
@@ -655,7 +801,12 @@ int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token) {
 }
 __attribute__((weak))
 void ampk_metal_close(ampk_model *m) {
-    if (m) { m->metal_ctx = NULL; m->metal_active = 0u; }
+    if (m) {
+        m->metal_ctx = NULL;
+        m->metal_active = 0u;
+        m->metal_stats.active = 0u;
+        m->metal_stats.profile = AMPK_MTL_PROF_NONE;
+    }
 }
 #endif /* !defined(__APPLE__) */
 

@@ -40,6 +40,19 @@ enum {
     AMPK_BACKEND_METAL_REQUIRED = 3
 };
 
+/* Active Metal arithmetic profile (docs/ALIEN-ML-MOBILE-METAL-FTZ-ADDENDUM.md, Section 2). */
+enum {
+    AMPK_MTL_PROF_NONE = 0,
+    AMPK_MTL_PROF_STRICT = 1,
+    AMPK_MTL_PROF_FTZ_V1 = 2
+};
+
+/* Metal profile selection policy (docs/ALIEN-ML-MOBILE-METAL-FTZ-ADDENDUM.md, Section 2). */
+enum {
+    AMPK_METAL_POLICY_ANY = 0,
+    AMPK_METAL_POLICY_STRICT_ONLY = 1
+};
+
 /* Tokenizer flags (Section 7.2). */
 #define AMPK_TOK_PARSE_SPECIAL 1u
 
@@ -71,6 +84,7 @@ typedef struct {
     uint32_t disable_thread_pinning;/* 1 => leave worker placement/QoS to host */
     uint32_t max_input;             /* vision WASM ingress max edge (0 => 2048, up to 4096) */
     const char *force_tier;         /* NULL => auto CPU dispatch; or "scalar"/"neon"/"dotprod"/"i8mm" (requires CPU features; i8mm requires DotProd + I8MM) */
+    uint32_t metal_profile_policy;  /* AMPK_METAL_POLICY_ANY (0, default) or AMPK_METAL_POLICY_STRICT_ONLY (1) */
 } ampk_open_opts;
 
 /* Memory budget breakdown reported by ampk_budget (Section 7.4). */
@@ -133,6 +147,7 @@ int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model *
 int ampk_budget(const ampk_reader *r, const ampk_open_opts *o, ampk_budget_info *out, ampk_err *e);
 int ampk_verify_hash(const ampk_reader *r, ampk_err *e);
 void ampk_close(ampk_model *m);
+uint32_t ampk_metal_active_profile(const ampk_model *m);
 
 /* Text generation (LLMs and Whisper decoder). */
 int ampk_prefill(ampk_model *m, const int32_t *tokens, int32_t n, ampk_err *e);

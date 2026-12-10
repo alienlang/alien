@@ -32,6 +32,8 @@ typedef int32_t ampk_i32;
 #define AMPK_MTL_PROBE_SQRT_RANGE 3u
 #define AMPK_MTL_PROBE_SUBNORMAL 4u
 #define AMPK_MTL_PROBE_FAULT 5u
+#define AMPK_MTL_PROBE_FTZ_PARAMS 6u
+#define AMPK_MTL_PROBE_FLOAT_RT 7u
 
 /* Maximum Metal reduction length allowed by Section 8.4 (2^20). */
 #define AMPK_MTL_MAX_REDUCTION (1u << 20)
