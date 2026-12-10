@@ -4231,6 +4231,7 @@ function xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libP
   const shkFns = head(shk);
   const remap = ((dbg === null) ? tail(shk) : nth(1n, shk));
   const dbgRows = ((dbg === null) ? null : nth(2n, shk));
+  const dbgLmaps = ((dbg === null) ? null : nth(3n, shk));
   const exports = xaBeWasmRemapExports(exports0, remap, null);
   const allNms = xaAppendFast(xaBeWasmImportNames(imports, null), nth(2n, fin));
   const types = xaObjWasmPpTypes(reverse((mc6.get("typelist") ?? null)), head(impR), shkFns);
@@ -4256,7 +4257,19 @@ function xaBeWasmCompileModOpts(cmod, lmod, topFn, fnLblMap, dataMap, libP, libP
     ),
     cons(
       sym("customs"),
-      xaBeWasmDwarfCustoms(nth(2n, types), allNms, dbgRows, nimp, tail(r0), tail(r1), remap, dbg)
+      xaObjWasmDwarfCustoms(
+        nth(2n, types),
+        allNms,
+        dbgRows,
+        dbgLmaps,
+        nimp,
+        tail(r0),
+        tail(r1),
+        remap,
+        dbg,
+        cmod,
+        (mc6.get("dbg-vmaps") ?? null)
+      )
     )
   ];
   return xaObjWasmEmit(spec);

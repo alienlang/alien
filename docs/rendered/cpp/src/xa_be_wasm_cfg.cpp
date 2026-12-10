@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 157 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 159 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -332,6 +332,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   if constexpr (std::is_floating_point_v<D>) { (void)x; return true; }
   else if constexpr (requires { x.is_f64(); }) return x.is_f64();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -4704,10 +4709,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
-[[nodiscard]] AlVal xa_be_wasm_color_locals(auto body_rev, auto np, auto locals) {
+/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_color_locals_map(auto body_rev, auto np, auto locals) {
   if (al_is_null(locals) || al_is_null(al_tail(locals))) {
-    return body_rev;
+    return al_cons(body_rev, nullptr);
   } else {
     const auto lvt = xa_be_wasm_clr_lvt_map(locals, np, AlMap{});
     const auto sc = xa_be_wasm_clr_scan(
@@ -4723,7 +4729,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     );
     const auto linfo = al_tail(sc);
     if (al_len(linfo) <= int64_t{1}) {
-      return body_rev;
+      return al_cons(body_rev, nullptr);
     } else {
       const auto by_vt = xa_be_wasm_clr_group_ivs(al_map_keys(linfo), linfo, al_head(sc), lvt, AlMap{});
       const auto asgn = xa_be_wasm_clr_assign_all(
@@ -4733,11 +4739,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nullptr
       );
       if (!al_truthy(al_tail(asgn))) {
-        return body_rev;
+        return al_cons(body_rev, nullptr);
       } else {
-        return xa_be_wasm_clr_rewrite(body_rev, np, al_head(asgn), nullptr);
+        return al_cons(xa_be_wasm_clr_rewrite(body_rev, np, al_head(asgn), nullptr), al_head(asgn));
       }
     }
+  }
+}
+
+/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+[[nodiscard]] AlVal xa_be_wasm_color_locals(auto body_rev, auto np, auto locals) {
+  return al_head(xa_be_wasm_color_locals_map(body_rev, np, locals));
+}
+
+/// Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
+// local
+[[nodiscard]] AlVal xa_be_wasm_clr_compose_lmap(auto ks, auto cmap, auto lmap) {
+  if (al_is_null(ks)) {
+    return lmap;
+  } else {
+    const auto k = al_head(ks);
+    const auto c = al_get(cmap, k);
+    const auto f = al_if(al_is_null(c), [&]() { return nullptr; }, [&]() { return al_get(lmap, c); });
+    return xa_be_wasm_clr_compose_lmap(
+      al_tail(ks),
+      cmap,
+      al_if(al_is_null(f), [&]() { return lmap; }, [&]() { return al_put(lmap, k, f); })
+    );
   }
 }
 
@@ -4748,9 +4776,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto res0 = xa_be_wasm_resolve_body(al_nth(int64_t{4}, r), amap, thunks, nullptr);
   const auto res1 = xa_be_wasm_peep_opt(res0, np);
   const auto rw = xa_obj_wasm_pp_body_rw(res1, np, al_nth(int64_t{3}, r), al_nth(int64_t{2}, r), trap_fn);
-  const auto crev = xa_be_wasm_color_locals(al_head(rw), np, al_nth(int64_t{3}, r));
+  const auto cp = xa_be_wasm_color_locals_map(al_head(rw), np, al_nth(int64_t{3}, r));
+  const auto crev = al_head(cp);
+  const auto cmap = al_tail(cp);
   const auto lr = xa_obj_wasm_pp_relocal(crev, np, al_nth(int64_t{3}, r));
-  return al_list(tidx, al_head(lr), crev, al_tail(rw), al_tail(lr));
+  const auto lmap = al_if(al_is_map(cmap), [&]() { return xa_be_wasm_clr_compose_lmap(al_map_keys(cmap), cmap, al_tail(lr)); }, [&]() { return al_tail(lr); });
+  return al_list(tidx, al_head(lr), crev, al_tail(rw), lmap);
 }
 
 /// Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.

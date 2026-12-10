@@ -3009,13 +3009,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       if (al_is_null(dbg)) {
         return xa_obj_coff_emit(bundle);
       } else {
-        const auto tt = xa_cmod_typtbl(cmod0);
-        return xa_obj_coff_emit_dbg(
-          bundle,
-          dbg,
-          xa_cmod_xcmfuns(cmod0),
-          al_if(al_is_pair(tt), [&]() { return al_head(tt); }, [&]() { return nullptr; })
-        );
+        const auto sp = xa_dwo_split_xdbg_bundle(bundle);
+        const auto tt = xa_cmod_typtbl(modf);
+        const auto extra = std::vector<AlVal>{
+          al_tail(sp),
+          xa_cmod_xcmdbg(modf),
+          xa_cmod_xcmfuns(modf),
+          al_if(al_is_pair(tt), [&]() { return al_head(tt); }, [&]() { return nullptr; }),
+        };
+        return xa_obj_coff_emit_dbg(al_head(sp), dbg, extra);
       }
     } else {
       return xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc);
@@ -4740,12 +4742,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (al_is_null(al_get(opts, "debug-comp-dir"))) {
       return nullptr;
     } else if (al_truthy(xa_tgt_apple_p(td0)) ||
+      al_truthy(xa_tgt_android_p(td0)) ||
+      al_truthy(xa_tgt_coff_p(td0)) ||
       al_equal(tname, "x86-64-linux") ||
       al_equal(tname, "aarch64-linux")) {
       const auto d0 = xa_dwarf_obj_cli_dbg(opts);
       return al_append(d0, al_list(xa_dws_ctx(al_nth(int64_t{1}, d0))));
-    } else if (al_truthy(xa_tgt_coff_p(td0))) {
-      return xa_dwarf_obj_cli_dbg(opts);
     } else {
       return nullptr;
     }

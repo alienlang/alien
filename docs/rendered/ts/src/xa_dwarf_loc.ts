@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -6,6 +6,7 @@
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -775,6 +776,11 @@ export function xaDwlDwreg(r: unknown, a64: unknown): unknown {
   }
 }
 
+/** True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`). */
+export function xaDwlPtrTypeP(ty: unknown): unknown {
+  return (stringp(ty) ? al_or(xaDwPrefixP(ty, "struct:"), () => xaDwPrefixP(ty, "data:")) : null);
+}
+
 /**
  * Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
  * (low three bits clear), as a computed value.
@@ -783,13 +789,21 @@ export function xaDwlExpr(r: unknown, a64: unknown): unknown {
   return xaDwcBytes(reverse([al_wrap((112n + xaDwlDwreg(r, a64))), 0n, 18n, 55n, 26n, 40n, 2n, 0n, 51n, 38n, 159n]));
 }
 
+/**
+ * Location expression of a tagged heap pointer in register `r`: clears the 3-bit low heap tag (`word & ~7`)
+ * before `DW_OP_stack_value` so `DW_TAG_pointer_type` dereferences (`p *p`) read the real heap object.
+ */
+export function xaDwlExprPtr(r: unknown, a64: unknown): unknown {
+  return xaDwcBytes(reverse([al_wrap((112n + xaDwlDwreg(r, a64))), 0n, 55n, 32n, 26n, 159n]));
+}
+
 /** Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry. */
-export function xaDwlLoclist(rs: unknown, base: unknown, acc: unknown, a64: unknown): unknown {
+export function xaDwlLoclist(rs: unknown, base: unknown, acc: unknown, a64: unknown, ptrP: unknown): unknown {
   if ((rs === null)) {
     return xaDwJoin(reverse(cons(xaDwJoin([xaDwU64(0n), xaDwU64(0n)]), acc)));
   } else {
     const r = head(rs);
-    const e = xaDwlExpr(nth(2n, r), a64);
+    const e = (al_truthy(ptrP) ? xaDwlExprPtr(nth(2n, r), a64) : xaDwlExpr(nth(2n, r), a64));
     return xaDwlLoclist(tail(rs), base, cons(
       xaDwJoin(
         [
@@ -800,7 +814,7 @@ export function xaDwlLoclist(rs: unknown, base: unknown, acc: unknown, a64: unkn
         ]
       ),
       acc
-    ), a64);
+    ), a64, ptrP);
   }
 }
 
@@ -816,7 +830,7 @@ export function xaDwlFnParams(names: unknown, ranges: unknown, base: unknown, po
     if ((rs === null)) {
       return xaDwlFnParams(tail(names), (pairp(ranges) ? tail(ranges) : null), base, pos, loc, cons(cons(head(names), null), acc), a64);
     } else {
-      const ll = xaDwlLoclist(rs, base, null, a64);
+      const ll = xaDwlLoclist(rs, base, null, a64, null);
       return xaDwlFnParams(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), cons(cons(head(names), pos), acc), a64);
     }
   }
@@ -849,14 +863,17 @@ export function xaDwlCuParams(fs: unknown, funs: unknown, ftypes: unknown, img: 
 }
 
 /**
- * DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
- * location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+ * DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`, or
+ * `"struct:*"`/`"data:*"`) at resolved location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
  */
 export function xaDwlLocalExpr(vty: unknown, xloc: unknown, a64: unknown): unknown {
   const tag = head(xloc);
   const val = tail(xloc);
+  const ptrP = xaDwlPtrTypeP(vty);
   if (al_eq(tag, sym("gpr"))) {
-    if (al_equal(vty, "val")) {
+    if (al_truthy(ptrP)) {
+      return xaDwlExprPtr(val, a64);
+    } else if (al_equal(vty, "val")) {
       return xaDwlExpr(val, a64);
     } else {
       return xaDwU8(al_wrap((80n + xaDwlDwreg(val, a64))));
@@ -870,7 +887,9 @@ export function xaDwlLocalExpr(vty: unknown, xloc: unknown, a64: unknown): unkno
     }
   } else if (al_eq(tag, sym("mem"))) {
     const fb = (xaDwU8(145n) + xaDwSleb(al_wrap((val - 16n))));
-    if (al_equal(vty, "val")) {
+    if (al_truthy(ptrP)) {
+      return (fb + xaDwcBytes(reverse([6n, 55n, 32n, 26n, 159n])));
+    } else if (al_equal(vty, "val")) {
       return (fb + xaDwcBytes(reverse([6n, 18n, 55n, 26n, 40n, 2n, 0n, 51n, 38n, 159n])));
     } else {
       return fb;
@@ -1797,29 +1816,63 @@ export function xaDwlFnVars(recs: unknown, fstarts: unknown, flo: unknown, fhi: 
 }
 
 /** Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`. */
-export function xaDwlParamLocRels(rs: unknown, pos: unknown, rel1: unknown, acc: unknown): unknown {
+export function xaDwlParamLocRels(rs: unknown, pos: unknown, rel1: unknown, ptrP: unknown, acc: unknown): unknown {
   if (((rs === null) || (rel1 === null))) {
     return acc;
   } else {
     const r = head(rs);
-    const e = xaDwlExpr(nth(2n, r), true);
+    const e = (al_truthy(ptrP) ? xaDwlExprPtr(nth(2n, r), true) : xaDwlExpr(nth(2n, r), true));
     const esz = al_wrap((18n + al_len(e)));
-    return xaDwlParamLocRels(tail(rs), al_wrap((pos + esz)), rel1, cons(cons(al_wrap((pos + 8n)), rel1), cons(cons(pos, rel1), acc)));
+    return xaDwlParamLocRels(tail(rs), al_wrap((pos + esz)), rel1, ptrP, cons(cons(al_wrap((pos + 8n)), rel1), cons(cons(pos, rel1), acc)));
   }
 }
 
-/** Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries. */
-export function xaDwlFnParamsRel(names: unknown, ranges: unknown, base: unknown, pos: unknown, loc: unknown, rels: unknown, acc: unknown, a64: unknown, rel1: unknown): unknown {
+/** Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`). */
+export function xaDwlParamTypeKey(ty: unknown): unknown {
+  if (stringp(ty)) {
+    const s = stringDowncase(ty);
+    if ((al_truthy(xaDwPrefixP(s, "struct:")) || al_truthy(xaDwPrefixP(s, "data:")))) {
+      return s;
+    } else {
+      return "val";
+    }
+  } else if (symbolp(ty)) {
+    return xaDwlParamTypeKey(symbolToString(ty));
+  } else if (pairp(ty)) {
+    return xaDwlParamTypeKey(head(ty));
+  } else {
+    return "val";
+  }
+}
+
+/** Parameter type-key list for function `name` from `ftypes` (nil when unavailable). */
+export function xaDwlFnPtypes(name: unknown, ftypes: unknown): unknown {
+  const hit = ((ftypes === null) ? null : xaSbGet(name, ftypes));
+  if ((pairp(hit) && pairp(tail(hit)) && pairp(head(tail(hit))))) {
+    return head(tail(hit));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries and
+ * carrying per-parameter type keys `(list name loc-off-or-nil ty-key)`.
+ */
+export function xaDwlFnParamsRel(names: unknown, ptys: unknown, ranges: unknown, base: unknown, pos: unknown, loc: unknown, rels: unknown, acc: unknown, a64: unknown, rel1: unknown): unknown {
   if ((names === null)) {
     return [reverse(acc), pos, loc, rels];
   } else {
     const rs = (pairp(ranges) ? head(ranges) : null);
+    const tk = (pairp(ptys) ? xaDwlParamTypeKey(head(ptys)) : "val");
+    const pt1 = (pairp(ptys) ? tail(ptys) : null);
     if ((rs === null)) {
-      return xaDwlFnParamsRel(tail(names), (pairp(ranges) ? tail(ranges) : null), base, pos, loc, rels, cons(cons(head(names), null), acc), a64, rel1);
+      return xaDwlFnParamsRel(tail(names), pt1, (pairp(ranges) ? tail(ranges) : null), base, pos, loc, rels, cons([head(names), null, tk], acc), a64, rel1);
     } else {
-      const ll = xaDwlLoclist(rs, base, null, a64);
-      const pr = xaDwlParamLocRels(rs, pos, rel1, rels);
-      return xaDwlFnParamsRel(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), pr, cons(cons(head(names), pos), acc), a64, rel1);
+      const ptrP = xaDwlPtrTypeP(tk);
+      const ll = xaDwlLoclist(rs, base, null, a64, ptrP);
+      const pr = xaDwlParamLocRels(rs, pos, rel1, ptrP, rels);
+      return xaDwlFnParamsRel(tail(names), pt1, tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), pr, cons([head(names), pos, tk], acc), a64, rel1);
     }
   }
 }
@@ -1844,10 +1897,11 @@ export function xaDwlCuAll(fs: unknown, funs: unknown, ftypes: unknown, img: unk
         ? xaDwlParams(xaSbGetVal(al_at(f, 2n), funs))
         : null
     );
+    const ptys = ((pnames === null) ? null : xaDwlFnPtypes(al_at(f, 2n), ftypes));
     const pr = (
       (pnames === null)
         ? [null, pos, loc, rels]
-        : xaDwlFnParamsRel(pnames, xaDwlFnLocs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), al_len(pnames), a64), flo, pos, loc, rels, null, a64, rel1)
+        : xaDwlFnParamsRel(pnames, ptys, xaDwlFnLocs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), al_len(pnames), a64), flo, pos, loc, rels, null, a64, rel1)
     );
     const pm1 = ((nth(0n, pr) === null) ? pm : mapPut(pm, flo, nth(0n, pr)));
     const lhit = (

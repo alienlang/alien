@@ -7298,6 +7298,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto shk_fns = al_head(shk);
   const auto remap = al_if(al_is_null(dbg), [&]() { return al_tail(shk); }, [&]() { return al_nth(int64_t{1}, shk); });
   const auto dbg_rows = al_if(al_is_null(dbg), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{2}, shk); });
+  const auto dbg_lmaps = al_if(al_is_null(dbg), [&]() { return nullptr; }, [&]() { return al_nth(int64_t{3}, shk); });
   const auto exports = xa_be_wasm_remap_exports(exports0, remap, nullptr);
   const auto all_nms = xa_append_fast(xa_be_wasm_import_names(imports, nullptr), al_nth(int64_t{2}, fin));
   const auto types = xa_obj_wasm_pp_types(al_reverse(al_get(mc6, "typelist")), al_head(imp_r), shk_fns);
@@ -7320,15 +7321,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_cons(al_sym("elems"), al_if((nthunk == int64_t{0}), [&]() { return nullptr; }, [&]() { return al_list(al_list(int64_t{1}, xa_be_wasm_remap_idxs(tslots, remap, nullptr))); })),
     al_cons(al_sym("datas"), segs),
     al_cons(al_sym("names"), al_if(al_truthy(xa_be_wasm_o(mc6, "strip")), [&]() { return nullptr; }, [&]() { return xa_be_wasm_keep_names(all_nms, int64_t{0}, remap, nullptr); })),
-    al_cons(al_sym("customs"), xa_be_wasm_dwarf_customs(
+    al_cons(al_sym("customs"), xa_obj_wasm_dwarf_customs(
       al_nth(int64_t{2}, types),
       all_nms,
       dbg_rows,
+      dbg_lmaps,
       nimp,
       al_tail(r0),
       al_tail(r1),
       remap,
-      dbg
+      dbg,
+      cmod,
+      al_get(mc6, "dbg-vmaps")
     ))
   );
   return xa_obj_wasm_emit(spec);

@@ -3831,7 +3831,7 @@ func xaBeWasmEmitInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ bi: Any?, _ fx: An
             return xaBeWasmEmitInsts(insts, i + 2, n, bi, fx, r.1, r.0)
         } else {
             let src = xaAirInstSrc(ins)
-            let acc0 = ((numberp(src) && (xaBeWasmO(mc, "dbg")) != nil) ? (["dbg", src], acc) : acc)
+            let acc0 = ((src != nil && (xaBeWasmO(mc, "dbg")) != nil) ? (["dbg", src], acc) : acc)
             let r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc0)
             let a1 = ((fx["use-tlim8"] != nil && xaBeWasmMayGrowP(ins, r.1["nogc"]) != nil) ? xaObjWasmLocalSet(fx["tlim8"], xaObjWasmGlobalGet(xaBeWasmGLim(8), r.0)) : r.0)
             return xaBeWasmEmitInsts(insts, i + 1, n, bi, fx, r.1, a1)
@@ -3996,7 +3996,8 @@ func xaBeWasmCompileFn(_ fn00: Any?, _ dm: Any?, _ flm: Any?, _ rtP: Any?, _ mc:
                 }
             }())
             let r = xaBeWasmEmitBody(fn, fx, mc)
-            return ([nm, pv, fx["res"], reverse(fx["ltypes"]), r.0], r.1)
+            let mc1 = xaObjWasmRecDbgVmap(r.1, rtP, nm, fn, fx, pv)
+            return ([nm, pv, fx["res"], reverse(fx["ltypes"]), r.0], mc1)
         }
     }
 }

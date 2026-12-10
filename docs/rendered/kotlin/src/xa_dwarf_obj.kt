@@ -162,25 +162,32 @@ fun xaDwoSplitXdbgBundle(bundle: Any?): Any? {
     }
 }
 
-// Parameter DIEs with optional `.debug_loc` relocations (`elf-rel` true for ELF64, nil for Mach-O 64): `(bytes . rels)`.
-fun xaDwoParamDies(ps: Any?, tyVal: Any?, pos: Any?, elfRel: Any?, acc: Any?, rel: Any?): Any? {
+// Parameter DIEs with `DW_FORM_strp` and optional `.debug_loc` / `.debug_str` relocations (`elf-rel` true for
+// ELF64/COFF, nil for Mach-O 64): returns `#(bytes st1 rels1)`.
+fun xaDwoParamDies(ps: Any?, tyMap: Any?, pos: Any?, elfRel: Any?, st: Any?, acc: Any?, rel: Any?): Any? {
     if (ps == null) {
-        return Pair(xaDwJoin(reverse(acc)), rel)
+        return listOf(xaDwJoin(reverse(acc)), st, rel)
     } else {
         val p = ps.first
-        val hasLoc = p.second != null
-        val die = if (hasLoc != null) xaDwJoin(listOf(xaDwU8(5L), xaDwCstr(p.first), xaDwU32(tyVal), xaDwU32(p.second))) else xaDwJoin(listOf(xaDwU8(6L), xaDwCstr(p.first), xaDwU32(tyVal)))
-        val rel1 = if (elfRel != null && hasLoc != null) Pair(listOf(pos + (die.length - 4L), 10L, "loc", p.second), rel) else rel
-        return xaDwoParamDies(ps.second, tyVal, pos + die.length, elfRel, Pair(die, acc), rel1)
+        val sr = xaDwStrtabAdd(p.first, st)
+        val ty = xaDwParamTy(p, tyMap)
+        val lo = xaDwParamLoc(p)
+        val hasLoc = lo != null
+        val die = if (hasLoc != null) xaDwJoin(listOf(xaDwU8(5L), xaDwU32(sr.first), xaDwU32(ty), xaDwU32(lo))) else xaDwJoin(listOf(xaDwU8(6L), xaDwU32(sr.first), xaDwU32(ty)))
+        val rel0 = if (elfRel != null) Pair(listOf(pos + 1L, 10L, "str", sr.first), rel) else rel
+        val rel1 = if (elfRel != null && hasLoc != null) Pair(listOf(pos + 9L, 10L, "loc", lo), rel0) else rel0
+        return xaDwoParamDies(ps.second, tyMap, pos + die.length, elfRel, sr.second, Pair(die, acc), rel1)
     }
 }
 
-// Local variable DIEs with optional `.debug_loc` and `DW_TAG_lexical_block` `low_pc` relocations: `(bytes . rels)`.
-fun xaDwoVarDies(vs: Any?, tyMap: Any?, pos: Any?, elfRel: Any?, mrel1: Any?, acc: Any?, rel: Any?): Any? {
+// Local variable DIEs with `DW_FORM_strp`, optional `.debug_loc`, `.debug_str`, and `DW_TAG_lexical_block`
+// `low_pc` relocations: returns `#(bytes st1 rels1)`.
+fun xaDwoVarDies(vs: Any?, tyMap: Any?, pos: Any?, elfRel: Any?, mrel1: Any?, st: Any?, acc: Any?, rel: Any?): Any? {
     if (vs == null) {
-        return Pair(xaDwJoin(reverse(acc)), rel)
+        return listOf(xaDwJoin(reverse(acc)), st, rel)
     } else {
         val v = vs.first
+        val sr = xaDwStrtabAdd(v[0], st)
         val ty0 = tyMap[v[3]]
         val ty = if (numberp(ty0)) ty0 else tyMap["val"]
         val file = if (v[1] > 0L) v[1] else 1L
@@ -191,7 +198,7 @@ fun xaDwoVarDies(vs: Any?, tyMap: Any?, pos: Any?, elfRel: Any?, mrel1: Any?, ac
                 xaDwJoin(
                     listOf(
                         xaDwU8(9L),
-                        xaDwCstr(v[0]),
+                        xaDwU32(sr.first),
                         xaDwUleb(file),
                         xaDwUleb(line),
                         xaDwU32(ty),
@@ -200,15 +207,25 @@ fun xaDwoVarDies(vs: Any?, tyMap: Any?, pos: Any?, elfRel: Any?, mrel1: Any?, ac
                     )
                 )
             } else {
-                xaDwJoin(listOf(xaDwU8(8L), xaDwCstr(v[0]), xaDwUleb(file), xaDwUleb(line), xaDwU32(ty), xaDwU32(v[4])))
+                xaDwJoin(
+                    listOf(
+                        xaDwU8(8L),
+                        xaDwU32(sr.first),
+                        xaDwUleb(file),
+                        xaDwUleb(line),
+                        xaDwU32(ty),
+                        xaDwU32(v[4])
+                    )
+                )
             }
         }
         val blkP = (v.size > 8L && v[6] != null)
         val vpos = if (blkP != null) pos + 13L else pos
         val die = if (blkP != null) xaDwJoin(listOf(xaDwU8(13L), xaDwU64(v[7]), xaDwU32(v[8] - v[7]), vdie, xaDwU8(0L))) else vdie
         val rel0 = if (blkP != null) Pair(if (mrel1 == null) listOf(pos + 1L, 1L, "text", v[7]) else Pair(pos + 1L, mrel1), rel) else rel
-        val rel1 = if (elfRel != null && !stringp(expr)) Pair(listOf(vpos + (vdie.length - 4L), 10L, "loc", v[4]), rel0) else rel0
-        return xaDwoVarDies(vs.second, tyMap, pos + die.length, elfRel, mrel1, Pair(die, acc), rel1)
+        val rel1 = if (elfRel != null) Pair(listOf(vpos + 1L, 10L, "str", sr.first), rel0) else rel0
+        val rel2 = if (elfRel != null && !stringp(expr)) Pair(listOf(vpos + (vdie.length - 4L), 10L, "loc", v[4]), rel1) else rel1
+        return xaDwoVarDies(vs.second, tyMap, pos + die.length, elfRel, mrel1, sr.second, Pair(die, acc), rel2)
     }
 }
 
@@ -251,43 +268,24 @@ fun xaDwoInlDies(nodes: Any?, absMap: Any?, pos: Any?, mrel1: Any?, acc: Any?, r
     }
 }
 
-// Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`): `(bytes-list . relocs)`.
-fun xaDwoDies(fs: Any?, pm: Any?, vm: Any?, inlm: Any?, tyMap: Any?, absMap: Any?, pos: Any?, mrel1: Any?, parts: Any?, rel: Any?): Any? {
+// Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`), threading
+// `.debug_str` builder `st`: returns `#(bytes-list st1 rels1)`.
+fun xaDwoDies(fs: Any?, pm: Any?, vm: Any?, inlm: Any?, tyMap: Any?, absMap: Any?, pos: Any?, mrel1: Any?, st: Any?, parts: Any?, rel: Any?): Any? {
     if (fs == null) {
-        return Pair(reverse(parts), rel)
+        return listOf(reverse(parts), st, rel)
     } else {
         val f = fs.first
+        val elfRel = mrel1 == null
         val hasLine = f[5] > 0L
         val ps = if (hasLine != null && mapp(pm)) pm[f[0]] else null
         val vs = if (hasLine != null && mapp(vm)) vm[f[0]] else null
         val inls = if (hasLine != null && mapp(inlm)) inlm[f[0]] else null
-        val lp = (2L + f[2].length) + (if (hasLine != null) xaDwUleb(f[4]).length + xaDwUleb(f[5]).length else 0L)
-        val r0 = Pair(if (mrel1 == null) listOf(pos + lp, 1L, "text", f[0]) else Pair(pos + lp, mrel1), rel)
+        val lp = 5L + (if (hasLine != null) xaDwUleb(f[4]).length + xaDwUleb(f[5]).length else 0L)
+        val r0 = Pair(if (elfRel != null) listOf(pos + lp, 1L, "text", f[0]) else Pair(pos + lp, mrel1), rel)
         if (ps == null && vs == null && inls == null) {
-            val die = xaDwSubprogramDie(f)
-            return xaDwoDies(fs.second, pm, vm, inlm, tyMap, absMap, pos + die.length, mrel1, Pair(die, parts), r0)
-        } else {
-            val elfRel = mrel1 == null
-            val hdr = xaDwJoin(
-                listOf(
-                    xaDwU8(4L),
-                    xaDwCstr(f[2]),
-                    xaDwUleb(f[4]),
-                    xaDwUleb(f[5]),
-                    xaDwU64(f[0]),
-                    xaDwU32(f[1] - f[0]),
-                    xaDwU8(1L),
-                    xaDwU8(156L)
-                )
-            )
-            val p1 = pos + hdr.length
-            val pr = if (ps == null) Pair("", r0) else xaDwoParamDies(ps, tyMap["val"], p1, elfRel, null, r0)
-            val p2 = p1 + pr.first.length
-            val vs1 = if (vs == null) null else xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, null), null)
-            val vr = if (vs1 == null) Pair("", pr.second) else xaDwoVarDies(vs1, tyMap, p2, elfRel, mrel1, null, pr.second)
-            val p3 = p2 + vr.first.length
-            val ir = if (inls == null) Pair("", vr.second) else xaDwoInlDies(inls, absMap, p3, mrel1, null, vr.second)
-            val die = xaDwJoin(listOf(hdr, pr.first, vr.first, ir.first, xaDwU8(0L)))
+            val dr = xaDwSubprogramDie(f, st)
+            val die = dr.first
+            val r1 = if (elfRel != null) Pair(listOf(pos + 1L, 10L, "str", xaDwoRd(die, 1L, 4L)), r0) else r0
             return xaDwoDies(
                 fs.second,
                 pm,
@@ -297,6 +295,43 @@ fun xaDwoDies(fs: Any?, pm: Any?, vm: Any?, inlm: Any?, tyMap: Any?, absMap: Any
                 absMap,
                 pos + die.length,
                 mrel1,
+                dr.second,
+                Pair(die, parts),
+                r1
+            )
+        } else {
+            val sr = xaDwStrtabAdd(f[2], st)
+            val hdr = xaDwJoin(
+                listOf(
+                    xaDwU8(4L),
+                    xaDwU32(sr.first),
+                    xaDwUleb(f[4]),
+                    xaDwUleb(f[5]),
+                    xaDwU64(f[0]),
+                    xaDwU32(f[1] - f[0]),
+                    xaDwU8(1L),
+                    xaDwU8(156L)
+                )
+            )
+            val r1 = if (elfRel != null) Pair(listOf(pos + 1L, 10L, "str", sr.first), r0) else r0
+            val p1 = pos + hdr.length
+            val pr = if (ps == null) listOf("", sr.second, r1) else xaDwoParamDies(ps, tyMap, p1, elfRel, sr.second, null, r1)
+            val p2 = p1 + pr[0].length
+            val vs1 = if (vs == null) null else xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, null), null)
+            val vr = if (vs1 == null) listOf("", pr[1], pr[2]) else xaDwoVarDies(vs1, tyMap, p2, elfRel, mrel1, pr[1], null, pr[2])
+            val p3 = p2 + vr[0].length
+            val ir = if (inls == null) Pair("", vr[2]) else xaDwoInlDies(inls, absMap, p3, mrel1, null, vr[2])
+            val die = xaDwJoin(listOf(hdr, pr[0], vr[0], ir.first, xaDwU8(0L)))
+            return xaDwoDies(
+                fs.second,
+                pm,
+                vm,
+                inlm,
+                tyMap,
+                absMap,
+                pos + die.length,
+                mrel1,
+                vr[1],
                 Pair(die, parts),
                 ir.second
             )
@@ -304,67 +339,77 @@ fun xaDwoDies(fs: Any?, pm: Any?, vm: Any?, inlm: Any?, tyMap: Any?, absMap: Any
     }
 }
 
-// One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-// the CU base address, the range list, the line program, and optional params/locals/inlines (`uext`).
-fun xaDwoCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: Any?, base: Any?, uext: Any?): Any? {
-    val pre = xaDwJoin(
+// One compile unit at `.debug_info` offset `base`, threading `.debug_str` builder `st`: returns `#(bytes st1 relocs)`,
+// with relocations for the abbreviation offset, CU strings, CU base address, range list, line program, and optional
+// params/locals/inlines/structs (`uext`).
+fun xaDwoCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: Any?, base: Any?, uext: Any?, st: Any?): Any? {
+    val sp0 = xaDwStrtabAdd(xaDwProducer(), st)
+    val sp1 = xaDwStrtabAdd(name, sp0.second)
+    val sp2 = xaDwStrtabAdd(compDir, sp1.second)
+    val cuBase = base + 11L
+    val lowpc = cuBase + 15L
+    val cu = xaDwJoin(
         listOf(
             xaDwU8(1L),
-            xaDwCstr(xaDwProducer()),
+            xaDwU32(sp0.first),
             xaDwU16(xaDwLang()),
-            xaDwCstr(name),
-            xaDwCstr(compDir)
+            xaDwU32(sp1.first),
+            xaDwU32(sp2.first),
+            xaDwU64(0L),
+            xaDwU32(rangesOff),
+            xaDwU32(lineOff)
         )
     )
-    val lowpc = (base + 11L) + pre.length
-    val cu = xaDwJoin(listOf(pre, xaDwU64(0L), xaDwU32(rangesOff), xaDwU32(lineOff)))
     val pm = if (vecp(uext)) uext[0] else null
     val vm = if (vecp(uext)) uext[1] else null
     val inlm = if (vecp(uext)) uext[2] else null
     val lmap = if (vecp(uext)) uext[3] else null
-    val off0 = (base + 11L) + cu.length
+    val structs = if (vecp(uext) && uext.size > 6L) uext[6] else null
+    val off0 = cuBase + cu.length
     val cuOff0 = 11L + cu.length
-    val needBt = ((mapp(pm) && pm.size > 0L) || (mapp(vm) && vm.size > 0L))
-    val bt = if (needBt != null) xaDwBaseTypes(cuOff0) else Pair("", emptyMap())
-    val cuOff1 = cuOff0 + bt.first.length
+    val needBt = (structs != null || (mapp(pm) && pm.size > 0L) || (mapp(vm) && vm.size > 0L))
+    val bt = if (needBt != null) xaDwBaseTypesSt(cuOff0, off0, sp2.second, true, null) else listOf("", emptyMap(), sp2.second, null)
+    val btLen = bt[0].length
+    val cuOff1 = cuOff0 + btLen
+    val off1 = off0 + btLen
+    val stTy = if (structs == null) listOf("", bt[1], bt[2], bt[3]) else xaDwStructTypesSt(structs, bt[1], cuOff1, off1, 8L, bt[2], true, bt[3], null)
+    val stLen = stTy[0].length
+    val cuOff2 = cuOff1 + stLen
+    val off2 = off1 + stLen
     val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, emptyMap(), null) else null
-    val ab = if (callees == null) Pair("", emptyMap()) else xaDwAbstractSubs(callees, lmap, cuOff1, null, emptyMap())
-    val dies = xaDwoDies(
-        fs,
-        pm,
-        vm,
-        inlm,
-        bt.second,
-        ab.second,
-        off0 + (bt.first.length + ab.first.length),
-        null,
-        null,
-        null
-    )
-    val body = xaDwJoin(Pair(cu, Pair(bt.first, Pair(ab.first, append(dies.first, listOf(xaDwU8(0L)))))))
+    val ab = if (callees == null) listOf("", emptyMap(), stTy[2], stTy[3]) else xaDwAbstractSubsSt(callees, lmap, cuOff2, off2, stTy[2], true, stTy[3], null, emptyMap())
+    val dies = xaDwoDies(fs, pm, vm, inlm, stTy[1], ab[1], off2 + ab[0].length, null, ab[2], null, ab[3])
+    val body = xaDwJoin(Pair(cu, Pair(bt[0], Pair(stTy[0], Pair(ab[0], append(dies[0], listOf(xaDwU8(0L))))))))
     val hdr = xaDwJoin(listOf(xaDwU16(4L), xaDwU32(0L), xaDwU8(8L)))
-    return Pair(xaDwJoin(listOf(xaDwU32(hdr.length + body.length), hdr, body)), append(
-        listOf(
-            listOf(base + 6L, 10L, "abbrev", 0L),
-            listOf(lowpc, 1L, "text", 0L),
-            listOf(lowpc + 8L, 10L, "ranges", rangesOff),
-            listOf(lowpc + 12L, 10L, "line", lineOff)
-        ),
-        dies.second
-    ))
+    val headRels = listOf(
+        listOf(base + 6L, 10L, "abbrev", 0L),
+        listOf(cuBase + 1L, 10L, "str", sp0.first),
+        listOf(cuBase + 7L, 10L, "str", sp1.first),
+        listOf(cuBase + 11L, 10L, "str", sp2.first),
+        listOf(lowpc, 1L, "text", 0L),
+        listOf(lowpc + 8L, 10L, "ranges", rangesOff),
+        listOf(lowpc + 12L, 10L, "line", lineOff)
+    )
+    return listOf(
+        xaDwJoin(listOf(xaDwU32(hdr.length + body.length), hdr, body)),
+        dies[1],
+        append(headRels, dies[2])
+    )
 }
 
-// One compile unit at `.debug_info` offset `base` with optional parameter map `pm` (used by COFF DWARF emitter).
+// One compile unit at `.debug_info` offset `base` with optional parameter map `pm`.
 fun xaDwoCuInfoPm(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: Any?, base: Any?, pm: Any?): Any? {
-    return xaDwoCuInfo(
+    val r = xaDwoCuInfo(
         fs,
         name,
         compDir,
         rangesOff,
         lineOff,
         base,
-        if (pm == null) null else listOf(pm, null, null, null)
+        if (pm == null) null else listOf(pm, null, null, null, "", null, null),
+        xaDwStrtabNew()
     )
+    return Pair(r[0], r[2])
 }
 
 // Line-program rows with relocations: like `xa-dw-line-rows`, tracking byte position `pos` so every sequence
@@ -459,21 +504,32 @@ fun xaDwoDebugSections(ufs: Any?, uss: Any?, uext: Any?, usrcs: Any?, rfs: Any?,
     val uRuns = xaDwoRelRuns(ufs)
     val rRuns = xaDwoRelRuns(rfs)
     val rg1 = xaDwRanges(uRuns, null)
-    val i1 = xaDwoCuInfo(ufs, if (usrcs == null) "<unknown>" else usrcs.first, compDir, 0L, 0L, 0L, uext)
-    val i1b = xaDwoBytes(i1)
-    val i2 = xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, rg1.length, l1b.length, i1b.length, null)
+    val i1 = xaDwoCuInfo(
+        ufs,
+        if (usrcs == null) "<unknown>" else usrcs.first,
+        compDir,
+        0L,
+        0L,
+        0L,
+        uext,
+        xaDwStrtabNew()
+    )
+    val i1b = i1[0]
+    val i2 = xaDwoCuInfo(rfs, "<alien-runtime>", rtCompDir, rg1.length, l1b.length, i1b.length, null, i1[1])
+    val irels = append(i1[2], i2[2])
     val a1 = xaDwoAranges(xaDwRuns(ufs, 0L, null, null), 0L, 0L)
     val a1b = xaDwoBytes(a1)
     val a2 = xaDwoAranges(xaDwRuns(rfs, 0L, null, null), i1b.length, a1b.length)
     return listOf(
-        xaDwoZero(i1b + xaDwoBytes(i2), append(i1.second, i2.second)),
-        append(i1.second, i2.second),
+        xaDwoZero(i1b + i2[0], irels),
+        irels,
         xaDwoZero(l1b + xaDwoBytes(l2), append(l1.second, l2.second)),
         append(l1.second, l2.second),
         rg1 + xaDwRanges(rRuns, null),
         xaDwoZero(a1b + xaDwoBytes(a2), append(a1.second, a2.second)),
         append(a1.second, a2.second),
-        if (vecp(uext)) uext[4] else ""
+        if (vecp(uext)) uext[4] else "",
+        xaDwStrtabBytes(i2[1])
     )
 }
 
@@ -528,7 +584,7 @@ fun xaDwoSymIndex(i: Any?): Any? {
             return i + 1L
         }
         else -> {
-            return i + 7L
+            return i + 8L
         }
     }
 }
@@ -554,8 +610,11 @@ fun xaDwoTargetSym(k: Any?): Any? {
         k == "frame" -> {
             return 9L
         }
-        else -> {
+        k == "loc" -> {
             return 10L
+        }
+        else -> {
+            return 11L
         }
     }
 }
@@ -619,8 +678,8 @@ fun xaDwoNewName(s: Any?, recs: Any?): Any? {
 }
 
 // New `.symtab` and `.strtab`: the null symbol, an STT_FILE symbol named `file`, the three section symbols, the
-// six debug section symbols, then the object's other symbols (local `xfn_*` functions renamed). Names are
-// appended to the original `.strtab`.
+// seven debug section symbols (including `.debug_str`), then the object's other symbols (local `xfn_*` functions
+// renamed). Names are appended to the original `.strtab`.
 fun xaDwoSymtab(st: Any?, strs: Any?, syms: Any?, recs: Any?, file: Any?): Any? {
     val sec = { shndx ->
         xaDwJoin(listOf(xaDwU32(0L), xaDwU8(3L), xaDwU8(0L), xaDwU16(shndx), xaDwU64(0L), xaDwU64(0L)))
@@ -636,7 +695,8 @@ fun xaDwoSymtab(st: Any?, strs: Any?, syms: Any?, recs: Any?, file: Any?): Any? 
             sec(13L),
             sec(15L),
             sec(18L),
-            sec(20L)
+            sec(20L),
+            sec(21L)
         )
     )
     val spos = (strs.length + file.length) + 1L
@@ -692,7 +752,7 @@ fun xaDwoSections(b: Any?, hs: Any?, names: Any?, dw: Any?, frames: Any?, frel: 
         xaDwoKeep(h(3L), ".bss", null),
         xaDwoKeep(h(4L), ".rela.text", xaDwoShiftRela(d(4L), 0L, null)),
         xaDwoKeep(h(5L), ".rela.data", xaDwoShiftRela(d(5L), 0L, null)),
-        xaDwSec(".symtab", 2L, 0L, 0L, 0L, 0L, 7L, h(6L)[7] + 7L, 8L, 24L, symtab.first),
+        xaDwSec(".symtab", 2L, 0L, 0L, 0L, 0L, 7L, h(6L)[7] + 8L, 8L, 24L, symtab.first),
         xaDwSec(".strtab", 3L, 0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, symtab.second),
         xaDwSec(".shstrtab", 3L, 0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, ""),
         xaDwoKeep(h(9L), ".note.GNU-stack", ""),
@@ -718,7 +778,8 @@ fun xaDwoSections(b: Any?, hs: Any?, names: Any?, dw: Any?, frames: Any?, frel: 
         ),
         xaDwSec(".debug_frame", 1L, 0L, 0L, 0L, 0L, 0L, 0L, 8L, 0L, frames),
         xaDwSec(".rela.debug_frame", 4L, 64L, 0L, 0L, 0L, 6L, 18L, 8L, 24L, xaDwoRela(frel, null, a64)),
-        xaDwSec(".debug_loc", 1L, 0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, dw[7])
+        xaDwSec(".debug_loc", 1L, 0L, 0L, 0L, 0L, 0L, 0L, 1L, 0L, dw[7]),
+        xaDwSec(".debug_str", 1L, 48L, 0L, 0L, 0L, 0L, 0L, 1L, 1L, dw[8])
     )
 }
 
@@ -784,11 +845,15 @@ fun xaDwPatchEhdrN(h: Any?, shoff: Any?, shnum: Any?, shstrndx: Any?): Any? {
     )
 }
 
-// Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels)`) and statement rows `uss` for an object when `extra`
-// (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
-fun xaDwoBuildExtra(ufs: Any?, text: Any?, sc: Any?, extra: Any?, a64: Any?, rel1: Any?): Any? {
+// Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels structs)`) and statement rows `uss` for an object when
+// `extra` (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
+fun xaDwoBuildExtra(ufs: Any?, text: Any?, sc: Any?, extra: Any?, a64: Any?, rel1: Any?, structs: Any?): Any? {
     if (!vecp(extra)) {
-        return Pair(null, null)
+        if (structs == null) {
+            return Pair(null, null)
+        } else {
+            return Pair(null, listOf(emptyMap(), emptyMap(), emptyMap(), sc[0], "", null, structs))
+        }
     } else {
         val tbl = extra[0]
         val dctx = extra[1]
@@ -818,7 +883,7 @@ fun xaDwoBuildExtra(ufs: Any?, text: Any?, sc: Any?, extra: Any?, a64: Any?, rel
             null,
             null
         )
-        return Pair(uss, listOf(va[0], va[1], inlm, sc[0], va[2], va[3]))
+        return Pair(uss, listOf(va[0], va[1], inlm, sc[0], va[2], va[3], structs))
     }
 }
 
@@ -873,7 +938,7 @@ fun xaDwoAddChecked(b: Any?, hs: Any?, dbg: Any?, a64: Any?, extra: Any?): Any? 
     val frel = xaDwoFrameRel(fr[3], null)
     val disp = xaDwDisplay(dbg)
     val ufs = xaDwFilterUser(fs, true, null)
-    val ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, null)
+    val ex = xaDwoBuildExtra(ufs, text, sc, extra, a64, null, xaDwScanStructs(usrcs))
     val dw = xaDwoDebugSections(
         ufs,
         ex.first,
@@ -985,16 +1050,19 @@ fun xaDwoMSymtabLmap(syms: Any?, m: Any?): Any? {
     }
 }
 
-// One Mach-O compile unit at `__debug_info` offset `base`: `(bytes . relocs)`. Cross-section offsets are in-place;
-// CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges` and `__debug_loc`).
-fun xaDwoMCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: Any?, base: Any?, rel1: Any?, uext: Any?): Any? {
+// One Mach-O compile unit at `__debug_info` offset `base`, threading `.debug_str` builder `st`: returns
+// `#(bytes st1 relocs)`. Cross-section offsets are in-place; CU `DW_AT_low_pc` is unrelocated 0.
+fun xaDwoMCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: Any?, base: Any?, rel1: Any?, uext: Any?, st: Any?): Any? {
+    val sp0 = xaDwStrtabAdd(xaDwProducer(), st)
+    val sp1 = xaDwStrtabAdd(name, sp0.second)
+    val sp2 = xaDwStrtabAdd(compDir, sp1.second)
     val cu = xaDwJoin(
         listOf(
             xaDwU8(1L),
-            xaDwCstr(xaDwProducer()),
+            xaDwU32(sp0.first),
             xaDwU16(xaDwLang()),
-            xaDwCstr(name),
-            xaDwCstr(compDir),
+            xaDwU32(sp1.first),
+            xaDwU32(sp2.first),
             xaDwU64(0L),
             xaDwU32(rangesOff),
             xaDwU32(lineOff)
@@ -1004,27 +1072,31 @@ fun xaDwoMCuInfo(fs: Any?, name: Any?, compDir: Any?, rangesOff: Any?, lineOff: 
     val vm = if (vecp(uext)) uext[1] else null
     val inlm = if (vecp(uext)) uext[2] else null
     val lmap = if (vecp(uext)) uext[3] else null
+    val structs = if (vecp(uext) && uext.size > 6L) uext[6] else null
     val cuOff0 = 11L + cu.length
-    val needBt = ((mapp(pm) && pm.size > 0L) || (mapp(vm) && vm.size > 0L))
-    val bt = if (needBt != null) xaDwBaseTypes(cuOff0) else Pair("", emptyMap())
-    val cuOff1 = cuOff0 + bt.first.length
+    val needBt = (structs != null || (mapp(pm) && pm.size > 0L) || (mapp(vm) && vm.size > 0L))
+    val bt = if (needBt != null) xaDwBaseTypesSt(cuOff0, 0L, sp2.second, null, null) else listOf("", emptyMap(), sp2.second, null)
+    val cuOff1 = cuOff0 + bt[0].length
+    val stTy = if (structs == null) listOf("", bt[1], bt[2], null) else xaDwStructTypesSt(structs, bt[1], cuOff1, 0L, 8L, bt[2], null, null, null)
+    val cuOff2 = cuOff1 + stTy[0].length
     val callees = if (mapp(inlm) && inlm.size > 0L) xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, emptyMap(), null) else null
-    val ab = if (callees == null) Pair("", emptyMap()) else xaDwAbstractSubs(callees, lmap, cuOff1, null, emptyMap())
+    val ab = if (callees == null) listOf("", emptyMap(), stTy[2], null) else xaDwAbstractSubsSt(callees, lmap, cuOff2, 0L, stTy[2], null, null, null, emptyMap())
     val dies = xaDwoDies(
         fs,
         pm,
         vm,
         inlm,
-        bt.second,
-        ab.second,
-        base + (cuOff1 + ab.first.length),
+        stTy[1],
+        ab[1],
+        base + (cuOff2 + ab[0].length),
         rel1,
+        ab[2],
         null,
         null
     )
-    val body = xaDwJoin(Pair(cu, Pair(bt.first, Pair(ab.first, append(dies.first, listOf(xaDwU8(0L)))))))
+    val body = xaDwJoin(Pair(cu, Pair(bt[0], Pair(stTy[0], Pair(ab[0], append(dies[0], listOf(xaDwU8(0L))))))))
     val hdr = xaDwJoin(listOf(xaDwU16(4L), xaDwU32(0L), xaDwU8(8L)))
-    return Pair(xaDwJoin(listOf(xaDwU32(hdr.length + body.length), hdr, body)), dies.second)
+    return listOf(xaDwJoin(listOf(xaDwU32(hdr.length + body.length), hdr, body)), dies[1], dies[2])
 }
 
 // Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and optional statement rows `ss`.
@@ -1132,7 +1204,7 @@ fun xaDwoMFrameRels(locs: Any?, rel1: Any?, acc: Any?): Any? {
 }
 
 // Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
-// `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel)`.
+// `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel str)`.
 fun xaDwoMDebugSections(ufs: Any?, uss: Any?, uext: Any?, usrcs: Any?, rfs: Any?, rsrcs: Any?, compDir: Any?, rtCompDir: Any?, rel1: Any?): Any? {
     val l1 = xaDwoMLine(ufs, usrcs, uss, 0L, rel1)
     val l1b = xaDwoBytes(l1)
@@ -1150,16 +1222,27 @@ fun xaDwoMDebugSections(ufs: Any?, uss: Any?, uext: Any?, usrcs: Any?, rfs: Any?
         0L,
         0L,
         rel1,
-        uext
+        uext,
+        xaDwStrtabNew()
     )
-    val i1b = xaDwoBytes(i1)
-    val i2 = xaDwoMCuInfo(rfs, "<alien-runtime>", rtCompDir, rg1b.length, l1b.length, i1b.length, rel1, null)
+    val i1b = i1[0]
+    val i2 = xaDwoMCuInfo(
+        rfs,
+        "<alien-runtime>",
+        rtCompDir,
+        rg1b.length,
+        l1b.length,
+        i1b.length,
+        rel1,
+        null,
+        i1[1]
+    )
     val a1 = xaDwoMAranges(uRuns, 0L, 0L, rel1)
     val a1b = xaDwoBytes(a1)
     val a2 = xaDwoMAranges(rRuns, i1b.length, a1b.length, rel1)
     return listOf(
-        i1b + xaDwoBytes(i2),
-        append(i1.second, i2.second),
+        i1b + i2[0],
+        append(i1[2], i2[2]),
         l1b + xaDwoBytes(l2),
         append(l1.second, l2.second),
         rg1b + xaDwoBytes(rg2),
@@ -1167,7 +1250,8 @@ fun xaDwoMDebugSections(ufs: Any?, uss: Any?, uext: Any?, usrcs: Any?, rfs: Any?
         a1b + xaDwoBytes(a2),
         append(a1.second, a2.second),
         if (vecp(uext)) uext[4] else "",
-        if (vecp(uext)) uext[5] else null
+        if (vecp(uext)) uext[5] else null,
+        xaDwStrtabBytes(i2[1])
     )
 }
 
@@ -1256,7 +1340,7 @@ fun xaDwoMEncRel(rels: Any?): Any? {
     return Pair(xaListLen(sorted), xaMachoRelocsStrLoop(sorted, null, 0L, null))
 }
 
-// Emit the 1040-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 10 sections, `LC_BUILD_VERSION`,
+// Emit the 1120-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 11 sections, `LC_BUILD_VERSION`,
 // `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad).
 fun xaDwoMHeader(mhFlags: Any?, lcBver: Any?, lcDysym: Any?, vmsize: Any?, filesize: Any?, sects: Any?, symOff: Any?, nsyms: Any?, strOff: Any?, strSz: Any?): Any? {
     val a0 = run {
@@ -1266,22 +1350,22 @@ fun xaDwoMHeader(mhFlags: Any?, lcBver: Any?, lcDysym: Any?, vmsize: Any?, files
         val __th_4 = xaMachoPushU32(0L, __th_3)
         val __th_5 = xaMachoPushU32(1L, __th_4)
         val __th_6 = xaMachoPushU32(4L, __th_5)
-        val __th_7 = xaMachoPushU32(1000L, __th_6)
+        val __th_7 = xaMachoPushU32(1080L, __th_6)
         val __th_8 = xaMachoPushU32(mhFlags, __th_7)
         xaMachoPushU32(0L, __th_8)
     }
     val a1 = run {
         val __th_1 = a0
         val __th_2 = xaMachoPushU32(25L, __th_1)
-        val __th_3 = xaMachoPushU32(872L, __th_2)
+        val __th_3 = xaMachoPushU32(952L, __th_2)
         val __th_4 = xaMachoPushFixedStr("", 16L, __th_3)
         val __th_5 = xaMachoPushU64(0L, __th_4)
         val __th_6 = xaMachoPushU64(vmsize, __th_5)
-        val __th_7 = xaMachoPushU64(1040L, __th_6)
+        val __th_7 = xaMachoPushU64(1120L, __th_6)
         val __th_8 = xaMachoPushU64(filesize, __th_7)
         val __th_9 = xaMachoPushU32(7L, __th_8)
         val __th_10 = xaMachoPushU32(7L, __th_9)
-        val __th_11 = xaMachoPushU32(10L, __th_10)
+        val __th_11 = xaMachoPushU32(11L, __th_10)
         xaMachoPushU32(0L, __th_11)
     }
     val a2 = xaDwoMPushSects(sects, a1)
@@ -1305,7 +1389,7 @@ fun xaDwoMHeader(mhFlags: Any?, lcBver: Any?, lcDysym: Any?, vmsize: Any?, files
     return bytesConcat(listOf(head, lcBver, symcmd, lcDysym, xaDwZeros(8L)))
 }
 
-// Push a list of 10 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
+// Push a list of 11 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
 fun xaDwoMPushSects(sects: Any?, acc: Any?): Any? {
     if (sects == null) {
         return acc
@@ -1318,9 +1402,10 @@ fun xaDwoMPushSects(sects: Any?, acc: Any?): Any? {
     }
 }
 
-// Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 7 `__DWARF` sections, relocations,
-// renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr bss-sz text-pad
-// data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 7 DWARF blobs + 6 encoded reloc pairs.
+// Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 8 `__DWARF` sections (including
+// `__debug_str`), relocations, renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text
+// data bss-addr bss-sz text-pad data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 8 DWARF blobs
+// + 6 encoded reloc pairs.
 fun xaDwoMAssemble(orig: Any?, dw: Any?, symList: Any?): Any? {
     val text = orig[3]
     val data = orig[4]
@@ -1328,7 +1413,7 @@ fun xaDwoMAssemble(orig: Any?, dw: Any?, symList: Any?): Any? {
     val dataSz = data.length
     val dataAddr = orig[8]
     val textPad = orig[7]
-    val dataOff = 1040L + dataAddr
+    val dataOff = 1120L + dataAddr
     val bssAddr = orig[5]
     val bssSz = orig[6]
     val ab = dw[0]
@@ -1338,10 +1423,11 @@ fun xaDwoMAssemble(orig: Any?, dw: Any?, symList: Any?): Any? {
     val ar = dw[4]
     val fr = dw[5]
     val lc = dw[6]
+    val dstr = dw[13]
     val afterData = dataOff + dataSz
     val d0Off = xaMachoAlignUp(afterData, 8L)
     val d0Pad = d0Off - afterData
-    val d0Addr = d0Off - 1040L
+    val d0Addr = d0Off - 1120L
     val abOff = d0Off
     val abAddr = d0Addr
     val inOff = abOff + ab.length
@@ -1359,12 +1445,14 @@ fun xaDwoMAssemble(orig: Any?, dw: Any?, symList: Any?): Any? {
     val frAddr = xaMachoAlignUp(arEndAddr, 8L)
     val lcOff = frOff + fr.length
     val lcAddr = frAddr + fr.length
-    val lcEndOff = lcOff + lc.length
-    val newBssAddr = xaMachoAlignUp(lcAddr + lc.length, 16L)
+    val dsOff = lcOff + lc.length
+    val dsAddr = lcAddr + lc.length
+    val dsEndOff = dsOff + dstr.length
+    val newBssAddr = xaMachoAlignUp(dsAddr + dstr.length, 16L)
     val vmsize = newBssAddr + bssSz
-    val filesize = lcEndOff - 1040L
-    val rel0 = xaMachoAlignUp(lcEndOff, 8L)
-    val rel0Pad = rel0 - lcEndOff
+    val filesize = dsEndOff - 1120L
+    val rel0 = xaMachoAlignUp(dsEndOff, 8L)
+    val rel0Pad = rel0 - dsEndOff
     val tn = orig[9]
     val tb = orig[10]
     val dn = orig[11]
@@ -1398,7 +1486,7 @@ fun xaDwoMAssemble(orig: Any?, dw: Any?, symList: Any?): Any? {
     val strOff = symOff + (nsyms * 16L)
     val stRes = xaMachoBuildStrtab(symList2, 1L, listOf(bytesByte(0L)), null)
     val sects = listOf(
-        listOf("__text", "__TEXT", 0L, textSz, 1040L, 4L, trelOff, tn, 2147484672L),
+        listOf("__text", "__TEXT", 0L, textSz, 1120L, 4L, trelOff, tn, 2147484672L),
         listOf("__data", "__DATA", dataAddr, dataSz, dataOff, 4L, drelOff, dn, 0L),
         listOf("__bss", "__DATA", newBssAddr, bssSz, 0L, 4L, 0L, 0L, 1L),
         listOf("__debug_abbrev", "__DWARF", abAddr, ab.length, abOff, 0L, 0L, 0L, 33554432L),
@@ -1413,7 +1501,8 @@ fun xaDwoMAssemble(orig: Any?, dw: Any?, symList: Any?): Any? {
             arR.first, 33554432L
         ),
         listOf("__debug_frame", "__DWARF", frAddr, fr.length, frOff, 3L, frelOff, frR.first, 33554432L),
-        listOf("__debug_loc", "__DWARF", lcAddr, lc.length, lcOff, 0L, lcrelOff, lcR.first, 33554432L)
+        listOf("__debug_loc", "__DWARF", lcAddr, lc.length, lcOff, 0L, lcrelOff, lcR.first, 33554432L),
+        listOf("__debug_str", "__DWARF", dsAddr, dstr.length, dsOff, 0L, 0L, 0L, 33554432L)
     )
     val hdr = xaDwoMHeader(
         orig[0],
@@ -1442,6 +1531,7 @@ fun xaDwoMAssemble(orig: Any?, dw: Any?, symList: Any?): Any? {
             xaDwZeros(frPad),
             fr,
             lc,
+            dstr,
             xaDwZeros(rel0Pad),
             tb,
             db,
@@ -1505,7 +1595,7 @@ fun xaDwarfObjMachoAddExt(b: Any?, dbg: Any?, symInfo: Any?, extra: Any?): Any? 
         val frels = xaDwoMFrameRels(fr0[3], rel1, null)
         val disp = xaDwDisplay(dbg)
         val ufs = xaDwFilterUser(fs, true, null)
-        val ex = xaDwoBuildExtra(ufs, text, sc, extra, true, rel1)
+        val ex = xaDwoBuildExtra(ufs, text, sc, extra, true, rel1, xaDwScanStructs(usrcs))
         val dw0 = xaDwoMDebugSections(
             ufs,
             ex.first,
@@ -1562,7 +1652,8 @@ fun xaDwarfObjMachoAddExt(b: Any?, dbg: Any?, symInfo: Any?, extra: Any?): Any? 
             xaDwoMEncRel(dw0[5]),
             xaDwoMEncRel(dw0[7]),
             xaDwoMEncRel(frels),
-            xaDwoMEncRel(dw0[9])
+            xaDwoMEncRel(dw0[9]),
+            dw0[10]
         )
         return xaDwoMAssemble(orig, dw, symList)
     }
@@ -1633,8 +1724,9 @@ fun xaDwarfObjAddFile(path: Any?, dbg: Any?): Any? {
     return 0L
 }
 
-// After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`, and Apple
-// Silicon Mach-O 64) already receive full DWARF in `xa-obj-finish-*`; unsupported targets fail closed here.
+// After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`,
+// `x86-64-linux-android`, `aarch64-linux-android`, and Apple Silicon Mach-O 64) already receive full DWARF in
+// `xa-obj-finish-*`; unsupported targets fail closed here.
 // !caps: (!fs !try)
 fun xaDwarfObjCliPost(opts: Any?, outObj: Any?): Any? {
     val tgt = opts["target"]
@@ -1642,7 +1734,11 @@ fun xaDwarfObjCliPost(opts: Any?, outObj: Any?): Any? {
         opts["debug-comp-dir"] == null -> {
             return 0L
         }
-        (xaDwoAppleTargetP(tgt) != null || tgt == "x86-64-linux" || tgt == "aarch64-linux") -> {
+        (xaDwoAppleTargetP(tgt) != null ||
+            tgt == "x86-64-linux" ||
+            tgt == "aarch64-linux" ||
+            tgt == "x86-64-linux-android" ||
+            tgt == "aarch64-linux-android") -> {
             return 0L
         }
         else -> {

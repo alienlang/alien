@@ -997,9 +997,10 @@ pub fn xac_debug_info_err(opts: XacOpts) -> Val {
     } else if (al_truthy(&(xac_non_x64_target_p(opts))) &&
         (!al_truthy(&(xac_a64_target_p(opts)))) &&
         (!al_truthy(&(xac_apple_target_p(opts)))) &&
+        (!al_truthy(&(xac_android_target_p(opts)))) &&
         (!al_truthy(&(xac_windows_target_p(opts)))) &&
         (!al_truthy(&(xac_wasm_target_p(opts))))) {
-        concat("-g is not supported for --target ", opts.get("target"), " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)")
+        concat("-g is not supported for --target ", opts.get("target"), " yet (x86-64/AArch64 Linux & Android, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)")
     } else if (al_truthy(&(xac_apple_debug_link_p(opts))) && (!al_truthy(&(xac_apple_link_host_ok_p())))) {
         concat("-g with ", (if (!opts.get("link-shared").is_none()) { "--link-shared" } else { (if (!opts.get("link-exe").is_none()) { "--link-exe" } else { "temporary linking" }) }), " on Apple targets requires a macOS host with Apple clang and dsymutil (on Linux cross-compilation, use --out-obj <path.o> -g or --link-staticlib <path.a> -g)")
     } else if (al_truthy(&(xac_windows_target_p(opts))) &&

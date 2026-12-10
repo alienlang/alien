@@ -496,16 +496,16 @@
          (bss (get secs "__DATA,__bss"))
          (file-keys (list "__TEXT,__text" "__DATA,__data" "__DWARF,__debug_abbrev" "__DWARF,__debug_info"
                           "__DWARF,__debug_line" "__DWARF,__debug_ranges" "__DWARF,__debug_aranges"
-                          "__DWARF,__debug_frame" "__DWARF,__debug_loc")))
+                          "__DWARF,__debug_frame" "__DWARF,__debug_loc" "__DWARF,__debug_str")))
     (and (not (null bss)) (fx= (at bss 2) 0) (fx>= (at bss 0) fsz)
          (macho-file-vmaddr-loop secs file-keys))))
 
-;; Check `addr == offset - 1040` for each section key in `keys`.
+;; Check `addr == offset - 1120` for each section key in `keys`.
 (def- macho-file-vmaddr-loop ((secs any) (keys any)) -> bool
   (if (null keys)
     t
     (let ((s (get secs (car keys))))
-      (if (and (not (null s)) (fx= (at s 0) (fx- (at s 2) 1040)))
+      (if (and (not (null s)) (fx= (at s 0) (fx- (at s 2) 1120)))
         (macho-file-vmaddr-loop secs (cdr keys))
         nil))))
 
@@ -526,14 +526,14 @@
              (bss-delta (fx- (at (get gsecs "__DATA,__bss") 0) (at (get (at pm 17) "__DATA,__bss") 0)))
              (dkeys (list "__DWARF,__debug_abbrev" "__DWARF,__debug_info" "__DWARF,__debug_line"
                           "__DWARF,__debug_ranges" "__DWARF,__debug_aranges" "__DWARF,__debug_frame"
-                          "__DWARF,__debug_loc"))
+                          "__DWARF,__debug_loc" "__DWARF,__debug_str"))
              (rkeys (list "__DWARF,__debug_info" "__DWARF,__debug_line" "__DWARF,__debug_ranges"
                           "__DWARF,__debug_aranges" "__DWARF,__debug_frame"))
-             (f0 (chk (cat tgt " -g Mach-O 64 header, LC_SEGMENT_64 (10 sects), S_ATTR_DEBUG & llvm-mc vmaddr layout valid")
+             (f0 (chk (cat tgt " -g Mach-O 64 header, LC_SEGMENT_64 (11 sects), S_ATTR_DEBUG & llvm-mc vmaddr layout valid")
                       (and (at gm 0)
                            (fx= (at gm 1) 4277009103) (fx= (at gm 2) 16777228) (fx= (at gm 3) 1)
-                           (fx= (at gm 4) 4) (fx= (at gm 5) 1000) (fx= (at gm 6) (at pm 6))
-                           (fx= (at gm 7) 25) (fx= (at gm 8) 872) (fx= (at gm 9) 10) (fx= (at gm 10) 1040)
+                           (fx= (at gm 4) 4) (fx= (at gm 5) 1080) (fx= (at gm 6) (at pm 6))
+                           (fx= (at gm 7) 25) (fx= (at gm 8) 952) (fx= (at gm 9) 11) (fx= (at gm 10) 1120)
                            (fx<= (fx+ (at gm 10) (at gm 11)) (len gb))
                            (macho-dsecs-ok-p gb gsecs dkeys)
                            (macho-vmaddr-layout-ok-p gm))
@@ -844,9 +844,9 @@
          (dd (find-dwarfdump))
          (vsn (if (and (not (null dd)) (fx= (car rs) 0)) (run-cmd (list dd "--verify" po)) (cons 0 "")))
          (f1 (chk "xa-dwarf-obj-add automatically sniffs Mach-O 64 magic (0xFEEDFACF) and appends valid __DWARF"
-                  (and (fx= (car rp) 0) (fx= (car rs) 0) (at sm2 0) (fx= (at sm2 9) 10)
+                  (and (fx= (car rp) 0) (fx= (car rs) 0) (at sm2 0) (fx= (at sm2 9) 11)
                        (has (at sm2 17) "__DWARF,__debug_info") (has (at sm2 17) "__DWARF,__debug_frame")
-                       (has (at sm2 17) "__DWARF,__debug_loc")
+                       (has (at sm2 17) "__DWARF,__debug_loc") (has (at sm2 17) "__DWARF,__debug_str")
                        (fx= (car vsn) 0))
                   (if (fx= (car rs) 0) (cdr vsn) (cdr rs)))))
     (fx+ f0 f1)))

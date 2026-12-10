@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 7 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1250,11 +1250,480 @@ pub fn xa_dw_lang() -> Val {
     32768
 }
 
-/// The abbreviation table:
+/// Initialize a deduplicated `.debug_str` builder `#(str->off chunks-rev next-off)` with the empty string at 0.
+pub fn xa_dw_strtab_new() -> Val {
+    vec![map_put(HashMap::new(), "", 0), vec![xa_dw_u8(0)], 1]
+}
+
+/// Intern string `s` in `.debug_str` builder `st`, returning `(offset . new-st)`.
+pub fn xa_dw_strtab_add(s: Val, st: Val) -> Val {
+    let m = al_at(st, 0);
+    let hit = m.get(s);
+    if numberp(hit) {
+        cons(hit, st)
+    } else {
+        let off = al_at(st, 2);
+        cons(
+            off,
+            vec![map_put(m, s, off), cons(xa_dw_cstr(s), al_at(st, 1)), al_wrap((off + al_wrap((s.len() + 1))))]
+        )
+    }
+}
+
+/// Finalize `.debug_str` builder `st` into one byte string.
+pub fn xa_dw_strtab_bytes(st: Val) -> Val {
+    xa_dw_join(reverse(al_at(st, 1)))
+}
+
+/// Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
+pub fn xa_dw_mod_pfx(s: Val, i: Val, last: Val) -> Val {
+    if (i >= s.len()) {
+        if (last < 0) {
+            ""
+        } else {
+            (&s[0..al_wrap((last + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        }
+    } else {
+        xa_dw_mod_pfx(s, al_wrap((i + 1)), (if (al_at(s, i) == 47) { i } else { last }))
+    }
+}
+
+/// Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
+pub fn xa_dw_resolve_alias(nm: Val, aliases: Val, pfx: Val, depth: Val) -> Val {
+    if ((depth <= 0) || aliases.is_none()) {
+        nm
+    } else {
+        let q = ((pfx.len() > 0) && (string_find(nm, "/", 0) < 0));
+        let hit = (if al_truthy(&(q)) { aliases.get(concat(pfx, nm)) } else { None });
+        let tgt = (if stringp(hit) { hit } else { aliases.get(nm) });
+        if ((!stringp(tgt)) || (tgt == nm)) {
+            nm
+        } else {
+            let npfx = (if (string_find(nm, "/", 0) >= 0) { xa_dw_mod_pfx(nm, 0, -1) } else { pfx });
+            xa_dw_resolve_alias(tgt, aliases, npfx, al_wrap((depth - 1)))
+        }
+    }
+}
+
+/// Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
+pub fn xa_dw_field_ty(tname: Val, aliases: Val, pfx: Val) -> Val {
+    let s = xa_dw_resolve_alias(string_downcase(tname), aliases, pfx, 16);
+    if ((s == "i64") || (s == "fixnum")) {
+        "i64"
+    } else if ((s == "f64") || (s == "float")) {
+        "f64"
+    } else {
+        "val"
+    }
+}
+
+/// True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
+pub fn xa_dw_builtin_ty_p(s: Val) -> Val {
+    if ((s.len() > 1) && (al_at(s, 0) == 33)) {
+        xa_type_fbip_base_p((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if al_truthy(&(xa_num_prim_name_p(s))) {
+        true
+    } else if al_truthy(&(xa_builtin_type_name_p(s))) {
+        (!((s == "values") ||
+            (s == "struct") ||
+            (s == "data") ||
+            (s == "type") ||
+            (s == "module") ||
+            (s == "import") ||
+            (s == "t") ||
+            (s == "nil") ||
+            (s == "_") ||
+            (s == "?") ||
+            (s == "or") ||
+            (s == "tuple")))
+    } else {
+        None
+    }
+}
+
+/// True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
+/// Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+pub fn xa_dw_texpr_sym_p(s: Val, tnames: Val, tpset: Val, pfx: Val) -> Val {
+    al_or(
+        xa_dw_builtin_ty_p(s),
+        || (
+            (string_find(s, "/", 0) >= 0) ||
+            (
+                tpset.contains_key(s) ||
+                (tnames.contains_key(s) || ((pfx.len() > 0) && tnames.contains_key(concat(pfx, s))))
+            )
+        )
+    )
+}
+
+/// True when every `(fname . fty)` pair in `fs` has field type `want`.
+pub fn xa_dw_all_field_ty_p(fs: Val, want: Val) -> Val {
+    if fs.is_none() {
+        true
+    } else if (tail(head(fs)) == want) {
+        xa_dw_all_field_ty_p(tail(fs), want)
+    } else {
+        None
+    }
+}
+
+/// Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
+pub fn xa_dw_list_items(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    let j = xa_dw_skip_ws(s, i, n);
+    if ((j >= n) || (al_at(s, j) == 41)) {
+        reverse(acc)
+    } else if (al_at(s, j) == 40) {
+        let r = xa_dw_read_sym(s, al_wrap((j + 1)), n);
+        xa_dw_list_items(s, xa_dw_skip_datum(s, j, n, 0), n, cons(cons((if r.is_none() { "any" } else { head(r) }), true), acc))
+    } else {
+        let r = xa_dw_read_sym(s, j, n);
+        xa_dw_list_items(s, xa_dw_skip_datum(s, j, n, 0), n, (if r.is_none() { acc } else { cons(cons(head(r), None), acc) }))
+    }
+}
+
+/// Build a map of generic type parameter names from `(Name a ...)` header items `cdr-items`.
+pub fn xa_dw_tparams_map(items: Val, m: Val) -> Val {
+    if items.is_none() {
+        m
+    } else {
+        xa_dw_tparams_map(tail(items), map_put(m, head(head(items)), true))
+    }
+}
+
+/// Append untyped `(name . "val")` pairs for each `(sym . is-list-p)` item in `xs` onto `acc`.
+pub fn xa_dw_untyped_items(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_dw_untyped_items(tail(xs), cons(cons(head(head(xs)), "val"), acc))
+    }
+}
+
+/// Parse struct/variant field specs from `i` to `)` into ordered `(field-name . type-key)` pairs.
+/// Mirrors `xa-mac-field-texpr-p-in`: a sole parenthesized form `(a b ...)` is a single typed field only when
+/// its tail is empty or a refinement list and `b` is a list or recognized type name; otherwise it is a grouped
+/// untyped field list `(defstruct pt (x y))`. ADT variants (`data-p` non-nil) never use grouped lists.
+pub fn xa_dw_struct_field_specs(s: Val, i: Val, n: Val, data_p: Val, tnames: Val, aliases: Val, tpset: Val, pfx: Val, acc: Val) -> Val {
+    let j = xa_dw_skip_ws(s, i, n);
+    if ((j >= n) || (al_at(s, j) == 41)) {
+        reverse(acc)
+    } else if (al_at(s, j) == 40) {
+        let nxt = xa_dw_skip_datum(s, j, n, 0);
+        let more = {
+            let k = xa_dw_skip_ws(s, nxt, n);
+            ((k < n) && (!(al_at(s, k) == 41)))
+        };
+        let items = xa_dw_list_items(s, al_wrap((j + 1)), n, None);
+        let nxs = items.len();
+        let tail_ok = if (nxs == 2) {
+            true
+        } else {
+            al_or(
+                (if (nxs == 3) { tail(nth(2, items)) } else { None }),
+                || ((nxs >= 3) && (head(nth(2, items)) == ":where"))
+            )
+        };
+        let texpr_ok = if (nxs >= 2) {
+            al_or(tail(nth(1, items)), || xa_dw_texpr_sym_p(head(nth(1, items)), tnames, tpset, pfx))
+        } else {
+            None
+        };
+        if items.is_none() {
+            xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, acc)
+        } else if al_truthy(&(data_p)) {
+            xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, cons(cons(head(nth(0, items)), "val"), acc))
+        } else if (al_truthy(&(more)) || (!acc.is_none()) || (al_truthy(&(tail_ok)) && al_truthy(&(texpr_ok)))) {
+            xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, cons(
+                cons(
+                    head(nth(0, items)),
+                    (if pairp(tail(items)) { xa_dw_field_ty(head(nth(1, items)), aliases, pfx) } else { "val" })
+                ),
+                acc
+            ))
+        } else {
+            xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, xa_dw_untyped_items(items, acc))
+        }
+    } else {
+        let r = xa_dw_read_sym(s, j, n);
+        xa_dw_struct_field_specs(s, xa_dw_skip_datum(s, j, n, 0), n, data_p, tnames, aliases, tpset, pfx, (if r.is_none() { acc } else { cons(cons(head(r), "val"), acc) }))
+    }
+}
+
+/// Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
+/// When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+pub fn xa_dw_make_field_recs(fs: Val, off: Val, force_val: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else {
+        let fty = (if al_truthy(&(force_val)) { "val" } else { tail(head(fs)) });
+        xa_dw_make_field_recs(tail(fs), al_wrap((off + 8)), force_val, cons(vec![head(head(fs)), fty, off], acc))
+    }
+}
+
+/// Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
+pub fn xa_dw_data_struct_specs(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+    let j = xa_dw_skip_ws(s, i, n);
+    if ((j >= n) || (al_at(s, j) == 41)) {
+        acc
+    } else if (al_at(s, j) == 40) {
+        let nxt = xa_dw_skip_datum(s, j, n, 0);
+        let r = xa_dw_read_sym(s, al_wrap((j + 1)), n);
+        if r.is_none() {
+            xa_dw_data_struct_specs(s, nxt, n, pfx, tnames, aliases, acc)
+        } else {
+            let vn = concat(pfx, head(r));
+            let fs = xa_dw_struct_field_specs(s, tail(r), n, true, tnames, aliases, HashMap::new(), pfx, None);
+            let frecs = cons(vec!["_tag", "val", 16], xa_dw_make_field_recs(fs, 24, true, None));
+            let bsz = al_wrap((24 + al_wrap((8 * fs.len()))));
+            xa_dw_data_struct_specs(s, nxt, n, pfx, tnames, aliases, cons(vec![vn, concat("data-var:", string_downcase(vn)), bsz, frecs], acc))
+        }
+    } else {
+        xa_dw_data_struct_specs(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, tnames, aliases, acc)
+    }
+}
+
+/// Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
+/// Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)` aliases) use
+/// unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+pub fn xa_dw_form_structs(s: Val, n: Val, hd: Val, he: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+    if ((hd == "struct") || (hd == "defstruct")) {
+        let k = xa_dw_skip_ws(s, he, n);
+        let is_gen = ((k < n) && (al_at(s, k) == 40));
+        let nm = xa_dw_read_def_name(s, he, n);
+        let tpset = if al_truthy(&(is_gen)) {
+            xa_dw_tparams_map(tail(xa_dw_list_items(s, al_wrap((k + 1)), n, None)), HashMap::new())
+        } else {
+            HashMap::new()
+        };
+        let after = xa_dw_skip_datum(s, k, n, 0);
+        if nm.is_none() {
+            acc
+        } else {
+            let qn = concat(pfx, nm);
+            let fs = xa_dw_struct_field_specs(s, after, n, None, tnames, aliases, tpset, pfx, None);
+            let nf = fs.len();
+            let is_raw = if (!al_truthy(&(is_gen))) {
+                if (nf >= 1) {
+                    if (nf <= 6) {
+                        al_or(xa_dw_all_field_ty_p(fs, "i64"), || xa_dw_all_field_ty_p(fs, "f64"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let frecs = if al_truthy(&(is_raw)) {
+                xa_dw_make_field_recs(fs, 16, None, None)
+            } else {
+                xa_dw_make_field_recs(fs, 24, true, None)
+            };
+            let bsz = al_wrap(((if al_truthy(&(is_raw)) { 16 } else { 24 }) + al_wrap((8 * nf))));
+            cons(vec![qn, concat("struct:", string_downcase(qn)), bsz, frecs], acc)
+        }
+    } else if (hd == "data") {
+        let k = xa_dw_skip_ws(s, he, n);
+        let nm = xa_dw_read_def_name(s, he, n);
+        let after = xa_dw_skip_datum(s, k, n, 0);
+        if nm.is_none() {
+            acc
+        } else {
+            let qn = concat(pfx, nm);
+            let base = vec![qn, concat("struct:", string_downcase(qn)), 24, vec![vec!["_tag", "val", 16]]];
+            xa_dw_data_struct_specs(s, after, n, pfx, tnames, aliases, cons(base, acc))
+        }
+    } else {
+        acc
+    }
+}
+
+/// Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)`
+/// aliases from one list form into `(tnames . aliases)`.
+pub fn xa_dw_tdecl_form(s: Val, n: Val, hd: Val, he: Val, pfx: Val, st: Val) -> Val {
+    if ((hd == "struct") || (hd == "defstruct") || (hd == "data") || (hd == "newtype")) {
+        let nm = xa_dw_read_def_name(s, he, n);
+        if nm.is_none() {
+            st
+        } else {
+            cons(map_put(head(st), concat(pfx, nm), true), tail(st))
+        }
+    } else if (hd == "type") {
+        let k = xa_dw_skip_ws(s, he, n);
+        let is_gen = ((k < n) && (al_at(s, k) == 40));
+        let nm = xa_dw_read_def_name(s, he, n);
+        if nm.is_none() {
+            st
+        } else {
+            let qn = concat(pfx, nm);
+            let tn1 = map_put(head(st), qn, true);
+            let after = xa_dw_skip_datum(s, k, n, 0);
+            let tgt = (if al_truthy(&(is_gen)) { None } else { xa_dw_read_def_name(s, after, n) });
+            cons(tn1, (if stringp(tgt) { map_put(tail(st), qn, tgt) } else { tail(st) }))
+        }
+    } else {
+        st
+    }
+}
+
+/// Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
+pub fn xa_dw_tdecl_mod(s: Val, i: Val, n: Val, pfx: Val, st: Val) -> Val {
+    let j = xa_dw_skip_ws(s, i, n);
+    if ((j >= n) || (al_at(s, j) == 41)) {
+        st
+    } else if (al_at(s, j) == 40) {
+        let h = xa_dw_read_sym(s, al_wrap((j + 1)), n);
+        xa_dw_tdecl_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, (if h.is_none() { st } else { xa_dw_tdecl_form(s, n, head(h), tail(h), pfx, st) }))
+    } else {
+        xa_dw_tdecl_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, st)
+    }
+}
+
+/// Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
+pub fn xa_dw_tdecl_top(s: Val, i: Val, n: Val, st: Val) -> Val {
+    let j = xa_dw_skip_ws(s, i, n);
+    if (j >= n) {
+        st
+    } else {
+        let e = xa_dw_skip_datum(s, j, n, 0);
+        let h = (if (al_at(s, j) == 40) { xa_dw_read_sym(s, al_wrap((j + 1)), n) } else { None });
+        let hd = (if h.is_none() { "" } else { head(h) });
+        if (hd == "module") {
+            let m = xa_dw_read_sym(s, tail(h), n);
+            xa_dw_tdecl_top(s, e, n, (if m.is_none() { st } else { xa_dw_tdecl_mod(s, tail(m), n, concat(head(m), "/"), st) }))
+        } else if h.is_none() {
+            xa_dw_tdecl_top(s, e, n, st)
+        } else {
+            xa_dw_tdecl_top(s, e, n, xa_dw_tdecl_form(s, n, hd, tail(h), "", st))
+        }
+    }
+}
+
+/// Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
+pub fn xa_dw_scan_structs_mod(s: Val, i: Val, n: Val, pfx: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+    let j = xa_dw_skip_ws(s, i, n);
+    if ((j >= n) || (al_at(s, j) == 41)) {
+        acc
+    } else if (al_at(s, j) == 40) {
+        let h = xa_dw_read_sym(s, al_wrap((j + 1)), n);
+        xa_dw_scan_structs_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, tnames, aliases, if h.is_none() {
+            acc
+        } else {
+            xa_dw_form_structs(s, n, head(h), tail(h), pfx, tnames, aliases, acc)
+        })
+    } else {
+        xa_dw_scan_structs_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, tnames, aliases, acc)
+    }
+}
+
+/// Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
+pub fn xa_dw_scan_structs_top(s: Val, i: Val, n: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+    let j = xa_dw_skip_ws(s, i, n);
+    if (j >= n) {
+        acc
+    } else {
+        let e = xa_dw_skip_datum(s, j, n, 0);
+        let h = (if (al_at(s, j) == 40) { xa_dw_read_sym(s, al_wrap((j + 1)), n) } else { None });
+        let hd = (if h.is_none() { "" } else { head(h) });
+        if (hd == "module") {
+            let m = xa_dw_read_sym(s, tail(h), n);
+            xa_dw_scan_structs_top(s, e, n, tnames, aliases, if m.is_none() {
+                acc
+            } else {
+                xa_dw_scan_structs_mod(s, tail(m), n, concat(head(m), "/"), tnames, aliases, acc)
+            })
+        } else if h.is_none() {
+            xa_dw_scan_structs_top(s, e, n, tnames, aliases, acc)
+        } else {
+            xa_dw_scan_structs_top(s, e, n, tnames, aliases, xa_dw_form_structs(s, n, hd, tail(h), "", tnames, aliases, acc))
+        }
+    }
+}
+
+/// Read readable source files from `paths` into a forward list of texts.
+// !caps: (!fs-ro !try)
+pub fn xa_dw_read_texts(paths: Val, acc: Val) -> Val {
+    if paths.is_none() {
+        reverse(acc)
+    } else {
+        let r = xa_try(
+            (|| {
+                read_file(head(paths))
+            })
+        );
+        let txt = (if (al_eq(al_at(r, 0), sym("ok")) && stringp(al_at(r, 1))) { al_at(r, 1) } else { None });
+        xa_dw_read_texts(tail(paths), (if txt.is_none() { acc } else { cons(txt, acc) }))
+    }
+}
+
+/// Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
+pub fn xa_dw_tdecl_texts(txts: Val, st: Val) -> Val {
+    if txts.is_none() {
+        st
+    } else {
+        let txt = head(txts);
+        let n = txt.len();
+        let s0 = if ((n >= 2) && al_truthy(&(string_eq_at(txt, 0, "#!")))) {
+            xa_std_tok_comment(txt, 2, n)
+        } else {
+            0
+        };
+        xa_dw_tdecl_texts(tail(txts), xa_dw_tdecl_top(txt, s0, n, st))
+    }
+}
+
+/// Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
+pub fn xa_dw_scan_structs_texts(txts: Val, tnames: Val, aliases: Val, acc: Val) -> Val {
+    if txts.is_none() {
+        acc
+    } else {
+        let txt = head(txts);
+        let n = txt.len();
+        let s0 = if ((n >= 2) && al_truthy(&(string_eq_at(txt, 0, "#!")))) {
+            xa_std_tok_comment(txt, 2, n)
+        } else {
+            0
+        };
+        xa_dw_scan_structs_texts(tail(txts), tnames, aliases, xa_dw_scan_structs_top(txt, s0, n, tnames, aliases, acc))
+    }
+}
+
+/// Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
+pub fn xa_dw_dedup_structs(rev: Val, seen: Val, acc: Val) -> Val {
+    if rev.is_none() {
+        acc
+    } else {
+        let sp = head(rev);
+        let k = al_at(sp, 1);
+        if seen.contains_key(k) {
+            xa_dw_dedup_structs(tail(rev), seen, acc)
+        } else {
+            xa_dw_dedup_structs(tail(rev), map_put(seen, k, true), cons(sp, acc))
+        }
+    }
+}
+
+/// Scan all program source files `paths` for `defstruct`/`struct`/`data` specs (main source last so it wins).
+// !caps: (!fs-ro !try)
+pub fn xa_dw_scan_structs(paths: Val) -> Val {
+    if paths.is_none() {
+        None
+    } else {
+        let ordered = append(tail(paths), vec![head(paths)]);
+        let txts = xa_dw_read_texts(ordered, None);
+        let td = xa_dw_tdecl_texts(txts, cons(HashMap::new(), HashMap::new()));
+        let a2 = xa_dw_scan_structs_texts(txts, head(td), tail(td), None);
+        xa_dw_dedup_structs(a2, HashMap::new(), None)
+    }
+}
+
+/// The abbreviation table (all string attributes use `DW_FORM_strp` = 14 into `.debug_str`):
 /// 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
 /// 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
 /// 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
-/// 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
+/// 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids),
+/// 14 structure_type (with member kids), 15 member, 16 pointer_type.
 pub fn xa_dw_abbrev() -> Val {
     xa_dwc_bytes(
         reverse(
@@ -1263,13 +1732,13 @@ pub fn xa_dw_abbrev() -> Val {
                 17,
                 1,
                 37,
-                8,
+                14,
                 19,
                 5,
                 3,
-                8,
+                14,
                 27,
-                8,
+                14,
                 17,
                 1,
                 85,
@@ -1282,7 +1751,7 @@ pub fn xa_dw_abbrev() -> Val {
                 46,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1297,7 +1766,7 @@ pub fn xa_dw_abbrev() -> Val {
                 46,
                 0,
                 3,
-                8,
+                14,
                 17,
                 1,
                 18,
@@ -1308,7 +1777,7 @@ pub fn xa_dw_abbrev() -> Val {
                 46,
                 1,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1325,7 +1794,7 @@ pub fn xa_dw_abbrev() -> Val {
                 5,
                 0,
                 3,
-                8,
+                14,
                 73,
                 19,
                 2,
@@ -1336,7 +1805,7 @@ pub fn xa_dw_abbrev() -> Val {
                 5,
                 0,
                 3,
-                8,
+                14,
                 73,
                 19,
                 0,
@@ -1345,7 +1814,7 @@ pub fn xa_dw_abbrev() -> Val {
                 36,
                 0,
                 3,
-                8,
+                14,
                 62,
                 11,
                 11,
@@ -1356,7 +1825,7 @@ pub fn xa_dw_abbrev() -> Val {
                 52,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1371,7 +1840,7 @@ pub fn xa_dw_abbrev() -> Val {
                 52,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1386,7 +1855,7 @@ pub fn xa_dw_abbrev() -> Val {
                 46,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1434,29 +1903,118 @@ pub fn xa_dw_abbrev() -> Val {
                 6,
                 0,
                 0,
+                14,
+                19,
+                1,
+                3,
+                14,
+                11,
+                15,
+                0,
+                0,
+                15,
+                13,
+                0,
+                3,
+                14,
+                73,
+                19,
+                56,
+                15,
+                0,
+                0,
+                16,
+                15,
+                0,
+                11,
+                11,
+                73,
+                19,
+                0,
+                0,
                 0
             ]
         )
     )
 }
 
-/// DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7).
-pub fn xa_dw_one_base_type(name: Val, enc: Val, sz: Val) -> Val {
-    xa_dw_join(vec![xa_dw_u8(7), xa_dw_cstr(name), xa_dw_u8(enc), xa_dw_u8(sz)])
+/// Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
+pub fn xa_dw_one_base_type(name: Val, enc: Val, sz: Val, pos: Val, st: Val, elf_rel: Val, rels: Val) -> Val {
+    let sr = xa_dw_strtab_add(name, st);
+    let b = xa_dw_join(vec![xa_dw_u8(7), xa_dw_u32(head(sr)), xa_dw_u8(enc), xa_dw_u8(sz)]);
+    let r1 = if al_truthy(&(elf_rel)) {
+        cons(vec![al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels)
+    } else {
+        rels
+    };
+    vec![b, tail(sr), r1]
 }
 
-/// Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
-/// returns `(bytes . type-key->cu-offset-map)`.
-pub fn xa_dw_base_types(off: Val) -> Val {
-    let b_val = xa_dw_one_base_type("aln_value", 5, 8);
-    let o_i64 = al_wrap((off + b_val.len()));
-    let b_i64 = xa_dw_one_base_type("i64", 5, 8);
-    let o_f64 = al_wrap((o_i64 + b_i64.len()));
-    let b_f64 = xa_dw_one_base_type("f64", 4, 8);
-    let o_b1 = al_wrap((o_f64 + b_f64.len()));
-    let b_b1 = xa_dw_one_base_type("b1", 2, 1);
-    let tm = map_put(map_put(map_put(map_put(HashMap::new(), "val", off), "i64", o_i64), "f64", o_f64), "b1", o_b1);
-    cons(xa_dw_join(vec![b_val, b_i64, b_f64, b_b1]), tm)
+/// Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off` (section
+/// offset `pos`): returns `#(bytes type-key->cu-offset-map st1 rels1)`.
+pub fn xa_dw_base_types_st(off: Val, pos: Val, st: Val, elf_rel: Val, rels: Val) -> Val {
+    let r0 = xa_dw_one_base_type("aln_value", 5, 8, pos, st, elf_rel, rels);
+    let o1 = al_wrap((off + 7));
+    let p1 = al_wrap((pos + 7));
+    let r1 = xa_dw_one_base_type("i64", 5, 8, p1, al_at(r0, 1), elf_rel, al_at(r0, 2));
+    let o2 = al_wrap((o1 + 7));
+    let p2 = al_wrap((p1 + 7));
+    let r2 = xa_dw_one_base_type("f64", 4, 8, p2, al_at(r1, 1), elf_rel, al_at(r1, 2));
+    let o3 = al_wrap((o2 + 7));
+    let p3 = al_wrap((p2 + 7));
+    let r3 = xa_dw_one_base_type("b1", 2, 1, p3, al_at(r2, 1), elf_rel, al_at(r2, 2));
+    let tm = map_put(map_put(map_put(map_put(HashMap::new(), "val", off), "i64", o1), "f64", o2), "b1", o3);
+    vec![
+        xa_dw_join(vec![al_at(r0, 0), al_at(r1, 0), al_at(r2, 0), al_at(r3, 0)]),
+        tm,
+        al_at(r3, 1),
+        al_at(r3, 2)
+    ]
+}
+
+/// Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
+pub fn xa_dw_struct_members(fs: Val, ty_map: Val, pos: Val, st: Val, elf_rel: Val, rels: Val, parts: Val) -> Val {
+    if fs.is_none() {
+        vec![xa_dw_join(reverse(parts)), st, rels]
+    } else {
+        let f = head(fs);
+        let sr = xa_dw_strtab_add(al_at(f, 0), st);
+        let t0 = ty_map.get(al_at(f, 1));
+        let ty = (if numberp(t0) { t0 } else { ty_map.get("val") });
+        let die = xa_dw_join(vec![xa_dw_u8(15), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_dw_uleb(al_at(f, 2))]);
+        let r1 = if al_truthy(&(elf_rel)) {
+            cons(vec![al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels)
+        } else {
+            rels
+        };
+        xa_dw_struct_members(tail(fs), ty_map, al_wrap((pos + die.len())), tail(sr), elf_rel, r1, cons(die, parts))
+    }
+}
+
+/// Emit `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for struct/ADT specs `specs`
+/// starting at CU offset `off` (section offset `pos`), updating `ty-map` with `key -> ptr-die-off`.
+/// Returns `#(bytes ty-map1 st1 rels1)`.
+pub fn xa_dw_struct_types_st(specs: Val, ty_map: Val, off: Val, pos: Val, ptr_sz: Val, st: Val, elf_rel: Val, rels: Val, parts: Val) -> Val {
+    if specs.is_none() {
+        vec![xa_dw_join(reverse(parts)), ty_map, st, rels]
+    } else {
+        let sp = head(specs);
+        let sr = xa_dw_strtab_add(al_at(sp, 0), st);
+        let head_2 = xa_dw_join(vec![xa_dw_u8(14), xa_dw_u32(head(sr)), xa_dw_uleb(al_at(sp, 2))]);
+        let r1 = if al_truthy(&(elf_rel)) {
+            cons(vec![al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels)
+        } else {
+            rels
+        };
+        let mr = xa_dw_struct_members(al_at(sp, 3), ty_map, al_wrap((pos + head_2.len())), tail(sr), elf_rel, r1, None);
+        let sdie = xa_dw_join(vec![head_2, al_at(mr, 0), xa_dw_u8(0)]);
+        let slen = sdie.len();
+        let poff = al_wrap((off + slen));
+        let pdie = xa_dw_join(vec![xa_dw_u8(16), xa_dw_u8(ptr_sz), xa_dw_u32(off)]);
+        let tlen = al_wrap((slen + pdie.len()));
+        let tm1 = map_put(ty_map, al_at(sp, 1), poff);
+        xa_dw_struct_types_st(tail(specs), tm1, al_wrap((off + tlen)), al_wrap((pos + tlen)), ptr_sz, al_at(mr, 1), elf_rel, al_at(mr, 2), cons(pdie, cons(sdie, parts)))
+    }
 }
 
 /// Collect all distinct callee names from an inline node list (using mutual helper for nested children).
@@ -1492,45 +2050,76 @@ pub fn xa_dw_all_inl_callees(ks: Val, inl_spans: Val, seen: Val, acc: Val) -> Va
     }
 }
 
-/// Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
-/// returns `(bytes . callee-name->cu-offset-map)`.
-pub fn xa_dw_abstract_subs(callees: Val, lmap: Val, off: Val, parts: Val, m: Val) -> Val {
+/// Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`
+/// (section offset `pos`): returns `#(bytes callee-name->cu-offset-map st1 rels1)`.
+pub fn xa_dw_abstract_subs_st(callees: Val, lmap: Val, off: Val, pos: Val, st: Val, elf_rel: Val, rels: Val, parts: Val, m: Val) -> Val {
     if callees.is_none() {
-        cons(xa_dw_join(reverse(parts)), m)
+        vec![xa_dw_join(reverse(parts)), m, st, rels]
     } else {
         let nm = head(callees);
         let fl = (if mapp(lmap) { xa_dw_get2(lmap, nm, xa_dw_line_key(nm)) } else { None });
         let file = (if pairp(fl) { head(fl) } else { 1 });
         let line = (if pairp(fl) { tail(fl) } else { 1 });
-        let die = xa_dw_join(vec![xa_dw_u8(10), xa_dw_cstr(nm), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)]);
-        xa_dw_abstract_subs(tail(callees), lmap, al_wrap((off + die.len())), cons(die, parts), map_put(m, nm, off))
+        let sr = xa_dw_strtab_add(nm, st);
+        let die = xa_dw_join(vec![xa_dw_u8(10), xa_dw_u32(head(sr)), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)]);
+        let r1 = if al_truthy(&(elf_rel)) {
+            cons(vec![al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels)
+        } else {
+            rels
+        };
+        let dlen = die.len();
+        xa_dw_abstract_subs_st(tail(callees), lmap, al_wrap((off + dlen)), al_wrap((pos + dlen)), tail(sr), elf_rel, r1, cons(die, parts), map_put(m, nm, off))
     }
 }
 
-/// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`.
-pub fn xa_dw_param_dies(ps: Val, ty_val: Val, acc: Val) -> Val {
+/// Resolve a parameter entry `(list name loc-off ty-key)` or legacy `(name . loc-off)` into its CU type offset.
+pub fn xa_dw_param_ty(p: Val, ty_map: Val) -> Val {
+    let tk = (if (pairp(tail(p)) && pairp(tail(tail(p)))) { nth(2, p) } else { "val" });
+    let hit = ty_map.get(tk);
+    if numberp(hit) {
+        hit
+    } else {
+        ty_map.get("val")
+    }
+}
+
+/// Extract the optional `.debug_loc` offset from a parameter entry `(list name loc-off ty-key)` or `(name . loc-off)`.
+pub fn xa_dw_param_loc(p: Val) -> Val {
+    if pairp(tail(p)) {
+        nth(1, p)
+    } else {
+        tail(p)
+    }
+}
+
+/// DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+pub fn xa_dw_param_dies(ps: Val, ty_map: Val, st: Val, acc: Val) -> Val {
     if ps.is_none() {
-        xa_dw_join(reverse(acc))
+        cons(xa_dw_join(reverse(acc)), st)
     } else {
         let p = head(ps);
-        xa_dw_param_dies(tail(ps), ty_val, cons(
-            if tail(p).is_none() {
-                xa_dw_join(vec![xa_dw_u8(6), xa_dw_cstr(head(p)), xa_dw_u32(ty_val)])
+        let sr = xa_dw_strtab_add(head(p), st);
+        let ty = xa_dw_param_ty(p, ty_map);
+        let lo = xa_dw_param_loc(p);
+        xa_dw_param_dies(tail(ps), ty_map, tail(sr), cons(
+            if lo.is_none() {
+                xa_dw_join(vec![xa_dw_u8(6), xa_dw_u32(head(sr)), xa_dw_u32(ty)])
             } else {
-                xa_dw_join(vec![xa_dw_u8(5), xa_dw_cstr(head(p)), xa_dw_u32(ty_val), xa_dw_u32(tail(p))])
+                xa_dw_join(vec![xa_dw_u8(5), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_dw_u32(lo)])
             },
             acc
         ))
     }
 }
 
-/// DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
-/// wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
-pub fn xa_dw_var_dies(vs: Val, ty_map: Val, acc: Val) -> Val {
+/// DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
+/// threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+pub fn xa_dw_var_dies(vs: Val, ty_map: Val, st: Val, acc: Val) -> Val {
     if vs.is_none() {
-        xa_dw_join(reverse(acc))
+        cons(xa_dw_join(reverse(acc)), st)
     } else {
         let v = head(vs);
+        let sr = xa_dw_strtab_add(al_at(v, 0), st);
         let ty0 = ty_map.get(al_at(v, 3));
         let ty = (if numberp(ty0) { ty0 } else { ty_map.get("val") });
         let file = (if (al_at(v, 1) > 0) { al_at(v, 1) } else { 1 });
@@ -1539,7 +2128,7 @@ pub fn xa_dw_var_dies(vs: Val, ty_map: Val, acc: Val) -> Val {
         let vdie = if stringp(expr) {
             xa_dw_join(vec![
                 xa_dw_u8(9),
-                xa_dw_cstr(al_at(v, 0)),
+                xa_dw_u32(head(sr)),
                 xa_dw_uleb(file),
                 xa_dw_uleb(line),
                 xa_dw_u32(ty),
@@ -1549,7 +2138,7 @@ pub fn xa_dw_var_dies(vs: Val, ty_map: Val, acc: Val) -> Val {
         } else {
             xa_dw_join(vec![
                 xa_dw_u8(8),
-                xa_dw_cstr(al_at(v, 0)),
+                xa_dw_u32(head(sr)),
                 xa_dw_uleb(file),
                 xa_dw_uleb(line),
                 xa_dw_u32(ty),
@@ -1567,7 +2156,7 @@ pub fn xa_dw_var_dies(vs: Val, ty_map: Val, acc: Val) -> Val {
         } else {
             vdie
         };
-        xa_dw_var_dies(tail(vs), ty_map, cons(die, acc))
+        xa_dw_var_dies(tail(vs), ty_map, tail(sr), cons(die, acc))
     }
 }
 
@@ -1619,25 +2208,29 @@ pub fn xa_dw_inl_dies(nodes: Val, abs_map: Val, acc: Val) -> Val {
     }
 }
 
-/// DIE bytes of one function record without children.
-pub fn xa_dw_subprogram_die(f: Val) -> Val {
-    if (al_at(f, 5) > 0) {
-        xa_dw_join(vec![
-            xa_dw_u8(2),
-            xa_dw_cstr(al_at(f, 2)),
-            xa_dw_uleb(al_at(f, 4)),
-            xa_dw_uleb(al_at(f, 5)),
-            xa_dw_u64(al_at(f, 0)),
-            xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
-        ])
-    } else {
-        xa_dw_join(vec![
-            xa_dw_u8(3),
-            xa_dw_cstr(al_at(f, 2)),
-            xa_dw_u64(al_at(f, 0)),
-            xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
-        ])
-    }
+/// DIE bytes of one function record without children, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+pub fn xa_dw_subprogram_die(f: Val, st: Val) -> Val {
+    let sr = xa_dw_strtab_add(al_at(f, 2), st);
+    cons(
+        if (al_at(f, 5) > 0) {
+            xa_dw_join(vec![
+                xa_dw_u8(2),
+                xa_dw_u32(head(sr)),
+                xa_dw_uleb(al_at(f, 4)),
+                xa_dw_uleb(al_at(f, 5)),
+                xa_dw_u64(al_at(f, 0)),
+                xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
+            ])
+        } else {
+            xa_dw_join(vec![
+                xa_dw_u8(3),
+                xa_dw_u32(head(sr)),
+                xa_dw_u64(al_at(f, 0)),
+                xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
+            ])
+        },
+        tail(sr)
+    )
 }
 
 /// Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
@@ -1685,59 +2278,66 @@ pub fn xa_dw_filter_var_blocks(vs: Val, used: Val, acc: Val) -> Val {
     }
 }
 
-/// DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines).
-pub fn xa_dw_subprogram_die_kids(f: Val, ps: Val, vs: Val, inls: Val, ty_map: Val, abs_map: Val) -> Val {
+/// DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
+pub fn xa_dw_subprogram_die_kids(f: Val, ps: Val, vs: Val, inls: Val, ty_map: Val, abs_map: Val, st: Val) -> Val {
     let vs1 = if vs.is_none() {
         None
     } else {
         xa_dw_filter_var_blocks(vs, xa_dw_inl_ranges(inls, None), None)
     };
-    xa_dw_join(vec![
-        xa_dw_u8(4),
-        xa_dw_cstr(al_at(f, 2)),
-        xa_dw_uleb(al_at(f, 4)),
-        xa_dw_uleb(al_at(f, 5)),
-        xa_dw_u64(al_at(f, 0)),
-        xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0)))),
-        xa_dw_u8(1),
-        xa_dw_u8(156),
-        (if ps.is_none() { "" } else { xa_dw_param_dies(ps, ty_map.get("val"), None) }),
-        (if vs1.is_none() { "" } else { xa_dw_var_dies(vs1, ty_map, None) }),
-        (if inls.is_none() { "" } else { xa_dw_inl_dies(inls, abs_map, None) }),
-        xa_dw_u8(0)
-    ])
+    let sr = xa_dw_strtab_add(al_at(f, 2), st);
+    let pr = (if ps.is_none() { cons("", tail(sr)) } else { xa_dw_param_dies(ps, ty_map, tail(sr), None) });
+    let vr = (if vs1.is_none() { cons("", tail(pr)) } else { xa_dw_var_dies(vs1, ty_map, tail(pr), None) });
+    cons(
+        xa_dw_join(vec![
+            xa_dw_u8(4),
+            xa_dw_u32(head(sr)),
+            xa_dw_uleb(al_at(f, 4)),
+            xa_dw_uleb(al_at(f, 5)),
+            xa_dw_u64(al_at(f, 0)),
+            xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0)))),
+            xa_dw_u8(1),
+            xa_dw_u8(156),
+            head(pr),
+            head(vr),
+            (if inls.is_none() { "" } else { xa_dw_inl_dies(inls, abs_map, None) }),
+            xa_dw_u8(0)
+        ]),
+        tail(vr)
+    )
 }
 
-/// DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines.
-pub fn xa_dw_subprogram_dies(fs: Val, pm: Val, vm: Val, inlm: Val, ty_map: Val, abs_map: Val, acc: Val) -> Val {
+/// DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
+pub fn xa_dw_subprogram_dies(fs: Val, pm: Val, vm: Val, inlm: Val, ty_map: Val, abs_map: Val, st: Val, acc: Val) -> Val {
     if fs.is_none() {
-        reverse(acc)
+        cons(reverse(acc), st)
     } else {
         let f = head(fs);
         let has_line = (al_at(f, 5) > 0);
         let ps = (if (al_truthy(&(has_line)) && mapp(pm)) { pm.get(al_at(f, 0)) } else { None });
         let vs = (if (al_truthy(&(has_line)) && mapp(vm)) { vm.get(al_at(f, 0)) } else { None });
         let inls = (if (al_truthy(&(has_line)) && mapp(inlm)) { inlm.get(al_at(f, 0)) } else { None });
-        xa_dw_subprogram_dies(tail(fs), pm, vm, inlm, ty_map, abs_map, cons(
-            if (ps.is_none() && vs.is_none() && inls.is_none()) {
-                xa_dw_subprogram_die(f)
-            } else {
-                xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map)
-            },
-            acc
-        ))
+        let r = if (ps.is_none() && vs.is_none() && inls.is_none()) {
+            xa_dw_subprogram_die(f, st)
+        } else {
+            xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map, st)
+        };
+        xa_dw_subprogram_dies(tail(fs), pm, vm, inlm, ty_map, abs_map, tail(r), cons(head(r), acc))
     }
 }
 
-/// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
-/// base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
-pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, extra: Val) -> Val {
+/// One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
+/// `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
+pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, extra: Val, st: Val) -> Val {
+    let sp0 = xa_dw_strtab_add(xa_dw_producer(), st);
+    let sp1 = xa_dw_strtab_add(name, tail(sp0));
+    let sp2 = xa_dw_strtab_add(comp_dir, tail(sp1));
     let cu = xa_dw_join(vec![
         xa_dw_u8(1),
-        xa_dw_cstr(xa_dw_producer()),
+        xa_dw_u32(head(sp0)),
         xa_dw_u16(xa_dw_lang()),
-        xa_dw_cstr(name),
-        xa_dw_cstr(comp_dir),
+        xa_dw_u32(head(sp1)),
+        xa_dw_u32(head(sp2)),
         xa_dw_u64(0),
         xa_dw_u32(ranges_off),
         xa_dw_u32(line_off)
@@ -1746,24 +2346,38 @@ pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_of
     let vm = (if vecp(extra) { al_at(extra, 1) } else { None });
     let inlm = (if vecp(extra) { al_at(extra, 2) } else { None });
     let lmap = (if vecp(extra) { al_at(extra, 3) } else { None });
+    let structs = (if (vecp(extra) && (extra.len() > 5)) { al_at(extra, 5) } else { None });
     let off0 = al_wrap((11 + cu.len()));
-    let need_bt = ((mapp(pm) && (pm.len() > 0)) || (mapp(vm) && (vm.len() > 0)));
-    let bt = (if al_truthy(&(need_bt)) { xa_dw_base_types(off0) } else { cons("", HashMap::new()) });
-    let off1 = al_wrap((off0 + head(bt).len()));
+    let need_bt = ((!structs.is_none()) || ((mapp(pm) && (pm.len() > 0)) || (mapp(vm) && (vm.len() > 0))));
+    let bt = if al_truthy(&(need_bt)) {
+        xa_dw_base_types_st(off0, 0, tail(sp2), None, None)
+    } else {
+        vec!["", HashMap::new(), tail(sp2), None]
+    };
+    let off1 = al_wrap((off0 + (al_at(bt, 0)).len()));
+    let st_ty = if structs.is_none() {
+        vec!["", al_at(bt, 1), al_at(bt, 2), None]
+    } else {
+        xa_dw_struct_types_st(structs, al_at(bt, 1), off1, 0, 8, al_at(bt, 2), None, None, None)
+    };
+    let off2 = al_wrap((off1 + (al_at(st_ty, 0)).len()));
     let callees = if (mapp(inlm) && (inlm.len() > 0)) {
         xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, HashMap::new(), None)
     } else {
         None
     };
     let ab = if callees.is_none() {
-        cons("", HashMap::new())
+        vec!["", HashMap::new(), al_at(st_ty, 2), None]
     } else {
-        xa_dw_abstract_subs(callees, lmap, off1, None, HashMap::new())
+        xa_dw_abstract_subs_st(callees, lmap, off2, 0, al_at(st_ty, 2), None, None, None, HashMap::new())
     };
-    let subs = xa_dw_subprogram_dies(fs, pm, vm, inlm, tail(bt), tail(ab), None);
-    let body = xa_dw_join(cons(cu, cons(head(bt), cons(head(ab), append(subs, vec![xa_dw_u8(0)])))));
+    let sr = xa_dw_subprogram_dies(fs, pm, vm, inlm, al_at(st_ty, 1), al_at(ab, 1), al_at(ab, 2), None);
+    let body = xa_dw_join(cons(
+        cu,
+        cons(al_at(bt, 0), cons(al_at(st_ty, 0), cons(al_at(ab, 0), append(head(sr), vec![xa_dw_u8(0)]))))
+    ));
     let hdr = xa_dw_join(vec![xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)]);
-    xa_dw_join(vec![xa_dw_u32(al_wrap((hdr.len() + body.len()))), hdr, body])
+    cons(xa_dw_join(vec![xa_dw_u32(al_wrap((hdr.len() + body.len()))), hdr, body]), tail(sr))
 }
 
 /// Maximal contiguous runs `(start . end)` of the records `fs` (ascending), keeping only those passing `keep`
@@ -1917,23 +2531,26 @@ pub fn xa_dw_line(fs: Val, paths: Val, ss: Val) -> Val {
     concat(xa_dw_u32(after_len.len()), after_len)
 }
 
-/// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+/// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 /// or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
-/// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+/// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
 pub fn xa_dw_debug_sections(ufs: Val, uss: Val, uext: Val, usrcs: Val, rfs: Val, rsrcs: Val, comp_dir: Val, rt_comp_dir: Val) -> Val {
     let l1 = xa_dw_line(ufs, usrcs, uss);
     let l2 = xa_dw_line(rfs, rsrcs, None);
     let u_runs = xa_dw_runs(ufs, 0, None, None);
     let r_runs = xa_dw_runs(rfs, 0, None, None);
     let rg1 = xa_dw_ranges(u_runs, None);
-    let i1 = xa_dw_cu_info(ufs, (if usrcs.is_none() { "<unknown>" } else { head(usrcs) }), comp_dir, 0, 0, uext);
-    let i2 = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, rg1.len(), l1.len(), None);
+    let i1r = xa_dw_cu_info(ufs, (if usrcs.is_none() { "<unknown>" } else { head(usrcs) }), comp_dir, 0, 0, uext, xa_dw_strtab_new());
+    let i1 = head(i1r);
+    let i2r = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, rg1.len(), l1.len(), None, tail(i1r));
+    let i2 = head(i2r);
     vec![
         concat(i1, i2),
         concat(l1, l2),
         concat(rg1, xa_dw_ranges(r_runs, None)),
         concat(xa_dw_aranges(u_runs, 0), xa_dw_aranges(r_runs, i1.len())),
-        (if vecp(uext) { al_at(uext, 4) } else { "" })
+        (if vecp(uext) { al_at(uext, 4) } else { "" }),
+        xa_dw_strtab_bytes(tail(i2r))
     ]
 }
 
@@ -2198,7 +2815,8 @@ pub fn xa_dw_elf_sections(lay: Val, dw: Val, fs: Val, frames: Val) -> Val {
         xa_dw_sec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 3)),
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
         xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 4)),
-        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 12, al_wrap((syms.len() + 1)), 8, 24, head(st)),
+        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(dw, 5)),
+        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 13, al_wrap((syms.len() + 1)), 8, 24, head(st)),
         xa_dw_sec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, tail(st)),
         xa_dw_sec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, "")
     ]
@@ -2265,7 +2883,7 @@ pub fn xa_dwarf_elf_from_capture(cap: Val, dbg: Val, a64: Val) -> Val {
         None,
         None
     );
-    let uext = vec![al_at(va, 0), al_at(va, 1), inlm, al_at(sc, 0), al_at(va, 2)];
+    let uext = vec![al_at(va, 0), al_at(va, 1), inlm, al_at(sc, 0), al_at(va, 2), xa_dw_scan_structs(usrcs)];
     let dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), uext, al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), vec!["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2));
     let lay = vec![
         codeoff,

@@ -5678,6 +5678,7 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 	shkFns := alHead(shk)
 	remap := func() any { if (dbg == nil) { return alTail(shk) }; return nth(1, shk) }()
 	dbgRows := func() any { if (dbg == nil) { return nil }; return nth(2, shk) }()
+	dbgLmaps := func() any { if (dbg == nil) { return nil }; return nth(3, shk) }()
 	exports := xaBeWasmRemapExports(exports0, remap, nil)
 	allNms := xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
 	types := xaObjWasmPpTypes(reverse(alGet(mc6, "typelist")), alHead(impR), shkFns)
@@ -5695,7 +5696,19 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 		alCons(alSym("elems"), func() any { if (nthunk == 0) { return nil }; return []any{[]any{1, xaBeWasmRemapIdxs(tslots, remap, nil)}} }()),
 		alCons(alSym("datas"), segs),
 		alCons(alSym("names"), func() any { if alTruthy(xaBeWasmO(mc6, "strip")) { return nil }; return xaBeWasmKeepNames(allNms, 0, remap, nil) }()),
-		alCons(alSym("customs"), xaBeWasmDwarfCustoms(nth(2, types), allNms, dbgRows, nimp, alTail(r0), alTail(r1), remap, dbg)),
+		alCons(alSym("customs"), xaObjWasmDwarfCustoms(
+			nth(2, types),
+			allNms,
+			dbgRows,
+			dbgLmaps,
+			nimp,
+			alTail(r0),
+			alTail(r1),
+			remap,
+			dbg,
+			cmod,
+			alGet(mc6, "dbg-vmaps"),
+		)),
 	}
 	return xaObjWasmEmit(spec)
 }

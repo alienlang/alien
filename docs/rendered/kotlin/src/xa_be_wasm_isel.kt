@@ -4216,7 +4216,7 @@ fun xaBeWasmEmitInsts(insts: Any?, i: Any?, n: Any?, bi: Any?, fx: Any?, mc: Any
             }
             else -> {
                 val src = xaAirInstSrc(ins)
-                val acc0 = if (numberp(src) && (xaBeWasmO(mc, "dbg")) != null) Pair(listOf("dbg", src), acc) else acc
+                val acc0 = if (src != null && (xaBeWasmO(mc, "dbg")) != null) Pair(listOf("dbg", src), acc) else acc
                 val r = xaBeWasmLowerInst(ins, bi, i, fx, mc, acc0)
                 val a1 = if (fx["use-tlim8"] != null && xaBeWasmMayGrowP(ins, r.second["nogc"]) != null) xaObjWasmLocalSet(fx["tlim8"], xaObjWasmGlobalGet(xaBeWasmGLim(8L), r.first)) else r.first
                 return xaBeWasmEmitInsts(insts, i + 1L, n, bi, fx, r.second, a1)
@@ -4396,7 +4396,8 @@ fun xaBeWasmCompileFn(fn00: Any?, dm: Any?, flm: Any?, rtP: Any?, mc: Any?): Any
                     }
                 }
                 val r = xaBeWasmEmitBody(fn, fx, mc)
-                return Pair(listOf(nm, pv, fx["res"], reverse(fx["ltypes"]), r.first), r.second)
+                val mc1 = xaObjWasmRecDbgVmap(r.second, rtP, nm, fn, fx, pv)
+                return Pair(listOf(nm, pv, fx["res"], reverse(fx["ltypes"]), r.first), mc1)
             }
         }
     }

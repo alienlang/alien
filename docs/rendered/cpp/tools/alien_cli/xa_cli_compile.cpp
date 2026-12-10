@@ -1591,9 +1591,10 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   } else if (al_truthy(xac_non_x64_target_p(opts)) &&
     (!al_truthy(xac_a64_target_p(opts))) &&
     (!al_truthy(xac_apple_target_p(opts))) &&
+    (!al_truthy(xac_android_target_p(opts))) &&
     (!al_truthy(xac_windows_target_p(opts))) &&
     (!al_truthy(xac_wasm_target_p(opts)))) {
-    return al_cat("-g is not supported for --target ", al_get(opts, "target"), " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
+    return al_cat("-g is not supported for --target ", al_get(opts, "target"), " yet (x86-64/AArch64 Linux & Android, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
   } else if (xac_apple_debug_link_p(opts) && (!xac_apple_link_host_ok_p())) {
     return al_cat("-g with ", [&]() -> AlVal {
       if (!(al_is_null(al_get(opts, "link-shared")))) {
