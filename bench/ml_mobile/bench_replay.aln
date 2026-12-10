@@ -11,7 +11,7 @@
   (import result :as res)
   (export FullReplay fullreplay-verdict fullreplay-qual fullreplay-cited-shas fullreplay-jobj
           lookup-gov-qrec replay-step1-quality replay-delegate-for-row
-          eval-full-verdict build-canonical-verdict-jobj)
+          eval-full-verdict build-canonical-verdict-jobj build-repair-invalidated-verdict-jobj)
 
   ;; Complete deterministic verdict replay output (VerdictResult + QualOutcome + cited quality shas + canonical JObj).
   (struct FullReplay
@@ -534,6 +534,40 @@
       (match cid-opt
         ((res/None) m3)
         ((res/Some cid) (put m3 "headline_cohort_id" (bj/JStr cid))))))
+
+  ;; Build exact canonical Domain 2 projection for a repair-invalidated session verdict (BP-26):
+  ;; verdict="insufficient", verdict_qualifier="repair-invalidated", ALL numeric/derived fields null, zero extra keys.
+  (def build-repair-invalidated-verdict-jobj ((aid str) (crid str) (metric str) (sid str) (cid str))
+    -> bj/JObjMap
+    (let* ((m0 (put (put (put (put (put (put (map)
+                 "metric" (bj/JStr metric))
+                 "ampk_row_id" (bj/JStr aid))
+                 "comparator_row_id" (bj/JStr crid))
+                 "session_id" (bj/JStr sid))
+                 "headline_cohort_id" (bj/JStr cid))
+                 "verdict" (bj/JStr "insufficient")))
+           (m1 (put (put (put (put (put (put m0
+                 "verdict_qualifier" (bj/JStr "repair-invalidated"))
+                 "win_ratio" (bj/JNull))
+                 "loss_ratio" (bj/JNull))
+                 "unadjusted_ratio" (bj/JNull))
+                 "win_band" (bj/JNull))
+                 "loss_band" (bj/JNull)))
+           (m2 (put (put (put (put (put (put m1
+                 "ci_method" (bj/JNull))
+                 "ci_k" (bj/JNull))
+                 "paging_triggered_arm" (bj/JNull))
+                 "paging_measured" (bj/JNull))
+                 "placement_mismatched" (bj/JNull))
+                 "top1_nnt_diff" (bj/JNull)))
+           (m3 (put (put (put (put (put (put m2
+                 "delta_nll" (bj/JNull))
+                 "max_excerpt_delta_nll" (bj/JNull))
+                 "max_pos_nll_diff" (bj/JNull))
+                 "max_prompt_nll_diff" (bj/JNull))
+                 "val_a" (bj/JNull))
+                 "val_c" (bj/JNull))))
+      (put m3 "unit" (bj/JNull))))
 
   ;; Execute complete end-to-end Steps 0 -> 1 -> 2 -> 3 verdict replay (zero bypass booleans!).
   (def eval-full-verdict ((arow bj/JObjMap) (crow bj/JObjMap) (metric str) (cid-opt (res/Option str))

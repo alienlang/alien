@@ -90,6 +90,7 @@
            (list "w7_kernels:")))
     ((equal id "bench_protocol")
      (list (list "bench_protocol pure modules") (list "bench_protocol on-disk")
+           (list "bench_protocol ci git-history" "bench_protocol git history")
            (list "bench_protocol pairing") (list "bench_protocol quality gates")
            (list "bench_protocol stats") (list "bench_protocol paging")
            (list "bench_protocol:")))
