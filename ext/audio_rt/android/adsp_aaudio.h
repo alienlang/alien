@@ -72,6 +72,7 @@ struct adsp_aa_ctx {
   uint32_t h_max;
   uint32_t speaker_chans;
   uint32_t input_chans;
+  uint32_t output_chans;
   uint32_t has_validity_bus;
 
   /* Kernel & slab state (touched ONLY while holding gate ownership bit B, or before adsp_gate_open). */

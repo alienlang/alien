@@ -52,9 +52,15 @@ class OboeComparatorCallback
     if (alien_ctx_ != nullptr) {
       return adsp_aa_data_callback_ex(alien_ctx_, in_inter_opt, audio_data, num_frames);
     }
-    if (!cpp_fn_ || !cpp_gate_) return cpp_stop_with_teardown();
+    ADSP_RT_SCOPE_ENTER();
+    if (!cpp_fn_ || !cpp_gate_ || cpp_h_max_ == 0u || cpp_h_max_ > 65536u ||
+        cpp_chans_ == 0u || cpp_chans_ > ADSP_AA_MAX_CHANS) {
+      ADSP_RT_SCOPE_LEAVE();
+      return cpp_stop_with_teardown();
+    }
     if (!adsp_gate_is_ready(cpp_gate_)) {
       if (cpp_stats_) adsp_stat_inc(&cpp_stats_->callbacks_rejected_unready);
+      ADSP_RT_SCOPE_LEAVE();
       return cpp_stop_with_teardown();
     }
     int oversized = (num_frames < 0 || (uint32_t)num_frames > cpp_h_max_) ? 1 : 0;
@@ -68,6 +74,7 @@ class OboeComparatorCallback
         if (oversized) adsp_stat_inc(&cpp_stats_->callbacks_oversized);
         else if (bad_buf) adsp_stat_inc(&cpp_stats_->callbacks_bad_buffers);
       }
+      ADSP_RT_SCOPE_LEAVE();
       return cpp_stop_with_teardown();
     }
     if (d == ADSP_GATE_CLOSED) {
@@ -77,12 +84,15 @@ class OboeComparatorCallback
           if (oversized) adsp_stat_inc(&cpp_stats_->callbacks_oversized);
           else adsp_stat_inc(&cpp_stats_->callbacks_bad_buffers);
         }
+        ADSP_RT_SCOPE_LEAVE();
         return cpp_stop_with_teardown();
       }
       if (num_frames > 0) {
         float *dst = static_cast<float *>(audio_data);
-        for (uint32_t i = 0u; i < (uint32_t)num_frames * cpp_chans_; i++) dst[i] = 0.0f;
+        size_t total = static_cast<size_t>(static_cast<uint32_t>(num_frames)) * static_cast<size_t>(cpp_chans_);
+        for (size_t i = 0u; i < total; i++) dst[i] = 0.0f;
       }
+      ADSP_RT_SCOPE_LEAVE();
       return ADSP_AA_CONTINUE;
     }
     if (cpp_stats_) adsp_stat_inc(&cpp_stats_->callbacks_admitted);
@@ -93,12 +103,14 @@ class OboeComparatorCallback
       }
       adsp_gate_mark_gap(cpp_gate_);
       adsp_gate_exit(cpp_gate_);
+      ADSP_RT_SCOPE_LEAVE();
       return cpp_stop_with_teardown();
     }
     /* Zero-frame callback has no frame 0: restore GAP if taken (L5, section 8.6). */
     if (num_frames == 0) {
       if (gap) adsp_gate_mark_gap(cpp_gate_);
       adsp_gate_exit(cpp_gate_);
+      ADSP_RT_SCOPE_LEAVE();
       return ADSP_AA_CONTINUE;
     }
     if (cpp_stats_) {
@@ -106,15 +118,17 @@ class OboeComparatorCallback
       if (gap) adsp_stat_inc(&cpp_stats_->gap_frames_marked);
     }
     int32_t rc = cpp_fn_(cpp_user_, static_cast<float *>(audio_data), cpp_chans_, (uint32_t)num_frames);
-    if (rc < 0) {
+    if (rc != ADSP_OK) {
       float *dst = static_cast<float *>(audio_data);
-      for (uint32_t i = 0u; i < (uint32_t)num_frames * cpp_chans_; i++) dst[i] = 0.0f;
+      size_t total = static_cast<size_t>(static_cast<uint32_t>(num_frames)) * static_cast<size_t>(cpp_chans_);
+      for (size_t i = 0u; i < total; i++) dst[i] = 0.0f;
       adsp_gate_mark_gap(cpp_gate_);
       if (cpp_stats_) adsp_stat_inc(&cpp_stats_->chunk_errors);
     } else if (cpp_stats_) {
       adsp_stat_add(&cpp_stats_->frames_rendered, (uint64_t)num_frames);
     }
     adsp_gate_exit(cpp_gate_);
+    ADSP_RT_SCOPE_LEAVE();
     return ADSP_AA_CONTINUE;
   }
 
