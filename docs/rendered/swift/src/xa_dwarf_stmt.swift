@@ -823,13 +823,14 @@ func xaDwsX64CkptEnd(_ insts: Any?, _ n: Any?, _ st: Any?) -> Any? {
 
 /// `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 /// first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+/// Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 func xaDwsX64Assign(_ pos: Any?, _ ks: Any?, _ w: Any?, _ acc: Any?) -> Any? {
     if (ks == nil || !pairp(pos)) {
         return acc
     } else if pos == nth(w, ks.0) {
         return xaDwsX64Assign(pos, ks.1, w, acc)
     } else {
-        return xaDwsX64Assign(pos.1, ks, w, ((pos.0, (nth(2, ks.0), nth(3, ks.0))), acc))
+        return xaDwsX64Assign(pos.1, ks, w, ((pos.0, (nth(2, ks.0), (w == 0 ? nth(3, ks.0) : nil))), acc))
     }
 }
 
@@ -1153,17 +1154,22 @@ func xaDwsMkStmtLbl(_ fl: Any?, _ k: Any?, _ src: Any?, _ inlCtx: Any?) -> Any? 
 }
 
 /// Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-func xaDwsEmitLabels(_ pairs: Any?, _ fl: Any?, _ cur: Any?, _ k: Any?, _ seq: Any?, _ svM: Any?, _ inlCtx: Any?, _ a64: Any?, _ acc: Any?) -> Any? {
+/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+/// or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+func xaDwsEmitLabels(_ pairs: Any?, _ fl: Any?, _ cur: Any?, _ k: Any?, _ seq: Any?, _ svM: Any?, _ inlCtx: Any?, _ a64: Any?, _ afterNf: Any?, _ acc: Any?) -> Any? {
     if pairs == nil {
         return (reverse(acc), inlCtx)
     } else {
         let p = pairs.0
         let ins = p.0
         let info = p.1
+        let isNon = (a64 != nil ? xaDwsA64NonInsP(ins) : (!pairp(ins) || ins.0 == 0))
         let src0 = (pairp(info) ? info.0 : nil)
         let curCh = xaDwsSrcChain(cur)
-        let src = ((pairp(info) && src0 == nil && pairp(curCh)) ? nth(1, curCh.0) : src0)
+        let closeInl = (!(isNon != nil) &&
+            pairp(curCh) &&
+            ((pairp(info) && src0 == nil) || (afterNf != nil && info == nil)))
+        let src = (closeInl != nil ? nth(1, curCh.0) : src0)
         let skipPre = (!(a64 != nil) && pairp(ins) && ins.0 == 150)
         let emitS = (!(skipPre != nil) && src != nil && !(src == cur))
         let sr = (emitS != nil ? xaDwsMkStmtLbl(fl, k, src, inlCtx) : nil)
@@ -1171,10 +1177,22 @@ func xaDwsEmitLabels(_ pairs: Any?, _ fl: Any?, _ cur: Any?, _ k: Any?, _ seq: A
         let inl1 = (emitS != nil ? sr.1 : inlCtx)
         let cur1 = (emitS != nil ? src : cur)
         let k1 = (emitS != nil ? k + 1 : k)
-        let vidxs = ((svM == nil || xaDwsNofallIrP(ins, a64) != nil) ? nil : svM[seq])
+        let nfP = (!(isNon != nil) && xaDwsNofallIrP(ins, a64) != nil)
+        let vidxs = ((svM == nil || nfP != nil) ? nil : svM[seq])
         let next150 = (!(a64 != nil) && pairp(pairs.1) && pairp(pairs.1.0.0) && pairs.1.0.0.0 == 150)
         let acc2 = ((pairp(vidxs) && !(next150 != nil)) ? xaDwsEmitVsLbls(vidxs, fl, a64, acc1) : acc1)
-        return xaDwsEmitLabels(pairs.1, fl, cur1, k1, seq + 1, svM, inl1, a64, acc2)
+        return xaDwsEmitLabels(
+            pairs.1,
+            fl,
+            cur1,
+            k1,
+            seq + 1,
+            svM,
+            inl1,
+            a64,
+            (isNon != nil ? afterNf : nfP),
+            acc2
+        )
     }
 }
 
@@ -1213,7 +1231,7 @@ func xaDwsX64FinishFn(_ ir: Any?, _ dm: Any?, _ fnLbl: Any?, _ airLFn: Any?, _ l
         let mr = xaDwsMatchIr(ir.1, dm, vm, nil, 0, nil, [:])
         let svM = (vm == nil ? nil : xaDwsSeqVars(mapKeys(vm), vm, mr.1, [:]))
         let inl0 = (Int64(d.count) > 3 ? d[3] : [1, [:], [:]])
-        let er = xaDwsEmitLabels(mr.0, fl, nil, 0, 0, svM, inl0, nil, nil)
+        let er = xaDwsEmitLabels(mr.0, fl, nil, 0, 0, svM, inl0, nil, nil, nil)
         let flm0 = (Int64(d.count) > 4 ? d[4] : [:])
         let flm1 = (rlocs == nil ? flm0 : flm0.merging([fl: rlocs]) { _, new in new })
         let cmod1 = xaCmodUpd(cmod, _dbg, [d[0], d[1], nil, er.1, flm1])
@@ -1257,7 +1275,7 @@ func xaDwsA64FinishFn(_ ir: Any?, _ dmCmod: Any?, _ fnLbl: Any?, _ airLFn: Any?,
         let mr = xaDwsMatchIr(ir.1, dm, vm, true, 0, nil, [:])
         let svM = (vm == nil ? nil : xaDwsSeqVars(mapKeys(vm), vm, mr.1, [:]))
         let inl0 = (Int64(d.count) > 3 ? d[3] : [1, [:], [:]])
-        let er = xaDwsEmitLabels(mr.0, fl, nil, 0, 0, svM, inl0, true, nil)
+        let er = xaDwsEmitLabels(mr.0, fl, nil, 0, 0, svM, inl0, true, nil, nil)
         let flm0 = (Int64(d.count) > 4 ? d[4] : [:])
         let flm1 = (rlocs == nil ? flm0 : flm0.merging([fl: rlocs]) { _, new in new })
         let cmod1 = xaCmodUpd(cmod, _dbg, [d[0], d[1], nil, er.1, flm1])

@@ -239,7 +239,12 @@ func xarT21aTestRun(_ td: Any?) -> Bool {
     let txtOk = xarT21aTextOk(py, js, ts, rs, go, cpp, sw, kt, erl)
     let cmpOk = (xarT21aHasAll(csrc, ["(newtype UserId i64)", "(make-userid 20)", "(userid-val a)"]) &&
         xarT21aHasAll(cast, ["(newtype userid i64)", "(make-userid 20)", "(userid-val a)"]))
-    let thOk = xarThreadBadHeadP("newtype")
+    let thOk = (xarThreadBadHeadP("newtype") != nil &&
+        xarThreadBadHeadP("pack-dyn") != nil &&
+        xarThreadBadHeadP("quasiquote") != nil &&
+        xarThreadBadHeadP("unquote") != nil &&
+        xarThreadBadHeadP("unquote-splicing") != nil &&
+        xarThreadBadHeadP("defmacro") != nil)
     let pyOk = xarStRunPy(td, "t21a py", py, "print(run_nt())", "42")
     let jsOk = xarStRunJs(td, "t21a js", js, "console.log(runNt().toString());", "42")
     let tsOk = xarT21aCheckTsc(td, "t21a_nt", ts)

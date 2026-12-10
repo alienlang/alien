@@ -943,6 +943,7 @@ export function xaDwsX64CkptEnd(insts: unknown, n: unknown, st: unknown): unknow
 /**
  * `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
  * first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+ * Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
  */
 export function xaDwsX64Assign(pos: unknown, ks: unknown, w: unknown, acc: unknown): unknown {
   if (((ks === null) || (!pairp(pos)))) {
@@ -950,7 +951,7 @@ export function xaDwsX64Assign(pos: unknown, ks: unknown, w: unknown, acc: unkno
   } else if (al_eq(pos, nth(w, head(ks)))) {
     return xaDwsX64Assign(pos, tail(ks), w, acc);
   } else {
-    return xaDwsX64Assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2n, head(ks)), nth(3n, head(ks)))), acc));
+    return xaDwsX64Assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2n, head(ks)), ((w === 0n) ? nth(3n, head(ks)) : null))), acc));
   }
 }
 
@@ -1268,18 +1269,33 @@ export function xaDwsMkStmtLbl(fl: unknown, k: unknown, src: unknown, inlCtx: un
 
 /**
  * Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
- * after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
+ * after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+ * or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
  */
-export function xaDwsEmitLabels(pairs: unknown, fl: unknown, cur: unknown, k: unknown, seq: unknown, svM: unknown, inlCtx: unknown, a64: unknown, acc: unknown): unknown {
+export function xaDwsEmitLabels(pairs: unknown, fl: unknown, cur: unknown, k: unknown, seq: unknown, svM: unknown, inlCtx: unknown, a64: unknown, afterNf: unknown, acc: unknown): unknown {
   if ((pairs === null)) {
     return cons(reverse(acc), inlCtx);
   } else {
     const p = head(pairs);
     const ins = head(p);
     const info = tail(p);
+    const isNon = (al_truthy(a64) ? xaDwsA64NonInsP(ins) : (al_bool((!pairp(ins))) || al_eq(head(ins), 0n)));
     const src0 = (pairp(info) ? head(info) : null);
     const curCh = xaDwsSrcChain(cur);
-    const src = ((pairp(info) && (src0 === null) && pairp(curCh)) ? nth(1n, head(curCh)) : src0);
+    const closeInl = (
+      (!al_truthy(isNon))
+        ? (
+          pairp(curCh)
+            ? (
+              (pairp(info) && (src0 === null))
+                ? true
+                : (al_truthy(afterNf) ? al_bool((info === null)) : null)
+            )
+            : null
+        )
+        : null
+    );
+    const src = (al_truthy(closeInl) ? nth(1n, head(curCh)) : src0);
     const skipPre = (al_bool((!al_truthy(a64))) && (pairp(ins) && al_eq(head(ins), 150n)));
     const emitS = (
       al_bool((!al_truthy(skipPre))) &&
@@ -1294,7 +1310,8 @@ export function xaDwsEmitLabels(pairs: unknown, fl: unknown, cur: unknown, k: un
     const inl1 = (al_truthy(emitS) ? tail(sr) : inlCtx);
     const cur1 = (al_truthy(emitS) ? src : cur);
     const k1 = (al_truthy(emitS) ? al_wrap((k + 1n)) : k);
-    const vidxs = (((svM === null) || al_truthy(xaDwsNofallIrP(ins, a64))) ? null : (svM.get(seq) ?? null));
+    const nfP = ((!al_truthy(isNon)) ? xaDwsNofallIrP(ins, a64) : null);
+    const vidxs = (((svM === null) || al_truthy(nfP)) ? null : (svM.get(seq) ?? null));
     const next150 = (
       al_bool((!al_truthy(a64))) &&
       (
@@ -1303,7 +1320,7 @@ export function xaDwsEmitLabels(pairs: unknown, fl: unknown, cur: unknown, k: un
       )
     );
     const acc2 = ((pairp(vidxs) && (!al_truthy(next150))) ? xaDwsEmitVsLbls(vidxs, fl, a64, acc1) : acc1);
-    return xaDwsEmitLabels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1n)), svM, inl1, a64, acc2);
+    return xaDwsEmitLabels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1n)), svM, inl1, a64, (al_truthy(isNon) ? afterNf : nfP), acc2);
   }
 }
 
@@ -1329,7 +1346,7 @@ export function xaDwsX64FinishFn(ir: unknown, dm: unknown, fnLbl: unknown, airLF
     const mr = xaDwsMatchIr(tail(ir), dm, vm, null, 0n, null, new Map());
     const svM = ((vm === null) ? null : xaDwsSeqVars(mapKeys(vm), vm, tail(mr), new Map()));
     const inl0 = ((al_len(d) > 3n) ? al_at(d, 3n) : [1n, new Map(), new Map()]);
-    const er = xaDwsEmitLabels(head(mr), fl, null, 0n, 0n, svM, inl0, null, null);
+    const er = xaDwsEmitLabels(head(mr), fl, null, 0n, 0n, svM, inl0, null, null, null);
     const flm0 = ((al_len(d) > 4n) ? al_at(d, 4n) : new Map());
     const flm1 = ((rlocs === null) ? flm0 : mapPut(flm0, fl, rlocs));
     const cmod1 = xaCmodUpd(cmod, _dbg, [al_at(d, 0n), al_at(d, 1n), null, tail(er), flm1]);
@@ -1358,7 +1375,7 @@ export function xaDwsA64FinishFn(ir: unknown, dmCmod: unknown, fnLbl: unknown, a
     const mr = xaDwsMatchIr(tail(ir), dm, vm, true, 0n, null, new Map());
     const svM = ((vm === null) ? null : xaDwsSeqVars(mapKeys(vm), vm, tail(mr), new Map()));
     const inl0 = ((al_len(d) > 3n) ? al_at(d, 3n) : [1n, new Map(), new Map()]);
-    const er = xaDwsEmitLabels(head(mr), fl, null, 0n, 0n, svM, inl0, true, null);
+    const er = xaDwsEmitLabels(head(mr), fl, null, 0n, 0n, svM, inl0, true, null, null);
     const flm0 = ((al_len(d) > 4n) ? al_at(d, 4n) : new Map());
     const flm1 = ((rlocs === null) ? flm0 : mapPut(flm0, fl, rlocs));
     const cmod1 = xaCmodUpd(cmod, _dbg, [al_at(d, 0n), al_at(d, 1n), null, tail(er), flm1]);

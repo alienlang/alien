@@ -619,6 +619,11 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
     al_equal(hn, "case") ||
     al_equal(hn, "match") ||
     al_equal(hn, "recv-match") ||
+    al_equal(hn, "if-some") ||
+    al_equal(hn, "when-some") ||
+    al_equal(hn, "if-match") ||
+    al_equal(hn, "when-match") ||
+    al_equal(hn, "pack-dyn") ||
     al_equal(hn, "let") ||
     al_equal(hn, "let*") ||
     al_equal(hn, "par-let") ||

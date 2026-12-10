@@ -20,8 +20,10 @@ pub fn xal_t21_dyn_desugar(forms: Val, pre: Val, roots: Val) -> Val {
     if (!al_truthy(&(xat21_has_dyn_p(vec![forms])))) {
         cons(true, forms)
     } else {
-        let xf = xal_expand_thread_forms(forms);
-        xat21_dyn_desugar(xf, pre, xal_t18b_compute_reach(xf, roots))
+        xal_let_ok(
+            xf(xal_expand_thread_forms(forms))(),
+            xat21_dyn_desugar(xf, pre, xal_t18b_compute_reach(xf, roots))
+        )
     }
 }
 

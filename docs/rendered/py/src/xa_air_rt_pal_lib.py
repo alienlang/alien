@@ -3731,7 +3731,7 @@ def xa_air_rt_pal_ext_bytes_core():
                 sym("impl"),
                 [sym("static"), [sym("ret"), 4096]],
                 [
-                    sym("portable"),
+                    sym("apple"),
                     [
                         sym("let"),
                         [
@@ -3749,6 +3749,110 @@ def xa_air_rt_pal_ext_bytes_core():
                                 [sym("=="), [sym("and"), sym("pg"), [sym("-"), sym("pg"), 1]], 0]
                             ],
                             [sym("ret"), sym("pg")],
+                            [sym("ret"), 4096]
+                        ]
+                    ]
+                ],
+                [
+                    sym("android"),
+                    [
+                        sym("let"),
+                        [
+                            [
+                                sym("pg"),
+                                sym("i64"),
+                                [sym("sext"), sym("i64"), [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "getpagesize", 0]]]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym(">="), sym("pg"), 4096],
+                                [sym("=="), [sym("and"), sym("pg"), [sym("-"), sym("pg"), 1]], 0]
+                            ],
+                            [sym("ret"), sym("pg")],
+                            [sym("ret"), 4096]
+                        ]
+                    ]
+                ],
+                [sym("windows"), [sym("ret"), 4096]],
+                [
+                    sym("portable"),
+                    [
+                        sym("let"),
+                        [
+                            [sym("pth"), sym("ptr"), [sym("alloca"), 16]],
+                            [sym("ent"), sym("ptr"), [sym("alloca"), 16]],
+                            [sym("got"), sym("i64"), 0],
+                            [sym("pg"), sym("i64"), 4096]
+                        ],
+                        [sym("store"), sym("i32"), sym("pth"), 0, [sym("trunc"), sym("i32"), 1869770799]],
+                        [sym("store"), sym("i32"), sym("pth"), 4, [sym("trunc"), sym("i32"), 1702047587]],
+                        [sym("store"), sym("i32"), sym("pth"), 8, [sym("trunc"), sym("i32"), 1630496364]],
+                        [sym("store"), sym("i32"), sym("pth"), 12, [sym("trunc"), sym("i32"), 7764085]],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("afd"),
+                                    sym("i64"),
+                                    [sym("sys"), sym("openat"), -100, [sym("ptr->i64"), sym("pth")], 524288, 0]
+                                ]
+                            ],
+                            [sym("if"), [sym("<"), sym("afd"), 0], [sym("ret"), 4096]],
+                            [
+                                sym("while"),
+                                [sym("<"), sym("got"), 16],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("nr"),
+                                            sym("i64"),
+                                            [
+                                                sym("sys"),
+                                                sym("read"),
+                                                sym("afd"),
+                                                [sym("+"), [sym("ptr->i64"), sym("ent")], sym("got")],
+                                                [sym("-"), 16, sym("got")]
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("if"), [sym("=="), sym("nr"), -4], [sym("continue")]],
+                                    [sym("if"), [sym("<="), sym("nr"), 0], [sym("break")]],
+                                    [sym("set!"), sym("got"), [sym("+"), sym("got"), sym("nr")]],
+                                    [
+                                        sym("if"),
+                                        [sym("=="), sym("got"), 16],
+                                        [
+                                            sym("let"),
+                                            [[sym("at"), sym("i64"), [sym("load"), sym("i64"), sym("ent"), 0]]],
+                                            [
+                                                sym("if"),
+                                                [sym("=="), sym("at"), 6],
+                                                [sym("set!"), sym("pg"), [sym("load"), sym("i64"), sym("ent"), 8]]
+                                            ],
+                                            [
+                                                sym("if"),
+                                                [sym("and"), [sym("!="), sym("at"), 0], [sym("!="), sym("at"), 6]],
+                                                [sym("set!"), sym("got"), 0]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("sys-void"), sym("close"), sym("afd")],
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">="), sym("pg"), 4096],
+                                    [sym("<="), sym("pg"), 65536],
+                                    [sym("=="), [sym("and"), sym("pg"), [sym("-"), sym("pg"), 1]], 0]
+                                ],
+                                [sym("ret"), sym("pg")]
+                            ],
                             [sym("ret"), 4096]
                         ]
                     ]

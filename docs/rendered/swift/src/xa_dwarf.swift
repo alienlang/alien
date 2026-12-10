@@ -1500,7 +1500,7 @@ func xaDwAbstractSubs(_ callees: Any?, _ lmap: Any?, _ off: Any?, _ parts: Any?,
         return (xaDwJoin(reverse(parts)), m)
     } else {
         let nm = callees.0
-        let fl = (mapp(lmap) ? lmap[nm] : nil)
+        let fl = (mapp(lmap) ? xaDwGet2(lmap, nm, xaDwLineKey(nm)) : nil)
         let file = (pairp(fl) ? fl.0 : 1)
         let line = (pairp(fl) ? fl.1 : 1)
         let die = xaDwJoin([xaDwU8(10), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1)])
@@ -1725,7 +1725,7 @@ func xaDwCuInfo(_ fs: Any?, _ name: Any?, _ compDir: Any?, _ rangesOff: Any?, _ 
     let needBt = ((mapp(pm) && Int64(pm.count) > 0) || (mapp(vm) && Int64(vm.count) > 0))
     let bt = (needBt != nil ? xaDwBaseTypes(off0) : ("", [:]))
     let off1 = off0 + Int64(bt.0.count)
-    let callees = ((mapp(inlm) && Int64(inlm.count) > 0) ? xaDwAllInlCallees(mapKeys(inlm), inlm, [:], nil) : nil)
+    let callees = ((mapp(inlm) && Int64(inlm.count) > 0) ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, [:], nil) : nil)
     let ab = (callees == nil ? ("", [:]) : xaDwAbstractSubs(callees, lmap, off1, nil, [:]))
     let subs = xaDwSubprogramDies(fs, pm, vm, inlm, bt.1, ab.1, nil)
     let body = xaDwJoin((cu, (bt.0, (ab.0, append(subs, [xaDwU8(0)])))))

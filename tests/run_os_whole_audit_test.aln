@@ -17,6 +17,8 @@
 (import os_ui_profiles :as uprof)
 (import os_ui_caps :as caps)
 (import os_whole_access :as wc)
+(import os_whole_ceilings :as ceil)
+(import os_net_wl_profiles :as wlp)
 
 ;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -234,7 +236,7 @@
   (or (null fs)
       (and (or (not (and (pairp (car fs)) (symbolp (car (car fs))) (equal (str (car (car fs))) "import")))
                (not (null (member (str (car (cdr (car fs))))
-                                  (list "result" "str" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access" "os_whole_access"
+                                  (list "result" "str" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access" "os_whole_access" "os_whole_audit_v2"
                                         "os_whole_ceilings" "os_access_profiles" "os_access_cert" "os_net_profiles" "os_net_url" "os_ui_profiles"
                                         "os_dev_profiles" "os_dev_cert")))))
            (imports-ok (cdr fs)))))
@@ -358,6 +360,176 @@
 (def- ascii-p ((x str) (i i64)) -> bool
   (or (fx>= i (len x)) (and (fx< (byte x i) 128) (ascii-p x (fx+ i 1)))))
 
+;; Build one AOSW2 consistency manifest text for V2 negative/positive auditor probes.
+(def- mk-aosw2 ((tier i64) (binds str) (v2-body str) (apps str)) -> str
+  (cat "(aosw2 (version 2) (mode consistency) (tier-code " (str tier) ") (live (boot 1) (os-svn 1) (arch-bit 1))\n"
+       (if (equal binds "") "" (cat "  (bind " binds ")\n"))
+       v2-body "\n" apps ")\n"))
+
+;; Minimal valid app row (dom 6, alien-pic) for AOSW2 probes.
+(def- aosw2-app6 ((extra-caps str) (extra-ceils str)) -> str
+  (cat "  (app (name \"alien-pic\") (dom 6) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps " extra-caps ") (ceil " extra-ceils "))\n"))
+
+;; Minimal vaultd (dom 18) and alien-key (dom 19) app rows for AOSW2 Vault probes.
+(def- aosw2-vault-apps ((extra18-caps str) (extra18-ceils str) (extra19-caps str)) -> str
+  (cat "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps (fs (id 1) (kind 0) (space 4) (ops 63) (types 4095) (sinks 1) (meta 0) (flags 0) (max-cls 3)) " extra18-caps ")\n"
+       "    (ceil (fs (space 4) (kinds 1) (ops 63) (types 4095) (sinks 1) (meta 0) (max-cls 3) (req-flags 0)) " extra18-ceils "))\n"
+       "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps " extra19-caps ") (ceil ))\n"))
+
+;; Minimal wireless driver (dom 42) app row for AOSW2 Wireless probes.
+(def- aosw2-wldrv-app ((extra-caps str)) -> str
+  (cat "  (app (name \"wl_drv\") (dom 42) (trust-class 1) (untrusted 0) (holder 3)\n"
+       "    (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)\n"
+       "            (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15))\n"
+       "    (caps " extra-caps ") (ceil ))\n"))
+
+;; Run one AOSW2 manifest text through tools/os_whole_audit.aln and verify expected exit code & error substring.
+(def- run-v2-probe ((root str) (tdir str) (name str) (txt str) (extra-args (list str))
+                    (want-rc i64) (want-sub str) (ok bool)) -> bool (!io !fs !exec !try)
+  (let* ((p (sh/path-join tdir (cat name ".aosw2")))
+         (_ (write-file p txt))
+         (r (audit root (append (list "--manifest" p) extra-args)))
+         (out (at r 1))
+         (pass (and (fx= (at r 0) want-rc) (or (equal want-sub "") (s/contains out want-sub)))))
+    (chk pass (cat "AOSW2 probe " name " (rc=" (str (at r 0)) " want=" (str want-rc) " sub=" want-sub "): " out) ok)))
+
+;; Verify zero transitive crypto imports in tools/os_whole_audit.aln -> lib/os_whole_audit_v2.aln.
+(def- check-audit-zero-crypto ((root str) (ok bool)) -> bool (!io !fs-ro !try)
+  (let* ((f1 (read-file (sh/path-join root "tools/os_whole_audit.aln")))
+         (f2 (read-file (sh/path-join root "lib/os_whole_audit_v2.aln")))
+         (f3 (read-file (sh/path-join root "lib/os_vault_profiles.aln")))
+         (bad (or (s/contains f1 "(import crypto") (s/contains f1 "(import os_net_wl_profiles")
+                  (s/contains f2 "(import crypto") (s/contains f2 "(import os_net_wl_profiles")
+                  (s/contains f3 "(import crypto"))))
+    (chk (not bad) "tools/os_whole_audit.aln & lib/os_whole_audit_v2.aln have zero crypto/os_net_wl_profiles imports" ok)))
+
+;; Comprehensive AOSW2 positive & negative manifest probes + AOSWL1 digest parity + zero-crypto check.
+(def- test-aosw2-probes ((root str)) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "os_whole_aosw2_probes")))
+    (if (null tdir)
+      (chk nil "temporary directory for AOSW2 probes" t)
+      (let* ((dig-wl (let ((r (wlp/os-wl-policy-encode (wlp/os-wl-demo-policy-t3-wlan))))
+                       (if (res/ok-p r) (wlp/os-wl-policy-digest-hex (res/ok-val r)) "")))
+             (dig-vp "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7")
+             (ok (chk (equal (ceil/os-whole-aoswl1-t3hw-digest) dig-wl)
+                      "os-whole-aoswl1-t3hw-digest matches os_net_wl_profiles byte-for-byte" t))
+             (ok (check-audit-zero-crypto root ok))
+             (r-req (audit root (list "--manifest" (sh/path-join root "tests/fixtures/os_whole/base.aosw1") "--require-v2")))
+             (ok (chk (and (fx= (at r-req 0) 1) (s/contains (at r-req 1) "--require-v2 rejects AOSW1"))
+                      "--require-v2 rejects AOSW1 manifest" ok))
+             (m-t1-ok (mk-aosw2 1 "" "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))" (aosw2-app6 "" "")))
+             (ok (run-v2-probe root tdir "t1_ok" m-t1-ok (list "--require-v2") 0 "" ok))
+             (m-t3hw-ok (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                                  (cat "  (wl-profile (wl-flags 1))\n"
+                                       "  (wlcap (dom 42) (bit 262144)) (wlcap (dom 6) (bit 524288))\n"
+                                       "  (wl-driver (dom 42) (net-recv-ok 0) (single-iso-grp 1))\n"
+                                       "  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n"
+                                       "  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 6) (bit 8388608))\n"
+                                       "  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1))\n"
+                                       "  (vault-ui (dom 19))")
+                                  (cat (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" ""))))
+             (ok (run-v2-probe root tdir "t3hw_ok" m-t3hw-ok (list "--require-v2") 0 "" ok))
+             (ok (run-v2-probe root tdir "t1_wl_bad" (mk-aosw2 1 (cat "(aoswl1 \"" dig-wl "\")") "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))" (aosw2-app6 "" "")) nil 1 "ERR_WOS_WL_MATRIX" ok))
+             (ok (run-v2-probe root tdir "t3w_wl_bad" (mk-aosw2 5 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")") "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 1))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))" (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_MATRIX" ok))
+             (ok (run-v2-probe root tdir "wl_partial_ble" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 6) (bit 1048576))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_CAP" ok))
+             (ok (run-v2-probe root tdir "wl_omit_drv" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 42) (bit 262144))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-wldrv-app "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_DRIVER" ok))
+             (ok (run-v2-probe root tdir "wl_drv_fs" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 42) (bit 262144)) (wl-driver (dom 42) (net-recv-ok 0) (single-iso-grp 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-wldrv-app "(fs (id 1) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_DRIVER" ok))
+             (ok (run-v2-probe root tdir "wl_nobind" (mk-aosw2 6 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_BIND" ok))
+             (ok (run-v2-probe root tdir "vlt_t1_bad" (mk-aosw2 1 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_MATRIX" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_net" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "(net (id 1) (kind 0) (ops 1) (sinks 16) (zones 4) (schemes 1) (tls 1) (meta 0) (flags 0) (pmin 443) (pmax 443) (conns 1) (redir 0) (req 1024) (resp 1024) (flow 0) (host \"x.example\") (path \"\"))" "" ""))) nil 1 "ERR_WOS_VLT_MATRIX" ok))
+             (ok (run-v2-probe root tdir "vlt_lease_d17" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 17) (bit 8388608))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_CAP" ok))
+             (ok (run-v2-probe root tdir "vlt_lease_dev" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 6) (bit 8388608))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "(dev (id 1) (kind 0) (class 1) (ops 1) (off 0) (len 4096) (irqs 0))" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_CAP" ok))
+             (ok (run-v2-probe root tdir "vlt_sp4_dis" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))"
+                   (aosw2-app6 "(fs (id 1) (kind 0) (space 4) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 3))" "")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_sp4_other" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "(fs (id 1) (kind 0) (space 4) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 3))" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_sp1_en" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "(fs (id 2) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))" "" ""))) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_sp1_dis" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))"
+                   (cat (aosw2-app6 "" "") "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 2) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d18_kspriv" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "(ks (id 1) (classes 1) (ops 8))" "" ""))) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             (ok (run-v2-probe root tdir "vlt_d19_dev" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" "(dev (id 1) (kind 2) (class 1) (ops 8) (off 0) (len 0) (irqs 1))"))) nil 1 "ERR_WOS_VLT_UI" ok))
+             (ok (run-v2-probe root tdir "vlt_d19_dis" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))"
+                   (cat (aosw2-app6 "" "") "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 1) (kind 0) (space 1) (ops 1) (types 1) (sinks 1) (meta 0) (flags 0) (max-cls 0))) (ceil ))\n")) nil 1 "ERR_WOS_VLT_UI" ok))
+             ;; 15. Missing aosvp1 bind when vault enabled -> ERR_WOS_VLT_BIND
+             (ok (run-v2-probe root tdir "vlt_nobind" (mk-aosw2 4 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_BIND" ok))
+             ;; 16. H1: non-driver app dom 6 holding WL-RADIO (262144) -> ERR_WOS_WL_CAP
+             (ok (run-v2-probe root tdir "wl_radio_nondrv" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 6) (bit 262144)) (wl-driver (dom 6) (net-recv-ok 0) (single-iso-grp 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_CAP" ok))
+             ;; 17. M2: dom 18 Space 4 FSCAP with sinks=3 (widened beyond Root 27 SINK-LOCAL=1) -> ERR_WOS_VLT_SPACE
+             (ok (run-v2-probe root tdir "vlt_sp4_sinks3" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "")
+                        "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 1) (kind 0) (space 4) (ops 63) (types 4095) (sinks 3) (meta 0) (flags 0) (max-cls 3))) (ceil (fs (space 4) (kinds 1) (ops 63) (types 4095) (sinks 3) (meta 0) (max-cls 3) (req-flags 0))))\n"
+                        "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             ;; 18. L4: (vault-ui (dom 0)) when has_vault_mod=0 must fail ERR_WOS_VLT_UI (never confused with absent!)
+             (ok (run-v2-probe root tdir "vlt_ui_dom0" (mk-aosw2 1 ""
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 0) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vault-ui (dom 0))"
+                   (aosw2-app6 "" "")) nil 1 "ERR_WOS_VLT_UI" ok))
+             ;; 19. Opus R2 MEDIUM Trigger 1: vltcap targeting undeclared dom 70 -> ERR_WOS_VLT_CAP
+             (ok (run-v2-probe root tdir "vltcap_undecl" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304)) (vltcap (dom 70) (bit 8388608))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_VLT_CAP" ok))
+             ;; 20. Opus R2 MEDIUM Trigger 2: wl-driver + wlcap targeting undeclared dom 47 -> ERR_WOS_WL_CAP
+             (ok (run-v2-probe root tdir "wl_drv_undecl" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1)) (wlcap (dom 47) (bit 262144)) (wl-driver (dom 47) (net-recv-ok 0) (single-iso-grp 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" ""))) nil 1 "ERR_WOS_WL_CAP" ok))
+             ;; 21. Opus R2 MEDIUM Trigger 3: has_vault_mod=1 with dom 18 omitted from manifest -> ERR_WOS_VLT_SPACE
+             (ok (run-v2-probe root tdir "vlt_d18_undecl" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "")
+                        "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             ;; 22. Opus R2 L-a: dom 18 Space 4 FS-CEIL with sinks=63 (while FSCAP has sinks=1) -> ERR_WOS_VLT_SPACE
+             (ok (run-v2-probe root tdir "vlt_sp4_ceil63" (mk-aosw2 4 (cat "(aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 0))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "")
+                        "  (app (name \"vaultd\") (dom 18) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps (fs (id 1) (kind 0) (space 4) (ops 63) (types 4095) (sinks 1) (meta 0) (flags 0) (max-cls 3))) (ceil (fs (space 4) (kinds 1) (ops 63) (types 4095) (sinks 63) (meta 0) (max-cls 3) (req-flags 0))))\n"
+                        "  (app (name \"alien-key\") (dom 19) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_VLT_SPACE" ok))
+             ;; 23. Opus R2 L-b: retired/daemon dom 43 remains refused in AOSW2 (only live radio drivers 42/44/47/48 + vault 18/19 admitted)
+             (ok (run-v2-probe root tdir "v2_dom43_refused" (mk-aosw2 6 (cat "(aoswl1 \"" dig-wl "\") (aosvp1 \"" dig-vp "\")")
+                   "  (wl-profile (wl-flags 1))\n  (vault-profile (has-vault-mod 1) (has-net-grant-vaultd 0) (tpm-backed 0) (wasm-disclosed 0))\n  (vltcap (dom 18) (bit 2097152)) (vltcap (dom 19) (bit 4194304))\n  (vault-space (owner-dom 18) (space-id 4) (min-cls 3) (max-cls 3) (sinks-mask 1)) (vault-ui (dom 19))"
+                   (cat (aosw2-app6 "" "") (aosw2-vault-apps "" "" "")
+                        "  (app (name \"wl_mgr\") (dom 43) (trust-class 1) (untrusted 0) (holder 3) (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0) (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127) (install-classes 15)) (caps ) (ceil ))\n")) nil 1 "ERR_WOS_DOM" ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd0 (sh/cwd))
@@ -366,10 +538,11 @@
          (ok2 (test-trust-maps root))
          (ok3 (test-ui-formula root))
          (ok4 (test-digest-and-cert root))
-         (ok5 (test-regressions root)))
-    (if (and ok1 ok2 ok3 ok4 ok5)
+         (ok5 (test-regressions root))
+         (ok6 (test-aosw2-probes root)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6)
       (progn (print (cat "[PASS] run_os_whole_audit_test: 5 canonical tiers, " (str (len (fixtures))) " single-code fixtures, "
-                         (str (len (bad-snapshots))) " snapshot fixtures, bind join, trust maps, UI formula, digest, certificate, "
+                         (str (len (bad-snapshots))) " snapshot fixtures, AOSW2 7-subsystem probes, bind join, trust maps, UI formula, digest, certificate, "
                          "strict CLI and per-app emission OK"))
              0)
       1)))

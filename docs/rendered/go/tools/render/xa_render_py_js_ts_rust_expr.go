@@ -1792,7 +1792,32 @@ func xarThreadBadHeadP(hn any) any {
 																																																																							return alOr(
 																																																																								alEqual(hn, "map"),
 																																																																								func() any {
-																																																																									return alOr(alEqual(hn, "->>"), func() any { return xarT18BindingP(alSym(hn)) })
+																																																																									return alOr(
+																																																																										alEqual(hn, "->>"),
+																																																																										func() any {
+																																																																											return alOr(
+																																																																												alEqual(hn, "quasiquote"),
+																																																																												func() any {
+																																																																													return alOr(
+																																																																														alEqual(hn, "unquote"),
+																																																																														func() any {
+																																																																															return alOr(
+																																																																																alEqual(hn, "unquote-splicing"),
+																																																																																func() any {
+																																																																																	return alOr(
+																																																																																		alEqual(hn, "defmacro"),
+																																																																																		func() any {
+																																																																																			return alOr(alEqual(hn, "pack-dyn"), func() any { return xarT18BindingP(alSym(hn)) })
+																																																																																		},
+																																																																																	)
+																																																																																},
+																																																																															)
+																																																																														},
+																																																																													)
+																																																																												},
+																																																																											)
+																																																																										},
+																																																																									)
 																																																																								},
 																																																																							)
 																																																																						},

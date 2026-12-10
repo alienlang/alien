@@ -450,7 +450,7 @@ function xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base, uext) {
   const cuOff1 = al_wrap((cuOff0 + al_len(head(bt))));
   const callees = (
     (mapp(inlm) && (al_len(inlm) > 0n))
-      ? xaDwAllInlCallees(mapKeys(inlm), inlm, new Map(), null)
+      ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, new Map(), null)
       : null
   );
   const ab = (
@@ -1136,7 +1136,7 @@ function xaDwoMCuInfo(fs, name, compDir, rangesOff, lineOff, base, rel1, uext) {
   const cuOff1 = al_wrap((cuOff0 + al_len(head(bt))));
   const callees = (
     (mapp(inlm) && (al_len(inlm) > 0n))
-      ? xaDwAllInlCallees(mapKeys(inlm), inlm, new Map(), null)
+      ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, new Map(), null)
       : null
   );
   const ab = (
