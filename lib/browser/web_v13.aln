@@ -10,7 +10,7 @@
           abslayer-box-start abslayer-box-end
           v13-sel-match-compound?
           v13-extract-pseudo-content v13-collect-pseudo-rules v13-match-pseudo-text v13-match-pseudo-text-at v13-pos-in-ids
-          v13-clamp-zindex v13-parse-zindex v13-sort-layers-by-z v13-anchor-abs-rect v13-in-abs? v13-shift-abs
+          v13-clamp-zindex v13-parse-zindex v13-sort-layers-by-z v13-anchor-abs-rect v13-in-abs? v13-in-nested-abs? v13-shift-abs
           v13-textarea-apply-key v13-textarea-wrap-lines v13-focus-next-idx v13-pwd-val-key v13-has-scripts?
           v13-parse-white-space v13-parse-text-decoration)
 
@@ -594,6 +594,17 @@
           t
           (v13-in-abs? al (fx+ k 1) na i)))))
 
+  ;; True when box index `i` falls inside a nested child AbsLayer within parent `self-k` (`[b0, b1)`), including identical-range children.
+  (def v13-in-nested-abs? ((al (vec AbsLayer)) (k i64) (na i64) (self-k i64) (b0 i64) (b1 i64) (i i64)) -> bool
+    (if (fx>= k na)
+      nil
+      (let* ((c (at al k)) (cb0 (abslayer-box-start c)) (cb1 (abslayer-box-end c)))
+        (if (and (not (fx= k self-k)) (fx>= cb0 b0) (fx<= cb1 b1)
+                 (or (fx> cb0 b0) (fx< cb1 b1) (fx> (abslayer-idx c) (abslayer-idx (at al self-k))))
+                 (fx>= i cb0) (fx< i cb1))
+          t
+          (v13-in-nested-abs? al (fx+ k 1) na self-k b0 b1 i)))))
+
   ;; Shift `AbsLayer` box ranges starting at or after `n0` by `+k` when decoration boxes are inserted under children.
   (def v13-shift-abs ((al (list AbsLayer)) (n0 i64) (k i64) (acc (list AbsLayer))) -> (list AbsLayer)
     (if (null al)
@@ -635,20 +646,50 @@
                     (ci-at? s i gt "onchange=" 0 9) (ci-at? s i gt "onkeydown=" 0 10))) t)
           (t (tag-has-on-attr? s (fx+ i 1) gt))))))
 
-  ;; O(n) scan over html[i, n) for `<script` tags or inline event attributes (skipping `<!--...-->` comments).
+  ;; Skip past HTML5 comment starting at `lt` (`<!--`), handling abrupt `<!-->` and `<!--->` closes as well as `-->`.
+  (def- skip-html-comment ((s str) (lt i64) (n i64)) -> i64
+    (let ((j (fx+ lt 4)))
+      (cond
+        ((and (fx< j n) (fx= (byte s j) 62)) (fx+ j 1))
+        ((and (fx< (fx+ j 1) n) (fx= (byte s j) 45) (fx= (byte s (fx+ j 1)) 62)) (fx+ j 2))
+        (t (let ((ce (string-find s "-->" j))) (if (fx< ce 0) n (fx+ ce 3)))))))
+
+  ;; Find the `>` closing an opening tag from `i` in `s[0, n)` with the HTML5 start-tag states, so a quote opens a
+  ;; value only in the before-attribute-value state (`alt=Bob's` and `a"b=1` stay literal). `st`: 5 tag name,
+  ;; 0 before attribute name, 3 attribute name, 4 after attribute name, 1 before attribute value, 2 unquoted value.
+  (def- find-open-tag-gt ((s str) (i i64) (n i64) (st i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let* ((b (byte s i)) (ws (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13))))
+        (cond
+          ((fx= b 62) i)
+          ((fx= st 1)
+           (cond (ws (find-open-tag-gt s (fx+ i 1) n 1))
+                 ((or (fx= b 34) (fx= b 39))
+                  (let ((q2 (bytes-find-byte s (fx+ i 1) b))) (if (fx< q2 0) -1 (find-open-tag-gt s (fx+ q2 1) n 0))))
+                 (t (find-open-tag-gt s (fx+ i 1) n 2))))
+          ((fx= st 2) (find-open-tag-gt s (fx+ i 1) n (if ws 0 2)))
+          ((fx= st 5) (find-open-tag-gt s (fx+ i 1) n (if (or ws (fx= b 47)) 0 5)))
+          ((fx= st 3) (find-open-tag-gt s (fx+ i 1) n (cond (ws 4) ((fx= b 47) 0) ((fx= b 61) 1) (t 3))))
+          ((fx= st 4) (find-open-tag-gt s (fx+ i 1) n (cond (ws 4) ((fx= b 47) 0) ((fx= b 61) 1) (t 3))))
+          (t (find-open-tag-gt s (fx+ i 1) n (if (or ws (fx= b 47)) 0 3)))))))
+
+  ;; O(n) scan over html[i, n) for `<script` tags or inline event attributes (respecting `<!-->`/`<!--...-->` comments and quoted `>`).
   (def- has-scripts-go ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) nil
       (let ((lt (bytes-find-byte s i 60)))
         (cond
           ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) nil)
           ((and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 1)) 33) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
-           (let ((ce (string-find s "-->" (fx+ lt 4)))) (if (fx< ce 0) nil (has-scripts-go s (fx+ ce 3) n))))
+           (has-scripts-go s (skip-html-comment s lt n) n))
           ((and (ci-at? s (fx+ lt 1) n "script" 0 6)
                 (or (fx>= (fx+ lt 7) n) (let ((b (byte s (fx+ lt 7)))) (or (fx<= b 32) (fx= b 62) (fx= b 47))))) t)
-          (t (let ((gt (bytes-find-byte s (fx+ lt 1) 62)))
-               (cond ((fx< gt 0) nil)
-                     ((and (fx> (fx- gt lt) 9) (tag-has-on-attr? s (fx+ lt 2) gt)) t)
-                     (t (has-scripts-go s (fx+ gt 1) n)))))))))
+          ((let ((b1 (fxor (byte s (fx+ lt 1)) 32))) (and (fx>= b1 97) (fx<= b1 122)))
+           (let ((gt (find-open-tag-gt s (fx+ lt 2) n 5)))
+             (cond ((fx< gt 0) nil)
+                   ((and (fx> (fx- gt lt) 9) (tag-has-on-attr? s (fx+ lt 2) gt)) t)
+                   (t (has-scripts-go s (fx+ gt 1) n)))))
+          (t (has-scripts-go s (fx+ lt 1) n))))))
 
   ;; O(n) check whether raw HTML contains any `<script` tag or inline onclick/oninput/onchange/onkeydown attribute.
   (def v13-has-scripts? ((html str)) -> bool
