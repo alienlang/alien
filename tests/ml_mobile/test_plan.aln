@@ -477,11 +477,12 @@
         (cons "if (!check_role_written(AMPK_ROLE_EMBEDDING_OUT, m, v0, p_max, wc))" "if (0)")
         (cons "if (!whole && !(lay == AMPK_LAYOUT_GGUF && (dt == AMPK_DT_F32 || dt == AMPK_DT_F16))) return 0;" "")
         (cons "if (ar0[i] < br1[j] && br0[j] < ar1[i] && ac0[i] < bc1[j] && bc0[j] < ac1[i]) return 1;" "if (ar0[i] < br1[j] && br0[j] < ar1[i]) return 1;")
-        (cons "if (!spans_cover_all(wc->spans, ns, need_cols)) return 0;" "if (0) return 0;")
+        (cons "if (!spans_cover_range(wc->spans, ns, prefix_hi, suffix_lo)) return 0;" "if (0) return 0;")
+        (cons "uint64_t cend = (uint64_t)c0 + (uint64_t)rb;" "uint64_t cend = (uint32_t)(c0 + rb);")
         (cons "if (prog != AMPK_PROG_STEP && (r1 != rN || (r1 != 1u && r1 != tsrc))) return 0;" "if (0) return 0;")
         (cons "if (im < ps || i0 < 1u || i0 > grid || (i0 != tsrc && i0 + 1u != tsrc)) return 0;" "if (i0 < 1u || i0 > tsrc) return 0;")
         (cons "uint32_t need_samples = (i0 - 1u) * 160u + 400u;" "uint32_t need_samples = 400u;")
-        (cons "bs->stride != bs->max_row_end)" "0)")))
+        (cons "(bs->row_end_ovf || bs->stride != bs->max_row_end))" "0)")))
 
 ;; Shared block-geometry mutation in ext/ml_mobile/ampk_internal.h exercised by tensor_rows in ampk_plan.c.
 (def- internal-mutations () -> (list (pair str str))

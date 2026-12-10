@@ -404,9 +404,18 @@
   ;; Widen raw bytes of dtype dt ("F32", "F16" or "BF16") to little-endian F32 bytes, failing naming `name`.
   (def st-widen-f32 ((name str) (dt str) (raw str)) -> (pair bool (pair str str))
     (cond
-      ((equal dt "F32") (cons t (cons "" raw)))
-      ((equal dt "F16") (cons t (cons "" (f16-to-f32 raw 0 (len raw) nil))))
-      ((equal dt "BF16") (cons t (cons "" (bf16-to-f32 raw 0 (len raw) nil))))
+      ((equal dt "F32")
+       (if (fx= (fxand (len raw) 3) 0)
+         (cons t (cons "" raw))
+         (cons nil (cons (cat "misaligned safetensors F32 byte length for tensor: " name) ""))))
+      ((equal dt "F16")
+       (if (fx= (fxand (len raw) 1) 0)
+         (cons t (cons "" (f16-to-f32 raw 0 (len raw) nil)))
+         (cons nil (cons (cat "misaligned safetensors F16 byte length for tensor: " name) ""))))
+      ((equal dt "BF16")
+       (if (fx= (fxand (len raw) 1) 0)
+         (cons t (cons "" (bf16-to-f32 raw 0 (len raw) nil)))
+         (cons nil (cons (cat "misaligned safetensors BF16 byte length for tensor: " name) ""))))
       (t (cons nil (cons (cat "unsupported safetensors dtype " (cat dt (cat " for tensor: " name))) "")))))
 
   ;; Read tensor t as little-endian F32 bytes through fetch: (ok . (err . bytes)); F16 and BF16 widen exactly and
@@ -506,10 +515,10 @@
 
   ;; ---- F16 narrowing and the GGUF reference Q8_0 quantizer ----
 
-  ;; F32 bytes narrowed to F16 (round to nearest even): (ok . bytes), nil when a value overflows binary16 or
-  ;; is not finite.
+  ;; F32 bytes narrowed to F16 (round to nearest even): (ok . bytes), nil when byte length is not a multiple of 4
+  ;; or a value overflows binary16 or is not finite.
   (def f32-bytes-to-f16 ((s str)) -> (pair bool str)
-    (f16-narrow s 0 (len s) nil))
+    (if (not (fx= (fxand (len s) 3) 0)) (cons nil "") (f16-narrow s 0 (len s) nil)))
 
   ;; Loop of f32-bytes-to-f16.
   (def- f16-narrow ((s str) (i i64) (n i64) (acc (list str))) -> (pair bool str)
