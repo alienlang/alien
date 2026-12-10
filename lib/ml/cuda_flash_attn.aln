@@ -7,7 +7,7 @@
 (module ml.cuda_flash_attn
   (import ml.runtime :as rt)
   (export flash-attn-prepare! flash-attn-fwd! flash-attn-bwd!
-          flash-attn-train-fwd! flash-attn-train-bwd!)
+          flash-attn-train-fwd! flash-attn-train-bwd! flash-attn-train-bwd-accum!)
 
   ;; Sends an attention command and checks the empty success reply and request ID.
   (def- rpc! ((sess rt/RtSession) (args (list str))) -> (pair sym any) (!io !net !try)
@@ -63,4 +63,13 @@
                               (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
     (rpc! sess (append (list "FLASH_ATTN_TRAIN_BWD" (str q) (str k) (str v) (str o) (str dout)
                             (str norm) (str delta) (str dq) (str dk) (str dv))
-                       (shape-args b hq hkv sq sk d scale causal)))))
+                       (shape-args b hq hkv sq sk d scale causal))))
+
+  ;; Same as flash-attn-train-bwd!, reusing precomputed delta and accumulating directly into dq (skips prep).
+  (def flash-attn-train-bwd-accum! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (dout i64)
+                                    (norm i64) (delta i64) (dq i64) (dk i64) (dv i64)
+                                    (b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)
+                                    (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (append (list "FLASH_ATTN_TRAIN_BWD" (str q) (str k) (str v) (str o) (str dout)
+                            (str norm) (str delta) (str dq) (str dk) (str dv))
+                       (append (shape-args b hq hkv sq sk d scale causal) (list "accum"))))))

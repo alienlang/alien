@@ -23,6 +23,7 @@
 #include "rt_dist.h"
 #include "rt_cuda_sm90a_wgmma.h"
 #include "rt_cuda_flash_b128.h"
+#include "rt_cuda_flash_bwd_v2.h"
 #include "rt_cuda_flash_attn.h"
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
@@ -441,6 +442,7 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
     s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
+    s->flash_delta_ready = false;
     s->is_metal = metal_h != 0;
     s->metal_handle = metal_h;
     s->is_external = from_ext_out;
@@ -731,6 +733,7 @@ static void rt_free_slot_idx(RtState *st, int slot) {
         s->dev_ptr = 0;
     }
     s->in_use = false;
+    s->flash_delta_ready = false;
     if (s->is_kv_pool) {
         s->is_kv_pool = false;
         memset(&s->kv_meta, 0, sizeof(s->kv_meta));
