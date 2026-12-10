@@ -6,7 +6,7 @@
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.step_full
   (export
-    FullState fullstate-search fullstate-vectors fullstate-vec-tids
+    FullState make-fullstate fullstate-search fullstate-vectors fullstate-vec-tids fullstate-inc-seq
     FullStepOut fullstepout-state fullstepout-resp fullstepout-poisoned
     full-state-new full-step-msg full-step-raw full-step-raw-budget)
 
@@ -19,6 +19,7 @@
   (import db_mobile.vector :as vc)
   (import db_mobile.vector_seg :as vseg)
   (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
   (import db_mobile.step_core :as core)
   (import db_mobile.step_search :as sstep)
 
@@ -354,6 +355,9 @@
         ((and (fx= (core/corestate-phase c) (core/PHASE-POISONED))
               (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL))))
          (fail-out st (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+        ((and (ss/r2extstate-ckpt-active (core/corestate-r2 c))
+              (not (core/core-op-allowed-during-ckpt-p op body)))
+         (fail-out st (sc/STATUS-BUSY) "adms: checkpoint in progress"))
         ((fx= op (pr/OP-VECTOR-SEARCH)) (handle-vector-search st body))
         ((fx= op (pr/OP-MAINTAIN))
          (let* ((xs (sc/mv-as-list body))
