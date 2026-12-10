@@ -7,15 +7,22 @@
 #include <stddef.h>
 
 /* Architectural address map & TCR/MAIR constants.
- * Low EL0 user window [0x00400000, 0x00600000) is strictly below physical kernel RAM 0x40000000. */
+ * Low EL0 user window [0x00400000, 0x00600000) is strictly below physical kernel RAM 0x40000000.
+ * A64_BOOT_INFO_GPA lives on a dedicated 4 KiB page (0x43fff000) strictly disjoint from kernel
+ * .text/.rodata/.data/.bss ([0x40000000, __kernel_pa_end)) and DMA ([0x44000000, 0x44400000)). */
 #define A64_PHYS_MAP_BASE    0xffff000000000000ULL
 #define A64_KERNEL_VA_BASE   0xffff000040000000ULL
 #define A64_RAM_PA_BASE      0x0000000040000000ULL
-#define A64_BOOT_INFO_GPA    0x0000000040006200ULL
+#define A64_BOOT_INFO_GPA    0x0000000043fff000ULL
+#define A64_DMA_PA_BASE      0x0000000044000000ULL
+#define A64_DMA_PA_END       0x0000000044400000ULL
 #define A64_USER_VA_LO       0x0000000000400000ULL
 #define A64_USER_VA_MAX      0x0000000040000000ULL
 #define A64_U_LO             A64_USER_VA_LO
 #define A64_U_ELF_HI         0x0000000000500000ULL
+#define A64_U_HEAP_LO        0x0000000000500000ULL
+#define A64_U_HEAP_HI        0x00000000005ff000ULL
+#define A64_U_STACK_PG_VA    0x00000000005ff000ULL
 #define A64_U_HI             0x0000000000600000ULL
 
 #ifdef A64_HOST_TEST
@@ -88,10 +95,11 @@
 #define A64_FLOOR_MMIO_BASE   (A64_VIRTIO_BASE + ((uint64_t)A64_FLOOR_SLOT_IDX * A64_VIRTIO_STRIDE))
 #define A64_FLOOR_MIRROR0_SEC 0ULL
 #define A64_FLOOR_MIRROR1_SEC 8ULL
-#define A64_FLOOR_OP_READ     0ULL
-#define A64_FLOOR_OP_ADVANCE  1ULL
-#define A64_OUTCOME_CLEAN_NONE 0ULL
-#define A64_OUTCOME_COMMITTED  1ULL
+#define A64_FLOOR_OP_READ                0ULL
+#define A64_FLOOR_OP_ADVANCE             1ULL
+#define A64_OUTCOME_CLEAN_NONE           0ULL
+#define A64_OUTCOME_COMMITTED            1ULL
+#define A64_OUTCOME_ISSUED_INDETERMINATE 3ULL
 
 #define A64_PTE_F_W          1LL
 #define A64_PTE_F_X          2LL
@@ -132,6 +140,7 @@
 
 #define AOS_OK               0LL
 #define AOS_EPERM            (-1LL)
+#define AOS_EIO              (-5LL)
 #define AOS_EINVAL           (-22LL)
 #define AOS_EEXIST           (-17LL)
 #define AOS_EBUSY            (-16LL)
@@ -142,6 +151,7 @@
 
 #define ST_ND                16U
 #define A64_MAX_CPUS         4U
+#define A64_EL1_STACK_SIZE   16384ULL
 #define A64_MAX_DOM_GEN      ((1ULL << 52) - 1ULL)
 
 #define G_A64_BOOT_INFO_FLAG_CAPSTONE (1ULL << 0)
@@ -154,6 +164,8 @@
 
 #define HEALTH_LIVE          1U
 #define HEALTH_DEGRADED      2U
+#define HEALTH_ADVANCING     3U
+#define HEALTH_COMMITTED     4U
 
 #define MOVE_SLOT_FREE       0U
 #define MOVE_SLOT_RESERVED   1U
@@ -205,8 +217,18 @@ typedef struct {
   uint64_t *l3_pt;
   uint32_t move_slot_state[8];
   uint64_t move_slot_owner_gen[8];
+  uint64_t move_slot_pa[8];
+  uint64_t move_slot_va[8];
   a64_cap_entry_t caps[A64_CAP_SLOTS];
 } a64_dom_t;
+
+typedef struct {
+  uint32_t occurred;
+  uint32_t cpu_id;
+  uint64_t esr;
+  uint64_t far;
+  uint64_t elr;
+} a64_el1_fault_info_t;
 
 typedef struct {
   uint32_t loaded_slot;
@@ -222,6 +244,7 @@ typedef struct {
   uint32_t device_id;
   int32_t  owner_slot;
   uint32_t dma_quarantined;
+  uint64_t owner_gen;
   uint64_t dma_pa;
   uint64_t dma_gen;
 } a64_virtio_slot_t;
@@ -320,9 +343,11 @@ void a64_mmu_clear_dom_tables(uint32_t slot);
 int  cut1_end_locked(uint32_t slot, uint64_t expected_gen);
 int64_t a64_alloc_dom_gen(void);
 
-/* Assembly EL0/idle trampolines (entry_a64.S) */
+/* Assembly EL0/idle/shutdown trampolines (entry_a64.S) */
 void a64_enter_el0(uint64_t entry_va, uint64_t sp_el0);
 void a64_idle_el1_trampoline(void);
+void a64_el1_psci_system_off(void);
+void a64_el1_wfe_halt(void);
 
 /* GICv3 (gicv3_a64.c) */
 int  a64_gicv3_init(void);
@@ -354,6 +379,7 @@ extern int64_t hal_a64_virtio_io_admit(int64_t caller_slot, int64_t op, int64_t 
 int  a64_virtio_probe_all(void);
 int  a64_virtio_bind_blk_role(uint32_t cand_idx, uint64_t sector0_magic_le);
 int  a64_virtio_bind_all_roles(void);
+void a64_virtio_bind_owner(uint32_t slot_idx, int32_t owner_slot, uint64_t owner_gen);
 void a64_virtio_reset_and_quarantine(uint32_t slot_idx);
 int  a64_virtio_stage1_handoff_blk(void);
 int  a64_virtio_slot_quarantined(uint32_t slot_idx);
@@ -362,18 +388,22 @@ int  a64_virtio_topology_valid(void);
 int  a64_virtio_blk_read(uint32_t slot_idx, uint64_t sector, uint8_t *buf, uint32_t len);
 int  a64_virtio_blk_write(uint32_t slot_idx, uint64_t sector, const uint8_t *buf, uint32_t len);
 int  a64_virtio_blk_flush(uint32_t slot_idx);
-int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint64_t op, uint64_t a1, uint64_t a2);
+int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint32_t caller_dom_id, uint64_t caller_gen,
+                              uint64_t op, uint64_t a1, uint64_t a2);
 
 #ifdef A64_HOST_TEST
 typedef int (*a64_host_blk_fn_t)(uint32_t slot_idx, uint32_t op, uint64_t sector,
                                  uint8_t *buf, uint32_t len);
+typedef void (*a64_host_hook_fn_t)(void);
 void a64_host_virtio_install_mock(a64_host_blk_fn_t fn,
                                   const uint8_t *mmio_slots, uint32_t num_slots);
 void a64_host_virtio_inject_reset_fail(int fail);
 uint32_t a64_host_virtio_release_reset_count(void);
 void a64_host_set_boot_info(const a64_boot_info_t *bi);
+void a64_host_set_floor_pre_write_hook(a64_host_hook_fn_t hook);
 void a64_host_reset_kernel_state(void);
 int  a64_host_dom_ram_is_zero(uint32_t snap_idx);
+int  a64_host_get_snapshot(uint32_t dom_id, const uint8_t **out_elf, uint64_t *out_len);
 #endif
 
 /* Kernel syscall, capability, AOSFLR1 floor, Stage-1 & exception dispatch (kernel_a64.c) */
@@ -386,6 +416,7 @@ int64_t a64_spawn_certified_domain(uint32_t dom_id);
 int  a64_domain_reap_cut2(uint32_t slot);
 int  a64_boot_or_halt(void);
 void a64_idle_el1(void);
+void a64_el1_fatal_fault(uint64_t esr, uint64_t far, uint64_t elr);
 void a64_handle_el0_sync(a64_trap_frame_t *tf, uint64_t esr);
 void a64_handle_svc(a64_trap_frame_t *tf, uint64_t esr);
 void a64_handle_irq(a64_trap_frame_t *tf);
@@ -397,9 +428,11 @@ extern a64_spinlock_t g_sched_lock;
 extern a64_spinlock_t g_permit_lock;
 extern a64_spinlock_t g_frame_lock;
 extern uint32_t g_health_state;
+extern uint32_t g_health_dirty;
 extern uint64_t g_next_dom_gen;
 extern uint64_t g_boot_flags;
 extern uint32_t g_kernel_snapshot_valid;
 extern uint32_t g_stage1_dma_quarantined;
+extern a64_el1_fault_info_t g_el1_fatal_fault;
 
 #endif /* ALIEN_OS_UNIFIED_A64_H */
