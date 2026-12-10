@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 193 fns, 0 structs | 19 effectful]
+% [Alien pure view (erlang) | 194 fns, 0 structs | 21 effectful]
 -module(alien_mod).
 -export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots_for/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns_td_ir/8, xa_obj_x64_compile_rt_td/6, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_for/4, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/8, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps_shaken/8, xa_obj_a64_rt_tramps_opts/5, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/12, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/13, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/14, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/12, xa_obj_prep_lmod_fpc/13, xa_obj_wasm_no_simd_p/1, xa_obj_no_loop_vec_mod/1, xa_obj_no_loop_vec_fns/2, xa_obj_wasm_nosimd_check_cli/0, xa_obj_finish_isa/9, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj_opts_ir/17, xa_compile_air_obj_opts_ir_fpc/18, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_cli_verify_ir_p/0, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_cli_parse_get/2, xa_obj_cli_wasm_pages/2, xa_obj_cli_wasm_opt/3, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
 
@@ -1816,8 +1816,36 @@ xa_obj_x64_tramps_shaken(TcR15P, AndroidP, Win64P, FfiP, UsesJitP, GcRtP, Bmi2P,
         false -> Tb0
     end.
 
+%% Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
+%% inlined subroutines) when `td` carries a `-g` source description in slot 8.
+% local
+% !caps: (!fs-ro !try)
+xa_obj_emit_elf_with_dbg(Bundle, Cmod, Td) ->
+    Dbg = case ((is_list(Td) andalso Td =/= []) andalso (not al_truthy(xa_tgt_wasm_p(Td)))) of
+        true -> al_nth(8, Td);
+        false -> nil
+    end,
+    case (Dbg =:= nil orelse Dbg =:= []) of
+        true -> xa_obj_elf_emit(Bundle);
+        false ->
+            Sp = xa_dwo_split_xdbg_bundle(Bundle),
+            Obj = xa_obj_elf_emit(al_car(Sp)),
+            Tt = xa_cmod_typtbl(Cmod),
+            Extra = al_vec([
+                al_cdr(Sp),
+                xa_cmod_xcmdbg(Cmod),
+                xa_cmod_xcmfuns(Cmod),
+                case (is_list(Tt) andalso Tt =/= []) of
+                    true -> al_car(Tt);
+                    false -> nil
+                end
+            ]),
+            xa_dwarf_obj_add_ext(Obj, Dbg, Extra)
+    end.
+
 %% Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 % local
+% !caps: (!fs-ro !try)
 xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, BcloTbl, BcloRefs0, HasFfi, Cmod2, UIrs, ExpIr, CbIr, SaP, CbEnterIr, EntryIr, ExtraRoots, URefs0, ObjAlts, LinkMode) ->
     _ChkChain = case (xa_air_rt_target_chain("x86-64") =:= al_cons("static", xa_air_rt_target_chain("x86-64-linux"))) of
         true -> nil;
@@ -1951,7 +1979,7 @@ xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, B
         RtSdefs,
         RtCacc
     ),
-    xa_obj_elf_emit(Bundle).
+    xa_obj_emit_elf_with_dbg(Bundle, Modf, TgtDesc).
 
 %% Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 % !caps: (!fs-ro !try)
@@ -2235,7 +2263,7 @@ end, ObjAlts)
                                 end
                             )
                     end;
-                false -> xa_obj_elf_emit(Bundle)
+                false -> xa_obj_emit_elf_with_dbg(Bundle, Modf, TgtDesc)
             end
     end.
 
@@ -2710,7 +2738,7 @@ end, ObjAlts)
             xa_obj_a64_label_set(CodeAll, xa_obj_pair_key_set(al_cdr(al_cdr(RtSplit)), #{}))
         )
     ),
-    [CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, al_cdr(al_cdr(RtSplit))].
+    [CodeAll, DataAll, al_car(al_cdr(RtSplit)), Gdefs, al_cdr(al_cdr(RtSplit)), xa_cmod_xcmdbg(Modf)].
 
 %% Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
 xa_obj_a64_build_bundle(Ir, LibP, LibPfx, Minos, Sdk, Exts, TgtDesc) ->
@@ -2739,39 +2767,65 @@ xa_obj_a64_build_bundle(Ir, LibP, LibPfx, Minos, Sdk, Exts, TgtDesc) ->
 %% Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 % !caps: (!fs-ro !try)
 xa_obj_finish_a64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, Sdk, Exps, Exts, TgtDesc, NurseryBytes, CheckP) ->
-    Bundle = xa_obj_a64_build_bundle(
-        xa_obj_a64_build_ir(
-            Cmod0,
-            Lmod,
-            TopFn,
-            FnLblMap,
-            DataMap,
-            LibP,
-            LibPfx,
-            Minos,
-            Exps,
-            Exts,
-            TgtDesc,
-            NurseryBytes,
-            CheckP
-        ),
+    Ir = xa_obj_a64_build_ir(
+        Cmod0,
+        Lmod,
+        TopFn,
+        FnLblMap,
+        DataMap,
         LibP,
         LibPfx,
         Minos,
-        Sdk,
+        Exps,
         Exts,
-        TgtDesc
+        TgtDesc,
+        NurseryBytes,
+        CheckP
     ),
+    Dctx = al_nth(5, Ir),
+    Bundle = xa_obj_a64_build_bundle(Ir, LibP, LibPfx, Minos, Sdk, Exts, TgtDesc),
+    Dbg = case ((is_list(TgtDesc) andalso TgtDesc =/= []) andalso (not al_truthy(xa_tgt_wasm_p(TgtDesc)))) of
+        true -> al_nth(8, TgtDesc);
+        false -> nil
+    end,
     case al_truthy(xa_tgt_apple_p(TgtDesc)) of
-        true ->
-            Pb = xa_obj_prune_bss_bundle(Bundle),
-            Obj = xa_obj_macho_emit(Pb),
-            Dbg = al_nth(8, TgtDesc),
-            case (Dbg =:= nil orelse Dbg =:= []) of
-                true -> Obj;
-                false -> xa_dwarf_obj_macho_add(Obj, Dbg, al_cons(xa_obj_b_locals(Pb), xa_obj_b_globals(Pb)))
-            end;
-        false -> xa_obj_elf_emit(Bundle)
+        true -> Sp = case (Dbg =:= nil orelse Dbg =:= []) of
+            true -> [Bundle];
+            false -> xa_dwo_split_xdbg_bundle(Bundle)
+        end,
+        Pb = xa_obj_prune_bss_bundle(al_car(Sp)),
+        Obj = xa_obj_macho_emit(Pb),
+        case (Dbg =:= nil orelse Dbg =:= []) of
+            true -> Obj;
+            false ->
+                Tt = xa_cmod_typtbl(Cmod0),
+                Extra = al_vec([
+                    al_cdr(Sp),
+                    Dctx,
+                    xa_cmod_xcmfuns(Cmod0),
+                    case (is_list(Tt) andalso Tt =/= []) of
+                        true -> al_car(Tt);
+                        false -> nil
+                    end
+                ]),
+                xa_dwarf_obj_macho_add_ext(Obj, Dbg, al_cons(xa_obj_b_locals(Pb), xa_obj_b_globals(Pb)), Extra)
+        end;
+        false -> case (Dbg =:= nil orelse Dbg =:= []) of
+            true -> xa_obj_elf_emit(Bundle);
+            false -> Sp_1 = xa_dwo_split_xdbg_bundle(Bundle),
+            Obj_1 = xa_obj_elf_emit(al_car(Sp_1)),
+            Tt_1 = xa_cmod_typtbl(Cmod0),
+            Extra_1 = al_vec([
+                al_cdr(Sp_1),
+                Dctx,
+                xa_cmod_xcmfuns(Cmod0),
+                case (is_list(Tt_1) andalso Tt_1 =/= []) of
+                    true -> al_car(Tt_1);
+                    false -> nil
+                end
+            ]),
+            xa_dwarf_obj_add_ext(Obj_1, Dbg, Extra_1)
+        end
     end.
 
 %% Find the last '/' index in path string s, or -1 if none.
@@ -3082,9 +3136,20 @@ xa_obj_prep_lmod_fpc(Forms, Td, LibP, Pfx, Minos, Sdk, CapsStr, Shk, O2, Contrac
         true -> maps:get("dbg", al_nth(8, Td), nil);
         false -> nil
     end,
-    Cmod0 = case (Wdbg =:= nil orelse Wdbg =:= []) of
+    Odbg = case ((is_list(Td) andalso Td =/= []) andalso (not al_truthy(xa_tgt_wasm_p(Td)))) of
+        true -> al_nth(8, Td);
+        false -> nil
+    end,
+    Dctx = case (not (Wdbg =:= nil orelse Wdbg =:= [])) of
+        true -> xa_dws_ctx(al_nth(1, Wdbg));
+        false -> case ((is_list(Odbg) andalso Odbg =/= []) andalso (xa_list_len(Odbg) > 5)) of
+            true -> al_nth(5, Odbg);
+            false -> nil
+        end
+    end,
+    Cmod0 = case (Dctx =:= nil orelse Dctx =:= []) of
         true -> Cmod0a;
-        false -> xa_cmod_upd(Cmod0a, ':dbg', xa_dws_ctx(al_nth(1, Wdbg)))
+        false -> xa_cmod_upd(Cmod0a, ':dbg', Dctx)
     end,
     Ffi = xa_cmod_ffi(Cmod0),
     Exts = case (is_list(Ffi) andalso Ffi =/= []) of
@@ -3822,10 +3887,19 @@ xa_compile_air_obj_cli() ->
             end;
         false -> true
     end,
-    Adbg = case ((al_truthy(xa_tgt_apple_p(Td0)) orelse al_truthy(xa_tgt_coff_p(Td0))) andalso
-        (not al_null(maps:get("debug-comp-dir", Opts, nil)))) of
-        true -> xa_dwarf_obj_cli_dbg(Opts);
-        false -> nil
+    Tname = xa_tgt_name(Td0),
+    Adbg = case al_null(maps:get("debug-comp-dir", Opts, nil)) of
+        true -> nil;
+        false -> case (al_truthy(xa_tgt_apple_p(Td0)) orelse
+            (Tname =:= "x86-64-linux") orelse
+            (Tname =:= "aarch64-linux")) of
+            true -> D0 = xa_dwarf_obj_cli_dbg(Opts),
+            (D0 ++ [xa_dws_ctx(al_nth(1, D0))]);
+            false -> case al_truthy(xa_tgt_coff_p(Td0)) of
+                true -> xa_dwarf_obj_cli_dbg(Opts);
+                false -> nil
+            end
+        end
     end,
     Wdbg = case (al_truthy(xa_tgt_wasm_p(Td0)) andalso (not al_null(maps:get("debug-comp-dir", Opts, nil)))) of
         true -> xa_dwarf_obj_cli_dbg(Opts);
@@ -4429,6 +4503,8 @@ al_truthy(_) -> true.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->

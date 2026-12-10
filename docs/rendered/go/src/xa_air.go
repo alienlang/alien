@@ -2314,7 +2314,16 @@ func xaAirOpInfo(op any) any {
 func xaAirVErrFmt(fnName any, blkName any, src any, msg string) string {
 	p0 := alCat("[AIR verify] ", alStr(fnName))
 	p1 := func() any { if (blkName == nil) { return p0 }; return xaCat4(p0, " (", alStr(blkName), ")") }()
-	p2 := func() any { if (src == nil) { return p1 }; return xaCat4(p1, " (src ", alStr(src), ")") }()
+	spos := func() any {
+		if numberp(src) {
+			return src
+		} else if (vecp(src) && (alLen(src) >= 2) && alEq(alVecRef(src, 0), alSym("inl"))) {
+			return alVecRef(src, 1)
+		} else {
+			return src
+		}
+	}()
+	p2 := func() any { if (spos == nil) { return p1 }; return xaCat4(p1, " (src ", alStr(spos), ")") }()
 	return xaCat3(p2, ": ", msg)
 }
 

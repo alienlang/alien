@@ -3447,14 +3447,7 @@ func xaAirOptHInlineCloneInsts(cinsts any, i any, n any, callSrc any, usedNames 
 		cnt1 := nth(3, dr)
 		sub1 := nth(4, dr)
 		nfacts := xaAirOptHInlineRenameFacts(cfacts, sub1, nil)
-		csrc := func() any {
-			s := xaAirInstSrc(cins)
-			if (s == nil) {
-				return callSrc
-			} else {
-				return s
-			}
-		}()
+		csrc := xaDwsInlMerge(xaAirInstSrc(cins), callSrc)
 		nins := xaAirMkInst(ndsts, op, nargs, nfacts, csrc, xaAirInstAttrs(cins))
 		return xaAirOptHInlineCloneInsts(
 			cinsts,
@@ -3649,14 +3642,7 @@ func xaAirOptHInlineRewriteTermOps(ops any, inlSubst any, bnameMap any, acc any)
 func xaAirOptHInlineCloneTerm(term any, postBname any, callSrc any, inlSubst any, bnameMap any) any {
 	opstr := alStr(xaAirTermOp(term))
 	targs := xaAirTermArgs(term)
-	tsrc := func() any {
-		s := xaAirTermSrc(term)
-		if (s == nil) {
-			return callSrc
-		} else {
-			return s
-		}
-	}()
+	tsrc := xaDwsInlMerge(xaAirTermSrc(term), callSrc)
 	if alEqual(opstr, "ret") {
 		srets := xaAirOptHInlineSubstOps(targs, inlSubst, nil)
 		return xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), postBname, srets}}, tsrc, nil)
@@ -3702,14 +3688,7 @@ func xaAirOptHInlineTcFreshDsts(frets any, i any, n any, usedNames any, curVt an
 func xaAirOptHInlineCloneTermTc(term any, postBname any, callSrc any, inlSubst any, bnameMap any, frets any, usedNames any, curVt any, cnt any) any {
 	opstr := alStr(xaAirTermOp(term))
 	targs := xaAirTermArgs(term)
-	tsrc := func() any {
-		s := xaAirTermSrc(term)
-		if (s == nil) {
-			return callSrc
-		} else {
-			return s
-		}
-	}()
+	tsrc := xaDwsInlMerge(xaAirTermSrc(term), callSrc)
 	if alEqual(opstr, "ret") {
 		srets := xaAirOptHInlineSubstOps(targs, inlSubst, nil)
 		return []any{
@@ -4244,12 +4223,13 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 				cni := alLen(cinsts)
 				retArgs := xaAirTermArgs(xaAirBlkTerm(cblk0))
 				csrc := xaAirInstSrc(ins)
+				isrc := xaDwsInlCtx(csrc, xaAirFnName(callee), []any{curBid, i, cnt})
 				bp := xaAirOptHInlineBindParams(cparams, cargs, csrc, usedNames, curVt, cnt, map[any]any{}, acc, 0)
 				cl := xaAirOptHInlineCloneInsts(
 					cinsts,
 					0,
 					cni,
-					csrc,
+					isrc,
 					nth(0, bp),
 					nth(1, bp),
 					nth(2, bp),
@@ -4313,7 +4293,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 					cblocks,
 					bnameMap,
 					postBn,
-					csrc,
+					xaDwsInlCtx(csrc, xaAirFnName(callee), []any{curBid, i, cnt}),
 					xaAirFnRets(callee),
 					u1,
 					vt1,

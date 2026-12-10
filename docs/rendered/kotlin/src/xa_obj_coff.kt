@@ -897,9 +897,9 @@ private fun xaObjCoffBuildDwarf(textS: Any?, dataS: Any?, locals: Any?, globals:
     val ppr = if (funs == null) Pair(emptyMap(), "") else xaDwlCuParams(ufs, funs, ftypes, textS, 0L, emptyMap(), 0L, null, null)
     val pm = ppr.first
     val locS = ppr.second
-    val l1 = xaDwoLine(ufs, disp[1], 0L)
+    val l1 = xaDwoLine(ufs, disp[1], null, 0L)
     val l1b = xaDwoBytes(l1)
-    val l2 = xaDwoLine(rfs, append(disp[3], listOf("<alien-runtime>")), l1b.length)
+    val l2 = xaDwoLine(rfs, append(disp[3], listOf("<alien-runtime>")), null, l1b.length)
     val rg1 = xaDwRanges(xaDwoRelRuns(ufs), null)
     val rgS = rg1 + xaDwRanges(xaDwoRelRuns(rfs), null)
     val i1 = xaDwoCuInfoPm(ufs, if (disp[1] == null) "<unknown>" else disp[1].first, disp[0], 0L, 0L, 0L, pm)

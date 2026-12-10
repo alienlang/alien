@@ -1745,7 +1745,7 @@ pub fn xa_air_m4b_inline_block(ins: Val, i: Val, n: Val, cur_name: Val, params: 
                 blocks,
                 bmap,
                 head(post),
-                src,
+                xa_dws_inl_ctx(src, xa_air_fn_name(cand), head(post)),
                 nth(0, bp),
                 nth(1, bp),
                 nth(2, bp),
@@ -2542,7 +2542,9 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
             _quos,
             None,
             _data,
-            xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, None)
+            xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, None),
+            _dbg,
+            xa_dws_dbg_worker(xa_cmod_xcmdbg(cmodp), base_id)
         );
         let bclo_tbl = (if al_truthy(&(init_jit_p)) { HashMap::new() } else { (if (!hoist_bclo.is_none()) { hoist_bclo } else { xa_air_rt_bclo_table() }) });
         let target = (if hoist_tgt.is_none() { xa_air_ra_target_x64() } else { hoist_tgt });
@@ -2590,7 +2592,8 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
             xa_cmod_xcmstrord(mf),
             xa_cmod_xcmbigord(mf),
             mfq,
-            mfd
+            mfd,
+            xa_cmod_xcmdbg(mf)
         ];
         vec![pchunk, jit_f, bclos, (if al_truthy(&(jit_f)) { None } else { rt_refs })]
     }
@@ -3509,7 +3512,9 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
         _quos,
         None,
         _data,
-        None
+        None,
+        _dbg,
+        xa_dws_dbg_worker(xa_cmod_xcmdbg(cmodw), base_id)
     );
     let bclo_tbl = (if al_truthy(&(init_jit_p)) { HashMap::new() } else { (if (!hoist_bclo.is_none()) { hoist_bclo } else { xa_air_rt_bclo_table() }) });
     let target = (if hoist_tgt.is_none() { xa_air_ra_target_x64() } else { hoist_tgt });
@@ -3552,7 +3557,8 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
         xa_cmod_xcmstrord(mf),
         xa_cmod_xcmbigord(mf),
         mfq,
-        mfd
+        mfd,
+        xa_cmod_xcmdbg(mf)
     ];
     vec![pchunk, jit_f, bclos, (if al_truthy(&(jit_f)) { None } else { rt_refs })]
 }

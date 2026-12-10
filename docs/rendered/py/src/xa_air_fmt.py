@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 168 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 169 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2031,6 +2031,15 @@ def xa_air_fmt_attrs_clauses(attrs, acc):
     else:
         return xa_air_fmt_attrs_clauses(tail(attrs), cons(xa_air_fmt_attr(head(attrs)), acc))
 
+# Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+def xa_air_fmt_src_pos(src):
+    if numberp(src):
+        return src
+    elif (vecp(src) and (al_len(src) >= 2) and al_eq(src[0], sym("inl"))):
+        return src[1]
+    else:
+        return None
+
 # Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
 def xa_air_fmt_tail_clauses(facts, src, attrs):
     c1 = (
@@ -2038,7 +2047,8 @@ def xa_air_fmt_tail_clauses(facts, src, attrs):
         if (facts is None)
         else [xa_cat3("(facts ", xa_air_join_sp(xa_air_fmt_facts_loop(facts, None)), ")")]
     )
-    c2 = (c1 if (src is None) else xa_append_fast(c1, [xa_cat3("(src ", number_to_string(src), ")")]))
+    spos = xa_air_fmt_src_pos(src)
+    c2 = (c1 if (spos is None) else xa_append_fast(c1, [xa_cat3("(src ", number_to_string(spos), ")")]))
     c3 = (c2 if (attrs is None) else xa_append_fast(c2, xa_air_fmt_attrs_clauses(attrs, None)))
     return c3
 

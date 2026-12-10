@@ -2002,7 +2002,7 @@ func xaAirM4bInlineBlock(ins any, i any, n any, curName any, params any, attrs a
 				blocks,
 				bmap,
 				alHead(post),
-				src,
+				xaDwsInlCtx(src, xaAirFnName(cand), alHead(post)),
 				nth(0, bp),
 				nth(1, bp),
 				nth(2, bp),
@@ -2930,6 +2930,8 @@ func xaAirM4bParFusedChunk(task any) any {
 			nil,
 			_data,
 			xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, nil),
+			_dbg,
+			xaDwsDbgWorker(xaCmodXcmdbg(cmodp), baseId),
 		)
 		bcloTbl := func() any {
 			if alTruthy(initJitP) {
@@ -2990,6 +2992,7 @@ func xaAirM4bParFusedChunk(task any) any {
 			xaCmodXcmbigord(mf),
 			mfq,
 			mfd,
+			xaCmodXcmdbg(mf),
 		}
 		return []any{pchunk, jitF, bclos, func() any { if alTruthy(jitF) { return nil }; return rtRefs }()}
 	}
@@ -3932,6 +3935,8 @@ func xaAirM4bParFusedHfuncChunk(task any) any {
 		nil,
 		_data,
 		nil,
+		_dbg,
+		xaDwsDbgWorker(xaCmodXcmdbg(cmodw), baseId),
 	)
 	bcloTbl := func() any {
 		if alTruthy(initJitP) {
@@ -3991,6 +3996,7 @@ func xaAirM4bParFusedHfuncChunk(task any) any {
 		xaCmodXcmbigord(mf),
 		mfq,
 		mfd,
+		xaCmodXcmdbg(mf),
 	}
 	return []any{pchunk, jitF, bclos, func() any { if alTruthy(jitF) { return nil }; return rtRefs }()}
 }

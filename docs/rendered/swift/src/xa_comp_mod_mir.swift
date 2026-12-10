@@ -244,7 +244,9 @@ func xaAirParCompileChunk(_ task: Any?) -> Any? {
         _quos,
         nil,
         _data,
-        nil
+        nil,
+        _dbg,
+        xaDwsDbgWorker(xaCmodXcmdbg(mod1b), baseId)
     )
     let target = xaAirRaTargetX64()
     let res = xaAirParCompileChunkLoop(
@@ -278,7 +280,8 @@ func xaAirParCompileChunk(_ task: Any?) -> Any? {
         xaCmodXcmstrord(mf),
         xaCmodXcmbigord(mf),
         xaCmodXcmquos(mf),
-        xaCmodXcmdata(mf)
+        xaCmodXcmdata(mf),
+        xaCmodXcmdbg(mf)
     ]
 }
 
@@ -2389,7 +2392,9 @@ func xaAirMergeChunkCmod(_ cres: Any?, _ mod: Any?) -> Any? {
         _quos,
         xaAppendFast(nth(9, cres), xaCmodXcmquos(mod)),
         _data,
-        xaAppendFast(nth(10, cres), xaCmodXcmdata(mod))
+        xaAppendFast(nth(10, cres), xaCmodXcmdata(mod)),
+        _dbg,
+        xaDwsMergeDbg(xaCmodXcmdbg(mod), (xaListLen(cres) > 11 ? nth(11, cres) : nil))
     )
 }
 

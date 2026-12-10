@@ -3057,14 +3057,7 @@ export function xaAirOptHInlineCloneInsts(cinsts: unknown, i: unknown, n: unknow
     const cnt1 = nth(3n, dr);
     const sub1 = nth(4n, dr);
     const nfacts = xaAirOptHInlineRenameFacts(cfacts, sub1, null);
-    const csrc = (() => {
-      const s = xaAirInstSrc(cins);
-      if ((s === null)) {
-        return callSrc;
-      } else {
-        return s;
-      }
-    })();
+    const csrc = xaDwsInlMerge(xaAirInstSrc(cins), callSrc);
     const nins = xaAirMkInst(ndsts, op, nargs, nfacts, csrc, xaAirInstAttrs(cins));
     return xaAirOptHInlineCloneInsts(cinsts, al_wrap((i + 1n)), n, callSrc, u1, vt1, cnt1, sub1, cons(nins, acc));
   }
@@ -3196,14 +3189,7 @@ export function xaAirOptHInlineRewriteTermOps(ops: unknown, inlSubst: unknown, b
 export function xaAirOptHInlineCloneTerm(term: unknown, postBname: unknown, callSrc: unknown, inlSubst: unknown, bnameMap: unknown): unknown {
   const opstr = al_str(xaAirTermOp(term));
   const targs = xaAirTermArgs(term);
-  const tsrc = (() => {
-    const s = xaAirTermSrc(term);
-    if ((s === null)) {
-      return callSrc;
-    } else {
-      return s;
-    }
-  })();
+  const tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc);
   if (al_equal(opstr, "ret")) {
     const srets = xaAirOptHInlineSubstOps(targs, inlSubst, null);
     return xaAirMkTerm("jump", [[sym("blk-ref"), postBname, srets]], tsrc, null);
@@ -3244,14 +3230,7 @@ export function xaAirOptHInlineTcFreshDsts(frets: unknown, i: unknown, n: unknow
 export function xaAirOptHInlineCloneTermTc(term: unknown, postBname: unknown, callSrc: unknown, inlSubst: unknown, bnameMap: unknown, frets: unknown, usedNames: unknown, curVt: unknown, cnt: unknown): unknown {
   const opstr = al_str(xaAirTermOp(term));
   const targs = xaAirTermArgs(term);
-  const tsrc = (() => {
-    const s = xaAirTermSrc(term);
-    if ((s === null)) {
-      return callSrc;
-    } else {
-      return s;
-    }
-  })();
+  const tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc);
   if (al_equal(opstr, "ret")) {
     const srets = xaAirOptHInlineSubstOps(targs, inlSubst, null);
     return [xaAirMkTerm("jump", [[sym("blk-ref"), postBname, srets]], tsrc, null), null, usedNames, curVt, cnt];
@@ -3668,8 +3647,9 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
         const cni = al_len(cinsts);
         const retArgs = xaAirTermArgs(xaAirBlkTerm(cblk0));
         const csrc = xaAirInstSrc(ins);
+        const isrc = xaDwsInlCtx(csrc, xaAirFnName(callee), [curBid, i, cnt]);
         const bp = xaAirOptHInlineBindParams(cparams, cargs, csrc, usedNames, curVt, cnt, new Map(), acc, 0n);
-        const cl = xaAirOptHInlineCloneInsts(cinsts, 0n, cni, csrc, nth(0n, bp), nth(1n, bp), nth(2n, bp), nth(3n, bp), nth(4n, bp));
+        const cl = xaAirOptHInlineCloneInsts(cinsts, 0n, cni, isrc, nth(0n, bp), nth(1n, bp), nth(2n, bp), nth(3n, bp), nth(4n, bp));
         const srets = xaAirOptHInlineSubstOps(retArgs, nth(3n, cl), null);
         const br = xaAirOptHInlineBindRets(dsts, srets, csrc, retSubst, nth(4n, cl), 0n);
         const netAdded = al_wrap((al_wrap((cni + al_wrap((nth(5n, bp) + nth(2n, br))))) - 1n));
@@ -3697,7 +3677,7 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
         const blksM1 = ((curBid < origNb) ? mapPut(blksM, curBid, preBlk) : blksM);
         const ex1 = ((curBid >= origNb) ? mapPut(extraBlksM, curBid, preBlk) : extraBlksM);
         const crpo = head(xaAirOptBlksRpo(cblocks, xaAirFnBlkidx(callee)));
-        const clb = xaAirOptHInlineCloneBlksRpoTc(crpo, cblocks, bnameMap, postBn, csrc, xaAirFnRets(callee), u1, vt1, cnt1, inlSub1, nextBid, ex1);
+        const clb = xaAirOptHInlineCloneBlksRpoTc(crpo, cblocks, bnameMap, postBn, xaDwsInlCtx(csrc, xaAirFnName(callee), [curBid, i, cnt]), xaAirFnRets(callee), u1, vt1, cnt1, inlSub1, nextBid, ex1);
         const u2 = nth(0n, clb);
         const vt2 = nth(1n, clb);
         const cnt2 = nth(2n, clb);
