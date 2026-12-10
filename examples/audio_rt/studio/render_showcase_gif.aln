@@ -319,4 +319,5 @@
              (print (cat "[PASS] audio_rt showcase GIF: wrote " out-path " (" (str (len bytes)) " B, 28 frames, 640x360)"))
              0)))))))
 
-(run-gif)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (run-gif))
