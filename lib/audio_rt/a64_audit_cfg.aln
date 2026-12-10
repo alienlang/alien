@@ -577,6 +577,16 @@
           p
           -1))))
 
+  ;; Verify no branch in `v[0..n)` targets the `add lo12` half of an `adrp`/`add` relocation pair in `relmap`.
+  (def- check-split-relocs ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (relmap (map i64 str))
+                            (errs (list str))) -> (list str)
+    (if (fx>= i n) (reverse errs)
+      (let ((tgt (insn-branch-tgt (at v i) i)))
+        (if (and (fx>= tgt 0) (not (null (map-get relmap tgt))))
+          (check-split-relocs nm v (fx+ i 1) n relmap
+                              (cons (cat nm ": branch splits adrp/add relocation pair at #" (str i) " -> #" (str tgt)) errs))
+          (check-split-relocs nm v (fx+ i 1) n relmap errs)))))
+
   ;; Check body instructions `[prol-end, ep-start)` never modify `sp`, `x29`, `x30`, or `AIPair`, and every `ret`
   ;; has a valid matching epilogue!
   (def- check-stack-body ((nm str) (v (vec dec/A64Insn)) (i i64) (n i64) (prol-end i64) (fsz i64)
@@ -589,11 +599,22 @@
                        ((dec/AIAddSubImm _ _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30) (fx= rd (enc/REG-SP))))
                        ((dec/AIAddSubReg _ _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
                        ((dec/AILogReg _ _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIAndImmMask _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIDp2 _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIBitfield _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIClz _ rd _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIMulAcc _ _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AIMulHiLong _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AICsel _ rd _ _ _) (or (fx= rd 29) (fx= rd 30)))
+                       ((dec/AICset _ rd _) (or (fx= rd 29) (fx= rd 30)))
                        ((dec/AIMovImm _ _ rd _ _) (or (fx= rd 29) (fx= rd 30)))
                        ((dec/AIAdrp rd _) (or (fx= rd 29) (fx= rd 30)))
                        ((dec/AIPair _ _ _ _ _ _ _) t)
-                       ((dec/AILdrStrImm is-ld _ _ rt _ _) (and is-ld (or (fx= rt 29) (fx= rt 30))))
-                       ((dec/AILdrStrReg is-ld _ _ rt _ _) (and is-ld (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AILdrStrImm is-ld is-fp _ rt _ _) (and is-ld (not is-fp) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AILdrStrReg is-ld is-fp _ rt _ _) (and is-ld (not is-fp) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AIAtomic is-st rt _) (and (not is-st) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AISysFp is-msr _ rt) (and (not is-msr) (or (fx= rt 29) (fx= rt 30))))
+                       ((dec/AIFpToGpr _ rd _) (or (fx= rd 29) (fx= rd 30)))
                        (_ nil))))
             (check-stack-body nm v (fx+ i 1) n prol-end fsz ep-spans
                               (if bad (cons (cat nm ": body illegally modifies sp/x29/x30/pair at #" (str i)) errs) errs)))))))
@@ -625,9 +646,9 @@
       (let ((tgt (insn-branch-tgt (at v i) i)))
         (cond
           ((fx< tgt 0) (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans errs))
-          ((and (fx>= tgt 1) (fx< tgt prol-end))
+          ((and (fx>= tgt 0) (fx< tgt prol-end))
            (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans
-                                   (cons (cat nm ": branch jumps into prologue interior at #" (str i) " -> #" (str tgt)) errs)))
+                                   (cons (cat nm ": branch jumps into prologue at #" (str i) " -> #" (str tgt)) errs)))
           ((in-any-span tgt ep-spans)
            (check-prol-ep-branches nm v (fx+ i 1) n prol-end ep-spans
                                    (cons (cat nm ": branch jumps into epilogue interior (skipping restores) at #" (str i) " -> #" (str tgt)) errs)))
@@ -665,6 +686,7 @@
            (e-ins (check-insns nm v 0 n nil))
            (cr (collect-fn-rels nm all-rels fn-off (fx+ fn-off (len fn-bytes)) is-elf (map) nil))
            (rp (check-reloc-pairs nm v 0 n is-elf (car cr) ro-syms (map) nil))
+           (e-sr (check-split-relocs nm v 0 n (car rp) nil))
            (ldr0 (if (fx> n 0) (vec-set (vec-make n nil) 0 t) (vec-make 0 nil)))
            (ml (mark-leaders nm v 0 n ldr0 nil))
            (sts (collect-bb-starts (car ml) 0 n nil))
@@ -684,6 +706,6 @@
            (e-lc (if (fx= (len hks) want-lp) nil
                    (list (cat nm ": loop count mismatch (got " (str (len hks)) ", expected " (str want-lp) ")"))))
            (fr (audit-frame nm role v n))
-           (errs (append e-ins (append (cdr cr) (append (cdr rp) (append (cdr ml)
-                   (append (cdr ab) (append e-hc (append e-lc (cdr fr))))))))))
+           (errs (append e-ins (append (cdr cr) (append (cdr rp) (append e-sr (append (cdr ml)
+                   (append (cdr ab) (append e-hc (append e-lc (cdr fr)))))))))))
       (make-CfgInfo v n (car rp) (car (car fr)) (cdr (car fr)) nbb bst ben pbb succs preds (hcnt-to-set hks (map)) errs))))

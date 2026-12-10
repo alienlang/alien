@@ -329,20 +329,22 @@
 
   ;; ---- Exact Getter Constant-Return Verification ----
 
-  ;; Evaluate a pure getter body (`movz`/`movk` into `r0` followed by `ret x30`), returning `(pair ok val)`.
-  (def- eval-getter-insns ((v (vec dec/A64Insn)) (i i64) (n i64) (is-u64 bool) (has-v bool) (acc i64))
+  ;; Evaluate a pure getter body (`movz`/`movk` into `r0` with strictly ascending `hw` followed by `ret x30`),
+  ;; rejecting 61-bit fixnum wraparound when `hw == 3` and `imm16 >= 4096`. Returns `(pair ok val)`.
+  (def- eval-getter-insns ((v (vec dec/A64Insn)) (i i64) (n i64) (is-u64 bool) (last-hw i64) (acc i64))
       -> (pair bool i64)
     (if (fx>= i n) (cons nil 0)
       (match (at v i)
         ((dec/AIMovImm kd sf rd im hw)
          (cond
            ((or (not (fx= rd 0)) (not (fx= sf (if is-u64 1 0)))) (cons nil 0))
-           ((and (fx= kd 0) (not has-v) (fx= hw 0)) (eval-getter-insns v (fx+ i 1) n is-u64 t im))
-           ((and (fx= kd 1) has-v (fx>= hw 1) (fx<= hw (if is-u64 3 1)))
+           ((and (fx= kd 0) (fx< last-hw 0) (fx= hw 0)) (eval-getter-insns v (fx+ i 1) n is-u64 0 im))
+           ((and (fx= kd 1) (fx>= last-hw 0) (fx> hw last-hw) (fx<= hw (if is-u64 3 1))
+                 (or (not (fx= hw 3)) (fx< im 4096)))
             (let ((nacc (fxor acc (fxshl im (fx* hw 16)))))
-              (eval-getter-insns v (fx+ i 1) n is-u64 t nacc)))
+              (eval-getter-insns v (fx+ i 1) n is-u64 hw nacc)))
            (t (cons nil 0))))
-        ((dec/AIRet 30) (cons (and has-v (fx= (fx+ i 1) n)) acc))
+        ((dec/AIRet 30) (cons (and (fx>= last-hw 0) (fx= (fx+ i 1) n)) acc))
         (_ (cons nil 0)))))
 
   ;; Return `(pair is-getter (pair is-u64 expected-val))` for ABI suffix `role`.
@@ -427,7 +429,7 @@
              (fe
                (cond
                  ((car gs)
-                  (let ((ev (eval-getter-insns (cfg/cfginfo-insns ci) 0 (cfg/cfginfo-n ci) (car (cdr gs)) nil 0)))
+                  (let ((ev (eval-getter-insns (cfg/cfginfo-insns ci) 0 (cfg/cfginfo-n ci) (car (cdr gs)) -1 0)))
                     (if (and (car ev) (fx= (cdr ev) (cdr (cdr gs))))
                       nil
                       (list (cat nm ": getter body does not return certified constant " (str (cdr (cdr gs))))))))
