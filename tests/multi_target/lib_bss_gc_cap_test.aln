@@ -367,7 +367,52 @@
                 (and (= (at r3 0) 0) (>= min3 10) (>= maj3 1))
                 (cat "rc=" (str (at b3 0)) "/" (str (at r3 0)) ", MINOR=" (str min3) ", MAJOR=" (str maj3))))))))
 
-;; Run Parts A, B and C inside a private temporary directory and exit 0 iff all checks pass.
+;; Part D: compile-time `--gc-size` at `-O1` on x86-64 & AArch64, plus `--mod-cache` key isolation across `--gc-size` values.
+(def- test-part-d ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((gc-src (sh/path-join dir "gc_vm.aln"))
+         (mc-dir (sh/path-join dir "mc_gcsz"))
+         (_ (run-cmd (list "/bin/sh" "-c" "mkdir -m 0700 -p \"$1\"" "_" mc-dir)))
+         (b-o1 (sh/path-join dir "gc_o1_x64"))
+         (b-mc1 (sh/path-join dir "gc_mc_64k"))
+         (b-mc2 (sh/path-join dir "gc_mc_128k"))
+         (b-a64-o1 (sh/path-join dir "gc_o1_a64"))
+         (c1 (run-cmd (list "./build/alien" "--file" gc-src "-O1" "--gc-size" "65536" "--out-elf" b-o1)))
+         (r1 (if (= (at c1 0) 0) (run-cmd (list b-o1 "--call" "run-gc" "--gc-stats")) c1))
+         (min1 (parse-metric (at r1 2) "MINOR="))
+         (maj1 (parse-metric (at r1 2) "MAJOR="))
+         (cm1 (run-cmd (list "/usr/bin/env" "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "NO_CACHE"
+                             "-u" "ALIEN_NO_MOD_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
+                             "./build/alien" "--file" gc-src "-O1" "--mod-cache" mc-dir "--gc-size" "65536" "--out-elf" b-mc1)))
+         (cm2 (run-cmd (list "/usr/bin/env" "-u" "ALIEN_NO_DERIVED_CACHE" "-u" "NO_CACHE"
+                             "-u" "ALIEN_NO_MOD_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
+                             "./build/alien" "--file" gc-src "-O1" "--mod-cache" mc-dir "--gc-size" "131072" "--out-elf" b-mc2)))
+         (mc-ls (run-cmd (list "/bin/sh" "-c" "find \"$1\" -maxdepth 1 -name 'art_*.mc3' | wc -l" "_" mc-dir)))
+         (mc-s (s/trim (at mc-ls 1)))
+         (mc-cnt (parse-dec-loop mc-s 0 (len mc-s) 0 nil))
+         (rm1 (if (= (at cm1 0) 0) (run-cmd (list b-mc1 "--call" "run-gc" "--gc-stats")) cm1))
+         (rm2 (if (= (at cm2 0) 0) (run-cmd (list b-mc2 "--call" "run-gc" "--gc-stats")) cm2))
+         (minm1 (parse-metric (at rm1 2) "MINOR="))
+         (minm2 (parse-metric (at rm2 2) "MINOR="))
+         (diff-mc (and (= (at cm1 0) 0) (= (at cm2 0) 0) (>= mc-cnt 2)
+                       (not (equal (read-file b-mc1) (read-file b-mc2)))))
+         (f0 (check "x86-64 -O1 --out-elf --gc-size 65536 honors 64 KiB nursery"
+               (and (= (at r1 0) 0) (>= min1 10) (>= maj1 1))
+               (cat "rc=" (str (at c1 0)) "/" (str (at r1 0)) ", MINOR=" (str min1) ", MAJOR=" (str maj1))))
+         (f1 (+ f0 (check "x86-64 --mod-cache isolates --gc-size 65536 vs 131072"
+                     (and diff-mc (= (at rm1 0) 0) (= (at rm2 0) 0) (>= minm1 10) (> minm1 minm2) (>= minm2 4))
+                     (cat "mc3=" (str mc-cnt) ", MINOR64K=" (str minm1) ", MINOR128K=" (str minm2)))))
+         (qemu (find-qemu)))
+    (if (null qemu)
+      (progn (print "  [SKIP] AArch64 -O1 --gc-size 65536: qemu-aarch64 not found") f1)
+      (let* ((ca (run-cmd (list "./build/alien" "--file" gc-src "-O1" "--target" "aarch64-linux" "--gc-size" "65536" "--out-elf" b-a64-o1)))
+             (ra (if (= (at ca 0) 0) (run-cmd (list qemu b-a64-o1 "--call" "run-gc" "--gc-stats")) ca))
+             (mina (parse-metric (at ra 2) "MINOR="))
+             (maja (parse-metric (at ra 2) "MAJOR=")))
+        (+ f1 (check "AArch64 -O1 --out-elf --gc-size 65536 honors 64 KiB nursery"
+                (and (= (at ra 0) 0) (>= mina 10) (>= maja 1))
+                (cat "rc=" (str (at ca 0)) "/" (str (at ra 0)) ", MINOR=" (str mina) ", MAJOR=" (str maja))))))))
+
+;; Run Parts A, B, C and D inside a private temporary directory and exit 0 iff all checks pass.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((mk (run-cmd (list "/bin/sh" "-c" "mktemp -d /tmp/alien_bss_gc_XXXXXX")))
          (dir (s/trim (at mk 1))))
@@ -379,7 +424,9 @@
              (fb (test-part-b dir))
              (_ (print "=== Part C: --gc-size Through XAO & Non-Lib Object .bss ==="))
              (fc (test-part-c dir))
+             (_ (print "=== Part D: -O1 & --mod-cache --gc-size Parity ==="))
+             (fd (test-part-d dir))
              (_ (sys-exec (list "rm" "-rf" dir) ""))
-             (tot (+ fa (+ fb fc))))
+             (tot (+ (+ fa fb) (+ fc fd))))
         (print (cat "=== lib_bss_gc_cap_test: FAIL=" (str tot) " ==="))
         (if (= tot 0) 0 1)))))
