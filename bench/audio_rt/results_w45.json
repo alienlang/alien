@@ -51,7 +51,35 @@
         "alien_vs_aec3_speedup_x": 7.05
       }
     },
-    "cross_backend_0ulp": "PASS (fused: eval == x86-64 C11 == qemu-aarch64 NEON; unfused: eval == node/bun wasm32 on spectral_oracle & node wasm32 on 24-kernel IR fuzzer)"
+    "w7_rnn_vad_vs_webrtc_1_3": {
+      "rates_hz": [16000, 24000, 32000, 48000],
+      "isolated_rnn_max_abs_err": 2.98e-7,
+      "f1_all_8_profiles": 1.0,
+      "alien_c11_us": [27.91, 29.56, 32.93, 31.46],
+      "webrtc_vla_us": [49.13, 53.98, 61.50, 60.78],
+      "speedup_x": [1.76, 1.83, 1.87, 1.93],
+      "wasm_v8_us_16_24_48k": [133.77, 94.56, 102.01],
+      "wasm_bytes_48k": 71210
+    },
+    "w10b_full_vs_webrtc_1_3_apm": {
+      "rates_hz": [16000, 32000, 48000],
+      "agreement_pct": [100.0, 99.47, 99.74],
+      "gain_mae_db": [0.0009, 0.0049, 0.0145],
+      "snr_db": [85.96, 57.41, 63.48],
+      "alien_c11_us": [43.48, 57.12, 50.53],
+      "webrtc_apm_us": [79.03, 87.33, 80.02],
+      "speedup_x": [1.82, 1.53, 1.58],
+      "latency_note": "includes +10 ms SKBlock framing latency vs upstream AudioProcessing",
+      "wasm_v8_us_16_48k": [220.21, 260.84],
+      "closure_files_verified": 124
+    },
+    "spatial_studio_quality": {
+      "binaural_hrtf_rel_l2_vs_f64": "< 2.0e-5 (19.5 KB .wasm)",
+      "pitch_shift_unity_max_err": "0.00e+00 (50.6 KB .wasm, >85 dB purity on {0.5, 0.75, 1.5, 2.0}, exact 0-ULP L+R==0 anti-phase)",
+      "multiband_comp3_lr4_flat_db": 0.0002,
+      "direct_x64_vs_c11_avx2_speedup": "1.22x W1 biquad8 (6.99 vs 8.50 us), 1.31x W2 svf16 (0-ULP)"
+    },
+    "cross_backend_0ulp": "PASS (fused: eval == x86-64 C11 == direct x86-64 AVX2/FMA == qemu-aarch64 NEON; unfused: eval == node/bun wasm32 across core, spectral, neural RNN-VAD, spatial HRTF/PV/studio, and 24-kernel IR fuzzer)"
   },
   "workloads": [
     {

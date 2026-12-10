@@ -148,7 +148,7 @@
            (akeys (map-keys assets))
            (nm (verify-modules out-dir mkeys mods))
            (na (verify-assets out-dir akeys assets)))
-      (need (fx>= nm 7) "expected at least 7 audited wasm32 DSP modules")
+      (need (fx>= nm 12) "expected at least 12 audited wasm32 DSP modules")
       (need (fx>= na 6) "expected at least 6 static offline web assets")
       (print (cat "[PASS] audio_rt publish_pages: verified " (str nm) " wasm32 SIMD128 modules + "
                   (str na) " offline CSP-clean assets in " out-dir))
