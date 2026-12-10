@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 109 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 110 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5777,21 +5777,113 @@ def xa_be_wasm_root_fns(fns, dm, acc):
         blks = xa_air_fn_blocks(head(fns))
         return xa_be_wasm_root_fns(tail(fns), dm, xa_be_wasm_root_blks(blks, 0, xa_air_v_nblks(blks), dm, acc))
 
-# True when every symbol in `ks` is either in `own-alias`, a non-allocating `rt_wasm_*` stub, or a static runtime data cell.
+# True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
+# zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
+# local
+def xa_be_wasm_fast_builtin_p(s):
+    return (
+        al_equal(s, "rt_wasm_memory_size") or
+        (
+            al_equal(s, "rt_wasm_memory_grow") or
+            (
+                al_equal(s, "rt_wasm_host_write") or
+                (
+                    al_equal(s, "rt_wasm_host_read") or
+                    (
+                        al_equal(s, "rt_wasm_host_exit") or
+                        (
+                            al_equal(s, "rt_wasm_clock_ns") or
+                            (
+                                al_equal(s, "rt_wasm_wall_ns") or
+                                (
+                                    al_equal(s, "rt_wasm_stack_trap") or
+                                    (
+                                        al_equal(s, "rt_wasm_oob_trap") or
+                                        (
+                                            al_equal(s, "rt_wasm_sync_memlim") or
+                                            (
+                                                al_equal(s, "rt_wasm_host_return") or
+                                                (
+                                                    al_equal(s, "rt_wasm_reset_state") or
+                                                    (
+                                                        al_equal(s, "rt_wasm_restore_state") or
+                                                        (
+                                                            al_equal(s, "rt_wasm_image_end") or
+                                                            (
+                                                                al_equal(s, "rt_wasm_mmap_base") or
+                                                                (
+                                                                    al_equal(s, "rt_wasm_mm_brk") or
+                                                                    (
+                                                                        al_equal(s, "rt_wasm_mm_free") or
+                                                                        (
+                                                                            al_equal(s, "rt_wasm_ffi_base") or
+                                                                            (
+                                                                                al_equal(s, "rt_wasm_ffi_extent") or
+                                                                                (
+                                                                                    al_equal(s, "rt_wasm_ffi_free_head") or
+                                                                                    (
+                                                                                        al_equal(s, "rt_wasm_ffi_limit") or
+                                                                                        (
+                                                                                            al_equal(s, "rt_wasm_msg_oob") or
+                                                                                            (
+                                                                                                al_equal(s, "rt_wasm_msg_stk") or
+                                                                                                (
+                                                                                                    al_equal(s, "rt_wasm_sp_nl") or
+                                                                                                    (
+                                                                                                        al_equal(s, "rt_wasm_tail_argv") or
+                                                                                                        (
+                                                                                                            al_equal(s, "rt_wasm_scratch_cells") or
+                                                                                                            (
+                                                                                                                al_equal(s, "rt_wasm_static_str_t") or
+                                                                                                                (
+                                                                                                                    al_equal(s, "rt_wasm_static_sym_t") or
+                                                                                                                    (
+                                                                                                                        al_equal(s, "rt_semi_size") or
+                                                                                                                        (
+                                                                                                                            al_equal(s, "rt_hash_seed") or
+                                                                                                                            (
+                                                                                                                                al_equal(s, "rt_val_empty_str") or
+                                                                                                                                (al_equal(s, "rt_str_empty") or (al_equal(s, "rt_val_t") or al_equal(s, "rt_main_stk_limit")))
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 # local
 def xa_be_wasm_all_fast_ok_p(ks, own_alias):
     if (ks is None):
         return True
     else:
         s = head(ks)
-        if (al_truthy(xa_sb_has_p(s, own_alias)) or
-            al_truthy(string_eq_at(s, 0, "rt_wasm_")) or
-            al_equal(s, "rt_semi_size") or
-            al_equal(s, "rt_hash_seed") or
-            al_equal(s, "rt_val_empty_str") or
-            al_equal(s, "rt_str_empty") or
-            al_equal(s, "rt_val_t") or
-            al_equal(s, "rt_main_stk_limit")):
+        if (al_truthy(xa_sb_has_p(s, own_alias)) or al_truthy(xa_be_wasm_fast_builtin_p(s))):
             return xa_be_wasm_all_fast_ok_p(tail(ks), own_alias)
         else:
             return None
