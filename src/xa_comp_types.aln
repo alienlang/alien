@@ -332,7 +332,7 @@
     ((null (stringp tp)) nil)
     ((or (xa-typ-is-struct-p tp) (xa-typ-is-tup-p tp) (xa-typ-is-vecn-p tp) (xa-sym-lit-p tp)) t)
     (t
-     (xa-str-in tp "f64" "str" "sym" "slice" "strbuf" "pid" "vec" "pvec" "map" "pair" "fn" "future"
+     (xa-str-in tp "f64" "str" "sym" "slice" "strbuf" "ext-bytes" "pid" "vec" "pvec" "map" "pair" "fn" "future"
        "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))))
 
 ;; Tests whether every member of a closed-union descriptor never holds `nil` at runtime.
@@ -1123,8 +1123,26 @@
   (if (fx= (len hn) 0)
     0
     (case (at hn 0)
+      (101
+       (cond
+         ((and (equal argc 1) (equal hn "ext-bytes-from-str")) "str")
+         ((and (equal argc 1) (equal hn "ext-bytes-len")) "ext-bytes")
+         ((and (equal argc 2) (xa-str-in hn "ext-bytes-u8-at" "ext-bytes-u16-at" "ext-bytes-u32-at"
+                                           "ext-bytes-i64-at" "ext-bytes-u64-at"))
+          (if (equal idx 0) "ext-bytes" 1))
+         ((and (equal argc 2) (equal hn "ext-bytes-eq")) "ext-bytes")
+         ((and (equal argc 3) (xa-str-in hn "ext-bytes-slice" "ext-bytes-to-str"))
+          (if (equal idx 0) "ext-bytes" 1))
+         ((and (equal argc 3) (equal hn "ext-bytes-eq-str-at"))
+          (cond ((equal idx 0) "ext-bytes") ((equal idx 1) 1) (t "str")))
+         ((and (equal argc 4) (equal hn "ext-bytes-crc32c"))
+          (if (equal idx 1) "ext-bytes" 1))
+         ((and (equal argc 4) (equal hn "ext-bytes-cmp-str-range"))
+          (cond ((equal idx 0) "ext-bytes") ((equal idx 3) "str") (t 1)))
+         (t 0)))
       (102
        (cond
+         ((and (equal argc 1) (equal hn "ffi-ext-bytes-wrap")) 1)
          ((or (and (equal hn "fx-") (or (equal argc 1) (equal argc 2)))
               (and (equal argc 2)
                 (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="

@@ -1065,8 +1065,9 @@
                   (exps (if (pairp ffi) (cdr ffi) nil))
                   (cbs (xa-ffi-collect-callbacks cmod0b))
                   (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
+                  (eb-roots (if lib-p1 (xa-ffi-eb-rt-roots) nil))
                   (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1
-                                 (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))
+                                 (xa-append-fast eb-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls)))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
                   (rt-fn-lbl-map (xa-acr-lib-rt-lbls lib-p1 merged-lbls (cdr rt-pr)))
@@ -1129,7 +1130,7 @@
                   (data-all (xa-append-fast (car rt-split) (xa-append-fast acr-data udata)))
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p1
-                           (xa-append-fast (xa-ffi-lifecycle-names pfx) exp-csyms)
+                           (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
                               (cons 'bss-lbls (cddr rt-split))))
