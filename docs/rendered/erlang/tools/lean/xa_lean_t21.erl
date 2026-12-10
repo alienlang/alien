@@ -8,8 +8,10 @@ xal_t21_dyn_desugar(Forms, Pre, Roots) ->
     case (not al_truthy(xat21_has_dyn_p([Forms]))) of
         true -> al_cons(true, Forms);
         false ->
-            Xf = xal_expand_thread_forms(Forms),
-            xat21_dyn_desugar(Xf, Pre, xal_t18b_compute_reach(Xf, Roots))
+            xal_let_ok(
+                (xf(xal_expand_thread_forms(Forms)))(),
+                xat21_dyn_desugar(xf, Pre, xal_t18b_compute_reach(xf, Roots))
+            )
     end.
 
 %% True for a `(dyn spec)` type form.

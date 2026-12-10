@@ -11,6 +11,11 @@ xal_thread_bad_head_p(Hn) ->
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse
+        (Hn =:= "if-some") orelse
+        (Hn =:= "when-some") orelse
+        (Hn =:= "if-match") orelse
+        (Hn =:= "when-match") orelse
+        (Hn =:= "pack-dyn") orelse
         (Hn =:= "let") orelse
         (Hn =:= "let*") orelse
         (Hn =:= "par-let") orelse

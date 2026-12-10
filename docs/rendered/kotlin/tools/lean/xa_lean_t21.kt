@@ -7,8 +7,10 @@ fun xalT21DynDesugar(forms: Any?, pre: Any?, roots: Any?): Any? {
     if (!(xat21HasDynP(listOf(forms)) != null)) {
         return Pair(true, forms)
     } else {
-        val xf = xalExpandThreadForms(forms)
-        return xat21DynDesugar(xf, pre, xalT18bComputeReach(xf, roots))
+        return xalLetOk(
+            xf(xalExpandThreadForms(forms))(),
+            xat21DynDesugar(xf, pre, xalT18bComputeReach(xf, roots))
+        )
     }
 }
 

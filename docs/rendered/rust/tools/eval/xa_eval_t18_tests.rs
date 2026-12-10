@@ -323,12 +323,21 @@ pub fn xae_test_t18_binding_forms() -> Val {
                                         "Invalid ->> step:",
                                         xae_make_env()
                                     ))) {
-                                    xae_assert_err_msg(
-                                        "t18-thread-bad-when-match",
-                                        "(->> 1 (when-match _ 2))",
-                                        "Invalid ->> step:",
-                                        xae_make_env()
-                                    )
+                                    if al_truthy(&(xae_assert_err_msg(
+                                            "t18-thread-bad-when-match",
+                                            "(->> 1 (when-match _ 2))",
+                                            "Invalid ->> step:",
+                                            xae_make_env()
+                                        ))) {
+                                        xae_assert_err_msg(
+                                            "t18-thread-bad-nil-head",
+                                            "(->> 1 (nil 2))",
+                                            "Invalid ->> step:",
+                                            xae_make_env()
+                                        )
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }

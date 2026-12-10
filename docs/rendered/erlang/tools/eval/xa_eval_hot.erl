@@ -1879,7 +1879,9 @@ xae_thread_validate_step(Step) ->
         false -> case ((is_list(Step) andalso Step =/= []) andalso al_truthy(xae_proper_list_p(Step))) of
             true -> Shd = al_car(Step),
             case ((is_list(Shd) andalso Shd =/= []) orelse
-                (is_atom(Shd) andalso (not al_truthy(xae_thread_bad_head_p(string:lowercase(al_str(Shd))))))) of
+                (is_atom(Shd) andalso
+                    (not (Shd =:= nil orelse Shd =:= [])) andalso
+                    (not al_truthy(xae_thread_bad_head_p(string:lowercase(al_str(Shd))))))) of
                 true -> true;
                 false -> xae_raise(("Invalid ->> step: " ++ xae_format_sexp(Step)))
             end;
