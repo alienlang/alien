@@ -2187,6 +2187,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list("rt_acr_reactor_heap_push", al_list("i64", "i64"), al_list("i64")),
     al_list("rt_acr_reactor_heap_remove", al_list("i64", "i64"), nullptr),
     al_list(
+      "rt_acr_reactor_epoll_repoll",
+      al_list("i64", "i64", "i64", "i64"),
+      al_list("i64")
+    ),
+    al_list(
       "rt_acr_reactor_poll_shard_ex",
       al_list("i64", "i64", "i64", "i64", "i64", "i64"),
       nullptr
@@ -2255,6 +2260,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
     al_list("rt_acr_tcp_fd_publish_kind", al_list("i64", "i64"), al_list("val")),
     al_list(
       "rt_acr_reactor_wait_park",
+      al_list("i64", "i64", "i64", "i64", "i64", "i64"),
+      al_list("i64")
+    ),
+    al_list(
+      "rt_acr_reactor_wait_park_fast",
       al_list("i64", "i64", "i64", "i64", "i64", "i64"),
       al_list("i64")
     ),

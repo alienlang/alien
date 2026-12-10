@@ -24,11 +24,6 @@ def xa_acr_reactor_tcp_pinned_routines():
             [sym("val")],
             [
                 sym("if"),
-                [sym("or"), [sym("<"), sym("th"), 4096], [sym("u>="), sym("th"), 1152921504606846976]],
-                [sym("ret"), [None]]
-            ],
-            [
-                sym("if"),
                 [
                     sym("=="),
                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_reactor_inited"]], 0],
@@ -67,9 +62,13 @@ def xa_acr_reactor_tcp_pinned_routines():
                         [
                             sym("if"),
                             [
-                                sym("=="),
-                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins"]], 0],
-                                0
+                                sym("and"),
+                                [sym("!="), sym("checked_dtok"), 0],
+                                [
+                                    sym("=="),
+                                    [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_pins"]], 0],
+                                    0
+                                ]
                             ],
                             [
                                 sym("tailcall"),
@@ -88,15 +87,8 @@ def xa_acr_reactor_tcp_pinned_routines():
                                     sym("i64"),
                                     [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0]
                                 ],
-                                [
-                                    sym("ps"),
-                                    sym("i64"),
-                                    [
-                                        sym("+"),
-                                        sym("pins"),
-                                        [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72], 6]
-                                    ]
-                                ]
+                                [sym("wid_p"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72]],
+                                [sym("ps"), sym("i64"), [sym("+"), sym("pins"), [sym("shl"), sym("wid_p"), 6]]]
                             ],
                             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0, sym("th")],
                             [
@@ -107,13 +99,47 @@ def xa_acr_reactor_tcp_pinned_routines():
                                     [
                                         sym("or"),
                                         [sym("=="), [sym("and"), sym("st"), 131071], 0],
-                                        [sym("!="), [sym("and"), sym("st"), 393216], 262144],
+                                        [sym("!="), [sym("and"), sym("st"), 131072], 0],
                                         [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 0], sym("want_gen")]
                                     ],
                                     [
                                         sym("progn"),
                                         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0, 0],
                                         [sym("ret"), [None]]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("or"),
+                                        [sym("=="), [sym("and"), sym("st"), 262144], 0],
+                                        [sym("!="), [sym("and"), [sym("shr"), sym("st"), 55], 127], [sym("+"), sym("wid_p"), 1]]
+                                    ],
+                                    [
+                                        sym("progn"),
+                                        [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("ps")], 0, 0],
+                                        [
+                                            sym("let"),
+                                            [[sym("rem_ms"), sym("i64"), sym("tmo_ms")]],
+                                            [
+                                                sym("if"),
+                                                [sym(">"), sym("deadline"), 0],
+                                                [
+                                                    sym("let"),
+                                                    [[sym("left"), sym("i64"), [sym("-"), sym("deadline"), [sym("call"), "rt_acr_now_ns"]]]],
+                                                    [sym("if"), [sym("<="), sym("left"), 0], [sym("ret"), [None]]],
+                                                    [sym("set!"), sym("rem_ms"), [sym("sdiv"), [sym("+"), sym("left"), 999999], 1000000]]
+                                                ]
+                                            ],
+                                            [
+                                                sym("tailcall"),
+                                                "rt_acr_tcp_read_core",
+                                                [sym("fix-word"), [sym("shl"), sym("th"), 3]],
+                                                [sym("fix-word"), [sym("shl"), sym("max_b"), 3]],
+                                                [sym("fix-word"), [sym("shl"), sym("rem_ms"), 3]],
+                                                0
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 [
@@ -147,18 +173,7 @@ def xa_acr_reactor_tcp_pinned_routines():
                                         [sym("=="), sym("checked_dtok"), 0],
                                         [
                                             sym("let"),
-                                            [
-                                                [
-                                                    sym("dtok"),
-                                                    sym("i64"),
-                                                    [
-                                                        sym("if"),
-                                                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 24], 1],
-                                                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16],
-                                                        0
-                                                    ]
-                                                ]
-                                            ],
+                                            [[sym("dtok"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16]]],
                                             [sym("set!"), sym("checked_dtok"), 1],
                                             [
                                                 sym("if"),
@@ -191,14 +206,17 @@ def xa_acr_reactor_tcp_pinned_routines():
                                                     sym("i64"),
                                                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_rbufs"]], 0]
                                                 ],
-                                                [sym("wid"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw")], 72]],
                                                 [
                                                     sym("buf"),
                                                     sym("i64"),
                                                     [
                                                         sym("if"),
                                                         [sym("!="), sym("rb_pages"), 0],
-                                                        [sym("+"), sym("rb_pages"), [sym("shl"), [sym("+"), sym("wid"), [sym("shl"), sym("wid"), 1]], 16]],
+                                                        [
+                                                            sym("+"),
+                                                            sym("rb_pages"),
+                                                            [sym("shl"), [sym("+"), sym("wid_p"), [sym("shl"), sym("wid_p"), 1]], 16]
+                                                        ],
                                                         [sym("call"), "rt_acr_tcp_rbuf"]
                                                     ]
                                                 ],
@@ -234,8 +252,7 @@ def xa_acr_reactor_tcp_pinned_routines():
                                                             [sym(">"), sym("rc"), 0],
                                                             [sym("<"), sym("rc"), sym("max_b")],
                                                             [sym("!="), sym("epp"), 0],
-                                                            [sym("<"), sym("e0"), 2147483648],
-                                                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 24], 1]
+                                                            [sym("<"), sym("e0"), 2147483648]
                                                         ],
                                                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tslot")], 16, [sym("+"), sym("e0"), 1]]
                                                     ],
@@ -328,14 +345,33 @@ def xa_acr_reactor_tcp_pinned_routines():
                                                     sym("wr"),
                                                     sym("i64"),
                                                     [
-                                                        sym("call"),
-                                                        "rt_acr_reactor_wait_park",
-                                                        sym("fd"),
-                                                        1,
-                                                        sym("pdl"),
-                                                        [sym("+"), sym("th"), 1],
-                                                        0,
-                                                        [sym("or"), 1, [sym("shl"), sym("wtok"), 1]]
+                                                        sym("if"),
+                                                        [
+                                                            sym("and"),
+                                                            [sym("!="), sym("relp"), 0],
+                                                            [sym(">="), sym("tmo_ms"), 50],
+                                                            [sym("u<"), sym("fd"), 65536]
+                                                        ],
+                                                        [
+                                                            sym("call"),
+                                                            "rt_acr_reactor_wait_park_fast",
+                                                            sym("fd"),
+                                                            sym("th"),
+                                                            sym("tslot"),
+                                                            sym("relp"),
+                                                            sym("cw"),
+                                                            sym("wtok")
+                                                        ],
+                                                        [
+                                                            sym("call"),
+                                                            "rt_acr_reactor_wait_park",
+                                                            sym("fd"),
+                                                            1,
+                                                            sym("pdl"),
+                                                            [sym("+"), sym("th"), 1],
+                                                            0,
+                                                            [sym("or"), 1, [sym("shl"), sym("wtok"), 1]]
+                                                        ]
                                                     ]
                                                 ]
                                             ],
@@ -523,30 +559,44 @@ def xa_acr_reactor_tcp_read_core_routines():
                                     sym("tbl_p"),
                                     sym("i64"),
                                     [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_tcp_fd_tbl"]], 0]
+                                ],
+                                [
+                                    sym("cw_p"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122896]], 0]
                                 ]
                             ],
                             [
                                 sym("if"),
+                                [sym("and"), [sym("!="), sym("pins"), 0], [sym("!="), sym("tbl_p"), 0], [sym("!="), sym("cw_p"), 0]],
                                 [
-                                    sym("and"),
-                                    [sym("!="), sym("pins"), 0],
-                                    [sym("!="), sym("tbl_p"), 0],
+                                    sym("let"),
                                     [
-                                        sym("!="),
                                         [
-                                            sym("and"),
+                                            sym("st0"),
+                                            sym("i64"),
                                             [
                                                 sym("load-acq"),
                                                 sym("i64"),
                                                 [sym("i64->ptr"), [sym("+"), sym("tbl_p"), [sym("shl"), [sym("and"), sym("th"), 4095], 6]]],
                                                 8
-                                            ],
-                                            262144
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("and"),
+                                            [sym("!="), [sym("and"), sym("st0"), 262144], 0],
+                                            [
+                                                sym("=="),
+                                                [sym("and"), [sym("shr"), sym("st0"), 55], 127],
+                                                [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cw_p")], 72], 1]
+                                            ]
                                         ],
-                                        0
+                                        [sym("tailcall"), "rt_acr_tcp_read_pinned", sym("th"), sym("max_b"), sym("tmo_ms"), sym("pins")]
                                     ]
-                                ],
-                                [sym("tailcall"), "rt_acr_tcp_read_pinned", sym("th"), sym("max_b"), sym("tmo_ms"), sym("pins")]
+                                ]
                             ]
                         ]
                     ],
