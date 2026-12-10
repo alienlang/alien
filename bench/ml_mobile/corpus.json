@@ -1,0 +1,1789 @@
+{
+  "claim_boundary": "fixed-suite noninferiority only; zero population confidence claim",
+  "corpus_id": "ml_mobile_gate_v1",
+  "corpus_sha256": "99425699e01083a6dfe643e6371c7e157e4d15176a518793d66310e3e7bae5a3",
+  "decode_excerpt_count": 64,
+  "decode_excerpts": [
+    {
+      "domain": "prose",
+      "excerpt_index": 0,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 0 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 1,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 1 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 2,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 2 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 3,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 3 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 4,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 4 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 5,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 5 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 6,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 6 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 7,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 7 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    },
+    {
+      "domain": "prose",
+      "excerpt_index": 8,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 8 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 9,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 9 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 10,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 10 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 11,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 11 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 12,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 12 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 13,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 13 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 14,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 14 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 15,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 15 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    },
+    {
+      "domain": "prose",
+      "excerpt_index": 16,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 16 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 17,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 17 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 18,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 18 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 19,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 19 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 20,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 20 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 21,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 21 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 22,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 22 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 23,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 23 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    },
+    {
+      "domain": "prose",
+      "excerpt_index": 24,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 24 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 25,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 25 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 26,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 26 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 27,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 27 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 28,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 28 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 29,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 29 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 30,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 30 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 31,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 31 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    },
+    {
+      "domain": "prose",
+      "excerpt_index": 32,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 32 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 33,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 33 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 34,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 34 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 35,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 35 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 36,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 36 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 37,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 37 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 38,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 38 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 39,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 39 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    },
+    {
+      "domain": "prose",
+      "excerpt_index": 40,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 40 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 41,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 41 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 42,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 42 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 43,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 43 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 44,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 44 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 45,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 45 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 46,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 46 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 47,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 47 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    },
+    {
+      "domain": "prose",
+      "excerpt_index": 48,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 48 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 49,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 49 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 50,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 50 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 51,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 51 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 52,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 52 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 53,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 53 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 54,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 54 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 55,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 55 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    },
+    {
+      "domain": "prose",
+      "excerpt_index": 56,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 56 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky."
+    },
+    {
+      "domain": "technical",
+      "excerpt_index": 57,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 57 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers."
+    },
+    {
+      "domain": "code",
+      "excerpt_index": 58,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 58 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }"
+    },
+    {
+      "domain": "mathematics",
+      "excerpt_index": 59,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 59 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n."
+    },
+    {
+      "domain": "dialogue",
+      "excerpt_index": 60,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 60 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap."
+    },
+    {
+      "domain": "science",
+      "excerpt_index": 61,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 61 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition."
+    },
+    {
+      "domain": "history",
+      "excerpt_index": 62,
+      "held_out": false,
+      "text": "ml_mobile_gate_v1 excerpt 62 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables."
+    },
+    {
+      "domain": "held-out-recent",
+      "excerpt_index": 63,
+      "held_out": true,
+      "text": "ml_mobile_gate_v1 excerpt 63 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+    }
+  ],
+  "decode_positions_per_excerpt": 126,
+  "decode_scored_positions": 8064,
+  "license": "public-domain and permissively licensed multi-domain excerpts plus held-out recent-text slice",
+  "llm_margins": {
+    "calibration_status": "provisional-defaults",
+    "delegate": {
+      "decode": {
+        "delta_nll_max_ratio": 1.02,
+        "excerpt_max_ratio": 1.05,
+        "pos_max_nats": 4.0,
+        "top1_rational": {
+          "den": 100,
+          "num": 1
+        }
+      },
+      "prefill": {
+        "delta_nll_max_ratio": 1.02,
+        "prompt_max_nats": 2.0,
+        "top1_rational": {
+          "den": 100,
+          "num": 1
+        }
+      }
+    },
+    "format_matched": {
+      "decode": {
+        "delta_nll_max_ratio": 1.01,
+        "excerpt_max_ratio": 1.05,
+        "pos_max_nats": 4.0,
+        "top1_rational": {
+          "den": 100,
+          "num": 1
+        }
+      },
+      "prefill": {
+        "delta_nll_max_ratio": 1.015,
+        "prompt_max_nats": 2.0,
+        "top1_rational": {
+          "den": 200,
+          "num": 3
+        }
+      }
+    },
+    "system": {
+      "decode": {
+        "delta_nll_max_ratio": 1.05,
+        "excerpt_max_ratio": 1.12,
+        "pos_max_nats": 6.0,
+        "top1_rational": {
+          "den": 100,
+          "num": 3
+        }
+      },
+      "prefill": {
+        "delta_nll_max_ratio": 1.06,
+        "prompt_max_nats": 4.0,
+        "top1_rational": {
+          "den": 25,
+          "num": 1
+        }
+      }
+    }
+  },
+  "near_tie_gap": 0.1,
+  "parity_prompt_count": 64,
+  "parity_prompts": [
+    "Parity prompt 0: ml_mobile_gate_v1 excerpt 0 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 1: ml_mobile_gate_v1 excerpt 1 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 2: ml_mobile_gate_v1 excerpt 2 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 3: ml_mobile_gate_v1 excerpt 3 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 4: ml_mobile_gate_v1 excerpt 4 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 5: ml_mobile_gate_v1 excerpt 5 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 6: ml_mobile_gate_v1 excerpt 6 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 7: ml_mobile_gate_v1 excerpt 7 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes.",
+    "Parity prompt 8: ml_mobile_gate_v1 excerpt 8 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 9: ml_mobile_gate_v1 excerpt 9 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 10: ml_mobile_gate_v1 excerpt 10 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 11: ml_mobile_gate_v1 excerpt 11 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 12: ml_mobile_gate_v1 excerpt 12 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 13: ml_mobile_gate_v1 excerpt 13 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 14: ml_mobile_gate_v1 excerpt 14 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 15: ml_mobile_gate_v1 excerpt 15 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes.",
+    "Parity prompt 16: ml_mobile_gate_v1 excerpt 16 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 17: ml_mobile_gate_v1 excerpt 17 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 18: ml_mobile_gate_v1 excerpt 18 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 19: ml_mobile_gate_v1 excerpt 19 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 20: ml_mobile_gate_v1 excerpt 20 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 21: ml_mobile_gate_v1 excerpt 21 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 22: ml_mobile_gate_v1 excerpt 22 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 23: ml_mobile_gate_v1 excerpt 23 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes.",
+    "Parity prompt 24: ml_mobile_gate_v1 excerpt 24 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 25: ml_mobile_gate_v1 excerpt 25 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 26: ml_mobile_gate_v1 excerpt 26 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 27: ml_mobile_gate_v1 excerpt 27 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 28: ml_mobile_gate_v1 excerpt 28 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 29: ml_mobile_gate_v1 excerpt 29 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 30: ml_mobile_gate_v1 excerpt 30 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 31: ml_mobile_gate_v1 excerpt 31 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes.",
+    "Parity prompt 32: ml_mobile_gate_v1 excerpt 32 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 33: ml_mobile_gate_v1 excerpt 33 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 34: ml_mobile_gate_v1 excerpt 34 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 35: ml_mobile_gate_v1 excerpt 35 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 36: ml_mobile_gate_v1 excerpt 36 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 37: ml_mobile_gate_v1 excerpt 37 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 38: ml_mobile_gate_v1 excerpt 38 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 39: ml_mobile_gate_v1 excerpt 39 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes.",
+    "Parity prompt 40: ml_mobile_gate_v1 excerpt 40 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 41: ml_mobile_gate_v1 excerpt 41 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 42: ml_mobile_gate_v1 excerpt 42 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 43: ml_mobile_gate_v1 excerpt 43 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 44: ml_mobile_gate_v1 excerpt 44 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 45: ml_mobile_gate_v1 excerpt 45 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 46: ml_mobile_gate_v1 excerpt 46 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 47: ml_mobile_gate_v1 excerpt 47 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes.",
+    "Parity prompt 48: ml_mobile_gate_v1 excerpt 48 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 49: ml_mobile_gate_v1 excerpt 49 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 50: ml_mobile_gate_v1 excerpt 50 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 51: ml_mobile_gate_v1 excerpt 51 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 52: ml_mobile_gate_v1 excerpt 52 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 53: ml_mobile_gate_v1 excerpt 53 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 54: ml_mobile_gate_v1 excerpt 54 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 55: ml_mobile_gate_v1 excerpt 55 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes.",
+    "Parity prompt 56: ml_mobile_gate_v1 excerpt 56 [prose]: The northern harbor opened before dawn as small fishing vessels crossed the channel beneath a clear winter sky.",
+    "Parity prompt 57: ml_mobile_gate_v1 excerpt 57 [technical]: A deterministic quantized matrix kernel reads aligned thirty-two element blocks and accumulates products in thirty-two bit integers.",
+    "Parity prompt 58: ml_mobile_gate_v1 excerpt 58 [code]: fn dot_q8(a: &[i8], b: &[i8]) -> i32 { let mut s: i32 = 0; for i in 0..32 { s += (a[i] as i32) * (b[i] as i32); } s }",
+    "Parity prompt 59: ml_mobile_gate_v1 excerpt 59 [mathematics]: For every positive integer n, the binomial tail probability equals the sum of combinations divided by two to the power n.",
+    "Parity prompt 60: ml_mobile_gate_v1 excerpt 60 [dialogue]: Did the calibration run finish before the timed trials began? Yes, all five fresh processes completed with zero overlap.",
+    "Parity prompt 61: ml_mobile_gate_v1 excerpt 61 [science]: Acoustic waves propagate through air at a speed that depends primarily on temperature and molecular composition.",
+    "Parity prompt 62: ml_mobile_gate_v1 excerpt 62 [history]: Early mechanical printing presses standardized page layouts and lowered the cost of reproducing mathematical tables.",
+    "Parity prompt 63: ml_mobile_gate_v1 excerpt 63 [held-out-recent]: Held-out recent-text slice entry verifying fixed-suite generalization across fresh editorial prose and structured notes."
+  ],
+  "parity_prompts_sha256": "58b41544be84c6bea3770cada9e45908e2a347501f4a8aa13f7b580bcfe7f081",
+  "prefill_prompt_count": 512,
+  "schema": "ampk-corpus-v1",
+  "vision": {
+    "comparator_mean_min": 0.95,
+    "comparator_min_min": 0.9,
+    "expected_dim": 768,
+    "f16_mean_min": 0.9999,
+    "f16_min_min": 0.999,
+    "fp32_vision_ref_sha256": "3604ccd4da73f41ce2504bd45be6790df7c8023e90497bb5324a3764f149e579",
+    "image_corpus_sha256": "7686211680b4956990c528232e27e934b33ccfb68263295ce7e00884e290d1cb",
+    "image_count": 100,
+    "preprocessing_id": "siglip-bicubic-224-v1",
+    "q8_0_mean_min": 0.999,
+    "q8_0_min_min": 0.99
+  },
+  "whisper": {
+    "comparator_sanity_wer_rational": {
+      "den": 10,
+      "num": 1
+    },
+    "format_matched_wer_rational": {
+      "den": 200,
+      "num": 1
+    },
+    "natural_stop_audio_corpus_sha256": "181267b8436503b7784f0771a5befcc1d63cc8321f87c3adcd250d08757c2977",
+    "natural_stop_transcript_sha256": "9e7be7fb863c290099ef7d1f390c0c45239b9b2b4e5dc0deab54896d9c6276b1",
+    "system_wer_rational": {
+      "den": 100,
+      "num": 1
+    },
+    "utterance_count": 100,
+    "whisper_gate_core_settings": {
+      "audio_ctx": 1500,
+      "beam_size": 1,
+      "best_of": 1,
+      "carry_initial_prompt": false,
+      "duration_ms": 0,
+      "initial_prompt_sha256": null,
+      "language": "en",
+      "max_initial_ts": 1.0,
+      "max_tokens": 0,
+      "no_context": true,
+      "no_speech_thold": 0.6,
+      "offset_ms": 0,
+      "suppress_blank": true,
+      "suppress_nst": false,
+      "task": "transcribe",
+      "temperature": 0.0,
+      "timestamps_mode": "none",
+      "vad": false
+    },
+    "whisper_gate_core_settings_id": "8ed6c0e0c348f87a8dd620f2a29c72e07728318eb24d278db5f39f60bb90289d",
+    "whisper_gate_fallback_off_defaults": {
+      "entropy_thold": 2.4,
+      "logprob_thold": -1.0,
+      "temperature_inc": 0.0
+    },
+    "whisper_gate_fallback_off_settings_id": "a354530bb333bd1d133519c4c230160f8552eaa5bcbfc48e0d1271758a0ce814",
+    "whisper_norm_id": "whisper-nfkd-ascii-v1",
+    "whisper_norm_steps": "unicode-nfkd -> strip-Mn -> ascii-latin-fold -> ascii-lower -> contractions-numbers -> strip-punct -> collapse-ws",
+    "whisper_ref_max_edits": 80,
+    "whisper_ref_tokens": [
+      [
+        "the",
+        "clear",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "clear",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "clear",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "clear",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "clear",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "quiet",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "quiet",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "quiet",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "quiet",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "quiet",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "bright",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "bright",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "bright",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "bright",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "bright",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "steady",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "steady",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "steady",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "steady",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "steady",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "rapid",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "rapid",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "rapid",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "rapid",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "rapid",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "clear",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "clear",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "clear",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "clear",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "clear",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "quiet",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "quiet",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "quiet",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "quiet",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "quiet",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "bright",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "bright",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "bright",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "bright",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "bright",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "steady",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "steady",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "steady",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "steady",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "steady",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "rapid",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "rapid",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "rapid",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "rapid",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "rapid",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "clear",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "clear",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "clear",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "clear",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "clear",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "quiet",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "quiet",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "quiet",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "quiet",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "quiet",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "bright",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "bright",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "bright",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "bright",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "bright",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "steady",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "steady",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "steady",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "steady",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "steady",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "rapid",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "rapid",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "rapid",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "rapid",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "rapid",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "clear",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "clear",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "clear",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "clear",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "clear",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "quiet",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "quiet",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "quiet",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "quiet",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "quiet",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "bright",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "bright",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "bright",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "bright",
+        "morning",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "bright",
+        "evening",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error9"
+      ],
+      [
+        "the",
+        "steady",
+        "winter",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error0"
+      ],
+      [
+        "one",
+        "steady",
+        "autumn",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error1"
+      ],
+      [
+        "this",
+        "steady",
+        "morning",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error2"
+      ],
+      [
+        "that",
+        "steady",
+        "evening",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error3"
+      ],
+      [
+        "each",
+        "steady",
+        "winter",
+        "harbor",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error4"
+      ],
+      [
+        "the",
+        "rapid",
+        "autumn",
+        "station",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error5"
+      ],
+      [
+        "one",
+        "rapid",
+        "morning",
+        "signal",
+        "carried",
+        "every",
+        "measured",
+        "record",
+        "without",
+        "error6"
+      ],
+      [
+        "this",
+        "rapid",
+        "evening",
+        "harbor",
+        "carried",
+        "all",
+        "measured",
+        "sample",
+        "without",
+        "error7"
+      ],
+      [
+        "that",
+        "rapid",
+        "winter",
+        "station",
+        "carried",
+        "every",
+        "measured",
+        "packet",
+        "without",
+        "error8"
+      ],
+      [
+        "each",
+        "rapid",
+        "autumn",
+        "signal",
+        "carried",
+        "all",
+        "measured",
+        "phrase",
+        "without",
+        "error9"
+      ]
+    ],
+    "whisper_ref_tokens_sha256": "9e7be7fb863c290099ef7d1f390c0c45239b9b2b4e5dc0deab54896d9c6276b1"
+  }
+}

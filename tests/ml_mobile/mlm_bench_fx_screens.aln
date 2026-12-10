@@ -1,0 +1,317 @@
+;;; tests/ml_mobile/mlm_bench_fx_screens.aln -- Section 4 Family 4 fixtures: paging & memory-compression
+;;; screens (Linux proc-vmstat, private-copy cgroup-v2 + page_cache_probe_source, Android SELinux-blocked
+;;; pagemap + /proc/vmstat substitution, open-time file reclaim, Apple Metal charged_peak vs ri_phys_footprint,
+;;; pre-open peak & interval reset, Apple endpoint-zero compression, Chrome single vs split process, two-part
+;;; eviction/VMA audit, HugeTLB ht, F_around 2 MiB & 32 MiB, Apple soft_faults==1, XNU REV4/5/6), shader-cache
+;;; & R1 calibration, and ELF/Python engine_sha256 manifests (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md, Sec 3.3, 3.4, 4).
+
+(module mlm_bench_fx_screens
+  (import mlm_bench_fx_base :as fb)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (export run-screens-and-manifest-fixtures)
+
+  ;; Helper: wrap a verdict fixture spec.
+  (def- vspec ((ar any) (cr any) (met str)) -> (map str any)
+    (fb/m-of (list (cons "kind" "screens") (cons "op" "verdict") (cons "arow" ar) (cons "crow" cr)
+                   (cons "metric" met) (cons "del_qualified" (fb/jt)) (cons "qual_status" "pass"))))
+
+  ;; Build clean matched memory pair (A faster/smaller: 700 MB vs 900 MB, pre_open 100 MB).
+  (def- mk-mem-pair ((os str) (bk str) (wm-a str) (rp-a str) (wm-c str) (rp-c str))
+    -> (pair (map str any) (map str any))
+    (let* ((a (fb/base-memory-row "ma" "ampk-cpu" "matched" os bk wm-a rp-a t 10 "700000000" "100000000"))
+           (c0 (fb/base-memory-row "mc" "llama.cpp" "matched" os bk wm-c rp-c nil 10 "900000000" "100000000"))
+           (c (put c0 "matched_to_row_id" "ma")))
+      (cons a c)))
+
+  ;; Helper: mutate one nested key inside timed_faults.memory.<subkey>.
+  (def- set-mem-tf ((row (map str any)) (subkey str) (k str) (v any)) -> (map str any)
+    (let* ((tf (get row "timed_faults"))
+           (mem (get tf "memory"))
+           (subm (put (get mem subkey) k v)))
+      (put row "timed_faults" (put tf "memory" (put mem subkey subm)))))
+
+  ;; Build a valid private-copy cgroup-v2 Linux MAP rss_peak pair (1024 anon KV + 100 lazy MAP minor faults).
+  (def- mk-cgroup-pair ((priv bool) (psrc str) (cs-ok bool) (mc-ok bool) (aw-bytes str))
+    -> (pair (map str any) (map str any))
+    (let* ((p (mk-mem-pair "linux6" "cpu" "map" "offline" "map" "off"))
+           (ups (list (cons "reclaim_source" "cgroup-v2")
+                      (cons "private_model_copy_verified" (if priv (fb/jt) (fb/jf)))
+                      (cons "page_cache_probe_source" psrc)
+                      (cons "cachestat_allowed" (if cs-ok (fb/jt) (fb/jf)))
+                      (cons "mincore_eligible" (if mc-ok (fb/jt) (fb/jf)))
+                      (cons "model_file_bytes" "40961")
+                      (cons "page_size_bytes" "4096")
+                      ;; ceil(40961/4096) = 11 pages, align_up(40961, 4096) = 45056 bytes
+                      (cons "model_pages_cached_after_evict_pages" (fb/v-rep-str 10 "0"))
+                      (cons "model_pages_cached_after_warm_pages" (fb/v-rep-str 10 "11"))
+                      (cons "cgroup_file_bytes_before_warm_bytes" (fb/v-rep-str 10 "10000"))
+                      (cons "cgroup_file_bytes_after_warm_bytes" (fb/v-rep-str 10 aw-bytes))
+                      (cons "cgroup_file_bytes_pre_bytes" (fb/v-rep-str 10 aw-bytes))))
+           (a (set-mem-tf (fb/m-put (car p) ups) "whole" "minor" (fb/v-rep-int 10 1124)))
+           (c (set-mem-tf (fb/m-put (cdr p) ups) "whole" "minor" (fb/v-rep-int 10 1124))))
+      (cons a c)))
+
+  ;; Build Batch 1: Paging & memory-compression fixtures (24 scenarios).
+  (def- build-paging-memory-specs () -> (list any)
+    (let* (;; 0. Clean fresh Linux MAP rss_peak with 1,124 minor faults under host-wide proc-vmstat -> win!
+           (p0 (mk-mem-pair "linux6" "cpu" "map" "offline" "map" "off"))
+           (s0 (vspec (set-mem-tf (car p0) "whole" "minor" (fb/v-rep-int 10 1124))
+                      (set-mem-tf (cdr p0) "whole" "minor" (fb/v-rep-int 10 1124)) "rss_peak"))
+           ;; 1. Clean private-copy cgroup-v2 with cachestat (mincore_eligible=false) -> win!
+           (p1 (mk-cgroup-pair t "cachestat" t nil "55056"))
+           (s1 (vspec (car p1) (cdr p1) "rss_peak"))
+           ;; 2. Non-private shared-file cgroup-v2 -> insufficient!
+           (p2 (mk-cgroup-pair nil "cachestat" t nil "55056"))
+           (s2 (vspec (car p2) (cdr p2) "rss_peak"))
+           ;; 3. Last-partial-page (< align_up(40961, 4096) = 45056: 55055 - 10000 = 45055) -> insufficient!
+           (p3 (mk-cgroup-pair t "cachestat" t nil "55055"))
+           (s3 (vspec (car p3) (cdr p3) "rss_peak"))
+           ;; 4. page_cache_probe_source=mincore && mincore_eligible=false -> insufficient!
+           (p4 (mk-cgroup-pair t "mincore" t nil "55056"))
+           (s4 (vspec (car p4) (cdr p4) "rss_peak"))
+           ;; 5 & 6. Native Android readable /proc/vmstat + SELinux-blocked pagemap (null) MAP rss_peak -> win!
+           ;;        vs Android blocked /proc/vmstat (reclaim_source=none) -> insufficient!
+           (p5 (mk-mem-pair "android15" "cpu" "map" "offline" "map" "off"))
+           (s5 (vspec (car p5) (cdr p5) "rss_peak"))
+           (s6 (vspec (put (car p5) "reclaim_source" "none") (put (cdr p5) "reclaim_source" "none") "rss_peak"))
+           ;; 7 & 8. Open-time file reclaim (pgsteal_delta > 0) on fully-repacked MAP (has_file_backed_weights=false)
+           ;;        AND unverified temporary-mmap COPY (verified_zero_model_file_maps=false) -> BOTH insufficient!
+           (p7 (mk-mem-pair "linux6" "cpu" "map" "on" "map" "on"))
+           (s7 (vspec (set-mem-tf (car p7) "whole" "reclaim_pgsteal_delta" (fb/v-rep-int 10 25600)) (cdr p7) "rss_peak"))
+           (p8 (mk-mem-pair "linux6" "cpu" "copy" "offline" "copy" "off"))
+           (c8 (set-mem-tf (fb/m-put (cdr p8) (list (cons "verified_zero_model_file_maps" (fb/jf))
+                                                    (cons "mapped_model_during_trial" (fb/jt))))
+                           "whole" "reclaim_pgsteal_delta" (fb/v-rep-int 10 25600)))
+           (s8 (vspec (car p8) c8 "rss_peak"))
+           ;; 9 & 10. Clean Apple Metal charged_peak MAP (ri_lifetime_max_phys_footprint, ampk_hot_alloc_events="n/a") -> win!
+           ;;         vs instantaneous ri_phys_footprint REJECTED for charged_peak!
+           (p9 (mk-mem-pair "macos15" "metal" "map" "offline" "map" "off"))
+           (s9 (vspec (car p9) (cdr p9) "charged_peak"))
+           (s10 (vspec (put (car p9) "charged_counter_kind" "ri_phys_footprint") (cdr p9) "charged_peak"))
+           ;; 11. Apple MAP rss_peak explicitly fail-closed -> insufficient!
+           (s11 (vspec (car p9) (cdr p9) "rss_peak"))
+           ;; 12 & 13 & 14. Pre-open transient peak (peak == at_pre_open) -> insufficient;
+           ;;               ri_interval_max_phys_footprint reset_ok=false & reset_ts >= pre_open_ts -> insufficient!
+           (s12 (vspec (put (car p9) "charged_peak_at_pre_open_bytes" (fb/v-rep-str 10 "700000000")) (cdr p9) "charged_peak"))
+           (a13 (fb/m-put (car p9) (list (cons "charged_counter_kind" "ri_interval_max_phys_footprint")
+                                         (cons "charged_counter_reset_ok" (fb/v-rep-bool 10 nil))
+                                         (cons "charged_counter_reset_ts_ns" (fb/v-rep-str 10 "1000")))))
+           (s13 (vspec a13 (cdr p9) "charged_peak"))
+           (a14 (fb/m-put a13 (list (cons "charged_counter_reset_ok" (fb/v-rep-bool 10 t))
+                                    (cons "charged_counter_reset_ts_ns" (fb/v-rep-str 10 "2000")))))
+           (s14 (vspec a14 (cdr p9) "charged_peak"))
+           ;; 15. Apple endpoint-zero compression (compressed_bytes_delta=0, decompressions=0, lifetime_delta > 0) -> insufficient!
+           (s15 (vspec (set-mem-tf (car p9) "whole" "task_compressed_lifetime_delta_bytes" (fb/v-rep-str 10 "4096"))
+                       (cdr p9) "charged_peak"))
+           ;; 16 & 17. Chrome Linux single-process VmHWM Wasm rss_peak PASSES vs split-process memory.peak REJECTED!
+           (p16 (mk-mem-pair "linux6" "cpu" "wasm-linear" "offline" "wasm-linear" "off"))
+           (a16 (fb/m-put (car p16) (list (cons "kind" "browser") (cons "browser_process_scope" "single-shared-process"))))
+           (c16 (fb/m-put (cdr p16) (list (cons "kind" "browser") (cons "browser_process_scope" "single-shared-process"))))
+           (s16 (vspec a16 c16 "rss_peak"))
+           (a17 (fb/m-put a16 (list (cons "browser_process_scope" "split-process") (cons "rss_counter_kind" "memory.peak"))))
+           (c17 (fb/m-put c16 (list (cons "browser_process_scope" "split-process") (cons "rss_counter_kind" "memory.peak"))))
+           (s17 (vspec a17 c17 "rss_peak"))
+           ;; 18 & 19 & 20. Two-part eviction/VMA audit: AMPK CPU ampk_hot_alloc_events > 0, AMPK evict_syscalls > 0,
+           ;;               comparator MAP endpoint_vma_unchanged=false -> ALL insufficient!
+           (s18 (vspec (set-mem-tf (car p0) "post_open" "ampk_hot_alloc_events" (fb/v-rep-int 10 1)) (cdr p0) "rss_peak"))
+           (s19 (vspec (set-mem-tf (car p0) "post_open" "ampk_weight_evict_syscalls" (fb/v-rep-int 10 1)) (cdr p0) "rss_peak"))
+           (s20 (vspec (car p0) (set-mem-tf (cdr p0) "post_open" "endpoint_vma_unchanged" (fb/v-rep-bool 10 nil)) "rss_peak"))
+           ;; 21 & 22 & 23. Warm timing: HugeTLB weight_vma_has_ht_flag=true (even with 0 faults!) -> insufficient;
+           ;;               Linux single-fault mismatched-residency at F_around=2MiB (W=640MiB -> 500*2MiB=1GiB >= 640MiB!) -> C contam -> insufficient;
+           ;;               Apple warm MAP soft_faults==1 (faults=1, page_ins=0) -> C contam -> insufficient!
+           (d21a (fb/base-decode-row "d21a" "ampk-cpu" "matched" "linux6" "cpu" "map" "offline" 10 100000000 0))
+           (d21c (put (fb/base-decode-row "d21c" "llama.cpp" "matched" "linux6" "cpu" "map" "off" 10 120000000 0)
+                      "matched_to_row_id" "d21a"))
+           (s21 (vspec (put d21a "weight_vma_has_ht_flag" (fb/jt)) d21c "decode"))
+           (d22a (fb/base-decode-row "d22a" "ampk-cpu" "best" "linux6" "cpu" "copy" "offline" 10 100000000 0))
+           (d22c0 (fb/m-put (fb/base-decode-row "d22c" "llama.cpp" "best" "linux6" "cpu" "map" "off" 10 120000000 0)
+                            (list (cons "paired_ampk_row_id" "d22a"))))
+           (tf22 (get d22c0 "timed_faults"))
+           (d22c (put d22c0 "timed_faults" (put tf22 "decode" (put (get tf22 "decode") "minor" (fb/v-rep-int 10 1)))))
+           (s22 (vspec d22a d22c "decode"))
+           (d23a (fb/base-decode-row "d23a" "ampk-cpu" "matched" "macos15" "cpu" "map" "offline" 10 100000000 0))
+           (d23c0 (put (fb/base-decode-row "d23c" "llama.cpp" "matched" "macos15" "cpu" "map" "off" 10 120000000 0)
+                       "matched_to_row_id" "d23a"))
+           (tf23 (get d23c0 "timed_faults"))
+           (d23c (put d23c0 "timed_faults" (put tf23 "decode" (put (get tf23 "decode") "faults" (fb/v-rep-int 10 1)))))
+           (s23 (vspec d23a d23c "decode"))
+           ;; 24. Arm-aware contamination: ONLY A timing-contaminated with tie -> insufficient + paging_triggered_arm="ampk"
+           (d24a0 (fb/base-decode-row "d24a" "ampk-cpu" "matched" "macos15" "cpu" "map" "offline" 10 100000000 0))
+           (tf24 (get d24a0 "timed_faults"))
+           (d24a (put d24a0 "timed_faults" (put tf24 "decode" (put (get tf24 "decode") "faults" (fb/v-rep-int 10 1)))))
+           (d24c (put (fb/base-decode-row "d24c" "llama.cpp" "matched" "macos15" "cpu" "map" "off" 10 100000000 0)
+                      "matched_to_row_id" "d24a"))
+           (s24 (vspec d24a d24c "decode"))
+           ;; 25. XNU task_vm_info_rev REV4 fails closed -> insufficient!
+           (d25c (put d23c0 "timed_faults" (put tf23 "decode" (put (get tf23 "decode") "task_vm_info_rev" (fb/v-rep-int 10 4)))))
+           (s25 (vspec d23a d25c "decode")))
+      (list s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 s25)))
+
+  ;; Build one R1 calibration sample matching row.
+  (def- mk-r1-sample ((row (map str any)) (rid str) (st str) (en str) (pre str) (post str) (cstate str))
+    -> (map str any)
+    (fb/m-of (list (cons "run_id" rid) (cons "engine_sha256" (get row "engine_sha256"))
+                   (cons "runtime_params_sha256" (get row "runtime_params_sha256"))
+                   (cons "engine_manifest_verified" (fb/jt))
+                   (cons "artifact_sha256" (get row "artifact_sha256")) (cons "backend" (get row "backend"))
+                   (cons "shader_cache_state" cstate) (cons "start_ts_ns" st) (cons "end_ts_ns" en)
+                   (cons "pre_open_bytes" pre) (cons "post_close_bytes" post))))
+
+  ;; Build Batch 2: Shader-cache, R1 calibration, ELF header manifest, & Python audit/confinement fixtures.
+  (def- build-shader-and-manifest-specs () -> (list any)
+    (let* (;; 0 & 1. CPU/Wasm "n/a" passes BOTH empty and warm; Metal empty-verified & warm-verified PASS!
+           (t-na (fb/base-ttft-row "tna" "ampk-cpu" "best" "macos15" "cpu" "n/a" 10 50.0))
+           (t-emp (fb/base-ttft-row "temp" "ampk-metal" "best" "macos15" "metal" "empty-verified" 10 50.0))
+           (t-wrm (fb/base-ttft-row "twrm" "ampk-metal" "best" "macos15" "metal" "warm-verified" 10 20.0))
+           (s0 (fb/m-of (list (cons "kind" "screens") (cons "op" "shader") (cons "row" t-na) (cons "want" "empty-verified") (cons "r" 10))))
+           (s1 (fb/m-of (list (cons "kind" "screens") (cons "op" "shader") (cons "row" t-emp) (cons "want" "empty-verified") (cons "r" 10))))
+           (s2 (fb/m-of (list (cons "kind" "screens") (cons "op" "shader") (cons "row" t-wrm) (cons "want" "warm-verified") (cons "r" 10))))
+           ;; 3. process-cold-unknown -> rejected!
+           (s3 (fb/m-of (list (cons "kind" "screens") (cons "op" "shader")
+                              (cons "row" (put t-emp "shader_cache_state" "process-cold-unknown"))
+                              (cons "want" "empty-verified") (cons "r" 10))))
+           ;; 4. warm-verified with mixed before+after empty_calib_runs -> rejected!
+           (ev4 (get t-wrm "shader_cache_evidence"))
+           (ec4 (get ev4 "empty_calib_runs"))
+           (ec4-mix (vec (at ec4 0) (at ec4 1) (fb/m-put (at ec4 2) (list (cons "start_ts_ns" "90000") (cons "end_ts_ns" "90050")))))
+           (t4 (put t-wrm "shader_cache_evidence" (put ev4 "empty_calib_runs" ec4-mix)))
+           (s4 (fb/m-of (list (cons "kind" "screens") (cons "op" "shader") (cons "row" t4) (cons "want" "warm-verified") (cons "r" 10))))
+           ;; 5. empty-verified with warmup_runs_executed=1 -> rejected!
+           (t5 (put t-emp "shader_cache_evidence" (put (get t-emp "shader_cache_evidence") "warmup_runs_executed" 1)))
+           (s5 (fb/m-of (list (cons "kind" "screens") (cons "op" "shader") (cons "row" t5) (cons "want" "empty-verified") (cons "r" 10))))
+           ;; 6 & 7. R1 signed median calibration (negative delta -2000 PASSES); gate_run_id injected -> REJECTED!
+           (r1-samps (vec (mk-r1-sample t-emp "r1" "100" "150" "10000" "7000" "empty-verified")
+                          (mk-r1-sample t-emp "r2" "200" "250" "10000" "8000" "empty-verified")
+                          (mk-r1-sample t-emp "r3" "300" "350" "10000" "8000" "empty-verified")
+                          (mk-r1-sample t-emp "r4" "400" "450" "10000" "9000" "empty-verified")
+                          (mk-r1-sample t-emp "r5" "500" "550" "10000" "12000" "empty-verified")))
+           (r1-row (fb/m-put t-emp (list (cons "gate_run_id" "gate_1") (cons "gate_start_ts_ns" "1000")
+                                         (cons "gate_end_ts_ns" "2000") (cons "r1_empty_samples" r1-samps))))
+           (s6 (fb/m-of (list (cons "kind" "screens") (cons "op" "r1") (cons "row" r1-row) (cons "which" "empty"))))
+           (r1-bad (put r1-row "r1_empty_samples"
+                        (vec (mk-r1-sample t-emp "gate_1" "100" "150" "10000" "8000" "empty-verified")
+                             (at r1-samps 1) (at r1-samps 2) (at r1-samps 3) (at r1-samps 4))))
+           (s7 (fb/m-of (list (cons "kind" "screens") (cons "op" "r1") (cons "row" r1-bad) (cons "which" "empty"))))
+           ;; 8..10. ELF e_entry edit 0x18c0 -> 0x18c1 CHANGES engine_sha256; .debug_info/.comment UNCHANGED!
+           (elf1 (fb/m-of (list (cons "elf_header" (fb/m-of (list (cons "e_entry" "0x18c0") (cons "e_phoff" 64))))
+                                (cons "phdrs" (vec "PT_LOAD:0x1000"))
+                                (cons "sections" (fb/m-of (list (cons ".text" "abc") (cons ".debug_info" "d1") (cons ".comment" "c1"))))
+                                (cons "shaders" (vec)))))
+           (elf2 (put elf1 "sections" (fb/m-of (list (cons ".text" "abc") (cons ".debug_info" "d2") (cons ".comment" "c2")))))
+           (elf3 (put elf1 "elf_header" (fb/m-of (list (cons "e_entry" "0x18c1") (cons "e_phoff" 64)))))
+           (s8 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "elf") (cons "doc" elf1))))
+           (s9 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "elf") (cons "doc" elf2))))
+           (s10 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "elf") (cons "doc" elf3))))
+           ;; 11..15. Python engine audit:
+           ;; 11: clean -I -S -B + nonexistent __pycache__/utf_8.pyc probe -> PASS!
+           ;; 12: existing encodings/__pycache__/utf_8.pyc opened -> REJECT!
+           ;; 13: token-2 unmanifested dynamic import -> REJECT!
+           ;; 14: native scratch read of TMPDIR/scale.bin -> REJECT!
+           ;; 15: OS-level native read confinement unavailable (os_native_confined=false) -> REJECT!
+           (py-ok (fb/m-of (list (cons "flag_I" (fb/jt)) (cons "flag_S" (fb/jt)) (cons "flag_B" (fb/jt))
+                                 (cons "pycache_prefix_empty" (fb/jt)) (cons "preflight_zero_pyc" (fb/jt))
+                                 (cons "sys_path_closed" (fb/jt)) (cons "fresh_empty_scratch_dir" (fb/jt))
+                                 (cons "scratch_read_detected" (fb/jf)) (cons "os_native_confined" (fb/jt))
+                                 (cons "native_unmanifested_read" (fb/jf))
+                                 (cons "manifest_paths" (vec "stdlib/encodings/utf_8.py" "venv/mlx_lm/generate.py"))
+                                 (cons "audit_events" (vec
+                                   (fb/m-of (list (cons "kind" "open_code") (cons "path" "stdlib/encodings/__pycache__/utf_8.pyc") (cons "exists" (fb/jf))))
+                                   (fb/m-of (list (cons "kind" "open_code") (cons "path" "stdlib/encodings/utf_8.py") (cons "exists" (fb/jt)))))))))
+           (py-pyc (put py-ok "audit_events"
+                        (vec (fb/m-of (list (cons "kind" "open_code") (cons "path" "stdlib/encodings/__pycache__/utf_8.pyc") (cons "exists" (fb/jt)))))))
+           (py-dyn (put py-ok "audit_events"
+                        (vec (fb/m-of (list (cons "kind" "import") (cons "path" "tmp/injected_tok2.py") (cons "exists" (fb/jt)))))))
+           (py-scr (put py-ok "scratch_read_detected" (fb/jt)))
+           (py-noc (put py-ok "os_native_confined" (fb/jf)))
+           (s11 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-ok))))
+           (s12 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-pyc))))
+           (s13 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-dyn))))
+           (s14 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-scr))))
+           (s15 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-noc)))))
+      (list s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15)))
+
+  ;; Build Batch 3: Extra paging edge cases (16 KiB kernel 32 MiB F_around, Linux 1->0->1 transient refault with
+  ;; pagemap=0 caught unconditionally, simultaneous post_first_pass pagemap eviction, and unmodified comparator
+  ;; internal unmap/remap with zero OS reclaim & unchanged endpoint maps PASSING).
+  (def- build-extra-paging-specs () -> (list any)
+    (let* (;; 0. 16 KiB kernel 32 MiB F_around single-fault mismatched-residency -> C contam -> insufficient!
+           (a0 (fb/base-decode-row "p16a" "ampk-cpu" "best" "android15" "cpu" "copy" "offline" 10 100000000 0))
+           (c0b (fb/m-put (fb/base-decode-row "p16c" "llama.cpp" "best" "android15" "cpu" "map" "off" 10 120000000 0)
+                          (list (cons "paired_ampk_row_id" "p16a") (cons "page_size_bytes" "16384")
+                                (cons "pmd_size_bytes" "33554432") (cons "weight_vma_kernel_page_size_bytes" "16384"))))
+           (tf0 (get c0b "timed_faults"))
+           (c0 (put c0b "timed_faults" (put tf0 "decode" (put (get tf0 "decode") "minor" (fb/v-rep-int 10 1)))))
+           (s0 (vspec a0 c0 "decode"))
+           ;; 1. Linux warm-timing 1->0->1 transient refault (pagemap 0, minor=4 at F_around=2MiB, W=640MiB -> 800MiB >= 640MiB!)
+           (a1 (fb/base-decode-row "tr1a" "ampk-cpu" "matched" "linux6" "cpu" "map" "offline" 10 100000000 0))
+           (c1b (put (fb/base-decode-row "tr1c" "llama.cpp" "matched" "linux6" "cpu" "map" "off" 10 120000000 0) "matched_to_row_id" "tr1a"))
+           (tf1 (get c1b "timed_faults"))
+           (c1 (put c1b "timed_faults" (put tf1 "decode" (put (get tf1 "decode") "minor" (fb/v-rep-int 10 4)))))
+           (s1 (vspec a1 c1 "decode"))
+           ;; 2. Linux post_first_pass simultaneous pagemap 0->1 + 1->0 eviction -> insufficient!
+           (pm2 (mk-mem-pair "linux6" "cpu" "map" "offline" "map" "off"))
+           (s2 (vspec (set-mem-tf (car pm2) "post_first_pass" "evicted_weight_pages" (fb/v-rep-str 10 "1")) (cdr pm2) "rss_peak"))
+           ;; 3. Comparator internal unmap/remap with zero OS reclaim & unchanged endpoint maps -> PASS (win)!
+           (s3 (vspec (car pm2) (set-mem-tf (cdr pm2) "whole" "minor" (fb/v-rep-int 10 512)) "rss_peak")))
+      (list s0 s1 s2 s3)))
+
+  ;; Run all Family 4 (paging, memory, shader-cache, R1, ELF/Python manifest) fixtures; returns failure count.
+  (def run-screens-and-manifest-fixtures ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((sdir (sh/path-join scratch "scr_fx"))
+           (_ (sh/mkdir-p sdir))
+           (mr (fb/run-eval-batch gen-bin sdir "paging_mem" (build-paging-memory-specs)))
+           (sr (fb/run-eval-batch gen-bin sdir "shader_man" (build-shader-and-manifest-specs)))
+           (er (fb/run-eval-batch gen-bin sdir "paging_ext" (build-extra-paging-specs)))
+           (f0 (fx+ (fb/check-eq "mem-linux-map-vmstat-win" (sj/jget-str (at mr 0) "verdict" "") "win")
+                    (fx+ (fb/check-eq "mem-cgroup-cachestat-win" (sj/jget-str (at mr 1) "verdict" "") "win")
+                         (fx+ (fb/check-eq "mem-cgroup-nonpriv-rej" (sj/jget-str (at mr 2) "verdict" "") "insufficient")
+                              (fx+ (fb/check-eq "mem-cgroup-partial-pg-rej" (sj/jget-str (at mr 3) "verdict" "") "insufficient")
+                                   (fb/check-eq "mem-cgroup-mincore-inelig" (sj/jget-str (at mr 4) "verdict" "") "insufficient"))))))
+           (f1 (fx+ (fb/check-eq "mem-android-selinux-subst-win" (sj/jget-str (at mr 5) "verdict" "") "win")
+                    (fx+ (fb/check-eq "mem-android-no-vmstat-insuff" (sj/jget-str (at mr 6) "verdict" "") "insufficient")
+                         (fx+ (fb/check-eq "mem-opentime-repack-reclaim" (sj/jget-str (at mr 7) "verdict" "") "insufficient")
+                              (fb/check-eq "mem-opentime-unverif-copy" (sj/jget-str (at mr 8) "verdict" "") "insufficient")))))
+           (f2 (fx+ (fb/check-eq "mem-apple-charged-win" (sj/jget-str (at mr 9) "verdict" "") "win")
+                    (fx+ (fb/check-eq "mem-apple-inst-phys-rej" (sj/jget-str (at mr 10) "verdict" "") "insufficient")
+                         (fx+ (fb/check-eq "mem-apple-map-rss-failclosed" (sj/jget-str (at mr 11) "verdict" "") "insufficient")
+                              (fx+ (fb/check-eq "mem-apple-preopen-peak-rej" (sj/jget-str (at mr 12) "verdict" "") "insufficient")
+                                   (fx+ (fb/check-eq "mem-apple-iv-reset-false" (sj/jget-str (at mr 13) "verdict" "") "insufficient")
+                                        (fb/check-eq "mem-apple-iv-reset-late" (sj/jget-str (at mr 14) "verdict" "") "insufficient")))))))
+           (f3 (fx+ (fb/check-eq "mem-apple-endpoint0-comp" (sj/jget-str (at mr 15) "verdict" "") "insufficient")
+                    (fx+ (fb/check-eq "mem-chrome-single-wasm-win" (sj/jget-str (at mr 16) "verdict" "") "win")
+                         (fx+ (fb/check-eq "mem-chrome-split-mempeak-rej" (sj/jget-str (at mr 17) "verdict" "") "insufficient")
+                              (fx+ (fb/check-eq "mem-ampk-cpu-hot-alloc-rej" (sj/jget-str (at mr 18) "verdict" "") "insufficient")
+                                   (fx+ (fb/check-eq "mem-ampk-evict-syscall-rej" (sj/jget-str (at mr 19) "verdict" "") "insufficient")
+                                        (fb/check-eq "mem-c-map-vma-changed-rej" (sj/jget-str (at mr 20) "verdict" "") "insufficient")))))))
+           (f4 (fx+ (fb/check-eq "warm-hugetlb-ht-rej" (sj/jget-str (at mr 21) "verdict" "") "insufficient")
+                    (fx+ (fb/check-eq "warm-linux-2mib-mism-rej" (sj/jget-str (at mr 22) "verdict" "") "insufficient")
+                         (fx+ (fb/check-eq "warm-apple-soft1-rej" (sj/jget-str (at mr 23) "verdict" "") "insufficient")
+                              (fx+ (fb/check-eq "warm-ampk-only-contam-arm" (sj/jget-str (at mr 24) "paging_triggered_arm" "") "ampk")
+                                   (fb/check-eq "warm-xnu-rev4-rej" (sj/jget-str (at mr 25) "verdict" "") "insufficient"))))))
+           (fs0 (fx+ (fb/check-eq "sh-na-ok" (sj/jget-str (at sr 0) "tag" "") "n/a")
+                     (fx+ (fb/check-eq "sh-empty-ok" (sj/jget-str (at sr 1) "tag" "") "empty-verified")
+                          (fx+ (fb/check-eq "sh-warm-ok" (sj/jget-str (at sr 2) "tag" "") "warm-verified")
+                               (fx+ (fb/check-true "sh-unknown-rej" (not (sj/jget-bool (at sr 3) "ok" t)) "unknown accepted")
+                                    (fx+ (fb/check-true "sh-mixed-ec-rej" (not (sj/jget-bool (at sr 4) "ok" t)) "mixed ec accepted")
+                                         (fb/check-true "sh-warmup1-rej" (not (sj/jget-bool (at sr 5) "ok" t)) "warmup=1 accepted")))))))
+           (fs1 (fx+ (fb/check-eq "r1-signed-median-neg" (sj/jget-str (at sr 6) "median" "") "-2000")
+                     (fb/check-true "r1-gate-inject-rej" (not (sj/jget-bool (at sr 7) "ok" t)) "gate_run_id accepted")))
+           (fs2 (fx+ (fb/check-eq "elf-debug-unchanged" (sj/jget-str (at sr 8) "tag" "") (sj/jget-str (at sr 9) "tag" ""))
+                     (fb/check-true "elf-e-entry-changed"
+                                    (not (equal (sj/jget-str (at sr 8) "tag" "") (sj/jget-str (at sr 10) "tag" "")))
+                                    "ELF e_entry edit did not change engine_sha256")))
+           (fs3 (fx+ (fb/check-true "py-audit-clean-ok" (sj/jget-bool (at sr 11) "ok" nil) "clean Python audit failed")
+                     (fx+ (fb/check-true "py-existing-pyc-rej" (not (sj/jget-bool (at sr 12) "ok" t)) "existing pyc accepted")
+                          (fx+ (fb/check-true "py-tok2-dyn-rej" (not (sj/jget-bool (at sr 13) "ok" t)) "unmanifested import accepted")
+                               (fx+ (fb/check-true "py-scratch-read-rej" (not (sj/jget-bool (at sr 14) "ok" t)) "scratch read accepted")
+                                    (fb/check-true "py-no-confinement-rej" (not (sj/jget-bool (at sr 15) "ok" t)) "unconfined native accepted"))))))
+           (fe (fx+ (fb/check-eq "warm-android-32mib-rej" (sj/jget-str (at er 0) "verdict" "") "insufficient")
+                    (fx+ (fb/check-eq "warm-linux-transient-101-rej" (sj/jget-str (at er 1) "verdict" "") "insufficient")
+                         (fx+ (fb/check-eq "mem-pagemap-evict-rej" (sj/jget-str (at er 2) "verdict" "") "insufficient")
+                              (fb/check-eq "mem-c-internal-scope-win" (sj/jget-str (at er 3) "verdict" "") "win")))))
+           (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ f4 (fx+ (fx+ fs0 fs1) (fx+ fs2 (fx+ fs3 fe)))))))
+      (if (fx= tot 0)
+        (print "[PASS] bench_protocol paging, memory, shader-cache, R1, & ELF/Python manifests (46 fixtures)")
+        nil)
+      tot)))
