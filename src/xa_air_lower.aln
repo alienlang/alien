@@ -1769,6 +1769,7 @@
     ((equal hn "pidp") "pid")
     ((equal hn "slicep") "slice")
     ((equal hn "strbufp") "strbuf")
+    ((equal hn "ext-bytes-p") "ext-bytes")
     ((equal hn "functionp") "closure")
     ((equal hn "i64-vecp") "i64-vec")
     ((equal hn "f64-vecp") "f64-vec")
@@ -1847,6 +1848,25 @@
     ((equal hn "f32-fma")       (list 3 3 "rt_b_f32_fma" nil))
     ((equal hn "f16-bits->f32") (list 1 1 "rt_b_f16_bits_to_f32" nil))
     ((equal hn "f32->f16-bits") (list 1 1 "rt_b_f32_to_f16_bits" nil))
+    (t nil)))
+
+;; Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
+(def- xa-air-l-rt-builtin-eb (hn)
+  (cond
+    ((equal hn "ffi-ext-bytes-wrap")      (list 1 1 "rt_ffi_ext_bytes_wrap" "ffi"))
+    ((equal hn "ext-bytes-from-str")      (list 1 1 "rt_ext_bytes_from_str" nil))
+    ((equal hn "ext-bytes-len")           (list 1 1 "rt_ext_bytes_len" nil))
+    ((equal hn "ext-bytes-u8-at")         (list 2 2 "rt_ext_bytes_u8_at" nil))
+    ((equal hn "ext-bytes-u16-at")        (list 2 2 "rt_ext_bytes_u16_at" nil))
+    ((equal hn "ext-bytes-u32-at")        (list 2 2 "rt_ext_bytes_u32_at" nil))
+    ((equal hn "ext-bytes-i64-at")        (list 2 2 "rt_ext_bytes_i64_at" nil))
+    ((equal hn "ext-bytes-u64-at")        (list 2 2 "rt_ext_bytes_u64_at" nil))
+    ((equal hn "ext-bytes-slice")         (list 3 3 "rt_ext_bytes_slice" nil))
+    ((equal hn "ext-bytes-to-str")        (list 3 3 "rt_ext_bytes_to_str" nil))
+    ((equal hn "ext-bytes-crc32c")        (list 4 4 "rt_ext_bytes_crc32c" nil))
+    ((equal hn "ext-bytes-eq")            (list 2 2 "rt_ext_bytes_eq" nil))
+    ((equal hn "ext-bytes-eq-str-at")     (list 3 3 "rt_ext_bytes_eq_str_at" nil))
+    ((equal hn "ext-bytes-cmp-str-range") (list 4 4 "rt_ext_bytes_cmp_str_range" nil))
     (t nil)))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte `< 109` (`_`..`l`), else nil.
@@ -1995,7 +2015,7 @@
     ((equal hn "__xa_str_range_to_sym")  (list 3 3 "rt_str_range_to_sym" nil))
     ((equal hn "__xa_map_get_str_range") (list 4 4 "rt_map_get_str_range" nil))
     ((equal hn "__xa_str_range_eq")      (list 4 4 "rt_str_range_eq" nil))
-    (t (xa-air-l-w13-fp-builtin hn))))
+    (t (or (xa-air-l-rt-builtin-eb hn) (xa-air-l-w13-fp-builtin hn)))))
 
 ;; Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 (def xa-air-l-rt-builtin-mid (hn)

@@ -742,6 +742,9 @@
                               (s3 val (call "rt_str_append2" s2 ls)))
                          (tailcall "rt_str_append2" s3 (data "rt_d_fmt_gt"))))
                     noop))
+         (eb-arm (if (get caps "has-ext-bytes")
+                   '(if (== sub 64) (tailcall "rt_w1d_fmt_tag_len" (data "rt_d_fmt_eb_pfx") (load i64 (i64->ptr op_i) 24)))
+                   noop))
          (vec-arm (if (get caps "has-vec")
                     '(if (== sub 104)
                        (let ((n i64 (load i64 (i64->ptr op_i) 8))
@@ -794,7 +797,7 @@
           (list 'let* '((op_i i64 (- w 5)) (hdr i64 (load i64 (i64->ptr op_i) 0)) (sub i64 (and hdr 248)))
             f64-arm slc-arm map-arm i64v-arm f64v-arm f32v-arm i32v-arm u8v-arm
             '(if (== sub 176) (ret (data "rt_d_fmt_fut")))
-            pid-arm vec-arm raws-arm))
+            eb-arm pid-arm vec-arm raws-arm))
         '(ret (data "rt_d_obj_str"))))))
 
 ;; Build one zero-float stub routine `(a val) (b val) -> val` raising `rt_err_not_num`.
@@ -1632,12 +1635,86 @@
       (cons "rt_err_notfn" (cons "rt_err_not_vec" (cons "rt_prim_oob" w4)))
       w4)))
 
+;; True when S-expr `x` is a kind-64 / code-22 test `(== sub 64)`, `(== kind 64)`, or `(== code 22)`.
+(def- xa-be-wasm-eb-test-p (x)
+  (and (pairp x) (eq (car x) '==) (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x))))
+       (or (and (or (eq (nth 1 x) 'sub) (eq (nth 1 x) 'kind)) (equal (nth 2 x) 64))
+           (and (eq (nth 1 x) 'code) (equal (nth 2 x) 22)))))
+
+;; Strip kind-64 / code-22 arms and revert GC bitmasks in one Alien-S expression when `has-ext-bytes` is false.
+;; Uses explicit continuation stack so Stage-0 compliance holds (zero non-tail direct self-recursion).
+(def- xa-be-wasm-strip-eb-expr (expr)
+  (xa-be-wasm-strip-eb-step expr nil))
+
+;; Continuation trampoline for `xa-be-wasm-strip-eb-expr`.
+(def- xa-be-wasm-strip-eb-step (x k)
+  (cond
+    ((equal x 38306088) (xa-be-wasm-strip-eb-cont 38305832 k))
+    ((equal x 577282360) (xa-be-wasm-strip-eb-cont 577282104 k))
+    ((equal x 577282362) (xa-be-wasm-strip-eb-cont 577282106 k))
+    ((not (pairp x)) (xa-be-wasm-strip-eb-cont x k))
+    ((and (eq (car x) 'if) (pairp (cdr x)) (xa-be-wasm-eb-test-p (nth 1 x)) (null (cdr (cdr (cdr x)))))
+     (xa-be-wasm-strip-eb-cont '(progn) k))
+    (t (xa-be-wasm-strip-eb-list x nil (eq (car x) 'or) k))))
+
+;; Strip elements of list `xs`, dropping `(== sub 64)` from `(or ...)` forms.
+(def- xa-be-wasm-strip-eb-list (xs acc or-p k)
+  (cond
+    ((null xs) (xa-be-wasm-strip-eb-cont (reverse acc) k))
+    ((and or-p (xa-be-wasm-eb-test-p (car xs)))
+     (xa-be-wasm-strip-eb-list (cdr xs) acc or-p k))
+    (t (xa-be-wasm-strip-eb-step (car xs) (cons (list acc (cdr xs) or-p) k)))))
+
+;; Apply one continuation frame of `xa-be-wasm-strip-eb-step`.
+(def- xa-be-wasm-strip-eb-cont (v k)
+  (if (null k)
+    v
+    (let ((fr (car k)))
+      (xa-be-wasm-strip-eb-list (nth 1 fr) (cons v (nth 0 fr)) (nth 2 fr) (cdr k)))))
+
+;; Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+(def- xa-be-wasm-eb-collect-forms (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (xa-be-wasm-eb-collect-forms (cdr forms)
+        (if (and (pairp f) (equal (xa-air-rt-kw-str (car f)) "routine") (pairp (cdr f)) (stringp (nth 1 f))
+                 (xa-be-wasm-has-str-p
+                   '("rt_type_name" "rt_w1d_hash_d" "rt_wasm_retguard" "rt_gc_scan_obj"
+                     "rt_w1s_gc_scan_major_loop" "rt_w1s_gc_scan_minor_loop" "rt_w1s_arena_evac_val"
+                     "rt_w1s_evac_slots" "rt_w1s_remset_ptr_obj_p" "rt_w1s_gc_scan_obj_2gen" "rt_w1s_gc_scan_obj_minor")
+                   (nth 1 f)))
+          (put acc (nth 1 f) f)
+          acc)))))
+
+;; Produce stripped Wasm32 overrides for shared routines containing kind-64 / code-22 arms when `has-ext-bytes` is nil.
+(def- xa-be-wasm-eb-zero-bloat-overrides (caps eb-fmap st-base)
+  (if (get caps "has-ext-bytes")
+    nil
+    (xa-be-wasm-eb-zb-loop
+      '("rt_type_name" "rt_w1d_hash_d" "rt_wasm_retguard" "rt_gc_scan_obj"
+        "rt_w1s_gc_scan_major_loop" "rt_w1s_gc_scan_minor_loop" "rt_w1s_arena_evac_val"
+        "rt_w1s_evac_slots" "rt_w1s_remset_ptr_obj_p" "rt_w1s_gc_scan_obj_2gen" "rt_w1s_gc_scan_obj_minor")
+      eb-fmap (nth 4 st-base) nil)))
+
+;; Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
+(def- xa-be-wasm-eb-zb-loop (nms base-fmap ovrmap acc)
+  (if (null nms)
+    acc
+    (let* ((nm (car nms))
+           (f0 (get ovrmap nm))
+           (f (if (null f0) (get base-fmap nm) f0)))
+      (xa-be-wasm-eb-zb-loop (cdr nms) base-fmap ovrmap
+        (if (null f) acc (cons (xa-be-wasm-strip-eb-expr f) acc))))))
+
 ;; Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
-(def- xa-be-wasm-rt-fixpoint (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p)
-  (let* ((ovrs (xa-append-fast own-base
-                 (xa-append-fast (xa-be-wasm-rt-override-routines)
-                   (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p))))
-         (st (xa-be-wasm-overlay-forms ovrs st0 t))
+(def- xa-be-wasm-rt-fixpoint (rem caps vis st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap)
+  (let* ((ovrs0 (xa-append-fast own-base
+                  (xa-append-fast (xa-be-wasm-rt-override-routines)
+                    (xa-be-wasm-rt-diet-overrides-for caps rt-full-set compact-p))))
+         (st-pre (xa-be-wasm-overlay-forms ovrs0 st0 t))
+         (zb (xa-be-wasm-eb-zero-bloat-overrides caps eb-fmap st-pre))
+         (st (if (null zb) st-pre (xa-be-wasm-overlay-forms zb st-pre t)))
          (w (xa-be-wasm-rt-iter-roots base-roots caps vis))
          (vis-next (xa-air-rt-raw-worklist-indexed w (map) (nth 1 st) (nth 0 st) td bclo-tbl nil))
          (caps-next (xa-be-wasm-refine-caps-raw caps vis-next (nth 0 st) td bclo-tbl)))
@@ -1646,7 +1723,7 @@
        (list caps-next vis-next st))
       ((fx<= rem 1)
        (error "xa-be-wasm: runtime capability/shaking fixpoint did not converge"))
-      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set own-base base-roots td bclo-tbl compact-p)))))
+      (t (xa-be-wasm-rt-fixpoint (fx- rem 1) caps-next vis-next st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap)))))
 
 ;; True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
 (def- xa-be-wasm-has-str-p (xs s)
@@ -1709,7 +1786,8 @@
                       "rt_wasm_sys_exit_group" "rt_wasm_sys_exit" "rt_wasm_sys_clock_gettime"
                       "rt_wasm_bswap64" "rt_wasm_umulh" "rt_wasm_mulh"))
          (base-roots (xa-append-fast sys-roots roots))
-         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base base-roots td bclo-tbl compact-p))
+         (eb-fmap (xa-be-wasm-eb-collect-forms forms (map)))
+         (fp (xa-be-wasm-rt-fixpoint 16 caps0 nil st0 rt-full-set own-base base-roots td bclo-tbl compact-p eb-fmap))
          (caps (nth 0 fp))
          (vis (nth 1 fp))
          (st (nth 2 fp))

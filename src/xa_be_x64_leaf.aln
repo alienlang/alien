@@ -974,12 +974,14 @@
                  (xa-be-x64-emit-tc-r15-lib-helpers)))))))
       (tc-r15-p
        (xa-append-fast
-         (list
-           (list 0 (cat pfx "alien_abi_version")) (list 4 0 1) (list 21)
-           (list 0 (cat pfx "alien_lib_init")) (list 7 "rt_lib_init")
-           (list 0 (cat pfx "alien_lib_thread_detach")) (list 7 "rt_lib_thread_detach")
-           (list 0 (cat pfx "alien_lib_shutdown")) (list 7 "rt_lib_shutdown")
-           (list 0 (cat pfx "alien_last_error")) (list 7 "rt_lib_last_error"))
+         (xa-append-fast
+           (xa-be-x64-emit-eb-lifecycle-wrappers pfx)
+           (list
+             (list 0 (cat pfx "alien_abi_version")) (list 4 0 1) (list 21)
+             (list 0 (cat pfx "alien_lib_init")) (list 7 "rt_lib_init")
+             (list 0 (cat pfx "alien_lib_thread_detach")) (list 7 "rt_lib_thread_detach")
+             (list 0 (cat pfx "alien_lib_shutdown")) (list 7 "rt_lib_shutdown")
+             (list 0 (cat pfx "alien_last_error")) (list 7 "rt_lib_last_error")))
          (xa-be-x64-emit-tc-r15-lib-helpers)))
       (t (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)))))
 
