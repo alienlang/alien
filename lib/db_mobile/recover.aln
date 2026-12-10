@@ -20,7 +20,8 @@
     u60-to-dec parse-log-seq parse-seg-ckpt-id
     genesis-payload-encode genesis-payload-decode
     open-select inspect-dir check-higher-unlisted-log verify-segments verify-segments-ext
-    verify-sealed-outer-ext replay-log-chain build-open-end-manifest)
+    verify-sealed-outer-ext replay-log-chain build-open-end-manifest
+    split-replaced-segs append-seg-end split-logs-at-cut append-str-lists find-seg-by-name filter-obs-keep-rows)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -700,4 +701,64 @@
                    ((res/Err _) (res/Err (RecInconsistentManifest)))
                    ((res/Ok mbytes)
                     (res/Ok (make-openendplan (fx- 1 selected-slot) new-m mbytes new-name lhdr dropped
-                                              fence))))))))))))))
+                                              fence)))))))))))))
+
+  ;; Keep genesis and non-row/non-register segments (ADMF/ADMD/vector); collect replaced row/reg segments (tail-rec).
+  (def split-replaced-segs ((segs (list sg/SegEntry)) (keep (list sg/SegEntry)) (obs (list str)) (obs-b i64))
+      -> (values (list sg/SegEntry) (list str) i64)
+    (if (null segs)
+      (values (reverse keep) (reverse obs) obs-b)
+      (let* ((se (car segs)) (k (sg/segentry-kind se)))
+        (if (or (fx= k (sg/SEG-KIND-GENESIS)) (fx= k (sg/SEG-KIND-SEARCH))
+                (fx= k (sg/SEG-KIND-SEARCH-DEL)) (fx= k (sg/SEG-KIND-VECTOR)))
+          (split-replaced-segs (cdr segs) (cons se keep) obs obs-b)
+          (split-replaced-segs (cdr segs) keep (cons (sg/segentry-name se) obs)
+                               (fx+ obs-b (sg/segentry-length se)))))))
+
+  ;; Append a SegEntry to tail of xs (100% tail-recursive).
+  (def append-seg-end ((xs (list sg/SegEntry)) (e sg/SegEntry) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
+    (if (null xs) (reverse (cons e acc)) (append-seg-end (cdr xs) e (cons (car xs) acc))))
+
+  ;; Partition logs at cut: drop closed logs fully <= cut into obs-names/obs-bytes, keep active & uncovered closed
+  ;; logs, and track exact retained closed-log bytes & filtered log-sizes map (100% tail-recursive).
+  (def split-logs-at-cut ((logs (list sg/LogEntry)) (cut i64) (lsz (map i64 i64)) (keep (list sg/LogEntry))
+                          (obs (list str)) (obs-b i64) (ret-b i64) (new-lsz (map i64 i64)))
+      -> (values (list sg/LogEntry) (list str) i64 i64 (map i64 i64))
+    (cond
+      ((null logs) (values (reverse keep) (reverse obs) obs-b ret-b new-lsz))
+      ((null (cdr logs))
+       (let* ((a (car logs)) (sq (sg/logentry-seq a)) (sz (if (has lsz sq) (get lsz sq) 0)))
+         (values (reverse (cons a keep)) (reverse obs) obs-b ret-b (put new-lsz sq sz))))
+      (t
+       (let* ((c (car logs))
+              (nxt (car (cdr logs)))
+              (sq (sg/logentry-seq c))
+              (sz (if (has lsz sq) (get lsz sq) 0)))
+         (if (fx<= (fx- (sg/logentry-first-lsn nxt) 1) cut)
+           (split-logs-at-cut (cdr logs) cut lsz keep (cons (sg/logentry-name c) obs) (fx+ obs-b sz) ret-b new-lsz)
+           (split-logs-at-cut (cdr logs) cut lsz (cons c keep) obs obs-b (fx+ ret-b sz) (put new-lsz sq sz)))))))
+
+  ;; Prepend rev in reverse onto tail (100% tail-recursive).
+  (def- rev-str-onto ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-str-onto (cdr rev) (cons (car rev) tail))))
+
+  ;; Concatenate two string lists (100% tail-recursive).
+  (def append-str-lists ((a (list str)) (b (list str))) -> (list str) (rev-str-onto (reverse a) b))
+
+  ;; Look up SegEntry by name in segs (100% tail-recursive).
+  (def find-seg-by-name ((segs (list sg/SegEntry)) (nm str)) -> (? sg/SegEntry)
+    (cond ((null segs) nil) ((equal (sg/segentry-name (car segs)) nm) (car segs)) (t (find-seg-by-name (cdr segs) nm))))
+
+  ;; True iff nm is a SEG-KIND-ROWS entry in segs (100% tail-recursive).
+  (def- row-seg-name-p ((segs (list sg/SegEntry)) (nm str)) -> bool
+    (cond
+      ((null segs) nil)
+      ((and (fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-ROWS)) (equal (sg/segentry-name (car segs)) nm)) t)
+      (t (row-seg-name-p (cdr segs) nm))))
+
+  ;; Exclude any old SEG-KIND-ROWS segment names from obs when a host-mapped view remains un-rebased (tail-rec).
+  (def filter-obs-keep-rows ((obs (list str)) (old-segs (list sg/SegEntry)) (acc (list str))) -> (list str)
+    (cond
+      ((null obs) (reverse acc))
+      ((row-seg-name-p old-segs (car obs)) (filter-obs-keep-rows (cdr obs) old-segs acc))
+      (t (filter-obs-keep-rows (cdr obs) old-segs (cons (car obs) acc))))))

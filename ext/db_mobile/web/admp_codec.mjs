@@ -99,6 +99,7 @@ export const STATUS = Object.freeze({
   UNKNOWN_OP: 910,
   DUPLICATE_KEY: 911,
   NOT_FOUND: 912,
+  BUSY: 913,
 });
 
 export const ABI_ERR = Object.freeze({
@@ -134,6 +135,7 @@ export function errorCodeFromStatus(status) {
   if (status === STATUS.HANDLE_POISONED) return 'handle-poisoned';
   if (status === STATUS.DUPLICATE_KEY) return 'duplicate-key';
   if (status === STATUS.NOT_FOUND) return 'not-found';
+  if (status === STATUS.BUSY) return 'busy';
   // Engine errors (100 + eng-err-code from lib/db_mobile/engine.aln:86-91)
   if (status === 101) return 'bad-argument';
   if (status === 102) return 'schema-error';

@@ -10,7 +10,7 @@
     EngBadPayload EngFrameTooLarge EngInvariantErr eng-err-msg eng-err-code
     TableSnap tablesnap-table tablesnap-pk-idx tablesnap-rows tablesnap-rows-checked
     tablesnap-delta-rows tablesnap-tombstones tablesnap-seg-view tablesnap-get-row
-    tablesnap-row-count tablesnap-live-bytes tablesnap-pinned-seg-bytes
+    tablesnap-row-count tablesnap-live-bytes tablesnap-pinned-seg-bytes tablesnap-delta-bytes
     DbSnap dbsnap-schema-version dbsnap-schema-fp dbsnap-schema-bytes dbsnap-tables dbsnap-total-live-bytes
     PendingPub PubNone PubCkpt PubRotate
     Engine engine-dur-mode engine-dur-class engine-heap-budget engine-replica-id engine-read-only engine-poisoned
@@ -31,6 +31,7 @@
     eng-get-row eng-get-staged-row eng-table-row-count eng-stage-write eng-stage-custom-frame
     eng-on-append-ok eng-on-flush-ok eng-on-io-fail
     eng-rotate-start eng-ckpt-start eng-ckpt-seg-written eng-ckpt-abandon eng-on-manifest-published
+    eng-on-manifest-published-rebase eng-validate-ckpt-row-view eng-has-host-mapped-view-p
     eng-on-manifest-failed eng-on-abandoned-step-done eng-on-obsolete-deleted
     eng-migrate-add-nullable-col eng-load-row-segment eng-load-row-segment-ext eng-rebase-row-view
     eng-apply-replay-frame eng-apply-replay-frame-checked)
@@ -85,7 +86,7 @@
   ;; Immutable persistent snapshot of one table (optional lazy RowSegView + delta overlay + tombstones).
   (struct TableSnap (table val/MobileTable) (pk-idx i64) (delta-rows (map i64 dbt/DbRow))
     (tombstones (map i64 bool)) (seg-view (? rsv/RowSegView)) (row-count i64) (live-bytes i64)
-    (pinned-seg-bytes i64))
+    (pinned-seg-bytes i64) (delta-bytes i64))
 
   ;; Materialize the full row map for ts, propagating any RowSegView corruption or schema failure.
   (def tablesnap-rows-checked ((ts TableSnap)) -> (res/Result (map i64 dbt/DbRow) EngErr)
@@ -250,15 +251,16 @@
     (snap-ckpt-est-parts (len (dbsnap-schema-bytes snap)) (len (map-keys (dbsnap-tables snap)))
                          (dbsnap-total-live-bytes snap)))
 
-  ;; Sum heap-resident bytes across tables in tbls: host-mapped RowSegViews charge descriptor metadata rather than
-  ;; file-backed row bytes, while delta/heap-backed rows charge full live bytes (100% tail-recursive).
+  ;; Sum heap-resident bytes across tables in tbls in O(tables): host-mapped RowSegViews charge descriptor metadata
+  ;; plus delta-bytes and tombstone overhead without materializing file-backed rows (100% tail-recursive).
   (def- sum-tables-heap-live ((tids (list i64)) (tbls (map i64 TableSnap)) (acc i64)) -> i64
     (if (null tids)
       acc
       (let* ((ts (get tbls (car tids)))
              (vw (tablesnap-seg-view ts))
              (tb (if (and (not (null vw)) (rsv/rowsegview-host-mapped vw))
-                   (fx+ 64 (fx* (len (map-keys (tablesnap-rows ts))) (ENG-ROW-FIXED-CHARGE)))
+                   (let ((d1 (cd/add-u60 (tablesnap-delta-bytes ts) (fx* (len (map-keys (tablesnap-tombstones ts))) 24))))
+                     (if (fx< d1 0) -1 (cd/add-u60 (rsv/row-seg-heap-bytes vw) d1)))
                    (cd/add-u60 (tablesnap-live-bytes ts) (tablesnap-pinned-seg-bytes ts))))
              (nxt (if (fx< tb 0) -1 (cd/add-u60 acc tb))))
         (if (fx< nxt 0) -1 (sum-tables-heap-live (cdr tids) tbls nxt)))))
@@ -343,7 +345,7 @@
           ((res/Err _) (res/Err (EngSchemaErr)))
           ((res/Ok pk-i)
            (let ((tid (dbt/tableschema-id (val/mobiletable-schema mt))))
-             (init-tables-loop (cdr ts) (put acc tid (make-tablesnap mt pk-i (map) (map) nil 0 0 0)))))))))
+             (init-tables-loop (cdr ts) (put acc tid (make-tablesnap mt pk-i (map) (map) nil 0 0 0 0)))))))))
 
   ;; Create a brand-new database engine and its initial files (`genesis.adms` with ADMG v1 + full ADSC v1 initial
   ;; schema & 60-bit replica-id, `log-1.adml` header, `manifest.0`), validating initial heap peak against budget.
@@ -594,14 +596,16 @@
                       (let* ((tlb (cd/add-u60 (fx- (tablesnap-live-bytes ts) old-b) new-b))
                              (tot (cd/add-u60 (fx- tot-live old-b) new-b))
                              (delta (tablesnap-delta-rows ts)) (sv (tablesnap-seg-view ts))
-                             (pin1 (if (and ex (not (null sv)) (not (has delta pk)))
+                             (in-d (has delta pk))
+                             (db1 (cd/add-u60 (fx- (tablesnap-delta-bytes ts) (if in-d old-b 0)) new-b))
+                             (pin1 (if (and ex (not (null sv)) (not in-d))
                                      (cd/add-u60 (tablesnap-pinned-seg-bytes ts) old-b)
                                      (tablesnap-pinned-seg-bytes ts)))
                              (tm (tablesnap-tombstones ts))
                              (tm1 (if (and (not (null sv)) (has tm pk)) (del tm pk) tm)))
-                        (if (or (fx< tlb 0) (fx< tot 0) (fx< pin1 0))
+                        (if (or (fx< tlb 0) (fx< tot 0) (fx< pin1 0) (fx< db1 0))
                           (res/Err (EngAdmitCapacityExceeded))
-                          (res/Ok (cons (make-tablesnap mt pki (put delta pk crow) tm1 sv nrc tlb pin1)
+                          (res/Ok (cons (make-tablesnap mt pki (put delta pk crow) tm1 sv nrc tlb pin1 db1)
                                         (cons tot old-b)))))))))))))))
       ((cd/OpDel tid pk)
        (match (tablesnap-get-row ts pk)
@@ -610,10 +614,11 @@
           (if (null old-r)
             (res/Ok (cons ts (cons tot-live 0)))
             (let* ((mt (tablesnap-table ts)) (sv (tablesnap-seg-view ts)) (delta (tablesnap-delta-rows ts))
-                   (old-b (row-live-bytes mt old-r))
-                   (pin1 (if (and (not (null sv)) (not (has delta pk)))
+                   (old-b (row-live-bytes mt old-r)) (in-d (has delta pk))
+                   (db1 (if in-d (fx- (tablesnap-delta-bytes ts) old-b) (tablesnap-delta-bytes ts)))
+                   (pin1 (if (and (not (null sv)) (not in-d))
                            (cd/add-u60 (tablesnap-pinned-seg-bytes ts) old-b) (tablesnap-pinned-seg-bytes ts)))
-                   (d1 (if (has delta pk) (del delta pk) delta)))
+                   (d1 (if in-d (del delta pk) delta)))
               (if (fx< pin1 0)
                 (res/Err (EngAdmitCapacityExceeded))
                 (match (if (null sv) (res/Ok nil) (rsv/row-seg-has sv tid pk))
@@ -622,7 +627,7 @@
                    (let ((tm1 (if in-s (put (tablesnap-tombstones ts) pk t) (tablesnap-tombstones ts))))
                      (res/Ok (cons (make-tablesnap mt (tablesnap-pk-idx ts) d1 tm1 sv
                                                    (fx- (tablesnap-row-count ts) 1)
-                                                   (fx- (tablesnap-live-bytes ts) old-b) pin1)
+                                                   (fx- (tablesnap-live-bytes ts) old-b) pin1 db1)
                                    (cons (fx- tot-live old-b) old-b))))))))))))))
 
   ;; Apply WriteOps sequentially while caching the active TableSnap across consecutive ops on the same tid.
@@ -1094,47 +1099,6 @@
                                                   (tablesnap-delta-rows ts) (tablesnap-tombstones ts))
                               acc)))))
 
-  ;; Keep genesis.adms from segs and collect names & total bytes of replaced non-genesis segments (100% tail-recursive).
-  (def- split-replaced-segs ((segs (list sg/SegEntry)) (keep (list sg/SegEntry)) (obs (list str)) (obs-b i64))
-      -> (values (list sg/SegEntry) (list str) i64)
-    (if (null segs)
-      (values (reverse keep) (reverse obs) obs-b)
-      (let ((se (car segs)))
-        (if (fx= (sg/segentry-kind se) (sg/SEG-KIND-GENESIS))
-          (split-replaced-segs (cdr segs) (cons se keep) obs obs-b)
-          (split-replaced-segs (cdr segs) keep (cons (sg/segentry-name se) obs)
-                               (fx+ obs-b (sg/segentry-length se)))))))
-
-  ;; Append a SegEntry to tail of xs (100% tail-recursive).
-  (def- append-seg-end ((xs (list sg/SegEntry)) (e sg/SegEntry) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
-    (if (null xs) (reverse (cons e acc)) (append-seg-end (cdr xs) e (cons (car xs) acc))))
-
-  ;; Partition logs at cut: drop closed logs fully <= cut into obs-names/obs-bytes, keep active & uncovered closed
-  ;; logs, and track exact retained closed-log bytes & filtered log-sizes map (100% tail-recursive).
-  (def- split-logs-at-cut ((logs (list sg/LogEntry)) (cut i64) (lsz (map i64 i64)) (keep (list sg/LogEntry))
-                           (obs (list str)) (obs-b i64) (ret-b i64) (new-lsz (map i64 i64)))
-      -> (values (list sg/LogEntry) (list str) i64 i64 (map i64 i64))
-    (cond
-      ((null logs) (values (reverse keep) (reverse obs) obs-b ret-b new-lsz))
-      ((null (cdr logs))
-       (let* ((a (car logs)) (sq (sg/logentry-seq a)) (sz (if (has lsz sq) (get lsz sq) 0)))
-         (values (reverse (cons a keep)) (reverse obs) obs-b ret-b (put new-lsz sq sz))))
-      (t
-       (let* ((c (car logs))
-              (nxt (car (cdr logs)))
-              (sq (sg/logentry-seq c))
-              (sz (if (has lsz sq) (get lsz sq) 0)))
-         (if (fx<= (fx- (sg/logentry-first-lsn nxt) 1) cut)
-           (split-logs-at-cut (cdr logs) cut lsz keep (cons (sg/logentry-name c) obs) (fx+ obs-b sz) ret-b new-lsz)
-           (split-logs-at-cut (cdr logs) cut lsz (cons c keep) obs obs-b (fx+ ret-b sz) (put new-lsz sq sz)))))))
-
-  ;; Prepend rev in reverse onto tail (100% tail-recursive).
-  (def- rev-str-onto ((rev (list str)) (tail (list str))) -> (list str)
-    (if (null rev) tail (rev-str-onto (cdr rev) (cons (car rev) tail))))
-
-  ;; Concatenate two string lists (100% tail-recursive).
-  (def- append-str-lists ((a (list str)) (b (list str))) -> (list str) (rev-str-onto (reverse a) b))
-
   ;; Phase 1 of checkpoint (section 6.6): pins `dur-snap` at `cut = durable-frontier`, requires `ckpt-id > last-ckpt-id`
   ;; (burning `ckpt-id` immediately so failed attempts can never collide), encodes ADRS+ADSC -> ADMS, charges heap
   ;; (pinned snap + encoding buffer), admits & dispatches `ckpt-in-flight = seg-bytes`, and records `(PubCkpt ...)`
@@ -1151,11 +1115,28 @@
       (t
        (let* ((dsnap (engine-dur-snap eng))
               (cut (engine-durable-frontier eng))
+              (est0 (snap-ckpt-est dsnap))
+              (pinned0 (if (fx= cut (engine-published-lsn eng)) 0 (dbsnap-total-live-bytes dsnap)))
+              (pre-pk (if (fx< est0 0) -1 (cd/add-u60 pinned0 est0)))
               (tids (cd/sort-i64 (map-keys (dbsnap-tables dsnap)) nil))
               (srcs (build-rsv-srcs tids (dbsnap-tables dsnap) nil)))
-         (match (rsv/row-seg-encode-merged (dbsnap-schema-bytes dsnap) srcs)
-           ((res/Err e) (res/Err (map-codec-err e)))
-           ((res/Ok pay)
+         (if (or (fx< est0 0) (fx< pre-pk 0))
+           (res/Err (EngAdmitCapacityExceeded))
+           (bind (new-logs0 _ol0 _olb0 _rc0 _nlsz0)
+                 (rc/split-logs-at-cut (engine-listed-logs eng) cut (engine-log-sizes eng) nil nil 0 0 (map))
+             (if (fx> (len new-logs0) (ad/ADMIT-MAX-OP-LOGS))
+               (res/Err (EngAdmitMaintenanceRequired))
+               (match (check-and-build-heap (engine-heap-ledger eng) (engine-staged-head-snap eng)
+                                            (engine-pub-unflushed eng) (engine-staged eng) (PubNone) pre-pk)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok _)
+                  (match (ad/admit-start-ckpt (engine-storage-ledger eng) free-bytes est0
+                                              (fx+ (len (engine-listed-segs eng)) 1))
+                    ((res/Err e) (res/Err (map-admit-err e)))
+                    ((res/Ok _)
+                     (match (rsv/row-seg-encode-merged (dbsnap-schema-bytes dsnap) srcs)
+                   ((res/Err e) (res/Err (map-codec-err e)))
+                   ((res/Ok pay)
             (let ((sh (sg/make-segheader (sg/SEG-KIND-ROWS) (dbsnap-schema-fp dsnap) (dbsnap-schema-version dsnap)
                                          0 0 cut (len pay) ckpt-id)))
               (match (sg/adms-encode sh pay)
@@ -1165,16 +1146,16 @@
                         (scrc (bytes-crc32c seg-b 0 (fx- sbytes (sg/ADMS-TRAILER-BYTES))))
                         (sname (cat "seg-" (cat (cd/u60-to-dec ckpt-id) "-0.adms")))
                         (new-se (sg/make-segentry (sg/SEG-KIND-ROWS) sname sbytes scrc cut 0 0)))
-                   (bind (gen-segs obs-segs obs-seg-bytes) (split-replaced-segs (engine-listed-segs eng) nil nil 0)
-                     (let ((new-segs (append-seg-end gen-segs new-se nil)))
+                   (bind (gen-segs obs-segs obs-seg-bytes) (rc/split-replaced-segs (engine-listed-segs eng) nil nil 0)
+                     (let ((new-segs (rc/append-seg-end gen-segs new-se nil)))
                        (bind (new-logs obs-logs obs-log-bytes ret-closed new-lsz)
-                             (split-logs-at-cut (engine-listed-logs eng) cut (engine-log-sizes eng)
-                                                nil nil 0 0 (map))
+                             (rc/split-logs-at-cut (engine-listed-logs eng) cut (engine-log-sizes eng)
+                                                   nil nil 0 0 (map))
                          (if (fx> (len new-logs) (ad/ADMIT-MAX-OP-LOGS))
                            (res/Err (EngAdmitMaintenanceRequired))
                            (let* ((new-gen (fx+ (engine-manifest-gen eng) 1))
                                   (tgt-slot (fx- 1 (engine-selected-slot eng)))
-                                  (obs-all (append-str-lists obs-segs obs-logs))
+                                  (obs-all (rc/append-str-lists obs-segs obs-logs))
                                   (pinned (if (fx= cut (engine-published-lsn eng)) 0 (dbsnap-total-live-bytes dsnap)))
                                   (cfp (dbsnap-schema-fp dsnap))
                                   (cver (dbsnap-schema-version dsnap))
@@ -1214,7 +1195,7 @@
                                                                   (engine-listed-segs eng) (engine-log-sizes eng)
                                                                   sl2 (engine-stage-state eng) hl1)))
                                            (res/Ok (make-ckptstartresult eng1 sname seg-b tgt-slot
-                                                                         new-gen mb))))))))))))))))))))))))))
+                                                                         new-gen mb)))))))))))))))))))))))))))))))))
 
   ;; Phase 2 of checkpoint: shell reports the checkpoint segment file settled on disk (moves ckpt-in-flight into
   ;; ckpt-written-partial and releases the transient segment encoding buffer).
@@ -1270,6 +1251,84 @@
                                       (engine-stage-state eng) hl1)))
               (res/Ok (make-manifestfailresult eng1 (if written (list sn) nil)))))))
         (_ (res/Err (EngInvalidState))))))
+
+  ;; True iff any table in tbls holds a host-mapped RowSegView (100% tail-recursive).
+  (def- tbls-host-mapped-p ((tids (list i64)) (tbls (map i64 TableSnap))) -> bool
+    (cond
+      ((null tids) nil)
+      (t (let ((vw (tablesnap-seg-view (get tbls (car tids)))))
+           (if (and (not (null vw)) (rsv/rowsegview-host-mapped vw))
+             t
+             (tbls-host-mapped-p (cdr tids) tbls))))))
+
+  ;; True iff snap holds any host-mapped RowSegView.
+  (def- snap-host-mapped-p ((snap DbSnap)) -> bool
+    (let ((tbls (dbsnap-tables snap))) (tbls-host-mapped-p (map-keys tbls) tbls)))
+
+  ;; True iff any staged entry holds a host-mapped RowSegView (100% tail-recursive).
+  (def- staged-host-mapped-p ((xs (list StagedEntry))) -> bool
+    (cond ((null xs) nil) ((snap-host-mapped-p (stagedentry-snap (car xs))) t) (t (staged-host-mapped-p (cdr xs)))))
+
+  ;; True iff any pub-unflushed entry holds a host-mapped RowSegView (100% tail-recursive).
+  (def- unfl-host-mapped-p ((xs (list PubUnflushed))) -> bool
+    (cond ((null xs) nil) ((snap-host-mapped-p (pubunflushed-snap (car xs))) t) (t (unfl-host-mapped-p (cdr xs)))))
+
+  ;; True iff any live snapshot in eng references a host-mapped RowSegView.
+  (def eng-has-host-mapped-view-p ((eng Engine)) -> bool
+    (or (snap-host-mapped-p (engine-pub-snap eng))
+        (snap-host-mapped-p (engine-dur-snap eng))
+        (snap-host-mapped-p (engine-staged-head-snap eng))
+        (staged-host-mapped-p (engine-staged eng))
+        (unfl-host-mapped-p (engine-pub-unflushed eng))))
+
+  ;; Validate a candidate checkpoint replacement row segment at attach time (before manifest write) and build its DbSnap.
+  (def eng-validate-ckpt-row-view ((eng Engine) (nm str) (seg-bytes ext-bytes) (host-mapped bool))
+      -> (res/Result DbSnap EngErr)
+    (if (engine-poisoned eng)
+      (res/Err (EngPoisoned))
+      (match (engine-pending-pub eng)
+        ((PubCkpt _ _ cid sn sb _ cut cfp cver _ nsegs _ _ _ _ _ _)
+         (let ((se (rc/find-seg-by-name nsegs sn)))
+           (if (or (not (equal nm sn)) (null se))
+             (res/Err (EngBadArg))
+             (match (rsv/row-seg-validate-ckpt-ext seg-bytes host-mapped sb (sg/segentry-crc32c se) cut cid cfp cver)
+               ((res/Err e) (res/Err (map-codec-err e)))
+               ((res/Ok vw)
+                (let ((sc (rsv/rowsegview-schema vw)))
+                  (match (init-rsv-tables (cd/adscpayload-tables sc) vw (map) 0)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok pr)
+                     (res/Ok (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc)
+                                          (rsv/rowsegview-schema-bytes vw) (car pr) (cdr pr)))))))))))
+        (_ (res/Err (EngInvalidState))))))
+
+  ;; Phase 3 (success) with atomic optional pre-validated replacement DbSnap rebase and strict eligible-for-release
+  ;; filtering (never returns an old mapped row segment name if any live snapshot still references a host-mapped view).
+  (def eng-on-manifest-published-rebase ((eng Engine) (gen i64) (rebased (? DbSnap)))
+      -> (res/Result ManifestPubResult EngErr)
+    (if (and (not (null rebased)) (or (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))))
+      (res/Err (EngInvalidState))
+      (let ((old-segs (engine-listed-segs eng)))
+        (match (eng-on-manifest-published eng gen)
+          ((res/Err e) (res/Err e))
+          ((res/Ok mr)
+           (let ((eng0 (manifestpubresult-engine mr)) (obs0 (manifestpubresult-obsolete-files mr)))
+             (if (not (null rebased))
+               (let* ((hl1 (recompute-heap (engine-heap-ledger eng0) rebased nil nil (PubNone)))
+                      (eng1 (make-engine (engine-dur-mode eng0) (engine-dur-class eng0) (engine-heap-budget eng0)
+                                         (engine-replica-id eng0) (engine-read-only eng0) nil (engine-open-phase eng0)
+                                         (engine-rebuild-fence-lsn eng0) (engine-published-lsn eng0)
+                                         (engine-durable-frontier eng0) (engine-cut-lsn eng0)
+                                         (engine-cut-schema-fp eng0) (engine-cut-schema-version eng0)
+                                         (engine-next-lsn eng0) (engine-manifest-gen eng0) (engine-selected-slot eng0)
+                                         (engine-last-ckpt-id eng0) (engine-last-log-seq eng0) (PubNone)
+                                         rebased rebased rebased nil nil (engine-active-log-seq eng0)
+                                         (engine-active-log-salt eng0) (engine-listed-logs eng0)
+                                         (engine-listed-segs eng0) (engine-log-sizes eng0)
+                                         (engine-storage-ledger eng0) (engine-stage-state eng0) hl1)))
+                 (res/Ok (make-manifestpubresult eng1 obs0)))
+               (let ((obs1 (if (eng-has-host-mapped-view-p eng0) (rc/filter-obs-keep-rows obs0 old-segs nil) obs0)))
+                 (res/Ok (make-manifestpubresult eng0 obs1))))))))))
 
   ;; Phase 3 (success): generation-matched `manifest-published(gen)` acknowledgement (section 6.6). Installs new
   ;; layout/slot/gen/cut-schema, clears rebuild fence ONLY when `cut >= rebuild-fence-lsn`, and returns obsolete files.
@@ -1434,16 +1493,6 @@
   (def- null-col-per-row-bytes ((g val/SyncGran)) -> i64
     (match g ((val/SyncCell) (fx+ 1 (val/SYNC-REG-OVERHEAD))) (_ 1)))
 
-  ;; True iff col type requires a declared max-bytes limit on migration (str or bytes per section 6.9).
-  (def- mig-col-limit-ok-p ((col dbt/ColDef) (lim val/ColLimit)) -> bool
-    (match (val/col-kind-of (dbt/coldef-type col))
-      ((val/ColStr) (val/collimit-has-max-bytes lim))
-      ((val/ColBytes) (val/collimit-has-max-bytes lim))
-      ((val/ColInt) t)
-      ((val/ColReal) t)
-      ((val/ColBool) t)
-      (_ nil)))
-
   ;; Finalize staged migration after rebuild admission (checks row 1 MiB limit, openability + staged heap peak, stages).
   (def- finish-mig-stage ((eng Engine) (ts TableSnap) (tid i64) (new-mt val/MobileTable) (new-ver i64) (new-fp str)
                           (adsc-b str) (frame-b str) (pay-len i64) (lsn i64) (non-empty bool) (fbp bool)
@@ -1463,7 +1512,7 @@
                                             (fx+ (ad/stagestate-unflushed-txns ss1) 1)
                                             (fx+ (ad/stagestate-unflushed-bytes ss1) fbytes) t)
                         ss1))
-                 (ts1 (make-tablesnap new-mt (tablesnap-pk-idx ts) (car rp) (map) nil rcount (cdr rp) 0))
+                 (ts1 (make-tablesnap new-mt (tablesnap-pk-idx ts) (car rp) (map) nil rcount (cdr rp) 0 (cdr rp)))
                  (tot1 (fx+ (fx- (dbsnap-total-live-bytes snap) old-live) (cdr rp)))
                  (snap1 (make-dbsnap new-ver new-fp adsc-b (put tbls tid ts1) tot1))
                  (ent (make-stagedentry lsn snap1 fbytes nil fbp post-ckpt old-ret non-empty))
@@ -1502,7 +1551,7 @@
            (match (engine-pending-pub eng) ((PubNone) nil) (_ t)))
        (res/Err (EngInvalidState)))
       ((or (not (dbt/coldef-nullable col)) (fx< free-bytes 0)) (res/Err (EngBadArg)))
-      ((not (mig-col-limit-ok-p col lim)) (res/Err (EngSchemaErr)))
+      ((not (cd/mig-col-limit-ok-p col lim)) (res/Err (EngSchemaErr)))
       ((not (has (dbsnap-tables (engine-pub-snap eng)) tid)) (res/Err (EngNotFound)))
       ((fx>= (engine-next-lsn eng) (dbt/DB-U60-MAX)) (res/Err (EngAdmitCapacityExceeded)))
       (t
@@ -1626,14 +1675,14 @@
            (let* ((tid (dbt/tableschema-id (val/mobiletable-schema mt)))
                   (td (rsv/row-seg-find-table vw tid)))
              (if (null td)
-               (init-rsv-tables (cdr mts) vw (put acc tid (make-tablesnap mt pki (map) (map) nil 0 0 0)) tot)
+               (init-rsv-tables (cdr mts) vw (put acc tid (make-tablesnap mt pki (map) (map) nil 0 0 0 0)) tot)
                (let* ((nr (rsv/rowsegtabledir-nrows td))
                       (lb (rsv/row-seg-table-live-bytes mt td (ENG-ROW-FIXED-CHARGE)))
                       (ntot (if (fx< lb 0) -1 (cd/add-u60 tot lb))))
                  (if (fx< ntot 0)
                    (res/Err (EngAdmitCapacityExceeded))
                    (init-rsv-tables (cdr mts) vw
-                                    (put acc tid (make-tablesnap mt pki (map) (map) vw nr lb 0)) ntot))))))))))
+                                    (put acc tid (make-tablesnap mt pki (map) (map) vw nr lb 0 0)) ntot))))))))))
 
   ;; Finalize eng-load-row-segment after snap s1 is constructed (shared by ADRS v1 and ADRS v2 paths).
   (def- finish-load-row-seg ((eng Engine) (h sg/SegHeader) (sc cd/AdscPayload) (s1 DbSnap) (seg-len i64))
@@ -1726,89 +1775,28 @@
       (match (rsv/row-seg-open-adms-ext seg-bytes host-mapped)
         ((res/Err e) (res/Err (map-codec-err e)))
         ((res/Ok pr0)
-         (let* ((vw (cdr pr0)) (sc (rsv/rowsegview-schema vw)) (sb (rsv/rowsegview-schema-bytes vw)))
-           (match (init-rsv-tables (cd/adscpayload-tables sc) vw (map) 0)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (let* ((s1 (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc) sb
-                                      (car pr) (cdr pr)))
-                     (hl1 (recompute-heap (engine-heap-ledger eng) s1 nil nil (engine-pending-pub eng))))
-                (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
-                                     (engine-replica-id eng) (engine-read-only eng) nil (engine-open-phase eng)
-                                     (engine-rebuild-fence-lsn eng) (engine-published-lsn eng)
-                                     (engine-durable-frontier eng) (engine-cut-lsn eng) (engine-cut-schema-fp eng)
-                                     (engine-cut-schema-version eng) (engine-next-lsn eng)
-                                     (engine-manifest-gen eng) (engine-selected-slot eng) (engine-last-ckpt-id eng)
-                                     (engine-last-log-seq eng) (engine-pending-pub eng) s1 s1 s1 nil nil
-                                     (engine-active-log-seq eng) (engine-active-log-salt eng)
-                                     (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
-                                     (engine-storage-ledger eng) (engine-stage-state eng) hl1))))))))))
-
-  ;; True iff two column type symbols map to the same canonical validate ColKind (so 'int/'i64, 'real/'f64, 'text/'str match).
-  (def- col-type-eq-p ((ta sym) (tb sym)) -> bool
-    (match (val/col-kind-of ta)
-      ((val/ColInt) (match (val/col-kind-of tb) ((val/ColInt) t) (_ nil)))
-      ((val/ColReal) (match (val/col-kind-of tb) ((val/ColReal) t) (_ nil)))
-      ((val/ColBool) (match (val/col-kind-of tb) ((val/ColBool) t) (_ nil)))
-      ((val/ColStr) (match (val/col-kind-of tb) ((val/ColStr) t) (_ nil)))
-      ((val/ColBytes) (match (val/col-kind-of tb) ((val/ColBytes) t) (_ nil)))
-      (_ nil)))
-
-  ;; True iff old-cols is an exact name/type/nullable prefix of new-cols and the trailing new col is nullable and
-  ;; satisfies the section 6.9 declared-limit requirement (lim-last).
-  (def- mig-cols-extend-ok-p ((ocs (list dbt/ColDef)) (ncs (list dbt/ColDef)) (lim-last val/ColLimit)) -> bool
-    (cond
-      ((null ocs)
-       (and (not (null ncs)) (null (cdr ncs)) (dbt/coldef-nullable (car ncs)) (mig-col-limit-ok-p (car ncs) lim-last)))
-      ((null ncs) nil)
-      (t (let ((a (car ocs)) (b (car ncs)))
-           (if (and (equal (dbt/coldef-name a) (dbt/coldef-name b))
-                    (col-type-eq-p (dbt/coldef-type a) (dbt/coldef-type b))
-                    (eq (dbt/coldef-nullable a) (dbt/coldef-nullable b)))
-             (mig-cols-extend-ok-p (cdr ocs) (cdr ncs) lim-last)
-             nil)))))
-
-  ;; True iff old prefix of col-ids and limits [i..n) are bit-identical between old-mt and new-mt (tail-rec).
-  (def- mig-prefix-vecs-ok-p ((ocids (vec i64)) (ncids (vec i64)) (olims (vec val/ColLimit))
-                              (nlims (vec val/ColLimit)) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((la (vec-ref olims i)) (lb (vec-ref nlims i)))
-        (if (and (fx= (vec-ref ocids i) (vec-ref ncids i))
-                 (eq (val/collimit-has-max-bytes la) (val/collimit-has-max-bytes lb))
-                 (fx= (val/collimit-max-bytes la) (val/collimit-max-bytes lb))
-                 (eq (val/collimit-has-int-range la) (val/collimit-has-int-range lb))
-                 (fx= (val/collimit-min-int la) (val/collimit-min-int lb))
-                 (fx= (val/collimit-max-int la) (val/collimit-max-int lb)))
-          (mig-prefix-vecs-ok-p ocids ncids olims nlims (fx+ i 1) n)
-          nil))))
-
-  ;; True iff two MobileTables are byte-identical in canonical ADSC v1 encoding (used to verify non-target tables).
-  (def- mt-exact-eq-p ((a val/MobileTable) (b val/MobileTable)) -> bool
-    (match (cd/adsc-encode 1 (list a))
-      ((res/Err _) nil)
-      ((res/Ok ba) (match (cd/adsc-encode 1 (list b)) ((res/Err _) nil) ((res/Ok bb) (equal ba bb))))))
-
-  ;; True iff two SyncGran values are identical.
-  (def- sync-gran-eq-p ((a val/SyncGran) (b val/SyncGran)) -> bool
-    (match a
-      ((val/SyncLocal) (match b ((val/SyncLocal) t) (_ nil)))
-      ((val/SyncCell) (match b ((val/SyncCell) t) (_ nil)))
-      ((val/SyncRow) (match b ((val/SyncRow) t) (_ nil)))))
-
-  ;; True iff two MobileIndex lists match element-for-element (100% tail-recursive).
-  (def- mobile-idxs-eq-p ((a (list val/MobileIndex)) (b (list val/MobileIndex))) -> bool
-    (cond
-      ((and (null a) (null b)) t)
-      ((or (null a) (null b)) nil)
-      (t (let* ((ia (car a)) (ib (car b)) (da (val/mobileindex-def ia)) (db (val/mobileindex-def ib)))
-           (if (and (equal (dbt/indexdef-name da) (dbt/indexdef-name db))
-                    (equal (dbt/indexdef-col da) (dbt/indexdef-col db))
-                    (eq (dbt/indexdef-ordered da) (dbt/indexdef-ordered db))
-                    (eq (val/mobileindex-unique ia) (val/mobileindex-unique ib))
-                    (fx= (val/mobileindex-def-version ia) (val/mobileindex-def-version ib)))
-             (mobile-idxs-eq-p (cdr a) (cdr b))
-             nil)))))
+         (let* ((hdr (car pr0)) (vw (cdr pr0)) (sc (rsv/rowsegview-schema vw)) (sb (rsv/rowsegview-schema-bytes vw)))
+           (if (or (not (fx= (sg/segheader-kind hdr) (sg/SEG-KIND-ROWS)))
+                   (not (fx= (sg/segheader-cut-lsn hdr) (engine-cut-lsn eng)))
+                   (not (equal (sg/segheader-schema-fp hdr) (engine-cut-schema-fp eng)))
+                   (not (equal (cd/adscpayload-schema-fp sc) (engine-cut-schema-fp eng))))
+             (res/Err (EngSchemaErr))
+             (match (init-rsv-tables (cd/adscpayload-tables sc) vw (map) 0)
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr)
+                (let* ((s1 (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc) sb
+                                        (car pr) (cdr pr)))
+                       (hl1 (recompute-heap (engine-heap-ledger eng) s1 nil nil (engine-pending-pub eng))))
+                  (res/Ok (make-engine (engine-dur-mode eng) (engine-dur-class eng) (engine-heap-budget eng)
+                                       (engine-replica-id eng) (engine-read-only eng) nil (engine-open-phase eng)
+                                       (engine-rebuild-fence-lsn eng) (engine-published-lsn eng)
+                                       (engine-durable-frontier eng) (engine-cut-lsn eng) (engine-cut-schema-fp eng)
+                                       (engine-cut-schema-version eng) (engine-next-lsn eng)
+                                       (engine-manifest-gen eng) (engine-selected-slot eng) (engine-last-ckpt-id eng)
+                                       (engine-last-log-seq eng) (engine-pending-pub eng) s1 s1 s1 nil nil
+                                       (engine-active-log-seq eng) (engine-active-log-salt eng)
+                                       (engine-listed-logs eng) (engine-listed-segs eng) (engine-log-sizes eng)
+                                       (engine-storage-ledger eng) (engine-stage-state eng) hl1)))))))))))
 
   ;; Result of validating and applying a replayed ADMM migrate table transition.
   (struct MigReplayRes (tables (map i64 TableSnap)) (total-live i64) (old-peak i64) (saw-target bool)
@@ -1841,15 +1829,15 @@
                           (not (fx= (dbt/tableschema-version nsc) new-sver))
                           (not (equal (dbt/tableschema-name osc) (dbt/tableschema-name nsc)))
                           (not (equal (dbt/tableschema-pk-col osc) (dbt/tableschema-pk-col nsc)))
-                          (not (sync-gran-eq-p (val/mobiletable-sync-gran omt) (val/mobiletable-sync-gran mt)))
+                          (not (cd/sync-gran-eq-p (val/mobiletable-sync-gran omt) (val/mobiletable-sync-gran mt)))
                           (not (fx= (val/mobiletable-extra-local-structs omt)
                                     (val/mobiletable-extra-local-structs mt)))
-                          (not (mobile-idxs-eq-p (val/mobiletable-mobile-indexes omt)
-                                                 (val/mobiletable-mobile-indexes mt)))
-                          (not (mig-prefix-vecs-ok-p (val/mobiletable-col-ids omt) (val/mobiletable-col-ids mt)
-                                                     (val/mobiletable-limits omt) (val/mobiletable-limits mt) 0 on))
-                          (not (mig-cols-extend-ok-p (dbt/tableschema-cols osc) (dbt/tableschema-cols nsc)
-                                                     (vec-ref (val/mobiletable-limits mt) on))))
+                          (not (cd/mobile-idxs-eq-p (val/mobiletable-mobile-indexes omt)
+                                                    (val/mobiletable-mobile-indexes mt)))
+                          (not (cd/mig-prefix-vecs-ok-p (val/mobiletable-col-ids omt) (val/mobiletable-col-ids mt)
+                                                        (val/mobiletable-limits omt) (val/mobiletable-limits mt) 0 on))
+                          (not (cd/mig-cols-extend-ok-p (dbt/tableschema-cols osc) (dbt/tableschema-cols nsc)
+                                                        (vec-ref (val/mobiletable-limits mt) on))))
                     (res/Err (EngSchemaErr))
                     (match (tablesnap-rows-checked ots)
                       ((res/Err e) (res/Err e))
@@ -1857,7 +1845,7 @@
                        (match (rebuild-rows-null (map-keys rmap) rmap mt (map) 0)
                          ((res/Err e) (res/Err e))
                          ((res/Ok rp)
-                          (let* ((ts1 (make-tablesnap mt pki (car rp) (map) nil (tablesnap-row-count ots) (cdr rp) 0))
+                          (let* ((ts1 (make-tablesnap mt pki (car rp) (map) nil (tablesnap-row-count ots) (cdr rp) 0 (cdr rp)))
                                  (ntot (cd/add-u60 tot (cdr rp)))
                                  (non-e (fx> (tablesnap-row-count ots) 0))
                                  (opk (if non-e (fx+ (tablesnap-live-bytes ots) (tablesnap-pinned-seg-bytes ots)) 0)))
@@ -1865,7 +1853,7 @@
                               (res/Err (EngAdmitCapacityExceeded))
                               (replay-mig-tables (cdr mts) old-tbls target-tid new-sver (put acc tid ts1) ntot
                                                  (fx+ old-peak opk) t non-e)))))))))
-                 ((mt-exact-eq-p omt mt)
+                 ((cd/mt-exact-eq-p omt mt)
                   (let ((ntot (cd/add-u60 tot (tablesnap-live-bytes ots))))
                     (if (fx< ntot 0)
                       (res/Err (EngAdmitCapacityExceeded))

@@ -121,6 +121,14 @@ static uint64_t fnv1a_u64(uint64_t h, uint64_t v) {
     return h;
 }
 
+static uint64_t fnv1a_bytes(uint64_t h, const uint8_t *p, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
 static void make_row_body(int64_t pk, char *out, size_t cap) {
     snprintf(out, cap, "doc-%07" PRId64 "-quantum-mobile-segment-payload-text-%07" PRId64 "-end",
              pk, (int64_t)((pk * INT64_C(2654435761)) & INT64_C(0xfffffff)));
@@ -128,7 +136,7 @@ static void make_row_body(int64_t pk, char *out, size_t cap) {
 
 /* Parse adm_db_get_pk raw Mv body: [found:bool, [pk:int, [pk:int, body:str, score:int]]]. */
 static bool parse_alien_row(const uint8_t *buf, size_t len, int64_t *out_pk, int64_t *out_score,
-                            size_t *out_blen, uint8_t *out_b0) {
+                            const uint8_t **out_body, size_t *out_blen) {
     size_t pos = 0u;
     if (pos + 5u > len || buf[pos] != 7u) return false;
     uint32_t n = adm_get_le32(buf + pos + 1u);
@@ -150,50 +158,66 @@ static bool parse_alien_row(const uint8_t *buf, size_t len, int64_t *out_pk, int
     uint32_t slen = adm_get_le32(buf + pos + 1u);
     pos += 5u;
     if (pos + slen > len) return false;
+    *out_body = buf + pos;
     *out_blen = (size_t)slen;
-    *out_b0 = (slen > 0u) ? buf[pos] : 0u;
     pos += slen;
     if (pos + 9u > len || buf[pos] != 3u) return false;
     *out_score = (int64_t)adm_get_le64(buf + pos + 1u);
     return true;
 }
 
-/* Evict page cache for one regular file and verify residency via mincore(). */
+/* Evict page cache for one regular file and verify residency via mincore(). Returns -1 on any error. */
 static int64_t evict_one_file(const char *path) {
     int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
+    if (fd < 0) return -1;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    if (st.st_size <= 0) {
         close(fd);
         return 0;
     }
     (void)fdatasync(fd);
-    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
-    int64_t resident = 0;
+    if (posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) {
+        close(fd);
+        return -1;
+    }
     long pgsz = sysconf(_SC_PAGESIZE);
     size_t pg = (pgsz > 0) ? (size_t)pgsz : 4096u;
     size_t sz = (size_t)st.st_size;
     void *m = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (m != MAP_FAILED) {
-        size_t npg = (sz + pg - 1u) / pg;
-        unsigned char *vec = (unsigned char *)calloc(npg, 1u);
-        if (vec != NULL) {
-            if (mincore(m, sz, vec) == 0) {
-                for (size_t i = 0u; i < npg; i++) {
-                    if (vec[i] & 1u) resident++;
-                }
-            }
-            free(vec);
-        }
-        munmap(m, sz);
+    if (m == MAP_FAILED) {
+        close(fd);
+        return -1;
     }
+    size_t npg = (sz + pg - 1u) / pg;
+    unsigned char *vec = (unsigned char *)calloc(npg, 1u);
+    if (vec == NULL) {
+        munmap(m, sz);
+        close(fd);
+        return -1;
+    }
+    int64_t resident = 0;
+    if (mincore(m, sz, vec) != 0) {
+        free(vec);
+        munmap(m, sz);
+        close(fd);
+        return -1;
+    }
+    for (size_t i = 0u; i < npg; i++) {
+        if (vec[i] & 1u) resident++;
+    }
+    free(vec);
+    munmap(m, sz);
     close(fd);
     return resident;
 }
 
 static int64_t evict_dir_recursive(const char *dir) {
     DIR *dp = opendir(dir);
-    if (dp == NULL) return 0;
+    if (dp == NULL) return -1;
     int64_t res = 0;
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
@@ -201,12 +225,21 @@ static int64_t evict_dir_recursive(const char *dir) {
         char p[1024];
         snprintf(p, sizeof(p), "%s/%s", dir, de->d_name);
         struct stat st;
-        if (lstat(p, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
-            res += evict_dir_recursive(p);
-        } else if (S_ISREG(st.st_mode)) {
-            res += evict_one_file(p);
+        if (lstat(p, &st) != 0) {
+            closedir(dp);
+            return -1;
         }
+        int64_t sub = 0;
+        if (S_ISDIR(st.st_mode)) {
+            sub = evict_dir_recursive(p);
+        } else if (S_ISREG(st.st_mode)) {
+            sub = evict_one_file(p);
+        }
+        if (sub < 0) {
+            closedir(dp);
+            return -1;
+        }
+        res += sub;
     }
     closedir(dp);
     return res;
@@ -307,6 +340,15 @@ static int build_databases(const char *dir, int64_t nrows) {
         return 1;
     }
     (void)adm_db_close(db);
+    /* Reopen once writable + checkpoint again to rotate & drop pre-checkpoint log-1.adml
+     * (matches SQLite3 PRAGMA wal_checkpoint(TRUNCATE) so reopen measures the ADRS v2 segment!). */
+    db = NULL;
+    if (adm_db_open(sh, "r2bench", 1, &db, &w, &d) != ADM_OK ||
+        adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) != ADM_OK) {
+        fprintf(stderr, "build: post-rotate checkpoint failed\n");
+        return 1;
+    }
+    (void)adm_db_close(db);
     (void)adm_shell_destroy(sh);
     free(resp);
     buf_free(&body);
@@ -337,7 +379,7 @@ static int build_databases(const char *dir, int64_t nrows) {
     return 0;
 }
 
-static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on, int64_t evicted_res) {
+static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on) {
     char root[512];
     snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", dir);
     AdmConfig cfg;
@@ -348,13 +390,14 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on, int64_t e
 
     AdmShell *sh = NULL;
     if (adm_shell_create_direct(&cfg, &sh) != ADM_OK) return 1;
-    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+    /* Non-mutating read-only open (matches SQLite3 SQLITE_OPEN_READONLY; 0 fsyncs, fixture stays immutable). */
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_NONE;
     (void)adm_shell_set_mmap_enabled(sh, mmap_on);
 
     AdmOpenOpts opts;
     memset(&opts, 0, sizeof(opts));
-    opts.require_writable = 1;
-    opts.mmap_override = mmap_on ? 1 : 0;
+    opts.require_writable = 0;
+    opts.mmap_override = mmap_on ? 1 : 2;
 
     AdmDbHandle *db = NULL;
     int32_t w = 0, d = 0;
@@ -370,11 +413,11 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on, int64_t e
     uint8_t pk_buf[1024];
     size_t pk_len = 0u;
     int64_t rpk = 0, rsc = 0;
+    const uint8_t *rbody = NULL;
     size_t rblen = 0u;
-    uint8_t rb0 = 0u;
     double tq1 = now_ms();
     if (adm_db_get_pk(db, 1, nrows / 2, pk_buf, sizeof(pk_buf), &pk_len) != ADM_OK ||
-        !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rblen, &rb0)) {
+        !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rbody, &rblen)) {
         fprintf(stderr, "run_alien_arm: 1st query failed\n");
         return 1;
     }
@@ -386,14 +429,14 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on, int64_t e
     for (int i = 0; i < 100; i++) {
         int64_t qpk = 1 + ((int64_t)i * (nrows / 100)) % nrows;
         if (adm_db_get_pk(db, 1, qpk, pk_buf, sizeof(pk_buf), &pk_len) != ADM_OK ||
-            !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rblen, &rb0)) {
+            !parse_alien_row(pk_buf, pk_len, &rpk, &rsc, &rbody, &rblen)) {
             fprintf(stderr, "run_alien_arm: query %d failed\n", i);
             return 1;
         }
         h = fnv1a_u64(h, (uint64_t)rpk);
         h = fnv1a_u64(h, (uint64_t)rsc);
         h = fnv1a_u64(h, (uint64_t)rblen);
-        h = fnv1a_u64(h, (uint64_t)rb0);
+        h = fnv1a_bytes(h, rbody, rblen);
     }
     double q100_ms = now_ms() - tq100;
     MemSnap m_q100 = sample_proc_status();
@@ -402,25 +445,25 @@ static int run_alien_arm(const char *dir, int64_t nrows, bool mmap_on, int64_t e
     (void)adm_shell_destroy(sh);
 
     printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"q100_ms\":%.3f,"
-           "\"mapped_segs\":%u,\"mincore_res\":%" PRId64 ",\"parity_hash\":\"%016" PRIx64 "\","
+           "\"mapped_segs\":%u,\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
            mmap_on ? "alien_mmap_on" : "alien_mmap_off", nrows, open_ms, q1_ms, q100_ms,
-           mapped_cnt, evicted_res, h,
+           mapped_cnt, h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);
     return 0;
 }
 
-static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m, int64_t evicted_res) {
+static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m) {
     char sqpath[512];
     snprintf(sqpath, sizeof(sqpath), "%s/bench.sqlite", dir);
 
     sqlite3 *sdb = NULL;
     double t0 = now_ms();
-    if (sqlite3_open_v2(sqpath, &sdb, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) return 1;
+    if (sqlite3_open_v2(sqpath, &sdb, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) return 1;
     sqlite3_exec(sdb, mmap_512m
         ? "PRAGMA mmap_size=536870912; PRAGMA cache_size=-2000;"
         : "PRAGMA mmap_size=0; PRAGMA cache_size=-2000;", NULL, NULL, NULL);
@@ -448,12 +491,13 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m, int64_
         int64_t rpk = sqlite3_column_int64(sel, 0);
         const unsigned char *txt = sqlite3_column_text(sel, 1);
         size_t rblen = (size_t)sqlite3_column_bytes(sel, 1);
-        uint8_t rb0 = (rblen > 0u && txt != NULL) ? (uint8_t)txt[0] : 0u;
         int64_t rsc = sqlite3_column_int64(sel, 2);
         h = fnv1a_u64(h, (uint64_t)rpk);
         h = fnv1a_u64(h, (uint64_t)rsc);
         h = fnv1a_u64(h, (uint64_t)rblen);
-        h = fnv1a_u64(h, (uint64_t)rb0);
+        if (rblen > 0u && txt != NULL) {
+            h = fnv1a_bytes(h, (const uint8_t *)txt, rblen);
+        }
     }
     double q100_ms = now_ms() - tq100;
     MemSnap m_q100 = sample_proc_status();
@@ -462,12 +506,12 @@ static int run_sqlite_arm(const char *dir, int64_t nrows, bool mmap_512m, int64_
     sqlite3_close(sdb);
 
     printf("{\"arm\":\"%s\",\"rows\":%" PRId64 ",\"open_ms\":%.3f,\"q1_ms\":%.3f,\"q100_ms\":%.3f,"
-           "\"mapped_segs\":0,\"mincore_res\":%" PRId64 ",\"parity_hash\":\"%016" PRIx64 "\","
+           "\"mapped_segs\":0,\"parity_hash\":\"%016" PRIx64 "\","
            "\"open_hwm_kib\":%" PRIu64 ",\"open_anon_kib\":%" PRIu64 ",\"open_file_kib\":%" PRIu64 ","
            "\"q1_hwm_kib\":%" PRIu64 ",\"q1_anon_kib\":%" PRIu64 ",\"q1_file_kib\":%" PRIu64 ","
            "\"q100_hwm_kib\":%" PRIu64 ",\"q100_anon_kib\":%" PRIu64 ",\"q100_file_kib\":%" PRIu64 "}\n",
            mmap_512m ? "sqlite3_mmap_512m" : "sqlite3_mmap_0", nrows, open_ms, q1_ms, q100_ms,
-           evicted_res, h,
+           h,
            m_open.vm_hwm_kib, m_open.rss_anon_kib, m_open.rss_file_kib,
            m_q1.vm_hwm_kib, m_q1.rss_anon_kib, m_q1.rss_file_kib,
            m_q100.vm_hwm_kib, m_q100.rss_anon_kib, m_q100.rss_file_kib);
@@ -479,27 +523,32 @@ int main(int argc, char **argv) {
     const char *arm = NULL;
     const char *dir = NULL;
     int64_t nrows = 10000;
-    int evict = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) mode = argv[++i];
         else if (strcmp(argv[i], "--arm") == 0 && i + 1 < argc) arm = argv[++i];
         else if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir = argv[++i];
         else if (strcmp(argv[i], "--rows") == 0 && i + 1 < argc) nrows = strtoll(argv[++i], NULL, 10);
-        else if (strcmp(argv[i], "--evict") == 0 && i + 1 < argc) evict = atoi(argv[++i]);
     }
-    if (mode == NULL || dir == NULL || nrows < 100) {
-        fprintf(stderr, "usage: bench_r2_reopen --mode <build|run> --dir <d> --rows <N> [--arm <arm>] [--evict 0|1]\n");
+    if (mode == NULL || dir == NULL) {
+        fprintf(stderr, "usage: bench_r2_reopen --mode <build|evict|run> --dir <d> [--rows <N>] [--arm <arm>]\n");
+        return 2;
+    }
+    if (strcmp(mode, "evict") == 0) {
+        int64_t res = evict_dir_recursive(dir);
+        printf("{\"mincore_res\":%" PRId64 "}\n", res);
+        return (res == 0) ? 0 : 1;
+    }
+    if (nrows < 100) {
         return 2;
     }
     if (strcmp(mode, "build") == 0) {
         return build_databases(dir, nrows);
     }
     if (strcmp(mode, "run") == 0 && arm != NULL) {
-        int64_t res = evict ? evict_dir_recursive(dir) : -1;
-        if (strcmp(arm, "alien_mmap_on") == 0) return run_alien_arm(dir, nrows, true, res);
-        if (strcmp(arm, "alien_mmap_off") == 0) return run_alien_arm(dir, nrows, false, res);
-        if (strcmp(arm, "sqlite3_mmap_0") == 0) return run_sqlite_arm(dir, nrows, false, res);
-        if (strcmp(arm, "sqlite3_mmap_512m") == 0) return run_sqlite_arm(dir, nrows, true, res);
+        if (strcmp(arm, "alien_mmap_on") == 0) return run_alien_arm(dir, nrows, true);
+        if (strcmp(arm, "alien_mmap_off") == 0) return run_alien_arm(dir, nrows, false);
+        if (strcmp(arm, "sqlite3_mmap_0") == 0) return run_sqlite_arm(dir, nrows, false);
+        if (strcmp(arm, "sqlite3_mmap_512m") == 0) return run_sqlite_arm(dir, nrows, true);
     }
     return 2;
 }

@@ -1601,6 +1601,7 @@ await test('Exact errorCodeFromStatus table matches engine.aln (101..114) & step
     [STATUS.UNKNOWN_OP, 'bad-argument'],
     [STATUS.DUPLICATE_KEY, 'duplicate-key'],
     [STATUS.NOT_FOUND, 'not-found'],
+    [STATUS.BUSY, 'busy'],
   ];
   for (const [status, code] of expectedStep) {
     assert.equal(errorCodeFromStatus(status), code, `step status ${status}`);

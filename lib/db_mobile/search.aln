@@ -33,7 +33,7 @@
     SearchIndex search-index-new search-index-from-segs search-seg-pref12-ok-p search-index-def search-index-segs
     search-index-field-len-sums search-index-next-seg-id search-index-live-n search-index-gen
     search-index-seg-count search-index-delta-docs search-index-delta-bytes search-index-available-p
-    search-index-needs-flush-p
+    search-index-needs-flush-p search-index-has-unpersisted-p
     search-mark-unavailable search-put search-bulk-load search-bulk-load-stream search-delete search-flush-delta search-merge-all
     search-merge-budgeted search-query search-matches)
 
@@ -612,6 +612,27 @@
   (def search-index-delta-bytes ((idx SearchIndex)) -> i64 (searchdelta-approx-bytes (searchindex-delta idx)))
   ;; True iff idx is currently available for search queries.
   (def search-index-available-p ((idx SearchIndex)) -> bool (searchindex-available idx))
+
+  ;; True iff segs contains at least one persisted SegMapped segment (tail-rec).
+  (def- segs-have-mapped-p ((segs (list SearchSeg))) -> bool
+    (if (null segs)
+      nil
+      (match (car segs) ((SegMapped _) t) (_ (segs-have-mapped-p (cdr segs))))))
+
+  ;; True iff any SearchSeg in segs is unpersisted (not SegMapped) or has unpersisted overlay deletes (tail-rec).
+  (def- segs-have-unpersisted-p ((segs (list SearchSeg))) -> bool
+    (if (null segs)
+      nil
+      (match (car segs)
+        ((SegMapped mb)
+         (if (not (null (map-keys (mappedsegbox-del mb)))) t (segs-have-unpersisted-p (cdr segs))))
+        (_ t))))
+
+  ;; True iff idx has persisted SegMapped segments AND unpersisted delta docs or dirty overlay deletes.
+  (def search-index-has-unpersisted-p ((idx SearchIndex)) -> bool
+    (and (searchindex-available idx)
+         (segs-have-mapped-p (searchindex-segs idx))
+         (or (fx> (search-index-delta-docs idx) 0) (segs-have-unpersisted-p (searchindex-segs idx)))))
 
   ;; True iff delta has reached or exceeded the fixed 4,096-doc / 4 MiB flush threshold.
   (def search-index-needs-flush-p ((idx SearchIndex)) -> bool
