@@ -118,7 +118,9 @@
                     (ple/make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
                                            (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256)
                     (ple/make-mmoeplekspec (pk/mmoe-splitk-sum-name dt)
-                                           (pk/mmoe-splitk-sum-ptx-for arch dt) 256))
+                                           (pk/mmoe-splitk-sum-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-gate-combine-mmoe4-name dt)
+                                           (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256))
               (packed-specs-dts (cdr dts) arch)))))
 
 ;; Verifies every kernel in ks has 0 bra.uni instructions.
@@ -559,7 +561,9 @@
       "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
       "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
       "  const char* fn_nm=argv[2]; int esz=atoi(argv[3]); int bad_off=atoi(argv[4]);"
-      "  uint32_t B=8,D=16,T=2,Es=2,Et=1,Ek=3,Etot=4;"
+      "  uint64_t off=(argc>5)?(uint64_t)atoi(argv[5]):(uint64_t)esz;"
+      "  int mmoe4=(argc>6)?atoi(argv[6]):0;"
+      "  uint32_t B=8,D=16,T=2,Es=(mmoe4?5u:2u),Et=(mmoe4?0u:1u),Ek=Es+Et,Etot=Es+T*Et;"
       "  uint64_t lgl=(uint64_t)B*T*Ek, leo=(uint64_t)B*Etot*D, ly=(uint64_t)T*B*D;"
       "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
       "  CUmodule mod=0; CUfunction fn=0;"
@@ -573,7 +577,7 @@
       "  void* args1[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
       "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args1,0)||cuCtxSync())return 10;"
       "  uint8_t* o1=(uint8_t*)calloc(ly*esz,1); cuMemcpyDtoH(o1,dy1,ly*esz);"
-      "  uint64_t off=(uint64_t)esz; cuMemcpyHtoD(dgl+off,hgl,lgl*esz); cuMemcpyHtoD(deo+off,heo,leo*esz);"
+      "  cuMemcpyHtoD(dgl+off,hgl,lgl*esz); cuMemcpyHtoD(deo+off,heo,leo*esz);"
       "  pgl=dgl+off; peo=deo+off; py=dy2+off; ppr=dpr;"
       "  void* args2[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
       "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args2,0)||cuCtxSync())return 11;"
@@ -679,6 +683,9 @@
              (bin (sh/path-join dir "packed_align_probe"))
              (p32 (sh/path-join dir "gcp_f32.ptx"))
              (p16 (sh/path-join dir "gcp_bf16.ptx"))
+             (m32 (sh/path-join dir "gm4_f32.ptx"))
+             (m16 (sh/path-join dir "gm4_bf16.ptx"))
+             (mf16 (sh/path-join dir "gm4_f16.ptx"))
              (bf-c (sh/path-join dir "bwd_fused_align_probe.c"))
              (bf-bin (sh/path-join dir "bwd_fused_align_probe"))
              (bf32 (sh/path-join dir "bf_f32.ptx"))
@@ -686,6 +693,9 @@
              (_wc (write-file cfile (packed-align-probe-c-src)))
              (_w32 (write-file p32 (pk/mmoe-gate-combine-packed-ptx 'f32)))
              (_w16 (write-file p16 (pk/mmoe-gate-combine-packed-ptx 'bf16)))
+             (_wm32 (write-file m32 (pk/mmoe-gate-combine-mmoe4-ptx 'f32)))
+             (_wm16 (write-file m16 (pk/mmoe-gate-combine-mmoe4-ptx 'bf16)))
+             (_wmf16 (write-file mf16 (pk/mmoe-gate-combine-mmoe4-ptx 'f16)))
              (_wbc (write-file bf-c (bwd-fused-align-probe-c-src)))
              (_wb32 (write-file bf32 (pk/mmoe-gate-combine-bwd-fused-ptx 'f32)))
              (_wb16 (write-file bf16 (pk/mmoe-gate-combine-bwd-fused-ptx 'bf16)))
@@ -697,6 +707,12 @@
               (r32-2 (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "2") ""))
               (r32-bd (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "0") ""))
               (r16-1 (sh/exec-in-dir "." nil (list bin p16 (pk/mmoe-gate-combine-packed-name 'bf16) "2" "1") ""))
+              (m32-1 (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "1" "4" "1") ""))
+              (m32-2 (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "2" "4" "1") ""))
+              (m32-bd (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "0" "4" "1") ""))
+              (m16-2 (sh/exec-in-dir "." nil (list bin m16 (pk/mmoe-gate-combine-mmoe4-name 'bf16) "2" "1" "2" "1") ""))
+              (m16-4 (sh/exec-in-dir "." nil (list bin m16 (pk/mmoe-gate-combine-mmoe4-name 'bf16) "2" "1" "4" "1") ""))
+              (mf16-4 (sh/exec-in-dir "." nil (list bin mf16 (pk/mmoe-gate-combine-mmoe4-name 'f16) "2" "1" "4" "1") ""))
               (b32-1 (sh/exec-in-dir "." nil (list bf-bin bf32 (pk/mmoe-gate-combine-bwd-fused-name 'f32) "4" "1") ""))
               (b32-2 (sh/exec-in-dir "." nil (list bf-bin bf32 (pk/mmoe-gate-combine-bwd-fused-name 'f32) "4" "2") ""))
               (b16-1 (sh/exec-in-dir "." nil (list bf-bin bf16 (pk/mmoe-gate-combine-bwd-fused-name 'bf16) "2" "1") "")))
@@ -704,6 +720,12 @@
           (check (cat "align_probe f32 (+4B fallback + +2B 719): " (at r32-2 2)) (fx= (at r32-2 0) 0))
           (check (cat "align_probe f32 (blockDim=128 719): " (at r32-bd 2)) (fx= (at r32-bd 0) 0))
           (check (cat "align_probe bf16 (+2B fallback + +1B 719): " (at r16-1 2)) (fx= (at r16-1 0) 0))
+          (check (cat "mmoe4 align_probe f32 (+4B fallback + +1B 719): " (at m32-1 2)) (fx= (at m32-1 0) 0))
+          (check (cat "mmoe4 align_probe f32 (+4B fallback + +2B 719): " (at m32-2 2)) (fx= (at m32-2 0) 0))
+          (check (cat "mmoe4 align_probe f32 (blockDim=128 719): " (at m32-bd 2)) (fx= (at m32-bd 0) 0))
+          (check (cat "mmoe4 align_probe bf16 (+2B fallback + +1B 719): " (at m16-2 2)) (fx= (at m16-2 0) 0))
+          (check (cat "mmoe4 align_probe bf16 (+4B vmask=7 fallback + +1B 719): " (at m16-4 2)) (fx= (at m16-4 0) 0))
+          (check (cat "mmoe4 align_probe f16 (+4B vmask=7 fallback + +1B 719): " (at mf16-4 2)) (fx= (at mf16-4 0) 0))
           (check (cat "bwd_fused align_probe f32 (+4B fallback + +1B 719): " (at b32-1 2)) (fx= (at b32-1 0) 0))
           (check (cat "bwd_fused align_probe f32 (+4B fallback + +2B 719): " (at b32-2 2)) (fx= (at b32-2 0) 0))
           (check (cat "bwd_fused align_probe bf16 (+2B fallback + +1B 719): " (at b16-1 2)) (fx= (at b16-1 0) 0))))))
@@ -736,6 +758,8 @@
   (test-packed-cell! sess "ple-f32-aln" (ple/make-mmoeplecfg 'f32 'mse 32 64 64 32 4 4 2) 108)
   (test-packed-cell! sess "ple-f32-d257" (ple/make-mmoeplecfg 'f32 'bce 19 16 257 13 4 3 1) 103)
   (test-packed-cell! sess "mmoe-bf16-aln" (ple/make-mmoeplecfg 'bf16 'bce 32 64 64 32 4 8 0) 104)
+  (test-packed-cell! sess "mmoe-bf16-odd" (ple/make-mmoeplecfg 'bf16 'bce 17 13 11 7 3 5 0) 118)
+  (test-packed-cell! sess "mmoe-f16-odd" (ple/make-mmoeplecfg 'f16 'mse 17 13 11 7 3 5 0) 119)
   (test-packed-cell! sess "ple-f16-aln" (ple/make-mmoeplecfg 'f16 'mse 32 64 64 32 4 4 2) 105)
   (test-packed-cell! sess "ple-bf16-odd" (ple/make-mmoeplecfg 'bf16 'bce 13 17 19 11 3 2 2) 106)
   (gate2a-bwd-fused-vec! sess)
@@ -1004,6 +1028,26 @@
                 (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
     ;; 6. mmoe-gate-combine-bwd-fused: gx, gy, T>4, Es=0, Es=33, D=0, short slices
     (gate2c-bwd-fused-traps! launcher)
+    ;; 6b. mmoe-gate-combine-mmoe4: bad gx, gy, B=0, D=0, Es=0, T>4, Es=33, short slice
+    (let* ((mnm (pk/mmoe-gate-combine-mmoe4-name 'f32))
+           (mptx (pk/mmoe-gate-combine-mmoe4-ptx 'f32))
+           (mok (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2"))))
+      (trap-case! launcher "gm4-gx" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-gy" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-b0" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:0 s:u32:8 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-d0" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:0 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-es0" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:0")))
+      (trap-case! launcher "gm4-t5" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:5 s:u32:2")))
+      (trap-case! launcher "gm4-es33" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:33")))
+      (trap-case! launcher "gm4-short" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:9 s:u32:2 s:u32:2"))))
     ;; 7. mmoe-splitk-sum: bad grid.x, bad grid.y, S=0, short slice
     (trap-case! launcher "sk-gx" (pk/mmoe-splitk-sum-name 'f32) (pk/mmoe-splitk-sum-ptx 'f32) 2
                 (lambda ((s rt/RtSession))
@@ -1081,6 +1125,7 @@
 (def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (ok "no-tf32" (rt/rt-set-tf32 sess nil))
   (test-packed-cell! sess "san-mmoe-odd" (ple/make-mmoeplecfg 'f32 'bce 17 13 11 7 3 4 0) 301)
+  (test-packed-cell! sess "san-mmoe-bf16-odd" (ple/make-mmoeplecfg 'bf16 'bce 17 13 11 7 3 5 0) 310)
   (test-packed-cell! sess "san-ple-bf16" (ple/make-mmoeplecfg 'bf16 'mse 17 13 11 7 3 2 2) 302)
   (test-packed-cell! sess "san-ple-f16" (ple/make-mmoeplecfg 'f16 'bce 32 64 64 32 4 4 2) 303)
   (test-packed-cell! sess "san-mmoe-f32-v128-e1" (ple/make-mmoeplecfg 'f32 'bce 8 8 128 8 1 1 0) 304)
@@ -1098,9 +1143,10 @@
 (def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((log (sh/path-join dir (cat tool ".log")))
          (path (sh/path-join dir (cat "cuda-" tool)))
+         (extra (if (equal tool "racecheck") " --racecheck-detect-level info" ""))
          (_w (check (cat "write " tool " launcher")
                     (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
-                                               "' --tool " tool " --log-file '" log "' '"
+                                               "' --tool " tool extra " --log-file '" log "' '"
                                                (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
          (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
          (res (xa-try
@@ -1130,7 +1176,8 @@
           ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
           (t (sanitize-tool! dir bin cs "memcheck")
              (sanitize-tool! dir bin cs "racecheck")
-             (sanitize-tool! dir bin cs "initcheck")))
+             (sanitize-tool! dir bin cs "initcheck")
+             (sanitize-tool! dir bin cs "synccheck")))
     t))
 
 ;; ---------------------------------------------------------------------------
