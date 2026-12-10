@@ -277,10 +277,10 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
 - **Multi-GPU 70B live serving, training & RL (4x/8xA100, 2xH100 NV18 & 4xB300):**
   - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11` (**0** PyTorch wins across all 14 serving/training configs): **1.15x-1.29x** faster 70B TP2 decode (`1,682 tok/s` FP8 `B=32`), **1.04x-1.22x** 8B FSDP2 training, and **665 TF** BF16 / **751 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
-  - Live 4x NVIDIA B300 277 GiB `sm_103` + Grace aarch64 (NVLink-5) vs PyTorch `2.9` Inductor + CUDA Graphs ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):
-    - **1.52x-1.66x** faster TP4 70B `BF16` decode (`2,576 tok/s` `B=32`) and **1.36x** faster 8B DP4 training (`203.4` vs `276.9 ms`)
-    - **2.50x** faster 70B and **2.04x** faster 405B single-GPU NVFP4 prefill (`405B` resident on one GPU; **1.01x** geomean across 38 cells)
-    - PyTorch leads ring-CP4 training (`0.24x-0.48x`), FlashAttention (`0.61x-0.71x`), `>=256 KiB` all-reduce, 405B `B=8` decode (`0.68x`), and `4096^3` NVFP4 GEMM (`0.79x`)
+  - Live 4x NVIDIA B300 277 GiB `sm_103` + Grace aarch64 (native `tcgen05` FA4 + NVLink-5 `multimem` + GQA-16 TC split-K) vs PyTorch `2.9` Inductor + CUDA Graphs + cuDNN `9.12` ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)):
+    - **1.93x-2.03x** faster TP4 70B `BF16` decode (**3,155 tok/s** `B=32`), **1.35x-1.38x** faster TP4 405B `BF16` decode, and **1.42x** faster 8B DP4 training (`193.4` vs `274.4 ms`, `111` vs `175 GiB`)
+    - **1.67x-2.76x** faster 70B and **1.27x-2.10x** faster 405B single-GPU NVFP4 serving (`405B` resident on one GPU; **1.34x** `B=8` decode, **1.17x** geomean across 38 scored cells, **15/15** serving wins)
+    - PyTorch leads cuDNN `9.12` attention (`0.68x-0.78x` BF16 FA4 at `733-1,267 TF` vs `1,077-1,625 TF` `CUDNN_ATTENTION`; FP8 FA4 `1,007 TF` unscored), ring-CP4 training (`0.64x-0.87x`), `NVFP4` `4096^3`/`8192x28672` (`1.00x`/`0.97x`), `BF16` `8192x28672` (`0.98x`), `FP8` `8192^3` (`1.00x`), and standalone `16-512 KiB` all-reduce (`0.91x-0.97x`)
   - Live 4xA100 HTTP/SSE serving vs vLLM & SGLang ([70B AWQ](bench/ml/results_msl_4gpu_live_serving_oss.json) · [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)):
     - **4.52x-6.03x** faster 70B cold start (**20.6 s**, **30-31%** less VRAM) and **3.98x-4.60x** faster 235B cold start (**41.4 s**, **46%** less VRAM)
     - **1.14x-1.54x** higher throughput across all `C=1/8/32` tiers (**79.5 / 315.7 / 379.6 tok/s** 235B; **55.5 / 273.6 / 297.5 tok/s** 70B)
