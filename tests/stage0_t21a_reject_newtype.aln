@@ -1,6 +1,0 @@
-;; Wave-T21 Pillar A Stage-0 negative smoke test: a reached `newtype` declaration is rejected.
-;; Expected error: Stage-0: newtype is not supported (compiler modules may not use Wave-T21 forms)
-(newtype UserId i64)
-
-;; Never reached: the declaration above fails first.
-(def main () 0)

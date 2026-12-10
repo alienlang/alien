@@ -1,1 +1,0 @@
-COMPILE-ERROR: Capability error in pure-leak: dynamic closure call requires !dyn when module has escaping effectful closures

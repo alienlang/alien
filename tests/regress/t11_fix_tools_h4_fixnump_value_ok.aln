@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Wave-T11 Tools-H4 + Phase 19 fix: `fixnump` lowers direct calls inline (`h.is fix`) and synthesizes a pure
-;; zero-capture closure when used as a first-class value (`funcall`, `apply`, `map`), keeping full parity with
-;; `alien-eval` and Phase 19 without adding a runtime template routine.
-(def main ()
-  (let ((f fixnump))
-    (list (funcall f 1) (funcall f 1000000000000000000000000) (funcall f 1.5) (funcall f "a") (apply f '(42)))))

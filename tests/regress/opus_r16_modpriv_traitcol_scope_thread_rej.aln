@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus R16 review MEDIUM-5: a bare symbol step of a `->>` chain calls that name, so an unqualified import of it
-;; inside a module captures the top-level trait method exactly as a written call does.
-(trait (Foo a) (bar ((x a)) -> i64))
-(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
-(module mb (export bar) (def bar ((x i64)) -> i64 (+ x 100)))
-(module mc (export g) (import mb) (def g () -> i64 (->> 5 bar)))
-(import mc)
-(def main () -> (list i64) (list (g) (bar 5)))

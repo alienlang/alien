@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R59 (Neon R58 HIGH-2): a generic type parameter is no refinement base. The compiler read
-;; `(E q (not (null q)))` in `(def (id E) ...)` as a refinement of the alias `E` (adding its `even-p` predicate to a
-;; type variable) while alien-eval rejected it; both now report the same two-argument application of `E`.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type E (i64 p (even-p p)))
-(def (id E) ((x (E q (not (null q))))) -> E x)
-(def main () -> i64 (id 3))

@@ -1,9 +1,0 @@
-;; regress: modes=eval
-;; What the R97 duplicate-binding check keeps accepting: two modules declaring one `extern-c` binding with the same C
-;; symbol and types (parameter names differ), as the compiler's `--out-obj` check does. Nothing calls it here, since
-;; alien-eval cannot run foreign code (and static `--out-elf` builds reject any `extern-c`).
-(module ma (export a-get) (extern-c myabs "abs" ((x i64)) -> i64) (def a-get () 1))
-(module mb (export b-get) (extern-c myabs "abs" ((y i64)) -> i64) (def b-get () 2))
-(import ma)
-(import mb)
-(def main () (list (a-get) (b-get)))

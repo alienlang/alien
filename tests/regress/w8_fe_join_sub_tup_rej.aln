@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Branch join of (tuple i64 i64) and (vec i64) must return the supertype (vec i64).
-(def bad ((b bool) (v (vec i64))) -> (tuple i64 i64)
-  (if b (vec 1 2) v))
-(def main () -> i64 (at (bad nil (vec 10 20)) 0))

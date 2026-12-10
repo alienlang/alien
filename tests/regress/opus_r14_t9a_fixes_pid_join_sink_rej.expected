@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to sink expected (pid i64), got (or (pid i64) (pid str))

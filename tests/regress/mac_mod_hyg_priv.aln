@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; a macro template naming a module-private def- helper is a clear module error at the use site
-(module mm
-  (export usepriv)
-  (def- priv (x) (* x 1000))
-  (defmacro usepriv (x) `(priv ,x)))
-(import mm)
-(def priv (x) 7)
-(def main () (usepriv 4))

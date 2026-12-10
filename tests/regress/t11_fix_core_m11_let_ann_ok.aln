@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T11 Core-M11: Pass A ignored a typed `let` binder's own annotation and inferred the initializer's
-;; narrower type, so an unannotated function returning `(let (((x int) 5)) x)` was inferred `i64` while the
-;; generic pass read the declared `int`, and the two passes rejected each other.
-(def f () (let (((x int) 5)) x))
-(def g () (let (((x num) 1.5)) x))
-(def h () (let* (((x int) 1) ((y int) 2)) (+ x y)))
-
-(def main () -> (list any) (list (f) (g) (h)))

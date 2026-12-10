@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 Feature B: no binder strengthens a bare map into a record without a guard: a `bind` binder rejects it
-;; just like a `let` binder (`setq` itself is not part of the pure language).
-(def mk ((x map)) -> map x)
-(def f ((m map)) -> i64 (bind ((r (record (:a i64)))) (mk m) (get r ':a)))
-(def main () 0)

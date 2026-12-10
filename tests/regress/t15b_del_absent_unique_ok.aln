@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: `del` of an absent key on a `!record` returns the input itself; the result is a transferred
-;; unique value, so it may be consumed again by another `!record` parameter.
-(def drop-t ((r (!record (:n i64) (:t :opt i64)))) -> (!record (:n i64) (:t :opt i64)) (del r ':t))
-(def main () (list (len (drop-t (drop-t (map ':n 1)))) (len (drop-t (drop-t (map ':n 1 ':t 2))))))

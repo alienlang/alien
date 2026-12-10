@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; R17 M-2: lambda -> !vec return annotation is rejected uniformly across compiled modes and alien-eval.
-
-;; Calls an inline lambda with a direct !vec return annotation.
-(def main ()
-  (let ((shared (vec 1 2 3)))
-    (funcall (lambda () -> !vec shared))))

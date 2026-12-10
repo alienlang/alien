@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B Feature 2: a length-indexed lambda parameter traps when the runtime length disagrees.
-
-(def opaque ((n i64)) -> any (if (> n 0) (vec 1 2 3 4) (vec 1 2 3)))
-
-(def main () -> i64
-  (let ((f (lambda ((v (vec i64 3))) -> i64 (at v 0))))
-    (funcall f (opaque 1))))

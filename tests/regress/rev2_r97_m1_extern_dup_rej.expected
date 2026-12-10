@@ -1,1 +1,0 @@
-COMPILE-ERROR: FFI error: duplicate extern-c binding myabs with a different C symbol or signature

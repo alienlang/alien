@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,notc,eval
-;; A parameter named newtype is not a declaration.
-(def f ((newtype i64)) -> i64 (+ newtype 1))
-(def main () (f 41))

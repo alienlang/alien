@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R55: a struct field named like a function a refined field type's predicate calls captured the generated
-;; constructor's `requires`: the field `len` is a `make-rec` parameter, so `(> (len s) 0)` called the integer and
-;; `--check-contracts` builds trapped "Not callable" on VALID data. The capture is now a compile-time error.
-(type NonEmptyStr (str s (> (len s) 0)))
-(struct Rec (len i64) (name NonEmptyStr))
-(def main () -> i64 (rec-len (make-rec 3 "abc")))

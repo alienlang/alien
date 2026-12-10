@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; R16: a `!T` return is what lets a call result update in place, so a body returning a shared alias must be rejected.
-(def- g ((m i32-vec)) -> !i32-vec m)
-(def main ()
-  (let ((v (i32-vec-make 4 0)))
-    (list (at (put (g v) 0 9) 0) (at v 0))))

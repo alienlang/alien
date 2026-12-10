@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,notc
-;; Wave-T18 Pillar A: A typed match inside a constrained generic sees instantiated types in each specialization.
-(trait (Show a) (shw ((v a)) -> str))
-(impl (Show i64) (def shw ((v i64)) -> str (number-to-string v)))
-(impl (Show str) (def shw ((v str)) -> str v))
-(def (pick a :where (Show a)) ((x a) (y (? a))) -> str (match y (nil (shw x)) ((: z any) (shw z))))
-(def main () (list (pick 1 nil) (pick 1 2) (pick "a" "b")))

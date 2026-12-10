@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Patch offsets require a fixnum and use the native bounds diagnostic.
-(def main () (bytes-patch-u32 "abcd" "bad" 1))

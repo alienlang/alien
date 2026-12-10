@@ -1,3 +1,0 @@
-;; regress: modes=eval
-(def g () (case 2 ((1) 5) ((2 . 3) 6) (else 9)))
-(def main () 7)

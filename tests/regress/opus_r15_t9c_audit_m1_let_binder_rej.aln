@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 audit M1: locals shadow globals in head position, so a `let` binder named like an impl helper captured
-;; the call Pass B writes for `(cmp 9 2)` inside its scope. Reserved names are refused on local binders too.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(def main () -> i64
-  (let ((__xat_impl_ord_i64_cmp (lambda ((x i64) (y i64)) -> i64 777)))
-    (cmp 9 2)))

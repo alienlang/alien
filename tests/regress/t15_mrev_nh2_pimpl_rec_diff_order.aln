@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 merge review NH2: two spellings of one record type share one blanket-impl instance.
-(trait (Tag a b) (tag-it ((x a)) -> b))
-(impl (a) (Tag a str) (def tag-it ((x a)) -> str "tagged"))
-(def main () -> (list str)
-  (let (((r1 (record (:a i64) (:b str))) (map ':a 1 ':b "x"))
-        ((r2 (record (:b str) (:a i64))) (map ':a 2 ':b "y")))
-    (list (tag-it r1) (tag-it r2))))

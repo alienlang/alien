@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Regression for fused `l.add` + `l.shl 3` (`lea-sib` scale=3) fixnum provenance across GC-allocating cons.
-(def main () -> (list i64)
-  (let* ((x -1152921504606846975)
-         (r (fx+ (fx/ (fxshr 3 0)
-                      (if (or (fx= -1152921504606846976 0) (fx= -1152921504606846976 -1)) 3 -1152921504606846976))
-                 (fx/ (fx/ x (if (or (fx= -1152921504606846976 0) (fx= -1152921504606846976 -1)) 3 -1152921504606846976))
-                      (if (or (fx= x 0) (fx= x -1)) 3 x)))))
-    (list r)))

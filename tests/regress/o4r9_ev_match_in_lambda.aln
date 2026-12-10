@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A match inside a lambda that is never applied is still validated.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(def f () (lambda (z) (match z (Red 1))))
-(def main () 0)

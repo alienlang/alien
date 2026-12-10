@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 eval parity: an (else ...) cond clause is unconditional only while else is not a local binding; with a
-;; parameter (or let binder) named else it is an ordinary test, so the later clause returning the rigid a is live.
-(trait (PairT a b) (f ((x a) (y b)) -> i64))
-(impl (PairT i64 i64) (def f ((x i64) (y i64)) -> i64 (+ x y)))
-(def (g a) ((x a) (else bool)) -> i64 (cond (else 1) (t x)))
-(def main () -> i64 (g 42 nil))

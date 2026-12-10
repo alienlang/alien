@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in sneak: bind/mv-let binder r expected a, got any

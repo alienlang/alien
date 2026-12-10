@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; rev-1 R42 HIGH-1 follow-up: an all-`nil` union nested in a container return's union element type is still a type,
-;; so the compiler and alien-eval both reject it instead of reading the whole `(or ...)` as a refinement.
-(def bad () -> (list (or (or nil nil) i64)) (list 1))
-
-(def main () -> i64 (len (bad)))

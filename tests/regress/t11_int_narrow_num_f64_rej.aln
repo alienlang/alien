@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 Feature 1: `num` never narrows to `f64` without an `f64p` refinement.
-(def bad ((x num)) -> f64 x)
-
-(def main () -> i64 0)

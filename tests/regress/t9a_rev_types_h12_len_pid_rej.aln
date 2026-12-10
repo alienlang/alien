@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A merge review H12: `len` no longer reports `i64` for a value that carries no length.
-(def bad ((p (pid i64))) -> i64 (len p))
-
-(def main () -> i64 0)

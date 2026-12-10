@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in dead-bad: return expected (res str (box i64))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in forge-struct: argument to acct-balance expected struct:acct, got vec

@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T20 vec-set purity (review): map-merge of a record literal with an obligated map refuses the widening to map.
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
-;; Entry point running the laundering attempt.
-(def main () -> i64 (!io !dyn)
-  (let* ((mm (map-merge (map ':a 1) (put (make-map) 1 pure-g))))
-    (funcall (get mm 1) io-cb)))

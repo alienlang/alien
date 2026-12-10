@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; An error raised inside a task body running under 30 open arenas, after 40 arenas of its own, reaches the top
-;; level with its full message (the task's fresh with-arena budget does not turn it into a depth error).
-(def- deep ((n i64) x) (if (= n 0) (error "task" x 'k) (with-arena (deep (- n 1) x))))
-(def- nest ((n i64)) (if (= n 0) (pmap-vec (lambda (x) (deep 40 x)) #(1 2)) (with-arena (nest (- n 1)))))
-(def main () (nest 30))

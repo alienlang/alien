@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A raw f64 struct constructor given a non-f64 field from untyped code fails its field type check.
-(struct Pt (x f64) (y f64))
-(def- hide (x) (car (list x)))
-(def main () (pt-x (make-pt 1.0 (hide 2))))

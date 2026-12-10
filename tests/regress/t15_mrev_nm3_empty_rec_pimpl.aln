@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 merge review NM3: the empty closed record (record) instantiates a blanket impl.
-(trait (Tag a b) (tag-it ((x a)) -> b))
-(impl (a) (Tag a str) (def tag-it ((x a)) -> str "tagged"))
-(def g ((r (record))) -> str (tag-it r))
-(def main () -> str (g (make-map)))

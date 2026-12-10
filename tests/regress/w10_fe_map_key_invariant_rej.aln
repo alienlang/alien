@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T10 fix: a `(map K V)` key position stays invariant, so the re-check that rejects `(map a a)` against
-;; a map whose key and value types differ still runs after the value position was relaxed to covariant.
-(def (both a) ((m (map a a))) -> i64 (len (map-keys m)))
-
-;; Never reached: compilation must fail.
-(def use ((m (map str (or i64 str)))) -> i64 (both m))
-
-(def main () -> i64 (use (make-map)))

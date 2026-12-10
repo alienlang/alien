@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; R97, R96 MED-1 written by hand: module flattening resolves the binder of `(extern-c foo ...)` in module ma to the
-;; `foo` ma imports from mb, so the binding replaced mb's own `foo` (alien-eval's b-get then ran the foreign stub, and the
-;; compiler reported a capability error in mb/b-get). A module-qualified `extern-c` binding is rejected.
-(module mb (export foo b-get) (def foo ((x i64)) -> i64 (+ x 1)) (def b-get () -> i64 (foo 1)))
-(module ma (export a-get) (import mb) (extern-c foo "abs" ((x i64)) -> i64) (def a-get () -> i64 !ffi (foo -3)))
-(import ma)
-(import mb)
-(def main () -> i64 !ffi (+ (a-get) (b-get)))

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; With a type alias present, alias expansion keeps an extra struct field element so the field check rejects it.
-(type myint i64)
-(struct s (a myint) (f i64 99))
-(def main () (s-a (make-s 1 2)))

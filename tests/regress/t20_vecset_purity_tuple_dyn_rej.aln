@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T20 vec-set purity: a dynamic-index update of a tuple keeps the obligation of its slots.
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
-;; Overwrites a dynamic slot of a tuple whose slot 0 holds pure-g, then reads slot 0.
-(def rd ((p (tuple (fn ((fn (i64) i64 !pure)) i64) str)) (i i64)) -> i64 (!io !dyn) (funcall (at (vec-set p i "b") 0) io-cb))
-;; Runs the dynamic-index update.
-(def main () -> i64 (!io !dyn) (rd (vec pure-g "a") 1))

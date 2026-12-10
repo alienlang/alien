@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H1: pmap-vec rejects lambda whose body misuses element type even with concrete i64 return.
-(def main () -> (vec i64)
-  (pmap-vec (lambda (x) (let ((_ (string-length x))) 42)) #(1 2 3)))

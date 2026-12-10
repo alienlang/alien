@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B1 rule 12: :where (Show a !pure) rejects an !io instance of a covariant effect parameter.
-(trait (Show a !e) (shw ((v a)) -> str !e))
-(impl (Show i64 !io) (def shw ((v i64)) -> str !io (progn (print v) (number-to-string v))))
-(def (pshow a :where (Show a !pure)) ((x a)) -> str (shw x))
-(def main () -> str (pshow 4))

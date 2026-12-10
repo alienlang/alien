@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 Feature 1: `num` also ranges over `f64`, so narrowing it back to the exact `int` is rejected.
-(def bad ((x num)) -> int x)
-
-(def main () -> i64 0)

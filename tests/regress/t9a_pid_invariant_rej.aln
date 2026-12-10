@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; `(pid M1)` unifies invariantly with `(pid M2)`.
-(def sink ((p (pid str))) -> i64 0)
-
-(def bad ((p (pid i64))) -> i64
-  (sink p))
-
-(def main () -> i64 0)

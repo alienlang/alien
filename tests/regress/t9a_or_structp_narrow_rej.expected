@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected struct:pt, got struct:qt

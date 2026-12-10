@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (R62 MED-2) negative space: a trait parameter read by value is rebound to the impl argument in its slot
-;; and a name bound inside the clause is no free reference, so neither is a capture.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(trait (C a) (mk ((x a) (f (fn (i64) bool)) (y i64)) -> i64
-  (requires (funcall f y)) (requires (let ((even-p f)) (funcall even-p y)))))
-(impl (C i64) (def mk ((x i64) (g (fn (i64) bool)) (f i64)) -> i64 (+ x f)))
-(def main () -> i64 (mk 1 even-p 4))

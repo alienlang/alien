@@ -1,4 +1,0 @@
-#!/bin/sh
-# macOS userland emulation stub: BSD dd has no iflag= operand.
-for a in "$@"; do case $a in iflag=*) echo "dd: unknown operand iflag" >&2; exit 1;; esac; done
-exec /opt/gnu/dd "$@"

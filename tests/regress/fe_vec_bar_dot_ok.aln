@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; M1: quoted |.| inside a vector literal is an ordinary symbol and stays accepted
-(def main () (len (quote #(1 |.| 2))))

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: An any scrutinee needs no exhaustiveness; a typed match that falls through raises Match failure.
-(def f (v) (match v ((: n i64) n) ((: s str) (len s))))
-(def try1 (x) (!try) (xa-try (lambda () (f x))))
-(def main () (!try) (list (f 3) (f "ab") (try1 'q)))

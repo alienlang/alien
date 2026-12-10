@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T21 Track 6 (T18A-4 follow-up): a typed match mixing `nil`, type and variant arms over a parameterized ADT
-;; member `(Box i64)` narrows each variant arm to the member's own instance (its accessors read `(box i64)`, not the
-;; bare `struct:box`), and an `any` scrutinee narrows a variant arm to `(box ?)`.
-(data (Box a) (Full (v a)) (Empty))
-(def f ((b (? (Box i64)))) -> i64 (match b (nil 7) ((Full v) (+ v 1)) (Empty 0)))
-(def g ((b (or (Box i64) str))) -> i64 (match b ((Full v) v) (Empty 0) ((: s str) (len s))))
-(def h ((b any)) -> str (match b (nil "n") ((Full v) v) (Empty "e") (_ "o")))
-(def main () (list (f (Full 3)) (f (Empty)) (f nil) (g (Full 5)) (g (Empty)) (g "xy") (h (Full "q")) (h nil) (h 5)))

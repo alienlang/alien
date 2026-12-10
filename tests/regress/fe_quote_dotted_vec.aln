@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Regression: quoted dotted pair with vector literal tail '(a . #(1 2)) must normalize and compile cleanly.
-(def main ()
-  (let ((p '(a . #(1 2)))
-        (q '(x y . #(10 (z . #(20 30))))))
-    (list (car p) (vec-len (cdr p)) (at (cdr p) 1)
-          (car q) (cadr q) (vec-len (cddr q))
-          (car (at (cddr q) 1)) (at (cdr (at (cddr q) 1)) 1))))

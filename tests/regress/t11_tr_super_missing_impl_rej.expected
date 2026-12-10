@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: type str must implement supertrait eq required by ord

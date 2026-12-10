@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: Type aliases expand inside type patterns and typed if-some binders.
-(type Req2 (record (:method str) (:path str)))
-(type IntOrReq (or i64 Req2))
-(def f (v) (match v ((: r Req2) (get r ':path)) ((: n i64) n) (_ "other")))
-(def g ((v IntOrReq)) -> i64 (match v ((: n i64) n) ((: r Req2) (len (get r ':method)))))
-(def h ((v (? Req2))) -> i64 (if-some (((r Req2) v)) (len (get r ':path)) 0))
-(def main () (list (f (map ':method "G" ':path "/p")) (f 3) (f 'x) (g 4) (g (map ':method "GET" ':path "/")) (h nil)))

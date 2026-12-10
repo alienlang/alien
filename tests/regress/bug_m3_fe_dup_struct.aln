@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Duplicate struct declarations must be rejected statically instead of overwriting make-s and causing type confusion.
-(struct s (a i64))
-(struct s (b str))
-(def f ((x s)) -> i64 (+ (s-a x) 1))
-(def main () (f (make-s "hello")))

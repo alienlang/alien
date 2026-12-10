@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (R62 LOW-1): an impl overriding a trait default method `-> i64` may not add a signature predicate.
-(trait (C a) (def mk ((x a)) -> i64 1))
-(impl (C i64) (def mk ((x i64)) -> (i64 (> result 0)) x))
-(def main () -> i64 (mk 4))

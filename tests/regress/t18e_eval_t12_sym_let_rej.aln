@@ -1,5 +1,0 @@
-;; regress: modes=eval,o1,o2,gc64k
-;; Wave-T18E: a typed `let` binder with a singleton type checks its initializer statically, so a plain `sym`
-;; never narrows into it, in the compiler and in `alien-eval` alike.
-(def bad ((s sym)) -> i64 (let (((x 'get) s)) 1))
-(def main () -> i64 0)

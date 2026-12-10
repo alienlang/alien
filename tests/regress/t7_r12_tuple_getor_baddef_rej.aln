@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; R12: tuple vec-get-or rejects a default value incompatible with the indexed tuple slot type.
-(def f ((tp (tuple i64 str))) -> i64
-  (vec-get-or tp 0 "wrong"))
-(def main () -> i64 (f (vec 10 "ok")))

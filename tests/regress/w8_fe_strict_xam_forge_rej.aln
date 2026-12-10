@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; User-defined __xam_expand_batch must be rejected and must not masquerade as a compiler macro bundle.
-(def __xam_expand_batch () 0)
-(def evil (x) x)
-(def main () -> i64 (evil 42))

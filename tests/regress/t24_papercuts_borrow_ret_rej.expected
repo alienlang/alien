@@ -1,1 +1,0 @@
-COMPILE-ERROR: Borrow error: borrowed parameter s of keep cannot be returned

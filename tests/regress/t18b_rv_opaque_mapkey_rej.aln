@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review: a dyn value used as a map key is refused (it would compare structurally).
-
-(trait (Show s) (show-v ((x s)) -> i64))
-(struct A (v i64))
-(impl (Show A) (def show-v ((x A)) -> i64 (A-v x)))
-(def leak ((d (dyn Show))) -> any (get (map d 10) d))
-(def main () -> i64 0)

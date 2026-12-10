@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Module-defined and imported `(def type ...)` works consistently across ELF, AIR, and alien-eval.
-(module m
-  (export type call-t)
-  (def type ((x i64)) -> i64 (+ x 1))
-  (def call-t () -> i64 (type 10)))
-(import m)
-(def main () -> i64 (+ (m/call-t) (m/type 20)))

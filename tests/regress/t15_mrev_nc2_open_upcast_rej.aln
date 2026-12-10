@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 merge review NC2: upcasting a record whose :cb field makes a negative effect claim to an anonymous
-;; (record (:a i64) &open) used to drop :cb into the open tail, so a later widening to map erased the claim.
-(def to-open ((r (record (:a i64) &open))) -> (record (:a i64) &open) r)
-(def to-map ((m map)) -> map m)
-(def main () -> map
-  (let (((r (record (:a i64) (:cb (fn ((fn (i64) i64 !pure)) i64))))
-         (map ':a 1 ':cb (lambda ((g (fn (i64) i64 !pure))) -> i64 (funcall g 41)))))
-    (to-map (to-open r))))

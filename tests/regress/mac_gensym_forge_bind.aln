@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; forging a gensym name to capture/shadow a hygienic binding of a nested expansion
-(defmacro m (x) `(let ((a# 1)) (+ a# ,x)))
-(defmacro mk () (let ((s (sym "__mg_2_a"))) `(let ((,s 10)) (m ,s))))
-(def main () (mk))

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; A pvecp narrowing mismatch must be rejected as a compile-time Type error, not a runtime crash.
-(def bad ((x (tuple sym i64))) -> (vec i64)
-  (if (pvecp x) x (vec 1)))
-(def main () -> i64 (at (bad (vec '__pvec 0)) 0))

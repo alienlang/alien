@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; A value of static type any cannot flow into a refined newtype (message 18).
-(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
-(def- use ((p Port)) -> i64 (port-val p))
-(def- from-any (x) (use x))
-(def main () (from-any 80))

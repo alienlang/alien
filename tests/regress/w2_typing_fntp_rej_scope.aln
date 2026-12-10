@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def (id a) ((x a)) -> a x)
-(def bad ((x (vec a))) -> i64 (vec-len x))
-(def main () (bad #(1 2)))

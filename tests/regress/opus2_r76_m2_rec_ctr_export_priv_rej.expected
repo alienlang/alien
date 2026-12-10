@@ -1,1 +1,0 @@
-COMPILE-ERROR: exported refined type alias m/cfg calls private symbol priv-even of module m

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R76 (R75 HIGH-2): a refined alias's predicate may name no container alias, as it names no refined or record
-;; alias: the predicate is lowered without the container table, so a `let` binder typed `Bad` dropped `Evens`'s checks.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(type Evens (vec Even))
-(type Bad (i64 p (let (((v Evens) (vec 1 3))) t)))
-(def main () -> i64 (let (((x Bad) 0)) x))

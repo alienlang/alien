@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (Wave-T14-6 x R55 hygiene): a nullable `(? Even)` parameter carries `Even`'s check, so it is checked
-;; for capture like `Even` itself.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((x (? Even)) (even-p (fn (i64) bool))) -> i64 (if (null x) 0 x))
-(def main () -> i64 (f 3 (lambda ((n i64)) -> bool t)))

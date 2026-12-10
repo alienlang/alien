@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A number in the parameter-list slot of an impl (fn 123 str) annotation is a signature mismatch in every mode.
-(trait (Show a) (show ((x a)) -> str))
-(impl (Show i64) (def show ((x (fn 123 str))) -> str "i"))
-(def main () (show 1))

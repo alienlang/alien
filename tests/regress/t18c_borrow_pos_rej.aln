@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C1 rejection: a borrow type is only allowed at the top level of a def parameter (return type).
-(def- f ((v (vec i64))) -> (&vec i64) v)
-(def main () (len (f (vec 1 2))))

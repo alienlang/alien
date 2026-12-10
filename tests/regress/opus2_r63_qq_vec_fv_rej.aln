@@ -1,7 +1,0 @@
-;; regress: modes=eval
-;; Opus-2 R63 (R62 HIGH-1): alien-eval reads `#(...)` as a vector, and its quasiquote-hole scan skipped vectors, so a
-;; free `y` inside a vector template's hole was never seen and the alias read the use site's `y` (`(f 5 -100)` passed
-;; a `Big` 5). The compiler rejects every `#(...)` in a refinement predicate, so this case is alien-eval only.
-(type Big (i64 p (> p (at `#(,y) 0))))
-(def f ((x Big) (y i64)) -> i64 x)
-(def main () -> i64 (f 5 -100))

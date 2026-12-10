@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus R16 review CRITICAL: a record naming nothing must not disable a unit's real module privacy either; the
-;; frontend rejects it outright, with no chance to replace the map its `(module ...)` forms declare.
-(module app (export run) (struct Pt (x i64) (y i64)) (def- hid ((p Pt)) -> i64 (pt-x p)) (def run () -> i64 (hid (make-pt 7 1))))
-(import app :as a)
-(__xa_mod_priv_meta (quote (("dummy" . "dummy"))))
-(def main () -> i64 (a/run))

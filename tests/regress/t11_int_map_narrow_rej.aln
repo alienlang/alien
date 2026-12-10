@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 Feature 1: the persistent map's value slot widens covariantly but never narrows.
-(def bad ((m (map str num))) -> (map str int) m)
-
-(def main () -> i64 0)

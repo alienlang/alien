@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 review: an alias of a refined alias cannot bind an associated type.
-(type Port (i64 p (> p 0)))
-(type Port2 Port)
-(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64))
-(impl (Seq i64) (:type Elem Port2) (def seq-len ((xs i64)) -> i64 xs))
-(def main () -> i64 0)

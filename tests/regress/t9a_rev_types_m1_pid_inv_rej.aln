@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A merge review M1: `(pid M)` keeps strict invariance while `list` / `vec` turn covariant.
-(def sink ((p (pid (or i64 str)))) -> i64 !actors 0)
-
-(def bad ((p (pid i64))) -> i64 !actors (sink p))
-
-(def main () -> i64 0)

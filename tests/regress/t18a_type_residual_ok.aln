@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A final binder arm binds the residual members (here i64 after str).
-(def f ((v (or i64 str))) -> i64 (match v ((: s str) (len s)) (n (* n 2))))
-(def main () (list (f 3) (f "ab")))

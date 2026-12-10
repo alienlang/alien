@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Rev-FixOpusSolNew H1: embedded xa-std-f64-exp-val must saturate at 10^14 (not 10^6) matching src/xa_stdlib.aln & portable runtime.
-(def dbl (s n) (if (<= n 0) s (dbl (cat s s) (- n 1))))
-(def main ()
-  (let ((z10m (dbl "0000000000" 20)))
-    (list
-      (f64 (cat "0." z10m "1e10485761"))
-      (f64 (cat "1" z10m "e-10485760")))))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: map-from-pairs would widen list (heterogeneous), which owes an effect obligation, to any

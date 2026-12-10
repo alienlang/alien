@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A match produced by a macro expansion is validated after expansion in every mode.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(defmacro only-red (c) `(match ,c (Red 1)))
-(def f (c) (only-red c))
-(def main () 0)

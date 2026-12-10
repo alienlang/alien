@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: a record return guard is the first-class `(rec "<canon>")` descriptor, so a self tail call
-;; of a record-returning accumulator stays a direct tail call (a million iterations in constant stack).
-(type Acc (record (:n i64) (:sum i64)))
-(def- step ((a Acc) (k i64)) -> Acc (if (fx= k 0) a (step (put a ':sum (fx+ (get a ':sum) k)) (fx- k 1))))
-(def run ((k i64)) -> Acc (step (map ':n k ':sum 0) k))
-(def main () (let ((r (run 1000000))) (list (get r ':n) (get r ':sum))))

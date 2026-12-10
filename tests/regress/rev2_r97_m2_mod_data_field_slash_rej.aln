@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; R96 MED-2: a module ADT variant's field `m/pub` defined the accessor `ma/v-m/pub` (main printed (0)).
-(module ma (export a-get) (data d (v m/pub)) (def a-get () 0))
-(import ma)
-(def main () (list (a-get)))

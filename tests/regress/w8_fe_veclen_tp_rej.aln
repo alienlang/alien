@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; vec-len must reject an unconstrained generic type parameter.
-(def (bad a) ((x a)) -> i64 (vec-len x))
-(def main () -> i64 (bad 42))

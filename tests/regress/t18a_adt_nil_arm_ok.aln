@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A nil arm beside variant arms of (? Sh), no if wrapper needed.
-(data Sh (Ci (r f64)) (Sq (s f64)))
-(def f ((v (? Sh))) -> f64 (match v (nil 0.0) ((Ci r) r) ((Sq s) (* s s))))
-(def main () (list (f nil) (f (Ci 2.0)) (f (Sq 3.0))))

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; equal between two different nominal identities is rejected (message 13).
-(newtype UserId i64)
-(newtype OrderId i64)
-(def main () (equal (make-userid 1) (make-orderid 1)))

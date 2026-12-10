@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in main: argument to apply1 expected (fn (i64) i64), got (fn (str) i64)

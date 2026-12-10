@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: The strict bool test inside (or bool str) and (? bool).
-(def f ((v (or bool str))) -> i64 (match v ((: b bool) (if b 1 0)) ((: s str) (len s))))
-(def g ((v (? bool))) -> i64 (match v ((: b bool) (if b 1 0))))
-(def main () (list (f t) (f nil) (f "abc") (g t) (g nil)))

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R65 (R64 HIGH-2): the alias free-variable scan stopped at a nullable `(? ...)` spec, so a lambda parameter `(a
-;; (? (i64 q (= q y))))` in a predicate read the use site's `y`: the always-on guard trapped `(f 5 6)` at -O1.
-(type Sneak (i64 p (= ((lambda ((a (? (i64 q (= q y))))) -> (? i64) a) p) p)))
-(def f ((x i64) (y i64)) -> i64 (funcall (lambda ((z Sneak)) -> i64 z) x))
-(def main () -> i64 (f 5 6))

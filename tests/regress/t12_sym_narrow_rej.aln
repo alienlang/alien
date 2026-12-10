@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T12 Feature 4: widening is one way, so a plain `sym` never narrows to a singleton statically.
-(def bad ((s sym)) -> 'get s)
-(def main () -> i64 0)

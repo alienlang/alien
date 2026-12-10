@@ -1,1 +1,0 @@
-((0 t 1167) (0 t 1172) (0 t 1177) (0 t 4893) (0 t 338894) (0 t) (0 t) #(err "File I/O error\n") #(err "Expected string\n") #(err "File I/O error\n") #(err "Expected string\n") #(err "Expected pair\n") #(ok (127 "sys-exec: cannot execute '/bin/echo'\n")) #(err "sys-exec/proc-spawn: argv exceeds 1048576 entries\n") #(err "sys-exec/proc-spawn: argv exceeds 1048576 entries\n"))

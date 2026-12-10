@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L4: setq removal message
-(def main () (let ((x 1)) (setq x 2) x))

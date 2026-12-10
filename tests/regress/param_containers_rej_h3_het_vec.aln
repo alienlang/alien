@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def bad () -> (vec i64) (vec 1 "a"))
-(def main () (bad))

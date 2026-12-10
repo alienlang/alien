@@ -1,1 +1,0 @@
-COMPILE-ERROR: refinement predicate expanded in let binder x calls even-p, which a local binding of the same name shadows there

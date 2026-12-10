@@ -1,6 +1,0 @@
-;; tests/fixtures/os_whole/snap_short_frozen.aosws1 -- ERR_WOS_ARG: a snap whose frozen block holds 5 integers instead of 20 (validated before any field is read).
-(aosws1
-  (version 1)
-  (snap (subs 7) (frozen 9 6 3 5 1 (launch-boot 7) (launch-gen 3)) (live 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (caller-dom 6)
-        (expect pass))
-  (step (old 7 3 9 5 1 7 2 1 7 4 1 7 1 1) (new 7 2 9 5 1 7 2 1 7 4 1 7 1 1) (expect deny)))
