@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 69 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 72 fns, 0 structs | 5 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -175,24 +175,44 @@ def xa_dwo_sym_names(syms, acc):
     else:
         return xa_dwo_sym_names(tail(syms), cons(al_at(head(syms), 0), acc))
 
-# Subprogram DIEs of the records from DIE offset `pos`: `(bytes-list . relocs)` with a `.text` relocation on every
-# low_pc.
-def xa_dwo_dies(fs, pos, parts, rel):
+# Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`.
+# local
+def xa_dwo_param_rels(ps, pos, acc):
+    if (ps is None):
+        return acc
+    else:
+        p = head(ps)
+        nlen = al_len(head(p))
+        loc_off = tail(p)
+        if (loc_off is None):
+            return xa_dwo_param_rels(tail(ps), al_wrap((pos + al_wrap((nlen + 6)))), acc)
+        else:
+            return xa_dwo_param_rels(tail(ps), al_wrap((pos + al_wrap((nlen + 10)))), cons([al_wrap((pos + al_wrap((nlen + 6)))), 10, sym("loc"), loc_off], acc))
+
+# Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
+# returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
+def xa_dwo_dies_pm(fs, pm, ty, pos, parts, rel):
     if (fs is None):
         return cons(reverse(parts), rel)
     else:
         f = head(fs)
-        die = xa_dw_subprogram_die(f)
+        ps = (pm.get(al_at(f, 0)) if (al_truthy(pm) and (al_at(f, 5) > 0)) else None)
+        die = (xa_dw_subprogram_die(f) if (ps is None) else xa_dw_subprogram_die_params(f, ps, ty))
         lp = al_wrap((al_wrap((2 + al_len(al_at(f, 2)))) + (
             al_wrap((al_len(xa_dw_uleb(al_at(f, 4))) + al_len(xa_dw_uleb(al_at(f, 5)))))
             if (al_at(f, 5) > 0)
             else 0
         )))
-        return xa_dwo_dies(tail(fs), al_wrap((pos + al_len(die))), cons(die, parts), cons([al_wrap((pos + lp)), 1, sym("text"), al_at(f, 0)], rel))
+        rel1 = cons([al_wrap((pos + lp)), 1, sym("text"), al_at(f, 0)], rel)
+        rel2 = (rel1 if (ps is None) else xa_dwo_param_rels(ps, al_wrap((pos + al_wrap((lp + 12)))), rel1))
+        return xa_dwo_dies_pm(tail(fs), pm, ty, al_wrap((pos + al_len(die))), cons(die, parts), rel2)
 
-# One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-# the CU base address, the range list and the line program.
-def xa_dwo_cu_info(fs, name, comp_dir, ranges_off, line_off, base):
+# Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`.
+def xa_dwo_dies(fs, pos, parts, rel):
+    return xa_dwo_dies_pm(fs, None, 0, pos, parts, rel)
+
+# One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`.
+def xa_dwo_cu_info_pm(fs, name, comp_dir, ranges_off, line_off, base, pm):
     pre = xa_dw_join(
         [
             xa_dw_u8(1),
@@ -204,8 +224,20 @@ def xa_dwo_cu_info(fs, name, comp_dir, ranges_off, line_off, base):
     )
     lowpc = al_wrap((al_wrap((base + 11)) + al_len(pre)))
     cu = xa_dw_join([pre, xa_dw_u64(0), xa_dw_u32(ranges_off), xa_dw_u32(line_off)])
-    dies = xa_dwo_dies(fs, al_wrap((al_wrap((base + 11)) + al_len(cu))), None, None)
-    body = xa_dw_join(cons(cu, append(head(dies), [xa_dw_u8(0)])))
+    has_pm = (al_bool((not (pm is None))) and al_bool((not (map_keys(pm) is None))))
+    ty = al_wrap((11 + al_len(cu)))
+    bt = (xa_dw_base_type_die() if al_truthy(has_pm) else "")
+    dies = xa_dwo_dies_pm(fs, (pm if al_truthy(has_pm) else None), ty, al_wrap((al_wrap((base + 11)) + al_wrap((al_len(cu) + al_len(bt))))), None, None)
+    body = xa_dw_join(
+        cons(
+            cu,
+            (
+                cons(bt, append(head(dies), [xa_dw_u8(0)]))
+                if al_truthy(has_pm)
+                else append(head(dies), [xa_dw_u8(0)])
+            )
+        )
+    )
     hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)])
     return cons(
         xa_dw_join([xa_dw_u32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]),
@@ -219,6 +251,10 @@ def xa_dwo_cu_info(fs, name, comp_dir, ranges_off, line_off, base):
             tail(dies)
         )
     )
+
+# One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`.
+def xa_dwo_cu_info(fs, name, comp_dir, ranges_off, line_off, base):
+    return xa_dwo_cu_info_pm(fs, name, comp_dir, ranges_off, line_off, base, None)
 
 # Line-program rows with relocations: like `xa-dw-line-rows`, tracking the byte position `pos` so every sequence
 # start's address operand gets a `.text` relocation. Returns `(reversed-parts . relocs)`.

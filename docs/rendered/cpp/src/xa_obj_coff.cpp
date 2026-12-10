@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 47 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -377,7 +377,19 @@ template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
     return c[static_cast<std::size_t>(k)];
   } else { (void)c; (void)raw; return AlVal{}; }
 }
+template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { std::tuple_size<D>::value; }) {
+    if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
+    else return AlVal{};
+  } else { return al_at(c, static_cast<int64_t>(I)); }
+}
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
@@ -425,12 +437,31 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M> inline auto al_map_keys(const M& m) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; }) {
+    std::vector<typename DM::key_type> out; out.reserve(m.size());
+    for (const auto& kv : m) out.push_back(kv.first);
+    return out;
+  } else { (void)m; return std::vector<AlVal>{}; }
+}
 [[noreturn]] inline AlVal al_big_int(const char* s) { throw std::overflow_error(std::string("Alien integer literal ") + s + " exceeds the C++20 view's 64-bit range"); }
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+template <typename C> inline std::string al_bytes_concat(const C& xs) {
+  if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<std::decay_t<C>, std::string>) {
+    std::string out; for (const auto& s : xs) out += al_str(s); return out;
+  } else { (void)xs; return {}; }
+}
+inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<char>(b & 255)); }
+
+[[nodiscard]] AlVal xa_obj_coff_push_dw_syms(auto dsecs, auto secn, auto str_rev, auto str_off, auto acc, auto names_rev);
+[[nodiscard]] AlVal xa_obj_coff_layout_dw(auto dsecs, auto pos, auto acc);
+[[nodiscard]] AlVal xa_obj_coff_push_dw_shdrs(auto names, auto lays, auto acc);
+[[nodiscard]] AlVal xa_obj_coff_push_dw_bodies(auto dsecs, auto lays, auto acc);
 
 /// Return byte length of a raw section payload (list of byte ints or binary string).
 [[nodiscard]] AlVal xa_obj_coff_payload_len(auto payload) {
@@ -1031,8 +1062,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
-[[nodiscard]] AlVal xa_obj_coff_emit(auto bundle0) {
+/// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
+/// Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+// local
+[[nodiscard]] AlVal xa_obj_coff_emit_with_dsecs(auto bundle0, auto dsecs) {
   const auto bundle = xa_obj_prune_bss_bundle(bundle0);
   const auto text_payload = xa_obj_b_text(bundle);
   const auto text_sz = xa_obj_coff_payload_len(text_payload);
@@ -1053,6 +1086,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto pdata_sz = al_nth(int64_t{3}, unw_res);
   const auto prelocs = al_nth(int64_t{4}, unw_res);
   const auto np_rels = xa_list_len(prelocs);
+  const auto ndw = xa_list_len(dsecs);
+  const auto nsec = al_fx_add(int64_t{6}, ndw);
   const auto gset = xa_obj_coff_global_set(globals_in, AlMap{});
   const auto local_m = xa_obj_coff_index_locals(locals_in, AlMap{});
   const auto flocals = xa_obj_coff_filter_locals(locals_in, gset, nullptr);
@@ -1130,6 +1165,15 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sa4
   );
   const auto sa5 = xa_obj_coff_push_aux_sec(pdata_sz, np_rels, int64_t{6}, al_nth(int64_t{0}, sr5));
+  const auto sdw = xa_obj_coff_push_dw_syms(
+    dsecs,
+    int64_t{7},
+    al_nth(int64_t{1}, sr5),
+    al_nth(int64_t{2}, sr5),
+    sa5,
+    nullptr
+  );
+  const auto dw_shnames = al_nth(int64_t{3}, sdw);
   const auto srf = xa_obj_coff_push_sym(
     "@feat.00",
     int64_t{0},
@@ -1137,14 +1181,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
     int64_t{0},
     int64_t{3},
     int64_t{0},
-    al_nth(int64_t{1}, sr5),
-    al_nth(int64_t{2}, sr5),
-    sa5
+    al_nth(int64_t{0}, sdw),
+    al_nth(int64_t{1}, sdw),
+    al_nth(int64_t{2}, sdw)
   );
   const auto sl = xa_obj_coff_emit_def_syms(
     flocals,
     int64_t{3},
-    int64_t{13},
+    al_fx_add(int64_t{13}, al_fx_mul(int64_t{2}, ndw)),
     al_nth(int64_t{1}, srf),
     al_nth(int64_t{2}, srf),
     al_nth(int64_t{0}, srf)
@@ -1176,19 +1220,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto dr_pair = xa_obj_coff_proc_drelocs(drelocs_in, data_sz, local_m, ext_m, AlMap{}, nullptr);
   const auto drelocs = al_head(dr_pair);
   const auto dpatch_m = al_tail(dr_pair);
-  const auto hdr_end = int64_t{260};
+  const auto hdr_end = al_fx_add(int64_t{20}, al_fx_mul(nsec, int64_t{40}));
   const auto text_ptr = al_if((text_sz > int64_t{0}), [&]() { return hdr_end; }, [&]() { return int64_t{0}; });
   const auto after_text = al_fx_add(hdr_end, text_sz);
   const auto trel_ptr = al_if((nt_rels > int64_t{0}), [&]() { return after_text; }, [&]() { return int64_t{0}; });
-  const auto trel_sz = xa_obj_coff_reloc_tbl_sz(nt_rels);
-  const auto after_trel = al_fx_add(after_text, trel_sz);
+  const auto after_trel = al_fx_add(after_text, xa_obj_coff_reloc_tbl_sz(nt_rels));
   const auto data_off = xa_obj_elf_align(after_trel, int64_t{4});
   const auto pad_data = al_fx_sub(data_off, after_trel);
   const auto data_ptr = al_if((data_sz > int64_t{0}), [&]() { return data_off; }, [&]() { return int64_t{0}; });
   const auto after_data = al_fx_add(data_off, data_sz);
   const auto drel_ptr = al_if((nd_rels > int64_t{0}), [&]() { return after_data; }, [&]() { return int64_t{0}; });
-  const auto drel_sz = xa_obj_coff_reloc_tbl_sz(nd_rels);
-  const auto after_drel = al_fx_add(after_data, drel_sz);
+  const auto after_drel = al_fx_add(after_data, xa_obj_coff_reloc_tbl_sz(nd_rels));
   const auto xdata_off = xa_obj_elf_align(after_drel, int64_t{4});
   const auto pad_xdata = al_fx_sub(xdata_off, after_drel);
   const auto xdata_ptr = al_if((xdata_sz > int64_t{0}), [&]() { return xdata_off; }, [&]() { return int64_t{0}; });
@@ -1198,11 +1240,13 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto pdata_ptr = al_if((pdata_sz > int64_t{0}), [&]() { return pdata_off; }, [&]() { return int64_t{0}; });
   const auto after_pdata = al_fx_add(pdata_off, pdata_sz);
   const auto prel_ptr = al_if((np_rels > int64_t{0}), [&]() { return after_pdata; }, [&]() { return int64_t{0}; });
-  const auto prel_sz = xa_obj_coff_reloc_tbl_sz(np_rels);
-  const auto sym_ptr = al_fx_add(after_pdata, prel_sz);
+  const auto after_prel = al_fx_add(after_pdata, xa_obj_coff_reloc_tbl_sz(np_rels));
+  const auto dw_lay_res = xa_obj_coff_layout_dw(dsecs, after_prel, nullptr);
+  const auto sym_ptr = al_head(dw_lay_res);
+  const auto dw_lays = al_tail(dw_lay_res);
   const auto out_rev = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = nullptr;
-    [[maybe_unused]] const auto _x_th_2 = xa_obj_coff_push_fhdr(int64_t{6}, sym_ptr, nsyms, _x_th_1);
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_coff_push_fhdr(nsec, sym_ptr, nsyms, _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_obj_coff_push_shdr(
       ".text",
       text_sz,
@@ -1257,20 +1301,410 @@ template <typename C> inline auto al_reverse(const C& xs) {
       int64_t{1076887616},
       _x_th_7
     );
-    [[maybe_unused]] const auto _x_th_9 = xa_obj_coff_push_payload_patched(text_payload, tpatch_m, _x_th_8);
-    [[maybe_unused]] const auto _x_th_10 = xa_obj_coff_push_reloc_tbl(trelocs, nt_rels, _x_th_9);
-    [[maybe_unused]] const auto _x_th_11 = xa_obj_elf_push_zeros(pad_data, _x_th_10);
-    [[maybe_unused]] const auto _x_th_12 = xa_obj_coff_push_payload_patched(data_payload, dpatch_m, _x_th_11);
-    [[maybe_unused]] const auto _x_th_13 = xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, _x_th_12);
-    [[maybe_unused]] const auto _x_th_14 = xa_obj_elf_push_zeros(pad_xdata, _x_th_13);
-    [[maybe_unused]] const auto _x_th_15 = xa_obj_elf_push_bytes_list(xdata_bytes, _x_th_14);
-    [[maybe_unused]] const auto _x_th_16 = xa_obj_elf_push_zeros(pad_pdata, _x_th_15);
-    [[maybe_unused]] const auto _x_th_17 = xa_obj_elf_push_bytes_list(pdata_bytes, _x_th_16);
-    [[maybe_unused]] const auto _x_th_18 = xa_obj_coff_push_reloc_tbl(prelocs, np_rels, _x_th_17);
-    [[maybe_unused]] const auto _x_th_19 = xa_obj_elf_push_bytes_list(sym_bytes, _x_th_18);
-    [[maybe_unused]] const auto _x_th_20 = xa_obj_elf_push_u32(str_sz, _x_th_19);
-    return xa_obj_elf_push_bytes_list(al_reverse(str_rev), _x_th_20);
+    [[maybe_unused]] const auto _x_th_9 = xa_obj_coff_push_dw_shdrs(dw_shnames, dw_lays, _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = xa_obj_coff_push_payload_patched(text_payload, tpatch_m, _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = xa_obj_coff_push_reloc_tbl(trelocs, nt_rels, _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = xa_obj_elf_push_zeros(pad_data, _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = xa_obj_coff_push_payload_patched(data_payload, dpatch_m, _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = xa_obj_coff_push_reloc_tbl(drelocs, nd_rels, _x_th_13);
+    [[maybe_unused]] const auto _x_th_15 = xa_obj_elf_push_zeros(pad_xdata, _x_th_14);
+    [[maybe_unused]] const auto _x_th_16 = xa_obj_elf_push_bytes_list(xdata_bytes, _x_th_15);
+    [[maybe_unused]] const auto _x_th_17 = xa_obj_elf_push_zeros(pad_pdata, _x_th_16);
+    [[maybe_unused]] const auto _x_th_18 = xa_obj_elf_push_bytes_list(pdata_bytes, _x_th_17);
+    [[maybe_unused]] const auto _x_th_19 = xa_obj_coff_push_reloc_tbl(prelocs, np_rels, _x_th_18);
+    [[maybe_unused]] const auto _x_th_20 = xa_obj_coff_push_dw_bodies(dsecs, dw_lays, _x_th_19);
+    [[maybe_unused]] const auto _x_th_21 = xa_obj_elf_push_bytes_list(sym_bytes, _x_th_20);
+    [[maybe_unused]] const auto _x_th_22 = xa_obj_elf_push_u32(str_sz, _x_th_21);
+    return xa_obj_elf_push_bytes_list(al_reverse(str_rev), _x_th_22);
   }();
   return al_reverse(out_rev);
+}
+
+/// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
+[[nodiscard]] AlVal xa_obj_coff_emit(auto bundle0) {
+  return xa_obj_coff_emit_with_dsecs(bundle0, nullptr);
+}
+
+/// Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
+/// `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
+/// register. Both `xa_qs_chk` and `xa_qs_slow` open with `push rbp; mov rbp, rsp` (which leaves RFLAGS untouched)
+/// so the SEH unwind collector emits exact `SET_FPREG` + `PUSH_NONVOL` records; `xa_qs_fix` is a frameless leaf.
+[[nodiscard]] AlVal xa_obj_coff_qs_routines_ir() {
+  const auto pushfq = al_bytes_byte(int64_t{156});
+  const auto popfq = al_bytes_byte(int64_t{157});
+  const auto a0 = xa_asm(
+    nullptr,
+    label("xa_qs_chk"),
+    push(int64_t{5}),
+    mov_rr(int64_t{5}, int64_t{4}),
+    ascii(pushfq),
+    push(int64_t{0}),
+    mov_rrip(int64_t{0}, "xa_qs_state"),
+    test_rr(int64_t{0}, int64_t{0}),
+    jcc("e", ".Lxa_qs_call_slow"),
+    label(".Lxa_qs_ret"),
+    pop(int64_t{0}),
+    ascii(popfq),
+    pop(int64_t{5}),
+    ret(),
+    label(".Lxa_qs_call_slow"),
+    call("xa_qs_slow"),
+    jmp(".Lxa_qs_ret"),
+    label("xa_qs_slow"),
+    push(int64_t{5}),
+    mov_rr(int64_t{5}, int64_t{4}),
+    push(int64_t{3}),
+    push(int64_t{6}),
+    push(int64_t{7}),
+    push(int64_t{1}),
+    push(int64_t{2}),
+    push(int64_t{8}),
+    push(int64_t{9}),
+    push(int64_t{10}),
+    push(int64_t{11}),
+    lea_rip(int64_t{3}, "xa_qs_state"),
+    label(".Lxa_qs_retry"),
+    mov_rm(int64_t{0}, int64_t{3}, int64_t{0}),
+    test_rr(int64_t{0}, int64_t{0}),
+    jcc("ne", ".Lxa_qs_out"),
+    mov_ri(int64_t{0}, int64_t{0}),
+    mov_ri(int64_t{1}, int64_t{1}),
+    lock_cmpxchg_mr(int64_t{3}, int64_t{8}, int64_t{1}),
+    jcc("ne", ".Lxa_qs_spin"),
+    mov_rm(int64_t{0}, int64_t{3}, int64_t{0}),
+    test_rr(int64_t{0}, int64_t{0}),
+    jcc("ne", ".Lxa_qs_unlock"),
+    call("xa_qs_fix"),
+    mov_ri(int64_t{0}, int64_t{1}),
+    mov_mr(int64_t{3}, int64_t{0}, int64_t{0}),
+    label(".Lxa_qs_unlock"),
+    mov_ri(int64_t{0}, int64_t{0}),
+    mov_mr(int64_t{3}, int64_t{8}, int64_t{0}),
+    jmp(".Lxa_qs_out"),
+    label(".Lxa_qs_spin"),
+    pause(),
+    jmp(".Lxa_qs_retry"),
+    label(".Lxa_qs_out"),
+    pop(int64_t{11}),
+    pop(int64_t{10}),
+    pop(int64_t{9}),
+    pop(int64_t{8}),
+    pop(int64_t{2}),
+    pop(int64_t{1}),
+    pop(int64_t{7}),
+    pop(int64_t{6}),
+    pop(int64_t{3}),
+    pop(int64_t{5}),
+    ret()
+  );
+  return xa_qs_fix_ir(a0);
+}
+
+/// Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
+/// and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
+[[nodiscard]] AlVal xa_obj_coff_init_program_ir_qs(auto cmod, auto top_fn, auto tc_r15_p) {
+  const auto qmod0 = xa_cmod_upd(cmod, al_sym(":code"), nullptr, al_sym(":cold"), nullptr);
+  const auto sq = al_if(al_truthy(xa_cmod_sandbox_p(qmod0)), [&]() { return nullptr; }, [&]() { return xa_qs_static_quos(al_reverse(xa_cmod_xcmquos(qmod0)), nullptr); });
+  if (al_is_null(sq)) {
+    const auto ipr = xa_obj_x64_init_program_ir_opts(cmod, top_fn, tc_r15_p);
+    return al_list(al_head(ipr), al_tail(ipr), nullptr);
+  } else {
+    const auto st0 = std::vector<AlVal>{
+      qmod0,
+      AlMap{},
+      nullptr,
+      int64_t{0},
+      AlMap{},
+      nullptr,
+      int64_t{0},
+      AlMap{},
+      AlMap{},
+      nullptr,
+      int64_t{0},
+    };
+    const auto ir = xa_qs_images_loop(sq, nullptr, st0);
+    const auto st1 = al_at_c<1>(ir);
+    const auto qmod1 = al_at_c<0>(st1);
+    const auto ncells = al_at_c<10>(st1);
+    const auto eager = xa_qs_eager_quos(
+      al_reverse(xa_cmod_xcmquos(qmod1)),
+      xa_qs_qid_set(sq, AlMap{}),
+      nullptr
+    );
+    const auto ipr = xa_obj_x64_init_program_ir_for(qmod1, eager, top_fn, tc_r15_p);
+    const auto packed = al_bytes_concat(al_reverse(al_at_c<9>(st1)));
+    const auto qsd = xa_qs_data(
+      al_at_c<0>(ir),
+      al_at_c<5>(st1),
+      al_reverse(al_at_c<2>(st1)),
+      packed,
+      ncells,
+      qmod1
+    );
+    return al_list(al_head(ipr), xa_append_fast(al_tail(ipr), xa_obj_coff_qs_routines_ir()), qsd);
+  }
+}
+
+/// Convert a section payload (binary string or list of byte ints) to a binary string.
+// local
+[[nodiscard]] AlVal xa_obj_coff_as_str(auto payload) {
+  if (al_is_str(payload)) {
+    return payload;
+  } else {
+    return xa_dwc_bytes(al_reverse(payload));
+  }
+}
+
+/// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+// local
+[[nodiscard]] AlVal xa_obj_coff_dw_target_sym(auto k) {
+  if (al_eq(k, al_sym("text"))) {
+    return int64_t{0};
+  } else if (al_eq(k, al_sym("abbrev"))) {
+    return int64_t{12};
+  } else if (al_eq(k, al_sym("info"))) {
+    return int64_t{14};
+  } else if (al_eq(k, al_sym("line"))) {
+    return int64_t{16};
+  } else if (al_eq(k, al_sym("ranges"))) {
+    return int64_t{18};
+  } else if (al_eq(k, al_sym("frame"))) {
+    return int64_t{22};
+  } else if (al_eq(k, al_sym("loc"))) {
+    return int64_t{24};
+  } else {
+    throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit-dbg: unknown DWARF reloc target: ", al_str(k))));
+  }
+}
+
+/// Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11).
+// local
+[[nodiscard]] AlVal xa_obj_coff_proc_dw_rels(auto rels, auto patch_m, auto acc) {
+  if (al_is_null(rels)) {
+    return al_cons(al_reverse(acc), patch_m);
+  } else {
+    const auto r = al_head(rels);
+    const auto off = al_nth(int64_t{0}, r);
+    const auto ty = al_nth(int64_t{1}, r);
+    const auto sidx = xa_obj_coff_dw_target_sym(al_nth(int64_t{2}, r));
+    const auto add = al_nth(int64_t{3}, r);
+    const auto rtype = ((ty == int64_t{1}) ? int64_t{1} : int64_t{11});
+    const auto pm1 = al_if((ty == int64_t{1}), [&]() { return xa_obj_coff_patch_u64(patch_m, off, add); }, [&]() { return xa_obj_coff_patch_u32(patch_m, off, add); });
+    return xa_obj_coff_proc_dw_rels(al_tail(rels), pm1, al_cons(al_list(off, sidx, rtype), acc));
+  }
+}
+
+/// Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
+/// Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xa_obj_coff_build_dwarf(auto text_s, auto data_s, auto locals, auto globals, auto dbg, auto funs, auto ftypes) {
+  const auto bs = xa_dwo_m_bundle_syms(al_append(locals, globals), data_s, AlMap{}, AlMap{}, nullptr);
+  const auto lmap = al_at_c<0>(bs);
+  const auto usrcs = al_nth(int64_t{1}, dbg);
+  const auto rsrcs = al_nth(int64_t{2}, dbg);
+  const auto sc = xa_dw_scan_sources(usrcs);
+  const auto ctx = std::vector<AlVal>{
+    lmap,
+    al_at_c<1>(bs),
+    xa_dw_lam_owners(al_at_c<2>(bs), AlMap{}),
+    al_at_c<0>(sc),
+    al_at_c<1>(sc),
+    xa_dw_scan_rt_sources(rsrcs, int64_t{1}, AlMap{}, nullptr),
+    al_fx_add(al_len(rsrcs), int64_t{1}),
+  };
+  const auto fs = xa_dw_fill_lines(
+    xa_dw_fn_records(xa_dwc_isort(al_map_keys(lmap)), al_len(text_s), ctx, nullptr),
+    al_at_c<2>(sc)
+  );
+  const auto ufs = xa_dw_filter_user(fs, true, nullptr);
+  const auto rfs = xa_dw_filter_user(fs, nullptr, nullptr);
+  const auto disp = xa_dw_display(dbg);
+  const auto ppr = [&]() -> AlVal {
+    if (al_is_null(funs)) {
+      return al_cons(AlMap{}, "");
+    } else {
+      return xa_dwl_cu_params(
+        ufs,
+        funs,
+        ftypes,
+        text_s,
+        int64_t{0},
+        AlMap{},
+        int64_t{0},
+        nullptr,
+        nullptr
+      );
+    }
+  }();
+  const auto pm = al_head(ppr);
+  const auto loc_s = al_tail(ppr);
+  const auto l1 = xa_dwo_line(ufs, al_at_c<1>(disp), int64_t{0});
+  const auto l1b = xa_dwo_bytes(l1);
+  const auto l2 = xa_dwo_line(rfs, al_append(al_at_c<3>(disp), al_list("<alien-runtime>")), al_len(l1b));
+  const auto rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), nullptr);
+  const auto rg_s = al_cat(rg1, xa_dw_ranges(xa_dwo_rel_runs(rfs), nullptr));
+  const auto i1 = xa_dwo_cu_info_pm(
+    ufs,
+    al_if(al_is_null(al_at_c<1>(disp)), [&]() { return "<unknown>"; }, [&]() { return al_head(al_at_c<1>(disp)); }),
+    al_at_c<0>(disp),
+    int64_t{0},
+    int64_t{0},
+    int64_t{0},
+    pm
+  );
+  const auto i1b = xa_dwo_bytes(i1);
+  const auto i2 = xa_dwo_cu_info_pm(
+    rfs,
+    "<alien-runtime>",
+    al_at_c<2>(disp),
+    al_len(rg1),
+    al_len(l1b),
+    al_len(i1b),
+    nullptr
+  );
+  const auto a1 = xa_dwo_aranges(xa_dw_runs(ufs, int64_t{0}, nullptr, nullptr), int64_t{0}, int64_t{0});
+  const auto a1b = xa_dwo_bytes(a1);
+  const auto a2 = xa_dwo_aranges(xa_dw_runs(rfs, int64_t{0}, nullptr, nullptr), al_len(i1b), al_len(a1b));
+  const auto fr = xa_dwc_debug_frame(
+    text_s,
+    int64_t{0},
+    xa_dw_cfi_funcs(fs, int64_t{0}, nullptr),
+    nullptr
+  );
+  const auto ir = xa_obj_coff_proc_dw_rels(al_append(al_tail(i1), al_tail(i2)), AlMap{}, nullptr);
+  const auto lr = xa_obj_coff_proc_dw_rels(al_append(al_tail(l1), al_tail(l2)), AlMap{}, nullptr);
+  const auto ar = xa_obj_coff_proc_dw_rels(al_append(al_tail(a1), al_tail(a2)), AlMap{}, nullptr);
+  const auto frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at_c<3>(fr), nullptr), AlMap{}, nullptr);
+  const auto c1 = int64_t{1108344896};
+  const auto c8 = int64_t{1111490624};
+  return al_list(
+    al_list(".debug_abbrev", xa_dw_abbrev(), AlMap{}, nullptr, c1),
+    al_list(".debug_info", al_cat(i1b, xa_dwo_bytes(i2)), al_tail(ir), al_head(ir), c1),
+    al_list(".debug_line", al_cat(l1b, xa_dwo_bytes(l2)), al_tail(lr), al_head(lr), c1),
+    al_list(".debug_ranges", rg_s, AlMap{}, nullptr, c1),
+    al_list(".debug_aranges", al_cat(a1b, xa_dwo_bytes(a2)), al_tail(ar), al_head(ar), c1),
+    al_list(".debug_frame", al_at_c<0>(fr), al_tail(frr), al_head(frr), c8),
+    al_list(".debug_loc", loc_s, AlMap{}, nullptr, c1)
+  );
+}
+
+/// Emit COFF section + aux symbol entries for DWARF sections `dsecs` from section number `secn`, returning
+/// `(str-rev str-off acc shdr-names)` with inline names for <= 8 bytes or `"/<str-table-offset>"` for > 8 bytes.
+// local
+[[nodiscard]] AlVal xa_obj_coff_push_dw_syms(auto dsecs, auto secn, auto str_rev, auto str_off, auto acc, auto names_rev) {
+  if (al_is_null(dsecs)) {
+    return al_list(str_rev, str_off, acc, al_reverse(names_rev));
+  } else {
+    const auto ds = al_head(dsecs);
+    const auto nm = al_nth(int64_t{0}, ds);
+    const auto sz = al_len(al_nth(int64_t{1}, ds));
+    const auto nr = xa_list_len(al_nth(int64_t{3}, ds));
+    const auto shname = al_if((al_len(nm) <= int64_t{8}), [&]() { return nm; }, [&]() { return al_cat("/", al_str(str_off)); });
+    const auto sr = xa_obj_coff_push_sym(
+      nm,
+      int64_t{0},
+      secn,
+      int64_t{0},
+      int64_t{3},
+      int64_t{1},
+      str_rev,
+      str_off,
+      acc
+    );
+    const auto sa = xa_obj_coff_push_aux_sec(sz, nr, secn, al_nth(int64_t{0}, sr));
+    return xa_obj_coff_push_dw_syms(
+      al_tail(dsecs),
+      al_fx_add(secn, int64_t{1}),
+      al_nth(int64_t{1}, sr),
+      al_nth(int64_t{2}, sr),
+      sa,
+      al_cons(shname, names_rev)
+    );
+  }
+}
+
+/// Compute `(file-off raw-ptr rel-ptr nrels pad)` layout tuples for DWARF sections `dsecs` starting at `pos`.
+// local
+[[nodiscard]] AlVal xa_obj_coff_layout_dw(auto dsecs, auto pos, auto acc) {
+  if (al_is_null(dsecs)) {
+    return al_cons(pos, al_reverse(acc));
+  } else {
+    const auto ds = al_head(dsecs);
+    const auto sz = al_len(al_nth(int64_t{1}, ds));
+    const auto nr = xa_list_len(al_nth(int64_t{3}, ds));
+    const auto al = ((al_nth(int64_t{4}, ds) == int64_t{1111490624}) ? int64_t{8} : int64_t{4});
+    const auto off = xa_obj_elf_align(pos, al);
+    const auto pad = al_fx_sub(off, pos);
+    const auto rptr = al_if((sz > int64_t{0}), [&]() { return off; }, [&]() { return int64_t{0}; });
+    const auto after_d = al_fx_add(off, sz);
+    const auto rel_ptr = al_if((nr > int64_t{0}), [&]() { return after_d; }, [&]() { return int64_t{0}; });
+    const auto rel_sz = xa_obj_coff_reloc_tbl_sz(nr);
+    return xa_obj_coff_layout_dw(
+      al_tail(dsecs),
+      al_fx_add(after_d, rel_sz),
+      al_cons(al_list(sz, rptr, rel_ptr, nr, pad, al_nth(int64_t{4}, ds)), acc)
+    );
+  }
+}
+
+/// Push 40-byte COFF section headers for DWARF sections using their `/offset` string-table names.
+// local
+[[nodiscard]] AlVal xa_obj_coff_push_dw_shdrs(auto names, auto lays, auto acc) {
+  if (al_is_null(names)) {
+    return acc;
+  } else {
+    const auto l = al_head(lays);
+    return xa_obj_coff_push_dw_shdrs(
+      al_tail(names),
+      al_tail(lays),
+      xa_obj_coff_push_shdr(
+        al_head(names),
+        al_nth(int64_t{0}, l),
+        al_nth(int64_t{1}, l),
+        al_nth(int64_t{2}, l),
+        al_nth(int64_t{3}, l),
+        al_nth(int64_t{5}, l),
+        acc
+      )
+    );
+  }
+}
+
+/// Push raw payloads (with inline reloc patches) and relocation tables for DWARF sections `dsecs`.
+// local
+[[nodiscard]] AlVal xa_obj_coff_push_dw_bodies(auto dsecs, auto lays, auto acc) {
+  if (al_is_null(dsecs)) {
+    return acc;
+  } else {
+    const auto ds = al_head(dsecs);
+    const auto l = al_head(lays);
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = xa_obj_elf_push_zeros(al_nth(int64_t{4}, l), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_obj_coff_push_payload_patched(
+      al_nth(int64_t{1}, ds),
+      al_nth(int64_t{2}, ds),
+      _x_th_2
+    );
+    [[maybe_unused]] const auto _x_th_4 = xa_obj_coff_push_reloc_tbl(al_nth(int64_t{3}, ds), al_nth(int64_t{3}, l), _x_th_3);
+    return xa_obj_coff_push_dw_bodies(al_tail(dsecs), al_tail(lays), _x_th_4);
+  }
+}
+
+/// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+/// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xa_obj_coff_emit_dbg(auto bundle0, auto dbg, auto funs, auto ftypes) {
+  const auto bundle = xa_obj_prune_bss_bundle(bundle0);
+  const auto dsecs = xa_obj_coff_build_dwarf(
+    xa_obj_coff_as_str(xa_obj_b_text(bundle)),
+    xa_obj_coff_as_str(xa_obj_b_data(bundle)),
+    xa_obj_b_locals(bundle),
+    xa_obj_b_globals(bundle),
+    dbg,
+    funs,
+    ftypes
+  );
+  return xa_obj_coff_emit_with_dsecs(bundle, dsecs);
 }
 

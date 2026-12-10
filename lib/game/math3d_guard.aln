@@ -1,0 +1,55 @@
+;;; lib/game/math3d_guard.aln -- Pure, float-free, zero-import 3D projection, near-plane clipping,
+;;; depth-sort & triangle-budget guard module extracted into Lean 4 (G-P6).
+;;; All distances are millimeter fixed-point integers (1000 = 1.0 world unit).
+
+(module game.math3d_guard
+  (export m3g-near-mm m3g-far-mm m3g-max-tris m3g-z-visible?
+          m3g-clamp-focal-mm m3g-clamp-screen-px m3g-depth-ordered?
+          m3g-can-emit-tri? m3g-fog-q8 m3g-clamp-shade-q8)
+
+  (def m3g-near-mm () -> i64 500)
+  (def m3g-far-mm () -> i64 120000)
+  (def m3g-max-tris () -> i64 1024)
+
+  ;; True iff depth z_mm lies strictly inside [near, far] -> guarantees positive perspective denominator.
+  (def m3g-z-visible? ((z-mm i64)) -> bool
+    (and (fx>= z-mm 500) (fx<= z-mm 120000)))
+
+  ;; Clamps camera focal length (millimeters) into canonical safe FOV range [120000, 420000].
+  (def m3g-clamp-focal-mm ((f-mm i64)) -> i64
+    (if (fx< f-mm 120000) 120000
+      (if (fx> f-mm 420000) 420000 f-mm)))
+
+  ;; Clamps projected screen coordinate into [-2*dim, 3*dim] for positive viewport dim (prevents raster overflow).
+  (def m3g-clamp-screen-px ((px i64) (dim i64)) -> i64
+    (if (fx<= dim 0)
+      0
+      (let ((lo (fx- 0 (fx* dim 2)))
+            (hi (fx* dim 3)))
+        (if (fx< px lo) lo
+          (if (fx> px hi) hi px)))))
+
+  ;; Painter's-algorithm back-to-front depth ordering invariant: both visible and z_far >= z_near.
+  (def m3g-depth-ordered? ((z-far-mm i64) (z-near-mm i64)) -> bool
+    (and (fx>= z-near-mm 500)
+         (fx<= z-far-mm 120000)
+         (fx>= z-far-mm z-near-mm)))
+
+  ;; Bounded AGDL v1 3D triangle budget guard (<= 1024 tris and <= 131072 B draw-list cap).
+  (def m3g-can-emit-tri? ((tri-count i64) (byte-len i64)) -> bool
+    (and (fx>= tri-count 0)
+         (fx< tri-count 1024)
+         (fx>= byte-len 40)
+         (fx<= (fx+ byte-len 32) 131072)))
+
+  ;; Horizon depth fog weight in [0, 255]: 0 at/before near plane, 255 at/beyond far plane.
+  (def m3g-fog-q8 ((z-mm i64)) -> i64
+    (if (fx<= z-mm 500) 0
+      (if (fx>= z-mm 120000) 255
+        (let ((q (fx/ (fx* (fx- z-mm 500) 255) 119500)))
+          (if (fx< q 0) 0 (if (fx> q 255) 255 q))))))
+
+  ;; Lambert lighting channel clamp in [32, 255] (ambient floor >= 32, never overflows u8).
+  (def m3g-clamp-shade-q8 ((s i64)) -> i64
+    (if (fx< s 32) 32
+      (if (fx> s 255) 255 s))))

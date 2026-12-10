@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 35 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1]).
+-export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1, xa_obj_coff_qs_routines_ir/0, xa_obj_coff_init_program_ir_qs/3, xa_obj_coff_emit_dbg/4]).
 
 %% Return byte length of a raw section payload (list of byte ints or binary string).
 xa_obj_coff_payload_len(Payload) ->
@@ -588,8 +588,10 @@ xa_obj_coff_reloc_tbl_sz(Nrels) ->
 end * 10))
     end.
 
-%% Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
-xa_obj_coff_emit(Bundle0) ->
+%% Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
+%% Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+% local
+xa_obj_coff_emit_with_dsecs(Bundle0, Dsecs) ->
     Bundle = xa_obj_prune_bss_bundle(Bundle0),
     TextPayload = xa_obj_b_text(Bundle),
     TextSz = xa_obj_coff_payload_len(TextPayload),
@@ -613,6 +615,8 @@ xa_obj_coff_emit(Bundle0) ->
     PdataSz = al_nth(3, UnwRes),
     Prelocs = al_nth(4, UnwRes),
     NpRels = xa_list_len(Prelocs),
+    Ndw = xa_list_len(Dsecs),
+    Nsec = al_wrap((6 + Ndw)),
     Gset = xa_obj_coff_global_set(GlobalsIn, #{}),
     LocalM = xa_obj_coff_index_locals(LocalsIn, #{}),
     Flocals = xa_obj_coff_filter_locals(LocalsIn, Gset, nil),
@@ -630,8 +634,17 @@ xa_obj_coff_emit(Bundle0) ->
     Sa4 = xa_obj_coff_push_aux_sec(XdataSz, 0, 5, al_nth(0, Sr4)),
     Sr5 = xa_obj_coff_push_sym(".pdata", 0, 6, 0, 3, 1, al_nth(1, Sr4), al_nth(2, Sr4), Sa4),
     Sa5 = xa_obj_coff_push_aux_sec(PdataSz, NpRels, 6, al_nth(0, Sr5)),
-    Srf = xa_obj_coff_push_sym("@feat.00", 0, -1, 0, 3, 0, al_nth(1, Sr5), al_nth(2, Sr5), Sa5),
-    Sl = xa_obj_coff_emit_def_syms(Flocals, 3, 13, al_nth(1, Srf), al_nth(2, Srf), al_nth(0, Srf)),
+    Sdw = xa_obj_coff_push_dw_syms(Dsecs, 7, al_nth(1, Sr5), al_nth(2, Sr5), Sa5, nil),
+    DwShnames = al_nth(3, Sdw),
+    Srf = xa_obj_coff_push_sym("@feat.00", 0, -1, 0, 3, 0, al_nth(0, Sdw), al_nth(1, Sdw), al_nth(2, Sdw)),
+    Sl = xa_obj_coff_emit_def_syms(
+        Flocals,
+        3,
+        al_wrap((13 + al_wrap((2 * Ndw)))),
+        al_nth(1, Srf),
+        al_nth(2, Srf),
+        al_nth(0, Srf)
+    ),
     Sg = xa_obj_coff_emit_def_syms(GlobalsIn, 2, al_nth(0, Sl), al_nth(1, Sl), al_nth(2, Sl), al_nth(3, Sl)),
     Se = xa_obj_coff_emit_ext_syms(ExtsIn, al_nth(0, Sg), #{}, al_nth(1, Sg), al_nth(2, Sg), al_nth(3, Sg)),
     Nsyms = al_nth(0, Se),
@@ -645,7 +658,7 @@ xa_obj_coff_emit(Bundle0) ->
     DrPair = xa_obj_coff_proc_drelocs(DrelocsIn, DataSz, LocalM, ExtM, #{}, nil),
     Drelocs = al_car(DrPair),
     DpatchM = al_cdr(DrPair),
-    HdrEnd = 260,
+    HdrEnd = al_wrap((20 + al_wrap((Nsec * 40)))),
     TextPtr = case (TextSz > 0) of
         true -> HdrEnd;
         false -> 0
@@ -655,8 +668,7 @@ xa_obj_coff_emit(Bundle0) ->
         true -> AfterText;
         false -> 0
     end,
-    TrelSz = xa_obj_coff_reloc_tbl_sz(NtRels),
-    AfterTrel = al_wrap((AfterText + TrelSz)),
+    AfterTrel = al_wrap((AfterText + xa_obj_coff_reloc_tbl_sz(NtRels))),
     DataOff = xa_obj_elf_align(AfterTrel, 4),
     PadData = al_wrap((DataOff - AfterTrel)),
     DataPtr = case (DataSz > 0) of
@@ -668,8 +680,7 @@ xa_obj_coff_emit(Bundle0) ->
         true -> AfterData;
         false -> 0
     end,
-    DrelSz = xa_obj_coff_reloc_tbl_sz(NdRels),
-    AfterDrel = al_wrap((AfterData + DrelSz)),
+    AfterDrel = al_wrap((AfterData + xa_obj_coff_reloc_tbl_sz(NdRels))),
     XdataOff = xa_obj_elf_align(AfterDrel, 4),
     PadXdata = al_wrap((XdataOff - AfterDrel)),
     XdataPtr = case (XdataSz > 0) of
@@ -688,32 +699,386 @@ xa_obj_coff_emit(Bundle0) ->
         true -> AfterPdata;
         false -> 0
     end,
-    PrelSz = xa_obj_coff_reloc_tbl_sz(NpRels),
-    SymPtr = al_wrap((AfterPdata + PrelSz)),
+    AfterPrel = al_wrap((AfterPdata + xa_obj_coff_reloc_tbl_sz(NpRels))),
+    DwLayRes = xa_obj_coff_layout_dw(Dsecs, AfterPrel, nil),
+    SymPtr = al_car(DwLayRes),
+    DwLays = al_cdr(DwLayRes),
     OutRev = begin
         _Th1 = nil,
-        _Th2 = xa_obj_coff_push_fhdr(6, SymPtr, Nsyms, _Th1),
+        _Th2 = xa_obj_coff_push_fhdr(Nsec, SymPtr, Nsyms, _Th1),
         _Th3 = xa_obj_coff_push_shdr(".text", TextSz, TextPtr, TrelPtr, NtRels, 1615855648, _Th2),
         _Th4 = xa_obj_coff_push_shdr(".rdata", 0, 0, 0, 0, 1077936192, _Th3),
         _Th5 = xa_obj_coff_push_shdr(".data", DataSz, DataPtr, DrelPtr, NdRels, 3226468416, _Th4),
         _Th6 = xa_obj_coff_push_shdr(".bss", BssSz, 0, 0, 0, 3226468480, _Th5),
         _Th7 = xa_obj_coff_push_shdr(".xdata", XdataSz, XdataPtr, 0, 0, 1076887616, _Th6),
         _Th8 = xa_obj_coff_push_shdr(".pdata", PdataSz, PdataPtr, PrelPtr, NpRels, 1076887616, _Th7),
-        _Th9 = xa_obj_coff_push_payload_patched(TextPayload, TpatchM, _Th8),
-        _Th10 = xa_obj_coff_push_reloc_tbl(Trelocs, NtRels, _Th9),
-        _Th11 = xa_obj_elf_push_zeros(PadData, _Th10),
-        _Th12 = xa_obj_coff_push_payload_patched(DataPayload, DpatchM, _Th11),
-        _Th13 = xa_obj_coff_push_reloc_tbl(Drelocs, NdRels, _Th12),
-        _Th14 = xa_obj_elf_push_zeros(PadXdata, _Th13),
-        _Th15 = xa_obj_elf_push_bytes_list(XdataBytes, _Th14),
-        _Th16 = xa_obj_elf_push_zeros(PadPdata, _Th15),
-        _Th17 = xa_obj_elf_push_bytes_list(PdataBytes, _Th16),
-        _Th18 = xa_obj_coff_push_reloc_tbl(Prelocs, NpRels, _Th17),
-        _Th19 = xa_obj_elf_push_bytes_list(SymBytes, _Th18),
-        _Th20 = xa_obj_elf_push_u32(StrSz, _Th19),
-        xa_obj_elf_push_bytes_list(lists:reverse(StrRev), _Th20)
+        _Th9 = xa_obj_coff_push_dw_shdrs(DwShnames, DwLays, _Th8),
+        _Th10 = xa_obj_coff_push_payload_patched(TextPayload, TpatchM, _Th9),
+        _Th11 = xa_obj_coff_push_reloc_tbl(Trelocs, NtRels, _Th10),
+        _Th12 = xa_obj_elf_push_zeros(PadData, _Th11),
+        _Th13 = xa_obj_coff_push_payload_patched(DataPayload, DpatchM, _Th12),
+        _Th14 = xa_obj_coff_push_reloc_tbl(Drelocs, NdRels, _Th13),
+        _Th15 = xa_obj_elf_push_zeros(PadXdata, _Th14),
+        _Th16 = xa_obj_elf_push_bytes_list(XdataBytes, _Th15),
+        _Th17 = xa_obj_elf_push_zeros(PadPdata, _Th16),
+        _Th18 = xa_obj_elf_push_bytes_list(PdataBytes, _Th17),
+        _Th19 = xa_obj_coff_push_reloc_tbl(Prelocs, NpRels, _Th18),
+        _Th20 = xa_obj_coff_push_dw_bodies(Dsecs, DwLays, _Th19),
+        _Th21 = xa_obj_elf_push_bytes_list(SymBytes, _Th20),
+        _Th22 = xa_obj_elf_push_u32(StrSz, _Th21),
+        xa_obj_elf_push_bytes_list(lists:reverse(StrRev), _Th22)
     end,
     lists:reverse(OutRev).
+
+%% Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
+xa_obj_coff_emit(Bundle0) ->
+    xa_obj_coff_emit_with_dsecs(Bundle0, nil).
+
+%% Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
+%% `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
+%% register. Both `xa_qs_chk` and `xa_qs_slow` open with `push rbp; mov rbp, rsp` (which leaves RFLAGS untouched)
+%% so the SEH unwind collector emits exact `SET_FPREG` + `PUSH_NONVOL` records; `xa_qs_fix` is a frameless leaf.
+xa_obj_coff_qs_routines_ir() ->
+    Pushfq = bytes_byte(156),
+    Popfq = bytes_byte(157),
+    A0 = xa_asm(
+        nil,
+        label("xa_qs_chk"),
+        push(5),
+        mov_rr(5, 4),
+        ascii(Pushfq),
+        push(0),
+        mov_rrip(0, "xa_qs_state"),
+        test_rr(0, 0),
+        jcc("e", ".Lxa_qs_call_slow"),
+        label(".Lxa_qs_ret"),
+        pop(0),
+        ascii(Popfq),
+        pop(5),
+        ret(),
+        label(".Lxa_qs_call_slow"),
+        call("xa_qs_slow"),
+        jmp(".Lxa_qs_ret"),
+        label("xa_qs_slow"),
+        push(5),
+        mov_rr(5, 4),
+        push(3),
+        push(6),
+        push(7),
+        push(1),
+        push(2),
+        push(8),
+        push(9),
+        push(10),
+        push(11),
+        lea_rip(3, "xa_qs_state"),
+        label(".Lxa_qs_retry"),
+        mov_rm(0, 3, 0),
+        test_rr(0, 0),
+        jcc("ne", ".Lxa_qs_out"),
+        mov_ri(0, 0),
+        mov_ri(1, 1),
+        lock_cmpxchg_mr(3, 8, 1),
+        jcc("ne", ".Lxa_qs_spin"),
+        mov_rm(0, 3, 0),
+        test_rr(0, 0),
+        jcc("ne", ".Lxa_qs_unlock"),
+        call("xa_qs_fix"),
+        mov_ri(0, 1),
+        mov_mr(3, 0, 0),
+        label(".Lxa_qs_unlock"),
+        mov_ri(0, 0),
+        mov_mr(3, 8, 0),
+        jmp(".Lxa_qs_out"),
+        label(".Lxa_qs_spin"),
+        pause(),
+        jmp(".Lxa_qs_retry"),
+        label(".Lxa_qs_out"),
+        pop(11),
+        pop(10),
+        pop(9),
+        pop(8),
+        pop(2),
+        pop(1),
+        pop(7),
+        pop(6),
+        pop(3),
+        pop(5),
+        ret()
+    ),
+    xa_qs_fix_ir(A0).
+
+%% Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
+%% and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
+xa_obj_coff_init_program_ir_qs(Cmod, TopFn, TcR15P) ->
+    Qmod0 = xa_cmod_upd(Cmod, ':code', nil, ':cold', nil),
+    Sq = case al_truthy(xa_cmod_sandbox_p(Qmod0)) of
+        true -> nil;
+        false -> xa_qs_static_quos(lists:reverse(xa_cmod_xcmquos(Qmod0)), nil)
+    end,
+    case (Sq =:= nil orelse Sq =:= []) of
+        true ->
+            Ipr = xa_obj_x64_init_program_ir_opts(Cmod, TopFn, TcR15P),
+            [al_car(Ipr), al_cdr(Ipr), nil];
+        false ->
+            St0 = al_vec([Qmod0, #{}, nil, 0, #{}, nil, 0, #{}, #{}, nil, 0]),
+            Ir = xa_qs_images_loop(Sq, nil, St0),
+            St1 = al_at(Ir, 1),
+            Qmod1 = al_at(St1, 0),
+            Ncells = al_at(St1, 10),
+            Eager = xa_qs_eager_quos(lists:reverse(xa_cmod_xcmquos(Qmod1)), xa_qs_qid_set(Sq, #{}), nil),
+            Ipr_1 = xa_obj_x64_init_program_ir_for(Qmod1, Eager, TopFn, TcR15P),
+            Packed = bytes_concat(lists:reverse(al_at(St1, 9))),
+            Qsd = xa_qs_data(al_at(Ir, 0), al_at(St1, 5), lists:reverse(al_at(St1, 2)), Packed, Ncells, Qmod1),
+            [al_car(Ipr_1), xa_append_fast(al_cdr(Ipr_1), xa_obj_coff_qs_routines_ir()), Qsd]
+    end.
+
+%% Convert a section payload (binary string or list of byte ints) to a binary string.
+% local
+xa_obj_coff_as_str(Payload) ->
+    case is_list(Payload) of
+        true -> Payload;
+        false -> xa_dwc_bytes(lists:reverse(Payload))
+    end.
+
+%% Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+% local
+xa_obj_coff_dw_target_sym(K) ->
+    case (K =:= text) of
+        true -> 0;
+        false -> case (K =:= abbrev) of
+            true -> 12;
+            false -> case (K =:= info) of
+                true -> 14;
+                false -> case (K =:= line) of
+                    true -> 16;
+                    false -> case (K =:= ranges) of
+                        true -> 18;
+                        false -> case (K =:= frame) of
+                            true -> 22;
+                            false -> case (K =:= loc) of
+                                true -> 24;
+                                false -> error(("xa-obj-coff-emit-dbg: unknown DWARF reloc target: " ++ al_str(K)))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11).
+% local
+xa_obj_coff_proc_dw_rels(Rels, PatchM, Acc) ->
+    case (Rels =:= nil orelse Rels =:= []) of
+        true -> al_cons(lists:reverse(Acc), PatchM);
+        false ->
+            R = al_car(Rels),
+            Off = al_nth(0, R),
+            Ty = al_nth(1, R),
+            Sidx = xa_obj_coff_dw_target_sym(al_nth(2, R)),
+            Add = al_nth(3, R),
+            Rtype = case (Ty =:= 1) of
+                true -> 1;
+                false -> 11
+            end,
+            Pm1 = case (Ty =:= 1) of
+                true -> xa_obj_coff_patch_u64(PatchM, Off, Add);
+                false -> xa_obj_coff_patch_u32(PatchM, Off, Add)
+            end,
+            xa_obj_coff_proc_dw_rels(al_cdr(Rels), Pm1, al_cons([Off, Sidx, Rtype], Acc))
+    end.
+
+%% Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
+%% Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+% local
+% !caps: (!fs-ro !try)
+xa_obj_coff_build_dwarf(TextS, DataS, Locals, Globals, Dbg, Funs, Ftypes) ->
+    Bs = xa_dwo_m_bundle_syms((Locals ++ Globals), DataS, #{}, #{}, nil),
+    Lmap = al_at(Bs, 0),
+    Usrcs = al_nth(1, Dbg),
+    Rsrcs = al_nth(2, Dbg),
+    Sc = xa_dw_scan_sources(Usrcs),
+    Ctx = al_vec([
+        Lmap,
+        al_at(Bs, 1),
+        xa_dw_lam_owners(al_at(Bs, 2), #{}),
+        al_at(Sc, 0),
+        al_at(Sc, 1),
+        xa_dw_scan_rt_sources(Rsrcs, 1, #{}, nil),
+        al_wrap((al_len(Rsrcs) + 1))
+    ]),
+    Fs = xa_dw_fill_lines(
+        xa_dw_fn_records(xa_dwc_isort(maps:keys(Lmap)), al_len(TextS), Ctx, nil),
+        al_at(Sc, 2)
+    ),
+    Ufs = xa_dw_filter_user(Fs, true, nil),
+    Rfs = xa_dw_filter_user(Fs, nil, nil),
+    Disp = xa_dw_display(Dbg),
+    Ppr = case (Funs =:= nil orelse Funs =:= []) of
+        true -> al_cons(#{}, "");
+        false -> xa_dwl_cu_params(Ufs, Funs, Ftypes, TextS, 0, #{}, 0, nil, nil)
+    end,
+    Pm = al_car(Ppr),
+    LocS = al_cdr(Ppr),
+    L1 = xa_dwo_line(Ufs, al_at(Disp, 1), 0),
+    L1b = xa_dwo_bytes(L1),
+    L2 = xa_dwo_line(Rfs, (al_at(Disp, 3) ++ ["<alien-runtime>"]), al_len(L1b)),
+    Rg1 = xa_dw_ranges(xa_dwo_rel_runs(Ufs), nil),
+    RgS = (Rg1 ++ xa_dw_ranges(xa_dwo_rel_runs(Rfs), nil)),
+    I1 = xa_dwo_cu_info_pm(
+        Ufs,
+        case al_null(al_at(Disp, 1)) of
+            true -> "<unknown>";
+            false -> al_car(al_at(Disp, 1))
+        end,
+        al_at(Disp, 0),
+        0,
+        0,
+        0,
+        Pm
+    ),
+    I1b = xa_dwo_bytes(I1),
+    I2 = xa_dwo_cu_info_pm(
+        Rfs,
+        "<alien-runtime>",
+        al_at(Disp, 2),
+        al_len(Rg1),
+        al_len(L1b),
+        al_len(I1b),
+        nil
+    ),
+    A1 = xa_dwo_aranges(xa_dw_runs(Ufs, 0, nil, nil), 0, 0),
+    A1b = xa_dwo_bytes(A1),
+    A2 = xa_dwo_aranges(xa_dw_runs(Rfs, 0, nil, nil), al_len(I1b), al_len(A1b)),
+    Fr = xa_dwc_debug_frame(TextS, 0, xa_dw_cfi_funcs(Fs, 0, nil), nil),
+    Ir = xa_obj_coff_proc_dw_rels((al_cdr(I1) ++ al_cdr(I2)), #{}, nil),
+    Lr = xa_obj_coff_proc_dw_rels((al_cdr(L1) ++ al_cdr(L2)), #{}, nil),
+    Ar = xa_obj_coff_proc_dw_rels((al_cdr(A1) ++ al_cdr(A2)), #{}, nil),
+    Frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at(Fr, 3), nil), #{}, nil),
+    C1 = 1108344896,
+    C8 = 1111490624,
+    [
+        [".debug_abbrev", xa_dw_abbrev(), #{}, nil, C1],
+        [".debug_info", (I1b ++ xa_dwo_bytes(I2)), al_cdr(Ir), al_car(Ir), C1],
+        [".debug_line", (L1b ++ xa_dwo_bytes(L2)), al_cdr(Lr), al_car(Lr), C1],
+        [".debug_ranges", RgS, #{}, nil, C1],
+        [".debug_aranges", (A1b ++ xa_dwo_bytes(A2)), al_cdr(Ar), al_car(Ar), C1],
+        [".debug_frame", al_at(Fr, 0), al_cdr(Frr), al_car(Frr), C8],
+        [".debug_loc", LocS, #{}, nil, C1]
+    ].
+
+%% Emit COFF section + aux symbol entries for DWARF sections `dsecs` from section number `secn`, returning
+%% `(str-rev str-off acc shdr-names)` with inline names for <= 8 bytes or `"/<str-table-offset>"` for > 8 bytes.
+% local
+xa_obj_coff_push_dw_syms(Dsecs, Secn, StrRev, StrOff, Acc, NamesRev) ->
+    case (Dsecs =:= nil orelse Dsecs =:= []) of
+        true -> [StrRev, StrOff, Acc, lists:reverse(NamesRev)];
+        false ->
+            Ds = al_car(Dsecs),
+            Nm = al_nth(0, Ds),
+            Sz = al_len(al_nth(1, Ds)),
+            Nr = xa_list_len(al_nth(3, Ds)),
+            Shname = case (al_len(Nm) =< 8) of
+                true -> Nm;
+                false -> ("/" ++ al_str(StrOff))
+            end,
+            Sr = xa_obj_coff_push_sym(Nm, 0, Secn, 0, 3, 1, StrRev, StrOff, Acc),
+            Sa = xa_obj_coff_push_aux_sec(Sz, Nr, Secn, al_nth(0, Sr)),
+            xa_obj_coff_push_dw_syms(
+                al_cdr(Dsecs),
+                al_wrap((Secn + 1)),
+                al_nth(1, Sr),
+                al_nth(2, Sr),
+                Sa,
+                al_cons(Shname, NamesRev)
+            )
+    end.
+
+%% Compute `(file-off raw-ptr rel-ptr nrels pad)` layout tuples for DWARF sections `dsecs` starting at `pos`.
+% local
+xa_obj_coff_layout_dw(Dsecs, Pos, Acc) ->
+    case (Dsecs =:= nil orelse Dsecs =:= []) of
+        true -> al_cons(Pos, lists:reverse(Acc));
+        false ->
+            Ds = al_car(Dsecs),
+            Sz = al_len(al_nth(1, Ds)),
+            Nr = xa_list_len(al_nth(3, Ds)),
+            Al = case (al_nth(4, Ds) =:= 1111490624) of
+                true -> 8;
+                false -> 4
+            end,
+            Off = xa_obj_elf_align(Pos, Al),
+            Pad = al_wrap((Off - Pos)),
+            Rptr = case (Sz > 0) of
+                true -> Off;
+                false -> 0
+            end,
+            AfterD = al_wrap((Off + Sz)),
+            RelPtr = case (Nr > 0) of
+                true -> AfterD;
+                false -> 0
+            end,
+            RelSz = xa_obj_coff_reloc_tbl_sz(Nr),
+            xa_obj_coff_layout_dw(
+                al_cdr(Dsecs),
+                al_wrap((AfterD + RelSz)),
+                al_cons([Sz, Rptr, RelPtr, Nr, Pad, al_nth(4, Ds)], Acc)
+            )
+    end.
+
+%% Push 40-byte COFF section headers for DWARF sections using their `/offset` string-table names.
+% local
+xa_obj_coff_push_dw_shdrs(Names, Lays, Acc) ->
+    case (Names =:= nil orelse Names =:= []) of
+        true -> Acc;
+        false ->
+            L = al_car(Lays),
+            xa_obj_coff_push_dw_shdrs(
+                al_cdr(Names),
+                al_cdr(Lays),
+                xa_obj_coff_push_shdr(
+                    al_car(Names),
+                    al_nth(0, L),
+                    al_nth(1, L),
+                    al_nth(2, L),
+                    al_nth(3, L),
+                    al_nth(5, L),
+                    Acc
+                )
+            )
+    end.
+
+%% Push raw payloads (with inline reloc patches) and relocation tables for DWARF sections `dsecs`.
+% local
+xa_obj_coff_push_dw_bodies(Dsecs, Lays, Acc) ->
+    case (Dsecs =:= nil orelse Dsecs =:= []) of
+        true -> Acc;
+        false ->
+            Ds = al_car(Dsecs),
+            L = al_car(Lays),
+            _Th1 = Acc,
+            _Th2 = xa_obj_elf_push_zeros(al_nth(4, L), _Th1),
+            _Th3 = xa_obj_coff_push_payload_patched(al_nth(1, Ds), al_nth(2, Ds), _Th2),
+            _Th4 = xa_obj_coff_push_reloc_tbl(al_nth(3, Ds), al_nth(3, L), _Th3),
+            xa_obj_coff_push_dw_bodies(al_cdr(Dsecs), al_cdr(Lays), _Th4)
+    end.
+
+%% Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+%% `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+% !caps: (!fs-ro !try)
+xa_obj_coff_emit_dbg(Bundle0, Dbg, Funs, Ftypes) ->
+    Bundle = xa_obj_prune_bss_bundle(Bundle0),
+    Dsecs = xa_obj_coff_build_dwarf(
+        xa_obj_coff_as_str(xa_obj_b_text(Bundle)),
+        xa_obj_coff_as_str(xa_obj_b_data(Bundle)),
+        xa_obj_b_locals(Bundle),
+        xa_obj_b_globals(Bundle),
+        Dbg,
+        Funs,
+        Ftypes
+    ),
+    xa_obj_coff_emit_with_dsecs(Bundle, Dsecs).
 
 %% Alien semantics helpers
 
@@ -739,6 +1104,8 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -784,4 +1151,8 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

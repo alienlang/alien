@@ -14,7 +14,9 @@
           jwt-verify-rs256 jwt-verify-ps256 jwt-verify-es256
           jwt-verify-jwks jwt-verify-jwks-json
           base32-encode base32-decode
-          hotp-sha256 hotp-sha512 totp-sha256 totp-sha512 totp-verify-sha256
+          hotp-sha1 hotp-sha256 hotp-sha512
+          totp-sha1 totp-sha256 totp-sha512
+          totp-verify-sha1 totp-verify-sha256 totp-verify-sha512
           Url make-url url-scheme url-userinfo url-host url-port url-path url-query url-fragment
           url-parse url-format url-resolve pct-encode pct-decode query-parse query-format)
 
@@ -949,10 +951,16 @@
              (word (fxor a (fxor b (fxor c (byte mac (fx+ i 3)))))))
         (otp-select mac offset (fx+ i 1) (fxor acc (fxand word (equal-mask i offset)))))))
 
+  ;; Compute the keyed HMAC digest for HOTP/TOTP: alg 0 = SHA-256, 1 = SHA-512, 2 = SHA-1 (RFC 4226/6238 legacy interop).
+  (def- otp-mac ((alg i64) (key str) (msg str)) -> str
+    (cond ((fx= alg 1) (crypto/hmac-sha512 key msg))
+          ((fx= alg 2) (bytes-hmac-sha1 key msg))
+          (t (crypto/hmac-sha256 key msg))))
+
   ;; Apply RFC 4226 dynamic truncation using the last digest byte for the offset.
-  (def- (otp-number a) ((key str) (counter a) (digits i64) (sha512 bool)) -> i64
+  (def- (otp-number a) ((key str) (counter a) (digits i64) (alg i64)) -> i64
     (let* ((msg (counter-bytes counter))
-           (mac (if sha512 (crypto/hmac-sha512 key msg) (crypto/hmac-sha256 key msg)))
+           (mac (otp-mac alg key msg))
            (offset (fxand (byte mac (fx- (len mac) 1)) 15)))
       (fxmod (otp-select mac offset 0 0) (otp-modulus digits))))
 
@@ -961,30 +969,36 @@
     (let ((s (str n))) (cat (sub "00000000" 0 (fx- digits (len s))) s)))
 
   ;; Check counter and key inputs before deriving an OTP.
-  (def- (hotp a b c) ((raw-key a) (counter b) (raw-digits c) (sha512 bool)) -> (res/Result str str)
+  (def- (hotp a b c) ((raw-key a) (counter b) (raw-digits c) (alg i64)) -> (res/Result str str)
     (let ((key (wa-narrow raw-key)) (digits (wa-narrow raw-digits)))
       (if (and (otp-params-p key digits) (u64-p counter))
-        (res/Ok (otp-string (otp-number key counter digits sha512) digits))
+        (res/Ok (otp-string (otp-number key counter digits alg) digits))
         (bad "invalid HOTP key, counter, or digits"))))
 
+  ;; Derive a counter-based RFC 4226 HOTP with HMAC-SHA-1 (legacy interoperability only; prefer hotp-sha256 for new keys).
+  (def (hotp-sha1 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits 2))
+
   ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-256.
-  (def (hotp-sha256 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits nil))
+  (def (hotp-sha256 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits 0))
 
   ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-512.
-  (def (hotp-sha512 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits t))
+  (def (hotp-sha512 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits 1))
 
   ;; Check caller-provided time and period before converting them into a moving factor.
-  (def- (totp a b c d) ((key a) (raw-now b) (raw-period c) (digits d) (sha512 bool)) -> (res/Result str str)
+  (def- (totp a b c d) ((key a) (raw-now b) (raw-period c) (digits d) (alg i64)) -> (res/Result str str)
     (let ((now (wa-narrow raw-now)) (period (wa-narrow raw-period)))
       (if (and (u64-p now) (u64-p period) (> period 0))
-        (hotp key (/ now period) digits sha512)
+        (hotp key (/ now period) digits alg)
         (bad "invalid TOTP time or period"))))
 
+  ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-1 (legacy otpauth:// interop only; default new enrollments to totp-sha256).
+  (def (totp-sha1 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits 2))
+
   ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-256.
-  (def (totp-sha256 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits nil))
+  (def (totp-sha256 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits 0))
 
   ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-512.
-  (def (totp-sha512 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits t))
+  (def (totp-sha512 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits 1))
 
   ;; Parse a fixed-width public candidate, using -1 for any nondecimal byte.
   (def- decimal-code ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -993,17 +1007,17 @@
         (if (digit-p b) (decimal-code s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1))))
 
   ;; Check every requested step, masking dummy counters rather than shortening edge windows.
-  (def- (otp-window a) ((key str) (raw-base a) (offset i64) (skew i64) (digits i64) (candidate i64) (found i64)) -> bool
+  (def- (otp-window a) ((key str) (raw-base a) (offset i64) (skew i64) (digits i64) (candidate i64) (found i64) (alg i64)) -> bool
     (let ((base (int raw-base)))
       (if (fx> offset skew) (not (fx= found 0))
         (let* ((counter (+ base offset))
                (valid (u64-p counter))
-               (code (otp-number key (if valid counter 0) digits nil)))
+               (code (otp-number key (if valid counter 0) digits alg)))
           (otp-window key base (fx+ offset 1) skew digits candidate
-            (fxor found (fxand (if valid 1 0) (equal-mask code candidate))))))))
+            (fxor found (fxand (if valid 1 0) (equal-mask code candidate))) alg)))))
 
-  ;; Verify all steps of a public SHA-256 window (0..64 skew) without early success.
-  (def (totp-verify-sha256 a b c d e f) ((raw-key a) (raw-now b) (raw-period c) (raw-digits d) (raw-skew e) (raw-code f)) -> (res/Result bool str)
+  ;; Verify all steps of a public TOTP window (0..64 skew) for alg (0=SHA-256, 1=SHA-512, 2=SHA-1) without early success.
+  (def- (totp-verify a b c d e f) ((raw-key a) (raw-now b) (raw-period c) (raw-digits d) (raw-skew e) (raw-code f) (alg i64)) -> (res/Result bool str)
     (let ((key (wa-narrow raw-key)) (now (wa-narrow raw-now)) (period (wa-narrow raw-period))
           (digits (wa-narrow raw-digits)) (skew (wa-narrow raw-skew)) (code (wa-narrow raw-code)))
       (cond ((not (and (otp-params-p key digits) (u64-p now) (u64-p period) (> period 0) (fx-in-p skew 0 64)))
@@ -1011,7 +1025,19 @@
             ((not (and (stringp code) (fx= (len code) digits))) (bad "invalid TOTP code"))
             (t (let ((n (decimal-code code 0 digits 0)))
                  (if (fx< n 0) (bad "invalid TOTP code")
-                   (res/Ok (otp-window key (/ now period) (fx- 0 skew) skew digits n 0))))))))
+                   (res/Ok (otp-window key (/ now period) (fx- 0 skew) skew digits n 0 alg))))))))
+
+  ;; Verify all steps of a public SHA-1 window (0..64 skew, legacy RFC 6238 interop) without early success.
+  (def (totp-verify-sha1 a b c d e f) ((key a) (now b) (period c) (digits d) (skew e) (code f)) -> (res/Result bool str)
+    (totp-verify key now period digits skew code 2))
+
+  ;; Verify all steps of a public SHA-256 window (0..64 skew) without early success.
+  (def (totp-verify-sha256 a b c d e f) ((key a) (now b) (period c) (digits d) (skew e) (code f)) -> (res/Result bool str)
+    (totp-verify key now period digits skew code 0))
+
+  ;; Verify all steps of a public SHA-512 window (0..64 skew) without early success.
+  (def (totp-verify-sha512 a b c d e f) ((key a) (now b) (period c) (digits d) (skew e) (code f)) -> (res/Result bool str)
+    (totp-verify key now period digits skew code 1))
 
   ;; ---------------------------------------------------------------------------
   ;; Strict RFC 3986 URI, percent-encoding, and query primitives
