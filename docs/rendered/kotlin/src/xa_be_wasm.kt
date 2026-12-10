@@ -5220,7 +5220,7 @@ fun xaBeWasmCompileModOpts(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, 
     val hasFfi = (exps != null || exts != null)
     val lmod1 = if (shakeP != null) xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) else lmod
     val lmod2a = xaBeWasmSpecPrintMod(lmod1, dataMap)
-    val lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod)
+    val lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod, td)
     val bcloTbl = xaAirRtBcloTable()
     val bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod)
     val bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null)

@@ -3890,7 +3890,7 @@ xa_be_wasm_compile_mod_opts(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, 
         false -> Lmod
     end,
     Lmod2a = xa_be_wasm_spec_print_mod(Lmod1, DataMap),
-    Lmod2 = xa_be_wasm_spec_f64_mod(Lmod2a, Cmod),
+    Lmod2 = xa_be_wasm_spec_f64_mod(Lmod2a, Cmod, Td),
     BcloTbl = xa_air_rt_bclo_table(),
     BcloRefs0 = xa_air_rt_collect_bclo_refs(Lmod2, Cmod),
     BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs0, BcloTbl, nil),
