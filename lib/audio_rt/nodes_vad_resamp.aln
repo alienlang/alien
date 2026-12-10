@@ -33,7 +33,8 @@
       (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/IShl) i32 x (ki32 16)) (ki32 16))))
 
   ;; Convert `n` float samples from `XBlockIn 0 i` into PCM16 `i32` elements in `dst-rn[0..n-1]` using
-  ;; section 10.3 exact rule `round-half-even(clamp(x * 32768.0f, -32768.0f, 32767.0f))` via IEEE-754 2^23 RNE.
+  ;; section 10.3 exact rule `round-half-even(clamp(x * 32768.0f, -32768.0f, 32767.0f))` via branchless
+  ;; IEEE-754 `1.5 * 2^23 = 12582912.0f` magic-number RNE (ULP = 1.0 across `[-32768, 32767]`, auto-vectorizable!).
   (def emit-float-blk-to-pcm16 ((n i64) (dst-rn str)) -> (list ir/Stmt)
     (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
       (list
@@ -45,12 +46,8 @@
                                (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "xf") (kf32 32768.0))
                                          (kf32 -32768.0))
                                (kf32 32767.0)))
-            (ir/SLet "pos" (ir/TMask) (ir/XFCmp (ir/FLe) f32 (kf32 0.0) (ir/XVar "sc")))
-            (ir/SLet "rp" f32 (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sc") (kf32 8388608.0))
-                                        (kf32 8388608.0)))
-            (ir/SLet "rn" f32 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "sc") (kf32 8388608.0))
-                                        (kf32 8388608.0)))
-            (ir/SLet "rr" f32 (ir/XSelect f32 (ir/XVar "pos") (ir/XVar "rp") (ir/XVar "rn")))
+            (ir/SLet "rr" f32 (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sc") (kf32 12582912.0))
+                                        (kf32 12582912.0)))
             (ir/SStore i32 dst-rn (ir/IVar "i") (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "rr"))))))))
 
   ;; Bit-exact `WebRtcVad_Downsampling` (`in-len` -> `in-len / 2`, Q13 allpass `5243, 1392`, state `st-rn[st-off..+1]`).
