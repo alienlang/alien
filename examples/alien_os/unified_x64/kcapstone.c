@@ -1635,7 +1635,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
         }
     } else {
         dst_gen = doms[dst_slot].dom_gen;
-        i64 ag = afs_request_gate_locked(d, &doms[dst_slot], opcode, va, 0);
+        i64 ag = afs_request_gate_locked(d, &doms[dst_slot], opcode, msg, va, 0);
         if (ag != 0) {
             spin_unlock_irqrestore(&frame_lock, rf);
             f[F_RAX] = (u64)ag;
@@ -1820,7 +1820,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
     memset(&afs_fo, 0, sizeof afs_fo);
     if (err == 0)
         err = is_reply ? afs_reply_gate_locked(d, dst_slot, dst, &g_tickets[t_idx], msg, afs_desc_word, moved_pa, &afs_fo)
-                       : afs_request_gate_locked(d, dst, opcode, va, 1);
+                       : afs_request_gate_locked(d, dst, opcode, msg, va, 1);
     if (err == 0 && dst->dom_id != DOM_FILES && capstone_afs_writer_reserved_locked(d))
         err = AOS_EAGAIN; /* the reserved writer's egress is frozen until SPACE_MUT_END */
     int carries_hint = !(is_reply && doms[d].dom_id == DOM_FILES && dst->dom_id != DOM_BLK_DRV);
@@ -2967,6 +2967,14 @@ int capstone_syscall_dispatch(unsigned d, unsigned c, u64 *f) {
             f[F_RAX] = (u64)AOS_EPERM;
             f[F_RDX] = BOOT_ERR_CLEAN;
             break;
+        }
+        if (doms[d].dom_id == DOM_FILES) {
+            i64 ksg = afs_keystore_gate(d, f[F_RSI]);
+            if (ksg != 0) {
+                f[F_RAX] = (u64)ksg;
+                f[F_RDX] = BOOT_ERR_CLEAN;
+                break;
+            }
         }
 #ifdef CAPSTONE_W1_TESTS
         if (g_test_v21_ks_cut_op != 0u && doms[d].dom_id == DOM_FILES && f[F_RSI] == (u64)g_test_v21_ks_cut_op) {

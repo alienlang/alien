@@ -73,7 +73,7 @@ struct reply_ticket {
     u8 afs_committed; /* mutation success bound by a successful kernel SPACE_MUT_END */
     u8 afs_resv;      /* ticket bound to the active publication reservation */
     u8 afs_rflush;    /* Files recovery flush that settles the device frontier */
-    u8 afs_hwm, afs_fhwm, afs_sinks, afs_res;
+    u8 afs_hwm, afs_fhwm, afs_sinks, afs_ks_attach;
     u8 afs_wadm;       /* Files device write admitted inside a publication or recovery reservation */
     u8 afs_dev_issued; /* the request reached the device (kernel SYS_BLK_IO submission bound to this token), once */
     u8 afs_dev_done;   /* kernel used-ring completion of that submission: 1 success, 2 failure */

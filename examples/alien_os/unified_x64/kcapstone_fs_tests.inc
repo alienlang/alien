@@ -1238,7 +1238,7 @@ static void afs_check_descriptor_gate(unsigned init_s, unsigned ap_s, unsigned d
     r[17] = afs_kernel_reply_gate_locked(fsl, cap_msg_rep_env(OP_FS_BROKER_FETCH, 0, 28, 0));
     r[18] = afs_kernel_reply_gate_locked(fsl, cap_msg_rep_env(OP_FS_BROKER_FETCH, CAP_ERR_STALE, 0, 0));
     __atomic_store_n(&g_afs_fence, 0, __ATOMIC_RELEASE);
-    r[19] = afs_request_gate_locked(fsl, &doms[find_live_slot_by_dom_id(DOM_BLK_DRV)], OP_BLK_WRITE_4K, 0, 0);
+    r[19] = afs_request_gate_locked(fsl, &doms[find_live_slot_by_dom_id(DOM_BLK_DRV)], OP_BLK_WRITE_4K, 0, 0, 0);
     spin_unlock_irqrestore(&permit_lock, prf);
     spin_unlock_irqrestore(&frame_lock, rf);
     static const i64 want[20] = {0,         AOS_EINVAL, AOS_EINVAL, AOS_EINVAL, AOS_EINVAL, AOS_EINVAL, AOS_ESTALE,
@@ -1340,7 +1340,7 @@ static int afs_tdev(int files_s, u16 op, u32 lba) {
             t->expires_ns = clock_ns() + 5000000000ull;
             u64 msg = op == OP_BLK_FLUSH ? (u64)OP_BLK_FLUSH : cap_msg_blk_raw_req(op, lba);
             if (op == OP_BLK_WRITE_4K && g_afs_resv.active &&
-                afs_request_gate_locked((unsigned)files_s, &doms[bs], op, 1, 1) != 0)
+                afs_request_gate_locked((unsigned)files_s, &doms[bs], op, 0, 1, 1) != 0)
                 test_fail("afs_tdev_gate", lba);
             afs_ticket_admit_locked(t, (unsigned)files_s, &doms[bs], 0, msg, op);
             return (int)i;
@@ -2274,16 +2274,22 @@ static _Noreturn void afs_v21_test_auth(void) {
     u64 fcap = kkeystore_test_mint_files_cap(doms[(unsigned)fs_slot].dom_gen);
     if (fcap == 0ull) test_fail("v21_auth_mint_cap", 0);
 
-    /* L5: reject malformed OP_FS_ATTACH_KEYSTORE envelopes (err_code!=0, flags!=0, nonzero tail, zero cap). */
+    /* L5: reject malformed OP_FS_ATTACH_KEYSTORE envelopes (err_code!=0, flags!=0, nonzero tail, zero cap),
+     * and verify a 16-byte OP_FS_DELETE (sharing opcode 0x0107u) is refused before Files becomes ready. */
     if (afs_v21_send_bad_attach(init_s, 1u, 0u, 0u, fcap, 9901) != CAP_ERR_ARG) test_fail("v21_l5_errcode", 0);
     if (afs_v21_send_bad_attach(init_s, 0u, 1u, 0u, fcap, 9902) != CAP_ERR_ARG) test_fail("v21_l5_flags", 0);
     if (afs_v21_send_bad_attach(init_s, 0u, 0u, 0x55u, fcap, 9903) != CAP_ERR_ARG) test_fail("v21_l5_tail", 0);
     if (afs_v21_send_bad_attach(init_s, 0u, 0u, 0u, 0ull, 9904) != CAP_ERR_ARG) test_fail("v21_l5_zerocap", 0);
+    if (afs_oid_req(init_s, OP_FS_DELETE, 3, 1, 0, 16, 9900, 0, 0) != AFS_SEND_ERR(AOS_EAGAIN))
+        test_fail("v21_l5_preready_del", 0);
 
-    /* Now send the clean valid OP_FS_ATTACH_KEYSTORE and confirm Files mounts and reaches SYS_SVC_READY. */
+    /* Now send the clean valid OP_FS_ATTACH_KEYSTORE and confirm a second attach before ready is refused. */
     u8 att[8];
     p64(att, 0, fcap);
     if (afs_call(init_s, OP_FS_ATTACH_KEYSTORE, att, 8u, 9905, 0, 0) != 0) test_fail("v21_auth_attach_ok", 0);
+    if (__atomic_load_n(&doms[(unsigned)fs_slot].svc_ready, __ATOMIC_SEQ_CST) == 0 &&
+        afs_call(init_s, OP_FS_ATTACH_KEYSTORE, att, 8u, 9907, 0, 0) != AFS_SEND_ERR(AOS_EAGAIN))
+        test_fail("v21_l5_double_attach", 0);
     int files_s = test_wait_svc_ready(DOM_FILES, 15000);
     if (files_s < 0) test_fail("v21_auth_files_rdy", files_s);
     unsigned disp_s = w1_spawn_parked(DOM_DISPLAY, (int)init_s);
@@ -2367,9 +2373,23 @@ static _Noreturn void afs_v21_test_auth(void) {
     afs_check_fold(init_s);
     afs_check_writer_prov(ap_s);
 
+    /* 3b. Section 2.2 kernel keystore gate: mutating AOSK ops require an active reservation and durable writes. */
+    if (afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_RESERVE) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_STAGE_ROOT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_COMMIT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_ABORT) != 0)
+        test_fail("v21_auth_ks_noresv", 0);
+
     /* 4. Live CAP32_OP_STORE_FENCE latching: fences all 3 spaces, revokes svc_ready, refuses clients & self-recover,
      *    then replacement DOM_FILES recovers cleanly and accepts encrypted writes. */
     if (sys_cap32_op((unsigned)files_s, CAP32_OP_STORE_FENCE, 0, 0) != 0) test_fail("v21_auth_fence_op", 0);
+    if (afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_RESERVE) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_SEAL_BLOCK) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_UNSEAL_BLOCK) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_STAGE_ROOT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_COMMIT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_ABORT) != 0)
+        test_fail("v21_auth_ks_fenced", 0);
     if (!g_afs_fence || __atomic_load_n(&doms[files_s].svc_ready, __ATOMIC_SEQ_CST) != 0)
         test_fail("v21_auth_fence_latch", 0);
     for (unsigned sid = 1; sid <= 3; ++sid)

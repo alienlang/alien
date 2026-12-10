@@ -89,6 +89,7 @@ static u64 g_afs_recover_id;         /* identity of the staged recovery of g_afs
 static u32 g_afs_rec_dev_inflight;   /* staged-recovery writes submitted to the device and not yet completed */
 static u8 g_afs_rec_dev_unflushed;   /* a completed staged-recovery write not yet followed by a completed flush */
 static u8 g_afs_rec_dev_failed;      /* a staged-recovery write/flush reached the device and completed with error */
+static u64 g_afs_ks_attach_gen;      /* V2.1 Files generation that already completed OP_FS_ATTACH_KEYSTORE */
 /* Cut-1 halt: slot bits of a Files / blk_drv generation that died (set under sched_lock at Cut 1, cleared only by
  * its Cut 2 after the fence latched). Readiness never clears it, so a racing SYS_SVC_READY can never reopen. */
 static u32 g_afs_cut1_mask;
@@ -253,19 +254,29 @@ int capstone_afs_writer_reserved_locked(unsigned slot) {
            g_afs_resv.writer_gen == doms[slot].dom_gen;
 }
 
+/* True when a DOM_INIT -> DOM_FILES send matches the one-shot V2.1 8-byte keystore bootstrap attach contract. */
+static int afs_is_v21_ks_attach(u32 src, const struct dom *dst, u16 opcode, u64 msg, u64 va) {
+    return afs_is_v21_tpm_mode() && dst->dom_id == DOM_FILES && src == DOM_INIT && opcode == OP_FS_ATTACH_KEYSTORE &&
+           ((msg >> 32) & 0xffffull) == 8ull && va != 0 &&
+           __atomic_load_n(&dst->ready_ver, __ATOMIC_SEQ_CST) == 0 &&
+           __atomic_load_n(&dst->svc_ready, __ATOMIC_SEQ_CST) == 0;
+}
+
 /* Records the AlienFS binding of a freshly admitted ticket (frame_lock + permit_lock held). */
 static void afs_ticket_admit_locked(struct reply_ticket *nt, unsigned d, const struct dom *dst, u64 moved_pa, u64 msg,
                                     u16 opcode) {
     if (dst->dom_id == DOM_FILES) {
         u64 sid = moved_pa ? g64(pa_ptr(moved_pa), 72) : 0;
         u64 plen = (msg >> 32) & 0xffffull;
-        nt->afs_sid = sid <= 255 ? (u8)sid : 0;
-        nt->afs_sep = (sid >= 1 && sid <= 3) ? g_space_epoch[sid] : 0;
+        int is_ks_att = afs_is_v21_ks_attach(doms[d].dom_id, dst, opcode, msg, moved_pa);
+        nt->afs_ks_attach = is_ks_att ? 1u : 0u;
+        nt->afs_sid = (!is_ks_att && sid <= 255) ? (u8)sid : 0;
+        nt->afs_sep = (!is_ks_att && sid >= 1 && sid <= 3) ? g_space_epoch[sid] : 0;
         nt->afs_sgen = g_afs_store_gen;
         nt->afs_hwm = (u8)doms[d].dom_hwm;
         nt->afs_fhwm = (u8)doms[d].dom_fhwm;
         nt->afs_sinks = (u8)doms[d].dom_sinks_ceil;
-        if (afs_is_mutator(opcode) && moved_pa && plen <= 4024u)
+        if (!is_ks_att && afs_is_mutator(opcode) && moved_pa && plen <= 4024u)
             (void)cap_sha256(pa_ptr(moved_pa) + 72, (i64)plen, nt->afs_req_digest, 32, g_afs_sha_scratch,
                              sizeof g_afs_sha_scratch);
     } else if (dst->dom_id == DOM_BLK_DRV && doms[d].dom_id == DOM_FILES) {
@@ -320,18 +331,27 @@ static i64 afs_client_admit_locked(const struct dom *dst, u64 va, int own) {
  * keeps its page): client backpressure and fence on Files, and the device frontier / reservation rules on Files' block
  * submissions. `commit` 1 (Step 3, permit_lock also held) revalidates the writer, ticket and deadline of a ticketed
  * reservation at issue and records an issued write. Returns 0 or an AOS_* error. */
-static i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode, u64 va, int commit) {
+static i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode, u64 msg, u64 va, int commit) {
     AFS_HELD(frame_lock);
     u32 src = doms[d].dom_id;
     u64 gen = doms[d].dom_gen;
-    if (afs_is_v21_tpm_mode() && dst->dom_id == DOM_FILES && src == DOM_INIT && opcode == OP_FS_ATTACH_KEYSTORE &&
-        __atomic_load_n(&dst->ready_ver, __ATOMIC_SEQ_CST) == 0 &&
-        __atomic_load_n(&dst->svc_ready, __ATOMIC_SEQ_CST) == 0) {
+    if (afs_is_v21_ks_attach(src, dst, opcode, msg, va)) {
         if ((g_afs_fence_gen != 0 && g_afs_fence_gen == dst->dom_gen) ||
-            __atomic_load_n(&g_afs_cut1_mask, __ATOMIC_ACQUIRE))
+            __atomic_load_n(&g_afs_cut1_mask, __ATOMIC_ACQUIRE) || g_afs_ks_attach_gen == dst->dom_gen)
             return AOS_EAGAIN;
+        if (afs_count_tickets(TICKET_LIVE, DOM_INIT, DOM_FILES, dst->dom_gen) != 0) return AOS_ENOMEM;
+        u32 used = (g32(dst->ring32, 4) - g32(dst->ring32, 0)) & 0xffffffffu;
+        unsigned free_mv = 0, own_mv = (commit && va) ? 1u : 0u;
+        u32 ring = used + dst->ring_reserved - (commit ? 1u : 0u);
+        for (unsigned k = 0; k < 16; ++k) free_mv += dst->move_slot_state[k] == MOVE_SLOT_FREE ? 1u : 0u;
+        free_mv += own_mv;
+        if (ring >= 15u || free_mv < 2u) return AOS_ENOMEM;
         return 0;
     }
+    if (afs_is_v21_tpm_mode() && dst->dom_id == DOM_FILES && src != DOM_BLK_DRV &&
+        __atomic_load_n(&dst->ready_ver, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&dst->svc_ready, __ATOMIC_SEQ_CST) == 0)
+        return AOS_EAGAIN;
     if (dst->dom_id == DOM_FILES && src != DOM_BLK_DRV) return afs_client_admit_locked(dst, va, commit);
     if (src != DOM_FILES || dst->dom_id != DOM_BLK_DRV || !afs_is_dev_io(opcode)) return 0;
     if (g_afs_fence_gen != 0 && g_afs_fence_gen == gen) return AOS_EPERM; /* fenced generation: route closed */
@@ -474,6 +494,7 @@ struct afs_fold {
     u32 cls, fhwm, sinks;
     int settle_frontier;
     u64 frontier_gen;
+    u64 ks_attached_gen;
     int queue; /* Files success reply to a client: retain the ticket for the receive-time recheck */
 };
 
@@ -530,10 +551,14 @@ static i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst
             return AOS_EPERM;
         return 0;
     }
-    if (afs_is_v21_tpm_mode() && op == OP_FS_ATTACH_KEYSTORE && t->req_dom_id == DOM_INIT &&
+    if (afs_is_v21_tpm_mode() && t->afs_ks_attach && op == OP_FS_ATTACH_KEYSTORE && t->req_dom_id == DOM_INIT &&
+        g_afs_ks_attach_gen != doms[d].dom_gen &&
         __atomic_load_n(&doms[d].ready_ver, __ATOMIC_SEQ_CST) == 0 &&
-        __atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) == 0)
-        return desc == 0 ? 0 : AOS_EINVAL;
+        __atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) == 0) {
+        if (desc != 0) return AOS_EINVAL;
+        fo->ks_attached_gen = doms[d].dom_gen;
+        return 0;
+    }
     if (__atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) != 1 || afs_halted() ||
         (g_afs_fence_gen != 0 && g_afs_fence_gen == doms[d].dom_gen))
         return AOS_ESTALE;
@@ -588,6 +613,7 @@ static void afs_commit_locked(struct reply_ticket *t, const struct afs_fold *fo)
         if (fs >= 0 && doms[fs].dom_gen == fo->frontier_gen && g_afs_fence_gen != fo->frontier_gen)
             g_afs_frontier_gen = fo->frontier_gen;
     }
+    if (fo->ks_attached_gen) g_afs_ks_attach_gen = fo->ks_attached_gen;
 }
 
 /* Receive-time delivery recheck (prov_lock + frame_lock held) of the dequeued descriptor `desc` for domain d,
@@ -1040,6 +1066,39 @@ static i64 afs_store_fence_op(unsigned d) {
     spin_unlock_irqrestore(&permit_lock, prf);
     spin_unlock_irqrestore(&frame_lock, rf);
     return 0;
+}
+
+/* Section 2.2 kernel authority gate for Ring-3 DOM_FILES SYS_KEYSTORE_OP calls (strictly non-crypto reservation,
+ * frontier, writer-authority and fence enforcement before entering kkeystore_syscall). */
+static i64 afs_keystore_gate(unsigned d, u64 op) {
+    if (op == KS_OP_AOSK_ABORT) return 0; /* aborting a pending tx is cleanup, even after fence */
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u64 gen = doms[d].dom_gen;
+    i64 rc = 0;
+    int fenced = (g_afs_fence_gen != 0 && g_afs_fence_gen == gen) ||
+                 __atomic_load_n(&g_afs_cut1_mask, __ATOMIC_ACQUIRE) != 0;
+    if (fenced) {
+        rc = AOS_EPERM;
+    } else if (op == KS_OP_AOSK_RESERVE || op == KS_OP_AOSK_STAGE_ROOT || op == KS_OP_AOSK_COMMIT) {
+        int in_resv = g_afs_resv.active && g_afs_resv.files_gen == gen && !g_afs_resv.canceled &&
+                      !g_afs_resv.prov_broken && !afs_halted();
+        int in_recovery = g_afs_fence && g_afs_recover_gen == gen && !g_afs_cut1_mask;
+        if (!afs_frontier_ok(gen) || (!in_resv && !in_recovery)) {
+            rc = AOS_EPERM;
+        } else if (in_resv && !afs_resv_authority_ok_locked(clock_ns())) {
+            afs_resv_lost_locked(0);
+            rc = AOS_EPERM;
+        } else if (op == KS_OP_AOSK_STAGE_ROOT || op == KS_OP_AOSK_COMMIT) {
+            if (in_resv && !afs_resv_dev_durable_locked())
+                rc = AOS_EPERM;
+            else if (in_recovery && (g_afs_rec_dev_inflight != 0 || g_afs_rec_dev_unflushed || g_afs_rec_dev_failed))
+                rc = AOS_EPERM;
+        }
+    } else if (op == KS_OP_AOSK_GENESIS) {
+        if (!afs_frontier_ok(gen) || (g_afs_fence && g_afs_recover_gen != gen)) rc = AOS_EPERM;
+    }
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return rc;
 }
 
 /* Verified boot: the canonical AOSP1 / AOSBS1 bytes hash to the signed AOSU1 digests and the generated views equal the
