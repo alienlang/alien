@@ -1016,13 +1016,187 @@
         (list (ins "add.u32 %r25, %r25, 256")
               (ins "bra L_FB_PLOOP")))))
 
+  ;; Emits 8-element vectorized load from (base + idx) converted to 4 packed o-dt u32 regs %r20..%r23.
+  (def- tc-ld-vec8-packed ((src-dt sym) (o-dt sym) (base str) (idx-r str)) -> (list str)
+    (let ((pk (if (eq o-dt 'bf16) "cvt.rn.bf16x2.f32 " "cvt.rn.f16x2.f32 ")))
+      (if (eq src-dt o-dt)
+        (list (ins (cat "mul.wide.u32 %rd28, " idx-r ", 2"))
+              (ins (cat "add.u64 %rd28, %rd28, " base))
+              (ins "ld.global.nc.v4.u32 {%r20, %r21, %r22, %r23}, [%rd28]"))
+        (list (ins (cat "mul.wide.u32 %rd28, " idx-r ", 4"))
+              (ins (cat "add.u64 %rd28, %rd28, " base))
+              (ins "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd28]")
+              (ins (cat "add.u32 %r24, " idx-r ", 4"))
+              (ins "mul.wide.u32 %rd28, %r24, 4")
+              (ins (cat "add.u64 %rd28, %rd28, " base))
+              (ins "ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd28]")
+              (ins (cat pk "%r20, %f1, %f0"))
+              (ins (cat pk "%r21, %f3, %f2"))
+              (ins (cat pk "%r22, %f5, %f4"))
+              (ins (cat pk "%r23, %f7, %f6"))))))
+
+  ;; Emits TensorCore X[32, D] SMEM staging (padded stride (D+8)*2 bytes, bank-conflict-free for ldmatrix).
+  (def- emit-tc-di-stage ((d-dt sym) (s-dt sym) (o-dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (list (ins "add.u32 %r50, %r82, 8")
+              (ins "shl.b32 %r50, %r50, 1")
+              (ins "add.u32 %r51, %r39, 12288")
+              (ins "shr.u32 %r11, %r1, 5")
+              (ins "and.b32 %r12, %r1, 31")
+              (ins "shr.u32 %r14, %r12, 3")
+              (ins "mad.lo.u32 %r14, %r11, 4, %r14")
+              (ins "and.b32 %r15, %r12, 7")
+              (ins "shl.b32 %r15, %r15, 3")
+              "L_TC_STG_COL:"
+              (ins "setp.ge.u32 %p4, %r15, %r82")
+              (ins "@%p4 bra L_TC_STG_DONE")
+              (ins "mad.lo.u32 %r16, %r14, %r50, %r39")
+              (ins "shl.b32 %r17, %r15, 1")
+              (ins "add.u32 %r16, %r16, %r17")
+              (ins "setp.ge.u32 %p5, %r14, %r2")
+              (ins "@%p5 bra L_TC_STG_ZERO")
+              (ins "setp.ne.u32 %p5, %r14, 0")
+              (ins "@%p5 bra L_TC_STG_SP")
+              (ins "add.u32 %r17, %r6, %r15"))
+        (tc-ld-vec8-packed d-dt o-dt "%rd1" "%r17")
+        (list (ins "bra L_TC_STG_WR")
+              "L_TC_STG_SP:"
+              (ins "sub.u32 %r19, %r14, 1")
+              (ins "mad.lo.u32 %r17, %r19, %r82, %r7")
+              (ins "add.u32 %r17, %r17, %r15"))
+        (tc-ld-vec8-packed s-dt o-dt "%rd2" "%r17")
+        (list (ins "bra L_TC_STG_WR")
+              "L_TC_STG_ZERO:"
+              (ins "mov.u32 %r20, 0") (ins "mov.u32 %r21, 0")
+              (ins "mov.u32 %r22, 0") (ins "mov.u32 %r23, 0")
+              "L_TC_STG_WR:"
+              (ins "st.shared.v4.u32 [%r16], {%r20, %r21, %r22, %r23}")
+              (ins "add.u32 %r15, %r15, 64")
+              (ins "bra L_TC_STG_COL")
+              "L_TC_STG_DONE:"
+              (ins "bar.sync 0")))))
+
+  ;; Emits TensorCore mma.sync.m16n8k16 upper-triangular gram + coalesced v4 output path for 16-bit DLRM.
+  (def- emit-tc-di-fast ((d-dt sym) (s-dt sym) (o-dt sym)) -> (list str)
+    (let ((mma-op (if (eq o-dt 'bf16)
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "))
+          (pk (if (eq o-dt 'bf16) "cvt.rn.bf16x2.f32 " "cvt.rn.f16x2.f32 ")))
+      (cat-lines
+        (list
+          (list
+            ;; Runtime eligibility: M <= 32, 16 <= D <= 128, D % 16 == 0, out_stride % 8 == 0, 16B aligned ptrs.
+            (ins "setp.gt.u32 %p1, %r2, 32")
+            (ins "setp.lt.u32 %p2, %r82, 16") (ins "or.pred %p1, %p1, %p2")
+            (ins "setp.gt.u32 %p2, %r82, 128") (ins "or.pred %p1, %p1, %p2")
+            (ins "and.b32 %r9, %r82, 15") (ins "setp.ne.u32 %p2, %r9, 0") (ins "or.pred %p1, %p1, %p2")
+            (ins "and.b32 %r9, %r83, 7") (ins "setp.ne.u32 %p2, %r9, 0") (ins "or.pred %p1, %p1, %p2")
+            (ins "setp.gt.u32 %p2, %r83, 6144") (ins "or.pred %p1, %p1, %p2"))
+          (misaligned-or "%p1" (list (cons "%rd1" "15") (cons "%rd2" "15") (cons "%rd3" "15")))
+          (list (ins "@%p1 bra L_SIMT_PATH"))
+          (emit-tc-di-stage d-dt s-dt o-dt)
+          (list
+            ;; Warps 0..5 compute the 6 upper-triangular m16n8 tiles of X[32,D] @ X[32,D]^T.
+            (ins "setp.ge.u32 %p5, %r11, 6")
+            (ins "@%p5 bra L_TC_MMA_DONE")
+            (ins "setp.ge.u32 %p5, %r11, 4")
+            (ins "selp.u32 %r26, 16, 0, %p5")
+            (ins "sub.u32 %r27, %r11, 2")
+            (ins "selp.u32 %r27, %r27, %r11, %p5")
+            (ins "shl.b32 %r27, %r27, 3")
+            ;; A ldmatrix addr (%r30): row = m0 + (lane & 15), col = ((lane >> 4) & 1) * 8
+            (ins "and.b32 %r14, %r12, 15") (ins "add.u32 %r14, %r26, %r14")
+            (ins "shr.u32 %r15, %r12, 4") (ins "shl.b32 %r15, %r15, 4")
+            (ins "mad.lo.u32 %r30, %r14, %r50, %r39") (ins "add.u32 %r30, %r30, %r15")
+            ;; B ldmatrix addr (%r31): row = n0 + (lane & 7), col = ((lane >> 3) & 1) * 8
+            (ins "and.b32 %r14, %r12, 7") (ins "add.u32 %r14, %r27, %r14")
+            (ins "shr.u32 %r15, %r12, 3") (ins "and.b32 %r15, %r15, 1") (ins "shl.b32 %r15, %r15, 4")
+            (ins "mad.lo.u32 %r31, %r14, %r50, %r39") (ins "add.u32 %r31, %r31, %r15")
+            (ins "mov.f32 %f0, 0.0") (ins "mov.f32 %f1, 0.0")
+            (ins "mov.f32 %f2, 0.0") (ins "mov.f32 %f3, 0.0")
+            (ins "mov.u32 %r28, 0")
+            "L_TC_KLOOP:"
+            (ins "setp.ge.u32 %p5, %r28, %r82")
+            (ins "@%p5 bra L_TC_ST_C")
+            (ins "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r52, %r53, %r54, %r55}, [%r30]")
+            (ins "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r56, %r57}, [%r31]")
+            (ins (cat mma-op "{%f0, %f1, %f2, %f3}, {%r52, %r53, %r54, %r55}, {%r56, %r57}, {%f0, %f1, %f2, %f3}"))
+            (ins "add.u32 %r30, %r30, 32") (ins "add.u32 %r31, %r31, 32")
+            (ins "add.u32 %r28, %r28, 16")
+            (ins "bra L_TC_KLOOP")
+            "L_TC_ST_C:"
+            (ins (cat pk "%r58, %f1, %f0"))
+            (ins (cat pk "%r59, %f3, %f2"))
+            (ins "shr.u32 %r14, %r12, 2") (ins "add.u32 %r14, %r26, %r14")
+            (ins "and.b32 %r15, %r12, 3") (ins "shl.b32 %r15, %r15, 1") (ins "add.u32 %r15, %r27, %r15")
+            (ins "shl.b32 %r14, %r14, 6") (ins "shl.b32 %r15, %r15, 1")
+            (ins "add.u32 %r16, %r51, %r14") (ins "add.u32 %r16, %r16, %r15")
+            (ins "st.shared.u32 [%r16], %r58")
+            (ins "st.shared.u32 [%r16+512], %r59")
+            "L_TC_MMA_DONE:"
+            (ins "bar.sync 0")
+            ;; Reuse smem[0..out_stride*2) as out_smem: row 0 (dense) is already at [0..D*2).
+            ;; Zero padding [D+P, out_stride) in out_smem.
+            (ins "add.u32 %r9, %r4, %r1")
+            (ins "mov.u16 %h0, 0")
+            "L_TC_ZPAD:"
+            (ins "setp.ge.u32 %p5, %r9, %r83")
+            (ins "@%p5 bra L_TC_PACK")
+            (ins "shl.b32 %r16, %r9, 1") (ins "add.u32 %r16, %r39, %r16")
+            (ins "st.shared.u16 [%r16], %h0")
+            (ins "add.u32 %r9, %r9, 256")
+            (ins "bra L_TC_ZPAD")
+            "L_TC_PACK:"
+            ;; Pack upper triangle C_smem[i, j] (0 <= i < j < M) -> out_smem[D + p].
+            (ins "shl.b32 %r52, %r2, 1") (ins "sub.u32 %r52, %r52, 1")
+            (ins "mov.u32 %r9, %r1")
+            "L_TC_PKLOOP:"
+            (ins "setp.ge.u32 %p5, %r9, 1024")
+            (ins "@%p5 bra L_TC_PKDONE")
+            (ins "shr.u32 %r14, %r9, 5")
+            (ins "and.b32 %r15, %r9, 31")
+            (ins "setp.lt.u32 %p6, %r14, %r15")
+            (ins "setp.lt.u32 %p7, %r15, %r2")
+            (ins "and.pred %p6, %p6, %p7")
+            (ins "@!%p6 bra L_TC_PKNEXT")
+            (ins "shl.b32 %r16, %r9, 1") (ins "add.u32 %r16, %r51, %r16")
+            (ins "ld.shared.u16 %h1, [%r16]")
+            (ins "sub.u32 %r17, %r52, %r14") (ins "mul.lo.u32 %r17, %r14, %r17")
+            (ins "shr.u32 %r17, %r17, 1") (ins "add.u32 %r17, %r17, %r15")
+            (ins "sub.u32 %r17, %r17, %r14") (ins "sub.u32 %r17, %r17, 1")
+            (ins "add.u32 %r17, %r17, %r82")
+            (ins "shl.b32 %r17, %r17, 1") (ins "add.u32 %r17, %r39, %r17")
+            (ins "st.shared.u16 [%r17], %h1")
+            "L_TC_PKNEXT:"
+            (ins "add.u32 %r9, %r9, 256")
+            (ins "bra L_TC_PKLOOP")
+            "L_TC_PKDONE:"
+            (ins "bar.sync 0")
+            ;; Coalesced 128-bit store out_smem[0..out_stride) -> out[b, 0..out_stride).
+            (ins "shl.b32 %r9, %r1, 3")
+            "L_TC_STOUT:"
+            (ins "setp.ge.u32 %p5, %r9, %r83")
+            (ins "@%p5 bra L_DONE")
+            (ins "shl.b32 %r16, %r9, 1") (ins "add.u32 %r16, %r39, %r16")
+            (ins "ld.shared.v4.u32 {%r20, %r21, %r22, %r23}, [%r16]")
+            (ins "add.u32 %r17, %r8, %r9")
+            (ins "mul.wide.u32 %rd28, %r17, 2") (ins "add.u64 %rd28, %rd28, %rd3")
+            (ins "st.global.v4.u32 [%rd28], {%r20, %r21, %r22, %r23}")
+            (ins "add.u32 %r9, %r9, 2048")
+            (ins "bra L_TC_STOUT")
+            "L_SIMT_PATH:")))))
+
   ;; PTX entry lines for dlrm-dot-interact-concat (dense-dt, sparse-dt, out-dt in {f32, bf16, f16}).
   (def dlrm-dot-interact-concat-entry ((d-dt sym) (s-dt sym) (o-dt sym)) -> (list str)
     (let* ((_c1 (check-dt! "dlrm-dot-interact-concat-entry" d-dt))
            (_c2 (check-dt! "dlrm-dot-interact-concat-entry" s-dt))
            (_c3 (check-dt! "dlrm-dot-interact-concat-entry" o-dt))
            (ps (dlrm-dot-interact-concat-params))
-           (nm (dlrm-dot-interact-concat-name d-dt s-dt o-dt)))
+           (nm (dlrm-dot-interact-concat-name d-dt s-dt o-dt))
+           (tc-ok (and (not (eq o-dt 'f32))
+                       (or (eq d-dt o-dt) (eq d-dt 'f32))
+                       (or (eq s-dt o-dt) (eq s-dt 'f32)))))
       (cat-lines
         (list
           (head nm (decl-params ps) 256 16384)
@@ -1054,8 +1228,9 @@
                 ;; %r6 = b * D, %r7 = b * T * D, %r8 = b * out_stride
                 (ins "mul.lo.u32 %r6, %r0, %r82")
                 (ins "mul.lo.u32 %r7, %r6, %r81")
-                (ins "mul.lo.u32 %r8, %r0, %r83")
-                ;; Zero any optional alignment padding [out_dim, out_stride)
+                (ins "mul.lo.u32 %r8, %r0, %r83"))
+          (if tc-ok (emit-tc-di-fast d-dt s-dt o-dt) nil)
+          (list ;; Zero any optional alignment padding [out_dim, out_stride)
                 (ins "add.u32 %r9, %r4, %r1")
                 (ins "mov.f32 %f31, 0.0")
                 "L_PAD_LOOP:"
