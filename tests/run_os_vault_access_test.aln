@@ -1,0 +1,463 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/run_os_vault_access_test.aln -- AlienKey Wave av-0 Proven Access, Wire ABI, Policy,
+;;; Extraction Drift, 44-Mutant Kill Matrix, and Lean 4.36.0 `#print axioms` Gate.
+;;;
+;;; Verifies:
+;;;   1. All 60 executable accept/reject scalar witnesses across Roots 1..18 (lib/os_vault_access.aln).
+;;;   2. VaultOrigin DNS parser parity with lib/os_net_url.aln, zero-% segment-boundary path & query
+;;;      validators, Base32 normalizer, AOSVLT1 TLV/dir_pt/image roundtrip & hostile negatives.
+;;;   3. AOSVP1 VV1..VV10 validator, all 5 demo digests matching bench/verify/vault/AlienOsVaultCert.lean.
+;;;   4. Live byte-exact alien-lean extraction drift check against bench/verify/vault/OsVaultExtracted.lean.
+;;;   5. 44 single-check mutants on lib/os_vault_access.aln all killed by the witness battery.
+;;;   6. (--require-lean) Lean 4.36.0 -DwarningAsError=true build + 0 sorry/axiom/native_decide +
+;;;      100% #print axioms audit over all 100 public theorems in bench/verify/vault/*.lean.
+;;; Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 3, 4.2, 6, 9 (Wave av-0).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import os_net_url :as onu)
+(import os_vault_access :as va)
+(import os_vault_ui_abi :as ui)
+(import os_vault_abi :as abi)
+(import os_vault_profiles :as prof)
+
+;; Mutable pass/fail counters via 2-slot box #(pass fail).
+(def- chk (box (cond bool) (label str)) -> (pair i64 i64) !io
+  (if cond
+    (cons (fx+ (car box) 1) (cdr box))
+    (progn
+      (print-err (cat "  [FAIL] " label))
+      (cons (car box) (fx+ (cdr box) 1)))))
+
+;; Assert equality of two values with diagnostic label.
+(def- chk-eq (box (got any) (want any) (label str)) -> (pair i64 i64) !io
+  (if (equal got want)
+    (cons (fx+ (car box) 1) (cdr box))
+    (progn
+      (print-err (cat "  [FAIL] " label " got=" (str got) " want=" (str want)))
+      (cons (car box) (fx+ (cdr box) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. 60 Executable Scalar Witnesses (Roots 1..18, matching OsVaultObligations)
+;; ---------------------------------------------------------------------------
+
+;; Run witnesses for Roots 1..8.
+(def- run-witnesses-a ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b1 (chk b (va/os-vlt-valid-id-p 1) "R01 accept 1"))
+         (b2 (chk b1 (va/os-vlt-valid-id-p 4503599627370495) "R01 accept max"))
+         (b3 (chk b2 (not (va/os-vlt-valid-id-p 0)) "R01 reject 0"))
+         (b4 (chk b3 (va/os-vlt-valid-ts-p 0) "R02 accept 0"))
+         (b5 (chk b4 (not (va/os-vlt-valid-ts-p -1)) "R02 reject -1"))
+         (b6 (chk b5 (va/os-vlt-flag-p 1) "R03 accept 1"))
+         (b7 (chk b6 (not (va/os-vlt-flag-p 2)) "R03 reject 2"))
+         (b8 (chk b7 (va/os-vlt-lease-time-ok 1000 5000) "R04 accept"))
+         (b9 (chk b8 (not (va/os-vlt-lease-time-ok 1000 0)) "R04 reject inf"))
+         (b10 (chk b9 (not (va/os-vlt-lease-time-ok 5001 5000)) "R04 reject exp"))
+         (b11 (chk b10 (va/os-vlt-state-unlocked-ok 1 1 1 1 2 2 0 0) "R05 accept"))
+         (b12 (chk b11 (not (va/os-vlt-state-unlocked-ok 1 1 1 3 2 2 0 0)) "R05 reject locking"))
+         (b13 (chk b12 (not (va/os-vlt-state-unlocked-ok 1 1 1 1 2 2 0 1)) "R05 reject framed_ro"))
+         (b14 (chk b13 (va/os-vlt-unlock-admit-ok 1000 500 0 16 1 0 0 0) "R06 accept"))
+         (b15 (chk b14 (not (va/os-vlt-unlock-admit-ok 499 500 1 16 1 0 0 0)) "R06 reject backoff"))
+         (b16 (chk b15 (not (va/os-vlt-unlock-admit-ok 4503599627370495 0 0 16 1 0 0 0)) "R06 reject term"))
+         (b17 (chk b16 (va/os-vlt-entry-crud-ok 19 0 2 1 3 3 8 0 0 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0) "R07 accept meta"))
+         (b18 (chk b17 (va/os-vlt-entry-crud-ok 19 0 4 1 3 3 8 0 1 1 1 1 1 18 7 4 1 1 1 1 1 1 1000 5000) "R07 accept sens"))
+         (b19 (chk b18 (not (va/os-vlt-entry-crud-ok 13 0 2 1 3 3 8 0 0 1 1 1 1 18 7 2 1 1 1 1 1 1 1000 5000)) "R07 reject dom"))
+         (b20 (chk b19 (not (va/os-vlt-entry-crud-ok 19 0 4 1 1 1 3 0 1 1 1 1 1 18 7 4 1 1 1 1 1 1 1000 5000)) "R07 reject os-del"))
+         (b21 (chk b20 (not (va/os-vlt-entry-crud-ok 19 0 4 1 3 3 8 0 1 1 1 1 1 18 7 8 1 1 1 1 1 1 1000 5000)) "R07 reject xop"))
+         (b22 (chk b21 (not (va/os-vlt-entry-crud-ok 19 0 8 1 3 3 8 0 0 1 1 1 1 18 7 8 1 1 1 1 1 2 1000 5000)) "R07 reject deny"))
+         (b23 (chk b22 (va/os-vlt-reveal-ok 19 0 1 8 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000) "R08 accept site"))
+         (b24 (chk b23 (va/os-vlt-reveal-ok 19 0 1 10 1 1 1 18 7 16 1 1 1 1 1 1 1000 5000) "R08 accept totp"))
+         (b25 (chk b24 (not (va/os-vlt-reveal-ok 13 0 1 8 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000)) "R08 reject agent"))
+         (b26 (chk b25 (not (va/os-vlt-reveal-ok 19 0 1 9 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000)) "R08 reject passkey"))
+         (b27 (chk b26 (not (va/os-vlt-reveal-ok 19 0 1 3 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000)) "R08 reject os"))
+         (b28 (chk b27 (not (va/os-vlt-reveal-ok 19 0 1 8 0 1 1 18 7 8 1 1 1 1 1 1 1000 5000)) "R08 reject xop")))
+    b28))
+
+;; Run witnesses for Roots 9..18.
+(def- run-witnesses-b ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b1 (chk b (va/os-vlt-consent-admit-ok 13 1 0 3 1 8 1 1 60000 32 1 0 0) "R09 accept form"))
+         (b2 (chk b1 (va/os-vlt-consent-admit-ok 13 1 0 3 1 9 2 1 60000 32 1 0 0) "R09 accept pk"))
+         (b3 (chk b2 (not (va/os-vlt-consent-admit-ok 13 1 0 1 1 3 1 1 60000 32 1 0 0)) "R09 reject os"))
+         (b4 (chk b3 (not (va/os-vlt-consent-admit-ok 5 1 0 3 1 8 1 1 60000 32 1 0 0)) "R09 reject sink5"))
+         (b5 (chk b4 (not (va/os-vlt-consent-admit-ok 13 1 0 3 1 9 2 2 60000 32 1 0 0)) "R09 reject pk2"))
+         (b6 (chk b5 (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 1 1 1000 5000 61000 3 900000 13 1 0 3 1 8 1 3 60000 1 60000 32 1 0 0) "R10 accept once"))
+         (b7 (chk b6 (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 1 2 1000 5000 601000 3 900000 13 1 0 3 1 8 1 3 600000 3 600000 32 1 0 0) "R10 accept 15m"))
+         (b8 (chk b7 (not (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 2 1 1000 5000 61000 3 900000 13 1 0 3 1 8 1 1 60000 1 60000 32 1 0 0)) "R10 reject deny"))
+         (b9 (chk b8 (not (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 1 2 1000 5000 61000 3 900000 13 1 0 3 1 9 2 1 60000 1 60000 32 1 0 0)) "R10 reject pk15m"))
+         (b10 (chk b9 (not (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 1 2 1000 5000 61000 1 900000 13 1 0 3 1 8 1 3 60000 2 60000 32 1 0 0)) "R10 reject policy"))
+         (b11 (chk b10 (va/os-vlt-lease-live-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0) "R11 accept"))
+         (b12 (chk b11 (not (va/os-vlt-lease-live-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 3 0 0)) "R11 reject lock"))
+         (b13 (chk b12 (not (va/os-vlt-lease-live-ok 1 1 2 2 3 3 4 5 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0)) "R11 reject pep"))
+         (b14 (chk b13 (va/os-vlt-blind-browser-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 1 1 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0) "R12 accept form"))
+         (b15 (chk b14 (va/os-vlt-blind-browser-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 2 2 0 1 1000 5000 1 1 0 0 1 1 1 1 1 1 1 1 0 0 0 0 0 0 0 1 1 1) "R12 accept pk"))
+         (b16 (chk b15 (not (va/os-vlt-blind-browser-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 1 0 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0)) "R12 reject http"))
+         (b17 (chk b16 (not (va/os-vlt-blind-browser-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 1 1 1 1 1 1 1 1 0 2 1 1 1 1 0 0 0 0)) "R12 reject ctl"))
+         (b18 (chk b17 (va/os-vlt-blind-net-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 4 4 0 3 1000 5000 1 1 0 0 1 1 1 1 0 0 1 1 1 1 1) "R13 accept"))
+         (b19 (chk b18 (not (va/os-vlt-blind-net-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 4 4 0 3 1000 5000 1 1 0 0 3 1 1 1 0 0 1 1 1 1 1)) "R13 reject tls3"))
+         (b20 (chk b19 (not (va/os-vlt-blind-net-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 4 4 0 3 1000 5000 1 1 0 0 1 1 1 1 0 0 1 1 1 1 0)) "R13 reject wasm"))
+         (b21 (chk b20 (va/os-vlt-blind-app-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 5 5 0 3 1000 5000 1 1 0 0 6 6 2 2 0 1 1 1 1) "R14 accept"))
+         (b22 (chk b21 (not (va/os-vlt-blind-app-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 5 5 0 3 1000 5000 1 1 0 0 13 13 2 2 0 1 1 1 1)) "R14 reject self"))
+         (b23 (chk b22 (not (va/os-vlt-blind-app-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 5 5 0 3 1000 5000 1 1 0 0 19 19 2 2 0 1 1 1 1)) "R14 reject dom19"))
+         (b24 (chk b23 (va/os-vlt-os-cred-use-ok 43 1 3 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0) "R15 accept wifi"))
+         (b25 (chk b24 (not (va/os-vlt-os-cred-use-ok 42 1 3 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0)) "R15 reject wdrv"))
+         (b26 (chk b25 (va/os-vlt-os-cred-use-ok 18 1 4 0 0 1 1 18 7 32 1 1 1 1 1 1 1000 5000) "R15 accept ssh"))
+         (b27 (chk b26 (va/os-vlt-profile-matrix-ok 5 1 0 0 1) "R16 accept wasm"))
+         (b28 (chk b27 (not (va/os-vlt-profile-matrix-ok 5 1 1 0 1)) "R16 reject net"))
+         (b29 (chk b28 (va/os-vlt-publish-commit-ok 1 1 1 2 2 3 3 1 1 0 0 0 1000 5000 13 13 5 5 6 6 10 10 1 1 4 4 5 5 2 2 7 7 1 1 0) "R17 accept"))
+         (b30 (chk b29 (not (va/os-vlt-publish-commit-ok 1 1 1 2 2 3 3 1 1 0 0 0 1000 5000 13 13 5 5 6 6 10 10 1 1 4 4 5 5 2 2 7 7 3 3 0)) "R17 reject totp"))
+         (b31 (chk b30 (va/os-vlt-unlock-install-ok 1 1 1 1 2 2 3 3 4 4 5 5 6 6 7 7 1 1 0 0 0) "R18 accept"))
+         (b32 (chk b31 (not (va/os-vlt-unlock-install-ok 1 1 1 0 2 2 3 3 4 4 5 5 6 6 7 7 1 1 0 0 0)) "R18 reject used")))
+    b32))
+
+;; ---------------------------------------------------------------------------
+;; 2. ABI, Origin Parity, Zero-% Path, Base32, AOSVLT1 & AOSVP1 Tests
+;; ---------------------------------------------------------------------------
+
+;; Verify VaultOrigin, DNS parity with os_net_url, zero-% path/query, app-id, OS-target, Base32.
+(def- run-normalizer-tests ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((o1 (abi/vlt-origin-parse "https://github.com:443" nil))
+         (o2 (abi/vlt-origin-parse "https://github.com" nil))
+         (o3 (abi/vlt-origin-parse "https://api.example.com:8443" nil))
+         (nu (onu/os-net-url-parse "https://github.com/login"))
+         (b1 (chk b (and (res/ok-p o1) (res/ok-p o2) (abi/vlt-origin-equal-p (res/ok-val o1) (res/ok-val o2))) "origin :443 eq"))
+         (b2 (chk-eq b1 (abi/vlt-origin-display (res/ok-val o1)) "https://github.com" "origin display 443"))
+         (b3 (chk-eq b2 (abi/vlt-origin-display (res/ok-val o3)) "https://api.example.com:8443" "origin display 8443"))
+         (b4 (chk b3 (and (res/ok-p nu) (equal (abi/vaultorigin-host (res/ok-val o1)) (onu/parsedurl-host (res/ok-val nu)))) "origin parity os_net_url"))
+         (b5 (chk b4 (res/err-p (abi/vlt-origin-parse "http://github.com" nil)) "reject http"))
+         (b6 (chk b5 (res/err-p (abi/vlt-origin-parse "https://user@github.com" nil)) "reject userinfo"))
+         (b7 (chk b6 (res/err-p (abi/vlt-origin-parse "https://*.github.com" nil)) "reject wildcard"))
+         (b8 (chk b7 (res/err-p (abi/vlt-origin-parse "https://1.2.3.4" nil)) "reject all-digit final"))
+         (b9 (chk b8 (res/err-p (abi/vlt-origin-parse "https://foo.0x7f" nil)) "reject 0x final"))
+         (b10 (chk b9 (res/ok-p (abi/vlt-origin-parse "https://127.0.0.1:8443" t)) "allow dev loopback"))
+         (b11 (chk b10 (abi/vlt-path-prefix-match-p "/team/1" "/team") "prefix /team/1"))
+         (b12 (chk b11 (not (abi/vlt-path-prefix-match-p "/team2" "/team")) "reject /team2"))
+         (b13 (chk b12 (not (abi/vlt-path-valid-p "/api/%2e%2e/admin" 96)) "reject %2e"))
+         (b14 (chk b13 (not (abi/vlt-path-valid-p "/api/ /x" 96)) "reject space"))
+         (b15 (chk b14 (not (abi/vlt-path-valid-p "/api/../x" 96)) "reject dotdot"))
+         (b16 (chk b15 (and (abi/vlt-query-valid-p "a=1&b=2" t 1) (not (abi/vlt-query-valid-p "a=1" t 2)) (not (abi/vlt-query-valid-p "a=1" nil 1))) "query policy"))
+         (b17 (chk b16 (and (abi/vlt-app-id-valid-p "alien-pic") (abi/vlt-app-id-valid-p "org.alien.notes") (not (abi/vlt-app-id-valid-p "Bad_App"))) "app_id rules"))
+         (b18 (chk b17 (and (abi/vlt-os-target-valid-p "os://wifi/studio-5g") (not (abi/vlt-os-target-valid-p "os://bad/x"))) "os target rules"))
+         (b19 (chk-eq b18 (res/ok-val (abi/vlt-base32-normalize "jbsw-y3dp ehpk-3pxp jbsw-y3dp ehpk")) "JBSWY3DPEHPK3PXPJBSWY3DPEHPK====" "base32 normalize")))
+    b19))
+
+;; Verify AOSVLT1 TLV, dir_pt, full image roundtrip + hostile negatives + AOSVP1 VV1..VV10.
+(def- run-codec-and-policy-tests ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((e-site (abi/make-vaultplainentry 3 8 3 1 1 0 1000 0 0 0 0 0 0 0 0 0
+                   "GitHub" "octocat" "https://github.com" "/session" "" "" "" "s3cr3t-pw"))
+         (e-bad-os (abi/make-vaultplainentry 1 3 3 1 0 0 1000 0 0 0 0 0 0 0 0 1
+                     "Wi-Fi" "" "os://wifi/home" "" "" "" "" "psk-1234"))
+         (tlv (res/ok-val (abi/vlt-encode-entry-tlv e-site)))
+         (dec (res/ok-val (abi/vlt-decode-entry-tlv tlv)))
+         (sum1 (ui/make-vaultentrysummary 1 1 1 3 8 "GitHub" "octocat" "https://github.com" "/session" t 0 1000 0))
+         (dpt (res/ok-val (abi/vlt-encode-dir-pt (list sum1))))
+         (ddec (res/ok-val (abi/vlt-decode-dir-pt dpt)))
+         (z16 (sub (sha256 "uuid") 0 16)) (z12 (sub (sha256 "nn") 0 12))
+         (z32 (sha256 "audit")) (z48 (cat (sha256 "vmk1") (sub (sha256 "vmk2") 0 16)))
+         (dct (cat dpt z16))
+         (rec (abi/make-vaultwirerecord 1 1 0 z12 (cat tlv z16)))
+         (hdr (abi/make-vaultheader 0 z16 1 2 19456 2 1 z16 z12 z48 z12 1 z32 z12 (len dct)))
+         (img (abi/make-vaultwireimage hdr dct (list rec) z16))
+         (raw (res/ok-val (abi/vlt-encode-image img)))
+         (dec-img (res/ok-val (abi/vlt-decode-image raw)))
+         (p-t0 (prof/vlt-demo-policy-t0-empty))
+         (p-w (prof/vlt-demo-policy-t3-wasm))
+         (p-tb (prof/vlt-demo-policy-t2-testbed))
+         (p-hw (prof/vlt-demo-policy-t3-hw))
+         (p-tpm (prof/vlt-demo-policy-t2-tpm))
+         (p-bad-net (abi/make-vaultpolicy 5 (abi/AOSVP1-FLAG-WASM-DISCLOSED) 19456 32768 2 8 1 3 900000 (list 13) nil 1))
+         (p-bad-ovl (abi/make-vaultpolicy 5 (abi/AOSVP1-FLAG-WASM-DISCLOSED) 19456 32768 2 8 1 3 900000 (list 6)
+                      (list (abi/make-vaultcertapprow 6 0 1 (sha256 "m") "alien-pic")) 0))
+         (p-bad-dom5 (abi/make-vaultpolicy 5 (abi/AOSVP1-FLAG-WASM-DISCLOSED) 19456 32768 2 8 1 3 900000 (list 5) nil 0))
+         (b1 (chk-eq b (abi/vaultplainentry-secret dec) "s3cr3t-pw" "TLV roundtrip"))
+         (b2 (chk b1 (res/err-p (abi/vlt-encode-entry-tlv e-bad-os)) "TLV rejects delegable CAT-OS"))
+         (b3 (chk b2 (res/err-p (abi/vlt-decode-entry-tlv (cat tlv "X"))) "TLV rejects trailing byte"))
+         (b4 (chk-eq b3 (len ddec) 1 "dir_pt roundtrip"))
+         (b5 (chk-eq b4 (abi/vaultheader-next-entry-id (abi/vaultwireimage-hdr dec-img)) 2 "AOSVLT1 roundtrip"))
+         (b6 (chk b5 (res/err-p (abi/vlt-decode-image (cat raw "Z"))) "AOSVLT1 rejects trailing byte"))
+         (b7 (chk-eq b6 (res/ok-val (prof/vlt-policy-digest-hex p-t0)) "57918161b849663589894f7201e71dde83993dc8c9163352847075a19be659c7" "digest t0"))
+         (b8 (chk-eq b7 (res/ok-val (prof/vlt-policy-digest-hex p-w)) "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7" "digest t3-wasm"))
+         (b9 (chk-eq b8 (res/ok-val (prof/vlt-policy-digest-hex p-tb)) "900add2d8f590a201d2b7f2ead951f42fd01a0ac11c140392d5852fb5b54f205" "digest t2-testbed"))
+         (b10 (chk-eq b9 (res/ok-val (prof/vlt-policy-digest-hex p-hw)) "e0355855ad192d64aa2cc01a035f1934b5020b90a28f40d26cfaa06729e0ab76" "digest t3-hw"))
+         (b11 (chk-eq b10 (res/ok-val (prof/vlt-policy-digest-hex p-tpm)) "c89d9266a56fab0caab6b46c14e72c4166c494ae366b28e7267d4bac885e2a43" "digest t2-tpm"))
+         (b12 (chk b11 (res/err-p (prof/vlt-policy-validate p-bad-net)) "VV3 rejects vaultd net grant"))
+         (b13 (chk b12 (res/err-p (prof/vlt-policy-validate p-bad-ovl)) "VV9 rejects agent/sink overlap"))
+         (b14 (chk b13 (res/err-p (prof/vlt-policy-validate p-bad-dom5)) "VV7 rejects dom=5 agent")))
+    b14))
+
+;; ---------------------------------------------------------------------------
+;; 3. Extraction Drift Check & 44-Mutant Kill Matrix
+;; ---------------------------------------------------------------------------
+
+;; Comma-separated list of all 18 extracted decision roots.
+(def- vault-roots-csv () -> str
+  (cat "os-vlt-valid-id-p,os-vlt-valid-ts-p,os-vlt-flag-p,os-vlt-lease-time-ok,"
+       "os-vlt-state-unlocked-ok,os-vlt-unlock-admit-ok,os-vlt-entry-crud-ok,os-vlt-reveal-ok,"
+       "os-vlt-consent-admit-ok,os-vlt-lease-mint-ok,os-vlt-lease-live-ok,os-vlt-blind-browser-ok,"
+       "os-vlt-blind-net-ok,os-vlt-blind-app-ok,os-vlt-os-cred-use-ok,os-vlt-profile-matrix-ok,"
+       "os-vlt-publish-commit-ok,os-vlt-unlock-install-ok"))
+
+;; Verify byte-exact freshness of bench/verify/vault/OsVaultExtracted.lean via build/alien-lean.
+(def- run-extraction-check ((b (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((res-ok
+           (sh/with-temp-dir "vlt_ext_"
+             (lambda ((td str)) -> bool
+               (let* ((out (sh/path-join td "OsVaultExtracted.lean"))
+                      (r (sh/exec-cmd (list "./build/alien-lean" "--file" "lib/os_vault_access.aln"
+                                            "--module" "OsVaultExtracted" "--roots" (vault-roots-csv)
+                                            "--import-prelude" "--out" out) "")))
+                 (and (fx= (at r 0) 0)
+                      (equal (read-file out) (read-file "bench/verify/vault/OsVaultExtracted.lean"))))))))
+    (chk b res-ok "OsVaultExtracted.lean byte-exact drift check")))
+
+;; Replace first occurrence of needle in hay with repl; returns nil if absent.
+(def- replace-once ((hay str) (needle str) (repl str)) -> (? str)
+  (let ((p (string-find hay needle 0)))
+    (if (fx< p 0) nil
+      (cat (sub hay 0 p) repl (sub hay (fx+ p (len needle)) (len hay))))))
+
+;; 44 single-check mutants covering all 18 roots of lib/os_vault_access.aln (each matches a unique line!).
+(def- vault-mutants () -> (list (vec str))
+  (list
+    (vec "M01_id_zero" "(and (fx>= x 1) (fx<= x 4503599627370495))" "(and (fx>= x 0) (fx<= x 4503599627370495))")
+    (vec "M02_ts_neg" "(and (fx>= x 0) (fx<= x 4503599627370495))" "(and (fx>= x -1) (fx<= x 4503599627370495))")
+    (vec "M03_flag_two" "(or (fx= x 0) (fx= x 1))" "(or (fx= x 0) (fx<= x 2))")
+    (vec "M04_lease_zero_now" "(os-vlt-valid-id-p now-ms)" "(os-vlt-valid-ts-p now-ms)")
+    (vec "M05_lease_exp" "(fx<= now-ms exp-ms)" "(fx<= now-ms (fx+ exp-ms 10))")
+    (vec "M06_unlock_vs" "(fx= desktop-state 1)\n         (fx= vault-state 1)\n         (os-vlt-valid-id-p lock-ep)" "(fx= desktop-state 1)\n         (fx>= vault-state 1)\n         (os-vlt-valid-id-p lock-ep)")
+    (vec "M07_unlock_fro" "(fx= qstate 0)\n         (fx= framed-ro 0)))" "(fx= qstate 0)\n         (fx<= framed-ro 1)))")
+    (vec "M08_admit_boff" "(fx>= now-ms backoff-until)" "(fx>= now-ms 0)")
+    (vec "M09_admit_term" "(fx< now-ms 4503599627370495)" "(fx<= now-ms 4503599627370495)")
+    (vec "M10_crud_dom" "(and (fx= caller-dom 19)\n           (fx= caller-untrusted 0)" "(and (fx>= caller-dom 13)\n           (fx= caller-untrusted 0)")
+    (vec "M11_crud_osdel" "(and (fx= cat 1) (fx>= cred-kind 1) (fx<= cred-kind 5) (fx= delegable 0))" "(and (fx= cat 1) (fx>= cred-kind 1) (fx<= cred-kind 5) (fx<= delegable 1))")
+    (vec "M12_rcpt_op" "(fx= rcpt-op expected-op)" "(fx>= rcpt-op 0)")
+    (vec "M13_rcpt_dec" "(fx= rcpt-decision 1)\n         (os-vlt-valid-id-p now-ms)\n         (os-vlt-valid-id-p rcpt-exp-ms)\n         (fx<= now-ms rcpt-exp-ms)))" "(fx>= rcpt-decision 1)\n         (os-vlt-valid-id-p now-ms)\n         (os-vlt-valid-id-p rcpt-exp-ms)\n         (fx<= now-ms rcpt-exp-ms)))")
+    (vec "M14_rev_dom" "(and (fx= caller-dom 19)\n         (fx= caller-untrusted 0)" "(and (fx>= caller-dom 13)\n         (fx= caller-untrusted 0)")
+    (vec "M15_rev_pk" "(fx= cred-kind 8) (fx= cred-kind 10)" "(fx>= cred-kind 8) (fx= cred-kind 10)")
+    (vec "M16_rev_os" "(or (fx= cred-kind 5) (fx= cred-kind 6)" "(or (fx>= cred-kind 3) (fx= cred-kind 6)")
+    (vec "M17_con_os" "(or (and (fx= cat 3) (fx= cred-kind 8) (fx= auth-mode 1))" "(or (and (fx>= cat 1) (fx>= cred-kind 3) (fx= auth-mode 1))")
+    (vec "M18_con_sink5" "(not (fx= agent-dom 5))" "t")
+    (vec "M19_con_pk2" "(and (fx= cat 3) (fx= cred-kind 9) (fx= auth-mode 2) (fx= req-uses 1))" "(and (fx= cat 3) (fx= cred-kind 9) (fx= auth-mode 2) (fx<= req-uses 2))")
+    (vec "M20_mint_dec" "(fx= rcpt-disp-ep-eq 1)\n         (fx= rcpt-decision 1)\n         (os-vlt-valid-id-p now-ms)\n         (os-vlt-valid-id-p rcpt-exp-ms)\n         (fx<= now-ms rcpt-exp-ms)\n         (fx>= chosen-ttl-ms 1)" "(fx= rcpt-disp-ep-eq 1)\n         (fx<= rcpt-decision 2)\n         (os-vlt-valid-id-p now-ms)\n         (os-vlt-valid-id-p rcpt-exp-ms)\n         (fx<= now-ms rcpt-exp-ms)\n         (fx>= chosen-ttl-ms 1)")
+    (vec "M21_mint_pk15" "(not (fx= auth-mode 2))" "t")
+    (vec "M22_mint_pol" "(fx<= chosen-uses policy-max-uses)" "(fx<= chosen-uses 8)")
+    (vec "M23_live_vs" "(fx= desktop-state 1)\n         (fx= vault-state 1)\n         (fx= qstate 0)\n         (fx= framed-ro 0)\n         (os-vlt-lease-time-ok now-ms exp-ms)))" "(fx= desktop-state 1)\n         (fx>= vault-state 1)\n         (fx= qstate 0)\n         (fx= framed-ro 0)\n         (os-vlt-lease-time-ok now-ms exp-ms)))")
+    (vec "M24_live_pep" "(os-vlt-valid-id-p policy-ep) (fx= policy-ep live-policy-ep)" "(os-vlt-valid-id-p policy-ep) t")
+    (vec "M25_br_https" "(fx= is-https 1)" "(fx>= is-https 0)")
+    (vec "M26_br_ctl" "(and (fx= auth-mode 1) (fx= ctl-kind 1)" "(and (fx= auth-mode 1) (fx<= ctl-kind 2)")
+    (vec "M27_net_tls3" "(or (fx= tls-mode 1) (fx= tls-mode 2))" "(fx>= tls-mode 1)")
+    (vec "M28_net_wasm" "(fx= backend-allows-blind 1)" "(fx>= backend-allows-blind 0)")
+    (vec "M29_app_self" "(not (fx= target-dom agent-dom))" "t")
+    (vec "M30_app_dom19" "(os-vlt-app-dom-p target-dom)" "(os-vlt-valid-id-p target-dom)")
+    (vec "M31_os_wland" "(fx= caller-dom 43)" "(fx>= caller-dom 42)")
+    (vec "M32_prof_net" "(fx= has-net-grant-vaultd 0)" "(fx<= has-net-grant-vaultd 1)")
+    (vec "M33_pub_totp" "(or (not (fx= lease-mode 3)) (fx= totp-step-eq 1))" "t")
+    (vec "M34_inst_used" "(fx= attempt-unused 1)" "(fx>= attempt-unused 0)")
+    (vec "M35_id_max" "(and (fx>= x 1) (fx<= x 4503599627370495))" "(and (fx>= x 1) t)")
+    (vec "M36_rcpt_cons" "(fx= rcpt-consumer-dom 18)\n         (fx= rcpt-target-kind 7)" "(fx>= rcpt-consumer-dom 1)\n         (fx= rcpt-target-kind 7)")
+    (vec "M37_rcpt_tk" "(fx= rcpt-target-kind 7)" "(fx>= rcpt-target-kind 1)")
+    (vec "M38_rcpt_un" "(fx= rcpt-unused 1)\n         (fx= rcpt-consumer-dom 18)\n         (fx= rcpt-target-kind 7)" "(fx>= rcpt-unused 0)\n         (fx= rcpt-consumer-dom 18)\n         (fx= rcpt-target-kind 7)")
+    (vec "M39_con_sinkf" "(fx= agent-is-sink 0)" "(fx<= agent-is-sink 1)")
+    (vec "M40_mint_tk6" "(fx= rcpt-target-kind 6)" "(fx>= rcpt-target-kind 1)")
+    (vec "M41_live_act" "(fx= lease-active 1)" "(fx>= lease-active 0)")
+    (vec "M42_br_drn" "(fx= tab-drained 0)" "(fx<= tab-drained 1)")
+    (vec "M43_net_red" "(fx= redirect-hop 0)" "(fx<= redirect-hop 1)")
+    (vec "M44_app_cert" "(fx= target-sink-certified 1)" "(fx>= target-sink-certified 0)")))
+
+;; Compact mutant probe source checking witnesses that kill M01..M44.
+(def- mutant-probe-src () -> str
+  (cat "(import os_vault_access :as va)\n"
+       "(def main () -> i64 !io\n"
+       "  (if (and (va/os-vlt-valid-id-p 1) (not (va/os-vlt-valid-id-p 0))\n"
+       "           (not (va/os-vlt-valid-id-p 4503599627370496))\n"
+       "           (va/os-vlt-valid-ts-p 0) (not (va/os-vlt-valid-ts-p -1))\n"
+       "           (va/os-vlt-flag-p 1) (not (va/os-vlt-flag-p 2))\n"
+       "           (va/os-vlt-lease-time-ok 1000 5000)\n"
+       "           (not (va/os-vlt-lease-time-ok 0 5000))\n"
+       "           (not (va/os-vlt-lease-time-ok 1000 0))\n"
+       "           (not (va/os-vlt-lease-time-ok 5001 5000))\n"
+       "           (not (va/os-vlt-state-unlocked-ok 1 1 1 3 2 2 0 0))\n"
+       "           (not (va/os-vlt-state-unlocked-ok 1 1 1 1 2 2 0 1))\n"
+       "           (not (va/os-vlt-unlock-admit-ok 499 500 1 16 1 0 0 0))\n"
+       "           (not (va/os-vlt-unlock-admit-ok 4503599627370495 0 0 16 1 0 0 0))\n"
+       "           (not (va/os-vlt-entry-crud-ok 13 0 2 1 3 3 8 0 0 1 1 1 1 18 7 2 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-entry-crud-ok 19 0 4 1 1 1 3 0 1 1 1 1 1 18 7 4 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-entry-crud-ok 19 0 4 1 3 3 8 0 1 1 1 1 1 18 7 8 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-entry-crud-ok 19 0 8 1 3 3 8 0 0 1 1 1 1 18 7 8 1 1 1 1 1 2 1000 5000))\n"
+       "           (not (va/os-vlt-entry-crud-ok 19 0 8 1 3 3 8 0 0 1 1 1 1 13 7 8 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-entry-crud-ok 19 0 8 1 3 3 8 0 0 1 1 1 1 18 6 8 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-entry-crud-ok 19 0 8 1 3 3 8 0 0 1 1 1 0 18 7 8 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-reveal-ok 13 0 1 8 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-reveal-ok 19 0 1 9 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-reveal-ok 19 0 1 3 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000))\n"
+       "           (not (va/os-vlt-consent-admit-ok 13 1 0 1 1 3 1 1 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-consent-admit-ok 5 1 0 3 1 8 1 1 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-consent-admit-ok 13 1 1 3 1 8 1 1 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-consent-admit-ok 13 1 0 3 1 9 2 2 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 2 1 1000 5000 61000 3 900000 13 1 0 3 1 8 1 1 60000 1 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-lease-mint-ok 1 1 18 5 1 1 1 1 1 1 1000 5000 61000 3 900000 13 1 0 3 1 8 1 1 60000 1 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 1 2 1000 5000 61000 3 900000 13 1 0 3 1 9 2 1 60000 1 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-lease-mint-ok 1 1 18 6 1 1 1 1 1 2 1000 5000 61000 1 900000 13 1 0 3 1 8 1 3 60000 2 60000 32 1 0 0))\n"
+       "           (not (va/os-vlt-lease-live-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 3 0 0))\n"
+       "           (not (va/os-vlt-lease-live-ok 1 1 2 2 3 3 4 5 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0))\n"
+       "           (not (va/os-vlt-lease-live-ok 1 1 2 2 3 3 4 4 0 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0))\n"
+       "           (not (va/os-vlt-blind-browser-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 1 0 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0))\n"
+       "           (not (va/os-vlt-blind-browser-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 0 0 0))\n"
+       "           (not (va/os-vlt-blind-browser-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 1 1 1 1 1 1 1 1 0 2 1 1 1 1 0 0 0 0))\n"
+       "           (not (va/os-vlt-blind-net-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 4 4 0 3 1000 5000 1 1 0 0 3 1 1 1 0 0 1 1 1 1 1))\n"
+       "           (not (va/os-vlt-blind-net-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 4 4 0 3 1000 5000 1 1 0 0 1 1 1 1 1 0 1 1 1 1 1))\n"
+       "           (not (va/os-vlt-blind-net-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 4 4 0 3 1000 5000 1 1 0 0 1 1 1 1 0 0 1 1 1 1 0))\n"
+       "           (not (va/os-vlt-blind-app-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 5 5 0 3 1000 5000 1 1 0 0 13 13 2 2 0 1 1 1 1))\n"
+       "           (not (va/os-vlt-blind-app-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 5 5 0 3 1000 5000 1 1 0 0 19 19 2 2 0 1 1 1 1))\n"
+       "           (not (va/os-vlt-blind-app-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 5 5 0 3 1000 5000 1 1 0 0 6 6 2 2 0 0 1 1 1))\n"
+       "           (not (va/os-vlt-os-cred-use-ok 42 1 3 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0))\n"
+       "           (not (va/os-vlt-profile-matrix-ok 5 1 1 0 1))\n"
+       "           (not (va/os-vlt-publish-commit-ok 1 1 1 2 2 3 3 1 1 0 0 0 1000 5000 13 13 5 5 6 6 10 10 1 1 4 4 5 5 2 2 7 7 3 3 0))\n"
+       "           (not (va/os-vlt-unlock-install-ok 1 1 1 0 2 2 3 3 4 4 5 5 6 6 7 7 1 1 0 0 0)))\n"
+       "    (progn (print \"PROBE_PASS\") 0)\n"
+       "    (progn (print \"PROBE_KILL\") 0)))\n"))
+
+;; Evaluate one mutant in scratch dir; returns t iff mutant compiled cleanly AND printed PROBE_KILL.
+(def- run-one-mutant ((td str) (orig str) (probe str) (m (vec str))) -> bool (!fs !exec)
+  (let* ((mut-src (replace-once orig (at m 1) (at m 2)))
+         (mdir (sh/path-join td (at m 0))))
+    (if (null mut-src) nil
+      (let* ((_mk (sh/exec-cmd (list "mkdir" "-p" mdir) ""))
+             (_w (write-file (sh/path-join mdir "os_vault_access.aln") mut-src))
+             (r (sh/exec-cmd (list "./build/alien" "--lib-dir" mdir "--file" probe "--run" "main") "")))
+        (and (fx= (at r 0) 0) (s/contains (at r 1) "PROBE_KILL"))))))
+
+;; Run all 44 mutants sequentially inside one temp dir and verify 44/44 killed (plus clean baseline = PROBE_PASS).
+(def- run-mutants-loop ((td str) (orig str) (probe str) (ms (list (vec str))) (b (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs !exec)
+  (if (null ms) b
+    (let* ((m (car ms))
+           (killed (run-one-mutant td orig probe m)))
+      (run-mutants-loop td orig probe (cdr ms) (chk b killed (cat "mutant killed: " (at m 0)))))))
+
+;; Execute baseline control + all 44 single-check mutants.
+(def- run-mutant-suite ((b (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((orig (read-file "lib/os_vault_access.aln")))
+    (sh/with-temp-dir "vlt_mut_"
+      (lambda ((td str)) -> (pair i64 i64)
+        (let* ((probe (sh/path-join td "probe.aln"))
+               (_wp (write-file probe (mutant-probe-src)))
+               (base-r (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" probe "--run" "main") ""))
+               (b1 (chk b (and (fx= (at base-r 0) 0) (s/contains (at base-r 1) "PROBE_PASS")) "mutant baseline passes")))
+          (run-mutants-loop td orig probe (vault-mutants) b1))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Strict Lean 4.36.0 Verification & 100% #print axioms Audit
+;; ---------------------------------------------------------------------------
+
+;; Scan non-comment Lean lines for forbidden proof escapes (sorry, axiom, native_decide).
+(def- lean-clean-lines-p ((lines (list str)) (in-blk bool)) -> bool
+  (if (null lines) t
+    (let ((tln (s/trim (car lines))))
+      (cond
+        (in-blk (lean-clean-lines-p (cdr lines) (not (s/contains tln "-/"))))
+        ((s/starts-with tln "/-") (lean-clean-lines-p (cdr lines) (not (s/contains tln "-/"))))
+        ((s/starts-with tln "--") (lean-clean-lines-p (cdr lines) nil))
+        ((or (s/contains tln "sorry") (s/starts-with tln "axiom ") (s/contains tln "native_decide")) nil)
+        (t (lean-clean-lines-p (cdr lines) nil))))))
+
+;; True iff a Lean file has zero non-comment sorry/axiom/native_decide tokens.
+(def- lean-clean-source-p ((txt str)) -> bool
+  (lean-clean-lines-p (s/split-lines txt) nil))
+
+;; Collect all public `theorem <name>` identifiers in a Lean file.
+(def- collect-thm-names ((lines (list str)) (pfx str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/starts-with ln "theorem ")
+        (let* ((rest (sub ln 8 (len ln)))
+               (sp (bytes-find-byte rest 0 32))
+               (co (bytes-find-byte rest 0 58))
+               (end (cond ((and (fx>= sp 0) (or (fx< co 0) (fx< sp co))) sp)
+                          ((fx>= co 0) co)
+                          (t (len rest))))
+               (nm (sub rest 0 end)))
+          (collect-thm-names (cdr lines) pfx (cons (cat pfx "." nm) acc)))
+        (collect-thm-names (cdr lines) pfx acc)))))
+
+;; Build Lean #print axioms script lines for theorem names.
+(def- build-axiom-cmds ((nms (list str)) (sb !strbuf)) -> str
+  (if (null nms) (strbuf-to-str sb)
+    (build-axiom-cmds (cdr nms) (strbuf-push-str! sb (cat "#print axioms " (car nms) "\n")))))
+
+;; True iff every line of #print axioms output contains ONLY standard Lean axioms.
+(def- axioms-output-ok-loop ((lines (list str))) -> bool
+  (if (null lines) t
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((equal ln "") (axioms-output-ok-loop (cdr lines)))
+        ((s/contains ln "does not depend on any axioms") (axioms-output-ok-loop (cdr lines)))
+        ((s/contains ln "depends on axioms:")
+         (let ((rhs (sub ln (fx+ (string-find ln "[" 0) 1) (fx- (len ln) 1))))
+           (and (not (s/contains rhs "sorryAx"))
+                (not (s/contains rhs "Lean.ofReduceBool"))
+                (not (s/contains rhs "Lean.trustCompiler"))
+                (axioms-output-ok-loop (cdr lines)))))
+        (t nil)))))
+
+;; Compile all 5 bench/verify/vault/*.lean files with -DwarningAsError=true and #print axioms audit.
+(def- run-lean-gate (b (require-lean bool)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((lean (sh/find-lean)))
+    (if (null lean)
+      (if require-lean (chk b nil "lean 4.36.0 required by --require-lean")
+        (progn (print "  [SKIP] lean not found") b))
+      (sh/with-temp-dir "vlt_lean_"
+        (lambda ((td str)) -> (pair i64 i64)
+          (let* ((files (list "bench/verify/vault/OsVaultExtracted.lean"
+                              "bench/verify/vault/OsVaultLockDag.lean"
+                              "bench/verify/vault/AlienOsVaultCert.lean"
+                              "bench/verify/vault/OsVaultSafety.lean"
+                              "bench/verify/vault/OsVaultObligations.lean"))
+                 (src-ok (and (lean-clean-source-p (read-file "bench/verify/vault/OsVaultLockDag.lean"))
+                              (lean-clean-source-p (read-file "bench/verify/vault/AlienOsVaultCert.lean"))
+                              (lean-clean-source-p (read-file "bench/verify/vault/OsVaultSafety.lean"))
+                              (lean-clean-source-p (read-file "bench/verify/vault/OsVaultObligations.lean"))))
+                 (b1 (chk b src-ok "Lean sources free of sorry/axiom/native_decide"))
+                 (cmd (cat "set -eu; export LEAN_PATH=\"" td "\"; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/AlienPrelude.olean\" bench/verify/AlienPrelude.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultExtracted.olean\" bench/verify/vault/OsVaultExtracted.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultLockDag.olean\" bench/verify/vault/OsVaultLockDag.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/AlienOsVaultCert.olean\" bench/verify/vault/AlienOsVaultCert.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultSafety.olean\" bench/verify/vault/OsVaultSafety.lean; "
+                           "\"" lean "\" -DwarningAsError=true -o \"" td "/OsVaultObligations.olean\" bench/verify/vault/OsVaultObligations.lean"))
+                 (rb (sh/exec-cmd (list "sh" "-c" cmd) ""))
+                 (b2 (chk b1 (fx= (at rb 0) 0) (cat "Lean 4.36.0 compile 5/5 files: " (at rb 2))))
+                 (thms (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultLockDag.lean")) "OsVaultLockDag" nil)
+                         (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/AlienOsVaultCert.lean")) "AlienOsVaultCert" nil)
+                           (append (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultSafety.lean")) "OsVaultSafety" nil)
+                                   (collect-thm-names (s/split-lines (read-file "bench/verify/vault/OsVaultObligations.lean")) "OsVaultObligations" nil)))))
+                 (ax-file (sh/path-join td "audit_axioms.lean"))
+                 (ax-src (cat "import OsVaultLockDag\nimport AlienOsVaultCert\nimport OsVaultSafety\nimport OsVaultObligations\n"
+                              (build-axiom-cmds thms (strbuf-new 2048))))
+                 (_wa (write-file ax-file ax-src))
+                 (ra (sh/exec-cmd (list "sh" "-c" (cat "LEAN_PATH=\"" td "\" \"" lean "\" \"" ax-file "\"")) ""))
+                 (b3 (chk b2 (and (fx= (at ra 0) 0) (fx= (len thms) 100)
+                                             (axioms-output-ok-loop (s/split-lines (at ra 1))))
+                                     (cat "#print axioms audit (" (str (len thms)) " public theorems)"))))
+            b3))))))
+
+;; True iff flag appears in CLI args.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag-p (cdr args) flag))))
+
+;; CLI entry point for tests/run_os_vault_access_test.aln.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((req-lean (has-flag-p (sys-argv) "--require-lean"))
+         (b0 (cons 0 0))
+         (b1 (run-witnesses-a b0))
+         (b2 (run-witnesses-b b1))
+         (b3 (run-normalizer-tests b2))
+         (b4 (run-codec-and-policy-tests b3))
+         (b5 (run-extraction-check b4))
+         (b6 (run-mutant-suite b5))
+         (b7 (run-lean-gate b6 req-lean))
+         (pass (car b7))
+         (fail (cdr b7)))
+    (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
+                "run_os_vault_access_test: " (str pass) " passed, " (str fail) " failed"))
+    (if (fx= fail 0) 0 1)))
