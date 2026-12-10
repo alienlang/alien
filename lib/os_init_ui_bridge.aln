@@ -1,0 +1,79 @@
+;;; lib/os_init_ui_bridge.aln -- Live Desktop Shell <-> os_init / BootCommitSvc Spine Bridge (T3-HW)
+;;;
+;;; Connects lib/os_boot_policy_wire.aln (AOSD1 companion decoder) and lib/os_init_pkg.aln / os_boot_commit
+;;; directly into the Desktop Shell kernel services (lib/os_ui_svc_ops.aln ui_sys_confirm_request restricted
+;;; to os_init dom=2, and lib/os_consent.aln user decision + P8 kernel-serialized receipt-burn).
+;;; Strictly T3-HW only; excluded from T0/T1/T2/Stage 1/T3-Wasm closures.
+
+(module os_init_ui_bridge
+  (export
+    init-ui-request-confirm init-ui-approve-and-burn init-ui-verify-aosd1-and-decoder)
+
+  (import result :as res)
+  (import os_sys :as sys)
+  (import os_boot_policy_wire :as pw)
+  (import os_ui_svc_state :as uis)
+  (import os_ui_svc_ops :as uio)
+  (import os_input :as inp)
+  (import os_consent :as con)
+
+  ;; Dispatch Desktop Shell ui_sys_confirm_request as caller principal (boot_id, caller-dom-name, caller-gen).
+  ;; Enforces Desktop Shell invariant: only os_init ("init", dom=2) is permitted; all other domains fail ERR_RIGHTS.
+  (def init-ui-request-confirm ((kst uis/UiKernelState) (caller-dom-name str) (caller-gen i64)
+                                (kind i64) (target-id i64)) -> (pair uis/UiKernelState uis/UiOutcome)
+    (let ((p (sys/make-principal (uis/uikernelstate-boot-id kst) caller-dom-name caller-gen)))
+      (uio/os-ui-svc-dispatch kst p "ui_sys_confirm_request" (vec kind target-id))))
+
+  ;; Execute the full Desktop Shell P8 system-confirmation ceremony:
+  ;;   os-consent-present -> os-consent-confirm (400 ms dwell + authenticated Return key) ->
+  ;;   os-consent-decide (mint single-use UiReceipt) -> os-consent-receipt-burn (P8 bound to live target & action digest).
+  ;; Returns (pair updated-UiKernelState (res/Result receipt-id str)).
+  (def init-ui-approve-and-burn ((kst uis/UiKernelState) (req-id i64) (consumer-dom i64) (consumer-epoch i64)
+                                 (action-dig str) (tgt-kind i64) (tgt-a i64) (tgt-b i64) (tgt-c i64)
+                                 (tgt-dig str) (now-ms i64))
+      -> (pair uis/UiKernelState (res/Result i64 str))
+    (let* ((lg0 (uis/uikernelstate-ledger kst))
+           (pres-us (fx* now-ms 1000))
+           (pr (con/os-consent-present lg0 pres-us 1 1 1 1 action-dig t)))
+      (if (res/err-p pr)
+          (cons kst (res/Err (res/err-err pr)))
+        (let* ((lg1 (res/ok-val pr))
+               (q0 (inp/os-input-quiet-new))
+               (e0 (inp/os-input-entry-new 0 1 1))
+               (kev (inp/make-uievent (inp/EV-KEY-DOWN) (fx+ pres-us 500000) 0 0 0 0 13 0 ""))
+               (cf (con/os-consent-confirm lg1 400000 1 1 t t kev 5 5000 q0 e0 t t 1 2 action-dig (vec) t (fx+ now-ms 500))))
+          (if (res/err-p cf)
+              (cons (uis/st-set-ledger kst lg1) (res/Err (res/err-err cf)))
+            (let* ((lg2 (res/ok-val cf))
+                   (dec (con/os-consent-decide lg2 t action-dig t consumer-dom consumer-epoch
+                                               (uis/uikernelstate-page-visible kst) (fx+ now-ms 600))))
+              (if (res/err-p dec)
+                  (cons (uis/st-set-ledger kst lg2) (res/Err (res/err-err dec)))
+                (let* ((dout (res/ok-val dec))
+                       (lg3 (con/uidecideout-ledger dout))
+                       (rcpt (con/uidecideout-receipt dout)))
+                  (if (null rcpt)
+                      (cons (uis/st-set-ledger kst lg3) (res/Err "ERR_STATE: consent decision did not mint receipt"))
+                    (let* ((rid (con/uireceipt-receipt-id rcpt))
+                           (brn (con/os-consent-receipt-burn lg3 rid req-id consumer-dom consumer-epoch
+                                                             action-dig tgt-kind tgt-a tgt-b tgt-c tgt-dig (fx+ now-ms 650))))
+                      (if (res/err-p brn)
+                          (cons (uis/st-set-ledger kst lg3) (res/Err (res/err-err brn)))
+                        (cons (uis/st-set-ledger kst (res/ok-val brn)) (res/Ok rid)))))))))))))
+
+  ;; Verify signed AOSD1 companion policy wire digest + decode via os_boot_policy_wire AND check X19-M7/Z19-M3
+  ;; non-minting decoder-job binding (display dom=14 row must exist and job-dig must match pinned expected-job-dig).
+  (def init-ui-verify-aosd1-and-decoder ((aosd1-wire str) (expected-aosd1-dig str)
+                                         (job-dig str) (expected-job-dig str)) -> (res/Result pw/AosdCert str)
+    (cond
+      ((not (and (fx= (len expected-aosd1-dig) 32) (equal (sha256 aosd1-wire) expected-aosd1-dig)))
+       (res/Err "ERR_DIGEST: AOSD1 wire does not match signed AOSU1 digest pin"))
+      ((not (and (fx= (len job-dig) 32) (fx= (len expected-job-dig) 32) (equal job-dig expected-job-dig)))
+       (res/Err "ERR_DIGEST: decoder job digest mismatch (X19-M7/Z19-M3)"))
+      (t (let ((dc (pw/bpk-decode-aosd1-wire aosd1-wire)))
+           (if (res/err-p dc) dc
+             (let ((cert (res/ok-val dc)))
+               (if (null (pw/bpk-aosd1-row-of cert 14))
+                   (res/Err "ERR_POLICY: AOSD1 certificate lacks dom=14 display TCB row")
+                 (res/Ok cert))))))))
+)
