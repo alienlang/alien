@@ -29502,9 +29502,14 @@ static bool rt_pt_emb_check_hist_eager(RtState *st, CUdeviceptr p_state, CUdevic
         PT_ERR("ERR_CUDA", "%s: failed reading history bounds", verb);
         return false;
     }
+    if (!isfinite(cur_f) || cur_f < 0.0f || cur_f >= 2147483648.0f || ebase < 0) {
+        PT_ERR("ERR_INVALID_ARG", "%s: embedding history overflow (step=%g base=%d max_hist=%d); call PT_EMB_LAZY_FLUSH",
+               verb, (double)cur_f, ebase, max_hist);
+        return false;
+    }
     int cur = (int)cur_f;
-    int rel = cur - ebase;
-    if (cur < 0 || ebase < 0 || rel < (need_pos ? 1 : 0) || rel >= max_hist) {
+    int64_t rel = (int64_t)cur - (int64_t)ebase;
+    if (rel < (need_pos ? 1 : 0) || rel >= (int64_t)max_hist) {
         PT_ERR("ERR_INVALID_ARG", "%s: embedding history overflow (step=%d base=%d max_hist=%d); call PT_EMB_LAZY_FLUSH",
                verb, cur, ebase, max_hist);
         return false;
