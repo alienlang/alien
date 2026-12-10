@@ -44,14 +44,20 @@ function isSealedManifestSlotBytes(bytes) {
   return (flags & 1) !== 0;
 }
 
-function sealSegKindFromName(fname) {
-  if (fname === 'genesis.adms') return 1;
-  if (fname.startsWith('seg-')) return 2;
-  if (fname.startsWith('reg-')) return 3;
-  if (fname.startsWith('idx-')) return 4;
-  if (fname.startsWith('fts-')) return 5;
-  if (fname.startsWith('vec-')) return 6;
-  return 0;
+function sealSegKindFromAdms(bytes, fallback = 0) {
+  if (
+    bytes instanceof Uint8Array &&
+    bytes.byteLength >= 9 &&
+    bytes[0] === 0x41 &&
+    bytes[1] === 0x44 &&
+    bytes[2] === 0x4d &&
+    bytes[3] === 0x53 &&
+    bytes[8] >= 1 &&
+    bytes[8] <= 6
+  ) {
+    return bytes[8];
+  }
+  return fallback;
 }
 
 function u32LE(buf, off) {
@@ -435,31 +441,41 @@ export class AlienDBWorkerHost {
   }
 
   async _resolveSealBridge(sealWasmBytes, sealWasmUrl) {
-    let mod = this._compiledModules.get('seal');
-    if (!mod) {
-      if (sealWasmBytes) {
-        mod =
-          sealWasmBytes instanceof WebAssembly.Module
-            ? sealWasmBytes
-            : new WebAssembly.Module(sealWasmBytes);
-        this._compiledModules.set('seal', mod);
-      } else if (sealWasmUrl) {
-        const resp = await fetch(sealWasmUrl);
-        if (!resp.ok) {
-          throw new AlienDBError('unsupported-profile', `failed to fetch profile_seal.wasm (${resp.status})`);
-        }
-        mod = new WebAssembly.Module(await resp.arrayBuffer());
-        this._compiledModules.set('seal', mod);
-      } else {
-        throw new AlienDBError('unsupported-profile', 'seal profile wasm module not provided');
-      }
+    if (sealWasmBytes) {
+      const mod =
+        sealWasmBytes instanceof WebAssembly.Module
+          ? sealWasmBytes
+          : new WebAssembly.Module(sealWasmBytes);
+      return new WasmSealBridge(mod);
     }
-    return new WasmSealBridge(mod);
+    if (sealWasmUrl) {
+      const key = `seal:${String(sealWasmUrl)}`;
+      const cached = this._compiledModules.get(key);
+      if (cached) {
+        return new WasmSealBridge(cached);
+      }
+      const resp = await fetch(String(sealWasmUrl));
+      if (!resp.ok) {
+        throw new AlienDBError('unsupported-profile', `failed to fetch profile_seal.wasm (${resp.status})`);
+      }
+      const mod = new WebAssembly.Module(await resp.arrayBuffer());
+      /* Validate required exports by constructing bridge BEFORE caching module (Sol #24). */
+      const bridge = new WasmSealBridge(mod);
+      this._compiledModules.set(key, mod);
+      return bridge;
+    }
+    throw new AlienDBError('unsupported-profile', 'seal profile wasm module not provided');
   }
 
+  /* Production CSPRNG isolation: cryptographic salts ALWAYS come from crypto.getRandomValues,
+   * never from injectable options.randomBytes (Opus L5 / Sol #5). */
   _randomNonZeroSalt24() {
+    if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') {
+      throw new AlienDBError('unsupported-platform', 'crypto.getRandomValues is required for sealed databases');
+    }
     for (let i = 0; i < 8; i++) {
-      const s = this._randomBytes(24);
+      const s = new Uint8Array(24);
+      globalThis.crypto.getRandomValues(s);
       let acc = 0;
       for (let j = 0; j < 24; j++) acc |= s[j];
       if (acc !== 0) return s;
@@ -467,7 +483,25 @@ export class AlienDBWorkerHost {
     throw new AlienDBError('internal-error', 'failed to generate non-zero 24-byte salt');
   }
 
-  _sealFrameBytes(db, frameBytes) {
+  _teardownSeal(db) {
+    if (!db) return;
+    if (db.activeLogSalt instanceof Uint8Array) db.activeLogSalt.fill(0);
+    if (Array.isArray(db.sealLogs)) {
+      for (const e of db.sealLogs) {
+        if (e?.salt instanceof Uint8Array) e.salt.fill(0);
+      }
+      db.sealLogs = [];
+    }
+    if (db.sealBridge) {
+      if (db.sealKr >= 1n) db.sealBridge.closeKeyring(db.sealKr);
+      db.sealKr = 0n;
+      db.sealBridge.dispose();
+      db.sealBridge = null;
+    }
+    db.sealed = false;
+  }
+
+  _sealFrameBytes(db, frameBytes, expectedLsn = null) {
     if (frameBytes.byteLength < 24) {
       throw new AlienDBError('protocol-error', 'unsealed ADML frame too short');
     }
@@ -476,6 +510,9 @@ export class AlienDBWorkerHost {
     const flsn = u64LE(frameBytes, 8);
     if (plen + 24 !== frameBytes.byteLength) {
       throw new AlienDBError('protocol-error', 'unsealed ADML frame length mismatch');
+    }
+    if (expectedLsn !== null && flsn !== BigInt(expectedLsn)) {
+      throw new AlienDBError('protocol-error', `unsealed ADML frame LSN ${flsn} != staged LSN ${expectedLsn}`);
     }
     const payload = frameBytes.subarray(20, 20 + plen);
     return db.sealBridge.sealLogFrame(
@@ -637,22 +674,26 @@ export class AlienDBWorkerHost {
       if (options.seal) {
         let sealBridge = null;
         let kr = 0n;
+        let genSalt = null;
+        let log1Salt = null;
+        let manSalt = null;
         try {
           sealBridge = await this._resolveSealBridge(options.sealWasmBytes, options.sealWasmUrl);
           kr = sealBridge.openKeyring(options.seal);
-          const genSalt = this._randomNonZeroSalt24();
-          const log1Salt = this._randomNonZeroSalt24();
-          const manSalt = this._randomNonZeroSalt24();
+          genSalt = this._randomNonZeroSalt24();
+          log1Salt = this._randomNonZeroSalt24();
+          manSalt = this._randomNonZeroSalt24();
           const firstLsn = log1HeaderBytes.byteLength >= 36 ? u64LE(log1HeaderBytes, 24) : 1n;
-          genesisBytes = sealBridge.sealSegment(kr, 1, 'genesis.adms', genSalt, genesisBytes, 65536);
+          const gkind = sealSegKindFromAdms(genesisBytes, 1);
+          genesisBytes = sealBridge.sealSegment(kr, gkind, 'genesis.adms', genSalt, genesisBytes, 65536);
           log1HeaderBytes = sealBridge.sealLogHeader(kr, 1n, firstLsn, log1Salt);
           manifest0Bytes = sealBridge.sealManifest(kr, manifest0Bytes, manSalt, [
             { seq: 1n, salt: log1Salt },
           ]);
-          genSalt.fill(0);
-          log1Salt.fill(0);
-          manSalt.fill(0);
         } finally {
+          if (genSalt) genSalt.fill(0);
+          if (log1Salt) log1Salt.fill(0);
+          if (manSalt) manSalt.fill(0);
           if (sealBridge) {
             if (kr >= 1n) sealBridge.closeKeyring(kr);
             sealBridge.dispose();
@@ -667,7 +708,7 @@ export class AlienDBWorkerHost {
         { mode, cls, heapBudget },
       );
 
-      return { created: true, editionId: edId, persisted: this._persisted };
+      return { created: true, editionId: edId, manifestGeneration: 1n, persisted: this._persisted };
     } finally {
       if (bridge) bridge.dispose();
       rsv.release();
@@ -687,7 +728,9 @@ export class AlienDBWorkerHost {
 
   /** Run the full engine open sequence (open-select..open-end) on a fresh WasmBridge. */
   async _runEngineOpenPhases(bridge, openCtx, opts) {
-    const selRes = bridge.exec(OP.OPEN_SELECT, [openCtx.slot0Bytes, openCtx.slot1Bytes], {
+    const s0 = opts.selSlot0 ?? openCtx.slot0Bytes;
+    const s1 = opts.selSlot1 ?? openCtx.slot1Bytes;
+    const selRes = bridge.exec(OP.OPEN_SELECT, [s0, s1], {
       throwOnError: true,
     });
     const [hdr] = selRes.body;

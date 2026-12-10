@@ -65,6 +65,7 @@ typedef struct AdmSealOps {
     int32_t (*lib_init)(void);
     int32_t (*thread_detach)(void);
     int32_t (*lib_shutdown)(void);
+    const char *(*last_error)(void);
     int64_t (*is_sealed_manifest)(const void *ptr, int64_t n);
     int64_t (*is_sealed_magic)(const void *ptr, int64_t n);
     int64_t (*keyring_open)(const void *did, int64_t did_len, const void *ar, int64_t ar_len,
@@ -114,14 +115,19 @@ int32_t adm_db_open(AdmShell *shell, const char *db_name, int32_t require_writab
 int32_t adm_db_open_sealed(AdmShell *shell, const char *db_name, int32_t require_writable,
                            const AdmSealKeyConfig *seal_cfg, AdmDbHandle **out_handle,
                            int32_t *out_writable, int32_t *out_dur_degraded);
+int32_t adm_db_manifest_generation(AdmDbHandle *h, uint64_t *out_gen);
 int32_t adm_db_sync_seal(AdmDbHandle *h, int32_t direction, const uint8_t *raw_admc, size_t raw_admc_len,
                          uint8_t *out_env, size_t out_cap, size_t *out_len);
 int32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir, const uint8_t *sealed_env,
                          size_t sealed_len, uint8_t *out_admc, size_t out_cap, size_t *out_len);
-int32_t adm_db_sync_step_sealed(AdmDbHandle *h, int64_t peer_id, int32_t in_dir,
-                                const uint8_t *in_sealed_env, size_t in_sealed_len, int32_t out_dir,
+int32_t adm_db_sync_step_sealed(AdmDbHandle *h, int32_t role, const char *peer_id,
+                                const uint8_t *in_sealed_env, size_t in_sealed_len,
+                                int64_t pt_ms, int64_t max_resp_rows,
                                 uint8_t *out_sealed_buf, size_t out_sealed_cap, size_t *out_sealed_len,
-                                int32_t *out_done);
+                                int32_t *out_kind_or_changed, int32_t *out_skew);
+int32_t adm_db_sync_pass_sealed(AdmDbHandle *h, const char *peer_id, int64_t pass_id, int64_t budget_rts,
+                                uint8_t *out_sealed_buf, size_t out_sealed_cap, size_t *out_sealed_len,
+                                int32_t *out_kind, int32_t *out_skew);
 int32_t adm_db_exec_raw(AdmDbHandle *h, const uint8_t *req_buf, size_t req_len, uint8_t *resp_buf,
                         size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_get_pk(AdmDbHandle *h, int64_t tid, int64_t pk, uint8_t *out_buf, size_t out_cap,
