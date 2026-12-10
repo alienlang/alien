@@ -333,7 +333,7 @@ int dhw_ring0_verify_live_strip(void) {
                                 (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits)) == 1 ? 1 : 0;
 }
 
-int dhw_ring0_test_slice_custody(void) {
+int dhw_ring0_test_slice_custody(int emit_canon_flush) {
     uint64_t st_pa = (uint64_t)(uintptr_t)g_tcb_strip_state;
     /* 1. Overlapping scratch & out-of-range slices MUST be rejected by Ring-0 custody checks. */
     if (dhw_ring0_slices_disjoint(st_pa, 5632u, st_pa + 512u, 5120u) != 0) return 0;
@@ -375,6 +375,26 @@ int dhw_ring0_test_slice_custody(void) {
                                               (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
     fb_b[51200u] ^= 1u;
     if (tamper_vfy != 0) return 0;
+    /* Publish CANONICAL-STRIP-V2 frame via DHW_TAG_UNLOCKED_D when requested for 204,800B host parity. */
+    if (emit_canon_flush) {
+        draw_tcb_strip(0, "Keys: AlienPic", "app", canon_slots, "12:00");
+        gpu_commit(DHW_TAG_UNLOCKED_D);
+    }
+
+    /* 4. 3-active-slot (active_mask = 7) strip parity against lib/os_display_paint.aln Native (2196700597418025). */
+    const StripSlot slots3[3] = {
+        {1, "camera", "AlienPic"},
+        {1, "microphone", "AlienFiles"},
+        {1, "speaker", "AlienTerm"}
+    };
+    pack_strip_state(canon_state, 0, "Keys: AlienPic", "app", slots3, "12:00");
+    int64_t fnv3 = dhw_aln_paint_strip((uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                                       canon_state, 512u,
+                                       (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits));
+    if (fnv3 != 2196700597418025ll) return 0;
+    if (dhw_aln_verify_strip((const uint8_t *)(uintptr_t)DHW_FB_GPA, DHW_FB_BYTES,
+                             canon_state, sizeof(canon_state),
+                             (const uint8_t *)dhw_font_bits, sizeof(dhw_font_bits)) != 1) return 0;
     return 1;
 }
 
@@ -397,7 +417,7 @@ uint64_t fnv52_full_fb(void) {
     return h;
 }
 
-uint32_t draw_unlocked_desktop_apps(void) {
+uint32_t draw_unlocked_desktop_apps_labeled(const char *ev_label) {
     const int bw = (int)DHW_SCREEN_W;
     const int bh = (int)DHW_SCREEN_H;
     const int sh = (int)DHW_STRIP_H;
@@ -416,7 +436,7 @@ uint32_t draw_unlocked_desktop_apps(void) {
 
     int r3_rc = run_ring3_domain(6u, ring3_app_alienpic, DHW_APP_SURF_VA);
     uint32_t commits = (r3_rc == 0 && g_r3_ctx.exited_clean && g_r3_ctx.app_exit_code == 0u) ? g_r3_ctx.commit_count : 0u;
-    draw_text(132, 370, "sunset.ppm  1280x800  EV-L KVM", rgba_le(226, 234, 246), 80, 120, 540, 440);
+    draw_text(132, 370, ev_label, rgba_le(226, 234, 246), 80, 120, 540, 440);
 
     fill_rect(600, 130, 580, 28, rgba_le(58, 64, 76), 0, sh, bw, bh);
     draw_text(608, 136, "S AlienFiles", rgba_le(244, 247, 252), 600, 130, 1180, 158);
@@ -428,6 +448,10 @@ uint32_t draw_unlocked_desktop_apps(void) {
     fill_rect(620, 280, 540, 2, rgba_le(48, 64, 86), 0, sh, bw, bh);
     draw_text(620, 300, "Bare-Metal KVM Ring-3 + TPM2 CRB", rgba_le(118, 214, 162), 600, 158, 1180, 618);
     return commits;
+}
+
+uint32_t draw_unlocked_desktop_apps(void) {
+    return draw_unlocked_desktop_apps_labeled("sunset.ppm  1280x800  EV-L KVM");
 }
 
 void dim_app_area(void) {

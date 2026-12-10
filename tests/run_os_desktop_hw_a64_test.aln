@@ -1,16 +1,28 @@
 #!/usr/bin/env alien-run
-;;; tests/run_os_desktop_hw_a64_test.aln -- AArch64 T3-HW freestanding leaf emission & parity harness
+;;; tests/run_os_desktop_hw_a64_test.aln -- AArch64 T3-HW freestanding leaf ET_REL & parity harness
 ;;;
 ;;; Verifies all 11 freestanding desktop_hw leaves (5 decision + 6 compositor/strip) compile through
-;;; Typed Alien-S -> AIR-L -> AArch64 AAPCS64 ELF64, pass `build/alien-ir-verify --strict-unpriv`,
-;;; and execute live under `qemu-aarch64` (verifying x0..x5 mapping, 16-byte stack alignment,
-;;; x19..x29 callee-saved preservation, invalid-extent rejection, negative dst_x / row-wrap /
-;;; bottom-overflow / caller-clip / strip canary, CANONICAL-STRIP-V2 FNV-1a == 1105983313066077,
-;;; and 1-bit strip tamper detection). Prints [SKIP] honestly when qemu-aarch64 is absent.
+;;; Typed Alien-S -> AIR-L -> AArch64 AAPCS64 ET_REL ELF64 .o, pass `build/alien-ir-verify --strict-unpriv`,
+;;; execute live under `qemu-aarch64` (verifying x0..x5 mapping, 16-byte SP alignment & preservation,
+;;; full 64-bit x19..x29 callee-saved preservation, buffer guard canaries, invalid-extent rejection,
+;;; negative dst_x / row-wrap / bottom-overflow / caller-clip / strip canary, byte-for-byte 204,800B
+;;; CANONICAL-STRIP-V2 & 3-active-slot parity against lib/os_display_paint.aln Native + pinned SHA-256),
+;;; and cross-link the emitted ET_REL .o with an AArch64 C/asm caller when aarch64-linux-gnu-gcc is present.
 
 (import sh :as sh)
 (import str :as s)
 (import os_ui_font :as font)
+(import os_display :as disp)
+(import os_display_paint :as paint)
+(import os_ui_profiles :as prof)
+
+;; Pinned independent 204,800-byte RGBA8 SHA-256 digests from lib/os_display_paint.aln Native.
+(def- CANON-STRIP-1-SHA256 () -> str
+  "76348eb848d817feb23a527484821cc9c1462fe0d5912d8465297b8645940d44")
+
+;; Pinned independent 204,800-byte RGBA8 SHA-256 digest for 3-active-slot (active_mask=7) strip.
+(def- CANON-STRIP-3-SHA256 () -> str
+  "e5aac84d6c59713bfe283e38502081a172ad602af0d99f0c4af6af25178e5eea")
 
 ;; Pack one 5x8 glyph for ASCII code ch (32..126) into its 40-bit u64 representation matching desktop_hw_font.h.
 (def- pack-glyph-u64 ((ch i64) (r i64) (acc i64)) -> i64
@@ -31,8 +43,29 @@
     (strbuf-to-str buf)
     (build-font-bytes (fx+ idx 1) (push-u64-le buf (pack-glyph-u64 (fx+ 32 idx) 0 0) 0))))
 
-;; Verify ELF64 AArch64 header magic (\x7fELF, class=2, data=1, e_machine=183 LE).
-(def- valid-a64-elf64-p ((path str)) -> bool !fs-ro
+;; Copy a u8-vec into a flat byte string for byte-exact comparison and SHA-256 hashing.
+(def- u8v-to-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (u8v-to-str v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Render the 204,800-byte Native reference RGBA strip via lib/os_display_paint.aln for 1 or 3 active slots.
+(def- native-ref-strip-bytes ((three-slots bool)) -> str
+  (let* ((slots (if three-slots
+                  (list (disp/os-display-strip-slot 0 "AlienPic")
+                        (disp/os-display-strip-slot 1 "AlienFiles")
+                        (disp/os-display-strip-slot 2 "AlienTerm")
+                        (disp/os-display-strip-idle-slot 3))
+                  (list (disp/os-display-strip-slot 0 "AlienPic")
+                        (disp/os-display-strip-idle-slot 1)
+                        (disp/os-display-strip-idle-slot 2)
+                        (disp/os-display-strip-idle-slot 3))))
+         (st (disp/os-display-strip-normal "AlienPic" "app" slots (vec 6 1 1 2)))
+         (bv (paint/os-paint-strip-scratch 1280 40 st "12:00")))
+    (u8v-to-str bv 0 (u8-vec-len bv) (strbuf-new (u8-vec-len bv)))))
+
+;; Verify ELF64 AArch64 ET_REL header magic (\x7fELF, class=2, data=1, e_type=1 LE, e_machine=183 LE).
+(def- valid-a64-et-rel-p ((path str)) -> bool !fs-ro
   (if (not (sh/file-p path))
     nil
     (let ((b (read-file path)))
@@ -43,8 +76,18 @@
            (fx= (byte b 3) 70)
            (fx= (byte b 4) 2)
            (fx= (byte b 5) 1)
+           (fx= (byte b 16) 1)
+           (fx= (byte b 17) 0)
            (fx= (byte b 18) 183)
            (fx= (byte b 19) 0)))))
+
+;; True when every required symbol name appears in nm output out.
+(def- all-syms-in-p ((out str) (syms (list str))) -> bool
+  (cond
+    ((null syms) t)
+    ((fx>= (string-find out (cat " T " (car syms)) 0) 0)
+     (all-syms-in-p out (cdr syms)))
+    (t nil)))
 
 ;; Build the freestanding AArch64 leaf emitter binary into tmp-dir and return its path, or "" on failure.
 (def- build-a64-emitter ((tmp-dir str)) -> str (!fs-ro !fs !exec !io)
@@ -68,69 +111,144 @@
                         (str (at r 0)) " " (s/trim (cat (at r 1) (at r 2)))))
         ""))))
 
-;; Emit and verify AArch64 production leaves ELF64 + `--strict-unpriv` MIR check.
-(def- verify-a64-emission ((emit-exe str) (tmp-dir str)) -> bool (!fs-ro !fs !exec !io)
-  (let* ((raw-a64 (cat tmp-dir "/desktop_hw_leaves.a64.elf"))
+;; Group 1: Emit and verify AArch64 production ET_REL .o + all 11 exported symbols + `--strict-unpriv` MIR check.
+(def- verify-a64-emission ((emit-exe str) (tmp-dir str)) -> sym (!fs-ro !fs !exec !io)
+  (let* ((a64-obj (cat tmp-dir "/desktop_hw_leaves.a64.o"))
          (dump-a64 (cat tmp-dir "/desktop_hw_leaves.a64.airdump"))
          (r1 (sh/exec-timeout 60 nil
                (list emit-exe "--call" "xa-dhw-leaves-emit-a64"
-                     "--args" (cat "(\"" raw-a64 "\" \"" dump-a64 "\")"))
+                     "--args" (cat "(\"" a64-obj "\" \"" dump-a64 "\")"))
                ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-timeout 60 nil
                  (list "build/alien-ir-verify" "--strict-unpriv" "--air-file" dump-a64)
                  "")
                r1))
-         (hdr-ok (and (fx= (at r2 0) 0) (valid-a64-elf64-p raw-a64))))
-    (if hdr-ok
+         (rnm (if (and (fx= (at r2 0) 0) (sh/which "nm"))
+                (sh/exec-timeout 15 nil (list "nm" "--" a64-obj) "")
+                (vec 0 "" "")))
+         (syms '("dhw_aln_ptr_route" "dhw_aln_layer_allowed" "dhw_aln_burn_allowed"
+                 "dhw_aln_dag_acquire_ok" "dhw_aln_commit_check" "dhw_aln_app_fill_rect"
+                 "dhw_aln_app_blit" "dhw_aln_app_dim_blank" "dhw_aln_draw_text_app"
+                 "dhw_aln_paint_strip" "dhw_aln_verify_strip"))
+         (syms-ok (or (not (sh/which "nm"))
+                      (and (fx= (at rnm 0) 0) (all-syms-in-p (at rnm 1) syms))))
+         (ok (and (fx= (at r2 0) 0) (valid-a64-et-rel-p a64-obj) syms-ok)))
+    (if ok
       (progn
-        (print "[PASS] Group 1 (AArch64 ELF64 Emission & --strict-unpriv): 11/11 freestanding AAPCS64 leaves verified (EM_AARCH64=183, 0 const-pool)")
-        t)
+        (print "[PASS] Group 1 (AArch64 ET_REL Emission & --strict-unpriv): 11/11 global AAPCS64 leaves in ET_REL .o (e_type=1, EM_AARCH64=183, 0 const-pool)")
+        'pass)
       (progn
-        (print-err (cat "[FAIL] Group 1 (AArch64 ELF64 Emission): rc=" (str (at r2 0))
-                        " " (s/trim (cat (at r2 1) (at r2 2)))))
-        nil))))
+        (print-err (cat "[FAIL] Group 1 (AArch64 ET_REL Emission): rc=" (str (at r2 0))
+                        " syms_ok=" (str syms-ok) " " (s/trim (cat (at r2 1) (at r2 2)))))
+        'fail))))
 
-;; Emit and execute the AArch64 AAPCS64 parity harness under qemu-aarch64 (or print [SKIP] if absent).
-(def- run-a64-qemu-parity ((emit-exe str) (tmp-dir str)) -> i64 (!fs-ro !fs !exec !io)
-  (let* ((qemu (sh/which "qemu-aarch64")))
-    (if (not qemu)
-      (progn
-        (print "[SKIP] run_os_desktop_hw_a64_test: qemu-aarch64 not found")
-        0)
-      (let* ((font-bin (cat tmp-dir "/dhw_font.bin"))
-             (harn-elf (cat tmp-dir "/desktop_hw_a64_harness.elf"))
-             (_ (write-file font-bin (build-font-bytes 0 (strbuf-new 760))))
-             (r1 (sh/exec-timeout 60 nil
-                   (list emit-exe "--call" "xa-dhw-leaves-emit-a64-harness"
-                         "--args" (cat "(\"" harn-elf "\" \"" font-bin "\")"))
-                   ""))
-             (_ (if (fx= (at r1 0) 0)
-                  (sh/exec-timeout 10 nil (list "chmod" "+x" "--" harn-elf) "")
-                  (vec 1 "" "")))
-             (r2 (if (fx= (at r1 0) 0)
-                   (sh/exec-timeout 60 nil (list "qemu-aarch64" harn-elf) "")
-                   r1)))
-        (if (fx= (at r2 0) 0)
-          (progn
-            (print "[PASS] Group 2 (AArch64 qemu-aarch64 AAPCS64 Parity): x0..x5, sp%16=0, x19..x29 preserved, invalid-extents, neg-dst_x/wrap/overflow/clip/canary, CANONICAL-STRIP-V2=1105983313066077 & 1-bit tamper OK")
-            0)
-          (progn
-            (print-err (cat "[FAIL] Group 2 (AArch64 qemu-aarch64 Parity): exit=" (str (at r2 0))
-                            " " (s/trim (cat (at r2 1) (at r2 2)))))
-            1))))))
+;; Group 2: Execute AArch64 AAPCS64 parity harness under qemu-aarch64 & verify 204,800B Native byte-for-byte parity.
+(def- run-a64-qemu-parity ((emit-exe str) (tmp-dir str)) -> sym (!fs-ro !fs !exec !io)
+  (if (not (sh/which "qemu-aarch64"))
+    (progn
+      (print "[SKIP] Group 2 (AArch64 qemu-aarch64 AAPCS64 Parity): qemu-aarch64 not found")
+      'skip)
+    (let* ((font-bin (cat tmp-dir "/dhw_font.bin"))
+           (harn-elf (cat tmp-dir "/desktop_hw_a64_harness.elf"))
+           (out-bin (cat tmp-dir "/a64_strips.bin"))
+           (_ (write-file font-bin (build-font-bytes 0 (strbuf-new 760))))
+           (r1 (sh/exec-timeout 60 nil
+                 (list emit-exe "--call" "xa-dhw-leaves-emit-a64-harness"
+                       "--args" (cat "(\"" harn-elf "\" \"" font-bin "\")"))
+                 ""))
+           (_ (if (fx= (at r1 0) 0)
+                (sh/exec-timeout 10 nil (list "chmod" "+x" "--" harn-elf) "")
+                (vec 1 "" "")))
+           (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-timeout 60 nil
+                   (list "sh" "-c" (cat "qemu-aarch64 \"" harn-elf "\" > \"" out-bin "\""))
+                   "")
+                 r1))
+           (raw (if (fx= (at r2 0) 0) (read-file out-bin) ""))
+           (s1-a64 (if (fx= (len raw) 409600) (sub raw 0 204800) ""))
+           (s3-a64 (if (fx= (len raw) 409600) (sub raw 204800 409600) ""))
+           (s1-nat (if (fx= (len raw) 409600) (native-ref-strip-bytes nil) ""))
+           (s3-nat (if (fx= (len raw) 409600) (native-ref-strip-bytes t) ""))
+           (h1 (if (fx= (len s1-a64) 204800) (prof/os-ui-prof-bytes-to-hex (sha256 s1-a64)) ""))
+           (h3 (if (fx= (len s3-a64) 204800) (prof/os-ui-prof-bytes-to-hex (sha256 s3-a64)) ""))
+           (ok (and (fx= (at r2 0) 0)
+                    (fx= (len raw) 409600)
+                    (equal s1-a64 s1-nat)
+                    (equal h1 (CANON-STRIP-1-SHA256))
+                    (equal s3-a64 s3-nat)
+                    (equal h3 (CANON-STRIP-3-SHA256)))))
+      (if ok
+        (progn
+          (print "[PASS] Group 2 (AArch64 qemu-aarch64 AAPCS64 Parity): sp%16=0, 64-bit x19..x29, 6 guard canaries, 11 leaves, 204,800B CANONICAL-STRIP-V2 & 3-slot byte-exact Native parity OK")
+          'pass)
+        (progn
+          (print-err (cat "[FAIL] Group 2 (AArch64 qemu-aarch64 Parity): exit=" (str (at r2 0))
+                          " raw_len=" (str (len raw)) " h1=" h1 " h3=" h3 " " (s/trim (at r2 2))))
+          'fail)))))
 
-;; CLI entry point for AArch64 T3-HW freestanding leaf emission and AAPCS64 qemu-aarch64 parity tests.
+;; Group 3: Link emitted ET_REL desktop_hw_leaves.a64.o into a real AArch64 C caller when cross-CC & qemu are present.
+(def- run-a64-et-rel-cross-link ((tmp-dir str)) -> sym (!fs-ro !fs !exec !io)
+  (cond
+    ((not (sh/which "aarch64-linux-gnu-gcc"))
+     (progn
+       (print "[SKIP] Group 3 (AArch64 ET_REL C/asm Cross-Link): aarch64-linux-gnu-gcc not found")
+       'skip))
+    ((not (sh/which "qemu-aarch64"))
+     (progn
+       (print "[SKIP] Group 3 (AArch64 ET_REL C/asm Cross-Link): qemu-aarch64 not found")
+       'skip))
+    (t
+     (let* ((a64-obj (cat tmp-dir "/desktop_hw_leaves.a64.o"))
+            (csrc (cat tmp-dir "/a64_caller.c"))
+            (cexe (cat tmp-dir "/a64_caller"))
+            (_ (write-file csrc
+                 (cat "#include <stdint.h>\n"
+                      "extern int64_t dhw_aln_layer_allowed(int64_t,int64_t,int64_t,int64_t);\n"
+                      "extern int64_t dhw_aln_dag_acquire_ok(int64_t,int64_t,int64_t);\n"
+                      "extern int64_t dhw_aln_app_dim_blank(uint8_t*,uint64_t,int64_t);\n"
+                      "int main(void){\n"
+                      "  if(dhw_aln_layer_allowed(0,1,3,0)!=1)return 1;\n"
+                      "  if(dhw_aln_layer_allowed(0,4,3,0)!=0)return 2;\n"
+                      "  if(dhw_aln_dag_acquire_ok(1,0,7)!=1)return 3;\n"
+                      "  if(dhw_aln_dag_acquire_ok(7,0,1)!=0)return 4;\n"
+                      "  uint8_t tiny[16]={0};\n"
+                      "  if(dhw_aln_app_dim_blank(tiny,16,0)!=-1)return 5;\n"
+                      "  return 0;\n}\n")))
+            (rc (sh/exec-timeout 30 nil
+                  (list "aarch64-linux-gnu-gcc" "-O2" "-static" csrc a64-obj "-o" cexe) ""))
+            (rr (if (fx= (at rc 0) 0)
+                  (sh/exec-timeout 30 nil (list "qemu-aarch64" cexe) "")
+                  rc)))
+       (if (fx= (at rr 0) 0)
+         (progn
+           (print "[PASS] Group 3 (AArch64 ET_REL C/asm Cross-Link): desktop_hw_leaves.a64.o linked & executed cleanly")
+           'pass)
+         (progn
+           (print-err (cat "[FAIL] Group 3 (AArch64 ET_REL C/asm Cross-Link): rc=" (str (at rr 0))
+                           " " (s/trim (cat (at rr 1) (at rr 2)))))
+           'fail))))))
+
+;; Count occurrences of symbol want in list xs.
+(def- tally-sym ((xs (list sym)) (want sym)) -> i64
+  (if (null xs) 0 (fx+ (if (eq (car xs) want) 1 0) (tally-sym (cdr xs) want))))
+
+;; CLI entry point for AArch64 T3-HW freestanding leaf ET_REL emission and AAPCS64 qemu-aarch64 parity tests.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((mr (sh/exec-timeout 10 nil (list "mktemp" "-d" "/tmp/alien-dhw-a64-XXXXXX") ""))
          (tmp-dir (s/trim (at mr 1))))
     (if (or (not (fx= (at mr 0) 0)) (fx= (len tmp-dir) 0))
       (progn (print-err "[FAIL] run_os_desktop_hw_a64_test: mktemp -d failed") 1)
       (let* ((emit-exe (build-a64-emitter tmp-dir))
-             (ok1 (if (fx> (len emit-exe) 0) (verify-a64-emission emit-exe tmp-dir) nil))
-             (rc2 (if ok1 (run-a64-qemu-parity emit-exe tmp-dir) 1)))
+             (st1 (if (fx> (len emit-exe) 0) (verify-a64-emission emit-exe tmp-dir) 'fail))
+             (st2 (if (eq st1 'pass) (run-a64-qemu-parity emit-exe tmp-dir) 'fail))
+             (st3 (if (eq st1 'pass) (run-a64-et-rel-cross-link tmp-dir) 'fail))
+             (res (list st1 st2 st3))
+             (np (tally-sym res 'pass))
+             (nf (tally-sym res 'fail))
+             (ns (tally-sym res 'skip)))
         (progn
           (sh/exec-timeout 10 nil (list "rm" "-rf" "--" tmp-dir) "")
-          (if (and ok1 (fx= rc2 0))
-            (progn (print "DESKTOP-HW-A64-TEST SUMMARY: pass=2 fail=0 skip=0") 0)
-            1))))))
+          (print (cat "DESKTOP-HW-A64-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns)
+                      (if (and (fx= nf 0) (fx> ns 0)) " (PASSED-WITH-SKIPS)" "")))
+          (if (fx= nf 0) 0 1))))))

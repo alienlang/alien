@@ -350,6 +350,7 @@ static int init_tpm_state(const VmmOpts *o, TpmCrbState *tpm) {
 }
 
 int main(int argc, char **argv) {
+    (void)signal(SIGPIPE, SIG_IGN);
     VmmOpts o;
     if (parse_args(argc, argv, &o) != 0) {
         fprintf(stderr, "Usage: desktop_hw_vmm --kernel ELF [--scenario a|b|c|d|e|f|g|h] "
@@ -403,6 +404,8 @@ int main(int argc, char **argv) {
     size_t rgb_bytes = (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H * 3u;
     GpuState gpu;
     memset(&gpu, 0, sizeof gpu);
+    gpu.flush_sak_gen = 0xFFFFFFFFu;
+    gpu.lock_gen = 0xFFFFFFFFu;
     gpu.scanout_rgb = (uint8_t *)malloc(rgb_bytes);
     gpu.lock_rgb = o.lock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
     gpu.unlock_rgb = o.unlock_ppm ? (uint8_t *)malloc(rgb_bytes) : NULL;
@@ -421,10 +424,10 @@ int main(int argc, char **argv) {
     memset(&is, 0, sizeof is);
     int is_interactive = (o.interactive_sock != NULL || o.input_script != NULL);
     sigset_t alrm_set;
-    sigemptyset(&alrm_set);
-    sigaddset(&alrm_set, SIGALRM);
-
     int init_err = (!gpu.scanout_rgb || (o.lock_ppm && !gpu.lock_rgb) || (o.unlock_ppm && !gpu.unlock_rgb));
+    if (!init_err && (sigemptyset(&alrm_set) != 0 || sigaddset(&alrm_set, SIGALRM) != 0)) {
+        init_err = 1;
+    }
     if (!init_err && is_interactive) {
         if (ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) {
             fprintf(stderr, "desktop_hw_vmm: KVM_CAP_IMMEDIATE_EXIT unsupported\n");
@@ -433,25 +436,28 @@ int main(int argc, char **argv) {
             struct sigaction sa;
             memset(&sa, 0, sizeof sa);
             sa.sa_handler = dhw_sigalrm_noop;
-            sigemptyset(&sa.sa_mask);
-            sa.sa_flags = 0; /* No SA_RESTART */
-            if (sigaction(SIGALRM, &sa, NULL) != 0 ||
+            if (sigemptyset(&sa.sa_mask) != 0 ||
+                sigaction(SIGALRM, &sa, NULL) != 0 ||
                 pthread_sigmask(SIG_BLOCK, &alrm_set, NULL) != 0) {
                 init_err = 1;
             } else {
-                struct {
-                    struct kvm_signal_mask hdr;
-                    sigset_t mask;
-                } kmask;
-                memset(&kmask, 0, sizeof kmask);
-                kmask.hdr.len = 8u; /* Linux x86-64 sigset size = 8 bytes */
+                _Static_assert(offsetof(struct kvm_signal_mask, sigset) == sizeof(uint32_t),
+                               "kvm_signal_mask.sigset must start at offset 4");
+                uint8_t kmask_buf[sizeof(uint32_t) + 8u];
+                memset(kmask_buf, 0, sizeof kmask_buf);
+                uint32_t kmask_len = 8u; /* Linux x86-64 sigset size = 8 bytes */
+                memcpy(kmask_buf, &kmask_len, sizeof kmask_len);
                 sigset_t cur_mask;
-                pthread_sigmask(SIG_SETMASK, NULL, &cur_mask);
-                sigdelset(&cur_mask, SIGALRM);
-                memcpy(&kmask.mask, &cur_mask, 8u);
-                if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, &kmask.hdr) != 0) {
-                    fprintf(stderr, "desktop_hw_vmm: KVM_SET_SIGNAL_MASK failed: %s\n", strerror(errno));
+                if (sigemptyset(&cur_mask) != 0 ||
+                    pthread_sigmask(SIG_SETMASK, NULL, &cur_mask) != 0 ||
+                    sigdelset(&cur_mask, SIGALRM) != 0) {
                     init_err = 1;
+                } else {
+                    memcpy(kmask_buf + offsetof(struct kvm_signal_mask, sigset), &cur_mask, 8u);
+                    if (ioctl(vcpu_fd, KVM_SET_SIGNAL_MASK, kmask_buf) != 0) {
+                        fprintf(stderr, "desktop_hw_vmm: KVM_SET_SIGNAL_MASK failed: %s\n", strerror(errno));
+                        init_err = 1;
+                    }
                 }
             }
         }
@@ -500,6 +506,7 @@ int main(int argc, char **argv) {
         if (rrc != 0) {
             if (errno == EINTR) {
                 if (is.enabled) {
+                    ++is.eintr_count;
                     struct timespec zts = {0, 0};
                     while (sigtimedwait(&alrm_set, NULL, &zts) > 0) {}
                     run->immediate_exit = 0;
@@ -548,7 +555,9 @@ int main(int argc, char **argv) {
             else if (addr >= DHW_TPM_CRB_BASE && addr < DHW_TPM_CRB_BASE + DHW_TPM_CRB_SIZE)
                 mrc = handle_tpm_crb_mmio(&tpm, addr - DHW_TPM_CRB_BASE, run->mmio.is_write, &val);
             if (mrc != 0) {
-                fprintf(stderr, "desktop_hw_vmm: MMIO fault addr=0x%" PRIx64 " write=%u\n", addr, run->mmio.is_write);
+                if (!is.watchdog_tripped) {
+                    fprintf(stderr, "desktop_hw_vmm: MMIO fault addr=0x%" PRIx64 " write=%u\n", addr, run->mmio.is_write);
+                }
                 rc = 1; break;
             }
             if (!run->mmio.is_write) memcpy(run->mmio.data, &val, 4);

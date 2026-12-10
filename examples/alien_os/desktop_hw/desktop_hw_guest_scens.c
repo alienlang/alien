@@ -459,7 +459,7 @@ void run_guest_scenario_f(void) {
 }
 
 /* Scenario G: Live bare-metal Ring-0 execution of all 5 freestanding Alien-compiled decision leaves. */
-void run_guest_scenario_g(void) {
+void run_guest_scenario_g(uint32_t emit_canon_flush) {
     /* 1. Root 7 (dhw_aln_ptr_route): owner, display(strip), drop(unauth), drop(dead grab). */
     int64_t p_own[10]  = {1, 0, 0, 0, 0, 0, 1, 1, 1, 0};
     int64_t p_disp[10] = {1, 1, 0, 0, 0, 0, 1, 1, 1, 0};
@@ -510,7 +510,7 @@ void run_guest_scenario_g(void) {
     int64_t r_c4 = dhw_aln_commit_check((const uint8_t *)c_sink, sizeof(c_sink));
     int commit_ok = (r_c1 == 1 && r_c2 == 0 && r_c3 == 0 && r_c4 == 0);
 
-    int custody_ok = dhw_ring0_test_slice_custody();
+    int custody_ok = dhw_ring0_test_slice_custody(emit_canon_flush != 0u ? 1 : 0);
 
     uint32_t r3_commits = draw_unlocked_desktop_apps();
     draw_tcb_strip(0, "Keys: AlienPic", "app", idle_slots, "12:00");
@@ -597,7 +597,7 @@ void run_guest_scenario_h(uint32_t blk_op) {
 /* Scenario I: Trusted-VMM interactive fixture loop with generation-bound atomic CLAIM,
  * priority SAK latch, unconditional lock teardown, and publication-serialized FLUSH_SAK_GEN. */
 void run_guest_scenario_i(uint32_t interactive_flags) {
-    uint32_t guest_acked_sak_gen = mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_SAK_LATCH);
+    uint32_t guest_acked_sak_gen = 0u; /* Boot baseline: never adopt a pre-first-frame SAK as unlocked! */
     int locked = 0;
     int focus_dom = 6; /* 6=AlienPic, 3=AlienFiles */
     int launcher_open = 0;
@@ -605,16 +605,38 @@ void run_guest_scenario_i(uint32_t interactive_flags) {
     uint8_t pass_buf[64];
     size_t pass_len = 0;
     int pass_overflow = 0;
+    static const char *evf_label = "sunset.ppm  1280x800  EV-F KVM fixture";
 
-    /* Initial unlocked desktop frame. */
-    (void)draw_unlocked_desktop_apps();
-    draw_tcb_strip(0, "Keys: AlienPic", "app", idle_slots, "12:00");
-    mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_LAST_EV_SEQ, 0u);
-    mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_SAK_GEN, guest_acked_sak_gen);
-    gpu_commit(DHW_TAG_UNLOCKED_A);
+    /* Poll SAK latch BEFORE emitting the initial unlocked frame (Sol H1). */
+    uint32_t boot_sak = mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_SAK_LATCH);
+    if (boot_sak != guest_acked_sak_gen) {
+        if ((interactive_flags & DHW_IFLAG_SPIN_ON_SAK) != 0u) {
+            for (;;) __asm__ volatile("pause" : : : "memory");
+        }
+        focus_dom = 0;
+        launcher_open = 0;
+        cur_x = 0;
+        cur_y = 0;
+        secure_zero(pass_buf, sizeof pass_buf);
+        pass_len = 0;
+        pass_overflow = 0;
+        locked = 1;
+        (void)blank_app_region_100pct();
+        draw_tcb_strip(1, "Secure: Unlock", "AlienOS Display for AlienOS Display", idle_slots, "12:01");
+        guest_acked_sak_gen = boot_sak;
+        mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_LOCK_GEN, boot_sak);
+        gpu_commit(DHW_TAG_LOCKED_C);
+    } else {
+        /* Initial unlocked desktop frame (labeled EV-F KVM fixture). */
+        (void)draw_unlocked_desktop_apps_labeled(evf_label);
+        draw_tcb_strip(0, "Keys: AlienPic", "app", idle_slots, "12:00");
+        mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_LAST_EV_SEQ, 0u);
+        mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_SAK_GEN, guest_acked_sak_gen);
+        gpu_commit(DHW_TAG_UNLOCKED_A);
+    }
 
     for (;;) {
-        /* 1. Priority SAK latch check BEFORE claiming any ordinary FIFO event. */
+        /* 1. Priority SAK latch check BEFORE claiming any ordinary FIFO event or timer redraw. */
         uint32_t pre_sak = mmio_r32(DHW_INP_MMIO_BASE + DHW_INP_REG_SAK_LATCH);
         if (pre_sak != guest_acked_sak_gen) {
             if ((interactive_flags & DHW_IFLAG_SPIN_ON_SAK) != 0u) {
@@ -635,6 +657,18 @@ void run_guest_scenario_i(uint32_t interactive_flags) {
             guest_acked_sak_gen = pre_sak;
             mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_LOCK_GEN, pre_sak);
             gpu_commit(DHW_TAG_LOCKED_C);
+            continue;
+        }
+
+        /* 1b. Timer-driven ordinary redraw with NO claimed input event (ev_seq == 0, FLUSH_SAK_GEN = guest_acked_sak_gen). */
+        if (mmio_r32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_TIMER_TICK) != 0u) {
+            if (!locked) {
+                draw_tcb_strip(0, (focus_dom == 3) ? "Keys: AlienFiles" : "Keys: AlienPic",
+                               launcher_open ? "launcher" : "app", idle_slots, "12:02");
+                mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_LAST_EV_SEQ, 0u);
+                mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_SAK_GEN, guest_acked_sak_gen);
+                gpu_commit(DHW_TAG_UNLOCKED_A);
+            }
             continue;
         }
 
@@ -668,17 +702,6 @@ void run_guest_scenario_i(uint32_t interactive_flags) {
             mmio_w32(DHW_INP_MMIO_BASE + DHW_INP_REG_ROUTE_COMMIT, ev_sak_gen);
             continue;
         }
-        /* Timer/animation ordinary redraw (always pairs FLUSH_SAK_GEN = guest_acked_sak_gen). */
-        if (ev_type == DHW_EV_KEY && ev_code == DHW_KEY_TAB) {
-            if (!locked) {
-                draw_tcb_strip(0, (focus_dom == 3) ? "Keys: AlienFiles" : "Keys: AlienPic",
-                               launcher_open ? "launcher" : "app", idle_slots, "12:02");
-                mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_LAST_EV_SEQ, ev_seq);
-                mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_SAK_GEN, guest_acked_sak_gen);
-                gpu_commit(DHW_TAG_UNLOCKED_A);
-            }
-            continue;
-        }
 
         if (locked) {
             if (ev_type == DHW_EV_CHAR && ev_val == 1u) {
@@ -696,7 +719,7 @@ void run_guest_scenario_i(uint32_t interactive_flags) {
                     locked = 0;
                     focus_dom = 6;
                     launcher_open = 0;
-                    (void)draw_unlocked_desktop_apps();
+                    (void)draw_unlocked_desktop_apps_labeled(evf_label);
                     draw_tcb_strip(0, "Keys: AlienPic", "app", idle_slots, "12:02");
                     mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_LAST_EV_SEQ, ev_seq);
                     mmio_w32(DHW_GPU_MMIO_BASE + DHW_GPU_REG_FLUSH_SAK_GEN, guest_acked_sak_gen);
