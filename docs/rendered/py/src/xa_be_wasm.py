@@ -3667,7 +3667,10 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
                                                                                                                                 lambda __th_16:
                                                                                                                                     (
                                                                                                                                         lambda __th_17:
-                                                                                                                                            xa_be_wasm_mput("nursery", (nursery_bytes if numberp(nursery_bytes) else 4194304), __th_17)
+                                                                                                                                            (
+                                                                                                                                                lambda __th_18:
+                                                                                                                                                    xa_be_wasm_mput("nursery", (nursery_bytes if numberp(nursery_bytes) else 4194304), __th_18)
+                                                                                                                                            )(xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_17))
                                                                                                                                     )(xa_be_wasm_mput("wo", nth(8, td), __th_16))
                                                                                                                             )(xa_be_wasm_mput("flm-any", fn_lbl_map, __th_15))
                                                                                                                     )(xa_be_wasm_mput("typelist", [[None, None], [[126, 127, 127], [126]]], __th_14))
@@ -3729,9 +3732,9 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
                     xa_be_wasm_mput("data-lbls", dlbls2, __th_2)
             )(xa_be_wasm_mput("lbl2name", lbl2, __th_1))
     )(head(r5))
-    cu = xa_be_wasm_compile_fns(ufns, data_map, fn_lbl_map, None, mc1, None)
-    cr = xa_be_wasm_compile_fns(rfns, rt_dm, rt_lbl_map, True, tail(cu), None)
-    co = xa_be_wasm_compile_fns(own_fns, rt_dm, rt_lbl_map, True, tail(cr), None)
+    cu = xa_be_wasm_compile_fns_par(ufns, data_map, fn_lbl_map, None, mc1)
+    cr = xa_be_wasm_compile_fns_par(rfns, rt_dm, rt_lbl_map, True, tail(cu))
+    co = xa_be_wasm_compile_fns_par(own_fns, rt_dm, rt_lbl_map, True, tail(cr))
     mc2 = tail(co)
     stubs = xa_be_wasm_stub_recs(stub_specs, mc2, None)
     gi = xa_be_wasm_gen_init_program_diet(
@@ -3782,7 +3785,7 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
     _vstubs = xa_be_wasm_verify_live_stubs(stub_specs, live_seen, mc4)
     thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None)
     all_recs = xa_append_fast(pre_recs, thunks)
-    fin = xa_be_wasm_finish_funcs_live(all_recs, nimp, thunk_base, live_seen, amap, mc4, None, None)
+    fin = xa_be_wasm_finish_funcs_live_par(all_recs, nimp, thunk_base, live_seen, amap, mc4)
     mc5 = nth(1, fin)
     imp_r = xa_be_wasm_import_types(imports, mc5, None)
     mc6 = tail(imp_r)

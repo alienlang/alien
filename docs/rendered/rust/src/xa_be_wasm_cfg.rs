@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 118 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2816,6 +2816,688 @@ pub fn xa_be_wasm_p4_selftest_cli() -> Val {
         0
     } else {
         panic!("{}", concat("p4 shadow-cap guard did not fail closed: ", format_sexp(vec![r_cmp, r_def])));
+    }
+}
+
+/// Scan NUL-separated `/proc/self/environ` buffer `buf` for `key` (including `=`) and return its value or nil.
+// local
+fn xa_be_wasm_env_find(buf: Val, pos: Val, n: Val, key: Val, klen: Val) -> Val {
+    if (pos >= n) {
+        None
+    } else {
+        let z = string_find(buf, bytes_byte(0), pos);
+        let end = (if (z < 0) { n } else { z });
+        if ((al_wrap((end - pos)) >= klen) && al_truthy(&(string_eq_at(buf, pos, key)))) {
+            (&buf[al_wrap((pos + klen))..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            xa_be_wasm_env_find(buf, al_wrap((end + 1)), n, key, klen)
+        }
+    }
+}
+
+/// Parse a non-empty decimal integer from string `s`, returning -1 on any non-digit.
+// local
+fn xa_be_wasm_parse_u64_pos(s: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        if (n == 0) {
+            -1
+        } else {
+            acc
+        }
+    } else {
+        let c = al_at(s, i);
+        if ((c >= 48) && (c <= 57)) {
+            xa_be_wasm_parse_u64_pos(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
+        } else {
+            -1
+        }
+    }
+}
+
+/// Read `ALIEN_PAR_WORKERS` from `/proc/self/environ` without forking: 0=auto, 1=sequential, 2..64=explicit.
+// !caps: (!fs-ro !try)
+pub fn xa_be_wasm_read_par_workers() -> Val {
+    let pr = xa_try(
+        (|| {
+            read_file("/proc/self/environ")
+        })
+    );
+    if (!(al_eq(al_at(pr, 0), sym("ok")) && stringp(al_at(pr, 1)))) {
+        0
+    } else {
+        let buf = al_at(pr, 1);
+        let v = xa_be_wasm_env_find(buf, 0, buf.len(), "ALIEN_PAR_WORKERS=", 18);
+        if (v.is_none() || (v.len() == 0)) {
+            0
+        } else {
+            let n = xa_be_wasm_parse_u64_pos(v, 0, v.len(), 0);
+            if (n < 1) {
+                0
+            } else if (n > 64) {
+                64
+            } else {
+                n
+            }
+        }
+    }
+}
+
+/// Choose parallel worker count for `n` Wasm32 work items honoring `par-workers` in `mc`.
+// local
+fn xa_be_wasm_choose_workers(n: Val, mc: Val) -> Val {
+    let w = mc.get("par-workers");
+    if (numberp(w) && (w == 1)) {
+        1
+    } else if (numberp(w) && (w >= 2)) {
+        if (w < n) {
+            w
+        } else {
+            n
+        }
+    } else {
+        xa_air_choose_nchunks(n, None)
+    }
+}
+
+/// Pre-intern one AIR operand into `mc` so parallel workers share read-only constant tables.
+// local
+fn xa_be_wasm_preintern_op(op: Val, boxed: Val, dm: Val, rt_p: Val, mc: Val) -> Val {
+    let tag = xa_air_v_op_tag(op);
+    let a1 = xa_air_v_op_arg1(op);
+    if (al_eq(tag, sym("imm-i")) && al_truthy(&(boxed)) && (!al_truthy(&(xa_be_a64_fixnum_fits(a1))))) {
+        tail(xa_be_wasm_int_val(a1, mc, None))
+    } else if (al_eq(tag, sym("imm-f")) && al_truthy(&(boxed))) {
+        tail(xa_be_wasm_static_f64_box(xa_be_wasm_fbits(a1), mc, None))
+    } else if al_eq(tag, sym("imm-sym")) {
+        tail(xa_be_wasm_sym_const(a1.to_string(), mc, None))
+    } else if al_eq(tag, sym("imm-str")) {
+        tail(xa_be_wasm_str_const(a1, mc, None))
+    } else if al_eq(tag, sym("imm-data")) {
+        let entry = (if dm.is_none() { None } else { dm.get(a1) });
+        if entry.is_none() {
+            mc
+        } else {
+            let k = nth(0, entry);
+            if ((k == "u8-vec") || (k == "i32-vec") || (k == "i64-vec")) {
+                mc
+            } else {
+                tail(xa_be_wasm_data_const(a1, boxed, map_put(map_put(HashMap::new(), "dm", dm), "rt-p", rt_p), mc, None))
+            }
+        }
+    } else {
+        mc
+    }
+}
+
+/// Pre-intern a list of AIR operands into `mc`.
+// local
+fn xa_be_wasm_preintern_ops(ops: Val, boxed: Val, dm: Val, rt_p: Val, mc: Val) -> Val {
+    if ops.is_none() {
+        mc
+    } else {
+        xa_be_wasm_preintern_ops(tail(ops), boxed, dm, rt_p, xa_be_wasm_preintern_op(head(ops), boxed, dm, rt_p, mc))
+    }
+}
+
+/// Pre-intern constant operands of block instructions `i..n-1` into `mc`.
+// local
+fn xa_be_wasm_preintern_insts(insts: Val, i: Val, n: Val, dm: Val, rt_p: Val, mc: Val) -> Val {
+    if (i >= n) {
+        mc
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let boxed = ((op == "h.const") || (op == "h.box"));
+        xa_be_wasm_preintern_insts(insts, al_wrap((i + 1)), n, dm, rt_p, xa_be_wasm_preintern_ops(xa_air_inst_args(ins), boxed, dm, rt_p, mc))
+    }
+}
+
+/// Pre-intern constant operands across blocks `bi..nb-1` of one function into `mc`.
+// local
+fn xa_be_wasm_preintern_blks(blks: Val, bi: Val, nb: Val, dm: Val, rt_p: Val, mc: Val) -> Val {
+    if (bi >= nb) {
+        mc
+    } else {
+        let b = xa_air_v_blk_at(blks, bi);
+        let insts = xa_air_blk_insts(b);
+        let mc1 = xa_be_wasm_preintern_insts(insts, 0, xa_air_v_ninsts(insts), dm, rt_p, mc);
+        let tm = xa_air_blk_term(b);
+        let mc2 = if tm.is_none() {
+            mc1
+        } else {
+            xa_be_wasm_preintern_ops(xa_air_term_args(tm), None, dm, rt_p, mc1)
+        };
+        xa_be_wasm_preintern_blks(blks, al_wrap((bi + 1)), nb, dm, rt_p, mc2)
+    }
+}
+
+/// Deterministically pre-intern constant operands across `fns` in module order before parallel lowering.
+// local
+fn xa_be_wasm_preintern_fns(fns: Val, dm: Val, rt_p: Val, mc: Val) -> Val {
+    if fns.is_none() {
+        mc
+    } else {
+        let blks = xa_air_fn_blocks(head(fns));
+        xa_be_wasm_preintern_fns(tail(fns), dm, rt_p, xa_be_wasm_preintern_blks(blks, 0, xa_air_v_nblks(blks), dm, rt_p, mc))
+    }
+}
+
+/// Worker inner loop compiling one LPT bucket of `(idx . fn)` pairs against read-only `mc`.
+// local
+fn xa_be_wasm_par_compile_loop(items: Val, dm: Val, flm: Val, rt_p: Val, mc: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        let r = xa_be_wasm_compile_fn(tail(it), dm, flm, rt_p, mc);
+        xa_be_wasm_par_compile_loop(tail(items), dm, flm, rt_p, mc, cons(cons(head(it), (if al_eq(tail(r), mc) { head(r) } else { None })), acc))
+    }
+}
+
+/// `pmap-vec` worker compiling one LPT chunk of AIR functions into Wasm records.
+pub fn xa_be_wasm_par_compile_chunk(task: Val) -> Val {
+    let sh = tail(task);
+    xa_be_wasm_par_compile_loop(head(task), nth(0, sh), nth(1, sh), nth(2, sh), nth(3, sh), None)
+}
+
+/// Collect non-empty index-sorted chunk result lists from a `pmap-vec` output vector.
+// local
+fn xa_be_wasm_par_collect_runs(res_vec: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let ps = al_vec_ref(res_vec, i);
+        xa_be_wasm_par_collect_runs(res_vec, al_wrap((i + 1)), n, (if ps.is_none() { acc } else { cons(ps, acc) }))
+    }
+}
+
+/// Reassemble compiled records in `0..n-1` order, recompiling any rare `mc`-mutating function sequentially.
+// local
+fn xa_be_wasm_par_merge_compile(pairs: Val, fns_vec: Val, dm: Val, flm: Val, rt_p: Val, mc: Val, acc: Val) -> Val {
+    if pairs.is_none() {
+        cons(acc, mc)
+    } else {
+        let p = head(pairs);
+        let rec = tail(p);
+        if (!rec.is_none()) {
+            xa_be_wasm_par_merge_compile(tail(pairs), fns_vec, dm, flm, rt_p, mc, cons(rec, acc))
+        } else {
+            let r = xa_be_wasm_compile_fn(al_vec_ref(fns_vec, head(p)), dm, flm, rt_p, mc);
+            xa_be_wasm_par_merge_compile(tail(pairs), fns_vec, dm, flm, rt_p, tail(r), cons(head(r), acc))
+        }
+    }
+}
+
+/// Compile AIR functions to Wasm records using deterministic LPT `pmap-vec` waves when large enough.
+pub fn xa_be_wasm_compile_fns_par(fns: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val {
+    if fns.is_none() {
+        cons(None, mc)
+    } else {
+        let tg = xa_air_opt_par_tag_all(fns, 0, None, 0);
+        let n = nth(1, tg);
+        let tw = nth(2, tg);
+        if ((n < 16) || (tw < 160)) {
+            xa_be_wasm_compile_fns(fns, dm, flm, rt_p, mc, None)
+        } else {
+            let mc1 = xa_be_wasm_preintern_fns(fns, dm, rt_p, mc);
+            let nw = xa_be_wasm_choose_workers(n, mc1);
+            if (nw <= 1) {
+                xa_be_wasm_compile_fns(fns, dm, flm, rt_p, mc1, None)
+            } else {
+                let buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), nw);
+                let tasks = xa_air_opt_par_mk_tasks(buckets, vec![dm, flm, rt_p, mc1], None);
+                let res_vec = pmap_vec(xa_be_wasm_par_compile_chunk, tasks);
+                let merged = xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, 0, res_vec.len(), None));
+                xa_be_wasm_par_merge_compile(merged, xa_air_list_to_vec(fns), dm, flm, rt_p, mc1, None)
+            }
+        }
+    }
+}
+
+/// Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`.
+// local
+fn xa_be_wasm_peep_dead_rw(xs: Val, np: Val, gc: Val, sc: Val, tc: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(head(xs)) {
+        xa_be_wasm_peep_dead_rw(tail(xs), np, gc, sc, tc, cons(head(xs), acc))
+    } else if (head(xs) == 33) {
+        let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+        let idx = head(r1);
+        let rest = tail(r1);
+        if ((idx >= np) && gc.get(idx).is_none() && tc.get(idx).is_none()) {
+            xa_be_wasm_peep_dead_rw(rest, np, gc, sc, tc, cons(26, acc))
+        } else if ((idx >= np) && (sc.get(idx) == 1) && (gc.get(idx) == 1) && tc.get(idx).is_none()) {
+            let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+            let rest2 = head(sk);
+            if (pairp(rest2) && (!pairp(head(rest2))) && (head(rest2) == 32)) {
+                let r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1);
+                if (head(r2) == idx) {
+                    xa_be_wasm_peep_dead_rw(tail(r2), np, gc, sc, tc, tail(sk))
+                } else {
+                    let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
+                    xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+                }
+            } else {
+                let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
+                xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+            }
+        } else {
+            let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
+            xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+        }
+    } else {
+        let cp = xa_obj_wasm_pp_copy_imm(head(xs), tail(xs), cons(head(xs), acc));
+        xa_be_wasm_peep_dead_rw(head(cp), np, gc, sc, tc, tail(cp))
+    }
+}
+
+/// True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
+// local
+fn xa_be_wasm_peep_pure_push_p(op: Val) -> Val {
+    ((op == 32) || ((op == 35) || ((op >= 65) && (op <= 68))))
+}
+
+/// Match `i32.const 0` (`65 0`) followed (across `(dbg src)`) by `i32.eq`, identity binop, `i32.ne+(br_if|if)`, or `drop`.
+// local
+fn xa_be_wasm_peep_i32z(rest: Val, acc: Val) -> Val {
+    let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+    let r = head(sk);
+    if (!(pairp(r) && (!pairp(head(r))))) {
+        None
+    } else {
+        let op2 = head(r);
+        if (op2 == 70) {
+            cons(tail(r), cons(69, tail(sk)))
+        } else if ((op2 == 106) || (op2 == 107) || (op2 == 114) || (op2 == 115) || (op2 == 26)) {
+            cons(tail(r), tail(sk))
+        } else if (op2 == 71) {
+            let sk2 = xa_obj_wasm_pp_skip_dbg(tail(r), tail(sk));
+            let r2 = head(sk2);
+            if (pairp(r2) && (!pairp(head(r2))) && ((head(r2) == 13) || (head(r2) == 4))) {
+                cons(r2, tail(sk2))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`, identity binop, or `drop`.
+// local
+fn xa_be_wasm_peep_i64z(rest: Val, acc: Val) -> Val {
+    let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+    let r = head(sk);
+    if (!(pairp(r) && (!pairp(head(r))))) {
+        None
+    } else {
+        let op2 = head(r);
+        if (op2 == 81) {
+            cons(tail(r), cons(80, tail(sk)))
+        } else if ((op2 == 124) || (op2 == 125) || (op2 == 132) || (op2 == 133) || (op2 == 26)) {
+            cons(tail(r), tail(sk))
+        } else {
+            None
+        }
+    }
+}
+
+/// Match `i32.eqz; i32.eqz` followed (across `(dbg src)`) by `br_if` or `if`.
+// local
+fn xa_be_wasm_peep_eqz2(rest: Val, acc: Val) -> Val {
+    let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+    let r = head(sk);
+    if (!(pairp(r) && (!pairp(head(r))) && (head(r) == 69))) {
+        None
+    } else {
+        let sk2 = xa_obj_wasm_pp_skip_dbg(tail(r), tail(sk));
+        let r2 = head(sk2);
+        if (pairp(r2) && (!pairp(head(r2))) && ((head(r2) == 13) || (head(r2) == 4))) {
+            cons(r2, tail(sk2))
+        } else {
+            None
+        }
+    }
+}
+
+/// Pass 2 of bytecode peephole: fold zero comparisons, identity ops, double-eqz branches, `nop`, and pure-push+`drop`.
+// local
+fn xa_be_wasm_peep_bytes(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else if pairp(head(xs)) {
+        xa_be_wasm_peep_bytes(tail(xs), cons(head(xs), acc))
+    } else if (head(xs) == 1) {
+        xa_be_wasm_peep_bytes(tail(xs), acc)
+    } else {
+        let op = head(xs);
+        let rest = tail(xs);
+        let m = (if ((op == 65) && pairp(rest) && (!pairp(head(rest))) && (head(rest) == 0)) { xa_be_wasm_peep_i32z(tail(rest), acc) } else { (if ((op == 66) && pairp(rest) && (!pairp(head(rest))) && (head(rest) == 0)) { xa_be_wasm_peep_i64z(tail(rest), acc) } else { (if (op == 69) { xa_be_wasm_peep_eqz2(rest, acc) } else { None }) }) });
+        if (!m.is_none()) {
+            xa_be_wasm_peep_bytes(head(m), tail(m))
+        } else if al_truthy(&(xa_be_wasm_peep_pure_push_p(op))) {
+            let after = head(xa_obj_wasm_pp_copy_imm(op, rest, None));
+            let sk = xa_obj_wasm_pp_skip_dbg(after, acc);
+            let r = head(sk);
+            if (pairp(r) && (!pairp(head(r))) && (head(r) == 26)) {
+                xa_be_wasm_peep_bytes(tail(r), tail(sk))
+            } else {
+                let cp = xa_obj_wasm_pp_copy_imm(op, rest, cons(op, acc));
+                xa_be_wasm_peep_bytes(head(cp), tail(cp))
+            }
+        } else {
+            let cp = xa_obj_wasm_pp_copy_imm(op, rest, cons(op, acc));
+            xa_be_wasm_peep_bytes(head(cp), tail(cp))
+        }
+    }
+}
+
+/// Run sound post-lowering bytecode peepholes on a resolved forward Wasm body, preserving `(dbg src)` markers.
+pub fn xa_be_wasm_peep_opt(body: Val, np: Val) -> Val {
+    let cnt = xa_be_wasm_peep_count(body, HashMap::new(), HashMap::new(), HashMap::new());
+    let b1 = xa_be_wasm_peep_dead_rw(body, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), None);
+    xa_be_wasm_peep_bytes(b1, None)
+}
+
+/// Map local index `idx + k` -> valtype from declared local type list `locals`.
+// local
+fn xa_be_wasm_clr_lvt_map(locals: Val, idx: Val, m: Val) -> Val {
+    if locals.is_none() {
+        m
+    } else {
+        xa_be_wasm_clr_lvt_map(tail(locals), al_wrap((idx + 1)), map_put(m, idx, head(locals)))
+    }
+}
+
+/// Lowest common ancestor of two control-region IDs `a` and `b` using parent map `par` and depth map `dep`.
+// local
+fn xa_be_wasm_clr_lca(a: Val, b: Val, par: Val, dep: Val) -> Val {
+    if (a == b) {
+        a
+    } else if (dep.get(a) > dep.get(b)) {
+        xa_be_wasm_clr_lca(par.get(a), b, par, dep)
+    } else if (dep.get(b) > dep.get(a)) {
+        xa_be_wasm_clr_lca(a, par.get(b), par, dep)
+    } else {
+        xa_be_wasm_clr_lca(par.get(a), par.get(b), par, dep)
+    }
+}
+
+/// Record one `(loc op v)` access at `pos` inside region `cur-rid` into local-info map `linfo`.
+// local
+fn xa_be_wasm_clr_touch(v: Val, op: Val, pos: Val, cur_rid: Val, par: Val, dep: Val, linfo: Val) -> Val {
+    let is_w = ((op == 33) || (op == 34));
+    let prev = linfo.get(v);
+    if prev.is_none() {
+        map_put(linfo, v, vec![pos, pos, is_w, cur_rid, cur_rid])
+    } else {
+        map_put(linfo, v, vec![
+            nth(0, prev),
+            pos,
+            nth(2, prev),
+            nth(3, prev),
+            xa_be_wasm_clr_lca(nth(4, prev), cur_rid, par, dep)
+        ])
+    }
+}
+
+/// Scan forward post-`pp-body-rw` stream for loop `[start, end]` spans and per-local region/lifetime records.
+// local
+fn xa_be_wasm_clr_scan(xs: Val, np: Val, pos: Val, stk: Val, next_rid: Val, par: Val, dep: Val, loops: Val, linfo: Val) -> Val {
+    if xs.is_none() {
+        cons(loops, linfo)
+    } else {
+        let x = head(xs);
+        if pairp(x) {
+            if al_eq(head(x), sym("dbg")) {
+                xa_be_wasm_clr_scan(tail(xs), np, pos, stk, next_rid, par, dep, loops, linfo)
+            } else if al_eq(head(x), sym("loc")) {
+                let v = nth(2, x);
+                let li2 = if (v >= np) {
+                    xa_be_wasm_clr_touch(v, nth(1, x), pos, nth(0, head(stk)), par, dep, linfo)
+                } else {
+                    linfo
+                };
+                xa_be_wasm_clr_scan(tail(xs), np, al_wrap((pos + 1)), stk, next_rid, par, dep, loops, li2)
+            } else {
+                xa_be_wasm_clr_scan(tail(xs), np, al_wrap((pos + 1)), stk, next_rid, par, dep, loops, linfo)
+            }
+        } else {
+            let rest = head(xa_obj_wasm_pp_copy_imm(x, tail(xs), None));
+            if ((x == 2) || (x == 4) || (x == 6)) {
+                let prid = nth(0, head(stk));
+                xa_be_wasm_clr_scan(rest, np, al_wrap((pos + 1)), cons(vec![next_rid, 0, -1], stk), al_wrap((next_rid + 1)), map_put(par, next_rid, prid), map_put(dep, next_rid, al_wrap((dep.get(prid) + 1))), loops, linfo)
+            } else if (x == 3) {
+                let prid = nth(0, head(stk));
+                xa_be_wasm_clr_scan(rest, np, al_wrap((pos + 1)), cons(vec![next_rid, 1, pos], stk), al_wrap((next_rid + 1)), map_put(par, next_rid, prid), map_put(dep, next_rid, al_wrap((dep.get(prid) + 1))), loops, linfo)
+            } else if ((x == 5) || (x == 7) || (x == 25)) {
+                let stk1 = (if tail(stk).is_none() { stk } else { tail(stk) });
+                let prid = nth(0, head(stk1));
+                xa_be_wasm_clr_scan(rest, np, al_wrap((pos + 1)), cons(vec![next_rid, 0, -1], stk1), al_wrap((next_rid + 1)), map_put(par, next_rid, prid), map_put(dep, next_rid, al_wrap((dep.get(prid) + 1))), loops, linfo)
+            } else if (x == 11) {
+                let top = head(stk);
+                let loops2 = (if (nth(1, top) == 1) { cons(cons(nth(2, top), pos), loops) } else { loops });
+                let stk1 = (if tail(stk).is_none() { stk } else { tail(stk) });
+                xa_be_wasm_clr_scan(rest, np, al_wrap((pos + 1)), stk1, next_rid, par, dep, loops2, linfo)
+            } else {
+                xa_be_wasm_clr_scan(rest, np, al_wrap((pos + 1)), stk, next_rid, par, dep, loops, linfo)
+            }
+        }
+    }
+}
+
+/// Extend interval end `e` past every loop `(ls . le)` that the live range enters from before `ls`.
+// local
+fn xa_be_wasm_clr_ext_loops(loops: Val, s: Val, e: Val) -> Val {
+    if loops.is_none() {
+        e
+    } else {
+        let lp = head(loops);
+        let ls = head(lp);
+        let le = tail(lp);
+        let e2 = (if ((s < ls) && (e >= ls) && (le > e)) { le } else { e });
+        xa_be_wasm_clr_ext_loops(tail(loops), s, e2)
+    }
+}
+
+/// Group conservative `(sort-key . (s v e))` live intervals by valtype.
+// local
+fn xa_be_wasm_clr_group_ivs(ks: Val, linfo: Val, loops: Val, lvt: Val, by_vt: Val) -> Val {
+    if ks.is_none() {
+        by_vt
+    } else {
+        let v = head(ks);
+        let info = linfo.get(v);
+        let vt = lvt.get(v);
+        if vt.is_none() {
+            xa_be_wasm_clr_group_ivs(tail(ks), linfo, loops, lvt, by_vt)
+        } else {
+            let dom = (if al_truthy(&(nth(2, info))) { (nth(3, info) == nth(4, info)) } else { None });
+            let s = (if al_truthy(&(dom)) { nth(0, info) } else { -1 });
+            let e = xa_be_wasm_clr_ext_loops(loops, s, nth(1, info));
+            let key = al_wrap((al_wrap((al_wrap((s + 1)) * 1048576)) + v));
+            let cur = by_vt.get(vt);
+            xa_be_wasm_clr_group_ivs(tail(ks), linfo, loops, lvt, map_put(by_vt, vt, cons(cons(key, vec![s, v, e]), cur)))
+        }
+    }
+}
+
+/// Find first color bucket with `end < s` to reuse, or open a new bucket for `v`. Returns `(color . new-buckets)`.
+// local
+fn xa_be_wasm_clr_alloc_one(s: Val, v: Val, e: Val, buckets: Val, prev: Val) -> Val {
+    if buckets.is_none() {
+        cons(v, xa_rev_prepend(prev, vec![cons(e, v)]))
+    } else {
+        let b = head(buckets);
+        if (head(b) < s) {
+            cons(tail(b), xa_rev_prepend(prev, cons(cons(e, tail(b)), tail(buckets))))
+        } else {
+            xa_be_wasm_clr_alloc_one(s, v, e, tail(buckets), cons(b, prev))
+        }
+    }
+}
+
+/// Greedy linear-scan local coloring for one valtype's start-sorted interval list.
+// local
+fn xa_be_wasm_clr_assign_vt(ivs: Val, buckets: Val, cmap: Val, changed: Val) -> Val {
+    if ivs.is_none() {
+        cons(cmap, changed)
+    } else {
+        let iv = tail(head(ivs));
+        let s = nth(0, iv);
+        let v = nth(1, iv);
+        let e = nth(2, iv);
+        let al = xa_be_wasm_clr_alloc_one(s, v, e, buckets, None);
+        let c = head(al);
+        xa_be_wasm_clr_assign_vt(tail(ivs), tail(al), map_put(cmap, v, c), (if al_truthy(&(changed)) { changed } else { (!(c == v)) }))
+    }
+}
+
+/// Run linear-scan local coloring across all Wasm valtypes.
+// local
+fn xa_be_wasm_clr_assign_all(vts: Val, by_vt: Val, cmap: Val, changed: Val) -> Val {
+    if vts.is_none() {
+        cons(cmap, changed)
+    } else {
+        let ivs = by_vt.get(head(vts));
+        if (ivs.is_none() || tail(ivs).is_none()) {
+            xa_be_wasm_clr_assign_all(tail(vts), by_vt, cmap, changed)
+        } else {
+            let r = xa_be_wasm_clr_assign_vt(xa_air_ra_sort_car(ivs), None, cmap, changed);
+            xa_be_wasm_clr_assign_all(tail(vts), by_vt, head(r), tail(r))
+        }
+    }
+}
+
+/// Rewrite `(loc op v)` placeholders in `rev` through color map `cmap`, keeping parameter indices unchanged.
+// local
+fn xa_be_wasm_clr_rewrite(rev: Val, np: Val, cmap: Val, acc: Val) -> Val {
+    if rev.is_none() {
+        reverse(acc)
+    } else {
+        let x = head(rev);
+        if (pairp(x) && al_eq(head(x), sym("loc")) && (nth(2, x) >= np)) {
+            let c = cmap.get(nth(2, x));
+            xa_be_wasm_clr_rewrite(tail(rev), np, cmap, cons((if c.is_none() { x } else { vec![sym("loc"), nth(1, x), c] }), acc))
+        } else {
+            xa_be_wasm_clr_rewrite(tail(rev), np, cmap, cons(x, acc))
+        }
+    }
+}
+
+/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+pub fn xa_be_wasm_color_locals(body_rev: Val, np: Val, locals: Val) -> Val {
+    if (locals.is_none() || tail(locals).is_none()) {
+        body_rev
+    } else {
+        let lvt = xa_be_wasm_clr_lvt_map(locals, np, HashMap::new());
+        let sc = xa_be_wasm_clr_scan(reverse(body_rev), np, 0, vec![vec![0, 0, -1]], 1, map_put(HashMap::new(), 0, -1), map_put(HashMap::new(), 0, 0), None, HashMap::new());
+        let linfo = tail(sc);
+        if (linfo.len() <= 1) {
+            body_rev
+        } else {
+            let by_vt = xa_be_wasm_clr_group_ivs(map_keys(linfo), linfo, head(sc), lvt, HashMap::new());
+            let asgn = xa_be_wasm_clr_assign_all(vec![127, 126, 125, 124, 123], by_vt, HashMap::new(), None);
+            if (!al_truthy(&(tail(asgn)))) {
+                body_rev
+            } else {
+                xa_be_wasm_clr_rewrite(body_rev, np, head(asgn), None)
+            }
+        }
+    }
+}
+
+/// Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
+// local
+fn xa_be_wasm_finish_one(r: Val, tidx: Val, amap: Val, thunks: Val, trap_fn: Val) -> Val {
+    let np = xa_obj_wasm_len(nth(1, r));
+    let res0 = xa_be_wasm_resolve_body(nth(4, r), amap, thunks, None);
+    let res1 = xa_be_wasm_peep_opt(res0, np);
+    let rw = xa_obj_wasm_pp_body_rw(res1, np, nth(3, r), nth(2, r), trap_fn);
+    let crev = xa_be_wasm_color_locals(head(rw), np, nth(3, r));
+    let lr = xa_obj_wasm_pp_relocal(crev, np, nth(3, r));
+    vec![tidx, head(lr), crev, tail(rw), tail(lr)]
+}
+
+/// Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.
+// local
+fn xa_be_wasm_finish_prep(recs: Val, idx: Val, thunk_base: Val, live_seen: Val, mc: Val, pos: Val, witems: Val, live_cnt: Val, names: Val) -> Val {
+    if recs.is_none() {
+        vec![mc, reverse(names), reverse(witems), live_cnt, pos]
+    } else {
+        let r = head(recs);
+        if ((idx < thunk_base) && live_seen.get(idx).is_none()) {
+            xa_be_wasm_finish_prep(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, mc, al_wrap((pos + 1)), witems, live_cnt, cons(nth(0, r), names))
+        } else {
+            let tr = xa_be_wasm_type_idx(nth(1, r), nth(2, r), mc);
+            let w = al_wrap((1 + xa_list_len(nth(4, r))));
+            xa_be_wasm_finish_prep(tail(recs), al_wrap((idx + 1)), thunk_base, live_seen, tail(tr), al_wrap((pos + 1)), cons(cons(w, vec![pos, head(tr), r]), witems), al_wrap((live_cnt + 1)), cons(nth(0, r), names))
+        }
+    }
+}
+
+/// Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
+// local
+fn xa_be_wasm_finish_loop(items: Val, amap: Val, thunks: Val, trap_fn: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        xa_be_wasm_finish_loop(tail(items), amap, thunks, trap_fn, cons(cons(nth(0, it), xa_be_wasm_finish_one(nth(2, it), nth(1, it), amap, thunks, trap_fn)), acc))
+    }
+}
+
+/// `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
+pub fn xa_be_wasm_finish_chunk(task: Val) -> Val {
+    let sh = tail(task);
+    xa_be_wasm_finish_loop(head(task), nth(0, sh), nth(1, sh), nth(2, sh), None)
+}
+
+/// Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
+// local
+fn xa_be_wasm_finish_assemble(pos: Val, total: Val, live_pairs: Val, acc: Val) -> Val {
+    if (pos >= total) {
+        reverse(acc)
+    } else if (pairp(live_pairs) && (head(head(live_pairs)) == pos)) {
+        xa_be_wasm_finish_assemble(al_wrap((pos + 1)), total, tail(live_pairs), cons(tail(head(live_pairs)), acc))
+    } else {
+        xa_be_wasm_finish_assemble(al_wrap((pos + 1)), total, live_pairs, cons(vec![0, None, None, None, None], acc))
+    }
+}
+
+/// Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
+pub fn xa_be_wasm_finish_funcs_live_par(recs: Val, idx: Val, thunk_base: Val, live_seen: Val, amap: Val, mc: Val) -> Val {
+    let prep = xa_be_wasm_finish_prep(recs, idx, thunk_base, live_seen, mc, 0, None, 0, None);
+    let mc2 = nth(0, prep);
+    let names = nth(1, prep);
+    let witems = nth(2, prep);
+    let live_cnt = nth(3, prep);
+    let total = nth(4, prep);
+    let thunks = mc2.get("thunks");
+    let trap_fn = xa_be_wasm_fidx("rt_wasm_oob_trap", mc2);
+    let nw = xa_be_wasm_choose_workers(live_cnt, mc2);
+    let live_pairs = if ((live_cnt < 16) || (nw <= 1)) {
+        xa_be_wasm_finish_loop(xa_be_wasm_strip_weights(witems, None), amap, thunks, trap_fn, None)
+    } else {
+        {
+            let buckets = xa_air_opt_par_lpt_buckets(witems, nw);
+            let tasks = xa_air_opt_par_mk_tasks(buckets, vec![amap, thunks, trap_fn], None);
+            let res_vec = pmap_vec(xa_be_wasm_finish_chunk, tasks);
+            xa_air_opt_par_merge_runs_idx(xa_be_wasm_par_collect_runs(res_vec, 0, res_vec.len(), None))
+        }
+    };
+    vec![xa_be_wasm_finish_assemble(0, total, live_pairs, None), mc2, names]
+}
+
+/// Strip `(weight . item)` wrappers from `witems` while preserving sequential order.
+// local
+fn xa_be_wasm_strip_weights(witems: Val, acc: Val) -> Val {
+    if witems.is_none() {
+        reverse(acc)
+    } else {
+        xa_be_wasm_strip_weights(tail(witems), cons(tail(head(witems)), acc))
     }
 }
 
