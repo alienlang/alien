@@ -1,0 +1,189 @@
+/* AMPK Metal backend internal interface: Section 7.4 envelope, Section 8.4 qualification table,
+ * Step 4 prefix eligibility, Step 9 plan/envelope validation, runtime lifecycle hooks, and
+ * deterministic host test hooks (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.3, 7.3, 7.4, 7.11, 8.4).
+ *
+ * Storage rule (Section 7.11): ONLY ext/ml_mobile/ampk_metal.m (Apple) defines
+ * AMPK_METAL_MSL_DEFINE_STORAGE before including this header so Linux/Android/wasm32 incur
+ * zero bytes of embedded MSL source. */
+#ifndef AMPK_METAL_H
+#define AMPK_METAL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ampk.h"
+#include "ampk_metal_abi.h"
+#include "ampk_validate.h"
+
+#if defined(__has_include)
+#if __has_include("ampk_metal_msl.h")
+#include "ampk_metal_msl.h"
+#define AMPK_METAL_HAS_MSL_HEADER 1
+#endif
+#endif
+
+#if !defined(AMPK_METAL_HAS_MSL_HEADER)
+#define AMPK_METAL_MSL_XXH64 0x0ull
+#define AMPK_METAL_MSL_LEN 0u
+#if defined(AMPK_METAL_MSL_DEFINE_STORAGE) && AMPK_METAL_MSL_DEFINE_STORAGE
+static const char ampk_metal_msl_stub_src_[] = "";
+static inline const char *ampk_metal_msl_source(void) { return ampk_metal_msl_stub_src_; }
+static inline size_t ampk_metal_msl_len(void) { return 0u; }
+#else
+const char *ampk_metal_msl_source(void);
+size_t ampk_metal_msl_len(void);
+#endif
+#endif
+
+/* Distinct eligibility, envelope and Step 9 rejection / fallback reason codes. */
+enum {
+    AMPK_MTL_OK = 0,
+    AMPK_MTL_REJ_NOT_TEXT = 1,
+    AMPK_MTL_REJ_IOS_ON_MAC = 2,
+    AMPK_MTL_REJ_UNQUALIFIED_DEVICE = 3,
+    AMPK_MTL_REJ_UNQUALIFIED_OS = 4,
+    AMPK_MTL_REJ_MSL_HASH = 5,
+    AMPK_MTL_REJ_NO_ALLOWANCE = 6,
+    AMPK_MTL_REJ_BUDGET = 7,
+    AMPK_MTL_REJ_UNSUPPORTED_OP = 8,
+    AMPK_MTL_REJ_MATRIX_DTYPE = 9,
+    AMPK_MTL_REJ_REDUCTION_LEN = 10,
+    AMPK_MTL_REJ_ENV_P = 11,
+    AMPK_MTL_REJ_ENV_DISPATCHES = 12,
+    AMPK_MTL_REJ_ENV_BINDINGS = 13,
+    AMPK_MTL_REJ_ENV_GRID = 14,
+    AMPK_MTL_REJ_ENV_SCRATCH = 15,
+    AMPK_MTL_REJ_ENV_SPANS = 16,
+    AMPK_MTL_REJ_ENV_WRAPPED = 17,
+    AMPK_MTL_REJ_ENV_PIPELINES = 18,
+    AMPK_MTL_REJ_ENV_VOCAB = 19,
+    AMPK_MTL_REJ_NO_DEVICE = 20,
+    AMPK_MTL_REJ_MAX_BUF_LEN = 21,
+    AMPK_MTL_REJ_NO_CONTRACT_CTRL = 22,
+    AMPK_MTL_REJ_COMPILE = 23,
+    AMPK_MTL_REJ_PIPELINE = 24,
+    AMPK_MTL_REJ_BUFFER_WRAP = 25,
+    AMPK_MTL_REJ_PROBE = 26,
+    AMPK_MTL_REJ_FOOTPRINT = 27
+};
+
+/* Canonical compile-options tag required by the Section 8.4 qualification table. */
+#define AMPK_MTL_COMPILE_TAG "safe-precise-nocontract"
+
+/* Command-buffer error injection bitmask targets for ampk_metal_test_set_cmd_err_hook. */
+enum {
+    AMPK_MTL_CMD_ERR_NONE = 0,
+    AMPK_MTL_CMD_ERR_STEP = 1,
+    AMPK_MTL_CMD_ERR_SAMPLE = 2,
+    AMPK_MTL_CMD_ERR_BOTH = 3
+};
+
+/* Section 7.4 Metal allowance envelope (measured at combined limits). */
+typedef struct {
+    uint32_t max_P;
+    uint32_t max_dispatches;
+    uint32_t max_bindings_per_cmd;
+    uint32_t max_grid_x;
+    uint64_t max_scratch_bytes;
+    uint32_t max_spans;
+    uint64_t max_wrapped_bytes;
+    uint32_t max_pipelines;
+    uint32_t max_vocab;
+} ampk_metal_envelope;
+
+/* Exact computed demand of one validated text STEP plan against an ampk_metal_envelope. */
+typedef struct {
+    uint32_t P;
+    uint32_t dispatches;
+    uint32_t bindings_per_cmd;
+    uint32_t max_grid_x;
+    uint64_t scratch_bytes;
+    uint32_t spans;
+    uint64_t wrapped_bytes;
+    uint32_t pipelines;
+    uint32_t vocab;
+} ampk_metal_plan_demand;
+
+/* Section 8.4 GPU-family qualification entry. */
+typedef struct {
+    const char *device_model_prefix;
+    const char *gpu_family;
+    const char *os_build;
+    uint64_t msl_hash;
+    const char *compile_opts_tag;
+    uint64_t allowance_bytes;
+    ampk_metal_envelope env;
+} ampk_metal_qual_entry;
+
+/* Metal open statistics reported per opened model (Section 7.3 step 9, Section 7.4). */
+typedef struct {
+    uint32_t active;
+    uint32_t fallback_reason;
+    uint32_t object_created;
+    uint32_t pad0;
+    uint64_t residual_bytes;
+    uint64_t step_metal_bytes;
+    char gpu_family[32];
+    char os_build[32];
+    uint64_t allowance_bytes;
+} ampk_metal_open_stats;
+
+/* Deterministic host/test environment override for Step 4/9 testing and host-provided envelopes. */
+typedef struct {
+    int active;
+    const char *device_model;
+    const char *os_build;
+    int is_ios_on_mac;
+    int has_override_entry;
+    int skip_msl_hash_check;
+    ampk_metal_qual_entry override_entry;
+    const ampk_metal_qual_entry *custom_table;
+    size_t custom_table_count;
+} ampk_metal_test_env;
+
+typedef void (*ampk_metal_create_cb_fn)(void *ctx);
+typedef int (*ampk_metal_footprint_hook_fn)(void *ctx, uint64_t *out_bytes);
+
+/* Built-in qualification table accessor (ampk_metal_meta.c). */
+const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
+
+/* Step 4 prefix-level eligibility and Metal budget computation (ZERO Metal framework calls).
+ * Returns 1 if prefix-eligible (populating out_qe and optional out_metal_bi), else 0 with out_reason. */
+int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int is_ios_on_mac,
+                               const ampk_budget_info *cpu_bi, const ampk_open_opts *opts,
+                               ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi,
+                               uint32_t *out_reason);
+
+/* Step 9 full-plan eligibility and 9-term envelope validator (called BEFORE any Metal creation).
+ * Returns 1 if eligible, else 0 with exact distinct AMPK_MTL_REJ_* code in *out_reason. */
+int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env,
+                             ampk_metal_plan_demand *out_demand, uint32_t *out_reason);
+
+/* Metal open statistics getter for an open model. */
+int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out);
+
+/* Step 9 open mutex and internal test-hook accessors shared with ampk_metal.m (ampk_metal_meta.c). */
+void ampk_metal_open_lock(void);
+void ampk_metal_open_unlock(void);
+void ampk_metal_fill_stats(ampk_metal_open_stats *st, uint32_t active, uint32_t reason,
+                           uint32_t obj_created, uint64_t residual, const ampk_metal_qual_entry *qe);
+uint64_t ampk_metal_test_get_max_buf_hook(void);
+int ampk_metal_test_consume_cmd_err(uint32_t target);
+void ampk_metal_test_notify_create(void);
+int ampk_metal_test_measure_footprint(uint64_t *out_bytes);
+int ampk_metal_test_skip_msl_hash(void);
+
+/* Deterministic test hooks (ampk_metal_meta.c). Pass NULL / 0 to clear. */
+void ampk_metal_test_set_env_hook(const ampk_metal_test_env *env);
+void ampk_metal_test_set_max_buf_hook(uint64_t max_buf_bytes);
+void ampk_metal_test_set_cmd_err_hook(uint32_t target_mask, int one_shot);
+void ampk_metal_test_set_create_cb(ampk_metal_create_cb_fn cb, void *ctx);
+void ampk_metal_test_set_footprint_hook(ampk_metal_footprint_hook_fn fn, void *ctx);
+
+/* Metal runtime entry points (implemented in ampk_metal.m on Apple, portable mock in ampk_metal_meta.c off Apple). */
+int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj_created, ampk_err *e);
+int ampk_metal_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
+int ampk_metal_sample_argmax(ampk_model *m, int32_t *out_token);
+void ampk_metal_close(ampk_model *m);
+
+#endif /* AMPK_METAL_H */
