@@ -760,7 +760,7 @@
                    ((eq op 'neg-r) 'csneg)
                    ((eq op 'mvn-r) 'csinv)
                    (t nil))))
-        (if (or (null cop) (not (fx< (nth 2 ins) 31)))
+        (if (or (null cop) (not (fx< (nth 1 ins) 31)) (not (fx< (nth 2 ins) 31)))
           nil
           (let ((d (nth 1 ins)) (s (nth 2 ins))
                 (dst (nth 1 ins1)) (a (nth 2 ins1)) (b (nth 3 ins1)) (cc (nth 4 ins1)))
@@ -965,7 +965,19 @@
                  (xa-be-a64-parse-ir "((mov-rr 5 1) (stur-x 2 29 -24) (ldur-x 5 29 -24) (add-r 0 5 2) (mov-rr 5 1) (ret))")))
         (ir-mv (xa-be-a64-peep-dce-retarget
                  (xa-be-a64-parse-ir "((lbl \"xfn_mv\") (bl \"xfn_h\") (str-x 31 28 224) (movz 1 336 0) (movz 16 2 0) (ldr-x 17 29 0) (stp-off 16 17 28 27) (ret))")
-                 (map) nil)))
+                 (map) nil))
+        (ir-c16 (xa-be-a64-peep-pair-ldst
+                  (xa-be-a64-parse-ir "((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))")
+                  nil))
+        (ir-ov (xa-be-a64-peep-pair-ldst
+                 (xa-be-a64-parse-ir "((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))")
+                 nil))
+        (ir-blr (xa-be-a64-peep-dedup-traps
+                  (xa-be-a64-parse-ir "((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))")))
+        (ir-blx (xa-be-a64-peep-dedup-traps
+                  (xa-be-a64-parse-ir "((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))")))
+        (ir-ctu (xa-be-a64-peep-dedup-traps
+                  (xa-be-a64-parse-ir "((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"))))
     (and (xa-be-a64-ir-has-exact-op-p ir-jtb (list 'add-i 16 0 16))
          (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'add-i 16 0 16))
          (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'ldr-rx 3 16 4 3))
@@ -976,7 +988,15 @@
          (xa-be-a64-ir-has-exact-op-p ir-sw (list 'cmp-r 17 16))
          (xa-be-a64-ir-has-exact-op-p ir-rl (list 'mov-rr 5 2))
          (xa-be-a64-ir-has-exact-op-p ir-rl (list 'mov-rr 5 1))
-         (xa-be-a64-ir-has-exact-op-p ir-mv (list 'movz 1 336 0)))))
+         (xa-be-a64-ir-has-exact-op-p ir-mv (list 'movz 1 336 0))
+         (not (xa-be-a64-ir-has-op-p ir-c16 'stp-off))
+         (xa-be-a64-ir-has-exact-op-p ir-ov (list 'stp-off 16 16 29 -4))
+         (xa-be-a64-ir-has-exact-op-p ir-blr (list 'lbl 11))
+         (xa-be-a64-ir-has-exact-op-p ir-blx (list 'lbl 11))
+         (xa-be-a64-ir-has-exact-op-p ir-ctu (list 'lbl 11))
+         (null (xa-be-a64-peep-fold-csel-op '(add-i 31 0 1) '(csel 1 31 2 "eq")))
+         (null (xa-be-a64-peep-fold-csel-op '(neg-r 31 0) '(csel 1 31 2 "eq")))
+         (null (xa-be-a64-peep-fold-csel-op '(mvn-r 31 0) '(csel 1 2 31 "eq"))))))
 
 ;; Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
 (def xa-be-a64-p9-peep-selftest ()
