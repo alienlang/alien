@@ -2,11 +2,14 @@ crypto_hash
 dns
 os_access
 os_access_profiles
+os_dev_access
 os_fs_core
 os_fs_log
 os_fs_sim
 os_fs_store
 os_fs_wire
+os_hal_core
+os_hal_types
 os_net_abi
 os_net_access
 os_net_cert
@@ -15,6 +18,7 @@ os_net_core_ifc
 os_net_core_pipe
 os_net_core_route
 os_net_core_state
+os_net_core_state_v3
 os_net_core_t1
 os_net_core_v2
 os_net_dns
@@ -25,8 +29,10 @@ os_net_native_core
 os_net_native_loop
 os_net_profiles
 os_net_profiles_v5
+os_net_profiles_v6
 os_net_url
 os_net_virtio
 os_sys
+os_time
 result
 str

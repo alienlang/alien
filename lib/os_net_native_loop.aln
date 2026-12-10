@@ -33,8 +33,10 @@
     nativeadminresult-loop nativeadminresult-outcome nativeadminresult-can-reinit nativeadminresult-fs-quar-latched
     ;; Boot, clock, entropy refill, and native UDP / DNS / RX / TX / lifecycle operations
     os-net-native-loop-boot os-net-native-with-now os-net-native-refill-entropy os-net-native-tick
-    os-net-native-open-udp os-net-native-send-pending-dns os-net-native-send-udp os-net-native-recv-udp
-    os-net-native-poll-udp os-net-native-on-rx-complete os-net-native-on-tx-complete
+    os-net-native-no-clock os-net-native-open-udp os-net-native-open-udp-clock
+    os-net-native-send-pending-dns os-net-native-send-udp os-net-native-recv-udp
+    os-net-native-poll-udp os-net-native-on-rx-complete os-net-native-on-rx-complete-clock
+    os-net-native-on-tx-complete
     os-net-native-fault os-net-native-quiesce os-net-native-resume os-net-native-close-udp
     os-net-native-dispatch-ipv6)
 
@@ -335,12 +337,24 @@
       (nativependingdns-resolver-port pd) (nativependingdns-resolver-id pd) agen tok
       (nativependingdns-ifc-id pd) (nativependingdns-ifc-epoch pd) sent))
 
-  ;; Helper: finish S3 speculative + S3 gated commit + genuine 16-port entropy draw + S4 commit.
-  ;; Routes EVERY failure branch through open-fail-clean so zero handles, ops, or resolves leak.
-  (def- native-finish-s3-s4 ((lp NativeLoopState) (op-id i64) (handle i64) (handle-gen i64)
-                             (pu url/ParsedUrl) (addrs (list str))
-                             (tkt (? pipe/DnsSourceTicket)) (from-cache bool)
-                             (cache-exp-ms i64) (res-id i64)) -> NativeOpenResult
+  ;; Fail-closed runtime clock sentinel for profiles lacking a hardware monotonic clock provider.
+  (def os-net-native-no-clock ((_ctx any)) -> (res/Result i64 str) !io
+    (res/Err "ERR_TIME"))
+
+  ;; Sample the effectful !io runtime monotonic clock provider, failing closed ERR_TIME on error.
+  (def- sample-native-clock ((clock-ctx any) (clock-fn (fn (any) (res/Result i64 str) !io)))
+    -> (res/Result i64 str) !io
+    (match (clock-fn clock-ctx)
+      ((res/Err _) (res/Err "ERR_TIME"))
+      ((res/Ok ms) (res/Ok ms))))
+
+  ;; Helper: finish S3 speculative + S3 gated commit + genuine 16-port entropy draw + S4 commit
+  ;; using explicitly sampled (s3-now-ms, s4-now-ms) timestamps (v3 Section 6.3).
+  (def- native-finish-s3-s4-at ((lp NativeLoopState) (op-id i64) (handle i64) (handle-gen i64)
+                                (pu url/ParsedUrl) (addrs (list str))
+                                (tkt (? pipe/DnsSourceTicket)) (from-cache bool)
+                                (cache-exp-ms i64) (res-id i64)
+                                (s3-now-ms i64) (s4-now-ms i64)) -> NativeOpenResult
     (let* ((st-pre (pipe/netpipestate-broker (nativeloopstate-pipe lp)))
            (caller (ncore/native-core-caller-from-op st-pre op-id)))
       (match (loop-sync-dom-in lp (cs/netcaller-dom-id caller))
@@ -356,13 +370,13 @@
                    (lp-e (loop-with-entropy lp-in ent1))
                    (p0 (nativeloopstate-pipe lp-e))
                    (spec (pipe/net-s3-speculative p0 op-id addrs tkt from-cache cache-exp-ms))
-                   (g3 (pipe/net-s3-gated-commit p0 op-id spec))
+                   (g3 (pipe/net-s3-gated-commit-at p0 op-id spec s3-now-ms))
                    (rt (pipe/s3specresult-route spec)))
               (if (or (not (pipe/piperesult-ok g3)) (null rt))
                 (open-fail-clean (loop-with-pipe lp-e (pipe/piperesult-pipe g3))
                                  caller handle handle-gen res-id (pipe/piperesult-code g3))
-                (let ((s4 (pipe/net-s4-commit-ports (pipe/piperesult-pipe g3) op-id rt tkt pu
-                                                    handle handle-gen t cands)))
+                (let ((s4 (pipe/net-s4-commit-ports-at (pipe/piperesult-pipe g3) op-id rt tkt pu
+                                                       handle handle-gen t cands s4-now-ms)))
                   (if (not (pipe/piperesult-ok s4))
                     (open-fail-clean (loop-with-pipe lp-e (pipe/piperesult-pipe s4))
                                      caller handle handle-gen res-id (pipe/piperesult-code s4))
@@ -382,6 +396,15 @@
                                   (put (nativeloopstate-conn-local-ports lp-e) cid lport))))
                       (make-nativeopenresult t "ready" lp2 (pipe/piperesult-outcome s4)
                                              handle handle-gen cid 0 nil))))))))))))
+
+  ;; Legacy pure wrapper for deterministic offline integration tests.
+  (def- native-finish-s3-s4 ((lp NativeLoopState) (op-id i64) (handle i64) (handle-gen i64)
+                             (pu url/ParsedUrl) (addrs (list str))
+                             (tkt (? pipe/DnsSourceTicket)) (from-cache bool)
+                             (cache-exp-ms i64) (res-id i64)) -> NativeOpenResult
+    (let ((now-ms (cs/netbrokerstate-now-ms (pipe/netpipestate-broker (nativeloopstate-pipe lp)))))
+      (native-finish-s3-s4-at lp op-id handle handle-gen pu addrs tkt from-cache cache-exp-ms
+                              res-id now-ms now-ms)))
 
   ;; Post a pending DNS-over-UDP query frame once ARP for the resolver next-hop is warm,
   ;; or emit an ARP request on cold ARP miss. Checks free TX buffer and virtio-post-tx ok BEFORE
@@ -527,6 +550,119 @@
                ((equal code "resolve_created")
                 (native-start-dns-udp lp2 caller oid h hgen (pipe/piperesult-res-id s1) url-str pu))
                (t (open-fail-clean lp2 caller h hgen 0 code)))))))))
+
+  ;; Run S1..S4 for an admitted native UDP open using the effectful !io runtime monotonic clock boundary.
+  ;; DNS-free literal-IP and host-map routes bypass clock sampling; DNS routes fail closed ERR_TIME when
+  ;; clock-fn is absent or errors, and support <= 1 bounded refresh on S1-to-S3 cache expiry.
+  (def- native-open-udp-admitted-clock ((lp1 NativeLoopState) (caller cs/NetCaller) (slot-id i64)
+                                        (url-str str) (h i64) (hgen i64) (oid i64)
+                                        (clock-ctx any) (clock-fn (fn (any) (res/Result i64 str) !io))
+                                        (allow-retry bool)) -> NativeOpenResult !io
+    (let* ((p1 (nativeloopstate-pipe lp1))
+           (st1 (pipe/netpipestate-broker p1)))
+      (match (url/os-net-url-parse url-str)
+        ((res/Err _) (open-fail-clean lp1 caller h hgen 0 "ERR_ARG"))
+        ((res/Ok pu)
+         (if (not (fx= (url/parsedurl-scheme-bit pu) 32))
+           (open-fail-clean lp1 caller h hgen 0 "ERR_NOSYS")
+           (let* ((pol (cs/netbrokerstate-policy st1))
+                  (host (url/parsedurl-host pu))
+                  (hm (find-hostmap (prof/netpolicy-hostmap pol) host))
+                  (dns-free (or (url/parsedurl-host-ip pu) (not (null hm)))))
+             (if dns-free
+               (let* ((s1 (pipe/net-s1-name-gate-at p1 oid url-str 0))
+                      (p2 (pipe/piperesult-pipe s1))
+                      (lp2 (loop-with-pipe lp1 p2))
+                      (code (pipe/piperesult-code s1)))
+                 (cond
+                   ((not (pipe/piperesult-ok s1)) (open-fail-clean lp2 caller h hgen 0 code))
+                   ((equal code "ip_literal")
+                    (let ((ipb (ncore/native-core-ipv4-str-to-bytes host)))
+                      (if (not (fx= (len ipb) 4))
+                        (open-fail-clean lp2 caller h hgen 0 "ERR_ARG")
+                        (native-finish-s3-s4-at lp2 oid h hgen pu (list ipb) nil nil 0 0 0 0))))
+                   ((equal code "host_map")
+                    (let ((addrs (if (null hm) nil (netaddrs-to-v4-loop (prof/nethostmapentry-addrs hm) nil))))
+                      (native-finish-s3-s4-at lp2 oid h hgen pu addrs nil nil 0 0 0 0)))
+                   (t (open-fail-clean lp2 caller h hgen 0 code))))
+               (match (sample-native-clock clock-ctx clock-fn)
+                 ((res/Err e) (open-fail-clean lp1 caller h hgen 0 e))
+                 ((res/Ok s1-now-ms)
+                  (let* ((s1 (pipe/net-s1-name-gate-at p1 oid url-str s1-now-ms))
+                         (p2 (pipe/piperesult-pipe s1))
+                         (lp2 (loop-with-pipe lp1 p2))
+                         (code (pipe/piperesult-code s1)))
+                    (cond
+                      ((not (pipe/piperesult-ok s1)) (open-fail-clean lp2 caller h hgen 0 code))
+                      ((equal code "cache_hit")
+                       (let* ((st2 (pipe/netpipestate-broker p2))
+                              (slot (get (cs/netbrokerstate-slots st2) slot-id))
+                              (lk (nativeloopstate-link lp2))
+                              (ck (pipe/net-dns-cache-get-at
+                                    p2 s1-now-ms (cs/netbrokerstate-net-epoch st2)
+                                    (cs/netcaprecord-resolver-id slot)
+                                    (l2/linkfacts-ifc-id lk) (l2/linkfacts-ifc-epoch lk)
+                                    (cs/netcaller-dom-id caller) (cs/netcaller-domain-gen caller) host 1))
+                              (lp-c (loop-with-pipe lp2 (car ck)))
+                              (ce (cdr ck)))
+                         (if (null ce)
+                           (open-fail-clean lp-c caller h hgen 0 "ERR_ENOENT")
+                           (match (sample-native-clock clock-ctx clock-fn)
+                             ((res/Err e) (open-fail-clean lp-c caller h hgen 0 e))
+                             ((res/Ok s3-now-ms)
+                              (if (fx>= s3-now-ms (pipe/dnscacheentry-expires-ms ce))
+                                (if allow-retry
+                                  (let ((ev (pipe/net-dns-cache-get-at
+                                              (car ck) s3-now-ms (cs/netbrokerstate-net-epoch st2)
+                                              (cs/netcaprecord-resolver-id slot)
+                                              (l2/linkfacts-ifc-id lk) (l2/linkfacts-ifc-epoch lk)
+                                              (cs/netcaller-dom-id caller) (cs/netcaller-domain-gen caller) host 1)))
+                                    (native-open-udp-admitted-clock
+                                      (loop-with-pipe lp-c (car ev)) caller slot-id url-str h hgen oid
+                                      clock-ctx clock-fn nil))
+                                  (open-fail-clean lp-c caller h hgen 0 "ERR_NET_DNS_EXPIRED"))
+                                (match (sample-native-clock clock-ctx clock-fn)
+                                  ((res/Err e) (open-fail-clean lp-c caller h hgen 0 e))
+                                  ((res/Ok s4-now-ms)
+                                   (native-finish-s3-s4-at
+                                     lp-c oid h hgen pu
+                                     (pipe/dnscacheentry-addrs ce) (pipe/dnscacheentry-ticket ce)
+                                     t (pipe/dnscacheentry-expires-ms ce) 0 s3-now-ms s4-now-ms)))))))))
+                      ((equal code "resolve_created")
+                       (native-start-dns-udp lp2 caller oid h hgen (pipe/piperesult-res-id s1) url-str pu))
+                      (t (open-fail-clean lp2 caller h hgen 0 code)))))))))))))
+
+  ;; Open a native connected UDP endpoint with an effectful !io runtime monotonic clock provider (v3 Section 6.3).
+  (def os-net-native-open-udp-clock ((lp NativeLoopState) (caller cs/NetCaller)
+                                     (slot-id i64) (url-str str)
+                                     (clock-ctx any) (clock-fn (fn (any) (res/Result i64 str) !io)))
+    -> NativeOpenResult !io
+    (match (loop-sync-dom-in lp (cs/netcaller-dom-id caller))
+      ((res/Err ec) (open-err lp ec 0 0 0 (loop-q lp)))
+      ((res/Ok lp-in)
+       (let* ((p0 (nativeloopstate-pipe lp-in))
+              (st0 (pipe/netpipestate-broker p0))
+              (pre-err
+                (match (url/os-net-url-parse-opts url-str (cs/net-policy-allow-duplex-p st0))
+                  ((res/Ok pu0)
+                   (match (ncore/native-core-open-scheme-gate st0 caller slot-id (url/parsedurl-scheme-bit pu0))
+                     ((res/Err ec) ec)
+                     ((res/Ok _) "")))
+                  ((res/Err _) ""))))
+         (if (not (equal pre-err ""))
+           (open-err lp-in pre-err 0 0 0 (core/net-quarantined-p st0))
+           (let* ((cr (core/net-open st0 caller slot-id url-str))
+                  (out (cs/netcallresult-outcome cr))
+                  (h (abi/netoutcome-handle out))
+                  (hgen (abi/netoutcome-handle-gen out))
+                  (st1 (cs/netcallresult-state cr))
+                  (lp1 (loop-with-pipe lp-in (pipe/net-pipe-with-broker p0 st1))))
+             (if (or (fx<= h 0) (not (has (cs/netbrokerstate-handles st1) h)))
+               (make-nativeopenresult nil (abi/netoutcome-code out) lp1 out 0 0 0 0 nil)
+               (native-open-udp-admitted-clock
+                 lp1 caller slot-id url-str h hgen
+                 (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st1) h))
+                 clock-ctx clock-fn t))))))))
 
   ;; Open a native connected UDP endpoint: syncs AlienFS provenance in, fails closed ERR_NOSYS
   ;; for any non-udp scheme (v2 allow_native_tcp guard), then runs S0 -> S1 -> S3 -> S4 commit.
@@ -727,31 +863,86 @@
           pd
           (match-pending-dns-loop (cdr ks) pdm p dgram)))))
 
-  ;; Handle a matched DNS-over-UDP reply: K11 validate -> LRU cache -> S3 -> S4 commit -> retire resolve.
-  (def- handle-rx-dns-reply ((lp NativeLoopState) (pd NativePendingDns)
-                             (dgram l2/UdpDatagram)) -> NativeRxResult
+  ;; Handle a matched DNS-over-UDP reply at explicitly sampled (ans-recv-ms, s3-now-ms, s4-now-ms)
+  ;; timestamps (v3 Section 6.3): stamps 9-field DnsSourceTicket from ResolveRecord.query-net-ep.
+  (def- handle-rx-dns-reply-at ((lp NativeLoopState) (pd NativePendingDns)
+                                (dgram l2/UdpDatagram) (ans-recv-ms i64)
+                                (s3-now-ms i64) (s4-now-ms i64)) -> NativeRxResult
     (match (ndns/os-net-dns-validate-udp (l2/udpdatagram-payload dgram) (nativependingdns-qname pd)
                                          (nativependingdns-query-id pd) (l2/linkfacts-mtu (nativeloopstate-link lp)))
       ((res/Err e) (rx-res "dns_drop" e lp))
       ((res/Ok dv)
        (let* ((addrs (dnsaddrs-to-v4-loop (ndns/dnsvalidated-addrs dv) nil))
               (p0 (nativeloopstate-pipe lp))
-              (op (get (cs/netbrokerstate-ops (pipe/netpipestate-broker p0)) (nativependingdns-op-id pd)))
-              (tkt (pipe/make-dnssourceticket (nativependingdns-resolver-id pd) (nativependingdns-attempt-gen pd)
-                                              (nativependingdns-ifc-id pd) (nativependingdns-ifc-epoch pd)))
+              (st0 (pipe/netpipestate-broker p0))
+              (oid (nativependingdns-op-id pd))
+              (rid (nativependingdns-res-id pd))
+              (op (get (cs/netbrokerstate-ops st0) oid))
+              (rmap (cs/netbrokerstate-resolves st0))
+              (q-net-ep (if (has rmap rid) (cs/resolverecord-query-net-ep (get rmap rid)) 0))
               (cttl (ndns/dnsvalidated-cache-ttl dv))
+              (je (pipe/os-net-dns-joint-expiry (list (cons ans-recv-ms cttl))))
+              (exp-ms (car je))
+              (is-zero (cdr je))
+              (tkt-op (if is-zero oid 0))
+              (tkt-hop (if is-zero (pipe/pipe-op-hop-seq p0 oid) 0))
+              (tkt-s3 (if is-zero rid 0))
+              (tkt (pipe/make-dnssourceticket
+                     (pipe/DNS-SRC-UDP)
+                     (nativependingdns-resolver-id pd)
+                     (nativependingdns-ifc-id pd)
+                     (nativependingdns-ifc-epoch pd)
+                     q-net-ep exp-ms tkt-op tkt-hop tkt-s3))
               (p1 (if (fx> cttl 0)
-                    (pipe/net-dns-cache-put p0 (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)
-                                            (nativependingdns-resolver-id pd) (nativependingdns-ifc-id pd)
-                                            (nativependingdns-ifc-epoch pd) (nativependingdns-qname pd) 1
-                                            addrs (fx* cttl 1000) tkt)
+                    (pipe/net-dns-cache-put-at p0 ans-recv-ms
+                                               (cs/oprecord-owner-dom op) (cs/oprecord-owner-gen op)
+                                               (nativependingdns-resolver-id pd) (nativependingdns-ifc-id pd)
+                                               (nativependingdns-ifc-epoch pd) (nativependingdns-qname pd) 1
+                                               addrs cttl tkt)
                     p0))
-              (fin (native-finish-s3-s4 (loop-with-pipe lp p1) (nativependingdns-op-id pd)
-                                        (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
-                                        (nativependingdns-pu pd) addrs tkt nil 0 (nativependingdns-res-id pd))))
+              (fin (native-finish-s3-s4-at (loop-with-pipe lp p1) oid
+                                           (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
+                                           (nativependingdns-pu pd) addrs tkt nil 0 rid
+                                           s3-now-ms s4-now-ms)))
          (if (nativeopenresult-ok fin)
            (make-nativerxresult "dns_resolved" "ready" (nativeopenresult-loop fin) nil 0 (nativeopenresult-conn-id fin))
            (rx-res "dns_failed" (nativeopenresult-code fin) (nativeopenresult-loop fin)))))))
+
+  ;; Handle a matched DNS-over-UDP reply sampling ans-recv-ms, s3-now-ms, s4-now-ms from clock-fn.
+  (def- handle-rx-dns-reply-clock ((lp NativeLoopState) (pd NativePendingDns)
+                                   (dgram l2/UdpDatagram)
+                                   (clock-ctx any) (clock-fn (fn (any) (res/Result i64 str) !io)))
+    -> NativeRxResult !io
+    (let* ((st0 (pipe/netpipestate-broker (nativeloopstate-pipe lp)))
+           (caller (ncore/native-core-caller-from-op st0 (nativependingdns-op-id pd))))
+      (match (sample-native-clock clock-ctx clock-fn)
+        ((res/Err e)
+         (rx-res "dns_failed" e
+                 (nativeopenresult-loop
+                   (open-fail-clean lp caller (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
+                                    (nativependingdns-res-id pd) e))))
+        ((res/Ok ans-recv-ms)
+         (match (sample-native-clock clock-ctx clock-fn)
+           ((res/Err e)
+            (rx-res "dns_failed" e
+                    (nativeopenresult-loop
+                      (open-fail-clean lp caller (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
+                                       (nativependingdns-res-id pd) e))))
+           ((res/Ok s3-now-ms)
+            (match (sample-native-clock clock-ctx clock-fn)
+              ((res/Err e)
+               (rx-res "dns_failed" e
+                       (nativeopenresult-loop
+                         (open-fail-clean lp caller (nativependingdns-handle pd) (nativependingdns-handle-gen pd)
+                                          (nativependingdns-res-id pd) e))))
+              ((res/Ok s4-now-ms)
+               (handle-rx-dns-reply-at lp pd dgram ans-recv-ms s3-now-ms s4-now-ms)))))))))
+
+  ;; Handle a matched DNS-over-UDP reply using broker now-ms (legacy pure wrapper for offline tests).
+  (def- handle-rx-dns-reply ((lp NativeLoopState) (pd NativePendingDns)
+                             (dgram l2/UdpDatagram)) -> NativeRxResult
+    (let ((now-ms (cs/netbrokerstate-now-ms (pipe/netpipestate-broker (nativeloopstate-pipe lp)))))
+      (handle-rx-dns-reply-at lp pd dgram now-ms now-ms now-ms)))
 
   ;; Deliver a matched inbound UDP datagram via os_net_native_core + monotone AlienFS sync.
   (def- handle-rx-udp-conn ((lp NativeLoopState) (cid i64) (dgram l2/UdpDatagram)) -> NativeRxResult
@@ -791,6 +982,53 @@
         (let ((pr (vio/virtio-post-tx st drv0 (l2/linkfacts-ifc-epoch (nativeloopstate-link lp)) bid reply-fr -1 t)))
           (cons (loop-with-drv-desc lp (vio/virtiopostresult-drv pr) (vio/virtiopostresult-desc pr))
                 (vio/virtiopostresult-desc pr))))))
+
+  ;; Process one RX completion using the effectful !io runtime monotonic clock provider on DNS replies.
+  (def os-net-native-on-rx-complete-clock ((lp NativeLoopState) (comp-epoch i64) (comp-buf-id i64)
+                                           (comp-gen i64) (comp-len i64) (raw-dma-bytes str)
+                                           (clock-ctx any) (clock-fn (fn (any) (res/Result i64 str) !io)))
+    -> NativeRxResult !io
+    (let* ((p0 (nativeloopstate-pipe lp)) (st0 (pipe/netpipestate-broker p0))
+           (lk (nativeloopstate-link lp))
+           (rr (vio/virtio-complete-rx st0 (nativeloopstate-drv lp) lk
+                                       comp-epoch comp-buf-id comp-gen comp-len raw-dma-bytes))
+           (lp1 (loop-with-drv-desc lp (vio/virtiorxcompresult-drv rr) (nativeloopstate-last-tx-desc lp))))
+      (cond
+        ((vio/virtiorxcompresult-ring-fault rr)
+         (rx-res "ring_fault" (vio/virtiorxcompresult-code rr) (fence-on-ring-fault lp1)))
+        ((or (not (equal (vio/virtiorxcompresult-kind rr) "frame")) (null (vio/virtiorxcompresult-event rr)))
+         (rx-res (vio/virtiorxcompresult-kind rr) (vio/virtiorxcompresult-code rr) lp1))
+        (t
+         (let ((ev (vio/virtiorxcompresult-event rr)))
+           (if (null ev)
+             (rx-res "drop" "no_event" lp1)
+             (let* ((rxo (ncore/native-core-dispatch-rx
+                           ev lk (nativeloopstate-arp lp1) (nativeloopstate-icmp-rate lp1)
+                           (cs/netbrokerstate-now-ms st0) (nativeloopstate-next-ip-id lp1)))
+                    (rk (ncore/nativeframerxout-kind rxo))
+                    (lp2 (loop-with-l2 lp1 p0 (ncore/nativeframerxout-arp rxo)
+                                       (ncore/nativeframerxout-icmp-rate rxo) lk
+                                       (ncore/nativeframerxout-next-ip-id rxo))))
+               (cond
+                 ((equal rk "arp_reply") (rx-res "arp_reply" "" lp2))
+                 ((or (equal rk "arp_req_reply") (equal rk "icmp_echo_reply"))
+                  (let ((rp (post-ctrl-reply lp2 (ncore/nativeframerxout-reply-frame rxo))))
+                    (make-nativerxresult rk "" (car rp) (cdr rp) 0 0)))
+                 ((equal rk "udp")
+                  (let ((dgram (ncore/nativeframerxout-udp-dgram rxo)))
+                    (if (null dgram)
+                      (rx-res "udp_drop" "no_dgram" lp2)
+                      (let ((pd (match-pending-dns-loop (map-keys (nativeloopstate-pending-dns lp2))
+                                                        (nativeloopstate-pending-dns lp2) p0 dgram)))
+                        (if (not (null pd))
+                          (handle-rx-dns-reply-clock lp2 pd dgram clock-ctx clock-fn)
+                          (let ((cid (ncore/native-core-match-udp-conn
+                                       st0 lk (nativeloopstate-conn-handles lp2)
+                                       (nativeloopstate-conn-local-ports lp2) dgram)))
+                            (if (fx> cid 0)
+                              (handle-rx-udp-conn lp2 cid dgram)
+                              (rx-res "udp_drop" "no_matching_conn" lp2))))))))
+                 (t (rx-res "drop" (ncore/nativeframerxout-code rxo) lp2))))))))))
 
   ;; Process one RX completion: normalize via virtio-complete-rx -> dispatch via l2l3-dispatch-rx-event
   ;; (ARP, ICMP 10/s, DNS-over-UDP replies, and connected UDP delivery + AlienFS provenance sync).

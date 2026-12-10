@@ -360,7 +360,8 @@
                        (rt (hs/hostresolveout-route rres)) (tkt (hs/hostresolveout-ticket rres)))
                   (if (null rt)
                     (hhttp/publish-term-err hst2 dom-id hid hgen (abi/NetErrClean) "ERR_STATE")
-                    (let ((s4 (pipe/net-s4-commit (hs/hostloopstate-pipe hst2) oid rt tkt pu hid hgen nil)))
+                    (let ((s4 (pipe/net-s4-commit-at (hs/hostloopstate-pipe hst2) oid rt tkt pu
+                                                     hid hgen nil (th/os-net-tls-now-ms))))
                       (if (not (pipe/piperesult-ok s4))
                         (hhttp/publish-term-err (hs/os-net-host-loop-with-pipe hst2 (pipe/piperesult-pipe s4))
                                                 dom-id hid hgen (abi/NetErrClean) (pipe/piperesult-code s4))
@@ -705,7 +706,8 @@
       t (fss/fsstore-emerg-q-pending st) (fss/fsstore-guards st) (fss/fsstore-locked-recs st) (fss/fsstore-locked-slices st)
       (fss/fsstore-locked-blob-cids st) (fss/fsstore-wiped-spaces st) (fss/fsstore-broker-resvs st)
       (fss/fsstore-next-resv-id st) (fss/fsstore-held-spaces st) (fss/fsstore-held-doms st)
-      (fss/fsstore-active-handoffs st) (fss/fsstore-next-handoff-id st) (fss/fsstore-extent-cids st)))
+      (fss/fsstore-active-handoffs st) (fss/fsstore-next-handoff-id st) (fss/fsstore-extent-cids st)
+      (fss/fsstore-wire-cache st)))
 
   ;; Override a NetOutcome to NetErrIndeterminate("fs_close_failed") when FsClose did not return FsClosed.
   (def- net-outcome-close-failed ((out abi/NetOutcome)) -> abi/NetOutcome
@@ -1009,7 +1011,8 @@
           (if (or (not (null out1)) (null ctx2))
             (cons (hs/loop-res hst3 (or-clean-out out1 "ERR_STATE")) meta2)
             (let* ((p3 (hs/hostloopstate-pipe hst3))
-                   (tkt-ok (if (null tkt) t (pipe/net-source-ticket-valid-p (pipe/netpipestate-broker p3) tkt)))
+                   (tkt-ok (if (null tkt) t
+                             (pipe/net-source-ticket-valid-at-p (pipe/netpipestate-broker p3) tkt (th/os-net-tls-now-ms))))
                    (f2b (flow/flow-f2-begin (pipe/netpipestate-broker p3) (hs/hostloopstate-keys hst3) ctx2 t tkt-ok))
                    (hst4 (apply-flow-step hst3 f2b dom-id))
                    (ctx3 (flow/flowstepresult-ctx f2b)) (cmd2 (flow/flowstepresult-cmd f2b)))
