@@ -687,7 +687,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
 **Library-local Lean 4 proofs:**
-- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**610 public / 631 total** including 21 private helpers) plus 73 extracted public theorems from `verify_sec.aln` (**683 public / 704 total**, verified by `make verify-browser` via `verify-domains`; paired with **1,185/1,185** security assertions, **12.0M** fuzz trials, **100/100** offline corpus pages, and **21/21** unified verification gates).
+- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**670 public / 691 total** including 21 private helpers) plus 81 extracted public theorems from `verify_sec.aln` (**751 public / 772 total**, verified by `make verify-browser` via `verify-domains`; paired with **1,335/1,335** security assertions, **15.0M** fuzz trials, **120/120** offline corpus pages, and **22/22** unified verification gates).
 - **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**425 public / 444 total** Init-only theorems including 19 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---
