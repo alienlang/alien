@@ -1750,6 +1750,8 @@ static bool rt_streams_bucket_fsdp_async(RtState *st, int kind, int pg_id, const
  * RPC Dispatcher: Returns 1 = OK, -1 = ERROR, 0 = unknown verb
  * ------------------------------------------------------------------------- */
 
+static bool rt_dma_sync_all(RtState *st);
+
 static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                         char *payload, size_t payload_sz,
                                         char *errcode, char *errbuf, size_t errsz) {
@@ -2150,6 +2152,11 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         }
         RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
         if (!ss) return -1;
+        if (!rt_dma_sync_all(st)) {
+            strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");
+            snprintf(errbuf, errsz, "NCCL_COMM_SYNC: SHM DMA sync failed or timed out");
+            return -1;
+        }
         if (!ss->has_comm_stream || !ss->comm_stream) return 1;
         if (!rt_streams_wait_comm(st, false)) {
             strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT");

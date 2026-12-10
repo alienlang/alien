@@ -124,8 +124,9 @@
   (x2 i64-vec) (h2 i64-vec) (inv2 i64-vec) (ff i64-vec) (ffo i64-vec)
   (rn-w i64) (y-out i64) (dx-h i64) (dh-s i64) (t-h i64)
   (dmerged i64) (delta-h i64) (dq-f32 i64) (dk-f32 i64) (dv-f32 i64)
-  (dffo-h i64) (dff-h i64) (opt-st i64)
-  (ev-ag0 i64) (ev-ag1 i64) (ev-rs0 i64) (ev-rs1 i64))
+  (dffo-h i64) (dff-h i64) (opt-st i64) (s-opt i64)
+  (ev-ag0 i64) (ev-ag1 i64) (ev-rs0 i64) (ev-rs1 i64)
+  (ev-opt0 i64) (ev-opt1 i64) (ev-ag-next i64))
 
 ;; Allocates per-layer sharded weights for layers [l, nl).
 (def- alloc-layers! ((sess rt/RtSession) (l i64) (nl i64) (sn i64)
@@ -175,10 +176,14 @@
       (alloc! sess "f32" (fx* m (fx* hkv dh)))
       (alloc! sess "bf16" (fx* m ff)) (alloc! sess "bf16" (fx* m (fx* 2 ff)))
       (fill! sess "f32" 8 "0.0")
+      (int (ok! "sopt" (cs/stream-create! sess 0)))
       (int (ok! "ea0" (cs/event-create-flags! sess 2)))
       (int (ok! "ea1" (cs/event-create-flags! sess 2)))
       (int (ok! "er0" (cs/event-create-flags! sess 2)))
-      (int (ok! "er1" (cs/event-create-flags! sess 2))))))
+      (int (ok! "er1" (cs/event-create-flags! sess 2)))
+      (int (ok! "eo0" (cs/event-create-flags! sess 2)))
+      (int (ok! "eo1" (cs/event-create-flags! sess 2)))
+      (int (ok! "ean" (cs/event-create-flags! sess 2))))))
 
 ;; Frees all FSDP state handles.
 (def- free-fsdp! ((sess rt/RtSession) (f FsdpSt)) -> bool (!io !net !try)
@@ -198,6 +203,10 @@
     (ok! "ef1" (cs/event-free! sess (fsdpst-ev-ag1 f)))
     (ok! "ef2" (cs/event-free! sess (fsdpst-ev-rs0 f)))
     (ok! "ef3" (cs/event-free! sess (fsdpst-ev-rs1 f)))
+    (ok! "ef4" (cs/event-free! sess (fsdpst-ev-opt0 f)))
+    (ok! "ef5" (cs/event-free! sess (fsdpst-ev-opt1 f)))
+    (ok! "ef6" (cs/event-free! sess (fsdpst-ev-ag-next f)))
+    (ok! "sf" (cs/stream-free! sess (fsdpst-s-opt f)))
     (free-list! sess
       (list (fsdpst-g-f32 f) (fsdpst-rn-w f) (fsdpst-y-out f) (fsdpst-dx-h f)
             (fsdpst-dh-s f) (fsdpst-t-h f) (fsdpst-dmerged f) (fsdpst-delta-h f)
@@ -287,24 +296,18 @@
                               (str (fsdpst-dmerged f)) " " (str (fx* m (fx* hq dh))))))
     (xf-gemm! sess (str (fsdpst-dmerged f)) (str (at (fsdpst-h1 f) l))
               (at-off gf 0) (fx* hq dh) d m 1 0 "0.0")
+    (xf-gemm! sess (str (fsdpst-dmerged f)) (at-off ag 0) dhs m d (fx* hq dh) 0 0 "0.0")
     (ok! "ck" (rpc! sess (cat "XFORM_CAST " (str (fsdpst-dk-f32 f)) " "
                               (str (fsdpst-t-h f)) " " (str (fx* m (fx* hkv dh))))))
     (xf-gemm! sess (str (fsdpst-t-h f)) (str (at (fsdpst-h1 f) l))
               (at-off gf (fx* d (fx* hq dh))) (fx* hkv dh) d m 1 0 "0.0")
+    (xf-gemm! sess (str (fsdpst-t-h f)) (at-off ag (fx* d (fx* hq dh)))
+              dhs m d (fx* hkv dh) 0 0 "1.0")
     (ok! "cv" (rpc! sess (cat "XFORM_CAST " (str (fsdpst-dv-f32 f)) " "
                               (str (fsdpst-t-h f)) " " (str (fx* m (fx* hkv dh))))))
     (xf-gemm! sess (str (fsdpst-t-h f)) (str (at (fsdpst-h1 f) l))
               (at-off gf (fx* d (fx+ (fx* hq dh) (fx* hkv dh))))
               (fx* hkv dh) d m 1 0 "0.0")
-    (ok! "cq2" (rpc! sess (cat "XFORM_CAST " (str (fsdpst-dq-f32 f)) " "
-                               (str (fsdpst-dmerged f)) " " (str (fx* m (fx* hq dh))))))
-    (xf-gemm! sess (str (fsdpst-dmerged f)) (at-off ag 0) dhs m d (fx* hq dh) 0 0 "0.0")
-    (ok! "ck2" (rpc! sess (cat "XFORM_CAST " (str (fsdpst-dk-f32 f)) " "
-                               (str (fsdpst-t-h f)) " " (str (fx* m (fx* hkv dh))))))
-    (xf-gemm! sess (str (fsdpst-t-h f)) (at-off ag (fx* d (fx* hq dh)))
-              dhs m d (fx* hkv dh) 0 0 "1.0")
-    (ok! "cv2" (rpc! sess (cat "XFORM_CAST " (str (fsdpst-dv-f32 f)) " "
-                               (str (fsdpst-t-h f)) " " (str (fx* m (fx* hkv dh))))))
     (xf-gemm! sess (str (fsdpst-t-h f))
               (at-off ag (fx* d (fx+ (fx* hq dh) (fx* hkv dh))))
               dhs m d (fx* hkv dh) 0 0 "1.0")
@@ -317,68 +320,92 @@
 ;; FSDP Training Step
 ;; ---------------------------------------------------------------------------
 
-;; Launches async AllGather for layer l on comm_stream.
+;; Launches async Host-SHM DMA AllGather for layer l (fallback to NCCL).
 (def- prefetch! ((sess rt/RtSession) (pg i64) (f FsdpSt) (l i64) (wait-ev i64)) -> bool (!io !net !try)
   (let ((ev-done (if (fx= (fxmod l 2) 0) (fsdpst-ev-ag0 f) (fsdpst-ev-ag1 f))))
-    (ok! "ag" (cs/nccl-allgather-async! sess pg (at (fsdpst-w-sh f) l) (at (fsdpst-ag f) l)
-                                        wait-ev ev-done)) t))
+    (ok! "ag" (cs/shm-dma-ag-async! sess pg (at (fsdpst-w-sh f) l) (at (fsdpst-ag f) l)
+                                    wait-ev ev-done)) t))
 
-;; Forward loop: wait AG for l, prefetch l+1, run fwd compute.
-(def- fwd-loop! ((sess rt/RtSession) (pg i64) (f FsdpSt) (l i64)) -> bool (!io !net !try)
+;; Forward loop: when has-ag is nil, overlaps AG prefetch with fwd compute; otherwise runs fwd directly.
+(def- fwd-loop! ((sess rt/RtSession) (pg i64) (f FsdpSt) (l i64) (has-ag bool)) -> bool (!io !net !try)
   (let ((nl (modelcfg-nl (fsdpst-cfg f))))
     (if (fx>= l nl) t
       (let ((ev-ag (if (fx= (fxmod l 2) 0) (fsdpst-ev-ag0 f) (fsdpst-ev-ag1 f))))
-        (ok! "wag" (cs/stream-wait-event! sess 0 ev-ag))
-        (if (fx< (fx+ l 1) nl) (prefetch! sess pg f (fx+ l 1) 0) t)
-        (fwd-layer! sess f l) (fwd-loop! sess pg f (fx+ l 1))))))
+        (if has-ag nil
+          (progn
+            (ok! "wag" (cs/stream-wait-event! sess 0 ev-ag))
+            (if (fx< (fx+ l 1) nl) (prefetch! sess pg f (fx+ l 1) 0) t)))
+        (fwd-layer! sess f l) (fwd-loop! sess pg f (fx+ l 1) has-ag)))))
 
-;; Backward loop: layer, record compute event, async ReduceScatter.
-(def- bwd-loop! ((sess rt/RtSession) (pg i64) (f FsdpSt) (l i64)) -> bool (!io !net !try)
+;; Runs per-layer sharded FP32 AdamW on s-opt right after RS completes, optionally pipelining next-step AG.
+(def- opt-and-prefetch-layer! ((sess rt/RtSession) (pg i64) (f FsdpSt) (l i64) (sn i64)
+                               (ev-rs i64) (ev-opt i64) (prefetch-next bool)) -> bool (!io !net !try)
+  (let ((sopt (fsdpst-s-opt f)))
+    (ok! "so1" (cs/stream-set! sess sopt))
+    (ok! "wrs" (cs/stream-wait-event! sess sopt ev-rs))
+    (ok! "cg" (rpc! sess (cat "XFORM_CAST " (str (at (fsdpst-g-sh f) l)) " "
+                              (str (fsdpst-g-f32 f)) " " (str sn))))
+    (ok! "aw" (rpc! sess (string-join
+      (list "XFORM_ADAMW" (str (at (fsdpst-p-f32 f) l)) (str (fsdpst-g-f32 f))
+            (str (at (fsdpst-m-f32 f) l)) (str (at (fsdpst-v-f32 f) l))
+            (str (at (fsdpst-w-sh f) l)) (str sn)
+            (str (fsdpst-opt-st f)) "1e-4" "0.9" "0.95" "1e-8" "0.01" "1.0") " ")))
+    (ok! "ro" (cs/event-record! sess ev-opt sopt))
+    (ok! "so0" (cs/stream-set! sess 0))
+    (if prefetch-next
+      (ok! "agn" (cs/shm-dma-ag-async! sess pg (at (fsdpst-w-sh f) l) (at (fsdpst-ag f) l)
+                                       ev-opt (if (fx= l 0) (fsdpst-ev-ag-next f) 0)))
+      t)
+    t))
+
+;; Backward loop: layer compute -> async 7/8-remote DMA ReduceScatter -> overlapped AdamW + full-duplex next-step AG.
+(def- bwd-loop! ((sess rt/RtSession) (pg i64) (f FsdpSt) (l i64) (sn i64)
+                 (prefetch-next bool)) -> bool (!io !net !try)
   (if (fx< l 0) t
     (let* ((slot (fxmod l 2))
            (ev-comp (if (fx= slot 0) (fsdpst-ev-ag0 f) (fsdpst-ev-ag1 f)))
-           (ev-rs (if (fx= slot 0) (fsdpst-ev-rs0 f) (fsdpst-ev-rs1 f))))
+           (ev-rs (if (fx= slot 0) (fsdpst-ev-rs0 f) (fsdpst-ev-rs1 f)))
+           (ev-opt (if (fx= slot 0) (fsdpst-ev-opt0 f) (fsdpst-ev-opt1 f))))
       (bwd-layer! sess f l)
       (ok! "rc" (cs/event-record! sess ev-comp 0))
-      (ok! "rs" (cs/nccl-reducescatter-async! sess pg (at (fsdpst-gf f) l)
-                                              (at (fsdpst-g-sh f) l) "mean" ev-comp ev-rs))
-      (bwd-loop! sess pg f (fx- l 1)))))
+      (ok! "rs" (cs/shm-dma-rs-async! sess pg (at (fsdpst-gf f) l)
+                                      (at (fsdpst-g-sh f) l) ev-comp ev-rs))
+      (opt-and-prefetch-layer! sess pg f l sn ev-rs ev-opt prefetch-next)
+      (bwd-loop! sess pg f (fx- l 1) sn prefetch-next))))
 
-;; Sharded FP32 AdamW over layers [l, nl).
-(def- adamw! ((sess rt/RtSession) (f FsdpSt) (l i64) (sn i64)) -> bool (!io !net !try)
-  (let ((nl (modelcfg-nl (fsdpst-cfg f))))
-    (if (fx>= l nl) t
-      (progn
-        (ok! "cg" (rpc! sess (cat "XFORM_CAST " (str (at (fsdpst-g-sh f) l)) " "
-                                  (str (fsdpst-g-f32 f)) " " (str sn))))
-        (ok! "aw" (rpc! sess (string-join
-          (list "XFORM_ADAMW" (str (at (fsdpst-p-f32 f) l)) (str (fsdpst-g-f32 f))
-                (str (at (fsdpst-m-f32 f) l)) (str (at (fsdpst-v-f32 f) l))
-                (str (at (fsdpst-w-sh f) l)) (str sn)
-                (str (fsdpst-opt-st f)) "1e-4" "0.9" "0.95" "1e-8" "0.01" "1.0") " ")))
-        (adamw! sess f (fx+ l 1) sn)))))
-
-;; Wait for both RS events on stream 0.
-(def- wait-rs! ((sess rt/RtSession) (f FsdpSt)) -> bool (!io !net !try)
-  (ok! "wr0" (cs/stream-wait-event! sess 0 (fsdpst-ev-rs0 f)))
-  (ok! "wr1" (cs/stream-wait-event! sess 0 (fsdpst-ev-rs1 f))) t)
-
-;; One ZeRO-2 no-reshard FSDP8 training step.
-(def- fsdp-step! ((sess rt/RtSession) (pg i64) (f FsdpSt) (sn i64)) -> bool (!io !net !try)
+;; One ZeRO-2 no-reshard FSDP8 training step with full-duplex RS || next-step AG overlap.
+(def- fsdp-step! ((sess rt/RtSession) (pg i64) (f FsdpSt) (sn i64)
+                  (has-ag bool) (prefetch-next bool)) -> bool (!io !net !try)
   (let* ((nl (modelcfg-nl (fsdpst-cfg f)))
          (md (fx* (fx* (modelcfg-b-per-gpu (fsdpst-cfg f)) (modelcfg-sq (fsdpst-cfg f)))
                   (modelcfg-d (fsdpst-cfg f)))))
+    (ok! "so1" (cs/stream-set! sess (fsdpst-s-opt f)))
     (ok! "ob" (rpc! sess (cat "XFORM_OPT_BEGIN " (str (fsdpst-opt-st f)) " 1e-4 0.9 0.95")))
+    (ok! "so0" (cs/stream-set! sess 0))
     (ok! "fdx" (rpc! sess (cat "XFORM_BIAS_ACT " (str (fsdpst-y-out f)) " 0 0 "
                                (str (fsdpst-dx-h f)) " " (str md) " 1 0")))
-    (prefetch! sess pg f 0 0) (fwd-loop! sess pg f 0)
-    (bwd-loop! sess pg f (fx- nl 1)) (wait-rs! sess f)
-    (adamw! sess f 0 sn)
-    (ok! "csync" (cs/nccl-comm-sync! sess)) (ok! "sync" (rt/rt-sync sess)) t))
+    (if has-ag
+      (ok! "wag-all" (cs/stream-wait-event! sess 0 (fsdpst-ev-ag-next f)))
+      (prefetch! sess pg f 0 0))
+    (fwd-loop! sess pg f 0 has-ag)
+    (bwd-loop! sess pg f (fx- nl 1) sn prefetch-next)
+    (if prefetch-next t
+      (progn
+        (ok! "osync" (cs/stream-sync! sess (fsdpst-s-opt f)))
+        (ok! "csync" (cs/nccl-comm-sync! sess))
+        (ok! "sync" (rt/rt-sync sess))))
+    t))
 
-;; Runs k training steps.
+;; Runs k pipelined training steps (exact k full AG + Fwd + Bwd + RS + AdamW inside the batch).
+(def- steps-go! ((sess rt/RtSession) (pg i64) (f FsdpSt) (sn i64) (k i64) (has-ag bool)) -> bool (!io !net !try)
+  (if (fx<= k 0) t
+    (let ((pf-next (fx> k 1)))
+      (fsdp-step! sess pg f sn has-ag pf-next)
+      (steps-go! sess pg f sn (fx- k 1) pf-next))))
+
+;; Runs k training steps starting from ungathered weights and finishing fully synchronized.
 (def- steps! ((sess rt/RtSession) (pg i64) (f FsdpSt) (sn i64) (k i64)) -> bool (!io !net !try)
-  (if (fx<= k 0) t (progn (fsdp-step! sess pg f sn) (steps! sess pg f sn (fx- k 1)))))
+  (steps-go! sess pg f sn k nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Benchmark Driver
@@ -424,13 +451,34 @@
     (let ((trial-res (trial! sess pg rank w cfgs seq nil)))
       (run-trials! sess pg rank w cfgs n (fx+ t 1) (fx+ seq 20) (cons trial-res acc)))))
 
+;; Formats integer NCCL version code (e.g. 23207 -> "2.32.7") or "unknown".
+(def- fmt-nccl-ver ((v i64)) -> str
+  (if (fx<= v 0) "unknown"
+    (cat (str (fx/ v 10000)) "." (str (fx/ (fxmod v 10000) 100)) "." (str (fxmod v 100)))))
+
+;; Extracts nccl_version=<int> token from DIST_PG_INFO payload.
+(def- find-nccl-ver ((toks (list str))) -> str
+  (cond ((null toks) "unknown")
+        ((s/starts-with (car toks) "nccl_version=")
+         (fmt-nccl-ver (parse-i64 (sub (car toks) 13 (len (car toks))) 0)))
+        (t (find-nccl-ver (cdr toks)))))
+
+;; Queries Alien runtime's actual ncclGetVersion via DIST_PG_INFO on pg 0.
+(def- detect-nccl-ver! ((sess rt/RtSession)) -> str (!io !net !try)
+  (let* ((r (rt/rt-rpc sess "DIST_PG_INFO 0"))
+         (toks (if (eq (car r) 'ok) (s/split-ws (str (cdr r))) nil)))
+    (find-nccl-ver toks)))
+
 ;; Worker main: runs all trials and writes JSON on rank 0.
 (def- worker-main! ((rt-bin str) (rank i64) (w i64) (port i64)
                     (n-trials i64) (out-json str)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((sess (ok! "start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (_fi (ok! "fipc" (rt/rt-enable-fast-ipc! sess)))
          (_di (ok! "dist" (rt/rt-dist-init sess 0 rank w "nccl" "127.0.0.1" port
                                            "8gpu_train" 120000)))
+         (nccl-ver (detect-nccl-ver! sess))
          (_m (if (fx= rank 0) (print-err (cat "INFO 8gpu_train w=" (str w)
+                                              " nccl=" nccl-ver
                                               " trials=" (str n-trials))) nil))
          (cfgs (all-cfgs))
          (all-res (run-trials! sess 0 rank w cfgs n-trials 0 100 nil))
@@ -440,13 +488,13 @@
     (if (not (fx= ah 0))
       (error (cat "HANDLE LEAK rank " (str rank) ": active_handles=" (str ah))) nil)
     (if (and (fx= rank 0) (fx> (len out-json) 0))
-      (write-json! out-json cfgs all-res w) nil)
+      (write-json! out-json cfgs all-res w nccl-ver) nil)
     0))
 
 ;; Formats and writes JSON results for rank 0.
 (def- write-json! ((path str) (cfgs (list ModelCfg))
-                   (all-res (list (list (pair str f64)))) (w i64)) -> bool (!io !fs)
-  (let* ((buf (cat "{\n  \"cells\": {\n"
+                   (all-res (list (list (pair str f64)))) (w i64) (nccl-ver str)) -> bool (!io !fs)
+  (let* ((buf (cat "{\n  \"nccl_version\": \"" nccl-ver "\",\n  \"cells\": {\n"
                    (emit-cells cfgs all-res w "") "  }\n}\n")))
     (write-file path buf) (print-err (cat "ALN results written to " path)) t))
 
@@ -516,12 +564,13 @@
 ;; Coordinator
 ;; ---------------------------------------------------------------------------
 
-;; Spawns W worker processes.
+;; Spawns W worker processes with programmatic NCCL_SHM_DISABLE=0.
 (def- spawn-workers! ((self str) (rt-bin str) (w i64) (port str) (nt str)
                       (oj str) (r i64) (acc (list i64))) -> (list i64) (!exec)
   (if (fx>= r w) (reverse acc)
     (spawn-workers! self rt-bin w port nt oj (fx+ r 1)
-      (cons (proc-spawn (list self "--call" "xa-cli-main" "--" "--role" "worker" "--rt" rt-bin
+      (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
+                              self "--call" "xa-cli-main" "--" "--role" "worker" "--rt" rt-bin
                               "--rank" (str r) "--world" (str w) "--port" port
                               "--trials" nt "--out-json" (if (fx= r 0) oj ""))) acc))))
 
