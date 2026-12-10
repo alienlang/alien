@@ -264,7 +264,10 @@ export function exportCurrentPngViaBridge(shim) {
 
 // Decode AlienFiles thumbnail tiles through certified dom=17 ui_decode.wasm Worker under W6 admission + timeout cleanup.
 export async function decodeFilesTilesViaBridge(shim) {
+  const ep0 = shim.authEpoch;
+  const stillOk = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.authEpoch === ep0;
   const dec = await shim.ensureCertifiedWorker('ui-decode');
+  if (!stillOk()) return 0;
   const w = dec && shim.workers.get('ui-decode');
   if (!w) return 0;
   const items = shim.opfs.list();
@@ -277,7 +280,7 @@ export async function decodeFilesTilesViaBridge(shim) {
         w, { type: 'decode_tile', reqId: jobId, tileId: items[i].id, w: 96, h: 64 }, null,
         (d) => d.reqId === jobId && (d.type === 'tile_ok' || d.type === 'tile_err'), shim.workerRpcTimeoutMs,
       );
-      if (res.type === 'tile_ok' && shim.workers.get('ui-decode') === w && !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked) {
+      if (res.type === 'tile_ok' && shim.workers.get('ui-decode') === w && stillOk()) {
         shim.decoderPool.completeJob(jobId); okCount++;
       } else {
         if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled();
@@ -288,8 +291,8 @@ export async function decodeFilesTilesViaBridge(shim) {
       shim._retireWorker('ui-decode', w); break;
     }
   }
-  shim.decodedTiles = okCount;
-  return okCount;
+  if (stillOk()) shim.decodedTiles = okCount;
+  return stillOk() ? okCount : 0;
 }
 
 // Camera snapshot pipeline with authEpoch/SAK race fences, dom=17 PNG decode, scrub-and-drop & OPFS gallery save.
@@ -406,9 +409,10 @@ export async function playSpeakerChimeViaBridge(shim, freqHz = 660, durationMs =
   return { ...r, audioState, workletVerified: shim.audioWorkletVerified };
 }
 
-// Boot a certified TC1 Worker module (pinned Blob script+Wasm SHA-256 CID, schema, incarnation & timeout cleanup).
+// Boot a certified TC1 Worker module (pinned Blob script+Wasm SHA-256 CID, schema, incarnation, authEpoch & timeout cleanup).
 export async function ensureCertifiedWorkerViaBridge(shim, ep, appMeta) {
-  const active = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked;
+  const bootEpoch = shim.authEpoch;
+  const active = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.authEpoch === bootEpoch;
   if (!active() || typeof Worker === 'undefined' || !shim.manifest) return null;
   if (shim.workers.has(ep) && shim.workerMeta.get(ep)?.booted) return shim.workerMeta.get(ep);
   if (shim._pendingBoots.has(ep)) return shim._pendingBoots.get(ep);
