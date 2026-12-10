@@ -41,7 +41,7 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 
 # Return the single-line CLI usage string for alien-link.
 def xal_usage_line() -> str:
-    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args: XalStrlist) -> bool:
@@ -112,8 +112,11 @@ def xa_cli_main() -> int:
             )
             target = al_at(opts, 8)
             if ((not al_equal(a64_lse, "")) and
-                (not (al_equal(target, "aarch64-linux") or al_equal(target, "aarch64-apple-darwin")))):
-                print(("ERROR: " + ("--no-a64-lse" if al_equal(a64_lse, "off") else "--a64-lse") + " is only supported on --target aarch64-linux or aarch64-apple-darwin"))
+                (not (al_equal(target, "aarch64-linux") or
+                    al_equal(target, "aarch64-apple-darwin") or
+                    al_equal(target, "aarch64-apple-ios") or
+                    al_equal(target, "aarch64-apple-ios-sim")))):
+                print(("ERROR: " + ("--no-a64-lse" if al_equal(a64_lse, "off") else "--a64-lse") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
                 return 1
             elif (al_equal(target, "aarch64-apple-darwin") and (not al_equal(al_vec_get_or(opts, 13, ""), ""))):
                 print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link")

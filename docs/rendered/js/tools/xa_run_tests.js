@@ -3090,6 +3090,7 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
     ]),
     xrtMkJob(sym("temp-cmd"), "p3-par-o2-a64-xao", "", [repo, needCd, "p3t4", xrtAlnScript(repo, "tests/compiler/p3_par_o2_a64_xao_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p4-modcache-macho", "", [repo, needCd, "p4t3", xrtAlnScript(repo, "tests/compiler/p4_modcache_macho_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p5-diag-macro-link", "", [repo, needCd, "p5t4", xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
       repo,
       needCd,
