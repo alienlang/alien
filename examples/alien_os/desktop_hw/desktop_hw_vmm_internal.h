@@ -3,6 +3,8 @@
 #define DESKTOP_HW_VMM_INTERNAL_H
 
 #define _GNU_SOURCE
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -22,6 +24,8 @@ typedef struct {
     uint32_t code;
     uint32_t val;
     uint32_t time_ms;
+    uint32_t ev_seq;
+    uint32_t ev_sak_gen;
 } InpEvent;
 
 typedef struct {
@@ -34,14 +38,20 @@ typedef struct {
     const char *scanout_ppm;
     const char *lock_ppm;
     const char *unlock_ppm;
+    const char *interactive_sock;
+    const char *snap_dir;
+    const char *input_script;
     uint32_t scenario;
     uint32_t quiet_ms;
     uint32_t sealed_wctr;
     uint32_t blk_op;
+    uint32_t interactive_flags;
     int timeout_sec;
     int require_floor;
     int require_tpm_nv;
     int tpm_nv_init;
+    int ptr_auth;
+    int test_eintr_before_entry;
     InpEvent events[MAX_EVENTS];
     int ev_count;
 } VmmOpts;
@@ -49,16 +59,94 @@ typedef struct {
 typedef struct {
     uint64_t fb_gpa;
     uint32_t flushes;
+    uint32_t dropped_flushes;
     uint32_t last_tag;
+    uint32_t last_ev_seq;
+    uint32_t staged_ev_seq;
+    uint32_t flush_sak_gen;
+    uint32_t lock_gen;
+    uint32_t scanout_sak_gen;
     uint64_t last_strip_fnv;
     uint64_t last_full_fnv;
     int have_scanout;
     int have_lock;
     int have_unlock;
+    int quiet_stdout;
     uint8_t *scanout_rgb;
     uint8_t *lock_rgb;
     uint8_t *unlock_rgb;
 } GpuState;
+
+/* Deterministic 1-shot SAK injection hooks for Wave V2-2 race tests. */
+#define DHW_SAK_HOOK_NONE                0
+#define DHW_SAK_HOOK_AFTER_CLAIM         1
+#define DHW_SAK_HOOK_AFTER_FIELDS        2
+#define DHW_SAK_HOOK_BEFORE_FLUSH        3
+#define DHW_SAK_HOOK_BEFORE_ROUTE_COMMIT 4
+
+/* Snapshot writer completion status codes. */
+#define DHW_SNAP_ST_NONE    0
+#define DHW_SNAP_ST_OK      1
+#define DHW_SNAP_ST_EXISTS  2
+#define DHW_SNAP_ST_ABORTED 3
+#define DHW_SNAP_ST_IOERR   4
+
+typedef struct {
+    int enabled;
+    int sock_dir_fd;
+    int snap_dir_fd;
+    int listen_fd;
+    int client_fd;
+    char sock_base[128];
+
+    /* Input script mode (when --input-script is given without socket). */
+    char **script_lines;
+    int script_count;
+    int script_idx;
+
+    /* Polled 64-event interactive FIFO + atomic claimed_ev latch. */
+    InpEvent fifo[DHW_INP_FIFO_CAP];
+    uint32_t fifo_head;
+    uint32_t fifo_len;
+    InpEvent claimed_ev;
+    int claimed_valid;
+    uint32_t next_ev_seq;
+    uint32_t route_commit_ok;
+    uint32_t route_commit_drop;
+    int ptr_auth;
+
+    /* Lock-free monotonic SAK generation & 500 ms lock watchdog. */
+    _Atomic uint32_t active_sak_gen;
+    uint32_t lock_completed_gen;
+    int lock_pending;
+    uint64_t lock_deadline_ns;
+    int watchdog_tripped;
+    int quit_requested;
+    int sak_hook;
+
+    /* Pending client wait state (nonblocking). */
+    int wait_kind; /* 0=none, 1=flush, 2=lock, 3=route, 4=snap */
+    uint32_t wait_target;
+    uint32_t wait_flushes_base;
+    char client_rx[1024];
+    size_t client_rx_len;
+
+    /* Off-loop snapshot writer thread (bounded single RAM slot). */
+    pthread_t snap_thread;
+    int snap_thread_started;
+    pthread_mutex_t snap_mu;
+    pthread_cond_t snap_cv;
+    int snap_stop;
+    int snap_busy;
+    int snap_done;
+    int snap_result;
+    uint32_t snap_job_sak_gen;
+    uint64_t snap_seq;
+    char snap_name[72];
+    uint8_t *snap_rgb;
+    int snap_stall_pre_linkat_ms;
+    int snap_stall_post_load_ms;
+} InteractiveState;
 
 typedef struct {
     uint32_t cur_wctr;
@@ -144,11 +232,19 @@ int handle_tpm_crb_mmio(TpmCrbState *t, uint64_t off, int is_write, uint32_t *va
 
 /* ---- VirtIO-GPU, VirtIO-Input & FloorPort (desktop_hw_vmm_virtio.c) ---- */
 int write_ppm_p6(const char *path, const uint8_t *rgb);
-int handle_gpu_mmio(GpuState *gpu, uint8_t *ram, uint64_t off, int is_write,
+int handle_gpu_mmio(GpuState *gpu, InteractiveState *is, uint8_t *ram, uint64_t off, int is_write,
                     uint32_t *val, uint32_t *vmm_clock_ms, uint64_t t0_ns);
-int handle_inp_mmio(const VmmOpts *o, int *ev_idx, uint64_t off, int is_write,
+int handle_inp_mmio(const VmmOpts *o, InteractiveState *is, int *ev_idx, uint64_t off, int is_write,
                     uint32_t *val, uint32_t *vmm_clock_ms);
 int handle_ks_mmio(KsState *ks, uint64_t off, int is_write, uint32_t *val);
+
+/* ---- Interactive Socket, Safe Directory Custody & Off-Loop SNAP (desktop_hw_vmm_interactive.c) ---- */
+int validate_safe_dir(const char *path);
+int interactive_init(InteractiveState *is, const VmmOpts *o);
+void interactive_cleanup(InteractiveState *is);
+void interactive_trigger_sak(InteractiveState *is);
+void interactive_poll(InteractiveState *is, GpuState *gpu);
+int interactive_check_watchdog(InteractiveState *is);
 
 /* ---- VirtIO-Blk MMIO Device (desktop_hw_vmm_blk.c) ---- */
 int blk_init(BlkState *blk, const char *image_path);
