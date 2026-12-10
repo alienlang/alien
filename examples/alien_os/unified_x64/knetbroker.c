@@ -777,24 +777,31 @@ void netbroker_handle_send_from_user(unsigned d, u64 *f, u64 cap, u64 msg, u64 v
         }
         invlpg(va);
         if (ncpu > 1) {
-            u32 mask = ((1u << ncpu) - 1u) & ~(1u << cpu_id());
-            spin_lock(&shoot_lock);
-            i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
-            i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 5000000) : -1;
-            spin_unlock(&shoot_lock);
-            if (tw < 0) {
-                rf = spin_lock_irqsave(&frame_lock);
-                frame_owner[((u64)pa - G_POOL) / PG] = KERNEL_RECLAIM;
-                __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
-                if (tx->active && tx->tx_gen == reserved_tx_gen) {
-                    tx->active = 0;
-                    tx->state = NB_IDLE;
-                    if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
+            u32 mask = __atomic_load_n(&doms[d].loaded_cpu_mask, __ATOMIC_ACQUIRE) & ((1u << ncpu) - 1u) & ~(1u << cpu_id());
+            if (mask != 0) {
+                u64 rf_irq;
+                __asm__ volatile("pushfq; pop %0" : "=r"(rf_irq));
+                __asm__ volatile("sti" ::: "memory");
+                spin_lock(&shoot_lock);
+                i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
+                i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 50000000) : -1;
+                spin_unlock(&shoot_lock);
+                if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
+                if (tw < 0) {
+                    print("CAPSTONE_TLB_WAIT_TIMEOUT tlb_wait\n");
+                    rf = spin_lock_irqsave(&frame_lock);
+                    frame_owner[((u64)pa - G_POOL) / PG] = KERNEL_RECLAIM;
+                    __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
+                    if (tx->active && tx->tx_gen == reserved_tx_gen) {
+                        tx->active = 0;
+                        tx->state = NB_IDLE;
+                        if (g_netbroker_in_flight > 0) g_netbroker_in_flight--;
+                    }
+                    spin_unlock_irqrestore(&frame_lock, rf);
+                    doms[d].quarantined = 1;
+                    f[F_RAX] = (u64)AOS_EIO;
+                    return;
                 }
-                spin_unlock_irqrestore(&frame_lock, rf);
-                doms[d].quarantined = 1;
-                f[F_RAX] = (u64)AOS_EIO;
-                return;
             }
         }
         rf = spin_lock_irqsave(&frame_lock);
@@ -972,19 +979,26 @@ void netbroker_handle_reply_from_files(unsigned d, u64 *f, u64 msg, u64 va, u64 
         }
         invlpg(va);
         if (ncpu > 1) {
-            u32 mask = ((1u << ncpu) - 1u) & ~(1u << cpu_id());
-            spin_lock(&shoot_lock);
-            i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
-            i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 5000000) : -1;
-            spin_unlock(&shoot_lock);
-            if (tw < 0) {
-                rf = spin_lock_irqsave(&frame_lock);
-                frame_owner[((u64)pa - G_POOL) / PG] = KERNEL_RECLAIM;
-                __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
-                spin_unlock_irqrestore(&frame_lock, rf);
-                doms[d].quarantined = 1;
-                f[F_RAX] = (u64)AOS_EIO;
-                return;
+            u32 mask = __atomic_load_n(&doms[d].loaded_cpu_mask, __ATOMIC_ACQUIRE) & ((1u << ncpu) - 1u) & ~(1u << cpu_id());
+            if (mask != 0) {
+                u64 rf_irq;
+                __asm__ volatile("pushfq; pop %0" : "=r"(rf_irq));
+                __asm__ volatile("sti" ::: "memory");
+                spin_lock(&shoot_lock);
+                i64 seq = tlb_shoot(mbox, MBOX_LEN, LAPIC, LAPIC_LEN, (i64)mask, (i64)va);
+                i64 tw = seq >= 0 ? tlb_wait(mbox, MBOX_LEN, (i64)mask, seq, 50000000) : -1;
+                spin_unlock(&shoot_lock);
+                if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
+                if (tw < 0) {
+                    print("CAPSTONE_TLB_WAIT_TIMEOUT tlb_wait\n");
+                    rf = spin_lock_irqsave(&frame_lock);
+                    frame_owner[((u64)pa - G_POOL) / PG] = KERNEL_RECLAIM;
+                    __atomic_sub_fetch(&doms[d].pages, 1, __ATOMIC_RELAXED);
+                    spin_unlock_irqrestore(&frame_lock, rf);
+                    doms[d].quarantined = 1;
+                    f[F_RAX] = (u64)AOS_EIO;
+                    return;
+                }
             }
         }
         rf = spin_lock_irqsave(&frame_lock);

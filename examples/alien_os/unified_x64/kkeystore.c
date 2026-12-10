@@ -2504,6 +2504,12 @@ static void ks_print_dec(u64 v) {
     print(buf);
 }
 
+static inline u64 ks_rdtsc_serialized(void) {
+    u32 lo = 0, hi = 0;
+    __asm__ volatile("lfence\n\trdtsc\n\tlfence" : "=a"(lo), "=d"(hi) :: "memory");
+    return ((u64)hi << 32) | (u64)lo;
+}
+
 static void ks_test_halt(int pass, const char *tag) {
     print(pass ? "CAPSTONE_V21_TEST PASS " : "CAPSTONE_V21_TEST FAIL ");
     print(tag);
@@ -2976,29 +2982,33 @@ void kkeystore_run_v21_test(u64 test_mode, u64 rel_svn) {
     }
 
     if (test_mode == 105u) {
-        /* CAP-B4: isolated equal-work component timings (3 warmup + 15 timed iters). */
+        /* CAP-B4: isolated in-kernel Ring-0 leaf timings (3 warmup + 15 timed iters).
+         * Fails closed on any non-zero return value before printing CAP_B4_CYCLES or PASS. */
         u8 ctr_out[8];
         u64 t0 = 0, t1 = 0, sum_ctr = 0, sum_seal = 0, sum_fresh = 0;
         for (int i = 0; i < 18; i++) {
-            t0 = uk_rdtsc();
-            kkeystore_syscall(ST_ND, 2u, 1ULL, root_cap, KS_OP_COUNTER_READ, 0, 0, (u64)ctr_out, 8, &rdx);
-            t1 = uk_rdtsc();
+            t0 = ks_rdtsc_serialized();
+            i64 rc = kkeystore_syscall(ST_ND, 2u, 1ULL, root_cap, KS_OP_COUNTER_READ, 0, 0, (u64)ctr_out, 8, &rdx);
+            t1 = ks_rdtsc_serialized();
+            if (rc != 0) ks_test_halt(0, "cap_b4_bench");
             if (i >= 3) sum_ctr += (t1 - t0);
         }
         static u8 pt4k[4032], sec4k[4096];
         ks_zero(pt4k, sizeof pt4k);
         for (int i = 0; i < 18; i++) {
-            t0 = uk_rdtsc();
-            aosk_seal_sector(g_aosk_r3_key, STORE_REGION3, 1ULL, 1ULL, (u32)i, (u32)i, 0u, 4032u, pt4k, sec4k);
-            t1 = uk_rdtsc();
+            t0 = ks_rdtsc_serialized();
+            i64 rc = aosk_seal_sector(g_aosk_r3_key, STORE_REGION3, 1ULL, 1ULL, (u32)i, (u32)i, 0u, 4032u, pt4k, sec4k);
+            t1 = ks_rdtsc_serialized();
+            if (rc != 0) ks_test_halt(0, "cap_b4_bench");
             if (i >= 3) sum_seal += (t1 - t0);
         }
         u8 anc[112];
-        ktpm_fresh_read(anc);
+        if (ktpm_fresh_read(anc) != 0) ks_test_halt(0, "cap_b4_bench");
         for (int i = 0; i < 18; i++) {
-            t0 = uk_rdtsc();
-            ktpm_fresh_write(anc);
-            t1 = uk_rdtsc();
+            t0 = ks_rdtsc_serialized();
+            i64 rc = ktpm_fresh_write(anc);
+            t1 = ks_rdtsc_serialized();
+            if (rc != 0) ks_test_halt(0, "cap_b4_bench");
             if (i >= 3) sum_fresh += (t1 - t0);
         }
         print("CAP_B4_CYCLES ctr_read="); ks_print_dec(sum_ctr / 15ULL);
