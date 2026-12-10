@@ -301,6 +301,8 @@ class WorkerTransport {
       }
       if (cmd === 'syncStep') return await this._host.syncStep(args.dbId, args.req);
       if (cmd === 'syncAbort') return await this._host.syncAbort(args.dbId, args.peerId);
+      if (cmd === 'syncSeal') return await this._host.syncSeal(args.dbId, args.direction, args.rawAdmc);
+      if (cmd === 'syncOpen') return await this._host.syncOpen(args.dbId, args.expectedDir, args.sealedEnv);
       if (cmd === 'stats') return await this._host.stats(args.dbId);
       if (cmd === 'poll') return await this._host.poll(args.dbId);
       if (cmd === 'unsubscribe') return await this._host.unsubscribe(args.dbId, args.subId);
@@ -402,6 +404,9 @@ function sanitizeWorkerOptions(options = {}) {
   if (clean.wasmUrl !== undefined && clean.wasmUrl !== null) {
     clean.wasmUrl = String(clean.wasmUrl);
   }
+  if (clean.sealWasmUrl !== undefined && clean.sealWasmUrl !== null) {
+    clean.sealWasmUrl = String(clean.sealWasmUrl);
+  }
   return clean;
 }
 
@@ -416,6 +421,7 @@ export class AlienDBMobile {
     this.readOnly = Boolean(meta.readOnly);
     this.durabilityDegraded = Boolean(meta.durabilityDegraded);
     this.persisted = Boolean(meta.persisted);
+    this.manifestGeneration = meta.manifestGeneration ?? 0n;
     this._closed = false;
   }
 
@@ -534,6 +540,14 @@ export class AlienDBMobile {
 
   async syncAbort(peerId) {
     return await this._transport.call('syncAbort', { dbId: this._dbId, peerId });
+  }
+
+  async syncSeal(direction, rawAdmc) {
+    return await this._transport.call('syncSeal', { dbId: this._dbId, direction, rawAdmc });
+  }
+
+  async syncOpen(expectedDir, sealedEnv) {
+    return await this._transport.call('syncOpen', { dbId: this._dbId, expectedDir, sealedEnv });
   }
 
   async stats() {
