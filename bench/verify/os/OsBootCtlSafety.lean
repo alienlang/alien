@@ -113,9 +113,9 @@ theorem ctl_frozen_preserves_tries (st tr : Int) (hst : 0 <= st /\ st <= 3) (htr
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp [show 0 <= st from hst.1, show st <= 3 from hst.2, show 0 <= tr from htr.1, show tr <= 7 from htr.2]
 
--- 10. Unfrozen PENDING slot on its final try (tr = 1) retires strictly to BAD (3) with 0 tries.
-theorem ctl_pending_last_try_retires_bad :
-    os_boot_sm_sm_ctl_trial_next_state_typed 1 1 0 = 3 /\
+-- 10. Unfrozen PENDING slot on its final try (tr = 1) publishes PENDING (1) with tr = 0 (allowing C2 on final attempt!).
+theorem ctl_pending_final_try_stays_pending_zero :
+    os_boot_sm_sm_ctl_trial_next_state_typed 1 1 0 = 1 /\
     os_boot_sm_sm_ctl_trial_next_tries_typed 1 1 0 = 0 := by
   constructor
   . unfold os_boot_sm_sm_ctl_trial_next_state_typed
@@ -126,8 +126,20 @@ theorem ctl_pending_last_try_retires_bad :
     repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
     simp
 
--- 11. Unfrozen PENDING slot with tr >= 2 stays PENDING (1) and strictly decrements tries by 1.
-theorem ctl_pending_step_decrements (tr : Int) (htr : 2 <= tr /\ tr <= 7) :
+-- 11. Unfrozen exhausted PENDING slot (tr = 0) retires strictly to BAD (3) with 0 tries on next boot.
+theorem ctl_pending_exhausted_retires_bad :
+    os_boot_sm_sm_ctl_trial_next_state_typed 1 0 0 = 3 /\
+    os_boot_sm_sm_ctl_trial_next_tries_typed 1 0 0 = 0 := by
+  constructor
+  . unfold os_boot_sm_sm_ctl_trial_next_state_typed
+    repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
+    simp
+  . unfold os_boot_sm_sm_ctl_trial_next_tries_typed
+    repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
+    simp
+
+-- 12. Unfrozen PENDING slot with tr >= 1 stays PENDING (1) and strictly decrements tries by 1.
+theorem ctl_pending_step_decrements (tr : Int) (htr : 1 <= tr /\ tr <= 7) :
     os_boot_sm_sm_ctl_trial_next_state_typed 1 tr 0 = 1 /\
     os_boot_sm_sm_ctl_trial_next_tries_typed 1 tr 0 = tr - 1 := by
   constructor
@@ -135,7 +147,7 @@ theorem ctl_pending_step_decrements (tr : Int) (htr : 2 <= tr /\ tr <= 7) :
     repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
     have h1 : 0 <= tr := by omega
     have h2 : tr <= 7 := by omega
-    have h3 : ¬ (tr <= 1) := by omega
+    have h3 : tr ≠ 0 := by omega
     simp [h1, h2, h3]
   . unfold os_boot_sm_sm_ctl_trial_next_tries_typed
     rw [aFxSubInt_eq (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)]
@@ -145,35 +157,33 @@ theorem ctl_pending_step_decrements (tr : Int) (htr : 2 <= tr /\ tr <= 7) :
     have h3 : 1 <= tr := by omega
     simp [h1, h2, h3]
 
--- 12. Multi-step induction: k unfrozen trial boots from PENDING(tr = k) terminate in BAD(3) with 0 tries!
+-- 13. Multi-step induction: k unfrozen trial decrements reach PENDING(0), and the (k+1)-th step retires to BAD(3)!
 def ctlTrialIter : Nat -> Int -> Int -> Int × Int
   | 0, st, tr => (st, tr)
   | n + 1, st, tr =>
       ctlTrialIter n (os_boot_sm_sm_ctl_trial_next_state_typed st tr 0)
                      (os_boot_sm_sm_ctl_trial_next_tries_typed st tr 0)
 
-theorem ctl_trial_terminates_bad : ∀ (k : Nat), 1 <= k -> k <= 7 ->
-    ctlTrialIter k 1 (k : Int) = (3, 0) := by
+theorem ctl_trial_terminates_bad : ∀ (k : Nat), k <= 7 ->
+    ctlTrialIter (k + 1) 1 (k : Int) = (3, 0) := by
   intro k
   induction k with
-  | zero => intro h; omega
+  | zero =>
+      intro _
+      simp only [ctlTrialIter]
+      have h0 : ((0 : Nat) : Int) = 0 := rfl
+      rw [h0]
+      have h := ctl_pending_exhausted_retires_bad
+      rw [h.1, h.2]
   | succ m ih =>
-      intro hlo hhi
-      cases m with
-      | zero =>
-          simp only [ctlTrialIter]
-          have h1 : ((0 + 1 : Nat) : Int) = 1 := rfl
-          rw [h1]
-          have h := ctl_pending_last_try_retires_bad
-          rw [h.1, h.2]
-      | succ p =>
-          simp only [ctlTrialIter]
-          have htr : 2 <= ((p + 2 : Nat) : Int) /\ ((p + 2 : Nat) : Int) <= 7 := by omega
-          have hstep := ctl_pending_step_decrements ((p + 2 : Nat) : Int) htr
-          rw [hstep.1, hstep.2]
-          have heq : ((p + 2 : Nat) : Int) - 1 = ((p + 1 : Nat) : Int) := by omega
-          rw [heq]
-          exact ih (by omega) (by omega)
+      intro hhi
+      simp only [ctlTrialIter]
+      have htr : 1 <= ((m + 1 : Nat) : Int) /\ ((m + 1 : Nat) : Int) <= 7 := by omega
+      have hstep := ctl_pending_step_decrements ((m + 1 : Nat) : Int) htr
+      rw [hstep.1, hstep.2]
+      have heq : ((m + 1 : Nat) : Int) - 1 = (m : Int) := by omega
+      rw [heq]
+      exact ih (by omega)
 
 -- 13. Unfrozen sequence advance is strictly monotonic below SM_MAX_ID and refuses overflow at SM_MAX_ID.
 theorem ctl_seq_strict_monotone (seq : Int) (h : 1 <= seq /\ seq < SM_MAX_ID) :
@@ -202,31 +212,24 @@ theorem ctl_seq_frozen_preserved (seq : Int) (h : 1 <= seq /\ seq <= SM_MAX_ID) 
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp [show 1 <= seq from h.1, show seq <= 4503599627370495 from h.2]
 
--- 14. Anchor-copy exclusion: NEVER overwrites the active slot or any PENDING(1)/GOOD(2) slot!
-theorem ctl_anchor_copy_never_clobbers_active (slot st_a st_b : Int)
-    (hs : 0 <= slot /\ slot <= 1) (ha : 0 <= st_a /\ st_a <= 3) (hb : 0 <= st_b /\ st_b <= 3) :
-    os_boot_sm_sm_ctl_anchor_copy_safe_typed slot slot st_a st_b = 0 := by
+-- 15. Section 7.4 anchor-copy planner exclusion: writing is permitted ONLY for FREE (0), NEVER MATCH (1) or RESERVED (2)!
+theorem ctl_anchor_copy_free_allowed :
+    os_boot_sm_sm_ctl_anchor_copy_safe_typed 0 = 1 := by
   unfold os_boot_sm_sm_ctl_anchor_copy_safe_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
-  simp [show 0 <= slot from hs.1, show slot <= 1 from hs.2,
-        show 0 <= st_a from ha.1, show st_a <= 3 from ha.2,
-        show 0 <= st_b from hb.1, show st_b <= 3 from hb.2]
+  simp
 
-theorem ctl_anchor_copy_never_clobbers_good_or_pending_a (act st_a st_b : Int)
-    (hact : 0 <= act /\ act <= 1) (hb : 0 <= st_b /\ st_b <= 3) (ha : st_a = 1 \/ st_a = 2) :
-    os_boot_sm_sm_ctl_anchor_copy_safe_typed 0 act st_a st_b = 0 := by
+theorem ctl_anchor_copy_never_clobbers_match :
+    os_boot_sm_sm_ctl_anchor_copy_safe_typed 1 = 0 := by
   unfold os_boot_sm_sm_ctl_anchor_copy_safe_typed
-  have ha_b : 0 <= st_a /\ st_a <= 3 := by omega
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
-  rcases ha with rfl | rfl <;> (by_cases h0 : act = 0 <;> simp [h0, hact.1, hact.2, hb.1, hb.2])
+  simp
 
-theorem ctl_anchor_copy_never_clobbers_good_or_pending_b (act st_a st_b : Int)
-    (hact : 0 <= act /\ act <= 1) (ha : 0 <= st_a /\ st_a <= 3) (hb : st_b = 1 \/ st_b = 2) :
-    os_boot_sm_sm_ctl_anchor_copy_safe_typed 1 act st_a st_b = 0 := by
+theorem ctl_anchor_copy_never_clobbers_reserved :
+    os_boot_sm_sm_ctl_anchor_copy_safe_typed 2 = 0 := by
   unfold os_boot_sm_sm_ctl_anchor_copy_safe_typed
-  have hb_b : 0 <= st_b /\ st_b <= 3 := by omega
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
-  rcases hb with rfl | rfl <;> (by_cases h1 : act = 1 <;> simp [h1, hact.1, hact.2, ha.1, ha.2])
+  simp
 
 #print axioms ctl_mirror_both_invalid
 #print axioms ctl_mirror_only_a_valid
@@ -237,14 +240,15 @@ theorem ctl_anchor_copy_never_clobbers_good_or_pending_b (act st_a st_b : Int)
 #print axioms ctl_mirror_equal_seq_match
 #print axioms ctl_frozen_preserves_state
 #print axioms ctl_frozen_preserves_tries
-#print axioms ctl_pending_last_try_retires_bad
+#print axioms ctl_pending_final_try_stays_pending_zero
+#print axioms ctl_pending_exhausted_retires_bad
 #print axioms ctl_pending_step_decrements
 #print axioms ctl_trial_terminates_bad
 #print axioms ctl_seq_strict_monotone
 #print axioms ctl_seq_overflow_refused
 #print axioms ctl_seq_frozen_preserved
-#print axioms ctl_anchor_copy_never_clobbers_active
-#print axioms ctl_anchor_copy_never_clobbers_good_or_pending_a
-#print axioms ctl_anchor_copy_never_clobbers_good_or_pending_b
+#print axioms ctl_anchor_copy_free_allowed
+#print axioms ctl_anchor_copy_never_clobbers_match
+#print axioms ctl_anchor_copy_never_clobbers_reserved
 
 end OsBootCtlSafety

@@ -114,14 +114,6 @@ theorem ks_prepare_strict_successor (frz rec inf ng cg : Int)
   by_cases hc : frz = 0 /\ rec = 1 /\ inf = 0 /\ ng = cg + 1
   . exact hc
   . exfalso
-    have h0 : (if _h :
-        ((((((((((decide (frz >= 0) && decide (frz <= 1)) && decide (rec >= 0)) && decide (rec <= 1)) &&
-            decide (inf >= 0)) && decide (inf <= 1)) && decide (cg >= 0)) && decide (cg < 4503599627370495)) &&
-            decide (ng >= 1)) && decide (ng <= 4503599627370495)) &&
-            decide (frz = 0) && decide (rec = 1) && decide (inf = 0) && decide (ng = cg + 1)) then (1 : Int) else 0) = 0 := by
-      split
-      . next ht => simp only [Bool.and_eq_true, decide_eq_true_eq] at ht; exfalso; apply hc; omega
-      . rfl
     split at hok
     . next ht => simp only [Bool.and_eq_true, decide_eq_true_eq] at ht; apply hc; omega
     . omega
