@@ -645,10 +645,45 @@
         (fx/fcw (custom-plan b 5376 b5 (text-roles) (list (af/make-ampkprogram 1 0 4)) sv (std-ops))
                 "CANONICAL" 5 "oversized static region"))))
 
+  ;; Regressions for 32-bit stride-grid wraparound (OP_ALIAS) and >nsp stride-wrapping views (OK).
+  (def- stride-grid-regressions ((v str)) -> (list fx/Case)
+    (let* ((wrap-copy (custom-plan v 4294967296
+                        (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                              (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                              (af/make-ampkbuffer nil 0 4294967296 6))
+                        (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
+                        (list (af/make-ampkprogram 3 0 1))
+                        (list (af/make-ampkview 4 0 2147483652 2147483656 2147483644 1)
+                              (af/make-ampkview 4 0 2147483652 2147483656 4 1))
+                        (list (af/make-ampkop 14 0 (list 0 1) (list 4) 0 0))))
+           (wv (af/make-ampkview 3 0 32 64 40 19))
+           (cover-ok (custom-plan v 5952
+                       (list (af/make-ampkbuffer t 0 2048 6) (af/make-ampkbuffer t 2048 4 6)
+                             (af/make-ampkbuffer t 2112 1280 6) (af/make-ampkbuffer t 3392 1280 6)
+                             (af/make-ampkbuffer nil 4672 1280 6))
+                       (list (af/make-ampkrole 2 0) (af/make-ampkrole 6 1) (af/make-ampkrole 9 2) (af/make-ampkrole 10 3))
+                       (list (af/make-ampkprogram 3 0 11))
+                       (list wv wv wv wv wv wv wv wv
+                             (af/make-ampkview 0 0 0 64 32 20) (af/make-ampkview 0 0 32 64 32 20)
+                             (af/make-ampkview 4 0 0 64 64 20) (af/make-ampkview 4 0 0 64 40 19)
+                             (af/make-ampkview 4 0 0 64 4 1) (af/make-ampkview 1 0 0 4 4 1)
+                             (af/make-ampkview 3 0 0 64 64 20))
+                       (list (af/make-ampkop 15 0 (list 8 9 10) (list 32 32) 0 0)
+                             (af/make-ampkop 14 0 (list 11 0) (list 40) 0 0) (af/make-ampkop 14 0 (list 11 1) (list 40) 0 0)
+                             (af/make-ampkop 14 0 (list 11 2) (list 40) 0 0) (af/make-ampkop 14 0 (list 11 3) (list 40) 0 0)
+                             (af/make-ampkop 14 0 (list 11 4) (list 40) 0 0) (af/make-ampkop 14 0 (list 11 5) (list 40) 0 0)
+                             (af/make-ampkop 14 0 (list 11 6) (list 40) 0 0) (af/make-ampkop 14 0 (list 11 7) (list 40) 0 0)
+                             (af/make-ampkop 14 0 (list 10 14) (list 64) 0 0)
+                             (af/make-ampkop 14 0 (list 12 13) (list 4) 0 0)))))
+      (list (fx/fcw wrap-copy "OP_ALIAS" 0 "4 GiB stride-grid c0+rb == 2^32 alias check must not wrap in u32")
+            (fx/fc cover-ok "OK" "stride-wrapping VAD_STAGE views (>nsp active rects) plus full cover"))))
+
   ;; All Track 3b op/predicate negative cases.
   (def op-negative-cases ((b str) (w str) (w16 str) (v str) (i str)) -> (list fx/Case) !io
     (append (allow-sig-negatives b w v i)
-            (append (operand-negatives b w v i) (append (predicate-negatives b w w16) (speech-pad-negatives)))))
+            (append (operand-negatives b w v i)
+                    (append (predicate-negatives b w w16)
+                            (append (speech-pad-negatives) (stride-grid-regressions v))))))
 
   ;; ---- Scale & 1,024-buffer cap fixtures ----
 
