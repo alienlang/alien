@@ -1,4 +1,3 @@
-#!/usr/bin/env alien-run
 ;;; examples/games/render_showcase_gif.aln -- Rule 14 pure-Alien interactive showcase GIF renderer.
 ;;;
 ;;; Steps Saucer Breaker, Swarm of Gliese, and Titan Defense live through their real pure-Alien
@@ -258,12 +257,14 @@
     (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
       ((r/Err e) (progn (print (cat "[FAIL] render_showcase_gif: " e)) 1))
       ((r/Ok bytes)
-       (if (fx> (len bytes) 1572864)
-         (progn (print (cat "[FAIL] render_showcase_gif: exceeds 1.5 MiB cap (" (str (len bytes)) " B)")) 1)
-         (if chk
+        (cond
+          ((fx> (len bytes) 1572864)
+           (progn (print (cat "[FAIL] render_showcase_gif: exceeds 1.5 MiB cap (" (str (len bytes)) " B)")) 1))
+          (chk
            (if (and (sh/file-p out-path) (gcore/ag-bytes-eq? (read-file out-path) bytes))
              (progn (print (cat "[PASS] render_showcase_gif --check: fresh (" (str (len bytes)) " B, 24 frames, 640x400)")) 0)
-             (progn (print "[FAIL] render_showcase_gif --check: stale or missing GIF") 1))
+             (progn (print "[FAIL] render_showcase_gif --check: stale or missing GIF") 1)))
+          (t
            (progn
              (write-file out-path bytes)
              (print (cat "[PASS] render_showcase_gif: wrote " out-path " (" (str (len bytes)) " B, 24 frames, 640x400)"))
