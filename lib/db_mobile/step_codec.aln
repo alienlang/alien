@@ -13,8 +13,8 @@
     mv-list-0
     mv-ok-resp mv-err-resp
     fast-decode-get-req fast-decode-write-req
-    encode-get-ok-resp encode-get-body encode-query-rows-ok-resp encode-range-body encode-delta-range-body
-    encode-write-ok-resp
+    encode-get-ok-resp encode-get-body encode-query-rows-ok-resp encode-range-body encode-range-body-checked
+    encode-delta-range-body encode-write-ok-resp
     i64-list-to-mv str-list-to-mv mv-to-str-list mv-to-i64-list
     dbval-to-mv mv-to-dbval dbrow-to-mv mv-to-dbrow dbrows-to-mv
     mv-to-mobile-table mv-to-mobile-tables
@@ -801,12 +801,23 @@
              ((sb1 !strbuf) (push-dbrow-mv! sb0 r0)))
         (strbuf-to-str sb1))))
 
-  ;; Encode raw OP-QUERY rows Mv body [rows...] without ADMR envelope, size pre-pass, or CRC (for in-process R1 API).
+  ;; Encode raw OP-QUERY rows Mv body [rows...] without ADMR envelope or CRC (for in-process R1 API).
   (def encode-range-body ((rows (list dbt/DbRow))) -> str
     (let* ((nrows (len rows))
            ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-new (fx+ 5 (fx* nrows 96))) 7) nrows))
            ((sb1 !strbuf) (push-dbrows-mv! sb0 rows)))
       (strbuf-to-str sb1)))
+
+  ;; Checked raw OP-QUERY rows Mv body encoder: rejects > ADMP-MAX-LIST-ITEMS or > ADMR-MAX-BYTES BEFORE allocation,
+  ;; returning nil when oversized so direct R1 range scans fail closed with ADM-ABI-ERR-TOO-LARGE.
+  (def encode-range-body-checked ((rows (list dbt/DbRow))) -> (? str)
+    (bind (nrows rbytes) (dbrows-mv-size-loop rows 0 0)
+      (let ((total (fx+ 5 rbytes)))
+        (if (or (fx> nrows (pr/ADMP-MAX-LIST-ITEMS)) (fx> total (pr/ADMR-MAX-BYTES)))
+          nil
+          (let* (((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-new total) 7) nrows))
+                 ((sb1 !strbuf) (push-dbrows-mv! sb0 rows)))
+            (strbuf-to-str sb1))))))
 
   ;; Single-pass loop pushing delta rows in [cur..hi] directly into sb (100% tail-recursive, zero cons lists).
   (def- push-delta-range-loop ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (lim i64) (cnt i64) (sb !strbuf))
