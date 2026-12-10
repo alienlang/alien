@@ -14,6 +14,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import w8_oracle :as w8o)
 
 ;; ------------------------------------------------------------------------------------------------ pins
 ;; Repository commit whose AlienPic photos and AlienTouch capture the fixtures are generated from.
@@ -48,6 +49,7 @@
         (list "vp8l-decode/photo1080_ll" "vp8l-decode" "photo1080_ll.webp" "1920x1080x4x8")
         (list "vp8l-decode/sticker1024_ll" "vp8l-decode" "sticker1024_ll.webp" "1024x1024x4x8")
         (list "vp8l-decode/ui840_ll" "vp8l-decode" "ui840_ll.webp" "840x630x4x8")
+        (list "vp8-decode/photo1080_q75" "vp8-decode" "photo1080_q75.webp" "1920x1080x4x8")
         (list "vp8l-encode/photo_1920x1080.rgba" "vp8l-encode" "photo_1920x1080.rgba" "1920" "1080" "4")
         (list "vp8l-encode/sticker_1024x1024.rgba" "vp8l-encode" "sticker_1024x1024.rgba" "1024" "1024" "4")
         (list "vp8l-encode/ui_840x630.rgba" "vp8l-encode" "ui_840x630.rgba" "840" "630" "4")))
@@ -874,6 +876,11 @@
              (mc (rec-field (run-arm am "libwebp" "dec-webp" f "1" nil (o "wc")) "meta")))
          (same (cat "Alien vs libwebp " (nth 0 row)) (o "wa") (o "wc") ma mc)
          (same (cat "manifest geometry " (nth 0 row)) (o "wc") (o "wc") mc (nth 3 row))))
+      ((equal g "vp8-decode")
+       (let ((ma (rec-field (run-arm am "alien" "dec-vp8" f "1" nil (o "v8a")) "meta"))
+             (mc (rec-field (run-arm am "libwebp" "dec-webp" f "1" nil (o "v8c")) "meta")))
+         (same (cat "manifest geometry " (nth 0 row)) (o "v8a") (o "v8a") ma (nth 3 row))
+         (same (cat "libwebp geometry " (nth 0 row)) (o "v8c") (o "v8c") mc (nth 3 row))))
       (t (progn
            (run-arm am "alien" "enc-webp" f "1" geom (o "va.webp"))
            (run-arm am "alien-p6" "enc-webp" f "1" geom (o "va6.webp"))
@@ -1255,25 +1262,23 @@
     (if (fx< i 0) -1 (let ((v (s/parse-uint (car (s/split-ws (sub text (fx+ i (fx+ (len name) 1)) (len text))))))) (if (fixnump v) v -1)))))
 
 ;; ------------------------------------------------------------------------------------------------ timed rounds
-(def- group-mode ((g str)) -> str
-  (cond ((equal g "png-decode") "dec-png") ((equal g "png-encode") "enc-png") ((or (equal g "vp8l-decode") (equal g "vp8-decode")) "dec-webp")
-        ((equal g "camera") "camera") (t "enc-webp")))
+(def- group-mode ((g str) (arm str)) -> str
+  (cond ((equal g "png-decode") "dec-png") ((equal g "png-encode") "enc-png")
+        ((equal g "vp8-decode") (if (equal arm "alien") "dec-vp8" "dec-webp"))
+        ((equal g "vp8l-decode") "dec-webp") ((equal g "camera") "camera") (t "enc-webp")))
 
 ;; The timed arms of a row group.
 (def- group-arms ((g str)) -> (list str)
   (cond ((equal g "png-decode") (list "alien" "libpng" "wuffs")) ((equal g "png-encode") (list "alien" "libpng"))
-        ((equal g "vp8l-decode") (list "alien" "libwebp")) ((equal g "report") (list "alien" "libpng"))
-        ((equal g "vp8-decode") (list "libwebp")) ((equal g "camera") (list "libyuv-reused" "libyuv-fresh"))
+        ((or (equal g "vp8l-decode") (equal g "vp8-decode")) (list "alien" "libwebp"))
+        ((equal g "report") (list "alien" "libpng"))
+        ((equal g "camera") (list "libyuv-reused" "libyuv-fresh"))
         (t (list "alien" "alien-p6" "libwebp-p0" "libwebp-p6"))))
 
-;; Reference-only rows (design Sections 2 and 10.2 W1): VP8 lossy decode until W8 and the camera stages until W5. They
-;; have no Alien arm or oracle yet, never enter a gate or an aggregate, and are timed only for the record.
+;; Reference-only rows (design Sections 2 and 10.2): camera stages (VP8 lossy promoted to scored-rows in W8).
 (def- reference-rows () -> (list (list str))
-  (list (list "vp8-decode/photo1080_q75" "vp8-decode" "photo1080_q75.webp")
-        (list "camera/nv21-rgba-1080p" "camera" "photo_1920x1080.rgb" "nv21-rgba")
-        (list "camera/bilinear-1080p-720p" "camera" "photo_1920x1080.rgb" "bilinear-720p")
-        (list "camera/box-1080p-480x270" "camera" "photo_1920x1080.rgb" "box-480x270")
-        (list "camera/rgba-gray-1080p" "camera" "photo_1920x1080.rgb" "rgba-gray")))
+  (list (list "camera/nv21-rgba-1080p" "camera" "photo_1920x1080.rgb" "nv21-rgba") (list "camera/bilinear-1080p-720p" "camera" "photo_1920x1080.rgb" "bilinear-720p")
+        (list "camera/box-1080p-480x270" "camera" "photo_1920x1080.rgb" "box-480x270") (list "camera/rgba-gray-1080p" "camera" "photo_1920x1080.rgb" "rgba-gray")))
 
 ;; Repetitions per arm invocation: more for the small rows so their spread is measurable (camera stages: 15).
 (def- group-reps ((row (list str))) -> str
@@ -1293,7 +1298,7 @@
   (if (null order)
     acc
     (let* ((arm (car order)) (g (nth 1 row))
-           (out (step "." (pinned t0 cpu (arm-argv am arm (if (equal g "report") "dec-png" (group-mode g)) (sh/path-join fx (nth 2 row))
+           (out (step "." (pinned t0 cpu (arm-argv am arm (if (equal g "report") "dec-png" (group-mode g arm)) (sh/path-join fx (nth 2 row))
                                                    (group-reps row) (drop2 row) "0"))))
            (ns (rec-field out "ns")) (bytes (rec-field out "bytes")))
       (if (or (fx= (len ns) 0) (fx= (len bytes) 0))
@@ -1703,6 +1708,7 @@
          (_ (cstep (list w9o "--call" "main" "--args" (str (list "run" (sh/path-join dir "w9_holdout") (arms-c plain) (arms-c san))))))
          (w9cov (j/decode (read-file (sh/path-join dir "w9_holdout/w9_holdout_coverage.json"))))
          (labels (check-vp8l-labels t0 (obins-oracle ob) dir))
+         (w8res (w8o/run-w8-oracle root deps (tools-cc t0) (tools-cmake t0) bin (arms-alien plain) (sh/path-join fx "photo1080_q75.webp") (sh/path-join scratch "tmp")))
          (yuvg (check-yuv-golden t0 (arms-yuv plain) dir))
          (vflags (vp8l-flags t0 (obins-oracle ob) dir (in-dir fx (list "photo1080_ll.webp" "sticker1024_ll.webp" "ui840_ll.webp") nil)))
          (faults (fault-tests t0 deps prefix fprefix scc plain ob dir (sh/path-join fx "photo1080_q75.webp")))
@@ -1711,8 +1717,11 @@
          (_ (produce (list (arms-c plain) "mkflat" flat) (list flat)))
          (tel (telemetry (arms-alien plain) (telemetry-inputs root fx dir ml flat scratch) nil))
          (_ (print (cat "[PASS] memory telemetry: " (str (length tel)) " inputs (telemetry only, no memory-based rejection)")))
-         (doc (put (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
-                                  "encode_output_bytes" (apply vec sizes)) "w9_holdout_coverage" w9cov) "libyuv_golden" yuvg)
+         (doc (put (put (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
+                                       "encode_output_bytes" (apply vec sizes))
+                                  "w9_holdout_coverage" w9cov)
+                             "libyuv_golden" yuvg)
+                        "w8_portable_oracle" (apply vec w8res))
                    "artifacts"
                    (artifacts-json dir (list "fault_tests" "fault_asan" "oracle_fault")
                                    (artifacts-json bin (list "alien_arm" "media_arms" "media_arms_san" "wuffs_arm" "wuffs_arm_san" "yuv_arm" "oracle"
