@@ -862,7 +862,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 - **Formally verified & hardened:**
   - **2,175 public (2,437 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **1,685** public decision-kernel and wrapper state-machine proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
+  - **1,687** public decision-kernel and wrapper state-machine proofs across AlienFS, Boot, HW-HAL, Desktop, and AlienNet
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,668** negative MIR exploit tests (`1,055` x86-64 + `613` AArch64)
   - **200k-step** differential fuzzer

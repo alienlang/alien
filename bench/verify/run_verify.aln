@@ -3703,14 +3703,14 @@
        "os-net-redirect-step,os-net-derive-allowed-core,os-net-revoke-allowed-core,os-net-quota-admit,"
        "os-net-admin-allowed-core"))
 
-;; alien-lean roots of OsNetTcpExtracted: all 47 pure functions of the zero-import AlienNet v2 TCP decision kernel
+;; alien-lean roots of OsNetTcpExtracted: all 48 pure functions of the zero-import AlienNet v2 TCP decision kernel
 ;; lib/os_net_tcp_access.aln (docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 2.5), extracted from the whole module.
 (def rv-os-net-tcp-access-roots ()
   (cat "os-net-tcp-valid-id-p,os-net-tcp-valid-ts-p,os-net-tcp-flag-p,os-net-tcp-lease-ok,"
        "os-net-tcp-u32,os-net-tcp-seq-diff,os-net-tcp-seq-lt,os-net-tcp-seq-le,os-net-tcp-seq-ge,"
        "os-net-tcp-seq-in-wnd,os-net-tcp-rst-action,os-net-tcp-ack-plausible,os-net-tcp-ack-valid,"
        "os-net-tcp-ack-advances,os-net-tcp-wnd-update-ok,os-net-tcp-open-admit,os-net-tcp-state-step,"
-       "os-net-tcp-release-bump-gen-p,os-net-tcp-gen-next,os-net-tcp-gen-saturated-p,"
+       "os-net-tcp-conn-open-step,os-net-tcp-release-bump-gen-p,os-net-tcp-gen-next,os-net-tcp-gen-saturated-p,"
        "os-net-tcp-tx-admit,os-net-tcp-rx-admit,os-net-tcp-rcv-right-edge-next,os-net-tcp-rcv-wnd,"
        "os-net-tcp-ooo-admit,os-net-tcp-min2,os-net-tcp-iw,os-net-tcp-dup-ack-p,"
        "os-net-tcp-new-seq-admit,os-net-tcp-cc-ssthresh-loss,os-net-tcp-ca-inc,os-net-tcp-cc-step,"

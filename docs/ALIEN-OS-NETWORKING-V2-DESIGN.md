@@ -1345,12 +1345,14 @@ Every transition into `TCP-CLOSED (0)` unconditionally bumps `tcp_gen` (retiring
   ```
 - **Roughtime UDP Packet (`lib/os_net_timed.aln`, Port 2002 Only; Port-123 NTP Deferred Until NTS)**:
   ```text
-  Request (>= 1024 B padded, HW-HAL Section 5.2 IETF draft-12 VER = 0x8000000C):
-    "ROUGHTIM" framing || VER (0x8000000C) || NONC (32 B from timed's own RngCap) || PAD (zeros to >= 1024 B)
+  Request (1024 B inner / 1036 B framed, HW-HAL Section 5.2 IETF draft-12 VER = 0x8000000C, verbatim lib/os_time_auth.aln):
+    "ROUGHTIM" || u32_le(1024) || VER (0x8000000C) || NONC (32 B from timed's own RngCap) || ZZZZ (964 zero bytes)
   Response (verified against certified AOSH1 server root key + r - f coverage hull):
-    CERT (DELE online key + MINT/MAXT + SIG under root key) || SREP (MIDP in [MINT, MAXT], RADI, ROOT, VER)
-    || SIG (SREP under online key) || PATH + INDX (SHA-512 Merkle proof binding 32 B NONC to ROOT)
+    NONC (echoed 32 B) || CERT (DELE online key + MINT/MAXT in s + SIG under root key)
+    || SREP (MIDP in [MINT, MAXT] s, RADI in s, ROOT, VER = 0x8000000C, VERS incl. draft-12)
+    || SIG (SREP under online key) || PATH + INDX (< 2^depth, SHA-512(0x00 || full framed request) Merkle proof)
   Checked microsecond widening & pure RoughtimeSample (passed by timed root to os_time/time-apply-sample):
+    midp_us = checked_mul(midp_s, 1_000_000), radi_us = checked_mul(radi_s, 1_000_000),
     sample_mono_us = m (round latest receipt monotonic us, passed unmodified)
     rtt_us = (t_recv_us - t_send_us) + err_us, d_us = ceil(rtt_us * ppm_hi / 1_000_000),
     outward ms rounding (floor(lo_us / 1000), ceil(hi_us / 1000)), r - f coverage hull, src_q = TQ-AUTH (3)
