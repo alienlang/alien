@@ -2149,6 +2149,11 @@ xat_thread_bad_head_p(H) ->
         (H =:= "case") orelse
         (H =:= "match") orelse
         (H =:= "recv-match") orelse
+        (H =:= "if-some") orelse
+        (H =:= "when-some") orelse
+        (H =:= "if-match") orelse
+        (H =:= "when-match") orelse
+        (H =:= "pack-dyn") orelse
         (H =:= "let") orelse
         (H =:= "let*") orelse
         (H =:= "par-let") orelse
@@ -2178,6 +2183,10 @@ xat_thread_bad_head_p(H) ->
         (H =:= "future") orelse
         (H =:= "map") orelse
         (H =:= "->>") orelse
+        (H =:= "quasiquote") orelse
+        (H =:= "unquote") orelse
+        (H =:= "unquote-splicing") orelse
+        (H =:= "defmacro") orelse
         (H =:= "newtype")).
 
 %% Check that a list is nil-terminated rather than dotted.
