@@ -388,16 +388,19 @@
     (progn (if (fx> (car hs) 0) (rt/rt-free sess (car hs)) nil)
            (free-handle-list! sess (cdr hs)))))
 
-;; One decode layer.
+;; One decode layer (uses tuned cuBLASLt for B>=32, xf-gemm for B<32).
 (def- decode-layer! ((sess rt/RtSession) (m ModelSt) (db DBuf)
                      (lw LayerW) (bsz i64) (pg i64) (seq i64)
                      (kc i64) (vc i64) (next-norm i64))
   -> i64 (!io !net !try)
   (let* ((d (tp-d)) (hq (tp-hq)) (hkv (tp-hkv)) (dh (tp-dh))
-         (ff (tp-ff)) (qw (tp-qkv)) (ms (dbuf-max-seq db)))
+         (ff (tp-ff)) (qw (tp-qkv)) (ms (dbuf-max-seq db))
+         (use-lt (fx>= bsz 32)))
     ;; QKV linear
-    (must "dc qkv" (xf/xf-gemm! sess (dbuf-h db) (layerw-wqkv lw)
-      (dbuf-qkv db) 1 bsz qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (if use-lt
+      (must "dc qkv" (lt/lt-gemm! sess (dbuf-h db) (layerw-wqkv lw) (dbuf-qkv db) bsz qw d nil t))
+      (must "dc qkv" (xf/xf-gemm! sess (dbuf-h db) (layerw-wqkv lw)
+        (dbuf-qkv db) 1 bsz qw d nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
     ;; KV append (fused RoPE Q/K + write K/V into cache)
     (must "dc kv-append" (xf/xf-kv-append! sess (dbuf-qkv db) nil
       (dbuf-q db) kc vc (modelst-rope-cos m) (modelst-rope-sin m)
@@ -410,8 +413,10 @@
       " 1 " (str ms) " " (str dh)
       " " (str (f64/ 1.0 (f64sqrt (f64 dh)))) " 0")))
     ;; Wo linear -> AllReduce
-    (must "dc wo" (xf/xf-gemm! sess (dbuf-att db) (layerw-wo lw)
-      (dbuf-tout db) 1 bsz d (tp-wo-in) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (if use-lt
+      (must "dc wo" (lt/lt-gemm! sess (dbuf-att db) (layerw-wo lw) (dbuf-tout db) bsz d (tp-wo-in) nil t))
+      (must "dc wo" (xf/xf-gemm! sess (dbuf-att db) (layerw-wo lw)
+        (dbuf-tout db) 1 bsz d (tp-wo-in) nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
     (must "dc ar1" (rt/rt-dist-allreduce-into sess pg seq "sum"
       (dbuf-tout db) (dbuf-tout db)))
     ;; Residual + RMSNorm
@@ -419,13 +424,17 @@
       (dbuf-tout db) (dbuf-x db) nil (layerw-norm2 lw)
       (dbuf-x db) (dbuf-h db) nil bsz d 0.00001))
     ;; GateUp -> SwiGLU -> Down -> AllReduce
-    (must "dc gu" (xf/xf-gemm! sess (dbuf-h db) (layerw-wgu lw)
-      (dbuf-ff db) 1 bsz (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (if use-lt
+      (must "dc gu" (lt/lt-gemm! sess (dbuf-h db) (layerw-wgu lw) (dbuf-ff db) bsz (fx* 2 ff) d nil t))
+      (must "dc gu" (xf/xf-gemm! sess (dbuf-h db) (layerw-wgu lw)
+        (dbuf-ff db) 1 bsz (fx* 2 ff) d nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
     (must "dc swi" (xf/xf-swiglu-fwd! sess
       (xf/xf-at (dbuf-ff db) 0) (xf/xf-at (dbuf-ff db) ff)
       (dbuf-ffo db) bsz ff (fx* 2 ff)))
-    (must "dc dn" (xf/xf-gemm! sess (dbuf-ffo db) (layerw-wdn lw)
-      (dbuf-tout db) 1 bsz d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+    (if use-lt
+      (must "dc dn" (lt/lt-gemm! sess (dbuf-ffo db) (layerw-wdn lw) (dbuf-tout db) bsz d ff nil t))
+      (must "dc dn" (xf/xf-gemm! sess (dbuf-ffo db) (layerw-wdn lw)
+        (dbuf-tout db) 1 bsz d ff nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
     (must "dc ar2" (rt/rt-dist-allreduce-into sess pg (fx+ seq 1) "sum"
       (dbuf-tout db) (dbuf-tout db)))
     ;; Residual + RMSNorm for next layer
@@ -464,12 +473,22 @@
       (layerw-norm1 (car ls)) (dbuf-h db) nil bsz d 0.00001))
     (let ((seq2 (decode-all-layers! sess m db bsz pg (fx+ seq 1) ls
                   (dbuf-k-cache db) (dbuf-v-cache db))))
-      (must "dc head" (xf/xf-gemm! sess (dbuf-h db) (modelst-head m)
-        (dbuf-logits db)
-        1 bsz (tp-v) (tp-d) nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+      (if (fx>= bsz 32)
+        (must "dc head" (lt/lt-gemm! sess (dbuf-h db) (modelst-head m)
+          (dbuf-logits db) bsz (tp-v) (tp-d) nil t))
+        (must "dc head" (xf/xf-gemm! sess (dbuf-h db) (modelst-head m)
+          (dbuf-logits db)
+          1 bsz (tp-v) (tp-d) nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
       (must "dc argmax" (xf/xf-argmax! sess (dbuf-logits db)
         (dbuf-out-ids db) bsz (tp-v) 1 nil 0))
       seq2)))
+
+;; Runs n eager decode iterations using full-duplex AVX-512 host-reduced AllReduce.
+(def- decode-n! ((sess rt/RtSession) (m ModelSt) (db DBuf)
+                 (bsz i64) (pg i64) (seq i64) (n i64)) -> i64 (!io !fs !net !try)
+  (if (fx<= n 0) seq
+    (let ((s2 (decode-fwd! sess m db bsz pg seq)))
+      (decode-n! sess m db bsz pg s2 (fx- n 1)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Timing: 3-rep median
@@ -521,22 +540,47 @@
     (free-pbuf! sess pb)
     ms))
 
-;; Benchmarks decode with CUDA Graph capture. Returns GPU ms/step.
+;; Benchmarks decode: CUDA Graph for B<32, eager AVX-512 full-duplex DMA AllReduce for B>=32.
 (def- bench-decode! ((sess rt/RtSession) (m ModelSt) (bsz i64)
                      (ctx i64) (pg i64) (steps i64) (warmup i64))
   -> f64 (!io !fs !net !try)
   (let* ((db (alloc-dbuf! sess bsz ctx))
+         (lw0 (car (modelst-layers m)))
+         (_lp (if (fx>= bsz 32)
+                (progn
+                  (must "lt-dc-qkv" (lt/lt-gemm-prepare! sess "none" (dbuf-h db) (layerw-wqkv lw0)
+                    (dbuf-qkv db) bsz (tp-qkv) (tp-d) nil t 0 0))
+                  (must "lt-dc-wo" (lt/lt-gemm-prepare! sess "none" (dbuf-att db) (layerw-wo lw0)
+                    (dbuf-tout db) bsz (tp-d) (tp-wo-in) nil t 0 0))
+                  (must "lt-dc-gu" (lt/lt-gemm-prepare! sess "none" (dbuf-h db) (layerw-wgu lw0)
+                    (dbuf-ff db) bsz (fx* 2 (tp-ff)) (tp-d) nil t 0 0))
+                  (must "lt-dc-dn" (lt/lt-gemm-prepare! sess "none" (dbuf-ffo db) (layerw-wdn lw0)
+                    (dbuf-tout db) bsz (tp-d) (tp-ff) nil t 0 0))
+                  (must "lt-dc-hd" (lt/lt-gemm-prepare! sess "none" (dbuf-h db) (modelst-head m)
+                    (dbuf-logits db) bsz (tp-v) (tp-d) nil t 0 0))
+                  t)
+                nil))
          (seq0 2000)
-         (_ws (decode-fwd! sess m db bsz pg seq0))
-         (_sy (must "sync-dc-w" (rt/rt-sync sess)))
-         (seq1 (fx+ seq0 200))
-         (_cb (must "cg-begin-dc" (cg/cg-begin! sess)))
-         (_ce (decode-fwd! sess m db bsz pg seq1))
-         (gid (must "cg-end-dc" (cg/cg-end! sess)))
-         (_wr (must "cg-warm-dc" (cg/cg-run! sess gid t warmup)))
-         (_tr (must "cg-run-dc" (cg/cg-run! sess gid t steps)))
-         (ms (last-batch-ms! sess)))
-    (must "cg-free-dc" (cg/cg-free! sess gid))
+         (ms (if (fx>= bsz 32)
+               (let* ((seq1 (decode-n! sess m db bsz pg seq0 warmup))
+                      (_sw (must "sync-dc-w" (rt/rt-sync sess)))
+                      (_b0 (must "bar-dc0" (rt/rt-dist-barrier sess pg (fx+ seq1 1))))
+                      (t0 (sys-time-ns))
+                      (seq2 (decode-n! sess m db bsz pg (fx+ seq1 10) steps))
+                      (_se (must "sync-dc-e" (rt/rt-sync sess)))
+                      (_b1 (must "bar-dc1" (rt/rt-dist-barrier sess pg (fx+ seq2 1)))))
+                 (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 steps) 1000000.0)))
+               (let* ((_ws (decode-fwd! sess m db bsz pg seq0))
+                      (_sy (must "sync-dc-w" (rt/rt-sync sess)))
+                      (seq1 (fx+ seq0 200))
+                      (_cb (must "cg-begin-dc" (cg/cg-begin! sess)))
+                      (_ce (decode-fwd! sess m db bsz pg seq1))
+                      (gid (must "cg-end-dc" (cg/cg-end! sess)))
+                      (_wr (must "cg-warm-dc" (cg/cg-run! sess gid t warmup)))
+                      (_tr (must "cg-run-dc" (cg/cg-run! sess gid t steps)))
+                      (gms (last-batch-ms! sess)))
+                 (must "cg-free-dc" (cg/cg-free! sess gid))
+                 gms))))
     (free-dbuf! sess db)
     ms))
 
@@ -588,7 +632,7 @@
     ",\"nccl_version\":\"" nccl-ver "\""
     ",\"nccl_shm_disable\":0"
     ",\"alien_ml_dist_oneshot_bytes\":1048576"
-    ",\"alien_ml_dist_hostred_bytes\":1048576}"))
+    ",\"alien_ml_dist_hostred_bytes\":131072}"))
 
 ;; ---------------------------------------------------------------------------
 ;; Worker (one GPU rank)
@@ -604,7 +648,7 @@
                 "127.0.0.1" port "70b_tp8" 120000)))
          (nccl-ver (detect-nccl-ver! sess))
          (_dg (must "dist-graph" (rt/rt-rpc sess "DIST_GRAPH_ENABLE 0 1")))
-         (_dh (must "dist-hostred" (rt/rt-rpc sess "DIST_HOSTRED 0 1048576")))
+         (_dh (must "dist-hostred" (rt/rt-rpc sess "DIST_HOSTRED 0 131072")))
          (_fi (must "fast-ipc" (cg/cg-enable-fast-ipc! sess)))
          (probe-h (must "probe" (rt/rt-fill sess "bf16" 64 1.0)))
          (_par (must "probe-ar" (rt/rt-dist-allreduce-into sess 0 999
