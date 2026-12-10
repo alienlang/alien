@@ -650,6 +650,36 @@
     (chk-all-wire-dhts j-fast 2 (len j-fast) 0)
     0))
 
+;; Fills a 256x256 high-frequency RGB8 image (top-left of each 8x8 tile is 255, rest 128) for parallel cap tests.
+(def- fill-hf-256 ((v !u8-vec) (y i64) (x i64)) -> u8-vec
+  (cond
+    ((fx>= y 256) v)
+    ((fx>= x 256) (fill-hf-256 v (fx+ y 1) 0))
+    (t (let* ((i (fx* (fx+ (fx* y 256) x) 3))
+              (hi (and (fx= (fxand x 7) 0) (fx= (fxand y 7) 0)))
+              (c (if hi 255 128))
+              ((v1 !u8-vec) (u8-vec-set v i c))
+              ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) c)))
+         (fill-hf-256 (u8-vec-set v2 (fx+ i 2) c) y (fx+ x 1))))))
+
+;; Verifies parallel-band budget gates, early max-output-bytes rejection, and parallel round-trip parity.
+(def- test-parallel-band-caps () -> i64
+  (let* ((im (match (img/image-make 256 256 3 8 (fill-hf-256 (u8-vec-make 196608 0) 0 0))
+               ((res/Ok x) x) ((res/Err e) (error e))))
+         (r-small (je/jpeg-encode-opts im (je/jpeg-enc-opts 100 'y420 t 0 1024)))
+         (r-fast (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 17 262144)))
+         (r-opt (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 t 17 262144))))
+    (match r-small
+      ((res/Ok _) (error "256x256 Q100 max-out=1024 must fail"))
+      ((res/Err e) (chk (equal e "jpeg: encoded output exceeds max-output-bytes") (cat "unexpected err: " e))))
+    (let* ((jf (match r-fast ((res/Ok s) s) ((res/Err e) (error e))))
+           (jo (match r-opt ((res/Ok s) s) ((res/Err e) (error e))))
+           (df (match (jd/jpeg-decode jf) ((res/Ok d) (jd/jpegdecoded-image d)) ((res/Err e) (error e))))
+           (do (match (jd/jpeg-decode jo) ((res/Ok d) (jd/jpegdecoded-image d)) ((res/Err e) (error e)))))
+      (chk (equal (img/image-bytes df) (img/image-bytes do))
+           "256x256 parallel opt vs fast must decode identically")
+      0)))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -659,6 +689,7 @@
   (test-exhaustive-ycc)
   (test-restart-contracts)
   (test-wire-dht-and-partial-bottom)
+  (test-parallel-band-caps)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
