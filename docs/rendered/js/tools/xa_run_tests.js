@@ -2860,7 +2860,8 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("a64-scalar-codegen", "", xrtAlnScript(repo, "tests/multi_target/a64_scalar_codegen_test.aln", null), env, wd, 300n),
     xrtCmdJob("r1-u8-vec-word-copy-fill", "", xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null), env, wd, 180n),
     xrtCmdJob("gc-los-nonmoving", "", xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null), env, wd, 180n),
-    xrtCmdJob("rt-hamt-str-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", null), env, wd, 180n)
+    xrtCmdJob("rt-hamt-str-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", null), env, wd, 180n),
+    xrtCmdJob("rt-gc-num-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_gc_num_perf_test.aln", null), env, wd, 180n)
   ];
 }
 
