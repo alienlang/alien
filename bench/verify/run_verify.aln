@@ -3945,7 +3945,8 @@
              "  (def inl-word-ok-p ")))
 
 ;; alien-lean roots of MediaExtracted: 19 PNG geometry/Adam7/Paeth roots in lib/png_geom.aln, 38 camera/frame/YUV/LUT/VP8/JPEG
-;; geometry roots in lib/media_geom.aln, plus 2 JPEG encoder roots in lib/jpeg_enc_geom.aln.
+;; geometry roots in lib/media_geom.aln, 2 JPEG encoder roots in lib/jpeg_enc_geom.aln, 8 EXIF/D4 roots in
+;; lib/media_exif_geom.aln, plus 9 VP8 encoder roots in lib/webp_vp8_enc_geom.aln.
 (def rv-media-roots ()
   (cat "png_geom/valid-ct-bd?,png_geom/raw-channels,png_geom/raw-row-bytes,png_geom/filter-bpp,"
        "png_geom/png-expected-bytes,png_geom/a7-x0,png_geom/a7-y0,png_geom/a7-dx,png_geom/a7-dy,"
@@ -3964,12 +3965,22 @@
        "media_geom/lut-tet-interp,media_geom/premul-u8,"
        "media_geom/vp8-mb-dims,media_geom/vp8-next-part-end,media_geom/anmf-rect-in-canvas?,"
        "media_geom/jpeg-mcu-bounds-ok,media_geom/jpeg-scan-spec-ok,media_geom/jpeg-ac-step-ok,"
-       "jpeg_enc_geom/jpeg-enc-qscale,jpeg_enc_geom/jpeg-enc-huff-kraft-ok"))
+       "jpeg_enc_geom/jpeg-enc-qscale,jpeg_enc_geom/jpeg-enc-huff-kraft-ok,"
+       "media_exif_geom/exif-tiff-slice-ok,media_exif_geom/exif-ifd-hdr-ok,media_exif_geom/exif-ifd-entries-ok,"
+       "media_exif_geom/d4-dst-w,media_exif_geom/d4-dst-h,media_exif_geom/d4-map-x,media_exif_geom/d4-map-y,"
+       "media_exif_geom/d4-inv,"
+       "webp_vp8_enc_geom/vp8-enc-dims-ok,webp_vp8_enc_geom/vp8-enc-quality-to-qindex,"
+       "webp_vp8_enc_geom/vp8-enc-bool-split,webp_vp8_enc_geom/vp8-enc-bool-step-range,"
+       "webp_vp8_enc_geom/vp8-enc-riff-padded-len,webp_vp8_enc_geom/vp8-enc-final-caps-ok,"
+       "webp_vp8_enc_geom/vp8-enc-cap-align,webp_vp8_enc_geom/vp8-enc-working-peak,"
+       "webp_vp8_enc_geom/vp8-enc-working-bytes-ok"))
 
-;; Extract pure mobile-media geometry and predictor roots directly from lib/png_geom.aln, lib/media_geom.aln, and lib/jpeg_enc_geom.aln.
+;; Extract pure mobile-media geometry and predictor roots directly from lib/png_geom.aln, lib/media_geom.aln,
+;; lib/jpeg_enc_geom.aln, lib/media_exif_geom.aln, and lib/webp_vp8_enc_geom.aln.
 (def rv-media-extraction ()
   (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean"
-       "lib/png_geom.aln,lib/media_geom.aln,lib/jpeg_enc_geom.aln" (rv-media-roots)))
+       "lib/png_geom.aln,lib/media_geom.aln,lib/jpeg_enc_geom.aln,lib/media_exif_geom.aln,lib/webp_vp8_enc_geom.aln"
+       (rv-media-roots)))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
@@ -10161,7 +10172,7 @@
          (rq2 (if (eq (car rq1) 'ok) (rv-check-file-contract raw label root) rq1)))
     (if (eq (car rq2) 'ok) (rv-check-extracted-shadowing raw dcl label root) rq2)))
 
-;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P14).
+;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P16).
 (def rv-media-required-theorems ()
   (rv-prefix-names "MediaProofs."
     (list "p1_plain" "p1_adam7" "p1_invalid_pair" "p1_dims_out_of_range" "p1_interlace_other"
@@ -10179,7 +10190,11 @@
           "p9_vp8_mb_dims_bounds" "p10_vp8_next_part_end_bounds" "p11_anmf_rect_in_canvas_bounds"
           "p12_jpeg_mcu_bounds_ok_sound" "p12_jpeg_mcu_tight_1x1_reject"
           "p13_jpeg_scan_spec_ok_iff" "p13_jpeg_ac_step_ok_bounds"
-          "p14_jpeg_enc_qscale_bounds" "p14_jpeg_enc_huff_kraft_ok_sound")))
+          "p14_jpeg_enc_qscale_bounds" "p14_jpeg_enc_huff_kraft_ok_sound"
+          "p15_exif_tiff_slice_safe" "p15_exif_ifd_hdr_safe" "p15_exif_ifd_entries_safe"
+          "p15_d4_dst_dims_preserve_pixels" "p15_d4_map_in_bounds" "p15_d4_bijection"
+          "p16_vp8_enc_dims_ok" "p16_vp8_enc_qindex_range" "p16_vp8_enc_bool_step_range"
+          "p16_vp8_enc_final_caps_safe")))
 
 ;; Required public theorems of bench/verify/db/AlienDbExtractedProof.lean (68 extracted-code theorems across 11 lib/db modules).
 (def rv-db-extracted-required-theorems ()

@@ -1,0 +1,755 @@
+;;; tests/media/exif_test.aln -- Wave 11 Part A comprehensive EXIF, D4 frame-orient,
+;;; strict-vs-lenient JPEG/WebP/GIF admission, and deterministic mutant test suite.
+;;; Run: build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/media/exif_test.aln --run main
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as ic)
+(import jpeg :as jpeg)
+(import webp :as webp)
+(import media_exif_geom :as eg)
+(import media_exif :as mex)
+(import media_frame :as mf)
+(import media_decode_core :as mdc)
+
+;; Appends error label to errs when ok is false.
+(def- chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+  (if ok errs (cons msg errs)))
+
+;; Encodes unsigned 16-bit big-endian integer as 2-byte string.
+(def- u16be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encodes unsigned 16-bit little-endian integer as 2-byte string.
+(def- u16le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encodes unsigned 24-bit little-endian integer as 3-byte string.
+(def- u24le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))))
+
+;; Encodes unsigned 32-bit big-endian integer as 4-byte string.
+(def- u32be ((v i64)) -> str
+  (cat (u16be (fxshr v 16)) (u16be (fxand v 65535))))
+
+;; Encodes unsigned 32-bit little-endian integer as 4-byte string.
+(def- u32le ((v i64)) -> str
+  (cat (u16le (fxand v 65535)) (u16le (fxshr v 16))))
+
+;; Repeats byte b exactly n times into a string.
+(def- rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Repeats string s exactly n times into a string.
+(def- rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Hex nibble value of ASCII byte c.
+(def- hex-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t (fx- c 55))))
+
+;; Decodes a lowercase/uppercase hex string into raw bytes.
+(def- unhex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((v (fxor (fxshl (hex-val (byte s i)) 4) (hex-val (byte s (fx+ i 1))))))
+      (unhex-go s (fx+ i 2) n (strbuf-push-byte! sb v)))))
+
+;; Converts hex string s to raw bytes.
+(def- unhex ((s str)) -> str
+  (unhex-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Copies a str into a fresh u8-vec.
+(def- str->u8 ((s str)) -> u8-vec
+  (u8-vec-copy-str (u8-vec-make (len s) 0) 0 s))
+
+;; ---------------------------------------------------------------------------
+;; Synthetic TIFF, JPEG, WebP, and GIF fixture builders
+;; ---------------------------------------------------------------------------
+
+;; Encodes 16-bit integer in little-endian (le=t) or big-endian order.
+(def- e16 ((v i64) (le bool)) -> str
+  (if le (u16le v) (u16be v)))
+
+;; Encodes 32-bit integer in little-endian (le=t) or big-endian order.
+(def- e32 ((v i64) (le bool)) -> str
+  (if le (u32le v) (u32be v)))
+
+;; Builds a minimal valid TIFF IFD0 payload with optional 0x0112 orientation tag (0 = absent) and custom IFD0 offset.
+(def- mk-tiff ((le bool) (ifd-off i64) (ori i64) (tag-type i64) (tag-cnt i64)) -> str
+  (let* ((hdr (cat (if le "II" "MM") (e16 42 le) (e32 ifd-off le)))
+         (pad (rep-byte 0 (fx- ifd-off 8) (strbuf-new (fx- ifd-off 8))))
+         (entry (if (fx= ori 0)
+                  (cat (e16 256 le) (e16 3 le) (e32 1 le) (e16 100 le) (e16 0 le))
+                  (cat (e16 274 le) (e16 tag-type le) (e32 tag-cnt le) (e16 ori le) (e16 0 le)))))
+    (cat hdr pad (e16 1 le) entry (e32 0 le))))
+
+;; Wraps payload in a JPEG marker segment (0xFF mk len payload).
+(def- mk-jpeg-seg ((mk i64) (payload str)) -> str
+  (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ (len payload) 2)) payload))
+
+;; Wraps TIFF bytes in an EXIF APP1 JPEG segment.
+(def- mk-exif-app1 ((tiff str)) -> str
+  (mk-jpeg-seg 225 (cat "Exif" (bytes-byte 0) (bytes-byte 0) tiff)))
+
+;; Builds a valid 1-component baseline JPEG with custom pre-SOF segments, dimensions (w, h), and optional post-SOS APP1.
+(def- mk-solid-jpeg ((w i64) (h i64) (pre-segs str) (post-sos str)) -> str
+  (let* ((dqt (cat (unhex "ffdb004300") (rep-byte 1 64 (strbuf-new 64))))
+         (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         (sof (cat (unhex "ffc0000b08") (u16be h) (u16be w) (unhex "01011100")))
+         (sos (unhex "ffda0008010100003f00"))
+         (bx (fxshr (fx+ w 7) 3))
+         (by (fxshr (fx+ h 7) 3))
+         (nbytes (fxshr (fx+ (fxshl (fx* bx by) 1) 7) 3))
+         (ent (rep-byte 0 nbytes (strbuf-new nbytes))))
+    (cat (unhex "ffd8") pre-segs dqt dht-dc dht-ac sof sos ent post-sos (unhex "ffd9"))))
+
+;; Builds an asymmetric 16x8 grayscale JPEG (left 8x8 bright 255, right 8x8 mid-gray 128) with EXIF APP1 orientation ori.
+(def- mk-asym-16x8-jpeg ((ori i64)) -> str
+  (let* ((app1 (mk-exif-app1 (mk-tiff t 8 ori 3 1)))
+         (dqt (cat (unhex "ffdb004300") (rep-byte 8 64 (strbuf-new 64))))
+         (dht-dc (unhex "ffc4001500010100000000000000000000000000000007"))
+         (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+         (sof (cat (unhex "ffc0000b08") (u16be 8) (u16be 16) (unhex "01011100")))
+         (sos (unhex "ffda0008010100003f00"))
+         (ent (unhex "bfa00f")))
+    (cat (unhex "ffd8") app1 dqt dht-dc dht-ac sof sos ent (unhex "ffd9"))))
+
+;; Writes n low bits of val into affine u8-vec starting at bit offset bitpos.
+(def- put-bits ((v !u8-vec) (bitpos i64) (val i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    v
+    (let* ((bi (fxshr bitpos 3))
+           (sh (fxand bitpos 7))
+           (bit (fxand val 1))
+           (cur (u8-vec-ref v bi))
+           (nv (if (fx= bit 1) (fxor cur (fxshl 1 sh)) cur)))
+      (put-bits (u8-vec-set v bi nv) (fx+ bitpos 1) (fxshr val 1) (fx- n 1)))))
+
+;; Builds raw VP8L chunk payload (excluding 8-byte RIFF chunk header) for a solid w x h RGBA image.
+(def- mk-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+  (let* (((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 16 0) 0 47 8) 8
+                                 (fxor (fx- w 1) (fxor (fxshl (fx- h 1) 14) (fxshl 1 28))) 32))
+         ((v1 !u8-vec) (put-bits v0 40 0 3))
+         ((v2 !u8-vec) (put-bits v1 43 (fxor 5 (fxshl g 3)) 11))
+         ((v3 !u8-vec) (put-bits v2 54 (fxor 5 (fxshl r 3)) 11))
+         ((v4 !u8-vec) (put-bits v3 65 (fxor 5 (fxshl b 3)) 11))
+         ((v5 !u8-vec) (put-bits v4 76 (fxor 5 (fxshl a 3)) 11))
+         (v6 (put-bits v5 87 1 4)))
+    (bytes-from-tvec v6 0 12)))
+
+;; Wraps FourCC + payload into an even-padded RIFF chunk.
+(def- mk-riff-chunk ((fourcc str) (payload str)) -> str
+  (let ((n (len payload)))
+    (cat fourcc (u32le n) payload (if (fx= (fxand n 1) 1) (bytes-byte 0) ""))))
+
+;; Wraps concatenated WebP chunks inside a RIFF/WEBP container.
+(def- mk-webp-riff ((body str)) -> str
+  (cat "RIFF" (u32le (fx+ 4 (len body))) "WEBP" body))
+
+;; Builds a VP8X + VP8L + optional EXIF WebP image (with configurable VP8X flags byte).
+(def- mk-vp8x-webp ((w i64) (h i64) (flags i64) (exif-payload str) (include-exif bool)) -> str
+  (let* ((vp8x (mk-riff-chunk "VP8X" (cat (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                          (u24le (fx- w 1)) (u24le (fx- h 1)))))
+         (vp8l (mk-riff-chunk "VP8L" (mk-vp8l-payload w h 20 40 60 255)))
+         (exif (if include-exif (mk-riff-chunk "EXIF" exif-payload) "")))
+    (mk-webp-riff (cat vp8x vp8l exif))))
+
+;; Builds an n-frame animated VP8X WebP with optional EXIF chunk and canvas dimensions (w, h).
+(def- mk-anim-webp ((w i64) (h i64) (nframes i64) (exif-payload str) (has-exif bool)) -> str
+  (let* ((flags (fxor 18 (if has-exif 8 0)))
+         (vp8x (mk-riff-chunk "VP8X" (cat (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                          (u24le (fx- w 1)) (u24le (fx- h 1)))))
+         (anim (mk-riff-chunk "ANIM" (cat (u32le 0) (u16le 0))))
+         (anmf-hdr (cat (u24le 0) (u24le 0) (u24le (fx- w 1)) (u24le (fx- h 1)) (u24le 10) (bytes-byte 0)))
+         (anmf (mk-riff-chunk "ANMF" (cat anmf-hdr (mk-riff-chunk "VP8L" (mk-vp8l-payload w h 10 20 30 255)))))
+         (frames (rep-str anmf nframes (strbuf-new (fx* nframes (len anmf)))))
+         (exif (if has-exif (mk-riff-chunk "EXIF" exif-payload) "")))
+    (mk-webp-riff (cat vp8x anim frames exif))))
+
+;; Builds a valid minimal 1x1 GIF89a with nframes frames (1 or 2).
+(def- mk-nframe-gif ((nframes i64)) -> str
+  (let* ((hdr (cat "GIF89a" (u16le 1) (u16le 1) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                   (bytes-byte 255) (bytes-byte 0) (bytes-byte 0)
+                   (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (img-blk (cat (bytes-byte 44) (u16le 0) (u16le 0) (u16le 1) (u16le 1) (bytes-byte 0)
+                       (bytes-byte 2) (bytes-byte 2) (bytes-byte 68) (bytes-byte 1) (bytes-byte 0)))
+         (imgs (rep-str img-blk nframes (strbuf-new (fx* nframes (len img-blk))))))
+    (cat hdr imgs (bytes-byte 59))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Packed-frame D4 goldens (5x3, 4x4, 1x5, 5x1) & 5-format bijection
+;; ---------------------------------------------------------------------------
+
+;; Creates a deterministic packed Frame with non-zero offset and padded row-stride.
+(def- mk-padded-frame ((w i64) (h i64) (fmt sym) (ch i64) (off i64) (pad i64)) -> mf/Frame
+  (let* ((stride (fx+ (fx* w ch) pad))
+         (total (fx+ off (fx* h stride)))
+         (buf (fill-padded-rows (u8-vec-make total 170) w h ch off stride 0 0))
+         (pl (mf/plane-make 0 off stride ch w h ch))
+         (base-fmt (if (eq fmt 'rgba8-premul) 'rgba8 fmt)))
+    (match (mf/frame-make w h base-fmt (vec buf) (vec pl) (mf/frame-default-limits))
+      ((res/Err e) (error e))
+      ((res/Ok f)
+       (if (eq fmt 'rgba8-premul)
+         (match (mf/premultiply f (mf/frame-default-limits) (mf/pipeline-default-limits))
+           ((res/Ok fp) fp)
+           ((res/Err e) (error e)))
+         f)))))
+
+;; Fills active pixel bytes in padded buffer using unique deterministic values per (x, y, c).
+(def- fill-padded-rows ((buf !u8-vec) (w i64) (h i64) (ch i64) (off i64) (stride i64) (x i64) (y i64)) -> u8-vec
+  (cond
+    ((fx>= y h) buf)
+    ((fx>= x w) (fill-padded-rows buf w h ch off stride 0 (fx+ y 1)))
+    (t (let* ((p (fx+ off (fx+ (fx* y stride) (fx* x ch))))
+              (idx (fx+ (fx* y w) x))
+              ((b1 !u8-vec) (fill-px-ch buf p idx 0 ch)))
+         (fill-padded-rows b1 w h ch off stride (fx+ x 1) y)))))
+
+;; Writes ch deterministic channel bytes for pixel index idx at buffer offset p.
+(def- fill-px-ch ((buf !u8-vec) (p i64) (idx i64) (c i64) (ch i64)) -> !u8-vec
+  (if (fx>= c ch)
+    buf
+    (let ((val (fxand (fx+ (fx* idx 13) (fx+ (fx* c 53) 17)) 255)))
+      (fill-px-ch (u8-vec-set buf (fx+ p c) val) p idx (fx+ c 1) ch))))
+
+;; Independent reference expected source (sx . sy) for destination (dx, dy) under EXIF orientation o.
+(def- ref-src-xy ((w i64) (h i64) (o i64) (dx i64) (dy i64)) -> (pair i64 i64)
+  (cond
+    ((fx= o 1) (cons dx dy))
+    ((fx= o 2) (cons (fx- (fx- w 1) dx) dy))
+    ((fx= o 3) (cons (fx- (fx- w 1) dx) (fx- (fx- h 1) dy)))
+    ((fx= o 4) (cons dx (fx- (fx- h 1) dy)))
+    ((fx= o 5) (cons dy dx))
+    ((fx= o 6) (cons dy (fx- (fx- h 1) dx)))
+    ((fx= o 7) (cons (fx- (fx- w 1) dy) (fx- (fx- h 1) dx)))
+    (t (cons (fx- (fx- w 1) dy) dx))))
+
+;; Checks every pixel byte of tightly packed oriented frame dst against independent ref-src-xy over src.
+(def- verify-orient-pixels ((src mf/Frame) (dst mf/Frame) (ori i64) (ch i64) (dx i64) (dy i64)) -> bool
+  (let ((dw (mf/frame-width dst))
+        (dh (mf/frame-height dst)))
+    (cond
+      ((fx>= dy dh) t)
+      ((fx>= dx dw) (verify-orient-pixels src dst ori ch 0 (fx+ dy 1)))
+      (t (let* ((xy (ref-src-xy (mf/frame-width src) (mf/frame-height src) ori dx dy))
+                (sp0 (mf/frame-plane src 0))
+                (dp0 (mf/frame-plane dst 0))
+                (sb (mf/frame-buffer src (mf/plane-slot sp0)))
+                (db (mf/frame-buffer dst (mf/plane-slot dp0)))
+                (soff (fx+ (mf/plane-offset sp0) (fx+ (fx* (cdr xy) (mf/plane-row-stride sp0)) (fx* (car xy) ch))))
+                (doff (fx+ (mf/plane-offset dp0) (fx+ (fx* dy (mf/plane-row-stride dp0)) (fx* dx ch)))))
+           (if (equal (bytes-from-tvec sb soff ch) (bytes-from-tvec db doff ch))
+             (verify-orient-pixels src dst ori ch (fx+ dx 1) dy)
+             nil))))))
+
+;; Verifies frame-orient and image-apply-orientation goldens across orientations 1..8 for one shape (w, h).
+(def- test-shape-goldens ((w i64) (h i64) (ori i64) (errs (list str))) -> (list str)
+  (if (fx> ori 8)
+    errs
+    (let* ((f (mk-padded-frame w h 'rgb8 3 7 5))
+           (fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           (dw (if (fx>= ori 5) h w))
+           (dh (if (fx>= ori 5) w h))
+           (tag (cat "shape-" (str w) "x" (str h) "-o" (str ori)))
+           (e1 (match (mf/frame-orient f ori fl pl)
+                 ((res/Err m) (chk nil (cat tag ":" m) errs))
+                 ((res/Ok out)
+                  (let* ((op0 (mf/frame-plane out 0))
+                         (tight? (and (fx= (mf/frame-width out) dw)
+                                      (fx= (mf/frame-height out) dh)
+                                      (fx= (mf/plane-offset op0) 0)
+                                      (fx= (mf/plane-row-stride op0) (fx* dw 3))
+                                      (fx= (u8-vec-len (mf/frame-buffer out 0)) (fx* (fx* dw dh) 3))))
+                         (px-ok (verify-orient-pixels f out ori 3 0 0))
+                         ;; Also verify parity with img/image-apply-orientation!
+                         (f1-b (match (mf/frame-orient f 1 fl pl)
+                                 ((res/Ok f1) (mf/frame-buffer f1 0))
+                                 ((res/Err _) (u8-vec-make 0 0))))
+                         (im-ok (match (img/image-make w h 3 8 f1-b)
+                                  ((res/Err _) nil)
+                                  ((res/Ok im0)
+                                   (let ((im1 (img/image-apply-orientation im0 ori)))
+                                     (and (fx= (img/image-width im1) dw)
+                                          (fx= (img/image-height im1) dh)
+                                          (equal (bytes-from-tvec (img/image-bytes im1) 0 (fx* (fx* dw dh) 3))
+                                                 (bytes-from-tvec (mf/frame-buffer out 0) 0 (fx* (fx* dw dh) 3)))))))))
+                    (chk (and tight? px-ok im-ok) tag errs))))))
+      (test-shape-goldens w h (fx+ ori 1) e1))))
+
+;; Verifies D4 bijection frame-orient(frame-orient(f, o), d4-inv(o)) == f for one format across o=1..8.
+(def- test-format-bijection ((fmt sym) (ch i64) (ori i64) (errs (list str))) -> (list str)
+  (if (fx> ori 8)
+    errs
+    (let* ((f (mk-padded-frame 5 3 fmt ch 5 4))
+           (fl (mf/frame-default-limits))
+           (pl (mf/pipeline-default-limits))
+           (inv (eg/d4-inv ori))
+           (ok (match (mf/frame-orient f ori fl pl)
+                 ((res/Err _) nil)
+                 ((res/Ok f1)
+                  (match (mf/frame-orient f1 inv fl pl)
+                    ((res/Err _) nil)
+                    ((res/Ok f2) (mf/frame-equal? f f2)))))))
+      (test-format-bijection fmt ch (fx+ ori 1) (chk ok (cat "bijection-" (str fmt) "-o" (str ori)) errs)))))
+
+;; Tests D4 goldens, 5-format bijection, and frame-orient error guards.
+(def- test-d4-and-frame-orient ((errs (list str))) -> (list str)
+  (let* ((e1 (test-shape-goldens 5 3 1 errs))
+         (e2 (test-shape-goldens 4 4 1 e1))
+         (e3 (test-shape-goldens 1 5 1 e2))
+         (e4 (test-shape-goldens 5 1 1 e3))
+         (e5 (test-format-bijection 'rgba8 4 1 e4))
+         (e6 (test-format-bijection 'rgb8 3 1 e5))
+         (e7 (test-format-bijection 'bgra8 4 1 e6))
+         (e8 (test-format-bijection 'gray8 1 1 e7))
+         (e9 (test-format-bijection 'rgba8-premul 4 1 e8))
+         (f (mk-padded-frame 5 3 'rgb8 3 0 0))
+         (fl (mf/frame-default-limits))
+         (pl (mf/pipeline-default-limits))
+         (e10 (chk (match (mf/frame-orient f 0 fl pl) ((res/Err _) t) ((res/Ok _) nil)) "ori-0-reject" e9))
+         (e11 (chk (match (mf/frame-orient f 9 fl pl) ((res/Err _) t) ((res/Ok _) nil)) "ori-9-reject" e10))
+         (e12 (chk (match (mf/frame-orient f 6 (mf/frame-limits 2 10 100 1000) pl) ((res/Err _) t) ((res/Ok _) nil))
+                   "ori-flim-reject" e11))
+         (e13 (chk (match (mf/frame-orient f 6 fl (mf/pipeline-limits 100 1000000)) ((res/Err _) t) ((res/Ok _) nil))
+                   "ori-plim-wb-reject" e12))
+         (e14 (chk (match (mf/frame-orient f 6 fl (mf/pipeline-limits 1000000 10)) ((res/Err _) t) ((res/Ok _) nil))
+                   "ori-plim-wk-reject" e13)))
+    e14))
+
+;; ---------------------------------------------------------------------------
+;; 2. TIFF IFD0 (II/MM, odd offset, absent 0 vs 1, str vs u8-vec) & JPEG APP1
+;; ---------------------------------------------------------------------------
+
+;; Tests TIFF II/MM for orientations 1..8 on both str and u8-vec paths.
+(def- test-tiff-ii-mm ((ori i64) (errs (list str))) -> (list str)
+  (if (fx> ori 8)
+    errs
+    (let* ((tle (mk-tiff t 8 ori 3 1))
+           (tbe (mk-tiff nil 8 ori 3 1))
+           (odd (mk-tiff t 9 ori 3 1))
+           (ok (and (match (mex/exif-parse-tiff-orientation tle 0 (len tle)) ((res/Ok v) (fx= v ori)) ((res/Err _) nil))
+                    (match (mex/exif-parse-tiff-orientation tbe 0 (len tbe)) ((res/Ok v) (fx= v ori)) ((res/Err _) nil))
+                    (match (mex/exif-parse-tiff-orientation odd 0 (len odd)) ((res/Ok v) (fx= v ori)) ((res/Err _) nil))
+                    (match (mex/exif-parse-tiff-orientation-u8 (str->u8 tle) 0 (len tle)) ((res/Ok v) (fx= v ori)) ((res/Err _) nil))
+                    (match (mex/exif-parse-tiff-orientation-u8 (str->u8 tbe) 0 (len tbe)) ((res/Ok v) (fx= v ori)) ((res/Err _) nil))
+                    (match (mex/exif-parse-tiff-orientation-u8 (str->u8 odd) 0 (len odd)) ((res/Ok v) (fx= v ori)) ((res/Err _) nil)))))
+      (test-tiff-ii-mm (fx+ ori 1) (chk ok (cat "tiff-ii-mm-odd-o" (str ori)) errs)))))
+
+;; Tests TIFF absent-tag 0 vs 1, invalid tags, JPEG XMP-before-EXIF, 0xFF fill, standalone markers,
+;; truncated <2, post-SOS APP1, and all 3 strict-vs-lenient classes.
+(def- test-tiff-and-jpeg-exif ((errs (list str))) -> (list str)
+  (let* ((e0 (test-tiff-ii-mm 1 errs))
+         ;; Absent tag: -opt returns Ok 0, standard & u8 return Ok 1.
+         (t-abs (mk-tiff t 8 0 3 1))
+         (e1 (chk (and (match (mex/exif-parse-tiff-orientation-opt t-abs 0 (len t-abs)) ((res/Ok v) (fx= v 0)) ((res/Err _) nil))
+                       (match (mex/exif-parse-tiff-orientation t-abs 0 (len t-abs)) ((res/Ok v) (fx= v 1)) ((res/Err _) nil))
+                       (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-abs) 0 (len t-abs)) ((res/Ok v) (fx= v 1)) ((res/Err _) nil)))
+                  "tiff-absent-0-vs-1" e0))
+         ;; Invalid tag type/count/value rejected.
+         (t-bad-val (mk-tiff t 8 9 3 1))
+         (t-bad-ty (mk-tiff t 8 6 4 1))
+         (t-bad-cnt (mk-tiff t 8 6 3 2))
+         (e2 (chk (and (match (mex/exif-parse-tiff-orientation t-bad-val 0 (len t-bad-val)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation t-bad-ty 0 (len t-bad-ty)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation t-bad-cnt 0 (len t-bad-cnt)) ((res/Err _) t) ((res/Ok _) nil)))
+                  "tiff-bad-tags" e1))
+         ;; JPEG: XMP before EXIF + 0xFF fill + standalone markers (TEM 0x01, RST0 0xD0).
+         (xmp (mk-jpeg-seg 225 "http://ns.adobe.com/xap/1.0/\000<xmp/>"))
+         (ex6 (mk-exif-app1 (mk-tiff t 8 6 3 1)))
+         (ff-fill (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)))
+         (standalone (cat (bytes-byte 255) (bytes-byte 1) (bytes-byte 255) (bytes-byte 208)))
+         (j-xmp (mk-solid-jpeg 8 8 (cat ff-fill xmp standalone ff-fill ex6) ""))
+         (e3 (chk (match (mex/exif-jpeg-orientation j-xmp) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                  "jpeg-xmp-ff-standalone" e2))
+         ;; JPEG: truncated segment length < 2 rejected.
+         (j-trunc (cat (unhex "ffd8ffe10001") (unhex "ffd9")))
+         (e4 (chk (match (mex/exif-jpeg-orientation j-trunc) ((res/Err _) t) ((res/Ok _) nil))
+                  "jpeg-len-lt2" e3))
+         ;; JPEG: post-SOS APP1 ignored (Ok 1 in probe, 0 in jpeg-decode).
+         (j-postsos (mk-solid-jpeg 8 8 "" ex6))
+         (e5 (chk (and (match (mex/exif-jpeg-orientation j-postsos) ((res/Ok v) (fx= v 1)) ((res/Err _) nil))
+                       (match (jpeg/jpeg-decode j-postsos) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 0)) ((res/Err _) nil)))
+                  "jpeg-post-sos-app1" e4))
+         ;; Strict-vs-lenient Class 1: first-bad-then-good EXIF APP1.
+         (bad-ex (mk-exif-app1 (mk-tiff t 8 9 3 1)))
+         (j-bad-good (mk-solid-jpeg 8 8 (cat bad-ex ex6) ""))
+         (ml (mdc/media-default-limits))
+         (e6 (chk (and (match (mex/exif-jpeg-orientation j-bad-good) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (jpeg/jpeg-decode j-bad-good) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 0)) ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts j-bad-good ml 'all t)
+                         ((res/Ok dm) (and (fx= (mdc/decodedmedia-orientation dm) 1) (not (mdc/decodedmedia-orientation-applied dm))))
+                         ((res/Err _) nil)))
+                  "jpeg-class1-bad-then-good" e5))
+         ;; Strict-vs-lenient Class 2: 255 COMs accepted vs 257 COMs rejected by probe, lenient in decode.
+         (com (mk-jpeg-seg 254 "x"))
+         (j-255 (mk-solid-jpeg 8 8 (cat (rep-str com 255 (strbuf-new 1530)) ex6) ""))
+         (j-257 (mk-solid-jpeg 8 8 (cat (rep-str com 257 (strbuf-new 1542)) ex6) ""))
+         (e7 (chk (and (match (mex/exif-jpeg-orientation j-255) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (jpeg/jpeg-decode j-255) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 6)) ((res/Err _) nil))
+                       (match (mex/exif-jpeg-orientation j-257) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (jpeg/jpeg-decode j-257) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 0)) ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts j-257 ml 'all t)
+                         ((res/Ok dm) (fx= (mdc/decodedmedia-orientation dm) 1))
+                         ((res/Err _) nil)))
+                  "jpeg-class2-257-com" e6))
+         ;; Strict-vs-lenient Class 3: 15 APP2 (<= 1 MiB) accepted vs 17 APP2 (> 1 MiB) rejected by probe, lenient in decode.
+         (app2-65k (mk-jpeg-seg 226 (rep-byte 65 65000 (strbuf-new 65000))))
+         (j-15app2 (mk-solid-jpeg 8 8 (cat (rep-str app2-65k 15 (strbuf-new 980000)) ex6) ""))
+         (j-17app2 (mk-solid-jpeg 8 8 (cat (rep-str app2-65k 17 (strbuf-new 1110000)) ex6) ""))
+         (e8 (chk (and (match (mex/exif-jpeg-orientation j-15app2) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (jpeg/jpeg-decode j-15app2) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 6)) ((res/Err _) nil))
+                       (match (mex/exif-jpeg-orientation j-17app2) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (jpeg/jpeg-decode j-17app2) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 0)) ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts j-17app2 ml 'all t)
+                         ((res/Ok dm) (fx= (mdc/decodedmedia-orientation dm) 1))
+                         ((res/Err _) nil)))
+                  "jpeg-class3-17-app2" e7)))
+    e8))
+
+;; ---------------------------------------------------------------------------
+;; 3. WebP EXIF (>64 KiB clamp, VP8X parity, 65-frame + ori 6), GIF/WebP max_frames,
+;;    asymmetric 3000x4000 -> 4000x3000, and single-rotation parity
+;; ---------------------------------------------------------------------------
+
+;; Tests WebP EXIF > 64 KiB clamp, VP8X parity, 65-frame + ori 6, max_frames=0/1, legacy compat,
+;; asymmetric 3000x4000 -> 4000x3000 on JPEG and WebP, and single-rotation parity.
+(def- test-webp-gif-and-auto-orient ((errs (list str))) -> (list str)
+  (let* ((t6 (mk-tiff t 8 6 3 1))
+         (t6-pref (cat "Exif" (bytes-byte 0) (bytes-byte 0) t6))
+         ;; 1) WebP EXIF > 64 KiB thumbnail clamp (70 KiB EXIF chunk) + VP8X flag parity.
+         (big-exif (cat t6 (rep-byte 0 71680 (strbuf-new 71680))))
+         (w-big (mk-vp8x-webp 4 2 24 big-exif t))
+         (w-pref (mk-vp8x-webp 4 2 24 t6-pref t))
+         (w-badflag (mk-vp8x-webp 4 2 16 t6 t))
+         (e1 (chk (and (match (mex/exif-webp-orientation w-big) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mex/exif-webp-orientation w-pref) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mex/exif-webp-orientation w-badflag) ((res/Err _) t) ((res/Ok _) nil))
+                       (fx= (mex/exif-sniff-orientation w-big) 6)
+                       (fx= (mex/exif-sniff-orientation w-badflag) 1))
+                  "webp-exif-64k-vp8x-parity" errs))
+         ;; 2) 65-frame WebP with orientation 6 & asymmetric FrameLimits (stored 4x2 -> rotated 2x4).
+         (w-65 (mk-anim-webp 4 2 65 t6 t))
+         (fl-2x4 (mf/frame-limits 2 4 16 64))
+         (ml-65 (mdc/medialimits-with-max-frames (mdc/media-limits 67108864 fl-2x4 (mf/pipeline-default-limits)) 65))
+         (ml-64 (mdc/medialimits-with-max-frames (mdc/media-limits 67108864 fl-2x4 (mf/pipeline-default-limits)) 64))
+         (e2 (chk (and (match (mdc/decode-image-raster-limits-only-opts w-65 ml-65 'all t)
+                         ((res/Ok dm)
+                          (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 2)
+                               (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 4)
+                               (fx= (mdc/decodedmedia-orientation dm) 6)
+                               (mdc/decodedmedia-orientation-applied dm)))
+                         ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-65 ml-64 'all t)
+                         ((res/Err _) t)
+                         ((res/Ok _) nil)))
+                  "webp-65frame-ori6-asym" e1))
+         ;; 3) max_frames = 0 rejected fail-closed; 2-frame WebP & GIF rejected under max_frames = 1;
+         ;;    legacy decode-image-raster-limits-only preserves >2048-frame WebP & JPEG-only auto-orient!
+         (ml-0 (mdc/medialimits-with-max-frames (mdc/media-default-limits) 0))
+         (ml-1 (mdc/medialimits-with-max-frames (mdc/media-default-limits) 1))
+         (w-2 (mk-anim-webp 2 2 2 "" nil))
+         (g-1 (mk-nframe-gif 1))
+         (g-2 (mk-nframe-gif 2))
+         (w-2050 (mk-anim-webp 4 2 2050 t6 t))
+         (e3 (chk (and (match (mdc/decode-image-raster-limits-only-opts w-2 ml-0 'all t)
+                         ((res/Err m) (equal m "media: max-frames must be >= 1"))
+                         ((res/Ok _) nil))
+                       (match (mdc/decode-image-raster-limits-only w-2 ml-0)
+                         ((res/Err m) (equal m "media: max-frames must be >= 1"))
+                         ((res/Ok _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-2 ml-1 'all t) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts g-2 ml-1 'all t) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts g-1 ml-1 'all t) ((res/Ok _) t) ((res/Err _) nil))
+                       ;; Legacy 2-arg call accepts >2048-frame non-square WebP and does NOT rotate WebP (4x2 stays 4x2)!
+                       (match (mdc/decode-image-raster-limits-only w-2050 (mdc/media-default-limits))
+                         ((res/Ok fr) (and (fx= (mf/frame-width fr) 4) (fx= (mf/frame-height fr) 2)))
+                         ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only w-pref (mdc/media-default-limits))
+                         ((res/Ok fr) (and (fx= (mf/frame-width fr) 4) (fx= (mf/frame-height fr) 2)))
+                         ((res/Err _) nil)))
+                  "max-frames-0-1-legacy-compat" e2))
+         ;; 4) Asymmetric 3000x4000 -> 4000x3000 acceptance on BOTH JPEG and WebP (orient-mode = 'all).
+         (fl-4x3 (mf/frame-limits 4000 3000 12000000 48000000))
+         (ml-4x3 (mdc/media-limits 67108864 fl-4x3 (mf/pipeline-default-limits)))
+         (j-3x4 (mk-solid-jpeg 3000 4000 (mk-exif-app1 t6) ""))
+         (j-4x3 (mk-solid-jpeg 4000 3000 (mk-exif-app1 t6) ""))
+         (w-3x4 (mk-vp8x-webp 3000 4000 24 t6 t))
+         (w-4x3 (mk-vp8x-webp 4000 3000 24 t6 t))
+         (e4 (chk (and (match (mdc/decode-image-raster-limits-only-opts j-3x4 ml-4x3 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 4000)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 3000)
+                                           (fx= (mdc/decodedmedia-orientation dm) 6)
+                                           (mdc/decodedmedia-orientation-applied dm)))
+                         ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts j-4x3 ml-4x3 'all t) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-3x4 ml-4x3 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 4000)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 3000)
+                                           (fx= (mdc/decodedmedia-orientation dm) 6)
+                                           (mdc/decodedmedia-orientation-applied dm)))
+                         ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-4x3 ml-4x3 'all t) ((res/Err _) t) ((res/Ok _) nil)))
+                  "asym-3000x4000-jpeg-webp" e3))
+         ;; 5) Orientation-6 single-rotation parity across jpeg-decode and media_decode_core.
+         (j-asym (mk-asym-16x8-jpeg 6))
+         (e5 (chk (match (jpeg/jpeg-decode-opts j-asym (jpeg/jpeg-opts (img/image-default-limits) t))
+                    ((res/Err _) nil)
+                    ((res/Ok jd)
+                     (match (mdc/decode-image-raster-limits-only-opts j-asym (mdc/media-default-limits) 'all t)
+                       ((res/Err _) nil)
+                       ((res/Ok dm)
+                        (let* ((im (jpeg/jpegdecoded-image jd))
+                               (fr (mdc/decodedmedia-frame dm))
+                               (n (fx* (mf/frame-width fr) (mf/frame-height fr)))
+                               (top-px (u8-vec-ref (mf/frame-buffer fr 0) 0))
+                               (bot-px (u8-vec-ref (mf/frame-buffer fr 0) (fx* 12 8))))
+                          (and (fx= (img/image-width im) 8)
+                               (fx= (img/image-height im) 16)
+                               (fx= (mf/frame-width fr) 8)
+                               (fx= (mf/frame-height fr) 16)
+                               (fx> top-px 200)
+                               (fx< bot-px 160)
+                               (equal (bytes-from-tvec (img/image-bytes im) 0 n)
+                                      (bytes-from-tvec (mf/frame-buffer fr 0) 0 n))))))))
+                  "ori6-single-rotation-parity" e4)))
+    e5))
+
+;; ---------------------------------------------------------------------------
+;; 4. Exact boundary coverage: TIFF 256/257 & 64 KiB clamp, u32 high offsets,
+;;    JPEG 256/257 COMs, 1 MiB terminal marker fencepost, FF 00 parity,
+;;    WebP/GIF cap=2 vs cap=1 vs cap=0/-1, WebP 'none vs 'all budget,
+;;    trailerless GIF, odd RIFF padding, nv21 rejection, ori==1 fresh buffer.
+;; ---------------------------------------------------------------------------
+
+;; Builds a TIFF with n-1 dummy entries followed by one orientation=ori entry at IFD0 offset 8.
+(def- mk-tiff-ncount ((n i64) (ori i64)) -> str
+  (let* ((hdr (cat "II" (u16le 42) (u32le 8)))
+         (dummy (cat (u16le 256) (u16le 3) (u32le 1) (u16le 100) (u16le 0)))
+         (dummies (rep-str dummy (fx- n 1) (strbuf-new (fx* (fx- n 1) 12))))
+         (entry (cat (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0))))
+    (cat hdr (u16le n) dummies entry (u32le 0))))
+
+;; Builds a 70 KiB TIFF placing a 1-entry IFD0 (ori=6) at exact byte offset ifd-off.
+(def- mk-tiff-at-off ((ifd-off i64) (ori i64)) -> str
+  (let* ((hdr (cat "II" (u16le 42) (u32le ifd-off)))
+         (pad (rep-byte 0 (fx- ifd-off 8) (strbuf-new (fx- ifd-off 8))))
+         (entry (cat (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0)))
+         (tail-n (fx- 71680 (fx+ ifd-off 14)))
+         (tail (if (fx> tail-n 0) (rep-byte 0 tail-n (strbuf-new tail-n)) "")))
+    (cat hdr pad (u16le 1) entry tail)))
+
+;; Tests TIFF IFD0 count=256/257, 64 KiB window clamp, high 32-bit offsets, JPEG 256/257 COM,
+;; 1 MiB terminal-marker boundary, truncated segment past EOF, and pre-SOS FF 00 parity.
+(def- test-exif-boundaries ((errs (list str))) -> (list str)
+  (let* (;; 1) IFD0 count = 256 accepted vs 257 rejected (str & u8-vec).
+         (t256 (mk-tiff-ncount 256 6))
+         (t257 (mk-tiff-ncount 257 6))
+         (e1 (chk (and (match (mex/exif-parse-tiff-orientation t256 0 (len t256)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t256) 0 (len t256)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mex/exif-parse-tiff-orientation t257 0 (len t257)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t257) 0 (len t257)) ((res/Err _) t) ((res/Ok _) nil)))
+                  "tiff-count-256-vs-257" errs))
+         ;; 2) IFD0 ending at exact byte 65536 (2 + 12 + 4 = 18 B at off 65518) accepted vs 65519 or 65536 rejected.
+         (t-at-64k (mk-tiff-at-off 65518 6))
+         (t-over-1 (mk-tiff-at-off 65519 6))
+         (t-start-64k (mk-tiff-at-off 65536 6))
+         (e2 (chk (and (match (mex/exif-parse-tiff-orientation t-at-64k 0 (len t-at-64k)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-at-64k) 0 (len t-at-64k)) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mex/exif-parse-tiff-orientation t-over-1 0 (len t-over-1)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-over-1) 0 (len t-over-1)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation t-start-64k 0 (len t-start-64k)) ((res/Err _) t) ((res/Ok _) nil)))
+                  "tiff-64k-clamp-exact" e1))
+         ;; 3) High unsigned 32-bit ifd0_off (0xFFFFFFFF, 0x80000000) rejected cleanly.
+         (t-ffff (cat "II" (u16le 42) (u32le 4294967295) (rep-byte 0 32 (strbuf-new 32))))
+         (t-8000 (cat "II" (u16le 42) (u32le 2147483648) (rep-byte 0 32 (strbuf-new 32))))
+         (e3 (chk (and (match (mex/exif-parse-tiff-orientation t-ffff 0 (len t-ffff)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-ffff) 0 (len t-ffff)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation t-8000 0 (len t-8000)) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-parse-tiff-orientation-u8 (str->u8 t-8000) 0 (len t-8000)) ((res/Err _) t) ((res/Ok _) nil)))
+                  "tiff-u32-high-offsets" e2))
+         ;; 4) Exact 256-segment boundary (256 COMs + SOS accepted; 256 COMs + EXIF = 257th rejected) & truncated segment past EOF.
+         (com (mk-jpeg-seg 254 "x"))
+         (ex6 (mk-exif-app1 (mk-tiff t 8 6 3 1)))
+         (j-256-sos (cat (unhex "ffd8") (rep-str com 256 (strbuf-new 1536)) (unhex "ffda0008010100003f00ffd9")))
+         (j-256-ex (mk-solid-jpeg 8 8 (cat (rep-str com 256 (strbuf-new 1536)) ex6) ""))
+         (j-trunc-eof (cat (unhex "ffd8ffe10020") "short"))
+         (e4 (chk (and (match (mex/exif-jpeg-orientation j-256-sos) ((res/Ok v) (fx= v 1)) ((res/Err _) nil))
+                       (match (mex/exif-jpeg-orientation j-256-ex) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (jpeg/jpeg-decode j-256-ex) ((res/Ok jd) (fx= (jpeg/jpegdecoded-orientation jd) 0)) ((res/Err _) nil))
+                       (match (mex/exif-jpeg-orientation j-trunc-eof) ((res/Err _) t) ((res/Ok _) nil)))
+                  "jpeg-256-seg-and-trunc-eof" e3))
+         ;; 5) Exact 1 MiB terminal-marker boundary: SOS at [1048574..1048575] accepted vs [1048575..1048576] rejected.
+         (app2-full (mk-jpeg-seg 226 (rep-byte 65 65532 (strbuf-new 65532))))
+         (pref15 (rep-str app2-full 15 (strbuf-new 983040)))
+         (j-1mib-ok (cat (unhex "ffd8") pref15 (mk-jpeg-seg 226 (rep-byte 66 65528 (strbuf-new 65528))) (unhex "ffda")))
+         (j-1mib-hi (cat (unhex "ffd8") pref15 (mk-jpeg-seg 226 (rep-byte 66 65529 (strbuf-new 65529))) (unhex "ffda")))
+         (e5 (chk (and (match (mex/exif-jpeg-orientation j-1mib-ok) ((res/Ok v) (fx= v 1)) ((res/Err _) nil))
+                       (match (mex/exif-jpeg-orientation j-1mib-hi) ((res/Err _) t) ((res/Ok _) nil)))
+                  "jpeg-1mib-terminal-fencepost" e4))
+         ;; 6) Pre-SOS FF 00 parity across exif-jpeg-orientation, jpeg-decode, and media_decode_core.
+         (j-base (mk-asym-16x8-jpeg 6))
+         (j-ff00 (cat (unhex "ffd8ff00") (sub j-base 2 (len j-base))))
+         (e6 (chk (and (match (mex/exif-jpeg-orientation j-ff00) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (jpeg/jpeg-decode-opts j-ff00 (jpeg/jpeg-opts (img/image-default-limits) t))
+                         ((res/Err _) nil)
+                         ((res/Ok jd)
+                          (match (mdc/decode-image-raster-limits-only-opts j-ff00 (mdc/media-default-limits) 'all t)
+                            ((res/Err _) nil)
+                            ((res/Ok dm)
+                             (let ((im (jpeg/jpegdecoded-image jd))
+                                   (fr (mdc/decodedmedia-frame dm)))
+                               (and (fx= (img/image-width im) 8) (fx= (img/image-height im) 16)
+                                    (fx= (mf/frame-width fr) 8) (fx= (mf/frame-height fr) 16)
+                                    (fx= (mdc/decodedmedia-orientation dm) 6)
+                                    (mdc/decodedmedia-orientation-applied dm)
+                                    (equal (bytes-from-tvec (img/image-bytes im) 0 128)
+                                           (bytes-from-tvec (mf/frame-buffer fr 0) 0 128)))))))))
+                  "jpeg-pre-sos-ff00-parity" e5)))
+    e6))
+
+;; Tests WebP/GIF cap=2 vs cap=1 vs cap=0/-1, trailerless GIF, WebP 'none vs 'all budget,
+;; odd RIFF padding, nv21 rejection, ori==1 fresh buffer identity, and caller PipelineLimits.
+(def- test-webp-gif-frame-boundaries ((errs (list str))) -> (list str)
+  (let* ((t6 (mk-tiff t 8 6 3 1))
+         (ml-def (mdc/media-default-limits))
+         (ml-1 (mdc/medialimits-with-max-frames ml-def 1))
+         (ml-2 (mdc/medialimits-with-max-frames ml-def 2))
+         (w-2 (mk-anim-webp 4 2 2 t6 t))
+         (w-still (mk-vp8x-webp 4 2 24 t6 t))
+         (g-2 (mk-nframe-gif 2))
+         (g-1 (mk-nframe-gif 1))
+         ;; 1) Same 2-frame WebP & GIF accepted at cap=2, rejected at cap=1; max-frames<=0 rejected in public WebP APIs.
+         (e1 (chk (and (match (mdc/decode-image-raster-limits-only-opts w-2 ml-2 'all t) ((res/Ok _) t) ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-2 ml-1 'all t) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts g-2 ml-2 'all t) ((res/Ok _) t) ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts g-2 ml-1 'all t) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-webp-orientation-opts w-still (ic/codec-default-limits) 0) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-webp-orientation-opts w-2 (ic/codec-default-limits) -1) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (webp/webp-parse-riff-layout w-still (ic/codec-default-limits) 0) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (webp/webp-parse-riff-layout w-2 (ic/codec-default-limits) -1) ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mex/exif-webp-orientation-opts w-2 (ic/codec-default-limits) 2) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mex/exif-webp-orientation-opts w-2 (ic/codec-default-limits) 1) ((res/Err _) t) ((res/Ok _) nil)))
+                  "webp-gif-cap2-cap1-cap0" errs))
+         ;; 2) Trailerless single-frame GIF accepted under enforce-frame-cap = t (matching legacy GIF decode).
+         (g-notrail (sub g-1 0 (fx- (len g-1) 1)))
+         (e2 (chk (match (mdc/decode-image-raster-limits-only-opts g-notrail ml-1 'all t) ((res/Ok _) t) ((res/Err _) nil))
+                  "gif-trailerless-compat" e1))
+         ;; 3) WebP 'none vs 'all identical 12 MP / 48 MB budget on 4000x3000 EXIF-less WebP.
+         (fl-4x3 (mf/frame-limits 4000 3000 12000000 48000000))
+         (ml-4x3 (mdc/media-limits 67108864 fl-4x3 (mf/pipeline-default-limits)))
+         (w-4x3-noex (mk-vp8x-webp 4000 3000 16 "" nil))
+         (e3 (chk (and (match (mdc/decode-image-raster-limits-only-opts w-4x3-noex ml-4x3 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 4000)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 3000)))
+                         ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-4x3-noex ml-4x3 'none t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 4000)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 3000)))
+                         ((res/Err _) nil)))
+                  "webp-none-vs-all-12mp-budget" e2))
+         ;; 4) Odd-length RIFF EXIF chunk (27 bytes + 1 pad byte) parsed cleanly via shared layout.
+         (t6-odd (cat t6 (bytes-byte 0)))
+         (w-odd (mk-vp8x-webp 4 2 24 t6-odd t))
+         (e4 (chk (and (fx= (fxand (len t6-odd) 1) 1)
+                       (match (mex/exif-webp-orientation w-odd) ((res/Ok v) (fx= v 6)) ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-odd ml-def 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 2)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 4)))
+                         ((res/Err _) nil)))
+                  "webp-odd-riff-padding" e3))
+         ;; 5) ori == 1 fresh owned buffer identity check + nv21 unsupported format rejection + caller plim honored.
+         (f-tight (mk-padded-frame 5 3 'rgb8 3 0 0))
+         (fl (mf/frame-default-limits))
+         (pl (mf/pipeline-default-limits))
+         (nv21-ok (let (((yb u8-vec) (u8-vec-make 16 0))
+                        ((uvb u8-vec) (u8-vec-make 8 0)))
+                    (match (mf/frame-make 4 4 'nv21 (vec yb uvb)
+                                          (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl)
+                      ((res/Err _) nil)
+                      ((res/Ok fnv) (match (mf/frame-orient fnv 6 fl pl) ((res/Err _) t) ((res/Ok _) nil))))))
+         (fresh-ok (match (mf/frame-orient f-tight 1 fl pl)
+                     ((res/Err _) nil)
+                     ((res/Ok f1) (and (mf/frame-equal? f-tight f1)
+                                       (not (eq (mf/frame-buffer f-tight 0) (mf/frame-buffer f1 0)))))))
+         (ml-tight-pl (mdc/media-limits 67108864 fl (mf/pipeline-limits 10 1000000)))
+         (plim-ok (and (match (mdc/decode-image-raster-limits-only-opts w-still ml-tight-pl 'all t)
+                         ((res/Err _) t) ((res/Ok _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts (mk-asym-16x8-jpeg 6) ml-tight-pl 'all t)
+                         ((res/Err _) t) ((res/Ok _) nil))))
+         (e5 (chk (and nv21-ok fresh-ok plim-ok) "frame-orient-fresh-nv21-plim" e4)))
+    e5))
+
+;; ---------------------------------------------------------------------------
+;; 5. 1,000 deterministic mutated EXIF payloads (zero traps, zero crashes)
+;; ---------------------------------------------------------------------------
+
+;; Deterministic 32-bit LCG step.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+;; Mutates a seed byte string by flipping/truncating/splicing deterministically from state s.
+(def- mutate-bytes ((seed str) (s i64)) -> str
+  (let* ((n (len seed))
+         (op (fxand s 3))
+         (s1 (lcg s))
+         (pos (if (fx= n 0) 0 (fxmod s1 n)))
+         (s2 (lcg s1))
+         (val (fxand s2 255)))
+    (cond
+      ((fx= n 0) "")
+      ((fx= op 0) (sub seed 0 pos))
+      ((fx= op 1) (cat (sub seed 0 pos) (bytes-byte val) (sub seed (fx+ pos 1) n)))
+      ((fx= op 2) (cat (sub seed 0 pos) (bytes-byte val) (sub seed pos n)))
+      (t (let ((p2 (if (fx< (fx+ pos 1) n) (fx+ pos 1) pos)))
+           (cat (sub seed 0 pos) (bytes-byte (fxor (byte seed pos) val))
+                (bytes-byte (fxand (fxshr s2 8) 255)) (sub seed p2 n)))))))
+
+;; Verifies a Result<i64, str> EXIF probe outcome is either Err or Ok in [1, 8].
+(def- valid-exif-res? ((r (res/Result i64 str))) -> bool
+  (match r
+    ((res/Err _) t)
+    ((res/Ok v) (and (fx>= v 1) (fx<= v 8)))))
+
+;; Runs 1,000 deterministic mutated EXIF payloads across TIFF (str & u8-vec), JPEG, WebP, and sniff APIs.
+(def- run-mutants ((i i64) (n i64) (s i64) (s-tiff str) (s-jpg str) (s-webp str)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((s1 (lcg s))
+           (kind (fxmod i 3))
+           (base (cond ((fx= kind 0) s-tiff) ((fx= kind 1) s-jpg) (t s-webp)))
+           (mut (mutate-bytes base s1))
+           (ok (and (valid-exif-res? (mex/exif-parse-tiff-orientation mut 0 (len mut)))
+                    (valid-exif-res? (mex/exif-parse-tiff-orientation-u8 (str->u8 mut) 0 (len mut)))
+                    (valid-exif-res? (mex/exif-jpeg-orientation mut))
+                    (valid-exif-res? (mex/exif-webp-orientation mut))
+                    (let ((sn (mex/exif-sniff-orientation mut)))
+                      (and (fx>= sn 1) (fx<= sn 8))))))
+      (if ok (run-mutants (fx+ i 1) n s1 s-tiff s-jpg s-webp) nil))))
+
+;; Entry point returning "MEDIA_EXIF_OK" on full pass or "FAIL: ..." on first error.
+(def main () -> str
+  (let* ((e0 (test-d4-and-frame-orient nil))
+         (e1 (test-tiff-and-jpeg-exif e0))
+         (e2 (test-webp-gif-and-auto-orient e1))
+         (e3 (test-exif-boundaries e2))
+         (e4 (test-webp-gif-frame-boundaries e3))
+         (s-tiff (mk-tiff t 8 6 3 1))
+         (s-jpg (mk-solid-jpeg 8 8 (mk-exif-app1 s-tiff) ""))
+         (s-webp (mk-vp8x-webp 4 2 24 s-tiff t))
+         (e5 (chk (run-mutants 0 1000 20261211 s-tiff s-jpg s-webp) "mutants-1000" e4)))
+    (if (null e5)
+      "MEDIA_EXIF_OK"
+      (cat "FAIL: " (car (reverse e5))))))
