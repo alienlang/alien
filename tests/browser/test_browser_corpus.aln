@@ -63,6 +63,11 @@
 (import browser.reader :as rdr)
 (import browser.web_v14 :as w14)
 (import browser.storage_alienfs :as safs)
+(import browser.web_v15 :as w15)
+(import browser.js_regex :as rx)
+(import browser.js_dom_v15 :as jd15)
+(import browser.storage_sync :as bsync)
+(import browser.web_audio_rt :as audrt)
 
 (def- png-ok? ((s str)) -> bool
   (and (> (len s) 128) (= (byte s 0) 137) (= (byte s 1) 80) (= (byte s 2) 78) (= (byte s 3) 71)))
@@ -257,7 +262,8 @@
          (p (run-v13-corpus-70-72 p lims))
          (p (run-v13-corpus-73-74 p orig lims))
          (p (run-v14-corpus-75-78 p lims))
-         (p (run-v14-corpus-79-82 p lims)))
+         (p (run-v14-corpus-79-82 p lims))
+         (p (run-v15-corpus-83-92 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -1823,4 +1829,78 @@
          (sm82 (rdr/reader-summarize-extractive "AlienBrowser compiles to sub-900 KiB cold Wasm32 with zero host imports. Every untrusted tab runs inside a dedicated AlienOS domain with synchronous drain recycling. Formal proofs in Lean 4 cover 543 public security theorems with zero sorry." 2))
          (p (check (and (cdr r82) (= (len sm82) 2) (= (vs/sec-css-var-calc-ok 9 17 65 600) 0)
                         (= (vs/sec-transform-sticky-ok 99999 0 500 0) 0)) "82-v14-reader-ai-extractive-adversarial-stress" p)))
+    p))
+
+;; V15 Real-World Corpus Pages 83..92 (92 total!): CSS gradients, box-shadow, opacity/occlusion,
+;; ::before/::after, :nth-child/attribute/:not, aspect-ratio/object-fit, Pike VM RegExp, mediated fetch()/URL,
+;; ADMC v2 3-table reading_list sync, and AlienAudio bounded PCM ring handoff.
+(def- run-v15-corpus-83-92 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* (;; 83. CSS V15 Multi-Stop Linear & Radial Gradient Hero
+         (h83 "<!doctype html><html><head><title>V15 Gradients</title><style>body{background:#fff;padding:12px}.hero{background:linear-gradient(90deg, #0b5fff 0%, #6d28d9 50%, #1a7f37 100%);color:#fff;padding:16px}.badge{background:radial-gradient(#ff6b6b, #1e293b);padding:8px}</style></head><body><div class='hero'><h1>Gradient Hero</h1></div><div class='badge'>Radial</div></body></html>")
+         (r83 (v8-corpus-run "https://css.alien.dev/v15/grad" h83 nil lims))
+         (p (check (and (cdr r83) (not (null (w15/v15-parse-gradient "linear-gradient(90deg, #0b5fff 0%, #6d28d9 50%, #1a7f37 100%)"))))
+                   "83-v15-css-linear-and-radial-gradients" p0))
+
+         ;; 84. CSS V15 Outset & Inset Box-Shadow Elevation Cards
+         (h84 "<!doctype html><html><head><title>V15 Shadows</title><style>body{background:#f8fafc;padding:12px}.card{background:#fff;padding:14px;box-shadow:0 4px 12px rgba(0,0,0,0.22)}.well{background:#e2e8f0;padding:10px;box-shadow:inset 0 2px 6px rgba(0,0,0,0.18)}</style></head><body><div class='card'><h2>Elevated Card</h2></div><div class='well'><p>Inset Well</p></div></body></html>")
+         (r84 (v8-corpus-run "https://css.alien.dev/v15/shadow" h84 nil lims))
+         (p (check (and (cdr r84) (not (null (w15/v15-parse-box-shadow "0 4px 12px rgba(0,0,0,0.22)"))))
+                   "84-v15-css-outset-and-inset-box-shadows" p))
+
+         ;; 85. CSS V15 Opacity Clickjacking Shield (dim eff_op < 51 link blocked)
+         (h85 "<!doctype html><html><head><title>V15 Opacity Shield</title><style>body{background:#fff;padding:12px}.dim{opacity:0.1}.vis{opacity:0.9}</style></head><body><a class='dim' href='https://evil.dev/trap'>Hidden Trap</a><p><a class='vis' href='https://safe.dev/ok'>Visible Link</a></p></body></html>")
+         (r85 (v8-corpus-run "https://sec.alien.dev/v15/opacity" h85 nil lims))
+         (p (check (and (cdr r85) (= (w15/v15-parse-opacity "0.1") 26) (< (w15/v15-parse-opacity "0.1") 51))
+                   "85-v15-opacity-anti-clickjacking-page" p))
+
+         ;; 86. CSS V15 ::before / ::after Generated Content & Bidi Strip
+         (h86 "<!doctype html><html><head><title>V15 Pseudo Content</title><style>body{background:#fff;padding:12px}.tag::before{content:\"[V15] \";color:#0b5fff}</style></head><body><p class='tag'>Sanitized generated prefix</p></body></html>")
+         (r86 (v8-corpus-run "https://css.alien.dev/v15/pseudo" h86 nil lims))
+         (p (check (and (cdr r86) (equal (w15/v15-sanitize-pseudo-content "\"[V15] \"" 1 0) "[V15] "))
+                   "86-v15-css-pseudo-content-page" p))
+
+         ;; 87. CSS V15 :nth-child / Attribute / :not Selector Table
+         (h87 "<!doctype html><html><head><title>V15 Selectors</title><style>body{background:#fff;padding:12px}li{padding:4px}</style></head><body><ul><li data-state='ok'>Row 1</li><li data-state='hot'>Row 2</li><li data-state='ok'>Row 3</li></ul></body></html>")
+         (r87 (v8-corpus-run "https://css.alien.dev/v15/sel" h87 nil lims))
+         (p (check (and (cdr r87) (w15/v15-match-nth-child? "2n" 2)
+                        (w15/v15-match-simple-sel? "li[data-state=\"hot\"]" "li" "" "" (map "data-state" "hot") 2 3 0))
+                   "87-v15-css-nth-child-attr-not-selectors" p))
+
+         ;; 88. CSS V15 aspect-ratio + object-fit Media Card
+         (h88 "<!doctype html><html><head><title>V15 Media Ratio</title><style>body{background:#0f172a;color:#e2e8f0;padding:12px}.frame{width:320px;aspect-ratio:16/9;background:#1e293b}</style></head><body><div class='frame'><h3>16:9 Media Box</h3></div></body></html>")
+         (r88 (v8-corpus-run "https://media.alien.dev/v15/ratio" h88 t lims))
+         (ar88 (w15/v15-aspect-ratio-resolve 320 0 (w15/v15-parse-aspect-ratio "16/9") 4096))
+         (p (check (and (cdr r88) (= (car ar88) 320) (= (cdr ar88) 180)) "88-v15-css-aspect-ratio-object-fit" p))
+
+         ;; 89. Sandboxed JS-DOM V15 UTF-8 Pike VM RegExp + Bounded padStart/repeat App
+         (h89 "<!doctype html><html><head><title>V15 Pike RegExp App</title></head><body><p id='out'>init</p><script>let re = new RegExp('(a+)(b+)'); let s = 'xxaaabbyy'.replace(re, '$2-$1'); let evil = new RegExp('(a+)+b'); let ok = !evil.test('aaaaaaaaaaaaaaaaaaaaaaaa'); document.getElementById('out').textContent = s + ':' + (ok ? 'safe' : 'bad') + ':' + '7'.padStart(3, '0');</script></body></html>")
+         (r89 (v8-corpus-run "https://js.alien.dev/v15/regex" h89 nil lims))
+         (bs89 (we/webpage-boxes (car r89)))
+         (p (check (and (cdr r89) (boxes-have-text? bs89 0 (len bs89) "xxbb-aaayy:safe:007"))
+                   "89-v15-js-pike-vm-regexp-and-padstart" p))
+
+         ;; 90. Sandboxed JS-DOM V15 Mediated fetch() + WHATWG URL/URLSearchParams App
+         (h90 "<!doctype html><html><head><title>V15 Mediated Fetch</title></head><body><h1>API Client</h1><p>Two-phase capability-confined fetch with strict header allowlist and 5-tuple ledger.</p></body></html>")
+         (r90 (v8-corpus-run "https://api.alien.dev/v15/client" h90 nil lims))
+         (pol90 (jd15/make-fetchpolicyv15 0 nil nil (list "'self'") nil))
+         (f90 (jd15/v15-fetch-validate "https://api.alien.dev/v15/client" "items.json" "GET" "same-origin" "omit" (list (cons "Accept" "application/json")) "" pol90 0 0 nil))
+         (p (check (and (cdr r90) (res/ok-p f90) (equal (jd15/fetchreqv15-url (res/ok-val f90)) "https://api.alien.dev/v15/items.json"))
+                   "90-v15-mediated-fetch-and-url-policy" p))
+
+         ;; 91. AlienDB Mobile ADMC v2 3-Table Reading-List Sync Workspace
+         (h91 "<!doctype html><html><head><title>V15 ADMC v2 Sync</title></head><body><h1>Reading List Sync</h1><p>Three-table bookmarks, history, and reading_list Merkle convergence.</p></body></html>")
+         (r91 (v8-corpus-run "https://sync.alien.dev/v15/admc" h91 t lims))
+         (s91a (res/ok-val (bsync/browser-sync-confirm-group (res/ok-val (bsync/browser-sync-create-group (res/ok-val (bsync/browser-sync-new-v2 11 nil)) 91)))))
+         (s91b (res/ok-val (bsync/browser-sync-confirm-group (res/ok-val (bsync/browser-sync-join-group (res/ok-val (bsync/browser-sync-new-v2 12 nil)) 91)))))
+         (s91a2 (res/ok-val (bsync/browser-sync-upsert-reading-item s91a 1 "https://alienlang.org/browser" "AlienBrowser V15" "611 Lean 4 proofs" 5000)))
+         (s91r (bsync/browser-sync-step-admc-one s91b s91a2 5005 t))
+         (p (check (and (cdr r91) (res/ok-p s91r) (bsync/browsersyncstepresult-converged (res/ok-val s91r)))
+                   "91-v15-admc-v2-3table-reading-list-sync" p))
+
+         ;; 92. AlienAudio Bounded PCM Ring-Buffer Player Page
+         (h92 "<!doctype html><html><head><title>V15 AlienAudio Player</title></head><body><h1>Bounded PCM Audio</h1><p>Power-of-two ring handoff strictly below 16 MiB Wasm ABI ceiling.</p></body></html>")
+         (r92 (v8-corpus-run "https://audio.alien.dev/v15/pcm" h92 t lims))
+         (aud92 (audrt/audio-rt-validate-header 409600 48000 2 96000 512 4096 t))
+         (p (check (and (cdr r92) (res/ok-p aud92) (= (audrt/audiortspec-pcm-bytes (res/ok-val aud92)) 384000))
+                   "92-v15-alien-audio-bounded-pcm-page" p)))
     p))

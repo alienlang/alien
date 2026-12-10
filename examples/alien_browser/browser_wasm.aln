@@ -54,6 +54,8 @@
 (import browser.web_v10 :as w10)
 (import browser.devtools :as dt)
 (import browser.storage_wal :as wal)
+(import browser.storage_sync :as bsync)
+(import browser.web_audio_rt :as audrt)
 (import browser.omnibox_search :as omni)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
@@ -180,9 +182,9 @@
            ((res/Err e)
             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok bs1)
-            (write-out (cat "{\"ok\":true,\"version\":\"14.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
+            (write-out (cat "{\"ok\":true,\"version\":\"15.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":543,\"security_assertions\":934,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":611,\"security_assertions\":1020,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
@@ -319,7 +321,7 @@
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
-    (write-out "{\"ok\":true,\"version\":\"14.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":543,\"security_assertions\":934,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+    (write-out "{\"ok\":true,\"version\":\"15.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":611,\"security_assertions\":1020,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"full\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
                out-buf out-cap)))
 
 (export-c "browser_os_status_json" browser-os-status-json
@@ -2067,3 +2069,51 @@
 
 (export-c "browser_web_key_json" browser-web-key-json
   ((key-ptr c-ptr) (key-len i64) (shift i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+;; V15 additive exports in Full (zero removals; 100% superset of Lean Web + Lazy Media).
+(def browser-audio-validate-pcm-json ((enc-bytes i64) (rate i64) (channels i64) (frames i64)
+                                      (block-pow2 i64) (ring-cap i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena
+      (write-out (audrt/audio-rt-validate-json enc-bytes rate channels frames block-pow2 ring-cap)
+                 out-buf out-cap))))
+
+(def browser-sync-admc-demo-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0) -1
+    (with-arena
+      (match (bsync/browser-sync-new-v2 1 nil)
+        ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+        ((res/Ok r1a)
+         (match (bsync/browser-sync-new-v2 2 nil)
+           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+           ((res/Ok r2a)
+            (match (bsync/browser-sync-create-group r1a 77)
+              ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+              ((res/Ok r1b)
+               (match (bsync/browser-sync-join-group r2a 77)
+                 ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                 ((res/Ok r2b)
+                  (match (bsync/browser-sync-confirm-group r1b)
+                    ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                    ((res/Ok r1c)
+                     (match (bsync/browser-sync-confirm-group r2b)
+                       ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                       ((res/Ok r2c)
+                        (match (bsync/browser-sync-upsert-reading-item r1c 1 "https://alienlang.org/v15" "AlienBrowser V15" "Sub-700 KiB Wasm32" 1000)
+                          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                          ((res/Ok r1d)
+                           (match (bsync/browser-sync-step-admc-one r2c r1d 1005 t)
+                             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                             ((res/Ok sr)
+                              (write-out (bsync/browser-sync-export-snapshot-json (bsync/browsersyncstepresult-requester sr))
+                                         out-buf out-cap))))))))))))))))))))
+
+(export-c "browser_media_load_font" browser-load-font
+  ((slot i64) (ptr c-ptr) (n i64)) -> i64)
+
+(export-c "browser_audio_validate_pcm_json" browser-audio-validate-pcm-json
+  ((enc-bytes i64) (rate i64) (channels i64) (frames i64) (block-pow2 i64) (ring-cap i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_sync_admc_demo_json" browser-sync-admc-demo-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)

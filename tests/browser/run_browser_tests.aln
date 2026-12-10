@@ -1,27 +1,28 @@
-;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser V14
+;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser V15
 ;;; Runs:
-;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, >= 57 contracts)
-;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, >= 57 theorems, 0 sorry)
-;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 543 public / 564 total, 0 sorry)
-;;;   4. 934 adversarial security & V14 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
+;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`, >= 65 contracts)
+;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, >= 65 theorems, 0 sorry)
+;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 611 public / 632 total, 0 sorry)
+;;;   4. 1,026 adversarial security & V15 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
-;;;   5. 8,000,000-trial (8.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
-;;;   6. Live `--target wasm32-web` compilation & ALL 6 stripped zero-import Wasm32 profiles (Full + V14 3-tier split: Sub-900 KiB gz9 Lean Web <=2.45 MB + Lazy JS <=1.6 MB + Lazy Media <=2.45 MB + Slim <=1.05 MB + Core <=490 KB) E2E in Node.js,
+;;;   5. 10,000,000-trial (10.0M) deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
+;;;   6. Live `--target wasm32-web` compilation & ALL 6 stripped zero-import Wasm32 profiles (Full + V15 3-tier split: Sub-750 KiB gz9 Lean Web <=1.90 MiB raw + Lazy JS <=1.70 MiB + Lazy Media <=4.20 MiB + Slim <=1.05 MiB + Core <=490 KiB) E2E in Node.js,
 ;;;      plus the web shell's proxy-race, lazy JS, AlienFS A/B & Reader AI regressions (`tests/browser/test_browser_demo_race.mjs`)
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
 ;;;   8. Live `--acr` AlienMVC + AlienWeb Dual-Serve + Origin-Partitioned HTTP Cache + 1P Cookies + SSE E2E (`examples/alien_browser/mvc_browser_demo.aln`)
 ;;;   9. Live `--acr` loopback HTTP/2 (`acr_h2`) + Site-Partitioned Connection Pool (`acr_http_pool`) E2E (`examples/alien_browser/h2_pool_demo.aln`)
-;;;  10. 82-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
+;;;  10. 92-Page Real-World Offline Web & AML Corpus (`tests/browser/test_browser_corpus.aln`)
 ;;;  11. Responsive Browser SVGs --check + AlienOS Tier-1 `app-browser` + AlienTouch Bridge E2E (`os_shell_browser_demo.aln` + `touch_browser_demo.aln`)
 ;;;  12. Live `--acr` loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E (`examples/alien_browser/h3_ws_demo.aln`)
 ;;;  13. Live `--acr` loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E (`examples/alien_browser/amlp1_live_demo.aln`)
 ;;;  14. Live Multi-Tab BrowserShell + AlienOS DRAIN_SLOT + VFS Partitioned Storage E2E (`examples/alien_browser/multi_tab_shell_demo.aln`)
 ;;;  15. Live `--acr` loopback ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + W3C SRI + CORS/CORP + ETag/304 E2E (`examples/alien_browser/https_cors_sri_demo.aln`)
 ;;;  16. Live `--acr` loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E (`examples/alien_browser/v8_e2e_demo.aln`)
-;;;  17. AlienBrowser V14 AlienNet `anet-5` Mock Bridge + ADMC v1 + BM25 Omnibox (`tests/browser/test_browser_anet5_mock.aln`, >= 53 checks) + Wave 21C `a11y-lint --strict` & Demo (`examples/alien_browser/touch_browser_demo.aln`)
-;;;  18. AlienBrowser V14 Hygiene & Consolidation Gate (zero JS/os_browser/storage_wal imports in cold web-wasm, <=1,450 LOC Wave R0 cap on `lib/browser/*.aln`, zero paint/media imports in `browser_wasm_js.aln`, `smoke_v14.c` AOT-only C11 + 0 VM/reload/tape symbols + AMBC mode)
-;;;  19. AlienBrowser V14 Diet Wave 4, Web Minifier, Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression Gate
+;;;  17. AlienBrowser V15 AlienNet `anet-5` Mock Bridge + ADMC v1/v2 + BM25 Omnibox (`tests/browser/test_browser_anet5_mock.aln`, >= 53 checks) + Wave 21C `a11y-lint --strict` & Demo (`examples/alien_browser/touch_browser_demo.aln`)
+;;;  18. AlienBrowser V15 Hygiene & Consolidation Gate (zero JS/os_browser/storage_wal/omnibox/reader/aml_parse/session/legacy_html imports in cold web-wasm, <=1,450 LOC Wave R0 cap on `lib/browser/*.aln`, zero paint/media imports in `browser_wasm_js.aln`, `smoke_v14.c` AOT-only C11 + 0 VM/reload/tape symbols + AMBC mode)
+;;;  19. AlienBrowser V15 Web Minifier, Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression Gate
+;;;  20. AlienBrowser V15 Sub-750 KiB Cold Wasm32 Ratchet, Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E Gate
 ;;; Every build artifact goes to a private per-run sh/with-temp-dir directory, so concurrent runs never collide.
 ;;; Without `lean` the two Lean gates print `[SKIP]`; with `--require-lean` a missing `lean` fails closed instead.
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln [--require-lean]
@@ -32,7 +33,7 @@
 ;; Assertion total test_browser_security.aln prints on success. Gate 4 fails when the suite's total moves
 ;; without this count, so the copies in README.md, docs/ALIEN-BROWSER-GUIDE.md and bench/browser/README.md
 ;; are updated with it instead of drifting.
-(def- TSEC-ASSERTIONS () -> i64 934)
+(def- TSEC-ASSERTIONS () -> i64 1042)
 
 ;; Print any [SKIP] lines from child output so skipped sub-checks are never silently hidden; returns true iff any skip line was found.
 (def- print-skip-lines-go ((lines (list str)) (found bool)) -> bool !io
@@ -171,18 +172,18 @@
     "a.strictEqual(Number(e.browser_web_clear_subresources()),0);e.alien_wasm_free(v9jb,8192);"
     "})(" expr ");"))
 
-;; Build shell command verifying the V14 3-tier split zero-import Wasm32 Web (<=2.45 MB raw, <=900 KiB gz9) and lazy Media (<=2.45 MB) modules in Node.js.
+;; Build shell command verifying the V15 3-tier split zero-import Wasm32 Web (<=1.90 MiB raw, <=750 KiB gz9) and lazy Media/Tools modules in Node.js.
 (def- gate6-wasm-split-cmd ((tmp str)) -> str
-  (cat "./build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib --file examples/alien_browser/browser_wasm_web.aln --out-obj "
+  (cat "./build/alien --target wasm32-web -O2 --wasm-strip --wasm-compact --lib-dir lib --file examples/alien_browser/browser_wasm_web.aln --out-obj "
        tmp "/ab_web.wasm && ./build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib --file examples/alien_browser/browser_wasm_media.aln --out-obj "
        tmp "/ab_media.wasm && node -e '"
        "const fs=require(\"fs\"),zlib=require(\"zlib\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
        "(async()=>{"
-       "const wb=fs.readFileSync(\"" tmp "/ab_web.wasm\");a(wb.length<=2450000,\"web wasm>2450000: \"+wb.length);"
-       "const wgz=zlib.gzipSync(wb,{level:9}).length;a(wgz<=921600,\"web wasm gz9>900KiB: \"+wgz);"
+       "const wb=fs.readFileSync(\"" tmp "/ab_web.wasm\");a(wb.length<=1992294,\"web wasm>1.90MiB: \"+wb.length);"
+       "const wgz=zlib.gzipSync(wb,{level:9}).length;a(wgz<=768000,\"web wasm gz9>750KiB: \"+wgz);"
        "const wm=new WebAssembly.Module(wb);a.strictEqual(WebAssembly.Module.imports(wm).length,0);"
        "const we=(await WebAssembly.instantiate(wm,{})).exports;const jb=we.alien_wasm_alloc(16384);"
-       "const wsj=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_status_json(jb,16384n)))));a(wsj.ok&&wsj.version===\"14.0\"&&wsj.lean4_theorems>=543);"
+       "const wsj=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_status_json(jb,16384n)))));a(wsj.ok&&wsj.version===\"15.0\"&&wsj.lean4_theorems>=611);"
        "const jgb=fs.readFileSync(\"tests/data/image/jpg_base_420.jpg\"),jgu=TE.encode(\"https://v11.example.com/p.jpg\");"
        "const jgup=we.alien_wasm_alloc(jgu.length),jgbp=we.alien_wasm_alloc(jgb.length);"
        "new Uint8Array(we.memory.buffer,jgup,jgu.length).set(jgu);new Uint8Array(we.memory.buffer,jgbp,jgb.length).set(jgb);"
@@ -193,21 +194,23 @@
        "const wv0=new Uint8Array(108),dv0=new DataView(wv0.buffer);wv0.set(TE.encode(\"RIFF\"),0);dv0.setUint32(4,100,true);wv0.set(TE.encode(\"WAVEfmt \"),8);dv0.setUint32(16,16,true);dv0.setUint16(20,1,true);dv0.setUint16(22,1,true);dv0.setUint32(24,22050,true);dv0.setUint32(28,44100,true);dv0.setUint16(32,2,true);dv0.setUint16(34,16,true);wv0.set(TE.encode(\"data\"),36);dv0.setUint32(40,64,true);"
        "const wv0p=we.alien_wasm_alloc(108);new Uint8Array(we.memory.buffer,wv0p,108).set(wv0);"
        "a.strictEqual(Number(we.browser_web_decode_audio_wav_pcm(wv0p,108n,jb,16384n)),-1);we.alien_wasm_free(wv0p,108);"
-       "const h11=TE.encode(\"<!doctype html><html><head><title>WebV11</title></head><body><article><h1>Hello</h1><p>Reader content.</p></article><form><input type=\\\"password\\\" name=\\\"pw\\\" value=\\\"s3cr3t!\\\"><input type=\\\"text\\\" name=\\\"q\\\"></form></body></html>\");"
+       "const h11=TE.encode(\"<!doctype html><html><head><title>WebV15</title></head><body><article><h1>Hello</h1><p>Reader content.</p></article><form><input type=\\\"password\\\" name=\\\"pw\\\" value=\\\"s3cr3t!\\\"><input type=\\\"text\\\" name=\\\"q\\\"></form></body></html>\");"
        "const h11p=we.alien_wasm_alloc(h11.length),fb11=we.alien_wasm_alloc(320*180*4);"
        "new Uint8Array(we.memory.buffer,h11p,h11.length).set(h11);"
        "a(Number(we.browser_render_web_rgba(jgup,BigInt(jgu.length),h11p,BigInt(h11.length),320n,180n,16n,0n,0n,fb11,BigInt(320*180*4)))>=0);"
-       "const rdr=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_reader_mode_json(jb,16384n)))));a(rdr.ok&&rdr.html.includes(\"Reader content\"));"
        "const fqb=TE.encode(\"Reader\"),fqp=we.alien_wasm_alloc(fqb.length);new Uint8Array(we.memory.buffer,fqp,fqb.length).set(fqb);"
        "const fvj=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_find_v12_json(fqp,BigInt(fqb.length),jb,16384n)))));a(fvj.ok&&fvj.count>=1);we.alien_wasm_free(fqp,fqb.length);"
        "const fc1=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,jb,Number(we.browser_web_focus_next_json(-1n,1n,jb,16384n)))));a(fc1.ok&&fc1.kind===\"password\"&&fc1.value===\"\"&&/^n:\\d+:\\d+$/.test(fc1.ctl));"
        "we.alien_wasm_free(h11p,h11.length);we.alien_wasm_free(fb11,320*180*4);"
        "we.alien_wasm_free(jgup,jgu.length);we.alien_wasm_free(jgbp,jgb.length);we.alien_wasm_free(jb,16384);"
        (gate6-v10-hardening-js "we" nil)
-       "const mb=fs.readFileSync(\"" tmp "/ab_media.wasm\");a(mb.length<=2450000,\"media wasm>2450000: \"+mb.length);"
+       "const mb=fs.readFileSync(\"" tmp "/ab_media.wasm\");a(mb.length<=4300000,\"media wasm>4300000: \"+mb.length);"
        "const mm=new WebAssembly.Module(mb);a.strictEqual(WebAssembly.Module.imports(mm).length,0);"
        "const me=(await WebAssembly.instantiate(mm,{})).exports;const ob=me.alien_wasm_alloc(16384);"
-       "const osj=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,ob,Number(me.browser_os_status_json(ob,16384n)))));a(osj.ok&&osj.domains===20&&osj.objects_v2===60&&osj.lean4_theorems>=543);"
+       "const osj=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,ob,Number(me.browser_os_status_json(ob,16384n)))));a(osj.ok&&osj.domains===20&&osj.objects_v2===60&&osj.lean4_theorems>=611);"
+       "const mh11=me.alien_wasm_alloc(h11.length),mt11=me.alien_wasm_alloc(6);new Uint8Array(me.memory.buffer,mh11,h11.length).set(h11);new Uint8Array(me.memory.buffer,mt11,6).set(TE.encode(\"WebV15\"));"
+       "const rdr=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,ob,Number(me.browser_media_reader_mode_json(mh11,BigInt(h11.length),mt11,6n,640n,0n,ob,16384n)))));a(rdr.ok&&rdr.html.includes(\"Reader content\"));"
+       "me.alien_wasm_free(mh11,h11.length);me.alien_wasm_free(mt11,6);"
        "const wj1=TE.encode(\"{\\\"bookmarks\\\":[[\\\"https://alienlang.org\\\",\\\"Alien\\\"]],\\\"history\\\":[[\\\"https://example.com\\\",\\\"Ex\\\"]]}\"),ws1=TE.encode(\"ABRWAL11\"),ws2=TE.encode(\"BADSALT1\");"
        "const wjp=me.alien_wasm_alloc(wj1.length),wsp=me.alien_wasm_alloc(8),wsp2=me.alien_wasm_alloc(8),wob=me.alien_wasm_alloc(16384);"
        "new Uint8Array(me.memory.buffer,wjp,wj1.length).set(wj1);new Uint8Array(me.memory.buffer,wsp,8).set(ws1);new Uint8Array(me.memory.buffer,wsp2,8).set(ws2);"
@@ -250,11 +253,11 @@
        "me.alien_wasm_free(dup,du.length);me.alien_wasm_free(duo,16384);"
        "const imob=we.alien_wasm_alloc(8192);const iml=Number(we.browser_web_inline_media_json(imob,8192n));a(Array.isArray(JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,imob,iml)))));we.alien_wasm_free(imob,8192);"
        "we.alien_wasm_free(wmup,wmu.length);we.alien_wasm_free(wmpp,jmpx.length);"
-       "const fob=we.alien_wasm_alloc(8192);"
+       "const fob=me.alien_wasm_alloc(8192);"
        "const odb=TE.encode(JSON.stringify([{id:1,kind:\"bookmark\",url:\"https://alienlang.org/\",title:\"Alien Language\",visits:5}])),oqb=TE.encode(\"ali\");"
-       "const odp=we.alien_wasm_alloc(odb.length),oqp=we.alien_wasm_alloc(oqb.length);new Uint8Array(we.memory.buffer,odp,odb.length).set(odb);new Uint8Array(we.memory.buffer,oqp,oqb.length).set(oqb);"
-       "const omj=JSON.parse(TD.decode(new Uint8Array(we.memory.buffer,fob,Number(we.browser_omnibox_search_json(odp,BigInt(odb.length),oqp,BigInt(oqb.length),fob,8192n)))));a(Array.isArray(omj)&&omj.length===1);"
-       "we.alien_wasm_free(odp,odb.length);we.alien_wasm_free(oqp,oqb.length);we.alien_wasm_free(fob,8192);"
+       "const odp=me.alien_wasm_alloc(odb.length),oqp=me.alien_wasm_alloc(oqb.length);new Uint8Array(me.memory.buffer,odp,odb.length).set(odb);new Uint8Array(me.memory.buffer,oqp,oqb.length).set(oqb);"
+       "const omj=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,fob,Number(me.browser_omnibox_search_json(odp,BigInt(odb.length),oqp,BigInt(oqb.length),fob,8192n)))));a(Array.isArray(omj)&&omj.length===1);"
+       "me.alien_wasm_free(odp,odb.length);me.alien_wasm_free(oqp,oqb.length);me.alien_wasm_free(fob,8192);"
        "me.alien_wasm_free(pp,pb.length);me.alien_wasm_free(pup,pu.length);me.alien_wasm_free(wvp,108);me.alien_wasm_free(zp,zfr.length);me.alien_wasm_free(ob,16384);"
        "})();'"))
 
@@ -364,21 +367,22 @@
        "const ci=await WebAssembly.instantiate(cm,{});const ce=ci.exports;"
        "const cj=JSON.parse(TD.decode(cw(ce,ce.core_verify_cors_sri_json,\"v7\",2048)));a.strictEqual(cj.ok,true);a.strictEqual(cj.sri_verified,true);})();'"))
 
-;; Build shell command verifying the V14 Lazy JS zero-import Wasm32 worker (<=1.6 MB) in Node.js.
+;; Build shell command verifying the V15 Lazy JS zero-import Wasm32 worker (<=1.70 MB) in Node.js.
 (def- gate6-wasm-js-cmd ((tmp str)) -> str
   (cat "./build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib --file examples/alien_browser/browser_wasm_js.aln --out-obj "
        tmp "/ab_js.wasm && node -e '"
        "const fs=require(\"fs\"),a=require(\"assert\");"
        "(async()=>{"
-       "const jb=fs.readFileSync(\"" tmp "/ab_js.wasm\");a(jb.length<=1600000,\"js wasm>1600000: \"+jb.length);"
+       "const jb=fs.readFileSync(\"" tmp "/ab_js.wasm\");a(jb.length<=1700000,\"js wasm>1700000: \"+jb.length);"
        "const jm=new WebAssembly.Module(jb);a.strictEqual(WebAssembly.Module.imports(jm).length,0);"
        "const je=(await WebAssembly.instantiate(jm,{})).exports;"
-       "a.strictEqual(Number(je.browser_js_version()),14);"
+       "a.strictEqual(Number(je.browser_js_version()),15);"
        "})();'"))
 
-;; Build shell command for Gate 18: V14 hygiene, Wave R0 <=1450 LOC cap, import isolation, and smoke_v14.c AOT-only + AMBC audits.
+;; Build shell command for Gate 18: V15 hygiene, Wave R0 <=1450 LOC cap, import isolation, and smoke_v14.c AOT-only + AMBC audits.
 (def- gate18-hygiene-cmd ((tmp str)) -> str
-  (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal)' lib/browser/web_engine_core.aln lib/browser/web_media_core.aln lib/browser/web_media_scan.aln examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
+  (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|omnibox_search|reader|aml_parse|session|legacy_html)' examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
+       "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal)' lib/browser/web_engine_core.aln lib/browser/web_media_core.aln lib/browser/web_media_scan.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "for f in lib/browser/*.aln; do n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+.*(raster|ttf|paint|layout|jpeg|png|pdf)' examples/alien_browser/browser_wasm_js.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "if command -v cc >/dev/null 2>&1 && command -v nm >/dev/null 2>&1; then "
@@ -402,7 +406,7 @@
        tmp "/smoke14/smoke_v14_ambc " tmp "/smoke14_ambc/app.ambc; "
        "else echo '[SKIP] 18. smoke_v14.c C11 AOT-only & AMBC audit: cc or nm not found'; fi"))
 
-;; Build shell command for Gate 19: V14 web shell minifier, Wave 21C mobile Wasm32 ratchet, and AlienOS Desktop Shell non-regression.
+;; Build shell command for Gate 19: V15 web shell minifier, Wave 21C mobile Wasm32 ratchet, and AlienOS Desktop Shell non-regression.
 (def- gate19-v14-consolidation-cmd ((tmp str)) -> str
   (cat "./build/alien-run --lib-dir lib examples/alien_browser/web/minify_web_assets.aln -- " tmp "/min_web && "
        "node --check " tmp "/min_web/browser_demo.mjs && "
@@ -413,17 +417,41 @@
        "sz=$(wc -c < " tmp "/mob_wasm/app.aot.wasm) && test \"$sz\" -le 21500 && "
        "./build/alien-run --lib-dir lib tests/run_os_desktop_test.aln | tail -n 5"))
 
-;; Run all 19 V14 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
+;; Build shell command for Gate 20: V15 Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E in Node.js.
+(def- gate20-v15-live-e2e-cmd ((tmp str)) -> str
+  (cat "node -e '"
+       "const fs=require(\"fs\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
+       "(async()=>{"
+       "const jm=new WebAssembly.Module(fs.readFileSync(\"" tmp "/ab_js.wasm\"));a.strictEqual(WebAssembly.Module.imports(jm).length,0);"
+       "const je=(await WebAssembly.instantiate(jm,{})).exports;a.strictEqual(Number(je.browser_js_version()),15);"
+       "function alloc(e,s){const b=TE.encode(s),p=e.alien_wasm_alloc(Math.max(1,b.length));new Uint8Array(e.memory.buffer,p,b.length).set(b);return[p,BigInt(b.length)];}"
+       "function callV15(fn,args,cap=8){let p=je.alien_wasm_alloc(cap);let rc=Number(fn(...args,p,BigInt(cap)));if(rc<=-2){const nd=-2-rc;p=je.alien_wasm_alloc(nd);rc=Number(je.browser_js_realm_read_last_out_v15(p,BigInt(nd)));}a(rc>=0,\"rc=\"+rc);return JSON.parse(TD.decode(new Uint8Array(je.memory.buffer,p,rc)));}"
+       "const h=alloc(je,\"<html><body><div id=\\\"box\\\">v15</div><script>let x=1;</script></body></html>\");"
+       "const u=alloc(je,\"https://example.com/v15/app.html\"),nt=alloc(je,\"9007199254740993\"),pl=alloc(je,\"{}\");"
+       "const ir=callV15(je.browser_js_realm_init_v15,[...h,...u,1n,...nt,1n,...pl],8);"
+       "a(ir.ok&&ir.nav_token===\"9007199254740993\"&&ir.dom_rev===0&&!JSON.stringify(ir.dom_tree).includes(\"\\\"script\\\"\"));"
+       "const e1=callV15(je.browser_js_realm_exec_v15,alloc(je,\"let sh=40; let r=new RegExp(\\\"(a+)+b\\\"); r.test(\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\") ? 0 : sh+2;\"));a.strictEqual(e1.value,\"42\");"
+       "const e2=callV15(je.browser_js_realm_exec_v15,alloc(je,\"sh=sh+5; \\\"7\\\".padStart(3,\\\"0\\\") + \\\":\\\" + sh\"));a.strictEqual(e2.value,\"007:45\");"
+       "a.strictEqual(Number(je.browser_js_realm_init_v15(...h,...u,0n,...nt,1n,...pl,je.alien_wasm_alloc(64),64n)),-1);"
+       "const tp=je.alien_wasm_alloc(256),tn=Number(je.browser_js_realm_timer_v15(100n,tp,256n));a.strictEqual(JSON.parse(TD.decode(new Uint8Array(je.memory.buffer,tp,tn))).fired,0);"
+       "const mm=new WebAssembly.Module(fs.readFileSync(\"" tmp "/ab_media.wasm\"));a.strictEqual(WebAssembly.Module.imports(mm).length,0);"
+       "const me=(await WebAssembly.instantiate(mm,{})).exports,mp=me.alien_wasm_alloc(4096);"
+       "const aok=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,mp,Number(me.browser_audio_validate_pcm_json(16000000n,96000n,2n,3840000n,2048n,65536n,mp,4096n)))));a(aok.ok&&aok.pcm_bytes===15360000);"
+       "const abad=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,mp,Number(me.browser_audio_validate_pcm_json(16777217n,48000n,2n,1000n,512n,4096n,mp,4096n)))));a.strictEqual(abad.ok,false);"
+       "const sy=JSON.parse(TD.decode(new Uint8Array(me.memory.buffer,mp,Number(me.browser_sync_admc_demo_json(mp,4096n)))));a(sy.ok&&sy.schema===\"admc-v2-3tbl\"&&sy.reading_list===1);"
+       "})();'"))
+
+;; Run all 20 V15 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
 (def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
-  (let* ((r0 (run-cmd "1. verify-native (verify_sec.aln, >= 57 contracts)"
-               "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 57"))
-         (r1 (lean-gate "2. Lean 4 --verify (verify_sec.aln, >= 57 theorems, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 57"
+  (let* ((r0 (run-cmd "1. verify-native (verify_sec.aln, >= 65 contracts)"
+               "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 65"))
+         (r1 (lean-gate "2. Lean 4 --verify (verify_sec.aln, >= 65 theorems, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 65"
                require-lean))
-         (r2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 543 public / 564 total, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 486"
+         (r2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 611 public / 632 total, 0 sorry)"
+               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 546"
                require-lean))
-         (r3 (run-cmd (cat "4. Adversarial security & V14 suite (" (str (TSEC-ASSERTIONS))
+         (r3 (run-cmd (cat "4. Adversarial security & V15 suite (" (str (TSEC-ASSERTIONS))
                            " assertions, -O2 + -O1 --check-contracts) + regression guards (test_browser_security/regress/r106/net_live.aln)")
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     (run-bin-zero (cat tmp "/tsec") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
@@ -437,12 +465,12 @@
                     (run-bin-zero (cat tmp "/tr106") "--call main") " && "
                     "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
                     (run-bin-zero (cat tmp "/tnet") "--call main"))))
-         (r4 (run-cmd "5. Deterministic 8,000,000-trial (8.0M) hostile + differential fuzz gate"
+         (r4 (run-cmd "5. Deterministic 10,000,000-trial (10.0M) hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     (run-bin-zero (cat tmp "/tfuzz") "--gc-size 67108864 --call main") " && "
-                    "printf '%s\\n' \"$out\" | grep -qF '8000000/8000000 hostile + differential trials clean'")))
+                    "printf '%s\\n' \"$out\" | grep -qF '10000000/10000000 hostile + differential trials clean'")))
          (r5 (if (has-bin? "node")
-               (run-cmd "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V14 3-tier split: Sub-900 KiB gz9 Lean Web <=2.45 MB + Lazy JS <=1.6 MB + Lazy Media <=2.45 MB + Slim <=1.05 MB + Core <=490 KB, 0 imports) in Node.js"
+               (run-cmd "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V15 3-tier split: Sub-750 KiB gz9 Lean Web <=1.90 MiB + Lazy JS <=1.70 MiB + Lazy Media <=4.20 MiB + Slim <=1.05 MiB + Core <=490 KiB, 0 imports) in Node.js"
                  (cat (gate6-wasm-full-cmd tmp) " && " (gate6-wasm-split-cmd tmp) " && " (gate6-wasm-js-cmd tmp)
                       " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm node tests/browser/test_browser_demo_race.mjs"))
                (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") (cons 0 1))))
@@ -455,10 +483,10 @@
          (r8 (run-cmd "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E"
                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h2_pool_demo.aln --bin "
                     tmp "/ab_h2 && " (run-bin-zero (cat tmp "/ab_h2") "--call main"))))
-         (r9 (run-cmd "10. 82-Page Real-World Offline Web & AML Corpus (V1..V14: CSS math/transform/progress/meter, Promise/Map/Set/insertBefore, AlienFS OPFS A/B, Reader AI, @media, flex-wrap, overflow, details/select, WebStorage, URL, Grid/Table/fixed, HN, Wikipedia, GitHub, MDN, RTL/CJK, AMLP1, CSP3, VFS, shell)"
+         (r9 (run-cmd "10. 92-Page Real-World Offline Web & AML Corpus (V1..V15: CSS gradients/box-shadow/opacity/::before/:nth-child/occlusion, Pike VM RegExp, mediated fetch()/URL, ADMC v2 3-table sync, AlienAudio PCM, @media, Grid/Table, HN, Wikipedia, GitHub, MDN, RTL/CJK, AMLP1, CSP3)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin "
                     tmp "/tcorp && " (run-bin-zero (cat tmp "/tcorp") "--call main") " && "
-                    "printf '%s\\n' \"$out\" | grep -qF '82/82 real-world corpus pages PASSED'")))
+                    "printf '%s\\n' \"$out\" | grep -qF '92/92 real-world corpus pages PASSED'")))
          (r10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"
                 (cat "./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check && "
                      "./build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin "
@@ -480,7 +508,7 @@
          (r15 (run-cmd "16. Live --acr loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E"
                 (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/v8_e2e_demo.aln --bin "
                      tmp "/ab_g16 && " (run-bin-zero (cat tmp "/ab_g16") "--call main"))))
-         (r16 (run-cmd "17. AlienBrowser V14 AlienNet anet-5 Mock Bridge + ADMC v1 + BM25 Omnibox (>= 53 checks) + Wave 21C a11y-lint --strict & Demo"
+         (r16 (run-cmd "17. AlienBrowser V15 AlienNet anet-5 Mock Bridge + ADMC v1/v2 + BM25 Omnibox (>= 53 checks) + Wave 21C a11y-lint --strict & Demo"
                 (cat "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_anet5_mock.aln) && printf '%s\\n' \"$out\" && "
                      "n=$(printf '%s\\n' \"$out\" | sed -n 's/.*total: \\([0-9][0-9]*\\) checks, 0 failed.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 53 && "
                      "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln a11y-lint --strict examples/alien_browser/mobile/alien_browser_mobile.aln && "
@@ -489,13 +517,17 @@
                      "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target aot-c11 --out "
                      tmp "/touch_aot --release --aot-only --a11y-strict && "
                      "./build/alien-run --lib-dir lib examples/alien_browser/touch_browser_demo.aln")))
-         (r17 (run-cmd "18. AlienBrowser V14 Hygiene & Consolidation (0 JS/os_browser/storage_wal in web-wasm, <=1450 LOC lib/browser/*.aln, 0 paint/media in js-wasm, smoke_v14.c AOT-only + 0 VM symbols + AMBC)"
+         (r17 (run-cmd "18. AlienBrowser V15 Hygiene & Consolidation (0 JS/OS/WAL/Omnibox/Reader/AML in cold web-wasm, <=1450 LOC lib/browser/*.aln, 0 paint/media in js-wasm, smoke_v14.c AOT-only + 0 VM symbols + AMBC)"
                 (gate18-hygiene-cmd tmp)))
-         (r18 (run-cmd "19. AlienBrowser V14 Diet Wave 4, Web Minifier, Wave 21C Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression"
-                (gate19-v14-consolidation-cmd tmp))))
+         (r18 (run-cmd "19. AlienBrowser V15 Web Minifier, Wave 21C Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression"
+                (gate19-v14-consolidation-cmd tmp)))
+         (r19 (if (has-bin? "node")
+                (run-cmd "20. AlienBrowser V15 Sub-750 KiB Cold Wasm32 Ratchet, Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E"
+                  (gate20-v15-live-e2e-cmd tmp))
+                (progn (print "[SKIP] 20. V15 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1)))))
     (add-res r0 (add-res r1 (add-res r2 (add-res r3 (add-res r4 (add-res r5 (add-res r6 (add-res r7
       (add-res r8 (add-res r9 (add-res r10 (add-res r11 (add-res r12 (add-res r13 (add-res r14 (add-res r15
-        (add-res r16 (add-res r17 r18))))))))))))))))))))
+        (add-res r16 (add-res r17 (add-res r18 r19)))))))))))))))))))))
 
 ;; Entry point: run every gate in an isolated temp dir (removed afterwards) and fail on any gate failure.
 (def main () -> i64 (!io !fs !exec !try)
@@ -505,9 +537,9 @@
          (skips (cdr res)))
     (cond
       ((and (= fails 0) (= skips 0))
-       (progn (print "[OK] ALL 19 ALIENBROWSER V14 GATES PASSED (0 failures)\n") 0))
+       (progn (print "[OK] ALL 20 ALIENBROWSER V15 GATES PASSED (0 failures)\n") 0))
       ((= fails 0)
-       (progn (print (cat "[OK] ALL 19 ALIENBROWSER V14 GATES PASSED-WITH-SKIPS (0 failures, " (str skips) " skipped)\n")) 0))
+       (progn (print (cat "[OK] ALL 20 ALIENBROWSER V15 GATES PASSED-WITH-SKIPS (0 failures, " (str skips) " skipped)\n")) 0))
       (t (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)"))))))
 
 (main)
