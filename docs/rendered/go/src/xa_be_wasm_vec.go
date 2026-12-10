@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 166 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -55,6 +55,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
@@ -146,6 +147,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 func xaBeWasmVecReadyP() any {
@@ -1587,33 +1589,141 @@ func xaBeWasmRtHasF64ProducerP(rtFns any) any {
 	}
 }
 
+// True when any routine name in `names` is retained in shaken runtime set `rt-set`.
+// local
+func xaBeWasmRtAnyP(names any, rtSet any) any {
+	if (names == nil) {
+		return nil
+	} else if (!(alGet(rtSet, alHead(names)) == nil)) {
+		return true
+	} else {
+		return xaBeWasmRtAnyP(alTail(names), rtSet)
+	}
+}
+
+// Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
+// local
+func xaBeWasmCapOrRt(m any, k any, prods any, rtSet any) any {
+	if ((!(alGet(m, k) == nil)) || alTruthy(xaBeWasmRtAnyP(prods, rtSet))) {
+		return alPut(m, k, true)
+	} else {
+		return m
+	}
+}
+
 // Refine closed-world capability flags from the shaken runtime call graph (`rt-mod` + `rt-set`), ensuring
-// runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`) and floats are never missed.
+// runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`), typed vectors (e.g. `i32-vec-mask-range`,
+// `f64-vec-mask-filter`, `f64-vec-filter-sel`, `i32-vec-hist`, `i64-vec-hash-sum`, `rt_ffi_read_bytes`),
+// slices, and floats are never missed.
 func xaBeWasmRefineCapsFromRt(caps0 any, rtMod any, rtSet any) any {
-	hasBig := ((!(alGet(caps0, "has-big") == nil)) ||
-		(!(alGet(rtSet, "rt_alloc_big") == nil)) ||
-		(!(alGet(rtSet, "rt_w1n_alloc_big_raw") == nil)) ||
-		(!(alGet(rtSet, "rt_i64_to_val") == nil)) ||
-		(!(alGet(rtSet, "rt_u64_to_val") == nil)) ||
-		(!(alGet(rtSet, "rt_w1d_i64_to_val") == nil)) ||
-		(!(alGet(rtSet, "rt_big_norm") == nil)) ||
-		(!(alGet(rtSet, "rt_cstr_to_num") == nil)))
-	c1 := func() any { if alTruthy(hasBig) { return alPut(caps0, "has-big", true) }; return caps0 }()
+	c1 := xaBeWasmCapOrRt(
+		caps0,
+		"has-big",
+		[]any{
+			"rt_alloc_big",
+			"rt_w1n_alloc_big_raw",
+			"rt_i64_to_val",
+			"rt_u64_to_val",
+			"rt_w1d_i64_to_val",
+			"rt_big_norm",
+			"rt_cstr_to_num",
+		},
+		rtSet,
+	)
+	c2 := xaBeWasmCapOrRt(
+		c1,
+		"has-u8v",
+		[]any{
+			"rt_b_u8_vec_make",
+			"rt_b_u8_vec_from_list",
+			"rt_w1d_u8_vec_make_slow",
+			"rt_b_f64_vec_mask_filter",
+			"rt_b_i32_vec_mask_range",
+			"rt_b_sys_fd_read_bytes",
+			"rt_ffi_read_bytes",
+		},
+		rtSet,
+	)
+	c3 := xaBeWasmCapOrRt(
+		c2,
+		"has-i32v",
+		[]any{
+			"rt_b_i32_vec_make",
+			"rt_b_i32_vec_from_list",
+			"rt_w1d_i32_vec_make_slow",
+			"rt_b_f64_vec_filter_sel",
+			"rt_b_i32_vec_filter_range",
+			"rt_b_i32_vec_filter_sel",
+			"rt_b_i32_vec_pack_cond",
+			"rt_b_i32_vec_add",
+		},
+		rtSet,
+	)
+	c4 := xaBeWasmCapOrRt(
+		c3,
+		"has-i64v",
+		[]any{
+			"rt_b_i64_vec_make",
+			"rt_b_i64_vec_from_list",
+			"rt_w1d_i64_vec_make_slow",
+			"rt_b_i32_vec_hist",
+			"rt_b_i64_vec_radix_part8",
+			"rt_ffi_read_i64_vec",
+		},
+		rtSet,
+	)
+	c5 := xaBeWasmCapOrRt(
+		c4,
+		"has-f32v",
+		[]any{
+			"rt_b_f32_vec_make",
+			"rt_b_f32_vec_from_list",
+			"rt_w1d_f32_vec_make_slow",
+			"rt_b_f32_vec_add",
+			"rt_b_f32_vec_scale",
+		},
+		rtSet,
+	)
+	c6 := xaBeWasmCapOrRt(
+		c5,
+		"has-f64v",
+		[]any{
+			"rt_b_f64_vec_make",
+			"rt_b_f64_vec_from_list",
+			"rt_w1d_f64_vec_make_slow",
+			"rt_b_i64_vec_hash_sum",
+			"rt_b_i64_vec_radix_part8",
+			"rt_ffi_read_f64_vec",
+			"rt_b_fd_mmap_read_f64_vec",
+		},
+		rtSet,
+	)
+	c7 := xaBeWasmCapOrRt(c6, "has-slice", []any{"rt_b_slice", "rt_w1d_slice_alloc_slow"}, rtSet)
 	hasF64 := alOr(
-		(!(alGet(c1, "has-f64") == nil)),
+		(!(alGet(c7, "has-f64") == nil)),
 		func() any {
-			return alAnd(
-				((!(alGet(rtSet, "rt_f64_box") == nil)) || (!(alGet(rtSet, "rt_w1d_f64_box") == nil))),
+			return alOr(
+				(!(alGet(c7, "has-f64v") == nil)),
 				func() any {
-					return xaBeWasmRtHasF64ProducerP(xaAirModFuncs(rtMod))
+					return alOr(
+						(!(alGet(c7, "has-f32v") == nil)),
+						func() any {
+							return alAnd(
+								((!(alGet(rtSet, "rt_f64_box") == nil)) || (!(alGet(rtSet, "rt_w1d_f64_box") == nil))),
+								func() any {
+									return xaBeWasmRtHasF64ProducerP(xaAirModFuncs(rtMod))
+								},
+							)
+						},
+					)
 				},
 			)
 		},
 	)
 	if alTruthy(hasF64) {
-		return alPut(c1, "has-f64", true)
+		return alPut(c7, "has-f64", true)
 	} else {
-		return c1
+		return c7
 	}
 }
 
@@ -5633,12 +5743,64 @@ func xaBeWasmRtDietOverrides(caps any, rtSet any) any {
 	}
 }
 
-// Look up integer constant value of operand `op` under known-constant map `cm`, or nil.
+// Wrap integer `v` to signed two's-complement width of AIR type `ty` (`0`/`1` for `b1`), or nil for other types.
+// local
+func xaBeWasmPconstWrap(v any, ty any) any {
+	if alEqual(ty, "b1") {
+		if (alMod(v, 2) == 0) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if alEqual(ty, "i8") {
+		u := alMod(v, 256)
+		if (u >= 128) {
+			return (u - 256)
+		} else {
+			return u
+		}
+	} else if alEqual(ty, "i16") {
+		u := alMod(v, 65536)
+		if (u >= 32768) {
+			return (u - 65536)
+		} else {
+			return u
+		}
+	} else if alEqual(ty, "i32") {
+		u := alMod(v, 4294967296)
+		if (u >= 2147483648) {
+			return (u - 4294967296)
+		} else {
+			return u
+		}
+	} else if (alEqual(ty, "i64") || alEqual(ty, "ptr") || alEqual(ty, "val")) {
+		return xaObjWasmNormI64(v)
+	} else {
+		return nil
+	}
+}
+
+// AIR type name of operand `op` using function value table `valtbl`.
+// local
+func xaBeWasmPconstOpty(op any, valtbl any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		return xaBeWasmVty(xaAirVOpArg1(op), valtbl)
+	} else {
+		return xaBeWasmTyname(xaAirVOpType(op, nil))
+	}
+}
+
+// Look up signed 64-bit integer constant value of operand `op` under known-constant map `cm`, or nil.
 // local
 func xaBeWasmPconstOf(op any, cm any) any {
 	tg := xaAirVOpTag(op)
 	if alEq(tg, alSym("imm-i")) {
-		return xaAirVOpArg1(op)
+		v := xaAirVOpArg1(op)
+		if numberp(v) {
+			return xaObjWasmNormI64(v)
+		} else {
+			return nil
+		}
 	} else if alEq(tg, alSym("var")) {
 		return alGet(cm, xaAirVOpArg1(op))
 	} else {
@@ -5646,9 +5808,102 @@ func xaBeWasmPconstOf(op any, cm any) any {
 	}
 }
 
+// Constant-fold binary integer ALU (width-wrapped) and full signed i64 compare ops under Wasm32/AIR semantics.
+// local
+func xaBeWasmPconstBin(op any, ins any, args any, cm any) any {
+	a := xaBeWasmPconstOf(nth(0, args), cm)
+	b := xaBeWasmPconstOf(nth(1, args), cm)
+	dt := xaBeWasmTyname(xaAirVDstType(alHead(xaAirInstDsts(ins))))
+	cmpP := (alEqual(op, "l.eq") ||
+		alEqual(op, "l.ne") ||
+		alEqual(op, "l.lt") ||
+		alEqual(op, "l.le") ||
+		alEqual(op, "l.gt") ||
+		alEqual(op, "l.ge"))
+	if (alEqual(op, "l.and") && ((numberp(a) && (a == 0)) || (numberp(b) && (b == 0)))) {
+		return 0
+	} else if (alEqual(op, "l.or") &&
+		alEqual(dt, "b1") &&
+		((numberp(a) && (!(xaObjWasmNormI32(a) == 0))) || (numberp(b) && (!(xaObjWasmNormI32(b) == 0))))) {
+		return 1
+	} else if ((!numberp(a)) || (!numberp(b))) {
+		return nil
+	} else if alTruthy(cmpP) {
+		wa := xaObjWasmNormI64(a)
+		wb := xaObjWasmNormI64(b)
+		if alEqual(op, "l.eq") {
+			if (wa == wb) {
+				return 1
+			} else {
+				return 0
+			}
+		} else if alEqual(op, "l.ne") {
+			if (!(wa == wb)) {
+				return 1
+			} else {
+				return 0
+			}
+		} else if alEqual(op, "l.lt") {
+			if (wa < wb) {
+				return 1
+			} else {
+				return 0
+			}
+		} else if alEqual(op, "l.le") {
+			if (wa <= wb) {
+				return 1
+			} else {
+				return 0
+			}
+		} else if alEqual(op, "l.gt") {
+			if (wa > wb) {
+				return 1
+			} else {
+				return 0
+			}
+		} else {
+			if (wa >= wb) {
+				return 1
+			} else {
+				return 0
+			}
+		}
+	} else if alEqual(dt, "b1") {
+		ba := xaObjWasmNormI32(a)
+		bb := xaObjWasmNormI32(b)
+		if alEqual(op, "l.and") {
+			return xaObjWasmNormI32((ba & bb))
+		} else if alEqual(op, "l.or") {
+			return xaObjWasmNormI32((ba | bb))
+		} else if alEqual(op, "l.xor") {
+			return xaObjWasmNormI32((ba ^ bb))
+		} else {
+			return nil
+		}
+	} else {
+		wa := xaBeWasmPconstWrap(a, dt)
+		wb := xaBeWasmPconstWrap(b, dt)
+		if ((wa == nil) || (wb == nil)) {
+			return nil
+		} else if alEqual(op, "l.add") {
+			return xaBeWasmPconstWrap((wa + wb), dt)
+		} else if alEqual(op, "l.sub") {
+			return xaBeWasmPconstWrap((wa - wb), dt)
+		} else if (alEqual(op, "l.and") && alTruthy(xaBeA64FixnumFits(wa)) && alTruthy(xaBeA64FixnumFits(wb))) {
+			return xaBeWasmPconstWrap((wa & wb), dt)
+		} else if (alEqual(op, "l.or") && alTruthy(xaBeA64FixnumFits(wa)) && alTruthy(xaBeA64FixnumFits(wb))) {
+			return xaBeWasmPconstWrap((wa | wb), dt)
+		} else if (alEqual(op, "l.xor") && alTruthy(xaBeA64FixnumFits(wa)) && alTruthy(xaBeA64FixnumFits(wb))) {
+			return xaBeWasmPconstWrap((wa ^ wb), dt)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Evaluate a constant-foldable Wasm32 instruction under `cm` (TC[base]=4096, TC[sandbox]=0, cpu.has=0); returns int or nil.
 // local
-func xaBeWasmPconstInst(ins any, cm any) any {
+func xaBeWasmPconstInst(ins any, cm any, valtbl any) any {
 	op := alStr(xaAirInstOp(ins))
 	args := xaAirInstArgs(ins)
 	if alEqual(op, "l.tc.load") {
@@ -5674,7 +5929,7 @@ func xaBeWasmPconstInst(ins any, cm any) any {
 		rem := func() any { if (ty == nil) { return args }; return alTail(args) }()
 		ba := xaBeWasmPconstOf(nth(0, rem), cm)
 		oa := func() any { if pairp(alTail(rem)) { return xaBeWasmPconstOf(nth(1, rem), cm) }; return 0 }()
-		if (numberp(ba) && numberp(oa) && ((ba + oa) == 4416)) {
+		if (numberp(ba) && numberp(oa) && (xaObjWasmNormI64((ba + oa)) == 4416)) {
 			return 0
 		} else {
 			return nil
@@ -5683,12 +5938,22 @@ func xaBeWasmPconstInst(ins any, cm any) any {
 		return xaBeWasmPconstOf(alHead(args), cm)
 	} else if (alEqual(op, "l.zext") || alEqual(op, "l.sext") || alEqual(op, "l.trunc")) {
 		ty := xaBeWasmImmType(args)
-		v := xaBeWasmPconstOf(
-			func() any { if (ty == nil) { return alHead(args) }; return nth(1, args) }(),
-			cm,
-		)
-		if (numberp(v) && ((v == 0) || (v == 1))) {
-			return v
+		src := func() any { if (ty == nil) { return alHead(args) }; return nth(1, args) }()
+		v := xaBeWasmPconstOf(src, cm)
+		dt := xaBeWasmTyname(xaAirVDstType(alHead(xaAirInstDsts(ins))))
+		sty := xaBeWasmPconstOpty(src, valtbl)
+		if (!numberp(v)) {
+			return nil
+		} else if (v == 0) {
+			return 0
+		} else if (alEqual(op, "l.sext") && alEqual(sty, "b1")) {
+			if (v == 1) {
+				return -1
+			} else {
+				return nil
+			}
+		} else if (v == 1) {
+			return xaBeWasmPconstWrap(1, dt)
 		} else {
 			return nil
 		}
@@ -5708,7 +5973,12 @@ func xaBeWasmPconstInst(ins any, cm any) any {
 	} else if alEqual(op, "l.select") {
 		c := xaBeWasmPconstOf(nth(0, args), cm)
 		if numberp(c) {
-			return xaBeWasmPconstOf(func() any { if (c == 0) { return nth(2, args) }; return nth(1, args) }(), cm)
+			v := xaBeWasmPconstOf(func() any { if (c == 0) { return nth(2, args) }; return nth(1, args) }(), cm)
+			if numberp(v) {
+				return xaBeWasmPconstWrap(v, xaBeWasmTyname(xaAirVDstType(alHead(xaAirInstDsts(ins)))))
+			} else {
+				return nil
+			}
 		} else {
 			return nil
 		}
@@ -5723,65 +5993,7 @@ func xaBeWasmPconstInst(ins any, cm any) any {
 		alEqual(op, "l.le") ||
 		alEqual(op, "l.gt") ||
 		alEqual(op, "l.ge")) {
-		a := xaBeWasmPconstOf(nth(0, args), cm)
-		b := xaBeWasmPconstOf(nth(1, args), cm)
-		if (alEqual(op, "l.and") && ((numberp(a) && (a == 0)) || (numberp(b) && (b == 0)))) {
-			return 0
-		} else if (alEqual(op, "l.or") &&
-			alEqual(xaBeWasmTyname(xaAirVDstType(alHead(xaAirInstDsts(ins)))), "b1") &&
-			((numberp(a) && (!(a == 0))) || (numberp(b) && (!(b == 0))))) {
-			return 1
-		} else if ((!numberp(a)) || (!numberp(b))) {
-			return nil
-		} else if alEqual(op, "l.add") {
-			return (a + b)
-		} else if alEqual(op, "l.sub") {
-			return (a - b)
-		} else if (alEqual(op, "l.and") && alTruthy(xaBeA64FixnumFits(a)) && alTruthy(xaBeA64FixnumFits(b))) {
-			return (a & b)
-		} else if (alEqual(op, "l.or") && alTruthy(xaBeA64FixnumFits(a)) && alTruthy(xaBeA64FixnumFits(b))) {
-			return (a | b)
-		} else if (alEqual(op, "l.xor") && alTruthy(xaBeA64FixnumFits(a)) && alTruthy(xaBeA64FixnumFits(b))) {
-			return (a ^ b)
-		} else if alEqual(op, "l.eq") {
-			if (a == b) {
-				return 1
-			} else {
-				return 0
-			}
-		} else if alEqual(op, "l.ne") {
-			if (!(a == b)) {
-				return 1
-			} else {
-				return 0
-			}
-		} else if alEqual(op, "l.lt") {
-			if (a < b) {
-				return 1
-			} else {
-				return 0
-			}
-		} else if alEqual(op, "l.le") {
-			if (a <= b) {
-				return 1
-			} else {
-				return 0
-			}
-		} else if alEqual(op, "l.gt") {
-			if (a > b) {
-				return 1
-			} else {
-				return 0
-			}
-		} else if alEqual(op, "l.ge") {
-			if (a >= b) {
-				return 1
-			} else {
-				return 0
-			}
-		} else {
-			return nil
-		}
+		return xaBeWasmPconstBin(op, ins, args, cm)
 	} else {
 		return nil
 	}
@@ -5789,25 +6001,26 @@ func xaBeWasmPconstInst(ins any, cm any) any {
 
 // Scan instructions `i..n-1` of a block, recording constant results into `cm`.
 // local
-func xaBeWasmPconstInsts(insts any, i any, n any, cm any) any {
+func xaBeWasmPconstInsts(insts any, i any, n any, cm any, valtbl any) any {
 	if (i >= n) {
 		return cm
 	} else {
 		ins := xaAirVInstAt(insts, i)
 		ds := xaAirInstDsts(ins)
-		v := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaBeWasmPconstInst(ins, cm) }; return nil }()
+		v := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaBeWasmPconstInst(ins, cm, valtbl) }; return nil }()
 		return xaBeWasmPconstInsts(
 			insts,
 			alWrap((i + 1)),
 			n,
 			func() any { if (v == nil) { return cm }; return alPut(cm, xaAirVDstName(alHead(ds)), v) }(),
+			valtbl,
 		)
 	}
 }
 
 // Collect known Wasm32 constants across all blocks of a function (instruction defs only, never block params).
 // local
-func xaBeWasmPconstBlks(blks any, bi any, nb any, cm any) any {
+func xaBeWasmPconstBlks(blks any, bi any, nb any, cm any, valtbl any) any {
 	if (bi >= nb) {
 		return cm
 	} else {
@@ -5816,7 +6029,8 @@ func xaBeWasmPconstBlks(blks any, bi any, nb any, cm any) any {
 			blks,
 			alWrap((bi + 1)),
 			nb,
-			xaBeWasmPconstInsts(insts, 0, xaAirVNinsts(insts), cm),
+			xaBeWasmPconstInsts(insts, 0, xaAirVNinsts(insts), cm, valtbl),
+			valtbl,
 		)
 	}
 }
@@ -5894,7 +6108,7 @@ func xaBeWasmPruneKeepBlks(blks any, seen any, acc any) any {
 
 // True when an instruction is pure and safe to delete if its single result has zero uses.
 // local
-func xaBeWasmPruneDceOpP(ins any, cm any) any {
+func xaBeWasmPruneDceOpP(ins any, cm any, valtbl any) any {
 	op := alStr(xaAirInstOp(ins))
 	if (alEqual(op, "l.tc.load") ||
 		alEqual(op, "l.cpu.has") ||
@@ -5931,7 +6145,7 @@ func xaBeWasmPruneDceOpP(ins any, cm any) any {
 		alEqual(op, "l.load.imm") ||
 		alEqual(op, "l.load.acq") ||
 		alEqual(op, "l.load.sc")) {
-		return (!(xaBeWasmPconstInst(ins, cm) == nil))
+		return (!(xaBeWasmPconstInst(ins, cm, valtbl) == nil))
 	} else {
 		return nil
 	}
@@ -5939,7 +6153,7 @@ func xaBeWasmPruneDceOpP(ins any, cm any) any {
 
 // Drop dead pure instructions in one block whose single destination has zero uses in `uses`.
 // local
-func xaBeWasmPruneDceInsts(insts any, i any, n any, uses any, cm any, acc any) any {
+func xaBeWasmPruneDceInsts(insts any, i any, n any, uses any, cm any, valtbl any, acc any) any {
 	if (i >= n) {
 		return reverse(acc)
 	} else {
@@ -5954,7 +6168,7 @@ func xaBeWasmPruneDceInsts(insts any, i any, n any, uses any, cm any, acc any) a
 						return alAnd(
 							(alGet(uses, xaAirVDstName(alHead(ds))) == nil),
 							func() any {
-								return xaBeWasmPruneDceOpP(ins, cm)
+								return xaBeWasmPruneDceOpP(ins, cm, valtbl)
 							},
 						)
 					},
@@ -5967,6 +6181,7 @@ func xaBeWasmPruneDceInsts(insts any, i any, n any, uses any, cm any, acc any) a
 			n,
 			uses,
 			cm,
+			valtbl,
 			func() any { if alTruthy(dropP) { return acc }; return alCons(ins, acc) }(),
 		)
 	}
@@ -5974,13 +6189,13 @@ func xaBeWasmPruneDceInsts(insts any, i any, n any, uses any, cm any, acc any) a
 
 // Run one DCE sweep across block list `blks`.
 // local
-func xaBeWasmPruneDcePass(blks any, uses any, cm any, acc any) any {
+func xaBeWasmPruneDcePass(blks any, uses any, cm any, valtbl any, acc any) any {
 	if (blks == nil) {
 		return reverse(acc)
 	} else {
 		b := alHead(blks)
 		insts := xaAirBlkInsts(b)
-		ni := xaBeWasmPruneDceInsts(insts, 0, xaAirVNinsts(insts), uses, cm, nil)
+		ni := xaBeWasmPruneDceInsts(insts, 0, xaAirVNinsts(insts), uses, cm, valtbl, nil)
 		nb1 := xaAirMkBlk(
 			xaAirBlkId(b),
 			xaAirBlkName(b),
@@ -5989,7 +6204,7 @@ func xaBeWasmPruneDcePass(blks any, uses any, cm any, acc any) any {
 			xaAirBlkTerm(b),
 			xaAirBlkAttrs(b),
 		)
-		return xaBeWasmPruneDcePass(alTail(blks), uses, cm, alCons(nb1, acc))
+		return xaBeWasmPruneDcePass(alTail(blks), uses, cm, valtbl, alCons(nb1, acc))
 	}
 }
 
@@ -5997,10 +6212,11 @@ func xaBeWasmPruneDcePass(blks any, uses any, cm any, acc any) any {
 func xaBeWasmPruneFn(fn any) any {
 	blks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blks)
+	valtbl := xaAirFnValtbl(fn)
 	if (nb <= 0) {
 		return fn
 	} else {
-		cm := xaBeWasmPconstBlks(blks, 0, nb, map[any]any{})
+		cm := xaBeWasmPconstBlks(blks, 0, nb, map[any]any{}, valtbl)
 		fr := func() any { if (alLen(cm) == 0) { return alCons(nil, nil) }; return xaBeWasmPruneFoldBlks(blks, 0, nb, cm, nil, nil) }()
 		if (!alTruthy(alTail(fr))) {
 			return fn
@@ -6011,10 +6227,10 @@ func xaBeWasmPruneFn(fn any) any {
 			kept := xaBeWasmPruneKeepBlks(blks1, seen, nil)
 			v1 := xaAirListToVec(kept)
 			u1 := xaBeWasmKconstUses(v1, 0, xaAirVNblks(v1), map[any]any{})
-			k2 := xaBeWasmPruneDcePass(kept, u1, cm, nil)
+			k2 := xaBeWasmPruneDcePass(kept, u1, cm, valtbl, nil)
 			v2 := xaAirListToVec(k2)
 			u2 := xaBeWasmKconstUses(v2, 0, xaAirVNblks(v2), map[any]any{})
-			k3 := xaBeWasmPruneDcePass(k2, u2, cm, nil)
+			k3 := xaBeWasmPruneDcePass(k2, u2, cm, valtbl, nil)
 			return xaAirMkFn(
 				xaAirFnName(fn),
 				xaAirFnParams(fn),
@@ -6022,7 +6238,7 @@ func xaBeWasmPruneFn(fn any) any {
 				xaAirFnEffects(fn),
 				xaAirFnCaps(fn),
 				xaAirListToVec(k3),
-				xaAirFnValtbl(fn),
+				valtbl,
 				xaAirFnValord(fn),
 				xaAirFnBlkidx(fn),
 				xaAirFnAttrs(fn),
@@ -7146,6 +7362,21 @@ func xaBeWasmDietStubBody(nm any, mc any) any {
 	)
 }
 
+// Normalize a division/remainder operand on the Wasm stack to the signed or unsigned width of `dt`.
+func xaBeWasmDivremNorm(unsigned any, dt any, zm any, acc any) any {
+	if (alTruthy(unsigned) && alTruthy(zm)) {
+		if (zm == 4294967295) {
+			return alCons(173, alCons(167, acc))
+		} else {
+			return alCons(131, xaObjWasmI64Const(zm, acc))
+		}
+	} else if ((!alTruthy(unsigned)) && alTruthy(zm)) {
+		return xaBeWasmWrap(dt, acc)
+	} else {
+		return acc
+	}
+}
+
 // Compact division/remainder lowering: inline constant non-zero divisors (3B), else call 2-byte outlined stub.
 func xaBeWasmDivremDiet(ins any, kind any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
@@ -7154,7 +7385,18 @@ func xaBeWasmDivremDiet(ins any, kind any, fx any, mc any, acc any) any {
 	zm := xaBeWasmZmask(dt)
 	unsigned := (alEqual(kind, "udiv") || alEqual(kind, "urem"))
 	bop := nth(1, args)
-	immK := func() any { if alEq(xaAirVOpTag(bop), alSym("imm-i")) { return xaAirVOpArg1(bop) }; return nil }()
+	immK0 := func() any { if alEq(xaAirVOpTag(bop), alSym("imm-i")) { return xaAirVOpArg1(bop) }; return nil }()
+	immK := func() any {
+		if (!numberp(immK0)) {
+			return nil
+		} else if (alTruthy(unsigned) && alTruthy(zm)) {
+			return alMod(immK0, (zm + 1))
+		} else if alTruthy(unsigned) {
+			return alMod(immK0, alBigInt("18446744073709551616"))
+		} else {
+			return xaBeWasmPconstWrap(immK0, dt)
+		}
+	}()
 	safeImm := alAnd(
 		numberp(immK),
 		func() any {
@@ -7169,14 +7411,18 @@ func xaBeWasmDivremDiet(ins any, kind any, fx any, mc any, acc any) any {
 	stubNm := alCat("__wasm_", kind)
 	stubInfo := xaBeWasmFnInfo(stubNm, mc)
 	r0 := xaBeWasmOp(nth(0, args), 126, nil, fx, mc, acc)
-	a0 := func() any { if (alTruthy(unsigned) && alTruthy(zm)) { return func() any { if (zm == 4294967295) { return alCons(173, alCons(167, alHead(r0))) }; return alCons(131, xaObjWasmI64Const(zm, alHead(r0))) }() }; return alHead(r0) }()
+	a0 := xaBeWasmDivremNorm(unsigned, dt, zm, alHead(r0))
 	if alTruthy(safeImm) {
-		k := func() any { if (alTruthy(unsigned) && alTruthy(zm)) { return (immK & zm) }; return immK }()
 		opc := xaBeWasmStrCase(kind, "sdiv"(127), "udiv"(128), "srem"(129), else_(130))
-		return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, alCons(opc, xaObjWasmI64Const(k, a0)))), alTail(r0))
+		return alCons(xaBeWasmSet(
+			xaAirVDstName(d),
+			126,
+			fx,
+			xaBeWasmWrap(dt, alCons(opc, xaObjWasmI64Const(immK, a0))),
+		), alTail(r0))
 	} else if (!(stubInfo == nil)) {
 		r1 := xaBeWasmOp(bop, 126, nil, fx, alTail(r0), a0)
-		a1 := func() any { if (alTruthy(unsigned) && alTruthy(zm)) { return func() any { if (zm == 4294967295) { return alCons(173, alCons(167, alHead(r1))) }; return alCons(131, xaObjWasmI64Const(zm, alHead(r1))) }() }; return alHead(r1) }()
+		a1 := xaBeWasmDivremNorm(unsigned, dt, zm, alHead(r1))
 		return alCons(xaBeWasmSet(xaAirVDstName(d), 126, fx, xaBeWasmWrap(dt, xaObjWasmCall(nth(0, stubInfo), a1))), alTail(r1))
 	} else {
 		return xaBeWasmDivremFallback(ins, kind, fx, mc, acc)

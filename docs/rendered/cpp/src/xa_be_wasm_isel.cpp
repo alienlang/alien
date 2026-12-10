@@ -2193,15 +2193,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto ta = al_get(fx, "ta");
   const auto tb = al_get(fx, "tb");
   const auto r0 = xa_be_wasm_op(al_nth(int64_t{0}, args), int64_t{126}, nullptr, fx, mc, acc);
-  const auto a0 = xa_obj_wasm_local_set(
-    ta,
-    al_if((al_truthy(unsigned_) && al_truthy(zm)), [&]() { return al_cons(int64_t{131}, xa_obj_wasm_i64_const(zm, al_head(r0))); }, [&]() { return al_head(r0); })
-  );
+  const auto a0 = xa_obj_wasm_local_set(ta, xa_be_wasm_divrem_norm(unsigned_, dt, zm, al_head(r0)));
   const auto r1 = xa_be_wasm_op(al_nth(int64_t{1}, args), int64_t{126}, nullptr, fx, al_tail(r0), a0);
-  const auto a1 = xa_obj_wasm_local_set(
-    tb,
-    al_if((al_truthy(unsigned_) && al_truthy(zm)), [&]() { return al_cons(int64_t{131}, xa_obj_wasm_i64_const(zm, al_head(r1))); }, [&]() { return al_head(r1); })
-  );
+  const auto a1 = xa_obj_wasm_local_set(tb, xa_be_wasm_divrem_norm(unsigned_, dt, zm, al_head(r1)));
   const auto a2 = xa_be_wasm_asm(
     a1,
     lget(tb),

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 166 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,6 +16,7 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
@@ -1348,42 +1349,107 @@ fn xa_be_wasm_rt_has_f64_producer_p(rt_fns: Val) -> Val {
     }
 }
 
-/// Refine closed-world capability flags from the shaken runtime call graph (`rt-mod` + `rt-set`), ensuring
-/// runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`) and floats are never missed.
-pub fn xa_be_wasm_refine_caps_from_rt(caps0: Val, rt_mod: Val, rt_set: Val) -> Val {
-    let has_big = (
-        (!caps0.get("has-big").is_none()) ||
-        (
-            (!rt_set.get("rt_alloc_big").is_none()) ||
-            (
-                (!rt_set.get("rt_w1n_alloc_big_raw").is_none()) ||
-                (
-                    (!rt_set.get("rt_i64_to_val").is_none()) ||
-                    (
-                        (!rt_set.get("rt_u64_to_val").is_none()) ||
-                        (
-                            (!rt_set.get("rt_w1d_i64_to_val").is_none()) ||
-                            ((!rt_set.get("rt_big_norm").is_none()) || (!rt_set.get("rt_cstr_to_num").is_none()))
-                        )
-                    )
-                )
-            )
-        )
-    );
-    let c1 = (if al_truthy(&(has_big)) { map_put(caps0, "has-big", true) } else { caps0 });
-    let has_f64 = if (!c1.get("has-f64").is_none()) {
+/// True when any routine name in `names` is retained in shaken runtime set `rt-set`.
+// local
+fn xa_be_wasm_rt_any_p(names: Val, rt_set: Val) -> Val {
+    if names.is_none() {
+        None
+    } else if (!rt_set.get(head(names)).is_none()) {
         true
     } else {
-        if ((!rt_set.get("rt_f64_box").is_none()) || (!rt_set.get("rt_w1d_f64_box").is_none())) {
-            xa_be_wasm_rt_has_f64_producer_p(xa_air_mod_funcs(rt_mod))
+        xa_be_wasm_rt_any_p(tail(names), rt_set)
+    }
+}
+
+/// Set capability key `k` in `m` when already set or any runtime producer in `prods` survived in `rt-set`.
+// local
+fn xa_be_wasm_cap_or_rt(m: Val, k: Val, prods: Val, rt_set: Val) -> Val {
+    if ((!m.get(k).is_none()) || al_truthy(&(xa_be_wasm_rt_any_p(prods, rt_set)))) {
+        map_put(m, k, true)
+    } else {
+        m
+    }
+}
+
+/// Refine closed-world capability flags from the shaken runtime call graph (`rt-mod` + `rt-set`), ensuring
+/// runtime-constructed BigInts (e.g. `bytes-xxh64`, `i32-vec-dot`), typed vectors (e.g. `i32-vec-mask-range`,
+/// `f64-vec-mask-filter`, `f64-vec-filter-sel`, `i32-vec-hist`, `i64-vec-hash-sum`, `rt_ffi_read_bytes`),
+/// slices, and floats are never missed.
+pub fn xa_be_wasm_refine_caps_from_rt(caps0: Val, rt_mod: Val, rt_set: Val) -> Val {
+    let c1 = xa_be_wasm_cap_or_rt(caps0, "has-big", vec![
+        "rt_alloc_big",
+        "rt_w1n_alloc_big_raw",
+        "rt_i64_to_val",
+        "rt_u64_to_val",
+        "rt_w1d_i64_to_val",
+        "rt_big_norm",
+        "rt_cstr_to_num"
+    ], rt_set);
+    let c2 = xa_be_wasm_cap_or_rt(c1, "has-u8v", vec![
+        "rt_b_u8_vec_make",
+        "rt_b_u8_vec_from_list",
+        "rt_w1d_u8_vec_make_slow",
+        "rt_b_f64_vec_mask_filter",
+        "rt_b_i32_vec_mask_range",
+        "rt_b_sys_fd_read_bytes",
+        "rt_ffi_read_bytes"
+    ], rt_set);
+    let c3 = xa_be_wasm_cap_or_rt(c2, "has-i32v", vec![
+        "rt_b_i32_vec_make",
+        "rt_b_i32_vec_from_list",
+        "rt_w1d_i32_vec_make_slow",
+        "rt_b_f64_vec_filter_sel",
+        "rt_b_i32_vec_filter_range",
+        "rt_b_i32_vec_filter_sel",
+        "rt_b_i32_vec_pack_cond",
+        "rt_b_i32_vec_add"
+    ], rt_set);
+    let c4 = xa_be_wasm_cap_or_rt(c3, "has-i64v", vec![
+        "rt_b_i64_vec_make",
+        "rt_b_i64_vec_from_list",
+        "rt_w1d_i64_vec_make_slow",
+        "rt_b_i32_vec_hist",
+        "rt_b_i64_vec_radix_part8",
+        "rt_ffi_read_i64_vec"
+    ], rt_set);
+    let c5 = xa_be_wasm_cap_or_rt(c4, "has-f32v", vec![
+        "rt_b_f32_vec_make",
+        "rt_b_f32_vec_from_list",
+        "rt_w1d_f32_vec_make_slow",
+        "rt_b_f32_vec_add",
+        "rt_b_f32_vec_scale"
+    ], rt_set);
+    let c6 = xa_be_wasm_cap_or_rt(c5, "has-f64v", vec![
+        "rt_b_f64_vec_make",
+        "rt_b_f64_vec_from_list",
+        "rt_w1d_f64_vec_make_slow",
+        "rt_b_i64_vec_hash_sum",
+        "rt_b_i64_vec_radix_part8",
+        "rt_ffi_read_f64_vec",
+        "rt_b_fd_mmap_read_f64_vec"
+    ], rt_set);
+    let c7 = xa_be_wasm_cap_or_rt(c6, "has-slice", vec!["rt_b_slice", "rt_w1d_slice_alloc_slow"], rt_set);
+    let has_f64 = if (!c7.get("has-f64").is_none()) {
+        true
+    } else {
+        if (!c7.get("has-f64v").is_none()) {
+            true
         } else {
-            None
+            if (!c7.get("has-f32v").is_none()) {
+                true
+            } else {
+                if ((!rt_set.get("rt_f64_box").is_none()) || (!rt_set.get("rt_w1d_f64_box").is_none())) {
+                    xa_be_wasm_rt_has_f64_producer_p(xa_air_mod_funcs(rt_mod))
+                } else {
+                    None
+                }
+            }
         }
     };
     if al_truthy(&(has_f64)) {
-        map_put(c1, "has-f64", true)
+        map_put(c7, "has-f64", true)
     } else {
-        c1
+        c7
     }
 }
 
@@ -4958,12 +5024,64 @@ pub fn xa_be_wasm_rt_diet_overrides(caps: Val, rt_set: Val) -> Val {
     }
 }
 
-/// Look up integer constant value of operand `op` under known-constant map `cm`, or nil.
+/// Wrap integer `v` to signed two's-complement width of AIR type `ty` (`0`/`1` for `b1`), or nil for other types.
+// local
+fn xa_be_wasm_pconst_wrap(v: Val, ty: Val) -> Val {
+    if (ty == "b1") {
+        if (al_mod(v, 2) == 0) {
+            0
+        } else {
+            1
+        }
+    } else if (ty == "i8") {
+        let u = al_mod(v, 256);
+        if (u >= 128) {
+            (u - 256)
+        } else {
+            u
+        }
+    } else if (ty == "i16") {
+        let u = al_mod(v, 65536);
+        if (u >= 32768) {
+            (u - 65536)
+        } else {
+            u
+        }
+    } else if (ty == "i32") {
+        let u = al_mod(v, 4294967296);
+        if (u >= 2147483648) {
+            (u - 4294967296)
+        } else {
+            u
+        }
+    } else if ((ty == "i64") || (ty == "ptr") || (ty == "val")) {
+        xa_obj_wasm_norm_i64(v)
+    } else {
+        None
+    }
+}
+
+/// AIR type name of operand `op` using function value table `valtbl`.
+// local
+fn xa_be_wasm_pconst_opty(op: Val, valtbl: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("var")) {
+        xa_be_wasm_vty(xa_air_v_op_arg1(op), valtbl)
+    } else {
+        xa_be_wasm_tyname(xa_air_v_op_type(op, None))
+    }
+}
+
+/// Look up signed 64-bit integer constant value of operand `op` under known-constant map `cm`, or nil.
 // local
 fn xa_be_wasm_pconst_of(op: Val, cm: Val) -> Val {
     let tg = xa_air_v_op_tag(op);
     if al_eq(tg, sym("imm-i")) {
-        xa_air_v_op_arg1(op)
+        let v = xa_air_v_op_arg1(op);
+        if numberp(v) {
+            xa_obj_wasm_norm_i64(v)
+        } else {
+            None
+        }
     } else if al_eq(tg, sym("var")) {
         cm.get(xa_air_v_op_arg1(op))
     } else {
@@ -4971,9 +5089,107 @@ fn xa_be_wasm_pconst_of(op: Val, cm: Val) -> Val {
     }
 }
 
+/// Constant-fold binary integer ALU (width-wrapped) and full signed i64 compare ops under Wasm32/AIR semantics.
+// local
+fn xa_be_wasm_pconst_bin(op: Val, ins: Val, args: Val, cm: Val) -> Val {
+    let a = xa_be_wasm_pconst_of(nth(0, args), cm);
+    let b = xa_be_wasm_pconst_of(nth(1, args), cm);
+    let dt = xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins))));
+    let cmp_p = (
+        (op == "l.eq") ||
+        ((op == "l.ne") || ((op == "l.lt") || ((op == "l.le") || ((op == "l.gt") || (op == "l.ge")))))
+    );
+    if ((op == "l.and") && ((numberp(a) && (a == 0)) || (numberp(b) && (b == 0)))) {
+        0
+    } else if ((op == "l.or") &&
+        (dt == "b1") &&
+        ((numberp(a) && (!(xa_obj_wasm_norm_i32(a) == 0))) ||
+            (numberp(b) && (!(xa_obj_wasm_norm_i32(b) == 0))))) {
+        1
+    } else if ((!numberp(a)) || (!numberp(b))) {
+        None
+    } else if al_truthy(&(cmp_p)) {
+        let wa = xa_obj_wasm_norm_i64(a);
+        let wb = xa_obj_wasm_norm_i64(b);
+        if (op == "l.eq") {
+            if (wa == wb) {
+                1
+            } else {
+                0
+            }
+        } else if (op == "l.ne") {
+            if (!(wa == wb)) {
+                1
+            } else {
+                0
+            }
+        } else if (op == "l.lt") {
+            if (wa < wb) {
+                1
+            } else {
+                0
+            }
+        } else if (op == "l.le") {
+            if (wa <= wb) {
+                1
+            } else {
+                0
+            }
+        } else if (op == "l.gt") {
+            if (wa > wb) {
+                1
+            } else {
+                0
+            }
+        } else {
+            if (wa >= wb) {
+                1
+            } else {
+                0
+            }
+        }
+    } else if (dt == "b1") {
+        let ba = xa_obj_wasm_norm_i32(a);
+        let bb = xa_obj_wasm_norm_i32(b);
+        if (op == "l.and") {
+            xa_obj_wasm_norm_i32((ba & bb))
+        } else if (op == "l.or") {
+            xa_obj_wasm_norm_i32((ba | bb))
+        } else if (op == "l.xor") {
+            xa_obj_wasm_norm_i32((ba ^ bb))
+        } else {
+            None
+        }
+    } else {
+        let wa = xa_be_wasm_pconst_wrap(a, dt);
+        let wb = xa_be_wasm_pconst_wrap(b, dt);
+        if (wa.is_none() || wb.is_none()) {
+            None
+        } else if (op == "l.add") {
+            xa_be_wasm_pconst_wrap((wa + wb), dt)
+        } else if (op == "l.sub") {
+            xa_be_wasm_pconst_wrap((wa - wb), dt)
+        } else if ((op == "l.and") &&
+            al_truthy(&(xa_be_a64_fixnum_fits(wa))) &&
+            al_truthy(&(xa_be_a64_fixnum_fits(wb)))) {
+            xa_be_wasm_pconst_wrap((wa & wb), dt)
+        } else if ((op == "l.or") &&
+            al_truthy(&(xa_be_a64_fixnum_fits(wa))) &&
+            al_truthy(&(xa_be_a64_fixnum_fits(wb)))) {
+            xa_be_wasm_pconst_wrap((wa | wb), dt)
+        } else if ((op == "l.xor") &&
+            al_truthy(&(xa_be_a64_fixnum_fits(wa))) &&
+            al_truthy(&(xa_be_a64_fixnum_fits(wb)))) {
+            xa_be_wasm_pconst_wrap((wa ^ wb), dt)
+        } else {
+            None
+        }
+    }
+}
+
 /// Evaluate a constant-foldable Wasm32 instruction under `cm` (TC[base]=4096, TC[sandbox]=0, cpu.has=0); returns int or nil.
 // local
-fn xa_be_wasm_pconst_inst(ins: Val, cm: Val) -> Val {
+fn xa_be_wasm_pconst_inst(ins: Val, cm: Val, valtbl: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     let args = xa_air_inst_args(ins);
     if (op == "l.tc.load") {
@@ -4996,7 +5212,7 @@ fn xa_be_wasm_pconst_inst(ins: Val, cm: Val) -> Val {
         let rem = (if ty.is_none() { args } else { tail(args) });
         let ba = xa_be_wasm_pconst_of(nth(0, rem), cm);
         let oa = (if pairp(tail(rem)) { xa_be_wasm_pconst_of(nth(1, rem), cm) } else { 0 });
-        if (numberp(ba) && numberp(oa) && ((ba + oa) == 4416)) {
+        if (numberp(ba) && numberp(oa) && (xa_obj_wasm_norm_i64((ba + oa)) == 4416)) {
             0
         } else {
             None
@@ -5005,9 +5221,22 @@ fn xa_be_wasm_pconst_inst(ins: Val, cm: Val) -> Val {
         xa_be_wasm_pconst_of(head(args), cm)
     } else if ((op == "l.zext") || (op == "l.sext") || (op == "l.trunc")) {
         let ty = xa_be_wasm_imm_type(args);
-        let v = xa_be_wasm_pconst_of((if ty.is_none() { head(args) } else { nth(1, args) }), cm);
-        if (numberp(v) && ((v == 0) || (v == 1))) {
-            v
+        let src = (if ty.is_none() { head(args) } else { nth(1, args) });
+        let v = xa_be_wasm_pconst_of(src, cm);
+        let dt = xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins))));
+        let sty = xa_be_wasm_pconst_opty(src, valtbl);
+        if (!numberp(v)) {
+            None
+        } else if (v == 0) {
+            0
+        } else if ((op == "l.sext") && (sty == "b1")) {
+            if (v == 1) {
+                -1
+            } else {
+                None
+            }
+        } else if (v == 1) {
+            xa_be_wasm_pconst_wrap(1, dt)
         } else {
             None
         }
@@ -5027,7 +5256,12 @@ fn xa_be_wasm_pconst_inst(ins: Val, cm: Val) -> Val {
     } else if (op == "l.select") {
         let c = xa_be_wasm_pconst_of(nth(0, args), cm);
         if numberp(c) {
-            xa_be_wasm_pconst_of((if (c == 0) { nth(2, args) } else { nth(1, args) }), cm)
+            let v = xa_be_wasm_pconst_of((if (c == 0) { nth(2, args) } else { nth(1, args) }), cm);
+            if numberp(v) {
+                xa_be_wasm_pconst_wrap(v, xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))))
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -5042,71 +5276,7 @@ fn xa_be_wasm_pconst_inst(ins: Val, cm: Val) -> Val {
         (op == "l.le") ||
         (op == "l.gt") ||
         (op == "l.ge")) {
-        let a = xa_be_wasm_pconst_of(nth(0, args), cm);
-        let b = xa_be_wasm_pconst_of(nth(1, args), cm);
-        if ((op == "l.and") && ((numberp(a) && (a == 0)) || (numberp(b) && (b == 0)))) {
-            0
-        } else if ((op == "l.or") &&
-            (xa_be_wasm_tyname(xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))) == "b1") &&
-            ((numberp(a) && (!(a == 0))) || (numberp(b) && (!(b == 0))))) {
-            1
-        } else if ((!numberp(a)) || (!numberp(b))) {
-            None
-        } else if (op == "l.add") {
-            (a + b)
-        } else if (op == "l.sub") {
-            (a - b)
-        } else if ((op == "l.and") &&
-            al_truthy(&(xa_be_a64_fixnum_fits(a))) &&
-            al_truthy(&(xa_be_a64_fixnum_fits(b)))) {
-            (a & b)
-        } else if ((op == "l.or") &&
-            al_truthy(&(xa_be_a64_fixnum_fits(a))) &&
-            al_truthy(&(xa_be_a64_fixnum_fits(b)))) {
-            (a | b)
-        } else if ((op == "l.xor") &&
-            al_truthy(&(xa_be_a64_fixnum_fits(a))) &&
-            al_truthy(&(xa_be_a64_fixnum_fits(b)))) {
-            (a ^ b)
-        } else if (op == "l.eq") {
-            if (a == b) {
-                1
-            } else {
-                0
-            }
-        } else if (op == "l.ne") {
-            if (!(a == b)) {
-                1
-            } else {
-                0
-            }
-        } else if (op == "l.lt") {
-            if (a < b) {
-                1
-            } else {
-                0
-            }
-        } else if (op == "l.le") {
-            if (a <= b) {
-                1
-            } else {
-                0
-            }
-        } else if (op == "l.gt") {
-            if (a > b) {
-                1
-            } else {
-                0
-            }
-        } else if (op == "l.ge") {
-            if (a >= b) {
-                1
-            } else {
-                0
-            }
-        } else {
-            None
-        }
+        xa_be_wasm_pconst_bin(op, ins, args, cm)
     } else {
         None
     }
@@ -5114,25 +5284,25 @@ fn xa_be_wasm_pconst_inst(ins: Val, cm: Val) -> Val {
 
 /// Scan instructions `i..n-1` of a block, recording constant results into `cm`.
 // local
-fn xa_be_wasm_pconst_insts(insts: Val, i: Val, n: Val, cm: Val) -> Val {
+fn xa_be_wasm_pconst_insts(insts: Val, i: Val, n: Val, cm: Val, valtbl: Val) -> Val {
     if (i >= n) {
         cm
     } else {
         let ins = xa_air_v_inst_at(insts, i);
         let ds = xa_air_inst_dsts(ins);
-        let v = (if (pairp(ds) && tail(ds).is_none()) { xa_be_wasm_pconst_inst(ins, cm) } else { None });
-        xa_be_wasm_pconst_insts(insts, al_wrap((i + 1)), n, (if v.is_none() { cm } else { map_put(cm, xa_air_v_dst_name(head(ds)), v) }))
+        let v = (if (pairp(ds) && tail(ds).is_none()) { xa_be_wasm_pconst_inst(ins, cm, valtbl) } else { None });
+        xa_be_wasm_pconst_insts(insts, al_wrap((i + 1)), n, (if v.is_none() { cm } else { map_put(cm, xa_air_v_dst_name(head(ds)), v) }), valtbl)
     }
 }
 
 /// Collect known Wasm32 constants across all blocks of a function (instruction defs only, never block params).
 // local
-fn xa_be_wasm_pconst_blks(blks: Val, bi: Val, nb: Val, cm: Val) -> Val {
+fn xa_be_wasm_pconst_blks(blks: Val, bi: Val, nb: Val, cm: Val, valtbl: Val) -> Val {
     if (bi >= nb) {
         cm
     } else {
         let insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi));
-        xa_be_wasm_pconst_blks(blks, al_wrap((bi + 1)), nb, xa_be_wasm_pconst_insts(insts, 0, xa_air_v_ninsts(insts), cm))
+        xa_be_wasm_pconst_blks(blks, al_wrap((bi + 1)), nb, xa_be_wasm_pconst_insts(insts, 0, xa_air_v_ninsts(insts), cm, valtbl), valtbl)
     }
 }
 
@@ -5205,7 +5375,7 @@ fn xa_be_wasm_prune_keep_blks(blks: Val, seen: Val, acc: Val) -> Val {
 
 /// True when an instruction is pure and safe to delete if its single result has zero uses.
 // local
-fn xa_be_wasm_prune_dce_op_p(ins: Val, cm: Val) -> Val {
+fn xa_be_wasm_prune_dce_op_p(ins: Val, cm: Val, valtbl: Val) -> Val {
     let op = xa_air_inst_op(ins).to_string();
     if ((op == "l.tc.load") ||
         (op == "l.cpu.has") ||
@@ -5239,7 +5409,7 @@ fn xa_be_wasm_prune_dce_op_p(ins: Val, cm: Val) -> Val {
         (op == "h.const")) {
         true
     } else if ((op == "l.load") || (op == "l.load.imm") || (op == "l.load.acq") || (op == "l.load.sc")) {
-        (!(xa_be_wasm_pconst_inst(ins, cm)).is_none())
+        (!(xa_be_wasm_pconst_inst(ins, cm, valtbl)).is_none())
     } else {
         None
     }
@@ -5247,7 +5417,7 @@ fn xa_be_wasm_prune_dce_op_p(ins: Val, cm: Val) -> Val {
 
 /// Drop dead pure instructions in one block whose single destination has zero uses in `uses`.
 // local
-fn xa_be_wasm_prune_dce_insts(insts: Val, i: Val, n: Val, uses: Val, cm: Val, acc: Val) -> Val {
+fn xa_be_wasm_prune_dce_insts(insts: Val, i: Val, n: Val, uses: Val, cm: Val, valtbl: Val, acc: Val) -> Val {
     if (i >= n) {
         reverse(acc)
     } else {
@@ -5256,7 +5426,7 @@ fn xa_be_wasm_prune_dce_insts(insts: Val, i: Val, n: Val, uses: Val, cm: Val, ac
         let drop_p = if pairp(ds) {
             if tail(ds).is_none() {
                 if uses.get(xa_air_v_dst_name(head(ds))).is_none() {
-                    xa_be_wasm_prune_dce_op_p(ins, cm)
+                    xa_be_wasm_prune_dce_op_p(ins, cm, valtbl)
                 } else {
                     None
                 }
@@ -5266,19 +5436,19 @@ fn xa_be_wasm_prune_dce_insts(insts: Val, i: Val, n: Val, uses: Val, cm: Val, ac
         } else {
             None
         };
-        xa_be_wasm_prune_dce_insts(insts, al_wrap((i + 1)), n, uses, cm, (if al_truthy(&(drop_p)) { acc } else { cons(ins, acc) }))
+        xa_be_wasm_prune_dce_insts(insts, al_wrap((i + 1)), n, uses, cm, valtbl, (if al_truthy(&(drop_p)) { acc } else { cons(ins, acc) }))
     }
 }
 
 /// Run one DCE sweep across block list `blks`.
 // local
-fn xa_be_wasm_prune_dce_pass(blks: Val, uses: Val, cm: Val, acc: Val) -> Val {
+fn xa_be_wasm_prune_dce_pass(blks: Val, uses: Val, cm: Val, valtbl: Val, acc: Val) -> Val {
     if blks.is_none() {
         reverse(acc)
     } else {
         let b = head(blks);
         let insts = xa_air_blk_insts(b);
-        let ni = xa_be_wasm_prune_dce_insts(insts, 0, xa_air_v_ninsts(insts), uses, cm, None);
+        let ni = xa_be_wasm_prune_dce_insts(insts, 0, xa_air_v_ninsts(insts), uses, cm, valtbl, None);
         let nb1 = xa_air_mk_blk(
             xa_air_blk_id(b),
             xa_air_blk_name(b),
@@ -5287,7 +5457,7 @@ fn xa_be_wasm_prune_dce_pass(blks: Val, uses: Val, cm: Val, acc: Val) -> Val {
             xa_air_blk_term(b),
             xa_air_blk_attrs(b)
         );
-        xa_be_wasm_prune_dce_pass(tail(blks), uses, cm, cons(nb1, acc))
+        xa_be_wasm_prune_dce_pass(tail(blks), uses, cm, valtbl, cons(nb1, acc))
     }
 }
 
@@ -5295,10 +5465,11 @@ fn xa_be_wasm_prune_dce_pass(blks: Val, uses: Val, cm: Val, acc: Val) -> Val {
 pub fn xa_be_wasm_prune_fn(fn_: Val) -> Val {
     let blks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blks);
+    let valtbl = xa_air_fn_valtbl(fn_);
     if (nb <= 0) {
         fn_
     } else {
-        let cm = xa_be_wasm_pconst_blks(blks, 0, nb, HashMap::new());
+        let cm = xa_be_wasm_pconst_blks(blks, 0, nb, HashMap::new(), valtbl);
         let fr = if (cm.len() == 0) {
             cons(None, None)
         } else {
@@ -5313,10 +5484,10 @@ pub fn xa_be_wasm_prune_fn(fn_: Val) -> Val {
             let kept = xa_be_wasm_prune_keep_blks(blks1, seen, None);
             let v1 = xa_air_list_to_vec(kept);
             let u1 = xa_be_wasm_kconst_uses(v1, 0, xa_air_v_nblks(v1), HashMap::new());
-            let k2 = xa_be_wasm_prune_dce_pass(kept, u1, cm, None);
+            let k2 = xa_be_wasm_prune_dce_pass(kept, u1, cm, valtbl, None);
             let v2 = xa_air_list_to_vec(k2);
             let u2 = xa_be_wasm_kconst_uses(v2, 0, xa_air_v_nblks(v2), HashMap::new());
-            let k3 = xa_be_wasm_prune_dce_pass(k2, u2, cm, None);
+            let k3 = xa_be_wasm_prune_dce_pass(k2, u2, cm, valtbl, None);
             xa_air_mk_fn(
                 xa_air_fn_name(fn_),
                 xa_air_fn_params(fn_),
@@ -5324,7 +5495,7 @@ pub fn xa_be_wasm_prune_fn(fn_: Val) -> Val {
                 xa_air_fn_effects(fn_),
                 xa_air_fn_caps(fn_),
                 xa_air_list_to_vec(k3),
-                xa_air_fn_valtbl(fn_),
+                valtbl,
                 xa_air_fn_valord(fn_),
                 xa_air_fn_blkidx(fn_),
                 xa_air_fn_attrs(fn_)
@@ -6400,6 +6571,21 @@ pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
     )
 }
 
+/// Normalize a division/remainder operand on the Wasm stack to the signed or unsigned width of `dt`.
+pub fn xa_be_wasm_divrem_norm(unsigned: Val, dt: Val, zm: Val, acc: Val) -> Val {
+    if (al_truthy(&(unsigned)) && al_truthy(&(zm))) {
+        if (zm == 4294967295) {
+            cons(173, cons(167, acc))
+        } else {
+            cons(131, xa_obj_wasm_i64_const(zm, acc))
+        }
+    } else if ((!al_truthy(&(unsigned))) && al_truthy(&(zm))) {
+        xa_be_wasm_wrap(dt, acc)
+    } else {
+        acc
+    }
+}
+
 /// Compact division/remainder lowering: inline constant non-zero divisors (3B), else call 2-byte outlined stub.
 pub fn xa_be_wasm_divrem_diet(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let args = xa_air_inst_args(ins);
@@ -6408,7 +6594,8 @@ pub fn xa_be_wasm_divrem_diet(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -
     let zm = xa_be_wasm_zmask(dt);
     let unsigned = ((kind == "udiv") || (kind == "urem"));
     let bop = nth(1, args);
-    let imm_k = (if al_eq(xa_air_v_op_tag(bop), sym("imm-i")) { xa_air_v_op_arg1(bop) } else { None });
+    let imm_k0 = (if al_eq(xa_air_v_op_tag(bop), sym("imm-i")) { xa_air_v_op_arg1(bop) } else { None });
+    let imm_k = (if (!numberp(imm_k0)) { None } else { (if (al_truthy(&(unsigned)) && al_truthy(&(zm))) { al_mod(imm_k0, (zm + 1)) } else { (if al_truthy(&(unsigned)) { al_mod(imm_k0, 18446744073709551616i128) } else { xa_be_wasm_pconst_wrap(imm_k0, dt) }) }) });
     let safe_imm = if numberp(imm_k) {
         if (!(imm_k == 0)) {
             (if al_truthy(&(unsigned)) { unsigned } else { (!(imm_k == -1)) })
@@ -6421,38 +6608,21 @@ pub fn xa_be_wasm_divrem_diet(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -
     let stub_nm = concat("__wasm_", kind);
     let stub_info = xa_be_wasm_fn_info(stub_nm, mc);
     let r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, acc);
-    let a0 = if (al_truthy(&(unsigned)) && al_truthy(&(zm))) {
-        if (zm == 4294967295) {
-            cons(173, cons(167, head(r0)))
-        } else {
-            cons(131, xa_obj_wasm_i64_const(zm, head(r0)))
-        }
-    } else {
-        head(r0)
-    };
+    let a0 = xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r0));
     if al_truthy(&(safe_imm)) {
-        let k = (if (al_truthy(&(unsigned)) && al_truthy(&(zm))) { (imm_k & zm) } else { imm_k });
         let opc = xa_be_wasm_str_case(kind, "sdiv"(127), "udiv"(128), "srem"(129), else_(130));
         cons(
             xa_be_wasm_set(
                 xa_air_v_dst_name(d),
                 126,
                 fx,
-                xa_be_wasm_wrap(dt, cons(opc, xa_obj_wasm_i64_const(k, a0)))
+                xa_be_wasm_wrap(dt, cons(opc, xa_obj_wasm_i64_const(imm_k, a0)))
             ),
             tail(r0)
         )
     } else if (!stub_info.is_none()) {
         let r1 = xa_be_wasm_op(bop, 126, None, fx, tail(r0), a0);
-        let a1 = if (al_truthy(&(unsigned)) && al_truthy(&(zm))) {
-            if (zm == 4294967295) {
-                cons(173, cons(167, head(r1)))
-            } else {
-                cons(131, xa_obj_wasm_i64_const(zm, head(r1)))
-            }
-        } else {
-            head(r1)
-        };
+        let a1 = xa_be_wasm_divrem_norm(unsigned, dt, zm, head(r1));
         cons(
             xa_be_wasm_set(
                 xa_air_v_dst_name(d),
