@@ -16,8 +16,9 @@
           PaintClip make-paintclip paintclip-p
           paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h
           paintclip-overflow paintclip-content-h
-          shift-clips push-paint-clip clip-common-rect clip-rect-for-box clip-point-visible? clip-rect-visible?
-          clip-needs-scrollbar? clip-scrollbar-rect)
+          shift-clips push-paint-clip sort-paint-clips clip-scroll-ok? clip-common-rect clip-rect-for-box clip-for-box-sorted
+          clip-point-visible? clip-rect-visible?
+          clip-needs-scrollbar? clip-scrollbar-rect view-remap-clips-if-safe)
 
   (import raster :as r)
   (import browser.verify_sec :as vs)
@@ -37,7 +38,7 @@
   ;; Lightweight box record for standalone Find-in-Page callers.
   (struct FindBox (x i64) (y i64) (w i64) (h i64) (text str))
 
-  ;; Overflow clipping region for box range [b0, b1): overflow 1=hidden, 2=scroll, 3=auto.
+  ;; Overflow clipping region for box range [b0, b1): overflow 1=hidden, 2=scroll, 3=auto, 4=x-only scroll/auto.
   (struct PaintClip
     (b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (overflow i64) (content-h i64))
 
@@ -60,21 +61,27 @@
           ((fx= b q) (fx+ i 1))
           (t (skip-css-str s (fx+ i 1) n q))))))
 
-  ;; True when `s[i, n)` starts with ASCII `@media` (case-insensitive) followed by whitespace or `(`.
+  ;; True when `s[i, n)` starts with ASCII `@media` (case-insensitive) followed by whitespace, `(`, or `{`.
   (def- at-media-here? ((s str) (i i64) (n i64)) -> bool
-    (if (fx> (fx+ i 6) n)
-      nil
-      (and (fx= (byte s i) 64)
-           (equal (bytes-ascii-downcase (sub s (fx+ i 1) (fx+ i 6))) "media")
-           (or (fx= (fx+ i 6) n)
-               (let ((b6 (byte s (fx+ i 6))))
-                 (or (ws/ws? b6) (fx= b6 40) (fx= b6 123)))))))
+    (and (fx<= (fx+ i 6) n)
+         (fx= (byte s i) 64)
+         (fx= (fxor (byte s (fx+ i 1)) 32) 109)
+         (fx= (fxor (byte s (fx+ i 2)) 32) 101)
+         (fx= (fxor (byte s (fx+ i 3)) 32) 100)
+         (fx= (fxor (byte s (fx+ i 4)) 32) 105)
+         (fx= (fxor (byte s (fx+ i 5)) 32) 97)
+         (or (fx= (fx+ i 6) n)
+             (let ((b6 (byte s (fx+ i 6))))
+               (or (ws/ws? b6) (fx= b6 40) (fx= b6 123))))))
 
   ;; True when `s[i, n)` starts with ASCII `url(` (case-insensitive) not preceded by an identifier byte.
   (def- at-url-here? ((s str) (i i64) (n i64)) -> bool
     (and (fx<= (fx+ i 4) n)
-         (or (fx= i 0) (let ((p (byte s (fx- i 1)))) (not (or (and (fx>= p 65) (fx<= p 90)) (and (fx>= p 97) (fx<= p 122)) (fx= p 45) (fx= p 95)))))
-         (equal (bytes-ascii-downcase (sub s i (fx+ i 4))) "url(")))
+         (fx= (fxor (byte s i) 32) 117)
+         (fx= (fxor (byte s (fx+ i 1)) 32) 114)
+         (fx= (fxor (byte s (fx+ i 2)) 32) 108)
+         (fx= (byte s (fx+ i 3)) 40)
+         (or (fx= i 0) (let ((p (byte s (fx- i 1)))) (not (or (and (fx>= p 65) (fx<= p 90)) (and (fx>= p 97) (fx<= p 122)) (fx= p 45) (fx= p 95)))))))
 
   ;; Advance past a CSS `url(...)` value starting at `i` (just after `url(`), respecting quoted strings and `\` escapes.
   (def- skip-css-url ((s str) (i i64) (n i64)) -> i64
@@ -96,67 +103,140 @@
           (strip-css-comments-go s (skip-css-comment s (fx+ i 2) n) n (strbuf-push-byte! sb 32))
           (strip-css-comments-go s (fx+ i 1) n (strbuf-push-byte! sb b))))))
 
-  ;; Scan from `i` to the opening `{` of a `@media` rule (strictly capped at 512 B; stops on `{`, `}`, or `;` regardless of paren depth).
-  (def- scan-media-hdr ((s str) (i i64) (lim i64) (pdepth i64)) -> i64
+  ;; Scan from `i` to the opening `{` of a `@media` rule (strictly capped at 512 B; stops on `{`, `}`, or `;` regardless of paren/bracket depth).
+  (def- scan-media-hdr ((s str) (i i64) (lim i64) (pdepth i64) (bdepth i64)) -> i64
     (if (fx>= i lim)
       -1
       (let ((b (byte s i)))
         (cond
           ((and (fx= b 47) (fx< (fx+ i 1) lim) (fx= (byte s (fx+ i 1)) 42))
-           (scan-media-hdr s (skip-css-comment s (fx+ i 2) lim) lim pdepth))
+           (scan-media-hdr s (skip-css-comment s (fx+ i 2) lim) lim pdepth bdepth))
           ((or (fx= b 34) (fx= b 39))
-           (scan-media-hdr s (skip-css-str s (fx+ i 1) lim b) lim pdepth))
-          ((fx= b 40) (scan-media-hdr s (fx+ i 1) lim (fx+ pdepth 1)))
-          ((fx= b 41) (scan-media-hdr s (fx+ i 1) lim (if (fx> pdepth 0) (fx- pdepth 1) 0)))
-          ((fx= b 123) (if (fx= pdepth 0) i -1))
+           (scan-media-hdr s (skip-css-str s (fx+ i 1) lim b) lim pdepth bdepth))
+          ((fx= b 40) (scan-media-hdr s (fx+ i 1) lim (fx+ pdepth 1) bdepth))
+          ((fx= b 41) (scan-media-hdr s (fx+ i 1) lim (if (fx> pdepth 0) (fx- pdepth 1) 0) bdepth))
+          ((fx= b 91) (scan-media-hdr s (fx+ i 1) lim pdepth (fx+ bdepth 1)))
+          ((fx= b 93) (scan-media-hdr s (fx+ i 1) lim pdepth (if (fx> bdepth 0) (fx- bdepth 1) 0)))
+          ((fx= b 123) (if (and (fx= pdepth 0) (fx= bdepth 0)) i -1))
           ((or (fx= b 125) (fx= b 59)) -1)
-          (t (scan-media-hdr s (fx+ i 1) lim pdepth))))))
+          (t (scan-media-hdr s (fx+ i 1) lim pdepth bdepth))))))
+
+  ;; Skip a CSS comment `/*...*/`, quoted string, or optional `url(...)` at `i`, returning next index or -1 if none.
+  (def- skip-css-atom ((s str) (i i64) (n i64) (b i64) (url? bool)) -> i64
+    (cond
+      ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42)) (skip-css-comment s (fx+ i 2) n))
+      ((or (fx= b 34) (fx= b 39)) (skip-css-str s (fx+ i 1) n b))
+      ((and url? (or (fx= b 117) (fx= b 85)) (at-url-here? s i n)) (skip-css-url s (fx+ i 4) n))
+      (t -1)))
 
   ;; Find the matching closing `}` for a `{` block starting at `i` (just after `{`), or -1 if unbalanced.
   (def- find-block-close ((s str) (i i64) (n i64) (depth i64)) -> i64
     (if (fx>= i n)
       -1
-      (let ((b (byte s i)))
+      (let* ((b (byte s i)) (sk (if (or (fx= b 47) (fx= b 34) (fx= b 39) (fx= b 117) (fx= b 85)) (skip-css-atom s i n b t) -1)))
         (cond
-          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
-           (find-block-close s (skip-css-comment s (fx+ i 2) n) n depth))
-          ((or (fx= b 34) (fx= b 39))
-           (find-block-close s (skip-css-str s (fx+ i 1) n b) n depth))
-          ((and (or (fx= b 117) (fx= b 85)) (at-url-here? s i n))
-           (find-block-close s (skip-css-url s (fx+ i 4) n) n depth))
+          ((fx>= sk 0) (find-block-close s sk n depth))
           ((fx= b 123) (find-block-close s (fx+ i 1) n (fx+ depth 1)))
           ((fx= b 125) (if (fx= depth 1) i (find-block-close s (fx+ i 1) n (fx- depth 1))))
           (t (find-block-close s (fx+ i 1) n depth))))))
 
-  ;; Find end of malformed `@media` statement (up to `;` or `n`) so surrounding rules are never lost.
-  (def- skip-bad-at ((s str) (i i64) (n i64)) -> i64
+  ;; True when a closing `)` appears in s[i, n) before any `{` or EOF (ignoring comments and strings).
+  (def- has-paren-before-brace? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((b (byte s i)) (sk (if (or (fx= b 47) (fx= b 34) (fx= b 39) (fx= b 117) (fx= b 85)) (skip-css-atom s i n b nil) -1)))
+        (cond
+          ((fx>= sk 0) (has-paren-before-brace? s sk n))
+          ((fx= b 41) t)
+          ((fx= b 123) nil)
+          (t (has-paren-before-brace? s (fx+ i 1) n))))))
+
+  ;; Find end of malformed `@media` statement (tracking paren and bracket depth, skipping balanced `{ ... }` blocks)
+  ;; so rules inside malformed/unclosed `@media` preludes or blocks never leak out while valid surrounding rules survive.
+  (def- skip-bad-at ((s str) (i i64) (n i64) (pdepth i64) (bdepth i64) (seen-semi bool)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let* ((b (byte s i)) (sk (if (or (fx= b 47) (fx= b 34) (fx= b 39) (fx= b 117) (fx= b 85)) (skip-css-atom s i n b t) -1)))
         (cond
-          ((fx= b 59) (fx+ i 1))
-          ((fx= b 125) (fx+ i 1))
-          (t (skip-bad-at s (fx+ i 1) n))))))
+          ((fx>= sk 0) (skip-bad-at s sk n pdepth bdepth seen-semi))
+          ((fx= b 40) (skip-bad-at s (fx+ i 1) n (fx+ pdepth 1) bdepth seen-semi))
+          ((fx= b 41) (skip-bad-at s (fx+ i 1) n (if (fx> pdepth 0) (fx- pdepth 1) 0) bdepth seen-semi))
+          ((fx= b 91) (skip-bad-at s (fx+ i 1) n pdepth (fx+ bdepth 1) seen-semi))
+          ((fx= b 93) (skip-bad-at s (fx+ i 1) n pdepth (if (fx> bdepth 0) (fx- bdepth 1) 0) seen-semi))
+          ((fx= b 123)
+           (let ((rb (find-block-close s (fx+ i 1) n 1)))
+             (cond
+               ((fx< rb 0) n)
+               ((and (fx= pdepth 0) (fx= bdepth 0)) (fx+ rb 1))
+               ((or (fx> bdepth 0) (not seen-semi) (has-paren-before-brace? s (fx+ rb 1) n))
+                (skip-bad-at s (fx+ rb 1) n pdepth bdepth seen-semi))
+               (t (fx+ rb 1)))))
+          ((fx= b 59)
+           (if (and (fx= pdepth 0) (fx= bdepth 0)) (fx+ i 1) (skip-bad-at s (fx+ i 1) n pdepth bdepth t)))
+          ((and (fx= pdepth 0) (fx= bdepth 0) (fx= b 125)) (fx+ i 1))
+          (t (skip-bad-at s (fx+ i 1) n pdepth bdepth seen-semi))))))
 
-  ;; Evaluate one parenthesized media feature `(name: val)` against `(vw, vh, dark)`.
-  (def- eval-media-feature ((inner str) (vw i64) (vh i64) (dark bool)) -> bool
-    (let* ((s (ws/trim inner)) (col (bytes-find-byte s 0 58)))
-      (if (fx< col 0)
-        nil
-        (let ((prop (ws/trim (sub s 0 col)))
-              (val (ws/trim (sub s (fx+ col 1) (len s)))))
-          (cond
-            ((equal prop "min-width")
-             (let ((px (ws/len-px val 16 vw))) (and (fx>= px 0) (fx>= vw px))))
-            ((equal prop "max-width")
-             (let ((px (ws/len-px val 16 vw))) (and (fx>= px 0) (fx<= vw px))))
-            ((equal prop "min-height")
-             (let ((px (ws/len-px val 16 vh))) (and (fx>= px 0) (fx>= vh px))))
-            ((equal prop "max-height")
-             (let ((px (ws/len-px val 16 vh))) (and (fx>= px 0) (fx<= vh px))))
-            ((equal prop "prefers-color-scheme")
-             (cond ((equal val "dark") dark) ((equal val "light") (not dark)) (t nil)))
-            (t nil))))))
+  ;; Evaluate an MQ4 range expression `(width < 600px)`, `(width >= 600px)`, etc. in 3-valued logic (1/0/-1).
+  (def- eval-media-range ((s str) (vw i64) (vh i64)) -> i64
+    (let* ((n (len s))
+           (lt (bytes-find-byte s 0 60))
+           (gt (bytes-find-byte s 0 62))
+           (op-i (cond ((and (fx>= lt 0) (fx>= gt 0)) (ws/imin lt gt)) ((fx>= lt 0) lt) (t gt))))
+      (if (fx<= op-i 0)
+        -1
+        (let* ((op-b (byte s op-i))
+               (has-eq (and (fx< (fx+ op-i 1) n) (fx= (byte s (fx+ op-i 1)) 61)))
+               (prop (ws/trim (sub s 0 op-i)))
+               (val (ws/trim (sub s (fx+ op-i (if has-eq 2 1)) n)))
+               (dim (cond ((equal prop "width") vw) ((equal prop "height") vh) (t -1))))
+          (if (fx< dim 0)
+            -1
+            (let ((px (ws/len-px val 16 dim)))
+              (cond
+                ((fx< px 0) -1)
+                ((and (fx= op-b 60) has-eq) (if (fx<= dim px) 1 0))
+                ((fx= op-b 60) (if (fx< dim px) 1 0))
+                (has-eq (if (fx>= dim px) 1 0))
+                (t (if (fx> dim px) 1 0)))))))))
+
+  ;; Evaluate one parenthesized media feature `(name: val)`, boolean feature, range, or `(not (...))` in CSS MQ4 3-valued logic:
+  ;; returns 1 (true), 0 (false), or -1 (unknown).
+  (def- eval-media-feature ((inner str) (vw i64) (vh i64) (dark bool) (nd i64)) -> i64
+    (let* ((s (ws/trim inner))
+           (n (len s)))
+      (if (and (fx< nd 4) (fx>= n 4) (equal (sub s 0 3) "not") (ws/ws? (byte s 3)))
+        (let* ((sub-s (ws/trim (sub s 3 n)))
+               (ts (scan-branch-terms sub-s 0 (len sub-s) nil)))
+          (if (or (null ts) (not (null (cdr ts))) (not (fx= (byte (car ts) 0) 40)))
+            -1
+            (let ((r (eval-branch-terms ts vw vh dark 1 nil (fx+ nd 1))))
+              (cond ((fx= r 1) 0) ((fx= r 0) 1) (t -1)))))
+        (let ((col (bytes-find-byte s 0 58)))
+          (if (fx< col 0)
+            (cond
+              ((equal s "monochrome") 0)
+              ((equal s "color") 1)
+              (t (eval-media-range s vw vh)))
+            (let ((prop (ws/trim (sub s 0 col)))
+                  (val (ws/trim (sub s (fx+ col 1) n))))
+              (cond
+                ((equal prop "min-width")
+                 (let ((px (ws/len-px val 16 vw))) (cond ((fx< px 0) -1) ((fx>= vw px) 1) (t 0))))
+                ((equal prop "max-width")
+                 (let ((px (ws/len-px val 16 vw))) (cond ((fx< px 0) -1) ((fx<= vw px) 1) (t 0))))
+                ((equal prop "min-height")
+                 (let ((px (ws/len-px val 16 vh))) (cond ((fx< px 0) -1) ((fx>= vh px) 1) (t 0))))
+                ((equal prop "max-height")
+                 (let ((px (ws/len-px val 16 vh))) (cond ((fx< px 0) -1) ((fx<= vh px) 1) (t 0))))
+                ((equal prop "prefers-color-scheme")
+                 (cond ((equal val "dark") (if dark 1 0)) ((equal val "light") (if dark 0 1)) (t -1)))
+                ((equal prop "orientation")
+                 (cond ((equal val "portrait") (if (fx>= vh vw) 1 0)) ((equal val "landscape") (if (fx> vw vh) 1 0)) (t -1)))
+                ((equal prop "hover")
+                 (cond ((equal val "hover") 1) ((equal val "none") 0) (t -1)))
+                ((equal prop "pointer")
+                 (cond ((equal val "fine") 1) ((or (equal val "coarse") (equal val "none")) 0) (t -1)))
+                (t -1))))))))
 
   ;; Find matching `)` for `(` at `i - 1`, or -1 if unbalanced.
   (def- find-paren-close ((s str) (i i64) (n i64) (depth i64)) -> i64
@@ -192,20 +272,27 @@
       (let ((b (byte s i)))
         (if (or (ws/ws? b) (fx= b 40) (fx= b 41)) i (scan-media-word-end s (fx+ i 1) n)))))
 
-  ;; Evaluate all conjunction terms of a single media query branch (every term must hold).
-  (def- eval-branch-terms ((ts (list str)) (vw i64) (vh i64) (dark bool)) -> bool
+  ;; Evaluate all conjunction terms of a single media query branch in CSS MQ4 3-valued Kleene logic
+  ;; (1 = true, 0 = false, -1 = unknown): `false and unknown` = `false`, `true and unknown` = `unknown`.
+  ;; A leading bare word is the `<media-type>`: unknown and deprecated types never match (MQ4 2.3), so they are false,
+  ;; not unknown; any later bare word is unknown.
+  (def- eval-branch-terms ((ts (list str)) (vw i64) (vh i64) (dark bool) (acc i64) (first bool) (nd i64)) -> i64
     (if (null ts)
-      t
+      acc
       (let* ((tk (car ts)) (tn (len tk))
-             (ok (cond
+             (tv (cond
                    ((and (fx>= tn 2) (fx= (byte tk 0) 40) (fx= (byte tk (fx- tn 1)) 41))
-                    (eval-media-feature (sub tk 1 (fx- tn 1)) vw vh dark))
-                   ((or (equal tk "screen") (equal tk "all")) t)
-                   ((or (equal tk "print") (equal tk "speech")) nil)
-                   (t nil))))
-        (if ok (eval-branch-terms (cdr ts) vw vh dark) nil))))
+                    (eval-media-feature (sub tk 1 (fx- tn 1)) vw vh dark nd))
+                   ((or (equal tk "screen") (equal tk "all")) 1)
+                   ((or (equal tk "print") (equal tk "speech")) 0)
+                   ((and first (not (or (equal tk "or") (equal tk "not") (equal tk "only") (equal tk "layer")))) 0)
+                   (t -1))))
+        (cond
+          ((fx= tv 0) 0)
+          ((fx< tv 0) (eval-branch-terms (cdr ts) vw vh dark -1 nil nd))
+          (t (eval-branch-terms (cdr ts) vw vh dark acc nil nd))))))
 
-  ;; Evaluate one comma-separated branch of a `@media` query list (supports leading `not` / `only`; empty branch fails closed).
+  ;; Evaluate one comma-separated branch of a `@media` query list (supports leading `not` / `only`; empty or unknown fails closed).
   (def- eval-media-branch ((raw str) (vw i64) (vh i64) (dark bool)) -> bool
     (let* ((s0 (bytes-ascii-downcase (ws/trim raw))) (n0 (len s0)))
       (if (fx= n0 0)
@@ -217,8 +304,8 @@
                (ts (scan-branch-terms s2 0 (len s2) nil)))
           (if (or (null ts) (and (null (cdr ts)) (equal (car ts) "")))
             nil
-            (let ((res (eval-branch-terms ts vw vh dark)))
-              (if neg? (not res) res)))))))
+            (let ((res (eval-branch-terms ts vw vh dark 1 t 0)))
+              (if neg? (fx= res 0) (fx= res 1))))))))
 
   ;; Split a `@media` query list on top-level commas (outside parentheses).
   (def- split-media-commas ((s str) (i i64) (start i64) (n i64) (pdepth i64) (acc (list str))) -> (list str)
@@ -239,6 +326,18 @@
       ((eval-media-branch (car bs) vw vh dark) t)
       (t (any-media-branch? (cdr bs) vw vh dark))))
 
+  ;; Evaluate a `@media` query string against pre-validated viewport `(vw1, vh1, dark)`, avoiding comma-split allocation when absent.
+  (def- eval-media-query-checked? ((query str) (vw1 i64) (vh1 i64) (dark bool)) -> bool
+    (let* ((qc (if (fx>= (string-find query "/*" 0) 0)
+                 (strbuf-to-str (strip-css-comments-go query 0 (len query) (strbuf-new (len query))))
+                 query))
+           (q (ws/trim qc))
+           (qn (len q)))
+      (cond
+        ((fx= qn 0) t)
+        ((fx< (bytes-find-byte q 0 44) 0) (eval-media-branch q vw1 vh1 dark))
+        (t (any-media-branch? (split-media-commas q 0 0 qn 0 nil) vw1 vh1 dark)))))
+
   ;; Evaluate a CSS `@media` query list string against viewport `(vw, vh)` and `dark` color-scheme flag.
   ;; Strips CSS comments and guards viewport dimensions via Lean-verified `vs/sec-media-scroll-ok` before evaluation.
   (def css-media-query-matches? ((query str) (vw i64) (vh i64) (dark bool)) -> bool
@@ -246,46 +345,40 @@
            (vh-g (ws/clampi vh -1000000 1000000))
            (ok-vp (fx= (vs/sec-media-scroll-ok vw-g vh-g 0 0 0 0) 1))
            (vw1 (if ok-vp vw-g (ws/clampi vw-g 1 8192)))
-           (vh1 (if ok-vp vh-g (ws/clampi vh-g 1 8192)))
-           (qc (if (fx>= (string-find query "/*" 0) 0)
-                 (strbuf-to-str (strip-css-comments-go query 0 (len query) (strbuf-new (len query))))
-                 query))
-           (q (ws/trim qc)))
-      (if (fx= (len q) 0)
-        t
-        (any-media-branch? (split-media-commas q 0 0 (len q) 0 nil) vw1 vh1 dark))))
+           (vh1 (if ok-vp vh-g (ws/clampi vh-g 1 8192))))
+      (eval-media-query-checked? query vw1 vh1 dark)))
 
-  ;; Linear `@media` pre-pass loop: unwraps matching blocks and strips non-matching blocks cleanly.
-  (def- eval-media-go ((s str) (i i64) (n i64) (vw i64) (vh i64) (dark bool) (depth i64) (sb !strbuf)) -> !strbuf
+  ;; Linear `@media` pre-pass loop: bulk-copies literal CSS slices and unwraps/strips `@media` blocks cleanly.
+  (def- eval-media-go ((s str) (i i64) (n i64) (st i64) (vw i64) (vh i64) (dark bool) (depth i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
-      sb
+      (if (fx> n st) (strbuf-push-slice! sb s st n) sb)
       (let ((b (byte s i)))
         (cond
-          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
-           (let ((e (skip-css-comment s (fx+ i 2) n)))
-             (eval-media-go s e n vw vh dark depth (strbuf-push-str! sb (sub s i e)))))
-          ((or (fx= b 34) (fx= b 39))
-           (let ((e (skip-css-str s (fx+ i 1) n b)))
-             (eval-media-go s e n vw vh dark depth (strbuf-push-str! sb (sub s i e)))))
-          ((and (or (fx= b 117) (fx= b 85)) (at-url-here? s i n))
-           (let ((e (skip-css-url s (fx+ i 4) n)))
-             (eval-media-go s e n vw vh dark depth (strbuf-push-str! sb (sub s i e)))))
           ((and (fx= b 64) (at-media-here? s i n))
-           (let* ((hstart (fx+ i 6))
-                  (lb (scan-media-hdr s hstart (ws/imin n (fx+ hstart 512)) 0)))
+           (let* (((s0 !strbuf) (if (fx> i st) (strbuf-push-slice! sb s st i) sb))
+                  (hstart (fx+ i 6))
+                  (lb (scan-media-hdr s hstart (ws/imin n (fx+ hstart 512)) 0 0)))
              (if (fx< lb 0)
-               (eval-media-go s (skip-bad-at s hstart n) n vw vh dark depth sb)
+               (let ((nxt (skip-bad-at s hstart n 0 0 nil)))
+                 (eval-media-go s nxt n nxt vw vh dark depth s0))
                (let ((rb (find-block-close s (fx+ lb 1) n 1)))
                  (if (fx< rb 0)
-                   sb
+                   s0
                    (let* ((hdr (sub s hstart lb))
-                          (ok (and (fx< depth (MEDIA-MAX-DEPTH)) (css-media-query-matches? hdr vw vh dark)))
+                          (ok (and (fx< depth (MEDIA-MAX-DEPTH)) (eval-media-query-checked? hdr vw vh dark)))
                           ((s1 !strbuf)
                            (if ok
-                             (eval-media-go s (fx+ lb 1) rb vw vh dark (fx+ depth 1) sb)
-                             sb)))
-                     (eval-media-go s (fx+ rb 1) n vw vh dark depth s1)))))))
-          (t (eval-media-go s (fx+ i 1) n vw vh dark depth (strbuf-push-byte! sb b)))))))
+                             (eval-media-go s (fx+ lb 1) rb (fx+ lb 1) vw vh dark (fx+ depth 1) s0)
+                             s0))
+                          (nxt (fx+ rb 1)))
+                     (eval-media-go s nxt n nxt vw vh dark depth s1)))))))
+          ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (eval-media-go s (skip-css-comment s (fx+ i 2) n) n st vw vh dark depth sb))
+          ((or (fx= b 34) (fx= b 39))
+           (eval-media-go s (skip-css-str s (fx+ i 1) n b) n st vw vh dark depth sb))
+          ((and (or (fx= b 117) (fx= b 85)) (at-url-here? s i n))
+           (eval-media-go s (skip-css-url s (fx+ i 4) n) n st vw vh dark depth sb))
+          (t (eval-media-go s (fx+ i 1) n st vw vh dark depth sb))))))
 
   ;; Evaluate all `@media (...) { ... }` blocks in `css` for `(vw, vh, dark)`: unwraps matching blocks,
   ;; strips non-matching blocks, and fails closed on malformed blocks without losing surrounding rules.
@@ -301,8 +394,8 @@
         ((fx< (bytes-find-byte css 0 64) 0) css)
         ((fx> n (MEDIA-MAX-BYTES))
          (let ((t0 (sub css 0 (MEDIA-MAX-BYTES))))
-           (strbuf-to-str (eval-media-go t0 0 (len t0) vw1 vh1 dark 0 (strbuf-new 1024)))))
-        (t (strbuf-to-str (eval-media-go css 0 n vw1 vh1 dark 0 (strbuf-new (ws/imin n 16384))))))))
+           (strbuf-to-str (eval-media-go t0 0 (len t0) 0 vw1 vh1 dark 0 (strbuf-new 1024)))))
+        (t (strbuf-to-str (eval-media-go css 0 n 0 vw1 vh1 dark 0 (strbuf-new (ws/imin n 16384))))))))
 
   ;; --- Interactive `<details>` / `<summary>` & `<select>` Helpers ---
 
@@ -482,15 +575,22 @@
                   c)
                 acc)))))
 
-  ;; Append a PaintClip up to 256 entries; beyond 256, fail closed by merging into a single zero-area clip.
+  ;; Number of `overflow: hidden` (code 1) clips in cs.
+  (def- count-hidden-clips ((cs (list PaintClip)) (acc i64)) -> i64
+    (if (null cs) acc (count-hidden-clips (cdr cs) (if (fx= (paintclip-overflow (car cs)) 1) (fx+ acc 1) acc))))
+
+  ;; Append a PaintClip: scroll/auto regions (codes > 1) only while fewer than 256 clips exist (dropped past it);
+  ;; `overflow: hidden` regions keep their own 256-entry budget, beyond which they fail closed by merging into one zero-area clip.
   (def push-paint-clip ((cs (list PaintClip)) (b0 i64) (b1 i64) (x i64) (y i64) (w i64) (h i64) (ovf i64) (h0 i64)) -> (list PaintClip)
-    (let ((n (len cs)))
-      (cond
-        ((fx< n 256) (cons (make-paintclip b0 b1 x y w h ovf h0) cs))
-        ((fx= n 256) (cons (make-paintclip b0 b1 0 0 0 0 1 0) cs))
-        (t (let ((hd (car cs)))
-             (cons (make-paintclip (ws/imin (paintclip-b0 hd) b0) (ws/imax (paintclip-b1 hd) b1) 0 0 0 0 1 0)
-                   (cdr cs)))))))
+    (if (fx> ovf 1)
+      (if (fx< (len cs) 256) (cons (make-paintclip b0 b1 x y w h ovf h0) cs) cs)
+      (let ((nh (count-hidden-clips cs 0)))
+        (cond
+          ((fx< nh 256) (cons (make-paintclip b0 b1 x y w h ovf h0) cs))
+          ((fx= nh 256) (cons (make-paintclip b0 b1 0 0 0 0 1 0) cs))
+          (t (let ((hd (car cs)))
+               (cons (make-paintclip (ws/imin (paintclip-b0 hd) b0) (ws/imax (paintclip-b1 hd) b1) 0 0 0 0 1 0)
+                     (cdr cs))))))))
 
   ;; Intersect all enclosing `PaintClip` rectangles for box `box-idx` into one common `(x0, y0, x1, y1)` rect, or nil.
   (def- clip-common-go ((cs (vec PaintClip)) (k i64) (nc i64) (box-idx i64)
@@ -535,6 +635,43 @@
             (clip-for-box-go cs (fx+ k 1) nc box-idx q scroll (intersect-clip cur cx0 cy0 cx1 cy1)))
           (clip-for-box-go cs (fx+ k 1) nc box-idx q scroll cur)))))
 
+  ;; Prepend `rev-prefix` in reverse onto `tail` (tail-recursive).
+  (def- rev-append-clips ((rev-prefix (list PaintClip)) (tail (list PaintClip))) -> (list PaintClip)
+    (if (null rev-prefix) tail (rev-append-clips (cdr rev-prefix) (cons (car rev-prefix) tail))))
+
+  ;; Stable insertion of clip `c` into `sorted` ordered by ascending `b0` (tail-recursive, O(1) stack).
+  (def- insert-paint-clip ((c PaintClip) (sorted (list PaintClip)) (pref (list PaintClip))) -> (list PaintClip)
+    (if (or (null sorted) (fx< (paintclip-b0 c) (paintclip-b0 (car sorted))))
+      (rev-append-clips pref (cons c sorted))
+      (insert-paint-clip c (cdr sorted) (cons (car sorted) pref))))
+
+  ;; Stable sort of clip list `cs` into ascending `b0` order (bounded by <= 513 entries).
+  (def- sort-clips-go ((cs (list PaintClip)) (acc (list PaintClip))) -> (list PaintClip)
+    (if (null cs) acc (sort-clips-go (cdr cs) (insert-paint-clip (car cs) acc nil))))
+
+  ;; Return `cs` (document-order clip list) stably sorted by ascending `b0` as a vector for O(1)-amortized paint lookup.
+  (def sort-paint-clips ((cs (list PaintClip))) -> (vec PaintClip)
+    (if (null cs) (vec) (apply vec (sort-clips-go cs nil))))
+
+  ;; Validate paint scroll bounds once per frame via Lean-verified `vs/sec-media-scroll-ok`.
+  (def clip-scroll-ok? ((scroll i64)) -> bool
+    (fx= (vs/sec-media-scroll-ok 1 1 0 (ws/clampi scroll 0 65536) 0 65536) 1))
+
+  ;; Intersect `cur` with every clip in `b0`-sorted `cs[k, nc)` containing `box-idx`, stopping as soon as `b0 > box-idx`.
+  (def clip-for-box-sorted ((cs (vec PaintClip)) (k i64) (nc i64) (box-idx i64) (q i64) (scroll i64) (cur r/ClipRect)) -> r/ClipRect
+    (if (fx>= k nc)
+      cur
+      (let ((c (at cs k)))
+        (cond
+          ((fx> (paintclip-b0 c) box-idx) cur)
+          ((fx< box-idx (paintclip-b1 c))
+           (let* ((cx0 (fx/ (fx* (paintclip-x c) q) 16))
+                  (cy0 (fx/ (fx* (fx- (paintclip-y c) scroll) q) 16))
+                  (cx1 (fx/ (fx* (fx+ (paintclip-x c) (paintclip-w c)) q) 16))
+                  (cy1 (fx/ (fx* (fx- (fx+ (paintclip-y c) (paintclip-h c)) scroll) q) 16)))
+             (clip-for-box-sorted cs (fx+ k 1) nc box-idx q scroll (intersect-clip cur cx0 cy0 cx1 cy1))))
+          (t (clip-for-box-sorted cs (fx+ k 1) nc box-idx q scroll cur))))))
+
   ;; Compute effective physical-pixel `ClipRect` for box index `box-idx` across all enclosing `overflow` clips.
   ;; Validates viewport/scroll bounds via Lean-verified `vs/sec-media-scroll-ok` without clamping document paint scroll.
   (def clip-rect-for-box ((cs (vec PaintClip)) (box-idx i64) (q i64) (scroll i64) (base-clip r/ClipRect)) -> r/ClipRect
@@ -570,4 +707,34 @@
            (ch (ws/imax h (paintclip-content-h c)))
            (track-h (ws/imax 8 (fx- h 4)))
            (thumb-h (ws/clampi (fx/ (fx* track-h h) ch) 12 track-h)))
-      (vec (fx- (fx+ (paintclip-x c) (paintclip-w c)) 5) (fx+ (paintclip-y c) 2) 3 thumb-h))))
+      (vec (fx- (fx+ (paintclip-x c) (paintclip-w c)) 5) (fx+ (paintclip-y c) 2) 3 thumb-h)))
+
+  ;; True when any overflow clip in `cs[k, nc)` renders a scrollbar overlapping CSS rows `[s0, s1)`.
+  (def- view-has-vis-sb? ((cs (vec PaintClip)) (k i64) (nc i64) (s0 i64) (s1 i64)) -> bool
+    (if (fx>= k nc)
+      nil
+      (let* ((c (at cs k)) (cy (paintclip-y c)) (ch (paintclip-h c)))
+        (if (and (fx< cy s1) (fx> (fx+ cy ch) s0) (clip-needs-scrollbar? c))
+          t
+          (view-has-vis-sb? cs (fx+ k 1) nc s0 s1)))))
+
+  ;; Remap overflow clips `cs[k, nc)` through visible-box prefix table `pf`, keeping non-empty remapped ranges.
+  (def- view-remap-clips ((cs (vec PaintClip)) (k i64) (nc i64) (n i64) (pf i64-vec)
+                          (acc (list PaintClip))) -> (list PaintClip)
+    (if (fx>= k nc)
+      acc
+      (let* ((c (at cs k))
+             (nb0 (i64-vec-ref pf (ws/clampi (paintclip-b0 c) 0 n)))
+             (nb1 (i64-vec-ref pf (ws/clampi (paintclip-b1 c) 0 n))))
+        (view-remap-clips cs (fx+ k 1) nc n pf
+          (if (fx< nb0 nb1)
+            (cons (make-paintclip nb0 nb1 (paintclip-x c) (paintclip-y c)
+                    (paintclip-w c) (paintclip-h c) (paintclip-overflow c) (paintclip-content-h c)) acc)
+            acc)))))
+
+  ;; Remap overflow `PaintClip` ranges through visible-box prefix table `pf`, returning nil if any scrollbar overlaps `[s0, s1)`.
+  (def view-remap-clips-if-safe ((cs (vec PaintClip)) (n i64) (pf i64-vec) (s0 i64) (s1 i64)) -> (? (vec PaintClip))
+    (let ((nc (len cs)))
+      (if (view-has-vis-sb? cs 0 nc s0 s1)
+        nil
+        (apply vec (reverse (view-remap-clips cs 0 nc n pf nil)))))))
