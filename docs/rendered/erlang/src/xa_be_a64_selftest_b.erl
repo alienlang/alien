@@ -1533,6 +1533,7 @@ xa_be_a64_selftest() ->
         al_truthy(xa_be_a64_cmp0_tst_selftest()) andalso
         al_truthy(xa_be_a64_shcmp_reuse_selftest()) andalso
         al_truthy(xa_be_a64_r12_selftest()) andalso
+        is_list(xa_be_a64_leaf_selftest()) andalso
         al_null(al_car(BadChk)) andalso
         al_null(al_car(BadBig)) andalso
         al_null(al_car(BadStl)) andalso

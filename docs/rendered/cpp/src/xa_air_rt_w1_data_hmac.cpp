@@ -678,15 +678,17 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               al_sym("progn"),
               sexp(
                 al_sym("call-void"),
-                "rt_w1d_sha256_block_scalar",
+                "rt_w1d_sha256_blocks_scalar",
                 al_sym("op"),
-                sexp(al_sym("ptr->i64"), al_sym("scratch"))
+                sexp(al_sym("ptr->i64"), al_sym("scratch")),
+                int64_t{1}
               ),
               sexp(
                 al_sym("call-void"),
-                "rt_w1d_sha256_block_scalar",
+                "rt_w1d_sha256_blocks_scalar",
                 sexp(al_sym("ptr+"), al_sym("op"), int64_t{32}),
-                sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{64})
+                sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{64}),
+                int64_t{1}
               )
             )
           )
@@ -931,32 +933,21 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               al_sym("if"),
               sexp(al_sym("!="), al_sym("shani"), int64_t{0}),
               sexp(
-                al_sym("progn"),
-                sexp(
-                  al_sym("call-void"),
-                  "rt_sha256_blocks_shani",
-                  al_sym("scratch"),
-                  al_sym("mp"),
-                  al_sym("nblks")
-                ),
-                sexp(al_sym("set!"), al_sym("pos"), sexp(al_sym("shl"), al_sym("nblks"), int64_t{6}))
+                al_sym("call-void"),
+                "rt_sha256_blocks_shani",
+                al_sym("scratch"),
+                al_sym("mp"),
+                al_sym("nblks")
               ),
               sexp(
-                al_sym("let"),
-                sexp(sexp(al_sym("end_p"), al_sym("i64"), sexp(al_sym("shl"), al_sym("nblks"), int64_t{6}))),
-                sexp(
-                  al_sym("while"),
-                  sexp(al_sym("<"), al_sym("pos"), al_sym("end_p")),
-                  sexp(
-                    al_sym("call-void"),
-                    "rt_w1d_sha256_block_scalar",
-                    al_sym("scratch"),
-                    sexp(al_sym("+"), al_sym("mp"), al_sym("pos"))
-                  ),
-                  sexp(al_sym("set!"), al_sym("pos"), sexp(al_sym("+"), al_sym("pos"), int64_t{64}))
-                )
+                al_sym("call-void"),
+                "rt_w1d_sha256_blocks_scalar",
+                al_sym("scratch"),
+                al_sym("mp"),
+                al_sym("nblks")
               )
-            )
+            ),
+            sexp(al_sym("set!"), al_sym("pos"), sexp(al_sym("shl"), al_sym("nblks"), int64_t{6}))
           )
         ),
         sexp(
@@ -1075,19 +1066,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                   int64_t{2}
                 ),
                 sexp(
-                  al_sym("progn"),
-                  sexp(
-                    al_sym("call-void"),
-                    "rt_w1d_sha256_block_scalar",
-                    al_sym("scratch"),
-                    sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{32})
-                  ),
-                  sexp(
-                    al_sym("call-void"),
-                    "rt_w1d_sha256_block_scalar",
-                    al_sym("scratch"),
-                    sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{96})
-                  )
+                  al_sym("call-void"),
+                  "rt_w1d_sha256_blocks_scalar",
+                  al_sym("scratch"),
+                  sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{32}),
+                  int64_t{2}
                 )
               )
             ),
@@ -1157,9 +1140,10 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                 ),
                 sexp(
                   al_sym("call-void"),
-                  "rt_w1d_sha256_block_scalar",
+                  "rt_w1d_sha256_blocks_scalar",
                   al_sym("scratch"),
-                  sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{32})
+                  sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{32}),
+                  int64_t{1}
                 )
               )
             )
@@ -1318,9 +1302,10 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
           ),
           sexp(
             al_sym("call-void"),
-            "rt_w1d_sha256_block_scalar",
+            "rt_w1d_sha256_blocks_scalar",
             al_sym("scratch"),
-            sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{32})
+            sexp(al_sym("+"), sexp(al_sym("ptr->i64"), al_sym("scratch")), int64_t{32}),
+            int64_t{1}
           )
         ),
         sexp(

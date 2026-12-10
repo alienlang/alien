@@ -1805,7 +1805,8 @@
       (xrt-cmd-job "rt-hamt-str-perf" "" (xrt-aln-script repo "tests/multi_target/rt_hamt_str_perf_test.aln" nil) env wd 180)
       (xrt-cmd-job "rt-gc-num-perf" "" (xrt-aln-script repo "tests/multi_target/rt_gc_num_perf_test.aln" nil) env wd 180)
       (xrt-cmd-job "r2-ext-bytes" "" (xrt-aln-script repo "tests/multi_target/r2_ext_bytes_test.aln" nil) env wd 180)
-      (xrt-cmd-job "lib-bss-gc-cap" "" (xrt-aln-script repo "tests/multi_target/lib_bss_gc_cap_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "lib-bss-gc-cap" "" (xrt-aln-script repo "tests/multi_target/lib_bss_gc_cap_test.aln" nil) env wd 180)
+      (xrt-cmd-job "p5-a64-leaf-export" "" (xrt-aln-script repo "tests/multi_target/p5_a64_leaf_export_test.aln" nil) env wd 180))))
 
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)

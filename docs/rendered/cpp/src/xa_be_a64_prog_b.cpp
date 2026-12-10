@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 158 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 159 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4619,7 +4619,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// need the general conversion unless we can prove their range, not just their tag.
 [[nodiscard]] AlVal xa_be_a64_leaf_sig_ok_p(auto params, auto ret_ty, auto n) {
   if (al_is_null(params)) {
-    return xa_be_a64_in_list_p(ret_ty, sexp("i64", "bool", "void"));
+    return xa_be_a64_in_list_p(ret_ty, sexp("i64", "int", "bool", "void"));
   } else {
     const auto fty = xa_be_x64_param_fty(al_head(params));
     return al_and(
@@ -4723,29 +4723,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Map A64 condition codes to the NZCV bits they can observe (bits 19..16).
+/// Map A64 condition codes to the NZCV bits they can observe (bits 23..20).
 /// Treat unsupported conditions as proof failures, not as flag-preserving ops.
 [[nodiscard]] AlVal xa_be_a64_leaf_cc_mask(auto cc) {
   if (al_equal(cc, "eq") || al_equal(cc, "ne")) {
-    return int64_t{262144};
+    return int64_t{4194304};
   } else if (al_truthy(xa_be_a64_in_list_p(cc, sexp("cs", "hs", "cc", "lo")))) {
-    return int64_t{131072};
+    return int64_t{2097152};
   } else if (al_equal(cc, "mi") || al_equal(cc, "pl")) {
-    return int64_t{524288};
+    return int64_t{8388608};
   } else if (al_equal(cc, "vs") || al_equal(cc, "vc")) {
-    return int64_t{65536};
+    return int64_t{1048576};
   } else if (al_equal(cc, "hi") || al_equal(cc, "ls")) {
-    return int64_t{393216};
+    return int64_t{6291456};
   } else if (al_equal(cc, "ge") || al_equal(cc, "lt")) {
-    return int64_t{589824};
+    return int64_t{9437184};
   } else if (al_equal(cc, "gt") || al_equal(cc, "le")) {
-    return int64_t{851968};
+    return int64_t{13631488};
   } else {
     return int64_t{-1};
   }
 }
 
-/// Prove a read uses an initialized x0..x15, or the zero register only in an
+/// Prove a read uses an initialized x0..x17, or the zero register only in an
 /// encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
 [[nodiscard]] AlVal xa_be_a64_leaf_read_p(auto r, auto defs, auto zr_p) {
   return al_or(
@@ -4753,7 +4753,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [&]() -> AlVal {
       return (al_is_int(r) &&
         (r >= int64_t{0}) &&
-        (r <= int64_t{15}) &&
+        (r <= int64_t{17}) &&
         (!((defs & al_shl(int64_t{1}, r)) == int64_t{0})));
     }
   );
@@ -4780,7 +4780,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto dst = al_nth(int64_t{1}, ins);
   const auto cc = al_if(al_truthy(cc_pos), [&]() { return xa_be_a64_leaf_cc_mask(al_nth(cc_pos, ins)); }, [&]() { return int64_t{0}; });
   if ((xa_list_len(ins) == arity) &&
-    ((!al_truthy(write_p)) || (al_is_int(dst) && (dst >= int64_t{0}) && (dst <= int64_t{15}))) &&
+    ((!al_truthy(write_p)) || (al_is_int(dst) && (dst >= int64_t{0}) && (dst <= int64_t{17}))) &&
     (cc >= int64_t{0}) &&
     ((cc & defs) == cc) &&
     al_truthy(xa_be_a64_leaf_reads_p(ins, reads, defs, zr_p))) {
@@ -4791,7 +4791,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// MIR allowlist, with explicit architectural read/write fields. No framing,
-/// SP, IP0/IP1, platform register, TC, memory (except rt_val_t), FP, call,
+/// SP, platform register x18, TC, memory (except rt_val_t), FP, call,
 /// indirect control flow, division, or syscall may reach the clone.
 [[nodiscard]] AlVal xa_be_a64_leaf_mins(auto ins, auto defs) {
   const auto xar_case_k = al_head(ins);
@@ -4949,7 +4949,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       true,
       true,
       nullptr,
-      int64_t{983040}
+      int64_t{15728640}
     );
   } else if (al_equal(xar_case_k, al_sym("adds-i")) || al_equal(xar_case_k, al_sym("subs-i")) || al_equal(xar_case_k, al_sym("adds-i12")) || al_equal(xar_case_k, al_sym("subs-i12"))) {
     return xa_be_a64_leaf_transfer(
@@ -4960,7 +4960,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       true,
       nullptr,
-      int64_t{983040}
+      int64_t{15728640}
     );
   } else if (al_equal(xar_case_k, al_sym("cmp-i")) || al_equal(xar_case_k, al_sym("cmn-i")) || al_equal(xar_case_k, al_sym("cmp-i12")) || al_equal(xar_case_k, al_sym("cmn-i12")) || al_equal(xar_case_k, al_sym("tst-bm")) || al_equal(xar_case_k, al_sym("tst-bm0"))) {
     return xa_be_a64_leaf_transfer(
@@ -4971,7 +4971,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       nullptr,
       nullptr,
       nullptr,
-      int64_t{983040}
+      int64_t{15728640}
     );
   } else if (al_equal(xar_case_k, al_sym("cmp-r")) || al_equal(xar_case_k, al_sym("cmp-r-asr63")) || al_equal(xar_case_k, al_sym("tst-r"))) {
     return xa_be_a64_leaf_transfer(
@@ -4982,7 +4982,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       true,
       nullptr,
       nullptr,
-      int64_t{983040}
+      int64_t{15728640}
     );
   } else if (al_equal(xar_case_k, al_sym("cmp-r-lsl")) || al_equal(xar_case_k, al_sym("cmp-r-lsr")) || al_equal(xar_case_k, al_sym("cmp-r-asr")) || al_equal(xar_case_k, al_sym("tst-r-lsl")) || al_equal(xar_case_k, al_sym("tst-r-lsr")) || al_equal(xar_case_k, al_sym("tst-r-asr"))) {
     return xa_be_a64_leaf_transfer(
@@ -4993,7 +4993,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       true,
       nullptr,
       nullptr,
-      int64_t{983040}
+      int64_t{15728640}
     );
   } else if (al_equal(xar_case_k, al_sym("ccmp-i"))) {
     return xa_be_a64_leaf_transfer(
@@ -5004,7 +5004,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       true,
       nullptr,
       int64_t{4},
-      int64_t{983040}
+      int64_t{15728640}
     );
   } else if (al_equal(xar_case_k, al_sym("csel")) || al_equal(xar_case_k, al_sym("csinc")) || al_equal(xar_case_k, al_sym("csinv")) || al_equal(xar_case_k, al_sym("csneg"))) {
     return xa_be_a64_leaf_transfer(
@@ -5171,7 +5171,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         ), acc);
       } else if (al_eq(op, al_sym("ret"))) {
         return al_cons(ins, [&]() -> AlVal {
-          if (al_equal(ret_ty, "i64")) {
+          if (al_equal(ret_ty, "i64") || al_equal(ret_ty, "int")) {
             return al_cons(sexp(al_sym("sbfm"), int64_t{0}, int64_t{0}, int64_t{3}, int64_t{63}), acc);
           } else if (al_equal(ret_ty, "bool")) {
             return al_cons(sexp(al_sym("cset"), int64_t{0}, "ne"), al_cons(sexp(al_sym("cmp-i"), int64_t{0}, int64_t{7}), acc));
@@ -5199,11 +5199,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Drop zero-byte `-g` DWARF statement/marker labels (`xdbg_*`) before cloning so
+/// `-g` and non-`-g` builds produce byte-identical leaf clones (any branch to a
+/// stripped label fails closed in `xa-be-a64-leaf-mir-ok-p`).
+[[nodiscard]] AlVal xa_be_a64_leaf_strip_dbg(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else if (al_is_pair(al_head(xs)) &&
+    al_eq(al_head(al_head(xs)), al_sym("lbl")) &&
+    al_is_str(al_nth(int64_t{1}, al_head(xs))) &&
+    al_truthy(xa_dw_prefix_p(al_nth(int64_t{1}, al_head(xs)), "xdbg_"))) {
+    return xa_be_a64_leaf_strip_dbg(al_tail(xs), acc);
+  } else {
+    return xa_be_a64_leaf_strip_dbg(al_tail(xs), al_cons(al_head(xs), acc));
+  }
+}
+
 /// Verify and clone the compiled body or decline without changing the export.
 [[nodiscard]] AlVal xa_be_a64_leaf_clone(auto ir, auto flbl, auto c_sym, auto fixr, auto nargs, auto ret_ty) {
-  if (al_equal(al_head(ir), al_list(al_sym("lbl"), flbl)) && (xa_list_len(ir) <= int64_t{2048})) {
+  const auto rest = al_if((al_is_pair(ir) && al_equal(al_head(ir), al_list(al_sym("lbl"), flbl))), [&]() { return xa_be_a64_leaf_strip_dbg(al_tail(ir), nullptr); }, [&]() { return al_sym("fail"); });
+  if ((!(al_eq(rest, al_sym("fail")))) && (xa_list_len(rest) <= int64_t{2048})) {
     const auto body = xa_be_a64_leaf_strip_head(
-      xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(al_tail(ir)), nullptr),
+      xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(rest), nullptr),
       fixr,
       nullptr
     );
@@ -5339,7 +5356,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto hit = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return al_get(idx, flbl); });
   const auto c_sym = xa_ffi_exp_c_sym(d);
   const auto ps = xa_ffi_exp_params(d);
-  const auto rt = xa_ffi_exp_ret(d);
+  const auto rt = al_str(xa_ffi_exp_ret(d));
   const auto clone = [&]() -> AlVal {
     if (al_is_pair(hit) &&
       al_equal(al_head(general), al_list(al_sym("lbl"), c_sym)) &&
@@ -5565,6 +5582,24 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_sym("ip1-read"),
         nullptr,
         sexp(sexp(al_sym("mov-rr"), int64_t{0}, int64_t{17}), sexp(al_sym("ret")))
+      ),
+      sexp(
+        al_sym("ip0-defined"),
+        true,
+        sexp(
+          sexp(al_sym("adr-ldr-x"), int64_t{16}, "rt_val_t"),
+          sexp(al_sym("mov-rr"), int64_t{0}, int64_t{16}),
+          sexp(al_sym("ret"))
+        )
+      ),
+      sexp(
+        al_sym("ip1-defined"),
+        true,
+        sexp(
+          sexp(al_sym("movz"), int64_t{17}, int64_t{8}, int64_t{0}),
+          sexp(al_sym("add-r"), int64_t{0}, int64_t{0}, int64_t{17}),
+          sexp(al_sym("ret"))
+        )
       ),
       sexp(
         al_sym("caller-scratch-read"),
@@ -5865,6 +5900,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           sexp(al_sym("ret")),
           sexp(al_sym("lbl"), int64_t{91}),
           sexp(al_sym("brk"), int64_t{0})
+        )
+      ),
+      sexp(
+        al_sym("dbg-labels-transparent"),
+        true,
+        sexp(
+          sexp(al_sym("lbl"), "f"),
+          sexp(al_sym("lbl"), "xdbg_f_0"),
+          sexp(al_sym("ldr-x"), int64_t{16}, int64_t{28}, int64_t{504}),
+          sexp(al_sym("cmp-sp"), int64_t{31}, int64_t{16}),
+          sexp(al_sym("bcond"), "ls", "rt_sb_stack_err"),
+          sexp(al_sym("lbl"), "xdbg_f_1"),
+          sexp(al_sym("tst-bm"), int64_t{0}, int64_t{0}, int64_t{2}),
+          sexp(al_sym("bcond"), "ne", int64_t{91}),
+          sexp(al_sym("add-i"), int64_t{0}, int64_t{0}, int64_t{8}),
+          sexp(al_sym("ret")),
+          sexp(al_sym("lbl"), int64_t{91}),
+          sexp(al_sym("brk"), int64_t{0})
+        )
+      ),
+      sexp(
+        al_sym("dbg-branch-fails"),
+        nullptr,
+        sexp(
+          sexp(al_sym("lbl"), "f"),
+          sexp(al_sym("lbl"), "xdbg_f_0"),
+          sexp(al_sym("b"), "xdbg_f_0")
         )
       )
     ),
