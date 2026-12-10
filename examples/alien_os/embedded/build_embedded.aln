@@ -12,6 +12,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import json :as json)
+(import alienfs_footprint_report :as fp)
 
 ;; Struct holding measured artifact sizes and `.text` symbol sums for one compiled target.
 (struct BuildMetrics
@@ -1140,8 +1142,8 @@
          ",\"wasm_crypto_fns\":" (str (buildmetrics-wasm-crypto-fns m)) ",\"wasm_sha256_fns\":" (str (buildmetrics-wasm-sha256-fns m)) ",\"wasm_aead_seal_fns\":" (str (buildmetrics-wasm-aead-seal-fns m)) ",\"wasm_aead_open_fns\":" (str (buildmetrics-wasm-aead-open-fns m)) ",\"wasm_os_crypto_fns\":" (str (buildmetrics-wasm-os-crypto-fns m))
          ",\"wasm_validate_status\":\"" (if (buildmetrics-wasm-val-ok m) "ok" "skipped") "\"}")))
 
-;; Emit final JSON or text report for measured targets and explicit [SKIP] notices.
-(def- emit-report ((json-mode bool) (mb BuildMetrics) (m0 BuildMetrics) (m1 BuildMetrics)
+;; Emit the hosted report with either validated bare-metal records or the legacy markers.
+(def- emit-report ((json-mode bool) (bare (map str any)) (mb BuildMetrics) (m0 BuildMetrics) (m1 BuildMetrics)
                    (m-enc (? BuildMetrics)) (nm-bin (? str)) (objdump-bin (? str))
                    (gzip-bin (? str)) (arm-bin (? str)) (is-linux bool) (host-os str)) -> i64 (!io !exec)
   (let ((native-fmt (cond (is-linux "native ELF") ((equal host-os "Darwin") "native Mach-O") (t "native host binary")))
@@ -1151,7 +1153,8 @@
                   ",\"t0\":" (metric-json m0 mb nfmt)
                   ",\"t1\":" (metric-json m1 mb nfmt)
                   ",\"t1_enc\":" (if (null m-enc) "\"skipped\"" (metric-json m-enc mb nfmt))
-                  ",\"cortex_m33\":\"skipped\",\"aarch64_none\":\"skipped\",\"x86_64_none\":\"skipped\"}"))
+                  ",\"cortex_m33\":\"skipped\",\"aarch64_none\":" (json/stringify (get-or bare "aarch64_none" "skipped"))
+                  ",\"x86_64_none\":" (json/stringify (get-or bare "x86_64_none" "skipped")) "}"))
       (progn
         (if (and is-linux (null nm-bin) (null objdump-bin))
           (print "[SKIP] text_bytes: nm/objdump not found")
@@ -1171,14 +1174,13 @@
         (if (null arm-bin)
           (print "[SKIP] cortex_m33: arm-none-eabi-gcc not found (bare-metal target not built)")
           (print "[SKIP] cortex_m33: freestanding bare-metal backend not built (arm-none-eabi-gcc present)"))
-        (print "[SKIP] aarch64_none: freestanding bare-metal target not built on hosted runner")
-        (print "[SKIP] x86_64_none: freestanding bare-metal target not built on hosted runner")
+        (print "[SKIP] bare-metal publication not requested (use --json --freestanding)")
         (print (cat "[PASS] build_embedded: T0 and T1 compiled (--caps none, " native-fmt
                     " + wasm32-web) and passed runtime self-checks")))))
   0)
 
 ;; Build baseline, T0, T1, and optional T1-Enc inside a leak-free temp directory and emit metrics.
-(def- run-build ((root str) (json-mode bool)) -> i64 (!fs-ro !fs !io !exec !try)
+(def- run-build ((root str) (json-mode bool) (bare (map str any))) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (t0-src (sh/path-join root "examples/alien_os/embedded/embedded_min.aln"))
@@ -1213,7 +1215,21 @@
           (if (and (not json-mode) (not is-linux))
             (print (cat "[SKIP] native_elf_audit: host OS is " host-os " (non-ELF binary; Linux ELF64 PT_LOAD/nm audit skipped)"))
             nil)
-          (emit-report json-mode mb m0 m1 m-enc nm-bin objdump-bin gzip-bin arm-bin is-linux host-os))))))
+          (emit-report json-mode bare mb m0 m1 m-enc nm-bin objdump-bin gzip-bin arm-bin is-linux host-os))))))
+
+;; Obtain both strict records before starting the hosted build; failures emit no JSON.
+(def- freestanding-records ((root str)) -> (map str any) (!fs-ro !exec)
+  (let* ((runner (sh/path-join root "build/alien-run"))
+         (lib-dir (sh/path-join root "lib"))
+         (driver (sh/path-join root "examples/alien_os/embedded/freestanding_footprint.aln")))
+    (need (sh/exec-p runner) "build/alien-run is missing")
+    (let* ((r (sh/exec-cmd (list runner "--lib-dir" lib-dir driver "--json") ""))
+           (_ (need (fx= (at r 0) 0) (at r 2)))
+           (parsed (json/parse (at r 1))) (m (cdr parsed)))
+      (need (and (car parsed) (mapp m) (fx= (len (map-keys m)) 2)
+                 (fp/target-valid-p (get-or m "x86_64_none" nil) "x86_64-none")
+                 (fp/target-valid-p (get-or m "aarch64_none" nil) "aarch64-none")) "invalid freestanding records")
+      m)))
 
 ;; Compile and audit one caller-supplied `--caps none` file via the exact production `build-one` pipeline.
 (def- run-audit-file ((root str) (src str)) -> i64 (!fs-ro !fs !io !exec !try)
@@ -1245,7 +1261,7 @@
           (print (cat "audit_wasm_crypto_syms=" (buildmetrics-wasm-crypto-syms m)))
           0)))))
 
-;; CLI entrypoint: `[--json | --audit-file <path> | --audit-wasm-pair <emb> <nam> | --locate-thunk-gset <nam>]`.
+;; Dispatch hosted builds, opt-in freestanding publication and per-artifact audits.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((args (cdr (sys-argv)))
          (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
@@ -1253,8 +1269,9 @@
                    (find-root (sh/cwd)))))
     (cond
       ((null root) (progn (print-err "build_embedded: could not locate Alien repo root") 2))
-      ((null args) (run-build root nil))
-      ((equal args (list "--json")) (run-build root t))
+      ((null args) (run-build root nil (map)))
+      ((equal args (list "--json")) (run-build root t (map)))
+      ((equal args (list "--json" "--freestanding")) (run-build root t (freestanding-records root)))
       ((and (fx= (len args) 2) (equal (car args) "--audit-file")) (run-audit-file root (car (cdr args))))
       ((and (fx= (len args) 3) (equal (car args) "--audit-wasm-pair"))
        (let ((ws (measure-wasm-crypto-fns (car (cdr args)) (car (cdr (cdr args))))))
@@ -1275,4 +1292,4 @@
          (need (fx>= off 8) "no verified fixed-arity thunk found in Code Section 10")
          (print (cat "thunk_gset_off=" (str off)))
          0))
-      (t (progn (print-err "usage: build_embedded.aln [--json | --audit-file <path> | --audit-wasm-pair <emb> <nam> | --locate-thunk-gset <nam>]") 2)))))
+      (t (progn (print-err "usage: build_embedded.aln [--json [--freestanding] | --audit-file <path> | --audit-wasm-pair <emb> <nam> | --locate-thunk-gset <nam>]") 2)))))
