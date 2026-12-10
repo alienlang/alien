@@ -177,6 +177,7 @@
     (data "rt_d_w2p_msg_xfer_big" "string" "Task value too large to transfer between threads (over 512 MiB)\n")
     (data "rt_d_w2p_msg_xfer_cell" "string" "Task value holds a mutable cell and cannot be transferred between threads\n")
     (data "rt_d_w2p_msg_xfer_bad" "string" "Task value has a corrupt object header\n")
+    (data "rt_d_w2p_eb_escape" "string" "ext-bytes: cannot escape thread-local host-mapped view\n")
     (data "rt_d_w2p_msg_intern_heap" "string" "rt_intern_buf: on-heap buffer > 512 bytes")
     (data "rt_d_w2p_sym_ok" "string" "ok")
     (data "rt_d_w2p_sym_err" "string" "err")
