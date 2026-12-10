@@ -1,6 +1,8 @@
 {
   "suite": "alien-db-mobile-platform-qualification",
   "design_ref": "docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md#section-12",
+  "tested_commit": "b346e56e4",
+  "seal_profile_included": false,
   "platforms": {
     "linux_x86_64": {
       "status": "PASS",
@@ -34,7 +36,7 @@
       }
     },
     "macos_arm64_apfs": {
-      "status": "PASS",
+      "status": "PASSED_WITH_LIMITS",
       "os": "macOS 27.0 (Darwin 27.0.0 arm64)",
       "cpu": "Apple M4 Pro (Virtual)",
       "toolchain": "Xcode 27.1 / Apple clang 21.0.0 / Apple Swift 6.4",
@@ -57,10 +59,10 @@
           },
           "android_class_detect": { "status": "PASS", "live_class": "termination-safe", "allowlist_cases": 9 },
           "apple_hooks_check": {
-            "status": "PASS",
-            "backup_excluded": true,
-            "protection": "ok",
-            "avail_mem_bytes": 18446744073709551615
+            "status": "PASS_WITH_SKIPS",
+            "backup_excluded": "ok",
+            "protection": "noop_on_macos",
+            "avail_mem_probe": { "status": "SKIPPED", "reason": "os_proc_available_memory unavailable on macOS/Simulator (UINT64_MAX sentinel)" }
           },
           "touch_bridge_db_smoke": { "status": "PASS", "store_id_max": 64, "rejected_65_120": true }
         },
@@ -193,10 +195,10 @@
           },
           "android_class_detect": { "status": "PASS", "live_class": "termination-safe", "allowlist_cases": 9 },
           "apple_hooks_check": {
-            "status": "PASS",
-            "backup_excluded": true,
-            "protection": "NSFileProtectionCompleteUntilFirstUserAuthentication",
-            "avail_mem_bytes": 18446744073709551615
+            "status": "PASS_WITH_SKIPS",
+            "backup_excluded": "ok",
+            "protection": "ok",
+            "avail_mem_probe": { "status": "SKIPPED", "reason": "os_proc_available_memory unavailable on Simulator (UINT64_MAX sentinel)" }
           },
           "touch_bridge_db_smoke": { "status": "PASS", "store_id_max": 64, "rejected_65_120": true }
         },
@@ -208,7 +210,7 @@
     },
     "android_15_arm64": {
       "status": "SKIPPED",
-      "reason": "Android NDK clang not installed on local host and remote Android 15 emulator worker pool TLS connection timed out (os error 110)",
+      "reason": "Android NDK clang not installed locally and Android 15 emulator unavailable during qualification run",
       "cross_compile_elf64_aarch64": {
         "status": "PASS",
         "target": "aarch64-linux-android",
@@ -222,7 +224,7 @@
       },
       "live_emulator_execution": {
         "status": "SKIPPED",
-        "reason": "remote Android 15 emulator worker pool TLS connection timed out"
+        "reason": "Android 15 emulator unavailable during qualification run"
       }
     },
     "web_browser": {
@@ -231,7 +233,8 @@
         "status": "PASS",
         "runtime": "Node.js v24.19.0",
         "suites_passed": 27,
-        "suites_failed": 0
+        "suites_failed": 0,
+        "note": "unsealed baseline suites on tested_commit"
       },
       "bun_jsc": {
         "status": "SKIPPED",
