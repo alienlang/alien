@@ -223,6 +223,16 @@
   ;; Forward 4x4 DCT (verbatim libwebp FTransform_C) & 4x4 WHT (FTransformWHT_C)
   ;; ---------------------------------------------------------------------------
 
+  ;; Computes one horizontal row of verbatim libwebp FTransform_C on 4 signed residuals into mbst[to..to+4).
+  (def- fdct-horiz-row! ((mbst !i64-vec) (to i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64)) -> !i64-vec
+    (let* ((a0 (fx+ d0 d3)) (a1 (fx+ d1 d2)) (a2 (fx- d1 d2)) (a3 (fx- d0 d3))
+           (t0 (fxshl (fx+ a0 a1) 3))
+           (t1 (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 1812) 9))
+           (t2 (fxshl (fx- a0 a1) 3))
+           (t3 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 937) 9)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst to t0) (fx+ to 1) t1) (fx+ to 2) t2)
+                   (fx+ to 3) t3)))
+
   ;; Horizontal pass of verbatim libwebp FTransform_C from 4x4 (strip[soff] - strip[poff]) into mbst[0..15].
   (def- fdct-horiz! ((strip &u8-vec) (soff i64) (sst i64) (poff i64) (pst i64)
                      (mbst !i64-vec) (r i64)) -> !i64-vec
@@ -233,18 +243,8 @@
              (d0 (fx- (u8-vec-ref strip so) (u8-vec-ref strip po)))
              (d1 (fx- (u8-vec-ref strip (fx+ so 1)) (u8-vec-ref strip (fx+ po 1))))
              (d2 (fx- (u8-vec-ref strip (fx+ so 2)) (u8-vec-ref strip (fx+ po 2))))
-             (d3 (fx- (u8-vec-ref strip (fx+ so 3)) (u8-vec-ref strip (fx+ po 3))))
-             (a0 (fx+ d0 d3)) (a1 (fx+ d1 d2)) (a2 (fx- d1 d2)) (a3 (fx- d0 d3))
-             (t0 (fxshl (fx+ a0 a1) 3))
-             (t1 (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 1812) 9))
-             (t2 (fxshl (fx- a0 a1) 3))
-             (t3 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 937) 9))
-             (to (fxshl r 2))
-             ((m1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set mbst to t0)
-                                                                   (fx+ to 1) t1)
-                                                      (fx+ to 2) t2)
-                                         (fx+ to 3) t3)))
-        (fdct-horiz! strip soff sst poff pst m1 (fx+ r 1)))))
+             (d3 (fx- (u8-vec-ref strip (fx+ so 3)) (u8-vec-ref strip (fx+ po 3)))))
+        (fdct-horiz! strip soff sst poff pst (fdct-horiz-row! mbst (fxshl r 2) d0 d1 d2 d3) (fx+ r 1)))))
 
   ;; Vertical pass of verbatim libwebp FTransform_C from mbst[0..15] into mbst[dst..dst+16).
   (def- fdct-vert! ((mbst !i64-vec) (dst i64) (c i64)) -> !i64-vec
@@ -266,23 +266,16 @@
                                          (fx+ doff 12) o12)))
         (fdct-vert! m1 dst (fx+ c 1)))))
 
-  ;; Horizontal pass of standalone FTransform_C on 16 signed residuals into m[0..15].
+  ;; Horizontal pass of standalone FTransform_C on 16 signed residuals into m[0..15] via shared fdct-horiz-row!.
   (def- ftransform-h-16! ((res16 i64-vec) (m !i64-vec) (r i64)) -> !i64-vec
     (if (fx>= r 4)
       m
-      (let* ((b (fxshl r 2))
-             (d0 (i64-vec-ref res16 b)) (d1 (i64-vec-ref res16 (fx+ b 1)))
-             (d2 (i64-vec-ref res16 (fx+ b 2))) (d3 (i64-vec-ref res16 (fx+ b 3)))
-             (a0 (fx+ d0 d3)) (a1 (fx+ d1 d2)) (a2 (fx- d1 d2)) (a3 (fx- d0 d3))
-             (t0 (fxshl (fx+ a0 a1) 3))
-             (t1 (fxshr (fx+ (fx+ (fx* a2 2217) (fx* a3 5352)) 1812) 9))
-             (t2 (fxshl (fx- a0 a1) 3))
-             (t3 (fxshr (fx+ (fx- (fx* a3 2217) (fx* a2 5352)) 937) 9))
-             ((mn !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m b t0)
-                                                                  (fx+ b 1) t1)
-                                                      (fx+ b 2) t2)
-                                         (fx+ b 3) t3)))
-        (ftransform-h-16! res16 mn (fx+ r 1)))))
+      (let ((b (fxshl r 2)))
+        (ftransform-h-16! res16
+                          (fdct-horiz-row! m b
+                                           (i64-vec-ref res16 b) (i64-vec-ref res16 (fx+ b 1))
+                                           (i64-vec-ref res16 (fx+ b 2)) (i64-vec-ref res16 (fx+ b 3)))
+                          (fx+ r 1)))))
 
   ;; Copies 16 i64 elements from src[soff..soff+16) into out[0..16).
   (def- copy-i64-16! ((src &i64-vec) (soff i64) (out !i64-vec) (i i64)) -> i64-vec
@@ -786,19 +779,18 @@
 
   ;; Assembles the final RIFF WEBP VP8 container in one exact-size staging !u8-vec and converts once to str.
   (def- finalize-riff ((cfg EncCfg) (p0 &u8-vec) (p1 &u8-vec)) -> (res/Result str str)
-    (let* ((p0-len (be/vp8-bool-enc-len p0))
+    (let* ((p0-err (be/vp8-bool-enc-err p0))
+           (p1-err (be/vp8-bool-enc-err p1))
+           (p0-len (be/vp8-bool-enc-len p0))
            (p1-len (be/vp8-bool-enc-len p1))
            (w (enccfg-w cfg))
            (h (enccfg-h cfg))
            (max-out (enccfg-max-out cfg)))
       (cond
-        ((or (not (fx= (be/vp8-bool-enc-err p0) 0))
-             (not (fx= (be/vp8-bool-enc-err p1) 0)))
-         (if (fx> p0-len 524287)
-           (res/Err "webp-vp8: partition 0 exceeds 524287 bytes")
-           (res/Err "webp-vp8: output exceeds max-output-bytes")))
-        ((fx> p0-len 524287)
-         (res/Err "webp-vp8: partition 0 exceeds 524287 bytes"))
+        ((or (fx= p0-err 2) (fx> p0-len 524287))
+         (res/Err "webp-vp8: partition 0 exceeds 524287-byte RFC 6386 limit"))
+        ((or (not (fx= p0-err 0)) (not (fx= p1-err 0)))
+         (res/Err "webp-vp8: output exceeds max-output-bytes"))
         ((not (eg/vp8-enc-final-caps-ok w h p0-len p1-len max-out))
          (res/Err "webp-vp8: output exceeds max-output-bytes"))
         (t
@@ -909,17 +901,24 @@
        (let* ((mb-w (enccfg-mb-w cfg))
               (mb-h (enccfg-mb-h cfg))
               (max-out (enccfg-max-out cfg))
-              (p0-cap (if (fx< 524287 max-out) 524287 max-out))
-              (bud (fx- max-out 30))
-              ((p0-0 !u8-vec) (emit-p0-header! (be/vp8-bool-enc-init 1024 p0-cap bud) cfg))
-              ((p1-0 !u8-vec) (be/vp8-bool-enc-init 4096 max-out (be/vp8-bool-enc-rem-budget p0-0)))
-              ((strip !u8-vec) (u8-vec-make (fx+ (fx* 418 mb-w) 848) 0))
-              ((mbst !i64-vec) (i64-vec-make 512 0))
               (mbs (fx* mb-w mb-h))
-              ((cap-y !u8-vec) (u8-vec-make (if capture-yuv (fxshl mbs 8) 0) 0))
-              ((cap-u !u8-vec) (u8-vec-make (if capture-yuv (fxshl mbs 6) 0) 0))
-              ((cap-v !u8-vec) (u8-vec-make (if capture-yuv (fxshl mbs 6) 0) 0)))
-         (encode-mbs! cfg -1 0 strip mbst p0-0 p1-0 cap-y cap-u cap-v)))))
+              (cap-bytes (if capture-yuv
+                           (fx+ (eg/vp8-enc-cap-align (fxshl mbs 8))
+                                (fxshl (eg/vp8-enc-cap-align (fxshl mbs 6)) 1))
+                           0))
+              (peak (eg/vp8-enc-working-peak (enccfg-w cfg) max-out)))
+         (if (and capture-yuv (fx> (fx+ peak cap-bytes) (vp8encopts-max-working-bytes opts)))
+           (res/Err "webp-vp8: working memory exceeds max-working-bytes")
+           (let* ((p0-cap (if (fx< 524287 max-out) 524287 max-out))
+                  (bud (fx- max-out 30))
+                  ((p0-0 !u8-vec) (emit-p0-header! (be/vp8-bool-enc-init 1024 p0-cap bud) cfg))
+                  ((p1-0 !u8-vec) (be/vp8-bool-enc-init 4096 max-out (be/vp8-bool-enc-rem-budget p0-0)))
+                  ((strip !u8-vec) (u8-vec-make (fx+ (fx* 418 mb-w) 848) 0))
+                  ((mbst !i64-vec) (i64-vec-make 512 0))
+                  ((cap-y !u8-vec) (u8-vec-make (if capture-yuv (fxshl mbs 8) 0) 0))
+                  ((cap-u !u8-vec) (u8-vec-make (if capture-yuv (fxshl mbs 6) 0) 0))
+                  ((cap-v !u8-vec) (u8-vec-make (if capture-yuv (fxshl mbs 6) 0) 0)))
+             (encode-mbs! cfg -1 0 strip mbst p0-0 p1-0 cap-y cap-u cap-v)))))))
 
   ;; Encodes an 8-bit Gray8 or RGB8 img/Image into a lossy VP8 WebP RIFF container using explicit Vp8EncOpts.
   (def webp-encode-vp8-opts ((im img/Image) (opts Vp8EncOpts)) -> (res/Result str str)
