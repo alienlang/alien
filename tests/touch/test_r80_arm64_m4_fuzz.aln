@@ -396,13 +396,17 @@
 
 ;; Check XZR STP, VarReg STP, repeat-literal cache (positive, negative,
 ;; max/min 59-bit fixnums, bools, mixed pairs, reset across non-atom, saturation).
+;; Uses arity >= 7 so vectors exercise lower-into-slots (arities 1..6 with all-atom args take
+;; zero-spill STUB-MK-VEC1..6 register staging without touching [x21]). Also checks arity 5 & 6
+;; literal/bool vectors compile cleanly through STUB-MK-VEC5/6 with zero [x21] STP spills.
 (def- check-stp-and-lit-cache () -> i64 (!io)
   (let* ((reset-mod (wrap-mir
                       (i59-view-fn
                         (fe/MEPrim "vec"
                           (list (fe/MEInt 5)
                                 (fe/MEBinOp "+" (fe/MEVar "x") (fe/MEInt 1))
-                                (fe/MEInt 5))))))
+                                (fe/MEInt 5)
+                                (fe/MEInt 1) (fe/MEInt 2) (fe/MEInt 3) (fe/MEInt 4))))))
          (rp (emit-pair reset-mod (aa/TgtIosArm64) 0))
          (mov5-cnt (if (= (car rp) 0)
                      (count-insn (cdr rp) (u32-le (enc/ins-movz 12 40 0)) 0 0)
@@ -410,9 +414,28 @@
          (f-reset (if (and (= (car rp) 0) (>= mov5-cnt 2))
                     0
                     (progn (print (cat "[FAIL] cache reset across (+ x 1): movz x12,#40 count="
-                                       (str mov5-cnt))) 1))))
+                                       (str mov5-cnt))) 1)))
+         (v5-mod (wrap-mir (i59-view-fn
+                             (fe/MEPrim "vec"
+                               (list (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEVar "x"))))))
+         (v5-p (emit-pair v5-mod (aa/TgtIosArm64) 0))
+         (f-v5 (if (and (= (car v5-p) 0)
+                        (= (count-insn (cdr v5-p) (u32-le (enc/ins-stp 12 12 21 0)) 0 0) 0))
+                 0
+                 (progn (print "[FAIL] STUB-MK-VEC5 all-atom literals spilled STP x12,x12,[x21]") 1)))
+         (v6-mod (wrap-mir (i59-view-fn
+                             (fe/MEPrim "vec"
+                               (list (fe/MEBool t) (fe/MEBool nil) (fe/MEBool t)
+                                     (fe/MEBool nil) (fe/MEBool t) (fe/MEVar "x"))))))
+         (v6-p (emit-pair v6-mod (aa/TgtIosArm64) 0))
+         (f-v6 (if (and (= (car v6-p) 0)
+                        (= (count-insn (cdr v6-p) (u32-le (enc/ins-stp 12 13 21 0)) 0 0) 0))
+                 0
+                 (progn (print "[FAIL] STUB-MK-VEC6 all-atom bools spilled STP x12,x13,[x21]") 1))))
     (sum-fails
       (list
+        f-v5
+        f-v6
         (fuzz-one "STP XZR,XZR packing (vec 0 0 0 0 0 0 x)"
           (wrap-mir (i59-view-fn
                       (fe/MEPrim "vec"
@@ -420,14 +443,14 @@
                               (fe/MEInt 0) (fe/MEInt 0) (fe/MEInt 0) (fe/MEVar "x")))))
           (list (enc/ins-stp 31 31 21 0))
           256)
-        (fuzz-one "STP VarReg packing (let (a x) (b x) (vec a b a b a b))"
+        (fuzz-one "STP VarReg packing (let (a x) (b x) (vec a b a b a b x))"
           (wrap-mir (i59-view-fn
                       (fe/MELet
                         (list (fe/make-mirbind "a" (fe/MEVar "x"))
                               (fe/make-mirbind "b" (fe/MEVar "x")))
                         (fe/MEPrim "vec"
                           (list (fe/MEVar "a") (fe/MEVar "b") (fe/MEVar "a")
-                                (fe/MEVar "b") (fe/MEVar "a") (fe/MEVar "b"))))))
+                                (fe/MEVar "b") (fe/MEVar "a") (fe/MEVar "b") (fe/MEVar "x"))))))
           (list (enc/ins-stp 24 25 21 0))
           256)
         (fuzz-one "repeat-literal cache (vec 5 5 5 5 5 5 x) -> STP x12,x12"
@@ -437,25 +460,31 @@
                               (fe/MEInt 5) (fe/MEInt 5) (fe/MEInt 5) (fe/MEVar "x")))))
           (list (enc/ins-movz 12 40 0) (enc/ins-stp 12 12 21 0))
           128)
-        (fuzz-one "repeat-literal cache mixed (vec nil 7 nil 7 x) -> STP x12,x13"
+        (fuzz-one "repeat-literal cache mixed (vec nil 7 nil 7 nil 7 x) -> STP x12,x13"
           (wrap-mir (i59-view-fn
                       (fe/MEPrim "vec"
-                        (list (fe/MENil) (fe/MEInt 7) (fe/MENil) (fe/MEInt 7) (fe/MEVar "x")))))
+                        (list (fe/MENil) (fe/MEInt 7) (fe/MENil) (fe/MEInt 7)
+                              (fe/MENil) (fe/MEInt 7) (fe/MEVar "x")))))
           (list (enc/ins-movz 12 1 0)
                 (enc/ins-movz 13 56 0)
                 (enc/ins-stp 12 13 21 0)
                 (enc/ins-stp 12 13 21 2))
           128)
-        (fuzz-one "repeat-literal cache negative ints (vec -5 -5 -5 -5 x)"
+        (fuzz-one "repeat-literal cache negative ints (vec -5 -5 -5 -5 -5 -5 x)"
           (wrap-mir (i59-view-fn
                       (fe/MEPrim "vec"
-                        (list (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEVar "x")))))
+                        (list (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5)
+                              (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEVar "x")))))
           (list (car (enc/encode-fixnum-words 12 -5)) (enc/ins-stp 12 12 21 0))
           128)
         (fuzz-one "repeat-literal cache MEInt max-fixnum (2^58-1) in lower-into-slots"
           (wrap-mir (i59-view-fn
                       (fe/MEPrim "vec"
                         (list (fe/MEInt 288230376151711743)
+                              (fe/MEInt 288230376151711743)
+                              (fe/MEInt 288230376151711743)
+                              (fe/MEInt 288230376151711743)
+                              (fe/MEInt 288230376151711743)
                               (fe/MEInt 288230376151711743)
                               (fe/MEVar "x")))))
           (list (enc/ins-stp 12 12 21 0))
@@ -465,13 +494,18 @@
                       (fe/MEPrim "vec"
                         (list (fe/MEInt -288230376151711744)
                               (fe/MEInt -288230376151711744)
+                              (fe/MEInt -288230376151711744)
+                              (fe/MEInt -288230376151711744)
+                              (fe/MEInt -288230376151711744)
+                              (fe/MEInt -288230376151711744)
                               (fe/MEVar "x")))))
           (list (enc/ins-movz 12 57344 3) (enc/ins-stp 12 12 21 0))
           128)
-        (fuzz-one "repeat-literal cache MEBool (vec #t #f #t #f x)"
+        (fuzz-one "repeat-literal cache MEBool (vec #t #f #t #f #t #f x)"
           (wrap-mir (i59-view-fn
                       (fe/MEPrim "vec"
                         (list (fe/MEBool t) (fe/MEBool nil)
+                              (fe/MEBool t) (fe/MEBool nil)
                               (fe/MEBool t) (fe/MEBool nil) (fe/MEVar "x")))))
           (list (enc/ins-movz 12 17 0)
                 (enc/ins-movz 13 9 0)

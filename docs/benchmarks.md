@@ -912,11 +912,11 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite:**
-  - **1-line 104 B `AMDP v1` live push:** **9.07 ms** iOS / **1.28 ms** Android (vs `3.02 s` SwiftUI rebuild/relaunch or `1.67 s` warm `swiftc`, and `5.91 s` Android SDK rebuild/relaunch).
-  - **10K scroll (p50):** **285.3 us** iOS / **452.5 us** Android.
-  - **Touch-to-frame (p50):** **152.6 us** iOS / **277.0 us** Android.
+  - **1-line `AMDP v1` live push:** **8.42 ms** iOS (`176 B` delta vs `2.42 s` warm SwiftUI rebuild+install+launch / `1.36 s` warm `swiftc`, **287x**) / **1.28 ms** Android (`104 B` delta vs `5.91 s` Android SDK rebuild+install+launch, **4,613x**).
+  - **10K scroll (p50):** **108.5 us** iOS / **452.5 us** Android.
+  - **Touch-to-frame (p50):** **34.0 us** iOS / **277.0 us** Android.
   - **Live app shootout (`AlienPic`):** iOS cold-start **156.0 vs 178.1 ms** SwiftUI (`119.5 ms` zero-VM AOT) with **38.1 vs 49.2 MiB** peak RAM (`19.38 MiB` AOT); Android cold-start **203 vs 738 ms** Native SDK (`3.64x`) with **56.1 vs 90.3 MiB** peak PSS.
-  - **Direct ARM64 AOT & Web/PWA footprint:** **8.71 us** min / **9.71 us** p50 (`11.96 us` p99) pinch on Apple Silicon M4 Pro (**1.12x** p50 / **1.07x** p99 Clang `-O2`), **67.6 KiB** (`69,181 B` gz9) cold Web/PWA shell, and **400** public (**411** total) Init-only Lean 4 proofs.
+  - **Direct ARM64 AOT & Web/PWA footprint:** **9.17 us** min / **9.79 us** p50 (`12.75 us` p99) pinch on Apple Silicon M4 Pro (**1.23x** p50 / **1.38x** p99 Clang `-O2`), **1.50 us** min / **1.58 us** p50 `w3_lazy10k` (**1.10x** p50 / **1.28x** p99 Clang `-O2`), **64.94 KiB** (`66,501 B` gz9) cold Web/PWA shell, and **425** public (**444** total) Init-only Lean 4 proofs.
   - **Data & visuals:** [`app_shootout_report.json`](../bench/touch/app_shootout_report.json), [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json), [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
 - **AlienAudio Real-Time DSP (`Apple M4 Pro` arm64, `128` frames @ `48 kHz`, `0`-ULP parity; [`results_mac_a64.json`](../bench/audio_rt/results_mac_a64.json), [`results_w45.json`](../bench/audio_rt/results_w45.json), [Audio DSP Guide](AUDIO-DSP.md)):**
   - **Freestanding C11 emitted DSP (`0` libc symbols, full public ABI) vs JUCE `8.0.6` product cohort:** `W1_biquad8` **1.36 us** (`1,962x` real-time, **2.64x** JUCE `3.59 us`), `W2_svf16` **0.83 us** (`3,220x` real-time, **2.49x** JUCE `2.06 us`), `W3_synth64` **17.25 us** (`155x` real-time, `1.01x` tie vs JUCE `17.38 us`), and `W6_comp_lim` **3.08 us** (`866x` real-time, **1.54x** JUCE `4.75 us`).

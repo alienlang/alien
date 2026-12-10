@@ -51,7 +51,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#3-mobile-alientouch">3. Mobile (AlienTouch)</a></strong> (<a href="docs/TOUCH.md">Guide</a> · <a href="https://alienlang.github.io/alien/alienpic/">AlienPic Demo</a> · <a href="https://alienlang.github.io/alien/touch/">Wasm Demo</a> · <a href="docs/assets/touch-iteration-combined.gif">Live GIF</a>)<br>
       • A cross-platform native UI engine for 120 Hz iOS, Android, and Web apps.<br>
-      • <strong>0.15 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (56x/30x under 120 Hz), <strong>333x-4,613x</strong> faster live edits, <strong>400</strong> public Lean proofs.
+      • <strong>0.034 ms</strong> iOS / <strong>0.28 ms</strong> Android frames (245x/30x under 120 Hz), <strong>287x-4,613x</strong> faster live edits, <strong>425</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -385,9 +385,9 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 - **iOS 26 (`AlienPic` 10K-photo app on iPhone 17 Pro, vs Apple SwiftUI):**
   - **119.5 ms** zero-VM AOT cold start (**1.49x** faster than SwiftUI `178.1 ms`)
   - **19.4 MiB** peak RAM (**60.6%** less than SwiftUI `49.2 MiB`)
-  - **0.15 ms** gesture p50 (**56x** under the **8.33 ms** 120 Hz budget) with **0.00%** jank (vs `0.83%` SwiftUI)
-  - **0.29 ms** 10K scroll frame time
-  - **9.1 ms** live stateful edits (**333x** faster than warm `swiftc` at `3.02 s`; **0.76 ms** warm reload)
+  - **0.034 ms** gesture p50 (**245x** under the **8.33 ms** 120 Hz budget) with **0.00%** jank (vs `0.83%` SwiftUI)
+  - **0.11 ms** 10K scroll frame time (`108.5 us` p50)
+  - **8.4 ms** live stateful edits (**287x** faster than `2.42 s` warm SwiftUI rebuild + install + launch, preserving zoom and likes)
 - **Android 15 (`AlienPic` 10K-photo app on SDK 35, vs Android SDK):**
   - **203 ms** cold start (**3.64x** faster than native Android `738 ms`)
   - **56.1 MiB** peak RAM (**37.9%** less than native Android `90.3 MiB`)
@@ -396,12 +396,12 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
   - **1.3 ms** live stateful edits (**4,613x** faster than Android SDK at `5.91 s`, preserving zoom and likes)
   - **89.8 KB** zero-VM ARM64 native core (`171.3 KB` with all `AlienPic` AOT code)
 - **Scale, tooling & formal safety:**
-  - **67.6 KiB** gzipped cold Web/PWA UI shell (zero JS framework or bridge)
+  - **64.94 KiB** gzipped cold Web/PWA UI shell (zero JS framework or bridge)
   - **0.46 ms** incremental edits even at **25,000 LOC** (**186.5x** faster than cold) with automatic state migration
   - One pure `--strict-types --caps none` codebase across iOS UIKit, Android Views, and Web/PWA (`wasm32`)
   - Built-in 120 Hz animations, flexbox/RTL, 10K `LazyList`, gestures, embedded `AlienDB Mobile` search/sync, and live DevTools with deterministic gesture replay
   - Opt-in on-device LLM (`ml_mobile`), vector search (`db_mobile`), and real-time DSP (`audio_rt`) with **0 B** core UI bloat
-  - **400** public (**411** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
+  - **425** public (**444** total) zero-sorry Lean 4 proofs ([Architecture & Guide](docs/TOUCH.md), [Direct ARM64 AOT](docs/TOUCH-WAVE3.md))
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 

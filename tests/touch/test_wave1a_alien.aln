@@ -1011,12 +1011,36 @@
            (c2 (ui/v-box (+ (* d 2) 2) (ui/default-style) (list sub))))
       (ui/v-vstack (+ 1000 d) (ui/default-style) (list c1 c2)))))
 
+;; Build a list of `n` repeated references to VNode `x` (tail-recursive).
+(def- rep-vnode ((n i64) (x ui/VNode) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (<= n 0) acc (rep-vnode (- n 1) x (cons x acc))))
+
 (def- test-w23c-dag-admit-budget () -> i64
   (let* ((leaf (ui/v-box 1 (ui/default-style) nil))
          (dag (build-dag-vnode 30 leaf))
-         (e (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some dag) nil))))
+         (e-dag (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some dag) nil)))
+         ;; Wide 2-parent tree (2*40000 + 3 = 80,003 <= 131,072 AM-ADMIT-MAX-NODES) admits cleanly (0).
+         (c40k (rep-vnode 40000 leaf nil))
+         (wide-ok (ui/v-vstack 2000 (ui/default-style)
+                               (list (ui/v-box 2001 (ui/default-style) c40k)
+                                     (ui/v-box 2002 (ui/default-style) c40k))))
+         (e-ok (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some wide-ok) nil)))
+         ;; Single parent with 65,537 children (> AM_MAX_CHILDREN=65,536, total 65,538 <= 131,072) hits AM_ERR_INVALID.
+         (c65537 (rep-vnode 65537 leaf nil))
+         (over-kids (ui/v-hstack 2050 (ui/default-style) c65537))
+         (e-inv (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some over-kids) nil)))
+         ;; Wide 3-parent tree (3*50000 + 4 = 150,004 > 131,072) fails closed with AM_ERR_OOM.
+         (c50k (rep-vnode 50000 leaf nil))
+         (wide-oom (ui/v-vstack 2100 (ui/default-style)
+                                (list (ui/v-box 2101 (ui/default-style) c50k)
+                                      (ui/v-box 2102 (ui/default-style) c50k)
+                                      (ui/v-box 2103 (ui/default-style) c50k))))
+         (e-oom (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some wide-oom) nil))))
     (progn
-      (assert-eq e (p/AM-ERR-OOM) "shared 30-level VNode DAG fails closed with AM_ERR_OOM")
+      (assert-eq e-dag (p/AM-ERR-OOM) "shared 30-level VNode DAG fails closed with AM_ERR_OOM")
+      (assert-eq e-ok 0 "2-parent 80,003-node tree stays within AM-ADMIT-MAX-NODES=131072")
+      (assert-eq e-inv (p/AM-ERR-INVALID) "65,537-child parent hits AM_ERR_INVALID before visit cap (R60 parity)")
+      (assert-eq e-oom (p/AM-ERR-OOM) "3-parent 150,004-node tree fails closed with AM_ERR_OOM")
       0)))
 
 ;; Execute all Wave 1A Alien test suites.
