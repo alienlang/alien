@@ -111,4 +111,5 @@
     (print (cat "[PASS] AlienAudio DSP Studio built into " out-dir " (7 audited wasm32 SIMD128 modules)"))
     0))
 
-(run-build)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (run-build))
