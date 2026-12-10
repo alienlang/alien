@@ -142,8 +142,8 @@
 
 ;; Format a RAM-backed FsStore at profile `tier`, register domains 1 and 3, create Space 1, and mint root cap.
 (def- init-ram-store-tier ((nonce str) (tier i64) (usable i64) (max-b i64) (max-sb i64) (max-ckpt i64)) -> (pair FsStore i64)
-  (let* ((be (if (fx= tier 1) (os-fs-make-ram-backend 4096 16 usable) (make-sparse-ram-backend usable)))
-         (med (if (fx= tier 1) (os-fs-make-sim-media usable) (map)))
+  (let* ((be (make-sparse-ram-backend usable))
+         (med (map))
          (rf (os-fs-format be med tier (make-uuid16) nonce))
          (st0 (if (res/err-p rf) (error (res/err-err rf)) (res/ok-val rf)))
          (st1 (os-fs-register-domain (os-fs-register-domain st0 1 "kernel" nil) 3 "bench" nil))

@@ -752,10 +752,32 @@
     (cap-hops-loop table cap live-boot dom-gens now-ms
                    (if (fx> (caprecord-depth cap) 9) 9 (caprecord-depth cap)) nil))
 
+  ;; Zero-allocation direct ancestor walk for os-acc-cap-anc-alive (exact equivalence with
+  ;; os-acc-hops-alive over os-acc-cap-hops for all depths, without allocating hop cons lists).
+  (def- cap-anc-direct-loop ((table (map i64 CapRecord)) (child CapRecord) (live-boot i64)
+                             (dom-gens (map i64 i64)) (now-ms i64) (left i64)) -> i64
+    (if (fx<= left 0)
+      1
+      (let ((pid (caprecord-parent-slot-id child)))
+        (if (not (has table pid))
+          0
+          (let ((par (get table pid)))
+            (if (and (caprecord-active par)
+                     (fx= (caprecord-slot-epoch par) (caprecord-parent-slot-epoch child))
+                     (fx= (caprecord-boot-id par) live-boot)
+                     (fx= (caprecord-owner-gen par) (get-or dom-gens (caprecord-owner-dom par) -1))
+                     (os-acc-lease-ok now-ms (caprecord-lease-exp par)))
+              (cap-anc-direct-loop table par live-boot dom-gens now-ms (fx- left 1))
+              0))))))
+
   ;; anc_alive for one cap: root 7 over its depth and live ancestor hops (1 alive, 0 dead).
   (def os-acc-cap-anc-alive ((table (map i64 CapRecord)) (cap CapRecord) (live-boot i64)
                              (dom-gens (map i64 i64)) (now-ms i64)) -> i64
-    (os-acc-hops-alive (caprecord-depth cap) (os-acc-cap-hops table cap live-boot dom-gens now-ms)))
+    (let ((d (caprecord-depth cap)))
+      (cond
+        ((or (fx< d 0) (fx> d 8)) 0)
+        ((fx= d 0) 1)
+        (t (cap-anc-direct-loop table cap live-boot dom-gens now-ms d)))))
 
   ;; Collect recorded (parent-slot-id . parent-slot-epoch) pairs nearest-first for stream continuation.
   (def- cap-anc-slots-loop ((table (map i64 CapRecord)) (child CapRecord) (left i64)

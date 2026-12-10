@@ -1302,12 +1302,12 @@ test-alienfs-extensions: build/alien-compiler build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_alienfs_extensions_test.aln
 
-# Run AlienFS native x86-64 -O2 & Wasm32 Node v24 benchmark suite, refreshing alienfs_results.json and SVGs.
-bench-alienfs: build/alien-compiler build/alien build/alien-run
+# Run AlienFS native x86-64 -O2, Wasm32 Node v24 & Typed Alien-S S2 vs C11 -O3 benchmarks, refreshing alienfs_results.json and SVGs.
+bench-alienfs: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib bench/alien_os/alienfs_bench.aln
 
-verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-run
+verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_access_test.aln --require-lean; \

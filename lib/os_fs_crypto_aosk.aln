@@ -732,10 +732,6 @@
   (def os-fs-crypto-frame-scratch-bytes ((rt i64) (plen i64) (is-enc bool) (carry-b i64) (join-b i64) (ck-aead-b i64)) -> i64
     (let ((base (fx+ (fx+ 28 (fx+ plen 4)) 64)) (aead-b (cond ((fx= rt 4) ck-aead-b) ((and is-enc (not (fx= rt 1))) (fx+ (fx+ plen (if (fx> plen 28) (fx- plen 28) 0)) 256)) (t 0))))
       (fx+ base (fx+ carry-b (fx+ join-b aead-b)))))
-  ;; Advance Castagnoli CRC-32C (0x82F63B78) by 8 bits with zero heap allocation.
-  (def- crc32c-bits ((v i64) (k i64)) -> i64 (if (fx>= k 8) v (crc32c-bits (if (fx= (fxand v 1) 1) (fxxor (fxshr v 1) 2197175160) (fxshr v 1)) (fx+ k 1))))
-  ;; Update Castagnoli CRC-32C over byte string s[i..end) with zero heap allocation.
-  (def- crc32c-feed ((s str) (i i64) (end i64) (crc i64)) -> i64 (if (fx>= i end) crc (crc32c-feed s (fx+ i 1) end (crc32c-bits (fxxor crc (at s i)) 0))))
   ;; Read and CRC-32C-verify ONE wire frame at media offset off with zero redundant frame copies.
   (def os-fs-crypto-read-one-frame ((be FsBackend) (m any) (off i64) (end i64) (mpl i64) (tier i64)) -> (res/Result (pair LogRecord i64) str)
     (if (fx> (fx+ off 32) end) (res/Err "ERR_CORRUPT: truncated AOSLOG1 header")
@@ -754,7 +750,7 @@
                        (cond ((or (res/err-p rmt) (res/ok-val rmt) (res/err-p rpe) (res/ok-val rpe)) (res/Err "ERR_CORRUPT: AOSLOG1 record overlaps HAL torn or pending-erase range"))
                              ((res/err-p rpl) (res/Err (res/err-err rpl))) ((res/err-p rcrc) (res/Err (res/err-err rcrc)))
                              (t (let* ((pl (res/ok-val rpl)) (sq (res/ok-val r-seq)) (sid (res/ok-val r-sid))
-                                       (crc (fxxor (crc32c-feed pl 0 plen (crc32c-feed hdr 0 28 4294967295)) 4294967295)))
+                                       (crc (crc32c-str (crc32c-str 0 hdr 0 28) pl 0 plen)))
                                   (cond ((not (fx= (rd-u32-le (res/ok-val rcrc) 0) crc)) (res/Err "ERR_CORRUPT: AOSLOG1 crc32c mismatch"))
                                         ((and (fx= rt 0) (or (not (fx= fl 0)) (not (fx= sq 0)) (not (fx= sid 0)) (not (log-zero-tail-p pl 0 plen)))) (res/Err "ERR_CORRUPT: non-canonical 0:PAD header or non-zero payload"))
                                         ((and (not (fx= rt 4)) (fx= (fxand fl 2) 2)) (res/Err "ERR_CORRUPT: ckpt_final_part flag forbidden on non-4:CKPT_PART record"))
