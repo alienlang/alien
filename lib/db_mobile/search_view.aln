@@ -144,7 +144,8 @@
       (reverse acc)
       (collect-doc-csr-terms terms dttids (fx+ k 1) hi (cons (vec-ref terms (i32-vec-ref dttids k)) acc))))
 
-  ;; Return distinct terms list for document ordinal `ord` (via CSR when present, else O(nt log df) posting scan).
+  ;; Return distinct terms list for ordinal `ord` (O(doc_terms) via CSR when present; O(nt log df) posting-scan
+  ;; fallback on lazy `fast2` segments that omit `doc-term-tids`).
   (def cseg-doc-terms-list ((cs CompactSeg) (ord i64)) -> (list str)
     (let ((dttids (compactseg-doc-term-tids cs)))
       (if (fx= (i32-vec-len dttids) 0)
@@ -918,42 +919,6 @@
   (def- invert-ranked! ((ranked i32-vec) (r i64) (nd i64) (o2r !i32-vec)) -> i32-vec
     (if (fx>= r nd) o2r (invert-ranked! ranked (fx+ r 1) nd (i32-vec-set o2r (i32-vec-ref ranked r) r))))
 
-  ;; Sift-down index `i` in max-heap `hp[0..hsz)` ordered by `o2r[ord]` DESC (100% static `!` FBIP).
-  (def- heap-sift-down! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
-    (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l hsz)
-        hp
-        (let* ((r (fx+ l 1))
-               (vl (i32-vec-ref hp l)) (rl (i32-vec-ref o2r vl))
-               (best-c (if (and (fx< r hsz) (fx> (i32-vec-ref o2r (i32-vec-ref hp r)) rl)) r l))
-               (vi (i32-vec-ref hp i)) (vb (i32-vec-ref hp best-c)))
-          (if (fx>= (i32-vec-ref o2r vi) (i32-vec-ref o2r vb))
-            hp
-            (heap-sift-down! (i32-vec-set (i32-vec-set hp i vb) best-c vi) best-c hsz o2r))))))
-
-  ;; Heapify `hp[0..hsz)` bottom-up from `i` down to `0` (100% tail-recursive).
-  (def- heap-build! ((hp !i32-vec) (i i64) (hsz i64) (o2r i32-vec)) -> !i32-vec
-    (if (fx< i 0) hp (heap-build! (heap-sift-down! hp i hsz o2r) (fx- i 1) hsz o2r)))
-
-  ;; Stream `pords[i..hi)` into max-heap `hp[0..hsz)` keeping the `hsz` smallest `o2r[ord]` values (O(1) reject!).
-  (def- heap-scan-top! ((pords i32-vec) (i i64) (hi i64) (hp !i32-vec) (hsz i64) (o2r i32-vec)) -> !i32-vec
-    (if (fx>= i hi)
-      hp
-      (let* ((ord (i32-vec-ref pords i))
-             (top-r (i32-vec-ref o2r (i32-vec-ref hp 0))))
-        (if (fx>= (i32-vec-ref o2r ord) top-r)
-          (heap-scan-top! pords (fx+ i 1) hi hp hsz o2r)
-          (heap-scan-top! pords (fx+ i 1) hi (heap-sift-down! (i32-vec-set hp 0 ord) 0 hsz o2r) hsz o2r)))))
-
-  ;; Heapsort max-heap `hp[0..hsz)` in-place into ascending `o2r[ord]` order (100% tail-recursive).
-  (def- heap-sort-asc! ((hp !i32-vec) (end i64) (o2r i32-vec)) -> !i32-vec
-    (if (fx<= end 1)
-      hp
-      (let* ((last (fx- end 1))
-             (v0 (i32-vec-ref hp 0)) (vl (i32-vec-ref hp last))
-             ((hp1 !i32-vec) (heap-sift-down! (i32-vec-set (i32-vec-set hp 0 vl) last v0) 0 last o2r)))
-        (heap-sort-asc! hp1 last o2r))))
-
   ;; Copy `pords[lo..lo+n)` into `dst[0..n)` (100% tail-recursive).
   (def- copy-slice-to-0! ((src i32-vec) (lo i64) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n) dst (copy-slice-to-0! src lo (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src (fx+ lo i))))))
@@ -966,9 +931,9 @@
       (let* ((lo (i32-vec-ref p12-poff p)) (hi (i32-vec-ref p12-poff (fx+ p 1)))
              (tlo (i32-vec-ref p12-toff p)) (tc (fx- (i32-vec-ref p12-toff (fx+ p 1)) tlo))
              ((hp0 !i32-vec) (copy-slice-to-0! p12-pords lo 0 tc (i32-vec-make tc 0)))
-             ((hp1 !i32-vec) (heap-build! hp0 (fx- (fxshr tc 1) 1) tc o2r))
-             ((hp2 !i32-vec) (if (fx> (fx- hi lo) tc) (heap-scan-top! p12-pords (fx+ lo tc) hi hp1 tc o2r) hp1))
-             (hp3 (heap-sort-asc! hp2 tc o2r))
+             ((hp1 !i32-vec) (su/heap-build! hp0 (fx- (fxshr tc 1) 1) tc o2r))
+             ((hp2 !i32-vec) (if (fx> (fx- hi lo) tc) (su/heap-scan-top! p12-pords (fx+ lo tc) hi hp1 tc o2r) hp1))
+             (hp3 (su/heap-sort-asc! hp2 tc o2r))
              ((tords1 !i32-vec) (copy-i32-at hp3 0 tc tords tlo)))
         (build-top200-heap-loop (fx+ p 1) np12 p12-poff p12-pords p12-toff o2r tords1))))
 
@@ -1092,6 +1057,7 @@
       (if (not (fx= err 0)) (res/Err err) (cseg-finish-from-pass1 seg-id nf rk-has rk-col rk-desc nd db p1r))))
 
   ;; Streaming Pass 1 loop (`nf <= 2`): invokes `next-doc(ord, st)` one doc at a time (zero full-corpus batch!).
+  ;; Returns sentinel error 3 if any TF >= 16384 or non-ascending/duplicate PK requires general fallback.
   (def- build-pass1-stream ((nd i64) (st i64) (next-doc (fn (i64 i64) (pair i64 (pair i64 (vec dbt/DbVal)))))
                             (has-prev bool) (prev-pk i64) (cur-ks (list str)) (cur-tm2 (map str i64))
                             (ord i64) (col-idxs i32-vec) (nf i64) (rk-has bool) (rk-col i64)
@@ -1101,58 +1067,72 @@
                             (tids-v !i32-vec) (tfp-v !i32-vec) (tot i64)) -> (values i64 DocBufs Pass1Res)
     (cond
       ((not (null cur-ks))
-       (let* ((w (car cur-ks)) (has-w (has t2id w)) (tid (if has-w (get t2id w) nt))
-              (nt1 (if has-w nt (fx+ nt 1))) ((t2id1 (!map str i64)) (if has-w t2id (put t2id w tid)))
-              (trev1 (if has-w trev (cons w trev)))
-              ((tdf0 !i32-vec) (ensure-i32-cap! tdf tid))
-              ((tdf1 !i32-vec) (i32-vec-set tdf0 tid (fx+ (i32-vec-ref tdf0 tid) 1)))
-              (v2 (get cur-tm2 w)) (tf0 (fxand v2 16777215)) (tf1 (fxshr v2 24))
-              (fm (fxor (if (fx> tf0 0) 1 0) (if (fx> tf1 0) 2 0)))
-              (pk-tf (fxor (fxshl fm 28) (fxor (fxshl tf1 14) tf0)))
-              ((tids1 !i32-vec) (i32-vec-set (ensure-i32-cap! tids-v tot) tot tid))
-              ((tfp1 !i32-vec) (i32-vec-set (ensure-i32-cap! tfp-v tot) tot pk-tf))
-              (tot1 (fx+ tot 1)) (nxt-ks (cdr cur-ks))
-              ((dto1 !i32-vec) (if (null nxt-ks) (i32-vec-set dto ord tot1) dto)))
-         (build-pass1-stream nd st next-doc has-prev prev-pk nxt-ks cur-tm2 ord col-idxs nf rk-has rk-col
-                             pks hr rv norms dsums dto1 sums mdl t2id1 trev1 nt1 tdf1 tids1 tfp1 tot1)))
+       (let* ((w (car cur-ks)) (v2 (get cur-tm2 w)) (tf0 (fxand v2 16777215)) (tf1 (fxshr v2 24)))
+         (if (or (fx>= tf0 16384) (fx>= tf1 16384))
+           (values 3 (make-docbufs pks hr rv norms dsums dto sums mdl)
+                   (make-pass1res trev nt tdf (i32-vec-make 0 0) (i32-vec-make 0 0) tot t nil))
+           (let* ((has-w (has t2id w)) (tid (if has-w (get t2id w) nt))
+                  (nt1 (if has-w nt (fx+ nt 1))) ((t2id1 (!map str i64)) (if has-w t2id (put t2id w tid)))
+                  (trev1 (if has-w trev (cons w trev)))
+                  ((tdf0 !i32-vec) (ensure-i32-cap! tdf tid))
+                  ((tdf1 !i32-vec) (i32-vec-set tdf0 tid (fx+ (i32-vec-ref tdf0 tid) 1)))
+                  (fm (fxor (if (fx> tf0 0) 1 0) (if (fx> tf1 0) 2 0)))
+                  (pk-tf (fxor (fxshl fm 28) (fxor (fxshl tf1 14) tf0)))
+                  ((tids1 !i32-vec) (i32-vec-set (ensure-i32-cap! tids-v tot) tot tid))
+                  ((tfp1 !i32-vec) (i32-vec-set (ensure-i32-cap! tfp-v tot) tot pk-tf))
+                  (tot1 (fx+ tot 1)) (nxt-ks (cdr cur-ks))
+                  ((dto1 !i32-vec) (if (null nxt-ks) (i32-vec-set dto ord tot1) dto)))
+             (build-pass1-stream nd st next-doc has-prev prev-pk nxt-ks cur-tm2 ord col-idxs nf rk-has rk-col
+                                 pks hr rv norms dsums dto1 sums mdl t2id1 trev1 nt1 tdf1 tids1 tfp1 tot1)))))
       ((fx>= ord nd)
        (values 0 (make-docbufs pks hr rv norms dsums dto sums mdl) (make-pass1res trev nt tdf tids-v tfp-v tot t nil)))
       (t
        (let* ((res0 (next-doc ord st)) (st1 (car res0)) (pr (cdr res0)) (pk (car pr)) (row (cdr pr)))
-         (bind (rk-ok has-r rval) (extract-rank row rk-has rk-col)
-           (if (or (and has-prev (fx<= pk prev-pk)) (not rk-ok))
-             (values 1 (make-docbufs pks hr rv norms dsums dto sums mdl)
-                     (make-pass1res trev nt tdf (i32-vec-make 0 0) (i32-vec-make 0 0) tot t nil))
-             (bind (terr dnorms dsum tm2) (tok-doc-fields-2 row col-idxs 0 nf (vec-make nf 0) 0 (map))
-               (if (not (fx= terr 0))
-                 (values terr (make-docbufs pks hr rv norms dsums dto sums mdl)
-                         (make-pass1res trev nt tdf (i32-vec-make 0 0) (i32-vec-make 0 0) tot t nil))
-                 (let* (((pks1 !i64-vec) (i64-vec-set pks ord pk))
-                        ((hr1 !u8-vec) (u8-vec-set hr ord (if has-r 1 0)))
-                        ((rv1 !i64-vec) (i64-vec-set rv ord rval))
-                        ((norms1 !u8-vec) (write-doc-norms! dnorms (fx* ord nf) 0 nf norms))
-                        ((dsums1 !i32-vec) (i32-vec-set dsums ord dsum))
-                        ((sums1 !i64-vec) (add-doc-sums! dnorms 0 nf sums))
-                        ((mdl1 !i32-vec) (min-doc-mdl! dnorms 0 nf mdl))
-                        (ks (map-keys tm2)) (ord1 (fx+ ord 1))
-                        ((dto1 !i32-vec) (if (null ks) (i32-vec-set dto ord1 tot) dto)))
-                   (build-pass1-stream nd st1 next-doc t pk ks tm2 ord1 col-idxs nf rk-has rk-col
-                                       pks1 hr1 rv1 norms1 dsums1 dto1 sums1 mdl1
-                                       t2id trev nt tdf tids-v tfp-v tot))))))))))
+         (if (and has-prev (fx<= pk prev-pk))
+           (values 3 (make-docbufs pks hr rv norms dsums dto sums mdl)
+                   (make-pass1res trev nt tdf (i32-vec-make 0 0) (i32-vec-make 0 0) tot t nil))
+           (bind (rk-ok has-r rval) (extract-rank row rk-has rk-col)
+             (if (not rk-ok)
+               (values 1 (make-docbufs pks hr rv norms dsums dto sums mdl)
+                       (make-pass1res trev nt tdf (i32-vec-make 0 0) (i32-vec-make 0 0) tot t nil))
+               (bind (terr dnorms dsum tm2) (tok-doc-fields-2 row col-idxs 0 nf (vec-make nf 0) 0 (map))
+                 (if (not (fx= terr 0))
+                   (values terr (make-docbufs pks hr rv norms dsums dto sums mdl)
+                           (make-pass1res trev nt tdf (i32-vec-make 0 0) (i32-vec-make 0 0) tot t nil))
+                   (let* (((pks1 !i64-vec) (i64-vec-set pks ord pk))
+                          ((hr1 !u8-vec) (u8-vec-set hr ord (if has-r 1 0)))
+                          ((rv1 !i64-vec) (i64-vec-set rv ord rval))
+                          ((norms1 !u8-vec) (write-doc-norms! dnorms (fx* ord nf) 0 nf norms))
+                          ((dsums1 !i32-vec) (i32-vec-set dsums ord dsum))
+                          ((sums1 !i64-vec) (add-doc-sums! dnorms 0 nf sums))
+                          ((mdl1 !i32-vec) (min-doc-mdl! dnorms 0 nf mdl))
+                          (ks (map-keys tm2)) (ord1 (fx+ ord 1))
+                          ((dto1 !i32-vec) (if (null ks) (i32-vec-set dto ord1 tot) dto)))
+                     (build-pass1-stream nd st1 next-doc t pk ks tm2 ord1 col-idxs nf rk-has rk-col
+                                         pks1 hr1 rv1 norms1 dsums1 dto1 sums1 mdl1
+                                         t2id trev nt tdf tids-v tfp-v tot)))))))))))
 
-  ;; Build a complete `CompactSeg` + `field-len-sums` by streaming `nd` ascending-PK docs via `next-doc(ord, st)`.
+  ;; Build a complete `CompactSeg` + `field-len-sums` by streaming `nd` docs via `next-doc(ord, st)`;
+  ;; falls back cleanly to `cseg-build-from-rows` for `nf > 2`, `tf >= 16384`, or duplicate/unsorted PKs.
   (def cseg-build-from-stream ((seg-id i64) (nf i64) (col-idxs i32-vec) (rk-has bool) (rk-col i64)
                                (rk-desc bool) (nd i64) (st0 i64)
                                (next-doc (fn (i64 i64) (pair i64 (pair i64 (vec dbt/DbVal))))))
       -> (res/Result (pair CompactSeg (vec i64)) i64)
-    (let ((est-p (let ((e (fx* nd 46))) (if (fx< e 1024) 1024 e))))
-      (bind (err db p1r)
-            (build-pass1-stream nd st0 next-doc nil 0 nil (map) 0 col-idxs nf rk-has rk-col
-                                (i64-vec-make nd 0) (u8-vec-make nd 0) (i64-vec-make nd 0)
-                                (u8-vec-make (fx* nd nf) 0) (i32-vec-make nd 0) (i32-vec-make (fx+ nd 1) 0)
-                                (i64-vec-make nf 0) (i32-vec-make nf 16777216) (map) nil 0 (i32-vec-make 4096 0)
-                                (i32-vec-make est-p 0) (i32-vec-make est-p 0) 0)
-        (if (not (fx= err 0)) (res/Err err) (cseg-finish-from-pass1 seg-id nf rk-has rk-col rk-desc nd db p1r)))))
+    (if (fx> nf 2)
+      (cseg-build-from-rows seg-id nf col-idxs rk-has rk-col rk-desc (su/collect-stream-rows nd st0 next-doc 0 nil))
+      (let ((est-p (let ((e (fx* nd 46))) (if (fx< e 1024) 1024 e))))
+        (bind (err db p1r)
+              (build-pass1-stream nd st0 next-doc nil 0 nil (map) 0 col-idxs nf rk-has rk-col
+                                  (i64-vec-make nd 0) (u8-vec-make nd 0) (i64-vec-make nd 0)
+                                  (u8-vec-make (fx* nd nf) 0) (i32-vec-make nd 0) (i32-vec-make (fx+ nd 1) 0)
+                                  (i64-vec-make nf 0) (i32-vec-make nf 16777216) (map) nil 0 (i32-vec-make 4096 0)
+                                  (i32-vec-make est-p 0) (i32-vec-make est-p 0) 0)
+          (cond
+            ((fx= err 3)
+             (cseg-build-from-rows seg-id nf col-idxs rk-has rk-col rk-desc
+                                   (su/collect-stream-rows nd st0 next-doc 0 nil)))
+            ((not (fx= err 0)) (res/Err err))
+            (t (cseg-finish-from-pass1 seg-id nf rk-has rk-col rk-desc nd db p1r)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fast Unboxed Match-Set Query Kernels (W2 `m12` & `m3` p99 -> < 0.15 ms!)

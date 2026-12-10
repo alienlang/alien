@@ -17,7 +17,7 @@
 (module db_mobile.query
   (export QRY-MAX-PRED-DEPTH QRY-MAX-IN-ITEMS QRY-MAX-SORT-KEYS QRY-MAX-AGG-OPS QRY-MAX-PROJ-COLS
     QRY-DEFAULT-WORK QRY-DEFAULT-HEAP QRY-DEFAULT-ROWS
-    QryErr QryBadArg QryNotFound QryBadPlan QryNumericRange QryWorkLimit QrySnapshotChanged
+    QryErr QryBadArg QryNotFound QryBadPlan QryNumericRange QryWorkLimit QrySnapshotChanged QryBadPayload
     qry-err-msg qry-err-code
     SnapId make-snapid snapid-handle-id snapid-lsn snapid-eq
     QryBudget make-qrybudget qrybudget-max-work qrybudget-max-heap qrybudget-max-rows qry-default-budget
@@ -87,7 +87,8 @@
     (QryBadPlan)
     (QryNumericRange)
     (QryWorkLimit)
-    (QrySnapshotChanged))
+    (QrySnapshotChanged)
+    (QryBadPayload))
 
   ;; Constant error text (no value is formatted).
   (def qry-err-msg ((e QryErr)) -> str
@@ -97,13 +98,14 @@
       ((QryBadPlan) "admq: invalid query plan or predicate")
       ((QryNumericRange) "admq: numeric-range")
       ((QryWorkLimit) "admq: query-work-limit")
-      ((QrySnapshotChanged) "admq: snapshot-changed")))
+      ((QrySnapshotChanged) "admq: snapshot-changed")
+      ((QryBadPayload) "admq: corrupt or invalid row segment payload")))
 
-  ;; Stable integer code (1..6) for a query error.
+  ;; Stable integer code (1..7) for a query error.
   (def qry-err-code ((e QryErr)) -> i64
     (match e
       ((QryBadArg) 1) ((QryNotFound) 2) ((QryBadPlan) 3) ((QryNumericRange) 4)
-      ((QryWorkLimit) 5) ((QrySnapshotChanged) 6)))
+      ((QryWorkLimit) 5) ((QrySnapshotChanged) 6) ((QryBadPayload) 7)))
 
   ;; Snapshot incarnation identity binding offset-paginated cursors to exact (handle-id, lsn).
   (struct SnapId (handle-id i64) (lsn i64))
@@ -566,12 +568,19 @@
           (filter-rows-loop (cdr rs) p (cons r acc))
           (filter-rows-loop (cdr rs) p acc)))))
 
-  ;; Execute RowSegView-backed AccPkRange merging segment + delta + tombstones in O(log N + K) without full decode.
+  ;; Execute RowSegView-backed AccPkRange merging segment + delta + tombstones in O(log N + K) without full decode,
+  ;; precharging delta-key filter/sort work+heap and bounding/charging every visited tombstoned segment row.
   (def- run-seg-pk-range ((ts en/TableSnap) (lo i64) (hi i64) (pred QPred) (pred-w i64) (sort-w i64)
                           (row-mem i64) (extra-w-per-row i64) (extra-w-fixed i64) (extra-h-per-row i64)
                           (extra-h-fixed i64) (b QryBudget))
       -> (res/Result (pair (list dbt/DbRow) (pair i64 i64)) QryErr)
     (let* ((rc (en/tablesnap-row-count ts))
+           (dlen (map-len (en/tablesnap-delta-rows ts)))
+           (lg-d (ceil-log2 (if (fx> dlen 1) dlen 1) 1))
+           (dk-trav-w (cd/mul-u60 dlen (QRY-MIN-COL-WIDTH)))
+           (dk-sort-w (cd/mul-u60 (cd/mul-u60 dlen lg-d) (QRY-MIN-COL-WIDTH)))
+           (dk-w (if (or (fx< dk-trav-w 0) (fx< dk-sort-w 0)) -1 (cd/add-u60 dk-trav-w dk-sort-w)))
+           (dk-h (cd/mul-u60 dlen (QRY-KEY-CELL-HEAP)))
            (cap (qrybudget-max-rows b))
            (probe-n (if (fx<= rc cap) rc (fx+ cap 1)))
            (span (narrow-span-or-neg lo hi probe-n))
@@ -582,21 +591,29 @@
            (scan-w (if (fx< per-w 0) -1 (cd/mul-u60 est-n per-w)))
            (s-w (if (fx= sort-w 0) 0 (cd/mul-u60 (cd/mul-u60 est-n lg-n) sort-w)))
            (w1 (if (or (fx< scan-w 0) (fx< s-w 0)) -1 (cd/add-u60 scan-w s-w)))
-           (tot-w (if (fx< w1 0) -1 (cd/add-u60 w1 extra-w-fixed)))
+           (w2 (if (or (fx< w1 0) (fx< dk-w 0)) -1 (cd/add-u60 w1 dk-w)))
+           (tot-w (if (fx< w2 0) -1 (cd/add-u60 w2 extra-w-fixed)))
            (per-h (cd/add-u60 row-mem extra-h-per-row))
            (rows-h (if (fx< per-h 0) -1 (cd/mul-u60 est-n per-h)))
-           (tot-h (if (fx< rows-h 0) -1 (cd/add-u60 rows-h extra-h-fixed))))
+           (h1 (if (or (fx< rows-h 0) (fx< dk-h 0)) -1 (cd/add-u60 rows-h dk-h)))
+           (tot-h (if (fx< h1 0) -1 (cd/add-u60 h1 extra-h-fixed))))
       (cond
         ((or (fx< tot-w 0) (fx> tot-w (qrybudget-max-work b))) (res/Err (QryWorkLimit)))
         ((or (fx< tot-h 0) (fx> tot-h (qrybudget-max-heap b))) (res/Err (QryWorkLimit)))
-        (t (let ((tid (dbt/tableschema-id (val/mobiletable-schema (en/tablesnap-table ts)))))
-             (match (rsv/row-seg-range-overlay (en/tablesnap-seg-view ts) tid (en/tablesnap-delta-rows ts)
-                                               (en/tablesnap-tombstones ts) lo hi probe-n)
-               ((res/Err _) (res/Err (QryBadPlan)))
-               ((res/Ok rs)
-                (if (fx> (len rs) cap)
-                  (res/Err (QryWorkLimit))
-                  (res/Ok (cons (filter-rows-loop rs pred nil) (cons tot-w tot-h)))))))))))
+        (t (let* ((tid (dbt/tableschema-id (val/mobiletable-schema (en/tablesnap-table ts))))
+                  (max-skips (fx/ (fx- (qrybudget-max-work b) tot-w) (QRY-MIN-COL-WIDTH))))
+             (match (rsv/row-seg-range-overlay-budgeted (en/tablesnap-seg-view ts) tid (en/tablesnap-delta-rows ts)
+                                                        (en/tablesnap-tombstones ts) lo hi probe-n max-skips)
+               ((res/Err _) (res/Err (QryBadPayload)))
+               ((res/Ok pr)
+                (let* ((rs (car pr)) (skips (cdr pr)))
+                  (if (fx< skips 0)
+                    (res/Err (QryWorkLimit))
+                    (let* ((tomb-w (cd/mul-u60 skips (QRY-MIN-COL-WIDTH)))
+                           (final-w (if (fx< tomb-w 0) -1 (cd/add-u60 tot-w tomb-w))))
+                      (if (or (fx< final-w 0) (fx> final-w (qrybudget-max-work b)) (fx> (len rs) cap))
+                        (res/Err (QryWorkLimit))
+                        (res/Ok (cons (filter-rows-loop rs pred nil) (cons final-w tot-h))))))))))))))
 
   ;; Execute access path + filter with FULL conservative precharging BEFORE touching `(map-keys rmap)` or scanning:
   ;; - AccPk uses O(1)/O(log N) tablesnap-get-row (zero full-table decode on RowSegView).
@@ -623,7 +640,7 @@
                ((or (fx< w-tot 0) (fx> w-tot (qrybudget-max-work b))) (res/Err (QryWorkLimit)))
                ((or (fx< h-tot 0) (fx> h-tot (qrybudget-max-heap b))) (res/Err (QryWorkLimit)))
                (t (match (en/tablesnap-get-row ts pk)
-                    ((res/Err _) (res/Err (QryBadPlan)))
+                    ((res/Err _) (res/Err (QryBadPayload)))
                     ((res/Ok r)
                      (if (null r)
                        (res/Ok (cons nil (cons w-tot h-tot)))
@@ -703,9 +720,11 @@
                (cond
                  ((or (fx< tot-w 0) (fx> tot-w (qrybudget-max-work b))) (res/Err (QryWorkLimit)))
                  ((or (fx< tot-h 0) (fx> tot-h (qrybudget-max-heap b))) (res/Err (QryWorkLimit)))
-                 (t (let* ((rmap (en/tablesnap-rows ts))
-                           (pks (sort-i64-fast (map-keys rmap))))
-                      (res/Ok (cons (filter-pks-loop pks rmap pred nil) (cons tot-w tot-h)))))))))))))
+                 (t (match (en/tablesnap-rows-checked ts)
+                      ((res/Err _) (res/Err (QryBadPayload)))
+                      ((res/Ok rmap)
+                       (let ((pks (sort-i64-fast (map-keys rmap))))
+                         (res/Ok (cons (filter-pks-loop pks rmap pred nil) (cons tot-w tot-h)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; O(n log n) Tail-Recursive Bottom-Up Merge Sort, Projection & Pagination
