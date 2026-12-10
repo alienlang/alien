@@ -13,11 +13,11 @@
   <rect x="16.0" y="95.5" width="207.3" height="7.5" rx="3.5" fill="#2dd4bf"/>
   <rect x="16.0" y="105.0" width="294.3" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="132.5" font-size="14.5" font-weight="700" fill="#f0f6fc">DCN-V2 L4 BF16</text>
-  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">87.7</tspan> vs <tspan font-weight="600" fill="#fbbf24">80.9 us</tspan></text>
+  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">87.6</tspan> vs <tspan font-weight="600" fill="#fbbf24">81.6 us</tspan></text>
   <rect x="16.0" y="139.0" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
   <rect x="16.0" y="148.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
-  <rect x="16.0" y="139.0" width="81.9" height="7.5" rx="3.5" fill="#2dd4bf"/>
-  <rect x="16.0" y="148.5" width="75.6" height="7.5" rx="3.5" fill="#fbbf24"/>
+  <rect x="16.0" y="139.0" width="81.8" height="7.5" rx="3.5" fill="#2dd4bf"/>
+  <rect x="16.0" y="148.5" width="76.2" height="7.5" rx="3.5" fill="#fbbf24"/>
   <text x="16.0" y="176.0" font-size="14.5" font-weight="700" fill="#f0f6fc">MMoE E8 T4 BF16</text>
   <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">251.7</tspan> vs <tspan font-weight="600" fill="#fbbf24">237.9 us</tspan></text>
   <rect x="16.0" y="182.5" width="354.0" height="7.5" rx="3.5" fill="#21262d"/>
