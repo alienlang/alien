@@ -2,22 +2,29 @@
 ;;; tests/run_os_bpk_spine_test.aln -- Wave M3 Live Cross-Subsystem Spine & Native build/alien-pkg Suite
 ;;;
 ;;; Certifies end-to-end live integration across the AlienOS boot/package/keystore spine:
-;;;   S1: AlienFS + Keystore live bridge (lib/os_keystore_fs_bridge.aln): anchored flash-typed-mount in sync (gen=1).
-;;;   S2: Live 4-step atomic AOSK table rewrite (gen=1 -> gen=2: prepare -> flash write -> commit) & remount.
-;;;   S3: Live crash-cut after prepare + flash write before commit -> reboot flash-typed-mount Root 23 roll-forward!
-;;;   S4: Rollback attack (stale gen=1 media vs gen=3 HW NV) latches ERR_CORRUPT + Phase-2 factory-reset genesis UUID.
-;;;   S5: Desktop Shell + os_init live bridge (lib/os_init_ui_bridge.aln): ui_sys_confirm_request (dom=2 allowed,
-;;;       non-dom=2 refused ERR_RIGHTS), user approval -> P8 receipt-burn bound to live target + double-burn/tamper denial.
-;;;   S6: Live AOSD1 companion policy wire decode (os_boot_policy_wire) + X19-M7/Z19-M3 decoder-job digest binding.
-;;;   S7: Live 2-module T3-Wasm boot-to-desktop chain in Node.js (bpk_wasm.wasm verified boot -> 64-hex handoff ->
-;;;       desktop_wasm.wasm os_k_boot; verifies pre-boot handoff refusal & short-nonce rejection).
-;;;   S8: Live compiled native build/alien-pkg CLI E2E (anchors -> build -> sign -> verify -> inspect + tamper denial).
+;;;   S1: AlienFS + Keystore live bridge (lib/os_keystore_fs_bridge.aln): anchored flash-typed-mount in sync (gen=1),
+;;;       verifying mount mode, plus BE-ST-INDET freeze-latch propagation (never dropped across snapshot/mount).
+;;;   S2: Live 4-step atomic AOSK table rewrite (gen=1 -> gen=2: prepare -> flash write -> commit) & remount,
+;;;       plus media-write failure returning BOOT-ERR-CLEAN (ERR_IO) with in-flight cleared (never masked as BOOT-OK).
+;;;   S3: Live crash-cut via ks-fs-aosk-prepare-write -> reboot flash-typed-mount Root 23 roll-forward (verdict=1, gen=3).
+;;;   S4: Rollback attack (stale gen=1 media vs gen=3 HW NV) latches ERR_CORRUPT; Phase-2 genesis UNMATCHED derives
+;;;       fresh wipe-epoch store_uuid & commits NV; Phase-2 genesis MATCHED keeps anchor WITHOUT calling write-media-fn.
+;;;   S5: Desktop Shell + os_init live bridge (lib/os_init_ui_bridge.aln): ui_sys_confirm_request (kernel Principal,
+;;;       dom=2 allowed, non-dom=2 refused ERR_RIGHTS), full caller-driven P8 present->confirm->decide->receipt-burn
+;;;       ceremony with positive control on req #2, double-burn refusal & exact target-mismatch refusal on req #3.
+;;;   S6: Live canonical AOSD1 companion decode (os_ui_profiles -> os_boot_policy_wire) + real X19-M7/Z19-M3 dom=17
+;;;       mod_cid binding: accepts matching dom=17 mod_cid, rejects wrong dom=17 mod_cid, missing dom=17 & missing dom=14.
+;;;   S7: Live 2-module T3-Wasm boot-to-desktop handoff in Node.js (bpk_wasm.wasm verified boot -> pinned 64-hex
+;;;       boot measurement + Wasm allocator + ABI edge checks + fresh random host_nonce -> desktop_wasm.wasm os_k_boot).
+;;;   S8: Live compiled native build/alien-pkg CLI E2E: anchors -> build -> release -> verify (PASS) -> 1-bit signature
+;;;       flip inside AOSSLOT1 SigBlock -> verify (FAIL).
 
 (import str :as s)
 (import sh :as sh)
 (import result :as res)
 (import crypto :as c)
 (import crypto_safe :as cs)
+(import os_sys :as sys)
 (import os_boot_codec :as bc)
 (import os_boot_ctl :as ctl)
 (import os_boot_policy_wire :as pw)
@@ -35,6 +42,7 @@
 (import os_ui_profiles :as uprof)
 (import os_ui_svc_state :as uis)
 (import os_ui_svc_io :as uiio)
+(import os_input :as inp)
 (import os_consent :as con)
 
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
@@ -113,7 +121,6 @@
   (let ((erased (raw/flash-dev-sim-tamper d blk 0 (s/repeat (bytes-byte 255) 4096))))
     (raw/flash-dev-sim-tamper erased blk 0 (sp-keytable gen hwm))))
 
-;; Build a valid Phase-2 factory-reset BootHandoff & B.13 Secret Page for ks-broker-init.
 (def- sp-phase2-handoff ((bidx i64) (ri-target i64) (ri-g0 i64)) -> (pair bc/BootHandoff str)
   (let* ((au (bc/bpk-aosu1-encode
                (bc/make-releasemanifest 1 2 1 1 1 1 1 1 4096 3 60000 0 (c/sha256 "K") 4096
@@ -161,39 +168,54 @@
          (dig2 (sp-cat-dig 2 1))
          (dig3 (sp-cat-dig 3 2))
          (cm1 (fsb/ks-fs-commit-fn u 1 dig1))
-         ;; Anchor initial gen=1 in hardware NV (slot 1, matching lib/os_keystore.aln)
          (sm1a (ksbe/beres-state ((ksbe/keystorebackend-fresh-prepare be) sm0 (ksbe/BE-WRITER-VENDOR) 1 cm1)))
          (sm1 (ksbe/beres-state ((ksbe/keystorebackend-fresh-commit be) sm1a (ksbe/BE-WRITER-VENDOR) 1 1 cm1)))
          (hws1 (res/ok-val (ks/ks-hw-init sm1 1 1 u)))
-         ;; S1: Live anchored flash-typed-mount in sync (gen=1)
+         ;; S1a: Live anchored flash-typed-mount in sync (gen=1, Row 2 maintenance-required mode==2 on genesis)
          (m1 (fsb/ks-fs-typed-mount be d1 (sp-prof t) hws1 (sp-codecs) t))
          (mr1 (cdr (cdr m1)))
+         ;; S1b: BE-ST-INDET on fresh-read MUST propagate sticky frozen=t into returned HwLockState!
+         (sm-ind (kssim/os-ks-sim-set-fault sm1 "fresh-read" -1 (kssim/SIM-FAULT-INDET-NOOP) -1))
+         (m-ind (fsb/ks-fs-typed-mount be d1 (sp-prof t) (res/ok-val (ks/ks-hw-init sm-ind 9 1 u)) (sp-codecs) t))
          (ok (chk (and (res/ok-p mr1)
+                       (fx= (raw/flashmountok-mode (res/ok-val mr1)) 2)
                        (raw/flashmountok-reconciled (res/ok-val mr1))
                        (not (raw/flashmountok-nv-wrote (res/ok-val mr1)))
-                       (fx= (raw/flashmountok-verdict (res/ok-val mr1)) 0))
-                  "S1: os_keystore_fs_bridge anchored flash-typed-mount in sync (gen=1, verdict=0)" t))
-         ;; S2: Live 4-step atomic AOSK rewrite (gen=1 -> gen=2: prepare -> write mirrors 2&3 -> commit) + remount
+                       (fx= (raw/flashmountok-verdict (res/ok-val mr1)) 0)
+                       (res/err-p (cdr (cdr m-ind)))
+                       (equal (raw/flashfailure-token (res/err-err (cdr (cdr m-ind)))) "ERR_STALE")
+                       (ks/hwlockstate-frozen (car (cdr m-ind))))
+                  "S1: os_keystore_fs_bridge anchored mount (mode=2, verdict=0) & BE-ST-INDET freeze latch propagation" t))
+         ;; S2a: Media-write failure MUST abort in-flight, clear reconciled, & return BOOT-ERR-CLEAN (ERR_IO), NEVER BOOT-OK!
          (hws1b (car (cdr m1)))
+         (step-fail (fsb/ks-fs-atomic-aosk-step be hws1b u 2 dig2 2 (car m1)
+                      (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice bool) (cons dev nil))))
+         (hws-after-fail (ks/bootoutcome-state (cdr step-fail)))
+         ;; Attempting another prepare without re-reconciling after abort MUST fail closed (ERR_STATE)!
+         (prep-after-abort (fsb/ks-fs-atomic-aosk-step be hws-after-fail u 2 dig2 2 (car m1)
+                             (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice bool) (cons dev t))))
+         ;; S2b: Live 4-step atomic AOSK rewrite (gen=1 -> gen=2: prepare -> write mirrors 2&3 -> commit) + remount
          (step2 (fsb/ks-fs-atomic-aosk-step be hws1b u 2 dig2 2 (car m1)
                   (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice bool)
-                    (cons (sp-write-aosk-mirror (sp-write-aosk-mirror dev 2 2 1) 3 2 1) t))
-                  nil))
+                    (cons (sp-write-aosk-mirror (sp-write-aosk-mirror dev 2 2 1) 3 2 1) t))))
          (d2-cut (res/ok-val (raw/flash-dev-power-cut (car step2))))
          (hws2 (ks/bootoutcome-state (cdr step2)))
          (m2 (fsb/ks-fs-typed-mount be d2-cut (sp-prof t) (res/ok-val (ks/ks-hw-init (ks/hwlockstate-be-state hws2) 2 1 u)) (sp-codecs) t))
          (mr2 (cdr (cdr m2)))
-         (ok (chk (and (fx= (ks/bootoutcome-variant (cdr step2)) (ks/BOOT-OK))
+         (ok (chk (and (fx= (ks/bootoutcome-variant (cdr step-fail)) (ks/BOOT-ERR-CLEAN))
+                       (s/contains (ks/bootoutcome-err (cdr step-fail)) "ERR_IO")
+                       (not (ks/hwlockstate-in-flight hws-after-fail))
+                       (fx= (ks/bootoutcome-variant (cdr prep-after-abort)) (ks/BOOT-ERR-CLEAN))
+                       (fx= (ks/bootoutcome-variant (cdr step2)) (ks/BOOT-OK))
                        (res/ok-p mr2)
                        (raw/flashmountok-reconciled (res/ok-val mr2))
                        (not (raw/flashmountok-nv-wrote (res/ok-val mr2)))
                        (fx= (raw/flashmountok-verdict (res/ok-val mr2)) 0))
-                  "S2: 4-step atomic AOSK update (gen=1 -> gen=2) & clean reboot remount" ok))
-         ;; S3: Power cut AFTER prepare + mirror B write BEFORE commit (gen=2 -> gen=3) -> reboot Root 23 roll-forward!
-         (step3 (fsb/ks-fs-atomic-aosk-step be (car (cdr m2)) u 3 dig3 3 (car m2)
+                  "S2: Media-write failure returns BOOT-ERR-CLEAN + requires re-reconcile; 4-step atomic AOSK (gen 1->2) & remount" ok))
+         ;; S3: Crash after ks-fs-aosk-prepare-write (gen=2 -> gen=3) -> reboot Root 23 roll-forward (verdict=1, nv-wrote=t, gen=3)!
+         (step3 (fsb/ks-fs-aosk-prepare-write be (car (cdr m2)) u 3 dig3 3 (car m2)
                   (lambda ((dev raw/FlashDevice)) -> (pair raw/FlashDevice bool)
-                    (cons (sp-write-aosk-mirror dev 3 3 2) t))
-                  t))
+                    (cons (sp-write-aosk-mirror dev 3 3 2) t))))
          (d3-cut (res/ok-val (raw/flash-dev-power-cut (car step3))))
          (sm3-pend (ks/hwlockstate-be-state (ks/bootoutcome-state (cdr step3))))
          (m3 (fsb/ks-fs-typed-mount be d3-cut (sp-prof t) (res/ok-val (ks/ks-hw-init sm3-pend 3 1 u)) (sp-codecs) t))
@@ -201,6 +223,7 @@
          (sm3-post (ks/hwlockstate-be-state (car (cdr m3))))
          (fr3 ((ksbe/keystorebackend-fresh-read be) sm3-post 1))
          (ok (chk (and (fx= (ks/bootoutcome-variant (cdr step3)) (ks/BOOT-OK))
+                       (ks/hwlockstate-in-flight (ks/bootoutcome-state (cdr step3)))
                        (res/ok-p mr3)
                        (raw/flashmountok-reconciled (res/ok-val mr3))
                        (raw/flashmountok-nv-wrote (res/ok-val mr3))
@@ -208,35 +231,75 @@
                        (fx= (ksbe/befreshres-status fr3) (ksbe/BE-ST-OK))
                        (fx= (ksbe/befresh-gen (ksbe/befreshres-fresh fr3)) 3))
                   "S3: Crash after prepare+media-write -> reboot flash-typed-mount Root 23 roll-forward (verdict=1, nv-wrote=t, gen=3)" ok))
-         ;; S4: Rollback attack (stale gen=1 flash vs gen=3 HW NV) latches ERR_CORRUPT + Phase-2 factory-reset genesis UUID!
+         ;; S4a: Rollback attack (stale gen=1 flash vs gen=3 HW NV) latches ERR_CORRUPT
          (m-rb (fsb/ks-fs-typed-mount be d1 (sp-prof t) (res/ok-val (ks/ks-hw-init sm3-post 4 1 u)) (sp-codecs) t))
          (mr-rb (cdr (cdr m-rb)))
+         ;; S4b: Phase-2 genesis UNMATCHED -> derives fresh wipe-epoch store_uuid, writes media & commits NV gen=4
          (gp2 (sp-phase2-handoff 5 1 3))
          (br-rst (res/ok-val (ks/ks-broker-init (car gp2) (cdr gp2) (ksbe/keystorebackend-caps be) 1)))
          (exp-new-uuid (bc/bpk-genesis-uuid (c/sha256 "M3-DEV-ID") 1 1))
          (g-init-dig (c/sha256 "M3-PHASE2-GENESIS-AOSK"))
          (g-step (fsb/ks-fs-phase2-genesis-step br-rst be (res/ok-val (ks/ks-hw-init sm3-post 5 1 exp-new-uuid))
-                   (ks/KS-GEN-VERDICT-UNMATCHED) nil g-init-dig "" (lambda ((_m str) (new-u str)) -> (pair str bool) (cons new-u t))))
-         (new-uuid (car g-step))
+                   (ks/KS-GEN-VERDICT-UNMATCHED) nil g-init-dig ""
+                   (lambda ((_m str) (new-u str) (gen i64) (_dg str)) -> (pair str bool)
+                     (cons (cat new-u ":" (str gen)) t))))
          (g-out (cdr g-step))
+         (sm4-post (ks/hwlockstate-be-state (ks/bootoutcome-state g-out)))
+         ;; S4c: Phase-2 genesis MATCHED (existing committed gen=4) -> MUST return BOOT-OK WITHOUT calling write-media-fn!
+         (g-match (fsb/ks-fs-phase2-genesis-step br-rst be (res/ok-val (ks/ks-hw-init sm4-post 5 1 exp-new-uuid))
+                    (ks/KS-GEN-VERDICT-MATCHED) (list (cons 4 g-init-dig)) (c/sha256 "SHOULD-NOT-WRITE") "UNTOUCHED"
+                    (lambda ((_m str) (_nu str) (_g i64) (_dg str)) -> (pair str bool) (cons "CLOBBERED" t))))
          (ok (chk (and (res/err-p mr-rb)
                        (equal (raw/flashfailure-token (res/err-err mr-rb)) "ERR_CORRUPT")
                        (raw/flash-dev-halted (car m-rb))
                        (fx= (ks/bootoutcome-variant g-out) (ks/BOOT-OK))
-                       (fx= (len new-uuid) 16)
-                       (not (equal new-uuid u))
-                       (equal new-uuid exp-new-uuid))
-                  "S4: Rollback attack latches ERR_CORRUPT; Phase-2 genesis derives fresh wipe-epoch store_uuid & commits NV" ok)))
+                       (equal (car g-step) (cat exp-new-uuid ":4"))
+                       (not (equal exp-new-uuid u))
+                       (fx= (ks/bootoutcome-variant (cdr g-match)) (ks/BOOT-OK))
+                       (equal (car g-match) "UNTOUCHED")
+                       (not (ks/hwlockstate-in-flight (ks/bootoutcome-state (cdr g-match)))))
+                  "S4: Rollback latches ERR_CORRUPT; Phase-2 UNMATCHED commits fresh UUID & MATCHED keeps media UNTOUCHED" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
-;; S5..S6: Live Desktop Shell <-> os_init / BootCommitSvc Bridge (os_init_ui_bridge)
+;; S5..S6: Live Desktop Shell <-> os_init Bridge (os_init_ui_bridge)
 ;; ---------------------------------------------------------------------------
 
-(def- drop-dom14 ((rs (list uprof/UiDomRow)) (acc (list uprof/UiDomRow))) -> (list uprof/UiDomRow)
+;; Test-only helper driving the 3 real Desktop Shell P8 steps with explicit test input evidence & distinct evidence-ids.
+(def- run-p8-ceremony ((kst uis/UiKernelState) (req-id i64) (ev-id i64) (t-base i64) (action-dig str)
+                       (tgt-a i64)) -> (pair uis/UiKernelState (res/Result i64 str))
+  (let* ((pres-us (fx* t-base 1000))
+         (s1 (uib/init-ui-present-confirm kst pres-us ev-id ev-id 1 1 action-dig t)))
+    (if (res/err-p (cdr s1)) (cons (car s1) (res/Err (res/err-err (cdr s1))))
+      (let* ((q0 (inp/os-input-quiet-new))
+             (e0 (inp/os-input-entry-new 0 1 1))
+             (kev (inp/make-uievent (inp/EV-KEY-DOWN) (fx+ pres-us 500000) 0 0 0 0 13 0 ""))
+             (s2 (uib/init-ui-confirm-input (car s1) 400000 1 1 t t kev (fx+ ev-id 4) 5000 q0 e0 t t
+                                            1 (fx+ ev-id 1) action-dig (fx+ t-base 500))))
+        (if (res/err-p (cdr s2)) (cons (car s2) (res/Err (res/err-err (cdr s2))))
+          (uib/init-ui-decide-and-burn (car s2) t t req-id 2 1 action-dig (con/SYSTGT-STAGING)
+                                       tgt-a 64 0 "" (fx+ t-base 600)))))))
+
+(def- drop-dom ((rs (list uprof/UiDomRow)) (drop-id i64) (acc (list uprof/UiDomRow))) -> (list uprof/UiDomRow)
   (if (null rs) (reverse acc)
     (let ((r (car rs)))
-      (drop-dom14 (cdr rs) (if (fx= (uprof/uidomrow-dom-id r) 14) acc (cons r acc))))))
+      (drop-dom (cdr rs) drop-id (if (fx= (uprof/uidomrow-dom-id r) drop-id) acc (cons r acc))))))
+
+;; Build canonical Desktop Shell AOSD1 with real dom=14 display AND dom=17 ui-decode bound to dec-mod-cid.
+(def- mk-aosd1-with-dom17 ((dec-mod-cid str) (inc-14 bool) (inc-17 bool)) -> str
+  (let* ((fb 4096000)
+         (di (lambda ((a str)) -> str (sha256 (cat "AOSD1-ICON-" a))))
+         (dm (lambda ((a str)) -> str (sha256 (cat "AOSD1-MOD-" a))))
+         (base (list (uprof/make-uidomrow 3 "alien-files" "AlienFiles" 3 0 1 0 0 1 4 0 0 8 fb 0 (funcall di "f") (funcall dm "f"))
+                     (uprof/make-uidomrow 5 "alien-browser" "AlienBrowser" 3 0 1 0 0 0 4 0 0 8 fb 1 (funcall di "b") (funcall dm "b"))
+                     (uprof/make-uidomrow 6 "alien-pic" "AlienPic" 3 0 1 0 3 0 5 27 0 8 fb 0 (funcall di "p") (funcall dm "p"))
+                     (uprof/make-uidomrow 11 "sec-inspector" "Inspector" 3 0 1 1 0 0 0 0 0 2 fb 0 (funcall di "i") (funcall dm "i"))))
+         (r14 (if inc-14 (list (uprof/make-uidomrow 14 "display" "AlienOS Display" 0 0 0 0 0 0 0 0 0 0 0 0 "" "")) nil))
+         (r16 (list (uprof/make-uidomrow 16 "media" "AlienOS Media" 2 0 0 0 0 6 0 0 0 2 fb 0 "" "")))
+         (r17 (if inc-17 (list (uprof/make-uidomrow 17 "system.ui-decode" "UI Decoder" 4 1 0 0 0 0 0 0 0 0 0 0 "" dec-mod-cid)) nil))
+         (rows (append base (append r14 (append r16 r17))))
+         (r (uprof/os-ui-aosd1-bytes (uprof/os-ui-prof-demo-params) rows (uprof/os-ui-prof-demo-ceils) (uprof/os-ui-prof-demo-platform))))
+    (if (res/ok-p r) (res/ok-val r) "")))
 
 (def- test-s5-s6-desktop-init-spine () -> bool !io
   (let* ((kst-b (res/ok-val (uiio/os-ui-svc-new 1 (uprof/os-ui-prof-demo-params) (uprof/os-ui-prof-demo-rows) nil t t t 1000)))
@@ -245,69 +308,70 @@
          (kst-u (res/ok-val (uiio/os-ui-svc-unlock-commit kst-lk t 1 1 7)))
          (sa-u (con/uiconsentledger-scanout (uis/uikernelstate-ledger kst-u)))
          (kst0 (res/ok-val (uiio/os-ui-svc-latch-neutral kst-u 7 (con/scanoutauthority-scanout-gen sa-u))))
-         ;; S5a: Non-os_init domains ("display" dom=14, "kernel" dom=1) MUST be refused ERR_RIGHTS on ui_sys_confirm_request!
-         (bad14 (uib/init-ui-request-confirm kst0 "display" 1 (con/CONSENT-INSTALL) 77))
-         (bad64 (uib/init-ui-request-confirm kst0 "kernel" 1 (con/CONSENT-INSTALL) 77))
-         ;; S5b: os_init ("init", dom=2) succeeds and opens a system confirmation request
-         (good2 (uib/init-ui-request-confirm kst0 "init" 1 (con/CONSENT-INSTALL) 77))
-         (kst1 (car good2))
-         (out2 (cdr good2))
-         (cid (if (and (fx= (uis/uioutcome-kind out2) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload out2)))
-                  (get (uis/uioutcome-payload out2) "consent_id") -1))
-         (act-dig (sha256 "SYS|77"))
-         ;; S5c: User approves & kernel executes P8 receipt-burn bound to live target (sys_req_id=77, SYSTGT-STAGING, 77, 64, 0, "")
-         (ab (uib/init-ui-approve-and-burn kst1 77 2 1 act-dig (con/SYSTGT-STAGING) 77 64 0 "" 1050))
-         (kst2 (car ab))
-         (rid (if (res/ok-p (cdr ab)) (res/ok-val (cdr ab)) -1))
-         ;; S5d: Replaying / double-burning the same receipt MUST fail closed!
-         (re-burn (con/os-consent-receipt-burn (uis/uikernelstate-ledger kst2) rid 77 2 1 act-dig (con/SYSTGT-STAGING) 77 64 0 "" 1750))
-         ;; S5e: Burning with tampered target id (89 != 88) on a fresh request MUST fail closed!
-         (good2b (uib/init-ui-request-confirm kst2 "init" 1 (con/CONSENT-INSTALL) 88))
-         (kst3 (car good2b))
-         (cid2 (if (and (fx= (uis/uioutcome-kind (cdr good2b)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good2b))))
-                   (get (uis/uioutcome-payload (cdr good2b)) "consent_id") -1))
-         (bad-tgt (uib/init-ui-approve-and-burn kst3 88 2 1 (sha256 "SYS|88") (con/SYSTGT-STAGING) 89 64 0 "" 1800))
-         (ok (chk (and (not (fx= (uis/uioutcome-kind (cdr bad14)) (uis/UI-OUT-OK)))
-                       (s/contains (uis/uioutcome-status (cdr bad14)) "ERR_RIGHTS")
-                       (not (fx= (uis/uioutcome-kind (cdr bad64)) (uis/UI-OUT-OK)))
-                       (s/contains (uis/uioutcome-status (cdr bad64)) "ERR_RIGHTS")
-                       (fx= (uis/uioutcome-kind out2) (uis/UI-OUT-OK)) (fx> cid 0)
-                       (res/ok-p (cdr ab)) (fx> rid 0)
+         (p-disp (sys/make-principal 1 "display" 1))
+         (p-kern (sys/make-principal 1 "kernel" 1))
+         (p-init (sys/make-principal 1 "init" 1))
+         ;; S5a: Non-os_init principals MUST be refused ERR_RIGHTS on ui_sys_confirm_request!
+         (bad14 (uib/init-ui-request-confirm kst0 p-disp (con/CONSENT-INSTALL) 77))
+         (bad1 (uib/init-ui-request-confirm kst0 p-kern (con/CONSENT-INSTALL) 77))
+         ;; S5b: os_init ("init", dom=2) opens req #1 (77), drives real 3-step P8 ceremony & burns single-use receipt
+         (good1 (uib/init-ui-request-confirm kst0 p-init (con/CONSENT-INSTALL) 77))
+         (cid1 (if (and (fx= (uis/uioutcome-kind (cdr good1)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good1))))
+                   (get (uis/uioutcome-payload (cdr good1)) "consent_id") -1))
+         (ab1 (run-p8-ceremony (car good1) 77 10 1050 (sha256 "SYS|77") 77))
+         (rid1 (if (res/ok-p (cdr ab1)) (res/ok-val (cdr ab1)) -1))
+         ;; S5c: Replaying / double-burning receipt #1 MUST fail closed!
+         (re-burn (con/os-consent-receipt-burn (uis/uikernelstate-ledger (car ab1)) rid1 77 2 1 (sha256 "SYS|77")
+                                               (con/SYSTGT-STAGING) 77 64 0 "" 1750))
+         ;; S5d: Positive control on req #2 (88) proves multi-ceremony sequential evidence works!
+         (good2 (uib/init-ui-request-confirm (car ab1) p-init (con/CONSENT-INSTALL) 88))
+         (cid2 (if (and (fx= (uis/uioutcome-kind (cdr good2)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good2))))
+                   (get (uis/uioutcome-payload (cdr good2)) "consent_id") -1))
+         (ab2 (run-p8-ceremony (car good2) 88 20 2000 (sha256 "SYS|88") 88))
+         ;; S5e: Req #3 (89) with tampered target (90 != 89) MUST fail SPECIFICALLY at receipt-burn target check!
+         (good3 (uib/init-ui-request-confirm (car ab2) p-init (con/CONSENT-INSTALL) 89))
+         (cid3 (if (and (fx= (uis/uioutcome-kind (cdr good3)) (uis/UI-OUT-OK)) (mapp (uis/uioutcome-payload (cdr good3))))
+                   (get (uis/uioutcome-payload (cdr good3)) "consent_id") -1))
+         (bad-tgt (run-p8-ceremony (car good3) 89 30 3000 (sha256 "SYS|89") 90))
+         (ok (chk (and (s/contains (uis/uioutcome-status (cdr bad14)) "ERR_RIGHTS")
+                       (s/contains (uis/uioutcome-status (cdr bad1)) "ERR_RIGHTS")
+                       (fx= (uis/uioutcome-kind (cdr good1)) (uis/UI-OUT-OK)) (fx> cid1 0)
+                       (res/ok-p (cdr ab1)) (fx> rid1 0)
                        (res/err-p re-burn)
-                       (res/err-p (cdr bad-tgt)))
-                  "S5: Desktop Shell ui_sys_confirm_request (dom=2 only), user approval, P8 receipt-burn, double-burn & target-tamper refusals" t))
-         ;; S6: Live canonical AOSD1 companion policy wire decode (os_ui_profiles -> os_boot_policy_wire) + X19-M7/Z19-M3 decoder-job binding
-         (aosd1-w (res/ok-val (uprof/os-ui-aosd1-bytes (uprof/os-ui-prof-demo-params) (uprof/os-ui-prof-demo-rows)
-                                                      (uprof/os-ui-prof-demo-ceils) (uprof/os-ui-prof-demo-platform))))
-         (d-aosd1 (sha256 aosd1-w))
-         (d-job (sha256 "DECODER-JOB-PAYLOAD-1"))
-         (v-ok (uib/init-ui-verify-aosd1-and-decoder aosd1-w d-aosd1 d-job d-job))
-         (v-bad-dig (uib/init-ui-verify-aosd1-and-decoder aosd1-w (sha256 "WRONG") d-job d-job))
-         (v-bad-job (uib/init-ui-verify-aosd1-and-decoder aosd1-w d-aosd1 (sha256 "WRONG-JOB") d-job))
-         ;; Strip dom=14 display row from demo rows -> AOSD1 verify MUST fail closed!
-         (rows-no14 (drop-dom14 (uprof/os-ui-prof-demo-rows) nil))
-         (aosd1-no14-r (uprof/os-ui-aosd1-bytes (uprof/os-ui-prof-demo-params) rows-no14
-                                                (uprof/os-ui-prof-demo-ceils) (uprof/os-ui-prof-demo-platform)))
-         (no14-rejected (if (res/err-p aosd1-no14-r) t
-                          (res/err-p (uib/init-ui-verify-aosd1-and-decoder (res/ok-val aosd1-no14-r)
-                                                                           (sha256 (res/ok-val aosd1-no14-r)) d-job d-job))))
-         (ok (chk (and (fx> (len aosd1-w) 64)
-                       (res/ok-p v-ok)
+                       (fx= (uis/uioutcome-kind (cdr good2)) (uis/UI-OUT-OK)) (fx> cid2 cid1) (res/ok-p (cdr ab2))
+                       (fx= (uis/uioutcome-kind (cdr good3)) (uis/UI-OUT-OK)) (fx> cid3 cid2)
+                       (res/err-p (cdr bad-tgt)) (s/contains (res/err-err (cdr bad-tgt)) "target"))
+                  "S5: Desktop Shell ui_sys_confirm_request (dom=2 only), 3-step P8 ceremony, positive control, replay & target-mismatch refusal" t))
+         ;; S6: Live canonical AOSD1 decode + REAL X19-M7/Z19-M3 dom=17 mod_cid binding!
+         (dec-cid (sha256 "BPK-M3-REAL-DOM17-DECODER-MOD-CID"))
+         (aosd-ok (mk-aosd1-with-dom17 dec-cid t t))
+         (aosd-no17 (mk-aosd1-with-dom17 dec-cid t nil))
+         (aosd-no14 (mk-aosd1-with-dom17 dec-cid nil t))
+         (d-ok (sha256 aosd-ok))
+         (v-ok (uib/init-ui-verify-aosd1-and-decoder aosd-ok d-ok dec-cid))
+         (v-bad-dig (uib/init-ui-verify-aosd1-and-decoder aosd-ok (sha256 "WRONG") dec-cid))
+         (v-bad-cid (uib/init-ui-verify-aosd1-and-decoder aosd-ok d-ok (sha256 "WRONG-MOD-CID")))
+         (v-zero-cid (uib/init-ui-verify-aosd1-and-decoder aosd-ok d-ok (bc/bpk-zero32)))
+         (r17-ok (if (res/ok-p v-ok) (pw/bpk-aosd1-row-of (res/ok-val v-ok) 17) nil))
+         (ok (chk (and (fx> (len aosd-ok) 64) (res/ok-p v-ok)
                        (not (null (pw/bpk-aosd1-row-of (res/ok-val v-ok) 14)))
+                       (not (null r17-ok))
+                       (equal (pw/uicertrow-mod-cid r17-ok) dec-cid)
                        (res/err-p v-bad-dig)
-                       (res/err-p v-bad-job)
-                       no14-rejected)
-                  "S6: Live canonical AOSD1 decode (dom=14 present), digest pin, X19-M7/Z19-M3 decoder-job binding & missing-dom14 refusal" ok)))
+                       (res/err-p v-bad-cid) (s/contains (res/err-err v-bad-cid) "mod_cid")
+                       (res/err-p v-zero-cid)
+                       (fx= (len aosd-no17) 0) (fx= (len aosd-no14) 0))
+                  "S6: Canonical AOSD1 decode + real X19-M7/Z19-M3 dom=17 mod_cid binding & missing-row refusals" ok)))
     ok))
 
 ;; ---------------------------------------------------------------------------
-;; S7: Live 2-Module T3-Wasm Boot-to-Desktop Chain (bpk_wasm.wasm -> desktop_wasm.wasm)
+;; S7: Live 2-Module T3-Wasm Boot-to-Desktop Handoff (returns 'ok, 'skip, or 'fail)
 ;; ---------------------------------------------------------------------------
 
-(def- test-s7-wasm-boot-to-desktop ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)
+(def- test-s7-wasm-boot-to-desktop ((root str) (td str)) -> symbol (!io !fs !fs-ro !exec)
   (let ((nd (sh/which "node")))
     (if (null nd)
-        (progn (print "[SKIP] S7 2-module T3-Wasm boot-to-desktop chain: node not found") t)
+        (progn (print "[SKIP] S7 2-module T3-Wasm boot-to-desktop handoff: node not found") 'skip)
       (let* ((alien (sh/path-join root "build/alien"))
              (libd (sh/path-join root "lib"))
              (bw (sh/path-join td "bpk_wasm.wasm"))
@@ -318,39 +382,44 @@
              (r2 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
                                     "--lib-dir" libd "--file" (sh/path-join root "examples/alien_os/desktop/desktop_wasm.aln")
                                     "--out-obj" dw) ""))
-             (js (cat "const fs=require('fs');"
-                      "const bMod=new WebAssembly.Module(fs.readFileSync(process.argv[1]));"
-                      "const dMod=new WebAssembly.Module(fs.readFileSync(process.argv[2]));"
-                      "const b=new WebAssembly.Instance(bMod,{}).exports;"
-                      "const d=new WebAssembly.Instance(dMod,{}).exports;"
+             (js (cat "const fs=require('fs'),crypto=require('crypto');"
+                      "const b=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[1])),{}).exports;"
+                      "const d=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;"
                       "b.alien_lib_init(); d.alien_lib_init();"
-                      "const bMem=new Uint8Array(b.memory.buffer);"
-                      "const dMem=new Uint8Array(d.memory.buffer);"
-                      "if(b.bpk_wasm_handoff_hex(4096,64n)!==-1n) process.exit(11);"
+                      "const bBuf=Number(b.alien_wasm_alloc(128));"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,64n)!==-1n) process.exit(11);"
                       "if(b.bpk_wasm_init()!==1n) process.exit(12);"
-                      "if(b.bpk_wasm_handoff_hex(4096,64n)!==-1n) process.exit(13);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,64n)!==-1n) process.exit(13);"
                       "if(b.bpk_wasm_boot_init()!==1n) process.exit(14);"
-                      "if(b.bpk_wasm_handoff_hex(4096,64n)!==64n) process.exit(15);"
-                      "const nonce=Buffer.from(bMem.slice(4096,4160)).toString('utf8');"
-                      "if(!/^[0-9a-f]{64}$/.test(nonce)) process.exit(16);"
+                      "if(b.bpk_wasm_handoff_hex(0,64n)!==-1n) process.exit(15);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,-1n)!==-1n) process.exit(16);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,63n)!==-1n) process.exit(17);"
+                      "if(b.bpk_wasm_handoff_hex(bBuf,64n)!==64n) process.exit(18);"
+                      "const bootMeas=Buffer.from(new Uint8Array(b.memory.buffer).slice(bBuf,bBuf+64)).toString('utf8');"
+                      "if(!/^[0-9a-f]{64}$/.test(bootMeas)) process.exit(19);"
+                      "if(b.bpk_wasm_init()!==1n || b.bpk_wasm_handoff_hex(bBuf,64n)!==-1n) process.exit(20);"
+                      "const dIn=Number(d.alien_wasm_alloc(512)), dOut=Number(d.alien_wasm_alloc(4096));"
                       "const badMan=Buffer.from(JSON.stringify({host_nonce:'short',fs_mode:'demo_fixture',now_ms:1000}));"
-                      "dMem.set(badMan,8192);"
-                      "if(d.os_k_boot(1n,0n,8192,BigInt(badMan.length),16384,4096n)!==-2n) process.exit(17);"
-                      "const okMan=Buffer.from(JSON.stringify({host_nonce:nonce,fs_mode:'demo_fixture',now_ms:1000}));"
-                      "dMem.set(okMan,8192);"
-                      "const rc=d.os_k_boot(1n,0n,8192,BigInt(okMan.length),16384,4096n);"
-                      "if(rc<=0n) process.exit(18);"
-                      "const resp=JSON.parse(Buffer.from(dMem.slice(16384,16384+Number(rc))).toString('utf8'));"
-                      "if(!resp.host_token || resp.host_token.length<16) process.exit(19);"
-                      "console.log('CHAIN_OK nonce='+nonce.slice(0,16)+' tok_len='+resp.host_token.length);"))
+                      "new Uint8Array(d.memory.buffer).set(badMan,dIn);"
+                      "if(d.os_k_boot(1n,0n,dIn,BigInt(badMan.length),dOut,4096n)!==-2n) process.exit(21);"
+                      "const freshNonce=crypto.randomBytes(32).toString('hex');"
+                      "if(freshNonce===bootMeas) process.exit(22);"
+                      "const okMan=Buffer.from(JSON.stringify({host_nonce:freshNonce,boot_meas:bootMeas,fs_mode:'demo_fixture',now_ms:1000}));"
+                      "new Uint8Array(d.memory.buffer).set(okMan,dIn);"
+                      "const rc=d.os_k_boot(1n,0n,dIn,BigInt(okMan.length),dOut,4096n);"
+                      "if(rc<=0n) process.exit(23);"
+                      "const resp=JSON.parse(Buffer.from(new Uint8Array(d.memory.buffer).slice(dOut,dOut+Number(rc))).toString('utf8'));"
+                      "if(!resp.host_token || resp.host_token.length<16) process.exit(24);"
+                      "console.log('CHAIN_OK meas='+bootMeas.slice(0,16)+' tok_len='+resp.host_token.length);"))
              (rr (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
                      (sh/exec-cmd (list nd "-e" js bw dw) "")
                    (vec 1 "" "wasm32 compile failed"))))
-        (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rr 0) 0) (s/contains (at rr 1) "CHAIN_OK"))
-             (cat "S7: Live 2-module bpk_wasm.wasm -> desktop_wasm.wasm chain (rc=" (str (at rr 0)) ", err=" (at rr 2) ")") t)))))
+        (if (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rr 0) 0) (s/contains (at rr 1) "CHAIN_OK"))
+                 (cat "S7: Live 2-module bpk_wasm.wasm -> desktop_wasm.wasm handoff (rc=" (str (at rr 0)) ", err=" (at rr 2) ")") t)
+            'ok 'fail)))))
 
 ;; ---------------------------------------------------------------------------
-;; S8: Live Compiled Native build/alien-pkg CLI End-to-End Test
+;; S8: Live Compiled Native build/alien-pkg CLI End-to-End Test (anchors -> build -> release -> verify + sig tamper)
 ;; ---------------------------------------------------------------------------
 
 (def- test-s8-native-alien-pkg ((root str) (td str)) -> bool (!io !fs !fs-ro !exec)
@@ -358,42 +427,67 @@
     (if (not (sh/exec-p pkg))
         (chk nil "S8: build/alien-pkg native binary not found (run make build/alien-pkg)" t)
       (let* ((aost (sh/path-join td "aost1.bin"))
-             (doc (sh/path-join td "doc.bin"))
-             (sig (sh/path-join td "doc.sig"))
-             (bad-sig (sh/path-join td "doc_bad.sig"))
+             (kern (sh/path-join td "kernel.bin"))
+             (initb (sh/path-join td "init.bin"))
+             (aosi (sh/path-join td "aosi1_t2.bin"))
              (ent (sh/path-join td "app_entry.bin"))
-             (spec (sh/path-join td "app.spec"))
-             (bnd (sh/path-join td "app.sysbundle"))
-             (_w (write-file doc "ALIEN-PKG-NATIVE-M3-TEST-PAYLOAD"))
+             (aspec (sh/path-join td "app.spec"))
+             (bnd (sh/path-join td "m3app.bundle"))
+             (rspec (sh/path-join td "release.spec"))
+             (slot (sh/path-join td "slot.bin"))
+             (bad-slot (sh/path-join td "slot_bad.bin"))
+             (_wk (write-file kern (s/repeat "ALIEN-M3-KERNEL-DEMO\n" 128)))
+             (_wi (write-file initb (s/repeat "ALIEN-M3-INIT-DEMO\n" 64)))
              (_we (write-file ent (s/repeat "ALIEN-M3-APP-ENTRY\n" 64)))
-             (_ws (write-file spec
+             (_wa (write-file aosi (bc/bpk-aosi1-encode
+                    (bc/make-initpolicy
+                      (list (bc/make-servicespec 3 "m3app" 1 "example.alienos.m3spine" 1 1 0 1 3 60000 100 1000 5000 10000 0 16 16 nil))
+                      100 0 1048576 0 nil nil nil nil))))
+             (_ws (write-file aspec
                     (cat "app_id example.alienos.m3spine\n"
-                         "version 1 0 0\napp_svn 1\nmin_os_svn 1\nchunk_size 4096\n"
-                         "tier_mask 3\nisolation 1\ndom_sinks_cap 1\ndata_schema 1\n"
+                         "version 1 0 0\napp_svn 1\nmin_os_svn 1\nchunk_size 65536\n"
+                         "tier_mask 16\nisolation 1\ndom_sinks_cap 0\ndata_schema 1\n"
                          "display_name M3SpineApp\n"
                          "entry 1 app_entry.bin main\n")))
+             (_wr (write-file rspec
+                    (cat "kind 1\ntier 4\ntrust_epoch 1\ndevice_class 1\nrelease_seq 1\nsvn 1\nmin_stage1 1\nschema_epoch 1\n"
+                         "chunk_size 65536\nmax_tries 3\ntrial_deadline_ms 120000\nrecovery_floor 0\n"
+                         "kernel kernel.bin\ninit init.bin\naosi1 aosi1_t2.bin\nanchors aost1.bin\n"
+                         "aosp1 zero\naosbs1 zero\naosn1 zero\naosd1 zero\n"
+                         "aosh1 0101010101010101010101010101010101010101010101010101010101010101\n"
+                         "board_f_ms 0\nab 1\ntrial 1\npartition_size 1048576\nstage1_version 1\n"
+                         "svn_bound 4294967295\nrotation 0\nrecovery_slots 0\nversion_label AlienOS M3 Native\n"
+                         "bundle m3app.bundle\nkey demo:2\n")))
              (pin-hex "39fa4a2f13e370a8d6509581d93d37fce8f15c5177dbad990aa5cfadf21d7da2")
              (r1 (sh/exec-cmd (list pkg "anchors" "--epoch" "1" "--device-class" "1" "--thr" "1,1,1,1"
                                     "--pin" pin-hex "--key" "demo:1:1" "--key" "demo:2:2"
                                     "--key" "demo:3:4" "--key" "demo:4:8" "--out" aost) ""))
-             (r2 (sh/exec-cmd (list pkg "inspect" aost) ""))
-             (r3 (sh/exec-cmd (list pkg "sign" "--kind" "2" "--doc" doc "--key" "demo:2" "--out" sig) ""))
-             (sb (if (sh/file-p sig) (read-file sig) ""))
-             (_wb (if (fx> (len sb) 10)
-                      (write-file bad-sig (cat (sub sb 0 5) (bytes-byte (fxxor (byte sb 5) 1)) (sub sb 6 (len sb))))
+             (r2 (sh/exec-cmd (list pkg "build" "--spec" aspec "--out" bnd) ""))
+             (r3 (sh/exec-cmd (list pkg "release" "--spec" rspec "--out" slot "--first-release") ""))
+             (r4 (sh/exec-cmd (list pkg "verify" "--slot" slot "--anchors" aost "--partition-size" "1048576"
+                                    "--tier" "4" "--stage1-version" "1" "--svn-bound" "4294967295") ""))
+             (r5 (sh/exec-cmd (list pkg "inspect" slot) ""))
+             ;; Flip 1 bit inside the AOSSLOT1 SigBlock signature bytes (offset 20 + n1 + 50, preserving framing!)
+             (sb (if (sh/file-p slot) (read-file slot) ""))
+             (n1 (if (fx>= (len sb) 12)
+                     (fxor (byte sb 8) (fxor (fxshl (byte sb 9) 8) (fxor (fxshl (byte sb 10) 16) (fxshl (byte sb 11) 24))))
+                   0))
+             (flip-pos (fx+ 20 (fx+ n1 50)))
+             (_wb (if (and (fx> n1 0) (fx< flip-pos (len sb)))
+                      (write-file bad-slot (cat (sub sb 0 flip-pos)
+                                                (bytes-byte (fxxor (byte sb flip-pos) 1))
+                                                (sub sb (fx+ flip-pos 1) (len sb))))
                     nil))
-             (r4 (sh/exec-cmd (list pkg "inspect" bad-sig) ""))
-             (r5 (sh/exec-cmd (list pkg "build" "--spec" spec "--out" bnd) ""))
-             (r6 (sh/exec-cmd (list pkg "inspect" bnd) "")))
-        (chk (and (fx= (at r1 0) 0) (sh/file-p aost)
-                  (fx= (at r2 0) 0) (s/contains (at r2 1) "AOST1")
-                  (fx= (at r3 0) 0) (fx> (len sb) 3000)
-                  (not (fx= (at r4 0) 0))
-                  (fx= (at r5 0) 0) (sh/file-p bnd)
-                  (fx= (at r6 0) 0) (s/contains (at r6 1) "example.alienos.m3spine"))
-             (cat "S8: Compiled native build/alien-pkg anchors/build/inspect/sign/tamper-reject (r1=" (str (at r1 0))
-                  " r2=" (str (at r2 0)) " r3=" (str (at r3 0)) " r4=" (str (at r4 0))
-                  " r5=" (str (at r5 0)) " r6=" (str (at r6 0)) ")") t)))))
+             (r6 (sh/exec-cmd (list pkg "verify" "--slot" bad-slot "--anchors" aost "--partition-size" "1048576"
+                                    "--tier" "4" "--stage1-version" "1" "--svn-bound" "4294967295") "")))
+        (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                  (fx= (at r4 0) 0)
+                  (fx= (at r5 0) 0) (s/contains (at r5 1) "SLOT ") (s/contains (at r5 1) "example.alienos.m3spine")
+                  (fx> n1 0) (fx< flip-pos (len sb))
+                  (not (fx= (at r6 0) 0)))
+             (cat "S8: Compiled native build/alien-pkg anchors/build/release/verify/inspect/sig-tamper-verify (r1="
+                  (str (at r1 0)) " r2=" (str (at r2 0)) " r3=" (str (at r3 0)) " r4=" (str (at r4 0))
+                  " r5=" (str (at r5 0)) " r6=" (str (at r6 0)) " err3=" (at r3 2) " err4=" (at r4 2) ")") t)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
@@ -404,6 +498,10 @@
              (g3 (test-s7-wasm-boot-to-desktop root td))
              (g4 (test-s8-native-alien-pkg root td))
              (_rm (sh/rm-rf td)))
-        (if (and g1 g2 g3 g4)
-            (progn (print "[PASS] run_os_bpk_spine_test: live AlienFS+Keystore (S1..S4), Desktop Shell+os_init P8 receipt-burn/AOSD1 (S5..S6), 2-module Wasm32 boot->desktop chain (S7) & native build/alien-pkg (S8) OK") 0)
-          (progn (print-err "[FAIL] run_os_bpk_spine_test: one or more cross-subsystem spine checks failed") 1))))))
+        (cond
+          ((or (not g1) (not g2) (eq g3 'fail) (not g4))
+           (progn (print-err "[FAIL] run_os_bpk_spine_test: one or more cross-subsystem spine checks failed") 1))
+          ((eq g3 'skip)
+           (progn (print "[PASS-WITH-SKIPS] run_os_bpk_spine_test: S1..S6 & S8 passed (S7 skipped: node absent)") 0))
+          (t
+           (progn (print "[PASS] run_os_bpk_spine_test: live AlienFS+Keystore (S1..S4), Desktop Shell+os_init P8/AOSD1/dom17 (S5..S6), 2-module Wasm32 handoff (S7) & native build/alien-pkg release+verify (S8) OK") 0)))))))
