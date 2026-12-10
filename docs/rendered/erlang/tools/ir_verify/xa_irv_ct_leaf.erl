@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 135 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_x64_ecc_leaves/0, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/4, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_ptload_ok/9, xcl_syms/11, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
+-export([xcl_pv/1, xcl_k/1, xcl_ub/1, xcl_spv/2, xcl_splo/1, xcl_sphi/1, xcl_stk_p/1, xcl_min/2, xcl_max/2, xcl_join/2, xcl_widen/2, xcl_norm/1, xcl_rv/2, xcl_set/3, xcl_cget/2, xcl_cput/3, xcl_ckey/1, xcl_coff/1, xcl_init_st/2, xcl_set_args/2, xcl_cjoin_keys/5, xcl_rjoin/5, xcl_sjoin/3, xcl_req/3, xcl_ceq/3, xcl_seq/2, xcl_ea/2, xcl_cjoin_range/4, xcl_call_join/3, xcl_load/4, xcl_cell_v/4, xcl_cstore/7, xcl_smear/3, xcl_smear_keys/3, xcl_store/5, xcl_jkeys/3, xcl_wkeys/4, xcl_cmp_slots/3, xcl_finish/5, xcl_mload/3, xcl_saddr_err/2, xcl_addi_v/2, xcl_add2_v/2, xcl_lea_v/2, xcl_step_stack/4, xcl_a64_frame_err/3, xcl_step/3, xcl_refine/3, xcl_err_k/4, xcl_err/3, xcl_errs/3, xcl_prop/3, xcl_verdict_linear/3, xcl_cc_verdict/5, xcl_cond_chk/5, xcl_walk_cbr/5, xcl_zref/3, xcl_kname/2, xcl_sec_keys/3, xcl_ret_ecc/3, xcl_ret/3, xcl_sec_keys_c/3, xcl_cell_span/1, xcl_walk/4, xcl_fix/2, xcl_ins/7, xcl_bad/2, xcl_pub/4, xcl_memw/3, xcl_dec_loop/10, xcl_resolve/7, xcl_x64_ecc_leaves/0, xcl_policy/2, xcl_policy_find/2, xcl_known_leaves/1, xcl_av/2, xcl_mapl/2, xcl_mapl_loop/3, xcl_lmin/2, xcl_print_all/1, xcl_range/3, xcl_unreached/4, xcl_cx_new/2, xcl_audit/7, xcl_s8/2, xcl_s32/2, xcl_disp/9, xcl_sib/7, xcl_modrm/4, xcl_b8/2, xcl_ow/2, xcl_eop/10, xcl_mregs/1, xcl_vd/1, xcl_x86_cls/1, xcl_jcc/4, xcl_x86_pfx/7, xcl_x86_dec/4, xcl_alu_ss/2, xcl_alu_name/1, xcl_x86_alu/7, xcl_x86_grp1/7, xcl_x86_grp2/7, xcl_x86_grp3/7, xcl_x86_grp5/7, xcl_x86_movs/7, xcl_x86_1b/8, xcl_x86_0f/7, xcl_x86_gpr0f/7, xcl_xop/12, xcl_same_rr/3, xcl_x86_sse/7, xcl_x86_adx/6, xcl_x86_0f38/6, xcl_x86_0f3a/6, xcl_x86_vex/4, xcl_vk/2, xcl_vex_form/3, xcl_vex_op/9, xcl_vex_build/8, xcl_x86_evex/4, xcl_evex_form/5, xcl_evex_op/10, xcl_hex/1, xcl_unhex/3, xcl_cstr/2, xcl_shdr/3, xcl_find_symtab/4, xcl_ptload_ok/9, xcl_syms/11, xcl_elf/1, xcl_report/4, xcl_run_syms/7, xcl_run_elf/2, xcl_run_hex/3]).
 
 %% Public value with unsigned upper bound ub (-1 = unbounded; bounds past 2^32 widen to unbounded).
 % -spec xcl_pv(integer()) -> integer().
@@ -1453,6 +1453,8 @@ xcl_policy(Arch, Name) ->
                 ["rt_sha512_blocks_hw", 2, 0],
                 ["rt_sha512_blocks_avx512", 2, 0],
                 ["rt_keccak1x_hw", 2, 0],
+                ["rt_keccak1x_avx512", 2, 0],
+                ["rt_keccak1x_absorb_avx512", 2, 0],
                 ["rt_keccak4x_hw", 2, 0],
                 ["rt_ntt_avx2", 2, 4],
                 ["rt_pqmul_avx2", 2, 2],
@@ -1519,6 +1521,8 @@ xcl_known_leaves(Arch) ->
                     "rt_sha512_blocks_hw",
                     "rt_sha512_blocks_avx512",
                     "rt_keccak1x_hw",
+                    "rt_keccak1x_avx512",
+                    "rt_keccak1x_absorb_avx512",
                     "rt_keccak4x_hw",
                     "rt_ntt_avx2",
                     "rt_pqmul_avx2",
@@ -2448,88 +2452,102 @@ xcl_x86_1b(Code, P0, Q, End, Addr, Pf, Rex, B) ->
                                 true -> xcl_x86_movs(Code, P0, Q, End, Pf, Rex, B);
                                 false -> case ((B =:= 144) andalso (Bx =:= 0)) of
                                     true -> xcl_ins(N1, 14, nil, nil, nil, -1, "nop");
-                                    false -> case (B =:= 168) of
-                                        true -> case (al_wrap((Q + 1)) >= End) of
-                                            true -> xcl_bad(0, "truncated");
-                                            false -> xcl_ins(al_wrap((N1 + 1)), 0, [80], [0], nil, -1, "test")
-                                        end;
-                                        false -> case (B =:= 169) of
-                                            true -> N = al_wrap((N1 + case (xcl_ow(Pf, Rex) =:= 2) of
+                                    false -> case ((B =:= 46) andalso
+                                        (Pf =:= 1) andalso
+                                        (Rex =:= 0) andalso
+                                        (al_wrap((Q + 9)) =< End) andalso
+                                        (al_at(Code, al_wrap((Q + 1))) =:= 15) andalso
+                                        (al_at(Code, al_wrap((Q + 2))) =:= 31) andalso
+                                        (al_at(Code, al_wrap((Q + 3))) =:= 132) andalso
+                                        (al_at(Code, al_wrap((Q + 4))) =:= 0) andalso
+                                        (al_at(Code, al_wrap((Q + 5))) =:= 0) andalso
+                                        (al_at(Code, al_wrap((Q + 6))) =:= 0) andalso
+                                        (al_at(Code, al_wrap((Q + 7))) =:= 0) andalso
+                                        (al_at(Code, al_wrap((Q + 8))) =:= 0)) of
+                                        true -> xcl_ins(al_wrap((N1 + 8)), 14, nil, nil, nil, -1, "nop");
+                                        false -> case (B =:= 168) of
+                                            true -> case (al_wrap((Q + 1)) >= End) of
+                                                true -> xcl_bad(0, "truncated");
+                                                false -> xcl_ins(al_wrap((N1 + 1)), 0, [80], [0], nil, -1, "test")
+                                            end;
+                                            false -> case (B =:= 169) of
+                                                true -> N = al_wrap((N1 + case (xcl_ow(Pf, Rex) =:= 2) of
     true -> 2;
     false -> 4
 end)),
-                                            case (al_wrap((P0 + N)) > End) of
-                                                true -> xcl_bad(0, "truncated");
-                                                false -> xcl_ins(N, 0, [80], [0], nil, -1, "test")
-                                            end;
-                                            false -> case (((B =:= 170) orelse (B =:= 171)) andalso ((Pf band 4) =:= 0)) of
-                                                true -> xcl_bad(N1, "stos without rep (unmodeled)");
-                                                false -> case ((B =:= 170) orelse (B =:= 171)) of
-                                                    true -> xcl_ins(N1, 10, [7, 1], [0, 7, 1], nil, -1, "rep stos");
-                                                    false -> case ((B >= 176) andalso (B < 184)) of
-                                                        true -> case (al_wrap((Q + 1)) >= End) of
-                                                            true -> xcl_bad(0, "truncated");
-                                                            false ->
-                                                                R = [xcl_b8((al_wrap((B - 176)) bor Bx), Rex)],
-                                                                xcl_ins(al_wrap((N1 + 1)), 0, R, R, nil, -1, "mov")
-                                                        end;
-                                                        false -> case ((B >= 184) andalso (B < 192)) of
-                                                            true -> Isz = case (not ((Rex band 8) =:= 0)) of
-                                                                true -> 8;
-                                                                false -> case (not ((Pf band 1) =:= 0)) of
-                                                                    true -> 2;
-                                                                    false -> 4
-                                                                end
-                                                            end,
-                                                            N_1 = al_wrap((N1 + Isz)),
-                                                            case (al_wrap((P0 + N_1)) > End) of
+                                                case (al_wrap((P0 + N)) > End) of
+                                                    true -> xcl_bad(0, "truncated");
+                                                    false -> xcl_ins(N, 0, [80], [0], nil, -1, "test")
+                                                end;
+                                                false -> case (((B =:= 170) orelse (B =:= 171)) andalso ((Pf band 4) =:= 0)) of
+                                                    true -> xcl_bad(N1, "stos without rep (unmodeled)");
+                                                    false -> case ((B =:= 170) orelse (B =:= 171)) of
+                                                        true -> xcl_ins(N1, 10, [7, 1], [0, 7, 1], nil, -1, "rep stos");
+                                                        false -> case ((B >= 176) andalso (B < 184)) of
+                                                            true -> case (al_wrap((Q + 1)) >= End) of
                                                                 true -> xcl_bad(0, "truncated");
-                                                                false -> case (Isz =:= 2) of
-                                                                    true -> R_1 = [(al_wrap((B - 184)) bor Bx)],
-                                                                    xcl_ins(N_1, 0, R_1, R_1, nil, -1, "mov");
-                                                                    false -> xcl_pub(
-                                                                        N_1,
-                                                                        [(al_wrap((B - 184)) bor Bx)],
-                                                                        case (Isz =:= 4) of
-                                                                            true -> bytes_u32_at(Code, al_wrap((Q + 1)));
-                                                                            false -> -1
-                                                                        end,
-                                                                        "mov"
-                                                                    )
-                                                                end
+                                                                false ->
+                                                                    R = [xcl_b8((al_wrap((B - 176)) bor Bx), Rex)],
+                                                                    xcl_ins(al_wrap((N1 + 1)), 0, R, R, nil, -1, "mov")
                                                             end;
-                                                            false -> case ((B =:= 192) orelse (B =:= 193) orelse ((B >= 208) andalso (B =< 211))) of
-                                                                true -> xcl_x86_grp2(Code, P0, Q, End, Pf, Rex, B);
-                                                                false -> case (B =:= 195) of
-                                                                    true -> xcl_ins(N1, 6, nil, nil, nil, -1, "ret");
-                                                                    false -> case ((B =:= 233) orelse (B =:= 235)) of
-                                                                        true -> N_2 = al_wrap((N1 + case (B =:= 233) of
+                                                            false -> case ((B >= 184) andalso (B < 192)) of
+                                                                true -> Isz = case (not ((Rex band 8) =:= 0)) of
+                                                                    true -> 8;
+                                                                    false -> case (not ((Pf band 1) =:= 0)) of
+                                                                        true -> 2;
+                                                                        false -> 4
+                                                                    end
+                                                                end,
+                                                                N_1 = al_wrap((N1 + Isz)),
+                                                                case (al_wrap((P0 + N_1)) > End) of
+                                                                    true -> xcl_bad(0, "truncated");
+                                                                    false -> case (Isz =:= 2) of
+                                                                        true -> R_1 = [(al_wrap((B - 184)) bor Bx)],
+                                                                        xcl_ins(N_1, 0, R_1, R_1, nil, -1, "mov");
+                                                                        false -> xcl_pub(
+                                                                            N_1,
+                                                                            [(al_wrap((B - 184)) bor Bx)],
+                                                                            case (Isz =:= 4) of
+                                                                                true -> bytes_u32_at(Code, al_wrap((Q + 1)));
+                                                                                false -> -1
+                                                                            end,
+                                                                            "mov"
+                                                                        )
+                                                                    end
+                                                                end;
+                                                                false -> case ((B =:= 192) orelse (B =:= 193) orelse ((B >= 208) andalso (B =< 211))) of
+                                                                    true -> xcl_x86_grp2(Code, P0, Q, End, Pf, Rex, B);
+                                                                    false -> case (B =:= 195) of
+                                                                        true -> xcl_ins(N1, 6, nil, nil, nil, -1, "ret");
+                                                                        false -> case ((B =:= 233) orelse (B =:= 235)) of
+                                                                            true -> N_2 = al_wrap((N1 + case (B =:= 233) of
     true -> 4;
     false -> 1
 end)),
-                                                                        case (al_wrap((P0 + N_2)) > End) of
-                                                                            true -> xcl_bad(0, "truncated");
-                                                                            false ->
-                                                                                xcl_ins(
-                                                                                    N_2,
-                                                                                    5,
-                                                                                    nil,
-                                                                                    nil,
-                                                                                    nil,
-                                                                                    al_wrap((al_wrap((Addr + N_2)) + case (B =:= 233) of
-                                                                                        true -> xcl_s32(Code, al_wrap((Q + 1)));
-                                                                                        false -> xcl_s8(Code, al_wrap((Q + 1)))
-                                                                                    end)),
-                                                                                    "jmp"
-                                                                                )
-                                                                        end;
-                                                                        false -> case ((B =:= 246) orelse (B =:= 247)) of
-                                                                            true -> xcl_x86_grp3(Code, P0, Q, End, Pf, Rex, B);
-                                                                            false -> case ((B =:= 254) orelse (B =:= 255)) of
-                                                                                true -> xcl_x86_grp5(Code, P0, Q, End, Pf, Rex, B);
-                                                                                false -> case (B =:= 232) of
-                                                                                    true -> xcl_bad(al_wrap((N1 + 4)), "call (leaves must not call out)");
-                                                                                    false -> xcl_bad(N1, ("unknown opcode 0x" ++ xcl_hex(B)))
+                                                                            case (al_wrap((P0 + N_2)) > End) of
+                                                                                true -> xcl_bad(0, "truncated");
+                                                                                false ->
+                                                                                    xcl_ins(
+                                                                                        N_2,
+                                                                                        5,
+                                                                                        nil,
+                                                                                        nil,
+                                                                                        nil,
+                                                                                        al_wrap((al_wrap((Addr + N_2)) + case (B =:= 233) of
+                                                                                            true -> xcl_s32(Code, al_wrap((Q + 1)));
+                                                                                            false -> xcl_s8(Code, al_wrap((Q + 1)))
+                                                                                        end)),
+                                                                                        "jmp"
+                                                                                    )
+                                                                            end;
+                                                                            false -> case ((B =:= 246) orelse (B =:= 247)) of
+                                                                                true -> xcl_x86_grp3(Code, P0, Q, End, Pf, Rex, B);
+                                                                                false -> case ((B =:= 254) orelse (B =:= 255)) of
+                                                                                    true -> xcl_x86_grp5(Code, P0, Q, End, Pf, Rex, B);
+                                                                                    false -> case (B =:= 232) of
+                                                                                        true -> xcl_bad(al_wrap((N1 + 4)), "call (leaves must not call out)");
+                                                                                        false -> xcl_bad(N1, ("unknown opcode 0x" ++ xcl_hex(B)))
+                                                                                    end
                                                                                 end
                                                                             end
                                                                         end
@@ -2559,34 +2577,41 @@ xcl_x86_0f(Code, P0, Q, End, Addr, Pf, Rex) ->
         false ->
             B = al_at(Code, Q),
             N1 = al_wrap((al_wrap((Q - P0)) + 1)),
-            case (B =:= 56) of
-                true -> xcl_x86_0f38(Code, P0, al_wrap((Q + 1)), End, Pf, Rex);
-                false -> case (B =:= 58) of
-                    true -> xcl_x86_0f3a(Code, P0, al_wrap((Q + 1)), End, Pf, Rex);
-                    false -> case (B =:= 162) of
-                        true -> xcl_ins(N1, 0, [0, 1, 2, 3], [0, 1], nil, -1, "cpuid");
-                        false -> case ((B =:= 1) andalso (al_wrap((Q + 1)) < End) andalso (al_at(Code, al_wrap((Q + 1))) =:= 208)) of
-                            true -> xcl_ins(al_wrap((N1 + 1)), 0, [0, 2], [1], nil, -1, "xgetbv");
-                            false -> case ((B >= 128) andalso (B < 144) andalso (not ((Pf band 1) =:= 0))) of
-                                true -> xcl_bad(N1, "operand-size prefixed near branch or return (vendor-dependent width)");
-                                false -> case ((B >= 128) andalso (B < 144)) of
-                                    true -> case (al_wrap((Q + 5)) > End) of
-                                        true -> xcl_bad(0, "truncated");
-                                        false ->
-                                            xcl_jcc(
-                                                al_wrap((N1 + 4)),
-                                                al_wrap((al_wrap((Addr + al_wrap((N1 + 4)))) + xcl_s32(Code, al_wrap((Q + 1))))),
-                                                xcl_x86_cls(al_wrap((B - 128))),
-                                                "jcc"
-                                            )
-                                    end;
-                                    false -> case ((B >= 200) andalso (B < 208)) of
-                                        true -> R = (al_wrap((B - 200)) bor case ((Rex band 1) =:= 0) of
+            case (B =:= 31) of
+                true -> Mr = xcl_modrm(Code, al_wrap((Q + 1)), End, Rex),
+                case ((Mr =:= nil orelse Mr =:= []) orelse (not ((al_at(Mr, 2) band 7) =:= 0))) of
+                    true -> xcl_bad(N1, "unmodeled 0x0f 0x1f");
+                    false -> xcl_ins(al_wrap((N1 + al_at(Mr, 0))), 14, nil, nil, nil, -1, "nop")
+                end;
+                false -> case (B =:= 56) of
+                    true -> xcl_x86_0f38(Code, P0, al_wrap((Q + 1)), End, Pf, Rex);
+                    false -> case (B =:= 58) of
+                        true -> xcl_x86_0f3a(Code, P0, al_wrap((Q + 1)), End, Pf, Rex);
+                        false -> case (B =:= 162) of
+                            true -> xcl_ins(N1, 0, [0, 1, 2, 3], [0, 1], nil, -1, "cpuid");
+                            false -> case ((B =:= 1) andalso (al_wrap((Q + 1)) < End) andalso (al_at(Code, al_wrap((Q + 1))) =:= 208)) of
+                                true -> xcl_ins(al_wrap((N1 + 1)), 0, [0, 2], [1], nil, -1, "xgetbv");
+                                false -> case ((B >= 128) andalso (B < 144) andalso (not ((Pf band 1) =:= 0))) of
+                                    true -> xcl_bad(N1, "operand-size prefixed near branch or return (vendor-dependent width)");
+                                    false -> case ((B >= 128) andalso (B < 144)) of
+                                        true -> case (al_wrap((Q + 5)) > End) of
+                                            true -> xcl_bad(0, "truncated");
+                                            false ->
+                                                xcl_jcc(
+                                                    al_wrap((N1 + 4)),
+                                                    al_wrap((al_wrap((Addr + al_wrap((N1 + 4)))) + xcl_s32(Code, al_wrap((Q + 1))))),
+                                                    xcl_x86_cls(al_wrap((B - 128))),
+                                                    "jcc"
+                                                )
+                                        end;
+                                        false -> case ((B >= 200) andalso (B < 208)) of
+                                            true -> R = (al_wrap((B - 200)) bor case ((Rex band 1) =:= 0) of
     true -> 0;
     false -> 8
 end),
-                                        xcl_ins(N1, 0, [R], [R], nil, -1, "bswap");
-                                        false -> xcl_x86_gpr0f(Code, P0, Q, End, Pf, Rex, B)
+                                            xcl_ins(N1, 0, [R], [R], nil, -1, "bswap");
+                                            false -> xcl_x86_gpr0f(Code, P0, Q, End, Pf, Rex, B)
+                                        end
                                     end
                                 end
                             end
@@ -3209,12 +3234,13 @@ end)))),
             end
     end.
 
-%% EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+%% EVEX operand form of (map, pp, opcode, w) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
 %% size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
-%% 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
-% -spec xcl_evex_form(integer(), integer(), integer(), integer()) -> {integer(), integer()}.
-xcl_evex_form(Mm, Pp, O, Ll) ->
+%% 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size, and W-sensitive T1S forms validate W.
+% -spec xcl_evex_form(integer(), integer(), integer(), integer(), integer()) -> {integer(), integer()}.
+xcl_evex_form(Mm, Pp, O, Ll, W) ->
     Fv = al_wrap((16 bsl (Ll band 63))),
+    W1 = (not (W =:= 0)),
     case ((Mm =:= 1) andalso (Pp =:= 1)) of
         true -> case al_truthy(member(O, [239, 254, 212, 219, 235, 223, 108, 109, 98, 106, 244, 250, 251])) of
             true -> al_cons(1, Fv);
@@ -3224,7 +3250,22 @@ xcl_evex_form(Mm, Pp, O, Ll) ->
                     true -> al_cons(3, Fv);
                     false -> case (O =:= 127) of
                         true -> al_cons(4, Fv);
-                        false -> al_cons(0, 0)
+                        false -> case ((O =:= 214) andalso (Ll =:= 0) andalso al_truthy(W1)) of
+                            true -> al_cons(4, 8);
+                            false -> case ((O =:= 110) andalso (Ll =:= 0)) of
+                                true -> al_cons(9, case al_truthy(W1) of
+    true -> 8;
+    false -> 4
+end);
+                                false -> case ((O =:= 126) andalso (Ll =:= 0)) of
+                                    true -> al_cons(10, case al_truthy(W1) of
+    true -> 8;
+    false -> 4
+end);
+                                    false -> al_cons(0, 0)
+                                end
+                            end
+                        end
                     end
                 end
             end
@@ -3232,17 +3273,26 @@ xcl_evex_form(Mm, Pp, O, Ll) ->
         false -> case ((Mm =:= 1) andalso (Pp =:= 2)) of
             true -> case (O =:= 111) of
                 true -> al_cons(2, Fv);
-                false -> case (O =:= 127) of
-                    true -> al_cons(4, Fv);
-                    false -> al_cons(0, 0)
+                false -> case ((O =:= 126) andalso (Ll =:= 0) andalso al_truthy(W1)) of
+                    true -> al_cons(2, 8);
+                    false -> case (O =:= 127) of
+                        true -> al_cons(4, Fv);
+                        false -> al_cons(0, 0)
+                    end
                 end
             end;
             false -> case ((Mm =:= 2) andalso (Pp =:= 1)) of
-                true -> case al_truthy(member(O, [0, 220, 221, 222, 223, 64])) of
+                true -> case al_truthy(member(O, [0, 220, 221, 222, 223, 64, 180, 181])) of
                     true -> al_cons(1, Fv);
-                    false -> case ((O =:= 90) andalso (Ll > 0)) of
-                        true -> al_cons(2, 16);
-                        false -> al_cons(0, 0)
+                    false -> case ((O =:= 88) andalso (not al_truthy(W1))) of
+                        true -> al_cons(2, 4);
+                        false -> case ((O =:= 89) andalso al_truthy(W1)) of
+                            true -> al_cons(2, 8);
+                            false -> case ((O =:= 90) andalso (Ll > 0)) of
+                                true -> al_cons(2, 16);
+                                false -> al_cons(0, 0)
+                            end
+                        end
                     end
                 end;
                 false -> case ((Mm =:= 3) andalso (Pp =:= 1)) of
@@ -3268,20 +3318,21 @@ xcl_evex_form(Mm, Pp, O, Ll) ->
         end
     end.
 
-%% EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
-%% memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
-%% destination.
+%% EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X (rejecting EVEX.X == 0
+%% on GPR rm forms 9/10), scale a disp8 by the memory operand size, build through `xcl-vex-build`, then set the exact
+%% memory width; vpternlog and vpmadd52 also read their destination.
 % -spec xcl_evex_op(string(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), integer()) -> any().
 xcl_evex_op(Code, P0, Q, End, Rx, Mm, Pp, Ll, V, E0) ->
     O = al_at(Code, Q),
     N1 = al_wrap((al_wrap((Q - P0)) + 1)),
-    Fs = xcl_evex_form(Mm, Pp, O, Ll),
+    Fs = xcl_evex_form(Mm, Pp, O, Ll, ((Rx bsr 3) band 1)),
     F = al_car(Fs),
     Nm = al_cdr(Fs),
     Mr0 = xcl_modrm(Code, al_wrap((Q + 1)), End, Rx),
     case ((F =:= 0) orelse
         (Mr0 =:= nil orelse Mr0 =:= []) orelse
-        ((Mm =:= 2) andalso (O =:= 90) andalso (al_at(Mr0, 1) =:= 3))) of
+        ((Mm =:= 2) andalso (O =:= 90) andalso (al_at(Mr0, 1) =:= 3)) orelse
+        (((F =:= 9) orelse (F =:= 10)) andalso (al_at(Mr0, 1) =:= 3) andalso ((E0 band 64) =:= 0))) of
         true -> xcl_bad(N1, ("unmodeled EVEX opcode map " ++ al_str(Mm) ++ " 0x" ++ xcl_hex(O)));
         false ->
             R3 = (al_at(Mr0, 1) =:= 3),
@@ -3294,7 +3345,7 @@ xcl_evex_op(Code, P0, Q, End, Rx, Mm, Pp, Ll, V, E0) ->
     true -> 16;
     false -> 0
 end),
-            E = case al_truthy(R3) of
+            E = case (al_truthy(R3) andalso (not ((F =:= 9) orelse (F =:= 10)))) of
                 true ->
                     (al_at(Mr0, 3) bor case ((E0 band 64) =:= 0) of
     true -> 16;
@@ -3329,7 +3380,7 @@ end);
                         true -> Ins;
                         false -> vec_set(Ins, 4, xcl_memw(Im, Nm, al_at(Im, 4)))
                     end,
-                    case ((Mm =:= 3) andalso (O =:= 37)) of
+                    case (((Mm =:= 3) andalso (O =:= 37)) orelse ((Mm =:= 2) andalso ((O =:= 180) orelse (O =:= 181)))) of
                         true -> vec_set(Ins1, 3, xav_append_fast(xcl_vk(G, L), al_at(Ins1, 3)));
                         false -> Ins1
                     end

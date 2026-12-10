@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 61 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3122,6 +3122,78 @@ pub fn xa_air_rt_w1f_fbip_u8_vec_set_u56_routine() -> Val {
     ]
 }
 
+/// Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 128` on AVX2 x86-64 hosts.
+pub fn xa_air_rt_w1f_u8_copy_avx_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_w1f_u8_copy_avx",
+        vec![vec![sym("d"), sym("i64")], vec![sym("s"), sym("i64")], vec![sym("n"), sym("i64")]],
+        sym("->"),
+        None,
+        vec![sym("attrs"), sym("noguard"), sym("noinline")],
+        vec![
+            sym("impl"),
+            vec![
+                sym("x86-64"),
+                vec![
+                    sym("let"),
+                    vec![
+                        vec![sym("dp"), sym("ptr"), vec![sym("i64->ptr"), sym("d")]],
+                        vec![sym("sp"), sym("ptr"), vec![sym("i64->ptr"), sym("s")]],
+                        vec![sym("rem"), sym("i64"), sym("n")]
+                    ],
+                    vec![
+                        sym("while"),
+                        vec![sym("u>="), sym("rem"), 128],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("v0"),
+                                    vec![sym("vec"), sym("i32"), 8],
+                                    vec![sym("vload"), vec![sym("vec"), sym("i32"), 8], sym("sp"), 0]
+                                ],
+                                vec![
+                                    sym("v1"),
+                                    vec![sym("vec"), sym("i32"), 8],
+                                    vec![sym("vload"), vec![sym("vec"), sym("i32"), 8], sym("sp"), 32]
+                                ],
+                                vec![
+                                    sym("v2"),
+                                    vec![sym("vec"), sym("i32"), 8],
+                                    vec![sym("vload"), vec![sym("vec"), sym("i32"), 8], sym("sp"), 64]
+                                ],
+                                vec![
+                                    sym("v3"),
+                                    vec![sym("vec"), sym("i32"), 8],
+                                    vec![sym("vload"), vec![sym("vec"), sym("i32"), 8], sym("sp"), 96]
+                                ]
+                            ],
+                            vec![sym("vstore"), vec![sym("vec"), sym("i32"), 8], sym("dp"), 0, sym("v0")],
+                            vec![sym("vstore"), vec![sym("vec"), sym("i32"), 8], sym("dp"), 32, sym("v1")],
+                            vec![sym("vstore"), vec![sym("vec"), sym("i32"), 8], sym("dp"), 64, sym("v2")],
+                            vec![sym("vstore"), vec![sym("vec"), sym("i32"), 8], sym("dp"), 96, sym("v3")]
+                        ],
+                        vec![sym("set!"), sym("dp"), vec![sym("ptr+"), sym("dp"), 128]],
+                        vec![sym("set!"), sym("sp"), vec![sym("ptr+"), sym("sp"), 128]],
+                        vec![sym("set!"), sym("rem"), vec![sym("-"), sym("rem"), 128]]
+                    ],
+                    vec![sym("vzeroupper")],
+                    vec![
+                        sym("if"),
+                        vec![sym(">"), sym("rem"), 0],
+                        vec![sym("memcpy"), sym("dp"), sym("sp"), sym("rem")]
+                    ]
+                ]
+            ],
+            vec![
+                sym("portable"),
+                vec![sym("memcpy"), vec![sym("i64->ptr"), sym("d")], vec![sym("i64->ptr"), sym("s")], sym("n")]
+            ]
+        ]
+    ]
+}
+
 /// Checked overlap-safe memmove copy between u8-vecs: (u8-vec-copy dst dst-off src src-off count) -> u8-vec.
 /// Empty span or self-identity offset returns dst; affine writable dst updates in place via rt_w1d_u8_move/memcpy.
 pub fn xa_air_rt_w1f_u8_copy_routine() -> Val {
@@ -3246,7 +3318,20 @@ pub fn xa_air_rt_w1f_u8_copy_routine() -> Val {
                             sym("if"),
                             vec![sym("=="), vec![sym("val->i64"), sym("dst")], vec![sym("val->i64"), sym("src")]],
                             vec![sym("call-void"), "rt_w1d_u8_move", sym("dp"), sym("sp"), sym("cnt")],
-                            vec![sym("memcpy"), vec![sym("i64->ptr"), sym("dp")], vec![sym("i64->ptr"), sym("sp")], sym("cnt")]
+                            vec![
+                                sym("if"),
+                                vec![
+                                    sym("and"),
+                                    vec![sym("u>="), sym("cnt"), 128],
+                                    vec![
+                                        sym("!="),
+                                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                        0
+                                    ]
+                                ],
+                                vec![sym("call-void"), "rt_w1f_u8_copy_avx", sym("dp"), sym("sp"), sym("cnt")],
+                                vec![sym("memcpy"), vec![sym("i64->ptr"), sym("dp")], vec![sym("i64->ptr"), sym("sp")], sym("cnt")]
+                            ]
                         ],
                         vec![sym("ret"), sym("dst")]
                     ]
@@ -3690,6 +3775,7 @@ pub fn xa_air_rt_w1f_routines() -> Val {
         xa_air_rt_w1f_fbip_u8_vec_set_u32_routine(),
         xa_air_rt_w1f_u8_vec_set_u56_routine(),
         xa_air_rt_w1f_fbip_u8_vec_set_u56_routine(),
+        xa_air_rt_w1f_u8_copy_avx_routine(),
         xa_air_rt_w1f_u8_copy_routine(),
         xa_air_rt_w1f_u8_vec_copy_routine(),
         xa_air_rt_w1f_fbip_u8_vec_copy_routine(),

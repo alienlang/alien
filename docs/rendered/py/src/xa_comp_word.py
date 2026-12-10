@@ -113,6 +113,10 @@ def xa_word_builtin_info(name):
         return [5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"]
     elif al_equal(name, "secret-slot-aead-open"):
         return [5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"]
+    elif al_equal(name, "secret-slot-aead-seal-into"):
+        return [7, "rt_b_secret_slot_aead_seal_into", "rt_clo_secret_slot_aead_seal_into"]
+    elif al_equal(name, "secret-slot-aead-open-into"):
+        return [7, "rt_b_secret_slot_aead_open_into", "rt_clo_secret_slot_aead_open_into"]
     elif al_equal(name, "secret-slot-hmac-into"):
         return [3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"]
     elif al_equal(name, "secret-slot-hkdf-expand"):
@@ -319,6 +323,10 @@ def xa_word_ret_type(hn, argc):
         return 1
     elif (al_equal(argc, 5) and al_equal(hn, "secret-slot-aead-seal")):
         return "str"
+    elif (al_equal(argc, 7) and al_equal(hn, "secret-slot-aead-seal-into")):
+        return "u8-vec"
+    elif (al_equal(argc, 7) and al_equal(hn, "secret-slot-aead-open-into")):
+        return "opt:u8-vec"
     elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-hmac-into")):
         return 1
     elif (al_equal(argc, 4) and al_equal(hn, "secret-slot-hkdf-expand")):
@@ -395,6 +403,14 @@ def xa_word_arg_type(hn, argc, idx):
             return 1
         else:
             return "str"
+    elif (al_equal(argc, 7) and
+        al_truthy(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))):
+        if (al_equal(idx, 0) or al_equal(idx, 5)):
+            return "u8-vec"
+        elif (al_equal(idx, 3) or al_equal(idx, 4)):
+            return "str"
+        else:
+            return 1
     elif (al_equal(argc, 3) and
         al_truthy(xa_str_in(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12"))):
         if (idx < 2):
@@ -562,7 +578,9 @@ def xa_word_rt_kind(rtn):
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
         "rt_b_u8_vec_fill",
-        "rt_fbip_u8_vec_fill"
+        "rt_fbip_u8_vec_fill",
+        "rt_b_secret_slot_aead_seal_into",
+        "rt_fbip_secret_slot_aead_seal_into"
     )):
         return "u8-vec"
     elif al_truthy(xa_word_strbuf_rt_p(rtn)):
@@ -670,7 +688,10 @@ def xa_word_rt_arity2_p(rtn):
                             "rt_b_secret_slot_aes128_ecb",
                             "rt_b_secret_slot_ct_eq"
                         ),
-                        lambda: (al_equal(rtn, "rt_keccak4x_hw") or al_equal(rtn, "rt_keccak1x_hw"))
+                        lambda: (
+                            al_equal(rtn, "rt_keccak4x_hw") or
+                            (al_equal(rtn, "rt_keccak1x_hw") or al_equal(rtn, "rt_keccak1x_avx512"))
+                        )
                     )
                 )
             )
@@ -764,7 +785,8 @@ def xa_word_rt_arity5_p(rtn):
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
-        "rt_b_u8_vec_eq_range"
+        "rt_b_u8_vec_eq_range",
+        "rt_keccak1x_absorb_avx512"
     )
 
 # Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the

@@ -3179,6 +3179,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_sha512_blocks_avx512") ||
     al_equal(nm, "rt_pqc_hw_probe") ||
     al_equal(nm, "rt_keccak1x_hw") ||
+    al_equal(nm, "rt_keccak1x_avx512") ||
+    al_equal(nm, "rt_keccak1x_absorb_avx512") ||
     al_equal(nm, "rt_keccak4x_hw") ||
     al_equal(nm, "rt_ntt_avx2") ||
     al_equal(nm, "rt_pqmul_avx2") ||

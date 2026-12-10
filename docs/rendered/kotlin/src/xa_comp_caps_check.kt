@@ -1033,6 +1033,9 @@ fun xaUqRoUpdIdx(hn: Any?, argc: Any?): Any? {
         (argc == 5L && hn == "u8-vec-copy") -> {
             return 0L
         }
+        (argc == 7L && xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into") != null) -> {
+            return 0L
+        }
         (argc == 7L && hn == "f32-vec-dot-rows") -> {
             return 6L
         }
@@ -1090,7 +1093,15 @@ fun xaUqDropBorrowNm(bs: Any?, nm: Any?, acc: Any?): Any? {
 // reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 fun xaUqRoUpdBorrows(hn: Any?, ro: Any?, targ: Any?, env: Any?): Any? {
     val bs = xaUqCollectRoBorrows(ro, env, null)
-    if (xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy") != null && symbolp(targ) && targ != null) {
+    if (xaStrIn(
+            hn,
+            "u8-vec-blit-2d",
+            "u8-vec-copy",
+            "secret-slot-aead-seal-into",
+            "secret-slot-aead-open-into"
+        ) != null &&
+        symbolp(targ) &&
+        targ != null) {
         return xaUqDropBorrowNm(bs, targ.toString(), null)
     } else {
         return bs

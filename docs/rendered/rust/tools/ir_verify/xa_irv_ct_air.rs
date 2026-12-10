@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 230 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1286,6 +1286,10 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_chacha20_poly1305_open") ||
         (name == "rt_b_bytes_aes256_gcm_siv_open")) {
         "aead-open"
+    } else if ((name == "rt_b_secret_slot_aead_seal_into") || (name == "rt_fbip_secret_slot_aead_seal_into")) {
+        "sslot-seal-into"
+    } else if ((name == "rt_b_secret_slot_aead_open_into") || (name == "rt_fbip_secret_slot_aead_open_into")) {
+        "sslot-open-into"
     } else if (name == "rt_b_bytes_modexp_ct") {
         "modexp"
     } else if (name == "rt_b_strbuf_new") {
@@ -1400,6 +1404,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_blake2b(c, name, args, site, where_)
     } else if ((kind == "aead-ecb") || (kind == "aead-seal") || (kind == "aead-open")) {
         xct_rt_aead(c, kind, name, args, site, where_)
+    } else if ((kind == "sslot-seal-into") || (kind == "sslot-open-into")) {
+        xct_rt_sslot_aead_into(c, (kind == "sslot-open-into"), name, args, site, where_)
     } else if (kind == "modexp") {
         xct_rt_modexp(c, name, args, site, where_)
     } else if (kind == "strcopy") {
@@ -1782,6 +1788,43 @@ pub fn xct_rt_aead(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, sit
         xct_with_ln(xct_ptr_av(site, "str"), ln)
     };
     (c3, ret)
+}
+
+/// CT summary of `secret-slot-aead-{seal,open}-into` (`rt_b_` copy, `rt_fbip_` in place): dst/src/nonce/aad pointers,
+/// alg, handle, lengths and src-len must all be public; secret SecretSlot key + src/aad/nonce content taint dst bytes
+/// (with `open-into` returning a declassified `u8-vec | nil` verdict while keeping plaintext bytes secret-tainted).
+pub fn xct_rt_sslot_aead_into(c: XaiCfgMap, opn: bool, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let a0 = xct_arg(args, 0);
+    let a1 = xct_arg(args, 1);
+    let a2 = xct_arg(args, 2);
+    let a3 = xct_arg(args, 3);
+    let a4 = xct_arg(args, 4);
+    let a5 = xct_arg(args, 5);
+    let a6 = xct_arg(args, 6);
+    let c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, concat("dst pointer passed to ", name), where_), a1, concat("alg passed to ", name), where_), a2, concat("secret-slot handle passed to ", name), where_);
+    let c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, concat("nonce pointer passed to ", name), where_), a4, concat("aad pointer passed to ", name), where_), a5, concat("src pointer passed to ", name), where_), a6, concat("src-len passed to ", name), where_);
+    let dids = xct_base_ids(a0);
+    let ids = append(dids, append(xct_base_ids(a3), append(xct_base_ids(a4), xct_base_ids(a5))));
+    let fb = xav_str_starts_with_p(name, "rt_fbip_");
+    let (ms, mfx) = xct_rg_read_meta(c2, ids);
+    let c3 = if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret length passed to ", name))
+    } else {
+        c2
+    };
+    let c4 = (if al_truthy(&(fb)) { xct_rg_write_loop(c3, dids, 16, true, None) } else { c3 });
+    let c5 = xct_rg_put(c4, site, None, true, None, "obj");
+    let rs = if al_truthy(&(fb)) {
+        xct_rs_union(map_put(HashMap::new(), site, true), xct_mem_rs(a0))
+    } else {
+        map_put(HashMap::new(), site, true)
+    };
+    let ret = if al_truthy(&(opn)) {
+        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 5)
+    } else {
+        xct_with_rs(xct_ptr_av(site, "obj"), rs, None)
+    };
+    (c5, ret)
 }
 
 /// CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public

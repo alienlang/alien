@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 281 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 278 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -545,8 +545,8 @@ function xaAeadWipeFrame(acc, off, n) {
 
 /**
  * Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (bit layout above; 1 = portable only).
- * `ALIEN_NO_HW_AEAD=1` forces 1, `ALIEN_NO_HW_AEAD=2` clears bits 3, 4 and 6 (the 4-block AES-NI and AVX2 leaves) and
- * `ALIEN_NO_HW_AEAD=3` clears bit 6 (the 8-block ymm loops), so tests check every leaf bit-for-bit on one host.
+ * `ALIEN_NO_HW_AEAD=1` forces 1, `=2` clears bits 3, 4, 6 and 7 (4-block AES-NI / AVX2 leaves), `=3` clears bits
+ * 6 and 7 (no 512-bit VAES/IFMA loops), and `=4` clears only bit 7 (AVX-512 vpmuludq instead of IFMA).
  */
 // local
 function xaRtAeadProbeOnto(acc) {
@@ -595,13 +595,16 @@ function xaRtAeadProbeOnto(acc) {
     jcc("ne", ".Laead_env_lp"),
     cmpRi(0n, 49n),
     jcc("e", ".Laead_env_sw"),
-    movRi(7n, -65n),
+    movRi(7n, -193n),
     cmpRi(0n, 51n),
+    jcc("e", ".Laead_env_none"),
+    movRi(7n, -129n),
+    cmpRi(0n, 52n),
     jcc("e", ".Laead_env_none"),
     movRi(7n, -1n),
     cmpRi(0n, 50n),
     jcc("ne", ".Laead_env_lp"),
-    movRi(7n, -89n),
+    movRi(7n, -217n),
     jmp(".Laead_env_none"),
     label(".Laead_env_sw"),
     addRi(4n, 24n),
@@ -659,6 +662,10 @@ function xaRtAeadProbeOnto(acc) {
     cmpRi(11n, 230n),
     jcc("ne", ".Laead_probe_done"),
     orRi(8n, 16n),
+    testRi(3n, 2097152n),
+    jcc("e", ".Laead_probe_bw"),
+    orRi(8n, 128n),
+    label(".Laead_probe_bw"),
     testRi(3n, 1073741824n),
     jcc("e", ".Laead_probe_done"),
     testRi(8n, 8n),
@@ -1114,6 +1121,14 @@ function xaAeadHpair(acc, loSrc, hiSrc, dst) {
   );
 }
 
+/** Fill the VAES broadcast round keys, counter steps, and byte-swap mask in `[rsp + 448..1247]`. */
+// local
+function xaAeadVaesFrameTail(acc, nr) {
+  const a6 = xaAeadStoreU32s(xaAeadStoreU32s(xaAeadYrkLoop(acc, 0n, nr), 0n, 1056n, [1n, 0n, 0n, 0n, 2n, 0n, 0n, 0n, 3n, 0n, 0n, 0n, 4n, 0n, 0n, 0n]), 0n, 1120n, [5n, 0n, 0n, 0n, 6n, 0n, 0n, 0n, 7n, 0n, 0n, 0n, 8n, 0n, 0n, 0n]);
+  const a7 = xaAeadStoreU32s(a6, 0n, 1184n, [8n, 0n, 0n, 0n, 8n, 0n, 0n, 0n]);
+  return xaAeadStoreU32s(a7, 0n, 1216n, [202182159n, 134810123n, 67438087n, 66051n, 202182159n, 134810123n, 67438087n, 66051n]);
+}
+
 /**
  * With flags bit 3 (r8 = ctx, xmm10 = H^4'), compute H^5'..H^8' and fill the VAES frame: broadcast round keys,
  * H pairs, counter steps and the ymm byte-swap mask (label prefix `p`).
@@ -1126,12 +1141,7 @@ function xaAeadVaesSetup(acc, nr, p) {
   const a3 = xaAsm(xaAeadGhashMul(a2), movdquMx(4n, 1280n, 10n));
   const a4 = xaAsm(xaAeadGhashMul(a3), movdquMx(4n, 1296n, 10n));
   const a5 = xaAeadHpair(xaAeadHpair(xaAeadHpair(xaAeadHpair(a4, 1296n, 1280n, 928n), 1264n, 1248n, 960n), 368n, 352n, 992n), 336n, 320n, 1024n);
-  const a6 = xaAeadStoreU32s(xaAeadStoreU32s(xaAeadYrkLoop(a5, 0n, nr), 0n, 1056n, [1n, 0n, 0n, 0n, 2n, 0n, 0n, 0n, 3n, 0n, 0n, 0n, 4n, 0n, 0n, 0n]), 0n, 1120n, [5n, 0n, 0n, 0n, 6n, 0n, 0n, 0n, 7n, 0n, 0n, 0n, 8n, 0n, 0n, 0n]);
-  const a7 = xaAeadStoreU32s(a6, 0n, 1184n, [8n, 0n, 0n, 0n, 8n, 0n, 0n, 0n]);
-  return xaAsm(
-    xaAeadStoreU32s(a7, 0n, 1216n, [202182159n, 134810123n, 67438087n, 66051n, 202182159n, 134810123n, 67438087n, 66051n]),
-    label((p + "_novaes"))
-  );
+  return xaAsm(xaAeadVaesFrameTail(a5, nr), label((p + "_novaes")));
 }
 
 /**
@@ -1174,55 +1184,27 @@ function xaAeadVaesCtr(acc, nr, p) {
 }
 
 /**
- * Add the 4 carry-less products of the byte-swapped ciphertext zmm(4 + j) (X folded into lane 0 when `xin` and
- * j = 0) by the H quad at `[rsp + q + 64 j]` to lo zmm8 / hi zmm9 / middle zmm14 (`first` initializes them; zmm12
- * temporary, `c` consumed). AES-128 (`nr` = 10) keeps Q0..Q3 in zmm27..zmm30, otherwise the quad is loaded into zmm11.
- */
-// local
-function xaAeadZghashAcc(acc, j, first, nr, q, xin) {
-  const c = (4n + j);
-  const h = (((nr === 10n) && (q === 1344n)) ? (27n + j) : 11n);
-  const a0 = xaAeadZ3(acc, 2n, 0n, 0n, c, c, 31n, -1n);
-  const a1 = ((al_truthy(xin) && (j === 0n)) ? xaAeadZxor(a0, c, c, 10n) : a0);
-  const a2 = ((h === 11n) ? xaAeadZld(a1, 11n, 4n, (q + (64n * j))) : a1);
-  if (al_truthy(first)) {
-    return xaAeadZxor(xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(a2, 8n, c, h, 0n), 9n, c, h, 17n), 14n, c, h, 1n), c, c, h, 16n), 14n, 14n, c);
-  } else {
-    const a3 = xaAeadZxor(xaAeadZclmul(a2, 12n, c, h, 0n), 8n, 8n, 12n);
-    const a4 = xaAeadZxor(xaAeadZclmul(a3, 12n, c, h, 17n), 9n, 9n, 12n);
-    return xaAeadZ3(xaAeadZclmul(xaAeadZclmul(a4, 12n, c, h, 1n), c, c, h, 16n), 3n, 1n, 37n, 14n, 12n, c, 150n);
-  }
-}
-
-/**
  * Fold the middle zmm `mid` into zmm `lo` / `hi` and reduce every 128-bit lane into `hi` with the constant at
- * `[rsp + 1600]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
+ * `[rsp + 1472]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
  */
 // local
 function xaAeadZreduce(acc, lo, hi, mid, t) {
   const a0 = xaAeadEv(xaAeadEv(acc, 2n, 1n, 1n, 0n, t, 115n, 7n, mid, 8n), 2n, 1n, 1n, 0n, mid, 115n, 3n, mid, 8n);
-  const a1 = xaAeadEvm(xaAeadZxor(xaAeadZxor(a0, lo, lo, t), hi, hi, mid), 2n, 1n, 3n, 0n, lo, 68n, t, 4n, 1600n, 64n, 0n);
-  const a2 = xaAeadEvm(xaAeadZxor(xaAeadEv(a1, 2n, 1n, 1n, 0n, 0n, 112n, lo, lo, 78n), lo, lo, t), 2n, 1n, 3n, 0n, lo, 68n, t, 4n, 1600n, 64n, 0n);
+  const a1 = xaAeadEvm(xaAeadZxor(xaAeadZxor(a0, lo, lo, t), hi, hi, mid), 2n, 1n, 3n, 0n, lo, 68n, t, 4n, 1472n, 64n, 0n);
+  const a2 = xaAeadEvm(xaAeadZxor(xaAeadEv(a1, 2n, 1n, 1n, 0n, 0n, 112n, lo, lo, 78n), lo, lo, t), 2n, 1n, 3n, 0n, lo, 68n, t, 4n, 1472n, 64n, 0n);
   return xaAeadZ3(xaAeadEv(a2, 2n, 1n, 1n, 0n, 0n, 112n, lo, lo, 78n), 3n, 1n, 37n, hi, lo, t, 150n);
 }
 
-/** zmm `dst` = zmm `a` * zmm `h` lane-wise, reduced (`a` and `h` kept; temporaries `lo`, `mid`, `t`). */
-// local
-function xaAeadZmulr(acc, dst, a, h, lo, mid, t) {
-  const a0 = xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(acc, lo, a, h, 0n), dst, a, h, 17n), mid, a, h, 1n), t, a, h, 16n);
-  return xaAeadZreduce(xaAeadZxor(a0, mid, mid, t), lo, dst, mid, t);
-}
-
 /**
- * Emit one 16-block GHASH part over the big-endian block quads zmm4..zmm7 with the H quads at `[rsp + q]`: `init`
- * starts new lo / hi / middle sums, `xin` folds X into the first block, and `red` reduces and folds the 4 lanes into
- * xmm10 (X).
+ * Emit one 16-block paired Karatsuba GHASH part over big-endian block quads zmm4..zmm7 with H quads at `[r10 + q]`
+ * and Karatsuba middles at `[r10 + qk]`: `init` starts new lo / hi / mid_k sums, `xin` folds X into the first block,
+ * and `red` finishes `mid = mid_k ^ lo ^ hi`, reduces, and folds the 4 lanes into xmm10 (X).
  */
 // local
-function xaAeadZghashPart(acc, nr, q, xin, init, red) {
-  const a0 = xaAeadZghashAcc(xaAeadZghashAcc(xaAeadZghashAcc(xaAeadZghashAcc(acc, 0n, init, nr, q, xin), 1n, null, nr, q, xin), 2n, null, nr, q, xin), 3n, null, nr, q, xin);
+function xaAeadZghashPart(acc, nr, q, qk, xin, init, red) {
+  const a0 = xaAeadGcmZghashKPair(xaAeadGcmZghashKPair(acc, 0n, init, nr, q, qk, xin), 2n, null, nr, q, qk, xin);
   if (al_truthy(red)) {
-    return xaAeadXvpxor(xaAeadVextracti128(xaAeadVx(xaAeadEv(xaAeadZreduce(a0, 8n, 9n, 14n, 12n), 2n, 1n, 3n, 1n, 0n, 59n, 9n, 12n, 1n), 1n, 1n, 1n, 9n, 239n, 9n, 12n, -1n), 12n, 9n, 1n), 10n, 9n, 12n);
+    return xaAeadXvpxor(xaAeadVextracti128(xaAeadVx(xaAeadEv(xaAeadZreduce(xaAeadZ3(a0, 3n, 1n, 37n, 14n, 8n, 9n, 150n), 8n, 9n, 14n, 12n), 2n, 1n, 3n, 1n, 0n, 59n, 9n, 12n, 1n), 1n, 1n, 1n, 9n, 239n, 9n, 12n, -1n), 12n, 9n, 1n), 10n, 9n, 12n);
   } else {
     return a0;
   }
@@ -1275,64 +1257,40 @@ function xaAeadZld4(acc) {
   return xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(acc, 4n, 6n, 0n), 5n, 6n, 64n), 6n, 6n, 128n), 7n, 6n, 192n);
 }
 
-/** Broadcast round keys rk[r..nr] into zmm(16 + r). */
+/** Broadcast round keys rk[r..nr] from `[base + off0 + 16*r]` into zmm(16 + r). */
 // local
-function xaAeadZrkLoop(acc, r, nr) {
+function xaAeadZrkLoop(acc, base, off0, r, nr) {
   if ((r > nr)) {
     return acc;
   } else {
-    return xaAeadZrkLoop(xaAeadZbcast(acc, (16n + r), (16n * r)), (r + 1n), nr);
-  }
-}
-
-/** Emit `vinserti32x4 zmm_dst, zmm_src, [rsp + off], imm8`. */
-// local
-function xaAeadZinsM(acc, dst, src, off, imm) {
-  return xaAeadEvm(acc, 2n, 1n, 3n, 0n, src, 56n, dst, 4n, off, 16n, imm);
-}
-
-/**
- * Compute the H quads in registers and store them: Q3 (zmm0) = H^4'..H^1', Q2 (zmm2) = Q3 * H^4,
- * Q1 (zmm4) = Q3 * H^8 and Q0 (zmm8) = Q2 * H^8, then Q4..Q7 = Q0..Q3 * H^16 (3 dependent multiply levels); AES-128
- * also copies Q0..Q3 into zmm27..zmm30.
- */
-// local
-function xaAeadZhpow(acc, nr) {
-  const a0 = xaAeadZinsM(xaAeadZinsM(xaAeadZinsM(xaAeadZbcast(acc, 0n, 368n), 0n, 0n, 352n, 1n), 0n, 0n, 336n, 2n), 0n, 0n, 320n, 3n);
-  const a1 = xaAeadZmulr(xaAeadZbcast(a0, 1n, 368n), 2n, 0n, 1n, 3n, 5n, 6n);
-  const a2 = xaAeadZmulr(xaAeadZmulr(xaAeadZ3(a1, 3n, 1n, 67n, 3n, 2n, 2n, 0n), 4n, 0n, 3n, 5n, 6n, 7n), 8n, 2n, 3n, 9n, 12n, 14n);
-  const a3 = xaAeadZmulr(xaAeadZmulr(xaAeadZ3(a2, 3n, 1n, 67n, 15n, 8n, 8n, 0n), 1n, 8n, 15n, 3n, 5n, 6n), 7n, 4n, 15n, 9n, 12n, 14n);
-  const a4 = xaAeadZmulr(xaAeadZmulr(a3, 3n, 2n, 15n, 5n, 6n, 9n), 5n, 0n, 15n, 6n, 12n, 14n);
-  const a5 = xaAeadZst(xaAeadZst(xaAeadZst(xaAeadZst(a4, 4n, 1344n, 8n), 4n, 1408n, 4n), 4n, 1472n, 2n), 4n, 1536n, 0n);
-  const a6 = xaAeadZst(xaAeadZst(xaAeadZst(xaAeadZst(a5, 4n, 1664n, 1n), 4n, 1728n, 7n), 4n, 1792n, 3n), 4n, 1856n, 5n);
-  if ((nr === 10n)) {
-    return xaAeadEv(xaAeadEv(xaAeadEv(xaAeadEv(a6, 2n, 1n, 1n, 1n, 0n, 111n, 27n, 8n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 28n, 4n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 29n, 2n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 30n, 0n, -1n);
-  } else {
-    return a6;
+    return xaAeadZrkLoop(xaAeadEvm(acc, 2n, 1n, 2n, 0n, 0n, 90n, (16n + r), base, (off0 + (16n * r)), 16n, -1n), base, off0, (r + 1n), nr);
   }
 }
 
 /**
- * Fill the zmm frame: the counters xmm11 + 1..4 into the lanes of zmm13 (built in xmm0..xmm3), round keys,
- * byte-swap mask, reduction constant, H quads and the counter step (zmm15).
+ * Fill the zmm state: counters xmm11 + 1..4 in zmm13, byte-swap mask, reduction constant, counter step (zmm15),
+ * round keys (directly from cache on cached calls to avoid store-to-load stalls), and base pointer r10.
  */
 // local
-function xaAeadZsetup(acc, nr) {
+function xaAeadZsetup(acc, nr, p) {
   const a0 = xaAeadVxm(xaAeadVxm(xaAeadVxm(xaAeadVxm(acc, 0n, 1n, 1n, 11n, 254n, 0n, 4n, 304n, -1n), 0n, 1n, 1n, 0n, 254n, 1n, 4n, 304n, -1n), 0n, 1n, 1n, 1n, 254n, 2n, 4n, 304n, -1n), 0n, 1n, 1n, 2n, 254n, 3n, 4n, 304n, -1n);
   const a1 = xaAeadEv(xaAeadEv(xaAeadEv(a0, 2n, 1n, 3n, 0n, 0n, 56n, 13n, 1n, 1n), 2n, 1n, 3n, 0n, 13n, 56n, 13n, 2n, 2n), 2n, 1n, 3n, 0n, 13n, 56n, 13n, 3n, 3n);
-  const a2 = xaAeadZbcast(xaAeadZrkLoop(xaAsm(a1, movdquMx(4n, 1312n, 6n)), 0n, nr), 31n, 1312n);
-  const a3 = xaAeadZst(xaAeadZbcast(xaAsm(a2, movdquMx(4n, 256n, 7n)), 12n, 256n), 4n, 1600n, 12n);
-  return xaAeadZbcast(xaAeadStoreU32s(xaAeadZhpow(a3, nr), 0n, 256n, [4n, 0n, 0n, 0n]), 15n, 256n);
-}
-
-/** Store zmm16 (zero) over the `n` 64-byte frame slots from `[rsp + off]`. */
-// local
-function xaAeadZwipeSlots(acc, off, n) {
-  if ((n === 0n)) {
-    return acc;
-  } else {
-    return xaAeadZwipeSlots(xaAeadZst(acc, 4n, off, 16n), (off + 64n), (n - 1n));
-  }
+  const a2 = xaAeadZbcast(xaAsm(a1, movdquMx(4n, 1536n, 6n)), 31n, 1536n);
+  const a3 = xaAeadZst(xaAeadZbcast(xaAsm(a2, movdquMx(4n, 256n, 7n)), 12n, 256n), 4n, 1472n, 12n);
+  const a4 = xaAsm(a3, movRm(0n, 8n, 96n), cmpRi(0n, 0n), jcc("ne", (p + "_z_ch")));
+  const a5 = xaAeadGcmZhpowTo(xaAeadZrkLoop(a4, 4n, 0n, 0n, nr), 4n);
+  const a6 = (
+    (nr === 10n)
+      ? xaAeadEv(xaAeadEv(xaAeadEv(xaAeadEv(a5, 2n, 1n, 1n, 1n, 0n, 111n, 27n, 8n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 28n, 4n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 29n, 2n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 30n, 0n, -1n)
+      : a5
+  );
+  const a7 = xaAeadZrkLoop(xaAsm(a6, movRr(10n, 4n), jmp((p + "_z_hd")), label((p + "_z_ch")), movRm(10n, 8n, 88n)), 10n, 64n, 0n, nr);
+  const a8 = (
+    (nr === 10n)
+      ? xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(a7, 27n, 10n, 960n), 28n, 10n, 1024n), 29n, 10n, 1088n), 30n, 10n, 1152n)
+      : a7
+  );
+  return xaAeadZbcast(xaAeadStoreU32s(xaAsm(a8, label((p + "_z_hd"))), 0n, 256n, [4n, 0n, 0n, 0n]), 15n, 256n);
 }
 
 /** Zero zmm`i`..zmm31 (vzeroupper does not reach them). */
@@ -1347,7 +1305,7 @@ function xaAeadZwipeRegs(acc, i) {
 
 /**
  * Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants
- * (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 and the H-derived frame slots.
+ * (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 (frame slots are wiped in xa-aead-gcm-wipe-any).
  */
 // local
 function xaAeadZexit(acc) {
@@ -1355,12 +1313,12 @@ function xaAeadZexit(acc) {
   const a1 = xaAsm(
     a0,
     vzeroupper(),
-    movdquXm(6n, 4n, 1312n),
-    movdquXm(7n, 4n, 1600n),
+    movdquXm(6n, 4n, 1536n),
+    movdquXm(7n, 4n, 1472n),
     movdquXm(8n, 4n, 320n),
     movdquXm(9n, 4n, 384n)
   );
-  return xaAeadZwipeRegs(xaAeadZwipeSlots(xaAeadZwipeSlots(xaAeadZxor(a1, 16n, 16n, 16n), 1344n, 4n), 1664n, 4n), 17n);
+  return xaAeadZwipeRegs(xaAeadZxor(a1, 16n, 16n, 16n), 17n);
 }
 
 /**
@@ -1381,38 +1339,38 @@ function xaAeadZaesCtr(acc, nr, p) {
     vzeroupper()
   );
   const a1 = xaAsm(
-    xaAeadZstep(xaAsm(xaAeadZsetup(a0, nr), cmpRi(9n, 0n), jcc("ne", (p + "_zo"))), nr, null, [4n, 5n, 6n, 7n]),
+    xaAeadZstep(xaAsm(xaAeadZsetup(a0, nr, p), cmpRi(9n, 0n), jcc("ne", (p + "_zo"))), nr, null, [4n, 5n, 6n, 7n]),
     label((p + "_zs1")),
     cmpRi(1n, 256n),
     jcc("b", (p + "_zf1"))
   );
   const a2 = xaAsm(
-    xaAeadZstep(a1, nr, xaAeadZghashPart(null, nr, 1664n, true, true, null), [4n, 5n, 6n, 7n]),
+    xaAeadZstep(a1, nr, xaAeadZghashPart(null, nr, 1216n, 704n, true, true, null), [4n, 5n, 6n, 7n]),
     cmpRi(1n, 256n),
     jcc("b", (p + "_zf2"))
   );
   const a3 = xaAsm(
-    xaAeadZstep(a2, nr, xaAeadZghashPart(null, nr, 1344n, null, null, true), [4n, 5n, 6n, 7n]),
+    xaAeadZstep(a2, nr, xaAeadZghashPart(null, nr, 960n, 448n, null, null, true), [4n, 5n, 6n, 7n]),
     jmp((p + "_zs1")),
     label((p + "_zf1"))
   );
-  const a4 = xaAsm(xaAeadZghashPart(a3, nr, 1344n, true, true, true), jmp((p + "_zx")), label((p + "_zf2")));
+  const a4 = xaAsm(xaAeadZghashPart(a3, nr, 960n, 448n, true, true, true), jmp((p + "_zx")), label((p + "_zf2")));
   const a5 = xaAsm(
-    xaAeadZghashPart(a4, nr, 1344n, null, null, true),
+    xaAeadZghashPart(a4, nr, 960n, 448n, null, null, true),
     jmp((p + "_zx")),
     label((p + "_zo")),
     cmpRi(1n, 512n),
     jcc("b", (p + "_zo1"))
   );
-  const a6 = xaAeadZstep(xaAeadZld4(a5), nr, xaAeadZghashPart(null, nr, 1664n, true, true, null), [0n, 1n, 2n, 3n]);
+  const a6 = xaAeadZstep(xaAeadZld4(a5), nr, xaAeadZghashPart(null, nr, 1216n, 704n, true, true, null), [0n, 1n, 2n, 3n]);
   const a7 = xaAsm(
-    xaAeadZstep(xaAeadZld4(a6), nr, xaAeadZghashPart(null, nr, 1344n, null, null, true), [0n, 1n, 2n, 3n]),
+    xaAeadZstep(xaAeadZld4(a6), nr, xaAeadZghashPart(null, nr, 960n, 448n, null, null, true), [0n, 1n, 2n, 3n]),
     jmp((p + "_zo")),
     label((p + "_zo1")),
     cmpRi(1n, 256n),
     jcc("b", (p + "_zx"))
   );
-  const a8 = xaAeadZstep(xaAeadZld4(a7), nr, xaAeadZghashPart(null, nr, 1344n, true, true, true), [0n, 1n, 2n, 3n]);
+  const a8 = xaAeadZstep(xaAeadZld4(a7), nr, xaAeadZghashPart(null, nr, 960n, 448n, true, true, true), [0n, 1n, 2n, 3n]);
   return xaAsm(xaAeadZexit(xaAsm(a8, label((p + "_zx")))), label((p + "_z_skip")));
 }
 
@@ -1458,10 +1416,10 @@ function xaAeadGcmBulk4Onto(acc, nr, p) {
     movdquMx(2n, 48n, 3n),
     cmpRi(9n, 0n),
     jcc("e", (p + "_bulk4_h")),
-    movdquXm(0n, 6n, 0n),
-    movdquXm(1n, 6n, 16n),
-    movdquXm(2n, 6n, 32n),
-    movdquXm(3n, 6n, 48n),
+    movdqaXx(0n, 4n),
+    movdqaXx(1n, 5n),
+    movdqaXx(2n, 12n),
+    movdqaXx(3n, 13n),
     label((p + "_bulk4_h"))
   );
   const a3 = xaAeadGhash4(a2);
@@ -1594,19 +1552,72 @@ function xaAeadGcmJ0Onto(acc, p) {
 }
 
 /**
- * Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
- * Leaves r8 = ctx.
+ * Emit GCM key-schedule + H-power setup with optional pre-expanded cache (ctx[88]=cache_ptr, ctx[96]=0 uncached /
+ * 1 MISS populate / 2 HIT reuse). Leaves r8 = ctx, xmm6 = bswap, xmm7 = poly, xmm8 = H^1', xmm9 = H^1'_k.
+ */
+// local
+function xaAeadGcmKeySetup(acc, nr, p) {
+  const a0 = xaAeadLoadXmm128(xaAeadLoadXmm128(xaAeadStoreU32s(acc, 0n, 304n, [1n, 0n, 0n, 0n]), 6n, 0n, 256n, [202182159n, 134810123n, 67438087n, 66051n]), 7n, 0n, 256n, [0n, 3254779904n, 0n, 0n]);
+  const a1 = xaAsm(
+    a0,
+    movRm(8n, 4n, 272n),
+    movRm(0n, 8n, 96n),
+    cmpRi(0n, 2n),
+    jcc("e", (p + "_chit")),
+    movRm(7n, 8n, 0n)
+  );
+  const a2 = xaAeadEnc1(xaAsm(xaAeadExpandOnto(a1, nr), pxorXx(8n, 8n)), 8n, nr);
+  const a3 = xaAeadVaesSetup(xaAsm(xaAeadGcmHpowersOnto(xaAeadGhashInitH(xaAsm(a2, pshufbXx(8n, 6n)))), movRm(8n, 4n, 272n)), nr, p);
+  const a4 = xaAsm(a3, movRm(0n, 8n, 96n), cmpRi(0n, 1n), jcc("ne", (p + "_sj0")), movRm(10n, 8n, 88n));
+  const a5 = xaAeadGcmCopy16(xaAeadGcmCopy16(a4, 10n, 64n, 4n, 0n, (nr + 1n)), 10n, 320n, 4n, 320n, 8n);
+  const a6 = xaAsm(
+    a5,
+    movRm(0n, 8n, 72n),
+    testRi(0n, 64n),
+    jcc("ne", (p + "_cmz")),
+    andRi(0n, 72n),
+    cmpRi(0n, 8n),
+    jcc("ne", (p + "_sj0"))
+  );
+  const a7 = xaAsm(
+    xaAeadGcmCopy16(a6, 10n, 1472n, 4n, 928n, 8n),
+    jmp((p + "_sj0")),
+    label((p + "_cmz")),
+    vzeroupper(),
+    movdquMx(4n, 1536n, 6n),
+    movdquMx(4n, 256n, 7n)
+  );
+  const a8 = xaAeadGcmZhpowTo(xaAeadZst(xaAeadZbcast(a7, 12n, 256n), 4n, 1472n, 12n), 10n);
+  const a9 = xaAsm(
+    a8,
+    vzeroupper(),
+    movdquXm(6n, 4n, 1536n),
+    movdquXm(7n, 4n, 1472n),
+    movdquXm(8n, 4n, 320n),
+    movdquXm(9n, 4n, 384n),
+    jmp((p + "_sj0")),
+    label((p + "_chit")),
+    movRm(10n, 8n, 88n)
+  );
+  const a10 = xaAsm(
+    xaAeadGcmCopy16(xaAeadGcmCopy16(a9, 4n, 0n, 10n, 64n, (nr + 1n)), 4n, 320n, 10n, 320n, 8n),
+    movdquXm(8n, 10n, 320n),
+    movdquXm(9n, 10n, 384n),
+    movRm(0n, 8n, 72n),
+    andRi(0n, 72n),
+    cmpRi(0n, 8n),
+    jcc("ne", (p + "_sj0"))
+  );
+  return xaAsm(xaAeadVaesFrameTail(xaAeadGcmCopy16(a10, 4n, 928n, 10n, 1472n, 8n), nr), label((p + "_sj0")));
+}
+
+/**
+ * Emit GCM setup for `nr` rounds: key schedule / cache load, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X,
+ * then GHASH AAD. Leaves r8 = ctx.
  */
 // local
 function xaAeadGcmSetupOnto(acc, nr, p) {
-  const a1 = xaAeadExpandOnto(acc, nr);
-  const a1b = xaAeadStoreU32s(a1, 0n, 304n, [1n, 0n, 0n, 0n]);
-  const a1c = xaAeadLoadXmm128(a1b, 6n, 0n, 256n, [202182159n, 134810123n, 67438087n, 66051n]);
-  const a1d = xaAeadLoadXmm128(a1c, 7n, 0n, 256n, [0n, 3254779904n, 0n, 0n]);
-  const a3 = xaAeadEnc1(xaAsm(a1d, pxorXx(8n, 8n)), 8n, nr);
-  const a4 = xaAeadGcmHpowersOnto(xaAeadGhashInitH(xaAsm(a3, pshufbXx(8n, 6n))));
-  const a4b = xaAeadVaesSetup(xaAsm(a4, movRm(8n, 4n, 272n)), nr, p);
-  const a5 = xaAsm(xaAeadGcmJ0Onto(a4b, p), movdqaXx(0n, 11n));
+  const a5 = xaAsm(xaAeadGcmJ0Onto(xaAeadGcmKeySetup(acc, nr, p), p), movdqaXx(0n, 11n));
   const a6 = xaAeadEnc1(a5, 0n, nr);
   const a7 = xaAsm(
     a6,
@@ -1634,17 +1645,17 @@ function xaAeadGcmSetupOnto(acc, nr, p) {
 }
 
 /**
- * Zero the first 1312 bytes of the GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15
+ * Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
  * before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
- * zmm loop wiped zmm16..zmm31 and its frame slots).
+ * zmm loop wiped zmm16..zmm31).
  */
 // local
 function xaAeadGcmWipe(acc) {
-  return xaAeadZeroXmms(xaAeadWipe16(xaAsm(acc, pxorXx(1n, 1n)), 0n, 82n), 0n);
+  return xaAeadZeroXmms(xaAeadWipe16(xaAsm(acc, pxorXx(1n, 1n)), 0n, 92n), 0n);
 }
 
 /**
- * Zero the first 1312 frame bytes with 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
+ * Zero the first 1472 frame bytes with 23 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
  * (r8 = ctx), else run `xa-aead-gcm-wipe`; label prefix `p`.
  */
 // local
@@ -1652,7 +1663,7 @@ function xaAeadGcmWipeAny(acc, p) {
   const a0 = xaAsm(acc, movRm(9n, 8n, 72n), testRi(9n, 64n), jcc("e", (p + "_wsse")));
   return xaAsm(
     xaAeadGcmWipe(xaAsm(
-      xaAeadVzeroall(xaAeadYst(xaAeadZwipeFrame(xaAeadZxor(a0, 0n, 0n, 0n), 0n, 20n), 4n, 1280n, 0n)),
+      xaAeadVzeroall(xaAeadZwipeFrame(xaAeadZxor(a0, 0n, 0n, 0n), 0n, 23n)),
       jmp((p + "_wdone")),
       label((p + "_wsse"))
     )),
@@ -1677,7 +1688,7 @@ function xaAeadZwipeFrame(acc, off, n) {
  */
 // local
 function xaRtAeadGcmOnto(acc, nr, name, p) {
-  const a0 = xaAsm(acc, label(name), subRi(4n, 1920n), movMr(4n, 272n, 7n), movRm(7n, 7n, 0n));
+  const a0 = xaAsm(acc, label(name), subRi(4n, 1600n), movMr(4n, 272n, 7n));
   const a11 = xaAsm(
     xaAeadGcmSetupOnto(a0, nr, p),
     movRm(8n, 4n, 272n),
@@ -1729,7 +1740,7 @@ function xaRtAeadGcmOnto(acc, nr, name, p) {
     label((p + "_exit")),
     movRm(8n, 4n, 272n)
   );
-  return xaAsm(xaAeadGcmWipeAny(a16, p), addRi(4n, 1920n), ret());
+  return xaAsm(xaAeadGcmWipeAny(a16, p), addRi(4n, 1600n), ret());
 }
 
 /** Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds). */
@@ -3177,14 +3188,16 @@ function xaRtPqmulAvx2Onto(acc) {
 
 /**
  * Emit an environment + CPUID capability probe at label lbl (local labels prefixed pfx): returns 1 (portable) when
- * the 16-byte variable name with the four little-endian words envw is set to exactly "1", fail-val when AVX state
- * (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, otherwise ok-val.
+ * the 16-byte variable name with the four little-endian words envw is set to "1", fail-val when AVX state
+ * (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, ok-val otherwise,
+ * and upgrades to zval when zmask > 0, the env var is not "2", XCR0 has bits 1,2,5,6,7 (0xE6) and EBX has zmask.
  */
 // local
-function xaRtEnvCpuidProbeOnto(acc, lbl, pfx, envw, ebxMask, failVal, okVal) {
-  return xaAsm(
+function xaRtEnvCpuidProbeOnto(acc, lbl, pfx, envw, ebxMask, failVal, okVal, zmask, zval) {
+  const a0 = xaAsm(
     acc,
     label(lbl),
+    xorRr(11n, 11n),
     movRrip(8n, "rt_cli_envp"),
     cmpRi(8n, 0n),
     jcc("e", (pfx + "cpuid")),
@@ -3218,15 +3231,35 @@ function xaRtEnvCpuidProbeOnto(acc, lbl, pfx, envw, ebxMask, failVal, okVal) {
     label((pfx + "env_hit")),
     movzxRm8(0n, 9n, 0n),
     cmpRi(0n, 49n),
-    jcc("ne", (pfx + "env_lp")),
+    jcc("ne", ((zmask > 0n) ? (pfx + "env_c2") : (pfx + "env_lp"))),
     movzxRm8(0n, 9n, 1n),
     cmpRi(0n, 0n),
     jcc("ne", (pfx + "env_lp")),
     addRi(4n, 24n),
     movRi(0n, 1n),
-    ret(),
-    label((pfx + "env_none")),
-    addRi(4n, 24n),
+    ret()
+  );
+  const a1 = (
+    (zmask > 0n)
+      ? xaAsm(
+        a0,
+        label((pfx + "env_c2")),
+        cmpRi(0n, 50n),
+        jcc("ne", (pfx + "env_lp")),
+        movzxRm8(0n, 9n, 1n),
+        cmpRi(0n, 0n),
+        jcc("ne", (pfx + "env_lp")),
+        movRi(11n, 1n),
+        jmp((pfx + "env_done")),
+        label((pfx + "env_none")),
+        xorRr(11n, 11n),
+        label((pfx + "env_done")),
+        addRi(4n, 24n)
+      )
+      : xaAsm(a0, label((pfx + "env_none")), addRi(4n, 24n))
+  );
+  const a2 = xaAsm(
+    a1,
     label((pfx + "cpuid")),
     push(3n),
     movRi(8n, failVal),
@@ -3238,6 +3271,7 @@ function xaRtEnvCpuidProbeOnto(acc, lbl, pfx, envw, ebxMask, failVal, okVal) {
     jcc("ne", (pfx + "done")),
     xorRr(1n, 1n),
     xgetbv(),
+    movRr(10n, 0n),
     andRi(0n, 6n),
     cmpRi(0n, 6n),
     jcc("ne", (pfx + "done")),
@@ -3249,24 +3283,40 @@ function xaRtEnvCpuidProbeOnto(acc, lbl, pfx, envw, ebxMask, failVal, okVal) {
     movRi(0n, 7n),
     xorRr(1n, 1n),
     cpuid(),
+    movRr(9n, 3n),
     andRi(3n, ebxMask),
     cmpRi(3n, ebxMask),
     jcc("ne", (pfx + "done")),
-    movRi(8n, okVal),
-    label((pfx + "done")),
-    pop(3n),
-    movRr(0n, 8n),
-    ret()
+    movRi(8n, okVal)
   );
+  const a3 = (
+    (zmask > 0n)
+      ? xaAsm(
+        a2,
+        testRr(11n, 11n),
+        jcc("ne", (pfx + "done")),
+        andRi(10n, 230n),
+        cmpRi(10n, 230n),
+        jcc("ne", (pfx + "done")),
+        movRi(0n, zmask),
+        andRr(9n, 0n),
+        cmpRr(9n, 0n),
+        jcc("ne", (pfx + "done")),
+        movRi(8n, zval)
+      )
+      : a2
+  );
+  return xaAsm(a3, label((pfx + "done")), pop(3n), movRr(0n, 8n), ret());
 }
 
 /**
- * Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when the environment has `ALIEN_NO_HW_PQC=1`,
- * else bit 2 (scalar Keccak leaf) plus bit 1 when AVX2 (CPUID.7.0:EBX bit 5) is usable: 7 or 5.
+ * Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when `ALIEN_NO_HW_PQC=1`, else bit 2 (scalar
+ * Keccak leaf) plus bit 1 when AVX2 (EBX bit 5) is usable, plus bit 3 (AVX-512VL Keccak) when AVX512F+AVX512VL
+ * (EBX bits 16,31) and XCR0 0xE6 are usable and `ALIEN_NO_HW_PQC` is not "2": 15, 7 or 5.
  */
 // local
 function xaRtPqcProbeOnto(acc) {
-  return xaRtEnvCpuidProbeOnto(acc, "rt_pqc_hw_probe", ".Lpqp_", [1162431553n, 1330536270n, 1599555679n, 1027821904n], 32n, 5n, 7n);
+  return xaRtEnvCpuidProbeOnto(acc, "rt_pqc_hw_probe", ".Lpqp_", [1162431553n, 1330536270n, 1599555679n, 1027821904n], 32n, 5n, 7n, 2147549184n, 15n);
 }
 
 /** True when any AEAD runtime entry is present in the shaken runtime routine set `rt-names`. */
@@ -3302,16 +3352,28 @@ function xaRtAeadNeededP(rtNames) {
                               (
                                 al_bool((!(xaSbHasP("rt_b_secret_slot_aead_open", rtNames) === null))) ||
                                 (
-                                  al_bool((!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) === null))) ||
+                                  al_bool((!(xaSbHasP("rt_b_secret_slot_aead_seal_into", rtNames) === null))) ||
                                   (
-                                    al_bool((!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) === null))) ||
+                                    al_bool((!(xaSbHasP("rt_fbip_secret_slot_aead_seal_into", rtNames) === null))) ||
                                     (
-                                      al_bool((!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) === null))) ||
+                                      al_bool((!(xaSbHasP("rt_b_secret_slot_aead_open_into", rtNames) === null))) ||
                                       (
-                                        al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
+                                        al_bool((!(xaSbHasP("rt_fbip_secret_slot_aead_open_into", rtNames) === null))) ||
                                         (
-                                          al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
-                                          al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                                          al_bool((!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) === null))) ||
+                                          (
+                                            al_bool((!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) === null))) ||
+                                            (
+                                              al_bool((!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) === null))) ||
+                                              (
+                                                al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
+                                                (
+                                                  al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
+                                                  al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                                                )
+                                              )
+                                            )
+                                          )
                                         )
                                       )
                                     )
@@ -4079,7 +4141,7 @@ function xaRtEccLookupOnto(acc) {
  */
 // local
 function xaRtEccProbeOnto(acc) {
-  return xaRtEnvCpuidProbeOnto(acc, "rt_ecc_hw_probe", ".Lecp_", [1162431553n, 1330536270n, 1599555679n, 1027818309n], 524576n, 1n, 3n);
+  return xaRtEnvCpuidProbeOnto(acc, "rt_ecc_hw_probe", ".Lecp_", [1162431553n, 1330536270n, 1599555679n, 1027818309n], 524576n, 1n, 3n, 0n, 0n);
 }
 
 /** True when the field VM is present in the shaken runtime routine set `rt-names`. */
@@ -4623,7 +4685,7 @@ function xaRtMontRmodnHwOnto(acc) {
  */
 // local
 function xaRtModexpProbeOnto(acc) {
-  return xaRtEnvCpuidProbeOnto(acc, "rt_modexp_hw_probe", ".Lmep_", [1162431553n, 1330536270n, 1599555679n, 1027886925n], 524576n, 1n, 3n);
+  return xaRtEnvCpuidProbeOnto(acc, "rt_modexp_hw_probe", ".Lmep_", [1162431553n, 1330536270n, 1599555679n, 1027886925n], 524576n, 1n, 3n, 0n, 0n);
 }
 
 /** True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`. */

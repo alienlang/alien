@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 60 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 61 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2773,6 +2773,57 @@ def xa_air_rt_w1f_fbip_u8_vec_set_u56_routine():
         [sym("tailcall"), "rt_w1f_u8_set_word", sym("v"), sym("off"), sym("x"), 7, 1]
     ]
 
+# Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 128` on AVX2 x86-64 hosts.
+def xa_air_rt_w1f_u8_copy_avx_routine():
+    return [
+        sym("routine"),
+        "rt_w1f_u8_copy_avx",
+        [[sym("d"), sym("i64")], [sym("s"), sym("i64")], [sym("n"), sym("i64")]],
+        sym("->"),
+        None,
+        [sym("attrs"), sym("noguard"), sym("noinline")],
+        [
+            sym("impl"),
+            [
+                sym("x86-64"),
+                [
+                    sym("let"),
+                    [
+                        [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
+                        [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("s")]],
+                        [sym("rem"), sym("i64"), sym("n")]
+                    ],
+                    [
+                        sym("while"),
+                        [sym("u>="), sym("rem"), 128],
+                        [
+                            sym("let"),
+                            [
+                                [sym("v0"), [sym("vec"), sym("i32"), 8], [sym("vload"), [sym("vec"), sym("i32"), 8], sym("sp"), 0]],
+                                [sym("v1"), [sym("vec"), sym("i32"), 8], [sym("vload"), [sym("vec"), sym("i32"), 8], sym("sp"), 32]],
+                                [sym("v2"), [sym("vec"), sym("i32"), 8], [sym("vload"), [sym("vec"), sym("i32"), 8], sym("sp"), 64]],
+                                [sym("v3"), [sym("vec"), sym("i32"), 8], [sym("vload"), [sym("vec"), sym("i32"), 8], sym("sp"), 96]]
+                            ],
+                            [sym("vstore"), [sym("vec"), sym("i32"), 8], sym("dp"), 0, sym("v0")],
+                            [sym("vstore"), [sym("vec"), sym("i32"), 8], sym("dp"), 32, sym("v1")],
+                            [sym("vstore"), [sym("vec"), sym("i32"), 8], sym("dp"), 64, sym("v2")],
+                            [sym("vstore"), [sym("vec"), sym("i32"), 8], sym("dp"), 96, sym("v3")]
+                        ],
+                        [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 128]],
+                        [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 128]],
+                        [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 128]]
+                    ],
+                    [sym("vzeroupper")],
+                    [sym("if"), [sym(">"), sym("rem"), 0], [sym("memcpy"), sym("dp"), sym("sp"), sym("rem")]]
+                ]
+            ],
+            [
+                sym("portable"),
+                [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")]
+            ]
+        ]
+    ]
+
 # Checked overlap-safe memmove copy between u8-vecs: (u8-vec-copy dst dst-off src src-off count) -> u8-vec.
 # Empty span or self-identity offset returns dst; affine writable dst updates in place via rt_w1d_u8_move/memcpy.
 def xa_air_rt_w1f_u8_copy_routine():
@@ -2877,7 +2928,20 @@ def xa_air_rt_w1f_u8_copy_routine():
                             sym("if"),
                             [sym("=="), [sym("val->i64"), sym("dst")], [sym("val->i64"), sym("src")]],
                             [sym("call-void"), "rt_w1d_u8_move", sym("dp"), sym("sp"), sym("cnt")],
-                            [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("sp")], sym("cnt")]
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym("u>="), sym("cnt"), 128],
+                                    [
+                                        sym("!="),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                        0
+                                    ]
+                                ],
+                                [sym("call-void"), "rt_w1f_u8_copy_avx", sym("dp"), sym("sp"), sym("cnt")],
+                                [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("sp")], sym("cnt")]
+                            ]
                         ],
                         [sym("ret"), sym("dst")]
                     ]
@@ -3261,6 +3325,7 @@ def xa_air_rt_w1f_routines():
         xa_air_rt_w1f_fbip_u8_vec_set_u32_routine(),
         xa_air_rt_w1f_u8_vec_set_u56_routine(),
         xa_air_rt_w1f_fbip_u8_vec_set_u56_routine(),
+        xa_air_rt_w1f_u8_copy_avx_routine(),
         xa_air_rt_w1f_u8_copy_routine(),
         xa_air_rt_w1f_u8_vec_copy_routine(),
         xa_air_rt_w1f_fbip_u8_vec_copy_routine(),

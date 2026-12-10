@@ -1017,6 +1017,9 @@ function xaUqRoUpdIdx(hn, argc) {
     return 0n;
   } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy"))) {
     return 0n;
+  } else if ((al_equal(argc, 7n) &&
+    al_truthy(xaStrIn(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into")))) {
+    return 0n;
   } else if ((al_equal(argc, 7n) && al_equal(hn, "f32-vec-dot-rows"))) {
     return 6n;
   } else if ((al_equal(argc, 6n) && al_truthy(xaStrIn(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
@@ -1064,7 +1067,15 @@ function xaUqDropBorrowNm(bs, nm, acc) {
  */
 function xaUqRoUpdBorrows(hn, ro, targ, env) {
   const bs = xaUqCollectRoBorrows(ro, env, null);
-  if ((al_truthy(xaStrIn(hn, "u8-vec-blit-2d", "u8-vec-copy")) && symbolp(targ) && (!(targ === null)))) {
+  if ((al_truthy(xaStrIn(
+      hn,
+      "u8-vec-blit-2d",
+      "u8-vec-copy",
+      "secret-slot-aead-seal-into",
+      "secret-slot-aead-open-into"
+    )) &&
+    symbolp(targ) &&
+    (!(targ === null)))) {
     return xaUqDropBorrowNm(bs, al_str(targ), null);
   } else {
     return bs;

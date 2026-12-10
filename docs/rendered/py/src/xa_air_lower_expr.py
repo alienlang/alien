@@ -760,6 +760,9 @@ def xa_air_l_ro_upd_idx(bn, argc):
         return 0
     elif (al_num_eq(argc, 5) and al_equal(bn, "u8-vec-copy")):
         return 0
+    elif (al_num_eq(argc, 7) and
+        (al_equal(bn, "secret-slot-aead-seal-into") or al_equal(bn, "secret-slot-aead-open-into"))):
+        return 0
     elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
         return 6
     elif (al_num_eq(argc, 6) and
@@ -783,7 +786,10 @@ def xa_air_l_ro_upd_idx(bn, argc):
 def xa_air_l_ro_upd_base(bn):
     if al_equal(bn, "f32-vec-rng-select"):
         return "i32-vec"
-    elif (al_equal(bn, "u8-vec-blit-2d") or al_equal(bn, "u8-vec-copy")):
+    elif (al_equal(bn, "u8-vec-blit-2d") or
+        al_equal(bn, "u8-vec-copy") or
+        al_equal(bn, "secret-slot-aead-seal-into") or
+        al_equal(bn, "secret-slot-aead-open-into")):
         return "u8-vec"
     elif (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")):
         return "i64-vec"

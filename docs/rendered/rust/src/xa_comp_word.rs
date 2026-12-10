@@ -100,6 +100,10 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![5, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal"]
     } else if (name == "secret-slot-aead-open") {
         vec![5, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open"]
+    } else if (name == "secret-slot-aead-seal-into") {
+        vec![7, "rt_b_secret_slot_aead_seal_into", "rt_clo_secret_slot_aead_seal_into"]
+    } else if (name == "secret-slot-aead-open-into") {
+        vec![7, "rt_b_secret_slot_aead_open_into", "rt_clo_secret_slot_aead_open_into"]
     } else if (name == "secret-slot-hmac-into") {
         vec![3, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into"]
     } else if (name == "secret-slot-hkdf-expand") {
@@ -326,6 +330,10 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         1
     } else if ((argc == 5) && (hn == "secret-slot-aead-seal")) {
         "str"
+    } else if ((argc == 7) && (hn == "secret-slot-aead-seal-into")) {
+        "u8-vec"
+    } else if ((argc == 7) && (hn == "secret-slot-aead-open-into")) {
+        "opt:u8-vec"
     } else if ((argc == 3) && (hn == "secret-slot-hmac-into")) {
         1
     } else if ((argc == 4) && (hn == "secret-slot-hkdf-expand")) {
@@ -406,6 +414,15 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
             1
         } else {
             "str"
+        }
+    } else if ((argc == 7) &&
+        al_truthy(&(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into")))) {
+        if ((idx == 0) || (idx == 5)) {
+            "u8-vec"
+        } else if ((idx == 3) || (idx == 4)) {
+            "str"
+        } else {
+            1
         }
     } else if ((argc == 3) && al_truthy(&(xa_str_in(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12")))) {
         if (idx < 2) {
@@ -591,7 +608,9 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
         "rt_b_u8_vec_fill",
-        "rt_fbip_u8_vec_fill"
+        "rt_fbip_u8_vec_fill",
+        "rt_b_secret_slot_aead_seal_into",
+        "rt_fbip_secret_slot_aead_seal_into"
     ))) {
         "u8-vec"
     } else if al_truthy(&(xa_word_strbuf_rt_p(rtn))) {
@@ -707,7 +726,7 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
                             "rt_b_secret_slot_aes128_ecb",
                             "rt_b_secret_slot_ct_eq"
                         ),
-                        || ((rtn == "rt_keccak4x_hw") || (rtn == "rt_keccak1x_hw"))
+                        || ((rtn == "rt_keccak4x_hw") || ((rtn == "rt_keccak1x_hw") || (rtn == "rt_keccak1x_avx512")))
                     )
                 )
             }
@@ -805,7 +824,8 @@ pub fn xa_word_rt_arity5_p(rtn: Val) -> Val {
         "rt_b_secret_slot_aead_open",
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
-        "rt_b_u8_vec_eq_range"
+        "rt_b_u8_vec_eq_range",
+        "rt_keccak1x_absorb_avx512"
     )
 }
 

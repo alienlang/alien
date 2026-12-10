@@ -17,6 +17,7 @@
     (cond ((eq op 'mul) 0) ((eq op 'sqr) 1) ((eq op 'add) 2) ((eq op 'sub) 3) ((eq op 'cswap) 4) ((eq op 'cmov) 5)
           ((eq op 'pack) 6) ((eq op 'unpack) 7) ((eq op 'ldc) 8) ((eq op 'lookup) 9) ((eq op 'copy) 10)
           ((eq op 'cneg) 11) ((eq op 'pdbl) 12) ((eq op 'pmadd) 13) ((eq op 'invn) 14) ((eq op 'straus) 15)
+          ((eq op 'comb) 16)
           (t (error (cat "ecc-vm: unknown op " (str op))))))
 
   ;; Encode one 64-bit instruction word for field f (0 = 2^255 - 19, 1 = P-256).
@@ -54,9 +55,9 @@
          (u64-le (mod (/ v 340282366920938463463374607431768211456) 18446744073709551616))
          (u64-le (/ v 6277101735386680763835789423207666416102355444464034512896))))
 
-  ;; Relocate ldc (op 8), lookup (op 9) and straus (op 15) words by adding base to field a (bits 19..34).
+  ;; Relocate ldc (op 8), lookup (op 9), straus (op 15) and comb (op 16) words by adding base to field a (bits 19..34).
   (def- reloc-word ((w int) (base int)) -> int
-    (let ((op (mod w 32))) (if (or (= op 8) (= op 9) (= op 15)) (+ w (* 524288 base)) w)))
+    (let ((op (mod w 32))) (if (or (= op 8) (= op 9) (= op 15) (= op 16)) (+ w (* 524288 base)) w)))
 
   ;; Encoded words of the instruction lists of progs, in reverse onto acc.
   (def- emit-progs ((progs (list (pair sym (list int)))) (base int) (acc (list str))) -> (list str)

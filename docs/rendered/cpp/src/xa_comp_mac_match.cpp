@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 161 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3429,6 +3429,20 @@ inline std::string al_string_downcase(std::string s) {
 
 /// Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 /// expansion preserves the declared type for `xa-gtyp-*` checking.
+/// Strips a leading `!` from a unique container type symbol or parameterized form (for `(? !T)` binders).
+// local
+[[nodiscard]] AlVal xa_strip_uniq_type(auto typ) {
+  if (al_is_sym(typ)) {
+    return al_sym(al_sub(al_str(typ), int64_t{1}, al_len(al_str(typ))));
+  } else if (al_is_pair(typ) && al_is_sym(al_head(typ))) {
+    return al_cons(al_sym(al_sub(al_str(al_head(typ)), int64_t{1}, al_len(al_str(al_head(typ))))), al_tail(typ));
+  } else {
+    return typ;
+  }
+}
+
+/// Validates a typed `let`/`let*` binder `((x T) init)` and returns `(cons utyp stripped-type)` (`utyp` is the
+/// base container name for `!T` and `(? !T)`, else nil).
 [[nodiscard]] AlVal xa_mac_rw_bnd_type_in(auto b, auto stbl) {
   if (al_is_pair(b) && al_is_pair(al_head(b))) {
     const auto lhs = al_head(b);
@@ -3451,10 +3465,45 @@ inline std::string al_string_downcase(std::string s) {
           }
         }
       }();
-      [[maybe_unused]] const auto _chk = xa_norm_type_val_in(rawt, stbl, nullptr, fntp, true);
+      const auto opt_u = al_and(
+        al_is_pair(rawt),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_sym(al_head(rawt)),
+            [&]() -> AlVal {
+              return al_and(
+                al_equal(al_str(al_head(rawt)), "?"),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_pair(al_tail(rawt)),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_is_null(al_tail(al_tail(rawt))),
+                        [&]() -> AlVal {
+                          return xa_type_is_unique_p(al_nth(int64_t{1}, rawt));
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+      const auto chk_t = al_if(al_truthy(opt_u), [&]() { return al_list(al_sym("?"), xa_strip_uniq_type(al_nth(int64_t{1}, rawt))); }, [&]() { return rawt; });
+      [[maybe_unused]] const auto _chk = xa_norm_type_val_in(chk_t, stbl, nullptr, fntp, true);
       [[maybe_unused]] const auto _bchk = xa_bor_chk_not_here(rawt);
-      const auto utyp = al_if(al_truthy(xa_type_is_unique_p(rawt)), [&]() { return xa_type_unique_base(rawt); }, [&]() { return nullptr; });
-      return al_cons(utyp, rawt);
+      const auto utyp = [&]() -> AlVal {
+        if (al_truthy(opt_u)) {
+          return xa_type_unique_base(al_nth(int64_t{1}, rawt));
+        } else if (al_truthy(xa_type_is_unique_p(rawt))) {
+          return xa_type_unique_base(rawt);
+        } else {
+          return nullptr;
+        }
+      }();
+      return al_cons(utyp, chk_t);
     }
   } else {
     return nullptr;

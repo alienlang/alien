@@ -953,6 +953,9 @@ fun xaAirLRoUpdIdx(bn: Any?, argc: Any?): Any? {
         (argc == 5L && bn == "u8-vec-copy") -> {
             return 0L
         }
+        (argc == 7L && (bn == "secret-slot-aead-seal-into" || bn == "secret-slot-aead-open-into")) -> {
+            return 0L
+        }
         (argc == 7L && bn == "f32-vec-dot-rows") -> {
             return 6L
         }
@@ -982,7 +985,10 @@ fun xaAirLRoUpdBase(bn: Any?): Any? {
         bn == "f32-vec-rng-select" -> {
             return "i32-vec"
         }
-        (bn == "u8-vec-blit-2d" || bn == "u8-vec-copy") -> {
+        (bn == "u8-vec-blit-2d" ||
+            bn == "u8-vec-copy" ||
+            bn == "secret-slot-aead-seal-into" ||
+            bn == "secret-slot-aead-open-into") -> {
             return "u8-vec"
         }
         (bn == "i64-vec-ntt" || bn == "i64-vec-pqmul" || bn == "i64-vec-ecc") -> {

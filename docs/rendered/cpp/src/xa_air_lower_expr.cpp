@@ -1673,6 +1673,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{0};
   } else if ((argc == int64_t{5}) && al_equal(bn, "u8-vec-copy")) {
     return int64_t{0};
+  } else if ((argc == int64_t{7}) &&
+    (al_equal(bn, "secret-slot-aead-seal-into") || al_equal(bn, "secret-slot-aead-open-into"))) {
+    return int64_t{0};
   } else if ((argc == int64_t{7}) && al_equal(bn, "f32-vec-dot-rows")) {
     return int64_t{6};
   } else if ((argc == int64_t{6}) &&
@@ -1700,7 +1703,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_l_ro_upd_base(auto bn) {
   if (al_equal(bn, "f32-vec-rng-select")) {
     return "i32-vec";
-  } else if (al_equal(bn, "u8-vec-blit-2d") || al_equal(bn, "u8-vec-copy")) {
+  } else if (al_equal(bn, "u8-vec-blit-2d") ||
+    al_equal(bn, "u8-vec-copy") ||
+    al_equal(bn, "secret-slot-aead-seal-into") ||
+    al_equal(bn, "secret-slot-aead-open-into")) {
     return "u8-vec";
   } else if (al_equal(bn, "i64-vec-ntt") ||
     al_equal(bn, "i64-vec-pqmul") ||

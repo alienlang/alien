@@ -2164,6 +2164,8 @@ xav_fp_known_stub_p(Nm) ->
         (Nm =:= "rt_sha512_blocks_avx512") orelse
         (Nm =:= "rt_pqc_hw_probe") orelse
         (Nm =:= "rt_keccak1x_hw") orelse
+        (Nm =:= "rt_keccak1x_avx512") orelse
+        (Nm =:= "rt_keccak1x_absorb_avx512") orelse
         (Nm =:= "rt_keccak4x_hw") orelse
         (Nm =:= "rt_ntt_avx2") orelse
         (Nm =:= "rt_pqmul_avx2") orelse
