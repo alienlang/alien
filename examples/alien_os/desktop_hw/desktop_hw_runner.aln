@@ -901,6 +901,14 @@
                         " restored=" (str app-restored) " p36=" (str p36-ok) " out=" (s/trim out)))
         'fail))))
 
+;; Verify missing TPM 2.0 NV file without --tpm-nv-init fails closed with TPM_NV_MISSING.
+(def- verify-tpm-nv-missing-fails ((work str) (run-dir str)) -> bool (!fs-ro !io !exec)
+  (let* ((miss-p (cat run-dir "/tpm_missing_no_init.nv"))
+         (r (run-kvm-vmm work (list "--scenario" "e" "--tpm-nv" miss-p "--require-tpm-nv"))))
+    (and (not (sh/exists-p miss-p))
+         (not (fx= (at r 0) 0))
+         (has-sub (at r 2) "TPM_NV_MISSING"))))
+
 ;; Verify corrupt TPM 2.0 NV image file fails closed under --require-tpm-nv.
 (def- verify-tpm-nv-corrupt-fails ((work str) (tpm-p str) (run-dir str)) -> bool (!fs-ro !fs !io !exec)
   (if (not (sh/file-p tpm-p))
@@ -915,26 +923,66 @@
                  nil))
            (rc-bad (run-kvm-vmm work
                      (list "--scenario" "e" "--tpm-nv" bad-p "--require-tpm-nv" "--sealed-wctr" "1"))))
-      (and (fx> (len raw) 20) (not (fx= (at rc-bad 0) 0))))))
+      (and (fx> (len raw) 20)
+           (not (fx= (at rc-bad 0) 0))
+           (has-sub (at rc-bad 2) "TPM_NV_CORRUPT")))))
 
-;; Scenario E: Ring-3 CR3 #PF rogue-app containment (strip + TPM MMIO) + cold-restart TPM 2.0 NV rollback check.
+;; Verify CRC-valid wctr=1 snapshot and delete+reinit attempt BOTH fail closed with TPM_NV_REPLAY against anchor wctr=2.
+(def- verify-tpm-nv-replay-fails ((work str) (snap-wctr1 str) (anc-p str) (run-dir str)) -> bool (!fs-ro !fs !io !exec)
+  (if (or (not (sh/file-p snap-wctr1)) (not (sh/file-p anc-p)))
+    nil
+    (let* ((rep-p (cat run-dir "/tpm_replayed_wctr1.nv"))
+           (_w (write-file rep-p (read-file snap-wctr1)))
+           (r-rep (run-kvm-vmm work
+                    (list "--scenario" "e" "--tpm-nv" rep-p "--tpm-anchor" anc-p
+                          "--require-tpm-nv" "--sealed-wctr" "1")))
+           (del-p (cat run-dir "/tpm_deleted_reinit.nv"))
+           (r-del (run-kvm-vmm work
+                    (list "--scenario" "e" "--tpm-nv" del-p "--tpm-anchor" anc-p
+                          "--require-tpm-nv" "--tpm-nv-init"))))
+      (and (not (fx= (at r-rep 0) 0))
+           (has-sub (at r-rep 2) "TPM_NV_REPLAY")
+           (not (fx= (at r-del 0) 0))
+           (has-sub (at r-del 2) "TPM_NV_REPLAY")))))
+
+;; Check all live Scenario E guest Ring-3 hardening lines (#PF, #SS, DF=0, dom-iso, clip/blocked, LAPIC preempt).
+(def- scen-e-guest-hardening-ok-p ((out1 str)) -> bool
+  (let ((pms (parse-kv-uint out1 "preempt_ms")))
+    (and (not (has-sub out1 "DESKTOP_HW_KERNEL_PANIC"))
+         (has-sub out1 "DESKTOP_HW_APP_FAULT dom=4 vec=14 cr2=0x01000000 err=6 pf_user=1 action=quarantine_app")
+         (has-sub out1 "DESKTOP_HW_APP_FAULT dom=6 vec=14 cr2=0xFED40000 err=6 pf_user=1 action=quarantine_app")
+         (has-sub out1 "DESKTOP_HW_APP_FAULT dom=4 vec=12 cr2=0x00000000 err=0 pf_user=0 action=quarantine_app")
+         (has-sub out1 "DESKTOP_HW_APP_FAULT dom=4 vec=32 cr2=0x00000000 err=0 pf_user=0 action=quarantine_app")
+         (has-sub out1 "DESKTOP_HW_SCEN_E ok=1 r3_commits=1 strip_pf=1 tpm_pf=1 ss_pf=1 df_clean=1 dom_iso=1 tramp_ok=1 clip_rej=3 fb_intact=1 preempt_ok=1 preempt_vec=32")
+         (has-sub out1 "cr2_strip=0x01000000 cr2_tpm=0xFED40000 commit_strip_rej=1 strip_intact=1")
+         (has-sub out1 "tpm_wctr_before=1 tpm_wctr_after=2 tpm_nv_wr_rej=1")
+         (has-sub out1 "DESKTOP_HW_OK")
+         (fx>= pms 0) (fx< pms 50))))
+
+;; Scenario E: Ring-3 CR3 #PF/#SS/DF=0/dom-iso/clip/LAPIC-preempt + TPM 2.0 NV missing/replay/rollback defense.
 (def- run-scenario-e ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
   (let* ((tpm-p (cat run-dir "/tpm_scen_e.nv"))
+         (anc-p (cat run-dir "/tpm_scen_e.anc"))
+         (snap1-p (cat run-dir "/tpm_wctr1_snap.nv"))
          (ppm (cat run-dir "/scen_e_rogue_1280x800.ppm"))
-         (pre-absent (and (not (sh/exists-p ppm)) (not (sh/exists-p tpm-p))))
-         (r1 (if pre-absent
-               (run-kvm-vmm work (list "--scenario" "e" "--tpm-nv" tpm-p "--scanout-ppm" ppm))
-               (vec 1 "" "pre-existing output rejected" 0)))
+         (pre-absent (and (not (sh/exists-p ppm)) (not (sh/exists-p tpm-p)) (not (sh/exists-p anc-p))))
+         (miss-ok (if pre-absent (verify-tpm-nv-missing-fails work run-dir) nil))
+         ;; Init valid TPM NV + anchor at wctr=1 via Scenario A --tpm-nv-init, then snapshot CRC-valid wctr=1.
+         (r-init (if (and pre-absent miss-ok)
+                   (run-kvm-vmm work (list "--scenario" "a" "--tpm-nv" tpm-p "--tpm-anchor" anc-p
+                                           "--require-tpm-nv" "--tpm-nv-init"))
+                   (vec 1 "" "skipped" 0)))
+         (init-ok (and (fx= (at r-init 0) 0) (sh/file-p tpm-p) (sh/file-p anc-p)))
+         (_snap (if init-ok (write-file snap1-p (read-file tpm-p)) nil))
+         ;; Run 1: advance wctr=1->2 (updating anchor) and execute all Ring-3 adversarial confinement tests.
+         (r1 (if init-ok
+               (run-kvm-vmm work (list "--scenario" "e" "--tpm-nv" tpm-p "--tpm-anchor" anc-p
+                                       "--require-tpm-nv" "--scanout-ppm" ppm))
+               (vec 1 "" "init failed" 0)))
          (out1 (at r1 1))
          (g-fnv (parse-kv-uint out1 "strip_fnv"))
-         (r1-ok (and pre-absent (fx= (at r1 0) 0)
-                     (has-sub out1 "DESKTOP_HW_APP_FAULT dom=4 vec=14 cr2=0x01000000 err=6 pf_user=1 action=quarantine_app")
-                     (has-sub out1 "DESKTOP_HW_APP_FAULT dom=6 vec=14 cr2=0xFED40000 err=6 pf_user=1 action=quarantine_app")
-                     (has-sub out1 "DESKTOP_HW_SCEN_E ok=1 r3_commits=1 strip_pf=1 tpm_pf=1")
-                     (has-sub out1 "cr2_strip=0x01000000 cr2_tpm=0xFED40000 commit_strip_rej=1 strip_intact=1")
-                     (has-sub out1 "tpm_wctr_before=1 tpm_wctr_after=2 tpm_nv_wr_rej=1")
-                     (has-sub out1 "DESKTOP_HW_OK")
-                     (sh/file-p tpm-p)))
+         (pms (parse-kv-uint out1 "preempt_ms"))
+         (r1-ok (and init-ok (fx= (at r1 0) 0) (scen-e-guest-hardening-ok-p out1)))
          (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
                          (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
          (raw (if (and r1-ok ppm-fresh) (read-file ppm) ""))
@@ -943,33 +991,39 @@
                     (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
                     (res/Err (res/err-err parsed))))
          (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv)))
-         ;; Run 2: fresh cold KVM VM restart presenting stale sealed_wctr=1 against persisted TPM NV wctr=2.
+         ;; Run 2: cold restart presenting stale sealed_wctr=1 against persisted TPM NV wctr=2.
          (r2 (if r1-ok
                (run-kvm-vmm work
-                 (list "--scenario" "e" "--tpm-nv" tpm-p "--require-tpm-nv" "--sealed-wctr" "1"))
+                 (list "--scenario" "e" "--tpm-nv" tpm-p "--tpm-anchor" anc-p
+                       "--require-tpm-nv" "--sealed-wctr" "1"))
                (vec 1 "" "skipped" 0)))
          (out2 (at r2 1))
          (r2-ok (and (fx= (at r2 0) 0)
                      (has-sub out2 "DESKTOP_HW_TPM_NV_ROLLBACK sealed_wctr=1 tpm_wctr=2 rc=TPM_NV_ROLLBACK")
                      (has-sub out2 "DESKTOP_HW_SCEN_E_ROLLBACK ok=1 rejected=1 sealed_wctr=1 tpm_wctr=2")
                      (has-sub out2 "DESKTOP_HW_OK")))
-         (corrupt-ok (if r1-ok (verify-tpm-nv-corrupt-fails work tpm-p run-dir) nil)))
-    (if (and r1-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep r2-ok corrupt-ok)
+         (corrupt-ok (if r1-ok (verify-tpm-nv-corrupt-fails work tpm-p run-dir) nil))
+         (replay-ok (if r1-ok (verify-tpm-nv-replay-fails work snap1-p anc-p run-dir) nil)))
+    (if (and miss-ok init-ok r1-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep r2-ok corrupt-ok replay-ok)
       (progn
         (if (fx> (len save-ppm-dir) 0)
           (progn
             (sh/mkdir-p save-ppm-dir)
             (write-file (cat save-ppm-dir "/scenario_e_rogue_1280x800.ppm") raw))
           nil)
-        (print (cat "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800] Ring-3 #PF quarantine"
-                    " cr2=0x01000000,0xFED40000 strip_fnv=" (str g-fnv) " (0 B altered)"
-                    " TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK corrupt_nv_reject=OK"))
+        (print (cat "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800] Ring-3 #PF/#SS/preempt quarantine"
+                    " cr2=0x01000000,0xFED40000 ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32(" (str pms) "ms)"
+                    " strip_fnv=" (str g-fnv) " (0 B altered)"
+                    " TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK"
+                    " missing_nv=TPM_NV_MISSING replay_nv=TPM_NV_REPLAY corrupt_nv_reject=OK"))
         'pass)
       (progn
-        (print-err (cat "[FAIL] Scenario E: r1_ok=" (str r1-ok) " ppm_fresh=" (str ppm-fresh)
+        (print-err (cat "[FAIL] Scenario E: miss=" (str miss-ok) " init=" (str init-ok)
+                        " r1_ok=" (str r1-ok) " ppm_fresh=" (str ppm-fresh)
                         " strip=" (if (res/err-p v-strip) (res/err-err v-strip) "ok")
                         " lockstep=" (str fnv-lockstep) " r2_ok=" (str r2-ok)
-                        " corrupt_ok=" (str corrupt-ok) " out1=" (s/trim out1) " out2=" (s/trim out2)))
+                        " corrupt_ok=" (str corrupt-ok) " replay_ok=" (str replay-ok)
+                        " out1=" (s/trim out1) " out2=" (s/trim out2)))
         'fail))))
 
 ;; Compute expected 10 Root 7 flags and route via live lib/os_ui_access.aln (os-ui-ptr-route-core) for (x,y,mode,auth).
