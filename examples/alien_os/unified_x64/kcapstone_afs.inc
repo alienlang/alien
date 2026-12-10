@@ -276,9 +276,10 @@ static void afs_ticket_admit_locked(struct reply_ticket *nt, unsigned d, const s
         nt->afs_hwm = (u8)doms[d].dom_hwm;
         nt->afs_fhwm = (u8)doms[d].dom_fhwm;
         nt->afs_sinks = (u8)doms[d].dom_sinks_ceil;
-        if (!is_ks_att && afs_is_mutator(opcode) && moved_pa && plen <= 4024u)
-            (void)cap_sha256(pa_ptr(moved_pa) + 72, (i64)plen, nt->afs_req_digest, 32, g_afs_sha_scratch,
-                             sizeof g_afs_sha_scratch);
+        if (!is_ks_att && afs_is_mutator(opcode) && moved_pa && plen <= 4024u &&
+            cap_sha256(pa_ptr(moved_pa) + 72, (i64)plen, nt->afs_req_digest, 32, g_afs_sha_scratch,
+                       sizeof g_afs_sha_scratch) == 0)
+            nt->afs_req_digest_ok = 1;
     } else if (dst->dom_id == DOM_BLK_DRV && doms[d].dom_id == DOM_FILES) {
         u64 gen = doms[d].dom_gen;
         nt->afs_lba = (u32)((msg >> 32) & 0x3fffffffu);
@@ -867,7 +868,7 @@ static i64 afs_plan_locked(unsigned d, u32 mask, const struct afs_mut_plan *p) {
         return AOS_ESTALE; /* built on a store generation or Space-3 root other than the committed one */
     int snap_op = t->opcode == OP_FS_SNAP_CREATE || t->opcode == OP_FS_SNAP_DELETE;
     if (mem_eq(p->new_root, p->base_root, 32) != snap_op) return AOS_EINVAL; /* only snapshot ops keep the root */
-    if (!mem_eq(p->req_digest, t->afs_req_digest, 32)) return AOS_EINVAL;
+    if (!t->afs_req_digest_ok || !mem_eq(p->req_digest, t->afs_req_digest, 32)) return AOS_EINVAL;
     int ws = find_live_slot_by_dom_id(t->req_dom_id);
     if (ws < 0 || doms[ws].dom_gen != t->req_dom_gen) return AOS_ESTALE;
     if (clock_ns() + AFS_MIN_ISSUE_BUDGET_NS > t->expires_ns) return AOS_ESTALE;

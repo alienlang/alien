@@ -1186,6 +1186,7 @@ static void afs_tticket(struct reply_ticket *t, unsigned rs, int files_s, u16 op
     t->dst_dom_id = DOM_FILES;
     t->dst_dom_gen = doms[files_s].dom_gen;
     t->afs_sid = sid;
+    t->afs_req_digest_ok = 1;
     t->afs_sep = g_space_epoch[sid <= 3 ? sid : 0];
     t->afs_sgen = g_afs_store_gen;
     t->expires_ns = clock_ns() + 5000000000ull;
@@ -1946,6 +1947,87 @@ static void afs_check_writer_freeze(unsigned ap_s, int files_s) {
         test_fail("afs_auth_freeze", (i64)(((-pr) << 24) | ((-eg) << 8) | (u64)frozen));
 }
 
+/* Request-digest binding bypass regression: a mutator admitted with plen > 4024 skips sha256 leaving
+ * afs_req_digest all-zero; SPACE_MUT_PLAN with an all-zero req_digest MUST fail closed (AOS_EINVAL). */
+static void afs_check_digest_plen_bypass(unsigned init_s, int files_s) {
+    u64 pg_pa = frame_alloc(KERNEL_TRANSIT);
+    if (!pg_pa) test_fail("afs_auth_plen_alloc", 0);
+    p64(pa_ptr(pg_pa), 72, 3ull);
+    spin_lock(&prov_lock);
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u64 prf = spin_lock_irqsave(&permit_lock);
+    struct afs_kstate ks;
+    afs_kstate_save(&ks);
+    int ti = -1;
+    for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i)
+        if (g_tickets[i].state == TICKET_FREE) {
+            ti = (int)i;
+            break;
+        }
+    if (ti < 0) test_fail("afs_auth_plen_slot", 0);
+    struct reply_ticket *t = &g_tickets[ti];
+    memset(t, 0, sizeof *t);
+    t->state = TICKET_LIVE;
+    t->opcode = OP_FS_CREATE;
+    t->req_dom_id = doms[init_s].dom_id;
+    t->req_dom_gen = doms[init_s].dom_gen;
+    t->dst_dom_id = DOM_FILES;
+    t->dst_dom_gen = doms[files_s].dom_gen;
+    t->reply_tok = ++g_next_reply_tok;
+    t->slot_ep = ++g_ticket_slot_ep[ti];
+    t->expires_ns = clock_ns() + 5000000000ull;
+    u64 bad_msg = cap_msg_req_env(OP_FS_CREATE, 4025u, 1u);
+    afs_ticket_admit_locked(t, init_s, &doms[files_s], pg_pa, bad_msg, OP_FS_CREATE);
+    struct afs_mut_plan p;
+    afs_tplan(&p, t);
+    memset(p.req_digest, 0, 32);
+    i64 rc = afs_plan_locked((unsigned)files_s, 1u << 3, &p);
+    int resv_on = g_afs_resv.active;
+    afs_tslot_free(ti);
+    afs_kstate_restore(&ks, files_s);
+    spin_unlock_irqrestore(&permit_lock, prf);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    spin_unlock(&prov_lock);
+    rf = spin_lock_irqsave(&frame_lock);
+    frame_free_locked(pg_pa);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (rc != AOS_EINVAL || resv_on) test_fail("afs_auth_plen_digest_bypass", (i64)(((-rc) << 4) | (u64)resv_on));
+}
+
+/* V2.1 sys_blk_io_cap concurrent flush/write guard: while a flush is in flight, a duplicate BLK_OP_FLUSH
+ * MUST return AOS_EBUSY without clearing g_blk_inflight_r3_flush, and a concurrent BLK_OP_WRITE MUST
+ * return AOS_EBUSY without touching g_blk_inflight_r3_write or invalidating an already-written LBA. */
+static void afs_v21_check_blk_inflight_guard(unsigned blk_s) {
+    u64 f_fl[22], f_wr[22];
+    memset(f_fl, 0, sizeof f_fl);
+    memset(f_wr, 0, sizeof f_wr);
+    f_fl[F_RDI] = CAP_BLK;
+    f_fl[F_RSI] = BLK_OP_FLUSH;
+    f_wr[F_RDI] = CAP_BLK;
+    f_wr[F_RSI] = BLK_OP_WRITE;
+    f_wr[F_RDX] = 8208ull + 10ull * 8ull;
+    f_wr[F_R10] = U_DMA;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    int saved_fl = g_blk_inflight_r3_flush;
+    int saved_wr = g_blk_inflight_r3_write;
+    g_blk_inflight_r3_flush = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    u32 inf_before = kkeystore_r3_inflight_count();
+    i64 rc_fl = sys_blk_io_cap(blk_s, f_fl);
+    int fl_after_dup = g_blk_inflight_r3_flush;
+    i64 rc_wr = sys_blk_io_cap(blk_s, f_wr);
+    int wr_after_dup = g_blk_inflight_r3_write;
+    u32 inf_after = kkeystore_r3_inflight_count();
+    rf = spin_lock_irqsave(&frame_lock);
+    g_blk_inflight_r3_flush = saved_fl;
+    g_blk_inflight_r3_write = saved_wr;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (rc_fl != AOS_EBUSY || fl_after_dup != 1 || rc_wr != AOS_EBUSY || wr_after_dup != saved_wr ||
+        inf_after != inf_before)
+        test_fail("v21_blk_inflight_guard",
+                  (i64)(((-rc_fl) << 16) | ((-rc_wr) << 8) | ((u64)(fl_after_dup & 1) << 1) | (u64)(wr_after_dup & 1)));
+}
+
 /* Sends one Files request envelope from parked slot s without waiting; returns the send result and the token. */
 static i64 afs_send_req(unsigned s, u16 op, const u8 *pl, u16 plen, u64 op_id, u64 *tok) {
     static u8 pg[4096];
@@ -2605,6 +2687,8 @@ static _Noreturn void afs_v21_test_auth(void) {
     }
 
     /* 3. Live writer provenance fold, write-down and provenance-race checks in V2.1 mode. */
+    afs_check_digest_plen_bypass(init_s, files_s);
+    afs_v21_check_blk_inflight_guard((unsigned)blk_s);
     afs_check_fold(init_s);
     afs_check_writer_prov(ap_s);
 
@@ -2664,6 +2748,7 @@ static _Noreturn void afs_test_auth(void) {
     if (afs_create(init_s, "boot.log", (const u8 *)"capstone-w1-boot-ok\n", 20, 9890, 0) != 0) test_fail("afs_auth_boot", 0);
     afs_check_descriptor_gate(init_s, ap_s, disp_s, files_s);
     u32 matrix = afs_check_resv_matrix(init_s, disp_s, files_s);
+    afs_check_digest_plen_bypass(init_s, files_s);
     afs_check_dev_gate(files_s);
     afs_check_recv_dep(files_s);
     afs_check_recv_pinned(init_s, files_s);
