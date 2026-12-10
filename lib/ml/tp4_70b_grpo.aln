@@ -687,9 +687,17 @@
   ;; Runs one complete 4-GPU TP4 DPO step (H2D upload + ref bypass + policy fwd/bwd + global clip + AdamW + shadow sync).
   (def grpo70-dpo-step! ((ss (list rt/RtSession)) (tr any) (tokens (list i64)) (targets (list i64))
                          (beta f64) (lr f64)) -> (map str f64) (!io !fs !fs-ro !net !try)
-    (if (not (fx= (fxmod (get tr 'batch) 2) 0))
-      (error "grpo70-dpo-step!: batch must be even (2 * n_pairs)")
-      nil)
+    (let ((m (get tr 'm)))
+      (if (not (fx= (fxmod (get tr 'batch) 2) 0))
+        (error "grpo70-dpo-step!: batch must be even (2 * n_pairs)")
+        nil)
+      (if (or (not (fx= (length tokens) m)) (not (fx= (length targets) m)))
+        (error "grpo70-dpo-step!: tokens/targets length mismatch")
+        nil)
+      (if (or (not (num/f64-finite-p beta)) (f64< beta 0.0)
+              (not (num/f64-finite-p lr)) (f64< lr 0.0))
+        (error "grpo70-dpo-step!: beta and lr must be finite and >= 0")
+        nil))
     (let ((t-ref0 (now-ms)))
       (upload-i32-all! ss (get tr 'toks) tokens)
       (upload-i32-all! ss (get tr 'tgts) targets)
@@ -714,16 +722,23 @@
             (map "loss" (nth 0 dw) "margin" (nth 3 dw) "accuracy" (nth 4 dw)
                  "ref_ms" ref-ms "pol_ms" pol-ms))))))
 
-  ;; Counts valid (!= -100) target tokens.
+  ;; Counts valid (>= 0) target tokens, matching GPU RL_TP_* ignore semantics (y == ignore_idx || y < 0).
   (def- count-valid ((ts (list i64)) (acc i64)) -> i64
-    (if (null ts) acc (count-valid (cdr ts) (if (fx= (car ts) -100) acc (fx+ acc 1)))))
+    (if (null ts) acc (count-valid (cdr ts) (if (fx< (car ts) 0) acc (fx+ acc 1)))))
 
   ;; Runs one complete 4-GPU TP4 GRPO step (H2D upload + ref bypass + policy fwd + fused GRPO/KL + zero-remat bwd + AdamW).
   (def grpo70-grpo-step! ((ss (list rt/RtSession)) (tr any) (tokens (list i64)) (targets (list i64))
                           (adv-per-tok (list f64)) (clip-eps f64) (beta-kl f64) (lr f64))
     -> (map str f64) (!io !fs !fs-ro !net !try)
-    (let* ((t-ref0 (now-ms))
-           (m (get tr 'm)) (nv (count-valid targets 0))
+    (let* ((m (get tr 'm))
+           (_len (if (and (fx= (length tokens) m) (fx= (length targets) m) (fx= (length adv-per-tok) m)) t
+                   (error "grpo70-grpo-step!: tokens/targets/adv-per-tok length mismatch")))
+           (_sc (if (and (num/f64-finite-p clip-eps) (not (f64< clip-eps 0.0))
+                         (num/f64-finite-p beta-kl) (not (f64< beta-kl 0.0))
+                         (num/f64-finite-p lr) (not (f64< lr 0.0))) t
+                  (error "grpo70-grpo-step!: clip-eps, beta-kl, and lr must be finite and >= 0")))
+           (t-ref0 (now-ms))
+           (nv (count-valid targets 0))
            (inv-nv (if (fx> nv 0) (f64/ 1.0 (f64 nv)) 0.0)))
       (upload-i32-all! ss (get tr 'toks) tokens)
       (upload-i32-all! ss (get tr 'tgts) targets)
@@ -755,7 +770,7 @@
   ;; Pure-Host GRPO Advantage Normalization, DPO Pair Weighting & Batch Packer
   ;; ---------------------------------------------------------------------------
 
-  ;; Sums a list of f64 values.
+  ;; Sums a list of f64 values (non-finite inputs propagate into the sum and trigger the cold handler).
   (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
     (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
 
@@ -771,21 +786,49 @@
   (def- sum-sq ((xs (list f64)) (mu f64) (acc f64)) -> f64
     (if (null xs) acc (let ((d (f64- (car xs) mu))) (sum-sq (cdr xs) mu (f64+ acc (f64* d d))))))
 
-  ;; Normalizes one group of rewards: (r_i - mean) / (std + 1e-6).
-  (def- norm-grp ((grp (list f64)) (mu f64) (den f64) (acc (list f64))) -> (list f64)
-    (if (null grp) (reverse acc) (norm-grp (cdr grp) mu den (cons (f64/ (f64- (car grp) mu) den) acc))))
+  ;; Max absolute value across a finite f64 list, failing closed on any NaN/Inf element.
+  (def- max-abs-finite-f64 ((xs (list f64)) (mx f64)) -> f64
+    (if (null xs) mx
+      (let ((x (car xs)))
+        (if (not (f64= (f64- x x) 0.0))
+          (error "grpo70-advantages: non-finite reward")
+          (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+            (max-abs-finite-f64 (cdr xs) (if (f64> ax mx) ax mx)))))))
+
+  ;; Scales every element of xs by inv into a fresh list.
+  (def- scale-f64 ((xs (list f64)) (inv f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (scale-f64 (cdr xs) inv (cons (f64* (car xs) inv) acc))))
+
+  ;; Normalizes one group of rewards onto reversed accumulator acc: (r_i - mean) / den.
+  (def- norm-grp-rev ((grp (list f64)) (mu f64) (den f64) (acc (list f64))) -> (list f64)
+    (if (null grp) acc (norm-grp-rev (cdr grp) mu den (cons (f64/ (f64- (car grp) mu) den) acc))))
+
+  ;; Cold overflow-safe scaled normalization for large-magnitude finite reward groups (rejects NaN/Inf).
+  (def- norm-grp-scaled-rev ((grp (list f64)) (n f64) (acc (list f64))) -> (list f64)
+    (let ((mx (max-abs-finite-f64 grp 0.0)))
+      (if (f64= mx 0.0)
+        (rep-f64 0.0 (length grp) acc)
+        (let* ((us (scale-f64 grp (f64/ 1.0 mx) nil))
+               (mu (f64/ (sum-f64 us 0.0) n))
+               (sd (f64sqrt (f64/ (sum-sq us mu 0.0) n))))
+          (if (f64= sd 0.0)
+            (rep-f64 0.0 (length grp) acc)
+            (norm-grp-rev us mu (f64+ sd (f64/ 0.000001 mx)) acc))))))
 
   ;; Computes group-relative normalized GRPO advantages A_i = (r_i - mean_g) / (std_g + 1e-6).
   (def grpo70-advantages ((rewards (list f64)) (g i64)) -> (list f64)
-    (if (fx<= g 0) nil (adv-go rewards g nil)))
+    (if (fx<= g 0) nil (reverse (adv-go rewards g nil))))
 
-  ;; Tail-recursive group splitter for grpo70-advantages.
+  ;; Tail-recursive O(N) group splitter for grpo70-advantages (zero hot-path overhead, overflow-safe & NaN-checked).
   (def- adv-go ((rem (list f64)) (g i64) (acc (list f64))) -> (list f64)
     (if (null rem) acc
       (let* ((grp (take-f64 rem g nil)) (n (f64 (imax 1 (length grp))))
              (mu (f64/ (sum-f64 grp 0.0) n))
-             (sd (f64sqrt (f64/ (sum-sq grp mu 0.0) n))))
-        (adv-go (drop-f64 rem g) g (append acc (norm-grp grp mu (f64+ sd 0.000001) nil))))))
+             (ssq (sum-sq grp mu 0.0))
+             (acc1 (if (f64= (f64- ssq ssq) 0.0)
+                     (norm-grp-rev grp mu (f64+ (f64sqrt (f64/ ssq n)) 0.000001) acc)
+                     (norm-grp-scaled-rev grp n acc))))
+        (adv-go (drop-f64 rem g) g acc1))))
 
   ;; Expands per-sequence advantages [B] into per-token advantages [B * seq].
   (def grpo70-expand-adv ((seq-advs (list f64)) (seq i64)) -> (list f64)
@@ -816,23 +859,29 @@
   (def- fill-i64v ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
     (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-i64v (cdr xs) v1 (fx+ i 1)))))
 
-  ;; Sums (lpt[i] - lpr[i]) over [i, end) ignoring target == -100.
+  ;; Sums (lpt[i] - lpr[i]) over [i, end) ignoring negative targets (y < 0); non-finite values propagate to margin check.
   (def- sum-diff ((lpt f32-vec) (lpr f32-vec) (tv i64-vec) (i i64) (end i64) (acc f64)) -> f64
     (if (fx>= i end) acc
-      (let ((d (if (fx= (i64-vec-ref tv i) -100) 0.0 (f64- (f64 (at lpt i)) (f64 (at lpr i))))))
+      (let ((d (if (fx< (i64-vec-ref tv i) 0) 0.0 (f64- (f64 (at lpt i)) (f64 (at lpr i))))))
         (sum-diff lpt lpr tv (fx+ i 1) end (f64+ acc d)))))
 
-  ;; Writes scalar weight w into wv[i..end) for non-ignored tokens.
+  ;; Writes scalar weight w into wv[i..end) for non-ignored (y >= 0) tokens.
   (def- fill-w ((tv i64-vec) (wv !f32-vec) (i i64) (end i64) (w f64)) -> !f32-vec
     (if (fx>= i end) wv
-      (let (((w1 !f32-vec) (put wv i (if (fx= (i64-vec-ref tv i) -100) 0.0 w))))
+      (let (((w1 !f32-vec) (put wv i (if (fx< (i64-vec-ref tv i) 0) 0.0 w))))
         (fill-w tv w1 (fx+ i 1) end w))))
 
   ;; Computes exact DPO loss, rewards, margin, accuracy, and per-token weights for n-pairs.
   (def grpo70-dpo-weights ((lpt f32-vec) (lpr f32-vec) (targets (list i64)) (seq i64)
                            (n-pairs i64) (beta f64)) -> (list any)
-    (let* ((tv (list->i64v targets))
-           ((wv !f32-vec) (f32-vec-make (fx* (fx* 2 n-pairs) seq) 0.0)))
+    (if (or (fx<= n-pairs 0) (fx<= seq 0) (not (f64= (f64- beta beta) 0.0)) (f64< beta 0.0))
+      (error "grpo70-dpo-weights: invalid n-pairs, seq, or beta")
+      nil)
+    (let* ((need (fx* (fx* 2 n-pairs) seq))
+           (tv (list->i64v targets))
+           (_sz (if (and (fx>= (len lpt) need) (fx>= (len lpr) need) (fx>= (len tv) need)) t
+                  (error "grpo70-dpo-weights: lpt/lpr/targets length smaller than 2*n-pairs*seq")))
+           ((wv !f32-vec) (f32-vec-make need 0.0)))
       (dpo-w-go lpt lpr tv wv 0 n-pairs seq beta 0.0 0.0 0.0 0.0 0.0)))
 
   ;; Tail accumulator over preference pairs.
@@ -844,7 +893,9 @@
       (let* ((w0 (fx* (fx* 2 p) seq)) (w1 (fx+ w0 seq)) (l0 w1) (l1 (fx+ l0 seq))
              (rw (f64* beta (sum-diff lpt lpr tv w0 w1 0.0)))
              (rl (f64* beta (sum-diff lpt lpr tv l0 l1 0.0)))
-             (u (f64- rw rl)) (lp (softplus (f64- 0.0 u)))
+             (u (f64- rw rl))
+             (_fu (if (f64= (f64- u u) 0.0) t (error "grpo70-dpo-weights: non-finite logprob or reward margin")))
+             (lp (softplus (f64- 0.0 u)))
              (pw (f64* (f64/ beta (f64 np)) (sigmoid (f64- 0.0 u))))
              ((wv1 !f32-vec) (fill-w tv wv w0 w1 pw))
              ((wv2 !f32-vec) (fill-w tv wv1 l0 l1 (f64- 0.0 pw))))
@@ -867,17 +918,22 @@
   (def- rev-onto ((xs (list i64)) (acc (list i64))) -> (list i64)
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
-  ;; Packs P prompts (replicated G times) and P*G completions into flat (tokens . targets) of length P*G*seq.
+  ;; Packs P non-empty prompts (replicated G times) and P*G completions into flat (tokens . targets) of length P*G*seq.
   (def grpo70-pack-batch ((prompts (list (list i64))) (comps (list (list i64))) (g i64) (seq i64) (pad i64))
     -> (pair (list i64) (list i64))
-    (if (or (fx<= g 0) (fx<= seq 0)) (cons nil nil) (pack-go prompts comps 0 g seq pad nil nil)))
+    (cond
+      ((or (fx<= g 0) (fx<= seq 0)) (cons nil nil))
+      ((not (fx= (length comps) (fx* (length prompts) g)))
+       (error "grpo70-pack-batch: completions count must equal prompts * g"))
+      (t (pack-go prompts comps 0 g seq pad nil nil))))
 
-  ;; Tail packer over prompts x G rollouts.
+  ;; Tail packer over prompts x G rollouts, rejecting empty prompts fail-closed.
   (def- pack-go ((ps (list (list i64))) (cs (list (list i64))) (k i64) (g i64) (seq i64) (pad i64)
                  (ta (list i64)) (ga (list i64))) -> (pair (list i64) (list i64))
     (cond ((or (null ps) (null cs)) (cons (reverse ta) (reverse ga)))
           ((fx>= k g) (pack-go (cdr ps) cs 0 g seq pad ta ga))
           (t (let* ((pr (car ps)) (co (car cs)) (plen (length pr)) (clen (length co))
+                    (_ep (if (fx> plen 0) t (error "grpo70-pack-batch: empty prompt")))
                     (full (append pr co))
                     (toks (pad-i64 full seq pad nil))
                     (tgts (mask-tgts (if (null full) nil (cdr full)) 0 seq (fx- plen 1) (fx+ (fx- plen 1) clen) nil)))
