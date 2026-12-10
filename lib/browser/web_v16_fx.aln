@@ -246,12 +246,12 @@
         (if (null m0)
           nil
           (let ((fin (v16-mat-mul-checked parent-mat m0)))
-            (if (null fin)
-              nil
-              (if (fx= (vs/sec-css-transform-ok op-cnt (mat2d-a fin) (mat2d-b fin)
-                         (mat2d-c fin) (mat2d-d fin) (mat2d-tx fin) (mat2d-ty fin)) 1)
-                fin
-                nil)))))))
+            (cond
+              ((or (null fin) (fx< op-cnt 0) (fx> op-cnt 8)) nil)
+              ((fx= (vs/sec-css-transform-ok op-cnt (mat2d-a fin) (mat2d-b fin)
+                      (mat2d-c fin) (mat2d-d fin) (mat2d-tx fin) (mat2d-ty fin)) 1)
+               fin)
+              (t nil)))))))
 
   ;; --- 2. Device-Pixel Center Sample, Exact Raw-Det Inverse, Conservative AABB & Unified Coverage ---
 
@@ -403,10 +403,17 @@
 
   (struct FilterLayerV16 (x0 i64) (y0 i64) (lw i64) (lh i64) (rgba u8-vec) (a-occ u8-vec) (valid bool))
 
+  ;; Parse non-negative CSS filter percentage/ratio argument; returns -1 on negative or invalid syntax.
   (def- parse-pct-arg ((s str) (def-v i64)) -> i64
-    (let* ((pr (parse-milli s)) (v (car pr)))
-      (if (not (cdr pr)) def-v
-        (if (fx>= (find-b s 0 (len s) 37) 0) (fx/ v 1000) (fx/ v 10)))))
+    (let ((tr (trim-s s)))
+      (if (fx= (len tr) 0)
+        def-v
+        (let* ((pr (parse-milli tr))
+               (v (car pr)))
+          (cond
+            ((or (not (cdr pr)) (fx< v 0)) -1)
+            ((fx>= (find-b tr 0 (len tr) 37) 0) (fx/ v 1000))
+            (t (fx/ v 10)))))))
 
   (def- parse-filter-go ((s str) (i i64) (n i64) (sp FilterSpecV16)) -> FilterSpecV16
     (let ((i0 (skip-ws s i n)))
@@ -423,28 +430,35 @@
                         (ops1 (fx+ (filterspecv16-ops sp) 1)))
                    (cond
                      ((equal fn "blur")
-                      (let* ((m (parse-milli arg))
-                             (r (iclamp (fx/ (car m) 1000) 0 8))
-                             (br1 (imin 8 (fx+ (filterspecv16-blur-r sp) r))))
-                        (if (not (cdr m)) (make-filterspecv16 nil 0 0 0 100 100)
-                          (parse-filter-go s (fx+ rp 1) n
-                            (make-filterspecv16 t ops1 br1 (filterspecv16-gray-pct sp)
-                              (filterspecv16-bright-pct sp) (filterspecv16-cont-pct sp))))))
+                      (let ((m (parse-milli arg)))
+                        (if (or (not (cdr m)) (fx< (car m) 0))
+                          (make-filterspecv16 nil 0 0 0 100 100)
+                          (let* ((r (iclamp (fx/ (car m) 1000) 0 8))
+                                 (br1 (imin 8 (fx+ (filterspecv16-blur-r sp) r))))
+                            (parse-filter-go s (fx+ rp 1) n
+                              (make-filterspecv16 t ops1 br1 (filterspecv16-gray-pct sp)
+                                (filterspecv16-bright-pct sp) (filterspecv16-cont-pct sp)))))))
                      ((equal fn "grayscale")
-                      (let ((gp (iclamp (parse-pct-arg arg 100) 0 100)))
-                        (parse-filter-go s (fx+ rp 1) n
-                          (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) gp
-                            (filterspecv16-bright-pct sp) (filterspecv16-cont-pct sp)))))
+                      (let ((gp0 (parse-pct-arg arg 100)))
+                        (if (fx< gp0 0)
+                          (make-filterspecv16 nil 0 0 0 100 100)
+                          (parse-filter-go s (fx+ rp 1) n
+                            (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) (iclamp gp0 0 100)
+                              (filterspecv16-bright-pct sp) (filterspecv16-cont-pct sp))))))
                      ((equal fn "brightness")
-                      (let ((bp (iclamp (parse-pct-arg arg 100) 0 400)))
-                        (parse-filter-go s (fx+ rp 1) n
-                          (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) (filterspecv16-gray-pct sp)
-                            bp (filterspecv16-cont-pct sp)))))
+                      (let ((bp0 (parse-pct-arg arg 100)))
+                        (if (fx< bp0 0)
+                          (make-filterspecv16 nil 0 0 0 100 100)
+                          (parse-filter-go s (fx+ rp 1) n
+                            (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) (filterspecv16-gray-pct sp)
+                              (iclamp bp0 0 400) (filterspecv16-cont-pct sp))))))
                      ((equal fn "contrast")
-                      (let ((cp (iclamp (parse-pct-arg arg 100) 0 400)))
-                        (parse-filter-go s (fx+ rp 1) n
-                          (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) (filterspecv16-gray-pct sp)
-                            (filterspecv16-bright-pct sp) cp))))
+                      (let ((cp0 (parse-pct-arg arg 100)))
+                        (if (fx< cp0 0)
+                          (make-filterspecv16 nil 0 0 0 100 100)
+                          (parse-filter-go s (fx+ rp 1) n
+                            (make-filterspecv16 t ops1 (filterspecv16-blur-r sp) (filterspecv16-gray-pct sp)
+                              (filterspecv16-bright-pct sp) (iclamp cp0 0 400))))))
                      (t (make-filterspecv16 nil 0 0 0 100 100))))))))))))
 
   ;; Parse CSS `filter` (grayscale/brightness/contrast/blur only; ANY non-none valid filter sets active = t).
@@ -457,7 +471,8 @@
   ;; Allocate fresh transparent dual-channel isolated filter layer (rgba + a_occ) gated by `#69 sec-css-filter-ok`.
   (def v16-filter-layer-new ((x0 i64) (y0 i64) (lw i64) (lh i64) (sp FilterSpecV16) (frame-fpx-used i64)) -> FilterLayerV16
     (let ((lpx (if (or (fx<= lw 0) (fx<= lh 0) (fx> lw 4096) (fx> lh 4096)) -1 (fx* lw lh))))
-      (if (or (fx<= lpx 0)
+      (if (or (fx<= lpx 0) (fx> lpx 524288) (fx< frame-fpx-used 0) (fx> frame-fpx-used 2097152)
+              (fx> (fx+ frame-fpx-used lpx) 2097152)
               (not (fx= (vs/sec-css-filter-ok (filterspecv16-ops sp) (filterspecv16-blur-r sp)
                           (filterspecv16-gray-pct sp) (filterspecv16-bright-pct sp) (filterspecv16-cont-pct sp)
                           lpx (fx+ frame-fpx-used lpx)) 1)))
