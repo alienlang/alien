@@ -91,9 +91,9 @@ static uint32_t g_virtio_topology_ok = 0U;
 uint32_t g_stage1_dma_quarantined = 0U;
 
 static a64_virtio_slot_t g_vslots[A64_VIRTIO_SLOTS] = {
-  { 0ULL, 0U, 2U, 4,                0U, A64_DMA_BLK_PA,   1ULL },
-  { 0ULL, 0U, 1U, 5,                0U, A64_DMA_NET_PA,   1ULL },
-  { 0ULL, 0U, 2U, A64_OWNER_KERNEL, 0U, A64_DMA_FLOOR_PA, 1ULL },
+  { 0ULL, 0U, 2U, A64_OWNER_NONE,   0U, 0ULL, A64_DMA_BLK_PA,   1ULL },
+  { 0ULL, 0U, 1U, A64_OWNER_NONE,   0U, 0ULL, A64_DMA_NET_PA,   1ULL },
+  { 0ULL, 0U, 2U, A64_OWNER_KERNEL, 0U, 0ULL, A64_DMA_FLOOR_PA, 1ULL },
 };
 
 /* Kernel block virtqueues use strictly kernel-only DMA apertures (Stage-1 uses A64_DMA_STAGE1_PA,
@@ -147,6 +147,8 @@ void a64_host_virtio_install_mock(a64_host_blk_fn_t fn,
   for (uint32_t i = 0U; i < A64_VIRTIO_SLOTS; i++) {
     g_vslots[i].mmio_base = 0ULL;
     g_vslots[i].intid = 0U;
+    g_vslots[i].owner_slot = (i == A64_VSLOT_FLOOR) ? A64_OWNER_KERNEL : A64_OWNER_NONE;
+    g_vslots[i].owner_gen = 0ULL;
     g_vslots[i].dma_quarantined = 0U;
     g_kblk_rings[i].ready = 0U;
     g_kblk_rings[i].handed_off = 0U;
@@ -480,6 +482,26 @@ int a64_virtio_bind_all_roles(void) {
   return 0;
 }
 
+/* Binds or unbinds an EL0 domain (slot, dom_gen) to VirtIO slot 0 (release blk) or slot 1 (net) and
+ * updates its GICv3 SPI ownership. Slot 2 (AOSFLR1 floor) is permanently A64_OWNER_KERNEL. */
+void a64_virtio_bind_owner(uint32_t slot_idx, int32_t owner_slot, uint64_t owner_gen) {
+  if (slot_idx != A64_VSLOT_RELEASE && slot_idx != A64_VSLOT_NET) {
+    return;
+  }
+  if (owner_slot == A64_OWNER_NONE) {
+    __atomic_store_n(&g_vslots[slot_idx].owner_slot, A64_OWNER_NONE, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vslots[slot_idx].owner_gen, 0ULL, __ATOMIC_RELEASE);
+  } else if (owner_slot >= 0 && owner_slot < (int32_t)ST_ND && owner_gen != 0ULL) {
+    __atomic_store_n(&g_vslots[slot_idx].owner_gen, owner_gen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vslots[slot_idx].owner_slot, owner_slot, __ATOMIC_RELEASE);
+  } else {
+    return;
+  }
+  if (g_vslots[slot_idx].intid >= 32U && g_vslots[slot_idx].intid < 96U) {
+    (void)a64_gicv3_bind_spi(g_vslots[slot_idx].intid, owner_slot);
+  }
+}
+
 /* Resets device (STATUS = 0, fence-seq, bounded poll) via hal_a64_virtio_reset_slot and PERMANENTLY
  * quarantines its DMA aperture (zero reuse). */
 void a64_virtio_reset_and_quarantine(uint32_t slot_idx) {
@@ -584,21 +606,41 @@ int a64_virtio_blk_flush(uint32_t slot_idx) {
   return a64_virtio_blk_xfer(slot_idx, A64_VIO_BLK_T_FLUSH, 0ULL, NULL, 0U);
 }
 
-/* EL1-mediated SYS_BLK_IO (19): routes BLK_OP_* (1..5) to blk and NET_OP_TX_IDX(7)/NET_OP_RX_IDX(8)
- * to nic, delegating admission checks to hal_a64_virtio_io_admit. */
-int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint64_t op, uint64_t a1, uint64_t a2) {
+/* EL1-mediated SYS_BLK_IO (19): routes BLK_OP_* (1..5) strictly to live blk_drv(40) and
+ * NET_OP_TX_IDX(7)/NET_OP_RX_IDX(8) strictly to live nic_drv(46), validating caller dom_id,
+ * dom_gen, and bound owner_slot/owner_gen before delegating to hal_a64_virtio_io_admit. */
+int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint32_t caller_dom_id, uint64_t caller_gen,
+                              uint64_t op, uint64_t a1, uint64_t a2) {
   uint32_t idx;
+  uint32_t want_dom_id;
   if (op >= 1ULL && op <= 5ULL) {
-    idx = 0U;
+    idx = A64_VSLOT_RELEASE;
+    want_dom_id = A64_DOM_BLK;
   } else if (op == 7ULL || op == 8ULL) {
-    idx = 1U;
+    idx = A64_VSLOT_NET;
+    want_dom_id = A64_DOM_NIC;
   } else {
     return AOS_EINVAL;
   }
+  if (caller_slot >= ST_ND || caller_gen == 0ULL || caller_dom_id != want_dom_id) {
+    return AOS_EPERM;
+  }
+  const a64_dom_t *d = &g_doms[caller_slot];
+  if (!d->used || (d->d_state != DS_RUNNABLE && d->d_state != DS_RUNNING && d->d_state != DS_BLOCKED) ||
+      d->dom_id != want_dom_id || d->dom_gen != caller_gen) {
+    return AOS_EPERM;
+  }
   a64_virtio_slot_t *s = &g_vslots[idx];
+  int32_t owner_slot = __atomic_load_n(&s->owner_slot, __ATOMIC_ACQUIRE);
+  uint64_t owner_gen = __atomic_load_n(&s->owner_gen, __ATOMIC_ACQUIRE);
+  if (owner_slot != (int32_t)caller_slot || owner_gen == 0ULL || owner_gen != caller_gen ||
+      __atomic_load_n(&s->owner_slot, __ATOMIC_ACQUIRE) != owner_slot) {
+    return AOS_EPERM;
+  }
   (void)a1;
   (void)a2;
   return hal_a64_virtio_io_admit((int64_t)caller_slot, (int64_t)op,
-                                 (int64_t)s->mmio_base, (int64_t)s->owner_slot,
+                                 (int64_t)s->mmio_base,
+                                 (int64_t)owner_slot,
                                  (int64_t)__atomic_load_n(&s->dma_quarantined, __ATOMIC_ACQUIRE));
 }
