@@ -2,10 +2,12 @@
 ENTRY(_start)
 SECTIONS {
     . = 0x00100000;
+    __kernel_text_start = .;
     .text : {
         *(.text.boot)
         *(.text .text.*)
     }
+    __kernel_text_end = .;
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)
     }
@@ -16,6 +18,14 @@ SECTIONS {
         __bss_start = .;
         *(.bss .bss.* COMMON)
         __bss_end = .;
+    }
+    /* Dedicated page-aligned Ring-3 app code section (strictly separate from Ring-0 pages). */
+    . = 0x00400000;
+    .user_text : ALIGN(4096) {
+        __user_text_start = .;
+        *(.user_text .user_text.*)
+        . = ALIGN(4096);
+        __user_text_end = .;
     }
     /DISCARD/ : {
         *(.comment)
