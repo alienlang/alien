@@ -102,15 +102,17 @@ Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/
 
 AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sorry`** and **0 custom axioms** (`#print axioms` audited by `make verify-os-ui`; see [`docs/verification-and-security.md`](verification-and-security.md)):
 
-- **Verified Proof Modules (`bench/verify/os/`):** `OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, and `OsUiProtoSmSafety`.
-- **Theorem Coverage (8 files):**
-  - **322** public theorems
-  - **381** total theorems (including private helper lemmas)
+- **Verified Proof Modules (`bench/verify/os/`):** `OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, `OsUiProtoSmSafety`, `OsUiMediaSmExtracted`, `OsUiMediaSmSafety`, `OsUiCompositorExtracted`, and `OsUiCompositorSafety`.
+- **Theorem Coverage (12 files):**
+  - **414** public theorems
+  - **517** total theorems (including private helper lemmas)
 - **Proven Properties:**
   - `U0..U16` display, input routing, focus confinement, and TCB strip non-overlap invariants plus 34 Appendix D witnesses.
   - `AOSD1` topology certificate soundness across all 10 domains.
   - 55 wrapper state-machine and multi-step inductive trace theorems covering `P3`, `P7`, `P6`, and Lock-Fence handoffs.
   - 53 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use consent safety.
+  - 48 media & indicator theorems covering indicator-before-capture, revocation-before-next-frame, scrub-before-reuse, single-shot trusted shutter burn, and lock/quarantine fences.
+  - 44 compositor geometry theorems proving universal TCB strip immunity across placement, maximize, snap, and clip rects plus 100% hit-test/paint-order agreement.
 
 ---
 
@@ -129,13 +131,13 @@ node tests/web/desktop_e2e_test.mjs
 # 4. Run the desktop compositor & routing benchmark (Native x86-64, Wasm32, C11 -O3, V8 JS)
 ./build/alien-run --lib-dir lib bench/alien_os/desktop_bench.aln
 
-# 5. Run the bare-metal /dev/kvm Ring-3 CR3 + LAPIC + TPM 2.0 suite (on KVM-enabled Linux hosts)
-./build/alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln
+# 5. Run the bare-metal /dev/kvm Ring-3 CR3 + freestanding Alien Ring-0 + VirtIO-Blk + TPM 2.0 suite
+./build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln --require-kvm
 
 # 6. Run the Lean 4 formal verification gate for AlienOS Desktop
 make verify-os-ui
 
-# 7. Build and verify a reproducible offline GitHub Pages bundle (18 SHA-256-pinned assets, strict CSP)
+# 7. Build and verify a reproducible offline GitHub Pages bundle (21 SHA-256-pinned assets, strict CSP)
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --out-dir build/desktop-pages
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --check-dir build/desktop-pages
 ```
