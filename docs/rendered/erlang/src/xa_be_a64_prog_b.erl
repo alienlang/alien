@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 8 effectful]
 -module(alien_mod).
 -export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
 
@@ -1360,6 +1360,23 @@ xa_be_a64_bclo_filter(Ks, BcloTbl, Acc) ->
             )
     end.
 
+%% Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+% local
+xa_be_a64_add_bclo_flbls(BcloRefs, BcloTbl, M) ->
+    case (BcloRefs =:= nil orelse BcloRefs =:= []) of
+        true -> M;
+        false ->
+            Ent = xa_sb_get_val(al_car(BcloRefs), BcloTbl),
+            xa_be_a64_add_bclo_flbls(
+                al_cdr(BcloRefs),
+                BcloTbl,
+                case (is_list(Ent) andalso Ent =/= []) of
+                    true -> xa_sb_put(al_car(Ent), true, M);
+                    false -> M
+                end
+            )
+    end.
+
 %% Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRefs0, RtPr, TopFn, FnLblMap0) ->
     BcloTbl = xa_air_rt_bclo_table(),
@@ -1393,14 +1410,20 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
     Ipr = xa_be_a64_init_program_ir(Cmod1, TopFn, FnLblMap0),
     Modf = al_car(Ipr),
     InitIr = al_cdr(Ipr),
+    Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(Modf), nil),
     RtNamesM = case ((not al_truthy(UsesJitP)) andalso al_truthy(RawP)) of
         true -> xa_air_rt_rform_names_map(al_nth(1, RtPr), #{});
         false -> nil
     end,
     CliMainP = case (not al_truthy(UsesJitP)) of true -> xa_air_m4b_main_export_p(Cmod0c); false -> nil end,
-    RtRefs = case al_truthy(UsesJitP) of
+    RtRefs0 = case al_truthy(UsesJitP) of
         true -> nil;
-        false -> xa_be_a64_collect_chunks_rel_lbls(RtChunks, xa_be_a64_collect_chunks_rel_lbls(UChunks, #{}))
+        false ->
+            _Th1 = xa_be_a64_collect_chunks_rel_lbls(UChunks, #{}),
+            _Th2 = xa_be_a64_collect_chunks_rel_lbls(TopChunks, _Th1),
+            _Th3 = xa_be_a64_collect_chunks_rel_lbls(RtChunks, _Th2),
+            _Th4 = xa_obj_a64_collect_ref_lbls(InitIr, _Th3),
+            xa_be_a64_collect_udata_lbls(Udata, _Th4)
     end,
     BcloRefsF = case al_truthy(UsesJitP) of
         true -> maps:keys(BcloTbl);
@@ -1408,7 +1431,7 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
             true -> xa_be_a64_merge_bclos(
                 BcloRefs0,
                 xa_be_a64_merge_bclos(
-                    xa_be_a64_bclo_filter(maps:keys(RtRefs), BcloTbl, nil),
+                    xa_be_a64_bclo_filter(maps:keys(RtRefs0), BcloTbl, nil),
                     xa_air_rt_bclo_refs_from_fn_lists(nil, RtModData, Modf, BcloTbl)
                 )
             );
@@ -1417,6 +1440,10 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
                 xa_air_rt_collect_bclo_refs(nil, Modf)
             )
         end
+    end,
+    RtRefs = case al_truthy(UsesJitP) of
+        true -> nil;
+        false -> xa_be_a64_add_bclo_flbls(BcloRefsF, BcloTbl, RtRefs0)
     end,
     ShaniP = case UsesJitP of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
@@ -1431,16 +1458,20 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
     GcP = case UsesJitP of
         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
         _ ->
-            case al_truthy(RawP) of
-                true -> xa_sb_has_p("rt_gc_run", RtNamesM);
-                false -> (not al_null(xa_air_rt_find_fn(xa_air_mod_funcs(RtMod), "rt_gc_run")))
+            case xa_sb_has_p("rt_gc_entry", RtRefs) of
+                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                _ ->
+                    case al_truthy(RawP) of
+                        true -> xa_sb_has_p("rt_gc_run", RtNamesM);
+                        false -> (not al_null(xa_air_rt_find_fn(xa_air_mod_funcs(RtMod), "rt_gc_run")))
+                    end
             end
     end,
     TryP = case UsesJitP of
-        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
         _ ->
             case xa_sb_has_p("rt_b_xa_try", RtRefs) of
-                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                 _ ->
                     xa_sb_has_p("rt_try_catch", RtRefs)
             end
@@ -1448,10 +1479,10 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
     CatchP = case (not al_truthy(TryP)) of
         true ->
             case xa_sb_has_p("rt_catch_barrier", RtRefs) of
-                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
                 _ ->
                     case xa_sb_has_p("rt_unwind_return", RtRefs) of
-                        AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                         _ ->
                             xa_sb_has_p("rt_bad_ret", RtRefs)
                     end
@@ -1459,45 +1490,45 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
         false -> nil
     end,
     CloneP = case UsesJitP of
-        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
         _ ->
             xa_sb_has_p("rt_clone_thread", RtRefs)
     end,
     SbljP = case UsesJitP of
-        AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
         _ ->
             case TryP of
-                AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                 _ ->
                     case xa_sb_has_p("rt_sb_longjmp", RtRefs) of
-                        AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                         _ ->
                             xa_sb_has_p("rt_jit_invoke_tramp", RtRefs)
                     end
             end
     end,
     TguardP = case UsesJitP of
-        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+        AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
         _ ->
             case xa_sb_has_p("rt_tail_guard", RtRefs) of
-                AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                 _ ->
                     xa_sb_has_p("rt_tail_guard_chk", RtRefs)
             end
     end,
     CvecP = case UsesJitP of
-        AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
         _ ->
             xa_sb_has_p("rt_call_clo_vec", RtRefs)
     end,
     DdP = case UsesJitP of
-        AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+        AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
         _ ->
             case case al_truthy(RawP) of
                 true -> xa_sb_has_p("rt_b_cli_args", RtNamesM);
                 false -> (not al_null(xa_air_rt_find_fn(xa_air_mod_funcs(RtMod), "rt_b_cli_args")))
             end of
-                AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
                 _ ->
                     xa_air_rt_in_list_p("rt_clo_cli_args", BcloRefsF)
             end
@@ -1518,7 +1549,7 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
     ),
     StubRefs = case al_truthy(UsesJitP) of
         true -> nil;
-        false -> xa_obj_a64_collect_ref_lbls(InitIr, xa_obj_a64_collect_ref_lbls(TrampOnly, RtRefs))
+        false -> xa_obj_a64_collect_ref_lbls(TrampOnly, RtRefs)
     end,
     JitStubs = case al_truthy(UsesJitP) of
         true -> nil;
@@ -1534,23 +1565,18 @@ xa_be_a64_finish_elf_from_user_opts(UChunks, TopChunks, Cmod0c, UsesJitP, BcloRe
         true ->
             RtData0 = xa_be_a64_rt_data_for_opts(BcloRefsF, nil),
             DefLbls = begin
-                _Th1 = al_put(#{}, "xa_bss_base", true),
-                _Th2 = xa_be_a64_collect_sdefs_into(al_nth(3, PfxChunk), _Th1),
-                _Th3 = xa_be_a64_collect_chunks_lbls(RtChunks, _Th2),
-                xa_be_a64_collect_lbls_into(RtData0, _Th3)
+                _Th1_1 = al_put(#{}, "xa_bss_base", true),
+                _Th2_1 = xa_be_a64_collect_sdefs_into(al_nth(3, PfxChunk), _Th1_1),
+                _Th3_1 = xa_be_a64_collect_chunks_lbls(RtChunks, _Th2_1),
+                xa_be_a64_collect_lbls_into(RtData0, _Th3_1)
             end,
             xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(RtFnLblMap), DefLbls, nil);
         false -> nil
     end,
     CodeChunks = al_cons(PfxChunk, xa_append_fast(RtChunks, xa_append_fast(UChunks, al_cons(InitChunk, TopChunks)))),
-    Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(Modf), nil),
     LiveLbls = case al_truthy(UsesJitP) of
         true -> nil;
-        false ->
-            xa_be_a64_collect_udata_lbls(
-                Udata,
-                xa_be_a64_collect_chunks_rel_lbls([PfxChunk | al_cons(InitChunk, TopChunks)], RtRefs)
-            )
+        false -> xa_be_a64_collect_chunks_rel_lbls([PfxChunk, InitChunk], RtRefs)
     end,
     RtData = xa_be_a64_rt_data_shaken(BcloRefsF, JitSyms, LiveLbls),
     JitNoteP = case al_truthy(UsesJitP) of

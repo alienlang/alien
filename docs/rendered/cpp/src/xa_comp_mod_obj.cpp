@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 191 fns, 0 structs | 18 effectful]
+// [Alien pure view (cpp) | 192 fns, 0 structs | 18 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2403,6 +2403,21 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
+/// Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+// local
+[[nodiscard]] AlVal xa_obj_add_bclo_flbls(auto bclo_refs, auto bclo_tbl, auto m) {
+  if (al_is_null(bclo_refs)) {
+    return m;
+  } else {
+    const auto ent = xa_sb_get_val(al_head(bclo_refs), bclo_tbl);
+    return xa_obj_add_bclo_flbls(
+      al_tail(bclo_refs),
+      bclo_tbl,
+      al_if(al_is_pair(ent), [&]() { return xa_sb_put(al_head(ent), true, m); }, [&]() { return m; })
+    );
+  }
+}
+
 /// Build shaken x86-64 object trampolines (omitting dead GC, tail-guard, call_clo_vec, try/unwind, clone, sandbox, HW leaves).
 // local
 [[nodiscard]] AlVal xa_obj_x64_tramps_shaken(auto tc_r15_p, auto android_p, auto win64_p, auto ffi_p, auto uses_jit_p, auto gc_rt_p, auto bmi2_p, auto ref_m, auto pswap_ir) {
@@ -2532,7 +2547,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     [[maybe_unused]] const auto _x_th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, _x_th_4);
     [[maybe_unused]] const auto _x_th_6 = xa_obj_x64_collect_ref_lbls(init_ir, _x_th_5);
     [[maybe_unused]] const auto _x_th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, _x_th_6);
-    return xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
+    [[maybe_unused]] const auto _x_th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
+    return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_8);
   }();
   const auto tramp_base = xa_obj_x64_tramps_shaken(
     nullptr,
@@ -2764,7 +2780,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       [[maybe_unused]] const auto _x_th_5 = xa_obj_x64_collect_ref_lbls(cb_ir, _x_th_4);
       [[maybe_unused]] const auto _x_th_6 = xa_obj_x64_collect_ref_lbls(init_ir, _x_th_5);
       [[maybe_unused]] const auto _x_th_7 = xa_obj_x64_irs_collect_ref_lbls(rt_irs, _x_th_6);
-      return xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
+      [[maybe_unused]] const auto _x_th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, _x_th_7);
+      return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_8);
     }();
     const auto rt_fns = xa_air_mod_funcs(rt_mod);
     const auto tramp_base = xa_obj_x64_tramps_shaken(
@@ -3258,7 +3275,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       [[maybe_unused]] const auto _x_th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, _x_th_1);
       [[maybe_unused]] const auto _x_th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, _x_th_2);
       [[maybe_unused]] const auto _x_th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, _x_th_3);
-      return xa_obj_a64_collect_ref_lbls(init_ir, _x_th_4);
+      [[maybe_unused]] const auto _x_th_5 = xa_obj_a64_collect_ref_lbls(init_ir, _x_th_4);
+      return xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, _x_th_5);
     }
   }();
   const auto shani_p = al_or(
