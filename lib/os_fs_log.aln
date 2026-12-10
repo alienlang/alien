@@ -32,13 +32,10 @@
   (def- all-ff-loop ((s str) (i i64) (end i64)) -> bool
     (cond ((fx<= (fx+ i 4) end) (if (fx= (bytes-u32-at s i) 4294967295) (all-ff-loop s (fx+ i 4) end) nil))
           ((fx>= i end) t) ((not (fx= (at s i) 255)) nil) (t (all-ff-loop s (fx+ i 1) end))))
-
   (def- any-prog-unit-used ((pm (map i64 bool)) (u0 i64) (u1 i64)) -> bool
     (cond ((fx>= u0 u1) nil) ((has pm u0) t) (t (any-prog-unit-used pm (fx+ u0 1) u1))))
-
   (def- mark-prog-units ((pm (map i64 bool)) (u0 i64) (u1 i64)) -> (map i64 bool)
     (if (fx>= u0 u1) pm (mark-prog-units (put pm u0 t) (fx+ u0 1) u1)))
-
   (def- clear-prog-units ((pm (map i64 bool)) (u0 i64) (u1 i64)) -> (map i64 bool)
     (if (fx>= u0 u1) pm (clear-prog-units (del pm u0) (fx+ u0 1) u1)))
 
@@ -438,7 +435,8 @@
                    nil)))
       (if (not (null fast)) fast (scan-sb-block-loop be st blk-idx 0 spb nil 0 -1 -1 nil "" nil nil))))
 
-  (def os-fs-scan-superblocks ((be FsBackend) (st any)) -> MountScanResult
+  ;; Private worker for dual-mirror AOSB superblock scanning (prevents boxed/unboxed Wasm code duplication).
+  (def- scan-superblocks-impl ((be FsBackend) (st any)) -> MountScanResult
     (if (not (os-fs-backend-geom-ok-p be)) (make-mountscanresult (FS-ROW-CORRUPT) nil -1 0 0 nil)
     (let* ((spb (os-fs-slots-per-block (fsbackend-erase-block-size be) (fsbackend-prog-unit be)))
            (b0 (scan-sb-block be st 0 spb))
@@ -468,6 +466,8 @@
         (t
          (make-mountscanresult (FS-ROW-FALLBACK-QUARANTINE) (if (fx= s0 n) sb0 sb1)
                                (if (fx= s0 n) 0 1) (fx+ nb0 1) (fx+ nb1 1) nil))))))
+  ;; Scan dual-mirror AOSB superblock blocks 0 and 1 and classify mount recovery row.
+  (def os-fs-scan-superblocks ((be FsBackend) (st any)) -> MountScanResult (scan-superblocks-impl be st))
 
   (def- write-verify-sb-slot ((be FsBackend) (st any) (blk-idx i64) (slot-idx i64) (raw100 str)) -> (vec any)
     (let* ((eb (fsbackend-erase-block-size be))
@@ -579,8 +579,8 @@
               (vec (res/ok-val r0) (res/ok-val r1)
                    (vec nil sq i0 i0 nil raw sb nil (at b0 8))
                    (vec nil sq i1 i1 nil raw sb nil (at b1 8)))))))))
-  ;; Publish AOSB dual-mirror with optional pointer-eq Block 0/1 scan cache (returns vec [media status err next-cache]).
-  (def os-fs-publish-aosb-cached ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (vec any)
+  ;; Private worker for dual-mirror AOSB publication with optional Block 0/1 pointer-eq cache.
+  (def- publish-aosb-cached-impl ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (vec any)
     (cond
       ((or (fx> (superblock-sb-seq sb-new) 4503599627370495) (fx> (superblock-durable-seq sb-new) 4503599627370495)
            (fx> (superblock-ckpt-seq sb-new) 4503599627370495) (fx< (superblock-durable-seq sb-new) 0)
@@ -621,8 +621,11 @@
            ((or (and (fx= s0 exp-prev) (not (at b0 4))) (fx>= rem0 1))
             (let ((rp (rollover-publish-aosb be st 1 0 sb-new))) (vec (car rp) (car (cdr rp)) (cdr (cdr rp)) nil)))
            (t (let ((rp (rollover-publish-aosb be st 0 1 sb-new))) (vec (car rp) (car (cdr rp)) (cdr (cdr rp)) nil))))))))
+  ;; Publish dual-mirror AOSB with optional Block 0/1 pointer-eq scan cache (returns [media status err next-cache]).
+  (def os-fs-publish-aosb-cached ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (vec any) (publish-aosb-cached-impl be st sb-new ac))
+  ;; Publish dual-mirror AOSB without scan cache (returns (media . (status . err))).
   (def os-fs-publish-aosb ((be FsBackend) (st any) (sb-new Superblock)) -> (pair any (pair i64 str))
-    (let ((v (os-fs-publish-aosb-cached be st sb-new nil))) (cons (at v 0) (cons (at v 1) (at v 2)))))
+    (let ((v (publish-aosb-cached-impl be st sb-new nil))) (cons (at v 0) (cons (at v 1) (at v 2)))))
 
   (def- any-nonactive-nor-dirty ((be FsBackend) (st any) (sb Superblock) (blk i64) (eb i64) (le i64)) -> bool
     (let ((b-off (fx* blk eb)))

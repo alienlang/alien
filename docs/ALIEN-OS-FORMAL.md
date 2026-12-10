@@ -143,7 +143,7 @@ Four headline theorems (plus the public T15->T16 [`vfs_init_establishes_vfs_inv`
   - Models [`os-launch-for`](../lib/os.aln#L731) (`filterRoleRows` followed by atomic `launchLoop` / `launchGrantsLoop`).
   - Proves every admitted `(role, principal, grants)` tuple lies in `declaredRoles ∩ hostRows`, undeclared roles receive zero grants and never appear in `res.admitted`, admitted role names are duplicate-free (`Nodup`), any failure rolls back atomically to `kst0`, and adding or removing undeclared host rows leaves `osLaunchFor` and `kst` identical.
 - **T18 ([`atomic_step_rollback_consistency`](../bench/verify/os/KernelInvariants.lean#L2803)):**
-  - Models [`os-trap`](../lib/os_sys.aln#L122), [`trap`](../lib/os.aln#L280), compound [`h-clock`](../lib/os.aln#L512) `advance` (`yield` + `clock_ns`), and [`run-loop`](../lib/os.aln#L596) over parametric `(K, E)` with the 1,024-effect ceiling and reversed-list accumulator (`pushEffects` + `reverse`).
+  - Models [`os-trap`](../lib/os_sys.aln#L130), [`trap`](../lib/os.aln#L280), compound [`h-clock`](../lib/os.aln#L512) `advance` (`yield` + `clock_ns`), and [`run-loop`](../lib/os.aln#L596) over parametric `(K, E)` with the 1,024-effect ceiling and reversed-list accumulator (`pushEffects` + `reverse`).
   - Proves any failed trap (including malformed driver results or compound `advance` failing on `clock_ns` after `yield`) or effect-log overflow leaves output state and materialized effects 1-to-1 equal to pre-step values, while accepted steps preserve `SchedRunInv` and append drained effects in chronological order.
 
 ### Ring-0 Leaf & Reference-Kernel IPC Invariants (T19 through T22, [`KernelInvariants.lean`](../bench/verify/os/KernelInvariants.lean))

@@ -287,30 +287,6 @@
   ;; 3. Lock-Ordered Guard Acquisition, Auth-First Check & Execution
   ;; ---------------------------------------------------------------------------
 
-  ;; Validate query capability authority (OP-READ|OP-QUERY = 33, SINK-LOCAL = 1, type_mask != 0).
-  (def- query-auth-ok-p ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64) (space-id i64)) -> bool
-    (and (not (os-fs-store-quarantined-p st))
-         (has (fsstore-cap-table st) cap-slot)
-         (has (fsstore-domains st) caller-dom)
-         (has (fsstore-spaces st) space-id)
-         (let* ((cap (get (fsstore-cap-table st) cap-slot))
-                (dom (get (fsstore-domains st) caller-dom))
-                (sp (get (fsstore-spaces st) space-id))
-                (ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp)))
-                (life-ok (acc/os-acc-lifecycle-ok
-                           (if (acc/caprecord-active cap) 1 0) 0 (acc/accctx-anc-alive ctx)
-                           (acc/caprecord-boot-id cap) (fsstore-boot-id st)
-                           (acc/caprecord-owner-dom cap) caller-dom
-                           (acc/caprecord-owner-gen cap) (acc/domainstate-gen dom)
-                           (acc/caprecord-obj-epoch cap) (if (spacestate-op-revoked sp) 0 (spacestate-obj-epoch sp))
-                           (acc/caprecord-slot-epoch cap) (acc/caprecord-slot-epoch cap))))
-           (and life-ok
-                (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp cap))
-                (fx= (acc/caprecord-space-id cap) space-id)
-                (not (fx= (acc/caprecord-type-mask cap) 0))
-                (fx= (fxand (acc/caprecord-op-mask cap) 33) 33)
-                (fx= (fxand (acc/caprecord-sink-mask cap) 1) 1)))))
-
   ;; Acquire DeliveryGate (shared) -> SpaceCommitBarrier -> DomainProvLock in lock order.
   (def- acquire-query-guards ((st FsStore) (sid i64) (did i64)) -> (res/Result FsStore str)
     (let ((r1 (os-fs-enter-delivery-shared st)))
@@ -334,30 +310,65 @@
 
   ;; True only when idx matches live SpaceState (space-id, space-gen, root-cid, entry-count).
   (def- query-index-valid-p ((idx QueryIndex) (sp SpaceState) (sid i64)) -> bool
-    (let ((ec (len (map-keys (spacestate-entries sp)))))
+    (let ((ec (len (spacestate-entries sp))))
       (and (fx= (queryindex-space-id idx) sid)
            (fx= (queryindex-space-gen idx) (spacestate-space-gen sp))
            (equal (queryindex-root-cid idx) (spacestate-root-cid sp))
            (fx= (queryindex-entry-count idx) ec)
            (fx= (len (queryindex-all-ids idx)) ec))))
 
+  ;; Check query capability authority reusing pre-fetched cap, dom, sp, and ctx (zero redundant lookups).
+  (def- query-auth-with-p ((st FsStore) (cap acc/CapRecord) (dom acc/DomainState) (sp SpaceState)
+                           (ctx acc/AccCtx) (caller-dom i64) (now-ms i64) (space-id i64)) -> bool
+    (and (not (os-fs-store-quarantined-p st))
+         (acc/os-acc-lifecycle-ok
+           (if (acc/caprecord-active cap) 1 0) 0 (acc/accctx-anc-alive ctx)
+           (acc/caprecord-boot-id cap) (fsstore-boot-id st)
+           (acc/caprecord-owner-dom cap) caller-dom
+           (acc/caprecord-owner-gen cap) (acc/domainstate-gen dom)
+           (acc/caprecord-obj-epoch cap) (if (spacestate-op-revoked sp) 0 (spacestate-obj-epoch sp))
+           ;; Callers pass slot ID (not an external slot-epoch); slot revocation clears caprecord-active / removes slot.
+           (acc/caprecord-slot-epoch cap) (acc/caprecord-slot-epoch cap))
+         (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp cap))
+         (fx= (acc/caprecord-space-id cap) space-id)
+         (not (fx= (acc/caprecord-type-mask cap) 0))
+         (fx= (fxand (acc/caprecord-op-mask cap) 33) 33)
+         (fx= (fxand (acc/caprecord-sink-mask cap) 1) 1)))
+
+  ;; Return true iff rows are strictly ascending by objectmeta-obj-id (O(N) guard for presorted fast path).
+  (def- rows-asc-by-oid-p ((rows (list ObjectMeta)) (prev i64)) -> bool
+    (if (null rows) t
+      (let ((oid (objectmeta-obj-id (car rows))))
+        (if (fx> oid prev) (rows-asc-by-oid-p (cdr rows) oid) nil))))
+
+  ;; Paginate rows already verified strictly ascending by obj_id in O(offset + limit) without re-sorting.
+  (def- paginate-presorted-rows ((rows (list ObjectMeta)) (offset i64) (limit i64)) -> (list ObjectMeta)
+    (let* ((off (if (fx> offset 0) offset 0))
+           (after-off (if (fx> off 0) (drop-rows rows off) rows)))
+      (if (fx> limit 0) (take-rows after-off limit nil) after-off)))
+
   ;; Execute an authoritative query against SpaceState using optional inverted QueryIndex.
+  ;; Invariant: acquire-query-guards mutates ONLY guards, held-spaces, and held-doms via store-with-barriers
+  ;; (and rejects quarantined stores), so cap, dom, sp, and ctx fetched from st remain identical on st1.
   (def os-fs-query-exec ((st FsStore) (cap-slot i64) (caller-dom i64) (now-ms i64)
                          (space-id i64) (idx (? QueryIndex)) (spec QuerySpec))
       -> (res/Result (pair FsStore QueryResult) str)
     (cond
       ((os-fs-store-quarantined-p st) (res/Err "ERR_STATE: store quarantined"))
-      ((not (query-auth-ok-p st cap-slot caller-dom now-ms space-id)) (res/Err "ERR_RIGHTS: query denied"))
+      ((or (not (has (fsstore-cap-table st) cap-slot))
+           (not (has (fsstore-domains st) caller-dom))
+           (not (has (fsstore-spaces st) space-id)))
+       (res/Err "ERR_RIGHTS: query denied"))
       (t
-       (let ((rg (acquire-query-guards st space-id caller-dom)))
-         (if (res/err-p rg) (res/Err (res/err-err rg))
-           (let ((st1 (res/ok-val rg)))
-             (if (not (query-auth-ok-p st1 cap-slot caller-dom now-ms space-id))
-               (res/Err "ERR_RIGHTS: query denied after guard acquisition")
-               (let* ((cap (get (fsstore-cap-table st1) cap-slot))
-                      (dom (get (fsstore-domains st1) caller-dom))
-                      (sp (get (fsstore-spaces st1) space-id))
-                      (ctx (os-fs-make-ctx-for st1 cap now-ms (spacestate-obj-epoch sp)))
+       (let* ((cap (get (fsstore-cap-table st) cap-slot))
+              (dom (get (fsstore-domains st) caller-dom))
+              (sp (get (fsstore-spaces st) space-id))
+              (ctx (os-fs-make-ctx-for st cap now-ms (spacestate-obj-epoch sp))))
+         (if (not (query-auth-with-p st cap dom sp ctx caller-dom now-ms space-id))
+           (res/Err "ERR_RIGHTS: query denied")
+           (let ((rg (acquire-query-guards st space-id caller-dom)))
+             (if (res/err-p rg) (res/Err (res/err-err rg))
+               (let* ((st1 (res/ok-val rg))
                       (st-b (burn-query-oneshot st1 cap))
                       (cands (if (and (not (null idx)) (query-index-valid-p idx sp space-id))
                                (os-fs-query-candidates idx spec)
@@ -369,13 +380,16 @@
                  (if (null d1)
                    (res/Err "ERR_STATE: provenance overflow")
                    (let* ((total (len retained))
-                          (paged (sort-and-paginate-rows retained (queryspec-sort-by spec)
-                                   (queryspec-offset spec) (queryspec-limit spec)))
+                          (sb (queryspec-sort-by spec))
+                          (paged (if (and (equal sb "obj_id") (rows-asc-by-oid-p retained -1))
+                                   (paginate-presorted-rows retained (queryspec-offset spec) (queryspec-limit spec))
+                                   (sort-and-paginate-rows retained sb (queryspec-offset spec) (queryspec-limit spec))))
                           (qres (make-queryresult paged total
                                   (acc/domainstate-hwm-cls d1)
                                   (acc/domainstate-foreign-hwm d1)
                                   (acc/domainstate-sinks-ceil d1)))
-                          (st-f (release-query-guards (os-fs-set-domain st-b d1) space-id caller-dom)))
+                          (st-d (if (equal d1 dom) st-b (os-fs-set-domain st-b d1)))
+                          (st-f (release-query-guards st-d space-id caller-dom)))
                      (res/Ok (cons st-f qres))))))))))))
 
   ;; Convenience query by exact tag.
