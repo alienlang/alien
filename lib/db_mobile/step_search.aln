@@ -123,8 +123,8 @@
                               ((res/Ok c1)
                                (let ((st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
                                                             (del (searchstate-caches st) tid))))
-                                 (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-live-n idx1))
-                                                           (pr/MvInt (srch/search-index-gen idx1))))))))))))))))))))))
+                                 (ok-out st1 (pr/MvList (vec (pr/MvInt (srch/search-index-live-n idx1))
+                                                           (pr/MvInt (srch/search-index-gen idx1)))))))))))))))))))))))
 
   ;; Encode PersistedSearchSeg list into an MvList [[seg-id, admf-bytes, admd-bytes], ...].
   (def- seg-pairs-mv-loop ((ps (list sseg/PersistedSearchSeg)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
@@ -132,9 +132,9 @@
       out
       (let ((p (car ps)))
         (seg-pairs-mv-loop (cdr ps) (fx+ i 1)
-                           (vec-set out i (sc/mv-list-3 (pr/MvInt (sseg/persistedsearchseg-seg-id p))
+                           (vec-set out i (pr/MvList (vec (pr/MvInt (sseg/persistedsearchseg-seg-id p))
                                                         (pr/MvBytes (sseg/persistedsearchseg-seg-bytes p))
-                                                        (pr/MvBytes (sseg/persistedsearchseg-del-bytes p))))))))
+                                                        (pr/MvBytes (sseg/persistedsearchseg-del-bytes p)))))))))
 
   ;; Decode [[seg-id, admf-bytes, admd-bytes], ...] for search-index-reopen.
   (def- dec-seg-pairs-loop ((xs (vec pr/Mv)) (i i64) (n i64) (acc (list sseg/PersistedSearchSeg)))
@@ -171,8 +171,8 @@
                     (c1 (core/core-state-invalidate-struct c tid))
                     (st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
                                            (del (searchstate-caches st) tid))))
-               (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-seg-count idx1))
-                                         (pr/MvInt (srch/search-index-gen idx1))))))))
+               (ok-out st1 (pr/MvList (vec (pr/MvInt (srch/search-index-seg-count idx1))
+                                         (pr/MvInt (srch/search-index-gen idx1)))))))))
         ((and (fx= act 12) (fx= (vec-len xs) 3))
          (let ((tid (sc/mv-as-int (vec-ref xs 1))) (md (sc/mv-as-int (vec-ref xs 2))))
            (if (or (null tid) (null md) (not (has (searchstate-indexes st) tid)))
@@ -181,8 +181,8 @@
                     (c1 (core/core-state-invalidate-struct c tid))
                     (st1 (make-searchstate c1 (put (searchstate-indexes st) tid idx1)
                                            (del (searchstate-caches st) tid))))
-               (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-seg-count idx1))
-                                         (pr/MvInt (srch/search-index-gen idx1))))))))
+               (ok-out st1 (pr/MvList (vec (pr/MvInt (srch/search-index-seg-count idx1))
+                                         (pr/MvInt (srch/search-index-gen idx1)))))))))
         ((and (fx= act 13) (fx= (vec-len xs) 2))
          (let ((tid (sc/mv-as-int (vec-ref xs 1))))
            (if (or (null tid) (not (has (searchstate-indexes st) tid)))
@@ -194,8 +194,8 @@
                  ((res/Ok ps)
                   (let* ((n (len ps))
                          (pmv (if (fx= n 0) (sc/mv-list-0) (pr/MvList (seg-pairs-mv-loop ps 0 (vec-make n (pr/MvNull)))))))
-                    (ok-out st (sc/mv-list-3 (pr/MvInt (srch/search-index-gen idx))
-                                             (pr/MvInt (srch/search-index-next-seg-id idx)) pmv)))))))))
+                    (ok-out st (pr/MvList (vec (pr/MvInt (srch/search-index-gen idx))
+                                             (pr/MvInt (srch/search-index-next-seg-id idx)) pmv))))))))))
         ((and (fx= act 14) (fx= (vec-len xs) 5))
          (if (not (core/core-state-quiescent-p c))
            (fail-out st (sc/status-from-eng (en/EngInvalidState)) "adms: search-reopen requires quiescent handle")
@@ -214,8 +214,8 @@
                        (let ((st1 (make-searchstate (core/core-state-invalidate-struct c tid)
                                                     (put (searchstate-indexes st) tid idx1)
                                                     (del (searchstate-caches st) tid))))
-                         (ok-out st1 (sc/mv-list-2 (pr/MvInt (srch/search-index-live-n idx1))
-                                                   (pr/MvInt (srch/search-index-seg-count idx1))))))))))))))
+                         (ok-out st1 (pr/MvList (vec (pr/MvInt (srch/search-index-live-n idx1))
+                                                   (pr/MvInt (srch/search-index-seg-count idx1)))))))))))))))
         ((and (fx= act 15) (fx= (vec-len xs) 2))
          (if (not (core/core-state-quiescent-p c))
            (fail-out st (sc/status-from-eng (en/EngInvalidState)) "adms: search-drop requires quiescent handle")
@@ -225,7 +225,7 @@
                (let* ((c1 (core/core-state-drop-struct c (sg/STRUCT-KIND-SEARCH) tid))
                       (st1 (make-searchstate c1 (del (searchstate-indexes st) tid)
                                              (del (searchstate-caches st) tid))))
-                 (ok-out st1 (sc/mv-list-1 (pr/MvBool t))))))))
+                 (ok-out st1 (pr/MvList (vec (pr/MvBool t)))))))))
         (t (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid search maintain action")))))
 
   ;; Apply published WriteOps to registered SearchIndexes; fails closed by marking index unavailable on any put error
@@ -260,8 +260,8 @@
       out
       (let ((h (car hs)))
         (hits-mv-loop (cdr hs) (fx+ i 1)
-                      (vec-set out i (sc/mv-list-2 (pr/MvInt (srch/searchhit-pk h))
-                                                   (pr/MvReal (srch/searchhit-score h))))))))
+                      (vec-set out i (pr/MvList (vec (pr/MvInt (srch/searchhit-pk h))
+                                                   (pr/MvReal (srch/searchhit-score h)))))))))
 
   ;; OP-SEARCH body: [tid, query-str, k, all-prefix, unranked-matches-only].
   (def- handle-search ((st SearchState) (body pr/Mv)) -> SearchStepOut
@@ -290,8 +290,8 @@
                        ((res/Err se) (fail-out st (sc/status-from-search (srch/search-err-code se))
                                                (srch/search-err-msg se)))
                        ((res/Ok pks)
-                        (ok-out st (sc/mv-list-5 (pr/MvInt hid) (pr/MvInt lsn) (sc/i64-list-to-mv pks)
-                                                 (pr/MvBool nil) (pr/MvInt (srch/search-index-gen idx))))))
+                        (ok-out st (pr/MvList (vec (pr/MvInt hid) (pr/MvInt lsn) (sc/i64-list-to-mv pks)
+                                                 (pr/MvBool nil) (pr/MvInt (srch/search-index-gen idx)))))))
                      (let* ((cache0 (if (has (searchstate-caches st) tid) (get (searchstate-caches st) tid) nil))
                             (snap-key (fxor (fxshl (fxand hid 1073741823) 30) (fxand lsn 1073741823)))
                             (opts (srch/make-searchopts k (fx= ap 1) snap-key)))
@@ -309,9 +309,9 @@
                                             (del (searchstate-caches st) tid)
                                             (put (searchstate-caches st) tid nc)))
                                  (st1 (make-searchstate c (searchstate-indexes st) caches1)))
-                            (ok-out st1 (sc/mv-list-5 (pr/MvInt hid) (pr/MvInt lsn) hmv
+                            (ok-out st1 (pr/MvList (vec (pr/MvInt hid) (pr/MvInt lsn) hmv
                                                       (pr/MvBool (srch/searchqueryresult-cache-hit qr0))
-                                                      (pr/MvInt (srch/search-index-gen idx))))))))))))))))))
+                                                      (pr/MvInt (srch/search-index-gen idx)))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Top-Level Search-Profile Step Dispatcher
