@@ -290,7 +290,165 @@
     (wait-n-sym 32 'stat-done "phase5 stat-storm exit")
     max-ms))
 
-;; Entrypoint: run all 5 hostile concurrency and regression phases and print the PASS summary line.
+;; Parse one space-delimited decimal field at 0-based index target starting from byte pos in s.
+(def- proc-stat-field ((s str) (pos i64) (cur i64) (target i64)) -> i64
+  (let* ((n (len s))
+         (sp (string-find s " " pos))
+         (end (if (fx< sp 0) n sp)))
+    (cond
+      ((fx= cur target) (int (sub s pos end)))
+      ((fx< sp 0) -1)
+      (t (proc-stat-field s (fx+ sp 1) (fx+ cur 1) target)))))
+
+;; Read Linux /proc/self/stat utime+stime CPU jiffies, or -1 if /proc/self/stat is unavailable.
+(def- proc-cpu-jiffies () -> i64 !fs-ro
+  (if (null (sys-stat "/proc/self/stat"))
+    -1
+    (let* ((raw (read-file "/proc/self/stat"))
+           (rp (string-find raw ") " 0)))
+      (if (fx< rp 0)
+        -1
+        (let* ((after (fx+ rp 2))
+               (u (proc-stat-field raw after 0 11))
+               (k (proc-stat-field raw after 0 12)))
+          (if (and (fx>= u 0) (fx>= k 0)) (fx+ u k) -1))))))
+
+;; Canned HTTP/1.1 200 keep-alive response used by Phase 6 and Phase 7 stress servers.
+(def- ka-http-resp () -> str
+  "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nPONG")
+
+;; Drain all complete HTTP/1.1 requests delimited by \r\n\r\n in buf, returning the unread tail or nil on write error.
+(def- http-drain-reqs ((cfd i64) (buf str)) -> (? str) (!io !net)
+  (let ((sep (string-find buf "\r\n\r\n" 0)))
+    (cond
+      ((fx< sep 0) buf)
+      ((null (net/acr-tcp-write cfd (ka-http-resp) 1000)) nil)
+      (t (http-drain-reqs cfd (sub buf (fx+ sep 4) (len buf)))))))
+
+;; Raw keep-alive + pipelining HTTP/1.1 connection actor exercising PINNED_EVER, drain tokens, wait_park_fast, and EOF.
+(def- http-pipe-conn ((cfd i64) (buf str) (eof-notify (? pid))) -> i64 (!io !net !actors)
+  (let ((chunk (net/acr-tcp-read cfd 4096 2000)))
+    (cond
+      ((null chunk) (progn (net/acr-tcp-close cfd) 0))
+      ((fx= (len chunk) 0)
+       (progn
+         (net/acr-tcp-close cfd)
+         (if (not (null eof-notify)) (send eof-notify 'pipe-eof) nil)
+         0))
+      (t
+       (let ((rem (http-drain-reqs cfd (cat buf chunk))))
+         (if (null rem)
+           (progn (net/acr-tcp-close cfd) 0)
+           (http-pipe-conn cfd rem eof-notify)))))))
+
+;; Accept loop spawning http-pipe-conn actors until lfd is closed.
+(def- http-pipe-accept ((lfd i64) (eof-notify (? pid))) -> i64 (!io !net !actors)
+  (let ((cfd (net/acr-tcp-accept lfd 5000)))
+    (if (null cfd)
+      0
+      (progn
+        (spawn http-pipe-conn (list cfd "" eof-notify))
+        (http-pipe-accept lfd eof-notify)))))
+
+;; Read from fd until acc contains at least need complete "PONG" response bodies, or fail on timeout/EOF.
+(def- read-n-pongs ((fd i64) (need i64) (acc str) (got i64)) -> i64 (!io !net)
+  (let ((pos (string-find acc "PONG" 0)))
+    (if (fx>= pos 0)
+      (let ((g1 (fx+ got 1))
+            (rest (sub acc (fx+ pos 4) (len acc))))
+        (if (fx>= g1 need) g1 (read-n-pongs fd need rest g1)))
+      (let ((chunk (net/acr-tcp-read fd 4096 2000)))
+        (chk (and (not (null chunk)) (fx> (len chunk) 0)) "read-n-pongs chunk")
+        (read-n-pongs fd need (cat acc chunk) got)))))
+
+;; Run n sequential HTTP/1.1 keep-alive requests on fd to promote PINNED_EVER and owner_wid.
+(def- http-warmup-ka ((fd i64) (n i64)) -> i64 (!io !net)
+  (if (fx<= n 0)
+    0
+    (let ((req "GET /w HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"))
+      (chk (not (null (net/acr-tcp-write fd req 2000))) "warmup ka write")
+      (read-n-pongs fd 1 "" 0)
+      (fx+ 1 (http-warmup-ka fd (fx- n 1))))))
+
+;; Build n concatenated identical HTTP/1.1 GET requests for single-write pipelining stress.
+(def- build-pipe-req ((n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (build-pipe-req (fx- n 1) (cat acc "GET /p HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"))))
+
+;; Phase 6: verify pipelined multi-request bursts, partial-header splits, and clean EOF on promoted sockets.
+(def- run-phase6 () -> i64 (!io !net !actors)
+  (let* ((me (self))
+         (lp (net/acr-tcp-listen 0)))
+    (chk (not (null lp)) "phase6 listen")
+    (let* ((lfd (car lp))
+           (port (cdr lp))
+           (_ac (spawn http-pipe-accept (list lfd me)))
+           (fd (net/acr-tcp-connect "127.0.0.1" port 2000)))
+      (chk (not (null fd)) "phase6 connect")
+      (let* ((wcnt (http-warmup-ka fd 6))
+             ;; 5 pipelined requests coalesced in one write after drain token is armed.
+             (_w1 (chk (not (null (net/acr-tcp-write fd (build-pipe-req 5 "") 2000))) "phase6 pipe5 write"))
+             (p1 (read-n-pongs fd 5 "" 0))
+             ;; Second burst of 6 pipelined requests immediately following the first.
+             (_w2 (chk (not (null (net/acr-tcp-write fd (build-pipe-req 6 "") 2000))) "phase6 pipe6 write"))
+             (p2 (read-n-pongs fd 6 "" 0)))
+        ;; Hostile 4-fragment partial HTTP header split with pauses between chunks.
+        (chk (not (null (net/acr-tcp-write fd "GET /spl" 2000))) "phase6 frag1")
+        (sleep-ms 5)
+        (chk (not (null (net/acr-tcp-write fd "it HTTP/1.1\r\n" 2000))) "phase6 frag2")
+        (sleep-ms 5)
+        (chk (not (null (net/acr-tcp-write fd "Host: x\r\n" 2000))) "phase6 frag3")
+        (sleep-ms 5)
+        (chk (not (null (net/acr-tcp-write fd "\r\n" 2000))) "phase6 frag4")
+        (let ((p3 (read-n-pongs fd 1 "" 0)))
+          ;; Close client side and confirm server observes clean "" EOF (not timeout) on its promoted stream.
+          (net/acr-tcp-close fd)
+          (wait-sym 'pipe-eof 3000 "phase6 promoted stream clean EOF")
+          (net/acr-tcp-close lfd)
+          (fx+ wcnt (fx+ p1 (fx+ p2 p3))))))))
+
+;; Open and warm up n keep-alive sockets to port, returning their handle list.
+(def- open-warm-conns ((port i64) (n i64) (acc (list i64))) -> (list i64) (!io !net)
+  (if (fx<= n 0)
+    acc
+    (let ((fd (net/acr-tcp-connect "127.0.0.1" port 2000)))
+      (chk (not (null fd)) "phase7 connect")
+      (http-warmup-ka fd 6)
+      (open-warm-conns port (fx- n 1) (cons fd acc)))))
+
+;; Send 1 keep-alive request on every socket in fds and verify each wakes and replies after idle sleep.
+(def- wake-all-conns ((fds (list i64)) (acc i64)) -> i64 (!io !net)
+  (if (null fds)
+    acc
+    (let ((fd (car fds)))
+      (chk (not (null (net/acr-tcp-write fd "GET /wake HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n" 2000)))
+        "phase7 post-idle write")
+      (read-n-pongs fd 1 "" 0)
+      (wake-all-conns (cdr fds) (fx+ acc 1)))))
+
+;; Phase 7: hold 8 promoted keep-alive sockets quiet for 300 ms, check idle CPU stays low, then wake all 8.
+(def- run-phase7 () -> i64 (!io !net !fs-ro !actors)
+  (let ((lp (net/acr-tcp-listen 0)))
+    (chk (not (null lp)) "phase7 listen")
+    (let* ((lfd (car lp))
+           (port (cdr lp))
+           (_ac (spawn http-pipe-accept (list lfd nil)))
+           (fds (open-warm-conns port 8 nil)))
+      (sleep-ms 50)
+      (let* ((j0 (proc-cpu-jiffies))
+             (_idle (sleep-ms 300))
+             (j1 (proc-cpu-jiffies))
+             (dj (if (and (fx>= j0 0) (fx>= j1 j0)) (fx- j1 j0) 0))
+             (woken (wake-all-conns fds 0)))
+        (close-all-fds fds)
+        (net/acr-tcp-close lfd)
+        ;; Over 300 ms (30 jiffies/core), cleanly parked epoll workers must stay well below spinning (>= 25 jiffies).
+        (chk (fx<= dj 20) (cat "phase7 idle CPU jiffies too high: " (str dj)))
+        (chk (fx= woken 8) "phase7 all 8 quiet conns woke")
+        dj))))
+
+;; Entrypoint: run all 7 hostile concurrency, pipelining, idle-CPU, and regression phases and print PASS.
 (def xa-cli-main () -> i64 (!io !net !fs-ro !actors)
   (let ((ep (net/acr-tcp-listen 0))
         (sp (net/acr-tcp-listen 0)))
@@ -305,11 +463,14 @@
            (p2 (run-phase2 eport sport 16 12))
            (p3 (run-phase3 sport))
            (p4 (run-phase4 eport sport))
-           (p5 (run-phase5)))
+           (p5 (run-phase5))
+           (p6 (run-phase6))
+           (p7 (run-phase7)))
       (net/acr-tcp-close elfd)
       (net/acr-tcp-close slfd)
       (send sa 'stop)
       (print (cat "PASS t70_acr_tcp_pin_close_stress: race=" (str p1)
                   " pp_kill=" (str p2) " tmo_ms=" (str p3)
-                  " defer200_ms=" (str p4) " starve50_max_ms=" (str p5)))
+                  " defer200_ms=" (str p4) " starve50_max_ms=" (str p5)
+                  " pipe_split=" (str p6) " idle_jiffies=" (str p7)))
       0)))

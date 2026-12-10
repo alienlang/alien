@@ -39,8 +39,8 @@
              (nsz i64 (load-acq i64 (i64->ptr (sym-addr "acr_nursery_bytes")) 0))
              (guard_off i64 (load-acq i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0))
              (nid i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
-        (if (!= (load i64 (i64->ptr (+ tc 63392)) 0) 0)
-          (store i64 (i64->ptr (+ tc 63392)) 0 0))
+        ;; Fault page 15 directly RW on fresh TCs so rt_acr_apply_list_entry never triggers wp_page_copy TLB IPIs.
+        (store i64 (i64->ptr (+ tc 63392)) 0 0)
         (store i64 tp 0 tc)
         (store i64 tp 8 (or (shl nid 32) (and (load i64 (i64->ptr act) 0) 4294967295)))
         (store i64 tp 16 ns)
@@ -522,7 +522,7 @@
                 (store i64 (i64->ptr (+ ntc 122880)) 0 0))
               (store i64 (i64->ptr w) 88 next)
               (store i64 (i64->ptr w) 96 act)
-              (store i64 (i64->ptr w) 120 (+ streak 1))
+              (store-rel i64 (i64->ptr w) 120 (+ streak 1))
               (call-void "rt_acr_ctx_switch" (+ act 24) (load i64 (i64->ptr next) 24) ntc)
               ;; Inline finish_handoff on the resumed actor's current worker (act may have migrated while parked).
               (let ((w2 i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
@@ -914,9 +914,9 @@
              (if (!= act 0) (store i64 (i64->ptr act) 16 1)))))
        ,(xa-acr-rt-sched-worker-select-locked))
      ;; Periodic non-blocking integrated epoll shard poll under CPU saturation or after a direct I/O handoff
-     ;; burst (streak >= 8), keeping the runq fed without blocking epoll_pwait2 while preserving w+144 timer ticks.
+     ;; burst (streak >= 32), keeping the runq fed without blocking epoll_pwait2 while preserving w+144 timer ticks.
      (impl (acr-no-reactor (progn)) (portable
-       (if (and (!= act 0) (== sim 0) (or (== (and tk 7) 0) (>= streak 8))
+       (if (and (!= act 0) (== sim 0) (or (== (and tk 7) 0) (>= streak 32))
                 (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_wshards")) 0) 0))
          (progn
            (if (!= (call "rt_acr_reactor_shard_has_waiters" w) 0)
@@ -1410,36 +1410,36 @@
           (if (!= wk 0)
             (call-void "rt_acr_signal_worker" sw wk)))))
 
-    ;; Park until one act.io_done (+216) wake token can be CONSUMED (xchg, a full barrier on both arches),
-    ;; or a direct local wake sets act+128 = 1 under w.lock. When w has an initialized ready actor (from inline
-    ;; non-blocking shard poll, locked FIFO, or Chase-Lev deque), commit act to ST_WAITING_IO and switch straight to
-    ;; next, holding w.lock across rt_acr_ctx_switch (released via w+96 = w - 64) to halve wrgsbase/ctx_switch traffic.
+    ;; Park until act.io_done (+216) is consumed (xchg) or a direct local wake sets act+128 = 1 under w.lock.
+    ;; Hands off directly to an initialized ready actor (from inline shard poll, FIFO, or Chase-Lev deque), holding
+    ;; w.lock across rt_acr_ctx_switch (released via w+96 = w - 64) to halve wrgsbase/ctx_switch traffic.
     (routine "rt_acr_park_wait_io" ((act i64)) -> ()
       (attrs noguard)
-      (while (== (if (== (load-acq i64 (i64->ptr act) 216) 0) 0 (xchg i64 (i64->ptr act) 216 0)) 0)
-        (if (< (load i64 (i64->ptr act) 8) 0)
-          (progn
-            (call-void "rt_acr_sim_release")
-            (sys-void futex (+ act 216) 128 0 0 0 0))
-          (let* ((tc i64 (tc-load base))
-                 (w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
-                 (streak i64 (load i64 (i64->ptr w) 120))
-                 (handed i64 0))
-            ,(xa-acr-cl-park-io-handoff-form)
-            (if (== handed 0)
-              (let ((sched_rsp i64 (load i64 (i64->ptr w) 40))
-                    (sched_tc i64 (load i64 (i64->ptr w) 48)))
-                (store i64 (i64->ptr (+ tc 122928)) 0 5)
-                (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
-                (let ((w2 i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
-                  (if (!= w2 0)
-                    (let ((prev i64 (load i64 (i64->ptr w2) 96)))
-                      (if (!= prev 0)
-                        (progn (store i64 (i64->ptr w2) 96 0) (store-rel i64 (i64->ptr prev) 64 0))))))))
-            (if (!= (load i64 (i64->ptr act) 128) 0)
-              (progn
-                (store i64 (i64->ptr act) 128 0)
-                (break))))))
+      (let ((oa_p i64 (ptr->i64 (alloca 8))))
+        (while (== (if (== (load-acq i64 (i64->ptr act) 216) 0) 0 (xchg i64 (i64->ptr act) 216 0)) 0)
+          (if (< (load i64 (i64->ptr act) 8) 0)
+            (progn
+              (call-void "rt_acr_sim_release")
+              (sys-void futex (+ act 216) 128 0 0 0 0))
+            (let* ((tc i64 (tc-load base))
+                   (w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
+                   (streak i64 (load i64 (i64->ptr w) 120))
+                   (handed i64 0))
+              ,(xa-acr-cl-park-io-handoff-form)
+              (if (== handed 0)
+                (let ((sched_rsp i64 (load i64 (i64->ptr w) 40))
+                      (sched_tc i64 (load i64 (i64->ptr w) 48)))
+                  (store i64 (i64->ptr (+ tc 122928)) 0 5)
+                  (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+                  (let ((w2 i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
+                    (if (!= w2 0)
+                      (let ((prev i64 (load i64 (i64->ptr w2) 96)))
+                        (if (!= prev 0)
+                          (progn (store i64 (i64->ptr w2) 96 0) (store-rel i64 (i64->ptr prev) 64 0))))))))
+              (if (!= (load i64 (i64->ptr act) 128) 0)
+                (progn
+                  (store i64 (i64->ptr act) 128 0)
+                  (break)))))))
       ;; If a forced exit (act+192 == 2) arrived while parked in ST_WAITING_IO, force immediate check on next poll.
       (if (and (>= (load i64 (i64->ptr act) 8) 0) (== (load-acq i64 (i64->ptr act) 192) 2))
         (store i64 (i64->ptr (+ (tc-load base) 122880)) 0 0)))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_reactor_unix_routines/0, xa_acr_reactor_tcp_routines/0, xa_acr_reactor_udp_fifo_routines/0, xa_acr_reactor_udp_mshot_routines/0, xa_acr_reactor_v6_udp_routines/0]).
 
@@ -906,35 +906,43 @@ xa_acr_reactor_tcp_table_routines() ->
                     ['call-void', "rt_spin_unlock", init_lk],
                     [
                         'let',
-                        [[i, i64, 0], [h, i64, -1]],
+                        [[start, i64, ['and', fd, 4095]], [step, i64, 0], [h, i64, -1]],
                         [
                             while,
-                            ['<', i, 4096],
+                            ['<', step, 4096],
                             [
-                                'let',
-                                [[lk, i64, [call, "rt_acr_tcp_fd_lock_ptr", i]], [ep, i64, ['+', tbl, [shl, i, 6]]]],
-                                ['call-void', "rt_spin_lock", lk],
+                                'let*',
+                                [[i, i64, ['and', ['+', start, step], 4095]], [ep, i64, ['+', tbl, [shl, i, 6]]]],
                                 [
                                     'if',
-                                    ['==', [load, i64, ['i64->ptr', ep], 8], 0],
+                                    ['==', ['load-acq', i64, ['i64->ptr', ep], 8], 0],
                                     [
                                         'let',
-                                        [[gen, i64, ['and', ['+', [load, i64, ['i64->ptr', ep], 0], 1], 281474976710655]]],
-                                        ['if', ['==', gen, 0], ['set!', gen, 1]],
-                                        [store, i64, ['i64->ptr', ep], 0, gen],
-                                        ['call-void', "rt_acr_upb_spill_drop", ep],
-                                        [store, i64, ['i64->ptr', ep], 16, 0],
-                                        [store, i64, ['i64->ptr', ep], 24, kind],
-                                        [store, i64, ['i64->ptr', ep], 48, 0],
-                                        [store, i64, ['i64->ptr', ep], 56, 0],
-                                        ['store-rel', i64, ['i64->ptr', ep], 8, ['+', fd, 1]],
-                                        ['set!', h, ['or', i, [shl, gen, 12]]]
+                                        [[lk, i64, [call, "rt_acr_tcp_fd_lock_ptr", i]]],
+                                        ['call-void', "rt_spin_lock", lk],
+                                        [
+                                            'if',
+                                            ['==', [load, i64, ['i64->ptr', ep], 8], 0],
+                                            [
+                                                'let',
+                                                [[gen, i64, ['and', ['+', [load, i64, ['i64->ptr', ep], 0], 1], 281474976710655]]],
+                                                ['if', ['==', gen, 0], ['set!', gen, 1]],
+                                                [store, i64, ['i64->ptr', ep], 0, gen],
+                                                ['call-void', "rt_acr_upb_spill_drop", ep],
+                                                [store, i64, ['i64->ptr', ep], 16, 0],
+                                                [store, i64, ['i64->ptr', ep], 24, kind],
+                                                [store, i64, ['i64->ptr', ep], 48, 0],
+                                                [store, i64, ['i64->ptr', ep], 56, 0],
+                                                ['store-rel', i64, ['i64->ptr', ep], 8, ['+', fd, 1]],
+                                                ['set!', h, ['or', i, [shl, gen, 12]]]
+                                            ]
+                                        ],
+                                        ['call-void', "rt_spin_unlock", lk]
                                     ]
-                                ],
-                                ['call-void', "rt_spin_unlock", lk]
+                                ]
                             ],
                             ['if', ['>=', h, 0], [break]],
-                            ['set!', i, ['+', i, 1]]
+                            ['set!', step, ['+', step, 1]]
                         ],
                         ['if', ['<', h, 0], [progn, ['sys-void', close, fd], [ret, [nil]]]],
                         [ret, ['fix-word', [shl, h, 3]]]
@@ -1090,7 +1098,51 @@ xa_acr_reactor_tcp_ref_routines() ->
                                     [
                                         'let',
                                         [[bc, i64, ['and', [shr, st, 52], 7]]],
-                                        ['set!', nxt, ['if', ['<', bc, 4], ['+', nxt, 4503599627370496], ['or', nxt, 262144]]]
+                                        [
+                                            'if',
+                                            ['<', bc, 4],
+                                            ['set!', nxt, ['+', nxt, 4503599627370496]],
+                                            [
+                                                'let',
+                                                [[cw_p, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0]]],
+                                                [
+                                                    'if',
+                                                    ['!=', cw_p, 0],
+                                                    [
+                                                        'let*',
+                                                        [
+                                                            [ow, i64, ['+', [load, i64, ['i64->ptr', cw_p], 72], 1]],
+                                                            [rfd, i64, ['-', ['and', st, 131071], 1]],
+                                                            [
+                                                                fdst_p,
+                                                                i64,
+                                                                ['if', ['u<', rfd, 65536], ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_reactor_fdst"]], 0], 0]
+                                                            ],
+                                                            [
+                                                                cell,
+                                                                i64,
+                                                                [
+                                                                    'if',
+                                                                    ['!=', fdst_p, 0],
+                                                                    ['and', ['load-acq', i64, ['i64->ptr', ['+', ['+', fdst_p, 16], [shl, rfd, 6]]], 0], 255],
+                                                                    0
+                                                                ]
+                                                            ]
+                                                        ],
+                                                        [
+                                                            'if',
+                                                            ['and', ['>', ow, 0], ['<=', ow, 64]],
+                                                            [
+                                                                'if',
+                                                                ['or', ['==', cell, ow], ['and', ['==', cell, 0], ['>=', bc, 5]]],
+                                                                ['set!', nxt, ['or', nxt, ['or', 262144, [shl, ow, 55]]]],
+                                                                ['if', ['and', ['==', cell, 0], ['<', bc, 5]], ['set!', nxt, ['+', nxt, 4503599627370496]]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
                                     ]
                                 ],
                                 [
@@ -1151,7 +1203,7 @@ xa_acr_reactor_tcp_ref_routines() ->
                                     [
                                         progn,
                                         ['if', ['==', [load, i64, ['i64->ptr', ep], 24], 2], ['call-void', "rt_acr_upb_spill_drop", ep]],
-                                        ['set!', was_pinned, ['and', st, 262144]],
+                                        ['set!', was_pinned, ['if', ['!=', ['and', st, 262144], 0], ['and', [shr, st, 55], 127], 0]],
                                         ['set!', fd_res, ['-', ['and', st, 131071], 1]],
                                         ['set!', done, 1]
                                     ]
@@ -1162,19 +1214,22 @@ xa_acr_reactor_tcp_ref_routines() ->
                     ['call-void', "rt_spin_unlock", lk],
                     [
                         'if',
-                        ['!=', was_pinned, 0],
+                        ['and', ['>', was_pinned, 0], ['<=', was_pinned, 64]],
                         [
-                            'let',
-                            [[pins, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins_raw"]], 0]]],
+                            'let*',
+                            [
+                                [cw_c, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0]],
+                                [my_ow, i64, ['if', ['!=', cw_c, 0], ['+', [load, i64, ['i64->ptr', cw_c], 72], 1], 0]]
+                            ],
                             [
                                 'if',
-                                ['!=', pins, 0],
+                                ['!=', was_pinned, my_ow],
                                 [
                                     'let',
-                                    [[nw, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nworkers"]], 0]]],
+                                    [[pins, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins_raw"]], 0]]],
                                     [
                                         'if',
-                                        ['>', nw, 0],
+                                        ['!=', pins, 0],
                                         [
                                             progn,
                                             [
@@ -1191,21 +1246,12 @@ xa_acr_reactor_tcp_ref_routines() ->
                                             ],
                                             [
                                                 'let',
-                                                [[i, i64, 0], [lim, i64, ['if', ['>', nw, 64], 64, nw]]],
+                                                [[ps, i64, ['+', pins, [shl, ['-', was_pinned, 1], 6]]], [sp, i64, 0]],
                                                 [
                                                     while,
-                                                    ['<', i, lim],
-                                                    [
-                                                        'let',
-                                                        [[ps, i64, ['+', pins, [shl, i, 6]]], [sp, i64, 0]],
-                                                        [
-                                                            while,
-                                                            ['==', ['load-acq', i64, ['i64->ptr', ps], 0], h],
-                                                            ['set!', sp, ['+', sp, 1]],
-                                                            ['if', ['>=', sp, 1024], [progn, ['sys-void', sched_yield], ['set!', sp, 0]], ['spin-hint']]
-                                                        ]
-                                                    ],
-                                                    ['set!', i, ['+', i, 1]]
+                                                    ['==', ['load-acq', i64, ['i64->ptr', ps], 0], h],
+                                                    ['set!', sp, ['+', sp, 1]],
+                                                    ['if', ['>=', sp, 1024], [progn, ['sys-void', sched_yield], ['set!', sp, 0]], ['spin-hint']]
                                                 ]
                                             ]
                                         ]
@@ -1930,7 +1976,13 @@ xa_acr_reactor_tcp_accept_routines() ->
                     ]
                 ]
             ]
-        ],
+        ]
+    ].
+
+%% Emit the TCP read entry point with direct worker-pinned fast dispatch.
+% local
+xa_acr_reactor_tcp_read_entry_routines() ->
+    [
         [
             routine,
             "rt_acr_tcp_read",
@@ -1938,9 +1990,64 @@ xa_acr_reactor_tcp_accept_routines() ->
             '->',
             [val],
             [
-                'if',
-                ['==', [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0], 0],
-                [tailcall, "rt_acr_tcp_read_stk", fd_val, max_bytes_val, timeout_ms_val],
+                'let',
+                [[cw, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0]]],
+                ['if', ['==', cw, 0], [tailcall, "rt_acr_tcp_read_stk", fd_val, max_bytes_val, timeout_ms_val]],
+                [
+                    'let',
+                    [
+                        [fw, i64, ['val->i64', fd_val]],
+                        [mw, i64, ['val->i64', max_bytes_val]],
+                        [tw, i64, ['val->i64', timeout_ms_val]]
+                    ],
+                    [
+                        'if',
+                        ['==', ['and', ['or', ['or', fw, mw], tw], 7], 0],
+                        [
+                            'let',
+                            [[max_b, i64, [sar, mw, 3]], [th, i64, [sar, fw, 3]]],
+                            [
+                                'if',
+                                [
+                                    'and',
+                                    ['>', max_b, 0],
+                                    ['<=', max_b, 65536],
+                                    ['>=', th, 4096],
+                                    ['u<', th, 1152921504606846976],
+                                    ['==', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_uring_pbuf_on"]], 0], 0]
+                                ],
+                                [
+                                    'let',
+                                    [
+                                        [pins, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_pins"]], 0]],
+                                        [tbl_p, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]]
+                                    ],
+                                    [
+                                        'if',
+                                        ['and', ['!=', pins, 0], ['!=', tbl_p, 0]],
+                                        [
+                                            'let',
+                                            [[st0, i64, ['load-acq', i64, ['i64->ptr', ['+', tbl_p, [shl, ['and', th, 4095], 6]]], 8]]],
+                                            [
+                                                'if',
+                                                [
+                                                    'and',
+                                                    ['!=', ['and', st0, 262144], 0],
+                                                    ['==', ['and', [shr, st0, 55], 127], ['+', [load, i64, ['i64->ptr', cw], 72], 1]]
+                                                ],
+                                                [
+                                                    progn,
+                                                    ['call-void', "rt_w1s_chk_cap", 8],
+                                                    [tailcall, "rt_acr_tcp_read_pinned", th, max_b, [sar, tw, 3], pins]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
                 [tailcall, "rt_acr_tcp_read_core", fd_val, max_bytes_val, timeout_ms_val, 0]
             ]
         ]
@@ -2072,28 +2179,27 @@ xa_acr_reactor_tcp_write_routines() ->
                             [[tbl, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tcp_fd_tbl"]], 0]]],
                             ['if', ['==', tbl, 0], [ret, [nil]]],
                             [
-                                'let',
-                                [[ep, i64, ['+', tbl, [shl, ['and', th, 4095], 6]]]],
+                                'let*',
                                 [
-                                    'if',
-                                    ['!=', ['and', ['load-acq', i64, ['i64->ptr', ep], 8], 262144], 0],
+                                    [wid, i64, [load, i64, ['i64->ptr', cw], 72]],
+                                    [ep, i64, ['+', tbl, [shl, ['and', th, 4095], 6]]],
+                                    [ps, i64, ['+', pins, [shl, wid, 6]]]
+                                ],
+                                ['store-rel', i64, ['i64->ptr', ps], 0, th],
+                                [
+                                    'let',
+                                    [[st, i64, ['load-acq', i64, ['i64->ptr', ep], 8]]],
                                     [
-                                        'let',
-                                        [[ps, i64, ['+', pins, [shl, [load, i64, ['i64->ptr', cw], 72], 6]]]],
-                                        ['store-rel', i64, ['i64->ptr', ps], 0, th],
+                                        'if',
                                         [
-                                            'let',
-                                            [[st, i64, ['load-acq', i64, ['i64->ptr', ep], 8]]],
-                                            [
-                                                'if',
-                                                [
-                                                    'or',
-                                                    ['==', ['and', st, 131071], 0],
-                                                    ['!=', ['and', st, 393216], 262144],
-                                                    ['!=', ['load-acq', i64, ['i64->ptr', ep], 0], [shr, th, 12]]
-                                                ],
-                                                [progn, ['store-rel', i64, ['i64->ptr', ps], 0, 0], [ret, [nil]]]
-                                            ],
+                                            'and',
+                                            ['!=', ['and', st, 131071], 0],
+                                            ['==', ['and', st, 393216], 262144],
+                                            ['==', ['and', [shr, st, 55], 127], ['+', wid, 1]],
+                                            ['==', ['load-acq', i64, ['i64->ptr', ep], 0], [shr, th, 12]]
+                                        ],
+                                        [
+                                            progn,
                                             ['if', ['==', slen, 0], [progn, ['store-rel', i64, ['i64->ptr', ps], 0, 0], [ret, ['fix-word', 0]]]],
                                             [
                                                 'let',
@@ -2118,7 +2224,8 @@ xa_acr_reactor_tcp_write_routines() ->
                                                 ['if', ['>', rc, 0], [tailcall, "rt_acr_tcp_write_slow", th, data_str, tmo_ms, rc]],
                                                 [ret, [nil]]
                                             ]
-                                        ]
+                                        ],
+                                        ['store-rel', i64, ['i64->ptr', ps], 0, 0]
                                     ]
                                 ]
                             ]
@@ -2587,6 +2694,7 @@ xa_acr_reactor_tcp_routines() ->
             xa_acr_reactor_tcp_owner_routines(),
             xa_acr_reactor_tcp_listen_routines(),
             xa_acr_reactor_tcp_accept_routines(),
+            xa_acr_reactor_tcp_read_entry_routines(),
             xa_acr_reactor_tcp_write_routines(),
             xa_acr_reactor_tcp_xfer_routines(),
             xa_acr_reactor_tcp_sendfile_routines()
