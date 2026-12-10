@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <libtpms/tpm_error.h>
@@ -93,7 +94,7 @@ static int tpm_reset_cycle(int mode) {
     /* mode: 2 = clean CLEAR, 3 = disorderly CLEAR, 4 = S3 TPM Restart (Shutdown STATE + SAVESTATE + Startup STATE) */
     unsigned char *perm = NULL, *save = NULL;
     uint32_t perm_len = 0, save_len = 0;
-    if (mode == 2) (void)tpm_shutdown(0x0000);
+    if (mode == 2 && tpm_shutdown(0x0000) != 0) return -1;
     if (mode == 4) {
         if (tpm_shutdown(0x0001) != 0) return -1;
         if (TPMLIB_GetState(TPMLIB_STATE_SAVE_STATE, &save, &save_len) != TPM_SUCCESS) return -1;
@@ -150,7 +151,8 @@ static int handle_client(int cfd) {
             int r = tpm_reset_cycle((int)op);
             uint8_t rb[4];
             wr_be32(rb, r == 0 ? 0u : 1u);
-            if (write_exact(cfd, rb, 4) != 0) return 0;
+            (void)write_exact(cfd, rb, 4);
+            if (r != 0) return -1; /* terminate session immediately if libtpms engine failed to re-init */
         } else if (op == 0x06) {
             uint8_t z[4] = {0, 0, 0, 0};
             (void)write_exact(cfd, z, 4);
@@ -171,7 +173,25 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--timeout-sec") == 0 && i + 1 < argc) timeout_sec = atoi(argv[++i]);
         else { fprintf(stderr, "usage: %s --port-file <path> [--state-dir <dir>] [--timeout-sec N]\n", argv[0]); return 2; }
     }
-    if (!port_file) { fprintf(stderr, "missing --port-file\n"); return 2; }
+    if (!port_file || port_file[0] == '\0') { fprintf(stderr, "missing --port-file\n"); return 2; }
+    if (timeout_sec < 1) timeout_sec = 1;
+    if (timeout_sec > 3600) timeout_sec = 3600;
+
+    /* Resolve port_file path BEFORE chdir(state_dir) so relative --port-file works cleanly */
+    char abs_pf[1024];
+    if (port_file[0] == '/') {
+        int n = snprintf(abs_pf, sizeof(abs_pf), "%s", port_file);
+        if (n <= 0 || (size_t)n >= sizeof(abs_pf)) { fprintf(stderr, "port-file path too long\n"); return 2; }
+    } else {
+        char cwd[768];
+        if (!getcwd(cwd, sizeof(cwd))) { perror("getcwd"); return 1; }
+        int n = snprintf(abs_pf, sizeof(abs_pf), "%s/%s", cwd, port_file);
+        if (n <= 0 || (size_t)n >= sizeof(abs_pf)) { fprintf(stderr, "port-file path too long\n"); return 2; }
+    }
+    char tmp_path[1024];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", abs_pf);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) { fprintf(stderr, "tmp port-file path too long\n"); return 2; }
+
     if (state_dir && chdir(state_dir) != 0) { perror("chdir"); return 1; }
     signal(SIGPIPE, SIG_IGN);
 
@@ -182,7 +202,7 @@ int main(int argc, char **argv) {
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) { perror("socket"); return 1; }
+    if (lfd < 0) { perror("socket"); TPMLIB_Terminate(); return 1; }
     int one = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in addr;
@@ -193,35 +213,56 @@ int main(int argc, char **argv) {
     if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(lfd, 8) != 0) {
         perror("bind/listen");
         close(lfd);
+        TPMLIB_Terminate();
         return 1;
     }
     socklen_t alen = sizeof(addr);
     if (getsockname(lfd, (struct sockaddr *)&addr, &alen) != 0) {
         perror("getsockname");
         close(lfd);
+        TPMLIB_Terminate();
         return 1;
     }
     uint16_t port = ntohs(addr.sin_port);
-    char tmp_path[1024];
-    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", port_file);
     FILE *pf = fopen(tmp_path, "w");
-    if (!pf) { perror("fopen port-file"); close(lfd); return 1; }
-    fprintf(pf, "%u\n", (unsigned)port);
-    fclose(pf);
-    if (rename(tmp_path, port_file) != 0) { perror("rename port-file"); close(lfd); return 1; }
+    if (!pf) { perror("fopen port-file"); close(lfd); TPMLIB_Terminate(); return 1; }
+    int wr_ok = (fprintf(pf, "%u\n", (unsigned)port) > 0);
+    if (fclose(pf) != 0 || !wr_ok) {
+        perror("write/close port-file");
+        (void)unlink(tmp_path);
+        close(lfd);
+        TPMLIB_Terminate();
+        return 1;
+    }
+    if (rename(tmp_path, abs_pf) != 0) {
+        perror("rename port-file");
+        (void)unlink(tmp_path);
+        close(lfd);
+        TPMLIB_Terminate();
+        return 1;
+    }
 
+    struct timeval tv;
+    tv.tv_sec = timeout_sec;
+    tv.tv_usec = 0;
     for (;;) {
         struct pollfd pfd;
         pfd.fd = lfd;
         pfd.events = POLLIN;
         int pr = poll(&pfd, 1, timeout_sec * 1000);
-        if (pr <= 0) break; /* idle timeout or error */
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) break; /* idle timeout */
         int cfd = accept(lfd, NULL, NULL);
         if (cfd < 0) continue;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int done = handle_client(cfd);
         close(cfd);
-        if (done > 0) break;
+        if (done != 0) break; /* clean exit (1) or fatal engine error (-1) */
     }
 
     close(lfd);
