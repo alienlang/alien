@@ -524,21 +524,54 @@
   ;; Draw the uniform opaque TCB placeholder for an uncommitted, mismatched-size or seqlock-failed surface.
   (def- draw-placeholder! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (clip (vec i64)))
     -> !u8-vec
-    (let* (((b1 !u8-vec) (fill-rect! buf bw bh x y w h 606680063 clip)))
-      (stroke-rect! b1 bw bh x y w h 2 1314416895 clip)))
+    (let* (((b1 !u8-vec) (fill-rect! buf bw bh x y w h 220080127 clip)))
+      (stroke-rect! b1 bw bh x y w h 2 524703487 clip)))
+
+  ;; Draw zero-alloc Obsidian Bioluminescence wallpaper bands and subtle centered (( )) emblem below the strip.
+  (def- draw-wallpaper-motif! ((buf !u8-vec) (bw i64) (bh i64) (sh i64)) -> !u8-vec
+    (let* ((avail (fx- bh sh))
+           (bh0 (fx/ avail 4))
+           (y1 (fx+ sh bh0))
+           (y2 (fx+ y1 bh0))
+           (y3 (fx+ y2 bh0))
+           (cx (fx/ bw 2))
+           (cy (fx+ sh (fx/ avail 2)))
+           ((b1 !u8-vec) (fill-rect-c! buf bw bh 0 sh bw bh0 101718015 0 sh bw bh))
+           ((b2 !u8-vec) (fill-rect-c! b1 bw bh 0 y1 bw bh0 135667711 0 sh bw bh))
+           ((b3 !u8-vec) (fill-rect-c! b2 bw bh 0 y2 bw bh0 169682943 0 sh bw bh))
+           ((b4 !u8-vec) (fill-rect-c! b3 bw bh 0 y3 bw (fx- bh y3) 203632639 0 sh bw bh))
+           ;; Outer (( )) brackets in #113440 (288637183)
+           ((b5 !u8-vec) (fill-rect-c! b4 bw bh (fx- cx 56) (fx- cy 42) 4 84 288637183 0 sh bw bh))
+           ((b6 !u8-vec) (fill-rect-c! b5 bw bh (fx- cx 56) (fx- cy 42) 16 4 288637183 0 sh bw bh))
+           ((b7 !u8-vec) (fill-rect-c! b6 bw bh (fx- cx 56) (fx+ cy 38) 16 4 288637183 0 sh bw bh))
+           ((b8 !u8-vec) (fill-rect-c! b7 bw bh (fx+ cx 52) (fx- cy 42) 4 84 288637183 0 sh bw bh))
+           ((b9 !u8-vec) (fill-rect-c! b8 bw bh (fx+ cx 40) (fx- cy 42) 16 4 288637183 0 sh bw bh))
+           ((b10 !u8-vec) (fill-rect-c! b9 bw bh (fx+ cx 40) (fx+ cy 38) 16 4 288637183 0 sh bw bh))
+           ;; Inner (( )) brackets in #164452 (373576447)
+           ((b11 !u8-vec) (fill-rect-c! b10 bw bh (fx- cx 34) (fx- cy 28) 4 56 373576447 0 sh bw bh))
+           ((b12 !u8-vec) (fill-rect-c! b11 bw bh (fx- cx 34) (fx- cy 28) 12 4 373576447 0 sh bw bh))
+           ((b13 !u8-vec) (fill-rect-c! b12 bw bh (fx- cx 34) (fx+ cy 24) 12 4 373576447 0 sh bw bh))
+           ((b14 !u8-vec) (fill-rect-c! b13 bw bh (fx+ cx 30) (fx- cy 28) 4 56 373576447 0 sh bw bh))
+           ((b15 !u8-vec) (fill-rect-c! b14 bw bh (fx+ cx 22) (fx- cy 28) 12 4 373576447 0 sh bw bh))
+           ((b16 !u8-vec) (fill-rect-c! b15 bw bh (fx+ cx 22) (fx+ cy 24) 12 4 373576447 0 sh bw bh)))
+      ;; Subtle glowing core dot in #1c5d6b (475884543)
+      (fill-rect-c! b16 bw bh (fx- cx 6) (fx- cy 6) 12 12 475884543 0 sh bw bh)))
 
   ;; Draw a window's 28 px TCB title bar: trust mark, owner name and the three 24x24 controls matching
   ;; disp/os-display-decor-control-at (minimize at w-84, maximize at w-56, close at w-28).
   (def- draw-decor! ((buf !u8-vec) (bw i64) (bh i64) (wx i64) (wy i64) (ww i64) (name str) (mark str)
                      (focused bool) (clip (vec i64))) -> !u8-vec
     (let* ((ty (fx- wy (disp/UI-TITLE-H)))
-           (bg (if focused 642680575 977292543))
-           (fg 4109892863)
-           (btn-bg 1280730879)
-           (cls-bg 3023585535)
+           (bg (if focused 224156159 304361215))
+           (fg (if focused 4043176703 2327360255))
+           (btn-bg (if focused 323898111 439434751))
+           (cls-bg (if focused 2668771839 1276978431))
            (cy (fx+ ty 2))
            ((b1 !u8-vec) (fill-rect! buf bw bh wx ty ww (disp/UI-TITLE-H) bg clip))
-           ((b2 !u8-vec) (draw-text! b1 bw bh (fx+ wx 8) (fx+ ty 6) (cat mark " " name) fg clip))
+           ((b1a !u8-vec) (if focused
+                            (fill-rect! b1 bw bh wx (fx+ ty 26) ww 2 768917503 clip)
+                            (fill-rect! b1 bw bh wx (fx+ ty 27) ww 1 473845247 clip)))
+           ((b2 !u8-vec) (draw-text! b1a bw bh (fx+ wx 8) (fx+ ty 6) (cat mark " " name) fg clip))
            ((b3 !u8-vec) (fill-rect! b2 bw bh (fx- (fx+ wx ww) 84) cy 24 24 btn-bg clip))
            ((b4 !u8-vec) (draw-text! b3 bw bh (fx- (fx+ wx ww) 76) (fx+ cy 4) "_" fg clip))
            ((b5 !u8-vec) (fill-rect! b4 bw bh (fx- (fx+ wx ww) 56) cy 24 24 btn-bg clip))
@@ -551,9 +584,9 @@
   (def- draw-sub-badge! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (name str)
                          (clip (vec i64))) -> !u8-vec
     (let* ((tag-w (min-i w (fx+ 8 (font/os-ui-font-text-width name))))
-           ((b1 !u8-vec) (stroke-rect! buf bw bh x y w h 2 3599903487 clip))
-           ((b2 !u8-vec) (fill-rect! b1 bw bh x y tag-w 18 706745087 clip)))
-      (draw-text! b2 bw bh (fx+ x 4) (fx+ y 1) name 4242711807 clip)))
+           ((b1 !u8-vec) (stroke-rect! buf bw bh x y w h 2 4120775679 clip))
+           ((b2 !u8-vec) (fill-rect! b1 bw bh x y tag-w 18 992217343 clip)))
+      (draw-text! b2 bw bh (fx+ x 4) (fx+ y 1) name 4259744511 clip)))
 
   ;; Multiply RGB channels of pixel byte range [off, end) by 90/256 (~35% luminance, Section 5.4), keeping alpha 255,
   ;; using packed 32-bit load/store per pixel (2 runtime calls per pixel instead of 7).
@@ -576,19 +609,27 @@
              (ox (uioverlaypaint-x ov)) (oy (uioverlaypaint-y ov))
              (ow (uioverlaypaint-w ov)) (oh (uioverlaypaint-h ov))
              (btn-y (fx- (fx+ oy oh) 40))
-             ((b1 !u8-vec) (fill-rect! buf bw bh ox oy ow oh 472002303 clip))
-             ((b2 !u8-vec) (stroke-rect! b1 bw bh ox oy ow oh 2 3768989951 clip))
-             ((b3 !u8-vec) (fill-rect! b2 bw bh ox oy ow 30 2587763455 clip))
-             ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ ox 12) (fx+ oy 7) (uioverlaypaint-title ov)
-                                      4294967295 clip))
+             (title (uioverlaypaint-title ov))
+             (ok-lbl (uioverlaypaint-ok-label ov))
+             (warn-hdr (or (fx>= (string-find title "SAK" 0) 0)
+                           (fx>= (string-find title "Quarantine" 0) 0)
+                           (fx>= (string-find title "Revoke" 0) 0)))
+             (warn-ok (or (equal ok-lbl "Lock Now") (equal ok-lbl "Revoke") (equal ok-lbl "Emergency")))
+             (hdr-bg (if warn-hdr 2132614655 256658687))
+             (ok-bg (if warn-ok 2668771839 259419903))
+             ((b1 !u8-vec) (fill-rect! buf bw bh ox oy ow oh 135667455 clip))
+             ((b2 !u8-vec) (stroke-rect! b1 bw bh ox oy ow oh 2 768917503 clip))
+             ((b3 !u8-vec) (fill-rect! b2 bw bh ox oy ow 30 hdr-bg clip))
+             ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ ox 12) (fx+ oy 7) title
+                                      4043176703 clip))
              ((b5 !u8-vec) (draw-text! b4 bw bh (fx+ ox 12) (fx+ oy 44) (uioverlaypaint-body ov)
-                                      3907975423 clip))
-             ((b6 !u8-vec) (fill-rect! b5 bw bh (fx+ ox 16) btn-y 120 28 814108415 clip))
-             ((b7 !u8-vec) (draw-text! b6 bw bh (fx+ ox 28) (fx+ btn-y 6) (uioverlaypaint-ok-label ov)
-                                      4294967295 clip))
-             ((b8 !u8-vec) (fill-rect! b7 bw bh (fx- (fx+ ox ow) 136) btn-y 120 28 1617326847 clip)))
+                                      3639865087 clip))
+             ((b6 !u8-vec) (fill-rect! b5 bw bh (fx+ ox 16) btn-y 120 28 ok-bg clip))
+             ((b7 !u8-vec) (draw-text! b6 bw bh (fx+ ox 28) (fx+ btn-y 6) ok-lbl
+                                      4043176703 clip))
+             ((b8 !u8-vec) (fill-rect! b7 bw bh (fx- (fx+ ox ow) 136) btn-y 120 28 456277759 clip)))
         (draw-text! b8 bw bh (fx- (fx+ ox ow) 124) (fx+ btn-y 6) (uioverlaypaint-cancel-label ov)
-                    4294967295 clip))))
+                    4043176703 clip))))
 
   ;; Empty inactive overlay descriptor.
   (def os-paint-overlay-none () -> UiOverlayPaint
@@ -601,9 +642,9 @@
   ;; Indicator badge color for slot index k (0 camera, 1 microphone, 2 speaker).
   (def- slot-active-bg ((k i64)) -> i64
     (cond
-      ((fx= k 0) 3123457279)
-      ((fx= k 1) 3295680767)
-      (t 578201855)))
+      ((fx= k 0) 3105627391)
+      ((fx= k 1) 3259043071)
+      (t 259419903)))
 
   ;; One-glyph indicator tag for slot index k.
   (def- slot-glyph ((k i64)) -> str
@@ -623,10 +664,10 @@
                  ((b3 !u8-vec) (draw-text-c! b2 bw strip-h (fx+ sx 20) 3 (disp/uistripslot-kind-tag sl)
                                              4294967295 sx 0 sx1 strip-h))
                  ((b4 !u8-vec) (draw-text-c! b3 bw strip-h (fx+ sx 4) 21 (disp/uistripslot-owner sl)
-                                             4294303999 sx 0 sx1 strip-h)))
+                                             3908761343 sx 0 sx1 strip-h)))
             (draw-strip-slots! b4 bw strip-h (cdr ks) (fx+ k 1)))
           (let (((b1 !u8-vec) (fill-rect-c! buf bw strip-h sx 2 (fx- sw 2) (fx- strip-h 4)
-                                            438315775 sx 0 sx1 strip-h)))
+                                            270806783 sx 0 sx1 strip-h)))
             (draw-strip-slots! b1 bw strip-h (cdr ks) (fx+ k 1)))))))
 
   ;; Derive verified indicator session ids strictly from the actually rendered active slots of st (first 3 slots).
@@ -653,8 +694,8 @@
   (def- draw-strip-into! ((buf !u8-vec) (bw i64) (bh i64) (strip-h i64) (st disp/UiStrip) (clock-str str))
     -> !u8-vec
     (let* ((sec (disp/uistrip-secure st))
-           (bg (if sec 1982076671 303571711))
-           (btn-bg (if sec 2822381823 677027071))
+           (bg (if sec 1242503423 169485311))
+           (btn-bg (if sec 2568690687 259419903))
            (lx (disp/os-display-strip-label-x))
            (lx1 (fx+ lx (disp/os-display-strip-label-w bw)))
            (cx (fx- bw (disp/UI-STRIP-CLOCK-W)))
@@ -662,12 +703,12 @@
            ((b2 !u8-vec) (fill-rect-c! b1 bw bh 0 0 (disp/UI-STRIP-BUTTON-W) strip-h btn-bg 0 0 bw strip-h))
            ((b3 !u8-vec) (draw-text-c! b2 bw bh 16 12 "A" 4294967295 0 0 bw strip-h))
            ((b4 !u8-vec) (draw-text-c! b3 bw bh (fx+ lx 8) 3 (disp/uistrip-row1 st)
-                                       4177199103 lx 0 lx1 strip-h))
+                                       4043176703 lx 0 lx1 strip-h))
            ((b5 !u8-vec) (draw-text-c! b4 bw bh (fx+ lx 8) 21 (disp/uistrip-row2 st)
-                                       (if sec 4292912895 2764369663)
+                                       (if sec 4259744511 1592448255)
                                        lx 0 lx1 strip-h))
            ((b6 !u8-vec) (draw-strip-slots! b5 bw strip-h (disp/uistrip-slots st) 0)))
-      (draw-text-c! b6 bw bh (fx+ cx 4) 12 clock-str 3537693951 cx 0 bw strip-h)))
+      (draw-text-c! b6 bw bh (fx+ cx 4) 12 clock-str 2583094527 cx 0 bw strip-h)))
 
   ;; Render the trusted strip independently into a 4 * w * strip-h scratch buffer from TCB state only.
   (def os-paint-strip-scratch ((w i64) (strip-h i64) (st disp/UiStrip) (clock-str str)) -> u8-vec
@@ -770,7 +811,7 @@
 
   ;; 24-bit LE RGB color for active indicator slot index k (0 camera, 1 microphone, 2 speaker).
   (def- slot-active-rgb24 ((k i64)) -> i64
-    (cond ((fx= k 0) 2895034) ((fx= k 1) 1601732) (t 11040290)))
+    (cond ((fx= k 0) 1842361) ((fx= k 1) 803266) (t 7239183)))
 
   ;; Fill active and idle slot background spans into the 1-row strip buffer in place (reusing prior idle span).
   (def- fill-strip-body-slots! ((row !u8-vec) (bw i64) (sx i64) (sw i64) (ks (list disp/UiStripSlot)) (k i64)
@@ -792,7 +833,7 @@
            (let (((r1 !u8-vec) (u8-vec-copy row off row idle-off nbytes)))
              (fill-strip-body-slots! r1 bw (fx+ sx sw) sw (cdr ks) (fx+ k 1) idle-off)))
           (t
-           (let (((r1 !u8-vec) (fill-span-rgb24! row off nbytes 2760730)))
+           (let (((r1 !u8-vec) (fill-span-rgb24! row off nbytes 3023888)))
              (fill-strip-body-slots! r1 bw (fx+ sx sw) sw (cdr ks) (fx+ k 1) off)))))))
 
   ;; Pre-unpacked active strip slot metadata (typed fields avoid untyped vec-ref guards on x86-64 & Wasm32).
@@ -849,7 +890,7 @@
     (if (null as)
       row
       (let* ((sl (car as)) (sx (activeslot-sx sl)) (eff1 (activeslot-eff-sx1 sl)) (sx1 (activeslot-sx1 sl))
-             (sc (pack-sc (activeslot-sbg24 sl) (if row1? 16777215 14743039) sh)))
+             (sc (pack-sc (activeslot-sbg24 sl) (if row1? 16777215 16186088) sh)))
         (if row1?
           (let* (((r1 !u8-vec) (draw-row-ow-full! row (fxshl (fx+ sx 4) 2) (activeslot-glyph sl) 0 1 sc))
                  (tx (fx+ sx 20)) (tn (activeslot-tag-len sl))
@@ -897,7 +938,7 @@
            (lx1 (stripvplan-lx1 vp))
            (s (if row1? (stripvplan-r1-s vp) (stripvplan-r2-s vp)))
            (n (if row1? (stripvplan-r1-len vp) (stripvplan-r2-len vp)))
-           (fg24 (if row1? 16775928 (stripvplan-r2-24 vp)))
+           (fg24 (if row1? 16449008 (stripvplan-r2-24 vp)))
            ((w1 !u8-vec) (draw-span-ow! work (fx+ (stripvplan-lx vp) 8) s n (pack-sc bg24 fg24 sh) lx1)))
       (draw-strip-slots-row! w1 (stripvplan-aslots vp) sh bg24 row1?)))
 
@@ -906,7 +947,7 @@
     (let* ((sh (fx* 5 (fx- 7 (fxshr (fx- y 12) 1))))
            ((w1 !u8-vec) (draw-row-ow-full! work 64 "A" 0 1 (pack-sc (stripvplan-btn24 vp) 16777215 sh))))
       (draw-span-ow! w1 (fx+ (stripvplan-cx vp) 4) (stripvplan-clk-s vp) (stripvplan-clk-len vp)
-                     (pack-sc (stripvplan-bg24 vp) 15523026 sh) (stripvplan-bw vp))))
+                     (pack-sc (stripvplan-bg24 vp) 15005337 sh) (stripvplan-bw vp))))
 
   ;; Verify pure body rows [off, end-off) against work (holding body-row), then enter text-row verification at y=3.
   (def- verify-body-then-text ((fb-px u8-vec) (vp StripVPlan) (work !u8-vec) (rb i64) (off i64) (end-off i64))
@@ -956,7 +997,7 @@
            (ck-n (len clock-str))
            (r1-x0 (fx+ lx 8)) (r1-x1 (add-clamp-hi r1-x0 (fx* r1-n 8) lx1))
            (ck-x0 (fx+ cx 4)) (ck-x1 (add-clamp-hi ck-x0 (fx* ck-n 8) w)))
-      (make-stripvplan w lx lx1 cx bg24 btn24 (if (disp/uistrip-secure st) 10936575 15647908)
+      (make-stripvplan w lx lx1 cx bg24 btn24 (if (disp/uistrip-secure st) 9103101 13953630)
                        r1-s r1-n (fxshl r1-x0 2) (if (fx> r1-x1 r1-x0) (fxshl (fx- r1-x1 r1-x0) 2) 0)
                        r2-s r2-n
                        clock-str ck-n (fxshl ck-x0 2) (if (fx> ck-x1 ck-x0) (fxshl (fx- ck-x1 ck-x0) 2) 0)
@@ -974,8 +1015,8 @@
         (with-arena
           (let* ((rbytes (fxshl w 2))
                  (sec (disp/uistrip-secure st))
-                 (bg24 (if sec 1451126 2234386))
-                 (btn24 (if sec 2112168 10246696))
+                 (bg24 (if sec 1576778 2300426))
+                 (btn24 (if sec 1776537 7239183))
                  (lx (disp/os-display-strip-label-x))
                  (lx1 (fx+ lx (disp/os-display-strip-label-w w)))
                  (sw (disp/UI-STRIP-SLOT-W))
@@ -1069,22 +1110,24 @@
         fb
         (let* ((clip (vec 0 0 bw bh))
                (tclip (vec (max-i 0 x) (max-i 0 y) (add-clamp-hi x 112 bw) (add-clamp-hi y 112 bh)))
-               (bg (if selected 912697599 539506431))
+               (bg (if selected 256658687 220146175))
                (nlen (len name))
                (line1 (if (fx> nlen 12) (sub name 0 12) name))
                (line2 (if (fx> nlen 12) (sub name 12 nlen) ""))
                ((b0 !u8-vec) (u8-vec-make (u8-vec-len px) 255))
                ((b1 !u8-vec) (u8-vec-blit-2d b0 0 (fxshl bw 2) px 0 (fxshl bw 2) (fxshl bw 2) bh))
                ((b2 !u8-vec) (fill-rect! b1 bw bh x y 112 112 bg clip))
+               ((b2a !u8-vec) (stroke-rect! b2 bw bh x y 112 112 (if selected 2 1)
+                                            (if selected 1592448255 524440319) tclip))
                ((b3 !u8-vec) (if (fx= (len icon-rgba) (fx* (fx* 96 96) 4))
-                               (blit-opaque! b2 bw bh (fx+ x 8) (fx+ y 4) 96 70 icon-rgba tclip)
-                               (fill-rect! b2 bw bh (fx+ x 8) (fx+ y 4) 96 68 1146649343 tclip)))
-               ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ x 8) (fx+ y 74) line1 4143644671 tclip))
+                               (blit-opaque! b2a bw bh (fx+ x 8) (fx+ y 4) 96 70 icon-rgba tclip)
+                               (fill-rect! b2a bw bh (fx+ x 8) (fx+ y 4) 96 68 322455039 tclip)))
+               ((b4 !u8-vec) (draw-text! b3 bw bh (fx+ x 8) (fx+ y 74) line1 3908761343 tclip))
                ((b5 !u8-vec) (if (fx> (len line2) 0)
-                               (draw-text! b4 bw bh (fx+ x 8) (fx+ y 90) line2 4143644671 tclip)
+                               (draw-text! b4 bw bh (fx+ x 8) (fx+ y 90) line2 3908761343 tclip)
                                b4))
                ((b6 !u8-vec) (if running
-                               (fill-rect! b5 bw bh (fx+ x 48) (fx+ y 108) 16 4 1490456319 tclip)
+                               (fill-rect! b5 bw bh (fx+ x 48) (fx+ y 108) 16 4 1592448255 tclip)
                                b5)))
           (make-uiframebuffer bw bh b6)))))
 
@@ -1102,7 +1145,8 @@
         (let* ((phs (os-paint-plan-placeholders d sc (uipaintmeta-placeholders meta)))
                ((b0 !u8-vec) (u8-vec-make (fxshl (fx* bw bh) 2) 255))
                ((b1 !u8-vec) (fill-span! b0 0 (fxshl (fx* bw bh) 2) bg-rgba))
-               ((b2 !u8-vec) (paint-scene-loop! b1 bw bh d sc (disp/uiscene-paints sc) meta phs nil))
+               ((b1w !u8-vec) (if (fx= bg-rgba 118692607) (draw-wallpaper-motif! b1 bw bh sh) b1))
+               ((b2 !u8-vec) (paint-scene-loop! b1w bw bh d sc (disp/uiscene-paints sc) meta phs nil))
                ((b3 !u8-vec) (if (disp/uistrip-secure st)
                                (dim-loop! b2 (fxshl (fx* sh bw) 2) (fxshl (fx* bh bw) 2))
                                b2))

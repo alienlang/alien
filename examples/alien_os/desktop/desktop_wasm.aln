@@ -569,7 +569,7 @@
                  (paint/make-uipaintmeta (build-paint-meta-map sks surfs nil (map))
                                          (build-paint-meta-map sks surfs t (map))
                                          (svc/kernelfocusrecord-surface (svc/uikernelstate-focus kst)) nil)))
-         (rs (paint/os-paint-compose-and-seal d0 sc meta st-strip "12:00" ov 219224063 sub-id auth-gen)))
+         (rs (paint/os-paint-compose-and-seal d0 sc meta st-strip "12:00" ov 118692607 sub-id auth-gen)))
     (if (res/err-p rs) (vec nil "" "" cw ch nil (vec) (res/err-err rs))
       (let* ((sf (res/ok-val rs)) (fb0 (paint/uisealedframe-fb sf))
              (is-lnch (and ov-act (equal ov-mode "launcher")))

@@ -63,8 +63,8 @@ const DIST_DIR = process.env.ALIEN_DESKTOP_DIST || path.join(REPO_ROOT, 'dist', 
 const REQUIRE_BROWSER = process.argv.includes('--require-browser') || process.env.ALIEN_REQUIRE_BROWSER === '1';
 
 const EXPECTED_AOSD1 = 'a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4';
-const EXPECTED_LOCK_512X300_SHA = '5cd15489e54de411809b9b2b2e566460e585af08255f995570271d5f5afc8b80';
-const EXPECTED_UNLOCK_512X300_SHA = '1e3a547090444f63f312b65ee65f2437ea5790cfc280eb9968331de99b43c03b';
+const EXPECTED_LOCK_512X300_SHA = '0653c866ce3caeebd4b4ece4c28b25c28472f333e30b3eb190bae37d0c4ec34b';
+const EXPECTED_UNLOCK_512X300_SHA = '0b2fc857109964cdc72d63fd8d81a18c9905bc4cdb68e196b99c145b121f1e55';
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -2230,6 +2230,7 @@ async function testRealBrowserGate() {
   const MIME = {
     '.html': 'text/html; charset=utf-8',
     '.css': 'text/css; charset=utf-8',
+    '.svg': 'image/svg+xml',
     '.mjs': 'application/javascript; charset=utf-8',
     '.wasm': 'application/wasm',
     '.json': 'application/json; charset=utf-8',
@@ -3066,7 +3067,7 @@ async function testWave3ModularAppsUxAndPages() {
     assert.equal(rChk.status, 0, `publish_pages --check-dir --expected-manifest-sha256 failed: ${rChk.stdout}\n${rChk.stderr}`);
     const pagesJson = JSON.parse(pagesRaw.toString('utf8'));
     assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
-    assert.equal(Object.keys(pagesJson.files).length, 21);
+    assert.equal(Object.keys(pagesJson.files).length, 22);
 
     const runCheck = (extraArgs = []) => spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, ...extraArgs], {
       cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
