@@ -99,9 +99,9 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#8-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="8. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
+      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-DESKTOP-GUIDE.md">Desktop Guide</a> · <a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
       • An early-stage capability OS spanning microkernels, mobile, and desktop, aiming to be the fastest, most secure OS.<br>
-      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>2,531</strong> public Lean proofs.
+      • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>2,623</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -943,7 +943,7 @@ ORDER BY region ASC;
 
 ## 8. Operating System (AlienOS)
 
-**AlienOS (`lib/os*.aln`, 165 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
+**AlienOS (`lib/os*.aln`, 173 modules)** is an early-stage, three-layer capability operating system and SDK spanning microkernels, mobile, and desktop, aiming to become the world's fastest, most secure OS.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **End-to-end KVM density, IPC & Ring-0 kernel speed ([Ring-0 KVM](bench/alien_os/kvm/README.md) · [density](bench/alien_os/density/README.md)):**
@@ -956,11 +956,11 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **391 KiB** (**152 KiB** gz, **1 MiB** initial memory) zero-import Wasm32 browser kernel
-  - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import **287.4 KiB** gzip Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB`, `Inspector`), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target with Ring-3 CR3 isolation, LAPIC preemption, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
+  - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/), [Desktop Guide](docs/ALIEN-OS-DESKTOP-GUIDE.md), `examples/alien_os/desktop/`, `examples/alien_os/desktop_hw/`):** zero-import Wasm32 desktop kernel hosting live compiled TC1 app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser` with commit-only `SUB` and lazy V16 HTML5 engine, `Inspector` with live Attack Lab), TCB Launcher/Consent/SAK overlays, and a live `1280x800` bare-metal `/dev/kvm` target running freestanding compiled Alien Ring-0 decision kernels with Ring-3 CR3 isolation, LAPIC preemption, VirtIO-Blk persistence, TPM 2.0 CRB NV anti-rollback, and VirtIO-Input pointer confinement
 - **Formally verified & hardened:**
-  - **2,531 public (2,901 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
+  - **2,623 public (3,037 total)** Init-only Lean 4.36.0 AlienOS proofs (`0 sorry`)
   - **215** public (**389** total) Layer-0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md)) and **227** public (**258** total) extracted S1, unified_x64, and SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
-  - **2,017** public decision-kernel, wrapper, protocol state-machine, and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop (**322** public / **381** total), AlienNet, and the Whole-OS layer
+  - **2,109** public decision-kernel, wrapper, protocol, media, compositor, and composed whole-OS proofs across AlienFS, Boot, HW-HAL, Desktop (**414** public / **517** total), AlienNet, and the Whole-OS layer
   - **106** extracted Layer-0 declarations (**0 `sorry`**)
   - **1,668** negative MIR exploit tests (`1,055` x86-64 + `613` AArch64)
   - **200k-step** differential fuzzer
@@ -976,7 +976,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-3-light.svg"><img src="docs/assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
 </p>
 
-**Start here:** **[Live Desktop Demo](https://alienlang.github.io/alien/desktop/)** · **[Live Wasm Microkernel](https://alienlang.github.io/alien/os/)** · **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
+**Start here:** **[Live Desktop Demo](https://alienlang.github.io/alien/desktop/)** · **[Desktop User Guide](docs/ALIEN-OS-DESKTOP-GUIDE.md)** · **[Live Wasm Microkernel](https://alienlang.github.io/alien/os/)** · **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
 
 **Alien** (pure `--caps none` capability-injected app: attenuates `root` to read-only, prints `etc/motd`, and verifies the kernel rejects writes):
 

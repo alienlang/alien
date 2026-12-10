@@ -3607,6 +3607,12 @@
     (vec "OsUiProtoSmExtracted" 'extracted "bench/verify/os/OsUiProtoSmExtracted.lean" "lib/os_ui_proto_sm.aln"
          (rv-os-ui-proto-sm-roots))
     (vec "OsUiProtoSmSafety" 'proof "bench/verify/os/OsUiProtoSmSafety.lean" nil nil)
+    (vec "OsUiMediaSmExtracted" 'extracted "bench/verify/os/OsUiMediaSmExtracted.lean" "lib/os_media_sm.aln"
+         (rv-os-ui-media-sm-roots))
+    (vec "OsUiMediaSmSafety" 'proof "bench/verify/os/OsUiMediaSmSafety.lean" nil nil)
+    (vec "OsUiCompositorExtracted" 'extracted "bench/verify/os/OsUiCompositorExtracted.lean" "lib/os_ui_comp_sm.aln"
+         (rv-os-ui-comp-sm-roots))
+    (vec "OsUiCompositorSafety" 'proof "bench/verify/os/OsUiCompositorSafety.lean" nil nil)
     (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/OsNetAccessExtracted.lean" "lib/os_net_access.aln"
          (rv-os-net-access-roots))
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
@@ -3732,6 +3738,30 @@
        "os_ui_proto_sm/os-ui-psm-ver-is-stable,os_ui_proto_sm/os-ui-psm-ver-snapshot-ok,"
        "os_ui_proto_sm/os-ui-psm-ver-next,os_ui_proto_sm/os-ui-psm-burn-allowed,"
        "os_ui_proto_sm/os-ui-psm-burn-next-spent"))
+
+;; alien-lean roots of OsUiMediaSmExtracted: the 16 pure Section 8 media session & indicator roots of lib/os_media_sm.aln.
+(def rv-os-ui-media-sm-roots ()
+  (cat "os_media_sm/os-media-sm-id-ok,os_media_sm/os-media-sm-ts-ok,"
+       "os_media_sm/os-media-sm-fence-clear-p,os_media_sm/os-media-sm-indicator-latched-p,"
+       "os_media_sm/os-media-sm-owner-match-p,os_media_sm/os-media-sm-permit-active-p,"
+       "os_media_sm/os-media-sm-preview-deliver-ok,os_media_sm/os-media-sm-still-deliver-ok,"
+       "os_media_sm/os-media-sm-pcm-deliver-ok,os_media_sm/os-media-sm-revoke-step,"
+       "os_media_sm/os-media-sm-revoke-next-permit,os_media_sm/os-media-sm-revoke-next-scrubbed,"
+       "os_media_sm/os-media-sm-domain-reuse-ok,os_media_sm/os-media-sm-shutter-step,"
+       "os_media_sm/os-media-sm-shutter-next-token,os_media_sm/os-media-sm-shutter-next-seq"))
+
+;; alien-lean roots of OsUiCompositorExtracted: the 20 pure Section 5 geometry & strip-immunity roots of lib/os_ui_comp_sm.aln.
+(def rv-os-ui-comp-sm-roots ()
+  (cat "os_ui_comp_sm/os-ui-comp-screen-valid-p,os_ui_comp_sm/os-ui-comp-clamp,"
+       "os_ui_comp_sm/os-ui-comp-place-x,os_ui_comp_sm/os-ui-comp-place-y,"
+       "os_ui_comp_sm/os-ui-comp-maximize-y,os_ui_comp_sm/os-ui-comp-maximize-h,"
+       "os_ui_comp_sm/os-ui-comp-snap-x,os_ui_comp_sm/os-ui-comp-snap-w,"
+       "os_ui_comp_sm/os-ui-comp-snap-y,os_ui_comp_sm/os-ui-comp-snap-h,"
+       "os_ui_comp_sm/os-ui-comp-clip-rect-x0,os_ui_comp_sm/os-ui-comp-clip-rect-x1,"
+       "os_ui_comp_sm/os-ui-comp-clip-rect-y0,os_ui_comp_sm/os-ui-comp-clip-rect-y1,"
+       "os_ui_comp_sm/os-ui-comp-pixel-in-strip-p,os_ui_comp_sm/os-ui-comp-rect-disjoint-strip-p,"
+       "os_ui_comp_sm/os-ui-comp-surface-paint-allowed-p,os_ui_comp_sm/os-ui-comp-point-in-rect-p,"
+       "os_ui_comp_sm/os-ui-comp-hit-owner,os_ui_comp_sm/os-ui-comp-paint-owner"))
 
 ;; alien-lean roots of OsNetAccessExtracted: all 44 pure functions of the zero-import AlienNet decision kernel
 ;; lib/os_net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
@@ -8904,6 +8934,50 @@
           "dag_no_cycle" "dag_hal_trace_no_followup" "ver_trace_updating_blocks_burn"
           "burn_trace_single_use_and_unlocked" "burn_trace_spent_never_reburns")))
 
+;; Required qualified theorem names for OsUiMediaSmSafety.lean (48 public Section 8 media & indicator theorems).
+(def rv-os-ui-media-sm-required ()
+  (rv-prefix-names "OsUiMediaSmSafety."
+    (list "id_ok_iff" "ts_ok_iff" "fence_clear_iff" "fence_blocks_locked_or_quarantined"
+          "indicator_latched_iff" "indicator_requires_presented_ge_arm" "owner_match_iff"
+          "owner_match_rejects_mismatch" "permit_active_iff" "permit_rejects_revoked_or_expired"
+          "permit_rejects_epoch_mismatch" "id_ts_zero_boundary" "preview_deliver_ok_iff"
+          "preview_requires_camera_active_on" "preview_requires_indicator_latched"
+          "preview_blocked_when_revoked_or_scrubbed" "preview_blocked_when_locked_or_quarantined"
+          "still_deliver_ok_iff" "still_requires_indicator_latched" "still_requires_bounded_single_object"
+          "still_blocked_when_locked_or_quarantined" "pcm_deliver_ok_iff"
+          "pcm_requires_mic_and_exact_960_frames" "pcm_requires_indicator_and_clear_fence"
+          "revoke_step_spec" "revoke_next_permit_always_zero" "revoke_next_scrubbed_always_one"
+          "revoke_immediately_blocks_preview" "revoke_immediately_blocks_still"
+          "revoke_immediately_blocks_pcm" "domain_reuse_ok_iff" "revoke_enables_clean_domain_reuse"
+          "shutter_step_iff" "shutter_requires_fresh_token_and_advancing_seq"
+          "shutter_requires_bounded_single_still" "shutter_requires_indicator_latched"
+          "shutter_blocked_when_locked_or_quarantined" "shutter_next_token_burns_permanently"
+          "shutter_next_token_zero_absorbing" "shutter_next_seq_monotone_and_advances"
+          "media_trace_indicator_before_capture" "media_trace_revocation_blocks_all_subsequent_delivery"
+          "media_trace_revocation_enforces_scrub_before_reuse" "media_trace_spent_shutter_never_refires"
+          "media_trace_shutter_single_shot_burn" "media_trace_shutter_seq_monotone"
+          "media_trace_lock_screen_blocks_all_capture" "media_trace_quarantine_blocks_all_capture")))
+
+;; Required qualified theorem names for OsUiCompositorSafety.lean (44 public Section 5 geometry & strip-immunity theorems).
+(def rv-os-ui-comp-sm-required ()
+  (rv-prefix-names "OsUiCompositorSafety."
+    (list "screen_valid_iff" "screen_valid_implies_positive_workspace" "clamp_bounds"
+          "clamp_idempotent_in_range" "clamp_monotone" "place_x_bounds" "place_y_strip_immunity"
+          "place_y_preserves_workspace_coord" "maximize_y_eq_strip" "maximize_h_eq_workspace"
+          "maximize_rect_disjoint_strip" "maximize_paint_allowed_untrusted" "snap_left_geometry"
+          "snap_right_geometry" "snap_left_right_partition_screen_width" "snap_rect_disjoint_strip"
+          "snap_paint_allowed_untrusted" "snap_invalid_side_returns_zero" "clip_x0_in_screen_bounds"
+          "clip_x1_in_screen_bounds" "clip_y0_strip_immunity" "clip_y1_in_workspace_bounds"
+          "clip_rect_universally_disjoint_strip" "clip_x_within_parent_surface"
+          "clip_y_within_parent_surface" "clip_x_within_dirty_rect" "clip_y_within_dirty_rect"
+          "clip_nonempty_paint_allowed_untrusted" "clip_x0_monotone" "clip_y0_monotone"
+          "pixel_in_strip_iff" "rect_disjoint_strip_iff" "surface_paint_allowed_iff"
+          "untrusted_paint_never_enters_strip" "tcb_paint_allowed_in_strip" "point_in_rect_iff"
+          "hit_owner_agrees_with_paint_owner" "hit_owner_strip_returns_tcb"
+          "paint_owner_strip_returns_tcb" "hit_owner_out_of_bounds_returns_tcb"
+          "hit_owner_top_wins_over_bottom" "hit_owner_hidden_top_falls_through_to_bottom"
+          "hit_owner_miss_both_returns_tcb" "hit_owner_strip_overrides_even_covering_untrusted_windows")))
+
 ;; Required qualified theorem names for AlienOsAccessCert.lean.
 (def rv-alienfs-cert-required ()
   (rv-prefix-names "AlienOsAccessCert."
@@ -9139,6 +9213,10 @@
     ((equal label "OsUiHwSmSafety.lean") (list "Init" "AlienPrelude" "OsUiHwSmExtracted"))
     ((equal label "OsUiProtoSmExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsUiProtoSmSafety.lean") (list "Init" "AlienPrelude" "OsUiProtoSmExtracted"))
+    ((equal label "OsUiMediaSmExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsUiMediaSmSafety.lean") (list "Init" "AlienPrelude" "OsUiMediaSmExtracted"))
+    ((equal label "OsUiCompositorExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsUiCompositorSafety.lean") (list "Init" "AlienPrelude" "OsUiCompositorExtracted"))
     ((equal label "OsNetAccessExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetAccessSafety.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
@@ -10189,6 +10267,8 @@
     ((equal label "AlienOsDesktopCert.lean") (rv-os-ui-cert-required))
     ((equal label "OsUiHwSmSafety.lean") (rv-os-ui-hw-sm-required))
     ((equal label "OsUiProtoSmSafety.lean") (rv-os-ui-proto-sm-required))
+    ((equal label "OsUiMediaSmSafety.lean") (rv-os-ui-media-sm-required))
+    ((equal label "OsUiCompositorSafety.lean") (rv-os-ui-comp-sm-required))
     ((equal label "OsNetAccessSafety.lean")
      (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))

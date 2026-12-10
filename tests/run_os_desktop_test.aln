@@ -1834,7 +1834,7 @@
                        (all-in-s i-prof (list "result" "os_ui_access"))
                        (all-in-s i-caps (list "result" "os_ui_access" "os_ui_profiles"))
                        (all-in-s i-disp (list "result" "os_ui_access" "os_ui_caps" "os_ui_profiles"
-                                              "os_ui_json_lite"))
+                                              "os_ui_json_lite" "os_display_scene" "os_display_commit"))
                        (all-in-s i-pnt (list "result" "os_ui_access" "os_ui_font" "os_display"))
                        (all-in-s i-inp (list "result" "os_ui_access" "os_ui_caps" "os_display"))
                        (all-in-s i-wm (list "result" "os_ui_access" "os_display"))
