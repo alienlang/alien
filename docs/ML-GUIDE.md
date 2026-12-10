@@ -2021,6 +2021,10 @@ On `4x NVIDIA A100-SXM4-40GB` PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.1
 - **4xA100-SXM4-80GB Live OpenAI HTTP/SSE Serving (`Llama-3.3-70B-Instruct` AWQ vs vLLM `0.34.0` & SGLang `1.0.0`; [`results_msl_4gpu_live_serving_oss.json`](../bench/ml/results_msl_4gpu_live_serving_oss.json)):**
   - **19.1 s** cold start (**4.82x** vLLM `92.14 s`, **6.46x** SGLang `123.37 s`) at **49.45 GiB/GPU** peak VRAM (`-30.7%` vs vLLM, `-29.7%` vs SGLang).
   - Beats both vLLM and SGLang on throughput across all 3 concurrency tiers (`C=1` **50.94 tok/s** [`1.10x`/`1.05x`], `C=8` prefix cache **256.57 tok/s** [`1.16x`/`1.07x`] with **2.01x / 1.54x** faster TTFT, `C=32` **231.27 tok/s** [`1.03x`/`1.02x`] with **16.95x / 22.42x** lower worst-request max ITL stall at `125.8 ms`; `C=8` ITL p99 `64.51 ms` vs `31.25`/`29.59 ms`).
+- **8xA100-40GB TP8 70B, FSDP8 Pre-Training & 16K-128K Ring FA2 (`16/16` wins vs PyTorch `2.8.0+cu128` + NCCL `2.32.7`):**
+  - TP8 Llama-3 70B ([`results_8gpu_70b_oss.json`](../bench/ml/results_8gpu_70b_oss.json)): **1.49x** average speedup (**1.41x-1.61x**, `51.1 tok/s` `B=1` / `500.1 tok/s` `B=32`, **0** PyTorch wins across all 5 configs).
+  - `BF16` FSDP8 pre-training ([`results_8gpu_train_oss.json`](../bench/ml/results_8gpu_train_oss.json)): **1.46x** average speedup (**1.41x-1.50x**, **0** PyTorch FSDP2 wins across all 6 Llama-3 1B/3B/8B configs).
+  - 16K-128K Ring FA2 context-parallel training ([`results_msl_8gpu_cp_ring_oss.json`](../bench/ml/results_msl_8gpu_cp_ring_oss.json)): **2.36x** average speedup (**2.00x-2.67x**, **0** PyTorch wins across all 5 `CP=8` and `CP=4xDP=2` configs; peak VRAM `14.5-20.2 GiB` vs PyTorch `13.6-15.3 GiB`).
 - **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference ([`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
   - **1.29x** average speedup (**1.13x-1.48x**, **0** PyTorch wins across all 5 `B=1/8/32` decode and `S=128/512` prefill configs vs PyTorch `2.8.0+cu128`).
 - **Single-GPU A100-80GB Native FP4 Frontier Models (`Gemma-4-31B` NVFP4 & `GPT-OSS-120B` MXFP4):**
