@@ -175,7 +175,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 375,
+      "theorems_verified": 400,
       "sorry_count": 0,
       "init_only": true
     },
@@ -225,7 +225,7 @@
     },
     "lean4_formal_verification": {
       "module": "lib/touch/verify_touch_theorems.lean",
-      "theorems_verified": 375,
+      "theorems_verified": 400,
       "sorry_count": 0,
       "init_only": true
     }
@@ -562,7 +562,7 @@
       "speedup_vs_clang_o2_pinch_p99": 1.083,
       "speedup_vs_rn_v8_pinch_p50": 2.39,
       "speedup_vs_rn_v8_pinch_p99": 10.89,
-      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_p50_us": 2.00,
+      "apple_silicon_m4_pro_w3_lazy10k_direct_arm64_p50_us": 2.0,
       "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 2.12
     },
     "wave19b_wasm_dedup_and_playground_bundler": {
@@ -695,7 +695,11 @@
       "c11_ubsan_core_checks_passed": 6906
     },
     "wave21d_studio_v8": {
-      "ml_mobile_text_families_live": ["llama3.2", "qwen3", "smollm2-sparse-bpe"],
+      "ml_mobile_text_families_live": [
+        "llama3.2",
+        "qwen3",
+        "smollm2-sparse-bpe"
+      ],
       "db_mobile_admf_admd_admv_hnsw_rrf_verified": true,
       "audio_rt_wasm32_vs_c11_bit_exact_frames": 64,
       "core_bloat_bytes": 0
@@ -730,7 +734,11 @@
       "web_host_tests_passed": 116
     },
     "wave22c_studio_v9_wasm32_llm_and_direct_a64_neon_dsp": {
-      "ml_mobile_wasm32_simd128_vs_c11_families_bit_exact": ["llama3.2", "qwen3", "smollm2-sparse-bpe"],
+      "ml_mobile_wasm32_simd128_vs_c11_families_bit_exact": [
+        "llama3.2",
+        "qwen3",
+        "smollm2-sparse-bpe"
+      ],
       "audio_rt_3way_c11_wasm32_a64_bit_exact_frames": 64,
       "core_bloat_bytes": 0
     },
@@ -750,6 +758,49 @@
       "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p99_us": 2.83,
       "lean4_public_theorems_verified": 375,
       "lean4_total_theorems_verified": 386
+    }
+  },
+  "wave23_arm64_vec45_leaf_wasm32_store4_3provider_audit_studio_v10_and_lean400": {
+    "wave23a_arm64_vec45_struct4_atom_staging_and_leaf_elision": {
+      "arm64_alienpic_ios_obj_bytes": 84965,
+      "arm64_alienpic_android_obj_bytes": 98376,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_min_us": 8.71,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p50_us": 9.71,
+      "apple_silicon_m4_pro_alienpic22_direct_arm64_pinch_p99_us": 11.96,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_min_us": 9.75,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p50_us": 10.92,
+      "apple_silicon_m4_pro_alienpic22_clang_o2_pinch_p99_us": 12.83,
+      "speedup_vs_clang_o2_pinch_p50": 1.12,
+      "speedup_vs_clang_o2_pinch_p99": 1.07,
+      "apple_silicon_m4_pro_w3_lazy10k_min_us": 1.92,
+      "apple_silicon_m4_pro_w3_lazy10k_p50_us": 2.04,
+      "apple_silicon_m4_pro_w3_lazy10k_p99_us": 7.29,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p50_us": 2.25,
+      "apple_silicon_m4_pro_w3_lazy10k_clang_o2_p99_us": 7.62
+    },
+    "wave23b_wasm32_leave_store4_compact_tags_and_tail_elision": {
+      "alienpic_aot_wasm_raw_bytes": 35319,
+      "alienpic_aot_wasm_gz9_bytes": 12849,
+      "alien_touch_core_wasm_raw_bytes": 70046,
+      "alien_touch_core_wasm_gz9_bytes": 32482,
+      "alien_touch_web_mjs_gz9_bytes": 17968,
+      "app_glue_css_gz9_bytes": 5882,
+      "cold_ui_shell_gz9_bytes": 69181,
+      "wasm32_aot_adversarial_parity_cases": 53
+    },
+    "wave23c_3provider_arm64_core_ios_layout_bundler_audit": {
+      "independent_reviewers": 3,
+      "confirmed_fixes_landed": 15,
+      "c11_ubsan_core_checks_passed": 6911
+    },
+    "wave23d_studio_v10_db_native_opfs_and_audio_fpcr_isolation": {
+      "db_mobile_native_c11_vs_web_opfs_crc32c_and_admf_wire_bit_exact": true,
+      "audio_rt_hostile_fpcr_fpsr_64_frames_0ulp_bit_exact": true,
+      "core_bloat_bytes": 0
+    },
+    "wave23e_lean4_milestone_400": {
+      "lean4_public_theorems_verified": 400,
+      "lean4_total_theorems_verified": 411
     }
   }
 }
