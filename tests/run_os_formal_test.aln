@@ -45,7 +45,8 @@
 (def- desktop-lean-modules () -> (list str)
   (list "OsUiAccessExtracted" "OsUiAccessSafety" "OsUiAccessObligations" "AlienOsDesktopCert"
         "OsUiHwSmExtracted" "OsUiHwSmSafety" "OsUiProtoSmExtracted" "OsUiProtoSmSafety"
-        "OsUiMediaSmExtracted" "OsUiMediaSmSafety" "OsUiCompositorExtracted" "OsUiCompositorSafety"))
+        "OsUiMediaSmExtracted" "OsUiMediaSmSafety" "OsUiCompositorExtracted" "OsUiCompositorSafety"
+        "OsUiSessionSmExtracted" "OsUiSessionSmSafety" "AlienOsDesktopEndToEnd"))
 
 ;; AlienNet decision-kernel Lean 4 modules audited separately by `make verify-aliennet`
 ;; (tests/run_os_net_access_test.aln, docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.5).
