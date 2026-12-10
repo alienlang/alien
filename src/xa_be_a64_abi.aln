@@ -180,9 +180,9 @@
      (cond
        ((or (equal rt-name "rt_arena_enter") (equal rt-name "rt_b_read_line")) 0)
        ((or (equal rt-name "rt_b_bytes_u32") (equal rt-name "rt_b_bytes_u64") (equal rt-name "rt_b_char_code")
-            (equal rt-name "rt_b_functionp") (equal rt-name "rt_b_mmap_file") (equal rt-name "rt_b_proc_wait")
-            (equal rt-name "rt_b_read_file") (equal rt-name "rt_b_slice_len") (equal rt-name "rt_b_sys_lstat")
-            (equal rt-name "rt_b_sys_mkdir"))
+            (equal rt-name "rt_b_functionp") (equal rt-name "rt_b_mmap_file") (equal rt-name "rt_b_print_str")
+            (equal rt-name "rt_b_proc_wait") (equal rt-name "rt_b_read_file") (equal rt-name "rt_b_slice_len")
+            (equal rt-name "rt_b_sys_lstat") (equal rt-name "rt_b_sys_mkdir"))
         1)
        ((or (equal rt-name "rt_b_map_merge") (equal rt-name "rt_b_slice_ref")
             (equal rt-name "rt_cstr_to_num") (equal rt-name "rt_str_append2"))
@@ -246,7 +246,8 @@
        (t -1)))
     (18
      (cond
-       ((or (equal rt-name "rt_b_recv_deadline") (equal rt-name "rt_b_recv_mbox_raw") (equal rt-name "rt_b_string_length")
+       ((or (equal rt-name "rt_b_print_err_str") (equal rt-name "rt_b_recv_deadline")
+            (equal rt-name "rt_b_recv_mbox_raw") (equal rt-name "rt_b_string_length")
             (equal rt-name "rt_b_f64_vec_sum_u"))
         1)
        ((or (equal rt-name "rt_arena_unwind_to") (equal rt-name "rt_b_bytes_skip_ws")

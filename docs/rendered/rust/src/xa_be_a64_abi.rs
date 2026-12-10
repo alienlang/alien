@@ -597,6 +597,7 @@ pub fn xa_be_a64_rt_fixed_arity_1(rt_name: Val) -> Val {
                     (rt_name == "rt_b_char_code") ||
                     (rt_name == "rt_b_functionp") ||
                     (rt_name == "rt_b_mmap_file") ||
+                    (rt_name == "rt_b_print_str") ||
                     (rt_name == "rt_b_proc_wait") ||
                     (rt_name == "rt_b_read_file") ||
                     (rt_name == "rt_b_slice_len") ||
@@ -737,7 +738,8 @@ fn xa_be_a64_rt_fixed_arity_1_g2(rt_name: Val) -> Val {
             }
         }
         18 => {
-            if ((rt_name == "rt_b_recv_deadline") ||
+            if ((rt_name == "rt_b_print_err_str") ||
+                (rt_name == "rt_b_recv_deadline") ||
                 (rt_name == "rt_b_recv_mbox_raw") ||
                 (rt_name == "rt_b_string_length") ||
                 (rt_name == "rt_b_f64_vec_sum_u")) {

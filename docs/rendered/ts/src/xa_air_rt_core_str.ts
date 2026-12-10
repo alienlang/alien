@@ -4098,6 +4098,54 @@ function xaAirRtCoreVecIoPart3(): unknown {
       sym("->"),
       [sym("val")],
       [sym("tailcall"), "rt_print_fd", 2n, sym("argc"), sym("argv")]
+    ],
+    [
+      sym("routine"),
+      "rt_b_print_str",
+      [[sym("s"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 1n], 0n]
+        ],
+        [sym("call-void"), "rt_sb_cap_err"]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("s")], 7n], 2n],
+        [sym("call-void"), "rt_err_type"]
+      ],
+      [sym("call-void"), "rt_write_cstr", 1n, sym("s")],
+      [sym("call-void"), "rt_write_cstr", 1n, [sym("data"), "rt_d_nl"]],
+      [sym("ret"), sym("s")]
+    ],
+    [
+      sym("routine"),
+      "rt_b_print_err_str",
+      [[sym("s"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("if"),
+        [
+          sym("and"),
+          [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
+          [sym("=="), [sym("and"), [sym("tc-load"), sym("caps-mask")], 1n], 0n]
+        ],
+        [sym("call-void"), "rt_sb_cap_err"]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("and"), [sym("val->i64"), sym("s")], 7n], 2n],
+        [sym("call-void"), "rt_err_type"]
+      ],
+      [sym("call-void"), "rt_write_cstr", 2n, sym("s")],
+      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_nl"]],
+      [sym("ret"), sym("s")]
     ]
   ];
 }
@@ -4682,6 +4730,23 @@ function xaAirRtCoreVecIoPart5(): unknown {
         [
           sym("if"),
           [sym("!="), sym("json_flag"), 0n],
+          [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_profj_end"]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_print_profile_empty",
+      [[sym("json_flag"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("!="), sym("json_flag"), 0n],
+        [
+          sym("progn"),
+          [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_profj_hdr"]],
           [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_profj_end"]]
         ]
       ]

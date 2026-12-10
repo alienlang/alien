@@ -670,14 +670,8 @@ func xaAirM4bTmplReach(_ wl: Any?, _ visited: Any?, _ recs: Any?, _ als: Any?, _
                 return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
             } else if start == nil {
                 let clo = (stringEqAt(key, 0, "rt_clo_") != nil ? xaSbGetVal(key, bcloTbl) : nil)
-                return xaAirM4bTmplReach(
-                    (clo == nil ? rest : (clo.0, rest)),
-                    xaSbPut(key, true, visited),
-                    recs,
-                    als,
-                    bcloTbl,
-                    index
-                )
+                let rest1 = (clo == nil ? xaAirRtTrampDeps(key, rest) : (clo.0, rest))
+                return xaAirM4bTmplReach(rest1, xaSbPut(key, true, visited), recs, als, bcloTbl, index)
             } else {
                 let deps = xaAirM4bTmplStartDeps(index, start, rest)
                 if deps == nil {

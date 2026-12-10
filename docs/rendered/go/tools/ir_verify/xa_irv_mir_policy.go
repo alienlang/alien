@@ -1527,6 +1527,8 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_pidp") ||
 			alEqual(nm, "rt_b_parse_lisp") ||
 			alEqual(nm, "rt_b_par_run") ||
+			alEqual(nm, "rt_b_print_str") ||
+			alEqual(nm, "rt_b_print_err_str") ||
 			alEqual(nm, "rt_b_proc_spawn") ||
 			alEqual(nm, "rt_b_proc_read_line") ||
 			alEqual(nm, "rt_b_proc_wait") ||

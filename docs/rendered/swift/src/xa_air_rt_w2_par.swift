@@ -3778,10 +3778,13 @@ func xaAirRtW2pSymSweepRoutines() -> Any? {
             ["attrs", "noguard"],
             ["tc-store", "weak-sym-dirty", 0],
             [
-                "memset",
-                ["i64->ptr", ["+", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_sym_buckets"]], 0], 131072]],
-                ["trunc", "i8", 0],
-                2048
+                "let",
+                [["bkts", "i64", ["load", "i64", ["i64->ptr", ["sym-addr", "rt_sym_buckets"]], 0]]],
+                [
+                    "if",
+                    ["!=", "bkts", 0],
+                    ["memset", ["i64->ptr", ["+", "bkts", 131072]], ["trunc", "i8", 0], 2048]
+                ]
             ]
         ],
         [

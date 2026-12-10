@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 144 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 145 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -931,10 +931,10 @@ export function xaCompRtBuildTmplTasks(bmap: unknown, k: unknown, nworkers: unkn
  */
 export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: unknown, bcloTbl: unknown, modData: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, sst0: unknown, tmpl: unknown): unknown {
   const n = xaListLen(rforms);
-  if (((n >= 48n) && (xaCmodSandboxP(cmod) === null))) {
+  if (((n >= 1n) && (xaCmodSandboxP(cmod) === null))) {
     const cmodp = xaAirPreinternDataLoop(modData, cmod);
     const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
-    const nworkers = 8n;
+    const nworkers = ((n >= 48n) ? 8n : 1n);
     const id0 = xaCmodXcmid(cmodp);
     const starts = xaCompRtTmplStarts(rforms, tmpl, cmodp, null);
     const resVec = (
@@ -942,7 +942,11 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
         ? (() => {
           const bmap = xaAirRrDealLoop(starts, 0n, nworkers, new Map());
           const tasks = xaCompRtBuildTmplTasks(bmap, 0n, nworkers, id0, 10000000n, cmodw, tmpl, al_bool((!(bcloTbl === null))), null);
-          return pmapVec(xaCompRtParTmplChunk, tasks);
+          if ((nworkers === 1n)) {
+            return [xaCompRtParTmplChunk(al_at(tasks, 0n))];
+          } else {
+            return pmapVec(xaCompRtParTmplChunk, tasks);
+          }
         })()
         : (() => {
           const fullForms = xaAirRtFullMergedForms();
@@ -950,7 +954,11 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
           const flm1 = ((sigs === null) ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map())) : fnLblMap);
           const dm1 = ((dataMap === null) ? xaBeX64BuildDataMapLoop(modData, new Map()) : dataMap);
           const tasks = xaAirSplitChunksRr(xaAirRtNamedForms(rforms), nworkers, id0, 10000000n, cmodw, flm1, dm1, sigs1, [targetS, bcloTbl, tmpl, xaAirRtFpreTable()]);
-          return pmapVec(xaAirParRtLowerCompileChunk, tasks);
+          if ((nworkers === 1n)) {
+            return [xaAirParRtLowerCompileChunk(al_at(tasks, 0n))];
+          } else {
+            return pmapVec(xaAirParRtLowerCompileChunk, tasks);
+          }
         })()
     );
     const pos0 = head(sst0);
@@ -2736,6 +2744,26 @@ function xaM4bCollectStubVas(ir: unknown, tbl1: unknown, seen: unknown, acc: unk
   }
 }
 
+/** Reconstruct the shaken x86-64 trampoline bitmask directly from `cli-main-p` and defined stub labels in `tbl`. */
+// local
+function xaM4bPinTrampMask(cliMainP: unknown, tbl: unknown): unknown {
+  const m0 = (al_truthy(cliMainP) ? 1n : 0n);
+  const m1 = (numberp(xaLblGetVal("rt_gc_entry", tbl)) ? (m0 | 2n) : m0);
+  const hasTry = numberp(xaLblGetVal("rt_b_xa_try", tbl));
+  const m2 = (al_truthy(hasTry) ? (m1 | 4n) : (numberp(xaLblGetVal("rt_catch_barrier", tbl)) ? (m1 | 1024n) : m1));
+  const m3 = (numberp(xaLblGetVal("rt_clone_thread", tbl)) ? (m2 | 8n) : m2);
+  const m4 = (numberp(xaLblGetVal("rt_sb_catch", tbl)) ? (m3 | 16n) : m3);
+  const m5 = (numberp(xaLblGetVal("rt_tail_guard", tbl)) ? (m4 | 32n) : m4);
+  const m6 = (numberp(xaLblGetVal("rt_call_clo_vec", tbl)) ? (m5 | 64n) : m5);
+  const m7 = (numberp(xaLblGetVal("m4b_parse_cli_dashdash", tbl)) ? (m6 | 128n) : m6);
+  const m8 = (numberp(xaLblGetVal("rt_sb_longjmp", tbl)) ? (m7 | 256n) : m7);
+  if (numberp(xaLblGetVal("rt_crc32c_hw", tbl))) {
+    return (m8 | 512n);
+  } else {
+    return m8;
+  }
+}
+
 /**
  * Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
  * and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
@@ -2743,7 +2771,7 @@ function xaM4bCollectStubVas(ir: unknown, tbl1: unknown, seen: unknown, acc: unk
 // local
 function xaM4bPinStubs(cliMainP: unknown, rtItems: unknown, tbl: unknown, vbase: unknown, refM: unknown): unknown {
   const rtKept = xaM4bRtKeptMap(rtItems, new Map());
-  const trampIr = xaAirM4bTrampolineIrOpts(cliMainP);
+  const trampIr = xaAirM4bTrampolineIrMask(xaM4bPinTrampMask(cliMainP, tbl));
   const stubIr = xaAirM4bNonjitStubsIr(rtKept);
   const code0 = xaElfCodeOff();
   const sst0 = [code0, new Map(), null];
@@ -2910,7 +2938,7 @@ export function xaM4bVerifyGrounding(req: unknown): unknown {
   const initArgs = nth(8n, req);
   const o2P = nth(0n, opts);
   const cliMainP = nth(1n, opts);
-  const coreRoots = xaAirRtShakeCoreRoots();
+  const coreRoots = xaAirRtCompactCoreRoots();
   const errRoots = xaAirM4bTmplErrRoots(coreRoots, null);
   const fpreNames = mapKeys(xaBeX64FpxUserTable());
   const tbl = xaM4bLblPairsToTbl(lblPairs, new Map());

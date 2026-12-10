@@ -5528,6 +5528,54 @@ func xaAirRtCoreVecIoPart3() any {
 			[]any{alSym("val")},
 			[]any{alSym("tailcall"), "rt_print_fd", 2, alSym("argc"), alSym("argv")},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_b_print_str",
+			[]any{[]any{alSym("s"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("caps-mask")}, 1}, 0},
+				},
+				[]any{alSym("call-void"), "rt_sb_cap_err"},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("s")}, 7}, 2},
+				[]any{alSym("call-void"), "rt_err_type"},
+			},
+			[]any{alSym("call-void"), "rt_write_cstr", 1, alSym("s")},
+			[]any{alSym("call-void"), "rt_write_cstr", 1, []any{alSym("data"), "rt_d_nl"}},
+			[]any{alSym("ret"), alSym("s")},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_print_err_str",
+			[]any{[]any{alSym("s"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("and"),
+					[]any{alSym("=="), []any{alSym("tc-load"), alSym("sandbox")}, 2},
+					[]any{alSym("=="), []any{alSym("and"), []any{alSym("tc-load"), alSym("caps-mask")}, 1}, 0},
+				},
+				[]any{alSym("call-void"), "rt_sb_cap_err"},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("and"), []any{alSym("val->i64"), alSym("s")}, 7}, 2},
+				[]any{alSym("call-void"), "rt_err_type"},
+			},
+			[]any{alSym("call-void"), "rt_write_cstr", 2, alSym("s")},
+			[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_nl"}},
+			[]any{alSym("ret"), alSym("s")},
+		},
 	}
 }
 
@@ -6280,6 +6328,23 @@ func xaAirRtCoreVecIoPart5() any {
 				[]any{
 					alSym("if"),
 					[]any{alSym("!="), alSym("json_flag"), 0},
+					[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_profj_end"}},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_print_profile_empty",
+			[]any{[]any{alSym("json_flag"), alSym("i64")}},
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), alSym("json_flag"), 0},
+				[]any{
+					alSym("progn"),
+					[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_profj_hdr"}},
 					[]any{alSym("call-void"), "rt_write_cstr", 2, []any{alSym("data"), "rt_d_profj_end"}},
 				},
 			},

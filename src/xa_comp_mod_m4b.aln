@@ -516,12 +516,77 @@
         "rt_prim_oob" "rt_sb_stack_err" "rt_alloc" "rt_alloc_slow" "rt_rem_slot"
         "rt_cli_env_telemetry" "rt_print_profile"))
 
+;; Minimal startup roots for compact shaken static ELFs (`dd-p` adds `m4b_parse_cli_dashdash` deps when `cli-args` is live).
+(def xa-air-m4b-static-rt-roots-compact (dd-p)
+  (let ((base (list "rt_intern_buf" "rt_freeze_const_globals" "rt_sigaction_ign_pipe" "rt_init_main_stk"
+                    "rt_w1s_init_heap" "rt_find_export" "rt_write_cstr" "rt_write_all"
+                    "rt_cli_env_telemetry" "rt_print_profile" "rt_fatal_str" "rt_call_clo")))
+    (if dd-p (cons "rt_w1s_str_from_cstr" (cons "rt_b_cons" base)) base)))
+
 ;; Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling.
 (def xa-air-m4b-generic-cli-roots ()
-  (list "rt_b_format_sexp" "rt_b_string_to_number" "rt_b_number_to_string" "rt_cstr_to_num"
-        "rt_b_parse_lisp" "rt_cli_args_list" "rt_b_car" "rt_apply_list" "rt_w2s_cstr_len"
+  (list "rt_cstr_to_num" "rt_b_parse_lisp" "rt_cli_args_list" "rt_apply_list"
+        "rt_w1s_str_from_cstr" "rt_b_cons" "rt_b_reverse"
         "rt_cli_file_arg" "rt_cli_aln_file_arg" "rt_cli_aln_manifest" "rt_cli_validate_flags"
         "rt_cli_run_repl" "rt_cli_run_comp_daemon" "rt_cli_emit_result"))
+
+;; Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+(def- xa-air-m4b-exports-arity-loop (names cmod funs mode)
+  (if (null names)
+    (eq mode 'zero)
+    (let ((nm (car names)))
+      (if (not (xa-air-m4b-export-p cmod nm))
+        (xa-air-m4b-exports-arity-loop (cdr names) cmod funs mode)
+        (let* ((rec (xa-sb-get-val nm funs))
+               (ar (if (pairp rec) (nth 1 rec) -1)))
+          (cond
+            ((eq mode 'zero)
+             (if (and (numberp ar) (fx= ar 0))
+               (xa-air-m4b-exports-arity-loop (cdr names) cmod funs mode)
+               nil))
+            ((and (numberp ar) (or (fx= ar 2) (fx= ar -1))) t)
+            (t (xa-air-m4b-exports-arity-loop (cdr names) cmod funs mode))))))))
+
+;; True when every exported function in `cmod` has fixed arity 0 (so CLI argument flags cannot invoke any export).
+(def xa-air-m4b-exports-all-zero-p (cmod)
+  (and (not (null cmod)) (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) 'zero)))
+
+;; True when at least one exported function in `cmod` can serve as a 2-arg `--repl-step` handler (arity 2 or variadic).
+(def xa-air-m4b-exports-has-repl-step-p (cmod)
+  (and (not (null cmod)) (xa-air-m4b-exports-arity-loop (xa-cmod-xcmfunord cmod) cmod (xa-cmod-xcmfuns cmod) 'repl)))
+
+;; Compute the shaken x86-64 trampoline bitmask from `cli-main-p`, kept runtime set `rt-kept`, `u-refs`, and `bclo-refs0`.
+(def xa-air-m4b-tramp-mask-from-kept (cli-main-p rt-kept u-refs bclo-refs0)
+  (let* ((m0 (if cli-main-p 1 0))
+         (m1 (if (xa-sb-has-p "rt_gc_run" rt-kept) (fxor m0 2) m0))
+         (try-p (or (xa-sb-has-p "rt_b_xa_try" rt-kept) (xa-air-rt-refs-use-try-p u-refs)
+                    (xa-sb-has-p "rt_w2p_try_fresh_arena" rt-kept)
+                    (xa-sb-has-p "rt_w2p_exec_future_inline_try" rt-kept)))
+         (catch-p (and (not try-p)
+                       (or (xa-sb-has-p "rt_catch_barrier" rt-kept) (xa-sb-has-p "rt_unwind_return" rt-kept)
+                           (xa-sb-has-p "rt_bad_ret" rt-kept) (xa-sb-has-p "rt_w2p_call_clo_barrier" rt-kept)
+                           (xa-air-rt-in-list-p "rt_catch_barrier" u-refs)
+                           (xa-air-rt-in-list-p "rt_unwind_return" u-refs))))
+         (m2 (cond (try-p (fxor m1 4)) (catch-p (fxor m1 1024)) (t m1)))
+         (m3 (if (or (xa-sb-has-p "rt_clone_thread" rt-kept) (xa-sb-has-p "rt_pal_spawn_thread" rt-kept)
+                     (xa-sb-has-p "rt_pal_thread_spawn" rt-kept))
+               (fxor m2 8) m2))
+         (m4 (if (or (xa-sb-has-p "rt_tail_guard" rt-kept) (xa-sb-has-p "rt_tail_guard_chk" rt-kept)
+                     (xa-air-rt-in-list-p "rt_tail_guard" u-refs))
+               (fxor m3 32) m3))
+         (m5 (if (or (xa-sb-has-p "rt_call_clo_vec" rt-kept) (xa-sb-has-p "rt_b_apply" rt-kept)
+                     (xa-sb-has-p "rt_w1s_apply" rt-kept) (xa-sb-has-p "rt_apply_list" rt-kept)
+                     (xa-sb-has-p "rt_apply_list_plain" rt-kept) (xa-sb-has-p "rt_w2p_task_vec_entry" rt-kept)
+                     (xa-sb-has-p "rt_call_clo_task_vec" rt-kept))
+               (fxor m4 64) m4))
+         (m6 (if (or (xa-sb-has-p "rt_b_cli_args" rt-kept) (xa-air-rt-in-list-p "rt_b_cli_args" u-refs)
+                     (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs0))
+               (fxor m5 128) m5))
+         (sblj-p (or try-p (xa-sb-has-p "rt_fatal_str" rt-kept) (xa-sb-has-p "rt_b_error" rt-kept)
+                     (xa-sb-has-p "rt_w2s_error_uncaught" rt-kept) (xa-sb-has-p "rt_sb_longjmp" rt-kept)
+                     (xa-sb-has-p "rt_jit_invoke_tramp" rt-kept) (xa-sb-has-p "rt_w2p_actor_catch" rt-kept)))
+         (m7 (if sblj-p (fxor m6 256) m6)))
+    (if (or (xa-sb-has-p "rt_crc32c_raw" rt-kept) (xa-sb-has-p "rt_crc32c_hw" rt-kept)) (fxor m7 512) m7)))
 
 ;; Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
 (def xa-air-m4b-export-p (cmod nm)
@@ -1562,27 +1627,33 @@
     (if (xa-air-m4b-tmpl-have-p)
       (xa-comp-rt-full-fast)
       (xa-air-rt-full-raw-and-lbl-map))
-    (let* ((er0 (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil))
-           ;; Non-compact callers (e.g. ACR) compile user code after RT selection and pass `has-quos-p = nil`;
-           ;; keep the three classic init roots so deferred bigint/f64/wide-vec lowering always resolves.
-           (er1 (if compact-p
-                  er0
-                  (cons "rt_cstr_to_num" (cons "rt_b_f64" (cons "rt_w2p_alloc_vec_nil" er0)))))
-           ;; `has-quos-p` is either an exact list of needed init/quote roots, `nil`, or legacy `t`.
-           (extra-roots (cond
-                          ((pairp has-quos-p) (xa-rev-prepend has-quos-p er1))
-                          ((null has-quos-p) er1)
-                          (t
-                           (cons "rt_w2s_qs_prefault"
-                             (cons "rt_w2s_qs_pf_kick"
-                               (cons "rt_w2p_alloc_vec_nil"
-                                 (cons "rt_b_cons" (cons "rt_b_map_from_pairs"
-                                                     (cons "rt_b_f64" (cons "rt_cstr_to_num" er1))))))))))
-           (roots (if (xa-air-m4b-main-export-p cmod0b)
-                    extra-roots
-                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 extra-roots compact-p)))
+    (let* ((cli-main-p (xa-air-m4b-main-export-p cmod0b))
+           (dd-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-refs) (xa-air-rt-in-list-p "rt_clo_cli_args" bclo-refs0)))
+           (bclo-fns (xa-air-m4b-bclo-target-fns bclo-refs0 bclo-tbl nil))
+           (init-q (xa-air-rt-scan-quos-roots (xa-cmod-xcmquos cmod0b) t
+                     (if (null (xa-cmod-xcmbigord cmod0b)) nil (list "rt_cstr_to_num"))))
+           (q-extra (cond
+                      ((pairp has-quos-p) has-quos-p)
+                      ((null has-quos-p) nil)
+                      (t (list "rt_w2s_qs_prefault" "rt_w2s_qs_pf_kick" "rt_w2p_alloc_vec_nil"
+                               "rt_b_cons" "rt_b_map_from_pairs" "rt_b_f64" "rt_cstr_to_num"))))
+           (u-all (xa-append-fast bclo-fns (xa-append-fast init-q q-extra)))
+           (er0 (if compact-p
+                  (let* ((sb (xa-air-m4b-static-rt-roots-compact dd-p))
+                         (s1 (if cli-main-p sb (xa-rev-prepend (xa-air-m4b-generic-cli-roots) sb))))
+                    (xa-rev-prepend u-all s1))
+                  (xa-rev-prepend q-extra
+                    (cons "rt_cstr_to_num" (cons "rt_b_f64" (cons "rt_w2p_alloc_vec_nil"
+                      (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil)))))))
+           (roots (if cli-main-p
+                    er0
+                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 er0 compact-p)))
            (daemon-p (xa-air-m4b-daemon-export-p cmod0b))
-           (alts (if compact-p (xa-air-rt-compact-elf-alts u-refs roots daemon-p) nil))
+           (all-zero-p (and (not cli-main-p) (xa-air-m4b-exports-all-zero-p cmod0b)))
+           (has-repl-p (and (not cli-main-p) (xa-air-m4b-exports-has-repl-step-p cmod0b)))
+           (alts (if compact-p
+                   (xa-air-rt-compact-elf-alts-ext u-refs u-all roots daemon-p cmod0b cli-main-p all-zero-p has-repl-p)
+                   nil))
            (par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p roots)))
            (link-mode (if compact-p (cons 'compact alts) t))
            (fast (if (or (null index) (xa-cmod-sandbox-p cmod0b))
@@ -1591,13 +1662,11 @@
       (if (not (null fast))
         fast
         (let* ((r1 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs roots link-mode index))
-               (nm1 (xa-air-rt-rform-names-map (nth 1 r1) (map))))
-          (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" nm1)
-                   (not (xa-sb-has-p "rt_sandbox_worker_main" nm1)))
-            (let ((r2 (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) link-mode
-                        index)))
-              (xa-append-fast r2 (list (xa-air-rt-rform-names-map (nth 1 r2) (map)))))
-            (xa-append-fast r1 (list nm1))))))))
+               (v1 (nth 4 r1)))
+          (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" v1)
+                   (not (xa-sb-has-p "rt_sandbox_worker_main" v1)))
+            (xa-air-rt-shaken-raw-from-refs-opts "x86-64" u-refs (cons "rt_sandbox_worker_main" roots) link-mode index)
+            r1))))))
 
 ;; Template-only runtime selection for a static x86-64 compile with explicit compact alias list `alts`.
 (def- xa-air-m4b-select-rt-tmpl-alts (index u-refs roots bclo-tbl prep compact-p alts par-p)
@@ -1606,10 +1675,11 @@
       nil
       (let* ((rnames (car li))
              (recs (nth 2 li))
-             (wl0 (xa-air-m4b-tmpl-err-roots rnames
-                    (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend roots u-refs))))
-             ;; Reuse the wave preparation's pre-closed static roots only when its compact/no-par assumptions match.
-             (seed (if (and (not (null prep)) (not (null (at prep 4))) (eq compact-p (at prep 7)) (not par-p))
+             (wl0 (if compact-p
+                    (xa-rev-prepend (xa-air-rt-compact-core-roots) (xa-rev-prepend roots u-refs))
+                    (xa-air-m4b-tmpl-err-roots rnames
+                      (xa-rev-prepend (xa-air-rt-shake-core-roots) (xa-rev-prepend roots u-refs)))))
+             (seed (if (and (not compact-p) (not (null prep)) (not (null (at prep 4))) (eq compact-p (at prep 7)) (not par-p))
                      (at prep 4)
                      (map)))
              (v0 (xa-air-m4b-tmpl-reach wl0 seed recs (cadr li) bclo-tbl index))
@@ -1619,7 +1689,7 @@
                    v0))
              (kept (if (null v1) nil (xa-air-m4b-tmpl-kept rnames v1 recs nil))))
         (cond
-          ((< (xa-list-len kept) 48) nil)
+          ((< (xa-list-len kept) 2) nil)
           ((null prep)
            (let ((pal (xa-air-rt-pal-data)))
              (list (xa-air-rt-live-data-forms (xa-air-rt-full-data-forms-pal pal) (xa-air-m4b-static-pal-labels pal) v1 nil)
@@ -1652,10 +1722,11 @@
          (rt-fn-lbl-map (nth 3 raw))
          (rt-kept (if uses-jit-p nil (nth 4 raw)))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0b)))
-         (sst1a (if (and (not (null prep)) (not jit-note-p) (equal cli-main-p (at prep 6)))
-                  (at prep 0)
-                  (xa-stream-add-ir (xa-air-m4b-trampoline-ir-opts cli-main-p) 4194304
-                    (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil))))
+         (tramp-ir (if (and compact-p (not uses-jit-p))
+                     (xa-air-m4b-trampoline-ir-mask (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0))
+                     (xa-air-m4b-trampoline-ir-opts cli-main-p)))
+         (sst1a (xa-stream-add-ir tramp-ir 4194304
+                  (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil)))
          (sst1 (if uses-jit-p
                  (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
                  (let ((stubs (xa-air-m4b-nonjit-stubs-ir rt-kept)))
@@ -1748,7 +1819,7 @@
                         (lfuncs (car mpr))
                         (mod-data (cdr mpr))
                         (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
-                        (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
+                        (cmod0b (xa-air-preintern-data-loop mod-data (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0)))
                         (data-map (xa-air-build-data-map-loop mod-data (map)))
                         (lmod (xa-air-mk-mod "module" mod-data lfuncs (list "target-independent"))))
                    (list fn-lbl-map cmod0b data-map lmod))))
@@ -1759,7 +1830,7 @@
                     (lmod (xa-air-opt-compile-hmod nil hmod))
                     (lfuncs (xa-air-mod-funcs lmod))
                     (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
-                    (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0)))
+                    (cmod0b (xa-air-preintern-data-loop mod-data (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))))
                (list fn-lbl-map cmod0b data-map lmod))))
          (fn-lbl-map (nth 0 res-pr))
          (cmod0b (nth 1 res-pr))
@@ -2639,7 +2710,7 @@
          (lmod0 (xa-air-opt-compile-hmod-opts nil hmod1 (or inline-p no-inl)))
          (lfuncs0 (xa-air-mod-funcs lmod0))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs0 fn-lbl-map0 0))
-         (cmod0b (xa-air-emit-lam-clos lfuncs0 fn-lbl-map top-fn cmod0))
+         (cmod0b (xa-air-preintern-data-loop mod-data (xa-air-emit-lam-clos lfuncs0 fn-lbl-map top-fn cmod0)))
          (lmod (if (null prof)
                  lmod0
                  (xa-air-mk-mod (xa-air-mod-name lmod0) (xa-air-mod-data lmod0)
@@ -2785,7 +2856,7 @@
          (lmod (xa-air-opt-compile-hmod nil hmod))
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
-         (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
+         (cmod0b (xa-air-preintern-data-loop mod-data (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0)))
          (_verify (xa-air-m4b-verify-user lmod))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0b))
          (bclo-tbl (xa-air-rt-bclo-table))
@@ -2794,7 +2865,7 @@
          (q-roots (xa-air-m4b-mod-init-roots lfuncs mod-data))
          (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 q-roots bclo-tbl index nil t))
          (cli-main-p (xa-air-m4b-main-export-p cmod0b))
-         (tramp-ir (xa-air-m4b-trampoline-ir-opts cli-main-p))
+         (tramp-ir (xa-air-m4b-trampoline-ir-mask (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0)))
          (stub-ir (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
          (sst1a (xa-stream-add-ir tramp-ir 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (sst1 (if (null stub-ir) sst1a (xa-stream-add-ir stub-ir 4194304 sst1a)))
@@ -2828,9 +2899,10 @@
          (tbl3 (at parts 1))
          (fpre (xa-be-x64-fpx-user-table))
          (raw-items (xa-m4b-img-collect-items tramp-ir stub-ir (nth 4 raw) lfuncs fn-lbl-map fpre tbl3 (fx+ 4194304 (at parts 2))))
-         (err-roots (xa-air-m4b-tmpl-err-roots (xa-air-rt-shake-core-roots) nil))
+         (core-roots (xa-air-rt-compact-core-roots))
+         (err-roots (xa-air-m4b-tmpl-err-roots core-roots nil))
          (ctx (vec 'rt-air-ctx elf-bytes tbl3 (at parts 2) (at parts 3) (at parts 4) (at parts 5)
-                bclo-refs-f nil rtdata udata bsssize raw-items (xa-air-rt-shake-core-roots) err-roots nil (nth 2 sstf) user-irs init-args))
+                bclo-refs-f nil rtdata udata bsssize raw-items core-roots err-roots nil (nth 2 sstf) user-irs init-args))
          (smir (xa-m4b-fmt-user-mir-irs user-irs lfuncs fn-lbl-map jtbl-m (xa-cmod-xcmdata modf) (cons "(\n" nil)))
          (dump (xa-cat5
                  (xa-cat5 "(" (xa-be-x64-mir-dump-root) (if o2 " \"air-m4b-o2\"" " \"air-m4b\"")

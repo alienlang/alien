@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1200,17 +1200,21 @@ func xaCompRtBuildTmplTasks(bmap any, k any, nworkers any, id0 any, idStep any, 
 // Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modData any, fnLblMap any, dataMap any, cmod any, sst0 any, tmpl any) any {
 	n := xaListLen(rforms)
-	if ((n >= 48) && (xaCmodSandboxP(cmod) == nil)) {
+	if ((n >= 1) && (xaCmodSandboxP(cmod) == nil)) {
 		cmodp := xaAirPreinternDataLoop(modData, cmod)
 		cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
-		nworkers := 8
+		nworkers := func() any { if (n >= 48) { return 8 }; return 1 }()
 		id0 := xaCmodXcmid(cmodp)
 		starts := xaCompRtTmplStarts(rforms, tmpl, cmodp, nil)
 		resVec := func() any {
 			if (!(starts == nil)) {
 				bmap := xaAirRrDealLoop(starts, 0, nworkers, map[any]any{})
 				tasks := xaCompRtBuildTmplTasks(bmap, 0, nworkers, id0, 10000000, cmodw, tmpl, (!(bcloTbl == nil)), nil)
-				return pmapVec(xaCompRtParTmplChunk, tasks)
+				if (nworkers == 1) {
+					return []any{xaCompRtParTmplChunk(alAt(tasks, 0))}
+				} else {
+					return pmapVec(xaCompRtParTmplChunk, tasks)
+				}
 			} else {
 				fullForms := xaAirRtFullMergedForms()
 				sigs1 := func() any { if (sigs == nil) { return xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) }; return sigs }()
@@ -1227,7 +1231,11 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 					sigs1,
 					[]any{targetS, bcloTbl, tmpl, xaAirRtFpreTable()},
 				)
-				return pmapVec(xaAirParRtLowerCompileChunk, tasks)
+				if (nworkers == 1) {
+					return []any{xaAirParRtLowerCompileChunk(alAt(tasks, 0))}
+				} else {
+					return pmapVec(xaAirParRtLowerCompileChunk, tasks)
+				}
 			}
 		}()
 		pos0 := alHead(sst0)
@@ -3302,12 +3310,40 @@ func xaM4bCollectStubVas(ir any, tbl1 any, seen any, acc any) any {
 	}
 }
 
+// Reconstruct the shaken x86-64 trampoline bitmask directly from `cli-main-p` and defined stub labels in `tbl`.
+// local
+func xaM4bPinTrampMask(cliMainP any, tbl any) any {
+	m0 := func() any { if alTruthy(cliMainP) { return 1 }; return 0 }()
+	m1 := func() any { if numberp(xaLblGetVal("rt_gc_entry", tbl)) { return (m0 | 2) }; return m0 }()
+	hasTry := numberp(xaLblGetVal("rt_b_xa_try", tbl))
+	m2 := func() any {
+		if alTruthy(hasTry) {
+			return (m1 | 4)
+		} else if numberp(xaLblGetVal("rt_catch_barrier", tbl)) {
+			return (m1 | 1024)
+		} else {
+			return m1
+		}
+	}()
+	m3 := func() any { if numberp(xaLblGetVal("rt_clone_thread", tbl)) { return (m2 | 8) }; return m2 }()
+	m4 := func() any { if numberp(xaLblGetVal("rt_sb_catch", tbl)) { return (m3 | 16) }; return m3 }()
+	m5 := func() any { if numberp(xaLblGetVal("rt_tail_guard", tbl)) { return (m4 | 32) }; return m4 }()
+	m6 := func() any { if numberp(xaLblGetVal("rt_call_clo_vec", tbl)) { return (m5 | 64) }; return m5 }()
+	m7 := func() any { if numberp(xaLblGetVal("m4b_parse_cli_dashdash", tbl)) { return (m6 | 128) }; return m6 }()
+	m8 := func() any { if numberp(xaLblGetVal("rt_sb_longjmp", tbl)) { return (m7 | 256) }; return m7 }()
+	if numberp(xaLblGetVal("rt_crc32c_hw", tbl)) {
+		return (m8 | 512)
+	} else {
+		return m8
+	}
+}
+
 // Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 // and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 // local
 func xaM4bPinStubs(cliMainP any, rtItems any, tbl any, vbase any, refM any) any {
 	rtKept := xaM4bRtKeptMap(rtItems, map[any]any{})
-	trampIr := xaAirM4bTrampolineIrOpts(cliMainP)
+	trampIr := xaAirM4bTrampolineIrMask(xaM4bPinTrampMask(cliMainP, tbl))
 	stubIr := xaAirM4bNonjitStubsIr(rtKept)
 	code0 := xaElfCodeOff()
 	sst0 := []any{code0, map[any]any{}, nil}
@@ -3467,7 +3503,7 @@ func xaM4bVerifyGrounding(req any) any {
 	initArgs := nth(8, req)
 	o2P := nth(0, opts)
 	cliMainP := nth(1, opts)
-	coreRoots := xaAirRtShakeCoreRoots()
+	coreRoots := xaAirRtCompactCoreRoots()
 	errRoots := xaAirM4bTmplErrRoots(coreRoots, nil)
 	fpreNames := mapKeys(xaBeX64FpxUserTable())
 	tbl := xaM4bLblPairsToTbl(lblPairs, map[any]any{})

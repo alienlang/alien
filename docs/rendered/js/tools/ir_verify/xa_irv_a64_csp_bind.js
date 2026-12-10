@@ -1627,6 +1627,8 @@ function xavA64CspRtValRetP(sym_2) {
         "rt_b_pmap_vec",
         "rt_b_print",
         "rt_b_print_err",
+        "rt_b_print_str",
+        "rt_b_print_err_str",
         "rt_b_proc_read_line",
         "rt_b_proc_spawn",
         "rt_b_proc_wait",

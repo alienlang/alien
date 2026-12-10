@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 8 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 8 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -885,17 +885,21 @@ pub fn xa_comp_rt_build_tmpl_tasks(bmap: Val, k: Val, nworkers: Val, id0: Val, i
 /// Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_tbl: Val, mod_data: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, sst0: Val, tmpl: Val) -> Val {
     let n = xa_list_len(rforms);
-    if ((n >= 48) && xa_cmod_sandbox_p(cmod).is_none()) {
+    if ((n >= 1) && xa_cmod_sandbox_p(cmod).is_none()) {
         let cmodp = xa_air_preintern_data_loop(mod_data, cmod);
         let cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
-        let nworkers = 8;
+        let nworkers = (if (n >= 48) { 8 } else { 1 });
         let id0 = xa_cmod_xcmid(cmodp);
         let starts = xa_comp_rt_tmpl_starts(rforms, tmpl, cmodp, None);
         let res_vec = if (!starts.is_none()) {
             {
                 let bmap = xa_air_rr_deal_loop(starts, 0, nworkers, HashMap::new());
                 let tasks = xa_comp_rt_build_tmpl_tasks(bmap, 0, nworkers, id0, 10000000, cmodw, tmpl, (!bclo_tbl.is_none()), None);
-                pmap_vec(xa_comp_rt_par_tmpl_chunk, tasks)
+                if (nworkers == 1) {
+                    vec![xa_comp_rt_par_tmpl_chunk(al_at(tasks, 0))]
+                } else {
+                    pmap_vec(xa_comp_rt_par_tmpl_chunk, tasks)
+                }
             }
         } else {
             {
@@ -916,7 +920,11 @@ pub fn xa_air_par_lower_compile_rt(rforms: Val, target_s: Val, sigs: Val, bclo_t
                     data_map
                 };
                 let tasks = xa_air_split_chunks_rr(xa_air_rt_named_forms(rforms), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, vec![target_s, bclo_tbl, tmpl, xa_air_rt_fpre_table()]);
-                pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
+                if (nworkers == 1) {
+                    vec![xa_air_par_rt_lower_compile_chunk(al_at(tasks, 0))]
+                } else {
+                    pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
+                }
             }
         };
         let pos0 = head(sst0);
@@ -2699,12 +2707,32 @@ fn xa_m4b_collect_stub_vas(ir: Val, tbl1: Val, seen: Val, acc: Val) -> Val {
     }
 }
 
+/// Reconstruct the shaken x86-64 trampoline bitmask directly from `cli-main-p` and defined stub labels in `tbl`.
+// local
+fn xa_m4b_pin_tramp_mask(cli_main_p: Val, tbl: Val) -> Val {
+    let m0 = (if al_truthy(&(cli_main_p)) { 1 } else { 0 });
+    let m1 = (if numberp(xa_lbl_get_val("rt_gc_entry", tbl)) { (m0 | 2) } else { m0 });
+    let has_try = numberp(xa_lbl_get_val("rt_b_xa_try", tbl));
+    let m2 = (if al_truthy(&(has_try)) { (m1 | 4) } else { (if numberp(xa_lbl_get_val("rt_catch_barrier", tbl)) { (m1 | 1024) } else { m1 }) });
+    let m3 = (if numberp(xa_lbl_get_val("rt_clone_thread", tbl)) { (m2 | 8) } else { m2 });
+    let m4 = (if numberp(xa_lbl_get_val("rt_sb_catch", tbl)) { (m3 | 16) } else { m3 });
+    let m5 = (if numberp(xa_lbl_get_val("rt_tail_guard", tbl)) { (m4 | 32) } else { m4 });
+    let m6 = (if numberp(xa_lbl_get_val("rt_call_clo_vec", tbl)) { (m5 | 64) } else { m5 });
+    let m7 = (if numberp(xa_lbl_get_val("m4b_parse_cli_dashdash", tbl)) { (m6 | 128) } else { m6 });
+    let m8 = (if numberp(xa_lbl_get_val("rt_sb_longjmp", tbl)) { (m7 | 256) } else { m7 });
+    if numberp(xa_lbl_get_val("rt_crc32c_hw", tbl)) {
+        (m8 | 512)
+    } else {
+        m8
+    }
+}
+
 /// Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 /// and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 // local
 fn xa_m4b_pin_stubs(cli_main_p: Val, rt_items: Val, tbl: Val, vbase: Val, ref_m: Val) -> Val {
     let rt_kept = xa_m4b_rt_kept_map(rt_items, HashMap::new());
-    let tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p);
+    let tramp_ir = xa_air_m4b_trampoline_ir_mask(xa_m4b_pin_tramp_mask(cli_main_p, tbl));
     let stub_ir = xa_air_m4b_nonjit_stubs_ir(rt_kept);
     let code0 = xa_elf_code_off();
     let sst0 = vec![code0, HashMap::new(), None];
@@ -2864,7 +2892,7 @@ pub fn xa_m4b_verify_grounding(req: Val) -> Val {
     let init_args = nth(8, req);
     let o2_p = nth(0, opts);
     let cli_main_p = nth(1, opts);
-    let core_roots = xa_air_rt_shake_core_roots();
+    let core_roots = xa_air_rt_compact_core_roots();
     let err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None);
     let fpre_names = map_keys(xa_be_x64_fpx_user_table());
     let tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, HashMap::new());

@@ -7228,6 +7228,35 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_14() -> Val {
                 vec![sym("call-void"), "rt_w2p_sym_young_clear"],
                 vec![sym("ret"), 1]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_freeze_soft_init",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_const_frozen"]], 0],
+                    0
+                ],
+                vec![sym("ret")]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("call"), "rt_w1s_promote_init_prefix"], 0],
+                vec![
+                    sym("store"),
+                    sym("i64"),
+                    vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_const_frozen"]],
+                    0,
+                    1
+                ]
+            ],
+            vec![sym("ret")]
         ]
     ]
 }

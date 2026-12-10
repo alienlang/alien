@@ -484,8 +484,9 @@
             ((and (not (null canon)) (xa-sb-has-p key visited))
              (xa-air-m4b-tmpl-reach rest visited recs als bclo-tbl index))
             ((null start)
-             (let ((clo (if (string-eq-at key 0 "rt_clo_") (xa-sb-get-val key bclo-tbl) nil)))
-               (xa-air-m4b-tmpl-reach (if (null clo) rest (cons (car clo) rest)) (xa-sb-put key t visited)
+             (let* ((clo (if (string-eq-at key 0 "rt_clo_") (xa-sb-get-val key bclo-tbl) nil))
+                    (rest1 (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
+               (xa-air-m4b-tmpl-reach rest1 (xa-sb-put key t visited)
                  recs als bclo-tbl index)))
             (t
              (let ((deps (xa-air-m4b-tmpl-start-deps index start rest)))

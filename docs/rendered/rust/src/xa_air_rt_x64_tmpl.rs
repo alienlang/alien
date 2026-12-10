@@ -685,7 +685,8 @@ pub fn xa_air_m4b_tmpl_reach(wl: Val, visited: Val, recs: Val, als: Val, bclo_tb
                 } else {
                     None
                 };
-                xa_air_m4b_tmpl_reach((if clo.is_none() { rest } else { cons(head(clo), rest) }), xa_sb_put(key, true, visited), recs, als, bclo_tbl, index)
+                let rest1 = (if clo.is_none() { xa_air_rt_tramp_deps(key, rest) } else { cons(head(clo), rest) });
+                xa_air_m4b_tmpl_reach(rest1, xa_sb_put(key, true, visited), recs, als, bclo_tbl, index)
             } else {
                 let deps = xa_air_m4b_tmpl_start_deps(index, start, rest);
                 if deps.is_none() {

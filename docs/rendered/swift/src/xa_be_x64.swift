@@ -701,6 +701,8 @@ func xaBeX64RtFixedArityBHi(_ rtName: Any?, _ c5: Any?) -> Any? {
             rtName == "rt_b_pidp" ||
             rtName == "rt_b_parse_lisp" ||
             rtName == "rt_b_par_run" ||
+            rtName == "rt_b_print_str" ||
+            rtName == "rt_b_print_err_str" ||
             rtName == "rt_b_proc_spawn" ||
             rtName == "rt_b_proc_read_line" ||
             rtName == "rt_b_proc_wait") {

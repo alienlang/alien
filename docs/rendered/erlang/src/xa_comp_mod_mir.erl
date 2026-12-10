@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 144 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 8 effectful]
 -module(alien_mod).
 -export([xa_air_lean_code_loop/5, xa_air_lean_concat_rev/2, xa_air_lean_label_sets/3, xa_air_lean_str_ops/2, xa_air_lean_seed_ext/4, xa_dump_air_lean_core/2, xa_dump_air_lean_to/2, xa_dump_air_lean_o2_to/2, xa_air_compile_fns_tgt_loop/7, xa_air_compile_fns_loop/6, xa_air_par_compile_chunk_loop/10, xa_air_par_compile_chunk/1, xa_air_rr_deal_loop/4, xa_air_rr_build_chunks_loop/11, xa_air_split_chunks_rr/9, xa_air_strip_cmod_worker/2, xa_air_par_compile_fns/7, xa_air_par_rt_compile_one/8, xa_air_par_rt_lower_compile_loop/12, xa_air_par_rt_lower_compile_chunk/1, xa_air_rr_unchunk_loop/5, xa_air_rr_chunk_vecs_loop/3, xa_comp_tmpl_skip_to_sp/3, xa_comp_tmpl_words/4, xa_comp_tmpl_run_tail/5, xa_comp_tmpl_run_direct/6, xa_comp_tmpl_pieces/5, xa_comp_tmpl_shard/6, xa_comp_tmpl_index_loop/7, xa_comp_tmpl_index/1, xa_comp_tmpl_defs/8, xa_comp_tmpl_code/9, xa_comp_tmpl_link_fast/7, xa_comp_rt_reg_entry_key_names/2, xa_comp_rt_reg_alias_keys/2, xa_comp_rt_full_fast_loop/4, xa_comp_rt_full_fast/0, xa_comp_rt_tmpl_starts/4, xa_comp_rt_tmpl_chunk_loop/9, xa_comp_rt_par_tmpl_chunk/1, xa_comp_rt_build_tmpl_tasks/9, xa_air_par_lower_compile_rt/10, xa_air_par_vhl_list/4, xa_air_split_chunks_loop/13, xa_air_par_lower_chunk/1, xa_air_merge_lower_chunks/4, xa_air_top_fn_p/3, xa_air_split_top_fn/5, xa_air_split_top_defs/4, xa_air_compile_top_irs/6, xa_air_stream_irs/2, xa_air_merge_chunk_cmod/2, xa_air_append_chunk_code/3, xa_compile_air_a64_to_elf_full_prof/8, xa_compile_air_a64_to_elf_full/5, xa_compile_air_a64_to_elf_packed/1, xa_compile_air_a64_to_elf_o2/1, xa_compile_air_a64_to_elf/1, xa_air_m4b_data_tstr/3, xa_air_m4b_data_bclos/3, xa_air_m4b_data_z/3, xa_air_m4b_rt_shani_needed_p/1, xa_air_m4b_rt_data_scalars/1, xa_air_m4b_rt_data_cstrs/1, xa_air_m4b_rt_jsym_strs/3, xa_air_m4b_rt_jsym_ents/3, xa_air_m4b_rt_symtab_onto/2, xa_asm_lbl/2, xa_air_m4b_collect_data_lbls/2, xa_air_m4b_collect_codeacc_lbls/2, xa_air_m4b_collect_udata_lbls/2, xa_air_m4b_rt_data_opts/2, xa_air_m4b_rt_data_shaken/3, xa_air_m4b_rt_data_pal/0, xa_air_m4b_rt_data_pal_for/1, xa_m4b_data_objs_from_parts/4, xa_m4b_ir_top_labels/4, xa_m4b_sha256_hex/1, xa_m4b_jtbls_to_map/2, xa_m4b_fmt_user_mir_irs/6, xa_m4b_build_rt_air_v1/1, xa_m4b_apply_zero_stub_lbls/2, xa_m4b_verify_grounding/1]).
 
@@ -1069,11 +1069,14 @@ xa_comp_rt_build_tmpl_tasks(Bmap, K, Nworkers, Id0, IdStep, Cmodw, Tmpl, Collect
 %% Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, DataMap, Cmod, Sst0, Tmpl) ->
     N = xa_list_len(Rforms),
-    case ((N >= 48) andalso al_null(xa_cmod_sandbox_p(Cmod))) of
+    case ((N >= 1) andalso al_null(xa_cmod_sandbox_p(Cmod))) of
         true ->
             Cmodp = xa_air_preintern_data_loop(ModData, Cmod),
             Cmodw = xa_air_strip_cmod_worker(Cmodp, xa_cmod_xcmprof(Cmodp)),
-            Nworkers = 8,
+            Nworkers = case (N >= 48) of
+                true -> 8;
+                false -> 1
+            end,
             Id0 = xa_cmod_xcmid(Cmodp),
             Starts = xa_comp_rt_tmpl_starts(Rforms, Tmpl, Cmodp, nil),
             ResVec = case (not (Starts =:= nil orelse Starts =:= [])) of
@@ -1090,7 +1093,10 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                         (not (BcloTbl =:= nil orelse BcloTbl =:= [])),
                         nil
                     ),
-                    pmap_vec(fun xa_comp_rt_par_tmpl_chunk/1, Tasks);
+                    case (Nworkers =:= 1) of
+                        true -> al_vec([xa_comp_rt_par_tmpl_chunk(al_at(Tasks, 0))]);
+                        false -> pmap_vec(fun xa_comp_rt_par_tmpl_chunk/1, Tasks)
+                    end;
                 false ->
                     FullForms = xa_air_rt_full_merged_forms(),
                     Sigs1 = case (Sigs =:= nil orelse Sigs =:= []) of
@@ -1116,7 +1122,10 @@ xa_air_par_lower_compile_rt(Rforms, TargetS, Sigs, BcloTbl, ModData, FnLblMap, D
                         Sigs1,
                         [TargetS, BcloTbl, Tmpl, xa_air_rt_fpre_table()]
                     ),
-                    pmap_vec(fun xa_air_par_rt_lower_compile_chunk/1, Tasks_1)
+                    case (Nworkers =:= 1) of
+                        true -> al_vec([xa_air_par_rt_lower_compile_chunk(al_at(Tasks_1, 0))]);
+                        false -> pmap_vec(fun xa_air_par_rt_lower_compile_chunk/1, Tasks_1)
+                    end
             end,
             Pos0 = al_car(Sst0),
             Pad0 = xa_align16_pad(Pos0),
@@ -3205,12 +3214,60 @@ xa_m4b_collect_stub_vas(Ir, Tbl1, Seen, Acc) ->
             end
     end.
 
+%% Reconstruct the shaken x86-64 trampoline bitmask directly from `cli-main-p` and defined stub labels in `tbl`.
+% local
+xa_m4b_pin_tramp_mask(CliMainP, Tbl) ->
+    M0 = case al_truthy(CliMainP) of
+        true -> 1;
+        false -> 0
+    end,
+    M1 = case is_number(xa_lbl_get_val("rt_gc_entry", Tbl)) of
+        true -> (M0 bor 2);
+        false -> M0
+    end,
+    HasTry = is_number(xa_lbl_get_val("rt_b_xa_try", Tbl)),
+    M2 = case al_truthy(HasTry) of
+        true -> (M1 bor 4);
+        false -> case is_number(xa_lbl_get_val("rt_catch_barrier", Tbl)) of
+            true -> (M1 bor 1024);
+            false -> M1
+        end
+    end,
+    M3 = case is_number(xa_lbl_get_val("rt_clone_thread", Tbl)) of
+        true -> (M2 bor 8);
+        false -> M2
+    end,
+    M4 = case is_number(xa_lbl_get_val("rt_sb_catch", Tbl)) of
+        true -> (M3 bor 16);
+        false -> M3
+    end,
+    M5 = case is_number(xa_lbl_get_val("rt_tail_guard", Tbl)) of
+        true -> (M4 bor 32);
+        false -> M4
+    end,
+    M6 = case is_number(xa_lbl_get_val("rt_call_clo_vec", Tbl)) of
+        true -> (M5 bor 64);
+        false -> M5
+    end,
+    M7 = case is_number(xa_lbl_get_val("m4b_parse_cli_dashdash", Tbl)) of
+        true -> (M6 bor 128);
+        false -> M6
+    end,
+    M8 = case is_number(xa_lbl_get_val("rt_sb_longjmp", Tbl)) of
+        true -> (M7 bor 256);
+        false -> M7
+    end,
+    case is_number(xa_lbl_get_val("rt_crc32c_hw", Tbl)) of
+        true -> (M8 bor 512);
+        false -> M8
+    end.
+
 %% Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 %% and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 % local
 xa_m4b_pin_stubs(CliMainP, RtItems, Tbl, Vbase, RefM) ->
     RtKept = xa_m4b_rt_kept_map(RtItems, #{}),
-    TrampIr = xa_air_m4b_trampoline_ir_opts(CliMainP),
+    TrampIr = xa_air_m4b_trampoline_ir_mask(xa_m4b_pin_tramp_mask(CliMainP, Tbl)),
     StubIr = xa_air_m4b_nonjit_stubs_ir(RtKept),
     Code0 = xa_elf_code_off(),
     Sst0 = [Code0, #{}, nil],
@@ -3374,7 +3431,7 @@ xa_m4b_verify_grounding(Req) ->
     InitArgs = al_nth(8, Req),
     O2P = al_nth(0, Opts),
     CliMainP = al_nth(1, Opts),
-    CoreRoots = xa_air_rt_shake_core_roots(),
+    CoreRoots = xa_air_rt_compact_core_roots(),
     ErrRoots = xa_air_m4b_tmpl_err_roots(CoreRoots, nil),
     FpreNames = maps:keys(xa_be_x64_fpx_user_table()),
     Tbl = xa_m4b_lbl_pairs_to_tbl(LblPairs, #{}),

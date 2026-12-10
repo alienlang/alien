@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 67 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -806,14 +806,14 @@ func xaBeA64TrampStartIr() any {
 	return xaBeA64TrampStartIrOpts(nil)
 }
 
-// Omit generic dispatch when the export table is known to contain the custom CLI entry.
-func xaBeA64TrampStartIrOpts(cliMainP any) any {
+// Emit `_start` and the CLI dispatcher for AArch64 Linux ELFs (`cli-main-p` drops generic CLI, `dd-p` keeps `--` scan).
+func xaBeA64TrampStartIrOptsDd(cliMainP any, ddP any) any {
 	return xaAppendFast(
 		xaBeA64TrampStartIrP1(),
 		xaAppendFast(
 			xaBeA64TrampStartIrP2(),
 			xaAppendFast(
-				xaBeA64TrampStartIrP3(cliMainP),
+				xaBeA64TrampStartIrP3Opts(cliMainP, ddP),
 				func() any {
 					if alTruthy(cliMainP) {
 						return xaBeA64TrampStartExitIr()
@@ -839,6 +839,11 @@ func xaBeA64TrampStartIrOpts(cliMainP any) any {
 			),
 		),
 	)
+}
+
+// Omit generic dispatch when the export table is known to contain the custom CLI entry.
+func xaBeA64TrampStartIrOpts(cliMainP any) any {
+	return xaBeA64TrampStartIrOptsDd(cliMainP, true)
 }
 
 // Part 1 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Helper: a64_cstr_eq(x0=s1, x1=s2) -> x0=1|0.
@@ -1075,87 +1080,101 @@ func xaBeA64TrampStartIrP2() any {
 
 // Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 // local
-func xaBeA64TrampStartIrP3(cliMainP any) any {
-	return []any{
-		[]any{alSym("bl"), "rt_sigaction_ign_pipe"},
-		[]any{alSym("bl"), "rt_init_main_stk"},
-		[]any{alSym("bl"), "rt_cli_env_telemetry"},
-		[]any{alSym("tbz"), 0, 0, ".La_env_nogc"},
-		[]any{alSym("movz"), 16, 1, 0},
-		[]any{alSym("adr-lbl"), 17, "a64_opt_gcstats"},
-		[]any{alSym("str-x"), 16, 17, 0},
-		[]any{alSym("lbl"), ".La_env_nogc"},
-		[]any{alSym("tbz"), 0, 1, ".La_env_noprof"},
-		[]any{alSym("movz"), 16, 1, 0},
-		[]any{alSym("adr-lbl"), 17, "a64_opt_profile"},
-		[]any{alSym("str-x"), 16, 17, 0},
-		[]any{alSym("adr-lbl"), 17, "a64_opt_profjson"},
-		[]any{alSym("str-x"), 16, 17, 0},
-		[]any{alSym("lbl"), ".La_env_noprof"},
-		[]any{alSym("adr-lbl"), 0, "a64_str_t_raw"},
-		[]any{alSym("movz"), 1, 1, 0},
-		[]any{alSym("bl"), "rt_intern_buf"},
-		[]any{alSym("adr-lbl"), 16, "rt_val_t"},
-		[]any{alSym("str-x"), 0, 16, 0},
-		[]any{alSym("bl"), "xa_init_program"},
-		[]any{alSym("bl"), "rt_freeze_const_globals"},
-		[]any{alSym("movz"), 23, 1, 0},
-		[]any{alSym("adr-lbl"), 16, "rt_cli_argc"},
-		[]any{alSym("ldr-x"), 24, 16, 0},
-		[]any{alSym("adr-lbl"), 16, "rt_cli_argv"},
-		[]any{alSym("ldr-x"), 25, 16, 0},
-		[]any{alSym("lbl"), ".La_cli_dd_find"},
-		[]any{alSym("cmp-r"), 23, 24},
-		[]any{alSym("bcond"), "ge", ".La_cli_dd_done"},
-		[]any{alSym("add-r-lsl"), 16, 25, 23, 3},
-		[]any{alSym("ldr-x"), 0, 16, 0},
-		[]any{alSym("cmp-i"), 0, 0},
-		[]any{alSym("bcond"), "eq", ".La_cli_dd_done"},
-		[]any{alSym("adr-lbl"), 1, "a64_fl_dashdash"},
-		[]any{alSym("bl"), "a64_cstr_eq"},
-		[]any{alSym("cmp-i"), 0, 0},
-		[]any{alSym("bcond"), "ne", ".La_cli_dd_found"},
-		[]any{alSym("add-i"), 23, 23, 1},
-		[]any{alSym("b"), ".La_cli_dd_find"},
-		[]any{alSym("lbl"), ".La_cli_dd_found"},
-		[]any{alSym("add-i"), 23, 23, 1},
-		[]any{alSym("sub-i"), 24, 24, 1},
-		[]any{alSym("lbl"), ".La_cli_dd_build"},
-		[]any{alSym("cmp-r"), 24, 23},
-		[]any{alSym("bcond"), "lt", ".La_cli_dd_done"},
-		[]any{alSym("add-r-lsl"), 16, 25, 24, 3},
-		[]any{alSym("ldr-x"), 0, 16, 0},
-		[]any{alSym("bl"), "rt_w1s_str_from_cstr"},
-		[]any{alSym("adr-lbl"), 16, "rt_user_cli_list"},
-		[]any{alSym("ldr-x"), 1, 16, 0},
-		[]any{alSym("bl"), "rt_b_cons"},
-		[]any{alSym("adr-lbl"), 16, "rt_user_cli_list"},
-		[]any{alSym("str-x"), 0, 16, 0},
-		[]any{alSym("sub-i"), 24, 24, 1},
-		[]any{alSym("b"), ".La_cli_dd_build"},
-		[]any{alSym("lbl"), ".La_cli_dd_done"},
-		[]any{alSym("adr-lbl"), 16, "rt_opt_sbworker"},
-		[]any{alSym("ldr-x"), 16, 16, 0},
-		[]any{alSym("cmp-i"), 16, 0},
-		[]any{alSym("bcond"), "eq", ".La_cli_sbw_done"},
-		[]any{alSym("bl"), "rt_sandbox_worker_main"},
-		[]any{alSym("b"), ".La_cli_exit0"},
-		[]any{alSym("lbl"), ".La_cli_sbw_done"},
-		[]any{alSym("adr-lbl"), 0, "xa_exports_table"},
-		[]any{alSym("adr-lbl"), 1, "a64_cstr_xa_cli_main"},
-		[]any{alSym("bl"), "rt_find_export"},
-		[]any{alSym("cmp-i"), 0, 0},
+func xaBeA64TrampStartIrP3Opts(cliMainP any, ddP any) any {
+	return xaAppendFast(
 		[]any{
-			alSym("bcond"),
-			"eq",
-			func() any { if alTruthy(cliMainP) { return ".La_cli_exit0" }; return ".La_cli_nocli" }(),
+			[]any{alSym("bl"), "rt_sigaction_ign_pipe"},
+			[]any{alSym("bl"), "rt_init_main_stk"},
+			[]any{alSym("bl"), "rt_cli_env_telemetry"},
+			[]any{alSym("tbz"), 0, 0, ".La_env_nogc"},
+			[]any{alSym("movz"), 16, 1, 0},
+			[]any{alSym("adr-lbl"), 17, "a64_opt_gcstats"},
+			[]any{alSym("str-x"), 16, 17, 0},
+			[]any{alSym("lbl"), ".La_env_nogc"},
+			[]any{alSym("tbz"), 0, 1, ".La_env_noprof"},
+			[]any{alSym("movz"), 16, 1, 0},
+			[]any{alSym("adr-lbl"), 17, "a64_opt_profile"},
+			[]any{alSym("str-x"), 16, 17, 0},
+			[]any{alSym("adr-lbl"), 17, "a64_opt_profjson"},
+			[]any{alSym("str-x"), 16, 17, 0},
+			[]any{alSym("lbl"), ".La_env_noprof"},
+			[]any{alSym("adr-lbl"), 0, "a64_str_t_raw"},
+			[]any{alSym("movz"), 1, 1, 0},
+			[]any{alSym("bl"), "rt_intern_buf"},
+			[]any{alSym("adr-lbl"), 16, "rt_val_t"},
+			[]any{alSym("str-x"), 0, 16, 0},
+			[]any{alSym("bl"), "xa_init_program"},
+			[]any{alSym("bl"), "rt_freeze_const_globals"},
 		},
-		[]any{alSym("movz"), 1, 0, 0},
-		[]any{alSym("mov-rr"), 2, 31},
-		[]any{alSym("bl"), "rt_call_clo"},
-		[]any{alSym("mov-rr"), 25, 0},
-		[]any{alSym("b"), ".La_cli_after_call"},
-	}
+		xaAppendFast(
+			func() any {
+				if alTruthy(ddP) {
+					return []any{
+						[]any{alSym("movz"), 23, 1, 0},
+						[]any{alSym("adr-lbl"), 16, "rt_cli_argc"},
+						[]any{alSym("ldr-x"), 24, 16, 0},
+						[]any{alSym("adr-lbl"), 16, "rt_cli_argv"},
+						[]any{alSym("ldr-x"), 25, 16, 0},
+						[]any{alSym("lbl"), ".La_cli_dd_find"},
+						[]any{alSym("cmp-r"), 23, 24},
+						[]any{alSym("bcond"), "ge", ".La_cli_dd_done"},
+						[]any{alSym("add-r-lsl"), 16, 25, 23, 3},
+						[]any{alSym("ldr-x"), 0, 16, 0},
+						[]any{alSym("cmp-i"), 0, 0},
+						[]any{alSym("bcond"), "eq", ".La_cli_dd_done"},
+						[]any{alSym("adr-lbl"), 1, "a64_fl_dashdash"},
+						[]any{alSym("bl"), "a64_cstr_eq"},
+						[]any{alSym("cmp-i"), 0, 0},
+						[]any{alSym("bcond"), "ne", ".La_cli_dd_found"},
+						[]any{alSym("add-i"), 23, 23, 1},
+						[]any{alSym("b"), ".La_cli_dd_find"},
+						[]any{alSym("lbl"), ".La_cli_dd_found"},
+						[]any{alSym("add-i"), 23, 23, 1},
+						[]any{alSym("sub-i"), 24, 24, 1},
+						[]any{alSym("lbl"), ".La_cli_dd_build"},
+						[]any{alSym("cmp-r"), 24, 23},
+						[]any{alSym("bcond"), "lt", ".La_cli_dd_done"},
+						[]any{alSym("add-r-lsl"), 16, 25, 24, 3},
+						[]any{alSym("ldr-x"), 0, 16, 0},
+						[]any{alSym("bl"), "rt_w1s_str_from_cstr"},
+						[]any{alSym("adr-lbl"), 16, "rt_user_cli_list"},
+						[]any{alSym("ldr-x"), 1, 16, 0},
+						[]any{alSym("bl"), "rt_b_cons"},
+						[]any{alSym("adr-lbl"), 16, "rt_user_cli_list"},
+						[]any{alSym("str-x"), 0, 16, 0},
+						[]any{alSym("sub-i"), 24, 24, 1},
+						[]any{alSym("b"), ".La_cli_dd_build"},
+						[]any{alSym("lbl"), ".La_cli_dd_done"},
+					}
+				} else {
+					return nil
+				}
+			}(),
+			[]any{
+				[]any{alSym("adr-lbl"), 16, "rt_opt_sbworker"},
+				[]any{alSym("ldr-x"), 16, 16, 0},
+				[]any{alSym("cmp-i"), 16, 0},
+				[]any{alSym("bcond"), "eq", ".La_cli_sbw_done"},
+				[]any{alSym("bl"), "rt_sandbox_worker_main"},
+				[]any{alSym("b"), ".La_cli_exit0"},
+				[]any{alSym("lbl"), ".La_cli_sbw_done"},
+				[]any{alSym("adr-lbl"), 0, "xa_exports_table"},
+				[]any{alSym("adr-lbl"), 1, "a64_cstr_xa_cli_main"},
+				[]any{alSym("bl"), "rt_find_export"},
+				[]any{alSym("cmp-i"), 0, 0},
+				[]any{
+					alSym("bcond"),
+					"eq",
+					func() any { if alTruthy(cliMainP) { return ".La_cli_exit0" }; return ".La_cli_nocli" }(),
+				},
+				[]any{alSym("movz"), 1, 0, 0},
+				[]any{alSym("mov-rr"), 2, 31},
+				[]any{alSym("bl"), "rt_call_clo"},
+				[]any{alSym("mov-rr"), 25, 0},
+				[]any{alSym("b"), ".La_cli_after_call"},
+			},
+		),
+	)
 }
 
 // Without a custom CLI, validate and scan the native runtime options.
@@ -2798,6 +2817,47 @@ func xaBeA64TrampTryIrC() any {
 		[]any{alSym("ldr-x"), 16, 9, 24},
 		[]any{alSym("br"), 16},
 	}
+}
+
+// Compact non-JIT AArch64 `rt_sb_longjmp` + raw-mode `rt_jit_invoke_tramp` (omits 1.6 KB sandbox JIT handler).
+func xaBeA64TrampSbRawIr(sbljP any, shaniP any, crc32cP any, cpuDetP any) any {
+	return xaAppendFast(
+		func() any {
+			if alTruthy(sbljP) {
+				return []any{
+					[]any{alSym("lbl"), "rt_jit_invoke_tramp"},
+					[]any{alSym("cbnz"), 3, ".La_jit_raw_deny"},
+					[]any{alSym("mov-rr"), 10, 0},
+					[]any{alSym("movz"), 16, 0, 0},
+					[]any{alSym("str-x"), 16, 28, 200},
+					[]any{alSym("cmp-i"), 1, 8},
+					[]any{alSym("bcond"), "gt", "rt_err_arity"},
+					[]any{alSym("b"), ".La_cclo_regs"},
+					[]any{alSym("lbl"), ".La_jit_raw_deny"},
+					[]any{alSym("movz"), 0, 7, 0},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), "rt_sb_longjmp"},
+					[]any{alSym("ldr-x"), 29, 28, 344},
+					[]any{alSym("ldr-x"), 16, 28, 352},
+					[]any{alSym("mov-rr"), 31, 16},
+					[]any{alSym("ldr-x"), 23, 28, 376},
+					[]any{alSym("ldr-x"), 24, 28, 384},
+					[]any{alSym("ldr-x"), 25, 28, 392},
+					[]any{alSym("ldr-x"), 16, 28, 360},
+					[]any{alSym("br"), 16},
+				}
+			} else {
+				return nil
+			}
+		}(),
+		xaAppendFast(
+			func() any { if alTruthy(shaniP) { return xaBeA64TrampSha256HwIr() }; return nil }(),
+			xaAppendFast(
+				func() any { if alTruthy(crc32cP) { return xaBeA64TrampCrc32cHwIr() }; return nil }(),
+				func() any { if alTruthy(cpuDetP) { return xaBeA64TrampCpuDetectIr() }; return nil }(),
+			),
+		),
+	)
 }
 
 // Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.

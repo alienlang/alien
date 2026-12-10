@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 67 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -389,7 +389,7 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 [[nodiscard]] AlVal xa_be_a64_tramp_start_ir_opts(auto cli_main_p);
 [[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p1();
 [[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p2();
-[[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p3(auto cli_main_p);
+[[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p3_opts(auto cli_main_p, auto dd_p);
 [[nodiscard]] AlVal xa_be_a64_tramp_start_cli_scan_ir();
 [[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p4();
 [[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p5();
@@ -1144,14 +1144,14 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
   return xa_be_a64_tramp_start_ir_opts(nullptr);
 }
 
-/// Omit generic dispatch when the export table is known to contain the custom CLI entry.
-[[nodiscard]] AlVal xa_be_a64_tramp_start_ir_opts(auto cli_main_p) {
+/// Emit `_start` and the CLI dispatcher for AArch64 Linux ELFs (`cli-main-p` drops generic CLI, `dd-p` keeps `--` scan).
+[[nodiscard]] AlVal xa_be_a64_tramp_start_ir_opts_dd(auto cli_main_p, auto dd_p) {
   return xa_append_fast(
     xa_be_a64_tramp_start_ir_p1(),
     xa_append_fast(
       xa_be_a64_tramp_start_ir_p2(),
       xa_append_fast(
-        xa_be_a64_tramp_start_ir_p3(cli_main_p),
+        xa_be_a64_tramp_start_ir_p3_opts(cli_main_p, dd_p),
         [&]() -> AlVal {
           if (al_truthy(cli_main_p)) {
             return xa_be_a64_tramp_start_exit_ir();
@@ -1177,6 +1177,11 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
       )
     )
   );
+}
+
+/// Omit generic dispatch when the export table is known to contain the custom CLI entry.
+[[nodiscard]] AlVal xa_be_a64_tramp_start_ir_opts(auto cli_main_p) {
+  return xa_be_a64_tramp_start_ir_opts_dd(cli_main_p, true);
 }
 
 /// Part 1 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Helper: a64_cstr_eq(x0=s1, x1=s2) -> x0=1|0.
@@ -1413,86 +1418,100 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 
 /// Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 // local
-[[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p3(auto cli_main_p) {
-  return al_list(
-    al_list(al_sym("bl"), "rt_sigaction_ign_pipe"),
-    al_list(al_sym("bl"), "rt_init_main_stk"),
-    al_list(al_sym("bl"), "rt_cli_env_telemetry"),
-    al_list(al_sym("tbz"), int64_t{0}, int64_t{0}, ".La_env_nogc"),
-    al_list(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
-    al_list(al_sym("adr-lbl"), int64_t{17}, "a64_opt_gcstats"),
-    al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{0}),
-    al_list(al_sym("lbl"), ".La_env_nogc"),
-    al_list(al_sym("tbz"), int64_t{0}, int64_t{1}, ".La_env_noprof"),
-    al_list(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
-    al_list(al_sym("adr-lbl"), int64_t{17}, "a64_opt_profile"),
-    al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{0}),
-    al_list(al_sym("adr-lbl"), int64_t{17}, "a64_opt_profjson"),
-    al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{0}),
-    al_list(al_sym("lbl"), ".La_env_noprof"),
-    al_list(al_sym("adr-lbl"), int64_t{0}, "a64_str_t_raw"),
-    al_list(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{0}),
-    al_list(al_sym("bl"), "rt_intern_buf"),
-    al_list(al_sym("adr-lbl"), int64_t{16}, "rt_val_t"),
-    al_list(al_sym("str-x"), int64_t{0}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("bl"), "xa_init_program"),
-    al_list(al_sym("bl"), "rt_freeze_const_globals"),
-    al_list(al_sym("movz"), int64_t{23}, int64_t{1}, int64_t{0}),
-    al_list(al_sym("adr-lbl"), int64_t{16}, "rt_cli_argc"),
-    al_list(al_sym("ldr-x"), int64_t{24}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("adr-lbl"), int64_t{16}, "rt_cli_argv"),
-    al_list(al_sym("ldr-x"), int64_t{25}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("lbl"), ".La_cli_dd_find"),
-    al_list(al_sym("cmp-r"), int64_t{23}, int64_t{24}),
-    al_list(al_sym("bcond"), "ge", ".La_cli_dd_done"),
-    al_list(al_sym("add-r-lsl"), int64_t{16}, int64_t{25}, int64_t{23}, int64_t{3}),
-    al_list(al_sym("ldr-x"), int64_t{0}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
-    al_list(al_sym("bcond"), "eq", ".La_cli_dd_done"),
-    al_list(al_sym("adr-lbl"), int64_t{1}, "a64_fl_dashdash"),
-    al_list(al_sym("bl"), "a64_cstr_eq"),
-    al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
-    al_list(al_sym("bcond"), "ne", ".La_cli_dd_found"),
-    al_list(al_sym("add-i"), int64_t{23}, int64_t{23}, int64_t{1}),
-    al_list(al_sym("b"), ".La_cli_dd_find"),
-    al_list(al_sym("lbl"), ".La_cli_dd_found"),
-    al_list(al_sym("add-i"), int64_t{23}, int64_t{23}, int64_t{1}),
-    al_list(al_sym("sub-i"), int64_t{24}, int64_t{24}, int64_t{1}),
-    al_list(al_sym("lbl"), ".La_cli_dd_build"),
-    al_list(al_sym("cmp-r"), int64_t{24}, int64_t{23}),
-    al_list(al_sym("bcond"), "lt", ".La_cli_dd_done"),
-    al_list(al_sym("add-r-lsl"), int64_t{16}, int64_t{25}, int64_t{24}, int64_t{3}),
-    al_list(al_sym("ldr-x"), int64_t{0}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("bl"), "rt_w1s_str_from_cstr"),
-    al_list(al_sym("adr-lbl"), int64_t{16}, "rt_user_cli_list"),
-    al_list(al_sym("ldr-x"), int64_t{1}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("bl"), "rt_b_cons"),
-    al_list(al_sym("adr-lbl"), int64_t{16}, "rt_user_cli_list"),
-    al_list(al_sym("str-x"), int64_t{0}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("sub-i"), int64_t{24}, int64_t{24}, int64_t{1}),
-    al_list(al_sym("b"), ".La_cli_dd_build"),
-    al_list(al_sym("lbl"), ".La_cli_dd_done"),
-    al_list(al_sym("adr-lbl"), int64_t{16}, "rt_opt_sbworker"),
-    al_list(al_sym("ldr-x"), int64_t{16}, int64_t{16}, int64_t{0}),
-    al_list(al_sym("cmp-i"), int64_t{16}, int64_t{0}),
-    al_list(al_sym("bcond"), "eq", ".La_cli_sbw_done"),
-    al_list(al_sym("bl"), "rt_sandbox_worker_main"),
-    al_list(al_sym("b"), ".La_cli_exit0"),
-    al_list(al_sym("lbl"), ".La_cli_sbw_done"),
-    al_list(al_sym("adr-lbl"), int64_t{0}, "xa_exports_table"),
-    al_list(al_sym("adr-lbl"), int64_t{1}, "a64_cstr_xa_cli_main"),
-    al_list(al_sym("bl"), "rt_find_export"),
-    al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
+[[nodiscard]] AlVal xa_be_a64_tramp_start_ir_p3_opts(auto cli_main_p, auto dd_p) {
+  return xa_append_fast(
     al_list(
-      al_sym("bcond"),
-      "eq",
-      (al_truthy(cli_main_p) ? ".La_cli_exit0" : ".La_cli_nocli")
+      al_list(al_sym("bl"), "rt_sigaction_ign_pipe"),
+      al_list(al_sym("bl"), "rt_init_main_stk"),
+      al_list(al_sym("bl"), "rt_cli_env_telemetry"),
+      al_list(al_sym("tbz"), int64_t{0}, int64_t{0}, ".La_env_nogc"),
+      al_list(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+      al_list(al_sym("adr-lbl"), int64_t{17}, "a64_opt_gcstats"),
+      al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{0}),
+      al_list(al_sym("lbl"), ".La_env_nogc"),
+      al_list(al_sym("tbz"), int64_t{0}, int64_t{1}, ".La_env_noprof"),
+      al_list(al_sym("movz"), int64_t{16}, int64_t{1}, int64_t{0}),
+      al_list(al_sym("adr-lbl"), int64_t{17}, "a64_opt_profile"),
+      al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{0}),
+      al_list(al_sym("adr-lbl"), int64_t{17}, "a64_opt_profjson"),
+      al_list(al_sym("str-x"), int64_t{16}, int64_t{17}, int64_t{0}),
+      al_list(al_sym("lbl"), ".La_env_noprof"),
+      al_list(al_sym("adr-lbl"), int64_t{0}, "a64_str_t_raw"),
+      al_list(al_sym("movz"), int64_t{1}, int64_t{1}, int64_t{0}),
+      al_list(al_sym("bl"), "rt_intern_buf"),
+      al_list(al_sym("adr-lbl"), int64_t{16}, "rt_val_t"),
+      al_list(al_sym("str-x"), int64_t{0}, int64_t{16}, int64_t{0}),
+      al_list(al_sym("bl"), "xa_init_program"),
+      al_list(al_sym("bl"), "rt_freeze_const_globals")
     ),
-    al_list(al_sym("movz"), int64_t{1}, int64_t{0}, int64_t{0}),
-    al_list(al_sym("mov-rr"), int64_t{2}, int64_t{31}),
-    al_list(al_sym("bl"), "rt_call_clo"),
-    al_list(al_sym("mov-rr"), int64_t{25}, int64_t{0}),
-    al_list(al_sym("b"), ".La_cli_after_call")
+    xa_append_fast(
+      [&]() -> AlVal {
+        if (al_truthy(dd_p)) {
+          return al_list(
+            al_list(al_sym("movz"), int64_t{23}, int64_t{1}, int64_t{0}),
+            al_list(al_sym("adr-lbl"), int64_t{16}, "rt_cli_argc"),
+            al_list(al_sym("ldr-x"), int64_t{24}, int64_t{16}, int64_t{0}),
+            al_list(al_sym("adr-lbl"), int64_t{16}, "rt_cli_argv"),
+            al_list(al_sym("ldr-x"), int64_t{25}, int64_t{16}, int64_t{0}),
+            al_list(al_sym("lbl"), ".La_cli_dd_find"),
+            al_list(al_sym("cmp-r"), int64_t{23}, int64_t{24}),
+            al_list(al_sym("bcond"), "ge", ".La_cli_dd_done"),
+            al_list(al_sym("add-r-lsl"), int64_t{16}, int64_t{25}, int64_t{23}, int64_t{3}),
+            al_list(al_sym("ldr-x"), int64_t{0}, int64_t{16}, int64_t{0}),
+            al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
+            al_list(al_sym("bcond"), "eq", ".La_cli_dd_done"),
+            al_list(al_sym("adr-lbl"), int64_t{1}, "a64_fl_dashdash"),
+            al_list(al_sym("bl"), "a64_cstr_eq"),
+            al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
+            al_list(al_sym("bcond"), "ne", ".La_cli_dd_found"),
+            al_list(al_sym("add-i"), int64_t{23}, int64_t{23}, int64_t{1}),
+            al_list(al_sym("b"), ".La_cli_dd_find"),
+            al_list(al_sym("lbl"), ".La_cli_dd_found"),
+            al_list(al_sym("add-i"), int64_t{23}, int64_t{23}, int64_t{1}),
+            al_list(al_sym("sub-i"), int64_t{24}, int64_t{24}, int64_t{1}),
+            al_list(al_sym("lbl"), ".La_cli_dd_build"),
+            al_list(al_sym("cmp-r"), int64_t{24}, int64_t{23}),
+            al_list(al_sym("bcond"), "lt", ".La_cli_dd_done"),
+            al_list(al_sym("add-r-lsl"), int64_t{16}, int64_t{25}, int64_t{24}, int64_t{3}),
+            al_list(al_sym("ldr-x"), int64_t{0}, int64_t{16}, int64_t{0}),
+            al_list(al_sym("bl"), "rt_w1s_str_from_cstr"),
+            al_list(al_sym("adr-lbl"), int64_t{16}, "rt_user_cli_list"),
+            al_list(al_sym("ldr-x"), int64_t{1}, int64_t{16}, int64_t{0}),
+            al_list(al_sym("bl"), "rt_b_cons"),
+            al_list(al_sym("adr-lbl"), int64_t{16}, "rt_user_cli_list"),
+            al_list(al_sym("str-x"), int64_t{0}, int64_t{16}, int64_t{0}),
+            al_list(al_sym("sub-i"), int64_t{24}, int64_t{24}, int64_t{1}),
+            al_list(al_sym("b"), ".La_cli_dd_build"),
+            al_list(al_sym("lbl"), ".La_cli_dd_done")
+          );
+        } else {
+          return nullptr;
+        }
+      }(),
+      al_list(
+        al_list(al_sym("adr-lbl"), int64_t{16}, "rt_opt_sbworker"),
+        al_list(al_sym("ldr-x"), int64_t{16}, int64_t{16}, int64_t{0}),
+        al_list(al_sym("cmp-i"), int64_t{16}, int64_t{0}),
+        al_list(al_sym("bcond"), "eq", ".La_cli_sbw_done"),
+        al_list(al_sym("bl"), "rt_sandbox_worker_main"),
+        al_list(al_sym("b"), ".La_cli_exit0"),
+        al_list(al_sym("lbl"), ".La_cli_sbw_done"),
+        al_list(al_sym("adr-lbl"), int64_t{0}, "xa_exports_table"),
+        al_list(al_sym("adr-lbl"), int64_t{1}, "a64_cstr_xa_cli_main"),
+        al_list(al_sym("bl"), "rt_find_export"),
+        al_list(al_sym("cmp-i"), int64_t{0}, int64_t{0}),
+        al_list(
+          al_sym("bcond"),
+          "eq",
+          (al_truthy(cli_main_p) ? ".La_cli_exit0" : ".La_cli_nocli")
+        ),
+        al_list(al_sym("movz"), int64_t{1}, int64_t{0}, int64_t{0}),
+        al_list(al_sym("mov-rr"), int64_t{2}, int64_t{31}),
+        al_list(al_sym("bl"), "rt_call_clo"),
+        al_list(al_sym("mov-rr"), int64_t{25}, int64_t{0}),
+        al_list(al_sym("b"), ".La_cli_after_call")
+      )
+    )
   );
 }
 
@@ -3135,6 +3154,47 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
     al_list(al_sym("str-x"), int64_t{31}, int64_t{28}, int64_t{224}),
     al_list(al_sym("ldr-x"), int64_t{16}, int64_t{9}, int64_t{24}),
     al_list(al_sym("br"), int64_t{16})
+  );
+}
+
+/// Compact non-JIT AArch64 `rt_sb_longjmp` + raw-mode `rt_jit_invoke_tramp` (omits 1.6 KB sandbox JIT handler).
+[[nodiscard]] AlVal xa_be_a64_tramp_sb_raw_ir(auto sblj_p, auto shani_p, auto crc32c_p, auto cpu_det_p) {
+  return xa_append_fast(
+    [&]() -> AlVal {
+      if (al_truthy(sblj_p)) {
+        return al_list(
+          al_list(al_sym("lbl"), "rt_jit_invoke_tramp"),
+          al_list(al_sym("cbnz"), int64_t{3}, ".La_jit_raw_deny"),
+          al_list(al_sym("mov-rr"), int64_t{10}, int64_t{0}),
+          al_list(al_sym("movz"), int64_t{16}, int64_t{0}, int64_t{0}),
+          al_list(al_sym("str-x"), int64_t{16}, int64_t{28}, int64_t{200}),
+          al_list(al_sym("cmp-i"), int64_t{1}, int64_t{8}),
+          al_list(al_sym("bcond"), "gt", "rt_err_arity"),
+          al_list(al_sym("b"), ".La_cclo_regs"),
+          al_list(al_sym("lbl"), ".La_jit_raw_deny"),
+          al_list(al_sym("movz"), int64_t{0}, int64_t{7}, int64_t{0}),
+          al_list(al_sym("ret")),
+          al_list(al_sym("lbl"), "rt_sb_longjmp"),
+          al_list(al_sym("ldr-x"), int64_t{29}, int64_t{28}, int64_t{344}),
+          al_list(al_sym("ldr-x"), int64_t{16}, int64_t{28}, int64_t{352}),
+          al_list(al_sym("mov-rr"), int64_t{31}, int64_t{16}),
+          al_list(al_sym("ldr-x"), int64_t{23}, int64_t{28}, int64_t{376}),
+          al_list(al_sym("ldr-x"), int64_t{24}, int64_t{28}, int64_t{384}),
+          al_list(al_sym("ldr-x"), int64_t{25}, int64_t{28}, int64_t{392}),
+          al_list(al_sym("ldr-x"), int64_t{16}, int64_t{28}, int64_t{360}),
+          al_list(al_sym("br"), int64_t{16})
+        );
+      } else {
+        return nullptr;
+      }
+    }(),
+    xa_append_fast(
+      al_if(al_truthy(shani_p), [&]() { return xa_be_a64_tramp_sha256_hw_ir(); }, [&]() { return nullptr; }),
+      xa_append_fast(
+        al_if(al_truthy(crc32c_p), [&]() { return xa_be_a64_tramp_crc32c_hw_ir(); }, [&]() { return nullptr; }),
+        al_if(al_truthy(cpu_det_p), [&]() { return xa_be_a64_tramp_cpu_detect_ir(); }, [&]() { return nullptr; })
+      )
+    )
   );
 }
 

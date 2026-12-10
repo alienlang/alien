@@ -1396,6 +1396,8 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                         (Nm =:= "rt_b_pidp") orelse
                         (Nm =:= "rt_b_parse_lisp") orelse
                         (Nm =:= "rt_b_par_run") orelse
+                        (Nm =:= "rt_b_print_str") orelse
+                        (Nm =:= "rt_b_print_err_str") orelse
                         (Nm =:= "rt_b_proc_spawn") orelse
                         (Nm =:= "rt_b_proc_read_line") orelse
                         (Nm =:= "rt_b_proc_wait") orelse

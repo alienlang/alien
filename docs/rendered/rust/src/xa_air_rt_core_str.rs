@@ -4513,6 +4513,54 @@ fn xa_air_rt_core_vec_io_part_3() -> Val {
             sym("->"),
             vec![sym("val")],
             vec![sym("tailcall"), "rt_print_fd", 2, sym("argc"), sym("argv")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_print_str",
+            vec![vec![sym("s"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![sym("=="), vec![sym("and"), vec![sym("tc-load"), sym("caps-mask")], 1], 0]
+                ],
+                vec![sym("call-void"), "rt_sb_cap_err"]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("s")], 7], 2],
+                vec![sym("call-void"), "rt_err_type"]
+            ],
+            vec![sym("call-void"), "rt_write_cstr", 1, sym("s")],
+            vec![sym("call-void"), "rt_write_cstr", 1, vec![sym("data"), "rt_d_nl"]],
+            vec![sym("ret"), sym("s")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_print_err_str",
+            vec![vec![sym("s"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("and"),
+                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                    vec![sym("=="), vec![sym("and"), vec![sym("tc-load"), sym("caps-mask")], 1], 0]
+                ],
+                vec![sym("call-void"), "rt_sb_cap_err"]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("s")], 7], 2],
+                vec![sym("call-void"), "rt_err_type"]
+            ],
+            vec![sym("call-void"), "rt_write_cstr", 2, sym("s")],
+            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_nl"]],
+            vec![sym("ret"), sym("s")]
         ]
     ]
 }
@@ -5153,6 +5201,23 @@ fn xa_air_rt_core_vec_io_part_5() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("!="), sym("json_flag"), 0],
+                    vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_profj_end"]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_print_profile_empty",
+            vec![vec![sym("json_flag"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("!="), sym("json_flag"), 0],
+                vec![
+                    sym("progn"),
+                    vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_profj_hdr"]],
                     vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_profj_end"]]
                 ]
             ]

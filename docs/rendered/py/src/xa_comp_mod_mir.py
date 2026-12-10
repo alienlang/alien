@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 144 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 145 fns, 0 structs | 8 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -791,10 +791,10 @@ def xa_comp_rt_build_tmpl_tasks(bmap, k, nworkers, id0, id_step, cmodw, tmpl, co
 # Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_lbl_map, data_map, cmod, sst0, tmpl):
     n = xa_list_len(rforms)
-    if ((n >= 48) and (xa_cmod_sandbox_p(cmod) is None)):
+    if ((n >= 1) and (xa_cmod_sandbox_p(cmod) is None)):
         cmodp = xa_air_preintern_data_loop(mod_data, cmod)
         cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
-        nworkers = 8
+        nworkers = (8 if (n >= 48) else 1)
         id0 = xa_cmod_xcmid(cmodp)
         starts = xa_comp_rt_tmpl_starts(rforms, tmpl, cmodp, None)
         res_vec = (
@@ -802,7 +802,11 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
                 lambda bmap:
                     (
                         lambda tasks:
-                            pmap_vec(xa_comp_rt_par_tmpl_chunk, tasks)
+                            (
+                                [xa_comp_rt_par_tmpl_chunk(al_at(tasks, 0))]
+                                if al_num_eq(nworkers, 1)
+                                else pmap_vec(xa_comp_rt_par_tmpl_chunk, tasks)
+                            )
                     )(xa_comp_rt_build_tmpl_tasks(bmap, 0, nworkers, id0, 10000000, cmodw, tmpl, al_bool((not (bclo_tbl is None))), None))
             )(xa_air_rr_deal_loop(starts, 0, nworkers, {}))
             if (not (starts is None))
@@ -816,7 +820,11 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
                                         lambda dm1:
                                             (
                                                 lambda tasks:
-                                                    pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
+                                                    (
+                                                        [xa_air_par_rt_lower_compile_chunk(al_at(tasks, 0))]
+                                                        if al_num_eq(nworkers, 1)
+                                                        else pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
+                                                    )
                                             )(xa_air_split_chunks_rr(xa_air_rt_named_forms(rforms), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, [target_s, bclo_tbl, tmpl, xa_air_rt_fpre_table()]))
                                     )((xa_be_x64_build_data_map_loop(mod_data, {}) if (data_map is None) else data_map))
                             )((
@@ -2400,12 +2408,30 @@ def xa_m4b_collect_stub_vas(ir, tbl1, seen, acc):
         else:
             return xa_m4b_collect_stub_vas(tail(ir), tbl1, seen, acc)
 
+# Reconstruct the shaken x86-64 trampoline bitmask directly from `cli-main-p` and defined stub labels in `tbl`.
+# local
+def xa_m4b_pin_tramp_mask(cli_main_p, tbl):
+    m0 = (1 if al_truthy(cli_main_p) else 0)
+    m1 = ((m0 | 2) if numberp(xa_lbl_get_val("rt_gc_entry", tbl)) else m0)
+    has_try = numberp(xa_lbl_get_val("rt_b_xa_try", tbl))
+    m2 = ((m1 | 4) if al_truthy(has_try) else ((m1 | 1024) if numberp(xa_lbl_get_val("rt_catch_barrier", tbl)) else m1))
+    m3 = ((m2 | 8) if numberp(xa_lbl_get_val("rt_clone_thread", tbl)) else m2)
+    m4 = ((m3 | 16) if numberp(xa_lbl_get_val("rt_sb_catch", tbl)) else m3)
+    m5 = ((m4 | 32) if numberp(xa_lbl_get_val("rt_tail_guard", tbl)) else m4)
+    m6 = ((m5 | 64) if numberp(xa_lbl_get_val("rt_call_clo_vec", tbl)) else m5)
+    m7 = ((m6 | 128) if numberp(xa_lbl_get_val("m4b_parse_cli_dashdash", tbl)) else m6)
+    m8 = ((m7 | 256) if numberp(xa_lbl_get_val("rt_sb_longjmp", tbl)) else m7)
+    if numberp(xa_lbl_get_val("rt_crc32c_hw", tbl)):
+        return (m8 | 512)
+    else:
+        return m8
+
 # Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 # and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 # local
 def xa_m4b_pin_stubs(cli_main_p, rt_items, tbl, vbase, ref_m):
     rt_kept = xa_m4b_rt_kept_map(rt_items, {})
-    tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p)
+    tramp_ir = xa_air_m4b_trampoline_ir_mask(xa_m4b_pin_tramp_mask(cli_main_p, tbl))
     stub_ir = xa_air_m4b_nonjit_stubs_ir(rt_kept)
     code0 = xa_elf_code_off()
     sst0 = [code0, {}, None]
@@ -2554,7 +2580,7 @@ def xa_m4b_verify_grounding(req):
     init_args = nth(8, req)
     o2_p = nth(0, opts)
     cli_main_p = nth(1, opts)
-    core_roots = xa_air_rt_shake_core_roots()
+    core_roots = xa_air_rt_compact_core_roots()
     err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None)
     fpre_names = map_keys(xa_be_x64_fpx_user_table())
     tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, {})

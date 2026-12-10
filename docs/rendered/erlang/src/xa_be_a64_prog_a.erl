@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 65 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 67 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_packed_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base_tgt/2, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts_tgt/4, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_start_ir_opts/1, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_ir_opts_cpu/3, xa_be_a64_tramp_sb_ir_opts/2, xa_be_a64_tramp_sb_ir/0]).
+-export([xa_be_a64_cmod_set_data/2, xa_be_a64_cmod_reset_code/1, xa_be_a64_x86data_to_a64_loop/2, xa_be_a64_flatten_irs/2, xa_be_a64_rt_str_data/2, xa_be_a64_rt_cstr_data/2, xa_be_a64_rt_packed_cstr_data/2, xa_be_a64_rt_bclo_data_loop/4, xa_be_a64_rt_data_strs/0, xa_be_a64_rt_data_globals_base_tgt/2, xa_be_a64_rt_data_globals_base/0, xa_be_a64_rt_data_globals/0, xa_be_a64_rt_jsym_strs_loop/3, xa_be_a64_rt_jsym_ents_loop/3, xa_be_a64_rt_jit_symtab_data/1, xa_be_a64_rt_data_for_opts_tgt/4, xa_be_a64_rt_data_for_opts/2, xa_be_a64_rt_data_pal/1, xa_be_a64_rt_data_for/1, xa_be_a64_rt_data/0, xa_be_a64_tramp_start_ir/0, xa_be_a64_tramp_start_ir_opts_dd/2, xa_be_a64_tramp_start_ir_opts/1, xa_be_a64_tramp_core_ir/0, xa_be_a64_tramp_try_ir/0, xa_be_a64_tramp_try_ir_opts/1, xa_be_a64_tramp_try_ffi_unwind/0, xa_be_a64_tramp_try_ir_a/0, xa_be_a64_tramp_try_ir_b/0, xa_be_a64_tramp_try_ir_c/0, xa_be_a64_tramp_sb_raw_ir/4, xa_be_a64_tramp_sb_ir_opts_cpu/3, xa_be_a64_tramp_sb_ir_opts/2, xa_be_a64_tramp_sb_ir/0]).
 
 %% Update cmod :data slot (index 16) cleanly without forward macro xa-cmod-upd
 xa_be_a64_cmod_set_data(Mod, Dacc) ->
@@ -637,14 +637,14 @@ xa_be_a64_rt_data() ->
 xa_be_a64_tramp_start_ir() ->
     xa_be_a64_tramp_start_ir_opts(nil).
 
-%% Omit generic dispatch when the export table is known to contain the custom CLI entry.
-xa_be_a64_tramp_start_ir_opts(CliMainP) ->
+%% Emit `_start` and the CLI dispatcher for AArch64 Linux ELFs (`cli-main-p` drops generic CLI, `dd-p` keeps `--` scan).
+xa_be_a64_tramp_start_ir_opts_dd(CliMainP, DdP) ->
     xa_append_fast(
         xa_be_a64_tramp_start_ir_p1(),
         xa_append_fast(
             xa_be_a64_tramp_start_ir_p2(),
             xa_append_fast(
-                xa_be_a64_tramp_start_ir_p3(CliMainP),
+                xa_be_a64_tramp_start_ir_p3_opts(CliMainP, DdP),
                 case al_truthy(CliMainP) of
                     true -> xa_be_a64_tramp_start_exit_ir();
                     false ->
@@ -668,6 +668,10 @@ xa_be_a64_tramp_start_ir_opts(CliMainP) ->
             )
         )
     ).
+
+%% Omit generic dispatch when the export table is known to contain the custom CLI entry.
+xa_be_a64_tramp_start_ir_opts(CliMainP) ->
+    xa_be_a64_tramp_start_ir_opts_dd(CliMainP, true).
 
 %% Part 1 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Helper: a64_cstr_eq(x0=s1, x1=s2) -> x0=1|0.
 % local
@@ -901,90 +905,102 @@ xa_be_a64_tramp_start_ir_p2() ->
 
 %% Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 % local
-xa_be_a64_tramp_start_ir_p3(CliMainP) ->
-    [
-        [bl, "rt_sigaction_ign_pipe"],
-        [bl, "rt_init_main_stk"],
-        [bl, "rt_cli_env_telemetry"],
-        [tbz, 0, 0, ".La_env_nogc"],
-        [movz, 16, 1, 0],
-        ['adr-lbl', 17, "a64_opt_gcstats"],
-        ['str-x', 16, 17, 0],
-        [lbl, ".La_env_nogc"],
-        [tbz, 0, 1, ".La_env_noprof"],
-        [movz, 16, 1, 0],
-        ['adr-lbl', 17, "a64_opt_profile"],
-        ['str-x', 16, 17, 0],
-        ['adr-lbl', 17, "a64_opt_profjson"],
-        ['str-x', 16, 17, 0],
-        [lbl, ".La_env_noprof"],
-        ['adr-lbl', 0, "a64_str_t_raw"],
-        [movz, 1, 1, 0],
-        [bl, "rt_intern_buf"],
-        ['adr-lbl', 16, "rt_val_t"],
-        ['str-x', 0, 16, 0],
-        [bl, "xa_init_program"],
-        [bl, "rt_freeze_const_globals"],
-        [movz, 23, 1, 0],
-        ['adr-lbl', 16, "rt_cli_argc"],
-        ['ldr-x', 24, 16, 0],
-        ['adr-lbl', 16, "rt_cli_argv"],
-        ['ldr-x', 25, 16, 0],
-        [lbl, ".La_cli_dd_find"],
-        ['cmp-r', 23, 24],
-        [bcond, "ge", ".La_cli_dd_done"],
-        ['add-r-lsl', 16, 25, 23, 3],
-        ['ldr-x', 0, 16, 0],
-        ['cmp-i', 0, 0],
-        [bcond, "eq", ".La_cli_dd_done"],
-        ['adr-lbl', 1, "a64_fl_dashdash"],
-        [bl, "a64_cstr_eq"],
-        ['cmp-i', 0, 0],
-        [bcond, "ne", ".La_cli_dd_found"],
-        ['add-i', 23, 23, 1],
-        [b, ".La_cli_dd_find"],
-        [lbl, ".La_cli_dd_found"],
-        ['add-i', 23, 23, 1],
-        ['sub-i', 24, 24, 1],
-        [lbl, ".La_cli_dd_build"],
-        ['cmp-r', 24, 23],
-        [bcond, "lt", ".La_cli_dd_done"],
-        ['add-r-lsl', 16, 25, 24, 3],
-        ['ldr-x', 0, 16, 0],
-        [bl, "rt_w1s_str_from_cstr"],
-        ['adr-lbl', 16, "rt_user_cli_list"],
-        ['ldr-x', 1, 16, 0],
-        [bl, "rt_b_cons"],
-        ['adr-lbl', 16, "rt_user_cli_list"],
-        ['str-x', 0, 16, 0],
-        ['sub-i', 24, 24, 1],
-        [b, ".La_cli_dd_build"],
-        [lbl, ".La_cli_dd_done"],
-        ['adr-lbl', 16, "rt_opt_sbworker"],
-        ['ldr-x', 16, 16, 0],
-        ['cmp-i', 16, 0],
-        [bcond, "eq", ".La_cli_sbw_done"],
-        [bl, "rt_sandbox_worker_main"],
-        [b, ".La_cli_exit0"],
-        [lbl, ".La_cli_sbw_done"],
-        ['adr-lbl', 0, "xa_exports_table"],
-        ['adr-lbl', 1, "a64_cstr_xa_cli_main"],
-        [bl, "rt_find_export"],
-        ['cmp-i', 0, 0],
+xa_be_a64_tramp_start_ir_p3_opts(CliMainP, DdP) ->
+    xa_append_fast(
         [
-            bcond,
-            "eq",
-            case al_truthy(CliMainP) of
-                true -> ".La_cli_exit0";
-                false -> ".La_cli_nocli"
-            end
+            [bl, "rt_sigaction_ign_pipe"],
+            [bl, "rt_init_main_stk"],
+            [bl, "rt_cli_env_telemetry"],
+            [tbz, 0, 0, ".La_env_nogc"],
+            [movz, 16, 1, 0],
+            ['adr-lbl', 17, "a64_opt_gcstats"],
+            ['str-x', 16, 17, 0],
+            [lbl, ".La_env_nogc"],
+            [tbz, 0, 1, ".La_env_noprof"],
+            [movz, 16, 1, 0],
+            ['adr-lbl', 17, "a64_opt_profile"],
+            ['str-x', 16, 17, 0],
+            ['adr-lbl', 17, "a64_opt_profjson"],
+            ['str-x', 16, 17, 0],
+            [lbl, ".La_env_noprof"],
+            ['adr-lbl', 0, "a64_str_t_raw"],
+            [movz, 1, 1, 0],
+            [bl, "rt_intern_buf"],
+            ['adr-lbl', 16, "rt_val_t"],
+            ['str-x', 0, 16, 0],
+            [bl, "xa_init_program"],
+            [bl, "rt_freeze_const_globals"]
         ],
-        [movz, 1, 0, 0],
-        ['mov-rr', 2, 31],
-        [bl, "rt_call_clo"],
-        ['mov-rr', 25, 0],
-        [b, ".La_cli_after_call"]
-    ].
+        xa_append_fast(
+            case al_truthy(DdP) of
+                true ->
+                    [
+                        [movz, 23, 1, 0],
+                        ['adr-lbl', 16, "rt_cli_argc"],
+                        ['ldr-x', 24, 16, 0],
+                        ['adr-lbl', 16, "rt_cli_argv"],
+                        ['ldr-x', 25, 16, 0],
+                        [lbl, ".La_cli_dd_find"],
+                        ['cmp-r', 23, 24],
+                        [bcond, "ge", ".La_cli_dd_done"],
+                        ['add-r-lsl', 16, 25, 23, 3],
+                        ['ldr-x', 0, 16, 0],
+                        ['cmp-i', 0, 0],
+                        [bcond, "eq", ".La_cli_dd_done"],
+                        ['adr-lbl', 1, "a64_fl_dashdash"],
+                        [bl, "a64_cstr_eq"],
+                        ['cmp-i', 0, 0],
+                        [bcond, "ne", ".La_cli_dd_found"],
+                        ['add-i', 23, 23, 1],
+                        [b, ".La_cli_dd_find"],
+                        [lbl, ".La_cli_dd_found"],
+                        ['add-i', 23, 23, 1],
+                        ['sub-i', 24, 24, 1],
+                        [lbl, ".La_cli_dd_build"],
+                        ['cmp-r', 24, 23],
+                        [bcond, "lt", ".La_cli_dd_done"],
+                        ['add-r-lsl', 16, 25, 24, 3],
+                        ['ldr-x', 0, 16, 0],
+                        [bl, "rt_w1s_str_from_cstr"],
+                        ['adr-lbl', 16, "rt_user_cli_list"],
+                        ['ldr-x', 1, 16, 0],
+                        [bl, "rt_b_cons"],
+                        ['adr-lbl', 16, "rt_user_cli_list"],
+                        ['str-x', 0, 16, 0],
+                        ['sub-i', 24, 24, 1],
+                        [b, ".La_cli_dd_build"],
+                        [lbl, ".La_cli_dd_done"]
+                    ];
+                false -> nil
+            end,
+            [
+                ['adr-lbl', 16, "rt_opt_sbworker"],
+                ['ldr-x', 16, 16, 0],
+                ['cmp-i', 16, 0],
+                [bcond, "eq", ".La_cli_sbw_done"],
+                [bl, "rt_sandbox_worker_main"],
+                [b, ".La_cli_exit0"],
+                [lbl, ".La_cli_sbw_done"],
+                ['adr-lbl', 0, "xa_exports_table"],
+                ['adr-lbl', 1, "a64_cstr_xa_cli_main"],
+                [bl, "rt_find_export"],
+                ['cmp-i', 0, 0],
+                [
+                    bcond,
+                    "eq",
+                    case al_truthy(CliMainP) of
+                        true -> ".La_cli_exit0";
+                        false -> ".La_cli_nocli"
+                    end
+                ],
+                [movz, 1, 0, 0],
+                ['mov-rr', 2, 31],
+                [bl, "rt_call_clo"],
+                ['mov-rr', 25, 0],
+                [b, ".La_cli_after_call"]
+            ]
+        )
+    ).
 
 %% Without a custom CLI, validate and scan the native runtime options.
 % local
@@ -2600,6 +2616,53 @@ xa_be_a64_tramp_try_ir_c() ->
         ['ldr-x', 16, 9, 24],
         [br, 16]
     ].
+
+%% Compact non-JIT AArch64 `rt_sb_longjmp` + raw-mode `rt_jit_invoke_tramp` (omits 1.6 KB sandbox JIT handler).
+xa_be_a64_tramp_sb_raw_ir(SbljP, ShaniP, Crc32cP, CpuDetP) ->
+    xa_append_fast(
+        case al_truthy(SbljP) of
+            true ->
+                [
+                    [lbl, "rt_jit_invoke_tramp"],
+                    [cbnz, 3, ".La_jit_raw_deny"],
+                    ['mov-rr', 10, 0],
+                    [movz, 16, 0, 0],
+                    ['str-x', 16, 28, 200],
+                    ['cmp-i', 1, 8],
+                    [bcond, "gt", "rt_err_arity"],
+                    [b, ".La_cclo_regs"],
+                    [lbl, ".La_jit_raw_deny"],
+                    [movz, 0, 7, 0],
+                    [ret],
+                    [lbl, "rt_sb_longjmp"],
+                    ['ldr-x', 29, 28, 344],
+                    ['ldr-x', 16, 28, 352],
+                    ['mov-rr', 31, 16],
+                    ['ldr-x', 23, 28, 376],
+                    ['ldr-x', 24, 28, 384],
+                    ['ldr-x', 25, 28, 392],
+                    ['ldr-x', 16, 28, 360],
+                    [br, 16]
+                ];
+            false -> nil
+        end,
+        xa_append_fast(
+            case al_truthy(ShaniP) of
+                true -> xa_be_a64_tramp_sha256_hw_ir();
+                false -> nil
+            end,
+            xa_append_fast(
+                case al_truthy(Crc32cP) of
+                    true -> xa_be_a64_tramp_crc32c_hw_ir();
+                    false -> nil
+                end,
+                case al_truthy(CpuDetP) of
+                    true -> xa_be_a64_tramp_cpu_detect_ir();
+                    false -> nil
+                end
+            )
+        )
+    ).
 
 %% Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.
 xa_be_a64_tramp_sb_ir_opts_cpu(ShaniP, Crc32cP, CpuDetP) ->

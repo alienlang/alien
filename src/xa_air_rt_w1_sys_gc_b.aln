@@ -2104,6 +2104,16 @@
         ;; No symbol is left inside a heap range, which is what the copying path proves before clearing this flag.
         (call-void "rt_w2p_sym_young_clear")
         (ret 1)))
+
+    ;; Lightweight startup nursery soft-limit initializer replacing rt_freeze_const_globals when no const globals exist:
+    ;; retires any init prefix and installs the 1 MiB adaptive soft young-space limit without pulling perm-heap freezing.
+    (routine "rt_freeze_soft_init" () -> ()
+      (attrs noguard)
+      (if (!= (load i64 (i64->ptr (sym-addr "rt_const_frozen")) 0) 0)
+        (ret))
+      (if (!= (call "rt_w1s_promote_init_prefix") 0)
+        (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1))
+      (ret))
    ))
 
 ;; Part 15 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: 1 routines.

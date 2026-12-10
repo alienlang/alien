@@ -390,6 +390,7 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                                                 (RtName =:= "rt_b_char_code") orelse
                                                 (RtName =:= "rt_b_functionp") orelse
                                                 (RtName =:= "rt_b_mmap_file") orelse
+                                                (RtName =:= "rt_b_print_str") orelse
                                                 (RtName =:= "rt_b_proc_wait") orelse
                                                 (RtName =:= "rt_b_read_file") orelse
                                                 (RtName =:= "rt_b_slice_len") orelse
@@ -534,7 +535,8 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
                 end
             end
         end;
-        18 -> case ((RtName =:= "rt_b_recv_deadline") orelse
+        18 -> case ((RtName =:= "rt_b_print_err_str") orelse
+            (RtName =:= "rt_b_recv_deadline") orelse
             (RtName =:= "rt_b_recv_mbox_raw") orelse
             (RtName =:= "rt_b_string_length") orelse
             (RtName =:= "rt_b_f64_vec_sum_u")) of

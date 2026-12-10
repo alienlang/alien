@@ -8682,6 +8682,40 @@ func xaAirRtW1sGcArenaRoutinesBPart14() any {
 				[]any{alSym("ret"), 1},
 			},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_freeze_soft_init",
+			nil,
+			alSym("->"),
+			nil,
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("if"),
+				[]any{
+					alSym("!="),
+					[]any{
+						alSym("load"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_const_frozen"}},
+						0,
+					},
+					0,
+				},
+				[]any{alSym("ret")},
+			},
+			[]any{
+				alSym("if"),
+				[]any{alSym("!="), []any{alSym("call"), "rt_w1s_promote_init_prefix"}, 0},
+				[]any{
+					alSym("store"),
+					alSym("i64"),
+					[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_const_frozen"}},
+					0,
+					1,
+				},
+			},
+			[]any{alSym("ret")},
+		},
 	}
 }
 

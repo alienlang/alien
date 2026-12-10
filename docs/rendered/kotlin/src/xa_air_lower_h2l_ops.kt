@@ -4578,6 +4578,22 @@ fun xaAirH2lInstSlow(ins: Any?, op: Any?, dsts: Any?, origArgs: Any?, args: Any?
             )
         }
         (op == "call.rt" &&
+            (dsts == null || (dsts.second == null && (d0ty == null || d0ty == "val"))) &&
+            pairp(args) &&
+            xaListLen(args) == 2L &&
+            xaAirVOpTag(nth(0L, args)) == "imm-sym" &&
+            run {
+                val cn = (xaAirVOpArg1(nth(0L, args))).toString()
+                (cn == "rt_b_print" || cn == "rt_b_print_err")
+            } &&
+            xaAirH2lArgKindP(1L, ak1, origArgs, args, kmap, "string") != null) -> {
+            val cn = if ((xaAirVOpArg1(nth(0L, args))).toString() == "rt_b_print") "rt_b_print_str" else "rt_b_print_err_str"
+            return xaAirH2lEmitInst(
+                xaAirMkInst(dsts, "call.rt", listOf(listOf("imm-sym", cn), nth(1L, args)), facts, src, attrs),
+                st0
+            )
+        }
+        (op == "call.rt" &&
             pairp(dsts) &&
             dsts.second == null &&
             (d0ty == null || d0ty == "val") &&

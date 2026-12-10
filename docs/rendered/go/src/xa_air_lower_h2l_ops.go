@@ -5381,6 +5381,28 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			st0,
 		)
 	} else if (alEqual(op, "call.rt") &&
+		((dsts == nil) || ((alTail(dsts) == nil) && ((d0ty == nil) || alEqual(d0ty, "val")))) &&
+		pairp(args) &&
+		(xaListLen(args) == 2) &&
+		alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym")) &&
+		alTruthy(func() any {
+			cn := alStr(xaAirVOpArg1(nth(0, args)))
+			return (alEqual(cn, "rt_b_print") || alEqual(cn, "rt_b_print_err"))
+		}()) &&
+		alTruthy(xaAirH2lArgKindP(1, ak1, origArgs, args, kmap, "string"))) {
+		cn := func() any { if alEqual(alStr(xaAirVOpArg1(nth(0, args))), "rt_b_print") { return "rt_b_print_str" }; return "rt_b_print_err_str" }()
+		return xaAirH2lEmitInst(
+			xaAirMkInst(
+				dsts,
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), cn}, nth(1, args)},
+				facts,
+				src,
+				attrs,
+			),
+			st0,
+		)
+	} else if (alEqual(op, "call.rt") &&
 		pairp(dsts) &&
 		(alTail(dsts) == nil) &&
 		((d0ty == nil) || alEqual(d0ty, "val")) &&

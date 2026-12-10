@@ -587,6 +587,7 @@ func xaBeA64RtFixedArity1(rtName any) any {
 				alEqual(rtName, "rt_b_char_code") ||
 				alEqual(rtName, "rt_b_functionp") ||
 				alEqual(rtName, "rt_b_mmap_file") ||
+				alEqual(rtName, "rt_b_print_str") ||
 				alEqual(rtName, "rt_b_proc_wait") ||
 				alEqual(rtName, "rt_b_read_file") ||
 				alEqual(rtName, "rt_b_slice_len") ||
@@ -723,7 +724,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			return -1
 		}
 	case 18:
-		if (alEqual(rtName, "rt_b_recv_deadline") ||
+		if (alEqual(rtName, "rt_b_print_err_str") ||
+			alEqual(rtName, "rt_b_recv_deadline") ||
 			alEqual(rtName, "rt_b_recv_mbox_raw") ||
 			alEqual(rtName, "rt_b_string_length") ||
 			alEqual(rtName, "rt_b_f64_vec_sum_u")) {

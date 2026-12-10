@@ -1056,6 +1056,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_char_code") ||
             al_equal(rt_name, "rt_b_functionp") ||
             al_equal(rt_name, "rt_b_mmap_file") ||
+            al_equal(rt_name, "rt_b_print_str") ||
             al_equal(rt_name, "rt_b_proc_wait") ||
             al_equal(rt_name, "rt_b_read_file") ||
             al_equal(rt_name, "rt_b_slice_len") ||
@@ -1202,7 +1203,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
       case int64_t{18}:
       {
-        if (al_equal(rt_name, "rt_b_recv_deadline") ||
+        if (al_equal(rt_name, "rt_b_print_err_str") ||
+          al_equal(rt_name, "rt_b_recv_deadline") ||
           al_equal(rt_name, "rt_b_recv_mbox_raw") ||
           al_equal(rt_name, "rt_b_string_length") ||
           al_equal(rt_name, "rt_b_f64_vec_sum_u")) {

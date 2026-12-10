@@ -4874,17 +4874,24 @@ function xaAirRtW2pSymSweepRoutines() {
       [sym("attrs"), sym("noguard")],
       [sym("tc-store"), sym("weak-sym-dirty"), 0n],
       [
-        sym("memset"),
+        sym("let"),
         [
-          sym("i64->ptr"),
           [
-            sym("+"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n],
-            131072n
+            sym("bkts"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_sym_buckets"]], 0n]
           ]
         ],
-        [sym("trunc"), sym("i8"), 0n],
-        2048n
+        [
+          sym("if"),
+          [sym("!="), sym("bkts"), 0n],
+          [
+            sym("memset"),
+            [sym("i64->ptr"), [sym("+"), sym("bkts"), 131072n]],
+            [sym("trunc"), sym("i8"), 0n],
+            2048n
+          ]
+        ]
       ]
     ],
     [

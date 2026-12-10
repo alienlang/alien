@@ -4769,6 +4769,25 @@ pub fn xa_air_h2l_inst_slow(ins: Val, op: Val, dsts: Val, orig_args: Val, args: 
         let cat_p = ((xa_air_v_op_arg1(nth(0, args))).to_string() == "rt_ffi_copy_at");
         xa_air_h2l_emit_ffi_copy(cat_p, args, orig_args, tail(xa_air_h2l_const_fixnum(nth((if al_truthy(&(cat_p)) { 5 } else { 3 }), args), valtbl, blocks)), valtbl, blocks, kmap, dst, attrs, st0)
     } else if ((op == "call.rt") &&
+        (dsts.is_none() || (tail(dsts).is_none() && (d0ty.is_none() || (d0ty == "val")))) &&
+        pairp(args) &&
+        (xa_list_len(args) == 2) &&
+        al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym")) &&
+        al_truthy(&({
+            let cn = (xa_air_v_op_arg1(nth(0, args))).to_string();
+            ((cn == "rt_b_print") || (cn == "rt_b_print_err"))
+        })) &&
+        al_truthy(&(xa_air_h2l_arg_kind_p(1, ak1, orig_args, args, kmap, "string")))) {
+        let cn = if ((xa_air_v_op_arg1(nth(0, args))).to_string() == "rt_b_print") {
+            "rt_b_print_str"
+        } else {
+            "rt_b_print_err_str"
+        };
+        xa_air_h2l_emit_inst(
+            xa_air_mk_inst(dsts, "call.rt", vec![vec![sym("imm-sym"), cn], nth(1, args)], facts, src, attrs),
+            st0
+        )
+    } else if ((op == "call.rt") &&
         pairp(dsts) &&
         tail(dsts).is_none() &&
         (d0ty.is_none() || (d0ty == "val")) &&

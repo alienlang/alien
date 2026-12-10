@@ -3820,6 +3820,54 @@ private fun xaAirRtCoreVecIoPart3(): Any? {
             "->",
             listOf("val"),
             listOf("tailcall", "rt_print_fd", 2L, "argc", "argv")
+        ),
+        listOf(
+            "routine",
+            "rt_b_print_str",
+            listOf(listOf("s", "val")),
+            "->",
+            listOf("val"),
+            listOf(
+                "if",
+                listOf(
+                    "and",
+                    listOf("==", listOf("tc-load", "sandbox"), 2L),
+                    listOf("==", listOf("and", listOf("tc-load", "caps-mask"), 1L), 0L)
+                ),
+                listOf("call-void", "rt_sb_cap_err")
+            ),
+            listOf(
+                "if",
+                listOf("!=", listOf("and", listOf("val->i64", "s"), 7L), 2L),
+                listOf("call-void", "rt_err_type")
+            ),
+            listOf("call-void", "rt_write_cstr", 1L, "s"),
+            listOf("call-void", "rt_write_cstr", 1L, listOf("data", "rt_d_nl")),
+            listOf("ret", "s")
+        ),
+        listOf(
+            "routine",
+            "rt_b_print_err_str",
+            listOf(listOf("s", "val")),
+            "->",
+            listOf("val"),
+            listOf(
+                "if",
+                listOf(
+                    "and",
+                    listOf("==", listOf("tc-load", "sandbox"), 2L),
+                    listOf("==", listOf("and", listOf("tc-load", "caps-mask"), 1L), 0L)
+                ),
+                listOf("call-void", "rt_sb_cap_err")
+            ),
+            listOf(
+                "if",
+                listOf("!=", listOf("and", listOf("val->i64", "s"), 7L), 2L),
+                listOf("call-void", "rt_err_type")
+            ),
+            listOf("call-void", "rt_write_cstr", 2L, "s"),
+            listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_nl")),
+            listOf("ret", "s")
         )
     )
 }
@@ -4358,6 +4406,23 @@ private fun xaAirRtCoreVecIoPart5(): Any? {
                 listOf(
                     "if",
                     listOf("!=", "json_flag", 0L),
+                    listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_profj_end"))
+                )
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_print_profile_empty",
+            listOf(listOf("json_flag", "i64")),
+            "->",
+            null,
+            listOf("attrs", "noguard"),
+            listOf(
+                "if",
+                listOf("!=", "json_flag", 0L),
+                listOf(
+                    "progn",
+                    listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_profj_hdr")),
                     listOf("call-void", "rt_write_cstr", 2L, listOf("data", "rt_d_profj_end"))
                 )
             )

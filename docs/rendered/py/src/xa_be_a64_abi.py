@@ -595,6 +595,7 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
                 al_equal(rt_name, "rt_b_char_code") or
                 al_equal(rt_name, "rt_b_functionp") or
                 al_equal(rt_name, "rt_b_mmap_file") or
+                al_equal(rt_name, "rt_b_print_str") or
                 al_equal(rt_name, "rt_b_proc_wait") or
                 al_equal(rt_name, "rt_b_read_file") or
                 al_equal(rt_name, "rt_b_slice_len") or
@@ -723,7 +724,8 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
         else:
             return -1
     elif al_equal(__xar_case_k, 18):
-        if (al_equal(rt_name, "rt_b_recv_deadline") or
+        if (al_equal(rt_name, "rt_b_print_err_str") or
+            al_equal(rt_name, "rt_b_recv_deadline") or
             al_equal(rt_name, "rt_b_recv_mbox_raw") or
             al_equal(rt_name, "rt_b_string_length") or
             al_equal(rt_name, "rt_b_f64_vec_sum_u")):

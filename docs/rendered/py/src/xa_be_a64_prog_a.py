@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 67 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -630,14 +630,14 @@ def xa_be_a64_rt_data():
 def xa_be_a64_tramp_start_ir():
     return xa_be_a64_tramp_start_ir_opts(None)
 
-# Omit generic dispatch when the export table is known to contain the custom CLI entry.
-def xa_be_a64_tramp_start_ir_opts(cli_main_p):
+# Emit `_start` and the CLI dispatcher for AArch64 Linux ELFs (`cli-main-p` drops generic CLI, `dd-p` keeps `--` scan).
+def xa_be_a64_tramp_start_ir_opts_dd(cli_main_p, dd_p):
     return xa_append_fast(
         xa_be_a64_tramp_start_ir_p1(),
         xa_append_fast(
             xa_be_a64_tramp_start_ir_p2(),
             xa_append_fast(
-                xa_be_a64_tramp_start_ir_p3(cli_main_p),
+                xa_be_a64_tramp_start_ir_p3_opts(cli_main_p, dd_p),
                 (
                     xa_be_a64_tramp_start_exit_ir()
                     if al_truthy(cli_main_p)
@@ -661,6 +661,10 @@ def xa_be_a64_tramp_start_ir_opts(cli_main_p):
             )
         )
     )
+
+# Omit generic dispatch when the export table is known to contain the custom CLI entry.
+def xa_be_a64_tramp_start_ir_opts(cli_main_p):
+    return xa_be_a64_tramp_start_ir_opts_dd(cli_main_p, True)
 
 # Part 1 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Helper: a64_cstr_eq(x0=s1, x1=s2) -> x0=1|0.
 # local
@@ -894,83 +898,95 @@ def xa_be_a64_tramp_start_ir_p2():
 
 # Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 # local
-def xa_be_a64_tramp_start_ir_p3(cli_main_p):
-    return [
-        [sym("bl"), "rt_sigaction_ign_pipe"],
-        [sym("bl"), "rt_init_main_stk"],
-        [sym("bl"), "rt_cli_env_telemetry"],
-        [sym("tbz"), 0, 0, ".La_env_nogc"],
-        [sym("movz"), 16, 1, 0],
-        [sym("adr-lbl"), 17, "a64_opt_gcstats"],
-        [sym("str-x"), 16, 17, 0],
-        [sym("lbl"), ".La_env_nogc"],
-        [sym("tbz"), 0, 1, ".La_env_noprof"],
-        [sym("movz"), 16, 1, 0],
-        [sym("adr-lbl"), 17, "a64_opt_profile"],
-        [sym("str-x"), 16, 17, 0],
-        [sym("adr-lbl"), 17, "a64_opt_profjson"],
-        [sym("str-x"), 16, 17, 0],
-        [sym("lbl"), ".La_env_noprof"],
-        [sym("adr-lbl"), 0, "a64_str_t_raw"],
-        [sym("movz"), 1, 1, 0],
-        [sym("bl"), "rt_intern_buf"],
-        [sym("adr-lbl"), 16, "rt_val_t"],
-        [sym("str-x"), 0, 16, 0],
-        [sym("bl"), "xa_init_program"],
-        [sym("bl"), "rt_freeze_const_globals"],
-        [sym("movz"), 23, 1, 0],
-        [sym("adr-lbl"), 16, "rt_cli_argc"],
-        [sym("ldr-x"), 24, 16, 0],
-        [sym("adr-lbl"), 16, "rt_cli_argv"],
-        [sym("ldr-x"), 25, 16, 0],
-        [sym("lbl"), ".La_cli_dd_find"],
-        [sym("cmp-r"), 23, 24],
-        [sym("bcond"), "ge", ".La_cli_dd_done"],
-        [sym("add-r-lsl"), 16, 25, 23, 3],
-        [sym("ldr-x"), 0, 16, 0],
-        [sym("cmp-i"), 0, 0],
-        [sym("bcond"), "eq", ".La_cli_dd_done"],
-        [sym("adr-lbl"), 1, "a64_fl_dashdash"],
-        [sym("bl"), "a64_cstr_eq"],
-        [sym("cmp-i"), 0, 0],
-        [sym("bcond"), "ne", ".La_cli_dd_found"],
-        [sym("add-i"), 23, 23, 1],
-        [sym("b"), ".La_cli_dd_find"],
-        [sym("lbl"), ".La_cli_dd_found"],
-        [sym("add-i"), 23, 23, 1],
-        [sym("sub-i"), 24, 24, 1],
-        [sym("lbl"), ".La_cli_dd_build"],
-        [sym("cmp-r"), 24, 23],
-        [sym("bcond"), "lt", ".La_cli_dd_done"],
-        [sym("add-r-lsl"), 16, 25, 24, 3],
-        [sym("ldr-x"), 0, 16, 0],
-        [sym("bl"), "rt_w1s_str_from_cstr"],
-        [sym("adr-lbl"), 16, "rt_user_cli_list"],
-        [sym("ldr-x"), 1, 16, 0],
-        [sym("bl"), "rt_b_cons"],
-        [sym("adr-lbl"), 16, "rt_user_cli_list"],
-        [sym("str-x"), 0, 16, 0],
-        [sym("sub-i"), 24, 24, 1],
-        [sym("b"), ".La_cli_dd_build"],
-        [sym("lbl"), ".La_cli_dd_done"],
-        [sym("adr-lbl"), 16, "rt_opt_sbworker"],
-        [sym("ldr-x"), 16, 16, 0],
-        [sym("cmp-i"), 16, 0],
-        [sym("bcond"), "eq", ".La_cli_sbw_done"],
-        [sym("bl"), "rt_sandbox_worker_main"],
-        [sym("b"), ".La_cli_exit0"],
-        [sym("lbl"), ".La_cli_sbw_done"],
-        [sym("adr-lbl"), 0, "xa_exports_table"],
-        [sym("adr-lbl"), 1, "a64_cstr_xa_cli_main"],
-        [sym("bl"), "rt_find_export"],
-        [sym("cmp-i"), 0, 0],
-        [sym("bcond"), "eq", (".La_cli_exit0" if al_truthy(cli_main_p) else ".La_cli_nocli")],
-        [sym("movz"), 1, 0, 0],
-        [sym("mov-rr"), 2, 31],
-        [sym("bl"), "rt_call_clo"],
-        [sym("mov-rr"), 25, 0],
-        [sym("b"), ".La_cli_after_call"]
-    ]
+def xa_be_a64_tramp_start_ir_p3_opts(cli_main_p, dd_p):
+    return xa_append_fast(
+        [
+            [sym("bl"), "rt_sigaction_ign_pipe"],
+            [sym("bl"), "rt_init_main_stk"],
+            [sym("bl"), "rt_cli_env_telemetry"],
+            [sym("tbz"), 0, 0, ".La_env_nogc"],
+            [sym("movz"), 16, 1, 0],
+            [sym("adr-lbl"), 17, "a64_opt_gcstats"],
+            [sym("str-x"), 16, 17, 0],
+            [sym("lbl"), ".La_env_nogc"],
+            [sym("tbz"), 0, 1, ".La_env_noprof"],
+            [sym("movz"), 16, 1, 0],
+            [sym("adr-lbl"), 17, "a64_opt_profile"],
+            [sym("str-x"), 16, 17, 0],
+            [sym("adr-lbl"), 17, "a64_opt_profjson"],
+            [sym("str-x"), 16, 17, 0],
+            [sym("lbl"), ".La_env_noprof"],
+            [sym("adr-lbl"), 0, "a64_str_t_raw"],
+            [sym("movz"), 1, 1, 0],
+            [sym("bl"), "rt_intern_buf"],
+            [sym("adr-lbl"), 16, "rt_val_t"],
+            [sym("str-x"), 0, 16, 0],
+            [sym("bl"), "xa_init_program"],
+            [sym("bl"), "rt_freeze_const_globals"]
+        ],
+        xa_append_fast(
+            (
+                [
+                    [sym("movz"), 23, 1, 0],
+                    [sym("adr-lbl"), 16, "rt_cli_argc"],
+                    [sym("ldr-x"), 24, 16, 0],
+                    [sym("adr-lbl"), 16, "rt_cli_argv"],
+                    [sym("ldr-x"), 25, 16, 0],
+                    [sym("lbl"), ".La_cli_dd_find"],
+                    [sym("cmp-r"), 23, 24],
+                    [sym("bcond"), "ge", ".La_cli_dd_done"],
+                    [sym("add-r-lsl"), 16, 25, 23, 3],
+                    [sym("ldr-x"), 0, 16, 0],
+                    [sym("cmp-i"), 0, 0],
+                    [sym("bcond"), "eq", ".La_cli_dd_done"],
+                    [sym("adr-lbl"), 1, "a64_fl_dashdash"],
+                    [sym("bl"), "a64_cstr_eq"],
+                    [sym("cmp-i"), 0, 0],
+                    [sym("bcond"), "ne", ".La_cli_dd_found"],
+                    [sym("add-i"), 23, 23, 1],
+                    [sym("b"), ".La_cli_dd_find"],
+                    [sym("lbl"), ".La_cli_dd_found"],
+                    [sym("add-i"), 23, 23, 1],
+                    [sym("sub-i"), 24, 24, 1],
+                    [sym("lbl"), ".La_cli_dd_build"],
+                    [sym("cmp-r"), 24, 23],
+                    [sym("bcond"), "lt", ".La_cli_dd_done"],
+                    [sym("add-r-lsl"), 16, 25, 24, 3],
+                    [sym("ldr-x"), 0, 16, 0],
+                    [sym("bl"), "rt_w1s_str_from_cstr"],
+                    [sym("adr-lbl"), 16, "rt_user_cli_list"],
+                    [sym("ldr-x"), 1, 16, 0],
+                    [sym("bl"), "rt_b_cons"],
+                    [sym("adr-lbl"), 16, "rt_user_cli_list"],
+                    [sym("str-x"), 0, 16, 0],
+                    [sym("sub-i"), 24, 24, 1],
+                    [sym("b"), ".La_cli_dd_build"],
+                    [sym("lbl"), ".La_cli_dd_done"]
+                ]
+                if al_truthy(dd_p)
+                else None
+            ),
+            [
+                [sym("adr-lbl"), 16, "rt_opt_sbworker"],
+                [sym("ldr-x"), 16, 16, 0],
+                [sym("cmp-i"), 16, 0],
+                [sym("bcond"), "eq", ".La_cli_sbw_done"],
+                [sym("bl"), "rt_sandbox_worker_main"],
+                [sym("b"), ".La_cli_exit0"],
+                [sym("lbl"), ".La_cli_sbw_done"],
+                [sym("adr-lbl"), 0, "xa_exports_table"],
+                [sym("adr-lbl"), 1, "a64_cstr_xa_cli_main"],
+                [sym("bl"), "rt_find_export"],
+                [sym("cmp-i"), 0, 0],
+                [sym("bcond"), "eq", (".La_cli_exit0" if al_truthy(cli_main_p) else ".La_cli_nocli")],
+                [sym("movz"), 1, 0, 0],
+                [sym("mov-rr"), 2, 31],
+                [sym("bl"), "rt_call_clo"],
+                [sym("mov-rr"), 25, 0],
+                [sym("b"), ".La_cli_after_call"]
+            ]
+        )
+    )
 
 # Without a custom CLI, validate and scan the native runtime options.
 # local
@@ -2584,6 +2600,44 @@ def xa_be_a64_tramp_try_ir_c():
         [sym("ldr-x"), 16, 9, 24],
         [sym("br"), 16]
     ]
+
+# Compact non-JIT AArch64 `rt_sb_longjmp` + raw-mode `rt_jit_invoke_tramp` (omits 1.6 KB sandbox JIT handler).
+def xa_be_a64_tramp_sb_raw_ir(sblj_p, shani_p, crc32c_p, cpu_det_p):
+    return xa_append_fast(
+        (
+            [
+                [sym("lbl"), "rt_jit_invoke_tramp"],
+                [sym("cbnz"), 3, ".La_jit_raw_deny"],
+                [sym("mov-rr"), 10, 0],
+                [sym("movz"), 16, 0, 0],
+                [sym("str-x"), 16, 28, 200],
+                [sym("cmp-i"), 1, 8],
+                [sym("bcond"), "gt", "rt_err_arity"],
+                [sym("b"), ".La_cclo_regs"],
+                [sym("lbl"), ".La_jit_raw_deny"],
+                [sym("movz"), 0, 7, 0],
+                [sym("ret")],
+                [sym("lbl"), "rt_sb_longjmp"],
+                [sym("ldr-x"), 29, 28, 344],
+                [sym("ldr-x"), 16, 28, 352],
+                [sym("mov-rr"), 31, 16],
+                [sym("ldr-x"), 23, 28, 376],
+                [sym("ldr-x"), 24, 28, 384],
+                [sym("ldr-x"), 25, 28, 392],
+                [sym("ldr-x"), 16, 28, 360],
+                [sym("br"), 16]
+            ]
+            if al_truthy(sblj_p)
+            else None
+        ),
+        xa_append_fast(
+            (xa_be_a64_tramp_sha256_hw_ir() if al_truthy(shani_p) else None),
+            xa_append_fast(
+                (xa_be_a64_tramp_crc32c_hw_ir() if al_truthy(crc32c_p) else None),
+                (xa_be_a64_tramp_cpu_detect_ir() if al_truthy(cpu_det_p) else None)
+            )
+        )
+    )
 
 # Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.
 def xa_be_a64_tramp_sb_ir_opts_cpu(shani_p, crc32c_p, cpu_det_p):

@@ -6480,22 +6480,29 @@ func xaAirRtW2pSymSweepRoutines() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{alSym("tc-store"), alSym("weak-sym-dirty"), 0},
 			[]any{
-				alSym("memset"),
+				alSym("let"),
 				[]any{
-					alSym("i64->ptr"),
 					[]any{
-						alSym("+"),
+						alSym("bkts"),
+						alSym("i64"),
 						[]any{
 							alSym("load"),
 							alSym("i64"),
 							[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "rt_sym_buckets"}},
 							0,
 						},
-						131072,
 					},
 				},
-				[]any{alSym("trunc"), alSym("i8"), 0},
-				2048,
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("bkts"), 0},
+					[]any{
+						alSym("memset"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("bkts"), 131072}},
+						[]any{alSym("trunc"), alSym("i8"), 0},
+						2048,
+					},
+				},
 			},
 		},
 		[]any{

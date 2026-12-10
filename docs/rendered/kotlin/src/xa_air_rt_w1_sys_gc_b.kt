@@ -6734,6 +6734,29 @@ private fun xaAirRtW1sGcArenaRoutinesBPart14(): Any? {
                 listOf("call-void", "rt_w2p_sym_young_clear"),
                 listOf("ret", 1L)
             )
+        ),
+        listOf(
+            "routine",
+            "rt_freeze_soft_init",
+            null,
+            "->",
+            null,
+            listOf("attrs", "noguard"),
+            listOf(
+                "if",
+                listOf(
+                    "!=",
+                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_const_frozen")), 0L),
+                    0L
+                ),
+                listOf("ret")
+            ),
+            listOf(
+                "if",
+                listOf("!=", listOf("call", "rt_w1s_promote_init_prefix"), 0L),
+                listOf("store", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_const_frozen")), 0L, 1L)
+            ),
+            listOf("ret")
         )
     )
 }

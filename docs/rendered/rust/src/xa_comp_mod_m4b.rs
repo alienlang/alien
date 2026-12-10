@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 206 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 211 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -727,18 +727,39 @@ pub fn xa_air_m4b_static_rt_roots() -> Val {
     ]
 }
 
+/// Minimal startup roots for compact shaken static ELFs (`dd-p` adds `m4b_parse_cli_dashdash` deps when `cli-args` is live).
+pub fn xa_air_m4b_static_rt_roots_compact(dd_p: Val) -> Val {
+    let base = vec![
+        "rt_intern_buf",
+        "rt_freeze_const_globals",
+        "rt_sigaction_ign_pipe",
+        "rt_init_main_stk",
+        "rt_w1s_init_heap",
+        "rt_find_export",
+        "rt_write_cstr",
+        "rt_write_all",
+        "rt_cli_env_telemetry",
+        "rt_print_profile",
+        "rt_fatal_str",
+        "rt_call_clo"
+    ];
+    if al_truthy(&(dd_p)) {
+        cons("rt_w1s_str_from_cstr", cons("rt_b_cons", base))
+    } else {
+        base
+    }
+}
+
 /// Runtime calls only the generic startup dispatcher emits; an exported xa-cli-main already owns argument handling.
 pub fn xa_air_m4b_generic_cli_roots() -> Val {
     vec![
-        "rt_b_format_sexp",
-        "rt_b_string_to_number",
-        "rt_b_number_to_string",
         "rt_cstr_to_num",
         "rt_b_parse_lisp",
         "rt_cli_args_list",
-        "rt_b_car",
         "rt_apply_list",
-        "rt_w2s_cstr_len",
+        "rt_w1s_str_from_cstr",
+        "rt_b_cons",
+        "rt_b_reverse",
         "rt_cli_file_arg",
         "rt_cli_aln_file_arg",
         "rt_cli_aln_manifest",
@@ -747,6 +768,147 @@ pub fn xa_air_m4b_generic_cli_roots() -> Val {
         "rt_cli_run_comp_daemon",
         "rt_cli_emit_result"
     ]
+}
+
+/// Check every exported function in `names` against `funs`: mode `'zero` requires arity == 0, `'repl` checks arity == 2 or -1.
+// local
+fn xa_air_m4b_exports_arity_loop(names: Val, cmod: Val, funs: Val, mode: Val) -> Val {
+    if names.is_none() {
+        al_eq(mode, sym("zero"))
+    } else {
+        let nm = head(names);
+        if (!(al_truthy(&(xa_air_m4b_export_p(cmod, nm))))) {
+            xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+        } else {
+            let rec = xa_sb_get_val(nm, funs);
+            let ar = (if pairp(rec) { nth(1, rec) } else { -1 });
+            if al_eq(mode, sym("zero")) {
+                if (numberp(ar) && (ar == 0)) {
+                    xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+                } else {
+                    None
+                }
+            } else if (numberp(ar) && ((ar == 2) || (ar == -1))) {
+                true
+            } else {
+                xa_air_m4b_exports_arity_loop(tail(names), cmod, funs, mode)
+            }
+        }
+    }
+}
+
+/// True when every exported function in `cmod` has fixed arity 0 (so CLI argument flags cannot invoke any export).
+pub fn xa_air_m4b_exports_all_zero_p(cmod: Val) -> Val {
+    if (!cmod.is_none()) {
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("zero"))
+    } else {
+        None
+    }
+}
+
+/// True when at least one exported function in `cmod` can serve as a 2-arg `--repl-step` handler (arity 2 or variadic).
+pub fn xa_air_m4b_exports_has_repl_step_p(cmod: Val) -> Val {
+    if (!cmod.is_none()) {
+        xa_air_m4b_exports_arity_loop(xa_cmod_xcmfunord(cmod), cmod, xa_cmod_xcmfuns(cmod), sym("repl"))
+    } else {
+        None
+    }
+}
+
+/// Compute the shaken x86-64 trampoline bitmask from `cli-main-p`, kept runtime set `rt-kept`, `u-refs`, and `bclo-refs0`.
+pub fn xa_air_m4b_tramp_mask_from_kept(cli_main_p: Val, rt_kept: Val, u_refs: Val, bclo_refs0: Val) -> Val {
+    let m0 = (if al_truthy(&(cli_main_p)) { 1 } else { 0 });
+    let m1 = (if al_truthy(&(xa_sb_has_p("rt_gc_run", rt_kept))) { (m0 | 2) } else { m0 });
+    let try_p = al_or(
+        xa_sb_has_p("rt_b_xa_try", rt_kept),
+        || al_or(
+            xa_air_rt_refs_use_try_p(u_refs),
+            || al_or(
+                xa_sb_has_p("rt_w2p_try_fresh_arena", rt_kept),
+                || xa_sb_has_p("rt_w2p_exec_future_inline_try", rt_kept)
+            )
+        )
+    );
+    let catch_p = if (!al_truthy(&(try_p))) {
+        al_or(
+            xa_sb_has_p("rt_catch_barrier", rt_kept),
+            || al_or(
+                xa_sb_has_p("rt_unwind_return", rt_kept),
+                || al_or(
+                    xa_sb_has_p("rt_bad_ret", rt_kept),
+                    || al_or(
+                        xa_sb_has_p("rt_w2p_call_clo_barrier", rt_kept),
+                        || al_or(
+                            xa_air_rt_in_list_p("rt_catch_barrier", u_refs),
+                            || xa_air_rt_in_list_p("rt_unwind_return", u_refs)
+                        )
+                    )
+                )
+            )
+        )
+    } else {
+        None
+    };
+    let m2 = (if al_truthy(&(try_p)) { (m1 | 4) } else { (if al_truthy(&(catch_p)) { (m1 | 1024) } else { m1 }) });
+    let m3 = if (al_truthy(&(xa_sb_has_p("rt_clone_thread", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_pal_spawn_thread", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_pal_thread_spawn", rt_kept)))) {
+        (m2 | 8)
+    } else {
+        m2
+    };
+    let m4 = if (al_truthy(&(xa_sb_has_p("rt_tail_guard", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_tail_guard_chk", rt_kept))) ||
+            al_truthy(&(xa_air_rt_in_list_p("rt_tail_guard", u_refs)))) {
+        (m3 | 32)
+    } else {
+        m3
+    };
+    let m5 = if (al_truthy(&(xa_sb_has_p("rt_call_clo_vec", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_b_apply", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_w1s_apply", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_apply_list", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_apply_list_plain", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_w2p_task_vec_entry", rt_kept))) ||
+            al_truthy(&(xa_sb_has_p("rt_call_clo_task_vec", rt_kept)))) {
+        (m4 | 64)
+    } else {
+        m4
+    };
+    let m6 = if (al_truthy(&(xa_sb_has_p("rt_b_cli_args", rt_kept))) ||
+            al_truthy(&(xa_air_rt_in_list_p("rt_b_cli_args", u_refs))) ||
+            al_truthy(&(xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs0)))) {
+        (m5 | 128)
+    } else {
+        m5
+    };
+    let sblj_p = if al_truthy(&(try_p)) {
+        try_p
+    } else {
+        al_or(
+            xa_sb_has_p("rt_fatal_str", rt_kept),
+            || al_or(
+                xa_sb_has_p("rt_b_error", rt_kept),
+                || al_or(
+                    xa_sb_has_p("rt_w2s_error_uncaught", rt_kept),
+                    || al_or(
+                        xa_sb_has_p("rt_sb_longjmp", rt_kept),
+                        || al_or(
+                            xa_sb_has_p("rt_jit_invoke_tramp", rt_kept),
+                            || xa_sb_has_p("rt_w2p_actor_catch", rt_kept)
+                        )
+                    )
+                )
+            )
+        )
+    };
+    let m7 = (if al_truthy(&(sblj_p)) { (m6 | 256) } else { m6 });
+    if (al_truthy(&(xa_sb_has_p("rt_crc32c_raw", rt_kept))) ||
+        al_truthy(&(xa_sb_has_p("rt_crc32c_hw", rt_kept)))) {
+        (m7 | 512)
+    } else {
+        m7
+    }
 }
 
 /// Prove the startup lookup for export name `nm` succeeds using the exact export rules of `xa-build-user-data`.
@@ -2461,30 +2623,64 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
             xa_air_rt_full_raw_and_lbl_map()
         }
     } else {
-        let er0 = xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None);
-        let er1 = if al_truthy(&(compact_p)) {
-            er0
-        } else {
-            cons("rt_cstr_to_num", cons("rt_b_f64", cons("rt_w2p_alloc_vec_nil", er0)))
-        };
-        let extra_roots = (if pairp(has_quos_p) { xa_rev_prepend(has_quos_p, er1) } else { (if has_quos_p.is_none() { er1 } else { cons(
+        let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
+        let dd_p = al_or(
+            xa_air_rt_in_list_p("rt_b_cli_args", u_refs),
+            || xa_air_rt_in_list_p("rt_clo_cli_args", bclo_refs0)
+        );
+        let bclo_fns = xa_air_m4b_bclo_target_fns(bclo_refs0, bclo_tbl, None);
+        let init_q = xa_air_rt_scan_quos_roots(
+            xa_cmod_xcmquos(cmod0b),
+            true,
+            (if xa_cmod_xcmbigord(cmod0b).is_none() { None } else { vec!["rt_cstr_to_num"] })
+        );
+        let q_extra = (if pairp(has_quos_p) { has_quos_p } else { (if has_quos_p.is_none() { None } else { vec![
             "rt_w2s_qs_prefault",
-            cons(
-                "rt_w2s_qs_pf_kick",
+            "rt_w2s_qs_pf_kick",
+            "rt_w2p_alloc_vec_nil",
+            "rt_b_cons",
+            "rt_b_map_from_pairs",
+            "rt_b_f64",
+            "rt_cstr_to_num"
+        ] }) });
+        let u_all = xa_append_fast(bclo_fns, xa_append_fast(init_q, q_extra));
+        let er0 = if al_truthy(&(compact_p)) {
+            {
+                let sb = xa_air_m4b_static_rt_roots_compact(dd_p);
+                let s1 = (if al_truthy(&(cli_main_p)) { sb } else { xa_rev_prepend(xa_air_m4b_generic_cli_roots(), sb) });
+                xa_rev_prepend(u_all, s1)
+            }
+        } else {
+            xa_rev_prepend(
+                q_extra,
                 cons(
-                    "rt_w2p_alloc_vec_nil",
-                    cons("rt_b_cons", cons("rt_b_map_from_pairs", cons("rt_b_f64", cons("rt_cstr_to_num", er1))))
+                    "rt_cstr_to_num",
+                    cons(
+                        "rt_b_f64",
+                        cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None))
+                    )
                 )
             )
-        ) }) });
-        let roots = if al_truthy(&(xa_air_m4b_main_export_p(cmod0b))) {
-            extra_roots
+        };
+        let roots = if al_truthy(&(cli_main_p)) {
+            er0
         } else {
-            xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, extra_roots, compact_p)
+            xa_air_m4b_unbacked_jit_roots(u_refs, bclo_refs0, er0, compact_p)
         };
         let daemon_p = xa_air_m4b_daemon_export_p(cmod0b);
+        let all_zero_p = (if (!al_truthy(&(cli_main_p))) { xa_air_m4b_exports_all_zero_p(cmod0b) } else { None });
+        let has_repl_p = (if (!al_truthy(&(cli_main_p))) { xa_air_m4b_exports_has_repl_step_p(cmod0b) } else { None });
         let alts = if al_truthy(&(compact_p)) {
-            xa_air_rt_compact_elf_alts(u_refs, roots, daemon_p)
+            xa_air_rt_compact_elf_alts_ext(
+                u_refs,
+                u_all,
+                roots,
+                daemon_p,
+                cmod0b,
+                cli_main_p,
+                all_zero_p,
+                has_repl_p
+            )
         } else {
             None
         };
@@ -2499,19 +2695,18 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
             fast
         } else {
             let r1 = xa_air_rt_shaken_raw_from_refs_opts("x86-64", u_refs, roots, link_mode, index);
-            let nm1 = xa_air_rt_rform_names_map(nth(1, r1), HashMap::new());
-            if (al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", nm1))) &&
-                (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", nm1)))))) {
-                let r2 = xa_air_rt_shaken_raw_from_refs_opts(
+            let v1 = nth(4, r1);
+            if (al_truthy(&(xa_sb_has_p("rt_b_xa_jit_sandbox_isolated", v1))) &&
+                (!(al_truthy(&(xa_sb_has_p("rt_sandbox_worker_main", v1)))))) {
+                xa_air_rt_shaken_raw_from_refs_opts(
                     "x86-64",
                     u_refs,
                     cons("rt_sandbox_worker_main", roots),
                     link_mode,
                     index
-                );
-                xa_append_fast(r2, vec![xa_air_rt_rform_names_map(nth(1, r2), HashMap::new())])
+                )
             } else {
-                xa_append_fast(r1, vec![nm1])
+                r1
             }
         }
     }
@@ -2526,11 +2721,16 @@ fn xa_air_m4b_select_rt_tmpl_alts(index: Val, u_refs: Val, roots: Val, bclo_tbl:
     } else {
         let rnames = head(li);
         let recs = nth(2, li);
-        let wl0 = xa_air_m4b_tmpl_err_roots(
-            rnames,
-            xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(roots, u_refs))
-        );
-        let seed = if ((!prep.is_none()) &&
+        let wl0 = if al_truthy(&(compact_p)) {
+            xa_rev_prepend(xa_air_rt_compact_core_roots(), xa_rev_prepend(roots, u_refs))
+        } else {
+            xa_air_m4b_tmpl_err_roots(
+                rnames,
+                xa_rev_prepend(xa_air_rt_shake_core_roots(), xa_rev_prepend(roots, u_refs))
+            )
+        };
+        let seed = if ((!al_truthy(&(compact_p))) &&
+                (!prep.is_none()) &&
                 (!(al_at(prep, 4)).is_none()) &&
                 al_eq(compact_p, al_at(prep, 7)) &&
                 (!al_truthy(&(par_p)))) {
@@ -2547,7 +2747,7 @@ fn xa_air_m4b_select_rt_tmpl_alts(index: Val, u_refs: Val, roots: Val, bclo_tbl:
             v0
         };
         let kept = (if v1.is_none() { None } else { xa_air_m4b_tmpl_kept(rnames, v1, recs, None) });
-        if (xa_list_len(kept) < 48) {
+        if (xa_list_len(kept) < 2) {
             None
         } else if prep.is_none() {
             let pal = xa_air_rt_pal_data();
@@ -2593,18 +2793,19 @@ pub fn xa_air_m4b_stage2_rt_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, bclo
     let rt_fn_lbl_map = nth(3, raw);
     let rt_kept = (if al_truthy(&(uses_jit_p)) { None } else { nth(4, raw) });
     let cli_main_p = (if (!al_truthy(&(uses_jit_p))) { xa_air_m4b_main_export_p(cmod0b) } else { None });
-    let sst1a = if ((!prep.is_none()) && (!al_truthy(&(jit_note_p))) && (cli_main_p == al_at(prep, 6))) {
-        al_at(prep, 0)
+    let tramp_ir = if (al_truthy(&(compact_p)) && (!al_truthy(&(uses_jit_p)))) {
+        xa_air_m4b_trampoline_ir_mask(xa_air_m4b_tramp_mask_from_kept(cli_main_p, rt_kept, u_refs, bclo_refs0))
     } else {
-        xa_stream_add_ir(
-            xa_air_m4b_trampoline_ir_opts(cli_main_p),
-            4194304,
-            xa_stream_new(
-                (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() }),
-                None
-            )
-        )
+        xa_air_m4b_trampoline_ir_opts(cli_main_p)
     };
+    let sst1a = xa_stream_add_ir(
+        tramp_ir,
+        4194304,
+        xa_stream_new(
+            (if al_truthy(&(jit_note_p)) { xa_elf_air_jit_code_off() } else { xa_elf_code_off() }),
+            None
+        )
+    );
     let sst1 = if al_truthy(&(uses_jit_p)) {
         xa_stream_add_ir(xa_air_m4b_jit_compat_ir(), 4194304, sst1a)
     } else {
@@ -2767,7 +2968,7 @@ pub fn xa_air_m4b_stage1_user_mt_fpc(forms: Val, caps_str: Val, shk: Val, pure: 
                 let lfuncs = head(mpr);
                 let mod_data = tail(mpr);
                 let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
-                let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
+                let cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0));
                 let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
                 let lmod = xa_air_mk_mod("module", mod_data, lfuncs, vec!["target-independent"]);
                 vec![fn_lbl_map, cmod0b, data_map, lmod]
@@ -2782,7 +2983,7 @@ pub fn xa_air_m4b_stage1_user_mt_fpc(forms: Val, caps_str: Val, shk: Val, pure: 
             let lmod = xa_air_opt_compile_hmod(None, hmod);
             let lfuncs = xa_air_mod_funcs(lmod);
             let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
-            let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
+            let cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0));
             vec![fn_lbl_map, cmod0b, data_map, lmod]
         }
     };
@@ -4218,7 +4419,7 @@ pub fn xa_air_m4b_finish_hmod_ir(cmod0: Val, top_fn: Val, prof: Val, inline_p: V
     let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod1, (if al_truthy(&(inline_p)) { inline_p } else { no_inl }));
     let lfuncs0 = xa_air_mod_funcs(lmod0);
     let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0);
+    let cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs0, fn_lbl_map, top_fn, cmod0));
     let lmod = if prof.is_none() {
         lmod0
     } else {
@@ -4449,7 +4650,7 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
     let lmod = xa_air_opt_compile_hmod(None, hmod);
     let lfuncs = xa_air_mod_funcs(lmod);
     let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
-    let cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0);
+    let cmod0b = xa_air_preintern_data_loop(mod_data, xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0));
     let _verify = xa_air_m4b_verify_user(lmod);
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
     let bclo_tbl = xa_air_rt_bclo_table();
@@ -4458,7 +4659,7 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
     let q_roots = xa_air_m4b_mod_init_roots(lfuncs, mod_data);
     let raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, None, bclo_refs0, q_roots, bclo_tbl, index, None, true);
     let cli_main_p = xa_air_m4b_main_export_p(cmod0b);
-    let tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p);
+    let tramp_ir = xa_air_m4b_trampoline_ir_mask(xa_air_m4b_tramp_mask_from_kept(cli_main_p, nth(4, raw), u_refs, bclo_refs0));
     let stub_ir = xa_air_m4b_nonjit_stubs_ir(nth(4, raw));
     let sst1a = xa_stream_add_ir(tramp_ir, 4194304, xa_stream_new(xa_elf_code_off(), None));
     let sst1 = (if stub_ir.is_none() { sst1a } else { xa_stream_add_ir(stub_ir, 4194304, sst1a) });
@@ -4514,7 +4715,8 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
     let tbl3 = al_at(parts, 1);
     let fpre = xa_be_x64_fpx_user_table();
     let raw_items = xa_m4b_img_collect_items(tramp_ir, stub_ir, nth(4, raw), lfuncs, fn_lbl_map, fpre, tbl3, al_wrap((4194304 + al_at(parts, 2))));
-    let err_roots = xa_air_m4b_tmpl_err_roots(xa_air_rt_shake_core_roots(), None);
+    let core_roots = xa_air_rt_compact_core_roots();
+    let err_roots = xa_air_m4b_tmpl_err_roots(core_roots, None);
     let ctx = vec![
         sym("rt-air-ctx"),
         elf_bytes,
@@ -4529,7 +4731,7 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
         udata,
         bsssize,
         raw_items,
-        xa_air_rt_shake_core_roots(),
+        core_roots,
         err_roots,
         None,
         nth(2, sstf),
