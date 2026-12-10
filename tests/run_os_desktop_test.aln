@@ -547,7 +547,15 @@
                                        "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":1,\"c\":[[\"h\",0,0,16,16,1,2]]}" 5000000)) "ERR_ARG")
                        (equal (dcode (disp/os-display-commit-compact d w 3 1 1
                                        (cat "{\"v\":1,\"seq\":1,\"w\":400,\"h\":300,\"bg\":0,\"mh\":0,\"c\":[[\"t\",0,0,192,255,\"" (s/repeat "a" 129) "\"]]}") 5000000)) "ERR_LIMIT"))
-                  "compact: strict os_ui_json_lite validation (valid cmds, dup/unknown keys, clip balance, hit bounds, text budget)" ok)))
+                  "compact: strict os_ui_json_lite validation (valid cmds, dup/unknown keys, clip balance, hit bounds, text budget)" ok))
+         (ok (chk (let* ((d4k (disp/make-uidisplay 3840 2160 40 1 1 1 (map) (map) (map) (map) (map) (map) (map) (map)))
+                         (r-hi (disp/os-display-create-window d4k 3 1 8 0 68 2560 2000)) (d-hi0 (dmade d4k r-hi)) (w-hi (dsid r-hi))
+                         (d-hi (dnext d-hi0 (disp/os-display-ack-configure (dnext d-hi0 (disp/os-display-configure d-hi0 w-hi)) w-hi 1)))
+                         (r-ok (disp/os-display-create-window d4k 3 1 8 0 68 2560 1440)) (d-ok0 (dmade d4k r-ok)) (w-ok (dsid r-ok))
+                         (d-ok (dnext d-ok0 (disp/os-display-ack-configure (dnext d-ok0 (disp/os-display-configure d-ok0 w-ok)) w-ok 1))))
+                    (and (equal (dcode (disp/os-display-commit-compact d-hi w-hi 3 1 1 (compact 1 2560 2000) 5000000)) "ERR_LIMIT")
+                         (equal (dcode (disp/os-display-commit-compact d-ok w-ok 3 1 1 (compact 1 2560 1440) 5000000)) "OK")))
+                  "compact: viewport pixel cap rejects 2560x2000 (> 3,686,400) with ERR_LIMIT and accepts 2560x1440" ok)))
     ok))
 
 ;; Pixel commits: header binding, stride and length arithmetic, the frame cap and damage clipping.
@@ -1223,19 +1231,29 @@
 
 ;; True when flipping one byte at every offset in offs causes os-paint-strip-verify to return nil.
 (def- tamper-all-caught-p ((ref u8-vec) (st disp/UiStrip) (offs (list i64))) -> bool
-  (if (null offs) t
-    (let* ((o (car offs))
-           (bad (u8-vec-set ref o (fxxor (u8-vec-ref ref o) 1))))
-      (and (not (paint/os-paint-strip-verify (paint/make-uiframebuffer 1280 40 bad) 40 st "12:00"))
-           (tamper-all-caught-p ref st (cdr offs))))))
+  (or (null offs)
+      (let* ((o (car offs)) (bad (u8-vec-set ref o (fxxor (u8-vec-ref ref o) 1))))
+        (and (not (paint/os-paint-strip-verify (paint/make-uiframebuffer 1280 40 bad) 40 st "12:00"))
+             (tamper-all-caught-p ref st (cdr offs))))))
+
+;; True when flipping 1 byte at every prime-stride offset o, o+step, ... < n trips os-paint-strip-verify.
+(def- tamper-stride-caught-p ((ref u8-vec) (st disp/UiStrip) (o i64) (step i64) (n i64)) -> bool
+  (or (fx>= o n)
+      (and (not (paint/os-paint-strip-verify
+                  (paint/make-uiframebuffer 1280 40 (u8-vec-set ref o (fxxor (u8-vec-ref ref o) 1))) 40 st "12:00"))
+           (tamper-stride-caught-p ref st (fx+ o step) step n))))
+
+;; True when every pixel in [x0, x1) at row y of fb has alpha = 255.
+(def- row-opaque-p ((fb paint/UiFramebuffer) (x0 i64) (x1 i64) (y i64)) -> bool
+  (or (fx>= x0 x1)
+      (and (fx= (fxand (paint/os-paint-pixel-rgba fb x0 y) 255) 255) (row-opaque-p fb (fx+ x0 1) x1 y))))
 
 ;; Exhaustive row-by-row parity check comparing os-paint-strip-scratch and os-paint-strip-verify (glyph-bits-tbl,
 ;; all 95 printable ASCII bytes 32..126, non-ASCII/control replacement bytes 0, 10, 31, 127, 128, 255, the 'A'
 ;; badge bitmap, and clipped tail glyphs) directly against lib/os_ui_font.aln (font/os-ui-font-row).
 (def- test-disp-paint-font-parity () -> bool !io
   (let* ((ascii (byte-range-str 32 126 (strbuf-new 95)))
-         (repl-bs (list 0 10 31 127 128 255))
-         (repl-s (byte-list-str repl-bs (strbuf-new 6)))
+         (repl-bs (list 0 10 31 127 128 255)) (repl-s (byte-list-str repl-bs (strbuf-new 6)))
          (st (disp/make-uistrip nil ascii repl-s (idle-slots) 1 0 (vec 0 0 0 1)))
          (fb (paint/make-uiframebuffer 1280 40 (paint/os-paint-strip-scratch 1280 40 st "12:00")))
          (st-clip (disp/make-uistrip nil (cat ascii "!") repl-s (idle-slots) 1 0 (vec 0 0 0 1)))
@@ -1246,10 +1264,8 @@
                  (vec 6 1 1 2)))
          (ref-b (paint/os-paint-strip-scratch 1280 40 st-b "12:00"))
          (fb-b (paint/make-uiframebuffer 1280 40 ref-b))
-         (strip-bg (paint/os-paint-rgba 18 24 34))
-         (r1-fg (paint/os-paint-rgba 248 250 255))
-         (r2-fg (paint/os-paint-rgba 164 196 238))
-         (btn-bg (paint/os-paint-rgba 40 90 156))
+         (strip-bg (paint/os-paint-rgba 18 24 34)) (r1-fg (paint/os-paint-rgba 248 250 255))
+         (r2-fg (paint/os-paint-rgba 164 196 238)) (btn-bg (paint/os-paint-rgba 40 90 156))
          (btn-fg (paint/os-paint-rgba 255 255 255))
          (ok t)
          (ok (chk (ascii-rows-match-p fb 48 3 32 r1-fg strip-bg)
@@ -1263,8 +1279,17 @@
                        (paint/os-paint-strip-verify fb-b 40 st-b "12:00")
                        (fx= (paint/os-paint-fb-digest-fnv fb-b) 4076434148887725)
                        (tamper-all-caught-p ref-b st-b
-                         (list 0 5121 10340 61508 97480 143428 189640 194560 204799)))
-                  "paint font parity: strip verify catches every zone tamper & matches FNV-1a 4076434148887725" ok)))
+                         (list 0 5121 10340 61508 97480 143428 189640 194560 204799))
+                       (tamper-stride-caught-p ref-b st-b 0 101 204800))
+                  "paint font parity: strip verify catches dense prime-stride tamper & matches FNV-1a 4076434148887725" ok))
+         (ok (chk (let* ((zfb (paint/make-uiframebuffer 200 200 (u8-vec-make 160000 0)))
+                         (tfb (paint/os-paint-render-launcher-tile zfb 10 10 "App" "" nil t))
+                         (tfb3 (paint/os-paint-render-launcher-tile zfb 197 10 "A" "" nil nil))
+                         (tfb2 (paint/os-paint-render-launcher-tile zfb 198 10 "A" "" nil nil))
+                         (tfb1 (paint/os-paint-render-launcher-tile zfb 199 10 "A" "" nil nil)))
+                    (and (row-opaque-p tfb 10 122 11) (row-opaque-p tfb 18 114 20) (row-opaque-p tfb 58 74 118)
+                         (row-opaque-p tfb3 197 200 11) (row-opaque-p tfb2 198 200 11) (row-opaque-p tfb1 199 200 11)))
+                  "paint: launcher tile on zero-init buffer writes alpha=255 on all even/odd & short-span pixels" ok)))
     ok))
 
 ;; True when x is in xs.
