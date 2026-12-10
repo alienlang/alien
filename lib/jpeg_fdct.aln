@@ -1,0 +1,243 @@
+;;; lib/jpeg_fdct.aln -- Exact IJG jpeg_fdct_islow, rgb_ycc_convert, h2v2_downsample, and block quantization.
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero decode-graph imports, builds on x86-64, AArch64, and wasm32.
+;;; Matches libjpeg-turbo 3.1.0 JDCT_ISLOW (Pass 1 rows, Pass 2 cols, CONST_BITS=13, PASS1_BITS=2),
+;;; jccolor.c (SCALEBITS=16, CBCR_OFFSET+ONE_HALF-1=8421375), and jcsample.c (h2v2 alternating +1/+2 bias).
+
+(module jpeg_fdct
+  (export zz-to-nat-vec
+          rgb-to-y rgb-to-cb rgb-to-cr
+          replicate-edge! copy-row-padded! rgb-row-to-ycc! h2v2-downsample-row!
+          fdct-load-block! fdct-islow! fdct-quantize-zz!
+          build-q-recip)
+
+  ;; Inline 8-element row store into affine ws[base .. base+7].
+  (defmacro store-row8-m (ws base v0 v1 v2 v3 v4 v5 v6 v7)
+    (let ((b (sym "__rb"))
+          (w1 (sym "__rw1")) (w2 (sym "__rw2")) (w3 (sym "__rw3")) (w4 (sym "__rw4"))
+          (w5 (sym "__rw5")) (w6 (sym "__rw6")) (w7 (sym "__rw7")))
+      (list 'let* (list (list b base)
+                        (list (list w1 '!i64-vec) (list 'i64-vec-set ws b v0))
+                        (list (list w2 '!i64-vec) (list 'i64-vec-set w1 (list 'fx+ b 1) v1))
+                        (list (list w3 '!i64-vec) (list 'i64-vec-set w2 (list 'fx+ b 2) v2))
+                        (list (list w4 '!i64-vec) (list 'i64-vec-set w3 (list 'fx+ b 3) v3))
+                        (list (list w5 '!i64-vec) (list 'i64-vec-set w4 (list 'fx+ b 4) v4))
+                        (list (list w6 '!i64-vec) (list 'i64-vec-set w5 (list 'fx+ b 5) v5))
+                        (list (list w7 '!i64-vec) (list 'i64-vec-set w6 (list 'fx+ b 6) v6)))
+            (list 'i64-vec-set w7 (list 'fx+ b 7) v7))))
+
+  ;; Inline 8-element column store into affine ws[base + r*8] for r = 0..7.
+  (defmacro store-col8-m (ws base v0 v1 v2 v3 v4 v5 v6 v7)
+    (let ((b (sym "__cb"))
+          (w1 (sym "__cw1")) (w2 (sym "__cw2")) (w3 (sym "__cw3")) (w4 (sym "__cw4"))
+          (w5 (sym "__cw5")) (w6 (sym "__cw6")) (w7 (sym "__cw7")))
+      (list 'let* (list (list b base)
+                        (list (list w1 '!i64-vec) (list 'i64-vec-set ws b v0))
+                        (list (list w2 '!i64-vec) (list 'i64-vec-set w1 (list 'fx+ b 8) v1))
+                        (list (list w3 '!i64-vec) (list 'i64-vec-set w2 (list 'fx+ b 16) v2))
+                        (list (list w4 '!i64-vec) (list 'i64-vec-set w3 (list 'fx+ b 24) v3))
+                        (list (list w5 '!i64-vec) (list 'i64-vec-set w4 (list 'fx+ b 32) v4))
+                        (list (list w6 '!i64-vec) (list 'i64-vec-set w5 (list 'fx+ b 40) v5))
+                        (list (list w7 '!i64-vec) (list 'i64-vec-set w6 (list 'fx+ b 48) v6)))
+            (list 'i64-vec-set w7 (list 'fx+ b 56) v7))))
+
+  ;; Builds an i64-vec from a boxed integer vector literal.
+  (def- vec-to-i64-loop ((src (vec i64)) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) dst (vec-to-i64-loop src (i64-vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+
+  ;; ITU-T T.81 Figure A.6 zigzag-index-to-natural-order (r*8 + c) lookup table.
+  (def zz-to-nat-vec () -> i64-vec
+    (vec-to-i64-loop #(0 1 8 16 9 2 3 10
+                       17 24 32 25 18 11 4 5
+                       12 19 26 33 40 48 41 34
+                       27 20 13 6 7 14 21 28
+                       35 42 49 56 57 50 43 36
+                       29 22 15 23 30 37 44 51
+                       58 59 52 45 38 31 39 46
+                       53 60 61 54 47 55 62 63)
+                     (i64-vec-make 64 0) 0 64))
+
+  ;; Exact IJG rgb_ycc_convert luminance: (19595*R + 38470*G + 7471*B + 32768) >> 16.
+  (def rgb-to-y ((r i64) (g i64) (b i64)) -> i64
+    (fxshr (fx+ (fx+ (fx+ (fx* 19595 r) (fx* 38470 g)) (fx* 7471 b)) 32768) 16))
+
+  ;; Exact IJG rgb_ycc_convert Cb: (-11059*R - 21709*G + 32768*B + 8421375) >> 16.
+  (def rgb-to-cb ((r i64) (g i64) (b i64)) -> i64
+    (fxshr (fx+ (fx+ (fx+ (fx* -11059 r) (fx* -21709 g)) (fx* 32768 b)) 8421375) 16))
+
+  ;; Exact IJG rgb_ycc_convert Cr: (32768*R - 27439*G - 5329*B + 8421375) >> 16.
+  (def rgb-to-cr ((r i64) (g i64) (b i64)) -> i64
+    (fxshr (fx+ (fx+ (fx+ (fx* 32768 r) (fx* -27439 g)) (fx* -5329 b)) 8421375) 16))
+
+  ;; Replicates byte v into buf[off + i .. off + end).
+  (def- fill-edge-loop! ((buf !u8-vec) (off i64) (i i64) (end i64) (v i64)) -> !u8-vec
+    (if (fx>= i end) buf (fill-edge-loop! (u8-vec-set buf (fx+ off i) v) off (fx+ i 1) end v)))
+
+  ;; Extends rightmost valid sample at row-off + w - 1 out to row-off + pad-w.
+  (def replicate-edge! ((buf !u8-vec) (row-off i64) (w i64) (pad-w i64)) -> !u8-vec
+    (if (fx>= w pad-w)
+      buf
+      (let ((v (u8-vec-ref buf (fx+ row-off (fx- w 1)))))
+        (fill-edge-loop! buf row-off w pad-w v))))
+
+  ;; Copies one Gray8 scanline of width w into buf[dst-off..] and replicates rightmost sample to pad-w.
+  (def copy-row-padded! ((buf !u8-vec) (dst-off i64) (src u8-vec) (soff i64) (w i64) (pad-w i64)) -> !u8-vec
+    (replicate-edge! (u8-vec-copy buf dst-off src soff w) dst-off w pad-w))
+
+  ;; Converts one RGB8 scanline of width w into planar Y, Cb, Cr rows inside buf, replicating edges to pad-w.
+  (def- rgb-row-loop! ((src u8-vec) (sp i64) (x i64) (w i64) (buf !u8-vec)
+                       (y-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
+    (if (fx>= x w)
+      buf
+      (let* ((r (u8-vec-ref src sp))
+             (g (u8-vec-ref src (fx+ sp 1)))
+             (b (u8-vec-ref src (fx+ sp 2)))
+             (y (fxshr (fx+ (fx+ (fx+ (fx* 19595 r) (fx* 38470 g)) (fx* 7471 b)) 32768) 16))
+             (cb (fxshr (fx+ (fx+ (fx+ (fx* -11059 r) (fx* -21709 g)) (fx* 32768 b)) 8421375) 16))
+             (cr (fxshr (fx+ (fx+ (fx+ (fx* 32768 r) (fx* -27439 g)) (fx* -5329 b)) 8421375) 16))
+             ((b1 !u8-vec) (u8-vec-set buf (fx+ y-off x) y))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ cb-off x) cb)))
+        (rgb-row-loop! src (fx+ sp 3) (fx+ x 1) w (u8-vec-set b2 (fx+ cr-off x) cr) y-off cb-off cr-off))))
+
+  ;; Converts RGB8 scanline src[soff..] into Y/Cb/Cr rows in buf and edge-replicates all three planes to pad-w.
+  (def rgb-row-to-ycc! ((src u8-vec) (soff i64) (w i64) (pad-w i64) (buf !u8-vec)
+                        (y-off i64) (cb-off i64) (cr-off i64)) -> !u8-vec
+    (let* (((b1 !u8-vec) (rgb-row-loop! src soff 0 w buf y-off cb-off cr-off))
+           ((b2 !u8-vec) (replicate-edge! b1 y-off w pad-w))
+           ((b3 !u8-vec) (replicate-edge! b2 cb-off w pad-w)))
+      (replicate-edge! b3 cr-off w pad-w)))
+
+  ;; Exact IJG h2v2_downsample loop: 2x2 box average with alternating bias = 1 + (cx & 1).
+  (def- h2v2-ds-loop! ((buf !u8-vec) (r0 i64) (r1 i64) (dst i64) (cx i64) (out-cols i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ cx 2) out-cols)
+       (let* ((s0 (fx+ (fx+ (u8-vec-ref buf r0) (u8-vec-ref buf (fx+ r0 1)))
+                       (fx+ (u8-vec-ref buf r1) (u8-vec-ref buf (fx+ r1 1)))))
+              (s1 (fx+ (fx+ (u8-vec-ref buf (fx+ r0 2)) (u8-vec-ref buf (fx+ r0 3)))
+                       (fx+ (u8-vec-ref buf (fx+ r1 2)) (u8-vec-ref buf (fx+ r1 3)))))
+              ((b1 !u8-vec) (u8-vec-set buf dst (fxshr (fx+ s0 1) 2))))
+         (h2v2-ds-loop! (u8-vec-set b1 (fx+ dst 1) (fxshr (fx+ s1 2) 2))
+                        (fx+ r0 4) (fx+ r1 4) (fx+ dst 2) (fx+ cx 2) out-cols)))
+      ((fx< cx out-cols)
+       (let ((s0 (fx+ (fx+ (u8-vec-ref buf r0) (u8-vec-ref buf (fx+ r0 1)))
+                      (fx+ (u8-vec-ref buf r1) (u8-vec-ref buf (fx+ r1 1))))))
+         (u8-vec-set buf dst (fxshr (fx+ s0 (fx+ 1 (fxand cx 1))) 2))))
+      (t buf)))
+
+  ;; Downsamples 2 adjacent edge-padded chroma rows at r0-off, r1-off into out-cols samples at dst-off.
+  (def h2v2-downsample-row! ((buf !u8-vec) (r0-off i64) (r1-off i64) (dst-off i64) (out-cols i64)) -> !u8-vec
+    (h2v2-ds-loop! buf r0-off r1-off dst-off 0 out-cols))
+
+  ;; Loads an 8x8 block from plane[base..] with row stride into ws[0..63], level-shifting each sample by -128.
+  (def- load-block-loop! ((ws !i64-vec) (plane &u8-vec) (poff i64) (stride i64) (r i64)) -> !i64-vec
+    (if (fx>= r 8)
+      ws
+      (let ((wb (fxshl r 3)))
+        (load-block-loop!
+          (store-row8-m ws wb
+                        (fx- (u8-vec-ref plane poff) 128)
+                        (fx- (u8-vec-ref plane (fx+ poff 1)) 128)
+                        (fx- (u8-vec-ref plane (fx+ poff 2)) 128)
+                        (fx- (u8-vec-ref plane (fx+ poff 3)) 128)
+                        (fx- (u8-vec-ref plane (fx+ poff 4)) 128)
+                        (fx- (u8-vec-ref plane (fx+ poff 5)) 128)
+                        (fx- (u8-vec-ref plane (fx+ poff 6)) 128)
+                        (fx- (u8-vec-ref plane (fx+ poff 7)) 128))
+          plane (fx+ poff stride) stride (fx+ r 1)))))
+
+  ;; Loads 8x8 level-shifted [-128..127] samples from plane into ws[0..63].
+  (def fdct-load-block! ((ws !i64-vec) (plane &u8-vec) (base i64) (stride i64)) -> !i64-vec
+    (load-block-loop! ws plane base stride 0))
+
+  ;; Exact IJG jpeg_fdct_islow Pass 1: horizontal 1D DCT across rows 0..7 (CONST_BITS=13, PASS1_BITS=2).
+  (def- fdct-pass1! ((ws !i64-vec) (r i64)) -> !i64-vec
+    (if (fx>= r 8)
+      ws
+      (let* ((rb (fxshl r 3))
+             (d0 (i64-vec-ref ws rb)) (d1 (i64-vec-ref ws (fx+ rb 1)))
+             (d2 (i64-vec-ref ws (fx+ rb 2))) (d3 (i64-vec-ref ws (fx+ rb 3)))
+             (d4 (i64-vec-ref ws (fx+ rb 4))) (d5 (i64-vec-ref ws (fx+ rb 5)))
+             (d6 (i64-vec-ref ws (fx+ rb 6))) (d7 (i64-vec-ref ws (fx+ rb 7)))
+             (t0 (fx+ d0 d7)) (t7 (fx- d0 d7))
+             (t1 (fx+ d1 d6)) (t6 (fx- d1 d6))
+             (t2 (fx+ d2 d5)) (t5 (fx- d2 d5))
+             (t3 (fx+ d3 d4)) (t4 (fx- d3 d4))
+             (t10 (fx+ t0 t3)) (t13 (fx- t0 t3))
+             (t11 (fx+ t1 t2)) (t12 (fx- t1 t2))
+             (y0 (fxshl (fx+ t10 t11) 2))
+             (y4 (fxshl (fx- t10 t11) 2))
+             (ez1 (fx* (fx+ t12 t13) 4433))
+             (y2 (fxshr (fx+ (fx+ ez1 (fx* t13 6270)) 1024) 11))
+             (y6 (fxshr (fx+ (fx+ ez1 (fx* t12 -15137)) 1024) 11))
+             (oz1 (fx+ t4 t7)) (oz2 (fx+ t5 t6)) (oz3 (fx+ t4 t6)) (oz4 (fx+ t5 t7))
+             (oz5 (fx* (fx+ oz3 oz4) 9633))
+             (m4 (fx* t4 2446)) (m5 (fx* t5 16819)) (m6 (fx* t6 25172)) (m7 (fx* t7 12299))
+             (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+             (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+             (y7 (fxshr (fx+ (fx+ m4 (fx+ mz1 mz3)) 1024) 11))
+             (y5 (fxshr (fx+ (fx+ m5 (fx+ mz2 mz4)) 1024) 11))
+             (y3 (fxshr (fx+ (fx+ m6 (fx+ mz2 mz3)) 1024) 11))
+             (y1 (fxshr (fx+ (fx+ m7 (fx+ mz1 mz4)) 1024) 11)))
+        (fdct-pass1! (store-row8-m ws rb y0 y1 y2 y3 y4 y5 y6 y7) (fx+ r 1)))))
+
+  ;; Exact IJG jpeg_fdct_islow Pass 2: vertical 1D DCT across columns 0..7 (results scaled by 8).
+  (def- fdct-pass2! ((ws !i64-vec) (c i64)) -> !i64-vec
+    (if (fx>= c 8)
+      ws
+      (let* ((d0 (i64-vec-ref ws c)) (d1 (i64-vec-ref ws (fx+ c 8)))
+             (d2 (i64-vec-ref ws (fx+ c 16))) (d3 (i64-vec-ref ws (fx+ c 24)))
+             (d4 (i64-vec-ref ws (fx+ c 32))) (d5 (i64-vec-ref ws (fx+ c 40)))
+             (d6 (i64-vec-ref ws (fx+ c 48))) (d7 (i64-vec-ref ws (fx+ c 56)))
+             (t0 (fx+ d0 d7)) (t7 (fx- d0 d7))
+             (t1 (fx+ d1 d6)) (t6 (fx- d1 d6))
+             (t2 (fx+ d2 d5)) (t5 (fx- d2 d5))
+             (t3 (fx+ d3 d4)) (t4 (fx- d3 d4))
+             (t10 (fx+ t0 t3)) (t13 (fx- t0 t3))
+             (t11 (fx+ t1 t2)) (t12 (fx- t1 t2))
+             (y0 (fxshr (fx+ (fx+ t10 t11) 2) 2))
+             (y4 (fxshr (fx+ (fx- t10 t11) 2) 2))
+             (ez1 (fx* (fx+ t12 t13) 4433))
+             (y2 (fxshr (fx+ (fx+ ez1 (fx* t13 6270)) 16384) 15))
+             (y6 (fxshr (fx+ (fx+ ez1 (fx* t12 -15137)) 16384) 15))
+             (oz1 (fx+ t4 t7)) (oz2 (fx+ t5 t6)) (oz3 (fx+ t4 t6)) (oz4 (fx+ t5 t7))
+             (oz5 (fx* (fx+ oz3 oz4) 9633))
+             (m4 (fx* t4 2446)) (m5 (fx* t5 16819)) (m6 (fx* t6 25172)) (m7 (fx* t7 12299))
+             (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+             (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+             (y7 (fxshr (fx+ (fx+ m4 (fx+ mz1 mz3)) 16384) 15))
+             (y5 (fxshr (fx+ (fx+ m5 (fx+ mz2 mz4)) 16384) 15))
+             (y3 (fxshr (fx+ (fx+ m6 (fx+ mz2 mz3)) 16384) 15))
+             (y1 (fxshr (fx+ (fx+ m7 (fx+ mz1 mz4)) 16384) 15)))
+        (fdct-pass2! (store-col8-m ws c y0 y1 y2 y3 y4 y5 y6 y7) (fx+ c 1)))))
+
+  ;; Runs exact in-place IJG jpeg_fdct_islow on ws[0..63] (Pass 1 rows, Pass 2 cols).
+  (def fdct-islow! ((ws !i64-vec)) -> !i64-vec
+    (fdct-pass2! (fdct-pass1! ws 0) 0))
+
+  ;; Precomputes exact 24-bit reciprocals ceil(2^24 / q) for zigzag quantization table qtab[0..63].
+  (def- build-q-recip-loop ((qtab i64-vec) (dst !i64-vec) (k i64)) -> i64-vec
+    (if (fx>= k 64)
+      dst
+      (let ((q (i64-vec-ref qtab k)))
+        (build-q-recip-loop qtab (i64-vec-set dst k (fx/ (fx+ 16777216 (fx- q 1)) q)) (fx+ k 1)))))
+
+  ;; Builds exact division-free reciprocal table for symmetric quantization by 8*q (exact for |v| <= 524288, q in 1..255).
+  (def build-q-recip ((qtab i64-vec)) -> i64-vec
+    (build-q-recip-loop qtab (i64-vec-make 64 0) 0))
+
+  ;; Quantizes ws[0..63] (natural order) into ws[64..127] (zigzag order) via exact symmetric rounding by 8*qtab[k].
+  (def- quant-zz-loop! ((ws !i64-vec) (qtab i64-vec) (recip i64-vec) (zz-nat i64-vec) (k i64)) -> !i64-vec
+    (if (fx>= k 64)
+      ws
+      (let* ((v (i64-vec-ref ws (i64-vec-ref zz-nat k)))
+             (q (i64-vec-ref qtab k))
+             (h (fxshl q 2))
+             (rc (i64-vec-ref recip k))
+             (qv (if (fx>= v 0)
+                   (fxshr (fx* (fxshr (fx+ v h) 3) rc) 24)
+                   (fx- 0 (fxshr (fx* (fxshr (fx+ (fx- 0 v) h) 3) rc) 24)))))
+        (quant-zz-loop! (i64-vec-set ws (fx+ 64 k) qv) qtab recip zz-nat (fx+ k 1)))))
+
+  ;; Quantizes FDCT output ws[0..63] into zigzag-ordered coefficients ws[64..127].
+  (def fdct-quantize-zz! ((ws !i64-vec) (qtab i64-vec) (recip i64-vec) (zz-nat i64-vec)) -> !i64-vec
+    (quant-zz-loop! ws qtab recip zz-nat 0)))

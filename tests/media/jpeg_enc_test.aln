@@ -1,0 +1,519 @@
+;;; tests/media/jpeg_enc_test.aln -- Comprehensive unit, wire-format, restart, and round-trip tests for lib/jpeg_enc.aln.
+;;; Compiles with `--caps none --strict-types` and runs under both `-O2` and `--gc-size 65536`.
+
+(import result :as res)
+(import image :as img)
+(import jpeg :as jd)
+(import jpeg_enc_geom :as eg)
+(import jpeg_fdct :as fdct)
+(import jpeg_enc :as je)
+
+;; Fails with a clear message when condition ok is false.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "jpeg_enc_test FAIL: " msg))))
+
+;; Asserts that r is (res/Err want-msg).
+(def- chk-err ((r (res/Result str str)) (want str) (tag str)) -> i64
+  (match r
+    ((res/Ok _) (error (cat "jpeg_enc_test FAIL (" tag "): expected Err, got Ok")))
+    ((res/Err e) (chk (equal e want) (cat tag ": got '" e "', want '" want "'")))))
+
+;; Deterministic xorshift64* PRNG matching the Wave 10 holdout suite.
+(def- rng-next ((s i64)) -> i64
+  (let* ((a (fxxor s (fxshr s 12)))
+         (b (fxxor a (fxshl (fxand a 562949953421311) 11)))
+         (c (fxxor b (fxshr b 27))))
+    (fxand (fx+ (fx* c 2685821) 1) 1152921504606846975)))
+
+;; Fills a u8-vec of length n with deterministic PRNG bytes from seed.
+(def- fill-rand-u8 ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+  (if (fx>= i n) v (let ((ns (rng-next s))) (fill-rand-u8 (u8-vec-set v i (fxand ns 255)) (fx+ i 1) n ns))))
+
+;; Creates a deterministic RGB8 or Gray8 Image of size w x h using seed.
+(def- make-rand-img ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+  (let ((u (fill-rand-u8 (u8-vec-make (fx* (fx* w h) ch) 0) 0 (fx* (fx* w h) ch) seed)))
+    (match (img/image-make w h ch 8 u)
+      ((res/Ok im) im)
+      ((res/Err e) (error (cat "make-rand-img: " e))))))
+
+;; Creates a deterministic smooth gradient + checkerboard Image for round-trip quality tests.
+(def- fill-grad-loop ((v !u8-vec) (w i64) (h i64) (ch i64) (y i64) (x i64)) -> u8-vec
+  (cond
+    ((fx>= y h) v)
+    ((fx>= x w) (fill-grad-loop v w h ch (fx+ y 1) 0))
+    (t (let* ((idx (fx* (fx+ (fx* y w) x) ch))
+              (chk-b (if (fx= (fxand (fx+ (fxshr x 4) (fxshr y 4)) 1) 0) 16 -16))
+              (rv (fx+ 64 (fx+ (fx/ (fx* x 120) (if (fx> w 1) w 1)) chk-b)))
+              (gv (fx+ 64 (fx+ (fx/ (fx* y 120) (if (fx> h 1) h 1)) chk-b)))
+              (bv (fx+ 64 (fx+ (fx/ (fx* (fx+ x y) 60) (if (fx> (fx+ w h) 1) (fx+ w h) 1)) chk-b))))
+         (if (fx= ch 1)
+           (fill-grad-loop (u8-vec-set v idx rv) w h ch y (fx+ x 1))
+           (let* (((v1 !u8-vec) (u8-vec-set v idx rv))
+                  ((v2 !u8-vec) (u8-vec-set v1 (fx+ idx 1) gv)))
+             (fill-grad-loop (u8-vec-set v2 (fx+ idx 2) bv) w h ch y (fx+ x 1))))))))
+
+;; Builds a synthetic gradient+checkerboard Image of dimensions w x h x ch.
+(def- make-grad-img ((w i64) (h i64) (ch i64)) -> img/Image
+  (let ((u (fill-grad-loop (u8-vec-make (fx* (fx* w h) ch) 0) w h ch 0 0)))
+    (match (img/image-make w h ch 8 u)
+      ((res/Ok im) im)
+      ((res/Err e) (error (cat "make-grad-img: " e))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Strict-typed JpegEncOpts API and all 12 negative rejection cells
+;; ---------------------------------------------------------------------------
+
+;; Verifies JpegEncOpts constructor, predicate, accessors, and updaters under --strict-types.
+(def- test-opts-api () -> i64
+  (let* ((d (je/jpeg-enc-default-opts))
+         (c (je/jpeg-enc-opts 82 'y444 nil 12 2097152))
+         (u (je/jpegencopts-with-max-output-bytes
+              (je/jpegencopts-with-restart-interval
+                (je/jpegencopts-with-optimize-huffman
+                  (je/jpegencopts-with-subsampling
+                    (je/jpegencopts-with-quality d 82)
+                    'y444)
+                  nil)
+                12)
+              2097152)))
+    (chk (je/jpegencopts-p d) "default opts pred")
+    (chk (fx= (je/jpegencopts-quality d) 75) "default quality")
+    (chk (eq (je/jpegencopts-subsampling d) 'auto) "default subsampling")
+    (chk (je/jpegencopts-optimize-huffman d) "default opt")
+    (chk (fx= (je/jpegencopts-restart-interval d) 0) "default dri")
+    (chk (fx= (je/jpegencopts-max-output-bytes d) 67108864) "default max-out")
+    (chk (fx= (je/jpegencopts-quality c) (je/jpegencopts-quality u)) "updater quality")
+    (chk (eq (je/jpegencopts-subsampling c) (je/jpegencopts-subsampling u)) "updater sub")
+    (chk (eq (je/jpegencopts-optimize-huffman c) (je/jpegencopts-optimize-huffman u)) "updater opt")
+    (chk (fx= (je/jpegencopts-restart-interval c) (je/jpegencopts-restart-interval u)) "updater dri")
+    (chk (fx= (je/jpegencopts-max-output-bytes c) (je/jpegencopts-max-output-bytes u)) "updater max-out")
+    0))
+
+;; Verifies all 12 required negative rejection cells and exact diagnostic strings.
+(def- test-12-negatives () -> i64
+  (let* ((rgb (make-rand-img 16 16 3 101))
+         (gray (make-rand-img 16 16 1 102))
+         (rgba (match (img/image-make-cs 8 8 4 8 'rgba (u8-vec-make 256 128))
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (cmyk (match (img/image-make-cs 8 8 4 8 'cmyk (u8-vec-make 256 128))
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (rgb16 (match (img/image-make-cs 8 8 3 16 'rgb (u8-vec-make 384 0))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (hi64 (make-rand-img 64 64 3 20261210))
+         (d (je/jpeg-enc-default-opts)))
+    (chk-err (je/jpeg-encode rgb 0) "jpeg: quality out of range (1..100)" "neg1 q=0")
+    (chk-err (je/jpeg-encode rgb 101) "jpeg: quality out of range (1..100)" "neg2 q=101")
+    (chk-err (je/jpeg-encode rgba 75) "jpeg: alpha channel unsupported in JPEG; convert to RGB8 first" "neg3 rgba")
+    (chk-err (je/jpeg-encode cmyk 75) "jpeg: unsupported colorspace or channel count" "neg4 cmyk")
+    (chk-err (je/jpeg-encode rgb16 75) "jpeg: only 8-bit samples supported" "neg5 16bit")
+    (chk-err (je/jpeg-encode-opts gray (je/jpegencopts-with-subsampling d 'y420))
+             "jpeg: subsampling incompatible with image channels" "neg6 gray+y420")
+    (chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-subsampling d 'gray))
+             "jpeg: subsampling incompatible with image channels" "neg7 rgb+gray")
+    (chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-subsampling d 'y411))
+             "jpeg: unknown subsampling mode" "neg8 y411")
+    (chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-restart-interval d -1))
+             "jpeg: restart interval out of range (0..65535)" "neg9 dri=-1")
+    (chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-restart-interval d 65536))
+             "jpeg: restart interval out of range (0..65535)" "neg10 dri=65536")
+    (chk-err (je/jpeg-encode-opts rgb (je/jpegencopts-with-max-output-bytes d 512))
+             "jpeg: max-output-bytes out of range (1024..67108864)" "neg11 cap=512")
+    (chk-err (je/jpeg-encode-opts hi64 (je/jpegencopts-with-max-output-bytes (je/jpegencopts-with-quality d 95) 1024))
+             "jpeg: encoded output exceeds max-output-bytes" "neg12 cap-exceeded")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Chunked vs flat mid-MCU parity (chunk-rows = 5 on 32x24 'y420)
+;; ---------------------------------------------------------------------------
+
+;; Slices flat u8-vec into row-aligned chunks of crows rows each.
+(def- slice-chunks-loop ((src u8-vec) (row-b i64) (y i64) (h i64) (crows i64) (acc (list u8-vec))) -> (vec u8-vec)
+  (if (fx>= y h)
+    (apply vec (reverse acc))
+    (let* ((nr (if (fx< (fx- h y) crows) (fx- h y) crows))
+           (nb (fx* nr row-b))
+           (ch (u8-vec-copy (u8-vec-make nb 0) 0 src (fx* y row-b) nb)))
+      (slice-chunks-loop src row-b (fx+ y nr) h crows (cons ch acc)))))
+
+;; Verifies chunked (chunk-rows=5) vs flat 32x24 'y420 bit-exact output equality in both Huffman modes.
+(def- test-chunked-parity () -> i64
+  (let* ((flat (make-rand-img 32 24 3 9991))
+         (chunks (slice-chunks-loop (img/image-bytes flat) (fx* 32 3) 0 24 5 nil))
+         (chunked (match (img/image-make-chunked 32 24 3 8 'rgb chunks 5)
+                    ((res/Ok im) im) ((res/Err e) (error e))))
+         (o-fast (je/jpeg-enc-opts 75 'y420 nil 0 65536))
+         (o-opt (je/jpeg-enc-opts 75 'y420 t 0 65536))
+         (f1 (match (je/jpeg-encode-opts flat o-fast) ((res/Ok s) s) ((res/Err e) (error e))))
+         (c1 (match (je/jpeg-encode-opts chunked o-fast) ((res/Ok s) s) ((res/Err e) (error e))))
+         (f2 (match (je/jpeg-encode-opts flat o-opt) ((res/Ok s) s) ((res/Err e) (error e))))
+         (c2 (match (je/jpeg-encode-opts chunked o-opt) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (img/image-chunked-p chunked) "chunked image predicate")
+    (chk (equal f1 c1) "chunked vs flat bit-exact fast")
+    (chk (equal f2 c2) "chunked vs flat bit-exact opt")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Figure A.6 64-entry zigzag check, qscale, and DHT negative tests
+;; ---------------------------------------------------------------------------
+
+;; Builds a 64-entry vector #(1 2 ... 64) for verifying exact Figure A.6 permutation.
+(def- iota64-vec ((i i64) (acc (list i64))) -> (vec i64)
+  (if (fx>= i 64) (apply vec (reverse acc)) (iota64-vec (fx+ i 1) (cons (fx+ i 1) acc))))
+
+;; Checks every entry k=0..63 of built DQT matches Figure A.6 zigzag index + 1.
+(def- chk-fig-a6 ((dqt i64-vec) (zz i64-vec) (k i64)) -> i64
+  (if (fx>= k 64)
+    0
+    (progn
+      (chk (fx= (i64-vec-ref dqt k) (fx+ (i64-vec-ref zz k) 1)) (cat "fig A.6 mismatch at k=" (str k)))
+      (chk-fig-a6 dqt zz (fx+ k 1)))))
+
+;; Checks jpeg-enc-qscale bounds [1..255] across all base in 1..255 and q in 1..100.
+(def- chk-qscale-grid ((b i64) (q i64)) -> i64
+  (cond
+    ((fx> b 255) 0)
+    ((fx> q 100) (chk-qscale-grid (fx+ b 1) 1))
+    (t (let ((v (eg/jpeg-enc-qscale b q)))
+         (chk (and (fx>= v 1) (fx<= v 255)) "qscale range")
+         (if (fx= q 50) (chk (fx= v b) "qscale q=50 identity") 0)
+         (if (fx= q 100) (chk (fx= v 1) "qscale q=100 -> 1") 0)
+         (chk-qscale-grid b (fx+ q 1))))))
+
+;; Builds an i64-vec from a boxed integer vector.
+(def- v->i64 ((src (vec i64)) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) dst (v->i64 src (i64-vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+
+;; True iff a HuffTbl Result is Err.
+(def- is-huff-err ((r (res/Result je/HuffTbl str))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+;; Verifies Figure A.6 zigzag, qscale grid, Kraft edge cases, and illegal AC/DC DHT negatives.
+(def- test-dqt-and-dht-negatives () -> i64
+  (let* ((base (iota64-vec 0 nil))
+         (dqt (je/jpeg-enc-build-dqt base 50))
+         (zz (fdct/zz-to-nat-vec))
+         (b-ok (v->i64 #(0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
+         (b-2 (v->i64 #(0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
+         (b-full (v->i64 #(0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17)))
+    (chk-fig-a6 dqt zz 0)
+    (chk-qscale-grid 1 1)
+    ;; P14 Kraft postcondition negatives
+    (chk (not (eg/jpeg-enc-huff-kraft-ok 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "kraft sum=0")
+    (chk (not (eg/jpeg-enc-huff-kraft-ok 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "kraft == 65536")
+    (chk (not (eg/jpeg-enc-huff-kraft-ok 0 0 0 0 0 0 0 0 256 0 0 0 0 0 0 0)) "kraft b9=256")
+    (chk (eg/jpeg-enc-huff-kraft-ok 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) "kraft single symbol")
+    ;; DHT validator negatives: illegal AC symbols 0x10 and 0x0B, illegal DC 12, duplicate, length mismatch, full Kraft
+    (chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(16) (i64-vec-make 1 0) 0 1) t)) "illegal AC 0x10")
+    (chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(11) (i64-vec-make 1 0) 0 1) t)) "illegal AC 0x0B")
+    (chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(12) (i64-vec-make 1 0) 0 1) nil)) "illegal DC 12")
+    (chk (is-huff-err (je/jpeg-enc-validate-dht b-2 (v->i64 #(1 1) (i64-vec-make 2 0) 0 2) t)) "dup AC sym")
+    (chk (is-huff-err (je/jpeg-enc-validate-dht b-2 (v->i64 #(0) (i64-vec-make 1 0) 0 1) t)) "mismatched huffval len")
+    (chk (is-huff-err (je/jpeg-enc-validate-dht b-full (v->i64 #(0 1) (i64-vec-make 2 0) 0 2) nil)) "full kraft all-1s")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Test 4: Exhaustive 256^3 rgb_ycc_convert bounds check
+;; ---------------------------------------------------------------------------
+
+;; Checks all 256 B values for fixed (r, g) lie strictly in [0, 255].
+(def- chk-ycc-b ((r i64) (g i64) (b i64)) -> i64
+  (if (fx>= b 256)
+    0
+    (let ((y (fdct/rgb-to-y r g b))
+          (cb (fdct/rgb-to-cb r g b))
+          (cr (fdct/rgb-to-cr r g b)))
+      (if (and (fx>= y 0) (fx<= y 255) (fx>= cb 0) (fx<= cb 255) (fx>= cr 0) (fx<= cr 255))
+        (chk-ycc-b r g (fx+ b 1))
+        (error (cat "ycc out of range at " (str r) "," (str g) "," (str b)))))))
+
+;; Exhaustively verifies all 16,777,216 (R, G, B) triples for exact [0..255] bounds and corner values.
+(def- chk-ycc-rg ((r i64) (g i64)) -> i64
+  (cond
+    ((fx>= r 256) 0)
+    ((fx>= g 256) (chk-ycc-rg (fx+ r 1) 0))
+    (t (progn (chk-ycc-b r g 0) (chk-ycc-rg r (fx+ g 1))))))
+
+;; Runs the exhaustive 256^3 rgb_ycc_convert test and corner value checks.
+(def- test-exhaustive-ycc () -> i64
+  (chk (and (fx= (fdct/rgb-to-y 0 0 0) 0) (fx= (fdct/rgb-to-cb 0 0 0) 128) (fx= (fdct/rgb-to-cr 0 0 0) 128)) "ycc black")
+  (chk (and (fx= (fdct/rgb-to-y 255 255 255) 255) (fx= (fdct/rgb-to-cb 255 255 255) 128)
+            (fx= (fdct/rgb-to-cr 255 255 255) 128)) "ycc white")
+  (chk (fx= (fdct/rgb-to-cb 0 0 255) 255) "ycc pure blue Cb=255")
+  (chk (fx= (fdct/rgb-to-cr 255 0 0) 255) "ycc pure red Cr=255")
+  (chk (fx= (fdct/rgb-to-cb 255 255 0) 0) "ycc yellow Cb=0")
+  (chk (fx= (fdct/rgb-to-cr 0 255 255) 0) "ycc cyan Cr=0")
+  (chk-ycc-rg 0 0))
+
+;; ---------------------------------------------------------------------------
+;; Test 5: Dedicated marker parser & restart wire-contract tests
+;; ---------------------------------------------------------------------------
+
+;; Reads big-endian 16-bit int from str s at offset p.
+(def- be16 ((s str) (p i64)) -> i64
+  (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1))))
+
+;; Parses JPEG headers from pos=2 until SOS payload start, verifying SOI->APP0->DQT->SOF0->[DRI]->DHT->SOS order.
+(def- parse-headers ((s str) (p i64) (n i64) (stage i64) (dri-val i64)) -> (values i64 i64)
+  (if (fx>= (fx+ p 2) n)
+    (error "parse-headers: truncated before SOS")
+    (let ((b0 (byte s p))
+          (mk (byte s (fx+ p 1))))
+      (chk (fx= b0 255) "expected 0xFF marker prefix")
+      (let ((seg-len (be16 s (fx+ p 2))))
+        (chk (fx>= seg-len 2) "segment length >= 2")
+        (cond
+          ((fx= mk 224)
+           (chk (fx= stage 0) "APP0 must follow SOI")
+           (parse-headers s (fx+ p (fx+ 2 seg-len)) n 1 dri-val))
+          ((fx= mk 219)
+           (chk (or (fx= stage 1) (fx= stage 2)) "DQT ordering")
+           (parse-headers s (fx+ p (fx+ 2 seg-len)) n 2 dri-val))
+          ((fx= mk 192)
+           (chk (fx= stage 2) "SOF0 must follow DQT")
+           (parse-headers s (fx+ p (fx+ 2 seg-len)) n 3 dri-val))
+          ((fx= mk 221)
+           (chk (fx= stage 3) "DRI must follow SOF0")
+           (parse-headers s (fx+ p (fx+ 2 seg-len)) n 4 (be16 s (fx+ p 4))))
+          ((fx= mk 196)
+           (chk (or (fx= stage 3) (fx= stage 4) (fx= stage 5)) "DHT ordering")
+           (parse-headers s (fx+ p (fx+ 2 seg-len)) n 5 dri-val))
+          ((fx= mk 218)
+           (chk (fx= stage 5) "SOS must follow DHT")
+           (values (fx+ p (fx+ 2 seg-len)) dri-val))
+          (t (error (cat "unexpected marker 0x" (str mk)))))))))
+
+;; Scans entropy data from sos-start to EOI, checking stuffing, RST0..RST7 mod-8 cycle, and FF 00 FF D0 witness.
+;; Returns (values rst-count saw-ff00ffd0 first-rst-pos).
+(def- scan-entropy ((s str) (p i64) (n i64) (rst-cnt i64) (exp-rst i64)
+                    (saw-w bool) (first-rst i64)) -> (values i64 bool i64)
+  (if (fx>= p n)
+    (error "scan-entropy: missing EOI")
+    (let ((b (byte s p)))
+      (cond
+        ((not (fx= b 255))
+         (scan-entropy s (fx+ p 1) n rst-cnt exp-rst saw-w first-rst))
+        ((fx>= (fx+ p 1) n) (error "scan-entropy: trailing bare 0xFF"))
+        (t
+         (let ((m (byte s (fx+ p 1))))
+           (cond
+             ((fx= m 0)
+              (let ((is-w (and (fx= rst-cnt 0) (fx<= (fx+ p 4) n)
+                               (fx= (byte s (fx+ p 2)) 255) (fx= (byte s (fx+ p 3)) 208))))
+                (scan-entropy s (fx+ p 2) n rst-cnt exp-rst (or saw-w is-w) first-rst)))
+             ((and (fx>= m 208) (fx<= m 215))
+              (chk (fx= m (fx+ 208 exp-rst)) "RST marker mod-8 sequence")
+              (let ((fr (if (fx< first-rst 0) p first-rst)))
+                (scan-entropy s (fx+ p 2) n (fx+ rst-cnt 1) (fxand (fx+ exp-rst 1) 7) saw-w fr)))
+             ((fx= m 217)
+              (chk (fx= (fx+ p 2) n) "EOI must be final 2 bytes")
+              (if (fx>= p 2)
+                (let ((pm (byte s (fx- p 1)))
+                      (pp (byte s (fx- p 2))))
+                  (chk (not (and (fx= pp 255) (fx>= pm 208) (fx<= pm 215))) "no trailing RST before EOI"))
+                0)
+              (values rst-cnt saw-w first-rst))
+             (t (error (cat "unexpected marker inside entropy: " (str m)))))))))))
+
+;; Fills [idx .. hi) of 65536-entry decode LUT with (sym-v << 5) | bl.
+(def- fill-dec-range! ((idx i64) (hi i64) (ent i64) (lut !i64-vec)) -> !i64-vec
+  (if (fx>= idx hi) lut (fill-dec-range! (fx+ idx 1) hi ent (i64-vec-set lut idx ent))))
+
+;; Fills all symbols of length bl for a DHT segment into packed 65536-entry lut.
+(def- fill-dec-len! ((s str) (off i64) (bl i64) (j i64) (cnt i64) (code i64) (vi i64) (lut !i64-vec))
+  -> !i64-vec
+  (if (fx>= j cnt)
+    lut
+    (let* ((sym-v (byte s (fx+ off (fx+ 21 vi))))
+           (sh (fx- 16 bl))
+           (lo (fxshl code sh))
+           (hi (fx+ lo (fxshl 1 sh)))
+           (ent (fxor (fxshl sym-v 5) bl)))
+      (fill-dec-len! s off bl (fx+ j 1) cnt (fx+ code 1) (fx+ vi 1) (fill-dec-range! lo hi ent lut)))))
+
+;; Builds a 65536-entry 16-bit Huffman decode LUT (entry = (sym << 5) | len) from a DHT segment at s[off..].
+(def- build-dec-tab-loop ((s str) (off i64) (bl i64) (code i64) (vi i64) (lut !i64-vec)) -> i64-vec
+  (if (fx> bl 16)
+    lut
+    (let* ((cnt (byte s (fx+ off (fx+ 4 bl))))
+           ((l1 !i64-vec) (fill-dec-len! s off bl 0 cnt code vi lut)))
+      (build-dec-tab-loop s off (fx+ bl 1) (fxshl (fx+ code cnt) 1) (fx+ vi cnt) l1))))
+
+;; Extracts the 4 DHT 16-bit decode LUTs (dc0, ac0, dc1, ac1) from a 3-component JPEG.
+(def- extract-dhts ((s str) (p i64) (n i64) (d0 i64-vec) (a0 i64-vec) (d1 i64-vec) (a1 i64-vec))
+  -> (vec i64-vec)
+  (let ((mk (byte s (fx+ p 1)))
+        (seg-len (be16 s (fx+ p 2))))
+    (cond
+      ((fx= mk 218) (vec d0 a0 d1 a1))
+      ((fx= mk 196)
+       (let ((id (byte s (fx+ p 4)))
+             (lut (build-dec-tab-loop s p 1 0 0 (i64-vec-make 65536 0)))
+             (np (fx+ p (fx+ 2 seg-len))))
+         (cond
+           ((fx= id 0) (extract-dhts s np n lut a0 d1 a1))
+           ((fx= id 16) (extract-dhts s np n d0 lut d1 a1))
+           ((fx= id 1) (extract-dhts s np n d0 a0 lut a1))
+           (t (extract-dhts s np n d0 a0 d1 lut)))))
+      (t (extract-dhts s (fx+ p (fx+ 2 seg-len)) n d0 a0 d1 a1)))))
+
+;; Unstuffs entropy bytes s[p..end) into a u8-vec for exact interval-0 bit counting.
+(def- unstuff-loop ((s str) (p i64) (end i64) (out !u8-vec) (oi i64)) -> (values u8-vec i64)
+  (if (fx>= p end)
+    (values out oi)
+    (let ((b (byte s p)))
+      (if (fx= b 255)
+        (unstuff-loop s (fx+ p 2) end (u8-vec-set out oi 255) (fx+ oi 1))
+        (unstuff-loop s (fx+ p 1) end (u8-vec-set out oi b) (fx+ oi 1))))))
+
+;; Peeks 16 bits MSB-first from unstuffed buffer u[0..n) at bit position bit-pos.
+(def- peek16 ((u u8-vec) (n i64) (bit-pos i64)) -> i64
+  (let* ((bi (fxshr bit-pos 3))
+         (bo (fxand bit-pos 7))
+         (b0 (if (fx< bi n) (u8-vec-ref u bi) 255))
+         (b1 (if (fx< (fx+ bi 1) n) (u8-vec-ref u (fx+ bi 1)) 255))
+         (b2 (if (fx< (fx+ bi 2) n) (u8-vec-ref u (fx+ bi 2)) 255))
+         (w (fxor (fxor (fxshl b0 16) (fxshl b1 8)) b2)))
+    (fxand (fxshr w (fx- 8 bo)) 65535)))
+
+;; Advances bit-pos through AC symbols of one Huffman-coded 8x8 block.
+(def- skip-huff-ac ((u u8-vec) (n i64) (k i64) (p i64) (ac-lut i64-vec)) -> i64
+  (if (fx>= k 64)
+    p
+    (let* ((ae (i64-vec-ref ac-lut (peek16 u n p)))
+           (sym-v (fxshr ae 5))
+           (al (fxand ae 31))
+           (p1 (fx+ p al)))
+      (cond
+        ((fx= sym-v 0) p1)
+        ((fx= sym-v 240) (skip-huff-ac u n (fx+ k 16) p1 ac-lut))
+        (t (let ((r (fxshr sym-v 4))
+                 (sz (fxand sym-v 15)))
+             (skip-huff-ac u n (fx+ k (fx+ r 1)) (fx+ p1 sz) ac-lut)))))))
+
+;; Advances bit-pos through one Huffman-coded 8x8 block (DC + AC) and returns new bit-pos.
+(def- skip-huff-blk ((u u8-vec) (n i64) (bp i64) (dc-lut i64-vec) (ac-lut i64-vec)) -> i64
+  (let* ((de (i64-vec-ref dc-lut (peek16 u n bp)))
+         (dcat (fxshr de 5))
+         (dl (fxand de 31)))
+    (skip-huff-ac u n 1 (fx+ bp (fx+ dl dcat)) ac-lut)))
+
+;; Checks 16x16 y444 dri=1 witness for FF 00 FF D0 with 1..7 pad bits and round-trip decode.
+(def- chk-rst-witness ((im16 img/Image) (opt bool) (tag str)) -> i64
+  (let* ((e0 (i64-vec-make 1 0))
+         (opts (je/jpeg-enc-opts 75 'y444 opt 1 65536))
+         (jpg (match (je/jpeg-encode-opts im16 opts)
+                ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (and (fx= (byte jpg 0) 255) (fx= (byte jpg 1) 216)) (cat tag " SOI"))
+    (bind ((sos-p i64) (dri-v i64)) (parse-headers jpg 2 (len jpg) 0 0)
+      (chk (fx= dri-v 1) (cat tag " DRI=1"))
+      (bind ((rc i64) (saw-w bool) (fr i64))
+        (scan-entropy jpg sos-p (len jpg) 0 0 nil -1)
+        (chk (fx= rc 3) (cat tag " 3 RST markers"))
+        (chk saw-w (cat tag " mandatory FF 00 FF D0"))
+        (let ((hts (extract-dhts jpg 2 (len jpg) e0 e0 e0 e0)))
+          (bind ((ub u8-vec) (un i64)) (unstuff-loop jpg sos-p fr (u8-vec-make (fx- fr sos-p) 0) 0)
+            (let* ((bp1 (skip-huff-blk ub un 0 (vec-ref hts 0) (vec-ref hts 1)))
+                   (bp2 (skip-huff-blk ub un bp1 (vec-ref hts 2) (vec-ref hts 3)))
+                   (bp3 (skip-huff-blk ub un bp2 (vec-ref hts 2) (vec-ref hts 3)))
+                   (rem (fxand bp3 7))
+                   (pad (if (fx= rem 0) 0 (fx- 8 rem))))
+              (chk (and (fx>= pad 1) (fx<= pad 7)) (cat tag " pad bits must be 1..7, got " (str pad)))
+              (chk (fx= (fx+ bp3 pad) (fxshl un 3)) (cat tag " exact interval 0 bytes")))))
+        (match (jd/jpeg-decode jpg)
+          ((res/Ok dec)
+           (chk (and (fx= (img/image-width (jd/jpegdecoded-image dec)) 16)
+                     (fx= (img/image-height (jd/jpegdecoded-image dec)) 16))
+                (cat tag " decode dims")))
+          ((res/Err e) (error (cat tag " decode failed: " e))))))))
+
+;; Checks 16x16 y444 dri=4 exact multiple emits 0 restart markers.
+(def- chk-rst-exact ((im16 img/Image) (opt bool) (tag str)) -> i64
+  (let* ((opts (je/jpeg-enc-opts 75 'y444 opt 4 65536))
+         (jpg (match (je/jpeg-encode-opts im16 opts)
+                ((res/Ok s) s) ((res/Err e) (error e)))))
+    (bind ((sos-p i64) (dri-v i64)) (parse-headers jpg 2 (len jpg) 0 0)
+      (chk (fx= dri-v 4) (cat tag " DRI=4"))
+      (bind ((rc i64) (_w bool) (_f i64)) (scan-entropy jpg sos-p (len jpg) 0 0 nil -1)
+        (chk (fx= rc 0) (cat tag " 0 RST markers for exact multiple"))))))
+
+;; Checks 64x64 y444 dri=1 emits 63 restart markers cycling mod 8 and decodes cleanly.
+(def- chk-rst-64 ((im64 img/Image) (opt bool) (tag str)) -> i64
+  (let* ((opts (je/jpeg-enc-opts 75 'y444 opt 1 262144))
+         (jpg (match (je/jpeg-encode-opts im64 opts)
+                ((res/Ok s) s) ((res/Err e) (error e)))))
+    (bind ((sos-p i64) (dri-v i64)) (parse-headers jpg 2 (len jpg) 0 0)
+      (chk (fx= dri-v 1) (cat tag " DRI=1"))
+      (bind ((rc i64) (_w bool) (_f i64)) (scan-entropy jpg sos-p (len jpg) 0 0 nil -1)
+        (chk (fx= rc 63) (cat tag " 63 RST markers"))))
+    (match (jd/jpeg-decode jpg)
+      ((res/Ok dec)
+       (chk (and (fx= (img/image-width (jd/jpegdecoded-image dec)) 64)
+                 (fx= (img/image-height (jd/jpegdecoded-image dec)) 64))
+            (cat tag " 64x64 decode")))
+      ((res/Err e) (error (cat tag " decode failed: " e))))))
+
+;; Verifies FF 00 FF D0 witness with 1..7 pad bits, dri=4 exact multiple, and 64x64 dri=1 63-RST wrap.
+(def- test-restart-contracts () -> i64
+  (let ((im16 (make-rand-img 16 16 3 256))
+        (im64 (make-rand-img 64 64 3 4242)))
+    (chk-rst-witness im16 nil "witness-fast")
+    (chk-rst-witness im16 t "witness-opt")
+    (chk-rst-exact im16 nil "dri4-fast")
+    (chk-rst-exact im16 t "dri4-opt")
+    (chk-rst-64 im64 nil "rst63-fast")
+    (chk-rst-64 im64 t "rst63-opt")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Test 6: Boundary dimension round-trips across 'gray, 'y420, 'y444
+;; ---------------------------------------------------------------------------
+
+;; Computes sum of squared sample errors between two equal-sized contiguous Images.
+(def- sse-loop ((a u8-vec) (b u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((d (fx- (u8-vec-ref a i) (u8-vec-ref b i))))
+      (sse-loop a b (fx+ i 1) n (fx+ acc (fx* d d))))))
+
+;; Round-trips one (w, h, ch, sub, opt) configuration through jpeg-encode-opts and jpeg-decode.
+(def- chk-rt-one ((w i64) (h i64) (ch i64) (sub sym) (opt bool)) -> i64
+  (let* ((im (make-grad-img w h ch))
+         (opts (je/jpeg-enc-opts 85 sub opt 0 1048576))
+         (jpg (match (je/jpeg-encode-opts im opts)
+                ((res/Ok s) s) ((res/Err e) (error (cat "encode failed " (str w) "x" (str h) ": " e)))))
+         (dec (match (jd/jpeg-decode jpg)
+                ((res/Ok d) (jd/jpegdecoded-image d))
+                ((res/Err e) (error (cat "decode failed " (str w) "x" (str h) ": " e)))))
+         (n (fx* (fx* w h) ch))
+         (sse (sse-loop (img/image-bytes im) (img/image-bytes dec) 0 n 0)))
+    (chk (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h) (fx= (img/image-channels dec) ch))
+         (cat "rt dims " (str w) "x" (str h)))
+    ;; At Q85 on synthetic gradient+checkerboard, mean squared error must be small (<= 60.0 -> PSNR >= 30 dB)
+    (chk (fx<= sse (fx* n 60)) (cat "rt MSE too high at " (str w) "x" (str h) " sse=" (str sse)))
+    0))
+
+;; Runs round-trip checks across all 12 boundary dimensions and all 3 subsampling modes (both opt=nil and opt=t).
+(def- test-boundary-dims ((dims (list (pair i64 i64)))) -> i64
+  (if (null dims)
+    0
+    (let ((w (car (car dims)))
+          (h (cdr (car dims))))
+      (chk-rt-one w h 1 'gray nil)
+      (chk-rt-one w h 1 'gray t)
+      (chk-rt-one w h 3 'y420 nil)
+      (chk-rt-one w h 3 'y420 t)
+      (chk-rt-one w h 3 'y444 nil)
+      (chk-rt-one w h 3 'y444 t)
+      (test-boundary-dims (cdr dims)))))
+
+;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
+(def main () -> str
+  (test-opts-api)
+  (test-12-negatives)
+  (test-chunked-parity)
+  (test-dqt-and-dht-negatives)
+  (test-exhaustive-ycc)
+  (test-restart-contracts)
+  (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
+                            (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
+  "MEDIA_JPEG_ENC_OK")
