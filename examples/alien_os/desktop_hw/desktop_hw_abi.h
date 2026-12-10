@@ -47,6 +47,8 @@
 #define DHW_INP_MMIO_SIZE  0x1000ull
 #define DHW_KS_MMIO_BASE   0xD0004000ull
 #define DHW_KS_MMIO_SIZE   0x1000ull
+#define DHW_BLK_MMIO_BASE  0xD0005000ull
+#define DHW_BLK_MMIO_SIZE  0x1000ull
 
 /* Local APIC MMIO aperture (Ring-0 only, mapped in k_pml4, NEVER mapped in u_pml4). */
 #define DHW_LAPIC_BASE            0xFEE00000ull
@@ -140,8 +142,33 @@
 #define DHW_GPU_REG_WALL_MS     0x28u /* Monotonic host elapsed ms for preemption latency checks */
 
 #define DHW_VIRTIO_MAGIC        0x74726976u
+#define DHW_VIRTIO_DEV_BLK      2u
 #define DHW_VIRTIO_DEV_GPU      16u
 #define DHW_VIRTIO_DEV_INPUT    18u
+
+/* VirtIO-Blk MMIO registers (512-byte sector DMA with atomic fsync persistence). */
+#define DHW_BLK_REG_MAGIC       0x00u
+#define DHW_BLK_REG_VERSION     0x04u
+#define DHW_BLK_REG_DEVICE_ID   0x08u
+#define DHW_BLK_REG_CAPACITY    0x10u /* Total 512-byte sectors (0 if unattached) */
+#define DHW_BLK_REG_SECTOR      0x14u /* Target sector index [0, CAPACITY) */
+#define DHW_BLK_REG_BUF_GPA     0x18u /* Guest physical address of 512-byte DMA buffer */
+#define DHW_BLK_REG_CMD         0x1Cu /* 1=READ, 2=WRITE, 3=FLUSH(fsync) */
+#define DHW_BLK_REG_STATUS      0x20u /* 0=OK, 1=NO_DEV, 2=BOUNDS, 3=IO, 4=BAD_CMD */
+#define DHW_BLK_REG_READ_CNT    0x24u
+#define DHW_BLK_REG_WRITE_CNT   0x28u
+#define DHW_BLK_REG_FLUSH_CNT   0x2Cu
+
+#define DHW_BLK_SECTOR_SIZE     512u
+#define DHW_BLK_MAX_SECTORS     256u  /* 128 KiB fixed persistent disk aperture */
+#define DHW_BLK_CMD_READ        1u
+#define DHW_BLK_CMD_WRITE       2u
+#define DHW_BLK_CMD_FLUSH       3u
+#define DHW_BLK_ST_OK           0u
+#define DHW_BLK_ST_NO_DEV       1u
+#define DHW_BLK_ST_BOUNDS       2u
+#define DHW_BLK_ST_IO           3u
+#define DHW_BLK_ST_BAD_CMD      4u
 
 /* VirtIO-GPU flush tags distinguishing scanout lifecycle phases. */
 #define DHW_TAG_UNLOCKED_A      1u
@@ -151,6 +178,8 @@
 #define DHW_TAG_UNLOCKED_D      5u
 #define DHW_TAG_ROGUE_E         6u
 #define DHW_TAG_PTR_F           7u
+#define DHW_TAG_LEAVES_G        8u
+#define DHW_TAG_BLK_H           9u
 
 /* VirtIO-Input MMIO registers. */
 #define DHW_INP_REG_MAGIC       0x00u
@@ -212,6 +241,14 @@
 #define DHW_SCEN_D              4u
 #define DHW_SCEN_E              5u
 #define DHW_SCEN_F              6u
+#define DHW_SCEN_G              7u
+#define DHW_SCEN_H              8u
+
+/* Scenario H VirtIO-Blk operation selectors passed in BootInfo.blk_op. */
+#define DHW_BLK_OP_NONE          0u
+#define DHW_BLK_OP_WRITE         1u /* Boot 1: increment TPM NV + write SHA-256 manifest & payload + fsync */
+#define DHW_BLK_OP_VERIFY        2u /* Boot 2/3: verify SHA-256 manifest + TPM NV epoch + read payload */
+#define DHW_BLK_OP_ROLLBACK_BUMP 3u /* Advance TPM NV counter without rewriting blk image (stale-epoch test) */
 
 #define DHW_BOOTINFO_MAGIC      0x414F4857u /* "AOHW" */
 
@@ -220,6 +257,7 @@ typedef struct {
     uint32_t scenario;
     uint32_t quiet_window_ms;
     uint32_t sealed_wctr; /* >0: cold-restart rollback check against persisted TPM 2.0 NV */
+    uint32_t blk_op;      /* Scenario H sub-operation (DHW_BLK_OP_*) */
 } DhwBootInfo;
 
 #endif /* DESKTOP_HW_ABI_H */
