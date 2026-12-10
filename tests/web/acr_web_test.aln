@@ -273,9 +273,52 @@
          (chk "cdc-resumes-after-ack-resync" e3)
          (chk "cdc-prev-tx-gap-detected" e4))))
 
+;; Keep-alive split-header deadline regression: Request 2 arriving near end of idle window gets full header-timeout-ms,
+;; while a keep-alive slowloris sending a partial Request 2 is capped at header-timeout-ms rather than idle-timeout-ms.
+(def- test-http1-ka-timeout () -> bool (!io !fs-ro !actors)
+  (let* ((opts (srv/make-webserveropts 1 100 350 1400 2000 (wt/WEB-DEFAULT-BODY-BYTES) (wt/default-socket-budget) (map)))
+         (ws-r (srv/web-server-start-opts 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ka-ok")) opts)))
+    (match ws-r
+      ((res/Err _) (chk "ka-tmo-start" nil))
+      ((res/Ok ws)
+       (let* ((p (srv/web-server-port ws))
+              (req1 "GET /1 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+              ;; Case 1: pause 1100 ms (near 1400 ms idle-tmo, well past 350 ms hdr-tmo), then send Request 2 in 2 packets 120 ms apart.
+              (fd1 (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+              (split-ok (if (null fd1)
+                          nil
+                          (let* ((_w1 (net/acr-tcp-write-opt fd1 req1 1000))
+                                 (r1 (net/acr-tcp-read-opt fd1 4096 1000))
+                                 (_sl1 (recv-match ((:after 1100) t)))
+                                 (_w2a (net/acr-tcp-write-opt fd1 "GET /2 HTTP/1.1\r\nHost: lo" 1000))
+                                 (_sl2 (recv-match ((:after 120) t)))
+                                 (_w2b (net/acr-tcp-write-opt fd1 "calhost\r\nConnection: close\r\n\r\n" 1000))
+                                 (r2 (net/acr-tcp-read-opt fd1 4096 1000))
+                                 (_c1 (net/acr-tcp-close fd1)))
+                            (and (stringp r1) (fx>= (string-find r1 "ka-ok" 0) 0)
+                                 (stringp r2) (fx>= (string-find r2 "ka-ok" 0) 0)))))
+              ;; Case 2: keep-alive slowloris sends 1 partial packet of Request 2 immediately and stalls -> must close around 350 ms, NOT 1400 ms.
+              (fd2 (net/acr-tcp-connect-opt "127.0.0.1" p 2000))
+              (slow-ok (if (null fd2)
+                         nil
+                         (let* ((_w1 (net/acr-tcp-write-opt fd2 req1 1000))
+                                (r1 (net/acr-tcp-read-opt fd2 4096 1000))
+                                (t0 (net/acr-monotonic-ns))
+                                (_w2 (net/acr-tcp-write-opt fd2 "GET /slow HTTP/1.1\r\nHost: lo" 1000))
+                                (r2 (net/acr-tcp-read-opt fd2 4096 2000))
+                                (el-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+                                (_c2 (net/acr-tcp-close fd2)))
+                           (and (stringp r1) (fx>= (string-find r1 "ka-ok" 0) 0)
+                                (fx>= el-ms 200) (fx< el-ms 1000)
+                                (or (null r2) (equal r2 "") (fx>= (string-find r2 "408" 0) 0)))))))
+         (srv/web-server-stop ws)
+         (and (chk "h1-ka-late-split-header-ok" split-ok)
+              (chk "h1-ka-slowloris-uses-hdr-tmo" slow-ok)))))))
+
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-qpack-huff)
            (test-http1-live)
+           (test-http1-ka-timeout)
            (test-tls-alpn-live)
            (test-alnr-live)
            (test-admission-lease-cdc))
