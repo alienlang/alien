@@ -913,14 +913,8 @@ func xaAirM4bTmplReach(wl any, visited any, recs any, als any, bcloTbl any, inde
 				return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index)
 			} else if (start == nil) {
 				clo := func() any { if alTruthy(stringEqAt(key, 0, "rt_clo_")) { return xaSbGetVal(key, bcloTbl) }; return nil }()
-				return xaAirM4bTmplReach(
-					func() any { if (clo == nil) { return rest }; return alCons(alHead(clo), rest) }(),
-					xaSbPut(key, true, visited),
-					recs,
-					als,
-					bcloTbl,
-					index,
-				)
+				rest1 := func() any { if (clo == nil) { return xaAirRtTrampDeps(key, rest) }; return alCons(alHead(clo), rest) }()
+				return xaAirM4bTmplReach(rest1, xaSbPut(key, true, visited), recs, als, bcloTbl, index)
 			} else {
 				deps := xaAirM4bTmplStartDeps(index, start, rest)
 				if (deps == nil) {

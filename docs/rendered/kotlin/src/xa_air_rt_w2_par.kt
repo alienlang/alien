@@ -4581,17 +4581,24 @@ fun xaAirRtW2pSymSweepRoutines(): Any? {
             listOf("attrs", "noguard"),
             listOf("tc-store", "weak-sym-dirty", 0L),
             listOf(
-                "memset",
+                "let",
                 listOf(
-                    "i64->ptr",
                     listOf(
-                        "+",
-                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L),
-                        131072L
+                        "bkts",
+                        "i64",
+                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_sym_buckets")), 0L)
                     )
                 ),
-                listOf("trunc", "i8", 0L),
-                2048L
+                listOf(
+                    "if",
+                    listOf("!=", "bkts", 0L),
+                    listOf(
+                        "memset",
+                        listOf("i64->ptr", listOf("+", "bkts", 131072L)),
+                        listOf("trunc", "i8", 0L),
+                        2048L
+                    )
+                )
             )
         ),
         listOf(

@@ -1972,6 +1972,8 @@ function xavRtXmmPreserveSet() {
     "rt_b_read_line",
     "rt_b_write_file",
     "rt_b_write_stdout",
+    "rt_b_print_str",
+    "rt_b_print_err_str",
     "rt_b_append_file",
     "rt_b_write_elf_raw",
     "rt_b_mmap_file",

@@ -8279,22 +8279,29 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(al_sym("tc-store"), al_sym("weak-sym-dirty"), int64_t{0}),
       sexp(
-        al_sym("memset"),
+        al_sym("let"),
         sexp(
-          al_sym("i64->ptr"),
           sexp(
-            al_sym("+"),
+            al_sym("bkts"),
+            al_sym("i64"),
             sexp(
               al_sym("load"),
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_sym_buckets")),
               int64_t{0}
-            ),
-            int64_t{131072}
+            )
           )
         ),
-        sexp(al_sym("trunc"), al_sym("i8"), int64_t{0}),
-        int64_t{2048}
+        sexp(
+          al_sym("if"),
+          sexp(al_sym("!="), al_sym("bkts"), int64_t{0}),
+          sexp(
+            al_sym("memset"),
+            sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("bkts"), int64_t{131072})),
+            sexp(al_sym("trunc"), al_sym("i8"), int64_t{0}),
+            int64_t{2048}
+          )
+        )
       )
     ),
     sexp(

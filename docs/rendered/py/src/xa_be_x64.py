@@ -829,6 +829,8 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
             al_equal(rt_name, "rt_b_pidp") or
             al_equal(rt_name, "rt_b_parse_lisp") or
             al_equal(rt_name, "rt_b_par_run") or
+            al_equal(rt_name, "rt_b_print_str") or
+            al_equal(rt_name, "rt_b_print_err_str") or
             al_equal(rt_name, "rt_b_proc_spawn") or
             al_equal(rt_name, "rt_b_proc_read_line") or
             al_equal(rt_name, "rt_b_proc_wait")):

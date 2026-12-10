@@ -6579,6 +6579,29 @@ function xaAirRtW1sGcArenaRoutinesBPart14() {
         [sym("call-void"), "rt_w2p_sym_young_clear"],
         [sym("ret"), 1n]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_freeze_soft_init",
+      null,
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [
+          sym("!="),
+          [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_const_frozen"]], 0n],
+          0n
+        ],
+        [sym("ret")]
+      ],
+      [
+        sym("if"),
+        [sym("!="), [sym("call"), "rt_w1s_promote_init_prefix"], 0n],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_const_frozen"]], 0n, 1n]
+      ],
+      [sym("ret")]
     ]
   ];
 }

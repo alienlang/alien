@@ -775,17 +775,11 @@ xa_air_m4b_tmpl_reach(Wl, Visited, Recs, Als, BcloTbl, Index) ->
                                 true -> xa_sb_get_val(Key, BcloTbl);
                                 false -> nil
                             end,
-                            xa_air_m4b_tmpl_reach(
-                                case (Clo =:= nil orelse Clo =:= []) of
-                                    true -> Rest;
-                                    false -> al_cons(al_car(Clo), Rest)
-                                end,
-                                xa_sb_put(Key, true, Visited),
-                                Recs,
-                                Als,
-                                BcloTbl,
-                                Index
-                            );
+                            Rest1 = case (Clo =:= nil orelse Clo =:= []) of
+                                true -> xa_air_rt_tramp_deps(Key, Rest);
+                                false -> al_cons(al_car(Clo), Rest)
+                            end,
+                            xa_air_m4b_tmpl_reach(Rest1, xa_sb_put(Key, true, Visited), Recs, Als, BcloTbl, Index);
                             false -> Deps = xa_air_m4b_tmpl_start_deps(Index, Start, Rest),
                             case (Deps =:= nil orelse Deps =:= []) of
                                 true -> nil;

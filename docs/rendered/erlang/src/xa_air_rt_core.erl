@@ -16,6 +16,12 @@ xa_air_rt_core_data() ->
         [data, "rt_d_vec_open", "string", "#("],
         [data, "rt_d_nil", "string", "nil"],
         [data, "rt_d_t", "string", "t"],
+        [
+            data,
+            "rt_d_sym_t_obj",
+            "raw",
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        ],
         [data, "rt_d_empty", "string", ""],
         [data, "rt_d_quote", "string", "\""],
         [data, "rt_d_esc_q", "string", "\\\""],
@@ -482,6 +488,49 @@ xa_air_rt_core_io_err_part_1b() ->
             ['call-void', "rt_print_backtrace"],
             ['sys-void', exit_group, 1],
             [ret]
+        ],
+        [
+            routine,
+            "rt_fatal_str_plain",
+            [[msg, val]],
+            '->',
+            nil,
+            [attrs, noguard, noreturn],
+            ['call-void', "rt_restore_heap_regs"],
+            ['call-void', "rt_write_cstr", 2, [data, "rt_d_err_pfx"]],
+            ['call-void', "rt_write_cstr", 2, msg],
+            ['call-void', "rt_fatal_nl", msg],
+            ['call-void', "rt_print_backtrace"],
+            ['sys-void', exit_group, 1],
+            [ret]
+        ],
+        [routine, "rt_freeze_noop", nil, '->', nil, [attrs, noguard], [ret]],
+        [routine, "rt_cli_noop_id", [[x, val]], '->', [val], [attrs, noguard], [ret, x]],
+        [
+            routine,
+            "rt_apply_list_zero",
+            [[clo, val], [args, val]],
+            '->',
+            [val],
+            ['if', ['!=', ['val->i64', args], 7], [progn, ['call-void', "rt_err_arity"], [ret, [nil]]]],
+            [tailcall, "rt_call_clo", clo, 0, 0]
+        ],
+        [
+            routine,
+            "rt_intern_t_only",
+            [[buf, i64], [n, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_sym_t_obj"]]]]],
+                [store, i64, p, 0, 8216],
+                [store, val, p, 8, [data, "rt_d_t"]],
+                [store, i64, p, 16, 0],
+                [store, i64, p, 24, 0],
+                [ret, ['i64->val', ['or', ['ptr->i64', p], 3]]]
+            ]
         ]
     ].
 
