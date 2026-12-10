@@ -109696,8 +109696,9 @@
      (attrs noguard noinline x64-hw-leaf a64-media-hw)
      (ret 0)))
 
-;; Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
-;; bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+;; Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+;; bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+;; rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 (def xa-air-rt-w1f-media-hw-flags-routine ()
   '(routine "rt_w1f_media_hw_flags" () -> (i64)
      (attrs noguard)
