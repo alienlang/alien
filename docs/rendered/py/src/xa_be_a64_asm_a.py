@@ -1605,7 +1605,19 @@ def xa_be_a64_peep_try_pair_ldst(ins0, ins1):
                     rhi = (rt1 if al_truthy(fwd) else rt0)
                     ok_align = al_bool(al_num_eq((lo % sz), 0))
                     q = (al_div(lo, sz) if al_truthy(ok_align) else 999)
-                    ok_range = ((al_bool((q >= -64)) and al_bool((q <= 63))) if al_truthy(ok_align) else None)
+                    ok_range = (
+                        (
+                            (
+                                (ld0 if al_truthy(ld0) else (al_bool((not al_num_eq(rn0, 28))) or al_bool((lo >= 232))))
+                                if (q <= 63)
+                                else None
+                            )
+                            if (q >= -64)
+                            else None
+                        )
+                        if al_truthy(ok_align)
+                        else None
+                    )
                     ok_regs = (
                         (
                             al_bool((not al_num_eq(rt0, rt1))) and
@@ -2230,8 +2242,29 @@ def xa_be_a64_peep_fold_dead_fp_init(xs, acc):
         return reverse(acc)
     else:
         ins = head(xs)
+        op = head(ins)
         r1 = tail(xs)
-        if (al_eq(head(ins), sym("stp-off")) and
+        if (((not (acc is None)) and al_eq(op, sym("lbl"))) or
+            al_eq(op, sym("b")) or
+            al_eq(op, sym("b-far")) or
+            al_eq(op, sym("bcond")) or
+            al_eq(op, sym("bcond-far")) or
+            al_eq(op, sym("cbz")) or
+            al_eq(op, sym("cbnz")) or
+            al_eq(op, sym("cbz-far")) or
+            al_eq(op, sym("cbnz-far")) or
+            al_eq(op, sym("tbz")) or
+            al_eq(op, sym("tbnz")) or
+            al_eq(op, sym("tbz-far")) or
+            al_eq(op, sym("tbnz-far")) or
+            al_eq(op, sym("bl")) or
+            al_eq(op, sym("blr")) or
+            al_eq(op, sym("br")) or
+            al_eq(op, sym("ret")) or
+            al_eq(op, sym("brk")) or
+            al_eq(op, sym("svc"))):
+            return xa_rev_prepend(acc, xs)
+        elif (al_eq(op, sym("stp-off")) and
             al_num_eq(nth(3, ins), 29) and
             (al_num_eq(nth(1, ins), 16) or al_num_eq(nth(2, ins), 16))):
             rt1 = nth(1, ins)

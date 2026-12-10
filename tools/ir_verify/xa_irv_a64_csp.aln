@@ -1092,7 +1092,7 @@
                                             (xav-a64-csp-tok-has-p x (car (xav-a64-csp-tnames fr))))
                                        (put m (car pr) (funcall tn pr)))
                                       ((and (pairp fr) (eq (car fr) 'c) (xav-a64-csp-gc-safe-p x (cdr fr))) (put m (car pr) (funcall tn pr)))
-                                      ((and (pairp fr) (eq (car fr) 'sel) (xav-a64-csp-sel-match-p x (cdr fr)))
+                                      ((and (pairp fr) (eq (car fr) 'sel) (xav-a64-csp-sel-match-p x (cdr fr) gcs))
                                        (put m (car pr) (funcall tn pr)))
                                       (t m))))
                    (map) pairs))
@@ -1339,6 +1339,12 @@
       ;; conditional select records both operand tokens (depth 1) for branchless if-conversion and GC-safety
       (csel
        (xav-a64-csp-gset st d (xav-a64-csp-csel-tok (xav-a64-csp-gtok st (xav-i2 ins) nil) (xav-a64-csp-gtok st (xav-i3 ins) nil) (at cx 6))))
+      (csneg
+       (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)))
+         (if (and (not (xav-a64-csp-frame-tok-p b)) (not (xav-a64-csp-tc-tok-p b))
+                  (not (xav-a64-csp-ptr-src-p b (at cx 2) (at cx 6))) (xav-a64-csp-tag0-p b (at cx 6)))
+           (xav-a64-csp-gset st d (xav-a64-csp-csel-tok a 'tag0 (at cx 6)))
+           (xav-a64-csp-step-mem st ins j cx))))
       ;; shifted bitwise/add ops with tag-000 base and shift >= 3 preserve low 3 bits == 000 (`and-r-lsl` needs only shift >= 3)
       ((orr-r-lsl add-r-lsl sub-r-lsl eor-r-lsl and-r-lsl)
        (let ((a (xav-a64-csp-gtok st (xav-i2 ins) nil)) (b (xav-a64-csp-gtok st (xav-i3 ins) nil)))
@@ -1769,8 +1775,13 @@
   (if (fx>= j e)
     st
     (let* ((bid (if (fx> j s) (get-or bstart j -1) -1))
-           (st1 (if (fx>= bid 0) (xav-a64-csp-rename-chain st (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)) (at ax 8)) st)))
-      (xav-a64-csp-run-blk v (fx+ j 1) e (xav-a64-csp-step st1 (at v j) j cx) cx ax bstart s))))
+           (ins (at v j)))
+      (if (and (fx>= bid 0) (eq (car ins) 'csneg))
+        (let* ((st1 (xav-a64-csp-step st ins j cx))
+               (st2 (xav-a64-csp-rename-chain st1 (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)) (at ax 8))))
+          (xav-a64-csp-run-blk v (fx+ j 1) e st2 cx ax bstart s))
+        (let ((st1 (if (fx>= bid 0) (xav-a64-csp-rename-chain st (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)) (at ax 8)) st)))
+          (xav-a64-csp-run-blk v (fx+ j 1) e (xav-a64-csp-step st1 ins j cx) cx ax bstart s))))))
 
 ;; Sweep budget of the token fixpoint: far above the loop nesting depth plus the lattice height that bound the sweeps
 ;; of a monotone run.
