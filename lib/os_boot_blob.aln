@@ -53,13 +53,28 @@
            ((sb !strbuf) (push-cids children sb)))
       (sha256 (strbuf-to-str sb))))
 
+  ;; Fast single-node Merkle CID for 2..64 chunks: pushes leaf CIDs straight into one !strbuf with zero list/struct allocs.
+  (def- flat-leaves-node ((data str) (dlen i64) (off i64) (cs i64) (sb !strbuf)) -> str
+    (if (fx>= off dlen)
+        (sha256 (strbuf-to-str sb))
+      (let ((end (if (fx> (fx+ off cs) dlen) dlen (fx+ off cs))))
+        (flat-leaves-node data dlen end cs (strbuf-push-str! sb (leaf-slice-cid data off end))))))
+
   ;; The CID of a whole in-memory blob ("" for an invalid chunk size).
   (def bpk-blob-cid ((data str) (chunk i64)) -> str
-    (cond
-      ((not (chunk-ok-p chunk)) "")
-      ((fx= (len data) 0) (bpk-blob-leaf ""))
-      (t (let ((st (feed-all (bpk-blob-new "" chunk (len data)) data 0)))
-           (if (res/ok-p st) (root-of (res/ok-val st)) "")))))
+    (let ((dlen (len data)))
+      (cond
+        ((not (chunk-ok-p chunk)) "")
+        ((fx<= dlen chunk) (bpk-blob-leaf data))
+        ((fx<= dlen (fxshl chunk 6))
+         (let* ((k (fx/ (fx+ dlen (fx- chunk 1)) chunk))
+                ((sb !strbuf) (strbuf-new (fx+ 10 (fxshl k 5))))
+                ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
+                ((sb !strbuf) (strbuf-push-byte! sb 1))
+                ((sb !strbuf) (strbuf-push-u32! sb k)))
+           (flat-leaves-node data dlen 0 chunk sb)))
+        (t (let ((st (feed-all (bpk-blob-new "" chunk dlen) data 0)))
+             (if (res/ok-p st) (root-of (res/ok-val st)) ""))))))
 
   ;; Feed a pre-validated chunk length and leaf CID into BlobState (caller already validated state and chunk bounds).
   (def- push-leaf-cid ((st BlobState) (fed i64) (lcid str)) -> (res/Result BlobState str)
@@ -166,10 +181,13 @@
         ((equal root (blobstate-cid st)) (res/Ok t))
         (t (bc/bpk-corrupt "blob CID mismatch")))))
 
-  ;; Verify an in-memory blob against its CID (validates chunk size and 32-byte CID before slicing).
+  ;; Verify an in-memory blob against its CID (validates chunk size and 32-byte CID before slicing; fast single-node path <= 64 chunks).
   (def bpk-blob-check ((data str) (cid str) (chunk i64)) -> (res/Result bool str)
-    (cond
-      ((or (not (chunk-ok-p chunk)) (not (fx= (len cid) 32))) (bc/bpk-corrupt "blob verifier state"))
-      ((fx= (len data) 0) (bpk-blob-finish (bpk-blob-new cid chunk 0)))
-      (t (let ((st (feed-all (bpk-blob-new cid chunk (len data)) data 0)))
-           (if (res/err-p st) (res/Err (res/err-err st)) (bpk-blob-finish (res/ok-val st))))))))
+    (let ((dlen (len data)))
+      (cond
+        ((or (not (chunk-ok-p chunk)) (not (fx= (len cid) 32))) (bc/bpk-corrupt "blob verifier state"))
+        ((fx<= dlen (fxshl chunk 6))
+         (let ((got (bpk-blob-cid data chunk)))
+           (if (equal got cid) (res/Ok t) (bc/bpk-corrupt "blob CID mismatch"))))
+        (t (let ((st (feed-all (bpk-blob-new cid chunk dlen) data 0)))
+             (if (res/err-p st) (res/Err (res/err-err st)) (bpk-blob-finish (res/ok-val st)))))))))
