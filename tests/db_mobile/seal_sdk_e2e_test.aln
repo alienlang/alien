@@ -53,7 +53,7 @@
               (progn (print (s/rstrip-nl (at rr 1))) 0)
               (progn (print-err (cat "[FAIL] seal_sdk_e2e_test C11 run: " (cat (at rr 1) (at rr 2)))) 1))))))))
 
-;; Emit C source for the Native side of Native <-> Wasm32 bit-exact ADME v1 interop test.
+;; Emit C source for the Native side of Native <-> Wasm32 bit-exact ADME v1 interop test (sync + segment).
 (def- interop-c-src () -> str
   (cat "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
        "#include \"adm_types.h\"\n"
@@ -64,44 +64,68 @@
        "extern int64_t adm_seal_keyring_close(int64_t);\n"
        "extern int64_t adm_seal_sync_seal(int64_t,int64_t,const void*,int64_t,void*,int64_t);\n"
        "extern int64_t adm_seal_sync_open(int64_t,int64_t,const void*,int64_t,void*,int64_t);\n"
+       "extern int64_t adm_seal_segment_seal(int64_t,int64_t,const void*,int64_t,void*,int64_t);\n"
+       "extern int64_t adm_seal_segment_open(int64_t,int64_t,const void*,int64_t,void*,int64_t);\n"
        "static void write_file(const char *p, const uint8_t *b, size_t n){\n"
        "  FILE *f=fopen(p,\"wb\"); if(f){fwrite(b,1,n,f); fclose(f);}\n}\n"
        "int main(int argc, char **argv){\n"
-       "  if(argc<3) return 2;\n"
+       "  if(argc<5) return 2;\n"
        "  if(adm_seal_alien_lib_init()!=0) return 3;\n"
-       "  uint8_t did[32], ar[32], sy[32], salt[24], admc[68];\n"
+       "  uint8_t did[32], ar[32], sy[32], salt[24], seg_salt[24], admc[68], adms[96];\n"
        "  for(int i=0;i<32;i++){did[i]=(uint8_t)(16+i);ar[i]=(uint8_t)(32+i);sy[i]=(uint8_t)(80+i);}\n"
-       "  for(int i=0;i<24;i++){salt[i]=(uint8_t)(129+i);}\n"
+       "  for(int i=0;i<24;i++){salt[i]=(uint8_t)(129+i);seg_salt[i]=(uint8_t)(161+i);}\n"
        "  memset(admc,0,68); memcpy(admc,\"ADMC\",4); admc[4]=1; admc[5]=1;\n"
        "  adm_put_le64(admc+8,42); for(int i=0;i<32;i++) admc[16+i]=(uint8_t)('0'+(i%10));\n"
        "  adm_put_le64(admc+48,1); adm_put_le64(admc+56,1); adm_put_le32(admc+64,adm_crc32c(admc,64));\n"
+       "  memset(adms,0,sizeof(adms)); memcpy(adms,\"ADMS\",4); adm_put_le32(adms+4,1u); adms[8]=2;\n"
+       "  memset(adms+12,0x55,32); adm_put_le32(adms+44,1u); adm_put_le64(adms+56,1u);\n"
+       "  adm_put_le64(adms+64,12u); adm_put_le64(adms+72,1u);\n"
+       "  for(int i=80;i<92;i++) adms[i]=(uint8_t)((i*7)&0xFF);\n"
+       "  adm_put_le32(adms+92,adm_crc32c(adms,92));\n"
        "  int64_t kr=adm_seal_keyring_open(did,32,ar,32,42,sy,32);\n"
        "  if(kr<1) return 4;\n"
-       "  uint8_t req[24+68], env[256], pt[128];\n"
+       "  uint8_t req[24+68], env[256], pt[256];\n"
        "  memcpy(req,salt,24); memcpy(req+24,admc,68);\n"
        "  int64_t n=adm_seal_sync_seal(kr,1,req,sizeof(req),env,sizeof(env));\n"
        "  if(n!=132) return 5;\n"
        "  write_file(argv[1], env, (size_t)n);\n"
+       "  const char *fname=\"seg-1-0.adms\"; size_t fn=strlen(fname);\n"
+       "  uint8_t sreq[32+16+96], senv[1024];\n"
+       "  memcpy(sreq,seg_salt,24); adm_put_le32(sreq+24,65536u); adm_put_le32(sreq+28,(uint32_t)fn);\n"
+       "  memcpy(sreq+32,fname,fn); memcpy(sreq+32+fn,adms,sizeof(adms));\n"
+       "  int64_t sn=adm_seal_segment_seal(kr,2,sreq,(int64_t)(32+fn+sizeof(adms)),senv,sizeof(senv));\n"
+       "  if(sn<=0) return 7;\n"
+       "  write_file(argv[3], senv, (size_t)sn);\n"
        "  FILE *wf=fopen(argv[2],\"rb\");\n"
        "  if(wf){uint8_t wenv[256]; size_t wn=fread(wenv,1,sizeof(wenv),wf); fclose(wf);\n"
        "    int64_t pn=adm_seal_sync_open(kr,1,wenv,(int64_t)wn,pt,sizeof(pt));\n"
        "    if(pn!=68 || memcmp(pt,admc,68)!=0 || wn!=(size_t)n || memcmp(wenv,env,(size_t)n)!=0) return 6;}\n"
+       "  FILE *wsf=fopen(argv[4],\"rb\");\n"
+       "  if(wsf){uint8_t wsenv[1024], oreq[4+16+1024]; size_t wsn=fread(wsenv,1,sizeof(wsenv),wsf); fclose(wsf);\n"
+       "    adm_put_le32(oreq,(uint32_t)fn); memcpy(oreq+4,fname,fn); memcpy(oreq+4+fn,wsenv,wsn);\n"
+       "    int64_t spn=adm_seal_segment_open(kr,2,oreq,(int64_t)(4+fn+wsn),pt,sizeof(pt));\n"
+       "    if(spn!=(int64_t)sizeof(adms) || memcmp(pt,adms,sizeof(adms))!=0 || wsn!=(size_t)sn || memcmp(wsenv,senv,(size_t)sn)!=0) return 8;}\n"
        "  adm_seal_keyring_close(kr); adm_seal_alien_lib_thread_detach(); adm_seal_alien_lib_shutdown(); return 0;\n}\n"))
 
-;; Emit Node ESM script for the Wasm32 side of Native <-> Wasm32 bit-exact ADME v1 interop test.
+;; Emit Node ESM script for the Wasm32 side of Native <-> Wasm32 bit-exact ADME v1 interop test (sync + segment).
 (def- interop-js-src ((root str)) -> str
   (cat "import fs from 'node:fs';\n"
        "import { WasmSealBridge } from '" root "/ext/db_mobile/web/wasm_bridge.mjs';\n"
        "import { crc32c } from '" root "/ext/db_mobile/web/admp_codec.mjs';\n"
-       "const [wasmPath, natEnvPath, outEnvPath] = process.argv.slice(2);\n"
+       "const [wasmPath, natEnvPath, outEnvPath, natSegPath, outSegPath] = process.argv.slice(2);\n"
        "const sb = new WasmSealBridge(new Uint8Array(fs.readFileSync(wasmPath)));\n"
-       "const did = new Uint8Array(32), ar = new Uint8Array(32), sy = new Uint8Array(32), salt = new Uint8Array(24);\n"
+       "const did = new Uint8Array(32), ar = new Uint8Array(32), sy = new Uint8Array(32), salt = new Uint8Array(24), segSalt = new Uint8Array(24);\n"
        "for(let i=0;i<32;i++){did[i]=16+i; ar[i]=32+i; sy[i]=80+i;}\n"
-       "for(let i=0;i<24;i++){salt[i]=129+i;}\n"
+       "for(let i=0;i<24;i++){salt[i]=129+i; segSalt[i]=161+i;}\n"
        "const admc = new Uint8Array(68); admc.set([0x41,0x44,0x4d,0x43,1,1,0,0],0);\n"
        "const dv = new DataView(admc.buffer); dv.setBigUint64(8,42n,true);\n"
        "for(let i=0;i<32;i++) admc[16+i]=0x30+(i%10);\n"
        "dv.setBigUint64(48,1n,true); dv.setBigUint64(56,1n,true); dv.setUint32(64,crc32c(admc.subarray(0,64)),true);\n"
+       "const adms = new Uint8Array(96); adms.set([0x41,0x44,0x4d,0x53,1,0,0,0,2],0);\n"
+       "adms.fill(0x55,12,44); const sdv = new DataView(adms.buffer);\n"
+       "sdv.setUint32(44,1,true); sdv.setBigUint64(56,1n,true); sdv.setBigUint64(64,12n,true); sdv.setBigUint64(72,1n,true);\n"
+       "for(let i=80;i<92;i++) adms[i]=(i*7)&0xff;\n"
+       "sdv.setUint32(92,crc32c(adms.subarray(0,92)),true);\n"
        "const kr = sb.openKeyring({ dbId: did, dekAtRest: ar, groupId: 42n, dekSync: sy });\n"
        "const wenv = sb.sealSync(kr, 1, salt, admc);\n"
        "fs.writeFileSync(outEnvPath, wenv);\n"
@@ -109,8 +133,14 @@
        "const opened = sb.openSync(kr, 1, natEnv);\n"
        "if (opened.byteLength !== 68 || Buffer.compare(opened, admc) !== 0) process.exit(11);\n"
        "if (Buffer.compare(wenv, natEnv) !== 0) process.exit(12);\n"
+       "const wseg = sb.sealSegment(kr, 2, 'seg-1-0.adms', segSalt, adms, 65536);\n"
+       "fs.writeFileSync(outSegPath, wseg);\n"
+       "const natSeg = new Uint8Array(fs.readFileSync(natSegPath));\n"
+       "const segOpened = sb.openSegment(kr, 2, 'seg-1-0.adms', natSeg);\n"
+       "if (segOpened.byteLength !== 96 || Buffer.compare(segOpened, adms) !== 0) process.exit(13);\n"
+       "if (Buffer.compare(wseg, natSeg) !== 0) process.exit(14);\n"
        "sb.closeKeyring(kr); sb.dispose();\n"
-       "console.log('[PASS] Native <-> Wasm32 ADME v1 bit-exact interoperability verified');\n"))
+       "console.log('[PASS] Native <-> Wasm32 ADME v1 bit-exact sync & segment interoperability verified');\n"))
 
 ;; Run Native <-> Wasm32 bit-exact ADME v1 interop test between profile_seal_native.o and profile_seal.wasm.
 (def- run-native-wasm-interop ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -126,6 +156,8 @@
              (exe (sh/path-join wd "interop_nat"))
              (nat-env (sh/path-join wd "nat.env"))
              (wasm-env (sh/path-join wd "wasm.env"))
+             (nat-seg (sh/path-join wd "nat.seg"))
+             (wasm-seg (sh/path-join wd "wasm.seg"))
              (wrc (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-O1"
                                      "--lib" "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "16"
                                      "--lib-dir" lib-dir
@@ -142,12 +174,18 @@
                                           seal-obj "-pthread" "-lm" "-o" exe) "")))
               (if (not (fx= (at crc 0) 0))
                 (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop C link: " (at crc 2))) 1)
-                (let* ((r1 (sh/exec-cmd (list exe nat-env wasm-env) ""))
-                       (r2 (if (fx= (at r1 0) 0) (sh/exec-cmd (list node js-file seal-wasm nat-env wasm-env) "") r1))
-                       (r3 (if (fx= (at r2 0) 0) (sh/exec-cmd (list exe nat-env wasm-env) "") r2)))
+                (let* ((r1 (sh/exec-cmd (list exe nat-env wasm-env nat-seg wasm-seg) ""))
+                       (r2 (if (fx= (at r1 0) 0)
+                             (sh/exec-cmd (list node js-file seal-wasm nat-env wasm-env nat-seg wasm-seg) "")
+                             r1))
+                       (r3 (if (fx= (at r2 0) 0)
+                             (sh/exec-cmd (list exe nat-env wasm-env nat-seg wasm-seg) "")
+                             r2)))
                   (if (fx= (at r3 0) 0)
                     (progn (print (s/rstrip-nl (at r2 1))) 0)
-                    (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop run: " (cat (at r2 1) (at r2 2))))
+                    (progn (print-err (cat "[FAIL] seal_sdk_e2e_test interop run (r1=" (str (at r1 0))
+                                           " r2=" (str (at r2 0)) " r3=" (str (at r3 0)) "): "
+                                           (cat (at r1 2) (cat (at r2 1) (cat (at r2 2) (at r3 2))))))
                            1)))))))))))
 
 ;; CLI entrypoint: run C11 sealed E2E suite and Native <-> Wasm32 interop suite.

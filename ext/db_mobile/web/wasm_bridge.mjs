@@ -508,10 +508,15 @@ export class WasmSealBridge {
     this._inCap = inBufBytes;
     this._outCap = outBufBytes;
     this._disposed = false;
+    this._trapped = false;
+  }
+
+  get trapped() {
+    return this._trapped;
   }
 
   _checkLive() {
-    if (this._disposed || !this._exports) {
+    if (this._disposed || this._trapped || !this._exports) {
       throw new AlienDBError('handle-poisoned', 'seal bridge is disposed');
     }
   }
@@ -520,6 +525,7 @@ export class WasmSealBridge {
     try {
       return fn();
     } catch (err) {
+      this._trapped = true;
       this.dispose();
       const wrapped = new AlienDBError(
         'handle-poisoned',
@@ -1060,15 +1066,17 @@ export class WasmSealBridge {
       } catch {
         // Ignore memory zero errors on teardown
       }
-      try {
-        e.alien_wasm_free(this._outPtr);
-      } catch {
-        // Ignore
-      }
-      try {
-        e.alien_wasm_free(this._inPtr);
-      } catch {
-        // Ignore
+      if (!this._trapped) {
+        try {
+          e.alien_wasm_free(this._outPtr);
+        } catch {
+          // Ignore
+        }
+        try {
+          e.alien_wasm_free(this._inPtr);
+        } catch {
+          // Ignore
+        }
       }
     }
     this._instance = null;
