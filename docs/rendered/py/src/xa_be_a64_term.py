@@ -337,26 +337,28 @@ def xa_be_a64_emit_ret(bid, args, air_fn, ctx, st):
         )
         st3 = xa_be_a64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2)
         frameless_p = xa_be_a64_fr_frameless_p(fr)
-        st4 = (
-            st3
-            if (al_truthy(no_tc_p) or al_truthy(raw_mv_p))
-            else (
-                lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (
-                                lambda __th_3:
-                                    (
-                                        lambda __th_4:
-                                            xa_be_a64_emit([sym("str-x"), 16, 28, 224], __th_4)
-                                    )(xa_be_a64_emit(
-                                            ([sym("mov-rr"), 16, 29] if al_truthy(frameless_p) else [sym("ldr-x"), 16, 29, 0]),
-                                            __th_3
-                                        ))
-                            )(xa_be_a64_emit([sym("str-x"), 16, 28, 216], __th_2))
-                    )(xa_be_a64_emit_imm64(16, ng, __th_1))
-            )(st3)
-        )
+        st4 = (st3 if (al_truthy(no_tc_p) or al_truthy(raw_mv_p)) else ((
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                xa_be_a64_emit([sym("str-x"), 29, 28, 224], __th_3)
+                        )(xa_be_a64_emit([sym("str-x"), 16, 28, 216], __th_2))
+                )(xa_be_a64_emit_imm64(16, ng, __th_1))
+        )(st3) if al_truthy(frameless_p) else (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        xa_be_a64_emit([sym("str-x"), 16, 28, 224], __th_4)
+                                )(xa_be_a64_emit([sym("ldr-x"), 16, 29, 0], __th_3))
+                        )(xa_be_a64_emit([sym("str-x"), 16, 28, 216], __th_2))
+                )(xa_be_a64_emit_imm64(16, ng, __th_1))
+        )(st3)))
         __th_1 = st4
         __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1)
         __th_3 = xa_be_a64_emit_epilogue(fr, __th_2)
@@ -1971,17 +1973,14 @@ def xa_be_a64_lower_term_g2(st, opstr, args, data_map, loc_map, vmap, fr):
             __th_18 = xa_be_a64_emit([sym("ldp-post"), 2, 3, 31, 2], __th_17)
             __th_19 = xa_be_a64_emit([sym("ldp-post"), 0, 1, 31, 2], __th_18)
             __th_20 = xa_be_a64_emit([sym("lbl"), lnoa], __th_19)
-            __th_21 = xa_be_a64_emit_imm64(16, m, __th_20)
-            __th_22 = xa_be_a64_emit([sym("str-x"), 16, 28, 216], __th_21)
-            __th_23 = xa_be_a64_emit([sym("ldr-x"), 16, 9, 8], __th_22)
-            __th_24 = xa_be_a64_emit([sym("str-x"), 16, 28, 224], __th_23)
-            __th_25 = xa_be_a64_emit([sym("ldr-x"), 16, 9, 0], __th_24)
-            __th_26 = xa_be_a64_emit([sym("str-x"), 16, 28, 208], __th_25)
-            __th_27 = xa_be_a64_emit([sym("ldr-x"), 29, 9, 8], __th_26)
-            __th_28 = xa_be_a64_emit([sym("ldr-x"), 16, 9, 16], __th_27)
-            __th_29 = xa_be_a64_emit([sym("mov-rr"), 31, 16], __th_28)
-            __th_30 = xa_be_a64_emit([sym("ldr-x"), 16, 9, 24], __th_29)
-            return xa_be_a64_emit([sym("br"), 16], __th_30)
+            __th_21 = xa_be_a64_emit([sym("ldp-off"), 17, 29, 9, 0], __th_20)
+            __th_22 = xa_be_a64_emit([sym("str-x"), 17, 28, 208], __th_21)
+            __th_23 = xa_be_a64_emit_imm64(16, m, __th_22)
+            __th_24 = xa_be_a64_emit([sym("str-x"), 16, 28, 216], __th_23)
+            __th_25 = xa_be_a64_emit([sym("str-x"), 29, 28, 224], __th_24)
+            __th_26 = xa_be_a64_emit([sym("ldp-off"), 16, 17, 9, 2], __th_25)
+            __th_27 = xa_be_a64_emit([sym("mov-rr"), 31, 16], __th_26)
+            return xa_be_a64_emit([sym("br"), 17], __th_27)
     elif al_equal(opstr, "trap"):
         kind = xa_be_a64_op_str(xa_air_v_op_arg1(head(args)))
         if al_equal(kind, "user"):
@@ -2356,19 +2355,21 @@ def xa_be_a64_match_cmp_select(ins0, ins1, use_cnt_m, loc_map, vmap, fr):
             d1_ty = xa_air_v_dst_type(d1)
             d1_xloc = xa_be_a64_vreg_loc(xa_air_v_dst_name(d1), loc_map, vmap, fr)
             dg = xa_be_a64_op_gpr_id(d1_xloc)
+            dx = xa_be_a64_op_fpr_id(d1_xloc)
+            f64_p = (al_bool((dx >= 0)) and al_equal(str(d1_ty), "f64"))
+            gpr_p = (al_bool((dg >= 0)) and al_bool((not al_truthy(xa_air_v_float_type_p(d1_ty)))))
             if (not (al_equal(xa_be_a64_use_cnt_get(use_cnt_m, cname), 1) and
                 al_eq(xa_air_v_op_tag(op_c), sym("var")) and
                 al_equal(xa_air_v_op_arg1(op_c), cname) and
-                (dg >= 0) and
-                (not al_truthy(xa_air_v_float_type_p(d1_ty))))):
+                (al_truthy(gpr_p) or al_truthy(f64_p)))):
                 return None
             else:
-                kt = xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr)
-                kf = xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr)
-                if (al_eq(head(kt), sym("mem")) and al_eq(head(kf), sym("mem"))):
+                kt = (xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) if al_truthy(gpr_p) else sym("f64"))
+                kf = (xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) if al_truthy(gpr_p) else sym("f64"))
+                if (al_truthy(gpr_p) and al_eq(head(kt), sym("mem")) and al_eq(head(kf), sym("mem"))):
                     return None
                 elif al_truthy(is_icmp):
-                    return [sym("icmp"), op0, dg, kt, kf, op_t, op_f]
+                    return [sym("icmp"), op0, (dg if al_truthy(gpr_p) else dx), kt, kf, op_t, op_f]
                 else:
                     fargs = xa_air_inst_args(ins0)
                     has_pred = (pairp(fargs) and al_eq(xa_air_v_op_tag(head(fargs)), sym("imm-sym")))
@@ -2378,9 +2379,9 @@ def xa_be_a64_match_cmp_select(ins0, ins1, use_cnt_m, loc_map, vmap, fr):
                     if (cc1 is None):
                         return None
                     else:
-                        return [sym("fcmp"), cc1, dg, kt, kf, op_t, op_f]
+                        return [sym("fcmp"), cc1, (dg if al_truthy(gpr_p) else dx), kt, kf, op_t, op_f]
 
-# Lower a fused compare + `l.select` directly into flag-setting compare + branchless `cset`/`csinc`/`csinv`/`csel`.
+# Lower a fused compare + `l.select` directly into flag-setting compare + branchless `cset`/`csinc`/`csinv`/`csel`/`fcsel-d`.
 def xa_be_a64_emit_fused_cmp_select(m, ins0, air_fn, ctx, st):
     kind = nth(0, m)
     dg = nth(2, m)
@@ -2414,7 +2415,10 @@ def xa_be_a64_emit_fused_cmp_select(m, ins0, air_fn, ctx, st):
     )
     eff_cc = head(cres)
     st1 = tail(cres)
-    return xa_be_a64_emit_select_csel(dg, eff_cc, kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+    if al_eq(kt, sym("f64")):
+        return xa_be_a64_emit_select_fcsel(dg, eff_cc, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+    else:
+        return xa_be_a64_emit_select_csel(dg, eff_cc, kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
 
 # Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
 def xa_be_a64_match_ubfx(ins0, ins1, use_cnt_m, loc_map, vmap, fr):
@@ -2764,7 +2768,7 @@ def xa_be_a64_match_mul_addsub(ins0, ins1, use_cnt_m, loc_map, vmap, fr):
                             cg
                         ]
 
-# Lower a fused `l.mul` + `l.add`/`l.sub` pair into one `madd` or `msub` instruction.
+# Lower a fused `l.mul` + `l.add`/`l.sub` pair into 1-insn `add-r-lsl`/`sub-r-lsl` (power-of-two factor) or `madd`/`msub`.
 def xa_be_a64_emit_fused_mul_addsub(m, ctx, st):
     mop = nth(0, m)
     dst_xloc = nth(1, m)
@@ -2780,13 +2784,38 @@ def xa_be_a64_emit_fused_mul_addsub(m, ctx, st):
     fr = al_at(ctx, 4)
     dg = xa_be_a64_op_gpr_id(dst_xloc)
     rd = (dg if (dg >= 0) else 16)
-    ra = (ag if (ag >= 0) else 16)
-    rb = (bg if (bg >= 0) else 16)
-    rc = (cg if (cg >= 0) else 16)
-    st1 = (xa_be_a64_load_op_gpr(op_a, 16, loc_map, vmap, fr, None, data_map, st) if (ag < 0) else (xa_be_a64_load_op_gpr(op_b, 16, loc_map, vmap, fr, None, data_map, st) if (bg < 0) else (xa_be_a64_load_op_gpr(op_c, 16, loc_map, vmap, fr, None, data_map, st) if (cg < 0) else st)))
-    __th_1 = st1
-    __th_2 = xa_be_a64_emit([mop, rd, ra, rb, rc], __th_1)
-    return xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
+    kb = (
+        xa_be_a64_imm_pow2_k(xa_air_v_op_arg1(op_b))
+        if ((ag >= 0) and (cg >= 0) and al_eq(xa_air_v_op_tag(op_b), sym("imm-i")))
+        else -1
+    )
+    ka = (
+        xa_be_a64_imm_pow2_k(xa_air_v_op_arg1(op_a))
+        if ((kb < 0) and (bg >= 0) and (cg >= 0) and al_eq(xa_air_v_op_tag(op_a), sym("imm-i")))
+        else -1
+    )
+    if (kb > 0):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit(
+            [(sym("add-r-lsl") if al_eq(mop, sym("madd")) else sym("sub-r-lsl")), rd, cg, ag, kb],
+            __th_1
+        )
+        return xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
+    elif (ka > 0):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit(
+            [(sym("add-r-lsl") if al_eq(mop, sym("madd")) else sym("sub-r-lsl")), rd, cg, bg, ka],
+            __th_1
+        )
+        return xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
+    else:
+        ra = (ag if (ag >= 0) else 16)
+        rb = (bg if (bg >= 0) else 16)
+        rc = (cg if (cg >= 0) else 16)
+        st1 = (xa_be_a64_load_op_gpr(op_a, 16, loc_map, vmap, fr, None, data_map, st) if (ag < 0) else (xa_be_a64_load_op_gpr(op_b, 16, loc_map, vmap, fr, None, data_map, st) if (bg < 0) else (xa_be_a64_load_op_gpr(op_c, 16, loc_map, vmap, fr, None, data_map, st) if (cg < 0) else st)))
+        __th_1 = st1
+        __th_2 = xa_be_a64_emit([mop, rd, ra, rb, rc], __th_1)
+        return xa_be_a64_store_gpr(dst_xloc, rd, __th_2)
 
 # Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 # (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.

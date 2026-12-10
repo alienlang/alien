@@ -1234,7 +1234,7 @@ xa_be_a64_r12_selftest() ->
         ]
     ),
     SmOk = ((xa_be_a64_ir_index_exact(SmOut, [movz, 5, 7, 0], 0) >= 0) andalso
-        (xa_be_a64_ir_index_exact(SmOut, [movz, 5, 7, 0], 0) < xa_be_a64_ir_index_exact(SmOut, [cbnz, 9, 11], 0)) andalso
+        (xa_be_a64_ir_index_exact(SmOut, [movz, 5, 7, 0], 0) < xa_be_a64_ir_index_exact(SmOut, [cbnz, 9, 12], 0)) andalso
         (xa_be_a64_ir_index_exact(SmRev, [movz, 5, 7, 0], 0) >= 0) andalso
         (xa_be_a64_ir_index_exact(SmRev, [movz, 5, 7, 0], 0) < xa_be_a64_ir_index_exact(SmRev, [cbnz, 9, 11], 0)) andalso
         (xa_be_a64_ir_index_exact(SmEnt, [movz, 5, 7, 0], 0) > xa_be_a64_ir_index_exact(SmEnt, ['add-r', 0, 0, 5], 0))),
@@ -3053,8 +3053,8 @@ xa_be_a64_selftest_r5_ok(Cmod0, ErNojit, SbTrIr, IrClo, AbiF64str, Bm0, ImmBm0, 
     IrR1R16 = al_nth(2, R1Irs),
     IrR1U32 = al_nth(3, R1Irs),
     R1AuwIdx = xa_be_a64_ir_index_exact(IrR1Cr, [bl, "rt_arena_unwind_to"], 0),
-    R1MvcIdx = xa_be_a64_ir_index_exact(IrR1Cr, ['str-x', 16, 28, 216], 0),
-    R1MvmIdx = xa_be_a64_ir_index_exact(IrR1Cr, ['str-x', 16, 28, 224], 0),
+    R1MvcIdx = xa_be_a64_ir_index_exact(IrR1Cr, ['stp-off', 17, 16, 28, 26], 0),
+    R1MvmIdx = xa_be_a64_ir_index_exact(IrR1Cr, ['str-x', 29, 28, 224], 0),
     WbOnlyPr = xa_air_parse_str("(air-module wb_only_a64\n                (func wb ((p val) (v val)) -> (val)\n                  (attrs (effects write) (caps))\n                  (block entry ((p val) (v val))\n                    (l.store.wb (type val) p (i 7) v)\n                    (ret p))))"),
     WbOnlyMod = case al_truthy(al_car(WbOnlyPr)) of
         true -> al_cdr(WbOnlyPr);

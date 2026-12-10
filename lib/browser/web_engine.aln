@@ -18,7 +18,8 @@
           webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh
           webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags
           webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls
-          webpage-img-cache webpage-stickies webpage-fixeds webpage-parse-gen web-page-with-strip-offset
+          webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset
+          web-page-with-view web-page-visible-view
           web-has-scripts? web-render-page-nojs web-click-page-nojs web-input-page-nojs web-key-page-nojs web-key-page
           web-load-page web-load-page-v9 web-load-page-gen web-click-page web-click-page-v9
           web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page!
@@ -142,10 +143,14 @@
   (def webpage-img-cache ((pg WebPage)) -> (map str pt/BitmapAsset) (wec/webpage-img-cache pg))
   (def webpage-stickies ((pg WebPage)) -> (vec WebSticky) (wec/webpage-stickies pg))
   (def webpage-fixeds ((pg WebPage)) -> (vec wp/PaintFixed) (wec/webpage-fixeds pg))
+  (def webpage-clips ((pg WebPage)) -> (vec w12/PaintClip) (wec/webpage-clips pg))
   (def webpage-parse-gen ((pg WebPage)) -> i64 (wec/webpage-parse-gen pg))
 
   ;; Re-exported pure page helpers from browser.web_engine_core.
   (def web-page-with-strip-offset ((pg WebPage) (strip-css-y i64)) -> WebPage (wec/web-page-with-strip-offset pg strip-css-y))
+  (def web-page-with-view ((pg WebPage) (boxes (vec WebBox)) (clips (vec w12/PaintClip))) -> WebPage
+    (wec/web-page-with-view pg boxes clips))
+  (def web-page-visible-view ((pg WebPage) (s0 i64) (s1 i64)) -> WebPage (wec/web-page-visible-view pg s0 s1))
   (def web-page-img-count ((pg WebPage)) -> i64 (wec/web-page-img-count pg))
   (def web-page-control-count ((pg WebPage)) -> i64 (wec/web-page-control-count pg))
   (def web-has-scripts? ((html str)) -> bool (wec/web-has-scripts? html))

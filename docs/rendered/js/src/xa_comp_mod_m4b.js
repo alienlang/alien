@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 211 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 216 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1098,6 +1098,18 @@ function xaAirM4bDedupRefsLoop(xs, seen, acc) {
   }
 }
 
+/** Scan newly prepended prefix `[cur .. stop)` of a bclo accumulator for full-runtime references in O(delta). */
+// local
+function xaAirM4bAnyFullRtUntilP(cur, stop) {
+  if (((cur === null) || al_eq(cur, stop))) {
+    return null;
+  } else if (al_truthy(xaAirM4bFullRuntimeRefP(head(cur)))) {
+    return true;
+  } else {
+    return xaAirM4bAnyFullRtUntilP(tail(cur), stop);
+  }
+}
+
 /**
  * Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
  * collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
@@ -1126,7 +1138,7 @@ function xaAirM4bParFusedLowerLoop(hfuncs, dataKinds, bcloTbl, jitP, bcloSeen, b
         ? jitP
         : al_or(
           xaAirRtJitFnNameP(xaAirFnName(afn3)),
-          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRuntimeRefP(nbAcc))
+          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc))
         )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
@@ -1197,7 +1209,7 @@ function xaAirM4bParFusedStreamLoop(hfuncs, dataKinds, fnLblMap, dataMap, bcloTb
         ? jitP
         : al_or(
           xaAirRtJitFnNameP(xaAirFnName(afn3)),
-          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRuntimeRefP(nbAcc))
+          () => al_or(xaAirM4bAnyFullRuntimeRefP(fnRefs), () => xaAirM4bAnyFullRtUntilP(nbAcc, bcloAcc))
         )
     );
     const rr = (al_truthy(jit1) ? cons(rtSeen, rtAcc) : xaAirM4bDedupRefsLoop(fnRefs, rtSeen, rtAcc));
@@ -2470,13 +2482,21 @@ function xaAirM4bParFusedChunk(task) {
   const chunkDefs = nth(3n, task);
   const cmodp = nth(4n, task);
   const fnSigs = nth(5n, task);
-  const fnLblMap0 = xaBeX64FpxLabelMap(nth(6n, task));
+  const flmIn = nth(6n, task);
+  const fnLblMap0 = (
+    ((!(flmIn === null)) && flmIn.has(sym("xa-fpx-preconditions")))
+      ? flmIn
+      : xaBeX64FpxLabelMap(flmIn)
+  );
   const topFn = nth(7n, task);
   const wopts = nth(8n, task);
   const initJitP = nth(0n, wopts);
   const prof = nth(1n, wopts);
   const inlineP = nth(2n, wopts);
   const pureClo = nth(3n, wopts);
+  const wt4 = tail(tail(tail(tail(wopts))));
+  const hoistBclo = (pairp(wt4) ? head(wt4) : null);
+  const hoistTgt = ((pairp(wt4) && pairp(tail(wt4))) ? head(tail(wt4)) : null);
   const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
   const st0a = xaAirLStSetOpts(st0, pureClo, null, null, topFn);
   const lr = xaAirLLowerDefsLoop(chunkDefs, st0a, null);
@@ -2490,7 +2510,7 @@ function xaAirM4bParFusedChunk(task) {
     const hfuncs1 = (al_truthy(inlineP) ? xaAirOptHKnownCloLocal(hfuncs) : hfuncs);
     const objpfx = xaCat3("_c", al_str(k), "_");
     const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs1, fnLblMap0, objpfx, 0n);
-    const m0a = xaCmodUpd(
+    const m0 = xaCmodUpd(
       cmodp,
       _code,
       null,
@@ -2509,11 +2529,10 @@ function xaAirM4bParFusedChunk(task) {
       _quos,
       null,
       _data,
-      null
+      xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, null)
     );
-    const m0 = xaCmodUpd(m0a, _data, xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, xaCmodXcmdata(m0a)));
-    const bcloTbl = (al_truthy(initJitP) ? new Map() : xaAirRtBcloTable());
-    const target = xaAirRaTargetX64();
+    const bcloTbl = (al_truthy(initJitP) ? new Map() : ((!(hoistBclo === null)) ? hoistBclo : xaAirRtBcloTable()));
+    const target = ((hoistTgt === null) ? xaAirRaTargetX64() : hoistTgt);
     const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
     const res = xaAirM4bParFusedChunkLoop(hfuncs1, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
     const mf = nth(0n, res);
@@ -2524,12 +2543,22 @@ function xaAirM4bParFusedChunk(task) {
     const bacc0 = nth(5n, res);
     const rtRefs = nth(6n, res);
     const b1 = (
-      al_truthy(jit0)
+      (al_truthy(jit0) || (chunkData === null))
         ? cons(bseen0, bacc0)
         : xaAirRtScanSexpBclos(chunkData, bcloTbl, bseen0, bacc0)
     );
-    const b2 = (al_truthy(jit0) ? b1 : xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, head(b1), tail(b1)));
-    const b3 = (al_truthy(jit0) ? b2 : xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, head(b2), tail(b2)));
+    const mfd = xaCmodXcmdata(mf);
+    const mfq = xaCmodXcmquos(mf);
+    const b2 = (
+      (al_truthy(jit0) || (mfd === null))
+        ? b1
+        : xaAirRtScanSexpBclos(mfd, bcloTbl, head(b1), tail(b1))
+    );
+    const b3 = (
+      (al_truthy(jit0) || (mfq === null))
+        ? b2
+        : xaAirRtScanSexpBclos(mfq, bcloTbl, head(b2), tail(b2))
+    );
     const bclos = (al_truthy(jit0) ? null : reverse(tail(b3)));
     const jitF = (al_truthy(jit0) ? jit0 : xaAirM4bAnyFullRuntimeRefP(bclos));
     const cpos0 = head(csst);
@@ -2547,8 +2576,8 @@ function xaAirM4bParFusedChunk(task) {
       xaCmodXcmsymord(mf),
       xaCmodXcmstrord(mf),
       xaCmodXcmbigord(mf),
-      xaCmodXcmquos(mf),
-      xaCmodXcmdata(mf)
+      mfq,
+      mfd
     ];
     return [pchunk, jitF, bclos, (al_truthy(jitF) ? null : rtRefs)];
   }
@@ -2740,14 +2769,7 @@ function xaAirM4bSelectRtTmplAlts(index, uRefs, roots, bcloTbl, prep, compactP, 
     if ((xaListLen(kept) < 2n)) {
       return null;
     } else if ((prep === null)) {
-      const pal = xaAirRtPalData();
-      return [
-        xaAirRtLiveDataForms(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), v1, null),
-        kept,
-        null,
-        null,
-        v1
-      ];
+      return [xaCompRtLiveDataSelect(v1), kept, null, null, v1];
     } else {
       const live = xaAirRtLiveDataItems(al_at(prep, 1n), v1, null, null);
       return [head(live), kept, null, null, v1, [tail(live)]];
@@ -2766,7 +2788,7 @@ function xaAirM4bSelectRtTmpl(index, uRefs, roots, bcloTbl, prep, compactP) {
  * collect `rt_jit_symtab` entries; returns (cmod sst bclo-refs jit-syms cli-main-p rt-kept).
  */
 function xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, compactP) {
-  return xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, null, compactP);
+  return xaAirM4bStage2RtPrepTbl(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, null, compactP, null);
 }
 
 /**
@@ -2774,8 +2796,18 @@ function xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, 
  * A JIT ELF note moves the code offset, so its link must rebuild the trampoline stream.
  */
 function xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, compactP) {
-  const bcloTbl = xaAirRtBcloTable();
-  const index = ((prep === null) ? xaCompTmplIndex(xaAirM4bTmplTexts()) : al_at(prep, 5n));
+  return xaAirM4bStage2RtPrepTbl(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, compactP, null);
+}
+
+/** `xa-air-m4b-stage2-rt-prep` reusing a hoisted `bclo-tbl0` and lazily indexing only the needed template variant/pieces. */
+// local
+function xaAirM4bStage2RtPrepTbl(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitNoteP, prep, compactP, bcloTbl0) {
+  const bcloTbl = ((bcloTbl0 === null) ? xaAirRtBcloTable() : bcloTbl0);
+  const index = (
+    (prep === null)
+      ? xaCompTmplIndexFast(xaAirM4bTmplTexts(), xaCmodO2P(cmod0b))
+      : al_at(prep, 5n)
+  );
   const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, bcloTbl, index, prep, compactP);
   const rtData = nth(0n, raw);
   const rtRforms = nth(1n, raw);
@@ -2827,7 +2859,7 @@ function xaAirM4bStage2RtPrep(uRefs, cmod0b, usesJitP, bcloRefs0, hasQuosP, jitN
   const jitSyms = (
     al_truthy(usesJitP)
       ? (() => {
-        const rtData0 = xaAirM4bRtDataOpts(bcloRefs, null);
+        const rtData0 = xaAirM4bRtDataOptsTbl(bcloRefs, null, bcloTbl);
         const defLbls = xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1n, sst2)));
         return xaAirRtFilterDefinedSyms(xaAirRtJitSymsX64(rtFnLblMap, xaBeX64FpxUserTable()), defLbls, null);
       })()
@@ -3002,22 +3034,26 @@ function xaAirM4bModInitRoots(lfuncs, modData) {
   );
 }
 
-/** Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` (full layout for JIT hosts). */
+/** Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` using a pre-built `bclo-tbl`. */
 // local
-function xaAirM4bRtDataForLive(bcloRefs, jitSyms, usesJitP, sst, udata) {
+function xaAirM4bRtDataForLiveTbl(bcloRefs, jitSyms, usesJitP, sst, udata, bcloTbl) {
   const live = (
     al_truthy(usesJitP)
       ? null
       : xaAirM4bCollectUdataLbls(udata, xaAirM4bCollectCodeaccLbls(nth(2n, sst), new Map()))
   );
-  return xaAirM4bRtDataShaken(bcloRefs, jitSyms, live);
+  return xaAirM4bRtDataShakenTbl(bcloRefs, jitSyms, live, bcloTbl);
 }
 
-/**
- * M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
- * compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
- */
-function xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP) {
+/** Build M4b runtime `.data` shaken directly by all labels referenced by `sst` and `udata` (full layout for JIT hosts). */
+// local
+function xaAirM4bRtDataForLive(bcloRefs, jitSyms, usesJitP, sst, udata) {
+  return xaAirM4bRtDataForLiveTbl(bcloRefs, jitSyms, usesJitP, sst, udata, null);
+}
+
+/** M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note) reusing a hoisted `bclo-tbl`. */
+// local
+function xaAirM4bStage2RtOptsTbl(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP, bcloTbl) {
   const lfuncs = ((al_truthy(usesJitP) || (lmod === null)) ? null : xaAirModFuncs(lmod));
   const uRefs = ((lfuncs === null) ? null : xaAirRtShakeScanModFns(lfuncs, null));
   const qRoots = (
@@ -3025,7 +3061,15 @@ function xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP) {
       ? null
       : xaAirM4bModInitRoots(lfuncs, xaAirModData(lmod))
   );
-  return xaAirM4bStage2RtFromRefs(uRefs, cmod0b, usesJitP, bcloRefs0, qRoots, jitNoteP, true);
+  return xaAirM4bStage2RtPrepTbl(uRefs, cmod0b, usesJitP, bcloRefs0, qRoots, jitNoteP, null, true, bcloTbl);
+}
+
+/**
+ * M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
+ * compat/stubs, compile RT functions, and collect `rt_jit_symtab`.
+ */
+function xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP) {
+  return xaAirM4bStage2RtOptsTbl(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP, null);
 }
 
 /**
@@ -3407,12 +3451,20 @@ function xaAirM4bParFusedHfuncChunk(task) {
   const chunkHfuncs = nth(1n, task);
   const cmodw = nth(2n, task);
   const dataKinds = nth(3n, task);
-  const fnLblMap = xaBeX64FpxLabelMap(nth(4n, task));
+  const flmIn = nth(4n, task);
+  const fnLblMap = (
+    ((!(flmIn === null)) && flmIn.has(sym("xa-fpx-preconditions")))
+      ? flmIn
+      : xaBeX64FpxLabelMap(flmIn)
+  );
   const dataMap = nth(5n, task);
   const topFn = nth(6n, task);
   const wopts = nth(7n, task);
   const initJitP = nth(0n, wopts);
   const prof = nth(1n, wopts);
+  const wt2 = tail(tail(wopts));
+  const hoistBclo = (pairp(wt2) ? head(wt2) : null);
+  const hoistTgt = ((pairp(wt2) && pairp(tail(wt2))) ? head(tail(wt2)) : null);
   const m0 = xaCmodUpd(
     cmodw,
     _code,
@@ -3434,8 +3486,8 @@ function xaAirM4bParFusedHfuncChunk(task) {
     _data,
     null
   );
-  const bcloTbl = (al_truthy(initJitP) ? new Map() : xaAirRtBcloTable());
-  const target = xaAirRaTargetX64();
+  const bcloTbl = (al_truthy(initJitP) ? new Map() : ((!(hoistBclo === null)) ? hoistBclo : xaAirRtBcloTable()));
+  const target = ((hoistTgt === null) ? xaAirRaTargetX64() : hoistTgt);
   const pctx = ((prof === null) ? null : cons(xaCmodXcmfuns(m0), topFn));
   const res = xaAirM4bParFusedChunkLoop(chunkHfuncs, dataKinds, fnLblMap, dataMap, bcloTbl, m0, xaStreamNew(0n, null), null, target, initJitP, new Map(), null, new Map(), null, pctx);
   const mf = nth(0n, res);
@@ -3445,12 +3497,18 @@ function xaAirM4bParFusedHfuncChunk(task) {
   const bseen0 = nth(4n, res);
   const bacc0 = nth(5n, res);
   const rtRefs = nth(6n, res);
+  const mfd = xaCmodXcmdata(mf);
+  const mfq = xaCmodXcmquos(mf);
   const b2 = (
-    al_truthy(jit0)
+    (al_truthy(jit0) || (mfd === null))
       ? cons(bseen0, bacc0)
-      : xaAirRtScanSexpBclos(xaCmodXcmdata(mf), bcloTbl, bseen0, bacc0)
+      : xaAirRtScanSexpBclos(mfd, bcloTbl, bseen0, bacc0)
   );
-  const b3 = (al_truthy(jit0) ? b2 : xaAirRtScanSexpBclos(xaCmodXcmquos(mf), bcloTbl, head(b2), tail(b2)));
+  const b3 = (
+    (al_truthy(jit0) || (mfq === null))
+      ? b2
+      : xaAirRtScanSexpBclos(mfq, bcloTbl, head(b2), tail(b2))
+  );
   const bclos = (al_truthy(jit0) ? null : reverse(tail(b3)));
   const jitF = (al_truthy(jit0) ? jit0 : xaAirM4bAnyFullRuntimeRefP(bclos));
   const cpos0 = head(csst);
@@ -3468,8 +3526,8 @@ function xaAirM4bParFusedHfuncChunk(task) {
     xaCmodXcmsymord(mf),
     xaCmodXcmstrord(mf),
     xaCmodXcmbigord(mf),
-    xaCmodXcmquos(mf),
-    xaCmodXcmdata(mf)
+    mfq,
+    mfd
   ];
   return [pchunk, jitF, bclos, (al_truthy(jitF) ? null : rtRefs)];
 }
@@ -3690,21 +3748,47 @@ function xaAirVecFromLoop(v, i, k, acc) {
   }
 }
 
+/** Scan a `cmod`'s data and quote lists for builtin-closure references using a pre-built `bclo-tbl`. */
+// local
+function xaAirM4bCmodBclosTbl(cmod, bcloTbl) {
+  const d = xaCmodXcmdata(cmod);
+  const q = xaCmodXcmquos(cmod);
+  if (((d === null) && (q === null))) {
+    return null;
+  } else {
+    const r0 = ((d === null) ? cons(new Map(), null) : xaAirRtScanSexpBclos(d, bcloTbl, new Map(), null));
+    const r1 = ((q === null) ? r0 : xaAirRtScanSexpBclos(q, bcloTbl, head(r0), tail(r0)));
+    return reverse(tail(r1));
+  }
+}
+
 /**
- * Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus the runtime preparation task `prep`
- * ((cmodp ir-data), see `xa-air-m4b-rt-prep`) queued after the chunks. A pending deferred type check `chk` runs as the
- * last task, so the heaviest (first) chunk still starts at once on the calling thread; any wave error sends
- * `xa-compile-air-m4b-elf-full-prof` to its canonical fallback, so a type error still outranks every codegen trap.
+ * Results of a fused wave `tasks` (`hfn` or `def` chunk tasks) plus optional runtime preparation task `prep`
+ * and deferred type check `chk`. When `prep` is nil, no heavy runtime index or data graph crosses the worker
+ * transfer buffer (`rt_w2p_xfer_pack_opt`), and an unchecked wave dispatches `pmap-vec` directly without tagging.
  * Returns (chunk-results . preparation).
  */
 function xaAirM4bPmapFused(tasks, tag, chk, prep) {
   const n = al_len(tasks);
-  const tail_2 = cons(cons(sym("rtprep"), prep), ((chk === null) ? null : [cons(sym("tychk"), chk)]));
-  const rv = pmapVec(
-    xaAirM4bChkWaveWorker,
-    xaAirListToVec(xaAirM4bTagTasksLoop(tasks, tag, al_wrap((n - 1n)), tail_2))
-  );
-  return cons(xaAirVecFromLoop(rv, 0n, n, null), al_at(rv, n));
+  if (((prep === null) && (chk === null))) {
+    return cons(
+      pmapVec((al_eq(tag, sym("hfn")) ? xaAirM4bParFusedHfuncChunk : xaAirM4bParFusedChunk), tasks),
+      null
+    );
+  } else if ((prep === null)) {
+    const rv = pmapVec(
+      xaAirM4bChkWaveWorker,
+      xaAirListToVec(xaAirM4bTagTasksLoop(tasks, tag, al_wrap((n - 1n)), [cons(sym("tychk"), chk)]))
+    );
+    return cons(xaAirVecFromLoop(rv, 0n, n, null), null);
+  } else {
+    const tail_2 = cons(cons(sym("rtprep"), prep), ((chk === null) ? null : [cons(sym("tychk"), chk)]));
+    const rv = pmapVec(
+      xaAirM4bChkWaveWorker,
+      xaAirListToVec(xaAirM4bTagTasksLoop(tasks, tag, al_wrap((n - 1n)), tail_2))
+    );
+    return cons(xaAirVecFromLoop(rv, 0n, n, null), al_at(rv, n));
+  }
 }
 
 /** Tag every task of `tasks[0..i]` with `tag`, preserving order. */
@@ -3813,8 +3897,9 @@ function xaAirM4bFinishUnifiedJit(cmodp, topFn, userTasks, topTask, kUser, idBas
  */
 function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0);
+  const fnLblMap1 = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap1, topFn, cmod0);
+  const fnLblMap = xaBeX64FpxLabelMap(fnLblMap1);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
   const dataKinds = tail(wcr);
@@ -3823,7 +3908,8 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const uHfns = head(fSp);
   const topHfns = tail(fSp);
   const hjit = xaAirM4bHfuncsJitP(hfuncs);
-  const cmodBclos0 = (al_truthy(hjit) ? null : xaAirRtCollectBcloRefs(null, cmodp));
+  const bcloTbl = (al_truthy(hjit) ? null : xaAirRtBcloTable());
+  const cmodBclos0 = (al_truthy(hjit) ? null : xaAirM4bCmodBclosTbl(cmodp, bcloTbl));
   const preJitP = (al_truthy(hjit) ? hjit : xaAirM4bAnyFullRuntimeRefP(cmodBclos0));
   const cmodw = xaAirM4bWorkerCmod(cmodp, prof);
   const id0 = xaCmodXcmid(cmodp);
@@ -3836,7 +3922,8 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   );
   const uChunks = xaAirLptPartition(uWeighted, nchunks);
   const kUser = xaListLen(uChunks);
-  const wopts = [preJitP, prof];
+  const target = xaAirRaTargetX64();
+  const wopts = [preJitP, prof, bcloTbl, target];
   if (al_truthy(preJitP)) {
     const uTasks = xaAirM4bMkHfnTasks(uChunks, 0n, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, sym("hfn"), null);
     const topTask = (
@@ -3861,9 +3948,8 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
           : uTasks
       )
     );
-    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, [null, modData, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)]);
+    const wave = xaAirM4bPmapFused(allTasks, sym("hfn"), chk, null);
     const rawVec = head(wave);
-    const prep = tail(wave);
     const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
     const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, 0n);
     const unp = (
@@ -3883,7 +3969,11 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
     const chunkBclos = nth(2n, unp);
     const uRefs = nth(3n, unp);
     const qsRoots = xaAirM4bQsRoots(nth(4n, unp));
-    const mdBclos = (al_truthy(jitChunks) ? null : al_at(prep, 3n));
+    const mdBclos = (
+      (al_truthy(jitChunks) || (modData === null))
+        ? null
+        : reverse(tail(xaAirRtScanSexpBclos(modData, bcloTbl, new Map(), null)))
+    );
     const cmodBclos = (al_truthy(jitChunks) ? null : cmodBclos0);
     const bcloRefs0 = (
       al_truthy(jitChunks)
@@ -3893,7 +3983,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
     const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
     const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
     const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
-    const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, qsRoots, jitNoteP, prep, true);
+    const s2 = xaAirM4bStage2RtPrepTbl(uRefs, cmodRt0, usesJitP, bcloRefs0, qsRoots, jitNoteP, null, true, bcloTbl);
     const cmod0d = nth(0n, s2);
     const sst2 = nth(1n, s2);
     const bcloRefs = nth(2n, s2);
@@ -3932,10 +4022,10 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
     const bcloRefsF = (
       al_truthy(usesJitP)
         ? bcloRefs
-        : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
+        : xaAirM4bMergeBclos(bcloRefs, xaAirM4bCmodBclosTbl(modf, bcloTbl))
     );
     const udata = xaAirM4bUserDataQs(modf, tail(iq));
-    const rtdata = xaAirM4bRtDataForLive(bcloRefsF, jitSyms, usesJitP, sstf, udata);
+    const rtdata = xaAirM4bRtDataForLiveTbl(bcloRefsF, jitSyms, usesJitP, sstf, udata, bcloTbl);
     return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
   }
 }
@@ -4170,7 +4260,7 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
   const parFusedP = (al_bool((sb === null)) && (al_bool((nF0 >= 64n)) && al_bool((wpP === null))));
   if (al_truthy(parFusedP)) {
     const sr = xaAirLScanCmod(cmod0, topFn, null);
-    const fnLblMap0 = xaAirAddScanDefLbls(sr, xaAirBuildFnLblMap(cmod0, topFn));
+    const fnLblMap0 = xaBeX64FpxLabelMap(xaAirAddScanDefLbls(sr, xaAirBuildFnLblMap(cmod0, topFn)));
     if (al_truthy(xaAirErrP(sr))) {
       throw new Error(tail(sr));
     } else {
@@ -4182,7 +4272,9 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
       const cmodp = xaParPreinternLoop(xaCmodXcmtops(cmod0), xaParPreinternDefuns(xaCmodXcmfunord(cmod0), cmod0));
       const cmodw = xaAirM4bWorkerCmod(cmodp, prof);
       const id0 = xaCmodXcmid(cmodp);
-      const wopts = [preJitP, prof, inlineP, xaAirLCmodPureCloP(cmod0, true)];
+      const bcloTbl = (al_truthy(preJitP) ? null : xaAirRtBcloTable());
+      const target = xaAirRaTargetX64();
+      const wopts = [preJitP, prof, inlineP, xaAirLCmodPureCloP(cmod0, true), bcloTbl, target];
       const nchunks = xaAirChooseNchunks(xaListLen(defs), preJitP);
       const uChunks = xaAirLptPartition(xaAirWeightDefsLoop(defs, null), nchunks);
       const kUser = xaListLen(uChunks);
@@ -4232,9 +4324,8 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
               : uTasks
           )
         );
-        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, [cmodp, null, xaAirM4bMainExportP(cmodp), xaCmodO2P(cmodp)]);
+        const wave = xaAirM4bPmapFused(allTasks, sym("def"), chk, null);
         const rawVec = head(wave);
-        const prep = tail(wave);
         const topRaw = (al_truthy(hasTop) ? al_at(rawVec, kUser) : null);
         const unp0 = xaAirM4bUnpackFusedLoop(rawVec, 0n, kUser, null, preJitP, new Map(), null, new Map(), null, 0n);
         const unp = (
@@ -4254,12 +4345,12 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
         const chunkBclos = nth(2n, unp);
         const uRefs = nth(3n, unp);
         const qsRoots = xaAirM4bQsRoots(nth(4n, unp));
-        const cmodBclos = (al_truthy(jitChunks) ? null : al_at(prep, 2n));
+        const cmodBclos = (al_truthy(jitChunks) ? null : xaAirM4bCmodBclosTbl(cmodp, bcloTbl));
         const bcloRefs0 = (al_truthy(jitChunks) ? null : xaAirM4bMergeBclos(chunkBclos, cmodBclos));
         const usesJitP = (al_truthy(jitChunks) ? jitChunks : xaAirM4bAnyFullRuntimeRefP(bcloRefs0));
         const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmodp);
         const cmodRt0 = xaCmodUpd(cmodp, _id, (id0 + ((kUser + 3n) * 10000000n)));
-        const s2 = xaAirM4bStage2RtPrep(uRefs, cmodRt0, usesJitP, bcloRefs0, qsRoots, jitNoteP, prep, true);
+        const s2 = xaAirM4bStage2RtPrepTbl(uRefs, cmodRt0, usesJitP, bcloRefs0, qsRoots, jitNoteP, null, true, bcloTbl);
         const cmod0d = nth(0n, s2);
         const sst2 = nth(1n, s2);
         const bcloRefs = nth(2n, s2);
@@ -4298,10 +4389,10 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
         const bcloRefsF = (
           al_truthy(usesJitP)
             ? bcloRefs
-            : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
+            : xaAirM4bMergeBclos(bcloRefs, xaAirM4bCmodBclosTbl(modf, bcloTbl))
         );
         const udata = xaAirM4bUserDataQs(modf, tail(iq));
-        const rtdata = xaAirM4bRtDataForLive(bcloRefsF, jitSyms, usesJitP, sstf, udata);
+        const rtdata = xaAirM4bRtDataForLiveTbl(bcloRefsF, jitSyms, usesJitP, sstf, udata, bcloTbl);
         return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
       }
     }
@@ -4362,10 +4453,11 @@ function xaAirM4bFinishHmodIr(cmod0, topFn, prof, inlineP, noInl, hmod, verifyIr
       )
   );
   const _verify = (al_truthy(verifyIr) ? xaAirM4bVerifyUser(lmod) : true);
+  const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
   const usesJitP = xaAirM4bModUsesJitP(lmod, bcloRefs0);
   const jitNoteP = xaAirM4bJitNoteP(usesJitP, cmod0b);
-  const s2 = xaAirM4bStage2RtOpts(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP);
+  const s2 = xaAirM4bStage2RtOptsTbl(lmod, cmod0b, usesJitP, bcloRefs0, jitNoteP, bcloTbl);
   const cmod0d = nth(0n, s2);
   const sst2 = nth(1n, s2);
   const bcloRefs = nth(2n, s2);
@@ -4380,10 +4472,10 @@ function xaAirM4bFinishHmodIr(cmod0, topFn, prof, inlineP, noInl, hmod, verifyIr
   const bcloRefsF = (
     al_truthy(usesJitP)
       ? bcloRefs
-      : xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf))
+      : xaAirM4bMergeBclos(bcloRefs, xaAirM4bCmodBclosTbl(modf, bcloTbl))
   );
   const udata = xaBuildUserDataPooled(modf);
-  const rtdata = xaAirM4bRtDataForLive(bcloRefsF, jitSyms, usesJitP, sstf, udata);
+  const rtdata = xaAirM4bRtDataForLiveTbl(bcloRefsF, jitSyms, usesJitP, sstf, udata, bcloTbl);
   return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
 }
 

@@ -190,7 +190,8 @@
                          (nth 0 (scan-jstr txt (fx+ c0 1) n nil))
                          ""))
                      ""))
-               (is-eos (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>"))))
+               (is-eos (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>")
+                           (equal cs "<|im_end|>") (equal cs "<|endoftext|>"))))
           (scan-added txt (nth 1 ir) (imax mx id)
                       (if (fx> (len cs) 0) (put s2i cs id) s2i)
                       (if (fx> (len cs) 0) (put i2s id cs) i2s)
@@ -341,9 +342,16 @@
                (mt (if (fx>= mp 0)
                      (let ((mbr (string-find txt "[" mp)))
                        (if (fx>= mbr 0) (scan-merges txt (fx+ mbr 1) n bmap 0 mt0) mt0))
-                     mt0)))
+                     mt0))
+               (sdig (and (fx< (string-find txt "p{N}{1,3}" 0) 0)
+                          (fx>= (string-find txt "p{N}" 0) 0)))
+               (qchat (and (has s2i "<|im_start|>") (has s2i "<|im_end|>")))
+               (abos (has s2i "<|begin_of_text|>")))
           (cons 'ok (map 'v v 'toks tpv 'byte-to-id b2i 'mtab mt
                          'special-to-id s2i 'id-to-special i2s 'eos eos
+                         'single-digit sdig 'add-bos abos 'qwen-chat qchat
+                         'im-start (map-get-or s2i "<|im_start|>" 151644)
+                         'im-end (map-get-or s2i "<|im_end|>" 151645)
                          'bos (map-get-or s2i "<|begin_of_text|>" 128000)
                          'start-hdr (map-get-or s2i "<|start_header_id|>" 128006)
                          'end-hdr (map-get-or s2i "<|end_header_id|>" 128007)
@@ -478,8 +486,8 @@
         (scan-ws-info s (fx+ i 1) n lc1))
       (cons i lc)))
 
-  ;; Computes end index (> i) of the next Llama-3 pre-tokenizer piece starting at i.
-  (def- next-piece-end ((s str) (i i64) (n i64)) -> i64
+  ;; Computes end index (> i) of the next Llama-3 or Qwen3 pre-tokenizer piece starting at i.
+  (def- next-piece-end ((s str) (i i64) (n i64) (sd bool)) -> i64
     (let ((ce (match-contraction s i n)))
       (if (fx> ce 0)
         ce
@@ -489,7 +497,7 @@
             ((letter-at-p s i n) (scan-letters s nx n))
             ((and (not (crlf-at-p s i n)) (not (digit-at-p s i n)) (letter-at-p s nx n))
              (scan-letters s (fx+ nx (utf8-char-len s nx n)) n))
-            ((digit-at-p s i n) (scan-digits3 s (fx+ i 1) n 1))
+            ((digit-at-p s i n) (if sd (fx+ i 1) (scan-digits3 s (fx+ i 1) n 1)))
             ((punct-at-p s i n) (scan-punct-crlf s nx n))
             ((and (fx= (byte s i) 32) (punct-at-p s (fx+ i 1) n))
              (scan-punct-crlf s (fx+ (fx+ i 1) (utf8-char-len s (fx+ i 1) n)) n))
@@ -542,26 +550,41 @@
   (def- rev-onto ((xs (list i64)) (acc (list i64))) -> (list i64)
     (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
 
-  ;; Encodes UTF-8 text into Llama-3 BPE token IDs (no BOS/special wrapping).
+  ;; Encodes UTF-8 text into Llama-3 or Qwen3 BPE token IDs (no BOS/special wrapping).
   (def l3tok-encode ((tok any) (text str)) -> (list i64)
-    (encode-pieces text 0 (len text) (get tok 'byte-to-id) (get tok 'mtab) nil))
+    (encode-pieces text 0 (len text) (get tok 'byte-to-id) (get tok 'mtab)
+                   (map-get-or tok 'single-digit nil) nil))
 
   ;; Piece-by-piece pre-tokenize + BPE encode loop.
-  (def- encode-pieces ((s str) (i i64) (n i64) (b2i i64-vec) (mt i64-vec) (acc (list i64))) -> (list i64)
+  (def- encode-pieces ((s str) (i i64) (n i64) (b2i i64-vec) (mt i64-vec) (sd bool) (acc (list i64))) -> (list i64)
     (if (fx>= i n)
       (reverse acc)
-      (let* ((end (next-piece-end s i n))
+      (let* ((end (next-piece-end s i n sd))
              (pids (bpe-merge-piece (piece-byte-ids s i end b2i nil) mt)))
-        (encode-pieces s end n b2i mt (rev-onto pids acc)))))
+        (encode-pieces s end n b2i mt sd (rev-onto pids acc)))))
 
-  ;; Encodes an OpenAI messages list ((map "role" ... "content" ...) ...) with the Llama-3.1 Instruct chat template.
+  ;; Encodes an OpenAI messages list with the Llama-3.1 Instruct or Qwen3 ChatML chat template.
   (def l3tok-encode-chat ((tok any) (messages (list any))) -> (list i64)
-    (let* ((bos (get tok 'bos)) (sh (get tok 'start-hdr)) (eh (get tok 'end-hdr)) (eot (get tok 'eot))
-           (acc0 (list bos))
-           (acc1 (encode-chat-msgs tok messages sh eh eot acc0))
-           (asst (l3tok-encode tok "assistant"))
-           (nl2 (l3tok-encode tok "\n\n")))
-      (reverse (rev-onto nl2 (cons eh (rev-onto asst (cons sh acc1)))))))
+    (if (map-get-or tok 'qwen-chat nil)
+      (let* ((ims (map-get-or tok 'im-start 151644)) (ime (map-get-or tok 'im-end 151645))
+             (acc1 (encode-qwen-msgs tok messages ims ime nil))
+             (asst (l3tok-encode tok "assistant\n")))
+        (reverse (rev-onto asst (cons ims acc1))))
+      (let* ((bos (get tok 'bos)) (sh (get tok 'start-hdr)) (eh (get tok 'end-hdr)) (eot (get tok 'eot))
+             (acc0 (list bos))
+             (acc1 (encode-chat-msgs tok messages sh eh eot acc0))
+             (asst (l3tok-encode tok "assistant"))
+             (nl2 (l3tok-encode tok "\n\n")))
+        (reverse (rev-onto nl2 (cons eh (rev-onto asst (cons sh acc1))))))))
+
+  ;; Encodes each Qwen3 ChatML turn (<|im_start|>role\ncontent<|im_end|>\n) into reversed acc.
+  (def- encode-qwen-msgs ((tok any) (msgs (list any)) (ims i64) (ime i64) (acc (list i64))) -> (list i64)
+    (if (null msgs) acc
+      (let* ((m (car msgs))
+             (body (l3tok-encode tok (cat (get m "role") "\n" (get m "content"))))
+             (nl (l3tok-encode tok "\n"))
+             (acc1 (rev-onto nl (cons ime (rev-onto body (cons ims acc))))))
+        (encode-qwen-msgs tok (cdr msgs) ims ime acc1))))
 
   ;; Encodes each chat message turn into reversed token accumulator acc.
   (def- encode-chat-msgs ((tok any) (msgs (list any)) (sh i64) (eh i64) (eot i64) (acc (list i64))) -> (list i64)

@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -584,9 +585,72 @@ def xa_be_a64_wrap_reg_width(reg, wty, signed_p, st):
     else:
         return st
 
+# Return `k` in `1..59` when fixnum `v` equals `2^k`, else `-1`.
+# local
+def xa_be_a64_pow2_shift_loop(v: int, k: int) -> int:
+    if al_num_eq(v, 1):
+        return k
+    elif (k >= 59):
+        return -1
+    else:
+        return xa_be_a64_pow2_shift_loop((v >> 1), al_wrap((k + 1)))
+
+# Return exact shift count `k` in `1..59` when integer `c` is an exact power of two `2^k`, else `-1`.
+def xa_be_a64_imm_pow2_k(c) -> int:
+    if (numberp(c) and
+        (not f64p(c)) and
+        (c >= 2) and
+        (c <= 576460752303423488) and
+        al_num_eq((c & al_wrap((c - 1))), 0)):
+        return xa_be_a64_pow2_shift_loop(c, 0)
+    else:
+        return -1
+
+# Emit a single-instruction ARMv8 strength-reduced multiply by `imm` (`0`, `±1`, `2^k`, `2^k+1`, `1-2^k`), or return nil.
+# local
+def xa_be_a64_try_mul_imm(r_d, ra, imm, st):
+    if al_equal(imm, 0):
+        return xa_be_a64_emit([sym("movz"), r_d, 0, 0], st)
+    elif al_equal(imm, 1):
+        if al_num_eq(r_d, ra):
+            return st
+        else:
+            return xa_be_a64_emit([sym("mov-rr"), r_d, ra], st)
+    elif al_equal(imm, -1):
+        return xa_be_a64_emit([sym("neg-r"), r_d, ra], st)
+    else:
+        k0 = xa_be_a64_imm_pow2_k(imm)
+        if (k0 > 0):
+            return xa_be_a64_emit([sym("ubfm"), r_d, ra, al_wrap((64 - k0)), al_wrap((63 - k0))], st)
+        else:
+            k1 = (xa_be_a64_imm_pow2_k((imm - 1)) if (imm > 2) else -1)
+            if (k1 > 0):
+                return xa_be_a64_emit([sym("add-r-lsl"), r_d, ra, ra, k1], st)
+            else:
+                k2 = (xa_be_a64_imm_pow2_k((1 - imm)) if (imm < -1) else -1)
+                if (k2 > 0):
+                    return xa_be_a64_emit([sym("sub-r-lsl"), r_d, ra, ra, k2], st)
+                else:
+                    return None
+
+# Emit 2-instruction 24-bit `add-i12 + add-i` / `sub-i12 + sub-i` when `|imm|` in `(65535, 16777215]` avoids 3-insn `movz+movk+add`.
+# local
+def xa_be_a64_try_addsub24(kind, r_d, ra, imm, st):
+    neg_p = al_bool((imm < 0))
+    mag = ((0 - imm) if al_truthy(neg_p) else imm)
+    if ((mag > 65535) and (mag <= 16777215) and (not al_num_eq((mag % 4096), 0))):
+        sub_p = (neg_p if al_eq(kind, sym("add")) else al_bool((not al_truthy(neg_p))))
+        hi = al_div(mag, 4096)
+        lo = (mag % 4096)
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([(sym("sub-i12") if al_truthy(sub_p) else sym("add-i12")), r_d, ra, hi], __th_1)
+        return xa_be_a64_emit([(sym("sub-i") if al_truthy(sub_p) else sym("add-i")), r_d, r_d, lo], __th_2)
+    else:
+        return None
+
 # Helper for 3-address GPR ALU
 # Lower 3-address GPR ALU ops (`l.add/sub/mul/and/or/xor`), exploiting commuted immediates,
-# 12-bit/shifted ADD/SUB immediates, and ARMv8 logical bitmask encodings before falling back to register ops.
+# 12-bit/shifted/24-bit ADD/SUB immediates, 1-insn MUL strength reduction, and ARMv8 bitmask encodings.
 def xa_be_a64_emit_alu_gpr(rr_op, kind, dst_xloc, op_a, op_b, dty, loc_map, vmap, fr, data_map, st):
     swap_p = (
         al_eq(xa_air_v_op_tag(op_a), sym("imm-i")) and
@@ -594,7 +658,10 @@ def xa_be_a64_emit_alu_gpr(rr_op, kind, dst_xloc, op_a, op_b, dty, loc_map, vmap
             al_bool((not al_eq(xa_air_v_op_tag(op_b), sym("imm-i")))) and
             (
                 al_eq(kind, sym("add")) or
-                (al_eq(kind, sym("and")) or (al_eq(kind, sym("or")) or al_eq(kind, sym("xor"))))
+                (
+                    al_eq(kind, sym("mul")) or
+                    (al_eq(kind, sym("and")) or (al_eq(kind, sym("or")) or al_eq(kind, sym("xor"))))
+                )
             )
         )
     )
@@ -643,6 +710,42 @@ def xa_be_a64_emit_alu_gpr(rr_op, kind, dst_xloc, op_a, op_b, dty, loc_map, vmap
         __th_2 = xa_be_a64_emit([head(as_imm), r_d, ra, tail(as_imm)], __th_1)
         __th_3 = xa_be_a64_wrap_reg_width(r_d, dty, True, __th_2)
         return xa_be_a64_store_gpr(dst_xloc, r_d, __th_3)
+    elif (al_truthy(is_addsub) and
+        al_truthy(r_imm_p) and
+        al_truthy((
+            lambda mag:
+                (
+                    al_bool((mag >= 65536)) and
+                    (al_bool((mag <= 16777215)) and al_bool((not al_num_eq((mag % 4096), 0))))
+                )
+        )(((0 - r_imm) if (r_imm < 0) else r_imm)))):
+        ra = (lg if (lg >= 0) else 16)
+        s0 = (st if (lg >= 0) else xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, None, data_map, st))
+        __th_1 = xa_be_a64_try_addsub24(kind, r_d, ra, r_imm, s0)
+        __th_2 = xa_be_a64_wrap_reg_width(r_d, dty, True, __th_1)
+        return xa_be_a64_store_gpr(dst_xloc, r_d, __th_2)
+    elif (al_eq(kind, sym("mul")) and al_truthy(r_imm_p) and al_equal(r_imm, 0)):
+        __th_1 = st
+        __th_2 = xa_be_a64_emit([sym("movz"), r_d, 0, 0], __th_1)
+        __th_3 = xa_be_a64_wrap_reg_width(r_d, dty, True, __th_2)
+        return xa_be_a64_store_gpr(dst_xloc, r_d, __th_3)
+    elif (al_eq(kind, sym("mul")) and
+        al_truthy(r_imm_p) and
+        al_truthy((
+            lambda ra:
+                (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                (lambda __th_3: al_bool((not al_truthy(__th_3))))(al_bool((__th_2 is None)))
+                        )(xa_be_a64_try_mul_imm(r_d, ra, r_imm, __th_1))
+                )((st if (lg >= 0) else xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, None, data_map, st)))
+        )((lg if (lg >= 0) else 16)))):
+        ra = (lg if (lg >= 0) else 16)
+        s0 = (st if (lg >= 0) else xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, None, data_map, st))
+        __th_1 = xa_be_a64_try_mul_imm(r_d, ra, r_imm, s0)
+        __th_2 = xa_be_a64_wrap_reg_width(r_d, dty, True, __th_1)
+        return xa_be_a64_store_gpr(dst_xloc, r_d, __th_2)
     elif (not (bm is None)):
         ra = (lg if (lg >= 0) else 16)
         base_bm = (lambda __xar_k: (sym("and-bm") if al_equal(__xar_k, sym("and")) else (sym("orr-bm") if al_equal(__xar_k, sym("or")) else sym("eor-bm"))))(kind)
@@ -2469,13 +2572,19 @@ def xa_be_a64_stage_argv_loop(args, j, argc, fr, loc_map, vmap, data_map, st):
         off = xa_be_a64_gc_slot_off(al_wrap((xa_be_a64_fr_stage_start(fr) + al_wrap((al_wrap((argc - 1)) - j)))))
         return xa_be_a64_stage_argv_loop(tail(args), al_wrap((j + 1)), argc, fr, loc_map, vmap, data_map, xa_be_a64_move_op_to_xloc(cons(sym("mem"), off), head(args), loc_map, vmap, fr, None, data_map, st))
 
-# Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`).
+# Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`), pairing adjacent slots into `stp-off` when in range.
 def xa_be_a64_scrub_stage_slots_loop(idx, cnt, fr, st):
     if (idx >= cnt):
         return st
     else:
         off = xa_be_a64_stage_slot_off(fr, idx)
-        return xa_be_a64_scrub_stage_slots_loop(al_wrap((idx + 1)), cnt, fr, xa_be_a64_emit_store_off(sym("x"), 16, 29, off, 17, st))
+        if ((al_wrap((idx + 1)) < cnt) and
+            (al_wrap((off - 8)) >= -512) and
+            (al_wrap((off - 8)) <= 504) and
+            al_num_eq((off % 8), 0)):
+            return xa_be_a64_scrub_stage_slots_loop(al_wrap((idx + 2)), cnt, fr, xa_be_a64_emit([sym("stp-off"), 16, 16, 29, al_div(al_wrap((off - 8)), 8)], st))
+        else:
+            return xa_be_a64_scrub_stage_slots_loop(al_wrap((idx + 1)), cnt, fr, xa_be_a64_emit_store_off(sym("x"), 16, 29, off, 17, st))
 
 # Scrub used GC staging slots back to tagged nil after a call so dead pointers are not retained.
 def xa_be_a64_scrub_stage_slots(cnt, fr, st):

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 203 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 16 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -31,11 +31,22 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1565,10 +1576,11 @@ def xa_air_pool_raw_data_aliases(xs, aliases, acc):
 
 # Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations.
 def xa_air_pool_raw_data(xs):
-    r = xa_air_pool_raw_data_loop(reverse(xs), {}, {}, None)
+    fwd = reverse(xs)
+    r = xa_air_pool_raw_data_loop(fwd, {}, {}, None)
     aliases = head(r)
     if al_num_eq(al_len(aliases), 0):
-        return reverse(xs)
+        return fwd
     else:
         return xa_air_pool_raw_data_aliases(tail(r), aliases, None)
 
@@ -2715,4 +2727,1123 @@ def xa_jit_aln_overlap(uforms, embed, symalist, jitvbase, entry, pm):
             return xa_jit_x64_from_cmod(full, symalist, jitvbase)
         else:
             return tail(r)
+
+# Proper-list length >= 0, or -1 if improper (shared by direct host macro walker and module resolver).
+def xa_umac_fw_len(xs, acc):
+    if (xs is None):
+        return acc
+    elif pairp(xs):
+        return xa_umac_fw_len(tail(xs), al_wrap((acc + 1)))
+    else:
+        return -1
+
+# Bind one parameter spec `p` into lexical map `lex` (mirror of `__xam_bind_one`).
+def xa_umac_fw_bind_one(p, lex):
+    s = (head(p) if pairp(p) else p)
+    if (symbolp(s) and (not (s is None))):
+        sn = string_downcase(str(s))
+        if al_equal(sn, "&rest"):
+            return lex
+        else:
+            return map_put(lex, sn, True)
+    else:
+        return lex
+
+# Bind all parameter specs `ps` into lexical map `lex`.
+def xa_umac_fw_bind_ps(ps, lex):
+    if (ps is None):
+        return lex
+    elif pairp(ps):
+        return xa_umac_fw_bind_ps(tail(ps), xa_umac_fw_bind_one(head(ps), lex))
+    else:
+        return xa_umac_fw_bind_one(ps, lex)
+
+# Collect pattern-bound variable names into `lex` (returns `nil` on `record` pattern to fall back to sandbox JIT).
+# local
+def xa_umac_fw_pat_lex_l(stk, lex):
+    if (stk is None):
+        return lex
+    else:
+        p = head(stk)
+        rem = tail(stk)
+        if ((p is None) or al_eq(p, True) or numberp(p) or stringp(p)):
+            return xa_umac_fw_pat_lex_l(rem, lex)
+        elif symbolp(p):
+            s = string_downcase(str(p))
+            return xa_umac_fw_pat_lex_l(rem, (lex if al_equal(s, "_") else map_put(lex, s, True)))
+        elif pairp(p):
+            hd = head(p)
+            if (symbolp(hd) and
+                (al_equal(string_downcase(str(hd)), "quote") or
+                    al_equal(string_downcase(str(hd)), "__xa_vec_lit"))):
+                return xa_umac_fw_pat_lex_l(rem, lex)
+            elif (symbolp(hd) and al_equal(string_downcase(str(hd)), "record")):
+                return None
+            elif (symbolp(hd) and al_equal(str(hd), ":") and al_num_eq(xa_umac_fw_len(p, 0), 3)):
+                return xa_umac_fw_pat_lex_l(cons(nth(1, p), rem), lex)
+            else:
+                return xa_umac_fw_pat_lex_l(xa_mod_push_any(tail(p), rem), lex)
+        else:
+            return xa_umac_fw_pat_lex_l(rem, lex)
+
+# Pattern lexical binder honoring `else` wildcard arm.
+def xa_umac_fw_pat_lex(pat, lex):
+    if (symbolp(pat) and al_equal(string_downcase(str(pat)), "else")):
+        return lex
+    else:
+        return xa_umac_fw_pat_lex_l([pat], lex)
+
+# Fast zero-alloc scan checking whether `x` contains any symbol in module resolution map `mm`.
+# local
+def xa_umac_fmrq(x, stk, mm):
+    if pairp(x):
+        a = head(x)
+        if pairp(a):
+            return xa_umac_fmrq(a, cons(tail(x), stk), mm)
+        elif (symbolp(a) and (not (a is None)) and (string_downcase(str(a)) in mm)):
+            return True
+        else:
+            return xa_umac_fmrq(tail(x), stk, mm)
+    elif (symbolp(x) and (not (x is None)) and (string_downcase(str(x)) in mm)):
+        return True
+    elif (stk is None):
+        return None
+    else:
+        return xa_umac_fmrq(head(stk), tail(stk), mm)
+
+# Pop `n` values from `vs` onto `acc` and push the resulting list onto the remaining stack (mirror of `__xam_mr_pop`).
+# local
+def xa_umac_fmr_pop(n, vs, acc):
+    if (n <= 0):
+        return cons(acc, vs)
+    else:
+        return xa_umac_fmr_pop(al_wrap((n - 1)), tail(vs), cons(head(vs), acc))
+
+# Queue reversed expressions `rxs` under scope `sc` onto module-resolution worklist `wk`.
+# local
+def xa_umac_fmr_xr(rxs, sc, wk):
+    if (rxs is None):
+        return wk
+    else:
+        return xa_umac_fmr_xr(tail(rxs), sc, cons([0, head(rxs), sc], wk))
+
+# Queue forward expressions `xs` under scope `sc` onto `wk`.
+# local
+def xa_umac_fmr_xs(xs, sc, wk):
+    return xa_umac_fmr_xr(reverse(xs), sc, wk)
+
+# Queue reversed parameter specs `rps` (resolving 3-element refinement predicates) onto `wk`.
+# local
+def xa_umac_fmr_pr(rps, psc, wk):
+    if (rps is None):
+        return wk
+    else:
+        p = head(rps)
+        return xa_umac_fmr_pr(tail(rps), psc, (
+            cons(
+                [1, head(p)],
+                cons(
+                    [1, nth(1, p)],
+                    cons([0, nth(2, p), psc], cons([1, tail(tail(tail(p)))], cons([4], cons([4], cons([4], wk)))))
+                )
+            )
+            if (pairp(p) and pairp(tail(p)) and pairp(tail(tail(p))))
+            else cons([1, p], wk)
+        ))
+
+# Queue `let`/`let*`/`par-let` bindings and body for module-output resolution.
+# local
+def xa_umac_fmr_bn(bs, osc, isstar, nsc, racc, nb, x, wk):
+    if (bs is None):
+        return xa_rev_prepend(
+            racc,
+            cons([2, nb, None], xa_umac_fmr_xs(tail(tail(x)), nsc, cons([2, xa_umac_fw_len(x, 0), None], wk)))
+        )
+    else:
+        b = head(bs)
+        if (pairp(b) and al_num_eq(xa_umac_fw_len(b, 0), 2)):
+            return xa_umac_fmr_bn(tail(bs), osc, isstar, xa_umac_fw_bind_one(head(b), nsc), cons(
+                [2, 2, None],
+                cons([0, nth(1, b), (nsc if al_truthy(isstar) else osc)], cons([1, head(b)], racc))
+            ), al_wrap((nb + 1)), x, wk)
+        else:
+            return xa_umac_fmr_bn(tail(bs), osc, isstar, xa_umac_fw_bind_one(b, nsc), cons([1, b], racc), al_wrap((nb + 1)), x, wk)
+
+# Queue reversed `cond`/`case`/`match`/`recv-match` clauses for module-output resolution; returns `nil` on `record` pat.
+# local
+def xa_umac_fmr_clr(rcls, sc, mode, wk):
+    if (rcls is None):
+        return wk
+    else:
+        cl = head(rcls)
+        if (xa_umac_fw_len(cl, 0) < 1):
+            return xa_umac_fmr_clr(tail(rcls), sc, mode, cons([1, cl], wk))
+        elif al_num_eq(mode, 0):
+            return xa_umac_fmr_clr(tail(rcls), sc, mode, cons([5, cl, sc], wk))
+        elif al_num_eq(mode, 1):
+            return xa_umac_fmr_clr(tail(rcls), sc, mode, cons([1, head(cl)], xa_umac_fmr_xs(tail(cl), sc, cons([2, xa_umac_fw_len(cl, 0), None], wk))))
+        elif (al_num_eq(mode, 3) and
+            pairp(head(cl)) and
+            symbolp(head(head(cl))) and
+            (not (head(head(cl)) is None)) and
+            al_equal(string_downcase(str(head(head(cl)))), ":after") and
+            pairp(tail(head(cl)))):
+            return xa_umac_fmr_clr(tail(rcls), sc, mode, cons(
+                [1, head(head(cl))],
+                cons(
+                    [0, nth(1, head(cl)), sc],
+                    cons(
+                        [1, tail(tail(head(cl)))],
+                        cons([4], cons([4], xa_umac_fmr_xs(tail(cl), sc, cons([2, xa_umac_fw_len(cl, 0), None], wk))))
+                    )
+                )
+            ))
+        else:
+            nsc = xa_umac_fw_pat_lex(head(cl), sc)
+            if (nsc is None):
+                return None
+            else:
+                return xa_umac_fmr_clr(tail(rcls), sc, mode, cons([1, head(cl)], xa_umac_fmr_xs(tail(cl), nsc, cons([2, xa_umac_fw_len(cl, 0), None], wk))))
+
+# Queue one form `x` with head `hn` onto module-output resolution stack `wk`; returns `nil` on unsupported construct.
+# local
+def xa_umac_fmr_form(x, hn, sc, wk):
+    if (al_truthy(xa_str_in(
+            hn,
+            "quote",
+            "__xa_vec_lit",
+            "unquote",
+            "unquote-splicing",
+            "struct",
+            "defstruct",
+            "data",
+            "type",
+            "trait",
+            "impl",
+            "defmacro",
+            "module",
+            "import",
+            "export",
+            "export-c",
+            "extern-c",
+            "law",
+            "bidi-law",
+            "verify-theorem"
+        )) or
+        (al_num_eq(string_find(hn, "__xa_", 0), 0) and (string_find(hn, "meta", 0) >= 0))):
+        return cons([1, x], wk)
+    elif al_equal(hn, "quasiquote"):
+        if al_num_eq(xa_umac_fw_len(x, 0), 2):
+            return cons([1, head(x)], cons([3, nth(1, x), 0, sc], cons([2, 2, None], wk)))
+        else:
+            return cons([1, x], wk)
+    elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
+        if ((xa_umac_fw_len(x, 0) < 2) or (xa_umac_fw_len(nth(1, x), 0) < 0)):
+            return cons([1, x], wk)
+        else:
+            return xa_umac_fmr_bn(nth(1, x), sc, al_equal(hn, "let*"), sc, [[1, head(x)]], 0, x, wk)
+    elif al_equal(hn, "lambda"):
+        if (xa_umac_fw_len(x, 0) < 2):
+            return cons([1, x], wk)
+        else:
+            ps = nth(1, x)
+            psc = xa_umac_fw_bind_ps(ps, sc)
+            aft = tail(tail(x))
+            hasr = (pairp(aft) and (symbolp(head(aft)) and (al_equal(str(head(aft)), "->") and pairp(tail(aft)))))
+            tl = xa_umac_fmr_xs((tail(tail(aft)) if al_truthy(hasr) else aft), psc, cons([2, xa_umac_fw_len(x, 0), None], wk))
+            tl2 = (cons([1, head(aft)], cons([1, nth(1, aft)], tl)) if al_truthy(hasr) else tl)
+            return cons(
+                [1, head(x)],
+                (
+                    cons([1, ps], tl2)
+                    if (xa_umac_fw_len(ps, 0) < 0)
+                    else xa_umac_fmr_pr(reverse(ps), psc, cons([2, xa_umac_fw_len(ps, 0), None], tl2))
+                )
+            )
+    elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
+        if (xa_umac_fw_len(x, 0) >= 3):
+            return cons(
+                [1, head(x)],
+                cons(
+                    [1, nth(1, x)],
+                    cons(
+                        [0, nth(2, x), sc],
+                        xa_umac_fmr_xs(tail(tail(tail(x))), xa_umac_fw_bind_ps(nth(1, x), sc), cons([2, xa_umac_fw_len(x, 0), None], wk))
+                    )
+                )
+            )
+        else:
+            return cons([1, x], wk)
+    elif (al_equal(hn, "def") or
+        al_equal(hn, "defun") or
+        al_equal(hn, "def-") or
+        al_equal(hn, "defun-local")):
+        return None
+    elif al_equal(hn, "cond"):
+        w1 = xa_umac_fmr_clr(reverse(tail(x)), sc, 0, cons([2, xa_umac_fw_len(x, 0), None], wk))
+        if (w1 is None):
+            return None
+        else:
+            return cons([1, head(x)], w1)
+    elif (al_equal(hn, "case") or al_equal(hn, "match")):
+        if (xa_umac_fw_len(x, 0) >= 2):
+            w1 = xa_umac_fmr_clr(reverse(tail(tail(x))), sc, (1 if al_equal(hn, "case") else 2), cons([2, xa_umac_fw_len(x, 0), None], wk))
+            if (w1 is None):
+                return None
+            else:
+                return cons([1, head(x)], cons([0, nth(1, x), sc], w1))
+        else:
+            return cons([1, x], wk)
+    elif al_equal(hn, "recv-match"):
+        w1 = xa_umac_fmr_clr(reverse(tail(x)), sc, 3, cons([2, xa_umac_fw_len(x, 0), None], wk))
+        if (w1 is None):
+            return None
+        else:
+            return cons([1, head(x)], w1)
+    elif al_truthy(xa_str_in(
+        hn,
+        "if",
+        "and",
+        "or",
+        "progn",
+        "values",
+        "with-arena",
+        "catch-return",
+        "return-val",
+        "future",
+        "->>",
+        "__xa_while",
+        "__xa_setq"
+    )):
+        return cons([6, x, sc], wk)
+    else:
+        return cons([5, x, sc], wk)
+
+# Explicit-stack module-output resolver (mirror of `__xam_mr_run`); returns `(t . resolved)` or `nil` on fallback.
+# local
+def xa_umac_fmr_run(wk, vs, mm):
+    if (wk is None):
+        return cons(True, head(vs))
+    else:
+        it = head(wk)
+        rem = tail(wk)
+        k = head(it)
+        if al_num_eq(k, 0):
+            x = nth(1, it)
+            sc = nth(2, it)
+            if symbolp(x):
+                res = (
+                    x
+                    if (x is None)
+                    else (
+                        lambda nm:
+                            (x if (nm in sc) else (lambda q: (x if (q is None) else q))(mm.get(nm)))
+                    )(string_downcase(str(x)))
+                )
+                return xa_umac_fmr_run(rem, cons(res, vs), mm)
+            elif ((pairp(x) is None) or (xa_umac_fw_len(x, 0) < 0)):
+                return xa_umac_fmr_run(rem, cons(x, vs), mm)
+            elif ((head(x) is None) or (symbolp(head(x)) is None)):
+                return xa_umac_fmr_run(cons([5, x, sc], rem), vs, mm)
+            else:
+                nw = xa_umac_fmr_form(x, string_downcase(str(head(x))), sc, rem)
+                if (nw is None):
+                    return None
+                else:
+                    return xa_umac_fmr_run(nw, vs, mm)
+        elif al_num_eq(k, 1):
+            return xa_umac_fmr_run(rem, cons(nth(1, it), vs), mm)
+        elif al_num_eq(k, 2):
+            return xa_umac_fmr_run(rem, xa_umac_fmr_pop(nth(1, it), vs, nth(2, it)), mm)
+        elif al_num_eq(k, 3):
+            q = nth(1, it)
+            d = nth(2, it)
+            sc = nth(3, it)
+            if (pairp(q) is None):
+                return xa_umac_fmr_run(rem, cons(q, vs), mm)
+            else:
+                hd = head(q)
+                hn = (string_downcase(str(hd)) if (symbolp(hd) and (not (hd is None))) else "")
+                one = (pairp(tail(q)) and al_bool((tail(tail(q)) is None)))
+                if (al_truthy(one) and (al_equal(hn, "unquote") or al_equal(hn, "unquote-splicing"))):
+                    return xa_umac_fmr_run(cons(
+                        [1, hd],
+                        cons(
+                            ([0, nth(1, q), sc] if al_num_eq(d, 0) else [3, nth(1, q), al_wrap((d - 1)), sc]),
+                            cons([2, 2, None], rem)
+                        )
+                    ), vs, mm)
+                elif (al_truthy(one) and al_equal(hn, "quasiquote")):
+                    return xa_umac_fmr_run(cons([1, hd], cons([3, nth(1, q), al_wrap((d + 1)), sc], cons([2, 2, None], rem))), vs, mm)
+                else:
+                    return xa_umac_fmr_run(cons([3, hd, d, sc], cons([3, tail(q), d, sc], cons([4], rem))), vs, mm)
+        elif al_num_eq(k, 4):
+            return xa_umac_fmr_run(rem, cons(cons(head(tail(vs)), head(vs)), tail(tail(vs))), mm)
+        elif al_num_eq(k, 5):
+            return xa_umac_fmr_run(xa_umac_fmr_xs(nth(1, it), nth(2, it), cons([2, xa_umac_fw_len(nth(1, it), 0), None], rem)), vs, mm)
+        else:
+            return xa_umac_fmr_run(cons(
+                [1, head(nth(1, it))],
+                xa_umac_fmr_xs(tail(nth(1, it)), nth(2, it), cons([2, xa_umac_fw_len(nth(1, it), 0), None], rem))
+            ), vs, mm)
+
+# Resolve free module-local names in macro output `ex` when a module macro expands inside its own module;
+# returns `(t . ex2)` or `nil` on fallback.
+def xa_umac_fmr_out(ex, hn, lex, ctx):
+    m = lex.get(0)
+    if ((not (m is None)) and al_equal(m, (al_at(ctx, 3)).get(hn))):
+        mm = (al_at(ctx, 5)).get(m)
+        if ((not (mm is None)) and al_truthy(xa_umac_fmrq(ex, None, mm))):
+            return xa_umac_fmr_run([[0, ex, lex]], None, mm)
+        else:
+            return cons(True, ex)
+    else:
+        return cons(True, ex)
+
+# Return proper-list length of `xs` (>= 0), -1 if improper, or -2 if exceeding step budget `lim`.
+def xa_fev_plen_lim(xs, acc, lim):
+    if (xs is None):
+        return acc
+    elif (lim <= 0):
+        return -2
+    elif (not pairp(xs)):
+        return -1
+    else:
+        return xa_fev_plen_lim(tail(xs), al_wrap((acc + 1)), al_wrap((lim - 1)))
+
+# Return proper-list length of `xs` (>= 0), or -1 if improper.
+def xa_fev_plen(xs, acc):
+    return xa_fev_plen_lim(xs, acc, 200000)
+
+# Safe `nth` charging fuel per step; returns `(list t val rem-fuel rem-mem)` or `nil`.
+# local
+def xa_fev_safe_nth(i, xs, fuel, mem):
+    if ((fuel <= 0) or (i < 0) or (not pairp(xs))):
+        return None
+    elif al_num_eq(i, 0):
+        return [True, head(xs), al_wrap((fuel - 1)), mem]
+    else:
+        return xa_fev_safe_nth(al_wrap((i - 1)), tail(xs), al_wrap((fuel - 1)), mem)
+
+# Prepend reversed proper lists `rev-lists` onto `tail` in order.
+# local
+def xa_fev_append_rev(rev_lists, tail_2):
+    if (rev_lists is None):
+        return tail_2
+    else:
+        return xa_fev_append_rev(tail(rev_lists), xa_append_fast(head(rev_lists), tail_2))
+
+# Tail-recursive safe `append` charging fuel and allocation bytes per copied element and requiring EVERY argument
+# (including the last) to be a proper list; returns `(list t val rem-fuel rem-mem)` or `nil`.
+# local
+def xa_fev_safe_append_loop(args, rev_lists, fuel, mem):
+    if (args is None):
+        return [True, xa_fev_append_rev(rev_lists, None), fuel, mem]
+    else:
+        pl = xa_fev_plen_lim(head(args), 0, fuel)
+        if (pl < 0):
+            return None
+        else:
+            f1 = al_wrap((fuel - al_wrap((pl + 1))))
+            if (tail(args) is None):
+                if (f1 <= 0):
+                    return None
+                else:
+                    return [True, xa_fev_append_rev(rev_lists, head(args)), f1, mem]
+            else:
+                m1 = al_wrap((mem - al_wrap((pl * 32))))
+                if ((f1 <= 0) or (m1 <= 0)):
+                    return None
+                else:
+                    return xa_fev_safe_append_loop(tail(args), cons(head(args), rev_lists), f1, m1)
+
+# Safe `cat`/`string-append` over string arguments capped at 65,536 bytes and charged against both `fuel` and `mem`.
+# local
+def xa_fev_safe_cat(args, tot, rev_acc, fuel, mem):
+    if (args is None):
+        f1 = al_wrap((fuel - al_wrap((1 + (tot >> 4)))))
+        m1 = al_wrap((mem - al_wrap((tot + 32))))
+        if ((f1 <= 0) or (m1 <= 0)):
+            return None
+        else:
+            return [True, xa_join_rev(rev_acc), f1, m1]
+    elif (not stringp(head(args))):
+        return None
+    else:
+        nt = al_wrap((tot + al_len(head(args))))
+        if (nt > 65536):
+            return None
+        else:
+            return xa_fev_safe_cat(tail(args), nt, cons(head(args), rev_acc), fuel, mem)
+
+# Fuel-bounded structural equality over `(a . b)` pairs on `stk` (short-circuiting on `eq`), returning `(list t bool rem-fuel)` or `nil`.
+def xa_fev_safe_equal(stk, fuel):
+    if (fuel <= 0):
+        return None
+    elif (stk is None):
+        return [True, True, fuel]
+    else:
+        a = head(head(stk))
+        b = tail(head(stk))
+        rem = tail(stk)
+        f1 = al_wrap((fuel - 1))
+        if al_eq(a, b):
+            return xa_fev_safe_equal(rem, f1)
+        elif (pairp(a) and pairp(b)):
+            return xa_fev_safe_equal(cons(cons(head(a), head(b)), cons(cons(tail(a), tail(b)), rem)), f1)
+        elif (pairp(a) or pairp(b) or vecp(a) or vecp(b)):
+            if (vecp(a) and vecp(b)):
+                return None
+            else:
+                return [True, None, f1]
+        elif al_equal(a, b):
+            return xa_fev_safe_equal(rem, f1)
+        else:
+            return [True, None, f1]
+
+# Verify an AST value fits within `lim` tree nodes before calling host `format-sexp`, returning remaining budget or -1.
+# local
+def xa_fev_tree_ok(stk, lim):
+    if (lim <= 0):
+        return -1
+    elif (stk is None):
+        return lim
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if pairp(x):
+            return xa_fev_tree_ok(cons(head(x), cons(tail(x), rem)), al_wrap((lim - 1)))
+        elif vecp(x):
+            return -1
+        else:
+            return xa_fev_tree_ok(rem, al_wrap((lim - 1)))
+
+# Safe `member` using fuel-bounded equality over a proper list; returns `(list t sublist-or-nil rem-fuel)` or `nil`.
+def xa_fev_safe_member(x, xs, fuel):
+    if (fuel <= 0):
+        return None
+    elif (xs is None):
+        return [True, None, fuel]
+    elif (not pairp(xs)):
+        return None
+    else:
+        eqr = xa_fev_safe_equal([cons(x, head(xs))], fuel)
+        if (eqr is None):
+            return None
+        elif al_truthy(nth(1, eqr)):
+            return [True, xs, nth(2, eqr)]
+        else:
+            return xa_fev_safe_member(x, tail(xs), nth(2, eqr))
+
+# Safe `assoc` using fuel-bounded equality over an alist of pairs; returns `(list t pair-or-nil rem-fuel rem-mem)` or `nil`.
+# local
+def xa_fev_safe_assoc(k, xs, fuel, mem):
+    if (fuel <= 0):
+        return None
+    elif (xs is None):
+        return [True, None, fuel, mem]
+    elif ((not pairp(xs)) or (not pairp(head(xs)))):
+        return None
+    else:
+        eqr = xa_fev_safe_equal([cons(k, head(head(xs)))], fuel)
+        if (eqr is None):
+            return None
+        elif al_truthy(nth(1, eqr)):
+            return [True, head(xs), nth(2, eqr), mem]
+        else:
+            return xa_fev_safe_assoc(k, tail(xs), nth(2, eqr), mem)
+
+# Drop `n` leading pairs from `xs` for `__xam_drop`.
+# local
+def xa_fev_drop(n, xs):
+    if ((n <= 0) or (xs is None) or (not pairp(xs))):
+        return xs
+    else:
+        return xa_fev_drop(al_wrap((n - 1)), tail(xs))
+
+# True when `x` is a host fixnum (non-f64 number fitting in signed 61-bit fixnum range).
+# local
+def xa_fev_fixp(x):
+    return ((xa_fixnum_fits(x) if (not f64p(x)) else None) if numberp(x) else None)
+
+# Safe fixnum arithmetic & comparisons; returns `(list t val fuel mem)` or `nil` on overflow/bignum/div0.
+# local
+def xa_fev_bi_num(hn, args, fuel, mem):
+    if (pairp(args) and pairp(tail(args)) and (tail(tail(args)) is None)):
+        a = head(args)
+        b = nth(1, args)
+        if (al_truthy(xa_fev_fixp(a)) and al_truthy(xa_fev_fixp(b))):
+            if (al_equal(hn, "fx+") or al_equal(hn, "+")):
+                r = (a + b)
+                if al_truthy(xa_fixnum_fits(r)):
+                    return [True, r, fuel, mem]
+                else:
+                    return None
+            elif (al_equal(hn, "fx-") or al_equal(hn, "-")):
+                r = (a - b)
+                if al_truthy(xa_fixnum_fits(r)):
+                    return [True, r, fuel, mem]
+                else:
+                    return None
+            elif (al_equal(hn, "fx*") or al_equal(hn, "*")):
+                if ((a >= -100000000) and (a <= 100000000) and (b >= -100000000) and (b <= 100000000)):
+                    return [True, al_wrap((a * b)), fuel, mem]
+                else:
+                    return None
+            elif (al_equal(hn, "fx/") or al_equal(hn, "/")):
+                if al_num_eq(b, 0):
+                    return None
+                else:
+                    return [True, al_div(a, b), fuel, mem]
+            elif (al_equal(hn, "fxmod") or al_equal(hn, "mod")):
+                if al_num_eq(b, 0):
+                    return None
+                else:
+                    return [True, (a % b), fuel, mem]
+            elif (al_equal(hn, "fx=") or al_equal(hn, "=")):
+                return [True, al_bool(al_num_eq(a, b)), fuel, mem]
+            elif (al_equal(hn, "fx<") or al_equal(hn, "<")):
+                return [True, al_bool((a < b)), fuel, mem]
+            elif (al_equal(hn, "fx>") or al_equal(hn, ">")):
+                return [True, al_bool((a > b)), fuel, mem]
+            elif (al_equal(hn, "fx<=") or al_equal(hn, "<=")):
+                return [True, al_bool((a <= b)), fuel, mem]
+            elif (al_equal(hn, "fx>=") or al_equal(hn, ">=")):
+                return [True, al_bool((a >= b)), fuel, mem]
+            else:
+                return None
+        else:
+            return None
+    else:
+        return None
+
+# Safe string/symbol/index builtins charging fuel & allocation bytes and rejecting bignum indices cleanly.
+# local
+def xa_fev_bi_str(hn, args, n, fuel, mem):
+    if al_equal(hn, "str"):
+        if (al_num_eq(n, 1) and
+            al_truthy((
+                lambda a:
+                    (al_bool((a is None)) or (al_eq(a, True) or (symbolp(a) or (stringp(a) or numberp(a)))))
+            )(head(args)))):
+            s = str(head(args))
+            m1 = al_wrap((mem - al_wrap((al_len(s) + 32))))
+            if (m1 <= 0):
+                return None
+            else:
+                return [True, s, fuel, m1]
+        else:
+            return None
+    elif (al_equal(hn, "sym") or al_equal(hn, "string-to-symbol")):
+        if (al_num_eq(n, 1) and
+            stringp(head(args)) and
+            (al_len(head(args)) > 0) and
+            (al_len(head(args)) <= 4096)):
+            m1 = al_wrap((mem - al_wrap((al_len(head(args)) + 32))))
+            if (m1 <= 0):
+                return None
+            else:
+                return [True, string_to_symbol(head(args)), fuel, m1]
+        elif (al_equal(hn, "sym") and al_num_eq(n, 1) and symbolp(head(args))):
+            return [True, head(args), fuel, mem]
+        else:
+            return None
+    elif al_equal(hn, "string-downcase"):
+        if (al_num_eq(n, 1) and stringp(head(args))):
+            ln = al_len(head(args))
+            f1 = al_wrap((fuel - al_wrap((1 + (ln >> 4)))))
+            m1 = al_wrap((mem - al_wrap((ln + 32))))
+            if ((f1 <= 0) or (m1 <= 0)):
+                return None
+            else:
+                return [True, string_downcase(head(args)), f1, m1]
+        else:
+            return None
+    elif (al_equal(hn, "cat") or al_equal(hn, "string-append")):
+        return xa_fev_safe_cat(args, 0, None, fuel, mem)
+    elif (al_equal(hn, "len") or al_equal(hn, "length") or al_equal(hn, "string-length")):
+        if al_num_eq(n, 1):
+            a = head(args)
+            if stringp(a):
+                return [True, al_len(a), fuel, mem]
+            elif ((not al_equal(hn, "string-length")) and vecp(a)):
+                return [True, al_len(a), fuel, mem]
+            elif ((not al_equal(hn, "string-length")) and ((a is None) or pairp(a))):
+                pl = xa_fev_plen_lim(a, 0, fuel)
+                if (pl >= 0):
+                    return [True, pl, al_wrap((fuel - al_wrap((pl + 1)))), mem]
+                else:
+                    return None
+            else:
+                return None
+        else:
+            return None
+    elif (al_equal(hn, "sub") or al_equal(hn, "substring")):
+        if (al_num_eq(n, 3) and
+            stringp(head(args)) and
+            al_truthy(xa_fev_fixp(nth(1, args))) and
+            al_truthy(xa_fev_fixp(nth(2, args)))):
+            s = head(args)
+            i = nth(1, args)
+            j = nth(2, args)
+            if ((i >= 0) and (i <= j) and (j <= al_len(s))):
+                m1 = al_wrap((mem - al_wrap((al_wrap((j - i)) + 32))))
+                if (m1 <= 0):
+                    return None
+                else:
+                    return [True, al_sub(s, i, j), fuel, m1]
+            else:
+                return None
+        else:
+            return None
+    elif al_equal(hn, "string-find"):
+        if (al_num_eq(n, 3) and
+            stringp(head(args)) and
+            stringp(nth(1, args)) and
+            al_truthy(xa_fev_fixp(nth(2, args)))):
+            s = head(args)
+            i = nth(2, args)
+            if ((i >= 0) and (i <= al_len(s))):
+                return [True, string_find(s, nth(1, args), i), fuel, mem]
+            else:
+                return None
+        else:
+            return None
+    elif al_equal(hn, "string-eq-at"):
+        if (al_num_eq(n, 3) and
+            stringp(head(args)) and
+            al_truthy(xa_fev_fixp(nth(1, args))) and
+            stringp(nth(2, args)) and
+            (nth(1, args) >= 0)):
+            return [True, string_eq_at(head(args), nth(1, args), nth(2, args)), fuel, mem]
+        else:
+            return None
+    elif (al_equal(hn, "char-code-at") or al_equal(hn, "byte") or al_equal(hn, "at")):
+        if (al_num_eq(n, 2) and al_truthy(xa_fev_fixp(nth(1, args)))):
+            a = head(args)
+            i = nth(1, args)
+            if (stringp(a) and (i >= 0) and (i < al_len(a))):
+                return [True, al_at(a, i), fuel, mem]
+            elif (al_equal(hn, "at") and vecp(a) and (i >= 0) and (i < al_len(a))):
+                return [True, al_vec_ref(a, i), fuel, mem]
+            elif (al_equal(hn, "at") and pairp(a)):
+                return xa_fev_safe_nth(i, a, fuel, mem)
+            else:
+                return None
+        else:
+            return None
+    elif al_equal(hn, "format-sexp"):
+        if al_num_eq(n, 1):
+            cap = (fuel if (fuel < 8192) else 8192)
+            rem = xa_fev_tree_ok([head(args)], cap)
+            if (rem < 0):
+                return None
+            else:
+                fs = format_sexp(head(args))
+                m1 = al_wrap((mem - al_wrap((al_len(fs) + 32))))
+                if (m1 <= 0):
+                    return None
+                else:
+                    return [True, fs, al_wrap((fuel - al_wrap((cap - rem)))), m1]
+        else:
+            return None
+    else:
+        return xa_fev_bi_num(hn, args, fuel, mem)
+
+# Apply a pure builtin `hn` to evaluated argument list `args` charging fuel & allocation bytes; returns
+# `(list t val rem-fuel rem-mem)` or `nil` to fall back cleanly to the sandbox JIT.
+def xa_fev_apply_bi(hn, args, fuel, mem):
+    n = xa_fev_plen_lim(args, 0, fuel)
+    if (n < 0):
+        return None
+    else:
+        f1 = al_wrap((fuel - al_wrap((n + 1))))
+        if ((f1 <= 0) or (mem <= 0)):
+            return None
+        elif al_equal(hn, "cons"):
+            if (al_num_eq(n, 2) and (mem > 32)):
+                return [True, cons(head(args), nth(1, args)), f1, al_wrap((mem - 32))]
+            else:
+                return None
+        elif al_equal(hn, "car"):
+            if (al_num_eq(n, 1) and pairp(head(args))):
+                return [True, head(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "cdr"):
+            if (al_num_eq(n, 1) and pairp(head(args))):
+                return [True, tail(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "caar"):
+            if (al_num_eq(n, 1) and pairp(head(args)) and pairp(head(head(args)))):
+                return [True, head(head(head(args))), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "cadr"):
+            if (al_num_eq(n, 1) and pairp(head(args)) and pairp(tail(head(args)))):
+                return [True, head(tail(head(args))), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "cdar"):
+            if (al_num_eq(n, 1) and pairp(head(args)) and pairp(head(head(args)))):
+                return [True, tail(head(head(args))), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "cddr"):
+            if (al_num_eq(n, 1) and pairp(head(args)) and pairp(tail(head(args)))):
+                return [True, tail(tail(head(args))), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "list"):
+            m1 = al_wrap((mem - al_wrap((n * 32))))
+            if (m1 <= 0):
+                return None
+            else:
+                return [True, args, f1, m1]
+        elif al_equal(hn, "append"):
+            return xa_fev_safe_append_loop(args, None, f1, mem)
+        elif al_equal(hn, "reverse"):
+            if al_num_eq(n, 1):
+                pl = xa_fev_plen_lim(head(args), 0, f1)
+                if (pl < 0):
+                    return None
+                else:
+                    m1 = al_wrap((mem - al_wrap((pl * 32))))
+                    if (m1 <= 0):
+                        return None
+                    else:
+                        return [True, reverse(head(args)), al_wrap((f1 - al_wrap((pl + 1)))), m1]
+            else:
+                return None
+        elif al_equal(hn, "nth"):
+            if (al_num_eq(n, 2) and al_truthy(xa_fev_fixp(head(args)))):
+                return xa_fev_safe_nth(head(args), nth(1, args), f1, mem)
+            else:
+                return None
+        elif (al_equal(hn, "null") or al_equal(hn, "not")):
+            if al_num_eq(n, 1):
+                return [True, al_bool((head(args) is None)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "pairp"):
+            if al_num_eq(n, 1):
+                return [True, pairp(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "symbolp"):
+            if al_num_eq(n, 1):
+                return [True, symbolp(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "stringp"):
+            if al_num_eq(n, 1):
+                return [True, stringp(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "numberp"):
+            if al_num_eq(n, 1):
+                return [True, numberp(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "f64p"):
+            if al_num_eq(n, 1):
+                return [True, f64p(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "vecp"):
+            if al_num_eq(n, 1):
+                return [True, vecp(head(args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "eq"):
+            if al_num_eq(n, 2):
+                return [True, al_eq(head(args), nth(1, args)), f1, mem]
+            else:
+                return None
+        elif al_equal(hn, "equal"):
+            if al_num_eq(n, 2):
+                r = xa_fev_safe_equal([cons(head(args), nth(1, args))], f1)
+                if (r is None):
+                    return None
+                else:
+                    return [True, nth(1, r), nth(2, r), mem]
+            else:
+                return None
+        elif al_equal(hn, "member"):
+            if al_num_eq(n, 2):
+                r = xa_fev_safe_member(head(args), nth(1, args), f1)
+                if (r is None):
+                    return None
+                else:
+                    return [True, nth(1, r), nth(2, r), mem]
+            else:
+                return None
+        elif al_equal(hn, "assoc"):
+            if al_num_eq(n, 2):
+                return xa_fev_safe_assoc(head(args), nth(1, args), f1, mem)
+            else:
+                return None
+        elif al_equal(hn, "__xam_mg"):
+            if (al_num_eq(n, 2) and
+                numberp(head(args)) and
+                (not f64p(head(args))) and
+                stringp(nth(1, args)) and
+                (al_len(nth(1, args)) <= 1024)):
+                res = string_to_symbol(("__mg_" + (str(head(args)) + ("_" + nth(1, args)))))
+                m1 = al_wrap((mem - 64))
+                if (m1 <= 0):
+                    return None
+                else:
+                    return [True, res, f1, m1]
+            else:
+                return None
+        elif al_equal(hn, "__xam_spl"):
+            if al_num_eq(n, 1):
+                pl = xa_fev_plen_lim(head(args), 0, f1)
+                if (pl >= 0):
+                    return [True, head(args), al_wrap((f1 - al_wrap((pl + 1)))), mem]
+                else:
+                    return None
+            else:
+                return None
+        elif al_equal(hn, "xa-std-proper-list-p"):
+            if al_num_eq(n, 1):
+                pl = xa_fev_plen_lim(head(args), 0, f1)
+                if (pl >= 0):
+                    return [True, True, al_wrap((f1 - al_wrap((pl + 1)))), mem]
+                elif al_num_eq(pl, -1):
+                    return [True, None, f1, mem]
+                else:
+                    return None
+            else:
+                return None
+        elif al_equal(hn, "__xam_len"):
+            if (al_num_eq(n, 2) and al_truthy(xa_fev_fixp(nth(1, args)))):
+                pl = xa_fev_plen_lim(head(args), 0, f1)
+                if (pl >= 0):
+                    return [True, al_wrap((nth(1, args) + pl)), al_wrap((f1 - al_wrap((pl + 1)))), mem]
+                elif al_num_eq(pl, -1):
+                    return [True, -1, f1, mem]
+                else:
+                    return None
+            else:
+                return None
+        elif al_equal(hn, "__xam_drop"):
+            if (al_num_eq(n, 2) and
+                al_truthy(xa_fev_fixp(head(args))) and
+                (head(args) >= 0) and
+                (head(args) < f1)):
+                return [True, xa_fev_drop(head(args), nth(1, args)), al_wrap((f1 - head(args))), mem]
+            else:
+                return None
+        elif al_equal(hn, "error"):
+            return None
+        else:
+            return xa_fev_bi_str(hn, args, n, f1, mem)
+
+# Insert a list of gensym name strings into map `am`.
+def xa_umac_fw_ids_put(ids, am):
+    if (ids is None):
+        return am
+    else:
+        return xa_umac_fw_ids_put(tail(ids), map_put(am, head(ids), True))
+
+# Add `__mg_<id>_*` symbol `x` to `am` when valid (generic `>=` handles bignum ids safely).
+# local
+def xa_umac_fw_mg_add(x, am):
+    if symbolp(x):
+        s = string_downcase(str(x))
+        if ((al_len(s) >= 7) and
+            al_truthy(string_eq_at(s, 0, "__mg_")) and
+            (xa_umac_parse_mg_id_loop(s, 5, al_len(s), 0) >= 0)):
+            return map_put(am, s, True)
+        else:
+            return am
+    else:
+        return am
+
+# Collect all `__mg_<id>_*` symbols across AST worklist into map `am`.
+def xa_umac_fw_mgc(x, rem, am):
+    if pairp(x):
+        a = head(x)
+        if (pairp(a) or vecp(a)):
+            return xa_umac_fw_mgc(a, cons(tail(x), rem), am)
+        else:
+            return xa_umac_fw_mgc(tail(x), rem, xa_umac_fw_mg_add(a, am))
+    elif vecp(x):
+        r2 = xa_umac_push_vec(x, 0, al_len(x), rem)
+        if (r2 is None):
+            return am
+        else:
+            return xa_umac_fw_mgc(head(r2), tail(r2), am)
+    elif (rem is None):
+        return xa_umac_fw_mg_add(x, am)
+    else:
+        return xa_umac_fw_mgc(head(rem), tail(rem), xa_umac_fw_mg_add(x, am))
+
+# Budget-charged check whether `s` is derived from a gensym prefix in `am` (`__mg_<id>_<pfx><non-alnum>...`);
+# returns `(cons matched-bool rem-bud)` or `nil` when `bud` is exhausted (sealing O(N^2) long-symbol CPU DoS).
+# local
+def xa_umac_fw_derived_bud(s, am, i, n, bud):
+    if (bud <= 0):
+        return None
+    elif (i >= n):
+        return cons(None, bud)
+    elif al_truthy((
+        lambda c:
+            al_bool((not (((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 122)) or ((c >= 65) and (c <= 90)))))
+    )(al_at(s, i))):
+        b1 = al_wrap((bud - al_wrap((i + 1))))
+        if (b1 <= 0):
+            return None
+        elif (al_sub(s, 0, i) in am):
+            return cons(True, b1)
+        else:
+            return xa_umac_fw_derived_bud(s, am, al_wrap((i + 1)), n, b1)
+    else:
+        return xa_umac_fw_derived_bud(s, am, al_wrap((i + 1)), n, al_wrap((bud - 1)))
+
+# True when `sh` is one of the allowed `__xa_b_<builtin>` alias heads in macro output.
+# local
+def xa_umac_fw_ok_bi_p(sh):
+    return (
+        (
+            (
+                lambda bn:
+                    (
+                        al_bool((string_find(bn, "|", 0) < 0)) and
+                        al_bool((string_find(
+                            "|error|xa-try|read-file|mmap-file|write-file|append-file|bytes-write-file|sys-exec|proc-spawn|proc-write|proc-read-line|proc-wait|print|print-err|write-stdout|read-line|cli-args|sys-argv|sys-time-ns|sys-wall-seconds|sys-stat|sys-readdir|sys-lstat|sys-readlink|sys-getcwd|sys-mkdir|sys-rename|sys-unlink|make-pid|node-listen|node-connect|unix-listen|unix-accept|unix-connect|unix-read-line|unix-read-line-bounded|unix-write|unix-write-bounded|unix-close|shm-ring-attach|shm-ring-call|shm-ring-close|spawn|self|send|recv|recv-timeout|monitor|pmap|xa-write-elf-raw|xa-jit-call|xa-jit-sandbox|xa-jit-sandbox-stats|xa-jit-sandbox-isolated|",
+                            ("|" + (bn + "|")),
+                            0
+                        ) >= 0))
+                    )
+            )(al_sub(sh, 7, al_len(sh)))
+            if al_truthy(string_eq_at(sh, 0, "__xa_b_"))
+            else None
+        )
+        if (al_len(sh) > 7)
+        else None
+    )
+
+# Check whether lowercase symbol `target` appears anywhere in bounded AST worklist `stk`.
+# local
+def xa_umac_fw_sym_in_p(stk, target):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            if al_equal(string_downcase(str(x)), target):
+                return True
+            else:
+                return xa_umac_fw_sym_in_p(rem, target)
+        elif pairp(x):
+            return xa_umac_fw_sym_in_p(cons(head(x), cons(tail(x), rem)), target)
+        elif vecp(x):
+            return xa_umac_fw_sym_in_p(xa_umac_push_vec(x, 0, al_len(x), rem), target)
+        else:
+            return xa_umac_fw_sym_in_p(rem, target)
+
+# Bounded check that macro input `args` stays within `rem-nodes` (16,384) and nesting `max-d` (256), matching
+# sandbox pre-checks so oversized inputs fall back immediately to the real OS sandbox.
+def xa_umac_fw_arg_ok_p(stk, rem_n, max_d):
+    if (rem_n <= 0):
+        return None
+    elif (stk is None):
+        return True
+    else:
+        it = head(stk)
+        x = head(it)
+        d = tail(it)
+        rem = tail(stk)
+        if (d > max_d):
+            return None
+        elif pairp(x):
+            return xa_umac_fw_arg_ok_p(cons(cons(head(x), al_wrap((d + 1))), cons(cons(tail(x), d), rem)), al_wrap((rem_n - 1)), max_d)
+        elif vecp(x):
+            return None
+        elif (symbolp(x) and (al_len(str(x)) > 4096)):
+            return None
+        elif (stringp(x) and (al_len(x) > 4096)):
+            return None
+        else:
+            return xa_umac_fw_arg_ok_p(rem, al_wrap((rem_n - 1)), max_d)
+
+# Compiled host mirror of `__xam_chk_out_l`: validates hygiene, privacy, gensyms (bignum-safe and budget-charged),
+# serializability, tree node budget `bud`, and nesting depth `<= 256`; returns `(cons gm rem-bud)` or `nil` on fallback.
+def xa_umac_fchk_out_l(stk, args, mid, am, hn, ctx, gm, bud):
+    if (bud <= 0):
+        return None
+    elif (stk is None):
+        return cons(gm, bud)
+    else:
+        it = head(stk)
+        x = head(it)
+        d = tail(it)
+        rem = tail(stk)
+        b1 = al_wrap((bud - 1))
+        if (d > 256):
+            return None
+        elif symbolp(x):
+            s = string_downcase(str(x))
+            sn = al_len(s)
+            if (sn > 4096):
+                return None
+            elif ((sn >= 5) and
+                (al_truthy(string_eq_at(s, 0, "__xa_")) or
+                    ((sn >= 6) and al_truthy(string_eq_at(s, 0, "__xam_"))))):
+                return None
+            elif al_truthy((
+                lambda pm:
+                    (
+                        al_bool((not (pm is None))) and
+                        (
+                            al_bool((not al_equal(pm, (al_at(ctx, 3)).get(hn)))) and
+                            al_bool((xa_umac_fw_sym_in_p([args], s) is None))
+                        )
+                    )
+            )((al_at(ctx, 2)).get(s))):
+                return None
+            elif ((sn >= 7) and al_truthy(string_eq_at(s, 0, "__mg_"))):
+                id = xa_umac_parse_mg_id_loop(s, 5, sn, 0)
+                if (id < 0):
+                    return xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
+                elif al_equal(id, mid):
+                    return xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, map_put(gm, s, mid), b1)
+                else:
+                    am2 = (
+                        xa_umac_fw_ids_put((al_at(ctx, 4)).get(hn), xa_umac_fw_mgc(args, None, {}))
+                        if numberp(am)
+                        else am
+                    )
+                    if (s in am2):
+                        return xa_umac_fchk_out_l(rem, args, mid, am2, hn, ctx, gm, b1)
+                    else:
+                        dr = xa_umac_fw_derived_bud(s, am2, 7, sn, al_wrap((b1 - sn)))
+                        if ((not (dr is None)) and
+                            al_truthy(head(dr)) and
+                            al_truthy((lambda ow: (al_bool((ow is None)) or al_equal(ow, mid)))(gm.get(s)))):
+                            return xa_umac_fchk_out_l(rem, args, mid, am2, hn, ctx, map_put(gm, s, mid), tail(dr))
+                        else:
+                            return None
+            else:
+                return xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
+        elif pairp(x):
+            if (symbolp(head(x)) and
+                al_truthy((
+                    lambda sh:
+                        (True if al_equal(sh, "__xa_vec_lit") else xa_umac_fw_ok_bi_p(sh))
+                )(string_downcase(str(head(x)))))):
+                return xa_umac_fchk_out_l(cons(cons(tail(x), al_wrap((d + 1))), rem), args, mid, am, hn, ctx, gm, b1)
+            else:
+                return xa_umac_fchk_out_l(cons(cons(head(x), al_wrap((d + 1))), cons(cons(tail(x), d), rem)), args, mid, am, hn, ctx, gm, b1)
+        elif vecp(x):
+            return None
+        elif ((x is None) or numberp(x) or f64p(x) or stringp(x)):
+            return xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
+        else:
+            return None
 

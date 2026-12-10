@@ -902,6 +902,13 @@
       (skip-off-go cmds cy0 cy1 (fxshl cy1 4) (fxshl (fx+ cy1 30) 4) (lay/make-rectq4 0 0 -1 -1))
       (skip-off-go cmds cy0 cy1 576460752303423487 576460752303423487 (lay/make-rectq4 0 0 -1 -1))))
 
+  ;; Flush remaining background rows and fall back to general `paint-cmds-buf!` when a command breaks band fast-path invariants.
+  (def- paint-banded-fallback! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
+                                 (clip r/ClipRect) (cx0 i64) (cx1 i64) (cleared-y i64) (cy1 i64)
+                                 (bg4 str) (bg1 str) (lut i64-vec) (bitmaps (map i64 BitmapAsset))) -> !u8-vec
+    (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
+      (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps (list clip) (fx/paintreg-empty))))
+
   ;; Zero-overdraw horizontal scanline-band fast path for full-viewport opaque-bg frames & dirty tiles.
   (def- paint-banded-loop! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)
                             (clip r/ClipRect) (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
@@ -940,8 +947,7 @@
                         (new-cy (if (fx< y1 cy1) y1 cy1)))
                    (paint-banded-loop! (bandscan-rest scan) b3 w h max-px clip cx0 cy0 cx1 cy1 bg bg4 bg1
                      new-cy new-cy use-tpl lut bitmaps bp8fg bp8 pr1 runs1))
-                 (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
-                   (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps (list clip) (fx/paintreg-empty))))))))
+                 (paint-banded-fallback! cmds buf w h max-px clip cx0 cx1 cleared-y cy1 bg4 bg1 lut bitmaps))))))
         ((DDrawText x y fs rgba txt)
          (let ((yp (fxshr (q4c y) 4)))
            (if (or (fx<= yp cy0) (fx>= (fx- yp 30) cy1))
@@ -974,18 +980,15 @@
                         (paint-banded-loop! (cdr cmds) b2 w h max-px clip cx0 cy0 cx1 cy1 bg bg4 bg1
                           flush-to yp tpl lut bitmaps use-bfg use-bp8 pr1 runs)))
                      (t
-                      (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
-                        (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps (list clip) (fx/paintreg-empty)))))))))))
+                      (paint-banded-fallback! cmds buf w h max-px clip cx0 cx1 cleared-y cy1 bg4 bg1 lut bitmaps)))))))))
         ((DStrokeRect rc _ _)
          (let ((y0 (fxshr (q4c (lay/rectq4-y rc)) 4)) (y1 (fxshr (q4-end (lay/rectq4-y rc) (lay/rectq4-h rc)) 4)))
            (if (or (fx>= y0 cy1) (fx<= y1 cy0))
              (paint-banded-loop! (skip-offscreen-cmds (cdr cmds) cy0 cy1) buf w h max-px clip cx0 cy0 cx1 cy1 bg bg4 bg1
                cleared-y bg-by0 tpl lut bitmaps bp8fg bp8 pr runs)
-             (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
-               (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps (list clip) (fx/paintreg-empty))))))
+             (paint-banded-fallback! cmds buf w h max-px clip cx0 cx1 cleared-y cy1 bg4 bg1 lut bitmaps))))
         (_
-         (let (((b1 !u8-vec) (pb/blit-bg-rows! buf w cx0 cx1 cleared-y cy1 bg4 bg1)))
-           (paint-cmds-buf! cmds b1 w h nil nil lut (make-rlim w h max-px) bitmaps (list clip) (fx/paintreg-empty)))))))
+         (paint-banded-fallback! cmds buf w h max-px clip cx0 cx1 cleared-y cy1 bg4 bg1 lut bitmaps)))))
 
   ;; Entry point for zero-overdraw banded rasterization over `[cx0..cx1) x [cy0..cy1)` with optional pre-warmed spans.
   (def- paint-banded-fast-warm! ((cmds (list DisplayCmd)) (buf !u8-vec) (w i64) (h i64) (max-px i64)

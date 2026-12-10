@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 19 effectful]
 # effects: xa-jit-call=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -71,6 +71,103 @@ def xa_umac_has_defmacro_loop(stk):
             return xa_umac_has_defmacro_loop(xa_mod_push_any(tail(tail(f)), rem))
         else:
             return xa_umac_has_defmacro_loop(rem)
+
+# Zero-alloc single-pass macro-free pre-scan combining `defmacro` detection, `(progn ...)` declaration rejection, and
+# forbidden `__xam_*` definition checks while preserving exact error precedence (returns `t` if any `defmacro` exists).
+# local
+def xa_umac_scan_mf_loop(stk, pg_err, xam_err):
+    if (pairp(stk) is None):
+        if (not (pg_err is None)):
+            raise RuntimeError(pg_err)
+        elif (not (xam_err is None)):
+            raise RuntimeError(xam_err)
+        else:
+            return None
+    else:
+        it = head(stk)
+        in_pg = head(it)
+        f = tail(it)
+        rem = tail(stk)
+        if (pairp(f) and symbolp(head(f))):
+            hn = string_downcase(str(head(f)))
+            if al_equal(hn, "defmacro"):
+                if al_truthy(in_pg):
+                    if pairp(tail(f)):
+                        pe = (
+                            ("defmacro must be a top-level form, not inside (progn ...): " + format_sexp(nth(1, f)))
+                            if (pg_err is None)
+                            else pg_err
+                        )
+                        return xa_umac_scan_mf_loop(rem, pe, xam_err)
+                    else:
+                        return xa_umac_scan_mf_loop(rem, pg_err, xam_err)
+                else:
+                    return True
+            elif (al_truthy(in_pg) and pairp(tail(f)) and (al_equal(hn, "trait") or al_equal(hn, "impl"))):
+                pe = (
+                    ("Trait error: " + (hn + " must be a top-level form, not inside (progn ...)"))
+                    if (pg_err is None)
+                    else pg_err
+                )
+                return xa_umac_scan_mf_loop(rem, pe, xam_err)
+            elif (pairp(tail(f)) and
+                (al_equal(hn, "def") or
+                    al_equal(hn, "defun") or
+                    al_equal(hn, "def-") or
+                    al_equal(hn, "defun-local"))):
+                fn = xa_def_hdr_name(nth(1, f))
+                xe = (
+                    ("Forbidden internal macro symbol in user code: " + str(fn))
+                    if ((xam_err is None) and (not (fn is None)) and al_truthy(xa_umac_xam_pfx_p(str(fn))))
+                    else xam_err
+                )
+                return xa_umac_scan_mf_loop(rem, pg_err, xe)
+            elif (al_equal(hn, "module") and pairp(tail(f)) and pairp(tail(tail(f)))):
+                return xa_umac_scan_mf_loop(xa_umac_tag_forms(tail(tail(f)), in_pg, rem), pg_err, xam_err)
+            elif (al_equal(hn, "progn") and pairp(tail(f))):
+                return xa_umac_scan_mf_loop(xa_umac_tag_forms(tail(f), True, rem), pg_err, xam_err)
+            else:
+                return xa_umac_scan_mf_loop(rem, pg_err, xam_err)
+        else:
+            return xa_umac_scan_mf_loop(rem, pg_err, xam_err)
+
+# Top-level zero-alloc spine walk avoiding `(nil . f)` tag consing on plain macro-free programs.
+# local
+def xa_umac_scan_mf_top(forms, pg_err, xam_err):
+    if (pairp(forms) is None):
+        if (not (pg_err is None)):
+            raise RuntimeError(pg_err)
+        elif (not (xam_err is None)):
+            raise RuntimeError(xam_err)
+        else:
+            return None
+    else:
+        f = head(forms)
+        rem = tail(forms)
+        if (pairp(f) and symbolp(head(f))):
+            hn = string_downcase(str(head(f)))
+            if al_equal(hn, "defmacro"):
+                return True
+            elif (pairp(tail(f)) and
+                (al_equal(hn, "def") or
+                    al_equal(hn, "defun") or
+                    al_equal(hn, "def-") or
+                    al_equal(hn, "defun-local"))):
+                fn = xa_def_hdr_name(nth(1, f))
+                xe = (
+                    ("Forbidden internal macro symbol in user code: " + str(fn))
+                    if ((xam_err is None) and (not (fn is None)) and al_truthy(xa_umac_xam_pfx_p(str(fn))))
+                    else xam_err
+                )
+                return xa_umac_scan_mf_top(rem, pg_err, xe)
+            elif (al_equal(hn, "module") and pairp(tail(f)) and pairp(tail(tail(f)))):
+                return xa_umac_scan_mf_loop(xa_umac_tag_forms(tail(tail(f)), None, xa_umac_tag_forms(rem, None, None)), pg_err, xam_err)
+            elif (al_equal(hn, "progn") and pairp(tail(f))):
+                return xa_umac_scan_mf_loop(xa_umac_tag_forms(tail(f), True, xa_umac_tag_forms(rem, None, None)), pg_err, xam_err)
+            else:
+                return xa_umac_scan_mf_top(rem, pg_err, xam_err)
+        else:
+            return xa_umac_scan_mf_top(rem, pg_err, xam_err)
 
 # Fast check determining whether a program contains any user `defmacro` requiring native sandbox expansion.
 def xa_umac_has_defmacro_p(forms):
@@ -501,31 +598,50 @@ def xa_umac_parse_mg_id_loop(s, i, n, acc):
         else:
             return -1
 
+# Check one symbol atom for a `__mg_<id>_*` id, updating `best` (generic `>` handles bignum ids safely).
+# local
+def xa_umac_max_mg_sym(x, best):
+    raw = str(x)
+    n = al_len(raw)
+    if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
+        s = string_downcase(raw)
+        if al_truthy(string_eq_at(s, 0, "__mg_")):
+            v = xa_umac_parse_mg_id_loop(s, 5, n, 0)
+            if (v > best):
+                return v
+            else:
+                return best
+        else:
+            return best
+    else:
+        return best
+
+# Zero-alloc cdr-spine walker finding the highest `__mg_<id>_*` gensym id without consing two stack frames per pair.
+# local
+def xa_umac_max_mg_spine(x, rem, best):
+    if pairp(x):
+        a = head(x)
+        if pairp(a):
+            return xa_umac_max_mg_spine(a, cons(tail(x), rem), best)
+        elif symbolp(a):
+            return xa_umac_max_mg_spine(tail(x), rem, xa_umac_max_mg_sym(a, best))
+        elif vecp(a):
+            return xa_umac_max_mg_spine(tail(x), xa_umac_push_vec(a, 0, al_len(a), rem), best)
+        else:
+            return xa_umac_max_mg_spine(tail(x), rem, best)
+    elif symbolp(x):
+        return xa_umac_max_mg_loop(rem, xa_umac_max_mg_sym(x, best))
+    elif vecp(x):
+        return xa_umac_max_mg_loop(xa_umac_push_vec(x, 0, al_len(x), rem), best)
+    else:
+        return xa_umac_max_mg_loop(rem, best)
+
 # Find the highest numeric `__mg_<id>_*` gensym id already present in user source so fresh gensyms never collide.
 def xa_umac_max_mg_loop(stk, best):
     if (stk is None):
         return best
     else:
-        x = head(stk)
-        rem = tail(stk)
-        if symbolp(x):
-            raw = str(x)
-            n = al_len(raw)
-            if ((n > 6) and al_num_eq(al_at(raw, 0), 95) and al_num_eq(al_at(raw, 1), 95)):
-                s = string_downcase(raw)
-                if al_equal(al_sub(s, 0, 5), "__mg_"):
-                    v = xa_umac_parse_mg_id_loop(s, 5, n, 0)
-                    return xa_umac_max_mg_loop(rem, (v if (v > best) else best))
-                else:
-                    return xa_umac_max_mg_loop(rem, best)
-            else:
-                return xa_umac_max_mg_loop(rem, best)
-        elif pairp(x):
-            return xa_umac_max_mg_loop(cons(head(x), cons(tail(x), rem)), best)
-        elif vecp(x):
-            return xa_umac_max_mg_loop(xa_umac_push_vec(x, 0, al_len(x), rem), best)
-        else:
-            return xa_umac_max_mg_loop(rem, best)
+        return xa_umac_max_mg_spine(head(stk), tail(stk), best)
 
 # Collect unique `__mg_<id>_*` symbol names across an AST so cross-wave/batch hygiene checks detect derived collisions.
 def xa_umac_mg_uniq_loop(stk, seen, acc):
@@ -2391,6 +2507,69 @@ def xa_umac_ready_set(ready, acc):
         mn = string_downcase(str(nth(1, head(ready))))
         return xa_umac_ready_set(tail(ready), xa_avl_put(mn, True, acc))
 
+# Set ASCII first-byte bit `c` in 61-bit-fixnum-safe triple mask `#(m0 m1 m2 hi-p)`.
+# local
+def xa_umac_mask_add_byte(c, m0, m1, m2, hi):
+    if (c < 60):
+        return [(m0 | al_wrap((1 << (c & 63)))), m1, m2, hi]
+    elif (c < 120):
+        return [m0, (m1 | al_wrap((1 << (al_wrap((c - 60)) & 63)))), m2, hi]
+    elif (c < 128):
+        return [m0, m1, (m2 | al_wrap((1 << (al_wrap((c - 120)) & 63)))), hi]
+    else:
+        return [m0, m1, m2, True]
+
+# Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros.
+# local
+def xa_umac_build_rmeta(ready, rset, m0, m1, m2, hi):
+    if (ready is None):
+        return [rset, m0, m1, m2, hi]
+    else:
+        mn = string_downcase(str(nth(1, head(ready))))
+        c = (al_at(mn, 0) if (al_len(mn) > 0) else 0)
+        v1 = xa_umac_mask_add_byte(c, m0, m1, m2, hi)
+        v2 = (
+            xa_umac_mask_add_byte(al_wrap((c - 32)), al_at(v1, 0), al_at(v1, 1), al_at(v1, 2), al_at(v1, 3))
+            if ((c >= 97) and (c <= 122))
+            else v1
+        )
+        return xa_umac_build_rmeta(tail(ready), rset, al_at(v2, 0), al_at(v2, 1), al_at(v2, 2), al_at(v2, 3))
+
+# Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
+# without allocating `string-downcase` or hashing into `rset`.
+# local
+def xa_umac_sym_in_rmeta_p(s, rmeta):
+    raw = str(s)
+    n = al_len(raw)
+    if al_num_eq(n, 0):
+        return xa_sb_has_p("", al_at(rmeta, 0))
+    else:
+        c = al_at(raw, 0)
+        cand = (al_bool((not al_num_eq((al_at(rmeta, 1) & al_wrap((1 << (c & 63)))), 0))) if (c < 60) else (al_bool((not al_num_eq((al_at(rmeta, 2) & al_wrap((1 << (al_wrap((c - 60)) & 63)))), 0))) if (c < 120) else (al_bool((not al_num_eq((al_at(rmeta, 3) & al_wrap((1 << (al_wrap((c - 120)) & 63)))), 0))) if (c < 128) else al_at(rmeta, 4))))
+        if al_truthy(cand):
+            rset = al_at(rmeta, 0)
+            return al_or(xa_sb_has_p(raw, rset), lambda: xa_sb_has_p(string_downcase(raw), rset))
+        else:
+            return None
+
+# Fast first-byte-filtered cdr-spine scan checking whether `x` mentions any macro in `rmeta`.
+# local
+def xa_umac_mentions_fast_spine(x, rem, rmeta):
+    if pairp(x):
+        hd = head(x)
+        if pairp(hd):
+            return xa_umac_mentions_fast_spine(hd, cons(tail(x), rem), rmeta)
+        elif (symbolp(hd) and al_truthy(xa_umac_sym_in_rmeta_p(hd, rmeta))):
+            return True
+        else:
+            return xa_umac_mentions_fast_spine(tail(x), rem, rmeta)
+    elif (symbolp(x) and al_truthy(xa_umac_sym_in_rmeta_p(x, rmeta))):
+        return True
+    elif (rem is None):
+        return None
+    else:
+        return xa_umac_mentions_fast_spine(head(rem), tail(rem), rmeta)
+
 # Scan one cdr spine for macro name mentions, queuing only nested pairs.
 def xa_umac_mentions_spine(x, rem, rset):
     if pairp(x):
@@ -2412,6 +2591,25 @@ def xa_umac_mentions_any(stk, rset):
         return None
     else:
         return xa_umac_mentions_spine(head(stk), tail(stk), rset)
+
+# First-byte-filtered partition loop avoiding `string-downcase` on 95%+ of AST symbols.
+# local
+def xa_umac_partition_fast(forms, rmeta, idx, skel, work):
+    if (forms is None):
+        return cons(reverse(skel), reverse(work))
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            (al_eq(head(f), sym("defmacro")) or al_equal(string_downcase(str(head(f))), "defmacro")) and
+            pairp(tail(f)) and
+            symbolp(nth(1, f)) and
+            al_truthy(xa_umac_sym_in_rmeta_p(nth(1, f), rmeta))):
+            return xa_umac_partition_fast(tail(forms), rmeta, idx, skel, work)
+        elif al_truthy(xa_umac_mentions_fast_spine(f, None, rmeta)):
+            return xa_umac_partition_fast(tail(forms), rmeta, al_wrap((idx + 1)), cons(cons(sym("slot"), idx), skel), cons(cons(idx, f), work))
+        else:
+            return xa_umac_partition_fast(tail(forms), rmeta, idx, cons(cons(sym("keep"), f), skel), work)
 
 # Partition program forms into untouched `(keep . form)` entries, dropped ready `defmacro`s, and `(idx . form)` sandbox work items.
 def xa_umac_partition(forms, rset, idx, skel, work):
@@ -2732,9 +2930,10 @@ def xa_umac_prep_opts(forms0, allow_stash, ifm):
     _pchk = (xa_mod_enforce_privs(mforms) if al_truthy(hasm) else None)
     _clash = xa_umac_chk_fn_macro_clash(mforms, xa_umac_top_macro_names(mforms, None))
     _tmc = xa_tr_chk_macro_collide(mforms, ifm)
-    start_id = (xa_umac_max_mg_loop([mforms], 0) + 1)
+    max_mg = xa_umac_max_mg_loop([mforms], -1)
+    start_id = (1 if (max_mg < 0) else (max_mg + 1))
     scope = (xa_mod_scope_bind_map(forms, ifm) if al_truthy(hasm) else None)
-    return [hasm, mforms, start_id, imp_unqual, scope]
+    return [hasm, mforms, start_id, imp_unqual, scope, al_bool((max_mg < 0))]
 
 # Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 def xa_umac_prep(forms0):
@@ -2957,9 +3156,734 @@ def xa_umac_prune_dead_helpers(forms, hset):
             live = xa_umac_live_priv_loop(seeds, cmap, dups, None)
             return xa_umac_filter_live_privs(forms, cmap, dups, live, None)
 
-# Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
-# macros, compile dispatchers+walker bundle, and partition forms into work batches.
-def xa_umac_plan_pass_if(forms, allow_pre, ifm):
+# Collect metadata `(mmod-al defids-map updated-authcounts)` for ready macros without building sandbox AST functions.
+# local
+def xa_umac_ready_meta(ready, hasauth, authcounts, pre_mset, mmod_acc, defids_map):
+    if (ready is None):
+        return [reverse(mmod_acc), defids_map, authcounts]
+    else:
+        mf = head(ready)
+        mname = string_downcase(str(nth(1, mf)))
+        mids = xa_umac_mg_ids_loop([tail(tail(tail(mf)))], None)
+        is_pre = (al_bool((not (pre_mset is None))) and al_bool((not (xa_avl_get(mname, pre_mset) is None))))
+        is_xamp = xa_mod_xam_mangled_p(mname)
+        ownm0 = (None if (al_truthy(is_pre) or al_truthy(is_xamp)) else xa_mod_priv_of_fn(mname))
+        mkey = (("mac:" + mname) if ((not (ownm0 is None)) and al_truthy(hasauth)) else None)
+        mhit = (None if (mkey is None) else xa_avl_get(mkey, authcounts))
+        _redef = (
+            raise_err(("Module error: identifier cannot contain '/': " + str(nth(1, mf))))
+            if ((not (mhit is None)) and (tail(mhit) <= 0))
+            else True
+        )
+        ownm = (ownm0 if ((not (mhit is None)) and (tail(mhit) > 0)) else None)
+        ac2 = (authcounts if (ownm is None) else xa_avl_put(mkey, (tail(mhit) - 1), authcounts))
+        nmmod = (mmod_acc if (ownm is None) else cons(cons(mname, ownm), mmod_acc))
+        return xa_umac_ready_meta(tail(ready), hasauth, ac2, pre_mset, nmmod, map_put(defids_map, mname, mids))
+
+# Convert an alist of `(k . v)` pairs into a map (first occurrence wins).
+# local
+def xa_umac_fw_al_map(al, mp):
+    if (al is None):
+        return mp
+    else:
+        return xa_umac_fw_al_map(tail(al), (mp if (head(head(al)) in mp) else map_put(mp, head(head(al)), tail(head(al)))))
+
+# Build `mod -> (bare-name -> qualified-sym)` resolution map from `ral`.
+# local
+def xa_umac_fw_rmap(rl, mp):
+    if (rl is None):
+        return mp
+    else:
+        return xa_umac_fw_rmap(tail(rl), (
+            mp
+            if (head(head(rl)) in mp)
+            else map_put(mp, head(head(rl)), xa_umac_fw_al_map(tail(head(rl)), {}))
+        ))
+
+# Build `priv-sym -> owning-mod` map from AVL `privmap`.
+# local
+def xa_umac_fw_priv_map(privmap):
+    if (privmap is None):
+        return {}
+    else:
+        return xa_umac_fw_al_map(xa_umac_priv_pairs(xa_avl_keys_stk([privmap], None), privmap, None), {})
+
+# Expand one macro call `(hn . args)` via the direct host evaluator under strict input node/depth caps, per-call and
+# cumulative allocation byte caps, and bounded hygiene + module resolution; advances `st` (`#(mid tot gm fuel mem)`).
+# local
+def xa_umac_fw_invoke(hn, args, lex, ctx, st):
+    mid = al_at(st, 0)
+    tot = al_at(st, 1)
+    gm = al_at(st, 2)
+    fuel = al_at(st, 3)
+    wmem = al_at(st, 4)
+    if ((tot >= 200000) or
+        (wmem <= 0) or
+        (not al_truthy(xa_umac_fw_arg_ok_p([cons(args, 0)], 16384, 256)))):
+        return None
+    else:
+        cmem = (wmem if (wmem < 4194304) else 4194304)
+        ev = xa_fev_call_macro(hn, args, mid, al_at(ctx, 0), fuel, cmem)
+        if (ev is None):
+            return None
+        else:
+            ex = nth(1, ev)
+            rem_fuel = nth(2, ev)
+            rem_wmem = al_wrap((wmem - al_wrap((cmem - nth(3, ev)))))
+            bud0 = (rem_fuel if (rem_fuel < 65536) else 65536)
+            cr = xa_umac_fchk_out_l([cons(ex, 0)], args, mid, 0, hn, ctx, gm, bud0)
+            if (cr is None):
+                return None
+            else:
+                mr = xa_umac_fmr_out(ex, hn, lex, ctx)
+                f2 = al_wrap((rem_fuel - al_wrap((bud0 - tail(cr)))))
+                if ((mr is None) or (f2 <= 0) or (rem_wmem <= 0)):
+                    return None
+                else:
+                    return cons(tail(mr), [(mid + 1), al_wrap((tot + 1)), head(cr), f2, rem_wmem])
+
+# CPS expression-level macro walker helpers mirroring `__xam_qq_ev`, `__xam_ev_let`, `__xam_ev_cond`, `__xam_ev_case`,
+# `__xam_ev_match`, and `__xam_ev_tstep`; returns `(cons val st)` or `nil` on fallback.
+# local
+def xa_umac_fw_qq_ev(form, depth, lex, ctx, st, kstk):
+    if (pairp(form) is None):
+        return xa_umac_fw_co(form, ctx, st, kstk)
+    else:
+        hd = head(form)
+        tl = tail(form)
+        if (symbolp(hd) and al_equal(string_downcase(str(hd)), "__xa_vec_lit")):
+            if (pairp(tl) is None):
+                return xa_umac_fw_co(form, ctx, st, kstk)
+            else:
+                return xa_umac_fw_qq_ev(head(tl), depth, lex, ctx, st, cons([17, tail(tl), depth, lex], cons([14, hd], kstk)))
+        elif (symbolp(hd) and
+            (al_equal(string_downcase(str(hd)), "unquote") or
+                al_equal(string_downcase(str(hd)), "unquote-splicing")) and
+            pairp(tl) and
+            (tail(tl) is None)):
+            if al_num_eq(depth, 0):
+                return xa_umac_fw_ev(head(tl), lex, 0, ctx, st, cons([15, hd], kstk))
+            else:
+                return xa_umac_fw_qq_ev(head(tl), al_wrap((depth - 1)), lex, ctx, st, cons([15, hd], kstk))
+        elif (symbolp(hd) and
+            al_equal(string_downcase(str(hd)), "quasiquote") and
+            pairp(tl) and
+            (tail(tl) is None)):
+            return xa_umac_fw_qq_ev(head(tl), al_wrap((depth + 1)), lex, ctx, st, cons([15, hd], kstk))
+        else:
+            return xa_umac_fw_qq_ev(hd, depth, lex, ctx, st, cons([13, tl, depth, lex], kstk))
+
+# Queue expression list `xs` onto compiled host walker continuation `kstk`.
+# local
+def xa_umac_fw_ev_list(xs, lex, ctx, st, kstk):
+    if (xs is None):
+        return xa_umac_fw_co(None, ctx, st, kstk)
+    else:
+        return xa_umac_fw_ev(head(xs), lex, 0, ctx, st, cons([0, None, tail(xs), lex], kstk))
+
+# Step through `let`/`let*`/`par-let` binding initializers in the compiled host walker.
+# local
+def xa_umac_fw_let_step(hd, nd, td, body, blex, is_st, olex, ctx, st, kstk):
+    if (td is None):
+        return xa_umac_fw_ev_list(body, blex, ctx, st, cons([1, [hd, reverse(nd)]], kstk))
+    else:
+        b0 = head(td)
+        nlex = (blex if al_truthy(is_st) else olex)
+        if (pairp(b0) and al_num_eq(xa_umac_fw_len(b0, 0), 2)):
+            return xa_umac_fw_ev(nth(1, b0), nlex, 0, ctx, st, cons([2, hd, nd, tail(td), body, head(b0), xa_umac_fw_bind_one(head(b0), blex), is_st, olex], kstk))
+        elif (pairp(b0) and al_num_eq(xa_umac_fw_len(b0, 0), 1)):
+            return xa_umac_fw_let_step(hd, cons(b0, nd), tail(td), body, xa_umac_fw_bind_one(head(b0), blex), is_st, olex, ctx, st, kstk)
+        elif symbolp(b0):
+            return xa_umac_fw_let_step(hd, cons(b0, nd), tail(td), body, xa_umac_fw_bind_one(b0, blex), is_st, olex, ctx, st, kstk)
+        else:
+            return xa_umac_fw_ev_list(body, blex, ctx, st, cons([1, [hd, xa_append_fast(reverse(nd), td)]], kstk))
+
+# Expand one `match`/`recv-match` clause in the compiled host walker; returns `nil` on `record` pattern (fallback).
+# local
+def xa_umac_fw_match_cl(cl, done, rest, isrecv, lex, ctx, st, kstk):
+    if ((pairp(cl) is None) or (xa_umac_fw_len(cl, 0) < 2)):
+        return xa_umac_fw_co(cl, ctx, st, cons([16, done, rest, isrecv, lex], kstk))
+    else:
+        pat = head(cl)
+        crem = tail(cl)
+        if (al_truthy(isrecv) and
+            pairp(pat) and
+            symbolp(head(pat)) and
+            al_equal(string_downcase(str(head(pat))), ":after") and
+            pairp(tail(pat))):
+            return xa_umac_fw_ev(nth(1, pat), lex, 0, ctx, st, cons([10, done, rest, head(pat), crem, isrecv, lex], kstk))
+        else:
+            nlex = xa_umac_fw_pat_lex(pat, lex)
+            if (nlex is None):
+                return None
+            elif (symbolp(head(crem)) and
+                al_equal(string_downcase(str(head(crem))), ":when") and
+                pairp(tail(crem)) and
+                pairp(tail(tail(crem)))):
+                return xa_umac_fw_ev(nth(1, crem), nlex, 0, ctx, st, cons([8, done, rest, pat, head(crem), tail(tail(crem)), isrecv, lex, nlex], kstk))
+            else:
+                return xa_umac_fw_ev_list(crem, nlex, ctx, st, cons([9, done, rest, pat, None, isrecv, lex], kstk))
+
+# Expand one `->>` step in the compiled host walker.
+# local
+def xa_umac_fw_tstep(tstep, done, rest, lex, ctx, st, kstk):
+    if (pairp(tstep) and (xa_umac_fw_len(tstep, 0) >= 1)):
+        if symbolp(head(tstep)):
+            return xa_umac_fw_ev_list(tail(tstep), lex, ctx, st, cons([12, done, rest, head(tstep), True, lex], kstk))
+        else:
+            return xa_umac_fw_ev_list(tstep, lex, ctx, st, cons([12, done, rest, None, None, lex], kstk))
+    else:
+        return xa_umac_fw_co(tstep, ctx, st, cons([12, done, rest, None, None, lex], kstk))
+
+# Compiled host mirror of `__xam_ev`: expands expressions under lexical scope `lex` and returns `(cons val st)` or `nil`.
+# local
+def xa_umac_fw_ev(expr, lex, step, ctx, st, kstk):
+    if (pairp(expr) is None):
+        return xa_umac_fw_co(expr, ctx, st, kstk)
+    elif (al_num_eq(step, 0) and (xa_umac_mentions_fast_spine(expr, None, al_at(ctx, 6)) is None)):
+        return xa_umac_fw_co(expr, ctx, st, kstk)
+    elif (xa_umac_fw_len(expr, 0) < 0):
+        if (symbolp(head(expr)) and
+            al_truthy(xa_sb_has_p(string_downcase(str(head(expr))), al_at(ctx, 1))) and
+            (not (string_downcase(str(head(expr))) in lex))):
+            return None
+        else:
+            return xa_umac_fw_co(expr, ctx, st, kstk)
+    else:
+        hd = head(expr)
+        args = tail(expr)
+        if (symbolp(hd) is None):
+            return xa_umac_fw_ev_list(expr, lex, ctx, st, kstk)
+        else:
+            hn = string_downcase(str(hd))
+            if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
+                return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif (al_equal(hn, "quasiquote") and pairp(args) and (tail(args) is None)):
+                return xa_umac_fw_qq_ev(head(args), 0, lex, ctx, st, cons([15, hd], kstk))
+            elif (al_truthy(xa_sb_has_p(hn, al_at(ctx, 1))) and (not (hn in lex))):
+                if (step >= 256):
+                    return None
+                else:
+                    r = xa_umac_fw_invoke(hn, args, lex, ctx, st)
+                    if (r is None):
+                        return None
+                    else:
+                        return xa_umac_fw_ev(head(r), lex, al_wrap((step + 1)), ctx, tail(r), kstk)
+            elif (al_equal(hn, "let") or al_equal(hn, "par-let") or al_equal(hn, "let*")):
+                if pairp(args):
+                    if ((head(args) is None) or (pairp(head(args)) is None)):
+                        return xa_umac_fw_ev_list(tail(args), lex, ctx, st, cons([1, [hd, head(args)]], kstk))
+                    else:
+                        return xa_umac_fw_let_step(hd, None, head(args), tail(args), lex, al_equal(hn, "let*"), lex, ctx, st, kstk)
+                else:
+                    return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif (al_equal(hn, "bind") or al_equal(hn, "mv-let")):
+                if (pairp(args) and pairp(tail(args))):
+                    return xa_umac_fw_ev(nth(1, args), lex, 0, ctx, st, cons([3, hd, head(args), tail(tail(args)), xa_umac_fw_bind_ps(head(args), lex)], kstk))
+                else:
+                    return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif al_equal(hn, "lambda"):
+                if pairp(args):
+                    aft = tail(args)
+                    blex = xa_umac_fw_bind_ps(head(args), lex)
+                    if (pairp(aft) and symbolp(head(aft)) and al_equal(str(head(aft)), "->") and pairp(tail(aft))):
+                        return xa_umac_fw_ev_list(tail(tail(aft)), blex, ctx, st, cons([1, [hd, head(args), head(aft), nth(1, aft)]], kstk))
+                    else:
+                        return xa_umac_fw_ev_list(aft, blex, ctx, st, cons([1, [hd, head(args)]], kstk))
+                else:
+                    return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif al_equal(hn, "cond"):
+                if (args is None):
+                    return xa_umac_fw_co([hd], ctx, st, kstk)
+                else:
+                    cl = head(args)
+                    if (pairp(cl) and (xa_umac_fw_len(cl, 0) >= 1)):
+                        return xa_umac_fw_ev_list(cl, lex, ctx, st, cons([5, None, tail(args), lex], cons([1, [hd]], kstk)))
+                    else:
+                        return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif al_equal(hn, "case"):
+                if pairp(args):
+                    return xa_umac_fw_ev(head(args), lex, 0, ctx, st, cons([4, hd, tail(args), lex], kstk))
+                else:
+                    return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif al_equal(hn, "match"):
+                if pairp(args):
+                    return xa_umac_fw_ev(head(args), lex, 0, ctx, st, cons([7, hd, tail(args), lex], kstk))
+                else:
+                    return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif al_equal(hn, "recv-match"):
+                if (args is None):
+                    return xa_umac_fw_co([hd], ctx, st, kstk)
+                else:
+                    return xa_umac_fw_match_cl(head(args), None, tail(args), True, lex, ctx, st, cons([1, [hd]], kstk))
+            elif al_equal(hn, "->>"):
+                if pairp(args):
+                    return xa_umac_fw_ev(head(args), lex, 0, ctx, st, cons([11, hd, tail(args), lex], kstk))
+                else:
+                    return xa_umac_fw_co(expr, ctx, st, kstk)
+            elif (pairp(args) and al_truthy(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match"))):
+                return None
+            else:
+                return xa_umac_fw_ev_list(args, lex, ctx, st, cons([1, [hd]], kstk))
+
+# Continuation dispatcher mirroring `__xam_co`; returns `(cons val st)` or `nil` on fallback.
+# local
+def xa_umac_fw_co(val, ctx, st, kstk):
+    if (kstk is None):
+        return cons(val, st)
+    else:
+        fr = head(kstk)
+        rem = tail(kstk)
+        k = head(fr)
+        if al_num_eq(k, 0):
+            nd = cons(val, nth(1, fr))
+            td = nth(2, fr)
+            if (td is None):
+                return xa_umac_fw_co(reverse(nd), ctx, st, rem)
+            else:
+                return xa_umac_fw_ev(head(td), nth(3, fr), 0, ctx, st, cons([0, nd, tail(td), nth(3, fr)], rem))
+        elif al_num_eq(k, 1):
+            return xa_umac_fw_co(xa_append_fast(nth(1, fr), val), ctx, st, rem)
+        elif al_num_eq(k, 2):
+            return xa_umac_fw_let_step(nth(1, fr), cons([nth(5, fr), val], nth(2, fr)), nth(3, fr), nth(4, fr), nth(6, fr), nth(7, fr), nth(8, fr), ctx, st, rem)
+        elif al_num_eq(k, 3):
+            return xa_umac_fw_ev_list(nth(3, fr), nth(4, fr), ctx, st, cons([1, [nth(1, fr), nth(2, fr), val]], rem))
+        elif al_num_eq(k, 4):
+            cls = nth(2, fr)
+            if (cls is None):
+                return xa_umac_fw_co([nth(1, fr), val], ctx, st, rem)
+            else:
+                cl = head(cls)
+                if (pairp(cl) and (xa_umac_fw_len(cl, 0) >= 1)):
+                    return xa_umac_fw_ev_list(tail(cl), nth(3, fr), ctx, st, cons([6, None, tail(cls), head(cl), nth(3, fr)], cons([1, [nth(1, fr), val]], rem)))
+                else:
+                    return xa_umac_fw_co(xa_append_fast([nth(1, fr), val], cls), ctx, st, rem)
+        elif al_num_eq(k, 5):
+            nd = cons(val, nth(1, fr))
+            td = nth(2, fr)
+            if (td is None):
+                return xa_umac_fw_co(reverse(nd), ctx, st, rem)
+            else:
+                cl = head(td)
+                if (pairp(cl) and (xa_umac_fw_len(cl, 0) >= 1)):
+                    return xa_umac_fw_ev_list(cl, nth(3, fr), ctx, st, cons([5, nd, tail(td), nth(3, fr)], rem))
+                else:
+                    return xa_umac_fw_co(xa_append_fast(reverse(nd), td), ctx, st, rem)
+        elif al_num_eq(k, 6):
+            nd = cons(cons(nth(3, fr), val), nth(1, fr))
+            td = nth(2, fr)
+            if (td is None):
+                return xa_umac_fw_co(reverse(nd), ctx, st, rem)
+            else:
+                cl = head(td)
+                if (pairp(cl) and (xa_umac_fw_len(cl, 0) >= 1)):
+                    return xa_umac_fw_ev_list(tail(cl), nth(4, fr), ctx, st, cons([6, nd, tail(td), head(cl), nth(4, fr)], rem))
+                else:
+                    return xa_umac_fw_co(xa_append_fast(reverse(nd), td), ctx, st, rem)
+        elif al_num_eq(k, 7):
+            cls = nth(2, fr)
+            if (cls is None):
+                return xa_umac_fw_co([nth(1, fr), val], ctx, st, rem)
+            else:
+                return xa_umac_fw_match_cl(head(cls), None, tail(cls), None, nth(3, fr), ctx, st, cons([1, [nth(1, fr), val]], rem))
+        elif al_num_eq(k, 8):
+            return xa_umac_fw_ev_list(nth(5, fr), nth(8, fr), ctx, st, cons([9, nth(1, fr), nth(2, fr), nth(3, fr), [nth(4, fr), val], nth(6, fr), nth(7, fr)], rem))
+        elif al_num_eq(k, 9):
+            cl = cons(nth(3, fr), xa_append_fast(nth(4, fr), val))
+            nd = cons(cl, nth(1, fr))
+            td = nth(2, fr)
+            if (td is None):
+                return xa_umac_fw_co(reverse(nd), ctx, st, rem)
+            else:
+                return xa_umac_fw_match_cl(head(td), nd, tail(td), nth(5, fr), nth(6, fr), ctx, st, rem)
+        elif al_num_eq(k, 10):
+            return xa_umac_fw_ev_list(nth(4, fr), nth(6, fr), ctx, st, cons([9, nth(1, fr), nth(2, fr), [nth(3, fr), val], None, nth(5, fr), nth(6, fr)], rem))
+        elif al_num_eq(k, 11):
+            td = nth(2, fr)
+            if (td is None):
+                return xa_umac_fw_co([nth(1, fr), val], ctx, st, rem)
+            else:
+                return xa_umac_fw_tstep(head(td), None, tail(td), nth(3, fr), ctx, st, cons([1, [nth(1, fr), val]], rem))
+        elif al_num_eq(k, 12):
+            st0 = (cons(nth(3, fr), val) if al_truthy(nth(4, fr)) else val)
+            nd = cons(st0, nth(1, fr))
+            td = nth(2, fr)
+            if (td is None):
+                return xa_umac_fw_co(reverse(nd), ctx, st, rem)
+            else:
+                return xa_umac_fw_tstep(head(td), nd, tail(td), nth(5, fr), ctx, st, rem)
+        elif al_num_eq(k, 13):
+            return xa_umac_fw_qq_ev(nth(1, fr), nth(2, fr), nth(3, fr), ctx, st, cons([14, val], rem))
+        elif al_num_eq(k, 14):
+            return xa_umac_fw_co(cons(nth(1, fr), val), ctx, st, rem)
+        elif al_num_eq(k, 15):
+            return xa_umac_fw_co([nth(1, fr), val], ctx, st, rem)
+        elif al_num_eq(k, 17):
+            xs = nth(1, fr)
+            if (pairp(xs) is None):
+                return xa_umac_fw_co(cons(val, xs), ctx, st, rem)
+            else:
+                return xa_umac_fw_qq_ev(head(xs), nth(2, fr), nth(3, fr), ctx, st, cons([17, tail(xs), nth(2, fr), nth(3, fr)], cons([14, val], rem)))
+        else:
+            nd = cons(val, nth(1, fr))
+            td = nth(2, fr)
+            if (td is None):
+                return xa_umac_fw_co(reverse(nd), ctx, st, rem)
+            else:
+                return xa_umac_fw_match_cl(head(td), nd, tail(td), nth(3, fr), nth(4, fr), ctx, st, rem)
+
+# Extract module context from a top-level `def` header (mirror of `__xam_def_ctx`).
+# local
+def xa_umac_fw_def_ctx(own, hdr):
+    if (not (own is None)):
+        return own
+    else:
+        s = (head(hdr) if pairp(hdr) else hdr)
+        if ((s is None) or (symbolp(s) is None)):
+            return None
+        else:
+            nm = string_downcase(str(s))
+            i = xa_mod_last_slash(nm, 0, -1)
+            if ((i <= 0) or
+                al_num_eq(string_find((nm + "/"), "/", al_wrap((i + 1))), al_wrap((i + 1))) or
+                al_num_eq(string_find(nm, "__xam_", 0), 0) or
+                al_num_eq(string_find(nm, "__xa_mh_", al_wrap((i + 1))), al_wrap((i + 1)))):
+                return None
+            else:
+                return al_sub(nm, 0, i)
+
+# Build initial lexical map carrying optional module owner under integer key `0`.
+# local
+def xa_umac_fw_ctx(m):
+    if (m is None):
+        return {}
+    else:
+        return map_put({}, 0, m)
+
+# Expand parameter refinement predicates in `ps` under `lex`; returns `(cons ps2 st2)` or `nil`.
+# local
+def xa_umac_fw_exp_ps(ps, lex, ctx, st, acc):
+    if (ps is None):
+        return cons(reverse(acc), st)
+    else:
+        p = head(ps)
+        if (pairp(p) and al_num_eq(xa_umac_fw_len(p, 0), 3)):
+            r = xa_umac_fw_ev(nth(2, p), lex, 0, ctx, st, None)
+            if (r is None):
+                return None
+            else:
+                return xa_umac_fw_exp_ps(tail(ps), lex, ctx, tail(r), cons([head(p), nth(1, p), head(r)], acc))
+        else:
+            return xa_umac_fw_exp_ps(tail(ps), lex, ctx, st, cons(p, acc))
+
+# Exact mirror of `__xam_has_res_l`: true when `result` appears unquoted inside return refinement candidate `stk`.
+# local
+def xa_umac_fw_has_res_l(stk):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if symbolp(x):
+            if al_equal(string_downcase(str(x)), "result"):
+                return True
+            else:
+                return xa_umac_fw_has_res_l(rem)
+        elif pairp(x):
+            hd = head(x)
+            if (symbolp(hd) and
+                (al_equal(string_downcase(str(hd)), "quote") or
+                    al_equal(string_downcase(str(hd)), "__xa_vec_lit"))):
+                return xa_umac_fw_has_res_l(rem)
+            else:
+                return xa_umac_fw_has_res_l(cons(head(x), cons(tail(x), rem)))
+        else:
+            return xa_umac_fw_has_res_l(rem)
+
+# Exact mirror of `__xam_ret_ref_p`: true when a 2-element return type `(T pred)` carries an expandable refinement.
+# local
+def xa_umac_fw_ret_ref_p(rt):
+    if (pairp(rt) and al_num_eq(xa_umac_fw_len(rt, 0), 2) and pairp(nth(1, rt))):
+        t0 = head(rt)
+        p0 = nth(1, rt)
+        if (symbolp(t0) and (not (t0 is None))):
+            ts = string_downcase(str(t0))
+            if al_truthy(xa_str_in(ts, "values", "fn", "function", "struct", "?", "tuple")):
+                return None
+            elif al_truthy(xa_str_in(ts, "list", "vec", "pvec", "!vec", "map", "!map", "pair", "future")):
+                return al_or(
+                    xa_umac_fw_has_res_l([p0]),
+                    lambda: (
+                        (
+                            xa_str_in(
+                                string_downcase(str(head(p0))),
+                                "=",
+                                "<",
+                                ">",
+                                "<=",
+                                ">=",
+                                "fx=",
+                                "fx<",
+                                "fx>",
+                                "fx<=",
+                                "fx>=",
+                                "f64=",
+                                "f64<",
+                                "f64>",
+                                "f64<=",
+                                "f64>=",
+                                "and",
+                                "or",
+                                "not",
+                                "eq",
+                                "equal",
+                                "null",
+                                "pairp",
+                                "vecp",
+                                "pvecp",
+                                "mapp",
+                                "numberp",
+                                "stringp",
+                                "symbolp",
+                                "futurep"
+                            )
+                            if symbolp(head(p0))
+                            else None
+                        )
+                        if pairp(p0)
+                        else None
+                    )
+                )
+            else:
+                return True
+        else:
+            return True
+    else:
+        return None
+
+# Expand return refinement + capability + body tail of a `def` form (mirror of `__xam_exp_rest`); returns `(cons rest2 st2)` or `nil`.
+# local
+def xa_umac_fw_exp_rest(rest, lex, ctx, st):
+    if (pairp(rest) and
+        symbolp(head(rest)) and
+        al_equal(str(head(rest)), "->") and
+        pairp(tail(rest)) and
+        pairp(tail(tail(rest)))):
+        rt = nth(1, rest)
+        aft = tail(tail(rest))
+        rt2 = (
+            (
+                lambda r0:
+                    (None if (r0 is None) else cons([head(rt), head(r0)], tail(r0)))
+            )(xa_umac_fw_ev(nth(1, rt), map_put(lex, "result", True), 0, ctx, st, None))
+            if al_truthy(xa_umac_fw_ret_ref_p(rt))
+            else cons(rt, st)
+        )
+        if (rt2 is None):
+            return None
+        elif (pairp(aft) and al_truthy(xa_umac_cap_spec_p(head(aft))) and pairp(tail(aft))):
+            r1 = xa_umac_fw_ev_list(tail(aft), lex, ctx, tail(rt2), None)
+            if (r1 is None):
+                return None
+            else:
+                return cons(cons(head(rest), cons(head(rt2), cons(head(aft), head(r1)))), tail(r1))
+        else:
+            r1 = xa_umac_fw_ev_list(aft, lex, ctx, tail(rt2), None)
+            if (r1 is None):
+                return None
+            else:
+                return cons(cons(head(rest), cons(head(rt2), head(r1))), tail(r1))
+    elif (pairp(rest) and al_truthy(xa_umac_cap_spec_p(head(rest))) and pairp(tail(rest))):
+        r1 = xa_umac_fw_ev_list(tail(rest), lex, ctx, st, None)
+        if (r1 is None):
+            return None
+        else:
+            return cons(cons(head(rest), head(r1)), tail(r1))
+    else:
+        return xa_umac_fw_ev_list(rest, lex, ctx, st, None)
+
+# Expand a top-level macro call chain (mirror of `__xam_exp_top_mac`); returns `(cons ef st2)` or `nil`.
+# local
+def xa_umac_fw_top_mac(f, step, lex, ctx, st):
+    if (pairp(f) and
+        symbolp(head(f)) and
+        al_truthy(xa_sb_has_p(string_downcase(str(head(f))), al_at(ctx, 1)))):
+        if ((xa_umac_fw_len(f, 0) < 0) or (step >= 256)):
+            return None
+        else:
+            r = xa_umac_fw_invoke(string_downcase(str(head(f))), tail(f), lex, ctx, st)
+            if (r is None):
+                return None
+            else:
+                return xa_umac_fw_top_mac(head(r), al_wrap((step + 1)), lex, ctx, tail(r))
+    else:
+        return cons(f, st)
+
+# Wrap expanded forms `xs` in `(__xa_mod_top own form)` onto `acc`.
+# local
+def xa_umac_fw_wrap_mtop(own, xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xa_umac_fw_wrap_mtop(own, tail(xs), cons([sym("__xa_mod_top"), own, head(xs)], acc))
+
+# Tail-recursive top-level walker mirroring `__xam_tl` with explicit `tk` stack for `impl` and `__xa_mod_top`;
+# returns `(cons forms st)` or `nil` on fallback.
+# local
+def xa_umac_fw_tl(todo, acc, own, ctx, st, tk):
+    if (todo is None):
+        done = reverse(acc)
+        if (tk is None):
+            return cons(done, st)
+        else:
+            fr = head(tk)
+            rtk = tail(tk)
+            if al_num_eq(head(fr), 0):
+                return xa_umac_fw_tl(nth(1, fr), cons(cons(nth(2, fr), cons(nth(3, fr), done)), nth(4, fr)), nth(5, fr), ctx, st, rtk)
+            else:
+                return xa_umac_fw_tl(nth(1, fr), xa_umac_fw_wrap_mtop(nth(2, fr), done, nth(3, fr)), nth(4, fr), ctx, st, rtk)
+    else:
+        f = head(todo)
+        rem = tail(todo)
+        if (pairp(f) and symbolp(head(f))):
+            hn = string_downcase(str(head(f)))
+            if (al_equal(hn, "module") or
+                al_equal(hn, "import") or
+                al_equal(hn, "defmacro") or
+                al_equal(hn, "law") or
+                al_equal(hn, "bidi-law") or
+                al_equal(hn, "verify-theorem")):
+                return None
+            elif al_truthy(xa_sb_has_p(hn, al_at(ctx, 1))):
+                r = xa_umac_fw_top_mac(f, 0, xa_umac_fw_ctx(own), ctx, st)
+                if (r is None):
+                    return None
+                else:
+                    ef = head(r)
+                    st1 = tail(r)
+                    if (pairp(ef) and
+                        symbolp(head(ef)) and
+                        al_equal(string_downcase(str(head(ef))), "progn") and
+                        (xa_umac_fw_len(ef, 0) >= 1)):
+                        return xa_umac_fw_tl(xa_append_fast(tail(ef), rem), acc, own, ctx, st1, tk)
+                    else:
+                        return xa_umac_fw_tl(cons(ef, rem), acc, own, ctx, st1, tk)
+            elif (al_equal(hn, "progn") and (xa_umac_fw_len(f, 0) >= 1)):
+                return xa_umac_fw_tl(xa_append_fast(tail(f), rem), acc, own, ctx, st, tk)
+            elif al_truthy(xa_str_in(
+                hn,
+                "struct",
+                "defstruct",
+                "data",
+                "type",
+                "trait",
+                "export",
+                "extern-c",
+                "export-c",
+                "__xa_struct_meta",
+                "__xa_data_meta",
+                "__xa_mod_priv_meta"
+            )):
+                return xa_umac_fw_tl(rem, cons(f, acc), own, ctx, st, tk)
+            elif (xa_umac_mentions_fast_spine(f, None, al_at(ctx, 6)) is None):
+                return xa_umac_fw_tl(rem, cons(f, acc), own, ctx, st, tk)
+            elif (al_equal(hn, "impl") and (xa_umac_fw_len(f, 0) >= 2)):
+                return xa_umac_fw_tl(tail(tail(f)), None, own, ctx, st, cons([0, rem, head(f), nth(1, f), acc, own], tk))
+            elif ((al_equal(hn, "def") or
+                    al_equal(hn, "defun") or
+                    al_equal(hn, "def-") or
+                    al_equal(hn, "defun-local")) and
+                (xa_umac_fw_len(f, 0) >= 4)):
+                ps = nth(2, f)
+                lex = xa_umac_fw_bind_ps(ps, xa_umac_fw_ctx(xa_umac_fw_def_ctx(own, nth(1, f))))
+                pr = xa_umac_fw_exp_ps(ps, lex, ctx, st, None)
+                if (pr is None):
+                    return None
+                else:
+                    rr = xa_umac_fw_exp_rest(tail(tail(tail(f))), lex, ctx, tail(pr))
+                    if (rr is None):
+                        return None
+                    else:
+                        return xa_umac_fw_tl(rem, cons(cons(head(f), cons(nth(1, f), cons(head(pr), head(rr)))), acc), own, ctx, tail(rr), tk)
+            elif (al_equal(hn, "__xa_mod_top") and al_num_eq(xa_umac_fw_len(f, 0), 3)):
+                return xa_umac_fw_tl([nth(2, f)], None, nth(1, f), ctx, st, cons([1, rem, nth(1, f), acc, own], tk))
+            else:
+                r = xa_umac_fw_ev(f, xa_umac_fw_ctx(own), 0, ctx, st, None)
+                if (r is None):
+                    return None
+                else:
+                    return xa_umac_fw_tl(rem, cons(head(r), acc), own, ctx, tail(r), tk)
+        elif (xa_umac_mentions_fast_spine(f, None, al_at(ctx, 6)) is None):
+            return xa_umac_fw_tl(rem, cons(f, acc), own, ctx, st, tk)
+        else:
+            r = xa_umac_fw_ev(f, xa_umac_fw_ctx(own), 0, ctx, st, None)
+            if (r is None):
+                return None
+            else:
+                return xa_umac_fw_tl(rem, cons(head(r), acc), own, ctx, tail(r), tk)
+
+# Expand every `(idx . form)` item of `work` directly in host code; returns `(list amap mid tot gm rem-fuel)` or `nil`.
+# local
+def xa_umac_fw_work_loop(work, amap, ctx, st):
+    if (work is None):
+        return [amap, al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3)]
+    else:
+        p = head(work)
+        r = xa_umac_fw_tl([tail(p)], None, None, ctx, st, None)
+        if (r is None):
+            return None
+        else:
+            return xa_umac_fw_work_loop(tail(work), xa_avl_put(str(head(p)), head(r), amap), ctx, tail(r))
+
+# Attempt direct pure host macro expansion for one wave under global fuel budget `left`; returns
+# `(list amap nid ntot gm rem-left)` on success, or `nil` to fall back seamlessly to the sandbox JIT.
+# local
+def xa_umac_fast_exec_wave(ready, helpers, work, forms, start_id, privmap, mmod_al, ral, rset, rmeta, defids_map, prev_gm, left):
+    if (left <= 0):
+        return None
+    else:
+        fenv = xa_fev_build_env(ready, helpers, forms)
+        if (fenv is None):
+            return None
+        else:
+            wcap = (left if (left < 20000000) else 20000000)
+            ctx = [
+                fenv,
+                rset,
+                xa_umac_fw_priv_map(privmap),
+                xa_umac_fw_al_map(mmod_al, {}),
+                defids_map,
+                xa_umac_fw_rmap(ral, {}),
+                rmeta
+            ]
+            gm0 = (
+                prev_gm
+                if (not (prev_gm is None))
+                else xa_umac_fw_ids_put(xa_umac_mg_uniq_loop([forms], None, None), xa_umac_fw_mgc(work, None, {}))
+            )
+            st0 = [start_id, 0, gm0, wcap, 16777216]
+            res = xa_umac_fw_work_loop(work, None, ctx, st0)
+            if (res is None):
+                return None
+            else:
+                used = (wcap - nth(4, res))
+                rem_left = ((left - used) if (left > used) else 0)
+                return [nth(0, res), nth(1, res), nth(2, res), nth(3, res), rem_left]
+
+# Materialize the sandbox bundle `(helpers + compiled macros + walker)` lazily only when the direct host fast path
+# cannot handle a wave (e.g., complex helpers, shadowed builtins, errors, or fuel/depth fallbacks).
+# local
+def xa_umac_build_bundle(ready, helpers, privmap, hasauth, authcounts, pre_mset, ral):
+    cr_macs = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, hasauth, authcounts, pre_mset, None, ral)
+    mac_fns = head(cr_macs)
+    walker = xa_std_parse_lisp(xa_umac_walker_src())
+    return xa_append_fast(helpers, xa_append_fast(mac_fns, walker))
+
+# Plan one macro-expansion wave lazily (without compiling macro ASTs or parsing `xa-umac-walker-src` unless fallback
+# runs); returns `(t . (ready helpers skel work rset privmap hasauth authcounts pre-mset mmod-al ral defids-map forms2 rmeta))`
+# or `(nil . err-msg)`.
+# local
+def xa_umac_plan_pass_lazy(forms, allow_pre, ifm):
     _tmc = (True if al_truthy(allow_pre) else xa_tr_chk_macro_collide(forms, ifm))
     col = xa_umac_collect_macros(forms, None, None)
     all_mset = head(col)
@@ -2981,14 +3905,45 @@ def xa_umac_plan_pass_if(forms, allow_pre, ifm):
         hasauth = nth(2, pm_info)
         authcounts = (nth(3, pm_info) if al_truthy(hasauth) else None)
         pre_mset = (xa_xao_before_sep_macs(forms, None) if al_truthy(allow_pre) else None)
-        cr_macs = xa_umac_compile_ready(ready, 0, None, None, None, None, privmap, hasauth, authcounts, pre_mset, None, xa_umac_mres_table(forms, ready, pre_mset))
-        mac_fns = head(cr_macs)
-        forms2 = (xa_mod_update_privmeta(forms, tail(cr_macs), None) if al_truthy(hasauth) else forms)
-        walker = xa_std_parse_lisp(xa_umac_walker_src())
-        bundle = xa_append_fast(helpers, xa_append_fast(mac_fns, walker))
+        ral = xa_umac_mres_table(forms, ready, pre_mset)
+        rmeta0 = xa_umac_ready_meta(ready, hasauth, authcounts, pre_mset, None, {})
+        mmod_al = nth(0, rmeta0)
+        defids_map = nth(1, rmeta0)
+        ac2 = nth(2, rmeta0)
+        forms2 = (xa_mod_update_privmeta(forms, ac2, None) if al_truthy(hasauth) else forms)
         rset = xa_umac_ready_set(ready, None)
-        part = xa_umac_partition(forms2, rset, 0, None, None)
-        return cons(True, [bundle, head(part), tail(part), rset, helpers])
+        rmeta = xa_umac_build_rmeta(ready, rset, 0, 0, 0, None)
+        part = xa_umac_partition_fast(forms2, rmeta, 0, None, None)
+        return cons(
+            True,
+            [
+                ready,
+                helpers,
+                head(part),
+                tail(part),
+                rset,
+                privmap,
+                hasauth,
+                authcounts,
+                pre_mset,
+                mmod_al,
+                ral,
+                defids_map,
+                forms2,
+                rmeta
+            ]
+        )
+
+# Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+# macros, compile dispatchers+walker bundle, and partition forms into work batches.
+def xa_umac_plan_pass_if(forms, allow_pre, ifm):
+    pl = xa_umac_plan_pass_lazy(forms, allow_pre, ifm)
+    if (head(pl) is None):
+        return pl
+    else:
+        pi = tail(pl)
+        bundle = xa_umac_build_bundle(nth(0, pi), nth(1, pi), nth(5, pi), nth(6, pi), nth(7, pi), nth(8, pi), nth(10, pi))
+        return cons(True, [bundle, nth(2, pi), nth(3, pi), nth(4, pi), nth(1, pi)])
 
 # Plan one macro-expansion wave with no sibling interface metadata.
 def xa_umac_plan_pass_in(forms, allow_pre):
@@ -2998,13 +3953,10 @@ def xa_umac_plan_pass_in(forms, allow_pre):
 def xa_umac_plan_pass(forms):
     return xa_umac_plan_pass_if(forms, None, None)
 
-# Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
-# in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
-# rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
-# (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
-# Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
+# Internal wave loop threading optional cached gensym-owner map `prev-gm` across consecutive fast-path waves.
+# local
 # !caps: !jit
-def xa_umac_run_pass_core(forms, start_id, pass_num, allow_pre, hset, left, ifm, seen_unit, imp_unqual):
+def xa_umac_run_pass_core_gm(forms, start_id, pass_num, allow_pre, hset, left, ifm, seen_unit, imp_unqual, prev_gm):
     uforms = (xa_xao_after_sep(forms) if al_truthy(allow_pre) else forms)
     seen_unit2 = xa_tr_macro_names(uforms, seen_unit)
     _tmc = xa_tr_chk_macro_set(uforms, ifm, seen_unit2)
@@ -3016,24 +3968,38 @@ def xa_umac_run_pass_core(forms, start_id, pass_num, allow_pre, hset, left, ifm,
         return cons(None, "Macro expansion meta-pass limit exceeded (max 16)")
     else:
         _pchk = (xa_mod_chk_privs_pre(uforms) if al_equal(pass_num, 0) else True)
-        plan = xa_umac_plan_pass_if(forms, allow_pre, ifm)
+        plan = xa_umac_plan_pass_lazy(forms, allow_pre, ifm)
         if (head(plan) is None):
             return plan
         else:
-            pinfo = tail(plan)
-            bundle = nth(0, pinfo)
-            skel = nth(1, pinfo)
-            work = nth(2, pinfo)
-            hset2 = xa_umac_record_priv_helpers(nth(4, pinfo), hset)
-            smgs = xa_umac_mg_uniq_loop([forms], None, None)
-            bres = xa_umac_exec_batches(bundle, work, start_id, 0, None, True, 512, left, nth(3, pinfo), smgs)
-            if (head(bres) is None):
-                return bres
+            pi = tail(plan)
+            ready = nth(0, pi)
+            helpers = nth(1, pi)
+            skel = nth(2, pi)
+            work = nth(3, pi)
+            rset = nth(4, pi)
+            hset2 = xa_umac_record_priv_helpers(helpers, hset)
+            fast = xa_umac_fast_exec_wave(ready, helpers, work, nth(12, pi), start_id, nth(5, pi), nth(9, pi), nth(10, pi), rset, nth(13, pi), nth(11, pi), prev_gm, left)
+            if (not (fast is None)):
+                nforms = xa_umac_splice_skel(skel, nth(0, fast), None)
+                return xa_umac_run_pass_core_gm(nforms, nth(1, fast), (pass_num + 1), allow_pre, hset2, nth(4, fast), ifm, seen_unit2, imp_unqual, nth(3, fast))
             else:
-                bo = tail(bres)
-                nforms = xa_umac_splice_skel(skel, nth(0, bo), None)
-                nid = nth(1, bo)
-                return xa_umac_run_pass_core(nforms, nid, (pass_num + 1), allow_pre, hset2, nth(3, bo), ifm, seen_unit2, imp_unqual)
+                bundle = xa_umac_build_bundle(ready, helpers, nth(5, pi), nth(6, pi), nth(7, pi), nth(8, pi), nth(10, pi))
+                smgs = xa_umac_mg_uniq_loop([forms], None, None)
+                bres = xa_umac_exec_batches(bundle, work, start_id, 0, None, True, 512, left, rset, smgs)
+                if (head(bres) is None):
+                    return bres
+                else:
+                    bo = tail(bres)
+                    nforms = xa_umac_splice_skel(skel, nth(0, bo), None)
+                    return xa_umac_run_pass_core_gm(nforms, nth(1, bo), (pass_num + 1), allow_pre, hset2, nth(3, bo), ifm, seen_unit2, imp_unqual, None)
+
+# Execute iterative macro-expansion waves (up to 16 passes), preferring the direct pure host fast path when eligible
+# and falling back seamlessly to sandbox batches, tracking every macro name defined in the unit across all waves.
+# Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
+# !caps: !jit
+def xa_umac_run_pass_core(forms, start_id, pass_num, allow_pre, hset, left, ifm, seen_unit, imp_unqual):
+    return xa_umac_run_pass_core_gm(forms, start_id, pass_num, allow_pre, hset, left, ifm, seen_unit, imp_unqual, None)
 
 # Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, checking trait/macro collisions
 # against both `forms` and sibling metadata `ifm` on every wave and accumulating private macro helper candidates.
@@ -3093,7 +4059,7 @@ def xa_umac_run_pass_try_mpm(forms, start_id, pass_num, hset, left, seen_all, im
         ptry = xa_try(
             (lambda : (
                 lambda _pchk:
-                    xa_umac_plan_pass(forms)
+                    xa_umac_plan_pass_lazy(forms, None, None)
             )((xa_mod_chk_privs_pre(forms) if al_equal(pass_num, 0) else True)))
         )
         if (not al_equal(al_at(ptry, 0), sym("ok"))):
@@ -3103,24 +4069,37 @@ def xa_umac_run_pass_try_mpm(forms, start_id, pass_num, hset, left, seen_all, im
             if (head(plan) is None):
                 return plan
             else:
-                pinfo = tail(plan)
-                bundle = nth(0, pinfo)
-                skel = nth(1, pinfo)
-                work = nth(2, pinfo)
-                hset2 = xa_umac_record_priv_helpers(nth(4, pinfo), hset)
-                smgs = xa_umac_mg_uniq_loop([forms], None, None)
-                bres = xa_umac_exec_batches(bundle, work, start_id, 0, None, True, 512, left, nth(3, pinfo), smgs)
-                if (head(bres) is None):
-                    return bres
-                else:
-                    bo = tail(bres)
-                    stry = xa_try((lambda : xa_umac_splice_skel(skel, nth(0, bo), None)))
+                pi = tail(plan)
+                ready = nth(0, pi)
+                helpers = nth(1, pi)
+                skel = nth(2, pi)
+                work = nth(3, pi)
+                rset = nth(4, pi)
+                hset2 = xa_umac_record_priv_helpers(helpers, hset)
+                ftry = xa_try((lambda : xa_umac_fast_exec_wave(ready, helpers, work, nth(12, pi), start_id, nth(5, pi), nth(9, pi), nth(10, pi), rset, nth(13, pi), nth(11, pi), None, left)))
+                fast = (al_at(ftry, 1) if al_equal(al_at(ftry, 0), sym("ok")) else None)
+                if (not (fast is None)):
+                    stry = xa_try((lambda : xa_umac_splice_skel(skel, nth(0, fast), None)))
                     if (not al_equal(al_at(stry, 0), sym("ok"))):
                         return cons(None, (al_at(stry, 1) if stringp(al_at(stry, 1)) else format_sexp(al_at(stry, 1))))
                     else:
-                        nforms = al_at(stry, 1)
-                        nid = nth(1, bo)
-                        return xa_umac_run_pass_try_mpm(nforms, nid, (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual, mpm_allowed)
+                        return xa_umac_run_pass_try_mpm(al_at(stry, 1), nth(1, fast), (pass_num + 1), hset2, nth(4, fast), seen2, imp_unqual, mpm_allowed)
+                else:
+                    btry = xa_try((lambda : xa_umac_build_bundle(ready, helpers, nth(5, pi), nth(6, pi), nth(7, pi), nth(8, pi), nth(10, pi))))
+                    if (not al_equal(al_at(btry, 0), sym("ok"))):
+                        return cons(None, (al_at(btry, 1) if stringp(al_at(btry, 1)) else format_sexp(al_at(btry, 1))))
+                    else:
+                        smgs = xa_umac_mg_uniq_loop([forms], None, None)
+                        bres = xa_umac_exec_batches(al_at(btry, 1), work, start_id, 0, None, True, 512, left, rset, smgs)
+                        if (head(bres) is None):
+                            return bres
+                        else:
+                            bo = tail(bres)
+                            stry = xa_try((lambda : xa_umac_splice_skel(skel, nth(0, bo), None)))
+                            if (not al_equal(al_at(stry, 0), sym("ok"))):
+                                return cons(None, (al_at(stry, 1) if stringp(al_at(stry, 1)) else format_sexp(al_at(stry, 1))))
+                            else:
+                                return xa_umac_run_pass_try_mpm(al_at(stry, 1), nth(1, bo), (pass_num + 1), hset2, nth(3, bo), seen2, imp_unqual, mpm_allowed)
 
 # Exception-safe (`xa-try`) iterative wave loop tracking cumulative macros `seen-all` and top-level unqualified
 # imports `imp-unqual` across every wave and on the final post-expansion forms for daemon/JIT builds.
@@ -3186,8 +4165,7 @@ def xa_mod_localize_gen_privs(forms, pm):
 # `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
 # !caps: !jit
 def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
-    if (xa_umac_has_defmacro_p(forms0) is None):
-        _chkx = xa_umac_chk_no_xam_defs(forms0)
+    if (xa_umac_scan_mf_top(forms0, None, None) is None):
         return cons(True, cons(forms0, None))
     else:
         pr = xa_umac_prep_opts(forms0, allow_stash, ifm)
@@ -3196,7 +4174,8 @@ def xa_expand_user_macros_safe_opts(forms0, allow_stash, ifm):
         start_id = nth(2, pr)
         imp_unqual = nth(3, pr)
         scope = nth(4, pr)
-        res = xa_umac_run_pass_core(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual)
+        zero_mg = nth(5, pr)
+        res = xa_umac_run_pass_core_gm(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual, ({} if al_truthy(zero_mg) else None))
         if (head(res) is None):
             return res
         else:
@@ -3287,8 +4266,7 @@ def xa_expand_user_macros_opts(forms0, allow_stash):
 def xa_expand_user_macros_pm(forms0, allow_stash, ifm):
     forms1 = xa_nt_desugar_forms(forms0)
     spm = None
-    if (xa_umac_has_defmacro_p(forms1) is None):
-        _chkx = xa_umac_chk_no_xam_defs(forms1)
+    if (xa_umac_scan_mf_top(forms1, None, None) is None):
         return cons(forms1, spm)
     else:
         r = xa_expand_user_macros_safe_opts(forms1, allow_stash, ifm)

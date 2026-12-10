@@ -477,23 +477,40 @@
            ((s3 !strbuf) (strbuf-push-str! s2 mac)))
       (strbuf-to-str s3)))
 
+  ;; True iff 16-byte ip is invalid as an NDP target (wrong len, multicast, ::, ::1, or ::ffff:0:0/96).
+  (def- ndp-target-invalid-p ((ip str)) -> bool
+    (if (not (fx= (len ip) 16))
+      t
+      (let ((b0 (byte ip 0)))
+        (cond
+          ((fx= b0 255) t)
+          ((fx= b0 0)
+           (or (os-net-ipv6-unspecified-p ip)
+               (os-net-ipv6-loopback-p ip)
+               (os-net-ipv6-mapped-v4-p ip)))
+          (t nil)))))
+
+  ;; Build an NS frame assuming src-mac, src-ll-ip, and target-ip have already been validated.
+  (def- build-ns-frame-raw ((src-mac str) (src-ll-ip str) (target-ip str)) -> (res/Result str str)
+    (let* ((dst-ip (os-net-ipv6-solicited-node-mcast target-ip))
+           (dst-mac (os-net-ipv6-mcast-mac dst-ip))
+           ((sb !strbuf) (strbuf-new 28))
+           ((s1 !strbuf) (push-u32-be sb 0))
+           ((s2 !strbuf) (strbuf-push-str! s1 target-ip))
+           ((s3 !strbuf) (strbuf-push-str! s2 (ndp-build-lla-opt (NDP-OPT-SLLA) src-mac)))
+           (icmp (os-net-icmpv6-build src-ll-ip dst-ip (ICMPV6-TYPE-NS) 0 (strbuf-to-str s3))))
+      (match (os-net-ipv6-build src-ll-ip dst-ip (IPV6-NEXT-ICMPV6) 255 icmp)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ip6-bytes)
+         (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes)))))
+
   ;; Build a zero-padded Ethernet II Neighbor Solicitation frame (hop_limit = 255) for target-ip.
   (def os-net-ndp-build-ns-frame ((src-mac str) (src-ll-ip str) (target-ip str)) -> (res/Result str str)
     (if (or (not (l2/l2l3-mac-unicast-p src-mac))
             (not (fx= (len src-ll-ip) 16))
-            (not (fx= (len target-ip) 16)))
+            (ndp-target-invalid-p target-ip))
       (res/Err "ERR_ARG")
-      (let* ((dst-ip (os-net-ipv6-solicited-node-mcast target-ip))
-             (dst-mac (os-net-ipv6-mcast-mac dst-ip))
-             ((sb !strbuf) (strbuf-new 28))
-             ((s1 !strbuf) (push-u32-be sb 0))
-             ((s2 !strbuf) (strbuf-push-str! s1 target-ip))
-             ((s3 !strbuf) (strbuf-push-str! s2 (ndp-build-lla-opt (NDP-OPT-SLLA) src-mac)))
-             (icmp (os-net-icmpv6-build src-ll-ip dst-ip (ICMPV6-TYPE-NS) 0 (strbuf-to-str s3))))
-        (match (os-net-ipv6-build src-ll-ip dst-ip (IPV6-NEXT-ICMPV6) 255 icmp)
-          ((res/Err e) (res/Err e))
-          ((res/Ok ip6-bytes)
-           (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes))))))
+      (build-ns-frame-raw src-mac src-ll-ip target-ip)))
 
   ;; Build a zero-padded Ethernet II solicited Neighbor Advertisement frame (hop_limit = 255).
   (def os-net-ndp-build-na-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
@@ -612,30 +629,34 @@
           t
           (has-pending-p (cdr es) ip epoch)))))
 
-  ;; Record a pending Neighbor Solicitation entry for ip if pending capacity permits.
-  (def os-net-ndp-cache-note-pending ((c0 NdpCache) (ip str) (now-ms i64)) -> (pair bool NdpCache)
-    (let* ((c (os-net-ndp-cache-sweep c0 now-ms))
-           (es0 (ndpcache-entries c)))
+  ;; Record a pending Neighbor Solicitation entry on a swept cache for an already-validated target IP.
+  (def- note-pending-valid ((c NdpCache) (ip str) (now-ms i64)) -> (pair bool NdpCache)
+    (let* ((es0 (ndpcache-entries c))
+           (ep (ndpcache-ifc-epoch c)))
       (cond
-        ((not (fx= (len ip) 16)) (cons nil c))
-        ((has-pending-p es0 ip (ndpcache-ifc-epoch c)) (cons t c))
+        ((has-pending-p es0 ip ep) (cons t c))
         ((fx>= (count-pending es0 0) (ndpcache-max-pending c)) (cons nil c))
         (t
          (let* ((es1 (remove-entry es0 ip nil))
-                (es2 (if (fx>= (length es1) (ndpcache-max-entries c))
+                (max-e (ndpcache-max-entries c))
+                (es2 (if (fx>= (length es1) max-e)
                        (let ((ev (oldest-resolved-ip es1 "" 0)))
                          (if (equal ev "") es1 (remove-entry es1 ev nil)))
                        es1)))
-           (if (fx>= (length es2) (ndpcache-max-entries c))
+           (if (fx>= (length es2) max-e)
              (cons nil c)
-             (let* ((ent (make-ndpentry ip "" (NDP-STATE-PENDING) (ndpcache-ifc-epoch c)
-                                        (fx+ now-ms (NDP-TTL-MS)) now-ms))
-                    (c2 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                                       (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
+             (let* ((ent (make-ndpentry ip "" 1 ep (fx+ now-ms 60000) now-ms))
+                    (c2 (make-ndpcache max-e (ndpcache-max-pending c)
+                                       (ndpcache-t1-mode c) ep now-ms
                                        (cons ent es2)
                                        (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c)
                                        (ndpcache-echo-rate c))))
                (cons t c2))))))))
+
+  ;; Record a pending Neighbor Solicitation entry for ip if pending capacity permits.
+  (def os-net-ndp-cache-note-pending ((c0 NdpCache) (ip str) (now-ms i64)) -> (pair bool NdpCache)
+    (let ((c (os-net-ndp-cache-sweep c0 now-ms)))
+      (if (ndp-target-invalid-p ip) (cons nil c) (note-pending-valid c ip now-ms))))
 
   ;; Consume one token from the interface-wide control budget (100/s) and optional sub-window.
   (def- try-ctrl-budget ((c NdpCache) (now-ms i64)) -> (pair bool NdpCache)
@@ -648,33 +669,46 @@
                               rw2 (ndpcache-echo-rate c))))))
 
   ;; Try to emit a rate-limited Neighbor Solicitation for target-ip (blocked when quarantined).
-  ;; Auto-flushes cache on ifc_epoch mismatch and records PENDING only after rate budgets pass.
-  (def os-net-ndp-try-solicit ((lf LinkFactsV6) (c0 NdpCache) (target-ip str) (now-ms i64))
-    -> (pair (? str) NdpCache)
-    (let ((c (if (fx= (ndpcache-ifc-epoch c0) (linkfactsv6-ifc-epoch lf))
-               c0
-               (os-net-ndp-cache-invalidate-epoch c0 (linkfactsv6-ifc-epoch lf) now-ms))))
-      (cond
-        ((or (not (linkfactsv6-link-up lf)) (linkfactsv6-quarantined lf)) (cons nil c))
-        ((not (fx= (len target-ip) 16)) (cons nil c))
-        (t
-         (match (l2/l2l3-rate-window-try (ndpcache-solicit-rate c) now-ms)
-           ((res/Err _e) (cons nil c))
-           ((res/Ok sr2)
-            (let* ((c1 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                                      (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                                      (ndpcache-entries c) sr2
-                                      (ndpcache-ctrl-rate c) (ndpcache-echo-rate c)))
-                   (cb (try-ctrl-budget c1 now-ms)))
-              (if (not (car cb))
-                (cons nil (cdr cb))
-                (let ((pn (os-net-ndp-cache-note-pending (cdr cb) target-ip now-ms)))
-                  (if (not (car pn))
-                    (cons nil (cdr pn))
-                    (match (os-net-ndp-build-ns-frame (linkfactsv6-mac lf)
-                                                      (linkfactsv6-link-local-ipv6 lf) target-ip)
-                      ((res/Err _e) (cons nil (cdr pn)))
-                      ((res/Ok frame) (cons frame (cdr pn))))))))))))))
+  ;; Auto-flushes cache on ifc_epoch mismatch or T1 clock discontinuity before rate/pending updates.
+  (def os-net-ndp-try-solicit ((lf LinkFactsV6) (c0 NdpCache) (target-ip str) (now-ms i64)) -> (pair (? str) NdpCache)
+    (let* ((lf-ep (linkfactsv6-ifc-epoch lf))
+           (c
+             (cond
+               ((not (fx= (ndpcache-ifc-epoch c0) lf-ep))
+                (os-net-ndp-cache-invalidate-epoch c0 lf-ep now-ms))
+               ((and (not (ndpcache-t1-mode c0)) (null (ndpcache-entries c0)))
+                c0)
+               (t (os-net-ndp-cache-sweep c0 now-ms)))))
+      (if (or (not (linkfactsv6-link-up lf)) (linkfactsv6-quarantined lf))
+        (cons nil c)
+        (let ((mac (linkfactsv6-mac lf))
+              (ll (linkfactsv6-link-local-ipv6 lf)))
+          (if (or (ndp-target-invalid-p target-ip)
+                  (equal target-ip (linkfactsv6-ipv6 lf))
+                  (equal target-ip ll)
+                  (not (l2/l2l3-mac-unicast-p mac))
+                  (not (fx= (len ll) 16)))
+            (cons nil c)
+            (match (l2/l2l3-rate-window-try (ndpcache-solicit-rate c) now-ms)
+              ((res/Err _e) (cons nil c))
+              ((res/Ok sr2)
+               (match (l2/l2l3-rate-window-try (ndpcache-ctrl-rate c) now-ms)
+                 ((res/Err _e)
+                  (cons nil (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
+                                           (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
+                                           (ndpcache-entries c) sr2
+                                           (ndpcache-ctrl-rate c) (ndpcache-echo-rate c))))
+                 ((res/Ok cr2)
+                  (let* ((c1 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
+                                            (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
+                                            (ndpcache-entries c) sr2 cr2
+                                            (ndpcache-echo-rate c)))
+                         (pn (note-pending-valid c1 target-ip now-ms)))
+                    (if (not (car pn))
+                      (cons nil (cdr pn))
+                      (match (build-ns-frame-raw mac ll target-ip)
+                        ((res/Err _e) (cons nil c1))
+                        ((res/Ok frame) (cons frame (cdr pn)))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. NDP Option Parsing & ICMPv6 RX Handlers (RFC 4861 Spoofing Guards)
@@ -716,7 +750,9 @@
       (cond
         ((not (fx= (ipv6packet-hop-limit pkt) 255)) (Ipv6RxDrop "ndp_hop_limit" c))
         ((fx< (len body) 20) (Ipv6RxDrop "ndp_ns_short" c))
-        ((not (l2/l2l3-mac-unicast-p eth-src-mac)) (Ipv6RxDrop "ndp_ns_bad_mac" c))
+        ((or (not (l2/l2l3-mac-unicast-p eth-src-mac))
+             (equal eth-src-mac (linkfactsv6-mac lf)))
+         (Ipv6RxDrop "ndp_ns_bad_mac" c))
         ((not (src-on-link-unicast-p lf (ipv6packet-src-ip pkt))) (Ipv6RxDrop "ndp_ns_offlink" c))
         (t
          (let* ((target (sub body 4 20))
@@ -743,7 +779,7 @@
                       ((res/Ok frame) (Ipv6RxNdpNaReply frame (cdr cb))))))))))))))
 
   ;; Handle incoming Neighbor Advertisement (136): completes ONLY a live PENDING entry on current epoch.
-  ;; Drops unsolicited NAs, missing/duplicate/conflicting TLLA options, and non-matching eth src MAC.
+  ;; Drops off-link/unsolicited NAs, missing/duplicate/conflicting TLLA options, and bad eth src MAC.
   (def- handle-ndp-na ((lf LinkFactsV6) (c0 NdpCache) (eth-src-mac str)
                        (pkt Ipv6Packet) (icmp Icmpv6Packet) (now-ms i64)) -> Ipv6RxOutcome
     (let* ((c (os-net-ndp-cache-sweep c0 now-ms))
@@ -751,6 +787,7 @@
       (cond
         ((not (fx= (ipv6packet-hop-limit pkt) 255)) (Ipv6RxDrop "ndp_hop_limit" c))
         ((fx< (len body) 20) (Ipv6RxDrop "ndp_na_short" c))
+        ((not (src-on-link-unicast-p lf (ipv6packet-src-ip pkt))) (Ipv6RxDrop "ndp_na_offlink" c))
         ((not (or (equal (ipv6packet-dst-ip pkt) (linkfactsv6-ipv6 lf))
                   (equal (ipv6packet-dst-ip pkt) (linkfactsv6-link-local-ipv6 lf))))
          (Ipv6RxDrop "ndp_na_bad_dst" c))
@@ -794,6 +831,7 @@
         ((not (fx= (ipv6packet-hop-limit pkt) 255)) (Ipv6RxDrop "echo_bad_hop" c))
         ((not (equal (ipv6packet-dst-ip pkt) (linkfactsv6-ipv6 lf))) (Ipv6RxDrop "echo_bad_dst" c))
         ((or (not (l2/l2l3-mac-unicast-p eth-src-mac))
+             (equal eth-src-mac (linkfactsv6-mac lf))
              (not (src-on-link-unicast-p lf src))
              (fx= z 0))
          (Ipv6RxDrop "echo_bad_src" c))

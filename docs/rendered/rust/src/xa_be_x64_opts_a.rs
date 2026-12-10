@@ -3753,14 +3753,17 @@ pub fn xa_be_x64_list_longer_p(xs: Val, n: Val) -> Val {
     }
 }
 
-/// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps.
+/// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 // local
 fn xa_be_x64_tight_b1_p(xs: Val, h: Val, k: Val) -> Val {
     if (xs.is_none() || (k <= 0)) {
         None
     } else if ((head(head(xs)) == 7) && (nth(1, head(xs)) == h)) {
         true
-    } else if (head(head(xs)) == 60) {
+    } else if al_truthy(&({
+        let op = head(head(xs));
+        ((op == 9) || ((op == 59) || (op == 60)))
+    })) {
         None
     } else {
         xa_be_x64_tight_b1_p(tail(xs), h, al_wrap((k - 1)))
