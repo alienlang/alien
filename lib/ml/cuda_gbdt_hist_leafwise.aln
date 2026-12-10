@@ -640,9 +640,14 @@
             "ld.param.u64 %rd7, [p_nbin]"   "cvta.to.global.u64 %rd7, %rd7"
             "ld.param.u64 %rd8, [p_nleft]"  "cvta.to.global.u64 %rd8, %rd8"
             "ld.param.u64 %rd9, [p_nright]" "cvta.to.global.u64 %rd9, %rd9"
+            "ld.param.u64 %rd10, [p_lmeta_len]" "ld.param.u64 %rd22, [p_blb_len]"
+            "ld.param.u64 %rd23, [p_nfeat_len]"
             "ld.param.u32 %r10, [p_step]" "ld.param.u32 %r11, [p_max_depth]"
             "mov.u32 %r0, %ntid.x" "setp.ne.u32 %p1, %r0, 32"
             "setp.ge.u32 %p2, %r10, 63" "or.pred %p1, %p1, %p2"
+            "setp.lt.u64 %p2, %rd10, 192" "or.pred %p1, %p1, %p2"
+            "setp.lt.u64 %p2, %rd22, 3"   "or.pred %p1, %p1, %p2"
+            "cvt.u64.u32 %rd11, %r10" "setp.le.u64 %p2, %rd23, %rd11" "or.pred %p1, %p1, %p2"
             "@%p1 trap"
             "mov.u32 %r1, %tid.x" "setp.ne.u32 %p1, %r1, 0" "@%p1 bra L_PL_RET"
             ;; Scan active leaves 0 .. step for max gain (respecting leaf_depth < max_depth)
@@ -759,9 +764,12 @@
             "ld.param.u64 %rd1, [p_qmat]" "cvta.to.global.u64 %rd1, %rd1"
             "ld.param.u64 %rd2, [p_lid]"  "cvta.to.global.u64 %rd2, %rd2"
             "ld.param.u64 %rd3, [p_blb]"  "cvta.to.global.u64 %rd3, %rd3"
+            "ld.param.u64 %rd14, [p_lid_len]" "ld.param.u64 %rd15, [p_blb_len]"
             "ld.param.u32 %r10, [p_nr]" "ld.param.u32 %r11, [p_nw]" "ld.param.u32 %r12, [p_right]"
             "mov.u32 %r0, %ntid.x" "setp.ne.u32 %p1, %r0, 256"
             "setp.eq.u32 %p2, %r10, 0" "or.pred %p1, %p1, %p2"
+            "cvt.u64.u32 %rd11, %r10" "setp.lt.u64 %p2, %rd14, %rd11" "or.pred %p1, %p1, %p2"
+            "setp.lt.u64 %p2, %rd15, 3" "or.pred %p1, %p1, %p2"
             "@%p1 trap"
             "ld.global.nc.u32 %r13, [%rd3]"     ;; best_leaf
             "setp.ge.u32 %p1, %r13, 64" "@%p1 bra L_SR_RET"
@@ -815,11 +823,14 @@
             "ld.param.u64 %rd5, [p_nr_arr]" "cvta.to.global.u64 %rd5, %rd5"
             "ld.param.u64 %rd6, [p_lvals]"  "cvta.to.global.u64 %rd6, %rd6"
             "ld.param.u64 %rd7, [p_out]"    "cvta.to.global.u64 %rd7, %rd7"
+            "ld.param.u64 %rd20, [p_out_len]" "ld.param.u64 %rd21, [p_lvals_len]"
             "ld.param.u32 %r10, [p_nrows]" "ld.param.u32 %r11, [p_nw]" "ld.param.u32 %r12, [p_ntrees]"
             "ld.param.u32 %r13, [p_nnodes]" "ld.param.u32 %r14, [p_nleaves]" "ld.param.u32 %r15, [p_base_bits]"
             "mov.u32 %r0, %ntid.x" "setp.ne.u32 %p1, %r0, 256"
             "setp.eq.u32 %p2, %r10, 0" "or.pred %p1, %p1, %p2"
             "setp.eq.u32 %p2, %r14, 0" "or.pred %p1, %p1, %p2"
+            "cvt.u64.u32 %rd22, %r10" "setp.lt.u64 %p2, %rd20, %rd22" "or.pred %p1, %p1, %p2"
+            "mul.wide.u32 %rd22, %r12, %r14" "setp.lt.u64 %p2, %rd21, %rd22" "or.pred %p1, %p1, %p2"
             "@%p1 trap"
             "mov.u32 %r1, %ctaid.x" "mov.u32 %r2, %tid.x"
             "mad.lo.u32 %r3, %r1, 256, %r2"
@@ -909,7 +920,7 @@
                                 (list (cat "r:i32:" q-r) (cat "w:i32:" lid-r) (cat "r:i32:" blb-r)
                                       (u32a nr) (u32a nw) (u32a right-lf)))))
         (if (fx= (fx+ s 1) nsplits)
-          ;; Final split done — no need to build child histograms for further splitting!
+          ;; Final split done -- no need to build child histograms for further splitting!
           p2
           (let* (;; 3. Build histogram for ONLY right child `right-lf` (skips >95% of rows!)
                  ;;    (Note: right-lf's hist slice starts zeroed from initial hist zeroing!)
