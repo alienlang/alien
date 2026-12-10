@@ -109,7 +109,7 @@
                   (sp (car spr))
                   (rem1 (fx- rem-b (fx- cap (cdr spr))))
                   (ctx (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap))
-                  (hr (ex/emit-hoist-stmts b ctx lp (car sp)))
+                  (hr (ex/emit-hoist-stmts-for b ctx lp (car sp) (cdr sp)))
                   (b1 (car hr))
                   (lp1 (car (cdr hr)))
                   (henv (cdr (cdr hr))))
@@ -557,8 +557,11 @@
            (b9 (buf/buf-emit b8 (enc/enc-ldr-imm 0 23 19 260))) ;; w23 = pos (temporarily before seg_start)
            (b10 (buf/b-str-sp (buf/buf-emit b9 (enc/enc-add-reg 0 10 23 22)) 0 10 (fx+ tmp-off 40) 16))
            (b11 (rt/emit-drain-inline b10 p 23 tmp-off))
+           ;; Pin NEON safe-f32 constants ONCE per `process` call: `v30.4s = 0x0D800000`, `v31.4s = 0x72000000`.
+           (b11a (buf/buf-emit (buf/b-mov-u32 b11 0 8 226492416) (enc/enc-vdup-4s-gpr 30 8)))
+           (b11b (buf/buf-emit (buf/b-mov-u32 b11a 0 8 1912602624) (enc/enc-vdup-4s-gpr 31 8)))
            ;; Segmented loop: `w27 = ev_idx = 0`, `w23 = seg_start = 0`
-           (b12 (buf/b-mov-u32 (buf/b-mov-u32 b11 0 27 0) 0 23 0))
+           (b12 (buf/b-mov-u32 (buf/b-mov-u32 b11b 0 27 0) 0 23 0))
            (lsg-p (buf/buf-new-lbl b12)) (l-seg (car lsg-p)) (b13 (cdr lsg-p))
            (lsd-p (buf/buf-new-lbl b13)) (l-sdn (car lsd-p)) (b14 (cdr lsd-p))
            (b15 (buf/buf-def-lbl b14 l-seg))
