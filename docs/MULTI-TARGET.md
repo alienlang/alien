@@ -388,14 +388,29 @@ All `ffi-*` builtins require `!ffi` except the pure null-pointer helpers:
 
 ### C-ABI Lifecycle Functions & `dlclose` Quiescence Contract
 
-Every `--lib` artifact exports 5 lifecycle functions (prefixed by `--lib-prefix` when set):
+Every `--lib` artifact exports 5 core lifecycle functions plus 13 native R2 `ext-bytes` host-mapping lifecycle functions (all prefixed by `--lib-prefix` when set; `--emit-header` uses a case-preserving hex outer include guard `ALIEN_FFI_HDR_<hex>_H` and wraps the shared 128-byte `ExtBytesRegistry` v1 typedef in `#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED`):
 
 ```c
 uint32_t    <pfx>alien_abi_version(void);       /* Returns 1 */
 int32_t     <pfx>alien_lib_init(void);          /* 0 = ok, -1 = failed (idempotent) */
-int32_t     <pfx>alien_lib_thread_detach(void); /* 0 = ok, -1 = busy (reentrant) or TLS error */
+int32_t     <pfx>alien_lib_thread_detach(void); /* 0 = ok, -1 = busy (reentrant/handles/ext-bytes) or TLS error */
 int32_t     <pfx>alien_lib_shutdown(void);      /* 0 = ok, -1 = active attached threads remain */
 const char *<pfx>alien_last_error(void);        /* Thread-local UTF-8 message or NULL */
+
+/* Native R2 ext-bytes host-mapping lifecycle (omitted on wasm32) */
+int32_t     <pfx>alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);
+int32_t     <pfx>alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);
+int32_t     <pfx>alien_ext_bytes_disable_host_reg(void);
+int32_t     <pfx>alien_ext_bytes_set_va_cap(uint64_t cap_bytes);
+int32_t     <pfx>alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);
+int32_t     <pfx>alien_ext_bytes_va_release(uint64_t res_id);
+int32_t     <pfx>alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);
+int64_t     <pfx>alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);
+int32_t     <pfx>alien_ext_bytes_pin(int64_t slot_tok);
+int32_t     <pfx>alien_ext_bytes_unpin(int64_t slot_tok);
+int32_t     <pfx>alien_ext_bytes_revoke(int64_t slot_tok);
+int32_t     <pfx>alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);
+int32_t     <pfx>alien_ext_bytes_force_revoke_thread(uint32_t flags);
 ```
 
 The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows TLS rather than `pthread_key_t`; explicitly detach calling threads before shutdown. WebAssembly uses per-instance state; its thread detach and shutdown exports do not perform native thread cleanup.
