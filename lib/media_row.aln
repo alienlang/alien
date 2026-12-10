@@ -120,8 +120,9 @@
           ((fx< nbytes 0) (res/Err "media: rgba-to-gray output exceeds frame limits"))
           ((fx> nbytes 268435456) (res/Err "media: rgba-to-gray output exceeds 256 MiB single-vector limit"))
           (t
-           (let ((wb (mf/sat-bytes-add (mf/cap-align nbytes) (mf/media-frame-meta-bytes)))
-                 (wk (mf/sat-work-add 16 (mf/sat-work-mul 4 (mf/sat-work-mul w h)))))
+           (let ((wb (mf/sat-bytes-add (mf/cap-align nbytes)
+                       (mf/sat-bytes-add (mf/media-frame-meta-bytes) 320)))
+                 (wk (mf/sat-work-add 32 (mf/sat-work-mul 4 (mf/sat-work-mul w h)))))
              (cond
                ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
                 (res/Err "media: rgba-to-gray working bytes exceed limit"))

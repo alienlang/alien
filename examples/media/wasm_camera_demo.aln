@@ -21,12 +21,12 @@
 (def media-wasm-last-error ((out-ptr int) (out-cap i64)) -> i64 (!ffi)
   (h4/media-wasm-last-error out-ptr out-cap))
 
-(export-c "media_wasm_init" media-wasm-init () -> i64)
+(export-c "media_wasm_init" media-wasm-init () -> i64 :on-error -4)
 (export-c "media_wasm_process_nv21_rgba" media-wasm-process-nv21-rgba
           ((y-ptr c-ptr) (y-stride i64) (uv-ptr c-ptr) (uv-stride i64)
            (src-w i64) (src-h i64) (preset-id i64) (frame-seed i64)
-           (dst-ptr c-ptr) (dst-cap i64) (dst-w i64) (dst-h i64)) -> i64)
-(export-c "media_wasm_last_error" media-wasm-last-error ((out-ptr c-ptr) (out-cap i64)) -> i64)
+           (dst-ptr c-ptr) (dst-cap i64) (dst-w i64) (dst-h i64)) -> i64 :on-error -2)
+(export-c "media_wasm_last_error" media-wasm-last-error ((out-ptr c-ptr) (out-cap i64)) -> i64 :on-error -2)
 
 ;; Unused native/Wasm entrypoint (host invokes exported C-ABI functions directly).
 (def main () -> i64 0)
