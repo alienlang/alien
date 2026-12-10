@@ -1,0 +1,58 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/build-games-site.aln -- Builds zero-server AlienGames Wasm32 showcase site
+;;; into build/games-site/ (or custom output dir via --out <dir>).
+;;; Compiles examples/games/saucer_breaker/saucer_breaker_wasm.aln via build/alien (zero external tools),
+;;; copies ext/game/web/* and docs/assets/alien-games-*.svg, and writes manifest.json.
+
+(import sh :as sh)
+
+(def- parse-out-dir ((args (list str)) (def-out str)) -> str
+  (cond
+    ((null args) def-out)
+    ((and (equal (car args) "--out") (not (null (cdr args)))) (car (cdr args)))
+    (t (parse-out-dir (cdr args) def-out))))
+
+(def- copy-file-checked ((src str) (dst str)) -> bool (!fs !fs-ro)
+  (if (not (sh/file-p src))
+    nil
+    (progn
+      (write-file dst (read-file src))
+      t)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cli-args))
+         (out-dir (parse-out-dir args "build/games-site"))
+         (alien-bin (sh/abs-path "build/alien"))
+         (wasm-dir "build/games")
+         (wasm-out (cat wasm-dir "/saucer_breaker.wasm")))
+    (if (not (sh/exec-p alien-bin))
+      (progn (print "[FAIL] build-games-site: build/alien not found") 1)
+      (progn
+        (sh/mkdir-p wasm-dir)
+        (sh/mkdir-p (cat out-dir "/assets"))
+        (sh/mkdir-p (cat out-dir "/saucer_breaker"))
+        (let ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "-O2" "--lib"
+                                    "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                    "--wasm-min-pages" "16" "--wasm-max-pages" "512"
+                                    "--lib-dir" "lib"
+                                    "--file" "examples/games/saucer_breaker/saucer_breaker_wasm.aln"
+                                    "--out-obj" wasm-out) "")))
+          (if (not (fx= (at r 0) 0))
+            (progn (print (cat "[FAIL] saucer_breaker.wasm build failed:\n" (at r 1) (at r 2))) 1)
+            (let* ((ok1 (copy-file-checked "ext/game/web/games_hub.html" (cat out-dir "/index.html")))
+                   (ok2 (copy-file-checked "ext/game/web/saucer_breaker.html" (cat out-dir "/saucer_breaker/index.html")))
+                   (ok3 (copy-file-checked "ext/game/web/alien_game_host.mjs" (cat out-dir "/assets/alien_game_host.mjs")))
+                   (ok4 (copy-file-checked "ext/game/web/alien_game_ui.css" (cat out-dir "/assets/alien_game_ui.css")))
+                   (ok5 (copy-file-checked "docs/assets/alien-games-icon-dark.svg" (cat out-dir "/assets/alien-games-icon-dark.svg")))
+                   (ok6 (copy-file-checked "docs/assets/alien-games-icon.svg" (cat out-dir "/assets/alien-games-icon.svg")))
+                   (ok7 (copy-file-checked "docs/assets/alien-games-banner-dark.svg" (cat out-dir "/assets/alien-games-banner-dark.svg")))
+                   (ok8 (copy-file-checked "docs/assets/alien-games-banner.svg" (cat out-dir "/assets/alien-games-banner.svg")))
+                   (ok9 (copy-file-checked wasm-out (cat out-dir "/saucer_breaker/saucer_breaker.wasm"))))
+              (if (not (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9))
+                (progn (print "[FAIL] build-games-site: missing required asset file") 1)
+                (let ((wbytes (len (read-file wasm-out))))
+                  (write-file (cat out-dir "/manifest.json")
+                    (cat "{\"abi_version\":1,\"games\":[{\"id\":\"saucer_breaker\",\"title\":\"Saucer Breaker\",\"path\":\"./saucer_breaker/\",\"wasm_bytes\":"
+                         (str wbytes) "}]}\n"))
+                  (print (cat "[PASS] build-games-site: built " out-dir " (saucer_breaker.wasm=" (str wbytes) " B)"))
+                  0)))))))))

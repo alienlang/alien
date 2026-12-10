@@ -1,0 +1,50 @@
+#!/usr/bin/env alien-run
+;;; tests/game/run_game_tests.aln -- Consolidated AlienGames Wave 1 test runner (`make test-game`).
+;;; 1. Compiles and runs pure (--caps none --strict-types -O2) suites in tests/game/*.aln.
+;;; 2. Builds build/games-site via tools/scripts/build-games-site.aln (zero-import Wasm32).
+;;; 3. Runs headless Wasm32 E2E test suite tests/web/games_wasm_e2e_test.mjs under Node.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- run-pure-suite ((alien-bin str) (tmp str) (name str) (file str) (extra-src str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((run-dir (cat tmp "/" name))
+         (_ (sh/mkdir-p run-dir))
+         (staged (cat run-dir "/" name ".aln"))
+         (_ (write-file staged (read-file file)))
+         (_ (if (fx> (len extra-src) 0)
+              (write-file (cat run-dir "/" (sh/basename extra-src)) (read-file extra-src))
+              0))
+         (rr (sh/exec-cmd (list alien-bin "-O2" "--caps" "none" "--strict-types"
+                                "--lib-dir" "lib" "--file" staged "--run" "main") ""))
+         (out (s/trim (at rr 1)))
+         (n (len out))
+         (ok-zero (or (equal out "0")
+                      (and (fx>= n 2) (equal (sub out (fx- n 2) n) "\n0")))))
+    (if (and (fx= (at rr 0) 0) ok-zero)
+      (progn (print (cat "[PASS] " name)) t)
+      (progn (print (cat "[FAIL] " name " exit=" (str (at rr 0)) " out=" out " err=" (at rr 2))) nil))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien-bin (sh/abs-path "build/alien"))
+         (alien-run (sh/abs-path "build/alien-run"))
+         (tmp (sh/mktemp-dir "alien-test-game")))
+    (let* ((ok1 (run-pure-suite alien-bin tmp "test_game_core" "tests/game/test_game_core.aln" ""))
+           (ok2 (run-pure-suite alien-bin tmp "test_schema_hash_drift" "tests/game/test_schema_hash_drift.aln" "examples/games/saucer_breaker/saucer_breaker.aln"))
+           (ok3 (run-pure-suite alien-bin tmp "test_saucer_breaker" "tests/game/test_saucer_breaker.aln" "examples/games/saucer_breaker/saucer_breaker.aln"))
+           (rsite (sh/exec-cmd (list alien-run "tools/scripts/build-games-site.aln") ""))
+           (ok4 (fx= (at rsite 0) 0)))
+      (sh/rm-rf tmp)
+      (if (not ok4)
+        (print (cat "[FAIL] build-games-site:\n" (at rsite 1) (at rsite 2)))
+        (print (s/trim (at rsite 1))))
+      (let* ((node-bin (sh/which "node"))
+             (ok5 (if (or (null node-bin) (fx= (len node-bin) 0))
+                    (progn (print "[FAIL] node not found in PATH for games_wasm_e2e_test.mjs") nil)
+                    (let ((re (sh/exec-cmd (list node-bin "tests/web/games_wasm_e2e_test.mjs") "")))
+                      (if (fx= (at re 0) 0)
+                        (progn (print (s/trim (at re 1))) t)
+                        (progn (print (cat "[FAIL] games_wasm_e2e_test.mjs:\n" (at re 1) (at re 2))) nil))))))
+        (if (and ok1 ok2 ok3 ok4 ok5)
+          (progn (print "[PASS] test-game: all AlienGames suites green") 0)
+          1)))))

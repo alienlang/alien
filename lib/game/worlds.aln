@@ -1,0 +1,125 @@
+;;; lib/game/worlds.aln -- Canonical 6 Alien Worlds visual themes & AlienPic lore presets.
+;;;
+;;; Pure (--caps none --strict-types), zero I/O, zero lib/os_* imports.
+;;; All colors use 0xRRGGBBAA packed u32 (matching AGDL v1).
+
+(module game.worlds
+  (export world-count world-clamp-id world-name world-pilot world-tagline
+          world-bg-top world-bg-bot world-accent world-glow world-brick-color
+          world-gravity-scale world-star-seed)
+
+  (def world-count () -> i64 6)
+
+  (def world-clamp-id ((wid i64)) -> i64
+    (let ((m (fxmod (fx+ (fxmod wid 6) 6) 6))) m))
+
+  (def world-name ((wid i64)) -> str
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) "EUROPA")
+        ((fx= w 1) "MARS")
+        ((fx= w 2) "KEPLER")
+        ((fx= w 3) "PANDORA")
+        ((fx= w 4) "TITAN")
+        (t "GLIESE"))))
+
+  (def world-pilot ((wid i64)) -> str
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) "@zorp")
+        ((fx= w 1) "@nova")
+        ((fx= w 2) "@xen")
+        ((fx= w 3) "@lux")
+        ((fx= w 4) "@zorp")
+        (t "@xen"))))
+
+  (def world-tagline ((wid i64)) -> str
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) "Ice Vault Orbit")
+        ((fx= w 1) "Crimson Canyons")
+        ((fx= w 2) "Crystal Lattice")
+        ((fx= w 3) "Biolume Canopy")
+        ((fx= w 4) "Methane Rings")
+        (t "Obsidian Swarm"))))
+
+  ;; 0xRRGGBBAA packed background top gradient color.
+  (def world-bg-top ((wid i64)) -> i64
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) 168762879)   ;; #0a0f1dff (Europa cosmic navy)
+        ((fx= w 1) 436932863)   ;; #1a0b10ff (Mars deep iron)
+        ((fx= w 2) 235482879)   ;; #0e092eff (Kepler indigo)
+        ((fx= w 3) 102046463)   ;; #06151aff (Pandora biolume trench)
+        ((fx= w 4) 370089471)   ;; #160f1eff (Titan amber-violet)
+        (t 151654399))))        ;; #090a0fff (Gliese obsidian)
+
+  ;; 0xRRGGBBAA packed background bottom gradient color.
+  (def world-bg-bot ((wid i64)) -> i64
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) 253176575)   ;; #0f172aff (Slate 900)
+        ((fx= w 1) 705763071)   ;; #2a1116ff (Basalt crimson)
+        ((fx= w 2) 403978239)   ;; #18143fff (Crystal violet)
+        ((fx= w 3) 153821695)   ;; #092b2dff (Teal abyss)
+        ((fx= w 4) 639116543)   ;; #26182dff (Saturnian haze)
+        (t 286400767))))        ;; #11121cff (Deep slate)
+
+  ;; 0xRRGGBBAA primary Alien bioluminescent accent.
+  (def world-accent ((wid i64)) -> i64
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) 347645695)   ;; #14b8a6ff (Signature Alien teal)
+        ((fx= w 1) 4201909247)  ;; #fa734bff (Solar coral)
+        ((fx= w 2) 2167144447)  ;; #812bffff (Kepler prism)
+        ((fx= w 3) 769049599)   ;; #2dd4bfff (Pandora aqua)
+        ((fx= w 4) 4121044479)  ;; #f5a027ff (Titan gold)
+        (t 1592448255))))       ;; #5eead4ff (Gliese neon)
+
+  ;; 0xRRGGBBAA secondary bloom/rim glow.
+  (def world-glow ((wid i64)) -> i64
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) 2583094527)  ;; #99f6e4ff (Pale mint glow)
+        ((fx= w 1) 4256202751)  ;; #fda47fff (Warm flare)
+        ((fx= w 2) 3233677311)  ;; #c0baffff (Lavender glow)
+        ((fx= w 3) 1744028671)  ;; #67f3dfff (Biolume spark)
+        ((fx= w 4) 4275807487)  ;; #fedb6cff (Ring glint)
+        (t 3846012927))))       ;; #e53e7fff (Swarm magenta)
+
+  ;; Row-indexed alien rune brick color (row 0..5) tuned to each world.
+  (def world-brick-color ((wid i64) (row i64)) -> i64
+    (let ((w (world-clamp-id wid))
+          (r (fxmod (fx+ row 6) 6)))
+      (cond
+        ((fx= w 0)
+         (cond ((fx= r 0) 1592448255) ((fx= r 1) 769049599) ((fx= r 2) 347645695)
+               ((fx= r 3) 227842303)  ((fx= r 4) 949473279) (t 2583094527)))
+        ((fx= w 1)
+         (cond ((fx= r 0) 4256202751) ((fx= r 1) 4201909247) ((fx= r 2) 3930315263)
+               ((fx= r 3) 4121044479) ((fx= r 4) 347645695)  (t 1592448255)))
+        ((fx= w 2)
+         (cond ((fx= r 0) 3233677311) ((fx= r 1) 2167144447) ((fx= r 2) 1666775295)
+               ((fx= r 3) 769049599)  ((fx= r 4) 1592448255) (t 3846012927)))
+        ((fx= w 3)
+         (cond ((fx= r 0) 1744028671) ((fx= r 1) 769049599)  ((fx= r 2) 347645695)
+               ((fx= r 3) 1004261631) ((fx= r 4) 2734522367) (t 2583094527)))
+        ((fx= w 4)
+         (cond ((fx= r 0) 4275807487) ((fx= r 1) 4121044479) ((fx= r 2) 3783553535)
+               ((fx= r 3) 769049599)  ((fx= r 4) 2167144447) (t 1592448255)))
+        (t
+         (cond ((fx= r 0) 3846012927) ((fx= r 1) 1592448255) ((fx= r 2) 347645695)
+               ((fx= r 3) 2167144447) ((fx= r 4) 4121044479) (t 2583094527))))))
+
+  (def world-gravity-scale ((wid i64)) -> f64
+    (let ((w (world-clamp-id wid)))
+      (cond
+        ((fx= w 0) 0.85)
+        ((fx= w 1) 1.00)
+        ((fx= w 2) 1.12)
+        ((fx= w 3) 0.92)
+        ((fx= w 4) 0.78)
+        (t 1.25))))
+
+  (def world-star-seed ((wid i64)) -> i64
+    (fx+ 1337001 (fx* (world-clamp-id wid) 7919))))
