@@ -221,8 +221,43 @@
                              "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\",\"meta\":{}}\n\n")
                       ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
                       (_ nil))
-                    "skip-json-nested handles nested {} ending at object boundary")))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f7b (+ f8 f9)))))))))))
+                    "skip-json-nested handles nested {} ending at object boundary"))
+         (f10 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":{],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested rejects mismatched {] delimiter"))
+         (f11 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[},\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested rejects mismatched [} delimiter"))
+         (f12 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":{\"a\":[1,[2,{}]],\"b\":[]},\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
+                       (_ nil))
+                     "skip-json-nested keeps nested arrays inside objects valid"))
+         (f13 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[1,{\"x\":[]},[[]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
+                       (_ nil))
+                     "skip-json-nested keeps a top-level array value valid"))
+         (f14 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncOp _ _ _ _ _ h) (equal h "ok"))
+                       (_ nil))
+                     "skip-json-nested accepts exactly 32 nested levels"))
+         (f15 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested fails closed at 33 nested levels"))
+         (f16 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"meta\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]],\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid _) t)
+                       (_ nil))
+                     "skip-json-nested fails closed at 61 nested levels (fixnum stack never wraps)")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f7b (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 f16))))))))))))))))))
 
 ;; Entry point invoked by run_touch_tests.aln --call main.
 (def main () -> i64 !io
