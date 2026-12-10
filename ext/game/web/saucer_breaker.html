@@ -137,6 +137,7 @@
     let savedSnapshot = null;
     let mutWorker = null;
     let mutReady = false;
+    let mutInitPromise = null;
     let mutActive = false;
     let mutReqId = 0;
     let pendingWorkerAgov = null;
@@ -159,27 +160,61 @@
 
     async function ensureMutatorWorker() {
       if (mutReady && mutWorker) return;
-      const resp = await fetch('../assets/alien_games_livec.wasm');
-      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading alien_games_livec.wasm`);
-      const livecBytes = await resp.arrayBuffer();
-      mutWorker = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Mutator worker init timeout')), 2000);
-        mutWorker.onmessage = (ev) => {
-          const m = ev.data || {};
-          if (m.type === 'init_ok') { clearTimeout(timer); mutReady = true; resolve(); }
-          else if (m.type === 'run_res') {
-            if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
-            mutBusy = false;
-            if (m.ok && m.agov) pendingWorkerAgov = new Uint8Array(m.agov);
-          } else if (m.type === 'error') {
-            if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
-            mutBusy = false;
-            agmpStatus.textContent = `Worker error: ${m.error}`;
-          }
-        };
-        mutWorker.postMessage({ type: 'init', id: ++mutReqId, livecBytes }, [livecBytes]);
-      });
+      if (mutInitPromise) return mutInitPromise;
+      mutInitPromise = (async () => {
+        if (mutWorker) { mutWorker.terminate(); mutWorker = null; }
+        const resp = await fetch('../assets/alien_games_livec.wasm');
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading alien_games_livec.wasm`);
+        const livecBytes = await resp.arrayBuffer();
+        const curWorker = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
+        mutWorker = curWorker;
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            if (mutWorker === curWorker) {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              curWorker.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Timeout';
+              agmpStatus.textContent = 'Mutator worker init exceeded 2000 ms; worker terminated.';
+            }
+            reject(new Error('Mutator worker init timeout'));
+          }, 2000);
+          curWorker.onerror = (e) => {
+            clearTimeout(timer);
+            if (mutWorker === curWorker) {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              curWorker.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Error';
+              agmpStatus.textContent = `Worker error: ${(e && e.message) || e}`;
+            }
+            reject(new Error((e && e.message) || 'worker error'));
+          };
+          curWorker.onmessage = (ev) => {
+            if (mutWorker !== curWorker) return;
+            const m = ev.data || {};
+            if (m.type === 'init_ok') { clearTimeout(timer); mutReady = true; resolve(); }
+            else if (m.type === 'run_res') {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              mutBusy = false;
+              if (mutActive && m.ok && m.agov) pendingWorkerAgov = new Uint8Array(m.agov);
+            } else if (m.type === 'error' && !mutReady) {
+              clearTimeout(timer);
+              curWorker.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Error';
+              agmpStatus.textContent = `Worker init error: ${m.error}`;
+              reject(new Error(String(m.error)));
+            } else if (m.type === 'error') {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              mutBusy = false;
+              agmpStatus.textContent = `Worker error: ${m.error}`;
+            }
+          };
+          curWorker.postMessage({ type: 'init', id: ++mutReqId, livecBytes }, [livecBytes]);
+        });
+      })().finally(() => { mutInitPromise = null; });
+      return mutInitPromise;
     }
 
     document.querySelectorAll('.agmp-preset').forEach((btn) => {
@@ -191,7 +226,9 @@
 
     document.getElementById('btn-agmp-stop').addEventListener('click', () => {
       mutActive = false;
+      mutBusy = false;
       pendingWorkerAgov = null;
+      if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
       agmpMs.textContent = 'Stopped';
       agmpStatus.textContent = 'Stopped live AGMP v1 per-frame mutator loop.';
     });
@@ -201,22 +238,39 @@
       try {
         await ensureMutatorWorker();
         const id = ++mutReqId;
+        const w = mutWorker;
         const res = await new Promise((resolve, reject) => {
-          const prev = mutWorker.onmessage;
+          const prev = w.onmessage;
+          const prevErr = w.onerror;
           const timer = setTimeout(() => {
-            mutWorker.terminate();
-            mutWorker = null; mutReady = false; mutActive = false;
+            if (mutWorker === w) {
+              if (mutRunTimer) { clearTimeout(mutRunTimer); mutRunTimer = null; }
+              w.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+            }
             reject(new Error('Watchdog 100 ms exceeded (worker cancelled)'));
           }, 100);
-          mutWorker.onmessage = (ev) => {
+          w.onerror = (e) => {
+            clearTimeout(timer);
+            if (prevErr) prevErr(e);
+            reject(new Error((e && e.message) || 'worker error'));
+          };
+          w.onmessage = (ev) => {
             const m = ev.data || {};
             if (m.type === 'compile_res' && m.id === id) {
               clearTimeout(timer);
-              mutWorker.onmessage = prev;
+              w.onmessage = prev;
+              w.onerror = prevErr;
               resolve(m);
+            } else if (m.type === 'error' && (m.id === id || m.id == null)) {
+              clearTimeout(timer);
+              w.onmessage = prev;
+              w.onerror = prevErr;
+              if (prev) prev(ev);
+              reject(new Error(String(m.error)));
             } else if (prev) prev(ev);
           };
-          mutWorker.postMessage({ type: 'compile', id, source: agmpSrc.value });
+          w.postMessage({ type: 'compile', id, source: agmpSrc.value });
         });
         if (!res.ok) {
           agmpMs.textContent = 'Rejected';
@@ -229,7 +283,7 @@
         const tel = host.readTelemetry();
         if (tel) dispatchWorkerRun(tel);
       } catch (err) {
-        agmpMs.textContent = 'Error';
+        agmpMs.textContent = /timeout/i.test(String(err)) ? 'Timeout' : 'Error';
         agmpStatus.textContent = String(err);
       }
     });
