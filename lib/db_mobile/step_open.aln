@@ -340,15 +340,30 @@
             ((res/Err e) (res/Err e))
             ((res/Ok eng1) (load-row-segs-loop eng1 (cdr segs) smap)))))))
 
-  ;; Verify every replayed frame opcode is valid/supported for this profile before replay (section 15.2).
-  (def- check-replay-opcodes ((profile i64) (frs (list rc/ReplayedFrame))) -> bool
+  ;; True iff a replayed ADML-OP-MIGRATE frame's schema is supported by profile (section 15.2).
+  (def- migrate-frame-supported-p ((profile i64) (rf rc/ReplayedFrame) (lmap (map str str))) -> bool
+    (if (fx>= profile (sc/PROFILE-CORE))
+      t
+      (let* ((f (rc/replayedframe-frame rf))
+             (raw (get lmap (rc/replayedframe-log-name rf)))
+             (pay (lg/adml-frame-payload raw f)))
+        (match (cd/admm-decode pay)
+          ((res/Err _) t)
+          ((res/Ok mp) (tables-supported-for-profile-p profile (cd/adscpayload-tables (cd/admmpayload-schema mp))))))))
+
+  ;; Verify every replayed frame opcode (and migrated schema) is valid/supported for this profile before replay.
+  (def- check-replay-opcodes ((profile i64) (frs (list rc/ReplayedFrame)) (lmap (map str str))) -> bool
     (if (null frs)
       t
-      (let ((op (lg/frame-opcode (rc/replayedframe-frame (car frs)))))
+      (let* ((rf (car frs))
+             (op (lg/frame-opcode (rc/replayedframe-frame rf))))
         (and (lg/adml-op-valid-p op)
              (or (fx>= profile (sc/PROFILE-CORE))
-                 (and (not (fx= op (lg/ADML-OP-GROUP))) (not (fx= op (lg/ADML-OP-SYNC-MERGE)))))
-             (check-replay-opcodes profile (cdr frs))))))
+                 (and (not (fx= op (lg/ADML-OP-GROUP)))
+                      (not (fx= op (lg/ADML-OP-SYNC-MERGE)))
+                      (or (not (fx= op (lg/ADML-OP-MIGRATE)))
+                          (migrate-frame-supported-p profile rf lmap))))
+             (check-replay-opcodes profile (cdr frs) lmap)))))
 
   ;; Apply replayed frames sequentially to an open-phase engine.
   (def- apply-replay-loop ((eng en/Engine) (frs (list rc/ReplayedFrame)) (lmap (map str str))
@@ -374,7 +389,7 @@
        (match (rc/replay-log-chain m0 lmap 1048576)
          ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
          ((res/Ok rep)
-          (if (not (check-replay-opcodes (ss/corestate-profile st) (rc/replayresult-frames rep)))
+          (if (not (check-replay-opcodes (ss/corestate-profile st) (rc/replayresult-frames rep) lmap))
             (ss/core-fail-out st (sc/STATUS-UNSUPPORTED-PROFILE) "adms: unsupported replay opcode")
             (match (build-log-sizes (sg/manifest-logs m0) lmap (map))
               ((res/Err re) (ss/core-fail-out st (sc/status-from-rec re) (rc/rec-err-msg re)))
