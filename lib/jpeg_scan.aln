@@ -144,16 +144,29 @@
                      (refill-slow data end (fx+ p2 1) (fxor (fxshl bb 8) 255) (fx+ bc 8))
                      (values (fx+ p2 1) bb bc m))))))))))
 
-  ;; SWAR 4-byte unmasked-buffer refill: masks stale high bits once, then loads 32 bits if no 0xFF byte is present.
+  ;; SWAR 6-byte (48-bit when bc <= 12) / 4-byte (32-bit) unmasked-buffer refill when no 0xFF byte is present.
   (def- jrefill-fast ((data str) (end i64) (pos i64) (bb i64) (bc i64)) -> (values i64 i64 i64 i64)
     (let ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1)))))
-      (if (fx<= (fx+ pos 4) end)
-        (let* ((be (bytes-u32be-at data pos))
-               (inv (fxxor be 4294967295)))
-          (if (fx= (fxand (fxand (fx- inv 16843009) be) 2155905152) 0)
-            (values (fx+ pos 4) (fxor (fxshl bm 32) be) (fx+ bc 32) 0)
-            (refill-slow data end pos bm bc)))
-        (refill-slow data end pos bm bc))))
+      (cond
+        ((and (fx<= bc 12) (fx<= (fx+ pos 6) end))
+         (let* ((be4 (bytes-u32be-at data pos))
+                (be2 (bytes-u16be-at data (fx+ pos 4)))
+                (inv4 (fxxor be4 4294967295))
+                (inv2 (fxxor be2 65535)))
+           (cond
+             ((and (fx= (fxand (fxand (fx- inv4 16843009) be4) 2155905152) 0)
+                   (fx= (fxand (fxand (fx- inv2 257) be2) 32896) 0))
+              (values (fx+ pos 6) (fxor (fxshl bm 48) (fxor (fxshl be4 16) be2)) (fx+ bc 48) 0))
+             ((fx= (fxand (fxand (fx- inv4 16843009) be4) 2155905152) 0)
+              (values (fx+ pos 4) (fxor (fxshl bm 32) be4) (fx+ bc 32) 0))
+             (t (refill-slow data end pos bm bc)))))
+        ((fx<= (fx+ pos 4) end)
+         (let* ((be (bytes-u32be-at data pos))
+                (inv (fxxor be 4294967295)))
+           (if (fx= (fxand (fxand (fx- inv 16843009) be) 2155905152) 0)
+             (values (fx+ pos 4) (fxor (fxshl bm 32) be) (fx+ bc 32) 0)
+             (refill-slow data end pos bm bc))))
+        (t (refill-slow data end pos bm bc)))))
 
   ;; Stores register bit-reader state (pos, masked bb, bc, mk) and error code err into st[0..3, 5].
   (def- save-bits-err ((st !i64-vec) (pos i64) (bb i64) (bc i64) (mk i64) (err i64)) -> !i64-vec
@@ -1105,7 +1118,7 @@
                        (i32-finish coef p1 m1 1)
                        (pac-first-sym data end ac-tab pm blk bx by rt bidx32 k se al (fxshr e2 5) p1 b1 (fx- c1 l2) m1 coef))))))))))))
 
-  ;; Direct in-place EOBRUN tail refinement with 2-coefficient zero-word skipping (halves i32-vec-ref calls on zero pairs).
+  ;; Direct in-place EOBRUN tail refinement with 2-coefficient zero-word skipping and zero redundant word re-reads.
   (def- pac-ref-tail ((data str) (end i64) (ac-tab i64-vec) (pm i64-vec) (blk i64) (bx i64) (by i64)
                       (rt i64) (bidx32 i64) (k i64) (se i64) (p1v i64)
                       (pos i64) (bb i64) (bc i64) (mk i64) (next-eb i64) (coef !i32-vec)) -> !i32-vec
@@ -1116,9 +1129,10 @@
         (if (fx= w 0)
           (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 (if (fx= (fxand k 1) 0) (fx+ k 2) (fx+ k 1))
                         se p1v pos bb bc mk next-eb coef)
-          (let ((c (if (fx= (fxand k 1) 0)
-                     (let ((u (fxand w 65535))) (if (fx>= u 32768) (fx- u 65536) u))
-                     (fxshr w 16))))
+          (let* ((even (fx= (fxand k 1) 0))
+                 (c (if even
+                      (let ((u (fxand w 65535))) (if (fx>= u 32768) (fx- u 65536) u))
+                      (fxshr w 16))))
             (if (fx= c 0)
               (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 (fx+ k 1) se p1v pos bb bc mk next-eb coef)
               (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
@@ -1129,7 +1143,12 @@
                          (bit (fxand (fxshr b1 c2) 1))
                          ((cf1 !i32-vec)
                           (if (fx= bit 1)
-                            (coef16-set coef bidx32 k (if (fx> c 0) (fx+ c p1v) (fx- c p1v)))
+                            (let ((nv (if (fx> c 0) (fx+ c p1v) (fx- c p1v))))
+                              (if even
+                                (i32-vec-set coef wi (fxor (fxand w -65536) (fxand nv 65535)))
+                                (let* ((u (fxand nv 65535))
+                                       (s (if (fx>= u 32768) (fx- u 65536) u)))
+                                  (i32-vec-set coef wi (fxor (fxshl s 16) (fxand w 65535))))))
                             coef)))
                     (pac-ref-tail data end ac-tab pm blk bx by rt bidx32 (fx+ k 1) se p1v p1 b1 c2 m1 next-eb cf1))))))))))
 
