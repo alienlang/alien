@@ -42,16 +42,9 @@
              ((d1 !u8-vec) (copy-span! dst dr src sr row-span)))
         (copy-strided-go! d1 doff dstride src soff sstride row-span (fx+ y 1) rows))))
 
-  ;; Swizzles one BGRA row of w pixels into RGBA in affine dst via u8-vec-u32-at + u8-vec-set-u32.
-  (def- swizzle-bgra-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (x i64) (w i64)) -> !u8-vec
-    (if (fx>= x w)
-      dst
-      (let* ((bx (fxshl x 2))
-             (px (u8-vec-u32-at src (fx+ soff bx)))
-             (sw (fxor (fxand px 4278255360)
-                       (fxor (fxshr (fxand px 16711680) 16) (fxshl (fxand px 255) 16))))
-             ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ doff bx) sw)))
-        (swizzle-bgra-row! d1 doff src soff (fx+ x 1) w))))
+  ;; Swizzles one BGRA row of w pixels into RGBA in affine dst via R4 u8-vec-swizzle4 (perm 2,1,0,3 = 1546).
+  (def- swizzle-bgra-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64)) -> !u8-vec
+    (u8-vec-swizzle4 dst doff src soff 1546 w))
 
   ;; Inner swizzle loop over validated spans.
   (def- swizzle-bgra-go! ((dst !u8-vec) (doff i64) (dstride i64)
@@ -61,7 +54,7 @@
       dst
       (let* ((sr (mg/plane-row-offset soff sstride y))
              (dr (mg/plane-row-offset doff dstride y))
-             ((d1 !u8-vec) (swizzle-bgra-row! dst dr src sr 0 w)))
+             ((d1 !u8-vec) (swizzle-bgra-row! dst dr src sr w)))
         (swizzle-bgra-go! d1 doff dstride src soff sstride w (fx+ y 1) h))))
 
   ;; Swizzles rows y..h-1 from strided BGRA8 src into packed RGBA8 affine dst (totality-guarded).
@@ -74,42 +67,33 @@
       dst
       (swizzle-bgra-go! dst doff dstride src soff sstride w y h)))
 
-  ;; Computes Q8 luminance (77*R + 150*G + 29*B + 128) >> 8 inline from 3 RGB bytes at src[off..off+3).
-  (defmacro luma-at (src off)
-    `(let ((s# ,src) (o# ,off))
-       (fxshr (fx+ (fx+ (fx+ (fx* 77 (u8-vec-ref s# o#)) (fx* 150 (u8-vec-ref s# (fx+ o# 1))))
-                        (fx* 29 (u8-vec-ref s# (fx+ o# 2))))
-                   128)
-              8)))
+  ;; Builds immutable 12-entry R4 macc spec for RGBA8->gray8: (77*R + 150*G + 29*B + 128) >> 8.
+  (def- make-gray-macc-spec ((w i64)) -> i64-vec
+    (let* (((s0 !i64-vec) (i64-vec-set (i64-vec-make 12 0) 0 3))
+           ((s1 !i64-vec) (i64-vec-set s0 1 w))
+           ((s2 !i64-vec) (i64-vec-set s1 2 77))
+           ((s3 !i64-vec) (i64-vec-set s2 3 150))
+           ((s4 !i64-vec) (i64-vec-set s3 4 29))
+           ((s5 !i64-vec) (i64-vec-set s4 6 4))
+           ((s6 !i64-vec) (i64-vec-set s5 7 4))
+           ((s7 !i64-vec) (i64-vec-set s6 8 4))
+           ((s8 !i64-vec) (i64-vec-set s7 10 128)))
+      (i64-vec-set s8 11 8)))
 
-  ;; Converts one straight RGBA8 row of w pixels to gray8 (4px/step via inline u8-vec-ref + u8-vec-set-u32).
-  (def- rgba-to-gray-row! ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (x i64) (w i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ x 4) w)
-       (let* ((si (fx+ soff (fxshl x 2)))
-              (l0 (luma-at src si))
-              (l1 (luma-at src (fx+ si 4)))
-              (l2 (luma-at src (fx+ si 8)))
-              (l3 (luma-at src (fx+ si 12)))
-              (out4 (fxor (fxor l0 (fxshl l1 8)) (fxor (fxshl l2 16) (fxshl l3 24))))
-              ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ doff x) out4)))
-         (rgba-to-gray-row! d1 doff src soff (fx+ x 4) w)))
-      ((fx< x w)
-       (let* ((lum (luma-at src (fx+ soff (fxshl x 2))))
-              ((d1 !u8-vec) (u8-vec-set dst (fx+ doff x) lum)))
-         (rgba-to-gray-row! d1 doff src soff (fx+ x 1) w)))
-      (t dst)))
-
-  ;; Inner rgba-to-gray row loop over validated spans.
-  (def- rgba-to-gray-go! ((dst !u8-vec) (doff i64) (dstride i64)
-                          (src u8-vec) (soff i64) (sstride i64)
-                          (w i64) (y i64) (h i64)) -> !u8-vec
+  ;; Converts rows y..h-1 of straight RGBA8 to gray8 reusing affine offs descriptor via R4 u8-vec-macc-u8.
+  (def- rgba-to-gray-row! ((dst !u8-vec) (doff i64) (dstride i64)
+                           (src u8-vec) (soff i64) (sstride i64)
+                           (offs !i64-vec) (spec i64-vec)
+                           (y i64) (h i64)) -> !u8-vec
     (if (fx>= y h)
       dst
       (let* ((sr (mg/plane-row-offset soff sstride y))
              (dr (mg/plane-row-offset doff dstride y))
-             ((d1 !u8-vec) (rgba-to-gray-row! dst dr src sr 0 w)))
-        (rgba-to-gray-go! d1 doff dstride src soff sstride w (fx+ y 1) h))))
+             ((o0 !i64-vec) (i64-vec-set offs 0 sr))
+             ((o1 !i64-vec) (i64-vec-set o0 1 (fx+ sr 1)))
+             ((o2 !i64-vec) (i64-vec-set o1 2 (fx+ sr 2)))
+             ((d1 !u8-vec) (u8-vec-macc-u8 dst dr src src src src o2 spec)))
+        (rgba-to-gray-row! d1 doff dstride src soff sstride o2 spec (fx+ y 1) h))))
 
   ;; Converts rows y..h-1 of strided RGBA8 src into packed gray8 affine dst (totality-guarded).
   (def rgba-to-gray-rows! ((dst !u8-vec) (doff i64) (dstride i64)
@@ -119,7 +103,9 @@
             (not (mg/plane-in-bounds? (u8-vec-len src) soff h sstride (fxshl w 2) 8589934592))
             (not (mg/plane-in-bounds? (u8-vec-len dst) doff h dstride w 8589934592)))
       dst
-      (rgba-to-gray-go! dst doff dstride src soff sstride w y h)))
+      (let (((offs !i64-vec) (i64-vec-make 4 0))
+            (spec (make-gray-macc-spec w)))
+        (rgba-to-gray-row! dst doff dstride src soff sstride offs spec y h))))
 
   ;; Converts a validated straight-alpha rgba8 Frame into a gray8 Frame under limits.
   (def rgba-to-gray-frame ((src mf/Frame) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
