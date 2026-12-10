@@ -153,6 +153,7 @@ typedef struct {
     int snap_stall_pre_linkat_ms;
     int snap_stall_post_load_ms;
     _Atomic uint32_t snap_post_load_hits;
+    uint32_t snap_job_post_load_target;
 } InteractiveState;
 
 typedef struct {
