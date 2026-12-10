@@ -169,12 +169,13 @@
                       (res/Ok hreq)))))))))))))
 
   ;; Full 3-phase blind HTTPS/API injection over injected VaultTlsPort:
+  ;; tx-chunk-fn: live Phase-3 callback (fn (vb/VaultBroker i64) bool) evaluated with exact (len final-wire)!
   ;; tls-send-fn: (fn (str) (res/Result (pair i64 str) abi/VaultCommittedErr))
   (def vlt-net-blind-request ((b vb/VaultBroker) (lease-id i64) (caller-dom i64)
                               (req VaultNetReq) (backend-kind i64) (tls-mode i64)
                               (sni-ok i64) (dial-ok i64) (sess-ok i64) (redir-hop i64)
                               (sink-ep i64) (live-sink-ep i64) (now-ms i64)
-                              (tx-chunk-ok bool)
+                              (tx-chunk-fn (fn (vb/VaultBroker i64) bool))
                               (mid-b-fn (fn (vb/VaultBroker) vb/VaultBroker))
                               (tls-send-fn (fn (str) (res/Result (pair i64 str) abi/VaultCommittedErr)))
                               (rng (fn (i64 str) (res/Result str str))))
@@ -193,22 +194,25 @@
            ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_NOENT" e nil))))
            ((res/Ok re)
             (net-run-phases b l (car re) (cdr re) caller-dom req tls-mode sni-ok dial-ok
-                            sess-ok redir-hop sink-ep live-sink-ep now-ms tx-chunk-ok
+                            sess-ok redir-hop sink-ep live-sink-ep now-ms tx-chunk-fn
                             mid-b-fn tls-send-fn rng)))))))
 
-  ;; Phase 1 (Root 13) -> Phase 2 (vaultd + http1_codec) -> Phase 3 (os-net-tx-chunk-ok + Root 17 -> TLS write).
+  ;; Phase 1 (Root 13) -> Phase 2 (vaultd + http1_codec) -> Phase 3 (live os-net-tx-chunk-ok + Root 17 -> TLS write).
   (def- net-run-phases ((b vb/VaultBroker) (l vl/VaultAuthLease)
                         (rec abi/VaultWireRecord) (ent abi/VaultPlainEntry)
                         (caller-dom i64) (req VaultNetReq) (tls-mode i64)
                         (sni-ok i64) (dial-ok i64) (sess-ok i64) (redir-hop i64)
-                        (sink-ep i64) (live-sink-ep i64) (now-ms i64) (tx-chunk-ok bool)
+                        (sink-ep i64) (live-sink-ep i64) (now-ms i64)
+                        (tx-chunk-fn (fn (vb/VaultBroker i64) bool))
                         (mid-b-fn (fn (vb/VaultBroker) vb/VaultBroker))
                         (tls-send-fn (fn (str) (res/Result (pair i64 str) abi/VaultCommittedErr)))
                         (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair vb/VaultBroker VaultNetBlindOut) (pair vb/VaultBroker abi/VaultCommittedErr))
     (let* ((k0 (vb/vaultbroker-kernel b))
            (pol (vl/vaultkernel-policy k0))
-           (dev-lb (not (fx= (fxand (abi/vaultpolicy-flags pol) (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0)))
+           (pf (abi/vaultpolicy-flags pol))
+           (dev-lb (not (fx= (fxand pf (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0)))
+           (allow-q (not (fx= (fxand pf (abi/AOSVP1-FLAG-ALLOW-GET-QUERY)) 0)))
            (mbit (vlt-net-method-bit (vaultnetreq-method req)))
            (po (abi/vlt-origin-parse (vaultnetreq-origin-str req) dev-lb))
            (pe (abi/vlt-origin-parse (abi/vaultplainentry-target ent) dev-lb))
@@ -219,69 +223,85 @@
                       1 0))
            (meth-ok (if (and (fx> mbit 0) (not (fx= (fxand (vl/vaultauthlease-method-mask l) mbit) 0))) 1 0))
            (hdrs-ok (if (vlt-net-caller-headers-safe-p (vaultnetreq-caller-headers req)) 1 0)))
-      ;; Phase 1: Root 13 reserve & burn 1 use
-      (match (vl/vlt-k-phase1-reserve-net
-               k0 (vl/vaultauthlease-lease-id l) caller-dom
-               (abi/vaultwirerecord-entry-id rec) (abi/vaultwirerecord-policy-ver rec)
-               now-ms sink-ep tls-mode sni-ok dial-ok sess-ok redir-hop
-               (vaultnetreq-max-redirects req) org-ok path-ok meth-ok hdrs-ok 1)
-        ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" e nil))))
-        ((res/Ok kp)
-         (let* ((k1 (car kp)) (pt (cdr kp))
-                (b1 (vb/make-vaultbroker k1 (vb/vaultbroker-backend b) (vb/vaultbroker-session b)
-                                         (vb/vaultbroker-store-busy b) (vb/vaultbroker-last-wipe-acked b))))
-           ;; Phase 2: decrypt secret in dom = 18 & serialize finalized HTTP/1.1 wire unit!
-           (match (vb/vlt-b-phase2-stage b1 pt 0 0 "" "" "" "" nil rng)
-             ((res/Err e) (res/Err (cons b1 (abi/make-vaultcommittederr "ERR_STATE" e nil))))
-             ((res/Ok bs)
-              (let ((b2 (mid-b-fn (car bs)))
-                    (staged-sec (cdr bs)))
-                (match (vlt-net-build-blind-wire req ent pol (vl/vaultstagedpayload-bytes staged-sec))
-                  ((res/Err e) (res/Err (cons b2 (abi/make-vaultcommittederr "ERR_PERM" e nil))))
-                  ((res/Ok hreq)
-                   (if (not tx-chunk-ok)
-                     (res/Err (cons b2 (abi/make-vaultcommittederr "ERR_REVOKED"
-                                         "Phase-3 os-net-tx-chunk-ok revoked before TLS write" nil)))
+      ;; Pre-validate query & framing shape BEFORE Phase-1 debit so bad agent requests don't burn uses or leak tokens!
+      (if (not (abi/vlt-query-valid-p (vaultnetreq-query req) allow-q mbit))
+        (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" "query disallowed by AOSVP1 policy" nil)))
+        ;; Phase 1: Root 13 reserve & burn 1 use
+        (match (vl/vlt-k-phase1-reserve-net
+                 k0 (vl/vaultauthlease-lease-id l) caller-dom
+                 (abi/vaultwirerecord-entry-id rec) (abi/vaultwirerecord-policy-ver rec)
+                 now-ms sink-ep tls-mode sni-ok dial-ok sess-ok redir-hop
+                 (vaultnetreq-max-redirects req) org-ok path-ok meth-ok hdrs-ok 1)
+          ((res/Err e) (res/Err (cons b (abi/make-vaultcommittederr "ERR_PERM" e nil))))
+          ((res/Ok kp)
+           (let* ((k1 (car kp)) (pt (cdr kp))
+                  (pub-id (vl/vaultpublishtoken-pub-id pt))
+                  (b1 (vb/make-vaultbroker k1 (vb/vaultbroker-backend b) (vb/vaultbroker-session b)
+                                           (vb/vaultbroker-store-busy b) (vb/vaultbroker-last-wipe-acked b)))
+                  (cancel-b (lambda ((bx vb/VaultBroker) (code str) (msg str))
+                              (let ((kc (vl/vlt-k-cancel-pub (vb/vaultbroker-kernel bx) pub-id now-ms)))
+                                (res/Err (cons (vb/make-vaultbroker kc (vb/vaultbroker-backend bx)
+                                                                    (vb/vaultbroker-session bx)
+                                                                    (vb/vaultbroker-store-busy bx)
+                                                                    (vb/vaultbroker-last-wipe-acked bx))
+                                               (abi/make-vaultcommittederr code msg nil)))))))
+             ;; Phase 2: decrypt secret in dom = 18 & serialize finalized HTTP/1.1 wire unit!
+             (match (vb/vlt-b-phase2-stage b1 pt 0 0 "" "" "" "" nil rng)
+               ((res/Err be-err) (cancel-b (car be-err) "ERR_STATE" (cdr be-err)))
+               ((res/Ok bs)
+                (let ((b2 (mid-b-fn (car bs)))
+                      (staged-sec (cdr bs)))
+                  (match (vlt-net-build-blind-wire req ent pol (vl/vaultstagedpayload-bytes staged-sec))
+                    ((res/Err e) (cancel-b b2 "ERR_PERM" e))
+                    ((res/Ok hreq)
                      (let* ((wire (h1/http1codecrequest-raw hreq))
-                            (wire-staged (vl/make-vaultstagedpayload
-                                           (vl/vaultpublishtoken-pub-id pt)
-                                           (abi/vaultwirerecord-entry-id rec)
-                                           (abi/vaultwirerecord-policy-ver rec)
-                                           (ui/VLT-AUTH-HTTP-HEADER)
-                                           (cr/sha256 wire) wire))
-                            (live-pver (let ((s2 (vb/vaultbroker-session b2)))
-                                         (if (null s2) 0
-                                           (match (vs/vlt-store-open-entry s2 (abi/vaultwirerecord-entry-id rec))
-                                             ((res/Err _e) 0)
-                                             ((res/Ok r2) (abi/vaultwirerecord-policy-ver (car r2))))))))
-                       ;; Phase 3: Root 17 cut immediately before single TLS plaintext write!
-                       (match (vl/vlt-k-phase3-publish-commit
-                                (vb/vaultbroker-kernel b2) (vl/vaultpublishtoken-pub-id pt)
-                                wire-staged now-ms (abi/vaultwirerecord-entry-id rec) live-pver
-                                (ui/VLT-DOM-KERNEL) 1 live-sink-ep 0 (ui/VLT-AUTH-HTTP-HEADER))
-                         ((res/Err ke)
-                          (res/Err (cons (vb/make-vaultbroker (car ke) (vb/vaultbroker-backend b2)
-                                                              (vb/vaultbroker-session b2)
-                                                              (vb/vaultbroker-store-busy b2)
-                                                              (vb/vaultbroker-last-wipe-acked b2)) (cdr ke))))
-                         ((res/Ok kb)
-                          (let ((k3 (car kb)) (final-wire (cdr kb)))
-                            (match (tls-send-fn final-wire)
-                              ((res/Err cerr)
-                               (res/Err (cons (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2)
-                                                                   (vb/vaultbroker-session b2)
-                                                                   (vb/vaultbroker-store-busy b2)
-                                                                   (vb/vaultbroker-last-wipe-acked b2)) cerr)))
-                              ((res/Ok resp)
-                               (let* ((l-after (vl/vlt-k-find-lease k3 (vl/vaultauthlease-lease-id l)))
-                                      (rem (if (null l-after) 0
-                                             (fx- (vl/vaultauthlease-max-uses l-after)
-                                                  (vl/vaultauthlease-used-count l-after))))
-                                      (out (make-vaultnetblindout "INJECTED_BLIND" rem (len final-wire)
-                                                                  (car resp) (cdr resp))))
-                                 (res/Ok (cons (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2)
-                                                                    (vb/vaultbroker-session b2)
-                                                                    (vb/vaultbroker-store-busy b2)
-                                                                    (vb/vaultbroker-last-wipe-acked b2))
-                                               out))))))))))))))))))))
+                            (wlen (len wire)))
+                       ;; Phase 3 live tx-chunk-ok check against EXACT (len final-wire) AFTER mid-b-fn!
+                       (if (not (tx-chunk-fn b2 wlen))
+                         (cancel-b b2 "ERR_REVOKED" "Phase-3 os-net-tx-chunk-ok revoked or quota exceeded before TLS write")
+                         (let ((wsha (cr/sha256 wire)))
+                           (match (vl/vlt-k-rebind-net-custody
+                                    (vb/vaultbroker-kernel b2) pub-id
+                                    (vl/vaultstagedpayload-payload-sha256 staged-sec) wsha)
+                             ((res/Err e) (cancel-b b2 "ERR_STATE" e))
+                             ((res/Ok k2c)
+                              (let* ((wire-staged (vl/make-vaultstagedpayload
+                                                    pub-id (abi/vaultwirerecord-entry-id rec)
+                                                    (abi/vaultwirerecord-policy-ver rec)
+                                                    (ui/VLT-AUTH-HTTP-HEADER) wsha wire))
+                                     (live-pver (let ((s2 (vb/vaultbroker-session b2)))
+                                                  (if (null s2) 0
+                                                    (match (vs/vlt-store-open-entry s2 (abi/vaultwirerecord-entry-id rec))
+                                                      ((res/Err _e) 0)
+                                                      ((res/Ok r2) (abi/vaultwirerecord-policy-ver (car r2))))))))
+                                ;; Phase 3: Root 17 cut immediately before single TLS plaintext write!
+                                (match (vl/vlt-k-phase3-publish-commit
+                                         k2c pub-id caller-dom wire-staged now-ms
+                                         (abi/vaultwirerecord-entry-id rec) live-pver
+                                         (ui/VLT-DOM-KERNEL) 1 live-sink-ep 0 (ui/VLT-AUTH-HTTP-HEADER))
+                                  ((res/Err ke)
+                                   (res/Err (cons (vb/make-vaultbroker (car ke) (vb/vaultbroker-backend b2)
+                                                                       (vb/vaultbroker-session b2)
+                                                                       (vb/vaultbroker-store-busy b2)
+                                                                       (vb/vaultbroker-last-wipe-acked b2)) (cdr ke))))
+                                  ((res/Ok kb)
+                                   (let ((k3 (car kb)) (final-wire (cdr kb)))
+                                     (match (tls-send-fn final-wire)
+                                       ((res/Err cerr)
+                                        (res/Err (cons (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2)
+                                                                            (vb/vaultbroker-session b2)
+                                                                            (vb/vaultbroker-store-busy b2)
+                                                                            (vb/vaultbroker-last-wipe-acked b2)) cerr)))
+                                       ((res/Ok resp)
+                                        (let* ((l-after (vl/vlt-k-find-lease k3 (vl/vaultauthlease-lease-id l)))
+                                               (rem (if (null l-after) 0
+                                                      (fx- (vl/vaultauthlease-max-uses l-after)
+                                                           (vl/vaultauthlease-used-count l-after))))
+                                               (out (make-vaultnetblindout "INJECTED_BLIND" rem (len final-wire)
+                                                                           (car resp) (cdr resp))))
+                                          (res/Ok (cons (vb/make-vaultbroker k3 (vb/vaultbroker-backend b2)
+                                                                             (vb/vaultbroker-session b2)
+                                                                             (vb/vaultbroker-store-busy b2)
+                                                                             (vb/vaultbroker-last-wipe-acked b2))
+                                                        out)))))))))))))))))))))))))
 )
