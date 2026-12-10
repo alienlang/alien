@@ -513,6 +513,8 @@
           ((not (and (mapp tc) (stringp (jget tc "cc")) (stringp (jget tc "c_flags")) (stringp (jget tc "alien_flags")))) "results.json lacks the toolchain")
           ((not (and (mapp as) (all-keys as (list "alien" "libpng" "wuffs" "libwebp" "libwebp-p0" "libwebp-p6" "libyuv-reused" "libyuv-fresh"))))
            "results.json lacks an arm's settings")
+          ((and (has-arm-in-rows (jget doc "rows") 0 "alien-p6") (not (and (stringp (jget as "alien-p6")) (fx> (len (str (jget as "alien-p6"))) 0))))
+           "results.json lacks alien-p6 arm settings")
           ((not (and (stringp (jget (jget doc "source") "lib_tree")) (stringp (jget (jget doc "source") "bench_media_tree")))) "results.json lacks the source trees")
           ((not (and (mapp (jget o "binding")) (all-strings (jget o "binding") (list "plain_stamp" "san_stamp" "fault_stamp" "libyuv_stamp"))))
            "results.json lacks the dependency stamps")
@@ -785,6 +787,19 @@
          (groups-clean gs (fx+ i 1)))
         (t nil)))
 
+;; True iff any row in rows contains arm name k.
+(def- has-arm-in-rows ((rows any) (i i64) (k str)) -> bool
+  (cond
+    ((or (not (vecp rows)) (fx>= i (vec-len rows))) nil)
+    ((let ((arms (jget (vec-ref rows i) "arms"))) (and (mapp arms) (has arms k))) t)
+    (t (has-arm-in-rows rows (fx+ i 1) k))))
+
+;; True iff row arms match expected arms (allowing optional alien-p6 on vp8l-encode/* rows).
+(def- row-arms-match ((id str) (got (list str)) (exp (list str))) -> bool
+  (let ((sg (s/sort-strings got)))
+    (or (equal sg (s/sort-strings exp))
+        (and (s/starts-with id "vp8l-encode/") (equal sg (s/sort-strings (cons "alien-p6" exp)))))))
+
 ;; Checks that the results rows are exactly the frozen scored rows, in order, each with both parity records, one load
 ;; per round, and complete arm statistics.
 (def- validate-rows ((rows (vec any)) (i i64) (exp (list (list str))) (rounds i64)) -> str
@@ -795,9 +810,9 @@
         ((not (equal (jget r "id") (car (car exp)))) (cat "row " (str i) " is " (str (jget r "id")) ", expected " (car (car exp))))
         ((not (and (vecp par) (vec-has par "identical (plain)") (vec-has par "identical (sanitized)"))) (cat (car (car exp)) " lacks plain and sanitized parity"))
         ((not (and (vecp ls) (fx= (vec-len ls) rounds))) (cat (car (car exp)) " does not record one load per round"))
-        ((not (and (mapp (jget r "arms")) (equal (s/sort-strings (map-keys (jget r "arms"))) (s/sort-strings (cdr (car exp))))))
+        ((not (and (mapp (jget r "arms")) (row-arms-match (car (car exp)) (map-keys (jget r "arms")) (cdr (car exp)))))
          (cat (car (car exp)) " does not have exactly its expected arms"))
-        (t (let ((bad (validate-arms r (cdr (car exp)) rounds)))
+        (t (let ((bad (validate-arms r (map-keys (jget r "arms")) rounds)))
              (if (fx> (len bad) 0) bad (validate-rows rows (fx+ i 1) (cdr exp) rounds))))))))
 
 ;; "" when every arm's output size is bound to independent evidence, else the first problem: a decode arm's output is

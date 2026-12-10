@@ -63,6 +63,7 @@
 (def- arm-settings () -> (map str any)
   (settings-map
     (list (list "alien" "-O2; png-decode-image, png-encode (zlib level 6, adaptive filters), webp-lossless-decode, webp-lossless-encode")
+          (list "alien-p6" "-O2; webp-lossless-encode-with-opts (preset 6, exact = t)")
           (list "libpng" "1.6.59 + zlib 1.3.1, -O3; expand to Alien's layout; level 6, default adaptive filters")
           (list "wuffs" "0.4.0-alpha.12, -O3; 8-bit gray, RGB, RGBA, or palette to Alien's layout")
           (list "libwebp" "1.6.0, -O3; WebPGetFeatures + allocating WebPDecode (MODE_RGBA)")
@@ -906,8 +907,8 @@
 (def- encode-sizes ((tmp str) (g str)) -> str !fs-ro
   (cond ((equal g "png-encode") (cat "alien=" (str (sh/file-size (sh/path-join tmp "ea.png"))) ",libpng=" (str (sh/file-size (sh/path-join tmp "ec.png")))))
         ((equal g "vp8l-encode")
-         (cat "alien=" (str (sh/file-size (sh/path-join tmp "va.webp"))) ",libwebp-p0=" (str (sh/file-size (sh/path-join tmp "v0.webp")))
-              ",libwebp-p6=" (str (sh/file-size (sh/path-join tmp "v6.webp")))))
+         (cat "alien=" (str (sh/file-size (sh/path-join tmp "va.webp"))) ",alien-p6=" (str (sh/file-size (sh/path-join tmp "va6.webp")))
+              ",libwebp-p0=" (str (sh/file-size (sh/path-join tmp "v0.webp"))) ",libwebp-p6=" (str (sh/file-size (sh/path-join tmp "v6.webp")))))
         (t "")))
 
 ;; The (row-id sizes) records of the encode rows, after requiring the plain and sanitized parity passes to have
@@ -1696,6 +1697,9 @@
          (sizes (encode-records pnotes snotes nil))
          (notes (append pnotes snotes))
          (_ (print (cat "[PASS] scored parity: 18 rows identical (bytes and geometry) with the plain and the sanitized C arms")))
+         (w9o (build-alien t0 "bench/media/w9_holdout_oracle.aln" (sh/path-join bin "w9_holdout_oracle")))
+         (_ (cstep (list w9o "--call" "main" "--args" (str (list "run" (sh/path-join dir "w9_holdout") (arms-c plain) (arms-c san))))))
+         (w9cov (j/decode (read-file (sh/path-join dir "w9_holdout/w9_holdout_coverage.json"))))
          (labels (check-vp8l-labels t0 (obins-oracle ob) dir))
          (yuvg (check-yuv-golden t0 (arms-yuv plain) dir))
          (vflags (vp8l-flags t0 (obins-oracle ob) dir (in-dir fx (list "photo1080_ll.webp" "sticker1024_ll.webp" "ui840_ll.webp") nil)))
@@ -1705,9 +1709,8 @@
          (_ (produce (list (arms-c plain) "mkflat" flat) (list flat)))
          (tel (telemetry (arms-alien plain) (telemetry-inputs root fx dir ml flat scratch) nil))
          (_ (print (cat "[PASS] memory telemetry: " (str (length tel)) " inputs (telemetry only, no memory-based rejection)")))
-         (doc (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
-                             "encode_output_bytes" (apply vec sizes))
-                        "libyuv_golden" yuvg)
+         (doc (put (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
+                                  "encode_output_bytes" (apply vec sizes)) "w9_holdout_coverage" w9cov) "libyuv_golden" yuvg)
                    "artifacts"
                    (artifacts-json dir (list "fault_tests" "fault_asan" "oracle_fault")
                                    (artifacts-json bin (list "alien_arm" "media_arms" "media_arms_san" "wuffs_arm" "wuffs_arm_san" "yuv_arm" "oracle"
