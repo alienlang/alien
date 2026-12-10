@@ -2001,6 +2001,7 @@ private func xaBeA64PeepMidCanCrossP(_ mem: Any?, _ mid: Any?) -> Any? {
             let ld0 = nth(1, mem)
             let rt0 = nth(2, mem)
             return (((o0 + sz0) <= mo || (mo + mw) <= o0) &&
+                (!(ld0 != nil) || !(k0 == "x") || !(rt0 == 29)) &&
                 (!(mld != nil) || !(mk == "x") || (!(mr1 == 29) && !(mr2 == 29))) &&
                 (!(k0 == mk) ||
                     (ld0 != nil ? (!(rt0 == mr1) && !(rt0 == mr2)) : (!(mld != nil) || (!(rt0 == mr1) && !(rt0 == mr2))))))
@@ -2325,15 +2326,28 @@ private func xaBeA64PeepFpinitCrossP(_ ins: Any?, _ off: Any?) -> Any? {
         return (nth(3, ins) == 29 &&
             ({
                 let o = nth(4, ins) * 8
-                return (!(o == off) && !((o + 8) == off))
+                return ((o + 16) <= off || (off + 8) <= o)
             }()))
-    } else if (op == "stur-x" || op == "str-x" || op == "ldur-x" || op == "ldr-x") {
-        return (nth(2, ins) == 29 && !(nth(3, ins) == off))
+    } else if (op == "stur-x" || op == "str-x") {
+        return (nth(2, ins) == 29 &&
+            ({
+                let o = nth(3, ins)
+                return ((o + 8) <= off || (off + 8) <= o)
+            }()))
+    } else if (op == "ldur-x" || op == "ldr-x") {
+        return (nth(2, ins) == 29 &&
+            !(nth(1, ins) == 29) &&
+            ({
+                let o = nth(3, ins)
+                return ((o + 8) <= off || (off + 8) <= o)
+            }()))
     } else if op == "ldp-off" {
         return (nth(3, ins) == 29 &&
+            !(nth(1, ins) == 29) &&
+            !(nth(2, ins) == 29) &&
             ({
                 let o = nth(4, ins) * 8
-                return (!(o == off) && !((o + 8) == off))
+                return ((o + 16) <= off || (off + 8) <= o)
             }()))
     } else if xaBeA64PeepPureRegMidP(ins) != nil {
         return !(nth(1, ins) == 29)

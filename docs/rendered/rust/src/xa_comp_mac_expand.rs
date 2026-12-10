@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3708,14 +3708,27 @@ fn xa_fev_parse_hparams(ps: Val, nacc: Val, tacc: Val) -> Val {
         None
     } else {
         let p = head(ps);
-        if (symbolp(p) && (!p.is_none()) && (!(string_downcase(p.to_string()) == "&rest"))) {
-            xa_fev_parse_hparams(tail(ps), cons(string_downcase(p.to_string()), nacc), cons(None, tacc))
-        } else if (pairp(p) && (xa_fev_plen(p, 0) == 2) && symbolp(head(p)) && (!head(p).is_none())) {
-            let ty = xa_fev_scalar_ty(nth(1, p));
-            if ty.is_none() {
+        if (symbolp(p) &&
+            (!p.is_none()) &&
+            (!(al_eq(p, true))) &&
+            (!(string_downcase(p.to_string()) == "&rest"))) {
+            let bn = string_downcase(p.to_string());
+            if al_truthy(&(xa_chk_bad_bind_p(bn, None))) {
                 None
             } else {
-                xa_fev_parse_hparams(tail(ps), cons(string_downcase(head(p).to_string()), nacc), cons(ty, tacc))
+                xa_fev_parse_hparams(tail(ps), cons(bn, nacc), cons(None, tacc))
+            }
+        } else if (pairp(p) &&
+            (xa_fev_plen(p, 0) == 2) &&
+            symbolp(head(p)) &&
+            (!head(p).is_none()) &&
+            (!(al_eq(head(p), true)))) {
+            let bn = string_downcase(head(p).to_string());
+            let ty = xa_fev_scalar_ty(nth(1, p));
+            if (ty.is_none() || al_truthy(&(xa_chk_bad_bind_p(bn, None)))) {
+                None
+            } else {
+                xa_fev_parse_hparams(tail(ps), cons(bn, nacc), cons(ty, tacc))
             }
         } else {
             None
@@ -3867,6 +3880,8 @@ fn xa_fev_ty_compat_p(act: Val, exp: Val) -> Val {
         true
     } else if ((act == "nil") && ((exp == "bool") || (exp == "list"))) {
         true
+    } else if ((act == "pair") && (exp == "list")) {
+        true
     } else {
         None
     }
@@ -3881,12 +3896,26 @@ fn xa_fev_ty_join(t1: Val, t2: Val) -> Val {
         t1
     } else if (t1 == t2) {
         t1
+    } else if ((t1 == "unk") || (t2 == "unk")) {
+        "unk"
+    } else if (((t1 == "pair") || (t1 == "list")) && ((t2 == "pair") || (t2 == "list"))) {
+        "list"
     } else if ((t1 == "nil") && ((t2 == "bool") || (t2 == "list"))) {
         t2
     } else if ((t2 == "nil") && ((t1 == "bool") || (t1 == "list"))) {
         t1
     } else {
         "any"
+    }
+}
+
+/// Join a list of branch static types conservatively into `acc`.
+// local
+fn xa_fev_ty_join_all(ts: Val, acc: Val) -> Val {
+    if ts.is_none() {
+        acc
+    } else {
+        xa_fev_ty_join_all(tail(ts), xa_fev_ty_join(acc, head(ts)))
     }
 }
 
@@ -3963,6 +3992,8 @@ fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
         if al_truthy(&(xa_fev_ty_compat_p(nth(1, atys), "i64"))) {
             if (head(atys) == "str") {
                 "i64"
+            } else if (head(atys) == "unk") {
+                "unk"
             } else {
                 "any"
             }
@@ -4026,6 +4057,8 @@ fn xa_fev_bi_tchk(hn: Val, atys: Val) -> Val {
         }
     } else if al_truthy(&(xa_str_in(hn, "list", "reverse"))) {
         "list"
+    } else if (hn == "cons") {
+        "pair"
     } else {
         "any"
     }
@@ -4040,9 +4073,18 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
     } else if al_eq(e, true) {
         xa_fev_tchk_co("bool", fn_map, req, kstk)
     } else if f64p(e) {
-        xa_fev_tchk_co("any", fn_map, req, kstk)
+        xa_fev_tchk_co("f64", fn_map, req, kstk)
     } else if numberp(e) {
-        xa_fev_tchk_co("i64", fn_map, req, kstk)
+        xa_fev_tchk_co({
+            let d = xa_typ_int_lit_type(e);
+            if (d == 1) {
+                "i64"
+            } else if (d == 0) {
+                "any"
+            } else {
+                "int"
+            }
+        }, fn_map, req, kstk)
     } else if stringp(e) {
         xa_fev_tchk_co("str", fn_map, req, kstk)
     } else if symbolp(e) {
@@ -4059,7 +4101,16 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
         let args = tail(e);
         if (hn == "quote") {
             let q = head(args);
-            xa_fev_tchk_co((if q.is_none() { "nil" } else { (if al_eq(q, true) { "bool" } else { (if symbolp(q) { "sym" } else { (if stringp(q) { "str" } else { (if f64p(q) { "any" } else { (if numberp(q) { "i64" } else { (if pairp(q) { "list" } else { "any" }) }) }) }) }) }) }), fn_map, req, kstk)
+            xa_fev_tchk_co((if q.is_none() { "nil" } else { (if al_eq(q, true) { "bool" } else { (if symbolp(q) { "sym" } else { (if stringp(q) { "str" } else { (if f64p(q) { "f64" } else { (if numberp(q) { {
+                let d = xa_typ_int_lit_type(q);
+                if (d == 1) {
+                    "i64"
+                } else if (d == 0) {
+                    "any"
+                } else {
+                    "int"
+                }
+            } } else { (if pairp(q) { "list" } else { "any" }) }) }) }) }) }) }), fn_map, req, kstk)
         } else if (hn == "if") {
             xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons(
                 vec![0, nth(1, args), (if pairp(tail(tail(args))) { nth(2, args) } else { None }), tenv, req],
@@ -4071,7 +4122,7 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
             if args.is_none() {
                 xa_fev_tchk_co("bool", fn_map, req, kstk)
             } else {
-                xa_fev_tchk_list(args, tenv, fn_map, cons(vec![7, req], kstk))
+                xa_fev_tchk_list(args, tenv, fn_map, cons(vec![7, (hn == "or"), req], kstk))
             }
         } else if ((hn == "let") || (hn == "let*")) {
             let bs = head(args);
@@ -4097,7 +4148,7 @@ fn xa_fev_tchk_ev(e: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
             if args.is_none() {
                 xa_fev_tchk_co("nil", fn_map, req, kstk)
             } else {
-                xa_fev_tchk_cond(args, "bot", tenv, fn_map, req, kstk)
+                xa_fev_tchk_cond(args, "bot", None, tenv, fn_map, req, kstk)
             }
         } else if (hn == "case") {
             xa_fev_tchk_ev(head(args), tenv, fn_map, None, cons(vec![4, tail(args), tenv, req], kstk))
@@ -4131,30 +4182,68 @@ fn xa_fev_tchk_list(xs: Val, tenv: Val, fn_map: Val, kstk: Val) -> Val {
     }
 }
 
-/// Type-check `cond` clauses, checking each clause body against `req`.
+/// Type-check `cond` clauses, checking each clause body against `req` and accounting for implicit nil fallthrough.
 // local
-fn xa_fev_tchk_cond(cls: Val, acc_ty: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
+fn xa_fev_tchk_cond(cls: Val, acc_ty: Val, has_def: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
     if cls.is_none() {
-        xa_fev_tchk_co((if (acc_ty == "bot") { "nil" } else { acc_ty }), fn_map, req, kstk)
+        if ((!al_truthy(&(has_def))) &&
+            (!req.is_none()) &&
+            (!(al_truthy(&(xa_fev_ty_compat_p("nil", req)))))) {
+            None
+        } else {
+            xa_fev_tchk_co(if al_truthy(&(has_def)) {
+                (if (acc_ty == "bot") { "nil" } else { acc_ty })
+            } else {
+                xa_fev_ty_join(acc_ty, "nil")
+            }, fn_map, req, kstk)
+        }
     } else {
         let cl = head(cls);
         let ct = head(cl);
         let cb = tail(cl);
         if (symbolp(ct) && (string_downcase(ct.to_string()) == "else") && (!tenv.contains_key("else"))) {
-            xa_fev_tchk_seq(cb, tenv, fn_map, req, cons(vec![3, tail(cls), acc_ty, tenv, req], kstk))
+            xa_fev_tchk_seq(cb, tenv, fn_map, req, cons(vec![3, tail(cls), acc_ty, true, tenv, req], kstk))
         } else {
-            xa_fev_tchk_ev(ct, tenv, fn_map, None, cons(vec![9, cb, tail(cls), acc_ty, tenv, req], kstk))
+            xa_fev_tchk_ev(ct, tenv, fn_map, None, cons(
+                vec![
+                    9,
+                    cb,
+                    tail(cls),
+                    acc_ty,
+                    (if al_truthy(&(has_def)) { has_def } else { al_eq(ct, true) }),
+                    tenv,
+                    req
+                ],
+                kstk
+            ))
         }
     }
 }
 
-/// Type-check `case` clause bodies against `req`.
+/// Type-check `case` clause bodies against `req` and account for implicit nil fallthrough when no default clause exists.
 // local
-fn xa_fev_tchk_case(cls: Val, acc_ty: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
+fn xa_fev_tchk_case(cls: Val, acc_ty: Val, has_def: Val, tenv: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
     if cls.is_none() {
-        xa_fev_tchk_co((if (acc_ty == "bot") { "nil" } else { acc_ty }), fn_map, req, kstk)
+        if ((!al_truthy(&(has_def))) &&
+            (!req.is_none()) &&
+            (!(al_truthy(&(xa_fev_ty_compat_p("nil", req)))))) {
+            None
+        } else {
+            xa_fev_tchk_co(if al_truthy(&(has_def)) {
+                (if (acc_ty == "bot") { "nil" } else { acc_ty })
+            } else {
+                xa_fev_ty_join(acc_ty, "nil")
+            }, fn_map, req, kstk)
+        }
     } else {
-        xa_fev_tchk_seq(tail(head(cls)), tenv, fn_map, req, cons(vec![10, tail(cls), acc_ty, tenv, req], kstk))
+        let cl = head(cls);
+        let ck = head(cl);
+        let def_p = if al_truthy(&(has_def)) {
+            has_def
+        } else {
+            (symbolp(ck) && (al_eq(ck, true) || (string_downcase(ck.to_string()) == "else")))
+        };
+        xa_fev_tchk_seq(tail(cl), tenv, fn_map, req, cons(vec![10, tail(cls), acc_ty, def_p, tenv, req], kstk))
     }
 }
 
@@ -4167,7 +4256,12 @@ fn xa_fev_tchk_call(hn: Val, atys: Val, fn_map: Val, req: Val, kstk: Val) -> Val
             xa_fev_tchk_co({
                 let rt = nth(2, hf);
                 if rt.is_none() {
-                    "any"
+                    let it = nth(4, hf);
+                    if it.is_none() {
+                        "bot"
+                    } else {
+                        it
+                    }
                 } else {
                     rt
                 }
@@ -4222,9 +4316,9 @@ fn xa_fev_tchk_co(ty: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
                 ))
             }
         } else if (k == 3) {
-            xa_fev_tchk_cond(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), fn_map, nth(4, fr), rem)
+            xa_fev_tchk_cond(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
         } else if (k == 4) {
-            xa_fev_tchk_case(nth(1, fr), "bot", nth(2, fr), fn_map, nth(3, fr), rem)
+            xa_fev_tchk_case(nth(1, fr), "bot", None, nth(2, fr), fn_map, nth(3, fr), rem)
         } else if (k == 5) {
             let nd = cons(ty, nth(1, fr));
             let td = nth(2, fr);
@@ -4236,17 +4330,17 @@ fn xa_fev_tchk_co(ty: Val, fn_map: Val, req: Val, kstk: Val) -> Val {
         } else if (k == 6) {
             xa_fev_tchk_call(nth(1, fr), ty, fn_map, nth(2, fr), rem)
         } else if (k == 7) {
-            xa_fev_tchk_co("any", fn_map, nth(1, fr), rem)
+            xa_fev_tchk_co((if al_truthy(&(nth(1, fr))) { xa_fev_ty_join_all(ty, "bot") } else { (if (head(reverse(ty)) == "bool") { "bool" } else { "any" }) }), fn_map, nth(2, fr), rem)
         } else if (k == 8) {
             xa_fev_tchk_seq(nth(1, fr), nth(2, fr), fn_map, nth(3, fr), rem)
         } else if (k == 9) {
             if (nth(1, fr)).is_none() {
-                xa_fev_tchk_cond(nth(2, fr), xa_fev_ty_join(nth(3, fr), ty), nth(4, fr), fn_map, nth(5, fr), rem)
+                xa_fev_tchk_cond(nth(2, fr), xa_fev_ty_join(nth(3, fr), ty), nth(4, fr), nth(5, fr), fn_map, nth(6, fr), rem)
             } else {
-                xa_fev_tchk_seq(nth(1, fr), nth(4, fr), fn_map, nth(5, fr), cons(vec![3, nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr)], rem))
+                xa_fev_tchk_seq(nth(1, fr), nth(5, fr), fn_map, nth(6, fr), cons(vec![3, nth(2, fr), nth(3, fr), nth(4, fr), nth(5, fr), nth(6, fr)], rem))
             }
         } else if (k == 10) {
-            xa_fev_tchk_case(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), fn_map, nth(4, fr), rem)
+            xa_fev_tchk_case(nth(1, fr), xa_fev_ty_join(nth(2, fr), ty), nth(3, fr), nth(4, fr), fn_map, nth(5, fr), rem)
         } else {
             xa_fev_tchk_co(xa_fev_ty_join(nth(1, fr), ty), fn_map, nth(2, fr), rem)
         }
@@ -4297,6 +4391,40 @@ fn xa_fev_tchk_macros(ks: Val, mac_map: Val, fn_map: Val) -> Val {
     }
 }
 
+/// One untyped-helper inference pass: slot 4 := body type under `src` (`unk` on error; uninferred callees read `bot`).
+// local
+fn xa_fev_infer_pass(ks: Val, src: Val, fm: Val, chg: Val) -> Val {
+    if ks.is_none() {
+        cons(fm, chg)
+    } else {
+        let hf = src.get(head(ks));
+        let ty = if (nth(2, hf)).is_none() {
+            xa_fev_tchk_ev(nth(3, hf), xa_fev_tchk_penv(nth(0, hf), nth(1, hf), HashMap::new()), src, None, None)
+        } else {
+            true
+        };
+        let it = (if ty.is_none() { "unk" } else { ty });
+        if al_eq(ty, true) {
+            xa_fev_infer_pass(tail(ks), src, fm, chg)
+        } else {
+            xa_fev_infer_pass(tail(ks), src, map_put(fm, head(ks), vec![nth(0, hf), nth(1, hf), None, nth(3, hf), it]), (if al_truthy(&(chg)) { chg } else { (!(it == nth(4, hf))) }))
+        }
+    }
+}
+
+/// Infer untyped helper result types (the sandbox compiler infers them) to a fixpoint within `n` passes, else `nil`.
+// local
+fn xa_fev_infer_rtys(fm: Val, n: Val) -> Val {
+    let r = xa_fev_infer_pass(map_keys(fm), fm, fm, None);
+    if (!al_truthy(&(tail(r)))) {
+        head(r)
+    } else if (n > 0) {
+        xa_fev_infer_rtys(head(r), al_wrap((n - 1)))
+    } else {
+        None
+    }
+}
+
 /// Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
 /// helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
 pub fn xa_fev_build_env(ready: Val, helpers: Val, forms: Val) -> Val {
@@ -4311,10 +4439,10 @@ pub fn xa_fev_build_env(ready: Val, helpers: Val, forms: Val) -> Val {
             if hres.is_none() {
                 None
             } else {
-                let fn_map = head(hres);
                 let typed_p = tail(hres);
+                let fn_map = (if al_truthy(&(typed_p)) { xa_fev_infer_rtys(head(hres), 6) } else { head(hres) });
                 let mac_map = xa_fev_index_macros(ready, hset, HashMap::new());
-                if mac_map.is_none() {
+                if (fn_map.is_none() || mac_map.is_none()) {
                     None
                 } else if (al_truthy(&(typed_p)) &&
                     ((xa_fev_tchk_helpers(map_keys(fn_map), fn_map)).is_none() ||

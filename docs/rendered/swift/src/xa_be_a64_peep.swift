@@ -1433,6 +1433,36 @@ private func xaBeA64ScalarPeepAdvSelftest() -> Any? {
         [:],
         nil
     )
+    let irFpLdp = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((ldr-x 30 29 8) (str-x 30 29 16) (ldr-x 29 29 0) (ret))"),
+        nil
+    )
+    let irFpInit1 = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((stp-off 16 16 29 -4) (ldr-x 29 29 0) (stur-x 0 29 -32) (ret))"),
+        nil
+    )
+    let irFpInit2 = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((stp-off 16 16 29 -4) (str-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+        nil
+    )
+    let irFpInit3 = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((stp-off 16 16 29 -4) (ldur-x 5 29 -28) (stur-x 0 29 -32) (ret))"),
+        nil
+    )
+    let irFpInit4 = xaBeA64PeepPairLdst(
+        xaBeA64ParseIr("((stp-off 16 16 29 -4) (ldp-off 29 5 29 -2) (stur-x 0 29 -32) (ret))"),
+        nil
+    )
+    let irNilRef1 = xaBeA64PeepPostLoop(
+        xaBeA64ParseIr("((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"),
+        [:],
+        nil
+    )
+    let irNilRef2 = xaBeA64PeepPostLoop(
+        xaBeA64ParseIr("((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"),
+        [:],
+        nil
+    )
     return (xaBeA64IrHasExactOpP(irJtb, ["add-i", 16, 0, 16]) != nil &&
         xaBeA64IrHasExactOpP(irX16, ["add-i", 16, 0, 16]) != nil &&
         xaBeA64IrHasExactOpP(irX16, ["ldr-rx", 3, 16, 4, 3]) != nil &&
@@ -1443,7 +1473,14 @@ private func xaBeA64ScalarPeepAdvSelftest() -> Any? {
         xaBeA64IrHasExactOpP(irSw, ["cmp-r", 17, 16]) != nil &&
         xaBeA64IrHasExactOpP(irRl, ["mov-rr", 5, 2]) != nil &&
         xaBeA64IrHasExactOpP(irRl, ["mov-rr", 5, 1]) != nil &&
-        xaBeA64IrHasExactOpP(irMv, ["movz", 1, 336, 0]) != nil)
+        xaBeA64IrHasExactOpP(irMv, ["movz", 1, 336, 0]) != nil &&
+        !(xaBeA64IrHasOpP(irFpLdp, "ldp-off") != nil) &&
+        xaBeA64IrHasExactOpP(irFpInit1, ["stp-off", 16, 16, 29, -4]) != nil &&
+        xaBeA64IrHasExactOpP(irFpInit2, ["stp-off", 16, 16, 29, -4]) != nil &&
+        xaBeA64IrHasExactOpP(irFpInit3, ["stp-off", 16, 16, 29, -4]) != nil &&
+        xaBeA64IrHasExactOpP(irFpInit4, ["stp-off", 16, 16, 29, -4]) != nil &&
+        xaBeA64IrHasOpP(irNilRef1, "tbnz") != nil &&
+        xaBeA64IrHasOpP(irNilRef2, "cmp-i") != nil)
 }
 
 /// Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.

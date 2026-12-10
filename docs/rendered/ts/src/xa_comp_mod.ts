@@ -3960,11 +3960,22 @@ function xaFevBiNum(hn: unknown, args: unknown, fuel: unknown, mem: unknown): un
         } else {
           return null;
         }
-      } else if ((al_equal(hn, "fx/") || al_equal(hn, "/"))) {
+      } else if (al_equal(hn, "fx/")) {
         if ((b === 0n)) {
           return null;
         } else {
-          return [true, al_div(a, b), fuel, mem];
+          return [true, al_wrap(al_div(a, b)), fuel, mem];
+        }
+      } else if (al_equal(hn, "/")) {
+        if ((b === 0n)) {
+          return null;
+        } else {
+          const r = al_div(a, b);
+          if (al_truthy(xaFixnumFits(r))) {
+            return [true, r, fuel, mem];
+          } else {
+            return null;
+          }
         }
       } else if ((al_equal(hn, "fxmod") || al_equal(hn, "mod"))) {
         if ((b === 0n)) {
@@ -4277,7 +4288,17 @@ export function xaFevApplyBi(hn: unknown, args: unknown, fuel: unknown, mem: unk
       }
     } else if (al_equal(hn, "eq")) {
       if ((n === 2n)) {
-        return [true, al_eq(head(args), nth(1n, args)), f1, mem];
+        const a = head(args);
+        const b = nth(1n, args);
+        if (al_eq(a, b)) {
+          return [true, true, f1, mem];
+        } else if (((stringp(a) && stringp(b)) ||
+          (f64p(a) && f64p(b)) ||
+          (numberp(a) && numberp(b) && (!al_truthy(xaFevFixp(a))) && (!al_truthy(xaFevFixp(b)))))) {
+          return null;
+        } else {
+          return [true, null, f1, mem];
+        }
       } else {
         return null;
       }
