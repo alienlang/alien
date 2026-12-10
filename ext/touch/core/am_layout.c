@@ -420,6 +420,17 @@ typedef struct {
     uint16_t wrap_line;   /* Pass-1 persisted wrap line index (fits in existing tail padding!) */
 } LAux;
 
+#if !defined(__wasm__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define AM_LAY_NATIVE_LE_FAST 1
+static inline uint64_t lay_hdr_word(const void *p) {
+    uint64_t w;
+    am_memcpy(&w, p, 8U);
+    return w;
+}
+#else
+#define AM_LAY_NATIVE_LE_FAST 0
+#endif
+
 typedef struct {
     AmApp     *app;
     AmExecCtx *ctx;
@@ -439,7 +450,91 @@ typedef struct {
     /* Non-recursive scratch for lay_fill prop pass (0 bytes added to lay_fill stack frame). */
     const uint8_t *prop_sp[64];
     uint32_t       prop_sl[64];
+#if AM_LAY_NATIVE_LE_FAST
+    /* Scalar-hoisted spaces[0] (frame nursery) and spaces[3] (code-arena const strings)
+     * refreshed on entry and after every render_row() to avoid ~220 4-space scans/frame. */
+    uintptr_t  s0_base;
+    size_t     s0_used;
+    uint16_t   s0_vn_hdr16;
+    uint16_t   s0_str_hdr16;
+    uintptr_t  s3_base;
+    size_t     s3_used;
+    uint16_t   s3_str_hdr16;
+#endif
 } Lay;
+
+#if AM_LAY_NATIVE_LE_FAST
+/* Soundness invariant: spaces[0] (frame) and spaces[3] (slot->str_arena) are
+ * bump-only arenas that never shrink or rebase during am_layout_run (only grow
+ * when render_row() allocates/interns, after which lay_refresh_spaces() updates
+ * s0_used/s3_used). Both fast helpers enforce the exact am_val_obj header/bounds
+ * checks (plus payload_len >= sizeof(AmVNodeObj)-8 for VNodes) and fall back to
+ * am_val_obj / am_val_get_str on any miss. */
+static inline void lay_refresh_spaces(Lay *L) {
+    const AmExecCtx *ctx = L->ctx;
+    L->s0_base = 0U; L->s0_used = 0U; L->s0_vn_hdr16 = 0U; L->s0_str_hdr16 = 0U;
+    L->s3_base = 0U; L->s3_used = 0U; L->s3_str_hdr16 = 0U;
+    if (ctx->nspaces > 0U && ctx->spaces[0] != NULL && ctx->spaces[0]->base != NULL) {
+        L->s0_base = (uintptr_t)ctx->spaces[0]->base;
+        L->s0_used = ctx->spaces[0]->used;
+        uint16_t aid = (uint16_t)ctx->spaces[0]->arena_id << 8;
+        L->s0_vn_hdr16  = (uint16_t)AM_TAG_VNODE | aid;
+        L->s0_str_hdr16 = (uint16_t)AM_TAG_STR   | aid;
+    }
+    if (ctx->nspaces > 3U && ctx->spaces[3] != NULL && ctx->spaces[3]->base != NULL) {
+        L->s3_base = (uintptr_t)ctx->spaces[3]->base;
+        L->s3_used = ctx->spaces[3]->used;
+        L->s3_str_hdr16 = (uint16_t)AM_TAG_STR | ((uint16_t)ctx->spaces[3]->arena_id << 8);
+    }
+}
+
+static inline AmVNodeObj *lay_get_vnode_fast(const Lay *L, AmVal v) {
+    if (am_val_tag(v) != AM_TAG_VNODE) return NULL;
+    uintptr_t p = (uintptr_t)am_val_raw_ptr(v);
+    if (L->s0_used >= sizeof(AmVNodeObj) && p >= L->s0_base &&
+        (size_t)(p - L->s0_base) <= (L->s0_used - sizeof(AmVNodeObj))) {
+        uint64_t hw = lay_hdr_word((const void *)p);
+        uint32_t plen = (uint32_t)(hw >> 32);
+        if ((uint16_t)hw == L->s0_vn_hdr16 &&
+            plen >= sizeof(AmVNodeObj) - 8U &&
+            (size_t)plen <= (L->s0_used - (size_t)(p - L->s0_base)) - 8U) {
+            return (AmVNodeObj *)(void *)p;
+        }
+    }
+    return (AmVNodeObj *)am_val_obj(L->ctx, v, AM_TAG_VNODE);
+}
+
+static inline bool lay_get_str_fast(const Lay *L, AmVal v,
+                                    const uint8_t **out_ptr, uint32_t *out_len) {
+    if (am_val_tag(v) != AM_TAG_STR) return false;
+    uintptr_t p = (uintptr_t)am_val_raw_ptr(v);
+    if (L->s3_used >= 8U && p >= L->s3_base && (size_t)(p - L->s3_base) <= (L->s3_used - 8U)) {
+        uint64_t hw = lay_hdr_word((const void *)p);
+        uint32_t plen = (uint32_t)(hw >> 32);
+        if ((uint16_t)hw == L->s3_str_hdr16 &&
+            (size_t)plen <= (L->s3_used - (size_t)(p - L->s3_base)) - 8U) {
+            *out_ptr = (const uint8_t *)p + 8U;
+            *out_len = plen;
+            return true;
+        }
+    }
+    if (L->s0_used >= 8U && p >= L->s0_base && (size_t)(p - L->s0_base) <= (L->s0_used - 8U)) {
+        uint64_t hw = lay_hdr_word((const void *)p);
+        uint32_t plen = (uint32_t)(hw >> 32);
+        if ((uint16_t)hw == L->s0_str_hdr16 &&
+            (size_t)plen <= (L->s0_used - (size_t)(p - L->s0_base)) - 8U) {
+            *out_ptr = (const uint8_t *)p + 8U;
+            *out_len = plen;
+            return true;
+        }
+    }
+    return am_val_get_str(L->ctx, v, out_ptr, out_len);
+}
+#else
+#define lay_refresh_spaces(L)       ((void)(L))
+#define lay_get_vnode_fast(L, v)    ((AmVNodeObj *)am_val_obj((L)->ctx, (v), AM_TAG_VNODE))
+#define lay_get_str_fast(L, v, p, l) am_val_get_str((L)->ctx, (v), (p), (l))
+#endif
 
 static int lay_charge(Lay *L, int64_t units) {
     return am_ctx_charge_work(L->ctx, units);
@@ -482,7 +577,7 @@ static int lay_fill_children(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_
     L->nodes[idx].first_child = first;
     L->nodes[idx].child_count = vn->child_count;
     for (uint32_t i = 0; i < vn->child_count; ++i) {
-        AmVNodeObj *c = (AmVNodeObj *)am_val_obj(L->ctx, vn->children[i], AM_TAG_VNODE);
+        AmVNodeObj *c = lay_get_vnode_fast(L, vn->children[i]);
         if (c == NULL) return AM_ERR_INVALID;
         rc = lay_fill(L, first + i, c, idx + 1U, depth + 1U, in_row);
         if (rc != AM_OK) return rc;
@@ -542,7 +637,7 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
         }
         const uint8_t *s = NULL;
         uint32_t l = 0;
-        bool ok = am_val_get_str(L->ctx, e->str_val, &s, &l);
+        bool ok = lay_get_str_fast(L, e->str_val, &s, &l);
         L->prop_sp[i] = s;
         L->prop_sl[i] = l;
         if (!((is_tf && e->prop_id == AM_PROP_TEXT) || (ok && l != 0U))) continue;
@@ -1539,7 +1634,8 @@ static int lay_lists(Lay *L, uint32_t main_count) {
             AmVal row;
             rc = am_engine_render_row(app, slot, app->turn.staged_state, list_id, fidx + r, &row);
             if (rc != AM_OK) return rc;
-            AmVNodeObj *vn = (AmVNodeObj *)am_val_obj(L->ctx, row, AM_TAG_VNODE);
+            lay_refresh_spaces(L);
+            AmVNodeObj *vn = lay_get_vnode_fast(L, row);
             if (vn == NULL) return AM_ERR_INVALID;
             if ((rc = lay_fill(L, first + r, vn, i + 1U, depth + 1U, true)) != AM_OK) return rc;
             L->nodes[first + r].key = (int64_t)(fidx + r);
@@ -1650,6 +1746,7 @@ int am_layout_run(AmApp *app) {
         L.th->env_off = eoff;
     }
     L.ob = (t->has_old_tree) ? app->tree_buf[app->tree_active] : NULL;
+    lay_refresh_spaces(&L);
     int rc = lay_index_old_lists(&L);
     if (rc != AM_OK) return rc;
 
