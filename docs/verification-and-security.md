@@ -612,8 +612,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienNet Decision Kernel:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcpExtracted`, `OsNetTcpSafety`)
   - **Files:** 7
-  - **Public Theorems:** 521
-  - **Total Theorems:** 586
+  - **Public Theorems:** 523
+  - **Total Theorems:** 588
   - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; see [AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md)):
     - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, and native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`).
     - Includes 8 killed mutation fixtures and 4 redundant-guard fixtures, each with a Lean equivalence lemma.
