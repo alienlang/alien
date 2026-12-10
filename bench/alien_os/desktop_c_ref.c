@@ -120,23 +120,23 @@ static void render_strip_matched(uint8_t *buf, int w, int sh) {
   const int lx = btn_w;
   const int lw = w - (btn_w + 3 * slot_w + clock_w);
   const int cx = w - clock_w;
-  fill_rect_clipped(buf, w, sh, 0, 0, w, sh, pack_rgba(18, 24, 34), 0, 0, w, sh);
-  fill_rect_clipped(buf, w, sh, 0, 0, btn_w, sh, pack_rgba(40, 90, 156), 0, 0, w, sh);
+  fill_rect_clipped(buf, w, sh, 0, 0, w, sh, pack_rgba(10, 26, 35), 0, 0, w, sh);
+  fill_rect_clipped(buf, w, sh, 0, 0, btn_w, sh, pack_rgba(15, 118, 110), 0, 0, w, sh);
   draw_text_clipped(buf, w, sh, 16, 12, "A", pack_rgba(255, 255, 255), 0, 0, w, sh);
-  draw_text_clipped(buf, w, sh, lx + 8, 3, "Keys: AlienPic", pack_rgba(248, 250, 255), lx, 0, lx + lw, sh);
-  draw_text_clipped(buf, w, sh, lx + 8, 21, "app", pack_rgba(164, 196, 238), lx, 0, lx + lw, sh);
+  draw_text_clipped(buf, w, sh, lx + 8, 3, "Keys: AlienPic", pack_rgba(240, 253, 250), lx, 0, lx + lw, sh);
+  draw_text_clipped(buf, w, sh, lx + 8, 21, "app", pack_rgba(94, 234, 212), lx, 0, lx + lw, sh);
   /* Slot 0: active camera owned by AlienPic */
   int sx0 = btn_w + lw;
-  fill_rect_clipped(buf, w, sh, sx0, 2, slot_w - 2, sh - 4, pack_rgba(186, 44, 44), sx0, 0, sx0 + slot_w, sh);
+  fill_rect_clipped(buf, w, sh, sx0, 2, slot_w - 2, sh - 4, pack_rgba(185, 28, 28), sx0, 0, sx0 + slot_w, sh);
   draw_text_clipped(buf, w, sh, sx0 + 4, 3, "C camera", pack_rgba(255, 255, 255), sx0, 0, sx0 + slot_w, sh);
-  draw_text_clipped(buf, w, sh, sx0 + 4, 21, "AlienPic", pack_rgba(255, 245, 224), sx0, 0, sx0 + slot_w, sh);
+  draw_text_clipped(buf, w, sh, sx0 + 4, 21, "AlienPic", pack_rgba(232, 250, 246), sx0, 0, sx0 + slot_w, sh);
   /* Slot 1 & 2: idle */
   int sx1 = sx0 + slot_w;
-  fill_rect_clipped(buf, w, sh, sx1, 2, slot_w - 2, sh - 4, pack_rgba(26, 32, 42), sx1, 0, sx1 + slot_w, sh);
+  fill_rect_clipped(buf, w, sh, sx1, 2, slot_w - 2, sh - 4, pack_rgba(16, 36, 46), sx1, 0, sx1 + slot_w, sh);
   int sx2 = sx1 + slot_w;
-  fill_rect_clipped(buf, w, sh, sx2, 2, slot_w - 2, sh - 4, pack_rgba(26, 32, 42), sx2, 0, sx2 + slot_w, sh);
+  fill_rect_clipped(buf, w, sh, sx2, 2, slot_w - 2, sh - 4, pack_rgba(16, 36, 46), sx2, 0, sx2 + slot_w, sh);
   /* Clock */
-  draw_text_clipped(buf, w, sh, cx + 4, 12, "12:00", pack_rgba(210, 220, 236), cx, 0, w, sh);
+  draw_text_clipped(buf, w, sh, cx + 4, 12, "12:00", pack_rgba(153, 246, 228), cx, 0, w, sh);
 }
 
 static inline void rgba_to_bytes(uint32_t rgba, uint8_t out[4]) {
@@ -194,15 +194,15 @@ int verify_strip_1row(const uint8_t *fb, uint8_t *row, int w, int sh) {
 
   uint8_t px_bg[4], px_btn[4], px_s0[4], px_idle[4];
   uint8_t px_white[4], px_r1[4], px_r2[4], px_own[4], px_clk[4];
-  rgba_to_bytes(pack_rgba(18, 24, 34), px_bg);
-  rgba_to_bytes(pack_rgba(40, 90, 156), px_btn);
-  rgba_to_bytes(pack_rgba(186, 44, 44), px_s0);
-  rgba_to_bytes(pack_rgba(26, 32, 42), px_idle);
+  rgba_to_bytes(pack_rgba(10, 26, 35), px_bg);
+  rgba_to_bytes(pack_rgba(15, 118, 110), px_btn);
+  rgba_to_bytes(pack_rgba(185, 28, 28), px_s0);
+  rgba_to_bytes(pack_rgba(16, 36, 46), px_idle);
   rgba_to_bytes(pack_rgba(255, 255, 255), px_white);
-  rgba_to_bytes(pack_rgba(248, 250, 255), px_r1);
-  rgba_to_bytes(pack_rgba(164, 196, 238), px_r2);
-  rgba_to_bytes(pack_rgba(255, 245, 224), px_own);
-  rgba_to_bytes(pack_rgba(210, 220, 236), px_clk);
+  rgba_to_bytes(pack_rgba(240, 253, 250), px_r1);
+  rgba_to_bytes(pack_rgba(94, 234, 212), px_r2);
+  rgba_to_bytes(pack_rgba(232, 250, 246), px_own);
+  rgba_to_bytes(pack_rgba(153, 246, 228), px_clk);
 
   /* Border rows: 0, 1, sh-2, sh-1 */
   fill_row_span(row, 0, w, px_bg);
