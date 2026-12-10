@@ -18,7 +18,15 @@
           svc-ipc-reserve-move svc-ipc-commit-detach svc-ipc-abort-move svc-ipc-release-frame
           svc-domain-begin-crash svc-domain-begin-recovery svc-domain-finish-respawn svc-domain-fail svc-latch-ro)
 
-  (import str :as s)
+  ;; Tail-recursively verify every byte of d in [i..n) is an ASCII digit ('0'..'9').
+  (def- ascii-digits-loop ((d str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte d i)))
+        (if (and (fx>= c 48) (fx<= c 57)) (ascii-digits-loop d (fx+ i 1) n) nil))))
+
+  ;; Return true iff string d is non-empty and consists solely of ASCII decimal digits 0..9.
+  (def- ascii-digits-p ((d str)) -> bool
+    (let ((n (len d))) (and (fx> n 0) (ascii-digits-loop d 0 n))))
 
   ;; Caller identity checked on every trap: boot instance, domain name and domain generation.
   (struct Principal (boot-id i64) (dom str) (gen i64))
@@ -145,7 +153,7 @@
     (let ((at-pos (string-find h "@" 0)))
       (if (fx<= at-pos 0) -1
         (let ((d (sub h (fx+ at-pos 1) (len h))))
-          (if (and (s/digits-p d) (fx>= (len d) 1) (fx<= (len d) 16)
+          (if (and (ascii-digits-p d) (fx>= (len d) 1) (fx<= (len d) 16)
                    (or (fx= (len d) 1) (not (fx= (byte d 0) 48))))
             (let ((n (string-to-number d))) (if (os-ctr-p n) n -1))
             -1)))))
