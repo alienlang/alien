@@ -11,9 +11,11 @@ static void stat_add64(uint64_t *p, uint64_t d) {
 }
 
 static int valid_fifo_for(const struct adsp_spsc_fifo *f, uint32_t chans) {
-  return f && f->buf && f->cap_frames >= 2u &&
+  if (!(f && f->buf && f->cap_frames >= 2u &&
          (f->cap_frames & (f->cap_frames - 1u)) == 0u &&
-         f->mask == (f->cap_frames - 1u) && f->chans == chans;
+         f->mask == (f->cap_frames - 1u) && f->chans == chans)) return 0;
+  uint32_t used = __atomic_load_n(&f->wr_idx, __ATOMIC_ACQUIRE) - __atomic_load_n(&f->rd_idx, __ATOMIC_ACQUIRE);
+  return used <= f->cap_frames;
 }
 
 static int32_t duplex_stop(struct adsp_aa_duplex_ctx *ctx) {
@@ -218,6 +220,7 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
       ctx->pending_next_gap = 1u;
     } else if (r > 0) {
       uint32_t ur = ((uint32_t)r > to_read) ? to_read : (uint32_t)r;
+      if (ur != (uint32_t)r) ctx->pending_next_gap = 1u;
       adsp_fifo_push(ctx->cap_fifo, ctx->read_ilv_buf, ur);
     }
   }

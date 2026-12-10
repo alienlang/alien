@@ -6,7 +6,7 @@
           lut-working-bytes lut-fusion-extra-bytes lut-fusion-work
           lut-identity lut-g5-reference-33 lut-from-entries lut-parse-cube
           lut-build-axis-tab lut-build-axis3-tab lut-can-compose-1d? lut-compose-1d
-          lut-apply-buf-with-axis! lut-apply-buf! lut-apply-frame)
+          lut-apply-buf-with-axis! lut-apply-buf! lut-apply-frame LutPlan lut-plan lut-apply-plan!)
 
   (import result :as res)
   (import media_geom :as mg)
@@ -768,7 +768,33 @@
                 (t (lut-row-2d-gen! tr tg tb dr dg db buf roff pend ch)))))
         (lut-rows-2d! tr tg tb dr dg db b1 off stride (fx+ y 1) h w ch))))
 
-  ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place using a prebuilt axis table.
+  ;; Verifies that atab matches the canonical 768-entry pre-scaled 3-axis table for grid size n.
+  (def- axis3-tab-valid-go? ((atab i32-vec) (n i64) (n2 i64) (v i64)) -> bool
+    (if (fx>= v 256)
+      t
+      (let* ((p (mg/lut-pos v n))
+             (idx (mg/lut-idx p n))
+             (frac (mg/lut-frac p idx))
+             (e0 (fxor (fxshl idx 9) frac))
+             (e1 (fxor (fxshl (fx* idx n) 9) frac))
+             (e2 (fxor (fxshl (fx* idx n2) 9) frac)))
+        (if (and (fx= (i32-vec-ref atab v) e0)
+                 (fx= (i32-vec-ref atab (fx+ v 256)) e1)
+                 (fx= (i32-vec-ref atab (fx+ v 512)) e2))
+          (axis3-tab-valid-go? atab n n2 (fx+ v 1))
+          nil))))
+
+  ;; Returns true iff atab is the valid 768-entry pre-scaled 3-axis table for LUT grid size n.
+  (def- axis3-tab-valid? ((atab i32-vec) (n i64)) -> bool
+    (let* ((n2 (fx* n n))
+           (nm2 (fx- n 2)))
+      (and (fx= (i32-vec-len atab) 768)
+           (fx= (i32-vec-ref atab 255) (fxor (fxshl nm2 9) 256))
+           (fx= (i32-vec-ref atab 511) (fxor (fxshl (fx* nm2 n) 9) 256))
+           (fx= (i32-vec-ref atab 767) (fxor (fxshl (fx* nm2 n2) 9) 256))
+           (axis3-tab-valid-go? atab n n2 0))))
+
+  ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place using a prebuilt 768-entry axis table.
   (def lut-apply-buf-with-axis! ((lut Lut3D) (atab i32-vec) (buf !u8-vec) (off i64) (stride i64)
                                  (w i64) (h i64) (ch i64)) -> !u8-vec
     (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
@@ -784,12 +810,25 @@
           (let* ((n (lut3d-size lut))
                  (n2 (fx* n n))
                  (d3 (fx+ 1 (fx+ n n2)))
-                 (tab3 (if (fx= (i32-vec-len atab) 768) atab (lut-build-axis3-tab n))))
+                 (tab3 (if (axis3-tab-valid? atab n) atab (lut-build-axis3-tab n))))
             (lut-rows! (lut3d-packed lut) tab3 n n2 d3 buf off stride 0 h w ch))))))
 
   ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through lut (totality-guarded, wrap-safe).
   (def lut-apply-buf! ((lut Lut3D) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
-    (lut-apply-buf-with-axis! lut (lut-build-axis3-tab (lut3d-size lut)) buf off stride w h ch))
+    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
+            (fx< w 1) (fx> w 1048576) (fx< h 1) (fx> h 1048576)
+            (not (mg/plane-in-bounds? (u8-vec-len buf) off h stride (fx* w ch) 8589934592)))
+      buf
+      (let* ((dm (lut3d-dep-mask lut))
+             (dr (fxand dm 7))
+             (dg (fxand (fxshr dm 3) 7))
+             (db (fxand (fxshr dm 6) 7)))
+        (if (and (fx< dr 7) (fx< dg 7) (fx< db 7))
+          (lut-rows-2d! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) dr dg db buf off stride 0 h w ch)
+          (let* ((n (lut3d-size lut))
+                 (n2 (fx* n n))
+                 (d3 (fx+ 1 (fx+ n n2))))
+            (lut-rows! (lut3d-packed lut) (lut-build-axis3-tab n) n n2 d3 buf off stride 0 h w ch))))))
 
   ;; Applies a 3D LUT to a straight-alpha rgba8 or rgb8 Frame under FrameLimits and PipelineLimits.
   (def lut-apply-frame ((src mf/Frame) (lut Lut3D) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
@@ -823,4 +862,34 @@
                                                                   sbuf (mf/plane-offset p0) (mf/plane-row-stride p0)
                                                                   rb 0 h))
                          ((out !u8-vec) (lut-apply-buf! lut copied 0 rb w h ch)))
-                    (mf/frame-make-packed w h fmt out flim))))))))))))
+                    (mf/frame-make-packed w h fmt out flim)))))))))))
+
+  ;; A Lut3D paired with its canonical 768-entry 3-axis table (empty when <=2D), built only by lut-plan
+  ;; (private constructor), so the table always matches the LUT size and lut-apply-plan! skips per-call validation.
+  (struct LutPlan
+    (lut Lut3D)
+    (axis3 i32-vec))
+
+  ;; Builds the LutPlan of lut (canonical 768-entry 3-axis table for 3D LUTs, empty for <=2D LUTs).
+  (def lut-plan ((lut Lut3D)) -> LutPlan
+    (make-LutPlan lut (if (lut-can-compose-1d? lut)
+                        (i32-vec-make 0 0)
+                        (lut-build-axis3-tab (lut3d-size lut)))))
+
+  ;; Mutates packed rgb8 (ch=3) or straight rgba8 (ch=4) affine buffer in place through a LutPlan (totality-guarded).
+  (def lut-apply-plan! ((plan LutPlan) (buf !u8-vec) (off i64) (stride i64) (w i64) (h i64) (ch i64)) -> !u8-vec
+    (if (or (and (not (fx= ch 3)) (not (fx= ch 4)))
+            (fx< w 1) (fx> w 1048576) (fx< h 1) (fx> h 1048576)
+            (not (mg/plane-in-bounds? (u8-vec-len buf) off h stride (fx* w ch) 8589934592)))
+      buf
+      (let* ((lut (lutplan-lut plan))
+             (dm (lut3d-dep-mask lut))
+             (dr (fxand dm 7))
+             (dg (fxand (fxshr dm 3) 7))
+             (db (fxand (fxshr dm 6) 7)))
+        (if (and (fx< dr 7) (fx< dg 7) (fx< db 7))
+          (lut-rows-2d! (lut3d-tab-r lut) (lut3d-tab-g lut) (lut3d-tab-b lut) dr dg db buf off stride 0 h w ch)
+          (let* ((n (lut3d-size lut))
+                 (n2 (fx* n n))
+                 (d3 (fx+ 1 (fx+ n n2))))
+            (lut-rows! (lut3d-packed lut) (lutplan-axis3 plan) n n2 d3 buf off stride 0 h w ch)))))))
