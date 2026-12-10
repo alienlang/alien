@@ -495,7 +495,7 @@
   '(routine "rt_w1f_media_hw_flags" () -> (i64)
      (attrs noguard)
      (impl
-       (wasm32 (ret 1))
+       (wasm32 (ret (call "rt_media_hw_probe" 0)))
        (windows (ret 1))
        (apple (ret (if (== (arch-id) 1) 7 1)))
        (portable
@@ -1117,7 +1117,9 @@
                (progn (call-void "rt_w1f_u8_byte_op_sw" op dp ap bp cnt 1) (ret out)))
              (let ((done i64 0))
                (impl
-                 (wasm32 (progn))
+                 (wasm32
+                   (if (and (>= cnt 16) (!= (and (call "rt_w1f_media_hw_flags") 1) 0))
+                     (progn (set! done (and cnt -16)) (call "rt_r4_byte_op_hw" op dp ap bp done 1))))
                  (windows (progn))
                  (aarch64
                    (if (and (>= cnt 16) (!= (and (call "rt_w1f_media_hw_flags") 4) 0))
@@ -1228,7 +1230,9 @@
                 (sp i64 (+ (+ (val->i64 src) 11) soff))
                 (done i64 0))
            (impl
-             (wasm32 (progn))
+             (wasm32
+               (if (and (>= cnt 4) (!= (and (call "rt_w1f_media_hw_flags") 1) 0))
+                 (progn (set! done (and cnt -4)) (call "rt_r4_swizzle4_hw" dp sp perm done 1))))
              (windows (progn))
              (aarch64
                (if (and (>= cnt 4) (!= (and (call "rt_w1f_media_hw_flags") 4) 0))
@@ -1300,7 +1304,9 @@
                 (sp i64 (+ (+ (val->i64 src) 11) soff))
                 (done i64 0))
            (impl
-             (wasm32 (progn))
+             (wasm32
+               (if (and (>= cnt 16) (!= (and (call "rt_w1f_media_hw_flags") 1) 0))
+                 (progn (set! done (and cnt -16)) (call "rt_r4_deinterleave_hw" dp dstr sp ch done 1))))
              (windows (progn))
              (aarch64
                (if (and (>= cnt 16) (!= (and (call "rt_w1f_media_hw_flags") 4) 0))
@@ -1346,7 +1352,9 @@
                 (sp i64 (+ (+ (val->i64 src) 11) soff))
                 (done i64 0))
            (impl
-             (wasm32 (progn))
+             (wasm32
+               (if (and (>= cnt 16) (!= (and (call "rt_w1f_media_hw_flags") 1) 0))
+                 (progn (set! done (and cnt -16)) (call "rt_r4_interleave_hw" dp sp sstr ch done 1))))
              (windows (progn))
              (aarch64
                (if (and (>= cnt 16) (!= (and (call "rt_w1f_media_hw_flags") 4) 0))
@@ -1454,7 +1462,9 @@
              (store i64 (i64->ptr ptrs) 16 (+ (+ (val->i64 s2) 11) (load i64 (i64->ptr o2) 16)))
              (store i64 (i64->ptr ptrs) 24 (+ (+ (val->i64 s3) 11) (load i64 (i64->ptr o2) 24)))
              (impl
-               (wasm32 (progn))
+               (wasm32
+                 (if (and (>= hw_done 16) (!= (and (call "rt_w1f_media_hw_flags") 1) 0))
+                   (progn (set! done hw_done) (call "rt_r4_macc_u8_hw" dp ptrs p2 done 1))))
                (windows (progn))
                (aarch64
                  (if (and (>= hw_done 16) (!= (and (call "rt_w1f_media_hw_flags") 4) 0))
@@ -1579,7 +1589,9 @@
                   (pp2 i64 (+ (val->i64 params) 11))
                   (ran_hw i64 0))
              (impl
-               (wasm32 (progn))
+               (wasm32
+                 (if (and (== ch 4) (!= (and (call "rt_w1f_media_hw_flags") 1) 0))
+                   (progn (call "rt_r4_resample_h_hw" dp sp ip2 wp2 op2 pp2) (set! ran_hw 1))))
                (windows (progn))
                (portable
                  (if (and (== ch 4) (!= (and (call "rt_w1f_media_hw_flags") 4) 0))
@@ -1709,7 +1721,8 @@
                     (desc i64 (ptr->i64 (alloca 64)))
                     (use_hw i64 0)
                     (r i64 0))
-               (impl (wasm32 (progn)) (windows (progn))
+               (impl (wasm32 (if (and (>= re 4) (!= (and (call "rt_w1f_media_hw_flags") 1) 0)) (set! use_hw 1)))
+                     (windows (progn))
                      (portable (if (and (>= re 4) (!= (and (call "rt_w1f_media_hw_flags") 4) 0)) (set! use_hw 1))))
                (store i64 (i64->ptr desc) 32 sy0)
                (store i64 (i64->ptr desc) 40 mode)
