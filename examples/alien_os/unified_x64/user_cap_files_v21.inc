@@ -123,10 +123,11 @@ static int v21_blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap) {
     u_memcpy(kb, g_blk_buf, 4096);
     u64 outc = 0;
     if (v21_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) return 0;
-    u64 ob_bgen = u_g64(kb, 8);
+    u64 ob_fgen = u_g64(kb, 0), ob_bgen = u_g64(kb, 8);
     u32 ob_bseq = u_g32(kb, 16), ob_wctr = u_g32(kb, 20), ob_plen = u_g32(kb, 24);
     u16 ob_fl = u_g16(kb, 28);
-    if (ob_bseq != ref->bseq || ob_bgen != ref->bgen || ob_wctr != ref->wctr || ob_fl != 0u || ob_plen > 4032u)
+    if (ob_fgen != ref->bgen || ob_bseq != ref->bseq || ob_bgen != ref->bgen || ob_wctr != ref->wctr || ob_fl != 0u ||
+        ob_plen > 4032u)
         return 0;
     const u8 *pt = kb + 32;
     if (ob_plen >= 69u && u_memeq(pt, "AOSL", 4)) {
@@ -646,11 +647,11 @@ static int v21_replay_manifest_blocks(u32 n_live, const u32 dir_bseq[V21_MAX_LIV
         if (!u_memeq(g_blk_buf + 0x30, dir_tag[i], 16u)) return 0;
         u_memcpy(kb, g_blk_buf, 4096);
         if (v21_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) return 0;
-        u64 ob_bgen = u_g64(kb, 8);
+        u64 ob_fgen = u_g64(kb, 0), ob_bgen = u_g64(kb, 8);
         u32 ob_bseq = u_g32(kb, 16), ob_wctr = u_g32(kb, 20), ob_plen = u_g32(kb, 24);
         u16 ob_fl = u_g16(kb, 28);
-        if (ob_bseq != dir_bseq[i] || ob_bgen != dir_bgen[i] || ob_wctr != dir_wctr[i] || ob_fl != 0u ||
-            ob_plen > 4032u)
+        if (ob_fgen != dir_bgen[i] || ob_bseq != dir_bseq[i] || ob_bgen != dir_bgen[i] || ob_wctr != dir_wctr[i] ||
+            ob_fl != 0u || ob_plen > 4032u)
             return 0;
         const u8 *pt = kb + 32;
         if (ob_plen >= 32u && u_memeq(pt, "AOSL", 4)) {
@@ -806,10 +807,12 @@ static int v21_mount_region3(int recovering) {
     if (!u_memeq(sb_got_root, cur_root, 32u)) return 0;
     u_memcpy(kb, sb_raw, 4096);
     if (v21_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) return 0;
-    u64 fgen = u_g64(kb, 0);
+    u64 fgen = u_g64(kb, 0), bgen = u_g64(kb, 8);
     u32 bseq = u_g32(kb, 16), plen = u_g32(kb, 24);
+    u16 ob_fl = u_g16(kb, 28);
     const u8 *sb = kb + 32;
-    if (fgen != cur_gen || bseq != 0u || plen < 1192u || !u_memeq(sb, "AOSKSB01", 8) || u_g64(sb, 8) != cur_gen)
+    if (fgen != cur_gen || bgen != cur_gen || bseq != 0u || ob_fl != 1u || plen < 1192u ||
+        !u_memeq(sb, "AOSKSB01", 8) || u_g64(sb, 8) != cur_gen)
         return 0;
     g_aosk_cur_gen = cur_gen;
     g_sb_seq = u_g64(sb, 16);
@@ -827,6 +830,8 @@ static int v21_mount_region3(int recovering) {
     u64 dir_bgen[V21_MAX_LIVE_BLKS];
     u8 dir_tag[V21_MAX_LIVE_BLKS][16];
     u32 max_bseq = 0u;
+    u64 seen_bseq[4] = {0, 0, 0, 0};
+    u64 seen_lba[4] = {0, 0, 0, 0};
     for (u32 i = 0; i < n_live; ++i) {
         u32 off = 232u + i * 40u;
         dir_bseq[i] = u_g32(sb, off + 0u);
@@ -835,7 +840,11 @@ static int v21_mount_region3(int recovering) {
         dir_wctr[i] = u_g32(sb, off + 16u);
         u32 rsv = u_g32(sb, off + 20u);
         u_memcpy(dir_tag[i], sb + off + 24u, 16u);
-        if (rsv != 0u || dir_bseq[i] < 1u || dir_bseq[i] >= 256u || dir_lba[i] < 3u || dir_lba[i] >= 256u) return 0;
+        if (rsv != 0u || dir_bseq[i] < 1u || dir_bseq[i] >= 255u || dir_lba[i] < 3u || dir_lba[i] >= 240u) return 0;
+        if (((seen_bseq[dir_bseq[i] >> 6] >> (dir_bseq[i] & 63u)) & 1ull) != 0ull) return 0;
+        if (((seen_lba[dir_lba[i] >> 6] >> (dir_lba[i] & 63u)) & 1ull) != 0ull) return 0;
+        seen_bseq[dir_bseq[i] >> 6] |= 1ull << (dir_bseq[i] & 63u);
+        seen_lba[dir_lba[i] >> 6] |= 1ull << (dir_lba[i] & 63u);
         if (dir_bseq[i] > max_bseq) max_bseq = dir_bseq[i];
     }
     g_aosk_next_bseq = (max_bseq >= 254u) ? 1u : (max_bseq + 1u);

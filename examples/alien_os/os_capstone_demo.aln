@@ -127,14 +127,17 @@
   (def- num-fld ((m (map str any)) (k str)) -> i64
     (k/os-as-i64 (get-or m k nil) -1))
 
-  ;; Return `capstone` map if vTPM is provisioned (`S6`), else `nil`.
+  ;; Return `capstone` map if Capstone is booted (`booted == 1`) AND vTPM is provisioned (`S6`), else `nil`.
   (def- s6-cap ((st (map str any))) -> any
     (let ((cs (get-or st "capstone" nil)))
-      (if (and (mapp cs) (equal (get (get cs "v21") "vtpm_stage") "S6")) cs nil)))
+      (if (and (cap-booted-p cs) (equal (get (get cs "v21") "vtpm_stage") "S6")) cs nil)))
 
-  ;; Shared error message when a V2.1 command runs before `cap vtpm-boot`.
+  ;; Shared error message when a V2.1 command runs before `cap vtpm-boot` or while unbooted after `reset`.
   (def- err-no-vtpm ((st (map str any))) -> (vec any)
-    (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)"))
+    (let ((cs (get-or st "capstone" nil)))
+      (if (and (mapp cs) (not (cap-booted-p cs)) (equal (get (get cs "v21") "vtpm_stage") "S6"))
+        (vec st "ERR_STATE: Capstone not booted (run 'cap boot' first; TPM NV preserved)")
+        (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)"))))
 
   ;; Shared error message when a keystore CoW command runs before `cap ks-mint`.
   (def- err-no-kscap ((st (map str any))) -> (vec any)

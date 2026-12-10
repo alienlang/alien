@@ -1058,12 +1058,142 @@
                                       (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
     path))
 
+;; Parses a non-negative decimal string into i64.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((d (fx- (byte s i) 48)))
+      (if (or (fx< d 0) (fx> d 9))
+        (error (cat "bad decimal literal in PTX guard: " s))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+;; Parses one decimal u64 literal or looks up a PTX register / special reg in env.
+(def- ptx-val ((tok str) (env (map str i64))) -> i64
+  (let ((t0 (s/trim tok)))
+    (if (or (s/starts-with t0 "%") (s/starts-with t0 "["))
+      (get-or env t0 0)
+      (parse-dec-loop t0 0 (len t0) 0))))
+
+;; Evaluates a PTX guard comparison (eq/ne/lt/gt) over unsigned 64-bit values (safe up to 2^60).
+(def- ptx-cmp ((op str) (a i64) (b i64)) -> bool
+  (cond ((s/starts-with op "setp.eq.") (fx= a b))
+        ((s/starts-with op "setp.ne.") (not (fx= a b)))
+        ((s/starts-with op "setp.lt.") (fx< a b))
+        ((s/starts-with op "setp.gt.") (fx> a b))
+        (t (error (cat "unsupported guard cmp: " op)))))
+
+;; Evaluates one PTX guard instruction, returning (cons next-regs next-preds) or (cons 'trap nil).
+(def- ptx-step ((ln str) (regs (map str i64)) (preds (map str bool))) -> (pair any any)
+  (let* ((clean (s/trim (s/replace-all (s/replace-all ln ";" "") "," " ")))
+         (ws (s/split-ws clean)))
+    (cond
+      ((null ws) (cons regs preds))
+      ((equal (car ws) "@%p28") (if (get-or preds "%p28" nil) (cons 'trap nil) (cons 'done nil)))
+      ((or (s/starts-with (car ws) "ld.param.") (s/starts-with (car ws) "cvta.")) (cons regs preds))
+      ((or (equal (car ws) "mov.u32") (equal (car ws) "mov.u64") (equal (car ws) "cvt.u64.u32"))
+       (cons (put regs (at ws 1) (ptx-val (at ws 2) regs)) preds))
+      ((or (equal (car ws) "mul.wide.u32") (equal (car ws) "mul.lo.u64"))
+       (cons (put regs (at ws 1) (fx* (ptx-val (at ws 2) regs) (ptx-val (at ws 3) regs))) preds))
+      ((equal (car ws) "add.u64")
+       (cons (put regs (at ws 1) (fx+ (ptx-val (at ws 2) regs) (ptx-val (at ws 3) regs))) preds))
+      ((equal (car ws) "and.b32")
+       (cons (put regs (at ws 1) (fxand (ptx-val (at ws 2) regs) (ptx-val (at ws 3) regs))) preds))
+      ((equal (car ws) "selp.u64")
+       (let ((v (if (get-or preds (at ws 4) nil) (ptx-val (at ws 2) regs) (ptx-val (at ws 3) regs))))
+         (cons (put regs (at ws 1) v) preds)))
+      ((s/starts-with (car ws) "setp.")
+       (cons regs (put preds (at ws 1) (ptx-cmp (car ws) (ptx-val (at ws 2) regs) (ptx-val (at ws 3) regs)))))
+      ((equal (car ws) "or.pred")
+       (let ((v (or (get-or preds (at ws 2) nil) (get-or preds (at ws 3) nil))))
+         (cons regs (put preds (at ws 1) v))))
+      (t (cons regs preds)))))
+
+;; Steps through PTX guard lines from mov.u32 %r92, %ntid.x until @%p28 trap, returning true iff trap fired.
+(def- ptx-eval-guard-lines ((ls (list str)) (started bool) (regs (map str i64)) (preds (map str bool))) -> bool
+  (if (null ls)
+    (error "PTX guard did not reach @%p28 trap")
+    (let ((ln (s/trim (car ls))))
+      (if (not started)
+        (if (s/contains ln "%ntid.x")
+          (ptx-eval-guard-lines ls t regs preds)
+          (ptx-eval-guard-lines (cdr ls) nil regs preds))
+        (let ((st (ptx-step ln regs preds)))
+          (cond ((eq (car st) 'trap) t)
+                ((eq (car st) 'done) nil)
+                (t (ptx-eval-guard-lines (cdr ls) t (car st) (cdr st)))))))))
+
+;; Evaluates emitted PTX launch guard for a kernel given initial register/dim map; true iff it traps.
+(def- eval-ptx-guard ((ptx str) (regs (map str i64))) -> bool
+  (ptx-eval-guard-lines (s/split-lines ptx) nil regs (map)))
+
+;; Checks 1D/2D dim guards (ntid.y/z, nctaid.z, and nctaid.y for 1D) plus u32 grid/loop wraparound on emitted PTX.
+(def- check-guard-dims! ((nm str) (ptx str) (base (map str i64)) (is-1d bool)) -> bool !io
+  (check (cat nm " valid launch passes guard") (not (eval-ptx-guard ptx base)))
+  (check (cat nm " ntid.x=128 traps") (eval-ptx-guard ptx (put base "%ntid.x" 128)))
+  (check (cat nm " ntid.y=2 traps") (eval-ptx-guard ptx (put base "%ntid.y" 2)))
+  (check (cat nm " ntid.z=2 traps") (eval-ptx-guard ptx (put base "%ntid.z" 2)))
+  (check (cat nm " nctaid.z=2 traps") (eval-ptx-guard ptx (put base "%nctaid.z" 2)))
+  (if is-1d
+    (check (cat nm " 1D nctaid.y=2 traps") (eval-ptx-guard ptx (put base "%nctaid.y" 2)))
+    (check (cat nm " 2D nctaid.y=2 allowed") (not (eval-ptx-guard ptx (put base "%nctaid.y" 2)))))
+  t)
+
+;; GPU-free Gate 1d: semantically evaluates actual emitted PTX launch guards on valid & adversarial launches.
+(def- gate1d-ptx-guard-eval! () -> bool !io
+  (let* ((d0 (put (put (put (put (put (put (map) "%ntid.x" 256) "%ntid.y" 1) "%ntid.z" 1)
+                       "%nctaid.x" 4) "%nctaid.y" 1) "%nctaid.z" 1))
+         ;; route & route-bwd: T=16, E=8, K=2, gx=2
+         (r-rt (put (put (put (put (put (put (put (put d0 "%nctaid.x" 2) "%r80" 16) "%r81" 8) "%r82" 2)
+                                   "%rd20" 128) "%rd21" 32) "%rd22" 32) "%rd23" 128))
+         (ptx-rt (mr/moe-topk-softmax-route-ptx))
+         (ptx-rb (mr/moe-topk-softmax-bwd-ptx))
+         ;; scan-slots: TK=32, E=8, cap=0, gx=1
+         (r-sc (put (put (put (put (put (put (put (put d0 "%nctaid.x" 1) "%r80" 32) "%r81" 8) "%r82" 0)
+                                   "%rd20" 8) "%rd21" 32) "%rd22" 9) "%rd23" 32))
+         (ptx-sc (mr/moe-prefix-scan-slots-ptx))
+         ;; permute / unperm: T=16, D=64, K=2, rows=32, gx=32, gy=1 (2D)
+         (r-pm (put (put (put (put (put (put (put (put (put d0 "%nctaid.x" 32) "%r80" 16) "%r81" 64) "%r82" 2) "%r83" 32)
+                                   "%rd20" 2048) "%rd21" 32) "%rd22" 2048) "%rd23" 2048))
+         (ptx-pm (mr/moe-permute-scatter-ptx 'bf16))
+         (ptx-up (mr/moe-unpermute-combine-ptx 'bf16))
+         ;; swiglu: M=16, F=64, gx=16, gy=1 (2D)
+         (r-sw (put (put (put (put (put d0 "%nctaid.x" 16) "%r80" 16) "%r81" 64) "%rd20" 2048) "%rd21" 1024))
+         (ptx-sw (mr/moe-swiglu-elem-ptx 'bf16))
+         ;; relu: N=64, gx=1 (1D)
+         (r-rl (put (put (put (put d0 "%nctaid.x" 1) "%r80" 64) "%rd20" 64) "%rd21" 64))
+         (ptx-rl (mr/moe-relu-elem-ptx 'bf16))
+         ;; unperm-bwd: T=16, D=64, K=2, rows=32, gx=32 (1D)
+         (r-ub (put (put (put (put (put (put (put (put (put (put (put d0 "%nctaid.x" 32) "%r80" 16) "%r81" 64) "%r82" 2) "%r83" 32)
+                                             "%rd20" 1024) "%rd21" 2048) "%rd22" 32) "%rd23" 32) "%rd24" 2048) "%rd25" 32))
+         (ptx-ub (mr/moe-unpermute-bwd-ptx 'bf16)))
+    (check-guard-dims! "route" ptx-rt r-rt t)
+    (check-guard-dims! "route-bwd" ptx-rb r-rt t)
+    (check-guard-dims! "scan-slots" ptx-sc r-sc t)
+    (check-guard-dims! "relu" ptx-rl r-rl t)
+    (check-guard-dims! "unperm-bwd" ptx-ub r-ub t)
+    (check-guard-dims! "permute" ptx-pm r-pm nil)
+    (check-guard-dims! "swiglu" ptx-sw r-sw nil)
+    (check-guard-dims! "unperm" ptx-up r-pm nil)
+    ;; u32 grid/loop wraparound guards (536870913 * 8 > 2^32, 2097153 * 256 * 8 > 2^32, TK/D > 2^32 - 256)
+    (check "route nctaid.x u32 wrap traps" (eval-ptx-guard ptx-rt (put r-rt "%nctaid.x" 536870913)))
+    (check "route-bwd nctaid.x u32 wrap traps" (eval-ptx-guard ptx-rb (put r-rt "%nctaid.x" 536870913)))
+    (check "permute nctaid.y u32 wrap traps" (eval-ptx-guard ptx-pm (put r-pm "%nctaid.y" 2097153)))
+    (check "swiglu nctaid.y u32 wrap traps" (eval-ptx-guard ptx-sw (put r-sw "%nctaid.y" 2097153)))
+    (check "unperm nctaid.y u32 wrap traps" (eval-ptx-guard ptx-up (put r-pm "%nctaid.y" 2097153)))
+    (check "scan-slots TK > 2^32-256 traps"
+           (eval-ptx-guard ptx-sc (put (put (put r-sc "%r80" 4294967041) "%rd21" 4294967041) "%rd23" 4294967041)))
+    (check "unperm-bwd D > 2^32-256 traps"
+           (eval-ptx-guard ptx-ub (put (put (put (put (put r-ub "%r80" 1) "%r81" 4294967041) "%r82" 1) "%r83" 1)
+                                       "%rd20" 4294967041)))
+    (print "[PASS] Gate 1d: GPU-free PTX launch-guard semantic evaluation (1D/2D dims + u32 wraparound across all 8 kernel families)")
+    t))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((dir (sh/mktemp-dir "alien-cr17-w1"))
          (_g1a (gate1a-caps!))
          (_g1b (gate1b-fail-closed!))
-         (_g1c (gate1c-ptxas! dir)))
+         (_g1c (gate1c-ptxas! dir))
+         (_g1d (gate1d-ptx-guard-eval!)))
     (if (and (cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
       (let* ((bin (daemon-bin))

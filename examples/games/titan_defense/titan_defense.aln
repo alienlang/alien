@@ -84,7 +84,10 @@
   (def td-state-score ((st TdState)) -> i64 (i32-vec-ref (tdstate-sc st) 1))
 
   (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
-    (if (fx< x lo) lo (if (fx> x hi) hi x)))
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
 
   (def- cell-cx ((col i64)) -> f64 (f64+ 36.0 (f64* (gcore/ag-i64->f64 col) 36.0)))
   (def- cell-cy ((row i64)) -> f64 (f64+ 114.0 (f64* (gcore/ag-i64->f64 row) 36.0)))
@@ -178,8 +181,41 @@
       (count-active-enemies es (fx+ i 1)
         (if (f64> (f64-vec-ref es (fx+ (fx* i 5) 2)) 0.0) (fx+ acc 1) acc))))
 
+  ;; True when any active enemy currently occupies grid cell (col, row).
+  (def- enemy-in-cell? ((es f64-vec) (col i64) (row i64) (i i64)) -> bool
+    (if (fx>= i 32) nil
+      (let* ((b (fx* i 5)) (hp (f64-vec-ref es (fx+ b 2))))
+        (if (not (f64> hp 0.0))
+          (enemy-in-cell? es col row (fx+ i 1))
+          (let ((cc (clamp-i64 (f64->int (f64/ (f64- (f64-vec-ref es b) 18.0) 36.0)) 0 8))
+                (cr (clamp-i64 (f64->int (f64/ (f64- (f64-vec-ref es (fx+ b 1)) 96.0) 36.0)) 0 12)))
+            (if (and (fx= cc col) (fx= cr row)) t (enemy-in-cell? es col row (fx+ i 1))))))))
+
+  ;; True when every active enemy retains a valid A* path to Core (4, 12) on gm.
+  (def- enemies-can-reach-core? ((gm pg/GridMap) (es f64-vec) (i i64)) -> bool
+    (if (fx>= i 32) t
+      (let* ((b (fx* i 5)) (hp (f64-vec-ref es (fx+ b 2))))
+        (if (not (f64> hp 0.0))
+          (enemies-can-reach-core? gm es (fx+ i 1))
+          (let ((cc (clamp-i64 (f64->int (f64/ (f64- (f64-vec-ref es b) 18.0) 36.0)) 0 8))
+                (cr (clamp-i64 (f64->int (f64/ (f64- (f64-vec-ref es (fx+ b 1)) 96.0) 36.0)) 0 12)))
+            (match (pg/grid-astar gm cc cr 4 12)
+              ((r/Ok gp) (if (pg/gridpath-found gp) (enemies-can-reach-core? gm es (fx+ i 1)) nil))
+              ((r/Err _) nil)))))))
+
+  ;; True when Rift (4, 0) and every active enemy can still reach Core (4, 12) on candidate grid g.
+  (def- path-and-enemies-open? ((g u8-vec) (es f64-vec)) -> bool
+    (let ((pfg (grid-to-pf g 0 (u8-vec-make 117 0))))
+      (match (pg/grid-from-u8-vec 9 13 pfg)
+        ((r/Err _) nil)
+        ((r/Ok gm)
+         (match (pg/grid-astar gm 4 0 4 12)
+           ((r/Ok gp) (and (pg/gridpath-found gp) (enemies-can-reach-core? gm es 0)))
+           ((r/Err _) nil))))))
+
   (def- try-place-turret ((st TdState) (col i64) (row i64)) -> TdState
     (let* ((sc (tdstate-sc st)) (g (tdstate-grid st)) (ts (tdstate-turrets st))
+           (es (tdstate-enemies st))
            (shards (i32-vec-ref sc 7)) (kind (i32-vec-ref sc 8))
            (cost (f64->int (f64-vec-ref (tdstate-params st) 10)))
            (idx (cell-idx col row)))
@@ -187,11 +223,12 @@
         ((or (fx< col 0) (fx>= col 9) (fx< row 0) (fx>= row 13)) st)
         ((or (and (fx= col 4) (fx= row 0)) (and (fx= col 4) (fx= row 12))) st)
         ((not (fx= (u8-vec-ref g idx) 0)) st)
+        ((enemy-in-cell? es col row 0) st)
         ((fx< shards cost) st)
         (t
          (let ((slot (find-free-turret ts 0))
                (g1 (u8-vec-set g idx kind)))
-           (if (or (fx< slot 0) (not (path-open? g1)))
+           (if (or (fx< slot 0) (not (path-and-enemies-open? g1 es)))
              st
              (let* ((base (fx* slot 4))
                     (ts1 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ts
@@ -199,7 +236,7 @@
                            (fx+ base 2) (gcore/ag-i64->f64 kind)) (fx+ base 3) 0.0))
                     (next-kind (if (fx>= kind 4) 2 (fx+ kind 1)))
                     (sc1 (i32-vec-set (i32-vec-set sc 7 (fx- shards cost)) 8 next-kind))
-                    (st1 (make-tdstate sc1 (tdstate-pf st) g1 ts1 (tdstate-enemies st)
+                    (st1 (make-tdstate sc1 (tdstate-pf st) g1 ts1 es
                                        (tdstate-bolts st) (tdstate-sfx st) (tdstate-hap st) (tdstate-params st))))
                (add-hap (add-sfx st1 (gsfx/SFX_POWERUP) 1.2 0.45 0.0) 0 12 0.4))))))))
 
@@ -388,7 +425,11 @@
                (rem (i32-vec-ref (tdstate-sc st-ov) 22))
                (do-sp (and (fx> rem 0) (not (f64> scd 0.0))))
                (st-sp (if do-sp (spawn-enemy st-ov) st-ov))
-               (scd1 (if do-sp (f64-vec-ref params 9) (if (f64< scd 0.0) 0.0 scd)))
+               (scd1
+                 (cond
+                   (do-sp (f64-vec-ref params 9))
+                   ((f64< scd 0.0) 0.0)
+                   (t scd)))
                (pf1 (f64-vec-set (f64-vec-set (tdstate-pf st-sp) 0 scd1) 3 (f64+ (f64-vec-ref pf0 3) dt)))
                (st-p (make-tdstate (tdstate-sc st-sp) pf1 (tdstate-grid st-sp) (tdstate-turrets st-sp)
                                    (tdstate-enemies st-sp) (tdstate-bolts st-sp)
@@ -398,7 +439,7 @@
                (st-fi (step-turrets st-mv dt 0 0))
                (rem2 (i32-vec-ref (tdstate-sc st-fi) 22))
                (alive (count-active-enemies (tdstate-enemies st-fi) 0 0)))
-          (if (and (fx<= rem2 0) (fx= alive 0))
+          (if (and (fx= (i32-vec-ref (tdstate-sc st-fi) 10) 0) (fx<= rem2 0) (fx= alive 0))
             (let* ((scw (tdstate-sc st-fi)) (w1 (fx+ (i32-vec-ref scw 5) 1))
                    (next-rem (let ((nr (fx+ 6 (fx* w1 3)))) (if (fx> nr 200) 200 nr)))
                    (scw1 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set scw
@@ -479,15 +520,23 @@
           g (fx+ i 1)))))
 
   (def- emit-enemies ((db gdraw/AgDrawBuf) (es f64-vec) (i i64)) -> gdraw/AgDrawBuf
-    (if (fx>= i 32) db
-      (let* ((b (fx* i 5)) (hp (f64-vec-ref es (fx+ b 2))))
+    (if (fx>= i 32)
+      db
+      (let* ((b (fx* i 5))
+             (hp (f64-vec-ref es (fx+ b 2))))
         (if (not (f64> hp 0.0))
           (emit-enemies db es (fx+ i 1))
-          (let* ((ex (f64-vec-ref es b)) (ey (f64-vec-ref es (fx+ b 1)))
-                 (mhp (f64-vec-ref es (fx+ b 3))) (sl (f64-vec-ref es (fx+ b 4)))
+          (let* ((ex (f64-vec-ref es b))
+                 (ey (f64-vec-ref es (fx+ b 1)))
+                 (mhp (f64-vec-ref es (fx+ b 3)))
+                 (sl (f64-vec-ref es (fx+ b 4)))
                  (boss (f64> mhp 80.0))
                  (rad (if boss 13.0 9.0))
-                 (col (if (f64> sl 0.0) 15794175 (if boss 4282384511 4289755391)))
+                 (col
+                   (cond
+                     ((f64> sl 0.0) 15794175)
+                     (boss 4282384511)
+                     (t 4289755391)))
                  (db1 (gdraw/agdl-circle (gdraw/agdl-ring-glow db 0 ex ey rad (f64+ rad 3.5) col 0)
                                          0 ex ey rad col 4294967295)))
             (emit-enemies db1 es (fx+ i 1)))))))
@@ -601,6 +650,53 @@
       (let ((x (byte b (fx+ off i))))
         (if (fx> x mx) (r/None) (read-u8-chk b off (fx+ i 1) n mx (u8-vec-set v i x))))))
 
+  ;; True when all 4 per-frame timers in pf are non-negative.
+  (def- pf-nonneg? ((pf f64-vec) (i i64)) -> bool
+    (cond
+      ((fx>= i 4) t)
+      ((f64< (f64-vec-ref pf i) 0.0) nil)
+      (t (pf-nonneg? pf (fx+ i 1)))))
+
+  ;; Counts turret cells (values 2..4) on the 9x13 grid.
+  (def- count-grid-turrets ((g u8-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i 117) acc
+      (count-grid-turrets g (fx+ i 1) (if (fx>= (u8-vec-ref g i) 2) (fx+ acc 1) acc))))
+
+  ;; True when any active turret before index lim occupies (col, row).
+  (def- turret-dup? ((ts f64-vec) (lim i64) (col i64) (row i64) (j i64)) -> bool
+    (if (fx>= j lim) nil
+      (let* ((b (fx* j 4)) (k (f64-vec-ref ts (fx+ b 2))))
+        (if (and (f64> k 0.0) (fx= (f64->int (f64-vec-ref ts b)) col) (fx= (f64->int (f64-vec-ref ts (fx+ b 1))) row))
+          t (turret-dup? ts lim col row (fx+ j 1))))))
+
+  ;; True when every turret slot matches grid[col,row] with valid integer coords, kind in {0,2,3,4}, cd >= 0, and exact count.
+  (def- turrets-valid? ((ts f64-vec) (g u8-vec) (i i64) (cnt i64)) -> bool
+    (if (fx>= i 15) (fx= cnt (count-grid-turrets g 0 0))
+      (let* ((b (fx* i 4))
+             (cf (f64-vec-ref ts b)) (rf (f64-vec-ref ts (fx+ b 1)))
+             (kf (f64-vec-ref ts (fx+ b 2))) (cd (f64-vec-ref ts (fx+ b 3))))
+        (if (f64= kf 0.0)
+          (if (and (f64= cf 0.0) (f64= rf 0.0) (f64= cd 0.0))
+            (turrets-valid? ts g (fx+ i 1) cnt) nil)
+          (let ((ci (f64->int cf)) (ri (f64->int rf)) (ki (f64->int kf)))
+            (if (and (f64= cf (gcore/ag-i64->f64 ci)) (f64= rf (gcore/ag-i64->f64 ri)) (f64= kf (gcore/ag-i64->f64 ki))
+                     (fx>= ci 0) (fx< ci 9) (fx>= ri 0) (fx< ri 13)
+                     (fx>= ki 2) (fx<= ki 4) (not (f64< cd 0.0))
+                     (not (and (fx= ci 4) (fx= ri 0))) (not (and (fx= ci 4) (fx= ri 12)))
+                     (fx= (u8-vec-ref g (cell-idx ci ri)) ki)
+                     (not (turret-dup? ts i ci ri 0)))
+              (turrets-valid? ts g (fx+ i 1) (fx+ cnt 1)) nil))))))
+
+  ;; True when every enemy slot has non-negative hp/max_hp/slow_t and active enemies stay within bounds with hp <= max_hp.
+  (def- enemies-valid? ((es f64-vec) (i i64)) -> bool
+    (if (fx>= i 32) t
+      (let* ((b (fx* i 5))
+             (ex (f64-vec-ref es b)) (ey (f64-vec-ref es (fx+ b 1)))
+             (hp (f64-vec-ref es (fx+ b 2))) (mhp (f64-vec-ref es (fx+ b 3))) (sl (f64-vec-ref es (fx+ b 4))))
+        (if (or (f64< hp 0.0) (f64< mhp 0.0) (f64< sl 0.0)
+                (and (f64> hp 0.0) (or (f64> hp mhp) (f64< ex 0.0) (f64> ex 360.0) (f64< ey 0.0) (f64> ey 640.0))))
+          nil (enemies-valid? es (fx+ i 1))))))
+
   (def td-restore ((raw str)) -> (r/Result TdState i64)
     (let* ((contract (td-param-contract))
            (vrc (gcore/ag-verify-agst-envelope raw (td-schema-hash) (td-fixed-dt-us) contract)))
@@ -622,38 +718,44 @@
                       (vw (bytes-u32-at body 32)) (vh (bytes-u32-at body 36))
                       (rm (bytes-u32-at body 40)) (ptd (bytes-u32-at body 44))
                       (wid-raw (gcore/agsnapshotheader-world-id h)))
-                 (if (or (fx< wid-raw 0) (fx>= wid-raw 6)
-                         (fx< wv 1) (fx> wv 1000) (fx> hp 100) (fx< kd 2) (fx> kd 4) (fx> go 1) (fx> rm 200) (fx> ptd 1)
+                 (if (or (fx< wid-raw 0) (fx>= wid-raw 6) (fx< (gcore/agsnapshotheader-score h) 0)
+                         (fx< wv 1) (fx> wv 1000) (fx> hp 100) (fx> sh 2147483647) (fx< kd 2) (fx> kd 4)
+                         (fx> kl 2147483647) (fx> go 1) (fx> rm 200) (fx> ptd 1)
                          (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192)
                          (not (fx= (byte body 197) 0)) (not (fx= (byte body 198) 0)) (not (fx= (byte body 199) 0)))
                    (r/Err (gcore/ag-err-bad-input))
                    (match (read-f64-chk body 48 0 4 (f64-vec-make 4 0.0))
                      ((r/None) (r/Err (gcore/ag-err-bad-input)))
                      ((r/Some pf)
-                      (match (read-u8-chk body 80 0 117 4 (u8-vec-make 117 0))
-                        ((r/None) (r/Err (gcore/ag-err-bad-input)))
-                        ((r/Some g)
-                         (if (or (not (fx= (u8-vec-ref g 4) 0)) (not (fx= (u8-vec-ref g 112) 0)) (not (path-open? g)))
-                           (r/Err (gcore/ag-err-bad-input))
-                           (match (read-f64-chk body 200 0 60 (f64-vec-make 60 0.0))
-                             ((r/None) (r/Err (gcore/ag-err-bad-input)))
-                             ((r/Some ts)
-                              (match (read-f64-chk body 680 0 160 (f64-vec-make 160 0.0))
-                                ((r/None) (r/Err (gcore/ag-err-bad-input)))
-                                ((r/Some es)
-                                 (let ((sc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
-                                             (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
-                                               (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
-                                                 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 24 0)
-                                                   0 (u32->i32 (gcore/agsnapshotheader-tick h)))
-                                                   1 (gcore/agsnapshotheader-score h))
-                                                   2 wid-raw)
-                                                   3 (u32->i32 seed)) 4 (u32->i32 rng)) 5 wv) 6 hp) 7 sh) 8 kd) 9 kl) 10 go)
-                                                 11 vw) 12 vh) 13 (gcore/agsnapshotheader-accum-us h))
-                                                 14 (gcore/agsnapshotheader-catchup-rem h))
-                                                 15 (gcore/agsnapshotheader-pending-edges h))
-                                                 16 (u32->i32 (gcore/agsnapshotheader-commit-seq h)))
-                                                 17 (u32->i32 mgen)) 18 (if has-agov 1 0))))
-                                   (r/Ok (make-tdstate (i32-vec-set (i32-vec-set sc 21 ptd) 22 rm) pf g ts es (f64-vec-make 64 0.0)
-                                                       (f64-vec-make 32 0.0) (f64-vec-make 16 0.0) params)))))))))))))))))))))
-)
+                      (if (not (pf-nonneg? pf 0))
+                        (r/Err (gcore/ag-err-bad-input))
+                        (match (read-u8-chk body 80 0 117 4 (u8-vec-make 117 0))
+                          ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                          ((r/Some g)
+                           (if (or (not (fx= (u8-vec-ref g 4) 0)) (not (fx= (u8-vec-ref g 112) 0)) (not (path-open? g)))
+                             (r/Err (gcore/ag-err-bad-input))
+                             (match (read-f64-chk body 200 0 60 (f64-vec-make 60 0.0))
+                               ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                               ((r/Some ts)
+                                (if (not (turrets-valid? ts g 0 0))
+                                  (r/Err (gcore/ag-err-bad-input))
+                                  (match (read-f64-chk body 680 0 160 (f64-vec-make 160 0.0))
+                                    ((r/None) (r/Err (gcore/ag-err-bad-input)))
+                                    ((r/Some es)
+                                     (if (not (enemies-valid? es 0))
+                                       (r/Err (gcore/ag-err-bad-input))
+                                       (let ((sc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+                                                   (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+                                                     (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set
+                                                       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 24 0)
+                                                         0 (u32->i32 (gcore/agsnapshotheader-tick h)))
+                                                         1 (gcore/agsnapshotheader-score h))
+                                                         2 wid-raw)
+                                                         3 (u32->i32 seed)) 4 (u32->i32 rng)) 5 wv) 6 hp) 7 sh) 8 kd) 9 kl) 10 go)
+                                                       11 vw) 12 vh) 13 (gcore/agsnapshotheader-accum-us h))
+                                                       14 (gcore/agsnapshotheader-catchup-rem h))
+                                                       15 (gcore/agsnapshotheader-pending-edges h))
+                                                       16 (u32->i32 (gcore/agsnapshotheader-commit-seq h)))
+                                                       17 (u32->i32 mgen)) 18 (if has-agov 1 0))))
+                                         (r/Ok (make-tdstate (i32-vec-set (i32-vec-set sc 21 ptd) 22 rm) pf g ts es (f64-vec-make 64 0.0)
+                                                             (f64-vec-make 32 0.0) (f64-vec-make 16 0.0) params)))))))))))))))))))))))))
