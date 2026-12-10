@@ -64,11 +64,13 @@
     (let ((g (ceil-div n 256))) (if (fx< g 1) 1 g)))
 
   ;; Grid Y for 8-warp backward prep (16 stripes for N >= 2048 give exact 128-row stripes at M = 2048;
-  ;; for 1024 <= N < 2048, uses 28 stripes at M >= 4096 for full 108-SM saturation and 14 for smaller M; 16 for N < 1024).
+  ;; for 1024 <= N < 2048, uses 28 stripes at M >= 4096 for full 108-SM saturation and 14 for smaller M;
+  ;; for 512 <= N < 1024 at M >= 4096, uses 54 stripes -> 2*54 = 108 CTAs for exact 1-wave A100 saturation).
   (def dcn-tc-bwd-prep8w-grid-y ((m i64) (n i64)) -> i64
     (let* ((cap (cond ((fx>= n 2048) 16)
                       ((and (fx>= n 1024) (fx>= m 4096)) 28)
                       ((fx>= n 1024) 14)
+                      ((and (fx>= n 512) (fx>= m 4096)) 54)
                       (t 16)))
            (step (cond ((fx>= n 2048) 64) ((fx>= n 1024) 128) (t 32)))
            (g (ceil-div m step)))
