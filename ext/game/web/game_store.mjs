@@ -92,10 +92,18 @@ export class AlienGameStore {
     return this.backend;
   }
 
+  _safeKey(key) {
+    const k = String(key).replace(/[^a-zA-Z0-9._-]/g, '_');
+    return (!k || k === '.' || k === '..') ? '_' : k;
+  }
+
   _key(k) { return `${this.ns}:${k}`; }
 
   async getJson(key, fallback = null) {
-    const safeKey = String(key).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const safeKey = this._safeKey(key);
+    if (this.backend === 'memory' && this.mem.has(safeKey)) {
+      return this.mem.get(safeKey);
+    }
     if (this.backend === 'opfs' && this.opfsDir) {
       try {
         const fh = await this.opfsDir.getFileHandle(`${safeKey}.json`);
@@ -103,8 +111,9 @@ export class AlienGameStore {
         const parsed = JSON.parse(await file.text());
         if (parsed !== null && parsed !== undefined) return parsed;
       } catch (_) {
-        // Fall through to localStorage (in case a prior OPFS write failed and fell back)
+        // Fall through to in-memory cache or localStorage
       }
+      if (this.mem.has(safeKey)) return this.mem.get(safeKey);
     }
     if (this.backend === 'localStorage' || (this.probe && this.probe.localStorage)) {
       try {
@@ -119,18 +128,31 @@ export class AlienGameStore {
   }
 
   async setJson(key, value) {
-    const safeKey = String(key).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const text = JSON.stringify(value);
+    const safeKey = this._safeKey(key);
+    let text;
+    try {
+      text = JSON.stringify(value);
+    } catch (_) {
+      return { ok: false, backend: this.backend, error: 'unserializable' };
+    }
+    if (typeof text !== 'string') {
+      return { ok: false, backend: this.backend, error: 'unserializable' };
+    }
     this.mem.set(safeKey, value);
     if (this.backend === 'opfs' && this.opfsDir) {
+      let w = null;
       try {
         const fh = await this.opfsDir.getFileHandle(`${safeKey}.json`, { create: true });
-        const w = await fh.createWritable();
+        w = await fh.createWritable();
         await w.write(text);
         await w.close();
         return { ok: true, backend: 'opfs' };
       } catch (_) {
+        if (w && typeof w.abort === 'function') {
+          try { await w.abort(); } catch (_) {}
+        }
         // Quota or write failure -> demote cleanly to localStorage or memory
+        this.opfsDir = null;
         this.backend = this.probe && this.probe.localStorage ? 'localStorage' : 'memory';
       }
     }
@@ -147,11 +169,14 @@ export class AlienGameStore {
 
   async recordHighScore(gameId, score, meta = {}) {
     const rawPrev = await this.getJson(`hi_${gameId}`, null);
-    const prev = (rawPrev && typeof rawPrev === 'object') ? rawPrev : { bestScore: 0, runs: 0, updatedAt: 0 };
+    const prev = (rawPrev && typeof rawPrev === 'object' && !Array.isArray(rawPrev))
+      ? rawPrev : { bestScore: 0, runs: 0, updatedAt: 0 };
     const s = Math.max(0, Math.floor(Number.isFinite(score) ? score : 0));
+    const prevBest = Math.max(0, Number.isFinite(prev.bestScore) ? Math.floor(prev.bestScore) : 0);
+    const prevRuns = Math.max(0, Number.isFinite(prev.runs) ? Math.floor(prev.runs) : 0);
     const next = {
-      bestScore: Math.max(Number.isFinite(prev.bestScore) ? prev.bestScore : 0, s),
-      runs: (Number.isFinite(prev.runs) ? prev.runs : 0) + 1,
+      bestScore: Math.max(prevBest, s),
+      runs: prevRuns + 1,
       lastScore: s,
       meta,
       updatedAt: Date.now(),
