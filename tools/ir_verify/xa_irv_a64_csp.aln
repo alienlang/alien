@@ -1136,9 +1136,13 @@
 (def- xav-a64-csp-same-val-p (a b) -> bool
   (pairp (xav-a64-csp-tinter (xav-a64-csp-tnames a) (xav-a64-csp-tnames b))))
 
-;; `st` with every register token [r, 64) mapped through `f`.
+;; `st` with every register token [r, 64) mapped through `f`, skipping vector copy when unchanged.
 (def- xav-a64-csp-st-map-regs ((st vec) (r i64) (f (fn (any) any))) -> vec
-  (if (fx>= r 64) st (xav-a64-csp-st-map-regs (put st r (funcall f (at st r))) (fx+ r 1) f)))
+  (if (fx>= r 64)
+    st
+    (let* ((v (at st r))
+           (nv (funcall f v)))
+      (xav-a64-csp-st-map-regs (if (eq nv v) st (put st r nv)) (fx+ r 1) f))))
 
 ;; Token of GPR operand `r` (`sp-p`: register 31 is sp, else the zero register).
 (def- xav-a64-csp-gtok ((st vec) (r any) (sp-p bool)) -> any
@@ -1424,12 +1428,16 @@
 ;; `st` with the value name `nm` dropped from every word (a def anchor of `nm` redefines it: older copies hold an older
 ;; instance's bits, preserving `fxk`/`gcok` GC-safety when the last name of a GC-safe token is dropped).
 (def- xav-a64-csp-kill ((st vec) nm (gcs map)) -> vec
-  (let ((rn (lambda (x) -> any
-              (if (xav-a64-csp-tok-has-p x nm)
-                (let ((r (xav-a64-csp-tmk (car x) (xav-list-fold (lambda ((a list) n) -> list (if (equal n nm) a (cons n a))) nil (xav-a64-csp-tnames x)))))
-                  (cond ((not (eq r 'unk)) r) ((xav-a64-csp-gc-safe-p x gcs) 'gcok) (t 'unk)))
-                x))))
-    (put (xav-a64-csp-st-map-regs st 0 rn) 64 (map-fold (lambda ((m map) (k i64) t1) -> map (put m k (funcall rn t1))) (map) (at st 64)))))
+  (let* ((rn (lambda (x) -> any
+               (if (xav-a64-csp-tok-has-p x nm)
+                 (let ((r (xav-a64-csp-tmk (car x) (xav-list-fold (lambda ((a list) n) -> list (if (equal n nm) a (cons n a))) nil (xav-a64-csp-tnames x)))))
+                   (cond ((not (eq r 'unk)) r) ((xav-a64-csp-gc-safe-p x gcs) 'gcok) (t 'unk)))
+                 x)))
+         (s1 (xav-a64-csp-st-map-regs st 0 rn))
+         (m0 (at s1 64))
+         (m1 (map-fold (lambda ((m map) (k i64) t1) -> map
+                         (let ((t2 (funcall rn t1))) (if (eq t2 t1) m (put m k t2)))) m0 m0)))
+    (if (eq m1 m0) s1 (put s1 64 m1))))
 
 ;; `st` with `nm` dropped (xav-a64-csp-kill) when `kill-p` (an anchor of the identity class's root itself; a copy's
 ;; anchor names the same bits).
@@ -1438,8 +1446,12 @@
 
 ;; `st` with every word holding token `from` set to `to`.
 (def- xav-a64-csp-subst-tok ((st vec) from to) -> vec
-  (let ((rn (lambda (x) -> any (if (equal x from) to x))))
-    (put (xav-a64-csp-st-map-regs st 0 rn) 64 (map-fold (lambda ((m map) (k i64) t1) -> map (put m k (funcall rn t1))) (map) (at st 64)))))
+  (let* ((rn (lambda (x) -> any (if (equal x from) to x)))
+         (s1 (xav-a64-csp-st-map-regs st 0 rn))
+         (m0 (at s1 64))
+         (m1 (map-fold (lambda ((m map) (k i64) t1) -> map
+                         (let ((t2 (funcall rn t1))) (if (eq t2 t1) m (put m k t2)))) m0 m0)))
+    (if (eq m1 m0) s1 (put s1 64 m1))))
 
 ;; Token a copying instruction `ins` copies in state `st`: the source of a register move, or the frame word of an 8-byte
 ;; load through a frame address (a reload); nil for any other instruction.

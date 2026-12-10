@@ -609,7 +609,7 @@
       "unrestored callee-saved register")
     ;; callee-saved x19 restored from a different slot than it was saved to
     (list "a64-neg-b4-cs-wrong-slot" nil
-      (xav-a64-dump "xfn_b4n22" '((lbl "xfn_b4n22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (movz 19 1 0) (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      (xav-a64-dump "xfn_b4n22" '((lbl "xfn_b4n22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (stur-x 0 29 -8) (movz 19 1 0) (ldur-x 19 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "unrestored callee-saved register")
     ;; validated closure call in a frameless function clobbers x30
     (list "a64-neg-b4-blr-frameless" nil
@@ -786,7 +786,8 @@
   (xav-a64-dump fname
     (append (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32))
       (append pre
-        '((and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 16 0 4) (blr 16)
+        '((and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lx")
+          (mov-rr 9 0) (ldur-x 16 0 4) (blr 16)
           (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
 
 ;; Build a frameless function that runs `pre`, then tail-calls rt_tail_guard (guard code 1 in x11).
@@ -833,9 +834,9 @@
     (list "a64-neg-w6-a7-stack-launder" t
       (xav-a64-w6-clo-call "xfn_w6a8" '((movz 0 4 0) (movk 0 4096 1) (stur-x 0 29 -16) (ldur-x 0 29 -16)))
       "unvalidated indirect call blr x16")
-    ;; A7: a never-written stack slot holds stale bytes
+    ;; A7: a never-written stack slot holds stale bytes (rejected immediately as an unwritten stack read)
     (list "a64-neg-w6-a7-stack-uninit" t (xav-a64-w6-clo-call "xfn_w6a9" '((ldur-x 0 29 -16)))
-      "unvalidated indirect call blr x16")
+      "read of unwritten stack bytes")
     ;; A7: a partial store over an eligible spill slot makes it forged
     (list "a64-neg-w6-a7-stack-partial" t
       (xav-a64-w6-clo-call "xfn_w6a10" '((stur-x 0 29 -16) (stur-w 1 29 -12) (ldur-x 0 29 -16)))
@@ -1008,14 +1009,14 @@
     ;; a pair load into d10/d11 from slots that never saved them
     (list "a64-neg-w6-a6-ldp-d-unsaved" t
       (xav-a64-dump "xfn_w6c9"
-        '((lbl "xfn_w6c9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldp-d-off 10 11 29 -2)
+        '((lbl "xfn_w6c9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stp-off 0 1 29 -2) (ldp-d-off 10 11 29 -2)
           (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "unrestored callee-saved register(s) mask=1536")
     ;; d8 restored from a different slot than it was saved to
     (list "a64-neg-w6-a6-wrong-slot" t
       (xav-a64-dump "xfn_w6c10"
-        '((lbl "xfn_w6c10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-d 8 29 -16) (fmov-dx 8 0)
-          (ldur-d 8 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        '((lbl "xfn_w6c10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-d 8 29 -16) (stur-x 0 29 -8)
+          (fmov-dx 8 0) (ldur-d 8 29 -8) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "unrestored callee-saved register(s) mask=128")
     ;; a 32-bit ldr-s restore zeroes the upper half of d8
     (list "a64-neg-w6-a6-partial-restore" t
@@ -1372,7 +1373,7 @@
           (v-dup-elt s4 8 8 0) (ldr-q 8 31 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
     (list "a64-pos-w6-rv-literal-spill-across-call" t
       (xav-a64-w6-framed "xfn_w6p15"
-        '((adr-lbl-add 0 "xstr_7" 2) (stur-x 0 29 -16) (bl "rt_b_car") (ldur-x 0 29 -16) (bl "rt_b_cons"))))
+        '((adr-lbl-add 0 "xstr_7" 2) (stur-x 0 29 -16) (bl "rt_b_car") (ldur-x 0 29 -16) (movz 1 7 0) (bl "rt_b_cons"))))
     (list "a64-pos-w6-rv-ldr-rx-heap" t (xav-a64-w6-clo-call "xfn_w6p16" '((ldr-rx 0 1 2 1))))
     ;; compiler shape: a static boxed f64 constant on a (dead) fixnum fast path is converted into an FP register
     (list "a64-pos-w6-rv-static-f64-scvtf" t
@@ -1472,8 +1473,8 @@
     ;; a decremented fuel copy kept across a call (the callee ticks the fuel)
     (list "a64-neg-w7-fuel-stale-across-bl" nil
       (xav-a64-dump "xfn_w7a8"
-        '((lbl "xfn_w7a8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (ldr-x 12 28 328) (subs-i 12 12 1)
-         (bl "rt_b_cons") (str-x 12 28 328) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        '((lbl "xfn_w7a8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 19 29 -16) (ldr-x 19 28 328)
+         (subs-i 19 19 1) (bl "rt_b_cons") (str-x 19 28 328) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "sandbox fuel [x28 + 328]")
     ;; a register pair stored over the fuel word
     (list "a64-neg-w7-fuel-pair-store" nil
@@ -1835,7 +1836,8 @@
     (cons (list fname 0 32 t
             (append (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31))
               (append pre
-                '((and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 16 0 4) (blr 16)
+                '((and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lx")
+                  (mov-rr 9 0) (ldur-x 16 0 4) (blr 16)
                   (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
           more)))
 
@@ -2071,7 +2073,7 @@
           '(blr 16) '(ldur-x 2 0 7) '(lbl ".Lq") '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
 
 ;; The closure call through x0's own code word (x9 its closure) that ends most W9-3 capture-count fixtures.
-(def- xav-a64-w93-own-call () -> list '((ldur-x 16 0 4) (blr 16)))
+(def- xav-a64-w93-own-call () -> list '((ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lw93x") (ldur-x 16 0 4) (blr 16)))
 
 ;; Negative W9-3 fixtures (direct entry): a function that reads x9 on entry is entered only through the code word of
 ;; its own closure or by itself with its unmodified entry x9, so another function's guarded heap closure (a direct,
@@ -2109,7 +2111,7 @@
         (xav-a64-w87-call "xfn_w93a6" '((bl "xfn_w93a6r") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
                                         (bl "xfn_lam_9386"))
           (list (xav-a64-w93-fn "xfn_w93a6r" '((adr-lbl-add 0 "xclo_w93a6r" 4) (ret))) (xav-a64-w87-reader "xfn_lam_9386")))
-        (cat "xfn_w93a6@8: function xfn_lam_9386 " rd))
+        "xfn_w93a6@8: function xfn_lam_9386 reads x9 as its closure environment but is entered with a static closure record in x9 (no captured slots)")
       (list "a64-neg-w93-launder-heap-store" nil
         (list 'xa-air-a64-mir-dump "a64-test" nil nil
           (list (xav-a64-w93-fn "xfn_w93a7" '((adr-lbl-add 0 "xclo_w93a7" 4) (stur-x 0 1 7) (ldur-x 2 1 7) (and-bm 17 2 0 2)
@@ -2441,7 +2443,11 @@
       (list "a64-neg-tcl-fp-tc-alias" t
         (xav-a64-w6-framed "xfn_tcla06"
           '((ldr-x 16 29 0) (add-i 11 28 224) (str-x 16 11 0) (ldr-d 0 11 0) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)))
-        (cat "xfn_tcla06@7: " fp))
+        "xfn_tcla06@6: forbidden MV count/marker store through non-x28 TC copy [x28 + 224]")
+      (list "a64-neg-tcl-fp-tc-alias-load" t
+        (xav-a64-w6-framed "xfn_tcla06b"
+          '((ldr-x 16 29 0) (str-x 16 28 224) (add-i 11 28 224) (ldr-d 0 11 0) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)))
+        (cat "xfn_tcla06b@7: " fp))
       (list "a64-neg-tcl-fp-own-x29" t
         (xav-a64-w6-framed "xfn_tcla07" '((str-x 29 28 224) (ldr-d 0 28 224) (fmov-xd 9 0) (movz 0 4096 0) (str-x 0 9 8)))
         (cat "xfn_tcla07@5: " fp))
@@ -2931,7 +2937,7 @@
                                                           (append (xav-a64-isr-x9-neg-cases)
                                                             (append (xav-a64-neg-frame-link-cases)
                                                               (append (xav-a64-neg-tc-link-cases)
-                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))
+                                                                (append (xav-a64-neg-r141c-cases) (append (xav-a64-neg-vscr-cases) (append (xav-a64-neg-r159-cases) (append (xav-a64-neg-r159-cases-b) (append (xav-a64-neg-r159b-cases) (append (xav-a64-neg-r159b-cases-b) (append (xav-a64-neg-r159c-cases) (append (xav-a64-neg-r159c-cases-b) (append (xav-a64-neg-r181b-cases) (append (xav-a64-w2-d4a-neg-cases) (append (xav-a64-neg-r191-staged-cases) (append (xav-a64-neg-r191-unwritten-cases) (append (xav-a64-neg-r191b-cd-cases) (append (xav-a64-neg-r191c-cases-a) (append (xav-a64-neg-r191c-cases-b) (append (xav-a64-neg-r191d-cases-a) (append (xav-a64-neg-r191d-cases-b) (append (xav-a64-neg-r191e-cases-a) (append (xav-a64-neg-r191e-cases-b) (append (xav-a64-neg-r191f-cases-a) (append (xav-a64-neg-r191f-cases-b) (append (xav-a64-neg-r191g-cases-a) (append (xav-a64-neg-r191g-cases-b) (append (xav-a64-neg-r191h-cases-a) (append (xav-a64-neg-r191h-cases-b) (append (xav-a64-neg-r191h-cases-c) (xav-a64-neg-csp-cases))))))))))))))))))))))))))))))))))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
@@ -2942,7 +2948,7 @@
                             (append (xav-a64-w93-pos-cases)
                               (append (xav-a64-isr-x9-pos-cases)
                                 (append (xav-a64-frame-link-pos-cases)
-                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (xav-a64-csp-pos-cases))))))))))))))))))))
+                                  (append (xav-a64-tc-link-pos-cases) (append (xav-a64-r141c-pos-cases) (append (xav-a64-r159-pos-cases) (append (xav-a64-r159b-pos-cases) (append (xav-a64-r159c-pos-cases) (append (xav-a64-r181b-pos-cases) (append (xav-a64-w2-d4a-pos-cases) (append (xav-a64-r191-pos-cases) (append (xav-a64-r191d-pos-cases) (append (xav-a64-r191e-pos-cases) (append (xav-a64-r191f-pos-cases) (append (xav-a64-r191g-pos-cases) (append (xav-a64-r191h-pos-cases) (xav-a64-csp-pos-cases))))))))))))))))))))))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss (xav-a64-csp-legacy-tbls rt-a) (xav-a64-csp-legacy-tbls rt-b) 0)
       (if (null okp)
         (vec nil 0 np nil errp)
