@@ -965,7 +965,23 @@
                  (xa-be-a64-parse-ir "((mov-rr 5 1) (stur-x 2 29 -24) (ldur-x 5 29 -24) (add-r 0 5 2) (mov-rr 5 1) (ret))")))
         (ir-mv (xa-be-a64-peep-dce-retarget
                  (xa-be-a64-parse-ir "((lbl \"xfn_mv\") (bl \"xfn_h\") (str-x 31 28 224) (movz 1 336 0) (movz 16 2 0) (ldr-x 17 29 0) (stp-off 16 17 28 27) (ret))")
-                 (map) nil)))
+                 (map) nil))
+        (ir-fp-ldp (xa-be-a64-peep-pair-ldst
+                     (xa-be-a64-parse-ir "((ldr-x 30 29 8) (str-x 30 29 16) (ldr-x 29 29 0) (ret))") nil))
+        (ir-fp-init1 (xa-be-a64-peep-pair-ldst
+                       (xa-be-a64-parse-ir "((stp-off 16 16 29 -4) (ldr-x 29 29 0) (stur-x 0 29 -32) (ret))") nil))
+        (ir-fp-init2 (xa-be-a64-peep-pair-ldst
+                       (xa-be-a64-parse-ir "((stp-off 16 16 29 -4) (str-x 5 29 -28) (stur-x 0 29 -32) (ret))") nil))
+        (ir-fp-init3 (xa-be-a64-peep-pair-ldst
+                       (xa-be-a64-parse-ir "((stp-off 16 16 29 -4) (ldur-x 5 29 -28) (stur-x 0 29 -32) (ret))") nil))
+        (ir-fp-init4 (xa-be-a64-peep-pair-ldst
+                       (xa-be-a64-parse-ir "((stp-off 16 16 29 -4) (ldp-off 29 5 29 -2) (stur-x 0 29 -32) (ret))") nil))
+        (ir-nil-ref1 (xa-be-a64-peep-post-loop
+                       (xa-be-a64-parse-ir "((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))")
+                       (map) nil))
+        (ir-nil-ref2 (xa-be-a64-peep-post-loop
+                       (xa-be-a64-parse-ir "((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))")
+                       (map) nil)))
     (and (xa-be-a64-ir-has-exact-op-p ir-jtb (list 'add-i 16 0 16))
          (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'add-i 16 0 16))
          (xa-be-a64-ir-has-exact-op-p ir-x16 (list 'ldr-rx 3 16 4 3))
@@ -976,7 +992,14 @@
          (xa-be-a64-ir-has-exact-op-p ir-sw (list 'cmp-r 17 16))
          (xa-be-a64-ir-has-exact-op-p ir-rl (list 'mov-rr 5 2))
          (xa-be-a64-ir-has-exact-op-p ir-rl (list 'mov-rr 5 1))
-         (xa-be-a64-ir-has-exact-op-p ir-mv (list 'movz 1 336 0)))))
+         (xa-be-a64-ir-has-exact-op-p ir-mv (list 'movz 1 336 0))
+         (not (xa-be-a64-ir-has-op-p ir-fp-ldp 'ldp-off))
+         (xa-be-a64-ir-has-exact-op-p ir-fp-init1 (list 'stp-off 16 16 29 -4))
+         (xa-be-a64-ir-has-exact-op-p ir-fp-init2 (list 'stp-off 16 16 29 -4))
+         (xa-be-a64-ir-has-exact-op-p ir-fp-init3 (list 'stp-off 16 16 29 -4))
+         (xa-be-a64-ir-has-exact-op-p ir-fp-init4 (list 'stp-off 16 16 29 -4))
+         (xa-be-a64-ir-has-op-p ir-nil-ref1 'tbnz)
+         (xa-be-a64-ir-has-op-p ir-nil-ref2 'cmp-i))))
 
 ;; Combined P9 AArch64 peephole/NHR/f64-constant selftest returning t, or raising with the failing group's name.
 (def xa-be-a64-p9-peep-selftest ()
