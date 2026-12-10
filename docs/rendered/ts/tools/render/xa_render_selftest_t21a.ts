@@ -321,7 +321,23 @@ export function xarT21aTestRun(td: unknown): boolean {
       ? xarT21aHasAll(cast, ["(newtype userid i64)", "(make-userid 20)", "(userid-val a)"])
       : null
   );
-  const thOk = xarThreadBadHeadP("newtype");
+  const thOk = (
+    al_truthy(xarThreadBadHeadP("newtype"))
+      ? (
+        al_truthy(xarThreadBadHeadP("pack-dyn"))
+          ? (
+            al_truthy(xarThreadBadHeadP("quasiquote"))
+              ? (
+                al_truthy(xarThreadBadHeadP("unquote"))
+                  ? (al_truthy(xarThreadBadHeadP("unquote-splicing")) ? xarThreadBadHeadP("defmacro") : null)
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
   const pyOk = xarStRunPy(td, "t21a py", py, "print(run_nt())", "42");
   const jsOk = xarStRunJs(td, "t21a js", js, "console.log(runNt().toString());", "42");
   const tsOk = xarT21aCheckTsc(td, "t21a_nt", ts);

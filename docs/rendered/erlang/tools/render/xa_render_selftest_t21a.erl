@@ -312,7 +312,27 @@ xar_t21a_test_run(Td) ->
             xar_t21a_has_all(Cast, ["(newtype userid i64)", "(make-userid 20)", "(userid-val a)"]);
         false -> nil
     end,
-    ThOk = xar_thread_bad_head_p("newtype"),
+    ThOk = case al_truthy(xar_thread_bad_head_p("newtype")) of
+        true ->
+            case al_truthy(xar_thread_bad_head_p("pack-dyn")) of
+                true ->
+                    case al_truthy(xar_thread_bad_head_p("quasiquote")) of
+                        true ->
+                            case al_truthy(xar_thread_bad_head_p("unquote")) of
+                                true ->
+                                    case al_truthy(xar_thread_bad_head_p("unquote-splicing")) of
+                                        true ->
+                                            xar_thread_bad_head_p("defmacro");
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     PyOk = xar_st_run_py(Td, "t21a py", Py, "print(run_nt())", "42"),
     JsOk = xar_st_run_js(Td, "t21a js", Js, "console.log(runNt().toString());", "42"),
     TsOk = xar_t21a_check_tsc(Td, "t21a_nt", Ts),
