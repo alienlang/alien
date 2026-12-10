@@ -103,7 +103,7 @@
     (srch/make-staticrankspec t 1 t)))
 
 ;; Generate n-docs rows directly into (rows-map . batch-list) for single-pass search-bulk-load!
-(def- gen-docs-loop ((vocab (vec str)) (i i64) (n i64) (r i64) (rows (map i64 dbt/DbRow))
+(def- gen-docs-loop ((vocab (vec str)) (i i64) (n i64) (r i64) (rows (!map i64 dbt/DbRow))
                      (batch (list (pair i64 (vec dbt/DbVal)))))
     -> (pair (map i64 dbt/DbRow) (list (pair i64 (vec dbt/DbVal))))
   (if (fx> i n)
@@ -259,7 +259,7 @@
          (admf (match (sseg/search-seg-encode sd sg0)
                  ((res/Ok b) b) ((res/Err _) "")))
          (tw5 (sys-time-ns))
-         (q0 (match (sseg/search-seg-open admf)
+         (q0 (match (sseg/search-seg-open-view admf)
                ((res/Ok vw)
                 (let ((ords (sseg/search-seg-view-pref12-top200 vw (ksquery-text (car qs)))))
                   (if (null ords) 0 (len ords))))
