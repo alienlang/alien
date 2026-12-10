@@ -2875,7 +2875,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             sexp(
               al_sym("call-void"),
               "rt_acr_madvise_pages",
-              sexp(al_sym("+"), al_sym("tc"), int64_t{73728}),
+              sexp(al_sym("+"), al_sym("tc"), int64_t{73760}),
               sexp(al_sym("+"), al_sym("tc"), int64_t{122880}),
               al_sym("pg")
             )
@@ -5260,6 +5260,11 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
       al_sym("->"),
       sexp(al_sym("i64")),
       sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("v"))
+      ),
       sexp(
         al_sym("let"),
         sexp(sexp(al_sym("msg"), al_sym("i64"), sexp(al_sym("call"), "rt_acr_msg_alloc"))),
@@ -14717,6 +14722,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                         sexp(
                           al_sym("or"),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
+                          sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
                           sexp(al_sym("=="), al_sym("sub"), int64_t{176}),

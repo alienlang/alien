@@ -1599,19 +1599,22 @@ def xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, td):
         )
     elif al_truthy(tc_r15_p):
         return xa_append_fast(
-            [
-                [0, (pfx + "alien_abi_version")],
-                [4, 0, 1],
-                [21],
-                [0, (pfx + "alien_lib_init")],
-                [7, "rt_lib_init"],
-                [0, (pfx + "alien_lib_thread_detach")],
-                [7, "rt_lib_thread_detach"],
-                [0, (pfx + "alien_lib_shutdown")],
-                [7, "rt_lib_shutdown"],
-                [0, (pfx + "alien_last_error")],
-                [7, "rt_lib_last_error"]
-            ],
+            xa_append_fast(
+                xa_be_x64_emit_eb_lifecycle_wrappers(pfx),
+                [
+                    [0, (pfx + "alien_abi_version")],
+                    [4, 0, 1],
+                    [21],
+                    [0, (pfx + "alien_lib_init")],
+                    [7, "rt_lib_init"],
+                    [0, (pfx + "alien_lib_thread_detach")],
+                    [7, "rt_lib_thread_detach"],
+                    [0, (pfx + "alien_lib_shutdown")],
+                    [7, "rt_lib_shutdown"],
+                    [0, (pfx + "alien_last_error")],
+                    [7, "rt_lib_last_error"]
+                ]
+            ),
             xa_be_x64_emit_tc_r15_lib_helpers()
         )
     else:

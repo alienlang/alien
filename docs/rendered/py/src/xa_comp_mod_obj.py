@@ -1503,7 +1503,7 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
     rt_split = xa_rt_bss_split(xa_append_fast(rt_base, rt_pal), 0, 49)
     rt_bss_labels = tail(tail(rt_split))
     ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
-    watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
+    watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
     _dup = xa_obj_x64_sdefs_check_dup(rt_sdefs, watch, xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, {})))
     def_m = (
         lambda __th_1:
@@ -1527,7 +1527,7 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
     _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc))
     exp_csyms = xa_obj_export_c_syms(exps, None)
     gdefs = (
-        xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+        xa_append_fast(xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc), exp_csyms)
         if al_truthy(lib_p)
         else cons("main", exp_csyms)
     )
@@ -1711,7 +1711,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         rt_split = xa_rt_bss_split(xa_append_fast(xa_append_fast(rt_base, rt_pal), udata), 0, 49)
         rt_bss_labels = tail(tail(rt_split))
         ndata = xa_norm_insts(head(rt_split))
-        watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
+        watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
         _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, {}))
         def_m = (
             lambda __th_1:
@@ -1725,7 +1725,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc))
         exp_csyms = xa_obj_export_c_syms(exps, None)
         gdefs = (
-            xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+            xa_append_fast(xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc), exp_csyms)
             if al_truthy(lib_p)
             else cons("main", exp_csyms)
         )
@@ -2074,7 +2074,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     data_all = xa_append_fast(head(rt_split), udata)
     exp_csyms = xa_obj_export_c_syms(exps, None)
     gdefs = (
-        xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+        xa_append_fast(xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc), exp_csyms)
         if al_truthy(lib_p)
         else cons("main", exp_csyms)
     )
@@ -2583,7 +2583,7 @@ def xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx
     _verify = (xa_air_m4b_verify_user(nth(1, prep)) if al_truthy(check_p) else True)
     obj_bytes = xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, shk)
     if al_truthy(has_hdr):
-        write_file(hdr_path, xa_ffi_emit_header_ext(head(ffi), tail(ffi), pfx))
+        write_file(hdr_path, xa_ffi_emit_header_for_tgt(head(ffi), tail(ffi), pfx, td))
     if al_truthy(has_mm):
         write_file(
             modmap_path,

@@ -1215,6 +1215,8 @@ pub fn xa_air_kind_info_lo(name: Val) -> Val {
         vec![40, 5, -5, 3, None]
     } else if (name == "closure") {
         vec![32, 4, -4, -1, true]
+    } else if (name == "ext-bytes") {
+        vec![64, 5, -5, 35, None]
     } else if (name == "f32-vec") {
         vec![88, 5, -5, -1, true]
     } else if (name == "f64") {
@@ -1306,6 +1308,14 @@ pub fn xa_air_tc_slot_info_lo(name: Val) -> Val {
         vec![200, None]
     } else if (name == "extra-args") {
         vec![512, true]
+    } else if (name == "ext-bytes-live-cnt") {
+        vec![73752, None]
+    } else if (name == "ext-bytes-owner-id") {
+        vec![73728, None]
+    } else if (name == "ext-bytes-tab-cap") {
+        vec![73744, None]
+    } else if (name == "ext-bytes-tab-ptr") {
+        vec![73736, None]
     } else if (name == "ffi-cleanup-top") {
         vec![70064, None]
     } else if (name == "ffi-depth") {

@@ -345,6 +345,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               al_sym("or"),
               sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+              sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -1747,6 +1748,29 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
             al_sym("if"),
             sexp(
               al_sym("and"),
+              sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
+              sexp(
+                al_sym("=="),
+                sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("obj")), int64_t{8}),
+                int64_t{7}
+              )
+            ),
+            sexp(
+              al_sym("progn"),
+              sexp(
+                al_sym("store"),
+                al_sym("i64"),
+                sexp(al_sym("i64->ptr"), al_sym("st")),
+                int64_t{48},
+                int64_t{1}
+              ),
+              sexp(al_sym("ret"), int64_t{0})
+            )
+          ),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("and"),
               sexp(al_sym("not"), al_sym("is_sbin")),
               sexp(al_sym("!="), sexp(al_sym("and"), al_sym("hdr"), int64_t{1799}), int64_t{0})
             ),
@@ -2225,6 +2249,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
           sexp(
             al_sym("or"),
             sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+            sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
             sexp(al_sym("=="), al_sym("sub"), int64_t{144}),
             sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
             sexp(al_sym("!="), sexp(al_sym("and"), al_sym("hdr"), int64_t{1799}), int64_t{0})
@@ -2606,6 +2631,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                             al_sym("or"),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+                            sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -2677,6 +2703,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                         sexp(
                           al_sym("or"),
                           sexp(al_sym("=="), al_sym("csub"), int64_t{40}),
+                          sexp(al_sym("=="), al_sym("csub"), int64_t{64}),
                           sexp(al_sym("=="), al_sym("csub"), int64_t{144}),
                           sexp(al_sym("=="), al_sym("csub"), int64_t{176}),
                           sexp(al_sym("!="), sexp(al_sym("and"), al_sym("chdr"), int64_t{1799}), int64_t{0})
@@ -3678,6 +3705,19 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
     sexp(al_sym("i64"), al_sym("i64")),
     sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
+      al_sym("if"),
+      sexp(
+        al_sym("!="),
+        sexp(
+          al_sym("call"),
+          "rt_ext_bytes_prescan_no_host_chk",
+          sexp(al_sym("val->i64"), al_sym("v"))
+        ),
+        int64_t{0}
+      ),
+      sexp(al_sym("ret"), int64_t{0}, int64_t{4})
+    ),
+    sexp(
       al_sym("let*"),
       sexp(
         sexp(al_sym("vw"), al_sym("i64"), sexp(al_sym("val->i64"), al_sym("v"))),
@@ -4610,6 +4650,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       sexp(al_sym("attrs"), al_sym("noguard")),
       sexp(
         al_sym("if"),
+        sexp(al_sym("=="), al_sym("status"), int64_t{4}),
+        sexp(al_sym("ret"), sexp(al_sym("data"), "rt_d_w2p_eb_escape"))
+      ),
+      sexp(
+        al_sym("if"),
         sexp(al_sym("=="), al_sym("status"), int64_t{3}),
         sexp(al_sym("ret"), sexp(al_sym("data"), "rt_d_w2p_msg_xfer_big"))
       ),
@@ -4899,6 +4944,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
                             al_sym("or"),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+                            sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
                             sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -8018,7 +8064,11 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
         ),
         sexp(
           al_sym("if"),
-          sexp(al_sym("=="), al_sym("op"), int64_t{3}),
+          sexp(
+            al_sym("or"),
+            sexp(al_sym("=="), al_sym("op"), int64_t{3}),
+            sexp(al_sym("=="), al_sym("op"), int64_t{22})
+          ),
           sexp(
             al_sym("progn"),
             sexp(

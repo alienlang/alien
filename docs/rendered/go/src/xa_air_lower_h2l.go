@@ -1544,6 +1544,19 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 			alEqual(rtn, "rt_b_i32_vec_mask_range") ||
 			alEqual(rtn, "rt_b_f64_vec_mask_filter")) {
 			return "u8-vec"
+		} else if (alEqual(rtn, "rt_ext_bytes_from_str") ||
+			alEqual(rtn, "rt_ext_bytes_slice") ||
+			alEqual(rtn, "rt_ffi_ext_bytes_wrap")) {
+			return "ext-bytes"
+		} else if alEqual(rtn, "rt_ext_bytes_to_str") {
+			return "string"
+		} else if (alEqual(rtn, "rt_ext_bytes_len") ||
+			alEqual(rtn, "rt_ext_bytes_u8_at") ||
+			alEqual(rtn, "rt_ext_bytes_u16_at") ||
+			alEqual(rtn, "rt_ext_bytes_u32_at") ||
+			alEqual(rtn, "rt_ext_bytes_crc32c") ||
+			alEqual(rtn, "rt_ext_bytes_cmp_str_range")) {
+			return "fix"
 		} else if alEqual(rtn, "rt_b_future") {
 			return "future"
 		} else if (alEqual(rtn, "rt_b_len") ||
@@ -1619,6 +1632,8 @@ func xaAirH2lKindSpec(k any) any {
 		return alCons(alSym("subtags"), []any{40})
 	} else if alEqual(k, "f64-vec") {
 		return alCons(alSym("subtags"), []any{56})
+	} else if alEqual(k, "ext-bytes") {
+		return alCons(alSym("subtags"), []any{64})
 	} else if alEqual(k, "pid") {
 		return alCons(alSym("subtags"), []any{72})
 	} else if alEqual(k, "f32-vec") {

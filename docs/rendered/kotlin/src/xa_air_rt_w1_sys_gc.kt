@@ -415,7 +415,7 @@ private fun xaAirRtW1sGcMajorFastGeneric(): Any? {
                 "progn",
                 listOf(
                     "if",
-                    listOf("==", listOf("and", listOf("shr", 577282104L, listOf("shr", "sub", 3L)), 1L), 0L),
+                    listOf("==", listOf("and", listOf("shr", 577282360L, listOf("shr", "sub", 3L)), 1L), 0L),
                     listOf(
                         "progn",
                         listOf("set!", "scan", listOf("+", "scan", listOf("shr", "hdr", 8L))),
@@ -1111,7 +1111,7 @@ fun xaAirRtW1sGcMajorSbinGeneric(): Any? {
                 "progn",
                 listOf(
                     "if",
-                    listOf("==", listOf("and", listOf("shr", 577282104L, listOf("shr", "sub", 3L)), 1L), 0L),
+                    listOf("==", listOf("and", listOf("shr", 577282360L, listOf("shr", "sub", 3L)), 1L), 0L),
                     listOf(
                         "progn",
                         listOf("set!", "scan", listOf("+", "scan", listOf("shr", "hdr", 8L))),
@@ -2744,7 +2744,7 @@ private fun xaAirRtW1sGcArenaRoutinesPart05(): Any? {
                                 "progn",
                                 listOf(
                                     "if",
-                                    listOf("==", listOf("and", listOf("shr", 577282104L, listOf("shr", "sub", 3L)), 1L), 0L),
+                                    listOf("==", listOf("and", listOf("shr", 577282360L, listOf("shr", "sub", 3L)), 1L), 0L),
                                     listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue"))
                                 ),
                                 listOf(
@@ -3080,6 +3080,7 @@ private fun xaAirRtW1sGcArenaRoutinesPart05(): Any? {
                         "or",
                         listOf("==", "sub", 24L),
                         listOf("==", "sub", 40L),
+                        listOf("==", "sub", 64L),
                         listOf("==", "sub", 120L),
                         listOf("==", "sub", 152L),
                         listOf("==", "sub", 176L),
@@ -3258,6 +3259,7 @@ private fun xaAirRtW1sGcArenaRoutinesPart06(): Any? {
                                             listOf("==", "sub", 24L),
                                             listOf("==", "sub", 32L),
                                             listOf("==", "sub", 40L),
+                                            listOf("==", "sub", 64L),
                                             listOf("==", "sub", 104L),
                                             listOf("==", "sub", 120L),
                                             listOf("==", "sub", 152L),

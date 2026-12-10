@@ -1026,7 +1026,7 @@
          (rt-split (xa-rt-bss-split (xa-append-fast rt-base rt-pal) 0 49))
          (rt-bss-labels (cddr rt-split))
          (ndata (xa-norm-insts (xa-append-fast (car rt-split) udata)))
-         (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names lib-pfx) (list "main"))
+         (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) (list "main"))
                   (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
          (_dup (xa-obj-x64-sdefs-check-dup rt-sdefs watch
                  (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map)))))
@@ -1041,7 +1041,7 @@
                                                (xa-obj-str-set-loop ext-syms0 (map)) nil)))
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
          (exp-csyms (xa-obj-export-c-syms exps nil))
-         (gdefs (if lib-p (xa-append-fast (xa-ffi-lifecycle-names lib-pfx) exp-csyms) (cons "main" exp-csyms)))
+         (gdefs (if lib-p (xa-append-fast (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) exp-csyms) (cons "main" exp-csyms)))
          (bopts (list (cons 'lib-p lib-p)
                       (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels)
@@ -1140,7 +1140,7 @@
              (rt-split (xa-rt-bss-split (xa-append-fast (xa-append-fast rt-base rt-pal) udata) 0 49))
              (rt-bss-labels (cddr rt-split))
              (ndata (xa-norm-insts (car rt-split)))
-             (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names lib-pfx) (list "main"))
+             (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) (list "main"))
                       (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
              (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
              (def-m (->> (put (map) "xa_bss_base" t)
@@ -1152,7 +1152,7 @@
              (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
              (exp-csyms (xa-obj-export-c-syms exps nil))
              (gdefs (if lib-p
-                      (xa-append-fast (xa-ffi-lifecycle-names lib-pfx) exp-csyms)
+                      (xa-append-fast (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) exp-csyms)
                       (cons "main" exp-csyms)))
              (bopts (list (cons 'lib-p lib-p)
                           (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
@@ -1385,7 +1385,7 @@
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs (if lib-p
-                  (xa-append-fast (xa-ffi-lifecycle-names lib-pfx) exp-csyms)
+                  (xa-append-fast (xa-ffi-lifecycle-names-for-tgt lib-pfx tgt-desc) exp-csyms)
                   (cons "main" exp-csyms)))
          (watch (xa-obj-str-set-loop gdefs (map)))
          (_dup (xa-obj-a64-check-dup-labels data-all watch (xa-obj-a64-check-dup-labels code-all watch (map))))
@@ -1748,7 +1748,7 @@
          (ffi (if has-hdr (cons (nth 5 prep) (nth 6 prep)) nil))
          (_verify (if check-p (xa-air-m4b-verify-user (nth 1 prep)) t))
          (obj-bytes (xa-obj-finish-isa prep td lib-p pfx minos sdk nursery-bytes check-p shk)))
-    (if has-hdr (write-file hdr-path (xa-ffi-emit-header-ext (car ffi) (cdr ffi) pfx)) nil)
+    (if has-hdr (write-file hdr-path (xa-ffi-emit-header-for-tgt (car ffi) (cdr ffi) pfx td)) nil)
     (if has-mm
       (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path)
                                 (xa-obj-modmap-hdr-ref modmap-path hdr-path (xa-obj-safe-cwd))))

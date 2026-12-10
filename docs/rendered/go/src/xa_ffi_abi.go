@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -55,6 +55,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -799,14 +800,69 @@ func xaFfiCheckAbiRegs(params any, isa any, ctx any) any {
 	}
 }
 
-// Return the 5 logical C lifecycle export names with `--lib-prefix` applied.
-func xaFfiLifecycleNames(libPfx any) any {
+// Return the 5 core C lifecycle export names with `--lib-prefix` applied (used on Win64 and Wasm32).
+func xaFfiLifecycleNamesCore(libPfx any) any {
 	return []any{
 		alCat(libPfx, "alien_abi_version"),
 		alCat(libPfx, "alien_lib_init"),
 		alCat(libPfx, "alien_lib_thread_detach"),
 		alCat(libPfx, "alien_lib_shutdown"),
 		alCat(libPfx, "alien_last_error"),
+	}
+}
+
+// Return the 13 R2 ext-bytes runtime routine names rooted by POSIX `--lib` lifecycle wrappers.
+func xaFfiEbRtRoots() any {
+	return []any{
+		"rt_lib_ext_bytes_registry_init",
+		"rt_lib_ext_bytes_bind_registry",
+		"rt_lib_ext_bytes_disable_host_reg",
+		"rt_lib_ext_bytes_set_va_cap",
+		"rt_lib_ext_bytes_va_reserve",
+		"rt_lib_ext_bytes_va_release",
+		"rt_lib_ext_bytes_va_quarantine_raw",
+		"rt_lib_ext_bytes_register",
+		"rt_lib_ext_bytes_pin",
+		"rt_lib_ext_bytes_unpin",
+		"rt_lib_ext_bytes_revoke",
+		"rt_lib_ext_bytes_force_revoke_tag",
+		"rt_lib_ext_bytes_force_revoke_thread",
+	}
+}
+
+// Return true when `tgt-desc` supports the 13 POSIX native R2 ext-bytes host-mapping lifecycle exports.
+func xaFfiTgtHasEbHostP(tgtDesc any) any {
+	return ((tgtDesc == nil) || ((!alTruthy(xaTgtWasmP(tgtDesc))) && (!alTruthy(xaTgtWin64AbiP(tgtDesc)))))
+}
+
+// Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+func xaFfiLifecycleNames(libPfx any) any {
+	return xaAppendFast(
+		xaFfiLifecycleNamesCore(libPfx),
+		[]any{
+			alCat(libPfx, "alien_ext_bytes_registry_init"),
+			alCat(libPfx, "alien_ext_bytes_bind_registry"),
+			alCat(libPfx, "alien_ext_bytes_disable_host_reg"),
+			alCat(libPfx, "alien_ext_bytes_set_va_cap"),
+			alCat(libPfx, "alien_ext_bytes_va_reserve"),
+			alCat(libPfx, "alien_ext_bytes_va_release"),
+			alCat(libPfx, "alien_ext_bytes_va_quarantine_raw"),
+			alCat(libPfx, "alien_ext_bytes_register"),
+			alCat(libPfx, "alien_ext_bytes_pin"),
+			alCat(libPfx, "alien_ext_bytes_unpin"),
+			alCat(libPfx, "alien_ext_bytes_revoke"),
+			alCat(libPfx, "alien_ext_bytes_force_revoke_tag"),
+			alCat(libPfx, "alien_ext_bytes_force_revoke_thread"),
+		},
+	)
+}
+
+// Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+func xaFfiLifecycleNamesForTgt(libPfx any, tgtDesc any) any {
+	if alTruthy(xaFfiTgtHasEbHostP(tgtDesc)) {
+		return xaFfiLifecycleNames(libPfx)
+	} else {
+		return xaFfiLifecycleNamesCore(libPfx)
 	}
 }
 
@@ -2588,13 +2644,87 @@ func xaFfiHeaderExportNames(exports any, seen any) any {
 	}
 }
 
-// Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
-func xaFfiEmitHeaderExt(exports any, externs any, libPfx any) any {
+// Hex-encode ASCII prefix bytes so case-distinct prefixes (e.g. `db_` vs `DB_`) get collision-free header guards.
+// local
+func xaFfiHexNibble(n any) any {
+	return alSub("0123456789ABCDEF", n, alWrap((n + 1)))
+}
+
+// Tail-recursively hex-encode `s` from index `i` to `n`.
+// local
+func xaFfiHexEncodeLoop(s any, i any, n any, acc any) any {
+	if (i >= n) {
+		return xaFfiJoinStrs(reverse(acc), "")
+	} else {
+		b := alAt(s, i)
+		hi := xaFfiHexNibble((alShr(b, 4) & 15))
+		lo := xaFfiHexNibble((b & 15))
+		return xaFfiHexEncodeLoop(s, alWrap((i + 1)), n, alCons(alCat(hi, lo), acc))
+	}
+}
+
+// Emit the shared versioned ExtBytesRegistry v1 typedef and constants wrapped in ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED.
+// local
+func xaFfiEmitEbRegistryBlock() any {
+	return xaFfiJoinStrs(
+		[]any{
+			"#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n",
+			"#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n",
+			"#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+			"#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+			"#define EXT_BYTES_REGISTRY_ABI_V1 1U\n",
+			"#define EXT_BYTES_UNMAP_NONE 0U\n",
+			"#define EXT_BYTES_UNMAP_MUNMAP 1U\n",
+			"#define EXT_BYTES_REVOKE_RETRYABLE 0U\n",
+			"#define EXT_BYTES_REVOKE_QUARANTINE 1U\n",
+			"#define EXT_BYTES_OK 0\n",
+			"#define EXT_BYTES_ERR_INVAL (-1)\n",
+			"#define EXT_BYTES_ERR_BUSY (-2)\n",
+			"#define EXT_BYTES_ERR_NOMEM (-3)\n",
+			"#define EXT_BYTES_ERR_VA_CAP (-4)\n",
+			"#define EXT_BYTES_ERR_RANGE (-5)\n",
+			"#define EXT_BYTES_ERR_ALIGN (-6)\n",
+			"#define EXT_BYTES_ERR_OVERLAP (-7)\n",
+			"#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n",
+			"#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n",
+			"#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n",
+			"#define EXT_BYTES_ERR_PINNED (-11)\n",
+			"#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n",
+			"#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n",
+			"#define EXT_BYTES_ERR_TABLE_FULL (-14)\n",
+			"typedef struct ExtBytesRegistry {\n",
+			"    uint64_t magic;\n",
+			"    uint32_t abi_version;\n",
+			"    uint32_t reg_size;\n",
+			"    uint64_t va_lock;\n",
+			"    uint64_t next_owner_id;\n",
+			"    uint64_t next_gen;\n",
+			"    uint64_t va_cap;\n",
+			"    uint64_t va_reserved;\n",
+			"    uint64_t r_ptr;\n",
+			"    uint64_t r_len;\n",
+			"    uint64_t r_cap;\n",
+			"    uint64_t next_res_id;\n",
+			"    uint64_t f_ptr;\n",
+			"    uint64_t f_len;\n",
+			"    uint64_t f_cap;\n",
+			"    uint64_t reserved0;\n",
+			"    uint64_t reserved1;\n",
+			"} ExtBytesRegistry;\n",
+			"#endif /* ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED */\n\n",
+		},
+		"",
+	)
+}
+
+// Target-aware C99/C++-compatible header emitter: omits the 13 POSIX R2 host-mapping exports on Win64 and Wasm32.
+func xaFfiEmitHeaderForTgt(exports any, externs any, libPfx any, tgtDesc any) any {
 	pfx := func() any { if (libPfx == nil) { return "" }; return libPfx }()
 	if (xaFfiLibPrefixValidP(pfx) == nil) {
 		panic(alCat("FFI error: invalid --lib-prefix identifier: ", alStr(pfx)))
 	} else {
-		guard := func() any { if (alLen(pfx) > 0) { return alCat("ALIEN_FFI_", alCat(xaFfiUpperAscii(pfx), "_EXPORTS_H")) }; return "ALIEN_FFI_EXPORTS_H" }()
+		hasEb := xaFfiTgtHasEbHostP(tgtDesc)
+		guard := func() any { if (alLen(pfx) > 0) { return alCat("ALIEN_FFI_HDR_", alCat(xaFfiHexEncodeLoop(pfx, 0, alLen(pfx), nil), "_H")) }; return "ALIEN_FFI_EXPORTS_H" }()
 		exportNames := xaFfiHeaderExportNames(exports, map[any]any{})
 		cbR1 := xaFfiCollectCbTypedefsDecls(externs, pfx, map[any]any{}, 0, nil, exportNames)
 		cbR2 := xaFfiCollectCbTypedefsDecls(exports, pfx, nth(0, cbR1), nth(1, cbR1), nth(2, cbR1), exportNames)
@@ -2628,6 +2758,58 @@ func xaFfiEmitHeaderExt(exports any, externs any, libPfx any) any {
 			"",
 		)
 		incs := alCat("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n", "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+		ebReg := func() any { if alTruthy(hasEb) { return xaFfiEmitEbRegistryBlock() }; return "" }()
+		ebLife := func() any {
+			if alTruthy(hasEb) {
+				return xaFfiJoinStrs(
+					[]any{
+						"/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_disable_host_reg(void);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_va_release(uint64_t res_id);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n",
+						"int64_t ",
+						pfx,
+						"alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_pin(int64_t slot_tok);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_unpin(int64_t slot_tok);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_revoke(int64_t slot_tok);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n",
+						"int32_t ",
+						pfx,
+						"alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n",
+					},
+					"",
+				)
+			} else {
+				return "\n"
+			}
+		}()
 		life := xaFfiJoinStrs(
 			[]any{
 				"/* Alien library lifecycle and error-reporting exports */\n",
@@ -2645,14 +2827,20 @@ func xaFfiEmitHeaderExt(exports any, externs any, libPfx any) any {
 				"alien_lib_shutdown(void);\n",
 				"const char *",
 				pfx,
-				"alien_last_error(void);\n\n",
+				"alien_last_error(void);\n",
+				ebLife,
 			},
 			"",
 		)
 		body := func() any { if (exports == nil) { return "" }; return alCat("/* User-exported Alien functions (export-c) */\n", alCat(xaFfiEmitExportsLoopCbPfx(exports, cbMap, pfx, ""), "\n")) }()
 		ftr := alCat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", alCat(guard, " */\n"))
-		return xaFfiJoinStrs([]any{hdr, incs, cbSec, life, body, ftr}, "")
+		return xaFfiJoinStrs([]any{hdr, incs, ebReg, cbSec, life, body, ftr}, "")
 	}
+}
+
+// Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
+func xaFfiEmitHeaderExt(exports any, externs any, libPfx any) any {
+	return xaFfiEmitHeaderForTgt(exports, externs, libPfx, nil)
 }
 
 // Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.

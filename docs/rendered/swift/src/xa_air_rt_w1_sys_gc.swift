@@ -237,7 +237,7 @@ private func xaAirRtW1sGcMajorFastGeneric() -> Any? {
                 "progn",
                 [
                     "if",
-                    ["==", ["and", ["shr", 577282104, ["shr", "sub", 3]], 1], 0],
+                    ["==", ["and", ["shr", 577282360, ["shr", "sub", 3]], 1], 0],
                     ["progn", ["set!", "scan", ["+", "scan", ["shr", "hdr", 8]]], ["continue"]]
                 ],
                 [
@@ -644,7 +644,7 @@ func xaAirRtW1sGcMajorSbinGeneric() -> Any? {
                 "progn",
                 [
                     "if",
-                    ["==", ["and", ["shr", 577282104, ["shr", "sub", 3]], 1], 0],
+                    ["==", ["and", ["shr", 577282360, ["shr", "sub", 3]], 1], 0],
                     ["progn", ["set!", "scan", ["+", "scan", ["shr", "hdr", 8]]], ["continue"]]
                 ],
                 [
@@ -1895,7 +1895,7 @@ private func xaAirRtW1sGcArenaRoutinesPart05() -> Any? {
                                 "progn",
                                 [
                                     "if",
-                                    ["==", ["and", ["shr", 577282104, ["shr", "sub", 3]], 1], 0],
+                                    ["==", ["and", ["shr", 577282360, ["shr", "sub", 3]], 1], 0],
                                     ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]]
                                 ],
                                 [
@@ -2122,6 +2122,7 @@ private func xaAirRtW1sGcArenaRoutinesPart05() -> Any? {
                         "or",
                         ["==", "sub", 24],
                         ["==", "sub", 40],
+                        ["==", "sub", 64],
                         ["==", "sub", 120],
                         ["==", "sub", 152],
                         ["==", "sub", 176],
@@ -2268,6 +2269,7 @@ private func xaAirRtW1sGcArenaRoutinesPart06() -> Any? {
                                             ["==", "sub", 24],
                                             ["==", "sub", 32],
                                             ["==", "sub", 40],
+                                            ["==", "sub", 64],
                                             ["==", "sub", 104],
                                             ["==", "sub", 120],
                                             ["==", "sub", 152],

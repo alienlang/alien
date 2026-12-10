@@ -462,6 +462,8 @@ def xa_be_a64_retguard_code(attrs):
             return 20
         elif al_equal(k, "raw-i64-struct"):
             return 21
+        elif al_equal(k, "ext-bytes"):
+            return 22
         else:
             return None
 

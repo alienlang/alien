@@ -1296,6 +1296,19 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_i32_vec_mask_range") ||
             (rtn == "rt_b_f64_vec_mask_filter")) {
             "u8-vec"
+        } else if ((rtn == "rt_ext_bytes_from_str") ||
+            (rtn == "rt_ext_bytes_slice") ||
+            (rtn == "rt_ffi_ext_bytes_wrap")) {
+            "ext-bytes"
+        } else if (rtn == "rt_ext_bytes_to_str") {
+            "string"
+        } else if ((rtn == "rt_ext_bytes_len") ||
+            (rtn == "rt_ext_bytes_u8_at") ||
+            (rtn == "rt_ext_bytes_u16_at") ||
+            (rtn == "rt_ext_bytes_u32_at") ||
+            (rtn == "rt_ext_bytes_crc32c") ||
+            (rtn == "rt_ext_bytes_cmp_str_range")) {
+            "fix"
         } else if (rtn == "rt_b_future") {
             "future"
         } else if ((rtn == "rt_b_len") ||
@@ -1371,6 +1384,8 @@ pub fn xa_air_h2l_kind_spec(k: Val) -> Val {
         cons(sym("subtags"), vec![40])
     } else if (k == "f64-vec") {
         cons(sym("subtags"), vec![56])
+    } else if (k == "ext-bytes") {
+        cons(sym("subtags"), vec![64])
     } else if (k == "pid") {
         cons(sym("subtags"), vec![72])
     } else if (k == "f32-vec") {
