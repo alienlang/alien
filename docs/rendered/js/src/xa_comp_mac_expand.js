@@ -3833,19 +3833,19 @@ function xaFevTypeDeclP(hhd) {
 }
 
 /**
- * Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
- * returning `nil` on duplicate or malformed def helpers.
+ * Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+ * (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
  */
 // local
 function xaFevCollectHnames(helpers, harity) {
-  if ((helpers === null)) {
+  if (((helpers === null) || (harity === null))) {
     return harity;
   } else {
     const hf = head(helpers);
     if ((pairp(hf) && symbolp(head(hf)))) {
       const hhd = stringDowncase(al_str(head(hf)));
       if (al_truthy(xaFevTypeDeclP(hhd))) {
-        return xaFevCollectHnames(tail(helpers), harity);
+        return xaFevCollectHnames(tail(helpers), xaUmacFevAddTdecl(hhd, hf, harity));
       } else if (((xaFevPlen(hf, 0n) >= 4n) &&
         symbolp(nth(1n, hf)) &&
         (!(nth(1n, hf) === null)) &&

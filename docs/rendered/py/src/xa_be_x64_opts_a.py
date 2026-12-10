@@ -1839,7 +1839,7 @@ def xa_be_x64_lv_rw_setcc(ins, rem, o0, out, out_lives, lbl_to_bid, live_in_m, c
 # local
 def xa_be_x64_lv_mov_ovw_p(o0, o0_op, r):
     __xar_case_k = o0_op
-    if al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 189):
+    if al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 189):
         return al_bool(al_num_eq(nth(1, o0), r))
     elif al_equal(__xar_case_k, 145):
         return al_bool(al_num_eq(nth(2, o0), r))
@@ -2032,8 +2032,13 @@ def xa_be_x64_lv_rw_mov_subst(o0, o0_op, r, s, r_dead_p):
             return [o0_op, nth(1, o0), s]
         else:
             return None
-    elif al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 139):
+    elif al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 189):
         if (al_num_eq(nth(2, o0), r) and (al_truthy(r_dead_p) or al_num_eq(nth(1, o0), r))):
+            return [o0_op, nth(1, o0), s]
+        else:
+            return None
+    elif al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 139):
+        if (al_truthy(r_dead_p) and al_num_eq(nth(2, o0), r) and (not al_num_eq(nth(1, o0), r))):
             return [o0_op, nth(1, o0), s]
         else:
             return None

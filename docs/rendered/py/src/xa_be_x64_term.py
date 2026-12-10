@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 129 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4098,6 +4098,7 @@ def xa_be_x64_up_dead_rbp_st_p(off, xs, fuel: int):
             d = nth(3, x)
             if (al_num_eq(rd, 4) or
                 al_num_eq(rd, 5) or
+                al_num_eq(b, 4) or
                 (al_num_eq(b, 5) and (d >= al_wrap((off - 7))) and (d <= al_wrap((off + 7))))):
                 return None
             else:
@@ -4105,7 +4106,8 @@ def xa_be_x64_up_dead_rbp_st_p(off, xs, fuel: int):
         elif (al_num_eq(op, 14) and
             (not al_num_eq(nth(1, x), 4)) and
             (not al_num_eq(nth(1, x), 5)) and
-            (not al_num_eq(nth(2, x), 5))):
+            (not al_num_eq(nth(2, x), 5)) and
+            (not al_num_eq(nth(2, x), 4))):
             return xa_be_x64_up_dead_rbp_st_p(off, tail(xs), al_wrap((fuel - 1)))
         elif al_truthy((lambda __xar_k: ((al_bool((not al_num_eq(nth(1, x), 4))) and al_bool((not al_num_eq(nth(1, x), 5)))) if al_equal(__xar_k, 1) or al_equal(__xar_k, 4) or al_equal(__xar_k, 15) or al_equal(__xar_k, 16) or al_equal(__xar_k, 56) or al_equal(__xar_k, 163) or al_equal(__xar_k, 11) or al_equal(__xar_k, 12) or al_equal(__xar_k, 23) or al_equal(__xar_k, 24) or al_equal(__xar_k, 25) or al_equal(__xar_k, 26) or al_equal(__xar_k, 27) or al_equal(__xar_k, 31) or al_equal(__xar_k, 32) or al_equal(__xar_k, 33) or al_equal(__xar_k, 34) or al_equal(__xar_k, 35) or al_equal(__xar_k, 36) else (True if al_equal(__xar_k, 10) or al_equal(__xar_k, 13) or al_equal(__xar_k, 22) or al_equal(__xar_k, 28) else None)))(op)):
             return xa_be_x64_up_dead_rbp_st_p(off, tail(xs), al_wrap((fuel - 1)))
@@ -4207,15 +4209,23 @@ def xa_be_x64_up_next_ks(ins, op, smin, ks, acc):
     else:
         return None
 
-# True when any instruction in `xs` takes a frame address `(14 _ 5 _)` (`lea r, [rbp+disp]`).
+# True when any instruction in `xs` escapes a frame address (`lea`/`lea-sib`/`mov` from `rbp` or `rsp`).
 # local
 def xa_be_x64_up_esc_rbp_p(xs):
     if (xs is None):
         return None
-    elif al_truthy((lambda x: (al_bool(al_num_eq(head(x), 14)) and al_bool(al_num_eq(nth(2, x), 5))))(head(xs))):
-        return True
     else:
-        return xa_be_x64_up_esc_rbp_p(tail(xs))
+        x = head(xs)
+        op = head(x)
+        if ((al_num_eq(op, 14) and (al_num_eq(nth(2, x), 5) or al_num_eq(nth(2, x), 4))) or
+            (al_num_eq(op, 148) and
+                (al_num_eq(nth(2, x), 5) or al_num_eq(nth(3, x), 5) or al_num_eq(nth(2, x), 4))) or
+            (al_num_eq(op, 1) and
+                ((al_num_eq(nth(2, x), 5) and (not al_num_eq(nth(1, x), 4))) or
+                    (al_num_eq(nth(2, x), 4) and (not al_num_eq(nth(1, x), 5)))))):
+            return True
+        else:
+            return xa_be_x64_up_esc_rbp_p(tail(xs))
 
 # Final single-pass microarch cleanup: dead `[rbp+off]` stores, dup const slots, store->load forward, copy-chain break,
 # branch-over-jmp inversion, fallthrough jmp deletion, and `cmp`/`test`+`jcc` macro-fusion adjacency.
@@ -4517,6 +4527,20 @@ def xa_be_x64_ovf_walk(xs, lt_m, call_arity_m, ret_mask, pfx, nx, acc, stubs):
         else:
             return xa_be_x64_ovf_walk(tail(xs), lt_m, call_arity_m, ret_mask, pfx, nx, cons(ins, acc), stubs)
 
+# True when IR `xs` writes or reads TC MV lanes (`gs:[216]`/`gs:[224]`), matching `xa-be-x64-lv-split`.
+# local
+def xa_be_x64_ovf_has_mv_p(xs):
+    if (xs is None):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if ((al_num_eq(op, 71) and (al_num_eq(nth(1, ins), 216) or al_num_eq(nth(1, ins), 224))) or
+            (al_num_eq(op, 70) and al_num_eq(nth(2, ins), 224))):
+            return True
+        else:
+            return xa_be_x64_ovf_has_mv_p(tail(xs))
+
 # Collapse checked fixnum `add`/`sub` copy-around-overflow (`mov t,a; ...; add/sub t,b; jo L; mov dst,t`) into
 # in-place `add/sub dst,other; jo L_undo` with a cold 2-insn exact modular undo stub `(sub/add dst,other; jmp L)`.
 def xa_be_x64_ovf_undo(ir, call_arity_m, mv_ret_p):
@@ -4526,7 +4550,7 @@ def xa_be_x64_ovf_undo(ir, call_arity_m, mv_ret_p):
         (not al_truthy(xa_be_x64_ovf_has_jo_p(ir)))):
         return ir
     else:
-        rm = (61759 if (al_truthy(mv_ret_p) or al_truthy(xa_be_x64_ir_reads_mv_p(ir))) else 61497)
+        rm = (61759 if (al_truthy(mv_ret_p) or al_truthy(xa_be_x64_ovf_has_mv_p(ir))) else 61497)
         return xa_be_x64_ovf_walk(ir, xa_be_x64_pp_lbl_tails(ir, {}), call_arity_m, rm, (".Lovf_" + nth(1, head(ir)) + "_"), 0, None, None)
 
 # Run final microarchitectural polish over a compiled x86-64 function IR (guarded or raw).

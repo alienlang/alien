@@ -33,11 +33,13 @@
       "threshold_db": 60.0
     },
     "w9_aec_16k_quality": {
-      "far_end_erle_db": 46.33,
-      "double_talk_sisdr_db": 29.12,
-      "echo_path_change_post_erle_db": 30.28,
-      "echo_path_change_plus10db_erle_db": 20.51,
-      "quiet_double_talk_sisdr_db": 15.10
+      "far_end_erle_db": 50.84,
+      "double_talk_sisdr_db": 37.38,
+      "echo_path_change_post_erle_db": 36.40,
+      "echo_path_change_plus10db_erle_db": 43.65,
+      "echo_path_change_partial_rho08_erle_db": 50.71,
+      "echo_path_change_noisy_rho08_erle_db": 16.91,
+      "quiet_double_talk_sisdr_db": 20.16
     },
     "cross_backend_0ulp": "PASS (fused: eval == x86-64 C11 == qemu-aarch64 NEON; unfused: eval == node/bun wasm32 on spectral_oracle & node wasm32 on 24-kernel IR fuzzer)"
   },
@@ -155,12 +157,12 @@
       "frames": 128,
       "budget_us": 8000.0,
       "latency_frames": 128,
-      "macho_a64_bytes": 57800,
-      "wasm_bytes": 29945,
-      "linux_c11_us": 6.22,
-      "linux_c11_rt_x": 1286.2,
-      "wasm_v8_us": 5.26,
-      "wasm_v8_rt_x": 1520.9
+      "macho_a64_bytes": 86952,
+      "wasm_bytes": 39666,
+      "linux_c11_us": 8.42,
+      "linux_c11_rt_x": 950.2,
+      "wasm_v8_us": 14.14,
+      "wasm_v8_rt_x": 565.9
     },
     {
       "id": "w10b_voice_16k",

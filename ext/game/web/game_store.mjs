@@ -76,6 +76,10 @@ export class AlienGameStore {
     this.opfsDir = null;
   }
 
+  async init() {
+    return this.open();
+  }
+
   async open() {
     this.probe = await probeStorageBackend(this.env);
     this.backend = this.probe.selected;

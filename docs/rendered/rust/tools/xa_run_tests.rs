@@ -3129,6 +3129,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/bytes_find_html_special_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p3-par-o2-a64-xao", "", vec![
+            repo,
+            need_cd,
+            "p3t4",
+            xrt_aln_script(repo, "tests/compiler/p3_par_o2_a64_xao_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", vec![
             repo,
             need_cd,

@@ -617,7 +617,7 @@ The manifest is parsed with `json/parse-unique` (duplicate keys rejected), and n
   - Staged IPC, one-shot derive, derive with a non-`/` prefix, `mem_unmap`, `ipc_release_frame`, `dma_alloc_pinned`, `irq_*`, `domain_spawn`, `latch_ro`, and lifecycle service calls except `domain_kill` (mapped to `os-crash-domain`, which restarts immediately).
   - `dom_info` is served from the demo domain table for an API-level `InspectCap`.
 - **Launch & limits**:
-  - Shell-hosted apps run in `shell` with loader-derived slots (`root` from `c1`, `tx` from `c7`), while `app-pipe`'s worker runs in `ramfs` on its `V` slot `c4`. `aod-launch-rows` returns `nil` on empty role lists, and `os_shell.aln` derives `aod-wrap` run domains from admitted launch principals.
+  - Demo-driver launches run `main` in `shell` with loader-derived slots (`root` from `c1`, `tx` from `c7`), while `app-pipe`'s worker runs in `ramfs` on its `V` slot `c4`. `aod-launch-rows` returns `nil` on empty role lists, and `os_app_driver.aln` + `os_apps.aln` are exercised directly by `examples/alien_os/test_os_apps.aln` (`os_shell.aln` runs compact built-in capability-checked equivalents directly over `os_kernel` + `os_vfs` to keep `alien_os.wasm` lean).
   - Multi-page `mem_alloc_pages` checks every `os-frame-alloc` call so crossing the 9-digit snapshot ID ceiling (`< 10^9`) rolls back atomically; `map-err` passes canonical Tier 2 error codes verbatim.
   - `os_kernel.aln` enforces 9-digit snapshot ID ceilings on caps, frames, and crashes, `0..255` rights masks, 1..64 B labels, 4,096 B payloads, UTF-8-safe 256 B audit truncation (`utf8-safe-cut`), and `os_vfs`-backed RamFS paths and quotas (64 KiB file, 256 files, 512 KiB total).
   - The registry keeps every other slot unreachable from the app, and every state stays a valid `os_wasm.aln` snapshot.
@@ -643,7 +643,7 @@ Unreadable files are skipped and reported, never fatal. Returns `#(exit-code con
 
 ### 11.4 Shell, Wasm and Web
 
-- `examples/alien_os/os_shell.aln` adds `apps` (registered apps with roles and grants) and `run <app> [args]`.
+- `examples/alien_os/os_shell.aln` adds `apps` and `run <app> [args]`, executing compact built-in capability-checked `app-cat`, `app-pipe`, and `app-monitor` apps directly over `os_kernel` + `os_vfs` with loader-derived capabilities (while `os_apps.aln` + `os_app_driver.aln` remain the full Tier 1 App SDK conformance driver tested in `test_os_apps.aln`).
   - Also adds `(os-exec-cmd-fx st line) -> #(st output effects)`, returning structured effects for every command (`crash` -> `crash_domain`, `write` -> `vfs_write`, `reset` -> `reboot`, `run` forwards app effects). `os-exec-cmd` is unchanged.
 - `os_wasm.aln` keeps its JSON snapshot ABI (`run` executes inside `os_step_json`), rejects null output pointers with nonzero capacity (`-1`), preserves zero-capacity (`out-cap == 0`) size probes, and maintains 0-import determinism.
 - The browser demo includes an "SDK Apps" scenario button, and `test_os_wasm.aln` runs all three apps inside compiled Wasm. `tests/os_wasm_live_test.aln` runs 60 stateful iterations (up to 80 if needed) with reset-survival verification above the `>= 60,000` forced-GC stress floor.

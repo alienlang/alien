@@ -6461,7 +6461,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     return xa_air_err("xa-air-opt-l-mod: expected air-mod record");
   } else {
     const auto fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod));
-    const auto fns1 = xa_air_opt_l_fns_loop(fns0, nullptr);
+    const auto fns1 = xa_air_opt_par_l_fns(fns0);
     const auto priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged");
     const auto fns = xa_air_l_fix_effects_opts(fns1, priv_p);
     return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)));

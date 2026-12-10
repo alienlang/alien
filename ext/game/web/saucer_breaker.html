@@ -409,6 +409,7 @@
       }
       if (host) host.destroy();
       host = new AlienGameHost({
+        canvas,
         seed: 20261209,
         vw: 360,
         vh: 640,
@@ -417,10 +418,11 @@
           fatalBanner.classList.add('show');
         },
       });
+      host.audio = audio;
       const frame0 = await host.boot(wasmBytes, 'saucer_breaker-v1');
       wasmPill.textContent = `Wasm ${(wasmBytes.byteLength / 1024).toFixed(1)} KiB`;
       buildSliders();
-      renderAgdlToCanvas2D(ctx, frame0, audio, true, lastSfxCommit);
+      host.render(frame0);
     }
 
     document.getElementById('btn-reboot').addEventListener('click', () => { bootGame().catch(console.error); });
@@ -459,7 +461,7 @@
           if (telNow) dispatchWorkerRun(telNow);
         }
         if (frame) {
-          renderAgdlToCanvas2D(ctx, frame, audio, true, lastSfxCommit);
+          host.render(frame);
         }
         fpsFrames++;
         if (now - fpsLast >= 250) {

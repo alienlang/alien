@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 19 effectful]
+// [Alien pure view (js) | 220 fns, 0 structs | 19 effectful]
 // effects: xa-jit-call=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -822,6 +822,112 @@ function xaUmacAddDataOps(vars, f, hmap) {
   }
 }
 
+/** Record a struct/data generated op name in `harity` as `-1` (idempotent on existing `-1`, nil on helper collision). */
+// local
+function xaUmacFevPutOp(harity, nm) {
+  if ((harity === null)) {
+    return null;
+  } else if (harity.has(nm)) {
+    if (al_equal((harity.get(nm) ?? null), -1n)) {
+      return harity;
+    } else {
+      return null;
+    }
+  } else {
+    return mapPut(harity, nm, -1n);
+  }
+}
+
+/** Collect lowercase symbol names of proper list `xs`, returning `(t . names)` or `nil` on non-symbol or dotted input. */
+// local
+function xaUmacFevSymList(xs, acc) {
+  if ((xs === null)) {
+    return cons(true, reverse(acc));
+  } else if ((pairp(xs) && symbolp(head(xs)) && (!(head(xs) === null)))) {
+    return xaUmacFevSymList(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
+  } else {
+    return null;
+  }
+}
+
+/** Record generated `<pfx>-<field>` (and `<pfx>-with-<field>` when `with-p`) op names from field list `fs` as `-1`. */
+// local
+function xaUmacFevAddFops(pfx, fs, withP, harity) {
+  if (((harity === null) || (fs === null))) {
+    return harity;
+  } else if ((!pairp(fs))) {
+    return null;
+  } else {
+    const fl = head(fs);
+    const fsym = (pairp(fl) ? head(fl) : fl);
+    if (((!symbolp(fsym)) || (fsym === null))) {
+      return null;
+    } else {
+      const fn = stringDowncase(al_str(fsym));
+      const h1 = xaUmacFevPutOp(harity, (pfx + ("-" + fn)));
+      return xaUmacFevAddFops(pfx, tail(fs), withP, (al_truthy(withP) ? xaUmacFevPutOp(h1, (pfx + ("-with-" + fn))) : h1));
+    }
+  }
+}
+
+/** Record generated `<variant>`, `<variant>-p`, and `<variant>-<field>` op names for ADT variants `vs` as `-1`. */
+// local
+function xaUmacFevAddDvars(vs, harity) {
+  if (((harity === null) || (vs === null))) {
+    return harity;
+  } else if ((!pairp(vs))) {
+    return null;
+  } else {
+    const v = head(vs);
+    const vsym = (pairp(v) ? head(v) : v);
+    if (((!symbolp(vsym)) || (vsym === null))) {
+      return null;
+    } else {
+      const vn = stringDowncase(al_str(vsym));
+      const h1 = xaUmacFevPutOp(xaUmacFevPutOp(harity, vn), (vn + "-p"));
+      return xaUmacFevAddDvars(tail(vs), (pairp(v) ? xaUmacFevAddFops(vn, tail(v), null, h1) : h1));
+    }
+  }
+}
+
+/**
+ * Record generated op names of a `struct`/`defstruct`/`data`/`type` helper declaration into `harity` as `-1`,
+ * ensuring direct host macro evaluation fails closed to the sandbox whenever a macro calls or shadows them.
+ */
+function xaUmacFevAddTdecl(hhd, hf, harity) {
+  if (al_equal(hhd, "type")) {
+    return harity;
+  } else if ((!(pairp(tail(hf)) && al_truthy(xaProperListP(hf))))) {
+    return null;
+  } else {
+    const hdr = nth(1n, hf);
+    const tsym = (pairp(hdr) ? head(hdr) : hdr);
+    if (((!symbolp(tsym)) || (tsym === null))) {
+      return null;
+    } else {
+      const tn = stringDowncase(al_str(tsym));
+      if (al_equal(hhd, "data")) {
+        if (pairp(tail(tail(hf)))) {
+          return xaUmacFevAddDvars(tail(tail(hf)), xaUmacFevPutOp(harity, (tn + "-p")));
+        } else {
+          return null;
+        }
+      } else {
+        const tps = (pairp(hdr) ? xaUmacFevSymList(tail(hdr), null) : cons(true, null));
+        if ((tps === null)) {
+          return null;
+        } else {
+          const fs = xaMacStructFieldsInWith(hf, null, xaStrListToAvl(tail(tps), null));
+          const mp = xaSplitModPrefix(tn);
+          const mknm = (head(mp) + ("make-" + tail(mp)));
+          const h1 = xaUmacFevPutOp(xaUmacFevPutOp(harity, mknm), (tn + "-p"));
+          return xaUmacFevAddFops(tn, fs, true, h1);
+        }
+      }
+    }
+  }
+}
+
 /** Index pure top-level `def`/`struct`/`data` definitions into value and type maps so macro waves pull only needed helpers. */
 function xaUmacIndexHelpersIn(forms, vmap, tmap, allowPre) {
   if ((forms === null)) {
@@ -862,7 +968,9 @@ function xaUmacIndexHelpersIn(forms, vmap, tmap, allowPre) {
         } else {
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
           const fields = xaMacStructFieldsInWith(f, null, tpset);
-          const v1 = xaAvlPut(("make-" + sn), f, xaAvlPut((sn + "-p"), f, vmap));
+          const mp = xaSplitModPrefix(sn);
+          const mknm = (head(mp) + ("make-" + tail(mp)));
+          const v1 = xaAvlPut(mknm, f, xaAvlPut((sn + "-p"), f, vmap));
           const v2 = xaUmacAddStructOps(sn, fields, f, v1);
           const t1 = xaAvlPut(sn, f, tmap);
           return xaUmacIndexHelpersIn(tail(forms), v2, t1, allowPre);

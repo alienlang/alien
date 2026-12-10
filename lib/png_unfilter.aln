@@ -87,6 +87,19 @@
             (__r1 (fxxor __lo (fxand (fxxor __c __lo) __mhi))))
        (fxxor __hi (fxand (fxxor __r1 __hi) __mlo))))
 
+  ;; Branchless 9-op scalar Paeth predictor (exact RFC 2083 tie-breaking, zero mispredictions).
+  (defmacro paeth-inl (a b c)
+    `(let* ((__a ,a) (__b ,b) (__c ,c)
+            (__d (fx- __a __b))
+            (__dm (fxand __d (fxshr __d 60)))
+            (__lo (fx+ __b __dm))
+            (__hi (fx- __a __dm))
+            (__t3 (fx- (fx+ (fxshl __c 1) __c) (fx+ __a __b)))
+            (__mlo (fxshr (fx- (fx- __t3 __lo) 1) 60))
+            (__mhi (fxshr (fx- (fx- __hi __t3) 1) 60))
+            (__r1 (fx+ __c (fxand (fx- __lo __c) __mhi))))
+       (fx+ __r1 (fxand (fx- __hi __r1) __mlo))))
+
   ;; Unpacks 4 LE bytes into 4x14-bit lanes (shifts 0, 14, 28, 42).
   (defmacro unpack4-14 (w)
     `(let ((__w ,w))
@@ -588,55 +601,63 @@
          (u8-up-str! raw (fx+ si 1) end (u8-vec-set dst di v) (fx+ di 1) (fx+ pi 1))))
       (t dst)))
 
-  ;; Direct bpp=1 Sub unfilter into dst[di..): 4 bytes/step via bytes-u32-at + u8-vec-set-u32.
+  ;; Direct bpp=1 Sub unfilter into dst[di..): 7 bytes/step via bytes-u56-at + u8-vec-set-u56.
   (def- u8-sub1-str! ((raw str) (si i64) (end i64) (a0 i64) (dst !u8-vec) (di i64)) -> !u8-vec
     (cond
-      ((fx<= (fx+ si 4) end)
-       (let* ((w (bytes-u32-at raw si))
+      ((fx<= (fx+ si 7) end)
+       (let* ((w (bytes-u56-at raw si))
               (r0 (fxand (fx+ (fxand w 255) a0) 255))
               (r1 (fxand (fx+ (fxand (fxshr w 8) 255) r0) 255))
               (r2 (fxand (fx+ (fxand (fxshr w 16) 255) r1) 255))
-              (r3 (fxand (fx+ (fxshr w 24) r2) 255))
-              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
-         (u8-sub1-str! raw (fx+ si 4) end r3 (u8-vec-set-u32 dst di o) (fx+ di 4))))
+              (r3 (fxand (fx+ (fxand (fxshr w 24) 255) r2) 255))
+              (r4 (fxand (fx+ (fxand (fxshr w 32) 255) r3) 255))
+              (r5 (fxand (fx+ (fxand (fxshr w 40) 255) r4) 255))
+              (r6 (fxand (fx+ (fxshr w 48) r5) 255))
+              (o (fxor (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))
+                       (fxor (fxshl r4 32) (fxor (fxshl r5 40) (fxshl r6 48))))))
+         (u8-sub1-str! raw (fx+ si 7) end r6 (u8-vec-set-u56 dst di o) (fx+ di 7))))
       ((fx< si end)
        (let ((r0 (fxand (fx+ (byte raw si) a0) 255)))
          (u8-sub1-str! raw (fx+ si 1) end r0 (u8-vec-set dst di r0) (fx+ di 1))))
       (t dst)))
 
-  ;; Direct bpp=1 Average unfilter (row > 0) into dst[di..) reading prev from dst[pi..).
+  ;; Direct bpp=1 Average unfilter (row > 0) into dst[di..) reading prev from dst[pi..): 7 bytes/step.
   (def- u8-avg1-str! ((raw str) (si i64) (end i64) (a0 i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
     (cond
-      ((fx<= (fx+ si 4) end)
-       (let* ((w (bytes-u32-at raw si))
-              (p (u8-vec-u32-at dst pi))
+      ((fx<= (fx+ si 7) end)
+       (let* ((w (bytes-u56-at raw si))
+              (p (u8-vec-u56-at dst pi))
               (r0 (fxand (fx+ (fxand w 255) (fxshr (fx+ a0 (fxand p 255)) 1)) 255))
               (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (fxshr (fx+ r0 (fxand (fxshr p 8) 255)) 1)) 255))
               (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (fxshr (fx+ r1 (fxand (fxshr p 16) 255)) 1)) 255))
-              (r3 (fxand (fx+ (fxshr w 24) (fxshr (fx+ r2 (fxshr p 24)) 1)) 255))
-              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
-         (u8-avg1-str! raw (fx+ si 4) end r3 (u8-vec-set-u32 dst di o) (fx+ di 4) (fx+ pi 4))))
+              (r3 (fxand (fx+ (fxand (fxshr w 24) 255) (fxshr (fx+ r2 (fxand (fxshr p 24) 255)) 1)) 255))
+              (r4 (fxand (fx+ (fxand (fxshr w 32) 255) (fxshr (fx+ r3 (fxand (fxshr p 32) 255)) 1)) 255))
+              (r5 (fxand (fx+ (fxand (fxshr w 40) 255) (fxshr (fx+ r4 (fxand (fxshr p 40) 255)) 1)) 255))
+              (r6 (fxand (fx+ (fxshr w 48) (fxshr (fx+ r5 (fxshr p 48)) 1)) 255))
+              (o (fxor (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))
+                       (fxor (fxshl r4 32) (fxor (fxshl r5 40) (fxshl r6 48))))))
+         (u8-avg1-str! raw (fx+ si 7) end r6 (u8-vec-set-u56 dst di o) (fx+ di 7) (fx+ pi 7))))
       ((fx< si end)
        (let ((r0 (fxand (fx+ (byte raw si) (fxshr (fx+ a0 (u8-vec-ref dst pi)) 1)) 255)))
          (u8-avg1-str! raw (fx+ si 1) end r0 (u8-vec-set dst di r0) (fx+ di 1) (fx+ pi 1))))
       (t dst)))
 
-  ;; Direct bpp=1 Paeth unfilter (row > 0) into dst[di..) reading prev from dst[pi..).
+  ;; Direct bpp=1 Paeth unfilter (row > 0) into dst[di..) reading prev from dst[pi..): 4 bytes/step, inline branchless paeth-inl.
   (def- u8-paeth1-str! ((raw str) (si i64) (end i64) (a0 i64) (c0 i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ si 4) end)
        (let* ((w (bytes-u32-at raw si))
               (p (u8-vec-u32-at dst pi))
               (b0 (fxand p 255)) (b1 (fxand (fxshr p 8) 255)) (b2 (fxand (fxshr p 16) 255)) (b3 (fxshr p 24))
-              (r0 (fxand (fx+ (fxand w 255) (pg/paeth a0 b0 c0)) 255))
-              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (pg/paeth r0 b1 b0)) 255))
-              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (pg/paeth r1 b2 b1)) 255))
-              (r3 (fxand (fx+ (fxshr w 24) (pg/paeth r2 b3 b2)) 255))
+              (r0 (fxand (fx+ (fxand w 255) (paeth-inl a0 b0 c0)) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (paeth-inl r0 b1 b0)) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (paeth-inl r1 b2 b1)) 255))
+              (r3 (fxand (fx+ (fxshr w 24) (paeth-inl r2 b3 b2)) 255))
               (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
          (u8-paeth1-str! raw (fx+ si 4) end r3 b3 (u8-vec-set-u32 dst di o) (fx+ di 4) (fx+ pi 4))))
       ((fx< si end)
        (let* ((b0 (u8-vec-ref dst pi))
-              (r0 (fxand (fx+ (byte raw si) (pg/paeth a0 b0 c0)) 255)))
+              (r0 (fxand (fx+ (byte raw si) (paeth-inl a0 b0 c0)) 255)))
          (u8-paeth1-str! raw (fx+ si 1) end r0 b0 (u8-vec-set dst di r0) (fx+ di 1) (fx+ pi 1))))
       (t dst)))
 
@@ -885,7 +906,7 @@
            ((fx= bpp 2) (u8-sub2-str! raw si end 0 dst row-off))
            ((fx= bpp 1) (u8-sub1-str! raw si end 0 dst row-off))
            (t (s-gen-row-to-u8! raw si dst row-off prev-off nil rb bpp 1 0))))
-        ((fx= ft 2) (u8-up-str! raw si end dst row-off prev-off))
+        ((fx= ft 2) (u8-vec-byte-op 0 dst row-off raw si dst prev-off rb))
         ((fx= ft 3)
          (cond
            ((and has-prev (fx= bpp 3)) (u8-avg3-str! raw si end 0 dst row-off prev-off))
@@ -957,21 +978,21 @@
          (u8-avg1-u8! raw (fx+ si 1) end r0 (u8-vec-set dst di r0) (fx+ di 1) (fx+ pi 1))))
       (t dst)))
 
-  ;; Direct bpp=1 Paeth unfilter (row > 0) from u8-vec into dst[di..).
+  ;; Direct bpp=1 Paeth unfilter (row > 0) from u8-vec into dst[di..): 4 bytes/step, inline branchless paeth-inl.
   (def- u8-paeth1-u8! ((raw u8-vec) (si i64) (end i64) (a0 i64) (c0 i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ si 4) end)
        (let* ((w (u8-vec-u32-at raw si)) (p (u8-vec-u32-at dst pi))
               (b0 (fxand p 255)) (b1 (fxand (fxshr p 8) 255)) (b2 (fxand (fxshr p 16) 255)) (b3 (fxshr p 24))
-              (r0 (fxand (fx+ (fxand w 255) (pg/paeth a0 b0 c0)) 255))
-              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (pg/paeth r0 b1 b0)) 255))
-              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (pg/paeth r1 b2 b1)) 255))
-              (r3 (fxand (fx+ (fxshr w 24) (pg/paeth r2 b3 b2)) 255))
+              (r0 (fxand (fx+ (fxand w 255) (paeth-inl a0 b0 c0)) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (paeth-inl r0 b1 b0)) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (paeth-inl r1 b2 b1)) 255))
+              (r3 (fxand (fx+ (fxshr w 24) (paeth-inl r2 b3 b2)) 255))
               (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
          (u8-paeth1-u8! raw (fx+ si 4) end r3 b3 (u8-vec-set-u32 dst di o) (fx+ di 4) (fx+ pi 4))))
       ((fx< si end)
        (let* ((b0 (u8-vec-ref dst pi))
-              (r0 (fxand (fx+ (u8-vec-ref raw si) (pg/paeth a0 b0 c0)) 255)))
+              (r0 (fxand (fx+ (u8-vec-ref raw si) (paeth-inl a0 b0 c0)) 255)))
          (u8-paeth1-u8! raw (fx+ si 1) end r0 b0 (u8-vec-set dst di r0) (fx+ di 1) (fx+ pi 1))))
       (t dst)))
 
@@ -1219,7 +1240,7 @@
            ((fx= bpp 2) (u8-sub2-u8! raw si end 0 dst row-off))
            ((fx= bpp 1) (u8-sub1-u8! raw si end 0 dst row-off))
            (t (s-gen-u8-to-u8! raw si dst row-off prev-off nil rb bpp 1 0))))
-        ((fx= ft 2) (u8-up-u8! raw si end dst row-off prev-off))
+        ((fx= ft 2) (u8-vec-byte-op 0 dst row-off raw si dst prev-off rb))
         ((fx= ft 3)
          (cond
            ((and has-prev (fx= bpp 3)) (u8-avg3-u8! raw si end 0 dst row-off prev-off))

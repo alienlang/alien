@@ -30,38 +30,50 @@
                 (find-chunk s n next (fx- left 1) data stop)))
              (t (find-chunk s n next (fx- left 1) start end)))))))
 
-  ;; Packs straight RGBA bytes directly into affine !u8-vec via R1 u8-vec-set-u32 (2x unrolled + tail).
+  ;; Packs straight RGBA bytes directly into affine !u8-vec via R1 u8-vec-set-u32 (4x unrolled + tail).
   (def- rgba-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (cond
-      ((fx<= (fx+ i 2) n)
+      ((fx<= (fx+ i 4) n)
        (let* ((v0 (i32-vec-ref src i))
               (p0 (fxor (fxand v0 4278255360) (fxor (fxand (fxshr v0 16) 255) (fxshl (fxand v0 255) 16))))
               (v1 (i32-vec-ref src (fx+ i 1)))
               (p1 (fxor (fxand v1 4278255360) (fxor (fxand (fxshr v1 16) 255) (fxshl (fxand v1 255) 16))))
+              (v2 (i32-vec-ref src (fx+ i 2)))
+              (p2 (fxor (fxand v2 4278255360) (fxor (fxand (fxshr v2 16) 255) (fxshl (fxand v2 255) 16))))
+              (v3 (i32-vec-ref src (fx+ i 3)))
+              (p3 (fxor (fxand v3 4278255360) (fxor (fxand (fxshr v3 16) 255) (fxshl (fxand v3 255) 16))))
               (o (fxshl i 2))
-              ((o1 !u8-vec) (u8-vec-set-u32 out o p0)))
-         (rgba-u8! src (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) p1))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) p2)))
+         (rgba-u8! src (fx+ i 4) n (u8-vec-set-u32 o3 (fx+ o 12) p3))))
       ((fx< i n)
        (let* ((v (i32-vec-ref src i))
               (pixel (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
          (rgba-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel))))
       (t out)))
 
-  ;; Combines deferred subtract-green inverse with direct R1 u8-vec-set-u32 RGBA output packing (2x unrolled + tail).
+  ;; Combines deferred subtract-green inverse with direct R1 u8-vec-set-u32 RGBA output packing (4x unrolled + tail).
   (def- rgba-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((v0 (i32-vec-ref src i))
-              (g0 (fxand (fxshr v0 8) 255))
+      ((fx<= (fx+ i 4) n)
+       (let* ((v0 (i32-vec-ref src i)) (g0 (fxand (fxshr v0 8) 255))
               (rb0 (fxand (fx+ (fxand v0 16711935) (fxor (fxshl g0 16) g0)) 16711935))
               (p0 (fxor (fxand v0 4278255360) (fxor (fxshr rb0 16) (fxshl (fxand rb0 255) 16))))
-              (v1 (i32-vec-ref src (fx+ i 1)))
-              (g1 (fxand (fxshr v1 8) 255))
+              (v1 (i32-vec-ref src (fx+ i 1))) (g1 (fxand (fxshr v1 8) 255))
               (rb1 (fxand (fx+ (fxand v1 16711935) (fxor (fxshl g1 16) g1)) 16711935))
               (p1 (fxor (fxand v1 4278255360) (fxor (fxshr rb1 16) (fxshl (fxand rb1 255) 16))))
+              (v2 (i32-vec-ref src (fx+ i 2))) (g2 (fxand (fxshr v2 8) 255))
+              (rb2 (fxand (fx+ (fxand v2 16711935) (fxor (fxshl g2 16) g2)) 16711935))
+              (p2 (fxor (fxand v2 4278255360) (fxor (fxshr rb2 16) (fxshl (fxand rb2 255) 16))))
+              (v3 (i32-vec-ref src (fx+ i 3))) (g3 (fxand (fxshr v3 8) 255))
+              (rb3 (fxand (fx+ (fxand v3 16711935) (fxor (fxshl g3 16) g3)) 16711935))
+              (p3 (fxor (fxand v3 4278255360) (fxor (fxshr rb3 16) (fxshl (fxand rb3 255) 16))))
               (o (fxshl i 2))
-              ((o1 !u8-vec) (u8-vec-set-u32 out o p0)))
-         (rgba-green-u8! src (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) p1))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) p2)))
+         (rgba-green-u8! src (fx+ i 4) n (u8-vec-set-u32 o3 (fx+ o 12) p3))))
       ((fx< i n)
        (let* ((v (i32-vec-ref src i))
               (g (fxand (fxshr v 8) 255))
@@ -78,15 +90,19 @@
              (px (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16)))))
         (swizzle-pal-rgba pal (fx+ i 1) (i64-vec-set out i px)))))
 
-  ;; Fuses final unbundled palette lookup directly into R1 u8-vec-set-u32 RGBA output (2x unrolled + tail).
+  ;; Fuses final unbundled palette lookup directly into R1 u8-vec-set-u32 RGBA output (4x unrolled + tail).
   (def- rgba-pal-u8! ((src i32-vec) (rpal i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
     (cond
-      ((fx<= (fx+ i 2) n)
+      ((fx<= (fx+ i 4) n)
        (let* ((p0 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255)))
               (p1 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src (fx+ i 1)) 8) 255)))
+              (p2 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src (fx+ i 2)) 8) 255)))
+              (p3 (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src (fx+ i 3)) 8) 255)))
               (o (fxshl i 2))
-              ((o1 !u8-vec) (u8-vec-set-u32 out o p0)))
-         (rgba-pal-u8! src rpal (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
+              ((o1 !u8-vec) (u8-vec-set-u32 out o p0))
+              ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ o 4) p1))
+              ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ o 8) p2)))
+         (rgba-pal-u8! src rpal (fx+ i 4) n (u8-vec-set-u32 o3 (fx+ o 12) p3))))
       ((fx< i n)
        (let ((px (i64-vec-ref rpal (fxand (fxshr (i32-vec-ref src i) 8) 255))))
          (rgba-pal-u8! src rpal (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px))))

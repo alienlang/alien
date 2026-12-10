@@ -3231,18 +3231,18 @@ def xa_fev_type_decl_p(hhd):
         (al_equal(hhd, "defstruct") or (al_equal(hhd, "data") or al_equal(hhd, "type")))
     )
 
-# Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-# returning `nil` on duplicate or malformed def helpers.
+# Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+# (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 # local
 def xa_fev_collect_hnames(helpers, harity):
-    if (helpers is None):
+    if ((helpers is None) or (harity is None)):
         return harity
     else:
         hf = head(helpers)
         if (pairp(hf) and symbolp(head(hf))):
             hhd = string_downcase(str(head(hf)))
             if al_truthy(xa_fev_type_decl_p(hhd)):
-                return xa_fev_collect_hnames(tail(helpers), harity)
+                return xa_fev_collect_hnames(tail(helpers), xa_umac_fev_add_tdecl(hhd, hf, harity))
             elif ((xa_fev_plen(hf, 0) >= 4) and
                 symbolp(nth(1, hf)) and
                 (not (nth(1, hf) is None)) and

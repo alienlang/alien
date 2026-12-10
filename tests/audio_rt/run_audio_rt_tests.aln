@@ -32,7 +32,7 @@
         "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln" "lower_test.aln"
         "voice_alloc_test.aln" "manifest_test.aln" "wasm_test.aln" "wasm_audit_test.aln" "w2_nodes_test.aln"
         "xfade_feedback_test.aln" "a64_enc_test.aln" "a64_test.aln" "a64_audit_test.aln" "spectral_test.aln"
-        "vad_test.aln" "ns_test.aln" "voice2_test.aln"))
+        "vad_test.aln" "ns_test.aln" "voice2_test.aln" "opt_p21_test.aln"))
 
 ;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
 (def- effect-suites () -> (list str)
@@ -617,6 +617,95 @@
                                  " theorems verified on a private snapshot; negative controls rejected"))
                      t))))))))
 
+;; Expected `#print axioms AdspPhase2.<name>` lines in order.
+(def- p2-axioms-lines ((names (list str)) (acc str)) -> str
+  (if (null names)
+    acc
+    (p2-axioms-lines (cdr names) (cat acc "#print axioms AdspPhase2." (car names) "\n"))))
+
+;; True when a copy of AdspPhase2.lean violates its static rules, axiom tail, or frozen statement contract.
+(def- phase2-rejected-p ((p2 str) (contract str)) -> bool
+  (let* ((body-end (string-find p2 "\n-- Axiom audit:" 0))
+         (body (if (fx< body-end 0) "" (sub p2 0 body-end)))
+         (tail (if (fx< body-end 0) "" (sub p2 (fx+ body-end 1) (len p2))))
+         (names (cert/cert-theorem-names body))
+         (want-tail (p2-axioms-lines names "-- Axiom audit: one report for every public theorem above.\n"))
+         (norm (replace-once (replace-once body "namespace AdspPhase2\n" "namespace AdspCertificates\n")
+                             "end AdspPhase2" "end AdspCertificates")))
+    (or (fx< body-end 0)
+        (s/starts-with p2 "import ")
+        (s/contains p2 "\nimport ")
+        (not (s/contains body "namespace AdspPhase2\n"))
+        (not (s/contains body "end AdspPhase2"))
+        (equal norm "")
+        (not (null (cert/cert-source-violations norm)))
+        (not (fx= (len names) 23))
+        (not (equal tail want-tail))
+        (not (equal (cert/cert-spec body) contract)))))
+
+;; Static source-rule, frozen-contract, axiom-block, and 4 negative controls on AdspPhase2.lean.
+(def- gate-phase2-fresh ((p2 (? str)) (pcontract (? str))) -> bool !io
+  (cond
+    ((null p2) (gate-fail "cannot read bench/verify/audio_rt/AdspPhase2.lean"))
+    ((null pcontract) (gate-fail "cannot read bench/verify/audio_rt/AdspPhase2Contract.txt"))
+    ((phase2-rejected-p p2 pcontract)
+     (gate-fail "AdspPhase2.lean breaks a source rule, axiom-block check, or frozen AdspPhase2Contract.txt"))
+    (t
+     (let* ((weak (replace-once p2 "pvDryRun hops pos ≤ 1024 := by" "True := by"))
+            (gone (replace-once p2 "theorem x64_mxcsr_canonical :" "theorem x64_mxcsr_canonical_gone :"))
+            (redef (replace-once p2 "def x64FrameAligned (raw : Nat) : Nat := ((raw + 15) / 16) * 16"
+                                    "def x64FrameAligned (raw : Nat) : Nat := 0"))
+            (imp0 (cat "import Std\n" p2)))
+       (cond
+         ((or (equal weak "") (equal gone "") (equal redef ""))
+          (gate-fail "phase2 negative test setup: a mutation target is missing from AdspPhase2.lean"))
+         ((not (phase2-rejected-p weak pcontract))
+          (gate-fail "AdspPhase2.lean: a weakened pv_dry_trace_bounded statement was accepted"))
+         ((not (phase2-rejected-p gone pcontract))
+          (gate-fail "AdspPhase2.lean: a renamed x64_mxcsr_canonical theorem was accepted"))
+         ((not (phase2-rejected-p redef pcontract))
+          (gate-fail "AdspPhase2.lean: a redefined x64FrameAligned model was accepted"))
+         ((not (phase2-rejected-p imp0 pcontract))
+          (gate-fail "AdspPhase2.lean: a line-1 import Std was accepted"))
+         (t (progn (print (cat "[OK] verify-audio-rt: bench/verify/audio_rt/AdspPhase2.lean "
+                               "source rules, axiom block, and frozen AdspPhase2Contract.txt are fresh; 4 negatives rejected"))
+                   t)))))))
+
+;; Verify bench/verify/audio_rt/AdspPhase2.lean on a private snapshot with negative controls (injected sorry,
+;; dropped axiom report, and broken proof).
+(def- gate-phase2-lean ((root str) (lean-bin str) (p2-opt (? str))) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "audio_rt_p2_gate"))
+        (p2 (if (null p2-opt) "" p2-opt)))
+    (cond
+      ((null p2-opt) (gate-fail "cannot read bench/verify/audio_rt/AdspPhase2.lean"))
+      ((null tdir) (gate-fail "cannot create a temporary directory for AdspPhase2"))
+      (t
+       (let* ((n (len (cert/cert-theorem-names p2)))
+              (ok-line (cat "[OK] AdspPhase2.lean: " (str n) " public theorem(s), " (str n) " axiom report(s) verified"))
+              (r0 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" p2))
+              (sorry-copy (replace-once p2 "  Nat.mul_comm G B\n" "  sorry\n"))
+              (drop-copy (replace-once p2 "#print axioms AdspPhase2.sfor_interchange_work_eq\n" ""))
+              (broken-copy (replace-once p2 "  Nat.mul_comm G B\n" "  rfl\n"))
+              (r1 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" sorry-copy))
+              (r2 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" drop-copy))
+              (r3 (verify-copy-as root lean-bin tdir "AdspPhase2.lean" broken-copy))
+              (_ (sh/rm-rf tdir)))
+         (cond
+           ((not (and (equal (at r0 0) "0") (s/contains (at r0 1) ok-line)))
+            (gate-fail (cat "run_verify rejected AdspPhase2.lean:\n" (at r0 1))))
+           ((or (equal sorry-copy "") (equal drop-copy "") (equal broken-copy ""))
+            (gate-fail "negative test setup: a mutation target is missing from AdspPhase2.lean"))
+           ((not (rejected-file-for r1 "AdspPhase2.lean" "forbidden token(s) [sorry]"))
+            (gate-fail "AdspPhase2.lean: an injected sorry was not rejected as such"))
+           ((not (rejected-file-for r2 "AdspPhase2.lean" "without a '#print axioms' command: AdspPhase2.sfor_interchange_work_eq"))
+            (gate-fail "AdspPhase2.lean: a dropped axiom report was not rejected as such"))
+           ((not (and (rejected-file-for r3 "AdspPhase2.lean" "lean exited") (lean-exit1-p (at r3 1) 0)
+                      (not (s/contains (at r3 1) "timed out"))))
+            (gate-fail "AdspPhase2.lean: a broken proof was not rejected by a Lean error"))
+           (t (progn (print (cat "[OK] verify-audio-rt: AdspPhase2.lean " (str n)
+                                 " theorems verified on a private snapshot; negative controls rejected"))
+                     t))))))))
+
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
 (def- run-gate ((root str) (require-lean bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((model (read-opt root (cert/cert-model-path)))
@@ -626,10 +715,13 @@
         (hcontract (read-opt root (cert/cert-helpers-contract-path)))
         (w345 (read-opt root "bench/verify/audio_rt/AdspWave345.lean"))
         (wcontract (read-opt root "bench/verify/audio_rt/AdspWave345Contract.txt"))
+        (p2 (read-opt root "bench/verify/audio_rt/AdspPhase2.lean"))
+        (pcontract (read-opt root "bench/verify/audio_rt/AdspPhase2Contract.txt"))
         (extracted (extract-voice-alloc root)))
     (if (not (and (gate-fresh model committed contract)
                   (gate-helpers-fresh helpers hcontract extracted)
                   (gate-wave345-fresh w345 wcontract)
+                  (gate-phase2-fresh p2 pcontract)
                   (gen-check-ok root)))
       -1
       (let ((lean-bin (sh/find-lean)))
@@ -643,6 +735,7 @@
           ((and (gate-lean root lean-bin committed)
                 (gate-helpers-lean root lean-bin helpers)
                 (gate-wave345-lean root lean-bin w345)
+                (gate-phase2-lean root lean-bin p2)
                 (gate-emit-lean root lean-bin model)) 1)
           (t -1))))))
 

@@ -33,8 +33,8 @@ const shellCommands = [
   "help", "status", "ps", "objects", "caps", "frames", "ipc", "audit", "ls", "cat", "write", "grant",
   "check-cap", "revoke-obj", "revoke-slot", "alloc", "ipc-send", "read-frame", "uam-demo", "crash",
   "mir-demo", "tick", "reset", "apps", "run app-cat", "run app-pipe", "run app-monitor",
-  "capstone-boot", "cap boot", "cap vtpm-boot", "cap consent", "cap export",
-  "cap ks-mint", "cap ks-seal", "cap ks-commit", "cap neg-rollback", "cap neg-unseal",
+  "capstone-boot", "cap boot", "cap vtpm-boot", "cap vtpm-lab", "cap consent", "cap export",
+  "cap ks-mint", "cap ks-seal", "cap ks-commit", "cap ks-recover", "cap neg-rollback", "cap neg-unseal",
   "cap aosw-audit", "cap aosw-neg", "cap status",
 ];
 
@@ -409,9 +409,13 @@ export const demoPresets = Object.freeze({
     tab: "capstone",
     cmds: Object.freeze(["cap vtpm-boot", "cap ks-mint", "cap ks-seal export.log", "cap ks-commit export.log", "cap status"]),
   }),
+  "vtpm-lab": Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap vtpm-boot", "cap ks-mint", "cap ks-commit export.log", "cap vtpm-lab", "cap status"]),
+  }),
   "aosw-audit": Object.freeze({
     tab: "capstone",
-    cmds: Object.freeze(["cap vtpm-boot", "cap ks-mint", "cap ks-commit export.log", "cap aosw-audit"]),
+    cmds: Object.freeze(["cap vtpm-boot", "cap ks-recover", "cap ks-mint", "cap ks-commit export.log", "cap aosw-audit"]),
   }),
   "aosw-neg": Object.freeze({
     tab: "capstone",
@@ -482,8 +486,8 @@ export function evaluateAoswAudit(st) {
     const wctr = Number(v21.write_ctr ?? 0);
     const blks = Array.isArray(v21.sealed_blocks) ? v21.sealed_blocks.length : -1;
     const expBlks = Math.min(20, Math.max(0, fgen - 1));
-    if (fgen < 1 || v21.cow_phase !== "IDLE" || wctr !== fgen + 2 || blks !== expBlks) {
-      findings.push(`ERR_WOS_EPOCH: V2.1 freshness/CoW incoherent (phase=${txt(v21.cow_phase)})`);
+    if (fgen < 1 || v21.cow_phase !== "IDLE" || wctr !== fgen + 2 || Number(v21.hw_frozen ?? 0) !== 0 || blks !== expBlks) {
+      findings.push(`ERR_WOS_EPOCH: V2.1 freshness/CoW incoherent (phase=${txt(v21.cow_phase)}, hw_frozen=${txt(v21.hw_frozen ?? 0)})`);
     }
   }
   for (const d of values(st?.domains)) {
@@ -495,12 +499,58 @@ export function evaluateAoswAudit(st) {
   return { status: findings.length === 0 ? "PASS" : "FAIL", findings };
 }
 
-function capstoneNodes(doc, st) {
+function vtpmLabCard(doc, st, onRunCmds) {
+  const cs = st?.capstone && typeof st.capstone === "object" ? st.capstone : null;
+  const v21 = cs?.v21 && typeof cs.v21 === "object" ? cs.v21 : null;
+  const s6 = cs?.booted === 1 && v21?.vtpm_stage === "S6" && v21?.pcr12_closed === 1;
+  const frozen = Number(v21?.hw_frozen ?? 0) === 1;
+  const lr = v21?.lab_results && typeof v21.lab_results === "object" ? v21.lab_results : null;
+  const hitPcr12 = lr?.pcr12 === "blocked";
+  const hitReplay = lr?.replay === "blocked";
+  const hitDown = lr?.downgrade === "blocked";
+  const blockedCount = (hitPcr12 ? 1 : 0) + (hitReplay ? 1 : 0) + (hitDown ? 1 : 0);
+  const badge = (hit, code) =>
+    hit ? pill(doc, "pill-ok", `BLOCKED · ${code}`) : pill(doc, s6 ? "pill-info" : "pill-warn", s6 ? "READY" : "NEEDS S6");
+  const labBtn = (label, sub) => {
+    const b = el(doc, "button", "vtpm-lab-btn", label);
+    b.type = "button";
+    if (typeof onRunCmds === "function" && typeof b.addEventListener === "function") {
+      b.addEventListener("click", () => {
+        const prefix = s6 ? [] : ["cap vtpm-boot", "cap ks-mint", "cap ks-commit export.log"];
+        onRunCmds([...prefix, sub ? `cap vtpm-lab ${sub}` : "cap vtpm-lab"]);
+      });
+    }
+    return b;
+  };
+  return el(doc, "section", "vtpm-lab-card",
+    el(doc, "div", "vtpm-lab-head",
+      strong(doc, "V2.1 vTPM CRB + AOSKBLK1 Attack Lab"),
+      pill(doc, frozen ? "pill-bad" : blockedCount === 3 ? "pill-ok" : "pill-info",
+        frozen ? `${blockedCount}/3 blocked · hw_frozen=1` : `${blockedCount}/3 blocked`)),
+    el(doc, "div", "vtpm-lab-rows",
+      el(doc, "div", "vtpm-lab-row",
+        el(doc, "span", "", "PCR 12 Close-Before-Init (TPM2_Startup + TPM2_Unseal)"),
+        badge(hitPcr12, "TPM_RC_POLICY_FAIL")),
+      el(doc, "div", "vtpm-lab-row",
+        el(doc, "span", "", "NEG-11b AOSKBLK1 Replay (stale wctr/Merkle)"),
+        badge(hitReplay, frozen ? "AOS_EAOSK_STALE · hw_frozen=1" : "AOS_EAOSK_STALE")),
+      el(doc, "div", "vtpm-lab-row",
+        el(doc, "span", "", "NEG-10a V1<->V2.1 Downgrade"),
+        badge(hitDown, "ERR_TPM_FAULT / ERR_CORRUPT"))),
+    el(doc, "div", "vtpm-lab-actions",
+      labBtn("Run All 3 Attacks", ""),
+      labBtn("PCR 12 Unseal", "pcr12"),
+      labBtn("NEG-11b Replay", "replay"),
+      labBtn("NEG-10a Downgrade", "downgrade")));
+}
+
+function capstoneNodes(doc, st, onRunCmds) {
   const cs = st.capstone;
   if (!cs || typeof cs !== "object") {
     return [
+      vtpmLabCard(doc, st, onRunCmds),
       title(doc, "Capstone V2 & V2.1 Vertical Slice"),
-      el(doc, "div", "empty-note", "Not booted yet. Click a Capstone V2 / V2.1 scenario button or type 'cap vtpm-boot'."),
+      el(doc, "div", "empty-note", "Not booted yet. Tap an attack button above or type 'cap vtpm-boot'."),
     ];
   }
   const v21 = cs.v21 && typeof cs.v21 === "object" ? cs.v21 : null;
@@ -518,6 +568,7 @@ function capstoneNodes(doc, st) {
       ? pill(doc, "pill-warn", "NOT BOOTED")
       : pill(doc, "pill-bad", `FAIL (${audit.findings.length})`);
   return [
+    vtpmLabCard(doc, st, onRunCmds),
     title(doc, "Whole-OS Proven Access (AOSW1 / AOSWS1 · Live State Audit)"),
     table(doc, ["Audit", "Containment", "Provenance", "Epoch (AOSWS1)", "WOS Denials"], [[
       auditPill,
@@ -546,7 +597,9 @@ function capstoneNodes(doc, st) {
         pill(doc, "pill-info", `eff=${txt(effSvn)}`),
         v21.ks_cap ? pill(doc, "pill-ok", `${txt(v21.ks_cap)} (R3)`) : el(doc, "span", "empty-note", "(none)"),
         strong(doc, `gen=${txt(v21.fresh_gen)} / w=${txt(v21.write_ctr)}`),
-        pill(doc, v21.cow_phase === "SEALED" ? "pill-warn" : "pill-info", txt(v21.cow_phase)),
+        Number(v21.hw_frozen ?? 0) === 1
+          ? pill(doc, "pill-bad", "FROZEN (hw_frozen=1)")
+          : pill(doc, v21.cow_phase === "SEALED" ? "pill-warn" : "pill-info", txt(v21.cow_phase)),
       ]]),
       title(doc, "Region-3 AOSKBLK1 Encrypted CoW Sectors (AES-256-GCM-SIV)"),
       blks.length === 0
@@ -573,10 +626,10 @@ function capstoneNodes(doc, st) {
 }
 
 // Build the inspector pane for `tab` from untrusted snapshot fields without any HTML parsing.
-export function inspectorNodes(doc, st, tab) {
+export function inspectorNodes(doc, st, tab, onRunCmds = null) {
   if (st === null || typeof st !== "object") return [];
   if (tab === "domains") return domainNodes(doc, st);
-  if (tab === "capstone") return capstoneNodes(doc, st);
+  if (tab === "capstone") return capstoneNodes(doc, st, onRunCmds);
   if (tab === "caps") return capNodes(doc, st);
   if (tab === "frames") return frameNodes(doc, st);
   return auditNodes(doc, st);
@@ -609,7 +662,9 @@ async function main() {
   function render() {
     if (!osState || !session) return;
     statsBar.replaceChildren(...statsNodes(document, osState, session.wasmBytes));
-    inspBody.replaceChildren(...inspectorNodes(document, osState, activeTab));
+    inspBody.replaceChildren(...inspectorNodes(document, osState, activeTab, (cmds) => {
+      Promise.all(cmds.map((c) => runCmd(c)));
+    }));
   }
 
   // Serialize commands so scenario buttons and typed input never interleave snapshot updates.

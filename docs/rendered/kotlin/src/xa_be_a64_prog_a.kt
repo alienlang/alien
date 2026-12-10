@@ -920,9 +920,7 @@ private fun xaBeA64TrampStartIrP3Opts(cliMainP: Any?, ddP: Any?): Any? {
             listOf("movz", 1L, 1L, 0L),
             listOf("bl", "rt_intern_buf"),
             listOf("adr-lbl", 16L, "rt_val_t"),
-            listOf("str-x", 0L, 16L, 0L),
-            listOf("bl", "xa_init_program"),
-            listOf("bl", "rt_freeze_const_globals")
+            listOf("str-x", 0L, 16L, 0L)
         ),
         xaAppendFast(
             run {
@@ -969,6 +967,8 @@ private fun xaBeA64TrampStartIrP3Opts(cliMainP: Any?, ddP: Any?): Any? {
                 }
             },
             listOf(
+                listOf("bl", "xa_init_program"),
+                listOf("bl", "rt_freeze_const_globals"),
                 listOf("adr-lbl", 16L, "rt_opt_sbworker"),
                 listOf("ldr-x", 16L, 16L, 0L),
                 listOf("cmp-i", 16L, 0L),

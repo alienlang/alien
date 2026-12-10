@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 130 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -4680,12 +4680,17 @@ function xaBeX64UpDeadRbpStP(off: unknown, xs: unknown, fuel: bigint): unknown {
       const d = nth(3n, x);
       if (((rd === 4n) ||
         (rd === 5n) ||
+        (b === 4n) ||
         ((b === 5n) && (d >= al_wrap((off - 7n))) && (d <= al_wrap((off + 7n)))))) {
         return null;
       } else {
         return xaBeX64UpDeadRbpStP(off, tail(xs), al_wrap((fuel - 1n)));
       }
-    } else if (((op === 14n) && (!(nth(1n, x) === 4n)) && (!(nth(1n, x) === 5n)) && (!(nth(2n, x) === 5n)))) {
+    } else if (((op === 14n) &&
+      (!(nth(1n, x) === 4n)) &&
+      (!(nth(1n, x) === 5n)) &&
+      (!(nth(2n, x) === 5n)) &&
+      (!(nth(2n, x) === 4n)))) {
       return xaBeX64UpDeadRbpStP(off, tail(xs), al_wrap((fuel - 1n)));
     } else if (al_truthy((() => {
       switch (op) {
@@ -4869,18 +4874,23 @@ function xaBeX64UpNextKs(ins: unknown, op: unknown, smin: unknown, ks: unknown, 
   }
 }
 
-/** True when any instruction in `xs` takes a frame address `(14 _ 5 _)` (`lea r, [rbp+disp]`). */
+/** True when any instruction in `xs` escapes a frame address (`lea`/`lea-sib`/`mov` from `rbp` or `rsp`). */
 // local
 function xaBeX64UpEscRbpP(xs: unknown): unknown {
   if ((xs === null)) {
     return null;
-  } else if (al_truthy((() => {
-    const x = head(xs);
-    return (al_bool((head(x) === 14n)) && al_bool((nth(2n, x) === 5n)));
-  })())) {
-    return true;
   } else {
-    return xaBeX64UpEscRbpP(tail(xs));
+    const x = head(xs);
+    const op = head(x);
+    if ((((op === 14n) && ((nth(2n, x) === 5n) || (nth(2n, x) === 4n))) ||
+      ((op === 148n) && ((nth(2n, x) === 5n) || (nth(3n, x) === 5n) || (nth(2n, x) === 4n))) ||
+      ((op === 1n) &&
+        (((nth(2n, x) === 5n) && (!(nth(1n, x) === 4n))) ||
+          ((nth(2n, x) === 4n) && (!(nth(1n, x) === 5n))))))) {
+      return true;
+    } else {
+      return xaBeX64UpEscRbpP(tail(xs));
+    }
   }
 }
 
@@ -5192,6 +5202,23 @@ function xaBeX64OvfWalk(xs: unknown, ltM: unknown, callArityM: unknown, retMask:
   }
 }
 
+/** True when IR `xs` writes or reads TC MV lanes (`gs:[216]`/`gs:[224]`), matching `xa-be-x64-lv-split`. */
+// local
+function xaBeX64OvfHasMvP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((((op === 71n) && ((nth(1n, ins) === 216n) || (nth(1n, ins) === 224n))) ||
+      ((op === 70n) && (nth(2n, ins) === 224n)))) {
+      return true;
+    } else {
+      return xaBeX64OvfHasMvP(tail(xs));
+    }
+  }
+}
+
 /**
  * Collapse checked fixnum `add`/`sub` copy-around-overflow (`mov t,a; ...; add/sub t,b; jo L; mov dst,t`) into
  * in-place `add/sub dst,other; jo L_undo` with a cold 2-insn exact modular undo stub `(sub/add dst,other; jmp L)`.
@@ -5203,7 +5230,7 @@ export function xaBeX64OvfUndo(ir: unknown, callArityM: unknown, mvRetP: unknown
     (!al_truthy(xaBeX64OvfHasJoP(ir))))) {
     return ir;
   } else {
-    const rm = ((al_truthy(mvRetP) || al_truthy(xaBeX64IrReadsMvP(ir))) ? 61759n : 61497n);
+    const rm = ((al_truthy(mvRetP) || al_truthy(xaBeX64OvfHasMvP(ir))) ? 61759n : 61497n);
     return xaBeX64OvfWalk(ir, xaBeX64PpLblTails(ir, new Map()), callArityM, rm, (".Lovf_" + nth(1n, head(ir)) + "_"), 0n, null, null);
   }
 }

@@ -28,7 +28,7 @@
   - `W7` WebRTC VAD port (`lib/audio_rt/nodes_vad.aln`, `nodes_vad_resamp.aln`): 100.00% bit-exact frame-decision agreement across 6,400 frames (all 4 rates `8/16/32/48 kHz` x all 4 modes `0..3`) against upstream `webrtc-audio-processing 1.3`.
   - `W8` WebRTC NoiseSuppressor + 32 kHz 2-band QMF & 48 kHz 3-band polyphase DCT filter bank (`nodes_ns*.aln`): `88.10-119.03 dB` difference SNR across all 12 rate/level configs (`16/32/48 kHz` x `6/12/18/21 dB`, threshold `>= 60 dB`).
   - WebRTC AGC2 components (`nodes_agc.aln`): `NoiseLevelEstimator`, `AdaptiveModeLevelEstimator`, `SaturationProtector`, `AdaptiveDigitalGainApplier`, and `Limiter`, achieving `105.10-106.94 dB` difference SNR across `16/32/48 kHz` (threshold `>= 60 dB`).
-  - `W9` Full-duplex PFDAF Acoustic Echo Canceller (`nodes_aec.aln`): 12-partition overlap-save NLMS with rotating 2-in-1 stereo causal projection (partition 0 every update paired with round-robin tail partitions `1..11` at zero extra FFT cost), Benesty NCC double-talk detector with persistent multi-block echo-path-change divergence recovery, capture-validity freeze, and unity-bypass Wiener residual echo suppressor (`46.33 dB` far-end ERLE, `29.12 dB` double-talk SI-SDR, `30.28 dB` / `20.51 dB` recovery on 1x and `+10 dB` shifted echo paths).
+  - `W9` Full-duplex Dual-Filter (Shadow + Main) PFDAF Acoustic Echo Canceller (`nodes_aec.aln`): 12-partition overlap-save NLMS with zero extra prediction/error FFTs (main in Real, shadow in Imag of the 2-in-1 stereo FFT/IFFT; at most one filter projects per block), rotating causal tail projection, Benesty NCC + dual-filter shadow-to-main transfer for instant echo-path-change recovery without double-talk divergence, capture-validity freeze, and unity-bypass Wiener residual echo suppressor (`50.84 dB` far-end ERLE, `37.38 dB` double-talk SI-SDR, `36.40 dB` 1x / `50.71 dB` partial `rho=0.8` / `16.91 dB` noisy `rho=0.8` / `43.65 dB` `+10 dB` shifted echo-path recovery).
   - `W10b` Voice Component Chain (`kernels_w5.aln`): 10 ms `VAD + NS + AGC2` at 16, 32, and 48 kHz.
   - Upstream BSD-3-Clause licenses and WebRTC PATENTS grant are retained verbatim in [`lib/audio_rt/THIRD_PARTY_NOTICES.md`](../lib/audio_rt/THIRD_PARTY_NOTICES.md).
 
@@ -77,7 +77,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
   - `W10b Voice 16 / 48 kHz`: `7.17 us` vs WebRTC `9.42 us` (`1.31x` faster, `1,395x` RT; `6.98 us` in `wasm32`) and `15.95 us` vs WebRTC `25.00 us` (`1.57x` faster, `627x` RT; `24.39 us` in `wasm32`, 128-frame LCM `4.27 us` mean / `18.27 us` p99).
   - `W4 1s Stereo Conv`: `37.54 us` Alien C11 (`71.0x` RT) and `34.47 us` in direct `wasm32` SIMD128 (`77.4x` RT); dynamic `KTable` variant runs at `37.22 / 34.33 us` in a `14.4 KB` `.wasm` (`56x` smaller) and `26.5 KB` arm64 Mach-O (`31x` smaller).
   - `W5 Stereo Freeverb`: `3.18 us` Alien C11 (`839x` RT) and `3.24 us` in `6.0 KB` direct `wasm32` (`823x` RT).
-  - `W9 AEC 16 kHz`: `6.22 us` Alien C11 (`1,286x` RT) and `5.26 us` in `29.9 KB` direct `wasm32` (`1,521x` RT), achieving `46.33 dB` far-end ERLE and `29.12 dB` double-talk SI-SDR.
+  - `W9 AEC 16 kHz`: `8.42 us` Alien C11 (`950.2x` RT) and `14.14 us` in `39.7 KB` direct `wasm32` (`565.9x` RT), achieving `50.84 dB` far-end ERLE and `37.38 dB` double-talk SI-SDR.
 
 ## Running Tests and Verification
 

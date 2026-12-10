@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 158 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1196,6 +1196,15 @@ def xa_be_a64_bclo_filter(ks, bclo_tbl, acc):
     else:
         return xa_be_a64_bclo_filter(tail(ks), bclo_tbl, (cons(head(ks), acc) if al_truthy(xa_sb_has_p(head(ks), bclo_tbl)) else acc))
 
+# Insert each builtin closure's target function label from `bclo-refs` via `bclo-tbl` into label map `m`.
+# local
+def xa_be_a64_add_bclo_flbls(bclo_refs, bclo_tbl, m):
+    if (bclo_refs is None):
+        return m
+    else:
+        ent = xa_sb_get_val(head(bclo_refs), bclo_tbl)
+        return xa_be_a64_add_bclo_flbls(tail(bclo_refs), bclo_tbl, (xa_sb_put(head(ent), True, m) if pairp(ent) else m))
+
 # Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
 def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p, bclo_refs0, rt_pr, top_fn, fn_lbl_map0):
     bclo_tbl = xa_air_rt_bclo_table()
@@ -1216,27 +1225,44 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
     ipr = xa_be_a64_init_program_ir(cmod1, top_fn, fn_lbl_map0)
     modf = head(ipr)
     init_ir = tail(ipr)
+    udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None)
     rt_names_m = (
         xa_air_rt_rform_names_map(nth(1, rt_pr), {})
         if ((not al_truthy(uses_jit_p)) and al_truthy(raw_p))
         else None
     )
     cli_main_p = (xa_air_m4b_main_export_p(cmod0c) if (not al_truthy(uses_jit_p)) else None)
-    rt_refs = (
+    rt_refs0 = (
         None
         if al_truthy(uses_jit_p)
-        else xa_be_a64_collect_chunks_rel_lbls(rt_chunks, xa_be_a64_collect_chunks_rel_lbls(u_chunks, {}))
+        else (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (
+                                    lambda __th_4:
+                                        xa_be_a64_collect_udata_lbls(udata, __th_4)
+                                )(xa_obj_a64_collect_ref_lbls(init_ir, __th_3))
+                        )(xa_be_a64_collect_chunks_rel_lbls(rt_chunks, __th_2))
+                )(xa_be_a64_collect_chunks_rel_lbls(top_chunks, __th_1))
+        )(xa_be_a64_collect_chunks_rel_lbls(u_chunks, {}))
     )
-    bclo_refs_f = (map_keys(bclo_tbl) if al_truthy(uses_jit_p) else (xa_be_a64_merge_bclos(bclo_refs0, xa_be_a64_merge_bclos(xa_be_a64_bclo_filter(map_keys(rt_refs), bclo_tbl, None), xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl))) if al_truthy(raw_p) else xa_be_a64_merge_bclos(xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)), xa_air_rt_collect_bclo_refs(None, modf))))
+    bclo_refs_f = (map_keys(bclo_tbl) if al_truthy(uses_jit_p) else (xa_be_a64_merge_bclos(bclo_refs0, xa_be_a64_merge_bclos(xa_be_a64_bclo_filter(map_keys(rt_refs0), bclo_tbl, None), xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl))) if al_truthy(raw_p) else xa_be_a64_merge_bclos(xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0c)), xa_air_rt_collect_bclo_refs(None, modf))))
+    rt_refs = (None if al_truthy(uses_jit_p) else xa_be_a64_add_bclo_flbls(bclo_refs_f, bclo_tbl, rt_refs0))
     shani_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_sha256_blocks_shani", rt_refs))
     crc32c_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_crc32c_hw", rt_refs))
     gc_p = (
         uses_jit_p
         if al_truthy(uses_jit_p)
-        else (
-            xa_sb_has_p("rt_gc_run", rt_names_m)
-            if al_truthy(raw_p)
-            else al_bool((not (xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run") is None)))
+        else al_or(
+            xa_sb_has_p("rt_gc_entry", rt_refs),
+            lambda: (
+                xa_sb_has_p("rt_gc_run", rt_names_m)
+                if al_truthy(raw_p)
+                else al_bool((not (xa_air_rt_find_fn(xa_air_mod_funcs(rt_mod), "rt_gc_run") is None)))
+            )
         )
     )
     try_p = (
@@ -1284,11 +1310,7 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
         )
     )
     tramp_only = xa_be_a64_trampoline_ir_shaken_ext(cli_main_p, dd_p, gc_p, try_p, catch_p, clone_p, sblj_p, uses_jit_p, tguard_p, cvec_p, shani_p, crc32c_p)
-    stub_refs = (
-        None
-        if al_truthy(uses_jit_p)
-        else xa_obj_a64_collect_ref_lbls(init_ir, xa_obj_a64_collect_ref_lbls(tramp_only, rt_refs))
-    )
+    stub_refs = (None if al_truthy(uses_jit_p) else xa_obj_a64_collect_ref_lbls(tramp_only, rt_refs))
     jit_stubs = (None if al_truthy(uses_jit_p) else (xa_be_a64_unused_jit_cli_stubs_live_m(rt_names_m, stub_refs) if al_truthy(raw_p) else xa_be_a64_unused_jit_cli_stubs_live(rt_mod, stub_refs)))
     pfx_ir = xa_append_fast(tramp_only, jit_stubs)
     pfx_chunk = xa_be_a64_stream_finish_chunk(xa_be_a64_stream_add_fn_ir(pfx_ir, 0, xa_be_a64_stream_new(0, None)))
@@ -1314,11 +1336,10 @@ def xa_be_a64_finish_elf_from_user_opts(u_chunks, top_chunks, cmod0c, uses_jit_p
         else None
     )
     code_chunks = cons(pfx_chunk, xa_append_fast(rt_chunks, xa_append_fast(u_chunks, cons(init_chunk, top_chunks))))
-    udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None)
     live_lbls = (
         None
         if al_truthy(uses_jit_p)
-        else xa_be_a64_collect_udata_lbls(udata, xa_be_a64_collect_chunks_rel_lbls(cons(pfx_chunk, cons(init_chunk, top_chunks)), rt_refs))
+        else xa_be_a64_collect_chunks_rel_lbls([pfx_chunk, init_chunk], rt_refs)
     )
     rt_data = xa_be_a64_rt_data_shaken(bclo_refs_f, jit_syms, live_lbls)
     jit_note_p = (

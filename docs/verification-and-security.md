@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **136** Lean 4 proof files prove **8,655 public / 10,554 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **141** Lean 4 proof files prove **8,799 public / 10,736 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -500,12 +500,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 49
   - **Total Theorems:** 80
   - **Make Target / Notes:** `make verify-os-unified-extract` (also run by `make verify`; 0-drift extraction from `examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input,capstone_leaves,capstone_net_leaves}.aln` + 49 `#print axioms`-audited theorems; see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md))
-- **AlienOS Capstone Compositional Bridge Proofs (`C1..C10` + Boot Stage-1, IPC32 & A64 Tier-2):**
+- **AlienOS Capstone Compositional Bridge Proofs (`C1..C13` + Boot Stage-1, IPC32 & A64 Tier-2):**
   - **Directory / Files:** [`bench/verify/os/OsCapstoneBridge.lean`](../bench/verify/os/OsCapstoneBridge.lean)
   - **Files:** 1
-  - **Public Theorems:** 63
-  - **Total Theorems:** 82
-  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering `C1..C10`, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet parity, `C5` structural policy join with live `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/`kernel.h` `OBJ_*` parity + `OBJ_KEYSTORE = 14`, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1 hybrid signature soundness, and `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted `a64_pte_*` three-state algebraic disjointness, sequential ASID/generation slot model, and floor-advance admission predicate invariants, 63/63 `#print axioms`-audited; see [AlienOS Capstone V2 Integration Design](ALIEN-OS-CAPSTONE-DESIGN.md))
+  - **Public Theorems:** 92
+  - **Total Theorems:** 112
+  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering `C1..C10` kernel-linked leaves, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet parity, `C5` structural policy join with live `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/`kernel.h` `OBJ_*` parity + `OBJ_KEYSTORE = 14`, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1 hybrid signature soundness, `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted `a64_pte_*` three-state algebraic disjointness, sequential ASID/generation slot model, floor-advance admission predicate invariants, and `C11..C13` extracted pure decision-model leaves (`--strict-unpriv` MIR-verified on x86-64 and AArch64): `C11` `cap_v21_afs_flow_admit` modeling `docs/ALIEN-FS-HW-STORAGE-DESIGN.md` Section 2.2 store-fence / client-op gating (`kcapstone_afs.inc` `afs_client_admit_locked`) and the `docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md` Section 3.1 write-down / sink-confinement / reply taint-fold half (not full Rule A3(a)-(d)), `C12` `cap_aosw1_snap_admit` as an abstract whole-OS provenance decision model complementing `tools/os_whole_audit.aln` (`os-wc-coherent-p` / `os-wc-epoch-step-ok`) and `kkeystore.c`/`ktpm.c` PCR-12 closure invariants, and `C13` `cap_a64_boot_admit` / `cap_a64_quarantine_latch` mirroring `examples/alien_os/unified_a64/{kernel_a64.c,virtio_mmio_a64.c}` Slot A/B, `AOSFLR1`, and permanent Stage-1 DMA fault-quarantine latching, 92/92 `#print axioms`-audited; see [AlienOS Capstone V2 Integration Design](ALIEN-OS-CAPSTONE-DESIGN.md))
 
 - **Shared Extracted Prelude:**
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
@@ -609,14 +609,14 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 414
   - **Total Theorems:** 517
   - **Make Target / Notes:** `make verify-os-ui` (also run by `make verify`; `U0..U16`, 34 Appendix D witnesses, the `AOSD1` certificate, 55 wrapper state-machine & multi-step inductive trace theorems across P3/P7/P6/Lock-Fence, 53 Section 3.3/4.2/7.7 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use safety, 48 Section 8 media & indicator theorems proving indicator-before-capture, revocation-before-next-frame, and single-shot trusted shutter burn, and 44 Section 5 compositor geometry theorems proving universal strip immunity, clip bounds, and hit-test/paint-order agreement; see [AlienOS Desktop User Guide](ALIEN-OS-DESKTOP-GUIDE.md) and [AlienOS Desktop Shell Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md))
-- **AlienNet Decision Kernel:**
-  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcpExtracted`, `OsNetTcpSafety`, `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`)
-  - **Files:** 9
-  - **Public Theorems:** 532
-  - **Total Theorems:** 619
-  - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; see [AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md)):
-    - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`), and freestanding Typed Alien-S scalar leaf equivalence `F1..F6` (`extract/ExtractedOsNetFreestanding` + `OsNetFreestandingBridge`).
-    - Includes 8 killed mutation fixtures and 4 redundant-guard fixtures, each with a Lean equivalence lemma.
+- **AlienNet & Wireless Decision Kernels:**
+  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsNetAccessExtracted`, `OsNetAccessSafety`, `OsNetAccessObligations`, `AlienOsNetCert`, `OsNetAccessBridge`, `OsNetTcpExtracted`, `OsNetTcpSafety`, `OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`, `extract/ExtractedOsNetFreestanding`, `OsNetFreestandingBridge`)
+  - **Files:** 13
+  - **Public Theorems:** 614
+  - **Total Theorems:** 738
+  - **Make Target / Notes:** `make verify-aliennet` (also run by `make verify`; see [AlienOS Networking & Proven Egress Specification](ALIEN-OS-NETWORKING-DESIGN.md) and [AlienOS Wireless Networking Specification](ALIEN-OS-WIRELESS-DESIGN.md)):
+    - Covers `N1..N19` including `N17_prov_rule_matches_os_access` in `OsNetAccessBridge` (106 `N19` clause lemmas tied to `n19_clauses.txt`, per-root `N16` lemmas to `n16_domains.txt`), `NW1..NW19`, the `AOSN1` certificate, native TCP safety `NT1..NT8` (`OsNetTcpExtracted` + `OsNetTcpSafety`), freestanding Typed Alien-S scalar leaf equivalence `F1..F6` (`extract/ExtractedOsNetFreestanding` + `OsNetFreestandingBridge`), and the 23-root Wireless decision kernel `WL1..WL12` + 46 root witnesses + `AOSWL1` certificate (`OsNetWlExtracted`, `OsNetWlSafety`, `OsNetWlObligations`, `AlienOsWlCert`).
+    - Includes 8 AlienNet killed mutation fixtures and 4 redundant-guard fixtures (each with a Lean equivalence lemma), plus 14 Wireless killed mutation fixtures verified natively and by Lean `decide` witnesses.
 - **AlienOS Whole-OS Composed Proven Access:**
   - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/) (`OsWholeSystemExtracted`, `OsWholeSystemSafety`, `OsWholeSystemObligations`, `AlienOsWholeSystemCert`)
   - **Files:** 4
@@ -636,14 +636,15 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 12
   - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate)
 - **Audio DSP (`audio_rt`) Shared Model, Kernels & Helpers:**
-  - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`, `AdspWave345`)
-  - **Files:** 3
-  - **Public Theorems:** 194
-  - **Total Theorems:** 194
-  - **Make Target / Notes:** `make verify-audio-rt` (also run by `make verify`; see [Audio DSP Design](ALIEN-AUDIO-DSP-DESIGN.md#64-lean-4-theorems)):
+  - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`, `AdspWave345`, `AdspPhase2`)
+  - **Files:** 4
+  - **Public Theorems:** 217
+  - **Total Theorems:** 217
+  - **Make Target / Notes:** `make verify-audio-rt` (also run by `make verify`; see [Audio DSP Design](ALIEN-AUDIO-DSP-DESIGN.md#64-lean-4-theorems) and [Extended Architecture Design](ALIEN-AUDIO-DSP-PHASE2-DESIGN.md)):
     - `AdspCertificates.lean` (**151** Init-only theorems) is generated by [`audio_rt.cert`](../lib/audio_rt/cert.aln) and [`audio_rt.cert_emit`](../lib/audio_rt/cert_emit.aln) from `AdspModel.lean.in` and six certified DSP kernels (`adsp_w1_gain_mix`, `adsp_w1_biquad8`, `adsp_w2_svf16`, `adsp_w1_delay`, `adsp_w3_synth64`, `adsp_w6_comp_lim`), with `AdspContract.txt` freezing the 133 shared-model theorems.
     - `AdspHelpers.lean` (**16** theorems importing `AlienPrelude`, including `voice_alloc_unique`, `voice_alloc_bounded`, and `voice_alloc_steals_oldest`, frozen by `AdspHelpersContract.txt`) proves properties over extracted [`audio_rt.voice_alloc`](../lib/audio_rt/voice_alloc.aln) with byte-exact freshness checks.
     - `AdspWave345.lean` (**27** Init-only theorems, frozen by `AdspWave345Contract.txt`) proves AArch64 linear-scan bitmask register/spill disjointness and architectural range safety (`a64_regalloc`), mixed-radix FFT butterfly bounds/distinctness, W4 transposed FDL/H bounds, 48 kHz 3-band polyphase DCT `ext[1+sh]` alignment, Freeverb cursor wrap bounds, operational SPSC FIFO u32-wrapping push/pop trace invariants and power-of-two bitmask equivalence, operational full-duplex callback frame conservation and bounded xrun drain loop termination, and W9 AEC rotating tail-partition projection + bounded double-talk/divergence counter transitions.
+    - `AdspPhase2.lean` (**23** Init-only theorems, frozen by `AdspPhase2Contract.txt`) proves `SFor` interchange iteration conservation and disjoint strided `KState` indexing, x86-64 XMM local bounds (`xmm4..13`), 16-byte stack frame alignment (`<= 4096`), CPUID/XCR0 ISA gate soundness, and canonical `MXCSR = 0x1F80`, RNN-VAD 480-pt mixed-radix FFT (`2*16*3*5`) / 201-entry Tansig LUT clamp / 4-wide Dense & GRU tile bounds / 8-frame cepstral ring & silence-reset transitions, Binaural HRTF `M*P*528` atlas bounds, phase-vocoder `fftshift` involution, 4-hop reversible `0..1024` unity handoff trace invariant, deterministic ROI peak tie-breaking, and 3-band LR4 multiband compressor 32-frame latency equality.
 - **On-Device Mobile AI (`ml_mobile`) Proofs & Extracted Contracts:**
   - **Directory / Files:** [`bench/verify/ml_mobile/`](../bench/verify/ml_mobile/) (`MlMobileQuantContracts`, `MlMobileLayoutContracts`, `MlMobilePlanContracts`, `MlMobileQuantProofs`, `MlMobileLayoutProofs`, `MlMobilePlanProofs`)
   - **Files:** 6
@@ -661,14 +662,14 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
-  - **Public Theorems:** 30
-  - **Total Theorems:** 37
-  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln` + 30 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, and AGST v1 snapshot envelope bounds G-P4; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
+  - **Public Theorems:** 40
+  - **Total Theorems:** 47
+  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback}.aln` + 40 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, and deterministic rollback & ghost replay safety G-P5; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **136**
-  - **Public Theorems:** **8,655**
-  - **Total Theorems:** **10,554**
+  - **Files:** **141**
+  - **Public Theorems:** **8,799**
+  - **Total Theorems:** **10,736**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

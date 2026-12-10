@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 215 fns, 0 structs | 19 effectful]
+// [Alien pure view (cpp) | 220 fns, 0 structs | 19 effectful]
 // effects: xa-jit-call=2
 
 #include <any>
@@ -428,6 +428,16 @@ template <typename... Args> inline std::string al_cat(const Args&... args) {
   std::string out;
   (out.append(al_str(args)), ...);
   return out;
+}
+template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : typename DM::mapped_type{};
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_get(*mp, k);
+    return AlVal{};
+  } else { (void)m; (void)k; return AlVal{}; }
 }
 template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
   using DM = std::decay_t<M>;
@@ -1203,6 +1213,121 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   }
 }
 
+/// Record a struct/data generated op name in `harity` as `-1` (idempotent on existing `-1`, nil on helper collision).
+// local
+[[nodiscard]] AlVal xa_umac_fev_put_op(auto harity, auto nm) {
+  if (al_is_null(harity)) {
+    return nullptr;
+  } else if (al_has(harity, nm)) {
+    if (al_equal(al_get(harity, nm), int64_t{-1})) {
+      return harity;
+    } else {
+      return nullptr;
+    }
+  } else {
+    return al_put(harity, nm, int64_t{-1});
+  }
+}
+
+/// Collect lowercase symbol names of proper list `xs`, returning `(t . names)` or `nil` on non-symbol or dotted input.
+// local
+[[nodiscard]] AlVal xa_umac_fev_sym_list(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_cons(true, al_reverse(acc));
+  } else if (al_is_pair(xs) && al_is_sym(al_head(xs)) && (!al_is_null(al_head(xs)))) {
+    return xa_umac_fev_sym_list(al_tail(xs), al_cons(al_string_downcase(al_str(al_head(xs))), acc));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Record generated `<pfx>-<field>` (and `<pfx>-with-<field>` when `with-p`) op names from field list `fs` as `-1`.
+// local
+[[nodiscard]] AlVal xa_umac_fev_add_fops(auto pfx, auto fs, auto with_p, auto harity) {
+  if (al_is_null(harity) || al_is_null(fs)) {
+    return harity;
+  } else if (!al_is_pair(fs)) {
+    return nullptr;
+  } else {
+    const auto fl = al_head(fs);
+    const auto fsym = al_if(al_is_pair(fl), [&]() { return al_head(fl); }, [&]() { return fl; });
+    if ((!al_is_sym(fsym)) || al_is_null(fsym)) {
+      return nullptr;
+    } else {
+      const auto fn = al_string_downcase(al_str(fsym));
+      const auto h1 = xa_umac_fev_put_op(harity, al_cat(pfx, al_cat("-", fn)));
+      return xa_umac_fev_add_fops(
+        pfx,
+        al_tail(fs),
+        with_p,
+        al_if(al_truthy(with_p), [&]() { return xa_umac_fev_put_op(h1, al_cat(pfx, al_cat("-with-", fn))); }, [&]() { return h1; })
+      );
+    }
+  }
+}
+
+/// Record generated `<variant>`, `<variant>-p`, and `<variant>-<field>` op names for ADT variants `vs` as `-1`.
+// local
+[[nodiscard]] AlVal xa_umac_fev_add_dvars(auto vs, auto harity) {
+  if (al_is_null(harity) || al_is_null(vs)) {
+    return harity;
+  } else if (!al_is_pair(vs)) {
+    return nullptr;
+  } else {
+    const auto v = al_head(vs);
+    const auto vsym = al_if(al_is_pair(v), [&]() { return al_head(v); }, [&]() { return v; });
+    if ((!al_is_sym(vsym)) || al_is_null(vsym)) {
+      return nullptr;
+    } else {
+      const auto vn = al_string_downcase(al_str(vsym));
+      const auto h1 = xa_umac_fev_put_op(xa_umac_fev_put_op(harity, vn), al_cat(vn, "-p"));
+      return xa_umac_fev_add_dvars(
+        al_tail(vs),
+        al_if(al_is_pair(v), [&]() { return xa_umac_fev_add_fops(vn, al_tail(v), nullptr, h1); }, [&]() { return h1; })
+      );
+    }
+  }
+}
+
+/// Record generated op names of a `struct`/`defstruct`/`data`/`type` helper declaration into `harity` as `-1`,
+/// ensuring direct host macro evaluation fails closed to the sandbox whenever a macro calls or shadows them.
+[[nodiscard]] AlVal xa_umac_fev_add_tdecl(auto hhd, auto hf, auto harity) {
+  if (al_equal(hhd, "type")) {
+    return harity;
+  } else if (!(al_is_pair(al_tail(hf)) && al_truthy(xa_proper_list_p(hf)))) {
+    return nullptr;
+  } else {
+    const auto hdr = al_nth(int64_t{1}, hf);
+    const auto tsym = al_if(al_is_pair(hdr), [&]() { return al_head(hdr); }, [&]() { return hdr; });
+    if ((!al_is_sym(tsym)) || al_is_null(tsym)) {
+      return nullptr;
+    } else {
+      const auto tn = al_string_downcase(al_str(tsym));
+      if (al_equal(hhd, "data")) {
+        if (al_is_pair(al_tail(al_tail(hf)))) {
+          return xa_umac_fev_add_dvars(
+            al_tail(al_tail(hf)),
+            xa_umac_fev_put_op(harity, al_cat(tn, "-p"))
+          );
+        } else {
+          return nullptr;
+        }
+      } else {
+        const auto tps = al_if(al_is_pair(hdr), [&]() { return xa_umac_fev_sym_list(al_tail(hdr), nullptr); }, [&]() { return al_cons(true, nullptr); });
+        if (al_is_null(tps)) {
+          return nullptr;
+        } else {
+          const auto fs = xa_mac_struct_fields_in_with(hf, nullptr, xa_str_list_to_avl(al_tail(tps), nullptr));
+          const auto mp = xa_split_mod_prefix(tn);
+          const auto mknm = al_cat(al_head(mp), al_cat("make-", al_tail(mp)));
+          const auto h1 = xa_umac_fev_put_op(xa_umac_fev_put_op(harity, mknm), al_cat(tn, "-p"));
+          return xa_umac_fev_add_fops(tn, fs, true, h1);
+        }
+      }
+    }
+  }
+}
+
 /// Index pure top-level `def`/`struct`/`data` definitions into value and type maps so macro waves pull only needed helpers.
 [[nodiscard]] AlVal xa_umac_index_helpers_in(auto forms, auto vmap, auto tmap, auto allow_pre) {
   if (al_is_null(forms)) {
@@ -1248,7 +1373,9 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
         } else {
           const auto tpset = xa_str_list_to_avl(al_nth(int64_t{2}, hinfo), nullptr);
           const auto fields = xa_mac_struct_fields_in_with(f, nullptr, tpset);
-          const auto v1 = xa_avl_put(al_cat("make-", sn), f, xa_avl_put(al_cat(sn, "-p"), f, vmap));
+          const auto mp = xa_split_mod_prefix(sn);
+          const auto mknm = al_cat(al_head(mp), al_cat("make-", al_tail(mp)));
+          const auto v1 = xa_avl_put(mknm, f, xa_avl_put(al_cat(sn, "-p"), f, vmap));
           const auto v2 = xa_umac_add_struct_ops(sn, fields, f, v1);
           const auto t1 = xa_avl_put(sn, f, tmap);
           return xa_umac_index_helpers_in(al_tail(forms), v2, t1, allow_pre);

@@ -6,6 +6,7 @@
 a64_dom_t g_doms[ST_ND];
 a64_percpu_t g_percpu[A64_MAX_CPUS];
 uint32_t g_health_state = HEALTH_LIVE;
+uint32_t g_health_dirty = 0U;
 uint64_t g_next_dom_gen = 1ULL;
 
 #ifdef A64_HOST_TEST
@@ -260,8 +261,18 @@ int cut1_end_locked(uint32_t slot, uint64_t expected_gen) {
     return 0;
   }
   d->d_state = DS_DYING;
+  d->ipc_closed = 1U;
   if (d->critical) {
-    __atomic_store_n(&g_health_state, HEALTH_DEGRADED, __ATOMIC_RELEASE);
+    uint32_t cur_h = __atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST);
+    if (cur_h == HEALTH_ADVANCING) {
+      __atomic_store_n(&g_health_dirty, 1U, __ATOMIC_SEQ_CST);
+    } else if (cur_h == HEALTH_LIVE || cur_h == HEALTH_COMMITTED) {
+      if (!__atomic_compare_exchange_n(&g_health_state, &cur_h, HEALTH_DEGRADED, 0,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) &&
+          cur_h == HEALTH_ADVANCING) {
+        __atomic_store_n(&g_health_dirty, 1U, __ATOMIC_SEQ_CST);
+      }
+    }
   }
   return 1;
 }

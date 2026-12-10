@@ -3824,6 +3824,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"p3-par-o2-a64-xao",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p3t4",
+				xrtAlnScript(repo, "tests/compiler/p3_par_o2_a64_xao_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"o2-licm-loopsroa-soundness",
 			"",
 			[]any{

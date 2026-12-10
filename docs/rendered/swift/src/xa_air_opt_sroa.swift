@@ -4080,7 +4080,7 @@ func xaAirSroaCloFnsLoop(_ fs: Any?, _ orig: Any?, _ fm: Any?, _ dk: Any?, _ acc
 /// Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 /// become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 func xaAirSroaCloFns(_ fns: Any?, _ dk: Any?) -> Any? {
-    return xaAirSroaCloFnsLoop(fns, fns, xaAirSroaFnMap(fns, [:]), (dk == nil ? [:] : dk), nil, nil)
+    return xaAirOptParSroaCloFns(fns, dk)
 }
 
 /// Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside

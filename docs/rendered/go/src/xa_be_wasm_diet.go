@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 110 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7617,21 +7617,54 @@ func xaBeWasmRootFns(fns any, dm any, acc any) any {
 	}
 }
 
-// True when every symbol in `ks` is either in `own-alias`, a non-allocating `rt_wasm_*` stub, or a static runtime data cell.
+// True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
+// zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
+// local
+func xaBeWasmFastBuiltinP(s any) any {
+	return (alEqual(s, "rt_wasm_memory_size") ||
+		alEqual(s, "rt_wasm_memory_grow") ||
+		alEqual(s, "rt_wasm_host_write") ||
+		alEqual(s, "rt_wasm_host_read") ||
+		alEqual(s, "rt_wasm_host_exit") ||
+		alEqual(s, "rt_wasm_clock_ns") ||
+		alEqual(s, "rt_wasm_wall_ns") ||
+		alEqual(s, "rt_wasm_stack_trap") ||
+		alEqual(s, "rt_wasm_oob_trap") ||
+		alEqual(s, "rt_wasm_sync_memlim") ||
+		alEqual(s, "rt_wasm_host_return") ||
+		alEqual(s, "rt_wasm_reset_state") ||
+		alEqual(s, "rt_wasm_restore_state") ||
+		alEqual(s, "rt_wasm_image_end") ||
+		alEqual(s, "rt_wasm_mmap_base") ||
+		alEqual(s, "rt_wasm_mm_brk") ||
+		alEqual(s, "rt_wasm_mm_free") ||
+		alEqual(s, "rt_wasm_ffi_base") ||
+		alEqual(s, "rt_wasm_ffi_extent") ||
+		alEqual(s, "rt_wasm_ffi_free_head") ||
+		alEqual(s, "rt_wasm_ffi_limit") ||
+		alEqual(s, "rt_wasm_msg_oob") ||
+		alEqual(s, "rt_wasm_msg_stk") ||
+		alEqual(s, "rt_wasm_sp_nl") ||
+		alEqual(s, "rt_wasm_tail_argv") ||
+		alEqual(s, "rt_wasm_scratch_cells") ||
+		alEqual(s, "rt_wasm_static_str_t") ||
+		alEqual(s, "rt_wasm_static_sym_t") ||
+		alEqual(s, "rt_semi_size") ||
+		alEqual(s, "rt_hash_seed") ||
+		alEqual(s, "rt_val_empty_str") ||
+		alEqual(s, "rt_str_empty") ||
+		alEqual(s, "rt_val_t") ||
+		alEqual(s, "rt_main_stk_limit"))
+}
+
+// True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 // local
 func xaBeWasmAllFastOkP(ks any, ownAlias any) any {
 	if (ks == nil) {
 		return true
 	} else {
 		s := alHead(ks)
-		if (alTruthy(xaSbHasP(s, ownAlias)) ||
-			alTruthy(stringEqAt(s, 0, "rt_wasm_")) ||
-			alEqual(s, "rt_semi_size") ||
-			alEqual(s, "rt_hash_seed") ||
-			alEqual(s, "rt_val_empty_str") ||
-			alEqual(s, "rt_str_empty") ||
-			alEqual(s, "rt_val_t") ||
-			alEqual(s, "rt_main_stk_limit")) {
+		if (alTruthy(xaSbHasP(s, ownAlias)) || alTruthy(xaBeWasmFastBuiltinP(s))) {
 			return xaBeWasmAllFastOkP(alTail(ks), ownAlias)
 		} else {
 			return nil

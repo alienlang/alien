@@ -952,7 +952,7 @@ function xacUnsupportedSecFlagsErr(opts, mode) {
 }
 
 /**
- * Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
+ * Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
  * XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
  */
 /** @param {XacOpts} opts @param {string} mode @returns {unknown} */
@@ -960,8 +960,6 @@ function xacUnsupportedXaoFlagsErr(opts, mode) {
   const secErr = xacUnsupportedSecFlagsErr(opts, mode);
   if ((!(secErr === null))) {
     return secErr;
-  } else if ((al_truthy((opts.get("o2") ?? null)) && al_truthy(xacA64TargetP(opts)))) {
-    return (mode + " does not support -O2 for aarch64-linux yet");
   } else if ((al_truthy((opts.get("acr") ?? null)) && al_truthy(xacA64TargetP(opts)))) {
     return (mode + " does not support --acr for aarch64-linux yet");
   } else if ((al_truthy((opts.get("acr") ?? null)) && al_truthy((opts.get("acr-rt-qos") ?? null)))) {

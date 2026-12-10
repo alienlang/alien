@@ -366,52 +366,135 @@
             (verify-defined-syms (cdr syms) esym label)
             (progn (print-err (cat "FAIL " label " symbol " nm " unresolved (shndx=" (str shndx) ")")) 1)))))))
 
+;; Iterates ELF64 PT_LOAD program headers and verifies none overlap A64_BOOT_INFO_GPA (0x43fff000) or DMA.
+(def- elf-check-bootinfo-loop ((eb str) (phoff i64) (phent i64) (phnum i64) (i i64)
+                               (seen i64) (max-pa i64)) -> (pair i64 i64) !io
+  (if (fx>= i phnum) (cons seen max-pa)
+    (let* ((ph (fx+ phoff (fx* i phent)))
+           (ptype (rd-u32 eb ph)))
+      (if (not (fx= ptype 1))
+        (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) seen max-pa)
+        (let* ((pa-lo (rd-i64 eb (fx+ ph 24)))
+               (memsz (rd-i64 eb (fx+ ph 40)))
+               (pa-hi (fx+ pa-lo memsz))
+               (bi-lo 1140846592)
+               (bi-hi 1140850688)
+               (dma-hi 1145044992)
+               (new-max (if (fx> pa-hi max-pa) pa-hi max-pa)))
+          (cond
+            ((or (fx< pa-lo 0) (fx< memsz 0) (fx< pa-hi pa-lo))
+             (progn (print-err (cat "FAIL C3 unified_a64_full.elf invalid PT_LOAD PA range: "
+                                    (str pa-lo) ".." (str pa-hi))) (cons -1 0)))
+            ((and (fx< pa-lo bi-hi) (fx< bi-lo pa-hi))
+             (progn (print-err (cat "FAIL C3 A64_BOOT_INFO_GPA [0x43fff000,0x44000000) overlaps PT_LOAD PA ["
+                                    (str pa-lo) "," (str pa-hi) ")")) (cons -1 0)))
+            ((and (fx< pa-lo dma-hi) (fx< bi-hi pa-hi))
+             (progn (print-err (cat "FAIL C3 DMA aperture [0x44000000,0x44400000) overlaps PT_LOAD PA ["
+                                    (str pa-lo) "," (str pa-hi) ")")) (cons -1 0)))
+            (t (elf-check-bootinfo-loop eb phoff phent phnum (fx+ i 1) (fx+ seen 1) new-max))))))))
+
+;; Verifies A64_BOOT_INFO_GPA (0x43fff000) does not overlap ANY PT_LOAD PA range of unified_a64_full.elf.
+(def- verify-bootinfo-nonoverlap ((eb str)) -> i64 !io
+  (let* ((phoff (rd-i64 eb 32))
+         (phent (rd-u16 eb 54))
+         (phnum (rd-u16 eb 56))
+         (res (if (and (fx>= phoff 64) (fx= phent 56) (fx> phnum 0))
+                (elf-check-bootinfo-loop eb phoff phent phnum 0 0 0)
+                (cons -1 0))))
+    (if (fx<= (car res) 0)
+      (progn (print-err "FAIL C3 unified_a64_full.elf PT_LOAD / A64_BOOT_INFO_GPA non-overlap check failed") 1)
+      (progn
+        (print (cat "PASS C3 A64_BOOT_INFO_GPA non-overlap: 0x43fff000 disjoint from all "
+                    (str (car res)) " PT_LOAD PA ranges (max_pa=" (str (cdr res)) ") and DMA [0x44000000,0x44400000)"))
+        0))))
+
+;; Hardened EL1 runtime symbols required in unified_a64_full.elf (H3 per-CPU stacks + L-8a/L1 fatal fault).
+(def- expected-hardening-symbols () -> (list str)
+  (list "__el1_stacks_base" "a64_el1_fatal_fault" "a64_el1_psci_system_off" "a64_el1_wfe_halt"))
+
+;; Verifies a64_elf_linker.aln rejects out-of-range R_AARCH64_PREL32 (type 261) instead of truncating.
+(def- check-linker-prel32-range ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((src (cat work "/neg_prel32.S"))
+         (obj (cat work "/neg_prel32.o"))
+         (out (cat work "/neg_prel32.elf")))
+    (write-file src ".text\n.globl _start\n_start:\n  .word __kernel_pa_start - .\n")
+    (let ((ra (sh/exec-timeout 30 nil
+                (list clang "--target=aarch64-unknown-none-elf" "-c" src "-o" obj) "")))
+      (if (not (fx= (at ra 0) 0))
+        (progn (print-err (cat "FAIL L2 neg_prel32.S assemble:\n" (at ra 2))) 1)
+        (let ((rl (sh/exec-timeout 60 nil
+                    (list "./build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                          "--mode" "el1" "-o" out obj) "")))
+          (if (or (fx= (at rl 0) 0) (sh/exists-p out)
+                  (fx< (string-find (at rl 2) "R_AARCH64_PREL32 out of range" 0) 0))
+            (progn
+              (print-err (cat "FAIL L2 a64_elf_linker.aln did not reject out-of-range R_AARCH64_PREL32: rc="
+                              (str (at rl 0)) " err=" (at rl 2)))
+              1)
+            (progn
+              (print "PASS L2 a64_elf_linker.aln: out-of-range R_AARCH64_PREL32 rejected cleanly")
+              0)))))))
+
 ;; Links ONE real ZERO-STUB combined unified_a64_full.elf combining entry/mmu/gicv3/virtio_mmio/kernel
-;; + REAL a64_hal_leaves.o + REAL a64_tier2_leaves.o, verifying 64/64 Tier-2 SHA-256 provenance,
-;; 13/13 HW-HAL leaves defined, Class (b) absent, high-half entry VMA, and 0 FP/SIMD/FPCR/FPSR insns.
+;; + REAL a64_hal_leaves.o + REAL a64_tier2_leaves.o using ld.lld/GNU ld when available or the pure-Alien
+;; a64_elf_linker.aln (--mode el1) fallback, verifying 64/64 Tier-2 SHA-256 provenance, 13/13 HW-HAL
+;; leaves defined, Class (b) absent, high-half entry VMA, and 0 FP/SIMD/FPCR/FPSR insns.
 (def- check-tier2-elf-link-prov ((clang str) (work str) (pmap (map str str)) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
-  (let ((ld (find-a64-linker clang)))
-    (if (null ld)
-      (if req-qemu
-        (progn (print-err "FAIL A64-T1b Tier-2 unified_a64_full.elf link: --require-a64-qemu set but no AArch64 linker found") 1)
-        (progn (print "[SKIP] A64-T1b Tier-2 unified_a64_full.elf link provenance: ld.lld / aarch64-linux-gnu-ld not found") 0))
-      (let* ((hal-dir (cat work "/hal"))
-             (hal-o (cat hal-dir "/a64_hal_leaves.o"))
-             (out-elf (cat work "/unified_a64_full.elf"))
-             (r-as (sh/exec-timeout 60 nil
-                     (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
-                           "-I" hal-dir "-c" (cat hal-dir "/a64_hal_leaves.S") "-o" hal-o) ""))
-             (r-ld (if (fx= (at r-as 0) 0)
-                     (sh/exec-timeout 60 nil
-                       (list (car ld) "-static" "-T" "examples/alien_os/unified_a64/linker_a64.ld"
-                             (cat work "/entry_a64.S.o") (cat work "/mmu_a64.c.o")
-                             (cat work "/gicv3_a64.c.o") (cat work "/virtio_mmio_a64.c.o")
-                             (cat work "/kernel_a64.c.o") hal-o (cat work "/a64_tier2_leaves.o")
-                             "-o" out-elf) "")
-                     (vec 1 "" (cat "a64_hal_leaves.S assemble failed: " (at r-as 2))))))
-        (if (not (fx= (at r-ld 0) 0))
-          (progn (print-err (cat "FAIL A64-T1b ZERO-STUB unified_a64_full.elf link:\n" (at r-ld 2))) 1)
-          (let* ((eb (read-file out-elf))
-                 (tinfo (elf-find-text-sec eb))
-                 (esym (elf-parse-all-syms eb))
-                 (exp (expected-tier2-symbols))
-                 (fp-cnt (elf-count-a64-fp eb))
-                 (e-entry (rd-i64 eb 24)))
-            (cond
-              ((not (fx= (rd-u16 eb 18) 183))
-               (progn (print-err "FAIL A64-T1b unified_a64_full.elf e_machine != 183") 1))
-              ((or (fx>= e-entry 0) (fx< e-entry -281473902968832))
-               (progn (print-err "FAIL A64-T1b unified_a64_full.elf e_entry not in high-half TTBR1_EL1") 1))
-              ((has esym "elf_hdr_check")
-               (progn (print-err "FAIL A64-T1b unified_a64_full.elf contains forbidden Class (b) elf_hdr_check") 1))
-              ((fx> fp-cnt 0)
-               (progn (print-err (cat "FAIL A64-T2a unified_a64_full.elf contains " (str fp-cnt) " FP/SIMD/FPCR/FPSR insn(s)")) 1))
-              ((not (fx= (verify-elf-syms-provenance exp eb tinfo esym pmap t "unified_a64_full.elf") 0)) 1)
-              ((not (fx= (verify-defined-syms (expected-hal-symbols) esym "unified_a64_full.elf") 0)) 1)
-              (t
-               (print (cat "PASS A64-T1b ZERO-STUB unified_a64_full.elf: " (str (len exp)) "/" (str (len exp))
-                           " Tier-2 leaves SHA-256 == receipt, 13/13 real HW-HAL leaves, 0 stubs, 0 FP/SIMD insns"))
-               0))))))))
+  (let* ((ld (find-a64-linker clang))
+         (hal-dir (cat work "/hal"))
+         (hal-o (cat hal-dir "/a64_hal_leaves.o"))
+         (out-elf (cat work "/unified_a64_full.elf"))
+         (linker-label (if (null ld) "a64_elf_linker.aln" (car ld)))
+         (r-as (sh/exec-timeout 60 nil
+                 (list clang "--target=aarch64-unknown-none-elf" "-march=armv8.1-a"
+                       "-I" hal-dir "-c" (cat hal-dir "/a64_hal_leaves.S") "-o" hal-o) ""))
+         (r-ld (cond
+                 ((not (fx= (at r-as 0) 0))
+                  (vec 1 "" (cat "a64_hal_leaves.S assemble failed: " (at r-as 2))))
+                 ((null ld)
+                  (sh/exec-timeout 120 nil
+                    (list "./build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/unified_a64/a64_elf_linker.aln"
+                          "--mode" "el1" "-o" out-elf
+                          (cat work "/entry_a64.S.o") (cat work "/mmu_a64.c.o")
+                          (cat work "/gicv3_a64.c.o") (cat work "/virtio_mmio_a64.c.o")
+                          (cat work "/kernel_a64.c.o") hal-o (cat work "/a64_tier2_leaves.o")) ""))
+                 (t
+                  (sh/exec-timeout 60 nil
+                    (list (car ld) "-static" "-T" "examples/alien_os/unified_a64/linker_a64.ld"
+                          (cat work "/entry_a64.S.o") (cat work "/mmu_a64.c.o")
+                          (cat work "/gicv3_a64.c.o") (cat work "/virtio_mmio_a64.c.o")
+                          (cat work "/kernel_a64.c.o") hal-o (cat work "/a64_tier2_leaves.o")
+                          "-o" out-elf) ""))))
+         (_ req-qemu))
+    (if (not (fx= (at r-ld 0) 0))
+      (progn (print-err (cat "FAIL A64-T1b ZERO-STUB unified_a64_full.elf link (" linker-label "):\n" (at r-ld 2))) 1)
+      (let* ((eb (read-file out-elf))
+             (tinfo (elf-find-text-sec eb))
+             (esym (elf-parse-all-syms eb))
+             (exp (expected-tier2-symbols))
+             (fp-cnt (elf-count-a64-fp eb))
+             (e-entry (rd-i64 eb 24)))
+        (cond
+          ((not (fx= (rd-u16 eb 18) 183))
+           (progn (print-err "FAIL A64-T1b unified_a64_full.elf e_machine != 183") 1))
+          ((or (fx>= e-entry 0) (fx< e-entry -281473902968832))
+           (progn (print-err "FAIL A64-T1b unified_a64_full.elf e_entry not in high-half TTBR1_EL1") 1))
+          ((has esym "elf_hdr_check")
+           (progn (print-err "FAIL A64-T1b unified_a64_full.elf contains forbidden Class (b) elf_hdr_check") 1))
+          ((fx> fp-cnt 0)
+           (progn (print-err (cat "FAIL A64-T2a unified_a64_full.elf contains " (str fp-cnt) " FP/SIMD/FPCR/FPSR insn(s)")) 1))
+          ((not (fx= (verify-elf-syms-provenance exp eb tinfo esym pmap t "unified_a64_full.elf") 0)) 1)
+          ((not (fx= (verify-defined-syms (expected-hal-symbols) esym "unified_a64_full.elf") 0)) 1)
+          ((not (fx= (verify-defined-syms (expected-hardening-symbols) esym "unified_a64_full.elf") 0)) 1)
+          ((not (fx= (verify-bootinfo-nonoverlap eb) 0)) 1)
+          ((not (fx= (check-linker-prel32-range clang work) 0)) 1)
+          (t
+           (print (cat "PASS A64-T1b ZERO-STUB unified_a64_full.elf (" linker-label ", " (str (len eb)) " B): "
+                       (str (len exp)) "/" (str (len exp))
+                       " Tier-2 leaves SHA-256 == receipt, 13/13 real HW-HAL leaves, 0 stubs, 0 FP/SIMD insns"))
+           0))))))
 
 ;; Compiles every Tier-2 freestanding AArch64 kernel source + a64_tier2_leaves.S with clang, verifies
 ;; EM_AARCH64 (183), real .symtab/.text per-symbol SHA-256 provenance of all 64 leaves against the receipt,
@@ -713,36 +796,21 @@
       (progn (print-err (cat "FAIL H3 source audit: gicv3=" fg " virtio=" fv " kernel=" fk)) 1)
       (progn (print "PASS H3 source audit: 0 asm/volatile in gicv3/virtio_mmio, 0 volatile/MMIO bypasses in kernel_a64.c") 0))))
 
-;; Encodes little-endian 16/32/64-bit integers and builds a valid deterministic EM_AARCH64 ELF in [0x00400000, 0x00500000).
-(def- enc-u16 ((v i64)) -> str
-  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+;; Builds and audits the 4 real freestanding EM_AARCH64 EL0 Capstone services (cap_{init,blk,files,nic}_a64.elf)
+;; and executes their pure policy/framing unit suite live under qemu-aarch64 via build_a64_user.aln.
+(def- build-real-el0-services ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((el0-dir (cat work "/el0"))
+         (r (sh/exec-timeout 180 nil
+              (list "./build/alien-run" "--lib-dir" "lib"
+                    "examples/alien_os/unified_a64/build_a64_user.aln"
+                    "--build" el0-dir "--unit-test") "")))
+    (if (fx= (at r 0) 0)
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print-err (cat "FAIL build_a64_user.aln:\n" (at r 1) (at r 2))) 1))))
 
-;; Encodes a 32-bit little-endian integer.
-(def- enc-u32 ((v i64)) -> str
-  (cat (enc-u16 v) (enc-u16 (fxshr v 16))))
-
-;; Encodes a 64-bit little-endian integer.
-(def- enc-u64 ((v i64)) -> str
-  (cat (enc-u32 v) (enc-u32 (fxshr v 32))))
-
-;; Repeats zero bytes n times.
-(def- zero-bytes ((n i64) (acc str)) -> str
-  (if (fx<= n 0) acc (zero-bytes (fx- n 1) (cat acc (bytes-byte 0)))))
-
-;; Builds a minimal valid static EM_AARCH64 ET_EXEC ELF64 in low user-space [0x00400000, 0x00500000).
-(def- make-valid-a64-user-elf () -> str
-  (let* ((ph-rx (cat (enc-u32 1) (enc-u32 5) (enc-u64 0) (enc-u64 4194304) (enc-u64 4194304)
-                     (enc-u64 256) (enc-u64 4096) (enc-u64 4096)))
-         (ph-rw (cat (enc-u32 1) (enc-u32 6) (enc-u64 0) (enc-u64 4198400) (enc-u64 4198400)
-                     (enc-u64 64) (enc-u64 4096) (enc-u64 4096)))
-         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1)
-                    (zero-bytes 9 "") (enc-u16 2) (enc-u16 183) (enc-u32 1)
-                    (enc-u64 4194304) (enc-u64 64) (enc-u64 0) (enc-u32 0)
-                    (enc-u16 64) (enc-u16 56) (enc-u16 2) (enc-u16 0) (enc-u16 0) (enc-u16 0))))
-    (cat ehdr ph-rx ph-rw (zero-bytes 336 ""))))
-
-;; Compiles and EXECUTES the real -DA64_HOST_TEST unit harness against kernel_a64.c + mmu_a64.c +
-;; virtio_mmio_a64.c + gicv3_a64.c linked with real x64_leaves.o + x64_hal_leaves.o over a packed AArch64 disk.
+;; Packs a REAL signed CAPSTONE-A64-V1 disk from unified_a64_full.elf + the 4 real EL0 ELFs, verifies it
+;; via os_capstone_pack.aln --verify-disk --arch aarch64, and EXECUTES the real -DA64_HOST_TEST harness
+;; against kernel_a64.c + mmu_a64.c + virtio_mmio_a64.c + gicv3_a64.c + real x64_leaves.o + x64_hal_leaves.o.
 (def- run-tier2-host-unit-harness ((work str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((arch-r (sh/exec-timeout 10 nil (list "uname" "-m") ""))
          (arch (s/trim (at arch-r 1)))
@@ -750,43 +818,60 @@
          (as-bin (sh/which "as")))
     (if (or (not (equal arch "x86_64")) (null clang) (null as-bin))
       (progn (print "[SKIP] Tier-2 host unit harness: requires x86_64 host with clang & as") 0)
-      (let* ((hal-dir (cat work "/hal"))
-             (hal-x64-o (cat hal-dir "/x64_hal_leaves.o"))
-             (host-elf (cat work "/host_a64_user.elf"))
-             (host-disk (cat work "/host_a64_disk.img"))
-             (host-bin (cat work "/host_test_a64_kernel"))
-             (_ (write-file host-elf (make-valid-a64-user-elf)))
-             (r-pack (sh/exec-timeout 120 nil
-                       (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
-                             "--arch" "aarch64" "--pack-disk" host-disk
-                             "--kernel" host-elf "--init" host-elf "--blk" host-elf
-                             "--files" host-elf "--nic" host-elf "--svn" "2") ""))
-             (r-as (if (fx= (at r-pack 0) 0)
-                     (sh/exec-timeout 60 nil
-                       (list as-bin "-I" hal-dir (cat hal-dir "/x64_hal_leaves.S") "-o" hal-x64-o) "")
-                     (vec 1 "" "pack failed")))
-             (r-cc (if (fx= (at r-as 0) 0)
-                     (sh/exec-timeout 60 nil
-                       (list clang "-O2" "-Wall" "-Wextra" "-Werror" "-DA64_HOST_TEST"
-                             "-I" "examples/alien_os/unified_a64"
-                             "examples/alien_os/unified_a64/host_test_a64_kernel.c"
-                             "examples/alien_os/unified_a64/kernel_a64.c"
-                             "examples/alien_os/unified_a64/mmu_a64.c"
-                             "examples/alien_os/unified_a64/virtio_mmio_a64.c"
-                             "examples/alien_os/unified_a64/gicv3_a64.c"
-                             (cat work "/x64_leaves.o") hal-x64-o "-o" host-bin) "")
-                     (vec 1 "" (cat "as x64_hal_leaves.S failed: " (at r-as 2))))))
-        (cond
-          ((not (fx= (at r-pack 0) 0))
-           (progn (print-err (cat "FAIL host harness pack disk:\n" (at r-pack 1) (at r-pack 2))) 1))
-          ((not (fx= (at r-cc 0) 0))
-           (progn (print-err (cat "FAIL host harness compile:\n" (at r-cc 2))) 1))
-          (t
-           (let ((r-run (sh/exec-timeout 60 nil (list host-bin host-disk host-elf) "")))
-             (if (fx= (at r-run 0) 0)
-               (progn (print (s/trim (at r-run 1))) 0)
-               (progn (print-err (cat "FAIL Tier-2 host unit harness rc=" (str (at r-run 0)) "\n"
-                                      (at r-run 1) (at r-run 2))) 1)))))))))
+      (let* ((el0-rc (build-real-el0-services work)))
+        (if (not (fx= el0-rc 0))
+          el0-rc
+          (let* ((hal-dir (cat work "/hal"))
+                 (el0-dir (cat work "/el0"))
+                 (hal-x64-o (cat hal-dir "/x64_hal_leaves.o"))
+                 (k-elf (cat work "/unified_a64_full.elf"))
+                 (i-elf (cat el0-dir "/cap_init_a64.elf"))
+                 (b-elf (cat el0-dir "/cap_blk_a64.elf"))
+                 (f-elf (cat el0-dir "/cap_files_a64.elf"))
+                 (n-elf (cat el0-dir "/cap_nic_a64.elf"))
+                 (host-disk (cat work "/capstone_a64_real.img"))
+                 (host-bin (cat work "/host_test_a64_kernel"))
+                 (r-pack (sh/exec-timeout 120 nil
+                           (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                                 "--arch" "aarch64" "--pack-disk" host-disk
+                                 "--kernel" k-elf "--init" i-elf "--blk" b-elf
+                                 "--files" f-elf "--nic" n-elf "--svn" "2") ""))
+                 (r-vok (if (fx= (at r-pack 0) 0)
+                          (sh/exec-timeout 120 nil
+                            (list "./build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
+                                  "--verify-disk" host-disk "--arch" "aarch64") "")
+                          (vec 1 "" "pack failed")))
+                 (r-as (if (fx= (at r-vok 0) 0)
+                         (sh/exec-timeout 60 nil
+                           (list as-bin "-I" hal-dir (cat hal-dir "/x64_hal_leaves.S") "-o" hal-x64-o) "")
+                         (vec 1 "" "verify-disk failed")))
+                 (r-cc (if (fx= (at r-as 0) 0)
+                         (sh/exec-timeout 60 nil
+                           (list clang "-O2" "-Wall" "-Wextra" "-Werror" "-DA64_HOST_TEST"
+                                 "-I" "examples/alien_os/unified_a64"
+                                 "examples/alien_os/unified_a64/host_test_a64_kernel.c"
+                                 "examples/alien_os/unified_a64/kernel_a64.c"
+                                 "examples/alien_os/unified_a64/mmu_a64.c"
+                                 "examples/alien_os/unified_a64/virtio_mmio_a64.c"
+                                 "examples/alien_os/unified_a64/gicv3_a64.c"
+                                 (cat work "/x64_leaves.o") hal-x64-o "-o" host-bin) "")
+                         (vec 1 "" (cat "as x64_hal_leaves.S failed: " (at r-as 2))))))
+            (cond
+              ((not (fx= (at r-pack 0) 0))
+               (progn (print-err (cat "FAIL real CAPSTONE-A64-V1 pack disk:\n" (at r-pack 1) (at r-pack 2))) 1))
+              ((not (fx= (at r-vok 0) 0))
+               (progn (print-err (cat "FAIL real CAPSTONE-A64-V1 --verify-disk:\n" (at r-vok 1) (at r-vok 2))) 1))
+              ((not (fx= (at r-cc 0) 0))
+               (progn (print-err (cat "FAIL host harness compile:\n" (at r-cc 2))) 1))
+              (t
+               (print (cat "PASS real CAPSTONE-A64-V1 disk pack & --verify-disk --arch aarch64 ("
+                           (str (len (read-file host-disk))) " B, unified_a64_full.elf + 4 real EL0 ELFs)"))
+               (let ((r-run (sh/exec-timeout 60 nil
+                              (list host-bin "--disk" host-disk "--kernel" k-elf) "")))
+                 (if (fx= (at r-run 0) 0)
+                   (progn (print (s/trim (at r-run 1))) 0)
+                   (progn (print-err (cat "FAIL Tier-2 host unit harness rc=" (str (at r-run 0)) "\n"
+                                          (at r-run 1) (at r-run 2))) 1)))))))))))
 
 ;; Verifies kernel_a64.c.o and mmu_a64.c.o reference the real linked Tier-2 Alien-S leaves (zero C crypto/PTE duplication).
 (def- check-tier2-leaf-refs ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)

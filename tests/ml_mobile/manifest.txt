@@ -2,10 +2,10 @@
 # tools/scripts/check-test-hygiene.aln. The suites: line lists the runner's suite ids. Every other line
 # maps one file under tests/ml_mobile/ or lib/ml_mobile/ to the comma-separated suites that exercise it,
 # and every such file appears exactly once.
-suites: manifest pure fmt size kernels builds format plan runtime packer tokenizer mobile wasm metal_emu metal_host speech
+suites: manifest pure fmt size kernels builds format plan runtime packer tokenizer mobile wasm metal_emu metal_host speech vision
 tests/ml_mobile/manifest.txt manifest
 tests/ml_mobile/run_ml_mobile_tests.aln manifest,fmt,size
-tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,fmt,size
+tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_emu,metal_host,speech,vision,fmt,size
 tests/ml_mobile/mlm_fixture_lib.aln format,plan,wasm,fmt,size
 tests/ml_mobile/mlm_plan_cases.aln plan,fmt,size
 tests/ml_mobile/test_kernels_bitexact.aln kernels,fmt,size
@@ -15,9 +15,9 @@ tests/ml_mobile/fenv_test.c builds,size
 tests/ml_mobile/dispatch_test.c builds,size
 tests/ml_mobile/guard_test.c builds,size
 tests/ml_mobile/fenv_hostile.h kernels,builds,size
-tests/ml_mobile/harness_io.h kernels,builds,format,plan,runtime,tokenizer,speech,size
+tests/ml_mobile/harness_io.h kernels,builds,format,plan,runtime,tokenizer,speech,vision,size
 tests/ml_mobile/harness_hosted.c kernels,builds,format,plan,tokenizer,size
-tests/ml_mobile/nolibc_start.c kernels,builds,format,plan,runtime,tokenizer,speech,size
+tests/ml_mobile/nolibc_start.c kernels,builds,format,plan,runtime,tokenizer,speech,vision,size
 tests/ml_mobile/test_format.aln format,fmt,size
 tests/ml_mobile/test_plan.aln plan,fmt,size
 tests/ml_mobile/test_runtime.aln runtime,fmt,size
@@ -37,30 +37,38 @@ tests/ml_mobile/test_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/metal_host_test.c metal_host,size
 tests/ml_mobile/test_speech.aln speech,fmt,size
 tests/ml_mobile/speech_harness.c speech,size
-tests/ml_mobile/rt_ffi_e2e.aln packer,speech,fmt,size
+tests/ml_mobile/test_vision.aln vision,fmt,size
+tests/ml_mobile/vision_harness.c vision,size
+tests/ml_mobile/vision_hf_siglip_base_patch16_224.json vision
+tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json vision
+tests/ml_mobile/vision_pillow_goldens.txt vision
+tests/ml_mobile/rt_ffi_e2e.aln packer,speech,vision,fmt,size
 tests/ml_mobile/runtime_harness.c runtime,packer,size
-tests/ml_mobile/alloc_interpose.c runtime,tokenizer,speech,size
+tests/ml_mobile/alloc_interpose.c runtime,tokenizer,speech,vision,size
 tests/ml_mobile/runtime_a64_test.c runtime,size
 tests/ml_mobile/format_harness.c format,plan,size
 tests/ml_mobile/harness_wasm.c kernels,builds,format,plan,tokenizer,size
 tests/ml_mobile/wasm_harness.js kernels,builds,format,plan,tokenizer
-lib/ml_mobile/ref_numerics.aln pure,kernels,runtime,packer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/ref_layout.aln pure,kernels,runtime,packer,mobile,wasm,metal_host,speech,fmt
+lib/ml_mobile/ref_numerics.aln pure,kernels,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/ref_layout.aln pure,kernels,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
 lib/ml_mobile/ref_sample.aln pure,runtime,fmt
 lib/ml_mobile/ref_tok.aln pure,tokenizer,fmt
-lib/ml_mobile/ref_speech.aln pure,speech,mobile,metal_host,fmt
-lib/ml_mobile/tok_unicode.aln pure,runtime,packer,tokenizer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/ampk_defs.aln pure,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/ampk_format.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/ampk_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/ampk_plan_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/gguf_stream.aln pure,packer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/gguf_pack_io.aln pure,packer,mobile,wasm,fmt
-lib/ml_mobile/ggml_stream.aln pure,speech,mobile,metal_host,fmt
-lib/ml_mobile/packer_plan.aln pure,packer,mobile,wasm,metal_host,speech,fmt
-lib/ml_mobile/packer_speech.aln pure,speech,mobile,metal_host,fmt
-lib/ml_mobile/rt.aln pure,packer,speech,fmt
+lib/ml_mobile/ref_speech.aln pure,speech,mobile,metal_host,vision,fmt
+lib/ml_mobile/tok_unicode.aln pure,runtime,packer,tokenizer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/ampk_defs.aln pure,format,plan,runtime,packer,tokenizer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/ampk_format.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/ampk_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/ampk_plan_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/ampk_plan_ops_check.aln pure,format,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/gguf_stream.aln pure,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/gguf_pack_io.aln pure,packer,mobile,wasm,vision,fmt
+lib/ml_mobile/ggml_stream.aln pure,speech,mobile,metal_host,vision,fmt
+lib/ml_mobile/packer_plan.aln pure,packer,mobile,wasm,metal_host,speech,vision,fmt
+lib/ml_mobile/packer_speech.aln pure,speech,mobile,metal_host,vision,fmt
+lib/ml_mobile/rt.aln pure,packer,speech,vision,fmt
 lib/ml_mobile/verify_quant.aln pure,fmt
 lib/ml_mobile/verify_layout.aln pure,fmt
 lib/ml_mobile/verify_plan.aln pure,fmt
+lib/ml_mobile/safetensors_stream.aln pure,packer,mobile,wasm,vision,fmt
+lib/ml_mobile/ref_vision.aln pure,vision,fmt
+lib/ml_mobile/packer_vision.aln pure,packer,mobile,wasm,vision,fmt

@@ -3632,7 +3632,7 @@ def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
     if al_num_eq(al_len(cand_map), 0):
         return funcs
     else:
-        devirt_fns = xa_air_opt_h_tc_devirt_fns_loop(funcs, funcs, cand_map, None, None)
+        devirt_fns = xa_air_opt_par_tc_devirt_fns(funcs, funcs, cand_map)
         cand_map2 = (
             cand_map
             if al_eq(devirt_fns, funcs)
@@ -3651,7 +3651,7 @@ def xa_air_opt_h_inline_local_fns(funcs, data_kinds):
             devirt2 = (
                 pass1
                 if al_num_eq(al_len(cand_p1), 0)
-                else xa_air_opt_h_tc_devirt_fns_loop(pass1, pass1, cand_p1, None, None)
+                else xa_air_opt_par_tc_devirt_fns(pass1, pass1, cand_p1)
             )
             cand_map3 = (
                 cand_p1
@@ -3882,7 +3882,7 @@ def xa_air_opt_h_known_clo_local(funcs):
     if al_num_eq(al_len(targets), 0):
         return funcs
     else:
-        return xa_air_opt_h_known_clo_fns(funcs, targets, None)
+        return xa_air_opt_par_known_clo_fns(funcs, targets)
 
 # Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 # This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
@@ -4081,8 +4081,9 @@ def xa_air_opt_h_mod_opts(hmod, no_inline_p):
     else:
         kinds = xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), {})
         literals = kinds.get(sym("literal-vecs"))
+        dk = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), {})
         hmod1 = (hmod if al_truthy(no_inline_p) else xa_air_opt_h_inline_mod(hmod))
-        fns1 = xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod1), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod1), {}), None)
+        fns1 = xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod1), literals, dk)
         hmod2 = (
             hmod1
             if al_truthy(no_inline_p)
@@ -4091,7 +4092,7 @@ def xa_air_opt_h_mod_opts(hmod, no_inline_p):
         fns2 = (
             fns1
             if al_truthy(no_inline_p)
-            else xa_air_opt_h_fns_loop(xa_air_mod_funcs(hmod2), literals, xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod2), {}), None)
+            else xa_air_opt_par_h_fns(xa_air_mod_funcs(hmod2), literals, dk)
         )
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod2), "privileged")
         fns = xa_air_l_fix_effects_opts(fns2, priv_p)

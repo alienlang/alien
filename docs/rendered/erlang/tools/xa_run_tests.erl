@@ -3692,6 +3692,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p3-par-o2-a64-xao",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p3t4",
+                xrt_aln_script(Repo, "tests/compiler/p3_par_o2_a64_xao_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "o2-licm-loopsroa-soundness",
             "",
             al_vec([

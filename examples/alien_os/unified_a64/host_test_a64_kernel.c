@@ -20,9 +20,17 @@ void a64_enter_el0(uint64_t entry_va, uint64_t sp_el0) {
   (void)sp_el0;
 }
 
+static uint32_t g_host_psci_off_cnt = 0U;
+static uint32_t g_host_wfe_halt_cnt = 0U;
+
 void a64_idle_el1_trampoline(void) {}
+void a64_el1_psci_system_off(void) { g_host_psci_off_cnt++; }
+void a64_el1_wfe_halt(void) { g_host_wfe_halt_cnt++; }
+
+static uint32_t g_assert_cnt = 0U;
 
 #define TEST_ASSERT(cond, msg) do { \
+  g_assert_cnt++; \
   if (!(cond)) { \
     fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
     return 1; \
@@ -38,8 +46,25 @@ static uint32_t g_floor_write_before_flush = 0U;
 static uint32_t g_rel_read_cnt = 0U;
 static uint32_t g_floor_read_cnt = 0U;
 static int      g_floor_inject_timeout = 0;
+static int      g_floor_inject_flush_fail = 0;
 static int      g_rel_inject_timeout = 0;
 static int      g_swap_disks = 0;
+static a64_host_hook_fn_t g_host_floor_flush_hook = NULL;
+
+static uint32_t g_hook_target_slot = ST_ND;
+static uint32_t g_hook_saw_advancing = 0U;
+static uint32_t g_hook_cut1_rc = 0U;
+
+static void hook_cut1_during_advancing(void) {
+  if (__atomic_load_n(&g_health_state, __ATOMIC_SEQ_CST) == HEALTH_ADVANCING) {
+    g_hook_saw_advancing = 1U;
+  }
+  a64_spin_lock(&g_sched_lock);
+  if (g_hook_target_slot < ST_ND) {
+    g_hook_cut1_rc = (uint32_t)cut1_end_locked(g_hook_target_slot, g_doms[g_hook_target_slot].dom_gen);
+  }
+  a64_spin_unlock(&g_sched_lock);
+}
 
 static void wr32(uint8_t *p, uint32_t off, uint32_t v) {
   p[off] = (uint8_t)(v & 0xffU);
@@ -78,10 +103,16 @@ static int mock_blk_xfer(uint32_t slot_idx, uint32_t op, uint64_t sector,
       return -3;
     }
     if (op == 4U) { /* FLUSH */
+      if (g_floor_inject_flush_fail != 0) {
+        return g_floor_inject_flush_fail;
+      }
       if (g_floor_write_cnt > g_floor_flush_cnt) {
         g_floor_write_before_flush++;
       }
       g_floor_flush_cnt++;
+      if (g_host_floor_flush_hook != NULL) {
+        g_host_floor_flush_hook();
+      }
       return 0;
     }
     uint64_t off = sector * 512ULL;
@@ -215,6 +246,71 @@ static int64_t call_svc(uint32_t caller_slot, uint64_t nr, uint64_t a0, uint64_t
   return (int64_t)tf.x[0];
 }
 
+static uint16_t rd16(const uint8_t *p, size_t off) {
+  return (uint16_t)((uint16_t)p[off] | ((uint16_t)p[off + 1U] << 8));
+}
+
+static uint32_t rd32(const uint8_t *p, size_t off) {
+  return (uint32_t)p[off] | ((uint32_t)p[off + 1U] << 8) |
+         ((uint32_t)p[off + 2U] << 16) | ((uint32_t)p[off + 3U] << 24);
+}
+
+static uint64_t rd64(const uint8_t *p, size_t off) {
+  return (uint64_t)rd32(p, off) | ((uint64_t)rd32(p, off + 4U) << 32);
+}
+
+/* Locates the absolute byte offset and length of a named SysBundleRef's ELF inside Slot A. */
+static int find_slot_a_bundle_elf(const uint8_t *disk, size_t disk_sz, const char *app_id,
+                                  size_t *out_elf_off, size_t *out_elf_len) {
+  const size_t slot_off = 8192U;
+  if (disk_sz < slot_off + A64_SLOT_A_CAP) {
+    return 0;
+  }
+  const uint8_t *slot = disk + slot_off;
+  if (memcmp(slot, "AOSSLOT1", 8U) != 0) {
+    return 0;
+  }
+  uint32_t n1 = rd32(slot, 8U);
+  if (n1 < 389U || 12U + (size_t)n1 + 4U > A64_SLOT_A_CAP) {
+    return 0;
+  }
+  const uint8_t *u1 = slot + 12U;
+  uint32_t n2 = rd32(slot, 12U + (size_t)n1);
+  uint32_t n3 = rd32(slot, 16U + (size_t)n1 + (size_t)n2);
+  size_t payload_base = 20U + (size_t)n1 + (size_t)n2 + (size_t)n3;
+  uint16_t app_cnt = rd16(u1, 387U);
+  size_t ap = 389U;
+  size_t want_len = strlen(app_id);
+  for (uint16_t i = 0U; i < app_cnt; i++) {
+    if (ap + 2U > (size_t)n1) {
+      return 0;
+    }
+    uint16_t slen = rd16(u1, ap);
+    ap += 2U;
+    if (ap + (size_t)slen + 48U > (size_t)n1) {
+      return 0;
+    }
+    const uint8_t *aid = u1 + ap;
+    uint64_t boff = rd64(u1, ap + (size_t)slen + 32U);
+    uint64_t blen = rd64(u1, ap + (size_t)slen + 40U);
+    ap += (size_t)slen + 48U;
+    if ((size_t)slen == want_len && memcmp(aid, app_id, want_len) == 0) {
+      size_t abs_b = slot_off + payload_base + (size_t)boff;
+      if (abs_b + 4U > disk_sz || abs_b + (size_t)blen > disk_sz) {
+        return 0;
+      }
+      uint32_t aosa1_len = rd32(disk, abs_b);
+      if (4U + (size_t)aosa1_len >= (size_t)blen) {
+        return 0;
+      }
+      *out_elf_off = abs_b + 4U + (size_t)aosa1_len;
+      *out_elf_len = (size_t)blen - 4U - (size_t)aosa1_len;
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static void convert_aosc_to_slot_b(uint8_t aosc[128]) {
   /* Move Slot A metadata into Slot B, zero Slot A (EMPTY), set active_slot = 1, recompute CRC32C. */
   aosc[24] = 1U;
@@ -233,13 +329,26 @@ static void convert_aosc_to_slot_b(uint8_t aosc[128]) {
 }
 
 int main(int argc, char **argv) {
-  if (argc < 3) {
-    fprintf(stderr, "Usage: %s <packed_a64_disk.img> <kernel_a64.elf>\n", argv[0]);
+  const char *disk_path = NULL;
+  const char *kelf_path = NULL;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) {
+      disk_path = argv[++i];
+    } else if (strcmp(argv[i], "--kernel") == 0 && i + 1 < argc) {
+      kelf_path = argv[++i];
+    } else if (disk_path == NULL) {
+      disk_path = argv[i];
+    } else if (kelf_path == NULL) {
+      kelf_path = argv[i];
+    }
+  }
+  if (disk_path == NULL || kelf_path == NULL) {
+    fprintf(stderr, "Usage: %s [--disk <packed_a64_disk.img> --kernel <kernel_a64.elf>]\n", argv[0]);
     return 2;
   }
   size_t disk_sz = 0U, kelf_sz = 0U;
-  uint8_t *disk_slot_a = read_whole_file(argv[1], &disk_sz);
-  uint8_t *kelf = read_whole_file(argv[2], &kelf_sz);
+  uint8_t *disk_slot_a = read_whole_file(disk_path, &disk_sz);
+  uint8_t *kelf = read_whole_file(kelf_path, &kelf_sz);
   TEST_ASSERT(disk_slot_a != NULL && disk_sz >= 8192U + A64_SLOT_A_CAP + A64_SLOT_B_CAP,
               "failed to load packed AArch64 disk image");
   TEST_ASSERT(kelf != NULL && kelf_sz >= 64U, "failed to load kernel ELF");
@@ -323,6 +432,76 @@ int main(int argc, char **argv) {
   uint64_t old_nic_gen = g_doms[s_nic].dom_gen;
   uint32_t nic_snap_idx = g_doms[s_nic].snap_idx;
 
+  /* Verify real EL0 snapshots, SYS_DOM_IDENT, SYS_BLK_IO, SYS_CAP32_OP, and disabled syscalls */
+  TEST_ASSERT(call_svc(0U, SYS_DOM_IDENT, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == (int64_t)A64_DOM_INIT,
+              "SYS_DOM_IDENT for init(2) wrong");
+  TEST_ASSERT(call_svc(s_blk, SYS_DOM_IDENT, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == (int64_t)A64_DOM_BLK,
+              "SYS_DOM_IDENT for blk_drv(40) wrong");
+  TEST_ASSERT(call_svc(s_files, SYS_DOM_IDENT, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == (int64_t)A64_DOM_FILES,
+              "SYS_DOM_IDENT for files(3) wrong");
+  TEST_ASSERT(call_svc(s_nic, SYS_DOM_IDENT, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == (int64_t)A64_DOM_NIC,
+              "SYS_DOM_IDENT for nic_drv(46) wrong");
+
+  /* SYS_BLK_IO admission: blk_drv owns BLK ops (1..5), nic_drv owns NET ops (7..8), others denied */
+  TEST_ASSERT(call_svc(s_blk, SYS_BLK_IO, 0ULL, 1ULL, 0ULL, 0ULL, NULL) == AOS_OK,
+              "blk_drv SYS_BLK_IO(BLK_OP_INIT) must succeed");
+  TEST_ASSERT(call_svc(s_blk, SYS_BLK_IO, 0ULL, 7ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "blk_drv SYS_BLK_IO(NET_OP_TX_IDX) must fail with -EPERM");
+  TEST_ASSERT(call_svc(s_nic, SYS_BLK_IO, 0ULL, 7ULL, 0ULL, 0ULL, NULL) == AOS_OK,
+              "nic_drv SYS_BLK_IO(NET_OP_TX_IDX) must succeed");
+  TEST_ASSERT(call_svc(s_nic, SYS_BLK_IO, 0ULL, 2ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "nic_drv SYS_BLK_IO(BLK_OP_READ) must fail with -EPERM");
+  TEST_ASSERT(call_svc(s_files, SYS_BLK_IO, 0ULL, 2ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "files SYS_BLK_IO(BLK_OP_READ) must fail with -EPERM");
+  TEST_ASSERT(call_svc(0U, SYS_BLK_IO, 0ULL, 2ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "init SYS_BLK_IO(BLK_OP_READ) must fail with -EPERM");
+
+  /* SYS_CAP32_OP SpaceEpoch subops (0..2) allowed for files(3) only; disabled syscalls -> AOS_ENOSYS */
+  TEST_ASSERT(call_svc(s_files, SYS_CAP32_OP, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_OK,
+              "files SYS_CAP32_OP(0) must succeed");
+  TEST_ASSERT(call_svc(s_files, SYS_CAP32_OP, 0ULL, 2ULL, 0ULL, 0ULL, NULL) == AOS_OK,
+              "files SYS_CAP32_OP(2) must succeed");
+  TEST_ASSERT(call_svc(s_nic, SYS_CAP32_OP, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_ENOSYS,
+              "nic_drv SYS_CAP32_OP must return AOS_ENOSYS");
+  TEST_ASSERT(call_svc(0U, SYS_DOMAIN_SPAWN, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_ENOSYS,
+              "SYS_DOMAIN_SPAWN must return AOS_ENOSYS");
+  TEST_ASSERT(call_svc(0U, SYS_DOMAIN_SPAWN_ELF, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_ENOSYS,
+              "SYS_DOMAIN_SPAWN_ELF must return AOS_ENOSYS");
+  TEST_ASSERT(call_svc(0U, SYS_GPU_COMMIT, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_ENOSYS,
+              "SYS_GPU_COMMIT must return AOS_ENOSYS");
+  TEST_ASSERT(call_svc(0U, SYS_INP_RECV, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == AOS_ENOSYS,
+              "SYS_INP_RECV must return AOS_ENOSYS");
+
+  /* Verify all 4 verified EL0 snapshots pass elf_hdr_check_a64 and reject e_machine/W+X tampering */
+  const uint32_t expected_doms[4] = { A64_DOM_INIT, A64_DOM_BLK, A64_DOM_FILES, A64_DOM_NIC };
+  for (uint32_t di = 0U; di < 4U; di++) {
+    const uint8_t *sn_elf = NULL;
+    uint64_t sn_len = 0ULL;
+    TEST_ASSERT(a64_host_get_snapshot(expected_doms[di], &sn_elf, &sn_len) == 1,
+                "missing Stage-1 EL0 snapshot");
+    TEST_ASSERT(sn_len >= 4096ULL && rd16(sn_elf, 18U) == 183U && rd64(sn_elf, 24U) == A64_USER_VA_LO,
+                "Stage-1 EL0 snapshot is not a real compiled EM_AARCH64 ELF at 0x00400000");
+    TEST_ASSERT(elf_hdr_check_a64(sn_elf, sn_len) >= 2LL,
+                "real EL0 ELF snapshot did not pass elf_hdr_check_a64 (>= 2 PT_LOADs)");
+    if (expected_doms[di] == A64_DOM_FILES) {
+      uint8_t *tamper_elf = (uint8_t *)malloc((size_t)sn_len);
+      TEST_ASSERT(tamper_elf != NULL, "malloc tamper_elf failed");
+      memcpy(tamper_elf, sn_elf, (size_t)sn_len);
+      /* Corrupt e_machine (183 -> 62 EM_X86_64) -> elf_hdr_check_a64 must reject with -1 */
+      tamper_elf[18] = 62U;
+      tamper_elf[19] = 0U;
+      TEST_ASSERT(elf_hdr_check_a64(tamper_elf, sn_len) == -1LL,
+                  "corrupted e_machine on real cap_files_a64.elf must return -1");
+      /* Restore e_machine and corrupt first PT_LOAD p_flags to W+X (7) -> must reject with -2 */
+      tamper_elf[18] = 183U;
+      uint64_t phoff = rd64(tamper_elf, 32U);
+      wr32(tamper_elf, (uint32_t)(phoff + 4ULL), 7U);
+      TEST_ASSERT(elf_hdr_check_a64(tamper_elf, sn_len) == -2LL,
+                  "W+X PT_LOAD on real cap_files_a64.elf must return -2");
+      free(tamper_elf);
+    }
+  }
+
   /* Mark critical services ready */
   TEST_ASSERT(call_svc(s_blk, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL, "blk SYS_SVC_READY failed");
   TEST_ASSERT(call_svc(s_files, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL, "files SYS_SVC_READY failed");
@@ -378,6 +557,8 @@ int main(int argc, char **argv) {
   TEST_ASSERT(a64_domain_reap_cut2(s_nic) == 0, "H2: a64_domain_reap_cut2 failed");
   TEST_ASSERT(g_host_tlbi_asid_cnt[s_nic] == tlbi_before + 1U, "H2: a64_tlbi_asid not invoked on Cut-2 reap");
   TEST_ASSERT(g_doms[s_nic].used == 0U && g_doms[s_nic].d_state == DS_FREE, "H2: Cut-2 did not free slot");
+  TEST_ASSERT(call_svc(s_nic, SYS_BLK_IO, 0ULL, 7ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "Cut-2 reap must unbind nic_drv VirtIO-Net ownership");
   TEST_ASSERT(a64_host_dom_ram_is_zero(nic_snap_idx) == 1, "H2: Cut-2 did not scrub backing pages");
   TEST_ASSERT(g_next_dom_gen > gen_before, "H2: Cut-2 did not advance monotonic g_next_dom_gen");
 
@@ -535,11 +716,420 @@ int main(int argc, char **argv) {
   TEST_ASSERT(a64_capstone_stage1_verify() < 0 && g_rel_read_cnt == 0U,
               "M-R2-1b: subsequent Stage-1 verify must fail closed with 0 reads after reset failure");
 
+  /* ---- Test 9: Negative tamper on real cap_files_a64.elf payload -> AOSB1 Merkle rejection ---- */
+  size_t files_elf_off = 0U, files_elf_len = 0U;
+  TEST_ASSERT(find_slot_a_bundle_elf(disk_slot_a, disk_sz, "org.alienos.files",
+                                     &files_elf_off, &files_elf_len) == 1,
+              "failed to locate org.alienos.files ELF inside real packed disk Slot A");
+  TEST_ASSERT(files_elf_len >= 4096U && rd16(disk_slot_a, files_elf_off + 18U) == 183U,
+              "located org.alienos.files payload is not a real EM_AARCH64 ELF");
+
+  uint8_t *disk_tamper_merkle = (uint8_t *)malloc(disk_sz);
+  TEST_ASSERT(disk_tamper_merkle != NULL, "malloc disk_tamper_merkle failed");
+  memcpy(disk_tamper_merkle, disk_slot_a, disk_sz);
+  /* Flip 1 bit in the last byte of cap_files_a64.elf payload -> AOSB1 Merkle mismatch (-37) */
+  disk_tamper_merkle[files_elf_off + files_elf_len - 1U] ^= 0x01U;
+
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_tamper_merkle;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == -3,
+              "tampered cap_files_a64.elf payload must fail closed in a64_boot_or_halt (-3)");
+  TEST_ASSERT(a64_capstone_stage1_verify() == -37,
+              "tampered cap_files_a64.elf payload must fail AOSB1 Merkle check (-37)");
+  TEST_ASSERT(g_kernel_snapshot_valid == 0U && count_live_or_used_domains() == 0U,
+              "tampered cap_files_a64.elf payload must spawn 0 domains");
+
+  /* Also tamper e_machine on disk at offset +18 (183 -> 62) -> fail closed with 0 domains */
+  memcpy(disk_tamper_merkle, disk_slot_a, disk_sz);
+  disk_tamper_merkle[files_elf_off + 18U] = 62U;
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_tamper_merkle;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == -3 && count_live_or_used_domains() == 0U,
+              "tampered e_machine on disk must fail closed with 0 domains");
+
+  /* ---- Test 10: Corrupted Slot A + corrupted AOSC mirror 0 -> clean failover to Slot B ---- */
+  uint8_t *disk_failover = (uint8_t *)malloc(disk_sz);
+  TEST_ASSERT(disk_failover != NULL, "malloc disk_failover failed");
+  memcpy(disk_failover, disk_slot_b, disk_sz);
+  /* Actively corrupt Slot A (poison AOSSLOT1 magic + files payload region) and corrupt AOSC mirror 0 CRC */
+  memcpy(disk_failover + 8192U, "CORRUPT!", 8U);
+  disk_failover[files_elf_off] ^= 0xffU;
+  disk_failover[124U] ^= 0xffU; /* corrupt AOSC mirror 0 CRC -> must fall back to valid AOSC mirror 1 */
+
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_failover;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0,
+              "Slot A corrupted + AOSC mirror 0 corrupted must cleanly fail over to Slot B via mirror 1");
+  TEST_ASSERT(g_doms[0].used == 1U && g_doms[0].dom_id == A64_DOM_INIT,
+              "Slot B failover did not spawn init(2)");
+  TEST_ASSERT(call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL) >= 0LL &&
+              call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL) >= 0LL &&
+              call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL) >= 0LL,
+              "Slot B failover failed to spawn blk/files/nic from verified Slot B real EL0 snapshots");
+
+  /* ---- Test 11 (H2 + L-8b): Concurrent Cut-1 during HEALTH_ADVANCING & flush failure -> INDETERMINATE ---- */
+  /* 11a: Cut-1 critical degradation during HEALTH_ADVANCING sets g_health_dirty and aborts pre-write */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  g_floor_inject_timeout = 0;
+  g_floor_inject_flush_fail = 0;
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 11a: clean boot failed");
+  int64_t h11_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  int64_t h11_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h11_blk >= 0LL && h11_files >= 0LL, "Test 11a: spawn blk/files failed");
+  uint32_t s11_blk = (uint32_t)((uint64_t)h11_blk >> 52);
+  uint32_t s11_files = (uint32_t)((uint64_t)h11_files >> 52);
+  TEST_ASSERT(call_svc(s11_blk, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL &&
+              call_svc(s11_files, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL,
+              "Test 11a: critical services ready failed");
+  g_hook_target_slot = s11_blk;
+  g_hook_saw_advancing = 0U;
+  g_hook_cut1_rc = 0U;
+  g_floor_write_cnt = 0U;
+  g_floor_flush_cnt = 0U;
+  a64_host_set_floor_pre_write_hook(hook_cut1_during_advancing);
+  x1 = 99ULL;
+  int64_t rc11a = call_svc(0U, SYS_FLOOR_OP, A64_CAP_FLOOR_SLOT, A64_FLOOR_OP_ADVANCE, 0ULL, 0ULL, &x1);
+  a64_host_set_floor_pre_write_hook(NULL);
+  TEST_ASSERT(g_hook_saw_advancing == 1U && g_hook_cut1_rc == 1U,
+              "H2: concurrent Cut-1 hook did not observe HEALTH_ADVANCING");
+  TEST_ASSERT(g_health_dirty == 1U && g_health_state == HEALTH_DEGRADED,
+              "H2: concurrent Cut-1 must latch g_health_dirty=1 and degrade health");
+  TEST_ASSERT(rc11a == AOS_EPERM && x1 == A64_OUTCOME_CLEAN_NONE,
+              "H2: floor advance aborted pre-write must return AOS_EPERM + CLEAN_NONE");
+  TEST_ASSERT(g_floor_write_cnt == 0U && g_floor_flush_cnt == 0U,
+              "H2: floor advance must issue ZERO disk writes after concurrent Cut-1 degradation");
+  TEST_ASSERT(a64_floor_read_dual(&flr) == 0 && flr.seq == 1ULL && flr.floor_ver == 1ULL,
+              "H2: persisted floor must remain at ver=1 after concurrent Cut-1 abort");
+
+  /* 11b: Flush failure (-4) and flush timeout (-3) after write MUST return A64_OUTCOME_ISSUED_INDETERMINATE */
+  const int flush_errs[2] = { -4, -3 };
+  for (int fi = 0; fi < 2; fi++) {
+    a64_host_reset_kernel_state();
+    g_rel_disk = disk_slot_a;
+    g_rel_disk_sz = disk_sz;
+    memset(g_floor_disk, 0, sizeof(g_floor_disk));
+    make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+    a64_host_set_boot_info(&bi);
+    g_floor_inject_timeout = 0;
+    g_floor_inject_flush_fail = 0;
+    setup_mock_virtio_topology();
+    TEST_ASSERT(a64_boot_or_halt() == 0, "Test 11b: clean boot failed");
+    int64_t hb = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+    int64_t hf = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+    uint32_t sb = (uint32_t)((uint64_t)hb >> 52);
+    uint32_t sf = (uint32_t)((uint64_t)hf >> 52);
+    TEST_ASSERT(call_svc(sb, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL &&
+                call_svc(sf, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL,
+                "Test 11b: critical ready failed");
+    g_floor_write_cnt = 0U;
+    g_floor_flush_cnt = 0U;
+    g_floor_inject_flush_fail = flush_errs[fi];
+    x1 = A64_OUTCOME_CLEAN_NONE;
+    int64_t rc11b = call_svc(0U, SYS_FLOOR_OP, A64_CAP_FLOOR_SLOT, A64_FLOOR_OP_ADVANCE, 0ULL, 0ULL, &x1);
+    g_floor_inject_flush_fail = 0;
+    TEST_ASSERT(g_floor_write_cnt == 1U, "L-8b: write must have been issued before flush failure");
+    TEST_ASSERT(rc11b == AOS_EIO && x1 == A64_OUTCOME_ISSUED_INDETERMINATE,
+                "L-8b: flush failure/timeout after write must return AOS_EIO + A64_OUTCOME_ISSUED_INDETERMINATE");
+    TEST_ASSERT(g_health_state == HEALTH_DEGRADED,
+                "L-8b: flush failure after write must degrade health");
+    if (flush_errs[fi] == -3) {
+      TEST_ASSERT(a64_virtio_slot_quarantined(A64_VSLOT_FLOOR) == 1,
+                  "L-8b: flush timeout (-3) must permanently quarantine floor VirtIO slot");
+    }
+  }
+
+  /* ---- Test 12 (M2 + L-8c): SYS_IPC_SEND_MOVE rejects .text/stack/misaligned/closed, moves heap PA ---- */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 12: clean boot failed");
+  int64_t h12_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  int64_t h12_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h12_blk >= 0LL && h12_files >= 0LL, "Test 12: spawn blk/files failed");
+  uint32_t s12_blk = (uint32_t)((uint64_t)h12_blk >> 52);
+  uint32_t s12_files = (uint32_t)((uint64_t)h12_files >> 52);
+
+  /* Reject .text (0x00400000) and EL0 stack page (0x005ff000), leaving their PTEs intact */
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       0x00400000ULL, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EFAULT,
+              "M2: SYS_IPC_SEND_MOVE must reject .text VA (0x00400000) with AOS_EFAULT");
+  TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, 0x00400000ULL) == 1LL,
+              "M2: rejected .text VA must remain validly mapped");
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       A64_U_STACK_PG_VA, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EFAULT,
+              "M2: SYS_IPC_SEND_MOVE must reject stack VA (0x005ff000) with AOS_EFAULT");
+  TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_STACK_PG_VA) == 1LL,
+              "M2: rejected stack VA must remain validly mapped");
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       A64_U_HEAP_LO + 16ULL, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EINVAL,
+              "M2: SYS_IPC_SEND_MOVE must reject misaligned heap VA with AOS_EINVAL");
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       A64_U_HEAP_LO + 4ULL * A64_PG_SZ, A64_IPC_F_MOVE_PAGE, NULL) == AOS_EFAULT,
+              "M2: SYS_IPC_SEND_MOVE must reject unmapped heap VA with AOS_EFAULT");
+
+  /* Valid mapped writable heap page moves cleanly to files(3) and tracks transferred PA */
+  TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_HEAP_LO) == 1LL,
+              "M2: initial heap page A64_U_HEAP_LO must be mapped");
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK,
+              "M2: SYS_IPC_SEND_MOVE must succeed on valid mapped writable heap page");
+  TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_HEAP_LO) == -2LL,
+              "M2: moved heap page must be tombstoned in sender L3 PT");
+  TEST_ASSERT(g_doms[s12_files].move_slot_state[0] == MOVE_SLOT_PUBLISHED &&
+              g_doms[s12_files].move_slot_pa[0] != 0ULL &&
+              g_doms[s12_files].move_slot_va[0] == A64_U_HEAP_LO &&
+              g_doms[s12_blk].move_inflight_cnt == 0U,
+              "L-8c: moved PA must be tracked/transferred into receiver without leaking");
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_ESTALE,
+              "M2: double-move of tombstoned heap page must return AOS_ESTALE");
+
+  /* Closed IPC caller must be rejected without tombstoning second heap page */
+  g_doms[s12_blk].ipc_closed = 1U;
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       A64_U_HEAP_LO + A64_PG_SZ, A64_IPC_F_MOVE_PAGE, NULL) == AOS_ESTALE,
+              "M2: ipc_closed caller must be rejected on SYS_IPC_SEND_MOVE");
+  TEST_ASSERT(a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_HEAP_LO + A64_PG_SZ) == 1LL,
+              "M2: second heap page must remain mapped after ipc_closed rejection");
+  g_doms[s12_blk].ipc_closed = 0U;
+  /* Unaddressed move (dst=0) tombstones & scrubs cleanly */
+  TEST_ASSERT(call_svc(s12_blk, SYS_IPC_SEND_MOVE, 0ULL, 0ULL,
+                       A64_U_HEAP_LO + A64_PG_SZ, A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK &&
+              a64_mmu_classify_page(g_doms[s12_blk].l3_pt, A64_U_HEAP_LO + A64_PG_SZ) == -2LL,
+              "L-8c: unaddressed valid heap move must tombstone and scrub cleanly");
+
+  /* ---- Test 13 (C2): owner_slot initializes to A64_OWNER_NONE; unrelated slots 4/5 & stale gen get EPERM ---- */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 13: clean boot failed");
+
+  /* Place unrelated live domains at slots 4 and 5 BEFORE blk_drv/nic_drv are bound -> must get AOS_EPERM */
+  g_doms[4].used = 1U;
+  g_doms[4].d_state = DS_RUNNING;
+  g_doms[4].dom_id = 99U;
+  g_doms[4].dom_gen = 777ULL;
+  g_doms[5].used = 1U;
+  g_doms[5].d_state = DS_RUNNING;
+  g_doms[5].dom_id = 100U;
+  g_doms[5].dom_gen = 888ULL;
+  TEST_ASSERT(call_svc(4U, SYS_BLK_IO, 0ULL, 1ULL, 0ULL, 0ULL, NULL) == AOS_EPERM &&
+              call_svc(4U, SYS_BLK_IO, 0ULL, 2ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "C2: unrelated domain at slot 4 must get AOS_EPERM for BLK ops (owner_slot=A64_OWNER_NONE)");
+  TEST_ASSERT(call_svc(5U, SYS_BLK_IO, 0ULL, 7ULL, 0ULL, 0ULL, NULL) == AOS_EPERM &&
+              call_svc(5U, SYS_BLK_IO, 0ULL, 8ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "C2: unrelated domain at slot 5 must get AOS_EPERM for NET ops (owner_slot=A64_OWNER_NONE)");
+  /* Even spoofing dom_id=A64_DOM_BLK at slot 4 without binding must still get AOS_EPERM */
+  g_doms[4].dom_id = A64_DOM_BLK;
+  TEST_ASSERT(call_svc(4U, SYS_BLK_IO, 0ULL, 1ULL, 0ULL, 0ULL, NULL) == AOS_EPERM,
+              "C2: unbound slot 4 spoofing A64_DOM_BLK must still get AOS_EPERM");
+  memset(&g_doms[4], 0, sizeof(g_doms[4]));
+  memset(&g_doms[5], 0, sizeof(g_doms[5]));
+
+  /* Spawn real blk_drv, confirm exact (slot, dom_id, dom_gen) succeeds while stale gen / wrong dom_id fail */
+  int64_t h13_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h13_blk >= 0LL, "Test 13: spawn real blk_drv failed");
+  uint32_t s13_blk = (uint32_t)((uint64_t)h13_blk >> 52);
+  uint64_t g13_blk = g_doms[s13_blk].dom_gen;
+  TEST_ASSERT(a64_virtio_sys_blk_io(s13_blk, A64_DOM_BLK, g13_blk, 1ULL, 0ULL, 0ULL) == AOS_OK,
+              "C2: bound blk_drv with matching (slot, dom_id, dom_gen) must succeed");
+  TEST_ASSERT(a64_virtio_sys_blk_io(s13_blk, A64_DOM_BLK, g13_blk + 1ULL, 1ULL, 0ULL, 0ULL) == AOS_EPERM,
+              "C2: mismatched dom_gen on bound slot must return AOS_EPERM");
+  TEST_ASSERT(a64_virtio_sys_blk_io(s13_blk, A64_DOM_FILES, g13_blk, 1ULL, 0ULL, 0ULL) == AOS_EPERM,
+              "C2: mismatched dom_id on bound slot must return AOS_EPERM");
+
+  /* ---- Test 14 (Opus L-8a + L1 + C3): lock-free re-entrant a64_el1_fatal_fault & A64_BOOT_INFO_GPA ---- */
+  TEST_ASSERT(A64_BOOT_INFO_GPA == 0x0000000043fff000ULL &&
+              (A64_BOOT_INFO_GPA & (A64_PG_SZ - 1ULL)) == 0ULL &&
+              A64_BOOT_INFO_GPA >= A64_RAM_PA_BASE + 0x01000000ULL &&
+              A64_BOOT_INFO_GPA + A64_PG_SZ <= A64_DMA_PA_BASE,
+              "C3: A64_BOOT_INFO_GPA must be dedicated 4 KiB page disjoint from kernel RAM and DMA");
+  g_host_psci_off_cnt = 0U;
+  g_host_wfe_halt_cnt = 0U;
+  g_host_cpu_id = 0U;
+  a64_spin_lock(&g_frame_lock);
+  a64_spin_lock(&g_permit_lock);
+  a64_spin_lock(&g_sched_lock);
+  a64_el1_fatal_fault(0x96000004ULL, 0xffff000043fff000ULL, 0xffff000040001234ULL);
+  /* L1: Re-entrant call (e.g. if HVC #0 itself faulted or a second CPU faulted) must preserve
+   * the first fault's (esr, far, elr, cpu_id) and halt in pure WFE without re-invoking PSCI HVC. */
+  g_host_cpu_id = 2U;
+  a64_el1_fatal_fault(0xdeadbeef00000001ULL, 0xbad0000000000002ULL, 0xbad0000000000003ULL);
+  g_host_cpu_id = 0U;
+  a64_spin_unlock(&g_sched_lock);
+  a64_spin_unlock(&g_permit_lock);
+  a64_spin_unlock(&g_frame_lock);
+  TEST_ASSERT(g_health_state == HEALTH_DEGRADED && g_health_dirty == 1U &&
+              g_el1_fatal_fault.occurred == 1U &&
+              g_el1_fatal_fault.cpu_id == 0U &&
+              g_el1_fatal_fault.esr == 0x96000004ULL &&
+              g_el1_fatal_fault.far == 0xffff000043fff000ULL &&
+              g_el1_fatal_fault.elr == 0xffff000040001234ULL,
+              "L-8a/L1: re-entrant a64_el1_fatal_fault must preserve first ESR/FAR/ELR/cpu_id");
+  TEST_ASSERT(g_host_psci_off_cnt == 1U && g_host_wfe_halt_cnt == 1U,
+              "L1: re-entrant a64_el1_fatal_fault must halt in pure WFE without re-invoking HVC #0");
+
+  /* ---- Test 15 (M1): Sender Cut-2 reap clears stale receiver move_slot_pa (no respawn aliasing) ---- */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 15: clean boot failed");
+  int64_t h15_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  int64_t h15_nic = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h15_files >= 0LL && h15_nic >= 0LL, "Test 15: spawn files/nic failed");
+  uint32_t s15_files = (uint32_t)((uint64_t)h15_files >> 52);
+  uint32_t s15_nic = (uint32_t)((uint64_t)h15_nic >> 52);
+  uint64_t g15_nic = g_doms[s15_nic].dom_gen;
+  uint32_t heap_l3_idx = (uint32_t)((A64_U_HEAP_LO - A64_U_LO) >> 12);
+  uint64_t nic_heap_pa = g_doms[s15_nic].l3_pt[heap_l3_idx] & 0x0000fffffffff000ULL;
+  TEST_ASSERT(nic_heap_pa != 0ULL, "M1: nic initial heap page PA must be non-zero");
+  memset((void *)(uintptr_t)A64_PA_TO_KVA(nic_heap_pa), 0xa5, A64_PG_SZ);
+
+  /* nic(46) moves heap page X to files(3) */
+  TEST_ASSERT(call_svc(s15_nic, SYS_IPC_SEND_MOVE, A64_DOM_FILES, 0ULL,
+                       A64_U_HEAP_LO, A64_IPC_F_MOVE_PAGE, NULL) == AOS_OK,
+              "M1: nic -> files IPC move page X failed");
+  TEST_ASSERT(g_doms[s15_files].move_slot_state[0] == MOVE_SLOT_PUBLISHED &&
+              g_doms[s15_files].move_slot_pa[0] == nic_heap_pa,
+              "M1: files(3) did not record moved heap page X PA");
+
+  /* Reap nic(46): must scrub page X and clear files(3).move_slot_pa[0] == 0 */
+  a64_spin_lock(&g_sched_lock);
+  TEST_ASSERT(cut1_end_locked(s15_nic, g15_nic) == 1, "M1: cut1_end_locked on nic failed");
+  a64_spin_unlock(&g_sched_lock);
+  g_doms[s15_nic].loaded_cpu_mask = 0ULL;
+  TEST_ASSERT(a64_domain_reap_cut2(s15_nic) == 0, "M1: Cut-2 reap of nic failed");
+  TEST_ASSERT(g_doms[s15_files].move_slot_pa[0] == 0ULL &&
+              g_doms[s15_files].move_slot_state[0] == MOVE_SLOT_FREE,
+              "M1: sender Cut-2 reap must clear stale receiver move_slot_pa and move_slot_state");
+
+  /* Respawn nic(46), confirming it reuses pool page X, write live data, then reap files(3) */
+  int64_t h15_nic2 = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_NIC, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h15_nic2 >= 0LL, "M1: respawn of nic failed");
+  uint32_t s15_nic2 = (uint32_t)((uint64_t)h15_nic2 >> 52);
+  uint64_t nic_heap_pa2 = g_doms[s15_nic2].l3_pt[heap_l3_idx] & 0x0000fffffffff000ULL;
+  TEST_ASSERT(nic_heap_pa2 == nic_heap_pa, "M1: respawned nic should reuse pool page X");
+  uint8_t *nic_live_pg = (uint8_t *)(uintptr_t)A64_PA_TO_KVA(nic_heap_pa2);
+  memset(nic_live_pg, 0x5a, A64_PG_SZ);
+
+  a64_spin_lock(&g_sched_lock);
+  TEST_ASSERT(cut1_end_locked(s15_files, g_doms[s15_files].dom_gen) == 1,
+              "M1: cut1_end_locked on files failed");
+  a64_spin_unlock(&g_sched_lock);
+  g_doms[s15_files].loaded_cpu_mask = 0ULL;
+  TEST_ASSERT(a64_domain_reap_cut2(s15_files) == 0, "M1: Cut-2 reap of files failed");
+  uint32_t intact_bytes = 0U;
+  for (uint32_t bi_idx = 0U; bi_idx < A64_PG_SZ; bi_idx++) {
+    if (nic_live_pg[bi_idx] == 0x5aU) {
+      intact_bytes++;
+    }
+  }
+  TEST_ASSERT(intact_bytes == A64_PG_SZ,
+              "M1: reaping files(3) must NOT zero respawned nic(46)'s live heap page X");
+
+  /* ---- Test 16 (L4): Post-flush g_health_dirty window & COMMITTED -> DEGRADED transition ---- */
+  /* 16a: Critical domain dies during floor flush -> floor commits truthfully AND health -> DEGRADED */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 16a: clean boot failed");
+  int64_t h16_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  int64_t h16_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  TEST_ASSERT(h16_blk >= 0LL && h16_files >= 0LL, "Test 16a: spawn blk/files failed");
+  uint32_t s16_blk = (uint32_t)((uint64_t)h16_blk >> 52);
+  uint32_t s16_files = (uint32_t)((uint64_t)h16_files >> 52);
+  TEST_ASSERT(call_svc(s16_blk, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL &&
+              call_svc(s16_files, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL,
+              "Test 16a: critical services ready failed");
+  g_hook_target_slot = s16_blk;
+  g_hook_saw_advancing = 0U;
+  g_hook_cut1_rc = 0U;
+  g_host_floor_flush_hook = hook_cut1_during_advancing;
+  x1 = A64_OUTCOME_CLEAN_NONE;
+  int64_t rc16a = call_svc(0U, SYS_FLOOR_OP, A64_CAP_FLOOR_SLOT, A64_FLOOR_OP_ADVANCE, 0ULL, 0ULL, &x1);
+  g_host_floor_flush_hook = NULL;
+  TEST_ASSERT(g_hook_saw_advancing == 1U && g_hook_cut1_rc == 1U,
+              "L4a: flush-window Cut-1 hook did not observe HEALTH_ADVANCING");
+  TEST_ASSERT(rc16a == 2LL && x1 == A64_OUTCOME_COMMITTED,
+              "L4a: floor advance must truthfully report COMMITTED after successful disk flush");
+  TEST_ASSERT(a64_floor_read_dual(&flr) == 0 && flr.seq == 2ULL && flr.floor_ver == 2ULL,
+              "L4a: persisted floor mirror must record committed ver=2");
+  TEST_ASSERT(g_health_dirty == 1U && g_health_state == HEALTH_DEGRADED,
+              "L4a: post-flush g_health_dirty must transition g_health_state to HEALTH_DEGRADED");
+
+  /* 16b: Critical domain dies AFTER floor commit -> HEALTH_COMMITTED transitions to HEALTH_DEGRADED */
+  a64_host_reset_kernel_state();
+  g_rel_disk = disk_slot_a;
+  g_rel_disk_sz = disk_sz;
+  memset(g_floor_disk, 0, sizeof(g_floor_disk));
+  make_floor_sector(g_floor_disk + 0U, 1ULL, 1ULL);
+  a64_host_set_boot_info(&bi);
+  setup_mock_virtio_topology();
+  TEST_ASSERT(a64_boot_or_halt() == 0, "Test 16b: clean boot failed");
+  int64_t h16b_blk = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_BLK, 0ULL, 0ULL, NULL);
+  int64_t h16b_files = call_svc(0U, SYS_DOMAIN_SPAWN_CERT, A64_CAP_SPAWN_SLOT, A64_DOM_FILES, 0ULL, 0ULL, NULL);
+  uint32_t s16b_blk = (uint32_t)((uint64_t)h16b_blk >> 52);
+  uint32_t s16b_files = (uint32_t)((uint64_t)h16b_files >> 52);
+  TEST_ASSERT(call_svc(s16b_blk, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL &&
+              call_svc(s16b_files, SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, NULL) == 1LL,
+              "Test 16b: critical services ready failed");
+  x1 = A64_OUTCOME_CLEAN_NONE;
+  TEST_ASSERT(call_svc(0U, SYS_FLOOR_OP, A64_CAP_FLOOR_SLOT, A64_FLOOR_OP_ADVANCE, 0ULL, 0ULL, &x1) == 2LL &&
+              x1 == A64_OUTCOME_COMMITTED && g_health_state == HEALTH_COMMITTED,
+              "L4b: clean floor advance must reach HEALTH_COMMITTED");
+  a64_spin_lock(&g_sched_lock);
+  TEST_ASSERT(cut1_end_locked(s16b_files, g_doms[s16b_files].dom_gen) == 1,
+              "L4b: cut1_end_locked on critical files(3) after commit failed");
+  a64_spin_unlock(&g_sched_lock);
+  TEST_ASSERT(g_health_state == HEALTH_DEGRADED,
+              "L4b: critical service death after commit must transition HEALTH_COMMITTED -> HEALTH_DEGRADED");
+
+  free(disk_failover);
+  free(disk_tamper_merkle);
   free(disk_slot_b);
   free(disk_slot_a);
   free(kelf);
-  printf("PASS A64 Tier-2 host unit harness: AOSFLR1 (dual/CRC/NEG-3b-512B/flush-before-commit), "
-         "Stage-1 Slot A + Slot B, H1 cap/caller auth, H2 dup-EEXIST + Cut-2 reap, H3 quarantine, "
-         "M-R2-1 topology fail-closed (0 domains) + probe timeout/reset Stage-1 DMA quarantine\n");
+  printf("PASS A64 Tier-2 host unit harness (%u assertions): real CAPSTONE-A64-V1 disk + 4 real EL0 ELFs, "
+         "AOSFLR1 (dual/CRC/NEG-3b-512B/4-state-CAS/TOCTOU/INDETERMINATE/L4-post-flush), Stage-1 Slot A + Slot B failover, "
+         "H1 cap/caller auth, C2 owner_slot+dom_id+dom_gen, M1/M2 IPC heap move + reap-clear, L-8a/L1 EL1 fatal fault, "
+         "H2 dup-EEXIST + Cut-2 reap, H3 quarantine, M-R2-1 topology/DMA quarantine, tamper rejections\n",
+         g_assert_cnt);
   return 0;
 }

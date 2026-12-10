@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1566,17 +1566,21 @@ func xaAirIpaSpecHofLoop(fs any, orig any, st any, acc any, chg any) any {
 
 // Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 func xaAirIpaSpecHof(funcs any, dataKinds any) any {
-	fm := xaAirSroaFnMap(funcs, map[any]any{})
-	st := []any{fm, map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, nil}
-	p1 := xaAirIpaSpecHofLoop(funcs, funcs, st, nil, nil)
-	r1 := alHead(p1)
-	st1 := alTail(p1)
-	if alEq(r1, funcs) {
+	if (!alTruthy(xaAirOptParAnyLoopOptP(funcs))) {
 		return funcs
 	} else {
-		fm2 := xaAirSroaFnMap(r1, map[any]any{})
-		st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
-		return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
+		fm := xaAirSroaFnMap(funcs, map[any]any{})
+		st := []any{fm, map[any]any{}, map[any]any{}, map[any]any{}, 0, 0, nil}
+		p1 := xaAirIpaSpecHofLoop(funcs, funcs, st, nil, nil)
+		r1 := alHead(p1)
+		st1 := alTail(p1)
+		if alEq(r1, funcs) {
+			return funcs
+		} else {
+			fm2 := xaAirSroaFnMap(r1, map[any]any{})
+			st2 := []any{fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), nil}
+			return alHead(xaAirIpaSpecHofLoop(r1, r1, st2, nil, nil))
+		}
 	}
 }
 
@@ -1627,14 +1631,8 @@ func xaAirOptHInlineInstsSiteP(insts any, i int64, n int64, candMap any, self an
 		return nil
 	} else {
 		ins := alVecRef(insts, i)
-		args := xaAirInstArgs(ins)
-		if (alEqual(alStr(xaAirInstOp(ins)), "call") &&
-			pairp(args) &&
-			alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
-			alTruthy(func() any {
-				cn := alStr(xaAirVOpArg1(alHead(args)))
-				return (alHas(candMap, cn) && (!(alEqual(cn, self))))
-			}())) {
+		cn := func() any { if alEqual(alStr(xaAirInstOp(ins)), "call") { return xaAirVCalleeName(xaAirInstArgs(ins)) }; return nil }()
+		if (stringp(cn) && alHas(candMap, cn) && (!(alEqual(cn, self)))) {
 			return true
 		} else {
 			return xaAirOptHInlineInstsSiteP(insts, alWrap((i + 1)), n, candMap, self)
@@ -2896,6 +2894,463 @@ func xaAirOptLSbposSplitCands(rpo any, blocks any, preds any, inM any, outM any,
 			info,
 			func() any { if alTruthy(ok) { return alCons(b, acc) }; return acc }(),
 		)
+	}
+}
+
+// Fast check whether any function carries `loop-opt` (avoids building whole-module maps on `-O1` modules).
+func xaAirOptParAnyLoopOptP(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else if alTruthy(xaAirIpaLoopOptP(alHead(fns))) {
+		return true
+	} else {
+		return xaAirOptParAnyLoopOptP(alTail(fns))
+	}
+}
+
+// Merge two `(idx . val)` lists sorted strictly ascending by fixnum `car`.
+// local
+func xaAirOptParMergeIdx2(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaRevPrepend(acc, b)
+	} else if (b == nil) {
+		return xaRevPrepend(acc, a)
+	} else if (alHead(alHead(a)) <= alHead(alHead(b))) {
+		return xaAirOptParMergeIdx2(alTail(a), b, alCons(alHead(a), acc))
+	} else {
+		return xaAirOptParMergeIdx2(a, alTail(b), alCons(alHead(b), acc))
+	}
+}
+
+// Pairwise merge pass for bottom-up `idx`-ascending merge sort and k-way merge.
+// local
+func xaAirOptParPassIdx(runs any, acc any) any {
+	if (runs == nil) {
+		return reverse(acc)
+	} else if (alTail(runs) == nil) {
+		return reverse(alCons(alHead(runs), acc))
+	} else {
+		return xaAirOptParPassIdx(
+			alTail(alTail(runs)),
+			alCons(xaAirOptParMergeIdx2(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
+	}
+}
+
+// Reduce `idx`-ascending lists into one `idx`-ascending list in O(n log k).
+func xaAirOptParMergeRunsIdx(runs any) any {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return xaAirOptParMergeRunsIdx(xaAirOptParPassIdx(runs, nil))
+	}
+}
+
+// Split list into singleton runs for bottom-up `idx`-ascending merge sort.
+// local
+func xaAirOptParSingletons(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptParSingletons(alTail(xs), alCons([]any{alHead(xs)}, acc))
+	}
+}
+
+// Stable deterministic sort of `(idx . payload)` pairs ascending by `idx`.
+// local
+func xaAirOptParIsortAsc(xs any) any {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return xs
+	} else {
+		return xaAirOptParMergeRunsIdx(xaAirOptParSingletons(xs, nil))
+	}
+}
+
+// Sort each LPT bucket of `(idx . item)` pairs ascending by `idx` for O(n log k) ordered merge.
+// local
+func xaAirOptParSortBuckets(buckets any, acc any) any {
+	if (buckets == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptParSortBuckets(alTail(buckets), alCons(xaAirOptParIsortAsc(alHead(buckets)), acc))
+	}
+}
+
+// Partition `(weight . (idx . item))` into up to `nchunks` heaviest-first LPT buckets via `xa-air-lpt-partition`,
+// with each bucket internally sorted ascending by `idx` for O(n log k) order restoration.
+func xaAirOptParLptBuckets(witems any, nchunks int64) any {
+	return xaAirOptParSortBuckets(xaAirLptPartition(witems, nchunks), nil)
+}
+
+// Collect `(chg . idx-sorted-pairs)` results from `pmap-vec` vector `res-vec` and return `(any-chg . runs)`.
+// local
+func xaAirOptParCollectRes(resVec any, i int64, n int64, chg any, runs any) any {
+	if (i >= n) {
+		return alCons(chg, reverse(runs))
+	} else {
+		r := alVecRef(resVec, i)
+		ps := alTail(r)
+		return xaAirOptParCollectRes(
+			resVec,
+			alWrap((i + 1)),
+			n,
+			alOr(chg, func() any { return alHead(r) }),
+			func() any { if (ps == nil) { return runs }; return alCons(ps, runs) }(),
+		)
+	}
+}
+
+// Merge `pmap-vec` results `res-vec` of `(chg . idx-sorted-pairs)` into `(any-chg . all-sorted-pairs)`.
+func xaAirOptParMergeRes(resVec any) any {
+	c := xaAirOptParCollectRes(resVec, 0, alLen(resVec), nil, nil)
+	return alCons(alHead(c), xaAirOptParMergeRunsIdx(alTail(c)))
+}
+
+// Strip `(idx . fn)` indices from a full `0..n-1` sorted list to recover module function order.
+func xaAirOptParStripIdx(pairs any, acc any) any {
+	if (pairs == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptParStripIdx(alTail(pairs), alCons(alTail(alHead(pairs)), acc))
+	}
+}
+
+// Tag every function in `fns` as `(weight . (idx . fn))` using `xa-air-hfn-weight` and return `(witems count total-weight)`.
+func xaAirOptParTagAll(fns any, idx int64, acc any, tw int64) any {
+	if (fns == nil) {
+		return []any{reverse(acc), idx, tw}
+	} else {
+		fn := alHead(fns)
+		w := xaAirHfnWeight(fn)
+		return xaAirOptParTagAll(
+			alTail(fns),
+			alWrap((idx + 1)),
+			alCons(alCons(w, alCons(idx, fn)), acc),
+			alWrap((tw + w)),
+		)
+	}
+}
+
+// Pack buckets with shared payload `sh` into a vector of `(bucket . sh)` tasks for `pmap-vec`.
+func xaAirOptParMkTasks(buckets any, sh any, acc any) any {
+	if (buckets == nil) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirOptParMkTasks(alTail(buckets), sh, alCons(alCons(alHead(buckets), sh), acc))
+	}
+}
+
+// Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs.
+// local
+func xaAirOptParHLoop(items any, dk any, literals any, acc any, chg any) any {
+	if (items == nil) {
+		return alCons(chg, reverse(acc))
+	} else {
+		it := alHead(items)
+		fn := alTail(it)
+		nfn := xaAirOptHFnDkLit(fn, dk, literals)
+		return xaAirOptParHLoop(
+			alTail(items),
+			dk,
+			literals,
+			alCons(alCons(alHead(it), nfn), acc),
+			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
+		)
+	}
+}
+
+// `pmap-vec` worker for per-function AIR-H optimization.
+func xaAirOptParHWorker(task any) any {
+	sh := alTail(task)
+	return xaAirOptParHLoop(alHead(task), alHead(sh), alTail(sh), nil, nil)
+}
+
+// Deterministic LPT parallel AIR-H function optimization with configurable threshold (`min-n`, `min-w`).
+func xaAirOptParHFnsOpts(fns any, literals any, dk any, minN int64, minW int64) any {
+	if (fns == nil) {
+		return nil
+	} else {
+		tg := xaAirOptParTagAll(fns, 0, nil, 0)
+		n := nth(1, tg)
+		tw := nth(2, tg)
+		if ((n < minN) || (tw < minW)) {
+			return xaAirOptHFnsLoop(fns, literals, dk, nil)
+		} else {
+			buckets := xaAirOptParLptBuckets(nth(0, tg), xaAirChooseNchunks(n, nil))
+			tasks := xaAirOptParMkTasks(buckets, alCons(dk, literals), nil)
+			m := xaAirOptParMergeRes(pmapVec(xaAirOptParHWorker, tasks))
+			if alTruthy(alHead(m)) {
+				return xaAirOptParStripIdx(alTail(m), nil)
+			} else {
+				return fns
+			}
+		}
+	}
+}
+
+// Deterministic LPT parallel AIR-H per-function pass (sequential below 24 functions or 200 inst weight).
+func xaAirOptParHFns(fns any, literals any, dk any) any {
+	return xaAirOptParHFnsOpts(fns, literals, dk, 24, 200)
+}
+
+// Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs.
+// local
+func xaAirOptParLLoop(items any, acc any, chg any) any {
+	if (items == nil) {
+		return alCons(chg, reverse(acc))
+	} else {
+		it := alHead(items)
+		fn := alTail(it)
+		nfn := xaAirOptLFn(fn)
+		return xaAirOptParLLoop(
+			alTail(items),
+			alCons(alCons(alHead(it), nfn), acc),
+			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
+		)
+	}
+}
+
+// `pmap-vec` worker for per-function AIR-L optimization (zero shared IPC payload).
+func xaAirOptParLWorker(bucket any) any {
+	return xaAirOptParLLoop(bucket, nil, nil)
+}
+
+// Deterministic LPT parallel AIR-L function optimization with configurable threshold (`min-n`, `min-w`).
+func xaAirOptParLFnsOpts(fns any, minN int64, minW int64) any {
+	if (fns == nil) {
+		return nil
+	} else {
+		tg := xaAirOptParTagAll(fns, 0, nil, 0)
+		n := nth(1, tg)
+		tw := nth(2, tg)
+		if ((n < minN) || (tw < minW)) {
+			return xaAirOptLFnsLoop(fns, nil)
+		} else {
+			buckets := xaAirOptParLptBuckets(nth(0, tg), xaAirChooseNchunks(n, nil))
+			m := xaAirOptParMergeRes(pmapVec(xaAirOptParLWorker, xaAirListToVec(buckets)))
+			if alTruthy(alHead(m)) {
+				return xaAirOptParStripIdx(alTail(m), nil)
+			} else {
+				return fns
+			}
+		}
+	}
+}
+
+// Deterministic LPT parallel AIR-L per-function pass (sequential below 24 functions or 200 inst weight).
+func xaAirOptParLFns(fns any) any {
+	return xaAirOptParLFnsOpts(fns, 24, 200)
+}
+
+// Zero-alloc check whether `blocks[b..nb-1]` has any `tailcall`/`tailcall.u` into `cand-map` (excluding `self`).
+// local
+func xaAirOptParHasTcSiteP(blocks any, b int64, nb int64, candMap any, self any) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		term := xaAirBlkTerm(alVecRef(blocks, b))
+		cn := func() any {
+			if ((!(term == nil)) &&
+				alTruthy(func() any {
+					op := alStr(xaAirTermOp(term))
+					return (alEqual(op, "tailcall") || alEqual(op, "tailcall.u"))
+				}())) {
+				return xaAirVCalleeName(xaAirTermArgs(term))
+			} else {
+				return nil
+			}
+		}()
+		if (stringp(cn) && (!(alEqual(cn, self))) && alHas(candMap, cn)) {
+			return true
+		} else {
+			return xaAirOptParHasTcSiteP(blocks, alWrap((b + 1)), nb, candMap, self)
+		}
+	}
+}
+
+// Tailcall devirtualization across `fns` skipping functions with no eligible tailcall (zero alloc on misses).
+// local
+func xaAirOptParTcdFastLoop(fns any, orig any, candMap any, acc any, chg any) any {
+	if (fns == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return orig
+		}
+	} else {
+		fn := alHead(fns)
+		blks := xaAirFnBlocks(fn)
+		nfn := func() any { if alTruthy(xaAirOptParHasTcSiteP(blks, 0, alLen(blks), candMap, xaAirFnName(fn))) { return xaAirOptHTcDevirtFn(fn, candMap) }; return fn }()
+		return xaAirOptParTcdFastLoop(
+			alTail(fns),
+			orig,
+			candMap,
+			alCons(nfn, acc),
+			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
+		)
+	}
+}
+
+// Fast sparse tailcall-devirt driver preserving list identity when unchanged.
+func xaAirOptParTcDevirtFns(fns any, orig any, candMap any) any {
+	return xaAirOptParTcdFastLoop(fns, orig, candMap, nil, nil)
+}
+
+// Zero-alloc check whether `insts[i..n-1]` has any `call.clo` or `rt_b_funcall` site.
+// local
+func xaAirOptParHasKcloInstsP(insts any, i int64, n int64) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		op := xaAirInstOp(ins)
+		if (alEqual(op, "call.clo") ||
+			(alEqual(op, "call.rt") && alEqual(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_b_funcall"))) {
+			return true
+		} else {
+			return xaAirOptParHasKcloInstsP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Zero-alloc check whether `blocks[b..nb-1]` has any known-closure or guarded scalar-tail site.
+// local
+func xaAirOptParHasKcloBlksP(blocks any, b int64, nb int64) any {
+	if (b >= nb) {
+		return nil
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		term := xaAirBlkTerm(blk)
+		top := func() any { if (term == nil) { return "" }; return xaAirTermOp(term) }()
+		if (alEqual(top, "tailcall.clo") ||
+			((alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) &&
+				alEqual(xaAirTermAttrs(term), []any{[]any{"ret-guard", "any"}})) ||
+			alTruthy(xaAirOptParHasKcloInstsP(insts, 0, alLen(insts)))) {
+			return true
+		} else {
+			return xaAirOptParHasKcloBlksP(blocks, alWrap((b + 1)), nb)
+		}
+	}
+}
+
+// Known-closure specialization across `funcs` skipping functions with no closure or guarded-tail site.
+// local
+func xaAirOptParKcloFastLoop(funcs any, orig any, targets any, acc any, chg any) any {
+	if (funcs == nil) {
+		if alTruthy(chg) {
+			return reverse(acc)
+		} else {
+			return orig
+		}
+	} else {
+		fn := alHead(funcs)
+		blks := xaAirFnBlocks(fn)
+		nfn := func() any { if alTruthy(xaAirOptParHasKcloBlksP(blks, 0, alLen(blks))) { return xaAirOptHKnownCloFn(fn, targets) }; return fn }()
+		return xaAirOptParKcloFastLoop(
+			alTail(funcs),
+			orig,
+			targets,
+			alCons(nfn, acc),
+			alOr(chg, func() any { return (!(alEq(nfn, fn))) }),
+		)
+	}
+}
+
+// Fast sparse known-closure driver preserving list identity when unchanged.
+func xaAirOptParKnownCloFns(funcs any, targets any) any {
+	return xaAirOptParKcloFastLoop(funcs, funcs, targets, nil, nil)
+}
+
+// Fast-skip check whether any function has both `loop-opt` and at least one `h.clo.new` instruction.
+// local
+func xaAirOptParAnySroaCloP(fns any) any {
+	if (fns == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		fn := alHead(fns)
+		return alAnd(
+			xaAirIpaLoopOptP(fn),
+			func() any {
+				return xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0, alLen(xaAirFnBlocks(fn)))
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaAirOptParAnySroaCloP(alTail(fns))
+	}
+}
+
+// Closure-devirtualization module driver that skips building `fn-map` when no `loop-opt` function allocates a closure.
+func xaAirOptParSroaCloFns(fns any, dk any) any {
+	if (!alTruthy(xaAirOptParAnySroaCloP(fns))) {
+		return fns
+	} else {
+		return xaAirSroaCloFnsLoop(
+			fns,
+			fns,
+			xaAirSroaFnMap(fns, map[any]any{}),
+			func() any { if (dk == nil) { return map[any]any{} }; return dk }(),
+			nil,
+			nil,
+		)
+	}
+}
+
+// Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
+func xaAirOptParDetCheckStr(src any) any {
+	pr := xaAirParseStr(src)
+	if alTruthy(xaAirErrP(pr)) {
+		return alCat("ERR:parse:", alStr(alTail(pr)))
+	} else {
+		hmod := alTail(pr)
+		mname := xaAirModName(hmod)
+		mdata := xaAirModData(hmod)
+		mattrs := xaAirModAttrs(hmod)
+		dk := xaAirH2lBuildDataKinds(mdata, map[any]any{})
+		kinds := xaAirOptHInlineBuildDataKinds(mdata, map[any]any{})
+		lits := alGet(kinds, alSym("literal-vecs"))
+		hfns := xaAirModFuncs(hmod)
+		hsS := xaAirPrintMod(xaAirMkMod(mname, mdata, xaAirOptHFnsLoop(hfns, lits, dk, nil), mattrs))
+		hp := xaAirOptParHFnsOpts(hfns, lits, dk, 2, 1)
+		hpS := xaAirPrintMod(xaAirMkMod(mname, mdata, hp, mattrs))
+		hlsS := xaAirPrintMod(xaAirMkMod(mname, mdata, xaAirOptHlFnsOpts(hfns, dk, mdata, 999999, 999999), mattrs))
+		hlpS := xaAirPrintMod(xaAirMkMod(mname, mdata, xaAirOptHlFnsOpts(hfns, dk, mdata, 2, 1), mattrs))
+		hlr := xaAirH2lMod(xaAirMkMod(mname, mdata, hp, mattrs))
+		if (!(alEqual(hsS, hpS))) {
+			return "ERR:airh-mismatch"
+		} else if (!(alEqual(hlsS, hlpS))) {
+			return "ERR:hl-mismatch"
+		} else if alTruthy(xaAirErrP(hlr)) {
+			return alCat("ERR:h2l:", alStr(alTail(hlr)))
+		} else {
+			lmod := alTail(hlr)
+			lfns := xaAirModFuncs(lmod)
+			lsS := xaAirPrintMod(
+				xaAirMkMod(
+					xaAirModName(lmod),
+					xaAirModData(lmod),
+					xaAirOptLFnsLoop(lfns, nil),
+					xaAirModAttrs(lmod),
+				),
+			)
+			lpS := xaAirPrintMod(
+				xaAirMkMod(
+					xaAirModName(lmod),
+					xaAirModData(lmod),
+					xaAirOptParLFnsOpts(lfns, 2, 1),
+					xaAirModAttrs(lmod),
+				),
+			)
+			if alEqual(lsS, lpS) {
+				return "OK"
+			} else {
+				return "ERR:airl-mismatch"
+			}
+		}
 	}
 }
 

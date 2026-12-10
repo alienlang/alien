@@ -5893,7 +5893,7 @@ xa_air_opt_l_mod(Lmod) ->
         true -> xa_air_err("xa-air-opt-l-mod: expected air-mod record");
         false ->
             Fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(Lmod), xa_air_mod_data(Lmod)),
-            Fns1 = xa_air_opt_l_fns_loop(Fns0, nil),
+            Fns1 = xa_air_opt_par_l_fns(Fns0),
             PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Lmod), "privileged"),
             Fns = xa_air_l_fix_effects_opts(Fns1, PrivP),
             xa_air_ok(xa_air_mk_mod(xa_air_mod_name(Lmod), xa_air_mod_data(Lmod), Fns, xa_air_mod_attrs(Lmod)))

@@ -547,6 +547,220 @@
                              (resizeplan-y-off plan) vparams))
       (v-pass-rows-scalar! plan hbuf sy0 y0 y y1 dst dst-off dst-stride)))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Specialized zero-hbuf SWAR kernels for exact 4x4 Area and 3:2 Bilinear/Area (ch=4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accumulates 4 RGBA pixels from src[off..off+16) into (rb, ga) 16-bit SWAR lanes.
+  (defmacro swar4-add-row (src off rb ga)
+    `(let* ((s# ,src) (o# ,off)
+            (p0# (u8-vec-u32-at s# o#))
+            (p1# (u8-vec-u32-at s# (fx+ o# 4)))
+            (p2# (u8-vec-u32-at s# (fx+ o# 8)))
+            (p3# (u8-vec-u32-at s# (fx+ o# 12))))
+       (values (fx+ ,rb (fx+ (fx+ (fxand p0# 16711935) (fxand p1# 16711935))
+                             (fx+ (fxand p2# 16711935) (fxand p3# 16711935))))
+               (fx+ ,ga (fx+ (fx+ (fxand (fxshr p0# 8) 16711935) (fxand (fxshr p1# 8) 16711935))
+                             (fx+ (fxand (fxshr p2# 8) 16711935) (fxand (fxshr p3# 8) 16711935)))))))
+
+  ;; Exact 4x4 Area downscale row kernel for ch=4 using SWAR (zero hbuf, zero div).
+  (def- box4x4-row! ((src u8-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                     (dst !u8-vec) (drow i64) (x i64) (dst-w i64)) -> !u8-vec
+    (if (fx>= x dst-w)
+      dst
+      (let ((sx (fxshl x 4)))
+        (bind ((rb0 i64) (ga0 i64)) (swar4-add-row src (fx+ o0 sx) 0 0)
+          (bind ((rb1 i64) (ga1 i64)) (swar4-add-row src (fx+ o1 sx) rb0 ga0)
+            (bind ((rb2 i64) (ga2 i64)) (swar4-add-row src (fx+ o2 sx) rb1 ga1)
+              (bind ((rb3 i64) (ga3 i64)) (swar4-add-row src (fx+ o3 sx) rb2 ga2)
+                (let* ((rbo (fxand (fxshr (fx+ rb3 524296) 4) 16711935))
+                       (gao (fxand (fxshl (fx+ ga3 524296) 4) 4278255360))
+                       ((d1 !u8-vec) (u8-vec-set-u32 dst (fx+ drow (fxshl x 2)) (fxor rbo gao))))
+                  (box4x4-row! src o0 o1 o2 o3 d1 drow (fx+ x 1) dst-w)))))))))
+
+  ;; Exact 4x4 Area downscale across output rows [y, y1) for ch=4.
+  (def- box4x4-rows! ((src u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+                      (dst !u8-vec) (dst-off i64) (dst-stride i64)
+                      (y0 i64) (y i64) (y1 i64) (dst-w i64)) -> !u8-vec
+    (if (fx>= y y1)
+      dst
+      (let* ((r0 (fx- (fxshl y 2) sy0))
+             (o0 (mg/plane-row-offset src-off src-stride r0))
+             (o1 (fx+ o0 src-stride))
+             (o2 (fx+ o1 src-stride))
+             (o3 (fx+ o2 src-stride))
+             (drow (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
+             ((d1 !u8-vec) (box4x4-row! src o0 o1 o2 o3 dst drow 0 dst-w)))
+        (box4x4-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 1) y1 dst-w))))
+
+  ;; Packs two SWAR 16-bit lane sums (rb, ga) into one RGBA u32 with +8 rounding and >>4 shift.
+  (defmacro bilin32-pack (rb ga)
+    `(fxor (fxand (fxshr (fx+ ,rb 524296) 4) 16711935)
+           (fxand (fxshl (fx+ ,ga 524296) 4) 4278255360)))
+
+  ;; Computes 3:2 bilinear horizontal pair (3*p0+p1, p1+3*p2) in SWAR (rb, ga) lanes from 3 RGBA pixels.
+  (defmacro bilin32-h3 (src off)
+    `(let* ((s# ,src) (o# ,off)
+            (p0# (u8-vec-u32-at s# o#))
+            (p1# (u8-vec-u32-at s# (fx+ o# 4)))
+            (p2# (u8-vec-u32-at s# (fx+ o# 8)))
+            (r0# (fxand p0# 16711935)) (g0# (fxand (fxshr p0# 8) 16711935))
+            (r1# (fxand p1# 16711935)) (g1# (fxand (fxshr p1# 8) 16711935))
+            (r2# (fxand p2# 16711935)) (g2# (fxand (fxshr p2# 8) 16711935)))
+       (values (fx+ (fx* 3 r0#) r1#) (fx+ (fx* 3 g0#) g1#)
+               (fx+ r1# (fx* 3 r2#)) (fx+ g1# (fx* 3 g2#)))))
+
+  ;; Exact 3:2 Bilinear 2-row fused SWAR kernel (reads 3 source rows, writes 2 output rows).
+  (def- bilin32-row-pair! ((src u8-vec) (o0 i64) (o1 i64) (o2 i64)
+                           (dst !u8-vec) (d0 i64) (d1 i64) (j i64) (pairs i64)) -> !u8-vec
+    (if (fx>= j pairs)
+      dst
+      (let ((sx (fx* j 12))
+            (dx (fxshl j 3)))
+        (bind ((ra0 i64) (ga0 i64) (rb0 i64) (gb0 i64)) (bilin32-h3 src (fx+ o0 sx))
+          (bind ((ra1 i64) (ga1 i64) (rb1 i64) (gb1 i64)) (bilin32-h3 src (fx+ o1 sx))
+            (bind ((ra2 i64) (ga2 i64) (rb2 i64) (gb2 i64)) (bilin32-h3 src (fx+ o2 sx))
+              (let* ((q00 (bilin32-pack (fx+ (fx* 3 ra0) ra1) (fx+ (fx* 3 ga0) ga1)))
+                     (q01 (bilin32-pack (fx+ (fx* 3 rb0) rb1) (fx+ (fx* 3 gb0) gb1)))
+                     (q10 (bilin32-pack (fx+ ra1 (fx* 3 ra2)) (fx+ ga1 (fx* 3 ga2))))
+                     (q11 (bilin32-pack (fx+ rb1 (fx* 3 rb2)) (fx+ gb1 (fx* 3 gb2))))
+                     ((b0 !u8-vec) (u8-vec-set-u32 dst (fx+ d0 dx) q00))
+                     ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ d0 (fx+ dx 4)) q01))
+                     ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ d1 dx) q10))
+                     ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ d1 (fx+ dx 4)) q11)))
+                (bilin32-row-pair! src o0 o1 o2 b3 d0 d1 (fx+ j 1) pairs))))))))
+
+  ;; Exact 3:2 Bilinear 1-row SWAR kernel for an odd boundary row (w0*row0 + w1*row1, w0/w1 in {1,3}).
+  (def- bilin32-row-one! ((src u8-vec) (o0 i64) (o1 i64) (w0 i64) (w1 i64)
+                          (dst !u8-vec) (d0 i64) (j i64) (pairs i64)) -> !u8-vec
+    (if (fx>= j pairs)
+      dst
+      (let ((sx (fx* j 12))
+            (dx (fxshl j 3)))
+        (bind ((ra0 i64) (ga0 i64) (rb0 i64) (gb0 i64)) (bilin32-h3 src (fx+ o0 sx))
+          (bind ((ra1 i64) (ga1 i64) (rb1 i64) (gb1 i64)) (bilin32-h3 src (fx+ o1 sx))
+            (let* ((q0 (bilin32-pack (fx+ (fx* w0 ra0) (fx* w1 ra1)) (fx+ (fx* w0 ga0) (fx* w1 ga1))))
+                   (q1 (bilin32-pack (fx+ (fx* w0 rb0) (fx* w1 rb1)) (fx+ (fx* w0 gb0) (fx* w1 gb1))))
+                   ((b0 !u8-vec) (u8-vec-set-u32 dst (fx+ d0 dx) q0))
+                   ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ d0 (fx+ dx 4)) q1)))
+              (bilin32-row-one! src o0 o1 w0 w1 b1 d0 (fx+ j 1) pairs)))))))
+
+  ;; Exact 3:2 Bilinear downscale across output rows [y, y1) for ch=4 (handles any even/odd band).
+  (def- bilin32-rows! ((src u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+                       (dst !u8-vec) (dst-off i64) (dst-stride i64)
+                       (y0 i64) (y i64) (y1 i64) (pairs i64)) -> !u8-vec
+    (cond
+      ((fx>= y y1) dst)
+      ((and (fx= (fxand y 1) 0) (fx< (fx+ y 1) y1))
+       (let* ((r0 (fx- (fx* (fxshr y 1) 3) sy0))
+              (o0 (mg/plane-row-offset src-off src-stride r0))
+              (o1 (fx+ o0 src-stride))
+              (o2 (fx+ o1 src-stride))
+              (d0 (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
+              ((d1 !u8-vec) (bilin32-row-pair! src o0 o1 o2 dst d0 (fx+ d0 dst-stride) 0 pairs)))
+         (bilin32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 2) y1 pairs)))
+      (t
+       (let* ((odd? (fx= (fxand y 1) 1))
+              (r0 (fx- (fx+ (fx* (fxshr y 1) 3) (if odd? 1 0)) sy0))
+              (o0 (mg/plane-row-offset src-off src-stride r0))
+              (d0 (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
+              ((d1 !u8-vec) (bilin32-row-one! src o0 (fx+ o0 src-stride) (if odd? 1 3) (if odd? 3 1) dst d0 0 pairs)))
+         (bilin32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 1) y1 pairs)))))
+
+  ;; Packs R (bit 0) and B (bit 24) from an RGBA u32 into 24-bit SWAR lanes.
+  (defmacro swar24-rb (p)
+    `(let ((p# ,p)) (fxor (fxand p# 255) (fxshl (fxand p# 16711680) 8))))
+
+  ;; Packs G (bit 0) and A (bit 24) from an RGBA u32 into 24-bit SWAR lanes.
+  (defmacro swar24-ga (p)
+    `(let ((p# ,p)) (fxor (fxand (fxshr p# 8) 255) (fxshl (fxshr p# 24) 24))))
+
+  ;; Exact 3:2 Area horizontal Q8 in 24-bit SWAR lanes: h(s) = 85*s + floor((s+1)/3) for s in 0..765.
+  (defmacro area32-h-swar (s)
+    `(let ((s# ,s))
+       (fx+ (fx* s# 85) (fxand (fxshr (fx* (fx+ s# 16777217) 1366) 12) 17163092991))))
+
+  ;; Exact 3:2 Area vertical u8 in 24-bit SWAR lanes: floor(((2*h0 + h1 + 384) >> 8) / 3).
+  (defmacro area32-v-swar (h0 h1)
+    `(let ((vs# (fxand (fxshr (fx+ (fx+ (fxshl ,h0 1) ,h1) 6442451328) 8) 17163092991)))
+       (fxand (fxshr (fx* vs# 1366) 12) 4278190335)))
+
+  ;; Repacks 24-bit SWAR (rb, ga) u8 lanes back into little-endian RGBA u32.
+  (defmacro swar24-pack-rgba (rb ga)
+    `(let ((r# ,rb) (g# ,ga))
+       (fxor (fxor (fxand r# 255) (fxshr (fxand r# 4278190080) 8))
+             (fxor (fxshl (fxand g# 255) 8) (fxand g# 4278190080)))))
+
+  ;; Computes 3:2 Area horizontal Q8 pair in 24-bit SWAR lanes from 3 RGBA pixels at src[off..off+12).
+  (defmacro area32-h3 (src off)
+    `(let* ((s# ,src) (o# ,off)
+            (p0# (u8-vec-u32-at s# o#))
+            (p1# (u8-vec-u32-at s# (fx+ o# 4)))
+            (p2# (u8-vec-u32-at s# (fx+ o# 8)))
+            (r0# (swar24-rb p0#)) (g0# (swar24-ga p0#))
+            (r1# (swar24-rb p1#)) (g1# (swar24-ga p1#))
+            (r2# (swar24-rb p2#)) (g2# (swar24-ga p2#)))
+       (values (area32-h-swar (fx+ (fxshl r0# 1) r1#)) (area32-h-swar (fx+ (fxshl g0# 1) g1#))
+               (area32-h-swar (fx+ r1# (fxshl r2# 1))) (area32-h-swar (fx+ g1# (fxshl g2# 1))))))
+
+  ;; Exact 3:2 Area 2-row fused SWAR kernel (reads 3 source rows, writes 2 output rows, zero hbuf, zero div).
+  (def- area32-row-pair! ((src u8-vec) (o0 i64) (o1 i64) (o2 i64)
+                          (dst !u8-vec) (d0 i64) (d1 i64) (j i64) (pairs i64)) -> !u8-vec
+    (if (fx>= j pairs)
+      dst
+      (let ((sx (fx* j 12))
+            (dx (fxshl j 3)))
+        (bind ((ra0 i64) (ga0 i64) (rb0 i64) (gb0 i64)) (area32-h3 src (fx+ o0 sx))
+          (bind ((ra1 i64) (ga1 i64) (rb1 i64) (gb1 i64)) (area32-h3 src (fx+ o1 sx))
+            (bind ((ra2 i64) (ga2 i64) (rb2 i64) (gb2 i64)) (area32-h3 src (fx+ o2 sx))
+              (let* ((q00 (swar24-pack-rgba (area32-v-swar ra0 ra1) (area32-v-swar ga0 ga1)))
+                     (q01 (swar24-pack-rgba (area32-v-swar rb0 rb1) (area32-v-swar gb0 gb1)))
+                     (q10 (swar24-pack-rgba (area32-v-swar ra2 ra1) (area32-v-swar ga2 ga1)))
+                     (q11 (swar24-pack-rgba (area32-v-swar rb2 rb1) (area32-v-swar gb2 gb1)))
+                     ((b0 !u8-vec) (u8-vec-set-u32 dst (fx+ d0 dx) q00))
+                     ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ d0 (fx+ dx 4)) q01))
+                     ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ d1 dx) q10))
+                     ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ d1 (fx+ dx 4)) q11)))
+                (area32-row-pair! src o0 o1 o2 b3 d0 d1 (fx+ j 1) pairs))))))))
+
+  ;; Exact 3:2 Area 1-row SWAR kernel for an odd boundary row (2*h-main + h-other).
+  (def- area32-row-one! ((src u8-vec) (om i64) (oo i64)
+                         (dst !u8-vec) (d0 i64) (j i64) (pairs i64)) -> !u8-vec
+    (if (fx>= j pairs)
+      dst
+      (let ((sx (fx* j 12))
+            (dx (fxshl j 3)))
+        (bind ((ram i64) (gam i64) (rbm i64) (gbm i64)) (area32-h3 src (fx+ om sx))
+          (bind ((rao i64) (gao i64) (rbo i64) (gbo i64)) (area32-h3 src (fx+ oo sx))
+            (let* ((q0 (swar24-pack-rgba (area32-v-swar ram rao) (area32-v-swar gam gao)))
+                   (q1 (swar24-pack-rgba (area32-v-swar rbm rbo) (area32-v-swar gbm gbo)))
+                   ((b0 !u8-vec) (u8-vec-set-u32 dst (fx+ d0 dx) q0))
+                   ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ d0 (fx+ dx 4)) q1)))
+              (area32-row-one! src om oo b1 d0 (fx+ j 1) pairs)))))))
+
+  ;; Exact 3:2 Area downscale across output rows [y, y1) for ch=4 (handles any even/odd band).
+  (def- area32-rows! ((src u8-vec) (src-off i64) (src-stride i64) (sy0 i64)
+                      (dst !u8-vec) (dst-off i64) (dst-stride i64)
+                      (y0 i64) (y i64) (y1 i64) (pairs i64)) -> !u8-vec
+    (cond
+      ((fx>= y y1) dst)
+      ((and (fx= (fxand y 1) 0) (fx< (fx+ y 1) y1))
+       (let* ((r0 (fx- (fx* (fxshr y 1) 3) sy0))
+              (o0 (mg/plane-row-offset src-off src-stride r0))
+              (o1 (fx+ o0 src-stride))
+              (o2 (fx+ o1 src-stride))
+              (d0 (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
+              ((d1 !u8-vec) (area32-row-pair! src o0 o1 o2 dst d0 (fx+ d0 dst-stride) 0 pairs)))
+         (area32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 2) y1 pairs)))
+      (t
+       (let* ((odd? (fx= (fxand y 1) 1))
+              (rb (fx- (fx* (fxshr y 1) 3) sy0))
+              (om (mg/plane-row-offset src-off src-stride (if odd? (fx+ rb 2) rb)))
+              (oo (mg/plane-row-offset src-off src-stride (fx+ rb 1)))
+              (d0 (mg/plane-row-offset dst-off dst-stride (fx- y y0)))
+              ((d1 !u8-vec) (area32-row-one! src om oo dst d0 0 pairs)))
+         (area32-rows! src src-off src-stride sy0 d1 dst-off dst-stride y0 (fx+ y 1) y1 pairs)))))
+
   ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off (totality-guarded,
   ;; including full vertical tap-span coverage verification so mismatched bands never trap).
   (def resize-band-into! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
@@ -555,10 +769,12 @@
     (let* ((nrows (fx- sy1 sy0))
            (orows (fx- y1 y0))
            (ch (resizeplan-ch plan))
+           (src-w (resizeplan-src-w plan))
            (src-h (resizeplan-src-h plan))
+           (dst-w (resizeplan-dst-w plan))
            (dst-h (resizeplan-dst-h plan))
-           (srow-span (fx* (resizeplan-src-w plan) ch))
-           (row-elems (fx* (resizeplan-dst-w plan) ch)))
+           (srow-span (fx* src-w ch))
+           (row-elems (fx* dst-w ch)))
       (if (or (fx< sy0 0) (fx<= nrows 0) (fx> sy1 src-h)
               (fx< y0 0) (fx<= orows 0) (fx> y1 dst-h)
               (fx> sy0 (resize-band-sy0 (resizeplan-mode plan) src-h dst-h y0))
@@ -567,8 +783,22 @@
               (not (mg/plane-in-bounds? (u8-vec-len src) src-off nrows src-stride srow-span 8589934592))
               (not (mg/plane-in-bounds? (u8-vec-len dst) dst-off orows dst-stride row-elems 8589934592)))
         dst
-        (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
-          (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))))
+        (match (resizeplan-mode plan)
+          ((ResizeArea)
+           (cond
+             ((and (fx= ch 4) (fx= src-w (fxshl dst-w 2)) (fx= src-h (fxshl dst-h 2)))
+              (box4x4-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 dst-w))
+             ((and (fx= ch 4) (fx= (fxshl src-w 1) (fx* 3 dst-w)) (fx= (fxshl src-h 1) (fx* 3 dst-h))
+                   (fx= (fxand src-w 1) 0) (fx= (fxand src-h 1) 0))
+              (area32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1)))
+             (t
+              (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
+                (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride)))))
+          ((ResizeBilinear)
+           (if (and (fx= ch 4) (fx= (fxshl src-w 1) (fx* 3 dst-w)) (fx= (fxshl src-h 1) (fx* 3 dst-h)))
+             (bilin32-rows! src src-off src-stride sy0 dst dst-off dst-stride y0 y0 y1 (fxshr dst-w 1))
+             (let ((hbuf (h-pass-rows! plan src src-off src-stride (i32-vec-make (fx* nrows row-elems) 0) 0 nrows)))
+               (v-pass-rows! plan hbuf sy0 y0 y0 y1 dst dst-off dst-stride))))))))
 
   ;; Runs serial banded resize loop for bands b = 0..bands-1 into affine dst.
   (def- resize-bands-go! ((plan ResizePlan) (src u8-vec) (soff i64) (sstride i64)

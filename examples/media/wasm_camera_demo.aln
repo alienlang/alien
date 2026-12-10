@@ -11,14 +11,14 @@
   (h4/media-wasm-init))
 
 ;; Processes caller-owned NV21 linear-memory spans into packed RGBA8 under two-phase 64 MiB admission.
-(def media-wasm-process-nv21-rgba ((y-ptr int) (y-stride i64) (uv-ptr int) (uv-stride i64)
-                                   (src-w i64) (src-h i64) (preset-id i64) (frame-seed i64)
-                                   (dst-ptr int) (dst-cap i64) (dst-w i64) (dst-h i64)) -> i64 (!ffi)
+(def media-wasm-process-nv21-rgba ((y-ptr int) (y-stride int) (uv-ptr int) (uv-stride int)
+                                   (src-w int) (src-h int) (preset-id int) (frame-seed int)
+                                   (dst-ptr int) (dst-cap int) (dst-w int) (dst-h int)) -> i64 (!ffi)
   (h4/media-wasm-process-nv21-rgba y-ptr y-stride uv-ptr uv-stride src-w src-h preset-id frame-seed
                                    dst-ptr dst-cap dst-w dst-h))
 
 ;; Copies last UTF-8 diagnostic into out-ptr[0..out-cap); returns bytes written, -1, or -65536 - needed.
-(def media-wasm-last-error ((out-ptr int) (out-cap i64)) -> i64 (!ffi)
+(def media-wasm-last-error ((out-ptr int) (out-cap int)) -> i64 (!ffi)
   (h4/media-wasm-last-error out-ptr out-cap))
 
 (export-c "media_wasm_init" media-wasm-init () -> i64 :on-error -4)

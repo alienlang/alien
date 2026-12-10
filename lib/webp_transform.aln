@@ -28,9 +28,9 @@
        (fxor (fxand (fx+ (fxand x# 16711935) (fxand y# 16711935)) 16711935)
              (fxand (fx+ (fxand x# 4278255360) (fxand y# 4278255360)) 4278255360))))
 
-  ;; Narrows unsigned 32-bit packed ARGB into signed i32 for i32-vec-set (branchless).
+  ;; Narrows unsigned 32-bit packed ARGB (already masked to 32 bits) into signed i32 for i32-vec-set (branchless).
   (defmacro s32-argb (px)
-    `(fx- (fxxor (fxand ,px 4294967295) 2147483648) 2147483648))
+    `(fx- (fxxor ,px 2147483648) 2147483648))
 
   ;; Modular byte-wise average of two packed ARGB words without cross-lane carries.
   (defmacro avg-argb (a b)
@@ -57,14 +57,24 @@
   (defmacro s8-inl (v)
     `(fx- (fxxor ,v 128) 128))
 
-  ;; Full clamp-add-subtract (mode 12): clamp(a + b - c) per ARGB channel.
-  (defmacro mix-full (a b c)
-    `(let ((a# ,a) (b# ,b) (c# ,c))
-       (let* ((aa# (clamp255 (fx- (fx+ (fxand (fxshr a# 24) 255) (fxand (fxshr b# 24) 255)) (fxand (fxshr c# 24) 255))))
-              (rr# (clamp255 (fx- (fx+ (fxand (fxshr a# 16) 255) (fxand (fxshr b# 16) 255)) (fxand (fxshr c# 16) 255))))
-              (gg# (clamp255 (fx- (fx+ (fxand (fxshr a# 8) 255) (fxand (fxshr b# 8) 255)) (fxand (fxshr c# 8) 255))))
-              (bb# (clamp255 (fx- (fx+ (fxand a# 255) (fxand b# 255)) (fxand c# 255)))))
-         (fxor (fxor (fxshl aa# 24) (fxshl rr# 16)) (fxor (fxshl gg# 8) bb#)))))
+  ;; Branchless 2-lane 16-bit SWAR clamp255(a + b - c) for two 8-bit lanes at bits 0..7 and 16..23.
+  ;; Adds bias 0x01000100 so each lane is in [1, 766]: bit 8 = in-range [0,255], bit 9 = overflow >255.
+  (defmacro swar-clamp2 (a b c)
+    `(let* ((s# (fx- (fx+ (fx+ ,a ,b) 16777472) ,c))
+            (lo# (fxand s# 16777472))
+            (hi# (fxand s# 33554944))
+            (min# (fx- lo# (fxshr lo# 8)))
+            (mhi# (fx- (fxshr hi# 1) (fxshr hi# 9))))
+       (fxor (fxand s# min#) mhi#)))
+
+  ;; Fused branchless 2x2-lane SWAR ClampAddSubtractFull(a, b, c) + modular residual add (mode 12, 0 branches!).
+  (defmacro add-mix-full (res a b c)
+    `(let ((r# ,res) (a# ,a) (b# ,b) (c# ,c))
+       (let* ((rb# (swar-clamp2 (fxand a# 16711935) (fxand b# 16711935) (fxand c# 16711935)))
+              (ag# (swar-clamp2 (fxand (fxshr a# 8) 16711935) (fxand (fxshr b# 8) 16711935) (fxand (fxshr c# 8) 16711935)))
+              (rbo# (fxand (fx+ rb# (fxand r# 16711935)) 16711935))
+              (ago# (fxand (fx+ ag# (fxand (fxshr r# 8) 16711935)) 16711935)))
+         (s32-argb (fxor rbo# (fxshl ago# 8))))))
 
   ;; Division-free truncation-toward-zero half-diff for mode 13: clamp(a + trunc((a - c) / 2)).
   (defmacro mix-half-ch (a c)
@@ -118,121 +128,266 @@
   (def- valid-modes ((tab i32-vec) (i i64) (n i64)) -> bool
     (or (fx= i n) (and (fx<= (fxand (fxshr (i32-vec-ref tab i) 8) 255) 13) (valid-modes tab (fx+ i 1) n))))
 
-  ;; Mode 0 (0xFF000000 black) over tile span [i, end).
+  ;; Mode 0 (0xFF000000 black) over tile span [i, end): 4x unrolled + tail.
   (def- pred-m0! ((buf !i32-vec) (i i64) (end i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let ((px (s32-argb (add-argb (i32-vec-ref buf i) 4278190080))))
-        (pred-m0! (i32-vec-set buf i px) (fx+ i 1) end))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((p0 (s32-argb (add-argb (i32-vec-ref buf i) 4278190080)))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) 4278190080)))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) 4278190080)))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) 4278190080)))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m0! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end)))
+      ((fx< i end)
+       (let ((px (s32-argb (add-argb (i32-vec-ref buf i) 4278190080))))
+         (pred-m0! (i32-vec-set buf i px) (fx+ i 1) end)))
+      (t buf)))
 
-  ;; Mode 1 (L) over tile span [i, end), carrying left pixel l in register (2x unrolled + tail).
+  ;; Mode 1 (L) over tile span [i, end), carrying left pixel l in register (4x unrolled + tail).
   (def- pred-m1! ((buf !i32-vec) (i i64) (end i64) (l i64)) -> !i32-vec
     (cond
-      ((fx<= (fx+ i 2) end)
+      ((fx<= (fx+ i 4) end)
        (let* ((p0 (s32-argb (add-argb (i32-vec-ref buf i) l)))
               (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) p0)))
-              ((b1 !i32-vec) (i32-vec-set buf i p0)))
-         (pred-m1! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end p1)))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) p1)))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) p2)))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m1! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end p3)))
       ((fx< i end)
        (let ((px (s32-argb (add-argb (i32-vec-ref buf i) l))))
          (pred-m1! (i32-vec-set buf i px) (fx+ i 1) end px)))
       (t buf)))
 
-  ;; Mode 2 (T) over tile span [i, end): 2x unrolled + scalar tail.
+  ;; Mode 2 (T) over tile span [i, end): 4x unrolled + scalar tail.
   (def- pred-m2! ((buf !i32-vec) (i i64) (end i64) (w i64)) -> !i32-vec
     (cond
-      ((fx<= (fx+ i 2) end)
+      ((fx<= (fx+ i 4) end)
        (let* ((ti (fx- i w))
               (p0 (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf ti))))
               (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (i32-vec-ref buf (fx+ ti 1)))))
-              ((b1 !i32-vec) (i32-vec-set buf i p0)))
-         (pred-m2! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w)))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) (i32-vec-ref buf (fx+ ti 2)))))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) (i32-vec-ref buf (fx+ ti 3)))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m2! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end w)))
       ((fx< i end)
        (let ((px (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf (fx- i w))))))
          (pred-m2! (i32-vec-set buf i px) (fx+ i 1) end w)))
       (t buf)))
 
-  ;; Mode 3 (TR) over tile span [i, end) (for x = w - 1, i - w + 1 == row_base = already-decoded x = 0!).
+  ;; Mode 3 (TR) over tile span [i, end): 4x unrolled + tail.
   (def- pred-m3! ((buf !i32-vec) (i i64) (end i64) (w i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let ((px (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf (fx+ (fx- i w) 1))))))
-        (pred-m3! (i32-vec-set buf i px) (fx+ i 1) end w))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((ti (fx+ (fx- i w) 1))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf ti))))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (i32-vec-ref buf (fx+ ti 1)))))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) (i32-vec-ref buf (fx+ ti 2)))))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) (i32-vec-ref buf (fx+ ti 3)))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m3! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end w)))
+      ((fx< i end)
+       (let ((px (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf (fx+ (fx- i w) 1))))))
+         (pred-m3! (i32-vec-set buf i px) (fx+ i 1) end w)))
+      (t buf)))
 
-  ;; Mode 4 (TL) over tile span [i, end).
+  ;; Mode 4 (TL) over tile span [i, end): 4x unrolled + tail.
   (def- pred-m4! ((buf !i32-vec) (i i64) (end i64) (w i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let ((px (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf (fx- (fx- i w) 1))))))
-        (pred-m4! (i32-vec-set buf i px) (fx+ i 1) end w))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((ti (fx- (fx- i w) 1))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf ti))))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (i32-vec-ref buf (fx+ ti 1)))))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) (i32-vec-ref buf (fx+ ti 2)))))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) (i32-vec-ref buf (fx+ ti 3)))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m4! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end w)))
+      ((fx< i end)
+       (let ((px (s32-argb (add-argb (i32-vec-ref buf i) (i32-vec-ref buf (fx- (fx- i w) 1))))))
+         (pred-m4! (i32-vec-set buf i px) (fx+ i 1) end w)))
+      (t buf)))
 
-  ;; Mode 5 (avg(avg(L, TR), T)) over tile span [i, end), carrying L and T in registers.
+  ;; Mode 5 (avg(avg(L, TR), T)) over tile span [i, end), carrying L and T in registers (2x unrolled + tail).
   (def- pred-m5! ((buf !i32-vec) (i i64) (end i64) (w i64) (l i64) (top i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((tr (i32-vec-ref buf (fx+ (fx- i w) 1)))
-             (pr (avg-argb (avg-argb l tr) top))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m5! (i32-vec-set buf i px) (fx+ i 1) end w px tr))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((ti (fx+ (fx- i w) 1))
+              (tr0 (i32-vec-ref buf ti))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb (avg-argb l tr0) top))))
+              (tr1 (i32-vec-ref buf (fx+ ti 1)))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (avg-argb (avg-argb p0 tr1) tr0))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m5! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w p1 tr1)))
+      ((fx< i end)
+       (let* ((tr (i32-vec-ref buf (fx+ (fx- i w) 1)))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb (avg-argb l tr) top)))))
+         (pred-m5! (i32-vec-set buf i px) (fx+ i 1) end w px tr)))
+      (t buf)))
 
-  ;; Mode 6 (avg(L, TL)) over tile span [i, end), carrying L and TL in registers.
+  ;; Mode 6 (avg(L, TL)) over tile span [i, end), carrying L and TL in registers (2x unrolled + tail).
   (def- pred-m6! ((buf !i32-vec) (i i64) (end i64) (w i64) (l i64) (tl i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((top (i32-vec-ref buf (fx- i w)))
-             (pr (avg-argb l tl))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m6! (i32-vec-set buf i px) (fx+ i 1) end w px top))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((ti (fx- i w))
+              (t0 (i32-vec-ref buf ti))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb l tl))))
+              (t1 (i32-vec-ref buf (fx+ ti 1)))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (avg-argb p0 t0))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m6! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w p1 t1)))
+      ((fx< i end)
+       (let* ((top (i32-vec-ref buf (fx- i w)))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb l tl)))))
+         (pred-m6! (i32-vec-set buf i px) (fx+ i 1) end w px top)))
+      (t buf)))
 
-  ;; Mode 7 (avg(L, T)) over tile span [i, end).
+  ;; Mode 7 (avg(L, T)) over tile span [i, end): 4x unrolled + tail.
   (def- pred-m7! ((buf !i32-vec) (i i64) (end i64) (w i64) (l i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((pr (avg-argb l (i32-vec-ref buf (fx- i w))))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m7! (i32-vec-set buf i px) (fx+ i 1) end w px))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((ti (fx- i w))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb l (i32-vec-ref buf ti)))))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (avg-argb p0 (i32-vec-ref buf (fx+ ti 1))))))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) (avg-argb p1 (i32-vec-ref buf (fx+ ti 2))))))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) (avg-argb p2 (i32-vec-ref buf (fx+ ti 3))))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m7! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end w p3)))
+      ((fx< i end)
+       (let* ((pr (avg-argb l (i32-vec-ref buf (fx- i w))))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
+         (pred-m7! (i32-vec-set buf i px) (fx+ i 1) end w px)))
+      (t buf)))
 
-  ;; Mode 8 (avg(TL, T)) over tile span [i, end), carrying TL in register.
+  ;; Mode 8 (avg(TL, T)) over tile span [i, end), carrying TL in register (4x unrolled + tail).
   (def- pred-m8! ((buf !i32-vec) (i i64) (end i64) (w i64) (tl i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((top (i32-vec-ref buf (fx- i w)))
-             (pr (avg-argb tl top))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m8! (i32-vec-set buf i px) (fx+ i 1) end w top))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((ti (fx- i w))
+              (t0 (i32-vec-ref buf ti))
+              (t1 (i32-vec-ref buf (fx+ ti 1)))
+              (t2 (i32-vec-ref buf (fx+ ti 2)))
+              (t3 (i32-vec-ref buf (fx+ ti 3)))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb tl t0))))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (avg-argb t0 t1))))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) (avg-argb t1 t2))))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) (avg-argb t2 t3))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m8! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end w t3)))
+      ((fx< i end)
+       (let* ((top (i32-vec-ref buf (fx- i w)))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb tl top)))))
+         (pred-m8! (i32-vec-set buf i px) (fx+ i 1) end w top)))
+      (t buf)))
 
-  ;; Mode 9 (avg(T, TR)) over tile span [i, end), carrying T in register.
+  ;; Mode 9 (avg(T, TR)) over tile span [i, end), carrying T in register (4x unrolled + tail).
   (def- pred-m9! ((buf !i32-vec) (i i64) (end i64) (w i64) (top i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((tr (i32-vec-ref buf (fx+ (fx- i w) 1)))
-             (pr (avg-argb top tr))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m9! (i32-vec-set buf i px) (fx+ i 1) end w tr))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((ti (fx+ (fx- i w) 1))
+              (r0 (i32-vec-ref buf ti))
+              (r1 (i32-vec-ref buf (fx+ ti 1)))
+              (r2 (i32-vec-ref buf (fx+ ti 2)))
+              (r3 (i32-vec-ref buf (fx+ ti 3)))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb top r0))))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (avg-argb r0 r1))))
+              (p2 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 2)) (avg-argb r1 r2))))
+              (p3 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 3)) (avg-argb r2 r3))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (pred-m9! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end w r3)))
+      ((fx< i end)
+       (let* ((tr (i32-vec-ref buf (fx+ (fx- i w) 1)))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb top tr)))))
+         (pred-m9! (i32-vec-set buf i px) (fx+ i 1) end w tr)))
+      (t buf)))
 
-  ;; Mode 10 (avg(avg(L, TL), avg(T, TR))) over tile span [i, end), carrying L, TL, T in registers.
+  ;; Mode 10 (avg(avg(L, TL), avg(T, TR))) over tile span [i, end), carrying L, TL, T (2x unrolled + tail).
   (def- pred-m10! ((buf !i32-vec) (i i64) (end i64) (w i64) (l i64) (tl i64) (top i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((tr (i32-vec-ref buf (fx+ (fx- i w) 1)))
-             (pr (avg-argb (avg-argb l tl) (avg-argb top tr)))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m10! (i32-vec-set buf i px) (fx+ i 1) end w px top tr))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((ti (fx+ (fx- i w) 1))
+              (tr0 (i32-vec-ref buf ti))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb (avg-argb l tl) (avg-argb top tr0)))))
+              (tr1 (i32-vec-ref buf (fx+ ti 1)))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (avg-argb (avg-argb p0 top) (avg-argb tr0 tr1)))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m10! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w p1 tr0 tr1)))
+      ((fx< i end)
+       (let* ((tr (i32-vec-ref buf (fx+ (fx- i w) 1)))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) (avg-argb (avg-argb l tl) (avg-argb top tr))))))
+         (pred-m10! (i32-vec-set buf i px) (fx+ i 1) end w px top tr)))
+      (t buf)))
 
-  ;; Mode 11 (Select L vs T via SAD to TL) over tile span [i, end), carrying L and TL in registers.
+  ;; Mode 11 (Select L vs T via SAD to TL) over tile span [i, end), branchless select (2x unrolled + tail).
   (def- pred-m11! ((buf !i32-vec) (i i64) (end i64) (w i64) (l i64) (tl i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((top (i32-vec-ref buf (fx- i w)))
-             (pr (if (fx< (sad-argb top tl) (sad-argb l tl)) l top))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m11! (i32-vec-set buf i px) (fx+ i 1) end w px top))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((ti (fx- i w))
+              (t0 (i32-vec-ref buf ti))
+              (mk0 (fxshr (fx- (sad-argb t0 tl) (sad-argb l tl)) 60))
+              (pr0 (fxxor t0 (fxand (fxxor l t0) mk0)))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) pr0)))
+              (t1 (i32-vec-ref buf (fx+ ti 1)))
+              (mk1 (fxshr (fx- (sad-argb t1 t0) (sad-argb p0 t0)) 60))
+              (pr1 (fxxor t1 (fxand (fxxor p0 t1) mk1)))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) pr1)))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m11! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w p1 t1)))
+      ((fx< i end)
+       (let* ((top (i32-vec-ref buf (fx- i w)))
+              (mk (fxshr (fx- (sad-argb top tl) (sad-argb l tl)) 60))
+              (pr (fxxor top (fxand (fxxor l top) mk)))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
+         (pred-m11! (i32-vec-set buf i px) (fx+ i 1) end w px top)))
+      (t buf)))
 
-  ;; Mode 12 (ClampAddSubtractFull(L, T, TL)) over tile span [i, end), carrying L and TL in registers.
+  ;; Mode 12 (ClampAddSubtractFull(L, T, TL)) over tile span [i, end), branchless 2x2-lane SWAR (2x unrolled + tail).
   (def- pred-m12! ((buf !i32-vec) (i i64) (end i64) (w i64) (l i64) (tl i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((top (i32-vec-ref buf (fx- i w)))
-             (pr (mix-full l top tl))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m12! (i32-vec-set buf i px) (fx+ i 1) end w px top))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((ti (fx- i w))
+              (t0 (i32-vec-ref buf ti))
+              (p0 (add-mix-full (i32-vec-ref buf i) l t0 tl))
+              (t1 (i32-vec-ref buf (fx+ ti 1)))
+              (p1 (add-mix-full (i32-vec-ref buf (fx+ i 1)) p0 t1 t0))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m12! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w p1 t1)))
+      ((fx< i end)
+       (let* ((top (i32-vec-ref buf (fx- i w)))
+              (px (add-mix-full (i32-vec-ref buf i) l top tl)))
+         (pred-m12! (i32-vec-set buf i px) (fx+ i 1) end w px top)))
+      (t buf)))
 
-  ;; Mode 13 (ClampAddSubtractHalf(avg(L, T), TL)) over tile span [i, end), carrying L and TL in registers.
+  ;; Mode 13 (ClampAddSubtractHalf(avg(L, T), TL)) over tile span [i, end), carrying L and TL (2x unrolled + tail).
   (def- pred-m13! ((buf !i32-vec) (i i64) (end i64) (w i64) (l i64) (tl i64)) -> !i32-vec
-    (if (fx>= i end) buf
-      (let* ((top (i32-vec-ref buf (fx- i w)))
-             (pr (mix-half (avg-argb l top) tl))
-             (px (s32-argb (add-argb (i32-vec-ref buf i) pr))))
-        (pred-m13! (i32-vec-set buf i px) (fx+ i 1) end w px top))))
+    (cond
+      ((fx<= (fx+ i 2) end)
+       (let* ((ti (fx- i w))
+              (t0 (i32-vec-ref buf ti))
+              (p0 (s32-argb (add-argb (i32-vec-ref buf i) (mix-half (avg-argb l t0) tl))))
+              (t1 (i32-vec-ref buf (fx+ ti 1)))
+              (p1 (s32-argb (add-argb (i32-vec-ref buf (fx+ i 1)) (mix-half (avg-argb p0 t1) t0))))
+              ((b1 !i32-vec) (i32-vec-set buf i p0)))
+         (pred-m13! (i32-vec-set b1 (fx+ i 1) p1) (fx+ i 2) end w p1 t1)))
+      ((fx< i end)
+       (let* ((top (i32-vec-ref buf (fx- i w)))
+              (px (s32-argb (add-argb (i32-vec-ref buf i) (mix-half (avg-argb l top) tl)))))
+         (pred-m13! (i32-vec-set buf i px) (fx+ i 1) end w px top)))
+      (t buf)))
 
   ;; Dispatches constant tile predictor mode once per horizontal tile run [i0, i1).
   (def- pred-tile-run! ((buf !i32-vec) (mode i64) (i0 i64) (i1 i64) (w i64)) -> !i32-vec
@@ -293,18 +448,31 @@
   ;; In-place tile-hoisted, division-free inverse cross-color transform (RFC 9649 Section 3.5.2)
   ;; ---------------------------------------------------------------------------
 
-  ;; Applies hoisted signed 8-bit multipliers (g2r, g2b, r2b) across tile span [i, end) via arithmetic fxshr 5.
-  ;; Preserves sign-extended alpha & green bits directly via (fxand v -16711936) without s32-argb conversion.
+  ;; Inline cross-color pixel update preserving sign-extended alpha & green bits directly.
+  (defmacro color-px (v g2r g2b r2b)
+    `(let* ((__v ,v)
+            (__gs (s8-inl (fxand (fxshr __v 8) 255)))
+            (__r (fxand (fx+ (fxand (fxshr __v 16) 255) (fxshr (fx* ,g2r __gs) 5)) 255))
+            (__rs (s8-inl __r))
+            (__b (fxand (fx+ (fxand __v 255) (fx+ (fxshr (fx* ,g2b __gs) 5) (fxshr (fx* ,r2b __rs) 5))) 255)))
+       (fxor (fxand __v -16711936) (fxor (fxshl __r 16) __b))))
+
+  ;; Applies hoisted signed 8-bit multipliers (g2r, g2b, r2b) across tile span [i, end): 4x unrolled + tail.
   (def- color-tile-run! ((buf !i32-vec) (i i64) (end i64) (g2r i64) (g2b i64) (r2b i64)) -> !i32-vec
-    (if (fx>= i end)
-      buf
-      (let* ((v (i32-vec-ref buf i))
-             (gs (s8-inl (fxand (fxshr v 8) 255)))
-             (r (fxand (fx+ (fxand (fxshr v 16) 255) (fxshr (fx* g2r gs) 5)) 255))
-             (rs (s8-inl r))
-             (b (fxand (fx+ (fxand v 255) (fx+ (fxshr (fx* g2b gs) 5) (fxshr (fx* r2b rs) 5))) 255))
-             (px (fxor (fxand v -16711936) (fxor (fxshl r 16) b))))
-        (color-tile-run! (i32-vec-set buf i px) (fx+ i 1) end g2r g2b r2b))))
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((p0 (color-px (i32-vec-ref buf i) g2r g2b r2b))
+              (p1 (color-px (i32-vec-ref buf (fx+ i 1)) g2r g2b r2b))
+              (p2 (color-px (i32-vec-ref buf (fx+ i 2)) g2r g2b r2b))
+              (p3 (color-px (i32-vec-ref buf (fx+ i 3)) g2r g2b r2b))
+              ((b1 !i32-vec) (i32-vec-set buf i p0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) p1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) p2)))
+         (color-tile-run! (i32-vec-set b3 (fx+ i 3) p3) (fx+ i 4) end g2r g2b r2b)))
+      ((fx< i end)
+       (let ((px (color-px (i32-vec-ref buf i) g2r g2b r2b)))
+         (color-tile-run! (i32-vec-set buf i px) (fx+ i 1) end g2r g2b r2b)))
+      (t buf)))
 
   ;; Walks horizontal tiles tx = 0..tw-1 on one row, unpacking (g2r, g2b, r2b) once per tile (skips identity tiles).
   (def- color-row-tiles! ((buf !i32-vec) (tab i32-vec) (trow i64) (rbase i64) (w i64)
@@ -330,28 +498,25 @@
       (let (((b1 !i32-vec) (color-row-tiles! buf tab (fx* (fxshr y shift) tw) (fx* y w) w shift 0 tw)))
         (undo-color! b1 tab w height shift tw (fx+ y 1)))))
 
-  ;; Adds green back to red and blue in place over buf[0..n): 2x unrolled + scalar tail.
+  ;; Adds green back to red and blue in place over buf[0..n): 4x unrolled, branchless sign-preserving.
   (def- undo-green! ((buf !i32-vec) (i i64) (n i64)) -> !i32-vec
     (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((v0 (i32-vec-ref buf i))
-              (g0 (fxand (fxshr v0 8) 255))
-              (rb0 (fxand (fx+ (fxand v0 16711935) (fxor (fxshl g0 16) g0)) 16711935))
-              (a0 (fxor rb0 (fxand v0 4278255360)))
-              (s0 (if (fx>= a0 2147483648) (fx- a0 4294967296) a0))
-              (v1 (i32-vec-ref buf (fx+ i 1)))
-              (g1 (fxand (fxshr v1 8) 255))
-              (rb1 (fxand (fx+ (fxand v1 16711935) (fxor (fxshl g1 16) g1)) 16711935))
-              (a1 (fxor rb1 (fxand v1 4278255360)))
-              (s1 (if (fx>= a1 2147483648) (fx- a1 4294967296) a1))
-              ((b1 !i32-vec) (i32-vec-set buf i s0)))
-         (undo-green! (i32-vec-set b1 (fx+ i 1) s1) (fx+ i 2) n)))
+      ((fx<= (fx+ i 4) n)
+       (let* ((v0 (i32-vec-ref buf i)) (g0 (fxand (fxshr v0 8) 255))
+              (s0 (fxor (fxand (fx+ (fxand v0 16711935) (fxor (fxshl g0 16) g0)) 16711935) (fxand v0 -16711936)))
+              (v1 (i32-vec-ref buf (fx+ i 1))) (g1 (fxand (fxshr v1 8) 255))
+              (s1 (fxor (fxand (fx+ (fxand v1 16711935) (fxor (fxshl g1 16) g1)) 16711935) (fxand v1 -16711936)))
+              (v2 (i32-vec-ref buf (fx+ i 2))) (g2 (fxand (fxshr v2 8) 255))
+              (s2 (fxor (fxand (fx+ (fxand v2 16711935) (fxor (fxshl g2 16) g2)) 16711935) (fxand v2 -16711936)))
+              (v3 (i32-vec-ref buf (fx+ i 3))) (g3 (fxand (fxshr v3 8) 255))
+              (s3 (fxor (fxand (fx+ (fxand v3 16711935) (fxor (fxshl g3 16) g3)) 16711935) (fxand v3 -16711936)))
+              ((b1 !i32-vec) (i32-vec-set buf i s0))
+              ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) s1))
+              ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) s2)))
+         (undo-green! (i32-vec-set b3 (fx+ i 3) s3) (fx+ i 4) n)))
       ((fx< i n)
-       (let* ((v (i32-vec-ref buf i))
-              (g (fxand (fxshr v 8) 255))
-              (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
-              (a (fxor rb (fxand v 4278255360)))
-              (s (if (fx>= a 2147483648) (fx- a 4294967296) a)))
+       (let* ((v (i32-vec-ref buf i)) (g (fxand (fxshr v 8) 255))
+              (s (fxor (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935) (fxand v -16711936))))
          (undo-green! (i32-vec-set buf i s) (fx+ i 1) n)))
       (t buf)))
 
@@ -372,7 +537,34 @@
              (unbundle-expand! buf tab n w tw shift bpp (fx- (fxshl 1 shift) 1) (fx- (fxshl 1 bpp) 1)
                                0 0 0 (i32-vec-make n 0)))))))
 
+  ;; Fused row-by-row inverse cross-color + predictor (keeps each 7.6 KB row hot in L1d cache across both passes).
+  (def- undo-color-pred-rows! ((buf !i32-vec) (ctab i32-vec) (csh i64) (ctw i64)
+                               (ptab i32-vec) (psh i64) (ptw i64) (w i64) (height i64) (y i64)) -> !i32-vec
+    (if (fx>= y height)
+      buf
+      (let* ((rbase (fx* y w))
+             ((bc !i32-vec) (color-row-tiles! buf ctab (fx* (fxshr y csh) ctw) rbase w csh 0 ctw))
+             (p0 (s32-argb (add-argb (i32-vec-ref bc rbase) (i32-vec-ref bc (fx- rbase w)))))
+             ((b0 !i32-vec) (i32-vec-set bc rbase p0))
+             ((b1 !i32-vec)
+              (if (fx> w 1)
+                (pred-row-tiles! b0 ptab (fx* (fxshr y psh) ptw) rbase w psh 0 ptw)
+                b0)))
+        (undo-color-pred-rows! b1 ctab csh ctw ptab psh ptw w height (fx+ y 1)))))
+
+  ;; Top-level fused inverse cross-color -> predictor (identical semantics to undo-color! followed by undo-predict!).
+  (def- undo-color-pred! ((buf !i32-vec) (ctr Transform) (ptr Transform) (height i64)) -> !i32-vec
+    (let* ((w (transform-width ptr))
+           (csh (transform-shift ctr)) (ctw (p/ceil-shift w csh)) (ctab (transform-aux ctr))
+           (psh (transform-shift ptr)) (ptw (p/ceil-shift w psh)) (ptab (transform-aux ptr))
+           ((bc0 !i32-vec) (color-row-tiles! buf ctab 0 0 w csh 0 ctw))
+           (p0 (s32-argb (add-argb (i32-vec-ref bc0 0) 4278190080)))
+           ((b0 !i32-vec) (i32-vec-set bc0 0 p0))
+           ((b1 !i32-vec) (if (fx> w 1) (pred-m1! b0 1 w p0) b0)))
+      (if (fx> height 1) (undo-color-pred-rows! b1 ctab csh ctw ptab psh ptw w height 1) b1)))
+
   ;; Reverses transforms in place on affine !i32-vec; defers final subtract-green or unbundled palette when defer-last? is true.
+  ;; Fuses adjacent color -> predictor transforms row-by-row to eliminate a full-frame DRAM round-trip.
   (def- inverses! ((buf !i32-vec) (trs (list Transform)) (height i64) (defer-last? bool)) -> RgbaReady
     (cond
       ((null trs) (make-rgbaready buf nil (i32-vec-make 0 0)))
@@ -380,6 +572,10 @@
        (make-rgbaready buf t (i32-vec-make 0 0)))
       ((and defer-last? (null (cdr trs)) (fx= (transform-kind (car trs)) 3) (fx= (transform-shift (car trs)) 0))
        (make-rgbaready buf nil (transform-aux (car trs))))
+      ((and (not (null (cdr trs)))
+            (fx= (transform-kind (car trs)) 1)
+            (fx= (transform-kind (car (cdr trs))) 0))
+       (inverses! (undo-color-pred! buf (car trs) (car (cdr trs)) height) (cdr (cdr trs)) height defer-last?))
       (t (inverses! (undo! buf (car trs) height) (cdr trs) height defer-last?))))
 
   ;; Copies the first n entries of src into a fresh exact-length affine !i32-vec when public callers expect len == n.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 110 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -6607,21 +6607,114 @@ fn xa_be_wasm_root_fns(fns: Val, dm: Val, acc: Val) -> Val {
     }
 }
 
-/// True when every symbol in `ks` is either in `own-alias`, a non-allocating `rt_wasm_*` stub, or a static runtime data cell.
+/// True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
+/// zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
+// local
+fn xa_be_wasm_fast_builtin_p(s: Val) -> Val {
+    (
+        (s == "rt_wasm_memory_size") ||
+        (
+            (s == "rt_wasm_memory_grow") ||
+            (
+                (s == "rt_wasm_host_write") ||
+                (
+                    (s == "rt_wasm_host_read") ||
+                    (
+                        (s == "rt_wasm_host_exit") ||
+                        (
+                            (s == "rt_wasm_clock_ns") ||
+                            (
+                                (s == "rt_wasm_wall_ns") ||
+                                (
+                                    (s == "rt_wasm_stack_trap") ||
+                                    (
+                                        (s == "rt_wasm_oob_trap") ||
+                                        (
+                                            (s == "rt_wasm_sync_memlim") ||
+                                            (
+                                                (s == "rt_wasm_host_return") ||
+                                                (
+                                                    (s == "rt_wasm_reset_state") ||
+                                                    (
+                                                        (s == "rt_wasm_restore_state") ||
+                                                        (
+                                                            (s == "rt_wasm_image_end") ||
+                                                            (
+                                                                (s == "rt_wasm_mmap_base") ||
+                                                                (
+                                                                    (s == "rt_wasm_mm_brk") ||
+                                                                    (
+                                                                        (s == "rt_wasm_mm_free") ||
+                                                                        (
+                                                                            (s == "rt_wasm_ffi_base") ||
+                                                                            (
+                                                                                (s == "rt_wasm_ffi_extent") ||
+                                                                                (
+                                                                                    (s == "rt_wasm_ffi_free_head") ||
+                                                                                    (
+                                                                                        (s == "rt_wasm_ffi_limit") ||
+                                                                                        (
+                                                                                            (s == "rt_wasm_msg_oob") ||
+                                                                                            (
+                                                                                                (s == "rt_wasm_msg_stk") ||
+                                                                                                (
+                                                                                                    (s == "rt_wasm_sp_nl") ||
+                                                                                                    (
+                                                                                                        (s == "rt_wasm_tail_argv") ||
+                                                                                                        (
+                                                                                                            (s == "rt_wasm_scratch_cells") ||
+                                                                                                            (
+                                                                                                                (s == "rt_wasm_static_str_t") ||
+                                                                                                                (
+                                                                                                                    (s == "rt_wasm_static_sym_t") ||
+                                                                                                                    (
+                                                                                                                        (s == "rt_semi_size") ||
+                                                                                                                        (
+                                                                                                                            (s == "rt_hash_seed") ||
+                                                                                                                            (
+                                                                                                                                (s == "rt_val_empty_str") ||
+                                                                                                                                ((s == "rt_str_empty") || ((s == "rt_val_t") || (s == "rt_main_stk_limit")))
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 // local
 fn xa_be_wasm_all_fast_ok_p(ks: Val, own_alias: Val) -> Val {
     if ks.is_none() {
         true
     } else {
         let s = head(ks);
-        if (al_truthy(&(xa_sb_has_p(s, own_alias))) ||
-            al_truthy(&(string_eq_at(s, 0, "rt_wasm_"))) ||
-            (s == "rt_semi_size") ||
-            (s == "rt_hash_seed") ||
-            (s == "rt_val_empty_str") ||
-            (s == "rt_str_empty") ||
-            (s == "rt_val_t") ||
-            (s == "rt_main_stk_limit")) {
+        if (al_truthy(&(xa_sb_has_p(s, own_alias))) || al_truthy(&(xa_be_wasm_fast_builtin_p(s)))) {
             xa_be_wasm_all_fast_ok_p(tail(ks), own_alias)
         } else {
             None

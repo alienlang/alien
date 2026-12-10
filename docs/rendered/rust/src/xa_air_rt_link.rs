@@ -2413,6 +2413,8 @@ fn xa_air_rt_diet_ref_bits_lo(nm: Val, bits: Val) -> Val {
             al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "u8_set"))) ||
             al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "beam_"))) ||
             al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "code_rows"))) ||
+            al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "pread_u8"))) ||
+            al_truthy(&(xa_air_rt_diet_has_sub_p(nm, "mmap_read_u8"))) ||
             (nm == "rt_b_f64_vec_mask_filter") ||
             (nm == "rt_b_i32_vec_mask_range") ||
             (nm == "rt_b_i64_vec_count_distinct_sel") ||
@@ -2910,6 +2912,11 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
         xa_air_rt_in_list_p("rt_b_cli_args", u_both),
         || xa_air_rt_in_list_p("rt_clo_cli_args", u_both)
     );
+    let all_zero_eff = if al_truthy(&(all_zero_p)) {
+        (!(al_truthy(&(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", extra_roots)))))
+    } else {
+        None
+    };
     let a0 = xa_air_rt_standalone_jit_alts();
     let a1 = if al_truthy(&(par_p)) {
         a0
@@ -2964,10 +2971,10 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
     } else {
         None
     };
-    let a3e = xa_air_rt_append_cli_zero_alts(u_both, cmod, cli_main_p, all_zero_p, has_repl_p, scalar_p, cli_args_p, ubits, a3d);
+    let a3e = xa_air_rt_append_cli_zero_alts(u_both, cmod, cli_main_p, all_zero_eff, has_repl_p, scalar_p, cli_args_p, ubits, a3d);
     let no_sym_p = if (!al_truthy(&(par_p))) {
         if (!al_truthy(&(try_p))) {
-            if al_truthy(&((if al_truthy(&(cli_main_p)) { cli_main_p } else { all_zero_p }))) {
+            if al_truthy(&((if al_truthy(&(cli_main_p)) { cli_main_p } else { all_zero_eff }))) {
                 (
                     (!cmod.is_none()) &&
                     (xa_cmod_xcmsymord(cmod).is_none() && (!al_truthy(&(xa_air_rt_refs_use_sym_p(u_both)))))
@@ -3005,7 +3012,7 @@ pub fn xa_air_rt_compact_elf_alts_ext(u_refs: Val, u_all: Val, extra_roots: Val,
             (!al_truthy(&(par_p))) &&
             (!al_truthy(&(try_p))) &&
             al_truthy(&(scalar_p)) &&
-            (al_truthy(&(cli_main_p)) || al_truthy(&(all_zero_p)))) {
+            (al_truthy(&(cli_main_p)) || al_truthy(&(all_zero_eff)))) {
             xa_append_fast(xa_air_rt_cli_min_elf_alts(), a6)
         } else {
             a6

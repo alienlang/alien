@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech" "vision"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -75,6 +75,13 @@
            (list "speech silero vad e2e") (list "speech whisper e2e parity")
            (list "speech aarch64 e2e parity") (list "speech wasm single memory.grow") (list "speech wasm32 e2e")
            (list "speech alien ffi e2e") (list "speech:")))
+    ((equal id "vision")
+     (list (list "vision safetensors reader") (list "vision q8_0 quantizer") (list "vision pillow 11.3.0 goldens") (list "vision resize")
+           (list "vision huggingface inventories") (list "vision packer") (list "vision file-backed packing") (list "vision diff-ops")
+           (list "vision e2e parity") (list "vision standalone profile") (list "vision aarch64 e2e parity")
+           (list "vision weak/strong pruning" "vision wasm32 e2e: no clang" "vision wasm32 e2e: wasm-ld")
+           (list "vision wasm single memory.grow" "vision wasm32 e2e: no clang" "vision wasm32 e2e: wasm-ld") (list "vision wasm32 e2e")
+           (list "vision alien ffi e2e") (list "vision:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -121,6 +128,7 @@
     ((equal id "metal_emu") "tests/ml_mobile/test_metal_emu.aln")
     ((equal id "metal_host") "tests/ml_mobile/test_metal_host.aln")
     ((equal id "speech") "tests/ml_mobile/test_speech.aln")
+    ((equal id "vision") "tests/ml_mobile/test_vision.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.

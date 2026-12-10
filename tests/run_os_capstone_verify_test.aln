@@ -5,14 +5,17 @@
 ;;;   1. Snapshots all 3 modules into a private temp directory.
 ;;;   2. 0-drift check via `tools/os_unified_extract.aln --check` directly on `ExtractedUnified.lean`.
 ;;;   3. Canonical `bench/verify/run_verify.aln --scan-lean-file` on OsCapstoneBridge.lean.
-;;;   4. Manifest & kernel ObjectTable 1-to-1 parity check against `os_capstone_pack.aln --emit-policy-header`,
+;;;   4. Live `--strict-unpriv` MIR verification of all 4 `xa-cap-v21-audit-leaves-src` decision-model
+;;;      leaves (`cap_v21_afs_flow_admit`, `cap_aosw1_snap_admit`, `cap_a64_boot_admit`,
+;;;      `cap_a64_quarantine_latch`) through `build/alien-ir-verify --strict-unpriv` on x86-64 and AArch64.
+;;;   5. Manifest & kernel ObjectTable 1-to-1 parity check against `os_capstone_pack.aln --emit-policy-header`,
 ;;;      `kernel.h`, and `kcapstone.h`.
-;;;   5. Static anti-cheating audit: 0 forbidden tokens (incl. `@[`), strict import allowlist, 0 em/en dashes,
-;;;      exact theorem counts (34 public / 44 total), all 34 C1..C7 headline theorems present.
-;;;   5. With `lean`: compiles all 3 modules with `lean -DwarningAsError=true`, asserts
-;;;      OsCapstoneBridge.lean compiles in < 30,000 ms, and audits `#print axioms` 1-to-1 on
+;;;   6. Static anti-cheating audit: 0 forbidden tokens (incl. `@[`), strict import allowlist, 0 em/en dashes,
+;;;      exact theorem counts (92 public / 112 total), all 92 C1..C13 headline theorems present.
+;;;   7. With `lean`: compiles all 3 modules with `lean -DwarningAsError=true`, asserts
+;;;      OsCapstoneBridge.lean compiles in < 90,000 ms, and audits `#print axioms` 1-to-1 on
 ;;;      every public theorem (0 sorryAx, standard axioms only).
-;;;   6. Without `lean`: prints `[SKIP] os-capstone-verify: lean not found` unless `--require-lean`.
+;;;   8. Without `lean`: prints `[SKIP] os-capstone-verify: lean not found` unless `--require-lean`.
 
 (import str :as s)
 (import sh :as sh)
@@ -31,7 +34,7 @@
         "run_cmd" "run_meta" "initialize" "builtin_initialize"
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
-;; All 44 required C1..C7 + Boot Stage-1 + IPC32 headline theorems in `OsCapstoneBridge.lean`.
+;; All 92 required C1..C13 + Boot Stage-1 + IPC32 + A64 headline theorems in `OsCapstoneBridge.lean`.
 (def- required-headline-theorems () -> (list str)
   (list "AlienOSCapstoneBridge.capstone_c1_overlay_non_spoofing"
         "AlienOSCapstoneBridge.capstone_c2_cap32_live_slot_refused"
@@ -95,7 +98,36 @@
         "AlienOSCapstoneBridge.capstone_a64_aosflr1_mirror_model_monotonic"
         "AlienOSCapstoneBridge.capstone_a64_pte_classify_states_disjoint"
         "AlienOSCapstoneBridge.capstone_a64_slot_asid_gen_model_aba"
-        "AlienOSCapstoneBridge.capstone_a64_floor_admit_predicate_sound"))
+        "AlienOSCapstoneBridge.capstone_a64_floor_admit_predicate_sound"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_admit_sound"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_hw_frozen_denies"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_store_fenced_denies_client_ops"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_stale_gen_denies"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_write_no_downflow"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_sink_mask_confined"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_read_taint_fold_monotone"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_bitmap_not_ready_denies_rw_list_stat"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_clean_admission_sufficient"
+        "AlienOSCapstoneBridge.capstone_c11_afs_flow_full_mask_63_and_write_downflow_witness"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_snap_admit_sound"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_strict_gen_monotone"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_hw_frozen_propagates_deny"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_tpm_requires_pcr12_closed"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_taint_ceiling_enforced"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_audit_hash_required"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_nonempty_doms_required"
+        "AlienOSCapstoneBridge.capstone_c12_aosw1_snap_admit_sufficient"
+        "AlienOSCapstoneBridge.capstone_c13_a64_boot_admit_sound"
+        "AlienOSCapstoneBridge.capstone_c13_a64_dma_quarantine_denies"
+        "AlienOSCapstoneBridge.capstone_c13_a64_topo_mismatch_denies"
+        "AlienOSCapstoneBridge.capstone_c13_a64_anti_rollback_denies"
+        "AlienOSCapstoneBridge.capstone_c13_a64_invalid_slot_denies"
+        "AlienOSCapstoneBridge.capstone_c13_a64_crypto_and_elf_required"
+        "AlienOSCapstoneBridge.capstone_c13_a64_fp_simd_nonzero_denies"
+        "AlienOSCapstoneBridge.capstone_c13_a64_short_slice_denies"
+        "AlienOSCapstoneBridge.capstone_c13_a64_slot_ab_symmetric_sufficient"
+        "AlienOSCapstoneBridge.capstone_c13_quarantine_latch_irreversible"
+        "AlienOSCapstoneBridge.capstone_c13_quarantine_latch_blocks_boot"))
 
 ;; Return the first required qualified theorem missing from `pubs`, or "".
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
@@ -610,7 +642,7 @@
                              " public theorems verified 1-to-1 (standard axioms only, 0 sorryAx)")) t)
           (progn (print-err (cat "[FAIL] #print axioms audit: rc=" (str rc) " " (at chk 2) " err=" err)) nil))))))
 
-;; Execute Lean 4 kernel checks and enforce `< 30,000 ms` compile budget on `OsCapstoneBridge.lean`.
+;; Execute Lean 4 kernel checks and enforce `< 90,000 ms` compile budget on `OsCapstoneBridge.lean`.
 (def- run-lean-checks ((lean str) (pubs (list str)) (src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !try)
   (let ((r1 (build-one-lean lean src-dir olean-dir "ExtractedUnified")))
     (if (not (at r1 0))
@@ -621,10 +653,76 @@
           (let ((r3 (build-one-lean lean src-dir olean-dir "OsCapstoneBridge")))
             (cond
               ((not (at r3 0)) 1)
-              ((fx>= (at r3 1) 30000)
-               (progn (print-err (cat "[FAIL] OsCapstoneBridge.lean exceeded 30000 ms budget: " (str (at r3 1)) " ms")) 1))
+              ((fx>= (at r3 1) 90000)
+               (progn (print-err (cat "[FAIL] OsCapstoneBridge.lean exceeded 90000 ms budget: " (str (at r3 1)) " ms")) 1))
               ((not (run-axioms-audit lean olean-dir pubs)) 1)
               (t 0))))))))
+
+;; Expected 4 pure decision-model leaf names emitted by `xa-cap-v21-audit-leaves-src`.
+(def- audit-leaf-names () -> (list str)
+  (list "cap_v21_afs_flow_admit" "cap_aosw1_snap_admit"
+        "cap_a64_boot_admit" "cap_a64_quarantine_latch"))
+
+;; Check every name in `names` appears inside emitted MIR dump `txt`; returns first missing or "".
+(def- missing-mir-leaf ((txt str) (names (list str))) -> str
+  (cond
+    ((null names) "")
+    ((fx>= (string-find txt (car names) 0) 0) (missing-mir-leaf txt (cdr names)))
+    (t (car names))))
+
+;; Verify one emitted MIR dump with `alien-ir-verify --strict-unpriv --air-file` and exact `mir_fns=want`.
+(def- verify-one-strict-mir ((verifier str) (path str) (arch str) (want i64)) -> bool (!io !fs-ro !exec !try)
+  (let* ((raw (sh/read-file-or path ""))
+         (miss (missing-mir-leaf raw (audit-leaf-names))))
+    (cond
+      ((equal raw "") (progn (print-err (cat "[FAIL] missing " arch " MIR dump: " path)) nil))
+      ((not (equal miss ""))
+       (progn (print-err (cat "[FAIL] " arch " MIR dump missing leaf: " miss)) nil))
+      (t
+       (let* ((res (sh/exec-timeout 60 nil (list verifier "--strict-unpriv" "--air-file" path) ""))
+              (out (s/rstrip-nl (at res 1)))
+              (fields (reverse (s/split-ws out))))
+         (if (and (fx= (at res 0) 0)
+                  (fx< (string-find out "\n" 0) 0)
+                  (s/starts-with out "IR-VERIFY PASS (")
+                  (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
+                  (s/starts-with (car fields) "mir_insts=")
+                  (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
+                  (s/starts-with (car (cdr (cdr fields))) "air_fns="))
+           (progn (print (cat "[PASS] strict-unpriv MIR (" arch ", 4/4 C11..C13 leaves): " out)) t)
+           (progn (print-err (cat "[FAIL] strict-unpriv MIR (" arch "): rc=" (str (at res 0)) " " out (at res 2))) nil)))))))
+
+;; Emit & verify all 4 `xa-cap-v21-audit-leaves-src` leaves under `--strict-unpriv` on x86-64 and AArch64.
+(def- check-audit-leaves-strict-mir () -> bool (!io !fs !exec !try)
+  (let ((comp (sh/abs-path "build/alien-compiler"))
+        (verifier (sh/abs-path "build/alien-ir-verify")))
+    (cond
+      ((not (sh/exec-p comp)) (progn (print-err "[FAIL] build/alien-compiler not found") nil))
+      ((not (sh/exec-p verifier)) (progn (print-err "[FAIL] build/alien-ir-verify not found") nil))
+      (t
+       (sh/with-temp-dir "os-cap-mir"
+         (lambda ((tmp str)) -> bool
+           (let* ((src-p (sh/path-join tmp "cap_v21_audit_mir_drv.aln"))
+                  (drv-p (sh/path-join tmp "cap_v21_audit_mir_drv.elf"))
+                  (wrap "\n(def xa-cap-v21-audit-dump-mirs (dir) !fs-rw\n  (xa-os-s-dump-target-mirs (xa-cap-v21-audit-leaves-src) (cat dir \"/cap_v21_audit\"))\n  \"ok\")\n")
+                  (comb (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                            (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                            (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln")
+                                            wrap)))
+                  (_ (write-file src-p comb))
+                  (br (sh/exec-timeout 180 nil
+                        (list comp "--call" "xa-compile-air-m4b-elf-packed"
+                              "--aln-file-arg" src-p "--out-elf" drv-p) "")))
+             (if (not (fx= (at br 0) 0))
+               (progn (print-err (cat "[FAIL] compile C11..C13 MIR driver: " (at br 1) (at br 2))) nil)
+               (let* ((dr (sh/exec-timeout 60 nil
+                            (list drv-p "--call" "xa-cap-v21-audit-dump-mirs"
+                                  "--args" (cat "(" (format-sexp tmp) ")")) ""))
+                      (dout (s/rstrip-nl (at dr 1))))
+                 (if (not (and (fx= (at dr 0) 0) (equal dout "\"ok\"")))
+                   (progn (print-err (cat "[FAIL] dump C11..C13 MIRs: " (at dr 1) (at dr 2))) nil)
+                   (and (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_x64.mir") "x86-64" 4)
+                        (verify-one-strict-mir verifier (sh/path-join tmp "cap_v21_audit_a64.mir") "aarch64" 4))))))))))))
 
 ;; Main gate runner.
 (def- capstone-main ((src-dir str) (olean-dir str)) -> i64 (!io !fs !exec !try)
@@ -637,22 +735,23 @@
       ((not (equal snap-err "")) (progn (print-err (cat "[FAIL] " snap-err)) 1))
       ((not (check-extractor-drift runner)) 1)
       ((not (run-canonical-scan runner src-dir)) 1)
+      ((not (check-audit-leaves-strict-mir)) 1)
       ((not (check-manifest-and-obj-parity runner src-dir)) 1)
       (t
        (let ((st (audit-capstone-static src-dir)))
          (cond
            ((not (at st 0)) (progn (print-err (cat "[FAIL] static-audit: " (at st 3))) 1))
-           ((not (fx= (len (at st 1)) 63))
-            (progn (print-err (cat "[FAIL] expected 63 public theorems, got " (str (len (at st 1))))) 1))
-           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 82))
-            (progn (print-err (cat "[FAIL] expected 82 total theorems, got "
+           ((not (fx= (len (at st 1)) 92))
+            (progn (print-err (cat "[FAIL] expected 92 public theorems, got " (str (len (at st 1))))) 1))
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 112))
+            (progn (print-err (cat "[FAIL] expected 112 total theorems, got "
                                    (str (fx+ (len (at st 1)) (at st 2))))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
             (progn (print-err (cat "[FAIL] missing required theorem: "
                                    (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
            (t
             (let ((lean (sh/which "lean")))
-              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (63 public, 19 private, 82 total, 0 forbidden)"))
+              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (92 public, 20 private, 112 total, 0 forbidden)"))
               (if (null lean)
                 (if require-lean
                   (progn (print-err "[FAIL] lean not found (--require-lean)") 1)

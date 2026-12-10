@@ -4793,7 +4793,7 @@ func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
 	if (alLen(candMap) == 0) {
 		return funcs
 	} else {
-		devirtFns := xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, nil, nil)
+		devirtFns := xaAirOptParTcDevirtFns(funcs, funcs, candMap)
 		candMap2 := func() any { if alEq(devirtFns, funcs) { return candMap }; return xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap) }()
 		fixM1 := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap2), candMap2)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, nil)) }; return map[any]any{} }()
 		pass1 := xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, nil, nil)
@@ -4801,7 +4801,7 @@ func xaAirOptHInlineLocalFns(funcs any, dataKinds any) any {
 			return pass1
 		} else {
 			candP1 := xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
-			devirt2 := func() any { if (alLen(candP1) == 0) { return pass1 }; return xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, nil, nil) }()
+			devirt2 := func() any { if (alLen(candP1) == 0) { return pass1 }; return xaAirOptParTcDevirtFns(pass1, pass1, candP1) }()
 			candMap3 := func() any { if alEq(devirt2, pass1) { return candP1 }; return xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1) }()
 			fixM2 := func() any { if alTruthy(xaAirOptHMvCandsP(mapKeys(candMap3), candMap3)) { return xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, nil)) }; return map[any]any{} }()
 			if (alLen(candMap3) == 0) {
@@ -5084,7 +5084,7 @@ func xaAirOptHKnownCloLocal(funcs any) any {
 	if (alLen(targets) == 0) {
 		return funcs
 	} else {
-		return xaAirOptHKnownCloFns(funcs, targets, nil)
+		return xaAirOptParKnownCloFns(funcs, targets)
 	}
 }
 
@@ -5335,26 +5335,11 @@ func xaAirOptHModOpts(hmod any, noInlineP any) any {
 	} else {
 		kinds := xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), map[any]any{})
 		literals := alGet(kinds, alSym("literal-vecs"))
+		dk := xaAirH2lBuildDataKinds(xaAirModData(hmod), map[any]any{})
 		hmod1 := func() any { if alTruthy(noInlineP) { return hmod }; return xaAirOptHInlineMod(hmod) }()
-		fns1 := xaAirOptHFnsLoop(
-			xaAirModFuncs(hmod1),
-			literals,
-			xaAirH2lBuildDataKinds(xaAirModData(hmod1), map[any]any{}),
-			nil,
-		)
+		fns1 := xaAirOptParHFns(xaAirModFuncs(hmod1), literals, dk)
 		hmod2 := func() any { if alTruthy(noInlineP) { return hmod1 }; return xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1))) }()
-		fns2 := func() any {
-			if alTruthy(noInlineP) {
-				return fns1
-			} else {
-				return xaAirOptHFnsLoop(
-					xaAirModFuncs(hmod2),
-					literals,
-					xaAirH2lBuildDataKinds(xaAirModData(hmod2), map[any]any{}),
-					nil,
-				)
-			}
-		}()
+		fns2 := func() any { if alTruthy(noInlineP) { return fns1 }; return xaAirOptParHFns(xaAirModFuncs(hmod2), literals, dk) }()
 		privP := xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged")
 		fns := xaAirLFixEffectsOpts(fns2, privP)
 		return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)))

@@ -7,6 +7,22 @@
 .globl a64_copy_from_user_safe
 .globl a64_enter_el0
 .globl a64_idle_el1_trampoline
+.globl a64_el1_psci_system_off
+.globl a64_el1_wfe_halt
+
+/* Select per-CPU 16 KiB EL1 stack: sp = __el1_stacks_base + ((tpidr_el1 & 3) + 1) * 16384.
+ * Fails closed if cpu_id >= A64_MAX_CPUS (4). Uses only reg_base and reg_id. */
+.macro LOAD_PERCPU_EL1_SP reg_base, reg_id
+  mrs   \reg_id, tpidr_el1
+  cmp   \reg_id, #4
+  b.hs  .Lhalt_no_pan
+  and   \reg_id, \reg_id, #3
+  add   \reg_id, \reg_id, #1
+  adrp  \reg_base, __el1_stacks_base
+  add   \reg_base, \reg_base, :lo12:__el1_stacks_base
+  add   \reg_base, \reg_base, \reg_id, lsl #14
+  mov   sp, \reg_base
+.endm
 
 _start:
   /* Preserve x0 = dtb_pa in callee-saved x19 across early MMU bring-up */
@@ -99,6 +115,18 @@ _start:
   add   x10, x10, #1
   b     .Ll2_ram_link_loop
 .Ll2_ram_link_done:
+
+  /* Map single 4 KiB page A64_BOOT_INFO_GPA (0x43fff000 = L2_ram[31] -> L3[511]) as EL1 RO / PXN / UXN */
+  adrp  x11, g_boot_kern_l3_bootinfo
+  add   x11, x11, :lo12:g_boot_kern_l3_bootinfo
+  orr   x12, x11, #3
+  str   x12, [x9, #(31 * 8)]
+  movz  x13, #0x0783
+  movk  x13, #0x0060, lsl #48 /* EL1 RO/NX: AP=EL1_RO, PXN=1, UXN=1, SH=IS, AF=1, Attr0 */
+  movz  x12, #0xf000
+  movk  x12, #0x43ff, lsl #16 /* PA 0x43fff000, strictly disjoint from kernel RAM & DMA 0x44000000 */
+  orr   x12, x12, x13
+  str   x12, [x11, #(511 * 8)]
 
   /* Map L2_ram[32..33] (0x44000000..0x443fffff): Normal NC DMA (Attr2), OS, AF, EL1 RW, UXN|PXN */
   movz  x13, #0x0609
@@ -206,16 +234,20 @@ _start:
   dsb   ish
   isb
 
-  /* Re-assert PSTATE.PAN = 1 and install high-half EL1 exception vectors & stack */
+  /* Re-assert PSTATE.PAN = 1, install high-half EL1 exception vectors, bind tpidr_el1 & per-CPU EL1 stack */
   msr   pan, #1
   adrp  x9, a64_vectors
   add   x9, x9, :lo12:a64_vectors
   msr   vbar_el1, x9
   isb
 
-  adrp  x9, __el1_stack_top
-  add   x9, x9, :lo12:__el1_stack_top
-  mov   sp, x9
+  mrs   x10, mpidr_el1
+  and   x10, x10, #0xff
+  cmp   x10, #4
+  b.hs  .Lhalt_no_pan
+  msr   tpidr_el1, x10
+  isb
+  LOAD_PERCPU_EL1_SP x9, x10
 
   mov   x0, x19
   mov   x19, xzr
@@ -406,29 +438,54 @@ a64_vectors:
   add   sp, sp, #192
   eret
 
-/* EL1 synchronous fault: redirect faulting a64_copy_from_user_safe load to .Lcfu_fault, else halt */
+/* EL1 synchronous fault: redirect faulting a64_copy_from_user_safe load to .Lcfu_fault,
+ * else mark HEALTH_DEGRADED + record (esr, far, elr) via a64_el1_fatal_fault and halt via PSCI SYSTEM_OFF. */
 .Lel1_sync_fault:
   stp   x9, x10, [sp, #-16]!
   mrs   x9, elr_el1
   adrp  x10, .Lcfu_load_inst
   add   x10, x10, :lo12:.Lcfu_load_inst
   cmp   x9, x10
-  b.ne  .Lel1_sync_halt
+  b.ne  .Lel1_sync_fatal
   adrp  x10, .Lcfu_fault
   add   x10, x10, :lo12:.Lcfu_fault
   msr   elr_el1, x10
   ldp   x9, x10, [sp], #16
   eret
-.Lel1_sync_halt:
+.Lel1_sync_fatal:
   ldp   x9, x10, [sp], #16
+  msr   daifset, #0xf
+  msr   pan, #1
+  /* Switch to clean, 16-byte aligned per-CPU EL1 stack (clamped to cpu 0..3) before entering C handler */
+  mrs   x10, tpidr_el1
+  and   x10, x10, #3
+  add   x10, x10, #1
+  adrp  x9, __el1_stacks_base
+  add   x9, x9, :lo12:__el1_stacks_base
+  add   x9, x9, x10, lsl #14
+  mov   sp, x9
+  mrs   x0, esr_el1
+  mrs   x1, far_el1
+  mrs   x2, elr_el1
+  bl    a64_el1_fatal_fault
+  b     a64_el1_wfe_halt
+a64_el1_psci_system_off:
+  /* PSCI 0.2+ SYSTEM_OFF (0x84000008) over HVC #0, followed by deterministic WFE halt */
+  movz  x0, #0x0008
+  movk  x0, #0x8400, lsl #16
+  hvc   #0
+a64_el1_wfe_halt:
 .Lel1_sync_spin:
   wfe
   b     .Lel1_sync_spin
 
 /* Bounds-checked, PAN-safe EL0 byte copy using unprivileged ldtrb with EL1 fault fixup:
- * int64_t a64_copy_from_user_safe(void *dst, const void *usrc, uint64_t n) */
+ * int64_t a64_copy_from_user_safe(void *dst, const void *usrc, uint64_t n)
+ * Zeroes [orig_dst, orig_dst + orig_n) on any bounds check or mid-copy load fault (L1). */
 a64_copy_from_user_safe:
   cbz   x2, .Lcfu_ok
+  mov   x6, x0
+  mov   x7, x2
   /* Enforce [usrc, usrc + n) subset of [A64_U_LO=0x00400000, A64_U_HI=0x00600000) without overflow */
   movz  x4, #0x0040, lsl #16
   cmp   x1, x4
@@ -451,26 +508,29 @@ a64_copy_from_user_safe:
   mov   x0, #0
   ret
 .Lcfu_fault:
+  cbz   x6, .Lcfu_fault_done
+  cbz   x7, .Lcfu_fault_done
+.Lcfu_zero_loop:
+  strb  wzr, [x6], #1
+  subs  x7, x7, #1
+  b.ne  .Lcfu_zero_loop
+.Lcfu_fault_done:
   msr   pan, #1
   mov   x0, #-14 /* AOS_EFAULT */
   ret
 
-/* Clean EL1 idle entry trampoline (L1+L2): resets EL1 SP to __el1_stack_top, asserts PSTATE.PAN=1,
- * and branches cleanly into a64_idle_el1 with zero leftover exception stack frames. */
+/* Clean EL1 idle entry trampoline (L1+L2+H3): resets EL1 SP to this CPU's dedicated 16 KiB stack,
+ * asserts PSTATE.PAN=1, and branches cleanly into a64_idle_el1 with zero leftover exception frames. */
 a64_idle_el1_trampoline:
   msr   pan, #1
-  adrp  x9, __el1_stack_top
-  add   x9, x9, :lo12:__el1_stack_top
-  mov   sp, x9
+  LOAD_PERCPU_EL1_SP x9, x10
   b     a64_idle_el1
 
 /* Clean EL1 -> EL0 domain entry (void a64_enter_el0(uint64_t entry_va, uint64_t sp_el0)).
- * Resets EL1 SP to __el1_stack_top (L2), sets ELR_EL1 = entry_va, SP_EL0 = sp_el0,
+ * Resets EL1 SP to this CPU's dedicated 16 KiB stack (L2+H3), sets ELR_EL1 = entry_va, SP_EL0 = sp_el0,
  * SPSR_EL1 = 0 (EL0t, DAIF=0), zeroes all GPRs including X3 = 0 (AOS_HW_FP = 0), and executes ERET. */
 a64_enter_el0:
-  adrp  x9, __el1_stack_top
-  add   x9, x9, :lo12:__el1_stack_top
-  mov   sp, x9
+  LOAD_PERCPU_EL1_SP x9, x10
   msr   elr_el1, x0
   msr   sp_el0, x1
   msr   spsr_el1, xzr
@@ -524,6 +584,9 @@ g_boot_kern_l2_ram:
 .balign 4096
 g_boot_kern_l3:
   .space 32768
+.balign 4096
+g_boot_kern_l3_bootinfo:
+  .space 4096
 .balign 4096
 g_boot_id_l0:
   .space 4096

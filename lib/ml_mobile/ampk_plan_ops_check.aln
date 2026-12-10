@@ -85,7 +85,8 @@
                  (let ((fft (max2 (ad/meta32 p 152) 400)) (cch (max2 (ad/meta32 p 44) (ad/meta32 p 148))))
                    (max2 n1 (max2 (fx* 4 fft) (fx* 12 cch))))
                  n1))
-           (n3 (if (fx= kind 3) (vad-conv-scratch p 0 (max2 n2 (fx* 4 (max2 (ad/meta32 p 104) 256)))) n2)))
+           (n2v (if (fx= kind 4) (max2 n2 (fx* 12 (fx* (ad/meta32 p 156) (ad/meta32 p 156)))) n2))
+           (n3 (if (fx= kind 3) (vad-conv-scratch p 0 (max2 n2v (fx* 4 (max2 (ad/meta32 p 104) 256)))) n2v)))
       (ad/align-up n3 64)))
 
   ;; Predicate 6: Region 3 (KV) and Region 4 (scratch) overflow-checked fit.
@@ -489,7 +490,8 @@
              (let ((base (list (make-slotspec (op-v pl o 0) 1 0 1 -1 1 1 (fx* 4 (fx* 3 (fx* im im))) 0)
                                (make-slotspec (op-v pl o 1) 1 1 0 -1 emb emb 0 0)
                                (make-slotspec (op-v pl o 2) 2 0 1 -1 i0 i0 (fx* 4 emb) 0))))
-               (make-opdesc (if bias (append base (list (make-slotspec (op-v pl o 3) 1 1 0 -1 1 1 0 0))) base) 0)))))
+               (make-opdesc (if bias (append base (list (make-slotspec (op-v pl o 3) 1 1 0 -1 1 1 0 0))) base)
+                            (fx* 12 (fx* ps ps)))))))
         ((fx= op 32)
          (if (or (not (fx= fl 0)) (not (fx= n 3)) (not (ints-zero-from pl o 1)) (not (fx= f0 0)) (not (fx= f1 0))
                  (fx< i0 1) (not (fx= (fx+ i0 1) tsrc)) (not (f32-vec-ten-p pl v0 (op-v pl o 1) ts emb)))

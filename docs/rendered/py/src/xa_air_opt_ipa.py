@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1069,17 +1069,20 @@ def xa_air_ipa_spec_hof_loop(fs, orig, st, acc, chg):
 
 # Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 def xa_air_ipa_spec_hof(funcs, data_kinds):
-    fm = xa_air_sroa_fn_map(funcs, {})
-    st = [fm, {}, {}, {}, 0, 0, None]
-    p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None)
-    r1 = head(p1)
-    st1 = tail(p1)
-    if al_eq(r1, funcs):
+    if (not al_truthy(xa_air_opt_par_any_loop_opt_p(funcs))):
         return funcs
     else:
-        fm2 = xa_air_sroa_fn_map(r1, {})
-        st2 = [fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None]
-        return head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+        fm = xa_air_sroa_fn_map(funcs, {})
+        st = [fm, {}, {}, {}, 0, 0, None]
+        p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None)
+        r1 = head(p1)
+        st1 = tail(p1)
+        if al_eq(r1, funcs):
+            return funcs
+        else:
+            fm2 = xa_air_sroa_fn_map(r1, {})
+            st2 = [fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None]
+            return head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
 
 # The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 # same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and
@@ -1116,14 +1119,12 @@ def xa_air_opt_h_inline_insts_site_p(insts, i: int, n: int, cand_map, self):
         return None
     else:
         ins = al_vec_ref(insts, i)
-        args = xa_air_inst_args(ins)
-        if (al_equal(str(xa_air_inst_op(ins)), "call") and
-            pairp(args) and
-            al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
-            al_truthy((
-                lambda cn:
-                    (al_bool((cn in cand_map)) and al_bool((not al_equal(cn, self))))
-            )(str(xa_air_v_op_arg1(head(args)))))):
+        cn = (
+            xa_air_v_callee_name(xa_air_inst_args(ins))
+            if al_equal(str(xa_air_inst_op(ins)), "call")
+            else None
+        )
+        if (stringp(cn) and (cn in cand_map) and (not al_equal(cn, self))):
             return True
         else:
             return xa_air_opt_h_inline_insts_site_p(insts, al_wrap((i + 1)), n, cand_map, self)
@@ -2186,4 +2187,363 @@ def xa_air_opt_l_sbpos_split_cands(rpo, blocks, preds, in_m, out_m, blkidx, info
             )
         )
         return xa_air_opt_l_sbpos_split_cands(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, (cons(b, acc) if al_truthy(ok) else acc))
+
+# Fast check whether any function carries `loop-opt` (avoids building whole-module maps on `-O1` modules).
+def xa_air_opt_par_any_loop_opt_p(fns):
+    if (fns is None):
+        return None
+    elif al_truthy(xa_air_ipa_loop_opt_p(head(fns))):
+        return True
+    else:
+        return xa_air_opt_par_any_loop_opt_p(tail(fns))
+
+# Merge two `(idx . val)` lists sorted strictly ascending by fixnum `car`.
+# local
+def xa_air_opt_par_merge_idx2(a, b, acc):
+    if (a is None):
+        return xa_rev_prepend(acc, b)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    elif (head(head(a)) <= head(head(b))):
+        return xa_air_opt_par_merge_idx2(tail(a), b, cons(head(a), acc))
+    else:
+        return xa_air_opt_par_merge_idx2(a, tail(b), cons(head(b), acc))
+
+# Pairwise merge pass for bottom-up `idx`-ascending merge sort and k-way merge.
+# local
+def xa_air_opt_par_pass_idx(runs, acc):
+    if (runs is None):
+        return reverse(acc)
+    elif (tail(runs) is None):
+        return reverse(cons(head(runs), acc))
+    else:
+        return xa_air_opt_par_pass_idx(tail(tail(runs)), cons(xa_air_opt_par_merge_idx2(head(runs), head(tail(runs)), None), acc))
+
+# Reduce `idx`-ascending lists into one `idx`-ascending list in O(n log k).
+def xa_air_opt_par_merge_runs_idx(runs):
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return xa_air_opt_par_merge_runs_idx(xa_air_opt_par_pass_idx(runs, None))
+
+# Split list into singleton runs for bottom-up `idx`-ascending merge sort.
+# local
+def xa_air_opt_par_singletons(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_par_singletons(tail(xs), cons([head(xs)], acc))
+
+# Stable deterministic sort of `(idx . payload)` pairs ascending by `idx`.
+# local
+def xa_air_opt_par_isort_asc(xs):
+    if ((xs is None) or (tail(xs) is None)):
+        return xs
+    else:
+        return xa_air_opt_par_merge_runs_idx(xa_air_opt_par_singletons(xs, None))
+
+# Sort each LPT bucket of `(idx . item)` pairs ascending by `idx` for O(n log k) ordered merge.
+# local
+def xa_air_opt_par_sort_buckets(buckets, acc):
+    if (buckets is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_par_sort_buckets(tail(buckets), cons(xa_air_opt_par_isort_asc(head(buckets)), acc))
+
+# Partition `(weight . (idx . item))` into up to `nchunks` heaviest-first LPT buckets via `xa-air-lpt-partition`,
+# with each bucket internally sorted ascending by `idx` for O(n log k) order restoration.
+def xa_air_opt_par_lpt_buckets(witems, nchunks: int):
+    return xa_air_opt_par_sort_buckets(xa_air_lpt_partition(witems, nchunks), None)
+
+# Collect `(chg . idx-sorted-pairs)` results from `pmap-vec` vector `res-vec` and return `(any-chg . runs)`.
+# local
+def xa_air_opt_par_collect_res(res_vec, i: int, n: int, chg, runs):
+    if (i >= n):
+        return cons(chg, reverse(runs))
+    else:
+        r = al_vec_ref(res_vec, i)
+        ps = tail(r)
+        return xa_air_opt_par_collect_res(res_vec, al_wrap((i + 1)), n, (chg if al_truthy(chg) else head(r)), (runs if (ps is None) else cons(ps, runs)))
+
+# Merge `pmap-vec` results `res-vec` of `(chg . idx-sorted-pairs)` into `(any-chg . all-sorted-pairs)`.
+def xa_air_opt_par_merge_res(res_vec):
+    c = xa_air_opt_par_collect_res(res_vec, 0, al_len(res_vec), None, None)
+    return cons(head(c), xa_air_opt_par_merge_runs_idx(tail(c)))
+
+# Strip `(idx . fn)` indices from a full `0..n-1` sorted list to recover module function order.
+def xa_air_opt_par_strip_idx(pairs, acc):
+    if (pairs is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_par_strip_idx(tail(pairs), cons(tail(head(pairs)), acc))
+
+# Tag every function in `fns` as `(weight . (idx . fn))` using `xa-air-hfn-weight` and return `(witems count total-weight)`.
+def xa_air_opt_par_tag_all(fns, idx: int, acc, tw: int):
+    if (fns is None):
+        return [reverse(acc), idx, tw]
+    else:
+        fn = head(fns)
+        w = xa_air_hfn_weight(fn)
+        return xa_air_opt_par_tag_all(tail(fns), al_wrap((idx + 1)), cons(cons(w, cons(idx, fn)), acc), al_wrap((tw + w)))
+
+# Pack buckets with shared payload `sh` into a vector of `(bucket . sh)` tasks for `pmap-vec`.
+def xa_air_opt_par_mk_tasks(buckets, sh, acc):
+    if (buckets is None):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_air_opt_par_mk_tasks(tail(buckets), sh, cons(cons(head(buckets), sh), acc))
+
+# Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs.
+# local
+def xa_air_opt_par_h_loop(items, dk, literals, acc, chg):
+    if (items is None):
+        return cons(chg, reverse(acc))
+    else:
+        it = head(items)
+        fn = tail(it)
+        nfn = xa_air_opt_h_fn_dk_lit(fn, dk, literals)
+        return xa_air_opt_par_h_loop(tail(items), dk, literals, cons(cons(head(it), nfn), acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
+
+# `pmap-vec` worker for per-function AIR-H optimization.
+def xa_air_opt_par_h_worker(task):
+    sh = tail(task)
+    return xa_air_opt_par_h_loop(head(task), head(sh), tail(sh), None, None)
+
+# Deterministic LPT parallel AIR-H function optimization with configurable threshold (`min-n`, `min-w`).
+def xa_air_opt_par_h_fns_opts(fns, literals, dk, min_n: int, min_w: int):
+    if (fns is None):
+        return None
+    else:
+        tg = xa_air_opt_par_tag_all(fns, 0, None, 0)
+        n = nth(1, tg)
+        tw = nth(2, tg)
+        if ((n < min_n) or (tw < min_w)):
+            return xa_air_opt_h_fns_loop(fns, literals, dk, None)
+        else:
+            buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None))
+            tasks = xa_air_opt_par_mk_tasks(buckets, cons(dk, literals), None)
+            m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_par_h_worker, tasks))
+            if al_truthy(head(m)):
+                return xa_air_opt_par_strip_idx(tail(m), None)
+            else:
+                return fns
+
+# Deterministic LPT parallel AIR-H per-function pass (sequential below 24 functions or 200 inst weight).
+def xa_air_opt_par_h_fns(fns, literals, dk):
+    return xa_air_opt_par_h_fns_opts(fns, literals, dk, 24, 200)
+
+# Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs.
+# local
+def xa_air_opt_par_l_loop(items, acc, chg):
+    if (items is None):
+        return cons(chg, reverse(acc))
+    else:
+        it = head(items)
+        fn = tail(it)
+        nfn = xa_air_opt_l_fn(fn)
+        return xa_air_opt_par_l_loop(tail(items), cons(cons(head(it), nfn), acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
+
+# `pmap-vec` worker for per-function AIR-L optimization (zero shared IPC payload).
+def xa_air_opt_par_l_worker(bucket):
+    return xa_air_opt_par_l_loop(bucket, None, None)
+
+# Deterministic LPT parallel AIR-L function optimization with configurable threshold (`min-n`, `min-w`).
+def xa_air_opt_par_l_fns_opts(fns, min_n: int, min_w: int):
+    if (fns is None):
+        return None
+    else:
+        tg = xa_air_opt_par_tag_all(fns, 0, None, 0)
+        n = nth(1, tg)
+        tw = nth(2, tg)
+        if ((n < min_n) or (tw < min_w)):
+            return xa_air_opt_l_fns_loop(fns, None)
+        else:
+            buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None))
+            m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_par_l_worker, xa_air_list_to_vec(buckets)))
+            if al_truthy(head(m)):
+                return xa_air_opt_par_strip_idx(tail(m), None)
+            else:
+                return fns
+
+# Deterministic LPT parallel AIR-L per-function pass (sequential below 24 functions or 200 inst weight).
+def xa_air_opt_par_l_fns(fns):
+    return xa_air_opt_par_l_fns_opts(fns, 24, 200)
+
+# Zero-alloc check whether `blocks[b..nb-1]` has any `tailcall`/`tailcall.u` into `cand-map` (excluding `self`).
+# local
+def xa_air_opt_par_has_tc_site_p(blocks, b: int, nb: int, cand_map, self):
+    if (b >= nb):
+        return None
+    else:
+        term = xa_air_blk_term(al_vec_ref(blocks, b))
+        cn = (
+            xa_air_v_callee_name(xa_air_term_args(term))
+            if ((not (term is None)) and
+                al_truthy((lambda op: (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")))(str(xa_air_term_op(term)))))
+            else None
+        )
+        if (stringp(cn) and (not al_equal(cn, self)) and (cn in cand_map)):
+            return True
+        else:
+            return xa_air_opt_par_has_tc_site_p(blocks, al_wrap((b + 1)), nb, cand_map, self)
+
+# Tailcall devirtualization across `fns` skipping functions with no eligible tailcall (zero alloc on misses).
+# local
+def xa_air_opt_par_tcd_fast_loop(fns, orig, cand_map, acc, chg):
+    if (fns is None):
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return orig
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        nfn = (
+            xa_air_opt_h_tc_devirt_fn(fn, cand_map)
+            if al_truthy(xa_air_opt_par_has_tc_site_p(blks, 0, al_len(blks), cand_map, xa_air_fn_name(fn)))
+            else fn
+        )
+        return xa_air_opt_par_tcd_fast_loop(tail(fns), orig, cand_map, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
+
+# Fast sparse tailcall-devirt driver preserving list identity when unchanged.
+def xa_air_opt_par_tc_devirt_fns(fns, orig, cand_map):
+    return xa_air_opt_par_tcd_fast_loop(fns, orig, cand_map, None, None)
+
+# Zero-alloc check whether `insts[i..n-1]` has any `call.clo` or `rt_b_funcall` site.
+# local
+def xa_air_opt_par_has_kclo_insts_p(insts, i: int, n: int):
+    if (i >= n):
+        return None
+    else:
+        ins = al_vec_ref(insts, i)
+        op = xa_air_inst_op(ins)
+        if (al_equal(op, "call.clo") or
+            (al_equal(op, "call.rt") and
+                al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_b_funcall"))):
+            return True
+        else:
+            return xa_air_opt_par_has_kclo_insts_p(insts, al_wrap((i + 1)), n)
+
+# Zero-alloc check whether `blocks[b..nb-1]` has any known-closure or guarded scalar-tail site.
+# local
+def xa_air_opt_par_has_kclo_blks_p(blocks, b: int, nb: int):
+    if (b >= nb):
+        return None
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else xa_air_term_op(term))
+        if (al_equal(top, "tailcall.clo") or
+            ((al_equal(top, "tailcall") or al_equal(top, "tailcall.u")) and
+                al_equal(xa_air_term_attrs(term), [["ret-guard", "any"]])) or
+            al_truthy(xa_air_opt_par_has_kclo_insts_p(insts, 0, al_len(insts)))):
+            return True
+        else:
+            return xa_air_opt_par_has_kclo_blks_p(blocks, al_wrap((b + 1)), nb)
+
+# Known-closure specialization across `funcs` skipping functions with no closure or guarded-tail site.
+# local
+def xa_air_opt_par_kclo_fast_loop(funcs, orig, targets, acc, chg):
+    if (funcs is None):
+        if al_truthy(chg):
+            return reverse(acc)
+        else:
+            return orig
+    else:
+        fn = head(funcs)
+        blks = xa_air_fn_blocks(fn)
+        nfn = (
+            xa_air_opt_h_known_clo_fn(fn, targets)
+            if al_truthy(xa_air_opt_par_has_kclo_blks_p(blks, 0, al_len(blks)))
+            else fn
+        )
+        return xa_air_opt_par_kclo_fast_loop(tail(funcs), orig, targets, cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
+
+# Fast sparse known-closure driver preserving list identity when unchanged.
+def xa_air_opt_par_known_clo_fns(funcs, targets):
+    return xa_air_opt_par_kclo_fast_loop(funcs, funcs, targets, None, None)
+
+# Fast-skip check whether any function has both `loop-opt` and at least one `h.clo.new` instruction.
+# local
+def xa_air_opt_par_any_sroa_clo_p(fns):
+    if (fns is None):
+        return None
+    elif al_truthy((
+        lambda fn:
+            (
+                xa_air_ipa_blks_clo_new_p(xa_air_fn_blocks(fn), 0, al_len(xa_air_fn_blocks(fn)))
+                if al_truthy(xa_air_ipa_loop_opt_p(fn))
+                else None
+            )
+    )(head(fns))):
+        return True
+    else:
+        return xa_air_opt_par_any_sroa_clo_p(tail(fns))
+
+# Closure-devirtualization module driver that skips building `fn-map` when no `loop-opt` function allocates a closure.
+def xa_air_opt_par_sroa_clo_fns(fns, dk):
+    if (not al_truthy(xa_air_opt_par_any_sroa_clo_p(fns))):
+        return fns
+    else:
+        return xa_air_sroa_clo_fns_loop(
+            fns,
+            fns,
+            xa_air_sroa_fn_map(fns, {}),
+            ({} if (dk is None) else dk),
+            None,
+            None
+        )
+
+# Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
+def xa_air_opt_par_det_check_str(src):
+    pr = xa_air_parse_str(src)
+    if al_truthy(xa_air_err_p(pr)):
+        return ("ERR:parse:" + str(tail(pr)))
+    else:
+        hmod = tail(pr)
+        mname = xa_air_mod_name(hmod)
+        mdata = xa_air_mod_data(hmod)
+        mattrs = xa_air_mod_attrs(hmod)
+        dk = xa_air_h2l_build_data_kinds(mdata, {})
+        kinds = xa_air_opt_h_inline_build_data_kinds(mdata, {})
+        lits = kinds.get(sym("literal-vecs"))
+        hfns = xa_air_mod_funcs(hmod)
+        hs_s = xa_air_print_mod(xa_air_mk_mod(mname, mdata, xa_air_opt_h_fns_loop(hfns, lits, dk, None), mattrs))
+        hp = xa_air_opt_par_h_fns_opts(hfns, lits, dk, 2, 1)
+        hp_s = xa_air_print_mod(xa_air_mk_mod(mname, mdata, hp, mattrs))
+        hls_s = xa_air_print_mod(xa_air_mk_mod(mname, mdata, xa_air_opt_hl_fns_opts(hfns, dk, mdata, 999999, 999999), mattrs))
+        hlp_s = xa_air_print_mod(xa_air_mk_mod(mname, mdata, xa_air_opt_hl_fns_opts(hfns, dk, mdata, 2, 1), mattrs))
+        hlr = xa_air_h2l_mod(xa_air_mk_mod(mname, mdata, hp, mattrs))
+        if (not al_equal(hs_s, hp_s)):
+            return "ERR:airh-mismatch"
+        elif (not al_equal(hls_s, hlp_s)):
+            return "ERR:hl-mismatch"
+        elif al_truthy(xa_air_err_p(hlr)):
+            return ("ERR:h2l:" + str(tail(hlr)))
+        else:
+            lmod = tail(hlr)
+            lfns = xa_air_mod_funcs(lmod)
+            ls_s = xa_air_print_mod(
+                xa_air_mk_mod(
+                    xa_air_mod_name(lmod),
+                    xa_air_mod_data(lmod),
+                    xa_air_opt_l_fns_loop(lfns, None),
+                    xa_air_mod_attrs(lmod)
+                )
+            )
+            lp_s = xa_air_print_mod(
+                xa_air_mk_mod(
+                    xa_air_mod_name(lmod),
+                    xa_air_mod_data(lmod),
+                    xa_air_opt_par_l_fns_opts(lfns, 2, 1),
+                    xa_air_mod_attrs(lmod)
+                )
+            )
+            if al_equal(ls_s, lp_s):
+                return "OK"
+            else:
+                return "ERR:airl-mismatch"
 

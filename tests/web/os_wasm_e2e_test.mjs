@@ -28,8 +28,8 @@ const REPO_ROOT = path.resolve(HERE, '../..');
 const DIST_DIR = process.env.ALIEN_OS_DIST || path.join(REPO_ROOT, 'dist', 'alien-os-demo');
 const REQUIRE_BROWSER = process.argv.includes('--require-browser');
 
-const MAX_WASM_RAW_BYTES = 419840; // 390 KiB post-#700 diet ratchet (397,399 B measured)
-const MAX_WASM_GZ9_BYTES = 163840; // 155 KiB gzip-9 ratchet (154,600 B measured)
+const MAX_WASM_RAW_BYTES = 327680; // 320 KiB post-diet ratchet (271,989 B measured)
+const MAX_WASM_GZ9_BYTES = 128000; // 125 KiB gzip-9 ratchet (112,206 B measured)
 
 const TE = new TextEncoder();
 const TD = new TextDecoder('utf-8', { fatal: true });
@@ -174,9 +174,24 @@ async function testNodeWasmAndCspGate() {
   assert.equal(kc2.resized, true, 'cap ks-commit with cap=16 must exercise resize retry');
   assert.ok(kc2.out.includes('4-step RESERVE->SEAL->STAGE_ROOT->COMMIT') && st.capstone.v21.fresh_gen === 3, kc2.out);
 
-  // M1/N1: Monotonic TPM NV anchors across cap vtpm-boot, cap boot, AND OS reset (Reboot OS).
+  // M1/N1 + Neon M4: Monotonic TPM NV anchors across cap vtpm-boot, cap boot, AND OS reset (Reboot OS).
+  const vtpmDupOut = step('cap vtpm-boot').out;
+  assert.ok(vtpmDupOut.includes('AOS_EAOSK_STALE'), 're-running vtpm-boot while booted must deny rollback');
+  const capBootOut = step('cap boot').out;
+  assert.ok(capBootOut.includes('TPM NV preserved'), 'cap boot must preserve S6 TPM NV anchors');
+  const rstOut = step('reset').out;
+  assert.ok(rstOut.includes('TPM NV preserved: stage=S6'), 'reset must preserve S6 TPM NV');
+  assert.ok(step('cap ks-mint').out.includes('ERR_STATE: Capstone not booted'), 'M4: ks-mint after reset must fail closed');
+  assert.ok(step('cap vtpm-lab').out.includes('ERR_STATE: Capstone not booted'), 'M4: vtpm-lab after reset must fail closed');
+  const preBootStatus = step('cap status').out;
+  assert.ok(preBootStatus.includes('pre-boot') && preBootStatus.includes('fresh_gen=3'), 'post-reset cap status shows pre-boot with persisted NV');
+  const vtpmResOut = step('cap vtpm-boot').out;
+  assert.ok(vtpmResOut.includes('vTPM REBOOT OK'), 'M4: cap vtpm-boot after reset resumes booted=1 preserving monotonic NV');
+  assert.equal(st.capstone.booted, 1);
+  assert.ok(step('cap vtpm-boot').out.includes('AOS_EAOSK_STALE'), 'second vtpm-boot after resume must deny rollback');
+
   const monoSeq = [
-    'cap vtpm-boot', 'cap boot', 'reset', 'cap vtpm-boot', 'cap status', 'cap boot',
+    'cap boot',
     'cap neg-rollback 1', 'cap neg-rollback 3', 'cap neg-rollback 99', 'cap neg-rollback 1000001',
     'cap neg-unseal init', 'cap neg-unseal alien-pic',
   ];
@@ -187,13 +202,11 @@ async function testNodeWasmAndCspGate() {
     assert.ok(st.capstone.v21.fresh_gen >= minGen, `fresh_gen decreased after '${mcmd}'`);
     minGen = st.capstone.v21.fresh_gen;
   }
-  assert.ok(monoOuts['cap vtpm-boot'].includes('AOS_EAOSK_STALE'), 're-running vtpm-boot must deny rollback');
-  assert.ok(monoOuts['reset'].includes('TPM NV preserved: stage=S6'), 'reset must preserve S6 TPM NV');
-  assert.ok(monoOuts['cap status'].includes('pre-boot') && monoOuts['cap status'].includes('fresh_gen=3'), 'post-reset cap status shows pre-boot with persisted NV');
   assert.ok(monoOuts['cap boot'].includes('TPM NV preserved'), 'cap boot must preserve S6 TPM NV anchors');
   assert.equal(st.capstone.booted, 1);
   assert.equal(st.capstone.v21.fresh_gen, 3);
   assert.equal(st.capstone.v21.write_ctr, 5);
+  assert.equal(st.capstone.v21.write_ctr_floor, 5);
   assert.equal(st.capstone.v21.sealed_blocks.length, 2);
   // L4/N4: Live predicate evaluation for neg-rollback [gen] (incl. out-of-range) and neg-unseal [caller].
   assert.ok(monoOuts['cap neg-rollback 1'].includes('AOS_EAOSK_STALE') && monoOuts['cap neg-rollback 1'].includes('rollback to gen=1 <'));
@@ -242,6 +255,30 @@ async function testNodeWasmAndCspGate() {
   assert.ok(step('cap aosw-neg bogus').out.includes('ERR_ARG:'));
   assert.ok(st.capstone.denials.some((d) => d.includes('ERR_WOS_CONTAIN')), 'cap aosw-neg must record ERR_WOS_* in denials');
 
+  // 4c. Interactive V2.1 vTPM CRB + AOSKBLK1 Attack Lab (`cap vtpm-lab [all|pcr12|replay|downgrade]`)
+  const prevLastDenial = st.capstone.denials[st.capstone.denials.length - 1];
+  const vtpmLabAll = step('cap vtpm-lab').out;
+  assert.ok(
+    vtpmLabAll.includes('3/3 attacks blocked') &&
+    vtpmLabAll.includes('TPM_RC_INITIALIZE') && vtpmLabAll.includes('TPM_RC_POLICY_FAIL') && vtpmLabAll.includes('pcr12_closed=1') &&
+    vtpmLabAll.includes('NEG-11b') && vtpmLabAll.includes('AOS_EAOSK_STALE') && vtpmLabAll.includes('hw_frozen=1') && vtpmLabAll.includes('AOS_EAOSK_FROZEN') &&
+    vtpmLabAll.includes('NEG-10a') && vtpmLabAll.includes('ERR_TPM_FAULT') && vtpmLabAll.includes('ERR_CORRUPT'),
+    vtpmLabAll,
+  );
+  const labDens = st.capstone.denials.filter((d) => d.startsWith('VTPM-LAB '));
+  assert.equal(labDens.length, 3, 'L5: vtpm-lab must record exactly 3 concise VTPM-LAB denials');
+  assert.equal(st.capstone.denials[st.capstone.denials.length - 4], prevLastDenial, 'L5: vtpm-lab must push exactly 3 entries (1 per probe, zero duplicates)');
+  assert.deepEqual(st.capstone.v21.lab_results, { pcr12: 'blocked', replay: 'blocked', downgrade: 'blocked' }, 'L4: structured lab_results populated');
+  assert.equal(st.capstone.v21.hw_frozen, 1, 'H1: replay probe latches real hw_frozen=1 in state');
+  assert.ok(step('cap ks-seal blocked.log').out.includes('AOS_EAOSK_FROZEN'), 'H1: writes denied while hw_frozen=1');
+  assert.ok(step('cap aosw-audit').out.includes('AOSW1 AUDIT FAIL'), 'aosw-audit reports hw_frozen=1 honestly');
+  assert.ok(step('cap ks-recover').out.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0, 'ks-recover cleanly restores hw_frozen=0');
+  assert.ok(step('cap vtpm-lab pcr12').out.includes('TPM_RC_POLICY_FAIL'));
+  assert.ok(step('cap vtpm-lab replay').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.hw_frozen === 1);
+  assert.ok(step('cap vtpm-lab downgrade').out.includes('ERR_TPM_FAULT'));
+  assert.ok(step('cap vtpm-lab bogus').out.includes('ERR_ARG:'));
+  assert.ok(step('cap ks-recover').out.includes('AOSKBLK1 RECOVER OK') && st.capstone.v21.hw_frozen === 0);
+
   // 5. Browser-session reset preserves TPM NV & hostile V2/V2.1 snapshot mutations fail closed with ERR_STATE:
   const demo = await import(pathToFileURL(mjsPath).href);
   globalThis.window = { __ALIEN_OS_WASM_B64__: raw.toString('base64') };
@@ -249,7 +286,7 @@ async function testNodeWasmAndCspGate() {
   const sess = demo.createOsSession(loaded);
 
   // Allowlisted ?demo=<name> deep-link presets (zero arbitrary command execution)
-  for (const name of ['vtpm-boot', 'aosw-audit', 'aosw-neg', 'consent', 'export', 'status']) {
+  for (const name of ['vtpm-boot', 'vtpm-lab', 'aosw-audit', 'aosw-neg', 'consent', 'export', 'status']) {
     const pr = demo.resolveDemoPreset(`?demo=${name}`);
     assert.ok(pr && pr.tab === 'capstone' && Array.isArray(pr.cmds) && pr.cmds.length > 0, `missing preset ${name}`);
   }
@@ -271,7 +308,14 @@ async function testNodeWasmAndCspGate() {
   const hostile = [];
   const mutCap = (label, fn) => { const h = clone(st); fn(h.capstone); hostile.push([label, h]); };
   mutCap('S6 with pcr12_closed=0', (c) => { c.v21.pcr12_closed = 0; });
-  mutCap('S0 with forged ks_cap', (c) => { c.v21.vtpm_stage = 'S0'; c.v21.pcr12_closed = 0; c.v21.fresh_gen = 0; c.v21.write_ctr = 0; c.v21.sealed_blocks = []; });
+  mutCap('S6 with tpm_started=0', (c) => { c.v21.tpm_started = 0; });
+  mutCap('S6 with tpm_mode=0', (c) => { c.v21.tpm_mode = 0; });
+  mutCap('S6 with r3_format=AOSB', (c) => { c.v21.r3_format = 'AOSB'; });
+  mutCap('S6 with hw_frozen=2', (c) => { c.v21.hw_frozen = 2; });
+  mutCap('mismatched write_ctr_floor', (c) => { c.v21.write_ctr_floor = c.v21.write_ctr - 1; });
+  mutCap('forged merkle_root', (c) => { c.v21.merkle_root = 'sha256:00000000..'; });
+  mutCap('forged lab_results value', (c) => { c.v21.lab_results.pcr12 = 'forged'; });
+  mutCap('S0 with forged ks_cap', (c) => { c.v21.vtpm_stage = 'S0'; c.v21.pcr12_closed = 0; c.v21.tpm_started = 0; c.v21.hw_frozen = 0; c.v21.tpm_mode = 0; c.v21.r3_format = 'AOSB'; c.v21.fresh_gen = 0; c.v21.write_ctr = 0; c.v21.write_ctr_floor = 0; c.v21.merkle_root = ''; c.v21.sealed_blocks = []; c.v21.lab_results = { pcr12: '', replay: '', downgrade: '' }; });
   mutCap('rewound write_ctr', (c) => { c.v21.write_ctr = 2; });
   mutCap('IDLE write_ctr inflated (+500)', (c) => { c.v21.write_ctr = c.v21.fresh_gen + 500; });
   mutCap('fresh_gen=5 with empty sealed_blocks', (c) => { c.v21.fresh_gen = 5; c.v21.write_ctr = 7; c.v21.sealed_blocks = []; });
@@ -329,6 +373,9 @@ async function testNodeWasmAndCspGate() {
   assert.ok(cssSrc.includes('touch-action: manipulation'), 'os_demo.css must set touch-action: manipulation');
   assert.ok(cssSrc.includes('-webkit-overflow-scrolling: touch'), 'os_demo.css must set -webkit-overflow-scrolling: touch');
   assert.ok(cssSrc.includes('min-height: 44px'), 'os_demo.css must enforce >= 44px primary tap targets');
+  const baseLabIdx = cssSrc.indexOf('.vtpm-lab-actions {\n  display: grid;');
+  const mobileLabIdx = cssSrc.indexOf('.vtpm-lab-actions { grid-template-columns: 1fr 1fr; }');
+  assert.ok(baseLabIdx > 0 && mobileLabIdx > baseLabIdx, 'L3: mobile @media .vtpm-lab-actions rule must appear after base rule');
   const inputCss = /\.term-input-row\s+input\s*\{([^}]*)\}/.exec(cssSrc);
   assert.ok(inputCss, 'os_demo.css missing .term-input-row input rule');
   const fontSzM = /font-size:\s*(\d+(?:\.\d+)?)px/.exec(inputCss[1]);
@@ -363,12 +410,20 @@ async function testNodeWasmAndCspGate() {
     demo.inspectorNodes(fakeDoc, st, tab).forEach(walk);
   }
   assert.ok(capTexts.includes('6/6 PASS (20 roots)') && capTexts.some((t) => t.includes('ERR_WOS')), 'AOSW1 PASS inspector nodes missing');
+  assert.ok(capTexts.includes('V2.1 vTPM CRB + AOSKBLK1 Attack Lab') && capTexts.includes('3/3 blocked'), 'vTPM Attack Lab inspector card missing');
   assert.ok(capTexts.includes('S6') && capTexts.includes('CLOSED') && capTexts.includes('ks1 (R3)'), 'V2.1 inspector nodes missing');
   assert.ok(capTexts.some((t) => t.includes('AOSKBLK1 gen=4')), 'AOSKBLK1 sealed block node missing');
 
+  // Verify L4: Attack Lab badges bind strictly to structured v21.lab_results (NOT denial text substrings).
+  const walkTo = (arr) => (n) => { if (typeof n?.text === 'string') arr.push(n.text); else if (Array.isArray(n?.kids)) n.kids.forEach(walkTo(arr)); };
+  const stEmptyLab = clone(st);
+  stEmptyLab.capstone.v21.lab_results = { pcr12: '', replay: '', downgrade: '' };
+  const emptyLabTexts = [];
+  demo.inspectorNodes(fakeDoc, stEmptyLab, 'capstone').forEach(walkTo(emptyLabTexts));
+  assert.ok(emptyLabTexts.includes('0/3 blocked') && !emptyLabTexts.includes('3/3 blocked'), 'L4: lab card must bind strictly to v21.lab_results, not denial text');
+
   // Verify inspector badge reflects genuine FAIL and NOT BOOTED states (never unconditional PASS)
   const failTexts = [];
-  const walkTo = (arr) => (n) => { if (typeof n?.text === 'string') arr.push(n.text); else if (Array.isArray(n?.kids)) n.kids.forEach(walkTo(arr)); };
   demo.inspectorNodes(fakeDoc, stSandboxEsc, 'capstone').forEach(walkTo(failTexts));
   assert.ok(failTexts.includes('FAIL (1)') && !failTexts.includes('6/6 PASS (20 roots)'), 'FAIL badge missing for sandbox escalation');
   const preTexts = [];
@@ -425,13 +480,19 @@ async function runBrowserJourney(browser, baseUrl, label, viewport, deviceScaleF
     return txt.includes('AOS_EAOSK_STALE') && txt.includes('AOS_EKEY_SEALED') && txt.includes('AOS_EPERM');
   }, { timeout: 10000 });
 
-  // 3b. Click AOSW1 Whole-OS Audit & Negative Probes buttons
+  // 3b. Click V2.1 vTPM CRB + AOSKBLK1 Attack Lab button & AOSW1 buttons
+  await page.locator('.scenarios button', { hasText: 'V2.1 vTPM CRB + AOSKBLK1 Attack Lab' }).click();
+  await page.waitForFunction(() => {
+    const txt = document.getElementById('inspector-body')?.textContent || '';
+    const term = document.getElementById('term-output')?.textContent || '';
+    return txt.includes('3/3 blocked') && txt.includes('TPM_RC_POLICY_FAIL') && term.includes('hw_frozen=1') && term.includes('ERR_TPM_FAULT');
+  }, { timeout: 10000 });
   await page.locator('.scenarios button', { hasText: 'AOSW1: Whole-OS Audit (20 Roots)' }).click();
   await page.waitForFunction(() => document.getElementById('term-output')?.textContent?.includes('AOSW1 AUDIT PASS (6/6 live checks'), { timeout: 10000 });
   await page.locator('.scenarios button', { hasText: 'AOSW1: Negative Probes (ERR_WOS_*)' }).click();
   await page.waitForFunction(() => document.getElementById('inspector-body')?.textContent?.includes('ERR_WOS_CONTAIN'), { timeout: 10000 });
 
-  // 3c. Verify ?demo=aosw-audit allowlisted deep link boots directly into Capstone V2.1 with live PASS badge
+  // 3c. Verify ?demo=aosw-audit and ?demo=vtpm-lab allowlisted deep links boot directly into Capstone V2.1
   const deepPage = await ctx.newPage();
   deepPage.on('pageerror', (e) => errors.push(String(e)));
   deepPage.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
@@ -441,9 +502,15 @@ async function runBrowserJourney(browser, baseUrl, label, viewport, deviceScaleF
     const term = document.getElementById('term-output')?.textContent || '';
     return txt.includes('6/6 PASS (20 roots)') && term.includes('AOSW1 AUDIT PASS (6/6 live checks');
   }, { timeout: 15000 });
+  await deepPage.goto(`${baseUrl}/index.html?demo=vtpm-lab`, { waitUntil: 'networkidle' });
+  await deepPage.waitForFunction(() => {
+    const txt = document.getElementById('inspector-body')?.textContent || '';
+    const term = document.getElementById('term-output')?.textContent || '';
+    return txt.includes('3/3 blocked') && term.includes('3/3 attacks blocked') && term.includes('TPM_RC_POLICY_FAIL') && term.includes('hw_frozen=1') && term.includes('ERR_TPM_FAULT');
+  }, { timeout: 15000 });
   await deepPage.close();
 
-  // 4. Mobile viewport overflow, >= 16px input font-size & >= 44px tap target check
+  // 4. Mobile viewport overflow, >= 12px readable fonts, >= 16px input font-size & >= 44px tap target check
   if (viewport.width <= 420) {
     const mchk = await page.evaluate(() => {
       const overflow = document.documentElement.scrollWidth - window.innerWidth;
@@ -451,11 +518,16 @@ async function runBrowserJourney(browser, baseUrl, label, viewport, deviceScaleF
       const fs = inp ? parseFloat(getComputedStyle(inp).fontSize) : 0;
       const sendH = document.getElementById('cmd-send')?.getBoundingClientRect().height || 0;
       const scBtnH = document.querySelector('.scenarios button')?.getBoundingClientRect().height || 0;
-      return { overflow, fs, sendH, scBtnH };
+      const labBtnH = document.querySelector('.vtpm-lab-btn')?.getBoundingClientRect().height || 0;
+      const badgeFs = parseFloat(getComputedStyle(document.querySelector('.badge')).fontSize);
+      const statsFs = parseFloat(getComputedStyle(document.getElementById('stats-bar')).fontSize);
+      const inspFs = parseFloat(getComputedStyle(document.getElementById('inspector-body')).fontSize);
+      return { overflow, fs, sendH, scBtnH, labBtnH, badgeFs, statsFs, inspFs };
     });
     assert.ok(mchk.overflow <= 1, `${label}: horizontal document overflow ${mchk.overflow}px`);
     assert.ok(mchk.fs >= 16, `${label}: #cmd-input fontSize ${mchk.fs}px < 16px`);
-    assert.ok(mchk.sendH >= 44 && mchk.scBtnH >= 44, `${label}: tap targets < 44px (send=${mchk.sendH}, scenario=${mchk.scBtnH})`);
+    assert.ok(mchk.badgeFs >= 12 && mchk.statsFs >= 12 && mchk.inspFs >= 12, `${label}: readable font < 12px (${JSON.stringify(mchk)})`);
+    assert.ok(mchk.sendH >= 44 && mchk.scBtnH >= 44 && mchk.labBtnH >= 44, `${label}: tap targets < 44px (${JSON.stringify(mchk)})`);
   }
 
   assert.deepEqual(errors, [], `${label}: unexpected console/page/CSP errors: ${errors.join('; ')}`);

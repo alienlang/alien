@@ -2323,7 +2323,7 @@
                       (t nil)))
              (segs (keep-some (list rt-seg c-seg))))
         (if (null segs)
-          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#5-machine-learning-alien-ml)).")
-          (cat lead " " (string-join segs "; ") " ([details](#5-machine-learning-alien-ml)).")))))
+          (cat lead " Benchmark results unavailable (run `bench/ml` to populate; [details](#2-machine-learning-alien-ml)).")
+          (cat lead " " (string-join segs "; ") " ([details](#2-machine-learning-alien-ml)).")))))
 
 )

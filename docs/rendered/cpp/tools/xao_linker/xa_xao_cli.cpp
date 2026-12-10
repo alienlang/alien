@@ -2346,6 +2346,7 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         const auto k_a64 = xal_compiler_cache_key("aarch64-linux", "same");
         const auto fake_fs = al_list(std::vector<AlVal>{int64_t{0}, "a.aln", int64_t{1}, int64_t{0}, xal_hash16("x")});
         const auto [cli_a64, cli_err1] = xal_parse_cli(sexp("--target", "arm64-linux"), xal_default_cli_opts());
+        const auto [cli_a64b, cli_err1b] = xal_parse_cli(sexp("--target", "aarch64"), xal_default_cli_opts());
         if (!(w_far_bl == int64_t{2483027972LL})) {
           return al_cat("a64 veneer bl mismatch: ", al_str(w_far_bl));
         } else if (!(w_far_b == int64_t{335544323})) {
@@ -2366,6 +2367,8 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
           return "manifest key collided across targets";
         } else if (al_truthy(cli_err1) || (!(al_equal(al_at_c<8>(cli_a64), "aarch64-linux")))) {
           return "alien-link --target arm64-linux normalization failed";
+        } else if (al_truthy(cli_err1b) || (!(al_equal(al_at_c<8>(cli_a64b), "aarch64-linux")))) {
+          return "alien-link --target aarch64 normalization failed";
         } else if (al_is_null(xal_err_of(xal_parse_cli(sexp("--target", "riscv64-linux"), xal_default_cli_opts())))) {
           return "alien-link invalid --target was not rejected";
         } else if (al_is_null(xal_err_of(xal_parse_cli(sexp("--backend", "elf"), xal_default_cli_opts())))) {
@@ -2513,6 +2516,8 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
       ))) {
         return "a64 ADR21 rd=31 (XZR/SP) was not rejected";
       } else if (!(al_equal(xal_norm_target("arm64-linux"), "aarch64-linux") &&
+        al_equal(xal_norm_target("aarch64"), "aarch64-linux") &&
+        al_equal(xal_norm_target("arm64"), "aarch64-linux") &&
         al_equal(xal_norm_target("x86-64-linux"), "x86_64-linux") &&
         al_is_null(xal_norm_target("riscv64-linux")))) {
         return "xal-norm-target failed";

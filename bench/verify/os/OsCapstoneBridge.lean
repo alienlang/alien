@@ -1,7 +1,20 @@
 /-
-OsCapstoneBridge.lean -- Compositional Lean 4.36.0 bridge proofs (C1..C7) for the
-AlienOS Capstone (`CAPSTONE-KVM-V1`), directly over the extracted Typed Alien-S leaves
-in `ExtractedUnified.lean` and the domain refinement proofs in `UnifiedRefinementProofs.lean`.
+OsCapstoneBridge.lean -- Compositional Lean 4.36.0 bridge proofs (C1..C13) for the
+AlienOS Capstone (`CAPSTONE-KVM-V1`, `CAPSTONE-V2.1`, `CAPSTONE-A64-V1`), directly over the
+extracted Typed Alien-S leaves in `ExtractedUnified.lean` and the domain refinement proofs in
+`UnifiedRefinementProofs.lean`.
+
+Trust-boundary note: `C1..C10` prove properties directly over kernel-linked Typed Alien-S leaves
+and structural policy tables; `C11..C13` (`cap_v21_afs_flow_admit`, `cap_aosw1_snap_admit`,
+`cap_a64_boot_admit`, `cap_a64_quarantine_latch`) are extracted pure decision-model leaves
+(`--strict-unpriv` MIR-verified on x86-64 and AArch64): `C11` models the AlienFS store-fence /
+client-op gating (`docs/ALIEN-FS-HW-STORAGE-DESIGN.md` Section 2.2, `kcapstone_afs.inc`
+`afs_client_admit_locked`) and write-down / sink-confinement / reply taint-fold half of
+`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md` Section 3.1 (not full Rule A3(a)-(d)); `C12` is an
+abstract whole-OS provenance decision model complementing `tools/os_whole_audit.aln`
+(`os-wc-coherent-p` / `os-wc-epoch-step-ok`) and `kkeystore.c`/`ktpm.c` PCR-12 closure invariants
+(not mirroring `kcapstone.c`); `C13` models `examples/alien_os/unified_a64/{kernel_a64.c,virtio_mmio_a64.c}`.
+The C kernels enforce their invariants directly rather than calling these 4 decision-model leaves.
 
 Init-only Lean 4.36.0, 0 sorry, zero custom axioms, zero opaque/instance, zero native_decide/bv_decide.
 -/
@@ -52,6 +65,16 @@ private theorem beq_eq_false_iff (a b : W) : (a == b) = false ↔ a ≠ b := by
   constructor
   · intro h heq; subst heq; simp at h
   · intro h; exact beq_false_of_ne h
+
+private theorem slice_load8_some_of_le (s : Slice) (off : W) (h0 : (0 : Int) ≤ off.toInt)
+    (hle : off.toInt + 8 ≤ s.len.toInt) :
+    ∃ v : W, s.load off 0 8 = some v := by
+  unfold Slice.load inRange
+  have h1 : decide ((0 : Int) ≤ off.toInt) = true := decide_eq_true h0
+  have h2 : decide (off.toInt + ((0 + 8 : Nat) : Int) ≤ s.len.toInt) = true :=
+    decide_eq_true (by simpa using hle)
+  rw [h1, h2]
+  exact ⟨_, rfl⟩
 
 /-- Fast O(1)-lookup word-addressed `Slice` constructor for concrete witness proofs. -/
 def mkWordSlice (len : W) (wordAt : Nat → W) : Slice :=
@@ -3387,5 +3410,891 @@ theorem capstone_a64_floor_admit_predicate_sound :
       · exact Or.inl h
       · exact Or.inr (Or.inl h)
       · exact Or.inr (Or.inr h)
+
+/-! ## Section 12: C11 AlienFS Store-Fence & Information-Flow Decision Model (`cap_v21_afs_flow_admit`) -/
+
+/-- **C11.1 (`cap_v21_afs_flow_admit` Full Soundness)**:
+over the extracted pure decision-model leaf (`--strict-unpriv` MIR-verified on x86-64 and AArch64),
+modeling `docs/ALIEN-FS-HW-STORAGE-DESIGN.md` Section 2.2 store-fence / client-op gating
+(`kcapstone_afs.inc` `afs_client_admit_locked`) and `docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`
+Section 3.1 write-down prohibition (`file_cls >= hwm_cls`), sink-mask confinement, and monotone
+reply taint fold (explicitly the write-down / sink-confinement / store-fence half, not full Rule
+A3(a)-(d)): any admitted result (`= some r` with `0 <= r.toInt`) forces `args.len >= 88`,
+`hw_frozen = 0`, bounded domain/op/classes (`0 <= op <= 5`, `0 <= hwm_cls, file_cls <= 3`), full
+canonical AlienFS sink bounds (`0 <= allowed_sinks, req_sink <= 63`, including `63` valid), live
+`files_gen >= 1`, exact `cap_gen = files_gen`, `aosk_bitmap_ready = 1` AND `store_fenced = 0` on
+ALL client ops READ/WRITE/LIST/STAT (`1 <= op_kind <= 4`; MOUNT `0` and FENCE `5` remain outside
+the client-op gate for store bootstrap/recovery and halt fencing), sink-mask confinement
+`(req_sink &&& ~~~allowed_sinks) = 0`, write-down prohibition (`op_kind = 2 -> hwm_cls <= file_cls`),
+and monotone reply taint fold (`max(hwm_cls, file_cls)` on READ, `hwm_cls` otherwise). -/
+theorem capstone_c11_afs_flow_admit_sound (args : Slice) (r : W)
+    (h : cap_v21_afs_flow_admit args = some r)
+    (hnn : (0 : Int) ≤ r.toInt) :
+    (88 : Int) ≤ args.len.toInt ∧
+    ∃ dom_id op_kind hwm_cls file_cls allowed_sinks req_sink store_fenced
+      aosk_bitmap_ready files_gen cap_gen hw_frozen : W,
+      args.load (0 : W) 0 8 = some dom_id ∧
+      args.load (8 : W) 0 8 = some op_kind ∧
+      args.load (16 : W) 0 8 = some hwm_cls ∧
+      args.load (24 : W) 0 8 = some file_cls ∧
+      args.load (32 : W) 0 8 = some allowed_sinks ∧
+      args.load (40 : W) 0 8 = some req_sink ∧
+      args.load (48 : W) 0 8 = some store_fenced ∧
+      args.load (56 : W) 0 8 = some aosk_bitmap_ready ∧
+      args.load (64 : W) 0 8 = some files_gen ∧
+      args.load (72 : W) 0 8 = some cap_gen ∧
+      args.load (80 : W) 0 8 = some hw_frozen ∧
+      hw_frozen = (0 : W) ∧
+      (0 : Int) ≤ dom_id.toInt ∧
+      (0 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 5 ∧
+      (0 : Int) ≤ hwm_cls.toInt ∧ hwm_cls.toInt ≤ 3 ∧
+      (0 : Int) ≤ file_cls.toInt ∧ file_cls.toInt ≤ 3 ∧
+      (0 : Int) ≤ allowed_sinks.toInt ∧ allowed_sinks.toInt ≤ 63 ∧
+      (0 : Int) ≤ req_sink.toInt ∧ req_sink.toInt ≤ 63 ∧
+      (1 : Int) ≤ files_gen.toInt ∧
+      cap_gen = files_gen ∧
+      (((1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4) → aosk_bitmap_ready = (1 : W)) ∧
+      (((1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4) → store_fenced = (0 : W)) ∧
+      (req_sink &&& (~~~allowed_sinks)) = (0 : W) ∧
+      (op_kind = (2 : W) → hwm_cls.toInt ≤ file_cls.toInt) ∧
+      (op_kind = (1 : W) → r = (if BitVec.slt hwm_cls file_cls then file_cls else hwm_cls)) ∧
+      (op_kind ≠ (1 : W) → r = hwm_cls) := by
+  have hm1 : ¬((0 : Int) ≤ (-1 : W).toInt) := by decide
+  unfold cap_v21_afs_flow_admit at h; dsimp only at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
+  · cases h; exact absurd hnn hm1
+  · have hlen_ge : (88 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨dom_id, h0, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨op_kind, h8, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨hwm_cls, h16, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨file_cls, h24, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨allowed_sinks, h32, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨req_sink, h40, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨store_fenced, h48, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨aosk_bm, h56, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨files_gen, h64, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨cap_gen, h72, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨hw_frozen, h80, h⟩
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hhwf, h⟩
+    · cases h; exact absurd hnn hm1
+    · have hhw0 : hw_frozen = (0 : W) := (bne_eq_false_iff _ _).mp hhwf
+      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hbnd, h⟩
+      · cases h; exact absurd hnn hm1
+      · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hbnd
+        rcases hbnd with ⟨hdom0, hop0, hop5, hhwm0, hhwm3, hfcls0, hfcls3, hall0, hall63, hreq0, hreq63, hfgen1⟩
+        rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hgen, h⟩
+        · cases h; exact absurd hnn hm1
+        · have hgen_eq : cap_gen = files_gen := (bne_eq_false_iff _ _).mp hgen
+          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hbm, h⟩
+          · cases h; exact absurd hnn hm1
+          · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hsf, h⟩
+            · cases h; exact absurd hnn hm1
+            · rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hmask, h⟩
+              · cases h; exact absurd hnn hm1
+              · have hmask0 : (req_sink &&& (~~~allowed_sinks)) = (0 : W) := (bne_eq_false_iff _ _).mp hmask
+                rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hdn, h⟩
+                · cases h; exact absurd hnn hm1
+                · have hbm_imp : ((1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4) → aosk_bm = (1 : W) := by
+                    rintro ⟨hge1, hle4⟩
+                    have hs1 : BitVec.sle (1 : W) op_kind = true := (sle_eq_true_iff _ _).mpr hge1
+                    have hs4 : BitVec.sle op_kind (4 : W) = true := (sle_eq_true_iff _ _).mpr hle4
+                    rw [hs1, hs4, Bool.true_and, Bool.true_and] at hbm
+                    exact (bne_eq_false_iff _ _).mp hbm
+                  have hsf_imp : ((1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4) → store_fenced = (0 : W) := by
+                    rintro ⟨hge1, hle4⟩
+                    have hs1 : BitVec.sle (1 : W) op_kind = true := (sle_eq_true_iff _ _).mpr hge1
+                    have hs4 : BitVec.sle op_kind (4 : W) = true := (sle_eq_true_iff _ _).mpr hle4
+                    rw [hs1, hs4, Bool.true_and, Bool.true_and] at hsf
+                    exact (bne_eq_false_iff _ _).mp hsf
+                  have hdn_imp : op_kind = (2 : W) → hwm_cls.toInt ≤ file_cls.toInt := by
+                    intro hop2; subst hop2
+                    simp only [beq_self_eq_true, Bool.true_and] at hdn
+                    exact (slt_eq_false_iff file_cls hwm_cls).mp hdn
+                  have hr_rd : op_kind = (1 : W) →
+                      r = (if BitVec.slt hwm_cls file_cls then file_cls else hwm_cls) := by
+                    intro hop1; subst hop1
+                    simp only [beq_self_eq_true, ↓reduceIte] at h
+                    split at h
+                    · rename_i hlt; simp only [hlt, ↓reduceIte]; exact (Option.some.inj h).symm
+                    · rename_i hlt
+                      have hlf : BitVec.slt hwm_cls file_cls = false := (not_eq_true_iff _).mp hlt
+                      simp only [hlf, Bool.false_eq_true, ↓reduceIte]
+                      exact (Option.some.inj h).symm
+                  have hr_oth : op_kind ≠ (1 : W) → r = hwm_cls := by
+                    intro hne
+                    have hbf : (op_kind == (1 : W)) = false := (beq_eq_false_iff _ _).mpr hne
+                    rw [hbf] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                    exact (Option.some.inj h).symm
+                  exact ⟨hlen_ge, dom_id, op_kind, hwm_cls, file_cls, allowed_sinks, req_sink,
+                    store_fenced, aosk_bm, files_gen, cap_gen, hw_frozen,
+                    h0, h8, h16, h24, h32, h40, h48, h56, h64, h72, h80,
+                    hhw0, hdom0, hop0, hop5, hhwm0, hhwm3, hfcls0, hfcls3, hall0, hall63,
+                    hreq0, hreq63, hfgen1, hgen_eq, hbm_imp, hsf_imp, hmask0, hdn_imp, hr_rd, hr_oth⟩
+
+/-- **C11.2 (`hw_frozen` Fail-Closed)**:
+any non-zero `hw_frozen` denies admission (`r.toInt < 0`). -/
+theorem capstone_c11_afs_flow_hw_frozen_denies (args : Slice) (hwf r : W)
+    (hhw : args.load (80 : W) 0 8 = some hwf) (hne : hwf ≠ (0 : W))
+    (h : cap_v21_afs_flow_admit args = some r) :
+    r.toInt < 0 := by
+  by_cases hnn : (0 : Int) ≤ r.toInt
+  · match (capstone_c11_afs_flow_admit_sound args r h hnn).2 with
+    | ⟨_, _, _, _, _, _, _, _, _, _, _, hb⟩ =>
+      have hb10 := hb.2.2.2.2.2.2.2.2.2.2
+      have h80 := hb10.1
+      have hhw0 := hb10.2.1
+      rw [hhw] at h80; cases h80
+      exact absurd hhw0 hne
+  · omega
+
+/-- **C11.3 (`store_fenced` Fail-Closed on ALL Client Ops `1..4`)**:
+mirroring `afs_client_admit_locked` (`if (afs_halted()) return AOS_EAGAIN;`) in `kcapstone_afs.inc`
+(`docs/ALIEN-FS-HW-STORAGE-DESIGN.md` Section 2.2), whenever `1 <= op.toInt <= 4`
+(`op ∈ {1=READ, 2=WRITE, 3=LIST, 4=STAT}`) and `store_fenced != 0`, `cap_v21_afs_flow_admit args`
+unconditionally returns `some (-1)` (only `MOUNT=0` and `FENCE=5` remain outside the client-op
+fence gate for store bootstrap/recovery and halt fencing). -/
+theorem capstone_c11_afs_flow_store_fenced_denies_client_ops (args : Slice) (op sf : W)
+    (hop : args.load (8 : W) 0 8 = some op)
+    (hge1 : (1 : Int) ≤ op.toInt) (hle4 : op.toInt ≤ 4)
+    (hsf : args.load (48 : W) 0 8 = some sf) (hne : sf ≠ (0 : W)) :
+    cap_v21_afs_flow_admit args = some (-1 : W) := by
+  unfold cap_v21_afs_flow_admit
+  cases hlen : BitVec.slt args.len (88 : W)
+  · have hlen_ge : (88 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rcases slice_load8_some_of_le args (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨d0, h0⟩
+    rcases slice_load8_some_of_le args (16 : W) (by decide) (by change (16 : Int) + 8 ≤ _; omega) with ⟨d16, h16⟩
+    rcases slice_load8_some_of_le args (24 : W) (by decide) (by change (24 : Int) + 8 ≤ _; omega) with ⟨d24, h24⟩
+    rcases slice_load8_some_of_le args (32 : W) (by decide) (by change (32 : Int) + 8 ≤ _; omega) with ⟨d32, h32⟩
+    rcases slice_load8_some_of_le args (40 : W) (by decide) (by change (40 : Int) + 8 ≤ _; omega) with ⟨d40, h40⟩
+    rcases slice_load8_some_of_le args (56 : W) (by decide) (by change (56 : Int) + 8 ≤ _; omega) with ⟨d56, h56⟩
+    rcases slice_load8_some_of_le args (64 : W) (by decide) (by change (64 : Int) + 8 ≤ _; omega) with ⟨d64, h64⟩
+    rcases slice_load8_some_of_le args (72 : W) (by decide) (by change (72 : Int) + 8 ≤ _; omega) with ⟨d72, h72⟩
+    rcases slice_load8_some_of_le args (80 : W) (by decide) (by change (80 : Int) + 8 ≤ _; omega) with ⟨d80, h80⟩
+    have hs1 : BitVec.sle (1 : W) op = true := (sle_eq_true_iff _ _).mpr hge1
+    have hs4 : BitVec.sle op (4 : W) = true := (sle_eq_true_iff _ _).mpr hle4
+    have hsf_t : (sf != (0 : W)) = true := bne_iff_ne.mpr hne
+    simp only [Bool.false_eq_true, ↓reduceIte, h0, hop, h16, h24, h32, h40, hsf, h56, h64, h72, h80,
+      Option.bind_some, hs1, hs4, hsf_t, Bool.and_self]
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · split
+          · rfl
+          · rfl
+  · rfl
+
+/-- **C11.4 (Post-Respawn Stale `files_gen` Denied)**:
+whenever `cap_gen != files_gen`, admission is denied (`r.toInt < 0`). -/
+theorem capstone_c11_afs_flow_stale_gen_denies (args : Slice) (fgen cgen r : W)
+    (hf : args.load (64 : W) 0 8 = some fgen)
+    (hc : args.load (72 : W) 0 8 = some cgen) (hne : cgen ≠ fgen)
+    (h : cap_v21_afs_flow_admit args = some r) :
+    r.toInt < 0 := by
+  by_cases hnn : (0 : Int) ≤ r.toInt
+  · match (capstone_c11_afs_flow_admit_sound args r h hnn).2 with
+    | ⟨_, _, _, _, _, _, _, _, _, _, _, hb⟩ =>
+      have hb8 := hb.2.2.2.2.2.2.2.2
+      have h64 := hb8.1
+      have h72 := hb8.2.1
+      have hgeq := hb8.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+      rw [hf] at h64; cases h64
+      rw [hc] at h72; cases h72
+      exact absurd hgeq hne
+  · omega
+
+/-- **C11.5 (Write-Down Prohibition `file_cls >= hwm_cls`)**:
+modeling the write-down prohibition half of `docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md` Section 3.1
+(not full Rule A3(a)-(d)), for EVERY argument slice with `op_kind = 2` (WRITE) and
+`file_cls < hwm_cls`, `cap_v21_afs_flow_admit args = some (-1)` unconditionally (even when
+`req_sink != 0` or `allowed_sinks = 63`; NO down-flow writes are EVER allowed). -/
+theorem capstone_c11_afs_flow_write_no_downflow (args : Slice) (hwm fcls : W)
+    (hop : args.load (8 : W) 0 8 = some (2 : W))
+    (hhwm : args.load (16 : W) 0 8 = some hwm)
+    (hfcls : args.load (24 : W) 0 8 = some fcls)
+    (hlt : fcls.toInt < hwm.toInt) :
+    cap_v21_afs_flow_admit args = some (-1 : W) := by
+  unfold cap_v21_afs_flow_admit
+  cases hlen : BitVec.slt args.len (88 : W)
+  · have hlen_ge : (88 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rcases slice_load8_some_of_le args (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨d0, h0⟩
+    rcases slice_load8_some_of_le args (32 : W) (by decide) (by change (32 : Int) + 8 ≤ _; omega) with ⟨d32, h32⟩
+    rcases slice_load8_some_of_le args (40 : W) (by decide) (by change (40 : Int) + 8 ≤ _; omega) with ⟨d40, h40⟩
+    rcases slice_load8_some_of_le args (48 : W) (by decide) (by change (48 : Int) + 8 ≤ _; omega) with ⟨d48, h48⟩
+    rcases slice_load8_some_of_le args (56 : W) (by decide) (by change (56 : Int) + 8 ≤ _; omega) with ⟨d56, h56⟩
+    rcases slice_load8_some_of_le args (64 : W) (by decide) (by change (64 : Int) + 8 ≤ _; omega) with ⟨d64, h64⟩
+    rcases slice_load8_some_of_le args (72 : W) (by decide) (by change (72 : Int) + 8 ≤ _; omega) with ⟨d72, h72⟩
+    rcases slice_load8_some_of_le args (80 : W) (by decide) (by change (80 : Int) + 8 ≤ _; omega) with ⟨d80, h80⟩
+    have hslt : BitVec.slt fcls hwm = true :=
+      (BitVec.slt_iff_toInt_lt (x := fcls) (y := hwm)).mpr hlt
+    simp only [Bool.false_eq_true, ↓reduceIte, h0, hop, hhwm, hfcls, h32, h40, h48, h56, h64, h72, h80,
+      Option.bind_some, beq_self_eq_true, hslt, Bool.and_self]
+    split
+    · rfl
+    · split
+      · rfl
+      · split
+        · rfl
+        · split
+          · rfl
+          · split
+            · rfl
+            · split
+              · rfl
+              · rfl
+  · rfl
+
+/-- **C11.6 (Sink-Mask Confinement over Full Canonical Range `0..63`)**:
+any admitted flow satisfies `0 <= allowed_sinks <= 63` (including the canonical full mask `63`),
+`0 <= req_sink <= 63`, and `(req_sink &&& ~~~allowed_sinks) = 0`. -/
+theorem capstone_c11_afs_flow_sink_mask_confined (args : Slice) (r : W)
+    (h : cap_v21_afs_flow_admit args = some r)
+    (hnn : (0 : Int) ≤ r.toInt) :
+    ∃ allowed_sinks req_sink : W,
+      args.load (32 : W) 0 8 = some allowed_sinks ∧
+      args.load (40 : W) 0 8 = some req_sink ∧
+      (0 : Int) ≤ allowed_sinks.toInt ∧ allowed_sinks.toInt ≤ 63 ∧
+      (0 : Int) ≤ req_sink.toInt ∧ req_sink.toInt ≤ 63 ∧
+      (req_sink &&& (~~~allowed_sinks)) = (0 : W) := by
+  match (capstone_c11_afs_flow_admit_sound args r h hnn).2 with
+  | ⟨_, _, _, _, allow, req, _, _, _, _, _, hb⟩ =>
+    have h32 := hb.2.2.2.2.1
+    have h40 := hb.2.2.2.2.2.1
+    have hp := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    have hall0 := hp.1
+    have hall63 := hp.2.1
+    have hreq0 := hp.2.2.1
+    have hreq63 := hp.2.2.2.1
+    have hmask := hp.2.2.2.2.2.2.2.2.1
+    exact ⟨allow, req, h32, h40, hall0, hall63, hreq0, hreq63, hmask⟩
+
+/-- **C11.7 (Monotone Reply Taint Fold on READ)**:
+any admitted READ (`op_kind = 1`) returns `r = max(hwm_cls, file_cls)` satisfying
+`hwm_cls <= r`, `file_cls <= r`, `r = hwm_cls ∨ r = file_cls`, and `r <= 3`. -/
+theorem capstone_c11_afs_flow_read_taint_fold_monotone (args : Slice) (hwm fcls r : W)
+    (hop : args.load (8 : W) 0 8 = some (1 : W))
+    (hhwm : args.load (16 : W) 0 8 = some hwm)
+    (hfcls : args.load (24 : W) 0 8 = some fcls)
+    (h : cap_v21_afs_flow_admit args = some r)
+    (hnn : (0 : Int) ≤ r.toInt) :
+    hwm.toInt ≤ r.toInt ∧ fcls.toInt ≤ r.toInt ∧ (r = hwm ∨ r = fcls) ∧ r.toInt ≤ 3 := by
+  match (capstone_c11_afs_flow_admit_sound args r h hnn).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h8 := hb.2.1
+    have h16 := hb.2.2.1
+    have h24 := hb.2.2.2.1
+    have hp := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    have hhwm3 := hp.1
+    have hfcls3 := hp.2.2.1
+    have hr_rd := hp.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    rw [hop] at h8; cases h8
+    rw [hhwm] at h16; cases h16
+    rw [hfcls] at h24; cases h24
+    have hreq := hr_rd rfl
+    cases hlt : BitVec.slt hwm fcls
+    · have hge := (slt_eq_false_iff hwm fcls).mp hlt
+      rw [hlt] at hreq; simp only [Bool.false_eq_true, ↓reduceIte] at hreq
+      subst hreq
+      exact ⟨Int.le_refl _, hge, Or.inl rfl, hhwm3⟩
+    · have hlt_i := (BitVec.slt_iff_toInt_lt (x := hwm) (y := fcls)).mp hlt
+      rw [hlt] at hreq; simp only [↓reduceIte] at hreq
+      subst hreq
+      exact ⟨by omega, Int.le_refl _, Or.inr rfl, hfcls3⟩
+
+/-- **C11.8 (`aosk_bitmap_ready != 1` Rejects READ, WRITE, LIST, and STAT)**:
+when `op_kind ∈ {1, 2, 3, 4}` (READ, WRITE, LIST, STAT) and `aosk_bitmap_ready != 1` (in particular
+`0`), admission is denied (`r.toInt < 0`). MOUNT (`0`) and FENCE (`5`) are intentionally exempt so
+store genesis/recovery and store-halt fencing can execute before bitmap readiness. -/
+theorem capstone_c11_afs_flow_bitmap_not_ready_denies_rw_list_stat (args : Slice) (op bmr r : W)
+    (hop : args.load (8 : W) 0 8 = some op)
+    (hop_data : op = (1 : W) ∨ op = (2 : W) ∨ op = (3 : W) ∨ op = (4 : W))
+    (hbm : args.load (56 : W) 0 8 = some bmr) (hne : bmr ≠ (1 : W))
+    (h : cap_v21_afs_flow_admit args = some r) :
+    r.toInt < 0 := by
+  by_cases hnn : (0 : Int) ≤ r.toInt
+  · match (capstone_c11_afs_flow_admit_sound args r h hnn).2 with
+    | ⟨_, _, _, _, _, _, _, _, _, _, _, hb⟩ =>
+      have h8 := hb.2.1
+      have h56 := hb.2.2.2.2.2.2.2.1
+      have hbm_imp := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+      rw [hop] at h8; cases h8
+      rw [hbm] at h56; cases h56
+      have hrange : (1 : Int) ≤ op.toInt ∧ op.toInt ≤ 4 := by
+        rcases hop_data with rfl | rfl | rfl | rfl <;> decide
+      exact absurd (hbm_imp hrange) hne
+  · omega
+
+/-- **C11.9 (Clean Admission Sufficiency)**:
+whenever `args.len >= 88` and all 11 fields satisfy the `docs/ALIEN-FS-HW-STORAGE-DESIGN.md`
+Section 2.2 store-fence / client-op gating and `docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md` Section 3.1
+write-down / sink-confinement invariants (including `allowed_sinks = 63` valid, `store_fenced = 0`
+and `aosk_bitmap_ready = 1` on client ops `1..4`, and `op_kind = 2 -> hwm_cls <= file_cls`),
+`cap_v21_afs_flow_admit args` admits the operation and returns the exact non-negative output class
+(`max(hwm_cls, file_cls)` on READ, `hwm_cls` otherwise). -/
+theorem capstone_c11_afs_flow_clean_admission_sufficient (args : Slice)
+    (dom_id op_kind hwm_cls file_cls allowed_sinks req_sink store_fenced
+      aosk_bm files_gen : W)
+    (hlen : (88 : Int) ≤ args.len.toInt)
+    (h0 : args.load (0 : W) 0 8 = some dom_id)
+    (h8 : args.load (8 : W) 0 8 = some op_kind)
+    (h16 : args.load (16 : W) 0 8 = some hwm_cls)
+    (h24 : args.load (24 : W) 0 8 = some file_cls)
+    (h32 : args.load (32 : W) 0 8 = some allowed_sinks)
+    (h40 : args.load (40 : W) 0 8 = some req_sink)
+    (h48 : args.load (48 : W) 0 8 = some store_fenced)
+    (h56 : args.load (56 : W) 0 8 = some aosk_bm)
+    (h64 : args.load (64 : W) 0 8 = some files_gen)
+    (h72 : args.load (72 : W) 0 8 = some files_gen)
+    (h80 : args.load (80 : W) 0 8 = some (0 : W))
+    (hdom0 : (0 : Int) ≤ dom_id.toInt)
+    (hop0 : (0 : Int) ≤ op_kind.toInt) (hop5 : op_kind.toInt ≤ 5)
+    (hhwm0 : (0 : Int) ≤ hwm_cls.toInt) (hhwm3 : hwm_cls.toInt ≤ 3)
+    (hfcls0 : (0 : Int) ≤ file_cls.toInt) (hfcls3 : file_cls.toInt ≤ 3)
+    (hall0 : (0 : Int) ≤ allowed_sinks.toInt) (hall63 : allowed_sinks.toInt ≤ 63)
+    (hreq0 : (0 : Int) ≤ req_sink.toInt) (hreq63 : req_sink.toInt ≤ 63)
+    (hfgen1 : (1 : Int) ≤ files_gen.toInt)
+    (hbm_ok : ((1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4) → aosk_bm = (1 : W))
+    (hsf_ok : ((1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4) → store_fenced = (0 : W))
+    (hmask_ok : (req_sink &&& (~~~allowed_sinks)) = (0 : W))
+    (hdn_ok : op_kind = (2 : W) → hwm_cls.toInt ≤ file_cls.toInt) :
+    cap_v21_afs_flow_admit args =
+      some (if op_kind == (1 : W) then (if BitVec.slt hwm_cls file_cls then file_cls else hwm_cls)
+            else hwm_cls) := by
+  have hlen_f : BitVec.slt args.len (88 : W) = false := (slt_eq_false_iff _ _).mpr hlen
+  have hbnd_f : ((BitVec.slt dom_id (0 : W)) || ((BitVec.slt op_kind (0 : W)) ||
+      ((BitVec.slt (5 : W) op_kind) || ((BitVec.slt hwm_cls (0 : W)) ||
+      ((BitVec.slt (3 : W) hwm_cls) || ((BitVec.slt file_cls (0 : W)) ||
+      ((BitVec.slt (3 : W) file_cls) || ((BitVec.slt allowed_sinks (0 : W)) ||
+      ((BitVec.slt (63 : W) allowed_sinks) || ((BitVec.slt req_sink (0 : W)) ||
+      ((BitVec.slt (63 : W) req_sink) || (BitVec.slt files_gen (1 : W))))))))))))) = false := by
+    simp only [Bool.or_eq_false_iff, slt_eq_false_iff]
+    exact ⟨hdom0, hop0, hop5, hhwm0, hhwm3, hfcls0, hfcls3, hall0, hall63, hreq0, hreq63, hfgen1⟩
+  have hbm_f : ((BitVec.sle (1 : W) op_kind) && ((BitVec.sle op_kind (4 : W)) && (aosk_bm != (1 : W)))) = false := by
+    by_cases hr : (1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4
+    · rw [hbm_ok hr]; simp
+    · by_cases h1 : (1 : Int) ≤ op_kind.toInt
+      · have hgt4 : (4 : Int) < op_kind.toInt := by omega
+        have hf4 : BitVec.sle op_kind (4 : W) = false := (sle_eq_false_iff _ _).mpr hgt4
+        rw [hf4]; simp
+      · have hlt1 : op_kind.toInt < (1 : Int) := by omega
+        have hf1 : BitVec.sle (1 : W) op_kind = false := (sle_eq_false_iff _ _).mpr hlt1
+        rw [hf1]; simp
+  have hsf_f : ((BitVec.sle (1 : W) op_kind) && ((BitVec.sle op_kind (4 : W)) && (store_fenced != (0 : W)))) = false := by
+    by_cases hr : (1 : Int) ≤ op_kind.toInt ∧ op_kind.toInt ≤ 4
+    · rw [hsf_ok hr]; simp
+    · by_cases h1 : (1 : Int) ≤ op_kind.toInt
+      · have hgt4 : (4 : Int) < op_kind.toInt := by omega
+        have hf4 : BitVec.sle op_kind (4 : W) = false := (sle_eq_false_iff _ _).mpr hgt4
+        rw [hf4]; simp
+      · have hlt1 : op_kind.toInt < (1 : Int) := by omega
+        have hf1 : BitVec.sle (1 : W) op_kind = false := (sle_eq_false_iff _ _).mpr hlt1
+        rw [hf1]; simp
+  have hdn_f : ((op_kind == (2 : W)) && (BitVec.slt file_cls hwm_cls)) = false := by
+    by_cases h2 : op_kind = (2 : W)
+    · have hsf2 : BitVec.slt file_cls hwm_cls = false := (slt_eq_false_iff _ _).mpr (hdn_ok h2)
+      rw [hsf2]; simp
+    · rw [(beq_eq_false_iff _ _).mpr h2]; rfl
+  unfold cap_v21_afs_flow_admit
+  simp only [hlen_f, Bool.false_eq_true, ↓reduceIte, h0, h8, h16, h24, h32, h40, h48, h56, h64, h72, h80,
+    Option.bind_some, bne_self_eq_false, hbnd_f, hbm_f, hsf_f, hmask_ok, hdn_f]
+  cases (op_kind == (1 : W))
+  · rfl
+  · cases (BitVec.slt hwm_cls file_cls) <;> rfl
+
+/-- Concrete valid 11-word slice exercising canonical `allowed_sinks = 63` on WRITE (`hwm = 2, file = 2`). -/
+def c11FullMask63WriteArgs : Slice :=
+  mkWordSlice (88 : W) (fun i =>
+    match i with
+    | 0 => (6 : W)   -- dom_id = 6 (alien-pic)
+    | 1 => (2 : W)   -- op_kind = 2 (WRITE)
+    | 2 => (2 : W)   -- hwm_cls = 2
+    | 3 => (2 : W)   -- file_cls = 2 (satisfies write-down prohibition: file_cls >= hwm_cls)
+    | 4 => (63 : W)  -- allowed_sinks = 63 (canonical full AlienFS sink mask)
+    | 5 => (63 : W)  -- req_sink = 63
+    | 6 => (0 : W)   -- store_fenced = 0
+    | 7 => (1 : W)   -- aosk_bitmap_ready = 1
+    | 8 => (1 : W)   -- files_gen = 1
+    | 9 => (1 : W)   -- cap_gen = 1
+    | _ => (0 : W))  -- hw_frozen = 0
+
+/-- **C11.10 (Full Mask `63` Admitted & `hwm_cls = 3 -> file_cls = 0` WRITE Always Denied)**:
+1. Canonical `allowed_sinks = 63` is cleanly admitted on `c11FullMask63WriteArgs` (`= some 2`).
+2. For EVERY slice with `op_kind = 2`, `hwm_cls = 3`, `file_cls = 0`, `cap_v21_afs_flow_admit`
+   unconditionally returns `some (-1)` (even with `allowed_sinks = 63` and non-zero `req_sink`). -/
+theorem capstone_c11_afs_flow_full_mask_63_and_write_downflow_witness :
+    cap_v21_afs_flow_admit c11FullMask63WriteArgs = some (2 : W) ∧
+    (∀ args : Slice,
+      args.load (8 : W) 0 8 = some (2 : W) →
+      args.load (16 : W) 0 8 = some (3 : W) →
+      args.load (24 : W) 0 8 = some (0 : W) →
+      cap_v21_afs_flow_admit args = some (-1 : W)) :=
+  ⟨Eq.refl _,
+   fun args hop hhwm hfcls =>
+     capstone_c11_afs_flow_write_no_downflow args (3 : W) (0 : W) hop hhwm hfcls (by decide)⟩
+
+/-! ## Section 13: C12 Abstract Whole-OS Provenance Decision Model (`cap_aosw1_snap_admit`) -/
+
+/-- **C12.1 (`cap_aosw1_snap_admit` Full Soundness)**:
+over the extracted pure decision-model leaf (`--strict-unpriv` MIR-verified on x86-64 and AArch64),
+an abstract whole-OS provenance decision model complementing `tools/os_whole_audit.aln`
+(`os-wc-coherent-p` / `os-wc-epoch-step-ok`) and `kkeystore.c`/`ktpm.c` PCR-12 closure invariants
+(not mirroring `kcapstone.c`):
+admission (`= some 1`) forces `args.len >= 72`, `hw_frozen = 0`, `0 <= prev_gen < snap_gen`,
+`(tpm_active != 0 -> pcr12_closed = 1)`, `0 <= taint_cls <= max_allowed_cls <= 3`,
+`audit_hash_ok = 1`, and `0 < dom_count`. -/
+theorem capstone_c12_aosw1_snap_admit_sound (args : Slice)
+    (h : cap_aosw1_snap_admit args = some (1 : W)) :
+    (72 : Int) ≤ args.len.toInt ∧
+    ∃ snap_gen prev_gen hw_frozen taint_cls max_allowed_cls
+      tpm_active pcr12_closed audit_hash_ok dom_count : W,
+      args.load (0 : W) 0 8 = some snap_gen ∧
+      args.load (8 : W) 0 8 = some prev_gen ∧
+      args.load (16 : W) 0 8 = some hw_frozen ∧
+      args.load (24 : W) 0 8 = some taint_cls ∧
+      args.load (32 : W) 0 8 = some max_allowed_cls ∧
+      args.load (40 : W) 0 8 = some tpm_active ∧
+      args.load (48 : W) 0 8 = some pcr12_closed ∧
+      args.load (56 : W) 0 8 = some audit_hash_ok ∧
+      args.load (64 : W) 0 8 = some dom_count ∧
+      hw_frozen = (0 : W) ∧
+      (0 : Int) ≤ prev_gen.toInt ∧ prev_gen.toInt < snap_gen.toInt ∧
+      (tpm_active ≠ (0 : W) → pcr12_closed = (1 : W)) ∧
+      (0 : Int) ≤ taint_cls.toInt ∧ taint_cls.toInt ≤ max_allowed_cls.toInt ∧
+      max_allowed_cls.toInt ≤ 3 ∧
+      audit_hash_ok = (1 : W) ∧
+      (0 : Int) < dom_count.toInt := by
+  unfold cap_aosw1_snap_admit at h; dsimp only at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
+  · cases h
+  · have hlen_ge : (72 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨snap_gen, h0, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨prev_gen, h8, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨hw_frozen, h16, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨taint_cls, h24, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨max_cls, h32, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨tpm_act, h40, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨pcr12, h48, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨ahash, h56, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨dcnt, h64, h⟩
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hhwf, h⟩
+    · cases h
+    · have hhw0 : hw_frozen = (0 : W) := (bne_eq_false_iff _ _).mp hhwf
+      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hgen, h⟩
+      · cases h
+      · simp only [Bool.or_eq_false_iff, slt_eq_false_iff, sle_eq_false_iff] at hgen
+        rcases hgen with ⟨hp0, hgt⟩
+        rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨htpm, h⟩
+        · cases h
+        · have htpm_imp : tpm_act ≠ (0 : W) → pcr12 = (1 : W) := by
+            intro hne
+            have hbt : (tpm_act != (0 : W)) = true := bne_iff_ne.mpr hne
+            rw [hbt, Bool.true_and] at htpm
+            exact (bne_eq_false_iff _ _).mp htpm
+          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨htc, h⟩
+          · cases h
+          · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at htc
+            rcases htc with ⟨ht0, _, _, hm3, htm⟩
+            rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlast, _⟩
+            · cases h
+            · simp only [Bool.or_eq_false_iff, bne_eq_false_iff, sle_eq_false_iff] at hlast
+              exact ⟨hlen_ge, snap_gen, prev_gen, hw_frozen, taint_cls, max_cls,
+                tpm_act, pcr12, ahash, dcnt,
+                h0, h8, h16, h24, h32, h40, h48, h56, h64,
+                hhw0, hp0, hgt, htpm_imp, ht0, htm, hm3, hlast.1, hlast.2⟩
+
+/-- **C12.2 (Strict Generation Monotonicity / Replay Rejection)**:
+any snapshot with `snap_gen <= prev_gen` is rejected (`!= some 1`). -/
+theorem capstone_c12_aosw1_strict_gen_monotone (args : Slice) (sg pg : W)
+    (hsg : args.load (0 : W) 0 8 = some sg)
+    (hpg : args.load (8 : W) 0 8 = some pg)
+    (hle : sg.toInt ≤ pg.toInt) :
+    cap_aosw1_snap_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c12_aosw1_snap_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h0 := hb.1
+    have h8 := hb.2.1
+    have hgt := hb.2.2.2.2.2.2.2.2.2.2.2.1
+    rw [hsg] at h0; cases h0
+    rw [hpg] at h8; cases h8
+    omega
+
+/-- **C12.3 (`hw_frozen` Fail-Closed Propagation into Audit Deny)**:
+whenever `hw_frozen != 0`, `cap_aosw1_snap_admit` never returns `some 1`. -/
+theorem capstone_c12_aosw1_hw_frozen_propagates_deny (args : Slice) (hwf : W)
+    (hhw : args.load (16 : W) 0 8 = some hwf) (hne : hwf ≠ (0 : W)) :
+    cap_aosw1_snap_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c12_aosw1_snap_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h16 := hb.2.2.1
+    have hhw0 := hb.2.2.2.2.2.2.2.2.2.1
+    rw [hhw] at h16; cases h16
+    exact absurd hhw0 hne
+
+/-- **C12.4 (TPM PCR-12 Close Necessity)**:
+when `tpm_active != 0` and `pcr12_closed != 1` (in particular `pcr12_closed = 0`), provenance
+closure is rejected (`!= some 1`). -/
+theorem capstone_c12_aosw1_tpm_requires_pcr12_closed (args : Slice) (tpm pcr12 : W)
+    (htpm : args.load (40 : W) 0 8 = some tpm)
+    (hpcr : args.load (48 : W) 0 8 = some pcr12)
+    (hact : tpm ≠ (0 : W)) (hopen : pcr12 ≠ (1 : W)) :
+    cap_aosw1_snap_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c12_aosw1_snap_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h40 := hb.2.2.2.2.2.1
+    have h48 := hb.2.2.2.2.2.2.1
+    have himp := hb.2.2.2.2.2.2.2.2.2.2.2.2.1
+    rw [htpm] at h40; cases h40
+    rw [hpcr] at h48; cases h48
+    exact absurd (himp hact) hopen
+
+/-- **C12.5 (Taint Ceiling Enforcement)**:
+whenever `taint_cls > max_allowed_cls`, `cap_aosw1_snap_admit` never returns `some 1`. -/
+theorem capstone_c12_aosw1_taint_ceiling_enforced (args : Slice) (tc mc : W)
+    (htc : args.load (24 : W) 0 8 = some tc)
+    (hmc : args.load (32 : W) 0 8 = some mc)
+    (hover : mc.toInt < tc.toInt) :
+    cap_aosw1_snap_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c12_aosw1_snap_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h24 := hb.2.2.2.1
+    have h32 := hb.2.2.2.2.1
+    have hle := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    rw [htc] at h24; cases h24
+    rw [hmc] at h32; cases h32
+    omega
+
+/-- **C12.6 (Audit Digest Integrity Necessity)**:
+whenever `audit_hash_ok != 1` (in particular `0`), `cap_aosw1_snap_admit` never returns `some 1`. -/
+theorem capstone_c12_aosw1_audit_hash_required (args : Slice) (ah : W)
+    (hah : args.load (56 : W) 0 8 = some ah) (hbad : ah ≠ (1 : W)) :
+    cap_aosw1_snap_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c12_aosw1_snap_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h56 := hb.2.2.2.2.2.2.2.1
+    have hah1 := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    rw [hah] at h56; cases h56
+    exact absurd hah1 hbad
+
+/-- **C12.7 (Non-Empty Domain Table Invariant)**:
+whenever `dom_count <= 0` (in particular `0`), `cap_aosw1_snap_admit` never returns `some 1`. -/
+theorem capstone_c12_aosw1_nonempty_doms_required (args : Slice) (dc : W)
+    (hdc : args.load (64 : W) 0 8 = some dc) (hle : dc.toInt ≤ 0) :
+    cap_aosw1_snap_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c12_aosw1_snap_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h64 := hb.2.2.2.2.2.2.2.2.1
+    have hpos := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    rw [hdc] at h64; cases h64
+    omega
+
+/-- **C12.8 (Sound Acceptance Sufficiency)**:
+whenever `args.len >= 72` and all 9 provenance fields satisfy the admission invariants,
+`cap_aosw1_snap_admit args = some 1`. -/
+theorem capstone_c12_aosw1_snap_admit_sufficient (args : Slice)
+    (snap_gen prev_gen taint_cls max_cls tpm_act pcr12 dcnt : W)
+    (hlen : (72 : Int) ≤ args.len.toInt)
+    (h0 : args.load (0 : W) 0 8 = some snap_gen)
+    (h8 : args.load (8 : W) 0 8 = some prev_gen)
+    (h16 : args.load (16 : W) 0 8 = some (0 : W))
+    (h24 : args.load (24 : W) 0 8 = some taint_cls)
+    (h32 : args.load (32 : W) 0 8 = some max_cls)
+    (h40 : args.load (40 : W) 0 8 = some tpm_act)
+    (h48 : args.load (48 : W) 0 8 = some pcr12)
+    (h56 : args.load (56 : W) 0 8 = some (1 : W))
+    (h64 : args.load (64 : W) 0 8 = some dcnt)
+    (hp0 : (0 : Int) ≤ prev_gen.toInt) (hgt : prev_gen.toInt < snap_gen.toInt)
+    (htpm_ok : tpm_act ≠ (0 : W) → pcr12 = (1 : W))
+    (ht0 : (0 : Int) ≤ taint_cls.toInt) (htm : taint_cls.toInt ≤ max_cls.toInt)
+    (hm3 : max_cls.toInt ≤ 3) (hdc : (0 : Int) < dcnt.toInt) :
+    cap_aosw1_snap_admit args = some (1 : W) := by
+  have hlen_f : BitVec.slt args.len (72 : W) = false := (slt_eq_false_iff _ _).mpr hlen
+  have hgen_f : ((BitVec.slt prev_gen (0 : W)) || (BitVec.sle snap_gen prev_gen)) = false := by
+    simp only [Bool.or_eq_false_iff, slt_eq_false_iff, sle_eq_false_iff]
+    exact ⟨hp0, hgt⟩
+  have htpm_f : ((tpm_act != (0 : W)) && (pcr12 != (1 : W))) = false := by
+    by_cases hne : tpm_act = (0 : W)
+    · subst hne; rfl
+    · rw [htpm_ok hne]; simp
+  have htc_f : ((BitVec.slt taint_cls (0 : W)) || ((BitVec.slt (3 : W) taint_cls) ||
+      ((BitVec.slt max_cls (0 : W)) || ((BitVec.slt (3 : W) max_cls) ||
+      (BitVec.slt max_cls taint_cls))))) = false := by
+    have h0i : (0 : W).toInt = 0 := rfl
+    have h3i : (3 : W).toInt = 3 := rfl
+    simp only [Bool.or_eq_false_iff, slt_eq_false_iff]
+    exact ⟨ht0, by omega, by omega, hm3, htm⟩
+  have hdc_f : BitVec.sle dcnt (0 : W) = false := (sle_eq_false_iff _ _).mpr hdc
+  unfold cap_aosw1_snap_admit
+  simp only [hlen_f, Bool.false_eq_true, ↓reduceIte, h0, h8, h16, h24, h32, h40, h48, h56, h64,
+    Option.bind_some, bne_self_eq_false, hgen_f, htpm_f, htc_f, hdc_f, Bool.or_self]
+
+/-! ## Section 14: C13 `CAPSTONE-A64-V1` Slot A/B, `AOSFLR1` & Stage-1 DMA Quarantine Decision Models (`cap_a64_boot_admit`, `cap_a64_quarantine_latch`) -/
+
+/-- **C13.1 (`cap_a64_boot_admit` Full Soundness)**:
+over the extracted pure decision-model leaf (`--strict-unpriv` MIR-verified on x86-64 and AArch64,
+mirroring `unified_a64/kernel_a64.c` and `g_stage1_dma_quarantined` in `virtio_mmio_a64.c`):
+admission (`= some 1`) forces `args.len >= 72`, `stage1_dma_faulted = 0` (healthy Stage-1 aperture),
+`topo_ok = 1`, `active_slot ∈ {0, 1}`, `slot_sig_ok = 1`, `merkle_ok = 1`, `elf_a64_ok = 1`,
+`0 <= floor_svn <= rel_svn`, and `fp_simd_count = 0`. -/
+theorem capstone_c13_a64_boot_admit_sound (args : Slice)
+    (h : cap_a64_boot_admit args = some (1 : W)) :
+    (72 : Int) ≤ args.len.toInt ∧
+    ∃ active_slot slot_sig_ok merkle_ok elf_a64_ok floor_svn rel_svn
+      topo_ok stage1_dma_faulted fp_simd_count : W,
+      args.load (0 : W) 0 8 = some active_slot ∧
+      args.load (8 : W) 0 8 = some slot_sig_ok ∧
+      args.load (16 : W) 0 8 = some merkle_ok ∧
+      args.load (24 : W) 0 8 = some elf_a64_ok ∧
+      args.load (32 : W) 0 8 = some floor_svn ∧
+      args.load (40 : W) 0 8 = some rel_svn ∧
+      args.load (48 : W) 0 8 = some topo_ok ∧
+      args.load (56 : W) 0 8 = some stage1_dma_faulted ∧
+      args.load (64 : W) 0 8 = some fp_simd_count ∧
+      stage1_dma_faulted = (0 : W) ∧
+      topo_ok = (1 : W) ∧
+      (active_slot = (0 : W) ∨ active_slot = (1 : W)) ∧
+      slot_sig_ok = (1 : W) ∧
+      merkle_ok = (1 : W) ∧
+      elf_a64_ok = (1 : W) ∧
+      (0 : Int) ≤ floor_svn.toInt ∧ floor_svn.toInt ≤ rel_svn.toInt ∧
+      fp_simd_count = (0 : W) := by
+  unfold cap_a64_boot_admit at h; dsimp only at h
+  rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hlen, h⟩
+  · cases h
+  · have hlen_ge : (72 : Int) ≤ args.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨slot, h0, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨sig, h8, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨mk, h16, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨elf, h24, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨fsvn, h32, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨rsvn, h40, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨topo, h48, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨quar, h56, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨fp, h64, h⟩
+    rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hq, h⟩
+    · cases h
+    · have hq0 : quar = (0 : W) := (bne_eq_false_iff _ _).mp hq
+      rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨ht, h⟩
+      · cases h
+      · have ht1 : topo = (1 : W) := (bne_eq_false_iff _ _).mp ht
+        rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hsl, h⟩
+        · cases h
+        · simp only [Bool.and_eq_false_iff, bne_eq_false_iff] at hsl
+          rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hcry, h⟩
+          · cases h
+          · simp only [Bool.or_eq_false_iff, bne_eq_false_iff] at hcry
+            rcases hcry with ⟨hsig1, hmk1, helf1⟩
+            rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hsvn, h⟩
+            · cases h
+            · simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hsvn
+              rcases if_eq_some_elim h with ⟨_, h⟩ | ⟨hfp, _⟩
+              · cases h
+              · have hfp0 : fp = (0 : W) := (bne_eq_false_iff _ _).mp hfp
+                exact ⟨hlen_ge, slot, sig, mk, elf, fsvn, rsvn, topo, quar, fp,
+                  h0, h8, h16, h24, h32, h40, h48, h56, h64,
+                  hq0, ht1, hsl, hsig1, hmk1, helf1, hsvn.1, hsvn.2, hfp0⟩
+
+/-- **C13.2 (Stage-1 DMA Fault-Quarantine Denial)**:
+whenever `stage1_dma_faulted != 0` (matching `g_stage1_dma_quarantined != 0` in `virtio_mmio_a64.c`),
+`cap_a64_boot_admit` never returns `some 1`. -/
+theorem capstone_c13_a64_dma_quarantine_denies (args : Slice) (q : W)
+    (hq : args.load (56 : W) 0 8 = some q) (hne : q ≠ (0 : W)) :
+    cap_a64_boot_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c13_a64_boot_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h56 := hb.2.2.2.2.2.2.2.1
+    have hq0 := hb.2.2.2.2.2.2.2.2.2.1
+    rw [hq] at h56; cases h56
+    exact absurd hq0 hne
+
+/-- **C13.3 (Fail-Closed Topology / INTID Mismatch Denial)**:
+whenever `topo_ok != 1`, `cap_a64_boot_admit` never returns `some 1`. -/
+theorem capstone_c13_a64_topo_mismatch_denies (args : Slice) (topo : W)
+    (ht : args.load (48 : W) 0 8 = some topo) (hne : topo ≠ (1 : W)) :
+    cap_a64_boot_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c13_a64_boot_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h48 := hb.2.2.2.2.2.2.1
+    have ht1 := hb.2.2.2.2.2.2.2.2.2.2.1
+    rw [ht] at h48; cases h48
+    exact absurd ht1 hne
+
+/-- **C13.4 (`AOSFLR1` Anti-Rollback Enforcement)**:
+whenever `rel_svn < floor_svn`, `cap_a64_boot_admit` never returns `some 1`. -/
+theorem capstone_c13_a64_anti_rollback_denies (args : Slice) (fsvn rsvn : W)
+    (hf : args.load (32 : W) 0 8 = some fsvn)
+    (hr : args.load (40 : W) 0 8 = some rsvn)
+    (hlt : rsvn.toInt < fsvn.toInt) :
+    cap_a64_boot_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c13_a64_boot_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h32 := hb.2.2.2.2.1
+    have h40 := hb.2.2.2.2.2.1
+    have hle := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+    rw [hf] at h32; cases h32
+    rw [hr] at h40; cases h40
+    omega
+
+/-- **C13.5 (Invalid Slot Denial)**:
+any `active_slot` outside `{0, 1}` (Slot A / Slot B) is rejected (`!= some 1`). -/
+theorem capstone_c13_a64_invalid_slot_denies (args : Slice) (slot : W)
+    (hs : args.load (0 : W) 0 8 = some slot)
+    (hne0 : slot ≠ (0 : W)) (hne1 : slot ≠ (1 : W)) :
+    cap_a64_boot_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c13_a64_boot_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h0 := hb.1
+    have hsl := hb.2.2.2.2.2.2.2.2.2.2.2.1
+    rw [hs] at h0; cases h0
+    rcases hsl with h0' | h1'
+    · exact absurd h0' hne0
+    · exact absurd h1' hne1
+
+/-- **C13.6 (Signature, Merkle & `EM_AARCH64` ELF Necessity)**:
+if any of `slot_sig_ok`, `merkle_ok`, or `elf_a64_ok` is not `1`, boot is denied (`!= some 1`). -/
+theorem capstone_c13_a64_crypto_and_elf_required (args : Slice) (sig mk elf : W)
+    (hsig : args.load (8 : W) 0 8 = some sig)
+    (hmk : args.load (16 : W) 0 8 = some mk)
+    (helf : args.load (24 : W) 0 8 = some elf)
+    (hbad : sig ≠ (1 : W) ∨ mk ≠ (1 : W) ∨ elf ≠ (1 : W)) :
+    cap_a64_boot_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c13_a64_boot_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h8 := hb.2.1
+    have h16 := hb.2.2.1
+    have h24 := hb.2.2.2.1
+    have hp := hb.2.2.2.2.2.2.2.2.2.2.2.2
+    have hs1 := hp.1
+    have hm1 := hp.2.1
+    have he1 := hp.2.2.1
+    rw [hsig] at h8; cases h8
+    rw [hmk] at h16; cases h16
+    rw [helf] at h24; cases h24
+    rcases hbad with h1 | h2 | h3
+    · exact absurd hs1 h1
+    · exact absurd hm1 h2
+    · exact absurd he1 h3
+
+/-- **C13.7 (Zero FP/SIMD Invariant Necessity)**:
+any non-zero `fp_simd_count` denies boot (`!= some 1`). -/
+theorem capstone_c13_a64_fp_simd_nonzero_denies (args : Slice) (fp : W)
+    (hfp : args.load (64 : W) 0 8 = some fp) (hne : fp ≠ (0 : W)) :
+    cap_a64_boot_admit args ≠ some (1 : W) := by
+  intro h
+  match (capstone_c13_a64_boot_admit_sound args h).2 with
+  | ⟨_, _, _, _, _, _, _, _, _, hb⟩ =>
+    have h64 := hb.2.2.2.2.2.2.2.2.1
+    have hfp0 := hb.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+    rw [hfp] at h64; cases h64
+    exact absurd hfp0 hne
+
+/-- **C13.8 (Short Buffer Fail-Closed)**:
+any argument buffer shorter than 72 bytes immediately fails closed to `some 0`. -/
+theorem capstone_c13_a64_short_slice_denies (args : Slice)
+    (hshort : args.len.toInt < 72) :
+    cap_a64_boot_admit args = some (0 : W) := by
+  have hlt : BitVec.slt args.len (72 : W) = true :=
+    (BitVec.slt_iff_toInt_lt (x := args.len) (y := (72 : W))).mpr hshort
+  unfold cap_a64_boot_admit
+  rw [hlt]; rfl
+
+/-- **C13.9 (Slot A / Slot B Symmetric Admission Sufficiency)**:
+whenever `args.len >= 72`, `active_slot ∈ {0, 1}`, and all Stage-1 invariants hold,
+BOTH Slot A (`0`) and Slot B (`1`) are symmetrically admitted (`cap_a64_boot_admit args = some 1`). -/
+theorem capstone_c13_a64_slot_ab_symmetric_sufficient (args : Slice)
+    (slot fsvn rsvn : W)
+    (hlen : (72 : Int) ≤ args.len.toInt)
+    (hsl : slot = (0 : W) ∨ slot = (1 : W))
+    (h0 : args.load (0 : W) 0 8 = some slot)
+    (h8 : args.load (8 : W) 0 8 = some (1 : W))
+    (h16 : args.load (16 : W) 0 8 = some (1 : W))
+    (h24 : args.load (24 : W) 0 8 = some (1 : W))
+    (h32 : args.load (32 : W) 0 8 = some fsvn)
+    (h40 : args.load (40 : W) 0 8 = some rsvn)
+    (h48 : args.load (48 : W) 0 8 = some (1 : W))
+    (h56 : args.load (56 : W) 0 8 = some (0 : W))
+    (h64 : args.load (64 : W) 0 8 = some (0 : W))
+    (hf0 : (0 : Int) ≤ fsvn.toInt) (hge : fsvn.toInt ≤ rsvn.toInt) :
+    cap_a64_boot_admit args = some (1 : W) := by
+  have hlen_f : BitVec.slt args.len (72 : W) = false := (slt_eq_false_iff _ _).mpr hlen
+  have hsl_f : ((slot != (0 : W)) && (slot != (1 : W))) = false := by
+    rcases hsl with rfl | rfl <;> rfl
+  have hsvn_f : ((BitVec.slt fsvn (0 : W)) || (BitVec.slt rsvn fsvn)) = false := by
+    simp only [Bool.or_eq_false_iff, slt_eq_false_iff]
+    exact ⟨hf0, hge⟩
+  unfold cap_a64_boot_admit
+  simp only [hlen_f, Bool.false_eq_true, ↓reduceIte, h0, h8, h16, h24, h32, h40, h48, h56, h64,
+    Option.bind_some, bne_self_eq_false, hsl_f, hsvn_f, Bool.or_self]
+
+/-- **C13.10 (Permanent Stage-1 DMA Quarantine Latch Irreversibility)**:
+once `prev_faulted != 0` (fault-quarantined aperture after VirtIO probe timeout / ring-ID mismatch /
+reset failure), `cap_a64_quarantine_latch` ALWAYS returns `some 1` for EVERY `fault_event`
+(including `fault_event = 0`), proving genuine monotonic permanence. -/
+theorem capstone_c13_quarantine_latch_irreversible (latch_args : Slice) (prev_faulted : W)
+    (hlen : (16 : Int) ≤ latch_args.len.toInt)
+    (hprev : latch_args.load (0 : W) 0 8 = some prev_faulted)
+    (hfaulted : prev_faulted ≠ (0 : W)) :
+    cap_a64_quarantine_latch latch_args = some (1 : W) := by
+  have hlen_f : BitVec.slt latch_args.len (16 : W) = false := (slt_eq_false_iff _ _).mpr hlen
+  rcases slice_load8_some_of_le latch_args (8 : W) (by decide) (by change (8 : Int) + 8 ≤ _; omega) with ⟨fe, hfe⟩
+  have hpf : (prev_faulted != (0 : W)) = true := bne_iff_ne.mpr hfaulted
+  unfold cap_a64_quarantine_latch
+  simp only [hlen_f, Bool.false_eq_true, ↓reduceIte, hprev, hfe, Option.bind_some, hpf, Bool.true_or]
+
+/-- **C13.11 (Two-Step Quarantine Latch -> Boot Denial Composition)**:
+composing `cap_a64_quarantine_latch` across any fault event (`fault_event1 != 0`), then any
+subsequent transition (even with `fault_event2 = 0`), and feeding the latched output into
+`cap_a64_boot_admit` (`stage1_dma_faulted` at byte offset 56) unconditionally guarantees
+`q1 = 1`, `q2 = 1`, and `cap_a64_boot_admit boot_args = some 0` (boot denied). -/
+theorem capstone_c13_quarantine_latch_blocks_boot
+    (latch1 latch2 boot_args : Slice) (fe1 q1 q2 : W)
+    (hlen1 : (16 : Int) ≤ latch1.len.toInt)
+    (hfe1 : latch1.load (8 : W) 0 8 = some fe1)
+    (hfe1_nz : fe1 ≠ (0 : W))
+    (hl1 : cap_a64_quarantine_latch latch1 = some q1)
+    (hlen2 : (16 : Int) ≤ latch2.len.toInt)
+    (hprev2 : latch2.load (0 : W) 0 8 = some q1)
+    (hl2 : cap_a64_quarantine_latch latch2 = some q2)
+    (hboot_q : boot_args.load (56 : W) 0 8 = some q2) :
+    q1 = (1 : W) ∧ q2 = (1 : W) ∧ cap_a64_boot_admit boot_args = some (0 : W) := by
+  have hlen1_f : BitVec.slt latch1.len (16 : W) = false := (slt_eq_false_iff _ _).mpr hlen1
+  rcases slice_load8_some_of_le latch1 (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨p1, hp1⟩
+  have hfe1_b : (fe1 != (0 : W)) = true := bne_iff_ne.mpr hfe1_nz
+  unfold cap_a64_quarantine_latch at hl1
+  simp only [hlen1_f, Bool.false_eq_true, ↓reduceIte, hp1, hfe1, Option.bind_some, hfe1_b, Bool.or_true] at hl1
+  have hq1 : q1 = (1 : W) := (Option.some.inj hl1).symm
+  subst hq1
+  have hq2_eq := capstone_c13_quarantine_latch_irreversible latch2 (1 : W) hlen2 hprev2 (by decide)
+  rw [hq2_eq] at hl2
+  have hq2 : q2 = (1 : W) := (Option.some.inj hl2).symm
+  subst hq2
+  refine ⟨rfl, rfl, ?_⟩
+  unfold cap_a64_boot_admit
+  cases hbl : BitVec.slt boot_args.len (72 : W)
+  · have hbl_ge : (72 : Int) ≤ boot_args.len.toInt := (slt_eq_false_iff _ _).mp hbl
+    rcases slice_load8_some_of_le boot_args (0 : W) (by decide) (by change (0 : Int) + 8 ≤ _; omega) with ⟨b0, hb0⟩
+    rcases slice_load8_some_of_le boot_args (8 : W) (by decide) (by change (8 : Int) + 8 ≤ _; omega) with ⟨b8, hb8⟩
+    rcases slice_load8_some_of_le boot_args (16 : W) (by decide) (by change (16 : Int) + 8 ≤ _; omega) with ⟨b16, hb16⟩
+    rcases slice_load8_some_of_le boot_args (24 : W) (by decide) (by change (24 : Int) + 8 ≤ _; omega) with ⟨b24, hb24⟩
+    rcases slice_load8_some_of_le boot_args (32 : W) (by decide) (by change (32 : Int) + 8 ≤ _; omega) with ⟨b32, hb32⟩
+    rcases slice_load8_some_of_le boot_args (40 : W) (by decide) (by change (40 : Int) + 8 ≤ _; omega) with ⟨b40, hb40⟩
+    rcases slice_load8_some_of_le boot_args (48 : W) (by decide) (by change (48 : Int) + 8 ≤ _; omega) with ⟨b48, hb48⟩
+    rcases slice_load8_some_of_le boot_args (64 : W) (by decide) (by change (64 : Int) + 8 ≤ _; omega) with ⟨b64, hb64⟩
+    simp only [Bool.false_eq_true, ↓reduceIte, hb0, hb8, hb16, hb24, hb32, hb40, hb48, hboot_q, hb64,
+      Option.bind_some]
+    rfl
+  · rfl
 
 end AlienOSCapstoneBridge

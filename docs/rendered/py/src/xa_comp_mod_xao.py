@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 162 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 163 fns, 0 structs | 13 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2304,6 +2304,15 @@ def xa_xao_opt_hooks_a64(local_set, force_2):
             [sym("b"), "xfn:xa-std-f64-parse"]
         ]
 
+# Compile AArch64 XAO functions sequentially for verified builds or below 32 functions, else via 8-way `pmap-vec`.
+# local
+def xa_air_xao_a64_compile_par(funcs, mod_data, fn_lbl_map, data_map, cmod, check_p):
+    if (al_truthy(check_p) or (xa_list_len(funcs) < 32)):
+        return xa_be_a64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, None, check_p, None)
+    else:
+        cmodp = (cmod if (mod_data is None) else xa_air_preintern_data_loop(mod_data, cmod))
+        return xa_be_a64_compile_mod_par(funcs, fn_lbl_map, data_map, cmodp, None, check_p)
+
 # Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 # !caps: (!jit !io !try)
 def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xao7_p, xme_p):
@@ -2314,10 +2323,16 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     _pchk = xa_check_pure_syntax(mforms)
     no_tc = xa_cli_no_typecheck_p()
     strict_tc = (None if al_equal(objid, "std_") else xa_cli_strict_types_p())
+    o2 = xa_cli_o2_p()
     mod0a = xa_cmod_new()
-    mod0b = (
-        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+    cflags = (
+        xa_cflags_with_tc(None, no_tc, strict_tc)
         if (al_truthy(no_tc) or al_truthy(strict_tc))
+        else None
+    )
+    mod0b = (
+        xa_cmod_upd(mod0a, _o2, [o2, None, None, cflags])
+        if (al_truthy(o2) or al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
     mod0 = xa_be_a64_cmod_with_lse(
@@ -2337,7 +2352,17 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
         else xa_check_fn_caps_mod(mod1s0, None)
     )
     mod1f = xa_infer_fixparams(mod1s)
-    mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f))
+    mres0 = (
+        xa_o2_mres_build(xa_cmod_xcmfunord(mod1f), xa_cmod_xcmfuns(mod1f), None)
+        if al_truthy(o2)
+        else None
+    )
+    mod1ty0 = (
+        xa_air_prep_cmod_canon_tail(mod1f, mres0, True)
+        if al_truthy(o2)
+        else xa_infer_types_mod(mod1f)
+    )
+    mod1ty = xa_xao_eta_wrap_effpoly_mod(mod1ty0)
     local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None)
     extalist1 = xa_xao_gen_ref_externs(gen_refs, local_set, extalist)
     alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm))
@@ -2369,14 +2394,14 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     )
     cmod0b = xa_be_a64_cmod_set_data(mod1ty, lam_dacc)
     f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None)
-    u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, verify_ir, None)
+    u_res = xa_air_xao_a64_compile_par(head(f_sp), mod_data, fn_lbl_map, data_map, cmod0b, verify_ir)
     u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))
     u_irs = nth(0, u_pl)
     cmod0c1 = xa_be_a64_cmod_reset_code(nth(1, u_pl))
     t_res = (
         xa_air_ok([None, cmod0c1])
         if (tail(f_sp) is None)
-        else xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, verify_ir, None)
+        else xa_air_xao_a64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1, verify_ir)
     )
     t_pl = (raise_err(tail(t_res)) if al_truthy(xa_air_err_p(t_res)) else tail(t_res))
     t_irs = nth(0, t_pl)
