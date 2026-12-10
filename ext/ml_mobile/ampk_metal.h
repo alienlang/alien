@@ -64,11 +64,51 @@ enum {
     AMPK_MTL_REJ_PIPELINE = 24,
     AMPK_MTL_REJ_BUFFER_WRAP = 25,
     AMPK_MTL_REJ_PROBE = 26,
-    AMPK_MTL_REJ_FOOTPRINT = 27
+    AMPK_MTL_REJ_FOOTPRINT = 27,
+    AMPK_MTL_REJ_POLICY = 28,
+    AMPK_MTL_REJ_BAD_PROFILE = 29,
+    AMPK_MTL_REJ_DEVICE_BIND = 30
 };
 
 /* Canonical compile-options tag required by the Section 8.4 qualification table. */
 #define AMPK_MTL_COMPILE_TAG "safe-precise-nocontract"
+
+/* Hardware 5-tuple arithmetic flags for metal-ftz-v1 (Addendum Section 3). */
+enum {
+    AMPK_FTZ_TINY_BEFORE_ROUNDING = 0,
+    AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE = 1,
+    AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT = 2
+};
+
+enum {
+    AMPK_FTZ_SIGN_NA = 0,
+    AMPK_FTZ_SIGN_SIGNED = 1,
+    AMPK_FTZ_SIGN_PLUS_ZERO = 2
+};
+
+/* Portable Apple GPU family numeric constants matching Metal's MTLGPUFamilyApple1..10. */
+enum {
+    AMPK_MTL_FAMILY_NONE = 0,
+    AMPK_MTL_FAMILY_APPLE1 = 1001,
+    AMPK_MTL_FAMILY_APPLE2 = 1002,
+    AMPK_MTL_FAMILY_APPLE3 = 1003,
+    AMPK_MTL_FAMILY_APPLE4 = 1004,
+    AMPK_MTL_FAMILY_APPLE5 = 1005,
+    AMPK_MTL_FAMILY_APPLE6 = 1006,
+    AMPK_MTL_FAMILY_APPLE7 = 1007,
+    AMPK_MTL_FAMILY_APPLE8 = 1008,
+    AMPK_MTL_FAMILY_APPLE9 = 1009,
+    AMPK_MTL_FAMILY_APPLE10 = 1010
+};
+
+typedef struct {
+    uint8_t input_daz;
+    uint8_t tininess_rule;
+    uint8_t compare_daz;
+    uint8_t daz_sign;
+    uint8_t ftz_sign;
+    uint8_t pad[3];
+} ampk_metal_ftz_params;
 
 /* Command-buffer error injection bitmask targets for ampk_metal_test_set_cmd_err_hook. */
 enum {
@@ -104,7 +144,7 @@ typedef struct {
     uint32_t vocab;
 } ampk_metal_plan_demand;
 
-/* Section 8.4 GPU-family qualification entry. */
+/* Section 8.4 + Bounded-FTZ Addendum GPU-family qualification entry. */
 typedef struct {
     const char *device_model_prefix;
     const char *gpu_family;
@@ -112,15 +152,19 @@ typedef struct {
     uint64_t msl_hash;
     const char *compile_opts_tag;
     uint64_t allowance_bytes;
+    uint32_t profile;
+    uint32_t highest_apple_gpu_family;
+    const char *mtl_device_name;
+    ampk_metal_ftz_params ftz;
     ampk_metal_envelope env;
 } ampk_metal_qual_entry;
 
 /* Metal open statistics reported per opened model (Section 7.3 step 9, Section 7.4). */
 typedef struct {
     uint32_t active;
+    uint32_t profile;
     uint32_t fallback_reason;
     uint32_t object_created;
-    uint32_t pad0;
     uint64_t residual_bytes;
     uint64_t step_metal_bytes;
     char gpu_family[32];
@@ -136,6 +180,9 @@ typedef struct {
     int is_ios_on_mac;
     int has_override_entry;
     int skip_msl_hash_check;
+    int has_live_device_mock;
+    uint32_t live_gpu_family;
+    const char *live_device_name;
     ampk_metal_qual_entry override_entry;
     const ampk_metal_qual_entry *custom_table;
     size_t custom_table_count;
@@ -144,8 +191,12 @@ typedef struct {
 typedef void (*ampk_metal_create_cb_fn)(void *ctx);
 typedef int (*ampk_metal_footprint_hook_fn)(void *ctx, uint64_t *out_bytes);
 
-/* Built-in qualification table accessor (ampk_metal_meta.c). */
+/* Built-in qualification table accessor and cross-profile non-intersection validator (ampk_metal_meta.c). */
 const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
+int ampk_metal_ftz_params_valid(const ampk_metal_ftz_params *p);
+int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
+int ampk_metal_qual_table_valid(const ampk_metal_qual_entry *tab, size_t cnt);
+int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
 
 /* Step 4 prefix-level eligibility and Metal budget computation (ZERO Metal framework calls).
  * Returns 1 if prefix-eligible (populating out_qe and optional out_metal_bi), else 0 with out_reason. */
