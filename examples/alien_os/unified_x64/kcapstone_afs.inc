@@ -93,8 +93,10 @@ static u8 g_afs_rec_dev_failed;      /* a staged-recovery write/flush reached th
  * its Cut 2 after the fence latched). Readiness never clears it, so a racing SYS_SVC_READY can never reopen. */
 static u32 g_afs_cut1_mask;
 
-/* V2.1 TPM/Keystore mode uses kkeystore.c + AOSKBLK1 authority; Track 4B's V1 AlienFS authority runs only when
- * G_BOOT_INFO_FLAG_TPM is clear. */
+/* V2.1 TPM/Keystore mode shares the full Section 2.2 kernel information-flow authority (ticket provenance snapshots,
+ * reply-descriptor taint folding, SPACE_MUT_PLAN/END policy checks, writer freeze, Cut-1/STORE_FENCE latching, and
+ * receive-time delivery rechecks); this predicate only governs V2.1-specific OP_FS_ATTACH_KEYSTORE bootstrap admission
+ * and multi-block CoW writes before flush inside an active reservation or staged recovery. */
 static inline int afs_is_v21_tpm_mode(void) {
     const struct boot_info_cap *bi = (const struct boot_info_cap *)(uintptr_t)G_BOOT_INFO;
     return (bi->flags & G_BOOT_INFO_FLAG_TPM) != 0;
@@ -102,7 +104,6 @@ static inline int afs_is_v21_tpm_mode(void) {
 
 /* The store is halted: fence latched or a Files / blk_drv Cut 1 not yet latched by its Cut 2. */
 static int afs_halted(void) {
-    if (afs_is_v21_tpm_mode()) return 0;
     return __atomic_load_n(&g_afs_fence, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_afs_cut1_mask, __ATOMIC_ACQUIRE);
 }
 
@@ -175,7 +176,6 @@ static u64 afs_live_blk_gen(void) {
 static void afs_fence_latch_locked(u64 fenced_gen) {
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
-    if (afs_is_v21_tpm_mode()) return;
     for (unsigned sid = 1; sid <= 3; ++sid) {
         if ((g_space_epoch[sid] & 1ull) == 0) g_space_epoch[sid]++;
         g_space_needs_reconcile[sid] = 1;
@@ -256,7 +256,6 @@ int capstone_afs_writer_reserved_locked(unsigned slot) {
 /* Records the AlienFS binding of a freshly admitted ticket (frame_lock + permit_lock held). */
 static void afs_ticket_admit_locked(struct reply_ticket *nt, unsigned d, const struct dom *dst, u64 moved_pa, u64 msg,
                                     u16 opcode) {
-    if (afs_is_v21_tpm_mode()) return;
     if (dst->dom_id == DOM_FILES) {
         u64 sid = moved_pa ? g64(pa_ptr(moved_pa), 72) : 0;
         u64 plen = (msg >> 32) & 0xffffull;
@@ -323,9 +322,16 @@ static i64 afs_client_admit_locked(const struct dom *dst, u64 va, int own) {
  * reservation at issue and records an issued write. Returns 0 or an AOS_* error. */
 static i64 afs_request_gate_locked(unsigned d, const struct dom *dst, u16 opcode, u64 va, int commit) {
     AFS_HELD(frame_lock);
-    if (afs_is_v21_tpm_mode()) return 0;
     u32 src = doms[d].dom_id;
     u64 gen = doms[d].dom_gen;
+    if (afs_is_v21_tpm_mode() && dst->dom_id == DOM_FILES && src == DOM_INIT && opcode == OP_FS_ATTACH_KEYSTORE &&
+        __atomic_load_n(&dst->ready_ver, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&dst->svc_ready, __ATOMIC_SEQ_CST) == 0) {
+        if ((g_afs_fence_gen != 0 && g_afs_fence_gen == dst->dom_gen) ||
+            __atomic_load_n(&g_afs_cut1_mask, __ATOMIC_ACQUIRE))
+            return AOS_EAGAIN;
+        return 0;
+    }
     if (dst->dom_id == DOM_FILES && src != DOM_BLK_DRV) return afs_client_admit_locked(dst, va, commit);
     if (src != DOM_FILES || dst->dom_id != DOM_BLK_DRV || !afs_is_dev_io(opcode)) return 0;
     if (g_afs_fence_gen != 0 && g_afs_fence_gen == gen) return AOS_EPERM; /* fenced generation: route closed */
@@ -364,11 +370,6 @@ i64 capstone_afs_dev_submit_locked(u64 drv_gen, u64 bop, u64 sector, u64 rtok, u
     AFS_HELD(frame_lock);
     AFS_HELD(sched_lock);
     if (out_resv_lost) *out_resv_lost = 0;
-    if (afs_is_v21_tpm_mode()) {
-        *out_tok = 0;
-        *out_resv = 0;
-        return 0;
-    }
     u16 op = bop == BLK_OP_READ ? OP_BLK_READ_4K : bop == BLK_OP_WRITE ? OP_BLK_WRITE_4K : OP_BLK_FLUSH;
     *out_tok = 0;
     *out_resv = 0;
@@ -396,10 +397,13 @@ i64 capstone_afs_dev_submit_locked(u64 drv_gen, u64 bop, u64 sector, u64 rtok, u
             if (!in_resv && !in_recovery) return AOS_EPERM;
             if (op == OP_BLK_WRITE_4K) {
                 if (in_resv) {
-                    if (g_afs_resv.dev_inflight != 0 || g_afs_resv.dev_unflushed) return AOS_EPERM;
+                    if (g_afs_resv.dev_inflight != 0 || (!afs_is_v21_tpm_mode() && g_afs_resv.dev_unflushed))
+                        return AOS_EPERM;
                     g_afs_resv.dev_inflight++;
-                } else { /* staged recovery obeys the same single-block cut model */
-                    if (g_afs_rec_dev_inflight != 0 || g_afs_rec_dev_unflushed || g_afs_rec_dev_failed) return AOS_EPERM;
+                } else { /* V1 staged recovery obeys the single-block cut model; V2.1 writes CoW blocks then flushes */
+                    if (g_afs_rec_dev_inflight != 0 || (!afs_is_v21_tpm_mode() && g_afs_rec_dev_unflushed) ||
+                        g_afs_rec_dev_failed)
+                        return AOS_EPERM;
                     g_afs_rec_dev_inflight++;
                 }
             }
@@ -426,7 +430,6 @@ i64 capstone_afs_dev_submit_locked(u64 drv_gen, u64 bop, u64 sector, u64 rtok, u
  * reservation completes with nothing in flight. */
 void capstone_afs_dev_complete_locked(u64 tok, u64 resv_id, u64 bop, u64 drv_gen, int ok, int reached_dev) {
     AFS_HELD(frame_lock);
-    if (afs_is_v21_tpm_mode()) return;
     if (tok == 0) return;
     for (unsigned i = 0; i < REPLY_TICKET_CAP; ++i) {
         struct reply_ticket *t = &g_tickets[i];
@@ -514,7 +517,6 @@ static int afs_bound_reply_ok(const struct reply_ticket *t, u64 msg, u64 moved_p
 static i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst, const struct reply_ticket *t, u64 msg,
                                  u64 desc, u64 moved_pa, struct afs_fold *fo) {
     memset(fo, 0, sizeof *fo);
-    if (afs_is_v21_tpm_mode()) return 0;
     u16 err = (u16)((msg >> 16) & 0xffffu);
     if (doms[d].dom_id == DOM_BLK_DRV && t->req_dom_id == DOM_FILES)
         return afs_driver_reply_gate_locked(t, msg, fo);
@@ -528,6 +530,10 @@ static i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst
             return AOS_EPERM;
         return 0;
     }
+    if (afs_is_v21_tpm_mode() && op == OP_FS_ATTACH_KEYSTORE && t->req_dom_id == DOM_INIT &&
+        __atomic_load_n(&doms[d].ready_ver, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) == 0)
+        return desc == 0 ? 0 : AOS_EINVAL;
     if (__atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) != 1 || afs_halted() ||
         (g_afs_fence_gen != 0 && g_afs_fence_gen == doms[d].dom_gen))
         return AOS_ESTALE;
@@ -557,7 +563,6 @@ static i64 afs_reply_gate_locked(unsigned d, int dst_slot, const struct dom *dst
 
 /* NetBroker fetch replies to the kernel: a success is admitted only from the ready, unfenced Files generation. */
 static i64 afs_kernel_reply_gate_locked(unsigned d, u64 msg) {
-    if (afs_is_v21_tpm_mode()) return 0;
     if (((msg >> 16) & 0xffffu) != 0) return 0;
     if (__atomic_load_n(&doms[d].svc_ready, __ATOMIC_SEQ_CST) != 1 || afs_halted() ||
         (g_afs_fence_gen != 0 && g_afs_fence_gen == doms[d].dom_gen))
@@ -572,7 +577,6 @@ static void afs_commit_locked(struct reply_ticket *t, const struct afs_fold *fo)
     AFS_HELD(prov_lock);
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
-    if (afs_is_v21_tpm_mode()) return;
     if (fo->apply && t) {
         t->afs_fold_apply = 1;
         t->afs_fold_cls = (u8)fo->cls;
@@ -600,7 +604,6 @@ static u64 afs_recv_gate_prov_framelocked(unsigned d, const u8 *desc, int *fold_
     AFS_HELD(prov_lock);
     AFS_HELD(frame_lock);
     AFS_HELD(sched_lock);
-    if (afs_is_v21_tpm_mode()) return 0;
     u64 msg = g64(desc, 0), sgen = g64(desc, 16), tok = g64(desc, 24);
     u32 src = g32(desc, 8);
     u16 op = (u16)(msg & 0xffffu);
@@ -685,7 +688,6 @@ static void afs_ticket_expired_framelocked(struct reply_ticket *t) {
 /* Cut-2 Step 1 ticket disposition for a dying domain (frame_lock held). Returns 1 when the ticket was retained as an
  * orphaned device request of a dying Files generation. */
 static int afs_reap_ticket_framelocked(struct reply_ticket *t, u32 dying_id) {
-    if (afs_is_v21_tpm_mode()) return 0;
     if (t->afs_resv && g_afs_resv.active && g_afs_resv.rtok == t->reply_tok) afs_resv_authority_lost_framelocked();
     if (dying_id == DOM_FILES && t->state == TICKET_LIVE && t->dst_dom_id == DOM_BLK_DRV && afs_is_dev_io(t->opcode)) {
         t->state = TICKET_ORPHAN;
@@ -926,7 +928,6 @@ static i64 afs_recover_locked(unsigned d, u32 mask) {
 static int afs_ready_commit_locked(unsigned d, u64 store_gen, const u8 root3[32]) {
     AFS_HELD(frame_lock);
     AFS_HELD(permit_lock);
-    if (afs_is_v21_tpm_mode()) return 1;
     u64 gen = doms[d].dom_gen;
     u64 srf = spin_lock_irqsave(&sched_lock);
     int marked = g_afs_fence, ok = 1;
