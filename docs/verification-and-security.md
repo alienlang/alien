@@ -216,7 +216,7 @@ Verification in Alien is not theoretical: the repo's verification passes have ca
   - **Resolution & Locked Regression:** Hardened [`lib/ml/kv_pager.aln`](../lib/ml/kv_pager.aln) and locked all 35 `0 sorry` theorems alongside the 320-step invariant fuzzer in [`tests/ml/m9_formal_infer_test.aln`](../tests/ml/m9_formal_infer_test.aln).
 - **Fail-Closed Verifier Hardening (negative self-test suites):**
   - **Real Issue Caught:** Adversarial audits caught real soundness holes in the verifiers themselves: `:when` guard extraction, jump-table and GC-root tracking in [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), and branch `cp.async` state merging in [`lib/ml/gpu_bank_check.aln`](../lib/ml/gpu_bank_check.aln).
-  - **Resolution & Locked Regression:** Every soundness bug became a permanent negative self-test (`1,055` x86-64 and `613` AArch64 rejected IR faults in `alien-ir-verify --self-test`, refuted Lean 4 cases in `alien-lean --self-test`, and negative GPU/contract checks in `m8_formal_proofs_test.aln` and `alien-verify --self-test`).
+  - **Resolution & Locked Regression:** Every soundness bug became a permanent negative self-test (`1,055` x86-64 and `632` AArch64 rejected IR faults in `alien-ir-verify --self-test`, refuted Lean 4 cases in `alien-lean --self-test`, and negative GPU/contract checks in `m8_formal_proofs_test.aln` and `alien-verify --self-test`).
 
 **What works best in practice:**
 

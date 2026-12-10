@@ -9,13 +9,15 @@
 ;;;   4. [X64-OPCODE-MAX]: verifies x86-64 opcode ceilings (0..N) in core docs match live src/xa_ir_asm.aln.
 ;;;   5. [BENCH-OUTPUT-COUNT]: verifies managed benchmark output and A100/H100 chart counts match live bench scripts.
 ;;;   6. [BROWSER-BENCH-SYNC]: verifies AlienBrowser export, gate, assertion, and iOS Mach-O byte counts match bench/browser/results.json.
+;;;   7. [TOOL-COUNT]: verifies explicit native tool counts in core docs match live Makefile `tools:` prerequisites.
 
 (module sync_doc_extra
   (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line
           sde-extract-x64-max-opcode sde-check-x64-opcode-doc
           sde-extract-bench-core-total sde-extract-recsys-svg-count sde-extract-audio-rt-svg-count
           sde-check-bench-output-doc
-          sde-extract-browser-bench sde-check-browser-bench-doc)
+          sde-extract-browser-bench sde-check-browser-bench-doc
+          sde-extract-native-tool-count sde-check-tool-count-doc)
 
   ;; ===========================================================================
   ;; Shared Pure Scanning Helpers
@@ -987,4 +989,189 @@
   ;; Verifies AlienBrowser export, verification gate, security assertion, and iOS Mach-O counts in doc-rel against JSON.
   (def sde-check-browser-bench-doc ((doc-rel str) (lines (list str)) (metrics (vec i64))) -> (list str)
     (let ((scoped (equal doc-rel "docs/benchmarks.md")))
-      (sde-check-browser-bench-loop doc-rel lines 1 nil nil scoped (not scoped) metrics nil))))
+      (sde-check-browser-bench-loop doc-rel lines 1 nil nil scoped (not scoped) metrics nil)))
+
+  ;; ===========================================================================
+  ;; 7. [TOOL-COUNT]: Live Makefile `tools:` Native Tool Count Sync
+  ;; ===========================================================================
+
+  ;; Returns index of next space, tab, `#`, or `|` starting at i in s[0..n).
+  (def- sde-scan-ws-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 32) (fx= (byte s i) 9)
+            (fx= (byte s i) 35) (fx= (byte s i) 124))
+      i
+      (sde-scan-ws-tok-end s (fx+ i 1) n)))
+
+  ;; Walks backward from end skipping spaces and tabs.
+  (def- sde-rskip-hws ((s str) (end i64)) -> i64
+    (if (and (fx> end 0) (or (fx= (byte s (fx- end 1)) 32) (fx= (byte s (fx- end 1)) 9)))
+      (sde-rskip-hws s (fx- end 1))
+      end))
+
+  ;; True when tok is a native tool target (`build/alien` or `build/alien-<name>`, excluding compiler and `.o`/`.a`/`.aln`).
+  (def- sde-native-tool-tok-p ((tok str)) -> bool
+    (let ((tl (len tok)))
+      (cond
+        ((equal tok "build/alien") t)
+        ((equal tok "build/alien-compiler") nil)
+        ((and (fx> tl 12) (equal (sub tok 0 12) "build/alien-") (fx< (bytes-find-byte tok 12 46) 0)) t)
+        (t nil))))
+
+  ;; Counts native `build/alien*` tool tokens before any `|` order-only sep or `#` comment.
+  (def- sde-count-tools-line ((line str) (i i64) (n i64) (acc i64)) -> i64
+    (let ((p (sde-skip-hws line i n)))
+      (if (fx>= p n)
+        acc
+        (let ((c (byte line p)))
+          (cond
+            ((or (fx= c 35) (fx= c 124)) acc)
+            ((and (fx= c 92) (fx= (sde-skip-hws line (fx+ p 1) n) n)) acc)
+            (t
+             (let* ((e (sde-scan-ws-tok-end line p n))
+                    (tok (sub line p e))
+                    (hit (sde-native-tool-tok-p tok)))
+               (sde-count-tools-line line e n (if hit (fx+ acc 1) acc)))))))))
+
+  ;; True when a trimmed Makefile line ends with a line-continuation backslash outside a comment.
+  (def- sde-line-continues-p ((line str)) -> bool
+    (let* ((n (len line))
+           (hash (bytes-find-byte line 0 35))
+           (lim (if (fx< hash 0) n hash))
+           (e (sde-rskip-hws line lim)))
+      (and (fx> e 0) (fx= (byte line (fx- e 1)) 92))))
+
+  ;; Accumulates native tool counts across a `tools:` rule and any backslash-continued lines.
+  (def- sde-extract-tools-cont ((lines (list str)) (acc i64)) -> i64
+    (if (null lines)
+      acc
+      (let* ((line (sde-strip-cr (car lines)))
+             (next-acc (sde-count-tools-line line 0 (len line) acc)))
+        (if (sde-line-continues-p line)
+          (sde-extract-tools-cont (cdr lines) next-acc)
+          next-acc))))
+
+  ;; Returns index immediately after `tools:` (allowing optional horizontal whitespace around `tools`), or -1.
+  (def- sde-match-tools-rule ((line str)) -> i64
+    (let* ((n (len line))
+           (p0 (sde-skip-hws line 0 n)))
+      (if (and (fx<= (fx+ p0 5) n) (equal (sub line p0 (fx+ p0 5)) "tools"))
+        (let ((p1 (sde-skip-hws line (fx+ p0 5) n)))
+          (if (and (fx< p1 n) (fx= (byte line p1) 58)
+                   (or (fx= (fx+ p1 1) n) (not (fx= (byte line (fx+ p1 1)) 61))))
+            (fx+ p1 1)
+            -1))
+        -1)))
+
+  ;; Scans Makefile lines for a `tools:` rule, returning -1 if absent or the live tool count (>= 0).
+  (def- sde-extract-tools-loop ((lines (list str))) -> i64
+    (if (null lines)
+      -1
+      (let* ((line (sde-strip-cr (car lines)))
+             (rhs (sde-match-tools-rule line)))
+        (if (fx>= rhs 0)
+          (let ((c0 (sde-count-tools-line line rhs (len line) 0)))
+            (if (sde-line-continues-p line)
+              (sde-extract-tools-cont (cdr lines) c0)
+              c0))
+          (sde-extract-tools-loop (cdr lines))))))
+
+  ;; Parses Makefile `tools:` prerequisites and returns live native tool count (-1 when no `tools:` rule exists).
+  (def sde-extract-native-tool-count ((makefile-raw str)) -> i64
+    (sde-extract-tools-loop (sde-split-byte makefile-raw 10)))
+
+  ;; Strips inline backticks and asterisks from s[i..n) for uniform tool-count matching.
+  (def- sde-strip-md-marks-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (if (or (fx= c 96) (fx= c 42))
+          (sde-strip-md-marks-loop s (fx+ i 1) n acc)
+          (sde-strip-md-marks-loop s (fx+ i 1) n (cons (bytes-byte c) acc))))))
+
+  ;; True when byte c is an ASCII lowercase letter (a..z).
+  (def- sde-lower-alpha-p ((c i64)) -> bool
+    (and (fx>= c 97) (fx<= c 122)))
+
+  ;; True when word w ends at index end in s with a valid left boundary (start or whitespace).
+  (def- sde-word-before-p ((s str) (end i64) (w str)) -> bool
+    (let ((wl (len w)))
+      (and (fx>= end wl)
+           (equal (sub s (fx- end wl) end) w)
+           (or (fx= end wl) (fx= (byte s (fx- end (fx+ wl 1))) 32) (fx= (byte s (fx- end (fx+ wl 1))) 9)))))
+
+  ;; Walks backward from end skipping modifier words ("native", "self-hosted"); returns (new-end . matched-count).
+  (def- sde-skip-tool-mods ((s str) (end i64) (cnt i64)) -> (pair i64 i64)
+    (let ((e (sde-rskip-hws s end)))
+      (cond
+        ((sde-word-before-p s e "native")
+         (sde-skip-tool-mods s (fx- e 6) (fx+ cnt 1)))
+        ((sde-word-before-p s e "self-hosted")
+         (sde-skip-tool-mods s (fx- e 11) (fx+ cnt 1)))
+        (t (cons e cnt)))))
+
+  ;; Scans backward over ASCII digits starting before index i.
+  (def- sde-rscan-digits ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (sde-digit-p (byte s (fx- i 1))))
+      (sde-rscan-digits s (fx- i 1))
+      i))
+
+  ;; Parses an unsigned integer immediately ending at end in s if left-delimited cleanly, or nil.
+  (def- sde-parse-uint-before ((s str) (end i64)) -> (? i64)
+    (let ((e (sde-rskip-hws s end)))
+      (if (or (fx<= e 0) (not (sde-digit-p (byte s (fx- e 1)))))
+        nil
+        (let* ((st (sde-rscan-digits s e))
+               (ok-left (or (fx= st 0)
+                            (let ((pc (byte s (fx- st 1))))
+                              (and (not (sde-lower-alpha-p pc))
+                                   (not (sde-digit-p pc))
+                                   (not (fx= pc 46))
+                                   (not (fx= pc 45))
+                                   (not (fx= pc 47))
+                                   (not (fx= pc 95)))))))
+          (if (not ok-left)
+            nil
+            (let ((pr (sde-parse-cuint-loop s st e 0 nil)))
+              (if (or (null pr) (not (fx= (cdr pr) e))) nil (car pr))))))))
+
+  ;; Scans lowercased line lline from pos for `<N> [self-hosted] [native] tool(s)` mismatches against live-n.
+  (def- sde-scan-tool-count-line ((doc-rel str) (ln i64) (lline str) (pos i64) (n i64)
+                                  (live-n i64) (errs-rev (list str))) -> (list str)
+    (let ((hit (string-find lline "tool" pos)))
+      (if (fx< hit 0)
+        errs-rev
+        (let* ((after4 (fx+ hit 4))
+               (after (if (and (fx< after4 n) (fx= (byte lline after4) 115)) (fx+ after4 1) after4))
+               (ok-l (and (fx> hit 0) (or (fx= (byte lline (fx- hit 1)) 32) (fx= (byte lline (fx- hit 1)) 9))))
+               (ok-r (or (fx>= after n) (not (sde-lower-alpha-p (byte lline after)))))
+               (next-errs
+                 (if (and ok-l ok-r)
+                   (let ((mr (sde-skip-tool-mods lline hit 0)))
+                     (if (fx> (cdr mr) 0)
+                       (let ((val (sde-parse-uint-before lline (car mr))))
+                         (if (and (not (null val)) (not (fx= val live-n)))
+                           (cons (cat "[TOOL-COUNT] " doc-rel ":" (str ln)
+                                      ": stale native tool count '" (str val)
+                                      "' (Makefile tools: has " (str live-n) ")")
+                                 errs-rev)
+                           errs-rev))
+                       errs-rev))
+                   errs-rev)))
+          (sde-scan-tool-count-line doc-rel ln lline after n live-n next-errs)))))
+
+  ;; Iterates over lines of doc-rel (outside HTML comments, including code comments) checking native tool counts.
+  (def- sde-check-tool-count-loop ((doc-rel str) (lines (list str)) (ln i64) (in-comm bool)
+                                   (live-n i64) (errs-rev (list str))) -> (list str)
+    (if (null lines)
+      (reverse errs-rev)
+      (let* ((line (sde-strip-cr (car lines)))
+             (hc (sde-strip-html-comm-loop line 0 (len line) in-comm nil))
+             (next-c (car hc))
+             (vis (cdr hc))
+             (lline (sde-ascii-lower (sde-strip-md-marks-loop vis 0 (len vis) nil)))
+             (next-errs (sde-scan-tool-count-line doc-rel ln lline 0 (len lline) live-n errs-rev)))
+        (sde-check-tool-count-loop doc-rel (cdr lines) (fx+ ln 1) next-c live-n next-errs))))
+
+  ;; Verifies explicit `<N> [self-hosted] [native] tool(s)` counts in doc-rel match live Makefile `tools:` count.
+  (def sde-check-tool-count-doc ((doc-rel str) (lines (list str)) (live-n i64)) -> (list str)
+    (sde-check-tool-count-loop doc-rel lines 1 nil live-n nil)))
