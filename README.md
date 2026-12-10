@@ -528,9 +528,9 @@ fun view(s: State): Any? {
   - **2.36x** faster 8xA100 16K-128K Ring Attention context-parallel training ([results](bench/ml/results_msl_8gpu_cp_ring_oss.json))
   - **1.65x-1.67x** faster 8xA100 EP=8 Sparse MoE training ([results](bench/ml/results_msl_8gpu_ep8_moe_train_oss.json))
   - **1.33x-1.52x** faster 4xA100 70B DPO/GRPO and Reasoning RL at **2.79x** less VRAM ([results](bench/ml/results_msl_4gpu_70b_reasoning_rl_oss.json))
-- **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100 · [full 80-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
+- **End-to-end RecSys, tabular/GBDT & multimodal (A100/H100 · [full 84-chart scorecard](docs/benchmarks.md#54-nvidia-a100-40gb-recsys--16-bit-sequence-op-benchmarks)):**
   - **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train) RecSys pipelines ([6-kernel](bench/ml/results_a100_recsys_fullstack.json) · [9-module](bench/ml/results_a100_recsys_fullstack_v2.json))
-  - **3.05x-218.22x** faster GPU GBDT training (`48.2 ms/tree` leaf-wise at 5M rows) and **20.13x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json))
+  - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
   - **11.5x-22.7x** faster Whisper Large v3, **1.13x-1.77x** Qwen3-VL ViT, and **1.07x-1.20x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
   - Fused RecSys (`HSTU`, `EmbeddingBag`, `MMoE`, `DCN-V2`), tabular (`PLE`/`Flash-NODE`), `QKV+RoPE`, `SwiGLU`, `AdamW`, FP8 quant, and norm kernels beat PyTorch 2.8 Manual CUDAGraph by **1.2x-15.7x** ([all kernel benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
 - **CPU LLM serving & training:**
