@@ -561,7 +561,8 @@ export class AlienWebGL2Renderer {
           seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
           const sx = ((seed >>> 8) % (vw * 10)) * 0.1;
           seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-          const sy = ((((seed >>> 8) % (vh * 10)) * 0.1) + scroll) % vh;
+          const syRaw = ((((seed >>> 8) % (vh * 10)) * 0.1) + scroll) % vh;
+          const sy = syRaw < 0 ? syRaw + vh : syRaw;
           const sz = (s % 5 === 0) ? 2.4 : (s % 3 === 0 ? 1.6 : 1.0);
           this._push(true, sx, sy, sz, sz, rgba, 4);
         }
@@ -758,6 +759,7 @@ export class AlienCompositeRenderer {
 
   render(frame, fallbackRender2D, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }, ghostFrame = null) {
     if (!frame || !frame.dv) return;
+    this.syncSize(this.hudCanvas.width, this.hudCanvas.height);
     if (this.usingWebGL2 && this.gl.renderAgdl(frame)) {
       const ctx = this.hudCtx;
       const cw = this.hudCanvas.width, ch = this.hudCanvas.height;
