@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 8 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -536,8 +536,44 @@ def xa_comp_tmpl_pieces(lut, s, i, end, acc):
         r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None)
         return xa_comp_tmpl_pieces(lut, s, nth(0, r), end, cons(cons(nth(1, r), reverse(nth(2, r))), acc))
 
-# Fast template shard decoder with the same record and feature metadata as the reference decoder.
-def xa_comp_tmpl_shard(lut, text, shard, o1, o2, fpre):
+# Fast two-character base64 dictionary/pool index decoder with inline LUT checks.
+# local
+def xa_comp_tmpl_idx2(lut, s, i):
+    a = al_at(lut, al_at(s, i))
+    b = al_at(lut, al_at(s, al_wrap((i + 1))))
+    if ((a | b) > 63):
+        return xa_air_m4b_tmpl_corrupt()
+    else:
+        return (a | al_wrap((b << 6)))
+
+# Map each routine name in shard `shard` to its packed start, skipping `*` -O2 variant lines when `o2-p` is nil.
+# local
+def xa_comp_tmpl_records(lut, s, i, n, dict_2, shard, o2_p, acc, acc2):
+    if (i >= n):
+        return cons(acc, acc2)
+    else:
+        eol = string_find(s, "\n", i)
+        o2 = al_bool(al_num_eq(al_at(s, i), 42))
+        if (al_truthy(o2) and (not al_truthy(o2_p))):
+            if (eol < al_wrap((i + 4))):
+                return xa_air_m4b_tmpl_corrupt()
+            else:
+                return xa_comp_tmpl_records(lut, s, al_wrap((eol + 1)), n, dict_2, shard, o2_p, acc, acc2)
+        else:
+            st = (al_wrap((i + 1)) if al_truthy(o2) else i)
+            if (eol < al_wrap((st + 3))):
+                return xa_air_m4b_tmpl_corrupt()
+            else:
+                name = al_at(dict_2, xa_comp_tmpl_idx2(lut, s, st))
+                start = al_wrap((al_wrap((st << 4)) + shard))
+                if al_truthy(o2):
+                    return xa_comp_tmpl_records(lut, s, al_wrap((eol + 1)), n, dict_2, shard, o2_p, acc, map_put(acc2, name, start))
+                else:
+                    return xa_comp_tmpl_records(lut, s, al_wrap((eol + 1)), n, dict_2, shard, o2_p, map_put(acc, name, start), acc2)
+
+# Fast template shard decoder supporting optional -O2 skipping (`o2-p`) and deferred pool decoding (`lazy-p`).
+# local
+def xa_comp_tmpl_shard_opts(lut, text, shard, o1, o2, fpre, o2_p, lazy_p):
     n = al_len(text)
     if al_num_eq(n, 0):
         return [[text, [], [], -1], o1, o2, fpre]
@@ -551,27 +587,307 @@ def xa_comp_tmpl_shard(lut, text, shard, o1, o2, fpre):
             r0 = (al_wrap((e2 + 1)) if (lk < 0) else al_wrap((string_find(text, "\n", lk) + 1)))
             dict_2 = xa_comp_tmpl_words(text, 0, e1, None)
             features = xa_air_m4b_tmpl_read_fpre(text, r0, n, fpre)
-            recs = xa_air_m4b_tmpl_records(lut, text, head(features), n, dict_2, shard, o1, o2)
-            return [
-                [text, dict_2, xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None), lk],
-                head(recs),
-                tail(recs),
-                tail(features)
-            ]
+            recs = xa_comp_tmpl_records(lut, text, head(features), n, dict_2, shard, o2_p, o1, o2)
+            pcs = (
+                cons(al_wrap((e1 + 1)), e2)
+                if al_truthy(lazy_p)
+                else xa_comp_tmpl_pieces(lut, text, al_wrap((e1 + 1)), e2, None)
+            )
+            return [[text, dict_2, pcs, lk], head(recs), tail(recs), tail(features)]
 
-# Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
-def xa_comp_tmpl_index_loop(lut, texts, shard, subs, o1, o2, fpre):
+# Fast template shard decoder with the same record and feature metadata as the reference decoder.
+def xa_comp_tmpl_shard(lut, text, shard, o1, o2, fpre):
+    return xa_comp_tmpl_shard_opts(lut, text, shard, o1, o2, fpre, True, None)
+
+# Parse shard tables in order using `o2-p` and `lazy-p` flags.
+# local
+def xa_comp_tmpl_index_opts(lut, texts, shard, subs, o1, o2, fpre, o2_p, lazy_p):
     if (texts is None):
         return [xa_air_list_to_vec(reverse(subs)), None, None, o1, lut, o2, fpre]
     elif (shard >= xa_air_m4b_tmpl_max_shards()):
         return xa_air_m4b_tmpl_corrupt()
     else:
-        r = xa_comp_tmpl_shard(lut, head(texts), shard, o1, o2, fpre)
-        return xa_comp_tmpl_index_loop(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r), nth(3, r))
+        r = xa_comp_tmpl_shard_opts(lut, head(texts), shard, o1, o2, fpre, o2_p, lazy_p)
+        return xa_comp_tmpl_index_opts(lut, tail(texts), al_wrap((shard + 1)), cons(head(r), subs), nth(1, r), nth(2, r), nth(3, r), o2_p, lazy_p)
+
+# Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+def xa_comp_tmpl_index_loop(lut, texts, shard, subs, o1, o2, fpre):
+    return xa_comp_tmpl_index_opts(lut, texts, shard, subs, o1, o2, fpre, True, None)
 
 # Fast drop-in replacement for `xa-air-m4b-tmpl-index`, including the computed feature precondition set.
 def xa_comp_tmpl_index(texts):
-    return xa_comp_tmpl_index_loop(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, {}, {}, {})
+    return xa_comp_tmpl_index_opts(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, {}, {}, {}, True, None)
+
+# Lazy template index skipping -O2 variant indexing when `o2-p` is nil and deferring pool decoding until link time.
+def xa_comp_tmpl_index_fast(texts, o2_p):
+    return xa_comp_tmpl_index_opts(xa_air_m4b_tmpl_lut(255, None), texts, 0, None, {}, {}, {}, o2_p, True)
+
+# Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token).
+# local
+def xa_comp_tmpl_scan_rec_pieces(lut, s, i, end, need):
+    if (al_eq(need, sym("all")) or (i >= end)):
+        return need
+    else:
+        p = string_find(s, " #", i)
+        if ((p < 0) or (p >= end)):
+            return need
+        else:
+            j = al_wrap((p + 4))
+            if ((j <= end) and (al_num_eq(j, end) or al_num_eq(al_at(s, j), 32))):
+                a = al_at(lut, al_at(s, al_wrap((p + 2))))
+                b = al_at(lut, al_at(s, al_wrap((p + 3))))
+                if ((a | b) > 63):
+                    return sym("all")
+                else:
+                    return xa_comp_tmpl_scan_rec_pieces(lut, s, j, end, map_put(need, (a | al_wrap((b << 6))), True))
+            else:
+                return sym("all")
+
+# Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link.
+# local
+def xa_comp_tmpl_scan_starts_pieces(starts, subs, lut, need_m):
+    if (starts is None):
+        return need_m
+    else:
+        st = head(starts)
+        sh = (st & 15)
+        sub = al_at(subs, sh)
+        pcs = al_at(sub, 2)
+        if vecp(pcs):
+            return xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, need_m)
+        else:
+            s = al_at(sub, 0)
+            off = (st >> 4)
+            end = string_find(s, "\n", off)
+            cur0 = need_m.get(sh)
+            cur = ({} if (cur0 is None) else cur0)
+            nxt = xa_comp_tmpl_scan_rec_pieces(lut, s, off, end, cur)
+            return xa_comp_tmpl_scan_starts_pieces(tail(starts), subs, lut, map_put(need_m, sh, nxt))
+
+# Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place.
+# local
+def xa_comp_tmpl_pieces_sel(lut, s, i, end, need, idx, acc):
+    if (i >= end):
+        return xa_air_list_to_vec(reverse(acc))
+    elif (al_eq(need, sym("all")) or (idx in need)):
+        r = xa_comp_tmpl_run_direct(lut, s, i, end, 0, None)
+        return xa_comp_tmpl_pieces_sel(lut, s, nth(0, r), end, need, al_wrap((idx + 1)), cons(cons(nth(1, r), reverse(nth(2, r))), acc))
+    else:
+        j = xa_comp_tmpl_skip_to_sp(s, i, end)
+        return xa_comp_tmpl_pieces_sel(lut, s, al_wrap((j + 1)), end, need, al_wrap((idx + 1)), cons(None, acc))
+
+# Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`).
+# local
+def xa_comp_tmpl_mat_subs(subs, k, n, lut, need_m, acc):
+    if (k >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        sub = al_at(subs, k)
+        pcs = al_at(sub, 2)
+        if vecp(pcs):
+            return xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons(sub, acc))
+        else:
+            need = (sym("all") if al_eq(need_m, sym("all")) else need_m.get(k))
+            pv = (
+                []
+                if ((need is None) or ((not al_eq(need, sym("all"))) and al_num_eq(al_len(need), 0)))
+                else xa_comp_tmpl_pieces_sel(lut, al_at(sub, 0), head(pcs), tail(pcs), need, 0, None)
+            )
+            return xa_comp_tmpl_mat_subs(subs, al_wrap((k + 1)), n, lut, need_m, cons([al_at(sub, 0), al_at(sub, 1), pv, al_at(sub, 3)], acc))
+
+# Materialize every deferred pool shard eagerly so fallback paths calling `xa-air-m4b-tmpl-code` always see pool vectors.
+# local
+def xa_comp_tmpl_materialize_all(index):
+    subs = al_at(index, 0)
+    n = al_len(subs)
+    lut = al_at(index, 4)
+    if ((n > 0) and vecp(al_at(al_at(subs, 0), 2))):
+        return index
+    else:
+        return [
+            xa_comp_tmpl_mat_subs(subs, 0, n, lut, sym("all"), None),
+            al_at(index, 1),
+            al_at(index, 2),
+            al_at(index, 3),
+            lut,
+            al_at(index, 5),
+            al_at(index, 6)
+        ]
+
+# Materialize only the pool pieces referenced by `starts` into `index`, returning `index` unchanged when already eager.
+def xa_comp_tmpl_materialize_pieces(index, starts):
+    subs = al_at(index, 0)
+    n = al_len(subs)
+    lut = al_at(index, 4)
+    need_m = xa_comp_tmpl_scan_starts_pieces(starts, subs, lut, {})
+    if al_num_eq(al_len(need_m), 0):
+        if ((n > 0) and vecp(al_at(al_at(subs, 0), 2))):
+            return index
+        else:
+            return [
+                xa_comp_tmpl_mat_subs(subs, 0, n, lut, need_m, None),
+                al_at(index, 1),
+                al_at(index, 2),
+                al_at(index, 3),
+                lut,
+                al_at(index, 5),
+                al_at(index, 6)
+            ]
+    else:
+        return [
+            xa_comp_tmpl_mat_subs(subs, 0, n, lut, need_m, None),
+            al_at(index, 1),
+            al_at(index, 2),
+            al_at(index, 3),
+            lut,
+            al_at(index, 5),
+            al_at(index, 6)
+        ]
+
+# Direct-streaming template label decoder inserting `(label -> vbase + pos + off)` straight into `gtbl`
+# (preserving first-definition precedence identically to `xa-par-shift-defs`).
+# local
+def xa_comp_tmpl_defs_direct(lut, s, i, end, dict_2, labels, vbase, pos, gtbl):
+    if ((i >= end) or (not al_num_eq(al_at(s, i), 33))):
+        return cons(i, gtbl)
+    elif (al_wrap((i + 3)) > end):
+        return xa_air_m4b_tmpl_corrupt()
+    else:
+        j = xa_comp_tmpl_skip_to_sp(s, al_wrap((i + 3)), end)
+        g = al_at(dict_2, xa_comp_tmpl_idx2(lut, s, al_wrap((i + 1))))
+        label = (g if (labels is None) else (lambda h: (g if (h is None) else h))(xa_sb_get_val(g, labels)))
+        addr = al_wrap((vbase + al_wrap((pos + xa_air_m4b_tmpl_num(s, al_wrap((i + 3)), j)))))
+        gtbl1 = (xa_lbl_put(label, addr, gtbl) if (xa_lbl_get_val(label, gtbl) is None) else gtbl)
+        return xa_comp_tmpl_defs_direct(lut, s, al_wrap((j + 1)), end, dict_2, labels, vbase, pos, gtbl1)
+
+# Direct-streaming template code decoder emitting relocations `(label . vbase + next)` and packed bytes straight onto `acc`.
+# local
+def xa_comp_tmpl_code_direct(lut, s, i, end, sdict, pieces, vbase, pos, labels, acc):
+    if (i >= end):
+        return cons(pos, acc)
+    else:
+        c = al_at(s, i)
+        if al_num_eq(c, 64):
+            j = al_wrap((i + 3))
+            if ((j <= end) and (al_num_eq(j, end) or al_num_eq(al_at(s, j), 32))):
+                g = al_at(sdict, xa_comp_tmpl_idx2(lut, s, al_wrap((i + 1))))
+                label = (g if (labels is None) else (lambda h: (g if (h is None) else h))(xa_sb_get_val(g, labels)))
+                next = al_wrap((pos + 4))
+                return xa_comp_tmpl_code_direct(lut, s, al_wrap((j + 1)), end, sdict, pieces, vbase, next, labels, cons(cons(label, al_wrap((vbase + next))), acc))
+            else:
+                return xa_air_m4b_tmpl_corrupt()
+        elif al_num_eq(c, 35):
+            j = al_wrap((i + 3))
+            if ((j <= end) and (al_num_eq(j, end) or al_num_eq(al_at(s, j), 32))):
+                piece = al_at(pieces, xa_comp_tmpl_idx2(lut, s, al_wrap((i + 1))))
+                return xa_comp_tmpl_code_direct(lut, s, al_wrap((j + 1)), end, sdict, pieces, vbase, al_wrap((pos + head(piece))), labels, xa_rev_prepend(tail(piece), acc))
+            else:
+                return xa_air_m4b_tmpl_corrupt()
+        else:
+            r = xa_comp_tmpl_run_direct(lut, s, i, end, pos, acc)
+            return xa_comp_tmpl_code_direct(lut, s, nth(0, r), end, sdict, pieces, vbase, nth(1, r), labels, nth(2, r))
+
+# Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc` (zero `xa-par-pack-cacc`).
+# local
+def xa_comp_tmpl_link_direct(index, start, cur_id, mod, vbase, pos, acc, gtbl):
+    sub = al_at(al_at(index, 0), (start & 15))
+    s = al_at(sub, 0)
+    dict_2 = al_at(sub, 1)
+    pieces = al_at(sub, 2)
+    lut = al_at(index, 4)
+    off = (start >> 4)
+    end = string_find(s, "\n", off)
+    h = al_wrap((off + 3))
+    hend = xa_comp_tmpl_skip_to_sp(s, h, end)
+    kind = al_at(s, h)
+    i0 = xa_air_m4b_tmpl_skip_deps(s, al_wrap((hend + 1)), end)
+    c0 = (al_at(s, i0) if (i0 < end) else 0)
+    has_ev = (al_bool(al_num_eq(c0, 36)) or (al_bool(al_num_eq(c0, 39)) or al_bool(al_num_eq(c0, 38))))
+    ev = (
+        xa_air_m4b_tmpl_events(lut, s, i0, end, dict_2, 1, xa_air_m4b_cmod_set_id(mod, cur_id), None)
+        if al_truthy(has_ev)
+        else None
+    )
+    i1 = (head(ev) if al_truthy(has_ev) else i0)
+    m0 = (nth(1, ev) if al_truthy(has_ev) else mod)
+    id1 = (xa_cmod_xcmid(m0) if al_truthy(has_ev) else cur_id)
+    labels = (nth(2, ev) if al_truthy(has_ev) else None)
+    next_id = (nth(3, ev) if al_truthy(has_ev) else 1)
+    has_bc = (al_bool((i1 < end)) and al_bool(al_num_eq(al_at(s, i1), 37)))
+    bc = (xa_air_m4b_tmpl_bclos(lut, s, i1, end, dict_2, None) if al_truthy(has_bc) else None)
+    i2 = (head(bc) if al_truthy(has_bc) else i1)
+    bclos = (tail(bc) if al_truthy(has_bc) else None)
+    pad = (xa_align16_pad(pos) if al_num_eq(kind, 65) else (0 if al_num_eq(kind, 85) else xa_air_m4b_tmpl_corrupt()))
+    pos1 = al_wrap((pos + pad))
+    acc1 = (acc if al_num_eq(pad, 0) else xa_push_nops_raw(pad, acc))
+    df = xa_comp_tmpl_defs_direct(lut, s, i2, end, dict_2, labels, vbase, pos1, gtbl)
+    i3 = head(df)
+    has_dt = (al_bool((i3 < end)) and al_bool(al_num_eq(al_at(s, i3), 46)))
+    dt = (xa_air_m4b_tmpl_data(lut, s, i3, end, dict_2, labels, m0) if al_truthy(has_dt) else None)
+    i4 = (head(dt) if al_truthy(has_dt) else i3)
+    m1 = (tail(dt) if al_truthy(has_dt) else m0)
+    code = xa_comp_tmpl_code_direct(lut, s, i4, end, dict_2, pieces, vbase, pos1, labels, acc1)
+    gap = al_wrap((xa_air_m4b_tmpl_num(s, al_wrap((h + 1)), hend) - next_id))
+    if (gap < 0):
+        return xa_air_m4b_tmpl_corrupt()
+    else:
+        return [al_wrap((id1 + gap)), m1, head(code), tail(code), tail(df), bclos]
+
+# Link one bucket of template start offsets straight into `(pos acc gtbl)` without intermediate packing.
+# local
+def xa_comp_rt_stream_chunk_loop(starts, cur_id, mod, vbase, pos, acc, gtbl, collect_bc_p, bacc, tmpl):
+    if (starts is None):
+        return [mod, pos, acc, gtbl, (xa_air_list_to_vec(reverse(bacc)) if al_truthy(collect_bc_p) else None)]
+    else:
+        res = xa_comp_tmpl_link_direct(tmpl, head(starts), cur_id, mod, vbase, pos, acc, gtbl)
+        return xa_comp_rt_stream_chunk_loop(tail(starts), nth(0, res), nth(1, res), vbase, nth(2, res), nth(3, res), nth(4, res), collect_bc_p, (cons(nth(5, res), bacc) if al_truthy(collect_bc_p) else bacc), tmpl)
+
+# Stream all `nworkers` round-robin template buckets directly into `(cmodp sst0)` in exact chunk order `0..nworkers-1`,
+# preserving bit-identical 16-byte chunk padding, label IDs, and module metadata with zero `xa-par-pack-cacc` copies.
+# local
+def xa_comp_rt_stream_buckets(bmap, k, nworkers, id0, cmodp, cmod_empty, tmpl, vbase, pos, gtbl, acc, cold, syms, symord, strs, strord, bigs, bigord, quos, data, collect_bc_p, bvecs):
+    if (k >= nworkers):
+        mod2 = xa_cmod_upd(
+            cmodp,
+            _code,
+            None,
+            _cold,
+            cold,
+            _id,
+            (id0 + ((nworkers + 1) * 10000000)),
+            _lams,
+            None,
+            _syms,
+            syms,
+            _symord,
+            symord,
+            _strs,
+            strs,
+            _strord,
+            strord,
+            _bigs,
+            bigs,
+            _bigord,
+            bigord,
+            _quos,
+            quos,
+            _data,
+            data
+        )
+        return [mod2, [pos, gtbl, acc], (xa_air_list_to_vec(reverse(bvecs)) if al_truthy(collect_bc_p) else None)]
+    else:
+        base_id = (id0 + ((k + 1) * 10000000))
+        st = reverse(xa_sb_get_val(k, bmap))
+        r = xa_comp_rt_stream_chunk_loop(st, base_id, xa_air_m4b_cmod_set_id(cmod_empty, base_id), vbase, pos, acc, gtbl, collect_bc_p, None, tmpl)
+        mf = nth(0, r)
+        pos1 = nth(1, r)
+        cpad = xa_align16_pad(pos1)
+        pos2 = al_wrap((pos1 + cpad))
+        acc2 = xa_push_nops(cpad, nth(2, r))
+        csyms = xa_cmod_xcmsymord(mf)
+        cstrs = xa_cmod_xcmstrord(mf)
+        cbigs = xa_cmod_xcmbigord(mf)
+        return xa_comp_rt_stream_buckets(bmap, al_wrap((k + 1)), nworkers, id0, cmodp, cmod_empty, tmpl, vbase, pos2, nth(3, r), acc2, xa_append_fast(xa_cmod_xcmcold(mf), cold), (syms if (csyms is None) else xa_par_merge_intern_map(csyms, syms)), xa_append_fast(csyms, symord), (strs if (cstrs is None) else xa_par_merge_intern_map(cstrs, strs)), xa_append_fast(cstrs, strord), (bigs if (cbigs is None) else xa_par_merge_intern_map(cbigs, bigs)), xa_append_fast(cbigs, bigord), xa_append_fast(xa_cmod_xcmquos(mf), quos), xa_append_fast(xa_cmod_xcmdata(mf), data), collect_bc_p, (cons(nth(4, r), bvecs) if al_truthy(collect_bc_p) else bvecs))
 
 # Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
 def xa_comp_tmpl_defs(lut, s, i, end, dict_2, labels, pos, sdefs):
@@ -581,7 +897,7 @@ def xa_comp_tmpl_defs(lut, s, i, end, dict_2, labels, pos, sdefs):
         return xa_air_m4b_tmpl_corrupt()
     else:
         j = xa_comp_tmpl_skip_to_sp(s, al_wrap((i + 3)), end)
-        g = al_at(dict_2, xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 1))))
+        g = al_at(dict_2, xa_comp_tmpl_idx2(lut, s, al_wrap((i + 1))))
         label = (g if (labels is None) else (lambda h: (g if (h is None) else h))(xa_sb_get_val(g, labels)))
         addr = al_wrap((pos + xa_air_m4b_tmpl_num(s, al_wrap((i + 3)), j)))
         return xa_comp_tmpl_defs(lut, s, al_wrap((j + 1)), end, dict_2, labels, pos, cons(cons(label, addr), sdefs))
@@ -595,7 +911,7 @@ def xa_comp_tmpl_code(lut, s, i, end, sdict, pieces, pos, labels, acc):
         if al_num_eq(c, 64):
             j = al_wrap((i + 3))
             if ((j <= end) and (al_num_eq(j, end) or al_num_eq(al_at(s, j), 32))):
-                g = al_at(sdict, xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 1))))
+                g = al_at(sdict, xa_comp_tmpl_idx2(lut, s, al_wrap((i + 1))))
                 label = (g if (labels is None) else (lambda h: (g if (h is None) else h))(xa_sb_get_val(g, labels)))
                 next = al_wrap((pos + 4))
                 return xa_comp_tmpl_code(lut, s, al_wrap((j + 1)), end, sdict, pieces, next, labels, cons(cons(label, next), acc))
@@ -604,7 +920,7 @@ def xa_comp_tmpl_code(lut, s, i, end, sdict, pieces, pos, labels, acc):
         elif al_num_eq(c, 35):
             j = al_wrap((i + 3))
             if ((j <= end) and (al_num_eq(j, end) or al_num_eq(al_at(s, j), 32))):
-                piece = al_at(pieces, xa_air_m4b_tmpl_idx(lut, s, al_wrap((i + 1))))
+                piece = al_at(pieces, xa_comp_tmpl_idx2(lut, s, al_wrap((i + 1))))
                 return xa_comp_tmpl_code(lut, s, al_wrap((j + 1)), end, sdict, pieces, al_wrap((pos + head(piece))), labels, xa_rev_prepend(tail(piece), acc))
             else:
                 return xa_air_m4b_tmpl_corrupt()
@@ -777,6 +1093,514 @@ def xa_comp_rt_par_tmpl_chunk(task):
         nth(3, res)
     ]
 
+# Filter raw `(data lbl kind payload)` forms against `visited` (and optional `pal-m`), parsing only live records.
+# local
+def xa_comp_rt_live_from_forms(forms, pal_m, visited, check_ffi_p, acc, em):
+    if (forms is None):
+        return cons(acc, em)
+    else:
+        f = head(forms)
+        lbl = (head(tail(f)) if (pairp(f) and pairp(tail(f))) else None)
+        if (stringp(lbl) and
+            (lbl in visited) and
+            ((pal_m is None) or (not (lbl in pal_m))) and
+            ((not al_truthy(check_ffi_p)) or
+                (not al_truthy(xa_air_rt_pal_ffi_str_p(lbl))) or
+                ("rt_ffi_trap_msg" in visited))):
+            dr = xa_air_parse_data(f)
+            if al_truthy(xa_air_err_p(dr)):
+                raise RuntimeError(tail(dr))
+            else:
+                return xa_comp_rt_live_from_forms(tail(forms), pal_m, visited, check_ffi_p, cons(tail(dr), acc), map_put(em, lbl, True))
+        else:
+            return xa_comp_rt_live_from_forms(tail(forms), pal_m, visited, check_ffi_p, acc, em)
+
+# Append a parsed `(lbl kind payload)` record onto `(acc . em)` when `lbl` is live in `visited`.
+# local
+def xa_comp_rt_add_raw(lbl, payload, visited, acc, em):
+    if (lbl in visited):
+        dr = xa_air_parse_data([sym("data"), lbl, "raw", payload])
+        if al_truthy(xa_air_err_p(dr)):
+            raise RuntimeError(tail(dr))
+        else:
+            return cons(cons(tail(dr), acc), map_put(em, lbl, True))
+    else:
+        return cons(acc, em)
+
+# Scan `visited` keys once to collect `rt_d_*` labels and compute a bitmask of active optional runtime data groups.
+# local
+def xa_comp_rt_scan_visited(ks, gmask, rtds):
+    if (ks is None):
+        return cons(gmask, rtds)
+    else:
+        k = head(ks)
+        if (not stringp(k)):
+            return xa_comp_rt_scan_visited(tail(ks), gmask, rtds)
+        elif al_equal(k, "rt_ffi_trap_msg"):
+            return xa_comp_rt_scan_visited(tail(ks), (gmask | 32), rtds)
+        elif al_truthy(string_eq_at(k, 0, "rt_d_")):
+            m1 = ((gmask | 1) if (al_truthy(string_eq_at(k, 5, "w1n_")) or
+                al_truthy(string_eq_at(k, 5, "ryu_")) or
+                al_equal(k, "rt_d_digits100") or
+                al_equal(k, "rt_d_f64_pow10") or
+                al_equal(k, "rt_d_zero_str") or
+                al_equal(k, "rt_d_nan") or
+                al_equal(k, "rt_d_inf") or
+                al_equal(k, "rt_d_neg_inf") or
+                al_equal(k, "rt_d_pos_zero") or
+                al_equal(k, "rt_d_neg_zero") or
+                al_equal(k, "rt_d_msg_f64_int") or
+                al_equal(k, "rt_d_msg_bits_f64")) else ((gmask | 2) if al_truthy(string_eq_at(k, 5, "w1s_")) else ((gmask | 4) if al_truthy(string_eq_at(k, 5, "w1f_")) else ((gmask | 8) if al_truthy(string_eq_at(k, 5, "w1u_")) else ((gmask | 16) if al_truthy(string_eq_at(k, 5, "w2p_")) else gmask)))))
+            return xa_comp_rt_scan_visited(tail(ks), m1, cons(k, rtds))
+        else:
+            return xa_comp_rt_scan_visited(tail(ks), gmask, rtds)
+
+# Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order.
+# local
+def xa_comp_rt_live_w1n(visited, acc, em):
+    s0 = xa_comp_rt_live_from_forms([
+        [
+            sym("data"),
+            "rt_d_msg_f64_int",
+            "string",
+            "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
+        ],
+        [
+            sym("data"),
+            "rt_d_msg_bits_f64",
+            "string",
+            "bits->f64 expects an integer from 0 to 18446744073709551615\n"
+        ],
+        [sym("data"), "rt_d_nan", "string", "nan"],
+        [sym("data"), "rt_d_inf", "string", "inf"],
+        [sym("data"), "rt_d_neg_inf", "string", "-inf"],
+        [sym("data"), "rt_d_pos_zero", "string", "0.0"],
+        [sym("data"), "rt_d_neg_zero", "string", "-0.0"],
+        [sym("data"), "rt_d_zero_str", "string", "0"],
+        [sym("data"), "rt_d_w1n_sb_mem", "string", "Sandbox memory limit exceeded"],
+        [
+            sym("data"),
+            "rt_d_digits100",
+            "string",
+            "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+        ]
+    ], None, visited, None, acc, em)
+    s1 = (
+        xa_comp_rt_add_raw("rt_d_w1n_i100_strs", xa_air_rt_w1n_i100_strs_rev(99, None), visited, head(s0), tail(s0))
+        if ("rt_d_w1n_i100_strs" in visited)
+        else s0
+    )
+    s2 = (
+        xa_comp_rt_add_raw("rt_d_f64_pow10", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_f64_pow10_list(), None), visited, head(s1), tail(s1))
+        if ("rt_d_f64_pow10" in visited)
+        else s1
+    )
+    s3 = (
+        xa_comp_rt_add_raw("rt_d_w1n_ryu_hot_pos", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_hot(0, 1, 1, None, None), None), visited, head(s2), tail(s2))
+        if ("rt_d_w1n_ryu_hot_pos" in visited)
+        else s2
+    )
+    s4 = (
+        xa_comp_rt_add_raw("rt_d_w1n_ryu_hot_inv", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_hot(0, 1, 1, True, None), None), visited, head(s3), tail(s3))
+        if ("rt_d_w1n_ryu_hot_inv" in visited)
+        else s3
+    )
+    s5 = (
+        xa_comp_rt_add_raw("rt_d_ryu_pow10_u64", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_pow10_u64_list(), None), visited, head(s4), tail(s4))
+        if ("rt_d_ryu_pow10_u64" in visited)
+        else s4
+    )
+    s6 = (
+        xa_comp_rt_add_raw("rt_d_w1n_p5div", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_p5div_list(0, 1, 1, None), None), visited, head(s5), tail(s5))
+        if ("rt_d_w1n_p5div" in visited)
+        else s5
+    )
+    s7 = (
+        xa_comp_rt_add_raw("rt_d_ryu_p5", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_p5_list_loop(26, 1, None), None), visited, head(s6), tail(s6))
+        if ("rt_d_ryu_p5" in visited)
+        else s6
+    )
+    s8 = (
+        xa_comp_rt_add_raw("rt_d_ryu_bsp", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_bsp_list(), None), visited, head(s7), tail(s7))
+        if ("rt_d_ryu_bsp" in visited)
+        else s7
+    )
+    s9 = (
+        xa_comp_rt_add_raw("rt_d_ryu_binv", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_binv_list(), None), visited, head(s8), tail(s8))
+        if ("rt_d_ryu_binv" in visited)
+        else s8
+    )
+    s10 = (
+        xa_comp_rt_add_raw("rt_d_ryu_csp", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_csp_list(), None), visited, head(s9), tail(s9))
+        if ("rt_d_ryu_csp" in visited)
+        else s9
+    )
+    if ("rt_d_ryu_cinv" in visited):
+        return xa_comp_rt_add_raw("rt_d_ryu_cinv", xa_air_rt_w1n_u64s_bytes(xa_air_rt_w1n_ryu_cinv_list(), None), visited, head(s10), tail(s10))
+    else:
+        return s10
+
+# Materialize only the live `w1d` primary raw tables in exact `xa-air-rt-w1d-data` order.
+# local
+def xa_comp_rt_live_w1d_raws(visited, acc, em):
+    s0 = (
+        xa_comp_rt_add_raw("rt_d_empty_map_raw", [168, 24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0], visited, acc, em)
+        if ("rt_d_empty_map_raw" in visited)
+        else cons(acc, em)
+    )
+    s1 = (
+        xa_comp_rt_add_raw("rt_d_byte_strs", xa_air_rt_w1d_byte_strs_rev(255, None), visited, head(s0), tail(s0))
+        if ("rt_d_byte_strs" in visited)
+        else s0
+    )
+    s2 = (
+        xa_comp_rt_add_raw("rt_d_sha_h0", xa_air_rt_w1d_u32s_to_le([1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]), visited, head(s1), tail(s1))
+        if ("rt_d_sha_h0" in visited)
+        else s1
+    )
+    s3 = (
+        xa_comp_rt_add_raw("rt_d_sha_k", xa_air_rt_w1d_u32s_to_le(xa_rt_act_sha_k_list()), visited, head(s2), tail(s2))
+        if ("rt_d_sha_k" in visited)
+        else s2
+    )
+    s4 = (
+        xa_comp_rt_add_raw("rt_d_sha_k64", xa_air_rt_w1d_u32s_to_u64_le(xa_rt_act_sha_k_list()), visited, head(s3), tail(s3))
+        if ("rt_d_sha_k64" in visited)
+        else s3
+    )
+    s5 = (
+        xa_comp_rt_add_raw("rt_d_lut_ws", xa_air_rt_w1d_lut256_rev(255, [9, 10, 13, 32], None), visited, head(s4), tail(s4))
+        if ("rt_d_lut_ws" in visited)
+        else s4
+    )
+    s6 = (
+        xa_comp_rt_add_raw("rt_d_lut_delim", xa_air_rt_w1d_lut256_rev(255, [9, 10, 13, 32, 34, 39, 40, 41, 44, 59, 96], None), visited, head(s5), tail(s5))
+        if ("rt_d_lut_delim" in visited)
+        else s5
+    )
+    s7 = (
+        xa_comp_rt_add_raw("rt_d_simd_ws", xa_air_rt_w1d_splats32_rev([32, 13, 10, 9], None), visited, head(s6), tail(s6))
+        if ("rt_d_simd_ws" in visited)
+        else s6
+    )
+    s8 = (
+        xa_comp_rt_add_raw("rt_d_simd_hmask", xa_air_rt_w1d_hmask_rev(32, None), visited, head(s7), tail(s7))
+        if ("rt_d_simd_hmask" in visited)
+        else s7
+    )
+    s9 = (
+        xa_comp_rt_add_raw("rt_d_simd_delim", xa_air_rt_w1d_splats32_rev([96, 59, 44, 41, 40, 39, 34, 32, 13, 10, 9], None), visited, head(s8), tail(s8))
+        if ("rt_d_simd_delim" in visited)
+        else s8
+    )
+    s10 = (
+        xa_comp_rt_add_raw("rt_d_simd_atom_k", xa_air_rt_w1d_splats32_rev([96, 59, 211], None), visited, head(s9), tail(s9))
+        if ("rt_d_simd_atom_k" in visited)
+        else s9
+    )
+    s11 = (
+        xa_comp_rt_add_raw("rt_d_bit32", xa_air_rt_w1d_u32s_to_le(
+            [
+                1,
+                2,
+                4,
+                8,
+                16,
+                32,
+                64,
+                128,
+                256,
+                512,
+                1024,
+                2048,
+                4096,
+                8192,
+                16384,
+                32768,
+                65536,
+                131072,
+                262144,
+                524288,
+                1048576,
+                2097152,
+                4194304,
+                8388608,
+                16777216,
+                33554432,
+                67108864,
+                134217728,
+                268435456,
+                536870912,
+                1073741824,
+                2147483648
+            ]
+        ), visited, head(s10), tail(s10))
+        if ("rt_d_bit32" in visited)
+        else s10
+    )
+    s12 = (
+        xa_comp_rt_add_raw("rt_d_hmac_consts", [
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            54,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            92,
+            128,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            3,
+            0
+        ], visited, head(s11), tail(s11))
+        if ("rt_d_hmac_consts" in visited)
+        else s11
+    )
+    s13 = (
+        xa_comp_rt_add_raw("rt_d_crc32c_s8", xa_air_rt_w1d_crc32c_s8_bytes(), visited, head(s12), tail(s12))
+        if ("rt_d_crc32c_s8" in visited)
+        else s12
+    )
+    if ("rt_d_mask8_idx" in visited):
+        return xa_comp_rt_add_raw("rt_d_mask8_idx", xa_air_rt_w1d_mask8_bytes(), visited, head(s13), tail(s13))
+    else:
+        return s13
+
+# Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order.
+# local
+def xa_comp_rt_live_w1d_subs(visited, acc, em):
+    s0 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_html_data(), None, visited, None, acc, em)
+        if ("rt_d_simd_html" in visited)
+        else cons(acc, em)
+    )
+    s1 = xa_comp_rt_live_from_forms([
+        [sym("data"), "rt_d_aead_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
+        [sym("data"), "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"],
+        [sym("data"), "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"],
+        [sym("data"), "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"],
+        [
+            sym("data"),
+            "rt_d_aead_too_long",
+            "string",
+            "AEAD: plaintext exceeds the per-nonce length limit\n"
+        ],
+        [sym("data"), "rt_d_aes_rcon", "raw", [1, 2, 4, 8, 16, 32, 64, 128, 27, 54, 0, 0, 0, 0, 0, 0]]
+    ], None, visited, None, head(s0), tail(s0))
+    s2 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_keccak_data(), None, visited, None, head(s1), tail(s1))
+        if (("rt_d_keccak_rc" in visited) or
+            ("rt_d_keccak_bad" in visited) or
+            ("rt_d_pqc_hw_flags" in visited))
+        else s1
+    )
+    s3 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_pq_data(), None, visited, None, head(s2), tail(s2))
+        if (("rt_d_mldsa_zeta" in visited) or
+            ("rt_d_mlkem_zeta" in visited) or
+            ("rt_d_pq_ntt_aux" in visited) or
+            ("rt_d_pq_mul_zeta" in visited) or
+            ("rt_d_pq_ntt_bad" in visited) or
+            ("rt_d_pq_mul_bad" in visited))
+        else s2
+    )
+    s4 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_sha512_data(), None, visited, None, head(s3), tail(s3))
+        if (("rt_d_sha512_k" in visited) or
+            ("rt_d_sha512_iv" in visited) or
+            ("rt_d_sha384_iv" in visited) or
+            ("rt_d_sha512_hw_flags" in visited))
+        else s3
+    )
+    s5 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_ecc_data(), None, visited, None, head(s4), tail(s4))
+        if (("rt_d_ecc_hw_flags" in visited) or ("rt_d_ecc_bad" in visited))
+        else s4
+    )
+    s6 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_blake2b_data(), None, visited, None, head(s5), tail(s5))
+        if (("rt_d_blake2b_iv" in visited) or ("rt_d_blake2b_bad" in visited))
+        else s5
+    )
+    s7 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_sha1_data(), None, visited, None, head(s6), tail(s6))
+        if ("rt_d_sha1_iv" in visited)
+        else s6
+    )
+    s8 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_hmac_data(), None, visited, None, head(s7), tail(s7))
+        if ("rt_d_hmac_sha256_bad_st" in visited)
+        else s7
+    )
+    s9 = (
+        xa_comp_rt_live_from_forms(xa_air_rt_w1d_modexp_data(), None, visited, None, head(s8), tail(s8))
+        if (("rt_d_modexp_hw_flags" in visited) or ("rt_d_modexp_bad" in visited))
+        else s8
+    )
+    if (("rt_d_sslot_hdr" in visited) or ("rt_d_sslot_bad" in visited)):
+        return xa_comp_rt_live_from_forms(xa_air_rt_w1d_siv_data(), None, visited, None, head(s9), tail(s9))
+    else:
+        return s9
+
+# Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order.
+# local
+def xa_comp_rt_live_w1d(visited, acc, em):
+    s0 = xa_comp_rt_live_w1d_raws(visited, acc, em)
+    s1 = xa_comp_rt_live_from_forms([
+        [sym("data"), "rt_d_msg_not_map", "string", "Expected map\n"],
+        [sym("data"), "rt_d_msg_not_slice", "string", "Expected slice\n"],
+        [sym("data"), "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"],
+        [
+            sym("data"),
+            "rt_d_msg_i32_rng",
+            "string",
+            "i32 element out of range (expected -2147483648..2147483647)\n"
+        ],
+        [sym("data"), "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"],
+        [sym("data"), "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
+        [sym("data"), "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
+        [sym("data"), "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
+        [sym("data"), "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
+        [sym("data"), "rt_d_fmt_map_pfx", "string", "#<map:"],
+        [sym("data"), "rt_d_fmt_pid_pfx", "string", "#<pid:"],
+        [sym("data"), "rt_d_fmt_fut", "string", "#<future>"],
+        [sym("data"), "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"],
+        [sym("data"), "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"],
+        [sym("data"), "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"],
+        [sym("data"), "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"],
+        [sym("data"), "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"],
+        [sym("data"), "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "],
+        [sym("data"), "rt_d_fmt_gt", "string", ">"],
+        [sym("data"), "rt_d_fmt_squote", "string", "'"],
+        [sym("data"), "rt_d_fmt_dotch", "string", "."],
+        [sym("data"), "rt_d_fmt_bar", "string", "|"],
+        [sym("data"), "rt_d_fmt_esc_nl", "string", "\\n"],
+        [sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"],
+        [sym("data"), "rt_d_fmt_esc_cr", "string", "\\r"],
+        [sym("data"), "rt_d_w1d_io", "string", "File I/O error\n"]
+    ], None, visited, None, head(s0), tail(s0))
+    return xa_comp_rt_live_w1d_subs(visited, head(s1), tail(s1))
+
+# Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector.
+# local
+def xa_comp_rt_rtds_complete_p(rtds, em, has_ffi_p):
+    if (rtds is None):
+        return True
+    else:
+        lbl = head(rtds)
+        if ((lbl in em) or
+            al_equal(lbl, "rt_d_sym_t") or
+            al_truthy(string_eq_at(lbl, 0, "rt_d_lib_")) or
+            ((not al_truthy(has_ffi_p)) and al_truthy(xa_air_rt_pal_ffi_str_p(lbl)))):
+            return xa_comp_rt_rtds_complete_p(tail(rtds), em, has_ffi_p)
+        else:
+            return None
+
+# Lazily materialize live static x86-64 portable data records in exact merged order, skipping dead Ryu/PQ/AEAD/CRC/PAL
+# table generators and falling back automatically to the full walk if any unrecognized `rt_d_*` label appears.
+def xa_comp_rt_live_data_select(visited):
+    sc = xa_comp_rt_scan_visited(map_keys(visited), 0, None)
+    gm = head(sc)
+    rtds = tail(sc)
+    s0 = xa_comp_rt_live_from_forms(xa_air_rt_core_data(), None, visited, None, None, {})
+    s1 = (s0 if al_num_eq((gm & 1), 0) else xa_comp_rt_live_w1n(visited, head(s0), tail(s0)))
+    s2 = xa_comp_rt_live_w1d(visited, head(s1), tail(s1))
+    s3 = (
+        s2
+        if al_num_eq((gm & 2), 0)
+        else xa_comp_rt_live_from_forms(xa_air_rt_w1s_data(), None, visited, None, head(s2), tail(s2))
+    )
+    s4 = (
+        s3
+        if al_num_eq((gm & 4), 0)
+        else xa_comp_rt_live_from_forms(xa_air_rt_w1f_data(), None, visited, None, head(s3), tail(s3))
+    )
+    s5 = (
+        s4
+        if al_num_eq((gm & 8), 0)
+        else xa_comp_rt_live_from_forms(xa_air_rt_w1u_data(), None, visited, None, head(s4), tail(s4))
+    )
+    s6 = xa_comp_rt_live_from_forms(xa_air_rt_w2s_data(), None, visited, None, head(s5), tail(s5))
+    s7 = (
+        s6
+        if al_num_eq((gm & 16), 0)
+        else xa_comp_rt_live_from_forms(xa_air_rt_w2p_data(), None, visited, None, head(s6), tail(s6))
+    )
+    has_ffi_p = al_bool((not al_num_eq((gm & 32), 0)))
+    s8 = (
+        (
+            lambda pal:
+                (
+                    lambda pal_m:
+                        xa_comp_rt_live_from_forms(pal, pal_m, visited, True, head(s7), tail(s7))
+                )(xa_air_m4b_static_pal_labels(pal))
+        )(xa_air_rt_pal_data())
+        if al_truthy(has_ffi_p)
+        else s7
+    )
+    if al_truthy(xa_comp_rt_rtds_complete_p(rtds, tail(s8), has_ffi_p)):
+        return reverse(head(s8))
+    else:
+        pal = xa_air_rt_pal_data()
+        return xa_air_rt_live_data_forms(
+            xa_air_rt_full_data_forms_pal(pal),
+            xa_air_m4b_static_pal_labels(pal),
+            visited,
+            None
+        )
+
 # Build a vector of lean template-only RT worker tasks from round-robin buckets of start offsets.
 def xa_comp_rt_build_tmpl_tasks(bmap, k, nworkers, id0, id_step, cmodw, tmpl, collect_bc_p, acc):
     if (k >= nworkers):
@@ -793,80 +1617,91 @@ def xa_air_par_lower_compile_rt(rforms, target_s, sigs, bclo_tbl, mod_data, fn_l
     n = xa_list_len(rforms)
     if ((n >= 1) and (xa_cmod_sandbox_p(cmod) is None)):
         cmodp = xa_air_preintern_data_loop(mod_data, cmod)
-        cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
         nworkers = (8 if (n >= 48) else 1)
         id0 = xa_cmod_xcmid(cmodp)
         starts = xa_comp_rt_tmpl_starts(rforms, tmpl, cmodp, None)
-        res_vec = (
-            (
-                lambda bmap:
-                    (
-                        lambda tasks:
-                            (
-                                [xa_comp_rt_par_tmpl_chunk(al_at(tasks, 0))]
-                                if al_num_eq(nworkers, 1)
-                                else pmap_vec(xa_comp_rt_par_tmpl_chunk, tasks)
-                            )
-                    )(xa_comp_rt_build_tmpl_tasks(bmap, 0, nworkers, id0, 10000000, cmodw, tmpl, al_bool((not (bclo_tbl is None))), None))
-            )(xa_air_rr_deal_loop(starts, 0, nworkers, {}))
-            if (not (starts is None))
-            else (
-                lambda full_forms:
-                    (
-                        lambda sigs1:
-                            (
-                                lambda flm1:
-                                    (
-                                        lambda dm1:
-                                            (
-                                                lambda tasks:
-                                                    (
-                                                        [xa_air_par_rt_lower_compile_chunk(al_at(tasks, 0))]
-                                                        if al_num_eq(nworkers, 1)
-                                                        else pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
-                                                    )
-                                            )(xa_air_split_chunks_rr(xa_air_rt_named_forms(rforms), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, [target_s, bclo_tbl, tmpl, xa_air_rt_fpre_table()]))
-                                    )((xa_be_x64_build_data_map_loop(mod_data, {}) if (data_map is None) else data_map))
-                            )((
-                                    xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, {}))
-                                    if (sigs is None)
-                                    else fn_lbl_map
-                                ))
-                    )((xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()) if (sigs is None) else sigs))
-            )(xa_air_rt_full_merged_forms())
-        )
-        pos0 = head(sst0)
-        pad0 = xa_align16_pad(pos0)
-        pos0a = al_wrap((pos0 + pad0))
-        acc0a = xa_push_nops(pad0, nth(2, sst0))
-        mpr = xa_par_merge_chunks_opts(
-            res_vec,
-            0,
-            cmodp,
-            4194304,
-            pos0a,
-            nth(1, sst0),
-            acc0a,
-            xa_cmod_xcmcold(cmodp),
-            xa_cmod_xcmsyms(cmodp),
-            xa_cmod_xcmsymord(cmodp),
-            xa_cmod_xcmstrs(cmodp),
-            xa_cmod_xcmstrord(cmodp),
-            xa_cmod_xcmbigs(cmodp),
-            xa_cmod_xcmbigord(cmodp),
-            xa_cmod_xcmquos(cmodp),
-            xa_cmod_xcmdata(cmodp),
-            True
-        )
-        return [
-            head(mpr),
-            tail(mpr),
-            (
+        if (not (starts is None)):
+            tmpl1 = xa_comp_tmpl_materialize_pieces(tmpl, starts)
+            bmap = xa_air_rr_deal_loop(starts, 0, nworkers, {})
+            pos0 = head(sst0)
+            pad0 = xa_align16_pad(pos0)
+            pos0a = al_wrap((pos0 + pad0))
+            acc0a = xa_push_nops(pad0, nth(2, sst0))
+            cmod_empty = xa_cmod_upd(
+                cmodp,
+                _code,
+                None,
+                _cold,
+                None,
+                _lams,
+                None,
+                _symord,
+                None,
+                _strord,
+                None,
+                _bigord,
+                None,
+                _quos,
+                None,
+                _data,
                 None
-                if (bclo_tbl is None)
-                else xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(res_vec, 0, None), 0, n, nworkers, None)
             )
-        ]
+            collect_bc_p = al_bool((not (bclo_tbl is None)))
+            sr = xa_comp_rt_stream_buckets(bmap, 0, nworkers, id0, cmodp, cmod_empty, tmpl1, 4194304, pos0a, nth(1, sst0), acc0a, xa_cmod_xcmcold(cmodp), xa_cmod_xcmsyms(cmodp), xa_cmod_xcmsymord(cmodp), xa_cmod_xcmstrs(cmodp), xa_cmod_xcmstrord(cmodp), xa_cmod_xcmbigs(cmodp), xa_cmod_xcmbigord(cmodp), xa_cmod_xcmquos(cmodp), xa_cmod_xcmdata(cmodp), collect_bc_p, None)
+            return [
+                nth(0, sr),
+                nth(1, sr),
+                (xa_air_rr_unchunk_loop(nth(2, sr), 0, n, nworkers, None) if al_truthy(collect_bc_p) else None)
+            ]
+        else:
+            cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp))
+            tmpl_full = (None if (tmpl is None) else xa_comp_tmpl_materialize_all(tmpl))
+            full_forms = xa_air_rt_full_merged_forms()
+            sigs1 = (xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()) if (sigs is None) else sigs)
+            flm1 = (
+                xa_air_rt_add_tramp_lbls(xa_air_rt_hdr_lbl_loop(full_forms, {}))
+                if (sigs is None)
+                else fn_lbl_map
+            )
+            dm1 = (xa_be_x64_build_data_map_loop(mod_data, {}) if (data_map is None) else data_map)
+            tasks = xa_air_split_chunks_rr(xa_air_rt_named_forms(rforms), nworkers, id0, 10000000, cmodw, flm1, dm1, sigs1, [target_s, bclo_tbl, tmpl_full, xa_air_rt_fpre_table()])
+            res_vec = (
+                [xa_air_par_rt_lower_compile_chunk(al_at(tasks, 0))]
+                if al_num_eq(nworkers, 1)
+                else pmap_vec(xa_air_par_rt_lower_compile_chunk, tasks)
+            )
+            pos0 = head(sst0)
+            pad0 = xa_align16_pad(pos0)
+            pos0a = al_wrap((pos0 + pad0))
+            acc0a = xa_push_nops(pad0, nth(2, sst0))
+            mpr = xa_par_merge_chunks_opts(
+                res_vec,
+                0,
+                cmodp,
+                4194304,
+                pos0a,
+                nth(1, sst0),
+                acc0a,
+                xa_cmod_xcmcold(cmodp),
+                xa_cmod_xcmsyms(cmodp),
+                xa_cmod_xcmsymord(cmodp),
+                xa_cmod_xcmstrs(cmodp),
+                xa_cmod_xcmstrord(cmodp),
+                xa_cmod_xcmbigs(cmodp),
+                xa_cmod_xcmbigord(cmodp),
+                xa_cmod_xcmquos(cmodp),
+                xa_cmod_xcmdata(cmodp),
+                True
+            )
+            return [
+                head(mpr),
+                tail(mpr),
+                (
+                    None
+                    if (bclo_tbl is None)
+                    else xa_air_rr_unchunk_loop(xa_air_rr_chunk_vecs_loop(res_vec, 0, None), 0, n, nworkers, None)
+                )
+            ]
     else:
         full_forms = (xa_air_rt_full_merged_forms() if (sigs is None) else None)
         sigs1 = (xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()) if (sigs is None) else sigs)
@@ -1138,71 +1973,72 @@ def xa_air_m4b_rt_data_scalars(acc):
     __th_14 = xa_rt_data_q("rt_weak_swept", 0, __th_13)
     __th_15 = xa_rt_data_q("rt_node_id", 0, __th_14)
     __th_16 = xa_rt_data_q("rt_next_local_id", 2, __th_15)
-    __th_17 = xa_rt_data_q("rt_actor_lock", 0, __th_16)
-    __th_18 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_17)
-    __th_19 = xa_rt_data_q("rt_mon_freelist", 0, __th_18)
-    __th_20 = xa_rt_data_q("rt_msg_slab_lock", 0, __th_19)
-    __th_21 = xa_rt_data_q("rt_msg_slab_head", 0, __th_20)
-    __th_22 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_21)
-    __th_23 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_22)
-    __th_24 = xa_air_m4b_data_z("rt_xf_blk_head", 40, __th_23)
-    __th_25 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, __th_24)
-    __th_26 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_25)
-    __th_27 = xa_rt_data_q("rt_dead_thr_head", 0, __th_26)
-    __th_28 = xa_rt_data_q("rt_pool_lock", 0, __th_27)
-    __th_29 = xa_rt_data_q("rt_pool_inited", 0, __th_28)
-    __th_30 = xa_rt_data_q("rt_pool_nworkers", 0, __th_29)
-    __th_31 = xa_rt_data_q("rt_pool_wake_seq", 0, __th_30)
-    __th_32 = xa_rt_data_q("rt_pool_l0_lock", 0, __th_31)
-    __th_33 = xa_rt_data_q("rt_pool_l0_job", 0, __th_32)
-    __th_34 = xa_rt_data_q("rt_pool_l0_gen", 0, __th_33)
-    __th_35 = xa_rt_data_q("rt_pool_l0_done", 0, __th_34)
-    __th_36 = xa_rt_data_q("rt_pool_l0_scratch", 0, __th_35)
-    __th_37 = xa_rt_data_q("rt_pool_l1_lock", 0, __th_36)
-    __th_38 = xa_rt_data_q("rt_pool_l1_job", 0, __th_37)
-    __th_39 = xa_rt_data_q("rt_pool_l1_done", 0, __th_38)
-    __th_40 = xa_rt_data_q("rt_pool_l1_helpers", 0, __th_39)
-    __th_41 = xa_rt_data_q("rt_pool_fut_lock", 0, __th_40)
-    __th_42 = xa_rt_data_q("rt_pool_fut_ring", 0, __th_41)
-    __th_43 = xa_rt_data_q("rt_pool_fut_head", 0, __th_42)
-    __th_44 = xa_rt_data_q("rt_pool_fut_tail", 0, __th_43)
-    __th_45 = xa_rt_data_q("rt_peer_lock", 0, __th_44)
-    __th_46 = xa_rt_data_q("rt_listen_fd", -1, __th_45)
-    __th_47 = xa_rt_data_q("rt_listen_port", 0, __th_46)
-    __th_48 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_47)
-    __th_49 = xa_rt_data_q("rt_remote_pend", 0, __th_48)
-    __th_50 = xa_rt_data_q("rt_cpend_next", 0, __th_49)
-    __th_51 = xa_rt_data_q("rt_hs_next", 0, __th_50)
-    __th_52 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_51)
-    __th_53 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_52)
-    __th_54 = xa_rt_data_q("rt_shm_generation", 0, __th_53)
-    __th_55 = xa_rt_data_q("rt_proc_lock", 0, __th_54)
-    __th_56 = xa_rt_data_q("rt_proc_generation", 0, __th_55)
-    __th_57 = xa_rt_data_q("rt_rl_stdin_poison", 0, __th_56)
-    __th_58 = xa_rt_data_q("rt_opt_sbworker", 0, __th_57)
-    __th_59 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_58)
-    __th_60 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_59)
-    __th_61 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_60)
-    __th_62 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_61)
-    __th_63 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_62)
-    __th_64 = xa_rt_data_q("m4b_opt_bench", 0, __th_63)
-    __th_65 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_64)
-    __th_66 = xa_rt_data_q("m4b_opt_raw", 0, __th_65)
-    __th_67 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_66)
-    __th_68 = xa_rt_data_q("m4b_opt_profile", 0, __th_67)
-    __th_69 = xa_rt_data_q("m4b_opt_profjson", 0, __th_68)
-    __th_70 = xa_rt_data_q("m4b_opt_compd", 0, __th_69)
-    __th_71 = xa_rt_data_q("m4b_opt_rinit", 0, __th_70)
-    __th_72 = xa_rt_data_q("m4b_opt_rstep", 0, __th_71)
-    __th_73 = xa_rt_data_q("m4b_opt_rreply", 0, __th_72)
-    __th_74 = xa_rt_data_q("m4b_opt_tsep", 0, __th_73)
-    __th_75 = xa_rt_data_q("m4b_opt_sfile", 0, __th_74)
-    __th_76 = xa_air_m4b_rt_data_fpx_flags(__th_75)
-    __th_77 = xa_rt_data_q("rt_has_sha_ni", 0, __th_76)
-    __th_78 = xa_rt_data_q("rt_has_sse42", 0, __th_77)
-    __th_79 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_78)
-    __th_80 = xa_rt_data_q("rt_nur_rsv_end", 0, __th_79)
-    return xa_rt_data_q("rt_arena_epoch_gen", 0, __th_80)
+    __th_17 = xa_rt_data_q("rt_ffi_handle_next_gen", 0, __th_16)
+    __th_18 = xa_rt_data_q("rt_actor_lock", 0, __th_17)
+    __th_19 = xa_rt_data_q("rt_mon_fl_lock", 0, __th_18)
+    __th_20 = xa_rt_data_q("rt_mon_freelist", 0, __th_19)
+    __th_21 = xa_rt_data_q("rt_msg_slab_lock", 0, __th_20)
+    __th_22 = xa_rt_data_q("rt_msg_slab_head", 0, __th_21)
+    __th_23 = xa_rt_data_q("rt_msg_slab_cnt", 0, __th_22)
+    __th_24 = xa_rt_data_q("rt_xf_blk_lock", 0, __th_23)
+    __th_25 = xa_air_m4b_data_z("rt_xf_blk_head", 40, __th_24)
+    __th_26 = xa_air_m4b_data_z("rt_xf_blk_cnt", 40, __th_25)
+    __th_27 = xa_rt_data_q("rt_dead_thr_lock", 0, __th_26)
+    __th_28 = xa_rt_data_q("rt_dead_thr_head", 0, __th_27)
+    __th_29 = xa_rt_data_q("rt_pool_lock", 0, __th_28)
+    __th_30 = xa_rt_data_q("rt_pool_inited", 0, __th_29)
+    __th_31 = xa_rt_data_q("rt_pool_nworkers", 0, __th_30)
+    __th_32 = xa_rt_data_q("rt_pool_wake_seq", 0, __th_31)
+    __th_33 = xa_rt_data_q("rt_pool_l0_lock", 0, __th_32)
+    __th_34 = xa_rt_data_q("rt_pool_l0_job", 0, __th_33)
+    __th_35 = xa_rt_data_q("rt_pool_l0_gen", 0, __th_34)
+    __th_36 = xa_rt_data_q("rt_pool_l0_done", 0, __th_35)
+    __th_37 = xa_rt_data_q("rt_pool_l0_scratch", 0, __th_36)
+    __th_38 = xa_rt_data_q("rt_pool_l1_lock", 0, __th_37)
+    __th_39 = xa_rt_data_q("rt_pool_l1_job", 0, __th_38)
+    __th_40 = xa_rt_data_q("rt_pool_l1_done", 0, __th_39)
+    __th_41 = xa_rt_data_q("rt_pool_l1_helpers", 0, __th_40)
+    __th_42 = xa_rt_data_q("rt_pool_fut_lock", 0, __th_41)
+    __th_43 = xa_rt_data_q("rt_pool_fut_ring", 0, __th_42)
+    __th_44 = xa_rt_data_q("rt_pool_fut_head", 0, __th_43)
+    __th_45 = xa_rt_data_q("rt_pool_fut_tail", 0, __th_44)
+    __th_46 = xa_rt_data_q("rt_peer_lock", 0, __th_45)
+    __th_47 = xa_rt_data_q("rt_listen_fd", -1, __th_46)
+    __th_48 = xa_rt_data_q("rt_listen_port", 0, __th_47)
+    __th_49 = xa_rt_data_q("rt_tcp_conn_cnt", 0, __th_48)
+    __th_50 = xa_rt_data_q("rt_remote_pend", 0, __th_49)
+    __th_51 = xa_rt_data_q("rt_cpend_next", 0, __th_50)
+    __th_52 = xa_rt_data_q("rt_hs_next", 0, __th_51)
+    __th_53 = xa_rt_data_q("rt_ux_fd_lock", 0, __th_52)
+    __th_54 = xa_rt_data_q("rt_ux_fd_generation", 0, __th_53)
+    __th_55 = xa_rt_data_q("rt_shm_generation", 0, __th_54)
+    __th_56 = xa_rt_data_q("rt_proc_lock", 0, __th_55)
+    __th_57 = xa_rt_data_q("rt_proc_generation", 0, __th_56)
+    __th_58 = xa_rt_data_q("rt_rl_stdin_poison", 0, __th_57)
+    __th_59 = xa_rt_data_q("rt_opt_sbworker", 0, __th_58)
+    __th_60 = xa_rt_data_q("m4b_opt_call_cstr", 0, __th_59)
+    __th_61 = xa_rt_data_q("m4b_opt_out_cstr", 0, __th_60)
+    __th_62 = xa_rt_data_q("m4b_opt_outelf_cstr", 0, __th_61)
+    __th_63 = xa_rt_data_q("m4b_opt_outelfhex_cstr", 0, __th_62)
+    __th_64 = xa_rt_data_q("m4b_opt_jit_cstr", 0, __th_63)
+    __th_65 = xa_rt_data_q("m4b_opt_bench", 0, __th_64)
+    __th_66 = xa_rt_data_q("m4b_opt_gcstats", 0, __th_65)
+    __th_67 = xa_rt_data_q("m4b_opt_raw", 0, __th_66)
+    __th_68 = xa_rt_data_q("m4b_opt_fmtprog", 0, __th_67)
+    __th_69 = xa_rt_data_q("m4b_opt_profile", 0, __th_68)
+    __th_70 = xa_rt_data_q("m4b_opt_profjson", 0, __th_69)
+    __th_71 = xa_rt_data_q("m4b_opt_compd", 0, __th_70)
+    __th_72 = xa_rt_data_q("m4b_opt_rinit", 0, __th_71)
+    __th_73 = xa_rt_data_q("m4b_opt_rstep", 0, __th_72)
+    __th_74 = xa_rt_data_q("m4b_opt_rreply", 0, __th_73)
+    __th_75 = xa_rt_data_q("m4b_opt_tsep", 0, __th_74)
+    __th_76 = xa_rt_data_q("m4b_opt_sfile", 0, __th_75)
+    __th_77 = xa_air_m4b_rt_data_fpx_flags(__th_76)
+    __th_78 = xa_rt_data_q("rt_has_sha_ni", 0, __th_77)
+    __th_79 = xa_rt_data_q("rt_has_sse42", 0, __th_78)
+    __th_80 = xa_rt_data_q("rt_nur_rsv_base", 0, __th_79)
+    __th_81 = xa_rt_data_q("rt_nur_rsv_end", 0, __th_80)
+    return xa_rt_data_q("rt_arena_epoch_gen", 0, __th_81)
 
 # Pack byte-addressed CLI C strings without inter-string padding; tagged diagnostics still self-align.
 def xa_air_m4b_rt_data_cstrs(acc):
@@ -1415,8 +2251,8 @@ def xa_air_m4b_shake_rt_data_loop(xs, live_lbls, pin, keep, pend_align, acc):
         else:
             return xa_air_m4b_shake_rt_data_loop(tail(xs), live_lbls, pin, None, pend_align, acc)
 
-# Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
-def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
+# Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table).
+def xa_air_m4b_rt_data_opts_tbl(bclo_refs, jit_syms, bclo_tbl):
     __th_1 = xa_asm(
         None,
         align8(),
@@ -1474,18 +2310,26 @@ def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
     )
     __th_2 = xa_air_m4b_rt_data_scalars(__th_1)
     __th_3 = xa_air_m4b_rt_data_cstrs(__th_2)
-    __th_4 = xa_air_m4b_data_bclos(bclo_refs, xa_air_rt_bclo_table(), __th_3)
+    __th_4 = xa_air_m4b_data_bclos(bclo_refs, (xa_air_rt_bclo_table() if (bclo_tbl is None) else bclo_tbl), __th_3)
     __th_5 = xa_air_m4b_rt_symtab_onto(jit_syms, __th_4)
     return reverse(__th_5)
 
-# Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
-# hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
-def xa_air_m4b_rt_data_shaken(bclo_refs, jit_syms, live_lbls):
-    base = xa_air_m4b_rt_data_opts(bclo_refs, jit_syms)
+# Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab.
+def xa_air_m4b_rt_data_opts(bclo_refs, jit_syms):
+    return xa_air_m4b_rt_data_opts_tbl(bclo_refs, jit_syms, None)
+
+# Assemble M4b runtime `.data` shaken directly by `live-lbls` using a pre-built `bclo-tbl`.
+def xa_air_m4b_rt_data_shaken_tbl(bclo_refs, jit_syms, live_lbls, bclo_tbl):
+    base = xa_air_m4b_rt_data_opts_tbl(bclo_refs, jit_syms, bclo_tbl)
     if ((not (jit_syms is None)) or (live_lbls is None)):
         return base
     else:
         return xa_air_m4b_shake_rt_data_loop(base, live_lbls, None, None, None, None)
+
+# Assemble M4b runtime `.data` shaken directly by referenced label map `live-lbls` (full unshaken layout for JIT
+# hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
+def xa_air_m4b_rt_data_shaken(bclo_refs, jit_syms, live_lbls):
+    return xa_air_m4b_rt_data_shaken_tbl(bclo_refs, jit_syms, live_lbls, None)
 
 # Emit the PAL-only `.data` globals (tracked perm slabs, --lib lifecycle and library-thread state, pool worker
 # handle table, init error buffer) appended only to relocatable x86-64-linux objects: static zero-libc ELF binaries

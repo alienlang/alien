@@ -829,6 +829,295 @@ Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw(
     return out;
 }
 
+static int32_t acquire_db_slot_with_buf(
+    jlong db_handle,
+    uint32_t *out_idx,
+    AdmDbHandle **out_dbh,
+    uint8_t **out_resp_buf
+) {
+    uint32_t idx = 0u;
+    uint32_t gen = 0u;
+    if (!unpack_handle(db_handle, ADM_JNI_MAX_DBS, &idx, &gen)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    AdmDbHandle *dbh = NULL;
+    uint8_t *resp_buf = NULL;
+    int32_t err = ADM_OK;
+
+    pthread_mutex_lock(&g_adm_jni_mu);
+    AdmJniDbSlot *slot = &g_dbs[idx];
+    if (!slot->in_use || slot->gen != gen || slot->handle == NULL) {
+        err = ADM_ERR_BAD_ARG;
+    } else if (slot->busy) {
+        err = ADM_ERR_LOCKED;
+    } else if (!pthread_equal(slot->owner_thread, pthread_self())) {
+        err = ADM_ERR_BAD_ARG;
+    } else {
+        slot->busy = true;
+        dbh = slot->handle;
+        resp_buf = slot->resp_buf;
+    }
+    pthread_mutex_unlock(&g_adm_jni_mu);
+
+    if (err != ADM_OK) {
+        return err;
+    }
+    if (out_resp_buf != NULL) {
+        if (resp_buf == NULL) {
+            resp_buf = (uint8_t *)malloc(ADM_JNI_MAX_RESP_BYTES);
+            if (resp_buf == NULL) {
+                pthread_mutex_lock(&g_adm_jni_mu);
+                g_dbs[idx].busy = false;
+                pthread_mutex_unlock(&g_adm_jni_mu);
+                return ADM_ERR_CAPACITY_EXCEEDED;
+            }
+            pthread_mutex_lock(&g_adm_jni_mu);
+            g_dbs[idx].resp_buf = resp_buf;
+            pthread_mutex_unlock(&g_adm_jni_mu);
+        }
+        *out_resp_buf = resp_buf;
+    }
+    *out_idx = idx;
+    *out_dbh = dbh;
+    return ADM_OK;
+}
+
+static void release_db_slot(uint32_t idx) {
+    pthread_mutex_lock(&g_adm_jni_mu);
+    g_dbs[idx].busy = false;
+    pthread_mutex_unlock(&g_adm_jni_mu);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle,
+    jbyteArray req_bytes,
+    jboolean explicit_flush,
+    jintArray out_status
+) {
+    (void)clazz;
+    if (env == NULL || req_bytes == NULL) {
+        write_status(env, out_status, ADM_ERR_BAD_ARG);
+        return NULL;
+    }
+    jsize req_len = (*env)->GetArrayLength(env, req_bytes);
+    if (req_len <= 0 || (size_t)req_len > ADM_JNI_MAX_REQ_BYTES || (*env)->ExceptionCheck(env)) {
+        write_status(env, out_status, ADM_ERR_BAD_ARG);
+        return NULL;
+    }
+    uint32_t idx = 0u;
+    AdmDbHandle *dbh = NULL;
+    uint8_t *resp_buf = NULL;
+    int32_t err = acquire_db_slot_with_buf(db_handle, &idx, &dbh, &resp_buf);
+    if (err != ADM_OK) {
+        write_status(env, out_status, err);
+        return NULL;
+    }
+    uint8_t *req_buf = (uint8_t *)malloc((size_t)req_len);
+    if (req_buf == NULL) {
+        release_db_slot(idx);
+        write_status(env, out_status, ADM_ERR_CAPACITY_EXCEEDED);
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, req_bytes, 0, req_len, (jbyte *)req_buf);
+    if ((*env)->ExceptionCheck(env)) {
+        free(req_buf);
+        release_db_slot(idx);
+        write_status(env, out_status, ADM_ERR_BAD_ARG);
+        return NULL;
+    }
+    size_t resp_len = 0u;
+    int32_t rc = adm_db_write_raw(
+        dbh,
+        req_buf,
+        (size_t)req_len,
+        explicit_flush != JNI_FALSE ? 1 : 0,
+        resp_buf,
+        ADM_JNI_MAX_RESP_BYTES,
+        &resp_len
+    );
+    free(req_buf);
+
+    jbyteArray out = NULL;
+    if (rc == ADM_OK) {
+        if (resp_len > ADM_JNI_MAX_RESP_BYTES) {
+            rc = ADM_ERR_BAD_RECORD;
+        } else {
+            out = make_jbyte_array(env, resp_buf, resp_len);
+            if (out == NULL) {
+                /* Write already committed in the engine; do not invite duplicate retry. */
+                rc = ADM_ERR_UNKNOWN_OUTCOME;
+            }
+        }
+    }
+    release_db_slot(idx);
+    write_status(env, out_status, rc);
+    return out;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle,
+    jlongArray out_flushed_lsn
+) {
+    (void)clazz;
+    if (env == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    uint32_t idx = 0u;
+    AdmDbHandle *dbh = NULL;
+    int32_t err = acquire_db_slot_with_buf(db_handle, &idx, &dbh, NULL);
+    if (err != ADM_OK) {
+        return (jint)err;
+    }
+    uint64_t flushed_lsn = 0u;
+    int32_t rc = adm_db_flush(dbh, &flushed_lsn);
+    release_db_slot(idx);
+
+    if (rc == ADM_OK && out_flushed_lsn != NULL && !(*env)->ExceptionCheck(env)) {
+        jsize len = (*env)->GetArrayLength(env, out_flushed_lsn);
+        if (len >= 1 && !(*env)->ExceptionCheck(env)) {
+            jlong v = (jlong)flushed_lsn;
+            (*env)->SetLongArrayRegion(env, out_flushed_lsn, 0, 1, &v);
+            if ((*env)->ExceptionCheck(env)) {
+                return ADM_ERR_IO;
+            }
+        }
+    }
+    return (jint)rc;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle,
+    jintArray out_status
+) {
+    (void)clazz;
+    if (env == NULL) {
+        write_status(env, out_status, ADM_ERR_BAD_ARG);
+        return NULL;
+    }
+    uint32_t idx = 0u;
+    AdmDbHandle *dbh = NULL;
+    uint8_t *resp_buf = NULL;
+    int32_t err = acquire_db_slot_with_buf(db_handle, &idx, &dbh, &resp_buf);
+    if (err != ADM_OK) {
+        write_status(env, out_status, err);
+        return NULL;
+    }
+    size_t resp_len = 0u;
+    int32_t rc = adm_db_maintain_checkpoint(
+        dbh,
+        resp_buf,
+        ADM_JNI_MAX_RESP_BYTES,
+        &resp_len
+    );
+    jbyteArray out = NULL;
+    if (rc == ADM_OK) {
+        if (resp_len > ADM_JNI_MAX_RESP_BYTES) {
+            rc = ADM_ERR_BAD_RECORD;
+        } else {
+            out = make_jbyte_array(env, resp_buf, resp_len);
+            if (out == NULL) {
+                rc = ADM_ERR_CAPACITY_EXCEEDED;
+            }
+        }
+    }
+    release_db_slot(idx);
+    write_status(env, out_status, rc);
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable(
+    JNIEnv *env,
+    jclass clazz,
+    jlong db_handle,
+    jbyteArray req_bytes,
+    jintArray out_status
+) {
+    (void)clazz;
+    if (env == NULL || req_bytes == NULL) {
+        write_status(env, out_status, ADM_ERR_BAD_ARG);
+        return NULL;
+    }
+    jsize req_len = (*env)->GetArrayLength(env, req_bytes);
+    if (req_len <= 0 || (size_t)req_len > ADM_JNI_MAX_REQ_BYTES || (*env)->ExceptionCheck(env)) {
+        write_status(env, out_status, ADM_ERR_BAD_ARG);
+        return NULL;
+    }
+    uint32_t idx = 0u;
+    AdmDbHandle *dbh = NULL;
+    uint8_t *resp_buf = NULL;
+    int32_t err = acquire_db_slot_with_buf(db_handle, &idx, &dbh, &resp_buf);
+    if (err != ADM_OK) {
+        write_status(env, out_status, err);
+        return NULL;
+    }
+    uint8_t *req_buf = (uint8_t *)malloc((size_t)req_len);
+    if (req_buf == NULL) {
+        release_db_slot(idx);
+        write_status(env, out_status, ADM_ERR_CAPACITY_EXCEEDED);
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, req_bytes, 0, req_len, (jbyte *)req_buf);
+    if ((*env)->ExceptionCheck(env)) {
+        free(req_buf);
+        release_db_slot(idx);
+        write_status(env, out_status, ADM_ERR_BAD_ARG);
+        return NULL;
+    }
+    size_t resp_len = 0u;
+    int32_t rc = adm_db_sync_step_durable(
+        dbh,
+        req_buf,
+        (size_t)req_len,
+        resp_buf,
+        ADM_JNI_MAX_RESP_BYTES,
+        &resp_len
+    );
+    free(req_buf);
+
+    jbyteArray out = NULL;
+    if (rc == ADM_OK) {
+        if (resp_len > ADM_JNI_MAX_RESP_BYTES) {
+            rc = ADM_ERR_BAD_RECORD;
+        } else {
+            out = make_jbyte_array(env, resp_buf, resp_len);
+            if (out == NULL) {
+                /* Sync step already committed in the engine; do not invite duplicate retry. */
+                rc = ADM_ERR_UNKNOWN_OUTCOME;
+            }
+        }
+    }
+    release_db_slot(idx);
+    write_status(env, out_status, rc);
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes(
+    JNIEnv *env,
+    jclass clazz,
+    jint length
+) {
+    (void)clazz;
+    if (env == NULL || length <= 0 || length > 4096) {
+        return NULL;
+    }
+    uint8_t buf[4096];
+    if (adm_shell_random_bytes(buf, (size_t)length) != ADM_OK) {
+        return NULL;
+    }
+    return make_jbyte_array(env, buf, (size_t)length);
+}
+
 JNIEXPORT jint JNICALL
 Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback(
     JNIEnv *env,

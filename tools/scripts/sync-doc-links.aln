@@ -2334,7 +2334,15 @@
              errs-rev
              (scan-code-lines-home rel (s/split-lines raw) 1 errs-rev))))))))
 
-;; Walks one directory of .aln files (recursing up to depth levels while skipping hidden/regress/data/fixtures dirs).
+;; Returns t when filename is a script or test source scanned by [CODE-HOME-LEAK].
+(def- code-home-file-p ((name str)) -> bool
+  (or (s/ends-with name ".aln")
+      (s/ends-with name ".mjs")
+      (s/ends-with name ".js")
+      (s/ends-with name ".py")
+      (s/ends-with name ".sh")))
+
+;; Walks one directory of script/test files (recursing up to depth levels while skipping hidden/regress/data/fixtures/build dirs).
 (def- scan-code-dir-entries ((root str) (rel-dir str) (abs-dir str) (ents StrList)
                              (depth i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
   (if (null ents)
@@ -2343,11 +2351,13 @@
            (rel (cat rel-dir "/" name))
            (abs (sh/path-join abs-dir name))
            (can-descend (and (fx> depth 0) (not (equal name "regress")) (not (equal name "data"))
-                             (not (equal name "fixtures")) (not (equal name "testdata"))))
+                             (not (equal name "fixtures")) (not (equal name "testdata"))
+                             (not (equal name "node_modules")) (not (equal name "build"))
+                             (not (equal name "dist"))))
            (next-errs
              (cond
                ((or (equal name ".") (equal name "..") (s/starts-with name ".")) errs-rev)
-               ((s/ends-with name ".aln") (scan-code-file-home root rel errs-rev))
+               ((code-home-file-p name) (scan-code-file-home root rel errs-rev))
                ((and can-descend (fs/symlink-p abs))
                 (cons (cat "[SYMLINK] " rel ": refusing symlinked test directory") errs-rev))
                ((and can-descend (sh/dir-p abs))
@@ -2357,21 +2367,23 @@
                (t errs-rev))))
       (scan-code-dir-entries root rel-dir abs-dir (cdr ents) depth next-errs))))
 
-;; Checks tools/scripts/**/*.aln and non-regress tests/**/*.aln for hardcoded local developer home paths.
+;; Scans one root-relative directory for [CODE-HOME-LEAK] hits up to depth levels.
+(def- scan-code-home-root ((root str) (rel-dir str) (depth i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
+  (let ((abs (path/normalize-lexical (sh/path-join root rel-dir))))
+    (if (and (not (fs/symlink-p abs)) (sh/dir-p abs))
+      (let ((ents (sys-readdir abs)))
+        (if (null ents) errs-rev
+          (scan-code-dir-entries root rel-dir abs (s/sort-strings ents) depth errs-rev)))
+      errs-rev)))
+
+;; Checks tools/scripts, non-regress tests, bench, and examples scripts (.aln/.mjs/.js/.py/.sh) for hardcoded local home paths.
 (def- check-code-home-leaks ((root str)) -> StrList (!fs-ro !try)
-  (let* ((ts-abs (path/normalize-lexical (sh/path-join root "tools/scripts")))
-         (e1 (if (and (not (fs/symlink-p ts-abs)) (sh/dir-p ts-abs))
-               (let ((ents (sys-readdir ts-abs)))
-                 (if (null ents) nil
-                   (scan-code-dir-entries root "tools/scripts" ts-abs (s/sort-strings ents) 3 nil)))
-               nil))
-         (t-abs (path/normalize-lexical (sh/path-join root "tests")))
-         (e2 (if (and (not (fs/symlink-p t-abs)) (sh/dir-p t-abs))
-               (let ((ents (sys-readdir t-abs)))
-                 (if (null ents) e1
-                   (scan-code-dir-entries root "tests" t-abs (s/sort-strings ents) 4 e1)))
-               e1)))
-    (reverse e2)))
+  (->> nil
+    (scan-code-home-root root "tools/scripts" 3)
+    (scan-code-home-root root "tests" 4)
+    (scan-code-home-root root "bench" 4)
+    (scan-code-home-root root "examples" 4)
+    reverse))
 
 ;; Reads rel safely only when it is a non-symlink regular file with no symlinked parent traversal.
 (def- read-non-symlink-under ((root str) (rel str) (kind str)) -> (pair sym any) (!fs-ro !try)
@@ -2416,7 +2428,6 @@
            (check-x64-opcode-docs-loop root
              (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
              live-max nil)))))))
-
 
 ;; Checks managed benchmark output totals and A100/H100 chart counts across core docs.
 (def- check-bench-output-docs-loop ((root str) (rels StrList) (live-total i64) (live-ml i64) (errs-rev StrList)) -> StrList (!fs-ro !try)

@@ -683,6 +683,7 @@ function xaAirRtPalFfiErrorsAndPointers() {
       sym("->"),
       null,
       [sym("attrs"), sym("noguard")],
+      [sym("call-void"), "rt_ffi_handle_poison_busy"],
       [
         sym("let*"),
         [

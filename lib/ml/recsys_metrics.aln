@@ -438,7 +438,7 @@
   ;; 3. Pure PyTorch-Compatible .safetensors v1 Binary Codec
   ;; ---------------------------------------------------------------------------
 
-  ;; Byte width of supported .safetensors v1 dtypes (F32, BF16, F16, I64, I32), or -1 if unsupported.
+  ;; Byte width of supported .safetensors v1 dtypes (F32, BF16, F16, I64, I32, U8), or -1 if unsupported.
   (def st-dtype-bytes ((dt str)) -> i64
     (cond
       ((equal dt "F32") 4)
@@ -446,6 +446,7 @@
       ((equal dt "F16") 2)
       ((equal dt "I64") 8)
       ((equal dt "I32") 4)
+      ((equal dt "U8") 1)
       (t -1)))
 
   ;; Maximum safetensors header size (100 MiB, matching HuggingFace / PyTorch safetensors).

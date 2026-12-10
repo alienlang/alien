@@ -520,8 +520,12 @@
                 (equal rt-name "rt_f64_box_slow") (equal rt-name "rt_f64_to_str_raw")
                 (equal rt-name "rt_fbip_reverse") (equal rt-name "rt_ffi_alloc_buf")
                 (equal rt-name "rt_ffi_state_set") (equal rt-name "rt_ffi_secret_alloc")
+                (equal rt-name "rt_ffi_handle_new") (equal rt-name "rt_ffi_handle_get")
+                (equal rt-name "rt_ffi_handle_take") (equal rt-name "rt_ffi_handle_poison")
+                (equal rt-name "rt_ffi_handle_free") (equal rt-name "rt_ffi_handle_valid_p")
                 (equal rt-name "rt_ffi_bmi2_probe")) 1)
-           ((or (equal rt-name "rt_ffi_free_buf") (equal rt-name "rt_ffi_zeroize")) 2)
+           ((or (equal rt-name "rt_ffi_free_buf") (equal rt-name "rt_ffi_zeroize")
+                (equal rt-name "rt_ffi_handle_set") (equal rt-name "rt_ffi_handle_put")) 2)
            ((or (equal rt-name "rt_fbip_vec_set") (equal rt-name "rt_fbip_map_put")
                 (equal rt-name "rt_fbip_ffi_read_f64_vec_into") (equal rt-name "rt_ffi_f64_dot_ptr_u")) 3)
            ;; GPR arguments only: the f64 scalar travels in xmm0

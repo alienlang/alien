@@ -1,0 +1,732 @@
+;;; lib/ml/cuda_listwise_rank_loss.aln -- Pure-Alien fused GPU variable-length slate Listwise
+;;; Softmax Cross-Entropy (ListNet) & Pairwise LambdaRank/RankNet forward+backward PTX kernels
+;;; and CUDA-Graph PLAN_CREATE plans.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni, zero C runtime edits). Emits 6 zero-stack,
+;;; zero-spill sm_80/sm_90 PTX kernels (f32, bf16, f16) computing both per-slate loss [B] and
+;;; exact analytic gradient d_scores [B, L] in one fused launch with zero atomics:
+;;;   * alien_listnet_ce_fwd_bwd_{f32,bf16,f16}: 1 CTA/slate (256 threads, 1 <= B <= 65535,
+;;;     1 <= L <= 4096) masked log-softmax CE over [0, slate_lens[b]) with exact 0.0 gradient
+;;;     on padded positions (>= slate_lens[b]), empty slates (len == 0), and zero-mass slates
+;;;     (sum_y <= 0), producing zero NaNs and bit-identical A/B/A CUDA-Graph replay.
+;;;   * alien_lambdarank_fwd_bwd_{f32,bf16,f16}: 1 CTA/slate SMEM pairwise LambdaRank/RankNet
+;;;     (256 threads, 1 <= B <= 65535, 1 <= L <= 256, sigma > 0) accumulating exact margin-weighted
+;;;     |y_i - y_j| logistic loss and pairwise gradients per item with zero atomics.
+;;; Direct PTX caller contract: output slices p_d_scores and p_losses MUST NOT alias any input
+;;; slice or each other (enforced fail-closed by PTX prologue traps and guaranteed automatically
+;;; by listnet-ce-plan-build / lambdarank-plan-build fresh ALLOCs).
+
+(module ml.cuda_listwise_rank_loss
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+  (export ListnetCfg make-listnetcfg listnetcfg-p
+          listnetcfg-dt listnetcfg-b-size listnetcfg-slate-l listnetcfg-scale-bits
+          LambdarankCfg make-lambdarankcfg lambdarankcfg-p
+          lambdarankcfg-dt lambdarankcfg-b-size lambdarankcfg-slate-l
+          lambdarankcfg-sigma-bits lambdarankcfg-scale-bits
+          LwKSpec make-lwkspec lwkspec-p lwkspec-name lwkspec-ptx lwkspec-threads
+          LwPlan make-lwplan lwplan-p
+          lwplan-lines lwplan-out-regs lwplan-out-names lwplan-regs
+          LwHandle make-lwhandle lwhandle-p lwhandle-pid lwhandle-plan lwhandle-kids
+          lw-f32-bits lw-finite-nonneg-bits-p lw-finite-pos-bits-p
+          listnet-cfg-ok-p lambdarank-cfg-ok-p
+          listnet-ce-name listnet-ce-grid listnet-ce-ptx-for listnet-ce-ptx
+          lambdarank-name lambdarank-grid lambdarank-ptx-for lambdarank-ptx
+          lw-input-keys lw-output-keys
+          listnet-ce-kernels-for lambdarank-kernels-for lw-all-kernels-for
+          listnet-ce-plan-build lambdarank-plan-build
+          listnet-ce-plan-compile! lambdarank-plan-compile!
+          lw-plan-run! lw-plan-free!
+          listnet-ce-cpu-fp64-ref lambdarank-cpu-fp64-ref
+          listnet-ce-fd-grad-max-err lambdarank-fd-grad-max-err)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configs, structs, and fail-closed validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; ListNet masked listwise softmax-CE config: dtype ('f32/'bf16/'f16), batch B (1..65535),
+  ;; padded slate length L (1..4096), and finite non-negative f32 bit pattern for grad scale.
+  (struct ListnetCfg (dt sym) (b-size i64) (slate-l i64) (scale-bits i64))
+
+  ;; Pairwise LambdaRank/RankNet config: dtype ('f32/'bf16/'f16), batch B (1..65535),
+  ;; padded slate length L (1..256), finite positive f32 bits for sigma, and finite >=0 scale.
+  (struct LambdarankCfg (dt sym) (b-size i64) (slate-l i64) (sigma-bits i64) (scale-bits i64))
+
+  ;; One PTX kernel spec: entry symbol, PTX source text, and threads per CTA.
+  (struct LwKSpec (name str) (ptx str) (threads i64))
+
+  ;; Pure compiled CUDA-Graph PLAN_CREATE plan.
+  (struct LwPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle.
+  (struct LwHandle (pid i64) (plan LwPlan) (kids (map str i64)))
+
+  ;; Encodes f64 scalar x into its IEEE-754 float32 unsigned 32-bit pattern.
+  (def lw-f32-bits ((x f64)) -> i64 (bc/f32-to-bits x))
+
+  ;; True when IEEE-754 f32 bit pattern is finite and >= +0.0 (sign=0, exp<255).
+  (def lw-finite-nonneg-bits-p ((bits i64)) -> bool
+    (and (fx>= bits 0) (fx< bits 2139095040)))
+
+  ;; True when IEEE-754 f32 bit pattern is finite and strictly > 0.0 (sign=0, bits>0, exp<255).
+  (def lw-finite-pos-bits-p ((bits i64)) -> bool
+    (and (fx> bits 0) (fx< bits 2139095040)))
+
+  ;; True when ListnetCfg satisfies all dtype, grid, slate, and scale invariants.
+  (def listnet-cfg-ok-p ((c ListnetCfg)) -> bool
+    (and (mr/moe-dt-ok-p (listnetcfg-dt c))
+         (fx>= (listnetcfg-b-size c) 1) (fx<= (listnetcfg-b-size c) 65535)
+         (fx>= (listnetcfg-slate-l c) 1) (fx<= (listnetcfg-slate-l c) 4096)
+         (lw-finite-nonneg-bits-p (listnetcfg-scale-bits c))))
+
+  ;; True when LambdarankCfg satisfies all dtype, grid, SMEM slate, sigma, and scale invariants.
+  (def lambdarank-cfg-ok-p ((c LambdarankCfg)) -> bool
+    (and (mr/moe-dt-ok-p (lambdarankcfg-dt c))
+         (fx>= (lambdarankcfg-b-size c) 1) (fx<= (lambdarankcfg-b-size c) 65535)
+         (fx>= (lambdarankcfg-slate-l c) 1) (fx<= (lambdarankcfg-slate-l c) 256)
+         (lw-finite-pos-bits-p (lambdarankcfg-sigma-bits c))
+         (lw-finite-nonneg-bits-p (lambdarankcfg-scale-bits c))))
+
+  ;; Fails closed on an invalid ListnetCfg.
+  (def- check-ln-cfg! ((who str) (c ListnetCfg)) -> bool
+    (if (listnet-cfg-ok-p c) t
+      (error (cat who ": invalid ListnetCfg dt=" (str (listnetcfg-dt c))
+                  " B=" (str (listnetcfg-b-size c)) " L=" (str (listnetcfg-slate-l c))))))
+
+  ;; Fails closed on an invalid LambdarankCfg.
+  (def- check-lr-cfg! ((who str) (c LambdarankCfg)) -> bool
+    (if (lambdarank-cfg-ok-p c) t
+      (error (cat who ": invalid LambdarankCfg dt=" (str (lambdarankcfg-dt c))
+                  " B=" (str (lambdarankcfg-b-size c)) " L=" (str (lambdarankcfg-slate-l c))))))
+
+  ;; Element byte size and alignment mask for storage dtype dt.
+  (def- dt-esz ((dt sym)) -> i64 (if (eq dt 'f32) 4 2))
+  (def- dt-align-mask ((dt sym)) -> i64 (if (eq dt 'f32) 3 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared PTX safety prologue (two-stage trap before any mul.wide.u32 product)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits non-overlap check between byte ranges [a, a+na) and [b, b+nb), OR-ing into %p28.
+  (def- emit-no-alias ((a str) (na str) (b str) (nb str)) -> (list str)
+    (mr/map-ins
+      (list (cat "add.u64 %rd34, " a ", " na)
+            (cat "add.u64 %rd35, " b ", " nb)
+            (cat "setp.lt.u64 %p29, " a ", %rd35")
+            (cat "setp.lt.u64 %p30, " b ", %rd34")
+            "and.pred %p29, %p29, %p30"
+            "or.pred %p28, %p28, %p29")))
+
+  ;; Stage A (scalar/grid/block/sigma/scale traps BEFORE any 64-bit mul.wide.u32 product)
+  ;; + Stage B (64-bit mul.wide.u32 slice lengths, element alignments, and non-aliasing checks).
+  (def- lw-guard ((dt sym) (max-l i64) (has-sigma bool)) -> (list str)
+    (let* ((scale-reg (if has-sigma "%r83" "%r82"))
+           (esz (dt-esz dt))
+           (stage-a
+             (mr/cat-lines
+               (list
+                 (mr/map-ins
+                   (list "mov.u32 %r92, %ntid.x" "setp.ne.u32 %p28, %r92, 256"
+                         "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                         "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                         "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                         "mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+                         "setp.eq.u32 %p29, %r80, 0" "or.pred %p28, %p28, %p29"
+                         "setp.gt.u32 %p29, %r80, 65535" "or.pred %p28, %p28, %p29"
+                         "mov.u32 %r92, %nctaid.x" "setp.ne.u32 %p29, %r92, %r80" "or.pred %p28, %p28, %p29"
+                         "setp.eq.u32 %p29, %r81, 0" "or.pred %p28, %p28, %p29"
+                         (cat "setp.gt.u32 %p29, %r81, " (str max-l)) "or.pred %p28, %p28, %p29"
+                         (cat "setp.ge.u32 %p29, " scale-reg ", 2139095040") "or.pred %p28, %p28, %p29"))
+                 (if has-sigma
+                   (mr/map-ins
+                     (list "setp.eq.u32 %p29, %r82, 0" "or.pred %p28, %p28, %p29"
+                           "setp.ge.u32 %p29, %r82, 2139095040" "or.pred %p28, %p28, %p29"))
+                   nil)
+                 (list (mr/ins "@%p28 trap")))))
+           (stage-b
+             (mr/cat-lines
+               (list
+                 (mr/map-ins
+                   (list "mul.wide.u32 %rd28, %r80, %r81"
+                         "cvt.u64.u32 %rd29, %r80"
+                         "setp.lt.u64 %p28, %rd20, %rd28"
+                         "setp.lt.u64 %p29, %rd21, %rd28" "or.pred %p28, %p28, %p29"
+                         "setp.lt.u64 %p29, %rd22, %rd29" "or.pred %p28, %p28, %p29"
+                         "setp.lt.u64 %p29, %rd23, %rd29" "or.pred %p28, %p28, %p29"
+                         "setp.lt.u64 %p29, %rd24, %rd28" "or.pred %p28, %p28, %p29"))
+                 (mr/extra-lines
+                   (list (mr/elem-align-check (list "%rd1" "%rd5") (dt-align-mask dt))
+                         (mr/elem-align-check (list "%rd2" "%rd3" "%rd4") 3)))
+                 (mr/map-ins
+                   (list (cat "shl.b64 %rd26, %rd28, " (if (fx= esz 4) "2" "1"))
+                         "shl.b64 %rd27, %rd28, 2"
+                         "shl.b64 %rd31, %rd29, 2"))
+                 (emit-no-alias "%rd5" "%rd26" "%rd1" "%rd26")
+                 (emit-no-alias "%rd5" "%rd26" "%rd2" "%rd27")
+                 (emit-no-alias "%rd5" "%rd26" "%rd3" "%rd31")
+                 (emit-no-alias "%rd5" "%rd26" "%rd4" "%rd31")
+                 (emit-no-alias "%rd4" "%rd31" "%rd1" "%rd26")
+                 (emit-no-alias "%rd4" "%rd31" "%rd2" "%rd27")
+                 (emit-no-alias "%rd4" "%rd31" "%rd3" "%rd31")
+                 (list (mr/ins "@%p28 trap"))))))
+      (append stage-a stage-b)))
+
+  ;; Emits 256-thread SMEM halving-tree reduction over two f32 values (%f20 at off=0, %f21 at off=1024).
+  ;; op-a is the PTX binary op for %f20 (e.g. "max.NaN.f32" or "add.rn.f32"); %f21 always uses add.rn.f32.
+  (def- emit-smem-red2 ((tag str) (op-a str)) -> (list str)
+    (let ((l-step (cat "L_" tag "_STEP")) (l-sync (cat "L_" tag "_SYNC")))
+      (mr/cat-lines
+        (list
+          (mr/map-ins (list "shl.b32 %r20, %r3, 2"
+                            "add.u32 %r21, %r94, %r20"
+                            "add.u32 %r22, %r21, 1024"
+                            "st.shared.f32 [%r21], %f20"
+                            "st.shared.f32 [%r22], %f21"
+                            "bar.sync 0"
+                            "mov.u32 %r23, 128"))
+          (list (cat l-step ":"))
+          (mr/map-ins (list "setp.lt.u32 %p12, %r3, %r23"
+                            (cat "@!%p12 bra " l-sync)
+                            "add.u32 %r24, %r3, %r23"
+                            "shl.b32 %r24, %r24, 2"
+                            "add.u32 %r24, %r94, %r24"
+                            "ld.shared.f32 %f28, [%r24]"
+                            "ld.shared.f32 %f29, [%r24+1024]"
+                            (cat op-a " %f20, %f20, %f28")
+                            "add.rn.f32 %f21, %f21, %f29"
+                            "st.shared.f32 [%r21], %f20"
+                            "st.shared.f32 [%r22], %f21"))
+          (list (cat l-sync ":"))
+          (mr/map-ins (list "bar.sync 0"
+                            "shr.u32 %r23, %r23, 1"
+                            "setp.gt.u32 %p13, %r23, 0"
+                            (cat "@%p13 bra " l-step)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: alien_listnet_ce_fwd_bwd_{f32,bf16,f16}
+  ;; 1 CTA per slate (grid=(B,1,1), block=(256,1,1), 2048B SMEM), 1 <= L <= 4096.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry symbol name for the fused ListNet masked softmax-CE kernel.
+  (def listnet-ce-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "listnet-ce-name" dt))) (cat "alien_listnet_ce_fwd_bwd_" (str dt))))
+
+  ;; Launch grid (B, 1, 1) for the fused ListNet kernel.
+  (def listnet-ce-grid ((b i64)) -> (list i64) (list b 1 1))
+
+  ;; Emits complete PTX entry for fused ListNet masked softmax-CE forward + backward.
+  (def- listnet-entry ((dt sym)) -> (list str)
+    (let ((ps (list (cons 'ptr "scores") (cons 'ptr "labels") (cons 'ptr "slate_lens")
+                    (cons 'ptr "losses") (cons 'ptr "d_scores")
+                    (cons 'u32 "b_size") (cons 'u32 "slate_l") (cons 'u32 "scale_bits"))))
+      (mr/cat-lines
+        (list (mr/head (listnet-ce-name dt) (mr/decl-params ps) 256 2048)
+              (mr/load-params ps 1 80)
+              (lw-guard dt 4096 nil)
+              ;; %r2 = b = ctaid.x, %r3 = tid.x, %r4 = b*L, %r1 = slate_lens[b]
+              (mr/map-ins (list "mov.u32 %r2, %ctaid.x"
+                                "mov.u32 %r3, %tid.x"
+                                "mov.b32 %f16, %r82"
+                                "mul.lo.u32 %r4, %r2, %r81"))
+              (mr/addr "%rd32" "%rd3" "%r2" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r1, [%rd32]"
+                                "setp.gt.u32 %p28, %r1, %r81"
+                                "@%p28 trap"
+                                "setp.eq.u32 %p1, %r1, 0"
+                                "@%p1 bra L_LN_ZERO_ALL"
+                                ;; Pass 1: m = max s_i, sum_y = sum y_i over [0, len)
+                                "mov.f32 %f20, 0fFF800000"
+                                "mov.f32 %f21, 0f00000000"
+                                "mov.u32 %r5, %r3"))
+              (list "L_LN_P1:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r1" "@%p2 bra L_LN_P1_RED"
+                                "add.u32 %r6, %r4, %r5"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
+              (mr/map-ins (list "max.NaN.f32 %f20, %f20, %f0"
+                                "add.rn.f32 %f21, %f21, %f1"
+                                "add.u32 %r5, %r5, 256" "bra L_LN_P1"))
+              (list "L_LN_P1_RED:")
+              (emit-smem-red2 "P1" "max.NaN.f32")
+              (mr/map-ins (list "ld.shared.f32 %f18, [%r94]"      ;; m
+                                "ld.shared.f32 %f19, [%r94+1024]" ;; sum_y
+                                "bar.sync 0"
+                                "setp.le.f32 %p3, %f19, 0f00000000"
+                                "@%p3 bra L_LN_ZERO_ALL"
+                                ;; Pass 2: Z = sum exp(s_i - m), dot = sum y_i * (s_i - m)
+                                "mov.f32 %f20, 0f00000000"
+                                "mov.f32 %f21, 0f00000000"
+                                "mov.u32 %r5, %r3"))
+              (list "L_LN_P2:")
+              (mr/map-ins (list "setp.ge.u32 %p4, %r5, %r1" "@%p4 bra L_LN_P2_RED"
+                                "add.u32 %r6, %r4, %r5"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
+              (mr/map-ins (list "sub.rn.f32 %f2, %f0, %f18"
+                                "mul.rn.f32 %f3, %f2, 0f3FB8AA3B"
+                                "ex2.approx.f32 %f3, %f3"
+                                "add.rn.f32 %f20, %f20, %f3"
+                                "fma.rn.f32 %f21, %f1, %f2, %f21"
+                                "add.u32 %r5, %r5, 256" "bra L_LN_P2"))
+              (list "L_LN_P2_RED:")
+              (emit-smem-red2 "P2" "add.rn.f32")
+              (mr/map-ins (list "setp.ne.u32 %p5, %r3, 0" "@%p5 bra L_LN_BCAST_Z"
+                                "lg2.approx.f32 %f4, %f20"
+                                "mul.rn.f32 %f4, %f4, 0f3F317218"
+                                "mul.rn.f32 %f5, %f19, %f4"
+                                "sub.rn.f32 %f5, %f5, %f21"))
+              (mr/st-elem 'f32 "%rd4" "%r2" "%f5")
+              (mr/map-ins (list "div.rn.f32 %f6, 0f3F800000, %f20"
+                                "st.shared.f32 [%r94], %f6"))
+              (list "L_LN_BCAST_Z:")
+              (mr/map-ins (list "bar.sync 0"
+                                "ld.shared.f32 %f24, [%r94]" ;; inv_Z
+                                ;; Pass 3: d_scores[b, i] = (p_i * sum_y - y_i) * scale for i < len, else 0.0
+                                "mov.u32 %r5, %r3"))
+              (list "L_LN_P3:")
+              (mr/map-ins (list "setp.ge.u32 %p6, %r5, %r81" "@%p6 bra L_LN_DONE"
+                                "add.u32 %r6, %r4, %r5"
+                                "setp.ge.u32 %p7, %r5, %r1" "@%p7 bra L_LN_P3_Z"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
+              (mr/map-ins (list "sub.rn.f32 %f2, %f0, %f18"
+                                "mul.rn.f32 %f3, %f2, 0f3FB8AA3B"
+                                "ex2.approx.f32 %f3, %f3"
+                                "mul.rn.f32 %f3, %f3, %f24"
+                                "mul.rn.f32 %f3, %f3, %f19"
+                                "sub.rn.f32 %f3, %f3, %f1"
+                                "mul.rn.f32 %f3, %f3, %f16"))
+              (mr/st-elem dt "%rd5" "%r6" "%f3")
+              (mr/map-ins (list "bra L_LN_P3_NEXT"))
+              (list "L_LN_P3_Z:")
+              (mr/map-ins (list "mov.f32 %f3, 0f00000000"))
+              (mr/st-elem dt "%rd5" "%r6" "%f3")
+              (list "L_LN_P3_NEXT:")
+              (mr/map-ins (list "add.u32 %r5, %r5, 256" "bra L_LN_P3"))
+              (list "L_LN_ZERO_ALL:")
+              (mr/map-ins (list "mov.f32 %f3, 0f00000000"
+                                "setp.ne.u32 %p8, %r3, 0" "@%p8 bra L_LN_ZA_LOOP"))
+              (mr/st-elem 'f32 "%rd4" "%r2" "%f3")
+              (list "L_LN_ZA_LOOP:")
+              (mr/map-ins (list "mov.u32 %r5, %r3"))
+              (list "L_LN_ZA_I:")
+              (mr/map-ins (list "setp.ge.u32 %p9, %r5, %r81" "@%p9 bra L_LN_DONE"
+                                "add.u32 %r6, %r4, %r5"))
+              (mr/st-elem dt "%rd5" "%r6" "%f3")
+              (mr/map-ins (list "add.u32 %r5, %r5, 256" "bra L_LN_ZA_I"))
+              (list "L_LN_DONE:" (mr/ins "ret") "}")))))
+
+  ;; Emits sm_80 or sm_90 PTX module for ListNet masked softmax-CE forward + backward.
+  (def listnet-ce-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "listnet-ce-ptx-for" arch)) (_d (mr/check-dt! "listnet-ce-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (listnet-entry dt)))))
+
+  ;; Default sm_80 PTX module for ListNet masked softmax-CE forward + backward.
+  (def listnet-ce-ptx ((dt sym)) -> str (listnet-ce-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: alien_lambdarank_fwd_bwd_{f32,bf16,f16}
+  ;; 1 CTA per slate (grid=(B,1,1), block=(256,1,1), 3072B SMEM), 1 <= L <= 256.
+  ;; Zero-atomic: thread i owns d_scores[b, i] and accumulates pairwise loss for all j with y_i > y_j.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry symbol name for the fused pairwise LambdaRank/RankNet kernel.
+  (def lambdarank-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "lambdarank-name" dt))) (cat "alien_lambdarank_fwd_bwd_" (str dt))))
+
+  ;; Launch grid (B, 1, 1) for the fused LambdaRank kernel.
+  (def lambdarank-grid ((b i64)) -> (list i64) (list b 1 1))
+
+  ;; Emits SMEM halving-tree sum reduction of %f20 at SMEM offset 2048 -> thread 0 stores losses[b].
+  (def- emit-lr-loss-reduce () -> (list str)
+    (mr/cat-lines
+      (list
+        (mr/map-ins (list "shl.b32 %r20, %r3, 2"
+                          "add.u32 %r21, %r94, 2048"
+                          "add.u32 %r21, %r21, %r20"
+                          "st.shared.f32 [%r21], %f20"
+                          "bar.sync 0"
+                          "mov.u32 %r23, 128"))
+        (list "L_LR_RED_STEP:")
+        (mr/map-ins (list "setp.lt.u32 %p12, %r3, %r23" "@!%p12 bra L_LR_RED_SYNC"
+                          "add.u32 %r24, %r3, %r23"
+                          "shl.b32 %r24, %r24, 2"
+                          "add.u32 %r24, %r94, %r24"
+                          "ld.shared.f32 %f28, [%r24+2048]"
+                          "add.rn.f32 %f20, %f20, %f28"
+                          "st.shared.f32 [%r21], %f20"))
+        (list "L_LR_RED_SYNC:")
+        (mr/map-ins (list "bar.sync 0"
+                          "shr.u32 %r23, %r23, 1"
+                          "setp.gt.u32 %p13, %r23, 0" "@%p13 bra L_LR_RED_STEP"
+                          "setp.ne.u32 %p14, %r3, 0" "@%p14 bra L_LR_DONE"))
+        (mr/st-elem 'f32 "%rd4" "%r2" "%f20"))))
+
+  ;; Emits complete PTX entry for fused pairwise LambdaRank/RankNet forward + backward.
+  (def- lambdarank-entry ((dt sym)) -> (list str)
+    (let ((ps (list (cons 'ptr "scores") (cons 'ptr "labels") (cons 'ptr "slate_lens")
+                    (cons 'ptr "losses") (cons 'ptr "d_scores")
+                    (cons 'u32 "b_size") (cons 'u32 "slate_l")
+                    (cons 'u32 "sigma_bits") (cons 'u32 "scale_bits"))))
+      (mr/cat-lines
+        (list (mr/head (lambdarank-name dt) (mr/decl-params ps) 256 3072)
+              (mr/load-params ps 1 80)
+              (lw-guard dt 256 t)
+              ;; %r2 = b, %r3 = tid.x, %r4 = b*L, %r1 = slate_lens[b], %f15 = sigma, %f16 = scale
+              (mr/map-ins (list "mov.u32 %r2, %ctaid.x"
+                                "mov.u32 %r3, %tid.x"
+                                "mov.b32 %f15, %r82"
+                                "mov.b32 %f16, %r83"
+                                "mul.lo.u32 %r4, %r2, %r81"))
+              (mr/addr "%rd32" "%rd3" "%r2" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r1, [%rd32]"
+                                "setp.gt.u32 %p28, %r1, %r81"
+                                "@%p28 trap"
+                                "mov.f32 %f20, 0f00000000" ;; loss_i
+                                "mov.f32 %f21, 0f00000000" ;; grad_i
+                                "setp.ge.u32 %p1, %r3, %r1" "@%p1 bra L_LR_SYNC"
+                                "add.u32 %r6, %r4, %r3"
+                                "shl.b32 %r7, %r3, 2"
+                                "add.u32 %r8, %r94, %r7"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem 'f32 "%f1" "%rd2" "%r6")
+              (mr/map-ins (list "st.shared.f32 [%r8], %f0"
+                                "st.shared.f32 [%r8+1024], %f1"))
+              (list "L_LR_SYNC:")
+              (mr/map-ins (list "bar.sync 0"
+                                "setp.ge.u32 %p2, %r3, %r1" "@%p2 bra L_LR_STORE_PAD"
+                                "mov.u32 %r9, 0"))
+              ;; Branchless pairwise loop over j in [0, len)
+              (list "L_LR_J:")
+              (mr/map-ins (list "setp.ge.u32 %p3, %r9, %r1" "@%p3 bra L_LR_STORE_ACT"
+                                "shl.b32 %r10, %r9, 2"
+                                "add.u32 %r10, %r94, %r10"
+                                "ld.shared.f32 %f2, [%r10]"      ;; s_j
+                                "ld.shared.f32 %f3, [%r10+1024]" ;; y_j
+                                "setp.gt.f32 %p4, %f1, %f3"      ;; yi > yj
+                                "setp.lt.f32 %p5, %f1, %f3"      ;; yi < yj
+                                "sub.rn.f32 %f4, %f1, %f3"
+                                "abs.f32 %f4, %f4"               ;; w = |yi - yj|
+                                "sub.rn.f32 %f5, %f0, %f2"       ;; si - sj
+                                "neg.f32 %f6, %f5"               ;; sj - si
+                                "selp.f32 %f5, %f5, %f6, %p4"    ;; s_hi - s_lo
+                                "mul.rn.f32 %f5, %f5, %f15"      ;; delta = sigma * (s_hi - s_lo)
+                                "abs.f32 %f6, %f5"               ;; |delta|
+                                "neg.f32 %f7, %f6"
+                                "mul.rn.f32 %f7, %f7, 0f3FB8AA3B"
+                                "ex2.approx.f32 %f7, %f7"        ;; e_m = exp(-|delta|)
+                                "add.rn.f32 %f8, %f7, 0f3F800000" ;; 1 + e_m
+                                "rcp.rn.f32 %f9, %f8"            ;; inv = 1 / (1 + e_m)
+                                "mul.rn.f32 %f10, %f7, %f9"      ;; e_m / (1 + e_m)
+                                "setp.ge.f32 %p6, %f5, 0f00000000"
+                                "selp.f32 %f10, %f10, %f9, %p6"  ;; sig(-delta) = 1 / (1 + exp(delta))
+                                ;; Loss contribution (only when yi > yj)
+                                "lg2.approx.f32 %f11, %f8"
+                                "mul.rn.f32 %f11, %f11, 0f3F317218"
+                                "neg.f32 %f12, %f5"
+                                "max.f32 %f12, %f12, 0f00000000"
+                                "add.rn.f32 %f11, %f12, %f11"
+                                "mul.rn.f32 %f11, %f4, %f11"
+                                "selp.f32 %f11, %f11, 0f00000000, %p4"
+                                "add.rn.f32 %f20, %f20, %f11"
+                                ;; Grad contribution: -w*sigma*sig(-delta) if yi>yj, +w*sigma*sig(-delta) if yi<yj
+                                "mul.rn.f32 %f13, %f4, %f15"
+                                "mul.rn.f32 %f13, %f13, %f10"
+                                "neg.f32 %f14, %f13"
+                                "selp.f32 %f12, %f13, 0f00000000, %p5"
+                                "selp.f32 %f12, %f14, %f12, %p4"
+                                "add.rn.f32 %f21, %f21, %f12"
+                                "add.u32 %r9, %r9, 1" "bra L_LR_J"))
+              (list "L_LR_STORE_ACT:")
+              (mr/map-ins (list "mul.rn.f32 %f21, %f21, %f16"))
+              (mr/st-elem dt "%rd5" "%r6" "%f21")
+              (mr/map-ins (list "bra L_LR_RED"))
+              (list "L_LR_STORE_PAD:")
+              (mr/map-ins (list "setp.ge.u32 %p7, %r3, %r81" "@%p7 bra L_LR_RED"
+                                "add.u32 %r6, %r4, %r3"
+                                "mov.f32 %f21, 0f00000000"))
+              (mr/st-elem dt "%rd5" "%r6" "%f21")
+              (list "L_LR_RED:")
+              (emit-lr-loss-reduce)
+              (list "L_LR_DONE:" (mr/ins "ret") "}")))))
+
+  ;; Emits sm_80 or sm_90 PTX module for pairwise LambdaRank/RankNet forward + backward.
+  (def lambdarank-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "lambdarank-ptx-for" arch)) (_d (mr/check-dt! "lambdarank-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (lambdarank-entry dt)))))
+
+  ;; Default sm_80 PTX module for pairwise LambdaRank/RankNet forward + backward.
+  (def lambdarank-ptx ((dt sym)) -> str (lambdarank-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CUDA-Graph PLAN_CREATE Builders & Effect-Polymorphic Lifecycles
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ordered input tensor names for both listwise loss plans.
+  (def lw-input-keys () -> (list str) (list "scores" "labels" "slate_lens"))
+
+  ;; Ordered output tensor names for both listwise loss plans.
+  (def lw-output-keys () -> (list str) (list "losses" "d_scores"))
+
+  ;; Returns the single kernel spec required by ListnetCfg for arch.
+  (def listnet-ce-kernels-for ((arch str) (c ListnetCfg)) -> (list LwKSpec)
+    (let ((_ok (check-ln-cfg! "listnet-ce-kernels-for" c)) (dt (listnetcfg-dt c)))
+      (list (make-lwkspec (listnet-ce-name dt) (listnet-ce-ptx-for arch dt) 256))))
+
+  ;; Returns the single kernel spec required by LambdarankCfg for arch.
+  (def lambdarank-kernels-for ((arch str) (c LambdarankCfg)) -> (list LwKSpec)
+    (let ((_ok (check-lr-cfg! "lambdarank-kernels-for" c)) (dt (lambdarankcfg-dt c)))
+      (list (make-lwkspec (lambdarank-name dt) (lambdarank-ptx-for arch dt) 256))))
+
+  ;; Full 6-kernel inventory (2 losses x 3 dtypes) for ptxas verification sweeps.
+  (def lw-all-kernels-for ((arch str)) -> (list LwKSpec)
+    (list (make-lwkspec (listnet-ce-name 'f32) (listnet-ce-ptx-for arch 'f32) 256)
+          (make-lwkspec (listnet-ce-name 'bf16) (listnet-ce-ptx-for arch 'bf16) 256)
+          (make-lwkspec (listnet-ce-name 'f16) (listnet-ce-ptx-for arch 'f16) 256)
+          (make-lwkspec (lambdarank-name 'f32) (lambdarank-ptx-for arch 'f32) 256)
+          (make-lwkspec (lambdarank-name 'bf16) (lambdarank-ptx-for arch 'bf16) 256)
+          (make-lwkspec (lambdarank-name 'f16) (lambdarank-ptx-for arch 'f16) 256)))
+
+  (def- u32a ((n i64)) -> str (cat "s:u32:" (str n)))
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  ;; Pure PLAN_CREATE builder for fused ListNet masked softmax-CE forward + backward.
+  (def listnet-ce-plan-build ((c ListnetCfg) (refs (map str str)) (kids (map str i64))) -> LwPlan
+    (let* ((_ok (check-ln-cfg! "listnet-ce-plan-build" c))
+           (dt (listnetcfg-dt c)) (bb (listnetcfg-b-size c)) (ll (listnetcfg-slate-l c))
+           (rs (mr/pe-ref-of "listnet-plan" refs "scores"))
+           (ry (mr/pe-ref-of "listnet-plan" refs "labels"))
+           (rl (mr/pe-ref-of "listnet-plan" refs "slate_lens"))
+           (p0 (mr/make-mpe nil 0))
+           (p1 (mr/pe-alloc p0 'f32 bb nil))
+           (lo-reg (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 dt (fx* bb ll) nil))
+           (ds-reg (mr/pe-last-reg p2))
+           (kargs (list (rd dt rs) (rd 'f32 ry) (rd 'i32 rl)
+                        (wr 'f32 (mr/pe-rref lo-reg)) (wr dt (mr/pe-rref ds-reg))
+                        (u32a bb) (u32a ll) (u32a (listnetcfg-scale-bits c))))
+           (p3 (mr/pe-klaunch "listnet-plan" p2 kids (listnet-ce-name dt) (listnet-ce-grid bb) 256 kargs))
+           (rm (put (put (map) "losses" lo-reg) "d_scores" ds-reg)))
+      (make-lwplan (reverse (mr/mpe-rev p3)) (list lo-reg ds-reg) (lw-output-keys) rm)))
+
+  ;; Pure PLAN_CREATE builder for fused pairwise LambdaRank/RankNet forward + backward.
+  (def lambdarank-plan-build ((c LambdarankCfg) (refs (map str str)) (kids (map str i64))) -> LwPlan
+    (let* ((_ok (check-lr-cfg! "lambdarank-plan-build" c))
+           (dt (lambdarankcfg-dt c)) (bb (lambdarankcfg-b-size c)) (ll (lambdarankcfg-slate-l c))
+           (rs (mr/pe-ref-of "lambdarank-plan" refs "scores"))
+           (ry (mr/pe-ref-of "lambdarank-plan" refs "labels"))
+           (rl (mr/pe-ref-of "lambdarank-plan" refs "slate_lens"))
+           (p0 (mr/make-mpe nil 0))
+           (p1 (mr/pe-alloc p0 'f32 bb nil))
+           (lo-reg (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 dt (fx* bb ll) nil))
+           (ds-reg (mr/pe-last-reg p2))
+           (kargs (list (rd dt rs) (rd 'f32 ry) (rd 'i32 rl)
+                        (wr 'f32 (mr/pe-rref lo-reg)) (wr dt (mr/pe-rref ds-reg))
+                        (u32a bb) (u32a ll)
+                        (u32a (lambdarankcfg-sigma-bits c)) (u32a (lambdarankcfg-scale-bits c))))
+           (p3 (mr/pe-klaunch "lambdarank-plan" p2 kids (lambdarank-name dt) (lambdarank-grid bb) 256 kargs))
+           (rm (put (put (map) "losses" lo-reg) "d_scores" ds-reg)))
+      (make-lwplan (reverse (mr/mpe-rev p3)) (list lo-reg ds-reg) (lw-output-keys) rm)))
+
+  ;; Loads kernel specs in ks via load-k, failing closed on errors or non-positive kernel IDs.
+  (def- (load-lw-ks! !e) ((who str) (load-k (fn (str str i64) (pair sym any) !e)) (ks (list LwKSpec))
+                          (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (nm (lwkspec-name k))
+             (r (funcall load-k nm (lwkspec-ptx k) (lwkspec-threads k))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx> (cdr r) 0)) (cons 'err (cat who ": non-positive kid for " nm)))
+          (t (load-lw-ks! who load-k (cdr ks) (put acc nm (cdr r))))))))
+
+  ;; Compiles a live CUDA-Graph-capturable ListNet masked softmax-CE plan via runtime callbacks.
+  (def (listnet-ce-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c ListnetCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (cond
+      ((not (listnet-cfg-ok-p c)) (cons 'err "listnet-ce-plan-compile!: invalid ListnetCfg"))
+      ((fx< n-ins 0) (cons 'err "listnet-ce-plan-compile!: negative n-ins"))
+      (t (let ((miss (mr/pe-first-missing (lw-input-keys) refs)))
+           (if (fx> (len miss) 0)
+             (cons 'err (cat "listnet-ce-plan-compile!: missing input ref for " miss))
+             (let ((kr (load-lw-ks! "listnet-ce-plan-compile!" load-k (listnet-ce-kernels-for "sm_80" c) (map))))
+               (if (eq (car kr) 'err) kr
+                 (let* ((kids (cdr kr))
+                        (pl (listnet-ce-plan-build c refs kids))
+                        (pr (funcall plan-c n-ins (lwplan-out-regs pl) (lwplan-lines pl))))
+                   (if (eq (car pr) 'err) pr (cons 'ok (make-lwhandle (cdr pr) pl kids)))))))))))
+
+  ;; Compiles a live CUDA-Graph-capturable LambdaRank pairwise loss plan via runtime callbacks.
+  (def (lambdarank-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c LambdarankCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (cond
+      ((not (lambdarank-cfg-ok-p c)) (cons 'err "lambdarank-plan-compile!: invalid LambdarankCfg"))
+      ((fx< n-ins 0) (cons 'err "lambdarank-plan-compile!: negative n-ins"))
+      (t (let ((miss (mr/pe-first-missing (lw-input-keys) refs)))
+           (if (fx> (len miss) 0)
+             (cons 'err (cat "lambdarank-plan-compile!: missing input ref for " miss))
+             (let ((kr (load-lw-ks! "lambdarank-plan-compile!" load-k (lambdarank-kernels-for "sm_80" c) (map))))
+               (if (eq (car kr) 'err) kr
+                 (let* ((kids (cdr kr))
+                        (pl (lambdarank-plan-build c refs kids))
+                        (pr (funcall plan-c n-ins (lwplan-out-regs pl) (lwplan-lines pl))))
+                   (if (eq (car pr) 'err) pr (cons 'ok (make-lwhandle (cdr pr) pl kids)))))))))))
+
+  ;; Executes a compiled listwise loss plan handle.
+  (def (lw-plan-run! !e)
+    ((run-p (fn (i64 (list i64) (list i64)) (pair sym any) !e)) (h LwHandle)
+     (in-hs (list i64)) (out-hs (list i64))) -> (pair sym any) !e
+    (funcall run-p (lwhandle-pid h) in-hs out-hs))
+
+  ;; Frees a compiled listwise loss plan handle.
+  (def (lw-plan-free! !e)
+    ((free-p (fn (i64) (pair sym any) !e)) (h LwHandle)) -> (pair sym any) !e
+    (funcall free-p (lwhandle-pid h)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure CPU FP64 Forward + Analytic Backward + Finite-Difference References
+  ;; ---------------------------------------------------------------------------
+
+  ;; Finds max score and sum of labels over slate [base, base + slen).
+  (def- ln-pass1-cpu ((scores f64-vec) (labels f64-vec) (base i64) (i i64) (slen i64)
+                      (mx f64) (sy f64)) -> (pair f64 f64)
+    (if (fx>= i slen) (cons mx sy)
+      (let ((s (at scores (fx+ base i))) (y (at labels (fx+ base i))))
+        (ln-pass1-cpu scores labels base (fx+ i 1) slen
+                      (if (or (fx= i 0) (f64> s mx)) s mx) (f64+ sy y)))))
+
+  ;; Computes Z = sum exp(s_i - m) and dot = sum y_i * (s_i - m) over [base, base + slen).
+  (def- ln-pass2-cpu ((scores f64-vec) (labels f64-vec) (base i64) (i i64) (slen i64)
+                      (mx f64) (z f64) (dot f64)) -> (pair f64 f64)
+    (if (fx>= i slen) (cons z dot)
+      (let* ((d (f64- (at scores (fx+ base i)) mx))
+             (y (at labels (fx+ base i))))
+        (ln-pass2-cpu scores labels base (fx+ i 1) slen mx (f64+ z (mp/exp d)) (f64+ dot (f64* y d))))))
+
+  ;; Writes ListNet analytic gradients for one slate into ds.
+  (def- ln-pass3-cpu ((scores f64-vec) (labels f64-vec) (ds f64-vec) (base i64) (i i64) (slen i64)
+                      (mx f64) (sy f64) (inv-z f64) (scale f64)) -> f64-vec
+    (if (fx>= i slen) ds
+      (let* ((idx (fx+ base i))
+             (p (f64* (mp/exp (f64- (at scores idx) mx)) inv-z))
+             (g (f64* (f64- (f64* p sy) (at labels idx)) scale)))
+        (ln-pass3-cpu scores labels (put ds idx g) base (fx+ i 1) slen mx sy inv-z scale))))
+
+  ;; Evaluates ListNet forward + analytic backward over slates b in [bi, b).
+  (def- ln-cpu-loop ((scores f64-vec) (labels f64-vec) (slens i64-vec) (b i64) (l i64) (scale f64)
+                     (bi i64) (losses f64-vec) (ds f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= bi b)
+      (cons losses ds)
+      (let ((slen (at slens bi))
+            (base (fx* bi l)))
+        (cond
+          ((or (fx< slen 0) (fx> slen l))
+           (error (cat "listnet-ce-cpu-fp64-ref: invalid slate_lens[" (str bi) "]=" (str slen))))
+          ((fx= slen 0)
+           (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (put losses bi 0.0) ds))
+          (t
+           (let* ((p1 (ln-pass1-cpu scores labels base 0 slen 0.0 0.0))
+                  (mx (car p1)) (sy (cdr p1)))
+             (if (or (f64< sy 0.0) (f64= sy 0.0))
+               (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (put losses bi 0.0) ds)
+               (let* ((p2 (ln-pass2-cpu scores labels base 0 slen mx 0.0 0.0))
+                      (z (car p2)) (dot (cdr p2))
+                      (loss (f64- (f64* sy (mp/log z)) dot))
+                      (ds2 (ln-pass3-cpu scores labels ds base 0 slen mx sy (f64/ 1.0 z) scale)))
+                 (ln-cpu-loop scores labels slens b l scale (fx+ bi 1) (put losses bi loss) ds2)))))))))
+
+  ;; Pure CPU FP64 reference for ListNet masked softmax-CE returning (cons losses d_scores).
+  (def listnet-ce-cpu-fp64-ref ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
+                                (b i64) (l i64) (scale f64)) -> (pair f64-vec f64-vec)
+    (ln-cpu-loop scores labels slate-lens b l scale 0 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0)))
+
+  ;; Numerically stable FP64 logistic loss log(1 + exp(-delta)) and sigmoid(-delta).
+  (def- lr-pair-math ((delta f64)) -> (pair f64 f64)
+    (let* ((ad (if (f64< delta 0.0) (f64- 0.0 delta) delta))
+           (em (mp/exp (f64- 0.0 ad)))
+           (inv (f64/ 1.0 (f64+ 1.0 em)))
+           (sig (if (not (f64< delta 0.0)) (f64* em inv) inv))
+           (l1p (mp/log (f64+ 1.0 em)))
+           (pos (if (f64< delta 0.0) (f64- 0.0 delta) 0.0)))
+      (cons (f64+ pos l1p) sig)))
+
+  ;; Inner j-loop for LambdaRank item i over [0, slen), accumulating (cons loss_i grad_i).
+  (def- lr-item-j ((scores f64-vec) (labels f64-vec) (base i64) (si f64) (yi f64)
+                   (j i64) (slen i64) (sigma f64) (lo f64) (gr f64)) -> (pair f64 f64)
+    (if (fx>= j slen) (cons lo gr)
+      (let ((sj (at scores (fx+ base j))) (yj (at labels (fx+ base j))))
+        (cond
+          ((f64> yi yj)
+           (let* ((w (f64- yi yj)) (pm (lr-pair-math (f64* sigma (f64- si sj)))))
+             (lr-item-j scores labels base si yi (fx+ j 1) slen sigma
+                        (f64+ lo (f64* w (car pm))) (f64- gr (f64* (f64* w sigma) (cdr pm))))))
+          ((f64< yi yj)
+           (let* ((w (f64- yj yi)) (pm (lr-pair-math (f64* sigma (f64- sj si)))))
+             (lr-item-j scores labels base si yi (fx+ j 1) slen sigma
+                        lo (f64+ gr (f64* (f64* w sigma) (cdr pm))))))
+          (t (lr-item-j scores labels base si yi (fx+ j 1) slen sigma lo gr))))))
+
+  ;; Outer i-loop for one LambdaRank slate, updating ds and returning total slate loss.
+  (def- lr-slate-i ((scores f64-vec) (labels f64-vec) (ds f64-vec) (base i64) (i i64) (slen i64)
+                    (sigma f64) (scale f64) (loss-acc f64)) -> (pair f64 f64-vec)
+    (if (fx>= i slen) (cons loss-acc ds)
+      (let* ((idx (fx+ base i))
+             (r (lr-item-j scores labels base (at scores idx) (at labels idx) 0 slen sigma 0.0 0.0)))
+        (lr-slate-i scores labels (put ds idx (f64* (cdr r) scale)) base (fx+ i 1) slen sigma scale
+                    (f64+ loss-acc (car r))))))
+
+  ;; Evaluates LambdaRank forward + analytic backward over slates b in [bi, b).
+  (def- lr-cpu-loop ((scores f64-vec) (labels f64-vec) (slens i64-vec) (b i64) (l i64)
+                     (sigma f64) (scale f64) (bi i64) (losses f64-vec) (ds f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= bi b) (cons losses ds)
+      (let ((slen (at slens bi)))
+        (if (or (fx< slen 0) (fx> slen l))
+          (error (cat "lambdarank-cpu-fp64-ref: invalid slate_lens[" (str bi) "]=" (str slen)))
+          (let ((r (lr-slate-i scores labels ds (fx* bi l) 0 slen sigma scale 0.0)))
+            (lr-cpu-loop scores labels slens b l sigma scale (fx+ bi 1) (put losses bi (car r)) (cdr r)))))))
+
+  ;; Pure CPU FP64 reference for LambdaRank pairwise loss returning (cons losses d_scores).
+  (def lambdarank-cpu-fp64-ref ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
+                                (b i64) (l i64) (sigma f64) (scale f64)) -> (pair f64-vec f64-vec)
+    (lr-cpu-loop scores labels slate-lens b l sigma scale 0 (f64-vec-make b 0.0) (f64-vec-make (fx* b l) 0.0)))
+
+  ;; Sums elements of v[i..n) scaled by scale.
+  (def- scaled-sum ((v f64-vec) (i i64) (n i64) (scale f64) (acc f64)) -> f64
+    (if (fx>= i n) (f64* acc scale) (scaled-sum v (fx+ i 1) n scale (f64+ acc (at v i)))))
+
+  ;; Central finite-difference max abs error vs analytic grad for an arbitrary scalar objective.
+  (def- fd-max-err-loop ((scores f64-vec) (grad f64-vec) (k i64) (n i64) (eps f64)
+                         (obj (fn (f64-vec) f64)) (mx f64)) -> f64
+    (if (fx>= k n) mx
+      (let* ((sk (at scores k))
+             (jp (funcall obj (put scores k (f64+ sk eps))))
+             (jm (funcall obj (put scores k (f64- sk eps))))
+             (fd (f64/ (f64- jp jm) (f64* 2.0 eps)))
+             (d (f64- fd (at grad k)))
+             (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+        (fd-max-err-loop scores grad (fx+ k 1) n eps obj (if (f64> ad mx) ad mx)))))
+
+  ;; Central finite-difference verification of ListNet analytic gradient (returns max abs error).
+  (def listnet-ce-fd-grad-max-err ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
+                                   (b i64) (l i64) (scale f64) (eps f64)) -> f64
+    (let ((ref (listnet-ce-cpu-fp64-ref scores labels slate-lens b l scale)))
+      (fd-max-err-loop scores (cdr ref) 0 (fx* b l) eps
+                       (lambda ((s f64-vec))
+                         (scaled-sum (car (listnet-ce-cpu-fp64-ref s labels slate-lens b l scale)) 0 b scale 0.0))
+                       0.0)))
+
+  ;; Central finite-difference verification of LambdaRank analytic gradient (returns max abs error).
+  (def lambdarank-fd-grad-max-err ((scores f64-vec) (labels f64-vec) (slate-lens i64-vec)
+                                   (b i64) (l i64) (sigma f64) (scale f64) (eps f64)) -> f64
+    (let ((ref (lambdarank-cpu-fp64-ref scores labels slate-lens b l sigma scale)))
+      (fd-max-err-loop scores (cdr ref) 0 (fx* b l) eps
+                       (lambda ((s f64-vec))
+                         (scaled-sum (car (lambdarank-cpu-fp64-ref s labels slate-lens b l sigma scale)) 0 b scale 0.0))
+                       0.0))))
