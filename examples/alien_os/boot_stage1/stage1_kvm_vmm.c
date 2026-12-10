@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/kvm.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -196,6 +197,9 @@ static uint64_t mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static volatile sig_atomic_t g_timed_out = 0;
+static void on_sigalrm(int sig) { (void)sig; g_timed_out = 1; }
+
 typedef struct {
     int      ok;
     double   guest_exec_us;
@@ -205,7 +209,7 @@ typedef struct {
 } RunRes;
 
 static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tamper_both,
-                       int tamper_conflict, int tamper_rb, int tamper_ho) {
+                       int tamper_conflict, int tamper_rb, int tamper_ho, int tamper_dup_sec) {
     RunRes out;
     memset(&out, 0, sizeof(out));
 
@@ -246,6 +250,7 @@ static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tam
     wr_le32(bm + 408, 1u);
     wr_le32(bm + 412, 0u);
     wr_le32(bm + 416, tamper_ho ? 1u : 0u);
+    wr_le32(bm + 420, tamper_dup_sec ? 1u : 0u);
 
     struct kvm_userspace_memory_region reg = {
         .slot = 0, .flags = 0, .guest_phys_addr = 0, .memory_size = GUEST_RAM_SIZE,
@@ -274,8 +279,20 @@ static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tam
     uint64_t t0 = mono_ns();
     int halted = 0;
 
+    /* Host-side wall-clock deadline (10 s) interrupts spinning/non-exiting guests via SIGALRM -> KVM_RUN EINTR! */
+    g_timed_out = 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sigalrm;
+    sigaction(SIGALRM, &sa, NULL);
+    alarm(10);
+
     for (int iters = 0; iters < 200000; iters++) {
-        if (ioctl(vcpu_fd, KVM_RUN, 0) < 0) break;
+        if (g_timed_out) break;
+        if (ioctl(vcpu_fd, KVM_RUN, 0) < 0) {
+            if (errno == EINTR && g_timed_out) break;
+            break;
+        }
         if (run->exit_reason == KVM_EXIT_HLT) { halted = 1; break; }
         if (run->exit_reason == KVM_EXIT_IO) {
             if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == 0x3F8 &&
@@ -322,9 +339,10 @@ static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tam
             break;
         }
     }
+    alarm(0);
     uint64_t t1 = mono_ns();
     out.guest_exec_us = (double)(t1 - t0) / 1000.0;
-    out.ok = halted;
+    out.ok = halted && !g_timed_out;
 
     int crb_all_zero = 1;
     for (size_t i = CRB_DATA_OFF; i < CRB_SIZE; i++) {
@@ -350,7 +368,7 @@ static int cmp_dbl(const void *a, const void *b) {
 int main(int argc, char **argv) {
     const char *guest_path = NULL;
     const char *state_dir = NULL;
-    int tamper_ma = 0, tamper_both = 0, tamper_conflict = 0, tamper_rb = 0, tamper_ho = 0, bench_n = 0;
+    int tamper_ma = 0, tamper_both = 0, tamper_conflict = 0, tamper_rb = 0, tamper_ho = 0, tamper_dup_sec = 0, bench_n = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--guest") == 0 && i + 1 < argc) guest_path = argv[++i];
@@ -360,6 +378,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--tamper-conflict") == 0) tamper_conflict = 1;
         else if (strcmp(argv[i], "--tamper-rollback") == 0) tamper_rb = 1;
         else if (strcmp(argv[i], "--tamper-handoff") == 0) tamper_ho = 1;
+        else if (strcmp(argv[i], "--tamper-dup-secret") == 0) tamper_dup_sec = 1;
         else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_n = atoi(argv[++i]);
         else { fprintf(stderr, "unknown arg: %s\n", argv[i]); return 2; }
     }
@@ -385,12 +404,13 @@ int main(int argc, char **argv) {
         double samples[200];
         uint64_t peak_mem = 0;
         int all_ok = 1;
-        for (int w = 0; w < 2; w++) (void)run_once(kvm_fd, &img, 0, 0, 0, 0, 0);
+        for (int w = 0; w < 2; w++) (void)run_once(kvm_fd, &img, 0, 0, 0, 0, 0, 0);
         for (int i = 0; i < bench_n; i++) {
-            RunRes r = run_once(kvm_fd, &img, 0, 0, 0, 0, 0);
-            if (!r.ok || !strstr(r.serial, "status=OK") || !strstr(r.serial, "scrub_ok=1") ||
-                !strstr(r.serial, "handoff_ok=1") || !strstr(r.serial, "crb_retired=1") ||
-                !r.crb_zero_verified || r.peak_mem < 65536ULL || r.peak_mem > 458752ULL) {
+            RunRes r = run_once(kvm_fd, &img, 0, 0, 0, 0, 0, 0);
+            if (!r.ok || !strstr(r.serial, "KERNEL_ENTERED=1") || !strstr(r.serial, "status=OK") ||
+                !strstr(r.serial, "scrub_ok=1") || !strstr(r.serial, "handoff_ok=1") ||
+                !strstr(r.serial, "crb_retired=1") || !r.crb_zero_verified ||
+                r.peak_mem < 131072ULL || r.peak_mem > 458752ULL) {
                 all_ok = 0;
             }
             samples[i] = r.guest_exec_us;
@@ -408,7 +428,7 @@ int main(int argc, char **argv) {
         return all_ok ? 0 : 1;
     }
 
-    RunRes r = run_once(kvm_fd, &img, tamper_ma, tamper_both, tamper_conflict, tamper_rb, tamper_ho);
+    RunRes r = run_once(kvm_fd, &img, tamper_ma, tamper_both, tamper_conflict, tamper_rb, tamper_ho, tamper_dup_sec);
     close(kvm_fd);
     free(img.buf);
     printf("%s", r.serial);
