@@ -645,9 +645,13 @@
   (let ((a (z/adler32 plain)))
     (cat (unhex "789c") raw (bytes-byte (fxshr a 24)) (bytes-byte (fxshr a 16)) (bytes-byte (fxshr a 8)) (bytes-byte a))))
 
+;; Emits k matches of (sym 284 [10b: code] + extra 31 [5b] -> len 258, dist 0 [1b: 0] -> dist 1).
+(def- w4-emit-rle258-c ((w Bw) (code i64) (k i64)) -> Bw
+  (if (fx<= k 0) w (w4-emit-rle258-c (bcode (bput (bcode w code 10) 31 5) 0 1) code (fx- k 1))))
+
 ;; Emits k matches of (sym 284 [10b: 1022] + extra 31 [5b] -> len 258, dist 0 [1b: 0] -> dist 1).
 (def- w4-emit-rle258 ((w Bw) (k i64)) -> Bw
-  (if (fx<= k 0) w (w4-emit-rle258 (bcode (bput (bcode w 1022 10) 31 5) 0 1) (fx- k 1))))
+  (w4-emit-rle258-c w 1022 k))
 
 ;; Builds a dynamic stream whose 15-bit secondary literal 'A' (32766) starts at EXACT bit offset:
 ;;   pad-bits=0 -> bp == lim-bits == (n - 7) * 8 (byte-aligned, 56 bits = 7 bytes remain to EOF)
@@ -1069,7 +1073,20 @@
          (ll15 (lens-with 286 (pairs-15bit 256 65 66 67)))
          (dl15 (lens-with 30 (pairs-15bit 0 9 28 29)))
          (w-sec4 (bcode (bcode-rep (bcode (bcode (bcode (bcode (dyn-head-ex (bw0) t ll15 dl15) 32766 15) 1022 10) 1022 10) 1022 10) 1022 10 8) 0 1))
-         (s-sec4 (bdone w-sec4)))
+         (s-sec4 (bdone w-sec4))
+         ;; Explicit 47-bit literal + primary-match chain inside inf-codes (10b lit + 10b len + 5b lx + 9b dist + 13b dx = 47 <= 49b):
+         ;; ll47: sym 256=1b, 1..8=2..9b, 'A'(65)=10b(1022), sym 284=10b(1023); dl47: 0=1b, 1..7=2..8b, 28=9b(510), 29=9b(511).
+         ;; Prefix 1 'A' + 127x258 RLE = 32,767 B, then 47-bit (lit 'A' + len=258 + dist=32768) + 8 'A' tail (80b > 56b) + EOB = 33,034 B.
+         (ll47 (lens-with 286 (list (cons 256 1) (cons 1 2) (cons 2 3) (cons 3 4) (cons 4 5)
+                                    (cons 5 6) (cons 6 7) (cons 7 8) (cons 8 9) (cons 65 10) (cons 284 10))))
+         (dl47 (lens-with 30 (list (cons 0 1) (cons 1 2) (cons 2 3) (cons 3 4) (cons 4 5)
+                                   (cons 5 6) (cons 6 7) (cons 7 8) (cons 28 9) (cons 29 9))))
+         (w47-0 (bcode (dyn-head-ex (bw0) t ll47 dl47) 1022 10))
+         ;; Emit 127 RLE258 matches (sym 284=1023/10b + extra 31/5b + dist 0=0/1b)
+         (w47-1 (w4-emit-rle258-c w47-0 1023 127))
+         (w47-2 (bput (bcode (bput (bcode (bcode w47-1 1022 10) 1023 10) 31 5) 511 9) 8191 13))
+         (s47 (bdone (bcode (bcode-rep w47-2 1022 10 8) 0 1)))
+         (r47 (z/deflate-decompress-limit s47 65536)))
     (->> tl
       (check "w4b-a olen+258==lim exact Ok and lim-1 Err"
              (and (ok-is (z/deflate-decompress-limit c258 259) p258)
@@ -1085,7 +1102,11 @@
       (check "w4b-a lit+match reserved dist 30 falls through to invalid distance code"
              (err-is (z/deflate-decompress-limit s-d30 4096) "deflate: invalid distance code"))
       (check "w4b-a 15b secondary lit + 3x 10b primary lits (45 <= 49 bits) decodes cleanly"
-             (ok-is (z/deflate-decompress-limit s-sec4 4096) "BAAAAAAAAAAA")))))
+             (ok-is (z/deflate-decompress-limit s-sec4 4096) "BAAAAAAAAAAA"))
+      (check "w4b-a 47-bit primary lit + primary match (10+10+5+9+13=47 <= 49b) inside inf-codes"
+             (match r47
+               ((res/Ok o) (and (fx= (len o) 33034) (equal o (rep "A" 33034))))
+               ((res/Err _) nil))))))
 
 ;; Pure suite entry.
 (def main () -> str

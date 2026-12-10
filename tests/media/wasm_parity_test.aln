@@ -201,23 +201,32 @@
           "2e77b263a214ef0179d4054a793b0cf845cfcc8009f08c6dfe955be9803de7bf")
     (list "deflate_stream"
           (cat "(import result :as res)\n(import deflate :as z)\n(import deflate_stream :as ds)\n"
-               "(def- ds-probe-drain ((s ds/ZlibStream) (acc str) (k i64)) -> str\n"
+               "(def- ds-probe-drain ((s ds/ZlibStream) (si i64) (so i64) (sb !strbuf) (k i64)) -> str\n"
                "  (if (fx<= k 0) \"timeout\"\n"
-               "    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s 3 7))\n"
+               "    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s si so))\n"
                "           (o (ds/zlib-stream-out s1)) (st (ds/zlibstep-status o))\n"
-               "           (a1 (if (fx> (ds/zlibstep-produced o) 0) (cat acc (ds/zlibstep-bytes o)) acc)))\n"
-               "      (cond ((fx= st 1) a1) ((fx= st -1) (ds/zlibstep-err-msg o)) (t (ds-probe-drain s1 a1 (fx- k 1)))))))\n")
+               "           ((sb1 !strbuf) (if (fx> (ds/zlibstep-produced o) 0) (strbuf-push-str! sb (ds/zlibstep-bytes o)) sb)))\n"
+               "      (cond ((fx= st 1) (strbuf-to-str sb1)) ((fx= st -1) (ds/zlibstep-err-msg o)) (t (ds-probe-drain s1 si so sb1 (fx- k 1)))))))\n"
+               "(def- ds-probe-pat ((n i64) (i i64) (sb !strbuf)) -> str\n"
+               "  (if (fx>= i n) (strbuf-to-str sb) (ds-probe-pat n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 31) (fxshr i 4)) 255)))))\n")
           (cat "(let* ((payload \"alien-deflate-stream-wasm32-probe-0123456789-abcdef-0123456789\") "
                "(zb (z/zlib-compress payload)) (zn (len zb)) (mid (fxshr zn 1)) "
                "(sl (list (cons 0 1) (cons 1 mid) (cons mid zn))) "
-               "(r-ok (ds-probe-drain (ds/zlib-stream-init-slices zb sl (len payload) 65536 1024 nil) \"\" 500)) "
+               "(r-ok (ds-probe-drain (ds/zlib-stream-init-slices zb sl (len payload) 65536 1024 nil) 3 7 (strbuf-new 128) 500)) "
+               "(p32 (ds-probe-pat 32768 0 (strbuf-new 32768))) "
+               "(w32 (cat p32 (sub p32 0 258))) (a32 (adler32-update 1 w32 0 33026)) "
+               "(z32 (cat (bytes-byte 120) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 128) (bytes-byte 255) (bytes-byte 127) p32 "
+               "(bytes-byte 27) (bytes-byte 189) (bytes-byte 255) (bytes-byte 31) (bytes-byte 0) "
+               "(bytes-byte (fxand (fxshr a32 24) 255)) (bytes-byte (fxand (fxshr a32 16) 255)) "
+               "(bytes-byte (fxand (fxshr a32 8) 255)) (bytes-byte (fxand a32 255)))) "
+               "(r-32k (ds-probe-drain (ds/zlib-stream-init z32 0 (len z32) 33026) 4096 13 (strbuf-new 33026) 4000)) "
                "(ze (z/zlib-compress \"\")) "
                "((se0 ds/ZlibStream) (ds/zlib-stream-init ze 0 (len ze) 0)) "
                "((se1 ds/ZlibStream) (ds/zlib-stream-step! se0 64 0)) "
                "(r-cap (str (ds/zlibstep-status (ds/zlib-stream-out se1)))) "
-               "(r-err (ds-probe-drain (ds/zlib-stream-init (cat zb \"X\") 0 (fx+ zn 1) 128) \"\" 500))) "
-               "(cat r-ok \"|\" r-cap \"|\" r-err))")
-          "d72784f05d29e84209a74809085049222a7e71fc154250157fd196bfe08c950d"))))
+               "(r-err (ds-probe-drain (ds/zlib-stream-init (cat zb \"X\") 0 (fx+ zn 1) 128) 3 7 (strbuf-new 128) 500))) "
+               "(cat r-ok \"|\" (if (equal r-32k w32) (cat \"32k:\" (psha r-32k)) (cat \"32k-bad:\" r-32k)) \"|\" r-cap \"|\" r-err))")
+          "1722d11ce4d147bca9b79261c379ecac985e02bfdade93f4f5177970d06bb9ed"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
