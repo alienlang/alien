@@ -2017,4 +2017,187 @@ await test('Shared module-level Worker enforces 4-slot limit across create/open/
   }
 });
 
+// ===========================================================================
+// 5. Live Wasm32 E2E: maintainCheckpoint() & Two-Replica CRDT Sync Parity
+// ===========================================================================
+
+await test('Live Wasm32 E2E: maintainCheckpoint() + close + reopen + obsolete cleanup', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(901),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  await AlienDBMobile.create({
+    name: 'CkptApp',
+    tables: NOTES_SCHEMA,
+    durabilityMode: 'normal',
+    profile: 'core',
+    host,
+  });
+
+  const db = await AlienDBMobile.open({ name: 'CkptApp', profile: 'core', host });
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'alpha-before-ckpt', 10n] } },
+    { kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'beta-before-ckpt', 20n] } },
+  ]);
+
+  // First checkpoint writes seg-1-0.adms and publishes manifest gen+1.
+  const ck1 = await db.maintainCheckpoint();
+  assert.equal(ck1.checkpointId, 1n);
+  assert.ok(ck1.segmentName.startsWith('seg-1-'), `expected seg-1-*, got ${ck1.segmentName}`);
+  assert.equal(ck1.registerSegmentName, null);
+
+  // Write another row and run a second checkpoint -> first row segment becomes obsolete and is deleted!
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 3n, values: [3n, 'gamma-after-ck1', 30n] } },
+  ]);
+  const ck2 = await db.maintainCheckpoint();
+  assert.equal(ck2.checkpointId, 2n);
+  assert.ok(ck2.obsoleteFiles.includes(ck1.segmentName), 'second checkpoint must retire first row segment');
+
+  // Verify the retired segment file was physically removed from OPFS edition directory.
+  const dbInt = host.getDbInternalForTest(db.dbId);
+  const edFiles = [];
+  for await (const [fname] of dbInt.session.edDir.entries()) {
+    edFiles.push(fname);
+  }
+  assert.equal(edFiles.includes(ck1.segmentName), false, 'obsolete segment must be deleted from OPFS');
+  assert.equal(edFiles.includes(ck2.segmentName), true, 'active checkpoint segment must exist in OPFS');
+
+  await db.close();
+
+  // Reopen in fresh Wasm instance and verify all 3 rows survived!
+  const db2 = await AlienDBMobile.open({ name: 'CkptApp', profile: 'core', host });
+  assert.deepEqual(await db2.get(1n, 1n), { pk: 1n, values: [1n, 'alpha-before-ckpt', 10n] });
+  assert.deepEqual(await db2.get(1n, 2n), { pk: 2n, values: [2n, 'beta-before-ckpt', 20n] });
+  assert.deepEqual(await db2.get(1n, 3n), { pk: 3n, values: [3n, 'gamma-after-ck1', 30n] });
+  const st = await db2.stats();
+  assert.ok(st.cutLsn >= 2n, `expected cutLsn >= 2 after checkpoint reopen, got ${st.cutLsn}`);
+  await db2.close();
+  await AlienDBMobile.destroy('CkptApp', { host });
+});
+
+await test('Live Wasm32 E2E: two-replica CRDT syncCreateGroup/syncJoin/syncPass/syncStep convergence', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(902),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  const SYNC_SCHEMA = [
+    {
+      id: 1n,
+      name: 'tasks',
+      version: 1n,
+      pkColumn: 'id',
+      syncGranularity: 'cell',
+      columns: [
+        { id: 1n, name: 'id', type: 'i64', nullable: false },
+        { id: 2n, name: 'title', type: 'str', nullable: false, maxBytes: 256n },
+        { id: 3n, name: 'score', type: 'i64', nullable: false },
+      ],
+    },
+  ];
+
+  await AlienDBMobile.create({
+    name: 'SyncRepA',
+    tables: SYNC_SCHEMA,
+    durabilityMode: 'full',
+    replicaId: 101n,
+    profile: 'core',
+    host,
+  });
+  await AlienDBMobile.create({
+    name: 'SyncRepB',
+    tables: SYNC_SCHEMA,
+    durabilityMode: 'full',
+    replicaId: 202n,
+    profile: 'core',
+    host,
+  });
+
+  const dbA = await AlienDBMobile.open({ name: 'SyncRepA', profile: 'core', host });
+  const dbB = await AlienDBMobile.open({ name: 'SyncRepB', profile: 'core', host });
+
+  const gA = await dbA.syncCreateGroup(888n);
+  assert.equal(gA.groupId, 888n);
+  assert.equal(gA.flushBeforePublish, true);
+
+  const gB = await dbB.syncJoin(888n);
+  assert.equal(gB.groupId, 888n);
+  assert.equal(gB.flushBeforePublish, true);
+
+  await dbA.write(
+    [{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'web-from-A', 10n] } }],
+    { physicalTimeMs: 1000n },
+  );
+  await dbB.write(
+    [{ kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'web-from-B', 20n] } }],
+    { physicalTimeMs: 1001n },
+  );
+
+  // Run full sync pass from A -> B until kind === 2n (Done).
+  let stepA = await dbA.syncPass('repB', 1n, 16n);
+  assert.equal(stepA.kind, 1n);
+  assert.ok(stepA.wire instanceof Uint8Array && stepA.wire.length > 0);
+
+  for (let rt = 0; rt < 16 && stepA.kind === 1n && stepA.wire; rt++) {
+    const respB = await dbB.syncStep({
+      role: 0n,
+      peerId: 'repA',
+      wire: stepA.wire,
+      physicalTimeMs: BigInt(2000 + rt),
+      maxRespRows: 256n,
+    });
+    assert.equal(respB.role, 0n);
+    assert.ok(respB.responseWire instanceof Uint8Array && respB.responseWire.length > 0);
+
+    stepA = await dbA.syncStep({
+      role: 1n,
+      peerId: 'repB',
+      wire: respB.responseWire,
+      physicalTimeMs: BigInt(2100 + rt),
+      maxRespRows: 256n,
+    });
+    assert.equal(stepA.role, 1n);
+  }
+  assert.equal(stepA.kind, 2n, 'Web two-replica CRDT sync pass must converge to Done (kind=2n)');
+
+  // Checkpoint both synced replicas (writes ADMS + ADRG register segments!), close, reopen, verify!
+  const ckA = await dbA.maintainCheckpoint();
+  const ckB = await dbB.maintainCheckpoint();
+  assert.ok(ckA.registerSegmentName && ckA.registerSegmentName.startsWith('seg-1-2'), 'A checkpoint must write ADRG');
+  assert.ok(ckB.registerSegmentName && ckB.registerSegmentName.startsWith('seg-1-2'), 'B checkpoint must write ADRG');
+
+  await dbA.close();
+  await dbB.close();
+
+  const dbA2 = await AlienDBMobile.open({ name: 'SyncRepA', profile: 'core', host });
+  const dbB2 = await AlienDBMobile.open({ name: 'SyncRepB', profile: 'core', host });
+  for (const rep of [dbA2, dbB2]) {
+    assert.deepEqual(await rep.get(1n, 1n), { pk: 1n, values: [1n, 'web-from-A', 10n] });
+    assert.deepEqual(await rep.get(1n, 2n), { pk: 2n, values: [2n, 'web-from-B', 20n] });
+  }
+
+  // Test syncAbort on a started pass.
+  const p2 = await dbA2.syncPass('repB', 2n, 8n);
+  assert.equal(p2.kind, 1n);
+  const ab = await dbA2.syncAbort('repB');
+  assert.equal(ab.remainingPasses, 0n);
+
+  await dbA2.close();
+  await dbB2.close();
+  await AlienDBMobile.destroy('SyncRepA', { host });
+  await AlienDBMobile.destroy('SyncRepB', { host });
+});
+
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);

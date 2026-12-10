@@ -469,6 +469,548 @@ public actor AlienDB {
         return Data(responseBuffer[0..<respLen])
     }
 
+    private func handleNativeStatus(_ status: Int32, respLen: Int) throws -> Data {
+        if status == Int32(ADM_ERR_DURABILITY_LOST) {
+            let loss = durabilityHub.takeLastLoss()
+            throw AlienDBError.durabilityLost(fromLsn: loss?.fromLsn ?? 0, toLsn: loss?.toLsn ?? 0)
+        }
+        try AlienDBError.throwIfError(status)
+        guard respLen <= Self.maxResponseBytes else {
+            throw AlienDBError.responseTooLarge(respLen)
+        }
+        return Data(responseBuffer[0..<respLen])
+    }
+
+    private func sampleFreeBytesInt64() -> Int64 {
+        guard let s = shell else { return 0 }
+        var bytes: UInt64 = 0
+        guard adm_shell_free_space(s, &bytes) == Int32(ADM_OK) else { return 0 }
+        let u60Max = UInt64(AlienDBIntegerLimits.maxSigned61)
+        return Int64(min(bytes, u60Max))
+    }
+
+    private func writeRaw(_ request: Data, explicitFlush: Bool) throws -> Data {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        guard !request.isEmpty && request.count <= Self.maxRequestBytes else {
+            throw AlienDBError.requestTooLarge(request.count)
+        }
+        ensureResponseBuffer()
+        var respLen: Int = 0
+        let status: Int32 = request.withUnsafeBytes { reqPtr in
+            responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                let reqBase = reqPtr.bindMemory(to: UInt8.self).baseAddress
+                return adm_db_write_raw(
+                    h,
+                    reqBase,
+                    request.count,
+                    explicitFlush ? 1 : 0,
+                    dstPtr.baseAddress,
+                    dstPtr.count,
+                    &respLen
+                )
+            }
+        }
+        return try handleNativeStatus(status, respLen: respLen)
+    }
+
+    private func syncStepDurableRaw(_ request: Data) throws -> Data {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        guard !request.isEmpty && request.count <= Self.maxRequestBytes else {
+            throw AlienDBError.requestTooLarge(request.count)
+        }
+        ensureResponseBuffer()
+        var respLen: Int = 0
+        let status: Int32 = request.withUnsafeBytes { reqPtr in
+            responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                let reqBase = reqPtr.bindMemory(to: UInt8.self).baseAddress
+                return adm_db_sync_step_durable(
+                    h,
+                    reqBase,
+                    request.count,
+                    dstPtr.baseAddress,
+                    dstPtr.count,
+                    &respLen
+                )
+            }
+        }
+        return try handleNativeStatus(status, respLen: respLen)
+    }
+
+    /// Allocate a non-zero 60-bit random primary key via OP-NEW-ID.
+    public func newId() async throws -> Int64 {
+        var rnd = [UInt8](repeating: 0, count: 8)
+        let rc = rnd.withUnsafeMutableBytes { ptr in
+            adm_shell_random_bytes(ptr.baseAddress, 8)
+        }
+        try AlienDBError.throwIfError(rc)
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.newId.rawValue,
+            body: .list([.bytes(Data(rnd))])
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 1, let pk = items[0].asInt else {
+            throw AlienDBError.badRecord
+        }
+        return pk
+    }
+
+    /// Execute one durable write batch via adm_db_write_raw (append + OP-PERSISTED + optional flush + OP-FLUSHED).
+    public func write(
+        ops: [AlienDBWriteOp],
+        physicalTimeMs: Int64 = 0,
+        flush: Bool = false
+    ) async throws -> AlienDBWriteResult {
+        guard !ops.isEmpty else { throw AlienDBError.badArg }
+        let freeBytes = sampleFreeBytesInt64()
+        let opsVal = AlienDBValue.list(ops.map { $0.toValue() })
+        let reqBody: AlienDBValue = physicalTimeMs > 0
+            ? .list([opsVal, .int(freeBytes), .int(physicalTimeMs)])
+            : .list([opsVal, .int(freeBytes)])
+        let req = try AlienDBCodec.encodeRequest(opCode: AlienDBOpcode.write.rawValue, body: reqBody)
+        let raw = try writeRaw(req, explicitFlush: flush)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 3,
+              let pubLsn = items[0].asInt,
+              let durFrontier = items[1].asInt else {
+            throw AlienDBError.badRecord
+        }
+        let dirtyIds = try AlienDBCodec.decodeIntList(items[2])
+        return AlienDBWriteResult(
+            publishedLsn: pubLsn,
+            durableFrontier: durFrontier,
+            dirtySubscriptionIds: dirtyIds
+        )
+    }
+
+    /// Flush any pending appended frames in the active log (zero syscalls in none mode).
+    public func flush() async throws -> UInt64 {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        var flushedLsn: UInt64 = 0
+        let status = adm_db_flush(h, &flushedLsn)
+        if status == Int32(ADM_ERR_DURABILITY_LOST) {
+            let loss = durabilityHub.takeLastLoss()
+            throw AlienDBError.durabilityLost(fromLsn: loss?.fromLsn ?? 0, toLsn: loss?.toLsn ?? 0)
+        }
+        try AlienDBError.throwIfError(status)
+        return flushedLsn
+    }
+
+    /// Point-read a single row by (tableId, pk) via OP-GET.
+    public func get(tableId: Int64, pk: Int64) async throws -> AlienDBRow? {
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.get.rawValue,
+            body: .list([.int(tableId), .int(pk)])
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 2,
+              let found = items[0].asBool else {
+            throw AlienDBError.badRecord
+        }
+        if !found || items[1] == .null {
+            return nil
+        }
+        return try AlienDBCodec.decodeRow(items[1])
+    }
+
+    /// Execute an AQL query spec list via OP-QUERY.
+    public func query(spec: [AlienDBValue]) async throws -> AlienDBQueryResult {
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.query.rawValue,
+            body: .list(spec)
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count >= 5,
+              let hid = items[0].asInt,
+              let lsn = items[1].asInt else {
+            throw AlienDBError.badRecord
+        }
+        if items.count == 7 {
+            guard let rowVals = items[2].asList,
+                  let hasMore = items[3].asBool,
+                  let nextPk = items[4].asInt,
+                  let work = items[5].asInt,
+                  let heap = items[6].asInt else {
+                throw AlienDBError.badRecord
+            }
+            let rows = try rowVals.map { try AlienDBCodec.decodeRow($0) }
+            return AlienDBQueryResult(
+                handleId: hid,
+                lsn: lsn,
+                rows: rows,
+                hasMore: hasMore,
+                nextPk: nextPk,
+                workCharged: work,
+                heapCharged: heap,
+                rawBody: items
+            )
+        }
+        let work = items[3].asInt ?? 0
+        let heap = items[4].asInt ?? 0
+        return AlienDBQueryResult(
+            handleId: hid,
+            lsn: lsn,
+            rows: [],
+            hasMore: false,
+            nextPk: 0,
+            workCharged: work,
+            heapCharged: heap,
+            rawBody: items
+        )
+    }
+
+    /// Run instant BM25 search via OP-SEARCH (search/full profiles).
+    public func search(
+        tableId: Int64,
+        query: String,
+        k: Int64,
+        allPrefix: Bool = false,
+        unrankedOnly: Bool = false
+    ) async throws -> AlienDBSearchResult {
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.search.rawValue,
+            body: .list([.int(tableId), .string(query), .int(k), .bool(allPrefix), .bool(unrankedOnly)])
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 5,
+              let hid = items[0].asInt,
+              let lsn = items[1].asInt,
+              let cacheHit = items[3].asBool,
+              let indexGen = items[4].asInt else {
+            throw AlienDBError.badRecord
+        }
+        if unrankedOnly {
+            let pks = try AlienDBCodec.decodeIntList(items[2])
+            return AlienDBSearchResult(
+                handleId: hid,
+                lsn: lsn,
+                hits: [],
+                pks: pks,
+                cacheHit: cacheHit,
+                indexGen: indexGen
+            )
+        }
+        guard let hitVals = items[2].asList else {
+            throw AlienDBError.badRecord
+        }
+        var hits: [AlienDBSearchHit] = []
+        hits.reserveCapacity(hitVals.count)
+        for hv in hitVals {
+            guard let pair = hv.asList, pair.count == 2,
+                  let pk = pair[0].asInt,
+                  let score = pair[1].asReal else {
+                throw AlienDBError.badRecord
+            }
+            hits.append(AlienDBSearchHit(pk: pk, score: score))
+        }
+        return AlienDBSearchResult(
+            handleId: hid,
+            lsn: lsn,
+            hits: hits,
+            pks: [],
+            cacheHit: cacheHit,
+            indexGen: indexGen
+        )
+    }
+
+    /// Run vector or hybrid RRF search via OP-VECTOR-SEARCH (full profile).
+    public func vectorSearch(
+        structId: Int64,
+        vector: [Double],
+        k: Int64,
+        efSearch: Int64 = 64,
+        exact: Bool = false,
+        allowedPks: [Int64]? = nil,
+        bm25Pks: [Int64]? = nil,
+        rrfK: Double = 60.0
+    ) async throws -> [AlienDBVectorHit] {
+        let vecVal = AlienDBValue.list(vector.map { .real($0) })
+        let allowedVal: AlienDBValue = allowedPks.map { .list($0.map { .int($0) }) } ?? .null
+        let bm25Val: AlienDBValue = bm25Pks.map { .list($0.map { .int($0) }) } ?? .null
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.vectorSearch.rawValue,
+            body: .list([
+                .int(structId),
+                vecVal,
+                .int(k),
+                .int(efSearch),
+                .bool(exact),
+                allowedVal,
+                bm25Val,
+                .real(rrfK),
+            ])
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let outer = body.asList, outer.count == 1,
+              let hitVals = outer[0].asList else {
+            throw AlienDBError.badRecord
+        }
+        var hits: [AlienDBVectorHit] = []
+        hits.reserveCapacity(hitVals.count)
+        for hv in hitVals {
+            guard let pair = hv.asList, pair.count == 2,
+                  let pk = pair[0].asInt,
+                  let score = pair[1].asReal else {
+                throw AlienDBError.badRecord
+            }
+            hits.append(AlienDBVectorHit(pk: pk, score: score))
+        }
+        return hits
+    }
+
+    /// Run a complete durable checkpoint via adm_db_maintain_checkpoint.
+    public func maintainCheckpoint() async throws -> AlienDBCheckpointResult {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        ensureResponseBuffer()
+        var respLen: Int = 0
+        let status: Int32 = responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+            adm_db_maintain_checkpoint(h, dstPtr.baseAddress, dstPtr.count, &respLen)
+        }
+        let raw = try handleNativeStatus(status, respLen: respLen)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let outer = body.asList, outer.count == 1 else {
+            throw AlienDBError.badRecord
+        }
+        let obs = try AlienDBCodec.decodeStringList(outer[0])
+        return AlienDBCheckpointResult(obsoleteFiles: obs)
+    }
+
+    /// Query engine and handle counters via OP-STATS.
+    public func stats() async throws -> AlienDBStats {
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.stats.rawValue,
+            body: .null
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList else { throw AlienDBError.badRecord }
+        if items.count == 2, let s1 = items[0].asList, let s2 = items[1].asList,
+           s1.count == 8, s2.count == 6,
+           let phase = s1[0].asInt, let profile = s1[1].asInt,
+           let durMode = s1[2].asInt, let durClass = s1[3].asInt,
+           let readOnly = s1[4].asBool, let poisoned = s1[5].asBool,
+           let pubLsn = s1[6].asInt, let durFrontier = s1[7].asInt,
+           let cutLsn = s2[0].asInt, let nextLsn = s2[1].asInt,
+           let manifestGen = s2[2].asInt, let activeLogSeq = s2[3].asInt,
+           let liveBytes = s2[4].asInt, let dirtySubs = s2[5].asInt {
+            return AlienDBStats(
+                phase: phase,
+                profile: profile,
+                durMode: durMode,
+                durClass: durClass,
+                readOnly: readOnly,
+                poisoned: poisoned,
+                publishedLsn: pubLsn,
+                durableFrontier: durFrontier,
+                cutLsn: cutLsn,
+                nextLsn: nextLsn,
+                manifestGen: manifestGen,
+                activeLogSeq: activeLogSeq,
+                liveBytes: liveBytes,
+                dirtySubscriptions: dirtySubs
+            )
+        }
+        guard items.count >= 6,
+              let phase = items[0].asInt, let profile = items[1].asInt,
+              let durMode = items[2].asInt, let durClass = items[3].asInt,
+              let readOnly = items[4].asBool, let poisoned = items[5].asBool else {
+            throw AlienDBError.badRecord
+        }
+        return AlienDBStats(
+            phase: phase,
+            profile: profile,
+            durMode: durMode,
+            durClass: durClass,
+            readOnly: readOnly,
+            poisoned: poisoned,
+            publishedLsn: 0,
+            durableFrontier: 0,
+            cutLsn: 0,
+            nextLsn: 0,
+            manifestGen: 0,
+            activeLogSeq: 0,
+            liveBytes: 0,
+            dirtySubscriptions: 0
+        )
+    }
+
+    /// Poll dirty live subscriptions and handle status flags via OP-POLL.
+    public func poll() async throws -> AlienDBPollResult {
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.poll.rawValue,
+            body: .null
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 4,
+              let poisoned = items[1].asBool,
+              let readOnly = items[2].asBool,
+              let fence = items[3].asBool else {
+            throw AlienDBError.badRecord
+        }
+        let dirtyIds = try AlienDBCodec.decodeIntList(items[0])
+        return AlienDBPollResult(
+            dirtyIds: dirtyIds,
+            poisoned: poisoned,
+            readOnly: readOnly,
+            rebuildFencePending: fence
+        )
+    }
+
+    /// Create and durably bind a new CRDT sync group via OP-SYNC-CREATE-GROUP.
+    public func syncCreateGroup(groupId: Int64, freeBytes: Int64? = nil) async throws -> AlienDBSyncBindResult {
+        let fb = freeBytes ?? sampleFreeBytesInt64()
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.syncCreateGroup.rawValue,
+            body: .list([.int(groupId), .int(fb)])
+        )
+        let raw = try syncStepDurableRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 4,
+              let gid = items[0].asInt,
+              let lsn = items[1].asInt,
+              let fbp = items[3].asBool else {
+            throw AlienDBError.badRecord
+        }
+        return AlienDBSyncBindResult(groupId: gid, lsn: lsn, flushBeforePublish: fbp)
+    }
+
+    /// Join and durably bind an existing CRDT sync group via OP-SYNC-JOIN.
+    public func syncJoin(groupId: Int64, freeBytes: Int64? = nil) async throws -> AlienDBSyncBindResult {
+        let fb = freeBytes ?? sampleFreeBytesInt64()
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.syncJoin.rawValue,
+            body: .list([.int(groupId), .int(fb)])
+        )
+        let raw = try syncStepDurableRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 4,
+              let gid = items[0].asInt,
+              let lsn = items[1].asInt,
+              let fbp = items[3].asBool else {
+            throw AlienDBError.badRecord
+        }
+        return AlienDBSyncBindResult(groupId: gid, lsn: lsn, flushBeforePublish: fbp)
+    }
+
+    /// Start or resume a CRDT requester sync pass via OP-SYNC-PASS.
+    public func syncPass(
+        peerId: String,
+        passId: Int64,
+        budgetRoundTrips: Int64 = 16
+    ) async throws -> AlienDBSyncPassStep {
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.syncPass.rawValue,
+            body: .list([.string(peerId), .int(passId), .int(budgetRoundTrips)])
+        )
+        let raw = try syncStepDurableRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 6,
+              let kind = items[0].asInt,
+              let skew = items[2].asBool,
+              let stageLsn = items[3].asInt else {
+            throw AlienDBError.badRecord
+        }
+        return AlienDBSyncPassStep(kind: kind, wire: items[1].asBytes, clockSkew: skew, stageLsn: stageLsn)
+    }
+
+    /// Execute one durable CRDT sync step via OP-SYNC-STEP (role 0=responder, 1=requester).
+    public func syncStep(
+        role: Int64,
+        peerId: String,
+        wire: Data,
+        physicalTimeMs: Int64,
+        maxRespRows: Int64 = 256,
+        freeBytes: Int64? = nil
+    ) async throws -> [AlienDBValue] {
+        let fb = freeBytes ?? sampleFreeBytesInt64()
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.syncStep.rawValue,
+            body: .list([.int(role), .string(peerId), .bytes(wire), .int(physicalTimeMs), .int(maxRespRows), .int(fb)])
+        )
+        let raw = try syncStepDurableRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 6 else {
+            throw AlienDBError.badRecord
+        }
+        return items
+    }
+
+    /// Execute responder-role CRDT sync step (role=0) with durable merge persistence.
+    public func syncStepRespond(
+        peerId: String,
+        wire: Data,
+        physicalTimeMs: Int64,
+        maxRespRows: Int64 = 256,
+        freeBytes: Int64? = nil
+    ) async throws -> AlienDBSyncRespondResult {
+        let items = try await syncStep(
+            role: 0,
+            peerId: peerId,
+            wire: wire,
+            physicalTimeMs: physicalTimeMs,
+            maxRespRows: maxRespRows,
+            freeBytes: freeBytes
+        )
+        guard let changed = items[1].asBool,
+              let skew = items[2].asBool,
+              let stageLsn = items[3].asInt else {
+            throw AlienDBError.badRecord
+        }
+        return AlienDBSyncRespondResult(
+            responseWire: items[0].asBytes,
+            changed: changed,
+            clockSkew: skew,
+            stageLsn: stageLsn
+        )
+    }
+
+    /// Execute requester-role CRDT sync step (role=1) with durable merge persistence.
+    public func syncStepRequest(
+        peerId: String,
+        wire: Data,
+        physicalTimeMs: Int64,
+        maxRespRows: Int64 = 256,
+        freeBytes: Int64? = nil
+    ) async throws -> AlienDBSyncPassStep {
+        let items = try await syncStep(
+            role: 1,
+            peerId: peerId,
+            wire: wire,
+            physicalTimeMs: physicalTimeMs,
+            maxRespRows: maxRespRows,
+            freeBytes: freeBytes
+        )
+        guard let kind = items[0].asInt,
+              let skew = items[2].asBool,
+              let stageLsn = items[3].asInt else {
+            throw AlienDBError.badRecord
+        }
+        return AlienDBSyncPassStep(kind: kind, wire: items[1].asBytes, clockSkew: skew, stageLsn: stageLsn)
+    }
+
+    /// Abort an in-progress CRDT sync pass with peerId via OP-SYNC-ABORT; returns remaining active passes.
+    public func syncAbort(peerId: String) async throws -> Int64 {
+        let req = try AlienDBCodec.encodeRequest(
+            opCode: AlienDBOpcode.syncAbort.rawValue,
+            body: .list([.string(peerId)])
+        )
+        let raw = try await execRaw(req)
+        let body = try AlienDBCodec.decodeOkBody(raw)
+        guard let items = body.asList, items.count == 1, let rem = items[0].asInt else {
+            throw AlienDBError.badRecord
+        }
+        return rem
+    }
+
     /// Synchronous actor-isolated close helper (no suspension points; safe against actor reentrancy).
     private func closeSync() throws {
         guard let h = handle else {
