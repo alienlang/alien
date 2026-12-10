@@ -1601,6 +1601,8 @@ RotAttach   = u32_le(len) || AOSAPR1 || old_ed25519_pk[32] || old_mldsa65_pk[195
               ; total <= 118,000 B; key_id(old keys) must equal old_key_id, which must equal the row's pin
 ```
 
+- **Desktop Shell V2 Store-Package Cross-Reference (Additive, Zero V1 Impact):** [`docs/ALIEN-OS-DESKTOP-V2-DESIGN.md`](ALIEN-OS-DESKTOP-V2-DESIGN.md) Section 2.2.3 activates opt-in statement kind `4 APP-STORE` (`BPK-KIND-STORE-APP = 4`, verified strictly under `BPK-ROLE-STORE = 4` hybrid Ed25519 + ML-DSA-65 keys over `"AOSTS1\x00" || u8(4) || sha256(aosa1_wire || wasm_sha256)` via `bpk-sig-count-store-doc`), the `TC-STORE` desktop ceiling validator (`bpk-aosa1-store-check`), and the bounded (`<= 2,097,152 B`) `AOSPKG2` container (`"AOSPKG2\x00\x01" || u32_le(len(sysbundle)) || sysbundle || u32_le(len(aossig1)) || aossig1`, 17 B outer framing) wrapping the 14 B `AOSSIG1` (`has_pub = 0, has_rot = 0`) trailer. V1 kinds `1..3` and `bpk-aosa1-v1-check` remain untouched.
+
 ### B.5 `AOSI1` `os_init` Policy
 
 ```text
@@ -1700,7 +1702,7 @@ Every protocol preimage that this specification hashes, signs, MACs or uses as A
 - **AlienFS**: `AOSB1\x00` leaf, `AOSB1\x01` node, `AOSR1\x02` Space root, `AOSE1\x03` empty trie, `AOSM1\x04` object meta, `AOSF1\x05` fence, `AOSN1\x06` radix node, `AOSFR1\x00` fence receipt, `AOSP1\x00` policy, `AOSBS1\x00` boot-sealed digest, `AOSKTBL1` catalogue MAC, the AADs `AOSWRAP1`, `AOSENC1`, `AOSSPC1`, `AOSCMT1`, `AOSSNP1`, `AOSFNC1`, `AOSCKP1`, and the KDF labels `AOSKEK1`, `AOSWKEY1`.
 - **AlienNet**: the policy wire magic `AOSN1POL` and the CA-bundle digest prefix `AOSCA1`.
 - **Companion OS drafts**: `AOSD1` (desktop policy), and the HW-HAL magics `AOSH1` (board map), `AOSCP1` (capture-permit page, on-page magic `AOCP`), `AOSJ` (flash journal format `AOSEJ2`) and `AOST` (TimePage format `AOSTP1`); their exact bytes are owned by those documents.
-- **This specification**: `AOST1\x00`, `AOSTK1\x00`, `AOSTR1\x00`, `AOSTS1\x00` (and ML-DSA context `AOSTS1`), `AOSA1\x00`, `AOSI1\x00`, `AOSU1\x00`, `AOSV1\x00`/`\x01`, `AOSVM1\x00`, `AOSVS1\x00`, `AOSPC1\x00`, `AOSHF1\x01` (commitment), `AOSHG1\x00` (genesis identity), `AOSCR1\x00`, `AOSPV1\x00`, `AOSFB1\x00`, and the HKDF domains `AOSHD1\x00...` and `AOSHK1\x00...`; container and record magics `AOSC`, `AOSSLOT1`, `AOSUPD1\x00`; reserved for the post-v1 amendments (no v1 path uses them): `AOSAPR1\x00`, `AOSHF1\x00` (MAC header), `AOSHR1\x00` (registry), `AOSAPK1\x00`, `AOSSIG1\x00`, `AOSAC1\x00`, `AOSHS1\x00`, `AOSHU1\x00` and `AOSHU2\x00`.
+- **This specification**: `AOST1\x00`, `AOSTK1\x00`, `AOSTR1\x00`, `AOSTS1\x00` (and ML-DSA context `AOSTS1`), `AOSA1\x00`, `AOSI1\x00`, `AOSU1\x00`, `AOSV1\x00`/`\x01`, `AOSVM1\x00`, `AOSVS1\x00`, `AOSPC1\x00`, `AOSHF1\x01` (commitment), `AOSHG1\x00` (genesis identity), `AOSCR1\x00`, `AOSPV1\x00`, `AOSFB1\x00`, and the HKDF domains `AOSHD1\x00...` and `AOSHK1\x00...`; container and record magics `AOSC`, `AOSSLOT1`, `AOSUPD1\x00`; Desktop Shell V2 additive store-package container and kind-4 trailer (leaving all v1 paths untouched): `AOSPKG2\x00\x01` and `AOSSIG1\x00` (see [`docs/ALIEN-OS-DESKTOP-V2-DESIGN.md`](ALIEN-OS-DESKTOP-V2-DESIGN.md) Section 2.2.3); reserved for other post-v1 amendments (no v1 path uses them): `AOSAPR1\x00`, `AOSHF1\x00` (MAC header), `AOSHR1\x00` (registry), `AOSAPK1\x00`, `AOSAC1\x00`, `AOSHS1\x00`, `AOSHU1\x00` and `AOSHU2\x00`.
 
 ### B.10 Keystore, Freshness & Registry Records
 
