@@ -1,0 +1,313 @@
+;;; bench/alien_os/alienfs_s2_leaves.aln -- Typed Alien-S S2 benchmark leaf sources for AlienFS
+;;;
+;;; Provides pure S-expression source strings for the five Section 6.2 AlienFS & Proven Access
+;;; data-plane leaves (scalar Proven Access check, AOSLOG1 frame + CRC-32C verify, 128 B hot log
+;;; append, 4,096 B hot log range read, O(1) CoW snapshot root pin). Kept outside lib/ so the
+;;; production os_fs_* modules stay within their LOC caps. Every leaf is safe Typed Alien-S
+;;; (checked loads and stores only, no unchecked access) and mirrors bench/alien_os/alienfs_c_ref.c.
+
+(module alienfs_s2_leaves
+  (export afs-s2-leaf-names afs-s2-forms)
+
+  ;; Names of the seven S2 routines emitted by afs-s2-forms, in definition order.
+  (def afs-s2-leaf-names () -> (list str)
+    (list "os_acc_fs_allowed_s2" "crc32c_tbl_init_s2" "crc32c_s2" "aoslog_frame_verify_s2"
+          "hot_log_append_s2" "hot_log_read_4k_s2" "cow_snapshot_pin_s2"))
+
+  ;; -- 1. Scalar Proven Access check (os-acc-fs-allowed-core over 43 packed u64 fields) --
+
+  ;; Return Root 8 lifecycle and Root 6 lease checks over fields 0..12 and 41..42.
+  (def- acc-s2-lifecycle-src () -> str
+    (cat
+      "((def os_acc_fs_allowed_s2 ((f (slice u8))) -> i64\n"
+      "   (if (< (len f) 344) (return -1))\n"
+      "   (let* ((cap_active i64 (load-u64 f 0)) (obj_erased i64 (load-u64 f 8))\n"
+      "          (anc_alive i64 (load-u64 f 16)) (cap_boot i64 (load-u64 f 24))\n"
+      "          (live_boot i64 (load-u64 f 32)) (cap_owner i64 (load-u64 f 40))\n"
+      "          (caller_dom i64 (load-u64 f 48)))\n"
+      "     (if (or (!= cap_active 1) (!= obj_erased 0) (!= anc_alive 1)) (return 0))\n"
+      "     (if (or (u> (- cap_boot 1) 4503599627370494) (!= cap_boot live_boot)) (return 0))\n"
+      "     (if (or (u> (- cap_owner 1) 4503599627370494) (!= cap_owner caller_dom)) (return 0)))\n"
+      "   (let* ((cap_gen i64 (load-u64 f 56)) (caller_gen i64 (load-u64 f 64))\n"
+      "          (cap_obj_ep i64 (load-u64 f 72)) (live_obj_ep i64 (load-u64 f 80))\n"
+      "          (cap_slot_ep i64 (load-u64 f 88)) (live_slot_ep i64 (load-u64 f 96)))\n"
+      "     (if (or (u> (- cap_gen 1) 4503599627370494) (!= cap_gen caller_gen)) (return 0))\n"
+      "     (if (or (u> (- cap_obj_ep 1) 4503599627370494) (!= cap_obj_ep live_obj_ep)) (return 0))\n"
+      "     (if (or (u> (- cap_slot_ep 1) 4503599627370494) (!= cap_slot_ep live_slot_ep)) (return 0)))\n"
+      "   (let* ((now_ms i64 (load-u64 f 328)) (lease_exp i64 (load-u64 f 336)))\n"
+      "     (if (or (u> now_ms 4503599627370495) (u> lease_exp 4503599627370495)) (return 0))\n"
+      "     (if (and (!= lease_exp 0) (u> (- now_ms 1) (- lease_exp 1))) (return 0)))\n"))
+
+  ;; Return the shared object checks (Space match, scoped pinning, ranges and class ownership).
+  (def- acc-s2-common-src () -> str
+    (cat
+      "   (let* ((caller_dom i64 (load-u64 f 48)) (cap_space i64 (load-u64 f 104))\n"
+      "          (target_space i64 (load-u64 f 112)) (cap_obj_id i64 (load-u64 f 120))\n"
+      "          (target_obj_id i64 (load-u64 f 128)) (cap_grantor i64 (load-u64 f 136))\n"
+      "          (cap_pol_ep i64 (load-u64 f 144)) (obj_pol_ep i64 (load-u64 f 152))\n"
+      "          (cap_types i64 (load-u64 f 168)) (cap_flags i64 (load-u64 f 184))\n"
+      "          (cap_max_cls i64 (load-u64 f 192)) (conf_cls i64 (load-u64 f 200))\n"
+      "          (sealed i64 (load-u64 f 208)) (obj_owner i64 (load-u64 f 296))\n"
+      "          (scope_ok i64 (load-u64 f 312)) (scoped i64 (bit-and cap_flags 2)))\n"
+      "     (if (or (u> (- cap_space 1) 4503599627370494) (!= cap_space target_space)) (return 0))\n"
+      "     (if (or (u> (- cap_grantor 1) 4503599627370494) (u> (- cap_pol_ep 1) 4503599627370494)\n"
+      "             (u> (- obj_pol_ep 1) 4503599627370494) (u> (- obj_owner 1) 4503599627370494))\n"
+      "       (return 0))\n"
+      "     (if (or (u> (- cap_types 1) 4094) (u> cap_flags 7) (u> cap_max_cls 3)\n"
+      "             (u> conf_cls cap_max_cls) (u> sealed 1) (!= scope_ok 1))\n"
+      "       (return 0))\n"
+      "     (if (and (= scoped 2) (or (!= cap_obj_id target_obj_id) (!= cap_pol_ep obj_pol_ep))) (return 0))\n"
+      "     (if (and (!= scoped 2) (!= cap_obj_id 0)) (return 0))\n"
+      "     (if (and (= conf_cls 3) (!= caller_dom obj_owner)) (return 0))\n"
+      "     (if (and (= conf_cls 2) (!= caller_dom obj_owner)\n"
+      "              (or (!= scoped 2) (!= cap_grantor obj_owner) (!= cap_pol_ep obj_pol_ep)))\n"
+      "       (return 0)))\n"))
+
+  ;; Return the storage-target (Space-level vs typed object) check.
+  (def- acc-s2-target-src () -> str
+    (cat
+      "   (let* ((target_obj_id i64 (load-u64 f 128)) (cap_types i64 (load-u64 f 168))\n"
+      "          (cap_flags i64 (load-u64 f 184)) (obj_type i64 (load-u64 f 304))\n"
+      "          (req_op i64 (load-u64 f 320))\n"
+      "          (space_ok i64 (if (and (= target_obj_id 0) (= cap_flags 0) (= obj_type 0)\n"
+      "                                 (or (= req_op 2) (= req_op 8) (= req_op 16))) 1 0)))\n"
+      "     (if (= space_ok 0)\n"
+      "       (if (or (= req_op 16) (u> (- target_obj_id 1) 4503599627370494)\n"
+      "               (u> (- obj_type 1) 2047) (!= (bit-and obj_type (- obj_type 1)) 0)\n"
+      "               (!= (bit-and cap_types obj_type) obj_type))\n"
+      "         (return 0))))\n"))
+
+  ;; Return the per-operation storage rules and the final allow.
+  (def- acc-s2-op-src () -> str
+    (cat
+      "   (let* ((req_op i64 (load-u64 f 320)) (cap_ops i64 (load-u64 f 160))\n"
+      "          (cap_sinks i64 (load-u64 f 176)) (old_sinks i64 (load-u64 f 232))\n"
+      "          (new_sinks i64 (load-u64 f 240)) (ceil i64 (load-u64 f 288))\n"
+      "          (new_cls i64 (load-u64 f 216)) (min_cls i64 (load-u64 f 264))\n"
+      "          (new_sealed i64 (load-u64 f 224)) (old_foreign i64 (load-u64 f 248))\n"
+      "          (new_foreign i64 (load-u64 f 256)) (dom_hwm i64 (load-u64 f 272))\n"
+      "          (dom_fhwm i64 (load-u64 f 280)))\n"
+      "     (if (or (u> (- req_op 1) 31) (!= (bit-and req_op (- req_op 1)) 0)\n"
+      "             (u> cap_ops 63) (!= (bit-and cap_ops req_op) req_op))\n"
+      "       (return 0))\n"
+      "     (if (or (u> cap_sinks 63) (u> old_sinks 63) (u> new_sinks 63) (u> ceil 63))\n"
+      "       (return 0))\n"
+      "     (if (or (u> new_cls 3) (u> min_cls 3) (u> new_sealed 1) (u> old_foreign 1)\n"
+      "             (u> new_foreign 1) (u> dom_hwm 4) (u> dom_fhwm 4))\n"
+      "       (return 0))\n"
+      "     (let* ((caller_dom i64 (load-u64 f 48)) (obj_owner i64 (load-u64 f 296))\n"
+      "            (conf_cls i64 (load-u64 f 200)) (sealed i64 (load-u64 f 208))\n"
+      "            (cap_flags i64 (load-u64 f 184)) (cap_max_cls i64 (load-u64 f 192)))\n"
+      "       (if (and (= conf_cls 2) (!= caller_dom obj_owner) (!= req_op 1)) (return 0))\n"
+      "       (if (and (or (= req_op 1) (= req_op 32))\n"
+      "                (or (!= (bit-and cap_sinks 1) 1) (!= (bit-and old_sinks 1) 1)))\n"
+      "         (return 0))\n"
+      "       (if (and (or (= req_op 2) (= req_op 4) (= req_op 8)) (or (!= sealed 0) (!= new_sealed 0)))\n"
+      "         (return 0))\n"
+      "       (if (and (or (= req_op 2) (= req_op 4))\n"
+      "                (or (< new_cls dom_hwm) (< new_cls min_cls) (> new_cls cap_max_cls)\n"
+      "                    (!= (bit-and new_sinks (bit-and old_sinks ceil)) new_sinks)\n"
+      "                    (and (>= dom_fhwm 2) (!= new_foreign 1))))\n"
+      "         (return 0))\n"
+      "       (if (and (= req_op 2)\n"
+      "                (or (< new_cls conf_cls) (and (!= old_foreign 0) (!= new_foreign 1))\n"
+      "                    (and (>= new_cls 2) (!= caller_dom obj_owner))))\n"
+      "         (return 0))\n"
+      "       (if (and (= req_op 4)\n"
+      "                (or (!= (bit-and cap_flags 2) 0) (!= caller_dom obj_owner)\n"
+      "                    (!= conf_cls new_cls) (!= old_foreign 0)))\n"
+      "         (return 0))\n"
+      "       (if (and (= req_op 8) (>= dom_hwm 2) (< conf_cls dom_hwm)) (return 0))))\n"
+      "   (return 1))\n"))
+
+  ;; -- 2. CRC-32C (Castagnoli, slicing-by-8) and AOSLOG1 frame verification --
+
+  ;; Return the 8 x 256-entry u32-le CRC-32C slicing table builder and the slicing-by-8 CRC leaf.
+  (def- crc-s2-src () -> str
+    (cat
+      " (def crc32c_tbl_init_s2 ((tbl (slice u8 mut))) -> i64\n"
+      "   (if (< (len tbl) 8192) (return -1))\n"
+      "   (let ((i i64 0))\n"
+      "     (while (< i 256)\n"
+      "       (let ((c i64 i) (k i64 0))\n"
+      "         (while (< k 8)\n"
+      "           (set! c (if (= (bit-and c 1) 1) (bit-xor (shr c 1) 2197175160) (shr c 1)))\n"
+      "           (set! k (+ k 1)))\n"
+      "         (put-u32! tbl (shl i 2) c))\n"
+      "       (set! i (+ i 1))))\n"
+      "   (let ((tb i64 1))\n"
+      "     (while (< tb 8)\n"
+      "       (let ((i i64 0))\n"
+      "         (while (< i 256)\n"
+      "           (let* ((prev i64 (load-u32 tbl (+ (shl (- tb 1) 10) (shl i 2))))\n"
+      "                  (v i64 (bit-xor (shr prev 8) (load-u32 tbl (shl (bit-and prev 255) 2)))))\n"
+      "             (put-u32! tbl (+ (shl tb 10) (shl i 2)) v))\n"
+      "           (set! i (+ i 1))))\n"
+      "       (set! tb (+ tb 1))))\n"
+      "   (return 0))\n"
+      " (def crc32c_s2 ((tbl (slice u8)) (buf (slice u8)) (off i64) (n i64)) -> i64\n"
+      "   (if (or (< (len tbl) 8192) (< off 0) (< n 0) (> off (len buf)) (> n (- (len buf) off))) (return -1))\n"
+      "   (let ((crc i64 4294967295) (p i64 off) (end i64 (+ off n)))\n"
+      "     (while (<= (+ p 8) end)\n"
+      "       (let* ((w i64 (load-u64 buf p))\n"
+      "              (x i64 (bit-and (bit-xor crc w) 4294967295))\n"
+      "              (hi i64 (shr w 32)))\n"
+      "         (set! crc (bit-xor\n"
+      "                     (bit-xor (bit-xor (load-u32 tbl (+ 7168 (shl (bit-and x 255) 2)))\n"
+      "                                       (load-u32 tbl (+ 6144 (shl (bit-and (shr x 8) 255) 2))))\n"
+      "                              (bit-xor (load-u32 tbl (+ 5120 (shl (bit-and (shr x 16) 255) 2)))\n"
+      "                                       (load-u32 tbl (+ 4096 (shl (shr x 24) 2)))))\n"
+      "                     (bit-xor (bit-xor (load-u32 tbl (+ 3072 (shl (bit-and hi 255) 2)))\n"
+      "                                       (load-u32 tbl (+ 2048 (shl (bit-and (shr hi 8) 255) 2))))\n"
+      "                              (bit-xor (load-u32 tbl (+ 1024 (shl (bit-and (shr hi 16) 255) 2)))\n"
+      "                                       (load-u32 tbl (shl (shr hi 24) 2))))))\n"
+      "         (set! p (+ p 8))))\n"
+      "     (while (< p end)\n"
+      "       (set! crc (bit-xor (shr crc 8) (load-u32 tbl (shl (bit-and (bit-xor crc (at buf p)) 255) 2))))\n"
+      "       (set! p (+ p 1)))\n"
+      "     (return (bit-xor crc 4294967295))))\n"))
+
+  ;; Return the AOSLOG1 header/CRC/payload-bounds verifier mirroring os-fs-decode-record.
+  ;; Returns the record end offset (off + 32 + payload_len) on success or -1 on any rejection.
+  (def- frame-s2-src () -> str
+    (cat
+      " (def aoslog_frame_verify_s2 ((buf (slice u8)) (tbl (slice u8)) (off i64) (max_pl i64)) -> i64\n"
+      "   (let ((blen i64 (len buf)))\n"
+      "     (if (or (< blen 32) (< off 0) (> off (- blen 32)) (< max_pl 0)) (return -1))\n"
+      "     (if (!= (load-u32 buf off) 1280528193) (return -1))\n"
+      "     (if (!= (at buf (+ off 4)) 1) (return -1))\n"
+      "     (let* ((rt i64 (at buf (+ off 5)))\n"
+      "            (fl i64 (load-u16 buf (+ off 6)))\n"
+      "            (seq i64 (load-u64 buf (+ off 8)))\n"
+      "            (sid i64 (load-u64 buf (+ off 16)))\n"
+      "            (plen i64 (load-u32 buf (+ off 24))))\n"
+      "       (if (or (> rt 6) (> fl 3) (!= (shr seq 52) 0) (!= (shr sid 52) 0)\n"
+      "               (> plen max_pl) (> plen (- (- blen off) 32)))\n"
+      "         (return -1))\n"
+      "       (let ((pl_end i64 (+ (+ off 28) plen)))\n"
+      "         (if (!= (call-leaf crc32c_s2 tbl buf off (+ 28 plen)) (load-u32 buf pl_end)) (return -1))\n"
+      "         (if (= rt 0)\n"
+      "           (progn\n"
+      "             (if (or (!= fl 0) (!= seq 0) (!= sid 0)) (return -1))\n"
+      "             (let ((p i64 (+ off 28)))\n"
+      "               (while (< p pl_end)\n"
+      "                 (if (!= (at buf p) 0) (return -1))\n"
+      "                 (set! p (+ p 1))))))\n"
+      "         (if (and (!= rt 4) (= (bit-and fl 2) 2)) (return -1))\n"
+      "         (if (and (= rt 4) (or (!= sid 0) (= (bit-and fl 1) 1))) (return -1))\n"
+      "         (return (+ pl_end 4))))))\n"))
+
+  ;; -- 3. Hot log append and 4,096 B range read over a bounded ring segment --
+
+  ;; Return the 128 B hot log append leaf. Ring header (64 B): used, cap (power-of-two chunk size),
+  ;; base (committed Space bytes), max_bytes (Space quota), seq; data follows at offset 64.
+  ;; Returns base + used after the append, -1 (invalid), -2 (segment full, seal first) or -3 (quota).
+  (def- append-s2-src () -> str
+    (cat
+      " (def hot_log_append_s2 ((ring (slice u8 mut)) (src (slice u8)) (eoff i64) (elen i64)) -> i64\n"
+      "   (let ((rlen i64 (len ring)))\n"
+      "     (if (< rlen 64) (return -1))\n"
+      "     (let* ((used i64 (load-u64 ring 0)) (cap i64 (load-u64 ring 8))\n"
+      "            (base i64 (load-u64 ring 16)) (maxb i64 (load-u64 ring 24))\n"
+      "            (seq i64 (load-u64 ring 32)))\n"
+      "       (if (or (< cap 8) (> cap (- rlen 64)) (!= (bit-and cap (- cap 1)) 0)\n"
+      "               (u> used cap) (u> base 4503599627370495) (u> maxb 4503599627370495)\n"
+      "               (u>= seq 4503599627370495))\n"
+      "         (return -1))\n"
+      "       (if (or (< eoff 0) (<= elen 0) (> eoff (len src)) (> elen (- (len src) eoff)) (> elen (- cap 4)))\n"
+      "         (return -1))\n"
+      "       (let ((nused i64 (+ (+ used 4) elen)))\n"
+      "         (if (> nused cap) (return -2))\n"
+      "         (if (> (+ base (bit-and (+ nused (- cap 1)) (neg cap))) maxb) (return -3))\n"
+      "         (let ((q i64 (+ 68 used)) (p i64 eoff) (pend i64 (+ eoff elen)))\n"
+      "           (put-u32! ring (+ 64 used) elen)\n"
+      "           (while (<= (+ p 32) pend)\n"
+      "             (put-u64! ring q (load-u64 src p))\n"
+      "             (put-u64! ring (+ q 8) (load-u64 src (+ p 8)))\n"
+      "             (put-u64! ring (+ q 16) (load-u64 src (+ p 16)))\n"
+      "             (put-u64! ring (+ q 24) (load-u64 src (+ p 24)))\n"
+      "             (set! p (+ p 32))\n"
+      "             (set! q (+ q 32)))\n"
+      "           (while (<= (+ p 8) pend)\n"
+      "             (put-u64! ring q (load-u64 src p))\n"
+      "             (set! p (+ p 8))\n"
+      "             (set! q (+ q 8)))\n"
+      "           (while (< p pend)\n"
+      "             (put! ring q (at src p))\n"
+      "             (set! p (+ p 1))\n"
+      "             (set! q (+ q 1))))\n"
+      "         (put-u64! ring 0 nused)\n"
+      "         (put-u64! ring 32 (+ seq 1))\n"
+      "         (return (+ base nused))))))\n"))
+
+  ;; Return the hot log contiguous range read leaf: copies min(maxn, used - start) bytes of the
+  ;; segment into out[8..), stores the FNV-1a-64 word digest in out[0..8) and returns the count.
+  (def- read-s2-src () -> str
+    (cat
+      " (def hot_log_read_4k_s2 ((ring (slice u8)) (out (slice u8 mut)) (start i64) (maxn i64)) -> i64\n"
+      "   (if (or (< (len ring) 64) (< (len out) 8)) (return -1))\n"
+      "   (let* ((used i64 (load-u64 ring 0)) (cap i64 (load-u64 ring 8)))\n"
+      "     (if (or (< cap 8) (> cap (- (len ring) 64)) (< used 0) (> used cap)) (return -1))\n"
+      "     (if (or (< start 0) (< maxn 0) (> maxn cap) (> maxn (- (len out) 8))) (return -1))\n"
+      "     (let* ((avail i64 (if (< start used) (- used start) 0))\n"
+      "            (n i64 (if (< maxn avail) maxn avail))\n"
+      "            (h i64 -3750763034362895579)\n"
+      "            (p i64 (+ 64 (if (< start used) start used)))\n"
+      "            (pend i64 (+ p n))\n"
+      "            (q i64 8))\n"
+      "       (while (<= (+ p 8) pend)\n"
+      "         (let ((w i64 (load-u64 ring p)))\n"
+      "           (put-u64! out q w)\n"
+      "           (set! h (* (bit-xor h w) 1099511628211)))\n"
+      "         (set! p (+ p 8))\n"
+      "         (set! q (+ q 8)))\n"
+      "       (while (< p pend)\n"
+      "         (let ((b i64 (at ring p)))\n"
+      "           (put! out q b)\n"
+      "           (set! h (* (bit-xor h b) 1099511628211)))\n"
+      "         (set! p (+ p 1))\n"
+      "         (set! q (+ q 1)))\n"
+      "       (put-u64! out 0 h)\n"
+      "       (return n))))\n"))
+
+  ;; -- 4. O(1) CoW snapshot root-handle pin --
+
+  ;; Return the snapshot pin leaf. Table header (64 B): count, max_slots (quota), cur_gen, next_snap_id;
+  ;; 64 B slots follow (snap_id, gen, 32 B root CID, state=1, 0). Returns the new snap_id, -1 (invalid
+  ;; header, out-of-bounds or all-zero root), -2 (stale generation) or -3 (slot quota exhausted).
+  (def- snap-s2-src () -> str
+    (cat
+      " (struct-layout SnapSlot\n"
+      "   (snap_id u64) (gen u64) (r0 u64) (r1 u64) (r2 u64) (r3 u64) (state u64) (rsv u64))\n"
+      " (def cow_snapshot_pin_s2 ((tbl (slice u8 mut)) (src (slice u8)) (roff i64) (gen i64)) -> i64\n"
+      "   (if (< (len tbl) 64) (return -1))\n"
+      "   (let* ((cnt i64 (load-u64 tbl 0)) (maxs i64 (load-u64 tbl 8))\n"
+      "          (cur i64 (load-u64 tbl 16)) (nid i64 (load-u64 tbl 24)))\n"
+      "     (if (or (< maxs 1) (> maxs (sar (- (len tbl) 64) 6)) (u> cnt maxs)\n"
+      "             (u> (- nid 1) 4503599627370493) (u> (- cur 1) 4503599627370494))\n"
+      "       (return -1))\n"
+      "     (if (or (< roff 0) (< (len src) 32) (> roff (- (len src) 32))) (return -1))\n"
+      "     (let* ((r0 i64 (load-u64 src roff)) (r1 i64 (load-u64 src (+ roff 8)))\n"
+      "            (r2 i64 (load-u64 src (+ roff 16))) (r3 i64 (load-u64 src (+ roff 24))))\n"
+      "       (if (= (bit-or (bit-or r0 r1) (bit-or r2 r3)) 0) (return -1))\n"
+      "       (if (!= gen cur) (return -2))\n"
+      "       (if (>= cnt maxs) (return -3))\n"
+      "       (let ((slot i64 (+ cnt 1)))\n"
+      "         (if (or (< slot 1) (>= slot (sar (len tbl) 6))) (return -1))\n"
+      "         (let ((so i64 (* slot (sizeof SnapSlot))))\n"
+      "           (field-put! SnapSlot snap_id tbl so nid)\n"
+      "           (field-put! SnapSlot gen tbl so gen)\n"
+      "           (field-put! SnapSlot r0 tbl so r0)\n"
+      "           (field-put! SnapSlot r1 tbl so r1)\n"
+      "           (field-put! SnapSlot r2 tbl so r2)\n"
+      "           (field-put! SnapSlot r3 tbl so r3)\n"
+      "           (field-put! SnapSlot state tbl so 1)\n"
+      "           (field-put! SnapSlot rsv tbl so 0)))\n"
+      "       (put-u64! tbl 0 (+ cnt 1))\n"
+      "       (put-u64! tbl 24 (+ nid 1))\n"
+      "       (return nid)))))\n"))
+
+  ;; Return the complete Typed Alien-S S2 module S-expression source (one list of seven routines).
+  (def afs-s2-forms () -> str
+    (cat (acc-s2-lifecycle-src) (acc-s2-common-src) (acc-s2-target-src) (acc-s2-op-src)
+         (crc-s2-src) (frame-s2-src) (append-s2-src) (read-s2-src) (snap-s2-src))))

@@ -41,7 +41,7 @@
     os-fs-set-media os-fs-get-space os-fs-outcome-ok-p
     os-fs-store-quarantined-p os-fs-store-with-caps os-fs-gc-dead-caps os-fs-store-with-hot os-fs-store-with-durable
     os-fs-scrub-hot-by os-fs-store-dom-gens os-fs-make-ctx-for os-fs-meta-to-acc-obj
-    os-fs-publish-atomic os-fs-publish-atomic-tracked os-fs-store-node-getter os-fs-store-has-blob-p os-fs-store-read-blob-bytes os-fs-store-read-blob-range os-fs-store-merkle-update-right os-fs-store-filter-new-nodes os-fs-obj-in-any-snap
+    os-fs-publish-atomic os-fs-publish-atomic-tracked os-fs-prosp-bounds-pair os-fs-store-node-getter os-fs-store-has-blob-p os-fs-store-read-blob-bytes os-fs-store-read-blob-range os-fs-store-merkle-update-right os-fs-store-filter-new-nodes os-fs-obj-in-any-snap
     os-fs-obj-pinned-p os-fs-prune-policy-floors os-fs-count-dom-slots os-fs-hot-reserved-for-space os-fs-rebuild-commit-on scrub-on-nonclean rebuild-new-space-on os-fs-can-create-p os-fs-can-update-p os-fs-can-delete-p os-fs-can-revoke-space-p os-fs-can-read-obj-p os-fs-can-list-space-p os-fs-can-open-stream-p os-fs-stream-live-auth-p os-fs-can-flow-obj-p)
 
   (import result :as res)
@@ -665,29 +665,29 @@
         (t (fx+ (fx- (fx+ (superblock-log-start sb) rc) rh) (fx- rt (superblock-log-start sb)))))))
 
   (def os-fs-store-dom-gens ((st FsStore)) -> (map i64 i64)
-    (map-fold (lambda ((m (map i64 i64)) (k i64) (d acc/DomainState)) -> (map i64 i64)
-                (put m k (acc/domainstate-gen d)))
-              (map) (fsstore-domains st)))
-
+    (map-fold (lambda ((m (map i64 i64)) (k i64) (d acc/DomainState)) -> (map i64 i64) (put m k (acc/domainstate-gen d))) (map) (fsstore-domains st)))
   (def- store-dom-untrusted ((st FsStore)) -> (map i64 bool)
-    (map-fold (lambda ((m (map i64 bool)) (k i64) (d acc/DomainState)) -> (map i64 bool)
-                (put m k (acc/domainstate-untrusted d)))
-              (map) (fsstore-domains st)))
-
+    (map-fold (lambda ((m (map i64 bool)) (k i64) (d acc/DomainState)) -> (map i64 bool) (put m k (acc/domainstate-untrusted d))) (map) (fsstore-domains st)))
   (def- store-live-obj-eps ((st FsStore)) -> (map i64 i64)
-    (map-fold (lambda ((m (map i64 i64)) (k i64) (sp SpaceState)) -> (map i64 i64)
-                (if (spacestate-op-revoked sp) m (put m k (spacestate-obj-epoch sp))))
-              (map) (fsstore-spaces st)))
-
+    (map-fold (lambda ((m (map i64 i64)) (k i64) (sp SpaceState)) -> (map i64 i64) (if (spacestate-op-revoked sp) m (put m k (spacestate-obj-epoch sp)))) (map) (fsstore-spaces st)))
   (def os-fs-count-dom-slots ((ct (map i64 acc/CapRecord)) (dom-id i64)) -> i64
-    (map-fold (lambda ((n i64) (k i64) (c acc/CapRecord)) -> i64
-                (if (and (acc/caprecord-active c) (fx= (acc/caprecord-owner-dom c) dom-id)) (fx+ n 1) n))
-              0 ct))
+    (map-fold (lambda ((n i64) (k i64) (c acc/CapRecord)) -> i64 (if (and (acc/caprecord-active c) (fx= (acc/caprecord-owner-dom c) dom-id)) (fx+ n 1) n)) 0 ct))
 
+  ;; Direct zero-HAMT ancestor walk against DomainState map for os-fs-make-ctx-for.
+  (def- store-anc-alive-loop ((table (map i64 acc/CapRecord)) (child acc/CapRecord) (live-boot i64) (doms (map i64 acc/DomainState)) (now-ms i64) (left i64)) -> i64
+    (if (fx<= left 0) 1
+      (let ((pid (acc/caprecord-parent-slot-id child)))
+        (if (not (has table pid)) 0
+          (let* ((par (get table pid)) (od (acc/caprecord-owner-dom par)))
+            (if (and (acc/caprecord-active par) (fx= (acc/caprecord-slot-epoch par) (acc/caprecord-parent-slot-epoch child))
+                     (fx= (acc/caprecord-boot-id par) live-boot) (has doms od) (fx= (acc/caprecord-owner-gen par) (acc/domainstate-gen (get doms od)))
+                     (acc/os-acc-lease-ok now-ms (acc/caprecord-lease-exp par)))
+              (store-anc-alive-loop table par live-boot doms now-ms (fx- left 1)) 0))))))
   (def os-fs-make-ctx-for ((st FsStore) (cap acc/CapRecord) (now-ms i64) (obj-ep i64)) -> acc/AccCtx
-    (let* ((sid (acc/caprecord-space-id cap))
+    (let* ((sid (acc/caprecord-space-id cap)) (d (acc/caprecord-depth cap))
            (rev (and (has (fsstore-spaces st) sid) (spacestate-op-revoked (get (fsstore-spaces st) sid))))
-           (aa (acc/os-acc-cap-anc-alive (fsstore-cap-table st) cap (fsstore-boot-id st) (os-fs-store-dom-gens st) now-ms)))
+           (aa (cond ((or (fx< d 0) (fx> d 8)) 0) ((fx= d 0) 1)
+                     (t (store-anc-alive-loop (fsstore-cap-table st) cap (fsstore-boot-id st) (fsstore-domains st) now-ms d)))))
       (acc/make-accctx (fsstore-boot-id st) now-ms (if rev 0 obj-ep) aa)))
 
   (def os-fs-meta-to-acc-obj ((sid i64) (om ObjectMeta) (erased i64)) -> acc/AccObject
@@ -759,24 +759,36 @@
     (if (null cids) (vec m nil (res/Ok (cons start-off (map))))
       (stream-blobs-loop be m cids gn enc-cids start-off start-off "" ls le pu mpl start-seq (map) nil)))
 
-  (def- prosp-compact-blks ((st FsStore) (spaces (map i64 SpaceState)) (blobs (map str str))
-                            (nsid i64) (post-rt i64) (include-esec bool)) -> (res/Result i64 str)
+  ;; Sound O(1)-in-objects upper bound on prospective compaction blocks (includes worst-case P1/P2 wrap & alignment padding).
+  (def- prosp-ub-blks ((st FsStore) (spaces (map i64 SpaceState)) (n-cids i64) (include-esec bool)) -> i64
     (let* ((sb (fsstore-sb st)) (eb (superblock-erase-block-size sb)) (pu (superblock-prog-unit sb))
-           (ls (superblock-log-start sb)) (rc (superblock-ring-cap sb)) (le (fx+ ls rc))
-           (mpl (superblock-max-rec-payload sb))
-           (st-c (os-fs-store-with-durable st sb (fsstore-media st) spaces blobs nsid
-                                           (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-nor-dirty-tail st)))
-           (rl (mark-all-roots-checked st-c)))
+           (mpl (superblock-max-rec-payload sb)) (tier (fsstore-tier st))
+           (sum-b (map-fold (lambda ((a i64) (k i64) (sp SpaceState)) -> i64 (fx+ a (fx+ (spacestate-used-bytes sp) (spacestate-snap-bytes sp)))) 0 spaces))
+           (ck-b (fx+ (map-fold (lambda ((a i64) (k i64) (sp SpaceState)) -> i64 (fx+ a (spacestate-max-ckpt-bytes sp))) 0 spaces)
+                      (os-fs-security-reserve-min (os-fs-profile-max-spaces tier))))
+           (wpad1 (fx+ (os-fs-profile-max-chunk tier) 101))
+           (ck-f (fx+ ck-b 48)) (mpl-f (fx+ mpl 32)) (wpad2 (fx+ (if (fx< ck-f mpl-f) ck-f mpl-f) 32))
+           (apads (fx* 2 (fx+ pu 32)))
+           (p1 (fx+ (fx* 2 sum-b) (fx+ (fx* n-cids (fx+ 97 pu)) wpad1)))
+           (p2 (fx+ ck-b (fx+ (fx* (fx+ (fx/ ck-b (if (fx> mpl 16) (fx- mpl 16) 1)) 2) (fx+ 48 pu)) wpad2)))
+           (es (if include-esec (os-fs-emergency-sec-reserve eb pu) 0)))
+      (fx+ 2 (fx/ (fx+ (fx+ p1 (fx+ p2 (fx+ apads es))) (fx- eb 1)) eb))))
+  ;; Diagnostic pair `(ub-blks . exact-blks)` comparing prosp-ub-blks against prosp-compact-blks at `post-rt`.
+  (def os-fs-prosp-bounds-pair ((st FsStore) (post-rt i64) (include-esec bool)) -> (res/Result (pair i64 i64) str)
+    (let* ((ub (prosp-ub-blks st (fsstore-spaces st) (cdr (fsstore-extent-cids st)) include-esec))
+           (rex (prosp-compact-blks st (fsstore-spaces st) (fsstore-blobs st) (fsstore-next-space-id st) post-rt include-esec)))
+      (if (res/err-p rex) (res/Err (res/err-err rex)) (res/Ok (cons ub (res/ok-val rex))))))
+  ;; Exact prospective compaction block count under post-write ring layout.
+  (def- prosp-compact-blks ((st FsStore) (spaces (map i64 SpaceState)) (blobs (map str str)) (nsid i64) (post-rt i64) (include-esec bool)) -> (res/Result i64 str)
+    (let* ((sb (fsstore-sb st)) (eb (superblock-erase-block-size sb)) (pu (superblock-prog-unit sb)) (ls (superblock-log-start sb)) (rc (superblock-ring-cap sb)) (le (fx+ ls rc)) (mpl (superblock-max-rec-payload sb))
+           (st-c (os-fs-store-with-durable st sb (fsstore-media st) spaces blobs nsid (fsstore-next-seq st) (fsstore-next-snap-id st) (fsstore-nor-dirty-tail st))) (rl (mark-all-roots-checked st-c)))
       (if (res/err-p rl) (res/Err (res/err-err rl))
-        (let* ((kc (os-fs-sort-str (map-keys (res/ok-val rl))))
-               (cs (os-fs-build-ckpt-suffix-phases (fx+ (fsstore-next-seq st) (len kc)) (fx+ (superblock-sb-seq sb) 1)
-                     mpl nsid (fsstore-wiped-spaces st) spaces (fsstore-locked-slices st) (fsstore-locked-recs st)))
+        (let* ((kc (os-fs-sort-str (map-keys (res/ok-val rl)))) (cs (os-fs-build-ckpt-suffix-phases (fx+ (fsstore-next-seq st) (len kc)) (fx+ (superblock-sb-seq sb) 1) mpl nsid (fsstore-wiped-spaces st) spaces (fsstore-locked-slices st) (fsstore-locked-recs st)))
                (rt-al (fx* (fx/ (fx+ post-rt (fx- eb 1)) eb) eb)) (c0 (if (fx>= rt-al le) ls rt-al))
                (p1 (os-fs-plan-frame-lens (cid-frame-lens kc blobs (fsstore-blob-locs st) nil) c0 ls le pu mpl))
                (p2 (os-fs-plan-frame-lens (strs-lens (car (cdr cs)) nil) (car p1) ls le pu mpl))
-               (p3 (os-fs-plan-frame-lens (strs-lens (cdr (cdr cs)) nil) (car p2) ls le pu mpl))
-               (tot (fx+ (cdr p1) (fx+ (cdr p2) (cdr p3)))))
-          (res/Ok (fx/ (fx+ (fx+ tot (if include-esec (os-fs-emergency-sec-reserve eb pu) 0)) (fx- eb 1)) eb))))))
+               (p3 (os-fs-plan-frame-lens (strs-lens (cdr (cdr cs)) nil) (car p2) ls le pu mpl)))
+          (res/Ok (fx/ (fx+ (fx+ (fx+ (cdr p1) (fx+ (cdr p2) (cdr p3))) (if include-esec (os-fs-emergency-sec-reserve eb pu) 0)) (fx- eb 1)) eb))))))
 
   ;; True iff stream `sh-id` survives proposed SpaceState `sp` (not revoked, not ERASE_OBJ fenced,
   ;; live object present if snap_id==0, AND proposed effective policy_epoch still matches pinned epoch).
@@ -791,15 +803,16 @@
             (fx= (acc/streamhandle-policy-epoch sh) (objectmeta-policy-epoch eff-om)))))))
 
   (def os-fs-pinned-delta-bytes ((st FsStore) (sp SpaceState)) -> i64
-    (let* ((sid (spacestate-space-id sp))
-           (covered (os-fs-collect-cid-set-snps (spacestate-snapshots sp) (os-fs-collect-cid-set-ents (spacestate-entries sp) (map))))
-           (acc (map-fold (lambda ((pr (pair i64 (map str bool))) (sh-id i64) (pin StreamPin)) -> (pair i64 (map str bool))
-                            (if (or (not (fx= (streampin-space-id pin) sid)) (not (stream-survives-space-p st sh-id pin sp))) pr
-                              (let ((c (streampin-cid pin)))
-                                (if (has (cdr pr) c) pr
-                                  (cons (fx+ (car pr) (objectmeta-size (streampin-meta pin))) (put (cdr pr) c t))))))
-                          (cons 0 covered) (fsstore-pinned-views st))))
-      (car acc)))
+    (if (fx= (len (fsstore-pinned-views st)) 0) 0
+      (let* ((sid (spacestate-space-id sp))
+             (covered (os-fs-collect-cid-set-snps (spacestate-snapshots sp) (os-fs-collect-cid-set-ents (spacestate-entries sp) (map))))
+             (acc (map-fold (lambda ((pr (pair i64 (map str bool))) (sh-id i64) (pin StreamPin)) -> (pair i64 (map str bool))
+                              (if (or (not (fx= (streampin-space-id pin) sid)) (not (stream-survives-space-p st sh-id pin sp))) pr
+                                (let ((c (streampin-cid pin)))
+                                  (if (has (cdr pr) c) pr
+                                    (cons (fx+ (car pr) (objectmeta-size (streampin-meta pin))) (put (cdr pr) c t))))))
+                            (cons 0 covered) (fsstore-pinned-views st))))
+        (car acc))))
 
   (def- retire-dead-streams-after ((st FsStore)) -> FsStore
     (let* ((sps (fsstore-spaces st))
@@ -839,6 +852,61 @@
       (store-with-blobs-locs-cnt (retire-dead-streams-after
         (os-fs-store-with-durable st1 sb2 m2 sps1 bls-t nsid1 (fx+ new-last-seq 1) nsnap1 nil)) bls-t locs-m ecnt1)))
 
+  ;; Stage-2 wire write & dual-mirror AOSB publish under SpaceCommitBarrier (extracted so both fns <= 150 LOC).
+  (def- publish-write-phase2 ((st1 FsStore) (be FsBackend) (sb1 Superblock) (b-recs (list LogRecord)) (m-recs (list LogRecord))
+                              (sps1 (map i64 SpaceState)) (bls1 (map str str)) (nsid1 i64) (nsnap1 i64) (val1 any)
+                              (allow-sec-reserve bool) (esec i64) (fast-skip bool)) -> (pair FsOutcome bool)
+    (let* ((ls (superblock-log-start sb1)) (le (fx+ ls (superblock-ring-cap sb1)))
+           (pu (superblock-prog-unit sb1)) (mpl (superblock-max-rec-payload sb1)) (eb1 (superblock-erase-block-size sb1))
+           (en-b (encode-recs-list b-recs (fsstore-next-seq st1) nil)) (bfrs (cdr en-b))
+           (en-m (encode-recs-list m-recs (car en-b) nil)) (new-last-seq (fx- (car en-m) 1))
+           (pb (if (null b-recs) (cons (superblock-ring-tail sb1) "") (os-fs-plan-records-bytes bfrs (superblock-ring-tail sb1) ls le pu mpl)))
+           (pm (os-fs-plan-records-bytes (cdr en-m) (car pb) ls le pu mpl)) (new-rt (car pm))
+           (tot-w (fx+ (len (cdr pb)) (len (cdr pm)))) (avail2 (fx- (superblock-ring-cap sb1) (ring-used-bytes sb1)))
+           (sb-post (make-superblock 1 (superblock-flags sb1) (superblock-sb-seq sb1) new-last-seq (superblock-ckpt-seq sb1)
+                                     ls (superblock-ring-cap sb1) (superblock-ring-head sb1) new-rt eb1
+                                     (superblock-key-epoch sb1) (superblock-store-uuid sb1) mpl pu))
+           (occ-post1 (os-fs-active-occ-blks sb-post eb1)) (tot1 (fx/ (superblock-ring-cap sb1) eb1))
+           (r-pc1 (if fast-skip (res/Ok 0) (prosp-compact-blks st1 sps1 bls1 nsid1 new-rt (not allow-sec-reserve))))
+           (pc1 (if (res/ok-p r-pc1) (res/ok-val r-pc1) 0))
+           (ec1 (fsstore-extent-cids st1)) (pa1 (os-fs-count-added-cids b-recs m-recs (car ec1)))
+           (ecnt1 (cons (cdr pa1) (fx+ (cdr ec1) (car pa1))))
+           (rb-post (if fast-skip (res/Ok t)
+                      (let ((r (os-fs-check-snap-budgets sps1 (fsstore-wiped-spaces st1) (fsstore-tier st1))))
+                        (if (res/err-p r) r (check-live-pinned-snap-quota st1 (map-keys sps1) sps1))))))
+      (cond
+        ((res/err-p r-pc1) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err r-pc1)) nil))
+        ((fx> (cdr ecnt1) (os-fs-profile-max-blobs (fsstore-tier st1))) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: T1 blob index budget exceeded") nil))
+        ((and (not fast-skip) (not (os-fs-pub-counters-ok-p (superblock-sb-seq sb1) (fsstore-next-seq st1) (fx+ (len b-recs) (len m-recs)) nsid1 sps1)))
+         (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: post-compaction 52-bit counter ceiling exhausted") nil))
+        ((res/err-p rb-post) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rb-post)) nil))
+        ((and (not fast-skip) (or (not (recs-within-max-p b-recs mpl)) (not (recs-within-max-p m-recs mpl))))
+         (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: rebuilt record payload exceeds max_rec_payload") nil))
+        ((if allow-sec-reserve (or (fx>= tot-w avail2) (fx> (fx+ occ-post1 pc1) tot1)) (or (fx> tot-w (fx- avail2 esec)) (fx> (fx+ occ-post1 pc1) tot1)))
+         (if allow-sec-reserve (cons (os-fs-emergency-quarantine st1) nil)
+           (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_QUOTA: planned wire + prospective compaction exceeds ring capacity") nil)))
+        (t
+         (let* ((va (write-ring-and-flush be (fsstore-media st1) (superblock-ring-tail sb1) ls le (cdr pb) nil))
+                (ma (at va 0)) (issa (at va 1)) (ra (at va 2)))
+           (if (res/err-p ra)
+             (if (not issa) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 ma) nil (res/err-err ra)) nil)
+               (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 ma) (fsbackend-nor-mode be)) nil (res/err-err ra)) nil))
+             (let* ((vb (write-ring-and-flush be ma (car pb) ls le (cdr pm) issa))
+                    (mb (at vb 0)) (issb (at vb 1)) (rb2 (at vb 2)))
+               (if (res/err-p rb2)
+                 (if (not issb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 mb) nil (res/err-err rb2)) nil)
+                   (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 mb) (fsbackend-nor-mode be)) nil (res/err-err rb2)) nil))
+                 (let* ((sb2 (make-superblock (superblock-version sb1) (superblock-flags sb1) (fx+ (superblock-sb-seq sb1) 1) new-last-seq
+                                              (superblock-ckpt-seq sb1) ls (superblock-ring-cap sb1) (superblock-ring-head sb1) new-rt eb1
+                                              (superblock-key-epoch sb1) (superblock-store-uuid sb1) mpl pu))
+                        (pa (os-fs-publish-aosb be mb sb2)) (m2 (car pa)))
+                   (cond
+                     ((fx= (car (cdr pa)) (FS-AOSB-OK))
+                      (cons (make-fsoutcome (FS-OUTCOME-OK) (finish-pub-ok st1 sb1 sb2 m2 sps1 bls1 nsid1 new-last-seq nsnap1 bfrs (cdr en-m) (car pb) ls le mpl ecnt1) val1 "") nil))
+                     ((fx= (car (cdr pa)) (FS-AOSB-FAIL-MIRROR))
+                      (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-pending-mirror (store-with-media st1 m2) t) (fsbackend-nor-mode be)) nil (cdr (cdr pa))) nil))
+                     (t (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE) (enter-quarantine (store-with-media st1 m2) (fsbackend-nor-mode be)) nil (cdr (cdr pa))) nil))))))))))))
+  ;; Publish a batch of blob + metadata records atomically with optional prerequisite compaction.
   (def os-fs-publish-atomic-tracked ((st FsStore) (blob-recs (list LogRecord)) (meta-recs (list LogRecord))
                                      (new-spaces (map i64 SpaceState)) (new-blobs (map str str))
                                      (new-nsid i64) (new-nsnap i64) (val any) (allow-sec-reserve bool)
@@ -847,38 +915,39 @@
       ((os-fs-store-quarantined-p st) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: store quarantined") nil))
       ((fsstore-repair-pending st) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_STATE: repair_pending blocks writes") nil))
       ((not (fsstore-promoted-rw st)) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_RO: store not promoted read-write") nil))
-      ((not (os-fs-pub-counters-ok-p (superblock-sb-seq (fsstore-sb st)) (fsstore-next-seq st)
-                                     (fx+ (len blob-recs) (len meta-recs)) new-nsid new-spaces))
+      ((not (os-fs-pub-counters-ok-p (superblock-sb-seq (fsstore-sb st)) (fsstore-next-seq st) (fx+ (len blob-recs) (len meta-recs)) new-nsid new-spaces))
        (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: persisted 52-bit counter ceiling exhausted") nil))
       (t
-       (let ((rb (let ((r (os-fs-check-snap-budgets new-spaces (fsstore-wiped-spaces st) (fsstore-tier st)))) (if (res/err-p r) r (check-live-pinned-snap-quota st (map-keys new-spaces) new-spaces))))
+       (let ((rb (let ((r (os-fs-check-live-pub-budgets new-spaces (fsstore-wiped-spaces st) (fsstore-tier st))))
+                   (cond ((res/err-p r) r) ((fx= (len (fsstore-pinned-views st)) 0) (res/Ok t))
+                         (t (check-live-pinned-snap-quota st (map-keys new-spaces) new-spaces)))))
              (mpl0 (superblock-max-rec-payload (fsstore-sb st))))
          (cond
            ((res/err-p rb) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil (res/err-err rb)) nil))
            ((or (not (recs-within-max-p blob-recs mpl0)) (not (recs-within-max-p meta-recs mpl0)))
             (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: record payload exceeds sb.max_rec_payload") nil))
            (t
-            (let* ((sb (fsstore-sb st))
-                   (be (fsstore-backend st))
-                   (eb (superblock-erase-block-size sb))
+            (let* ((sb (fsstore-sb st)) (be (fsstore-backend st)) (eb (superblock-erase-block-size sb))
                    (esec (os-fs-emergency-sec-reserve eb (superblock-prog-unit sb)))
                    (avail (fx- (superblock-ring-cap sb) (ring-used-bytes sb)))
-                   (ls0 (superblock-log-start sb))
-                   (rc0 (superblock-ring-cap sb))
+                   (ls0 (superblock-log-start sb)) (rc0 (superblock-ring-cap sb))
                    (eb0 (encode-recs-list blob-recs (fsstore-next-seq st) nil))
                    (em0 (encode-recs-list meta-recs (car eb0) nil))
-                   (pb0 (if (null blob-recs) (cons (superblock-ring-tail sb) "")
-                          (os-fs-plan-records-bytes (cdr eb0) (superblock-ring-tail sb) ls0 (fx+ ls0 rc0) (superblock-prog-unit sb) mpl0)))
+                   (pb0 (if (null blob-recs) (cons (superblock-ring-tail sb) "") (os-fs-plan-records-bytes (cdr eb0) (superblock-ring-tail sb) ls0 (fx+ ls0 rc0) (superblock-prog-unit sb) mpl0)))
                    (pm0 (os-fs-plan-records-bytes (cdr em0) (car pb0) ls0 (fx+ ls0 rc0) (superblock-prog-unit sb) mpl0))
                    (est-rt (car pm0))
-                   (sb-est (make-superblock 1 (superblock-flags sb) (superblock-sb-seq sb) (fx+ (superblock-durable-seq sb) 1)
-                                            (superblock-ckpt-seq sb) ls0 rc0 (superblock-ring-head sb) est-rt eb
-                                            (superblock-key-epoch sb) (superblock-store-uuid sb) mpl0 (superblock-prog-unit sb)))
-                   (occ-post0 (os-fs-active-occ-blks sb-est eb))
-                   (r-pcb (prosp-compact-blks st new-spaces new-blobs new-nsid est-rt (not allow-sec-reserve)))
-                   (pc-b (if (res/ok-p r-pcb) (res/ok-val r-pcb) 0)) (tot-b (fx/ rc0 eb)) (tot-w0 (fx+ (len (cdr pb0)) (len (cdr pm0))))
-                   (ec0 (fsstore-extent-cids st)) (n-add0 (car (os-fs-count-added-cids blob-recs meta-recs (car ec0)))) (over-new (fx> n-add0 (os-fs-profile-max-blobs (fsstore-tier st)))) (over-bl (fx> (fx+ (cdr ec0) n-add0) (os-fs-profile-max-blobs (fsstore-tier st))))
-                   (need-compact (and (not over-new) (res/ok-p r-pcb) (or over-bl (fsstore-nor-dirty-tail st) (if allow-sec-reserve (or (fx>= tot-w0 avail) (fx> (fx+ occ-post0 pc-b) tot-b)) (or (fx> (fx+ tot-w0 esec) avail) (fx> (fx+ occ-post0 pc-b) tot-b))))))
+                   (sb-est (make-superblock 1 (superblock-flags sb) (superblock-sb-seq sb) (fx+ (superblock-durable-seq sb) 1) (superblock-ckpt-seq sb) ls0 rc0 (superblock-ring-head sb) est-rt eb (superblock-key-epoch sb) (superblock-store-uuid sb) mpl0 (superblock-prog-unit sb)))
+                   (occ-post0 (os-fs-active-occ-blks sb-est eb)) (tot-b (fx/ rc0 eb)) (tot-w0 (fx+ (len (cdr pb0)) (len (cdr pm0))))
+                   (ec0 (fsstore-extent-cids st)) (n-add0 (car (os-fs-count-added-cids blob-recs meta-recs (car ec0))))
+                   (over-new (fx> n-add0 (os-fs-profile-max-blobs (fsstore-tier st)))) (over-bl (fx> (fx+ (cdr ec0) n-add0) (os-fs-profile-max-blobs (fsstore-tier st))))
+                   (ub-ok (and (null (fsstore-locked-recs st)) (fx= (len (fsstore-locked-slices st)) 0) (null (fsstore-pending-cids st))
+                               (fx= (len (fsstore-pinned-views st)) 0) (fx= (len (fsstore-locked-blob-cids st)) 0)
+                               (fx<= (fx+ occ-post0 (prosp-ub-blks st new-spaces (fx+ (cdr ec0) n-add0) (not allow-sec-reserve))) tot-b)))
+                   (r-pcb (if ub-ok (res/Ok 0) (prosp-compact-blks st new-spaces new-blobs new-nsid est-rt (not allow-sec-reserve))))
+                   (pc-b (if (res/ok-p r-pcb) (res/ok-val r-pcb) 0))
+                   (need-compact (and (not over-new) (res/ok-p r-pcb) (or over-bl (fsstore-nor-dirty-tail st)
+                                   (if allow-sec-reserve (or (fx>= tot-w0 avail) (fx> (fx+ occ-post0 pc-b) tot-b))
+                                     (or (fx> (fx+ tot-w0 esec) avail) (fx> (fx+ occ-post0 pc-b) tot-b))))))
                    (co-opt (if need-compact (os-fs-compact st) (make-fsoutcome (FS-OUTCOME-OK) st nil ""))))
               (cond
                 (over-new (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st nil "ERR_LIMIT: T1 blob index budget exceeded") nil))
@@ -886,8 +955,6 @@
                 ((fx= (fsoutcome-kind co-opt) (FS-OUTCOME-INDETERMINATE)) (cons co-opt t))
                 ((fx= (fsoutcome-kind co-opt) (FS-OUTCOME-COMMITTED-REPAIR)) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (fsoutcome-store co-opt) nil "ERR_STATE: repair_pending_prereq_compaction") nil))
                 ((not (os-fs-outcome-ok-p co-opt))
-                 ;; Section 3.2: clean Stage-2 backend rejections (e.g. first-erase not-issued) return FsErrClean
-                 ;; without quarantine; only verified reserve exhaustion (ERR_QUOTA) triggers emergency_quarantine!
                  (if (and allow-sec-reserve (s/starts-with (fsoutcome-err co-opt) "ERR_QUOTA"))
                    (cons (os-fs-emergency-quarantine (fsoutcome-store co-opt)) nil)
                    (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (fsoutcome-store co-opt) nil (fsoutcome-err co-opt)) nil)))
@@ -897,89 +964,13 @@
                    (if (res/err-p rsb)
                      (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (fsoutcome-store co-opt) nil (res/err-err rsb)) nil)
                      (let* ((st1 (res/ok-val rsb))
-                            (out
-                 (let* (
-                        (rebuilt (if (and need-compact (not (null rebuild-fn)))
-                                   (rebuild-fn st1)
-                                   (res/Ok (vec blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val)))))
-                   (if (res/err-p rebuilt)
-                     (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rebuilt)) nil)
-                     (let* ((rv (res/ok-val rebuilt))
-                            (b-recs (at rv 0)) (m-recs (at rv 1)) (sps1 (at rv 2)) (bls1 (at rv 3))
-                            (nsid1 (at rv 4)) (nsnap1 (at rv 5)) (val1 (at rv 6))
-                            (sb1 (fsstore-sb st1))
-                            (ls (superblock-log-start sb1))
-                            (le (fx+ ls (superblock-ring-cap sb1)))
-                            (pu (superblock-prog-unit sb1))
-                            (mpl (superblock-max-rec-payload sb1))
-                            (eb1 (encode-recs-list b-recs (fsstore-next-seq st1) nil))
-                            (bfrs (cdr eb1)) (em1 (encode-recs-list m-recs (car eb1) nil))
-                            (new-last-seq (fx- (car em1) 1))
-                            (pb (if (null b-recs) (cons (superblock-ring-tail sb1) "")
-                                  (os-fs-plan-records-bytes (cdr eb1) (superblock-ring-tail sb1) ls le pu mpl)))
-                            (pm (os-fs-plan-records-bytes (cdr em1) (car pb) ls le pu mpl))
-                            (new-rt (car pm))
-                            (tot-w (fx+ (len (cdr pb)) (len (cdr pm))))
-                            (avail2 (fx- (superblock-ring-cap sb1) (ring-used-bytes sb1)))
-                            (eb1 (superblock-erase-block-size sb1))
-                            (sb-post (make-superblock 1 (superblock-flags sb1) (superblock-sb-seq sb1) new-last-seq
-                                                      (superblock-ckpt-seq sb1) ls (superblock-ring-cap sb1)
-                                                      (superblock-ring-head sb1) new-rt eb1 (superblock-key-epoch sb1)
-                                                      (superblock-store-uuid sb1) mpl pu))
-                            (occ-post1 (os-fs-active-occ-blks sb-post eb1))
-                            (r-pc1 (prosp-compact-blks st1 sps1 bls1 nsid1 new-rt (not allow-sec-reserve))) (pc1 (if (res/ok-p r-pc1) (res/ok-val r-pc1) 0))
-                            (ec1 (fsstore-extent-cids st1)) (pa1 (os-fs-count-added-cids b-recs m-recs (car ec1))) (ecnt1 (cons (cdr pa1) (fx+ (cdr ec1) (car pa1))))
-                            (rb-post (let ((r (os-fs-check-snap-budgets sps1 (fsstore-wiped-spaces st1) (fsstore-tier st1)))) (if (res/err-p r) r (check-live-pinned-snap-quota st1 (map-keys sps1) sps1)))) (tot1 (fx/ (superblock-ring-cap sb1) eb1)))
-                       (cond ((res/err-p r-pc1) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err r-pc1)) nil))
-                             ((fx> (cdr ecnt1) (os-fs-profile-max-blobs (fsstore-tier st1))) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: T1 blob index budget exceeded") nil))
-                         ((not (os-fs-pub-counters-ok-p (superblock-sb-seq sb1) (fsstore-next-seq st1)
-                                                        (fx+ (len b-recs) (len m-recs)) nsid1 sps1))
-                          (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: post-compaction 52-bit counter ceiling exhausted") nil))
-                         ((res/err-p rb-post) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rb-post)) nil))
-                         ((or (not (recs-within-max-p b-recs mpl)) (not (recs-within-max-p m-recs mpl))) (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_LIMIT: rebuilt record payload exceeds max_rec_payload") nil))
-                         ((or (if allow-sec-reserve
-                                (or (fx>= tot-w avail2) (fx> (fx+ occ-post1 pc1) tot1))
-                                (or (fx> tot-w (fx- avail2 esec)) (fx> (fx+ occ-post1 pc1) tot1))))
-                          (if allow-sec-reserve
-                            (cons (os-fs-emergency-quarantine st1) nil)
-                            (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil "ERR_QUOTA: planned wire + prospective compaction exceeds ring capacity") nil)))
-                         (t
-                       (let* ((va (write-ring-and-flush be (fsstore-media st1) (superblock-ring-tail sb1) ls le (cdr pb) nil))
-                              (ma (at va 0)) (issa (at va 1)) (ra (at va 2)))
-                         (if (res/err-p ra)
-                           (if (not issa)
-                             (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 ma) nil (res/err-err ra)) nil)
-                             (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE)
-                               (enter-quarantine (store-with-media st1 ma) (fsbackend-nor-mode be)) nil (res/err-err ra)) nil))
-                           (let* ((vb (write-ring-and-flush be ma (car pb) ls le (cdr pm) issa))
-                                  (mb (at vb 0)) (issb (at vb 1)) (rb2 (at vb 2)))
-                             (if (res/err-p rb2)
-                               (if (not issb)
-                                 (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) (store-with-media st1 mb) nil (res/err-err rb2)) nil)
-                                 (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE)
-                                   (enter-quarantine (store-with-media st1 mb) (fsbackend-nor-mode be)) nil (res/err-err rb2)) nil))
-                               (let* ((sb2 (make-superblock (superblock-version sb1) (superblock-flags sb1)
-                                                            (fx+ (superblock-sb-seq sb1) 1) new-last-seq
-                                                            (superblock-ckpt-seq sb1) ls (superblock-ring-cap sb1)
-                                                            (superblock-ring-head sb1) new-rt
-                                                            (superblock-erase-block-size sb1) (superblock-key-epoch sb1)
-                                                            (superblock-store-uuid sb1) mpl pu))
-                                      (pa (os-fs-publish-aosb be mb sb2))
-                                      (m2 (car pa)))
-                                 (cond
-                                   ((fx= (car (cdr pa)) (FS-AOSB-OK))
-                                    (cons (make-fsoutcome (FS-OUTCOME-OK)
-                                      (finish-pub-ok st1 sb1 sb2 m2 sps1 bls1 nsid1 new-last-seq nsnap1 bfrs (cdr em1) (car pb) ls le mpl ecnt1)
-                                      val1 "") nil))
-                                   ((fx= (car (cdr pa)) (FS-AOSB-FAIL-MIRROR))
-                                    (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE)
-                                      (enter-quarantine (store-with-pending-mirror (store-with-media st1 m2) t)
-                                                        (fsbackend-nor-mode be))
-                                      nil (cdr (cdr pa))) nil))
-                                   (t
-                                    (cons (make-fsoutcome (FS-OUTCOME-INDETERMINATE)
-                                      (enter-quarantine (store-with-media st1 m2) (fsbackend-nor-mode be))
-                                      nil (cdr (cdr pa))) nil))))))))))))))
+                            (rebuilt (if (and need-compact (not (null rebuild-fn))) (rebuild-fn st1)
+                                       (res/Ok (vec blob-recs meta-recs new-spaces new-blobs new-nsid new-nsnap val))))
+                            (out (if (res/err-p rebuilt)
+                                   (cons (make-fsoutcome (FS-OUTCOME-ERR-CLEAN) st1 nil (res/err-err rebuilt)) nil)
+                                   (let ((rv (res/ok-val rebuilt)))
+                                     (publish-write-phase2 st1 be (fsstore-sb st1) (at rv 0) (at rv 1) (at rv 2) (at rv 3) (at rv 4) (at rv 5) (at rv 6)
+                                                           allow-sec-reserve esec (and (not need-compact) ub-ok)))))
                             (oo (car out)))
                        (cons (make-fsoutcome (fsoutcome-kind oo) (os-fs-leave-space-barrier-id (fsoutcome-store oo) tgt-sid)
                                              (fsoutcome-val oo) (fsoutcome-err oo)) (cdr out))))))))))))))

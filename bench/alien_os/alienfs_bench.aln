@@ -2,8 +2,10 @@
 ;;; bench/alien_os/alienfs_bench.aln -- Master Section 6.2 benchmark driver & SVG generator
 ;;; for AlienFS & Proven Access: Native x86-64 (-O2), Wasm32 (Node v24), T0/T1/T1-Enc/T3-Wasm
 ;;; footprint deltas (via build_embedded.aln --json & fs_wasm.aln), simulated NOR flash wear &
-;;; log-flush write amplification, JSON artifact (bench/alien_os/alienfs_results.json), and
-;;; responsive mobile-readable 390px Light/Dark SVGs (bench/alien_os/alienfs_bench_{light,dark}.svg).
+;;; log-flush write amplification, Typed Alien-S S2 vs C11 -O3 data-plane leaves (alienfs_s2_leaves.aln
+;;; vs alienfs_c_ref.c: exact parity, negative/tamper probes, --strict-unpriv MIR on x86-64 and AArch64),
+;;; JSON artifact (bench/alien_os/alienfs_results.json), and responsive mobile-readable 390px
+;;; Light/Dark SVGs (bench/alien_os/alienfs_bench_{light,dark}.svg).
 ;;; Usage: alienfs_bench.aln [--render-only | --check | --native-worker]
 
 (import result :as res)
@@ -15,6 +17,7 @@
 (import os_fs_log)
 (import os_fs_store)
 (import os_fs_core)
+(import alienfs_s2_leaves :as s2)
 
 ;; Build a deterministic 16-byte store UUID.
 (def- make-uuid16 () -> str
@@ -183,8 +186,8 @@
 
 ;; Format a RAM-backed FsStore at profile `tier`, register domains 1 and 3, create Space 1, and mint root cap.
 (def- init-ram-store-tier ((nonce str) (tier i64) (usable i64) (max-b i64) (max-sb i64) (max-ckpt i64)) -> (pair FsStore i64)
-  (let* ((be (if (fx= tier 1) (os-fs-make-ram-backend 4096 16 usable) (make-sparse-ram-backend usable)))
-         (med (if (fx= tier 1) (os-fs-make-sim-media usable) (map)))
+  (let* ((be (make-sparse-ram-backend usable))
+         (med (map))
          (rf (os-fs-format be med tier (make-uuid16) nonce))
          (st0 (if (res/err-p rf) (error (res/err-err rf)) (res/ok-val rf)))
          (st1 (os-fs-register-domain (os-fs-register-domain st0 1 "kernel" nil) 3 "bench" nil))
@@ -501,9 +504,9 @@
 (def- num-f64 ((v any)) -> f64
   (f64 v))
 
-;; Render one paired Native vs Wasm32 bar group at vertical offset `y` inside a 386px viewBox.
+;; Render one paired bar group (`an` vs `on`, e.g. Native vs Wasm32) at vertical offset `y` in a 386px viewBox.
 (def- svg-bar-row ((lbl str) (nat-ns f64) (wasm-ns f64) (y i64)
-                   (fg str) (mut str) (al str) (ot str) (trk str)) -> str
+                   (fg str) (mut str) (al str) (ot str) (trk str) (an str) (on str)) -> str
   (let* ((mx (if (f64> nat-ns wasm-ns) nat-ns wasm-ns))
          (scale (cond ((not (f64< mx 1000000.0)) 1000000.0) ((not (f64< mx 1000.0)) 1000.0) (t 1.0)))
          (unit (cond ((not (f64< mx 1000000.0)) "ms") ((not (f64< mx 1000.0)) "us") (t "ns")))
@@ -515,8 +518,8 @@
          (nw (if (fx< nw0 6) 6 nw0))
          (ww (if (fx< ww0 6) 6 ww0)))
     (cat "  <text x=\"20\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"14.5\" font-weight=\"600\">" lbl "</text>\n"
-         "  <text x=\"20\" y=\"" (str (fx+ y 19)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">Native: " (fmt2 nv) " " unit "</text>\n"
-         "  <text x=\"366\" y=\"" (str (fx+ y 19)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">Wasm32: " (fmt2 wv) " " unit "</text>\n"
+         "  <text x=\"20\" y=\"" (str (fx+ y 19)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">" an ": " (fmt2 nv) " " unit "</text>\n"
+         "  <text x=\"366\" y=\"" (str (fx+ y 19)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">" on ": " (fmt2 wv) " " unit "</text>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 25)) "\" width=\"346\" height=\"8\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 25)) "\" width=\"" (str nw) "\" height=\"8\" rx=\"4\" fill=\"" al "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 37)) "\" width=\"346\" height=\"8\" rx=\"4\" fill=\"" trk "\"/>\n"
@@ -550,10 +553,14 @@
          (t1-gz (fmt-kib0 (fp-gz-delta fp "t1")))
          (te-gz (fmt-kib0 (fp-gz-delta fp "t1_enc")))
          (row (lambda ((lbl str) (k str) (y i64)) -> str
-                (svg-bar-row lbl (op-p50-ns n-ops k) (op-p50-ns w-ops k) y fg mut al ot trk))))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 756\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"756\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"736\" rx=\"8\" fill=\"" card "\"/>\n"
+                (svg-bar-row lbl (op-p50-ns n-ops k) (op-p50-ns w-ops k) y fg mut al ot trk "Native" "Wasm32")))
+         (s2l (get (get res-m "s2_vs_c11_o3") "leaves"))
+         (srow (lambda ((lbl str) (k str) (y i64)) -> str
+                 (svg-bar-row lbl (num-f64 (get (get (get s2l k) "s2_ns") "p50"))
+                              (num-f64 (get (get (get s2l k) "c11_o3_ns") "p50")) y fg mut al ot trk "S2" "C11 -O3"))))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 1108\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
+         "  <rect width=\"386\" height=\"1108\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
+         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"1088\" rx=\"8\" fill=\"" card "\"/>\n"
          "  <text x=\"20\" y=\"34\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienFS &amp; Proven Access (p50)</text>\n"
          "  <text x=\"20\" y=\"54\" fill=\"" mut "\" font-size=\"13\">Native x86-64 (-O2) vs Wasm32 Node v24</text>\n"
          "  <text x=\"20\" y=\"72\" fill=\"" mut "\" font-size=\"13\">T0 +" t0-gz " / T1 +" t1-gz " / T1-Enc +" te-gz " KiB gz</text>\n"
@@ -567,7 +574,14 @@
          (row "8a. Snapshot Create (10 objs)" "op8_snapshot_10obj" 534)
          (row "8b. Snapshot Create (100 objs)" "op8_snapshot_100obj" 596)
          (row "9. Cold Replay 100x1 KiB (mount)" "op9_replay_100x1k" 658)
-         "  <text x=\"20\" y=\"732\" fill=\"" mut "\" font-size=\"13\">Lower is faster; Cortex-M33 HW skipped</text>\n"
+         "  <text x=\"20\" y=\"734\" fill=\"" fg "\" font-size=\"15.5\" font-weight=\"700\">Typed Alien-S S2 vs C11 -O3 (ns/op)</text>\n"
+         "  <text x=\"20\" y=\"753\" fill=\"" mut "\" font-size=\"13\">Same checks, same fixture, x86-64 p50</text>\n"
+         (srow "S2-1. Access Check (43 u64 fields)" "os_acc_fs_allowed" 782)
+         (srow "S2-2. AOSLOG1 Frame + CRC-32C" "aoslog_frame_verify" 844)
+         (srow "S2-3. Hot Log Append (128 B)" "hot_log_append" 906)
+         (srow "S2-4. Hot Log Read (4,096 B)" "hot_log_read_4k" 968)
+         (srow "S2-5. CoW Snapshot Root Pin" "cow_snapshot_pin" 1030)
+         "  <text x=\"20\" y=\"1092\" fill=\"" mut "\" font-size=\"13\">Lower is faster; Cortex-M33 HW skipped</text>\n"
          "</svg>\n")))
 
 ;; Parse JSON string `raw` or abort with `what` diagnostic.
@@ -716,6 +730,60 @@
                     (eq (json/json-true-p tmet) want))))
       (if ok t (progn (print-err (cat "[FAIL] footprint." k " failed target_gz_bytes/target_met check")) nil)))))
 
+;; True iff `m` is a {p50, p99} latency map with 0 < p50 <= p99.
+(def- s2-stat-ok-p ((m any)) -> bool
+  (and (mapp m) (has m "p50") (has m "p99")
+       (f64> (num-f64 (get m "p50")) 0.0) (not (f64< (num-f64 (get m "p99")) (num-f64 (get m "p50"))))))
+
+;; Validate one `s2_vs_c11_o3.leaves` entry: iterations, >= 20 samples, stats, ratio and <= 1x flag.
+(def- s2-leaf-ok-p ((lv (map str any)) (sp (vec str))) -> bool !io
+  (let ((m (get-or lv (at sp 0) nil)))
+    (if (and (mapp m) (s2-stat-ok-p (get-or m "s2_ns" nil)) (s2-stat-ok-p (get-or m "c11_o3_ns" nil)))
+      (let* ((s50 (num-f64 (get (get m "s2_ns") "p50")))
+             (c50 (num-f64 (get (get m "c11_o3_ns") "p50")))
+             (ratio (num-f64 (get-or m "s2_over_c11_p50" -1)))
+             (flag (get-or m "s2_le_1x_c11" nil))
+             (ok (and (fixnump (get-or m "iters" nil)) (fx= (get m "iters") (get (s2-iters) (at sp 2)))
+                      (fixnump (get-or m "samples" nil)) (fx>= (get m "samples") 20)
+                      (not (f64> (f64- ratio (round2 (f64/ s50 c50))) 0.011))
+                      (not (f64< (f64- ratio (round2 (f64/ s50 c50))) -0.011))
+                      (json/json-bool-p flag) (eq (json/json-true-p flag) (not (f64> s50 c50))))))
+        (if ok t (progn (print-err (cat "[FAIL] s2_vs_c11_o3.leaves." (at sp 0) " failed iters/samples/ratio/flag check")) nil)))
+      (progn (print-err (cat "[FAIL] s2_vs_c11_o3.leaves." (at sp 0) " missing or invalid s2_ns/c11_o3_ns")) nil))))
+
+;; Validate every leaf entry of `lv` for `specs`.
+(def- s2-leaves-ok-p ((lv (map str any)) (specs (list (vec str)))) -> bool !io
+  (cond ((null specs) t)
+        ((s2-leaf-ok-p lv (car specs)) (s2-leaves-ok-p lv (cdr specs)))
+        (t nil)))
+
+;; Validate the `s2_vs_c11_o3` section: schema, sources, strict-unpriv MIR, parity and all five leaves.
+(def- s2-section-ok-p ((s2m any)) -> bool !io
+  (if (not (mapp s2m))
+    (progn (print-err "[FAIL] missing s2_vs_c11_o3 section") nil)
+    (let* ((mir (get-or s2m "mir_strict_unpriv" (map)))
+           (par (get-or s2m "parity" (map)))
+           (lv (get-or s2m "leaves" (map)))
+           (nfn (len (s2/afs-s2-leaf-names)))
+           (hdr-ok (and (equal (get-or s2m "schema" "") "alienfs-s2-vs-c11-v1")
+                        (equal (get-or s2m "s2_source" "") "bench/alien_os/alienfs_s2_leaves.aln")
+                        (equal (get-or s2m "c_source" "") "bench/alien_os/alienfs_c_ref.c")
+                        (equal (get-or s2m "percentile_formula" "") "idx=(n-1)*num/den")))
+           (mir-ok (and (mapp mir) (json/json-true-p (get-or mir "pass" nil))
+                        (fx= (get-or mir "x86_64_fns" -1) nfn) (fx= (get-or mir "aarch64_fns" -1) nfn)
+                        (fx= (get-or mir "unchecked_ops" -1) 0)))
+           (par-ok (and (mapp par) (fx= (get-or par "probes" 0) (len (map-keys (s2-alien-expect (s2-fixture)))))
+                        (fx= (get-or par "negative_probes" 0) (len (s2-neg-keys)))
+                        (json/json-true-p (get-or par "c11_matches_alien" nil))
+                        (json/json-true-p (get-or par "s2_matches_c11" nil))
+                        (json/json-true-p (get-or par "tampered_fixture_rejects" nil)))))
+      (cond
+        ((not hdr-ok) (print-err "[FAIL] s2_vs_c11_o3 schema/source/percentile header invalid") nil)
+        ((not mir-ok) (print-err "[FAIL] s2_vs_c11_o3.mir_strict_unpriv must pass 7/7 x86-64 and AArch64 with 0 unchecked ops") nil)
+        ((not par-ok) (print-err "[FAIL] s2_vs_c11_o3.parity probes/negative_probes/booleans invalid") nil)
+        ((not (mapp lv)) (print-err "[FAIL] s2_vs_c11_o3.leaves missing") nil)
+        (t (s2-leaves-ok-p lv (s2-leaf-specs)))))))
+
 ;; Validate full `alienfs_results.json` schema, latency invariants, targets, footprint, wear, and skip status.
 (def- check-results-schema ((res-m (map str any))) -> bool !io
   (let* ((sch-ok (equal (get-or res-m "schema" "") "alienfs-bench-v1"))
@@ -746,10 +814,11 @@
       ((not (and (mapp fp) (check-fp-tier fp "t0") (check-fp-tier fp "t1") (check-fp-tier fp "t1_enc"))) nil)
       ((not t3-ok) (print-err "[FAIL] footprint.t3_wasm missing or invalid") nil)
       ((not wear-ok) (print-err "[FAIL] durability_wear failed exact 100-commit/AOSB schema check") nil)
+      ((not (s2-section-ok-p (get-or res-m "s2_vs_c11_o3" nil))) nil)
       (t t))))
 
 ;; Verify JSON schema/targets/invariants plus well-formed XML, responsive dimensions, and byte-exact SVGs.
-(def- run-check () -> i64 (!io !fs-ro)
+(def- run-check () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((raw (read-file "bench/alien_os/alienfs_results.json"))
          (res-m (parse-json-or-die raw "bench/alien_os/alienfs_results.json")))
     (if (not (check-results-schema res-m))
@@ -771,9 +840,18 @@
           ((not (equal want-d got-d))
            (print-err "[DRIFT] bench/alien_os/alienfs_bench_dark.svg differs from alienfs_results.json")
            1)
+          ((null (sh/which "gcc"))
+           (print "[PASS-WITH-SKIPS] alienfs_results.json schema/targets/invariants & SVGs verified; live S2 vs C11 gate [SKIP]: gcc not found")
+           0)
           (t
-           (print "[PASS] alienfs_results.json schema/targets/invariants & alienfs_bench_{light,dark}.svg verified")
-           0))))))
+           (let ((err (sh/with-temp-dir "alienfs_s2chk_"
+                        (lambda ((tdir str)) -> str (get (s2-live-gate tdir) "err")))))
+             (if (equal err "")
+               (progn
+                 (print "[PASS] alienfs_results.json schema/targets/invariants & alienfs_bench_{light,dark}.svg verified")
+                 (print "[PASS] s2_vs_c11_o3: Alien == C11 == S2 parity, negative + tamper probes, 7/7 x86-64 & AArch64 --strict-unpriv MIR")
+                 0)
+               (progn (print-err (cat "[FAIL] s2_vs_c11_o3 live gate: " err)) 1)))))))))
 
 ;; Format one summary table line for operation `key`.
 (def- print-op-summary ((label str) (k str) (n-ops (map str any)) (w-ops (map str any))) -> i64 !io
@@ -838,6 +916,592 @@
              "wasm_bytes" raw-b "wasm_gz_bytes" gz-b
              "wasm_imports" (if (fixnump imp-n) imp-n -1))))))
 
+;; ---------------------------------------------------------------------------
+;; Typed Alien-S S2 vs C11 -O3 data-plane leaves (alienfs_s2_leaves.aln vs alienfs_c_ref.c)
+;; ---------------------------------------------------------------------------
+
+;; Batch sizes shared by the S2 *_bench leaves and alienfs_c_ref.c (checked against its parity JSON).
+(def- s2-iters () -> (map str i64)
+  (map "acc" 20000 "frame" 20000 "append" 20000 "read" 2000 "snap" 20000))
+
+;; The 43 op1 os-acc-fs-allowed-core arguments at i = 0, packed as the S2/C11 field fixture.
+(def- s2-acc-fields () -> (vec i64)
+  (vec 1 0 1 7 7 3 3 1 1 1 1 1 1 1 1 0 1 1 1 1 63 4095 63 0 3 0 0 0 0 63 63 0 0 0 0 0 63 3 2 1 1 100 0))
+
+;; Call os-acc-fs-allowed-core on a 43-field vector and return 1 (allow) or 0 (deny).
+(def- acc-core-vec ((v (vec i64))) -> i64
+  (if (acc/os-acc-fs-allowed-core
+        (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9)
+        (at v 10) (at v 11) (at v 12) (at v 13) (at v 14) (at v 15) (at v 16) (at v 17) (at v 18)
+        (at v 19) (at v 20) (at v 21) (at v 22) (at v 23) (at v 24) (at v 25) (at v 26) (at v 27)
+        (at v 28) (at v 29) (at v 30) (at v 31) (at v 32) (at v 33) (at v 34) (at v 35) (at v 36)
+        (at v 37) (at v 38) (at v 39) (at v 40) (at v 41) (at v 42))
+    1 0))
+
+;; Append `v` as 8 little-endian bytes to `sb`.
+(def- push-u64le ((sb !strbuf) (v i64) (k i64)) -> !strbuf
+  (if (fx>= k 8) sb (push-u64le (strbuf-push-byte! sb (fxand (fxshr v (fx* 8 k)) 255)) v (fx+ k 1))))
+
+;; Pack every element of `v` as u64-le into one string.
+(def- pack-u64-vec ((v (vec i64)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len v)) (strbuf-to-str sb) (pack-u64-vec v (fx+ i 1) (push-u64le sb (at v i) 0))))
+
+;; Zero-pad `s` to exactly `n` bytes (errors if already longer).
+(def- pad-to ((s str) (n i64)) -> str
+  (if (fx> (len s) n) (error (cat "s2 fixture overflow at " (str n))) (cat s (s/repeat (bytes-byte 0) (fx- n (len s))))))
+
+;; Build the 8,192 B S2/C11 fixture from production lib encoders: access fields @0, 160 B AOSLOG1
+;; 1:BLOB frame @512, 48 B 0:PAD frame @768, 128 B entry @1024, 124 B entry @1152, 32 B snapshot
+;; root CID @2048, "123456789" @2112, 32 zero bytes @2560 and the 32-entry 4,096 B hot segment @4096.
+(def- s2-fixture () -> str
+  (let* ((fr (os-fs-encode-record (make-logrecord 1 0 7 1 (make-payload 128 77))))
+         (pad (os-fs-encode-record (make-logrecord 0 0 0 0 (s/repeat (bytes-byte 0) 16))))
+         (e124 (make-payload 124 98))
+         (seg (s/repeat (os-fs-frame-log-entry e124) 32))
+         (p0 (pad-to (pack-u64-vec (s2-acc-fields) 0 (strbuf-new 344)) 512))
+         (p1 (pad-to (cat p0 fr) 768))
+         (p2 (pad-to (cat p1 pad) 1024))
+         (p3 (cat (cat p2 (make-payload 128 99)) e124))
+         (p4 (pad-to (cat (pad-to p3 2048) (os-fs-leaf-cid "alienfs-s2-snapshot-root")) 2112))
+         (p5 (pad-to (cat p4 "123456789") 4096)))
+    (cat p5 seg)))
+
+;; Return `s` with byte `pos` replaced by `v`.
+(def- set-byte ((s str) (pos i64) (v i64)) -> str
+  (cat (sub s 0 pos) (cat (bytes-byte v) (sub s (fx+ pos 1) (len s)))))
+
+;; Pure Alien os-fs-decode-record end offset for `raw` at `off`, or -1 on rejection.
+(def- decode-end ((raw str) (off i64) (mx i64)) -> i64
+  (let ((r (os-fs-decode-record raw off (len raw) mx)))
+    (if (res/ok-p r) (cdr (res/ok-val r)) -1)))
+
+;; Model sum of hot_log_append_s2 results for `n` appends with a segment reset every 20 appends.
+(def- ap-model ((k i64) (n i64) (j i64) (acc i64)) -> i64
+  (cond ((fx>= k n) acc)
+        ((fx= j 20) (ap-model k n 0 acc))
+        (t (ap-model (fx+ k 1) n (fx+ j 1) (fx+ acc (fx+ 8192 (fx* 132 (fx+ j 1))))))))
+
+;; Alien-side expected probe values (production lib decisions and decoders, plus the leaf contracts).
+(def- s2-alien-expect ((fix str)) -> (map str i64)
+  (let* ((v (s2-acc-fields))
+         (it (s2-iters))
+         (with (lambda ((i i64) (x i64)) -> i64 (acc-core-vec (put v i x))))
+         (n-sn (get it "snap"))
+         (fr-ok (decode-end fix 512 4096)))
+    (map "acc_ok" (acc-core-vec v) "acc_denied_cap" (funcall with 0 0) "acc_bad_class" (funcall with 25 4)
+         "acc_bad_sink" (funcall with 29 62) "acc_lease_expired" (funcall with 42 50)
+         "acc_boot_mismatch" (funcall with 4 8) "acc_scoped_mismatch" (funcall with 23 2)
+         "acc_write_ok" (funcall with 40 2) "acc_short" -1 "acc_batch" (op1-loop 0 (get it "acc") 0)
+         "fr_ok" fr-ok "fr_pad_ok" (decode-end fix 768 4096)
+         "fr_bad_magic" (decode-end (set-byte fix 512 (fxxor (byte fix 512) 1)) 512 4096)
+         "fr_bad_crc" (decode-end (set-byte fix 545 (fxxor (byte fix 545) 1)) 512 4096)
+         "fr_bad_ver" (decode-end (set-byte fix 516 2) 512 4096)
+         "fr_bad_type" (decode-end (set-byte fix 517 7) 512 4096)
+         "fr_seq_52" (decode-end (set-byte fix 527 1) 512 4096)
+         "fr_pad_dirty" (decode-end (set-byte fix 800 1) 768 4096)
+         "fr_plen_trunc" (decode-end (set-byte fix 537 31) 512 1048576)
+         "fr_oob_off" (decode-end fix 8161 4096) "fr_neg_off" -1
+         "fr_plen_quota" (decode-end fix 512 127)
+         "crc_check" (os-fs-crc32c "123456789") "fr_batch" (fx* (get it "frame") fr-ok)
+         "ap_ok" 8324 "ap_data_ok" 1 "ap_quota" -3 "ap_full" -2 "ap_big" -1 "ap_zero" -1
+         "ap_src_oob" -1 "ap_neg_eoff" -1 "ap_bad_used" -1 "ap_bad_cap" -1 "ap_cap_big" -1
+         "ap_batch" (ap-model 0 (get it "append") 0 0)
+         "rd_init" 0 "rd_ok" 4096 "rd_copy_ok" 1 "rd_tail" 96 "rd_end" 0 "rd_past" 0
+         "rd_neg" -1 "rd_max_big" -1 "rd_max_neg" -1 "rd_bad_used" -1
+         "sn_ok" 1 "sn_slot_ok" 1 "sn_stale" -2 "sn_gen0" -2 "sn_quota" -3 "sn_zero_root" -1
+         "sn_oob" -1 "sn_bad_max" -1 "sn_nid_max" -1 "sn_batch" (fx/ (fx* n-sn (fx+ n-sn 1)) 2))))
+
+;; Negative security probe keys (bad magic/CRC/version/type, OOB offsets, quota, denied cap/class/sink).
+(def- s2-neg-keys () -> (list str)
+  (list "acc_denied_cap" "acc_bad_class" "acc_bad_sink" "acc_lease_expired" "acc_boot_mismatch"
+        "acc_scoped_mismatch" "acc_short" "fr_bad_magic" "fr_bad_crc" "fr_bad_ver" "fr_bad_type"
+        "fr_seq_52" "fr_pad_dirty" "fr_plen_trunc" "fr_oob_off" "fr_neg_off" "fr_plen_quota"
+        "ap_quota" "ap_full" "ap_big" "ap_zero" "ap_src_oob" "ap_neg_eoff" "ap_bad_used" "ap_bad_cap"
+        "ap_cap_big" "rd_neg" "rd_max_big" "rd_max_neg" "rd_bad_used" "sn_stale" "sn_gen0" "sn_quota"
+        "sn_zero_root" "sn_oob" "sn_bad_max" "sn_nid_max"))
+
+;; Return the first key of `ks` whose C11 value differs from the Alien expectation, or "".
+(def- s2-first-mismatch ((ks (list str)) (want (map str i64)) (cm (map str any))) -> str
+  (cond ((null ks) "")
+        ((not (and (has cm (car ks)) (fixnump (get cm (car ks))) (fx= (get cm (car ks)) (get want (car ks)))))
+         (car ks))
+        (t (s2-first-mismatch (cdr ks) want cm))))
+
+;; True iff every negative probe in `ks` rejected (allow decision 0 or negative status).
+(def- s2-negs-reject-p ((ks (list str)) (cm (map str any))) -> bool
+  (cond ((null ks) t)
+        ((not (fx<= (get cm (car ks)) 0)) nil)
+        (t (s2-negs-reject-p (cdr ks) cm))))
+
+;; Emit one S2 verify assertion `(if (!= expr exp) (return -code))`.
+(def- s2-chk ((expr str) (exp i64) (code i64)) -> str
+  (cat "      (if (!= " expr " " (str exp) ") (return " (str (fx- 0 code)) "))\n"))
+
+;; Emit an S2 header-mutation probe: reset header via `hdr`, store `hval` at `hoff`, assert `expr`.
+(def- s2-hdr-case ((hdr str) (hoff i64) (hval i64) (expr str) (exp i64) (code i64)) -> str
+  (cat "      (if (!= (call-leaf " hdr ") 0) (return " (str (fx- 0 code)) "))\n"
+       (if (fx< hoff 0) "" (cat "      (put-u64! " (if (s/starts-with hdr "sn_") "tbl" "ring") " " (str hoff) " " (str hval) ")\n"))
+       (s2-chk expr exp code)))
+
+;; Emit an S2 single-byte AOSLOG1 mutation probe restoring the original fixture byte afterwards.
+(def- s2-byte-case ((fix str) (pos i64) (nv i64) (off i64) (mx i64) (exp i64) (code i64)) -> str
+  (cat "      (put! in " (str pos) " " (str nv) ")\n"
+       (s2-chk (cat "(call-leaf aoslog_frame_verify_s2 in wk " (str off) " " (str mx) ")") exp code)
+       "      (put! in " (str pos) " " (str (byte fix pos)) ")\n"))
+
+;; Shared Typed Alien-S decimal elapsed-nanosecond formatter leaves (as in alienhal_bench.aln).
+(def- s2-fmt-helpers-src () -> str
+  (cat
+    "    (def tp_dec ((out (slice u8 mut)) (end i64) (n i64)) -> i64\n"
+    "      (let ((i i64 end) (x i64 n))\n"
+    "        (while (> i 0)\n"
+    "          (let ((q i64 (shr (umulh x -3689348814741910323) 3)))\n"
+    "            (set! i (- i 1))\n"
+    "            (put! out i (+ 48 (- x (* q 10))))\n"
+    "            (if (= q 0) (return i))\n"
+    "            (set! x q)))\n"
+    "        (return -1)))\n"
+    "    (def tp_fmt ((times (slice u8)) (out (slice u8 mut))) -> i64\n"
+    "      (let* ((sec i64 (- (load-u64 times 16) (load-u64 times 0)))\n"
+    "             (ns i64 (- (load-u64 times 24) (load-u64 times 8)))\n"
+    "             (el i64 (+ (* sec 1000000000) ns))\n"
+    "             (nl i64 (- (len out) 1)))\n"
+    "        (if (< el 0) (return -1))\n"
+    "        (put! out nl 10)\n"
+    "        (return (call-leaf tp_dec out nl el))))\n"))
+
+;; Return Typed Alien-S access and AOSLOG1 frame bench/verify harness leaves with C11 parity constants.
+(def- s2-acc-frame-harness-src ((fix str) (cm (map str any))) -> str
+  (let ((ap (lambda ((i i64) (x i64)) -> str (cat "(call-leaf acc_probe in " (str i) " " (str x) ")"))))
+    (cat
+      "    (def acc_init ((in (slice u8 mut))) -> i64\n"
+      "      (return (if (= (call-leaf os_acc_fs_allowed_s2 in) 1) 0 -1)))\n"
+      "    (def acc_bench ((in (slice u8 mut)) (n i64)) -> i64\n"
+      "      (let ((k i64 0) (acc i64 0))\n"
+      "        (while (< k n)\n"
+      "          (put-u64! in 128 (+ 1 (bit-and k 15)))\n"
+      "          (put-u64! in 328 (+ 100 k))\n"
+      "          (set! acc (+ acc (call-leaf os_acc_fs_allowed_s2 in)))\n"
+      "          (set! k (+ k 1)))\n"
+      "        (put-u64! in 128 1)\n"
+      "        (put-u64! in 328 100)\n"
+      "        (return acc)))\n"
+      "    (def acc_probe ((in (slice u8 mut)) (idx i64) (v i64)) -> i64\n"
+      "      (if (or (< idx 0) (> idx 42)) (return -9))\n"
+      "      (let* ((o i64 (shl idx 3)) (old i64 (load-u64 in o)))\n"
+      "        (put-u64! in o v)\n"
+      "        (let ((r i64 (call-leaf os_acc_fs_allowed_s2 in)))\n"
+      "          (put-u64! in o old)\n"
+      "          (return r))))\n"
+      "    (def acc_verify ((in (slice u8 mut)) (acc i64)) -> i64\n"
+      (s2-chk "acc" (get cm "acc_batch") 1)
+      (s2-chk "(call-leaf os_acc_fs_allowed_s2 in)" (get cm "acc_ok") 2)
+      (s2-chk (funcall ap 0 0) (get cm "acc_denied_cap") 3)
+      (s2-chk (funcall ap 25 4) (get cm "acc_bad_class") 4)
+      (s2-chk (funcall ap 29 62) (get cm "acc_bad_sink") 5)
+      (s2-chk (funcall ap 42 50) (get cm "acc_lease_expired") 6)
+      (s2-chk (funcall ap 4 8) (get cm "acc_boot_mismatch") 7)
+      (s2-chk (funcall ap 23 2) (get cm "acc_scoped_mismatch") 8)
+      (s2-chk (funcall ap 40 2) (get cm "acc_write_ok") 9)
+      (s2-chk (funcall ap 0 1) 1 10)
+      "      (return 0))\n"
+      "    (def fr_init ((wk (slice u8 mut))) -> i64\n"
+      "      (return (call-leaf crc32c_tbl_init_s2 wk)))\n"
+      "    (def fr_bench ((in (slice u8 mut)) (wk (slice u8 mut)) (n i64)) -> i64\n"
+      "      (let ((k i64 0) (acc i64 0))\n"
+      "        (while (< k n)\n"
+      "          (set! acc (+ acc (call-leaf aoslog_frame_verify_s2 in wk 512 4096)))\n"
+      "          (set! k (+ k 1)))\n"
+      "        (return acc)))\n"
+      "    (def fr_verify ((in (slice u8 mut)) (wk (slice u8 mut)) (acc i64)) -> i64\n"
+      (s2-chk "acc" (get cm "fr_batch") 1)
+      (s2-chk "(call-leaf aoslog_frame_verify_s2 in wk 512 4096)" (get cm "fr_ok") 2)
+      (s2-chk "(call-leaf aoslog_frame_verify_s2 in wk 768 4096)" (get cm "fr_pad_ok") 3)
+      (s2-byte-case fix 512 (fxxor (byte fix 512) 1) 512 4096 (get cm "fr_bad_magic") 4)
+      (s2-byte-case fix 545 (fxxor (byte fix 545) 1) 512 4096 (get cm "fr_bad_crc") 5)
+      (s2-byte-case fix 516 2 512 4096 (get cm "fr_bad_ver") 6)
+      (s2-byte-case fix 517 7 512 4096 (get cm "fr_bad_type") 7)
+      (s2-byte-case fix 527 1 512 4096 (get cm "fr_seq_52") 8)
+      (s2-byte-case fix 800 1 768 4096 (get cm "fr_pad_dirty") 9)
+      (s2-byte-case fix 537 31 512 1048576 (get cm "fr_plen_trunc") 10)
+      (s2-chk "(call-leaf aoslog_frame_verify_s2 in wk 8161 4096)" (get cm "fr_oob_off") 11)
+      (s2-chk "(call-leaf aoslog_frame_verify_s2 in wk -1 4096)" (get cm "fr_neg_off") 12)
+      (s2-chk "(call-leaf aoslog_frame_verify_s2 in wk 512 127)" (get cm "fr_plen_quota") 13)
+      (s2-chk "(call-leaf crc32c_s2 wk in 2112 9)" (get cm "crc_check") 14)
+      (s2-chk "(call-leaf aoslog_frame_verify_s2 in wk 512 4096)" (get cm "fr_ok") 15)
+      "      (return 0))\n")))
+
+;; Return Typed Alien-S hot log append/read and snapshot pin bench/verify harness leaves.
+(def- s2-log-snap-harness-src ((cm (map str any))) -> str
+  (let ((apc "(call-leaf hot_log_append_s2 ring in 1024 128)")
+        (rdc (lambda ((s i64) (m i64)) -> str (cat "(call-leaf hot_log_read_4k_s2 ring out " (str s) " " (str m) ")")))
+        (snc "(call-leaf cow_snapshot_pin_s2 tbl in 2048 5)"))
+    (cat
+      "    (def ap_hdr ((ring (slice u8 mut)) (base i64)) -> i64\n"
+      "      (put-u64! ring 0 0) (put-u64! ring 8 4096) (put-u64! ring 16 base) (put-u64! ring 24 1048576)\n"
+      "      (put-u64! ring 32 0) (put-u64! ring 40 0) (put-u64! ring 48 0) (put-u64! ring 56 0)\n"
+      "      (return 0))\n"
+      "    (def ap_init ((ring (slice u8 mut))) -> i64\n"
+      "      (return (call-leaf ap_hdr ring 8192)))\n"
+      "    (def ap_bench ((ring (slice u8 mut)) (in (slice u8 mut)) (n i64)) -> i64\n"
+      "      (if (!= (call-leaf ap_hdr ring 8192) 0) (return -1))\n"
+      "      (let ((k i64 0) (j i64 0) (acc i64 0))\n"
+      "        (while (< k n)\n"
+      "          (if (= j 20) (progn (put-u64! ring 0 0) (set! j 0)))\n"
+      "          (let ((r i64 (call-leaf hot_log_append_s2 ring in 1024 128)))\n"
+      "            (if (< r 0) (return -1))\n"
+      "            (set! acc (+ acc r)))\n"
+      "          (set! j (+ j 1))\n"
+      "          (set! k (+ k 1)))\n"
+      "        (return acc)))\n"
+      "    (def ap_verify ((ring (slice u8 mut)) (in (slice u8 mut)) (acc i64)) -> i64\n"
+      (s2-chk "acc" (get cm "ap_batch") 1)
+      (s2-hdr-case "ap_hdr ring 8192" -1 0 apc (get cm "ap_ok") 2)
+      "      (if (or (!= (load-u32 ring 64) 128) (!= (load-u64 ring 0) 132) (!= (load-u64 ring 32) 1)) (return -3))\n"
+      "      (let ((i i64 0))\n"
+      "        (while (< i 128)\n"
+      "          (if (!= (at ring (+ 68 i)) (at in (+ 1024 i))) (return -4))\n"
+      "          (set! i (+ i 1))))\n"
+      (s2-hdr-case "ap_hdr ring 8192" 24 12287 apc (get cm "ap_quota") 5)
+      (s2-hdr-case "ap_hdr ring 8192" 0 4000 apc (get cm "ap_full") 6)
+      (s2-hdr-case "ap_hdr ring 8192" -1 0 "(call-leaf hot_log_append_s2 ring in 1024 4093)" (get cm "ap_big") 7)
+      (s2-hdr-case "ap_hdr ring 8192" -1 0 "(call-leaf hot_log_append_s2 ring in 1024 0)" (get cm "ap_zero") 8)
+      (s2-hdr-case "ap_hdr ring 8192" -1 0 "(call-leaf hot_log_append_s2 ring in 8100 128)" (get cm "ap_src_oob") 9)
+      (s2-hdr-case "ap_hdr ring 8192" -1 0 "(call-leaf hot_log_append_s2 ring in -1 128)" (get cm "ap_neg_eoff") 10)
+      (s2-hdr-case "ap_hdr ring 8192" 0 4097 apc (get cm "ap_bad_used") 11)
+      (s2-hdr-case "ap_hdr ring 8192" 8 3000 apc (get cm "ap_bad_cap") 12)
+      (s2-hdr-case "ap_hdr ring 8192" 8 1048576 apc (get cm "ap_cap_big") 13)
+      "      (return 0))\n"
+      "    (def rd_init ((ring (slice u8 mut)) (in (slice u8 mut))) -> i64\n"
+      "      (if (!= (call-leaf ap_hdr ring 0) 0) (return -1))\n"
+      "      (let ((i i64 0))\n"
+      "        (while (< i 32)\n"
+      "          (if (< (call-leaf hot_log_append_s2 ring in 1152 124) 0) (return -2))\n"
+      "          (set! i (+ i 1))))\n"
+      "      (if (!= (load-u64 ring 0) 4096) (return -3))\n"
+      "      (let ((p i64 0))\n"
+      "        (while (< p 4096)\n"
+      "          (if (!= (load-u64 ring (+ 64 p)) (load-u64 in (+ 4096 p))) (return -4))\n"
+      "          (set! p (+ p 8))))\n"
+      "      (return 0))\n"
+      "    (def rd_bench ((ring (slice u8 mut)) (out (slice u8 mut)) (n i64)) -> i64\n"
+      "      (let ((k i64 0) (acc i64 0))\n"
+      "        (while (< k n)\n"
+      "          (let ((r i64 (call-leaf hot_log_read_4k_s2 ring out 0 4096)))\n"
+      "            (if (< r 0) (return -1))\n"
+      "            (set! acc (+ acc (+ r (bit-and (load-u64 out 0) 4294967295)))))\n"
+      "          (set! k (+ k 1)))\n"
+      "        (return acc)))\n"
+      "    (def rd_verify ((ring (slice u8 mut)) (out (slice u8 mut)) (acc i64)) -> i64\n"
+      (s2-chk "acc" (get cm "rd_batch") 1)
+      (s2-chk (funcall rdc 0 4096) (get cm "rd_ok") 2)
+      (s2-chk "(bit-and (load-u64 out 0) 4294967295)" (get cm "rd_dig") 3)
+      "      (let ((p i64 0))\n"
+      "        (while (< p 4096)\n"
+      "          (if (!= (load-u64 out (+ 8 p)) (load-u64 ring (+ 64 p))) (return -4))\n"
+      "          (set! p (+ p 8))))\n"
+      (s2-chk (funcall rdc 4000 4096) (get cm "rd_tail") 5)
+      (s2-chk "(bit-and (load-u64 out 0) 4294967295)" (get cm "rd_tail_dig") 6)
+      (s2-chk (funcall rdc 4096 4096) (get cm "rd_end") 7)
+      (s2-chk (funcall rdc 5000 16) (get cm "rd_past") 8)
+      (s2-chk (funcall rdc -1 16) (get cm "rd_neg") 9)
+      (s2-chk (funcall rdc 0 4097) (get cm "rd_max_big") 10)
+      (s2-chk (funcall rdc 0 -1) (get cm "rd_max_neg") 11)
+      "      (put-u64! ring 0 4097)\n"
+      (s2-chk (funcall rdc 0 16) (get cm "rd_bad_used") 12)
+      "      (put-u64! ring 0 4096)\n"
+      (s2-chk (funcall rdc 0 4096) (get cm "rd_ok") 13)
+      "      (return 0))\n"
+      "    (def sn_hdr ((tbl (slice u8 mut))) -> i64\n"
+      "      (put-u64! tbl 0 0) (put-u64! tbl 8 16) (put-u64! tbl 16 5) (put-u64! tbl 24 1)\n"
+      "      (put-u64! tbl 32 0) (put-u64! tbl 40 0) (put-u64! tbl 48 0) (put-u64! tbl 56 0)\n"
+      "      (return 0))\n"
+      "    (def sn_init ((tbl (slice u8 mut))) -> i64\n"
+      "      (return (call-leaf sn_hdr tbl)))\n"
+      "    (def sn_bench ((tbl (slice u8 mut)) (in (slice u8 mut)) (n i64)) -> i64\n"
+      "      (if (!= (call-leaf sn_hdr tbl) 0) (return -1))\n"
+      "      (let ((k i64 0) (acc i64 0))\n"
+      "        (while (< k n)\n"
+      "          (if (= (load-u64 tbl 0) 16) (put-u64! tbl 0 0))\n"
+      "          (let ((r i64 (call-leaf cow_snapshot_pin_s2 tbl in 2048 5)))\n"
+      "            (if (< r 0) (return -1))\n"
+      "            (set! acc (+ acc r)))\n"
+      "          (set! k (+ k 1)))\n"
+      "        (return acc)))\n"
+      "    (def sn_verify ((tbl (slice u8 mut)) (in (slice u8 mut)) (acc i64)) -> i64\n"
+      (s2-chk "acc" (get cm "sn_batch") 1)
+      (s2-hdr-case "sn_hdr tbl" -1 0 snc (get cm "sn_ok") 2)
+      "      (if (or (!= (load-u64 tbl 64) 1) (!= (load-u64 tbl 72) 5) (!= (load-u64 tbl 112) 1)\n"
+      "              (!= (load-u64 tbl 0) 1) (!= (load-u64 tbl 24) 2)\n"
+      "              (!= (load-u64 tbl 80) (load-u64 in 2048)) (!= (load-u64 tbl 88) (load-u64 in 2056))\n"
+      "              (!= (load-u64 tbl 96) (load-u64 in 2064)) (!= (load-u64 tbl 104) (load-u64 in 2072)))\n"
+      "        (return -3))\n"
+      (s2-hdr-case "sn_hdr tbl" -1 0 "(call-leaf cow_snapshot_pin_s2 tbl in 2048 4)" (get cm "sn_stale") 4)
+      (s2-hdr-case "sn_hdr tbl" -1 0 "(call-leaf cow_snapshot_pin_s2 tbl in 2048 0)" (get cm "sn_gen0") 5)
+      (s2-hdr-case "sn_hdr tbl" 0 16 snc (get cm "sn_quota") 6)
+      (s2-hdr-case "sn_hdr tbl" -1 0 "(call-leaf cow_snapshot_pin_s2 tbl in 2560 5)" (get cm "sn_zero_root") 7)
+      (s2-hdr-case "sn_hdr tbl" -1 0 "(call-leaf cow_snapshot_pin_s2 tbl in 8161 5)" (get cm "sn_oob") 8)
+      (s2-hdr-case "sn_hdr tbl" 8 256 snc (get cm "sn_bad_max") 9)
+      (s2-hdr-case "sn_hdr tbl" 24 4503599627370495 snc (get cm "sn_nid_max") 10)
+      "      (return 0))\n")))
+
+;; Byte length of an S2 benchmark ELF data buffer label.
+(def- s2-buf-len ((l str)) -> i64
+  (if (equal l "fs_wk") 16384 8192))
+
+;; Emit x86-64 SysV argument setup for slice labels `ls` followed by scalar `scalar` (an asm operand form).
+(def- s2-asm-args ((ls (list str)) (i i64) (scalar str)) -> str
+  (if (null ls)
+    (if (equal scalar "") "" (cat "(" scalar " " (str (nth i (list 7 2 8))) " "))
+    (let ((r1 (nth i (list 7 2 8))) (r2 (nth i (list 6 1 9))))
+      (cat "(lea-rip " (str r1) " \"" (car ls) "\") (mov-ri " (str r2) " " (str (s2-buf-len (car ls))) ") "
+           (s2-asm-args (cdr ls) (fx+ i 1) scalar)))))
+
+;; Close an optional scalar operand emitted by s2-asm-args.
+(def- s2-asm-call ((ls (list str)) (op str) (val str) (fn str)) -> str
+  (cat "    " (s2-asm-args ls 0 op) (if (equal op "") "" (cat val ") ")) "(call \"" fn "\")\n"))
+
+;; Return the x86-64 _start stub (stdin fixture read, init, untimed warm-up bench, timed bench, verify,
+;; elapsed-ns print); a failed verify exits with status (256 - probe code).
+(def- s2-start-src ((pfx str) (init-ls (list str)) (ls (list str)) (n i64)) -> str
+  (cat
+    "(def xa-afs-start-" pfx " ()\n"
+    "  (reverse (xa-asm nil\n"
+    "    (label \"_start\") (mov-ri 12 0)\n"
+    "    (label \"afs_rd\")\n"
+    "    (mov-ri 7 0) (lea-rip 6 \"fs_in\") (add-rr 6 12) (mov-ri 2 8192) (sub-rr 2 12)\n"
+    "    (mov-ri 0 0) (syscall)\n"
+    "    (cmp-ri 0 0) (jcc \"l\" \"afs_io\") (jcc \"e\" \"afs_rd_done\")\n"
+    "    (add-rr 12 0) (cmp-ri 12 8192) (jcc \"l\" \"afs_rd\")\n"
+    "    (label \"afs_rd_done\") (cmp-ri 12 8192) (jcc \"ne\" \"afs_io\")\n"
+    (s2-asm-call init-ls "" "" (cat pfx "_init"))
+    "    (cmp-ri 0 0) (jcc \"l\" \"afs_fail\")\n"
+    (s2-asm-call ls "mov-ri" (str n) (cat pfx "_bench"))
+    "    (cmp-ri 0 0) (jcc \"l\" \"afs_fail\")\n"
+    "    (lea-rip 6 \"tp_t0\") (call \"tp_now\")\n"
+    (s2-asm-call ls "mov-ri" (str n) (cat pfx "_bench"))
+    "    (mov-rr 13 0)\n"
+    "    (lea-rip 6 \"tp_t1\") (call \"tp_now\")\n"
+    (s2-asm-call ls "mov-rr" "13" (cat pfx "_verify"))
+    "    (cmp-ri 0 0) (jcc \"l\" \"afs_fail\")\n"
+    "    (lea-rip 7 \"tp_t0\") (mov-ri 6 32) (lea-rip 2 \"tp_out\") (mov-ri 1 32) (call \"tp_fmt\")\n"
+    "    (cmp-ri 0 0) (jcc \"l\" \"afs_io\")\n"
+    "    (lea-rip 6 \"tp_out\") (add-rr 6 0) (mov-ri 2 32) (sub-rr 2 0)\n"
+    "    (mov-ri 7 1) (mov-ri 0 1) (syscall)\n"
+    "    (mov-ri 7 0) (jmp \"afs_exit\")\n"
+    "    (label \"afs_fail\") (mov-rr 7 0) (jmp \"afs_exit\")\n"
+    "    (label \"afs_io\") (mov-ri 7 3)\n"
+    "    (label \"afs_exit\") (mov-ri 0 60) (syscall)\n"
+    "    (label \"tp_now\") (mov-ri 7 1) (mov-ri 0 228) (syscall) (ret))))\n"))
+
+;; Return the complete S2 emitter source: leaf module + harness, 5 _start stubs, ELF and MIR emitters.
+(def- s2-emitter-src ((fix str) (cm (map str any))) -> str
+  (let ((it (s2-iters)))
+    (cat
+      "(def xa-afs-s2-src ()\n"
+      "  (append '" (s2/afs-s2-forms) "\n"
+      "  '(" (s2-acc-frame-harness-src fix cm) (s2-log-snap-harness-src cm) (s2-fmt-helpers-src) ")))\n"
+      (s2-start-src "acc" (list "fs_in") (list "fs_in") (get it "acc"))
+      (s2-start-src "fr" (list "fs_wk") (list "fs_in" "fs_wk") (get it "frame"))
+      (s2-start-src "ap" (list "fs_wk") (list "fs_wk" "fs_in") (get it "append"))
+      (s2-start-src "rd" (list "fs_wk" "fs_in") (list "fs_wk" "fs_out") (get it "read"))
+      (s2-start-src "sn" (list "fs_wk") (list "fs_wk" "fs_in") (get it "snap"))
+      "(def xa-afs-emit-one (start out) !fs-rw\n"
+      "  (let* ((rs (xa-air-rt-s-expand-mod (xa-afs-s2-src)))\n"
+      "         (m (xa-os-s-lower-and-verify rs \"x86-64\"))\n"
+      "         (opt (xa-air-opt-l-mod m))\n"
+      "         (labels (xa-os-s-build-labels rs (map)))\n"
+      "         (data '((0 \"fs_in\") (49 8192) (0 \"fs_wk\") (49 16384) (0 \"fs_out\") (49 8192)\n"
+      "                 (0 \"tp_t0\") (49 16) (0 \"tp_t1\") (49 16) (0 \"tp_out\") (49 32))))\n"
+      "    (if (xa-air-err-p opt) (error (cdr opt))\n"
+      "      (xa-os-s-emit-elf \"x86-64\" (cdr opt) labels start nil data out))))\n"
+      "(def xa-afs-emit-all (dir) !fs-rw\n"
+      "  (xa-afs-emit-one (xa-afs-start-acc) (cat dir \"/afs_acc_s2\"))\n"
+      "  (xa-afs-emit-one (xa-afs-start-fr) (cat dir \"/afs_fr_s2\"))\n"
+      "  (xa-afs-emit-one (xa-afs-start-ap) (cat dir \"/afs_ap_s2\"))\n"
+      "  (xa-afs-emit-one (xa-afs-start-rd) (cat dir \"/afs_rd_s2\"))\n"
+      "  (xa-afs-emit-one (xa-afs-start-sn) (cat dir \"/afs_sn_s2\"))\n"
+      "  (xa-os-s-dump-target-mirs '" (s2/afs-s2-forms) " (cat dir \"/afs_leaves\"))\n"
+      "  \"ok\")\n")))
+
+;; Leaf result keys, S2 ELF basenames and iteration keys, in reporting order.
+(def- s2-leaf-specs () -> (list (vec str))
+  (list (vec "os_acc_fs_allowed" "afs_acc_s2" "acc") (vec "aoslog_frame_verify" "afs_fr_s2" "frame")
+        (vec "hot_log_append" "afs_ap_s2" "append") (vec "hot_log_read_4k" "afs_rd_s2" "read")
+        (vec "cow_snapshot_pin" "afs_sn_s2" "snap")))
+
+;; Run alien-ir-verify --strict-unpriv on one MIR dump; return its routine count or -1 unless it passes.
+(def- s2-mir-verify ((path str)) -> i64 !exec
+  (let* ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--strict-unpriv" "--air-file" path) ""))
+         (out (cat (at r 1) (at r 2)))
+         (want (cat " mir_fns=" (str (len (s2/afs-s2-leaf-names))) " ")))
+    (if (and (fx= (at r 0) 0) (s/contains out "IR-VERIFY PASS") (s/contains out want))
+      (len (s2/afs-s2-leaf-names))
+      -1)))
+
+;; Run every S2 ELF once on `fix`; return "" or the first failing ELF with its exit status.
+(def- s2-run-all-once ((tdir str) (specs (list (vec str))) (fix str)) -> str !exec
+  (if (null specs) ""
+    (let* ((elf (sh/path-join tdir (at (car specs) 1)))
+           (r (sh/exec-cmd (list elf) fix)))
+      (if (and (fx= (at r 0) 0) (fixnump (string-to-number (s/trim (at r 1)))))
+        (s2-run-all-once tdir (cdr specs) fix)
+        (cat (at (car specs) 1) " exit=" (str (at r 0)) " (verify probe " (str (fx- 256 (at r 0))) ")")))))
+
+;; True iff S2 ELF `elf` in `tdir` exits non-zero on stdin fixture `raw`.
+(def- s2-elf-rejects-p ((tdir str) (elf str) (raw str)) -> bool !exec
+  (not (fx= (at (sh/exec-cmd (list (sh/path-join tdir elf)) raw) 0) 0)))
+
+;; True iff each S2 ELF fails closed on a tampered fixture (inactive cap, flipped CRC-covered payload
+;; byte, corrupted hot segment byte, all-zero snapshot root), proving its in-leaf checks are live.
+(def- s2-tamper-rejects-p ((tdir str) (fix str)) -> bool !exec
+  (and (s2-elf-rejects-p tdir "afs_acc_s2" (set-byte fix 0 0))
+       (s2-elf-rejects-p tdir "afs_fr_s2" (set-byte fix 545 (fxxor (byte fix 545) 1)))
+       (s2-elf-rejects-p tdir "afs_rd_s2" (set-byte fix 4100 (fxxor (byte fix 4100) 1)))
+       (s2-elf-rejects-p tdir "afs_sn_s2" (cat (sub fix 0 2048) (cat (s/repeat (bytes-byte 0) 32) (sub fix 2080 (len fix)))))))
+
+;; Build the C11 baseline, check Alien vs C11 parity, emit S2 ELFs + MIR, verify --strict-unpriv and
+;; run every S2 ELF's in-leaf parity/negative probes. Returns a gate map ("err" is "" on success).
+(def- s2-live-gate ((tdir str)) -> (map str any) (!io !fs !fs-ro !exec)
+  (let* ((fix (s2-fixture))
+         (fix-path (sh/path-join tdir "afs_s2_fixture.bin"))
+         (_ (write-file fix-path fix))
+         (gcc (sh/which "gcc"))
+         (cbin (sh/path-join tdir "alienfs_c_ref"))
+         (cc (if (null gcc)
+               (vec 127 "" "gcc not found")
+               (sh/exec-cmd (list "gcc" "-O3" "-std=c11" "-fno-ipa-cp" "-fno-ipa-sra" "-Wall" "-Wextra" "-Werror"
+                                  "bench/alien_os/alienfs_c_ref.c" "-o" cbin) "")))
+         (cr (if (fx= (at cc 0) 0) (sh/exec-cmd (list cbin "--fixture" fix-path "--parity") "") cc))
+         (cp (if (fx= (at cr 0) 0) (json/parse (s/trim (at cr 1))) (cons nil nil)))
+         (cm (if (car cp) (cdr cp) (map)))
+         (want (s2-alien-expect fix))
+         (it (get-or cm "iters" (map)))
+         (iters-ok (and (mapp it) (fx= (len (map-keys it)) 5)
+                        (fx= (get it "acc") (get (s2-iters) "acc")) (fx= (get it "frame") (get (s2-iters) "frame"))
+                        (fx= (get it "append") (get (s2-iters) "append")) (fx= (get it "read") (get (s2-iters) "read"))
+                        (fx= (get it "snap") (get (s2-iters) "snap"))))
+         (mm (if (car cp) (s2-first-mismatch (map-keys want) want cm) "parse"))
+         (dig-ok (and (fixnump (get-or cm "rd_dig" nil)) (fixnump (get-or cm "rd_tail_dig" nil))
+                      (fx= (get-or cm "rd_batch" -1) (fx* (get (s2-iters) "read") (fx+ 4096 (get-or cm "rd_dig" 0))))))
+         (c-err (cond ((not (fx= (at cr 0) 0)) (cat "C11 baseline build/parity failed: " (s/trim (at cr 2))))
+                      ((not iters-ok) "C11 iteration counts differ from s2-iters")
+                      ((not (equal mm "")) (cat "Alien vs C11 parity mismatch at " mm ": alien="
+                                                 (str (get-or want mm 0)) " c11=" (str (get-or cm mm "missing"))))
+                      ((not dig-ok) "C11 read digest/batch inconsistency")
+                      ((not (s2-negs-reject-p (s2-neg-keys) cm)) "a C11 negative probe was accepted")
+                      (t "")))
+         (src (sh/path-join tdir "afs_s2_emit.aln"))
+         (emit (sh/path-join tdir "afs_s2_emitter"))
+         (_w (if (equal c-err "")
+               (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                                   (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                                   (s2-emitter-src fix cm) "\n")))
+               nil))
+         (c1 (if (equal c-err "")
+               (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                                  "--aln-file-arg" src "--out-elf" emit) "")
+               (vec 1 "" c-err)))
+         (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (list emit "--call" "xa-afs-emit-all" "--args" (str (list tdir))) "") c1))
+         (s2-err (if (fx= (at c2 0) 0) "" (cat "S2 emitter failed: " (s/trim (cat (at c2 1) (at c2 2))))))
+         (mx (if (equal s2-err "") (s2-mir-verify (sh/path-join tdir "afs_leaves_x64.mir")) -1))
+         (ma (if (equal s2-err "") (s2-mir-verify (sh/path-join tdir "afs_leaves_a64.mir")) -1))
+         (unchecked (if (s/contains (s2/afs-s2-forms) "unchecked") 1 0))
+         (run-err (if (equal s2-err "") (s2-run-all-once tdir (s2-leaf-specs) fix) s2-err))
+         (err (cond ((not (equal c-err "")) c-err)
+                    ((not (equal s2-err "")) s2-err)
+                    ((or (fx< mx 0) (fx< ma 0)) "alien-ir-verify --strict-unpriv rejected the S2 leaf MIR")
+                    ((not (fx= unchecked 0)) "S2 leaves use unchecked access")
+                    ((not (equal run-err "")) (cat "S2 in-leaf parity/negative probe failed: " run-err))
+                    ((not (s2-tamper-rejects-p tdir fix)) "an S2 ELF accepted a tampered fixture")
+                    (t ""))))
+    (map "err" err "fix" fix "cbin" cbin "fix_path" fix-path "cm" cm
+         "mir_x64" mx "mir_a64" ma "unchecked" unchecked
+         "probes" (len (map-keys want)) "neg_probes" (len (s2-neg-keys)))))
+
+;; Prepend `k` S2 ELF per-op samples (elapsed ns / iters) to `acc`.
+(def- s2-elf-samples ((elf str) (fix str) (k i64) (n i64) (acc (list f64))) -> (list f64) !exec
+  (if (fx<= k 0) acc
+    (let* ((r (sh/exec-cmd (list elf) fix))
+           (el (if (fx= (at r 0) 0) (string-to-number (s/trim (at r 1))) -1)))
+      (if (not (and (fixnump el) (fx> el 0)))
+        (error (cat "S2 leaf ELF failed (" elf "): exit " (str (at r 0))))
+        (s2-elf-samples elf fix (fx- k 1) n (cons (f64/ (f64 el) (f64 n)) acc))))))
+
+;; Append parsed JSON f64 samples `v` to `acc`.
+(def- json-f64s ((v any) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (len v)) acc (json-f64s v (fx+ i 1) (cons (f64 (at v i)) acc))))
+
+;; Prepend 4 fresh-process S2 samples of every leaf in `specs` to `st`.
+(def- s2-round-s2 ((specs (list (vec str))) (tdir str) (fix str) (st (map str (list f64)))) -> (map str (list f64)) !exec
+  (if (null specs) st
+    (let* ((sp (car specs)) (k (cat "s2_" (at sp 0))))
+      (s2-round-s2 (cdr specs) tdir fix
+        (put st k (s2-elf-samples (sh/path-join tdir (at sp 1)) fix 4 (get (s2-iters) (at sp 2)) (get-or st k nil)))))))
+
+;; Prepend the C11 raw samples of every leaf in `specs` (from parsed bench JSON `cm`) to `st`.
+(def- s2-round-c ((specs (list (vec str))) (cm (map str any)) (st (map str (list f64)))) -> (map str (list f64))
+  (if (null specs) st
+    (let ((k (cat "c_" (at (car specs) 0))))
+      (s2-round-c (cdr specs) cm (put st k (json-f64s (get cm (at (car specs) 0)) 0 (get-or st k nil)))))))
+
+;; Run `r` interleaved rounds (4 runs of every S2 ELF, then 4 C11 samples per leaf) into `st`.
+(def- s2-rounds ((r i64) (gate (map str any)) (tdir str) (st (map str (list f64)))) -> (map str (list f64)) !exec
+  (if (fx<= r 0) st
+    (let* ((st1 (s2-round-s2 (s2-leaf-specs) tdir (get gate "fix") st))
+           (cr (sh/exec-cmd (list (get gate "cbin") "--fixture" (get gate "fix_path") "--samples" "4" "--raw") ""))
+           (cp (if (fx= (at cr 0) 0) (json/parse (s/trim (at cr 1))) (error (cat "C11 bench failed: " (at cr 2)))))
+           (cm (if (car cp) (cdr cp) (error "C11 bench JSON parse failed"))))
+      (s2-rounds (fx- r 1) gate tdir (s2-round-c (s2-leaf-specs) cm st1)))))
+
+;; Build one leaf's S2 vs C11 result map from raw samples.
+(def- s2-leaf-result ((sp (vec str)) (st (map str (list f64)))) -> (map str any)
+  (let* ((ss (sort-f64 (get st (cat "s2_" (at sp 0)))))
+         (cs (sort-f64 (get st (cat "c_" (at sp 0)))))
+         (s50 (round2 (pct-f64 ss 50 100))) (c50 (round2 (pct-f64 cs 50 100))))
+    (map "iters" (get (s2-iters) (at sp 2)) "samples" (len ss)
+         "s2_ns" (map "p50" s50 "p99" (round2 (pct-f64 ss 99 100)))
+         "c11_o3_ns" (map "p50" c50 "p99" (round2 (pct-f64 cs 99 100)))
+         "s2_over_c11_p50" (round2 (f64/ s50 (if (f64> c50 0.0) c50 1.0)))
+         "s2_le_1x_c11" (jbool (not (f64> s50 c50))))))
+
+;; Collect per-leaf result maps for `specs` into `m`.
+(def- s2-leaf-results ((specs (list (vec str))) (st (map str (list f64))) (m (map str any))) -> (map str any)
+  (if (null specs) m
+    (s2-leaf-results (cdr specs) st (put m (at (car specs) 0) (s2-leaf-result (car specs) st)))))
+
+;; Run the live gate plus 6 interleaved timing rounds and return the `s2_vs_c11_o3` JSON section.
+(def- run-s2-vs-c11 () -> (map str any) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alienfs_s2_"
+    (lambda ((tdir str)) -> (map str any)
+      (let* ((gate (s2-live-gate tdir))
+             (_ (if (equal (get gate "err") "") t (error (cat "alienfs_bench S2 gate: " (get gate "err")))))
+             (_w (s2-rounds 1 gate tdir (map)))
+             (st (s2-rounds 6 gate tdir (map)))
+             (leaves (s2-leaf-results (s2-leaf-specs) st (map))))
+        (map "schema" "alienfs-s2-vs-c11-v1"
+             "s2_source" "bench/alien_os/alienfs_s2_leaves.aln"
+             "c_source" "bench/alien_os/alienfs_c_ref.c"
+             "c_compiler" "gcc" "c_flags" "-O3 -std=c11 -fno-ipa-cp -fno-ipa-sra (noipa leaves)"
+             "target" "x86-64" "percentile_formula" "idx=(n-1)*num/den"
+             "method" "per-op ns = timed batch / iters after one untimed warm-up batch; 6 rounds x 4 fresh S2 ELF runs interleaved with 4 C11 samples; identical 8,192 B lib-encoded fixture"
+             "mir_strict_unpriv" (map "pass" (jbool t) "x86_64_fns" (get gate "mir_x64")
+                                      "aarch64_fns" (get gate "mir_a64") "unchecked_ops" (get gate "unchecked"))
+             "parity" (map "probes" (get gate "probes") "negative_probes" (get gate "neg_probes")
+                           "c11_matches_alien" (jbool t) "s2_matches_c11" (jbool t)
+                           "tampered_fixture_rejects" (jbool t))
+             "leaves" leaves)))))
+
+;; Print one `S2 vs C11 -O3` summary line per leaf in `specs`.
+(def- print-s2-summary ((lv (map str any)) (specs (list (vec str)))) -> i64 !io
+  (if (null specs) 0
+    (let* ((k (at (car specs) 0)) (m (get lv k)))
+      (print (cat "S2 " k " | S2 p50/p99=" (fmt2 (num-f64 (get (get m "s2_ns") "p50"))) "/"
+                  (fmt2 (num-f64 (get (get m "s2_ns") "p99"))) " ns | C11 -O3 p50/p99="
+                  (fmt2 (num-f64 (get (get m "c11_o3_ns") "p50"))) "/" (fmt2 (num-f64 (get (get m "c11_o3_ns") "p99")))
+                  " ns | S2/C11=" (fmt2 (num-f64 (get m "s2_over_c11_p50"))) "x"))
+      (print-s2-summary lv (cdr specs)))))
+
 ;; Run the full live suite (Native -O2 ELF, Wasm32 Node v24, embedded + T3-Wasm footprint JSON, SVGs).
 (def- run-master () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((node-bin (let ((nb (sh/which "node")))
@@ -873,13 +1537,15 @@
          (fp1 (annotate-fp-tier (annotate-fp-tier (annotate-fp-tier fp0 "t0" 12288 16384) "t1" 131072 98304)
                                 "t1_enc" 393216 393216))
          (fp-m (put fp1 "t3_wasm" (get ext "t3_wasm")))
+         (s2-m (run-s2-vs-c11))
          (res-m (map "schema" "alienfs-bench-v1"
                      "native_x86_64_o2" (get nat-wrap "native_x86_64_o2")
                      "wasm32_node" wasm-m
                      "embedded_cortex_m33" (map "status" "skipped"
                                                 "reason" "Cortex-M33 hardware unavailable on hosted x86-64 runner")
                      "durability_wear" (get nat-wrap "durability_wear")
-                     "footprint" fp-m))
+                     "footprint" fp-m
+                     "s2_vs_c11_o3" s2-m))
          (n-ops (get (get res-m "native_x86_64_o2") "ops"))
          (w-ops (get wasm-m "ops")))
     (write-file "bench/alien_os/alienfs_results.json" (cat (json/stringify res-m) "\n"))
@@ -895,6 +1561,7 @@
     (print-op-summary "op8_snapshot_10obj   " "op8_snapshot_10obj" n-ops w-ops)
     (print-op-summary "op8_snapshot_100obj  " "op8_snapshot_100obj" n-ops w-ops)
     (print-op-summary "op9_replay_100x1k    " "op9_replay_100x1k" n-ops w-ops)
+    (print-s2-summary (get s2-m "leaves") (s2-leaf-specs))
     (print "[SKIP] cortex_m33: Cortex-M33 hardware unavailable on hosted x86-64 runner")
     (print (cat "FOOTPRINT wasm_gz_delta: T0=+" (fmt-kib0 (fp-gz-delta fp-m "t0"))
                 " KiB | T1=+" (fmt-kib0 (fp-gz-delta fp-m "t1"))

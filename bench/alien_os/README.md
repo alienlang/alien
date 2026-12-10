@@ -9,7 +9,7 @@
 
 In the [charted run](#w12-4-layer-0-leaf-tightening-and-refreshed-snapshot), **Alien ACR beat Go channels** on IPC round-trip latency and four-worker throughput. Linux pipes, `fork`/`waitpid`, and Node Workers measure different IPC or isolation layers, not interchangeable implementations. The [pinned W9-2 rerun](#w9-2-layer-0-and-sdk-rerun) found that Alien-S retired fewer x86-64 instructions than GCC `-O3` on all three Layer-0 primitives. The [W9-4 rerun](#w9-4-sdk-crash-cleanup-and-capslot-profile) cut SDK recovery time on native and Wasm32; those improvements appear in the later refreshed snapshot.
 
-[Raw timings and tool versions for the chart](results.json) · [Bare-Metal `/dev/kvm` Ring-0 Suite](kvm/README.md) · [K4 1,000-Domain Density, RPC & Fault-Storm Suite](density/README.md) · [AlienOS design](../../docs/ALIEN-OS-DESIGN.md) · [App SDK](../../docs/ALIEN-OS-API.md)
+[Raw timings and tool versions for the chart](results.json) | [Bare-Metal `/dev/kvm` Ring-0 Suite](kvm/README.md) | [K4 1,000-Domain Density, RPC & Fault-Storm Suite](density/README.md) | [AlienOS design](../../docs/ALIEN-OS-DESIGN.md) | [App SDK](../../docs/ALIEN-OS-API.md)
 
 In the [equal-width ACR/Go matrix](density/README.md#equal-width-pinned-rerun) (CPUs 72 / 72-75 on the 192-CPU AMD EPYC-Genoa host; `/proc/loadavg` read `31.10 34.18 40.93` before and after because the 220-sample run completed within one 5-second Linux `LOAD_FREQ` tick), even the smaller Go profile on each row used **1.87x to 3.55x as much READY PSS** as compact ACR (`Go default` `5,084` to `5,392 KiB`, `Go GOGC=off` `5,080` to `5,396 KiB`, vs compact ACR `1,432` to `2,876 KiB`), and compact ACR led the fastest Go profile on READY launch on 3 of 4 workloads (**1.08x to 1.41x**) while matching it on 4-worker matched handoffs (**1.399 ms** vs **1.380 ms** `Go GOGC=off` / **1.392 ms** `Go default`). Hot ACR clearly beat the fastest Go profile with disjoint IQRs on both 1-worker sweep workloads (**0.302 ms** IQR `[0.268..0.307]` vs **0.417 ms** `[0.404..0.426]` `Go default` / **0.420 ms** `GOGC=off` on 1-worker full batch, **1.38x**; **0.295 ms** IQR `[0.285..0.331]` vs **0.412 ms** `[0.410..0.443]` / **0.422 ms** on 1-worker matched handoff, **1.40x**), and led on median with overlapping IQRs on 4-worker matched handoff under host load ~31 (**0.266 ms** IQR `[0.239..0.491]` vs **0.383 ms** `[0.358..0.399]` `GOGC=off` / **0.390 ms** `[0.332..0.415]` `Go default`, **1.44x** median; an earlier capture on the same CPUs showed parity). Go still led the 4-worker full-batch sweep (**0.531 ms** `Go default` / **0.556 ms** `GOGC=off` vs **0.797 ms** default ACR / **0.804 ms** hot ACR, `1.50x`/`1.51x` slower; code-inspection hypothesis: `runq_len >= 64` per-message peer handoff in `src/xa_acr_runtime_sched.aln`). A separate hardware KVM spot-check reached 1,000-domain READY in 25.28 ms vs 142.88 ms for Linux; KVM's measured PSS was higher (24,343 vs 6,776 KiB).
 
@@ -69,20 +69,20 @@ The native SDK took **1.578 ms** in the mixed SDK suite (1.530 ms in a separate 
 On CPU 28, we rotated four arms (old and new Alien-S, old and hardened GCC `-O3`) through 24 rounds of 5,000,000 checked CapSlot operations. Each arm had a discarded warm-up. The VM exposed an AMD EPYC Genoa PMU. Counts below are user-space medians per completed mint/check/revoke cycle.
 
 - **Elapsed ns:**
-  - **Alien-S before → after:** 7.179 → 6.844
-  - **GCC before → after:** 6.855 → 6.852
+  - **Alien-S before -> after:** 7.179 -> 6.844
+  - **GCC before -> after:** 6.855 -> 6.852
 - **User cycles:**
-  - **Alien-S before → after:** 21.047 → 20.047
-  - **GCC before → after:** 20.085 → 20.033
+  - **Alien-S before -> after:** 21.047 -> 20.047
+  - **GCC before -> after:** 20.085 -> 20.033
 - **Retired instructions:**
-  - **Alien-S before → after:** 120 → 118
-  - **GCC before → after:** 145 → 121
+  - **Alien-S before -> after:** 120 -> 118
+  - **GCC before -> after:** 145 -> 121
 - **Retired branches:**
-  - **Alien-S before → after:** 28 → 28
-  - **GCC before → after:** 34 → 24
+  - **Alien-S before -> after:** 28 -> 28
+  - **GCC before -> after:** 34 -> 24
 - **L1 data loads:**
-  - **Alien-S before → after:** 28 → 27
-  - **GCC before → after:** 41 → 37
+  - **Alien-S before -> after:** 28 -> 27
+  - **GCC before -> after:** 41 -> 37
 
 - **What cost cycles.** Disassembly shows that the old Alien-S backedge reloaded the trip count from its stack frame before comparing it to the completed count. The new loop counts down after all three status checks; the decrement produces the branch flags and the original bound is used only at exit. The compiler had already converted the old `sum += allowed` to an increment of one. The new loop saved one load, two instructions, and 4.75% user cycles. The same leaves and operations ran before and after; there is no padding or alignment override.
 - **What did not explain the gap.** Alien-S mint stores and check/revoke loads match at 64 bits for object ID/epoch, 32 bits for rights/slot epoch, and 16 bits for flags. GCC coalesces the slot epoch, kind, and flags into an 8-byte store; its subsequent loads fit inside that store. Branch and L1 data misses were rare. A separate 12-round `perf stat` pass found fewer than 100 non-forwardable store/load conflicts per million operations in every arm, despite millions of successful forwards. The old Alien-S op queue was empty for 3.20 cycles/op vs 1.21 for old GCC; the countdown reduced it to 2.10. This supports a front-end contribution, not a store-width stall. The loop also changes instruction placement, so the measurements do not apportion the gain between the removed dependency and placement.
@@ -156,35 +156,48 @@ Tightened `cap_check` (selecting zero epoch on missing rights so missing rights 
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="alienfs_bench_dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="alienfs_bench_light.svg">
-    <img src="alienfs_bench_light.svg" alt="AlienFS Native and Wasm32 p50 Benchmark" width="390">
+    <img src="alienfs_bench_light.svg" alt="AlienFS Native, Wasm32 and S2 vs C11 p50 Benchmark" width="390">
   </picture>
 </p>
 
-[`alienfs_bench.aln`](alienfs_bench.aln) (`make bench-alienfs`; `--check` gate in `make verify-alienfs`) measures Section 6.2 AlienFS & Proven Access ops ([design targets](../../docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md#62-design-targets-performance-footprint--wear-validated-once-measured-in-afs-5)) in Native `x86-64 -O2` and Wasm32 Node v24 ([`alienfs_bench_wasm.aln`](alienfs_bench_wasm.aln), [`alienfs_bench_wasm.mjs`](alienfs_bench_wasm.mjs)).
+[`alienfs_bench.aln`](alienfs_bench.aln) (`make bench-alienfs`; `--check` gate in `make verify-alienfs`) measures Section 6.2 AlienFS & Proven Access ops ([design targets](../../docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md#62-design-targets-performance-footprint--wear-validated-once-measured-in-afs-5)) in Native `x86-64 -O2` and Wasm32 Node v24 ([`alienfs_bench_wasm.aln`](alienfs_bench_wasm.aln), [`alienfs_bench_wasm.mjs`](alienfs_bench_wasm.mjs)), plus five Typed Alien-S S2 data-plane leaves against identical-validation C11 `-O3` baselines.
 
-Each op runs `100` samples (`per_op` p99 for slower ops; `batch_mean` p99 for sub-microsecond ops) into [`alienfs_results.json`](alienfs_results.json):
+The charted run shared a loaded 192-CPU x86-64 host, so treat small differences as noise. Each op runs `100` samples (`per_op` p99 for slower ops; `batch_mean` p99 for sub-microsecond ops) into [`alienfs_results.json`](alienfs_results.json):
 
 - **Proven Access:**
-  - `os-acc-fs-allowed-core`: **30.84 ns** p50 / `67.97 ns` p99 Native (`x86-64 -O2`), **61.48 ns** p50 / `88.60 ns` p99 Wasm32 (Node v24).
-  - Full typed wrapper + depth-8 `chain-alive`: **281.02 ns** p50 / `367.37 ns` p99 Native, **1.22 us** p50 / `1.34 us` p99 Wasm32.
+  - `os-acc-fs-allowed-core`: **31.40 ns** p50 / `54.62 ns` p99 Native (`x86-64 -O2`), **99.77 ns** p50 / `232.95 ns` p99 Wasm32 (Node v24).
+  - Full typed wrapper + depth-8 `chain-alive`: **249.52 ns** p50 / `393.55 ns` p99 Native, **1.41 us** p50 / `1.85 us` p99 Wasm32.
 - **Hot Verified Storage & Fast Append-Only Logs:**
-  - Cached 4 KiB `BlobRef` read: **165.33 ns** p50 / `199.56 ns` p99 Native (**1.73 us** / `1.88 us` Wasm32).
-  - 128 B hot no-seal `os-fs-log-append`: **775.27 ns** / `1.10 us` Native (**3.57 us** / `4.64 us` Wasm32).
-  - Exact 4,096 B hot `os-fs-log-read-range`: **1.76 us** / `2.57 us` Native (**7.04 us** / `9.77 us` Wasm32).
+  - Cached 4 KiB `BlobRef` read: **170.08 ns** p50 / `240.81 ns` p99 Native (**2.47 us** / `2.87 us` Wasm32).
+  - 128 B hot no-seal `os-fs-log-append`: **412.13 ns** / `702.67 ns` Native (**3.55 us** / `19.10 us` Wasm32).
+  - Exact 4,096 B hot `os-fs-log-read-range`: **375.12 ns** / `635.86 ns` Native (**2.63 us** / `4.00 us` Wasm32).
 - **Cold SHA-256 Read, Inline Put, Snapshot Scaling & Replay (`per_op` p99):**
-  - Cold 4 KiB `BlobRef` + SHA-256: **3.37 us** p50 / `3.66 us` p99 Native (**55.81 us** / `69.97 us` Wasm32).
-  - Inline 1 KiB `put` + SHA-256 + CRC-32C: **117.10 us** / `214.36 us` Native (**388.14 us** / `958.81 us` Wasm32).
-  - `os-fs-snapshot-create`: **219.37 us** (`308.13 us` p99) at 10 objects and **1.19 ms** (`1.37 ms` p99) at 100 objects Native (**928.14 us** and **6.93 ms** Wasm32).
-  - Cold `AOSLOG1` replay (100 x 1 KiB): **16.32 ms** / `20.34 ms` Native (**89.80 ms** / `104.10 ms` Wasm32).
+  - Cold 4 KiB `BlobRef` + SHA-256: **3.50 us** p50 / `4.10 us` p99 Native (**71.05 us** / `95.28 us` Wasm32).
+  - Inline 1 KiB `put` + SHA-256 + CRC-32C: **15.24 us** / `27.65 us` Native (**140.61 us** / `241.43 us` Wasm32).
+  - `os-fs-snapshot-create`: **15.03 us** (`28.06 us` p99) at 10 objects and **28.26 us** (`46.62 us` p99) at 100 objects Native (**68.68 us** and **163.56 us** Wasm32).
+  - Cold `AOSLOG1` replay (100 x 1 KiB): **3.70 ms** / `9.24 ms` Native (**30.25 ms** / `45.83 ms` Wasm32).
+- **Typed Alien-S S2 vs C11 `-O3` data-plane leaves (`s2_vs_c11_o3`, x86-64 ns/op p50):**
+  - Sources: [`alienfs_s2_leaves.aln`](alienfs_s2_leaves.aln) (safe Typed Alien-S, zero unchecked accesses) vs [`alienfs_c_ref.c`](alienfs_c_ref.c) (GCC `-O3 -fno-ipa-cp -fno-ipa-sra`, `noipa` leaves, the same checks and return codes).
+  - Scalar Proven Access check over 43 packed u64 fields: S2 **11.98 ns** vs C11 `10.32 ns` (`1.16x`).
+  - `AOSLOG1` 32 B framing + CRC-32C (slicing-by-8) + payload bounds, 160 B record: S2 **95.67 ns** vs C11 `88.33 ns` (`1.08x`).
+  - 128 B hot log append (u32-le framing, segment-full and Space quota checks): S2 **12.11 ns** vs C11 `9.05 ns` (`1.34x`).
+  - 4,096 B hot log range read + FNV-1a-64 digest: S2 **680.79 ns** vs C11 `682.11 ns` (**1.00x**, matches/beats C11 `-O3`).
+  - O(1) CoW snapshot root pin (generation + slot quota): S2 **4.38 ns** vs C11 `4.49 ns` (**0.98x**, beats C11 `-O3`).
+  - Method: one 8,192 B fixture built with the production `os-fs-encode-record` and `os-fs-frame-log-entry` encoders; every sample times one batch after an untimed warm-up batch; 6 rounds interleave 4 fresh S2 ELF runs with 4 C11 samples per leaf (`24` samples each).
+  - Parity: `56` probes match across pure Alien (`os-acc-fs-allowed-core`, `os-fs-decode-record`, `os-fs-crc32c`), C11 and S2, including `37` negative probes (bad magic, CRC, version, type, 52-bit seq, dirty `0:PAD`, truncated length, OOB and negative offsets, payload/Space quota, segment full, stale generation, slot quota, zero root, denied cap, class, sink, lease and boot).
+  - Tamper gate: the S2 access, frame, read and snapshot ELFs all exit non-zero on a corrupted fixture.
+  - MIR gate: `alien-ir-verify --strict-unpriv` passes all `7/7` S2 routines on x86-64 and on AArch64.
 - **Simulated NOR Flash Durability & Wear:**
-  - Dirty 1 KiB `os-fs-log-flush`: **184.86 us** p50 / `285.84 us` p99 (`per_op`), `1,600 B` physical programmed (`1.56x` write amp including log framing, padding, and dual `AOSB` superblock writes); clean flush `0 B / noop`.
+  - Dirty 1 KiB `os-fs-log-flush`: **75.05 us** p50 / `5.37 ms` p99 (`per_op`, host-load outlier), `1,600 B` physical programmed (`1.56x` write amp including log framing, padding, and dual `AOSB` superblock writes); clean flush `0 B / noop`.
   - Exact 100-commit NOR wear: `64,000 B` programmed and `4` erase cycles (`per_100_commits`).
 - **Deployable Footprint Deltas & Profiles (`alienfs_results.json`):**
-  - `T0`: `+137 KiB` Wasm gz (`+438 KiB` ELF, `153,998 B` `os_*` `.text`, `0` crypto).
-  - `T1`: `+496 KiB` Wasm gz (`+2,066 KiB` ELF, `1,558,679 B` `os_*` `.text`, `0` crypto).
-  - `T1-Enc`: `+1,125 KiB` Wasm gz (`+4,556 KiB` ELF, `2,858,038 B` `os_*` `.text`).
-  - `T3-Wasm` (`examples/alien_os/fs_wasm.aln`): `1,255,982 B` raw / `489,186 B` (`478 KiB`) Wasm gz (`0` Wasm imports); Cortex-M33 hardware checks reported as `skipped` on hosted x86-64.
+  - `T0`: `+34 KiB` Wasm gz (`+442 KiB` ELF, `155,332 B` `os_*` `.text`, `0` crypto).
+  - `T1`: `+282 KiB` Wasm gz (`+2,105 KiB` ELF, `1,595,180 B` `os_*` `.text`, `0` crypto).
+  - `T1-Enc`: `+385 KiB` Wasm gz (`+4,598 KiB` ELF, `2,890,154 B` `os_*` `.text`).
+  - `T3-Wasm` (`examples/alien_os/fs_wasm.aln`): `1,156,622 B` raw / `441,723 B` (`431 KiB`) Wasm gz (`0` Wasm imports); Cortex-M33 hardware checks reported as `skipped` on hosted x86-64.
+- **Backend & compiler attribution:** RAM-log latency ops (`op7`, `op8`, `op9`) run on the 4 KiB page-mapped `make-sparse-ram-backend` (replacing flat full-volume `SimMedia` string copying used on `tier=1` in the initial `afs-5` baseline), while `durability_wear` continues to run on full NOR `SimMedia` (`os-fs-make-nor-backend`). Lower `T0`/`T1`/`T1-Enc` Wasm32 gzip deltas reflect compiler Wasm32 dead-stripping (`#685`) together with replacing the manual CRC-32C table builder with `crc32c-str`.
 - **Open Section 6.2 targets:**
-  - **Met today:** Native scalar `os-acc-fs-allowed-core` (`30.84 ns` vs `< 50 ns`), Native hot 4 KiB `BlobRef` read (`165.33 ns` vs `< 1 us`), Native cold 4 KiB SHA-256 read (`3.37 us` vs `< 15 us`), and all six Wasm32 read/access/log-append paths (`scalar`, `wrapper`, `hot_read`, `log_append`, `log_read_range`, `cold_read`) meet both p50 and p99 targets.
-  - **Open (footprint):** hosted `T0`, `T1`, and `T1-Enc` ELF `.text` and Wasm gz deltas exceed freestanding targets (`<= 16 / 96 / 384 KiB` `.text`, `<= 12 / 128 / 384 KiB` gz) pending bare-metal freestanding `D4d`.
-  - **Open (latency):** Native p50 on depth-8 wrapper (`281.02 ns` vs `< 250 ns`), 128 B hot log append (`775.27 ns` vs `< 500 ns`), and 4,096 B hot log read (`1.76 us` vs `< 1 us`) (all three meet Native p99), plus Native and Wasm32 `put`, `snapshot` (scaling with checkpoint-budget encoding from 10 to 100 objects), and `replay` pending S2/GC optimization.
+  - **Met in this run:** Native p50 and p99 on **8 of 9** operations -- scalar access (`31.40 ns` vs `< 50 ns`), depth-8 wrapper (`249.52 ns` vs `< 250 ns`), hot 4 KiB read (`170.08 ns` vs `< 1 us`), 128 B hot log append (`412.13 ns` vs `< 500 ns`), 4,096 B hot log read (`375.12 ns` vs `< 1 us`), cold 4 KiB SHA-256 read (`3.50 us` vs `< 15 us`), inline 1 KiB `put` (`15.24 us` vs `< 20 us`), and 100 x 1 KiB replay (`3.70 ms` vs `< 5 ms`); all six Wasm32 read/access/log paths meet p50 (`op4` Wasm p99 showed a host-load outlier).
+  - **Open (latency):** Native `snapshot` (`15.03 us` at 10 objects / `28.26 us` at 100 objects vs `< 5 us` pure-Alien target; S2 data-plane `cow_snapshot_pin_s2` runs in `4.38 ns`), plus Wasm32 `put` (`140.61 us` vs `< 120 us`), `snapshot`, and `replay` (`30.25 ms` vs `< 25 ms`).
+  - **Open (footprint):** hosted `T0` (`+34 KiB` gz vs `<= 12 KiB`), `T1` (`+282 KiB` vs `<= 128 KiB`) and `T1-Enc` (`+385 KiB` vs `<= 384 KiB`) Wasm gz deltas and all three `os_*` `.text` deltas exceed freestanding targets pending bare-metal `D4d`.
+  - **Open (S2 vs C11):** `cow_snapshot_pin` (`0.98x`) and `hot_log_read_4k` (`1.00x`) match or beat C11 `-O3`; `aoslog_frame_verify` (`1.08x`), `os_acc_fs_allowed` (`1.16x`) and `hot_log_append` (`1.34x`) remain slightly above `1.00x` due to checked per-word slice bounds in the append copy loop.
