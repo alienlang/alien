@@ -879,6 +879,9 @@
             (if (xa-air-err-p (car lr))
               (xa-air-l-cont (list 'err (cdr (car lr))) kstk (cdr lr))
               (xa-air-l-return (list 'ok (cdr (car lr))) in-tail want-mv kstk (cdr lr)))))
+         ((and (xa-air-l-builtin-sym-p bnm) (equal bnm "ffi-ext-bytes-wrap")
+               (xa-sb-has-p " ?wasm" (xa-air-l-st-fnsigs st)))
+          (xa-air-l-cont (list 'err "ffi-ext-bytes-wrap is not supported on wasm32") kstk st))
          ((xa-air-l-builtin-sym-p bnm)
           ;; A first-class funcall/apply closure needs no `dyn` where indirect calls are already verified pure, exactly
           ;; like a direct (funcall f ...) on an unknown f (xa-air-l-plan-builtin-opts).

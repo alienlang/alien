@@ -1240,7 +1240,8 @@
           (ret v))))
 
     (routine "rt_jit_evacuate_val" ((v val) (lo i64) (hi i64)) -> (val)
-      (call-void "rt_ext_bytes_prescan_no_host" (val->i64 v))
+      (if (!= (call "rt_ext_bytes_prescan_no_host_chk" (val->i64 v)) 0)
+        (ret (nil)))
       (let* ((w i64 (val->i64 v))
              (tg i64 (and w 7)))
         (if (or (== tg 0) (== w 7))
