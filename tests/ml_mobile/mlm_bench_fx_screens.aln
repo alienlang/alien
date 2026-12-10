@@ -11,10 +11,11 @@
   (import sjson :as sj)
   (export run-screens-and-manifest-fixtures)
 
-  ;; Helper: wrap a verdict fixture spec.
+  ;; Helper: wrap a verdict fixture spec with complete models.json pins (BP-04).
   (def- vspec ((ar any) (cr any) (met str)) -> (map str any)
     (fb/m-of (list (cons "kind" "screens") (cons "op" "verdict") (cons "arow" ar) (cons "crow" cr)
-                   (cons "metric" met) (cons "del_qualified" (fb/jt)) (cons "qual_status" "pass"))))
+                   (cons "metric" met) (cons "models" (fb/base-models-pins))
+                   (cons "del_qualified" (fb/jt)) (cons "qual_status" "pass"))))
 
   ;; Build clean matched memory pair (A faster/smaller: 700 MB vs 900 MB, pre_open 100 MB).
   (def- mk-mem-pair ((os str) (bk str) (wm-a str) (rp-a str) (wm-c str) (rp-c str))
@@ -148,13 +149,23 @@
            (s25 (vspec d23a d25c "decode")))
       (list s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19 s20 s21 s22 s23 s24 s25)))
 
-  ;; Build one R1 calibration sample matching row.
+  ;; Build one R1 calibration sample matching row's full Section 3.4 provenance (BP-12).
   (def- mk-r1-sample ((row (map str any)) (rid str) (st str) (en str) (pre str) (post str) (cstate str))
     -> (map str any)
-    (fb/m-of (list (cons "run_id" rid) (cons "engine_sha256" (get row "engine_sha256"))
+    (fb/m-of (list (cons "run_id" rid) (cons "device" (get row "device"))
+                   (cons "os_build" (get (get row "device") "os_build"))
+                   (cons "arm" (get row "arm")) (cons "version" (get row "version"))
+                   (cons "engine_sha256" (get row "engine_sha256"))
                    (cons "runtime_params_sha256" (get row "runtime_params_sha256"))
                    (cons "engine_manifest_verified" (fb/jt))
-                   (cons "artifact_sha256" (get row "artifact_sha256")) (cons "backend" (get row "backend"))
+                   (cons "artifact_sha256" (get row "artifact_sha256"))
+                   (cons "weights_mode" (get row "weights_mode"))
+                   (cons "eff_ctx" (get row "context"))
+                   (cons "eff_threads" (get row "threads"))
+                   (cons "backend" (get row "backend"))
+                   (cons "fallback" (get row "fallback"))
+                   (cons "metal_profile" (get row "metal_profile"))
+                   (cons "workload" (get row "workload"))
                    (cons "shader_cache_state" cstate) (cons "start_ts_ns" st) (cons "end_ts_ns" en)
                    (cons "pre_open_bytes" pre) (cons "post_close_bytes" post))))
 
@@ -210,8 +221,10 @@
            ;; 14: native scratch read of TMPDIR/scale.bin -> REJECT!
            ;; 15: OS-level native read confinement unavailable (os_native_confined=false) -> REJECT!
            (py-ok (fb/m-of (list (cons "flag_I" (fb/jt)) (cons "flag_S" (fb/jt)) (cons "flag_B" (fb/jt))
+                                 (cons "pycache_prefix" "/tmp/run_pycache_0700")
                                  (cons "pycache_prefix_empty" (fb/jt)) (cons "preflight_zero_pyc" (fb/jt))
                                  (cons "sys_path_closed" (fb/jt)) (cons "fresh_empty_scratch_dir" (fb/jt))
+                                 (cons "scratch_dir_mode" "0700")
                                  (cons "scratch_read_detected" (fb/jf)) (cons "os_native_confined" (fb/jt))
                                  (cons "native_unmanifested_read" (fb/jf))
                                  (cons "manifest_paths" (vec "stdlib/encodings/utf_8.py" "venv/mlx_lm/generate.py"))
@@ -224,16 +237,28 @@
                         (vec (fb/m-of (list (cons "kind" "import") (cons "path" "tmp/injected_tok2.py") (cons "exists" (fb/jt)))))))
            (py-scr (put py-ok "scratch_read_detected" (fb/jt)))
            (py-noc (put py-ok "os_native_confined" (fb/jf)))
+           ;; 16..19. BP-12 & BP-16: R1 "n/a" on shader gate row rejected; R1 eff_threads mismatch rejected;
+           ;; Python scratch_dir_mode != 0700 rejected; missing pycache_prefix rejected!
+           (r1-na-bad (put r1-row "r1_empty_samples"
+                           (vec (mk-r1-sample t-emp "r1" "100" "150" "10000" "8000" "n/a")
+                                (at r1-samps 1) (at r1-samps 2) (at r1-samps 3) (at r1-samps 4))))
+           (r1-thr-bad (put r1-row "r1_empty_samples"
+                            (vec (put (at r1-samps 0) "eff_threads" 8)
+                                 (at r1-samps 1) (at r1-samps 2) (at r1-samps 3) (at r1-samps 4))))
+           (py-mode (put py-ok "scratch_dir_mode" "0755"))
+           (py-nopfx (put py-ok "pycache_prefix" ""))
            (s11 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-ok))))
            (s12 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-pyc))))
            (s13 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-dyn))))
            (s14 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-scr))))
-           (s15 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-noc)))))
-      (list s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15)))
+           (s15 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-noc))))
+           (s16 (fb/m-of (list (cons "kind" "screens") (cons "op" "r1") (cons "row" r1-na-bad) (cons "which" "empty"))))
+           (s17 (fb/m-of (list (cons "kind" "screens") (cons "op" "r1") (cons "row" r1-thr-bad) (cons "which" "empty"))))
+           (s18 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-mode))))
+           (s19 (fb/m-of (list (cons "kind" "exec_hash") (cons "op" "python_audit") (cons "doc" py-nopfx)))))
+      (list s0 s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13 s14 s15 s16 s17 s18 s19)))
 
-  ;; Build Batch 3: Extra paging edge cases (16 KiB kernel 32 MiB F_around, Linux 1->0->1 transient refault with
-  ;; pagemap=0 caught unconditionally, simultaneous post_first_pass pagemap eviction, and unmodified comparator
-  ;; internal unmap/remap with zero OS reclaim & unchanged endpoint maps PASSING).
+  ;; Build Batch 3: Extra paging edge cases + BP-06 missing mandatory counter + BP-16 Step 2 manifest check.
   (def- build-extra-paging-specs () -> (list any)
     (let* (;; 0. 16 KiB kernel 32 MiB F_around single-fault mismatched-residency -> C contam -> insufficient!
            (a0 (fb/base-decode-row "p16a" "ampk-cpu" "best" "android15" "cpu" "copy" "offline" 10 100000000 0))
@@ -253,8 +278,18 @@
            (pm2 (mk-mem-pair "linux6" "cpu" "map" "offline" "map" "off"))
            (s2 (vspec (set-mem-tf (car pm2) "post_first_pass" "evicted_weight_pages" (fb/v-rep-str 10 "1")) (cdr pm2) "rss_peak"))
            ;; 3. Comparator internal unmap/remap with zero OS reclaim & unchanged endpoint maps -> PASS (win)!
-           (s3 (vspec (car pm2) (set-mem-tf (cdr pm2) "whole" "minor" (fb/v-rep-int 10 512)) "rss_peak")))
-      (list s0 s1 s2 s3)))
+           (s3 (vspec (car pm2) (set-mem-tf (cdr pm2) "whole" "minor" (fb/v-rep-int 10 512)) "rss_peak"))
+           ;; 4. BP-06: Missing mandatory Linux counter (inblock == null) -> insufficient (never treated as zero!)
+           (c4 (put c1b "timed_faults" (put tf1 "decode" (put (get tf1 "decode") "inblock" (fb/jn)))))
+           (s4 (vspec a1 c4 "decode"))
+           ;; 5. BP-16: Python comparator lacking replayable python_engine_audit (even with engine_manifest_verified=true) -> insufficient!
+           (a5 (fb/base-decode-row "py5a" "ampk-metal" "best" "macos15" "metal" "copy" "offline" 10 100000000 0))
+           (c5 (fb/m-put (del (fb/base-decode-row "py5c" "mlx-lm" "best" "macos15" "metal" "copy" "off" 10 120000000 0)
+                              "python_engine_audit")
+                         (list (cons "paired_ampk_row_id" "py5a") (cons "comparison_class" "system")
+                               (cons "kv_capacity_tokens" 256))))
+           (s5 (vspec a5 c5 "decode")))
+      (list s0 s1 s2 s3 s4 s5)))
 
   ;; Run all Family 4 (paging, memory, shader-cache, R1, ELF/Python manifest) fixtures; returns failure count.
   (def run-screens-and-manifest-fixtures ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
@@ -305,13 +340,19 @@
                      (fx+ (fb/check-true "py-existing-pyc-rej" (not (sj/jget-bool (at sr 12) "ok" t)) "existing pyc accepted")
                           (fx+ (fb/check-true "py-tok2-dyn-rej" (not (sj/jget-bool (at sr 13) "ok" t)) "unmanifested import accepted")
                                (fx+ (fb/check-true "py-scratch-read-rej" (not (sj/jget-bool (at sr 14) "ok" t)) "scratch read accepted")
-                                    (fb/check-true "py-no-confinement-rej" (not (sj/jget-bool (at sr 15) "ok" t)) "unconfined native accepted"))))))
+                                    (fx+ (fb/check-true "py-no-confinement-rej" (not (sj/jget-bool (at sr 15) "ok" t)) "unconfined native accepted")
+                                         (fx+ (fb/check-true "bp12-r1-na-on-shader-rej" (not (sj/jget-bool (at sr 16) "ok" t)) "R1 n/a accepted on shader gate")
+                                              (fx+ (fb/check-true "bp12-r1-threads-rej" (not (sj/jget-bool (at sr 17) "ok" t)) "R1 wrong eff_threads accepted")
+                                                   (fx+ (fb/check-true "bp16-py-mode-0755-rej" (not (sj/jget-bool (at sr 18) "ok" t)) "0755 scratch accepted")
+                                                        (fb/check-true "bp16-py-empty-pfx-rej" (not (sj/jget-bool (at sr 19) "ok" t)) "empty pycache_prefix accepted"))))))))))
            (fe (fx+ (fb/check-eq "warm-android-32mib-rej" (sj/jget-str (at er 0) "verdict" "") "insufficient")
                     (fx+ (fb/check-eq "warm-linux-transient-101-rej" (sj/jget-str (at er 1) "verdict" "") "insufficient")
                          (fx+ (fb/check-eq "mem-pagemap-evict-rej" (sj/jget-str (at er 2) "verdict" "") "insufficient")
-                              (fb/check-eq "mem-c-internal-scope-win" (sj/jget-str (at er 3) "verdict" "") "win")))))
+                              (fx+ (fb/check-eq "mem-c-internal-scope-win" (sj/jget-str (at er 3) "verdict" "") "win")
+                                   (fx+ (fb/check-eq "bp06-missing-inblock-insuff" (sj/jget-str (at er 4) "verdict" "") "insufficient")
+                                        (fb/check-eq "bp16-py-missing-audit-insuff" (sj/jget-str (at er 5) "verdict" "") "insufficient")))))))
            (tot (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ f4 (fx+ (fx+ fs0 fs1) (fx+ fs2 (fx+ fs3 fe)))))))
       (if (fx= tot 0)
-        (print "[PASS] bench_protocol paging, memory, shader-cache, R1, & ELF/Python manifests (46 fixtures)")
+        (print "[PASS] bench_protocol paging, memory, shader-cache, R1, & ELF/Python manifests (52 fixtures)")
         nil)
       tot)))
