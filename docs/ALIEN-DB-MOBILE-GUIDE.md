@@ -5,7 +5,7 @@
 Every engine component is written in pure, statically typed Alien (`--caps none --strict-types`), executes against an abstract storage contract with zero ambient I/O, and compiles cleanly to native AArch64/x86-64 libraries and zero-import WebAssembly (`wasm32`). Platform shells (`ext/db_mobile/{core,ios,android,web}/`) supply the thread-confined FFI runner, POSIX and OPFS S1-S10 storage adapters, and memory/trap safety fences.
 
 - Design specifications: [AlienDB Mobile Design](ALIEN-DB-MOBILE-DESIGN.md) and [Storage Adapters Design](ALIEN-DB-MOBILE-STORAGE-DESIGN.md)
-- Formal proofs: 31 public / 131 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
+- Formal proofs: 33 public / 140 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`) in [`bench/verify/db_mobile/DbMobileProofs.lean`](../bench/verify/db_mobile/DbMobileProofs.lean)
 
 ---
 
@@ -281,7 +281,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
   - **iOS 26.0 Simulator (`arm64`, `xcrun simctl spawn`)**: `6/6` platform checks PASS (directory `flock`, `boot-id`, APFS `F_FULLFSYNC`, backup exclusion, data protection, `touch.bridge.db.v1`).
   - **Android (`aarch64-linux-android26`)**: ELF64 AArch64 cross-compile verified across `local`/`core`/`search` profiles; Bionic-linked 16 KiB-aligned (`Align = 0x4000`) `libaliendb_mobile.so` verified with Android NDK r27b.
 - **Constant-Time Taint Audits (`alien-ir-verify --ct-check-all`)**: `4/4` checks passing on `lib/db_mobile/seal.aln` and `2/2` on `lib/db_mobile/seal_key_wasm.aln` across Level-A AIR-L and Level-B post-RA MIR (`-O1` and `-O2`).
-- **Formal Proofs (`make verify-db-mobile`)**: 31 public / 131 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
+- **Formal Proofs (`make verify-db-mobile`)**: 33 public / 140 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
 - **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `./tools/scripts/check-test-hygiene.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.
 
 ```bash
