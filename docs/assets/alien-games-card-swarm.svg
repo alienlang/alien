@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 168" width="360" height="168" role="img" aria-label="Swarm of Gliese: Nova Hover-Pod with orbiting moons, parenthesis arc boomerangs, Tesla zap lightning, and xeno swarm">
+  <defs>
+    <clipPath id="card-swarm-clip">
+      <rect x="1" y="1" width="358" height="166" rx="11"/>
+    </clipPath>
+    <radialGradient id="card-swarm-bg" cx="180" cy="86" r="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b222c"/>
+      <stop offset="55%" stop-color="#091120"/>
+      <stop offset="100%" stop-color="#140919"/>
+    </radialGradient>
+    <radialGradient id="card-swarm-pod-glow" cx="180" cy="86" r="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.52"/>
+      <stop offset="55%" stop-color="#22d3ee" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <g clip-path="url(#card-swarm-clip)">
+    <rect x="0" y="0" width="360" height="168" fill="url(#card-swarm-bg)"/>
+    <!-- Tactical radar rings -->
+    <circle cx="180" cy="86" r="44" fill="none" stroke="#34d399" stroke-width="1" stroke-dasharray="4 4" opacity="0.35"/>
+    <circle cx="180" cy="86" r="78" fill="none" stroke="#22d3ee" stroke-width="1" opacity="0.16"/>
+    <circle cx="180" cy="86" r="118" fill="none" stroke="#fb7185" stroke-width="1" opacity="0.14"/>
+    <!-- Antenna Tesla Zap chaining from Nova to Xeno-Drones -->
+    <path d="M 180 86 L 204 72 L 214 78 L 246 56 L 260 62 L 292 42" fill="none" stroke="#38bdf8" stroke-width="4.2" opacity="0.3" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M 180 86 L 204 72 L 214 78 L 246 56 L 260 62 L 292 42" fill="none" stroke="#e0f2fe" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M 246 56 L 266 84 L 278 81 L 302 98" fill="none" stroke="#67e8f9" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/>
+    <!-- Parenthesis Arc Boomerangs (( )) flying outward -->
+    <path d="M 114 48 C 98 62 98 86 114 100" fill="none" stroke="#22d3ee" stroke-width="3.6" stroke-linecap="round"/>
+    <path d="M 124 56 C 113 66 113 82 124 92" fill="none" stroke="#34d399" stroke-width="2.4" stroke-linecap="round"/>
+    <path d="M 244 108 C 258 118 258 134 244 144" fill="none" stroke="#34d399" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M 236 114 C 245 120 245 132 236 138" fill="none" stroke="#67e8f9" stroke-width="2.2" stroke-linecap="round"/>
+    <!-- Orbiting Moon Shields -->
+    <circle cx="180" cy="42" r="7.5" fill="#0d9488" stroke="#99f6e4" stroke-width="2"/>
+    <circle cx="180" cy="130" r="7.5" fill="#0d9488" stroke="#99f6e4" stroke-width="2"/>
+    <!-- Magnetic Star-Shard XP diamonds -->
+    <polygon points="148,118 153,124 148,130 143,124" fill="#34d399" stroke="#ecfdf5" stroke-width="1"/>
+    <polygon points="218,120 222,125 218,130 214,125" fill="#22d3ee" stroke="#ecfeff" stroke-width="1"/>
+    <polygon points="140,42 144,47 140,52 136,47" fill="#34d399" stroke="#ecfdf5" stroke-width="1"/>
+    <!-- Nova's Hover-Pod (center hero) -->
+    <circle cx="180" cy="86" r="32" fill="url(#card-swarm-pod-glow)"/>
+    <polygon points="180,68 196,95 180,89 164,95" fill="#14b8a6" stroke="#ccfbf1" stroke-width="2" stroke-linejoin="round"/>
+    <circle cx="180" cy="83" r="4" fill="#ecfeff"/>
+    <!-- Incoming Xeno-Drones (rose angular swarm) -->
+    <g fill="#be123c" stroke="#fda4af" stroke-width="1.5" stroke-linejoin="round">
+      <polygon points="292,42 308,32 303,48 312,56 294,52"/>
+      <polygon points="302,98 319,90 313,104 321,114 302,108"/>
+      <polygon points="62,40 46,31 52,46 43,54 61,50"/>
+      <polygon points="72,118 54,112 60,126 52,136 72,130"/>
+      <polygon points="256,22 271,16 265,29 272,36 256,31"/>
+    </g>
+    <!-- Armored Plasma Beetles (amber) -->
+    <g>
+      <ellipse cx="42" cy="84" rx="13" ry="10" fill="#92400e" stroke="#fbbf24" stroke-width="1.8"/>
+      <path d="M 52 78 L 62 74 M 52 90 L 62 94" stroke="#fde68a" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="46" cy="84" r="3" fill="#fef08a"/>
+      <ellipse cx="322" cy="140" rx="12" ry="9" fill="#92400e" stroke="#fbbf24" stroke-width="1.8"/>
+      <path d="M 312 135 L 302 131 M 312 145 L 302 149" stroke="#fde68a" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="318" cy="140" r="2.8" fill="#fef08a"/>
+    </g>
+    <!-- Void Asteroids -->
+    <polygon points="94,142 106,136 114,146 105,156 91,152" fill="#1e293b" stroke="#64748b" stroke-width="1.4"/>
+    <polygon points="326,64 338,58 345,70 335,78 324,73" fill="#1e293b" stroke="#64748b" stroke-width="1.4"/>
+  </g>
+  <rect x="1" y="1" width="358" height="166" rx="11" fill="none" stroke="#34d399" stroke-opacity="0.35" stroke-width="1.2"/>
+</svg>

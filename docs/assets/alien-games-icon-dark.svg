@@ -1,29 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="AlienGames icon (dark)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="AlienGames icon (dark)">
   <defs>
-    <linearGradient id="alien-games-icon-dark-outer" x1="64" y1="14" x2="64" y2="114" gradientUnits="userSpaceOnUse">
+    <linearGradient id="alien-games-icon-dark-g0" x1="64" y1="14" x2="64" y2="114" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#5eead4"/>
       <stop offset="100%" stop-color="#0d9488"/>
     </linearGradient>
-    <linearGradient id="alien-games-icon-dark-inner" x1="64" y1="26" x2="64" y2="100" gradientUnits="userSpaceOnUse">
+    <linearGradient id="alien-games-icon-dark-g1" x1="64" y1="26" x2="64" y2="102" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#99f6e4"/>
       <stop offset="100%" stop-color="#14b8a6"/>
     </linearGradient>
-    <linearGradient id="alien-games-icon-dark-hull" x1="36" y1="68" x2="92" y2="86" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#14b8a6"/>
-      <stop offset="50%" stop-color="#5eead4"/>
-      <stop offset="100%" stop-color="#14b8a6"/>
-    </linearGradient>
   </defs>
-  <path d="M 48 16 C 24 28 18 52 18 64 C 18 76 24 100 48 112" fill="none" stroke="url(#alien-games-icon-dark-outer)" stroke-width="6.5" stroke-linecap="round"/>
-  <path d="M 80 16 C 104 28 110 52 110 64 C 110 76 104 100 80 112" fill="none" stroke="url(#alien-games-icon-dark-outer)" stroke-width="6.5" stroke-linecap="round"/>
-  <path d="M 50 30 C 35 39 30 55 30 64 C 30 73 35 89 50 98" fill="none" stroke="url(#alien-games-icon-dark-inner)" stroke-width="4.2" stroke-linecap="round"/>
-  <path d="M 78 30 C 93 39 98 55 98 64 C 98 73 93 89 78 98" fill="none" stroke="url(#alien-games-icon-dark-inner)" stroke-width="4.2" stroke-linecap="round"/>
-  <circle cx="64" cy="36" r="8" fill="#5eead4"/>
-  <circle cx="64" cy="36" r="3.5" fill="#f0fdfa"/>
-  <path d="M 52 67 C 52 58 76 58 76 67" fill="none" stroke="#99f6e4" stroke-width="4.2" stroke-linecap="round"/>
-  <ellipse cx="64" cy="72" rx="22" ry="8" fill="url(#alien-games-icon-dark-hull)"/>
-  <circle cx="54" cy="72" r="2.4" fill="#0a0f1d"/>
-  <circle cx="64" cy="73.5" r="2.6" fill="#0a0f1d"/>
-  <circle cx="74" cy="72" r="2.4" fill="#0a0f1d"/>
-  <path d="M 54 88 L 64 96 L 74 88" fill="none" stroke="#5eead4" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 56 14 C 30 16 14 36 14 64 C 14 92 30 112 56 114" fill="none" stroke="url(#alien-games-icon-dark-g0)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 72 14 C 98 16 114 36 114 64 C 114 92 98 112 72 114" fill="none" stroke="url(#alien-games-icon-dark-g0)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 47 28 C 34 36 27 49 27 64 C 27 79 34 92 47 100" fill="none" stroke="url(#alien-games-icon-dark-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 81 28 C 94 36 101 49 101 64 C 101 79 94 92 81 100" fill="none" stroke="url(#alien-games-icon-dark-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="64" cy="37" r="7.5" fill="none" stroke="url(#alien-games-icon-dark-g1)" stroke-width="4.5"/>
+  <path d="M 64 36.5 L 64 37.5" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round"/>
+  <path d="M 50 63 C 50 52 78 52 78 63" fill="none" stroke="url(#alien-games-icon-dark-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <ellipse cx="64" cy="69" rx="25" ry="9" fill="none" stroke="#5eead4" stroke-width="4.6"/>
+  <path d="M 49.5 69 L 50.5 69 M 63.5 70 L 64.5 70 M 77.5 69 L 78.5 69" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round"/>
+  <path d="M 51 87 L 64 97 L 77 87" fill="none" stroke="#5eead4" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
