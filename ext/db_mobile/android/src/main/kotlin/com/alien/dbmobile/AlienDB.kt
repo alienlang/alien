@@ -14,6 +14,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -38,7 +40,9 @@ enum class AlienDBStatus(val code: Int) {
     POISONED(-13),
     UNKNOWN_OUTCOME(-14),
     DURABILITY_LOST(-15),
-    IO(-16);
+    IO(-16),
+    NOT_OPEN(-17),
+    ALREADY_OPEN(-18);
 
     companion object {
         fun fromCode(code: Int): AlienDBStatus =
@@ -149,16 +153,25 @@ sealed class AdmqValue {
                 }
                 is StringVal -> {
                     val utf8 = v.value.toByteArray(Charsets.UTF_8)
+                    if (utf8.size > AlienDB.MAX_REQUEST_BYTES) {
+                        throw AlienDBException(AlienDBStatus.BAD_ARG, "ADMQ string exceeds max request size")
+                    }
                     out.write(5)
                     writeLe32(out, utf8.size)
                     out.write(utf8)
                 }
                 is BytesVal -> {
+                    if (v.value.size > AlienDB.MAX_REQUEST_BYTES) {
+                        throw AlienDBException(AlienDBStatus.BAD_ARG, "ADMQ bytes exceeds max request size")
+                    }
                     out.write(6)
                     writeLe32(out, v.value.size)
                     out.write(v.value)
                 }
                 is ListVal -> {
+                    if (v.items.size > 65536) {
+                        throw AlienDBException(AlienDBStatus.BAD_ARG, "ADMQ list exceeds 65536 items")
+                    }
                     out.write(7)
                     writeLe32(out, v.items.size)
                     for (item in v.items) {
@@ -433,7 +446,9 @@ object AdmrCodec {
     }
 
     internal fun mapAdmrStatus(status: Int): AlienDBStatus = when (status) {
-        901, 902 -> AlienDBStatus.BAD_ARG
+        901 -> AlienDBStatus.BAD_ARG
+        902 -> AlienDBStatus.NOT_OPEN
+        903 -> AlienDBStatus.ALREADY_OPEN
         904 -> AlienDBStatus.UNSUPPORTED_PLATFORM
         905 -> AlienDBStatus.DURABILITY_UNAVAILABLE
         906 -> AlienDBStatus.DURABILITY_DEGRADED
@@ -495,7 +510,15 @@ object AdmrCodec {
                 val n = getLe32(data, pos[0])
                 pos[0] += 4
                 if (n < 0 || pos[0] + n > end) throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR truncated str")
-                val s = String(data, pos[0], n, Charsets.UTF_8)
+                val s = try {
+                    Charsets.UTF_8.newDecoder()
+                        .onMalformedInput(CodingErrorAction.REPORT)
+                        .onUnmappableCharacter(CodingErrorAction.REPORT)
+                        .decode(ByteBuffer.wrap(data, pos[0], n))
+                        .toString()
+                } catch (_: CharacterCodingException) {
+                    throw AlienDBException(AlienDBStatus.BAD_RECORD, "ADMR invalid UTF-8")
+                }
                 pos[0] += n
                 AdmrValue.StringVal(s)
             }
@@ -661,12 +684,16 @@ class AlienDB private constructor(
         val channel: Channel<AlienDBLiveHint>
     )
 
+    @Volatile
+    private var dbThread: Thread? = null
     private val dbExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "AlienDB-Mobile").apply { isDaemon = true }
+        Thread(runnable, "AlienDB-Mobile").apply {
+            isDaemon = true
+            dbThread = this
+        }
     }
     private val dbDispatcher: ExecutorCoroutineDispatcher = dbExecutor.asCoroutineDispatcher()
 
-    @Volatile
     private val lifecycleState = AtomicInteger(STATE_OPEN)
     private var shellHandle: Long = 0L
     private var dbHandle: Long = 0L
@@ -953,13 +980,28 @@ class AlienDB private constructor(
             )
         }
 
-    /** Execute one framed ADMQ request on the open database handle and return the ADMR response. */
+    /**
+     * Execute one framed ADMQ request on the open database handle and return the ADMR response.
+     * Rejects raw storage-pump / storage-report opcodes (16, 48..51, 64..69).
+     */
     suspend fun execRaw(request: ByteArray): ByteArray = runOnDbThread {
         if (dbHandle == 0L) {
-            throw AlienDBException(AlienDBStatus.BAD_ARG, "database handle is not open")
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
         }
         if (request.isEmpty() || request.size > MAX_REQUEST_BYTES) {
             throw AlienDBException(AlienDBStatus.BAD_ARG, "request exceeds 16 MiB ADMQ limit")
+        }
+        if (request.size >= 16) {
+            val op = (request[12].toInt() and 0xFF) or
+                ((request[13].toInt() and 0xFF) shl 8) or
+                ((request[14].toInt() and 0xFF) shl 16) or
+                ((request[15].toInt() and 0xFF) shl 24)
+            if (op == 16 || (op in 48..51) || (op in 64..69)) {
+                throw AlienDBException(
+                    AlienDBStatus.BAD_ARG,
+                    "raw storage-pump/storage-report opcode $op disallowed in execRaw"
+                )
+            }
         }
         val outStatus = IntArray(1)
         val resp = AlienDBNative.nativeDbExecRaw(dbHandle, request, outStatus)
@@ -1587,19 +1629,24 @@ class AlienDB private constructor(
             return
         }
         var firstErr: Throwable? = null
-        try {
-            dbExecutor.submit {
-                firstErr = closeDbHandleLocked()
-                if (shellHandle != 0L) {
-                    val s = shellHandle
-                    val rc = AlienDBNative.nativeShellDestroy(s)
-                    if (rc == AlienDBStatus.OK.code) {
-                        shellHandle = 0L
-                    } else if (firstErr == null) {
-                        firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
-                    }
+        val teardown = {
+            firstErr = closeDbHandleLocked()
+            if (shellHandle != 0L) {
+                val s = shellHandle
+                val rc = AlienDBNative.nativeShellDestroy(s)
+                if (rc == AlienDBStatus.OK.code) {
+                    shellHandle = 0L
+                } else if (firstErr == null) {
+                    firstErr = AlienDBException(AlienDBStatus.fromCode(rc))
                 }
-            }.get()
+            }
+        }
+        try {
+            if (Thread.currentThread() === dbThread) {
+                teardown()
+            } else {
+                dbExecutor.submit(teardown).get()
+            }
         } catch (_: RejectedExecutionException) {
             // Already shut down concurrently.
         } finally {
