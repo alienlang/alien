@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 203 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -2005,6 +2007,30 @@ export function xaAirWeightHfnsLoop(hfns: unknown, acc: unknown): unknown {
   }
 }
 
+/** Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout. */
+// local
+/** @unique acc: !map, -> !map */
+function xaAirHfnWeightMap(hfns: unknown, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((hfns === null)) {
+    return acc;
+  } else {
+    const f = head(hfns);
+    return xaAirHfnWeightMap(tail(hfns), mapPut(acc, xaAirFnName(f), xaAirHfnWeight(f)));
+  }
+}
+
+/** Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight). */
+// local
+function xaAirWeightHfnsOrigLoop(hfns: unknown, wmap: unknown, acc: unknown): unknown {
+  if ((hfns === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(hfns);
+    const w0 = (wmap.get(xaAirFnName(f)) ?? null);
+    return xaAirWeightHfnsOrigLoop(tail(hfns), wmap, cons(cons(((w0 === null) ? xaAirHfnWeight(f) : w0), f), acc));
+  }
+}
+
 /** Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index). */
 export function xaAirLptMinIdx(loads: unknown, i: unknown, k: unknown, bestI: unknown, bestV: unknown): unknown {
   if ((i >= k)) {
@@ -3550,7 +3576,7 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
   const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
   const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-  const wcr = xaAirWproofCertifyFns(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
+  const wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
   const dataKinds = tail(wcr);
   const cmodp = xaAirPreinternDataLoop(modData, cmod0b);
   const fSp = xaAirSplitTopFn(head(wcr), topFn, xaCmodXcmfuns(cmodp), null, null);
@@ -3563,7 +3589,12 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
   const id0 = xaCmodXcmid(cmodp);
   const nU = xaListLen(uHfns);
   const nchunks = xaAirChooseNchunks(nU, preJitP);
-  const uChunks = xaAirLptPartition(xaAirWeightHfnsLoop(uHfns, null), nchunks);
+  const uWeighted = (
+    al_truthy(xaSbHasP(xaAirWproofTblKey(), dataKinds))
+      ? xaAirWeightHfnsLoop(uHfns, null)
+      : xaAirWeightHfnsOrigLoop(uHfns, xaAirHfnWeightMap(hfuncs, new Map()), null)
+  );
+  const uChunks = xaAirLptPartition(uWeighted, nchunks);
   const kUser = xaListLen(uChunks);
   const wopts = [preJitP, prof];
   if (al_truthy(preJitP)) {

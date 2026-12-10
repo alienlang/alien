@@ -3417,17 +3417,12 @@ pub fn xa_air_h2l_check_known_p(kind: Val, x_op: Val, kmap: Val) -> Val {
     )
 }
 
-/// Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
-/// facts or attributes when an unchanged instruction can be forwarded verbatim.
+/// Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
-    let fields = tail(ins);
-    let op_args = tail(fields);
-    let arg_meta = tail(op_args);
-    let meta = tail(arg_meta);
-    let op0 = head(op_args);
+    let dsts = xa_air_inst_dsts(ins);
+    let op0 = xa_air_inst_op(ins);
     let op = (if stringp(op0) { op0 } else { op0.to_string() });
-    let dsts = head(fields);
-    let src = head(tail(meta));
+    let src = xa_air_inst_src(ins);
     let st0 = xa_air_h2l_st_set_src(st, src);
     let action = xa_air_h2l_vs_action(dsts, xa_air_h2l_st_vs(st0));
     if al_eq(action, sym("skip")) {
@@ -3442,7 +3437,7 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
             st0
         )
     } else {
-        let orig_args = head(arg_meta);
+        let orig_args = xa_air_inst_args(ins);
         let subst = xa_air_h2l_st_subst(st0);
         let args = if (orig_args.is_none() || (subst.len() == 0)) {
             orig_args
@@ -3452,10 +3447,10 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
         if (op == "h.const") {
             xa_air_h2l_f64_const_raw(dsts, args, xa_air_h2l_emit_inst(ins, st0))
         } else if ((op == "call") &&
-            (!(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0)).is_none())) {
-            xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0), dsts, args, nth(2, meta), st0)
+            (!(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0)).is_none())) {
+            xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0), dsts, args, xa_air_inst_attrs(ins), st0)
         } else if (al_truthy(&(string_eq_at(op, 0, "l."))) || (op == "call") || (op == "call.clo")) {
-            let a0 = nth(2, meta);
+            let a0 = xa_air_inst_attrs(ins);
             let a1 = if ((op == "call") && (!(xa_air_v_get_attr(a0, "bmask")).is_none())) {
                 xa_air_h2l_drop_attr(a0, "bmask")
             } else {
@@ -3465,12 +3460,12 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
                 if (al_eq(args, orig_args) && al_eq(a1, a0)) {
                     ins
                 } else {
-                    xa_air_mk_inst(dsts, op0, args, head(meta), src, a1)
+                    xa_air_mk_inst(dsts, op0, args, xa_air_inst_facts(ins), src, a1)
                 },
                 st0
             )
         } else {
-            xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, head(meta), src, nth(2, meta), subst, valtbl, blocks, st0)
+            xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, xa_air_inst_facts(ins), src, xa_air_inst_attrs(ins), subst, valtbl, blocks, st0)
         }
     }
 }

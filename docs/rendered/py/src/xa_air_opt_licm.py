@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 216 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1122,7 +1122,8 @@ def xa_air_opt_licm_loops(hdrs, hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs
         return xa_air_opt_licm_loops(tail(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, xa_air_opt_licm_one(head(hdrs), hm, preds_m, rn, rpo, blocks, blkidx, valtbl, gs))
 
 # Initial block -> instructions map.
-def xa_air_opt_licm_bm_init(blocks, b: int, nb: int, bm):
+# !unique: bm: !map, -> !map
+def xa_air_opt_licm_bm_init(blocks, b: int, nb: int, bm: dict[Any, Any]) -> dict[Any, Any]:
     if (b >= nb):
         return bm
     else:
@@ -1228,6 +1229,31 @@ def xa_air_opt_licm_run(fn, blocks, blkidx, valtbl):
                 )
             )
 
+# Zero-alloc scan for `h.case` in one block's instruction vector.
+# local
+def xa_air_opt_licm_insts_hcase_p(insts: list[Any], i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        op = xa_air_inst_op(al_vec_ref(insts, i))
+        if (al_equal(op, "h.case") or al_eq(op, sym("h.case"))):
+            return True
+        else:
+            return xa_air_opt_licm_insts_hcase_p(insts, al_wrap((i + 1)), n)
+
+# Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`).
+# local
+def xa_air_opt_licm_blks_hcase_p(blocks: list[Any], b: int, nb: int) -> bool:
+    if (b >= nb):
+        return None
+    elif al_truthy((
+        lambda is_:
+            xa_air_opt_licm_insts_hcase_p(is_, 0, al_len(is_))
+    )(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return True
+    else:
+        return xa_air_opt_licm_blks_hcase_p(blocks, al_wrap((b + 1)), nb)
+
 # Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
 # Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
 def xa_air_opt_licm_fn(fn):
@@ -1242,7 +1268,7 @@ def xa_air_opt_licm_fn(fn):
         return fn
     elif al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb)):
         return fn
-    elif al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)):
+    elif al_truthy(xa_air_opt_licm_blks_hcase_p(blocks, 0, nb)):
         return fn
     else:
         return xa_air_opt_licm_run(fn, blocks, blkidx, xa_air_fn_valtbl(fn))

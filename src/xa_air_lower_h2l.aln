@@ -248,7 +248,7 @@
     (let* ((blk (vec-ref blocks b))
            (tm (xa-air-blk-term blk))
            (insts (xa-air-blk-insts blk))
-           (ts (if (pairp tm) (xa-air-l-r1w-targets (xa-air-term-args tm) nil) nil)))
+           (ts (if (not (null tm)) (xa-air-l-r1w-targets (xa-air-term-args tm) nil) nil)))
       (xa-air-l-r1w-preds blocks (fx+ b 1) nb
         (xa-air-l-r1w-preds-add (xa-air-l-r1w-catch-targets insts 0 (vec-len insts) ts) b m)))))
 
@@ -381,7 +381,7 @@
            (tm1 (xa-air-l-r1w-taint-insts insts 0 (vec-len insts) b fn preds tm))
            (term (xa-air-blk-term blk)))
       (xa-air-l-r1w-taint-blks blocks (fx+ b 1) nb fn preds
-        (if (pairp term) (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn tm1) tm1)))))
+        (if (not (null term)) (xa-air-l-r1w-taint-edges (xa-air-term-args term) fn tm1) tm1)))))
 
 ;; Fixpoint of xa-air-l-r1w-taint-blks from `tm` (the set only grows, so it ends within the number of values).
 (def xa-air-l-r1w-taint-fix (blocks nb fn preds tm)
@@ -1698,7 +1698,8 @@
   (if (null roots)
     acc
     (let* ((r (car roots))
-           (w1 (if (and (stringp r) (xa-air-wproof-ops-kf-p fi lvl (list (list 'var r)) b i)) (xa-air-wproof-obj-atoms fi r) nil))
+           (oa (if (stringp r) (xa-air-wproof-obj-atoms fi r) nil))
+           (w1 (if (and (pairp oa) (xa-air-wproof-ops-kf-p fi lvl (list (list 'var r)) b i)) oa nil))
            (as (if (stringp r) (xa-air-wproof-guard-atoms fi lvl r b b i 64 w1) nil)))
       (xa-air-wproof-shape-raw fi (cdr roots) lvl b i (fx+ j 1)
         (if (stringp (xa-air-wproof-atom-tail as "w:")) (cons (cons j (cons "shape" (cons "*" as))) acc) acc)))))
@@ -1914,3 +1915,86 @@
   (and (xa-cmod-o2-p cmod)
        (or (not (null (xa-lintbl-bce (xa-cmod-lintbl cmod))))
            (xa-air-wproof-ast-defs-p (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod)))))
+
+;; In-place `!map` predecessor accumulator matching `xa-air-v-add-preds` semantics with zero HAMT node copies.
+(def xa-air-opt-add-preds-u ((b i64) succs (preds-m !map)) -> !map
+  (if (null succs)
+    preds-m
+    (let ((s (car succs)))
+      (xa-air-opt-add-preds-u b (cdr succs) (put preds-m s (cons b (get preds-m s)))))))
+
+;; In-place `!map` incoming-edge accumulator matching `xa-air-v-add-in-edges` semantics with zero HAMT node copies.
+(def xa-air-opt-add-in-edges-u ((b i64) edges (in-edges-m !map)) -> !map
+  (if (null edges)
+    in-edges-m
+    (let* ((e (car edges))
+           (s (car e)))
+      (xa-air-opt-add-in-edges-u b (cdr edges)
+        (put in-edges-m s (cons (cons b (cdr e)) (get in-edges-m s)))))))
+
+;; True when any candidate in `cand-map` has >= 2 return values (the only case `xa-air-opt-h-inline-post-slot-facts`
+;; queries `fn-fix-m`).
+(def xa-air-opt-h-mv-cands-p (ks cand-map) -> bool
+  (cond
+    ((null ks) nil)
+    ((let ((fn (get cand-map (car ks)))) (and (not (null fn)) (pairp (cdr (xa-air-fn-rets fn))))) t)
+    (t (xa-air-opt-h-mv-cands-p (cdr ks) cand-map))))
+
+;; Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
+;; affect multi-return slot fixpoint results.
+(def xa-air-opt-h-filter-mv-fns (funcs acc)
+  (if (null funcs)
+    (reverse acc)
+    (let ((fn (car funcs)))
+      (xa-air-opt-h-filter-mv-fns (cdr funcs)
+        (if (pairp (cdr (xa-air-fn-rets fn))) (cons fn acc) acc)))))
+
+;; Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
+;; Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+(def- xa-air-opt-idom-d-step (mode rpo preds-m (nb i64) (b i64) ps (cur i64) (f1 i64) (f2 i64) (idv !i64-vec) rnv) -> !i64-vec
+  (cond
+    ((eq mode 'int)
+     (cond
+       ((fx= f1 f2) (xa-air-opt-idom-d-step 'mrg rpo preds-m nb b ps f1 0 0 idv rnv))
+       ((fx> (i64-vec-ref rnv f1) (i64-vec-ref rnv f2))
+        (xa-air-opt-idom-d-step 'int rpo preds-m nb b ps cur (i64-vec-ref idv f1) f2 idv rnv))
+       (t (xa-air-opt-idom-d-step 'int rpo preds-m nb b ps cur f1 (i64-vec-ref idv f2) idv rnv))))
+    ((eq mode 'mrg)
+     (if (null ps)
+       (if (fx= (i64-vec-ref idv b) cur)
+         (xa-air-opt-idom-d-step 'blk rpo preds-m nb 0 nil 0 0 0 idv rnv)
+         (xa-air-opt-idom-d-step 'blk rpo preds-m nb 0 nil 0 0 0 (i64-vec-set (i64-vec-set idv b cur) nb 1) rnv))
+       (let ((p (car ps)))
+         (if (fx< (i64-vec-ref idv p) 0)
+           (xa-air-opt-idom-d-step 'mrg rpo preds-m nb b (cdr ps) cur 0 0 idv rnv)
+           (xa-air-opt-idom-d-step 'int rpo preds-m nb b (cdr ps) cur p cur idv rnv)))))
+    ((eq mode 'fst)
+     (cond
+       ((null ps) (xa-air-opt-idom-d-step 'blk rpo preds-m nb 0 nil 0 0 0 idv rnv))
+       ((fx>= (i64-vec-ref idv (car ps)) 0)
+        (xa-air-opt-idom-d-step 'mrg rpo preds-m nb b (cdr ps) (car ps) 0 0 idv rnv))
+       (t (xa-air-opt-idom-d-step 'fst rpo preds-m nb b (cdr ps) 0 0 0 idv rnv))))
+    ((null rpo) idv)
+    (t
+     (let ((nb0 (car rpo)))
+       (if (fx= nb0 0)
+         (xa-air-opt-idom-d-step 'blk (cdr rpo) preds-m nb 0 nil 0 0 0 idv rnv)
+         (xa-air-opt-idom-d-step 'fst (cdr rpo) preds-m nb nb0 (get preds-m nb0) 0 0 0 idv rnv))))))
+
+;; Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag).
+(def- xa-air-opt-idom-d-fix (rpo preds-m (nb i64) (idv !i64-vec) rnv) -> !i64-vec
+  (let (((v1 !i64-vec) (xa-air-opt-idom-d-step 'blk rpo preds-m nb 0 nil 0 0 0 (i64-vec-set idv nb 0) rnv)))
+    (if (fx= (i64-vec-ref v1 nb) 0) v1 (xa-air-opt-idom-d-fix rpo preds-m nb v1 rnv))))
+
+;; Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation.
+(def- xa-air-opt-idom-d-tomap (rpo idv (m !map)) -> !map
+  (if (null rpo)
+    m
+    (let* ((b (car rpo))
+           (d (i64-vec-ref idv b)))
+      (xa-air-opt-idom-d-tomap (cdr rpo) idv (if (fx>= d 0) (put m b d) m)))))
+
+;; Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
+(def xa-air-opt-idom-dense (rpo preds-m (nb i64) rnv) -> !map
+  (let (((idv !i64-vec) (xa-air-opt-idom-d-fix rpo preds-m nb (i64-vec-set (i64-vec-make (fx+ nb 1) -1) 0 0) rnv)))
+    (xa-air-opt-idom-d-tomap rpo idv (map))))

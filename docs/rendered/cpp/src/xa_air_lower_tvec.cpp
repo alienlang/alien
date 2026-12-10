@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 274 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -370,6 +370,13 @@ template <typename T> inline int64_t al_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
+template <typename T> inline double al_f64(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_arithmetic_v<D> && !std::is_same_v<D, bool>) return static_cast<double>(x);
+  else if constexpr (std::is_same_v<D, AlVal>) return static_cast<double>(x);
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_f64(*x) : 0.0;
+  else { (void)x; return 0.0; }
+}
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string>) return x;
@@ -408,6 +415,19 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<int64_t> al_i64_vec_make(int64_t n, int64_t v) { return std::vector<int64_t>(static_cast<std::size_t>(n > 0 ? n : 0), v); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
 template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
   if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
   else { (void)b; }
@@ -589,8 +609,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_wproof_noesc_p(auto fi, auto b, auto insts, auto k, auto i);
 [[nodiscard]] AlVal xa_air_wproof_esc_p(auto ops, auto b, auto subst);
 [[nodiscard]] AlVal xa_air_wproof_succ_add(auto ps, auto x, auto acc);
+[[nodiscard]] std::vector<AlVal> xa_air_wproof_succs_v(auto preds, int64_t b, int64_t nb, std::vector<AlVal> sm);
 [[nodiscard]] AlVal xa_air_wproof_kf_p(auto fi, auto own, auto q, auto j, auto p, auto upto);
-[[nodiscard]] AlVal xa_air_wproof_mid_kf_p(auto fi, auto own, auto ks, auto bk);
 [[nodiscard]] AlVal xa_air_wproof_join_args(auto fi, auto r);
 [[nodiscard]] AlVal xa_air_wproof_nth_args(auto eds, auto j, auto acc);
 [[nodiscard]] AlVal xa_air_wproof_def_pos(auto fi, auto r);
@@ -2066,6 +2086,48 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// `subst` over every block of `blocks` from index `b` (no length-read scan).
+// local
+[[nodiscard]] AlVal xa_air_wproof_scan_subst_blks(auto blocks, auto b, auto nb, auto subst) {
+  if (b >= nb) {
+    return subst;
+  } else {
+    const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+    return xa_air_wproof_scan_subst_blks(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      xa_air_wproof_subst_insts(insts, int64_t{0}, al_len(insts), subst)
+    );
+  }
+}
+
+/// `lenof` over every block of `blocks` from index `b` using precomputed substitution `subst`.
+// local
+[[nodiscard]] AlVal xa_air_wproof_scan_lenof_blks(auto blocks, auto b, auto nb, auto valtbl, auto subst, auto lenof) {
+  if (b >= nb) {
+    return lenof;
+  } else {
+    const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+    return xa_air_wproof_scan_lenof_blks(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      valtbl,
+      subst,
+      xa_air_wproof_lenof_insts(
+        insts,
+        int64_t{0},
+        al_len(insts),
+        subst,
+        valtbl,
+        blocks,
+        lenof
+      )
+    );
+  }
+}
+
 /// `(subst . lenof)` over every block of `blocks` from index `b`.
 [[nodiscard]] AlVal xa_air_wproof_scan_blks(auto blocks, auto b, auto nb, auto valtbl, auto subst, auto lenof) {
   if (b >= nb) {
@@ -2084,31 +2146,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom)` of an AIR-H function; the substitution and the
-/// length map are complete before any relation is evaluated.
+/// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
+/// substitution, length map, and dense successor vector are computed once before any relation or path query.
 [[nodiscard]] AlVal xa_air_wproof_h_info(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blocks);
   const auto valtbl = xa_air_fn_valtbl(fn);
-  const auto sl = xa_air_wproof_scan_blks(
-    blocks,
-    int64_t{0},
-    al_len(blocks),
-    valtbl,
-    xa_air_wproof_subst_of(fn),
-    AlMap{}
-  );
+  const auto subst = xa_air_wproof_subst_of(fn);
+  const auto lenof = xa_air_wproof_scan_lenof_blks(blocks, int64_t{0}, nb, valtbl, subst, AlMap{});
   const auto cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn));
+  const auto preds = al_nth(int64_t{0}, cr);
   return std::vector<AlVal>{
     fn,
     blocks,
     valtbl,
-    al_head(sl),
-    al_tail(sl),
-    al_nth(int64_t{0}, cr),
+    subst,
+    lenof,
+    preds,
     al_nth(int64_t{1}, cr),
     al_nth(int64_t{2}, cr),
     int64_t{-1},
     AlMap{},
+    xa_air_wproof_succs_v(preds, int64_t{0}, nb, xa_air_mk_vec_fill(nb, nullptr)),
   };
 }
 
@@ -2440,25 +2499,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
-/// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
-/// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
-[[nodiscard]] AlVal xa_air_wproof_site_facts(auto fi, auto b, auto i, auto args, auto ins, auto lvl) {
+/// W1/W2 facts at the call in block `b` before instruction `i` (`-1` for terminator), skipping `shape-raw` when
+/// `need-shape-p` is nil (the callee has no struct shape needs).
+// local
+[[nodiscard]] AlVal xa_air_wproof_site_facts_opt(auto fi, auto b, auto i, auto args, auto ins, auto lvl, auto need_shape_p) {
   const auto insts = xa_air_blk_insts(al_vec_ref(al_at_c<1>(fi), b));
   const auto upto = al_if((i < int64_t{0}), [&]() { return al_len(insts); }, [&]() { return i; });
   const auto roots = xa_air_wproof_arg_roots(args, al_at_c<3>(fi), nullptr);
   const auto pos = xa_air_wproof_pos_map(roots, int64_t{0}, AlMap{});
   const auto r0 = al_if(al_truthy(xa_air_wproof_safe_insts_p(insts, int64_t{0}, upto)), [&]() { return al_get(ins, b); }, [&]() { return nullptr; });
   const auto rels = xa_air_wproof_ctor_rels(fi, roots, lvl, b, i, r0);
-  return xa_air_wproof_shape_raw(
-    fi,
-    roots,
-    lvl,
-    b,
-    i,
-    int64_t{0},
-    xa_air_wproof_solve_rels(rels, roots, pos, nullptr)
-  );
+  const auto base = xa_air_wproof_solve_rels(rels, roots, pos, nullptr);
+  if (al_truthy(need_shape_p)) {
+    return xa_air_wproof_shape_raw(fi, roots, lvl, b, i, int64_t{0}, base);
+  } else {
+    return base;
+  }
+}
+
+/// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
+/// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
+/// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
+[[nodiscard]] AlVal xa_air_wproof_site_facts(auto fi, auto b, auto i, auto args, auto ins, auto lvl) {
+  return xa_air_wproof_site_facts_opt(fi, b, i, args, ins, lvl, true);
 }
 
 /// Call sites `(vec b i callee args)` of instructions `i..n-1` of block `b` whose callee is a module function in `names`
@@ -2534,14 +2597,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms, and every `shape`
-/// fact the callee needs (`nm`) whose atoms one argument's raw atoms contain.
+/// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+/// declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
 [[nodiscard]] AlVal xa_air_wproof_sites_facts(auto fi, auto ss, auto ins, auto nm, auto acc) {
   if (al_is_null(ss)) {
     return al_reverse(acc);
   } else {
     const auto s = al_head(ss);
-    const auto fs = xa_air_wproof_site_facts(fi, al_at_c<0>(s), al_at_c<1>(s), al_at_c<3>(s), ins, nullptr);
+    const auto cneeds = al_get(nm, al_at_c<2>(s));
+    const auto fs = xa_air_wproof_site_facts_opt(
+      fi,
+      al_at_c<0>(s),
+      al_at_c<1>(s),
+      al_at_c<3>(s),
+      ins,
+      nullptr,
+      true
+    );
     return xa_air_wproof_sites_facts(
       fi,
       al_tail(ss),
@@ -2552,10 +2624,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         al_at_c<1>(s),
         al_at_c<2>(s),
         al_at_c<3>(s),
-        xa_air_wproof_facts_union(
-          fs,
-          xa_air_wproof_shape_up(al_get(nm, al_at_c<2>(s)), fs, nullptr)
-        ),
+        al_if(al_is_null(cneeds), [&]() { return fs; }, [&]() { return xa_air_wproof_facts_union(fs, xa_air_wproof_shape_up(cneeds, fs, nullptr)); }),
       }, acc)
     );
   }
@@ -3034,19 +3103,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// (xa-air-wproof-param-alias).
 [[nodiscard]] AlVal xa_air_wproof_subst_of(auto fn) {
   const auto blocks = xa_air_fn_blocks(fn);
-  const auto s0 = al_head(xa_air_wproof_scan_blks(
-    blocks,
-    int64_t{0},
-    al_len(blocks),
-    xa_air_fn_valtbl(fn),
-    AlMap{},
-    AlMap{}
-  ));
+  const auto nb = al_len(blocks);
+  const auto s0 = xa_air_wproof_scan_subst_blks(blocks, int64_t{0}, nb, AlMap{});
   return xa_air_wproof_param_alias(
     blocks,
     int64_t{1},
-    al_len(blocks),
-    xa_air_wproof_l_edges(blocks, int64_t{0}, al_len(blocks), AlMap{}),
+    nb,
+    xa_air_wproof_l_edges(blocks, int64_t{0}, nb, AlMap{}),
     s0
   );
 }
@@ -3564,6 +3627,23 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto r = xa_air_wproof_analyze(fns1, data_kinds);
     if (al_is_null(r)) {
       return al_cons(fns, data_kinds);
+    } else {
+      return al_cons(al_head(r), xa_sb_put(xa_air_wproof_tbl_key(), al_tail(r), data_kinds));
+    }
+  }
+}
+
+/// Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
+/// already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
+[[nodiscard]] AlVal xa_air_wproof_certify_fns_opt(auto fns, auto data_kinds) {
+  const auto names = xa_air_wproof_fn_map(fns, AlMap{});
+  if (!(al_truthy(xa_air_wproof_pre_p(fns, names)))) {
+    return al_cons(fns, data_kinds);
+  } else {
+    const auto fns1 = xa_air_wproof_final_h(fns, data_kinds);
+    const auto r = xa_air_wproof_analyze(fns1, data_kinds);
+    if (al_is_null(r)) {
+      return al_cons(fns1, data_kinds);
     } else {
       return al_cons(al_head(r), xa_sb_put(xa_air_wproof_tbl_key(), al_tail(r), data_kinds));
     }
@@ -4307,17 +4387,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
   const auto cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn));
+  const auto preds = al_nth(int64_t{0}, cr);
   return std::vector<AlVal>{
     fn,
     blocks,
     xa_air_fn_valtbl(fn),
     xa_air_wproof_subst_of(fn),
     al_cons(xa_air_wproof_l_pdefs(blocks, int64_t{0}, nb, AlMap{}), xa_air_wproof_l_edges(blocks, int64_t{0}, nb, AlMap{})),
-    al_nth(int64_t{0}, cr),
+    preds,
     al_nth(int64_t{1}, cr),
     al_nth(int64_t{2}, cr),
     int64_t{-1},
     AlMap{},
+    xa_air_wproof_succs_v(preds, int64_t{0}, nb, xa_air_mk_vec_fill(nb, nullptr)),
   };
 }
 
@@ -4334,6 +4416,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_at_c<7>(fi),
     b,
     al_at_c<9>(fi),
+    al_if((al_len(fi) > int64_t{10}), [&]() { return al_at_c<10>(fi); }, [&]() { return nullptr; }),
   };
 }
 
@@ -4350,6 +4433,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_at_c<7>(fi),
     al_at_c<8>(fi),
     ws,
+    al_if((al_len(fi) > int64_t{10}), [&]() { return al_at_c<10>(fi); }, [&]() { return nullptr; }),
   };
 }
 
@@ -5963,54 +6047,138 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Adds block `x` as a successor of each predecessor in `ps` inside dense `!vec` `sm`.
+// local
+// !unique: sm: !vec, -> !vec
+[[nodiscard]] std::vector<AlVal> xa_air_wproof_succ_add_v(auto ps, int64_t x, std::vector<AlVal> sm) {
+  if (al_is_null(ps)) {
+    return sm;
+  } else {
+    const auto p = al_head(ps);
+    return xa_air_wproof_succ_add_v(
+      al_tail(ps),
+      x,
+      al_vec_set(sm, p, al_cons(x, al_vec_ref(sm, p)))
+    );
+  }
+}
+
+/// Builds a dense successor vector (length `nb`) once from predecessor map `preds`.
+// local
+// !unique: sm: !vec, -> !vec
+[[nodiscard]] std::vector<AlVal> xa_air_wproof_succs_v(auto preds, int64_t b, int64_t nb, std::vector<AlVal> sm) {
+  if (b >= nb) {
+    return sm;
+  } else {
+    return xa_air_wproof_succs_v(
+      preds,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      xa_air_wproof_succ_add_v(al_get(preds, b), b, sm)
+    );
+  }
+}
+
+/// Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
+// local
+// !unique: seen: !i64-vec
+[[nodiscard]] AlVal xa_air_wproof_reach_v(auto work, std::vector<AlVal> nbr, std::vector<int64_t> seen, auto acc) {
+  if (al_is_null(work)) {
+    return al_cons(seen, acc);
+  } else if (!(al_vec_ref(seen, al_head(work)) == int64_t{0})) {
+    return xa_air_wproof_reach_v(al_tail(work), nbr, seen, acc);
+  } else {
+    const auto x = al_head(work);
+    return xa_air_wproof_reach_v(
+      xa_append_fast(al_vec_ref(nbr, x), al_tail(work)),
+      nbr,
+      al_vec_set(seen, x, int64_t{1}),
+      al_cons(x, acc)
+    );
+  }
+}
+
+/// Dense `!i64-vec` backward reachability from `work` through predecessor map `nbr`.
+// local
+// !unique: seen: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_wproof_reach_m(auto work, auto nbr, std::vector<int64_t> seen) {
+  if (al_is_null(work)) {
+    return seen;
+  } else if (!(al_vec_ref(seen, al_head(work)) == int64_t{0})) {
+    return xa_air_wproof_reach_m(al_tail(work), nbr, seen);
+  } else {
+    const auto x = al_head(work);
+    return xa_air_wproof_reach_m(
+      xa_append_fast(al_get(nbr, x), al_tail(work)),
+      nbr,
+      al_vec_set(seen, x, int64_t{1})
+    );
+  }
+}
+
+/// True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
+// local
+[[nodiscard]] AlVal xa_air_wproof_mid_kf_v(auto fi, auto own, auto ks, std::vector<int64_t> bk) {
+  if (al_is_null(ks)) {
+    return true;
+  } else if ((!(al_vec_ref(bk, al_head(ks)) == int64_t{0})) &&
+    al_truthy([&]() -> AlVal {
+      const auto is = xa_air_blk_insts(al_vec_ref(al_at_c<1>(fi), al_head(ks)));
+      return (!(al_truthy(xa_air_wproof_kf_insts_p(fi, own, is, int64_t{0}, al_len(is)))));
+    }())) {
+    return nullptr;
+  } else {
+    return xa_air_wproof_mid_kf_v(fi, own, al_tail(ks), bk);
+  }
+}
+
 /// True when no instruction that may kill a witness with chain `own` lies on any path from just after instruction `j`
 /// of block `q` (-1: the block start) to just before instruction `upto` of block `p` (-1: its terminator); false when
 /// no such path exists. Blocks on a path through a cycle are checked whole.
 [[nodiscard]] AlVal xa_air_wproof_kf_p(auto fi, auto own, auto q, auto j, auto p, auto upto) {
   const auto blocks = al_at_c<1>(fi);
+  const auto nb = al_len(blocks);
   const auto qis = xa_air_blk_insts(al_vec_ref(blocks, q));
   const auto pis = xa_air_blk_insts(al_vec_ref(blocks, p));
   const auto pn = al_if((upto < int64_t{0}), [&]() { return al_len(pis); }, [&]() { return upto; });
-  const auto sm = xa_air_wproof_succs(fi, int64_t{0}, al_len(blocks), AlMap{});
-  const auto fw = xa_air_wproof_reach(al_get(sm, q), sm, AlMap{});
   const auto direct = ((q == p) && (j < pn));
-  const auto around = al_has(fw, p);
-  return al_and(
-    al_or(direct, [&]() -> AlVal { return around; }),
-    [&]() -> AlVal {
-      return al_and(
-        al_or(
-          (!al_truthy(direct)),
+  if (al_truthy(direct) &&
+    (!(al_truthy(xa_air_wproof_kf_insts_p(fi, own, qis, al_fx_add(j, int64_t{1}), pn))))) {
+    return nullptr;
+  } else {
+    const auto sm = al_if(((al_len(fi) > int64_t{10}) && al_is_vec(al_at_c<10>(fi))), [&]() { return al_at_c<10>(fi); }, [&]() { return xa_air_wproof_succs_v(al_at_c<5>(fi), int64_t{0}, nb, xa_air_mk_vec_fill(nb, nullptr)); });
+    const auto qsuccs = al_vec_ref(sm, q);
+    if (al_is_null(qsuccs)) {
+      return direct;
+    } else {
+      const auto fwr = xa_air_wproof_reach_v(qsuccs, sm, al_i64_vec_make(nb, int64_t{0}), nullptr);
+      const auto around = (!(al_vec_ref(al_head(fwr), p) == int64_t{0}));
+      if (!al_truthy(around)) {
+        return direct;
+      } else {
+        return al_and(
+          xa_air_wproof_kf_insts_p(fi, own, qis, al_fx_add(j, int64_t{1}), al_len(qis)),
           [&]() -> AlVal {
-            return xa_air_wproof_kf_insts_p(fi, own, qis, al_fx_add(j, int64_t{1}), pn);
+            return al_and(
+              xa_air_wproof_kf_insts_p(fi, own, pis, int64_t{0}, pn),
+              [&]() -> AlVal {
+                return xa_air_wproof_mid_kf_v(
+                  fi,
+                  own,
+                  al_tail(fwr),
+                  xa_air_wproof_reach_m(
+                    al_get(al_at_c<5>(fi), p),
+                    al_at_c<5>(fi),
+                    al_i64_vec_make(nb, int64_t{0})
+                  )
+                );
+              }
+            );
           }
-        ),
-        [&]() -> AlVal {
-          return al_or(
-            (!al_truthy(around)),
-            [&]() -> AlVal {
-              return al_and(
-                xa_air_wproof_kf_insts_p(fi, own, qis, al_fx_add(j, int64_t{1}), al_len(qis)),
-                [&]() -> AlVal {
-                  return al_and(
-                    xa_air_wproof_kf_insts_p(fi, own, pis, int64_t{0}, pn),
-                    [&]() -> AlVal {
-                      return xa_air_wproof_mid_kf_p(
-                        fi,
-                        own,
-                        al_map_keys(fw),
-                        xa_air_wproof_reach(al_get(al_at_c<5>(fi), p), al_at_c<5>(fi), AlMap{})
-                      );
-                    }
-                  );
-                }
-              );
-            }
-          );
-        }
-      );
+        );
+      }
     }
-  );
+  }
 }
 
 /// True when every block of `ks` that can also reach the target (`bk`) is kill-free as a whole.
@@ -6099,17 +6267,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// `(b . i)` of the instruction defining root `r`, else nil.
+/// `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
 [[nodiscard]] AlVal xa_air_wproof_def_pos(auto fi, auto r) {
-  const auto b = xa_air_wproof_l_def_blk(fi, r);
-  if ((b < int64_t{0}) || (b >= al_len(al_at_c<1>(fi)))) {
+  const auto ve = xa_air_v_val_entry(r, al_at_c<2>(fi));
+  const auto blocks = al_at_c<1>(fi);
+  const auto b = al_if((al_is_pair(ve) && al_is_int(al_nth(int64_t{3}, ve))), [&]() { return al_nth(int64_t{3}, ve); }, [&]() { return int64_t{-1}; });
+  if ((b < int64_t{0}) || (b >= al_len(blocks))) {
     return nullptr;
   } else {
-    const auto i = xa_air_wproof_dst_idx(xa_air_blk_insts(al_vec_ref(al_at_c<1>(fi), b)), int64_t{0}, r);
-    if (i < int64_t{0}) {
-      return nullptr;
+    const auto insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+    const auto vi = al_if(al_is_pair(ve), [&]() { return al_nth(int64_t{3}, al_if(al_is_pair(ve), [&]() { return al_tail(ve); }, [&]() { return nullptr; })); }, [&]() { return nullptr; });
+    if (al_is_int(vi) &&
+      (vi >= int64_t{0}) &&
+      (vi < al_len(insts)) &&
+      al_truthy(xa_air_wproof_dsts_have_p(xa_air_inst_dsts(al_vec_ref(insts, vi)), r))) {
+      return al_cons(b, vi);
     } else {
-      return al_cons(b, i);
+      const auto i = xa_air_wproof_dst_idx(insts, int64_t{0}, r);
+      if (i < int64_t{0}) {
+        return nullptr;
+      } else {
+        return al_cons(b, i);
+      }
     }
   }
 }

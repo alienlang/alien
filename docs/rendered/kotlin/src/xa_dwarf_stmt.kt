@@ -573,7 +573,8 @@ fun xaDwsLRestore(st: Any?, src: Any?): Any? {
 
 // Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 fun xaDwsLStamp(ins: Any?, d: Any?): Any? {
-    if (!pairp(ins) || !(ins.first == "air-inst") || d[0] == null || xaAirInstSrc(ins) != null) {
+    val isInst = if (vecp(ins)) ins[0] == "air-inst" else (pairp(ins) && ins.first == "air-inst")
+    if (!(isInst != null) || d[0] == null || xaAirInstSrc(ins) != null) {
         return ins
     } else {
         return xaAirMkInst(
@@ -589,7 +590,8 @@ fun xaDwsLStamp(ins: Any?, d: Any?): Any? {
 
 // Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 fun xaDwsLStampTerm(term: Any?, d: Any?): Any? {
-    if (!pairp(term) || !(term.first == "air-term") || d[0] == null || xaAirTermSrc(term) != null) {
+    val isTerm = if (vecp(term)) term[0] == "air-term" else (pairp(term) && term.first == "air-term")
+    if (!(isTerm != null) || d[0] == null || xaAirTermSrc(term) != null) {
         return term
     } else {
         return xaAirMkTerm(xaAirTermOp(term), xaAirTermArgs(term), d[0], xaAirTermAttrs(term))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2640,6 +2640,37 @@ pub fn xa_be_x64_simd_flt_lane_binop(opc: Val, ety: Val, d_a: Val, d_b: Val, tx:
     xa_be_x64_emit(vec![(if al_truthy(&(f32_p)) { 115 } else { 96 }), 5, d_a, tx], __th_4)
 }
 
+/// Zero-alloc pre-check: true iff `insts[i..n)` contains any `v.load` or `v.store` instruction.
+// local
+fn xa_be_x64_vsf_insts_vmem_p(insts: Vec<Val>, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else {
+        let op0 = xa_air_inst_op(al_vec_ref(insts, i));
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        if ((op.len() >= 6) && (al_at(op, 0) == 118) && ((op == "v.load") || (op == "v.store"))) {
+            true
+        } else {
+            xa_be_x64_vsf_insts_vmem_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Zero-alloc pre-check across `blocks[b..nb)`: skips use-count map and pick passes on non-SIMD functions.
+// local
+fn xa_be_x64_vsf_has_vmem_p(blocks: Vec<Val>, b: i64, nb: i64) -> bool {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&({
+        let is = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_be_x64_vsf_insts_vmem_p(is, 0, is.len())
+    })) {
+        true
+    } else {
+        xa_be_x64_vsf_has_vmem_p(blocks, al_wrap((b + 1)), nb)
+    }
+}
+
 /// Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
 /// v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
 /// `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
@@ -2648,15 +2679,15 @@ pub fn xa_be_x64_simd_flt_lane_binop(opc: Val, ety: Val, d_a: Val, d_b: Val, tx:
 pub fn xa_be_x64_vsib_fold_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = xa_air_v_nblks(blocks);
-    let nbs = if (nb == 0) {
-        None
-    } else {
-        xa_be_x64_vsf_blks(blocks, 0, nb, xa_air_fn_valtbl(fn_), xa_be_x64_count_fn_uses(blocks, nb, None, 0), None, None)
-    };
-    if nbs.is_none() {
+    if ((nb == 0) || (!(al_truthy(&(xa_be_x64_vsf_has_vmem_p(blocks, 0, nb)))))) {
         fn_
     } else {
-        xa_air_opt_rebuild_fn_bi(fn_, nbs, xa_air_fn_blkidx(fn_))
+        let nbs = xa_be_x64_vsf_blks(blocks, 0, nb, xa_air_fn_valtbl(fn_), xa_be_x64_count_fn_uses(blocks, nb, None, 0), None, None);
+        if nbs.is_none() {
+            fn_
+        } else {
+            xa_air_opt_rebuild_fn_bi(fn_, nbs, xa_air_fn_blkidx(fn_))
+        }
     }
 }
 
@@ -4693,54 +4724,157 @@ pub fn xa_be_x64_fpx_user_table() -> Val {
     }
 }
 
-/// Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
-pub fn xa_be_x64_legalize_fpx(orig: Val, p: Val, runtime: Val) -> Val {
-    let fn_ = xa_be_x64_fpx_fold(orig);
-    let bs = xa_air_fn_blocks(fn_);
-    let d = xa_be_x64_fpx_defs(bs, 0, 0, None, 0);
-    let mask = (tail(d) & 3);
-    let r = xa_be_x64_fpx_summary(fn_, d, runtime);
-    let nm = xa_air_fn_name(fn_);
-    let fp = (if (al_truthy(&(p)) || al_truthy(&(runtime))) { p } else { (if (al_truthy(&(xa_be_x64_fpx_any_private_p(al_at(r, 1)))) ||
-        al_truthy(&(xa_be_x64_fpx_any_private_p(al_at(r, 2))))) { xa_be_x64_fpx_user_table() } else { None }) });
-    let own = if al_truthy(&(runtime)) {
-        (if al_truthy(&(fp)) { xa_sb_get_val(nm, fp) } else { None })
+/// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
+// local
+fn xa_be_x64_fpx_args_priv_p(args: Val, rem: Val) -> bool {
+    if (!pairp(args)) {
+        if rem.is_none() {
+            None
+        } else {
+            xa_be_x64_fpx_args_priv_p(head(rem), tail(rem))
+        }
+    } else {
+        let o = head(args);
+        let tag = (if pairp(o) { head(o) } else { None });
+        if (al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-data"))) {
+            let nm = xa_air_v_op_arg1(o);
+            if al_truthy(&(xa_be_x64_fpx_private_label_p((if stringp(nm) { nm } else { nm.to_string() })))) {
+                true
+            } else {
+                xa_be_x64_fpx_args_priv_p(tail(args), rem)
+            }
+        } else if al_eq(tag, sym("blk-ref")) {
+            let a2 = xa_air_v_op_arg2(o);
+            if pairp(a2) {
+                xa_be_x64_fpx_args_priv_p(a2, (if pairp(tail(args)) { cons(tail(args), rem) } else { rem }))
+            } else {
+                xa_be_x64_fpx_args_priv_p(tail(args), rem)
+            }
+        } else if al_eq(tag, sym("sw-arm")) {
+            let br = xa_air_v_op_arg2(o);
+            let a2 = (if (pairp(br) && al_eq(head(br), sym("blk-ref"))) { xa_air_v_op_arg2(br) } else { None });
+            if pairp(a2) {
+                xa_be_x64_fpx_args_priv_p(a2, (if pairp(tail(args)) { cons(tail(args), rem) } else { rem }))
+            } else {
+                xa_be_x64_fpx_args_priv_p(tail(args), rem)
+            }
+        } else {
+            xa_be_x64_fpx_args_priv_p(tail(args), rem)
+        }
+    }
+}
+
+/// True when `op` can trigger FP feature legalization or cached-flag folding.
+// local
+fn xa_be_x64_fpx_op_interesting_p(op0: Val) -> Val {
+    let op = (if stringp(op0) { op0 } else { op0.to_string() });
+    if (op.len() >= 5) {
+        {
+            let c0 = al_at(op, 0);
+            let c2 = al_at(op, 2);
+            (
+                (
+                    (c0 == 118) &&
+                    ((c2 == 102) && ((op == "v.fma") || ((op == "v.f16.widen") || (op == "v.f16.narrow"))))
+                ) ||
+                (
+                    (c0 == 108) &&
+                    (
+                        (
+                            (c2 == 102) &&
+                            ((op == "l.fma") || ((op == "l.fmsub") || ((op == "l.f16.widen") || (op == "l.f16.narrow"))))
+                        ) ||
+                        (((c2 == 99) && (op == "l.cpu.has")) || ((c2 == 115) && (op == "l.sym.addr")))
+                    )
+                )
+            )
+        }
     } else {
         None
-    };
-    let bad = (if al_truthy(&(fp)) { xa_be_x64_fpx_member(al_at(r, 2), fp) } else { None });
-    let need = al_or(
-        al_at(r, 0),
-        || (if al_truthy(&(fp)) { xa_be_x64_fpx_member(al_at(r, 1), fp) } else { None })
-    );
-    let _check = if (al_truthy(&(bad)) || (al_truthy(&(need)) && (!al_truthy(&(own))))) {
-        panic!("{}", concat("unproven x64 FP feature in ", nm))
+    }
+}
+
+/// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
+// local
+fn xa_be_x64_fpx_user_needs_p(bs: Val, b: i64, nb: i64, is: Val, i: i64, ni: i64) -> bool {
+    if (i < ni) {
+        let in_ = al_vec_ref(is, i);
+        let op = xa_air_inst_op(in_);
+        if (al_truthy(&(xa_be_x64_fpx_op_interesting_p(op))) ||
+            al_truthy(&(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(in_), None)))) {
+            true
+        } else {
+            xa_be_x64_fpx_user_needs_p(bs, b, nb, is, al_wrap((i + 1)), ni)
+        }
+    } else if (b >= nb) {
+        None
     } else {
-        true
-    };
-    let marked = if al_truthy(&(own)) {
-        xa_air_mk_fn(
-            nm,
-            xa_air_fn_params(fn_),
-            xa_air_fn_rets(fn_),
-            xa_air_fn_effects(fn_),
-            xa_air_fn_caps(fn_),
-            bs,
-            xa_air_fn_valtbl(fn_),
-            xa_air_fn_valord(fn_),
-            xa_air_fn_blkidx(fn_),
-            cons(vec!["fpre", "avx2-fma"], xa_air_fn_attrs(fn_))
-        )
+        let blk = al_vec_ref(bs, b);
+        let tm = xa_air_blk_term(blk);
+        if ((!tm.is_none()) && al_truthy(&(xa_be_x64_fpx_args_priv_p(xa_air_term_args(tm), None)))) {
+            true
+        } else {
+            let nis = xa_air_blk_insts(blk);
+            xa_be_x64_fpx_user_needs_p(bs, al_wrap((b + 1)), nb, nis, 0, nis.len())
+        }
+    }
+}
+
+/// Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
+pub fn xa_be_x64_legalize_fpx(orig: Val, p: Val, runtime: Val) -> Val {
+    let bs0 = xa_air_fn_blocks(orig);
+    if (runtime.is_none() &&
+        p.is_none() &&
+        (!(al_truthy(&(xa_be_x64_fpx_user_needs_p(bs0, 0, xa_air_v_nblks(bs0), None, 0, 0)))))) {
+        orig
     } else {
-        fn_
-    };
-    if (mask == 0) {
-        marked
-    } else {
-        xa_air_opt_rebuild_fn(
-            marked,
-            xa_be_x64_fpx_rewrite_blocks(bs, 0, fn_, vec!["avx2-fma", "f16c"], 1, None)
-        )
+        let fn_ = xa_be_x64_fpx_fold(orig);
+        let bs = xa_air_fn_blocks(fn_);
+        let d = xa_be_x64_fpx_defs(bs, 0, 0, None, 0);
+        let mask = (tail(d) & 3);
+        let r = xa_be_x64_fpx_summary(fn_, d, runtime);
+        let nm = xa_air_fn_name(fn_);
+        let fp = (if (al_truthy(&(p)) || al_truthy(&(runtime))) { p } else { (if (al_truthy(&(xa_be_x64_fpx_any_private_p(al_at(r, 1)))) ||
+            al_truthy(&(xa_be_x64_fpx_any_private_p(al_at(r, 2))))) { xa_be_x64_fpx_user_table() } else { None }) });
+        let own = if al_truthy(&(runtime)) {
+            (if al_truthy(&(fp)) { xa_sb_get_val(nm, fp) } else { None })
+        } else {
+            None
+        };
+        let bad = (if al_truthy(&(fp)) { xa_be_x64_fpx_member(al_at(r, 2), fp) } else { None });
+        let need = al_or(
+            al_at(r, 0),
+            || (if al_truthy(&(fp)) { xa_be_x64_fpx_member(al_at(r, 1), fp) } else { None })
+        );
+        let _check = if (al_truthy(&(bad)) || (al_truthy(&(need)) && (!al_truthy(&(own))))) {
+            panic!("{}", concat("unproven x64 FP feature in ", nm))
+        } else {
+            true
+        };
+        let marked = if al_truthy(&(own)) {
+            xa_air_mk_fn(
+                nm,
+                xa_air_fn_params(fn_),
+                xa_air_fn_rets(fn_),
+                xa_air_fn_effects(fn_),
+                xa_air_fn_caps(fn_),
+                bs,
+                xa_air_fn_valtbl(fn_),
+                xa_air_fn_valord(fn_),
+                xa_air_fn_blkidx(fn_),
+                cons(vec!["fpre", "avx2-fma"], xa_air_fn_attrs(fn_))
+            )
+        } else {
+            fn_
+        };
+        if (mask == 0) {
+            marked
+        } else {
+            xa_air_opt_rebuild_fn(
+                marked,
+                xa_be_x64_fpx_rewrite_blocks(bs, 0, fn_, vec!["avx2-fma", "f16c"], 1, None)
+            )
+        }
     }
 }
 

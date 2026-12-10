@@ -853,18 +853,12 @@ function xaAirOptHFactsInsts(insts, i, n, fm, chkM, condM, carcdrM, cintM, shr1M
     const orig = al_vec_ref(insts, i);
     const ins0 = ((al_len(subst) === 0n) ? orig : xaAirOptSubstInst(orig, subst));
     const subChg = al_bool((!(al_eq(ins0, orig))));
-    const ia = (pairp(ins0) ? tail(ins0) : null);
-    const dsts = (pairp(ia) ? head(ia) : null);
-    const ib = (pairp(ia) ? tail(ia) : null);
-    const op = (pairp(ib) ? head(ib) : null);
-    const ic = (pairp(ib) ? tail(ib) : null);
-    const args = (pairp(ic) ? head(ic) : null);
-    const id = (pairp(ic) ? tail(ic) : null);
-    const facts0 = (pairp(id) ? head(id) : null);
-    const ie = (pairp(id) ? tail(id) : null);
-    const isrc = (pairp(ie) ? head(ie) : null);
-    const ig = (pairp(ie) ? tail(ie) : null);
-    const attrs = (pairp(ig) ? head(ig) : null);
+    const dsts = xaAirInstDsts(ins0);
+    const op = xaAirInstOp(ins0);
+    const args = xaAirInstArgs(ins0);
+    const facts0 = xaAirInstFacts(ins0);
+    const isrc = xaAirInstSrc(ins0);
+    const attrs = xaAirInstAttrs(ins0);
     const opstr = (stringp(op) ? op : al_str(op));
     const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
     const isCe = (al_bool((hasCe === null)) && al_equal(opstr, "h.catch.enter"));
@@ -1529,24 +1523,18 @@ function xaAirOptHDecidedSucc(term, condM) {
  * A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
  */
 // local
-/** @param {readonly unknown[]} blocks */
+/** @param {readonly unknown[]} blocks @param {ReadonlyMap<unknown, unknown>} blksM @unique blksM: !map */
 function xaAirOptHFactsRpoLoop(rpo, blocks, predsM, inEdgesM, rpoNum, idom, lhPfacts, exitM, condM, carcdrM, subst, blksM, liveM) {
   if ((rpo === null)) {
     return [subst, blksM];
   } else {
     const b = head(rpo);
     const blk = al_vec_ref(blocks, b);
-    const ba = (pairp(blk) ? tail(blk) : null);
-    const bb = (pairp(ba) ? tail(ba) : null);
-    const bname = (pairp(bb) ? head(bb) : null);
-    const bc = (pairp(bb) ? tail(bb) : null);
-    const bparams0 = (pairp(bc) ? head(bc) : null);
-    const bd = (pairp(bc) ? tail(bc) : null);
-    const insts = (pairp(bd) ? head(bd) : null);
-    const be = (pairp(bd) ? tail(bd) : null);
-    const term0 = (pairp(be) ? head(be) : null);
-    const bf = (pairp(be) ? tail(be) : null);
-    const battrs = (pairp(bf) ? head(bf) : null);
+    const bname = xaAirBlkName(blk);
+    const bparams0 = xaAirBlkParams(blk);
+    const insts = xaAirBlkInsts(blk);
+    const term0 = xaAirBlkTerm(blk);
+    const battrs = xaAirBlkAttrs(blk);
     const lpm = ((lhPfacts === null) ? null : (lhPfacts.get(b) ?? null));
     const ap = (
       ((lpm === null) || (bparams0 === null))
@@ -1647,11 +1635,6 @@ function xaAirOptHFactsRpoLoop(rpo, blocks, predsM, inEdgesM, rpoNum, idom, lhPf
     const ncarcdr = head(tail(ir10));
     const nterm = xaAirOptSubstTerm(term0, nsubst);
     const bchg = (al_truthy(pchg) ? pchg : (al_truthy(ichg) ? ichg : al_bool((!(al_eq(nterm, term0))))));
-    const nblksM = (
-      al_truthy(bchg)
-        ? mapPut(blksM, b, xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs))
-        : blksM
-    );
     const nlive = (
       al_truthy(deadP)
         ? mapPut(liveM, b, sym("none"))
@@ -1670,7 +1653,11 @@ function xaAirOptHFactsRpoLoop(rpo, blocks, predsM, inEdgesM, rpoNum, idom, lhPf
       cons(ecint, eshr1),
       (al_truthy(hasCe) ? head(ir8) : null),
       (al_truthy(hasCe) ? head(ir9) : null)
-    ]), ncond, ncarcdr, nsubst, nblksM, nlive);
+    ]), ncond, ncarcdr, nsubst, (
+      al_truthy(bchg)
+        ? mapPut(blksM, b, xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs))
+        : blksM
+    ), nlive);
   }
 }
 
@@ -1684,7 +1671,8 @@ function xaAirOptHMergeBlks(blocks, b, nb, blksM, acc) {
   }
 }
 
-/** Builds succs, preds, and in-edges for AIR-H facts, skipping instruction scans when no handler block exists. */
+/** Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers. */
+/** @param {ReadonlyMap<unknown, unknown>} succsM @param {ReadonlyMap<unknown, unknown>} predsM @param {ReadonlyMap<unknown, unknown>} inEdgesM @unique succsM: !map, predsM: !map, inEdgesM: !map */
 function xaAirOptHCfgLoop(blocks, b, nb, blkidx, hasHnd, succsM, predsM, inEdgesM) {
   if ((b >= nb)) {
     return [succsM, predsM, inEdgesM];
@@ -1702,7 +1690,7 @@ function xaAirOptHCfgLoop(blocks, b, nb, blkidx, hasHnd, succsM, predsM, inEdges
         : tedges
     );
     const succs = xaAirVEdgesToSuccs(alledges, null);
-    return xaAirOptHCfgLoop(blocks, al_wrap((b + 1n)), nb, blkidx, hasHnd, mapPut(succsM, b, succs), xaAirVAddPreds(b, succs, predsM), xaAirVAddInEdges(b, alledges, inEdgesM));
+    return xaAirOptHCfgLoop(blocks, al_wrap((b + 1n)), nb, blkidx, hasHnd, mapPut(succsM, b, succs), xaAirOptAddPredsU(b, succs, predsM), xaAirOptAddInEdgesU(b, alledges, inEdgesM));
   }
 }
 
@@ -1766,7 +1754,11 @@ function xaAirOptHFactsMulti(blocks, blkidx, nb) {
   const hasLoop = xaAirOptHAnyBackedgeP(rpo, predsM, rpoNum);
   const idom = (
     al_truthy(hasLoop)
-      ? xaAirVComputeIdomLoop(rpo, predsM, mapPut(new Map(), 0n, 0n), xaAirOptRnMap(rpo, rpoNum))
+      ? (
+        Array.isArray(rpoNum)
+          ? xaAirOptIdomDense(rpo, predsM, nb, rpoNum)
+          : xaAirVComputeIdomLoop(rpo, predsM, mapPut(new Map(), 0n, 0n), xaAirOptRnMap(rpo, rpoNum))
+      )
       : new Map()
   );
   const lhs = (
@@ -1974,18 +1966,12 @@ function xaAirOptHCfoldInsts(insts, i, n, cvalM, cb1M, acc, chg) {
     return [(al_truthy(chg) ? xaAirListToVec(reverse(acc)) : insts), cvalM, cb1M, chg];
   } else {
     const ins = al_vec_ref(insts, i);
-    const ia = (pairp(ins) ? tail(ins) : null);
-    const dsts = (pairp(ia) ? head(ia) : null);
-    const ib = (pairp(ia) ? tail(ia) : null);
-    const op = (pairp(ib) ? head(ib) : null);
-    const ic = (pairp(ib) ? tail(ib) : null);
-    const args = (pairp(ic) ? head(ic) : null);
-    const id = (pairp(ic) ? tail(ic) : null);
-    const facts = (pairp(id) ? head(id) : null);
-    const ie = (pairp(id) ? tail(id) : null);
-    const src = (pairp(ie) ? head(ie) : null);
-    const ig = (pairp(ie) ? tail(ie) : null);
-    const attrs = (pairp(ig) ? head(ig) : null);
+    const dsts = xaAirInstDsts(ins);
+    const op = xaAirInstOp(ins);
+    const args = xaAirInstArgs(ins);
+    const facts = xaAirInstFacts(ins);
+    const src = xaAirInstSrc(ins);
+    const attrs = xaAirInstAttrs(ins);
     const opstr = (stringp(op) ? op : al_str(op));
     const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
     if ((al_equal(opstr, "h.const") && stringp(d0) && pairp(args))) {
@@ -3491,6 +3477,7 @@ function xaAirOptHFnSlotFixVisitBlks(blocks, b, nb, valtbl, fnFixMap, nrets, acc
 }
 
 /** Seeds GFP with all-true booleans for every local fn with at least one return. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirOptHFnSlotFixInit(funcs, acc) {
   if ((funcs === null)) {
     return acc;
@@ -3502,6 +3489,7 @@ function xaAirOptHFnSlotFixInit(funcs, acc) {
 }
 
 /** One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map */
 function xaAirOptHFnSlotFixIter(funcs, acc, chg, prevMap) {
   if ((funcs === null)) {
     return cons(acc, chg);
@@ -4068,7 +4056,11 @@ function xaAirOptHInlineLocalFns(funcs, dataKinds) {
         ? candMap
         : xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap)
     );
-    const fixM1 = xaAirOptHFnSlotFixBuild(devirtFns);
+    const fixM1 = (
+      al_truthy(xaAirOptHMvCandsP(mapKeys(candMap2), candMap2))
+        ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, null))
+        : new Map()
+    );
     const pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, null, null);
     if (al_eq(pass1, devirtFns)) {
       return pass1;
@@ -4080,7 +4072,11 @@ function xaAirOptHInlineLocalFns(funcs, dataKinds) {
           ? candP1
           : xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1)
       );
-      const fixM2 = xaAirOptHFnSlotFixBuild(devirt2);
+      const fixM2 = (
+        al_truthy(xaAirOptHMvCandsP(mapKeys(candMap3), candMap3))
+          ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, null))
+          : new Map()
+      );
       if ((al_len(candMap3) === 0n)) {
         return devirt2;
       } else {

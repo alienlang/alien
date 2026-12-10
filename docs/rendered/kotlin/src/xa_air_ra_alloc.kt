@@ -1274,37 +1274,6 @@ fun xaAirRaAllocSlot(actHeap: Any?, freeHeap: Any?, nextIdx: Any?, s: Any?, e: A
     }
 }
 
-// Linear scan records register locations immediately and queues spills for a separate, start-ordered slot pass.
-// An eviction spills the occupant's whole interval, including its history before the current scan position.
-// State: `(vec loc-map active spills wst used pmax)`; only a weighted eviction materializes the lazy spill weights, and
-// `pmax[i]` is the latest end of the occupants dropped from register i's list (xa-air-ra-lx-relocate).
-fun xaAirRaLsSpillIv(iv: Any?, st: Any?): Any? {
-    return listOf(st[0], st[1], Pair(iv, st[2]), st[3], st[4], st[5])
-}
-
-// Assigns a register to `iv`, spilling the one interfering occupant when necessary. An occupant's fixed register is
-// only a preference (constraint lowering moves a spilled vreg into the register its fixed operands name), so a fixed
-// hint never shields a cold value from eviction.
-fun xaAirRaLxEvictAndTake(iv: Any?, rs: Any?, i: Any?, nm: Any?, st: Any?): Any? {
-    val s = iv[2]
-    val occ = st[1][i.toInt()]
-    val ent = xaAirRaLxConflict(occ, rs, s, null)
-    when {
-        ent == null -> {
-            return xaAirRaLxAssign(iv, rs, i, nm, st)
-        }
-        ent == "many" -> {
-            return null
-        }
-        else -> {
-            val other = ent.second.second
-            val active = (st[1] + (i to xaAirRaOccDrop(occ, ent, null)))
-            val evicted = listOf((st[0] - other[0]), active, st[2], st[3], st[4], st[5])
-            return xaAirRaLsSpillIv(other, xaAirRaLxAssign(iv, rs, i, nm, evicted))
-        }
-    }
-}
-
 // Pack spill homes by closed intervals, never reusing a slot at a touching boundary. Keep traced and raw homes separate.
 // Doing this after all evictions gives every spill the same reuse opportunities, regardless of discovery order.
 fun xaAirRaPackSpillSlots(ivs: Any?, allowGcP: Any?, locs: Any?, ga: Any?, gf: Any?, gn: Any?, ra: Any?, rf: Any?, rn: Any?, sizes: Any?): Any? {
@@ -1628,25 +1597,6 @@ fun xaAirRaIvWeight(vid: Any?, weightM: Any?): Any? {
     }
 }
 
-// Binds `iv` to register index `i` (name `nm`) in `loc-map` and adds it, with its live ranges `rs`, to the register's
-// occupants (expired ones dropped, their latest end kept in `pmax`; an unreferenced interval occupies nothing).
-fun xaAirRaLxAssign(iv: Any?, rs: Any?, i: Any?, nm: Any?, st: Any?): Any? {
-    val s = iv[2]
-    val active = st[1]
-    val occ = active[i.toInt()]
-    val pm = st[5]
-    val dm = if (s < 0L) -1L else xaAirRaOccDroppedMax(occ, s, -1L)
-    val ar1 = if (s < 0L) active else (active + (i to Pair(Pair(iv[3], Pair(rs, iv)), xaAirRaOccLive(occ, s, null))))
-    return listOf(
-        (st[0] + (iv[0] to nm)),
-        ar1,
-        st[2],
-        st[3],
-        st[4] or (1L shl i),
-        if (dm > pm[i.toInt()]) (pm + (i to dm)) else pm
-    )
-}
-
 // Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
 fun xaAirRaOccDroppedMax(occ: Any?, s: Any?, m: Any?): Any? {
     when {
@@ -1697,9 +1647,8 @@ fun xaAirRaLxRelocPick(cands: Any?, q: Any?, v: Any?, vrs: Any?, vcm: Any?, acti
     }
 }
 
-// Register the sole occupant `ent` of register `q` may move to (a used one first), or -1. A `val` of a raw-copied class
-// (xa-air-ra-lx-raw-copied) never moves into a root register, where its raw members could no longer share it.
-fun xaAirRaLxRelocTarget(ent: Any?, q: Any?, cx: Any?, st: Any?): Any? {
+// Read-only relocation target search taking `active` and `pm` directly.
+private fun xaAirRaLxRelocTargetU(ent: Any?, q: Any?, cx: Any?, active: Any?, pm: Any?, used: Long): Long {
     val v = ent.second.second
     val code = xaAirRaLxCandCode(v, cx[3])
     if (code == null || v[2] < 0L) {
@@ -1708,44 +1657,27 @@ fun xaAirRaLxRelocTarget(ent: Any?, q: Any?, cx: Any?, st: Any?): Any? {
         val vc = cx[6][code.toInt()]
         val vrs = ent.second.first
         val vcm = if (code == 1L && cx[13].containsKey(xaAirRaIvClass(v))) xaAirRaLxClobMask(v, cx) or cx[7][0] else xaAirRaLxClobMask(v, cx)
-        val r = xaAirRaLxRelocPick(vc, q, v, vrs, vcm, st[1], st[5], st[4], true)
+        val r = xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, true)
         if (r >= 0L) {
             return r
         } else {
-            return xaAirRaLxRelocPick(vc, q, v, vrs, vcm, st[1], st[5], st[4], null)
+            return xaAirRaLxRelocPick(vc, q, v, vrs, vcm, active, pm, used, null)
         }
     }
 }
 
-// Moves the occupant `ent` from register `q` to register `r`, then binds `iv` (ranges `rs`) to `q`.
-fun xaAirRaLxMoveAndTake(iv: Any?, rs: Any?, q: Any?, ent: Any?, r: Any?, cx: Any?, st: Any?): Any? {
-    val v = ent.second.second
-    val names = cx[4]
-    val active = st[1]
-    val a1 = ((active + (q to xaAirRaOccDrop(active[q.toInt()], ent, null))) + (r to Pair(ent, active[r.toInt()])))
-    return xaAirRaLxAssign(
-        iv,
-        rs,
-        q,
-        names[q.toInt()],
-        listOf((st[0] + (v[0] to names[r.toInt()])), a1, st[2], st[3], st[4] or (1L shl r), st[5])
-    )
-}
-
-// Relocation for `iv` (ranges `rs`, start `s`, clobber mask `cm`) over its candidate registers `cands`: the first one
-// whose only conflicting occupant can move to another register (xa-air-ra-lx-reloc-target); returns the state with the
-// occupant moved and `iv` placed there, or nil when no occupant can move.
-fun xaAirRaLxRelocate(iv: Any?, rs: Any?, s: Any?, cm: Any?, cands: Any?, cx: Any?, st: Any?): Any? {
+// Read-only relocation search returning `(list q ent r)` or nil (no mutation of `active` or `loc-map`).
+private fun xaAirRaLxRelocFind(iv: Any?, rs: Any?, s: Any?, cm: Any?, cands: Any?, cx: Any?, active: Any?, pm: Any?, used: Long): Any? {
     if (cands == null) {
         return null
     } else {
         val q = cands.first
-        val ent = if ((cm and (1L shl q)) == 0L) xaAirRaLxConflict(st[1][q.toInt()], rs, s, null) else null
-        val r = if (pairp(ent)) xaAirRaLxRelocTarget(ent, q, cx, st) else -1L
+        val ent = if ((cm and (1L shl q)) == 0L) xaAirRaLxConflict(active[q.toInt()], rs, s, null) else null
+        val r = if (pairp(ent)) xaAirRaLxRelocTargetU(ent, q, cx, active, pm, used) else -1L
         if (r >= 0L) {
-            return xaAirRaLxMoveAndTake(iv, rs, q, ent, r, cx, st)
+            return listOf(q, ent, r)
         } else {
-            return xaAirRaLxRelocate(iv, rs, s, cm, cands.second, cx, st)
+            return xaAirRaLxRelocFind(iv, rs, s, cm, cands.second, cx, active, pm, used)
         }
     }
 }
@@ -1801,26 +1733,6 @@ fun xaAirRaLxFindEvict(cands: Any?, active: Any?, rs: Any?, s: Any?, cm: Any?, e
         } else {
             return xaAirRaLxFindEvict(cands.second, active, rs, s, cm, e, ivD, ivW, weightM, best, bestW, bestEnd)
         }
-    }
-}
-
-// Spill weights of a linear-scan state, computed on first use from its lazy `(vec 'lazy order blks vregs)` marker
-// (most functions never evict, so they never pay for the weights); nil when the state carries no weights.
-fun xaAirRaLxWeights(st: Any?): Any? {
-    val w = st[3]
-    if (vecp(w)) {
-        return xaAirRaComputeWeights(w[1], w[2], if (w.size > 3L) w[3] else null)
-    } else {
-        return w
-    }
-}
-
-// The state with its weight slot holding the materialized spill weight map.
-fun xaAirRaLxWithWeights(st: Any?, wm: Any?): Any? {
-    if (wm == st[3]) {
-        return st
-    } else {
-        return (st + (3L to wm))
     }
 }
 
@@ -2111,52 +2023,49 @@ fun xaAirRaLxCandIdx(r: Any?, idxM: Any?, cmask: Any?): Any? {
     }
 }
 
-// Evicts for `iv` into register index `ev` (xa-air-ra-lx-evict-and-take), spilling `iv` when `ev` is -1 or the eviction
-// is refused.
-fun xaAirRaLxEvictOrSpill(iv: Any?, rs: Any?, ev: Any?, cx: Any?, st: Any?): Any? {
-    if (ev < 0L) {
-        return xaAirRaLsSpillIv(iv, st)
-    } else {
-        val r = xaAirRaLxEvictAndTake(iv, rs, ev, cx[4][ev.toInt()], st)
-        if (r == null) {
-            return xaAirRaLsSpillIv(iv, st)
-        } else {
-            return r
-        }
-    }
-}
-
 // Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, edge-copy partners, entry-parameter
 // preferences, free registers and density eviction, in that order. A `val` live where the integer values outnumber the
 // registers raws may use inside a loop (xa-air-ra-raw-hot-p) takes pool 9 (root registers first) and accepts only root
 // registers from its hints, leaving the caller-saved registers to the raws; any other `val` of a raw-copied class
 // (xa-air-ra-lx-raw-copied) accepts only caller-saved hints, so a root register never spreads to it along an edge copy.
-fun xaAirRaLsStep(iv: Any?, cx: Any?, st: Any?): Any? {
-    val s = iv[2]
-    val code0 = xaAirRaLxCandCode(iv, cx[3])
-    val rp = cx[12]
-    val valP = (numberp(code0) && code0 == 1L && s >= 0L)
-    val hot = (valP != null && rp != null && xaAirRaRawHotP(rp, xaAirRaIvRanges(iv)) != null)
-    val code = if (hot != null) 9L else code0
-    val cands = if (code == null) null else cx[6][code.toInt()]
-    val pm = cx[7]
-    when {
-        cands == null -> {
-            return xaAirRaLsSpillIv(iv, st)
-        }
-        s < 0L -> {
-            return xaAirRaLxAssign(iv, null, cands.first, cx[4][cands.first.toInt()], st)
-        }
-        hot != null -> {
-            return xaAirRaLxStepLive(iv, s, cands, pm[0], cx, st)
-        }
-        (valP != null && cx[13].containsKey(xaAirRaIvClass(iv))) -> {
-            return xaAirRaLxStepLive(iv, s, cands, xaAirRaBmAndnot(pm[1], pm[0]), cx, st)
-        }
-        else -> {
-            return xaAirRaLxStepLive(iv, s, cands, pm[code.toInt()], cx, st)
-        }
+// Copies `src[i..n)` into `!vec` `dst`.
+// !unique: dst: !vec, -> !vec
+private fun xaAirRaCopyUvec(src: Any?, i: Long, n: Long, dst: List<Any?>): List<Any?> {
+    if (i >= n) {
+        return dst
+    } else {
+        return xaAirRaCopyUvec(src, i + 1L, n, vecSet(dst, i, src[i.toInt()]))
     }
+}
+
+// Copies `src[i..n)` (`i64-vec` or `vec`) into `!i64-vec` `dst`.
+// !unique: dst: !i64-vec, -> !i64-vec
+private fun xaAirRaCopyUi64v(src: Any?, i: Long, n: Long, dst: LongArray): LongArray {
+    if (i >= n) {
+        return dst
+    } else {
+        return xaAirRaCopyUi64v(
+            src,
+            i + 1L,
+            n,
+            i64VecSet(dst, i, if (i64Vecp(src)) src[i.toInt()] else src[i.toInt()])
+        )
+    }
+}
+
+fun xaAirRaLsStep(iv: Any?, cx: Any?, st: Any?): Any? {
+    val p0 = st[5]
+    val pn = if (i64Vecp(p0)) p0.size else p0.size
+    return xaAirRaLsLoopU(
+        listOf(iv),
+        cx,
+        st[0],
+        st[1],
+        st[2],
+        st[3],
+        st[4],
+        if (i64Vecp(p0)) p0 else xaAirRaCopyUi64v(p0, 0L, pn, i64VecMake(pn, -1L))
+    )
 }
 
 // Adds 1 at the start and -1 past the end of each range of `rs` to the difference vector `dv` (ends past it dropped).
@@ -2311,51 +2220,164 @@ fun xaAirRaLxRawPressure(ivs: Any?, target: Any?, allowRawRootP: Any?, order: An
     }
 }
 
-// ls-step for a referenced interval with candidate index list `cands` (mask `cmask`): the fixed hint first, then (its
-// register taken) a free candidate, an occupant relocation or an eviction.
-fun xaAirRaLxStepLive(iv: Any?, s: Any?, cands: Any?, cmask: Any?, cx: Any?, st: Any?): Any? {
+// Binds `iv` to register index `i` (name `nm`) in `loc-map` and updates `active` and `pm`, then resumes `ls-loop-u`.
+private fun xaAirRaLxAssignU(iv: Any?, rs: Any?, i: Long, nm: Any?, restIvs: Any?, cx: Any?, locMap: Any?, active: Any?, spills: Any?, wst: Any?, used: Long, pm: Any?): Any? {
+    val s = iv[2]
+    val occ = active[i.toInt()]
+    val dm = if (s < 0L) -1L else xaAirRaOccDroppedMax(occ, s, -1L)
+    return xaAirRaLsLoopU(
+        restIvs,
+        cx,
+        (locMap + (iv[0] to nm)),
+        if (s < 0L) active else vecSet(active, i, Pair(Pair(iv[3], Pair(rs, iv)), xaAirRaOccLive(occ, s, null))),
+        spills,
+        wst,
+        used or (1L shl i),
+        if (dm > pm[i.toInt()]) i64VecSet(pm, i, dm) else pm
+    )
+}
+
+// Relocates occupant `ent` from `q` to `r`, then assigns `iv` to `q` and resumes `ls-loop-u`.
+private fun xaAirRaLxMoveU(iv: Any?, rs: Any?, q: Long, ent: Any?, r: Long, restIvs: Any?, cx: Any?, locMap: Any?, active: Any?, spills: Any?, wst: Any?, used: Long, pm: Any?): Any? {
+    val v = ent.second.second
+    val names = cx[4]
+    val a1 = vecSet(active, q, xaAirRaOccDrop(active[q.toInt()], ent, null))
+    val a2 = vecSet(a1, r, Pair(ent, a1[r.toInt()]))
+    return xaAirRaLxAssignU(
+        iv,
+        rs,
+        q,
+        names[q.toInt()],
+        restIvs,
+        cx,
+        (locMap + (v[0] to names[r.toInt()])),
+        a2,
+        spills,
+        wst,
+        used or (1L shl r),
+        pm
+    )
+}
+
+// Evicts conflicting occupant of `ev` (or spills `iv`), then resumes `ls-loop-u`.
+private fun xaAirRaLxEvictU(iv: Any?, rs: Any?, ev: Long, restIvs: Any?, cx: Any?, locMap: Any?, active: Any?, spills: Any?, wst: Any?, used: Long, pm: Any?): Any? {
+    if (ev < 0L) {
+        return xaAirRaLsLoopU(restIvs, cx, locMap, active, Pair(iv, spills), wst, used, pm)
+    } else {
+        val s = iv[2]
+        val occ = active[ev.toInt()]
+        val ent = xaAirRaLxConflict(occ, rs, s, null)
+        val nm = cx[4][ev.toInt()]
+        when {
+            ent == null -> {
+                return xaAirRaLxAssignU(iv, rs, ev, nm, restIvs, cx, locMap, active, spills, wst, used, pm)
+            }
+            ent == "many" -> {
+                return xaAirRaLsLoopU(restIvs, cx, locMap, active, Pair(iv, spills), wst, used, pm)
+            }
+            else -> {
+                val other = ent.second.second
+                return xaAirRaLxAssignU(
+                    iv,
+                    rs,
+                    ev,
+                    nm,
+                    restIvs,
+                    cx,
+                    (locMap - other[0]),
+                    vecSet(active, ev, xaAirRaOccDrop(occ, ent, null)),
+                    Pair(other, spills),
+                    wst,
+                    used,
+                    pm
+                )
+            }
+        }
+    }
+}
+
+// Unboxed linear-scan step: honors fixed hints, ties, edge-copy partners, free regs, relocation, and eviction.
+private fun xaAirRaLxStepLiveU(iv: Any?, s: Long, cands: Any?, cmask: Any?, restIvs: Any?, cx: Any?, locMap: Any?, active: Any?, spills: Any?, wst: Any?, used: Long, pm: Any?): Any? {
     val rs = xaAirRaIvRanges(iv)
     val cm = xaAirRaLxClobMask(iv, cx)
-    val active = st[1]
     val names = cx[4]
     val fi = xaAirRaLxCandIdx(iv[6], cx[5], cmask)
     when {
         !(fi >= 0L && (cm and (1L shl fi)) == 0L) -> {
-            return xaAirRaLxStepHints(iv, s, rs, cm, cands, cmask, cx, st)
+            return xaAirRaLxStepHintsU(
+                iv, s, rs, cm, cands, cmask, restIvs, cx, locMap, active, spills, wst, used,
+                pm
+            )
         }
         xaAirRaLxFitsP(active[fi.toInt()], rs, s) != null -> {
-            return xaAirRaLxAssign(iv, rs, fi, names[fi.toInt()], st)
+            return xaAirRaLxAssignU(
+                iv,
+                rs,
+                fi,
+                names[fi.toInt()],
+                restIvs,
+                cx,
+                locMap,
+                active,
+                spills,
+                wst,
+                used,
+                pm
+            )
         }
         else -> {
             val alt = xaAirRaLxPickFree(cands, active, rs, s, cm, cx[11], iv[0])
-            val rl = if (alt >= 0L) null else xaAirRaLxRelocate(iv, rs, s, cm, cands, cx, st)
+            val rl = if (alt >= 0L) null else xaAirRaLxRelocFind(iv, rs, s, cm, cands, cx, active, pm, used)
             when {
                 alt >= 0L -> {
-                    return xaAirRaLxAssign(iv, rs, alt, names[alt.toInt()], st)
+                    return xaAirRaLxAssignU(
+                        iv,
+                        rs,
+                        alt,
+                        names[alt.toInt()],
+                        restIvs,
+                        cx,
+                        locMap,
+                        active,
+                        spills,
+                        wst,
+                        used,
+                        pm
+                    )
                 }
                 rl != null -> {
-                    return rl
+                    return xaAirRaLxMoveU(
+                        iv,
+                        rs,
+                        nth(0L, rl),
+                        nth(1L, rl),
+                        nth(2L, rl),
+                        restIvs,
+                        cx,
+                        locMap,
+                        active,
+                        spills,
+                        wst,
+                        used,
+                        pm
+                    )
                 }
                 else -> {
-                    val wm = xaAirRaLxWeights(st)
-                    val st1 = xaAirRaLxWithWeights(st, wm)
+                    val wm = if (vecp(wst)) xaAirRaComputeWeights(wst[1], wst[2], if (wst.size > 3L) wst[3] else null) else wst
                     val e = iv[3]
                     val ivW = xaAirRaIvWeight(iv[0], wm)
                     val ivD = xaAirRaIvDensity(iv, ivW)
                     val fconf = xaAirRaLxConflict(active[fi.toInt()], rs, s, null)
                     val ev = if (xaAirRaEvictOneW(fconf, s, e, ivD, ivW, wm) >= 0L) fi else xaAirRaLxFindEvict(cands, active, rs, s, cm, e, ivD, ivW, wm, -1L, 0L, -1L)
-                    return xaAirRaLxEvictOrSpill(iv, rs, ev, cx, st1)
+                    return xaAirRaLxEvictU(iv, rs, ev, restIvs, cx, locMap, active, spills, wm, used, pm)
                 }
             }
         }
     }
 }
 
-// Hint tiers after the fixed hint: the tied source's register (a pure copy may also share it), then the secondary tie's
-// (x86-64 commutative ops), then xa-air-ra-lx-step-rest.
-fun xaAirRaLxStepHints(iv: Any?, s: Any?, rs: Any?, cm: Any?, cands: Any?, cmask: Any?, cx: Any?, st: Any?): Any? {
-    val active = st[1]
-    val locMap = st[0]
+// Unboxed hint tiers: primary tied register, secondary tie, then partner/entry/free/evict.
+private fun xaAirRaLxStepHintsU(iv: Any?, s: Long, rs: Any?, cm: Any?, cands: Any?, cmask: Any?, restIvs: Any?, cx: Any?, locMap: Any?, active: Any?, spills: Any?, wst: Any?, used: Long, pm: Any?): Any? {
     val names = cx[4]
     val idxM = cx[5]
     val tied = iv[7]
@@ -2368,46 +2390,125 @@ fun xaAirRaLxStepHints(iv: Any?, s: Any?, rs: Any?, cm: Any?, cands: Any?, cmask
             val tocc = active[ti.toInt()]
             (xaAirRaLxFitsP(tocc, rs, s) != null || xaAirRaLxCopyFitsP(tocc, iv, rs, s) != null)
         } != null) {
-        return xaAirRaLxAssign(iv, rs, ti, names[ti.toInt()], st)
+        return xaAirRaLxAssignU(
+            iv,
+            rs,
+            ti,
+            names[ti.toInt()],
+            restIvs,
+            cx,
+            locMap,
+            active,
+            spills,
+            wst,
+            used,
+            pm
+        )
     } else {
         val t2 = if (pf >= 0L) null else xaAirRaIvTied2(iv)
         val t2loc = if (t2 == null) null else locMap[t2]
         val t2i = if (stringp(t2loc)) xaAirRaLxCandIdx(t2loc, idxM, cmask) else -1L
         if (t2i >= 0L && (cm and (1L shl t2i)) == 0L && xaAirRaLxFitsP(active[t2i.toInt()], rs, s) != null) {
-            return xaAirRaLxAssign(iv, rs, t2i, names[t2i.toInt()], st)
+            return xaAirRaLxAssignU(
+                iv,
+                rs,
+                t2i,
+                names[t2i.toInt()],
+                restIvs,
+                cx,
+                locMap,
+                active,
+                spills,
+                wst,
+                used,
+                pm
+            )
         } else {
-            return xaAirRaLxStepRest(iv, s, rs, cm, cands, cmask, cx, st)
+            return xaAirRaLxStepRestU(
+                iv, s, rs, cm, cands, cmask, restIvs, cx, locMap, active, spills, wst, used,
+                pm
+            )
         }
     }
 }
 
-// Hint tiers after the ties: an edge-copy partner's register, the entry-parameter preference, then a free candidate,
-// else an occupant relocation, density eviction or a spill.
-fun xaAirRaLxStepRest(iv: Any?, s: Any?, rs: Any?, cm: Any?, cands: Any?, cmask: Any?, cx: Any?, st: Any?): Any? {
-    val active = st[1]
+// Unboxed fallback tiers: edge-copy partner, chain partner, entry preference, free reg, relocation, eviction.
+private fun xaAirRaLxStepRestU(iv: Any?, s: Long, rs: Any?, cm: Any?, cands: Any?, cmask: Any?, restIvs: Any?, cx: Any?, locMap: Any?, active: Any?, spills: Any?, wst: Any?, used: Long, pm: Any?): Any? {
     val names = cx[4]
     val idxM = cx[5]
-    val pp = xaAirRaLxPartnerW(iv, cmask, active, rs, s, cm, st[0], idxM, cx)
+    val pp = xaAirRaLxPartnerW(iv, cmask, active, rs, s, cm, locMap, idxM, cx)
     if (pp >= 0L) {
-        return xaAirRaLxAssign(iv, rs, pp, names[pp.toInt()], st)
+        return xaAirRaLxAssignU(
+            iv,
+            rs,
+            pp,
+            names[pp.toInt()],
+            restIvs,
+            cx,
+            locMap,
+            active,
+            spills,
+            wst,
+            used,
+            pm
+        )
     } else {
-        val cp = xaAirRaLxChainPartner(iv, cmask, active, rs, s, cm, st[0], idxM, cx)
+        val cp = xaAirRaLxChainPartner(iv, cmask, active, rs, s, cm, locMap, idxM, cx)
         val pf = if (cp >= 0L) cp else xaAirRaLxCandIdx(iv[10], idxM, cmask)
         if (pf >= 0L && (cm and (1L shl pf)) == 0L && xaAirRaLxFitsP(active[pf.toInt()], rs, s) != null) {
-            return xaAirRaLxAssign(iv, rs, pf, names[pf.toInt()], st)
+            return xaAirRaLxAssignU(
+                iv,
+                rs,
+                pf,
+                names[pf.toInt()],
+                restIvs,
+                cx,
+                locMap,
+                active,
+                spills,
+                wst,
+                used,
+                pm
+            )
         } else {
-            val r = xaAirRaLxPickFreeCs(cands, active, rs, s, cm, cx, st, iv[0])
-            val rl = if (r >= 0L) null else xaAirRaLxRelocate(iv, rs, s, cm, cands, cx, st)
+            val r = xaAirRaLxPickFreeCsU(cands, active, rs, s, cm, cx, used, iv[0])
+            val rl = if (r >= 0L) null else xaAirRaLxRelocFind(iv, rs, s, cm, cands, cx, active, pm, used)
             when {
                 r >= 0L -> {
-                    return xaAirRaLxAssign(iv, rs, r, names[r.toInt()], st)
+                    return xaAirRaLxAssignU(
+                        iv,
+                        rs,
+                        r,
+                        names[r.toInt()],
+                        restIvs,
+                        cx,
+                        locMap,
+                        active,
+                        spills,
+                        wst,
+                        used,
+                        pm
+                    )
                 }
                 rl != null -> {
-                    return rl
+                    return xaAirRaLxMoveU(
+                        iv,
+                        rs,
+                        nth(0L, rl),
+                        nth(1L, rl),
+                        nth(2L, rl),
+                        restIvs,
+                        cx,
+                        locMap,
+                        active,
+                        spills,
+                        wst,
+                        used,
+                        pm
+                    )
                 }
                 else -> {
-                    val wm = xaAirRaLxWeights(st)
-                    val st1 = xaAirRaLxWithWeights(st, wm)
+                    val wm = if (vecp(wst)) xaAirRaComputeWeights(wst[1], wst[2], if (wst.size > 3L) wst[3] else null) else wst
                     val ivW = xaAirRaIvWeight(iv[0], wm)
                     val ev = xaAirRaLxFindEvict(
                         cands,
@@ -2423,11 +2524,100 @@ fun xaAirRaLxStepRest(iv: Any?, s: Any?, rs: Any?, cm: Any?, cands: Any?, cmask:
                         0L,
                         -1L
                     )
-                    return xaAirRaLxEvictOrSpill(iv, rs, ev, cx, st1)
+                    return xaAirRaLxEvictU(iv, rs, ev, restIvs, cx, locMap, active, spills, wm, used, pm)
                 }
             }
         }
     }
+}
+
+// Unboxed linear-scan driver across `sorted-ivs` (zero per-vreg `st` boxing allocations).
+private fun xaAirRaLsLoopU(sortedIvs: Any?, cx: Any?, locMap: Any?, active: Any?, spills: Any?, wst: Any?, used: Long, pm: Any?): Any? {
+    if (sortedIvs == null) {
+        return listOf(locMap, active, spills, wst, used, pm)
+    } else {
+        val iv = sortedIvs.first
+        val rest = sortedIvs.second
+        val s = iv[2]
+        val code0 = xaAirRaLxCandCode(iv, cx[3])
+        val rp = cx[12]
+        val valP = (numberp(code0) && code0 == 1L && s >= 0L)
+        val hot = (valP != null && rp != null && xaAirRaRawHotP(rp, xaAirRaIvRanges(iv)) != null)
+        val code = if (hot != null) 9L else code0
+        val cands = if (code == null) null else cx[6][code.toInt()]
+        val pmask = cx[7]
+        when {
+            cands == null -> {
+                return xaAirRaLsLoopU(rest, cx, locMap, active, Pair(iv, spills), wst, used, pm)
+            }
+            s < 0L -> {
+                return xaAirRaLxAssignU(
+                    iv,
+                    null,
+                    cands.first,
+                    cx[4][cands.first.toInt()],
+                    rest,
+                    cx,
+                    locMap,
+                    active,
+                    spills,
+                    wst,
+                    used,
+                    pm
+                )
+            }
+            hot != null -> {
+                return xaAirRaLxStepLiveU(iv, s, cands, pmask[0], rest, cx, locMap, active, spills, wst, used, pm)
+            }
+            (valP != null && cx[13].containsKey(xaAirRaIvClass(iv))) -> {
+                return xaAirRaLxStepLiveU(
+                    iv,
+                    s,
+                    cands,
+                    xaAirRaBmAndnot(pmask[1], pmask[0]),
+                    rest,
+                    cx,
+                    locMap,
+                    active,
+                    spills,
+                    wst,
+                    used,
+                    pm
+                )
+            }
+            else -> {
+                return xaAirRaLxStepLiveU(
+                    iv,
+                    s,
+                    cands,
+                    pmask[code.toInt()],
+                    rest,
+                    cx,
+                    locMap,
+                    active,
+                    spills,
+                    wst,
+                    used,
+                    pm
+                )
+            }
+        }
+    }
+}
+
+// Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+private fun xaAirRaLsRun(sortedIvs: Any?, cx: Any?, target: Any?, wst: Any?): Any? {
+    val n = xaAirRaTgtRegNames(target).size
+    return xaAirRaLsLoopU(
+        sortedIvs,
+        cx,
+        emptyMap(),
+        xaAirListToVec(xaAirRaLxNils(n, null)),
+        null,
+        wst,
+        0L,
+        i64VecMake(n, -1L)
+    )
 }
 
 // Drives the linear-scan allocator across all intervals sorted by start position.
@@ -2442,14 +2632,7 @@ fun xaAirRaLsLoop(sortedIvs: Any?, cx: Any?, st: Any?): Any? {
 // Initial linear-scan state for `target` (one empty occupancy list per numbered register) with weight slot `wst`.
 fun xaAirRaLxInitSt(target: Any?, wst: Any?): Any? {
     val n = xaAirRaTgtRegNames(target).size
-    return listOf(
-        emptyMap(),
-        xaAirListToVec(xaAirRaLxNils(n, null)),
-        null,
-        wst,
-        0L,
-        xaAirListToVec(xaAirRaPaRep(-1L, n, null))
-    )
+    return listOf(emptyMap(), xaAirListToVec(xaAirRaLxNils(n, null)), null, wst, 0L, i64VecMake(n, -1L))
 }
 
 // A list of `n` nils.
@@ -2491,7 +2674,8 @@ fun xaAirRaFilterOrderedUsed(regs: XaAirRaRegList, usedM: XaAirRaStrSet, acc: Xa
 }
 
 // Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
-fun xaAirRaOffsetGcLocMap(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?, accM: Any?, accList: Any?): Any? {
+// !unique: accM: !map
+fun xaAirRaOffsetGcLocMap(vregs: Any?, i: Any?, n: Any?, k: Any?, locMap: Any?, accM: Map<Any?, Any?>, accList: Any?): Any? {
     if (i >= n) {
         return Pair(accM, xaAirListToVec(reverse(accList)))
     } else {
@@ -4145,10 +4329,11 @@ fun xaAirRaAllocateOpts(mfn: Any?, target: Any?, needMovesP: Any?): Any? {
         val clobMap = xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo))
         val allowGcP = xaAirRaAllowGcSpillP(mfn, null, xaAirRaIvinfoSafepoints(ivinfo))
         val allowRawRootP = (!(allowGcP != null) && !(xaAirRaMfnMayStageP(mfn) != null))
-        val st = xaAirRaLsLoop(
+        val st = xaAirRaLsRun(
             sortedIvs,
             xaAirRaLxContext(target, clobMap, allowGcP, allowRawRootP, true, null, sortedIvs),
-            xaAirRaLxInitSt(target, null)
+            target,
+            null
         )
         val homes = xaAirRaLxSpillHomes(st, allowGcP)
         return xaAirRaFinalizeFrameAndResUsed(
@@ -4181,7 +4366,7 @@ fun xaAirRaAllocateOpts(mfn: Any?, target: Any?, needMovesP: Any?): Any? {
             val clobMap = xaAirRaClobMapWithSoft(xaAirRaIvinfoClobMap(ivinfo), xaAirRaIvinfoSoft(ivinfo))
             val allowGcP = xaAirRaAllowGcSpillP(mfn, true, xaAirRaIvinfoSafepoints(ivinfo))
             val allowRawRootP = (!(allowGcP != null) && !(xaAirRaMfnMayStageP(mfn) != null))
-            val st = xaAirRaLsLoop(
+            val st = xaAirRaLsRun(
                 sortedIvs,
                 xaAirRaLxLoopCx(
                     xaAirRaLxContext(
@@ -4206,7 +4391,8 @@ fun xaAirRaAllocateOpts(mfn: Any?, target: Any?, needMovesP: Any?): Any? {
                     mfn[2].size,
                     sortedIvs
                 ),
-                xaAirRaLxInitSt(target, listOf("lazy", order, mfn[3], mfn[2]))
+                target,
+                listOf("lazy", order, mfn[3], mfn[2])
             )
             val homes = xaAirRaLxSpillHomes(st, allowGcP)
             return xaAirRaFinalizeFrameAndResLive(
@@ -4660,131 +4846,240 @@ fun xaAirRaRematSpOpP(op: Any?): Any? {
     }
 }
 
-// Pass 1 over one block: records the running safepoint count at each candidate definition (`name -> (b k)`) and
-// returns `(defpos total)`.
-fun xaAirRaRematSpDefs(insts: Any?, i: Long, n: Long, b: Long, k: Long, defs: Any?, defpos: Any?): Any? {
-    if (i >= n) {
-        return listOf(defpos, k)
-    } else {
-        val ins = insts[i.toInt()]
-        val op = xaAirInstOp(ins).toString()
-        val dsts = xaAirInstDsts(ins)
-        val dn = if (pairp(dsts) && dsts.second == null) nth(0L, dsts.first) else null
-        val dp = if (dn != null && defs.containsKey(dn)) (defpos + (dn to listOf(b, k))) else defpos
-        return xaAirRaRematSpDefs(
-            insts,
-            i + 1L,
-            n,
-            b,
-            if (xaAirRaRematSpOpP(op) != null) k + 1L else k,
-            defs,
-            dp
-        )
+// Marks a list of variable names into unique `!map` `bad`.
+// !unique: bad: !map, -> !map
+private fun xaAirRaRematMarkBadU(xs: Any?, ys: Any?, bad: Map<Any?, Any?>): Map<Any?, Any?> {
+    when {
+        pairp(xs) -> {
+            return xaAirRaRematMarkBadU(xs.second, ys, (bad + (xs.first to true)))
+        }
+        pairp(ys) -> {
+            return xaAirRaRematMarkBadU(null, ys.second, (bad + (ys.first to true)))
+        }
+        else -> {
+            return bad
+        }
     }
 }
 
-// Pass 1 over all blocks: `(defpos totals)` with `totals` mapping block -> safepoint count.
-fun xaAirRaRematSpScan(blocks: Any?, b: Long, nb: Long, defs: Any?, defpos: Any?, totals: Any?): Any? {
-    if (b >= nb) {
-        return listOf(defpos, totals)
-    } else {
-        val insts = xaAirBlkInsts(blocks[b.toInt()])
-        val r = xaAirRaRematSpDefs(insts, 0L, insts.size, b, 0L, defs, defpos)
-        return xaAirRaRematSpScan(blocks, b + 1L, nb, defs, nth(0L, r), (totals + (b to nth(1L, r))))
+// Fused single-pass pre-split scanner: collects remat `defs`, `bad`, `(b . k)` safepoint `defpos`, per-block safepoint
+// `totals` (`!i64-vec`), and `any-sp` in one pass over all blocks with zero persistent HAMT churn.
+// !unique: defs: !map, bad: !map, defpos: !map, totals: !i64-vec
+private fun xaAirRaRematPreScan(blocks: List<Any?>, b: Long, nb: Long, i: Long, insts: Any?, ni: Long, k: Long, tname: Any?, defs: Map<Any?, Any?>, bad: Map<Any?, Any?>, defpos: Map<Any?, Any?>, totals: LongArray, anySp: Any?): Any? {
+    when {
+        i < ni -> {
+            val ins = insts[i.toInt()]
+            val op0 = xaAirInstOp(ins)
+            val op = if (stringp(op0)) op0 else op0.toString()
+            val dsts = xaAirInstDsts(ins)
+            val args = xaAirInstArgs(ins)
+            val pinned = op == "h.refine"
+            val fvars = xaAirRaRematFactVars(xaAirInstFacts(ins), null)
+            val pvars = if (pinned != null) xaAirRaRematArgVars(args, null) else null
+            val cand = ((op == "h.const" &&
+                    pairp(dsts) &&
+                    dsts.second == null &&
+                    run {
+                        val dt = nth(1L, dsts.first)
+                        (if (stringp(dt)) dt else dt.toString()) == "val"
+                    } &&
+                    pairp(args) &&
+                    args.second == null &&
+                    xaAirRaRematImmP(args.first, tname) != null) ||
+                xaAirRaRematF64P(op, dsts, args, tname) != null)
+            val dn = if (cand != null) nth(0L, dsts.first) else null
+            val dup = (cand != null && defs.containsKey(dn))
+            val sp = xaAirRaRematSpOpP(op)
+            val nk = if (sp != null) k + 1L else k
+            return xaAirRaRematPreScan(
+                blocks,
+                b,
+                nb,
+                i + 1L,
+                insts,
+                ni,
+                nk,
+                tname,
+                if (cand != null && !(dup != null)) (defs + (dn to ins)) else defs,
+                run {
+                    val b1: Map<Any?, Any?> = if (fvars == null && pvars == null) bad else xaAirRaRematMarkBadU(fvars, pvars, bad) // !unique
+                    if (dup != null) {
+                        (b1 + (dn to true))
+                    } else {
+                        b1
+                    }
+                },
+                if (cand != null && !(dup != null)) (defpos + (dn to Pair(b - 1L, k))) else defpos,
+                totals,
+                (anySp != null || sp != null)
+            )
+        }
+        b >= nb -> {
+            return listOf(defs, bad, defpos, if (b > 0L) i64VecSet(totals, b - 1L, k) else totals, anySp)
+        }
+        else -> {
+            val `is` = xaAirBlkInsts(blocks[b.toInt()])
+            return xaAirRaRematPreScan(
+                blocks,
+                b + 1L,
+                nb,
+                0L,
+                `is`,
+                `is`.size,
+                0L,
+                tname,
+                defs,
+                bad,
+                defpos,
+                if (b > 0L) i64VecSet(totals, b - 1L, k) else totals,
+                anySp
+            )
+        }
     }
 }
 
-// Adds to `split` the candidates among `vns` whose value is live across a safepoint at a use in block `b` after `k`
-// safepoints: a later safepoint in the defining block, or any safepoint before the use (in either block).
-fun xaAirRaRematSpUses(vns: Any?, b: Long, k: Long, defpos: Any?, totals: Any?, bad: Any?, split: Any?): Any? {
-    if (vns == null) {
+// Adds to unique `!map` `split` every candidate variable in a flat `blk-ref` edge argument list.
+// !unique: split: !map, -> !map
+private fun xaAirRaRematSpBargsU(args: Any?, b: Long, k: Long, defpos: Any?, totals: LongArray, bad: Any?, split: Map<Any?, Any?>): Map<Any?, Any?> {
+    if (args == null) {
         return split
     } else {
-        val vn = vns.first
-        val dp = defpos[vn]
-        val cross = (dp != null &&
-            !bad.containsKey(vn) &&
-            if (nth(0L, dp) == b) k > nth(1L, dp) else (k > 0L || totals[nth(0L, dp)] > nth(1L, dp)))
-        return xaAirRaRematSpUses(
-            vns.second,
-            b,
-            k,
-            defpos,
-            totals,
-            bad,
-            if (cross != null) (split + (vn to true)) else split
-        )
+        val a = args.first
+        if (pairp(a) && a.first == "var") {
+            val vn = nth(1L, a)
+            val dp = defpos[vn]
+            val cross = (dp != null &&
+                !bad.containsKey(vn) &&
+                if (dp.first == b) k > dp.second else (k > 0L || totals[dp.first.toInt()] > dp.second))
+            return xaAirRaRematSpBargsU(
+                args.second,
+                b,
+                k,
+                defpos,
+                totals,
+                bad,
+                if (cross != null) (split + (vn to true)) else split
+            )
+        } else {
+            return xaAirRaRematSpBargsU(args.second, b, k, defpos, totals, bad, split)
+        }
     }
 }
 
-// Pass 2 over one block's instructions and terminator, collecting safepoint-crossing constants.
-fun xaAirRaRematSpBlk(insts: Any?, i: Long, n: Long, term: Any?, b: Long, k: Long, defpos: Any?, totals: Any?, bad: Any?, split: Any?): Any? {
-    if (i >= n) {
-        if (term == null) {
-            return split
-        } else {
-            return xaAirRaRematSpUses(
-                xaAirRaRematAllVars(xaAirTermArgs(term), null),
+// Adds to unique `!map` `split` every candidate variable referenced in operand list `args` across a safepoint.
+// !unique: split: !map, -> !map
+private fun xaAirRaRematSpArgsU(args: Any?, b: Long, k: Long, defpos: Any?, totals: LongArray, bad: Any?, split: Map<Any?, Any?>): Map<Any?, Any?> {
+    if (args == null) {
+        return split
+    } else {
+        val a = args.first
+        val tag = if (pairp(a)) a.first else null
+        when {
+            tag == "var" -> {
+                val vn = nth(1L, a)
+                val dp = defpos[vn]
+                val cross = (dp != null &&
+                    !bad.containsKey(vn) &&
+                    if (dp.first == b) k > dp.second else (k > 0L || totals[dp.first.toInt()] > dp.second))
+                return xaAirRaRematSpArgsU(
+                    args.second,
+                    b,
+                    k,
+                    defpos,
+                    totals,
+                    bad,
+                    if (cross != null) (split + (vn to true)) else split
+                )
+            }
+            tag == "blk-ref" -> {
+                return xaAirRaRematSpArgsU(
+                    args.second,
+                    b,
+                    k,
+                    defpos,
+                    totals,
+                    bad,
+                    xaAirRaRematSpBargsU(nth(2L, a), b, k, defpos, totals, bad, split)
+                )
+            }
+            (tag == "sw-arm" && pairp(nth(2L, a)) && (nth(2L, a)).first == "blk-ref") -> {
+                return xaAirRaRematSpArgsU(
+                    args.second,
+                    b,
+                    k,
+                    defpos,
+                    totals,
+                    bad,
+                    xaAirRaRematSpBargsU(nth(2L, nth(2L, a)), b, k, defpos, totals, bad, split)
+                )
+            }
+            else -> {
+                return xaAirRaRematSpArgsU(args.second, b, k, defpos, totals, bad, split)
+            }
+        }
+    }
+}
+
+// Pass 2 over all blocks using `!map` `split` and O(1) `i64-vec` `totals`.
+// !unique: split: !map, -> !map
+private fun xaAirRaRematSpSplitU(blocks: List<Any?>, b: Long, nb: Long, i: Long, insts: Any?, ni: Long, term: Any?, k: Long, defpos: Any?, totals: LongArray, bad: Any?, split: Map<Any?, Any?>): Map<Any?, Any?> {
+    when {
+        i < ni -> {
+            val ins = insts[i.toInt()]
+            val op0 = xaAirInstOp(ins)
+            val op = if (stringp(op0)) op0 else op0.toString()
+            return xaAirRaRematSpSplitU(
+                blocks,
                 b,
-                k,
+                nb,
+                i + 1L,
+                insts,
+                ni,
+                term,
+                if (xaAirRaRematSpOpP(op) != null) k + 1L else k,
+                defpos,
+                totals,
+                bad,
+                xaAirRaRematSpArgsU(xaAirInstArgs(ins), b - 1L, k, defpos, totals, bad, split)
+            )
+        }
+        term != null -> {
+            return xaAirRaRematSpSplitU(
+                blocks,
+                b,
+                nb,
+                0L,
+                null,
+                0L,
+                null,
+                0L,
+                defpos,
+                totals,
+                bad,
+                xaAirRaRematSpArgsU(xaAirTermArgs(term), b - 1L, k, defpos, totals, bad, split)
+            )
+        }
+        b >= nb -> {
+            return split
+        }
+        else -> {
+            val blk = blocks[b.toInt()]
+            val `is` = xaAirBlkInsts(blk)
+            return xaAirRaRematSpSplitU(
+                blocks,
+                b + 1L,
+                nb,
+                0L,
+                `is`,
+                `is`.size,
+                xaAirBlkTerm(blk),
+                0L,
                 defpos,
                 totals,
                 bad,
                 split
             )
         }
-    } else {
-        val ins = insts[i.toInt()]
-        val s1 = xaAirRaRematSpUses(
-            xaAirRaRematAllVars(xaAirInstArgs(ins), null),
-            b,
-            k,
-            defpos,
-            totals,
-            bad,
-            split
-        )
-        return xaAirRaRematSpBlk(
-            insts,
-            i + 1L,
-            n,
-            term,
-            b,
-            if (xaAirRaRematSpOpP(xaAirInstOp(ins).toString()) != null) k + 1L else k,
-            defpos,
-            totals,
-            bad,
-            s1
-        )
-    }
-}
-
-// Pass 2 over all blocks.
-fun xaAirRaRematSpSplit(blocks: Any?, b: Long, nb: Long, defpos: Any?, totals: Any?, bad: Any?, split: Any?): Any? {
-    if (b >= nb) {
-        return split
-    } else {
-        val blk = blocks[b.toInt()]
-        return xaAirRaRematSpSplit(
-            blocks,
-            b + 1L,
-            nb,
-            defpos,
-            totals,
-            bad,
-            xaAirRaRematSpBlk(
-                xaAirBlkInsts(blk),
-                0L,
-                xaAirBlkInsts(blk).size,
-                xaAirBlkTerm(blk),
-                b,
-                0L,
-                defpos,
-                totals,
-                bad,
-                split
-            )
-        )
     }
 }
 
@@ -4797,13 +5092,45 @@ fun xaAirRaRematPresplit(airFn0: Any?, target: Any?): Any? {
     val airFn = xaAirRaXcMarkExitCalls(airFn0, target)
     val blocks = xaAirFnBlocks(airFn)
     val nb = blocks.size
-    val sc = xaAirRaRematScanBlks(blocks, 0L, nb, xaAirRaTgtName(target), emptyMap(), emptyMap())
-    if ((nth(0L, sc)).size == 0L) {
+    val sc = run {
+        if (nb == 0L) {
+            null
+        } else {
+            xaAirRaRematPreScan(
+                blocks,
+                0L,
+                nb,
+                0L,
+                null,
+                0L,
+                0L,
+                xaAirRaTgtName(target),
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                i64VecMake(nb, 0L),
+                null
+            )
+        }
+    }
+    if (sc == null || !(nth(4L, sc) != null) || (nth(0L, sc)).size == 0L) {
         return airFn
     } else {
-        val p1 = xaAirRaRematSpScan(blocks, 0L, nb, nth(0L, sc), emptyMap(), emptyMap())
         val split = xaAirRaRematPresplitKeep(
-            xaAirRaRematSpSplit(blocks, 0L, nb, nth(0L, p1), nth(1L, p1), nth(1L, sc), emptyMap()),
+            xaAirRaRematSpSplitU(
+                blocks,
+                0L,
+                nb,
+                0L,
+                null,
+                0L,
+                null,
+                0L,
+                nth(2L, sc),
+                nth(3L, sc),
+                nth(1L, sc),
+                emptyMap()
+            ),
             nth(0L, sc),
             target
         )

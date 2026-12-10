@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1124,8 +1124,9 @@ pub fn xa_air_opt_bw_after(wl: Val, h: i64, cx: Val, rset: Val, seen: Val, zset:
     }
 }
 
-/// Map of every SSA name the blocks `bs` define (parameters and instruction results) to t.
-pub fn xa_air_opt_bw_defs(bs: Val, cx: Val, acc: Val) -> Val {
+/// Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`.
+// !unique: acc: !map, -> !map
+pub fn xa_air_opt_bw_defs(bs: Val, cx: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if bs.is_none() {
         acc
     } else {
@@ -1135,7 +1136,8 @@ pub fn xa_air_opt_bw_defs(bs: Val, cx: Val, acc: Val) -> Val {
 }
 
 /// `acc` with the names of the `(name type ...)` entries `ds` mapped to t.
-pub fn xa_air_opt_bw_put_names(ds: Val, acc: Val) -> Val {
+// !unique: acc: !map, -> !map
+pub fn xa_air_opt_bw_put_names(ds: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if ds.is_none() {
         acc
     } else {
@@ -1144,7 +1146,8 @@ pub fn xa_air_opt_bw_put_names(ds: Val, acc: Val) -> Val {
 }
 
 /// `acc` with the destinations of instructions `insts` from `i` mapped to t.
-pub fn xa_air_opt_bw_def_insts(insts: Vec<Val>, i: i64, acc: Val) -> Val {
+// !unique: acc: !map, -> !map
+pub fn xa_air_opt_bw_def_insts(insts: Vec<Val>, i: i64, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (i >= insts.len()) {
         acc
     } else {
@@ -1476,17 +1479,19 @@ pub fn xa_air_opt_bw_other_groups(gs: Val, k: Val, acc: Val) -> Val {
 /// vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
 pub fn xa_air_opt_bw_plan_region(h: i64, hs: Val, inc: Val, m: i64, mems: Val, ilim: i64, cx: Val) -> Val {
     let w = xa_air_opt_bw_walk(vec![xa_air_opt_bw_rid(nth(2, hs), cx)], h, m, cx, HashMap::new(), HashMap::new(), 0);
-    let dm = (if w.is_none() { None } else { xa_air_opt_bw_defs(map_keys(head(w)), cx, HashMap::new()) });
-    let ab = if w.is_none() {
-        None
-    } else {
+    let wk = (if w.is_none() { None } else { map_keys(head(w)) });
+    let w_ok = ((!w.is_none()) && (xa_air_opt_bw_ninsts(wk, cx, 0) <= ilim));
+    let dm = (if al_truthy(&(w_ok)) { xa_air_opt_bw_defs(wk, cx, HashMap::new()) } else { None });
+    let ab = if al_truthy(&(w_ok)) {
         xa_air_opt_bw_absorb(map_keys(tail(w)), cx, head(w), dm, None)
+    } else {
+        None
     };
     let rset = (if ab.is_none() { None } else { head(ab) });
-    let rl = (if ab.is_none() { None } else { map_keys(rset) });
+    let rl = (if ab.is_none() { None } else { (if tail(ab).is_none() { wk } else { map_keys(rset) }) });
     let ok = if (!ab.is_none()) {
         if al_truthy(&(xa_air_opt_bw_preds_in_p(cx[3].get(m), rset))) {
-            if (xa_air_opt_bw_ninsts(rl, cx, 0) <= ilim) {
+            if (tail(ab).is_none() || (xa_air_opt_bw_ninsts(rl, cx, 0) <= ilim)) {
                 if al_truthy(&(xa_air_opt_bw_mems_in_p(mems, rset, h))) {
                     if al_truthy(&(xa_air_opt_bw_region_ok_p(rl, cx))) {
                         xa_air_opt_bw_idoms_clear_p(h, rset, cx[5], cx[0].len())
@@ -1510,7 +1515,7 @@ pub fn xa_air_opt_bw_plan_region(h: i64, hs: Val, inc: Val, m: i64, mems: Val, i
     } else {
         None
     };
-    let dr = (if af.is_none() { None } else { xa_air_opt_bw_defs(rl, cx, HashMap::new()) });
+    let dr = (if af.is_none() { None } else { (if tail(ab).is_none() { dm } else { xa_air_opt_bw_defs(rl, cx, HashMap::new()) }) });
     let lo = if af.is_none() {
         None
     } else {
@@ -4822,6 +4827,57 @@ fn xa_air_opt_lh_rw_blks(bids: Val, bm: Val, km: Val) -> Val {
     }
 }
 
+/// Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
+// local
+fn xa_air_opt_lh_insts_cand_p(insts: Vec<Val>, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op0 = xa_air_inst_op(ins);
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        if (al_truthy(&(xa_air_opt_lh_op_ok_p(op))) &&
+            al_truthy(&({
+                let args = xa_air_inst_args(ins);
+                if pairp(args) {
+                    if pairp(tail(args)) {
+                        if al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) {
+                            {
+                                let c = xa_air_v_op_arg1(nth(1, args));
+                                (numberp(c) && ((!f64p(c)) && (!al_truthy(&(xa_air_opt_kb_imm32_p(c))))))
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }))) {
+            true
+        } else {
+            xa_air_opt_lh_insts_cand_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
+// local
+fn xa_air_opt_lh_has_cand_p(blocks: Vec<Val>, b: i64, nb: i64) -> bool {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&({
+        let is = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_opt_lh_insts_cand_p(is, 0, is.len())
+    })) {
+        true
+    } else {
+        xa_air_opt_lh_has_cand_p(blocks, al_wrap((b + 1)), nb)
+    }
+}
+
 /// Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
 pub fn xa_air_opt_l_hoist_imm64_fn(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
@@ -4829,6 +4885,7 @@ pub fn xa_air_opt_l_hoist_imm64_fn(fn_: Val) -> Val {
     let blkidx = xa_air_fn_blkidx(fn_);
     if ((nb <= 1) ||
         blkidx.is_none() ||
+        (!(al_truthy(&(xa_air_opt_lh_has_cand_p(blocks, 0, nb))))) ||
         (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, nb, blkidx))))) ||
         al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) ||
         al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks)))) {

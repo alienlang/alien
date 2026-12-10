@@ -696,8 +696,8 @@
     (t (xa-air-opt-bw-after (xa-append-fast (xa-air-opt-bw-succs (car wl) cx) (cdr wl)) h cx rset (put seen (car wl) t) zset
          (fx- n 1)))))
 
-;; Map of every SSA name the blocks `bs` define (parameters and instruction results) to t.
-(def xa-air-opt-bw-defs (bs cx acc)
+;; Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`.
+(def xa-air-opt-bw-defs (bs cx (acc !map)) -> !map
   (if (null bs)
     acc
     (let ((blk (xa-air-opt-bw-blk (car bs) cx)))
@@ -705,11 +705,11 @@
         (xa-air-opt-bw-def-insts (xa-air-blk-insts blk) 0 (xa-air-opt-bw-put-names (xa-air-blk-params blk) acc))))))
 
 ;; `acc` with the names of the `(name type ...)` entries `ds` mapped to t.
-(def xa-air-opt-bw-put-names (ds acc)
+(def xa-air-opt-bw-put-names (ds (acc !map)) -> !map
   (if (null ds) acc (xa-air-opt-bw-put-names (cdr ds) (put acc (car (car ds)) t))))
 
 ;; `acc` with the destinations of instructions `insts` from `i` mapped to t.
-(def xa-air-opt-bw-def-insts ((insts vec) (i i64) acc)
+(def xa-air-opt-bw-def-insts ((insts vec) (i i64) (acc !map)) -> !map
   (if (fx>= i (vec-len insts))
     acc
     (xa-air-opt-bw-def-insts insts (fx+ i 1) (xa-air-opt-bw-put-names (xa-air-inst-dsts (vec-ref insts i)) acc))))
@@ -918,16 +918,26 @@
 ;; vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
 (def xa-air-opt-bw-plan-region ((h i64) hs inc (m i64) mems (ilim i64) cx)
   (let* ((w (xa-air-opt-bw-walk (list (xa-air-opt-bw-rid (nth 2 hs) cx)) h m cx (map) (map) 0))
-         (dm (if (null w) nil (xa-air-opt-bw-defs (map-keys (car w)) cx (map))))
-         (ab (if (null w) nil (xa-air-opt-bw-absorb (map-keys (cdr w)) cx (car w) dm nil)))
+         (wk (if (null w) nil (map-keys (car w))))
+         (w-ok (and (not (null w)) (fx<= (xa-air-opt-bw-ninsts wk cx 0) ilim)))
+         (dm (if w-ok (xa-air-opt-bw-defs wk cx (map)) nil))
+         (ab (if w-ok (xa-air-opt-bw-absorb (map-keys (cdr w)) cx (car w) dm nil) nil))
          (rset (if (null ab) nil (car ab)))
-         (rl (if (null ab) nil (map-keys rset)))
+         (rl
+           (cond
+             ((null ab) nil)
+             ((null (cdr ab)) wk)
+             (t (map-keys rset))))
          (ok (and (not (null ab)) (xa-air-opt-bw-preds-in-p (get (vec-ref cx 3) m) rset)
-                  (fx<= (xa-air-opt-bw-ninsts rl cx 0) ilim)
+                  (or (null (cdr ab)) (fx<= (xa-air-opt-bw-ninsts rl cx 0) ilim))
                   (xa-air-opt-bw-mems-in-p mems rset h) (xa-air-opt-bw-region-ok-p rl cx)
                   (xa-air-opt-bw-idoms-clear-p h rset (vec-ref cx 5) (vec-len (vec-ref cx 0)))))
          (af (if ok (xa-air-opt-bw-after (xa-air-opt-bw-succs m cx) h cx rset (put (map) m t) (map) (vec-len (vec-ref cx 0))) nil))
-         (dr (if (null af) nil (xa-air-opt-bw-defs rl cx (map))))
+         (dr
+           (cond
+             ((null af) nil)
+             ((null (cdr ab)) dm)
+             (t (xa-air-opt-bw-defs rl cx (map)))))
          (lo (if (null af) nil (xa-air-opt-bw-liveouts (xa-append-fast (cdr ab) (map-keys (car af))) cx rset (cdr ab) m dr (map) nil))))
     (if (or (null lo) (not (car lo)) (fx> (xa-list-len (cdr lo)) 16) (xa-air-opt-bw-f64-crowded-p (cdr lo) (car af) h cx))
       nil
@@ -2868,12 +2878,35 @@
            (nv (xa-air-opt-lh-rw-insts iv 0 (vec-len iv) km nil nil)))
       (xa-air-opt-lh-rw-blks (cdr bids) (if (null nv) bm (put bm b nv)) km))))
 
+;; Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
+(def- xa-air-opt-lh-insts-cand-p ((insts vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (op0 (xa-air-inst-op ins))
+           (op (if (stringp op0) op0 (str op0))))
+      (if (and (xa-air-opt-lh-op-ok-p op)
+               (let ((args (xa-air-inst-args ins)))
+                 (and (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+                      (let ((c (xa-air-v-op-arg1 (nth 1 args))))
+                        (and (numberp c) (not (f64p c)) (not (xa-air-opt-kb-imm32-p c)))))))
+        t
+        (xa-air-opt-lh-insts-cand-p insts (fx+ i 1) n)))))
+
+;; Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
+(def- xa-air-opt-lh-has-cand-p ((blocks vec) (b i64) (nb i64)) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-opt-lh-insts-cand-p is 0 (vec-len is))) t)
+    (t (xa-air-opt-lh-has-cand-p blocks (fx+ b 1) nb))))
+
 ;; Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
 (def xa-air-opt-l-hoist-imm64-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (if (vecp blocks) (vec-len blocks) 0))
          (blkidx (xa-air-fn-blkidx fn)))
     (if (or (fx<= nb 1) (null blkidx)
+            (not (xa-air-opt-lh-has-cand-p blocks 0 nb))
             (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
             (xa-air-opt-has-handler-p blocks 0 nb)
             (xa-air-opt-rpo-has-hcase-p (xa-air-opt-licm-iota 0 nb nil) blocks))

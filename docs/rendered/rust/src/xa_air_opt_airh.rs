@@ -809,18 +809,12 @@ fn xa_air_opt_h_facts_insts(insts: Vec<Val>, i: i64, n: i64, fm: Val, chk_m: Val
         let orig = al_vec_ref(insts, i);
         let ins0 = (if (subst.len() == 0) { orig } else { xa_air_opt_subst_inst(orig, subst) });
         let sub_chg = (!(al_eq(ins0, orig)));
-        let ia = (if pairp(ins0) { tail(ins0) } else { None });
-        let dsts = (if pairp(ia) { head(ia) } else { None });
-        let ib = (if pairp(ia) { tail(ia) } else { None });
-        let op = (if pairp(ib) { head(ib) } else { None });
-        let ic = (if pairp(ib) { tail(ib) } else { None });
-        let args = (if pairp(ic) { head(ic) } else { None });
-        let id = (if pairp(ic) { tail(ic) } else { None });
-        let facts0 = (if pairp(id) { head(id) } else { None });
-        let ie = (if pairp(id) { tail(id) } else { None });
-        let isrc = (if pairp(ie) { head(ie) } else { None });
-        let ig = (if pairp(ie) { tail(ie) } else { None });
-        let attrs = (if pairp(ig) { head(ig) } else { None });
+        let dsts = xa_air_inst_dsts(ins0);
+        let op = xa_air_inst_op(ins0);
+        let args = xa_air_inst_args(ins0);
+        let facts0 = xa_air_inst_facts(ins0);
+        let isrc = xa_air_inst_src(ins0);
+        let attrs = xa_air_inst_attrs(ins0);
         let opstr = (if stringp(op) { op } else { op.to_string() });
         let d0 = (if pairp(dsts) { xa_air_v_dst_name(head(dsts)) } else { None });
         let is_ce = (has_ce.is_none() && (opstr == "h.catch.enter"));
@@ -1500,23 +1494,18 @@ pub fn xa_air_opt_h_decided_succ(term: Val, cond_m: Val) -> Val {
 /// reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
 /// A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
 // local
-fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Vec<Val>, preds_m: Val, in_edges_m: Val, rpo_num: Val, idom: Val, lh_pfacts: Val, exit_m: Val, cond_m: Val, carcdr_m: Val, subst: Val, blks_m: Val, live_m: Val) -> Val {
+// !unique: blks_m: !map
+fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Vec<Val>, preds_m: Val, in_edges_m: Val, rpo_num: Val, idom: Val, lh_pfacts: Val, exit_m: Val, cond_m: Val, carcdr_m: Val, subst: Val, blks_m: HashMap<Val, Val>, live_m: Val) -> Val {
     if rpo.is_none() {
         vec![subst, blks_m]
     } else {
         let b = head(rpo);
         let blk = al_vec_ref(blocks, b);
-        let ba = (if pairp(blk) { tail(blk) } else { None });
-        let bb = (if pairp(ba) { tail(ba) } else { None });
-        let bname = (if pairp(bb) { head(bb) } else { None });
-        let bc = (if pairp(bb) { tail(bb) } else { None });
-        let bparams0 = (if pairp(bc) { head(bc) } else { None });
-        let bd = (if pairp(bc) { tail(bc) } else { None });
-        let insts = (if pairp(bd) { head(bd) } else { None });
-        let be = (if pairp(bd) { tail(bd) } else { None });
-        let term0 = (if pairp(be) { head(be) } else { None });
-        let bf = (if pairp(be) { tail(be) } else { None });
-        let battrs = (if pairp(bf) { head(bf) } else { None });
+        let bname = xa_air_blk_name(blk);
+        let bparams0 = xa_air_blk_params(blk);
+        let insts = xa_air_blk_insts(blk);
+        let term0 = xa_air_blk_term(blk);
+        let battrs = xa_air_blk_attrs(blk);
         let lpm = (if lh_pfacts.is_none() { None } else { lh_pfacts.get(b) });
         let ap = if (lpm.is_none() || bparams0.is_none()) {
             cons(bparams0, None)
@@ -1632,11 +1621,6 @@ fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Vec<Val>, preds_m: Val, in_edge
         } else {
             (if al_truthy(&(ichg)) { ichg } else { (!(al_eq(nterm, term0))) })
         };
-        let nblks_m = if al_truthy(&(bchg)) {
-            map_put(blks_m, b, xa_air_mk_blk(b, bname, bparams, ninsts, nterm, battrs))
-        } else {
-            blks_m
-        };
         let nlive = if al_truthy(&(dead_p)) {
             map_put(live_m, b, sym("none"))
         } else {
@@ -1655,7 +1639,11 @@ fn xa_air_opt_h_facts_rpo_loop(rpo: Val, blocks: Vec<Val>, preds_m: Val, in_edge
             cons(ecint, eshr1),
             (if al_truthy(&(has_ce)) { head(ir8) } else { None }),
             (if al_truthy(&(has_ce)) { head(ir9) } else { None })
-        ]), ncond, ncarcdr, nsubst, nblks_m, nlive)
+        ]), ncond, ncarcdr, nsubst, if al_truthy(&(bchg)) {
+            map_put(blks_m, b, xa_air_mk_blk(b, bname, bparams, ninsts, nterm, battrs))
+        } else {
+            blks_m
+        }, nlive)
     }
 }
 
@@ -1669,8 +1657,9 @@ pub fn xa_air_opt_h_merge_blks(blocks: Val, b: Val, nb: Val, blks_m: Val, acc: V
     }
 }
 
-/// Builds succs, preds, and in-edges for AIR-H facts, skipping instruction scans when no handler block exists.
-pub fn xa_air_opt_h_cfg_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, has_hnd: Val, succs_m: Val, preds_m: Val, in_edges_m: Val) -> Val {
+/// Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers.
+// !unique: succs_m: !map, preds_m: !map, in_edges_m: !map
+pub fn xa_air_opt_h_cfg_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, has_hnd: Val, succs_m: HashMap<Val, Val>, preds_m: HashMap<Val, Val>, in_edges_m: HashMap<Val, Val>) -> Val {
     if (b >= nb) {
         vec![succs_m, preds_m, in_edges_m]
     } else {
@@ -1691,7 +1680,7 @@ pub fn xa_air_opt_h_cfg_loop(blocks: Val, b: Val, nb: Val, blkidx: Val, has_hnd:
             tedges
         };
         let succs = xa_air_v_edges_to_succs(alledges, None);
-        xa_air_opt_h_cfg_loop(blocks, al_wrap((b + 1)), nb, blkidx, has_hnd, map_put(succs_m, b, succs), xa_air_v_add_preds(b, succs, preds_m), xa_air_v_add_in_edges(b, alledges, in_edges_m))
+        xa_air_opt_h_cfg_loop(blocks, al_wrap((b + 1)), nb, blkidx, has_hnd, map_put(succs_m, b, succs), xa_air_opt_add_preds_u(b, succs, preds_m), xa_air_opt_add_in_edges_u(b, alledges, in_edges_m))
     }
 }
 
@@ -1755,12 +1744,16 @@ fn xa_air_opt_h_facts_multi(blocks: Val, blkidx: Val, nb: i64) -> Val {
     let in_edges_m = nth(2, hcfg);
     let has_loop = xa_air_opt_h_any_backedge_p(rpo, preds_m, rpo_num);
     let idom = if al_truthy(&(has_loop)) {
-        xa_air_v_compute_idom_loop(
-            rpo,
-            preds_m,
-            map_put(HashMap::new(), 0, 0),
-            xa_air_opt_rn_map(rpo, rpo_num)
-        )
+        if i64_vecp(rpo_num) {
+            xa_air_opt_idom_dense(rpo, preds_m, nb, rpo_num)
+        } else {
+            xa_air_v_compute_idom_loop(
+                rpo,
+                preds_m,
+                map_put(HashMap::new(), 0, 0),
+                xa_air_opt_rn_map(rpo, rpo_num)
+            )
+        }
     } else {
         HashMap::new()
     };
@@ -1969,18 +1962,12 @@ pub fn xa_air_opt_h_cfold_insts(insts: Val, i: Val, n: Val, cval_m: Val, cb1_m: 
         vec![(if al_truthy(&(chg)) { xa_air_list_to_vec(reverse(acc)) } else { insts }), cval_m, cb1_m, chg]
     } else {
         let ins = al_vec_ref(insts, i);
-        let ia = (if pairp(ins) { tail(ins) } else { None });
-        let dsts = (if pairp(ia) { head(ia) } else { None });
-        let ib = (if pairp(ia) { tail(ia) } else { None });
-        let op = (if pairp(ib) { head(ib) } else { None });
-        let ic = (if pairp(ib) { tail(ib) } else { None });
-        let args = (if pairp(ic) { head(ic) } else { None });
-        let id = (if pairp(ic) { tail(ic) } else { None });
-        let facts = (if pairp(id) { head(id) } else { None });
-        let ie = (if pairp(id) { tail(id) } else { None });
-        let src = (if pairp(ie) { head(ie) } else { None });
-        let ig = (if pairp(ie) { tail(ie) } else { None });
-        let attrs = (if pairp(ig) { head(ig) } else { None });
+        let dsts = xa_air_inst_dsts(ins);
+        let op = xa_air_inst_op(ins);
+        let args = xa_air_inst_args(ins);
+        let facts = xa_air_inst_facts(ins);
+        let src = xa_air_inst_src(ins);
+        let attrs = xa_air_inst_attrs(ins);
         let opstr = (if stringp(op) { op } else { op.to_string() });
         let d0 = (if pairp(dsts) { xa_air_v_dst_name(head(dsts)) } else { None });
         if ((opstr == "h.const") && stringp(d0) && pairp(args)) {
@@ -3474,7 +3461,8 @@ pub fn xa_air_opt_h_fn_slot_fix_visit_blks(blocks: Val, b: Val, nb: Val, valtbl:
 }
 
 /// Seeds GFP with all-true booleans for every local fn with at least one return.
-pub fn xa_air_opt_h_fn_slot_fix_init(funcs: Val, acc: Val) -> Val {
+// !unique: acc: !map, -> !map
+pub fn xa_air_opt_h_fn_slot_fix_init(funcs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if funcs.is_none() {
         acc
     } else {
@@ -3489,7 +3477,8 @@ pub fn xa_air_opt_h_fn_slot_fix_init(funcs: Val, acc: Val) -> Val {
 }
 
 /// One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
-pub fn xa_air_opt_h_fn_slot_fix_iter(funcs: Val, acc: Val, chg: Val, prev_map: Val) -> Val {
+// !unique: acc: !map
+pub fn xa_air_opt_h_fn_slot_fix_iter(funcs: Val, acc: HashMap<Val, Val>, chg: Val, prev_map: Val) -> Val {
     if funcs.is_none() {
         cons(acc, chg)
     } else {
@@ -4058,7 +4047,11 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
         } else {
             xa_air_opt_h_inline_update_cands(funcs, devirt_fns, data_kinds, rets_map, cand_map)
         };
-        let fix_m1 = xa_air_opt_h_fn_slot_fix_build(devirt_fns);
+        let fix_m1 = if al_truthy(&(xa_air_opt_h_mv_cands_p(map_keys(cand_map2), cand_map2))) {
+            xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt_fns, None))
+        } else {
+            HashMap::new()
+        };
         let pass1 = xa_air_opt_h_inline_fns_loop(devirt_fns, devirt_fns, cand_map2, fix_m1, None, None);
         if al_eq(pass1, devirt_fns) {
             pass1
@@ -4074,7 +4067,11 @@ pub fn xa_air_opt_h_inline_local_fns(funcs: Val, data_kinds: Val) -> Val {
             } else {
                 xa_air_opt_h_inline_update_cands(pass1, devirt2, data_kinds, rets_map, cand_p1)
             };
-            let fix_m2 = xa_air_opt_h_fn_slot_fix_build(devirt2);
+            let fix_m2 = if al_truthy(&(xa_air_opt_h_mv_cands_p(map_keys(cand_map3), cand_map3))) {
+                xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(devirt2, None))
+            } else {
+                HashMap::new()
+            };
             if (cand_map3.len() == 0) {
                 devirt2
             } else {

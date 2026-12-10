@@ -470,10 +470,12 @@ def xa_dws_l_restore(st, src):
 
 # Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 def xa_dws_l_stamp(ins, d):
-    if ((not pairp(ins)) or
-        (not al_eq(head(ins), sym("air-inst"))) or
-        (al_at(d, 0) is None) or
-        (not (xa_air_inst_src(ins) is None))):
+    is_inst = (
+        al_eq(ins[0], sym("air-inst"))
+        if vecp(ins)
+        else (pairp(ins) and al_eq(head(ins), sym("air-inst")))
+    )
+    if ((not al_truthy(is_inst)) or (al_at(d, 0) is None) or (not (xa_air_inst_src(ins) is None))):
         return ins
     else:
         return xa_air_mk_inst(
@@ -487,10 +489,12 @@ def xa_dws_l_stamp(ins, d):
 
 # Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 def xa_dws_l_stamp_term(term, d):
-    if ((not pairp(term)) or
-        (not al_eq(head(term), sym("air-term"))) or
-        (al_at(d, 0) is None) or
-        (not (xa_air_term_src(term) is None))):
+    is_term = (
+        al_eq(term[0], sym("air-term"))
+        if vecp(term)
+        else (pairp(term) and al_eq(head(term), sym("air-term")))
+    )
+    if ((not al_truthy(is_term)) or (al_at(d, 0) is None) or (not (xa_air_term_src(term) is None))):
         return term
     else:
         return xa_air_mk_term(xa_air_term_op(term), xa_air_term_args(term), al_at(d, 0), xa_air_term_attrs(term))

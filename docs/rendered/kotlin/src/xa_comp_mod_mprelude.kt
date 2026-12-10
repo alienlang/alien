@@ -3230,7 +3230,7 @@ fun xaAirOptHlMergeLoop(resVec: Any?, idx: Any?, n: Any?, accRev: Any?): Any? {
 // Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
 // module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
 fun xaAirOptHlFns(fns0: Any?, dataKinds0: Any?, modData: Any?): Any? {
-    val wcr = xaAirWproofCertifyFns(fns0, dataKinds0)
+    val wcr = xaAirWproofCertifyFnsOpt(fns0, dataKinds0)
     val fns = wcr.first
     val dataKinds = wcr.second
     val kdCtx = xaAirOptKdCollectSeeds(fns, modData)

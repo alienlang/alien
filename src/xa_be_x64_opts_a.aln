@@ -1629,19 +1629,30 @@
        (or (not (xa-be-x64-peep-local-lbl-p l)) (has root-m l))) t)
     (t (xa-be-x64-ddb-root-lbls-p (cdr lbls) root-m))))
 
-;; Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-(def xa-be-x64-ddb-seed (blks i nb root-m work reach)
+;; Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+;; then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+(def xa-be-x64-ddb-seed (blks i nb root-m l2b work (reach !map))
   (if (fx>= i nb)
-    (cons work reach)
+    (xa-be-x64-ddb-bfs blks nb l2b work reach)
     (let ((b (vec-ref blks i)))
       (if (or (fx= i 0) (xa-be-x64-ddb-root-lbls-p (at b 1) root-m))
-        (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m (cons i work) (put reach i t))
-        (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m work reach)))))
+        (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m l2b (cons i work) (put reach i t))
+        (xa-be-x64-ddb-seed blks (fx+ i 1) nb root-m l2b work reach)))))
 
-;; Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-(def xa-be-x64-ddb-push-tgts (rev-ins l2b work reach)
+;; Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+(def xa-be-x64-ddb-bfs (blks nb l2b work (reach !map))
+  (if (null work)
+    reach
+    (let* ((bid (car work))
+           (b (vec-ref blks bid)))
+      (xa-be-x64-ddb-bfs-ins (at b 2) (at b 3) (fx+ bid 1) blks nb l2b (cdr work) reach))))
+
+;; Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+(def- xa-be-x64-ddb-bfs-ins (rev-ins ft-p ft-id blks nb l2b work (reach !map))
   (if (null rev-ins)
-    (cons work reach)
+    (if (and ft-p (fx< ft-id nb) (not (has reach ft-id)))
+      (xa-be-x64-ddb-bfs blks nb l2b (cons ft-id work) (put reach ft-id t))
+      (xa-be-x64-ddb-bfs blks nb l2b work reach))
     (let* ((ins (car rev-ins))
            (op (car ins))
            (tgt (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins))
@@ -1649,22 +1660,8 @@
                       (t nil)))
            (tbid (if (null tgt) nil (get l2b tgt))))
       (if (and (not (null tbid)) (not (has reach tbid)))
-        (xa-be-x64-ddb-push-tgts (cdr rev-ins) l2b (cons tbid work) (put reach tbid t))
-        (xa-be-x64-ddb-push-tgts (cdr rev-ins) l2b work reach)))))
-
-;; Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-(def xa-be-x64-ddb-bfs (blks nb l2b work reach)
-  (if (null work)
-    reach
-    (let* ((bid (car work))
-           (b (vec-ref blks bid))
-           (r1 (xa-be-x64-ddb-push-tgts (at b 2) l2b (cdr work) reach))
-           (w1 (car r1))
-           (rc1 (cdr r1))
-           (ft-id (fx+ bid 1)))
-      (if (and (at b 3) (fx< ft-id nb) (not (has rc1 ft-id)))
-        (xa-be-x64-ddb-bfs blks nb l2b (cons ft-id w1) (put rc1 ft-id t))
-        (xa-be-x64-ddb-bfs blks nb l2b w1 rc1)))))
+        (xa-be-x64-ddb-bfs-ins (cdr rev-ins) ft-p ft-id blks nb l2b (cons tbid work) (put reach tbid t))
+        (xa-be-x64-ddb-bfs-ins (cdr rev-ins) ft-p ft-id blks nb l2b work reach)))))
 
 ;; Emit reachable blocks back into a flat x86-64 IR list, keeping any bare `(51)` alignment directive
 ;; that `lv-split` separated immediately before a reachable block header.
@@ -1748,8 +1745,7 @@
             ir1
             (let* ((blks (xa-air-list-to-vec blks-raw))
                    (nb (vec-len blks))
-                   (sd (xa-be-x64-ddb-seed blks 0 nb (nth 1 idx) nil (map)))
-                   (reach (xa-be-x64-ddb-bfs blks nb l2b (car sd) (cdr sd))))
+                   (reach (xa-be-x64-ddb-seed blks 0 nb (nth 1 idx) l2b nil (map))))
               (if (fx= (map-len reach) nb)
                 ir1
                 (xa-be-x64-ddb-emit blks 0 nb reach nil)))))))))

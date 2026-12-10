@@ -1252,9 +1252,9 @@
       (xa-cwh-merge (if (pairp rs) (cdr rs) nil) (if (pairp ps) (cdr ps) nil) (if (pairp oks) (cdr oks) nil) fresh
         (if (pairp ks) (cdr ks) nil) (if (pairp hs) (cdr hs) nil) (fx- n 1) (cons r1 racc) (cons p1 pacc) (cons o1 oacc)))))
 
-;; One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
-;; `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
-(def xa-cwh-pass (defs sqs ir cands fn-sigs elig hyps)
+;; One closed-world walk under hypotheses `hyps`, returning `(list sr ctx1 logs)` so `xa-cwh-solve` can reuse the base
+;; pass's converged return kinds, caller graph, and logs for incremental hypothesis iterations.
+(def- xa-cwh-pass-raw (defs sqs ir cands fn-sigs elig hyps)
   (let* ((names (cdr ir))
          (bottoms (xa-air-l-cw-bot-kinds names (map)))
          (eh (cons elig hyps))
@@ -1262,27 +1262,93 @@
          (fx (xa-air-l-cw-fix names bottoms (car ir) ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) (map)))
          (ctx1 (car fx))
          (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
-                    (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map) (map))))
-    (if (null (cdr fx))
-      (xa-air-l-cw-scan-defs defs sqs sctx (map))
-      (xa-air-l-cw-scan-logged defs sqs (car ir) (cdr fx) sctx (map)))))
+                    (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map) (map)))
+         (sr (if (null (cdr fx))
+               (xa-air-l-cw-scan-defs defs sqs sctx (map))
+               (xa-air-l-cw-scan-logged defs sqs (car ir) (cdr fx) sctx (map)))))
+    (list sr ctx1 (cdr fx))))
+
+;; One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+;; `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+(def xa-cwh-pass (defs sqs ir cands fn-sigs elig hyps)
+  (nth 0 (xa-cwh-pass-raw defs sqs ir cands fn-sigs elig hyps)))
+
+;; Seeds the backward BFS queue and seen set with every hypothesis target in `dm`, then runs `xa-cwh-aff-bfs`.
+(def- xa-cwh-aff-seed (ks callers dm wl (seen !map))
+  (if (null ks)
+    (xa-cwh-aff-bfs wl nil callers dm seen wl)
+    (let ((nm (car ks)))
+      (if (and (xa-sb-has-p nm dm) (not (has seen nm)))
+        (xa-cwh-aff-seed (cdr ks) callers dm (cons nm wl) (put seen nm t))
+        (xa-cwh-aff-seed (cdr ks) callers dm wl seen)))))
+
+;; Backward BFS over caller graph `callers`: collects every inferred def in `dm` that is in `hyps` or transitively calls
+;; one, returning `(aff-list . aff-set)`.
+(def- xa-cwh-aff-bfs (wl cs-rem callers dm (seen !map) acc)
+  (cond
+    ((pairp cs-rem)
+     (let ((c (car cs-rem)))
+       (if (and (xa-sb-has-p c dm) (not (has seen c)))
+         (xa-cwh-aff-bfs (cons c wl) (cdr cs-rem) callers dm (put seen c t) (cons c acc))
+         (xa-cwh-aff-bfs wl (cdr cs-rem) callers dm seen acc))))
+    ((null wl) (cons acc seen))
+    (t
+     (let* ((nm (car wl))
+            (cs (xa-sb-get-val nm callers)))
+       (xa-cwh-aff-bfs (cdr wl) (if (null cs) nil (map-keys cs)) callers dm seen acc)))))
+
+;; Resets return kinds of affected defs `xs` to `'bot` while leaving all unaffected entries of `rk` intact.
+(def- xa-cwh-reset-rk (xs rk)
+  (if (null xs) rk (xa-cwh-reset-rk (cdr xs) (xa-sb-put (car xs) 'bot rk))))
+
+;; Incremental closed-world walk under `hyps`: re-runs `xa-air-l-cw-fix` only on the backward-reachable affected subset
+;; from `hyps` (reusing `base`'s converged return kinds, caller graph, memo caches, and logs for all unaffected defs).
+(def- xa-cwh-pass-inc (defs sqs ir cands fn-sigs elig hyps base)
+  (let ((logs0 (nth 2 base)))
+    (if (null logs0)
+      (xa-cwh-pass defs sqs ir cands fn-sigs elig hyps)
+      (let* ((dm (car ir))
+             (names (cdr ir))
+             (ctx-b (nth 1 base))
+             (rk0 (vec-ref ctx-b 4))
+             (callers0 (vec-ref ctx-b 5))
+             (bcache0 (vec-ref ctx-b 8))
+             (rcache0 (vec-ref ctx-b 9))
+             (aff (xa-cwh-aff-seed (map-keys hyps) callers0 dm nil (map)))
+             (aff-list (car aff))
+             (aff-set (cdr aff))
+             (eh (cons elig hyps)))
+        (if (null aff-list)
+          (let ((sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) rk0
+                        (map) nil nil bcache0 rcache0 eh (map) (map))))
+            (xa-air-l-cw-scan-logged defs sqs dm logs0 sctx (map)))
+          (let* ((rk-seed (xa-cwh-reset-rk aff-list rk0))
+                 (ctx0 (vec cands fn-sigs (map) (map) rk-seed callers0 nil nil bcache0 rcache0 eh (map) (map)))
+                 (fx (xa-air-l-cw-fix aff-list aff-set dm ctx0 (fx+ (fx* 8 (xa-list-len names)) 64) logs0))
+                 (ctx1 (car fx))
+                 (sctx (vec cands fn-sigs (xa-air-l-cw-init-proofs (map-keys cands) cands (map)) (map) (vec-ref ctx1 4)
+                         (map) nil nil (vec-ref ctx1 8) (vec-ref ctx1 9) eh (map) (map))))
+            (if (null (cdr fx))
+              (xa-air-l-cw-scan-defs defs sqs sctx (map))
+              (xa-air-l-cw-scan-logged defs sqs dm (cdr fx) sctx (map)))))))))
 
 ;; Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
 ;; else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
 (def xa-cwh-solve (defs sqs cands fn-sigs elig)
   (let* ((ir (xa-air-l-cw-infer-defs defs sqs (map) nil))
-         (sr0 (xa-cwh-pass defs sqs ir cands fn-sigs elig (map)))
+         (b0 (xa-cwh-pass-raw defs sqs ir cands fn-sigs elig (map)))
+         (sr0 (nth 0 b0))
          (seeds (xa-cwh-seeds defs sqs elig (car sr0) (map))))
-    (if (fx= (map-len seeds) 0) sr0 (xa-cwh-iter defs sqs ir cands fn-sigs elig seeds sr0 0))))
+    (if (fx= (map-len seeds) 0) sr0 (xa-cwh-iter-inc defs sqs ir cands fn-sigs elig seeds sr0 b0 0))))
 
-;; Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
-(def xa-cwh-iter (defs sqs ir cands fn-sigs elig hyps sr0 round)
-  (let* ((sr (xa-cwh-pass defs sqs ir cands fn-sigs elig hyps))
+;; Incremental re-walk under `hyps` until no hypothesis fails; `sr0`/`b0` hold the base walk without hypotheses.
+(def- xa-cwh-iter-inc (defs sqs ir cands fn-sigs elig hyps sr0 b0 round)
+  (let* ((sr (xa-cwh-pass-inc defs sqs ir cands fn-sigs elig hyps b0))
          (pr (xa-cwh-prune (map-keys hyps) hyps (vec-ref (car sr) 11) (vec-ref (car sr) 3) nil)))
     (cond
       ((not (cdr pr)) sr)
       ((or (fx>= round 4) (fx= (map-len (car pr)) 0)) sr0)
-      (t (xa-cwh-iter defs sqs ir cands fn-sigs elig (car pr) sr0 (fx+ round 1))))))
+      (t (xa-cwh-iter-inc defs sqs ir cands fn-sigs elig (car pr) sr0 b0 (fx+ round 1))))))
 
 ;; Hypotheses without the ones a call failed (all of a helper that escaped or was never called); `(hyps . changed)`.
 (def xa-cwh-prune (names hyps tr esc changed)
