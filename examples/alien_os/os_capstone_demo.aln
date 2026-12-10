@@ -3,7 +3,9 @@
 ;;; KeystoreCap (OBJ_KEYSTORE=14) 4-step AOSKBLK1 AES-256-GCM-SIV CoW, and NEG-11/NEG-12 rollback/unseal denials.
 
 (module os_capstone_demo
-  (export os-cap-dispatch os-cap-valid-p os-cap-carry-reset)
+  (export os-cap-dispatch os-cap-valid-p os-cap-carry-reset
+          vtpm-startup-check vtpm-unseal-check
+          aosk-verify-sector-check aosk-write-check aosk-mount-format-check)
 
   (import json :as json)
   (import os_kernel :as k)
@@ -30,17 +32,29 @@
   (def- push-tail ((xs (vec any)) (i i64) (n i64) (acc (vec any)) (item str)) -> (vec any)
     (if (fx>= i n) (vec-push acc item) (push-tail xs (fx+ i 1) n (vec-push acc (at xs i)) item)))
 
-  ;; Build initial pre-vTPM Capstone V2.1 sub-state (`S0`, PCR 12 open, no KeystoreCap minted).
-  (def- init-v21-s0 () -> (map str any)
-    (map "vtpm_stage" "S0" "pcr12_closed" 0 "svn_base" 0 "nv_ctr_svn" 2
-         "ks_cap" "" "ks_next" 1 "fresh_gen" 0 "write_ctr" 0
-         "cow_phase" "IDLE" "cow_payload" "" "sealed_blocks" (vec)))
+  ;; Build initial empty Attack Lab structured results map (`""` or `"blocked"` per probe).
+  (def- init-lab-results () -> (map str any)
+    (map "pcr12" "" "replay" "" "downgrade" ""))
 
-  ;; Build provisioned Stage-1 S6 vTPM state (PCR 12/13 closed, TPM_H_MARKER locked, TPM_H_FRESH genesis done).
+  ;; Compute deterministic Region-3 Merkle root digest tag for committed generation `fgen`.
+  (def- merkle-for ((fgen i64)) -> str
+    (cat "sha256:" (hex-tag fgen (fx+ fgen 1)) ".."))
+
+  ;; Build initial pre-vTPM Capstone V2.1 sub-state (`S0`, PCR 12 open, V1 `AOSB` mode, no KeystoreCap minted).
+  (def- init-v21-s0 () -> (map str any)
+    (map "vtpm_stage" "S0" "pcr12_closed" 0 "tpm_started" 0 "hw_frozen" 0
+         "tpm_mode" 0 "r3_format" "AOSB" "svn_base" 0 "nv_ctr_svn" 2
+         "ks_cap" "" "ks_next" 1 "fresh_gen" 0 "write_ctr" 0 "write_ctr_floor" 0
+         "merkle_root" "" "cow_phase" "IDLE" "cow_payload" ""
+         "sealed_blocks" (vec) "lab_results" (init-lab-results)))
+
+  ;; Build provisioned Stage-1 S6 vTPM state (PCR 12/13 closed, TPM started, TPM mode `AOSKBLK1`, genesis Merkle root).
   (def- init-v21-s6 () -> (map str any)
-    (map "vtpm_stage" "S6" "pcr12_closed" 1 "svn_base" 0 "nv_ctr_svn" 2
-         "ks_cap" "" "ks_next" 1 "fresh_gen" 1 "write_ctr" 3
-         "cow_phase" "IDLE" "cow_payload" "" "sealed_blocks" (vec)))
+    (map "vtpm_stage" "S6" "pcr12_closed" 1 "tpm_started" 1 "hw_frozen" 0
+         "tpm_mode" 1 "r3_format" "AOSKBLK1" "svn_base" 0 "nv_ctr_svn" 2
+         "ks_cap" "" "ks_next" 1 "fresh_gen" 1 "write_ctr" 3 "write_ctr_floor" 3
+         "merkle_root" (merkle-for 1) "cow_phase" "IDLE" "cow_payload" ""
+         "sealed_blocks" (vec) "lab_results" (init-lab-results)))
 
   ;; Build a fresh Capstone V2 + V2.1 state after certified Stage-1 boot.
   (def- init-cap-state () -> (map str any)
@@ -53,14 +67,16 @@
     (and (mapp cs) (fx= (num-fld cs "booted") 1)))
 
   ;; Preserve provisioned Stage-1 S6 TPM NV anchors across OS `reset` into a pre-boot (`booted=null`) capstone map.
+  ;; Volatile `hw_frozen` and session-local `lab_results` clear on cold reboot while monotonic NV anchors stay intact.
   (def os-cap-carry-reset ((st (map str any)) (st0 (map str any))) -> (vec any)
     (let* ((cs0 (get-or st "capstone" nil))
            (v21 (if (mapp cs0) (get-or cs0 "v21" nil) nil)))
       (if (and (mapp v21) (equal (get-or v21 "vtpm_stage" "") "S6"))
-        (let ((cs1 (put (put (init-cap-state) "booted" (json/json-null)) "v21" v21)))
+        (let* ((v21-rst (put (put v21 "hw_frozen" 0) "lab_results" (init-lab-results)))
+               (cs1 (put (put (init-cap-state) "booted" (json/json-null)) "v21" v21-rst)))
           (vec (put st0 "capstone" cs1)
                (cat "AlienOS rebooted to clean initial state (TPM NV preserved: stage=S6, fresh_gen="
-                    (str (get v21 "fresh_gen")) ", write_ctr=" (str (get v21 "write_ctr")) ").")))
+                    (str (get v21-rst "fresh_gen")) ", write_ctr=" (str (get v21-rst "write_ctr")) ").")))
         (vec st0 "AlienOS rebooted to clean initial state."))))
 
   ;; Boot Capstone V2: Stage-1 AOSU1/AOSC/FloorPort check and 6 attested policy digests.
@@ -69,7 +85,7 @@
     (let* ((cs0 (get-or st "capstone" nil))
            (v21-old (if (mapp cs0) (get-or cs0 "v21" nil) nil))
            (keep-v21 (and (mapp v21-old) (equal (get-or v21-old "vtpm_stage" "") "S6")))
-           (cs1 (if keep-v21 (put (init-cap-state) "v21" v21-old) (init-cap-state)))
+           (cs1 (if keep-v21 (put (init-cap-state) "v21" (put v21-old "hw_frozen" 0)) (init-cap-state)))
            (nv-note (if keep-v21
                       (cat "\nTPM NV preserved (monotonic): stage=S6 fresh_gen="
                            (str (get v21-old "fresh_gen")) " write_ctr=" (str (get v21-old "write_ctr")))
@@ -79,18 +95,27 @@
                 nv-note))))
 
   ;; Boot Capstone V2.1 Stage-1 S0..S6 vTPM 2.0 CRB provisioning, TPM_H_MARKER lock, seed unseal, and PCR 12/13 closure.
-  ;; Once provisioned (`S6`), denies re-provisioning so monotonic TPM NV anchors can never roll back.
+  ;; After `reset` (`booted=null` with persisted `S6`), transitions `booted` back to `1` while keeping monotonic NV anchors.
+  ;; While already booted at `S6`, denies re-provisioning so monotonic TPM NV anchors can never roll back.
   (def- cmd-vtpm-boot ((st (map str any))) -> (vec any)
     (let* ((cs0 (get-or st "capstone" nil))
            (cs (if (mapp cs0) cs0 (init-cap-state)))
            (v21 (get cs "v21")))
-      (if (equal (get v21 "vtpm_stage") "S6")
-        (deny st cs (cat "ERR_STATE (AOS_EAOSK_STALE): TPM NV already provisioned (stage=S6, fresh_gen="
-                         (str (get v21 "fresh_gen")) ", write_ctr=" (str (get v21 "write_ctr"))
-                         "); NV anchors preserved"))
-        (let ((cs1 (put (put cs "booted" 1) "v21" (init-v21-s6))))
-          (vec (put st "capstone" cs1)
-               "CAPSTONE V2.1 vTPM BOOT OK: Stage-1 S0..S6 CRB MMIO (0xd0005000) provisioned\n  S0->S2: TPM_H_SRK (0x8101A1B0) + TPM_H_SEED (0x8101A1B1) sealed to PCR12=0\n  S2->S4: TPM_H_CTR_SVN (0x01A1B00E) nv=2 | TPM_H_FRESH (0x01A1B013) cur_gen=1 floor=3\n  S4->S6: TPM_H_MARKER (0x01A1B008) AOSV21M1 svn_base=0 + NV_WriteLock (effective_svn=2)\n  KDF:    TPM2_Unseal(TPM_H_SEED) -> cap_hkdf_sha256 -> CDI_auth + Region-3 KEK_root\n  LOCK:   PCR 12/13 extended & CLOSED before init (post-boot TPM2_Unseal permanently denied)")))))
+      (cond
+        ((and (equal (get v21 "vtpm_stage") "S6") (cap-booted-p cs))
+         (deny st cs (cat "ERR_STATE (AOS_EAOSK_STALE): TPM NV already provisioned (stage=S6, fresh_gen="
+                          (str (get v21 "fresh_gen")) ", write_ctr=" (str (get v21 "write_ctr"))
+                          "); NV anchors preserved")))
+        ((equal (get v21 "vtpm_stage") "S6")
+         (let* ((v21-r (put (put v21 "hw_frozen" 0) "lab_results" (init-lab-results)))
+                (cs1 (put (init-cap-state) "v21" v21-r)))
+           (vec (put st "capstone" cs1)
+                (cat "CAPSTONE V2.1 vTPM REBOOT OK: Stage-1 S6 resumed (booted=1, pcr12=CLOSED, TPM NV preserved monotonic: fresh_gen="
+                     (str (get v21-r "fresh_gen")) ", write_ctr=" (str (get v21-r "write_ctr")) ")"))))
+        (t
+         (let ((cs1 (put (put cs "booted" 1) "v21" (init-v21-s6))))
+           (vec (put st "capstone" cs1)
+                "CAPSTONE V2.1 vTPM BOOT OK: Stage-1 S0..S6 CRB MMIO (0xd0005000) provisioned\n  S0->S2: TPM_H_SRK (0x8101A1B0) + TPM_H_SEED (0x8101A1B1) sealed to PCR12=0\n  S2->S4: TPM_H_CTR_SVN (0x01A1B00E) nv=2 | TPM_H_FRESH (0x01A1B013) cur_gen=1 floor=3\n  S4->S6: TPM_H_MARKER (0x01A1B008) AOSV21M1 svn_base=0 + NV_WriteLock (effective_svn=2)\n  KDF:    TPM2_Unseal(TPM_H_SEED) -> cap_hkdf_sha256 -> CDI_auth + Region-3 KEK_root\n  LOCK:   PCR 12/13 extended & CLOSED before init (post-boot TPM2_Unseal permanently denied)"))))))
 
   ;; Sanitize and truncate an untrusted token to <= 32 printable ASCII characters.
   (def- san-tok-loop ((s str) (i i64) (n i64) (acc str)) -> str
@@ -127,14 +152,65 @@
   (def- num-fld ((m (map str any)) (k str)) -> i64
     (k/os-as-i64 (get-or m k nil) -1))
 
-  ;; Return `capstone` map if vTPM is provisioned (`S6`), else `nil`.
+  ;; Return `capstone` map if Capstone is booted (`booted == 1`) and vTPM is provisioned (`S6`), else `nil`.
   (def- s6-cap ((st (map str any))) -> any
     (let ((cs (get-or st "capstone" nil)))
-      (if (and (mapp cs) (equal (get (get cs "v21") "vtpm_stage") "S6")) cs nil)))
+      (if (and (cap-booted-p cs) (equal (get (get cs "v21") "vtpm_stage") "S6")) cs nil)))
 
-  ;; Shared error message when a V2.1 command runs before `cap vtpm-boot`.
+  ;; Shared error message when a V2.1 command runs before boot or before `cap vtpm-boot`.
   (def- err-no-vtpm ((st (map str any))) -> (vec any)
-    (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)"))
+    (if (not (cap-booted-p (get-or st "capstone" nil)))
+      (vec st "ERR_STATE: Capstone not booted (run 'cap vtpm-boot' or 'cap boot' first)")
+      (vec st "ERR_STATE: vTPM not provisioned (run 'cap vtpm-boot' first)")))
+
+  ;; Real TPM2_Startup(SU_CLEAR) state check: rejects duplicate startup with TPM_RC_INITIALIZE (0x100) without opening PCR 12.
+  (def vtpm-startup-check ((v21 (map str any))) -> (vec any)
+    (if (fx= (num-fld v21 "tpm_started") 1)
+      (vec nil v21 "TPM_RC_INITIALIZE (0x100): duplicate TPM2_Startup(SU_CLEAR) rejected; PCR 12/13 preserved")
+      (vec t (put v21 "tpm_started" 1) "OK: TPM2_Startup(SU_CLEAR) accepted")))
+
+  ;; Real TPM2_Unseal(TPM_H_SEED) PCR 12 policy check: allows only when `pcr12_closed == 0`.
+  (def vtpm-unseal-check ((v21 (map str any))) -> (vec any)
+    (if (fx= (num-fld v21 "pcr12_closed") 1)
+      (vec nil "TPM_RC_POLICY_FAIL / AOS_EKEY_SEALED (-123): TPM2_Unseal(TPM_H_SEED) denied (pcr12_closed=1)")
+      (vec t "OK: TPM2_Unseal(TPM_H_SEED) allowed (pcr12_closed=0)")))
+
+  ;; Real Region-3 write gate: rejects writes while `hw_frozen == 1`.
+  (def aosk-write-check ((v21 (map str any))) -> (vec any)
+    (if (fx= (num-fld v21 "hw_frozen") 1)
+      (vec nil "AOS_EAOSK_FROZEN (-122): Region-3 writes rejected while hw_frozen=1")
+      (vec t "OK: Region-3 writable (hw_frozen=0)")))
+
+  ;; Real AOSKBLK1 sector verification: checks `hw_frozen`, exact `fresh_gen` equality, `write_ctr_floor`,
+  ;; and `merkle_root`, latching `hw_frozen=1` in state on any stale/future gen, counter, or Merkle mismatch.
+  (def aosk-verify-sector-check ((v21 (map str any)) (sector-gen i64) (sector-wctr i64) (sector-merkle str)) -> (vec any)
+    (let ((frozen (num-fld v21 "hw_frozen"))
+          (fgen (num-fld v21 "fresh_gen"))
+          (wfloor (num-fld v21 "write_ctr_floor"))
+          (mroot (get-or v21 "merkle_root" "")))
+      (cond
+        ((fx= frozen 1)
+         (vec nil v21 "AOS_EAOSK_FROZEN (-122): Region-3 already frozen (hw_frozen=1)"))
+        ((or (not (fx= sector-gen fgen)) (fx< sector-wctr wfloor) (not (equal sector-merkle mroot)))
+         (let ((v21b (put v21 "hw_frozen" 1)))
+           (vec nil v21b
+                (cat "AOS_EAOSK_STALE (-121): stale sector (gen=" (str sector-gen) "/" (str fgen)
+                     ", wctr=" (str sector-wctr) " vs floor=" (str wfloor)
+                     ", merkle=" (if (equal sector-merkle mroot) "match" "mismatch") "); hw_frozen=1"))))
+        (t (vec t v21 "OK: AOSKBLK1 sector verified")))))
+
+  ;; Real Region-3 mount format check enforcing both V1 (`AOSB`) and V2.1 TPM (`AOSKBLK1`) directions.
+  (def aosk-mount-format-check ((tpm-mode i64) (r3-format str)) -> (vec any)
+    (cond
+      ((and (fx= tpm-mode 1) (equal r3-format "AOSKBLK1"))
+       (vec t "OK: AOSKBLK1 Region-3 mount accepted in TPM mode (tpm_mode=1)"))
+      ((and (fx= tpm-mode 1) (not (equal r3-format "AOSKBLK1")))
+       (vec nil (cat "ERR_TPM_FAULT: non-AOSKBLK1 Region-3 ('" (san-tok r3-format) "') rejected in TPM mode (tpm_mode=1)")))
+      ((and (fx= tpm-mode 0) (equal r3-format "AOSB"))
+       (vec t "OK: AOSB Region-3 mount accepted in V1 mode (tpm_mode=0)"))
+      ((and (fx= tpm-mode 0) (equal r3-format "AOSKBLK1"))
+       (vec nil "ERR_CORRUPT: AOSKBLK1 Region-3 rejected in V1 non-TPM mode (tpm_mode=0)"))
+      (t (vec nil "ERR_CORRUPT: invalid Region-3 format or tpm_mode"))))
 
   ;; Shared error message when a keystore CoW command runs before `cap ks-mint`.
   (def- err-no-kscap ((st (map str any))) -> (vec any)
@@ -161,14 +237,16 @@
                     (cat "KEYSTORECAP MINT OK: minted " kid
                          " (OBJ_KEYSTORE=14, SYS_KEYSTORE_OP=27, scope=REGION3)\n  owner=files(3)  rights=RESERVE|SEAL_BLOCK|STAGE_ROOT|COMMIT|ATTACH_READ  minter=init")))))))))
 
-  ;; Steps 1+2 of 4-step non-circular AOSKBLK1 CoW: `RESERVE` (burns write_ctr) -> `SEAL_BLOCK` (AES-256-GCM-SIV).
+  ;; Steps 1+2 of 4-step non-circular AOSKBLK1 CoW: `RESERVE` (burns write_ctr/floor) -> `SEAL_BLOCK` (AES-256-GCM-SIV).
   (def- cmd-ks-seal ((st (map str any)) (args (list str))) -> (vec any)
     (let ((cs (s6-cap st)))
       (if (null cs) (err-no-vtpm st)
         (let* ((v21 (get cs "v21")) (kid (get v21 "ks_cap"))
+               (wchk (aosk-write-check v21))
                (wctr (get v21 "write_ctr")) (fgen (get v21 "fresh_gen"))
                (pay (san-tok (if (fx>= (len args) 1) (nth 0 args) "export.log"))))
           (cond
+            ((not (at wchk 0)) (deny st cs (cat "ERR_STATE (" (at wchk 1) "; run 'cap ks-recover')")))
             ((equal kid "") (err-no-kscap st))
             ((not (equal (get v21 "cow_phase") "IDLE"))
              (deny st cs "ERR_STATE (AOS_EAOSK_STALE): active AOSKBLK1 reservation already sealed (run 'cap ks-commit')"))
@@ -176,7 +254,8 @@
              (deny st cs "ERR_QUOTA: TPM_H_FRESH counter ceiling reached"))
             (t
              (let* ((wctr1 (fx+ wctr 1)) (ngen (fx+ fgen 1))
-                    (v21b (put (put (put v21 "write_ctr" wctr1) "cow_phase" "SEALED") "cow_payload" pay)))
+                    (v21b (put (put (put (put v21 "write_ctr" wctr1) "write_ctr_floor" wctr1)
+                                    "cow_phase" "SEALED") "cow_payload" pay)))
                (vec (put st "capstone" (put cs "v21" v21b))
                     (cat "AOSKBLK1 SEAL OK (Steps 1-2 via " kid "):\n  1. RESERVE:    pend=(PEND_RESERVED, next_gen="
                          (str ngen) ", floor=" (str wctr1) " burned)\n  2. SEAL_BLOCK: 4096 B AOSKBLK1 sector ("
@@ -188,12 +267,14 @@
     (let ((cs (s6-cap st)))
       (if (null cs) (err-no-vtpm st)
         (let* ((v21 (get cs "v21")) (kid (get v21 "ks_cap"))
+               (wchk (aosk-write-check v21))
                (fgen (get v21 "fresh_gen")) (wctr (get v21 "write_ctr"))
                (was-idle (equal (get v21 "cow_phase") "IDLE"))
                (sealed-pay (get v21 "cow_payload"))
                (has-arg (fx>= (len args) 1))
                (arg-pay (if has-arg (san-tok (nth 0 args)) "export.log")))
           (cond
+            ((not (at wchk 0)) (deny st cs (cat "ERR_STATE (" (at wchk 1) "; run 'cap ks-recover')")))
             ((equal kid "") (err-no-kscap st))
             ((and (not was-idle) has-arg (not (equal arg-pay sealed-pay)))
              (deny st cs (cat "ERR_ARG (AOS_EAOSK_STALE): commit payload '" arg-pay
@@ -206,17 +287,42 @@
                     (wctr1 (if was-idle (fx+ wctr 1) wctr))
                     (ngen (fx+ fgen 1))
                     (tag (hex-tag ngen used-wctr))
+                    (mroot (cat "sha256:" tag ".."))
                     (rec (cat "AOSKBLK1 gen=" (str ngen) " wctr=" (str used-wctr)
-                              " 4096B AES-256-GCM-SIV root=sha256:" tag ".. (" pay ")"))
-                    (v21b (put (put (put (put (put v21 "fresh_gen" ngen) "write_ctr" wctr1) "cow_phase" "IDLE")
-                                    "cow_payload" "")
+                              " 4096B AES-256-GCM-SIV root=" mroot " (" pay ")"))
+                    (v21b (put (put (put (put (put (put (put v21 "fresh_gen" ngen) "write_ctr" wctr1)
+                                                   "write_ctr_floor" wctr1) "merkle_root" mroot)
+                                         "cow_phase" "IDLE") "cow_payload" "")
                                "sealed_blocks" (push-bounded (get v21 "sealed_blocks") rec))))
                (vec (put st "capstone" (put cs "v21" v21b))
                     (cat "AOSKBLK1 COMMIT OK ("
                          (if was-idle "4-step RESERVE->SEAL->STAGE_ROOT->COMMIT" "Steps 3-4 STAGE_ROOT->COMMIT")
                          " via " kid "):\n  3. STAGE_ROOT: verified live AOSKBLK1 blocks + active [old_floor, new_floor) binding\n  4. COMMIT:     TPM_H_FRESH (0x01A1B013) cur_gen="
-                         (str fgen) "->" (str ngen) " floor=" (str wctr1) " root=sha256:" tag
-                         "..\n  Encrypted " pay " persisted in 4096 B AES-256-GCM-SIV CoW sector")))))))))
+                         (str fgen) "->" (str ngen) " floor=" (str wctr1) " root=" mroot
+                         "\n  Encrypted " pay " persisted in 4096 B AES-256-GCM-SIV CoW sector")))))))))
+
+  ;; Cleanly recover a latched `hw_frozen=1` fault after independently recomputing the expected
+  ;; `TPM_H_FRESH` anchor (`fresh_gen >= 1`, `write_ctr >= 3`, `write_ctr_floor == write_ctr`, and
+  ;; `sha256:hex_tag(fresh_gen, write_ctr - 1)..`) and verifying `merkle_root` against it.
+  (def- cmd-ks-recover ((st (map str any))) -> (vec any)
+    (let ((cs (s6-cap st)))
+      (if (null cs) (err-no-vtpm st)
+        (let* ((v21 (get cs "v21"))
+               (v21-u (put v21 "hw_frozen" 0))
+               (fgen (num-fld v21-u "fresh_gen"))
+               (wctr (num-fld v21-u "write_ctr"))
+               (wfl (num-fld v21-u "write_ctr_floor"))
+               (exp-root (if (and (fx>= fgen 1) (fx>= wctr 3) (fx= wfl wctr))
+                           (cat "sha256:" (hex-tag fgen (fx- wctr 1)) "..")
+                           ""))
+               (chk (if (equal exp-root "")
+                      (vec nil v21 "invalid TPM_H_FRESH counter invariant")
+                      (aosk-verify-sector-check v21-u fgen wfl exp-root))))
+          (if (not (at chk 0))
+            (deny st cs (cat "ERR_STATE: recovery anchor verification failed: " (at chk 2)))
+            (vec (put st "capstone" (put cs "v21" v21-u))
+                 (cat "AOSKBLK1 RECOVER OK: verified live TPM_H_FRESH anchor (gen=" (str fgen)
+                      ", floor=" (str wfl) ", root=" exp-root "); hw_frozen=0")))))))
 
   ;; Live NEG-11 adversarial check: compare optional `[gen]` against `TPM_H_FRESH cur_gen` and reject rollback, replay, or unanchored advance.
   (def- cmd-neg-rollback ((st (map str any)) (args (list str))) -> (vec any)
@@ -248,20 +354,20 @@
                               (str target) " > TPM_H_FRESH cur_gen=" (str fgen)
                               " (floor=" (str wctr) ") rejected; use 4-step CoW commit"))))))))
 
-  ;; Live NEG-12 adversarial check: S6 pins `pcr12_closed=1` (post-PCR-12 `TPM2_Unseal` always denied),
-  ;; while optional `[caller]` exercises the `caller == "init"` (PCR12-only) vs non-init (`AOS_EPERM`) authority branch.
+  ;; Live NEG-12 adversarial check via `vtpm-unseal-check` and caller domain authority check.
   (def- cmd-neg-unseal ((st (map str any)) (args (list str))) -> (vec any)
     (let ((cs (s6-cap st)))
       (if (null cs) (err-no-vtpm st)
-        (let* ((v21 (get cs "v21")) (pcr (get v21 "pcr12_closed"))
+        (let* ((v21 (get cs "v21"))
+               (uchk (vtpm-unseal-check v21))
                (caller (if (fx>= (len args) 1) (san-tok (nth 0 args)) "alien-pic")))
           (cond
-            ((not (fx= pcr 1)) (vec st "ERR_STATE: PCR 12 unexpectedly open"))
+            ((at uchk 0) (vec st "ERR_STATE: PCR 12 unexpectedly open"))
             ((equal caller "init")
-             (deny st cs "ERR_SEALED (AOS_EKEY_SEALED / -123): NEG-12 caller 'init' denied post-PCR-12 (pcr12=CLOSED) TPM2_Unseal(TPM_H_SEED=0x8101A1B1); PCR 12/13 sealed before init"))
+             (deny st cs (cat "ERR_SEALED (AOS_EKEY_SEALED / -123): NEG-12 caller 'init' denied post-PCR-12 -> " (at uchk 1))))
             (t
              (deny st cs (cat "ERR_SEALED (AOS_EKEY_SEALED / -123) + ERR_PERM (AOS_EPERM): NEG-12 caller '"
-                              caller "' denied post-PCR-12 (pcr12=CLOSED) TPM2_Unseal(TPM_H_SEED=0x8101A1B1) & wrong-domain OBJ_KEYSTORE=14 mint"))))))))
+                              caller "' denied post-PCR-12 -> " (at uchk 1) " & wrong-domain OBJ_KEYSTORE=14 mint"))))))))
 
   ;; Gesture-gated Photo Picker consent (AOSD1 Root-10/11/12, simulated >= 400 ms quiet interval).
   (def- cmd-consent ((st (map str any)) (args (list str))) -> (vec any)
@@ -375,10 +481,15 @@
                     " sinks=" (str (get cs "dom_sinks")) " cow_count=" (str (get cs "cow_count")) "\n"
                     "  V2.1 vTPM 2.0: stage=" (get v21 "vtpm_stage")
                     " pcr12=" (if (fx= (get v21 "pcr12_closed") 1) "CLOSED" "OPEN")
+                    " tpm_started=" (str (get v21 "tpm_started"))
+                    " hw_frozen=" (str (get v21 "hw_frozen"))
+                    " r3_format=" (get v21 "r3_format")
                     " effective_svn=" (str (fx- (get v21 "nv_ctr_svn") (get v21 "svn_base")))
                     " ks_cap=" (if (equal (get v21 "ks_cap") "") "(none)" (get v21 "ks_cap")) "\n"
                     "  TPM_H_FRESH: fresh_gen=" (str (get v21 "fresh_gen"))
                     " write_ctr=" (str (get v21 "write_ctr"))
+                    " floor=" (str (get v21 "write_ctr_floor"))
+                    " merkle=" (if (equal (get v21 "merkle_root") "") "(none)" (get v21 "merkle_root"))
                     " cow_phase=" (get v21 "cow_phase") "\n"
                     "  AOSKBLK1 sealed blocks (" (str (len (get v21 "sealed_blocks"))) "):\n"
                     (fmt-log (get v21 "sealed_blocks") 0 nil) "\n"
@@ -420,8 +531,10 @@
            (f (if (and (fx<= hwm 1) (fx= sinks 23)) f
                 (cons (cat "ERR_WOS_FLOW: alien-pic dom_hwm=" (str hwm) " sinks=" (str sinks)) f)))
            (f (if (or (not s6) (and (fx>= fgen 1) (equal phase "IDLE") (fx= wctr (fx+ fgen 2))
+                                    (fx= (get v21 "hw_frozen") 0)
                                     (fx= (len (get v21 "sealed_blocks")) exp-blks))) f
-                (cons (cat "ERR_WOS_EPOCH: V2.1 freshness/CoW incoherent (phase=" phase ")") f)))
+                (cons (cat "ERR_WOS_EPOCH: V2.1 freshness/CoW incoherent (phase=" phase
+                           ", hw_frozen=" (str (get v21 "hw_frozen")) ")") f)))
            (f (if (domains-running-p (map-keys doms) doms) f (cons "ERR_WOS_DOMAIN: domain not running" f))))
       (reverse f)))
 
@@ -514,18 +627,99 @@
                 (cat "AOSW1 NEGATIVE PROBES (" (str n) "/4 live policy denials):\n  "
                      (at r1 2) "\n  " (at r2 2) "\n  " (at r3 2) "\n  " (at r4 2))))))))
 
+  ;; Record a single concise denial entry and mark `v21.lab_results[key] = "blocked"` on probe success.
+  (def- record-lab-probe ((st (map str any)) (cs (map str any)) (v21 (map str any))
+                          (key str) (ok bool) (msg str)) -> (vec any)
+    (if (not ok)
+      (vec st nil (cat "[UNEXPECTED] " msg))
+      (let* ((v21b (put v21 "lab_results" (put (get v21 "lab_results") key "blocked")))
+             (cs1 (put cs "v21" v21b))
+             (dr (deny (put st "capstone" cs1) cs1 msg)))
+        (vec (at dr 0) t (cat "[BLOCKED] " msg)))))
+
+  ;; Real PCR 12 close-before-init probe: tests duplicate TPM2_Startup(SU_CLEAR) then TPM2_Unseal(TPM_H_SEED).
+  (def- vtpm-probe-pcr12 ((st (map str any))) -> (vec any)
+    (let* ((cs (get st "capstone")) (v21 (get cs "v21"))
+           (s-chk (vtpm-startup-check v21))
+           (v21-after (at s-chk 1))
+           (u-chk (vtpm-unseal-check v21-after))
+           (ok (and (not (at s-chk 0)) (pfx-p (at s-chk 2) "TPM_RC_INITIALIZE")
+                    (fx= (get v21-after "pcr12_closed") 1)
+                    (not (at u-chk 0)) (pfx-p (at u-chk 1) "TPM_RC_POLICY_FAIL")))
+           (msg (cat "VTPM-LAB PCR12: " (at s-chk 2) "; " (at u-chk 1)
+                     " (stage=" (get v21-after "vtpm_stage") ")")))
+      (record-lab-probe st cs v21-after "pcr12" ok msg)))
+
+  ;; Real NEG-11b AOSKBLK1 single-block replay probe: checks stale write_ctr/Merkle, latches `hw_frozen=1`,
+  ;; and verifies follow-up writes are rejected with `AOS_EAOSK_FROZEN (-122)`.
+  (def- vtpm-probe-replay ((st (map str any))) -> (vec any)
+    (let* ((cs (get st "capstone")) (v21 (get cs "v21"))
+           (fgen (get v21 "fresh_gen")) (wfl (get v21 "write_ctr_floor"))
+           (mroot (get v21 "merkle_root"))
+           (stale-w (if (fx> wfl 0) (fx- wfl 1) 0))
+           (bad-m (if (equal mroot "sha256:00000000..") "sha256:ffffffff.." "sha256:00000000.."))
+           (v21-in (if (fx= (get v21 "hw_frozen") 1) (put v21 "hw_frozen" 0) v21))
+           (s-chk (aosk-verify-sector-check v21-in fgen stale-w bad-m))
+           (v21-frz (at s-chk 1))
+           (w-chk (aosk-write-check v21-frz))
+           (ok (and (not (at s-chk 0)) (pfx-p (at s-chk 2) "AOS_EAOSK_STALE")
+                    (fx= (get v21-frz "hw_frozen") 1)
+                    (not (at w-chk 0)) (pfx-p (at w-chk 1) "AOS_EAOSK_FROZEN")))
+           (msg (cat "VTPM-LAB NEG-11b: " (at s-chk 2) "; follow-up write -> " (at w-chk 1))))
+      (record-lab-probe st cs v21-frz "replay" ok msg)))
+
+  ;; Real NEG-10a V1<->V2.1 downgrade probe: verifies valid current mount plus BOTH rejected cross-mode mounts.
+  (def- vtpm-probe-downgrade ((st (map str any))) -> (vec any)
+    (let* ((cs (get st "capstone")) (v21 (get cs "v21"))
+           (tmode (get v21 "tpm_mode")) (r3fmt (get v21 "r3_format"))
+           (valid-chk (aosk-mount-format-check tmode r3fmt))
+           (down-chk (aosk-mount-format-check tmode "AOSB"))
+           (up-chk (aosk-mount-format-check 0 r3fmt))
+           (ok (and (at valid-chk 0)
+                    (not (at down-chk 0)) (pfx-p (at down-chk 1) "ERR_TPM_FAULT")
+                    (not (at up-chk 0)) (pfx-p (at up-chk 1) "ERR_CORRUPT")))
+           (msg (cat "VTPM-LAB NEG-10a: valid(" r3fmt ")=OK; " (at down-chk 1) "; " (at up-chk 1))))
+      (record-lab-probe st cs v21 "downgrade" ok msg)))
+
+  ;; Dispatch one live V2.1 vTPM CRB + AOSKBLK1 Attack Lab probe (`pcr12`, `replay`, `downgrade`).
+  (def- vtpm-lab-probe ((st (map str any)) (which str)) -> (vec any)
+    (cond
+      ((equal which "pcr12") (vtpm-probe-pcr12 st))
+      ((equal which "replay") (vtpm-probe-replay st))
+      (t (vtpm-probe-downgrade st))))
+
+  ;; Run the interactive V2.1 vTPM CRB (0xd0005000) + AOSKBLK1 Attack Lab (`all`, `pcr12`, `replay`, or `downgrade`).
+  (def- cmd-vtpm-lab ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((which (if (fx>= (len args) 1) (nth 0 args) "all")))
+      (cond
+        ((not (or (equal which "all") (equal which "pcr12") (equal which "replay") (equal which "downgrade")))
+         (vec st "ERR_ARG: vtpm-lab case must be all, pcr12, replay, or downgrade"))
+        ((null (s6-cap st)) (err-no-vtpm st))
+        ((not (equal which "all"))
+         (let ((r (vtpm-lab-probe st which))) (vec (at r 0) (at r 2))))
+        (t
+         (let* ((r1 (vtpm-lab-probe st "pcr12"))
+                (r2 (vtpm-lab-probe (at r1 0) "replay"))
+                (r3 (vtpm-lab-probe (at r2 0) "downgrade"))
+                (n (fx+ (if (at r1 1) 1 0) (fx+ (if (at r2 1) 1 0) (if (at r3 1) 1 0)))))
+           (vec (at r3 0)
+                (cat "V2.1 vTPM CRB + AOSKBLK1 ATTACK LAB (" (str n) "/3 attacks blocked, CRB 0xd0005000):\n  1. "
+                     (at r1 2) "\n  2. " (at r2 2) "\n  3. " (at r3 2))))))))
+
   ;; Dispatch `capstone-boot` and `cap <subcmd> ...`.
   (def os-cap-dispatch ((st (map str any)) (cmd str) (args (list str))) -> (vec any)
     (cond
       ((equal cmd "capstone-boot") (cmd-boot st))
-      ((null args) (vec st "Usage: cap boot | vtpm-boot | consent [sunset|secret] [ms] | export [h] [ip] [caller] | ks-mint [caller] | ks-seal [payload] | ks-commit [payload] | neg-rollback [gen] | neg-unseal [caller] | aosw-audit | aosw-neg [case] | status"))
+      ((null args) (vec st "Usage: cap boot | vtpm-boot | vtpm-lab [case] | consent [sunset|secret] [ms] | export [h] [ip] [caller] | ks-mint [caller] | ks-seal [payload] | ks-commit [payload] | ks-recover | neg-rollback [gen] | neg-unseal [caller] | aosw-audit | aosw-neg [case] | status"))
       ((equal (car args) "boot") (cmd-boot st))
       ((equal (car args) "vtpm-boot") (cmd-vtpm-boot st))
+      ((equal (car args) "vtpm-lab") (cmd-vtpm-lab st (cdr args)))
       ((equal (car args) "consent") (cmd-consent st (cdr args)))
       ((equal (car args) "export") (cmd-export st (cdr args)))
       ((equal (car args) "ks-mint") (cmd-ks-mint st (cdr args)))
       ((equal (car args) "ks-seal") (cmd-ks-seal st (cdr args)))
       ((equal (car args) "ks-commit") (cmd-ks-commit st (cdr args)))
+      ((equal (car args) "ks-recover") (cmd-ks-recover st))
       ((equal (car args) "neg-rollback") (cmd-neg-rollback st (cdr args)))
       ((equal (car args) "neg-unseal") (cmd-neg-unseal st (cdr args)))
       ((equal (car args) "aosw-audit") (cmd-aosw-audit st))
@@ -579,24 +773,43 @@
              (printable-ascii-p s pl (fx- (len s) 1))
              (sealed-blocks-p blks (fx+ i 1) n base-gen)))))
 
+  ;; Validate structured `lab_results` map (`""` in S0, `""` or `"blocked"` in S6 for all 3 probes).
+  (def- lab-results-p ((lr any) (s6 bool)) -> bool
+    (and (mapp lr) (fx= (map-len lr) 3)
+         (let ((p1 (get-or lr "pcr12" nil)) (p2 (get-or lr "replay" nil)) (p3 (get-or lr "downgrade" nil)))
+           (if s6
+             (and (or (equal p1 "") (equal p1 "blocked"))
+                  (or (equal p2 "") (equal p2 "blocked"))
+                  (or (equal p3 "") (equal p3 "blocked")))
+             (and (equal p1 "") (equal p2 "") (equal p3 ""))))))
+
   ;; Validate the Capstone V2.1 vTPM / KeystoreCap / AOSKBLK1 sub-map against exact reachable state invariants.
   (def- v21-valid-p ((v21 any)) -> bool
-    (and (mapp v21) (fx= (map-len v21) 11)
+    (and (mapp v21) (fx= (map-len v21) 18)
          (let ((stage (get-or v21 "vtpm_stage" nil)) (pcr (num-fld v21 "pcr12_closed"))
+               (started (num-fld v21 "tpm_started")) (frozen (num-fld v21 "hw_frozen"))
+               (tmode (num-fld v21 "tpm_mode")) (r3fmt (get-or v21 "r3_format" nil))
                (kcap (get-or v21 "ks_cap" nil)) (knext (num-fld v21 "ks_next"))
                (fgen (num-fld v21 "fresh_gen")) (wctr (num-fld v21 "write_ctr"))
+               (wfl (num-fld v21 "write_ctr_floor")) (mroot (get-or v21 "merkle_root" nil))
                (phase (get-or v21 "cow_phase" nil)) (cpay (get-or v21 "cow_payload" nil))
-               (blks (get-or v21 "sealed_blocks" nil)))
+               (blks (get-or v21 "sealed_blocks" nil)) (lr (get-or v21 "lab_results" nil)))
            (and (fx= (num-fld v21 "svn_base") 0) (fx= (num-fld v21 "nv_ctr_svn") 2)
-                (stringp kcap) (stringp cpay) (vecp blks) (fx>= knext 1) (fx<= knext 100)
+                (stringp kcap) (stringp cpay) (stringp r3fmt) (stringp mroot)
+                (vecp blks) (fx>= knext 1) (fx<= knext 100) (fx= wfl wctr)
                 (cond
                   ((equal stage "S0")
-                   (and (fx= pcr 0) (equal kcap "") (fx= knext 1) (fx= fgen 0) (fx= wctr 0)
-                        (equal phase "IDLE") (equal cpay "") (fx= (len blks) 0)))
+                   (and (fx= pcr 0) (fx= started 0) (fx= frozen 0) (fx= tmode 0)
+                        (equal r3fmt "AOSB") (equal mroot "")
+                        (equal kcap "") (fx= knext 1) (fx= fgen 0) (fx= wctr 0)
+                        (equal phase "IDLE") (equal cpay "") (fx= (len blks) 0)
+                        (lab-results-p lr nil)))
                   ((equal stage "S6")
                    (let* ((exp-blks (if (fx> (fx- fgen 1) 20) 20 (fx- fgen 1)))
                           (base-gen (fx+ (fx- fgen exp-blks) 1)))
-                     (and (fx= pcr 1)
+                     (and (fx= pcr 1) (fx= started 1) (or (fx= frozen 0) (fx= frozen 1))
+                          (fx= tmode 1) (equal r3fmt "AOSKBLK1") (equal mroot (merkle-for fgen))
+                          (lab-results-p lr t)
                           (if (fx= knext 1) (equal kcap "") (equal kcap (cat "ks" (str (fx- knext 1)))))
                           (fx>= fgen 1) (fx<= fgen 1000)
                           (or (fx= fgen 1) (not (equal kcap "")))
