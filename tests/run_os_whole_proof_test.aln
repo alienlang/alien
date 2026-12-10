@@ -1,0 +1,613 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_whole_proof_test.aln -- Track wos-3: the Whole-OS composed access Lean 4 gate
+;;;
+;;; Verifies docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 7 items 3, 4 and 5:
+;;;   3. every composed root has a _typed companion in OsWholeSystemExtracted.lean, every copied kernel _typed
+;;;      definition has its W5c bridge, and the non-_typed definitions match the frozen allowlist (count + SHA-256).
+;;;      W6b, W6c and W6d carry exactly the Appendix C inventory printed by run_os_whole_kernel_test.aln (Lean-free).
+;;;   4. with `lean` (failing closed under --require-lean; skipped entirely under --no-lean): the exact Lean 4.36.0
+;;;      version token and bench/verify/run_verify.aln --verify-acr-file on all four modules (0-drift re-extraction,
+;;;      static gate, -DwarningAsError=true, exact import sets, required inventories, 100% #print axioms), in parallel.
+;;;   5. the 12 Section 7 item 5 mutations: each mutant decides premise /\ Not conclusion for a literal instance of the
+;;;      named theorem (the control decides Not premise \/ conclusion), and Lean fails with an error located inside
+;;;      that theorem's own proof (a transitive sorryAx is not enough); two Safety-side mutations (fsStep, chainOk) must
+;;;      be rejected by the independent obligations; the emitted MicFixture, per-app and escaped-string certificates
+;;;      compile with audited axioms and the host literals round-trip byte for byte.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+
+;; Assert ok; print [FAIL] with msg and return nil on failure, else passed.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_whole_proof: " msg)) nil)))
+
+;; The 20 composed roots in Appendix A order.
+(def- roots () -> (list str)
+  (list "os-wc-path-sink" "os-wc-flow-transfer-ok" "os-wc-render-ok" "os-wc-consent-mint-ok" "os-wc-consent-export-ok"
+        "os-wc-coherent-p" "os-wc-epoch-step-ok" "os-wc-epoch-revokes-p" "os-wc-launch-record-ok" "os-wc-supervisor-p"
+        "os-wc-held-gate-p" "os-wc-policy-update-ok" "os-wc-ks-priv-ok" "os-wc-dma-map-ok" "os-wc-flash-write-ok"
+        "os-wc-kind-bit" "os-wc-fs-within-p" "os-wc-net-within-p" "os-wc-ui-within-p" "os-wc-dev-within-p"))
+
+;; The alien-lean --roots argument.
+(def- roots-arg () -> str
+  (string-join (prefix-all "os_whole_access/" (roots) nil) ","))
+
+;; Prefix every string.
+(def- prefix-all ((pre str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (prefix-all pre (cdr xs) (cons (cat pre (car xs)) acc))))
+
+;; The defined names of a Lean text whose definition lines start with "def " or "@[simp] def ".
+(def- def-names ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let* ((l (car ls))
+           (t0 (cond ((s/starts-with l "def ") (sub l 4 (len l))) ((s/starts-with l "@[simp] def ") (sub l 12 (len l)))
+                     ((s/starts-with l "structure ") (sub l 10 (len l))) ((s/starts-with l "inductive ") (sub l 10 (len l)))
+                     (t ""))))
+      (def-names (cdr ls) (if (equal t0 "") acc (cons (car (s/split-ws t0)) acc))))))
+
+;; Section 7 item 3 (Lean-free): typed companions, the W5c bridge set and the frozen non-typed allowlist.
+(def- test-structure ((root str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((ext (read-file (sh/path-join root "bench/verify/os/OsWholeSystemExtracted.lean")))
+         (saf (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean")))
+         (names (def-names (s/split-lines ext) nil))
+         (typed (keep names t nil))
+         (untyped (s/sort-strings (keep names nil nil)))
+         (ok (chk (all-typed-roots (roots) names) "every composed root has a _typed companion" t))
+         (ok (chk (bridges-ok typed saf) "every copied kernel _typed definition has its W5c bridge lemma" ok))
+         (ok (and (inventory-ok root saf) ok))
+         (h (s/bytes-to-hex (sha256 (string-join untyped "\n")))))
+    (chk (and (fx= (len untyped) 246) (equal h "395f44942ed43a93781eabe63565094ae727b67d25c6383c8f8f42ce3f860d3f"))
+         (cat "the non-_typed definitions match the frozen allowlist (" (str (len untyped)) " names, sha256 " h ")") ok)))
+
+;; The normalized conjunct lines of theorem nm: from the line after `theorem nm :` through the line ending in ":=",
+;; each without indentation, trailing "/\\" or ":=".
+(def- thm-conjs ((lines (list str)) (nm str)) -> (list str)
+  (let ((i (find-line lines (cat "theorem " nm) 0))) (if (fx< i 0) nil (conj-loop lines (fx+ i 1) nil))))
+
+;; Collect conjunct lines up to and including the one that ends the statement.
+(def- conj-loop ((ls (list str)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len ls))
+    (reverse acc)
+    (let* ((l (s/trim (at ls i))) (end (s/ends-with l ":=")) (c (s/trim (if end (sub l 0 (fx- (len l) 2)) (if (s/ends-with l "/\\") (sub l 0 (fx- (len l) 2)) l)))))
+      (if end (reverse (cons c acc)) (conj-loop ls (fx+ i 1) (cons c acc))))))
+
+;; A _typed fact "os_whole_access_os_wc_<slug>_typed args = v" as "slug args = v" (negative literals unparenthesized).
+(def- norm-typed ((l str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all l "os_whole_access_os_wc_" "") "_typed" "") "(" "") ")" ""))
+
+;; A W6d conjunct as "slug args" when its boxed call and its _typed call carry the same root and arguments, else "!".
+(def- norm-boxed ((l str)) -> str
+  (let* ((i (s/index-of l " = ")) (lhs (if (fx< i 0) "" (sub l 0 i))) (rhs (if (fx< i 0) "" (sub l (fx+ i 3) (len l))))
+         (a (norm-typed (s/replace-all lhs "AVal.int " ""))) (b (norm-typed (s/replace-all (s/replace-all rhs "aBool " "") "AVal.int " ""))))
+    (if (and (fx>= i 0) (equal a b)) a "!")))
+
+;; The shared Appendix C inventory printed by the kernel driver, normalized as "slug args = v".
+(def- inventory ((root str)) -> (list str) !exec
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "tests/run_os_whole_kernel_test.aln") "--print-witnesses") "")))
+    (if (fx= (at r 0) 0) (inv-lines (s/split-lines (at r 1)) nil) nil)))
+
+;; Normalize "root expected args" lines.
+(def- inv-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    acc
+    (let ((t0 (s/split-ws (car ls))))
+      (if (fx< (len t0) 2)
+        (inv-lines (cdr ls) acc)
+        (let* ((k (s/parse-int-strict (car t0)))
+               (slug (s/replace-all (s/replace-all (at (roots) (fx- k 1)) "os-wc-" "") "-" "_"))
+               (v (car (cdr t0)))
+               (int-root (or (fx= k 1) (fx= k 16))))
+          (inv-lines (cdr ls)
+            (cons
+              (cat slug
+                " "
+                (string-join (cdr (cdr t0)) " ")
+                " = "
+                (cond
+                  (int-root v)
+                  ((equal v "1") "true")
+                  (t "false")))
+              acc)))))))
+
+;; Drop the " = v" suffix of each normalized fact.
+(def- strip-vals ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (strip-vals (cdr xs) (cons (sub (car xs) 0 (s/last-index-of (car xs) " = ")) acc))))
+
+;; Keep the conjuncts that are not the four aIsErr facts.
+(def- not-err ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) acc) ((s/starts-with (car xs) "aIsErr") (not-err (cdr xs) acc)) (t (not-err (cdr xs) (cons (car xs) acc)))))
+
+;; W6b, W6c and W6d carry exactly the shared Appendix C inventory: W6b with W6c is the inventory with its verdicts, and
+;; W6d states the boxed agreement for every inventory vector against the matching _typed call (plus 4 aIsErr facts).
+(def- inventory-ok ((root str) (saf str)) -> bool (!io !exec)
+  (let* ((ls (s/split-lines saf)) (inv (s/sort-strings (inventory root)))
+         (bc (s/sort-strings (lmap-s norm-typed (append (thm-conjs ls "W6b_positive_witnesses") (thm-conjs ls "W6c_paired_negative_witnesses")))))
+         (d (thm-conjs ls "W6d_boxed_agreement_on_witnesses")) (dv (s/sort-strings (lmap-s norm-boxed (not-err d nil)))))
+    (chk (and (fx> (len inv) 60) (equal bc inv) (equal dv (s/sort-strings (strip-vals inv nil))) (fx= (fx- (len d) (len dv)) 4))
+         (cat "W6b/W6c/W6d carry exactly the " (str (len inv)) "-vector Appendix C inventory of run_os_whole_kernel_test.aln (W6b+W6c "
+              (str (len bc)) ", W6d " (str (len dv)) ")")
+         t)))
+
+;; The names of xs that are (typed-p) or are not (not typed-p) kernel _typed copies.
+(def- keep ((xs (list str)) (typed-p bool) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let* ((x (car xs)) (ty (s/ends-with x "_typed")) (kern (not (s/starts-with x "os_whole_access_"))))
+      (keep (cdr xs) typed-p (if (if typed-p (and ty kern) (not ty)) (cons x acc) acc)))))
+
+;; Every root name has its os_whole_access_<root>_typed definition.
+(def- all-typed-roots ((rs (list str)) (names (list str))) -> bool
+  (or (null rs)
+      (and (not (null (member (cat "os_whole_access_" (s/replace-all (car rs) "-" "_") "_typed") names)))
+           (all-typed-roots (cdr rs) names))))
+
+;; Every copied kernel definition n has "theorem bridge_<n without _typed>" in the Safety text.
+(def- bridges-ok ((ts (list str)) (saf str)) -> bool
+  (or (null ts)
+      (and (s/contains saf (cat "theorem bridge_" (sub (car ts) 0 (fx- (len (car ts)) 6)) " :"))
+           (bridges-ok (cdr ts) saf))))
+
+;; True iff Lean --version output declares the exact version token 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
+      (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; A POSIX shell single-quoted word.
+(def- q ((x str)) -> str
+  (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+;; Take at most n leading elements of xs.
+(def- take-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+;; Drop at most n leading elements of xs.
+(def- drop-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Run the shell job lines in bounded batches of 4 (each writes its own rc/out files) and wait for each batch.
+(def- run-jobs ((tdir str) (jobs (list str))) -> bool (!fs !exec !try)
+  (if (null jobs)
+    t
+    (let ((f (sh/path-join tdir "jobs.sh")) (batch (take-n jobs 4)))
+      (progn (write-file f (cat (string-join batch " &\n") " &\nwait\n"))
+             (and (fx= (at (sh/exec-cmd (list "sh" f) "") 0) 0) (run-jobs tdir (drop-n jobs 4)))))))
+
+;; The text of path (or "").
+(def- slurp ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; One job line per module.
+(def- verify-jobs ((root str) (lean-bin str) (tdir str) (ms (list str)) (acc (list str))) -> (list str)
+  (if (null ms)
+    (reverse acc)
+    (let ((m (car ms)))
+      (verify-jobs root lean-bin tdir (cdr ms)
+                   (cons (cat "( VERIFY_STEP_TIMEOUT=3600 " (q (sh/path-join root "build/alien-run")) " --lib-dir "
+                              (q (sh/path-join root "lib")) " " (q (sh/path-join root "bench/verify/run_verify.aln"))
+                              " --verify-acr-file " (q (sh/path-join root (cat "bench/verify/os/" m ".lean"))) " --lean "
+                              (q lean-bin) " > " (q (sh/path-join tdir (cat m ".out"))) " 2>&1; echo $? > "
+                              (q (sh/path-join tdir (cat m ".rc"))) " )")
+                         acc)))))
+
+;; Every module's run exited 0; print its [OK] line.
+(def- verify-results ((tdir str) (ms (list str)) (ok bool)) -> bool (!io !fs-ro !try)
+  (if (null ms)
+    ok
+    (let* ((m (car ms)) (rc (s/trim (slurp (sh/path-join tdir (cat m ".rc"))))) (out (slurp (sh/path-join tdir (cat m ".out")))))
+      (progn (if (equal rc "0") (print (s/trim (last-line out))) nil)
+             (verify-results tdir (cdr ms) (chk (equal rc "0") (cat "run_verify --verify-acr-file " m ".lean:\n" out) ok))))))
+
+;; The last non-empty line of x.
+(def- last-line ((x str)) -> str
+  (let ((ls (filter-nonempty (s/split-lines x) nil))) (if (null ls) "" (car ls))))
+
+;; Non-empty lines in reverse order.
+(def- filter-nonempty ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) acc) ((s/blank-p (car ls)) (filter-nonempty (cdr ls) acc)) (t (filter-nonempty (cdr ls) (cons (car ls) acc)))))
+
+;; The Section 7 item 5 mutations: (name pattern replacement theorem premise conclusion). Each (premise, conclusion)
+;; is a literal instance of the named theorem's statement: the mutant must decide premise /\ Not conclusion (a real
+;; counterexample to the theorem with its actual premises) and the control must decide Not premise \/ conclusion.
+(def- mutations () -> (list (list str))
+  (let ((ex "os_whole_access_os_wc_consent_export_ok_typed 1 0 1 1 1 6 6 1 1 1 1 1 1 2 2 7 7 3 1 1 1 16 32 3 1 1 0 0 1 0 27 3 32 27 1 100 60100 2 1 1 260 16777216 1 1 0 1 9 1 1 6 1 3 "))
+    (list
+      (list "drop (fx>= path 2) from Root 2" "(and (fx>= path 2) (fx<= path 5)" "(and (fx<= path 5)" "W6a_deny_by_default" "(1 : Int) < 2"
+            "os_whole_access_os_wc_flow_transfer_ok_typed 1 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 1 1 1 63 4095 27 0 1 1 0 3 32 27 1 100 0 0 0 0 63 1 1 7 3 1 1 1 1 1 27 0 = false")
+      (list "merge with obj-sinks instead of obj-sinks & r-sinks in Root 2"
+            "(sink (os-wc-path-sink path))\n           (p (acc/os-acc-hwm-next cur-hwm cur-fhwm cur-sinks conf-cls obj-foreign (fxand obj-sinks r-sinks)"
+            "(sink (os-wc-path-sink path))\n           (p (acc/os-acc-hwm-next cur-hwm cur-fhwm cur-sinks conf-cls obj-foreign obj-sinks"
+            "W1c_sink_mask_monotone"
+            "os_whole_access_os_wc_flow_transfer_ok_typed 3 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 1 1 1 63 4095 11 0 1 1 0 3 32 27 1 100 0 0 0 0 63 1 1 7 3 1 1 1 1 1 27 0 = true"
+            "aFxAndInt 11 (os_whole_access_os_wc_path_sink_typed 3) = os_whole_access_os_wc_path_sink_typed 3")
+      (list "egress sinks from (fxshr p 4) in Root 2" "(fxand (fxshr p 4) 15) (fxshr p 8) sink now-ms e-lease)"
+            "(fxand (fxshr p 4) 15) (fxshr p 4) sink now-ms e-lease)" "W1c_sink_mask_monotone"
+            "os_whole_access_os_wc_flow_transfer_ok_typed 4 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 1 1 1 63 4095 3 0 1 1 0 3 32 3 1 100 0 0 0 0 63 1 1 7 3 1 1 1 1 1 63 0 = true"
+            "aFxAndInt 3 (os_whole_access_os_wc_path_sink_typed 4) = os_whole_access_os_wc_path_sink_typed 4")
+      (list "cur-sinks replaced by 63 in Root 3" "(let ((p (acc/os-acc-hwm-next cur-hwm cur-fhwm cur-sinks conf-cls"
+            "(let ((p (acc/os-acc-hwm-next cur-hwm cur-fhwm 63 conf-cls" "W1d_render_respects_sinks"
+            "os_whole_access_os_wc_render_ok_typed 1 0 1 7 7 3 3 1 1 1 1 1 1 2 2 0 7 1 1 1 63 4095 3 0 3 3 0 3 32 3 1 100 0 0 0 0 1 1 0 1 5 5 3 1 1 1 1 1 1 1 0 1 3 2 1 4096 4096000 2 0 0 = true"
+            "aFxAndInt 1 2 = 2")
+      (list "drop (fx= oc-obj-id target-obj-id) from Root 5" "(fx= oc-obj-id target-obj-id)" "t" "W1f_consent_export_bound"
+            (cat ex "9 2 8 9 = true") "(8 : Int) = 7")
+      (list "drop (fx= tk-child-ref cap-slot-id) from Root 5" "(fx= tk-child-ref cap-slot-id)" "t" "W1f_consent_export_bound"
+            (cat ex "10 2 7 9 = true") "(10 : Int) = 9")
+      (list "drop (fx= launch-gen caller-gen) from Root 6" "(fx= launch-gen caller-gen)" "t" "W3b_stale_stamp_denied" "Not ((3 : Int) = 2)"
+            "os_whole_access_os_wc_coherent_p_typed 7 6 3 7 7 2 9 6 3 5 1 9 5 1 7 6 3 2 1 7 2 1 7 6 3 4 1 7 4 1 0 0 0 0 0 7 1 1 = false")
+      (list "same-boot gen' >= gen replaced by t in Root 7" "(or (fx> boot2 boot) (fx>= gen2 gen))" "(or (fx> boot2 boot) t)"
+            "W3c_no_resurrection"
+            (cat "os_whole_access_os_wc_epoch_step_ok_typed 7 3 9 5 1 7 2 1 7 4 1 7 1 1 7 2 9 5 1 7 2 1 7 4 1 7 1 1 = true /\\ (2 : Int) <= 3 /\\ "
+                 "os_whole_access_os_wc_coherent_p_typed 7 6 2 7 7 2 9 6 2 5 1 9 5 1 7 6 2 2 1 7 2 1 7 6 2 4 1 7 4 1 0 0 0 0 0 7 1 1 = true")
+            "os_whole_access_os_wc_coherent_p_typed 7 6 3 7 7 2 9 6 2 5 1 9 5 1 7 6 2 2 1 7 2 1 7 6 2 4 1 7 4 1 0 0 0 0 0 7 1 1 = true")
+      (list "drop the held gate from Root 14" "(os-wc-held-gate-p 7 caller-dom held)" "t" "W2c_device_contained"
+            "(0 : Int) <= 0 /\\ (0 : Int) <= 262143 /\\ aFxAndInt 0 192544 = 0"
+            "os_whole_access_os_wc_dma_map_ok_typed 0 1 1 1 1 40 40 1 1 1 1 1 1 1 0 0 3 7 0 268435456 335544320 268435456 4096 1 0 40 40 0 63 0 1 = false")
+      (list "drop the held gate from Root 12" "(os-wc-held-gate-p 1 caller-dom held)" "t" "W2b_boot_and_keystore_contained"
+            "Not ((5 : Int) = 1) /\\ Not ((5 : Int) = 2) /\\ Not ((5 : Int) = 14) /\\ Not ((5 : Int) = 16)"
+            "os_whole_access_os_wc_policy_update_ok_typed 0 5 1 1 0 0 0 1 1 1 1 2 0 10 1 1 4 4 0 0 2 1 1 0 0 = false")
+      (list "drop (fx<= cap-max-cls ceil-max-cls) from Root 17" "(fx<= cap-max-cls ceil-max-cls)" "t" "W4a_within_exact" "(1 : Int) < 2"
+            "os_whole_access_os_wc_fs_within_p_typed 0 2 4 32 27 0 2 2 1 4 32 27 0 1 = false")
+      (list "(fx>= cap-kind 1) replaced by (fx<= cap-kind 1) in Root 17" "(fx>= cap-kind 1)" "(fx<= cap-kind 1)"
+            "W4b_fs_derive_preserves_ceiling"
+            (cat "os_whole_access_os_wc_fs_within_p_typed 1 2 1 32 27 1 1 2 2 1 32 27 1 1 = true /\\ "
+                 "OsAccessExtracted.os_acc_derive_allowed_core_typed 1 1 7 7 3 3 6 1 1 1 1 1 1 2 2 0 7 1 2 1 1 3 1 32 1 0 3 1 1 32 27 1 0 1 0 0 1 32 16 0 2 1 0 1 1 1 0 0 1 = true")
+            "os_whole_access_os_wc_fs_within_p_typed 2 2 1 32 16 0 1 2 2 1 32 27 1 1 = true"))))
+
+;; The Safety-side mutations the independent obligations must reject:
+;; (name pat1 rep1 pat2 rep2 obligation-lemma). Each mutant keeps OsWholeSystemSafety.lean compiling (rc 0)
+;; while weakening fsStep / chainOk, proving OsWholeSystemObligations rejects it in link_fs_step / link_chain.
+(def- obl-mutations () -> (list (list str))
+  (list (list "fsStep weakened to False"
+              "def fsStep (a b : FsProj) : Prop :=\n  b.fix /\\"
+              "def fsStep (a b : FsProj) : Prop :=\n  False /\\ b.fix /\\"
+              "  . intro l m0 hf hc hw\n    have r := chain_preserves fsStep (fun x => x.fix /\\ os_whole_access_os_wc_fs_within_p_typed x.kind x.space x.ops x.types\n        x.sinks x.meta_mask x.max_cls ceil_space ceil_kinds ceil_ops ceil_types ceil_sinks ceil_meta ceil_max_cls = true)\n      (fun a b hx hs => by\n        refine And.intro hs.1 ?_\n        cases hs.2 with\n        | intro x hxd =>\n          have hxx := hxd.1\n          exact W4b_fs_derive_preserves_ceiling x.p_active x.p_anc_alive x.p_boot x.live_boot x.p_owner x.caller_dom x.c_owner x.p_gen x.caller_gen x.p_obj_ep x.live_obj_ep x.p_slot_ep x.live_slot_ep a.space b.space x.p_obj_id x.c_obj_id a.kind b.kind x.c_scoped x.t_obj_exists x.t_obj_owner x.t_obj_cls x.t_obj_type x.t_obj_pol_ep x.t_obj_foreign x.c_grantor x.c_pol_ep a.ops a.types a.sinks a.meta_mask x.p_flags a.max_cls x.p_lease x.p_depth b.ops b.types b.sinks b.meta_mask x.c_flags b.max_cls x.c_lease x.c_depth x.c_obj_ep x.scope_narrow_ok x.dom_slots x.target_untrusted x.now_ms ceil_space ceil_kinds ceil_ops ceil_types ceil_sinks ceil_meta ceil_max_cls\n            (hxx.1) (hxx.2.1) (hxx.2.2.1) (hxx.2.2.2.1) (hxx.2.2.2.2.1) (hxx.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.1) (hx.1.2.1) (hs.1.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hx.1.1) (hs.1.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hx.1.2.2.1) (hx.1.2.2.2.1) (hx.1.2.2.2.2.1) (hx.1.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hx.1.2.2.2.2.2.2) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hs.1.2.2.1) (hs.1.2.2.2.1) (hs.1.2.2.2.2.1) (hs.1.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hs.1.2.2.2.2.2.2) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1) (hxx.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2) h_ceil_space h_ceil_kinds h_ceil_ops h_ceil_types h_ceil_sinks h_ceil_meta h_ceil_max_cls\n            hx.2 hxd.2)\n      l m0 (And.intro hf hw) hc\n    exact r.2"
+              "  . intro l m0 _ hc hw\n    cases l with\n    | nil => exact hw\n    | cons _ _ => exact False.elim hc.1.1"
+              "link_fs_step")
+        (list "chainOk drops the step relation"
+              "  | x, y :: rest => step x y /\\ chainOk step y rest"
+              "  | _, _ :: _ => False"
+              "  | cons y rest ih =>\n    intro x hx hc\n    exact ih y (hs x y hx hc.1) hc.2"
+              "  | cons _ _ _ =>\n    intro _ _ hc\n    exact False.elim hc"
+              "link_chain")))
+
+;; True when needle occurs exactly once in hay.
+(def- once-p ((hay str) (needle str)) -> bool
+  (let ((i (s/index-of hay needle)))
+    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+;; Expand and extract the module text src into dir/OsWholeSystemExtracted.lean; t on success.
+(def- extract-to ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((mod (sh/path-join dir "os_whole_access.aln")) (ex (sh/path-join dir "os_whole_access.expanded.aln"))
+         (_ (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod "--lib-dir"
+                                (sh/path-join root "lib") "--out" ex) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" ex "--roots" (roots-arg) "--module"
+                                  "OsWholeSystemExtracted" "--import-prelude" "--out" (sh/path-join dir "OsWholeSystemExtracted.lean")) "")
+               r1)))
+    (if (fx= (at r2 0) 0) t (progn (print-err (cat "[INFO] extraction failed in " dir ": " (at r2 1) (at r2 2))) nil))))
+
+;; The dependency stages of the base oleans (OsWholeSystemSafety's direct imports and their closure).
+(def- base-stages () -> (list (list str))
+  (list (list "AlienPrelude")
+        (list "os/OsAccessExtracted" "os/OsNetAccessExtracted" "os/OsUiAccessExtracted" "os/OsDevAccessExtracted" "os/OsBootAccessExtracted")
+        (list "os/OsAccessSafety" "os/OsNetAccessSafety" "os/OsNetAccessBridge" "os/OsUiAccessSafety" "os/OsDevAccessSafety"
+              "os/OsBootAccessSafety")))
+
+;; The base build as one shell job: copy every module, then compile stage by stage (modules of a stage in parallel),
+;; each writing <name>.rc.
+(def- base-job ((root str) (lean-bin str) (base str)) -> str !fs-ro
+  (cat "( cd " (q base) " && " (string-join (lmap-s (lambda ((ms (list str))) -> str (stage-cmd root lean-bin base ms)) (base-stages)) " && ")
+       " )"))
+
+;; One stage: copy then compile each module in bounded batches of 4 with -j 4.
+(def- stage-cmd ((root str) (lean-bin str) (base str) (ms (list str))) -> str
+  (if (null ms)
+    "true"
+    (let ((batch (take-n ms 4)) (rest (drop-n ms 4)))
+      (cat "{ "
+           (string-join (lmap-s (lambda ((m str)) -> str
+                                  (let ((nm (last-seg m)))
+                                    (cat "( cp " (q (sh/path-join root (cat "bench/verify/" m ".lean"))) " " nm ".lean && env LEAN_PATH="
+                                         (q base) " " (q lean-bin) " -j 4 -R . -o " nm ".olean " nm ".lean > " nm ".out 2>&1; echo $? > " nm ".rc ) &")))
+                                batch)
+                        " ")
+           " wait; }"
+           (if (null rest) "" (cat " && " (stage-cmd root lean-bin base rest)))))))
+
+;; Every base module compiled (its rc file reads 0).
+(def- base-ok ((base str)) -> bool (!fs-ro !try)
+  (rc-zero base (append (at (base-stages) 0) (append (at (base-stages) 1) (at (base-stages) 2)))))
+
+;; Every module of ms has a <name>.rc reading 0 in dir.
+(def- rc-zero ((dir str) (ms (list str))) -> bool (!fs-ro !try)
+  (or (null ms) (and (equal (s/trim (slurp (sh/path-join dir (cat (last-seg (car ms)) ".rc")))) "0") (rc-zero dir (cdr ms)))))
+
+;; The compile job of a mutant directory: its extraction, then the Safety source saf-src (written there) against it,
+;; then, when obl is non-empty, the obligations against that Safety.
+(def- mutant-job ((lean-bin str) (dir str) (base str) (obl str)) -> str
+  (let ((lp (cat dir ":" base)))
+    (cat "( cd " (q dir) " && env LEAN_PATH=" (q lp) " " (q lean-bin) " -j 4 -R . -o OsWholeSystemExtracted.olean OsWholeSystemExtracted.lean"
+         " > ext.out 2>&1 && env LEAN_PATH=" (q lp) " " (q lean-bin) " -j 4 -DwarningAsError=true -R . -o OsWholeSystemSafety.olean"
+         " OsWholeSystemSafety.lean > saf.out 2>&1; echo $? > saf.rc"
+         (if (equal obl "") ""
+           (cat "; cp " (q obl) " OsWholeSystemObligations.lean && env LEAN_PATH=" (q lp) " " (q lean-bin)
+                " -j 4 -DwarningAsError=true -R . OsWholeSystemObligations.lean > obl.out 2>&1; echo $? > obl.rc"))
+         " )")))
+
+;; True when Lean proves the literal proposition prop by decide against the extraction in dir.
+(def- lean-holds ((prop str) (dir str) (base str) (lean-bin str) (tag str)) -> bool (!io !fs !exec !try)
+  (let ((f (sh/path-join dir (cat "Cx" tag ".lean"))))
+    (progn (write-file f (cat "import AlienPrelude\nimport OsAccessExtracted\nimport OsWholeSystemExtracted\nopen AlienPrelude\n"
+                              "open OsWholeSystemExtracted\n\nexample : " prop " := by decide\n"))
+           (fx= (at (sh/exec-cmd (list "env" (cat "LEAN_PATH=" dir ":" base) lean-bin "-j" "4" f) "") 0) 0))))
+
+;; Prepare every kernel mutant directory (pattern once, extraction, the unmutated Safety source); returns its job
+;; lines, or nil on a failed preparation.
+(def- prep-mutants ((root str) (src str) (lean-bin str) (tdir str) (base str) (ms (list (list str))) (k i64)
+                    (acc (list str))) -> (? (list str)) (!io !fs !exec !try)
+  (if (null ms)
+    (reverse acc)
+    (let* ((m (car ms)) (dir (sh/path-join tdir (cat "m" (str k))))
+           (_ (sh/mkdir-p dir))
+           (ok (and (once-p src (at m 1)) (extract-to root (s/replace-all src (at m 1) (at m 2)) dir)))
+           (_ (if ok (write-file (sh/path-join dir "OsWholeSystemSafety.lean") (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean"))) nil)))
+      (if ok
+        (prep-mutants root src lean-bin tdir base (cdr ms) (fx+ k 1) (cons (mutant-job lean-bin dir base "") acc))
+        (progn (print-err (cat "[FAIL] os_whole_proof: mutation '" (at m 0) "' pattern not found once or extraction failed")) nil)))))
+
+;; Prepare the Safety-side obligation mutants: the control extraction, a mutated Safety source, then the obligations.
+(def- prep-obl ((root str) (ctl str) (lean-bin str) (tdir str) (base str) (ms (list (list str))) (k i64) (acc (list str)))
+    -> (? (list str)) (!io !fs !exec !try)
+  (if (null ms)
+    (reverse acc)
+    (let* ((m (car ms)) (dir (sh/path-join tdir (cat "o" (str k)))) (saf (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean")))
+           (_ (sh/mkdir-p dir)) (ok (and (once-p saf (at m 1)) (once-p saf (at m 3)))))
+      (if (not ok)
+        (progn (print-err (cat "[FAIL] os_whole_proof: obligation mutation '" (at m 0) "' pattern not found once")) nil)
+        (let ((mut (s/replace-all (s/replace-all saf (at m 1) (at m 2)) (at m 3) (at m 4))))
+          (progn (write-file (sh/path-join dir "OsWholeSystemExtracted.lean") (read-file (sh/path-join ctl "OsWholeSystemExtracted.lean")))
+                 (write-file (sh/path-join dir "OsWholeSystemSafety.lean") mut)
+                 (prep-obl root ctl lean-bin tdir base (cdr ms) (fx+ k 1)
+                           (cons (mutant-job lean-bin dir base (sh/path-join root "bench/verify/os/OsWholeSystemObligations.lean")) acc))))))))
+
+;; The [start, end) line span of `theorem nm` in the Lean text (1-based; end at the next top-level declaration).
+(def- thm-span ((lines (list str)) (nm str)) -> (pair i64 i64)
+  (let ((st (find-line lines (cat "theorem " nm) 0)))
+    (cons (fx+ st 1) (fx+ (next-decl lines (fx+ st 1)) 1))))
+
+;; The index of the first line starting with pre (-1 when none).
+(def- find-line ((ls (list str)) (pre str) (i i64)) -> i64
+  (cond ((null ls) -1) ((or (s/starts-with (car ls) (cat pre " ")) (equal (car ls) pre)) i) (t (find-line (cdr ls) pre (fx+ i 1)))))
+
+;; The index of the first top-level declaration line at or after i.
+(def- next-decl ((ls (list str)) (i i64)) -> i64
+  (if (or (fx>= i (len ls)) (s/starts-with (at ls i) "theorem ") (s/starts-with (at ls i) "def ") (s/starts-with (at ls i) "structure ")
+          (s/starts-with (at ls i) "end ") (s/starts-with (at ls i) "-- "))
+    i
+    (next-decl ls (fx+ i 1))))
+
+;; True when the Lean output out reports an error located in file within the line span sp.
+(def- error-in-span ((out str) (file str) (sp (pair i64 i64))) -> bool
+  (any-s (lambda ((l str)) -> bool
+           (and (s/starts-with l (cat file ":")) (s/contains l ": error")
+                (let ((n (s/parse-int-strict (car (cdr (s/split-char l 58))))))
+                  (and (fixnump n) (fx>= n (car sp)) (fx< n (cdr sp))))))
+         (s/split-lines out)))
+
+;; Judge each kernel mutant: Lean fails, the named theorem's axiom audit reports sorryAx, and the
+;; mutant decides premise /\ Not conclusion while the control decides Not premise \/ conclusion
+;; (proving the named theorem statement itself is falsified on the mutant, not merely its proof script).
+(def- judge ((tdir str) (ctl str) (base str) (lean-bin str) (ms (list (list str))) (k i64) (ok bool)) -> bool
+    (!io !fs !exec !try)
+  (if (null ms)
+    ok
+    (let* ((m (car ms)) (dir (sh/path-join tdir (cat "m" (str k))))
+           (rc (s/trim (slurp (sh/path-join dir "saf.rc")))) (out (slurp (sh/path-join dir "saf.out")))
+           (ax (axiom-line out (cat "OsWholeSystemSafety." (at m 3))))
+           (failed (and (not (equal rc "0")) (not (equal rc "")) (s/contains ax "sorryAx")))
+           (cx-c (lean-holds (cat "Not (" (at m 4) ") \\/ (" (at m 5) ")") ctl base lean-bin (str k)))
+           (cx-m (lean-holds (cat "(" (at m 4) ") /\\ Not (" (at m 5) ")") dir base lean-bin (str k))))
+      (judge tdir ctl base lean-bin (cdr ms) (fx+ k 1)
+             (chk (and failed cx-c cx-m)
+                  (cat "mutation '" (at m 0) "' fails " (at m 3) " (lean rc " rc ", audit: " (s/trim ax)
+                       ") and falsifies an instance of it (control holds " (if cx-c "t" "nil") ", mutant counterexample "
+                       (if cx-m "t" "nil") ")")
+                  ok)))))
+
+;; Judge each obligation mutant: the mutated Safety still compiles, and the obligations fail inside the named link lemma.
+(def- judge-obl ((tdir str) (oblines (list str)) (ms (list (list str))) (k i64) (ok bool)) -> bool (!io !fs-ro !try)
+  (if (null ms)
+    ok
+    (let* ((m (car ms)) (dir (sh/path-join tdir (cat "o" (str k))))
+           (src (s/trim (slurp (sh/path-join dir "saf.rc")))) (orc (s/trim (slurp (sh/path-join dir "obl.rc"))))
+           (good (and (equal src "0") (not (equal orc "0")) (not (equal orc ""))
+                      (error-in-span (slurp (sh/path-join dir "obl.out")) "OsWholeSystemObligations.lean" (thm-span oblines (at m 5))))))
+      (judge-obl tdir oblines (cdr ms) (fx+ k 1)
+                 (chk good (cat "Safety mutation '" (at m 0) "' compiles (rc " src ") and the independent obligations reject it in "
+                                (at m 5) " (rc " orc ")")
+                      ok)))))
+
+;; The "#print axioms" report line of theorem nm (with its continuation lines) in out ("" when absent).
+(def- axiom-line ((out str) (nm str)) -> str
+  (let ((i (s/index-of out (cat "'" nm "'"))))
+    (if (fx< i 0) "" (let* ((rest (sub out i (len out))) (j (s/index-of rest "]"))) (if (fx< j 0) rest (sub rest 0 (fx+ j 1)))))))
+
+;; The emitted certificates the gate compiles: (module auditor-args expected-theorem).
+(def- emitted () -> (list (list any))
+  (list (list "AlienOsWholeSystemCert_mic_fixture" (list "--manifest" "tests/fixtures/os_whole/mic_fixture.aosw1") "wos_micfixture_audio_stays_local")
+        (list "AlienOsWholeSystemCert_files" (list "--canonical" "--tier" "t3-wasm" "--app" "files") "wos_files_picker_mint")
+        (list "AlienOsWholeSystemCert_alien_pic" (list "--canonical" "--tier" "t3-wasm" "--app" "alien-pic") "wos_alienpic_contained")
+        (list "AlienOsWholeSystemCert_alien_browser" (list "--canonical" "--tier" "t3-wasm" "--app" "alien-browser") "wos_browser_contained")
+        (list "AlienOsWholeSystemCert_sec_inspector" (list "--canonical" "--tier" "t3-wasm" "--app" "sec-inspector")
+              "wos_inspector_no_network_no_devices")
+        (list "HostEscapeCert" (list "--manifest" "tests/fixtures/os_whole/host_escape.aosw1") "wos_held_matches_rows")))
+
+;; Emit every certificate of es into dir (t when every emission succeeded with exactly its module name).
+(def- emit-all ((root str) (dir str) (es (list (list any))) (ok bool)) -> bool (!io !fs !exec !try)
+  (if (null es)
+    ok
+    (let* ((e (car es)) (out (sh/path-join dir (cat (at e 0) ".lean")))
+           (r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                         (sh/path-join root "tools/os_whole_audit.aln"))
+                                   (append (at e 1) (list "--emit-lean" out)))
+                           "")))
+      (emit-all root dir (cdr es) (chk (and (fx= (at r 0) 0) (s/contains (slurp out) (cat "theorem " (at e 2) " :")))
+                                       (cat "the auditor emits " (at e 0) ".lean with " (at e 2) ": " (at r 1)) ok)))))
+
+;; The round-trip check of the host_escape certificate: every host string of the manifest, as character codes, is
+;; the value of an emitted netCaps host literal (decided by Lean on the compiled certificate).
+(def- roundtrip-src ((root str)) -> str (!fs-ro !try)
+  (let ((hs (host-strings (parse-lisp (read-file (sh/path-join root "tests/fixtures/os_whole/host_escape.aosw1"))) nil)))
+    (cat "import HostEscapeCert\n\n"
+         (string-join (lmap-s (lambda ((h str)) -> str
+                                (cat "example : (WosCert_HostEscapeCert.Manifest.netCaps.any fun c => c.host.toList.map Char.toNat == ["
+                                     (string-join (lmap-s str (byte-strs h 0)) ", ") "]) = true := by decide\n"))
+                              hs)
+                      ""))))
+
+;; The decimal byte values of x from i.
+(def- byte-strs ((x str) (i i64)) -> (list i64)
+  (if (fx>= i (len x)) nil (cons (byte x i) (byte-strs x (fx+ i 1)))))
+
+;; Every (host "...") string of a parsed form tree.
+(def- host-strings ((e any) (acc (list str))) -> (list str)
+  (cond
+    ((not (pairp e)) acc)
+    ((and (symbolp (car e)) (equal (str (car e)) "host") (pairp (cdr e)) (stringp (car (cdr e)))) (cons (car (cdr e)) acc))
+    (t (host-strings (cdr e) (host-strings (car e) acc)))))
+
+;; Compile every emitted certificate against the control Safety (in parallel), then the round-trip check; each must
+;; compile under -DwarningAsError=true with every #print axioms report within propext, Classical.choice, Quot.sound.
+(def- test-emitted ((root str) (lean-bin str) (tdir str) (ctl str) (base str)) -> bool (!io !fs !exec !try)
+  (let* ((dir (sh/path-join tdir "emitted")) (_ (sh/mkdir-p dir)) (es (emitted)) (ok (emit-all root dir es t))
+         (lp (cat dir ":" ctl ":" base))
+         (_ (run-jobs tdir (lmap-s (lambda ((e (list any))) -> str
+                                     (cat "( cd " (q dir) " && env LEAN_PATH=" (q lp) " " (q lean-bin) " -j 4 -DwarningAsError=true -R . -o "
+                                          (at e 0) ".olean " (at e 0) ".lean > " (at e 0) ".out 2>&1; echo $? > " (at e 0) ".rc )"))
+                                   es)))
+         (ok (emitted-ok dir es ok))
+         (_ (write-file (sh/path-join dir "RoundTrip.lean") (roundtrip-src root)))
+         (rt (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin "-j" "4" "-DwarningAsError=true" (sh/path-join dir "RoundTrip.lean")) "")))
+    (if (chk (and (fx= (at rt 0) 0) (s/contains (slurp (sh/path-join dir "RoundTrip.lean")) "by decide"))
+             (cat "the host_escape certificate's compiled host literals equal the manifest bytes: " (at rt 1)) ok)
+      (progn (print (cat "[OK] os_whole_proof: " (str (len es)) " emitted certificates (MicFixture, 4 per-app, host escape) compile with "
+                         "audited axioms; host literals round-trip"))
+             t)
+      nil)))
+
+;; Every compiled certificate exited 0 and audits its axioms: one report per #print axioms line, none outside the set.
+(def- emitted-ok ((dir str) (es (list (list any))) (ok bool)) -> bool (!io !fs-ro !try)
+  (if (null es)
+    ok
+    (let* ((m (at (car es) 0)) (out (slurp (sh/path-join dir (cat m ".out")))) (src (slurp (sh/path-join dir (cat m ".lean"))))
+           (n (count-sub src "#print axioms ")) (rep (fx+ (count-sub out "depends on axioms") (count-sub out "does not depend on any axioms"))))
+      (emitted-ok dir (cdr es)
+                  (chk (and (equal (s/trim (slurp (sh/path-join dir (cat m ".rc")))) "0") (fx> n 0) (fx= n rep) (not (s/contains out "sorryAx"))
+                            (axioms-allowed-p out))
+                       (cat m ".lean compiles under -DwarningAsError=true with " (str rep) "/" (str n) " audited axiom reports:\n" out) ok)))))
+
+;; Every axiom named in out is propext, Classical.choice or Quot.sound.
+(def- axioms-allowed-p ((out str)) -> bool
+  (let ((t0 (s/replace-all (s/replace-all (s/replace-all out "propext" "") "Classical.choice" "") "Quot.sound" "")))
+    (all-s (lambda ((l str)) -> bool (or (not (s/contains l "[")) (equal (s/trim (s/replace-all (s/replace-all (s/replace-all (cadr-s (s/split-char l 91)) "]" "") "," "") " " "")) "")))
+           (s/split-lines (s/replace-all t0 "\n " " ")))))
+
+;; The second element of xs ("" when absent).
+(def- cadr-s ((xs (list str))) -> str
+  (if (or (null xs) (null (cdr xs))) "" (car (cdr xs))))
+
+;; The number of occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str)) -> i64
+  (let ((i (s/index-of hay needle))) (if (fx< i 0) 0 (fx+ 1 (count-sub (sub hay (fx+ i (len needle)) (len hay)) needle)))))
+
+;; f over a string-producing list.
+(def- (lmap-s a) ((f (fn (a) str)) (xs (list a))) -> (list str)
+  (if (null xs) nil (cons (funcall f (car xs)) (lmap-s f (cdr xs)))))
+
+;; p holds on every element.
+(def- (all-s a) ((p (fn (a) bool)) (xs (list a))) -> bool
+  (or (null xs) (and (funcall p (car xs)) (all-s p (cdr xs)))))
+
+;; p holds on some element.
+(def- (any-s a) ((p (fn (a) bool)) (xs (list a))) -> bool
+  (and (not (null xs)) (or (funcall p (car xs)) (any-s p (cdr xs)))))
+
+;; The last /-separated segment of a path.
+(def- last-seg ((p str)) -> str
+  (car (reverse (s/split-char p 47))))
+
+;; Section 7 items 4 and 5 after the verify batch: the control (extraction, Safety, obligations), the 12 kernel
+;; mutants and the 2 obligation mutants compile in parallel; then the judgements and the emitted certificates.
+(def- test-mutations ((root str) (lean-bin str) (tdir str) (base str)) -> bool (!io !fs !exec !try)
+  (let* ((ctl (sh/path-join tdir "control")) (_ (sh/mkdir-p ctl))
+         (src (read-file (sh/path-join root "lib/os_whole_access.aln")))
+         (ctl-x (and (base-ok base) (extract-to root src ctl)))
+         (_ (if ctl-x (write-file (sh/path-join ctl "OsWholeSystemSafety.lean") (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean"))) nil))
+         (ok (chk ctl-x "positive control: the base oleans compile and the unmutated module extracts" t))
+         (km (if ok (prep-mutants root src lean-bin tdir base (mutations) 0 nil) nil))
+         (om (if ok (prep-obl root ctl lean-bin tdir base (obl-mutations) 0 nil) nil)))
+    (if (or (null km) (null om))
+      nil
+      (let* ((_ (run-jobs tdir (cons (mutant-job lean-bin ctl base (sh/path-join root "bench/verify/os/OsWholeSystemObligations.lean"))
+                                     (append km om))))
+             (ok (chk (and (equal (s/trim (slurp (sh/path-join ctl "saf.rc"))) "0") (equal (s/trim (slurp (sh/path-join ctl "obl.rc"))) "0"))
+                      (cat "positive control: the unmutated Safety and obligations compile:\n" (slurp (sh/path-join ctl "saf.out"))
+                           (slurp (sh/path-join ctl "obl.out")))
+                      ok))
+             (r (judge tdir ctl base lean-bin (mutations) 0 ok))
+             (r (judge-obl tdir (s/split-lines (read-file (sh/path-join root "bench/verify/os/OsWholeSystemObligations.lean"))) (obl-mutations) 0 r))
+             (_ (if r (print "[OK] os_whole_proof: all 12 Section 7 item 5 mutations falsify an instance of their theorem and fail its axiom audit; both Safety-side obligation mutations are rejected") nil)))
+        (and r (test-emitted root lean-bin tdir ctl base))))))
+
+;; Write an executable wrapper that forwards `-j 4` to lean-bin so run_verify.aln dependency builds also cap threads.
+(def- make-lean-j4 ((tdir str) (lean-bin str)) -> str (!fs !exec !try)
+  (let ((w (sh/path-join tdir "lean-j4.sh")))
+    (progn (write-file w (cat "#!/bin/sh\nexec " (q lean-bin) " -j 4 \"$@\"\n"))
+           (sh/exec-cmd (list "chmod" "+x" w) "")
+           w)))
+
+;; The Lean gate: 1 ok, 0 skipped (no Lean, not required), -1 failed. The verify batch (four run_verify jobs) runs in
+;; parallel with the base olean build.
+(def- test-lean ((root str) (require-lean bool)) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (sh/find-lean)))
+    (if (null lean-bin)
+      (if require-lean
+        (progn (print-err "[FAIL] os_whole_proof: lean not found (--require-lean)") -1)
+        (progn (print "[SKIP] os_whole_proof Lean gate: lean not found") 0))
+      (let ((ver (sh/exec-cmd (list lean-bin "--version") "")))
+        (if (not (and (fx= (at ver 0) 0) (exact-lean-4360-p (at ver 1))))
+          (progn (print-err (cat "[FAIL] os_whole_proof: expected exact Lean 4.36.0, got: " (at ver 1))) -1)
+          (let ((tdir (sh/mktemp-dir "os_whole_proof_test")))
+            (if (null tdir)
+              -1
+              (let* ((base (sh/path-join tdir "base")) (_ (sh/mkdir-p base))
+                     (lean-j4 (make-lean-j4 tdir lean-bin))
+                     (mods (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
+                     (_ (run-jobs tdir (append (verify-jobs root lean-j4 tdir mods nil) (list (base-job root lean-bin base)))))
+                     (v (verify-results tdir mods t))
+                     (mu (test-mutations root lean-bin tdir base))
+                     (_ (sh/rm-rf tdir)))
+                (if (and v mu) 1 -1)))))))))
+
+;; CLI entry point; --require-lean fails closed without Lean.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req (not (null (member "--require-lean" args))))
+         (no-lean (not (null (member "--no-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0)))
+    (if (and req no-lean)
+      (progn (print-err "usage: --require-lean and --no-lean are mutually exclusive") 2)
+      (let* ((ok1 (test-structure root))
+             (lg (if no-lean 0 (test-lean root req))))
+        (if (and ok1 (fx>= lg 0))
+          (progn (print (cond ((fx= lg 1) "[PASS] run_os_whole_proof_test: structure, 4 verified Lean modules, emitted certificates and 12 mutations OK")
+                              (no-lean "[PASS] run_os_whole_proof_test: structure OK (Lean-free subset, --no-lean: Lean not invoked)")
+                              (t "[PASS] run_os_whole_proof_test: structure OK (Lean gate SKIPPED)")))
+                 0)
+          1)))))
