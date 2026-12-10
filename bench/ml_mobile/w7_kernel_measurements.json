@@ -1,0 +1,153 @@
+{
+  "schema": "ampk.wave7.raw_measurements.v1",
+  "status": "raw_measurements_only",
+  "scope": "Wave 7 Alien-native Q8_0 Layout-0 dot product and GEMV kernels (lib/ml_mobile/kernels_q8.aln + tests/ml_mobile/w7_lib_entry.aln) vs C11 tiers",
+  "reproduce_command": "./tests/ml_mobile/test_w7_kernels.aln --full /tmp/mlm-w7-full-test",
+  "environment": {
+    "host_os": "Linux",
+    "host_arch": "x86_64",
+    "c_compiler": "clang 22.1.3 (-O2 -fno-fast-math -ffp-contract=off)",
+    "node_version": "v24.19.0",
+    "bun_version": "1.3.11",
+    "aarch64_note": "AArch64 timings are emulated under qemu-aarch64 -cpu max and are integration evidence only, not physical hardware benchmarks"
+  },
+  "object_and_module_sizes_bytes": {
+    "executor_budget_bytes": 200000,
+    "alien_w7_lib_entry_x86_64_o": 212592,
+    "alien_w7_lib_entry_aarch64_o": 148408,
+    "alien_kernels_q8_pure_only_x86_64_o": 148144,
+    "alien_kernels_q8_pure_only_aarch64_o": 104800,
+    "alien_w7_lib_entry_wasm32_stripped": 68798,
+    "alien_w7_lib_entry_wasm32_named": 74459,
+    "c11_ampk_tier_wasm_simd128": 715
+  },
+  "instruction_audit": {
+    "air_l": {
+      "l_f16_widen": 11,
+      "v_mul": 1,
+      "v_add": 4,
+      "v_sdot": 0,
+      "fma": 0,
+      "compiler_gaps_verified": 6
+    },
+    "x86_64_lib_o": {
+      "vcvtph2ps": 11,
+      "pmuludq": 2,
+      "paddd": 4,
+      "pmaddwd": 0,
+      "fma": 0
+    },
+    "aarch64_lib_o": {
+      "fcvt_s_h": 11,
+      "mul_v4s": 1,
+      "add_v4s": 4,
+      "sdot": 0,
+      "smmla": 0,
+      "fma": 0
+    },
+    "wasm32_kernel_fn_isum_i32_loop": {
+      "function": "ml_mobile.kernels_q8/isum-i32-loop",
+      "total_simd128_ops": 25,
+      "relaxed_simd_ops": 0,
+      "i32x4_mul": 1,
+      "i32x4_add": 4,
+      "i32x4_extract_lane": 12,
+      "v128_load": 2,
+      "v128_const": 3,
+      "v128_or": 3
+    }
+  },
+  "timings_ns_per_op": {
+    "x86_64_native_clang_o2": {
+      "emulated": false,
+      "k": 2048,
+      "nb": 64,
+      "gemv_rows": 64,
+      "dot_iters": 10000,
+      "gemv_iters": 200,
+      "call_crossing_noop": 2,
+      "copy_only_k2048": 279,
+      "c11_scalar_dot_k2048": 1105,
+      "alien_resident_u8_dot_k2048": 6741,
+      "alien_resident_i32_simd_dot_k2048": 4679,
+      "alien_e2e_copy_dot_k2048": 7988,
+      "alien_e2e_nocopy_dot_k2048": 9826,
+      "c11_scalar_gemv_64x2048": 69393,
+      "alien_resident_gemv_64x2048": 535350,
+      "alien_e2e_copy_gemv_64x2048": 536885,
+      "alien_e2e_nocopy_gemv_64x2048": 531681
+    },
+    "aarch64_qemu_max_dotprod": {
+      "emulated": true,
+      "emulator": "qemu-aarch64 -cpu max",
+      "k": 2048,
+      "nb": 64,
+      "gemv_rows": 64,
+      "dot_iters": 500,
+      "gemv_iters": 10,
+      "call_crossing_noop": 76,
+      "copy_only_k2048": 7231,
+      "c11_dotprod_dot_k2048": 10220,
+      "alien_resident_u8_dot_k2048": 31913,
+      "alien_resident_i32_simd_dot_k2048": 29148,
+      "alien_e2e_copy_dot_k2048": 40177,
+      "alien_e2e_nocopy_dot_k2048": 46369,
+      "c11_dotprod_gemv_64x2048": 615165,
+      "alien_resident_gemv_64x2048": 2436618,
+      "alien_e2e_copy_gemv_64x2048": 2463062,
+      "alien_e2e_nocopy_gemv_64x2048": 3516708
+    },
+    "wasm32_node": {
+      "emulated": false,
+      "engine": "node v24.19.0",
+      "k": 2048,
+      "nb": 64,
+      "gemv_rows": 64,
+      "dot_iters": 2000,
+      "gemv_iters": 50,
+      "call_crossing_noop": 291,
+      "host_to_linear_copy_k2048": 931,
+      "alien_internal_copy_k2048": 2257,
+      "c11_simd128_dot_k2048": 2287,
+      "alien_resident_u8_dot_k2048": 10766,
+      "alien_resident_i32_simd_dot_k2048": 3673,
+      "alien_e2e_copy_dot_k2048": 16769,
+      "alien_e2e_nocopy_dot_k2048": 19472,
+      "c11_simd128_gemv_64x2048": 76674,
+      "alien_resident_gemv_64x2048": 900232,
+      "alien_e2e_copy_gemv_64x2048": 1084017
+    },
+    "wasm32_bun": {
+      "emulated": false,
+      "engine": "bun 1.3.11",
+      "k": 2048,
+      "nb": 64,
+      "gemv_rows": 64,
+      "dot_iters": 2000,
+      "gemv_iters": 50,
+      "call_crossing_noop": 453,
+      "host_to_linear_copy_k2048": 669,
+      "alien_internal_copy_k2048": 3820,
+      "c11_simd128_dot_k2048": 3354,
+      "alien_resident_u8_dot_k2048": 19768,
+      "alien_resident_i32_simd_dot_k2048": 10498,
+      "alien_e2e_copy_dot_k2048": 20103,
+      "alien_e2e_nocopy_dot_k2048": 26160,
+      "c11_simd128_gemv_64x2048": 84676,
+      "alien_resident_gemv_64x2048": 1041289,
+      "alien_e2e_copy_gemv_64x2048": 1200574
+    }
+  },
+  "root_cause_analysis": {
+    "compute_gap_summary": "Resident u8-vec Alien dot trails C11 by ~6.1x on x86-64 (6,741 vs 1,105 ns; E2E 7.2x-8.9x), ~4.7x on Wasm32 Node (10,766 vs 2,287 ns; E2E 7.3x-8.5x), and ~5.9x on Wasm32 Bun (19,768 vs 3,354 ns). Resident 4-wide i32-vec SIMD narrows the gap to ~4.2x on x86-64 (4,679 ns), ~1.6x on Wasm32 Node (3,673 ns), and ~3.1x on Wasm32 Bun (10,498 ns), but requires pre-unpacked i32 buffers.",
+    "primary_bottlenecks": [
+      "Missing u8-vec -> v.sdot auto-vectorizer recognition (gap-q8-u8-vsdot): Family-4 loop vectorization currently matches unpacked i32-vec v.mul/v.add reductions only, so Layout-0 block-isum-loop compiles to scalar byte loads, per-byte bounds checks, and branchless xor/sub sign extension instead of 16-wide sdot / pmaddwd / i16x8.extmul_i8x16.",
+      "Single-rounding binary32 scratch traffic: Alien has no scalar f32 register type in surface syntax, so exact Section 5.5 binary32 narrowing uses per-block f32-vec-set + f32-vec-ref on a 1-lane !f32-vec scratch slot, adding memory and bounds-check overhead per block.",
+      "Wasm32 4-wide i32x4.mul vs C11 16-wide widening dot: C11 ampk_tier_wasm.c processes 16 signed int8 lanes per step using i16x8.extmul_{low,high}_i8x16_s + i32x4.extadd_pairwise_i16x8_s, while Alien's i32-vec loop processes 4 unpacked int32 lanes per step with 12 i32x4.extract_lane ops for horizontal reduction.",
+      "Wasm32 i32-vec arena-spill FBIP copy-on-write growth: unpacking > ~496 blocks (> 64 KiB) inside with-arena spills out of the Wasm32 nursery/arena slab, where rt_w1d_vec_writable returns 0 while arena-depth != 0, causing ~6.7 KB/block (~16x native) memory growth; w7_lib_entry.aln bounds max-nb-i32 to 480 (K=15,360) with zero memory growth.",
+      "Runtime object footprint: linking w7_lib_entry.aln as a standalone --lib object embeds the Alien runtime/GC/arena/FFI support (212,592 B on x86-64, 148,408 B on AArch64, 68,798 B stripped Wasm32 vs 715 B for C11 ampk_tier_wasm.c), exceeding the 200,000 B whole-executor budget on x86-64."
+    ],
+    "compiler_gap_reproducers": "tests/ml_mobile/w7_compiler_gaps.aln",
+    "shipping_decision": "deferred_pending_compiler_gaps"
+  }
+}

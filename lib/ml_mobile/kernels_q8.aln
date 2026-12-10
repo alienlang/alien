@@ -12,6 +12,13 @@
 ;;;   - Single-rounding IEEE-754 binary32 term `f32(isum) * f32(dw * da)` with zero FMA contraction
 ;;;   - Two-accumulator parity fold `acc[b & 1] += p_b`, returning `f32(acc[0] + acc[1])`
 ;;;
+;;; Floating-point environment contract (Section 5.1):
+;;;   - Under IEEE-754 binary16 widening (AHP=0, FZ16=0), finite inputs match C11 bit-exact (0 ULP)
+;;;     across all rounding modes (FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO) and FTZ/DAZ/FZ.
+;;;   - On AArch64, hardware `fcvt s, h` requires FPCR.AHP=0 and FPCR.FZ16=0 (AHP=1 reinterprets
+;;;     exponent-31 Inf/NaN scales as finite values; FZ16=1 flushes f16 subnormals). Callers MUST run
+;;;     these kernels inside the executor fenv bracket (`ampk_fenv_call`: FPCR=0 / MXCSR=0x1F80).
+;;;
 ;;; Includes both the direct Layout-0 u8-vec kernel (unit-stride signed-byte accumulation in Wave 13
 ;;; `v.sdot` shape) and an unpacked i32-vec kernel exercising Alien's live Family-4 4-wide SIMD
 ;;; auto-vectorizer across x86-64 SSE2, AArch64 NEON and Wasm32 SIMD128.
@@ -34,6 +41,7 @@
   (def q8-0-block-elems () -> i64 32)
 
   ;; Widen IEEE-754 binary16 bit pattern to exact binary32 via native `l.f16.widen`.
+  ;; Requires FPCR.AHP=0 and FPCR.FZ16=0 on AArch64 (enforced by executor `ampk_fenv_call` bracket).
   (def q8-0-f16-widen ((h i64)) -> f64
     (f16-bits->f32 h))
 
@@ -61,8 +69,9 @@
 
   ;; Accumulate nb Layout-0 Q8_0 blocks from w[w-base..) against A8_32 blocks in a[0..), using out[slot]
   ;; as the exact single-rounding binary32 scratch and storing the final binary32 sum into out[slot].
-  ;; Note: dw * da of two finite f16 scales has <= 22 significand bits and exponent in [-48, 30], so
-  ;; (f64* dw da) is already exact in IEEE-754 binary32 with zero rounding error.
+  ;; Note: dw * da of two finite f16 scales has <= 22 significand bits and exponent in [-48, 31]
+  ;; (65504^2 ~ 2^31.998), so (f64* dw da) is already exact in IEEE-754 binary32 with zero rounding error.
+  ;; Requires FPCR.AHP=0 and FPCR.FZ16=0 on AArch64 (inside executor fenv bracket).
   (def- dot-row-into-loop ((w u8-vec) (a u8-vec) (w-base i64) (b i64) (nb i64)
                            (acc0 f64) (acc1 f64) (out !f32-vec) (slot i64)) -> !f32-vec
     (if (fx>= b nb)
