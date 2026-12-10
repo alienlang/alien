@@ -1,0 +1,654 @@
+#!/usr/bin/env -S ./build/alien-run --lib-dir lib
+;;; tests/run_os_ui_media_comp_sm_test.aln -- Live runtime parity, zero-drift extraction,
+;;; Lean 4.36.0 verification (92 public theorems), and 18 targeted per-theorem semantic
+;;; mutation tests for lib/os_media_sm.aln (Section 8) and lib/os_ui_comp_sm.aln (Section 5).
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import audio_pcm :as pcm)
+(import os_access :as acc)
+(import os_media_sm :as msm)
+(import os_media_state :as mst)
+(import os_media :as med)
+(import os_ui_comp_sm :as csm)
+
+;; Record one boolean check result and print a failure message on nil.
+(def- chk ((cond bool) (msg str) (ok bool)) -> bool !io
+  (if cond
+    ok
+    (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; Build a solid RGBA8 test buffer of w*h pixels.
+(def- make-rgba ((w i64) (h i64) (r i64) (g i64) (b i64)) -> u8-vec
+  (u8-vec-make (fx* (fx* w h) 4) (fxand (fx+ r (fx+ g b)) 255)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Live Runtime Unit, Enum Parity & os_media_ops Integration Checks
+;; ---------------------------------------------------------------------------
+
+;; Gate 1a: Section 8 os_media_sm boundaries, enum parity with os_media_state, & live os_media_ops.
+(def- test-parity-media-sm () -> bool !io
+  (let* ((ok t)
+         ;; Exact enum constant parity with lib/os_media_state.aln (ZERO enum inversion)
+         (ok (chk (and (fx= (msm/MSM-MEDIA-CLOSED) (mst/MEDIA-CLOSED))
+                       (fx= (msm/MSM-MEDIA-PENDING-INDICATOR) (mst/MEDIA-PENDING-INDICATOR))
+                       (fx= (msm/MSM-MEDIA-ACTIVE) (mst/MEDIA-ACTIVE))
+                       (fx= (msm/MSM-MEDIA-LINGER) (mst/MEDIA-LINGER))
+                       (fx= (msm/MSM-SENSOR-OFF) (mst/SENSOR-OFF))
+                       (fx= (msm/MSM-SENSOR-ON-REQUESTED) (mst/SENSOR-ON-REQUESTED))
+                       (fx= (msm/MSM-SENSOR-ON) (mst/SENSOR-ON))
+                       (fx= (msm/MSM-SENSOR-OFF-REQUESTED) (mst/SENSOR-OFF-REQUESTED))
+                       (fx= (msm/MSM-SENSOR-CAMERA) (mst/SENSOR-CAMERA))
+                       (fx= (msm/MSM-SENSOR-MIC) (mst/SENSOR-MIC))
+                       (fx= (msm/MSM-STILL-MAX-BYTES) (mst/UI-STILL-MAX-BYTES))
+                       (fx= (msm/MSM-STILL-QUEUE-MAX) (mst/UI-STILL-QUEUE))
+                       (fx= (msm/MSM-PCM-QUEUE-MAX) (mst/UI-PCM-QUEUE))
+                       (fx= (msm/MSM-PCM-BLOCK-FRAMES) (mst/UI-PCM-BLOCK-FRAMES)))
+                  "media-sm: exact enum & constant parity with os_media_state" ok))
+         ;; Indicator-Before-Capture: preview, still, and PCM delivery gates
+         (ok (chk (and (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 0 0) 1)
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 0 10 10 0 0 0) 0)
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 9 10 0 0 0) 0)
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 201 200 1 10 10 0 0 0) 0)
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 1 0 0) 0)
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 1 0) 0)
+                       (fx= (msm/os-media-sm-preview-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 0 1) 0))
+                  "media-sm: preview-deliver-ok indicator, lease, scrub & lock/quarantine fences" ok))
+         (ok (chk (and (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 4096 8388608 1 0 0) 1)
+                       (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 0 10 10 4096 8388608 1 0 0) 0)
+                       (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 0 8388608 1 0 0) 0)
+                       (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 4096 8388608 2 0 0) 0)
+                       (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 4096 8388608 1 1 0) 0)
+                       (fx= (msm/os-media-sm-still-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 4096 8388608 1 0 1) 0))
+                  "media-sm: still-deliver-ok bounds, single-object & fences" ok))
+         (ok (chk (and (fx= (msm/os-media-sm-pcm-deliver-ok 4 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 960 0 0) 1)
+                       (fx= (msm/os-media-sm-pcm-deliver-ok 3 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 960 0 0) 0)
+                       (fx= (msm/os-media-sm-pcm-deliver-ok 4 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 480 0 0) 0)
+                       (fx= (msm/os-media-sm-pcm-deliver-ok 4 2 2 7 7 6 6 1 1 1 5 5 100 200 0 10 10 960 0 0) 0)
+                       (fx= (msm/os-media-sm-pcm-deliver-ok 4 2 2 7 7 6 6 1 1 1 5 5 100 200 1 10 10 960 1 0) 0))
+                  "media-sm: pcm-deliver-ok MIC kind, 960 frames, indicator & fences" ok))
+         ;; Revocation-Before-Next-Frame & Trusted-Shutter single-shot burn
+         (rs (msm/os-media-sm-revoke-step 2))
+         (rp (msm/os-media-sm-revoke-next-permit 1))
+         (rsc (msm/os-media-sm-revoke-next-scrubbed 0))
+         (sh-ok (msm/os-media-sm-shutter-step 2 2 1 5 4 1024 8388608 1 1 10 10 0 0))
+         (tok1 (msm/os-media-sm-shutter-next-token 1 sh-ok))
+         (seq1 (msm/os-media-sm-shutter-next-seq 5 4 sh-ok))
+         (ok (chk (and (fx= rs 3) (fx= rp 0) (fx= rsc 1)
+                       (fx= (msm/os-media-sm-domain-reuse-ok rs rp rsc) 1)
+                       (fx= (msm/os-media-sm-domain-reuse-ok rs rp 0) 0)
+                       (fx= sh-ok 1) (fx= tok1 0) (fx= seq1 5)
+                       (fx= (msm/os-media-sm-shutter-step 2 2 tok1 6 seq1 1024 8388608 1 1 10 10 0 0) 0)
+                       (fx= (msm/os-media-sm-shutter-step 2 2 1 5 seq1 1024 8388608 1 1 10 10 0 0) 0)
+                       (fx= (msm/os-media-sm-shutter-step 2 2 1 6 seq1 1024 8388608 1 1 10 10 1 0) 0))
+                  "media-sm: revocation scrub-before-reuse & shutter single-shot token burn" ok))
+         ;; Live integration with lib/os_media_ops.aln (wired via msm/os-media-sm-*)
+         (mb0 (res/ok-val (med/os-media-broker-new 7 1 (med/LED-SOFTWARE) t t 10 20 t 30 t)))
+         (st1 (res/ok-val (med/os-media-session-open mb0 (med/SENSOR-CAMERA) 6 1 11 10 1 1 27 300000 60000 2 1 1000)))
+         (mb1 (med/uimediasessionstep-broker st1))
+         (sid (med/uimediasessionstep-sess-id st1))
+         (mb2 (med/uimediaopout-broker (med/os-media-enable-and-renew mb1 sid t t 1 1 1 1 1000 1 1 t t t t nil nil nil 1 1000 1050)))
+         (mb3 (res/ok-val (med/os-media-place-preview mb2 sid 10 1 500)))
+         (po (res/ok-val (med/os-media-power-on-request mb3 sid t nil nil nil 1 1060)))
+         (mb4 (med/uimediasessionstep-broker po))
+         (cid (med/uimediasessionstep-cmd-id po))
+         (mb5 (med/uimediaopout-broker (med/os-media-on-power-ack mb4 (med/SENSOR-CAMERA) 10 sid cid 1 1 (med/SENSOR-ON) 1 1070)))
+         (sh-bad (med/os-media-shutter-trigger mb5 sid t nil))
+         (sh-ok2 (med/os-media-shutter-trigger mb5 sid t t))
+         (mb6 (med/uimediasessionstep-broker (res/ok-val sh-ok2)))
+         (item1 (med/uimediasessionstep-cmd-id (res/ok-val sh-ok2)))
+         (id1 (med/make-sampleidentity 7 1 1 sid 1 1 1 item1 1100 10))
+         (mb7 (med/os-media-mark-dma-frozen (res/ok-val (med/os-media-ingest-still mb6 id1 8 8 (make-rgba 8 8 10 20 30) 1100)) 6 1))
+         (dom6 (acc/make-domainstate 6 "cam-app" 1 nil 0 0 63 0))
+         (d-noind (med/os-media-deliver mb7 sid dom6 t t 3 1 1 1 nil 1 1000 t t t nil nil t 1000 1120))
+         (d-lk (med/os-media-deliver mb7 sid dom6 t t 3 1 1 1 t 1 1000 t t t nil t t 1000 1120))
+         (d-q (med/os-media-deliver mb7 sid dom6 t t 3 1 1 1 t 1 1000 t t t t nil t 1000 1120))
+         (d-good (med/os-media-deliver mb7 sid dom6 t t 3 1 1 1 t 1 1000 t t t nil nil t 1000 1120))
+         (ok (chk (and (res/err-p sh-bad) (res/ok-p sh-ok2)
+                       (not (med/uimediadeliverout-delivered d-noind))
+                       (not (med/uimediadeliverout-delivered d-lk))
+                       (not (med/uimediadeliverout-delivered d-q))
+                       (med/uimediadeliverout-delivered d-good))
+                  "media-ops live wiring: shutter, indicator, lock/quarantine fence & delivery OK" ok)))
+    (if ok (print "[PASS] Gate 1a (MEDIA SM): enum parity, Section 8 gates & live os_media_ops OK") nil)
+    ok))
+
+;; Gate 1b: Section 5 os_ui_comp_sm geometry, strip immunity, clip bounds & hit/paint agreement.
+(def- test-parity-comp-sm () -> bool !io
+  (let* ((ok t)
+         (ok (chk (and (fx= (csm/os-ui-comp-screen-valid-p 1280 720 40) 1)
+                       (fx= (csm/os-ui-comp-screen-valid-p 320 240 40) 1)
+                       (fx= (csm/os-ui-comp-screen-valid-p 319 240 40) 0)
+                       (fx= (csm/os-ui-comp-screen-valid-p 1280 239 40) 0)
+                       (fx= (csm/os-ui-comp-screen-valid-p 1280 720 39) 0)
+                       (fx= (csm/os-ui-comp-screen-valid-p 1280 240 240) 0))
+                  "comp-sm: screen-valid-p boundaries" ok))
+         ;; Maximize & snap-left/right strip immunity & odd-width partition
+         (ok (chk (and (fx= (csm/os-ui-comp-maximize-y 1280 720 40) 40)
+                       (fx= (csm/os-ui-comp-maximize-h 1280 720 40) 680)
+                       (fx= (csm/os-ui-comp-snap-x 1 1365 768 48) 0)
+                       (fx= (csm/os-ui-comp-snap-w 1 1365 768 48) 682)
+                       (fx= (csm/os-ui-comp-snap-x 2 1365 768 48) 682)
+                       (fx= (csm/os-ui-comp-snap-w 2 1365 768 48) 683)
+                       (fx= (csm/os-ui-comp-snap-y 1 1365 768 48) 48)
+                       (fx= (csm/os-ui-comp-snap-h 2 1365 768 48) 720)
+                       (fx= (csm/os-ui-comp-place-y -500 720 40) 40))
+                  "comp-sm: maximize, snap-left/right odd width partition & place-y strip immunity" ok))
+         ;; Clip confinement & untrusted vs TCB paint admission
+         (cy0 (csm/os-ui-comp-clip-rect-y0 -100 0 720 40))
+         (cy1 (csm/os-ui-comp-clip-rect-y1 -100 200 0 300 720 40))
+         (ok (chk (and (fx= cy0 40) (fx= cy1 100)
+                       (fx= (csm/os-ui-comp-rect-disjoint-strip-p 0 cy0 100 cy1 40) 1)
+                       (fx= (csm/os-ui-comp-surface-paint-allowed-p 0 0 39 100 100 1280 720 40) 0)
+                       (fx= (csm/os-ui-comp-surface-paint-allowed-p 0 0 40 100 100 1280 720 40) 1)
+                       (fx= (csm/os-ui-comp-surface-paint-allowed-p 1 0 0 1280 40 1280 720 40) 1))
+                  "comp-sm: clip strip immunity & untrusted vs TCB paint admission" ok))
+         ;; Hit-test / paint-owner agreement & TCB strip override even over covering windows
+         (h-strip (csm/os-ui-comp-hit-owner 50 10 1280 720 40 11 1 0 0 1280 720 22 1 0 0 1280 720))
+         (p-strip (csm/os-ui-comp-paint-owner 50 10 1280 720 40 11 1 0 0 1280 720 22 1 0 0 1280 720))
+         (h-top (csm/os-ui-comp-hit-owner 100 100 1280 720 40 11 1 50 50 200 200 22 1 0 40 500 500))
+         (p-top (csm/os-ui-comp-paint-owner 100 100 1280 720 40 11 1 50 50 200 200 22 1 0 40 500 500))
+         (h-bot (csm/os-ui-comp-hit-owner 100 100 1280 720 40 11 0 50 50 200 200 22 1 0 40 500 500))
+         (p-bot (csm/os-ui-comp-paint-owner 100 100 1280 720 40 11 0 50 50 200 200 22 1 0 40 500 500))
+         (ok (chk (and (fx= h-strip 0) (fx= p-strip 0)
+                       (fx= h-top 11) (fx= p-top 11)
+                       (fx= h-bot 22) (fx= p-bot 22))
+                  "comp-sm: hit-owner == paint-owner & strip override over covering windows" ok)))
+    (if ok (print "[PASS] Gate 1b (COMP SM): Section 5 geometry, clip & hit/paint parity OK") nil)
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: Zero-Drift Extraction Parity for Both Kernels
+;; ---------------------------------------------------------------------------
+
+;; Comma-separated extracted roots for lib/os_media_sm.aln (16 roots).
+(def- media-sm-roots () -> str
+  (cat "os_media_sm/os-media-sm-id-ok,"
+       "os_media_sm/os-media-sm-ts-ok,"
+       "os_media_sm/os-media-sm-fence-clear-p,"
+       "os_media_sm/os-media-sm-indicator-latched-p,"
+       "os_media_sm/os-media-sm-owner-match-p,"
+       "os_media_sm/os-media-sm-permit-active-p,"
+       "os_media_sm/os-media-sm-preview-deliver-ok,"
+       "os_media_sm/os-media-sm-still-deliver-ok,"
+       "os_media_sm/os-media-sm-pcm-deliver-ok,"
+       "os_media_sm/os-media-sm-revoke-step,"
+       "os_media_sm/os-media-sm-revoke-next-permit,"
+       "os_media_sm/os-media-sm-revoke-next-scrubbed,"
+       "os_media_sm/os-media-sm-domain-reuse-ok,"
+       "os_media_sm/os-media-sm-shutter-step,"
+       "os_media_sm/os-media-sm-shutter-next-token,"
+       "os_media_sm/os-media-sm-shutter-next-seq"))
+
+;; Comma-separated extracted roots for lib/os_ui_comp_sm.aln (20 roots).
+(def- comp-sm-roots () -> str
+  (cat "os_ui_comp_sm/os-ui-comp-screen-valid-p,"
+       "os_ui_comp_sm/os-ui-comp-clamp,"
+       "os_ui_comp_sm/os-ui-comp-place-x,"
+       "os_ui_comp_sm/os-ui-comp-place-y,"
+       "os_ui_comp_sm/os-ui-comp-maximize-y,"
+       "os_ui_comp_sm/os-ui-comp-maximize-h,"
+       "os_ui_comp_sm/os-ui-comp-snap-x,"
+       "os_ui_comp_sm/os-ui-comp-snap-w,"
+       "os_ui_comp_sm/os-ui-comp-snap-y,"
+       "os_ui_comp_sm/os-ui-comp-snap-h,"
+       "os_ui_comp_sm/os-ui-comp-clip-rect-x0,"
+       "os_ui_comp_sm/os-ui-comp-clip-rect-x1,"
+       "os_ui_comp_sm/os-ui-comp-clip-rect-y0,"
+       "os_ui_comp_sm/os-ui-comp-clip-rect-y1,"
+       "os_ui_comp_sm/os-ui-comp-pixel-in-strip-p,"
+       "os_ui_comp_sm/os-ui-comp-rect-disjoint-strip-p,"
+       "os_ui_comp_sm/os-ui-comp-surface-paint-allowed-p,"
+       "os_ui_comp_sm/os-ui-comp-point-in-rect-p,"
+       "os_ui_comp_sm/os-ui-comp-hit-owner,"
+       "os_ui_comp_sm/os-ui-comp-paint-owner"))
+
+;; Expand and extract Alien source text src into dir/<mod-name>.lean; returns t on success.
+(def- extract-sm-into ((root str) (src str) (aln-name str) (roots str) (mod-name str) (dir str)) -> bool (!io !fs !exec !try)
+  (let* ((mod (sh/path-join dir aln-name))
+         (expanded (sh/path-join dir (cat aln-name ".expanded.aln")))
+         (out (sh/path-join dir (cat mod-name ".lean")))
+         (_ (write-file mod src))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--expand-macros" "--file" mod
+                                "--lib-dir" (sh/path-join root "lib") "--out" expanded) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" roots
+                                  "--module" mod-name "--import-prelude" "--out" out) "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] alien-lean extraction failed for " mod-name ": " (at r2 1) (at r2 2))) nil))))
+
+;; Gate 2: re-extract both kernels and verify exact byte-for-byte parity with checked-in files.
+(def- test-zero-drift ((root str) (tdir str)) -> bool (!io !fs !exec !try)
+  (let* ((ed (sh/path-join tdir "drift"))
+         (_ (sh/mkdir-p ed))
+         (msrc (read-file (sh/path-join root "lib/os_media_sm.aln")))
+         (mchk (read-file (sh/path-join root "bench/verify/os/OsUiMediaSmExtracted.lean")))
+         (csrc (read-file (sh/path-join root "lib/os_ui_comp_sm.aln")))
+         (cchk (read-file (sh/path-join root "bench/verify/os/OsUiCompositorExtracted.lean")))
+         (mok (extract-sm-into root msrc "os_media_sm.aln" (media-sm-roots) "OsUiMediaSmExtracted" ed))
+         (cok (extract-sm-into root csrc "os_ui_comp_sm.aln" (comp-sm-roots) "OsUiCompositorExtracted" ed)))
+    (if (not (and mok cok))
+      nil
+      (let* ((mfresh (read-file (sh/path-join ed "OsUiMediaSmExtracted.lean")))
+             (cfresh (read-file (sh/path-join ed "OsUiCompositorExtracted.lean")))
+             (ok1 (chk (equal mfresh mchk) "OsUiMediaSmExtracted.lean matches live alien-lean byte-for-byte" t))
+             (ok2 (chk (equal cfresh cchk) "OsUiCompositorExtracted.lean matches live alien-lean byte-for-byte" ok1)))
+        (if ok2 (print "[PASS] Gate 2: zero-drift alien-lean parity OK for both Media & Compositor kernels") nil)
+        ok2))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3 & 4: Lean 4.36.0 Verification, Axiom Audit & 18 Targeted Mutations
+;; ---------------------------------------------------------------------------
+
+;; Probe PATH and $HOME/.local/bin for a lean executable; returns "" if absent.
+(def- find-lean-bin () -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v lean 2>/dev/null || true") "")))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0))
+      (s/trim (at r 1))
+      (let ((r2 (sh/exec-cmd (list "sh" "-c" "test -x \"$HOME/.local/bin/lean\" && printf '%s' \"$HOME/.local/bin/lean\" || true") "")))
+        (if (and (fx= (at r2 0) 0) (fx> (len (s/trim (at r2 1))) 0)) (s/trim (at r2 1)) "")))))
+
+;; True iff lean --version declares exact Lean 4.36.0.
+(def- exact-lean-4360-p ((out str)) -> bool
+  (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ")
+      (s/contains out "version 4.36.0\n") (s/ends-with (s/trim out) "version 4.36.0")))
+
+;; Return the first disallowed `import <mod>` found in Lean file text, or "" if all allowed.
+(def- first-bad-import ((lines (list str)) (allowed (list str))) -> str
+  (if (null lines)
+    ""
+    (let ((l (s/trim (car lines))))
+      (if (s/starts-with l "import ")
+        (let* ((rest (s/trim (sub l 7 (len l))))
+               (sp (s/index-of rest " "))
+               (mod (if (fx< sp 0) rest (sub rest 0 sp))))
+          (if (null (member mod allowed)) mod (first-bad-import (cdr lines) allowed)))
+        (first-bad-import (cdr lines) allowed)))))
+
+;; True iff byte b is an ASCII identifier character (alphanumeric or underscore).
+(def- ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))
+
+;; True iff line l contains whole identifier token tok starting at or after index i.
+(def- has-ident-at ((l str) (tok str) (i i64)) -> bool
+  (let* ((nl (len l)) (nt (len tok)))
+    (if (fx> (fx+ i nt) nl)
+      nil
+      (let ((pos (s/index-of (sub l i nl) tok)))
+        (if (fx< pos 0)
+          nil
+          (let* ((abs (fx+ i pos))
+                 (end (fx+ abs nt))
+                 (pre-ok (or (fx= abs 0) (not (ident-byte-p (byte l (fx- abs 1))))))
+                 (post-ok (or (fx>= end nl) (not (ident-byte-p (byte l end))))))
+            (if (and pre-ok post-ok) t (has-ident-at l tok (fx+ abs 1)))))))))
+
+;; True iff Lean source lines contain no proof-escape tokens outside line/block comments.
+(def- no-escape-tokens-p ((lines (list str)) (in-blk bool)) -> bool
+  (if (null lines)
+    t
+    (let ((l (s/trim (car lines))))
+      (cond
+        (in-blk (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+        ((s/starts-with l "/-") (no-escape-tokens-p (cdr lines) (not (s/contains l "-/"))))
+        ((s/starts-with l "--") (no-escape-tokens-p (cdr lines) nil))
+        ((or (has-ident-at l "sorry" 0) (has-ident-at l "admit" 0)
+             (has-ident-at l "axiom" 0) (has-ident-at l "native_decide" 0))
+         nil)
+        (t (no-escape-tokens-p (cdr lines) nil))))))
+
+;; All 48 required public theorems in OsUiMediaSmSafety.lean.
+(def- required-media-theorems () -> (list str)
+  (list "id_ok_iff" "ts_ok_iff" "fence_clear_iff" "fence_blocks_locked_or_quarantined"
+        "indicator_latched_iff" "indicator_requires_presented_ge_arm"
+        "owner_match_iff" "owner_match_rejects_mismatch"
+        "permit_active_iff" "permit_rejects_revoked_or_expired"
+        "permit_rejects_epoch_mismatch" "id_ts_zero_boundary"
+        "preview_deliver_ok_iff" "preview_requires_camera_active_on"
+        "preview_requires_indicator_latched" "preview_blocked_when_revoked_or_scrubbed"
+        "preview_blocked_when_locked_or_quarantined"
+        "still_deliver_ok_iff" "still_requires_indicator_latched"
+        "still_requires_bounded_single_object" "still_blocked_when_locked_or_quarantined"
+        "pcm_deliver_ok_iff" "pcm_requires_mic_and_exact_960_frames"
+        "pcm_requires_indicator_and_clear_fence"
+        "revoke_step_spec" "revoke_next_permit_always_zero"
+        "revoke_next_scrubbed_always_one" "revoke_immediately_blocks_preview"
+        "revoke_immediately_blocks_still" "revoke_immediately_blocks_pcm"
+        "domain_reuse_ok_iff" "revoke_enables_clean_domain_reuse"
+        "shutter_step_iff" "shutter_requires_fresh_token_and_advancing_seq"
+        "shutter_requires_bounded_single_still" "shutter_requires_indicator_latched"
+        "shutter_blocked_when_locked_or_quarantined"
+        "shutter_next_token_burns_permanently" "shutter_next_token_zero_absorbing"
+        "shutter_next_seq_monotone_and_advances"
+        "media_trace_indicator_before_capture"
+        "media_trace_revocation_blocks_all_subsequent_delivery"
+        "media_trace_revocation_enforces_scrub_before_reuse"
+        "media_trace_shutter_single_shot_burn" "media_trace_spent_shutter_never_refires"
+        "media_trace_shutter_seq_monotone" "media_trace_lock_screen_blocks_all_capture"
+        "media_trace_quarantine_blocks_all_capture"))
+
+;; All 44 required public theorems in OsUiCompositorSafety.lean.
+(def- required-comp-theorems () -> (list str)
+  (list "screen_valid_iff" "screen_valid_implies_positive_workspace"
+        "clamp_bounds" "clamp_idempotent_in_range" "clamp_monotone"
+        "place_x_bounds" "place_y_strip_immunity" "place_y_preserves_workspace_coord"
+        "maximize_y_eq_strip" "maximize_h_eq_workspace"
+        "maximize_rect_disjoint_strip" "maximize_paint_allowed_untrusted"
+        "snap_left_geometry" "snap_right_geometry"
+        "snap_left_right_partition_screen_width" "snap_rect_disjoint_strip"
+        "snap_paint_allowed_untrusted" "snap_invalid_side_returns_zero"
+        "clip_x0_in_screen_bounds" "clip_x1_in_screen_bounds"
+        "clip_y0_strip_immunity" "clip_y1_in_workspace_bounds"
+        "clip_rect_universally_disjoint_strip"
+        "clip_x_within_parent_surface" "clip_y_within_parent_surface"
+        "clip_x_within_dirty_rect" "clip_y_within_dirty_rect"
+        "clip_nonempty_paint_allowed_untrusted" "clip_x0_monotone" "clip_y0_monotone"
+        "pixel_in_strip_iff" "rect_disjoint_strip_iff" "surface_paint_allowed_iff"
+        "untrusted_paint_never_enters_strip" "tcb_paint_allowed_in_strip" "point_in_rect_iff"
+        "hit_owner_agrees_with_paint_owner" "hit_owner_strip_returns_tcb"
+        "paint_owner_strip_returns_tcb" "hit_owner_out_of_bounds_returns_tcb"
+        "hit_owner_top_wins_over_bottom" "hit_owner_hidden_top_falls_through_to_bottom"
+        "hit_owner_miss_both_returns_tcb"
+        "hit_owner_strip_overrides_even_covering_untrusted_windows"))
+
+;; True iff every comma-separated axiom token inside a `#print axioms` bracket list is standard Lean.
+(def- axiom-tokens-ok-p ((toks (list str))) -> bool
+  (if (null toks)
+    t
+    (let ((tk (s/trim (car toks))))
+      (and (or (equal tk "") (equal tk "propext") (equal tk "Classical.choice") (equal tk "Quot.sound"))
+           (axiom-tokens-ok-p (cdr toks))))))
+
+;; True iff every `[...]` axiom block in Lean's `#print axioms` output uses only standard Lean axioms.
+(def- only-std-axioms-p ((txt str)) -> bool
+  (let ((i (s/index-of txt "[")))
+    (if (fx< i 0)
+      t
+      (let* ((rest (sub txt (fx+ i 1) (len txt)))
+             (j (s/index-of rest "]")))
+        (if (fx< j 0)
+          nil
+          (and (axiom-tokens-ok-p (s/split-str (sub rest 0 j) ","))
+               (only-std-axioms-p (sub rest (fx+ j 1) (len rest)))))))))
+
+;; True iff every required theorem in namespace ns appears in Lean #print axioms output.
+(def- all-theorems-printed-p ((out str) (ns str) (names (list str))) -> bool
+  (if (null names)
+    t
+    (let ((hdr1 (cat "'" ns "." (car names) "' depends on axioms:"))
+          (hdr2 (cat "'" ns "." (car names) "' does not depend on any axioms")))
+      (and (or (s/contains out hdr1) (s/contains out hdr2))
+           (all-theorems-printed-p out ns (cdr names))))))
+
+;; True iff Lean output reports an infrastructure failure rather than a real proof rejection.
+(def- infra-failure-p ((out str)) -> bool
+  (or (s/contains out "unknown module prefix") (s/contains out "object file")
+      (s/contains out "No such file") (s/contains out "does not exist")
+      (s/contains out "unknown package")))
+
+;; Parse leading decimal digits from string str0 starting at index i, or -1 if none.
+(def- parse-leading-nat ((str0 str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len str0))
+    (if (fx> i 0) acc -1)
+    (let ((b (byte str0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-leading-nat str0 (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48))))
+        ((fx> i 0) acc)
+        (t -1)))))
+
+;; Find 1-indexed [start, end) line span of `theorem <thm-name>` inside a Lean safety file.
+(def- theorem-line-span ((lines (list str)) (thm-name str) (ln i64) (start i64) (ns str)) -> (pair i64 i64)
+  (if (null lines)
+    (cons start (if (fx> start 0) ln 0))
+    (let ((l (s/trim (car lines))))
+      (cond
+        ((fx= start 0)
+         (if (or (s/starts-with l (cat "theorem " thm-name " "))
+                 (s/starts-with l (cat "theorem " thm-name "("))
+                 (equal l (cat "theorem " thm-name)))
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) ln ns)
+           (theorem-line-span (cdr lines) thm-name (fx+ ln 1) 0 ns)))
+        ((or (s/starts-with l "theorem ") (s/starts-with l "private theorem ")
+             (s/starts-with l (cat "end " ns)))
+         (cons start ln))
+        (t (theorem-line-span (cdr lines) thm-name (fx+ ln 1) start ns))))))
+
+;; True iff Lean output contains an `: error` diagnostic on saf-file within [lo, hi).
+(def- error-in-span-p ((lines (list str)) (saf-file str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let* ((l (car lines))
+           (needle (cat saf-file ":"))
+           (idx (s/index-of l needle))
+           (hit (if (and (fx>= idx 0) (s/contains l ": error"))
+                  (let* ((after (sub l (fx+ idx (len needle)) (len l)))
+                         (err-ln (parse-leading-nat after 0 0)))
+                    (and (fx>= err-ln lo) (fx< err-ln hi)))
+                  nil)))
+      (if hit t (error-in-span-p (cdr lines) saf-file lo hi)))))
+
+;; 10 targeted negative semantic mutations for lib/os_media_sm.aln.
+(def- media-mutations () -> (list (list str))
+  (list
+    (list "MEDIA: drop presented-epoch >= arm-epoch check in indicator-latched-p"
+          "(fx= (os-media-sm-id-ok presented-epoch) 1)\n             (fx>= presented-epoch arm-epoch))"
+          "(fx= (os-media-sm-id-ok presented-epoch) 1)\n             t)"
+          "indicator_latched_iff")
+    (list "MEDIA: drop strip-indicator-latched == 1 check in indicator-latched-p"
+          "(if (and (fx= strip-indicator-latched 1)\n             (fx= (os-media-sm-id-ok arm-epoch) 1)"
+          "(if (and t\n             (fx= (os-media-sm-id-ok arm-epoch) 1)"
+          "indicator_latched_iff")
+    (list "MEDIA: drop screen-locked == 0 check in fence-clear-p"
+          "(if (and (fx= screen-locked 0) (fx= quarantined 0)) 1 0)"
+          "(if (and t (fx= quarantined 0)) 1 0)"
+          "fence_clear_iff")
+    (list "MEDIA: drop quarantined == 0 check in fence-clear-p"
+          "(if (and (fx= screen-locked 0) (fx= quarantined 0)) 1 0)"
+          "(if (and (fx= screen-locked 0) t) 1 0)"
+          "fence_clear_iff")
+    (list "MEDIA: drop now-ms <= lease-exp-ms expiry check in permit-active-p"
+          "(fx= (os-media-sm-ts-ok lease-exp-ms) 1)\n             (fx<= now-ms lease-exp-ms))"
+          "(fx= (os-media-sm-ts-ok lease-exp-ms) 1)\n             t)"
+          "permit_active_iff")
+    (list "MEDIA: drop preview-scrubbed == 0 check in preview-deliver-ok"
+          "(fx= preview-scrubbed 0)\n             (fx= (os-media-sm-fence-clear-p screen-locked quarantined) 1))"
+          "t\n             (fx= (os-media-sm-fence-clear-p screen-locked quarantined) 1))"
+          "preview_deliver_ok_iff")
+    (list "MEDIA: widen published-count == 1 to >= 1 in still-deliver-ok"
+          "(fx>= still-bytes 1) (fx<= still-bytes max-still-bytes)\n             (fx= published-count 1)\n             (fx= (os-media-sm-fence-clear-p"
+          "(fx>= still-bytes 1) (fx<= still-bytes max-still-bytes)\n             (fx>= published-count 1)\n             (fx= (os-media-sm-fence-clear-p"
+          "still_deliver_ok_iff")
+    (list "MEDIA: drop pcm-frames == 960 check in pcm-deliver-ok"
+          "(fx= pcm-frames 960)\n             (fx= (os-media-sm-fence-clear-p screen-locked quarantined) 1))"
+          "(fx>= pcm-frames 1)\n             (fx= (os-media-sm-fence-clear-p screen-locked quarantined) 1))"
+          "pcm_deliver_ok_iff")
+    (list "MEDIA: drop preview-scrubbed == 1 check in domain-reuse-ok"
+          "(fx= permit-state 0)\n             (fx= preview-scrubbed 1))"
+          "(fx= permit-state 0)\n             t)"
+          "domain_reuse_ok_iff")
+    (list "MEDIA: fail to burn shutter token in shutter-next-token"
+          "(if (and (fx= shutter-token-fresh 1) (not (fx= shutter-ok 1))) 1 0)"
+          "(if (fx= shutter-token-fresh 1) 1 0)"
+          "shutter_next_token_burns_permanently")))
+
+;; 8 targeted negative semantic mutations for lib/os_ui_comp_sm.aln.
+(def- comp-mutations () -> (list (list str))
+  (list
+    (list "COMP: lower strip-h minimum 40 -> 20 in screen-valid-p"
+          "(fx>= scr-w 320) (fx<= scr-w 65536)\n             (fx>= scr-h 240) (fx<= scr-h 65536)\n             (fx>= strip-h 40) (fx< strip-h scr-h))"
+          "(fx>= scr-w 320) (fx<= scr-w 65536)\n             (fx>= scr-h 240) (fx<= scr-h 65536)\n             (fx>= strip-h 20) (fx< strip-h scr-h))"
+          "screen_valid_iff")
+    (list "COMP: clamp place-y to 0 instead of strip-h"
+          "(os-ui-comp-clamp y strip-h scr-h)"
+          "(os-ui-comp-clamp y 0 scr-h)"
+          "place_y_strip_immunity")
+    (list "COMP: return 0 instead of strip-h in maximize-y"
+          "(def os-ui-comp-maximize-y ((scr-w i64) (scr-h i64) (strip-h i64)) -> i64\n    (if (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)\n      strip-h\n      0))"
+          "(def os-ui-comp-maximize-y ((scr-w i64) (scr-h i64) (strip-h i64)) -> i64\n    (if (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)\n      0\n      0))"
+          "maximize_y_eq_strip")
+    (list "COMP: return 0 instead of strip-h in snap-y"
+          "(def os-ui-comp-snap-y ((side i64) (scr-w i64) (scr-h i64) (strip-h i64)) -> i64\n    (if (and (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)\n             (or (fx= side 1) (fx= side 2)))\n      strip-h\n      0))"
+          "(def os-ui-comp-snap-y ((side i64) (scr-w i64) (scr-h i64) (strip-h i64)) -> i64\n    (if (and (fx= (os-ui-comp-screen-valid-p scr-w scr-h strip-h) 1)\n             (or (fx= side 1) (fx= side 2)))\n      0\n      0))"
+          "snap_left_geometry")
+    (list "COMP: clamp clip-rect-y0 to 0 instead of strip-h"
+          "(os-ui-comp-clamp my strip-h scr-h)"
+          "(os-ui-comp-clamp my 0 scr-h)"
+          "clip_y0_strip_immunity")
+    (list "COMP: allow untrusted paint inside strip in surface-paint-allowed-p"
+          "(or (fx= is-tcb 1) (fx>= ry strip-h)))"
+          "(or (fx= is-tcb 1) (fx>= ry 0)))"
+          "surface_paint_allowed_iff")
+    (list "COMP: drop TCB strip override in hit-owner"
+          "((fx< py strip-h) 0)\n      ((and (fx= top-vis 1)"
+          "((fx< py 0) 0)\n      ((and (fx= top-vis 1)"
+          "hit_owner_strip_returns_tcb")
+    (list "COMP: invert paint-owner strip override to return o2 on strip pixels"
+          "(if (fx< py strip-h) 0 o2)"
+          "(if (fx< py 0) 0 o2)"
+          "hit_owner_agrees_with_paint_owner")))
+
+;; True when needle occurs exactly once in hay.
+(def- once-p ((hay str) (needle str)) -> bool
+  (let ((i (s/index-of hay needle)))
+    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+;; Run targeted semantic mutations for one kernel; each must fail inside its targeted theorem span.
+(def- run-mutations-loop ((root str) (src str) (aln-name str) (roots str) (ext-mod str)
+                          (saf-file str) (saf-ns str) (saf-lines (list str))
+                          (muts (list (list str))) (idx i64) (base-lp str) (lean-bin str)
+                          (tdir str) (ok bool)) -> bool (!io !fs !exec !try)
+  (if (null muts)
+    ok
+    (let* ((m (car muts)) (name (car m)) (old (car (cdr m))) (new (car (cdr (cdr m))))
+           (target-thm (car (cdr (cdr (cdr m)))))
+           (span (theorem-line-span saf-lines target-thm 1 0 saf-ns))
+           (lo (car span)) (hi (cdr span))
+           (mdir (sh/path-join tdir (cat ext-mod "-mut-" (str idx))))
+           (_ (sh/mkdir-p mdir))
+           (matched (and (fx> lo 0) (fx> hi lo) (once-p src old)))
+           (msrc (s/replace-all src old new))
+           (ext-ok (if matched (extract-sm-into root msrc aln-name roots ext-mod mdir) nil))
+           (lp (cat mdir ":" base-lp))
+           (r-ext (if ext-ok
+                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin (cat "--root=" mdir)
+                                       "-o" (sh/path-join mdir (cat ext-mod ".olean"))
+                                       (sh/path-join mdir (cat ext-mod ".lean"))) "")
+                    (vec 1 "" "extract failed")))
+           (r-saf (if (fx= (at r-ext 0) 0)
+                    (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp) lean-bin
+                                       (sh/path-join root (cat "bench/verify/os/" saf-file))) "")
+                    (vec 0 "" "")))
+           (out (cat (at r-saf 1) (at r-saf 2)))
+           (rejected (and matched ext-ok (fx= (at r-ext 0) 0)
+                          (not (fx= (at r-saf 0) 0))
+                          (not (infra-failure-p out))
+                          (error-in-span-p (s/split-lines out) saf-file lo hi)))
+           (ok1 (chk rejected
+                  (cat "mutation " (str idx) " (" name ") rejected at " target-thm
+                       " (L" (str lo) "..L" (str hi) ")") ok)))
+      (if rejected
+        (print (cat "[PASS] Gate 4." (str idx) " mutation rejected at " target-thm
+                    " (L" (str lo) "..L" (str hi) "): " name))
+        nil)
+      (run-mutations-loop root src aln-name roots ext-mod saf-file saf-ns saf-lines
+                          (cdr muts) (fx+ idx 1) base-lp lean-bin tdir ok1))))
+
+;; Verify one Lean safety file (strict imports, 0 escape tokens, -DwarningAsError=true, #print axioms).
+(def- verify-lean-file ((root str) (lean-bin str) (odir str) (ext-mod str) (saf-file str)
+                        (saf-ns str) (req-thms (list str))) -> bool (!io !fs !exec !try)
+  (let* ((ext-raw (read-file (sh/path-join root (cat "bench/verify/os/" ext-mod ".lean"))))
+         (saf-raw (read-file (sh/path-join root (cat "bench/verify/os/" saf-file))))
+         (saf-lines (s/split-lines saf-raw))
+         (bad-ext (first-bad-import (s/split-lines ext-raw) (list "Init" "AlienPrelude")))
+         (bad-saf (first-bad-import saf-lines (list "Init" "AlienPrelude" ext-mod)))
+         (ok t)
+         (ok (chk (and (equal bad-ext "") (equal bad-saf ""))
+                  (cat saf-file ": strict Init-only import allowlist (bad: '" bad-ext "' / '" bad-saf "')") ok))
+         (ok (chk (no-escape-tokens-p saf-lines nil)
+                  (cat saf-file ": zero sorry/admit/axiom/native_decide") ok))
+         (r-ext (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin
+                                   (cat "--root=" (sh/path-join root "bench/verify/os"))
+                                   "-o" (sh/path-join odir (cat ext-mod ".olean"))
+                                   (sh/path-join root (cat "bench/verify/os/" ext-mod ".lean"))) ""))
+         (ok (chk (fx= (at r-ext 0) 0) (cat "compile " ext-mod ".lean: " (at r-ext 2)) ok))
+         (r-saf (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin "-DwarningAsError=true"
+                                   (sh/path-join root (cat "bench/verify/os/" saf-file))) ""))
+         (sout (cat (at r-saf 1) (at r-saf 2)))
+         (ok (chk (fx= (at r-saf 0) 0) (cat "compile " saf-file ": " sout) ok))
+         (ok (chk (all-theorems-printed-p sout saf-ns req-thms)
+                  (cat saf-file ": all " (str (len req-thms)) " public theorems audited by #print axioms") ok))
+         (ok (chk (and (only-std-axioms-p sout)
+                       (not (s/contains sout "sorryAx"))
+                       (not (s/contains sout "ofReduceBool"))
+                       (not (s/contains sout "trustCompiler")))
+                  (cat saf-file ": only standard Lean axioms (0 sorryAx)") ok)))
+    ok))
+
+;; Run Gate 3 (Lean 4.36.0 proofs + axiom audit) and Gate 4 (18 targeted semantic mutations).
+;; Returns 1 on pass, 0 on optional SKIP, -1 on failure.
+(def- test-lean-gates ((root str) (tdir str) (req-lean bool)) -> i64 (!io !fs !exec !try)
+  (let ((lean-bin (find-lean-bin)))
+    (if (equal lean-bin "")
+      (if req-lean
+        (progn (print-err "[FAIL] --require-lean set but lean not found in PATH") -1)
+        (progn (print "[SKIP] Gate 3+4 (Lean 4.36.0 verification & mutations): lean not found") 0))
+      (let* ((rv (sh/exec-cmd (list lean-bin "--version") ""))
+             (vout (cat (at rv 1) (at rv 2)))
+             (ok (chk (and (fx= (at rv 0) 0) (exact-lean-4360-p vout))
+                      (cat "exact Lean 4.36.0 required (got: " (s/trim vout) ")") t))
+             (odir (sh/path-join tdir "olean"))
+             (_ (sh/mkdir-p odir))
+             (r-pre (sh/exec-cmd (list lean-bin (cat "--root=" (sh/path-join root "bench/verify"))
+                                       "-o" (sh/path-join odir "AlienPrelude.olean")
+                                       (sh/path-join root "bench/verify/AlienPrelude.lean")) ""))
+             (ok (chk (fx= (at r-pre 0) 0) (cat "compile AlienPrelude.lean: " (at r-pre 2)) ok))
+             (ok-m (if ok
+                     (verify-lean-file root lean-bin odir "OsUiMediaSmExtracted"
+                                       "OsUiMediaSmSafety.lean" "OsUiMediaSmSafety"
+                                       (required-media-theorems))
+                     nil))
+             (ok-c (if ok-m
+                     (verify-lean-file root lean-bin odir "OsUiCompositorExtracted"
+                                       "OsUiCompositorSafety.lean" "OsUiCompositorSafety"
+                                       (required-comp-theorems))
+                     nil)))
+        (if (and ok ok-m ok-c)
+          (progn
+            (print "[PASS] Gate 3: Lean 4.36.0 verified 92 public theorems (48 Media + 44 Compositor, 0 sorry, 0 sorryAx)")
+            (let* ((msrc (read-file (sh/path-join root "lib/os_media_sm.aln")))
+                   (msaf (s/split-lines (read-file (sh/path-join root "bench/verify/os/OsUiMediaSmSafety.lean"))))
+                   (csrc (read-file (sh/path-join root "lib/os_ui_comp_sm.aln")))
+                   (csaf (s/split-lines (read-file (sh/path-join root "bench/verify/os/OsUiCompositorSafety.lean"))))
+                   (m1 (run-mutations-loop root msrc "os_media_sm.aln" (media-sm-roots)
+                                           "OsUiMediaSmExtracted" "OsUiMediaSmSafety.lean"
+                                           "OsUiMediaSmSafety" msaf (media-mutations) 1 odir lean-bin tdir t))
+                   (m2 (run-mutations-loop root csrc "os_ui_comp_sm.aln" (comp-sm-roots)
+                                           "OsUiCompositorExtracted" "OsUiCompositorSafety.lean"
+                                           "OsUiCompositorSafety" csaf (comp-mutations) 11 odir lean-bin tdir m1)))
+              (if m2 1 -1)))
+          -1)))))
+
+;; CLI entry point; supports --require-lean to fail closed when lean is absent.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (tdir (sh/mktemp-dir "os_ui_media_comp_sm_test"))
+         (ok1 (test-parity-media-sm))
+         (ok2 (test-parity-comp-sm))
+         (ok3 (test-zero-drift root tdir))
+         (lg (test-lean-gates root tdir req-lean))
+         (_ (sh/rm-rf tdir)))
+    (if (and ok1 ok2 ok3 (fx>= lg 0))
+      (progn
+        (print (if (fx= lg 1)
+                 "[PASS] run_os_ui_media_comp_sm_test: 36-root live parity, zero-drift, 92 Lean 4.36.0 theorems & 18 targeted mutations OK"
+                 "[PASS] run_os_ui_media_comp_sm_test: 36-root live parity & zero-drift OK (Lean gate SKIPPED)"))
+        0)
+      1)))
