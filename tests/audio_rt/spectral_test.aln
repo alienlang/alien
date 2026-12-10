@@ -178,12 +178,30 @@
          (yr-chk (take-n (drop-n (cdr ys) 128) 896 nil))
          (el (list-vec-max-err yl-chk ref-l 0 0.0))
          (er (list-vec-max-err yr-chk ref-r 0 0.0))
-         ;; Full 1.0 s W4 (375 partitions = 48,000 samples @ 48 kHz) passes all 3 backends & audits!
+         ;; Runtime-loadable KTable variant matches KConst bit-for-bit after `sched-table-set(0..3)`!
+         (p-t (nsp/w4-conv-reverb-table-program "adsp_w4_tab4" 4 t))
+         (ts (nsp/w4-conv-ir-tables ir-l ir-r 4))
+         (st-t0 (cdr (sc/sched-init p-t (sc/sched-empty p-t) 48000)))
+         (st-t1 (cdr (sc/sched-table-set p-t st-t0 0 (nth 0 ts))))
+         (st-t2 (cdr (sc/sched-table-set p-t st-t1 1 (nth 1 ts))))
+         (st-t3 (cdr (sc/sched-table-set p-t st-t2 2 (nth 2 ts))))
+         (st-t4 (cdr (sc/sched-table-set p-t st-t3 3 (nth 3 ts))))
+         (ys-t (run-stereo-blocks p-t st-t4 xl xr 0 8 nil nil))
+         (dt-l (list-max-err (car ys) (car ys-t) 0.0))
+         (dt-r (list-max-err (cdr ys) (cdr ys-t) 0.0))
+         ;; Full 1.0 s W4 (375 partitions = 48,000 samples @ 48 kHz) passes all 3 backends & audits,
+         ;; and the dynamic KTable variant compiles to `< 25 KB` `.wasm` (vs `807 KB` baked)!
          (p-full-f (kw4/w4-conv-reverb t))
-         (p-full-u (kw4/w4-conv-reverb nil)))
+         (p-full-u (kw4/w4-conv-reverb nil))
+         (p-dyn-f (kw4/w4-conv-reverb-dynamic t))
+         (p-dyn-u (kw4/w4-conv-reverb-dynamic nil))
+         (dyn-wb (match (ew/emit-wasm p-dyn-u nil) ((res/Ok bs) (len bs)) (_ 999999))))
     (and (f64< el 2.0e-5) (f64< er 2.0e-5)
+         (f64= dt-l 0.0) (f64= dt-r 0.0)
+         (fx< dyn-wb 25000)
          (fx= (sc/program-latency p-full-f) 128)
-         (check-all-backends p-full-f p-full-u 48000))))
+         (check-all-backends p-full-f p-full-u 48000)
+         (check-all-backends p-dyn-f p-dyn-u 48000))))
 
 ;; Compute `f64` reference log-mel energies for one 512-sample frame matching `w4-logmel`.
 (def- ref-logmel-frame ((frame f64-vec) (n-fft i64) (n-mels i64) (sr f64)) -> f64-vec
