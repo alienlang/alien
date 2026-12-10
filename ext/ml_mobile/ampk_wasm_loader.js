@@ -360,6 +360,34 @@
       if (rc !== 0) throw makeErr(rc, this._errMsg());
     }
 
+    /* Embeds an RGB8 image (rows `stride` bytes apart) through the image-ingress buffer (Section 7.2): rows are
+     * repacked tightly, the span is checked against the buffer, and the embedding is returned as a copy.
+     * Text-only and speech-only modules, and non-vision models, report AMPK_ERR_UNSUPPORTED. */
+    imageEmbed(rgb, width, height, stride) {
+      const fn = this.e.ampk_image_embed, ingFn = this.e.ampk_wasm_image_ingress;
+      if (typeof fn !== 'function' || typeof ingFn !== 'function') {
+        throw makeErr(ERR_UNSUP, 'wasm module lacks vision export ampk_image_embed');
+      }
+      const u = rgb instanceof Uint8Array ? rgb : new Uint8Array(rgb);
+      const w = width | 0, h = height | 0, st = stride === undefined ? 3 * w : (stride | 0);
+      if (w < 1 || h < 1 || st < 3 * w || u.length < (h - 1) * st + 3 * w) {
+        throw makeErr(ERR_ARG, 'invalid image size, stride or short buffer');
+      }
+      const cp = this._ctl + 264, op = this._ctl + 256, dp = this._ctl + 260, ep = this._ctl + 64;
+      const ing = ingFn(cp);
+      const cap = this._dv().getUint32(cp, true);
+      if (!ing || cap === 0) throw makeErr(ERR_UNSUP, 'model has no image-ingress buffer');
+      const tight = 3 * w * h;
+      if (tight > cap) throw makeErr(ERR_ARG, 'image exceeds the ingress buffer (max_input)');
+      const mem = this._u8();
+      for (let y = 0; y < h; y++) mem.set(u.subarray(y * st, y * st + 3 * w), ing + y * 3 * w);
+      const rc = fn(this._m, ing, tight, w, h, 3 * w, op, dp, ep);
+      if (rc !== 0) throw makeErr(rc, this._errMsg());
+      const dv = this._dv();
+      const ptr = dv.getUint32(op, true), n = dv.getInt32(dp, true);
+      return new Float32Array(this.e.memory.buffer, ptr, n).slice();
+    }
+
     close() {
       if (this._m) {
         this.e.ampk_close(this._m);

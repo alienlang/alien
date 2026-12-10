@@ -1,0 +1,1130 @@
+#!/usr/bin/env alien-run
+;;; tests/ml_mobile/test_vision.aln -- Wave 6 comprehensive vision (SigLIP base patch16 224 + CLIP ViT-B/32) suite
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.1, 7.2, 7.11, 9.4 and 10.2).
+;;;
+;;; Exercises:
+;;;   0. Pure checks: the strict `.safetensors` reader (round trip, escapes, F16/BF16 widening) and its negatives
+;;;      (truncated or oversized header, bad JSON, duplicate keys and fields, unknown fields, leading zeros, signed
+;;;      or fractional numbers, invalid UTF-8, lone surrogates, overlapping, holed or out-of-bounds offsets, wrong
+;;;      byte lengths, unknown dtypes naming the tensor); GGUF reference Q8_0 golden blocks from an independent
+;;;      numpy oracle; pinned AMPK-RS1 golden pixels plus a PIL-equivalent binary64 resize model (every pixel within
+;;;      1); the exact HuggingFace inventories of google/siglip-base-patch16-224 and openai/clip-vit-base-patch32
+;;;      (header only); packer negatives (unsupported dtype and missing or misshaped tensors named, Q8_0 block rule,
+;;;      head-size rule, F16 overflow, non-finite weights); and the lowered op inventories of both towers.
+;;;   1. Bit-exact differential ops (ref_vision.aln vs C11 ampk_ops_vision.c): RESIZE (SigLIP and CLIP, non-square,
+;;;      boundary sizes, padded rows), IMAGE_NORM, PATCH_EMBED (+ NaN weight), CLS_PREPEND, POOL class token, mean
+;;;      (+ overflow) and attention probe (> 64 tile), L2_NORM (zero, 2^-80, 2^100, NaN, Inf, in place), quick and
+;;;      tanh GELU (+ non-finite inputs and intermediates), and LAYERNORM (F32 and fused A8_32).
+;;;   2. Synthetic SigLIP and CLIP E2E (F16 and Q8_0 layouts 0/1/2): the C embedding set equals the Alien reference
+;;;      interpreter bit for bit, layouts agree, threads 1/2/4, Clang/GCC/trapping UBSan (and -O0/-O3/-Os with
+;;;      --full), argument errors, UNSUPPORTED on a non-vision model, NaN-weight failure handling, 0 hot allocations.
+;;;   3. AArch64 E2E parity under qemu-aarch64 -cpu max (scalar, neon, dotprod, i8mm), WebAssembly simd128, relaxed
+;;;      and WASI E2E under Node & Bun (0 memory.grow after open; UNSUPPORTED from a text-only module), the text
+;;;      profile linking 0 vision bytes, the Alien FFI (rt-image-embed) and the mock Android JNI imageEmbed path.
+;;;
+;;; Usage: test_vision.aln [--fast|--full|--emit] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.ref_speech :as rs)
+(import ml_mobile.ref_vision :as rv)
+(import ml_mobile.safetensors_stream :as st)
+(import ml_mobile.packer_vision :as pv)
+(import ml_mobile.ggml_stream :as gm)
+(import ml_mobile.packer_speech :as ps)
+(import mlm_test_common :as tc)
+
+;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "harness" (list "tests/ml_mobile/vision_harness.c"))
+        (cons "interpose" (list "tests/ml_mobile/alloc_interpose.c"))
+        (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
+        (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
+        (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
+        (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))))
+
+;; Lookup single input path from suite-inputs.
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
+
+;; ---- Formatting, PRNG and image helpers ----
+
+;; Hex digit for 0..15.
+(def- hx ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+;; Unsigned value as n hex digits (most significant first).
+(def- hexn ((v i64) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (hexn (fxshr v 4) (fx- n 1) (cons (hx (fxand v 15)) acc))))
+
+;; Space-separated 8-digit hex bit patterns of binary32 values.
+(def- f32s->hex ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (f32s->hex (cdr xs) (cons (hexn (rn/f32-bits (car xs)) 8 nil) acc))))
+
+;; Flattened rows as hex.
+(def- mat->hex ((rs (list (list f64)))) -> str (f32s->hex (flatten rs nil) nil))
+
+;; Concatenation of rows.
+(def- flatten ((rs (list (list f64))) (acc (list f64))) -> (list f64)
+  (if (null rs) acc (flatten (cdr rs) (append acc (car rs)))))
+
+;; Space-separated 2-digit hex bytes of s.
+(def- bytes->hex ((b str)) -> str (string-join (bytes-hex-loop b 0 (len b) nil) " "))
+
+;; Loop of bytes->hex.
+(def- bytes-hex-loop ((b str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (bytes-hex-loop b (fx+ i 1) n (cons (hexn (byte b i) 2 nil) acc))))
+
+;; Space-separated hex bytes of a fixnum list.
+(def- ints->hex ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (ints->hex (cdr xs) (cons (hexn (car xs) 2 nil) acc))))
+
+;; Deterministic LCG step (mod 2^32).
+(def- lcg ((st0 i64)) -> i64 (fxand (fx+ (fx* st0 1664525) 1013904223) 4294967295))
+
+;; n deterministic binary32 values uniform in [-sc, sc): (values . next seed).
+(def- gen-f32s ((n i64) (sc f64) (st0 i64) (acc (list f64))) -> (pair (list f64) i64)
+  (if (fx<= n 0)
+    (cons (reverse acc) st0)
+    (let ((s1 (lcg st0)))
+      (gen-f32s (fx- n 1) sc s1 (cons (rn/r32 (f64* sc (f64/ (f64 (fx- (fxand (fxshr s1 8) 65535) 32768)) 32768.0))) acc)))))
+
+;; r x c deterministic matrix.
+(def- gen-mat ((r i64) (c i64) (sc f64) (st0 i64) (acc (list (list f64)))) -> (pair (list (list f64)) i64)
+  (if (fx<= r 0)
+    (cons (reverse acc) st0)
+    (let ((g (gen-f32s c sc st0 nil))) (gen-mat (fx- r 1) c sc (cdr g) (cons (car g) acc)))))
+
+;; vision_harness.c's det_rgb: pixel bytes are the top byte of s = s * 1664525 + 1013904223; padding 0xEE.
+(def- det-rgb ((w i64) (h i64) (stride i64) (seed i64)) -> str
+  (bytes-concat (rgb-rows w 0 h stride seed nil)))
+
+;; Rows y .. h - 1 of det-rgb.
+(def- rgb-rows ((w i64) (y i64) (h i64) (stride i64) (s0 i64) (acc (list str))) -> (list str)
+  (if (fx>= y h)
+    (reverse acc)
+    (let ((r (rgb-row (fx* 3 w) stride 0 s0 nil))) (rgb-rows w (fx+ y 1) h stride (car r) (cons (cdr r) acc)))))
+
+;; One row of det-rgb: (next seed . bytes).
+(def- rgb-row ((n i64) (stride i64) (x i64) (s0 i64) (acc (list str))) -> (pair i64 str)
+  (cond ((fx>= x stride) (cons s0 (bytes-concat (reverse acc))))
+        ((fx< x n) (let ((s1 (lcg s0))) (rgb-row n stride (fx+ x 1) s1 (cons (bytes-byte (fxshr s1 24)) acc))))
+        (t (rgb-row n stride (fx+ x 1) s0 (cons (bytes-byte 238) acc)))))
+
+;; Canonical quiet NaN binary32 value.
+(def- qnan () -> f64 (rn/f32-from-bits 2143289344))
+
+;; Positive infinity binary32 value.
+(def- pinf () -> f64 (rn/f32-from-bits 2139095040))
+
+;; Negative zero binary32 value.
+(def- nzero () -> f64 (rn/f32-from-bits 2147483648))
+
+;; ---- Pure checks: .safetensors reader ----
+
+;; The verdict of parsing b: "" when accepted, else the error message.
+(def- st-verdict ((b str)) -> str
+  (let ((r (st/st-parse-header b))) (if (car r) "" (car (cdr r)))))
+
+;; A file whose header JSON is js (length-prefixed exactly) followed by n zero data bytes.
+(def- st-raw ((js str) (n i64)) -> str (cat (ad/le64 (len js)) (cat js (ad/zeros n))))
+
+;; One tensor member JSON.
+(def- tj ((name str) (dt str) (shape str) (b i64) (e i64)) -> str
+  (bytes-concat (list "\"" name "\":{\"dtype\":\"" dt "\",\"shape\":" shape ",\"data_offsets\":[" (str b) "," (str e) "]}")))
+
+;; (label . expected substring) negative cases: each must be rejected with a message containing the substring.
+(def- st-neg-cases () -> (list (pair str (pair str str)))
+  (let ((a (tj "x" "F32" "[1]" 0 4)))
+    (list (cons "truncated length" (cons (ad/zeros 5) "truncated safetensors header length"))
+          (cons "oversized length" (cons (cat (ad/le64 100000001) "{}") "out of range"))
+          (cons "truncated header" (cons (cat (ad/le64 40) "{\"x\":1}") "truncated safetensors header"))
+          (cons "not an object" (cons (st-raw "[1]" 0) "must be a JSON object"))
+          (cons "missing brace" (cons (st-raw (cat "{" a) 4) "truncated safetensors header object"))
+          (cons "trailing garbage" (cons (st-raw (cat "{" (cat a "}x")) 4) "trailing bytes"))
+          (cons "duplicate key" (cons (st-raw (cat "{" (cat a (cat "," (cat (tj "x" "F32" "[1]" 4 8) "}")))) 8) "duplicate safetensors header key: x"))
+          (cons "duplicate field" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" 4) "duplicate safetensors tensor field dtype in tensor: x"))
+          (cons "unknown field" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"extra\":1}}" 4) "unknown safetensors tensor field extra in tensor: x"))
+          (cons "missing field" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1]}}" 0) "lacks dtype, shape or data_offsets: x"))
+          (cons "leading zero" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[01]" 0 4) "}")) 4) "malformed safetensors tensor field value in tensor: x"))
+          (cons "negative" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[-1]" 0 4) "}")) 4) "in tensor: x"))
+          (cons "fraction" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[1.0]" 0 4) "}")) 4) "in tensor: x"))
+          (cons "exponent" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[1e0]" 0 4) "}")) 4) "in tensor: x"))
+          (cons "too large" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[281474976710656]" 0 4) "}")) 4) "integer >= 2^48 in tensor: x"))
+          (cons "bad utf8" (cons (st-raw (cat "{\"" (cat (bytes-byte 255) "\":{}}")) 0) "not valid UTF-8"))
+          (cons "lone surrogate" (cons (st-raw (cat "{" (cat (tj "\\ud800" "F32" "[1]" 0 4) "}")) 4) "malformed safetensors header key"))
+          (cons "overlap" (cons (st-raw (cat "{" (cat a (cat "," (cat (tj "y" "F32" "[1]" 2 6) "}")))) 8) "overlap, leave a hole or run backwards at tensor: y"))
+          (cons "hole" (cons (st-raw (cat "{" (cat a (cat "," (cat (tj "y" "F32" "[1]" 8 12) "}")))) 12) "overlap, leave a hole or run backwards at tensor: y"))
+          (cons "backwards" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[0]" 4 0) "}")) 0) "at tensor: x"))
+          (cons "out of bounds" (cons (st-raw (cat "{" (cat a "}")) 2) "runs past the end of the file: x"))
+          (cons "uncovered tail" (cons (st-raw (cat "{" (cat a "}")) 8) "do not cover the whole data section"))
+          (cons "byte length" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[2]" 0 4) "}")) 4) "does not match dtype and shape for tensor: x"))
+          (cons "unknown dtype" (cons (st-raw (cat "{" (cat (tj "w.bias" "Q4" "[1]" 0 4) "}")) 4) "unknown safetensors dtype Q4 in tensor: w.bias"))
+          (cons "metadata non-string" (cons (st-raw (cat "{\"__metadata__\":{\"a\":1}," (cat a "}")) 4) "values must be strings")))))
+
+;; Labels of negative cases that were accepted or failed with the wrong message.
+(def- st-neg-bad ((cs (list (pair str (pair str str)))) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let ((v (st-verdict (car (cdr (car cs))))))
+      (st-neg-bad (cdr cs) (if (or (equal v "") (not (s/contains v (cdr (cdr (car cs)))))) (cons (cat (car (car cs)) (cat ": " v)) acc) acc)))))
+
+;; Round trip, escapes, metadata, scalars, int64 buffers and exact F16/BF16 widening.
+(def- st-round-trip-error () -> (? str)
+  (let* ((f32v (bytes-concat (list (ad/le32 1065353216) (ad/le32 3221225472))))
+         (ws (list (st/make-stwritetensor "a.weight" "F32" (list 2 1) f32v)
+                   (st/make-stwritetensor "q\"uote\\d" "F16" (list 2) (cat (ad/le16 15360) (ad/le16 49152)))
+                   (st/make-stwritetensor "bf" "BF16" (list 2) (cat (ad/le16 16256) (ad/le16 49152)))
+                   (st/make-stwritetensor "s" "F32" nil (ad/le32 1065353216))
+                   (st/make-stwritetensor "ids" "I64" (list 1 2) (ad/zeros 16))))
+         (f (st/st-write ws (list (cons "format" "pt"))))
+         (r (st/st-parse-header f)) (h (cdr (cdr r))))
+    (cond
+      ((null h) (cat "round trip rejected: " (car (cdr r))))
+      ((not (fx= (fxand (fx- (stheader-doff h) 8) 7) 0)) "header not padded to 8 bytes")
+      ((not (equal (st/stheader-metadata h) (list (cons "format" "pt")))) "metadata lost")
+      ((not (fx= (len (st/stheader-tensors h)) 5)) "tensor count")
+      (t (let* ((tq (st/st-find-tensor h "q\"uote\\d")) (tb (st/st-find-tensor h "bf")) (ti (st/st-find-tensor h "ids"))
+                (rf (if (null tq) (cons nil (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) tq)))
+                (rb (if (null tb) (cons nil (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) tb)))
+                (ri (if (null ti) (cons t (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) ti))))
+           (cond
+             ((or (null tq) (not (equal (cdr (cdr rf)) f32v))) "escaped F16 name or exact F16 widening failed")
+             ((not (equal (cdr (cdr rb)) f32v)) "exact BF16 widening failed")
+             ((or (car ri) (not (s/contains (car (cdr ri)) "unsupported safetensors dtype I64 for tensor: ids"))) "I64 read not refused by name")
+             (t nil)))))))
+
+;; Data offset of a parsed header (8 + N).
+(def- stheader-doff ((h st/StHeader)) -> i64 (st/stheader-data-offset h))
+
+;; The .safetensors reader suite.
+(def- check-safetensors () -> i64 !io
+  (let ((bad (st-neg-bad (st-neg-cases) nil)) (rt (st-round-trip-error)))
+    (cond
+      ((not (null bad)) (progn (print-err (cat "[FAIL] vision safetensors negatives: " (string-join bad "; "))) 1))
+      ((not (null rt)) (progn (print-err (cat "[FAIL] vision safetensors round trip: " rt)) 1))
+      (t (progn (print (cat "[PASS] vision safetensors reader: round trip (escaped names, metadata, scalar, I64, exact F16/BF16 widening) and "
+                            (cat (str (len (st-neg-cases))) " malformed headers rejected with the offending tensor named"))) 0)))))
+
+;; ---- Pure checks: Q8_0 golden blocks (numpy oracle of gguf-py's Q8_0.quantize_blocks) ----
+
+;; (input binary32 bits . expected Q8_0 block hex) for five blocks.
+(def- q8-golden () -> (list (pair (list i64) str))
+  (list (cons (q8-in-a) "082481899199a1a9b1b9c0c8d0d8e0e8f0f8000810182028303840474f575f676f77")
+        (cons (q8-in-b) "083081899199a1a9b1b9c0c8d0d8e0e8f0f8000810182028303840474f575f676f77")
+        (cons (rep-int 32 0) "00000000000000000000000000000000000000000000000000000000000000000000")
+        (cons (q8-in-d) "9b1a8116a93ed267fa8d22b54bde7306992ec257ea7f12a53ace63f6891eb147da6f")
+        (cons (q8-in-e) "d61881abd6002a557f81abd6002a557f81abd6002a557f81abd6002a557f81abd600")))
+
+;; n copies of v.
+(def- rep-int ((n i64) (v i64)) -> (list i64) (if (fx<= n 0) nil (cons v (rep-int (fx- n 1) v))))
+
+;; Block a: (j - 16) / 8.
+(def- q8-in-a () -> (list i64) (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (f64/ (f64 (fx- j 16)) 8.0))) nil))
+
+;; Block b: j - 16 (roundf(63.5) = 64 is exercised).
+(def- q8-in-b () -> (list i64) (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (f64 (fx- j 16)))) nil))
+
+;; Block d: f32(((j * 37) mod 64 - 31.5) * f32(0.013)).
+(def- q8-in-d () -> (list i64)
+  (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (rn/r32-mul (f64- (f64 (fxmod (fx* j 37) 64)) 31.5) (rn/r32 0.013)))) nil))
+
+;; Block e: f32(f32(0.1) * (j mod 7)) - f32(0.3).
+(def- q8-in-e () -> (list i64)
+  (map-j 0 (lambda ((j i64)) -> i64 (rn/f32-bits (rn/r32-sub (rn/r32-mul (rn/r32 0.1) (f64 (fxmod j 7))) (rn/r32 0.3)))) nil))
+
+;; f applied to j .. 31.
+(def- map-j ((j i64) (f (fn (i64) i64)) (acc (list i64))) -> (list i64)
+  (if (fx>= j 32) (reverse acc) (map-j (fx+ j 1) f (cons (funcall f j) acc))))
+
+;; Little-endian bytes of u32 words.
+(def- words->bytes ((ws (list i64))) -> str (bytes-concat (wb-loop ws nil)))
+
+;; Loop of words->bytes.
+(def- wb-loop ((ws (list i64)) (acc (list str))) -> (list str)
+  (if (null ws) (reverse acc) (wb-loop (cdr ws) (cons (ad/le32 (car ws)) acc))))
+
+;; Contiguous lowercase hex of bytes.
+(def- bytes->hexc ((b str)) -> str (bytes-concat (bytes-hex-loop b 0 (len b) nil)))
+
+;; The Q8_0 golden suite.
+(def- check-q8-golden () -> i64 !io
+  (let ((bad (q8-bad (q8-golden) 0 nil)))
+    (if (null bad)
+      (progn (print "[PASS] vision Q8_0 quantizer: 5 GGUF reference blocks (incl. roundf(63.5) = 64 and a zero block) match an independent numpy oracle") 0)
+      (progn (print-err (cat "[FAIL] vision Q8_0 quantizer golden blocks: " (string-join bad "; "))) 1))))
+
+;; Indices of golden blocks the quantizer gets wrong.
+(def- q8-bad ((cs (list (pair (list i64) str))) (i i64) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let ((got (bytes->hexc (st/q8-0-quantize-row (words->bytes (car (car cs))) 0 1))))
+      (q8-bad (cdr cs) (fx+ i 1) (if (equal got (cdr (car cs))) acc (cons (cat (str i) "=" got) acc))))))
+
+;; ---- Pure checks: AMPK-RS1 golden pixels and a PIL-equivalent binary64 model ----
+
+;; Pinned RGB_IN bytes of a 6 x 4 det-rgb image (seed 7) at image_size 4 for SigLIP and CLIP (CLIP's shortest edge is
+;; already 4, so its golden bytes are exactly the centre crop, columns 1 .. 4, of the source, checked independently).
+(def- golden-pixels () -> (list (pair i64 str))
+  (list (cons 7 "7f 9b bb a0 14 5c bd c8 82 a5 af 7d 75 94 85 be 3a 68 ce 1d 4e 8a 8a 14 9b b6 48 83 92 55 40 f3 8c 41 84 c4 86 5b 1a 9a 90 22 7c a6 c7 a9 74 87")
+        (cons 8 "ed 0c db 5c 0d 11 fb f9 88 73 8c 9a 7b 17 bf d5 5b 2d fb 1f 74 74 1b 1d 97 5a 50 83 b6 4f 28 df a0 61 ff 7c 6f 2d 00 b1 c2 25 8b bd e2 5f 68 a3")))
+
+;; Golden pixel mismatches as labels.
+(def- golden-bad ((cs (list (pair i64 str))) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let* ((r (rv/ref-resize (car (car cs)) 4 (det-rgb 6 4 18 7) 6 4 18)) (got (if (null r) "nil" (bytes->hex r))))
+      (golden-bad (cdr cs) (if (equal got (cdr (car cs))) acc (cons (cat "arch " (cat (str (car (car cs))) (cat ": " got))) acc))))))
+
+;; PIL bicubic (a = -0.5) filter in binary64.
+(def- pil-cubic ((x0 f64)) -> f64
+  (let ((x (if (f64< x0 0.0) (f64- 0.0 x0) x0)))
+    (cond ((f64< x 1.0) (f64+ (f64* (f64- (f64* 1.5 x) 2.5) (f64* x x)) 1.0))
+          ((f64< x 2.0) (f64* (f64- (f64* (f64+ (f64* (f64- x 5.0) x) 8.0) x) 4.0) -0.5))
+          (t 0.0))))
+
+;; PIL precompute_coeffs + normalize_coeffs_8bpc for output index o of an n -> big axis: (xmin . Q22 coefs).
+(def- pil-coefs ((n i64) (big i64) (o i64)) -> (pair i64 (list i64))
+  (let* ((scale (f64/ (f64 n) (f64 big))) (fs (if (f64< scale 1.0) 1.0 scale)) (sup (f64* 2.0 fs))
+         (center (f64* (f64+ (f64 o) 0.5) scale)) (ss (f64/ 1.0 fs))
+         (xmin0 (f64->int (f64+ (f64- center sup) 0.5))) (xmin (if (fx< xmin0 0) 0 xmin0))
+         (xmax0 (f64->int (f64+ (f64+ center sup) 0.5))) (xmax (if (fx> xmax0 n) n xmax0))
+         (ws (pil-w xmin xmax center ss nil)) (ww (sum-f ws 0.0)))
+    (cons xmin (pil-fix ws ww nil))))
+
+;; Raw binary64 weights of taps x .. xmax - 1.
+(def- pil-w ((x i64) (xmax i64) (center f64) (ss f64) (acc (list f64))) -> (list f64)
+  (if (fx>= x xmax) (reverse acc) (pil-w (fx+ x 1) xmax center ss (cons (pil-cubic (f64* (f64+ (f64- (f64 x) center) 0.5) ss)) acc))))
+
+;; Sum of a float list.
+(def- sum-f ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum-f (cdr xs) (f64+ acc (car xs)))))
+
+;; PIL's normalize-then-fix: k / ww scaled by 2^22 and truncated after adding +-0.5.
+(def- pil-fix ((ws (list f64)) (ww f64) (acc (list i64))) -> (list i64)
+  (if (null ws)
+    (reverse acc)
+    (let* ((k (if (f64= ww 0.0) (car ws) (f64/ (car ws) ww))) (v (f64* k 4194304.0)))
+      (pil-fix (cdr ws) ww (cons (f64->int (if (f64< k 0.0) (f64- v 0.5) (f64+ v 0.5))) acc)))))
+
+;; PIL clip8.
+(def- clip8 ((v i64)) -> i64 (if (fx<= v 0) 0 (let ((q (fxshr v 22))) (if (fx> q 255) 255 q))))
+
+;; Tap sum of a byte accessor over coefficients.
+(def- tsum ((src str) (p i64) (step i64) (ks (list i64)) (acc i64)) -> i64
+  (if (null ks) acc (tsum src (fx+ p step) step (cdr ks) (fx+ acc (fx* (byte src p) (car ks))))))
+
+;; PIL-model resize of (arch, s): horizontal pass into an h x s x 3 byte image, then vertical, then crop.
+(def- pil-resize ((arch i64) (s i64) (rgb str) (w i64) (h i64) (stride i64)) -> str
+  (let* ((g (rv/vis-geometry arch s w h)) (fw (car g)) (fh (cadr g)) (x0 (car (cdr (cdr g)))) (y0 (car (cdr (cdr (cdr g)))))
+         (cols (pil-cols w fw x0 0 s nil))
+         (hb (bytes-concat (pil-hrows rgb stride cols 0 h nil))))
+    (bytes-concat (pil-vrows hb (fx* 3 s) h fh y0 0 s nil))))
+
+;; Column coefficients of crop columns j .. s - 1.
+(def- pil-cols ((w i64) (fw i64) (x0 i64) (j i64) (s i64) (acc (list (pair i64 (list i64))))) -> (list (pair i64 (list i64)))
+  (if (fx>= j s) (reverse acc) (pil-cols w fw x0 (fx+ j 1) s (cons (pil-coefs w fw (fx+ x0 j)) acc))))
+
+;; Horizontal pass of rows y .. h - 1.
+(def- pil-hrows ((rgb str) (stride i64) (cols (list (pair i64 (list i64)))) (y i64) (h i64) (acc (list str))) -> (list str)
+  (if (fx>= y h) (reverse acc) (pil-hrows rgb stride cols (fx+ y 1) h (cons (pil-hrow rgb (fx* y stride) cols nil) acc))))
+
+;; One horizontally resampled row.
+(def- pil-hrow ((rgb str) (base i64) (cols (list (pair i64 (list i64)))) (acc (list str))) -> str
+  (if (null cols)
+    (bytes-concat (reverse acc))
+    (let ((p (fx+ base (fx* 3 (car (car cols))))) (ks (cdr (car cols))))
+      (pil-hrow rgb base (cdr cols) (cons (bytes-concat (list (bytes-byte (clip8 (tsum rgb p 3 ks 2097152))) (bytes-byte (clip8 (tsum rgb (fx+ p 1) 3 ks 2097152)))
+                                                              (bytes-byte (clip8 (tsum rgb (fx+ p 2) 3 ks 2097152))))) acc)))))
+
+;; Vertical pass of crop rows r .. s - 1 over the horizontally resampled image hb (rows rb bytes apart).
+(def- pil-vrows ((hb str) (rb i64) (h i64) (fh i64) (y0 i64) (r i64) (s i64) (acc (list str))) -> (list str)
+  (if (fx>= r s)
+    (reverse acc)
+    (let ((c (pil-coefs h fh (fx+ y0 r))))
+      (pil-vrows hb rb h fh y0 (fx+ r 1) s (cons (pil-vrow hb rb (car c) (cdr c) 0 nil) acc)))))
+
+;; One vertical output row.
+(def- pil-vrow ((hb str) (rb i64) (ymin i64) (ks (list i64)) (b i64) (acc (list str))) -> str
+  (if (fx>= b rb) (bytes-concat (reverse acc)) (pil-vrow hb rb ymin ks (fx+ b 1) (cons (bytes-byte (clip8 (tsum hb (fx+ (fx* ymin rb) b) rb ks 2097152))) acc))))
+
+;; Largest absolute byte difference and the count of equal bytes of two equal-length strings.
+(def- byte-diff ((a str) (b str) (i i64) (mx i64) (eq i64)) -> (pair i64 i64)
+  (if (fx>= i (len a))
+    (cons mx eq)
+    (let ((d (fx- (byte a i) (byte b i))))
+      (byte-diff a b (fx+ i 1) (if (fx> (fxabs d) mx) (fxabs d) mx) (if (fx= d 0) (fx+ eq 1) eq)))))
+
+;; Absolute value of a fixnum.
+(def- fxabs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
+
+;; (arch s w h stride seed) resize cases shared by the PIL check and the differential vectors.
+(def- resize-cases () -> (list (list i64))
+  (list (list 7 16 37 23 116 1) (list 7 16 16 16 48 2) (list 7 16 5 3 15 3) (list 7 16 200 9 600 4) (list 7 7 64 64 192 5)
+        (list 8 16 37 23 111 6) (list 8 16 23 37 70 7) (list 8 16 16 40 50 8) (list 8 16 300 5 900 9) (list 8 16 1 1 3 10)
+        (list 8 8 1000 10 3000 11) (list 7 8 3 1000 9 12)))
+
+;; The AMPK-RS1 vs PIL-model suite: golden pixels plus every resize case within 1 of PIL's binary64 coefficients.
+(def- check-resize () -> i64 !io
+  (let ((gb (golden-bad (golden-pixels) nil)) (pr (pil-loop (resize-cases) 0 0 0 nil)))
+    (cond
+      ((not (null gb)) (progn (print-err (cat "[FAIL] vision golden pixels: " (string-join gb "; "))) 1))
+      ((not (null (cdr (cdr pr)))) (progn (print-err (cat "[FAIL] vision AMPK-RS1 vs PIL model: " (string-join (cdr (cdr pr)) "; "))) 1))
+      (t (progn (print (cat "[PASS] vision resize: pinned golden pixels (SigLIP, CLIP) and AMPK-RS1 within 1 of PIL's binary64 bicubic on "
+                            (cat (str (len (resize-cases))) (cat " cases (" (cat (str (car pr)) (cat " of " (cat (str (car (cdr pr))) " bytes identical)")))))))
+                0)))))
+
+;; Accumulate PIL comparisons: (equal . (total . failures)).
+(def- pil-loop ((cs (list (list i64))) (eq i64) (tot i64) (k i64) (bad (list str))) -> (pair i64 (pair i64 (list str)))
+  (if (null cs)
+    (cons eq (cons tot (reverse bad)))
+    (let* ((c (car cs)) (arch (car c)) (s (cadr c)) (w (at-i c 2)) (h (at-i c 3)) (str0 (at-i c 4)) (rgb (det-rgb w h str0 (at-i c 5)))
+           (a (rv/ref-resize arch s rgb w h str0)) (b (pil-resize arch s rgb w h str0)))
+      (if (null a)
+        (pil-loop (cdr cs) eq tot (fx+ k 1) (cons (cat "case " (cat (str k) " tap bound")) bad))
+        (let ((d (byte-diff a b 0 0 0)))
+          (pil-loop (cdr cs) (fx+ eq (cdr d)) (fx+ tot (len a)) (fx+ k 1)
+                    (if (fx> (car d) 1) (cons (cat "case " (cat (str k) (cat " max diff " (str (car d))))) bad) bad)))))))
+
+;; Element i of a fixnum list.
+(def- at-i ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (at-i (cdr xs) (fx- i 1))))
+
+;; ---- Pure checks: real HuggingFace inventories, packer negatives and plan op inventories ----
+
+;; Header-only parse of configuration c's synthetic inventory (payloads never materialized).
+(def- inventory-header ((c pv/VisCfg)) -> (pair bool (pair str (? st/StHeader)))
+  (let* ((specs (pv/vision-tensor-specs c)) (recs (spec-records specs nil)) (ho (st/st-write-header-only recs nil)))
+    (st/st-stream-header (st/st-buf-reader (car ho)) (fx+ (len (car ho)) (cdr ho)))))
+
+;; Header-only write records (F32) for specs.
+(def- spec-records ((specs (list (pair str (list i64)))) (acc (list st/StWriteTensor))) -> (list st/StWriteTensor)
+  (if (null specs) (reverse acc) (spec-records (cdr specs) (cons (st/make-stwritetensor (car (car specs)) "F32" (cdr (car specs)) "") acc))))
+
+;; Why the real inventory of c fails (inferred geometry or inventory), or nil.
+(def- real-inventory-error ((c pv/VisCfg)) -> (? str)
+  (let* ((hr (inventory-header c)) (h (cdr (cdr hr))))
+    (if (null h)
+      (cat "header: " (car (cdr hr)))
+      (let* ((ic (pv/vision-infer-config (pv/viscfg-arch c) h (pv/viscfg-heads c))) (c2 (cdr (cdr ic))))
+        (cond ((null c2) (cat "infer: " (car (cdr ic))))
+              ((not (equal (cfg-list c2) (cfg-list c))) (cat "inferred geometry " (ints->dec (cfg-list c2))))
+              (t (pv/vision-inventory-error h c)))))))
+
+;; A configuration as a fixnum list.
+(def- cfg-list ((c pv/VisCfg)) -> (list i64)
+  (list (pv/viscfg-arch c) (pv/viscfg-emb c) (pv/viscfg-layers c) (pv/viscfg-heads c) (pv/viscfg-ffn c)
+        (pv/viscfg-image c) (pv/viscfg-patch c) (pv/viscfg-proj c)))
+
+;; Decimal list text.
+(def- ints->dec ((xs (list i64))) -> str (string-join (dec-loop xs nil) ","))
+
+;; Loop of ints->dec.
+(def- dec-loop ((xs (list i64)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (dec-loop (cdr xs) (cons (str (car xs)) acc))))
+
+;; The real-inventory suite: both official towers (12 layers, 768 wide) parse header-only and infer their exact
+;; geometry; tensor counts are reported.
+(def- check-real-inventory () -> i64 !io
+  (let ((e1 (real-inventory-error (pv/siglip-base-config))) (e2 (real-inventory-error (pv/clip-b32-config))))
+    (if (and (null e1) (null e2))
+      (progn (print (cat "[PASS] vision HuggingFace inventories: google/siglip-base-patch16-224 (" (cat (str (len (pv/vision-tensor-specs (pv/siglip-base-config))))
+                         (cat " tensors, 196 patches) and openai/clip-vit-base-patch32 (" (cat (str (len (pv/vision-tensor-specs (pv/clip-b32-config))))
+                         " tensors, 49 patches + class token, projection 512) parse header-only with their exact geometry")))))
+             0)
+      (progn (print-err (cat "[FAIL] vision HuggingFace inventories: " (cat (if (null e1) "" e1) (cat " / " (if (null e2) "" e2))))) 1))))
+
+;; The tiny synthetic SigLIP tower (48 x 48 image, 36 patches).
+(def- sig-cfg () -> pv/VisCfg (pv/make-viscfg 7 64 2 2 128 48 8 64))
+
+;; The tiny synthetic CLIP tower (64 x 64 image, 64 patches + class token = 65 rows, projection 32).
+(def- clip-cfg () -> pv/VisCfg (pv/make-viscfg 8 64 2 2 128 64 8 32))
+
+;; Pack a safetensors file for arch with heads, weight format and layout: (ok . bytes or message).
+(def- pack-st ((arch i64) (f str) (heads i64) (wfmt i64) (lay i64)) -> (pair bool str)
+  (let* ((r (st/st-parse-header f)) (h (cdr (cdr r))))
+    (if (null h) (cons nil (cat "parse: " (car (cdr r)))) (pv/pack-safetensors-vision arch h (st/st-buf-reader f) heads wfmt lay 4))))
+
+;; Rewrite one tensor of a synthetic file (by name) to dtype dt, shape and raw payload, re-serializing every tensor.
+(def- with-tensor ((f str) (name str) (dt str) (shape (list i64)) (raw str)) -> str
+  (let ((h (cdr (cdr (st/st-parse-header f)))))
+    (if (null h) "" (st/st-write (rewrite-loop f (st/stheader-tensors h) name dt shape raw nil) nil))))
+
+;; Loop of with-tensor.
+(def- rewrite-loop ((f str) (ts (list st/StTensor)) (name str) (dt str) (shape (list i64)) (raw str) (acc (list st/StWriteTensor))) -> (list st/StWriteTensor)
+  (if (null ts)
+    (reverse acc)
+    (let* ((t0 (car ts)) (hit (equal (st/sttensor-name t0) name)))
+      (rewrite-loop f (cdr ts) name dt shape raw
+                    (cons (if hit (st/make-stwritetensor name dt shape raw)
+                            (st/make-stwritetensor (st/sttensor-name t0) (st/sttensor-dtype t0) (st/sttensor-shape t0)
+                                                   (sub f (st/sttensor-offset t0) (fx+ (st/sttensor-offset t0) (st/sttensor-nbytes t0)))))
+                          acc)))))
+
+;; Drop one tensor of a synthetic file.
+(def- without-tensor ((f str) (name str)) -> str
+  (let ((h (cdr (cdr (st/st-parse-header f)))))
+    (if (null h) "" (st/st-write (drop-loop f (st/stheader-tensors h) name nil) nil))))
+
+;; Loop of without-tensor.
+(def- drop-loop ((f str) (ts (list st/StTensor)) (name str) (acc (list st/StWriteTensor))) -> (list st/StWriteTensor)
+  (if (null ts)
+    (reverse acc)
+    (let ((t0 (car ts)))
+      (drop-loop f (cdr ts) name (if (equal (st/sttensor-name t0) name) acc
+                                   (cons (st/make-stwritetensor (st/sttensor-name t0) (st/sttensor-dtype t0) (st/sttensor-shape t0)
+                                                                (sub f (st/sttensor-offset t0) (fx+ (st/sttensor-offset t0) (st/sttensor-nbytes t0)))) acc))))))
+
+;; (label . (pack result . expected message substring)) packer negative cases.
+(def- packer-neg-cases ((sf str) (cf str)) -> (list (pair str (pair (pair bool str) str)))
+  (let ((qn "vision_model.encoder.layers.1.self_attn.q_proj.weight"))
+    (list (cons "I32 projection" (cons (pack-st 7 (with-tensor sf qn "I32" (list 64 64) (ad/zeros 16384)) 2 1 0) (cat "unsupported safetensors dtype I32 for tensor: " qn)))
+          (cons "F64 projection" (cons (pack-st 8 (with-tensor cf qn "F64" (list 64 64) (ad/zeros 32768)) 2 8 1) (cat "unsupported safetensors dtype F64 for tensor: " qn)))
+          (cons "misshaped projection" (cons (pack-st 7 (with-tensor sf qn "F32" (list 64 32) (ad/zeros 8192)) 2 1 0) (cat "unexpected shape on safetensors tensor: " qn)))
+          (cons "missing probe" (cons (pack-st 7 (without-tensor sf "vision_model.head.probe") 2 1 0) "missing required safetensors tensor: vision_model.head.probe"))
+          (cons "missing class token" (cons (pack-st 8 (without-tensor cf "vision_model.embeddings.class_embedding") 2 1 0) "vision_model.embeddings.class_embedding"))
+          (cons "missing projection" (cons (pack-st 8 (without-tensor cf "visual_projection.weight") 2 1 0) "visual_projection.weight"))
+          (cons "non-square grid" (cons (pack-st 7 (with-tensor sf "vision_model.embeddings.position_embedding.weight" "F32" (list 35 64) (ad/zeros 8960)) 2 1 0) "square patch grid"))
+          (cons "head size" (cons (pack-st 7 sf 3 1 0) "head size"))
+          (cons "F16 overflow" (cons (pack-st 7 (with-tensor sf qn "F32" (list 64 64) (cat (ad/le32 1203982336) (ad/zeros 16380))) 2 1 0) (cat "F16 overflow in safetensors tensor: " qn)))
+          (cons "non-finite" (cons (pack-st 8 (with-tensor cf qn "F32" (list 64 64) (cat (ad/le32 2143289344) (ad/zeros 16380))) 2 8 0) (cat "non-finite value in safetensors tensor: " qn)))
+          (cons "layout without Q8_0" (cons (pack-st 7 sf 2 1 1) "layouts 1 and 2 need Q8_0")))))
+
+;; Labels of packer negatives that packed or failed with the wrong message.
+(def- packer-neg-bad ((cs (list (pair str (pair (pair bool str) str)))) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let ((r (car (cdr (car cs)))))
+      (packer-neg-bad (cdr cs) (if (or (car r) (not (s/contains (cdr r) (cdr (cdr (car cs)))))) (cons (cat (car (car cs)) (cat ": " (if (car r) "packed" (cdr r)))) acc) acc)))))
+
+;; Opcodes (sorted, distinct) of the IMAGE_ENCODE program of a package, and the POOL modes and GELU variants used.
+(def- plan-ops ((pkg str)) -> (list i64)
+  (let* ((p (sub pkg 0 1152)) (i (ad/kind-index p 4 0 (ad/u32 p 12))) (off (ad/u64-at p (ad/slot-off i 8)))
+         (np (ad/u32 pkg off)) (no (ad/u32 pkg (fx+ off 4))) (nv (ad/u32 pkg (fx+ off 8)))
+         (o0 (fx+ off (fx+ 16 (fx+ (fx* 16 np) (fx* 32 nv))))))
+    (ops-loop pkg o0 0 no nil)))
+
+;; Op tag loop: opcode, or opcode * 100 + POOL mode / GELU variant.
+(def- ops-loop ((pkg str) (o0 i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    acc
+    (let* ((o (fx+ o0 (fx* 64 i))) (op (ad/u16 pkg o))
+           (tag (cond ((fx= op 33) (fx+ 3300 (ad/u32 pkg (fx+ o 32)))) ((fx= op 11) (fx+ 1100 (ad/u32 pkg (fx+ o 36)))) (t op))))
+      (ops-loop pkg o0 (fx+ i 1) n (if (member-i tag acc) acc (cons tag acc))))))
+
+;; Membership in a fixnum list.
+(def- member-i ((x i64) (xs (list i64))) -> bool (cond ((null xs) nil) ((fx= (car xs) x) t) (t (member-i x (cdr xs)))))
+
+;; True when every tag of want is in got and no tag of absent is.
+(def- tags-ok ((got (list i64)) (want (list i64)) (absent (list i64))) -> bool
+  (and (all-in want got) (not (any-in absent got))))
+
+;; Every element of xs is in ys.
+(def- all-in ((xs (list i64)) (ys (list i64))) -> bool (cond ((null xs) t) ((member-i (car xs) ys) (all-in (cdr xs) ys)) (t nil)))
+
+;; Some element of xs is in ys.
+(def- any-in ((xs (list i64)) (ys (list i64))) -> bool (cond ((null xs) nil) ((member-i (car xs) ys) t) (t (any-in (cdr xs) ys))))
+
+;; Packer negatives plus the Section 9.4 op inventories (SigLIP: tanh GELU, POOL probe, no CLS_PREPEND; CLIP: quick
+;; GELU, CLS_PREPEND, POOL class token; QUANT_A8 exactly in Q8_0 towers) and BF16 sources packing.
+(def- check-packer ((sf str) (cf str) (sig-f16 str) (sig-q8 str) (clip-f16 str) (clip-q8 str)) -> i64 !io
+  (let* ((bad (packer-neg-bad (packer-neg-cases sf cf) nil))
+         (bf (pack-st 7 (pv/build-synth-vision-safetensors (sig-cfg) "BF16" 11) 2 8 2))
+         (inv-ok (and (tags-ok (plan-ops sig-f16) (list 30 31 17 3 6 20 7 1101 3302 34) (list 32 5 1102 3300))
+                      (tags-ok (plan-ops sig-q8) (list 30 31 17 3 5 6 20 7 1101 3302 34) (list 32 1102))
+                      (tags-ok (plan-ops clip-f16) (list 30 31 32 17 3 6 20 7 1102 3300 34) (list 5 1101 3302))
+                      (tags-ok (plan-ops clip-q8) (list 30 31 32 17 3 5 6 20 7 1102 3300 34) (list 1101 3302)))))
+    (cond
+      ((not (null bad)) (progn (print-err (cat "[FAIL] vision packer negatives: " (string-join bad "; "))) 1))
+      ((not (car bf)) (progn (print-err (cat "[FAIL] vision packer: BF16 source did not pack: " (cdr bf))) 1))
+      ((not inv-ok) (progn (print-err "[FAIL] vision packer: IMAGE_ENCODE op inventory differs from Section 9.4") 1))
+      (t (progn (print (cat "[PASS] vision packer: " (cat (str (len (packer-neg-cases sf cf)))
+                            " malformed towers refused naming the tensor or rule, BF16 sources pack, and both towers lower exactly the Section 9.4 ops (SigLIP probe head, CLIP class token)")))
+                0)))))
+
+;; ---- Differential vectors (ref_vision.aln -> vision_harness.c) ----
+
+;; RESIZE cases for the differential vectors.
+(def- resize-vectors ((cs (list (list i64))) (acc (list str))) -> (list str)
+  (if (null cs)
+    (reverse acc)
+    (let* ((c (car cs)) (w (at-i c 2)) (h (at-i c 3)) (str0 (at-i c 4)) (rgb (det-rgb w h str0 (at-i c 5)))
+           (out (rv/ref-resize (car c) (cadr c) rgb w h str0)))
+      (resize-vectors (cdr cs) (cons (bytes-concat (list "RESIZE " (ints->dec2 (list (car c) (cadr c) w h str0)) "\n" (bytes->hex rgb) "\n"
+                                                         (if (null out) "" (bytes->hex out))))
+                                      acc)))))
+
+;; Space-separated decimal list.
+(def- ints->dec2 ((xs (list i64))) -> str (string-join (dec-loop xs nil) " "))
+
+;; IMAGE_NORM, PATCH_EMBED, CLS_PREPEND and POOL cases.
+(def- op-vectors-a () -> (list str)
+  (let* ((rgb (det-rgb 8 8 24 21)) (img (rv/ref-image-norm 7 8 rgb)) (img8 (rv/ref-image-norm 8 8 rgb))
+         (w (car (gen-mat 32 48 0.25 5 nil))) (b (car (gen-f32s 32 0.5 9 nil)))
+         (pe (rv/ref-patch-embed img 8 4 4 w b)) (pe0 (rv/ref-patch-embed img8 8 4 3 w nil))
+         (wn (cons (cons (qnan) (cdr (car w))) (cdr w)))
+         (rows (car (gen-mat 5 32 1.0 13 nil))) (cls (car (gen-f32s 32 1.0 17 nil)))
+         (pm (rv/ref-pool-mean rows 32)) (ovf (list (rep-f 32 (rn/r32 3.0e38)) (rep-f 32 (rn/r32 3.0e38))))
+         (q (car (gen-f32s 64 0.5 23 nil))) (k (car (gen-mat 70 64 0.5 29 nil))) (v (car (gen-mat 70 64 0.5 31 nil)))
+         (sc (rn/f32-bits (rn/r32 0.17677669529663687)))
+         (pr (rs/ref-full-attn (list q) k v 2 2 32 (rn/f32-from-bits sc))))
+    (list (cat "IMAGE_NORM 7 8\n" (cat (bytes->hex rgb) (cat "\n" (f32s->hex img nil))))
+          (cat "IMAGE_NORM 8 8\n" (cat (bytes->hex rgb) (cat "\n" (f32s->hex img8 nil))))
+          (bytes-concat (list "PATCH_EMBED 8 4 4 32 1 0\n" (f32s->hex img nil) "\n" (mat->hex w) "\n" (f32s->hex b nil) "\n" (mat->hex (cdr pe))))
+          (bytes-concat (list "PATCH_EMBED 8 4 3 32 0 0\n" (f32s->hex img8 nil) "\n" (mat->hex w) "\n" (mat->hex (cdr pe0))))
+          (bytes-concat (list "PATCH_EMBED 8 4 2 32 0 5\n" (f32s->hex img nil) "\n" (mat->hex wn)))
+          (bytes-concat (list "CLS_PREPEND 5 32\n" (mat->hex rows) "\n" (f32s->hex cls nil) "\n" (mat->hex (rv/ref-cls-prepend rows cls))))
+          (bytes-concat (list "POOL 0 5 1 32 0 0\n" (mat->hex rows) "\n" (f32s->hex (car rows) nil)))
+          (bytes-concat (list "POOL 1 5 1 32 0 0\n" (mat->hex rows) "\n" (f32s->hex (cdr pm) nil)))
+          (bytes-concat (list "POOL 1 2 1 32 5 0\n" (mat->hex ovf)))
+          (bytes-concat (list "POOL 2 70 2 32 0 " (hexn sc 8 nil) "\n" (f32s->hex q nil) "\n" (mat->hex k) "\n" (mat->hex v) "\n" (mat->hex (cdr pr)))))))
+
+;; n copies of x.
+(def- rep-f ((n i64) (x f64)) -> (list f64) (if (fx<= n 0) nil (cons x (rep-f (fx- n 1) x))))
+
+;; One L2_NORM case line.
+(def- l2-case ((xs (list f64)) (inpl i64)) -> str
+  (let ((r (rv/ref-l2-norm xs)))
+    (bytes-concat (list "L2_NORM " (str (len xs)) " " (str (car r)) " " (str inpl) "\n" (f32s->hex xs nil)
+                        (if (fx= (car r) 0) (cat "\n" (f32s->hex (cdr r) nil)) "")))))
+
+;; One GELU case line.
+(def- gelu-case ((var i64) (rows i64) (xs (list f64))) -> str
+  (let ((r (rv/ref-gelu-row xs var)))
+    (bytes-concat (list "GELU " (str var) " " (str rows) " " (str (fx/ (len xs) rows)) " " (str (car r)) "\n" (f32s->hex xs nil)
+                        (if (fx= (car r) 0) (cat "\n" (f32s->hex (cdr r) nil)) "")))))
+
+;; LAYERNORM rows as (rc . flat output text) with optional fused A8_32.
+(def- ln-out ((rows (list (list f64))) (w (list f64)) (b (list f64)) (eps f64) (q bool) (acc (list str))) -> (pair i64 str)
+  (if (null rows)
+    (cons 0 (string-join (reverse acc) " "))
+    (let ((y (rv/ref-layernorm (car rows) w b eps)))
+      (cond
+        ((not (fx= (car y) 0)) (cons (car y) ""))
+        (q
+         (let ((qa (rn/quant-a8-32 (cdr y)))) (if (fx= (car qa) 0) (ln-out (cdr rows) w b eps q (cons (ints->hex (cdr qa) nil) acc)) (cons (car qa) ""))))
+        (t (ln-out (cdr rows) w b eps q (cons (f32s->hex (cdr y) nil) acc)))))))
+
+;; One LAYERNORM case line.
+(def- ln-case ((rows (list (list f64))) (q bool) (eps-bits i64)) -> str
+  (let* ((dim (len (car rows))) (w (car (gen-f32s dim 1.0 41 nil))) (b (car (gen-f32s dim 0.25 43 nil)))
+         (r (ln-out rows w b (rn/f32-from-bits eps-bits) q nil)))
+    (bytes-concat (list "LAYERNORM " (str dim) " " (str (len rows)) " " (if q "1" "0") " " (str (car r)) " " (hexn eps-bits 8 nil) "\n"
+                        (mat->hex rows) "\n" (f32s->hex w nil) "\n" (f32s->hex b nil) (if (fx= (car r) 0) (cat "\n" (cdr r)) "")))))
+
+;; L2_NORM, GELU and LAYERNORM cases.
+(def- op-vectors-b () -> (list str)
+  (let* ((x (car (gen-f32s 48 2.0 51 nil))) (sub0 (rn/f32-from-bits 5))
+         (gx (append (list (nzero) 0.0 (rn/r32 -80.0) (rn/r32 80.0) (rn/r32 1.0e-30) (rn/r32 -3.5) (rn/r32 9.5) (rn/r32 -0.001))
+                     (car (gen-f32s 56 6.0 53 nil))))
+         (lr (car (gen-mat 3 64 3.0 57 nil))))
+    (list (l2-case x 0) (l2-case x 1) (l2-case (list (nzero) 0.0 (nzero) 0.0) 0)
+          (l2-case (list (rn/f32-from-bits 394264576) 0.0) 0) (l2-case (list (rn/f32-from-bits 1904214016) 0.0 (rn/r32 -1.0)) 0)
+          (l2-case (list (rn/r32 3.0e38) (rn/r32 3.0e38) (rn/r32 -3.0e38)) 0) (l2-case (list sub0 (f64- 0.0 sub0) sub0) 0)
+          (l2-case (list 1.0 (qnan) 2.0) 0) (l2-case (list (pinf) 1.0) 0)
+          (gelu-case 1 2 gx) (gelu-case 2 2 gx) (gelu-case 0 2 gx)
+          (gelu-case 1 1 (list 1.0 (rn/r32 1.0e30))) (gelu-case 2 1 (list (rn/r32 3.0e38) 1.0))
+          (gelu-case 1 1 (list (qnan) 1.0)) (gelu-case 2 1 (list (pinf)))
+          (ln-case lr nil 925353388) (ln-case lr t 897988541) (ln-case (list (cons (rn/r32 3.0e38) (cdr (car lr)))) nil 925353388))))
+
+;; Write the differential vectors; returns the case count.
+(def- emit-diff-vectors ((path str)) -> i64 !fs
+  (let ((cases (append (resize-vectors (resize-cases) nil) (append (op-vectors-a) (op-vectors-b)))))
+    (write-file path (cat "COUNT " (cat (str (len cases)) (cat "\n" (cat (string-join cases "\n") "\n")))))
+    (len cases)))
+
+;; ---- Fixtures and the Alien reference embeddings ----
+
+;; The E2E image set (vision_harness.c k_imgs): (w h pad seed), width 0 meaning image_size.
+(def- img-set () -> (list (list i64)) (list (list 97 61 5 1) (list 0 0 0 2) (list 5 3 0 3) (list 400 7 2 4)))
+
+;; Reference embeddings of the image set for a package: (rc . embeddings).
+(def- ref-set ((pkg str) (imgs (list (list i64))) (acc (list (list f64)))) -> (pair i64 (list (list f64)))
+  (if (null imgs)
+    (cons 0 (reverse acc))
+    (let* ((s (ad/meta32 (sub pkg 0 1152) 96)) (c (car imgs)) (w (if (fx= (car c) 0) s (car c))) (h (if (fx= (cadr c) 0) s (cadr c)))
+           (stride (fx+ (fx* 3 w) (at-i c 2))) (e (rv/ref-image-embed pkg (det-rgb w h stride (at-i c 3)) w h stride)))
+      (if (fx= (car e) 0) (ref-set pkg (cdr imgs) (cons (cdr e) acc)) (cons (car e) nil)))))
+
+;; Little-endian bytes of binary32 values.
+(def- f32-bytes ((xs (list f64))) -> str (words->bytes (bits-of xs nil)))
+
+;; Bit patterns of binary32 values.
+(def- bits-of ((xs (list f64)) (acc (list i64))) -> (list i64) (if (null xs) (reverse acc) (bits-of (cdr xs) (cons (rn/f32-bits (car xs)) acc))))
+
+;; 16-digit hex XXH64 of bytes (vision_harness.c ampk_xxh64).
+(def- xxh-hex ((b str)) -> str
+  (let* ((d (bytes-xxh64 b 0 (len b) 0)) (lo (mod d 4294967296)))
+    (cat (hexn (/ (- d lo) 4294967296) 8 nil) (hexn lo 8 nil))))
+
+;; 16-digit hex FNV-1a-style hash over u32 words (vision_harness.c fnv_bits): h = (h ^ w) * 1099511628211 mod 2^64,
+;; computed on 32-bit halves (the prime is 2^40 + 435).
+(def- fnv-hex ((ws (list i64))) -> str (fnv-loop ws 3421674724 2216829733))
+
+;; Loop of fnv-hex over (hi, lo) halves.
+(def- fnv-loop ((ws (list i64)) (hi i64) (lo i64)) -> str
+  (if (null ws)
+    (cat (hexn hi 8 nil) (hexn lo 8 nil))
+    (let* ((x (fxxor lo (car ws))) (m (fx* x 435)))
+      (fnv-loop (cdr ws) (fxand (fx+ (fx+ (fx* hi 435) (fxshr m 32)) (fx* x 256)) 4294967295) (fxand m 4294967295)))))
+
+;; Reference signatures of a package: (sig xa fa) or nil on failure.
+(def- ref-sigs ((pkg str)) -> (? (list str))
+  (let ((r (ref-set pkg (img-set) nil)))
+    (if (not (fx= (car r) 0))
+      nil
+      (list (xxh-hex (bytes-concat (map-bytes (cdr r) nil))) (xxh-hex (f32-bytes (car (cdr r)))) (fnv-hex (bits-of (car (cdr r)) nil))))))
+
+;; Embedding bytes of each row.
+(def- map-bytes ((rs (list (list f64))) (acc (list str))) -> (list str) (if (null rs) (reverse acc) (map-bytes (cdr rs) (cons (f32-bytes (car rs)) acc))))
+
+;; Patch the first PATCH_EMBED weight of a package to NaN and recompute the header XXH64.
+(def- nan-fault ((pkg str)) -> str
+  (let* ((p (sub pkg 0 1152)) (wi (ad/kind-index p 3 0 (ad/u32 p 12))) (ti (ad/kind-index p 2 0 (ad/u32 p 12)))
+         (woff (ad/u64-at p (ad/slot-off wi 8))) (toff (ad/u64-at p (ad/slot-off ti 8)))
+         (q0 (fx+ woff (ad/u64-at pkg (fx+ toff (fx+ 16 32)))))
+         (f (bytes-patch-u32 (bytes-patch-u32 (bytes-patch-u32 pkg q0 2143289344) 56 0) 60 0))
+         (h (bytes-xxh64 f 0 (len f) 0)) (lo (mod h 4294967296)))
+    (bytes-patch-u32 (bytes-patch-u32 f 56 lo) 60 (/ (- h lo) 4294967296))))
+
+;; Pack the synthetic towers and every fixture into dir: (ok . (message . packages)) with the packages as
+;; (name . bytes), plus the two safetensors sources.
+(def- build-fixtures ((dir str)) -> (pair bool (pair str (list (pair str str)))) !fs
+  (let* ((sf (pv/build-synth-vision-safetensors (sig-cfg) "F32" 11))
+         (cf (pv/build-synth-vision-safetensors (clip-cfg) "F16" 13))
+         (ps0 (list (cons "sig_f16" (pack-st 7 sf 2 1 0)) (cons "sig_q8l0" (pack-st 7 sf 2 8 0)) (cons "sig_q8l1" (pack-st 7 sf 2 8 1))
+                    (cons "sig_q8l2" (pack-st 7 sf 2 8 2)) (cons "clip_f16" (pack-st 8 cf 2 1 0)) (cons "clip_q8l0" (pack-st 8 cf 2 8 0))
+                    (cons "clip_q8l1" (pack-st 8 cf 2 8 1)) (cons "clip_q8l2" (pack-st 8 cf 2 8 2))))
+         (bad (first-failed ps0))
+         (vr (ps/build-synth-vad-ggml 16 16 16 16 16 16 1 t))
+         (vm (cdr (cdr (gm/ggml-parse-vad vr))))
+         (vp (if (null vm) (cons nil "VAD parse failed") (ps/pack-ggml-vad vm (gm/ggml-buf-reader vr) 1))))
+    (cond
+      ((not (null bad)) (cons nil (cons bad nil)))
+      ((not (car vp)) (cons nil (cons (cdr vp) nil)))
+      (t (let ((pkgs (append (ok-pkgs ps0 nil) (list (cons "vad" (cdr vp)) (cons "sig_fault" (nan-fault (cdr (cdr (car ps0)))))
+                                                       (cons "src_sig" sf) (cons "src_clip" cf)))))
+           (write-all dir pkgs)
+           (cons t (cons "" pkgs)))))))
+
+;; The first failed pack as "name: message", or nil.
+(def- first-failed ((ps0 (list (pair str (pair bool str))))) -> (? str)
+  (cond ((null ps0) nil) ((not (car (cdr (car ps0)))) (cat (car (car ps0)) (cat ": " (cdr (cdr (car ps0)))))) (t (first-failed (cdr ps0)))))
+
+;; (name . bytes) of packed packages.
+(def- ok-pkgs ((ps0 (list (pair str (pair bool str)))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null ps0) (reverse acc) (ok-pkgs (cdr ps0) (cons (cons (car (car ps0)) (cdr (cdr (car ps0)))) acc))))
+
+;; Write every fixture as dir/vis_<name>.ampk (sources as .safetensors).
+(def- write-all ((dir str) (ps0 (list (pair str str)))) -> i64 !fs
+  (if (null ps0)
+    0
+    (let ((nm (car (car ps0))))
+      (write-file (cat dir (cat "/vis_" (cat nm (if (s/starts-with nm "src_") ".safetensors" ".ampk")))) (cdr (car ps0)))
+      (write-all dir (cdr ps0)))))
+
+;; Bytes of a named fixture.
+(def- pkg-of ((ps0 (list (pair str str))) (nm str)) -> str
+  (cond ((null ps0) "") ((equal (car (car ps0)) nm) (cdr (car ps0))) (t (pkg-of (cdr ps0) nm))))
+
+;; Fixture path.
+(def- fx ((dir str) (nm str)) -> str (cat dir (cat "/vis_" (cat nm ".ampk"))))
+
+;; ---- Native builds and runners ----
+
+;; Hosted runtime C sources (text + speech + vision).
+(def- hosted-c-srcs () -> (list str)
+  (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+        "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
+        "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
+        "ext/ml_mobile/ampk_ffi.c" "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
+
+;; Linux --wrap flags of the zero-allocation hot-interval interposer.
+(def- wrap-ld-flags () -> (list str)
+  (list "-DAMPK_HAVE_INTERPOSE" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
+        "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap" "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
+
+;; Build the hosted vision_harness with cc, opt and extra flags: (ok . path).
+(def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (dir str) (tag str)) -> (pair bool str) (!io !fs-ro !exec)
+  (let* ((bin (cat dir (cat "/vision_" tag))) (fenv (cat dir (cat "/vfenv_" (cat tag ".o"))))
+         (dp (cat dir (cat "/vdp_" (cat tag ".o")))) (i8 (cat dir (cat "/vi8_" (cat tag ".o"))))
+         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
+         (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv))) ""))
+         (c1 (if (fx= (at c0 0) 0)
+               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra (list "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp)))))) "")
+               c0))
+         (c2 (if (fx= (at c1 0) 0)
+               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
+               c1))
+         (srcs (append (hosted-c-srcs) (cons (input-of "harness") (if with-wrap (list (input-of "interpose")) nil))))
+         (lflags (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1") (if with-wrap (wrap-ld-flags) nil)))
+         (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cc (append base (append lflags (append srcs (list dp i8 fenv "-pthread" "-o" bin))))) "") c2)))
+    (if (fx= (at c3 0) 0) (cons t bin) (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c3 2))))) (cons nil "")))))
+
+;; The token after key= in text ("" when absent).
+(def- field ((txt str) (key str)) -> str
+  (let ((i (string-find txt key 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((b (fx+ i (len key))) (sp (string-find txt " " b)) (nl (string-find txt "\n" b))
+             (e (cond ((and (fx>= sp 0) (fx>= nl 0)) (if (fx< sp nl) sp nl)) ((fx>= sp 0) sp) ((fx>= nl 0) nl) (t (len txt)))))
+        (sub txt b e)))))
+
+;; Run argv expecting exit 0 and a [PASS] line: (ok . stdout).
+(def- run-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]") (not (s/contains (at r 1) "[FAIL]")))
+      (cons t (s/trim (at r 1)))
+      (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))))) (cons nil "")))))
+
+;; Run argv and require field key= to equal want: failures (0 or 1).
+(def- check-field ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
+  (let ((r (run-pass label argv)))
+    (cond ((not (car r)) 1)
+          ((and (fx> (len want) 0) (equal (field (cdr r) key) want)) 0)
+          (t (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat (field (cdr r) key) (cat " != " want))))))) 1)))))
+
+;; Diff-ops under every hosted build: failures.
+(def- run-diff ((dir str) (bins (list str))) -> i64 (!io !exec)
+  (let ((rs (diff-loop (cat dir "/vision_diff.txt") bins nil)))
+    (if (all-ok rs)
+      (progn (print (cdr (car rs))) 0)
+      1)))
+
+;; Run diff-ops on each binary.
+(def- diff-loop ((dv str) (bins (list str)) (acc (list (pair bool str)))) -> (list (pair bool str)) (!io !exec)
+  (if (null bins) (reverse acc) (diff-loop dv (cdr bins) (cons (run-pass (cat "vision diff-ops " (car bins)) (list (car bins) "diff-ops" dv)) acc))))
+
+;; Every result ok.
+(def- all-ok ((rs (list (pair bool str)))) -> bool (cond ((null rs) t) ((car (car rs)) (all-ok (cdr rs))) (t nil)))
+
+;; E2E of one package on every build and thread count against the expected signature: failures.
+(def- e2e-pkg ((dir str) (nm str) (want str) (bin str) (ubin str) (gbin (? str)) (other str)) -> i64 (!io !exec)
+  (let ((p (fx dir nm)))
+    (fx+ (check-field (cat "vision-e2e " (cat nm " t1")) (list bin "vision-e2e" p "1" other) "sig=" want)
+         (fx+ (check-field (cat "vision-e2e " (cat nm " t2")) (list bin "vision-e2e" p "2") "sig=" want)
+              (fx+ (check-field (cat "vision-e2e " (cat nm " t4")) (list bin "vision-e2e" p "4") "sig=" want)
+                   (fx+ (check-field (cat "vision-e2e " (cat nm " ubsan")) (list ubin "vision-e2e" p "2") "sig=" want)
+                        (if (null gbin) 0 (check-field (cat "vision-e2e " (cat nm " gcc")) (list gbin "vision-e2e" p "2") "sig=" want))))))))
+
+;; The C signature (sig, xa, fa, hot allocs, fe, ff) of a package on bin with 1 thread, or nil.
+(def- c-sigs ((bin str) (p str)) -> (? (list str)) (!io !exec)
+  (let ((r (run-pass (cat "vision-e2e " p) (list bin "vision-e2e" p "1"))))
+    (if (car r)
+      (list (field (cdr r) "sig=") (field (cdr r) "xa=") (field (cdr r) "fa=") (field (cdr r) "hot_allocs=") (field (cdr r) "fe=") (field (cdr r) "ff="))
+      nil)))
+
+;; Synthetic E2E matrix: reference equality on F16 and Q8_0 layout 0 towers, layout parity, threads, builds, hot
+;; allocations and the NaN-fault path. Returns (failures . (sig-sigs . clip-sigs)): sig_f16's (sig fa fe) and the
+;; Q8_0 CLIP tower's (sig xa fa fe ff) for the cross-target checks.
+(def- run-e2e-matrix ((dir str) (pk (list (pair str str))) (bin str) (ubin str) (gbin (? str)) (is-linux bool) (full bool) (cl str))
+  -> (pair i64 (pair (list str) (list str))) (!io !fs-ro !exec)
+  (let* ((rsf (ref-sigs (pkg-of pk "sig_f16"))) (rsq (ref-sigs (pkg-of pk "sig_q8l0")))
+         (rcf (ref-sigs (pkg-of pk "clip_f16"))) (rcq (ref-sigs (pkg-of pk "clip_q8l0")))
+         (csf (c-sigs bin (fx dir "sig_f16"))) (csq (c-sigs bin (fx dir "sig_q8l0")))
+         (ccf (c-sigs bin (fx dir "clip_f16"))) (ccq (c-sigs bin (fx dir "clip_q8l0"))))
+    (if (or (null rsf) (null rsq) (null rcf) (null rcq) (null csf) (null csq) (null ccf) (null ccq))
+      (progn (print-err "[FAIL] vision E2E: a reference or C embedding failed") (cons 1 (cons nil nil)))
+      (let* ((ref-ok (and (equal (car rsf) (car csf)) (equal (car rsq) (car csq)) (equal (car rcf) (car ccf)) (equal (car rcq) (car ccq))))
+             (_r (if ref-ok nil (print-err (cat "[FAIL] vision E2E C != ref_vision: " (string-join (list (car rsf) (car csf) (car rsq) (car csq) (car rcf) (car ccf) (car rcq) (car ccq)) " ")))))
+             (hot-ok (or (not is-linux) (all-zero (list (at-s csf 3) (at-s csq 3) (at-s ccf 3) (at-s ccq 3)))))
+             (_h (if hot-ok nil (print-err "[FAIL] vision hot interval: ampk_image_embed allocated")))
+             (f1 (fx+ (e2e-pkg dir "sig_f16" (car csf) bin ubin gbin (fx dir "vad")) (e2e-pkg dir "clip_f16" (car ccf) bin ubin gbin (fx dir "vad"))))
+             (f2 (fx+ (fx+ (e2e-pkg dir "sig_q8l0" (car csq) bin ubin gbin (fx dir "vad")) (e2e-pkg dir "sig_q8l1" (car csq) bin ubin gbin (fx dir "vad")))
+                      (fx+ (e2e-pkg dir "sig_q8l2" (car csq) bin ubin gbin (fx dir "vad"))
+                           (fx+ (e2e-pkg dir "clip_q8l0" (car ccq) bin ubin gbin (fx dir "vad"))
+                                (fx+ (e2e-pkg dir "clip_q8l1" (car ccq) bin ubin gbin (fx dir "vad")) (e2e-pkg dir "clip_q8l2" (car ccq) bin ubin gbin (fx dir "vad")))))))
+             (ff (if (car (run-pass "vision-fault" (list bin "vision-fault" (fx dir "sig_fault") (fx dir "sig_f16")))) 0 1))
+             (fo (if full (run-opt-levels cl dir (car csf) (car ccq)) 0))
+             (tot (fx+ (fx+ (if ref-ok 0 1) (if hot-ok 0 1)) (fx+ (fx+ f1 f2) (fx+ ff fo)))))
+        (if (fx= tot 0)
+          (print (cat "[PASS] vision E2E parity: SigLIP (" (cat (car csf) (cat ") and CLIP (" (cat (car ccf)
+                      (cat ") F16 and Q8_0 embeddings equal ref_vision.aln bit for bit; Q8_0 layouts 0/1/2 agree; threads 1/2/4, Clang/GCC/UBSan"
+                           (cat (if full ", -O0/-O3/-Os" "") (cat "; argument errors, UNSUPPORTED on VAD, NaN-weight NONFINITE handling"
+                                                                 (if is-linux ", 0 hot allocs" "")))))))))
+          nil)
+        (cons tot (cons (list (car csf) (at-s csf 2) (at-s csf 4)) (list (car ccq) (at-s ccq 1) (at-s ccq 2) (at-s ccq 4) (at-s ccq 5))))))))
+
+;; Element i of a string list.
+(def- at-s ((xs (list str)) (i i64)) -> str (if (fx<= i 0) (car xs) (at-s (cdr xs) (fx- i 1))))
+
+;; Every string is "0".
+(def- all-zero ((xs (list str))) -> bool (cond ((null xs) t) ((equal (car xs) "0") (all-zero (cdr xs))) (t nil)))
+
+;; --full opt-level parity (-O0, -O3, -Os).
+(def- run-opt-levels ((cl str) (dir str) (ssig str) (csig str)) -> i64 (!io !fs-ro !exec)
+  (let ((b0 (build-hosted cl "-O0" nil nil dir "o0")) (b3 (build-hosted cl "-O3" nil nil dir "o3")) (bs (build-hosted cl "-Os" nil nil dir "os")))
+    (if (and (car b0) (car b3) (car bs))
+      (fx+ (check-field "vision -O0" (list (cdr b0) "vision-e2e" (fx dir "sig_f16") "2") "sig=" ssig)
+           (fx+ (check-field "vision -O3" (list (cdr b3) "vision-e2e" (fx dir "clip_q8l1") "2") "sig=" csig)
+                (check-field "vision -Os" (list (cdr bs) "vision-e2e" (fx dir "sig_f16") "2") "sig=" ssig)))
+      1)))
+
+;; ---- AArch64, WebAssembly, FFI and JNI ----
+
+;; Build and run the freestanding AArch64 vision harness on every tier: failures plus skip marks.
+(def- run-a64 ((dir str) (ssig str) (csig str)) -> i64 (!io !fs-ro !exec)
+  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+    (cond
+      ((null cl) (tc/skip "vision AArch64 E2E parity: clang not found"))
+      ((null lld) (tc/skip "vision AArch64 E2E parity: ld.lld not found (set LLD)"))
+      ((null qemu) (tc/skip "vision AArch64 E2E parity: qemu-aarch64 not found"))
+      (t (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-fno-stack-protector"))
+                (bin (cat dir "/vision_a64")) (fenv (cat dir "/va64_fenv.o")) (dp (cat dir "/va64_dp.o")) (i8 (cat dir "/va64_i8.o"))
+                (c0 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
+                (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
+                (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
+                (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+                            "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
+                            "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_whisper.c" (input-of "harness") (input-of "nolibc")))
+                (c3 (if (fx= (at c2 0) 0)
+                      (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-DAMPK_VISION_A64_FREESTANDING" "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"
+                                                                                      "-Itests/ml_mobile" "-nostdlib" "-static" (cat "--ld-path=" lld))
+                                                    (append srcs (list dp i8 fenv "-o" bin))))) "")
+                      c2)))
+           (if (not (fx= (at c3 0) 0))
+             (progn (print-err (cat "[FAIL] vision AArch64 build: " (at c3 2))) 1)
+             (let ((f (fx+ (a64-tiers qemu bin (fx dir "sig_f16") (list "scalar" "neon" "dotprod" "i8mm") ssig)
+                           (a64-tiers qemu bin (fx dir "clip_q8l1") (list "scalar" "neon" "dotprod" "i8mm") csig))))
+               (if (fx= f 0) (print "[PASS] vision AArch64 E2E parity: scalar, neon, dotprod and i8mm bit-exact with x86-64 on SigLIP F16 and CLIP Q8_0 layout 1") nil)
+               f)))))))
+
+;; Run the AArch64 binary on each tier.
+(def- a64-tiers ((qemu str) (bin str) (pkg str) (tiers (list str)) (want str)) -> i64 (!io !exec)
+  (if (null tiers)
+    0
+    (fx+ (check-field (cat "a64 vision " (car tiers)) (list qemu "-cpu" "max" bin pkg (car tiers)) "sig=" want) (a64-tiers qemu bin pkg (cdr tiers) want))))
+
+;; Compile wasm32 units (src . flags) into objects with prefix: (objs . error result or nil).
+(def- wasm-objs ((cl str) (us (list (pair str (list str)))) (dir str) (pfx str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
+  (if (null us)
+    (cons (reverse acc) nil)
+    (let* ((src (car (car us))) (o (cat dir (cat "/" (cat pfx (cat (sh/basename src) ".o")))))
+           (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-msimd128")
+                                                                      (append (cdr (car us)) (list "-c" src "-o" o))))) "")))
+      (if (fx= (at c 0) 0) (wasm-objs cl (cdr us) dir pfx (cons o acc)) (cons nil c)))))
+
+;; Wasm text-profile units with their optimization flags and extra defines.
+(def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
+  (list (cons "ext/ml_mobile/ampk_tier_scalar.c" (list "-O2")) (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-O2"))
+        (cons "ext/ml_mobile/ampk_tiers.c" (cons "-O2" defs)) (cons "ext/ml_mobile/ampk_cpu.c" (cons "-O2" defs))
+        (cons "ext/ml_mobile/ampk_ops_text.c" (list "-O2")) (cons "ext/ml_mobile/ampk_fenv.c" (list "-O2"))
+        (cons "ext/ml_mobile/ampk_validate.c" (list "-Os")) (cons "ext/ml_mobile/ampk_plan.c" (list "-Os"))
+        (cons "ext/ml_mobile/ampk_plan_ops.c" (list "-Os")) (cons "ext/ml_mobile/ampk_sample.c" (list "-Os"))
+        (cons "ext/ml_mobile/ampk_tok.c" (list "-Os")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Os"))))
+
+;; Exports of every wasm module (text set plus image embedding when vision is linked).
+(def- wasm-exports ((vision bool)) -> (list str)
+  (append (list "--no-entry" "--strip-all" "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage" "--export=ampk_wasm_image_ingress"
+                "--export=ampk_wasm_open_write" "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
+                "--export=ampk_wasm_initial_extent" "--export=ampk_wasm_retained_bytes" "--export=ampk_wasm_ctl_buf"
+                "--export=ampk_wasm_budget_prefix" "--export=ampk_budget" "--export=ampk_open_reader" "--export=ampk_close"
+                "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode" "--export=ampk_reset"
+                "--export=ampk_logits" "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash")
+          (if vision (list "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset" "--export=ampk_image_embed") nil)))
+
+;; Link a wasm module: byte size or -1.
+(def- wasm-link ((wld str) (objs (list str)) (vision bool) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
+  (let ((l (sh/exec-cmd (cons wld (append (wasm-exports vision) (append extra (append (list "-o" out) objs)))) "")))
+    (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) (progn (print-err (cat "[FAIL] vision wasm link " (cat out (cat ": " (at l 2))))) -1))))
+
+;; Build the four wasm modules (full simd128, full relaxed, full WASI, text) and check the weak/strong pruning: the
+;; text module links 0 bytes of a lazily offered ampk_ops_vision.o (--start-lib), while the full ampk_run.o pulls it:
+;; (paths . failures) with paths (simd relaxed wasi text).
+(def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs-ro !exec)
+  (let* ((full-defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
+         (base (wasm-objs cl (wasm-text-units nil) dir "wt_" nil))
+         (run-t (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os"))) dir "wt_" nil))
+         (run-f (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (cons "-Os" full-defs))) dir "wf_" nil))
+         (sv (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_speech.c" (list "-O2")) (cons "ext/ml_mobile/ampk_whisper.c" (list "-Os"))
+                                 (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-O2"))) dir "wf_" nil))
+         (rel (wasm-objs cl (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-O2" "-mrelaxed-simd"))
+                                  (cons "ext/ml_mobile/ampk_tiers.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))
+                                  (cons "ext/ml_mobile/ampk_cpu.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil))
+         (wasi (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Os" "-DAMPK_WASI"))) dir "ww_" nil)))
+    (if (or (not (null (cdr base))) (not (null (cdr run-t))) (not (null (cdr run-f))) (not (null (cdr sv))) (not (null (cdr rel))) (not (null (cdr wasi))))
+      (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
+      (let* ((bo (car base)) (full (append bo (append (car run-f) (car sv))))
+             (vobj (car (reverse (car sv)))) (sp-objs (reverse (cdr (reverse (car sv)))))
+             (rel-objs (append (car rel) (append (drop-tiers bo) (append (car run-f) (car sv)))))
+             (p-s (cat dir "/ampk_full_simd128.wasm")) (p-r (cat dir "/ampk_full_relaxed.wasm"))
+             (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm"))
+             (z1 (wasm-link wld full t nil p-s)) (z2 (wasm-link wld rel-objs t nil p-r))
+             (z3 (wasm-link wld (append full (car wasi)) t (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8") p-w))
+             (zt (wasm-link wld (append bo (car run-t)) nil nil p-t))
+             (zta (wasm-link wld (append bo (append (car run-t) (list "--start-lib" vobj "--end-lib"))) nil nil (cat dir "/ampk_text_lazy.wasm")))
+             (zfl (wasm-link wld (append bo (append (car run-f) (append sp-objs (list "--start-lib" vobj "--end-lib"))))
+                             t nil (cat dir "/ampk_full_lazy.wasm")))
+             (prune-ok (and (fx> zt 0) (fx= zta zt) (fx= zfl z1) (fx> z1 zt))))
+        (if prune-ok
+          (print (cat "[PASS] vision weak/strong pruning: the text module links 0 bytes of ampk_ops_vision.c (" (cat (str zt)
+                      (cat " B with and without it offered lazily) while the full ampk_run.o pulls it (" (cat (str z1) " B)")))))
+          (print-err (cat "[FAIL] vision weak/strong pruning: text " (cat (str zt) (cat " B, text+lazy vision " (cat (str zta)
+                     (cat " B, full " (cat (str z1) (cat " B, full lazy " (cat (str zfl) " B"))))))))))
+        (cons (list p-s p-r p-w p-t) (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0)) 0 1) (if prune-ok 0 1)))))))
+
+;; Objects other than the simd128 tier table and CPU probe (replaced by their relaxed builds).
+(def- drop-tiers ((os (list str))) -> (list str)
+  (cond ((null os) nil)
+        ((or (s/ends-with (car os) "ampk_tiers.c.o") (s/ends-with (car os) "ampk_cpu.c.o")) (drop-tiers (cdr os)))
+        (t (cons (car os) (drop-tiers (cdr os))))))
+
+;; Node/Bun driver: browser loader imageEmbed on simd128 and relaxed modules, WASI fd ingress on the WASI module,
+;; UNSUPPORTED from a text-only module and from a non-vision model, and 0 memory.grow after open.
+(def- wasm-driver-js () -> str
+  (bytes-concat
+    (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
+          "const req = createRequire(import.meta.url);\n"
+          "const [ld, simdP, relP, wasiP, textP, sigP, clipP, vadP, sigFa, clipFa, sigFe, clipFe, clipFf] = process.argv.slice(2);\n"
+          "const A = req(path.resolve(ld)); const rd = (p) => new Uint8Array(fs.readFileSync(p));\n"
+          "const CEIL = 256 * 1024 * 1024;\n"
+          "function fail(m) { console.error('[FAIL] wasm_vision: ' + m); process.exit(1); }\n"
+          "function detRgb(w, h, stride, seed) { const u = new Uint8Array(h * stride); let s = seed >>> 0;\n"
+          "  for (let y = 0; y < h; y++) for (let x = 0; x < stride; x++) { if (x < 3 * w) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; u[y * stride + x] = s >>> 24; } else u[y * stride + x] = 0xee; }\n"
+          "  return u; }\n"
+          "function fnv(f32) { const u = new Uint32Array(f32.buffer, f32.byteOffset, f32.length); let h = 14695981039346656037n;\n"
+          "  for (let i = 0; i < u.length; i++) h = ((h ^ BigInt(u[i])) * 1099511628211n) & ((1n << 64n) - 1n); return h.toString(16).padStart(16, '0'); }\n"
+          "const imgA = detRgb(97, 61, 296, 1);\n"
+          "const imgE = detRgb(2048, 2048, 6147, 5);\n"
+          "async function browser(bytes, tier) { const rt = await A.instantiate({ [tier]: bytes, simd128: bytes }, { forceModule: tier, memoryCeiling: CEIL });\n"
+          "  for (const [p, want, wantE] of [[sigP, sigFa, sigFe], [clipP, clipFa, clipFe]]) { await rt.open(rd(p), { memoryCeiling: CEIL }); const m0 = rt.memoryBytes();\n"
+          "    const e1 = rt.imageEmbed(imgA, 97, 61, 296); const e2 = rt.imageEmbed(imgA, 97, 61, 296);\n"
+          "    if (fnv(e1) !== want || fnv(e2) !== want) fail(tier + ' parity ' + fnv(e1) + ' != ' + want);\n"
+          "    const eE = rt.imageEmbed(imgE, 2048, 2048, 6147); if (fnv(eE) !== wantE) fail(tier + ' 2048x2048 parity ' + fnv(eE) + ' != ' + wantE);\n"
+          "    let bigOk = false; try { rt.imageEmbed(new Uint8Array(3 * 2049), 2049, 1, 6147); } catch (e) { bigOk = e.code === 1; } if (!bigOk) fail('input above max_input must fail ARG');\n"
+          "    let argOk = false; try { rt.imageEmbed(imgA, 97, 61, 290); } catch (e) { argOk = e.code === 1; } if (!argOk) fail('short stride must fail ARG');\n"
+          "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow after open'); rt.close(); }\n"
+          "  await rt.open(rd(vadP), { memoryCeiling: CEIL }); let u = false; try { rt.imageEmbed(imgA, 97, 61, 296); } catch (e) { u = e.code === 4; }\n"
+          "  if (!u) fail('non-vision model must fail UNSUPPORTED'); rt.close(); }\n"
+          "await browser(rd(simdP), 'simd128');\n"
+          "let relMsg = 'relaxed skipped (engine lacks relaxed SIMD)';\n"
+          "if (A.detectWasmTier() === 'relaxed') { await browser(rd(relP), 'relaxed'); relMsg = 'relaxed'; } else console.log('[SKIP] wasm_vision relaxed: engine lacks WebAssembly relaxed SIMD');\n"
+          "{ const rt = await A.instantiate({ simd128: rd(textP) }, { forceModule: 'simd128', memoryCeiling: CEIL }); await rt.open(rd(sigP), { memoryCeiling: CEIL });\n"
+          "  let u = false; try { rt.imageEmbed(imgA, 97, 61, 296); } catch (e) { u = e.code === 4; } if (!u) fail('text-only module must fail UNSUPPORTED'); rt.close(); }\n"
+          "{ const fds = new Map(); let mem = null;\n"
+          "  const imp = { wasi_snapshot_preview1: {\n"
+          "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b, 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32, BigInt(d.length), true); return 0; },\n"
+          "    fd_pread: (fd, iov, n, off, np) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); let o = Number(off), tot = 0;\n"
+          "      for (let i = 0; i < n; i++) { const bp = dv.getUint32(iov + 8 * i, true), bl = dv.getUint32(iov + 8 * i + 4, true); const a = Math.max(0, Math.min(bl, d.length - o));\n"
+          "        if (a > 0) new Uint8Array(mem.buffer, bp, a).set(d.subarray(o, o + a)); o += a; tot += a; } dv.setUint32(np, tot, true); return 0; } } };\n"
+          "  const rt = await A.instantiate({ simd128: rd(wasiP) }, { forceModule: 'simd128', memoryCeiling: CEIL, imports: imp }); mem = rt.e.memory;\n"
+          "  const e = rt.e, ctl = rt._ctl, ep = ctl + 64, mp = ctl + 228; fds.set(3, rd(clipP));\n"
+          "  if (e.ampk_wasi_open_fd(3, rt._writeOpts({ maxInput: 4096 }, CEIL), mp, ep) !== 0) fail('WASI open: ' + rt._errMsg()); const m = rt._dv().getUint32(mp, true); const m0 = rt.memoryBytes();\n"
+          "  function rgbFile(src, w, h, st) { const f = new Uint8Array(16 + w * h * 3); f.set(new TextEncoder().encode('AMPKRGB8'), 0); new DataView(f.buffer).setUint32(8, w, true); new DataView(f.buffer).setUint32(12, h, true);\n"
+          "    for (let y = 0; y < h; y++) f.set(src.subarray(y * st, y * st + 3 * w), 16 + y * 3 * w); return f; }\n"
+          "  function wasiEmbed(fd, w, h) { const wp = ctl + 260, hp = ctl + 264; if (e.ampk_wasi_load_image_rgb8(fd, m, wp, hp, ep) !== 0) fail('WASI RGB8 load: ' + rt._errMsg());\n"
+          "    const cp = ctl + 268, ing = e.ampk_wasm_image_ingress(cp), op = ctl + 256, dp = ctl + 272;\n"
+          "    if (e.ampk_image_embed(m, ing, w * h * 3, w, h, 3 * w, op, dp, ep) !== 0) fail('WASI embed: ' + rt._errMsg());\n"
+          "    const dv = rt._dv(); return new Float32Array(e.memory.buffer, dv.getUint32(op, true), dv.getInt32(dp, true)).slice(); }\n"
+          "  fds.set(4, rgbFile(imgA, 97, 61, 296)); const emb = wasiEmbed(4, 97, 61);\n"
+          "  if (fnv(emb) !== clipFa) fail('WASI parity ' + fnv(emb) + ' != ' + clipFa);\n"
+          "  fds.set(5, rgbFile(detRgb(4096, 4096, 12288, 6), 4096, 4096, 12288)); const embF = wasiEmbed(5, 4096, 4096);\n"
+          "  if (fnv(embF) !== clipFf) fail('WASI 4096x4096 parity ' + fnv(embF) + ' != ' + clipFf);\n"
+          "  if (rt.memoryBytes() !== m0) fail('WASI memory.grow after open'); e.ampk_close(m); }\n"
+          "console.log('[PASS] wasm_vision simd128 + ' + relMsg + ' + wasi SigLIP/CLIP bit-exact (97x61, 2048x2048 default and 4096x4096 opt-in max_input), text-only and non-vision UNSUPPORTED, 0 memory.grow after open');\n")))
+
+;; Build the wasm modules and run the driver under Node and Bun: failures plus skip marks.
+(def- run-wasm ((dir str) (ss (list str)) (cs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cl (tc/find-wasm-clang dir)) (wld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+    (cond
+      ((null cl) (tc/skip "vision wasm32 E2E: no clang with wasm32 target (set WASM_CC)"))
+      ((null wld) (tc/skip "vision wasm32 E2E: wasm-ld not found (set WASM_LD)"))
+      (t (let* ((bw (build-wasm cl wld dir)) (ps0 (car bw)))
+           (if (null ps0)
+             (cdr bw)
+             (let* ((drv (cat dir "/wasm_vision_e2e.mjs")) (_ (write-file drv (wasm-driver-js)))
+                    (args (append (list drv (input-of "loader"))
+                                  (append ps0 (list (fx dir "sig_f16") (fx dir "clip_q8l1") (fx dir "vad") (at-s ss 1) (at-s cs 2)
+                                                    (at-s ss 2) (at-s cs 3) (at-s cs 4))))))
+               (if (and (null nd) (null bn))
+                 (fx+ (cdr bw) (tc/skip "vision wasm32 E2E: neither node nor bun found"))
+                 (fx+ (cdr bw) (fx+ (run-js "node" nd args) (run-js "bun" bn args)))))))))))
+
+;; Run the wasm driver under one engine, re-reporting its [SKIP] lines (one skip mark each) and its [PASS] line.
+(def- run-js ((name str) (eng (? str)) (args (list str))) -> i64 (!io !exec)
+  (if (null eng)
+    (tc/skip (cat "vision wasm32 E2E under " (cat name (cat ": " (cat name " not found")))))
+    (let ((r (run-pass (cat "vision wasm32 " name) (cons eng args))))
+      (if (car r) (report-js-lines name (s/split-lines (cdr r)) 0) 1))))
+
+;; Print the driver's lines: [SKIP] lines as vision skips, the [PASS] line under the engine name.
+(def- report-js-lines ((name str) (ls (list str)) (acc i64)) -> i64 !io
+  (cond ((null ls) acc)
+        ((s/starts-with (car ls) "[SKIP] ")
+         (report-js-lines name (cdr ls) (fx+ acc (tc/skip (cat "vision wasm32 under " (cat name (cat ": " (sub (car ls) 7 (len (car ls))))))))))
+        ((s/starts-with (car ls) "[PASS] ")
+         (progn (print (cat "[PASS] vision wasm32 E2E under " (cat name (cat ": " (sub (car ls) 7 (len (car ls))))))) (report-js-lines name (cdr ls) acc)))
+        (t (report-js-lines name (cdr ls) acc))))
+
+;; Build libampk.a and the native Alien rt_ffi_e2e, then drive rt-image-embed: failures plus skip marks.
+(def- run-ffi ((dir str) (clip-xa str)) -> i64 (!io !fs-ro !exec)
+  (let ((mk (sh/sys-which "make")))
+    (if (null mk)
+      (tc/skip "vision alien ffi e2e: make not found")
+      (let* ((arch (cat dir "/archive")) (mr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch) "ml-mobile-runtime") ""))
+             (bin (cat dir "/rt_ffi_vision"))
+             (al (if (fx= (at mr 0) 0)
+                   (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--file" (input-of "rt-e2e")
+                                      "--link-exe" bin "--link-lib" "ampk" "--link-dir" arch "--link-lib" "pthread") "")
+                   mr))
+             (rr (if (fx= (at al 0) 0) (sh/exec-cmd (list bin "--vision" (fx dir "clip_q8l1") (fx dir "vad")) "") al)))
+        (if (and (fx= (at rr 0) 0) (equal (field (at rr 1) "vision_xa=") clip-xa) (fx> (len (input-of "rt-mod")) 0))
+          (progn (print (cat "[PASS] vision alien ffi e2e: rt-image-embed matches C (" (cat (s/trim (at rr 1)) ")"))) 0)
+          (progn (print-err (cat "[FAIL] vision alien ffi e2e: " (cat (at rr 1) (at rr 2)))) 1))))))
+
+;; ---- Entry point ----
+
+;; Run every pure check: failures.
+(def- run-pure-checks ((pk (list (pair str str)))) -> i64 !io
+  (fx+ (fx+ (check-safetensors) (check-q8-golden))
+       (fx+ (fx+ (check-resize) (check-real-inventory))
+            (check-packer (pkg-of pk "src_sig") (pkg-of pk "src_clip") (pkg-of pk "sig_f16") (pkg-of pk "sig_q8l0")
+                          (pkg-of pk "clip_f16") (pkg-of pk "clip_q8l0")))))
+
+;; Hosted builds, differential ops, the E2E matrix and the cross-target checks: total (failures + skip marks).
+(def- run-native ((dir str) (pk (list (pair str str))) (full bool)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((is-linux (equal (car (tc/host-os-arch)) "Linux"))
+         (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
+         (gcc-raw (sh/sys-which "gcc"))
+         (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1) "clang"))) gcc-raw nil))
+         (cl (if (null cl-opt) "" cl-opt)))
+    (if (equal cl "")
+      (tc/skip "vision native checks: no C compiler")
+      (let* ((b-cl (build-hosted cl "-O2" nil is-linux dir "clang"))
+             (b-ub (build-hosted cl "-O2" (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil dir "ubsan"))
+             (b-gc (if (null gcc-opt) (cons nil "") (build-hosted gcc-opt "-O2" nil nil dir "gcc"))))
+        (if (or (not (car b-cl)) (not (car b-ub)) (and (not (null gcc-opt)) (not (car b-gc))))
+          1
+          (let* ((gbin (if (null gcc-opt) nil (cdr b-gc)))
+                 (fd (run-diff dir (append (list (cdr b-cl) (cdr b-ub)) (if (null gbin) nil (list gbin)))))
+                 (sk-g (if (null gcc-opt) (tc/skip "vision GCC-O2 parity: gcc not found") 0))
+                 (sk-a (if is-linux 0 (tc/skip "vision zero-alloc hot interval: GNU ld --wrap unavailable on this OS")))
+                 (me (run-e2e-matrix dir pk (cdr b-cl) (cdr b-ub) gbin is-linux full cl))
+                 (ss (car (cdr me))) (cs (cdr (cdr me))))
+            (if (or (null ss) (null cs))
+              (fx+ 1 (fx+ fd (car me)))
+              (fx+ (fx+ fd (fx+ sk-g sk-a)) (fx+ (car me) (fx+ (run-a64 dir (car ss) (car cs))
+                                                                  (fx+ (run-wasm dir ss cs) (run-ffi dir (at-s cs 1)))))))))))))
+
+;; Entry point (supports --emit DIR for tests/run_sanitizers_test.aln, --fast DIR, --full DIR).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (emit-only (and (pairp args) (equal (car args) "--emit")))
+         (full (and (pairp args) (equal (car args) "--full")))
+         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
+         (dir0 (if (null rest) "/tmp/ampk-vision" (car rest)))
+         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
+         (_mk (sh/mkdir-p dir))
+         (nv (emit-diff-vectors (cat dir "/vision_diff.txt")))
+         (bf (build-fixtures dir)))
+    (cond
+      ((not (car bf)) (progn (print-err (cat "[FAIL] vision fixtures: " (car (cdr bf)))) 1))
+      (emit-only (progn (print (cat "[PASS] vision fixtures written (" (cat (str nv) " diff cases + synthetic SigLIP & CLIP packages)"))) 0))
+      (t (let* ((pk (cdr (cdr bf)))
+                (tot (fx+ (run-pure-checks pk) (run-native dir pk full)))
+                (fails (tc/fails-of tot)) (skips (tc/skips-of tot)))
+           (cond
+             ((fx> fails 0) (print-err (cat "[FAIL] vision: " (cat (str fails) " check(s) failed"))) 1)
+             ((fx> skips 0)
+              (print (cat "[PASS-WITH-SKIPS] vision: all executed reader, packer, differential, E2E, AArch64, Wasm and FFI checks passed ("
+                          (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
+             (t (print "[PASS] vision: all reader, packer, differential, E2E, AArch64, Wasm and FFI checks passed, 0 skipped") 0)))))))
