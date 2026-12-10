@@ -433,20 +433,21 @@
   (let* ((alien-bin (sh/path-join root "build/alien"))
          (asrc (sh/path-join wd "r1_acr_reject.aln"))
          (exe (sh/path-join wd "r1_acr_reject"))
-         (code (cat "(def worker () -> i64 (!actors !ffi !try)\n"
-                    "  (let ((r (xa-try (ffi-handle-new 1))))\n"
-                    "    (if (and (pairp r) (eq (car r) 'err)) 42 0)))\n"
-                    "(def main () -> i64 (!io !actors !ffi !try)\n"
+         (code (cat "(def worker ((me pid)) -> i64 (!actors !ffi)\n"
+                    "  (let ((h (ffi-handle-new 1))) (send me h) 0))\n"
+                    "(def main () -> i64 (!io !actors !ffi)\n"
                     "  (let* ((me (self))\n"
-                    "         (_ (spawn (lambda () (send me (worker)))))\n"
-                    "         (res (recv)))\n"
-                    "    (print (if (fx= res 42) \"[PASS] acr green-actor ffi-handle fail-closed\" \"FAIL\"))\n"
-                    "    (if (fx= res 42) 0 1)))\n")))
+                    "         (p (spawn worker (list me)))\n"
+                    "         (_m (monitor p))\n"
+                    "         (msg (recv))\n"
+                    "         (ok (and (pairp msg) (eq (car msg) 'down))))\n"
+                    "    (print (if ok \"[PASS] acr green-actor ffi-handle fail-closed\" \"FAIL\"))\n"
+                    "    (if ok 0 1)))\n")))
     (sh/write-atomic asrc code nil)
-    (let ((rc1 (sh/exec-cmd (list alien-bin "--acr" "-O1" "--file" asrc "--out" exe) "")))
+    (let ((rc1 (sh/exec-cmd (list alien-bin "--acr" "-O1" "--file" asrc "--bin" exe) "")))
       (if (not (fx= (at rc1 0) 0))
         (progn (print-err (cat "[FAIL] r1_acr_reject compile: " (at rc1 2))) 1)
-        (let ((rr (sh/exec-cmd (list exe) "")))
+        (let ((rr (sh/exec-cmd (list exe "--call" "main") "")))
           (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] acr green-actor"))
             (progn (print (s/rstrip-nl (at rr 1))) 0)
             (progn (print-err (cat "[FAIL] r1_acr_reject run: " (cat (at rr 1) (at rr 2)))) 1)))))))
