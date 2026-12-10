@@ -334,6 +334,10 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     cg->id = 0;
     cg->failed_capture = false;
     cg->engine_owned = false;
+    cg->emb_hist_handle = 0;
+    cg->emb_tstate_handle = 0;
+    cg->emb_hist_cap = 0;
+    cg->emb_hist_pushes = 0;
     cg->in_use = false;
     rt_cublaslt_reap_retired(st); /* rt_cublaslt.h: buffers of freed streams wait for the last graph. */
     return true;
@@ -346,12 +350,113 @@ static bool rt_streams_has_unjoined(const RtState *st);           /* rt_cuda_str
 static void rt_streams_rejoin_captured(RtState *st);              /* rt_cuda_streams.h */
 static bool rt_streams_cleanup_unjoined(RtState *st, CUstream s); /* rt_cuda_streams.h */
 
+/* Ensures the reusable auxiliary compute stream and fork/join events exist (outside capture). */
+static bool rt_cu_aux_ensure(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "aux stream requires physical CUDA");
+    }
+    if (st->cu.aux_stream && st->cu.aux_ev_fork && st->cu.aux_ev_join) return true;
+    if (st->cu.is_capturing) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CAPTURE", "prepare aux stream before CUDA Graph capture");
+    }
+    if (!st->cu.cuStreamCreate || !st->cu.cuEventCreate || !st->cu.cuEventRecord || !st->cu.cuStreamWaitEvent) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "CUDA stream/event driver symbols missing");
+    }
+    if (!st->cu.aux_stream && st->cu.cuStreamCreate(&st->cu.aux_stream, 1u /* CU_STREAM_NON_BLOCKING */) != CUDA_SUCCESS) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "cuStreamCreate(aux) failed");
+    }
+    if (!st->cu.aux_ev_fork && st->cu.cuEventCreate(&st->cu.aux_ev_fork, 2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "cuEventCreate(aux_fork) failed");
+    }
+    if (!st->cu.aux_ev_join && st->cu.cuEventCreate(&st->cu.aux_ev_join, 2u /* CU_EVENT_DISABLE_TIMING */) != CUDA_SUCCESS) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "cuEventCreate(aux_join) failed");
+    }
+    return true;
+}
+
+/* Rebinds classic cuBLAS to target stream when loaded so GEMMs follow aux stream switches. */
+static bool rt_cu_aux_rebind_cublas(RtState *st, CUstream target) {
+    if (st->cublas.loaded && st->cublas.handle && st->cublas.cublasSetStream_v2) {
+        return rt_cublas_set_stream(st, target) == CUBLAS_STATUS_SUCCESS;
+    }
+    return true;
+}
+
+/* Best-effort join and stream restoration on capture abort or teardown. */
+static void rt_cu_aux_force_join(RtState *st) {
+    if (!st || !st->cu.aux_forked) return;
+    if (st->cu.aux_stream && st->cu.aux_ev_join && st->cu.aux_saved_stream &&
+        st->cu.cuEventRecord && st->cu.cuStreamWaitEvent) {
+        (void)st->cu.cuEventRecord(st->cu.aux_ev_join, st->cu.aux_stream);
+        (void)st->cu.cuStreamWaitEvent(st->cu.aux_saved_stream, st->cu.aux_ev_join, 0u);
+    }
+    if (st->cu.aux_saved_stream) {
+        st->cu.stream = st->cu.aux_saved_stream;
+        (void)rt_cu_aux_rebind_cublas(st, st->cu.stream);
+    }
+    st->cu.aux_saved_stream = NULL;
+    st->cu.aux_forked = false;
+}
+
+/* Forks aux_stream from st->cu.stream (valid both eagerly and inside CUDA Graph capture). */
+static bool rt_cu_aux_fork(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    if (!rt_cu_aux_ensure(st, errcode, errbuf, errsz)) return false;
+    if (st->cu.aux_forked) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "aux stream is already forked");
+    }
+    if (rt_streams_get_active_sid(st) != 0) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                              "aux stream fork requires default stream (active_sid == 0)");
+    }
+    st->cu.aux_saved_stream = st->cu.stream;
+    if (st->cu.cuEventRecord(st->cu.aux_ev_fork, st->cu.aux_saved_stream) != CUDA_SUCCESS ||
+        st->cu.cuStreamWaitEvent(st->cu.aux_stream, st->cu.aux_ev_fork, 0u) != CUDA_SUCCESS) {
+        st->cu.aux_saved_stream = NULL;
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "aux stream fork event failed");
+    }
+    st->cu.aux_forked = true;
+    return true;
+}
+
+/* Selects main (which=0) or aux (which=1) stream while forked. */
+static bool rt_cu_aux_use(RtState *st, int which, char *errcode, char *errbuf, size_t errsz) {
+    if (!st || !st->cu.aux_forked || (which != 0 && which != 1)) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "aux stream not forked or invalid stream index");
+    }
+    CUstream target = (which == 1) ? st->cu.aux_stream : st->cu.aux_saved_stream;
+    if (!rt_cu_aux_rebind_cublas(st, target)) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "cublasSetStream_v2 failed during aux stream switch");
+    }
+    st->cu.stream = target;
+    return true;
+}
+
+/* Joins aux_stream back onto the origin stream and restores st->cu.stream. */
+static bool rt_cu_aux_join(RtState *st, char *errcode, char *errbuf, size_t errsz) {
+    if (!st || !st->cu.aux_forked) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "aux stream is not forked");
+    }
+    CUresult r1 = st->cu.cuEventRecord(st->cu.aux_ev_join, st->cu.aux_stream);
+    CUresult r2 = (r1 == CUDA_SUCCESS)
+                      ? st->cu.cuStreamWaitEvent(st->cu.aux_saved_stream, st->cu.aux_ev_join, 0u)
+                      : r1;
+    st->cu.stream = st->cu.aux_saved_stream;
+    bool blas_ok = rt_cu_aux_rebind_cublas(st, st->cu.stream);
+    st->cu.aux_saved_stream = NULL;
+    st->cu.aux_forked = false;
+    if (r2 != CUDA_SUCCESS || !blas_ok) {
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_CUDA", "aux stream join event or cuBLAS rebind failed");
+    }
+    return true;
+}
+
 /* Ends an in-progress capture without instantiating it (failed RPC mid-capture, client
  * disconnect), so the stream never stays wedged in capture mode. Joins any forked
  * side streams back to cap_origin_stream first so cuStreamEndCapture never fails with
  * CUDA_ERROR_STREAM_CAPTURE_UNJOINED (904) and poisons the session. */
 static bool rt_cgraph_abort_capture(RtState *st) {
     if (!st || !st->cu.is_capturing) return false;
+    rt_cu_aux_force_join(st);
     int gid = st->cu.capturing_gid;
     rt_streams_rejoin_captured(st);
     CUstream end_s = st->cu.cap_origin_stream ? st->cu.cap_origin_stream : st->cu.stream;
@@ -383,9 +488,16 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
         if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "CUDA Graphs require CUDA Driver API support");
     }
-    if (st->poisoned || st->cu.is_capturing) {
+    if (st->poisoned || st->cu.is_capturing || st->cu.aux_forked) {
         if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CUDA Graph capture unavailable in this state");
+    }
+    if (st->cu.aux_stream && st->cu.cuStreamSynchronize &&
+        st->cu.cuStreamSynchronize(st->cu.aux_stream) != CUDA_SUCCESS) {
+        if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
+        st->poisoned = true;
+        return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_SESSION_POISONED",
+                              "CUDA aux stream sync before graph capture failed");
     }
     int slot = 1;
     while (slot < RT_MAX_CGRAPHS && st->cgraphs[slot].in_use) ++slot;
@@ -469,6 +581,10 @@ static int rt_cgraph_end(RtState *st, char *errcode, char *errbuf, size_t errsz)
     RtCudaGraph *cg = &st->cgraphs[slot];
     int id = cg->id;
     bool failed = cg->failed_capture;
+    if (st->cu.aux_forked) {
+        rt_cu_aux_force_join(st);
+        failed = true;
+    }
     if (st->cu.cap_origin_stream &&
         (failed || st->cu.stream != st->cu.cap_origin_stream ||
          rt_streams_get_active_sid(st) != st->cu.cap_origin_sid ||
@@ -614,6 +730,22 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         return rt_dist_graph_run(st, slot, repeat, profile, NULL, NULL, errcode, errbuf, errsz);
     }
 
+    RtEmbHistSlot *eh_slot = NULL;
+    if (cg->emb_hist_pushes > 0) {
+        eh_slot = rt_emb_hist_find(st, cg->emb_hist_handle, true);
+        if (!eh_slot) {
+            return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM",
+                                  "CGRAPH_LAUNCH: lazy embedding history tracker table full");
+        }
+        int64_t add = (int64_t)cg->emb_hist_pushes * (int64_t)repeat;
+        if ((int64_t)eh_slot->rel_steps + add >= (int64_t)cg->emb_hist_cap) {
+            return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                                  "CGRAPH_LAUNCH: lazy embedding history full (EMB_HIST_FULL); call PT_EMB_LAZY_FLUSH");
+        }
+        eh_slot->tstate_handle = cg->emb_tstate_handle;
+        eh_slot->max_hist = cg->emb_hist_cap;
+    }
+
     if (do_sync) st->last_batch_ms = 0.0;
     bool use_ev = do_sync && profile && st->cu.has_batch_events && st->cu.cuEventRecord && st->cu.cuEventElapsedTime &&
                   st->cu.cuEventRecord(st->cu.ev_start, st->cu.stream) == CUDA_SUCCESS;
@@ -624,6 +756,7 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         CUresult r = launch(exec, stream);
         if (r != CUDA_SUCCESS) {
             st->cuda_launches += (uint64_t)it;
+            if (eh_slot) eh_slot->rel_steps += cg->emb_hist_pushes * it;
             st->poisoned = true;
             if (errcode) strcpy(errcode, "ERR_SESSION_POISONED");
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuGraphLaunch failed: %d", r);
@@ -631,6 +764,7 @@ static bool rt_cgraph_run(RtState *st, int id, bool do_sync, int repeat, bool pr
         }
     }
     st->cuda_launches += (uint64_t)repeat;
+    if (eh_slot) eh_slot->rel_steps += cg->emb_hist_pushes * repeat;
     st->comp_any_slot_epoch = st->comp_epoch ? st->comp_epoch : 1u;
     if (do_sync) {
         if (use_ev) use_ev = st->cu.cuEventRecord(st->cu.ev_stop, stream) == CUDA_SUCCESS;
@@ -694,6 +828,9 @@ static bool rt_cuda_copy_into(RtState *st, RtSlot *src, RtSlot *dst,
         if (errcode) strcpy(errcode, "ERR_CUDA");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "COPY_INTO failed: %d", r);
         return false;
+    }
+    if (!st->cu.is_capturing) {
+        rt_emb_hist_reset_handle(st, rt_slot_handle(st, dst), false);
     }
     return true;
 }

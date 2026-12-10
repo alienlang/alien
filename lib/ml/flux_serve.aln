@@ -406,9 +406,9 @@
   ;; Allocation specs for the transformer activations: (key dtype numel zero?).
   (def- mmdit-specs ((c FxConfig) (size i64)) -> (list any)
     (let* ((dm (fxconfig-dim c)) (nt (fxconfig-ntxt c)) (ni (sq (fx/ size 16))) (S (fx+ nt ni))
-           (hsd (fx* (fx* (fxconfig-heads c) S) 128)) (n (fx-steps)))
+           (n (fx-steps)))
       (list (list "X" "bf16" (fx* S dm)) (list "N" "bf16" (fx* S dm)) (list "Y" "bf16" (fx* S dm))
-            (list "QKV" "bf16" (fx* S (fx* 3 dm))) (list "Q" "bf16" hsd) (list "K" "bf16" hsd) (list "V" "bf16" hsd)
+            (list "QKV" "bf16" (fx* S (fx* 3 dm)))
             (list "CAT" "bf16" (fx* S (fx+ dm (fxconfig-mlp c)))) (list "LAT" "bf16" (fx* ni 64))
             (list "VEL" "bf16" (fx* ni 64)) (list "Z0" "bf16" (fx* ni 64)) (list "CTX" "bf16" (fx* nt dm))
             (list "PE" "bf16" (fx* nt (fxconfig-joint c))) (list "POOL" "bf16" (fxconfig-pooled c))
@@ -552,19 +552,23 @@
                         dm rows dm 0.000001))
       t))
 
-  ;; QK RMSNorm + RoPE of rows of a fused QKV buffer into Q/K/V (BHSD) at sequence offset s0.
+  ;; True when intra-graph dual-stream concurrency is safe (BF16 weights are read-only; W4 shares DQ scratch).
+  (def- dual-stream-p ((e FxEngine)) -> bool
+    (eq (fxmodel-mode (fxengine-model e)) 'bf16))
+
+  ;; In-place QK RMSNorm + RoPE directly on packed QKV rows (V is left untouched, zero BHSD scatter).
   (def- qkrope! ((sess rt/RtSession) (e FxEngine) (qkv str) (qw i64) (kw i64) (rows i64) (s0 i64)) -> bool
     (!io !net !try)
     (let ((c (fxengine-cfg e)))
-      (call! sess (list "FX_QKNORM_ROPE" qkv (fx* 3 (fxconfig-dim c)) qw kw (fxengine-buf e "COS") (fxengine-buf e "SIN")
-                        (fxengine-buf e "Q") (fxengine-buf e "K") (fxengine-buf e "V") rows (fxconfig-heads c)
+      (call! sess (list "FX_QKNORM_ROPE_INPLACE" qkv (fx* 3 (fxconfig-dim c)) qw kw
+                        (fxengine-buf e "COS") (fxengine-buf e "SIN") rows (fxconfig-heads c)
                         (fxengine-seq e) s0 0.000001))
       t))
 
-  ;; Joint FlashAttention-2 over the full sequence, fused directly to token-major CAT with row stride ldo.
+  ;; Joint FlashAttention-2 reading strided Q|K|V directly from QKV, writing token-major CAT with stride ldo.
   (def- attn! ((sess rt/RtSession) (e FxEngine) (ldo i64)) -> bool (!io !net !try)
-    (let ((H (fxconfig-heads (fxengine-cfg e))) (S (fxengine-seq e)))
-      (call! sess (list "FX_ATTN_TOK" (fxengine-buf e "Q") (fxengine-buf e "K") (fxengine-buf e "V")
+    (let* ((c (fxengine-cfg e)) (H (fxconfig-heads c)) (S (fxengine-seq e)) (ldqkv (fx* 3 (fxconfig-dim c))))
+      (call! sess (list "FX_ATTN_QKV" (fxengine-buf e "QKV") ldqkv
                         (fxengine-buf e "CAT") ldo H S "0.08838834764831845"))
       t))
 
@@ -573,40 +577,55 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Double-stream block d at step k (N holds the modulated txt rows then img rows on entry).
+  ;; In BF16 mode, the independent text branch runs concurrently on the auxiliary graph stream.
+  ;; After attn! writes CAT[0, S*dm), the tail CAT[S*dm, S*(dm+mlp)) is split cleanly into disjoint
+  ;; aux [S*dm, S*dm+nt*mlp) and main [S*dm+nt*mlp, S*(dm+mlp)) regions so iout/tout never race tff1/iff1.
   (def- double! ((sess rt/RtSession) (e FxEngine) (k i64) (d i64)) -> bool (!io !net !try)
     (let* ((c (fxengine-cfg e)) (dm (fxconfig-dim c)) (nt (fxconfig-ntxt c)) (ni (fxengine-nimg e))
-           (mlp (fxconfig-mlp c)) (p (cat "d" (str d) ".")) (w (wmap e)) (d3 (fx* 3 dm))
+           (S (fxengine-seq e)) (mlp (fxconfig-mlp c)) (p (cat "d" (str d) ".")) (w (wmap e)) (d3 (fx* 3 dm))
            (N (fxengine-buf e "N")) (Y (fxengine-buf e "Y")) (QKV (fxengine-buf e "QKV")) (cb (fxengine-buf e "CAT"))
-           (last (fx= d (fx- (fxconfig-layers c) 1))))
+           (tff (fx* S dm)) (iff (fx+ tff (fx* nt mlp)))
+           (last (fx= d (fx- (fxconfig-layers c) 1))) (par (dual-stream-p e)))
+      (if par (call! sess (list "FX_STREAM_FORK")) nil)
       (lin! sess e (cat p "iqkv") "bias" (po N (fx* nt dm)) dm (po QKV (fx* nt d3)) d3 ni d3 dm)
-      (lin! sess e (cat p "tqkv") "bias" (po N 0) dm (po QKV 0) d3 nt d3 dm)
       (qkrope! sess e (po QKV (fx* nt d3)) (hget w (cat p "nq")) (hget w (cat p "nk")) ni nt)
+      (if par (call! sess (list "FX_STREAM_USE" 1)) nil)
+      (lin! sess e (cat p "tqkv") "bias" (po N 0) dm (po QKV 0) d3 nt d3 dm)
       (qkrope! sess e (po QKV 0) (hget w (cat p "naq")) (hget w (cat p "nak")) nt 0)
+      (if par (call! sess (list "FX_STREAM_JOIN")) nil)
       (attn! sess e dm)
+      (if par (call! sess (list "FX_STREAM_FORK")) nil)
       (lin! sess e (cat p "iout") "bias" (po cb (fx* nt dm)) dm (po Y (fx* nt dm)) dm ni dm dm)
-      (lin! sess e (cat p "tout") "bias" (po cb 0) dm (po Y 0) dm nt dm dm)
       (lnmod! sess e (fx* nt dm) (dmod e k d nil 2) (dmod e k d nil 3) (dmod e k d nil 4) ni)
-      (lnmod! sess e 0 (dmod e k d t 2) (dmod e k d t 3) (dmod e k d t 4) nt)
-      (lin! sess e (cat p "iff1") "gelu_bias" (po N (fx* nt dm)) dm (po cb (fx* nt mlp)) mlp ni mlp dm)
-      (lin! sess e (cat p "tff1") "gelu_bias" (po N 0) dm (po cb 0) mlp nt mlp dm)
-      (lin! sess e (cat p "iff2") "bias" (po cb (fx* nt mlp)) mlp (po Y (fx* nt dm)) dm ni dm mlp)
-      (lin! sess e (cat p "tff2") "bias" (po cb 0) mlp (po Y 0) dm nt dm mlp)
+      (lin! sess e (cat p "iff1") "gelu_bias" (po N (fx* nt dm)) dm (po cb iff) mlp ni mlp dm)
+      (lin! sess e (cat p "iff2") "bias" (po cb iff) mlp (po Y (fx* nt dm)) dm ni dm mlp)
       (lnmod! sess e (fx* nt dm) (dmod e k d nil 5) (if last (smod e k 0 0) (dmod e k (fx+ d 1) nil 0))
               (if last (smod e k 0 1) (dmod e k (fx+ d 1) nil 1)) ni)
+      (if par (call! sess (list "FX_STREAM_USE" 1)) nil)
+      (lin! sess e (cat p "tout") "bias" (po cb 0) dm (po Y 0) dm nt dm dm)
+      (lnmod! sess e 0 (dmod e k d t 2) (dmod e k d t 3) (dmod e k d t 4) nt)
+      (lin! sess e (cat p "tff1") "gelu_bias" (po N 0) dm (po cb tff) mlp nt mlp dm)
+      (lin! sess e (cat p "tff2") "bias" (po cb tff) mlp (po Y 0) dm nt dm mlp)
       (lnmod! sess e 0 (dmod e k d t 5) (if last (smod e k 0 0) (dmod e k (fx+ d 1) t 0))
-              (if last (smod e k 0 1) (dmod e k (fx+ d 1) t 1)) nt)))
+              (if last (smod e k 0 1) (dmod e k (fx+ d 1) t 1)) nt)
+      (if par (call! sess (list "FX_STREAM_JOIN")) nil)
+      t))
 
   ;; Single-stream block i at step k over the joint sequence; the last block applies norm_out to image rows.
+  ;; In BF16 mode, mlp runs on the auxiliary graph stream concurrently with qkv -> qkrope -> attn into disjoint CAT cols.
   (def- single! ((sess rt/RtSession) (e FxEngine) (k i64) (i i64)) -> bool (!io !net !try)
     (let* ((c (fxengine-cfg e)) (dm (fxconfig-dim c)) (nt (fxconfig-ntxt c)) (ni (fxengine-nimg e))
            (S (fxengine-seq e)) (mlp (fxconfig-mlp c)) (wc (fx+ dm mlp)) (p (cat "s" (str i) ".")) (w (wmap e))
            (ns (fxconfig-single c)) (N (fxengine-buf e "N")) (cb (fxengine-buf e "CAT")) (d3 (fx* 3 dm))
-           (last (fx= i (fx- ns 1))) (r0 (if last nt 0)) (rows (if last ni S)))
+           (last (fx= i (fx- ns 1))) (r0 (if last nt 0)) (rows (if last ni S)) (par (dual-stream-p e)))
       ;; The last block's text rows only feed attention keys/values: its MLP and proj_out run on image rows.
+      (if par (call! sess (list "FX_STREAM_FORK")) nil)
       (lin! sess e (cat p "qkv") "bias" (po N 0) dm (po (fxengine-buf e "QKV") 0) d3 S d3 dm)
-      (lin! sess e (cat p "mlp") "gelu_bias" (po N (fx* r0 dm)) dm (po cb (fx+ (fx* r0 wc) dm)) wc rows mlp dm)
       (qkrope! sess e (po (fxengine-buf e "QKV") 0) (hget w (cat p "nq")) (hget w (cat p "nk")) S 0)
       (attn! sess e wc)
+      (if par (call! sess (list "FX_STREAM_USE" 1)) nil)
+      (lin! sess e (cat p "mlp") "gelu_bias" (po N (fx* r0 dm)) dm (po cb (fx+ (fx* r0 wc) dm)) wc rows mlp dm)
+      (if par (call! sess (list "FX_STREAM_JOIN")) nil)
       (lin! sess e (cat p "out") "bias" (po cb (fx* r0 wc)) wc (po (fxengine-buf e "Y") (fx* r0 dm)) dm rows dm wc)
       (if last
         (lnmod! sess e (fx* nt dm) (smod e k i 2) (smod e k ns 1) (smod e k ns 0) ni)
@@ -674,12 +693,18 @@
   ;; ResnetBlock2D under key prefix k: x [r*r, cin] -> out [r*r, cout].
   (def- resnet! ((sess rt/RtSession) (e FxEngine) (k str) (x i64) (out i64) (r i64) (cin i64) (cout i64)) -> bool
     (!io !net !try)
-    (let ((pad (fxengine-buf e "PAD")) (tb (fxengine-buf e "T")) (sc (fxengine-buf e "SC")))
+    (let ((pad (fxengine-buf e "PAD")) (tb (fxengine-buf e "T")) (sc (fxengine-buf e "SC"))
+          (sc-p (not (fx= cin cout))))
+      (if sc-p (call! sess (list "FX_STREAM_FORK")) nil)
       (gn! sess e (cat k "n1") x pad r cin 1 1)
       (conv! sess e (cat k "c1") pad 0 tb r cin cout 9)
       (gn! sess e (cat k "n2") tb pad r cout 1 1)
-      (let ((res (if (fx= cin cout) x (progn (conv! sess e (cat k "sc") x 0 sc r cin cout 1) sc))))
-        (conv! sess e (cat k "c2") pad res out r cout cout 9))))
+      (if sc-p
+        (progn (call! sess (list "FX_STREAM_USE" 1))
+               (conv! sess e (cat k "sc") x 0 sc r cin cout 1)
+               (call! sess (list "FX_STREAM_JOIN")))
+        nil)
+      (conv! sess e (cat k "c2") pad (if sc-p sc x) out r cout cout 9)))
 
   ;; Mid-block single-head attention (head_dim = ch): out = x + to_out(softmax(QK^T / sqrt(ch)) V).
   (def- vattn! ((sess rt/RtSession) (e FxEngine) (x i64) (out i64) (r i64) (ch i64)) -> bool (!io !net !try)

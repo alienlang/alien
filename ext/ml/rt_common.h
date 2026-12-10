@@ -575,6 +575,12 @@ typedef struct {
     CUevent ev_start;
     CUevent ev_stop;
     bool has_batch_events;
+    /* Reusable capture-aware auxiliary stream for intra-graph fork/join concurrency */
+    CUstream aux_stream;
+    CUevent aux_ev_fork;
+    CUevent aux_ev_join;
+    CUstream aux_saved_stream;
+    bool aux_forked;
     bool is_capturing;
     CUstream cap_origin_stream;
     int cap_origin_sid;
@@ -908,7 +914,19 @@ typedef struct {
     uint64_t cap_seq; /* capture order: later graphs may reference blocks owned by earlier ones */
     /* Non-overlapping engine workspaces pinned for the lifetime of this graph. */
     CudaPoolEntry kv_quant_ws, lora_ws;
+    /* Captured lazy embedding history pushes for fail-closed overflow checks on replay. */
+    uint64_t emb_hist_handle, emb_tstate_handle;
+    int emb_hist_cap, emb_hist_pushes;
 } RtCudaGraph;
+
+#define RT_MAX_EMB_HIST 16
+typedef struct {
+    bool in_use;
+    uint64_t hist_handle;
+    uint64_t tstate_handle;
+    int max_hist;
+    int rel_steps;
+} RtEmbHistSlot;
 
 typedef struct {
     void *dl_handle;
@@ -1265,7 +1283,46 @@ typedef struct {
      * then run on streams the epochs above do not track, so small bulk uploads join and the overlap lanes
      * stand down. */
     bool has_user_streams;
+    /* Authoritative host-side lazy embedding history step trackers (keyed by full 64-bit handle). */
+    RtEmbHistSlot emb_hist[RT_MAX_EMB_HIST];
 } RtState;
+
+/* Finds (or allocates when create=true) the lazy embedding history tracker for hist_h. */
+static inline RtEmbHistSlot *rt_emb_hist_find(RtState *st, uint64_t hist_h, bool create) {
+    if (!st || !hist_h) return NULL;
+    RtEmbHistSlot *empty = NULL;
+    for (int i = 0; i < RT_MAX_EMB_HIST; ++i) {
+        RtEmbHistSlot *e = &st->emb_hist[i];
+        if (e->in_use && e->hist_handle == hist_h) return e;
+        if (!e->in_use && !empty) empty = e;
+    }
+    if (!create || !empty) return NULL;
+    empty->in_use = true;
+    empty->hist_handle = hist_h;
+    empty->tstate_handle = 0;
+    empty->max_hist = 0;
+    empty->rel_steps = 0;
+    return empty;
+}
+
+/* Resets (or removes on handle free) any lazy embedding history tracker referencing handle h. */
+static inline void rt_emb_hist_reset_handle(RtState *st, uint64_t h, bool remove) {
+    if (!st || !h) return;
+    for (int i = 0; i < RT_MAX_EMB_HIST; ++i) {
+        RtEmbHistSlot *e = &st->emb_hist[i];
+        if (!e->in_use) continue;
+        if (e->hist_handle != h && e->tstate_handle != h) continue;
+        if (remove) {
+            e->in_use = false;
+            e->hist_handle = 0;
+            e->tstate_handle = 0;
+            e->max_hist = 0;
+            e->rel_steps = 0;
+        } else {
+            e->rel_steps = 0;
+        }
+    }
+}
 
 /* CR5-W1: how many freed device blocks cu_pool may park right now (see RT_POOL_EAGER_MAX). */
 static inline int rt_cu_pool_limit(const RtState *st) {
@@ -1464,6 +1521,14 @@ static inline uint64_t rt_advance_gen(uint64_t gen) {
 
 static inline uint64_t rt_make_handle(int slot, uint64_t gen) {
     return (gen << RT_HANDLE_SLOT_BITS) | (uint64_t)slot;
+}
+
+/* Reconstructs the live opaque handle for an RtSlot pointer belonging to st->slots. */
+static inline uint64_t rt_slot_handle(const RtState *st, const RtSlot *s) {
+    if (!st || !s) return 0;
+    int64_t idx = (int64_t)(s - st->slots);
+    if (idx <= 0 || idx >= RT_MAX_SLOTS) return 0;
+    return rt_make_handle((int)idx, s->gen);
 }
 
 static inline int rt_handle_slot(uint64_t h) {
