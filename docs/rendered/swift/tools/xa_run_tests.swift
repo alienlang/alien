@@ -3089,6 +3089,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "p2b-compile-speed-quote",
+            "",
+            [
+                repo,
+                needCd,
+                "p2bcsq",
+                xrtAlnScript(repo, "tests/compiler/p2b_compile_speed_quote_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "w13b-layout-sites",
             "",
             [

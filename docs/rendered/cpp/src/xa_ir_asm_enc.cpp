@@ -6708,7 +6708,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_equal(lbl, "rt_uring_tab") ||
     al_equal(lbl, "rt_pal_futex_table") ||
     al_equal(lbl, "rt_lib_init_errbuf") ||
-    al_equal(lbl, "rt_lib_pool_thr"));
+    al_equal(lbl, "rt_lib_pool_thr") ||
+    al_equal(lbl, "xa_qs_cells"));
 }
 
 /// Recognize an optional alignment before the next object in either target's data IR.
@@ -6790,10 +6791,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto dataoff = xa_page_align(codeend);
   const auto datavaddr = (vbase + dataoff);
   const auto rt_split = xa_rt_bss_split(rtdata, int64_t{0}, int64_t{49});
+  const auto u_split = xa_rt_bss_split(udata, int64_t{0}, int64_t{49});
   const auto prd = xa_pass1_data(al_head(rt_split), int64_t{0}, datavaddr, tbl1);
   const auto rtnorm = al_head(prd);
   const auto rtdsz = al_head(al_tail(prd));
-  const auto pud = xa_pass1_data(udata, rtdsz, datavaddr, al_tail(al_tail(prd)));
+  const auto pud = xa_pass1_data(al_head(u_split), rtdsz, datavaddr, al_tail(al_tail(prd)));
   const auto unorm = al_head(pud);
   const auto datasz = al_head(al_tail(pud));
   const auto tbl2 = al_tail(al_tail(pud));
@@ -6801,13 +6803,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto bssend = al_fx_add(bssbase, bsssize);
   const auto rt_bss_size = al_head(al_tail(rt_split));
   const auto rt_bss_base = al_if((rt_bss_size == int64_t{0}), [&]() { return bssend; }, [&]() { return al_fx_add(bssend, xa_align16_pad(bssend)); });
-  const auto tbl3 = xa_rt_bss_bind_labels(
+  const auto u_bss_size = al_head(al_tail(u_split));
+  const auto u_bss_base = [&]() -> AlVal {
+    const auto e = al_fx_add(rt_bss_base, rt_bss_size);
+    if (u_bss_size == int64_t{0}) {
+      return e;
+    } else {
+      return al_fx_add(e, xa_align16_pad(e));
+    }
+  }();
+  const auto tbl3a = xa_rt_bss_bind_labels(
     al_tail(al_tail(rt_split)),
     al_fx_add(datavaddr, rt_bss_base),
     xa_lbl_put("xa_bss_base", al_fx_add(datavaddr, bssbase), tbl2)
   );
+  const auto tbl3 = xa_rt_bss_bind_labels(
+    al_tail(al_tail(u_split)),
+    al_fx_add(datavaddr, u_bss_base),
+    tbl3a
+  );
   const auto entry = xa_lookup_label("_start", tbl3);
-  const auto dmemsz = al_fx_add(rt_bss_base, rt_bss_size);
+  const auto dmemsz = al_fx_add(u_bss_base, u_bss_size);
   const auto padlen = (dataoff - codeend);
   const auto r5a = xa_pass2_raw_loop(rtnorm, int64_t{0}, datavaddr, tbl3, nullptr);
   const auto r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a);
