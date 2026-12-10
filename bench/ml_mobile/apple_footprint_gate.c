@@ -49,6 +49,8 @@ int main(int argc, char **argv) {
 #endif
     acc ^= (uintptr_t)&ampk_apple_is_ios_on_mac;
     acc ^= (uintptr_t)&ampk_apple_phys_footprint;
+    acc ^= (uintptr_t)&ampk_metal_active_profile;
+    acc ^= (uintptr_t)&ampk_metal_open_stats_get;
     if (argc > 99) {
         ampk_err e = {0, NULL};
         ampk_model *m = NULL;

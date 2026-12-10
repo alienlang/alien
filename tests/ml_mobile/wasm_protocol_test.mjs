@@ -121,7 +121,18 @@ async function testProtocolNegativesAndReuse(forceMod) {
   let op = writeOptsRaw(rt, 0);
   assert(e.ampk_wasm_open_begin(stage, 1152, BigInt(llamaBytes.length), op, rp, gp, ep) === 1, 'zero ceiling -> ARG');
 
-  // 2. Unsupported weights=MAP / backend=METAL_REQUIRED / bad force_tier -> AMPK_ERR_UNSUPPORTED (4)
+  // 2. Unsupported weights=MAP / backend=METAL_REQUIRED / bad force_tier -> AMPK_ERR_UNSUPPORTED (4);
+  //    invalid metal_profile_policy > 1 -> AMPK_ERR_ARG (1); ampk_metal_active_profile == 0 (NONE).
+  assert(e.ampk_metal_active_profile(0) === 0, 'ampk_metal_active_profile(NULL) == NONE');
+  op = writeOptsRaw(rt, CEIL, { metalProfilePolicy: 2 });
+  assert(e.ampk_wasm_open_begin(stage, 1152, BigInt(llamaBytes.length), op, rp, gp, ep) === 1, 'policy=2 begin -> ARG');
+  assert(e.ampk_wasm_budget_prefix(stage, 1152, BigInt(llamaBytes.length), op, ctl + 128, ep) === 1, 'policy=2 budget -> ARG');
+  await expectCode(() => rt.budgetPrefix(llamaBytes.subarray(0, 1152), llamaBytes.length, { memoryCeiling: CEIL, metalProfilePolicy: 2 }),
+    1, 'JS budgetPrefix policy=2 -> ARG');
+  await expectCode(() => rt.open(llamaBytes, { memoryCeiling: CEIL, metalProfilePolicy: -1 }),
+    1, 'JS open negative metalProfilePolicy -> ARG');
+  assert(rt.budgetPrefix(llamaBytes.subarray(0, 1152), llamaBytes.length, { memoryCeiling: CEIL, metalProfilePolicy: 1 }).totalBytes > 0,
+    'policy=STRICT_ONLY budget ok on wasm');
   op = writeOptsRaw(rt, CEIL);
   rt._dv().setUint32(op + 0, 1, true);
   assert(e.ampk_wasm_open_begin(stage, 1152, BigInt(llamaBytes.length), op, rp, gp, ep) === 4, 'weights=MAP -> UNSUPPORTED');
@@ -210,6 +221,7 @@ async function testProtocolNegativesAndReuse(forceMod) {
   const vBudDef = rt.budgetPrefix(visionBytes.subarray(0, 1152), visionBytes.length, { memoryCeiling: CEIL });
   assert(vBudDef.slabBytes >= 3 * 2048 * 2048, 'vision default max_input=2048 reserves >= 12 MiB ingress');
   await rt.open(llamaBytes, { memoryCeiling: CEIL });
+  assert(rt.metalActiveProfile() === 0, 'open wasm model ampk_metal_active_profile == NONE');
   await expectCode(() => rt.open(llamaBytes, { memoryCeiling: CEIL }), 1, 'open while already open -> ARG');
 
   const memAfterOpen = rt.memoryBytes();

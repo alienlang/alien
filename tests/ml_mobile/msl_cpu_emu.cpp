@@ -585,6 +585,34 @@ static int test_contraction_and_subnormals() {
         std::fprintf(stderr, "[FAIL] subnormal probe: %08x %08x %08x %08x\n", out_u[0], out_u[1], out_u[2], out_u[3]);
         return 1;
     }
+    /* Strict mode 6 (5-tuple params) and mode 7 (pure float round-trip). */
+    uint32_t p5[24] = {
+        0x20000000u, 0x20000000u, 0x00800000u, 0x00000000u, 0x01000000u, 0x00800000u,
+        0xA0000000u, 0x1F800000u, 0x00800000u, 0x00800001u,
+        0x3F7FFFFFu, 0x00800000u, 0x20000001u, 0x1FFFFFFEu,
+        0x00400000u, 0x7F000000u, 0x00800000u, 0x00000001u,
+        0x80000001u, 0x80000000u, 0x00000047u, 0x0000008Fu, 0x80000047u, 0x00000000u
+    };
+    uint32_t p5_out[12] = {};
+    pa = {AMPK_MTL_PROBE_FTZ_PARAMS, 24u, 0u, 0u, 0u, 0u, 0u, 0u};
+    emu::dispatch_1d(1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ns::ampk_k_probe_math(ctrl, p5, p5_out, pa, g, t, p); });
+    if (p5_out[0] != 0x00800000u || p5_out[1] != 0x00800000u || p5_out[2] != 0x00800000u ||
+        p5_out[3] != 0x80400000u || p5_out[4] != 0x80000001u || p5_out[5] != 0x00800000u ||
+        p5_out[6] != 0x00800000u || p5_out[7] != 0x3F800000u || p5_out[8] != 0x00800001u ||
+        p5_out[9] != 0x80000001u || p5_out[10] != 1u || p5_out[11] != 1u) {
+        std::fprintf(stderr, "[FAIL] strict mode 6 params mismatch\n"); return 1;
+    }
+    const uint32_t rt_bits[6] = {0x00000001u, 0x80000001u, 0x00400000u, 0x807FFFFFu, 0x80000000u, 0x00000000u};
+    float rt_in[32] = {}, rt_out[32] = {};
+    std::memcpy(rt_in, rt_bits, sizeof(rt_bits));
+    pa = {AMPK_MTL_PROBE_FLOAT_RT, 6u, 0u, 0u, 0u, 0u, 0u, 0u};
+    emu::dispatch_1d(1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+        msl_ns::ampk_k_probe_math(ctrl, (const uint32_t *)(const void *)rt_in, (uint32_t *)(void *)rt_out, pa, g, t, p);
+    });
+    for (int i = 0; i < 6; i++) {
+        uint32_t got = ampk_f32_bits(rt_out[i]);
+        if (got != rt_bits[i]) { std::fprintf(stderr, "[FAIL] strict float_rt[%d] %08x != %08x\n", i, got, rt_bits[i]); return 1; }
+    }
     return 0;
 }
 
