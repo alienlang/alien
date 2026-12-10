@@ -928,13 +928,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-              ),
-              sexp(
-                al_sym("if"),
                 sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                    sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                    sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  )
+                )
               ),
               sexp(
                 al_sym("let"),
@@ -955,7 +962,6 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                         sexp(al_sym("+"), int64_t{16}, sexp(al_sym("shl"), al_sym("n"), int64_t{3}))
                       ),
                       sexp(al_sym("cur"), al_sym("i64"), sexp(al_sym("hp-get"))),
-                      sexp(al_sym("lim"), al_sym("i64"), sexp(al_sym("hl-get"))),
                       sexp(al_sym("nxt"), al_sym("i64"), sexp(al_sym("+"), al_sym("cur"), al_sym("totb")))
                     ),
                     sexp(
@@ -963,7 +969,7 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                       sexp(
                         al_sym("and"),
                         sexp(al_sym("u>="), al_sym("nxt"), al_sym("cur")),
-                        sexp(al_sym("u<="), al_sym("nxt"), al_sym("lim"))
+                        sexp(al_sym("u<="), al_sym("nxt"), sexp(al_sym("hl-get")))
                       ),
                       sexp(
                         al_sym("progn"),
@@ -1162,13 +1168,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                 ),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                  sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-                ),
-                sexp(
-                  al_sym("if"),
                   sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                  sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  sexp(
+                    al_sym("progn"),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                      sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                    ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                      sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                    )
+                  )
                 ),
                 sexp(
                   al_sym("let"),
@@ -1876,13 +1889,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-              ),
-              sexp(
-                al_sym("if"),
                 sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                    sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                    sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  )
+                )
               ),
               sexp(
                 al_sym("if"),
@@ -2157,13 +2177,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                 ),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                  sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-                ),
-                sexp(
-                  al_sym("if"),
                   sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                  sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  sexp(
+                    al_sym("progn"),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                      sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                    ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                      sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                    )
+                  )
                 ),
                 sexp(
                   al_sym("let*"),
@@ -5328,13 +5355,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-              ),
-              sexp(
-                al_sym("if"),
                 sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                    sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                    sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  )
+                )
               ),
               sexp(
                 al_sym("let"),
@@ -5600,13 +5634,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                 ),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                  sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-                ),
-                sexp(
-                  al_sym("if"),
                   sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                  sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  sexp(
+                    al_sym("progn"),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                      sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                    ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                      sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                    )
+                  )
                 ),
                 sexp(
                   al_sym("let"),
@@ -8260,13 +8301,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-              ),
-              sexp(
-                al_sym("if"),
                 sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                    sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                    sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  )
+                )
               ),
               sexp(
                 al_sym("let"),
@@ -8287,9 +8335,9 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                   sexp(
                     al_sym("if"),
                     sexp(
-                      al_sym("or"),
-                      sexp(al_sym("<"), al_sym("iv"), int64_t{-2147483648}),
-                      sexp(al_sym(">"), al_sym("iv"), int64_t{2147483647})
+                      al_sym("!="),
+                      sexp(al_sym("sext"), al_sym("i64"), sexp(al_sym("trunc"), al_sym("i32"), al_sym("iv"))),
+                      al_sym("iv")
                     ),
                     sexp(al_sym("tailcall"), "rt_w1d_err_i32_rng_val")
                   ),
@@ -8487,13 +8535,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                 ),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                  sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-                ),
-                sexp(
-                  al_sym("if"),
                   sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                  sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  sexp(
+                    al_sym("progn"),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                      sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                    ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                      sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                    )
+                  )
                 ),
                 sexp(
                   al_sym("let"),
@@ -8514,9 +8569,9 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                     sexp(
                       al_sym("if"),
                       sexp(
-                        al_sym("or"),
-                        sexp(al_sym("<"), al_sym("iv"), int64_t{-2147483648}),
-                        sexp(al_sym(">"), al_sym("iv"), int64_t{2147483647})
+                        al_sym("!="),
+                        sexp(al_sym("sext"), al_sym("i64"), sexp(al_sym("trunc"), al_sym("i32"), al_sym("iv"))),
+                        al_sym("iv")
                       ),
                       sexp(al_sym("tailcall"), "rt_w1d_err_i32_rng_val")
                     ),
@@ -10317,13 +10372,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
               ),
               sexp(
                 al_sym("if"),
-                sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-              ),
-              sexp(
-                al_sym("if"),
                 sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                sexp(
+                  al_sym("progn"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                    sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                    sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  )
+                )
               ),
               sexp(
                 al_sym("let"),
@@ -10524,13 +10586,20 @@ template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
                 ),
                 sexp(
                   al_sym("if"),
-                  sexp(al_sym("<"), al_sym("i"), int64_t{0}),
-                  sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
-                ),
-                sexp(
-                  al_sym("if"),
                   sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
-                  sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                  sexp(
+                    al_sym("progn"),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("<"), al_sym("i"), int64_t{0}),
+                      sexp(al_sym("set!"), al_sym("i"), sexp(al_sym("+"), al_sym("i"), al_sym("n")))
+                    ),
+                    sexp(
+                      al_sym("if"),
+                      sexp(al_sym("u>="), al_sym("i"), al_sym("n")),
+                      sexp(al_sym("tailcall"), "rt_prim_oob_val")
+                    )
+                  )
                 ),
                 sexp(
                   al_sym("let"),

@@ -453,8 +453,15 @@ private fun xaAirRtW1dPvecPart02(): Any? {
                                 listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                 listOf("i", "i64", listOf("sar", "wi", 3L))
                             ),
-                            listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                            listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                            listOf(
+                                "if",
+                                listOf("u>=", "i", "n"),
+                                listOf(
+                                    "progn",
+                                    listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                    listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                )
+                            ),
                             listOf(
                                 "let",
                                 listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
@@ -470,12 +477,11 @@ private fun xaAirRtW1dPvecPart02(): Any? {
                                         listOf(
                                             listOf("totb", "i64", listOf("+", 16L, listOf("shl", "n", 3L))),
                                             listOf("cur", "i64", listOf("hp-get")),
-                                            listOf("lim", "i64", listOf("hl-get")),
                                             listOf("nxt", "i64", listOf("+", "cur", "totb"))
                                         ),
                                         listOf(
                                             "if",
-                                            listOf("and", listOf("u>=", "nxt", "cur"), listOf("u<=", "nxt", "lim")),
+                                            listOf("and", listOf("u>=", "nxt", "cur"), listOf("u<=", "nxt", listOf("hl-get"))),
                                             listOf(
                                                 "progn",
                                                 listOf("hp-set", "nxt"),
@@ -592,8 +598,15 @@ private fun xaAirRtW1dPvecPart02(): Any? {
                                     listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                     listOf("i", "i64", listOf("sar", "wi", 3L))
                                 ),
-                                listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                                listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                                listOf(
+                                    "if",
+                                    listOf("u>=", "i", "n"),
+                                    listOf(
+                                        "progn",
+                                        listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                        listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                    )
+                                ),
                                 listOf(
                                     "let",
                                     listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
@@ -992,8 +1005,15 @@ private fun xaAirRtW1dPvecPart03(): Any? {
                                 listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                 listOf("i", "i64", listOf("sar", "wi", 3L))
                             ),
-                            listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                            listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                            listOf(
+                                "if",
+                                listOf("u>=", "i", "n"),
+                                listOf(
+                                    "progn",
+                                    listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                    listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                )
+                            ),
                             listOf(
                                 "if",
                                 listOf("!=", listOf("tc-load", "sandbox"), 2L),
@@ -1163,8 +1183,15 @@ private fun xaAirRtW1dPvecPart04(): Any? {
                                     listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                     listOf("i", "i64", listOf("sar", "wi", 3L))
                                 ),
-                                listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                                listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                                listOf(
+                                    "if",
+                                    listOf("u>=", "i", "n"),
+                                    listOf(
+                                        "progn",
+                                        listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                        listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                    )
+                                ),
                                 listOf(
                                     "let*",
                                     listOf(
@@ -3019,8 +3046,15 @@ private fun xaAirRtW1dPvecPart10(): Any? {
                                 listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                 listOf("i", "i64", listOf("sar", "wi", 3L))
                             ),
-                            listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                            listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                            listOf(
+                                "if",
+                                listOf("u>=", "i", "n"),
+                                listOf(
+                                    "progn",
+                                    listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                    listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                )
+                            ),
                             listOf(
                                 "let",
                                 listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
@@ -3175,8 +3209,15 @@ private fun xaAirRtW1dPvecPart10(): Any? {
                                     listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                     listOf("i", "i64", listOf("sar", "wi", 3L))
                                 ),
-                                listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                                listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                                listOf(
+                                    "if",
+                                    listOf("u>=", "i", "n"),
+                                    listOf(
+                                        "progn",
+                                        listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                        listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                    )
+                                ),
                                 listOf(
                                     "let",
                                     listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
@@ -4721,8 +4762,15 @@ private fun xaAirRtW1dPvecPart15(): Any? {
                                 listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                 listOf("i", "i64", listOf("sar", "wi", 3L))
                             ),
-                            listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                            listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                            listOf(
+                                "if",
+                                listOf("u>=", "i", "n"),
+                                listOf(
+                                    "progn",
+                                    listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                    listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                )
+                            ),
                             listOf(
                                 "let",
                                 listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
@@ -4741,7 +4789,7 @@ private fun xaAirRtW1dPvecPart15(): Any? {
                                     listOf(listOf("iv", "i64", listOf("sar", "wv", 3L))),
                                     listOf(
                                         "if",
-                                        listOf("or", listOf("<", "iv", -2147483648L), listOf(">", "iv", 2147483647L)),
+                                        listOf("!=", listOf("sext", "i64", listOf("trunc", "i32", "iv")), "iv"),
                                         listOf("tailcall", "rt_w1d_err_i32_rng_val")
                                     ),
                                     listOf(
@@ -4858,8 +4906,15 @@ private fun xaAirRtW1dPvecPart15(): Any? {
                                     listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                     listOf("i", "i64", listOf("sar", "wi", 3L))
                                 ),
-                                listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                                listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                                listOf(
+                                    "if",
+                                    listOf("u>=", "i", "n"),
+                                    listOf(
+                                        "progn",
+                                        listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                        listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                    )
+                                ),
                                 listOf(
                                     "let",
                                     listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
@@ -4878,7 +4933,7 @@ private fun xaAirRtW1dPvecPart15(): Any? {
                                         listOf(listOf("iv", "i64", listOf("sar", "wv", 3L))),
                                         listOf(
                                             "if",
-                                            listOf("or", listOf("<", "iv", -2147483648L), listOf(">", "iv", 2147483647L)),
+                                            listOf("!=", listOf("sext", "i64", listOf("trunc", "i32", "iv")), "iv"),
                                             listOf("tailcall", "rt_w1d_err_i32_rng_val")
                                         ),
                                         listOf("storex", "i32", listOf("i64->ptr", "ov"), "i", 4L, 16L, listOf("trunc", "i32", "iv")),
@@ -5891,8 +5946,15 @@ private fun xaAirRtW1dPvecPart19(): Any? {
                                 listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                 listOf("i", "i64", listOf("sar", "wi", 3L))
                             ),
-                            listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                            listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                            listOf(
+                                "if",
+                                listOf("u>=", "i", "n"),
+                                listOf(
+                                    "progn",
+                                    listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                    listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                )
+                            ),
                             listOf(
                                 "let",
                                 listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
@@ -6020,8 +6082,15 @@ private fun xaAirRtW1dPvecPart19(): Any? {
                                     listOf("n", "i64", listOf("load", "i64", listOf("i64->ptr", "ov"), 8L)),
                                     listOf("i", "i64", listOf("sar", "wi", 3L))
                                 ),
-                                listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
-                                listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val")),
+                                listOf(
+                                    "if",
+                                    listOf("u>=", "i", "n"),
+                                    listOf(
+                                        "progn",
+                                        listOf("if", listOf("<", "i", 0L), listOf("set!", "i", listOf("+", "i", "n"))),
+                                        listOf("if", listOf("u>=", "i", "n"), listOf("tailcall", "rt_prim_oob_val"))
+                                    )
+                                ),
                                 listOf(
                                     "let",
                                     listOf(listOf("wv", "i64", listOf("val->i64", "val_v"))),
