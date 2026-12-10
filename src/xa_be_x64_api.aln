@@ -1571,22 +1571,24 @@
            (cold-idx (if (null sp) 1073741824 (xa-be-x64-gcd-cold-idx (nth 2 sp) cold-first 0)))
            (dyn (if (null sp)
                   nil
-                  (xa-gcd-run (list body-gcd) n-tot k (xa-cmod-xcmdata cmod-out) (xa-cmod-xcmdata cmod-in) (map)
+                  (xa-gcd-run-ex (list body-gcd) n-tot k (xa-cmod-xcmdata cmod-out) (xa-cmod-xcmdata cmod-in) (map)
                     cold-idx))))
       (if (null dyn)
         ir
         (let* ((fl0 (nth 2 dyn))
                (plan0 (nth 1 dyn))
-               (fl (xa-be-x64-gcd-safe-floor body-gcd cold-idx plan0 fl0 n-tot)))
-          (if (fx>= fl n-tot)
+               (ekill (nth 3 dyn))
+               (fl (xa-be-x64-gcd-safe-floor body-gcd cold-idx plan0 fl0 n-tot))
+               (init0 (car dyn))
+               (initm (if (fx= fl fl0)
+                        init0
+                        (fxand (fxor (fxand (xa-gcd-lowmask fl) (fxxor ekill -1)) init0) (fxxor (xa-gcd-lowmask k) -1))))
+               (fullm (fxand (xa-gcd-lowmask n-tot) (fxxor (xa-gcd-lowmask k) -1))))
+          (if (and (fx>= fl n-tot) (fx= initm fullm))
             ir
-            (let* ((init0 (car dyn))
-                   (initm (if (fx= fl fl0)
-                            init0
-                            (fxand (fxor (xa-gcd-lowmask fl) init0) (fxxor (xa-gcd-lowmask k) -1))))
-                   (plan (if (fx= fl fl0)
-                           plan0
-                           (xa-be-x64-gcd-filter-plan plan0 fl (fxxor (xa-gcd-lowmask fl) -1) nil)))
+            (let* ((plan (cond ((fx>= fl n-tot) nil)
+                               ((fx= fl fl0) plan0)
+                               (t (xa-be-x64-gcd-filter-plan plan0 fl (fxxor (xa-gcd-lowmask fl) -1) nil))))
                    (sub (fx+ (fx* 8 (fx- n-tot k)) (nth 1 sp)))
                    (pre (xa-be-x64-gcd-set-count (nth 0 sp) k fl nil))
                    (acc (if (fx> sub 0) (cons (list 12 4 sub) pre) pre)))

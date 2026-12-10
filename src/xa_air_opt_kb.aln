@@ -89,13 +89,20 @@
 (def xa-air-opt-kb-shl (w (k i64))
   (if (fx= k 0) w (xa-air-opt-kb-wrap (* w (xa-air-opt-kb-pow2 k)))))
 
-;; Arithmetic right shift by k in 0..63: floor division replicates the sign bit.
+;; Arithmetic right shift by k in 0..63: fixnum shift fast path avoids BigInt division on 61-bit words.
 (def xa-air-opt-kb-sar (w (k i64))
-  (if (fx= k 0) w (/ w (xa-air-opt-kb-pow2 k))))
+  (cond
+    ((fx= k 0) w)
+    ((xa-air-l-fixnum-fits w) (fxshr w (if (fx> k 60) 60 k)))
+    (t (/ w (xa-air-opt-kb-pow2 k)))))
 
-;; Logical right shift by k in 0..63 of the unsigned view.
+;; Logical right shift by k in 0..63 of the unsigned view, avoiding BigInt divmod whenever the result fits a fixnum.
 (def xa-air-opt-kb-shr (w (k i64))
-  (if (fx= k 0) w (/ (xa-air-opt-kb-u64 w) (xa-air-opt-kb-pow2 k))))
+  (cond
+    ((fx= k 0) w)
+    ((and (xa-air-l-fixnum-fits w) (fx>= w 0)) (if (fx>= k 60) 0 (fxshr w k)))
+    ((and (xa-air-l-fixnum-fits w) (fx>= k 5)) (fx+ (fxshl 1 (fx- 64 k)) (fxshr w k)))
+    (t (/ (xa-air-opt-kb-u64 w) (xa-air-opt-kb-pow2 k)))))
 
 ;; Smallest all-ones mask 2^j - 1 that is at least the non-negative integer n.
 (def xa-air-opt-kb-cover (n)
@@ -105,9 +112,16 @@
 (def xa-air-opt-kb-cover-loop (n acc)
   (if (<= n acc) acc (xa-air-opt-kb-cover-loop n (+ (* acc 2) 1))))
 
+;; Fixnum trailing-zero counter avoiding BigInt mod/div on 61-bit words.
+(def- xa-air-opt-kb-tz-fx ((w i64) (k i64)) -> i64
+  (if (not (fx= (fxand w 1) 0)) k (xa-air-opt-kb-tz-fx (fxshr w 1) (fx+ k 1))))
+
 ;; Number of trailing zero bits of a signed word (64 for zero).
 (def xa-air-opt-kb-tz (w)
-  (if (= w 0) 64 (xa-air-opt-kb-tz-loop w 0)))
+  (cond
+    ((= w 0) 64)
+    ((xa-air-l-fixnum-fits w) (xa-air-opt-kb-tz-fx w 0))
+    (t (xa-air-opt-kb-tz-loop w 0))))
 
 ;; Halving loop of xa-air-opt-kb-tz (floor division keeps negative words exact).
 (def xa-air-opt-kb-tz-loop (w (k i64))

@@ -1450,6 +1450,8 @@ xcl_policy(Arch, Name) ->
                 ["rt_aead_chacha20_avx2", 1, 1],
                 ["rt_aead_chacha20_avx512", 1, 1],
                 ["rt_aead_aes256_gcm_siv_hw", 1, 1],
+                ["rt_argon2_fill_block_avx512", 2, 0],
+                ["rt_argon2_fill_block_avx2", 2, 0],
                 ["rt_sha512_blocks_hw", 2, 0],
                 ["rt_sha512_blocks_avx512", 2, 0],
                 ["rt_keccak1x_hw", 2, 0],
@@ -1518,6 +1520,8 @@ xcl_known_leaves(Arch) ->
                     "rt_aead_chacha20_avx2",
                     "rt_aead_chacha20_avx512",
                     "rt_aead_aes256_gcm_siv_hw",
+                    "rt_argon2_fill_block_avx512",
+                    "rt_argon2_fill_block_avx2",
                     "rt_sha512_blocks_hw",
                     "rt_sha512_blocks_avx512",
                     "rt_keccak1x_hw",
@@ -3298,15 +3302,18 @@ end);
                 false -> case ((Mm =:= 3) andalso (Pp =:= 1)) of
                     true -> case al_truthy(member(O, [68, 37, 67, 3, 15])) of
                         true -> al_cons(1, Fv);
-                        false -> case (O =:= 56) of
-                            true -> al_cons(1, 16);
-                            false -> case (O =:= 58) of
-                                true -> al_cons(1, 32);
-                                false -> case (O =:= 57) of
-                                    true -> al_cons(4, 16);
-                                    false -> case (O =:= 59) of
-                                        true -> al_cons(4, 32);
-                                        false -> al_cons(0, 0)
+                        false -> case ((O =:= 0) andalso (Ll > 0) andalso al_truthy(W1)) of
+                            true -> al_cons(2, Fv);
+                            false -> case (O =:= 56) of
+                                true -> al_cons(1, 16);
+                                false -> case (O =:= 58) of
+                                    true -> al_cons(1, 32);
+                                    false -> case (O =:= 57) of
+                                        true -> al_cons(4, 16);
+                                        false -> case (O =:= 59) of
+                                            true -> al_cons(4, 32);
+                                            false -> al_cons(0, 0)
+                                        end
                                     end
                                 end
                             end

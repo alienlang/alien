@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 250 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3596,6 +3596,642 @@ func xaRtKeccak1xAbsorbAvx512Onto(acc any) any {
 	return xaAsm(a8, xorRr(9, 9), xorRr(10, 10), label(".Lkkab_z"), movRi(0, 1), ret())
 }
 
+// EVEX.512 `vpermq zmm_dst, zmm_src, imm8` (per-256-bit-lane u64 permutation) and memory-folded `vpxorq`.
+// local
+func xaSimdZpermq(acc any, dst any, src any, imm any) any {
+	return xaSimdEv(acc, 2, 1, 3, 1, 0, 0, dst, src, imm)
+}
+
+// local
+func xaSimdZxormq(acc any, dst any, a any, base any, disp any) any {
+	return xaSimdEvm(acc, 2, 1, 1, 1, a, 239, dst, base, disp, 64, -1)
+}
+
+// Half-step of interleaved 2-pair ZMM Argon2 GB: a += b + 2*lo32(a)*lo32(b); d = rotr(d ^ a, rot).
+// local
+func xaSimdA2zHalf(acc any, a0 any, b0 any, d0 any, a1 any, b1 any, d1 any, rot any) any {
+	a := xaSimdP5Mulq(xaSimdP5Mulq(acc, 2, 16, a0, b0), 2, 17, a1, b1)
+	a_2 := xaSimdP5Addq(xaSimdP5Addq(a, 2, a0, a0, b0), 2, a1, a1, b1)
+	a_3 := xaSimdP5Addq(xaSimdP5Addq(a_2, 2, 16, 16, 16), 2, 17, 17, 17)
+	a_4 := xaSimdP5Addq(xaSimdP5Addq(a_3, 2, a0, a0, 16), 2, a1, a1, 17)
+	a_5 := xaSimdVpxorq(xaSimdVpxorq(a_4, 2, d0, d0, a0), 2, d1, d1, a1)
+	return xaSimdYprorq(xaSimdYprorq(a_5, 2, d0, d0, rot), 2, d1, d1, rot)
+}
+
+// One full interleaved 4-way ZMM GB over two 2-row/2-col pairs (a0..d0) and (a1..d1).
+// local
+func xaSimdA2zGb2(acc any, a0 any, b0 any, c0 any, d0 any, a1 any, b1 any, c1 any, d1 any) any {
+	a := xaSimdA2zHalf(acc, a0, b0, d0, a1, b1, d1, 32)
+	a_2 := xaSimdA2zHalf(a, c0, d0, b0, c1, d1, b1, 24)
+	a_3 := xaSimdA2zHalf(a_2, a0, b0, d0, a1, b1, d1, 16)
+	return xaSimdA2zHalf(a_3, c0, d0, b0, c1, d1, b1, 63)
+}
+
+// One full interleaved RFC 9106 P permutation over two 2-row/2-col ZMM quads (4 full rows or 4 full columns).
+// local
+func xaSimdA2zP2(acc any, a0 any, b0 any, c0 any, d0 any, a1 any, b1 any, c1 any, d1 any) any {
+	a := xaSimdA2zGb2(acc, a0, b0, c0, d0, a1, b1, c1, d1)
+	a_2 := xaSimdZpermq(xaSimdZpermq(a, b0, b0, 57), b1, b1, 57)
+	a_3 := xaSimdZpermq(xaSimdZpermq(a_2, c0, c0, 78), c1, c1, 78)
+	a_4 := xaSimdZpermq(xaSimdZpermq(a_3, d0, d0, 147), d1, d1, 147)
+	a_5 := xaSimdA2zGb2(a_4, a0, b0, c0, d0, a1, b1, c1, d1)
+	a_6 := xaSimdZpermq(xaSimdZpermq(a_5, b0, b0, 147), b1, b1, 147)
+	a_7 := xaSimdZpermq(xaSimdZpermq(a_6, c0, c0, 78), c1, c1, 78)
+	return xaSimdZpermq(xaSimdZpermq(a_7, d0, d0, 57), d1, d1, 57)
+}
+
+// Load R = prev ^ ref for row-pairs k..3 into [rsp + 256k] and pack into zmm(4k..4k+3).
+// local
+func xaSimdA2zLoad(acc any, k any) any {
+	if (k == 4) {
+		return acc
+	} else {
+		off := (k * 256)
+		z := (k * 4)
+		a := xaSimdZst(xaSimdZxormq(xaSimdZld(acc, 16, 6, off), 16, 16, 2, off), 4, off, 16)
+		a_2 := xaSimdZst(
+			xaSimdZxormq(xaSimdZld(a, 17, 6, (off + 64)), 17, 17, 2, (off + 64)),
+			4,
+			(off + 64),
+			17,
+		)
+		a_3 := xaSimdZst(
+			xaSimdZxormq(xaSimdZld(a_2, 18, 6, (off + 128)), 18, 18, 2, (off + 128)),
+			4,
+			(off + 128),
+			18,
+		)
+		a_4 := xaSimdZst(
+			xaSimdZxormq(xaSimdZld(a_3, 19, 6, (off + 192)), 19, 19, 2, (off + 192)),
+			4,
+			(off + 192),
+			19,
+		)
+		a_5 := xaSimdZshuf64(xaSimdZshuf64(a_4, z, 16, 18, 68), (z + 1), 16, 18, 238)
+		a_6 := xaSimdZshuf64(xaSimdZshuf64(a_5, (z + 2), 17, 19, 68), (z + 3), 17, 19, 238)
+		return xaSimdA2zLoad(a_6, (k + 1))
+	}
+}
+
+// In-register 128-bit lane transpose (0xD8 = 216, self-inverse) over zmm(i..15).
+// local
+func xaSimdA2zXpose(acc any, i any) any {
+	if (i == 16) {
+		return acc
+	} else {
+		return xaSimdA2zXpose(xaSimdZshuf64(acc, i, i, i, 216), (i + 1))
+	}
+}
+
+// Unpack zmm(4k..4k+3), XOR with saved R in [rsp + 256k] (and [rdi + 256k] when xorp), and store to [rdi + 256k].
+// local
+func xaSimdA2zStore(acc any, k any, xorp any) any {
+	if (k == 4) {
+		return acc
+	} else {
+		off := (k * 256)
+		z := (k * 4)
+		a := xaSimdZxormq(xaSimdZshuf64(acc, 16, z, (z + 1), 68), 16, 16, 4, off)
+		a_2 := xaSimdZxormq(xaSimdZshuf64(a, 17, (z + 2), (z + 3), 68), 17, 17, 4, (off + 64))
+		a_3 := xaSimdZxormq(xaSimdZshuf64(a_2, 18, z, (z + 1), 238), 18, 18, 4, (off + 128))
+		a_4 := xaSimdZxormq(xaSimdZshuf64(a_3, 19, (z + 2), (z + 3), 238), 19, 19, 4, (off + 192))
+		a_5 := func() any {
+			if alTruthy(xorp) {
+				return xaSimdZxormq(
+					xaSimdZxormq(
+						xaSimdZxormq(xaSimdZxormq(a_4, 16, 16, 7, off), 17, 17, 7, (off + 64)),
+						18,
+						18,
+						7,
+						(off + 128),
+					),
+					19,
+					19,
+					7,
+					(off + 192),
+				)
+			} else {
+				return a_4
+			}
+		}()
+		a_6 := xaSimdZst(
+			xaSimdZst(xaSimdZst(xaSimdZst(a_5, 7, off, 16), 7, (off + 64), 17), 7, (off + 128), 18),
+			7,
+			(off + 192),
+			19,
+		)
+		return xaSimdA2zStore(a_6, (k + 1), xorp)
+	}
+}
+
+// Emit `rt_argon2_fill_block_avx512(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+// Keeps the entire 1024-byte Argon2 state resident in zmm0..zmm15 across both passes with zero stack spills.
+// local
+func xaRtArgon2Avx512Onto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_argon2_fill_block_avx512"),
+		cmpRi(6, 0),
+		jcc("e", ".La2z_zero"),
+		cmpRi(2, 0),
+		jcc("e", ".La2z_zero"),
+		subRi(4, 1032),
+	)
+	a1 := xaSimdA2zLoad(a0, 0)
+	a2 := xaSimdA2zP2(xaSimdA2zP2(a1, 0, 1, 2, 3, 4, 5, 6, 7), 8, 9, 10, 11, 12, 13, 14, 15)
+	a3 := xaSimdA2zXpose(a2, 0)
+	a4 := xaSimdA2zP2(xaSimdA2zP2(a3, 0, 4, 8, 12, 1, 5, 9, 13), 2, 6, 10, 14, 3, 7, 11, 15)
+	a5 := xaAsm(xaSimdA2zXpose(a4, 0), cmpRi(1, 0), jcc("ne", ".La2z_xor"))
+	a6 := xaAsm(xaSimdA2zStore(a5, 0, nil), jmp(".La2z_wipe"), label(".La2z_xor"))
+	a7 := xaAsm(xaSimdA2zStore(a6, 0, true), label(".La2z_wipe"))
+	a8 := xaSimdZeroHiZmms(xaSimdVzeroall(xaSimdWipe64(xaSimdXxorq(a7, 0, 0, 0), 0, 16)), 16, 19)
+	return xaAsm(a8, addRi(4, 1032), movRi(0, 1), ret(), label(".La2z_zero"), xorRr(0, 0), ret())
+}
+
+// Compact 3-byte VEX.128/256 helpers for the non-AVX-512 AVX2 Argon2 fallback leaf (zero EVEX bytes).
+// local
+func xaSimdVxp(l any, pp any, mm any, w any, v any, reg any, rm any) any {
+	return []any{
+		196,
+		(func() any { if (reg < 8) { return 128 }; return 0 }() + 64 + func() any { if (rm < 8) { return 32 }; return 0 }() + mm),
+		((w * 128) + ((15 - v) * 8) + (l * 4) + pp),
+	}
+}
+
+// local
+func xaSimdVx(acc any, l any, pp any, mm any, w any, v any, opc any, reg any, rm any, imm any) any {
+	return xaSimdEmit(
+		acc,
+		append(
+			xaSimdVxp(l, pp, mm, w, v, reg, rm),
+			alCons(opc, alCons(xaSimdModrm(reg, rm), func() any { if (imm < 0) { return nil }; return []any{imm} }())),
+		),
+	)
+}
+
+// local
+func xaSimdVxm(acc any, l any, pp any, mm any, w any, v any, opc any, reg any, base any, disp any, imm any) any {
+	return xaSimdEmit(
+		acc,
+		append(
+			xaSimdVxp(l, pp, mm, w, v, reg, base),
+			alCons(opc, append(
+				xaSimdMemop(reg, base, disp),
+				func() any { if (imm < 0) { return nil }; return []any{imm} }(),
+			)),
+		),
+	)
+}
+
+// local
+func xaSimdVyLd(acc any, y any, base any, disp any) any {
+	return xaSimdVxm(acc, 1, 2, 1, 0, 0, 111, y, base, disp, -1)
+}
+
+// local
+func xaSimdVySt(acc any, base any, disp any, y any) any {
+	return xaSimdVxm(acc, 1, 2, 1, 0, 0, 127, y, base, disp, -1)
+}
+
+// local
+func xaSimdVyXor(acc any, dst any, a any, b any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, a, 239, dst, b, -1)
+}
+
+// local
+func xaSimdVyXorm(acc any, dst any, a any, base any, disp any) any {
+	return xaSimdVxm(acc, 1, 1, 1, 0, a, 239, dst, base, disp, -1)
+}
+
+// local
+func xaSimdVyMulq(acc any, dst any, a any, b any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, a, 244, dst, b, -1)
+}
+
+// local
+func xaSimdVyAddq(acc any, dst any, a any, b any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, a, 212, dst, b, -1)
+}
+
+// local
+func xaSimdVyShufd(acc any, dst any, src any, imm any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, 0, 112, dst, src, imm)
+}
+
+// local
+func xaSimdVyShufb(acc any, dst any, a any, b any) any {
+	return xaSimdVx(acc, 1, 1, 2, 0, a, 0, dst, b, -1)
+}
+
+// local
+func xaSimdVySrlq(acc any, dst any, src any, imm any) any {
+	return xaSimdVx(acc, 1, 1, 1, 0, dst, 115, 2, src, imm)
+}
+
+// local
+func xaSimdVyPermq(acc any, dst any, src any, imm any) any {
+	return xaSimdVx(acc, 1, 1, 3, 1, 0, 0, dst, src, imm)
+}
+
+// local
+func xaSimdVyXld(acc any, x any, base any, disp any) any {
+	return xaSimdVxm(acc, 0, 2, 1, 0, 0, 111, x, base, disp, -1)
+}
+
+// local
+func xaSimdVyXst(acc any, base any, disp any, x any) any {
+	return xaSimdVxm(acc, 0, 2, 1, 0, 0, 127, x, base, disp, -1)
+}
+
+// local
+func xaSimdVyIns128m(acc any, dst any, a any, base any, disp any) any {
+	return xaSimdVxm(acc, 1, 1, 3, 0, a, 56, dst, base, disp, 1)
+}
+
+// local
+func xaSimdVyExt128m(acc any, base any, disp any, src any) any {
+	return xaSimdVxm(acc, 1, 1, 3, 0, 0, 57, src, base, disp, 1)
+}
+
+// Interleaved 2-row/2-col AVX2 GB over (a0..d0) and (a1..d1), temps ymm8/ymm9, masks ymm14 (ROR24) & ymm15 (ROR16).
+// local
+func xaSimdA2yAdd2(acc any, a0 any, b0 any, a1 any, b1 any) any {
+	a := xaSimdVyMulq(xaSimdVyMulq(acc, 8, a0, b0), 9, a1, b1)
+	a_2 := xaSimdVyAddq(xaSimdVyAddq(a, a0, a0, b0), a1, a1, b1)
+	a_3 := xaSimdVyAddq(xaSimdVyAddq(a_2, 8, 8, 8), 9, 9, 9)
+	return xaSimdVyAddq(xaSimdVyAddq(a_3, a0, a0, 8), a1, a1, 9)
+}
+
+// local
+func xaSimdA2yGb2(acc any, a0 any, b0 any, c0 any, d0 any, a1 any, b1 any, c1 any, d1 any) any {
+	a := xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(acc, a0, b0, a1, b1), d0, d0, a0), d1, d1, a1)
+	a_2 := xaSimdVyShufd(xaSimdVyShufd(a, d0, d0, 177), d1, d1, 177)
+	a_3 := xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(a_2, c0, d0, c1, d1), b0, b0, c0), b1, b1, c1)
+	a_4 := xaSimdVyShufb(xaSimdVyShufb(a_3, b0, b0, 14), b1, b1, 14)
+	a_5 := xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(a_4, a0, b0, a1, b1), d0, d0, a0), d1, d1, a1)
+	a_6 := xaSimdVyShufb(xaSimdVyShufb(a_5, d0, d0, 15), d1, d1, 15)
+	a_7 := xaSimdVyXor(xaSimdVyXor(xaSimdA2yAdd2(a_6, c0, d0, c1, d1), b0, b0, c0), b1, b1, c1)
+	a_8 := xaSimdVySrlq(xaSimdVySrlq(a_7, 8, b0, 63), 9, b1, 63)
+	a_9 := xaSimdVyAddq(xaSimdVyAddq(a_8, b0, b0, b0), b1, b1, b1)
+	return xaSimdVyXor(xaSimdVyXor(a_9, b0, b0, 8), b1, b1, 9)
+}
+
+// local
+func xaSimdA2yP2(acc any) any {
+	a := xaSimdA2yGb2(acc, 0, 1, 2, 3, 4, 5, 6, 7)
+	a_2 := xaSimdVyPermq(xaSimdVyPermq(a, 1, 1, 57), 5, 5, 57)
+	a_3 := xaSimdVyPermq(xaSimdVyPermq(a_2, 2, 2, 78), 6, 6, 78)
+	a_4 := xaSimdVyPermq(xaSimdVyPermq(a_3, 3, 3, 147), 7, 7, 147)
+	a_5 := xaSimdA2yGb2(a_4, 0, 1, 2, 3, 4, 5, 6, 7)
+	a_6 := xaSimdVyPermq(xaSimdVyPermq(a_5, 1, 1, 147), 5, 5, 147)
+	a_7 := xaSimdVyPermq(xaSimdVyPermq(a_6, 2, 2, 78), 6, 6, 78)
+	return xaSimdVyPermq(xaSimdVyPermq(a_7, 3, 3, 57), 7, 7, 57)
+}
+
+// Constant-rsp unrolled helpers for rt_argon2_fill_block_avx2 (statically verified by alien-ir-verify --ct-leaf).
+// local
+func xaSimdA2yLoadLp(acc any, k any) any {
+	if (k == 8) {
+		return acc
+	} else {
+		off := (k * 128)
+		a := xaSimdVyXorm(xaSimdVyLd(acc, 0, 6, off), 0, 0, 2, off)
+		a_2 := xaSimdVyXorm(xaSimdVyLd(a, 1, 6, (off + 32)), 1, 1, 2, (off + 32))
+		a_3 := xaSimdVyXorm(xaSimdVyLd(a_2, 2, 6, (off + 64)), 2, 2, 2, (off + 64))
+		a_4 := xaSimdVyXorm(xaSimdVyLd(a_3, 3, 6, (off + 96)), 3, 3, 2, (off + 96))
+		a_5 := xaSimdVySt(
+			xaSimdVySt(xaSimdVySt(xaSimdVySt(a_4, 4, off, 0), 4, (off + 32), 1), 4, (off + 64), 2),
+			4,
+			(off + 96),
+			3,
+		)
+		a_6 := xaSimdVySt(
+			xaSimdVySt(
+				xaSimdVySt(xaSimdVySt(a_5, 4, (off + 1024), 0), 4, (off + 1056), 1),
+				4,
+				(off + 1088),
+				2,
+			),
+			4,
+			(off + 1120),
+			3,
+		)
+		return xaSimdA2yLoadLp(a_6, (k + 1))
+	}
+}
+
+// local
+func xaSimdA2yRowsLp(acc any, k any) any {
+	if (k == 4) {
+		return acc
+	} else {
+		b := (1024 + (k * 256))
+		a := xaSimdA2yP2(
+			xaSimdVyLd(
+				xaSimdVyLd(
+					xaSimdVyLd(
+						xaSimdVyLd(
+							xaSimdVyLd(
+								xaSimdVyLd(xaSimdVyLd(xaSimdVyLd(acc, 0, 4, b), 1, 4, (b + 32)), 2, 4, (b + 64)),
+								3,
+								4,
+								(b + 96),
+							),
+							4,
+							4,
+							(b + 128),
+						),
+						5,
+						4,
+						(b + 160),
+					),
+					6,
+					4,
+					(b + 192),
+				),
+				7,
+				4,
+				(b + 224),
+			),
+		)
+		a_2 := xaSimdVySt(
+			xaSimdVySt(
+				xaSimdVySt(
+					xaSimdVySt(
+						xaSimdVySt(
+							xaSimdVySt(xaSimdVySt(xaSimdVySt(a, 4, b, 0), 4, (b + 32), 1), 4, (b + 64), 2),
+							4,
+							(b + 96),
+							3,
+						),
+						4,
+						(b + 128),
+						4,
+					),
+					4,
+					(b + 160),
+					5,
+				),
+				4,
+				(b + 192),
+				6,
+			),
+			4,
+			(b + 224),
+			7,
+		)
+		return xaSimdA2yRowsLp(a_2, (k + 1))
+	}
+}
+
+// local
+func xaSimdA2yColsLp(acc any, k any) any {
+	if (k == 4) {
+		return acc
+	} else {
+		b := (1024 + (k * 32))
+		a := xaSimdA2yP2(
+			xaSimdVyIns128m(
+				xaSimdVyXld(
+					xaSimdVyIns128m(
+						xaSimdVyXld(
+							xaSimdVyIns128m(
+								xaSimdVyXld(
+									xaSimdVyIns128m(
+										xaSimdVyXld(
+											xaSimdVyIns128m(
+												xaSimdVyXld(
+													xaSimdVyIns128m(
+														xaSimdVyXld(
+															xaSimdVyIns128m(
+																xaSimdVyXld(xaSimdVyIns128m(xaSimdVyXld(acc, 0, 4, b), 0, 0, 4, (b + 128)), 1, 4, (b + 256)),
+																1,
+																1,
+																4,
+																(b + 384),
+															),
+															2,
+															4,
+															(b + 512),
+														),
+														2,
+														2,
+														4,
+														(b + 640),
+													),
+													3,
+													4,
+													(b + 768),
+												),
+												3,
+												3,
+												4,
+												(b + 896),
+											),
+											4,
+											4,
+											(b + 16),
+										),
+										4,
+										4,
+										4,
+										(b + 144),
+									),
+									5,
+									4,
+									(b + 272),
+								),
+								5,
+								5,
+								4,
+								(b + 400),
+							),
+							6,
+							4,
+							(b + 528),
+						),
+						6,
+						6,
+						4,
+						(b + 656),
+					),
+					7,
+					4,
+					(b + 784),
+				),
+				7,
+				7,
+				4,
+				(b + 912),
+			),
+		)
+		a_2 := xaSimdVyExt128m(
+			xaSimdVyXst(
+				xaSimdVyExt128m(
+					xaSimdVyXst(
+						xaSimdVyExt128m(
+							xaSimdVyXst(
+								xaSimdVyExt128m(
+									xaSimdVyXst(
+										xaSimdVyExt128m(
+											xaSimdVyXst(
+												xaSimdVyExt128m(
+													xaSimdVyXst(
+														xaSimdVyExt128m(
+															xaSimdVyXst(xaSimdVyExt128m(xaSimdVyXst(a, 4, b, 0), 4, (b + 128), 0), 4, (b + 256), 1),
+															4,
+															(b + 384),
+															1,
+														),
+														4,
+														(b + 512),
+														2,
+													),
+													4,
+													(b + 640),
+													2,
+												),
+												4,
+												(b + 768),
+												3,
+											),
+											4,
+											(b + 896),
+											3,
+										),
+										4,
+										(b + 16),
+										4,
+									),
+									4,
+									(b + 144),
+									4,
+								),
+								4,
+								(b + 272),
+								5,
+							),
+							4,
+							(b + 400),
+							5,
+						),
+						4,
+						(b + 528),
+						6,
+					),
+					4,
+					(b + 656),
+					6,
+				),
+				4,
+				(b + 784),
+				7,
+			),
+			4,
+			(b + 912),
+			7,
+		)
+		return xaSimdA2yColsLp(a_2, (k + 1))
+	}
+}
+
+// local
+func xaSimdA2yStoreLp(acc any, k any, xorp any) any {
+	if (k == 8) {
+		return acc
+	} else {
+		off := (k * 128)
+		a := xaSimdVyXorm(xaSimdVyLd(acc, 0, 4, off), 0, 0, 4, (off + 1024))
+		a_2 := xaSimdVyXorm(xaSimdVyLd(a, 1, 4, (off + 32)), 1, 1, 4, (off + 1056))
+		a_3 := xaSimdVyXorm(xaSimdVyLd(a_2, 2, 4, (off + 64)), 2, 2, 4, (off + 1088))
+		a_4 := xaSimdVyXorm(xaSimdVyLd(a_3, 3, 4, (off + 96)), 3, 3, 4, (off + 1120))
+		a_5 := func() any {
+			if alTruthy(xorp) {
+				return xaSimdVyXorm(
+					xaSimdVyXorm(
+						xaSimdVyXorm(xaSimdVyXorm(a_4, 0, 0, 7, off), 1, 1, 7, (off + 32)),
+						2,
+						2,
+						7,
+						(off + 64),
+					),
+					3,
+					3,
+					7,
+					(off + 96),
+				)
+			} else {
+				return a_4
+			}
+		}()
+		a_6 := xaSimdVySt(
+			xaSimdVySt(xaSimdVySt(xaSimdVySt(a_5, 7, off, 0), 7, (off + 32), 1), 7, (off + 64), 2),
+			7,
+			(off + 96),
+			3,
+		)
+		return xaSimdA2yStoreLp(a_6, (k + 1), xorp)
+	}
+}
+
+// local
+func xaSimdVyWipe(acc any, off any, n any) any {
+	if (n == 0) {
+		return acc
+	} else {
+		return xaSimdVyWipe(xaSimdVySt(acc, 4, off, 0), (off + 32), (n - 1))
+	}
+}
+
+// Emit `rt_argon2_fill_block_avx2(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+// Frame 2120 B: [0..1023] R, [1024..2047] Z, [2048..2079] ROR24 mask, [2080..2111] ROR16 mask (wiped on exit).
+// local
+func xaRtArgon2Avx2Onto(acc any) any {
+	a0 := xaAsm(
+		acc,
+		label("rt_argon2_fill_block_avx2"),
+		cmpRi(6, 0),
+		jcc("e", ".La2y_zero"),
+		cmpRi(2, 0),
+		jcc("e", ".La2y_zero"),
+		subRi(4, 2120),
+	)
+	a1 := xaSimdVyLd(
+		xaSimdVyLd(
+			xaSimdStoreU32s(
+				xaSimdStoreU32s(
+					a0,
+					0,
+					2048,
+					[]any{100992003, 33619975, 235736075, 168364047, 100992003, 33619975, 235736075, 168364047},
+				),
+				0,
+				2080,
+				[]any{84148994, 16779014, 218893066, 151523086, 84148994, 16779014, 218893066, 151523086},
+			),
+			14,
+			4,
+			2048,
+		),
+		15,
+		4,
+		2080,
+	)
+	a2 := xaSimdA2yColsLp(xaSimdA2yRowsLp(xaSimdA2yLoadLp(a1, 0), 0), 0)
+	a3 := xaAsm(a2, cmpRi(1, 0), jcc("ne", ".La2y_stx"))
+	a4 := xaAsm(xaSimdA2yStoreLp(a3, 0, nil), jmp(".La2y_wipe"), label(".La2y_stx"))
+	a5 := xaAsm(xaSimdA2yStoreLp(a4, 0, true), label(".La2y_wipe"), vpxorYyy(0, 0, 0))
+	return xaAsm(
+		xaSimdVzeroall(xaSimdVyWipe(a5, 0, 66)),
+		addRi(4, 2120),
+		movRi(0, 1),
+		ret(),
+		label(".La2y_zero"),
+		xorRr(0, 0),
+		ret(),
+	)
+}
+
 func xaRtAeadSimdX64Ir() any {
 	return reverse(
 		func() any {
@@ -3604,7 +4240,9 @@ func xaRtAeadSimdX64Ir() any {
 			__th_3 := xaRtSha512Avx512Onto(__th_2)
 			__th_4 := xaRtAeadSivOnto(__th_3)
 			__th_5 := xaRtKeccak1xAvx512Onto(__th_4)
-			return xaRtKeccak1xAbsorbAvx512Onto(__th_5)
+			__th_6 := xaRtKeccak1xAbsorbAvx512Onto(__th_5)
+			__th_7 := xaRtArgon2Avx512Onto(__th_6)
+			return xaRtArgon2Avx2Onto(__th_7)
 		}(),
 	)
 }

@@ -1070,7 +1070,9 @@ func xaVlinSvSetSubtag(_ rtn: Any?) -> Any? {
     } else if (rtn == "rt_b_i32_vec_set" ||
         rtn == "rt_fbip_i32_vec_set" ||
         rtn == "rt_b_u8_vec_resample_h" ||
-        rtn == "rt_fbip_u8_vec_resample_h") {
+        rtn == "rt_fbip_u8_vec_resample_h" ||
+        rtn == "rt_b_i32_vec_argon2_fill_block" ||
+        rtn == "rt_fbip_i32_vec_argon2_fill_block") {
         return 184
     } else if (rtn == "rt_b_u8_vec_set" ||
         rtn == "rt_fbip_u8_vec_set" ||

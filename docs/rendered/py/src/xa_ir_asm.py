@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 219 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3056,7 +3056,7 @@ def xa_gcd_fwd(xs, i, gen, kill, evs, st):
             elif al_truthy(st[1]):
                 return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([7, i, 0], xa_gcd_flush(gen, kill, evs)), st)
             else:
-                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), gen, kill, evs, st)
+                return xa_gcd_fwd(tail(xs), al_wrap((i + 1)), 0, 0, cons([8], xa_gcd_flush(gen, kill, evs)), st)
         elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8):
             id = st[0].get(head(tail(ins)))
             if (not (st[5] is None)):
@@ -3208,11 +3208,25 @@ def xa_gcd_zeros(k, acc):
     else:
         return xa_gcd_zeros(al_wrap((k - 1)), cons(0, acc))
 
+# Mask of GC slots unconditionally written (and never read before written) in the entry straight-line prefix
+# before the first label, branch, exit, or safepoint. `evs` is in reverse program order, so the entry prefix
+# is the final contiguous run of tag-0 `(vec 0 gen kill)` events.
+def xa_gcd_entry_kill(evs, gen, kill):
+    if (evs is None):
+        return (kill & (gen ^ -1))
+    else:
+        e = head(evs)
+        if al_num_eq(e[0], 0):
+            return xa_gcd_entry_kill(tail(evs), (e[1] | (gen & (e[2] ^ -1))), (kill | e[2]))
+        else:
+            return xa_gcd_entry_kill(tail(evs), 0, 0)
+
 # Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
-# count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
-# count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
-# safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
-# every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+# count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue or entry prefix, always
+# scanned). The count known to be in [rbp-8] is F at every block region start (label) and the stored need after each
+# store; a safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after
+# nil-filling every dead slot between `l1` and `nd` (slots < `l1` were already scanned at every earlier safepoint in
+# this straight-line region, while slots >= `l1` may hold stale pointers from an earlier GC and must be nil-filled).
 def xa_gcd_decide(recs, l, rg, base, acc):
     if (recs is None):
         return reverse(acc)
@@ -3225,7 +3239,7 @@ def xa_gcd_decide(recs, l, rg, base, acc):
         if (l1 >= nd):
             return xa_gcd_decide(tail(recs), l1, rc[2], base, acc)
         else:
-            return xa_gcd_decide(tail(recs), nd, rc[2], base, cons([rc[3], (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(base)) ^ -1)), nd], acc))
+            return xa_gcd_decide(tail(recs), nd, rc[2], base, cons([rc[3], (xa_gcd_lowmask(nd) & ((le | xa_gcd_lowmask(l1)) ^ -1)), nd], acc))
 
 # Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator.
 def xa_gcd_emit_fills(m, i, acc):
@@ -3331,7 +3345,9 @@ def xa_gcd_rewrite(xs, chunks, i, plan, acc):
 # raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
 # materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
 # enter every such label.
-def xa_gcd_run(chunks, ns, base, dnew, dold, nogc, cold):
+# Extended entry point returning `(initmask plan count ekill)` or nil when the pass declines (`ekill` is the entry
+# straight-line unconditionally-written slot mask, valid only for suppressing prologue nil-fills below the floor).
+def xa_gcd_run_ex(chunks, ns, base, dnew, dold, nogc, cold):
     if ((ns <= base) or (ns > 50) or (chunks is None)):
         return None
     else:
@@ -3359,18 +3375,32 @@ def xa_gcd_run(chunks, ns, base, dnew, dold, nogc, cold):
         else:
             nl = al_len(ids)
             sol = xa_gcd_solve(head(fw), nl, hids, vec(*(xa_gcd_zeros(nl, None))), 0)
-            fl = (ns if (sol is None) else (base if (not al_truthy(xa_gcd_needs_above_p(tail(sol), base))) else (
-                lambda pos:
-                    xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base)
-            )(vec(*(xa_gcd_label_pos(head(fw), None))))))
-            if (fl >= ns):
+            if (sol is None):
                 return None
             else:
-                return [
-                    ((xa_gcd_lowmask(fl) | head(sol)) & (xa_gcd_lowmask(base) ^ -1)),
-                    xa_gcd_decide(tail(sol), fl, -1, fl, None),
-                    fl
-                ]
+                fl = (
+                    base
+                    if (not al_truthy(xa_gcd_needs_above_p(tail(sol), base)))
+                    else (
+                        lambda pos:
+                            xa_gcd_loop_floor(tail(sol), cold, xa_gcd_back_edges(head(fw), pos, hids, xa_gcd_iota(nl, None), None), pos, base)
+                    )(vec(*(xa_gcd_label_pos(head(fw), None))))
+                )
+                ekill = (0 if (fl <= base) else xa_gcd_entry_kill(head(fw), 0, 0))
+                initm = (((xa_gcd_lowmask(fl) & (ekill ^ -1)) | head(sol)) & (xa_gcd_lowmask(base) ^ -1))
+                fullm = (xa_gcd_lowmask(ns) & (xa_gcd_lowmask(base) ^ -1))
+                if ((fl >= ns) and al_num_eq(initm, fullm)):
+                    return None
+                else:
+                    return [initm, (None if (fl >= ns) else xa_gcd_decide(tail(sol), fl, -1, fl, None)), fl, ekill]
+
+# Public 3-tuple entry point returning `(initmask plan count)` or nil (see `xa-gcd-run-ex`).
+def xa_gcd_run(chunks, ns, base, dnew, dold, nogc, cold):
+    r = xa_gcd_run_ex(chunks, ns, base, dnew, dold, nogc, cold)
+    if (r is None):
+        return None
+    else:
+        return [nth(0, r), nth(1, r), nth(2, r)]
 
 # Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
 def xa_gas_mem(base: int, disp: int) -> str:

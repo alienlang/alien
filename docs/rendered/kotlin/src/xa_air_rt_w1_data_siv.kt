@@ -3185,7 +3185,7 @@ private fun xaAirRtW1dKeccakAvx512(): Any? {
     )
 }
 
-// Portable fallback stubs for the five x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
+// Portable fallback stubs for the seven x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
 fun xaAirRtW1dSimdX64Stubs(): Any? {
     return listOf(
         listOf(
@@ -3233,6 +3233,34 @@ fun xaAirRtW1dSimdX64Stubs(): Any? {
                 listOf("nblk", "i64"),
                 listOf("rate", "i64"),
                 listOf("rcp", "i64")
+            ),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf("ret", 0L)
+        ),
+        listOf(
+            "routine",
+            "rt_argon2_fill_block_avx512",
+            listOf(
+                listOf("dstp", "i64"),
+                listOf("prevp", "i64"),
+                listOf("refp", "i64"),
+                listOf("xorp", "i64")
+            ),
+            "->",
+            listOf("i64"),
+            listOf("attrs", "noguard"),
+            listOf("ret", 0L)
+        ),
+        listOf(
+            "routine",
+            "rt_argon2_fill_block_avx2",
+            listOf(
+                listOf("dstp", "i64"),
+                listOf("prevp", "i64"),
+                listOf("refp", "i64"),
+                listOf("xorp", "i64")
             ),
             "->",
             listOf("i64"),

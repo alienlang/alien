@@ -1918,7 +1918,10 @@ xa_builtin_info_i32(Name) ->
                                                         true -> [4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"];
                                                         false -> case (Name =:= "i32-vec-mask-range") of
                                                             true -> [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"];
-                                                            false -> nil
+                                                            false -> case (Name =:= "i32-vec-argon2-fill-block") of
+                                                                true -> [7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"];
+                                                                false -> nil
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -4601,7 +4604,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                         ((Argc =:= 4) andalso (Hname =:= "i32-vec-filter-sel")) orelse
                                                         ((Argc =:= 5) andalso
                                                             al_truthy(xa_str_in(Hname, ["i32-vec-filter-range", "f64-vec-filter-sel"]))) orelse
-                                                        ((Argc =:= 7) andalso (Hname =:= "i32-vec-pack-cond")) orelse
+                                                        ((Argc =:= 7) andalso
+                                                            al_truthy(xa_str_in(Hname, ["i32-vec-pack-cond", "i32-vec-argon2-fill-block"]))) orelse
                                                         ((Argc =:= 8) andalso (Hname =:= "u8-vec-resample-h")) orelse
                                                         ((Argc =:= 10) andalso (Hname =:= "f32-vec-rng-select"))) of
                                                         true -> "i32-vec";

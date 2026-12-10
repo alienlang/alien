@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3840,7 +3840,7 @@ func xaGcdFwd(xs any, i any, gen any, kill any, evs any, st any) any {
 					st,
 				)
 			} else {
-				return xaGcdFwd(alTail(xs), alWrap((i + 1)), gen, kill, evs, st)
+				return xaGcdFwd(alTail(xs), alWrap((i + 1)), 0, 0, alCons([]any{8}, xaGcdFlush(gen, kill, evs)), st)
 			}
 		case 7, 8:
 			id := alGet(alVecRef(st, 0), alHead(alTail(ins)))
@@ -4109,11 +4109,32 @@ func xaGcdZeros(k any, acc any) any {
 	}
 }
 
+// Mask of GC slots unconditionally written (and never read before written) in the entry straight-line prefix
+// before the first label, branch, exit, or safepoint. `evs` is in reverse program order, so the entry prefix
+// is the final contiguous run of tag-0 `(vec 0 gen kill)` events.
+func xaGcdEntryKill(evs any, gen any, kill any) any {
+	if (evs == nil) {
+		return (kill & (gen ^ -1))
+	} else {
+		e := alHead(evs)
+		if (alVecRef(e, 0) == 0) {
+			return xaGcdEntryKill(
+				alTail(evs),
+				(alVecRef(e, 1) | (gen & (alVecRef(e, 2) ^ -1))),
+				(kill | alVecRef(e, 2)),
+			)
+		} else {
+			return xaGcdEntryKill(alTail(evs), 0, 0)
+		}
+	}
+}
+
 // Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
-// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
-// count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
-// safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
-// every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+// count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue or entry prefix, always
+// scanned). The count known to be in [rbp-8] is F at every block region start (label) and the stored need after each
+// store; a safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after
+// nil-filling every dead slot between `l1` and `nd` (slots < `l1` were already scanned at every earlier safepoint in
+// this straight-line region, while slots >= `l1` may hold stale pointers from an earlier GC and must be nil-filled).
 func xaGcdDecide(recs any, l any, rg any, base any, acc any) any {
 	if (recs == nil) {
 		return reverse(acc)
@@ -4131,7 +4152,7 @@ func xaGcdDecide(recs any, l any, rg any, base any, acc any) any {
 				nd,
 				alVecRef(rc, 2),
 				base,
-				alCons([]any{alVecRef(rc, 3), (xaGcdLowmask(nd) & ((le | xaGcdLowmask(base)) ^ -1)), nd}, acc),
+				alCons([]any{alVecRef(rc, 3), (xaGcdLowmask(nd) & ((le | xaGcdLowmask(l1)) ^ -1)), nd}, acc),
 			)
 		}
 	}
@@ -4312,7 +4333,9 @@ func xaGcdRewrite(xs any, chunks any, i any, plan any, acc any) any {
 // raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
 // materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
 // enter every such label.
-func xaGcdRun(chunks any, ns any, base any, dnew any, dold any, nogc any, cold any) any {
+// Extended entry point returning `(initmask plan count ekill)` or nil when the pass declines (`ekill` is the entry
+// straight-line unconditionally-written slot mask, valid only for suppressing prologue nil-fills below the floor).
+func xaGcdRunEx(chunks any, ns any, base any, dnew any, dold any, nogc any, cold any) any {
 	if ((ns <= base) || (ns > 50) || (chunks == nil)) {
 		return nil
 	} else {
@@ -4340,32 +4363,48 @@ func xaGcdRun(chunks any, ns any, base any, dnew any, dold any, nogc any, cold a
 		} else {
 			nl := alLen(ids)
 			sol := xaGcdSolve(alHead(fw), nl, hids, alApply(vec, xaGcdZeros(nl, nil)), 0)
-			fl := func() any {
-				if (sol == nil) {
-					return ns
-				} else if (!(alTruthy(xaGcdNeedsAboveP(alTail(sol), base)))) {
-					return base
-				} else {
-					pos := alApply(vec, xaGcdLabelPos(alHead(fw), nil))
-					return xaGcdLoopFloor(
-						alTail(sol),
-						cold,
-						xaGcdBackEdges(alHead(fw), pos, hids, xaGcdIota(nl, nil), nil),
-						pos,
-						base,
-					)
-				}
-			}()
-			if (fl >= ns) {
+			if (sol == nil) {
 				return nil
 			} else {
-				return []any{
-					((xaGcdLowmask(fl) | alHead(sol)) & (xaGcdLowmask(base) ^ -1)),
-					xaGcdDecide(alTail(sol), fl, -1, fl, nil),
-					fl,
+				fl := func() any {
+					if (!(alTruthy(xaGcdNeedsAboveP(alTail(sol), base)))) {
+						return base
+					} else {
+						pos := alApply(vec, xaGcdLabelPos(alHead(fw), nil))
+						return xaGcdLoopFloor(
+							alTail(sol),
+							cold,
+							xaGcdBackEdges(alHead(fw), pos, hids, xaGcdIota(nl, nil), nil),
+							pos,
+							base,
+						)
+					}
+				}()
+				ekill := func() any { if (fl <= base) { return 0 }; return xaGcdEntryKill(alHead(fw), 0, 0) }()
+				initm := (((xaGcdLowmask(fl) & (ekill ^ -1)) | alHead(sol)) & (xaGcdLowmask(base) ^ -1))
+				fullm := (xaGcdLowmask(ns) & (xaGcdLowmask(base) ^ -1))
+				if ((fl >= ns) && (initm == fullm)) {
+					return nil
+				} else {
+					return []any{
+						initm,
+						func() any { if (fl >= ns) { return nil }; return xaGcdDecide(alTail(sol), fl, -1, fl, nil) }(),
+						fl,
+						ekill,
+					}
 				}
 			}
 		}
+	}
+}
+
+// Public 3-tuple entry point returning `(initmask plan count)` or nil (see `xa-gcd-run-ex`).
+func xaGcdRun(chunks any, ns any, base any, dnew any, dold any, nogc any, cold any) any {
+	r := xaGcdRunEx(chunks, ns, base, dnew, dold, nogc, cold)
+	if (r == nil) {
+		return nil
+	} else {
+		return []any{nth(0, r), nth(1, r), nth(2, r)}
 	}
 }
 

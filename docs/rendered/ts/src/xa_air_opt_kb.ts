@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 243 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -163,19 +163,29 @@ export function xaAirOptKbShl(w: unknown, k: bigint): unknown {
   }
 }
 
-/** Arithmetic right shift by k in 0..63: floor division replicates the sign bit. */
+/** Arithmetic right shift by k in 0..63: fixnum shift fast path avoids BigInt division on 61-bit words. */
 export function xaAirOptKbSar(w: unknown, k: bigint): unknown {
   if ((k === 0n)) {
     return w;
+  } else if (al_truthy(xaAirLFixnumFits(w))) {
+    return (w >> (((k > 60n) ? 60n : k) & 63n));
   } else {
     return al_div(w, xaAirOptKbPow2(k));
   }
 }
 
-/** Logical right shift by k in 0..63 of the unsigned view. */
+/** Logical right shift by k in 0..63 of the unsigned view, avoiding BigInt divmod whenever the result fits a fixnum. */
 export function xaAirOptKbShr(w: unknown, k: bigint): unknown {
   if ((k === 0n)) {
     return w;
+  } else if ((al_truthy(xaAirLFixnumFits(w)) && (w >= 0n))) {
+    if ((k >= 60n)) {
+      return 0n;
+    } else {
+      return (w >> (k & 63n));
+    }
+  } else if ((al_truthy(xaAirLFixnumFits(w)) && (k >= 5n))) {
+    return al_wrap((al_wrap((1n << (al_wrap((64n - k)) & 63n))) + (w >> (k & 63n))));
   } else {
     return al_div(xaAirOptKbU64(w), xaAirOptKbPow2(k));
   }
@@ -195,10 +205,22 @@ export function xaAirOptKbCoverLoop(n: unknown, acc: unknown): unknown {
   }
 }
 
+/** Fixnum trailing-zero counter avoiding BigInt mod/div on 61-bit words. */
+// local
+function xaAirOptKbTzFx(w: bigint, k: bigint): bigint {
+  if ((!((w & 1n) === 0n))) {
+    return k;
+  } else {
+    return xaAirOptKbTzFx((w >> 1n), al_wrap((k + 1n)));
+  }
+}
+
 /** Number of trailing zero bits of a signed word (64 for zero). */
 export function xaAirOptKbTz(w: unknown): unknown {
   if ((w === 0n)) {
     return 64n;
+  } else if (al_truthy(xaAirLFixnumFits(w))) {
+    return xaAirOptKbTzFx(w, 0n);
   } else {
     return xaAirOptKbTzLoop(w, 0n);
   }

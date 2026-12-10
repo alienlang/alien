@@ -1791,3 +1791,598 @@
                   (lp-s (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (xa-air-opt-par-l-fns-opts lfns 2 1) (xa-air-mod-attrs lmod)))))
              (if (equal ls-s lp-s) "OK" "ERR:airl-mismatch"))))))))
 
+;;; ============================================================================
+;;; AIR-L GVN h.refine Canonicalization, Cross-Call Tag/Nil Proofs & shl-3 SR
+;;; ============================================================================
+
+;; Resolves an SSA `val` name through `ref-m` (`h.refine` alias root map) to its underlying root name.
+(def xa-air-opt-gvn-ref-root (v ref-m)
+  (let ((r (if (fx= (map-len ref-m) 0) nil (get ref-m v))))
+    (if (null r) v r)))
+
+;; Rewrites a `'var` operand through `ref-m` for GVN key lookup without altering emitted instruction operands.
+(def- xa-air-opt-gvn-ref-op (a ref-m)
+  (if (and (eq (xa-air-v-op-tag a) 'var) (fx> (map-len ref-m) 0))
+    (let ((r (get ref-m (xa-air-v-op-arg1 a))))
+      (if (null r) a (list 'var r)))
+    a))
+
+;; Computes the GVN key of an instruction while canonicalizing `h.refine`-aliased `val` bases in AIR-L.
+(def xa-air-opt-gvn-key-ref (op args attrs hi valtbl ref-m)
+  (cond
+    ((or hi (fx= (map-len ref-m) 0))
+     (xa-air-opt-gvn-key op args attrs hi valtbl))
+    ((and (equal op "l.val.bits") (pairp args))
+     (let ((a0 (car args)) (na0 (xa-air-opt-gvn-ref-op (car args) ref-m)))
+       (xa-air-opt-gvn-key op (if (eq na0 a0) args (cons na0 (cdr args))) attrs hi valtbl)))
+    ((and (or (equal op "l.load") (equal op "l.load.imm")) (pairp args) (pairp (cdr args)))
+     (let ((b0 (cadr args)) (nb0 (xa-air-opt-gvn-ref-op (cadr args) ref-m)))
+       (xa-air-opt-gvn-key op (if (eq nb0 b0) args (cons (car args) (cons nb0 (cddr args)))) attrs hi valtbl)))
+    (t (xa-air-opt-gvn-key op args attrs hi valtbl))))
+
+;; Updates `(list ref-m vb-m vt-m vtests)` from an AIR-L instruction defining `d0` (`h.refine`, `l.val.bits`, or `l.and _ 7`).
+(def xa-air-opt-gvn-track-vdef (op args d0 facts valtbl vstate)
+  (let ((ref-m (nth 0 vstate)) (vb-m (nth 1 vstate)) (vt-m (nth 2 vstate)) (vtst (nth 3 vstate)))
+    (cond
+      ((and (equal op "h.refine") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
+            (or (null facts) (and (not (xa-air-opt-tags-has-p facts "unique"))
+                                  (not (xa-air-opt-tags-has-p facts "young"))))
+            (xa-air-v-type-is-p (xa-air-v-op-type (car args) valtbl) "val"))
+       (list (put ref-m d0 (xa-air-opt-gvn-ref-root (xa-air-v-op-arg1 (car args)) ref-m)) vb-m vt-m vtst))
+      ((and (equal op "l.val.bits") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
+            (xa-air-v-type-is-p (xa-air-v-op-type (car args) valtbl) "val"))
+       (list ref-m (put vb-m d0 (xa-air-opt-gvn-ref-root (xa-air-v-op-arg1 (car args)) ref-m)) vt-m vtst))
+      ((and (equal op "l.and") (pairp args) (pairp (cdr args)) (fx> (map-len vb-m) 0))
+       (let* ((a (car args)) (b (cadr args))
+              (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b))
+              (vn (cond
+                    ((and (eq ta 'var) (eq tb 'imm-i) (equal (xa-air-v-op-arg1 b) 7)) (xa-air-v-op-arg1 a))
+                    ((and (eq tb 'var) (eq ta 'imm-i) (equal (xa-air-v-op-arg1 a) 7)) (xa-air-v-op-arg1 b))
+                    (t nil)))
+              (vr (if (null vn) nil (get vb-m vn))))
+         (if (null vr) vstate (list ref-m vb-m (put vt-m d0 vr) vtst))))
+      (t vstate))))
+
+;; Classifies an unattributed AIR-L `l.eq`/`l.ne` on a tracked `val` tag or nil test as `(vtag v k eq-p)` or `(vnil v eq-p)`.
+(def xa-air-opt-gvn-vpred-info (op args attrs vstate)
+  (if (or (not (null attrs)) (not (or (equal op "l.eq") (equal op "l.ne")))
+          (not (and (pairp args) (pairp (cdr args)))))
+    nil
+    (let* ((vb-m (nth 1 vstate)) (vt-m (nth 2 vstate))
+           (a (car args)) (b (cadr args))
+           (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b))
+           (vn (cond ((and (eq ta 'var) (eq tb 'imm-i)) (xa-air-v-op-arg1 a))
+                     ((and (eq tb 'var) (eq ta 'imm-i)) (xa-air-v-op-arg1 b))
+                     (t nil)))
+           (kv (cond ((and (eq ta 'var) (eq tb 'imm-i)) (xa-air-v-op-arg1 b))
+                     ((and (eq tb 'var) (eq ta 'imm-i)) (xa-air-v-op-arg1 a))
+                     (t nil)))
+           (eq-p (equal op "l.eq")))
+      (if (or (null vn) (not (numberp kv)) (f64p kv))
+        nil
+        (let ((tv (if (and (fx> (map-len vt-m) 0) (>= kv 0) (<= kv 7)) (get vt-m vn) nil)))
+          (cond
+            ((not (null tv)) (list 'vtag tv kv eq-p))
+            ((and (= kv 7) (fx> (map-len vb-m) 0))
+             (let ((bv (get vb-m vn)))
+               (if (null bv) nil (list 'vnil bv eq-p))))
+            (t nil)))))))
+
+;; Resolves a `vtag`/`vnil` predicate against barrier-safe `av-m` facts, returning `'true`, `'false`, or `nil`.
+(def xa-air-opt-gvn-vpred-lookup (vinfo av-m)
+  (if (or (null vinfo) (fx= (map-len av-m) 0))
+    nil
+    (let ((kind (car vinfo)) (v (nth 1 vinfo)))
+      (if (eq kind 'vtag)
+        (let* ((k (nth 2 vinfo)) (eq-p (nth 3 vinfo))
+               (tk (get av-m (cat "?vtagk:" v))))
+          (if (pairp tk)
+            (if (eq (fx= (nth 3 tk) k) eq-p) 'true 'false)
+            (let ((tf (get av-m (cat "?vtag:" (str k) ":" v))))
+              (if (and (pairp tf) (eq (nth 3 tf) 'false)) (if eq-p 'false 'true) nil))))
+        (let* ((eq-p (nth 2 vinfo))
+               (tn (get av-m (cat "?vnil:" v))))
+          (if (pairp tn)
+            (if (eq (eq (nth 3 tn) 'true) eq-p) 'true 'false)
+            (let ((tk (get av-m (cat "?vtagk:" v))))
+              (if (and (pairp tk) (not (fx= (nth 3 tk) 7))) (if eq-p 'false 'true) nil))))))))
+
+;; Records barrier-safe immutable `val` tag/nil edge facts into GVN state `av` for a branch edge.
+(def xa-air-opt-gvn-vpred-edge (av vinfo edge-true)
+  (if (null vinfo)
+    av
+    (let ((kind (car vinfo)) (v (nth 1 vinfo)))
+      (if (eq kind 'vtag)
+        (let ((k (nth 2 vinfo)) (is-k (eq edge-true (nth 3 vinfo))))
+          (if is-k
+            (xa-air-opt-gvn-av-put av (cat "?vtagk:" v) (list "" "b1" nil k))
+            (xa-air-opt-gvn-av-put av (cat "?vtag:" (str k) ":" v) (list "" "b1" nil 'false))))
+        (let* ((is-nil (eq edge-true (nth 2 vinfo)))
+               (av1 (xa-air-opt-gvn-av-put av (cat "?vnil:" v) (list "" "b1" nil (if is-nil 'true 'false)))))
+          (if is-nil (xa-air-opt-gvn-av-put av1 (cat "?vtagk:" v) (list "" "b1" nil 7)) av1))))))
+
+;; True when GVN key `k` is a dominance-free immutable `val` predicate (`?vtagk:`, `?vtag:`, or `?vnil:`).
+(def- xa-air-opt-gvn-vpred-key-p ((k str))
+  (and (stringp k) (fx>= (len k) 6) (fx= (char-code-at k 0) 63) (fx= (char-code-at k 1) 118)
+       (or (and (fx= (char-code-at k 2) 116) (fx= (char-code-at k 3) 97) (fx= (char-code-at k 4) 103))
+           (and (fx= (char-code-at k 2) 110) (fx= (char-code-at k 3) 105) (fx= (char-code-at k 4) 108)
+                (fx= (char-code-at k 5) 58)))))
+
+;; Copies only `?vtag*:`/`?vnil:` keys from `m` into `acc` (dominance-free constant-folding facts across pruned edges).
+(def- xa-air-opt-gvn-keep-vpreds-loop (ks m acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xa-air-opt-gvn-keep-vpreds-loop (cdr ks) m
+        (if (xa-air-opt-gvn-vpred-key-p k) (xa-air-opt-gvn-av-put acc k (get m k)) acc)))))
+
+;; Retains only dominance-free `?vtag*:`/`?vnil:` facts from GVN state `av` (used when dead preds were skipped).
+(def xa-air-opt-gvn-only-vpreds (av)
+  (let ((m (vec-ref av 0)))
+    (if (fx= (map-len m) 0) av (xa-air-opt-gvn-keep-vpreds-loop (map-keys m) m (xa-air-opt-gvn-av-empty)))))
+
+;; True when predecessor exit state `st` represents a dead edge into block `bname`.
+(def xa-air-opt-gvn-edge-dead-p (st bname)
+  (and (pairp st)
+       (or (eq (cdr st) 'dead)
+           (and (pairp (cdr st)) (eq (car (cdr st)) 'only) (not (equal (cdr (cdr st)) bname))))))
+
+;; Partitions `preds` relative to `bname`: returns `'unknown` if any pred is unvisited, else `(live-preds . had-dead)`.
+(def xa-air-opt-gvn-live-preds (preds exit-m bname live had-dead)
+  (if (null preds)
+    (cons live had-dead)
+    (let ((st (get exit-m (car preds))))
+      (cond
+        ((null st) 'unknown)
+        ((xa-air-opt-gvn-edge-dead-p st bname)
+         (xa-air-opt-gvn-live-preds (cdr preds) exit-m bname live t))
+        (t (xa-air-opt-gvn-live-preds (cdr preds) exit-m bname (cons (car preds) live) had-dead))))))
+
+;; Intersects available definitions at a CFG join. An unvisited predecessor (including a backedge)
+;; supplies no facts. Equality of the defining SSA name ensures every retained value dominates.
+(def xa-air-opt-gvn-in-rest (preds exit-m bname av)
+  (if (or (null preds) (fx= (map-len (vec-ref av 0)) 0))
+    av
+    (let ((state (get exit-m (car preds))))
+      (if (null state)
+        (xa-air-opt-gvn-av-empty)
+        (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname
+          (xa-air-opt-gvn-av-inter av (xa-air-opt-gvn-in-edge state bname)))))))
+
+;; Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
+;; exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
+(def xa-air-opt-gvn-preds-ok-p (preds exit-m) -> bool
+  (if (null preds)
+    t
+    (let ((st (get exit-m (car preds))))
+      (if (or (null st) (and (or (not (pairp (cdr st))) (eq (car (cdr st)) 'only)) (fx= (vec-ref (car st) 2) 0)))
+        nil
+        (xa-air-opt-gvn-preds-ok-p (cdr preds) exit-m)))))
+
+;; Zero-alloc check: true if any predecessor in `preds` is folded-dead or an `'only` jump to another block.
+(def- xa-air-opt-gvn-any-dead-p (preds exit-m bname) -> bool
+  (if (null preds)
+    nil
+    (let ((st (get exit-m (car preds))))
+      (if (and (not (null st)) (xa-air-opt-gvn-edge-dead-p st bname))
+        t
+        (xa-air-opt-gvn-any-dead-p (cdr preds) exit-m bname)))))
+
+;; Resolves multi-predecessor GVN join in `xa-air-opt-gvn-in`, using zero-alloc fast path when no predecessor is folded-dead.
+(def xa-air-opt-gvn-in-multi (preds exit-m bname)
+  (if (not (xa-air-opt-gvn-any-dead-p preds exit-m bname))
+    (let ((s0 (get exit-m (car preds))))
+      (cond
+        ((null s0) (xa-air-opt-gvn-av-empty))
+        ((and (or (not (pairp (cdr s0))) (eq (car (cdr s0)) 'only)) (fx= (vec-ref (car s0) 2) 0))
+         (xa-air-opt-gvn-av-empty))
+        ((not (xa-air-opt-gvn-preds-ok-p (cdr preds) exit-m)) (xa-air-opt-gvn-av-empty))
+        (t (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname (xa-air-opt-gvn-in-edge s0 bname)))))
+    (let ((lp (xa-air-opt-gvn-live-preds preds exit-m bname nil nil)))
+      (cond
+        ((eq lp 'unknown) (xa-air-opt-gvn-av-empty))
+        ((null (car lp)) 'dead)
+        (t (let* ((lps (car lp))
+                  (s0 (get exit-m (car lps)))
+                  (av0 (cond
+                         ((null (cdr lps)) (xa-air-opt-gvn-in-edge s0 bname))
+                         ((and (or (not (pairp (cdr s0))) (eq (car (cdr s0)) 'only)) (fx= (vec-ref (car s0) 2) 0))
+                          (xa-air-opt-gvn-av-empty))
+                         ((not (xa-air-opt-gvn-preds-ok-p (cdr lps) exit-m)) (xa-air-opt-gvn-av-empty))
+                         (t (xa-air-opt-gvn-in-rest (cdr lps) exit-m bname (xa-air-opt-gvn-in-edge s0 bname))))))
+             (if (cdr lp) (xa-air-opt-gvn-only-vpreds av0) av0)))))))
+
+;; True when `facts` carries `(kind <str>)` with `<str>` matching `k` or any typed-vec/strbuf kind (`k` = nil).
+(def- xa-air-opt-sr-kind-match-p (facts want-str)
+  (cond
+    ((null facts) nil)
+    ((and (pairp (car facts)) (equal (car (car facts)) "kind") (pairp (cdr (car facts))))
+     (let ((k (nth 1 (car facts))))
+       (if (if want-str
+             (equal k "string")
+             (or (equal k "i64-vec") (equal k "f64-vec") (equal k "i32-vec")
+                 (equal k "f32-vec") (equal k "u8-vec") (equal k "strbuf")))
+         t
+         (xa-air-opt-sr-kind-match-p (cdr facts) want-str))))
+    (t (xa-air-opt-sr-kind-match-p (cdr facts) want-str))))
+
+;; True when an `l.load` reads a `val`-typed string byte length (offset 6) or packed-vec/strbuf length (offset 3), proving fit61.
+(def xa-air-opt-l-sr-len-load-fit61-p (args valtbl)
+  (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
+       (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i)
+       (let ((off (xa-air-v-op-arg1 (nth 2 args))))
+         (and (or (equal off 6) (equal off 3))
+              (eq (xa-air-v-op-tag (cadr args)) 'var)
+              (eq (xa-air-v-op-tag (car args)) 'imm-type)
+              (xa-air-v-type-is-p (xa-air-v-op-arg1 (car args)) "i64")
+              (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 (cadr args)) valtbl)))
+                (and (not (null ve)) (xa-air-v-type-is-p (nth 1 ve) "val")
+                     (xa-air-opt-sr-kind-match-p (nth 2 ve) (equal off 6))))))))
+
+;; True when comparison `attrs` contains only nil or `(k0/k1 ...)` hint pairs (excluding CT-taint or special attrs).
+(def xa-air-opt-l-sr-cmp-attrs-ok-p (attrs)
+  (cond
+    ((null attrs) t)
+    ((not (pairp attrs)) nil)
+    ((and (pairp (car attrs))
+          (let ((k (str (car (car attrs))))) (or (equal k "k0") (equal k "k1"))))
+     (xa-air-opt-l-sr-cmp-attrs-ok-p (cdr attrs)))
+    (t nil)))
+
+;; Collects single-result `(l.shl _ (i 3))` dst vars in `insts[i..n)` into `shl-m` (tests `(i 3)` before `str`).
+(def- xa-air-opt-shl3-defs-insts ((insts vec) (i i64) (n i64) shl-m)
+  (if (fx>= i n)
+    shl-m
+    (let* ((ins (vec-ref insts i))
+           (args (xa-air-inst-args ins)))
+      (xa-air-opt-shl3-defs-insts insts (fx+ i 1) n
+        (if (and (pairp args) (pairp (cdr args)) (null (cddr args))
+                 (eq (xa-air-v-op-tag (cadr args)) 'imm-i) (= (xa-air-v-op-arg1 (cadr args)) 3)
+                 (let ((op0 (xa-air-inst-op ins)))
+                   (equal (if (stringp op0) op0 (str op0)) "l.shl"))
+                 (pairp (xa-air-inst-dsts ins)) (null (cdr (xa-air-inst-dsts ins))))
+          (let ((d (xa-air-v-dst-name (car (xa-air-inst-dsts ins))))) (put shl-m d d))
+          shl-m)))))
+
+;; Collects all `(l.shl _ (i 3))` dst vars across `blocks[b..nb)` into `shl-m` (empty map => zero further work).
+(def- xa-air-opt-shl3-defs-blks ((blocks vec) (b i64) (nb i64) shl-m)
+  (if (fx>= b nb)
+    shl-m
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-opt-shl3-defs-blks blocks (fx+ b 1) nb (xa-air-opt-shl3-defs-insts insts 0 (vec-len insts) shl-m)))))
+
+;; Collects `(l.fix.word (var s))` dsts where `s` is in `shl-m` into `fw-m` (`fw -> s`).
+(def- xa-air-opt-shl3-fw-insts ((insts vec) (i i64) (n i64) shl-m fw-m)
+  (if (fx>= i n)
+    fw-m
+    (let* ((ins (vec-ref insts i))
+           (args (xa-air-inst-args ins)))
+      (xa-air-opt-shl3-fw-insts insts (fx+ i 1) n shl-m
+        (if (and (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var)
+                 (has shl-m (xa-air-v-op-arg1 (car args)))
+                 (let ((op0 (xa-air-inst-op ins))) (equal (if (stringp op0) op0 (str op0)) "l.fix.word"))
+                 (pairp (xa-air-inst-dsts ins)) (null (cdr (xa-air-inst-dsts ins))))
+          (put fw-m (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) (xa-air-v-op-arg1 (car args)))
+          fw-m)))))
+
+;; Walks `blocks[b..nb)` collecting `l.fix.word` wrappers of watched `l.shl _ 3` vars.
+(def- xa-air-opt-shl3-fw-blks ((blocks vec) (b i64) (nb i64) shl-m fw-m)
+  (if (fx>= b nb)
+    fw-m
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-opt-shl3-fw-blks blocks (fx+ b 1) nb shl-m (xa-air-opt-shl3-fw-insts insts 0 (vec-len insts) shl-m fw-m)))))
+
+;; Collects `(l.val.bits (var fw))` dsts where `fw` is in `fw-m` into `watch-m` (`vb -> shl-root`).
+(def- xa-air-opt-shl3-vb-insts ((insts vec) (i i64) (n i64) fw-m watch-m)
+  (if (fx>= i n)
+    watch-m
+    (let* ((ins (vec-ref insts i))
+           (args (xa-air-inst-args ins)))
+      (xa-air-opt-shl3-vb-insts insts (fx+ i 1) n fw-m
+        (if (and (pairp args) (null (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var)
+                 (has fw-m (xa-air-v-op-arg1 (car args)))
+                 (let ((op0 (xa-air-inst-op ins))) (equal (if (stringp op0) op0 (str op0)) "l.val.bits"))
+                 (pairp (xa-air-inst-dsts ins)) (null (cdr (xa-air-inst-dsts ins))))
+          (put watch-m (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) (get fw-m (xa-air-v-op-arg1 (car args))))
+          watch-m)))))
+
+;; Walks `blocks[b..nb)` adding `l.val.bits` results of `fw-m` into `watch-m`.
+(def- xa-air-opt-shl3-vb-blks ((blocks vec) (b i64) (nb i64) fw-m watch-m)
+  (if (fx>= b nb)
+    watch-m
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-opt-shl3-vb-blks blocks (fx+ b 1) nb fw-m (xa-air-opt-shl3-vb-insts insts 0 (vec-len insts) fw-m watch-m)))))
+
+;; Merges `ks` from `src-m` into `dst-m`.
+(def- xa-air-opt-shl3-merge-m (ks src-m dst-m)
+  (if (null ks)
+    dst-m
+    (xa-air-opt-shl3-merge-m (cdr ks) src-m (put dst-m (car ks) (get src-m (car ks))))))
+
+;; Marks `bad[watch[v]] = t` for any watched `(var v)` in flat operand list `ops`.
+(def- xa-air-opt-shl3-taint-flat (ops watch-m bad)
+  (if (null ops)
+    bad
+    (let ((a (car ops)))
+      (xa-air-opt-shl3-taint-flat (cdr ops) watch-m
+        (if (eq (xa-air-v-op-tag a) 'var)
+          (let ((root (get watch-m (xa-air-v-op-arg1 a))))
+            (if (null root) bad (put bad root t)))
+          bad)))))
+
+;; Marks `bad[watch[v]] = t` for any watched variable in `ops` (including `blk-ref`/`sw-arm` args).
+(def- xa-air-opt-shl3-taint-ops (ops watch-m bad)
+  (if (null ops)
+    bad
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (xa-air-opt-shl3-taint-ops (cdr ops) watch-m
+        (cond
+          ((eq tg 'var)
+           (let ((root (get watch-m (xa-air-v-op-arg1 a))))
+             (if (null root) bad (put bad root t))))
+          ((eq tg 'blk-ref) (xa-air-opt-shl3-taint-flat (xa-air-v-op-arg2 a) watch-m bad))
+          ((and (eq tg 'sw-arm) (pairp (xa-air-v-op-arg2 a)))
+           (xa-air-opt-shl3-taint-flat (xa-air-v-op-arg2 (xa-air-v-op-arg2 a)) watch-m bad))
+          (t bad))))))
+
+;; True when operand list `ops` (including nested `blk-ref`/`sw-arm` args) mentions any key of `watch-m`.
+(def- xa-air-opt-shl3-any-watched-flat-p (ops watch-m)
+  (cond
+    ((null ops) nil)
+    ((and (eq (xa-air-v-op-tag (car ops)) 'var) (has watch-m (xa-air-v-op-arg1 (car ops)))) t)
+    (t (xa-air-opt-shl3-any-watched-flat-p (cdr ops) watch-m))))
+
+;; Checks flat and `blk-ref`/`sw-arm` instruction operands against `watch-m`.
+(def- xa-air-opt-shl3-any-watched-p (ops watch-m)
+  (if (null ops)
+    nil
+    (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
+      (cond
+        ((and (eq tg 'var) (has watch-m (xa-air-v-op-arg1 a))) t)
+        ((and (eq tg 'blk-ref) (xa-air-opt-shl3-any-watched-flat-p (xa-air-v-op-arg2 a) watch-m)) t)
+        ((and (eq tg 'sw-arm) (pairp (xa-air-v-op-arg2 a))
+              (xa-air-opt-shl3-any-watched-flat-p (xa-air-v-op-arg2 (xa-air-v-op-arg2 a)) watch-m)) t)
+        (t (xa-air-opt-shl3-any-watched-p (cdr ops) watch-m))))))
+
+;; Taints any watched `shl3` root that has a live non-comparison use in `insts[i..n)` (fast-skips unwatched insts).
+(def- xa-air-opt-shl3-bad-insts ((insts vec) (i i64) (n i64) shl-m watch-m fw-m bad)
+  (if (fx>= i n)
+    bad
+    (let* ((ins (vec-ref insts i))
+           (args (xa-air-inst-args ins)))
+      (if (not (xa-air-opt-shl3-any-watched-p args watch-m))
+        (xa-air-opt-shl3-bad-insts insts (fx+ i 1) n shl-m watch-m fw-m bad)
+        (let* ((op0 (xa-air-inst-op ins))
+               (op (if (stringp op0) op0 (str op0)))
+               (ds (xa-air-inst-dsts ins)))
+          (cond
+            ((and (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt")
+                      (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))
+                  (xa-air-opt-l-sr-cmp-attrs-ok-p (xa-air-inst-attrs ins)))
+             (xa-air-opt-shl3-bad-insts insts (fx+ i 1) n shl-m watch-m fw-m
+               (if (fx= (map-len fw-m) 0) bad (xa-air-opt-shl3-taint-flat args fw-m bad))))
+            ((and (equal op "l.fix.word") (pairp ds) (null (cdr ds)) (pairp args) (null (cdr args))
+                  (eq (xa-air-v-op-tag (car args)) 'var) (has shl-m (xa-air-v-op-arg1 (car args))))
+             (xa-air-opt-shl3-bad-insts insts (fx+ i 1) n shl-m watch-m fw-m bad))
+            ((and (equal op "l.val.bits") (pairp ds) (null (cdr ds)) (pairp args) (null (cdr args))
+                  (eq (xa-air-v-op-tag (car args)) 'var) (has fw-m (xa-air-v-op-arg1 (car args))))
+             (xa-air-opt-shl3-bad-insts insts (fx+ i 1) n shl-m watch-m fw-m bad))
+            (t
+             (xa-air-opt-shl3-bad-insts insts (fx+ i 1) n shl-m watch-m fw-m
+               (xa-air-opt-shl3-taint-ops args watch-m bad)))))))))
+
+;; Walks `blocks[b..nb)` tainting watched `shl3` roots that have any non-comparison live use.
+(def- xa-air-opt-shl3-bad-blks ((blocks vec) (b i64) (nb i64) shl-m watch-m fw-m bad)
+  (if (fx>= b nb)
+    bad
+    (let* ((blk (vec-ref blocks b))
+           (tm (xa-air-blk-term blk))
+           (b1 (if (null tm) bad (xa-air-opt-shl3-taint-ops (xa-air-term-args tm) watch-m bad)))
+           (insts (xa-air-blk-insts blk)))
+      (xa-air-opt-shl3-bad-blks blocks (fx+ b 1) nb shl-m watch-m fw-m
+        (xa-air-opt-shl3-bad-insts insts 0 (vec-len insts) shl-m watch-m fw-m b1)))))
+
+;; Builds the compact O(1) `shl3` bad-use map once per function (returns `(cons t bad-m)` or nil when no `l.shl _ 3`).
+(def xa-air-opt-shl3-build-bad ((blocks vec))
+  (let* ((nb (vec-len blocks))
+         (shl-m (xa-air-opt-shl3-defs-blks blocks 0 nb (map))))
+    (if (fx= (map-len shl-m) 0)
+      nil
+      (let* ((fw-m (xa-air-opt-shl3-fw-blks blocks 0 nb shl-m (map)))
+             (w0 (if (fx= (map-len fw-m) 0) shl-m (xa-air-opt-shl3-merge-m (map-keys fw-m) fw-m shl-m)))
+             (watch-m (if (fx= (map-len fw-m) 0) w0 (xa-air-opt-shl3-vb-blks blocks 0 nb fw-m w0))))
+        (cons t (xa-air-opt-shl3-bad-blks blocks 0 nb shl-m watch-m fw-m (map)))))))
+
+;; O(1) check: true when `vn` has zero live non-comparison uses in `bad` (`(cons t bad-m)`).
+(def- xa-air-opt-shl3-ok-p (bad vn)
+  (and (pairp bad) (not (has (cdr bad) vn))))
+
+;; Checks whether an operand is `(l.shl x 3)` in `def-m` (returns `(list vn x)` or nil; zero block scans).
+(def- xa-air-opt-l-sr-shl3-cand (opnd def-m valtbl)
+  (if (not (eq (xa-air-v-op-tag opnd) 'var))
+    nil
+    (let* ((vn (xa-air-v-op-arg1 opnd))
+           (d (get def-m vn)))
+      (if (and (pairp d) (eq (car d) 'shl) (= (nth 2 d) 3)
+               (xa-air-v-type-is-p (xa-air-v-op-type (nth 1 d) valtbl) "i64"))
+        (list vn (nth 1 d))
+        nil))))
+
+;; Exact mathematical `floor(c / 8)` for any 64-bit signed integer `c`, independent of `/` truncation direction.
+(def- xa-air-opt-floor-div8 (c)
+  (let ((q (/ c 8)))
+    (if (> (* q 8) c) (- q 1) q)))
+
+;; Evaluates `(l.cmp (l.shl x 3) C)` or `(l.cmp (l.shl x 3) (l.shl y 3))` once `bad` is resolved.
+(def- xa-air-opt-l-sr-cmp-shl3-eval (opstr c0 c1 ca cb fit61-m valtbl bad)
+  (let ((s0 (if (and (not (null c0)) (xa-air-opt-shl3-ok-p bad (car c0)))
+              (cons (cadr c0) (xa-air-opt-l-op-fit61-p (cadr c0) fit61-m valtbl)) nil))
+        (s1 (if (and (not (null c1)) (xa-air-opt-shl3-ok-p bad (car c1)))
+              (cons (cadr c1) (xa-air-opt-l-op-fit61-p (cadr c1) fit61-m valtbl)) nil)))
+    (cond
+      ((and (not (null s0)) (not (null cb)) (numberp (cdr cb)) (not (f64p (cdr cb)))
+            (xa-air-opt-kb-word-p (cdr cb)))
+       (let ((c (cdr cb)))
+         (cond
+           ((not (= (mod c 8) 0))
+            (let ((q (xa-air-opt-floor-div8 c)))
+              (cond
+                ((equal opstr "l.eq") (cons 'const nil))
+                ((equal opstr "l.ne") (cons 'const t))
+                ((not (cdr s0)) nil)
+                ((or (equal opstr "l.lt") (equal opstr "l.le")) (list 'cmp "l.le" (car s0) (list 'imm-i q)))
+                (t (list 'cmp "l.gt" (car s0) (list 'imm-i q))))))
+           ((cdr s0) (list 'cmp opstr (car s0) (list 'imm-i (/ c 8))))
+           (t nil))))
+      ((and (not (null s1)) (not (null ca)) (numberp (cdr ca)) (not (f64p (cdr ca)))
+            (xa-air-opt-kb-word-p (cdr ca)))
+       (let ((c (cdr ca)))
+         (cond
+           ((not (= (mod c 8) 0))
+            (let ((q (xa-air-opt-floor-div8 c)))
+              (cond
+                ((equal opstr "l.eq") (cons 'const nil))
+                ((equal opstr "l.ne") (cons 'const t))
+                ((not (cdr s1)) nil)
+                ((or (equal opstr "l.lt") (equal opstr "l.le")) (list 'cmp "l.lt" (list 'imm-i q) (car s1)))
+                (t (list 'cmp "l.ge" (list 'imm-i q) (car s1))))))
+           ((cdr s1) (list 'cmp opstr (list 'imm-i (/ c 8)) (car s1)))
+           (t nil))))
+      ((and (not (null s0)) (cdr s0) (not (null s1)) (cdr s1))
+       (list 'cmp opstr (car s0) (car s1)))
+      (t nil))))
+
+;; Lazily builds `shl3` bad-use table ONLY when a signed/equality compare actually has an `(l.shl x 3)` operand,
+;; returning `nil` (no hit, zero scans) or `(cons ndef res)` with `"!shl3!"` cached in `ndef`.
+(def xa-air-opt-l-sr-cmp-shl3 (opstr a0 a1 ca cb attrs def-m fit61-m valtbl blocks)
+  (let ((c0 (xa-air-opt-l-sr-shl3-cand a0 def-m valtbl))
+        (c1 (xa-air-opt-l-sr-shl3-cand a1 def-m valtbl)))
+    (if (or (and (null c0) (null c1))
+            (and (null cb) (null ca) (or (null c0) (null c1)))
+            (not (xa-air-opt-l-sr-cmp-attrs-ok-p attrs))
+            (not (or (equal opstr "l.eq") (equal opstr "l.ne") (equal opstr "l.lt")
+                     (equal opstr "l.le") (equal opstr "l.gt") (equal opstr "l.ge"))))
+      nil
+      (let* ((bad0 (get def-m "!shl3!"))
+             (bad (if (null bad0) (xa-air-opt-shl3-build-bad blocks) bad0))
+             (ndef (if (and (null bad0) (not (null bad))) (put def-m "!shl3!" bad) def-m))
+             (res (if (null bad) nil (xa-air-opt-l-sr-cmp-shl3-eval opstr c0 c1 ca cb fit61-m valtbl bad))))
+        (if (and (null res) (eq ndef def-m)) nil (cons ndef res))))))
+
+;; Collapses a `br` terminator whose true and false `blk-ref` targets are identical into `(jump target)`.
+(def xa-air-opt-collapse-same-br (term)
+  (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br"))
+    (let ((args (xa-air-term-args term)))
+      (if (and (pairp args) (pairp (cdr args)) (pairp (cddr args))
+               (equal (nth 1 args) (nth 2 args)))
+        (xa-air-mk-term "jump" (list (nth 1 args)) (xa-air-term-src term) (xa-air-term-attrs term))
+        term))
+    term))
+
+;; True when `srng` proves `i64` variable `vn` lies within signed 61-bit range `[-2^60, 2^60 - 1]`.
+(def xa-air-opt-dp-srng-fit61-p (vn srng)
+  (let ((r (get srng vn)))
+    (and (pairp r) (not (null (car r))) (not (null (cdr r)))
+         (>= (car r) -1152921504606846976) (<= (cdr r) 1152921504606846975))))
+
+;; Matches `shl3` comparison rewrite inside dom-prop using `ptr-m` (`shl3:` entries), lazily building `bad` on first hit.
+(def xa-air-opt-dp-cmp-shl3 (op a0 a1 attrs ptr-m blocks)
+  (if (or (fx= (map-len ptr-m) 0) (not (fx= (len op) 4)) (not (xa-air-opt-l-sr-cmp-attrs-ok-p attrs))
+          (not (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt")
+                   (equal op "l.le") (equal op "l.gt") (equal op "l.ge"))))
+    nil
+    (let* ((v0 (if (eq (xa-air-v-op-tag a0) 'var) (xa-air-v-op-arg1 a0) nil))
+           (v1 (if (eq (xa-air-v-op-tag a1) 'var) (xa-air-v-op-arg1 a1) nil))
+           (x0 (if (null v0) nil (get ptr-m (cat "shl3:" v0))))
+           (x1 (if (null v1) nil (get ptr-m (cat "shl3:" v1)))))
+      (if (and (null x0) (null x1))
+        nil
+        (let* ((bad0 (get ptr-m "!shl3!"))
+               (bad (if (null bad0) (xa-air-opt-shl3-build-bad blocks) bad0)))
+          (cond
+            ((and (not (null x0)) (eq (xa-air-v-op-tag a1) 'imm-i)
+                  (let ((c (xa-air-v-op-arg1 a1))) (and (numberp c) (not (f64p c)) (xa-air-opt-kb-word-p c) (= (mod c 8) 0)))
+                  (xa-air-opt-shl3-ok-p bad v0))
+             (list op (list 'var x0) (list 'imm-i (/ (xa-air-v-op-arg1 a1) 8))))
+            ((and (not (null x1)) (eq (xa-air-v-op-tag a0) 'imm-i)
+                  (let ((c (xa-air-v-op-arg1 a0))) (and (numberp c) (not (f64p c)) (xa-air-opt-kb-word-p c) (= (mod c 8) 0)))
+                  (xa-air-opt-shl3-ok-p bad v1))
+             (list op (list 'imm-i (/ (xa-air-v-op-arg1 a0) 8)) (list 'var x1)))
+            ((and (not (null x0)) (not (null x1))
+                  (xa-air-opt-shl3-ok-p bad v0) (xa-air-opt-shl3-ok-p bad v1))
+             (list op (list 'var x0) (list 'var x1)))
+            (t nil)))))))
+
+;; Tracks `hdr:`, `sub:`, `shl3:` keys in dom-prop `ptr-m` and `val`-typed length-load `[0, 2^60-1]` intervals in `srng`.
+(def xa-air-opt-dp-track-i64 (d0 op args valtbl ptr-m srng)
+  (cond
+    ((and (equal op "l.load") (pairp args) (pairp (cdr args)) (pairp (cddr args))
+          (eq (xa-air-v-op-tag (car args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (car args))) "i64")
+          (eq (xa-air-v-op-tag (cadr args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i))
+     (let ((v (xa-air-v-op-arg1 (cadr args)))
+           (off (xa-air-v-op-arg1 (nth 2 args))))
+       (cond
+         ((not (xa-air-v-type-is-p (xa-air-v-val-type v valtbl) "val")) nil)
+         ((equal off -5) (cons (put ptr-m (cat "hdr:" d0) v) srng))
+         ((and (equal off 3)
+               (or (and (fx> (map-len ptr-m) 0) (has ptr-m (cat "s104:" v)))
+                   (xa-air-opt-l-sr-len-load-fit61-p args valtbl)))
+          (cons ptr-m (put srng d0 (cons 0 1152921504606846975))))
+         ((and (equal off 6) (xa-air-opt-l-sr-len-load-fit61-p args valtbl))
+          (cons ptr-m (put srng d0 (cons 0 1152921504606846975))))
+         (t nil))))
+    ((and (equal op "l.and") (fx> (map-len ptr-m) 0) (pairp args) (pairp (cdr args)))
+     (let* ((a (car args)) (b (cadr args))
+            (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b))
+            (hn (cond
+                  ((and (eq ta 'var) (eq tb 'imm-i) (equal (xa-air-v-op-arg1 b) 248)) (xa-air-v-op-arg1 a))
+                  ((and (eq tb 'var) (eq ta 'imm-i) (equal (xa-air-v-op-arg1 a) 248)) (xa-air-v-op-arg1 b))
+                  (t nil)))
+            (v (if (null hn) nil (get ptr-m (cat "hdr:" hn)))))
+       (if (null v) nil (cons (put ptr-m (cat "sub:" d0) v) srng))))
+    ((and (equal op "l.shl") (pairp args) (pairp (cdr args))
+          (eq (xa-air-v-op-tag (car args)) 'var) (eq (xa-air-v-op-tag (cadr args)) 'imm-i)
+          (equal (xa-air-v-op-arg1 (cadr args)) 3)
+          (xa-air-opt-dp-srng-fit61-p (xa-air-v-op-arg1 (car args)) srng))
+     (cons (put ptr-m (cat "shl3:" d0) (xa-air-v-op-arg1 (car args))) srng))
+    (t nil)))
+
+;; Records `s104:<v>` in dom-prop `ptr-m` along the edge where `(hdr & 248) == 104` holds.
+(def xa-air-opt-dp-sub104-edge (cinfo ptr-m)
+  (if (or (fx= (map-len ptr-m) 0) (not (pairp cinfo)))
+    ptr-m
+    (let* ((a (nth 1 cinfo)) (b (nth 2 cinfo))
+           (ta (xa-air-v-op-tag a)) (tb (xa-air-v-op-tag b))
+           (sn (cond
+                 ((and (eq ta 'var) (eq tb 'imm-i) (equal (xa-air-v-op-arg1 b) 104)) (xa-air-v-op-arg1 a))
+                 ((and (eq tb 'var) (eq ta 'imm-i) (equal (xa-air-v-op-arg1 a) 104)) (xa-air-v-op-arg1 b))
+                 (t nil)))
+           (v (if (null sn) nil (get ptr-m (cat "sub:" sn)))))
+      (if (null v) ptr-m (put ptr-m (cat "s104:" v) t)))))
+
+;; True when `blks[b..nb)` has a post-DCE empty `(jump _)` passthrough or same-target `(br _ T T)` worth cascading.
+(def xa-air-opt-l-can-cascade-p ((blks vec) (b i64) (nb i64))
+  (if (fx>= b nb)
+    nil
+    (let* ((blk (vec-ref blks b))
+           (tm (xa-air-blk-term blk)))
+      (if (and (not (null tm))
+               (let ((top (str (xa-air-term-op tm))))
+                 (or (and (fx= (vec-len (xa-air-blk-insts blk)) 0) (equal top "jump"))
+                     (and (equal top "br")
+                          (let ((as (xa-air-term-args tm)))
+                            (and (pairp as) (pairp (cdr as)) (pairp (cddr as)) (equal (nth 1 as) (nth 2 as))))))))
+        t
+        (xa-air-opt-l-can-cascade-p blks (fx+ b 1) nb)))))
+
+;; Runs up to `rem` quick post-DCE jump-thread/prune/DCE cleanup rounds to cascade collapsed dead-branch blocks.
+(def xa-air-opt-l-post-dce-cascade (blks blkidx chg has-hnd has-hcase (rem i64))
+  (if (fx<= rem 0)
+    (list blks blkidx chg)
+    (let ((tr (xa-air-opt-l-jump-thread-core-opt blks has-hcase)))
+      (if (null (cdr tr))
+        (list blks blkidx chg)
+        (let* ((pr (xa-air-opt-prune-unreachable-with-rpo (car tr) blkidx nil))
+               (dr (xa-air-opt-dce-after-prune pr (or has-hnd has-hcase))))
+          (xa-air-opt-l-post-dce-cascade (car dr) (nth 1 pr) t has-hnd has-hcase (fx- rem 1)))))))
+

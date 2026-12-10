@@ -733,6 +733,10 @@
              (xa-air-opt-l-sr-f64-load insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1
                tmp-id acc chg acc-keep nchg-keep d0 args ins fit61-m fstore1))
 
+            ((and (fx= c2 108) (equal opstr "l.load") (xa-air-v-type-is-p (xa-air-v-dst-type (car dsts)) "i64")
+                  (pairp (cddr args)) (xa-air-opt-l-sr-len-load-fit61-p args valtbl))
+             (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst (list (put fit61-m d0 t) alloc-m fstore1) tmp-id acc-keep nchg-keep))
+
             ((and (fx= c2 108) (equal opstr "l.loadx") (pairp args))
              (let ((lxf (xa-air-opt-l-fold-loadx-inst dsts args facts isrc attrs ci64-m)))
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id
@@ -1017,7 +1021,8 @@
          (ndef
            (cond
              ((and (equal opstr "l.shl") (not (null cb)) (xa-air-l-fixnum-fits (cdr cb)))
-              (put def-m d0 (list 'shl a0 (fxand (cdr cb) 63))))
+              (let ((sh (fxand (cdr cb) 63)))
+                (if (fx= sh 3) (put (put def-m d0 (list 'shl a0 sh)) "!s3!" t) (put def-m d0 (list 'shl a0 sh)))))
              ((and (equal opstr "l.add") (eq (xa-air-v-op-tag a0) 'var)
                    (not (null cb)) (numberp (cdr cb)) (not (f64p (cdr cb)))
                    (equal (str (xa-air-v-op-type a0 valtbl)) "i64"))
@@ -1274,7 +1279,11 @@
              (sel-op (if (and (not (null vb)) (eq (car vb) 'val-bits)
                               (eq (xa-air-v-op-tag (nth 1 vb)) 'var))
                        (get def-m (xa-air-v-op-arg1 (nth 1 vb)))
-                       nil)))
+                       nil))
+             (shl3-r (if (and (null zb) (null sel-op) (fx= (len opstr) 4) (has def-m "!s3!"))
+                       (xa-air-opt-l-sr-cmp-shl3 opstr a0 a1 ca cb attrs def-m fit61-m valtbl blocks) nil))
+             (def-m1 (if (pairp shl3-r) (car shl3-r) def-m))
+             (shl3 (if (pairp shl3-r) (cdr shl3-r) nil)))
         (cond
           ((and (pairp zb) (cdr zb))
            (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m
@@ -1294,7 +1303,13 @@
                    (xa-air-opt-l-sr-acc insts i ins acc chg t) t))
                (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks
                  tag0-m ci64-m cb1-m (put not-b1-m d0 flag-op) def-m subst ext1 tmp-id acc-keep nchg-keep))))
-          (t (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc-keep nchg-keep)))))))
+          ((and (pairp shl3) (eq (car shl3) 'const))
+           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m (put cb1-m d0 (if (cdr shl3) 'true 'false))
+             not-b1-m def-m1 subst ext1 tmp-id (xa-air-opt-l-sr-acc insts i (xa-air-opt-l-b1-fold-inst dsts isrc nil (cdr shl3)) acc chg t) t))
+          ((and (pairp shl3) (eq (car shl3) 'cmp))
+           (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m1 subst ext1 tmp-id
+             (xa-air-opt-l-sr-acc insts i (xa-air-mk-inst dsts (nth 1 shl3) (list (nth 2 shl3) (nth 3 shl3)) nil isrc nil) acc chg t) t))
+          (t (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m1 subst ext1 tmp-id acc-keep nchg-keep)))))))
 
 ;; Eliminates constant selects or records boolean and fit61 facts about their arms.
 (def- xa-air-opt-l-sr-select ((insts vec) (i i64) (n i64) valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst
@@ -1951,16 +1966,14 @@
            (t1 (car cr))
            (cchg (cdr cr)))
       (if (not (null cchg))
-        cr
+        (cons (xa-air-opt-collapse-same-br t1) t)
         (let ((opstr (str (xa-air-term-op t1))))
-          (if (and (fx> (map-len pt-m) 0)
-                   (or (equal opstr "jump") (equal opstr "br") (equal opstr "switch")))
+          (if (and (fx> (map-len pt-m) 0) (or (equal opstr "jump") (equal opstr "br") (equal opstr "switch")))
             (let ((r (xa-air-opt-l-thread-ops (xa-air-term-args t1) pt-m nil nil)))
               (if (null (cdr r))
                 (cons t1 nil)
-                (cons (xa-air-mk-term (xa-air-term-op t1) (car r)
-                        (xa-air-term-src t1) (xa-air-term-attrs t1))
-                      t)))
+                (let ((nt (xa-air-mk-term (xa-air-term-op t1) (car r) (xa-air-term-src t1) (xa-air-term-attrs t1))))
+                  (cons (if (equal opstr "br") (xa-air-opt-collapse-same-br nt) nt) t))))
             (cons t1 nil)))))))
 
 ;; Threads passthrough block references embedded inside h.case instructions within a block.
