@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 265 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 262 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -461,7 +461,8 @@ pub fn xa_be_wasm_intrinsic_sigs(m: Val) -> Val {
     let __th_5 = xa_sb_put("rt_wasm_host_read", vec!["i64"], __th_4);
     let __th_6 = xa_sb_put("rt_wasm_host_exit", None, __th_5);
     let __th_7 = xa_sb_put("rt_wasm_clock_ns", vec!["i64"], __th_6);
-    xa_sb_put("rt_wasm_wall_ns", vec!["i64"], __th_7)
+    let __th_8 = xa_sb_put("rt_wasm_wall_ns", vec!["i64"], __th_7);
+    xa_sb_put("rt_wasm_stack_trap", None, __th_8)
 }
 
 /// Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers.
@@ -1072,6 +1073,16 @@ pub fn xa_be_wasm_rt_override_routines() -> Val {
                 266240
             ],
             vec![sym("tc-store"), sym("stack-limit"), 266240],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_sb_stack_err",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_wasm_stack_trap"],
             vec![sym("ret")]
         ]
     ]
@@ -1928,7 +1939,7 @@ pub fn xa_be_wasm_ssync_skip(blks: Val, infos: Val, n: Val, across: Val, bparams
     }
 }
 
-/// Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
+/// Arithmetic, memory, and non-allocating string-print helpers the lowering calls.
 pub fn xa_be_wasm_rt_helper_routines() -> Val {
     vec![
         vec![
@@ -2105,42 +2116,116 @@ pub fn xa_be_wasm_rt_helper_routines() -> Val {
                 ],
                 vec![sym("ret")]
             ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_wasm_write_all",
+            vec![vec![sym("fd"), sym("i64")], vec![sym("buf"), sym("i64")], vec![sym("n"), sym("i64")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("off"), sym("i64"), 0]],
+                vec![
+                    sym("while"),
+                    vec![sym("<"), sym("off"), sym("n")],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("rc"),
+                                sym("i64"),
+                                vec![
+                                    sym("call"),
+                                    "rt_wasm_host_write",
+                                    sym("fd"),
+                                    vec![sym("+"), sym("buf"), sym("off")],
+                                    vec![sym("-"), sym("n"), sym("off")]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("rc"), -4],
+                            vec![sym("continue")],
+                            vec![
+                                sym("if"),
+                                vec![sym("<="), sym("rc"), 0],
+                                vec![sym("break")],
+                                vec![sym("set!"), sym("off"), vec![sym("+"), sym("off"), sym("rc")]]
+                            ]
+                        ]
+                    ]
+                ],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_wasm_print_str_sp",
+            vec![vec![sym("fd"), sym("i64")], vec![sym("s"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("obj"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2]]],
+                vec![
+                    sym("call-void"),
+                    "rt_wasm_write_all",
+                    sym("fd"),
+                    vec![sym("+"), sym("obj"), 16],
+                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 8]
+                ],
+                vec![sym("call-void"), "rt_wasm_write_all", sym("fd"), vec![sym("sym-addr"), "rt_wasm_sp_nl"], 1],
+                vec![sym("ret")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_wasm_print_str_fd",
+            vec![vec![sym("fd"), sym("i64")], vec![sym("s"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![vec![sym("obj"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2]]],
+                vec![
+                    sym("call-void"),
+                    "rt_wasm_write_all",
+                    sym("fd"),
+                    vec![sym("+"), sym("obj"), 16],
+                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 8]
+                ],
+                vec![
+                    sym("call-void"),
+                    "rt_wasm_write_all",
+                    sym("fd"),
+                    vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_sp_nl"], 1],
+                    1
+                ],
+                vec![sym("ret"), sym("s")]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_wasm_print_nl_fd",
+            vec![vec![sym("fd"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("call-void"),
+                "rt_wasm_write_all",
+                sym("fd"),
+                vec![sym("+"), vec![sym("sym-addr"), "rt_wasm_sp_nl"], 1],
+                1
+            ],
+            vec![sym("ret"), vec![None]]
         ]
     ]
-}
-
-/// Names of every Alien-S override routine for `caps` and `rt-set` (they replace same-named portable runtime routines).
-pub fn xa_be_wasm_override_names_for(caps: Val, rt_set: Val) -> Val {
-    xa_be_wasm_routine_names(xa_append_fast(
-        xa_be_wasm_filter_present_forms(xa_be_wasm_rt_override_routines(), rt_set, None),
-        xa_be_wasm_rt_diet_overrides(caps, rt_set)
-    ), HashMap::new())
-}
-
-/// Collect routine names of a form list into a set.
-pub fn xa_be_wasm_routine_names(forms: Val, m: Val) -> Val {
-    if forms.is_none() {
-        m
-    } else {
-        xa_be_wasm_routine_names(tail(forms), map_put(m, xa_air_rt_routine_name(head(forms)), true))
-    }
-}
-
-/// Lower all wasm-specific Alien-S routines (including closed-world diet overrides) with runtime-wide signatures.
-pub fn xa_be_wasm_lower_own_for(td: Val, caps: Val, rt_set: Val) -> Val {
-    let own = xa_append_fast(
-        xa_be_wasm_rt_sys_routines(),
-        xa_append_fast(
-            xa_be_wasm_filter_present_forms(xa_be_wasm_rt_override_routines(), rt_set, None),
-            xa_append_fast(
-                xa_be_wasm_rt_diet_overrides(caps, rt_set),
-                xa_append_fast(xa_be_wasm_rt_helper_routines(), xa_be_wasm_rt_ffi_routines())
-            )
-        )
-    );
-    let all = xa_append_fast(xa_air_rt_full_merged_forms_for(td), own);
-    let sigs = xa_be_wasm_intrinsic_sigs(xa_air_rt_scan_mod_sigs(all, xa_air_rt_default_sigs()));
-    xa_air_rt_lower_routines(own, td, sigs)
 }
 
 /// Index of a callable by name (error when missing).
@@ -2406,7 +2491,11 @@ pub fn xa_be_wasm_st64_k_body(off: Val, mc: Val) -> Val {
 /// Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`.
 pub fn xa_be_wasm_pro_body(ng: Val, mc: Val) -> Val {
     let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo() } else { xa_be_wasm_shadow_soft() });
-    let err = (if al_truthy(&(ng)) { "rt_wasm_stack_trap" } else { "rt_sb_stack_err" });
+    let err = if (al_truthy(&(ng)) || (xa_be_wasm_fn_info("rt_sb_stack_err", mc)).is_none()) {
+        "rt_wasm_stack_trap"
+    } else {
+        "rt_sb_stack_err"
+    };
     vec![
         vec![126, 127, 127],
         xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), lget(0), op(173), op(125), ltee(3), i64(lim), op(83), trap_if(err, mc), lget(3), op(167), lget(1), op(106), ltee(4), lget(2), i32(3), op(116), ltee(5), op(106), gget(xa_be_wasm_g_fp()), mem(55, 3, 8), lget(4), lget(5), op(106), lget(2), op(173), mem(55, 3, 0), lget(2), if_(64), lget(4), i32(0), lget(5), mfill(), end(), lget(4), lget(5), op(106), i32(8), op(106), op(173), gset(xa_be_wasm_g_fp()), lget(3), gset(xa_be_wasm_g_ssp()), lget(4))
@@ -2416,7 +2505,11 @@ pub fn xa_be_wasm_pro_body(ng: Val, mc: Val) -> Val {
 /// Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns).
 pub fn xa_be_wasm_pro0_body(ng: Val, mc: Val) -> Val {
     let lim = (if al_truthy(&(ng)) { xa_be_wasm_shadow_lo() } else { xa_be_wasm_shadow_soft() });
-    let err = (if al_truthy(&(ng)) { "rt_wasm_stack_trap" } else { "rt_sb_stack_err" });
+    let err = if (al_truthy(&(ng)) || (xa_be_wasm_fn_info("rt_sb_stack_err", mc)).is_none()) {
+        "rt_wasm_stack_trap"
+    } else {
+        "rt_sb_stack_err"
+    };
     vec![
         vec![126, 127],
         xa_be_wasm_asm(None, gget(xa_be_wasm_g_ssp()), i64(16), op(125), ltee(0), i64(lim), op(83), trap_if(err, mc), lget(0), op(167), ltee(1), gget(xa_be_wasm_g_fp()), mem(55, 3, 8), lget(1), i64(0), mem(55, 3, 0), lget(1), i32(8), op(106), op(173), gset(xa_be_wasm_g_fp()), lget(0), gset(xa_be_wasm_g_ssp()))
@@ -3158,8 +3251,19 @@ pub fn xa_be_wasm_gen_init_program(top_fn: Val, mc0: Val) -> Val {
 /// recorded in mc, program init).
 pub fn xa_be_wasm_gen_rt_init(mc: Val) -> Val {
     let tc = xa_be_wasm_tc_base();
-    let a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(70), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), xa_be_wasm_exit_throw(mc), end(), i32(1), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_try(mc), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64(266240), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_extent", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 0), xa_be_wasm_addr64("rt_wasm_ffi_limit", 0), mem(55, 3, 8), xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 16), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 16), i64((xa_be_wasm_ffi_size(mc) - 16)), mem(55, 3, 8), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), xa_be_wasm_init_call_prog(mc), i32(2), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_catch(mc));
+    let a = xa_be_wasm_asm(None, gget(xa_be_wasm_g_inited()), i32(2), op(70), if_(64), ret(), end(), gget(xa_be_wasm_g_inited()), if_(64), xa_be_wasm_exit_throw(mc), end(), i32(1), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_try(mc), i32(tc), i64(tc), mem(55, 3, 0), i32((tc + 504)), i64(266240), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_mm_brk", 0), xa_be_wasm_addr64("rt_wasm_mmap_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_extent", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 0), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 0), xa_be_wasm_addr64("rt_wasm_ffi_limit", 0), mem(55, 3, 8), xa_be_wasm_addr32("rt_wasm_ffi_free_head", 0), xa_be_wasm_addr64("rt_wasm_ffi_base", 16), mem(55, 3, 0), xa_be_wasm_addr32("rt_wasm_ffi_base", 16), i64((xa_be_wasm_ffi_size(mc) - 16)), mem(55, 3, 8), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), i64(0), i64(0), i64(xa_be_wasm_mg(mc, "nursery")), call_fn("rt_init_main_tc", mc), xa_be_wasm_init_call_prog(mc), xa_be_wasm_init_gc_stress(mc), i32(2), gset(xa_be_wasm_g_inited()), xa_be_wasm_init_catch(mc));
     vec!["__wasm_rt_init", None, None, None, a]
+}
+
+/// Pre-initialize old-gen during startup only when `alien_wasm_gc_stress(1)` is armed before init.
+// local
+fn xa_be_wasm_init_gc_stress(mc: Val, acc: Val) -> Val {
+    if (al_truthy(&(mc.get("caps").get("uses-heap"))) &&
+        (!(xa_be_wasm_fn_info("rt_gc_run", mc)).is_none())) {
+        xa_be_wasm_asm(acc, gget(xa_be_wasm_g_gc_stress()), if_(64), call_fn("rt_gc_run", mc), end())
+    } else {
+        acc
+    }
 }
 
 /// Emit `call xa_init_program` only when the program actually has startup symbols, BigInts, quotes, or top-level forms.
@@ -3607,6 +3711,8 @@ pub fn xa_be_wasm_own_data() -> Val {
         vec![48, xa_be_wasm_msg_oob()],
         vec![0, "rt_wasm_msg_stk"],
         vec![48, xa_be_wasm_msg_stk()],
+        vec![0, "rt_wasm_sp_nl"],
+        vec![48, " \n"],
         vec![50],
         vec![0, "rt_wasm_image_end"]
     ]
@@ -3672,17 +3778,6 @@ pub fn xa_be_wasm_reg_named(specs: Val, idx: Val, mc: Val) -> Val {
     } else {
         let s = head(specs);
         xa_be_wasm_reg_named(tail(specs), al_wrap((idx + 1)), map_put(mc, "fns", map_put(mc.get("fns"), nth(0, s), vec![idx, nth(1, s), nth(2, s), None])))
-    }
-}
-
-/// Drop runtime functions that a wasm override replaces.
-pub fn xa_be_wasm_drop_overridden(fns: Val, names: Val, acc: Val) -> Val {
-    if fns.is_none() {
-        reverse(acc)
-    } else if (!names.get(xa_air_fn_name(head(fns))).is_none()) {
-        xa_be_wasm_drop_overridden(tail(fns), names, acc)
-    } else {
-        xa_be_wasm_drop_overridden(tail(fns), names, cons(head(fns), acc))
     }
 }
 
@@ -3828,14 +3923,19 @@ pub fn xa_be_wasm_thunk_recs(ord: Val, mc: Val, acc: Val) -> Val {
     }
 }
 
-/// Stub records from stub specs.
+/// Stub records from stub specs (dead stubs with unrooted deps use a placeholder; `xa-be-wasm-verify-live-stubs` fails closed if reachable).
 pub fn xa_be_wasm_stub_recs(specs: Val, mc: Val, acc: Val) -> Val {
     if specs.is_none() {
         reverse(acc)
     } else {
         let s = head(specs);
-        let b = xa_be_wasm_stub_body(nth(0, s), mc);
-        xa_be_wasm_stub_recs(tail(specs), mc, cons(vec![nth(0, s), nth(3, s), nth(4, s), nth(0, b), nth(1, b)], acc))
+        let nm = nth(0, s);
+        let b = if (xa_be_wasm_stub_missing_dep(nm, mc)).is_none() {
+            xa_be_wasm_stub_body(nm, mc)
+        } else {
+            vec![None, xa_obj_wasm_unreachable(None)]
+        };
+        xa_be_wasm_stub_recs(tail(specs), mc, cons(vec![nm, nth(3, s), nth(4, s), nth(0, b), nth(1, b)], acc))
     }
 }
 
@@ -4042,24 +4142,21 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
     } else {
         lmod
     };
+    let lmod2 = xa_be_wasm_spec_print_mod(lmod1, data_map);
     let bclo_tbl = xa_air_rt_bclo_table();
-    let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod1, cmod);
+    let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod);
     let bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None);
-    let caps0 = xa_be_wasm_analyze_caps(lmod1, data_map, exps, exts, bclo_flbls);
-    let extra_roots = xa_be_wasm_extra_roots(has_ffi, bclo_flbls, caps0, cmod);
-    let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td, lmod1, extra_roots, None);
-    let rt_mod = head(rt_pr);
-    let rt_lbl_map = tail(rt_pr);
-    let bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod));
-    let rt_mod_data = xa_air_mod_data(rt_mod);
-    let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());
-    let cmod1 = xa_air_preintern_data_loop(rt_mod_data, cmod);
-    let rt_set = xa_be_wasm_fn_name_set(xa_air_mod_funcs(rt_mod), HashMap::new());
-    let caps = xa_be_wasm_refine_caps_from_rt(caps0, rt_mod, rt_set);
-    let own_fns = xa_be_wasm_lower_own_for(td, caps, rt_set);
-    let ovr = xa_be_wasm_override_names_for(caps, rt_set);
-    let ufns = xa_air_mod_funcs(lmod1);
-    let rfns = xa_be_wasm_drop_overridden(xa_air_mod_funcs(rt_mod), ovr, None);
+    let caps0 = xa_be_wasm_analyze_caps(lmod2, data_map, exps, exts, bclo_flbls);
+    let rt_built = xa_be_wasm_build_rt(td, lmod2, cmod, data_map, bclo_flbls, bclo_refs0, exps, exts, caps0);
+    let rfns = nth(0, rt_built);
+    let own_fns = nth(1, rt_built);
+    let rt_dm = nth(2, rt_built);
+    let rt_lbl_map = nth(3, rt_built);
+    let rt_mod_data = nth(4, rt_built);
+    let caps = nth(5, rt_built);
+    let bclo_refs1 = nth(6, rt_built);
+    let cmod1 = (if rt_mod_data.is_none() { cmod } else { xa_air_preintern_data_loop(rt_mod_data, cmod) });
+    let ufns = xa_air_mod_funcs(lmod2);
     let wasi_imps = xa_be_wasm_wasi_imports(wasi);
     let nwi = xa_list_len(wasi_imps);
     let ei = xa_be_wasm_ext_imports(exts, nwi, None, HashMap::new());
@@ -4174,6 +4271,7 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
     let mmap_base = nth(4, dl);
     let mc4 = nth(5, dl);
     let live_seen = nth(6, dl);
+    let _vstubs = xa_be_wasm_verify_live_stubs(stub_specs, live_seen, mc4);
     let thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None);
     let all_recs = xa_append_fast(pre_recs, thunks);
     let fin = xa_be_wasm_finish_funcs_live(all_recs, nimp, thunk_base, live_seen, amap, mc4, None, None);

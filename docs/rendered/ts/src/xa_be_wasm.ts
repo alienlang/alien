@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 265 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 262 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -500,7 +500,8 @@ export function xaBeWasmIntrinsicSigs(m: unknown): unknown {
   const __th_5 = xaSbPut("rt_wasm_host_read", ["i64"], __th_4);
   const __th_6 = xaSbPut("rt_wasm_host_exit", null, __th_5);
   const __th_7 = xaSbPut("rt_wasm_clock_ns", ["i64"], __th_6);
-  return xaSbPut("rt_wasm_wall_ns", ["i64"], __th_7);
+  const __th_8 = xaSbPut("rt_wasm_wall_ns", ["i64"], __th_7);
+  return xaSbPut("rt_wasm_stack_trap", null, __th_8);
 }
 
 /** Wasm emulation of the Linux syscalls the portable runtime issues, plus fail-closed reporting helpers. */
@@ -1067,6 +1068,16 @@ export function xaBeWasmRtOverrideRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_main_stk_limit"]], 0n, 266240n],
       [sym("tc-store"), sym("stack-limit"), 266240n],
+      [sym("ret")]
+    ],
+    [
+      sym("routine"),
+      "rt_sb_stack_err",
+      null,
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_wasm_stack_trap"],
       [sym("ret")]
     ]
   ];
@@ -1944,7 +1955,7 @@ export function xaBeWasmSsyncSkip(blks: unknown, infos: unknown, n: unknown, acr
   }
 }
 
-/** Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier). */
+/** Arithmetic, memory, and non-allocating string-print helpers the lowering calls. */
 export function xaBeWasmRtHelperRoutines(): unknown {
   return [
     [
@@ -2095,42 +2106,116 @@ export function xaBeWasmRtHelperRoutines(): unknown {
         ],
         [sym("ret")]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_write_all",
+      [[sym("fd"), sym("i64")], [sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("off"), sym("i64"), 0n]],
+        [
+          sym("while"),
+          [sym("<"), sym("off"), sym("n")],
+          [
+            sym("let"),
+            [
+              [
+                sym("rc"),
+                sym("i64"),
+                [
+                  sym("call"),
+                  "rt_wasm_host_write",
+                  sym("fd"),
+                  [sym("+"), sym("buf"), sym("off")],
+                  [sym("-"), sym("n"), sym("off")]
+                ]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("=="), sym("rc"), -4n],
+              [sym("continue")],
+              [
+                sym("if"),
+                [sym("<="), sym("rc"), 0n],
+                [sym("break")],
+                [sym("set!"), sym("off"), [sym("+"), sym("off"), sym("rc")]]
+              ]
+            ]
+          ]
+        ],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_print_str_sp",
+      [[sym("fd"), sym("i64")], [sym("s"), sym("val")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("obj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]],
+        [
+          sym("call-void"),
+          "rt_wasm_write_all",
+          sym("fd"),
+          [sym("+"), sym("obj"), 16n],
+          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]
+        ],
+        [sym("call-void"), "rt_wasm_write_all", sym("fd"), [sym("sym-addr"), "rt_wasm_sp_nl"], 1n],
+        [sym("ret")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_print_str_fd",
+      [[sym("fd"), sym("i64")], [sym("s"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let"),
+        [[sym("obj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("s")], 2n]]],
+        [
+          sym("call-void"),
+          "rt_wasm_write_all",
+          sym("fd"),
+          [sym("+"), sym("obj"), 16n],
+          [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]
+        ],
+        [
+          sym("call-void"),
+          "rt_wasm_write_all",
+          sym("fd"),
+          [sym("+"), [sym("sym-addr"), "rt_wasm_sp_nl"], 1n],
+          1n
+        ],
+        [sym("ret"), sym("s")]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_print_nl_fd",
+      [[sym("fd"), sym("i64")]],
+      sym("->"),
+      [sym("val")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("call-void"),
+        "rt_wasm_write_all",
+        sym("fd"),
+        [sym("+"), [sym("sym-addr"), "rt_wasm_sp_nl"], 1n],
+        1n
+      ],
+      [sym("ret"), [null]]
     ]
   ];
-}
-
-/** Names of every Alien-S override routine for `caps` and `rt-set` (they replace same-named portable runtime routines). */
-export function xaBeWasmOverrideNamesFor(caps: unknown, rtSet: unknown): unknown {
-  return xaBeWasmRoutineNames(xaAppendFast(
-    xaBeWasmFilterPresentForms(xaBeWasmRtOverrideRoutines(), rtSet, null),
-    xaBeWasmRtDietOverrides(caps, rtSet)
-  ), new Map());
-}
-
-/** Collect routine names of a form list into a set. */
-export function xaBeWasmRoutineNames(forms: unknown, m: unknown): unknown {
-  if ((forms === null)) {
-    return m;
-  } else {
-    return xaBeWasmRoutineNames(tail(forms), mapPut(m, xaAirRtRoutineName(head(forms)), true));
-  }
-}
-
-/** Lower all wasm-specific Alien-S routines (including closed-world diet overrides) with runtime-wide signatures. */
-export function xaBeWasmLowerOwnFor(td: unknown, caps: unknown, rtSet: unknown): unknown {
-  const own = xaAppendFast(
-    xaBeWasmRtSysRoutines(),
-    xaAppendFast(
-      xaBeWasmFilterPresentForms(xaBeWasmRtOverrideRoutines(), rtSet, null),
-      xaAppendFast(
-        xaBeWasmRtDietOverrides(caps, rtSet),
-        xaAppendFast(xaBeWasmRtHelperRoutines(), xaBeWasmRtFfiRoutines())
-      )
-    )
-  );
-  const all = xaAppendFast(xaAirRtFullMergedFormsFor(td), own);
-  const sigs = xaBeWasmIntrinsicSigs(xaAirRtScanModSigs(all, xaAirRtDefaultSigs()));
-  return xaAirRtLowerRoutines(own, td, sigs);
 }
 
 /** Index of a callable by name (error when missing). */
@@ -2392,7 +2477,11 @@ export function xaBeWasmSt64KBody(off: unknown, mc: unknown): unknown {
 /** Body of an outlined shadow-stack frame prologue `(tot: i32, rb: i32, n: i32) -> i32` returning `tsb`. */
 export function xaBeWasmProBody(ng: unknown, mc: unknown): unknown {
   const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
-  const err = (al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
+  const err = (
+    (al_truthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) === null))
+      ? "rt_wasm_stack_trap"
+      : "rt_sb_stack_err"
+  );
   return [
     [126n, 127n, 127n],
     xaBeWasmAsm(null, gget(xaBeWasmGSsp()), lget(0n), op(173n), op(125n), ltee(3n), i64(lim), op(83n), trapIf(err, mc), lget(3n), op(167n), lget(1n), op(106n), ltee(4n), lget(2n), i32(3n), op(116n), ltee(5n), op(106n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(4n), lget(5n), op(106n), lget(2n), op(173n), mem(55n, 3n, 0n), lget(2n), if_(64n), lget(4n), i32(0n), lget(5n), mfill(), end(), lget(4n), lget(5n), op(106n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(3n), gset(xaBeWasmGSsp()), lget(4n))
@@ -2402,7 +2491,11 @@ export function xaBeWasmProBody(ng: unknown, mc: unknown): unknown {
 /** Body of an outlined 16-byte shadow-stack frame prologue `() -> ()` (strictly for framed N=0, R=0, tot=16 fns). */
 export function xaBeWasmPro0Body(ng: unknown, mc: unknown): unknown {
   const lim = (al_truthy(ng) ? xaBeWasmShadowLo() : xaBeWasmShadowSoft());
-  const err = (al_truthy(ng) ? "rt_wasm_stack_trap" : "rt_sb_stack_err");
+  const err = (
+    (al_truthy(ng) || (xaBeWasmFnInfo("rt_sb_stack_err", mc) === null))
+      ? "rt_wasm_stack_trap"
+      : "rt_sb_stack_err"
+  );
   return [
     [126n, 127n],
     xaBeWasmAsm(null, gget(xaBeWasmGSsp()), i64(16n), op(125n), ltee(0n), i64(lim), op(83n), trapIf(err, mc), lget(0n), op(167n), ltee(1n), gget(xaBeWasmGFp()), mem(55n, 3n, 8n), lget(1n), i64(0n), mem(55n, 3n, 0n), lget(1n), i32(8n), op(106n), op(173n), gset(xaBeWasmGFp()), lget(0n), gset(xaBeWasmGSsp()))
@@ -3120,8 +3213,19 @@ export function xaBeWasmGenInitProgram(topFn: unknown, mc0: unknown): unknown {
  */
 export function xaBeWasmGenRtInit(mc: unknown): unknown {
   const tc = xaBeWasmTcBase();
-  const a = xaBeWasmAsm(null, gget(xaBeWasmGInited()), i32(2n), op(70n), if_(64n), ret(), end(), gget(xaBeWasmGInited()), if_(64n), xaBeWasmExitThrow(mc), end(), i32(1n), gset(xaBeWasmGInited()), xaBeWasmInitTry(mc), i32(tc), i64(tc), mem(55n, 3n, 0n), i32((tc + 504n)), i64(266240n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_mm_brk", 0n), xaBeWasmAddr64("rt_wasm_mmap_base", 0n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_ffi_extent", 0n), xaBeWasmAddr64("rt_wasm_ffi_base", 0n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_ffi_base", 0n), xaBeWasmAddr64("rt_wasm_ffi_limit", 0n), mem(55n, 3n, 8n), xaBeWasmAddr32("rt_wasm_ffi_free_head", 0n), xaBeWasmAddr64("rt_wasm_ffi_base", 16n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_ffi_base", 16n), i64((xaBeWasmFfiSize(mc) - 16n)), mem(55n, 3n, 8n), i64(xaBeWasmShadowHi(mc)), gset(xaBeWasmGSsp()), i64(0n), gset(xaBeWasmGFp()), i64(0n), i64(0n), i64(xaBeWasmMg(mc, "nursery")), callFn("rt_init_main_tc", mc), xaBeWasmInitCallProg(mc), i32(2n), gset(xaBeWasmGInited()), xaBeWasmInitCatch(mc));
+  const a = xaBeWasmAsm(null, gget(xaBeWasmGInited()), i32(2n), op(70n), if_(64n), ret(), end(), gget(xaBeWasmGInited()), if_(64n), xaBeWasmExitThrow(mc), end(), i32(1n), gset(xaBeWasmGInited()), xaBeWasmInitTry(mc), i32(tc), i64(tc), mem(55n, 3n, 0n), i32((tc + 504n)), i64(266240n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_mm_brk", 0n), xaBeWasmAddr64("rt_wasm_mmap_base", 0n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_ffi_extent", 0n), xaBeWasmAddr64("rt_wasm_ffi_base", 0n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_ffi_base", 0n), xaBeWasmAddr64("rt_wasm_ffi_limit", 0n), mem(55n, 3n, 8n), xaBeWasmAddr32("rt_wasm_ffi_free_head", 0n), xaBeWasmAddr64("rt_wasm_ffi_base", 16n), mem(55n, 3n, 0n), xaBeWasmAddr32("rt_wasm_ffi_base", 16n), i64((xaBeWasmFfiSize(mc) - 16n)), mem(55n, 3n, 8n), i64(xaBeWasmShadowHi(mc)), gset(xaBeWasmGSsp()), i64(0n), gset(xaBeWasmGFp()), i64(0n), i64(0n), i64(xaBeWasmMg(mc, "nursery")), callFn("rt_init_main_tc", mc), xaBeWasmInitCallProg(mc), xaBeWasmInitGcStress(mc), i32(2n), gset(xaBeWasmGInited()), xaBeWasmInitCatch(mc));
   return ["__wasm_rt_init", null, null, null, a];
+}
+
+/** Pre-initialize old-gen during startup only when `alien_wasm_gc_stress(1)` is armed before init. */
+// local
+function xaBeWasmInitGcStress(mc: unknown, acc: unknown): unknown {
+  if ((al_truthy(((mc.get("caps") ?? null).get("uses-heap") ?? null)) &&
+    (!(xaBeWasmFnInfo("rt_gc_run", mc) === null)))) {
+    return xaBeWasmAsm(acc, gget(xaBeWasmGGcStress()), if_(64n), callFn("rt_gc_run", mc), end());
+  } else {
+    return acc;
+  }
 }
 
 /** Emit `call xa_init_program` only when the program actually has startup symbols, BigInts, quotes, or top-level forms. */
@@ -3577,6 +3681,8 @@ export function xaBeWasmOwnData(): unknown {
     [48n, xaBeWasmMsgOob()],
     [0n, "rt_wasm_msg_stk"],
     [48n, xaBeWasmMsgStk()],
+    [0n, "rt_wasm_sp_nl"],
+    [48n, " \n"],
     [50n],
     [0n, "rt_wasm_image_end"]
   ];
@@ -3638,17 +3744,6 @@ export function xaBeWasmRegNamed(specs: unknown, idx: unknown, mc: unknown): unk
   } else {
     const s = head(specs);
     return xaBeWasmRegNamed(tail(specs), al_wrap((idx + 1n)), mapPut(mc, "fns", mapPut((mc.get("fns") ?? null), nth(0n, s), [idx, nth(1n, s), nth(2n, s), null])));
-  }
-}
-
-/** Drop runtime functions that a wasm override replaces. */
-export function xaBeWasmDropOverridden(fns: unknown, names: unknown, acc: unknown): unknown {
-  if ((fns === null)) {
-    return reverse(acc);
-  } else if ((!((names.get(xaAirFnName(head(fns))) ?? null) === null))) {
-    return xaBeWasmDropOverridden(tail(fns), names, acc);
-  } else {
-    return xaBeWasmDropOverridden(tail(fns), names, cons(head(fns), acc));
   }
 }
 
@@ -3791,14 +3886,19 @@ export function xaBeWasmThunkRecs(ord: unknown, mc: unknown, acc: unknown): unkn
   }
 }
 
-/** Stub records from stub specs. */
+/** Stub records from stub specs (dead stubs with unrooted deps use a placeholder; `xa-be-wasm-verify-live-stubs` fails closed if reachable). */
 export function xaBeWasmStubRecs(specs: unknown, mc: unknown, acc: unknown): unknown {
   if ((specs === null)) {
     return reverse(acc);
   } else {
     const s = head(specs);
-    const b = xaBeWasmStubBody(nth(0n, s), mc);
-    return xaBeWasmStubRecs(tail(specs), mc, cons([nth(0n, s), nth(3n, s), nth(4n, s), nth(0n, b), nth(1n, b)], acc));
+    const nm = nth(0n, s);
+    const b = (
+      (xaBeWasmStubMissingDep(nm, mc) === null)
+        ? xaBeWasmStubBody(nm, mc)
+        : [null, xaObjWasmUnreachable(null)]
+    );
+    return xaBeWasmStubRecs(tail(specs), mc, cons([nm, nth(3n, s), nth(4n, s), nth(0n, b), nth(1n, b)], acc));
   }
 }
 
@@ -4000,24 +4100,21 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
   const wasi = xaTgtWasiP(td);
   const hasFfi = (al_bool((!(exps === null))) || al_bool((!(exts === null))));
   const lmod1 = (al_truthy(shakeP) ? xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) : lmod);
+  const lmod2 = xaBeWasmSpecPrintMod(lmod1, dataMap);
   const bcloTbl = xaAirRtBcloTable();
-  const bcloRefs0 = xaAirRtCollectBcloRefs(lmod1, cmod);
+  const bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod);
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);
-  const caps0 = xaBeWasmAnalyzeCaps(lmod1, dataMap, exps, exts, bcloFlbls);
-  const extraRoots = xaBeWasmExtraRoots(hasFfi, bcloFlbls, caps0, cmod);
-  const rtPr = xaAirRtShakenModAndLblMapOpts(td, lmod1, extraRoots, null);
-  const rtMod = head(rtPr);
-  const rtLblMap = tail(rtPr);
-  const bcloRefs1 = xaAirM4bMergeBclos(bcloRefs0, xaAirRtCollectBcloRefs(rtMod, cmod));
-  const rtModData = xaAirModData(rtMod);
-  const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
-  const cmod1 = xaAirPreinternDataLoop(rtModData, cmod);
-  const rtSet = xaBeWasmFnNameSet(xaAirModFuncs(rtMod), new Map());
-  const caps = xaBeWasmRefineCapsFromRt(caps0, rtMod, rtSet);
-  const ownFns = xaBeWasmLowerOwnFor(td, caps, rtSet);
-  const ovr = xaBeWasmOverrideNamesFor(caps, rtSet);
-  const ufns = xaAirModFuncs(lmod1);
-  const rfns = xaBeWasmDropOverridden(xaAirModFuncs(rtMod), ovr, null);
+  const caps0 = xaBeWasmAnalyzeCaps(lmod2, dataMap, exps, exts, bcloFlbls);
+  const rtBuilt = xaBeWasmBuildRt(td, lmod2, cmod, dataMap, bcloFlbls, bcloRefs0, exps, exts, caps0);
+  const rfns = nth(0n, rtBuilt);
+  const ownFns = nth(1n, rtBuilt);
+  const rtDm = nth(2n, rtBuilt);
+  const rtLblMap = nth(3n, rtBuilt);
+  const rtModData = nth(4n, rtBuilt);
+  const caps = nth(5n, rtBuilt);
+  const bcloRefs1 = nth(6n, rtBuilt);
+  const cmod1 = ((rtModData === null) ? cmod : xaAirPreinternDataLoop(rtModData, cmod));
+  const ufns = xaAirModFuncs(lmod2);
   const wasiImps = xaBeWasmWasiImports(wasi);
   const nwi = xaListLen(wasiImps);
   const ei = xaBeWasmExtImports(exts, nwi, null, new Map());
@@ -4121,6 +4218,7 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
   const mmapBase = nth(4n, dl);
   const mc4 = nth(5n, dl);
   const liveSeen = nth(6n, dl);
+  const _vstubs = xaBeWasmVerifyLiveStubs(stubSpecs, liveSeen, mc4);
   const thunks = xaBeWasmThunkRecs((mc4.get("thunk-ord") ?? null), mc4, null);
   const allRecs = xaAppendFast(preRecs, thunks);
   const fin = xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, null, null);
