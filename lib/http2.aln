@@ -454,13 +454,6 @@
   (def- active-state ((s i64)) -> bool
     (and (fx>= s 3) (fx<= s 5)))
 
-  ;; Adjusts the concurrency counter of sid's initiator by d.
-  (def- bump-open ((c H2Conn) (sid i64) (d i64)) -> H2Conn
-    (let ((ids (h2conn-ids c)))
-      (h2conn-with-ids c (if (peer-id c sid)
-                           (h2ids-with-peer-open ids (fx+ (h2ids-peer-open ids) d))
-                           (h2ids-with-local-open ids (fx+ (h2ids-local-open ids) d))))))
-
   ;; Drops every reset tombstone once more than max-closed have accumulated; returns the pruned table and the highest
   ;; pruned stream id (late frames up to it may belong to a stream we reset).
   (def- prune-loop ((m (map i64 H2Stream)) (ks (list i64)) (hi i64)) -> (values (map i64 H2Stream) i64)
@@ -479,34 +472,41 @@
         (bind ((m (map i64 H2Stream)) (hi i64)) (prune-loop (h2conn-streams c) (map-keys (h2conn-streams c)) (h2ids-pruned ids))
           (h2conn-with-ids (h2conn-with-streams c m) (h2ids-with-pruned (h2ids-with-tombstones ids 0) hi))))))
 
-  ;; Stream counters after sid moves from state was (fresh: no table entry) to now: reserved (remote) streams, and
-  ;; peer streams opened (created in a reserved, open or half-closed state).
-  (def- count-states ((ids H2Ids) (peer bool) (fresh bool) (was i64) (now i64)) -> H2Ids
-    (let ((r (cond
-               ((and (fx= now 2) (not (fx= was 2))) (fx+ (h2ids-reserved ids) 1))
-               ((and (fx= was 2) (not (fx= now 2))) (fx- (h2ids-reserved ids) 1))
-               (t (h2ids-reserved ids)))))
-      (h2ids-with-opened (h2ids-with-reserved ids r)
-                         (if (and peer fresh (fx>= now 1) (fx<= now 5)) (fx+ (h2ids-opened ids) 1) (h2ids-opened ids)))))
-
-  ;; Stores stream st for sid, keeping concurrency and reservation counters in step; a closed stream is removed
-  ;; unless we reset it (then a tombstone stays so late frames are ignored).
+  ;; Stores stream st for sid, keeping concurrency and reservation counters in step in a single H2Conn/H2Ids update;
+  ;; a closed stream is removed unless we reset it (then a tombstone stays so late frames are ignored).
   (def- set-stream ((c H2Conn) (sid i64) (st H2Stream)) -> H2Conn
-    (let* ((old (get (h2conn-streams c) sid))
+    (let* ((streams (h2conn-streams c))
+           (old (get streams sid))
            (was (if (null old) 0 (h2stream-state old)))
            (now (h2stream-state st))
-           (c0 (h2conn-with-ids c (count-states (h2conn-ids c) (peer-id c sid) (null old) was now)))
-           (c1 (cond
-                 ((and (active-state was) (not (active-state now))) (bump-open c0 sid -1))
-                 ((and (not (active-state was)) (active-state now)) (bump-open c0 sid 1))
-                 (t c0))))
-      (cond
-        ((not (fx= now 6)) (h2conn-with-streams c1 (put (h2conn-streams c1) sid st)))
-        ((h2stream-reset-local st)
-         (let ((ids (h2conn-ids c1)))
-           (maybe-prune (h2conn-with-ids (h2conn-with-streams c1 (put (h2conn-streams c1) sid st))
-                                         (h2ids-with-tombstones ids (if (fx= was 6) (h2ids-tombstones ids) (fx+ (h2ids-tombstones ids) 1)))))))
-        (t (h2conn-with-streams c1 (del (h2conn-streams c1) sid))))))
+           (ids (h2conn-ids c))
+           (is-peer (peer-id c sid))
+           (r0 (h2ids-reserved ids))
+           (r (cond ((and (fx= now 2) (not (fx= was 2))) (fx+ r0 1))
+                    ((and (fx= was 2) (not (fx= now 2))) (fx- r0 1))
+                    (t r0)))
+           (op0 (h2ids-opened ids))
+           (op (if (and is-peer (null old) (fx>= now 1) (fx<= now 5)) (fx+ op0 1) op0))
+           (act-was (active-state was))
+           (act-now (active-state now))
+           (d (cond ((and act-was (not act-now)) -1) ((and (not act-was) act-now) 1) (t 0)))
+           (po0 (h2ids-peer-open ids))
+           (lo0 (h2ids-local-open ids))
+           (po (if (and is-peer (not (fx= d 0))) (fx+ po0 d) po0))
+           (lo (if (and (not is-peer) (not (fx= d 0))) (fx+ lo0 d) lo0))
+           (keep-tomb (and (fx= now 6) (h2stream-reset-local st)))
+           (tomb0 (h2ids-tombstones ids))
+           (tomb (if (and keep-tomb (not (fx= was 6))) (fx+ tomb0 1) tomb0))
+           (new-ids (if (and (fx= r r0) (fx= op op0) (fx= po po0) (fx= lo lo0) (fx= tomb tomb0))
+                      ids
+                      (make-h2ids (h2ids-last-peer ids) (h2ids-next-local ids) po lo tomb (h2ids-goaway-last ids)
+                                  (h2ids-sent-goaway-last ids) (h2ids-pruned ids) r op (h2ids-resets ids)
+                                  (h2ids-empty ids) (h2ids-idle ids))))
+           (new-streams (if (or (not (fx= now 6)) keep-tomb) (put streams sid st) (del streams sid)))
+           (c2 (make-h2conn (h2conn-server c) (h2conn-phase c) (h2conn-buf c) (h2conn-local c) (h2conn-acked c)
+                            (h2conn-pending c) (h2conn-remote c) (h2conn-limits c) (h2conn-enc c) (h2conn-dec c)
+                            new-streams (h2conn-win c) new-ids (h2conn-hb c) (h2conn-goaway c))))
+      (if (and keep-tomb (fx> tomb (h2limits-max-closed (h2conn-limits c)))) (maybe-prune c2) c2)))
 
   ;; State after receiving END_STREAM.
   (def- after-remote-end ((s i64)) -> i64
@@ -639,44 +639,66 @@
   ;; conn-discard), so a padding peer cannot drain the windows of an application that consumes data manually.
   (def- data-on-stream ((c H2Conn) (sid i64) (st H2Stream) (es bool) (d str) (flow i64) (ev (list H2Event))
                         (out (list str))) -> Step
-    (let* ((rw (fx- (h2stream-recv-window st) flow))
-           (rem (if (fx< (h2stream-remaining st) 0) -1 (fx- (h2stream-remaining st) (len d))))
-           (st1 (h2stream-with-remaining (h2stream-with-recv-window st rw) rem))
-           (pad (fx- flow (len d))))
+    (let* ((dlen (len d))
+           (rw (fx- (h2stream-recv-window st) flow))
+           (rem0 (h2stream-remaining st))
+           (rem (if (fx< rem0 0) -1 (fx- rem0 dlen)))
+           (pad (fx- flow dlen)))
       (cond
         ((fx< (h2stream-phase st) 2) (data-reset c sid 1 "http2: DATA before the final HEADERS" flow ev out))
         ((fx< rw 0) (data-reset c sid 3 "http2: DATA exceeds the stream flow-control window" flow ev out))
-        ((and (h2stream-head st) (fx> (len d) 0)) (data-reset c sid 1 "http2: DATA in a response to HEAD" flow ev out))
-        ((and (fx>= (h2stream-remaining st) 0) (fx< rem 0)) (data-reset c sid 1 "http2: DATA exceeds content-length" flow ev out))
+        ((and (h2stream-head st) (fx> dlen 0)) (data-reset c sid 1 "http2: DATA in a response to HEAD" flow ev out))
+        ((and (fx>= rem0 0) (fx< rem 0)) (data-reset c sid 1 "http2: DATA exceeds content-length" flow ev out))
         ((and es (fx> rem 0)) (data-reset c sid 1 "http2: DATA shorter than content-length" flow ev out))
-        (es (bind ((c2 H2Conn) (out2 (list str)))
-                  (conn-discard (set-stream c sid (h2stream-with-state st1 (after-remote-end (h2stream-state st)))) pad out)
-              (values c2 (cons (EvData sid d es) ev) out2)))
-        (t (bind ((st2 H2Stream) (out2 (list str))) (stream-delivered c sid st1 flow pad out)
-             (bind ((c3 H2Conn) (out3 (list str))) (conn-discard (set-stream c sid st2) pad out2)
-               (values c3 (cons (EvData sid d es) ev) out3)))))))
+        (es
+         (let* ((st1 (make-h2stream (after-remote-end (h2stream-state st)) (h2stream-send-window st) rw
+                                    (h2stream-recv-pending st) rem (h2stream-phase st) (h2stream-head st)
+                                    (h2stream-sent st) (h2stream-reset-local st)))
+                (c1 (set-stream c sid st1)))
+           (if (fx> pad 0)
+             (bind ((c2 H2Conn) (out2 (list str))) (conn-discard c1 pad out)
+               (values c2 (cons (EvData sid d es) ev) out2))
+             (values c1 (cons (EvData sid d es) ev) out))))
+        (t
+         (let ((st1 (make-h2stream (h2stream-state st) (h2stream-send-window st) rw (h2stream-recv-pending st)
+                                   rem (h2stream-phase st) (h2stream-head st) (h2stream-sent st)
+                                   (h2stream-reset-local st))))
+           (bind ((st2 H2Stream) (out2 (list str))) (stream-delivered c sid st1 flow pad out)
+             (let ((c2 (set-stream c sid st2)))
+               (if (fx> pad 0)
+                 (bind ((c3 H2Conn) (out3 (list str))) (conn-discard c2 pad out2)
+                   (values c3 (cons (EvData sid d es) ev) out3))
+                 (values c2 (cons (EvData sid d es) ev) out2)))))))))
 
   ;; DATA frame: connection window first (padding counts), then the stream's state. DATA on a closed stream is a
   ;; connection STREAM_CLOSED error unless the stream may be one we reset whose tombstone was pruned, or a peer stream
   ;; above the last-stream id of our GOAWAY (both ignored). Octets that never reach the application, from dropped
   ;; frames and frames reset as stream errors, still go back to the connection window (conn-discard).
   (def- on-data ((c H2Conn) (sid i64) (es bool) (d str) (flow i64) (ev (list H2Event)) (out (list str))) -> Step
-    (let ((cw (fx- (h2win-recv (h2conn-win c)) flow)))
+    (let* ((w (h2conn-win c))
+           (cw (fx- (h2win-recv w) flow)))
       (if (fx< cw 0)
         (fail c 3 "http2: DATA exceeds the connection flow-control window" ev out)
-        (bind ((c1 H2Conn) (out1 (list str))) (conn-replenish (h2conn-with-win c (h2win-with-recv (h2conn-win c) cw)) flow out)
-          (let ((st (get (h2conn-streams c1) sid)))
-            (cond
-              ((null st) (cond
-                           ((above-goaway c1 sid) (data-dropped c1 flow ev out1))
-                           ((idle-id c1 sid) (fail c1 1 "http2: DATA on an idle stream" ev out1))
-                           ((pruned-id c1 sid) (data-dropped c1 flow ev out1))
-                           (t (fail c1 5 "http2: DATA on a closed stream" ev out1))))
-              ((h2stream-reset-local st) (data-dropped c1 flow ev out1))
-              ((or (fx= (h2stream-state st) 1) (fx= (h2stream-state st) 2)) (fail c1 1 "http2: DATA on a reserved stream" ev out1))
-              ((or (fx= (h2stream-state st) 5) (fx= (h2stream-state st) 6))
-               (data-reset c1 sid 5 "http2: DATA on a half-closed (remote) stream" flow ev out1))
-              (t (data-on-stream c1 sid st es d flow ev out1))))))))
+        (let* ((lim (h2conn-limits c))
+               (auto (h2limits-auto-window lim))
+               (p (if auto (imin (fx+ (h2win-pending w) flow) 2147483647) (h2win-pending w)))
+               (inc (if auto (imin p (fx- 2147483647 cw)) 0))
+               (repl (and auto (fx> inc 0) (fx>= p (fxshr (imax (h2limits-conn-window lim) 65535) 1))))
+               (w2 (make-h2win (h2win-send w) (if repl (fx+ cw inc) cw) (if repl 0 p)))
+               (c1 (h2conn-with-win c w2))
+               (out1 (if repl (cons (fr/h2-encode-window-update 0 inc) out) out))
+               (st (get (h2conn-streams c1) sid)))
+          (cond
+            ((null st) (cond
+                         ((above-goaway c1 sid) (data-dropped c1 flow ev out1))
+                         ((idle-id c1 sid) (fail c1 1 "http2: DATA on an idle stream" ev out1))
+                         ((pruned-id c1 sid) (data-dropped c1 flow ev out1))
+                         (t (fail c1 5 "http2: DATA on a closed stream" ev out1))))
+            ((h2stream-reset-local st) (data-dropped c1 flow ev out1))
+            ((or (fx= (h2stream-state st) 1) (fx= (h2stream-state st) 2)) (fail c1 1 "http2: DATA on a reserved stream" ev out1))
+            ((or (fx= (h2stream-state st) 5) (fx= (h2stream-state st) 6))
+             (data-reset c1 sid 5 "http2: DATA on a half-closed (remote) stream" flow ev out1))
+            (t (data-on-stream c1 sid st es d flow ev out1)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Header blocks
@@ -693,16 +715,27 @@
   (def- open-request ((c H2Conn) (sid i64) (es bool) (dep i64) (fs (list hp/HpackField)) (ev (list H2Event))
                       (out (list str))) -> Step
     (let* ((ids (h2conn-ids c))
-           (c1 (h2conn-with-ids c (h2ids-with-last-peer ids sid)))
            (mcs (h2settings-max-concurrent-streams (h2conn-local c))))
       (bind ((err str) (_m str) (clen i64)) (fv/h2-validate-request fs (fx= (h2settings-enable-connect-protocol (h2conn-local c)) 1))
         (cond
-          ((fx= dep sid) (reset-stream c1 sid 1 "http2: stream depends on itself" ev out))
-          ((and (fx>= mcs 0) (fx>= (h2ids-peer-open ids) mcs)) (reset-stream c1 sid 7 "http2: SETTINGS_MAX_CONCURRENT_STREAMS exceeded" ev out))
-          ((not (equal err "")) (reset-stream c1 sid 1 (cat "http2: malformed request: " err) ev out))
-          ((and es (fx> clen 0)) (reset-stream c1 sid 1 "http2: request ends before its content-length" ev out))
-          (t (values (set-stream c1 sid (h2stream-with-phase (h2stream-with-remaining (new-stream c1 (if es 5 3)) clen) 2))
-                     (cons (EvHeaders sid fs es) ev) out))))))
+          ((fx= dep sid) (reset-stream (h2conn-with-ids c (h2ids-with-last-peer ids sid)) sid 1 "http2: stream depends on itself" ev out))
+          ((and (fx>= mcs 0) (fx>= (h2ids-peer-open ids) mcs))
+           (reset-stream (h2conn-with-ids c (h2ids-with-last-peer ids sid)) sid 7 "http2: SETTINGS_MAX_CONCURRENT_STREAMS exceeded" ev out))
+          ((not (equal err ""))
+           (reset-stream (h2conn-with-ids c (h2ids-with-last-peer ids sid)) sid 1 (cat "http2: malformed request: " err) ev out))
+          ((and es (fx> clen 0))
+           (reset-stream (h2conn-with-ids c (h2ids-with-last-peer ids sid)) sid 1 "http2: request ends before its content-length" ev out))
+          (t
+           (let* ((st (make-h2stream (if es 5 3) (h2settings-initial-window-size (h2conn-remote c))
+                                     (h2settings-initial-window-size (h2conn-local c)) 0 clen 2 nil nil nil))
+                  (ids2 (make-h2ids sid (h2ids-next-local ids) (fx+ (h2ids-peer-open ids) 1) (h2ids-local-open ids)
+                                    (h2ids-tombstones ids) (h2ids-goaway-last ids) (h2ids-sent-goaway-last ids)
+                                    (h2ids-pruned ids) (h2ids-reserved ids) (fx+ (h2ids-opened ids) 1)
+                                    (h2ids-resets ids) (h2ids-empty ids) (h2ids-idle ids)))
+                  (c2 (make-h2conn (h2conn-server c) (h2conn-phase c) (h2conn-buf c) (h2conn-local c) (h2conn-acked c)
+                                   (h2conn-pending c) (h2conn-remote c) (h2conn-limits c) (h2conn-enc c) (h2conn-dec c)
+                                   (put (h2conn-streams c) sid st) (h2conn-win c) ids2 (h2conn-hb c) (h2conn-goaway c))))
+             (values c2 (cons (EvHeaders sid fs es) ev) out)))))))
 
   ;; Trailers on a stream that already received its final headers.
   (def- on-trailers ((c H2Conn) (sid i64) (st H2Stream) (es bool) (fs (list hp/HpackField)) (ev (list H2Event))
@@ -807,11 +840,12 @@
 
   ;; Processes a complete header block of kind 1 (HEADERS) or 5 (PUSH_PROMISE).
   (def- block-done ((c H2Conn) (b H2Block) (block str) (ev (list H2Event)) (out (list str))) -> Step
-    (bind ((c1 H2Conn) (fs (list hp/HpackField)) (code i64) (msg str)) (decode-block (h2conn-with-hb c (no-block)) block)
-      (cond
-        ((fx> code 0) (fail c1 code msg ev out))
-        ((fx= (h2block-kind b) 5) (push-route c1 (h2block-stream b) (h2block-promised b) fs ev out))
-        (t (headers-route c1 (h2block-stream b) (h2block-end-stream b) (h2block-dep b) fs ev out)))))
+    (let ((c0 (if (fx> (h2block-stream (h2conn-hb c)) 0) (h2conn-with-hb c (no-block)) c)))
+      (bind ((c1 H2Conn) (fs (list hp/HpackField)) (code i64) (msg str)) (decode-block c0 block)
+        (cond
+          ((fx> code 0) (fail c1 code msg ev out))
+          ((fx= (h2block-kind b) 5) (push-route c1 (h2block-stream b) (h2block-promised b) fs ev out))
+          (t (headers-route c1 (h2block-stream b) (h2block-end-stream b) (h2block-dep b) fs ev out))))))
 
   ;; Starts (or completes in one frame) a HEADERS or PUSH_PROMISE block.
   (def- block-start ((c H2Conn) (b H2Block) (frag str) (eh bool) (ev (list H2Event)) (out (list str))) -> Step
@@ -1030,14 +1064,17 @@
   (def- feed-preface ((c H2Conn) (buf str) (off i64) (ev (list H2Event)) (out (list str)) (ob i64))
     -> (values H2Conn (list H2Event) (list str) i64)
     (let* ((pre (fr/h2-preface))
-           (avail (fx- (len buf) off))
-           (k (imin avail 24)))
+           (avail (fx- (len buf) off)))
       (cond
-        ((not (equal (sub buf off (fx+ off k)) (sub pre 0 k)))
+        ((fx>= avail 24)
+         (if (string-eq-at buf off pre)
+           (feed-loop (h2conn-with-phase c 1) buf (fx+ off 24) ev out ob)
+           (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c 1 "http2: invalid connection preface" ev out)
+             (values c2 ev2 out2 (new-bytes out2 out ob)))))
+        ((not (equal (sub buf off (fx+ off avail)) (sub pre 0 avail)))
          (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c 1 "http2: invalid connection preface" ev out)
            (values c2 ev2 out2 (new-bytes out2 out ob))))
-        ((fx< avail 24) (values (h2conn-with-buf c (make-h2in (tail-of buf off) nil 0 24)) ev out ob))
-        (t (feed-loop (h2conn-with-phase c 1) buf (fx+ off 24) ev out ob)))))
+        (t (values (h2conn-with-buf c (make-h2in (tail-of buf off) nil 0 24)) ev out ob)))))
 
   ;; Kind of a frame for the flood gates: 1 empty (DATA, HEADERS, CONTINUATION or PUSH_PROMISE with no octets and no
   ;; END_STREAM, CVE-2019-9518), 2 a header-block fragment that does not end the block (bounded by
@@ -1065,20 +1102,26 @@
   ;; Run of empty frames before frame kind k is handled; "" or the ENHANCE_YOUR_CALM reason.
   (def- empty-gate ((c H2Conn) (k i64)) -> (values H2Conn str)
     (let* ((ids (h2conn-ids c))
-           (em (if (fx= k 1) (fx+ (h2ids-empty ids) 1) 0)))
-      (values (h2conn-with-ids c (h2ids-with-empty ids em))
-              (if (fx> em (imax 0 (h2limits-max-empty-frames (h2conn-limits c)))) "http2: too many consecutive empty frames" ""))))
+           (cur (h2ids-empty ids))
+           (em (if (fx= k 1) (fx+ cur 1) 0)))
+      (if (fx= em cur)
+        (values c "")
+        (values (h2conn-with-ids c (h2ids-with-empty ids em))
+                (if (fx> em (imax 0 (h2limits-max-empty-frames (h2conn-limits c)))) "http2: too many consecutive empty frames" "")))))
 
   ;; Run of frames without progress after a frame of kind k was handled (progressed: it produced a progress event):
   ;; progress clears the run, a non-final header fragment leaves it, anything else (control frames, frames ignored on
   ;; closed streams) extends it; "" or the ENHANCE_YOUR_CALM reason.
   (def- idle-gate ((c H2Conn) (k i64) (progressed bool)) -> (values H2Conn str)
     (let* ((ids (h2conn-ids c))
-           (idle (cond (progressed 0) ((fx= k 2) (h2ids-idle ids)) (t (fx+ (h2ids-idle ids) 1)))))
-      (values (h2conn-with-ids c (h2ids-with-idle ids idle))
-              (if (fx> idle (imax 1 (h2limits-max-control-frames (h2conn-limits c))))
-                "http2: too many consecutive frames without progress"
-                ""))))
+           (cur (h2ids-idle ids))
+           (idle (cond (progressed 0) ((fx= k 2) cur) (t (fx+ cur 1)))))
+      (if (fx= idle cur)
+        (values c "")
+        (values (h2conn-with-ids c (h2ids-with-idle ids idle))
+                (if (fx> idle (imax 1 (h2limits-max-control-frames (h2conn-limits c))))
+                  "http2: too many consecutive frames without progress"
+                  "")))))
 
   ;; A frame the codec rejected for one stream (PRIORITY of the wrong length or depending on itself, WINDOW_UPDATE
   ;; with a zero increment), typed by its header octet ty: inside a header block or before SETTINGS it is a
@@ -1162,94 +1205,114 @@
   ;; pending frame is only queued; a closed connection ignores input.
   (def h2-conn-feed ((c H2Conn) (data str)) -> (values H2Conn (list H2Event) str)
     (let* ((in (h2conn-buf c))
-           (have (fx+ (fx+ (len (h2in-head in)) (h2in-plen in)) (len data))))
+           (hlen (len (h2in-head in)))
+           (have (fx+ (fx+ hlen (h2in-plen in)) (len data))))
       (cond
         ((or (fx= (h2conn-phase c) 3) (fx= (len data) 0)) (values c nil ""))
         ((fx< have (h2in-need in))
          (values (h2conn-with-buf c (make-h2in (h2in-head in) (cons data (h2in-parts in)) (fx+ (h2in-plen in) (len data)) (h2in-need in)))
                  nil ""))
-        (t (let ((held (if (null (h2in-parts in)) (h2in-head in) (bytes-concat (cons (h2in-head in) (reverse (h2in-parts in)))))))
-             (bind ((c2 H2Conn) (ev (list H2Event)) (out (list str))) (feed-pieces (h2conn-with-buf c (in-empty)) held data 0 nil nil 0)
-               (values c2 (reverse ev) (bytes-concat (reverse out)))))))))
+        (t (let* ((held (if (null (h2in-parts in)) (h2in-head in) (bytes-concat (cons (h2in-head in) (reverse (h2in-parts in))))))
+                  (c0 (if (and (fx= hlen 0) (null (h2in-parts in)) (fx= (h2in-need in) 0)) c (h2conn-with-buf c (in-empty)))))
+             (bind ((c2 H2Conn) (ev (list H2Event)) (out (list str))) (feed-pieces c0 held data 0 nil nil 0)
+               (values c2
+                       (if (or (null ev) (null (cdr ev))) ev (reverse ev))
+                       (cond ((null out) "") ((null (cdr out)) (car out)) (t (bytes-concat (reverse out)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Sending
   ;; ---------------------------------------------------------------------------
 
-  ;; Splits an encoded block into HEADERS (or PUSH_PROMISE) and CONTINUATION frames of at most mx payload octets.
-  (def- cont-frames ((sid i64) (block str) (p i64) (mx i64) (acc (list str))) -> (list str)
-    (let ((n (len block)))
-      (if (fx<= (fx- n p) mx)
-        (cons (fr/h2-encode-continuation sid (sub block p n) t) acc)
-        (cont-frames sid block (fx+ p mx) mx (cons (fr/h2-encode-continuation sid (sub block p (fx+ p mx)) nil) acc)))))
+  ;; Appends CONTINUATION frames of at most mx payload octets for block[p..n) directly into sb.
+  (def- push-cont-frames ((sid i64) (block str) (p i64) (n i64) (mx i64) (sb !strbuf)) -> str
+    (if (fx<= (fx- n p) mx)
+      (strbuf-to-str (strbuf-push-str! sb (fr/h2-encode-continuation sid (sub block p n) t)))
+      (push-cont-frames sid block (fx+ p mx) n mx
+                        (strbuf-push-str! sb (fr/h2-encode-continuation sid (sub block p (fx+ p mx)) nil)))))
 
   ;; HEADERS frame(s) for an encoded block.
   (def- headers-frames ((sid i64) (block str) (es bool) (mx i64)) -> str
-    (if (fx<= (len block) mx)
-      (fr/h2-encode-headers sid block es t -1 16 nil)
-      (bytes-concat (reverse (cont-frames sid block mx mx (list (fr/h2-encode-headers sid (sub block 0 mx) es nil -1 16 nil)))))))
-
-  ;; The :method value of a field list, or "".
-  (def- method-of ((fs (list hp/HpackField))) -> str
-    (cond
-      ((null fs) "")
-      ((equal (hp/hpackfield-name (car fs)) ":method") (hp/hpackfield-value (car fs)))
-      (t (method-of (cdr fs)))))
-
-  ;; Validates outgoing fields: kind 0 request, 1 response, 2 trailers; returns "" when valid.
-  (def- outgoing-error ((c H2Conn) (fs (list hp/HpackField)) (kind i64)) -> str
-    (cond
-      ((fx= kind 2) (fv/h2-validate-trailers fs))
-      ((fx= kind 1) (bind ((err str) (_s i64) (_cl i64)) (fv/h2-validate-response fs) err))
-      (t (bind ((err str) (_m str) (_cl i64)) (fv/h2-validate-request fs (fx= (h2settings-enable-connect-protocol (h2conn-remote c)) 1))
-           err))))
-
-  ;; :status of a validated response field list (0 when absent).
-  (def- response-status ((fs (list hp/HpackField))) -> i64
-    (bind ((_err str) (st i64) (_cl i64)) (fv/h2-validate-response fs) st))
+    (let ((n (len block)))
+      (if (fx<= n mx)
+        (fr/h2-encode-headers sid block es t -1 16 nil)
+        (let* ((first (fr/h2-encode-headers sid (sub block 0 mx) es nil -1 16 nil))
+               (est (fx+ n (fx* 9 (fx+ 2 (fx/ n mx))))))
+          (push-cont-frames sid block mx n mx (strbuf-push-str! (strbuf-new est) first))))))
 
   ;; Encodes fields with the connection's HPACK encoder and frames them.
   (def- emit-headers ((c H2Conn) (sid i64) (fs (list hp/HpackField)) (es bool)) -> (values H2Conn str)
     (bind ((enc hp/HpackEncoder) (block str)) (hp/hpack-encode (h2conn-enc c) fs)
       (values (h2conn-with-enc c enc) (headers-frames sid block es (h2settings-max-frame-size (h2conn-remote c))))))
 
-  ;; Opens a new client stream with request fields.
+  ;; Opens a new client stream with request fields (single pass validation + single H2Conn/H2Stream/H2Ids update).
   (def- send-open ((c H2Conn) (sid i64) (fs (list hp/HpackField)) (es bool)) -> (res/Result (pair H2Conn str) str)
     (let ((ids (h2conn-ids c))
-          (err (outgoing-error c fs 0))
           (mcs (h2settings-max-concurrent-streams (h2conn-remote c))))
       (cond
         ((or (fx< sid (h2ids-next-local ids)) (fx= (fxand sid 1) 0) (fx> sid 2147483647))
          (res/Err "http2: stream identifier is not a new client stream"))
         ((fx= (fxand (h2conn-goaway c) 2) 2) (res/Err "http2: peer sent GOAWAY; no new streams"))
         ((and (fx>= mcs 0) (fx>= (h2ids-local-open ids) mcs)) (res/Err "http2: peer SETTINGS_MAX_CONCURRENT_STREAMS reached"))
-        ((not (equal err "")) (res/Err (cat "http2: invalid request fields: " err)))
-        (t (bind ((c1 H2Conn) (wire str)) (emit-headers (h2conn-with-ids c (h2ids-with-next-local ids (fx+ sid 2))) sid fs es)
-             (let ((st (h2stream-with-sent (h2stream-with-head (new-stream c1 (if es 4 3)) (equal (method-of fs) "HEAD")) t)))
-               (res/Ok (cons (set-stream c1 sid st) wire))))))))
+        (t
+         (bind ((err str) (meth str) (_cl i64))
+               (fv/h2-validate-request fs (fx= (h2settings-enable-connect-protocol (h2conn-remote c)) 1))
+           (if (not (equal err ""))
+             (res/Err (cat "http2: invalid request fields: " err))
+             (bind ((enc hp/HpackEncoder) (block str)) (hp/hpack-encode (h2conn-enc c) fs)
+               (let* ((wire (headers-frames sid block es (h2settings-max-frame-size (h2conn-remote c))))
+                      (st (make-h2stream (if es 4 3) (h2settings-initial-window-size (h2conn-remote c))
+                                         (h2settings-initial-window-size (h2conn-local c)) 0 -1 0
+                                         (equal meth "HEAD") t nil))
+                      (ids2 (make-h2ids (h2ids-last-peer ids) (fx+ sid 2) (h2ids-peer-open ids)
+                                        (fx+ (h2ids-local-open ids) 1) (h2ids-tombstones ids)
+                                        (h2ids-goaway-last ids) (h2ids-sent-goaway-last ids) (h2ids-pruned ids)
+                                        (h2ids-reserved ids) (h2ids-opened ids) (h2ids-resets ids)
+                                        (h2ids-empty ids) 0))
+                      (c2 (make-h2conn (h2conn-server c) (h2conn-phase c) (h2conn-buf c) (h2conn-local c)
+                                       (h2conn-acked c) (h2conn-pending c) (h2conn-remote c) (h2conn-limits c)
+                                       enc (h2conn-dec c) (put (h2conn-streams c) sid st) (h2conn-win c)
+                                       ids2 (h2conn-hb c) (h2conn-goaway c))))
+                 (res/Ok (cons c2 wire))))))))))
 
   ;; HEADERS on a stream that is open for sending: a server response (1xx informational responses keep the stream
   ;; awaiting its final response), a promised stream's response, or trailers (END_STREAM required).
   (def- send-more ((c H2Conn) (sid i64) (st H2Stream) (fs (list hp/HpackField)) (es bool)) -> (res/Result (pair H2Conn str) str)
-    (let* ((trailers (h2stream-sent st))
-           (kind (if trailers 2 1))
-           (err (outgoing-error c fs kind))
-           (info (and (not trailers) (fx< (response-status fs) 200))))
-      (cond
-        ((not (equal err "")) (res/Err (cat "http2: invalid fields: " err)))
-        ((and trailers (not es)) (res/Err "http2: trailers must end the stream"))
-        ((and info es) (res/Err "http2: an informational response cannot end the stream"))
-        (t (bind ((c1 H2Conn) (wire str)) (emit-headers c sid fs es)
-             (let* ((s1 (if (fx= (h2stream-state st) 1) (h2stream-with-state st 5) st))
-                    (s2 (if info s1 (h2stream-with-sent s1 t))))
-               (res/Ok (cons (set-stream c1 sid (if es (h2stream-with-state s2 (after-local-end (h2stream-state s2))) s2))
-                             wire))))))))
+    (if (h2stream-sent st)
+      (let ((err (fv/h2-validate-trailers fs)))
+        (cond
+          ((not (equal err "")) (res/Err (cat "http2: invalid fields: " err)))
+          ((not es) (res/Err "http2: trailers must end the stream"))
+          (t (bind ((c1 H2Conn) (wire str)) (emit-headers c sid fs es)
+               (let* ((st0 (h2stream-state st))
+                      (st1 (if (fx= st0 1) 5 st0))
+                      (s2 (make-h2stream (after-local-end st1) (h2stream-send-window st) (h2stream-recv-window st)
+                                         (h2stream-recv-pending st) (h2stream-remaining st) (h2stream-phase st)
+                                         (h2stream-head st) t (h2stream-reset-local st))))
+                 (res/Ok (cons (set-stream c1 sid s2) wire)))))))
+      (bind ((err str) (status i64) (_cl i64)) (fv/h2-validate-response fs)
+        (let ((info (fx< status 200)))
+          (cond
+            ((not (equal err "")) (res/Err (cat "http2: invalid fields: " err)))
+            ((and info es) (res/Err "http2: an informational response cannot end the stream"))
+            (t (bind ((c1 H2Conn) (wire str)) (emit-headers c sid fs es)
+                 (let* ((st0 (h2stream-state st))
+                        (st1 (if (fx= st0 1) 5 st0))
+                        (st2 (if es (after-local-end st1) st1))
+                        (s2 (make-h2stream st2 (h2stream-send-window st) (h2stream-recv-window st)
+                                           (h2stream-recv-pending st) (h2stream-remaining st) (h2stream-phase st)
+                                           (h2stream-head st) (not info) (h2stream-reset-local st))))
+                   (res/Ok (cons (set-stream c1 sid s2) wire))))))))))
 
   ;; A successful send result whose connection starts a new run of frames without progress (our own HEADERS or DATA
   ;; is progress the peer's WINDOW_UPDATE, PING and SETTINGS frames may follow).
   (def- progressed ((r (res/Result (pair H2Conn str) str))) -> (res/Result (pair H2Conn str) str)
     (match r
-      ((res/Ok v) (let ((c (car v))) (res/Ok (cons (h2conn-with-ids c (h2ids-with-idle (h2conn-ids c) 0)) (cdr v)))))
+      ((res/Ok v)
+       (let* ((c (car v))
+              (ids (h2conn-ids c)))
+         (if (fx= (h2ids-idle ids) 0)
+           r
+           (res/Ok (cons (h2conn-with-ids c (h2ids-with-idle ids 0)) (cdr v))))))
       ((res/Err e) (res/Err e))))
 
   ;; Sends a HEADERS block on stream sid: a client opens a new stream or sends trailers; a server answers a peer
@@ -1272,12 +1335,12 @@
         ((and (not (h2conn-server c)) (not (or (fx= state 3) (fx= state 5)))) (res/Err "http2: stream is not open for sending"))
         (t (send-more c sid st fs es)))))
 
-  ;; DATA frames of at most mx octets for d, END_STREAM on the last when es.
-  (def- data-frames ((sid i64) (d str) (p i64) (mx i64) (es bool) (acc (list str))) -> (list str)
-    (let ((n (len d)))
-      (if (fx<= (fx- n p) mx)
-        (reverse (cons (fr/h2-encode-data sid (if (fx= p 0) d (sub d p n)) es) acc))
-        (data-frames sid d (fx+ p mx) mx es (cons (fr/h2-encode-data sid (sub d p (fx+ p mx)) nil) acc)))))
+  ;; Streams multi-frame DATA payloads of at most mx octets directly into sb, END_STREAM on the last when es.
+  (def- push-data-frames ((sid i64) (d str) (p i64) (n i64) (mx i64) (es bool) (sb !strbuf)) -> str
+    (if (fx<= (fx- n p) mx)
+      (strbuf-to-str (strbuf-push-str! sb (fr/h2-encode-data sid (sub d p n) es)))
+      (push-data-frames sid d (fx+ p mx) n mx es
+                        (strbuf-push-str! sb (fr/h2-encode-data sid (sub d p (fx+ p mx)) nil)))))
 
   ;; Sends d on stream sid (split to the peer's SETTINGS_MAX_FRAME_SIZE). Fails when the stream cannot send DATA
   ;; or d exceeds h2-send-window.
@@ -1293,19 +1356,35 @@
         ((or (null st) (not (or (fx= (h2stream-state st) 3) (fx= (h2stream-state st) 5))) (h2stream-reset-local st))
          (res/Err "http2: stream is not open for sending"))
         ((not (h2stream-sent st)) (res/Err "http2: DATA before the final HEADERS"))
-        ((fx> n (h2-send-window c sid)) (res/Err "http2: DATA exceeds the flow-control window"))
+        ((fx> n (imax 0 (imin (h2win-send (h2conn-win c)) (h2stream-send-window st))))
+         (res/Err "http2: DATA exceeds the flow-control window"))
         (t (let* ((w (h2conn-win c))
-                  (c1 (h2conn-with-win c (h2win-with-send w (fx- (h2win-send w) n))))
-                  (s1 (h2stream-with-send-window st (fx- (h2stream-send-window st) n))))
-             (res/Ok (cons (set-stream c1 sid (if es (h2stream-with-state s1 (after-local-end (h2stream-state s1))) s1))
-                           (bytes-concat (data-frames sid d 0 (h2settings-max-frame-size (h2conn-remote c)) es nil)))))))))
+                  (w2 (make-h2win (fx- (h2win-send w) n) (h2win-recv w) (h2win-pending w)))
+                  (st0 (h2stream-state st))
+                  (st1 (if es (after-local-end st0) st0))
+                  (mx (h2settings-max-frame-size (h2conn-remote c)))
+                  (wire (if (fx<= n mx)
+                          (fr/h2-encode-data sid d es)
+                          (push-data-frames sid d 0 n mx es (strbuf-new (fx+ n (fx* 9 (fx+ 1 (fx/ n mx))))))))
+                  (s1 (make-h2stream st1 (fx- (h2stream-send-window st) n) (h2stream-recv-window st)
+                                     (h2stream-recv-pending st) (h2stream-remaining st) (h2stream-phase st)
+                                     (h2stream-head st) (h2stream-sent st) (h2stream-reset-local st)))
+                  (ids (h2conn-ids c))
+                  (c2 (if (fx= st1 st0)
+                        (make-h2conn (h2conn-server c) (h2conn-phase c) (h2conn-buf c) (h2conn-local c) (h2conn-acked c)
+                                     (h2conn-pending c) (h2conn-remote c) (h2conn-limits c) (h2conn-enc c) (h2conn-dec c)
+                                     (put (h2conn-streams c) sid s1) w2
+                                     (if (fx= (h2ids-idle ids) 0) ids (h2ids-with-idle ids 0))
+                                     (h2conn-hb c) (h2conn-goaway c))
+                        (set-stream (h2conn-with-win c w2) sid s1))))
+             (res/Ok (cons c2 wire)))))))
 
   ;; Resets stream sid with code (no-op bytes for an idle id); late frames on it are then ignored.
   (def h2-send-rst-stream ((c H2Conn) (sid i64) (code i64)) -> (pair H2Conn str)
     (if (or (fx<= sid 0) (and (null (get (h2conn-streams c) sid)) (idle-id c sid)))
       (cons c "")
       (bind ((c1 H2Conn) (_ev (list H2Event)) (out (list str))) (reset-raw c sid code "" nil nil)
-        (cons c1 (bytes-concat out)))))
+        (cons c1 (if (null out) "" (car out))))))
 
   ;; A PING frame carrying 8 octets of data (padded or cut).
   (def h2-send-ping ((c H2Conn) (d str)) -> str
@@ -1350,9 +1429,10 @@
           (bind ((c1 H2Conn) (out1 (list str))) (conn-replenish (auto-on c) n nil)
             (let ((st (get (h2conn-streams c1) sid)))
               (if (null st)
-                (cons (h2conn-with-limits c1 lim) (bytes-concat (reverse out1)))
+                (cons (h2conn-with-limits c1 lim) (if (null out1) "" (car out1)))
                 (bind ((s2 H2Stream) (out2 (list str))) (stream-replenish c1 sid st n out1)
-                  (cons (h2conn-with-limits (set-stream c1 sid s2) lim) (bytes-concat (reverse out2)))))))))))
+                  (cons (h2conn-with-limits (set-stream c1 sid s2) lim)
+                        (cond ((null out2) "") ((null (cdr out2)) (car out2)) (t (bytes-concat (reverse out2)))))))))))))
 
   ;; The local settings last announced (the newest pending value, else the acknowledged one).
   (def- last-sent ((c H2Conn)) -> H2Settings
@@ -1393,8 +1473,13 @@
           ((not (push-safe m cl)) (res/Err "http2: pushed requests must be GET or HEAD without content"))
           (t (bind ((enc hp/HpackEncoder) (block str)) (hp/hpack-encode (h2conn-enc c) fs)
                (let* ((mx (fx- (h2settings-max-frame-size (h2conn-remote c)) 4))
-                      (first (fr/h2-encode-push-promise sid promised (if (fx<= (len block) mx) block (sub block 0 mx)) (fx<= (len block) mx)))
-                      (wire (if (fx<= (len block) mx) first (bytes-concat (reverse (cont-frames sid block mx (fx+ mx 4) (list first))))))
+                      (blen (len block))
+                      (first (fr/h2-encode-push-promise sid promised (if (fx<= blen mx) block (sub block 0 mx)) (fx<= blen mx)))
+                      (wire (if (fx<= blen mx)
+                              first
+                              (let ((fmx (fx+ mx 4)))
+                                (push-cont-frames sid block mx blen fmx
+                                                  (strbuf-push-str! (strbuf-new (fx+ blen (fx* 9 (fx+ 2 (fx/ blen fmx))))) first)))))
                       (c1 (h2conn-with-ids (h2conn-with-enc c enc) (h2ids-with-next-local ids (fx+ promised 2)))))
                  (res/Ok (cons (set-stream c1 promised (h2stream-with-phase (new-stream c1 1) 2)) wire)))))))))
 

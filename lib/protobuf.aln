@@ -106,83 +106,46 @@
   ;; ---------------------------------------------------------------------------
   ;; Limits and options
   ;; ---------------------------------------------------------------------------
-
   ;; Largest valid field number (2^29 - 1).
-  (def pb-max-field-number () -> i64
-    536870911)
-
+  (def pb-max-field-number () -> i64 536870911)
   ;; Hard ceiling of max-bytes and of every encoder output: the 64 MiB runtime string limit.
-  (def pb-hard-max-bytes () -> i64
-    67108864)
-
+  (def pb-hard-max-bytes () -> i64 67108864)
   ;; Hard ceiling of max-depth: 100 nested messages, as in the reference C++ parser.
-  (def pb-hard-max-depth () -> i64
-    100)
-
+  (def pb-hard-max-depth () -> i64 100)
   ;; Hard ceiling of max-fields: records plus packed elements decoded in one message tree.
-  (def pb-hard-max-fields () -> i64
-    500000)
-
+  (def pb-hard-max-fields () -> i64 500000)
   ;; Default options: the hard limits, unknown fields preserved, group wire types rejected.
-  (def pb-default-opts () -> PbOpts
-    (make-pbopts 67108864 100 500000 nil nil))
-
+  (def pb-default-opts () -> PbOpts (make-pbopts 67108864 100 500000 nil nil))
   ;; Input byte limit (at most 64 MiB).
-  (def pbopts-max-bytes ((o PbOpts)) -> i64
-    (pbopts-lim-bytes o))
-
+  (def pbopts-max-bytes ((o PbOpts)) -> i64 (pbopts-lim-bytes o))
   ;; Message nesting limit (at most 100).
-  (def pbopts-max-depth ((o PbOpts)) -> i64
-    (pbopts-lim-depth o))
-
+  (def pbopts-max-depth ((o PbOpts)) -> i64 (pbopts-lim-depth o))
   ;; Decoded record and packed element limit (at most 500,000).
-  (def pbopts-max-fields ((o PbOpts)) -> i64
-    (pbopts-lim-fields o))
-
+  (def pbopts-max-fields ((o PbOpts)) -> i64 (pbopts-lim-fields o))
   ;; True when unknown fields (and wire type mismatches) fail decoding instead of being preserved.
-  (def pbopts-reject-unknown ((o PbOpts)) -> bool
-    (pbopts-reject-unk o))
-
+  (def pbopts-reject-unknown ((o PbOpts)) -> bool (pbopts-reject-unk o))
   ;; True when group wire types (3 and 4) are skipped instead of rejected.
-  (def pbopts-skip-groups ((o PbOpts)) -> bool
-    (pbopts-groups o))
-
+  (def pbopts-skip-groups ((o PbOpts)) -> bool (pbopts-groups o))
   ;; Sets max-bytes, clamping any value (BigInts, non-integers) into [0, 64 MiB].
-  (def (pbopts-with-max-bytes a) ((o PbOpts) (v a)) -> PbOpts
-    (pbopts-with-lim-bytes o (clamp-lim v 67108864)))
-
+  (def (pbopts-with-max-bytes a) ((o PbOpts) (v a)) -> PbOpts (pbopts-with-lim-bytes o (clamp-lim v 67108864)))
   ;; Sets max-depth, clamping any value into [0, 100].
-  (def (pbopts-with-max-depth a) ((o PbOpts) (v a)) -> PbOpts
-    (pbopts-with-lim-depth o (clamp-lim v 100)))
-
+  (def (pbopts-with-max-depth a) ((o PbOpts) (v a)) -> PbOpts (pbopts-with-lim-depth o (clamp-lim v 100)))
   ;; Sets max-fields, clamping any value into [0, 500,000].
-  (def (pbopts-with-max-fields a) ((o PbOpts) (v a)) -> PbOpts
-    (pbopts-with-lim-fields o (clamp-lim v 500000)))
-
+  (def (pbopts-with-max-fields a) ((o PbOpts) (v a)) -> PbOpts (pbopts-with-lim-fields o (clamp-lim v 500000)))
   ;; Sets the unknown-field policy: any non-nil value rejects unknown fields.
-  (def (pbopts-with-reject-unknown a) ((o PbOpts) (v a)) -> PbOpts
-    (pbopts-with-reject-unk o (not (null v))))
-
+  (def (pbopts-with-reject-unknown a) ((o PbOpts) (v a)) -> PbOpts (pbopts-with-reject-unk o (not (null v))))
   ;; Sets the group policy: any non-nil value skips group wire types.
-  (def (pbopts-with-skip-groups a) ((o PbOpts) (v a)) -> PbOpts
-    (pbopts-with-groups o (not (null v))))
+  (def (pbopts-with-skip-groups a) ((o PbOpts) (v a)) -> PbOpts (pbopts-with-groups o (not (null v))))
 
   ;; ---------------------------------------------------------------------------
   ;; 64-bit values and ZigZag
   ;; ---------------------------------------------------------------------------
-
   ;; Builds a PbU64 from the low 32 bits of two exact integers of any size (anything else counts as 0).
-  (def (pb-u64 a b) ((hi a) (lo b)) -> PbU64
-    (make-pbu64 (lo32-of hi) (lo32-of lo)))
-
+  (def (pb-u64 a b) ((hi a) (lo b)) -> PbU64 (make-pbu64 (lo32-of hi) (lo32-of lo)))
   ;; Two's complement 64-bit bits of a fixnum (negative values sign-extend).
-  (def- u64-of ((n i64)) -> PbU64
-    (make-pbu64 (fxand (fxshr n 32) 4294967295) (fxand n 4294967295)))
-
+  (def- u64-of ((n i64)) -> PbU64 (make-pbu64 (fxand (fxshr n 32) 4294967295) (fxand n 4294967295)))
   ;; Low 64 bits (two's complement) of an exact integer of any size; non-integers give 0.
-  (def (pb-u64-from-i64 a) ((n a)) -> PbU64
-    (make-pbu64 (hi32-of n) (lo32-of n)))
-
+  (def (pb-u64-from-i64 a) ((n a)) -> PbU64 (make-pbu64 (hi32-of n) (lo32-of n)))
   ;; Exact integer (fixnum or BigInt) in [-2^63, 2^64 - 1] as 64-bit bits, negatives in two's complement.
   (def (pb-u64-from-int a) ((v a)) -> (res/Result PbU64 str)
     (if (numberp v)
@@ -192,16 +155,12 @@
           (let ((u (if (< n 0) (+ n 18446744073709551616) n)))
             (res/Ok (make-pbu64 (/ u 4294967296) (mod u 4294967296))))))
       (res/Err "protobuf: expected an exact integer")))
-
   ;; Unsigned decimal text of a 64-bit value.
-  (def pb-u64-to-udec ((u PbU64)) -> str
-    (str (+ (* (pbu64-hi u) 4294967296) (pbu64-lo u))))
-
+  (def pb-u64-to-udec ((u PbU64)) -> str (str (+ (* (pbu64-hi u) 4294967296) (pbu64-lo u))))
   ;; Signed (two's complement) decimal text of a 64-bit value.
   (def pb-u64-to-sdec ((u PbU64)) -> str
     (let ((v (+ (* (pbu64-hi u) 4294967296) (pbu64-lo u))))
       (if (fx>= (pbu64-hi u) 2147483648) (str (- v 18446744073709551616)) (str v))))
-
   ;; Signed value as a fixnum when it fits the 61-bit range, else None.
   (def pb-u64-to-i64 ((u PbU64)) -> (res/Option i64)
     (let ((hi (pbu64-hi u)))
@@ -209,33 +168,68 @@
         ((fx< hi 268435456) (res/Some (fxor (fxshl hi 32) (pbu64-lo u))))
         ((fx>= hi 4026531840) (res/Some (fxor (fxshl (fx- hi 4294967296) 32) (pbu64-lo u))))
         (t (res/None)))))
-
   ;; ZigZag32 of the low 32 bits of any exact integer read as an int32 (non-integers give 0).
-  (def (pb-zigzag32-encode a) ((n a)) -> i64
-    (zz32 (lo32-of n)))
-
+  (def (pb-zigzag32-encode a) ((n a)) -> i64 (zz32 (lo32-of n)))
   ;; Inverse ZigZag32 of the low 32 bits of any exact integer, as a signed int32 (non-integers give 0).
-  (def (pb-zigzag32-decode a) ((u a)) -> i64
-    (unzz32 (lo32-of u)))
-
+  (def (pb-zigzag32-decode a) ((u a)) -> i64 (unzz32 (lo32-of u)))
   ;; ZigZag64 of a two's complement 64-bit value: (n << 1) ^ (n >> 63).
   (def pb-zigzag64-encode ((v PbU64)) -> PbU64
-    (let* ((hi (pbu64-hi v))
-           (lo (pbu64-lo v))
-           (m (if (fx>= hi 2147483648) 4294967295 0)))
+    (let* ((hi (pbu64-hi v)) (lo (pbu64-lo v)) (m (if (fx>= hi 2147483648) 4294967295 0)))
       (make-pbu64 (fxxor (fxand (fxor (fxshl hi 1) (fxshr lo 31)) 4294967295) m)
                   (fxxor (fxand (fxshl lo 1) 4294967295) m))))
-
   ;; Inverse ZigZag64: (u >>> 1) ^ -(u & 1).
   (def pb-zigzag64-decode ((v PbU64)) -> PbU64
-    (let* ((hi (pbu64-hi v))
-           (lo (pbu64-lo v))
-           (m (if (fx= (fxand lo 1) 1) 4294967295 0)))
+    (let* ((hi (pbu64-hi v)) (lo (pbu64-lo v)) (m (if (fx= (fxand lo 1) 1) 4294967295 0)))
       (make-pbu64 (fxxor (fxshr hi 1) m) (fxxor (fxor (fxshr lo 1) (fxshl (fxand hi 1) 31)) m))))
 
   ;; ---------------------------------------------------------------------------
   ;; Wire and IEEE-754 adapters; raw wire records
   ;; ---------------------------------------------------------------------------
+
+  ;; Zero-allocation type cast after explicit runtime tag/shape checks.
+  (def- (pb-cast a b) ((x a)) -> b
+    (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Fast 1..5 byte unsigned 32-bit varint append using inline word pushes (zero recursion).
+  (def- put-v32 ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((fx< v 128) (strbuf-push-byte! sb v))
+      ((fx< v 16384) (strbuf-push-u16! sb (fxor 128 (fxor (fxand v 127) (fxshl (fxshr v 7) 8)))))
+      ((fx< v 2097152)
+       (strbuf-push-byte! (strbuf-push-u16! sb (fxor 32896 (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))))
+                          (fxshr v 14)))
+      ((fx< v 268435456)
+       (strbuf-push-u32! sb (fxor 8421504 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
+                                                (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxshr v 21) 24))))))
+      (t (strbuf-push-byte!
+           (strbuf-push-u32! sb (fxor 2155905152 (fxor (fxor (fxand v 127) (fxshl (fxand (fxshr v 7) 127) 8))
+                                                       (fxor (fxshl (fxand (fxshr v 14) 127) 16) (fxshl (fxand (fxshr v 21) 127) 24)))))
+           (fxshr v 28)))))
+
+  ;; Fast 1..10 byte unsigned 64-bit (hi32, lo32) varint append using word pushes.
+  (def- put-v64 ((sb !strbuf) (hi i64) (lo i64)) -> !strbuf
+    (if (fx= hi 0)
+      (put-v32 sb lo)
+      (let* ((w0 (fxor 2155905152 (fxor (fxor (fxand lo 127) (fxshl (fxand (fxshr lo 7) 127) 8))
+                                        (fxor (fxshl (fxand (fxshr lo 14) 127) 16) (fxshl (fxand (fxshr lo 21) 127) 24)))))
+             (rem (fxor (fxshr lo 28) (fxshl hi 4)))
+             ((s1 !strbuf) (strbuf-push-u32! sb w0)))
+        (if (fx< rem 268435456)
+          (put-v32 s1 rem)
+          (let* ((w1 (fxor 2155905152 (fxor (fxor (fxand rem 127) (fxshl (fxand (fxshr rem 7) 127) 8))
+                                            (fxor (fxshl (fxand (fxshr rem 14) 127) 16) (fxshl (fxand (fxshr rem 21) 127) 24)))))
+                 (r2 (fxshr rem 28))
+                 ((s2 !strbuf) (strbuf-push-u32! s1 w1)))
+            (if (fx< r2 128) (strbuf-push-byte! s2 r2)
+              (strbuf-push-u16! s2 (fxor 128 (fxor (fxand r2 127) (fxshl (fxshr r2 7) 8))))))))))
+
+  ;; Appends field tag (num << 3 | wt) via fast word-packed varint.
+  (def- put-tag-fast ((sb !strbuf) (num i64) (wt i64)) -> !strbuf
+    (put-v32 sb (fxor (fxshl num 3) wt)))
+
+  ;; Appends varint byte length followed by string x without copying the builder.
+  (def- put-len-fast ((sb !strbuf) (x str)) -> !strbuf
+    (let (((r !strbuf) (put-v32 sb (len x)))) (strbuf-push-str! r x)))
 
   ;; Varint length of a 64-bit value (1..10).
   (def pb-varint-size ((v PbU64)) -> i64
@@ -243,7 +237,7 @@
 
   ;; Canonical varint bytes of a 64-bit value.
   (def pb-encode-varint ((v PbU64)) -> str
-    (strbuf-to-str (put-varint (strbuf-new 10) (pbu64-hi v) (pbu64-lo v))))
+    (strbuf-to-str (put-v64 (strbuf-new 10) (pbu64-hi v) (pbu64-lo v))))
 
   ;; Decodes the varint at pos (any value; a non-integer or out-of-range offset is an Err) into (value . next-pos).
   (def (pb-decode-varint a) ((s str) (pos a)) -> (res/Result (pair PbU64 i64) str)
@@ -257,7 +251,7 @@
     (cond
       ((or (not (numberp num)) (< (int num) 1) (> (int num) 536870911)) (res/Err "protobuf: field number out of range"))
       ((or (not (numberp wt)) (not (member (int wt) (list 0 1 2 5)))) (res/Err "protobuf: invalid wire type"))
-      (t (res/Ok (strbuf-to-str (put-varint (strbuf-new 5) 0 (fxor (fxshl (int num) 3) (int wt))))))))
+      (t (res/Ok (strbuf-to-str (put-v32 (strbuf-new 5) (fxor (fxshl (int num) 3) (int wt))))))))
 
   ;; Validated raw record: a field number in 1..536870911 (any value accepted, BigInts included) and a wire value
   ;; whose fixed32 payload lies in [0, 2^32 - 1].
@@ -311,26 +305,31 @@
       (let ((u (pb-f64-bits x)))
         (f64bits->f32bits (pbu64-hi u) (pbu64-lo u)))))
 
-  ;; Parses raw records into a reversed accumulator and returns 0 or the first negative reader code.
+  ;; Dispatches one decoded raw tag (n, wt) at payload offset q inside raw-loop.
+  (def- raw-tag-dispatch ((s str) (n i64) (wt i64) (q i64) (end i64) (budget i64) (groups bool)
+                          (maxd i64) (acc (list PbField))) -> (values (list PbField) i64)
+    (cond
+      ((fx= wt 4) (values acc -10))
+      ((fx> wt 5) (values acc -9))
+      ((fx< budget 1) (values acc -7))
+      ((fx= wt 3)
+       (if groups
+         (bind ((q2 i64) (b2 i64)) (skip-group s q end n 1 maxd (fx- budget 1))
+           (if (fx< q2 0) (values acc q2) (raw-loop s q2 end b2 groups maxd acc)))
+         (values acc -11)))
+      (t (bind ((w PbWire) (q2 i64)) (rd-wire s q end wt)
+           (if (fx< q2 0) (values acc q2)
+             (raw-loop s q2 end (fx- budget 1) groups maxd (cons (make-pbfield n w) acc)))))))
+  ;; Parses raw records into a reversed accumulator (inline 1-byte tag fast path) and returns 0 or error code.
   (def- raw-loop ((s str) (p i64) (end i64) (budget i64) (groups bool) (maxd i64) (acc (list PbField)))
       -> (values (list PbField) i64)
     (if (fx>= p end)
       (values acc 0)
-      (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
-        (cond
-          ((fx< q 0) (values acc q))
-          ((fx= wt 4) (values acc -10))
-          ((fx> wt 5) (values acc -9))
-          ((fx< budget 1) (values acc -7))
-          ((fx= wt 3)
-           (if groups
-             (bind ((q2 i64) (b2 i64)) (skip-group s q end n 1 maxd (fx- budget 1))
-               (if (fx< q2 0) (values acc q2) (raw-loop s q2 end b2 groups maxd acc)))
-             (values acc -11)))
-          (t (bind ((w PbWire) (q2 i64)) (rd-wire s q end wt)
-               (if (fx< q2 0)
-                 (values acc q2)
-                 (raw-loop s q2 end (fx- budget 1) groups maxd (cons (make-pbfield n w) acc)))))))))
+      (let ((tb (byte s p)))
+        (if (and (fx>= tb 8) (fx< tb 128))
+          (raw-tag-dispatch s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end budget groups maxd acc)
+          (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
+            (if (fx< q 0) (values acc q) (raw-tag-dispatch s n wt q end budget groups maxd acc)))))))
 
   ;; Parses a message into its raw records under opts (max-bytes, max-fields, group policy).
   (def pb-parse-fields-opts ((s str) (o PbOpts)) -> (res/Result (list PbField) str)
@@ -357,9 +356,7 @@
     (cond
       ((null fs) acc)
       ((fx> acc cap) acc)
-      (t (let* ((f (car fs))
-                (n (pbfield-num f))
-                (ws (wire-size (pbfield-wire f))))
+      (t (let* ((f (car fs)) (n (pbfield-num f)) (ws (wire-size (pbfield-wire f))))
            (cond
              ((or (fx< n 1) (fx> n 536870911)) -1)
              ((fx< ws 0) ws)
@@ -368,28 +365,24 @@
   ;; Appends one raw value of wire type matching w.
   (def- put-wire ((sb !strbuf) (w PbWire)) -> !strbuf
     (match w
-      ((WVarint u) (put-varint sb (pbu64-hi u) (pbu64-lo u)))
-      ((WFixed64 u) (put-u32 (put-u32 sb (pbu64-lo u)) (pbu64-hi u)))
-      ((WLen b) (put-len-str sb b))
-      ((WFixed32 v) (put-u32 sb v))))
+      ((WVarint u) (put-v64 sb (pbu64-hi u) (pbu64-lo u)))
+      ((WFixed64 u) (strbuf-push-u32! (strbuf-push-u32! sb (pbu64-lo u)) (pbu64-hi u)))
+      ((WLen b) (put-len-fast sb b))
+      ((WFixed32 v) (strbuf-push-u32! sb v))))
 
   ;; Appends raw records (tag then value) in order.
   (def- raw-emit ((fs (list PbField)) (sb !strbuf)) -> !strbuf
-    (if (null fs)
-      sb
-      (let ((f (car fs)))
-        (raw-emit (cdr fs)
-                  (put-wire (put-varint sb 0 (fxor (fxshl (pbfield-num f) 3) (pb-wire-type (pbfield-wire f))))
-                            (pbfield-wire f))))))
+    (if (null fs) sb
+      (let* ((f (car fs)) (w (pbfield-wire f)))
+        (raw-emit (cdr fs) (put-wire (put-v32 sb (fxor (fxshl (pbfield-num f) 3) (pb-wire-type w))) w)))))
 
   ;; Raw records of a proper list of PbField values (at most 2^28), or None for any other item or tail.
   (def- (as-fields a) ((xs a) (acc (list PbField)) (n i64)) -> (res/Option (list PbField))
-    (let ((p (let ((k 1)) (vec-ref (vec 0 xs) k))))
-      (cond
-        ((null p) (res/Some (reverse acc)))
-        ((or (not (pairp p)) (fx>= n 268435456)) (res/None))
-        (t (let ((x (car p)))
-             (if (pbfield-p x) (as-fields (cdr p) (cons x acc) (fx+ n 1)) (res/None)))))))
+    (cond
+      ((null xs) (res/Some (reverse acc)))
+      ((or (not (pairp xs)) (fx>= n 268435456)) (res/None))
+      (t (let* (((p (pair a a)) (pb-cast xs)) (x (car p)))
+           (if (pbfield-p x) (as-fields (cdr p) (cons (pb-cast x) acc) (fx+ n 1)) (res/None))))))
 
   ;; Encodes a proper list of raw records after checking field numbers, fixed32 ranges and the exact 64 MiB cap.
   (def (pb-encode-fields a) ((xs a)) -> (res/Result str str)
@@ -404,141 +397,137 @@
            (t (res/Ok (strbuf-to-str (raw-emit fs (strbuf-new n))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Packed repeated payloads (no tag or length prefix)
+  ;; Packed repeated payloads (direct unboxed codecs, zero PbVal boxing)
   ;; ---------------------------------------------------------------------------
 
-  ;; Encodes converted elements as a packed payload of kind after the exact 64 MiB size check.
-  (def- pack-vals ((kind i64) (vs (res/Option (list PbVal))) (err-msg str)) -> (res/Result str str)
-    (match vs
-      ((res/None) (perr err-msg))
-      ((res/Some xs)
-       (let ((n (vals-size kind xs 0)))
-         (if (fx> n 67108864)
-           (perr "packed payload exceeds 64 MiB")
-           (res/Ok (strbuf-to-str (vals-emit kind xs (strbuf-new n)))))))))
+  ;; Pass 1 for pb-pack-*: validates every element and tail (up to 2^28 items), returning exact byte size, -1 bad item, -2 > 64 MiB.
+  ;; Modes: 0 varint(PbU64), 1 sint64(PbU64), 2 fixed64(PbU64), 3 sint32, 4 fixed32, 5 float, 6 double.
+  (def- (pack-check a) ((xs a) (mode i64) (acc i64) (cnt i64)) -> i64
+    (cond
+      ((null xs) (if (fx> acc 67108864) -2 acc))
+      ((or (not (pairp xs)) (fx>= cnt 268435456)) -1)
+      (t (let* (((p (pair a a)) (pb-cast xs)) (x (car p))
+                (sz (case mode
+                      (0 (if (pbu64-p x) (let (((u PbU64) (pb-cast x))) (vsize64 (pbu64-hi u) (pbu64-lo u))) -1))
+                      (1 (if (pbu64-p x) (pb-varint-size (pb-zigzag64-encode (pb-cast x))) -1))
+                      (2 (if (pbu64-p x) 8 -1))
+                      (3 (if (fixnump x)
+                           (let (((v i64) (pb-cast x))) (if (and (fx>= v -2147483648) (fx<= v 2147483647)) (vsize32 (zz32 v)) -1))
+                           -1))
+                      (4 (if (fixnump x)
+                           (let (((v i64) (pb-cast x))) (if (and (fx>= v -2147483648) (fx<= v 4294967295)) 4 -1))
+                           -1))
+                      (5 (if (or (f64p x) (numberp x)) 4 -1))
+                      (else (if (or (f64p x) (numberp x)) 8 -1)))))
+           (if (fx< sz 0) -1 (pack-check (cdr p) mode (if (fx> acc 67108864) acc (fx+ acc sz)) (fx+ cnt 1)))))))
 
-  ;; Sums the element sizes of a packed payload, stopping once past 64 MiB.
-  (def- vals-size ((kind i64) (vs (list PbVal)) (acc i64)) -> i64
-    (if (or (null vs) (fx> acc 67108864)) acc (vals-size kind (cdr vs) (fx+ acc (val-size kind (car vs))))))
+  ;; Pass 2 for pb-pack-*: emits validated elements directly into an exact-sized !strbuf without intermediate PbVal lists.
+  (def- (pack-emit a) ((xs a) (mode i64) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (let* (((p (pair a a)) (pb-cast xs)) (x (car p)))
+        (pack-emit (cdr p) mode
+          (case mode
+            (0 (let (((u PbU64) (pb-cast x))) (put-v64 sb (pbu64-hi u) (pbu64-lo u))))
+            (1 (let ((u (pb-zigzag64-encode (pb-cast x)))) (put-v64 sb (pbu64-hi u) (pbu64-lo u))))
+            (2 (let (((u PbU64) (pb-cast x))) (strbuf-push-u32! (strbuf-push-u32! sb (pbu64-lo u)) (pbu64-hi u))))
+            (3 (put-v32 sb (zz32 (pb-cast x))))
+            (4 (strbuf-push-u32! sb (fxand (pb-cast x) 4294967295)))
+            (5 (strbuf-push-u32! sb (pb-f32-bits (any-f64 x))))
+            (else (let ((u (pb-f64-bits (any-f64 x)))) (strbuf-push-u32! (strbuf-push-u32! sb (pbu64-lo u)) (pbu64-hi u)))))))))
 
-  ;; Appends every element of a packed payload.
-  (def- vals-emit ((kind i64) (vs (list PbVal)) (sb !strbuf)) -> !strbuf
-    (if (null vs) sb (vals-emit kind (cdr vs) (put-val kind (car vs) sb))))
+  ;; Validates, sizes, and packs xs under mode in two zero-box passes.
+  (def- (pack-direct a) ((xs a) (mode i64) (err-msg str)) -> (res/Result str str)
+    (let ((n (pack-check xs mode 0 0)))
+      (cond
+        ((fx= n -1) (perr err-msg))
+        ((fx< n 0) (perr "packed payload exceeds 64 MiB"))
+        (t (res/Ok (strbuf-to-str (pack-emit xs mode (strbuf-new n))))))))
 
   ;; Packs a proper list of 64-bit values (PbU64) as varints (int64, uint64, and the bits of int32/enum/bool).
-  (def (pb-pack-varints a) ((xs a)) -> (res/Result str str)
-    (pack-vals 4 (as-items xs 0 0 0 nil nil 0) "expected a proper list of PbU64 values"))
-
-  ;; Packed items of a proper list of at most 2^28 values (mode 0 PbU64, 1 integers in [lo, hi] compared exactly,
-  ;; 2 binary32 and 3 binary64 numbers), or None for any other item or an improper tail.
-  (def- (as-items a) ((xs a) (mode i64) (lo i64) (hi i64) (mask bool) (acc (list PbVal)) (n i64)) -> (res/Option (list PbVal))
-    (let ((p (let ((k 1)) (vec-ref (vec 0 xs) k))))
-      (cond
-        ((null p) (res/Some (reverse acc)))
-        ((or (not (pairp p)) (fx>= n 268435456)) (res/None))
-        (t (let* ((x (car p))
-                  (v (case mode
-                       (0 (if (pbu64-p x) (PbLong x) nil))
-                       (1 (if (and (numberp x) (not (< (int x) lo)) (not (> (int x) hi)))
-                            (PbInt (if mask (fxand (int x) 4294967295) (int x)))
-                            nil))
-                       (2 (if (or (f64p x) (numberp x)) (PbFloat (pb-f32-bits (any-f64 x))) nil))
-                       (else (if (or (f64p x) (numberp x)) (PbDouble (pb-f64-bits (any-f64 x))) nil)))))
-             (if (null v) (res/None) (as-items (cdr p) mode lo hi mask (cons v acc) (fx+ n 1))))))))
-
+  (def (pb-pack-varints a) ((xs a)) -> (res/Result str str) (pack-direct xs 0 "expected a proper list of PbU64 values"))
   ;; Packs a proper list of exact integers in the int32 range with ZigZag32 (sint32).
-  (def (pb-pack-sint32 a) ((xs a)) -> (res/Result str str)
-    (pack-vals 17 (as-items xs 1 -2147483648 2147483647 nil nil 0) "sint32 element outside the int32 range"))
-
+  (def (pb-pack-sint32 a) ((xs a)) -> (res/Result str str) (pack-direct xs 3 "sint32 element outside the int32 range"))
   ;; Packs a proper list of two's complement 64-bit values (PbU64) with ZigZag64 (sint64).
-  (def (pb-pack-sint64 a) ((xs a)) -> (res/Result str str)
-    (pack-vals 18 (as-items xs 0 0 0 nil nil 0) "expected a proper list of PbU64 values"))
-
+  (def (pb-pack-sint64 a) ((xs a)) -> (res/Result str str) (pack-direct xs 1 "expected a proper list of PbU64 values"))
   ;; Packs a proper list of exact integers in [-2^31, 2^32 - 1] as 4-byte little-endian words.
-  (def (pb-pack-fixed32 a) ((xs a)) -> (res/Result str str)
-    (pack-vals 7 (as-items xs 1 -2147483648 4294967295 t nil 0) "fixed32 element outside [-2^31, 2^32 - 1]"))
-
+  (def (pb-pack-fixed32 a) ((xs a)) -> (res/Result str str) (pack-direct xs 4 "fixed32 element outside [-2^31, 2^32 - 1]"))
   ;; Packs a proper list of 64-bit values (PbU64) as 8-byte little-endian words (fixed64, sfixed64).
-  (def (pb-pack-fixed64 a) ((xs a)) -> (res/Result str str)
-    (pack-vals 6 (as-items xs 0 0 0 nil nil 0) "expected a proper list of PbU64 values"))
-
+  (def (pb-pack-fixed64 a) ((xs a)) -> (res/Result str str) (pack-direct xs 2 "expected a proper list of PbU64 values"))
   ;; Packs a proper list of f64 values (or exact integers) rounded to IEEE-754 binary32 (nearest-even).
-  (def (pb-pack-float a) ((xs a)) -> (res/Result str str)
-    (pack-vals 2 (as-items xs 2 0 0 nil nil 0) "expected a proper list of numbers"))
-
+  (def (pb-pack-float a) ((xs a)) -> (res/Result str str) (pack-direct xs 5 "expected a proper list of numbers"))
   ;; Packs a proper list of f64 values (or exact integers) as IEEE-754 binary64.
-  (def (pb-pack-double a) ((xs a)) -> (res/Result str str)
-    (pack-vals 1 (as-items xs 3 0 0 nil nil 0) "expected a proper list of numbers"))
-
-  ;; Decodes packed elements of kind (descriptor numbering) from s[p, end) into acc (reversed); -7 past budget.
-  (def- unpack-loop ((kind i64) (s str) (p i64) (end i64) (budget i64) (acc (list PbVal)))
-      -> (values (list PbVal) i64)
-    (cond
-      ((fx>= p end) (values acc 0))
-      ((fx< budget 1) (values acc -7))
-      (t (bind ((v PbVal) (q i64)) (dec-scalar kind s p end)
-           (if (fx< q 0) (values acc q) (unpack-loop kind s q end (fx- budget 1) (cons v acc)))))))
-
-  ;; Decodes a whole packed payload of kind with at most 500,000 elements, in order.
-  (def- unpack-all ((kind i64) (s str)) -> (res/Result (list PbVal) str)
-    (let ((w (kind-width kind)))
-      (if (fx> (fx/ (len s) (if (fx= w 0) 10 w)) 500000)
-        (res/Err (code-msg -7))
-        (bind ((acc (list PbVal)) (c i64)) (unpack-loop kind s 0 (len s) 500000 nil)
-          (if (fx< c 0) (res/Err (code-msg c)) (res/Ok (reverse acc)))))))
-
-  ;; Maps unpacked values through f, keeping the error of a failed unpack.
-  (def- (unpack-map a) ((r (res/Result (list PbVal) str)) (f (fn (PbVal) a !pure))) -> (res/Result (list a) str)
-    (match r
-      ((res/Ok vs) (res/Ok (map-list f vs nil)))
-      ((res/Err e) (res/Err e))))
-
+  (def (pb-pack-double a) ((xs a)) -> (res/Result str str) (pack-direct xs 6 "expected a proper list of numbers"))
   ;; 64-bit payload of an integer value (PbInt sign-extends).
   (def- val-u64 ((v PbVal)) -> PbU64
-    (match v
-      ((PbLong u) u)
-      ((PbDouble u) u)
-      ((PbInt n) (u64-of n))
-      ((PbFloat b) (u64-of b))
-      ((PbBool b) (make-pbu64 0 (if b 1 0)))
-      (_ (make-pbu64 0 0))))
-
-  ;; 32-bit payload of an integer value.
+    (match v ((PbLong u) u) ((PbDouble u) u) ((PbInt n) (u64-of n)) ((PbFloat b) (u64-of b))
+             ((PbBool b) (make-pbu64 0 (if b 1 0))) (_ (make-pbu64 0 0))))
+  ;; 32-bit payload of an integer value (non-tail extraction avoids rt_tail_guard).
   (def- val-i64 ((v PbVal)) -> i64
-    (match v
-      ((PbInt n) n)
-      ((PbFloat b) b)
-      ((PbLong u) (pbu64-lo u))
-      ((PbBool b) (if b 1 0))
-      (_ 0)))
-
+    (match v ((PbInt n) n) ((PbFloat b) b) ((PbLong u) (let ((x (pbu64-lo u))) x)) ((PbBool b) (if b 1 0)) (_ 0)))
+  ;; Direct unboxed varint unpacker for PbU64 (zz=nil raw varint, zz=t ZigZag64).
+  (def- unpack-u64-loop ((s str) (p i64) (end i64) (budget i64) (zz bool) (acc (list PbU64))) -> (res/Result (list PbU64) str)
+    (cond
+      ((fx>= p end) (res/Ok (reverse acc)))
+      ((fx< budget 1) (res/Err (code-msg -7)))
+      (t (let ((b (byte s p)))
+           (if (fx< b 128)
+             (let ((u (if zz (pb-zigzag64-decode (make-pbu64 0 b)) (make-pbu64 0 b))))
+               (unpack-u64-loop s (fx+ p 1) end (fx- budget 1) zz (cons u acc)))
+             (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
+               (if (fx< q 0) (res/Err (code-msg q))
+                 (let ((u (if zz (pb-zigzag64-decode (make-pbu64 hi lo)) (make-pbu64 hi lo))))
+                   (unpack-u64-loop s q end (fx- budget 1) zz (cons u acc))))))))))
+  ;; Direct unboxed sint32 unpacker (inline 1- and 2-byte varint fast paths).
+  (def- unpack-s32-loop ((s str) (p i64) (end i64) (budget i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (cond
+      ((fx>= p end) (res/Ok (reverse acc)))
+      ((fx< budget 1) (res/Err (code-msg -7)))
+      (t (let ((b (byte s p)))
+           (cond
+             ((fx< b 128) (unpack-s32-loop s (fx+ p 1) end (fx- budget 1) (cons (unzz32 b) acc)))
+             ((and (fx< (fx+ p 1) end) (fx< (byte s (fx+ p 1)) 128))
+              (unpack-s32-loop s (fx+ p 2) end (fx- budget 1)
+                               (cons (unzz32 (fxor (fxand b 127) (fxshl (byte s (fx+ p 1)) 7))) acc)))
+             (t (bind ((_hi i64) (lo i64) (q i64)) (rd-varint s p end)
+                  (if (fx< q 0) (res/Err (code-msg q))
+                    (unpack-s32-loop s q end (fx- budget 1) (cons (unzz32 lo) acc))))))))))
+  ;; Direct unboxed fixed32 unpacker.
+  (def- unpack-f32i-loop ((s str) (p i64) (end i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (cond ((fx>= p end) (res/Ok (reverse acc))) ((fx> (fx+ p 4) end) (res/Err (code-msg -1)))
+          (t (unpack-f32i-loop s (fx+ p 4) end (cons (bytes-u32-at s p) acc)))))
+  ;; Direct unboxed fixed64 unpacker.
+  (def- unpack-f64u-loop ((s str) (p i64) (end i64) (acc (list PbU64))) -> (res/Result (list PbU64) str)
+    (cond ((fx>= p end) (res/Ok (reverse acc))) ((fx> (fx+ p 8) end) (res/Err (code-msg -1)))
+          (t (unpack-f64u-loop s (fx+ p 8) end (cons (make-pbu64 (bytes-u32-at s (fx+ p 4)) (bytes-u32-at s p)) acc)))))
+  ;; Direct unboxed binary32 float unpacker.
+  (def- unpack-flt-loop ((s str) (p i64) (end i64) (acc (list f64))) -> (res/Result (list f64) str)
+    (cond ((fx>= p end) (res/Ok (reverse acc))) ((fx> (fx+ p 4) end) (res/Err (code-msg -1)))
+          (t (unpack-flt-loop s (fx+ p 4) end (cons (f32-of-bits (bytes-u32-at s p)) acc)))))
+  ;; Direct unboxed binary64 double unpacker.
+  (def- unpack-dbl-loop ((s str) (p i64) (end i64) (acc (list f64))) -> (res/Result (list f64) str)
+    (cond ((fx>= p end) (res/Ok (reverse acc))) ((fx> (fx+ p 8) end) (res/Err (code-msg -1)))
+          (t (unpack-dbl-loop s (fx+ p 8) end (cons (limbs-f64 (bytes-u32-at s (fx+ p 4)) (bytes-u32-at s p)) acc)))))
   ;; Unpacks varints as 64-bit values.
   (def pb-unpack-varints ((s str)) -> (res/Result (list PbU64) str)
-    (unpack-map (unpack-all 4 s) val-u64))
-
+    (if (fx> (fx/ (len s) 10) 500000) (res/Err (code-msg -7)) (unpack-u64-loop s 0 (len s) 500000 nil nil)))
   ;; Unpacks ZigZag32 varints as int32 values.
   (def pb-unpack-sint32 ((s str)) -> (res/Result (list i64) str)
-    (unpack-map (unpack-all 17 s) val-i64))
-
+    (if (fx> (fx/ (len s) 10) 500000) (res/Err (code-msg -7)) (unpack-s32-loop s 0 (len s) 500000 nil)))
   ;; Unpacks ZigZag64 varints as two's complement 64-bit values.
   (def pb-unpack-sint64 ((s str)) -> (res/Result (list PbU64) str)
-    (unpack-map (unpack-all 18 s) val-u64))
-
+    (if (fx> (fx/ (len s) 10) 500000) (res/Err (code-msg -7)) (unpack-u64-loop s 0 (len s) 500000 t nil)))
   ;; Unpacks 4-byte little-endian words as unsigned 32-bit values.
   (def pb-unpack-fixed32 ((s str)) -> (res/Result (list i64) str)
-    (unpack-map (unpack-all 7 s) val-i64))
-
+    (if (fx> (fx/ (len s) 4) 500000) (res/Err (code-msg -7)) (unpack-f32i-loop s 0 (len s) nil)))
   ;; Unpacks 8-byte little-endian words as 64-bit values.
   (def pb-unpack-fixed64 ((s str)) -> (res/Result (list PbU64) str)
-    (unpack-map (unpack-all 6 s) val-u64))
-
+    (if (fx> (fx/ (len s) 8) 500000) (res/Err (code-msg -7)) (unpack-f64u-loop s 0 (len s) nil)))
   ;; Unpacks IEEE-754 binary32 words as exact f64 values.
   (def pb-unpack-float ((s str)) -> (res/Result (list f64) str)
-    (unpack-map (unpack-all 2 s) (lambda ((v PbVal)) -> f64 (f32-of-bits (val-i64 v)))))
-
+    (if (fx> (fx/ (len s) 4) 500000) (res/Err (code-msg -7)) (unpack-flt-loop s 0 (len s) nil)))
   ;; Unpacks IEEE-754 binary64 words as f64 values.
   (def pb-unpack-double ((s str)) -> (res/Result (list f64) str)
-    (unpack-map (unpack-all 1 s) (lambda ((v PbVal)) -> f64 (pb-f64-from-bits (val-u64 v)))))
+    (if (fx> (fx/ (len s) 8) 500000) (res/Err (code-msg -7)) (unpack-dbl-loop s 0 (len s) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Field kinds (descriptor.proto TYPE_* numbers)
@@ -552,25 +541,29 @@
   (def- dec-scalar ((kind i64) (s str) (p i64) (end i64)) -> (values PbVal i64)
     (case kind
       ((1 6 16)
-       (if (fx> (fx+ p 8) end)
-         (values (PbBool nil) -1)
+       (if (fx> (fx+ p 8) end) (values (PbBool nil) -1)
          (let ((u (make-pbu64 (bytes-u32-at s (fx+ p 4)) (bytes-u32-at s p))))
            (values (if (fx= kind 1) (PbDouble u) (PbLong u)) (fx+ p 8)))))
       ((2 7 15)
-       (if (fx> (fx+ p 4) end)
-         (values (PbBool nil) -1)
+       (if (fx> (fx+ p 4) end) (values (PbBool nil) -1)
          (let ((w (bytes-u32-at s p)))
            (values (case kind (2 (PbFloat w)) (7 (PbInt w)) (else (PbInt (s32 w)))) (fx+ p 4)))))
       ((9 12)
        (bind ((a i64) (b i64)) (rd-len s p end)
-         (cond
-           ((fx< b 0) (values (PbBool nil) b))
-           ((fx= kind 12) (values (PbBytes (sub s a b)) b))
-           ((utf8-ok? s a b) (values (PbStr (sub s a b)) b))
-           (t (values (PbBool nil) -3)))))
+         (cond ((fx< b 0) (values (PbBool nil) b))
+               ((fx= kind 12) (values (PbBytes (sub s a b)) b))
+               ((utf8-ok? s a b) (values (PbStr (sub s a b)) b))
+               (t (values (PbBool nil) -3)))))
       (else
-       (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
-         (if (fx< q 0) (values (PbBool nil) q) (values (varint-val kind hi lo) q))))))
+       (if (fx>= p end) (values (PbBool nil) -1)
+         (let ((b (byte s p)))
+           (if (fx< b 128)
+             (values (case kind
+                       ((5 13 14) (PbInt b)) (17 (PbInt (unzz32 b))) (8 (PbBool (not (fx= b 0))))
+                       (18 (PbLong (pb-zigzag64-decode (make-pbu64 0 b)))) (else (PbLong (make-pbu64 0 b))))
+                     (fx+ p 1))
+             (bind ((hi i64) (lo i64) (q i64)) (rd-varint s p end)
+               (if (fx< q 0) (values (PbBool nil) q) (values (varint-val kind hi lo) q)))))))))
 
   ;; Value of an integer kind from a decoded varint (32-bit kinds truncate like the reference parser).
   (def- varint-val ((kind i64) (hi i64) (lo i64)) -> PbVal
@@ -587,54 +580,31 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Message of the given type with no fields (its maps and list allocate nothing).
-  (def- empty-msg ((tn str)) -> PbMsg
-    (make-pbmsg tn nil nil nil 0 0 (map)))
-
+  (def- empty-msg ((tn str)) -> PbMsg (make-pbmsg tn nil nil nil 0 0 (map)))
   ;; Exact encoded size of message m (O(1): maintained by every update; 2^56 means at least 2^56 bytes).
-  (def- msg-size ((m PbMsg)) -> i64
-    (pbmsg-size m))
-
+  (def- msg-size ((m PbMsg)) -> i64 (pbmsg-size m))
   ;; Resolves small field numbers from their schema-time dense prefix.
-  (def- field-at ((md PbMsgDef) (n i64)) -> (? PbFieldDef)
-    (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) n))
-
+  (def- field-at ((md PbMsgDef) (n i64)) -> (? PbFieldDef) (dense-get (pbmsgdef-fields md) (pbmsgdef-index md) n))
   ;; Slot of field number num, or nil.
-  (def- slot-of ((m PbMsg) (num i64)) -> (? PbSlot)
-    (slots-read (pbmsg-slots m) num))
-
+  (def- slot-of ((m PbMsg) (num i64)) -> (? PbSlot) (slots-read (pbmsg-slots m) num))
   ;; Value stored for singular or map field number num, or nil (also for repeated fields).
-  (def- slot-val ((m PbMsg) (num i64)) -> (? PbVal)
-    (let ((sl (slot-of m num)))
-      (if (null sl) nil (pbslot-val sl))))
-
+  (def- slot-val ((m PbMsg) (num i64)) -> (? PbVal) (let ((sl (slot-of m num))) (if (null sl) nil (pbslot-val sl))))
   ;; Elements of repeated field num, newest first (nil when unset).
-  (def- slot-items ((m PbMsg) (num i64)) -> (list PbVal)
-    (let ((sl (slot-of m num)))
-      (if (null sl) nil (pbslot-items sl))))
-
+  (def- slot-items ((m PbMsg) (num i64)) -> (list PbVal) (let ((sl (slot-of m num))) (if (null sl) nil (pbslot-items sl))))
   ;; Element count of repeated field num (0 when unset).
-  (def- slot-n ((m PbMsg) (num i64)) -> i64
-    (let ((sl (slot-of m num)))
-      (if (null sl) 0 (pbslot-n sl))))
-
+  (def- slot-n ((m PbMsg) (num i64)) -> i64 (let ((sl (slot-of m num))) (if (null sl) 0 (pbslot-n sl))))
   ;; Recomputes the saturating size of m from its fields and unknown records (used only once saturated).
-  (def- resum ((m PbMsg)) -> i64
-    (resum-unknown (pbmsg-unknown m) (resum-slots (pbmsg-slots m) (slots-keys (pbmsg-slots m)) 0)))
-
+  (def- resum ((m PbMsg)) -> i64 (resum-unknown (pbmsg-unknown m) (resum-slots (pbmsg-slots m) (slots-keys (pbmsg-slots m)) 0)))
   ;; Saturating sum of the sizes of the fields nums added to acc.
   (def- resum-slots ((slots (SlotTable PbSlot)) (nums (list i64)) (acc i64)) -> i64
-    (if (null nums)
-      acc
+    (if (null nums) acc
       (let ((sl (slots-read slots (car nums))))
         (resum-slots slots (cdr nums) (if (null sl) acc (sat+ acc (pbslot-c sl)))))))
-
   ;; Saturating sum of the sizes of unknown records us added to acc.
   (def- resum-unknown ((us (list PbField)) (acc i64)) -> i64
     (if (null us) acc (resum-unknown (cdr us) (sat+ acc (unknown-c (car us))))))
-
   ;; Encoded size of one unknown record.
-  (def- unknown-c ((f PbField)) -> i64
-    (fx+ (tag-size (pbfield-num f) 0) (wire-size (pbfield-wire f))))
+  (def- unknown-c ((f PbField)) -> i64 (fx+ (tag-size (pbfield-num f) 0) (wire-size (pbfield-wire f))))
 
   ;; Stores a new slot with its insertion stamp, or replaces the old slot in one immutable update.
   (def- msg-store ((m PbMsg) (num i64) (v (? PbVal)) (items (list PbVal)) (n i64) (c i64)) -> PbMsg
@@ -902,26 +872,33 @@
         ((fx= wt (kind-wire kind)) t)
         (t (and (fx= lab 2) (fx= wt 2) (packable? kind))))))
 
-  ;; Record loop of one message: decodes records of s[p, end) into msg, charging one budget unit per record.
+  ;; Dispatches one decoded tag (n, wt) at payload offset q inside dec-loop.
+  (def- dec-tag-dispatch ((cx DecCx) (md PbMsgDef) (s str) (n i64) (wt i64) (q i64) (end i64)
+                          (depth i64) (budget i64) (msg PbMsg)) -> DecR
+    (cond
+      ((fx= wt 4) (DecErr (code-msg -10)))
+      ((fx> wt 5) (DecErr (code-msg -9)))
+      ((fx< budget 1) (DecErr (code-msg -7)))
+      ((fx= wt 3)
+       (if (and (deccx-groups cx) (not (deccx-reject cx)))
+         (bind ((q2 i64) (b2 i64)) (skip-group s q end n (fx+ depth 1) (deccx-maxd cx) (fx- budget 1))
+           (if (fx< q2 0) (DecErr (code-msg q2)) (dec-loop cx md s q2 end depth b2 msg)))
+         (DecErr (code-msg -11))))
+      (t (let ((fd (field-at md n)))
+           (cond
+             ((null fd) (dec-unknown cx md s q end depth (fx- budget 1) msg n wt))
+             ((wire-ok? fd wt) (dec-known cx md fd s q end depth (fx- budget 1) msg wt))
+             (t (dec-unknown cx md s q end depth (fx- budget 1) msg n wt)))))))
+
+  ;; Record loop of one message: decodes records of s[p, end) into msg with inline 1-byte tag fast path.
   (def- dec-loop ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (msg PbMsg)) -> DecR
     (if (fx>= p end)
       (DecOk msg budget)
-      (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
-        (cond
-          ((fx< q 0) (DecErr (code-msg q)))
-          ((fx= wt 4) (DecErr (code-msg -10)))
-          ((fx> wt 5) (DecErr (code-msg -9)))
-          ((fx< budget 1) (DecErr (code-msg -7)))
-          ((fx= wt 3)
-           (if (and (deccx-groups cx) (not (deccx-reject cx)))
-             (bind ((q2 i64) (b2 i64)) (skip-group s q end n (fx+ depth 1) (deccx-maxd cx) (fx- budget 1))
-               (if (fx< q2 0) (DecErr (code-msg q2)) (dec-loop cx md s q2 end depth b2 msg)))
-             (DecErr (code-msg -11))))
-          (t (let ((fd (field-at md n)))
-               (cond
-                 ((null fd) (dec-unknown cx md s q end depth (fx- budget 1) msg n wt))
-                 ((wire-ok? fd wt) (dec-known cx md fd s q end depth (fx- budget 1) msg wt))
-                 (t (dec-unknown cx md s q end depth (fx- budget 1) msg n wt)))))))))
+      (let ((tb (byte s p)))
+        (if (and (fx>= tb 8) (fx< tb 128))
+          (dec-tag-dispatch cx md s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end depth budget msg)
+          (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
+            (if (fx< q 0) (DecErr (code-msg q)) (dec-tag-dispatch cx md s n wt q end depth budget msg)))))))
 
   ;; Preserves (or rejects) an unknown record or a known field with a mismatched wire type.
   (def- dec-unknown ((cx DecCx) (md PbMsgDef) (s str) (p i64) (end i64) (depth i64) (budget i64) (msg PbMsg)
@@ -990,8 +967,55 @@
   (def- elems-c-k ((fd PbFieldDef) (xs (list PbVal)) (k i64) (acc i64)) -> i64
     (if (or (fx<= k 0) (null xs)) acc (elems-c-k fd (cdr xs) (fx- k 1) (sat+ acc (elem-c fd (car xs))))))
 
-  ;; Prepends decoded elements and accumulates their canonical size; negative size signals a reader error.
+  ;; Specialized packed uint32 loop: inline 1/2-byte varints and direct size accumulation without val-size/val-i64.
+  (def- packed-u32-loop ((s str) (p i64) (end i64) (items (list PbVal)) (k i64) (c i64) (budget i64))
+      -> (values (list PbVal) i64 i64 i64)
+    (cond
+      ((fx>= p end) (values items k c budget))
+      ((fx< budget 1) (values items k -7 budget))
+      (t (let ((b (byte s p)))
+           (cond
+             ((fx< b 128) (packed-u32-loop s (fx+ p 1) end (cons (PbInt b) items) (fx+ k 1) (sat+ c 1) (fx- budget 1)))
+             ((and (fx< (fx+ p 1) end) (fx< (byte s (fx+ p 1)) 128))
+              (let* ((b2 (byte s (fx+ p 1)))
+                     (v (fxor (fxand b 127) (fxshl b2 7))))
+                (packed-u32-loop s (fx+ p 2) end (cons (PbInt v) items) (fx+ k 1)
+                                 (sat+ c (if (fx= b2 0) 1 2)) (fx- budget 1))))
+             (t (bind ((_hi i64) (lo i64) (q i64)) (rd-varint s p end)
+                  (if (fx< q 0) (values items k q budget)
+                    (packed-u32-loop s q end (cons (PbInt lo) items) (fx+ k 1) (sat+ c (vsize32 lo)) (fx- budget 1))))))))))
+
+  ;; Specialized packed int32/enum/sint32 loop (zz=t for sint32, nil for int32/enum).
+  (def- packed-i32-loop ((s str) (p i64) (end i64) (zz bool) (items (list PbVal)) (k i64) (c i64) (budget i64)) -> (values (list PbVal) i64 i64 i64)
+    (cond
+      ((fx>= p end) (values items k c budget))
+      ((fx< budget 1) (values items k -7 budget))
+      (t
+       (let ((b (byte s p)))
+         (if (fx< b 128)
+           (packed-i32-loop s (fx+ p 1) end zz (cons (PbInt (if zz (unzz32 b) b)) items) (fx+ k 1) (sat+ c 1) (fx- budget 1))
+           (bind ((_hi i64) (lo i64) (q i64)) (rd-varint s p end)
+             (if (fx< q 0)
+               (values items k q budget)
+               (let* ((v (if zz (unzz32 lo) (s32 lo)))
+                      (sz
+                        (cond
+                          (zz (vsize32 lo))
+                          ((fx< v 0) 10)
+                          (t (vsize32 v)))))
+                 (packed-i32-loop s q end zz (cons (PbInt v) items) (fx+ k 1) (sat+ c sz) (fx- budget 1))))))))))
+
+  ;; Prepends decoded elements and accumulates their canonical size; dispatches hot 32-bit varint kinds to tight loops.
   (def- packed-loop ((kind i64) (s str) (p i64) (end i64) (items (list PbVal)) (k i64) (c i64) (budget i64))
+      -> (values (list PbVal) i64 i64 i64)
+    (case kind
+      (13 (packed-u32-loop s p end items k c budget))
+      ((5 14) (packed-i32-loop s p end nil items k c budget))
+      (17 (packed-i32-loop s p end t items k c budget))
+      (else (packed-loop-gen kind s p end items k c budget))))
+
+  ;; General packed element loop for 64-bit, fixed-width and bool kinds.
+  (def- packed-loop-gen ((kind i64) (s str) (p i64) (end i64) (items (list PbVal)) (k i64) (c i64) (budget i64))
       -> (values (list PbVal) i64 i64 i64)
     (cond
       ((fx>= p end) (values items k c budget))
@@ -999,7 +1023,7 @@
       (t (bind ((v PbVal) (q i64)) (dec-scalar kind s p end)
            (if (fx< q 0)
              (values items k q budget)
-             (packed-loop kind s q end (cons v items) (fx+ k 1) (sat+ c (val-size kind v)) (fx- budget 1)))))))
+             (packed-loop-gen kind s q end (cons v items) (fx+ k 1) (sat+ c (val-size kind v)) (fx- budget 1)))))))
 
   ;; Default value of a map field's value (an empty message for message values).
   (def- map-val-default ((fd PbFieldDef)) -> PbVal
@@ -1118,33 +1142,33 @@
       ((PbBool b) b)
       (_ nil)))
 
-  ;; Encoded size of a checked non-message value of kind (without tag).
+  ;; Encoded size of a checked non-message value of kind (without tag), matching PbVal directly without val-i64/val-u64.
   (def- val-size ((kind i64) (v PbVal)) -> i64
     (case kind
-      ((5 14) (let ((n (val-i64 v))) (if (fx< n 0) 10 (vsize32 n))))
-      (13 (vsize32 (val-i64 v)))
-      (17 (vsize32 (zz32 (val-i64 v))))
-      ((3 4) (let ((u (val-u64 v))) (vsize64 (pbu64-hi u) (pbu64-lo u))))
-      (18 (pb-varint-size (pb-zigzag64-encode (val-u64 v))))
+      ((5 14) (match v ((PbInt n) (if (fx< n 0) 10 (vsize32 n))) (_ 1)))
+      (13 (match v ((PbInt n) (vsize32 n)) (_ 1)))
+      (17 (match v ((PbInt n) (vsize32 (zz32 n))) (_ 1)))
+      ((3 4) (match v ((PbLong u) (vsize64 (pbu64-hi u) (pbu64-lo u))) (_ 1)))
+      (18 (match v ((PbLong u) (pb-varint-size (pb-zigzag64-encode u))) (_ 1)))
       (8 1)
       ((2 7 15) 4)
       ((1 6 16) 8)
-      ((9 12) (let ((n (len (val-str v)))) (fx+ (vsize32 n) n)))
+      ((9 12) (match v ((PbStr x) (let ((n (len x))) (fx+ (vsize32 n) n))) ((PbBytes x) (let ((n (len x))) (fx+ (vsize32 n) n))) (_ 1)))
       (else 0)))
 
-  ;; Appends a checked non-message value of kind (without tag).
+  ;; Appends a checked non-message value of kind (without tag) using fast word-packed varints and direct PbVal match.
   (def- put-val ((kind i64) (v PbVal) (sb !strbuf)) -> !strbuf
     (case kind
-      ((5 14) (let ((n (val-i64 v)))
-                (if (fx< n 0) (put-varint sb 4294967295 (fxand n 4294967295)) (put-varint sb 0 n))))
-      (13 (put-varint sb 0 (val-i64 v)))
-      (17 (put-varint sb 0 (zz32 (val-i64 v))))
-      ((3 4) (let ((u (val-u64 v))) (put-varint sb (pbu64-hi u) (pbu64-lo u))))
-      (18 (let ((u (pb-zigzag64-encode (val-u64 v)))) (put-varint sb (pbu64-hi u) (pbu64-lo u))))
-      (8 (strbuf-push-byte! sb (if (val-bool v) 1 0)))
-      ((2 7 15) (put-u32 sb (fxand (val-i64 v) 4294967295)))
-      ((1 6 16) (let ((u (val-u64 v))) (put-u32 (put-u32 sb (pbu64-lo u)) (pbu64-hi u))))
-      ((9 12) (put-len-str sb (val-str v)))
+      ((5 14) (match v ((PbInt n) (if (fx< n 0) (put-v64 sb 4294967295 (fxand n 4294967295)) (put-v32 sb n))) (_ sb)))
+      (13 (match v ((PbInt n) (put-v32 sb n)) (_ sb)))
+      (17 (match v ((PbInt n) (put-v32 sb (zz32 n))) (_ sb)))
+      ((3 4) (match v ((PbLong u) (put-v64 sb (pbu64-hi u) (pbu64-lo u))) (_ sb)))
+      (18 (match v ((PbLong u) (let ((z (pb-zigzag64-encode u))) (put-v64 sb (pbu64-hi z) (pbu64-lo z)))) (_ sb)))
+      (8 (match v ((PbBool b) (strbuf-push-byte! sb (if b 1 0))) (_ sb)))
+      ((2 7 15) (match v ((PbFloat b) (strbuf-push-u32! sb b)) ((PbInt n) (strbuf-push-u32! sb (fxand n 4294967295))) (_ sb)))
+      ((1 6 16) (match v ((PbLong u) (strbuf-push-u32! (strbuf-push-u32! sb (pbu64-lo u)) (pbu64-hi u)))
+                         ((PbDouble u) (strbuf-push-u32! (strbuf-push-u32! sb (pbu64-lo u)) (pbu64-hi u))) (_ sb)))
+      ((9 12) (match v ((PbStr x) (put-len-fast sb x)) ((PbBytes x) (put-len-fast sb x)) (_ sb)))
       (else sb)))
 
   ;; ---------------------------------------------------------------------------
@@ -1282,12 +1306,27 @@
         ((pbfielddef-packed fd) (SzOk (SzNode (fx+ (tag-size (pbfielddef-num fd) 2) (fx+ (vsize32 body) body)) kids)))
         (t (SzOk (SzNode (fx+ body (fx* n (tag-size (pbfielddef-num fd) (kind-wire kind)))) kids))))))
 
-  ;; Sum of the element sizes xs of a repeated scalar field: -1 when an element does not fit kind, -2 once past cap.
-  (def- list-body ((kind i64) (xs (list PbVal)) (acc i64) (cap i64)) -> i64
+  ;; Tight uint32 repeated scalar sizer (checks range + sums vsize32 without val-ok?/val-size dispatch).
+  (def- list-body-u32 ((xs (list PbVal)) (acc i64) (cap i64)) -> i64
     (cond
       ((fx> acc cap) -2)
       ((null xs) acc)
-      ((val-ok? kind (car xs)) (list-body kind (cdr xs) (fx+ acc (val-size kind (car xs))) cap))
+      (t (match (car xs)
+           ((PbInt n) (if (and (fx>= n 0) (fx<= n 4294967295)) (list-body-u32 (cdr xs) (fx+ acc (vsize32 n)) cap) -1))
+           (_ -1)))))
+
+  ;; Sum of the element sizes xs of a repeated scalar field: -1 when an element does not fit kind, -2 once past cap.
+  (def- list-body ((kind i64) (xs (list PbVal)) (acc i64) (cap i64)) -> i64
+    (if (fx= kind 13)
+      (list-body-u32 xs acc cap)
+      (list-body-gen kind xs acc cap)))
+
+  ;; General repeated scalar element sizer for non-uint32 kinds.
+  (def- list-body-gen ((kind i64) (xs (list PbVal)) (acc i64) (cap i64)) -> i64
+    (cond
+      ((fx> acc cap) -2)
+      ((null xs) acc)
+      ((val-ok? kind (car xs)) (list-body-gen kind (cdr xs) (fx+ acc (val-size kind (car xs))) cap))
       (t -1)))
 
   ;; Sizes map entries (always both key and value, as the reference encoders do); message values nest at depth + 2.
@@ -1354,22 +1393,29 @@
 
   ;; Appends the unknown records us in order.
   (def- em-unknown ((us (list PbField)) (sb !strbuf)) -> !strbuf
-    (if (null us)
-      sb
-      (let ((f (car us)))
-        (em-unknown (cdr us) (put-wire (put-tag sb (pbfield-num f) (pb-wire-type (pbfield-wire f))) (pbfield-wire f))))))
+    (if (null us) sb
+      (let* ((f (car us)) (w (pbfield-wire f)))
+        (em-unknown (cdr us) (put-wire (put-tag-fast sb (pbfield-num f) (pb-wire-type w)) w)))))
+
+  ;; Restores packed uint32 wire order and sums byte sizes without val-size/val-i64 dispatch.
+  (def- packed-order-u32 ((xs (list PbVal)) (acc (list PbVal)) (b i64)) -> (values (list PbVal) i64)
+    (if (null xs) (values acc b)
+      (let ((v (car xs)))
+        (packed-order-u32 (cdr xs) (cons v acc) (fx+ b (match v ((PbInt n) (vsize32 n)) (_ 1)))))))
 
   ;; Restores packed wire order and sums the already validated elements in one traversal.
   (def- packed-order ((kind i64) (xs (list PbVal)) (acc (list PbVal)) (b i64)) -> (values (list PbVal) i64)
     (if (null xs) (values acc b)
       (let ((v (car xs))) (packed-order kind (cdr xs) (cons v acc) (fx+ b (val-size kind v))))))
 
+  ;; Emits packed uint32 elements directly using word-packed varints.
+  (def- em-plain-u32 ((xs (list PbVal)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb
+      (em-plain-u32 (cdr xs) (match (car xs) ((PbInt n) (put-v32 sb n)) (_ sb)))))
+
   ;; Emits one sized set field.
   (def- em-field ((cx EncCx) (fd PbFieldDef) (sl PbSlot) (kids (list SzT)) (sb !strbuf)) -> !strbuf
-    (let ((num (pbfielddef-num fd))
-          (kind (pbfielddef-kind fd))
-          (lab (pbfielddef-label fd))
-          (v (pbslot-val sl)))
+    (let ((num (pbfielddef-num fd)) (kind (pbfielddef-kind fd)) (lab (pbfielddef-label fd)) (v (pbslot-val sl)))
       (cond
         ((and (fx= lab 2) (fx= kind 11)) (em-msgs cx fd (reverse (pbslot-items sl)) kids sb))
         ((fx= lab 2)
@@ -1377,15 +1423,21 @@
            (cond
              ((null xs) sb)
              ((pbfielddef-packed fd)
-              (bind ((ordered (list PbVal)) (body i64)) (packed-order kind xs nil 0)
-                (em-plain kind ordered (put-varint (put-tag sb num 2) 0 body))))
+              (let ((fw (kind-width kind)))
+                (cond
+                  ((fx= kind 13)
+                   (bind ((ordered (list PbVal)) (body i64)) (packed-order-u32 xs nil 0)
+                     (em-plain-u32 ordered (put-v32 (put-tag-fast sb num 2) body))))
+                  ((fx> fw 0) (em-plain kind (reverse xs) (put-v32 (put-tag-fast sb num 2) (fx* (pbslot-n sl) fw))))
+                  ((fx= kind 8) (em-plain 8 (reverse xs) (put-v32 (put-tag-fast sb num 2) (pbslot-n sl))))
+                  (t (bind ((ordered (list PbVal)) (body i64)) (packed-order kind xs nil 0)
+                       (em-plain kind ordered (put-v32 (put-tag-fast sb num 2) body)))))))
              (t (em-tagged num kind (reverse xs) sb)))))
         ((null v) sb)
-        ((fx= lab 3) (let ((d (mapdata-of v)))
-                       (em-entries cx fd (entry-order (enccx-det cx) d) kids sb)))
-        ((fx= kind 11) (em-sub cx fd v kids (put-tag sb num 2)))
+        ((fx= lab 3) (em-entries cx fd (entry-order (enccx-det cx) (mapdata-of v)) kids sb))
+        ((fx= kind 11) (em-sub cx fd v kids (put-tag-fast sb num 2)))
         ((and (fx= lab 0) (default-val? v)) sb)
-        (t (put-val kind v (put-tag sb num (kind-wire kind)))))))
+        (t (put-val kind v (put-tag-fast sb num (kind-wire kind)))))))
 
   ;; Emits a nested message (length prefix and body) after its tag.
   (def- em-sub ((cx EncCx) (fd PbFieldDef) (v PbVal) (kids (list SzT)) (sb !strbuf)) -> !strbuf
@@ -1393,23 +1445,18 @@
       (match v
         ((PbMsgV m) (cond
                       ((null smd) sb)
-                      ((enccx-tree cx) (let ((tr (car kids))) (em-msg cx smd m (kids-of tr) (put-varint sb 0 (size-of tr)))))
-                      (t (em-msg cx smd m nil (put-varint sb 0 (msg-size m))))))
+                      ((enccx-tree cx) (let ((tr (car kids))) (em-msg cx smd m (kids-of tr) (put-v32 sb (size-of tr)))))
+                      (t (em-msg cx smd m nil (put-v32 sb (msg-size m))))))
         (_ sb))))
 
   ;; Body size of the message value v of a map entry: from its size tree (the head of kids) or its cached size.
   (def- sub-size ((cx EncCx) (v PbVal) (kids (list SzT))) -> i64
-    (if (enccx-tree cx)
-      (size-of (car kids))
-      (match v
-        ((PbMsgV m) (msg-size m))
-        (_ 0))))
+    (if (enccx-tree cx) (size-of (car kids)) (match v ((PbMsgV m) (msg-size m)) (_ 0))))
 
   ;; Emits repeated message elements xs in order with their size trees.
   (def- em-msgs ((cx EncCx) (fd PbFieldDef) (xs (list PbVal)) (kids (list SzT)) (sb !strbuf)) -> !strbuf
-    (if (null xs)
-      sb
-      (em-msgs cx fd (cdr xs) (cdr kids) (em-sub cx fd (car xs) kids (put-tag sb (pbfielddef-num fd) 2)))))
+    (if (null xs) sb
+      (em-msgs cx fd (cdr xs) (cdr kids) (em-sub cx fd (car xs) kids (put-tag-fast sb (pbfielddef-num fd) 2)))))
 
   ;; Emits packed elements xs in order (no tags).
   (def- em-plain ((kind i64) (xs (list PbVal)) (sb !strbuf)) -> !strbuf
@@ -1417,31 +1464,21 @@
 
   ;; Emits unpacked elements xs in order, each with its own tag.
   (def- em-tagged ((num i64) (kind i64) (xs (list PbVal)) (sb !strbuf)) -> !strbuf
-    (if (null xs) sb (em-tagged num kind (cdr xs) (put-val kind (car xs) (put-tag sb num (kind-wire kind))))))
+    (if (null xs) sb (em-tagged num kind (cdr xs) (put-val kind (car xs) (put-tag-fast sb num (kind-wire kind))))))
 
   ;; Emits map entries in the given key order; message values take the next size trees.
   (def- em-entries ((cx EncCx) (fd PbFieldDef) (es (list PbEntry)) (kids (list SzT)) (sb !strbuf)) -> !strbuf
-    (if (null es)
-      sb
-      (let* ((e (car es))
-             (kk (pbfielddef-key-kind fd))
-             (vk (pbfielddef-kind fd))
-             (k (pbentry-key e))
-             (v (pbentry-val e))
-             (ksz (fx+ (tag-size 1 (kind-wire kk)) (val-size kk k)))
-             (num (pbfielddef-num fd)))
+    (if (null es) sb
+      (let* ((e (car es)) (kk (pbfielddef-key-kind fd)) (vk (pbfielddef-kind fd))
+             (k (pbentry-key e)) (v (pbentry-val e)) (num (pbfielddef-num fd))
+             (ksz (fx+ (tag-size 1 (kind-wire kk)) (val-size kk k))))
         (if (fx= vk 11)
-          (let* ((vsz (sub-size cx v kids))
-                 (body (fx+ ksz (fx+ (tag-size 2 2) (fx+ (vsize32 vsz) vsz)))))
+          (let* ((vsz (sub-size cx v kids)) (body (fx+ ksz (fx+ (tag-size 2 2) (fx+ (vsize32 vsz) vsz)))))
             (em-entries cx fd (cdr es) (cdr kids)
-                        (em-sub cx fd v kids (put-tag (put-val kk k (put-tag (put-varint (put-tag sb num 2) 0 body) 1
-                                                                            (kind-wire kk)))
-                                                    2 2))))
+                        (em-sub cx fd v kids (put-tag-fast (put-val kk k (put-tag-fast (put-v32 (put-tag-fast sb num 2) body) 1 (kind-wire kk))) 2 2))))
           (let ((body (fx+ ksz (fx+ (tag-size 2 (kind-wire vk)) (val-size vk v)))))
             (em-entries cx fd (cdr es) kids
-                        (put-val vk v (put-tag (put-val kk k (put-tag (put-varint (put-tag sb num 2) 0 body) 1
-                                                                       (kind-wire kk)))
-                                               2 (kind-wire vk)))))))))
+                        (put-val vk v (put-tag-fast (put-val kk k (put-tag-fast (put-v32 (put-tag-fast sb num 2) body) 1 (kind-wire kk))) 2 (kind-wire vk)))))))))
 
   ;; Encodes msg (deterministic: fields by number, map entries by key; both omit implicit defaults). The cached size
   ;; rejects oversized messages (DAG bombs included) in O(1); nested sizes come from the cache unless one differs.
@@ -1462,61 +1499,39 @@
 
   ;; Emits msg into one buffer of its exact size (the size pass result tr) after the max-bytes check.
   (def- emit-sized ((cx EncCx) (md PbMsgDef) (msg PbMsg) (tr SzT) (o PbOpts)) -> (res/Result str str)
-    (if (fx> (size-of tr) (pbopts-lim-bytes o))
-      (perr "encoded size exceeds max-bytes")
+    (if (fx> (size-of tr) (pbopts-lim-bytes o)) (perr "encoded size exceeds max-bytes")
       (res/Ok (strbuf-to-str (em-msg cx md msg (kids-of tr) (strbuf-new (size-of tr)))))))
-
   ;; Encodes msg with fields and map entries in insertion order (implicit-presence defaults omitted).
-  (def pb-encode-msg ((schema PbSchema) (msg PbMsg)) -> (res/Result str str)
-    (encode-with schema msg nil (pb-default-opts)))
-
+  (def pb-encode-msg ((schema PbSchema) (msg PbMsg)) -> (res/Result str str) (encode-with schema msg nil (pb-default-opts)))
   ;; Encodes msg in insertion order under opts (max-bytes caps the output, max-depth the nesting).
-  (def pb-encode-msg-opts ((schema PbSchema) (msg PbMsg) (o PbOpts)) -> (res/Result str str)
-    (encode-with schema msg nil o))
-
+  (def pb-encode-msg-opts ((schema PbSchema) (msg PbMsg) (o PbOpts)) -> (res/Result str str) (encode-with schema msg nil o))
   ;; Canonical encoding: ascending field numbers, sorted map keys, implicit defaults omitted, unknown records last.
-  (def pb-encode-deterministic ((schema PbSchema) (msg PbMsg)) -> (res/Result str str)
-    (encode-with schema msg t (pb-default-opts)))
-
+  (def pb-encode-deterministic ((schema PbSchema) (msg PbMsg)) -> (res/Result str str) (encode-with schema msg t (pb-default-opts)))
   ;; Canonical encoding under opts (max-bytes caps the output before allocation, max-depth the nesting).
-  (def pb-encode-deterministic-opts ((schema PbSchema) (msg PbMsg) (o PbOpts)) -> (res/Result str str)
-    (encode-with schema msg t o))
-
+  (def pb-encode-deterministic-opts ((schema PbSchema) (msg PbMsg) (o PbOpts)) -> (res/Result str str) (encode-with schema msg t o))
   ;; True when both messages have the same type and identical canonical encodings (bitwise float equality).
   (def pb-msg-equal? ((schema PbSchema) (a PbMsg) (b PbMsg)) -> bool
-    (and (equal (pbmsg-type a) (pbmsg-type b))
-         (fx= (msg-size a) (msg-size b))
+    (and (equal (pbmsg-type a) (pbmsg-type b)) (fx= (msg-size a) (msg-size b))
          (match (pb-encode-deterministic schema a)
-           ((res/Ok x) (match (pb-encode-deterministic schema b)
-                         ((res/Ok y) (equal x y))
-                         ((res/Err _) nil)))
+           ((res/Ok x) (match (pb-encode-deterministic schema b) ((res/Ok y) (equal x y)) ((res/Err _) nil)))
            ((res/Err _) nil))))
-
   ;; Exact encoded size of msg in O(1) (the same for both encoders; 72057594037927936 means at least that many bytes).
-  (def pb-msg-size ((m PbMsg)) -> i64
-    (msg-size m))
+  (def pb-msg-size ((m PbMsg)) -> i64 (msg-size m))
 
   ;; ---------------------------------------------------------------------------
   ;; Message construction and access
   ;; ---------------------------------------------------------------------------
-
   ;; Empty message of type tn (Err for a type the schema does not define).
   (def pb-msg-new ((schema PbSchema) (tn str)) -> (res/Result PbMsg str)
     (let ((md (find-msg schema tn)))
       (if (null md) (perr (cat "unknown message type " (clip tn))) (res/Ok (empty-msg (pbmsgdef-name md))))))
-
   ;; Full type name of a message.
-  (def pb-msg-type ((m PbMsg)) -> str
-    (pbmsg-type m))
-
+  (def pb-msg-type ((m PbMsg)) -> str (pbmsg-type m))
   ;; Set fields as (number . value) pairs in insertion order (repeated fields as fresh PbList values).
-  (def pb-msg-fields ((m PbMsg)) -> (list (pair i64 PbVal))
-    (field-pairs m (live-nums m) nil))
-
+  (def pb-msg-fields ((m PbMsg)) -> (list (pair i64 PbVal)) (field-pairs m (live-nums m) nil))
   ;; (number . value) pairs of the fields nums, in order.
   (def- field-pairs ((m PbMsg) (nums (list i64)) (acc (list (pair i64 PbVal)))) -> (list (pair i64 PbVal))
-    (if (null nums)
-      (reverse acc)
+    (if (null nums) (reverse acc)
       (let ((sl (slot-of m (car nums))))
         (field-pairs m (cdr nums) (if (null sl) acc (cons (cons (car nums) (slot-public sl)) acc))))))
 
@@ -1686,12 +1701,11 @@
 
   ;; Pushes list items onto acc in order (at most 2^28 items), marking a bad item or tail with an empty PbMapV.
   (def- (list-to-pvec a) ((xs a) (acc (pvec PbVal)) (n i64)) -> (pvec PbVal)
-    (let ((p (let ((k 1)) (vec-ref (vec 0 xs) k))))
-      (cond
-        ((null p) acc)
-        ((or (not (pairp p)) (fx>= n 268435456)) (pvec-push acc (bad-item)))
-        (t (let ((x (car p)))
-             (if (pbval-p x) (list-to-pvec (cdr p) (pvec-push acc x) (fx+ n 1)) (pvec-push acc (bad-item))))))))
+    (cond
+      ((null xs) acc)
+      ((or (not (pairp xs)) (fx>= n 268435456)) (pvec-push acc (bad-item)))
+      (t (let* (((p (pair a a)) (pb-cast xs)) (x (car p)))
+           (if (pbval-p x) (list-to-pvec (cdr p) (pvec-push acc (pb-cast x)) (fx+ n 1)) (pvec-push acc (bad-item)))))))
 
   ;; A value no list element kind accepts (pb-set and pb-add reject it).
   (def- bad-item () -> PbVal
@@ -1937,46 +1951,28 @@
 
   ;; Parses proto3 schema text: package, messages (nested), enums, oneofs, maps, optional, packed and reserved.
   (def pb-schema-parse ((text str)) -> (res/Result PbSchema str)
-    (match (parse-raw text)
-      ((res/Err e) (res/Err e))
-      ((res/Ok st) (build-schema st))))
-
+    (match (parse-raw text) ((res/Err e) (res/Err e)) ((res/Ok st) (build-schema st))))
   ;; Full names of the schema's message types, sorted.
-  (def pb-schema-message-names ((schema PbSchema)) -> (list str)
-    (map-keys (pbschema-msgs schema)))
-
+  (def pb-schema-message-names ((schema PbSchema)) -> (list str) (map-keys (pbschema-msgs schema)))
   ;; Full names of the schema's enum types, sorted.
-  (def pb-schema-enum-names ((schema PbSchema)) -> (list str)
-    (map-keys (pbschema-enums schema)))
-
+  (def pb-schema-enum-names ((schema PbSchema)) -> (list str) (map-keys (pbschema-enums schema)))
   ;; Field definitions of a message type in ascending field-number order (nil for an unknown type).
   (def pb-schema-fields ((schema PbSchema) (tn str)) -> (list PbFieldDef)
-    (let ((md (find-msg schema tn)))
-      (if (null md) nil (fields-of md (pbmsgdef-order md) nil))))
-
+    (let ((md (find-msg schema tn))) (if (null md) nil (fields-of md (pbmsgdef-order md) nil))))
   ;; Field definitions for the given numbers, in order.
   (def- fields-of ((md PbMsgDef) (nums (list i64)) (acc (list PbFieldDef))) -> (list PbFieldDef)
-    (if (null nums)
-      (reverse acc)
-      (let ((fd (field-at md (car nums))))
-        (fields-of md (cdr nums) (if (null fd) acc (cons fd acc))))))
-
+    (if (null nums) (reverse acc)
+      (let ((fd (field-at md (car nums)))) (fields-of md (cdr nums) (if (null fd) acc (cons fd acc))))))
   ;; Enum definition for a type name (a leading dot is ignored), or nil.
   (def- find-enum ((schema PbSchema) (tn str)) -> (? PbEnumDef)
     (map-get (pbschema-enums schema) (if (and (fx> (len tn) 0) (fx= (byte tn 0) 46)) (sub tn 1 (len tn)) tn)))
-
   ;; Name of enum value n (any value; non-integers and numbers outside int32 give None) of enum type tn.
   (def (pb-enum-name a) ((schema PbSchema) (tn str) (n a)) -> (res/Option str)
     (let ((ed (find-enum schema tn)))
-      (if (or (null ed) (not (numberp n)) (< (int n) -2147483648) (> (int n) 2147483647))
-        (res/None)
-        (let ((nm (map-get (pbenumdef-values ed) (int n))))
-          (if (null nm) (res/None) (res/Some nm))))))
-
+      (if (or (null ed) (not (numberp n)) (< (int n) -2147483648) (> (int n) 2147483647)) (res/None)
+        (let ((nm (map-get (pbenumdef-values ed) (int n)))) (if (null nm) (res/None) (res/Some nm))))))
   ;; Number of enum value name of enum type tn (a leading dot is ignored), or None.
   (def pb-enum-value ((schema PbSchema) (tn str) (name str)) -> (res/Option i64)
     (let ((ed (find-enum schema tn)))
-      (if (null ed)
-        (res/None)
-        (let ((v (map-get (pbenumdef-names ed) name)))
-          (if (null v) (res/None) (res/Some v)))))))
+      (if (null ed) (res/None)
+        (let ((v (map-get (pbenumdef-names ed) name))) (if (null v) (res/None) (res/Some v)))))))
