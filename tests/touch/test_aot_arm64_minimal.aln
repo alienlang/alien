@@ -515,6 +515,11 @@
   (let ((cs (stubs/emit-used-stubs (put (map) sid 1))))
     (and (not (null cs)) (has-adj-words? (stubs/stubchunk-words (car cs)) op-stp op-add))))
 
+;; Verify one module-local stub contains exact instruction word `w` in isolation.
+(def- stub-has-word? ((sid i64) (w i64)) -> bool
+  (let ((cs (stubs/emit-used-stubs (put (map) sid 1))))
+    (and (not (null cs)) (has-word? (stubs/stubchunk-words (car cs)) w))))
+
 ;; Wave 22E regression: verifies that shared compiled .text contains independent aligned A64 opcode words
 ;; for STUB-MK-STRUCT1..3 and STUB-MK-VEC3 while omitting generic STUB-MK-VEC/STUB-MK-STRUCT, verifies
 ;; per-stub adjacent AAPCS64 frame-pointer link sequences (STP x29,x30 -> ADD x29,sp,#16/#32) in every
@@ -585,6 +590,84 @@
                              (str (len ib)) "B, android=" (str (len ab)) "B (0 generic vec/struct stubs)"))
                  0))))))))))
 
+(def- read-u32-le ((bs str) (off i64)) -> i64
+  (fxor (byte bs off)
+        (fxor (fxshl (byte bs (+ off 1)) 8)
+              (fxor (fxshl (byte bs (+ off 2)) 16)
+                    (fxshl (byte bs (+ off 3)) 24)))))
+
+;; Wave 23A regression: verifies STUB-MK-VEC4, STUB-MK-VEC5, and STUB-MK-STRUCT4 per-stub
+;; AAPCS64 FP-link (#48), aligned fast-path STP opcodes, zero generic fallback, AND pure
+;; leaf-frame elision (word 0 of leaf init is LDR x9,[x19,#88], not SUB sp).
+(def- check-w23a-vec45-struct4-leaf () -> i64 (!io)
+  (let* ((src (cat "(struct S4 (a i64) (b i64) (c i64) (d i64))\n"
+                   "(def init () -> i64 42)\n"
+                   "(def update ((s i64) (ev Event))\n"
+                   "  (let* ((x4 (make-S4 (+ s 1) (+ s 2) (+ s 3) (+ s 4)))\n"
+                   "         (v4 (vec (S4-a x4) (S4-b x4) (S4-c x4) (S4-d x4)))\n"
+                   "         (v5 (vec (vec-get v4 0) (vec-get v4 1) (vec-get v4 2) (vec-get v4 3) (+ s 5))))\n"
+                   "    (cons (+ (vec-get v5 0) (vec-get v5 4)) nil)))\n"
+                   "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+         (op-stp-v4   2835352941)  ; 0xA9000D6D: STP x13, x3,  [x11, #0]
+         (op-stp-v4b  2835416418)  ; 0xA9010562: STP x2,  x1,  [x11, #16] (Vec4 e1,e2)
+         (op-str-v4   4177531232)  ; 0xF9001160: STR x0,       [x11, #32] (Vec4 e3)
+         (op-stp-v5   2835353965)  ; 0xA900116D: STP x13, x4,  [x11, #0]
+         (op-stp-shdr 2835364205)  ; 0xA900396D: STP x13, x14, [x11, #0] (Struct4 hdr+tag)
+         (op-stp-s4a  2835417443)  ; 0xA9010963: STP x3,  x2,  [x11, #16]
+         (op-stp-last 2835480929)  ; 0xA9020161: STP x1,  x0,  [x11, #32]
+         (op-stp-fp48 2835577853)  ; 0xA9037BFD: STP x29, x30, [sp, #48]
+         (op-add-fp48 2432746493)  ; 0x9100C3FD: ADD x29, sp, #48
+         (op-ldr-fuel 4181732969)  ; 0xF9402E69: LDR x9, [x19, #88] (word 0 when leaf frame elided)
+         (op-cmp-vec  4047502431)  ; 0xF13FFC5F: CMP x2, #4095 (generic STUB-MK-VEC)
+         (op-cmp-str  4047502463)  ; 0xF13FFC7F: CMP x3, #4095 (generic STUB-MK-STRUCT)
+         (fp-ok (and (stub-has-fp-link? (stubs/STUB-MK-VEC4) op-stp-fp48 op-add-fp48)
+                     (stub-has-fp-link? (stubs/STUB-MK-VEC5) op-stp-fp48 op-add-fp48)
+                     (stub-has-fp-link? (stubs/STUB-MK-STRUCT4) op-stp-fp48 op-add-fp48)))
+         ;; Per-stub isolated payload store checks so VEC5 cannot mask STRUCT4.
+         (stores-ok (and (stub-has-word? (stubs/STUB-MK-VEC4) op-stp-v4)
+                         (stub-has-word? (stubs/STUB-MK-VEC4) op-stp-v4b)
+                         (stub-has-word? (stubs/STUB-MK-VEC4) op-str-v4)
+                         (stub-has-word? (stubs/STUB-MK-VEC5) op-stp-v5)
+                         (stub-has-word? (stubs/STUB-MK-VEC5) op-stp-s4a)
+                         (stub-has-word? (stubs/STUB-MK-VEC5) op-stp-last)
+                         (stub-has-word? (stubs/STUB-MK-STRUCT4) op-stp-shdr)
+                         (stub-has-word? (stubs/STUB-MK-STRUCT4) op-stp-s4a)
+                         (stub-has-word? (stubs/STUB-MK-STRUCT4) op-stp-last)))
+         (fr (fe/fe-compile src)))
+    (match fr
+      ((fe/FeErr _ m) (progn (print (cat "[FAIL] w23a fe-compile: " m)) 1))
+      ((fe/FeOk m)
+       (match (mir/compile-mir-to-arm64 m)
+         ((res/Err _) (progn (print "[FAIL] w23a compile-mir-to-arm64 failed") 1))
+         ((res/Ok cm)
+          (let* ((txt (em/compiledmodule-text cm))
+                 (w0 (read-u32-le txt 0))
+                 (i1 (aa/aot-arm64-emit-obj m "w23a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (a1 (aa/aot-arm64-emit-obj m "w23a" (aa/TgtAndroidArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+                 (ib (aa/aot-arm64-ok-bytes i1))
+                 (ab (aa/aot-arm64-ok-bytes a1)))
+            (cond
+              ((not fp-ok)
+               (progn (print "[FAIL] w23a per-stub AAPCS64 slow-path STP/ADD #48 missing") 1))
+              ((not stores-ok)
+               (progn (print "[FAIL] w23a per-stub isolated payload store opcodes missing") 1))
+              ((not (= w0 op-ldr-fuel))
+               (progn (print (cat "[FAIL] w23a leaf-frame elision expected word0=LDR x9,[x19,#88], got " (str w0))) 1))
+              ((or (aa/aot-arm64-err? i1) (aa/aot-arm64-err? a1))
+               (progn (print "[FAIL] w23a ARM64 emit failed") 1))
+              ((or (not (text-has-aligned-word? txt 0 op-stp-v4))
+                   (not (text-has-aligned-word? txt 0 op-stp-v5))
+                   (not (text-has-aligned-word? txt 0 op-stp-s4a))
+                   (not (text-has-aligned-word? txt 0 op-stp-last)))
+               (progn (print "[FAIL] w23a specialized STUB-MK-VEC4/VEC5/STRUCT4 aligned opcodes missing") 1))
+              ((or (text-has-aligned-word? txt 0 op-cmp-vec) (text-has-aligned-word? txt 0 op-cmp-str))
+               (progn (print "[FAIL] w23a unexpectedly emitted generic STUB-MK-VEC/STRUCT") 1))
+              (t
+               (progn
+                 (print (cat "[PASS] w23a ARM64 STUB-MK-VEC4..5 & STUB-MK-STRUCT4 + leaf-frame elision: ios="
+                             (str (len ib)) "B, android=" (str (len ab)) "B (0 generic vec/struct stubs)"))
+                 0))))))))))
+
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
   (let* ((f1 (check-one "ios-legacy" (aa/TgtIosArm64)
@@ -611,8 +694,9 @@
          (f14 (check-w20c-arm64-guards))
          (f15 (check-w21e-vec-reg-stubs))
          (f16 (check-w392-cstr-guard))
-         (f17 (check-w22e-struct-vec3-reg-stubs)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 f17))))))))))))))))))
+         (f17 (check-w22e-struct-vec3-reg-stubs))
+         (f18 (check-w23a-vec45-struct4-leaf)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 f18)))))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
