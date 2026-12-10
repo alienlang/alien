@@ -9,6 +9,34 @@
 #include <unistd.h>
 
 #include "rt_ffi_api.h"
+#include "rt_dlpack.h"
+
+/* Minimal stub types to unit-test static inline rt_cuda_sm90a_dense_bshd_attn_fwd host guards directly. */
+#define ALIEN_ML_RT_COMMON_H
+typedef int CUresult;
+typedef int CUdevice;
+typedef uint64_t CUdeviceptr;
+typedef void *CUmodule;
+typedef void *CUfunction;
+typedef void *CUstream;
+#define CUDA_SUCCESS 0
+typedef struct {
+    struct {
+        bool loaded, is_capturing;
+        CUdevice dev;
+        void *dl_handle;
+        CUstream stream;
+        CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
+        CUresult (*cuModuleLoadDataEx)(CUmodule *, const void *, unsigned int, void *, void **);
+        CUresult (*cuModuleUnload)(CUmodule);
+        CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *);
+        CUresult (*cuFuncSetAttribute)(CUfunction, int, int);
+        CUresult (*cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                   unsigned int, unsigned int, unsigned int, unsigned int,
+                                   CUstream, void **, void **);
+    } cu;
+} RtState;
+#include "rt_cuda_sm90a_wgmma.h"
 
 #define CHECK(cond)                                                                     \
     do {                                                                                \
@@ -504,7 +532,7 @@ static void test_cpu_grouped_gemm(RtFfiState *st) {
                     }
                     double y = acc * ag;
                     if (tc->bias_kind) y += bf[(int64_t)g * tc->N + n];
-                    if (tc->epilogue == RT_FFI_WGMMA_EP_RELU) y = y > 0.0 ? y : 0.0;
+                    if (tc->epilogue == RT_FFI_WGMMA_EP_RELU) y = (y > 0.0 || isnan(y)) ? y : 0.0;
                     else if (tc->epilogue == RT_FFI_WGMMA_EP_SILU) y = ref_silu(y);
                     else if (tc->epilogue == RT_FFI_WGMMA_EP_GELU) y = ref_gelu_tanh(y);
                     y *= (double)out_inv;
@@ -537,6 +565,31 @@ static void test_cpu_grouped_gemm(RtFfiState *st) {
 }
 
 /* 3. Validation, aliasing, overflow, dtype, and zero-leak checks. */
+/* Regression: the CPU grouped GEMM ReLU epilogue keeps NaN, matching the GPU epilogue (max.NaN.f32), while 0/silu/gelu
+ * already propagate it; a NaN accumulator must not become 0 on CPU sessions only. */
+static void test_cpu_grouped_gemm_relu_nan(RtFfiState *st) {
+    uint16_t xb[1] = { f32_to_bf16(NAN) }, wb[2] = { f32_to_bf16(1.0f), f32_to_bf16(-2.0f) };
+    int32_t offs[2] = { 0, 1 };
+    for (uint32_t ep = 0; ep <= 3; ++ep) {
+        RtFfiWgmmaGroupedGemmDesc d;
+        memset(&d, 0, sizeof(d));
+        d.x_h = up_buf(st, RT_FFI_BF16, xb, 1);
+        d.w_h = up_buf(st, RT_FFI_BF16, wb, 2);
+        d.offsets_h = up_buf(st, RT_FFI_I32, offs, 2);
+        d.out_h = up_zeros(st, RT_FFI_F32, 2, 4);
+        d.G = 1; d.total_M = 1; d.K = 1; d.N = 2; d.ab_scale = 1.0f; d.out_inv_scale = 1.0f; d.epilogue = ep;
+        CHECK(alien_ml_ffi_wgmma_grouped_gemm(st, &d) == RT_FFI_OK);
+        float out[2] = { 0.0f, 0.0f };
+        dl_buf(st, d.out_h, out, sizeof(out));
+        CHECK(isnan(out[0]) && isnan(out[1]));
+        CHECK(alien_ml_ffi_free(st, d.out_h) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, d.offsets_h) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, d.w_h) == RT_FFI_OK);
+        CHECK(alien_ml_ffi_free(st, d.x_h) == RT_FFI_OK);
+    }
+    printf("[PASS] CPU P1.5 Grouped GEMM epilogues propagate NaN (none/relu/silu/gelu, ReLU matches GPU max.NaN.f32)\n");
+}
+
 static void test_validation_errors(RtFfiState *st) {
     CHECK(alien_ml_ffi_wgmma_prepare(NULL) == RT_FFI_E_CLOSED);
     CHECK(alien_ml_ffi_wgmma_prepare(st) == RT_FFI_OK);
@@ -956,13 +1009,341 @@ static void test_mock_live_graph_teardown_order(const char *mock_cuda_path) {
     printf("[PASS] Mock CUDA live-graph teardown destroys graphs before unloading WGMMA modules\n");
 }
 
+/* Regression: rt_cuda_sm90a_dense_bshd_attn_fwd must reject int64 overflow, r_nwork >= 2^31,
+ * non-finite scale, and misaligned out/lse/norm pointers BEFORE calling TMA encoding. */
+static int g_dense_tmap_calls = 0;
+static CUresult fake_tmap_encode(
+    void *m, int dt, uint32_t rank, void *addr,
+    const uint64_t *gdim, const uint64_t *gstr, const uint32_t *box, const uint32_t *estr,
+    int il, int swz, int l2, int oob) {
+    (void)m; (void)dt; (void)rank; (void)addr; (void)gdim; (void)gstr;
+    (void)box; (void)estr; (void)il; (void)swz; (void)l2; (void)oob;
+    g_dense_tmap_calls++;
+    return RT_SM90_CUDA_EINVAL; /* stop right after proving host guards passed */
+}
+
+static void test_dense_bshd_attn_host_guards(void) {
+    RtState st;
+    RtSm90WgmmaState ws;
+    memset(&st, 0, sizeof(st));
+    memset(&ws, 0, sizeof(ws));
+    ws.initialized = true;
+    ws.has_sm90a = true;
+    ws.num_sms = 132;
+    ws.fn_tmap_encode = fake_tmap_encode;
+
+    CUdeviceptr q = 0x10000ULL, k = 0x20000ULL, v = 0x30000ULL;
+    CUdeviceptr out = 0x40000ULL, lse = 0x50000ULL, norm = 0x60000ULL;
+
+    /* 1. nwork = B * H * qt128 = 1024 * 256 * 16384 = 2^32 (wraps r_nwork to 0 on base!) */
+    g_dense_tmap_calls = 0;
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1024, 2097152, 128, 256, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(g_dense_tmap_calls == 0);
+
+    /* 1b. Reachable r_nwork wrap: H = H_kv = 256, Sq = 2^31-1 -> nwork = 256 * 2^24 = 2^32 (HEAD^ accepted it; case 1 is
+     * already rejected by the B*Sq bound on both sides), and the nwork = 2^31 - 128 boundary must still reach TMA. */
+    g_dense_tmap_calls = 0;
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1, 2147483647LL, 128, 256, 256, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            2, 1073741823LL, 128, 128, 128, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(g_dense_tmap_calls == 0);
+    (void)rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1, 2147483520LL, 128, 128, 128, 0.08838835f, 0);
+    CHECK(g_dense_tmap_calls == 1);
+
+    /* 1c. Each int32 product bound on its own: B*Sq = 2^31 and B*Sk = 2^31 with everything else valid. */
+    g_dense_tmap_calls = 0;
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1, 2147483648LL, 128, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1, 128, 2147483648LL, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(g_dense_tmap_calls == 0);
+
+    /* 2. B * Sq signed int64 overflow UB on base */
+    g_dense_tmap_calls = 0;
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            10000000000LL, 10000000000LL, 128, 1, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(g_dense_tmap_calls == 0);
+
+    /* 3. Non-finite eff_scale (NaN / +Inf) */
+    g_dense_tmap_calls = 0;
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1, 128, 128, 8, 1, NAN, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1, 128, 128, 8, 1, INFINITY, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(g_dense_tmap_calls == 0);
+
+    /* 4. Misaligned out (odd), lse (2B), norm (4B, needs 8B for st.global.cs.v2.f32) */
+    g_dense_tmap_calls = 0;
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out + 1, lse, norm,
+                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse + 2, norm,
+                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm + 4,
+                                            1, 128, 128, 8, 1, 0.08838835f, 0) == RT_SM90_CUDA_EINVAL);
+    CHECK(g_dense_tmap_calls == 0);
+
+    /* 5. Valid control reaches TMA encoding */
+    g_dense_tmap_calls = 0;
+    (void)rt_cuda_sm90a_dense_bshd_attn_fwd(&st, &ws, q, k, v, out, lse, norm,
+                                            1, 128, 128, 8, 1, 0.08838835f, 0);
+    CHECK(g_dense_tmap_calls == 1);
+    printf("[PASS] rt_cuda_sm90a_dense_bshd_attn_fwd host guards (nwork wrap, int64 ovf, scale, align)\n");
+}
+
+/* Regression: FP8_LT_GEMM & FP8_QUANT_BF16 daemon RPCs must reject scale aliasing and distinct-handle
+ * byte-range overlap (e.g. external DLPack slots aliasing the same device address). */
+/* Sends one daemon FP8 RPC line; true when it is rejected with ERR_INVALID_ARG (reject) or passes validation (!reject). */
+static bool fp8_rpc_expect(RtFfiState *st, const char *cmd, int id, bool reject) {
+    char resp[512], want[64];
+    uint64_t out_n = 0;
+    if (alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) != RT_FFI_OK) return false;
+    resp[out_n] = '\0';
+    snprintf(want, sizeof(want), "ERR %d 0 ERR_INVALID_ARG", id);
+    return reject ? strstr(resp, want) != NULL : strstr(resp, "ERR_INVALID_ARG") == NULL;
+}
+
+/* Wraps numel elements at dev_ptr as a distinct external DLPack handle (a view that may alias another slot's bytes). */
+static uint64_t fp8_view(RtFfiState *st, int32_t dt, uint64_t dev_ptr, int64_t numel) {
+    uint64_t h = 0;
+    CHECK(alien_ml_dlpack_wrap_cuda(st, dt, dev_ptr, numel, &h) == RT_FFI_OK);
+    return h;
+}
+
+static void test_mock_fp8_rpc_aliasing(const char *mock_cuda_path) {
+    setenv("ALIEN_ML_ALLOW_MOCK", "1", 1);
+    setenv("ALIEN_ML_CUDA_LIB", mock_cuda_path, 1);
+    setenv("ALIEN_ML_MOCK_CC_MAJOR", "9", 1);
+    setenv("ALIEN_ML_MOCK_CC_MINOR", "0", 1);
+
+    RtFfiState *st = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    CHECK(st != NULL);
+
+    uint64_t h_a = up_zeros(st, RT_FFI_U8, 512, 1);
+    uint64_t h_b = up_zeros(st, RT_FFI_U8, 256, 1);
+    uint64_t h_d_f32 = up_zeros(st, RT_FFI_F32, 256, 4);
+    uint64_t h_sc = up_zeros(st, RT_FFI_F32, 1, 4);
+    uint64_t h_bf = up_zeros(st, RT_FFI_BF16, 64, 2);
+
+    RtFfiTensorView va, vb, vbf, vsc;
+    CHECK(alien_ml_ffi_tensor_view(st, h_a, &va) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_tensor_view(st, h_b, &vb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_tensor_view(st, h_bf, &vbf) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_tensor_view(st, h_sc, &vsc) == RT_FFI_OK);
+
+    /* Distinct DLPack handles aliasing h_a, h_bf, and h_sc by device byte range. */
+    uint64_t h_d_alias_a = 0, h_u8_alias_bf = 0, h_u8_alias_sc = 0;
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, va.dev_ptr, 256, &h_d_alias_a) == RT_FFI_OK);
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, vbf.dev_ptr, 64, &h_u8_alias_bf) == RT_FFI_OK);
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, vsc.dev_ptr, 64, &h_u8_alias_sc) == RT_FFI_OK);
+
+    char cmd[256], resp[512];
+    uint64_t out_n = 0;
+
+    /* 1. FP8_LT_GEMM: d handle == scale_a handle (must reject ERR_INVALID_ARG) */
+    snprintf(cmd, sizeof(cmd), "V1 1 FP8_LT_GEMM %llu %llu %llu %llu %llu 16 16 16 0",
+             (unsigned long long)h_a, (unsigned long long)h_b, (unsigned long long)h_d_f32,
+             (unsigned long long)h_d_f32, (unsigned long long)h_sc);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 1 0 ERR_INVALID_ARG") != NULL);
+
+    /* 2. FP8_LT_GEMM: distinct DLPack handle d overlapping a (must reject ERR_INVALID_ARG) */
+    snprintf(cmd, sizeof(cmd), "V1 2 FP8_LT_GEMM %llu %llu %llu %llu %llu 16 16 16 0",
+             (unsigned long long)h_a, (unsigned long long)h_b, (unsigned long long)h_d_alias_a,
+             (unsigned long long)h_sc, (unsigned long long)h_sc);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 2 0 ERR_INVALID_ARG") != NULL);
+
+    /* 3. FP8_QUANT_BF16: distinct DLPack handle dst overlapping src (must reject ERR_INVALID_ARG) */
+    snprintf(cmd, sizeof(cmd), "V1 3 FP8_QUANT_BF16 %llu %llu 0 8 8",
+             (unsigned long long)h_bf, (unsigned long long)h_u8_alias_bf);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 3 0 ERR_INVALID_ARG") != NULL);
+
+    /* 4. FP8_QUANT_BF16: distinct DLPack handle dst overlapping scale_inv (must reject ERR_INVALID_ARG) */
+    snprintf(cmd, sizeof(cmd), "V1 4 FP8_QUANT_BF16 %llu %llu %llu 8 8",
+             (unsigned long long)h_bf, (unsigned long long)h_u8_alias_sc, (unsigned long long)h_sc);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 4 0 ERR_INVALID_ARG") != NULL);
+
+    /* 5-8. FP8_LT_GEMM: every output range check on its own (d vs b; a 1x1 d that is exactly scale_a's / scale_b's 4 bytes through
+     * a distinct handle), and an
+     * output that only touches the end of a (exactly adjacent, no overlap) must stay accepted. a holds 512 bytes and the GEMM
+     * reads only its first M*K = 256, so that adjacent window is memory the test owns: it can never be another live operand
+     * (with a 256-byte a, the mock's malloc-backed cuMemAlloc can place b right after a, and case 8 then overlaps b). */
+    RtFfiTensorView vb2;
+    CHECK(alien_ml_ffi_tensor_view(st, h_b, &vb2) == RT_FFI_OK);
+    uint64_t h_d_alias_b = 0, h_d_f32_alias_sc = 0, h_d_adj_a = 0;
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, vb2.dev_ptr, 256, &h_d_alias_b) == RT_FFI_OK);
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_F32, vsc.dev_ptr, 1, &h_d_f32_alias_sc) == RT_FFI_OK);
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_U8, va.dev_ptr + 256u, 256, &h_d_adj_a) == RT_FFI_OK);
+    snprintf(cmd, sizeof(cmd), "V1 5 FP8_LT_GEMM %llu %llu %llu 0 0 16 16 16 0",
+             (unsigned long long)h_a, (unsigned long long)h_b, (unsigned long long)h_d_alias_b);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 5 0 ERR_INVALID_ARG") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 6 FP8_LT_GEMM %llu %llu %llu %llu 0 1 1 16 0",
+             (unsigned long long)h_a, (unsigned long long)h_b, (unsigned long long)h_d_f32_alias_sc, (unsigned long long)h_sc);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 6 0 ERR_INVALID_ARG") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 7 FP8_LT_GEMM %llu %llu %llu 0 %llu 1 1 16 0",
+             (unsigned long long)h_a, (unsigned long long)h_b, (unsigned long long)h_d_f32_alias_sc, (unsigned long long)h_sc);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 7 0 ERR_INVALID_ARG") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 8 FP8_LT_GEMM %llu %llu %llu 0 0 16 16 16 0",
+             (unsigned long long)h_a, (unsigned long long)h_b, (unsigned long long)h_d_adj_a);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR_INVALID_ARG") == NULL);
+    CHECK(alien_ml_ffi_free(st, h_d_adj_a) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_d_f32_alias_sc) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_d_alias_b) == RT_FFI_OK);
+
+    /* 9-12. The afb6ade40 RPCs FP8_SWIGLU_BF16 / FP8_RESIDUAL_RMSNORM_BF16 must reject the same distinct-handle output aliasing,
+     * while an exact distinct-handle alias of xsum onto x (the in-place residual the same-slot check allows) stays accepted. */
+    uint64_t h_bf2 = up_zeros(st, RT_FFI_BF16, 64, 2), h_w = up_zeros(st, RT_FFI_BF16, 8, 2), h_y8 = up_zeros(st, RT_FFI_U8, 64, 1);
+    RtFfiTensorView vw;
+    CHECK(alien_ml_ffi_tensor_view(st, h_w, &vw) == RT_FFI_OK);
+    uint64_t h_bf_alias_w = 0, h_bf_alias_x = 0;
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, vw.dev_ptr, 8, &h_bf_alias_w) == RT_FFI_OK);
+    CHECK(alien_ml_dlpack_wrap_cuda(st, RT_FFI_BF16, vbf.dev_ptr, 64, &h_bf_alias_x) == RT_FFI_OK);
+    snprintf(cmd, sizeof(cmd), "V1 9 FP8_SWIGLU_BF16 %llu %llu %llu 1 8 8",
+             (unsigned long long)h_bf, (unsigned long long)h_bf2, (unsigned long long)h_u8_alias_bf);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 9 0 ERR_INVALID_ARG") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 10 FP8_RESIDUAL_RMSNORM_BF16 %llu 0 %llu 0 %llu 1 8 1e-6",
+             (unsigned long long)h_bf, (unsigned long long)h_w, (unsigned long long)h_u8_alias_bf);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 10 0 ERR_INVALID_ARG") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 11 FP8_RESIDUAL_RMSNORM_BF16 %llu %llu %llu %llu %llu 1 8 1e-6",
+             (unsigned long long)h_bf, (unsigned long long)h_bf2, (unsigned long long)h_w,
+             (unsigned long long)h_bf_alias_w, (unsigned long long)h_y8);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR 11 0 ERR_INVALID_ARG") != NULL);
+    snprintf(cmd, sizeof(cmd), "V1 12 FP8_RESIDUAL_RMSNORM_BF16 %llu %llu %llu %llu %llu 1 8 1e-6",
+             (unsigned long long)h_bf, (unsigned long long)h_bf2, (unsigned long long)h_w,
+             (unsigned long long)h_bf_alias_x, (unsigned long long)h_y8);
+    out_n = 0;
+    CHECK(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &out_n) == RT_FFI_OK);
+    resp[out_n] = '\0';
+    CHECK(strstr(resp, "ERR_INVALID_ARG") == NULL);
+    CHECK(alien_ml_ffi_free(st, h_bf_alias_x) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_bf_alias_w) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_y8) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_w) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_bf2) == RT_FFI_OK);
+
+    /* 13-30. Each FP8_RESIDUAL_RMSNORM_BF16 / FP8_SWIGLU_BF16 byte-range check on its own (rows 1, cols 8: 16-byte bf16 rows, an
+     * 8-byte u8 y): y vs w / r / xsum, xsum partially over x / r, the byte extents of x / w / gate and the element offsets of
+     * x / r / w / xsum / gate / up / y; exactly adjacent outputs and an exact distinct-handle xsum == r alias must stay accepted. */
+    uint64_t h_xb = up_zeros(st, RT_FFI_BF16, 64, 2), h_rb = up_zeros(st, RT_FFI_BF16, 64, 2);
+    uint64_t h_wb = up_zeros(st, RT_FFI_BF16, 64, 2), h_sb = up_zeros(st, RT_FFI_BF16, 64, 2);
+    uint64_t h_yb = up_zeros(st, RT_FFI_U8, 64, 1);
+    RtFfiTensorView vxb, vrb, vwb, vsb;
+    CHECK(alien_ml_ffi_tensor_view(st, h_xb, &vxb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_tensor_view(st, h_rb, &vrb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_tensor_view(st, h_wb, &vwb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_tensor_view(st, h_sb, &vsb) == RT_FFI_OK);
+    uint64_t hv[14] = {
+        fp8_view(st, RT_FFI_U8, vwb.dev_ptr, 8),         fp8_view(st, RT_FFI_U8, vrb.dev_ptr, 8),
+        fp8_view(st, RT_FFI_U8, vsb.dev_ptr, 8),         fp8_view(st, RT_FFI_BF16, vxb.dev_ptr + 2u, 8),
+        fp8_view(st, RT_FFI_BF16, vrb.dev_ptr + 2u, 8),  fp8_view(st, RT_FFI_BF16, vrb.dev_ptr, 8),
+        fp8_view(st, RT_FFI_U8, vxb.dev_ptr + 8u, 8),    fp8_view(st, RT_FFI_BF16, vwb.dev_ptr + 8u, 8),
+        fp8_view(st, RT_FFI_U8, vxb.dev_ptr, 8),         fp8_view(st, RT_FFI_U8, vxb.dev_ptr, 64),
+        fp8_view(st, RT_FFI_U8, vrb.dev_ptr + 20u, 8),   fp8_view(st, RT_FFI_U8, vwb.dev_ptr + 20u, 8),
+        fp8_view(st, RT_FFI_U8, vsb.dev_ptr + 20u, 8),   fp8_view(st, RT_FFI_U8, vxb.dev_ptr + 20u, 8) };
+    /* {id, x, x_off, r, r_off, w, w_off, xsum, xsum_off, y, y_off, reject}: hv[0..2] = y over w / r / xsum; hv[3..5] = xsum at
+     * x + 1, r + 1 and exactly r; hv[6] = y over the second half of x; hv[7] = xsum over the second half of w; hv[8] = y just
+     * before x + 4; hv[9] = y base for y_off 16 (right after x); hv[10..12] = bytes 20..27 of r / w / xsum (inside them at +4
+     * elements only when offsets scale by 2). */
+    const struct {
+        int id; uint64_t x; int xo; uint64_t r; int ro; uint64_t w; int wo; uint64_t s; int so; uint64_t y; int yo; bool rej;
+    } rm[] = {
+        {13, h_xb, 0, h_rb, 0, h_wb, 0, h_sb, 0, hv[0], 0, true},  {14, h_xb, 0, h_rb, 0, h_wb, 0, h_sb, 0, hv[1], 0, true},
+        {15, h_xb, 0, h_rb, 0, h_wb, 0, h_sb, 0, hv[2], 0, true},  {16, h_xb, 0, h_rb, 0, h_wb, 0, hv[3], 0, h_yb, 0, true},
+        {17, h_xb, 0, h_rb, 0, h_wb, 0, hv[4], 0, h_yb, 0, true},  {18, h_xb, 0, h_rb, 0, h_wb, 0, hv[5], 0, h_yb, 0, false},
+        {19, h_xb, 0, h_rb, 0, h_wb, 0, h_sb, 0, hv[6], 0, true},  {20, h_xb, 0, h_rb, 0, h_wb, 0, hv[7], 0, h_yb, 0, true},
+        {21, h_xb, 4, h_rb, 0, h_wb, 0, h_sb, 0, hv[8], 0, false}, {22, h_xb, 0, h_rb, 0, h_wb, 0, h_sb, 0, hv[9], 16, false},
+        {23, h_xb, 0, h_rb, 4, h_wb, 0, h_sb, 0, hv[10], 0, true}, {24, h_xb, 0, h_rb, 0, h_wb, 4, h_sb, 0, hv[11], 0, true},
+        {25, h_xb, 0, h_rb, 0, h_wb, 0, h_sb, 4, hv[12], 0, true} };
+    for (size_t i = 0; i < sizeof(rm) / sizeof(rm[0]); ++i) {
+        snprintf(cmd, sizeof(cmd), "V1 %d FP8_RESIDUAL_RMSNORM_BF16 %llu+%d %llu+%d %llu+%d %llu+%d %llu+%d 1 8 1e-6", rm[i].id,
+                 (unsigned long long)rm[i].x, rm[i].xo, (unsigned long long)rm[i].r, rm[i].ro, (unsigned long long)rm[i].w,
+                 rm[i].wo, (unsigned long long)rm[i].s, rm[i].so, (unsigned long long)rm[i].y, rm[i].yo);
+        if (!fp8_rpc_expect(st, cmd, rm[i].id, rm[i].rej)) {
+            fprintf(stderr, "FAIL FP8_RESIDUAL_RMSNORM_BF16 case %d (want %s): %s\n", rm[i].id,
+                    rm[i].rej ? "reject" : "accept", cmd);
+            exit(1);
+        }
+    }
+    /* {id, gate, gate_off, up, up_off, y, y_off, reject}: y over up; y over the second half of gate; gate / up at +4 elements;
+     * y right after gate (y_off 16, exactly adjacent: accepted). */
+    const struct { int id; uint64_t g; int go; uint64_t u; int uo; uint64_t y; int yo; bool rej; } sw[] = {
+        {26, h_xb, 0, h_rb, 0, hv[1], 0, true},  {27, h_xb, 0, h_rb, 0, hv[6], 0, true},  {28, h_xb, 4, h_rb, 0, hv[13], 0, true},
+        {29, h_xb, 0, h_rb, 4, hv[10], 0, true}, {30, h_xb, 0, h_rb, 0, hv[9], 16, false} };
+    for (size_t i = 0; i < sizeof(sw) / sizeof(sw[0]); ++i) {
+        snprintf(cmd, sizeof(cmd), "V1 %d FP8_SWIGLU_BF16 %llu+%d %llu+%d %llu+%d 1 8 8", sw[i].id, (unsigned long long)sw[i].g,
+                 sw[i].go, (unsigned long long)sw[i].u, sw[i].uo, (unsigned long long)sw[i].y, sw[i].yo);
+        if (!fp8_rpc_expect(st, cmd, sw[i].id, sw[i].rej)) {
+            fprintf(stderr, "FAIL FP8_SWIGLU_BF16 case %d (want %s): %s\n", sw[i].id, sw[i].rej ? "reject" : "accept", cmd);
+            exit(1);
+        }
+    }
+    for (size_t i = 0; i < sizeof(hv) / sizeof(hv[0]); ++i) CHECK(alien_ml_ffi_free(st, hv[i]) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_yb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_sb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_wb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_rb) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_xb) == RT_FFI_OK);
+
+    CHECK(alien_ml_ffi_free(st, h_u8_alias_sc) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_u8_alias_bf) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_d_alias_a) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_bf) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_sc) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_d_f32) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_b) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_free(st, h_a) == RT_FFI_OK);
+    CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
+
+    unsetenv("ALIEN_ML_MOCK_CC_MAJOR");
+    unsetenv("ALIEN_ML_MOCK_CC_MINOR");
+    unsetenv("ALIEN_ML_CUDA_LIB");
+    unsetenv("ALIEN_ML_ALLOW_MOCK");
+    printf("[PASS] Mock CUDA FP8_LT_GEMM, FP8_QUANT_BF16, FP8_SWIGLU_BF16 & FP8_RESIDUAL_RMSNORM_BF16 byte-range & scale aliasing checks\n");
+}
+
 int main(int argc, char **argv) {
     RtFfiState *st = alien_ml_ffi_create("cpu", 2);
     CHECK(st != NULL);
     test_cpu_jagged_attn(st);
     test_cpu_jagged_attn_nan_lse(st);
     test_cpu_grouped_gemm(st);
+    test_cpu_grouped_gemm_relu_nan(st);
     test_validation_errors(st);
+    test_dense_bshd_attn_host_guards();
     CHECK(alien_ml_ffi_destroy(st) == RT_FFI_OK);
 
     if (argc >= 2 && argv[1][0] != '\0') {
@@ -973,6 +1354,7 @@ int main(int argc, char **argv) {
         run_mock_arch_scenario(argv[1], "9", "0", "0",  false, "cc=9.0 Hopper + ENABLE_SM90A=0 -> sm_89 fallback");
         run_mock_arch_scenario(argv[1], "9", "0", "1",  true,  "cc=9.0 Hopper + ENABLE_SM90A=1 -> sm_90a WGMMA+TMA");
         test_mock_live_graph_teardown_order(argv[1]);
+        test_mock_fp8_rpc_aliasing(argv[1]);
     } else {
         printf("[SKIP] Mock CUDA WGMMA checks: no mock_libcuda.so argument provided\n");
     }

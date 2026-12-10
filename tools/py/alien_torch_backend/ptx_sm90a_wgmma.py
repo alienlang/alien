@@ -132,7 +132,7 @@ def _emit_epilogue_act_f32(reg: str, mode_reg: str) -> str:
     return (
         f"  setp.eq.s32 %p0, {mode_reg}, 0; @%p0 bra L_ACT_DONE_{reg[1:]};\n"
         f"  setp.eq.s32 %p0, {mode_reg}, 1;\n"
-        f"  @%p0 max.f32 {reg}, {reg}, 0f00000000;\n"
+        f"  @%p0 max.NaN.f32 {reg}, {reg}, 0f00000000;\n"
         f"  @%p0 bra L_ACT_DONE_{reg[1:]};\n"
         f"  setp.eq.s32 %p0, {mode_reg}, 2;\n"
         f"  @!%p0 bra L_ACT_GELU_{reg[1:]};\n"
@@ -148,6 +148,7 @@ def _emit_epilogue_act_f32(reg: str, mode_reg: str) -> str:
         f"  fma.rn.f32 %ft0, %ft0, 0f3D372713, {reg};\n"
         f"  mul.f32 %ft0, %ft0, 0fC0135761; min.f32 %ft0, %ft0, 0f42FC0000; max.f32 %ft0, %ft0, 0fC2FC0000;\n"
         f"  ex2.approx.ftz.f32 %ft0, %ft0; add.f32 %ft0, %ft0, 0f3F800000; rcp.approx.ftz.f32 %ft0, %ft0;\n"
+        f"  setp.lt.f32 %p0, {reg}, 0fC1400000; @%p0 mov.f32 %ft0, 0f00000000;\n"
         f"  mul.f32 {reg}, {reg}, %ft0;\n"
         f"L_ACT_DONE_{reg[1:]}:\n"
     )
@@ -1146,7 +1147,12 @@ L_PERS_SETUP:
   div.u64 %rd_qlen, %rd_totQ, %rd_B; div.u64 %rd_klen, %rd_totK, %rd_B;
   setp.eq.u64 %p0, %rd_qlen, 0; @%p0 bra L_DONE;
   add.u64 %rd_nqt, %rd_qlen, 127; shr.u64 %rd_nqt, %rd_nqt, 7;
-  mul.lo.u64 %rd_t0, %rd_B, %rd_H; mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; cvt.u32.u64 %r_nwork, %rd_t0;
+  setp.gt.u64 %p0, %rd_B, 2147483647; @%p0 bra L_DONE;
+  setp.gt.u64 %p0, %rd_H, 2147483647; @%p0 bra L_DONE;
+  setp.gt.u64 %p0, %rd_nqt, 2147483647; @%p0 bra L_DONE;
+  mul.lo.u64 %rd_t0, %rd_B, %rd_H; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;
+  mul.lo.u64 %rd_t0, %rd_t0, %rd_nqt; setp.gt.u64 %p0, %rd_t0, 2147483647; @%p0 bra L_DONE;
+  cvt.u32.u64 %r_nwork, %rd_t0;
   mov.u32 %r_widx, %ctaid.x;
 L_RANGE_OK:
   cvt.u32.u64 %r_qlen32, %rd_qlen; cvt.s32.u64 %r_klen32, %rd_klen;"""
@@ -3587,13 +3593,20 @@ static inline CUresult rt_cuda_sm90a_dense_bshd_attn_fwd(
 ) {{
     if (!st || !ws || !ws->initialized || !ws->has_sm90a || !q || !k || !v || !out ||
         B <= 0 || Sq <= 0 || Sk <= 0 || H <= 0 || H_kv <= 0 || (H % H_kv) != 0 ||
-        (((uint64_t)q | (uint64_t)k | (uint64_t)v) & 15ULL) != 0ULL)
+        !isfinite(eff_scale) ||
+        (((uint64_t)q | (uint64_t)k | (uint64_t)v) & 15ULL) != 0ULL ||
+        (((uint64_t)out) & 1ULL) != 0ULL ||
+        (((uint64_t)lse_or_zero) & 3ULL) != 0ULL ||
+        (((uint64_t)norm_or_zero) & 7ULL) != 0ULL)
+        return RT_SM90_CUDA_EINVAL;
+    if (Sq > 0x7FFFFFFFLL / B || Sk > 0x7FFFFFFFLL / B ||
+        B > 65535LL / H_kv || H > 0x7FFFFFFFLL / B)
         return RT_SM90_CUDA_EINVAL;
     int64_t total_q = B * Sq, total_k = B * Sk;
     int64_t qt128 = (Sq + 127) / 128;
     int64_t g_gqa = H / H_kv;
-    if (total_q > 0x7FFFFFFFLL || total_k > 0x7FFFFFFFLL ||
-        B > 65535LL / H_kv || qt128 > 0x7FFFFFFFLL / g_gqa)
+    int64_t bh = B * H;
+    if (qt128 > 0x7FFFFFFFLL / g_gqa || qt128 > 0x7FFFFFFFLL / bh)
         return RT_SM90_CUDA_EINVAL;
     uint64_t gdim_q[3] = {{ 128ULL, (uint64_t)H, (uint64_t)total_q }};
     uint64_t gstr_q[2] = {{ 256ULL, 256ULL * (uint64_t)H }};
@@ -3614,7 +3627,7 @@ static inline CUresult rt_cuda_sm90a_dense_bshd_attn_fwd(
     float out_scale = 1.0f;
     int32_t m_i32 = causal ? 1 : 0;
     unsigned int smem = (unsigned int)rt_sm90_attn_smem(false, 128);
-    int64_t nwork = B * H * qt128;
+    int64_t nwork = bh * qt128;
     int64_t sms = (ws->num_sms > 0) ? (int64_t)ws->num_sms : 132LL;
     unsigned int gx_pers = (unsigned int)((nwork < sms) ? nwork : sms);
     void *args[] = {{
