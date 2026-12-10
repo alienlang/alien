@@ -1,6 +1,6 @@
 // examples/alien_os/web/os_demo.mjs
 // Zero-server browser frontend for the AlienOS WebAssembly microkernel demo.
-// Runs `alien_os.wasm` (compiled via `alien --target wasm32-web -O2`) directly in-browser.
+// Runs `alien_os.wasm` (compiled via `alien --target wasm32-web -O1 --lib --wasm-strip --wasm-compact --wasm-no-eh`) directly in-browser.
 //
 // Security model (the page ships a strict CSP with `require-trusted-types-for 'script'`):
 // - Kernel, RamFS and shell strings only ever become DOM text nodes (controls shown as `[U+XXXX]`); there is no
@@ -33,7 +33,8 @@ const shellCommands = [
   "help", "status", "ps", "objects", "caps", "frames", "ipc", "audit", "ls", "cat", "write", "grant",
   "check-cap", "revoke-obj", "revoke-slot", "alloc", "ipc-send", "read-frame", "uam-demo", "crash",
   "mir-demo", "tick", "reset", "apps", "run app-cat", "run app-pipe", "run app-monitor",
-  "capstone-boot", "cap boot", "cap consent", "cap export", "cap status",
+  "capstone-boot", "cap boot", "cap vtpm-boot", "cap consent", "cap export",
+  "cap ks-mint", "cap ks-seal", "cap ks-commit", "cap neg-rollback", "cap neg-unseal", "cap status",
 ];
 
 // Complete a partial command line to the longest unambiguous prefix of the known commands.
@@ -268,7 +269,7 @@ export function stepOsState(session, state, cmd) {
   if (TE.encode(cmd).length > limits.maxCommandBytes) {
     return Promise.resolve({ state, output: "ERR_SIZE: command exceeds 65536 bytes", ok: false });
   }
-  const req = cmd === "reset" || state === null ? { cmd } : { state, cmd };
+  const req = state === null ? { cmd } : { state, cmd };
   return runStep(session, TE.encode(JSON.stringify(req)), state, (exp) => exp.os_step_json);
 }
 
@@ -405,23 +406,42 @@ function capstoneNodes(doc, st) {
   const cs = st.capstone;
   if (!cs || typeof cs !== "object") {
     return [
-      title(doc, "Capstone V2 Vertical Slice"),
-      el(doc, "div", "empty-note", "Not booted yet. Click \"Capstone V2: Boot + Consent + LAN Export\" or type 'cap boot'."),
+      title(doc, "Capstone V2 & V2.1 Vertical Slice"),
+      el(doc, "div", "empty-note", "Not booted yet. Click a Capstone V2 / V2.1 scenario button or type 'cap vtpm-boot'."),
     ];
   }
+  const v21 = cs.v21 && typeof cs.v21 === "object" ? cs.v21 : null;
   const hs = values(cs.handles).sort((a, b) => txt(a?.id).localeCompare(txt(b?.id)));
   const exps = (Array.isArray(cs.exports) ? cs.exports : []).slice().reverse().map(txt);
   const dens = (Array.isArray(cs.denials) ? cs.denials : []).slice().reverse().map(txt);
+  const blks = (v21 && Array.isArray(v21.sealed_blocks) ? v21.sealed_blocks : []).slice().reverse().map(txt);
+  const s6 = v21?.vtpm_stage === "S6";
+  const effSvn = v21 ? Number(v21.nv_ctr_svn ?? 2) - Number(v21.svn_base ?? 0) : Number(cs.svn ?? 2);
   return [
     title(doc, "Stage-1 FloorPort & Domain Provenance (alien-pic)"),
     table(doc, ["SVN", "FloorPort", "Space Epoch", "dom_hwm", "sinks", "CoW Logs"], [[
-      pill(doc, "pill-ok", `svn=${txt(cs.svn)}`),
+      pill(doc, cs.booted === 1 ? "pill-ok" : "pill-warn", cs.booted === 1 ? `svn=${txt(cs.svn)}` : "pre-boot"),
       pill(doc, "pill-ok", `1 -> ${txt(cs.floor)}`),
       pill(doc, "pill-info", `Space-${txt(cs.space_epoch)}`),
       pill(doc, cs.dom_hwm > 1 ? "pill-bad" : "pill-ok", `hwm=${txt(cs.dom_hwm)}`),
       txt(cs.dom_sinks),
       strong(doc, txt(cs.cow_count)),
     ]]),
+    ...(v21 ? [
+      title(doc, "Capstone V2.1: vTPM 2.0 (0xd0005000) & KeystoreCap (OBJ_KEYSTORE=14)"),
+      table(doc, ["vTPM Stage", "PCR 12/13", "Marker SVN", "KeystoreCap", "TPM_H_FRESH", "CoW Phase"], [[
+        pill(doc, s6 ? "pill-ok" : "pill-warn", txt(v21.vtpm_stage)),
+        pill(doc, v21.pcr12_closed === 1 ? "pill-ok" : "pill-warn", v21.pcr12_closed === 1 ? "CLOSED" : "OPEN"),
+        pill(doc, "pill-info", `eff=${txt(effSvn)}`),
+        v21.ks_cap ? pill(doc, "pill-ok", `${txt(v21.ks_cap)} (R3)`) : el(doc, "span", "empty-note", "(none)"),
+        strong(doc, `gen=${txt(v21.fresh_gen)} / w=${txt(v21.write_ctr)}`),
+        pill(doc, v21.cow_phase === "SEALED" ? "pill-warn" : "pill-info", txt(v21.cow_phase)),
+      ]]),
+      title(doc, "Region-3 AOSKBLK1 Encrypted CoW Sectors (AES-256-GCM-SIV)"),
+      blks.length === 0
+        ? el(doc, "div", "empty-note", "No AOSKBLK1 blocks committed yet. Run 'cap vtpm-boot', 'cap ks-mint', 'cap ks-commit'.")
+        : el(doc, "div", "", ...blks.map((line) => el(doc, "div", "audit-item ipc", line))),
+    ] : []),
     title(doc, "One-Shot Owner-Bound Cap32 Handles (AOSD1)"),
     hs.length === 0
       ? el(doc, "div", "empty-note", "No Cap32 handles minted yet. Run 'cap consent sunset 450' (simulated 400 ms Root-11 quiet interval).")
@@ -434,7 +454,7 @@ function capstoneNodes(doc, st) {
     exps.length === 0
       ? el(doc, "div", "empty-note", "No LAN exports persisted yet.")
       : el(doc, "div", "", ...exps.map((line) => el(doc, "div", "audit-item ok", line))),
-    title(doc, "Denial Audit Trail (AOSD1 / AOSN1)"),
+    title(doc, "Denial Audit Trail (AOSD1 / AOSN1 / NEG-11 / NEG-12)"),
     dens.length === 0
       ? el(doc, "div", "empty-note", "Zero denials recorded.")
       : el(doc, "div", "", ...dens.map((line) => el(doc, "div", "audit-item fault", line))),

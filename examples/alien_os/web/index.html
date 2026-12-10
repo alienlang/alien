@@ -20,6 +20,8 @@
   <section class="scenarios">
     <button data-tab="capstone" data-cmds="cap boot;; cap consent sunset 450;; cap export h1 10.42.0.1 alien-pic;; cap status">Capstone V2: Boot + Consent + LAN Export</button>
     <button class="danger" data-tab="capstone" data-cmds="cap boot;; cap consent sunset 100;; cap consent sunset 450;; cap export h1 169.254.169.254 alien-pic;; cap export h1 10.42.0.1 alien-ai;; cap export h1 10.42.0.1 alien-pic;; cap export h1 10.42.0.1 alien-pic;; cap consent secret 450;; cap export h2 10.42.0.1 alien-pic;; cap status">Capstone V2: Replay / SSRF / Secret-Class-2 Attacks</button>
+    <button data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-mint;; cap ks-seal export.log;; cap ks-commit export.log;; cap status">Capstone V2.1: vTPM S0..S6 + KeystoreCap + AOSKBLK1 CoW</button>
+    <button class="danger" data-tab="capstone" data-cmds="cap vtpm-boot;; cap ks-mint;; cap ks-commit export.log;; cap neg-rollback 1;; cap neg-unseal alien-pic;; cap ks-mint alien-pic;; cap status">Capstone V2.1: NEG-11 Rollback + NEG-12 Unseal/Mint Attacks</button>
     <button data-tab="frames" data-cmds="uam-demo">Linear IPC + UAM Trap</button>
     <button class="danger" data-tab="domains" data-cmds="crash nic">Crash NIC Driver (Supervisor Restart)</button>
     <button data-tab="caps" data-cmds="grant c1 sandbox 3;; check-cap c8 2;; revoke-obj o1;; check-cap c8 1">Cap Attenuation + O(1) Revoke-All</button>
@@ -41,7 +43,7 @@
     <aside class="inspector-pane">
       <nav class="tabs">
         <button class="active" data-tab="domains">Domains &amp; FS</button>
-        <button data-tab="capstone">Capstone V2</button>
+        <button data-tab="capstone">Capstone V2.1</button>
         <button data-tab="caps">Capabilities</button>
         <button data-tab="frames">Frames &amp; IPC</button>
         <button data-tab="audit">Audit Log</button>
