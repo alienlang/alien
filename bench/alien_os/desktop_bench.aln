@@ -187,9 +187,20 @@
          (bar "Wasm32: 100% Full Frame Compose" wasm-c100 js-c100 "V8 JS" "us" 350)
          "</svg>\n")))
 
+;; Read 1-minute host load average from /proc/loadavg (returns -1.0 when unavailable).
+(def- read-host-load-1m () -> f64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/loadavg")))))
+    (if (at r 0)
+      (let* ((txt (s/trim (at r 1)))
+             (sp (string-find txt " " 0))
+             (tok (if (fx> sp 0) (sub txt 0 sp) txt)))
+        (if (fx> (len tok) 0) (f64 tok) -1.0))
+      -1.0)))
+
 ;; Main benchmark driver: native Alien -O2, C11 -O3, Wasm32 Alien -O2, V8 JS, adverse & SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((d0 (disp/os-display-new (prof/os-ui-prof-demo-params)))
+  (let* ((host-load (read-host-load-1m))
+         (d0 (disp/os-display-new (prof/os-ui-prof-demo-params)))
          (rm (res/ok-val (disp/os-display-create-window d0 3 1 8 100 100 400 300)))
          (sid (disp/uisurfacemade-surface-id rm))
          (d1 (res/ok-val (disp/os-display-configure (disp/uisurfacemade-display rm) sid)))
@@ -290,6 +301,7 @@
          (j-c100-p50 (f64 (get (get js-m "comp100_us") "p50")))
          (res-obj (map
                     "schema" "alien-os-desktop-bench-v1"
+                    "host_load_1m" host-load
                     "alien_native_x64" (map
                                          "root6_ns" (map "p50" (pct-i64 s-r6 50 100) "p99" (pct-i64 s-r6 99 100))
                                          "compact48_us" (map "p50" nat-c48-p50 "p99" nat-c48-p99)
@@ -318,6 +330,6 @@
     (print (cat "NATIVE Still PNG: p50=" (fmt2 nat-png-p50) " ms, p99=" (fmt2 nat-png-p99) " ms (target <40/<80 ms)"))
     (print (cat "WASM32 Comp10%:   Alien=" (fmt2 w-c10-p50) " us vs V8 JS=" (fmt2 j-c10-p50) " us (target <6000 us)"))
     (print (cat "WASM32 Comp100%:  Alien=" (fmt2 w-c100-p50) " us vs V8 JS=" (fmt2 j-c100-p50) " us (target <25000 us)"))
-    (print (cat "ADVERSE 56-win:   " (str dt-adv) " us | T0/T1/T2 delta=0 B | kernel=" (str k-gz) " B gzip"))
+    (print (cat "ADVERSE 56-win:   " (str dt-adv) " us | T0/T1/T2 delta=0 B | kernel=" (str k-gz) " B gzip | load1m=" (fmt2 host-load)))
     (print (cat "STRIP FNV-1a:     " (str alien-strip-fnv) " (Alien == C11 == V8 JS == Wasm32)"))
     0))
