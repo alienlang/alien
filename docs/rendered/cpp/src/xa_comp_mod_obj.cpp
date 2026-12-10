@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 189 fns, 0 structs | 16 effectful]
+// [Alien pure view (cpp) | 189 fns, 0 structs | 18 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3385,6 +3385,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_obj_finish_a64(auto cmod0, auto lmod, auto top_fn, auto fn_lbl_map, auto data_map, auto lib_p, auto lib_pfx, auto minos, auto sdk, auto exps, auto exts, auto tgt_desc, auto nursery_bytes, auto check_p) {
   const auto bundle = xa_obj_a64_build_bundle(
     xa_obj_a64_build_ir(
@@ -3410,7 +3411,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     tgt_desc
   );
   if (al_truthy(xa_tgt_apple_p(tgt_desc))) {
-    return xa_obj_macho_emit(bundle);
+    const auto pb = xa_obj_prune_bss_bundle(bundle);
+    const auto obj = xa_obj_macho_emit(pb);
+    const auto dbg = al_nth(int64_t{8}, tgt_desc);
+    if (al_is_null(dbg)) {
+      return obj;
+    } else {
+      return xa_dwarf_obj_macho_add(obj, dbg, al_cons(xa_obj_b_locals(pb), xa_obj_b_globals(pb)));
+    }
   } else {
     return xa_obj_elf_emit(bundle);
   }
@@ -3906,6 +3914,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+// effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_obj_finish_isa(auto prep, auto td, auto lib_p, auto pfx, auto minos, auto sdk, auto nursery_bytes, auto check_p, auto shk) {
   const auto isa = xa_tgt_isa(td);
   if (al_equal(isa, "x86-64")) {
@@ -4430,7 +4439,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       return true;
     }
   }();
-  const auto td = al_if(al_is_null(wo), [&]() { return td0; }, [&]() { return xa_append_fast(td0, al_list(wo)); });
+  const auto adbg = al_if((al_truthy(xa_tgt_apple_p(td0)) && (!(al_is_null(al_get(opts, "debug-comp-dir"))))), [&]() { return xa_dwarf_obj_cli_dbg(opts); }, [&]() { return nullptr; });
+  const auto td = [&]() -> AlVal {
+    if (!al_is_null(wo)) {
+      return xa_append_fast(td0, al_list(wo));
+    } else if (!al_is_null(adbg)) {
+      return xa_append_fast(td0, al_list(adbg));
+    } else {
+      return td0;
+    }
+  }();
   const auto lib_p = (!(al_is_null(al_get(opts, "lib"))));
   const auto lib_pfx = al_get(opts, "lib-prefix");
   const auto hdr = al_get(opts, "emit-header");

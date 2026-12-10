@@ -2209,23 +2209,20 @@ xa_dwarf_elf_from_capture(Cap, Dbg, A64) ->
     Dw = xa_dw_debug_sections(
         Ufs,
         xa_dws_label_rows(Tbl, Lo, Hi),
-        case al_truthy(A64) of
-            true -> nil;
-            false ->
-                xa_dwl_cu_params(
-                    Ufs,
-                    Funs,
-                    case (al_len(Cap) > 3) of
-                        true -> al_at(Cap, 3);
-                        false -> nil
-                    end,
-                    Img,
-                    4194304,
-                    #{},
-                    0,
-                    nil
-                )
-        end,
+        xa_dwl_cu_params(
+            Ufs,
+            Funs,
+            case (al_len(Cap) > 3) of
+                true -> al_at(Cap, 3);
+                false -> nil
+            end,
+            Img,
+            4194304,
+            #{},
+            0,
+            nil,
+            A64
+        ),
         al_at(Disp, 1),
         xa_dw_filter_user(Fs, nil, nil),
         (al_at(Disp, 3) ++ ["<alien-runtime>"]),

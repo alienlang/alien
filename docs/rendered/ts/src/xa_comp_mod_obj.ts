@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 189 fns, 0 structs | 16 effectful]
+// [Alien pure view (ts) | 189 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2143,10 +2143,18 @@ export function xaObjA64BuildBundle(ir: unknown, libP: unknown, libPfx: unknown,
 }
 
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
+/** @caps (!fs-ro !try) */
 export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown, checkP: unknown): unknown {
   const bundle = xaObjA64BuildBundle(xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, minos, exps, exts, tgtDesc, nurseryBytes, checkP), libP, libPfx, minos, sdk, exts, tgtDesc);
   if (al_truthy(xaTgtAppleP(tgtDesc))) {
-    return xaObjMachoEmit(bundle);
+    const pb = xaObjPruneBssBundle(bundle);
+    const obj = xaObjMachoEmit(pb);
+    const dbg = nth(8n, tgtDesc);
+    if ((dbg === null)) {
+      return obj;
+    } else {
+      return xaDwarfObjMachoAdd(obj, dbg, cons(xaObjBLocals(pb), xaObjBGlobals(pb)));
+    }
   } else {
     return xaObjElfEmit(bundle);
   }
@@ -2550,6 +2558,7 @@ export function xaObjWasmNosimdCheckCli(): unknown {
 }
 
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
+/** @caps (!fs-ro !try) */
 export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, nurseryBytes: unknown, checkP: unknown, shk: unknown): unknown {
   const isa = xaTgtIsa(td);
   if (al_equal(isa, "x86-64")) {
@@ -2926,7 +2935,12 @@ export function xaCompileAirObjCli(): unknown {
       })()
       : true
   );
-  const td = ((wo === null) ? td0 : xaAppendFast(td0, [wo]));
+  const adbg = (
+    (al_truthy(xaTgtAppleP(td0)) && (!((opts.get("debug-comp-dir") ?? null) === null)))
+      ? xaDwarfObjCliDbg(opts)
+      : null
+  );
+  const td = ((!(wo === null)) ? xaAppendFast(td0, [wo]) : ((!(adbg === null)) ? xaAppendFast(td0, [adbg]) : td0));
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
   const libPfx = (opts.get("lib-prefix") ?? null);
   const hdr = (opts.get("emit-header") ?? null);

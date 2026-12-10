@@ -1088,13 +1088,13 @@
          (no-tc-p (xa-be-a64-fn-no-tc-p air-l-fn))
          (ctx (vec fn-lbl-map data-map loc-map vmap fr ra-res blk-lbl-map bmap use-cnt-m bjoin-m splan-m (car jres) epi-info cmod1 no-tc-p
                    ev-p))
-         (st0 (list nil nil (cdr epi-r)))
+         (st0 (list nil nil (xa-dws-x64-reset (cdr epi-r))))
          (st1 (xa-be-a64-emit-prologue-opts fn-lbl entry-aliases noguard-p fr st0))
          (st2 (xa-be-a64-emit-entry-params air-l-fn ra-res loc-map vmap fr target clo-self-vids st1))
          (st3 (xa-be-a64-lower-blks-loop emit-ord air-l-fn ctx st2))
          (cold (reverse (nth 1 st3)))
          (ir-list (xa-rev-prepend (nth 0 st3) (if ev-p (cons (list 'air-mark 'cold) cold) cold))))
-    (cons ir-list (nth 2 st3))))
+    (cons ir-list (xa-dws-a64-save-map (nth 2 st3) (xa-dws-x64-map st3)))))
 
 ;; Emit one function's lowered AArch64 IR using default switch and bool-join settings.
 (def xa-be-a64-emit-fn-body (air-l-fn ra-res loc-map vmap fr target clo-self-vids fn-lbl-map data-map blk-lbl-map bmap use-cnt-m emit-ord cmod1)
@@ -2281,7 +2281,7 @@
           (xa-air-err (cat "Post-emission A64 IR check failed in "
                         (cat fname (cat ": " (xa-be-a64-join-errs (cdr chk))))))
           (xa-air-ok
-            (xa-be-a64-ev-payload ev-p ir-list new-cmod (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res))
+            (xa-be-a64-ev-payload ev-p (if ev-p ir-list (xa-dws-a64-label ir-list (cdr em) (xa-be-a64-fn-lbl fname fn-lbl-map))) (xa-dws-x64-reset new-cmod) (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res))
               (vec air-l-fn mfn ra-res emit-ord fn-lbl-map (car emr) (car em) vmap loc-map blk-lbl-map
                 (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
                   (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post

@@ -2804,6 +2804,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
         ]),
         xrt_mk_job(sym("temp-cmd"), "tls-layout-sandbox", "", vec![repo, need_cd, "tlschk", xrt_aln_script(repo, "tests/rt3_tls_check.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "dwarf-debuginfo (-g)", "", vec![repo, need_cd, "dwarf", xrt_aln_script(repo, "tests/dwarf_debuginfo_test.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "p3-dwarf-a64-macho (-g)", "", vec![
+            repo,
+            need_cd,
+            "p3dwarf",
+            xrt_aln_script(repo, "tests/compiler/p3_dwarf_a64_macho_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", vec![repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-s2-mmio-test", "", vec![
             repo,

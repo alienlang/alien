@@ -831,14 +831,14 @@ func xaDwcStPairPop(_ sp: Any?, _ fp: Any?, _ sv: Any?, _ n: Any?) -> Any? {
     }
 }
 
-/// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
-/// completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+/// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+/// instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 func xaDwcStepStrong(_ st: Any?, _ pk: Any?, _ a64: Any?) -> Any? {
     let k = xaDwcPkKind(pk)
     let r = xaDwcStepFrame(st, pk, a64)
     if k == 21 {
         return xaDwcStWithCs(r, true)
-    } else if (k == 6 || k == 7 || k == 14 || k == 15 || (k == 2 && xaDwcPkArg(pk) == 5)) {
+    } else if (k == 6 || k == 7 || k == 14 || k == 15 || k == 20 || (k == 2 && xaDwcPkArg(pk) == 5)) {
         return xaDwcStWithCs(r, nil)
     } else {
         return xaDwcStWithCs(r, xaDwcStCsP(st))
@@ -846,7 +846,7 @@ func xaDwcStepStrong(_ st: Any?, _ pk: Any?, _ a64: Any?) -> Any? {
 }
 
 /// Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
-/// overwrites it, so the pair's rule is lost.
+/// overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
 func xaDwcStepFrame(_ st: Any?, _ pk: Any?, _ a64: Any?) -> Any? {
     let a = xaDwcPkArg(pk)
     let sp = xaDwcStSp(st)
@@ -857,7 +857,11 @@ func xaDwcStepFrame(_ st: Any?, _ pk: Any?, _ a64: Any?) -> Any? {
     case 1:
         return xaDwcStPush(sp, fp, sv, a)
     case 21:
-        return xaDwcStPush(sp, fp, sv, a)
+        if a64 != nil {
+            return st
+        } else {
+            return xaDwcStPush(sp, fp, sv, a)
+        }
     case 2:
         return xaDwcStPop(sp, fp, sv, a)
     case 3:
@@ -980,12 +984,15 @@ func xaDwcFnCheckTargets(_ s: Any?, _ i: Any?, _ end: Any?, _ base: Any?, _ tgts
 }
 
 /// Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
-/// `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
-/// file (or a self-call to the next instruction), never a local subroutine.
-func xaDwcEvTarget(_ ev: Any?, _ fnlen: Any?) -> Any? {
+/// `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+/// unrelocated reference to another section or symbol in an object file, never a local subroutine.
+func xaDwcEvTarget(_ ev: Any?, _ fnlen: Any?, _ a64: Any?) -> Any? {
     let k = xaDwcPkKind(ev.1)
-    if (k == 9 || k == 10 || (k == 18 && !(xaDwcPkArg(ev.1) == 0))) {
-        let t2 = (ev.0 + xaDwcPkLen(ev.1)) + xaDwcPkArg(ev.1)
+    let a = xaDwcPkArg(ev.1)
+    if ((k == 9 && !(a64 != nil && a == -4)) ||
+        k == 10 ||
+        (k == 18 && !(a == 0) && !(a64 != nil && a == -4))) {
+        let t2 = (ev.0 + xaDwcPkLen(ev.1)) + a
         if (t2 >= 0 && t2 < fnlen) {
             return t2
         } else {
@@ -997,12 +1004,12 @@ func xaDwcEvTarget(_ ev: Any?, _ fnlen: Any?) -> Any? {
 }
 
 /// Internal targets of the (forward) events, unsorted.
-func xaDwcFnTargets(_ evs: Any?, _ fnlen: Any?, _ acc: Any?) -> Any? {
+func xaDwcFnTargets(_ evs: Any?, _ fnlen: Any?, _ acc: Any?, _ a64: Any?) -> Any? {
     if evs == nil {
         return acc
     } else {
-        let tg = xaDwcEvTarget(evs.0, fnlen)
-        return xaDwcFnTargets(evs.1, fnlen, (tg < 0 ? acc : (tg, acc)))
+        let tg = xaDwcEvTarget(evs.0, fnlen, a64)
+        return xaDwcFnTargets(evs.1, fnlen, (tg < 0 ? acc : (tg, acc)), a64)
     }
 }
 
@@ -1109,7 +1116,7 @@ func xaDwcJoinIn(_ cur: Any?, _ pd: Any?) -> Any? {
 /// this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
 /// (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
 func xaDwcRecordEdge(_ pending: Any?, _ ev: Any?, _ fnlen: Any?, _ p: Any?, _ out: Any?, _ a64: Any?) -> Any? {
-    let tg = xaDwcEvTarget(ev, fnlen)
+    let tg = xaDwcEvTarget(ev, fnlen, a64)
     if tg < 0 {
         return (pending, nil)
     } else {
@@ -1154,7 +1161,7 @@ func xaDwcSpWalk(_ work: Any?, _ all: Any?, _ fnlen: Any?, _ fuel: Any?, _ res: 
         let pk = es.0.1
         let k = xaDwcPkKind(pk)
         let a = xaDwcPkArg(pk)
-        let tg = xaDwcEvTarget(es.0, fnlen)
+        let tg = xaDwcEvTarget(es.0, fnlen, nil)
         let f = fuel - 1
         if (k == 1 || k == 21) {
             return xaDwcSpWalk(((es.1, d + 8), rest), all, fnlen, f, res)
@@ -1359,9 +1366,29 @@ func xaDwcSweepFix(_ pts: Any?, _ evs: Any?, _ pending: Any?, _ fnlen: Any?, _ s
 func xaDwcFnRows(_ s: Any?, _ off: Any?, _ fnlen: Any?, _ seed: Any?, _ a64: Any?) -> Any? {
     let dec = xaDwcFnDecode(s, off, off + fnlen, off, nil, a64)
     let evs0 = reverse(dec.1)
-    let tgts = (dec.0 != nil ? xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, nil)), -1, nil) : nil)
-    let csr = ((a64 != nil || !(dec.0 != nil)) ? nil : xaDwcCsScan(evs0, 0, 0, -1, nil, tgts))
-    let evs = (csr == nil ? evs0 : xaDwcCsMark(evs0, csr.1, nil))
+    let tgts = (dec.0 != nil ? xaDwcDedup(xaDwcIsort(xaDwcFnTargets(evs0, fnlen, nil, a64)), -1, nil) : nil)
+    let csr = ({
+        if !(dec.0 != nil) {
+            return nil
+        } else if a64 != nil {
+            if seed == xaDwcStEntryA64() {
+                return xaDwaCsScan(s, off, fnlen, evs0, tgts)
+            } else {
+                return nil
+            }
+        } else {
+            return xaDwcCsScan(evs0, 0, 0, -1, nil, tgts)
+        }
+    }())
+    let evs = ({
+        if csr == nil {
+            return evs0
+        } else if a64 != nil {
+            return xaDwaCsMark(evs0, csr.1, nil)
+        } else {
+            return xaDwcCsMark(evs0, csr.1, nil)
+        }
+    }())
     if (!(dec.0 != nil) || !(xaDwcFnCheckTargets(s, off, off + fnlen, off, tgts, a64) != nil)) {
         return nil
     } else {

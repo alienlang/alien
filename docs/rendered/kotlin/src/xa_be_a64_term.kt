@@ -3193,7 +3193,7 @@ fun xaBeA64EmitFusedMulAddsub(m: Any?, ctx: Any?, st: Any?): Any? {
 // Per-instruction entry of the block lowering loop: the 3-instruction 64-bit rotate idiom first
 // (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 private fun xaBeA64LowerBlkInstsOp(insts: Any?, i: Any?, n: Any?, bstart: Any?, airFn: Any?, ctx: Any?, st0: Any?, ins: Any?, op0: Any?, c0: Any?): Any? {
-    val st = xaBeA64EvMark(ctx, i, st0)
+    val st = xaBeA64EvMark(ctx, i, xaDwsX64CkptAt(insts, i, st0))
     val rot = if (c0 == 108L && op0.size > 2L && charCodeAt(op0, 2L) == 115L) xaBeA64TryRotate(insts, i, n, airFn, ctx, st) else null
     if (rot == null) {
         return xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0)
@@ -3533,7 +3533,16 @@ fun xaBeA64LowerBlksLoop(ord: Any?, airFn: Any?, ctx: Any?, st: Any?): Any? {
                 }
             }
         }
-        val st2 = xaBeA64EvMark(ctx, ni, xaBeA64LowerBlkInsts(insts, 0L, emitN, bstart, airFn, ctx, st1))
+        val st2 = xaBeA64EvMark(
+            ctx,
+            ni,
+            xaDwsA64CkptEnd(
+                insts,
+                emitN,
+                term,
+                xaBeA64LowerBlkInsts(insts, 0L, emitN, bstart, airFn, ctx, st1)
+            )
+        )
         val st3 = run {
             when {
                 pairp(bfus) -> {

@@ -258,8 +258,9 @@ func xacAirDbgArgs(_ opts: XacOpts, _ spec: String) -> String {
     return sub(full, 0, Int64(full.count) - 1) + " " + spec + ")"
 }
 
-/// Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
-/// was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+/// Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects and Apple Silicon Mach-O
+/// `--out-obj` / `--link-staticlib`), or nil when it can or was not given. A `--debug-prefix-map` needs `-g` and the
+/// form OLD=NEW with a non-empty OLD.
 func xacDebugInfoErr(_ opts: XacOpts) -> Any {
     let badMap = xacDebugBadMap(opts["debug-prefix-map-rev"])
     if (opts["debug-prefix-map-rev"] != nil && opts["debug-info"] == nil) {
@@ -268,8 +269,21 @@ func xacDebugInfoErr(_ opts: XacOpts) -> Any {
         return "--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: " + badMap
     } else if opts["debug-info"] == nil {
         return nil
-    } else if (xacNonX64TargetP(opts) != nil && !(xacA64TargetP(opts) != nil)) {
-        return "-g is not supported for --target " + opts["target"] + " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)"
+    } else if (xacNonX64TargetP(opts) != nil &&
+        !(xacA64TargetP(opts) != nil) &&
+        !(xacAppleTargetP(opts) != nil)) {
+        return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux and Apple Silicon Mach-O only, see docs/DEBUG-INFO.md)"
+    } else if (xacAppleTargetP(opts) != nil &&
+        (opts["link-exe"] != nil || opts["link-shared"] != nil || opts["darwin-tmp-link"] != nil)) {
+        return "-g is not supported with " + ({
+            if opts["link-shared"] != nil {
+                return "--link-shared"
+            } else if opts["link-exe"] != nil {
+                return "--link-exe"
+            } else {
+                return "temporary linking"
+            }
+        }()) + " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)"
     } else if (opts["xao-cache"] != nil || opts["auto-xao"] != nil) {
         return "-g is not supported with --xao-cache or --auto-xao yet"
     } else {

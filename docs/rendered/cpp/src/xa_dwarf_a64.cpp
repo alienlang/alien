@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 10 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 20 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -159,7 +159,22 @@ template <> struct std::hash<AlVal> {
   }
 };
 
+struct AlPair {
+  AlVal head;
+  AlVal tail;
+  template <typename A, typename B>
+  operator std::pair<A, B>() const { return {static_cast<A>(head), static_cast<B>(tail)}; }
+};
+
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
+template <typename... Args> struct al_list_elem { using type = void; };
+template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
+template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed elements build a real vector
+  using E = typename al_list_elem<Args...>::type;
+  if constexpr (std::is_void_v<E>) { ((void)xs, ...); return AlVal{}; }
+  else return std::vector<E>{E(std::forward<Args>(xs))...};
+}
 template <typename T> inline bool al_is_null(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return true; }
@@ -171,6 +186,21 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
+  using R1 = std::decay_t<std::invoke_result_t<F1>>;
+  using R2 = std::decay_t<std::invoke_result_t<F2>>;
+  if constexpr (std::is_same_v<R1, R2>) {
+    return c ? a() : b();
+  } else if constexpr ((std::is_same_v<R1, std::string> && !std::is_same_v<R2, std::nullptr_t> && std::is_convertible_v<R2, std::string_view>) ||
+                       (std::is_same_v<R2, std::string> && !std::is_same_v<R1, std::nullptr_t> && std::is_convertible_v<R1, std::string_view>)) {
+    return c ? std::string(a()) : std::string(b());
+  } else if constexpr (std::is_integral_v<R1> && !std::is_same_v<R1, bool> &&
+                       std::is_integral_v<R2> && !std::is_same_v<R2, bool>) {
+    return c ? static_cast<int64_t>(a()) : static_cast<int64_t>(b());
+  } else {
+    return c ? AlVal(a()) : AlVal(b());
+  }
+}
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
 template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -220,6 +250,41 @@ template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   else if constexpr (std::is_same_v<DA, DB> && requires { a == b; }) return a == b;
   else if constexpr (std::is_same_v<DA, AlVal> || std::is_same_v<DB, AlVal>) return AlVal(a) == AlVal(b);
   else { (void)a; (void)b; return false; }
+}
+template <typename H, typename T> inline auto al_cons(H&& h, const T& t) {
+  using DT = std::decay_t<T>;
+  if constexpr (requires { t.begin(); t.end(); t.size(); typename DT::value_type; requires !std::is_same_v<DT, std::string>; }) {
+    using E = typename DT::value_type;
+    if constexpr (std::is_constructible_v<E, H>) {
+      DT r; r.reserve(t.size() + 1); r.push_back(E(std::forward<H>(h))); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else if constexpr (requires { h.has_value(); *h; requires std::is_constructible_v<E, decltype(*h)>; }) {
+      DT r; r.reserve(t.size() + 1); r.push_back(h.has_value() ? E(*h) : E{}); r.insert(r.end(), t.begin(), t.end()); return r;
+    } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+  } else { return AlPair{AlVal(std::forward<H>(h)), AlVal(t)}; }
+}
+template <typename C> inline auto al_head(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.first;
+  else if constexpr (requires { xs.head; }) return xs.head;
+  else if constexpr (requires { xs.front(); xs.empty(); } && !std::is_same_v<D, std::string>) return xs.empty() ? typename D::value_type{} : static_cast<typename D::value_type>(xs.front());
+  else { (void)xs; return AlVal{}; }
+}
+template <typename C> inline auto al_tail(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.first; xs.second; }) return xs.second;
+  else if constexpr (requires { xs.tail; }) return xs.tail;
+  else if constexpr (requires { xs.begin(); xs.end(); xs.empty(); } && !std::is_same_v<D, std::string>) {
+    if (xs.empty()) return D{};
+    auto it = xs.begin(); ++it;
+    return D(it, xs.end());
+  } else { (void)xs; return AlVal{}; }
+}
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_vec(const T& x) {
   using D = std::decay_t<T>;
@@ -271,6 +336,12 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
     if constexpr (I < std::tuple_size_v<D>) return std::get<I>(c);
     else return AlVal{};
   } else { return al_at(c, static_cast<int64_t>(I)); }
+}
+template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
+template <typename C> inline auto al_reverse(const C& xs) {
+  using D = std::decay_t<C>;
+  if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
+  else return AlVal(xs);
 }
 
 /// The 32-bit word at offset `i` of `s`.
@@ -361,8 +432,21 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   }
 }
 
-/// Classify a load/store word: the frame-record pair forms, any load into x29 (kind 14), any write-back to sp
-/// (kind 13), or nil (plain).
+/// True when load/store word `w` (paired when `pair`) writes back to its base register `Rn` (GPR, FP, or `ldraa!`).
+[[nodiscard]] AlVal xa_dwa_ldst_wb_p(auto w, auto pair) {
+  if (al_truthy(pair)) {
+    return ((!((w & int64_t{25165824}) == int64_t{16777216})) &&
+      (!((w & int64_t{25165824}) == int64_t{0})));
+  } else {
+    return ((((w & int64_t{989855744}) == int64_t{939524096}) &&
+        ((w & int64_t{2097152}) == int64_t{0}) &&
+        ((w & int64_t{1024}) == int64_t{1024})) ||
+      ((w & int64_t{991955968}) == int64_t{941624320}));
+  }
+}
+
+/// Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
+/// write-back to sp (kind 13), or nil (plain).
 [[nodiscard]] AlVal xa_dwa_cls_ldst(auto w) {
   const auto rt = (w & int64_t{31});
   const auto rn = (al_shr(w, int64_t{5}) & int64_t{31});
@@ -384,21 +468,13 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   } else if (al_truthy(pair) && al_truthy(load) && ((rt == int64_t{29}) || (rt2 == int64_t{29}))) {
     return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
   } else if ((!al_truthy(pair)) &&
-    al_truthy(load) &&
     (rt == int64_t{29}) &&
-    ((w & int64_t{1006632960}) == int64_t{939524096})) {
+    ((al_truthy(load) && ((w & int64_t{1006632960}) == int64_t{939524096})) ||
+      ((w & int64_t{991953920}) == int64_t{941622272}))) {
     return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
-  } else if ((rn == int64_t{31}) &&
-    al_truthy(pair) &&
-    (!((w & int64_t{25165824}) == int64_t{16777216})) &&
-    (!((w & int64_t{25165824}) == int64_t{0}))) {
-    return xa_dwc_pk(int64_t{4}, int64_t{13}, int64_t{0});
-  } else if ((rn == int64_t{31}) &&
-    (!al_truthy(pair)) &&
-    ((w & int64_t{1006632960}) == int64_t{939524096}) &&
-    ((w & int64_t{16777216}) == int64_t{0}) &&
-    ((w & int64_t{2097152}) == int64_t{0}) &&
-    ((w & int64_t{1024}) == int64_t{1024})) {
+  } else if ((rn == int64_t{29}) && al_truthy(xa_dwa_ldst_wb_p(w, pair))) {
+    return xa_dwc_pk(int64_t{4}, int64_t{14}, int64_t{0});
+  } else if ((rn == int64_t{31}) && al_truthy(xa_dwa_ldst_wb_p(w, pair))) {
     return xa_dwc_pk(int64_t{4}, int64_t{13}, int64_t{0});
   } else {
     return nullptr;
@@ -445,8 +521,297 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
   }
 }
 
+/// True for an AArch64 callee-saved GPR tracked in `.debug_frame` (x19..x28).
+[[nodiscard]] AlVal xa_dwa_cs_reg_p(auto r) {
+  return ((r >= int64_t{19}) && (r <= int64_t{28}));
+}
+
+/// True when every instruction in `[off, off + end)` leaves x19..x28 untouched and makes no calls (safe for
+/// shrink-wrapped fast paths before `stp x29, x30, [sp, #-N]!`).
+[[nodiscard]] AlVal xa_dwa_pre_clean_p(auto s, auto off, auto i, auto end) {
+  if (i >= end) {
+    return true;
+  } else {
+    const auto eff = xa_dwl_effect_a64(xa_dwa_word(s, al_fx_add(off, i)));
+    const auto k = al_head(eff);
+    if ((k == int64_t{3}) || (k == int64_t{4})) {
+      return nullptr;
+    } else if ((k == int64_t{1}) && (!((al_head(al_tail(eff)) & int64_t{536346624}) == int64_t{0}))) {
+      return nullptr;
+    } else if ((k == int64_t{2}) && al_truthy(xa_dwa_cs_reg_p(al_head(al_tail(eff))))) {
+      return nullptr;
+    } else {
+      return xa_dwa_pre_clean_p(s, off, al_fx_add(i, int64_t{4}), end);
+    }
+  }
+}
+
+/// First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+[[nodiscard]] AlVal xa_dwa_find_stp(auto evs) {
+  if (al_is_null(evs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto pk = al_tail(al_head(evs));
+    return ((xa_dwc_pk_kind(pk) == int64_t{19}) &&
+      (xa_dwc_pk_arg(pk) > int64_t{0}) &&
+      ((xa_dwc_pk_arg(pk) & int64_t{7}) == int64_t{0}));
+  }())) {
+    return al_head(evs);
+  } else {
+    return xa_dwa_find_stp(al_tail(evs));
+  }
+}
+
+/// True when CFA slot `slot` already holds a recorded callee-saved register in `acc`.
+[[nodiscard]] AlVal xa_dwa_cs_slot_used_p(auto acc, auto slot) {
+  if (al_is_null(acc)) {
+    return nullptr;
+  } else if (al_tail(al_head(acc)) == slot) {
+    return true;
+  } else {
+    return xa_dwa_cs_slot_used_p(al_tail(acc), slot);
+  }
+}
+
+/// Record `(r . slot)` into `#(seen acc last-p)` when `r` is an unseen, unmodified x19..x28 register at a positive
+/// 8-aligned slot; returns `'clobber` if the store overwrites an already-recorded save slot.
+[[nodiscard]] AlVal xa_dwa_cs_rec(auto r, auto slot, auto p, auto dirty, auto st) {
+  if (al_eq(st, al_sym("clobber"))) {
+    return al_sym("clobber");
+  } else {
+    const auto seen = al_at_c<0>(st);
+    const auto acc = al_at_c<1>(st);
+    if (al_truthy(xa_dwa_cs_slot_used_p(acc, slot))) {
+      return al_sym("clobber");
+    } else if (al_truthy(xa_dwa_cs_reg_p(r)) &&
+      (slot > int64_t{0}) &&
+      ((slot & int64_t{7}) == int64_t{0}) &&
+      ((seen & al_shl(int64_t{1}, r)) == int64_t{0}) &&
+      ((dirty & al_shl(int64_t{1}, r)) == int64_t{0})) {
+      return std::vector<AlVal>{(seen | al_shl(int64_t{1}, r)), al_cons(al_cons(r, slot), acc), p};
+    } else {
+      return st;
+    }
+  }
+}
+
+/// Try to record callee-saved GPR stores from one non-writeback `[x29]` or `[sp]` GPR store `w` at offset `p`
+/// (including mixed pairs such as `stp x1, x25, [x29, #-48]`), returning updated state, `'clobber`, or nil.
+[[nodiscard]] AlVal xa_dwa_cs_store(auto w, auto p, auto fp_d, auto sp_d, auto dirty, auto st) {
+  const auto rt = (w & int64_t{31});
+  const auto rt2 = (al_shr(w, int64_t{10}) & int64_t{31});
+  if ((fp_d > int64_t{0}) && ((w & int64_t{4290773984LL}) == int64_t{2835350432LL})) {
+    const auto doff = al_fx_mul(int64_t{8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}));
+    return xa_dwa_cs_rec(
+      rt2,
+      al_fx_sub(fp_d, al_fx_add(doff, int64_t{8})),
+      p,
+      dirty,
+      xa_dwa_cs_rec(rt, al_fx_sub(fp_d, doff), p, dirty, st)
+    );
+  } else if ((fp_d > int64_t{0}) && ((w & int64_t{4292874208LL}) == int64_t{4160750496LL})) {
+    return xa_dwa_cs_rec(
+      rt,
+      al_fx_sub(fp_d, xa_dwa_sext((al_shr(w, int64_t{12}) & int64_t{511}), int64_t{9})),
+      p,
+      dirty,
+      st
+    );
+  } else if ((fp_d > int64_t{0}) && ((w & int64_t{4290773984LL}) == int64_t{4177527712LL})) {
+    return xa_dwa_cs_rec(
+      rt,
+      al_fx_sub(fp_d, al_fx_mul(int64_t{8}, (al_shr(w, int64_t{10}) & int64_t{4095}))),
+      p,
+      dirty,
+      st
+    );
+  } else if ((sp_d > int64_t{0}) && ((w & int64_t{4290773984LL}) == int64_t{2835350496LL})) {
+    const auto doff = al_fx_mul(int64_t{8}, xa_dwa_sext((al_shr(w, int64_t{15}) & int64_t{127}), int64_t{7}));
+    return xa_dwa_cs_rec(
+      rt2,
+      al_fx_sub(sp_d, al_fx_add(doff, int64_t{8})),
+      p,
+      dirty,
+      xa_dwa_cs_rec(rt, al_fx_sub(sp_d, doff), p, dirty, st)
+    );
+  } else if ((sp_d > int64_t{0}) && ((w & int64_t{4290773984LL}) == int64_t{4177527776LL})) {
+    return xa_dwa_cs_rec(
+      rt,
+      al_fx_sub(sp_d, al_fx_mul(int64_t{8}, (al_shr(w, int64_t{10}) & int64_t{4095}))),
+      p,
+      dirty,
+      st
+    );
+  } else if ((sp_d > int64_t{0}) && ((w & int64_t{4292874208LL}) == int64_t{4160750560LL})) {
+    return xa_dwa_cs_rec(
+      rt,
+      al_fx_sub(sp_d, xa_dwa_sext((al_shr(w, int64_t{12}) & int64_t{511}), int64_t{9})),
+      p,
+      dirty,
+      st
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
+/// tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
+[[nodiscard]] AlVal xa_dwa_cs_walk(auto s, auto off, auto fnlen, auto p, auto fp_d, auto sp_d, auto tgts, auto left, auto dirty, auto st) {
+  if ((p >= fnlen) || (left <= int64_t{0}) || al_truthy(xa_dwc_cs_target_in_p(tgts, p))) {
+    if (al_is_null(al_at_c<1>(st))) {
+      return nullptr;
+    } else {
+      return al_cons(al_reverse(al_at_c<1>(st)), al_at_c<2>(st));
+    }
+  } else {
+    const auto w = xa_dwa_word(s, al_fx_add(off, p));
+    const auto st1 = xa_dwa_cs_store(w, p, fp_d, sp_d, dirty, st);
+    if (al_eq(st1, al_sym("clobber"))) {
+      return nullptr;
+    } else if (!al_is_null(st1)) {
+      return xa_dwa_cs_walk(
+        s,
+        off,
+        fnlen,
+        al_fx_add(p, int64_t{4}),
+        fp_d,
+        sp_d,
+        tgts,
+        al_fx_sub(left, int64_t{1}),
+        dirty,
+        st1
+      );
+    } else if ((w & int64_t{4286579711LL}) == int64_t{3506439167LL}) {
+      return xa_dwa_cs_walk(
+        s,
+        off,
+        fnlen,
+        al_fx_add(p, int64_t{4}),
+        fp_d,
+        al_if((sp_d < int64_t{0}), [&]() { return int64_t{-1}; }, [&]() { return al_fx_add(sp_d, xa_dwa_addsub_imm(w)); }),
+        tgts,
+        al_fx_sub(left, int64_t{1}),
+        dirty,
+        st
+      );
+    } else if ((w & int64_t{4286579711LL}) == int64_t{2432697343LL}) {
+      const auto imm = xa_dwa_addsub_imm(w);
+      return xa_dwa_cs_walk(
+        s,
+        off,
+        fnlen,
+        al_fx_add(p, int64_t{4}),
+        fp_d,
+        al_if((sp_d < imm), [&]() { return int64_t{-1}; }, [&]() { return al_fx_sub(sp_d, imm); }),
+        tgts,
+        al_fx_sub(left, int64_t{1}),
+        dirty,
+        st
+      );
+    } else if ((w & int64_t{4292871167LL}) == int64_t{3407873023LL}) {
+      return xa_dwa_cs_walk(
+        s,
+        off,
+        fnlen,
+        al_fx_add(p, int64_t{4}),
+        fp_d,
+        int64_t{-1},
+        tgts,
+        al_fx_sub(left, int64_t{1}),
+        dirty,
+        st
+      );
+    } else {
+      const auto pk = xa_dwa_decode(s, al_fx_add(off, p), al_fx_add(off, fnlen));
+      const auto eff = al_if((xa_dwc_pk_kind(pk) == int64_t{0}), [&]() { return xa_dwl_effect_a64(w); }, [&]() { return al_list(int64_t{4}); });
+      const auto ek = al_head(eff);
+      if ((ek == int64_t{0}) || (ek == int64_t{3}) || (ek == int64_t{4})) {
+        if (al_is_null(al_at_c<1>(st))) {
+          return nullptr;
+        } else {
+          return al_cons(al_reverse(al_at_c<1>(st)), al_at_c<2>(st));
+        }
+      } else {
+        const auto wmask = al_if((ek == int64_t{1}), [&]() { return al_head(al_tail(eff)); }, [&]() { return xa_dwl_a64_bit(al_head(al_tail(eff))); });
+        if (!((wmask & int64_t{536870912}) == int64_t{0})) {
+          if (al_is_null(al_at_c<1>(st))) {
+            return nullptr;
+          } else {
+            return al_cons(al_reverse(al_at_c<1>(st)), al_at_c<2>(st));
+          }
+        } else {
+          return xa_dwa_cs_walk(
+            s,
+            off,
+            fnlen,
+            al_fx_add(p, int64_t{4}),
+            fp_d,
+            sp_d,
+            tgts,
+            al_fx_sub(left, int64_t{1}),
+            (dirty | (wmask & int64_t{536346624})),
+            st
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Scan an AArch64 function `[off, off+fnlen)` for prologue callee-saved x19..x28 saves: `(saves . completing-offset)`
+/// or nil when none exist or the prologue is unsafe.
+[[nodiscard]] AlVal xa_dwa_cs_scan(auto s, auto off, auto fnlen, auto evs, auto tgts) {
+  const auto stp = xa_dwa_find_stp(evs);
+  if (al_is_null(stp)) {
+    return nullptr;
+  } else {
+    const auto p0 = al_head(stp);
+    const auto n = xa_dwc_pk_arg(al_tail(stp));
+    if (!(al_truthy(xa_dwa_pre_clean_p(s, off, int64_t{0}, p0)))) {
+      return nullptr;
+    } else {
+      const auto p1 = al_fx_add(p0, int64_t{4});
+      const auto has_fp = ((p1 < fnlen) &&
+        (!(al_truthy(xa_dwc_cs_target_in_p(tgts, p1)))) &&
+        (xa_dwa_word(s, al_fx_add(off, p1)) == int64_t{2432697341LL}));
+      return xa_dwa_cs_walk(
+        s,
+        off,
+        fnlen,
+        al_if(al_truthy(has_fp), [&]() { return al_fx_add(p0, int64_t{8}); }, [&]() { return p1; }),
+        al_if(al_truthy(has_fp), [&]() { return n; }, [&]() { return int64_t{-1}; }),
+        n,
+        tgts,
+        int64_t{48},
+        int64_t{0},
+        std::vector<AlVal>{int64_t{0}, nullptr, int64_t{-1}}
+      );
+    }
+  }
+}
+
+/// Insert the synthetic kind-21 event at offset `p` (completing the AArch64 callee-saved set) in ascending offset order.
+[[nodiscard]] AlVal xa_dwa_cs_mark(auto evs, auto p, auto acc) {
+  if (al_is_null(evs)) {
+    return al_reverse(al_cons(al_cons(p, xa_dwc_pk(int64_t{4}, int64_t{21}, int64_t{0})), acc));
+  } else if (al_head(al_head(evs)) == p) {
+    return xa_dwc_rev_onto(
+      al_cons(al_cons(p, xa_dwc_pk(int64_t{4}, int64_t{21}, int64_t{0})), acc),
+      al_tail(evs)
+    );
+  } else if (al_head(al_head(evs)) > p) {
+    return xa_dwc_rev_onto(
+      al_cons(al_cons(p, xa_dwc_pk(int64_t{4}, int64_t{21}, int64_t{0})), acc),
+      evs
+    );
+  } else {
+    return xa_dwa_cs_mark(al_tail(evs), p, al_cons(al_head(evs), acc));
+  }
+}
+
 /// Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs)` instead, the linker parts having the x86-64 finisher's shape.
+/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
 [[nodiscard]] AlVal xa_dwarf_a64_link(auto cmod, auto code_chunks, auto rt_data, auto udata, auto jit_note_p) {
   if (al_is_null(xa_cmod_xcmdbg(cmod))) {
     return xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p);
@@ -455,20 +820,31 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
       al_sym("xa-dwarf-capture"),
       xa_be_a64_link_runtime_parts(code_chunks, rt_data, udata, jit_note_p),
       xa_cmod_xcmfuns(cmod),
+      [&]() -> AlVal {
+        const auto tt = xa_cmod_typtbl(cmod);
+        if (al_is_pair(tt)) {
+          return al_head(tt);
+        } else {
+          return nullptr;
+        }
+      }(),
     };
   }
 }
 
 /// `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
-/// appends DWARF 4 debug info, AArch64 CFI and a symbol table to the unchanged image (`dbg` as for
-/// `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF as one byte string.
+/// appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a
+/// symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 // effects: (!jit !io !fs-ro !try)
 [[nodiscard]] AlVal xa_compile_air_a64_elf_dbg(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn, auto dbg) {
   const auto cmod0 = xa_be_a64_cmod_with_lse(
     xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
     xa_be_a64_cli_lse_p()
   );
-  const auto cap = xa_be_a64_build_elf_from_cmod(xa_cmod_upd(cmod0, al_sym(":dbg"), true), prof);
+  const auto cap = xa_be_a64_build_elf_from_cmod(
+    xa_cmod_upd(cmod0, al_sym(":dbg"), xa_dws_ctx(al_nth(int64_t{1}, dbg))),
+    prof
+  );
   if (al_is_vec(cap) && al_eq(al_at_c<0>(cap), al_sym("xa-dwarf-capture"))) {
     return xa_dwarf_elf_from_capture(cap, dbg, true);
   } else {
