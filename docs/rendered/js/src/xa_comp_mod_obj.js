@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 194 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 198 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -267,13 +267,22 @@ function xaObjRtRootsFor(cmod, libP, hasFfiP, bcloFlbls) {
   return xaAppendFast(xaObjInitRtRoots(cmod), xaObjRtExtraRoots(libP, hasFfiP, bcloFlbls));
 }
 
+/**
+ * Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
+ * and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
+ */
+// local
+function xaObjRtRootsForOptsQs(cmod, libP, hasFfiP, exactFfiP, f64P, qsP, irRefs, bcloFlbls) {
+  return xaAppendFast(
+    xaObjInitRtRootsQs(cmod, f64P, qsP),
+    xaAppendFast(irRefs, xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls))
+  );
+}
+
 /** Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64). */
 // local
 function xaObjRtRootsForOpts(cmod, libP, hasFfiP, exactFfiP, f64P, irRefs, bcloFlbls) {
-  return xaAppendFast(
-    xaObjInitRtRootsFor(cmod, f64P),
-    xaAppendFast(irRefs, xaObjRtExtraRootsOpts(libP, hasFfiP, exactFfiP, bcloFlbls))
-  );
+  return xaObjRtRootsForOptsQs(cmod, libP, hasFfiP, exactFfiP, f64P, null, irRefs, bcloFlbls);
 }
 
 /**
@@ -402,6 +411,50 @@ function xaObjA64LabelSet(forms, m) {
   } else {
     const f = head(forms);
     return xaObjA64LabelSet(tail(forms), ((pairp(f) && al_eq(head(f), sym("lbl"))) ? mapPut(m, nth(1n, f), true) : m));
+  }
+}
+
+/** Drop `"rt_b_cons"` from a quote root list: static-quote DAGs unpack cons cells in `.bss` via `xa_qs_fix` instead. */
+// local
+function xaObjDropConsRoot(rs, acc) {
+  if ((rs === null)) {
+    return reverse(acc);
+  } else if (al_equal(head(rs), "rt_b_cons")) {
+    return xaObjDropConsRoot(tail(rs), acc);
+  } else {
+    return xaObjDropConsRoot(tail(rs), cons(head(rs), acc));
+  }
+}
+
+/** Partition `(qid . datum)` quotes into `(eager . static)` for lazy static-quote DAG root scanning. */
+// local
+function xaObjSplitQsQuos(quos, eager, static_) {
+  if ((quos === null)) {
+    return cons(eager, static_);
+  } else {
+    const ent = head(quos);
+    if (al_truthy(xaQsStaticP(tail(ent)))) {
+      return xaObjSplitQsQuos(tail(quos), eager, cons(ent, static_));
+    } else {
+      return xaObjSplitQsQuos(tail(quos), cons(ent, eager), static_);
+    }
+  }
+}
+
+/**
+ * Runtime roots `xa_init_program` needs beyond the user module when `qs-p` offloads static pair quotes to the `.bss`
+ * DAG: eager quotes keep all roots while static quotes keep only atom initializers (f64, BigInt, symbol).
+ */
+// local
+function xaObjInitRtRootsQs(cmod, f64P, qsP) {
+  if ((!al_truthy(qsP))) {
+    return xaObjInitRtRootsFor(cmod, f64P);
+  } else {
+    const r0 = ((xaCmodXcmbigord(cmod) === null) ? null : ["rt_cstr_to_num"]);
+    const sp = xaObjSplitQsQuos(xaCmodXcmquos(cmod), null, null);
+    const r1 = xaAirRtScanQuosRoots(head(sp), f64P, r0);
+    const sr = xaObjDropConsRoot(xaAirRtScanQuosRoots(tail(sp), f64P, null), null);
+    return xaAppendFast(sr, r1);
   }
 }
 
@@ -1740,7 +1793,15 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs)))), new Map(), null)
   );
   const ebRoots = ((al_truthy(libP) && al_truthy(xaFfiTgtHasEbHostP(tgtDesc))) ? xaFfiEbRtRoots() : null);
-  const extraRoots = xaAppendFast(ebRoots, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls));
+  const qsP = (
+    (!(tgtDesc === null))
+      ? (al_truthy(xaTgtCoffP(tgtDesc)) ? al_bool((!al_truthy(xaCmodSandboxP(cmod2)))) : null)
+      : null
+  );
+  const extraRoots = xaAppendFast(
+    ebRoots,
+    xaObjRtRootsForOptsQs(cmod2, libP, hasFfi, exactP, true, qsP, irRefs, bcloFlbls)
+  );
   const uRefs0 = (al_truthy(usesJitP) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
   const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
   const objAlts = (

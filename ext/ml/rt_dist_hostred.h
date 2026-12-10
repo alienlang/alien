@@ -137,11 +137,12 @@ static uint32_t rt_hr_cfg_bytes(RtState *st, const RtDistGroup *pg) {
     return g_hrg.env_bytes;
 }
 
-/* Chunk bytes of an S-byte message: S / 8 rounded up to 64 KiB, clamped to [128 KiB, 1 MiB].
- * With RT_HR_DEPTH=16, 2 MiB uses 8 x 256 KiB alternating slot halves [0..7] and [8..15] with zero output-slot wait. */
+/* Chunk bytes of an S-byte message: S / 4 for <= 2 MiB (cuts DMA launch/barrier overhead on B=32/S=128),
+ * S / 8 above 2 MiB, rounded up to 64 KiB and clamped to [64 KiB, 1 MiB]. */
 static size_t rt_hr_chunk(size_t bytes) {
-    size_t min_ch = bytes >= (1u << 20) ? (128u << 10) : RT_HR_MIN_CHUNK;
-    size_t c = ((bytes / 8u) + RT_HR_MIN_CHUNK - 1u) & ~(size_t)(RT_HR_MIN_CHUNK - 1u);
+    size_t div = bytes <= (2u << 20) ? 4u : 8u;
+    size_t min_ch = bytes > (2u << 20) ? (128u << 10) : RT_HR_MIN_CHUNK;
+    size_t c = ((bytes / div) + RT_HR_MIN_CHUNK - 1u) & ~(size_t)(RT_HR_MIN_CHUNK - 1u);
     if (c < min_ch) c = min_ch;
     if (c > RT_HR_MAX_CHUNK) c = RT_HR_MAX_CHUNK;
     return c;
@@ -291,7 +292,7 @@ static bool rt_hr_all_ok(const RtHrChan *c, int W, uint32_t phase) {
     return true;
 }
 
-static void rt_hr_pool_start(void); /* below */
+static void rt_hr_pool_start(int W); /* below */
 
 /* Collective channel setup (first eligible collective, after the agreed schedule exchange). Returns false only when
  * an exchange failed (the communicator is aborted); a local failure marks the channel FAILED on every rank. */
@@ -436,7 +437,7 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     c->cseq = 0;
     for (unsigned j = 0; j < RT_HR_DEPTH; ++j) c->slot_last[j] = c->pend_prev[j] = UINT64_MAX;
     c->state = RT_HR_READY;
-    rt_hr_pool_start(); /* after rt_hr_numa_place: the helpers inherit the GPU-local CPU mask */
+    rt_hr_pool_start(c->W); /* after rt_hr_numa_place: the helpers inherit the GPU-local CPU mask */
     return true;
 }
 
@@ -546,7 +547,7 @@ static void rt_hr_reduce(RtHrChan *c, uint64_t j, bool bf16, float scale, size_t
     }
 }
 
-/* Reduction helpers: ALIEN_ML_DIST_HOSTRED_THREADS (default 3) threads per daemon share each chunk shard with the RPC
+/* Reduction helpers: ALIEN_ML_DIST_HOSTRED_THREADS (default min(7, max(1, nproc/W - 1))) threads per daemon share each chunk shard with the RPC
  * thread. Helpers spin for a short grace window (~3 ms) after a collective before sleeping on the condvar, eliminating
  * per-collective mutex/futex wakeup latency across back-to-back TP prefill collectives. */
 #define RT_HR_MAX_THREADS 15
@@ -624,11 +625,19 @@ static void *rt_hr_worker(void *arg) {
 }
 
 /* Starts the helpers once (best effort: fewer threads only cost speed). */
-static void rt_hr_pool_start(void) {
+static void rt_hr_pool_start(int W) {
     if (g_hrp.started) return;
     g_hrp.started = true;
     const char *v = getenv("ALIEN_ML_DIST_HOSTRED_THREADS");
-    int want = v && *v ? atoi(v) : 3;
+    int def_want = 7;
+    long nproc = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nproc > 0 && W > 0) {
+        long per_rank = nproc / (long)W - 1;
+        if (per_rank < 1) per_rank = 1;
+        if (per_rank > 7) per_rank = 7;
+        def_want = (int)per_rank;
+    }
+    int want = v && *v ? atoi(v) : def_want;
     if (want < 0) want = 0;
     if (want > RT_HR_MAX_THREADS) want = RT_HR_MAX_THREADS;
     for (int i = 0; i < want; ++i) {
@@ -650,7 +659,7 @@ static void rt_hr_pool_active(int on) {
 
 /* rt_hr_reduce over [e0, e1) shared with the helpers (the caller takes part 0, then waits for the others). */
 static void rt_hr_par_reduce(RtHrChan *c, uint64_t j, bool bf16, float scale, size_t e0, size_t e1) {
-    if (g_hrp.n == 0 || e1 - e0 < 20000u) {
+    if (g_hrp.n == 0 || e1 - e0 < 4096u) {
         rt_hr_reduce(c, j, bf16, scale, e0, e1);
         return;
     }
