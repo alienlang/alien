@@ -212,7 +212,7 @@ theorem ctl_seq_frozen_preserved (seq : Int) (h : 1 <= seq /\ seq <= SM_MAX_ID) 
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp [show 1 <= seq from h.1, show seq <= 4503599627370495 from h.2]
 
--- 15. Section 7.4 anchor-copy planner exclusion: writing is permitted ONLY for FREE (0), NEVER MATCH (1) or RESERVED (2)!
+-- 15. Section 7.4 R0 anchor-copy repair exclusion: R0 writes ONLY FREE (0) copies, NEVER MATCH (1) or RESERVED (2).
 theorem ctl_anchor_copy_free_allowed :
     os_boot_sm_sm_ctl_anchor_copy_safe_typed 0 = 1 := by
   unfold os_boot_sm_sm_ctl_anchor_copy_safe_typed

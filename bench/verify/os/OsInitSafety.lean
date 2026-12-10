@@ -40,20 +40,22 @@ private theorem aFxSubInt_eq {a b : Int} (ha : inFix61 a) (hb : inFix61 b) (hd :
     aFxSubInt a b = a - b := by
   unfold aFxSubInt; rw [aFxWrap_of_inFix61 ha, aFxWrap_of_inFix61 hb, aFxWrap_of_inFix61 hd]
 
--- 1. QUARANTINED (4) is strictly absorbing under EVERY non-release event (ev in 1..5)!
+-- 1. QUARANTINED (4) is strictly absorbing under EVERY non-release/non-kfailed Root-16 event (ev in 1..5)!
 theorem init_quarantined_absorbing_without_release (ev r b : Int)
     (he : 1 <= ev /\ ev <= 5) (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) :
     os_boot_sm_sm_init_svc_next_typed 4 ev r b = 4 := by
   unfold os_boot_sm_sm_init_svc_next_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   have h6 : ev ≠ 6 := by omega
-  have hle : ev <= 6 := by omega
-  simp [he.1, hle, hr.1, hr.2, hb.1, hb.2, h6]
+  have h7 : ev ≠ 7 := by omega
+  have hle : ev <= 7 := by omega
+  simp [he.1, hle, hr.1, hr.2, hb.1, hb.2, h6, h7]
 
--- 2. Authorized RELEASE (ev = 6) explicitly exits QUARANTINED (4) back to STOPPED (0).
+-- 2. Authorized RELEASE (ev = 6) exits QUARANTINED (4) -> STOPPED (0); KFAILED (ev = 7) moves any valid state -> FAILED (5).
 theorem init_quarantined_authorized_release (r b : Int)
     (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) :
-    os_boot_sm_sm_init_svc_next_typed 4 6 r b = 0 := by
+    os_boot_sm_sm_init_svc_next_typed 4 6 r b = 0 /\
+    os_boot_sm_sm_init_svc_next_typed 4 7 r b = 5 := by
   unfold os_boot_sm_sm_init_svc_next_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp [hr.1, hr.2, hb.1, hb.2]
@@ -94,13 +96,14 @@ theorem init_crash_with_budget_backoff (st r b : Int)
   have hng : ¬ (r >= b) := by omega
   rcases hst with rfl | rfl <;> simp [hr.1, hr.2, hb.1, hb.2, hng]
 
--- 6. Clean live lifecycle: STOPPED(0)->STARTING(1)->READY(2)->STOPPING(6)->STOPPED(0), plus BACKOFF(3)->STARTING(1).
+-- 6. Clean Root-16 live lifecycle: 0-START(1)->1, 1-READY(2)->2, 2-STOP(5)->6, 6-EXIT(3)->0, 3-TIMER(4)->1, 3-STOP(5)->0.
 theorem init_clean_lifecycle (r b : Int) (hr : 0 <= r /\ r <= 1024) (hb : 0 <= b /\ b <= 1024) :
     os_boot_sm_sm_init_svc_next_typed 0 1 r b = 1 /\
     os_boot_sm_sm_init_svc_next_typed 1 2 r b = 2 /\
-    os_boot_sm_sm_init_svc_next_typed 2 4 r b = 6 /\
-    os_boot_sm_sm_init_svc_next_typed 6 5 r b = 0 /\
-    os_boot_sm_sm_init_svc_next_typed 3 1 r b = 1 := by
+    os_boot_sm_sm_init_svc_next_typed 2 5 r b = 6 /\
+    os_boot_sm_sm_init_svc_next_typed 6 3 r b = 0 /\
+    os_boot_sm_sm_init_svc_next_typed 3 4 r b = 1 /\
+    os_boot_sm_sm_init_svc_next_typed 3 5 r b = 0 := by
   unfold os_boot_sm_sm_init_svc_next_typed
   repeat rw [aFxWrap_of_inFix61 (by unfold inFix61; omega)]
   simp [hr.1, hr.2, hb.1, hb.2]
