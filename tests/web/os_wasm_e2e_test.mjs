@@ -301,6 +301,16 @@ async function testNodeWasmAndCspGate() {
   assert.equal(rstSess.state.capstone.v21.write_ctr, 6, 'browser Reboot OS must preserve TPM NV write_ctr');
   assert.equal(rstSess.state.capstone.v21.sealed_blocks.length, 3, 'browser Reboot OS must preserve sealed_blocks');
   assert.equal(demo.evaluateAoswAudit(rstSess.state).status, 'NOT_BOOTED', 'pre-boot reset must report NOT_BOOTED');
+  // Post-reset pre-boot V2.1 authority gate: while booted=null, all ks-*/neg-* commands must fail closed with 0 NV mutation.
+  for (const preCmd of ['cap ks-mint', 'cap ks-seal leaked.log', 'cap ks-commit leaked.log', 'cap neg-rollback 1', 'cap neg-unseal init']) {
+    const rPre = await demo.stepOsState(sess, rstSess.state, preCmd);
+    assert.equal(rPre.ok, true, `pre-boot '${preCmd}' should return clean shell output`);
+    assert.match(rPre.output, /^ERR_STATE: Capstone not booted/, `pre-boot '${preCmd}' must fail closed`);
+    assert.equal(rPre.state.capstone.booted, null, `pre-boot '${preCmd}' must leave booted=null`);
+    assert.equal(rPre.state.capstone.v21.fresh_gen, 4, `pre-boot '${preCmd}' must not mutate fresh_gen`);
+    assert.equal(rPre.state.capstone.v21.write_ctr, 6, `pre-boot '${preCmd}' must not mutate write_ctr`);
+    assert.equal(rPre.state.capstone.v21.sealed_blocks.length, 3, `pre-boot '${preCmd}' must not mutate sealed_blocks`);
+  }
   assert.equal(demo.evaluateAoswAudit(stSandboxEsc).status, 'FAIL', 'sandbox privilege escalation must report FAIL');
   assert.equal(demo.evaluateAoswAudit(st).status, 'PASS', 'clean S6 state must report PASS');
 
