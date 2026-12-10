@@ -119,10 +119,10 @@ def os_ui_session_sm_os_ui_ssm_host_op_allowed (__xal_var_framed_45_ro : AVal) (
 
 /-- Alien type: (framed_ro : Int) -> (quarantined : Int) -> (lock_state : Int) -> (live_ready : Int) -> Int -/
 def os_ui_session_sm_os_ui_ssm_unlock_begin_ok (__xal_var_framed_45_ro : AVal) (__xal_var_quarantined : AVal) (__xal_var_lock_45_state : AVal) (__xal_var_live_45_ready : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_framed_45_ro) (aGuard (aIn61 __xal_var_quarantined) (aGuard (aIn61 __xal_var_lock_45_state) (aGuard (aIn61 __xal_var_live_45_ready) (aRet61 (if aTruth (if aTruth (aFxEq __xal_var_framed_45_ro (AVal.int 0)) then (if aTruth (aFxEq __xal_var_quarantined (AVal.int 0)) then (if aTruth (aFxEq __xal_var_lock_45_state (AVal.int 2)) then (aFxEq __xal_var_live_45_ready (AVal.int 1)) else AVal.nil) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0)))))))
+  (aGuard (aIn61 __xal_var_framed_45_ro) (aGuard (aIn61 __xal_var_quarantined) (aGuard (aIn61 __xal_var_lock_45_state) (aGuard (aIn61 __xal_var_live_45_ready) (aRet61 (if aTruth (if aTruth (aFxEq __xal_var_framed_45_ro (AVal.int 0)) then (if aTruth (aFxEq __xal_var_quarantined (AVal.int 0)) then (if aTruth (let __xal_or := (aFxEq __xal_var_lock_45_state (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_lock_45_state (AVal.int 2))) then (aFxEq __xal_var_live_45_ready (AVal.int 1)) else AVal.nil) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0)))))))
 
 @[simp] def os_ui_session_sm_os_ui_ssm_unlock_begin_ok_typed (__xal_var_framed_45_ro : Int) (__xal_var_quarantined : Int) (__xal_var_lock_45_state : Int) (__xal_var_live_45_ready : Int) : Int :=
-  (if _h : ((((decide ((aFxWrap __xal_var_framed_45_ro) = (aFxWrap 0))) && (decide ((aFxWrap __xal_var_quarantined) = (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_lock_45_state) = (aFxWrap 2)))) && (decide ((aFxWrap __xal_var_live_45_ready) = (aFxWrap 1)))) then 1 else 0)
+  (if _h : ((((decide ((aFxWrap __xal_var_framed_45_ro) = (aFxWrap 0))) && (decide ((aFxWrap __xal_var_quarantined) = (aFxWrap 0)))) && ((decide ((aFxWrap __xal_var_lock_45_state) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_lock_45_state) = (aFxWrap 2))))) && (decide ((aFxWrap __xal_var_live_45_ready) = (aFxWrap 1)))) then 1 else 0)
 
 /-- Alien type: (verified : Int) -> (sub_id : Int) -> (handoff_sub : Int) -> (auth_gen : Int) -> (handoff_ag : Int) -> Int -/
 def os_ui_session_sm_os_ui_ssm_present_match_p (__xal_var_verified : AVal) (__xal_var_sub_45_id : AVal) (__xal_var_handoff_45_sub : AVal) (__xal_var_auth_45_gen : AVal) (__xal_var_handoff_45_ag : AVal) : AVal :=
@@ -173,14 +173,11 @@ def os_ui_session_sm_os_ui_ssm_sak_barrier_needed (__xal_var_prev_45_lock_45_sta
 @[simp] def os_ui_session_sm_os_ui_ssm_sak_barrier_needed_typed (__xal_var_prev_45_lock_45_state : Int) (__xal_var_cur_45_lock_45_state : Int) : Int :=
   (if _h : ((!(decide ((aFxWrap __xal_var_prev_45_lock_45_state) = (aFxWrap 3)))) && (decide ((aFxWrap __xal_var_cur_45_lock_45_state) = (aFxWrap 3)))) then 1 else 0)
 
-/-- Alien type: (framed_ro : Int) -> Int -/
-def os_ui_session_sm_os_ui_ssm_sak_next_lock (__xal_var_framed_45_ro : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_framed_45_ro) (aRet61 (if aTruth (aFxEq __xal_var_framed_45_ro (AVal.int 0)) then (AVal.int 3) else (AVal.int 3))))
+/-- Alien type: (prev_ls : Int) -> (framed_ro : Int) -> Int -/
+def os_ui_session_sm_os_ui_ssm_sak_next_lock (__xal_var_prev_45_ls : AVal) (__xal_var_framed_45_ro : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_prev_45_ls) (aGuard (aIn61 __xal_var_framed_45_ro) (aRet61 (if aTruth (if aTruth (aFxEq __xal_var_framed_45_ro (AVal.int 1)) then (aFxEq __xal_var_prev_45_ls (AVal.int 2)) else AVal.nil) then (AVal.int 2) else (if aTruth (if aTruth (aFxGe __xal_var_prev_45_ls (AVal.int 1)) then (if aTruth (aFxLe __xal_var_prev_45_ls (AVal.int 4)) then (aFxEq __xal_var_framed_45_ro (AVal.int 0)) else AVal.nil) else AVal.nil) then (AVal.int 3) else (AVal.int 3))))))
 
-def os_ui_session_sm_os_ui_ssm_sak_next_lock_int (__xal_var_framed_45_ro : Int) : Int :=
-  (if (aFxWrap __xal_var_framed_45_ro) = (aFxWrap 0) then 3 else 3)
-
-@[simp] def os_ui_session_sm_os_ui_ssm_sak_next_lock_typed (__xal_var_framed_45_ro : Int) : Int :=
-  (if _h : (aFxWrap __xal_var_framed_45_ro) = (aFxWrap 0) then 3 else 3)
+@[simp] def os_ui_session_sm_os_ui_ssm_sak_next_lock_typed (__xal_var_prev_45_ls : Int) (__xal_var_framed_45_ro : Int) : Int :=
+  (if _h : ((decide ((aFxWrap __xal_var_framed_45_ro) = (aFxWrap 1))) && (decide ((aFxWrap __xal_var_prev_45_ls) = (aFxWrap 2)))) then 2 else (if _h : (((decide ((aFxWrap __xal_var_prev_45_ls) >= (aFxWrap 1))) && (decide ((aFxWrap __xal_var_prev_45_ls) <= (aFxWrap 4)))) && (decide ((aFxWrap __xal_var_framed_45_ro) = (aFxWrap 0)))) then 3 else 3))
 
 end OsUiSessionSmExtracted

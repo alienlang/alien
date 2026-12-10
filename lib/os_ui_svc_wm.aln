@@ -25,16 +25,16 @@
   (export
     handoff-code host-handle-p safe-id-p valid-nonce-p
     jm-i64 jm-str jm-bool clamp-i merge-map str-starts-with-p
-    kst-set kst-with-fs-sync kst-with-sa kst-sa g-set-kst focus-rec
+    kst-set kst-with-fs-sync kst-with-sa kst-sa g-set-kst
     eff-ind g-cam g-mic fenced-p session-unlocked-live-p disarm-ov clear-ov
     indicator-names compose-viewport repaint-fb-now
     mint-demo-roots bind-eps-loop bump-all-app-resets seed-demo-catalog
     ring-put put-host-resp host-json host-err put-app-handle app-err
     frame-resp-map g-with-frame exec-host-desktop-ctrl)
 
-  ;; Encode pending_handoff string into Lean-verified SSM handoff code (0=none, 1=lock, 2=neutral).
+  ;; Encode pending_handoff string into Lean-verified SSM handoff code (0=none, 1=lock, 2=neutral, 3=unknown/fail-closed).
   (def handoff-code ((s str)) -> i64
-    (cond ((equal s "lock") 1) ((equal s "neutral") 2) (t 0)))
+    (cond ((equal s "none") 0) ((equal s "lock") 1) ((equal s "neutral") 2) (t 3)))
 
   ;; Derive an unguessable 52-bit integer from SHA-256(host_token "|" tag "|" seq).
   (def- mac-handle-52 ((tok str) (tag str) (seq i64)) -> i64
@@ -152,7 +152,7 @@
     (put g "svc" (uisvc/os-ui-service-update-kst sv st)))
 
   ;; Build updated KernelFocusRecord pointing to surface (dom, gen, sid, sep).
-  (def focus-rec ((foc0 svc/KernelFocusRecord) (dom i64) (gen i64) (sid i64) (sep i64)) -> svc/KernelFocusRecord
+  (def- focus-rec ((foc0 svc/KernelFocusRecord) (dom i64) (gen i64) (sid i64) (sep i64)) -> svc/KernelFocusRecord
     (svc/make-kernelfocusrecord
       (svc/kernelfocusrecord-display-epoch foc0) (fx+ (svc/kernelfocusrecord-focus-epoch foc0) 1)
       dom gen sid sep (fx+ (svc/kernelfocusrecord-route-ver foc0) 1)

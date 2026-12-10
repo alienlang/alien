@@ -527,18 +527,18 @@ theorem host_op_allowed_unframed_permits_all_valid (op : Int)
 theorem unlock_begin_ok_iff (framed quar lk live : Int)
     (h1 : inFix61 framed) (h2 : inFix61 quar) (h3 : inFix61 lk) (h4 : inFix61 live) :
     os_ui_session_sm_os_ui_ssm_unlock_begin_ok_typed framed quar lk live = 1 <->
-    (framed = 0 /\ quar = 0 /\ lk = 2 /\ live = 1) := by
+    (framed = 0 /\ quar = 0 /\ (lk = 0 \/ lk = 2) /\ live = 1) := by
   unfold os_ui_session_sm_os_ui_ssm_unlock_begin_ok_typed
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, aFxWrap_of_inFix61 h3, aFxWrap_of_inFix61 h4,
       w0, w1, w2, dite_10_eq_1]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
   constructor
   . intro ⟨⟨⟨hf, hq⟩, hl⟩, hlv⟩; exact ⟨hf, hq, hl, hlv⟩
   . intro ⟨hf, hq, hl, hlv⟩; exact ⟨⟨⟨hf, hq⟩, hl⟩, hlv⟩
 
 theorem unlock_begin_refuses_framed_or_quarantined_or_unready (framed quar lk live : Int)
     (h1 : inFix61 framed) (h2 : inFix61 quar) (h3 : inFix61 lk) (h4 : inFix61 live)
-    (hbad : framed ≠ 0 \/ quar ≠ 0 \/ lk ≠ 2 \/ live ≠ 1) :
+    (hbad : framed ≠ 0 \/ quar ≠ 0 \/ (lk ≠ 0 /\ lk ≠ 2) \/ live ≠ 1) :
     os_ui_session_sm_os_ui_ssm_unlock_begin_ok_typed framed quar lk live = 0 := by
   have hiff := unlock_begin_ok_iff framed quar lk live h1 h2 h3 h4
   unfold os_ui_session_sm_os_ui_ssm_unlock_begin_ok_typed at hiff ⊢
@@ -547,7 +547,9 @@ theorem unlock_begin_refuses_framed_or_quarantined_or_unready (framed quar lk li
     rcases hbad with hf | hq | hl | hlv
     . exact absurd hres.1 hf
     . exact absurd hres.2.1 hq
-    . exact absurd hres.2.2.1 hl
+    . rcases hres.2.2.1 with h0 | h2
+      . exact absurd h0 hl.1
+      . exact absurd h2 hl.2
     . exact absurd hres.2.2.2 hlv
   . rfl
 
@@ -778,13 +780,38 @@ theorem sak_barrier_needed_iff (prev cur : Int) (h1 : inFix61 prev) (h2 : inFix6
   rw [aFxWrap_of_inFix61 h1, aFxWrap_of_inFix61 h2, w3, dite_10_eq_1]
   simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq]
 
-theorem sak_next_lock_always_locking (framed : Int) :
-    os_ui_session_sm_os_ui_ssm_sak_next_lock_typed framed = 3 := by
+theorem sak_next_lock_always_locking (prev_ls : Int) :
+    os_ui_session_sm_os_ui_ssm_sak_next_lock_typed prev_ls 0 = 3 := by
   unfold os_ui_session_sm_os_ui_ssm_sak_next_lock_typed
-  split <;> rfl
+  rw [w0, w1]
+  split
+  . rename_i hc; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; omega
+  . split <;> rfl
+
+theorem sak_next_lock_always_fenced (prev_ls framed q : Int) :
+    (os_ui_session_sm_os_ui_ssm_sak_next_lock_typed prev_ls framed = 2 \/
+     os_ui_session_sm_os_ui_ssm_sak_next_lock_typed prev_ls framed = 3) /\
+    os_ui_session_sm_os_ui_ssm_fenced_p_typed framed
+      (os_ui_session_sm_os_ui_ssm_sak_next_lock_typed prev_ls framed) q = 1 := by
+  have h23 : os_ui_session_sm_os_ui_ssm_sak_next_lock_typed prev_ls framed = 2 \/
+             os_ui_session_sm_os_ui_ssm_sak_next_lock_typed prev_ls framed = 3 := by
+    unfold os_ui_session_sm_os_ui_ssm_sak_next_lock_typed
+    split
+    . left; rfl
+    . split <;> (right; rfl)
+  refine ⟨h23, ?_⟩
+  rcases h23 with h2 | h3
+  . rw [h2]; unfold os_ui_session_sm_os_ui_ssm_fenced_p_typed
+    split
+    . rename_i hc; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; rw [w2, w1] at hc; omega
+    . rfl
+  . rw [h3]; unfold os_ui_session_sm_os_ui_ssm_fenced_p_typed
+    split
+    . rename_i hc; simp only [Bool.and_eq_true, decide_eq_true_eq] at hc; rw [w3, w1] at hc; omega
+    . rfl
 
 theorem sak_transition_triggers_barrier_from_unlocked :
-    os_ui_session_sm_os_ui_ssm_sak_barrier_needed_typed 1 (os_ui_session_sm_os_ui_ssm_sak_next_lock_typed 0) = 1 := by
+    os_ui_session_sm_os_ui_ssm_sak_barrier_needed_typed 1 (os_ui_session_sm_os_ui_ssm_sak_next_lock_typed 1 0) = 1 := by
   rfl
 
 -- ===========================================================================
@@ -806,6 +833,7 @@ inductive SessionStep where
   | tick (tokOk reqNow : Int)
   | unlockBegin (liveReady : Int)
   | presentHandoff (ver sub hsub ag hag fcls : Int)
+  | recomposeLockHandoff
   | sakTeardown
 
 def applySessionStep (s : SessionState) : SessionStep -> SessionState
@@ -831,10 +859,13 @@ def applySessionStep (s : SessionState) : SessionStep -> SessionState
       { s with
         lockState := os_ui_session_sm_os_ui_ssm_handoff_next_lock_typed s.lockState lk,
         pendingHandoff := os_ui_session_sm_os_ui_ssm_handoff_next_pending_typed s.pendingHandoff lk }
+  | SessionStep.recomposeLockHandoff =>
+      if os_ui_session_sm_os_ui_ssm_recompose_lock_handoff_ok_typed s.pendingHandoff 1 = 1 then
+        { s with pendingHandoff := 1 }
+      else s
   | SessionStep.sakTeardown =>
       { s with
-        lockState := os_ui_session_sm_os_ui_ssm_sak_next_lock_typed s.framedRo,
-        pendingHandoff := 1,
+        lockState := os_ui_session_sm_os_ui_ssm_sak_next_lock_typed s.lockState s.framedRo,
         camLatched := 0,
         micLatched := 0 }
 
@@ -859,6 +890,9 @@ theorem framed_ro_irreversible_trace (s : SessionState) (tr : List SessionStep)
       dsimp only [applySessionStep]
       split <;> exact hfr
     | presentHandoff _ _ _ _ _ _ => exact hfr
+    | recomposeLockHandoff =>
+      dsimp only [applySessionStep]
+      split <;> exact hfr
     | sakTeardown => exact hfr
 
 def stepInFix61 : SessionStep -> Prop
@@ -905,6 +939,11 @@ theorem clock_monotonic_trace (s : SessionState) (tr : List SessionStep)
     | presentHandoff _ _ _ _ _ _ =>
       dsimp only [applySessionTrace, applySessionStep]
       exact ih _ hcur hrest
+    | recomposeLockHandoff =>
+      dsimp only [applySessionTrace, applySessionStep]
+      split
+      . exact ih _ hcur hrest
+      . exact ih _ hcur hrest
     | sakTeardown =>
       dsimp only [applySessionTrace, applySessionStep]
       exact ih _ hcur hrest
@@ -918,12 +957,13 @@ theorem honest_two_step_unlock_and_sak_teardown :
     let s2 := applySessionStep s1 (SessionStep.unlockBegin 1)
     let s3 := applySessionStep s2 (SessionStep.presentHandoff 1 2 2 2 2 2)
     let s4 := applySessionStep s3 SessionStep.sakTeardown
+    let s5 := applySessionStep s4 SessionStep.recomposeLockHandoff
     s1.lockState = 2 /\ s1.pendingHandoff = 0 /\
     s2.lockState = 4 /\ s2.pendingHandoff = 2 /\
     os_ui_session_sm_os_ui_ssm_unlocked_live_p_typed s3.framedRo s3.lockState s3.quarantined s3.pendingHandoff = 1 /\
     os_ui_session_sm_os_ui_ssm_fenced_p_typed s4.framedRo s4.lockState s4.quarantined = 1 /\
-    s4.camLatched = 0 /\ s4.micLatched = 0 := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+    s4.camLatched = 0 /\ s4.micLatched = 0 /\ s5.pendingHandoff = 1 := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 #print axioms OsUiSessionSmSafety.id_ok_iff
 #print axioms OsUiSessionSmSafety.ts_ok_iff
@@ -975,6 +1015,7 @@ theorem honest_two_step_unlock_and_sak_teardown :
 #print axioms OsUiSessionSmSafety.overlay_action_rejects_mismatched_epoch_or_gen
 #print axioms OsUiSessionSmSafety.sak_barrier_needed_iff
 #print axioms OsUiSessionSmSafety.sak_next_lock_always_locking
+#print axioms OsUiSessionSmSafety.sak_next_lock_always_fenced
 #print axioms OsUiSessionSmSafety.sak_transition_triggers_barrier_from_unlocked
 #print axioms OsUiSessionSmSafety.framed_ro_irreversible_trace
 #print axioms OsUiSessionSmSafety.clock_monotonic_trace
