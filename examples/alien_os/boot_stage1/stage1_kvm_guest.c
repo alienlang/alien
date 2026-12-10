@@ -172,6 +172,8 @@ static uint64_t measure_stack_peak(void) {
 /* Verified Kernel Entry (.kernel.entry pinned at 0x100000): runs strictly AFTER stage1_scrub_and_enter! */
 __attribute__((section(".kernel.entry"), noreturn))
 void kernel_entry(uint64_t handoff_phys, uint64_t secret_phys) {
+    /* Emit kernel-entry marker IMMEDIATELY upon entry so negative tests prove kernel_entry was never reached */
+    k_puts("KERNEL_ENTERED=1 ");
     /* 1. Verify EVERY qword in [S1_SCRUB_BASE, S1_SCRUB_BASE + S1_SCRUB_LEN) (.data/.bss/salt/arena/stack) is 0x00! */
     const volatile uint64_t *sc = (const volatile uint64_t *)(uintptr_t)S1_SCRUB_BASE;
     uint64_t scrub_ok = 1;
@@ -197,9 +199,9 @@ void kernel_entry(uint64_t handoff_phys, uint64_t secret_phys) {
     uint64_t flags = rd_le64(h + 56);
     uint64_t mirror = rd_le64(h + 64);
     uint64_t pcr12_closed = (flags & 1ULL) ? 1ULL : 0ULL;
-    uint64_t all_ok = (scrub_ok && crb_retired && handoff_ok && pcr12_closed && peak_mem >= 65536ULL && peak_mem <= 458752ULL);
+    uint64_t all_ok = (scrub_ok && crb_retired && handoff_ok && pcr12_closed && peak_mem >= 131072ULL && peak_mem <= 458752ULL);
 
-    k_puts(all_ok ? "KERNEL_ENTERED=1 BPK_KVM_STAGE1 status=OK mirror=" : "KERNEL_ENTERED=1 BPK_KVM_STAGE1 status=FAIL mirror=");
+    k_puts(all_ok ? "BPK_KVM_STAGE1 status=OK mirror=" : "BPK_KVM_STAGE1 status=FAIL mirror=");
     k_put_u64(mirror);
     k_puts(" choice=");
     k_put_u64(choice);
