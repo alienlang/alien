@@ -48,8 +48,8 @@ def main() -> int:
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--engines", default="alien_ml,vllm,sglang")
     parser.add_argument("--base-port", type=int, default=31610)
-    parser.add_argument("--alien-tmax", type=int, default=512)
-    parser.add_argument("--alien-chunk", type=int, default=512)
+    parser.add_argument("--alien-tmax", type=int, default=1024)
+    parser.add_argument("--alien-chunk", type=int, default=576)
     parser.add_argument("--alien-mix-budget", type=int, default=64)
     parser.add_argument("--alien-pf-mode", default="wlrpf")
     parser.add_argument("--alien-pf-win", type=int, default=12)
@@ -111,7 +111,7 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
         ]
         if not dense_attn_on:
             cmd.append("--no-dense-prefill")
-        bkts = ",".join(str(b) for b in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512] if b <= args.alien_tmax)
+        bkts = ",".join(str(b) for b in [1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 544, 576, 640, 768, 1024] if b <= args.alien_tmax)
         launch_flags["alien_ml"] = [
             "--max-seqs 64", "--max-ctx 4096", "--nblocks 2048",
             f"--tmax {args.alien_tmax}", f"--chunk {args.alien_chunk}",
@@ -120,9 +120,10 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             "scheduler=adaptive-decode-first-chunked-prefill",
             "prefix-cache=on",
             f"dense_attn_bf16_cache={'on' if dense_attn_on else 'off'}",
-            "moe=direct(T<6)+dstc_tc(T>=6)",
+            "moe=direct_sk4(T<6)+dstc_tc_sk2(T*K<E)+dstc_tc_i512(T*K>=E)",
             f"graphs=bucketed({bkts})",
             "dec-graphs=bucketed(1,2,4,8,12,16,20,24,28,32)",
+            "shm-dma-ar=ext_multi(T>=256)",
             "mb=2(T>=12)", "sharded-argmax=2KiB", "oneshot=1MiB",
         ]
         env = os.environ.copy()
@@ -272,9 +273,9 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             sha[rel] = file_sha256(fp)
 
     prec_str = (
-        "W4A16_GPTQ_sym_g128_MoE_with_BF16_attn_cache (Alien-ML: 4-bit symmetric GPTQ MoE experts "
-        "always in 4-bit + GPU-dequantized BF16 attention weights at T>=32 [3.35 GiB/GPU]; "
-        "vLLM & SGLang: GPTQ-Marlin W4A16); BF16/FP16 activations & KV cache"
+        "W4A16 GPTQ-Int4 MoE experts; BF16 dequantized attention weights at hb>=12 "
+        "(T>=24 incl. C=32 decode) [3.35 GiB/GPU]; vLLM & SGLang: GPTQ-Marlin W4A16; "
+        "BF16/FP16 activations & KV cache"
         if dense_attn_on
         else "W4A16 g128 symmetric GPTQ-INT4 weights (pure 4-bit across all 3 engines), BF16/FP16 activations & KV cache"
     )
@@ -299,6 +300,7 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
                 "sglang_nccl": sgl_ver["nccl"],
             },
             "launch_flags": launch_flags,
+            "sglang_effective_server_args": engine_results.get("sglang", {}).get("sglang_effective_server_args", {}),
             "protocol": {
                 "endpoint": "POST /v1/completions (stream=true, stream_options.include_usage=true, temperature=0, ignore_eos=true for timed workloads; ignore_eos=false for quality check)",
                 "trials": args.trials,
