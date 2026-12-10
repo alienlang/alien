@@ -1904,7 +1904,7 @@
     (let* ((n (len s)) (rem (fx- max-b (strbuf-len sb))) (j (bytes-find-json-special s 0 n)))
       (cond
         ((fx= j n) (if (fx> (fx+ n 2) rem) (sb-cap-err sb) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34)))
-        ((fx< rem 2) (sb-cap-err sb))
+        ((fx> (fx+ j 2) rem) (sb-cap-err sb))
         (t (push-json-esc! s j n (if (fx> j 0) (strbuf-push-slice! (strbuf-push-byte! sb 34) s 0 j) (strbuf-push-byte! sb 34))
                            (fx- rem (fx+ j 1)))))))
 
