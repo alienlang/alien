@@ -221,7 +221,7 @@
        (set-byte s (fx+ ap 15) (pick s2 5)))
       ((or (fx< p 0) (fx> (fx+ p 13) (len s))) (flip-bits s 2 2 (len s) s2))
       ((fx= mode 1) (set-byte s (fx+ p 9) (nth (pick s2 4) (list 0 2 5 6))))
-      ((fx= mode 2) (set-byte s (fx+ p 10) (byte s (fx+ p 10))))
+      ((fx= mode 2) (set-byte s (fx+ p 10) (fxxor (byte s (fx+ p 10)) (fx+ 1 (pick s2 15)))))
       (t (let ((nf (byte s (fx+ p 9))))
            (if (and (fx>= nf 2) (fx<= (fx+ p 16) (len s)))
              (set-byte s (fx+ p 13) (byte s (fx+ p 10)))
@@ -326,23 +326,40 @@
 (def- seed-of ((cv (vec str)) (i i64)) -> str
   (vec-ref cv (fxmod (fx/ i (mutators)) (vec-len cv))))
 
+;; Generates one deterministic non-noop mutant from seed s that is not already in seen-set (for presubmit dedup).
+;; Returns (values mutant-bytes raw-sha256 next-prng-state).
+(def- gen-mutant ((seed str) (k i64) (st i64) (dedup bool) (seen (map str i64)) (attempt i64)) -> (values str str i64)
+  (let* ((s1 (lcg st))
+         (s2 (lcg s1))
+         (m0 (mutate seed k s1))
+         (m (if (fx= attempt 0)
+              m0
+              (let ((base (if (fx> (len m0) 2) m0 seed)))
+                (flip-bits base (fx+ 1 (pick s2 3)) 2 (len base) (lcg s2)))))
+         (h (sha256 m)))
+    (if (and (not (equal m seed)) (or (not dedup) (not (map-has seen h))))
+      (values m h s2)
+      (gen-mutant seed k s2 dedup seen (fx+ attempt 1)))))
+
 ;; Runs mutants i..n-1 over corpus cv, returning (ok err failure-reason set outcomes) and reversed transcript lines.
 (def- run-mutants ((cv (vec str)) (i i64) (n i64) (st i64) (ok i64) (err i64)
-                   (lines (list str)) (seen (list str))) -> (pair (list str) (list str))
+                   (lines (list str)) (seen (list str)) (uniq (map str i64))) -> (pair (list str) (list str))
   (if (fx>= i n)
     (cons (list (str ok) (str err) "" (set-digest seen) (outcome-digest seen)) lines)
-    (let* ((s1 (lcg st))
-           (k (mutator-of i))
-           (m (mutate (seed-of cv i) k s1))
-           (r (jpeg/jpeg-decode-image m))
-           (why (outcome-ok r))
-           (ln (outcome-line i r))
-           (tag (lambda ((o str)) (if (fx< i (mutant-count)) (cons (cat (sub (hex-of (sha256 m) 0 "") 0 16) " " o) seen) seen))))
-      (if (fx> (len why) 0)
-        (cons (list (str ok) (str err) (cat "mutant " (str i) " (seed " (str (base-seed)) ", mutator " (str k) "): " why) "" "") lines)
-        (match r
-          ((res/Ok _) (run-mutants cv (fx+ i 1) n (lcg s1) (fx+ ok 1) err (cons ln lines) (tag "acc")))
-          ((res/Err _) (run-mutants cv (fx+ i 1) n (lcg s1) ok (fx+ err 1) (cons ln lines) (tag "rej"))))))))
+    (let ((k (mutator-of i))
+          (seed (seed-of cv i))
+          (dedup (fx< i (mutant-count))))
+      (bind ((m str) (h str) (ns i64)) (gen-mutant seed k st dedup uniq 0)
+        (let* ((u1 (if dedup (map-put uniq h 1) uniq))
+               (r (jpeg/jpeg-decode-image m))
+               (why (outcome-ok r))
+               (ln (outcome-line i r))
+               (tag (lambda ((o str)) (if dedup (cons (cat (sub (hex-of h 0 "") 0 16) " " o) seen) seen))))
+          (if (fx> (len why) 0)
+            (cons (list (str ok) (str err) (cat "mutant " (str i) " (seed " (str (base-seed)) ", mutator " (str k) "): " why) "" "") lines)
+            (match r
+              ((res/Ok _) (run-mutants cv (fx+ i 1) n ns (fx+ ok 1) err (cons ln lines) (tag "acc") u1))
+              ((res/Err _) (run-mutants cv (fx+ i 1) n ns ok (fx+ err 1) (cons ln lines) (tag "rej") u1)))))))))
 
 ;; SHA-256 (hex) of newline-joined sorted 16-hex input digests.
 (def- set-digest ((pairs (list str))) -> str
@@ -402,7 +419,7 @@
          (sw (check-seeds cv 0)))
     (if (fx> (len sw) 0)
       (cat "FAIL: " sw)
-      (let* ((pr (run-mutants cv 0 n (base-seed) 0 0 nil nil))
+      (let* ((pr (run-mutants cv 0 n (base-seed) 0 0 nil nil (map)))
              (r (car pr)))
         (cond
           ((fx> (len (nth 2 r)) 0) (cat "FAIL: " (nth 2 r)))
@@ -419,15 +436,15 @@
 (def main-full () -> str
   (run-tier 100000))
 
-;; Writes mutants i..n-1 to dir as <i>.jpg for the online libjpeg-turbo C oracle.
-(def- dump-mutants ((cv (vec str)) (dir str) (i i64) (n i64) (st i64)) -> i64 !fs
+;; Writes mutants i..n-1 to dir as <i>.jpg for the online libjpeg-turbo C oracle (exact match with run-mutants).
+(def- dump-mutants ((cv (vec str)) (dir str) (i i64) (n i64) (st i64) (uniq (map str i64))) -> i64 !fs
   (if (fx>= i n)
     n
-    (let ((s1 (lcg st)))
-      (write-file (cat dir "/" (str i) ".jpg") (mutate (seed-of cv i) (mutator-of i) s1))
-      (dump-mutants cv dir (fx+ i 1) n (lcg s1)))))
+    (bind ((m str) (h str) (ns i64)) (gen-mutant (seed-of cv i) (mutator-of i) st (fx< i (mutant-count)) uniq 0)
+      (write-file (cat dir "/" (str i) ".jpg") m)
+      (dump-mutants cv dir (fx+ i 1) n ns (if (fx< i (mutant-count)) (map-put uniq h 1) uniq)))))
 
 ;; Bench entry: dump every presubmit mutant into dir.
 (def dump ((dir str)) -> str !fs
   (let ((cv (seed-corpus)))
-    (cat "dumped " (str (dump-mutants cv dir 0 (mutant-count) (base-seed))) " mutants, seed " (str (base-seed)))))
+    (cat "dumped " (str (dump-mutants cv dir 0 (mutant-count) (base-seed) (map))) " mutants, seed " (str (base-seed)))))

@@ -160,13 +160,54 @@
 (def- iota64-vec ((i i64) (acc (list i64))) -> (vec i64)
   (if (fx>= i 64) (apply vec (reverse acc)) (iota64-vec (fx+ i 1) (cons (fx+ i 1) acc))))
 
-;; Checks every entry k=0..63 of built DQT matches Figure A.6 zigzag index + 1.
-(def- chk-fig-a6 ((dqt i64-vec) (zz i64-vec) (k i64)) -> i64
+;; Independent literal 64-entry ITU-T T.81 Figure A.6 zigzag natural-index + 1 fixture (does NOT call fdct/zz-to-nat-vec).
+(def- fig-a6-plus1 () -> (vec i64)
+  #(1 2 9 17 10 3 4 11
+    18 25 33 26 19 12 5 6
+    13 20 27 34 41 49 42 35
+    28 21 14 7 8 15 22 29
+    36 43 50 57 58 51 44 37
+    30 23 16 24 31 38 45 52
+    59 60 53 46 39 32 40 47
+    54 61 62 55 48 56 63 64))
+
+;; Independent literal 64-entry ITU-T T.81 Annex K.1 luminance Q50 DQT bytes in Figure A.6 zigzag order.
+(def- annex-k1-luma-q50-zz () -> (vec i64)
+  #(16 11 12 14 12 10 16 14
+    13 14 18 17 16 19 24 40
+    26 24 22 22 24 49 35 37
+    29 40 58 51 61 60 57 51
+    56 55 64 72 92 78 64 68
+    87 69 55 56 80 109 81 87
+    95 98 103 104 103 62 77 113
+    121 112 100 120 92 101 103 99))
+
+;; Checks every entry k=0..63 of built DQT matches the independent literal Figure A.6 fixture.
+(def- chk-fig-a6 ((dqt i64-vec) (want (vec i64)) (k i64)) -> i64
   (if (fx>= k 64)
     0
     (progn
-      (chk (fx= (i64-vec-ref dqt k) (fx+ (i64-vec-ref zz k) 1)) (cat "fig A.6 mismatch at k=" (str k)))
-      (chk-fig-a6 dqt zz (fx+ k 1)))))
+      (chk (fx= (i64-vec-ref dqt k) (vec-ref want k)) (cat "fig A.6 mismatch at k=" (str k)))
+      (chk-fig-a6 dqt want (fx+ k 1)))))
+
+;; Finds first DQT (FF DB) marker with table id tq in JPEG bytes s, returning offset of its 64 quant bytes or -1.
+(def- find-dqt-payload ((s str) (p i64) (n i64) (tq i64)) -> i64
+  (if (fx>= (fx+ p 4) n)
+    -1
+    (let ((mk (byte s (fx+ p 1)))
+          (seg-len (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3)))))
+      (cond
+        ((fx= mk 218) -1)
+        ((and (fx= mk 219) (fx>= seg-len 67) (fx= (byte s (fx+ p 4)) tq)) (fx+ p 5))
+        (t (find-dqt-payload s (fx+ p (fx+ 2 seg-len)) n tq))))))
+
+;; Verifies the 64 wire bytes at s[off..off+64) match literal vector want.
+(def- chk-wire-bytes64 ((s str) (off i64) (want (vec i64)) (k i64)) -> i64
+  (if (fx>= k 64)
+    0
+    (progn
+      (chk (fx= (byte s (fx+ off k)) (vec-ref want k)) (cat "wire DQT mismatch at k=" (str k)))
+      (chk-wire-bytes64 s off want (fx+ k 1)))))
 
 ;; Checks jpeg-enc-qscale bounds [1..255] across all base in 1..255 and q in 1..100.
 (def- chk-qscale-grid ((b i64) (q i64)) -> i64
@@ -187,15 +228,19 @@
 (def- is-huff-err ((r (res/Result je/HuffTbl str))) -> bool
   (match r ((res/Err _) t) ((res/Ok _) nil)))
 
-;; Verifies Figure A.6 zigzag, qscale grid, Kraft edge cases, and illegal AC/DC DHT negatives.
+;; Verifies Figure A.6 zigzag (independent literal + live emitted Q50 DQT wire bytes), qscale grid, and DHT negatives.
 (def- test-dqt-and-dht-negatives () -> i64
   (let* ((base (iota64-vec 0 nil))
          (dqt (je/jpeg-enc-build-dqt base 50))
-         (zz (fdct/zz-to-nat-vec))
+         (q50-jpg (match (je/jpeg-encode-opts (make-grad-img 16 16 3) (je/jpeg-enc-opts 50 'y420 nil 0 65536))
+                    ((res/Ok s) s) ((res/Err e) (error e))))
+         (dqt-off (find-dqt-payload q50-jpg 2 (len q50-jpg) 0))
          (b-ok (v->i64 #(0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
          (b-2 (v->i64 #(0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
          (b-full (v->i64 #(0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17)))
-    (chk-fig-a6 dqt zz 0)
+    (chk-fig-a6 dqt (fig-a6-plus1) 0)
+    (chk (fx> dqt-off 0) "Q50 DQT tq=0 marker present")
+    (chk-wire-bytes64 q50-jpg dqt-off (annex-k1-luma-q50-zz) 0)
     (chk-qscale-grid 1 1)
     ;; P14 Kraft postcondition negatives
     (chk (not (eg/jpeg-enc-huff-kraft-ok 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "kraft sum=0")
@@ -233,7 +278,33 @@
     ((fx>= g 256) (chk-ycc-rg (fx+ r 1) 0))
     (t (progn (chk-ycc-b r g 0) (chk-ycc-rg r (fx+ g 1))))))
 
-;; Runs the exhaustive 256^3 rgb_ycc_convert test and corner value checks.
+;; Copies a boxed integer vector of bytes into a u8-vec.
+(def- v->u8 ((src (vec i64)) (v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (v->u8 src (u8-vec-set v i (vec-ref src i)) (fx+ i 1) n)))
+
+;; Checks strip YCbCr output at x=0..15 against scalar rgb_ycc_convert with edge clamping at x >= 10.
+(def- chk-strip-ycc-loop ((src u8-vec) (out u8-vec) (x i64)) -> i64
+  (if (fx>= x 16)
+    0
+    (let* ((sx (if (fx< x 10) x 9))
+           (r (u8-vec-ref src (fx* sx 3)))
+           (g (u8-vec-ref src (fx+ (fx* sx 3) 1)))
+           (b (u8-vec-ref src (fx+ (fx* sx 3) 2))))
+      (chk (fx= (u8-vec-ref out x) (fdct/rgb-to-y r g b)) (cat "strip Y mismatch x=" (str x)))
+      (chk (fx= (u8-vec-ref out (fx+ 16 x)) (fdct/rgb-to-cb r g b)) (cat "strip Cb mismatch x=" (str x)))
+      (chk (fx= (u8-vec-ref out (fx+ 32 x)) (fdct/rgb-to-cr r g b)) (cat "strip Cr mismatch x=" (str x)))
+      (chk-strip-ycc-loop src out (fx+ x 1)))))
+
+;; Verifies production fdct/rgb-row-to-ycc! strip kernel against scalar rgb_ycc_convert across 10 boundary RGB triples
+;; plus edge replication out to pad-w=16.
+(def- test-strip-ycc-parity () -> i64
+  (let* ((triples #(0 0 0  255 0 0  0 255 0  0 0 255  255 255 0
+                    0 255 255  255 0 255  255 255 255  128 128 128  220 20 180))
+         (src (v->u8 triples (u8-vec-make 30 0) 0 30))
+         (out (fdct/rgb-row-to-ycc! src 0 10 16 (u8-vec-make 48 0) 0 16 32)))
+    (chk-strip-ycc-loop src out 0)))
+
+;; Runs the exhaustive 256^3 rgb_ycc_convert test, corner value checks, and production strip YCbCr parity.
 (def- test-exhaustive-ycc () -> i64
   (chk (and (fx= (fdct/rgb-to-y 0 0 0) 0) (fx= (fdct/rgb-to-cb 0 0 0) 128) (fx= (fdct/rgb-to-cr 0 0 0) 128)) "ycc black")
   (chk (and (fx= (fdct/rgb-to-y 255 255 255) 255) (fx= (fdct/rgb-to-cb 255 255 255) 128)
@@ -242,6 +313,7 @@
   (chk (fx= (fdct/rgb-to-cr 255 0 0) 255) "ycc pure red Cr=255")
   (chk (fx= (fdct/rgb-to-cb 255 255 0) 0) "ycc yellow Cb=0")
   (chk (fx= (fdct/rgb-to-cr 0 255 255) 0) "ycc cyan Cr=0")
+  (test-strip-ycc-parity)
   (chk-ycc-rg 0 0))
 
 ;; ---------------------------------------------------------------------------
@@ -506,6 +578,78 @@
       (chk-rt-one w h 3 'y444 t)
       (test-boundary-dims (cdr dims)))))
 
+;; Copies n bytes from string s[base..] into i64-vec dst[di..].
+(def- str-bytes->i64 ((s str) (base i64) (dst !i64-vec) (di i64) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) dst (str-bytes->i64 s base (i64-vec-set dst (fx+ di i) (byte s (fx+ base i))) di (fx+ i 1) n)))
+
+;; Sums i64-vec entries v[i..16].
+(def- sum-bits-16 ((v i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx> i 16) acc (sum-bits-16 v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+;; Verifies canonical codes for bit-length bl against hv/codes/lens.
+(def- chk-canon-len ((hv i64-vec) (codes i64-vec) (lens i64-vec) (bl i64) (maxc i64) (j i64) (cnt i64) (c i64) (vi i64)) -> i64
+  (if (fx>= j cnt)
+    0
+    (let ((sv (i64-vec-ref hv vi)))
+      (chk (fx< c maxc) "wire DHT codeword < all-1s")
+      (chk (fx= (i64-vec-ref codes sv) c) "wire DHT canonical code match")
+      (chk (fx= (i64-vec-ref lens sv) bl) "wire DHT canonical len match")
+      (chk-canon-len hv codes lens bl maxc (fx+ j 1) cnt (fx+ c 1) (fx+ vi 1)))))
+
+;; Walks bit lengths 1..16 independently verifying canonical codes derived from serialized BITS/HUFFVAL.
+(def- chk-canon-all ((bits i64-vec) (hv i64-vec) (codes i64-vec) (lens i64-vec) (bl i64) (code i64) (vi i64) (nv i64)) -> i64
+  (if (fx> bl 16)
+    (chk (fx= vi nv) "wire DHT consumed all HUFFVAL")
+    (let ((cnt (i64-vec-ref bits bl)))
+      (chk-canon-len hv codes lens bl (fx- (fxshl 1 bl) 1) 0 cnt code vi)
+      (chk-canon-all bits hv codes lens (fx+ bl 1) (fxshl (fx+ code cnt) 1) (fx+ vi cnt) nv))))
+
+;; Parses one DHT segment at s[off..], runs jpeg-enc-validate-dht on the serialized BITS/HUFFVAL, and independently
+;; verifies canonical codewords match byte-for-byte with zero all-1s codewords.
+(def- chk-wire-dht-canon ((s str) (off i64) (is-ac bool)) -> i64
+  (let* ((bits (str-bytes->i64 s (fx+ off 5) (i64-vec-make 17 0) 1 0 16))
+         (nv (sum-bits-16 bits 1 0))
+         (hv (str-bytes->i64 s (fx+ off 21) (i64-vec-make nv 0) 0 0 nv))
+         (ht (match (je/jpeg-enc-validate-dht bits hv is-ac)
+               ((res/Ok t1) t1) ((res/Err e) (error (cat "wire DHT validate failed: " e))))))
+    (chk-canon-all bits hv (je/hufftbl-codes ht) (je/hufftbl-lens ht) 1 0 0 nv)))
+
+;; Walks all DHT segments before SOS, verifying canonical code derivation from serialized BITS/HUFFVAL.
+(def- chk-all-wire-dhts ((s str) (p i64) (n i64) (seen i64)) -> i64
+  (let ((mk (byte s (fx+ p 1)))
+        (seg-len (be16 s (fx+ p 2))))
+    (cond
+      ((fx= mk 218) (chk (fx= seen 4) "expected 4 wire DHTs for RGB"))
+      ((fx= mk 196)
+       (let ((id (byte s (fx+ p 4))))
+         (chk-wire-dht-canon s p (fx>= id 16))
+         (chk-all-wire-dhts s (fx+ p (fx+ 2 seg-len)) n (fx+ seen 1))))
+      (t (chk-all-wire-dhts s (fx+ p (fx+ 2 seg-len)) n seen)))))
+
+;; Builds the 32x24 alternating (128,128,128) / (220,20,180) RGB8 buffer for partial-bottom 4:2:0 parity.
+(def- fill-alt-32x24 ((v !u8-vec) (y i64) (x i64)) -> u8-vec
+  (cond
+    ((fx>= y 24) v)
+    ((fx>= x 32) (fill-alt-32x24 v (fx+ y 1) 0))
+    (t (let* ((i (fx* (fx+ (fx* y 32) x) 3))
+              (ev (fx= (fxand y 1) 0))
+              ((v1 !u8-vec) (u8-vec-set v i (if ev 128 220)))
+              ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) (if ev 128 20))))
+         (fill-alt-32x24 (u8-vec-set v2 (fx+ i 2) (if ev 128 180)) y (fx+ x 1))))))
+
+;; Verifies wire DHT canonical codes and exact partial-bottom 4:2:0 padding matching libjpeg-turbo 3.1.0 (330 B).
+(def- test-wire-dht-and-partial-bottom () -> i64
+  (let* ((im (match (img/image-make 32 24 3 8 (fill-alt-32x24 (u8-vec-make 2304 0) 0 0))
+               ((res/Ok x) x) ((res/Err e) (error e))))
+         (j-opt (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 t 0 65536))
+                  ((res/Ok s) s) ((res/Err e) (error e))))
+         (j-fast (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536))
+                   ((res/Ok s) s) ((res/Err e) (error e)))))
+    (chk (fx= (len j-opt) 330) (cat "32x24 alternating Q75 opt 4:2:0 must match libjpeg-turbo 330 B, got " (str (len j-opt))))
+    (chk-all-wire-dhts j-opt 2 (len j-opt) 0)
+    (chk-all-wire-dhts j-fast 2 (len j-fast) 0)
+    0))
+
 ;; Main entrypoint: runs all JPEG encoder tests and prints MEDIA_JPEG_ENC_OK.
 (def main () -> str
   (test-opts-api)
@@ -514,6 +658,7 @@
   (test-dqt-and-dht-negatives)
   (test-exhaustive-ycc)
   (test-restart-contracts)
+  (test-wire-dht-and-partial-bottom)
   (test-boundary-dims (list (cons 1 1) (cons 7 5) (cons 8 8) (cons 9 7) (cons 15 15) (cons 16 16)
                             (cons 17 13) (cons 31 19) (cons 63 65) (cons 64 64) (cons 65 63) (cons 127 95)))
   "MEDIA_JPEG_ENC_OK")
