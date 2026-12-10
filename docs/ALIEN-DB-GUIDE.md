@@ -1455,7 +1455,7 @@ Measured with `bench/db/bench_jsonb_expr.aln` vs `bench/db/bench_jsonb_expr_sqli
 
 ### `ALNR` v1 RPC vs PostgreSQL 17.2 (TPCB, 1-RTT & 6-RTT)
 
-Measured with `bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.py` ([`results_alnr_vs_pg17.json`](../bench/db/results_alnr_vs_pg17.json)):
+Measured with `bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.aln` ([`results_alnr_vs_pg17.json`](../bench/db/results_alnr_vs_pg17.json)):
 - **Workload & verification:** pgbench-style transaction (account, teller, branch updates + history insert) over loopback TCP on `100,000` accounts (`1,000` txns/client, x86-64, `btrfs`, 4 `ALNR` workers), verifying row counts and balance sums after every trial in rotating arm order.
 - **Three arms & durability modes:** AlienDB `ALNR` v1 (1-RTT binary RPC), PostgreSQL 17.2 1-RTT PL/pgSQL, and PostgreSQL 17.2 6-RTT `pgbench` SQL. `fsync` compares `fdatasync` per group vs `synchronous_commit=on`; `async` compares OS append + periodic `fdatasync` vs `synchronous_commit=off` (median TPS of 3 trials, 72 verified trials + 12 extra-arm trials).
 
