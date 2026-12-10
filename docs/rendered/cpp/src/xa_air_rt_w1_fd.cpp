@@ -2614,8 +2614,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
-/// bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+/// Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+/// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+/// rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 [[nodiscard]] AlVal xa_air_rt_w1f_media_hw_flags_routine() {
   return sexp(
     al_sym("routine"),
@@ -2626,7 +2627,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     sexp(al_sym("attrs"), al_sym("noguard")),
     sexp(
       al_sym("impl"),
-      sexp(al_sym("wasm32"), sexp(al_sym("ret"), int64_t{1})),
+      sexp(
+        al_sym("wasm32"),
+        sexp(al_sym("ret"), sexp(al_sym("call"), "rt_media_hw_probe", int64_t{0}))
+      ),
       sexp(al_sym("windows"), sexp(al_sym("ret"), int64_t{1})),
       sexp(
         al_sym("apple"),
@@ -6855,7 +6859,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
               sexp(sexp(al_sym("done"), al_sym("i64"), int64_t{0})),
               sexp(
                 al_sym("impl"),
-                sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+                sexp(
+                  al_sym("wasm32"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(
+                      al_sym("and"),
+                      sexp(al_sym(">="), al_sym("cnt"), int64_t{16}),
+                      sexp(
+                        al_sym("!="),
+                        sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{1}),
+                        int64_t{0}
+                      )
+                    ),
+                    sexp(
+                      al_sym("progn"),
+                      sexp(al_sym("set!"), al_sym("done"), sexp(al_sym("and"), al_sym("cnt"), int64_t{-16})),
+                      sexp(
+                        al_sym("call"),
+                        "rt_r4_byte_op_hw",
+                        al_sym("op"),
+                        al_sym("dp"),
+                        al_sym("ap"),
+                        al_sym("bp"),
+                        al_sym("done"),
+                        int64_t{1}
+                      )
+                    )
+                  )
+                ),
                 sexp(al_sym("windows"), sexp(al_sym("progn"))),
                 sexp(
                   al_sym("aarch64"),
@@ -7778,7 +7810,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
           ),
           sexp(
             al_sym("impl"),
-            sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+            sexp(
+              al_sym("wasm32"),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym(">="), al_sym("cnt"), int64_t{4}),
+                  sexp(
+                    al_sym("!="),
+                    sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{1}),
+                    int64_t{0}
+                  )
+                ),
+                sexp(
+                  al_sym("progn"),
+                  sexp(al_sym("set!"), al_sym("done"), sexp(al_sym("and"), al_sym("cnt"), int64_t{-4})),
+                  sexp(
+                    al_sym("call"),
+                    "rt_r4_swizzle4_hw",
+                    al_sym("dp"),
+                    al_sym("sp"),
+                    al_sym("perm"),
+                    al_sym("done"),
+                    int64_t{1}
+                  )
+                )
+              )
+            ),
             sexp(al_sym("windows"), sexp(al_sym("progn"))),
             sexp(
               al_sym("aarch64"),
@@ -8260,7 +8319,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
           ),
           sexp(
             al_sym("impl"),
-            sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+            sexp(
+              al_sym("wasm32"),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym(">="), al_sym("cnt"), int64_t{16}),
+                  sexp(
+                    al_sym("!="),
+                    sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{1}),
+                    int64_t{0}
+                  )
+                ),
+                sexp(
+                  al_sym("progn"),
+                  sexp(al_sym("set!"), al_sym("done"), sexp(al_sym("and"), al_sym("cnt"), int64_t{-16})),
+                  sexp(
+                    al_sym("call"),
+                    "rt_r4_deinterleave_hw",
+                    al_sym("dp"),
+                    al_sym("dstr"),
+                    al_sym("sp"),
+                    al_sym("ch"),
+                    al_sym("done"),
+                    int64_t{1}
+                  )
+                )
+              )
+            ),
             sexp(al_sym("windows"), sexp(al_sym("progn"))),
             sexp(
               al_sym("aarch64"),
@@ -8614,7 +8701,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
           ),
           sexp(
             al_sym("impl"),
-            sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+            sexp(
+              al_sym("wasm32"),
+              sexp(
+                al_sym("if"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym(">="), al_sym("cnt"), int64_t{16}),
+                  sexp(
+                    al_sym("!="),
+                    sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{1}),
+                    int64_t{0}
+                  )
+                ),
+                sexp(
+                  al_sym("progn"),
+                  sexp(al_sym("set!"), al_sym("done"), sexp(al_sym("and"), al_sym("cnt"), int64_t{-16})),
+                  sexp(
+                    al_sym("call"),
+                    "rt_r4_interleave_hw",
+                    al_sym("dp"),
+                    al_sym("sp"),
+                    al_sym("sstr"),
+                    al_sym("ch"),
+                    al_sym("done"),
+                    int64_t{1}
+                  )
+                )
+              )
+            ),
             sexp(al_sym("windows"), sexp(al_sym("progn"))),
             sexp(
               al_sym("aarch64"),
@@ -9526,7 +9641,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             sexp(
               al_sym("impl"),
-              sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+              sexp(
+                al_sym("wasm32"),
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym(">="), al_sym("hw_done"), int64_t{16}),
+                    sexp(
+                      al_sym("!="),
+                      sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{1}),
+                      int64_t{0}
+                    )
+                  ),
+                  sexp(
+                    al_sym("progn"),
+                    sexp(al_sym("set!"), al_sym("done"), al_sym("hw_done")),
+                    sexp(
+                      al_sym("call"),
+                      "rt_r4_macc_u8_hw",
+                      al_sym("dp"),
+                      al_sym("ptrs"),
+                      al_sym("p2"),
+                      al_sym("done"),
+                      int64_t{1}
+                    )
+                  )
+                )
+              ),
               sexp(al_sym("windows"), sexp(al_sym("progn"))),
               sexp(
                 al_sym("aarch64"),
@@ -10415,7 +10557,35 @@ template <typename C> inline auto al_reverse(const C& xs) {
             ),
             sexp(
               al_sym("impl"),
-              sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+              sexp(
+                al_sym("wasm32"),
+                sexp(
+                  al_sym("if"),
+                  sexp(
+                    al_sym("and"),
+                    sexp(al_sym("=="), al_sym("ch"), int64_t{4}),
+                    sexp(
+                      al_sym("!="),
+                      sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{1}),
+                      int64_t{0}
+                    )
+                  ),
+                  sexp(
+                    al_sym("progn"),
+                    sexp(
+                      al_sym("call"),
+                      "rt_r4_resample_h_hw",
+                      al_sym("dp"),
+                      al_sym("sp"),
+                      al_sym("ip2"),
+                      al_sym("wp2"),
+                      al_sym("op2"),
+                      al_sym("pp2")
+                    ),
+                    sexp(al_sym("set!"), al_sym("ran_hw"), int64_t{1})
+                  )
+                )
+              ),
               sexp(al_sym("windows"), sexp(al_sym("progn"))),
               sexp(
                 al_sym("portable"),
@@ -11396,7 +11566,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
               ),
               sexp(
                 al_sym("impl"),
-                sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+                sexp(
+                  al_sym("wasm32"),
+                  sexp(
+                    al_sym("if"),
+                    sexp(
+                      al_sym("and"),
+                      sexp(al_sym(">="), al_sym("re"), int64_t{4}),
+                      sexp(
+                        al_sym("!="),
+                        sexp(al_sym("and"), sexp(al_sym("call"), "rt_w1f_media_hw_flags"), int64_t{1}),
+                        int64_t{0}
+                      )
+                    ),
+                    sexp(al_sym("set!"), al_sym("use_hw"), int64_t{1})
+                  )
+                ),
                 sexp(al_sym("windows"), sexp(al_sym("progn"))),
                 sexp(
                   al_sym("portable"),

@@ -1341,8 +1341,9 @@ fun xaAirRtW1fAdler32HwRoutine(): Any? {
     )
 }
 
-// Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
-// bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+// Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+// rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 fun xaAirRtW1fMediaHwFlagsRoutine(): Any? {
     return listOf(
         "routine",
@@ -1353,7 +1354,7 @@ fun xaAirRtW1fMediaHwFlagsRoutine(): Any? {
         listOf("attrs", "noguard"),
         listOf(
             "impl",
-            listOf("wasm32", listOf("ret", 1L)),
+            listOf("wasm32", listOf("ret", listOf("call", "rt_media_hw_probe", 0L))),
             listOf("windows", listOf("ret", 1L)),
             listOf("apple", listOf("ret", listOf("if", listOf("==", listOf("arch-id"), 1L), 7L, 1L))),
             listOf(
@@ -3710,7 +3711,22 @@ private fun xaAirRtW1fU8ByteOpRoutine(): Any? {
                             listOf(listOf("done", "i64", 0L)),
                             listOf(
                                 "impl",
-                                listOf("wasm32", listOf("progn")),
+                                listOf(
+                                    "wasm32",
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf(">=", "cnt", 16L),
+                                            listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 1L), 0L)
+                                        ),
+                                        listOf(
+                                            "progn",
+                                            listOf("set!", "done", listOf("and", "cnt", -16L)),
+                                            listOf("call", "rt_r4_byte_op_hw", "op", "dp", "ap", "bp", "done", 1L)
+                                        )
+                                    )
+                                ),
                                 listOf("windows", listOf("progn")),
                                 listOf(
                                     "aarch64",
@@ -4261,7 +4277,22 @@ private fun xaAirRtW1fU8Swizzle4Routine(): Any? {
                     ),
                     listOf(
                         "impl",
-                        listOf("wasm32", listOf("progn")),
+                        listOf(
+                            "wasm32",
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf(">=", "cnt", 4L),
+                                    listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 1L), 0L)
+                                ),
+                                listOf(
+                                    "progn",
+                                    listOf("set!", "done", listOf("and", "cnt", -4L)),
+                                    listOf("call", "rt_r4_swizzle4_hw", "dp", "sp", "perm", "done", 1L)
+                                )
+                            )
+                        ),
                         listOf("windows", listOf("progn")),
                         listOf(
                             "aarch64",
@@ -4588,7 +4619,22 @@ private fun xaAirRtW1fU8DeinterleaveRoutine(): Any? {
                     ),
                     listOf(
                         "impl",
-                        listOf("wasm32", listOf("progn")),
+                        listOf(
+                            "wasm32",
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf(">=", "cnt", 16L),
+                                    listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 1L), 0L)
+                                ),
+                                listOf(
+                                    "progn",
+                                    listOf("set!", "done", listOf("and", "cnt", -16L)),
+                                    listOf("call", "rt_r4_deinterleave_hw", "dp", "dstr", "sp", "ch", "done", 1L)
+                                )
+                            )
+                        ),
                         listOf("windows", listOf("progn")),
                         listOf(
                             "aarch64",
@@ -4819,7 +4865,22 @@ private fun xaAirRtW1fU8InterleaveRoutine(): Any? {
                     ),
                     listOf(
                         "impl",
-                        listOf("wasm32", listOf("progn")),
+                        listOf(
+                            "wasm32",
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf(">=", "cnt", 16L),
+                                    listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 1L), 0L)
+                                ),
+                                listOf(
+                                    "progn",
+                                    listOf("set!", "done", listOf("and", "cnt", -16L)),
+                                    listOf("call", "rt_r4_interleave_hw", "dp", "sp", "sstr", "ch", "done", 1L)
+                                )
+                            )
+                        ),
                         listOf("windows", listOf("progn")),
                         listOf(
                             "aarch64",
@@ -5366,7 +5427,22 @@ private fun xaAirRtW1fU8MaccRoutine(): Any? {
                         ),
                         listOf(
                             "impl",
-                            listOf("wasm32", listOf("progn")),
+                            listOf(
+                                "wasm32",
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "and",
+                                        listOf(">=", "hw_done", 16L),
+                                        listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 1L), 0L)
+                                    ),
+                                    listOf(
+                                        "progn",
+                                        listOf("set!", "done", "hw_done"),
+                                        listOf("call", "rt_r4_macc_u8_hw", "dp", "ptrs", "p2", "done", 1L)
+                                    )
+                                )
+                            ),
                             listOf("windows", listOf("progn")),
                             listOf(
                                 "aarch64",
@@ -5868,7 +5944,22 @@ private fun xaAirRtW1fResampleHRoutine(): Any? {
                         ),
                         listOf(
                             "impl",
-                            listOf("wasm32", listOf("progn")),
+                            listOf(
+                                "wasm32",
+                                listOf(
+                                    "if",
+                                    listOf(
+                                        "and",
+                                        listOf("==", "ch", 4L),
+                                        listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 1L), 0L)
+                                    ),
+                                    listOf(
+                                        "progn",
+                                        listOf("call", "rt_r4_resample_h_hw", "dp", "sp", "ip2", "wp2", "op2", "pp2"),
+                                        listOf("set!", "ran_hw", 1L)
+                                    )
+                                )
+                            ),
                             listOf("windows", listOf("progn")),
                             listOf(
                                 "portable",
@@ -6395,7 +6486,18 @@ private fun xaAirRtW1fResampleV16Routine(): Any? {
                             ),
                             listOf(
                                 "impl",
-                                listOf("wasm32", listOf("progn")),
+                                listOf(
+                                    "wasm32",
+                                    listOf(
+                                        "if",
+                                        listOf(
+                                            "and",
+                                            listOf(">=", "re", 4L),
+                                            listOf("!=", listOf("and", listOf("call", "rt_w1f_media_hw_flags"), 1L), 0L)
+                                        ),
+                                        listOf("set!", "use_hw", 1L)
+                                    )
+                                ),
                                 listOf("windows", listOf("progn")),
                                 listOf(
                                     "portable",

@@ -4421,28 +4421,33 @@ func xaBeWasmEmitBody(fn any, fx any, mc any) any {
 // under --wasm-no-simd they strip to 128-bit, scalarize 128-bit copies, and reject any remaining v128 value.
 func xaBeWasmCompileFn(fn00 any, dm any, flm any, rtP any, mc any) any {
 	ns := xaBeWasmO(mc, "no-simd")
-	fn0 := func() any { if alTruthy(ns) { return xaAirOptLvAvx2StripFn(fn00) }; return xaBeWasmW256Fn(fn00, mc) }()
-	fn1 := func() any { if alTruthy(ns) { return xaBeWasmNosimdFn(fn0) }; return fn0 }()
-	fn := xaBeWasmPruneFn(fn1)
-	nm := xaAirFnName(fn)
-	pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)
-	msg := xaBeWasmFnUnsup(fn, mc)
-	if (!(msg == nil)) {
-		panic(alCat("unsupported on wasm32: ", msg, " in ", alStr(nm)))
+	leaf := func() any { if alTruthy(rtP) { return xaBeWasmMediaLeafRec(xaAirFnName(fn00), ns) }; return nil }()
+	if (!(leaf == nil)) {
+		return alCons(leaf, mc)
 	} else {
-		fx := xaBeWasmMkFx(fn, dm, flm, rtP, mc)
-		_ = func() any {
-			if (alTruthy(ns) &&
-				(alTruthy(xaAirVInListP(123, pv)) ||
-					alTruthy(xaAirVInListP(123, alGet(fx, "res"))) ||
-					alTruthy(xaAirVInListP(123, alGet(fx, "ltypes"))))) {
-				panic(alCat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", alStr(nm)))
-			} else {
-				return true
-			}
-		}()
-		r := xaBeWasmEmitBody(fn, fx, mc)
-		return alCons([]any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)}, alTail(r))
+		fn0 := func() any { if alTruthy(ns) { return xaAirOptLvAvx2StripFn(fn00) }; return xaBeWasmW256Fn(fn00, mc) }()
+		fn1 := func() any { if alTruthy(ns) { return xaBeWasmNosimdFn(fn0) }; return fn0 }()
+		fn := xaBeWasmPruneFn(fn1)
+		nm := xaAirFnName(fn)
+		pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)
+		msg := xaBeWasmFnUnsup(fn, mc)
+		if (!(msg == nil)) {
+			panic(alCat("unsupported on wasm32: ", msg, " in ", alStr(nm)))
+		} else {
+			fx := xaBeWasmMkFx(fn, dm, flm, rtP, mc)
+			_ = func() any {
+				if (alTruthy(ns) &&
+					(alTruthy(xaAirVInListP(123, pv)) ||
+						alTruthy(xaAirVInListP(123, alGet(fx, "res"))) ||
+						alTruthy(xaAirVInListP(123, alGet(fx, "ltypes"))))) {
+					panic(alCat("unsupported on wasm32 with --wasm-no-simd: v128 value in ", alStr(nm)))
+				} else {
+					return true
+				}
+			}()
+			r := xaBeWasmEmitBody(fn, fx, mc)
+			return alCons([]any{nm, pv, alGet(fx, "res"), reverse(alGet(fx, "ltypes")), alHead(r)}, alTail(r))
+		}
 	}
 }
 
