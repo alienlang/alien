@@ -363,6 +363,10 @@
 (def- raw-err-pl ((code str) (detail str)) -> str
   (cat (bytes-byte (len code)) (bytes-byte 0) code (bytes-byte (len detail)) (bytes-byte 0) detail))
 
+;; Build n unique (oid . cid) pairs for CID-DIFF-REQ cap testing.
+(def- mk-cid-pairs ((i i64) (n i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx> i n) acc (mk-cid-pairs (fx+ i 1) n (cons (cons i (sha256 (str i))) acc))))
+
 ;; Canonical manifest bytes for a synthetic one-entry/one-tombstone manifest (tags as given, delete seq ds).
 (def- synth-manifest ((tags (list str)) (ds i64)) -> str
   (os-fs-sync-encode-manifest
@@ -410,7 +414,20 @@
          (nc (synth-manifest (list "b" "a") 2))
          (ok (chk (res/err-p (nsync/os-fs-net-sync-decode-manifest nc (sha256 nc) 1)) "non-canonical (unsorted tags) manifest rejected" ok))
          (tr (cat good (bytes-byte 0)))
-         (ok (chk (res/err-p (nsync/os-fs-net-sync-decode-manifest tr (sha256 tr) 1)) "trailing manifest byte rejected" ok)))
+         (ok (chk (res/err-p (nsync/os-fs-net-sync-decode-manifest tr (sha256 tr) 1)) "trailing manifest byte rejected" ok))
+         (bad-tb0 (os-fs-sync-encode-manifest (make-syncmanifest 77 1 3 4096 (list (make-syncexportentry 5 (sha256 "c5") 0 0 63 3 1 "a.txt" nil (map))) nil (map))))
+         (bad-tb3 (os-fs-sync-encode-manifest (make-syncmanifest 77 1 3 4096 (list (make-syncexportentry 5 (sha256 "c5") 3 0 63 3 1 "a.txt" nil (map))) nil (map))))
+         (bad-sk (os-fs-sync-encode-manifest (make-syncmanifest 77 1 3 4096 (list (make-syncexportentry 5 (sha256 "c5") (acc/TYPE-TEXT) 0 64 3 1 "a.txt" nil (map))) nil (map))))
+         (bad-rev (os-fs-sync-encode-manifest (make-syncmanifest 77 1 3 4096 (list (make-syncexportentry 5 (sha256 "c5") (acc/TYPE-TEXT) 0 63 3 0 "a.txt" nil (map))) nil (map))))
+         (ok (chk (and (res/err-p (nsync/os-fs-net-sync-decode-manifest bad-tb0 (sha256 bad-tb0) 1))
+                       (res/err-p (nsync/os-fs-net-sync-decode-manifest bad-tb3 (sha256 bad-tb3) 1))
+                       (res/err-p (nsync/os-fs-net-sync-decode-manifest bad-sk (sha256 bad-sk) 1))
+                       (res/err-p (nsync/os-fs-net-sync-decode-manifest bad-rev (sha256 bad-rev) 1)))
+                  "manifest rejects invalid type_bit (0/multi-bit), allowed_sinks > 63, and rev == 0" ok))
+         (many-cids (mk-cid-pairs 1 257 nil))
+         (ok (chk (and (res/err-p (nsync/os-fs-net-sync-decode-cid-req (nsync/os-fs-net-sync-encode-cid-req dig 0 many-cids) 300))
+                       (res/err-p (nsync/os-fs-net-sync-decode-cid-req (nsync/os-fs-net-sync-encode-cid-req dig 0 (list (cons 5 dig))) 0)))
+                  "CID-DIFF-REQ enforces AOSYNC1-MAX-CIDS-PER-ROUND (256) ceiling and max-n >= 1" ok)))
     (if ok (print "[PASS] Group 2a (AOSYNC1 codecs): nonce/seq, FINAL, CRC/version/reserved flips, HELLO/ACK, fragments, CID requests, canonical MSG-ERROR, manifest negatives") nil)
     ok))
 
@@ -791,10 +808,17 @@
          (st-c (car nc))
          (sid-c (car (cdr nc)))
          (sl-c (cdr (cdr nc)))
+         (st-c-snap (fsoutcome-store (os-fs-snapshot-create st-c sl-c 9 1085 sid-c "pre-snap")))
+         (st-c-rev (fsoutcome-store (os-fs-revoke-space st-c sl-c 9 1086 sid-c)))
          (ok (chk (and (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-a7 sid-a 77 77 st-c sid-c))
                        (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-a7 sid-a 77 78 (nsync/syncroundtripout-st-b rt-inc) sid-b))
-                       (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset (nsync/syncroundtripout-sup-a rt-inc) st-a7 sid-a 77 78 st-c sid-c)))
-                  "peer reset refuses a reused peer id, a non-empty target, and a pairing that was never retired" ok))
+                       (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset (nsync/syncroundtripout-sup-a rt-inc) st-a7 sid-a 77 78 st-c sid-c))
+                       (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-c sid-a 77 78 st-c sid-c))
+                       (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-a7 (fx+ sid-a 1) 77 78 st-c sid-c))
+                       (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-a7 sid-a 76 78 st-c sid-c))
+                       (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-a7 sid-a 77 78 st-c-snap sid-c))
+                       (res/err-p (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-a7 sid-a 77 78 st-c-rev sid-c)))
+                  "peer reset refuses reused peer, non-empty/snapshotted/revoked target, unretired pairing, and mismatched store/space/old-peer" ok))
          (rpr (nsync/os-fs-net-sync-confirm-peer-reset sup-ab st-a7 sid-a 77 78 st-c sid-c))
          (r0c (res/ok-val (nsync/os-fs-net-sync-session-step0 (res/ok-val rpr) st-a7 sid-a 8 0 1091 78)))
          (bac (open-sync-broker 30 8 78 101 103 530 sid-a sid-b "A->B" "resettarget00001" (dom-gen-of (car (car r0c)) 8)))

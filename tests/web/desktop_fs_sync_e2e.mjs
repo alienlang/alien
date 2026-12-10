@@ -825,8 +825,79 @@ async function testBridgeAndBackendHardening() {
   await idb2.save(new Uint8Array(8), 1, { expectedWriteGen: 0, storeUuid: uuid, clearIntent: true });
   midb2.stores.get('iv').get('s').get('k').writeGen = 'x';
   await assert.rejects(() => idb2.beginWriteIntent({ expectedWriteGen: 0, storeUuid: uuid }), /ERR_CORRUPT/, 'invalid IDB writeGen is never generation 0');
+  await testPersistenceHardening();
   await testPagehideDuringSaveAndProductionCallers();
   console.log('[PASS] Node E2E 5: automatic fence double write vs slot loss, fail-stop writer queue, gesture-gated export-before-discard, Web Lock ERR_BUSY, exact-UUID CAS, sidecar conflict, partial delete, legacy oversize, IDB onabort');
+}
+
+// Regression tests for non-corrupt slot anti-rollback, corrupt IDB/Memory metadata classification,
+// monotonic bootId preservation across save(), and sticky terminal quarantine enforcement.
+async function testPersistenceHardening() {
+  const U = 'c'.repeat(32);
+  // 1. DesktopFsBridge must NOT fall back to older slot on non-ERR_CORRUPT (e.g. ERR_STATE).
+  let mCalls = 0;
+  const fKern = {
+    execHostCtrl(ctrl) {
+      if (ctrl.op === 'host_fs_status') return { ok: true, mount_phase: 'awaiting_restore', fence_seq: 0 };
+      if (ctrl.op === 'host_fs_load_begin' || ctrl.op === 'host_fs_load_chunk') return { ok: true };
+      if (ctrl.op === 'host_fs_mount') { mCalls++; return { ok: false, code: 'ERR_STATE', detail: 'non-corrupt' }; }
+      return { ok: true };
+    },
+  };
+  const fBe = {
+    async loadCandidates() {
+      return {
+        status: 'ok',
+        candidates: [
+          { slot: 'b', gen: 2, bootId: 5, bytes: new Uint8Array(64).fill(2), storeUuid: U },
+          { slot: 'a', gen: 1, bootId: 4, bytes: new Uint8Array(64).fill(1), storeUuid: U },
+        ],
+        meta: { storeUuid: U, writeGen: 2, highestBootId: 5, intentActive: false, quarantined: false },
+      };
+    },
+  };
+  const brNoFb = new DesktopFsBridge(fKern, { backend: fBe, locksApi: null, requireWebLock: false });
+  await assert.rejects(() => brNoFb.restoreOrSeedPersist(1000), /ERR_STATE/, 'must fail closed on non-corrupt newest slot');
+  assert.equal(mCalls, 1, 'must not roll back to older slot on ERR_STATE');
+  await brNoFb.close();
+  // 2. IDB corrupt bootId / negative writeGen -> status=corrupt (not io_error) and _casMutate rejects ERR_CORRUPT (no NaN write).
+  const midb = makeMockIdb();
+  const idb = new IdbPersistBackend({ dbName: 'h', storeName: 's', key: 'k', indexedDB: midb.indexedDB, desktopMeta: true });
+  await idb.save(new Uint8Array(64).fill(1), 50, { expectedWriteGen: 0, storeUuid: U, quarantined: false, clearIntent: true });
+  const rec = midb.stores.get('h').get('s').get('k');
+  rec.bootId = Number.NaN;
+  assert.equal((await idb.loadCandidates()).status, 'corrupt', 'corrupt IDB bootId must report corrupt, not io_error');
+  await assert.rejects(() => idb.beginWriteIntent({ expectedWriteGen: 1, storeUuid: U, bootId: 5 }), /ERR_CORRUPT/, 'corrupt IDB bootId must fail closed');
+  rec.bootId = 50; rec.writeGen = -1;
+  assert.equal((await idb.loadCandidates()).status, 'corrupt', 'negative IDB writeGen must report corrupt');
+  await assert.rejects(() => idb.beginWriteIntent({ expectedWriteGen: 0, storeUuid: U, bootId: 5 }), /ERR_CORRUPT/, 'negative IDB writeGen must fail closed');
+  rec.writeGen = 1;
+  // 3. Monotonic bootId across save() and sticky terminal quarantine across IDB, Memory, and OPFS.
+  const idbS2 = await idb.save(new Uint8Array(64).fill(2), 10, { expectedWriteGen: 1, storeUuid: U, quarantined: false, clearIntent: true });
+  assert.equal(midb.stores.get('h').get('s').get('k').bootId, 50, 'IDB save() must not regress durable bootId');
+  const idbQ = await idb.markQuarantined({ expectedWriteGen: idbS2.writeGen, storeUuid: U, bootId: 50 });
+  await assert.rejects(() => idb.save(new Uint8Array(64).fill(3), 50, { expectedWriteGen: idbQ.writeGen, storeUuid: U, quarantined: false, clearIntent: true }), /ERR_STATE/, 'IDB save() must not clear quarantine');
+  const mb = new MemoryPersistBackend({ desktopMeta: true });
+  mb._record = { bytes: new Uint8Array(64).fill(1), bootId: -1, storeUuid: U, writeGen: 1, intentActive: false, quarantined: false };
+  assert.equal((await mb.loadCandidates()).status, 'corrupt', 'Memory corrupt bootId must report corrupt');
+  await assert.rejects(() => mb.beginWriteIntent({ expectedWriteGen: 1, storeUuid: U, bootId: 5 }), /ERR_CORRUPT/);
+  mb._record = null;
+  const ms1 = await mb.save(new Uint8Array(64).fill(1), 50, { expectedWriteGen: 0, storeUuid: U, quarantined: false, clearIntent: true });
+  const ms2 = await mb.save(new Uint8Array(64).fill(2), 10, { expectedWriteGen: ms1.writeGen, storeUuid: U, quarantined: false, clearIntent: true });
+  assert.equal(mb.getState().highestBootId, 50, 'Memory save() must not regress bootId');
+  const mq = await mb.markQuarantined({ expectedWriteGen: ms2.writeGen, storeUuid: U, bootId: 50 });
+  await assert.rejects(() => mb.save(new Uint8Array(64).fill(3), 50, { expectedWriteGen: mq.writeGen, storeUuid: U, quarantined: false, clearIntent: true }), /ERR_STATE/, 'Memory save() must not clear quarantine');
+  const mopfs = makeMockOpfsStorage();
+  const opfs = new OpfsPersistBackend('hq.img', mopfs.storage, { desktopMeta: true });
+  const os1 = await opfs.save(new Uint8Array(64).fill(1), 50, { expectedWriteGen: 0, storeUuid: U, quarantined: false, clearIntent: true });
+  const os2 = await opfs.save(new Uint8Array(64).fill(2), 10, { expectedWriteGen: os1.writeGen, storeUuid: U, quarantined: false, clearIntent: true });
+  await opfs.close();
+  const opfs2 = new OpfsPersistBackend('hq.img', mopfs.storage, { desktopMeta: true });
+  const olc = await opfs2.loadCandidates();
+  assert.equal(olc.candidates[0].bootId, 50, 'OPFS save() slot frame must preserve monotonic bootId');
+  const oq = await opfs2.markQuarantined({ expectedWriteGen: os2.writeGen, storeUuid: U, bootId: 50 });
+  await assert.rejects(() => opfs2.save(new Uint8Array(64).fill(3), 50, { expectedWriteGen: oq.writeGen, storeUuid: U, quarantined: false, clearIntent: true }), /ERR_STATE/, 'OPFS save() must not clear quarantine');
+  await opfs2.close();
 }
 
 // E2E 5b (Sol H2 / M4): pagehide while a save is in flight keeps the recovery intent; production mutateFs callers (note save,

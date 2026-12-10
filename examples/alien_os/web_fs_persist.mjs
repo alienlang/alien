@@ -58,8 +58,12 @@ export function crc32c(bytes, offset = 0, len = bytes.byteLength - offset) {
  * Rejects non-numbers, floats, BigInts, NaN, +/-Infinity, negative values, and values > 2^52 - 1
  * fail-closed with `ERR_ARG` BEFORE crossing into WebAssembly.
  */
+function isSafeU52(x) {
+  return typeof x === "number" && Number.isSafeInteger(x) && x >= 0 && x <= ACC_MAX_ID;
+}
+
 export function assertSafeU52(x, name = "value") {
-  if (typeof x !== "number" || !Number.isSafeInteger(x) || x < 0 || x > ACC_MAX_ID) {
+  if (!isSafeU52(x)) {
     throw new RangeError(
       `ERR_ARG: ${name} must be a safe integer in [0, ${ACC_MAX_ID}], got ${String(x)}`
     );
@@ -728,9 +732,13 @@ export class OpfsPersistBackend {
     if (this.desktopMeta) {
       const v = validateDesktopWriteOpts(desktopOpts, true);
       const prev = await this._assertMetaCas(v.expectedWriteGen, v.storeUuid);
+      if (prev && prev.quarantined && !v.quarantined) {
+        throw new Error("ERR_STATE: cannot clear durable quarantine flag via save");
+      }
+      const effBid = Math.max(bootId, prev ? prev.bootId : 0, this._cachedMeta.highestBootId);
       const nextGen = assertSafeU52(this._activeGen + 1, "opfsGen");
       const targetSlot = this._activeSlot === "a" ? "b" : "a";
-      const frame = encodeOpfsSlotFrame(bytes, nextGen, bootId);
+      const frame = encodeOpfsSlotFrame(bytes, nextGen, effBid);
       await this._writeRawFile(this._slotFileName(targetSlot), frame);
       this._activeSlot = targetSlot;
       this._activeGen = nextGen;
@@ -738,10 +746,10 @@ export class OpfsPersistBackend {
       this.flushCount += 1;
       const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
       await this._writeMetaSlot({
-        bootId: Math.max(bootId, prev ? prev.bootId : 0),
+        bootId: effBid,
         writeGen: nextWg,
         intentActive: !v.clearIntent,
-        quarantined: v.quarantined,
+        quarantined: v.quarantined || Boolean(prev && prev.quarantined),
         storeUuid: v.storeUuid || (prev ? prev.storeUuid : ""),
       });
       return { writeGen: nextWg, slot: targetSlot, gen: nextGen };
@@ -860,9 +868,13 @@ export class IdbPersistBackend {
         getReq.onerror = () => done(reject, getReq.error || new Error("ERR_IO: IDB get failed"));
         getReq.onsuccess = () => {
           const cur = getReq.result || null;
-          if (cur && cur.writeGen !== undefined && !Number.isSafeInteger(cur.writeGen)) {
+          if (cur && cur.writeGen !== undefined && !isSafeU52(cur.writeGen)) {
             try { tx.abort(); } catch (_) {}
             return done(reject, new Error("ERR_CORRUPT: IDB record carries an invalid writeGen (never treated as generation 0)"));
+          }
+          if (cur && cur.bootId !== undefined && !isSafeU52(cur.bootId)) {
+            try { tx.abort(); } catch (_) {}
+            return done(reject, new Error("ERR_CORRUPT: IDB record carries an invalid bootId"));
           }
           const curWg = cur && typeof cur.writeGen === "number" ? cur.writeGen : 0;
           const curUuid = cur && typeof cur.storeUuid === "string" ? cur.storeUuid : "";
@@ -1006,8 +1018,14 @@ export class IdbPersistBackend {
         if (!bytes || bytes.byteLength === 0) {
           return { status: "corrupt", detail: "IDB record has empty or invalid image" };
         }
-        const bid = val.bootId === undefined ? 0 : assertSafeU52(val.bootId, "bootId");
-        const wg = val.writeGen === undefined ? 0 : assertSafeU52(val.writeGen, "writeGen");
+        if (val.bootId !== undefined && !isSafeU52(val.bootId)) {
+          return { status: "corrupt", detail: "IDB record carries an invalid bootId" };
+        }
+        if (val.writeGen !== undefined && !isSafeU52(val.writeGen)) {
+          return { status: "corrupt", detail: "IDB record carries an invalid writeGen" };
+        }
+        const bid = val.bootId === undefined ? 0 : val.bootId;
+        const wg = val.writeGen === undefined ? 0 : val.writeGen;
         const embUuid = extractEmbeddedStoreUuid(bytes);
         if (embUuid === "conflict") return { status: "corrupt", detail: "IDB image has conflicting AOSB store_uuid" };
         const recUuid = typeof val.storeUuid === "string" ? val.storeUuid : "";
@@ -1048,14 +1066,19 @@ export class IdbPersistBackend {
     assertSafeU52(bootId, "bootId");
     if (this.desktopMeta) {
       const v = validateDesktopWriteOpts(desktopOpts, true);
-      return await this._casMutate(v.expectedWriteGen, v.storeUuid, (_cur, nextWg, curUuid) => ({
-        image: bytes.slice(),
-        bootId,
-        storeUuid: v.storeUuid || curUuid,
-        writeGen: nextWg,
-        quarantined: v.quarantined,
-        intentActive: !v.clearIntent,
-      }));
+      return await this._casMutate(v.expectedWriteGen, v.storeUuid, (cur, nextWg, curUuid) => {
+        if (cur && cur.quarantined && !v.quarantined) {
+          throw new Error("ERR_STATE: cannot clear durable quarantine flag via save");
+        }
+        return {
+          image: bytes.slice(),
+          bootId: Math.max(bootId, cur && typeof cur.bootId === "number" ? cur.bootId : 0, this._cachedMeta.highestBootId),
+          storeUuid: v.storeUuid || curUuid,
+          writeGen: nextWg,
+          quarantined: v.quarantined || Boolean(cur && cur.quarantined),
+          intentActive: !v.clearIntent,
+        };
+      });
     }
     const db = await this._openDb();
     let primaryErr = null;
@@ -1179,6 +1202,12 @@ export class MemoryPersistBackend {
   async close() {}
 
   _assertCas(expectedWriteGen, storeUuid) {
+    if (this._record && this._record.writeGen !== undefined && !isSafeU52(this._record.writeGen)) {
+      throw new Error("ERR_CORRUPT: Memory record carries an invalid writeGen");
+    }
+    if (this._record && this._record.bootId !== undefined && !isSafeU52(this._record.bootId)) {
+      throw new Error("ERR_CORRUPT: Memory record carries an invalid bootId");
+    }
     const curWg = this._record ? this._record.writeGen || 0 : 0;
     const curUuid = this._record ? this._record.storeUuid || "" : "";
     if (curWg !== expectedWriteGen) {
@@ -1255,6 +1284,12 @@ export class MemoryPersistBackend {
     if (!this._record.bytes || this._record.bytes.byteLength === 0) {
       return { status: "corrupt", detail: "Memory record has empty image" };
     }
+    if (this._record.bootId !== undefined && !isSafeU52(this._record.bootId)) {
+      return { status: "corrupt", detail: "Memory record carries an invalid bootId" };
+    }
+    if (this._record.writeGen !== undefined && !isSafeU52(this._record.writeGen)) {
+      return { status: "corrupt", detail: "Memory record carries an invalid writeGen" };
+    }
     const embUuid = extractEmbeddedStoreUuid(this._record.bytes);
     if (embUuid === "conflict") return { status: "corrupt", detail: "Memory image has conflicting AOSB store_uuid" };
     const recUuid = this._record.storeUuid || "";
@@ -1288,14 +1323,17 @@ export class MemoryPersistBackend {
     if (this.desktopMeta) {
       const v = validateDesktopWriteOpts(desktopOpts, true);
       this._assertCas(v.expectedWriteGen, v.storeUuid);
+      if (this._record && this._record.quarantined && !v.quarantined) {
+        throw new Error("ERR_STATE: cannot clear durable quarantine flag via save");
+      }
       const nextWg = assertSafeU52(v.expectedWriteGen + 1, "writeGen");
       this._record = {
         bytes: bytes.slice(),
-        bootId,
+        bootId: Math.max(bootId, this._record ? this._record.bootId : 0),
         storeUuid: v.storeUuid || (this._record ? this._record.storeUuid : ""),
         writeGen: nextWg,
         intentActive: !v.clearIntent,
-        quarantined: v.quarantined,
+        quarantined: v.quarantined || Boolean(this._record && this._record.quarantined),
       };
       this.saveCount += 1;
       this.flushCount += 1;

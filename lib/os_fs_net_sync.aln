@@ -214,7 +214,7 @@
   (def- cid-req-loop ((sb !strbuf) (xs (list (pair i64 str)))) -> !strbuf (if (null xs) sb (cid-req-loop (strbuf-push-str! (sb-u64 sb (car (car xs))) (cdr (car xs))) (cdr xs))))
   ;; Decode MSG-CID-DIFF-REQ payload into (digest . (round . pairs)) rejecting duplicates and bad counts.
   (def os-fs-net-sync-decode-cid-req ((pl str) (max-n i64)) -> (res/Result (pair str (pair i64 (list (pair i64 str)))) str)
-    (let ((n (if (fx>= (len pl) 40) (rd-u32 pl 36) -1))) (if (or (fx< n 1) (fx> n max-n) (not (fx= (len pl) (fx+ 40 (fx* 40 n))))) (res/Err "ERR_NET_PROTO: invalid MSG-CID-DIFF-REQ")
+    (let ((n (if (fx>= (len pl) 40) (rd-u32 pl 36) -1)) (cap (imin max-n (AOSYNC1-MAX-CIDS-PER-ROUND)))) (if (or (fx< n 1) (fx> n cap) (not (fx= (len pl) (fx+ 40 (fx* 40 n))))) (res/Err "ERR_NET_PROTO: invalid MSG-CID-DIFF-REQ")
         (let ((items (dec-cid-items pl 0 n (map) nil))) (if (null items) (res/Err "ERR_NET_PROTO: duplicate or invalid CID request") (res/Ok (cons (sub pl 0 32) (cons (rd-u32 pl 32) items))))))))
   ;; Decode n unique (oid, cid) request records (nil on duplicate/invalid id).
   (def- dec-cid-items ((pl str) (i i64) (n i64) (seen (map str bool)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
@@ -266,7 +266,7 @@
         (if (res/err-p rcid) (res/Err "ERR_CORRUPT: bad entry header") (let ((cid (car (res/ok-val rcid))) (o1 (cdr (res/ok-val rcid))))
             (if (or (not (vid oid)) (fx<= oid prev-id) (not (fx= (len cid) 32)) (fx> (fx+ o1 40) (len b))) (res/Err "ERR_CORRUPT: entry id/cid invalid or unsorted")
               (let ((tb (rd-u64 b o1)) (cls (rd-u64 b (fx+ o1 8))) (sk (rd-u64 b (fx+ o1 16))) (sz (rd-u64 b (fx+ o1 24))) (rev (rd-u64 b (fx+ o1 32))) (rlbl (dec-str b (fx+ o1 40) 256))) (cond
-                  ((or (fx< tb 0) (fx< sk 0) (fx< rev 0) (res/err-p rlbl)) (res/Err "ERR_CORRUPT: bad entry fields"))
+                  ((or (not (acc/os-acc-single-type-p tb)) (fx< sk 0) (fx> sk 63) (fx< rev 1) (res/err-p rlbl)) (res/Err "ERR_CORRUPT: bad entry fields"))
                   ((or (fx< cls 0) (fx> cls 1) (fx> cls max-cls)) (res/Err "ERR_CORRUPT: conf_cls exceeds accepted_max_cls")) (t (let ((lbl (car (res/ok-val rlbl))) (o2 (cdr (res/ok-val rlbl))))
                      (if (or (fx< sz 0) (fx> sz 16777216) (not (os-fs-valid-label-p lbl)) (fx> (fx+ o2 4) (len b)) (fx> (rd-u32 b o2) 16))
                        (res/Err "ERR_CORRUPT: invalid entry size/label/tags") (let ((rt (dec-kvs b (fx+ o2 4) (rd-u32 b o2) "" nil nil nil (map))))
@@ -496,12 +496,13 @@
       (sup-with sup (syncspacesupervisor-ledger sup) (syncspacesupervisor-ledger-version sup) (if hit nil p) (put (syncspacesupervisor-needs-peer-reset sup) (pair-key peer-id space-id) t) (syncspacesupervisor-step0 sup))))
   ;; Supervisor process restart: marks pairing needs_peer_reset = t (refusing incremental sync until peer reset).
   (def os-fs-net-sync-mark-supervisor-restart ((sup SyncSpaceSupervisor) (space-id i64) (peer-id i64)) -> SyncSpaceSupervisor (sup-with sup (syncspacesupervisor-ledger sup) (syncspacesupervisor-ledger-version sup) (syncspacesupervisor-pending sup) (put (syncspacesupervisor-needs-peer-reset sup) (pair-key peer-id space-id) t) (syncspacesupervisor-step0 sup)))
-  ;; Operator peer reset: needs no live proposal, retired old pairing, fresh peer id, and empty fresh target Space (retains new target pairing).
+  ;; Operator peer reset: needs no live proposal, matching supervisor store/pairing, retired old pairing, fresh peer id, and empty fresh target Space (retains new target pairing).
   (def os-fs-net-sync-confirm-peer-reset ((sup SyncSpaceSupervisor) (st FsStore) (space-id i64) (old-peer i64) (new-peer i64) (tgt FsStore) (tsid i64)) -> (res/Result SyncSpaceSupervisor str)
-    (let* ((npr (syncspacesupervisor-needs-peer-reset sup)) (nk (pair-key new-peer space-id)) (tsp (os-fs-get-space tgt tsid))) (cond
+    (let* ((lg (syncspacesupervisor-ledger sup)) (npr (syncspacesupervisor-needs-peer-reset sup)) (nk (pair-key new-peer space-id)) (tsp (os-fs-get-space tgt tsid))) (cond
+        ((or (not (equal (superblock-store-uuid (fsstore-sb st)) (syncspacesupervisor-store-uuid sup))) (not (fx= space-id (syncoutboundledger-space-id lg))) (not (fx= old-peer (syncoutboundledger-peer-id lg)))) (res/Err "ERR_RIGHTS: peer reset store or pairing mismatch"))
         ((not (null (os-fs-net-sync-live-pending sup))) (res/Err "ERR_STATE: abandon held proposal first")) ((not (has npr (pair-key old-peer space-id))) (res/Err "ERR_STATE: old pairing is not retired"))
         ((or (not (vid new-peer)) (fx= new-peer old-peer) (has npr nk) (has (syncspacesupervisor-last-boot sup) nk)) (res/Err "ERR_STATE: peer reset requires a fresh sync_peer_id"))
-        ((or (null tsp) (not (null (map-keys (spacestate-entries tsp)))) (not (null (map-keys (spacestate-sync-peers tsp))))) (res/Err "ERR_STATE: peer reset requires an empty fresh target Space"))
+        ((or (null tsp) (spacestate-op-revoked tsp) (not (null (map-keys (spacestate-entries tsp)))) (not (null (map-keys (spacestate-sync-peers tsp)))) (not (null (map-keys (spacestate-snapshots tsp)))) (not (null (map-keys (spacestate-policy-floors tsp))))) (res/Err "ERR_STATE: peer reset requires an empty fresh target Space"))
         (t (res/Ok (make-syncspacesupervisor (os-fs-sync-make-outbound-ledger st space-id new-peer) (fx+ (syncspacesupervisor-ledger-version sup) 1) nil npr (syncspacesupervisor-step0 sup)
                                              (syncspacesupervisor-last-boot sup) (syncspacesupervisor-nonces sup) (syncspacesupervisor-paired sup) (put (syncspacesupervisor-target-pair sup) nk (cons (superblock-store-uuid (fsstore-sb tgt)) tsid))
                                              (syncspacesupervisor-store-uuid sup) (syncspacesupervisor-cell-id sup) (syncspacesupervisor-cell-token sup) (fx+ (syncspacesupervisor-rev sup) 1) (syncspacesupervisor-origin sup)))))))
