@@ -216,6 +216,62 @@
       (print "[PASS] Gate 1a: ml.graph_bucket passes --caps none with 0 !dyn")
       t)))
 
+;; Pins bounded-factor geometric/step-budget boundaries and inline slice/jagged validation checks.
+(def- gate1-bucket-bounds! () -> bool (!io)
+  (let* ((pg-fast-bnd (cdr (gb/bucket-policy-geometric 1073754169 2147483647 2147483645 1073741831)))
+         (pg-and-split (cdr (gb/bucket-policy-geometric 400000000000000000 576460752303423488 3 2)))
+         (pg-fast-bgt (cdr (gb/bucket-policy-geometric 1 1073741823 1001 1000)))
+         (ovf-sl (gb/make-bucketslice 1 2147483648 1073741824)))
+    ;; Fast-path 2^30 boundary, fxor split, and 4096-step fast-loop budget pins
+    (check "geo fast boundary 2^31-1 uses wide path"
+           (fx= (cdr (gb/bucket-for-size pg-fast-bnd 1073754170)) 2147483647))
+    (check "geo hi >= 2^30 with small rn uses wide path"
+           (fx= (cdr (gb/bucket-for-size pg-and-split 400000000000000001)) 576460752303423488))
+    (check "geo fast-loop budget exact at 4096th step"
+           (fx= (cdr (gb/bucket-for-size pg-fast-bgt 33208)) 33208))
+    (check "geo fast-loop budget clamps past 4096 steps"
+           (fx= (cdr (gb/bucket-for-size pg-fast-bgt 33209)) 1073741823))
+    ;; Inline constructor & BucketSlice overflow checks
+    (check "make-bucket-slice-checked rejects actual <= 0"
+           (eq (car (gb/make-bucket-slice-checked 0 4 3)) 'err))
+    (check "make-bucket-slice-checked rejects cols <= 0"
+           (eq (car (gb/make-bucket-slice-checked 2 4 0)) 'err))
+    (check "pad-f64 rejects overflowing BucketSlice"
+           (let ((r (gb/bucket-slice-pad-f64 ovf-sl (list 1.0))))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "BucketSlice:"))))
+    (check "unpad-f64 rejects overflowing BucketSlice"
+           (let ((r (gb/bucket-slice-unpad-f64 ovf-sl (list 1.0))))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "BucketSlice:"))))
+    (check "mask-f64 rejects overflowing BucketSlice"
+           (let ((r (gb/bucket-slice-mask-f64 ovf-sl (list 1.0))))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "BucketSlice:"))))
+    (check "pad-f32v rejects overflowing BucketSlice"
+           (let ((r (gb/bucket-slice-pad-f32v ovf-sl (f32-vec-make 1 0.0))))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "BucketSlice:"))))
+    (check "unpad-f32v rejects overflowing BucketSlice"
+           (let ((r (gb/bucket-slice-unpad-f32v ovf-sl (f32-vec-make 1 0.0))))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "BucketSlice:"))))
+    ;; Inline jagged-lens validation & overflow pins in bucket-pad-jagged-lens
+    (check "jagged pad rejects max-seq-len <= 0"
+           (let ((r (gb/bucket-pad-jagged-lens (list 0) 128 4 -1)))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "max-seq-len must be > 0"))))
+    (check "jagged pad rejects cap-total-l <= 0"
+           (eq (car (gb/bucket-pad-jagged-lens (list 0) 0 4 64)) 'err))
+    (check "jagged pad rejects sum > cap-total-l"
+           (eq (car (gb/bucket-pad-jagged-lens (list 10 25) 30 4 64)) 'err))
+    (check "jagged pad rejects negative length"
+           (eq (car (gb/bucket-pad-jagged-lens (list 5 -1) 128 4 64)) 'err))
+    (check "jagged pad rejects length > max-seq-len"
+           (eq (car (gb/bucket-pad-jagged-lens (list 65) 128 4 64)) 'err))
+    (check "jagged pad rem+max_sl-1 overflow-free"
+           (and (eq (car (gb/bucket-pad-jagged-lens (list 1) 1152921504606846975 2 1000000000000000000)) 'err)
+                (let ((r (gb/bucket-pad-jagged-lens (list 1) 1152921504606846975 3 1000000000000000000)))
+                  (and (eq (car r) 'ok) (fx= (length (cdr r)) 3)))))
+    (check "jagged pad bcnt+pad-seqs overflow rejected"
+           (let ((r (gb/bucket-pad-jagged-lens (list 0 0) 1152921504606846975 4 1)))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "overflows i64"))))
+    t))
+
 ;; Gate 1b: exhaustive bucketing, overhead bounds, fail-closed configs, and BucketSlice tests.
 (def- gate1-bucketing! () -> bool (!io)
   (let* ((p2 (cdr (gb/bucket-policy-pow2 128 4096)))
@@ -286,6 +342,76 @@
       (check "invalid slice fails" (eq (car (gb/make-bucket-slice-checked 5 4 3)) 'err))
       (check "pad len mismatch fails" (eq (car (gb/bucket-slice-pad-f64 sl (list 1.0 2.0))) 'err))
       (check "jagged pad insufficient slots fails" (eq (car (gb/bucket-pad-jagged-lens (list 10) 200 2 64)) 'err)))
+    ;; Overflow-free geometric bucketing for scaled ratios, large bounds (> 2^31), ceil rounding, and near-1 step bound
+    (let* ((pg-big-ratio (cdr (gb/bucket-policy-geometric 64 4096 5000000000 4000000000)))
+           (pg-big-hi (cdr (gb/bucket-policy-geometric 100 4000000000 5 4)))
+           (pg-huge (cdr (gb/bucket-policy-geometric 100000000000000000 1000000000000000000
+                                                     100000000000000001 100000000000000000)))
+           (pg-near1 (cdr (gb/bucket-policy-geometric 1 1099511627776 2147483649 2147483648)))
+           (pg-wide-ceil (cdr (gb/bucket-policy-geometric 1000000000001 2000000000000 2000000003 2000000000)))
+           (pg-mul-ceil (cdr (gb/bucket-policy-geometric 20000000000000001 100000000000000000
+                                                         150000000000000001 100000000000000000))))
+      (check "geo scaled ratio 5e9/4e9 on 65 gives 80 (not 4096)"
+             (fx= (cdr (gb/bucket-for-size pg-big-ratio 65)) 80))
+      (check "geo big max-size 4e9 on 5e8 stays <= 6.25e8"
+             (let ((b (cdr (gb/bucket-for-size pg-big-hi 500000000))))
+               (and (fx>= b 500000000) (fx<= b 625000000))))
+      (check "geo 61-bit huge ratio progresses without overflow"
+             (let ((b (cdr (gb/bucket-for-size pg-huge 100000000000000001))))
+               (fx= b 100000000000000001)))
+      (check "geo-step-wide exact ceil rounding (rc*r <= 2^60-1)"
+             (fx= (cdr (gb/bucket-for-size pg-wide-ceil 1000000001502)) 1000000001502))
+      (check "geo mul-div-ceil-loop exact ceil rounding (rc*r > 2^60-1)"
+             (fx= (cdr (gb/bucket-for-size pg-mul-ceil 30000000000000001)) 30000000000000002))
+      ;; Bounded-time near-1 ratio pins (MED-1: must clamp cleanly without hanging)
+      (let* ((t0 (sys-time-ns))
+             (r-h (gb/bucket-for-size pg-huge 200000000000000000))
+             (r-n (gb/bucket-for-size pg-near1 1099511627776))
+             (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check "pg-huge at 2e17 returns bounded hi"
+               (and (eq (car r-h) 'ok) (fx= (cdr r-h) 1000000000000000000)))
+        (check "near-1 ratio 2^31+1/2^31 at 2^40 returns bounded hi"
+               (and (eq (car r-n) 'ok) (fx= (cdr r-n) 1099511627776)))
+        (check (cat "near-1 geometric lookups finish quickly (< 500ms, got " (str elapsed-ms) "ms)")
+               (fx< elapsed-ms 500))))
+    ;; BucketSlice overflow & directly-constructed invalid slice fail-closed checks (length-matched inputs!)
+    (let ((bad-sl (gb/make-bucketslice 4 2 2))
+          (ovf-sl (gb/make-bucketslice 1 2147483648 1073741824))
+          (xs8 (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))
+          (xs4 (list 1.0 2.0 3.0 4.0)))
+      (check "make-bucket-slice-checked rejects 61-bit cap*cols overflow"
+             (eq (car (gb/make-bucket-slice-checked 1 2147483648 1073741824)) 'err))
+      (let ((r1 (gb/bucket-slice-pad-f64 bad-sl xs8))
+            (r2 (gb/bucket-slice-unpad-f64 bad-sl xs4))
+            (r3 (gb/bucket-slice-mask-f64 bad-sl xs4))
+            (r4 (gb/bucket-slice-pad-f32v bad-sl (f32-vec-make 8 0.0)))
+            (r5 (gb/bucket-slice-unpad-f32v bad-sl (f32-vec-make 4 0.0)))
+            (r6 (gb/bucket-slice-mask-f32v bad-sl (f32-vec-make 4 0.0)))
+            (r7 (gb/bucket-slice-mask-f32v ovf-sl (f32-vec-make 1 0.0))))
+        (check "pad-f64 rejects invalid BucketSlice"
+               (and (eq (car r1) 'err) (s/contains (str (cdr r1)) "BucketSlice:")))
+        (check "unpad-f64 rejects invalid BucketSlice"
+               (and (eq (car r2) 'err) (s/contains (str (cdr r2)) "BucketSlice:")))
+        (check "mask-f64 rejects invalid BucketSlice"
+               (and (eq (car r3) 'err) (s/contains (str (cdr r3)) "BucketSlice:")))
+        (check "pad-f32v rejects invalid BucketSlice"
+               (and (eq (car r4) 'err) (s/contains (str (cdr r4)) "BucketSlice:")))
+        (check "unpad-f32v rejects invalid BucketSlice"
+               (and (eq (car r5) 'err) (s/contains (str (cdr r5)) "BucketSlice:")))
+        (check "mask-f32v rejects invalid BucketSlice"
+               (and (eq (car r6) 'err) (s/contains (str (cdr r6)) "BucketSlice:")))
+        (check "mask-f32v rejects overflowing BucketSlice"
+               (and (eq (car r7) 'err) (s/contains (str (cdr r7)) "BucketSlice:")))))
+    ;; Jagged lens 61-bit sum, ceil-div & bcnt+pad-seqs overflow regressions
+    (check "jagged sum overflow rejected"
+           (eq (car (gb/bucket-min-jagged-b-cnt (list 600000000000000000 600000000000000000) 100 700000000000000000)) 'err))
+    (check "jagged rem+max_sl-1 overflow-free"
+           (let ((r (gb/bucket-min-jagged-b-cnt (list 1) 1152921504606846975 1000000000000000000)))
+             (and (eq (car r) 'ok) (fx= (cdr r) 3))))
+    (check "jagged bcnt+pad-seqs overflow rejected"
+           (let ((r (gb/bucket-min-jagged-b-cnt (list 0 0) 1152921504606846975 1)))
+             (and (eq (car r) 'err) (s/contains (str (cdr r)) "overflows i64"))))
+    (gate1-bucket-bounds!)
     (print "[PASS] Gate 1b: bucketing policies, overhead bounds, fail-closed configs & BucketSlice verified")
     t))
 
@@ -349,8 +475,107 @@
            (st1 (cgp/graph-pool-stats gp1)))
       (check "compile failure returns err" (eq (car rf) 'err))
       (check "pool unchanged after compile failure" (fx= (gb/cachestats-size st1) 1)))
+    ;; Direct-constructed invalid GraphCache & pool fail-closed regressions
+    (check "cache-insert rejects max-entries=0"
+           (eq (car (gb/cache-insert (gb/make-graphcache 0 0 nil 0 0 0) "k" 1)) 'err))
+    (let* ((pol (cdr (gb/bucket-policy-pow2 16 128)))
+           (gp0 (cdr (cgp/graph-pool-create "empty_key" (list pol) 2)))
+           (rk (cgp/graph-pool-get-or-compile!
+                 gp0 ""
+                 (lambda ((_k str)) (error "get-or-compile! must reject empty key before compile-fn"))
+                 (lambda ((_h any)) (cons 'ok t)))))
+      (check "get-or-compile! rejects empty key before compile-fn" (eq (car rk) 'err)))
+    ;; DenseRecSysPool with directly-constructed 'table policy probes (car table) cleanly
+    (let* ((raw-tab (gb/make-bucketpolicy 'table 0 0 0 0 0 (list 16 32)))
+           (rtab (cgp/dense-recsys-pool-create
+                   "raw_tab" raw-tab 2 "sm_80"
+                   (lambda ((cap-b i64))
+                     (if (fx= cap-b 16)
+                       (rag/recsys-swish-ln-block "sln" 'bf16 cap-b 64 1.0e-5 t nil)
+                       (error (cat "raw table policy probed wrong size " (str cap-b))))))))
+      (check "raw table policy probes car(table)=16" (eq (car rtab) 'ok)))
+    ;; JaggedHstuPool create & replay-step! fail-closed validation regressions
+    (let* ((p1 (cdr (gb/bucket-policy-pow2 64 256)))
+           (p2 (cdr (gb/bucket-policy-pow2 4 16)))
+           (bad-dt (pw/make-jaggedhstucfg 'i32 64 2 64 1 64 t 0 1.0e-5 t t))
+           (bad-msl (pw/make-jaggedhstucfg 'bf16 64 2 64 1 0 t 0 1.0e-5 t t))
+           (bad-nh (pw/make-jaggedhstucfg 'bf16 64 0 64 1 64 t 0 1.0e-5 t t))
+           (bad-hd (pw/make-jaggedhstucfg 'bf16 64 2 0 1 64 t 0 1.0e-5 t t))
+           (bad-ovf (pw/make-jaggedhstucfg 'bf16 64 2147483648 1073741824 1 64 t 0 1.0e-5 t t))
+           (bad-nl (pw/make-jaggedhstucfg 'bf16 64 2 64 0 64 t 0 1.0e-5 t t))
+           (ok-cfg (pw/make-jaggedhstucfg 'bf16 64 2 64 1 64 t 0 1.0e-5 t t))
+           (dummy-w (list (jp/make-jaggedhstulayerweights 1 2 0 3 4 5 6))))
+      (check "jagged-hstu-pool-create rejects unsupported dtype"
+             (let ((r (cgp/jagged-hstu-pool-create "b0" p1 p2 2 bad-dt dummy-w)))
+               (and (eq (car r) 'err) (s/contains (str (cdr r)) "unsupported dtype"))))
+      (check "jagged-hstu-pool-create rejects max-seq-len=0"
+             (let ((r (cgp/jagged-hstu-pool-create "b1" p1 p2 2 bad-msl dummy-w)))
+               (and (eq (car r) 'err) (s/contains (str (cdr r)) "max-seq-len must be > 0"))))
+      (check "jagged-hstu-pool-create rejects num-heads=0"
+             (let ((r (cgp/jagged-hstu-pool-create "b2" p1 p2 2 bad-nh dummy-w)))
+               (and (eq (car r) 'err) (s/contains (str (cdr r)) "num-heads must be > 0"))))
+      (check "jagged-hstu-pool-create rejects head-dim=0"
+             (let ((r (cgp/jagged-hstu-pool-create "b2b" p1 p2 2 bad-hd dummy-w)))
+               (and (eq (car r) 'err) (s/contains (str (cdr r)) "head-dim must be > 0"))))
+      (check "jagged-hstu-pool-create rejects nh*hd overflow"
+             (let ((r (cgp/jagged-hstu-pool-create "b2c" p1 p2 2 bad-ovf dummy-w)))
+               (and (eq (car r) 'err) (s/contains (str (cdr r)) "num-heads * head-dim overflows"))))
+      (check "jagged-hstu-pool-create rejects num-layers=0"
+             (let ((r (cgp/jagged-hstu-pool-create "b2d" p1 p2 2 bad-nl nil)))
+               (and (eq (car r) 'err) (s/contains (str (cdr r)) "num-layers must be > 0"))))
+      (check "jagged-hstu-pool-create rejects mismatched weights length"
+             (let ((r (cgp/jagged-hstu-pool-create "b3" p1 p2 2 ok-cfg nil)))
+               (and (eq (car r) 'err) (s/contains (str (cdr r)) "weights length")))))
     (print "[PASS] Gate 1c: deterministic LRU cache & rollback-safe pool verified")
     t))
+
+;; Gate 1d: non-vacuous validation of jagged-hstu-pool-replay-step! & resolve-jagged-bucket (asserts exact error messages).
+(def- gate1d-replay-validation! ((bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (if (or (equal bin "") (not (sh/exec-p bin)))
+    (progn (print "[SKIP] Gate 1d: daemon binary not found") t)
+    (let ((rs (rt/rt-start bin "cpu")))
+      (if (eq (car rs) 'err)
+        (progn (print (cat "[SKIP] Gate 1d: CPU daemon unavailable: " (str (cdr rs)))) t)
+        (let* ((sess (cdr rs))
+               (p1 (cdr (gb/bucket-policy-pow2 64 256)))
+               (p2 (cdr (gb/bucket-policy-pow2 4 16)))
+               (ok-cfg (pw/make-jaggedhstucfg 'bf16 64 2 64 1 64 t 0 1.0e-5 t t))
+               (big-cfg (pw/make-jaggedhstucfg 'bf16 64 2 64 1 700000000000000000 t 0 1.0e-5 t t))
+               (dummy-w (list (jp/make-jaggedhstulayerweights 1 2 0 3 4 5 6)))
+               (jp-ok (cdr (cgp/jagged-hstu-pool-create "ok_v" p1 p2 2 ok-cfg dummy-w)))
+               (jp-big (cdr (cgp/jagged-hstu-pool-create "big_v" p1 p2 2 big-cfg dummy-w)))
+               (res (xa-try
+                      (lambda ()
+                        (let ((r0 (cgp/jagged-hstu-pool-replay-step! sess jp-ok 1 (list 32 32) 0 2 t 1))
+                              (r1 (cgp/jagged-hstu-pool-replay-step! sess jp-ok 1 (list 32 32) 64 0 t 1))
+                              (r2 (cgp/jagged-hstu-pool-replay-step! sess jp-ok 1 (list 32 32) 64 2 t 0))
+                              (r3 (cgp/jagged-hstu-pool-replay-step! sess jp-ok 1 (list 32 32) 10000000000000000 2 t 1))
+                              (r4 (cgp/jagged-hstu-pool-replay-step! sess jp-ok 1 (list 30 30) 64 2 t 1))
+                              (r5 (cgp/jagged-hstu-pool-replay-step! sess jp-ok 1 (list 32 32) 64 4 t 1))
+                              (r6 (cgp/jagged-hstu-pool-replay-step! sess jp-ok 1 (list -1 65) 64 2 t 1))
+                              (r7 (cgp/jagged-hstu-pool-run! sess jp-big nil
+                                                             (list 600000000000000000 600000000000000000) t)))
+                          (check "replay-step! rejects cap-l=0 before RPC"
+                                 (and (eq (car r0) 'err) (s/contains (str (cdr r0)) "cap-l must be > 0")))
+                          (check "replay-step! rejects cap-b=0 before RPC"
+                                 (and (eq (car r1) 'err) (s/contains (str (cdr r1)) "cap-b must be > 0")))
+                          (check "replay-step! rejects repeat=0 before RPC"
+                                 (and (eq (car r2) 'err) (s/contains (str (cdr r2)) "repeat must be > 0")))
+                          (check "replay-step! rejects cap-l*dm overflow before RPC"
+                                 (and (eq (car r3) 'err) (s/contains (str (cdr r3)) "cap-l * d_model overflows i64")))
+                          (check "replay-step! rejects sum(pad-lens)!=cap-l before RPC"
+                                 (and (eq (car r4) 'err) (s/contains (str (cdr r4)) "sum(pad-lens)=")))
+                          (check "replay-step! rejects len(pad-lens)!=cap-b before RPC"
+                                 (and (eq (car r5) 'err) (s/contains (str (cdr r5)) "len(pad-lens)=")))
+                          (check "replay-step! rejects negative pad-lens entry before RPC"
+                                 (and (eq (car r6) 'err) (s/contains (str (cdr r6)) "negative sequence length")))
+                          (check "jagged-hstu-pool-run! rejects lens sum overflow before RPC"
+                                 (and (eq (car r7) 'err) (s/contains (str (cdr r7)) "jagged lens sum overflows i64")))
+                          t)))))
+          (rt/rt-stop sess)
+          (if (not (eq (at res 0) 'ok))
+            (error (str (at res 1)))
+            (progn (print "[PASS] Gate 1d: jagged-hstu-pool-replay-step! fail-closed validation verified") t)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live CUDA verification on GPU
@@ -924,6 +1149,7 @@
                     (gate1-caps! dir)
                     (gate1-bucketing!)
                     (gate1-lru!)
+                    (gate1d-replay-validation! bin)
                     (gate2-cuda! bin)
                     (gate3-sanitize! dir bin)
                     t)))))
