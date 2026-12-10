@@ -1,0 +1,241 @@
+#!/usr/bin/env alien-run
+;;; Opt-in AlienFS footprint audit fixtures. Fixture bytes are not tier measurements.
+
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+(import freestanding.elf_audit :as elf)
+(import freestanding.toolchain :as tools)
+
+;; Resolve the build inputs relative to this entrypoint, including when called outside the repo.
+(def- root-dir () -> str (!fs-ro !exec)
+  (sh/abs-path (sh/path-join (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")) "../../..")))
+
+;; Return the path of a checked-in freestanding input.
+(def- source-path ((root str) (name str)) -> str
+  (sh/path-join root (cat "examples/alien_os/embedded/freestanding/" name)))
+
+;; Distinguish a design target from a host ABI or unexpected architecture.
+(def- target-x64 ((target str)) -> bool
+  (cond ((equal target "x86_64-none") t)
+        ((equal target "aarch64-none") nil)
+        (else (error (cat "unknown freestanding target: " target)))))
+
+;; Fail closed if any expected instruction or attributed span differs from the linked image.
+(def- require ((ok bool) (message str)) -> bool
+  (if ok t (error (cat "freestanding footprint: " message))))
+
+;; Encode the exact startup allowed by the audit fixture, including its two PC-relative fixups.
+(def- x64-entry ((base i64) (result i64) (probe i64)) -> str
+  (if (fx= probe 0) (s/hex-to-bytes "31c0ebfe")
+    (bytes-concat (list (s/hex-to-bytes "bf29000000e8") (bytes-u32 (fx- probe (fx+ base 10)))
+                        (s/hex-to-bytes "4883e82a8905") (bytes-u32 (fx- result (fx+ base 20)))
+                        (s/hex-to-bytes "ebfe")))))
+
+;; Reconstruct the AArch64 startup; bound the PC-relative branch and address fields before encoding.
+(def- a64-entry ((base i64) (result i64) (probe i64)) -> str
+  (if (fx= probe 0) (s/hex-to-bytes "000080d200000014")
+    (let ((call (fx- probe (fx+ base 4))) (adr (fx- result (fx+ base 12))))
+      (require (and (fx= (fxand call 3) 0) (fx>= call 0) (fx< call 134217728)
+                    (fx>= adr 0) (fx< adr 1048576)) "startup reference out of range")
+      (bytes-concat (list (s/hex-to-bytes "200580d2") (bytes-u32 (fxor 2483027968 (fxshr call 2)))
+                          (s/hex-to-bytes "00a800d1")
+                          (bytes-u32 (fxor 268435457 (fxor (fxshl (fxand adr 3) 29) (fxshl (fxshr adr 2) 5))))
+                          (s/hex-to-bytes "200000b900000014"))))))
+
+;; Bound the entire synchronous call path of this fixture, not an arbitrary ELF program.
+(def- audit-code ((raw str) (layout (map str any)) (x64 bool) (probe bool) (budget i64)) -> (map str any)
+  (let* ((entry (elf/bytes-at-symbol raw layout "_start" ".text" 2))
+         (base (get layout "entry"))
+         (result (elf/bytes-at-symbol raw layout "afs_result" ".data" 1))
+         (addr (elf/symbol-address layout "afs_result"))
+         (probe-addr (if probe (elf/symbol-address layout "xfn_footprint_probe") 0))
+         (leaf (if probe (elf/bytes-at-symbol raw layout "xfn_footprint_probe" ".text" 2) ""))
+         (expected-leaf (if (not probe) "" (s/hex-to-bytes (if x64 "488d4701c3" "00040091c0035fd6"))))
+         (expected-entry (if x64 (x64-entry base addr probe-addr) (a64-entry base addr probe-addr)))
+         (static (if (and x64 probe) 8 0)))
+    (require (equal leaf expected-leaf) "linked probe leaf differs from the frameless instruction sequence")
+    (require (and (equal entry expected-entry) (or (not probe) (fx= probe-addr (fx+ base (len entry))))
+                  (fx= (get layout "text_bytes") (fx+ (len entry) (len leaf)))
+                  (fx= (elf/symbol-address layout "afs_complete") (fx- (fx+ base (len entry)) (if x64 2 4))))
+             "unexpected executable bytes or dropped leaf")
+    (require (and (fx= (len (map-keys (get layout "symbols"))) (if probe 7 6))
+                  (fx= (elf/symbol-address layout "image_base") base)
+                  (fx= (get layout "data_bytes") (len result))
+                  (equal (s/bytes-to-hex result)
+                         "0000000000000000e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"))
+             "unexpected globals or result record")
+    (require (and (fx= (get layout "rodata_bytes") 0) (fx= (get layout "bss_bytes") 0)
+                  (not (has (get layout "sections") ".rodata")) (not (has (get layout "sections") ".bss")))
+             "unexpected rodata or bss content")
+    (require (and (fx>= budget 0) (fx<= static budget) (fx<= static (get layout "stack_bytes")))
+             "static stack exceeds budget or reservation")
+    (put (del (del (del layout "symbols") "sections") "entry") "static_stack_bytes" static)))
+
+;; Create a new private evidence directory and refuse to overwrite any existing path.
+(def- new-directory ((path str)) -> str (!fs-ro !exec)
+  (let ((mkdir (sh/sys-which "mkdir")))
+    (if (null mkdir) (error "mkdir not found")
+      (progn (tools/exec-ok (list mkdir "-m" "700" "--" path)) path))))
+
+;; Compile the host-only emitter once per fixture run, shared across the two carriers.
+(def- make-emitter ((root str) (out str)) -> str (!fs-ro !fs !exec)
+  (let* ((compiler (sh/path-join root "build/alien-compiler"))
+         (driver (sh/path-join out "driver.aln"))
+         (binary (sh/path-join out "emitter")))
+    (require (sh/exec-p compiler) "build/alien-compiler missing; run make first")
+    (write-file driver (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
+                                          (read-file (source-path root "emit_probe.aln")))))
+    (tools/exec-ok (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" driver "--out-elf" binary))
+    binary))
+
+;; Wrap the exact encoded bytes in a sized ELF relocatable and retain its verified MIR dump.
+(def- emit-leaf ((root str) (dir str) (emitter str) (x64 bool)) -> str (!fs-ro !fs !exec)
+  (let* ((src (source-path root "audit_probe.aln")) (verify (sh/path-join root "build/alien-ir-verify"))
+         (raw (sh/path-join dir "probe.bin")) (mir (sh/path-join dir "probe.mir"))
+         (wrapper (sh/path-join dir "probe.S")))
+    (require (sh/exec-p verify) "build/alien-ir-verify missing; run make first")
+    (tools/exec-ok (list emitter "--call" "xa-afp-emit-probe" "--args" (str (list src (if x64 "x86-64" "aarch64") dir))))
+    (let ((verified (tools/exec-ok (list verify "--strict-unpriv" "--air-file" mir))))
+      (require (and (s/starts-with verified "IR-VERIFY PASS (")
+                    (s/ends-with (s/trim verified) " air_fns=0 mir_fns=1 mir_insts=3")) "unexpected strict MIR verifier result")
+      (write-file (sh/path-join dir "probe.verify") verified))
+    (write-file wrapper
+      (cat ".section .text.afs_leaves,\"ax\",%progbits\n.globl xfn_footprint_probe\n"
+           ".type xfn_footprint_probe, %function\nxfn_footprint_probe:\n.incbin " (json/stringify raw) "\n"
+           ".size xfn_footprint_probe, .-xfn_footprint_probe\n.section .note.GNU-stack,\"\",%progbits\n"))
+    wrapper))
+
+;; Assemble directly for the carrier, with no compiler-generated startup or libraries.
+(def- assemble ((root str) (as-path str) (x64 bool) (probe bool) (src str) (dst str)) -> str !exec
+  (let ((arch (if x64 (list "--64") (list "--target=aarch64-none-elf" "-c")))
+        (defsym (cond ((not probe) nil) (x64 (list "--defsym" ".Laudit_probe=1"))
+                      (else (list "-Wa,-defsym,.Laudit_probe=1")))))
+    (tools/exec-ok (cons as-path (append arch defsym (list "-I" (source-path root "") src "-o" dst))))
+    dst))
+
+;; Link static load segments using the same flags for the fixtures and link negatives.
+(def- link-args ((script str) (cfg (map str any)) (x64 bool) (dst str) (objs (list str))) -> (list str)
+  (append (list (get cfg "linker") "-m" (get cfg "emulation") "--no-undefined" "--gc-sections" "--build-id=none"
+                "-z" "max-page-size=4096" "-T" script
+                (if x64 "--defsym=image_base=0x02000000" "--defsym=image_base=0x42000000")
+                "-Map" (cat dst ".map") "-o" dst) objs))
+
+;; Keep identity, section and static-stack evidence for the exact ELF, without claiming execution.
+(def- build-image ((root str) (dir str) (cfg (map str any)) (target str) (wrapper (? str))) -> (map str any) (!fs-ro !exec)
+  (let* ((x64 (target-x64 target)) (probe (not (null wrapper))) (name (if probe "probe" "baseline"))
+         (dst (sh/path-join dir (cat name ".elf"))) (asm (get cfg "assembler"))
+         (start (assemble root asm x64 probe (source-path root (if x64 "start_x64.S" "start_a64.S"))
+                          (sh/path-join dir (cat name "-start.o"))))
+         (objs (if (null wrapper) (list start) (list start (assemble root asm x64 nil wrapper (sh/path-join dir "probe.o"))))))
+    (tools/exec-ok (link-args (source-path root "image.ld") cfg x64 dst objs))
+    (let* ((raw (read-file dst)) (layout (elf/audit-image raw target)) (metrics (audit-code raw layout x64 probe 4096)))
+      (if probe
+        (require (equal (elf/bytes-at-symbol raw layout "xfn_footprint_probe" ".text" 2)
+                        (read-file (sh/path-join dir "probe.bin"))) "linked leaf byte provenance mismatch")
+        t)
+      (let ((out (put (put metrics "elf_sha256" (tools/sha256-file dst)) "map_sha256" (tools/sha256-file (cat dst ".map")))))
+        (if probe (put out "leaf_sha256" (tools/sha256-file (sh/path-join dir "probe.bin"))) out)))))
+
+;; Reject an actual unresolved call from a kept input section with the production link flags.
+(def- negative-host-call ((root str) (dir str) (cfg (map str any)) (x64 bool)) -> bool (!fs !exec)
+  (let* ((src (sh/path-join dir "negative-host.S")) (obj (sh/path-join dir "negative-host.o")))
+    (write-file src (cat ".section .text.afs_leaves,\"ax\",%progbits\n" (if x64 "call puts\n" "bl puts\n")))
+    (assemble root (get cfg "assembler") x64 nil src obj)
+    (let ((r (sh/exec-cmd (link-args (source-path root "image.ld") cfg x64 (sh/path-join dir "negative-host.elf")
+                                    (list (sh/path-join dir "baseline-start.o") obj)) "")))
+      (require (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "undefined") (s/contains (at r 2) "puts"))
+               "link did not reject the expected undefined host call"))))
+
+;; Retain a link that is static and non-overlapping but omits the lower guard span.
+(def- link-guard-negative ((root str) (dir str) (cfg (map str any)) (x64 bool)) -> str (!fs-ro !fs !exec)
+  (let* ((script (sh/path-join dir "negative-guard.ld")) (dst (sh/path-join dir "negative-guard.elf"))
+         (orig (read-file (source-path root "image.ld")))
+         (bad (s/replace-all orig "ALIGN(4096) + 4096" "ALIGN(4096)")))
+    (require (not (equal orig bad)) "negative guard fixture did not remove the reserved gap")
+    (write-file script bad)
+    (tools/exec-ok (link-args script cfg x64 dst (list (sh/path-join dir "baseline-start.o"))))
+    dst))
+
+;; Link an extra object injecting unpinned .rodata.afs and .bss.afs bytes to test exact-bytes rejection.
+(def- link-rodata-bss-negative ((root str) (dir str) (cfg (map str any)) (x64 bool) (wrapper str)) -> str (!fs !exec)
+  (let* ((src (sh/path-join dir "negative-rodata-bss.S"))
+         (obj (sh/path-join dir "negative-rodata-bss.o"))
+         (dst (sh/path-join dir "negative-rodata-bss.elf"))
+         (leaf-obj (sh/path-join dir "probe-leaf.o")))
+    (write-file src ".section .rodata.afs,\"a\",%progbits\n.byte 0xcc,0xcc,0xcc,0xcc\n.section .bss.afs,\"aw\",%nobits\n.space 64\n")
+    (assemble root (get cfg "assembler") x64 nil src obj)
+    (assemble root (get cfg "assembler") x64 nil wrapper leaf-obj)
+    (tools/exec-ok (link-args (source-path root "image.ld") cfg x64 dst
+                              (list (sh/path-join dir "probe-start.o") leaf-obj obj)))
+    dst))
+
+;; Build both distinct audit fixtures or give a concrete tool skip for this carrier.
+(def- build-target ((root str) (out str) (emitter str) (target str) (cfg (map str any))) -> (map str any) (!fs-ro !fs !exec)
+  (if (not (equal (get cfg "reason") ""))
+    (map "status" "skipped" "target" target "reason" (get cfg "reason"))
+    (let* ((dir (new-directory (sh/path-join out target))) (x64 (target-x64 target))
+           (baseline (build-image root dir cfg target nil))
+           (wrapper (emit-leaf root dir emitter x64))
+           (probe (build-image root dir cfg target wrapper))
+           (run-reason (if (null (get cfg "qemu")) (cat (get cfg "qemu_name") " not found")
+                         "exact-ELF system loader and guard audit not implemented"))
+           (record (map "status" "audited-fixtures" "target" target "baseline" baseline "probe" probe
+                        "execution" (map "status" "not-run" "reason" run-reason))))
+      (negative-host-call root dir cfg x64)
+      (link-guard-negative root dir cfg x64)
+      (link-rodata-bss-negative root dir cfg x64 wrapper)
+      (write-file (sh/path-join dir "tools.json")
+        (cat (json/stringify (map "assembler" (tools/tool-manifest (get cfg "assembler") t)
+                                  "linker" (tools/tool-manifest (get cfg "linker") t)
+                                  "emulation" (get cfg "emulation")
+                                  "verifier" (tools/tool-manifest (sh/path-join root "build/alien-ir-verify") nil))) "\n"))
+      (write-file (sh/path-join dir "fixtures.json") (cat (json/stringify record) "\n"))
+      record)))
+
+;; Pin exact source and tool bytes, without baking local paths into diagnostic ELF files.
+(def- source-digests ((root str) (files (list str)) (acc (map str str))) -> (map str str) (!fs-ro !exec)
+  (if (null files) acc
+    (let ((name (car files)))
+      (source-digests root (cdr files) (put acc name (tools/sha256-file (source-path root name)))))))
+
+;; Retain ELF, relocatables, map, MIR and host-tool identities for local audit only.
+(def- run-fixtures ((root str) (path str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((x (tools/tools-for "x86_64-none")) (a (tools/tools-for "aarch64-none"))
+         (out (new-directory (sh/abs-path path)))
+         (emitter (if (and (not (equal (get x "reason") "")) (not (equal (get a "reason") ""))) ""
+                    (make-emitter root out))))
+    (if (equal emitter "") t
+      (write-file (sh/path-join out "inputs.json")
+        (cat (json/stringify
+               (map "fixture_sources" (source-digests root (list "audit_probe.aln" "emit_probe.aln" "result.inc"
+                                                                "start_x64.S" "start_a64.S" "image.ld") (map))
+                    "bundle_sha256" (tools/sha256-file (sh/path-join root "src/xa_compiler_all.aln"))
+                    "compiler" (tools/tool-manifest (sh/path-join root "build/alien-compiler") nil)
+                    "emitter_sha256" (tools/sha256-file emitter))) "\n")))
+    (print (json/stringify (map "x86_64_none" (build-target root out emitter "x86_64-none" x)
+                                "aarch64_none" (build-target root out emitter "aarch64-none" a))))
+    0))
+
+;; Return a Section 3.2 skip only for a missing build tool; incomplete inventories fail closed.
+(def- target-record ((target str)) -> (map str any) (!fs-ro !exec)
+  (let ((reason (get (tools/tools-for target) "reason")))
+    (if (equal reason "")
+      (error (cat target ": required T0/T1/T1-Enc inventories are incomplete; refusing to publish fixture sizes"))
+      (map "status" "skipped" "target" target "reason" reason))))
+
+;; Keep publication separate from the diagnostic fixture runner.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal args (list "--json"))
+       (let* ((x (target-record "x86_64-none")) (a (target-record "aarch64-none")))
+         (print (json/stringify (map "x86_64_none" x "aarch64_none" a))) 0))
+      ((and (fx= (len args) 2) (equal (car args) "--audit-fixtures")) (run-fixtures (root-dir) (nth 1 args)))
+      ((and (fx= (len args) 5) (equal (car args) "--audit-image"))
+       (let* ((target (nth 1 args)) (kind (nth 3 args)) (raw (read-file (nth 2 args)))
+              (budget (string-to-number (nth 4 args))))
+         (require (and (or (equal kind "baseline") (equal kind "probe")) (fixnump budget)) "invalid fixture kind or budget")
+         (print (json/stringify (audit-code raw (elf/audit-image raw target) (target-x64 target) (equal kind "probe") budget)))
+         0))
+      (t (print-err "usage: freestanding_footprint.aln --json | --audit-fixtures DIR | --audit-image TARGET ELF baseline|probe STACK_BUDGET") 2))))
