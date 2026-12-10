@@ -1324,6 +1324,12 @@ int am_app_commit(AmApp *app, uint64_t token) {
         am_app_leave(app);
         return AM_ERR_INVALID;
     }
+#ifdef AM_RT_AOT_ONLY
+    if (t->staged_code_slot != app->code_active) {
+        am_app_leave(app);
+        return AM_ERR_INVALID;
+    }
+#endif
     app->committed_measure_env_gen = t->measure_env_gen;
     app->committed_vp = t->vp;
     if (t->tree_changed) {
@@ -1338,10 +1344,12 @@ int am_app_commit(AmApp *app, uint64_t token) {
         app->committed_state = t->staged_state;
     }
     if (t->compacted) app->old_active ^= 1U;
+#ifndef AM_RT_AOT_ONLY
     if (t->staged_code_slot != app->code_active) {
         app->code[app->code_active].loaded = false;
         app->code_active = t->staged_code_slot;
     }
+#endif
     app->committed_code_epoch = t->staged_code_epoch;
     app->pending_async_count = t->pending_async_count;
     for (uint32_t i = 0; i < t->pending_async_count; ++i) app->pending_async[i] = t->pending_async[i];

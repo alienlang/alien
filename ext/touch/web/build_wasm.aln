@@ -520,18 +520,31 @@
   (if (s/starts-with name "/") (if (sh/exec-p name) name nil) (sh/which name)))
 
 ;; Try the candidate compiler's bundled linker before a generic PATH lookup.
-(def- find-linker ((cc str)) -> (? str) (!fs-ro !exec)
+;; When bundled-only is true, require an absolute bundled wasm-ld path so a
+;; newer host clang does not accidentally pair with an unrelated PATH ld.lld.
+(def- find-linker ((cc str) (bundled-only bool)) -> (? str) (!fs-ro !exec)
   (let ((override (sh/getenv-or "ALIEN_WASM_LD" "")))
-    (if (not (equal override "")) (executable override)
+    (if (not (equal override ""))
+      (executable override)
       (let* ((r (sh/exec-cmd (list cc "--print-prog-name=wasm-ld") ""))
-             (name (s/trim (at r 1))))
-        (or (and (= (at r 0) 0) (not (equal name "")) (executable name)) (executable "wasm-ld"))))))
+             (name (s/trim (at r 1)))
+             (bundled (and (= (at r 0) 0) (s/starts-with name "/") (executable name))))
+        (cond
+          (bundled bundled)
+          (bundled-only nil)
+          (t
+           (or (and (= (at r 0) 0) (not (equal name "")) (executable name)) (executable "wasm-ld"))))))))
+
+;; Scan candidates for a complete clang+wasm-ld pair, preferring bundled pairs first.
+(def- find-toolchain-pass ((candidates (list str)) (bundled-only bool)) -> (tuple str str) (!fs-ro !exec)
+  (if (null candidates) (tuple "" "")
+    (let* ((cc (executable (car candidates))) (ld (if cc (find-linker cc bundled-only) nil)))
+      (if (and cc ld) (tuple cc ld) (find-toolchain-pass (cdr candidates) bundled-only)))))
 
 ;; A clang installation without wasm-ld is not a complete toolchain.
 (def- find-toolchain ((candidates (list str))) -> (tuple str str) (!fs-ro !exec)
-  (if (null candidates) (tuple "" "")
-    (let* ((cc (executable (car candidates))) (ld (if cc (find-linker cc) nil)))
-      (if (and cc ld) (tuple cc ld) (find-toolchain (cdr candidates))))))
+  (let ((t1 (find-toolchain-pass candidates t)))
+    (if (not (equal (at t1 0) "")) t1 (find-toolchain-pass candidates nil))))
 
 ;; Run a preflighted tool, propagating its diagnostic on any nonzero return.
 (def- command ((argv (list str))) -> str !exec
@@ -615,7 +628,7 @@
          (src (cons (cat web "/am_wasm_aot_exports.c") (prefix-names (cat core "/") engine)))
          (flags (list cc "--target=wasm32" "-std=c11" "-Oz" "-flto" "-ffreestanding" "-fno-builtin"
                       "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
-                      "-mllvm" "-inline-threshold=-100"
+                      "-mllvm" "-inline-threshold=-10"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
                       "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
          (file "alien_touch_core.wasm")
@@ -624,7 +637,7 @@
     (let ((objects (compile-files src flags tmp nil)))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--merge-data-segments" "--lto-O3"
-                             "-mllvm" "-inline-threshold=-100" "-o" wasm) objects)))
+                             "-mllvm" "-inline-threshold=-10" "-o" wasm) objects)))
     (check-bound-sources core (bound-sources))
     (let* ((bytes (strip-custom-sections (read-file wasm) t))
            (stripped (cat tmp "/stripped_" file))
@@ -632,8 +645,8 @@
            (raw (len bytes))
            (gz (len (command (list gzip "-6nc" stripped)))))
       (need (and (>= raw 8) (equal (sub bytes 1 4) "asm") (= (byte bytes 0) 0)) "bad Wasm header")
-      (need (<= raw (* 1024 70)) "AOT core raw size budget exceeded")
-      (need (<= gz (* 1024 33)) "AOT core gzip size budget exceeded")
+      (need (<= raw (* 1024 69)) "AOT core raw size budget exceeded")
+      (need (<= gz (* 1024 32)) "AOT core gzip size budget exceeded")
       (need (sh/mkdir-p out-dir) "cannot create output directory")
       (need (sh/write-atomic (cat out-dir "/" file) bytes 420) "could not publish AOT core Wasm")
       (print (cat file ": raw=" (str raw) " gzip=" (str gz) " bytes"))

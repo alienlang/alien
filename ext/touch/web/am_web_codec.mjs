@@ -3,8 +3,10 @@ export { AM };
 const Q4MIN = AM.AM_Q4_COORD_MIN, Q4MAX = AM.AM_Q4_COORD_MAX;
 const inQ4 = (v) => v >= Q4MIN && v <= Q4MAX;
 const isI32 = (v) => Number.isInteger(v) && v >= -2147483648 && v <= 2147483647;
-export const viewCount = AM.amProfileViewCount, evAdmitted = AM.amProfileEventAdmitted, effAdmitted = AM.amProfileEffectAdmitted;
-export const capMask = AM.amProfileCapMask, propIsI32 = AM.amProfilePropI32Admitted, propIsStr = AM.amProfilePropStrAdmitted;
+export const viewCount = AM.amProfileViewCount, propIsI32 = AM.amProfilePropI32Admitted, propIsStr = AM.amProfilePropStrAdmitted;
+export const evAdmitted = AM.amProfileEventAdmitted;
+export const effAdmitted = AM.amProfileEffectAdmitted;
+export const capMask = AM.amProfileCapMask;
 export const evBindable = (p, k) => AM.amProfileEventBindable(p, p > 1 ? 12 : 0, k);
 const R = { 3: [16, 4096], 4: [100, 900], 5: [0, Q4MAX], 6: [0, Q4MAX], 8: [0, 255], 10: [0, 1], 11: [0, 1], 12: [0, 1],
 14: [0, 65535], 15: [0, 2], 17: [0, Q4MAX], 23: [16, 4096], 24: [Q4MIN, Q4MAX], 25: [Q4MIN, Q4MAX], 26: [-5760, 5760],

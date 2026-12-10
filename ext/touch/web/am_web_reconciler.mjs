@@ -1,12 +1,13 @@
 import { AM, AmInvalid, isKindId, utf8Len, cssTransform } from "./am_web_codec.mjs";
 import { EMPTY_LEDGER, ledgerRetain } from "./am_web_gestures.mjs";
 import { fontCss, renderPlan } from "./am_web_measure.mjs";
+export const AM_WEB_MAX_SENTINEL_PX = 4194304;
 const bad = (m) => { throw new AmInvalid(String(m)); };
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-export const AM_WEB_MAX_SENTINEL_PX = 4194304;
+const OA = Object.assign, ST = (e, s) => OA(e.style, s);
 export class AbortBreaker {
 constructor(now) { this.now = now; this.h = []; }
-hit() { const t = this.now(); this.h = this.h.filter((x) => t - x < 10000).concat(t); return this.h.length >= 3; }
+hit() { const t = this.now(); return (this.h = this.h.filter((x) => t - x < 10000).concat(t)).length >= 3; }
 }
 export const emptyShadow = () => ({ nodes: new Map(), root: 0, stack: [] });
 const cloneShadow = (sh) => ({ ...sh, stack: sh.stack.slice(),
@@ -59,9 +60,9 @@ export const fwdScroll = (l, m, p) => (p <= 0 || m <= 0 || l <= 0 ? 0 : l >= m ?
 export const invScroll = (p, m, mp, e) => (mp <= 0 || m <= 0 || p <= 0 ? 0 : p >= mp - e ? m : clamp(Math.round((p / mp) * m), 0, m));
 export function sheetGeometry(vp, d) { const large = Math.max(0, vp.hQ4 - vp.safeTopQ4 - AM.AM_SHEET_TOP_MARGIN_Q4) / 16; return { large, height: d ? Math.round(large / 2) : large }; }
 export class ModalHistory {
-constructor(h, id, count, navPop) { Object.assign(this, { h, id, count, navPop, seq: 0, active: 0, cleanup: false }); }
+constructor(h, id, count, navPop) { OA(this, { h, id, count, navPop, seq: 0, active: 0, cleanup: false }); }
 st(amModal, amBase, markerSeq) { return { amModal, amBase, hostId: this.id, markerSeq }; }
-mark(fn) { this.active = ++this.seq; this.h[fn](this.st(true, false, this.active), ""); }
+mark(fn) { this.h[fn](this.st(true, false, this.active = ++this.seq), ""); }
 push() {
 const s = this.h.state;
 if (!(s?.amBase && s.hostId === this.id)) this.h.replaceState({ ...s, ...this.st(false, true, 0) }, "");
@@ -99,24 +100,25 @@ const txOf = (e, sh) => { const m = sh.nodes.get(e.root)?.p[21]; return TX[m > 0
 const lKey = (e) => `${e.screen}:${e.root}:${e.pres}`;
 const px = (v) => v / 16 + "px";
 const TAGS = { 5: "button", 6: "input", 7: "img", 10: "input" };
+const SCR = { overflowY: "auto", overscrollBehaviorY: "contain" };
 export class Reconciler {
 constructor(o) {
-Object.assign(this, o, { els: new Map(), committed: emptyShadow(), vp: { wQ4: 0, hQ4: 0, safeTopQ4: 0 }, layers: [], gen: 0 });
+OA(this, o, { els: new Map(), committed: emptyShadow(), vp: { wQ4: 0, hQ4: 0, safeTopQ4: 0 }, layers: [], gen: 0 });
 this.assetUrl ||= (id) => "./assets/" + id;
 if (this.win?.getComputedStyle?.(o.mount)?.position === "static") o.mount.style.position = "relative";
 (this.main = this.div(o.mount, { position: "absolute", inset: "0" })).className = "am-m";
 }
-div(p, s) { const d = this.doc.createElement("div"); Object.assign(d.style, s); p.appendChild(d); return d; }
+div(p, s) { const d = this.doc.createElement("div"); ST(d, s); p.appendChild(d); return d; }
 red() { return !!this.win?.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches; }
 publish({ patch, sh, td, cr, st, sc }) {
-const prev = this.committed, count = prev.stack.length, old = patch.reset ? emptyShadow() : prev;
+const prev = this.committed, count = prev.stack.length, old = patch.reset ? emptyShadow() : prev, E = this.els, N = sh.nodes;
 if (!patch.reset && st.has(0) && count > sh.stack.length) this.ghostPop(sh);
 if (patch.reset) this.teardown();
-for (const [id, r] of this.els) if (!sh.nodes.has(id)) this.drop(id, r);
-for (const id of cr) this.create(sh.nodes.get(id));
-for (const p of st) if (sh.nodes.has(p)) this.els.get(p).box.replaceChildren(...sh.nodes.get(p).children.map((c) => this.els.get(c).el));
-for (const id of td) if (sh.nodes.has(id)) this.apply(sh.nodes.get(id), old.nodes.get(id), cr.has(id));
-for (const o of sc) { const r = this.els.get(o.id); if (r?.list && (o.op === 15 || o.jump > r.list.jump)) { r.list.jump = o.jump; this.setScroll(r, o.target); } }
+for (const [id, r] of E) if (!N.has(id)) this.drop(id, r);
+for (const id of cr) this.create(N.get(id));
+for (const p of st) if (N.has(p)) E.get(p).box.replaceChildren(...N.get(p).children.map((c) => E.get(c).el));
+for (const id of td) if (N.has(id)) this.apply(N.get(id), old.nodes.get(id), cr.has(id));
+for (const o of sc) { const r = E.get(o.id); if (r?.list && (o.op === 15 || o.jump > r.list.jump)) { r.list.jump = o.jump; this.setScroll(r, o.target); } }
 if (st.has(0) || patch.reset) this.present(sh, patch.reset);
 else this.layers.forEach((l, i) => this.sizeL(l, sh.stack[i], sh));
 this.committed = sh; this.cb.modalChanged(count, sh.stack.length);
@@ -130,12 +132,12 @@ const done = () => g.remove(); g.addEventListener?.("animationend", done, { once
 }
 create(n) {
 const k = n.kind, el = this.doc.createElement(TAGS[k] || "div"), r = { el, box: el };
-Object.assign(el.style, { position: "absolute", boxSizing: "border-box", margin: "0", padding: "0" });
+ST(el, { position: "absolute", boxSizing: "border-box", margin: "0", padding: "0" });
 if (k === 10) el.type = "checkbox";
 if (k === 5) el.type = "button";
 if (k === 7) { el.draggable = false; el.alt = ""; }
 if (k === 8 || k === 9) {
-Object.assign(el.style, { overflowY: "auto", overscrollBehaviorY: "contain" });
+ST(el, SCR);
 r.box = this.div(el, { position: "relative", width: "100%" });
 if (k === 9) {
 el.setAttribute("role", "list"); (r.track = r.box).style.overflow = "hidden";
@@ -151,7 +153,8 @@ el.dataset.amId = n.id; this.els.set(n.id, r);
 apply(n, prev, fresh) {
 const r = this.els.get(n.id), p = n.p, str = n.s, k = n.kind, text = str[100] ?? "", v = visual(p), el = this.mount.amHook?.(n, r) || r.el;
 const fz = p[3] ?? 224, fw = p[4] ?? 400;
-Object.assign(el.style, n.f ? { left: px(n.f[0]), top: px(n.f[1]), width: px(n.f[2]), height: px(n.f[3]) } : {}, {
+ST(el, n.f ? { left: px(n.f[0]), top: px(n.f[1]), width: px(n.f[2]), height: px(n.f[3]) } : {});
+ST(el, {
 backgroundColor: v.backgroundColor, opacity: v.opacity, color: v.color, font: fontCss(fz, fw),
 borderRadius: px(p[5] | 0), border: p[6] ? `${px(p[6])} solid ${color(p[7] | 0)}` : "", zIndex: "" + (p[9] | 0),
 textAlign: ["left", "center", "right"][p[15] | 0], transformOrigin: "50% 50%",
@@ -191,14 +194,14 @@ const cfg = n.s[109] ?? "", w = n.f ? n.f[2] / 16 : 0, h = n.f ? n.f[3] / 16 : 0
 if (fresh || !r.nat) {
 const nat = (r.nat = { mount: ++this.gen, bind: ++this.gen, scope: new AbortController() }), f = this.registry?.view(n.s[108]), m = nat.mount;
 if (f) try {
-nat.inst = f.create(n.s[108], { signal: nat.scope.signal, emitEvent: (c, a1, a2, s, ev) => this.cb.native(n.id, nat, m, c, a1, a2, s, ev) });
-const i = nat.inst; r.el.appendChild(i.el); i.updateConfig(cfg); i.setFrame(w, h);
+const i = nat.inst = f.create(n.s[108], { signal: nat.scope.signal, emitEvent: (c, a1, a2, s, ev) => this.cb.native(n.id, nat, m, c, a1, a2, s, ev) });
+r.el.appendChild(i.el); i.updateConfig(cfg); i.setFrame(w, h);
 } catch { this.kill(r, true); }
 return;
 }
-const nat = r.nat, cfgC = (prev?.s[109] ?? "") !== cfg;
+const nat = r.nat, cfgC = (prev?.s[109] ?? "") !== cfg, i = nat.inst;
 if ((prev?.b[18] | 0) !== (n.b[18] | 0)) nat.bind = ++this.gen;
-const i = nat.inst; if (i) try { if (cfgC) i.updateConfig(cfg); if (cfgC || String(prev?.f) !== String(n.f)) i.setFrame(w, h); } catch { this.kill(r, true); }
+if (i) try { if (cfgC) i.updateConfig(cfg); if (cfgC || String(prev?.f) !== String(n.f)) i.setFrame(w, h); } catch { this.kill(r, true); }
 }
 kill(r, destroy) {
 const nat = r.nat, i = nat.inst;
@@ -229,8 +232,7 @@ const k = lKey(e), tx = txOf(e, sh);
 let l = prev.get(k);
 if (l) prev.delete(k);
 else {
-l = this.div(this.mount, { position: "absolute", left: "0", right: "0",
-overflowY: "auto", overscrollBehaviorY: "contain", ...(e.pres === 2 ? {} : { top: "0" }) });
+l = this.div(this.mount, { position: "absolute", left: "0", right: "0", ...SCR, ...(e.pres === 2 ? {} : { top: "0" }) });
 l.amK = k; l.setAttribute("role", "dialog");
 l.addEventListener("keydown", (ev) => ev.key === "Escape" && this.cb.navPop(() => {}));
 this.div(l, { position: "relative", width: "100%" }).appendChild(this.els.get(e.root).el);
@@ -271,7 +273,7 @@ const L = r.list, top = r.el.scrollTop, t = this.cb.now(), e = L.exp;
 this.place(r); L.exp = null;
 if (e && Math.abs(top - e.top) <= 1 && t <= e.until && L.gen === e.gen) return;
 const log = this.toLog(r, top), vel = L.t ? Math.round(((log - L.log) * 1000) / Math.max(1, t - L.t)) : 0;
-Object.assign(L, { log, t, seq: L.seq + 1 });
+OA(L, { log, t, seq: L.seq + 1 });
 this.cb.emitContinuous({ kind: 6, target: id, handler: this.cb.bound(id, 6), arg0: log, arg1: r.el.clientHeight * 16,
 arg2: vel | 0, arg3: this.cb.epoch(), arg4: r.lw ? L.gen : 0, aux: L.seq });
 }

@@ -146,8 +146,19 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
     return (c.off + (AM_SLAB_ALIGN - 1U)) & ~(size_t)(AM_SLAB_ALIGN - 1U);
 }
 
+/* Under AM_WASM_AOT_ONLY, am_wasm_init exclusively passes one of the three
+ * static tier configs (WIDGET/COMPACT/FEED), so pointer-identity validation
+ * suffices and dead-strips the generic am_slab_config_valid() checks. */
+static bool slab_cfg_ok(const AmSlabConfig *cfg) {
+#ifdef AM_WASM_AOT_ONLY
+    return cfg == &AM_SLAB_WIDGET || cfg == &AM_SLAB_COMPACT || cfg == &AM_SLAB_FEED;
+#else
+    return am_slab_config_valid(cfg);
+#endif
+}
+
 size_t am_app_required_bytes_for(const AmSlabConfig *cfg) {
-    if (!am_slab_config_valid(cfg)) return 0;
+    if (!slab_cfg_ok(cfg)) return 0;
     return slab_plan(NULL, NULL, cfg);
 }
 
@@ -158,7 +169,7 @@ size_t am_app_required_bytes(void) {
 static AmApp *app_init_in(uint32_t profile, void *mem, size_t len, uint32_t policy,
                           bool owns, AmFreeFn fr, const AmSlabConfig *cfg) {
     if (!am_profile_valid(profile)) return NULL;
-    if (cfg == NULL || !am_slab_config_valid(cfg)) return NULL;
+    if (cfg == NULL || !slab_cfg_ok(cfg)) return NULL;
     if (mem == NULL || ((uintptr_t)mem & 15U) != 0U) return NULL;
     size_t need = slab_plan(NULL, NULL, cfg);
     if (len < need) return NULL;

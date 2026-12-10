@@ -39,6 +39,83 @@
           "space-free import {a,b} parsed and rewritten cleanly")
     t))
 
+;; Verify Wave 24B bundler passes: dead AM alias pruning, intra-module ALL_CAPS const folding
+;; (with destructuring/param shadow rejection and ctrl-paren non-shadowing), and slim internal mangling.
+(def- test-w24b-bundler () -> i64
+  (let* ((proto (cat "export const A = 7;\nexport const B = -3;\n"
+                     "export function aliveFn(x) { return x === 1 ? A : [B, A][x]; }\n"
+                     "export function deadFn(x) { return x + 99; }\n"))
+         (codec (cat "import * as AM from \"./am_web_protocol.mjs\";\nexport { AM };\n"
+                     "export const deadAlias = AM.deadFn;\n"
+                     "export function useAlive(v) { return AM.aliveFn(v); }\n"))
+         (meas "export class TextMeasurer {}\n")
+         (nat (cat "export class AlienWebNativeRegistry {}\n"
+                   "export function installStandardServices() {}\n"
+                   "export function scanFlatJson() {}\n"))
+         (gest (cat "const FOO = 11, BAR = -5;\n"
+                    "export function gestHelper(x) { if (x === FOO) return [FOO, BAR, BAR ** 2]; return 0; }\n"))
+         (gest-sh (cat "const FOO = 11;\n"
+                       "export function gestShadow(x) { const [FOO] = x; return FOO; }\n"))
+         (gest-tdz (cat "console.log(LATE);\nconst LATE = 11;\n"
+                        "const mObj = { FOO() { return 1; }, get BAR() { return 2; } };\n"
+                        "export function gestTdz() { return LATE + mObj[\"FOO\"](); }\n"))
+         (gest-mth (cat "const FOO = 11;\n"
+                        "export function gestMth() { return ({ FOO() { return 1; } })[\"FOO\"]() + FOO; }\n"))
+         (gest-upd (cat "const FOO = 11, BAR = 2, BAZ = 3, QUX = 4;\n"
+                        "export function gestUpd() { (FOO) += 1; ((BAR))++; ++(BAZ); QUX ??= 5; return FOO; }\n"))
+         (rec (cat "import { useAlive } from \"./am_web_codec.mjs\";\n"
+                   "import { gestHelper } from \"./am_web_gestures.mjs\";\n"
+                   "const keepProp = (o) => o.keepProp;\n"
+                   "const keepMeth = 1;\n"
+                   "const mObj = { keepMeth() { return 2; }, get keepGet() { return 3; } };\n"
+                   "const keepGet = 4;\n"
+                   "const inTmpl = 1;\n"
+                   "export function keepShort() { return { keepShort }; }\n"
+                   "export function keepUserDestr() { const _p = { keepUserDestr: 9 }; const { keepUserDestr } = _p; return keepUserDestr; }\n"
+                   "export function recWork(v) { return useAlive(v) + gestHelper(v) + keepProp({ keepProp: 1 }) + mObj[\"keepMeth\"]() + keepMeth + keepGet + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr() + `${inTmpl}`; }\n"))
+         (host (cat "import { recWork, keepShort, keepUserDestr } from \"./am_web_reconciler.mjs\";\n"
+                    "export class AlienWebHost { run(v) { return recWork(v) + (keepShort().keepShort === keepShort ? 1 : 0) + keepUserDestr(); } }\n"
+                    "const meta = (n) => globalThis.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+                    "export async function boot() { return new AlienWebHost(); }\n"
+                    "if (meta(\"alien-wasm\")) boot().catch((e) => console.error(e));\n"))
+         (slim (wb/bundle-core-js-slim proto codec meas nat gest rec host))
+         (sh-out (wb/bundle-core-js-sources proto codec meas nat gest-sh
+                   "export function R() {}\n"
+                   "export class AlienWebHost {}\nexport async function boot() {}\n"))
+         (tdz-out (wb/bundle-core-js-sources proto codec meas nat gest-tdz
+                    "export function R() {}\n"
+                    "export class AlienWebHost {}\nexport async function boot() {}\n"))
+         (mth-out (wb/bundle-core-js-sources proto codec meas nat gest-mth
+                    "export function R() {}\n"
+                    "export class AlienWebHost {}\nexport async function boot() {}\n"))
+         (upd-out (wb/bundle-core-js-sources proto codec meas nat gest-upd
+                    "export function R() {}\n"
+                    "export class AlienWebHost {}\nexport async function boot() {}\n")))
+    (need (and (not (s/contains slim "deadAlias")) (not (s/contains slim "deadFn")))
+          "dead export const alias to AM.deadFn must prune both alias and target proto function")
+    (need (and (not (s/contains slim "FOO")) (not (s/contains slim "BAR"))
+               (s/contains slim "if(x===11)return[11,-5,(-5)**2];"))
+          (cat "intra-module ALL_CAPS consts must fold across if-cond & arrays while parenthesizing (-5)**2: got " slim))
+    (need (and (s/contains sh-out "const FOO=11;") (s/contains sh-out "const[FOO]=x;"))
+          "destructured const [FOO] must disable intra-module bare constant folding")
+    (need (and (s/contains tdz-out "console.log(LATE);const LATE=11;"))
+          (cat "late non-prelude const must stay in place to preserve TDZ: got " tdz-out))
+    (need (and (s/contains mth-out "{FOO(){return 1;}}") (s/contains mth-out "const FOO=11;"))
+          (cat "object method FOO() must not be folded into numeric method 11(): got " mth-out))
+    (need (and (s/contains upd-out "(FOO)+=1;((BAR))++;++(BAZ);QUX??=5;") (s/contains upd-out "const FOO=11,BAR=2,BAZ=3,QUX=4;"))
+          (cat "parenthesized/compound/logical/inc/dec update targets must disable bare constant folding: got " upd-out))
+    (need (and (not (s/contains slim "useAlive")) (not (s/contains slim "gestHelper"))
+               (not (s/contains slim "recWork"))
+               (s/contains slim "export const{AlienWebHost}=_h;")
+               (s/contains slim "export const{TextMeasurer}=_m;")
+               (s/contains slim "o.keepProp")
+               (s/contains slim "function keepShort(){return{keepShort};}")
+               (s/contains slim "const{keepUserDestr}=_p;")
+               (s/contains slim "{keepMeth(){return 2;},get keepGet(){return 3;}}")
+               (s/contains slim "${inTmpl}"))
+          (cat "slim mangler must shorten internal IIFE exports while keeping public exports, user shorthand/destruct, .prop, methods/getters & templates: got " slim))
+    0))
+
 ;; Test rewriting imports, auto-derived multi-decl/const/let/fn/async/class/AM exports,
 ;; multi-line template literal preservation, and fail-closed validation.
 (def xa-cli-main () -> i64 (!io)
@@ -287,5 +364,6 @@
     (need (is-err? bad-reexp) "missing top-level bundle re-export must fail closed")
     (need (is-err? bad-destruct) "unsupported destructuring export const must fail closed")
     (test-pure-str-helpers)
+    (test-w24b-bundler)
     (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
     0))

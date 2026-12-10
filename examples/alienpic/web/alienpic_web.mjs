@@ -1,7 +1,7 @@
 import { AlienWebHost } from "./am_web_host.mjs";
 import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./am_web_native.mjs";
 const M = (n) => document.querySelector(`meta[name="${n}"]`)?.content || "";
-const E = (d, t, c, x) => { const e = d.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
+const E = (d, t, c, x) => { const e = d.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; if (t === "button") e.type = t; return e; };
 const Q = (s) => new URLSearchParams(s);
 export function createOfflineStore(st, k = "alienpic:offline:v1") {
 let s = { v: 1, c: 0, r: 0, q: [] };
@@ -10,7 +10,7 @@ try { const p = JSON.parse(st?.getItem?.(k) || ""); if (p?.v === 1 && Array.isAr
 const sv = () => { try { st?.setItem?.(k, JSON.stringify(s)); } catch {} };
 return {
 state: () => ({ cursor: s.c, resync: !!s.r, outbox: s.q.slice() }),
-enqueue: (id, ev) => (!id || s.q.some((x) => x.id === id) ? false : (s.q.push({ id, ev }), sv(), true)),
+enqueue: (id, ev) => !id || s.q.some((x) => x.id === id) ? false : (s.q.push({ id, ev }), sv(), true),
 ack(id, sq) { if (s.r || !ok(sq)) return false; if (sq > s.c + 1) { s.r = 1; sv(); return false; } s.q = s.q.filter((x) => x.id !== id); if (sq === s.c + 1) s.c = sq; sv(); return true; },
 resynced(c) { if (!ok(c) || c < s.c) return false; s.c = c; s.r = 0; sv(); return true; },
 replay(fn) { for (const x of s.q.slice()) if (!s.r && fn(x)) this.ack(x.id, s.c + 1); return s.q.length; },
@@ -20,7 +20,7 @@ export function createWorldCardFactory(d = document) {
 return { create(_k, c) {
 const [r, tp, tt, pl, hT, hS] = "wc wc-top  wc-pills wc-title wc-sub".split(" ").map((x) => E(d, "div", x && "ap-" + x));
 const sb = E(d, "button", "ap-wc-btn", "Save");
-sb.type = "button"; tt.append(hT, hS); tp.append(tt, sb);
+tt.append(hT, hS); tp.append(tt, sb);
 const vs = "Gravity Atmo Likes".split(" ").map((l) => { const p = E(d, "div", "ap-wc-pill"), v = E(d, "span", "ap-wc-v"); p.append(E(d, "span", "ap-wc-k", l), v); pl.append(p); return v; });
 r.append(tp, pl);
 let pid = 0, sv = 0;
@@ -54,7 +54,7 @@ reg.registerView("alienpic.world_card", createWorldCardFactory(doc));
 const pt = new Set(), clr = timers?.clearTimeout || clearTimeout;
 const host = new AlienWebHost({
 ...o, win, doc, navigator: nav, history, profile: 2, policy: 37, tier: 2, registry: reg,
-assetUrl: (id) => (SAFE.test(id) ? assetBase + id + ".jpg" : ""),
+assetUrl: (id) => SAFE.test(id) ? assetBase + id + ".jpg" : "",
 effects: {
 1(p, c) { const t = (timers?.setTimeout || setTimeout)(() => { pt.delete(t); host.state === "READY" && host.enqueue({ kind: 8, arg1: c.id, arg3: c.codeEpoch }); }, Math.max(0, Math.min(6e4, +p | 0))); pt.add(t); },
 3() { try { nav?.vibrate?.(12); } catch {} },
@@ -76,7 +76,7 @@ bs.forEach((b) => { const on = b.dataset.os === k; b.className = "ap-sw" + (on ?
 onSwitch?.(k);
 };
 for (const [k, l] of [["ios", "iOS 26"], ["android", "Android 15"], ["full", "Full"]]) {
-const b = E(d, "button", "ap-sw", l); b.type = "button"; b.dataset.os = k; b.addEventListener("click", () => setMode(k)); bar.append(b); bs.push(b);
+const b = E(d, "button", "ap-sw", l); b.dataset.os = k; b.addEventListener("click", () => setMode(k)); bar.append(b); bs.push(b);
 }
 setMode(Q(w.location?.search).get("os") || ((w.innerWidth || 900) < 520 ? "full" : "ios"));
 return { stage: st, dev, setMode };
@@ -86,7 +86,7 @@ let ae, app = {};
 for (const k of "init update view render_row meta".split(" ")) app[k] = (...a) => ae[k](...a);
 const { exports: ex } = (await WebAssembly.instantiate(cb, { app })).instance, g = (m, v) => new WebAssembly.Global({ value: "i32", mutable: m }, v);
 ae = (await WebAssembly.instantiate(ab, { env: { ...ex, rodata_base: g(0, ex.am_wasm_rodata_base()), aot_sp: g(1, ex.am_wasm_argstack_base()) } })).instance.exports;
-return { ...ex, am_wasm_buf_cap: (k) => (k ? ex.am_wasm_buf_cap(k) : 1), am_wasm_load_bytecode: () => ex.am_wasm_register_aot() };
+return { ...ex, am_wasm_buf_cap: (k) => k ? ex.am_wasm_buf_cap(k) : 1, am_wasm_load_bytecode: () => ex.am_wasm_register_aot() };
 }
 export async function bootAlienPic() {
 const d = document, w = window, cw = M("alienpic-core-wasm"), aw = M("alienpic-app-wasm");

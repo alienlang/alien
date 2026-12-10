@@ -6,13 +6,13 @@ import { Coalescer, EMPTY_LEDGER, GestureController, buildCancelBatch, issuePerm
 export const WASM_EXPORTS = Object.freeze(("init destroy turn_state instance_gen out_ptr buf_ptr buf_cap load_bytecode step "
  + "provide_measures commit abort emit_recovery_reset read_effects ack_effects committed_view_epoch committed_code_epoch "
  + "committed_frame_seq").split(" ").map((n) => "am_wasm_" + n));
-const HALT = Symbol("halt");
+const HALT = Symbol("halt"), OA = Object.assign;
 export class AlienWebHost {
  constructor(o) {
   const x = o.wasm.exports || o.wasm, win = o.win || globalThis, doc = o.doc || win.document, nav = o.navigator || win.navigator, now = o.now || (() => performance.now());
   for (const n of WASM_EXPORTS) if (typeof x[n] !== "function") throw new TypeError("missing export " + n);
   if (!(x.memory?.buffer instanceof ArrayBuffer)) throw new TypeError("missing memory");
-  Object.assign(this, { x, mem: x.memory, win, doc, nav, now, mount: o.mount, profile: o.profile ?? 2, policy: o.policy ?? 63, tier: o.tier ?? 1,
+  OA(this, { x, mem: x.memory, win, doc, nav, now, mount: o.mount, profile: o.profile ?? 2, policy: o.policy ?? 63, tier: o.tier ?? 1,
    onFault: o.onFault, onCoreError: o.onCoreError, effects: o.effects || {}, state: "NEW", busy: false, hasTree: false,
    queue: [], cancelQ: [], fifo: [], applied: [0, 0], envGen: 1, breaker: new AbortBreaker(now), ledger: EMPTY_LEDGER, preReset: EMPTY_LEDGER,
    registry: o.registry || installStandardServices(new AlienWebNativeRegistry(), { navigator: nav, document: doc }),
@@ -32,9 +32,9 @@ export class AlienWebHost {
  okOut(o, st = 0) { return o.status === st && o.ptr + o.len <= this.mem.buffer.byteLength; }
  span(o, st = 0) { if (!this.okOut(o, st)) this.fault("out"); return new Uint8Array(this.mem.buffer).slice(o.ptr, o.ptr + o.len); }
  write(k, b) {
-  const p = this.call("buf_ptr", k) >>> 0;
-  if (b.length > this.call("buf_cap", k) >>> 0 || p + b.length > this.mem.buffer.byteLength) return false;
-  new Uint8Array(this.mem.buffer).set(b, p); return true;
+  const p = this.call("buf_ptr", k) >>> 0, c = this.call("buf_cap", k) >>> 0, m = this.mem.buffer;
+  if (b.length > c || p + b.length > m.byteLength) return false;
+  new Uint8Array(m).set(b, p); return true;
  }
  guard(fn) { try { return fn(); } catch (e) { if (e !== HALT) try { this.fault("host: " + e); } catch {} return -1; } }
  start(bc) {
@@ -43,7 +43,7 @@ export class AlienWebHost {
    this.outPtr = this.call("out_ptr") >>> 0; this.instGen = this.call("instance_gen") >>> 0;
    if (!this.write(0, bc) || this.call("load_bytecode", bc.length)) this.fault("load");
    this.state = "READY";
-   this.stopEnv = watchMeasureEnv(() => { this.envGen++; this.measurer.clear(); this.viewport(); }, { win: this.win, doc: this.doc });
+   this.stopEnv = watchMeasureEnv(() => { this.envGen++; this.measurer.clear(); this.viewport(); }, this);
    this.modal?.resume(); this.viewport(); return 0;
   });
  }
@@ -69,8 +69,8 @@ export class AlienWebHost {
  local(id, cx, cy, T = this.transform(id)) {
   const n = this.node(id), pr = this.rec.els.get(id)?.el.parentNode?.getBoundingClientRect?.();
   if (!n?.f || !pr) return [0, 0];
-  const q = (v) => Math.max(AM.AM_Q4_COORD_MIN, Math.min(AM.AM_Q4_COORD_MAX, Math.round(v * 16)));
-  return trsInvert(n.f[2] / 16, n.f[3] / 16, ...T, cx - pr.left - n.f[0] / 16, cy - pr.top - n.f[1] / 16).map(q);
+  return trsInvert(n.f[2] / 16, n.f[3] / 16, ...T, cx - pr.left - n.f[0] / 16, cy - pr.top - n.f[1] / 16)
+   .map((v) => Math.max(AM.AM_Q4_COORD_MIN, Math.min(AM.AM_Q4_COORD_MAX, Math.round(v * 16))));
  }
  parentInv(id) {
   let a = 0, s = 1;
@@ -95,7 +95,7 @@ export class AlienWebHost {
   }
  }
  live(r) {
-  if ([1, 7, 8, 9].includes(r.kind)) return true;
+  if (r.kind === 1 || (r.kind > 6 && r.kind < 10)) return true;
   if (r.arg3 !== this.epoch() || !this.node(r.target)) return false;
   const n = r.nat, h = this.bound(r.target, r.kind);
   return n ? n.mount === r.snap[0] && n.bind === r.snap[1] && h && r.handler === h : r.handler === h && (h || r.kind === 6);

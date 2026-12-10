@@ -3,6 +3,7 @@
 
 (import touch.aot_wasm32 :as wa)
 (import touch.aot_wasm32_enc :as we)
+(import touch.aot_wasm32_link :as wl)
 (import touch.aot_wasm32_stubs :as ws)
 
 ;; Assert predicate holds or raise descriptive failure.
@@ -112,11 +113,64 @@
          (assert-true (wa/wasm-aot-err? bad) "malformed source fails closed")
          (assert-true (fx> (len (wa/wasm-aot-err-msg bad)) 0) "error message non-empty"))))
 
+;; Check Wave 24B Wasm32 peephole pass (local.set+local.get -> local.tee; tail call $err; br_if 0; end
+;; elided inside `block` but preserved inside `loop`) and compact pair/cstr/chk_fx2/tail_fuel stubs.
+(def- test-w24b-peephole-and-stubs () -> bool
+  (let* (;; Body 1: block(i64) [i64.const 42; local.set 0; local.get 0; call 99; br_if 0] end -> local.tee 0 + drop tail br_if 0
+         (b1-raw (cat (bytes-byte 0)
+                      (bytes-byte (we/OP-BLOCK)) (bytes-byte (we/VAL-I64))
+                      (bytes-byte (we/OP-I64-CONST)) (we/s64-leb 42)
+                      (bytes-byte (we/OP-LOCAL-SET)) (we/u32-leb 0)
+                      (bytes-byte (we/OP-LOCAL-GET)) (we/u32-leb 0)
+                      (bytes-byte (we/OP-CALL)) (we/u32-leb 99)
+                      (bytes-byte (we/OP-BR-IF)) (we/u32-leb 0)
+                      (bytes-byte (we/OP-END)) (bytes-byte (we/OP-END))))
+         (b1-in (cat (we/u32-leb (len b1-raw)) b1-raw))
+         ;; Body 2: loop(void) [call 99; br_if 0] end -> MUST preserve call 99; br_if 0 (loop backedge!)
+         (b2-raw (cat (bytes-byte 0)
+                      (bytes-byte (we/OP-LOOP)) (bytes-byte 64)
+                      (bytes-byte (we/OP-CALL)) (we/u32-leb 99)
+                      (bytes-byte (we/OP-BR-IF)) (we/u32-leb 0)
+                      (bytes-byte (we/OP-END)) (bytes-byte (we/OP-END))))
+         (b2-in (cat (we/u32-leb (len b2-raw)) b2-raw))
+         (opt (wl/peephole-bodies (list b1-in b2-in) 99))
+         (o1 (car opt))
+         (o2 (car (cdr opt)))
+         (exp1-raw (cat (bytes-byte 0)
+                        (bytes-byte (we/OP-BLOCK)) (bytes-byte (we/VAL-I64))
+                        (bytes-byte (we/OP-I64-CONST)) (we/s64-leb 42)
+                        (bytes-byte (we/OP-LOCAL-TEE)) (we/u32-leb 0)
+                        (bytes-byte (we/OP-END)) (bytes-byte (we/OP-END))))
+         (exp1 (cat (we/u32-leb (len exp1-raw)) exp1-raw))
+         (f-ii (ws/build-local-mk-pair-ii-fn 27))
+         (f-i (ws/build-local-mk-pair-i-fn 27))
+         (f-ic (ws/build-local-mk-pair-icstr-fn 43 27))
+         (f-c (ws/build-local-mk-pair-cstr-fn 43 27))
+         (f-tf (ws/build-local-tail-fuel-fn 25))
+         (f-ck (ws/build-local-chk-fx2-fn 25))
+         ;; App exercising empty string, multi-string pool, pair-ii/i/icstr/cstr & tail loop
+         (pair-src (cat "(struct State (n i64) (s str))\n"
+                        "(def init () -> State (make-State 0 \"\"))\n"
+                        "(def- lp ((i i64) (a i64)) -> i64 (if (<= i 0) a (lp (- i 1) (+ a i))))\n"
+                        "(def- mk-p ((n i64)) (car (cons n \"x\")))\n"
+                        "(def update ((s State) (ev Event))\n"
+                        "  (cons (make-State (lp 3 (mk-p (State-n s))) \"ok\") nil))\n"
+                        "(def view ((s State))\n"
+                        "  (v-node 4 1 (vec (make-prop 2 255) (make-prop 3 (State-n s)) (make-prop 100 \"hi\")) nil nil (default-style) nil))\n"))
+         (r-pair (wa/aot-wasm32-compile-src pair-src)))
+    (and (assert-true (equal o1 exp1) "peephole rewrites local.set+local.get->tee & drops tail call $err; br_if 0 inside block")
+         (assert-true (equal o2 b2-in) "peephole preserves call $err; br_if 0 backedge inside loop")
+         (assert-true (and (fx> (len f-ii) 10) (fx> (len f-i) 10) (fx> (len f-ic) 10)
+                           (fx> (len f-c) 10) (fx> (len f-tf) 10) (fx> (len f-ck) 10))
+                      "w24b pair/tail-fuel/chk-fx2 stubs non-empty")
+         (assert-true (wa/wasm-aot-ok? r-pair) "w24b pair/cstr/tail-loop app compiles cleanly"))))
+
 ;; Entrypoint for test_aot_wasm32.
 (def main () -> i64 !io
   (progn
     (test-encoder)
     (test-stubs)
     (test-aot-emit)
+    (test-w24b-peephole-and-stubs)
     (print "AOT_WASM32_TESTS_OK")
     0))
