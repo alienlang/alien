@@ -1265,7 +1265,27 @@
       (tailcall "rt_print_fd" 1 argc argv))
 
     (routine "rt_b_print_err" ((argc i64) (argv ptr)) -> (val)
-      (tailcall "rt_print_fd" 2 argc argv))))
+      (tailcall "rt_print_fd" 2 argc argv))
+
+    ;; Fast 1-arg string print (stdout): writes string + newline directly without referencing rt_b_format_sexp.
+    (routine "rt_b_print_str" ((s val)) -> (val)
+      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 1) 0))
+        (call-void "rt_sb_cap_err"))
+      (if (!= (and (val->i64 s) 7) 2)
+        (call-void "rt_err_type"))
+      (call-void "rt_write_cstr" 1 s)
+      (call-void "rt_write_cstr" 1 (data "rt_d_nl"))
+      (ret s))
+
+    ;; Fast 1-arg string print-err (stderr): writes string + newline directly without referencing rt_b_format_sexp.
+    (routine "rt_b_print_err_str" ((s val)) -> (val)
+      (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 1) 0))
+        (call-void "rt_sb_cap_err"))
+      (if (!= (and (val->i64 s) 7) 2)
+        (call-void "rt_err_type"))
+      (call-void "rt_write_cstr" 2 s)
+      (call-void "rt_write_cstr" 2 (data "rt_d_nl"))
+      (ret s))))
 
 ;; Core vector, formatting and printing routines rt_b_error through rt_prof_write_u00xx (part 4 of 5 of xa-air-rt-core-vec-io-routines).
 (def- xa-air-rt-core-vec-io-part-4 ()
@@ -1472,6 +1492,14 @@
               (store i64 (i64->ptr best_p) 8 0)
               (set! top (+ top 1)))))
         (if (!= json_flag 0)
+          (call-void "rt_write_cstr" 2 (data "rt_d_profj_end")))))
+
+    ;; Compact empty-profile reporter replacing rt_print_profile when --profile was not enabled at compile time.
+    (routine "rt_print_profile_empty" ((json_flag i64)) -> ()
+      (attrs noguard)
+      (if (!= json_flag 0)
+        (progn
+          (call-void "rt_write_cstr" 2 (data "rt_d_profj_hdr"))
           (call-void "rt_write_cstr" 2 (data "rt_d_profj_end")))))
 
     (routine "rt_cli_env_prefix_eq1" ((ent i64) (pfx_s val) (plen i64)) -> (i64)

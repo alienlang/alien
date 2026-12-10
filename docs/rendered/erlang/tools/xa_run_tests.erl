@@ -3419,6 +3419,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p2b-native-diet",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p2bdiet",
+                xrt_aln_script(Repo, "tests/compiler/p2b_native_diet_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "w13b-layout-sites",
             "",
             al_vec([

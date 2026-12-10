@@ -683,6 +683,8 @@ xa_be_x64_rt_fixed_arity_b_hi(RtName, C5) ->
             (RtName =:= "rt_b_pidp") orelse
             (RtName =:= "rt_b_parse_lisp") orelse
             (RtName =:= "rt_b_par_run") orelse
+            (RtName =:= "rt_b_print_str") orelse
+            (RtName =:= "rt_b_print_err_str") orelse
             (RtName =:= "rt_b_proc_spawn") orelse
             (RtName =:= "rt_b_proc_read_line") orelse
             (RtName =:= "rt_b_proc_wait")) of

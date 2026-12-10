@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 67 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -704,14 +704,14 @@ export function xaBeA64TrampStartIr(): unknown {
   return xaBeA64TrampStartIrOpts(null);
 }
 
-/** Omit generic dispatch when the export table is known to contain the custom CLI entry. */
-export function xaBeA64TrampStartIrOpts(cliMainP: unknown): unknown {
+/** Emit `_start` and the CLI dispatcher for AArch64 Linux ELFs (`cli-main-p` drops generic CLI, `dd-p` keeps `--` scan). */
+export function xaBeA64TrampStartIrOptsDd(cliMainP: unknown, ddP: unknown): unknown {
   return xaAppendFast(
     xaBeA64TrampStartIrP1(),
     xaAppendFast(
       xaBeA64TrampStartIrP2(),
       xaAppendFast(
-        xaBeA64TrampStartIrP3(cliMainP),
+        xaBeA64TrampStartIrP3Opts(cliMainP, ddP),
         (
           al_truthy(cliMainP)
             ? xaBeA64TrampStartExitIr()
@@ -735,6 +735,11 @@ export function xaBeA64TrampStartIrOpts(cliMainP: unknown): unknown {
       )
     )
   );
+}
+
+/** Omit generic dispatch when the export table is known to contain the custom CLI entry. */
+export function xaBeA64TrampStartIrOpts(cliMainP: unknown): unknown {
+  return xaBeA64TrampStartIrOptsDd(cliMainP, true);
 }
 
 /** Part 1 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Helper: a64_cstr_eq(x0=s1, x1=s2) -> x0=1|0. */
@@ -971,83 +976,95 @@ function xaBeA64TrampStartIrP2(): unknown {
 
 /** Initialize telemetry, the top-level program and argv, then look up the custom CLI entry. */
 // local
-function xaBeA64TrampStartIrP3(cliMainP: unknown): unknown {
-  return [
-    [sym("bl"), "rt_sigaction_ign_pipe"],
-    [sym("bl"), "rt_init_main_stk"],
-    [sym("bl"), "rt_cli_env_telemetry"],
-    [sym("tbz"), 0n, 0n, ".La_env_nogc"],
-    [sym("movz"), 16n, 1n, 0n],
-    [sym("adr-lbl"), 17n, "a64_opt_gcstats"],
-    [sym("str-x"), 16n, 17n, 0n],
-    [sym("lbl"), ".La_env_nogc"],
-    [sym("tbz"), 0n, 1n, ".La_env_noprof"],
-    [sym("movz"), 16n, 1n, 0n],
-    [sym("adr-lbl"), 17n, "a64_opt_profile"],
-    [sym("str-x"), 16n, 17n, 0n],
-    [sym("adr-lbl"), 17n, "a64_opt_profjson"],
-    [sym("str-x"), 16n, 17n, 0n],
-    [sym("lbl"), ".La_env_noprof"],
-    [sym("adr-lbl"), 0n, "a64_str_t_raw"],
-    [sym("movz"), 1n, 1n, 0n],
-    [sym("bl"), "rt_intern_buf"],
-    [sym("adr-lbl"), 16n, "rt_val_t"],
-    [sym("str-x"), 0n, 16n, 0n],
-    [sym("bl"), "xa_init_program"],
-    [sym("bl"), "rt_freeze_const_globals"],
-    [sym("movz"), 23n, 1n, 0n],
-    [sym("adr-lbl"), 16n, "rt_cli_argc"],
-    [sym("ldr-x"), 24n, 16n, 0n],
-    [sym("adr-lbl"), 16n, "rt_cli_argv"],
-    [sym("ldr-x"), 25n, 16n, 0n],
-    [sym("lbl"), ".La_cli_dd_find"],
-    [sym("cmp-r"), 23n, 24n],
-    [sym("bcond"), "ge", ".La_cli_dd_done"],
-    [sym("add-r-lsl"), 16n, 25n, 23n, 3n],
-    [sym("ldr-x"), 0n, 16n, 0n],
-    [sym("cmp-i"), 0n, 0n],
-    [sym("bcond"), "eq", ".La_cli_dd_done"],
-    [sym("adr-lbl"), 1n, "a64_fl_dashdash"],
-    [sym("bl"), "a64_cstr_eq"],
-    [sym("cmp-i"), 0n, 0n],
-    [sym("bcond"), "ne", ".La_cli_dd_found"],
-    [sym("add-i"), 23n, 23n, 1n],
-    [sym("b"), ".La_cli_dd_find"],
-    [sym("lbl"), ".La_cli_dd_found"],
-    [sym("add-i"), 23n, 23n, 1n],
-    [sym("sub-i"), 24n, 24n, 1n],
-    [sym("lbl"), ".La_cli_dd_build"],
-    [sym("cmp-r"), 24n, 23n],
-    [sym("bcond"), "lt", ".La_cli_dd_done"],
-    [sym("add-r-lsl"), 16n, 25n, 24n, 3n],
-    [sym("ldr-x"), 0n, 16n, 0n],
-    [sym("bl"), "rt_w1s_str_from_cstr"],
-    [sym("adr-lbl"), 16n, "rt_user_cli_list"],
-    [sym("ldr-x"), 1n, 16n, 0n],
-    [sym("bl"), "rt_b_cons"],
-    [sym("adr-lbl"), 16n, "rt_user_cli_list"],
-    [sym("str-x"), 0n, 16n, 0n],
-    [sym("sub-i"), 24n, 24n, 1n],
-    [sym("b"), ".La_cli_dd_build"],
-    [sym("lbl"), ".La_cli_dd_done"],
-    [sym("adr-lbl"), 16n, "rt_opt_sbworker"],
-    [sym("ldr-x"), 16n, 16n, 0n],
-    [sym("cmp-i"), 16n, 0n],
-    [sym("bcond"), "eq", ".La_cli_sbw_done"],
-    [sym("bl"), "rt_sandbox_worker_main"],
-    [sym("b"), ".La_cli_exit0"],
-    [sym("lbl"), ".La_cli_sbw_done"],
-    [sym("adr-lbl"), 0n, "xa_exports_table"],
-    [sym("adr-lbl"), 1n, "a64_cstr_xa_cli_main"],
-    [sym("bl"), "rt_find_export"],
-    [sym("cmp-i"), 0n, 0n],
-    [sym("bcond"), "eq", (al_truthy(cliMainP) ? ".La_cli_exit0" : ".La_cli_nocli")],
-    [sym("movz"), 1n, 0n, 0n],
-    [sym("mov-rr"), 2n, 31n],
-    [sym("bl"), "rt_call_clo"],
-    [sym("mov-rr"), 25n, 0n],
-    [sym("b"), ".La_cli_after_call"]
-  ];
+function xaBeA64TrampStartIrP3Opts(cliMainP: unknown, ddP: unknown): unknown {
+  return xaAppendFast(
+    [
+      [sym("bl"), "rt_sigaction_ign_pipe"],
+      [sym("bl"), "rt_init_main_stk"],
+      [sym("bl"), "rt_cli_env_telemetry"],
+      [sym("tbz"), 0n, 0n, ".La_env_nogc"],
+      [sym("movz"), 16n, 1n, 0n],
+      [sym("adr-lbl"), 17n, "a64_opt_gcstats"],
+      [sym("str-x"), 16n, 17n, 0n],
+      [sym("lbl"), ".La_env_nogc"],
+      [sym("tbz"), 0n, 1n, ".La_env_noprof"],
+      [sym("movz"), 16n, 1n, 0n],
+      [sym("adr-lbl"), 17n, "a64_opt_profile"],
+      [sym("str-x"), 16n, 17n, 0n],
+      [sym("adr-lbl"), 17n, "a64_opt_profjson"],
+      [sym("str-x"), 16n, 17n, 0n],
+      [sym("lbl"), ".La_env_noprof"],
+      [sym("adr-lbl"), 0n, "a64_str_t_raw"],
+      [sym("movz"), 1n, 1n, 0n],
+      [sym("bl"), "rt_intern_buf"],
+      [sym("adr-lbl"), 16n, "rt_val_t"],
+      [sym("str-x"), 0n, 16n, 0n],
+      [sym("bl"), "xa_init_program"],
+      [sym("bl"), "rt_freeze_const_globals"]
+    ],
+    xaAppendFast(
+      (
+        al_truthy(ddP)
+          ? [
+            [sym("movz"), 23n, 1n, 0n],
+            [sym("adr-lbl"), 16n, "rt_cli_argc"],
+            [sym("ldr-x"), 24n, 16n, 0n],
+            [sym("adr-lbl"), 16n, "rt_cli_argv"],
+            [sym("ldr-x"), 25n, 16n, 0n],
+            [sym("lbl"), ".La_cli_dd_find"],
+            [sym("cmp-r"), 23n, 24n],
+            [sym("bcond"), "ge", ".La_cli_dd_done"],
+            [sym("add-r-lsl"), 16n, 25n, 23n, 3n],
+            [sym("ldr-x"), 0n, 16n, 0n],
+            [sym("cmp-i"), 0n, 0n],
+            [sym("bcond"), "eq", ".La_cli_dd_done"],
+            [sym("adr-lbl"), 1n, "a64_fl_dashdash"],
+            [sym("bl"), "a64_cstr_eq"],
+            [sym("cmp-i"), 0n, 0n],
+            [sym("bcond"), "ne", ".La_cli_dd_found"],
+            [sym("add-i"), 23n, 23n, 1n],
+            [sym("b"), ".La_cli_dd_find"],
+            [sym("lbl"), ".La_cli_dd_found"],
+            [sym("add-i"), 23n, 23n, 1n],
+            [sym("sub-i"), 24n, 24n, 1n],
+            [sym("lbl"), ".La_cli_dd_build"],
+            [sym("cmp-r"), 24n, 23n],
+            [sym("bcond"), "lt", ".La_cli_dd_done"],
+            [sym("add-r-lsl"), 16n, 25n, 24n, 3n],
+            [sym("ldr-x"), 0n, 16n, 0n],
+            [sym("bl"), "rt_w1s_str_from_cstr"],
+            [sym("adr-lbl"), 16n, "rt_user_cli_list"],
+            [sym("ldr-x"), 1n, 16n, 0n],
+            [sym("bl"), "rt_b_cons"],
+            [sym("adr-lbl"), 16n, "rt_user_cli_list"],
+            [sym("str-x"), 0n, 16n, 0n],
+            [sym("sub-i"), 24n, 24n, 1n],
+            [sym("b"), ".La_cli_dd_build"],
+            [sym("lbl"), ".La_cli_dd_done"]
+          ]
+          : null
+      ),
+      [
+        [sym("adr-lbl"), 16n, "rt_opt_sbworker"],
+        [sym("ldr-x"), 16n, 16n, 0n],
+        [sym("cmp-i"), 16n, 0n],
+        [sym("bcond"), "eq", ".La_cli_sbw_done"],
+        [sym("bl"), "rt_sandbox_worker_main"],
+        [sym("b"), ".La_cli_exit0"],
+        [sym("lbl"), ".La_cli_sbw_done"],
+        [sym("adr-lbl"), 0n, "xa_exports_table"],
+        [sym("adr-lbl"), 1n, "a64_cstr_xa_cli_main"],
+        [sym("bl"), "rt_find_export"],
+        [sym("cmp-i"), 0n, 0n],
+        [sym("bcond"), "eq", (al_truthy(cliMainP) ? ".La_cli_exit0" : ".La_cli_nocli")],
+        [sym("movz"), 1n, 0n, 0n],
+        [sym("mov-rr"), 2n, 31n],
+        [sym("bl"), "rt_call_clo"],
+        [sym("mov-rr"), 25n, 0n],
+        [sym("b"), ".La_cli_after_call"]
+      ]
+    )
+  );
 }
 
 /** Without a custom CLI, validate and scan the native runtime options. */
@@ -2686,6 +2703,45 @@ export function xaBeA64TrampTryIrC(): unknown {
     [sym("ldr-x"), 16n, 9n, 24n],
     [sym("br"), 16n]
   ];
+}
+
+/** Compact non-JIT AArch64 `rt_sb_longjmp` + raw-mode `rt_jit_invoke_tramp` (omits 1.6 KB sandbox JIT handler). */
+export function xaBeA64TrampSbRawIr(sbljP: unknown, shaniP: unknown, crc32cP: unknown, cpuDetP: unknown): unknown {
+  return xaAppendFast(
+    (
+      al_truthy(sbljP)
+        ? [
+          [sym("lbl"), "rt_jit_invoke_tramp"],
+          [sym("cbnz"), 3n, ".La_jit_raw_deny"],
+          [sym("mov-rr"), 10n, 0n],
+          [sym("movz"), 16n, 0n, 0n],
+          [sym("str-x"), 16n, 28n, 200n],
+          [sym("cmp-i"), 1n, 8n],
+          [sym("bcond"), "gt", "rt_err_arity"],
+          [sym("b"), ".La_cclo_regs"],
+          [sym("lbl"), ".La_jit_raw_deny"],
+          [sym("movz"), 0n, 7n, 0n],
+          [sym("ret")],
+          [sym("lbl"), "rt_sb_longjmp"],
+          [sym("ldr-x"), 29n, 28n, 344n],
+          [sym("ldr-x"), 16n, 28n, 352n],
+          [sym("mov-rr"), 31n, 16n],
+          [sym("ldr-x"), 23n, 28n, 376n],
+          [sym("ldr-x"), 24n, 28n, 384n],
+          [sym("ldr-x"), 25n, 28n, 392n],
+          [sym("ldr-x"), 16n, 28n, 360n],
+          [sym("br"), 16n]
+        ]
+        : null
+    ),
+    xaAppendFast(
+      (al_truthy(shaniP) ? xaBeA64TrampSha256HwIr() : null),
+      xaAppendFast(
+        (al_truthy(crc32cP) ? xaBeA64TrampCrc32cHwIr() : null),
+        (al_truthy(cpuDetP) ? xaBeA64TrampCpuDetectIr() : null)
+      )
+    )
+  );
 }
 
 /** Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect. */

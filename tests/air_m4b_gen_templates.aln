@@ -529,9 +529,10 @@
       (xa-air-m4b-gen-zero-stub-lbls (cdr alts) mandatory
         (if (xa-sb-has-p (cdr edge) mandatory) (xa-lbl-put (car edge) t acc) acc)))))
 
-;; Check that the fixed startup/CLI trampoline and static ABI data need only mandatory routines or existing stubs.
+;; Check that the shaken startup/CLI trampoline and static ABI data need only mandatory routines or existing stubs.
 (def xa-air-m4b-gen-check-root-edges (aliases bclo-tbl mandatory)
-  (let* ((sst (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 0 (xa-stream-new 0 nil)))
+  (let* ((tramp-ir (xa-air-m4b-trampoline-ir-mask (xa-air-m4b-tramp-mask-from-kept nil mandatory nil nil)))
+         (sst (xa-stream-add-ir tramp-ir 0 (xa-stream-new 0 nil)))
          (refs (xa-air-m4b-gen-reloc-refs (nth 2 sst) (xa-air-m4b-rt-data-opts nil nil) nil))
          (targets (xa-air-m4b-gen-canonical-refs refs aliases bclo-tbl (map)))
          (stubs (xa-air-m4b-gen-zero-stub-lbls (xa-air-rt-zero-stub-alts) mandatory

@@ -20,6 +20,7 @@
     (data "rt_d_vec_open" "string" "#(")
     (data "rt_d_nil" "string" "nil")
     (data "rt_d_t" "string" "t")
+    (data "rt_d_sym_t_obj" "raw" (0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
     (data "rt_d_empty" "string" "")
     (data "rt_d_quote" "string" "\"")
     (data "rt_d_esc_q" "string" "\\\"")
@@ -298,7 +299,44 @@
       (call-void "rt_fatal_nl" msg)
       (call-void "rt_print_backtrace")
       (sys-void exit_group 1)
-      (ret))))
+      (ret))
+
+    ;; Compact non-unwinding fatal trap for closed-world binaries with no xa-try, concurrency, FFI catch, or JIT.
+    (routine "rt_fatal_str_plain" ((msg val)) -> ()
+      (attrs noguard noreturn)
+      (call-void "rt_restore_heap_regs")
+      (call-void "rt_write_cstr" 2 (data "rt_d_err_pfx"))
+      (call-void "rt_write_cstr" 2 msg)
+      (call-void "rt_fatal_nl" msg)
+      (call-void "rt_print_backtrace")
+      (sys-void exit_group 1)
+      (ret))
+
+    ;; Exclusive 1-instruction no-op alias target for rt_freeze_const_globals when no const-global freezing is needed.
+    (routine "rt_freeze_noop" () -> ()
+      (attrs noguard)
+      (ret))
+
+    ;; Exclusive 1-instruction identity alias target for zero-arity CLI arg helpers (rt_cli_args_list / rt_b_reverse).
+    (routine "rt_cli_noop_id" ((x val)) -> (val)
+      (attrs noguard)
+      (ret x))
+
+    ;; Zero-alloc rt_apply_list for binaries where every export has arity 0 (avoids pulling rt_str_append2 / GC).
+    (routine "rt_apply_list_zero" ((clo val) (args val)) -> (val)
+      (if (!= (val->i64 args) 7)
+        (progn (call-void "rt_err_arity") (ret (nil))))
+      (tailcall "rt_call_clo" clo 0 0))
+
+    ;; Static-data symbol-t initializer replacing rt_intern_buf when closed-world analysis proves no other symbol exists.
+    (routine "rt_intern_t_only" ((buf i64) (n i64)) -> (val)
+      (attrs noguard)
+      (let ((p ptr (i64->ptr (val->i64 (data "rt_d_sym_t_obj")))))
+        (store i64 p 0 8216)
+        (store val p 8 (data "rt_d_t"))
+        (store i64 p 16 0)
+        (store i64 p 24 0)
+        (ret (i64->val (or (ptr->i64 p) 3)))))))
 
 ;; Core I/O and error-trap routines rt_type_name through rt_err_i64raw_ovf (part 2 of 4 of xa-air-rt-core-io-err-routines).
 (def- xa-air-rt-core-io-err-part-2 ()

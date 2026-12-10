@@ -722,7 +722,8 @@ function xaAirM4bTmplReach(wl, visited, recs, als, bcloTbl, index) {
         return xaAirM4bTmplReach(rest, visited, recs, als, bcloTbl, index);
       } else if ((start === null)) {
         const clo = (al_truthy(stringEqAt(key, 0n, "rt_clo_")) ? xaSbGetVal(key, bcloTbl) : null);
-        return xaAirM4bTmplReach(((clo === null) ? rest : cons(head(clo), rest)), xaSbPut(key, true, visited), recs, als, bcloTbl, index);
+        const rest1 = ((clo === null) ? xaAirRtTrampDeps(key, rest) : cons(head(clo), rest));
+        return xaAirM4bTmplReach(rest1, xaSbPut(key, true, visited), recs, als, bcloTbl, index);
       } else {
         const deps = xaAirM4bTmplStartDeps(index, start, rest);
         if ((deps === null)) {
