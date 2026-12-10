@@ -1500,6 +1500,7 @@ func xaBeWasmMayGrowP(ins any, ng any) any {
 		return true
 	} else if (alEqual(op, "call.ext.raw") ||
 		alEqual(op, "l.sys") ||
+		alEqual(op, "l.store.wb") ||
 		alEqual(op, "call") ||
 		alEqual(op, "call.u") ||
 		alEqual(op, "call.clo")) {
