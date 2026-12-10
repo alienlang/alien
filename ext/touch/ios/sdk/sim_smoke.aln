@@ -82,7 +82,7 @@
       (append (compiler-env ctx)
         (list (Tools-clang ctx) "-target" (Tools-target ctx) "-isysroot" (Tools-sdk ctx)
               "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-fobjc-arc" "-Iext/touch/core"
-              "-framework" "UIKit" "-framework" "Foundation" "-framework" "QuartzCore"
+              "-framework" "UIKit" "-framework" "Foundation" "-framework" "QuartzCore" "-framework" "CoreGraphics"
               "-o" bin)
         src (if release (list "-DALIEN_TOUCH_RELEASE")
               (list "-DALIEN_TOUCH_SIM_SMOKE" "ext/touch/ios/sdk/SimProjectionChecks.m")))))))
