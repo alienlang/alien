@@ -150,9 +150,9 @@ func alPut(m any, k, v any) any {
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
-// Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
+// Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap.
 func xaQsMinCells() any {
-	return 128
+	return 16
 }
 
 // Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.

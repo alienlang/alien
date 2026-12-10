@@ -63,9 +63,9 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
-/** Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions. */
+/** Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap. */
 function xaQsMinCells() {
-  return 128n;
+  return 16n;
 }
 
 /** Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves. */

@@ -47,9 +47,9 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
-# Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
+# Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap.
 def xa_qs_min_cells():
-    return 128
+    return 16
 
 # Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 def xa_qs_prefault_p(ncells):
