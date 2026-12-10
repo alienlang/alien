@@ -1106,7 +1106,25 @@
          (ex-h2000 (uisvc/os-ui-service-k-exec sv-h1999 (uisvc/make-uienvelope "host" 1 phost 1 "{\"op\":\"ui_host_visibility\",\"args\":[true]}" 0 nil)))
          (ex-h2001 (uisvc/os-ui-service-k-exec (uisvc/uiexecout-svc ex-h2000) (uisvc/make-uienvelope "host" 1 phost 2 "{\"op\":\"ui_host_visibility\",\"args\":[true]}" 0 nil)))
          (sv-hnext (uisvc/os-ui-service-update-kst (uisvc/uiexecout-svc ex-h2000) (svc/os-ui-svc-set-time st-done 2700 2700)))
-         (ex-hwin2 (uisvc/os-ui-service-k-exec sv-hnext (uisvc/make-uienvelope "host" 1 phost 2 "{\"op\":\"ui_host_visibility\",\"args\":[true]}" 0 nil))))
+         (ex-hwin2 (uisvc/os-ui-service-k-exec sv-hnext (uisvc/make-uienvelope "host" 1 phost 2 "{\"op\":\"ui_host_visibility\",\"args\":[true]}" 0 nil)))
+         ;; A clock regression (now-ms < wstart) stays in the domain credit window (matching debit-host-rate).
+         (sv-dlim (uisvc/make-uiservicestate t st-done (uisvc/uiservicestate-endpoints sv3)
+                                             (map "5:1" (vec 960 5000)) (map) 1700 0))
+         (ex-dback (uisvc/os-ui-service-k-exec sv-dlim (uisvc/make-uienvelope "ep-p5" 1 p5 1 "{\"op\":\"clock_now\",\"args\":[]}" 0 nil)))
+         ;; Domain credit window holds at its start ms and 999 ms later, and reopens 1000 ms later.
+         (now0 (svc/uikernelstate-now-ms st-done))
+         (dwin (lambda ((ws i64)) -> uisvc/UiExecOut
+                 (uisvc/os-ui-service-k-exec (uisvc/make-uiservicestate t st-done (uisvc/uiservicestate-endpoints sv3)
+                                                                       (map "5:1" (vec 960 ws)) (map) 1700 0)
+                                             (uisvc/make-uienvelope "ep-p5" 1 p5 1 "{\"op\":\"clock_now\",\"args\":[]}" 0 nil))))
+         (ex-dsame (funcall dwin now0)) (ex-dlast (funcall dwin (fx- now0 999))) (ex-dnext (funcall dwin (fx- now0 1000)))
+         ;; A same-window debit keeps the window start: 500 ms after a debit at start+500 the window has reopened.
+         (ex-dsl1 (uisvc/os-ui-service-k-exec (uisvc/make-uiservicestate t st-done (uisvc/uiservicestate-endpoints sv3)
+                                                                        (map "5:1" (vec 959 (fx- now0 500))) (map) 1700 0)
+                                              (uisvc/make-uienvelope "ep-p5" 1 p5 1 "{\"op\":\"clock_now\",\"args\":[]}" 0 nil)))
+         (ex-dsl2 (uisvc/os-ui-service-k-exec
+                    (uisvc/os-ui-service-update-kst (uisvc/uiexecout-svc ex-dsl1) (svc/os-ui-svc-set-time st-done (fx+ now0 500) (fx+ now0 500)))
+                    (uisvc/make-uienvelope "ep-p5" 1 p5 2 "{\"op\":\"clock_now\",\"args\":[]}" 0 nil))))
     (chk (and (fx= sm-unlk 0) (get (vec-ref rf-unlk 2) "focused")
               (fx= sm-in-sec 1) (equal (get (vec-ref rf-sec 2) "code") "ERR_RIGHTS")
               (fx= sm-after 0) (get (vec-ref rf-post 2) "focused")
@@ -1119,8 +1137,14 @@
               (res/ok-p kr-q) (s/contains (res/ok-val kr-q) "ERR_STATE")
               (not (uisvc/uiexecout-clean-err ex-h2000))
               (uisvc/uiexecout-clean-err ex-h2001) (s/contains (uisvc/uiexecout-json ex-h2001) "ERR_LIMIT")
-              (not (uisvc/uiexecout-clean-err ex-hwin2)))
-         "HARDENING-10c: Neon H1 secure-mode clear, H2 gesture create, H3/M5 result_read/fences/host-rate" t)))
+              (not (uisvc/uiexecout-clean-err ex-hwin2))
+              (uisvc/uiexecout-clean-err ex-dback) (s/contains (uisvc/uiexecout-json ex-dback) "ERR_LIMIT")
+              (uisvc/uiexecout-clean-err ex-dsame) (s/contains (uisvc/uiexecout-json ex-dsame) "ERR_LIMIT")
+              (uisvc/uiexecout-clean-err ex-dlast) (s/contains (uisvc/uiexecout-json ex-dlast) "ERR_LIMIT")
+              (not (uisvc/uiexecout-clean-err ex-dnext)) (s/contains (uisvc/uiexecout-json ex-dnext) "\"status\":\"OK\"")
+              (not (uisvc/uiexecout-clean-err ex-dsl1)) (s/contains (uisvc/uiexecout-json ex-dsl1) "\"status\":\"OK\"")
+              (not (uisvc/uiexecout-clean-err ex-dsl2)) (s/contains (uisvc/uiexecout-json ex-dsl2) "\"status\":\"OK\""))
+         "HARDENING-10c: Neon H1 secure-mode clear, H2 gesture create, H3/M5 result_read/fences/host-rate/dom-win" t)))
 
 ;; Group 10d (HARDENING): Neon H4/M3 media resync & speaker flush fence, Opus L1 tab collision,
 ;; Neon M2 per-endpoint revoke_handle & tab_input_handle, Sol M3 sub-revoke queue flush,
