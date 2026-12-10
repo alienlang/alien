@@ -320,6 +320,7 @@ export function mountBrowserV16Panel(containerEl, shim, bridge, opts = {}) {
     }
     statusEl.textContent = 'Fetching & SHA-256 verifying alien_browser_v16.wasm...';
     const lr = await bridge.loadEngine({ manifest: shim.manifest });
+    if (shim.locked || shim.halted || shim.framedRo) return;
     if (!lr.ok) {
       statusEl.textContent = `V16 Load Failed (fail-closed): ${lr.error}`;
       statusEl.className = 'lab-summary-banner lab-summary-warn';
