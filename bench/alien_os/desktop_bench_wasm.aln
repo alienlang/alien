@@ -76,11 +76,11 @@
   (let ((st (ffi-state-get)))
     (compact-loop (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) 0 n 0)))
 
-;; Loop helper for bench-compact48.
+;; Loop helper for bench-compact48 (arena-scoped transient decode matching native desktop_bench.aln).
 (def- compact-loop ((d disp/UiDisplay) (sid i64) (raw str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
-    (let ((r (disp/os-display-commit-compact d sid 3 1 1 raw 5000000)))
-      (compact-loop d sid raw (fx+ i 1) n (if (res/ok-p r) (fx+ acc 1) acc)))))
+    (let ((ok (with-arena (res/ok-p (disp/os-display-commit-compact d sid 3 1 1 raw 5000000)))))
+      (compact-loop d sid raw (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
 
 ;; Export 3: Pointer hit-test routing across a 4-window presented scene.
 (def bench-route ((n i64)) -> i64 !ffi
