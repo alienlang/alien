@@ -91,7 +91,7 @@ typedef struct AdmSealOps {
 /* Optional database open options (zero-initialized defaults: mmap follows shell default, no SearchDefs). */
 typedef struct AdmOpenOpts {
     int32_t require_writable;
-    int32_t mmap_override; /* -1 = shell default, 0 = force off, 1 = force on (R1 direct only) */
+    int32_t mmap_override; /* 0 (or -1) = shell default, 1 = force on, 2 = force off (R1 direct only) */
     const uint8_t *open_defs_mv; /* optional encoded ADMP MvList of SearchDefs for OP-OPEN-DEFS */
     size_t open_defs_mv_len;
 } AdmOpenOpts;

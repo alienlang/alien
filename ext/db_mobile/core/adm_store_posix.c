@@ -764,6 +764,25 @@ bool adm_store_is_intent_quarantined(AdmStore *store, const char *enc_name, cons
     return r;
 }
 
+void adm_store_mark_unmap_quarantine(AdmStore *store, const char *enc_name, const char *ed_id) {
+    if (store == NULL || enc_name == NULL || ed_id == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&store->mu);
+    mark_quar(store->unmap_quar, &store->unmap_quar_overflow, enc_name, ed_id);
+    pthread_mutex_unlock(&store->mu);
+}
+
+bool adm_store_is_unmap_quarantined(AdmStore *store, const char *enc_name, const char *ed_id) {
+    if (store == NULL || enc_name == NULL || ed_id == NULL) {
+        return true;
+    }
+    pthread_mutex_lock(&store->mu);
+    bool r = is_quar(store->unmap_quar, store->unmap_quar_overflow, enc_name, ed_id);
+    pthread_mutex_unlock(&store->mu);
+    return r;
+}
+
 static AdmStatus inproc_lock_acquire(AdmStore *store, const char *enc_name) {
     pthread_mutex_lock(&store->mu);
     for (size_t i = 0; i < ADM_MAX_INPROC_LOCKS; i++) {
@@ -1952,6 +1971,11 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
     }
     if (non_garbage_cnt == 0u) {
         for (size_t i = 0; i < ed_cnt; i++) {
+            const char *eid = (strncmp(ed_dirs[i], "ed-", 3u) == 0) ? (ed_dirs[i] + 3u) : ed_dirs[i];
+            if (adm_store_is_unmap_quarantined(store, enc_name, eid)) {
+                st = ADM_ERR_IO;
+                goto fail;
+            }
             (void)remove_garbage_edition(store, out->name_fd, ed_dirs[i]);
         }
         st = ADM_ERR_NOT_FOUND;
@@ -1960,6 +1984,13 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
 
     const AdmEdClass *ed = &classes[non_garbage_idx];
     const char *ed_dir = ed_dirs[non_garbage_idx];
+    {
+        const char *eid = (strncmp(ed_dir, "ed-", 3u) == 0) ? (ed_dir + 3u) : ed_dir;
+        if (adm_store_is_unmap_quarantined(store, enc_name, eid)) {
+            st = ADM_ERR_IO;
+            goto fail;
+        }
+    }
     if (ed->state == ADM_ED_UNREADABLE_META) {
         st = ADM_ERR_PERSIST_FAILED;
         goto fail;
@@ -2394,10 +2425,11 @@ AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, ui
     }
     size_t map_len = (size_t)st.st_size;
     void *base = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    int saved_errno = errno;
     /* Close fd immediately so mapped segments retain 0 FDs against the 23-FD budget. */
     (void)close(fd);
     if (base == MAP_FAILED) {
-        return (errno == ENOMEM) ? ADM_ERR_CAPACITY_EXCEEDED : ADM_ERR_IO;
+        return (saved_errno == ENOMEM) ? ADM_ERR_CAPACITY_EXCEEDED : ADM_ERR_IO;
     }
 #if defined(MADV_RANDOM) && defined(MADV_NORMAL)
     (void)madvise(base, map_len, (seg_kind == ADM_SEG_KIND_ROWS) ? MADV_RANDOM : MADV_NORMAL);
@@ -2716,6 +2748,26 @@ AdmStatus adm_store_handle_flush_file(AdmStoreHandle *h, const char *fname) {
     return ADM_OK;
 }
 
+AdmStatus adm_store_handle_close_file(AdmStoreHandle *h, const char *fname) {
+    if (h == NULL || fname == NULL || !adm_engine_file_name_valid(fname)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
+        if (h->cache[i].used && strcmp(h->cache[i].name, fname) == 0) {
+            if (h->cache[i].fd >= 0) {
+                (void)close(h->cache[i].fd);
+            }
+            h->cache[i].used = false;
+            h->cache[i].fd = -1;
+            h->cache[i].writable = false;
+            h->cache[i].dirty = false;
+            h->cache[i].name[0] = '\0';
+        }
+    }
+    early_flush_retire(h, fname);
+    return ADM_OK;
+}
+
 AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
                                                const uint8_t *slot_bytes, size_t len) {
     if (h == NULL || (slot_idx != 0 && slot_idx != 1) || slot_bytes == NULL || len != ADM_ADMN_SLOT_BYTES) {
@@ -2952,6 +3004,14 @@ AdmStatus adm_store_destroy_name(AdmStore *store, const char *raw_name) {
     if (ed_cnt == 0u) {
         st = ADM_OK;
         goto out;
+    }
+    /* Refuse destruction if any edition under this name is unmap-quarantined (Sol #4, under name lock + flock). */
+    for (size_t i = 0; i < ed_cnt; i++) {
+        const char *eid = (strncmp(ed_dirs[i], "ed-", 3u) == 0) ? (ed_dirs[i] + 3u) : ed_dirs[i];
+        if (adm_store_is_unmap_quarantined(store, enc_name, eid)) {
+            st = ADM_ERR_IO;
+            goto out;
+        }
     }
 
     AdmEdClass classes[64];

@@ -468,6 +468,10 @@
       ((equal (sg/segentry-name (car segs)) nm) (car segs))
       (t (find-listed-seg (cdr segs) nm))))
 
+  ;; Join reversed chunk list into a single str in O(N) using !strbuf (100% tail-recursive).
+  (def- push-chunks! ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (push-chunks! (cdr xs) (strbuf-push-str! sb (car xs)))))
+
   ;; Pure --caps none attachment of one ext-bytes segment (host-mapped via adm_load_ext_r1 or heap-backed fallback).
   (def (step-load-ext r m) ((st (ss/CoreState r m)) (nm str) (eb ext-bytes) (host-mapped bool))
       -> (ss/StepOut (ss/CoreState r m))
@@ -490,12 +494,15 @@
              (t
               (let* ((r2 (ss/corestate-r2 st))
                      (r2b (ss/make-r2extstate (put (ss/r2extstate-loaded-mapped r2) nm host-mapped)
-                                              (ss/r2extstate-chunk-bufs r2)
+                                              (ss/r2extstate-chunk-name r2)
+                                              (ss/r2extstate-chunk-parts r2)
+                                              (ss/r2extstate-chunk-bytes r2)
                                               (ss/r2extstate-open-search-defs r2)
                                               (ss/r2extstate-ckpt-active r2)
                                               (ss/r2extstate-ckpt-out-segs r2)
                                               (ss/r2extstate-ckpt-attached-ext r2)
-                                              (ss/r2extstate-ckpt-attached-mapped r2)))
+                                              (ss/r2extstate-ckpt-attached-mapped r2)
+                                              (ss/r2extstate-ckpt-rebased-snap r2)))
                      (smap (put (ss/corestate-loaded-segs st) nm eb))
                      (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
                                              (ss/PHASE-OPEN-LOADING) (ss/corestate-eng st)
@@ -512,8 +519,8 @@
                 (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (ext-bytes-len eb)) (pr/MvBool host-mapped))))))))))))
 
   ;; OP-LOAD-CHUNK body: [name, off, total-len, chunk-bytes, is-sealed-bool].
-  ;; Streams <= 1 MiB chunks up to expected file length (67,108,948 B plaintext / 67,371,192 B sealed),
-  ;; reserving 2*total+chunk (plaintext) or 3*total+chunk (sealed) peak against manifest-heap-budget.
+  ;; Streams <= 1 MiB chunks in O(N) linear time (single in-flight partial load), reserving 2*total+chunk (plaintext)
+  ;; or 3*total+chunk (sealed) peak against manifest-heap-budget, and verifying outer ADME CRC/len when sealed.
   (def (handle-load-chunk r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let ((m0 (ss/corestate-sel-manifest st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-OPEN-LOADING))) (null m0))
@@ -530,39 +537,52 @@
                 (let* ((se (find-listed-seg (sg/manifest-segs m0) nm))
                        (max-sz (if (fx= sealed 1) 67371192 (sg/ADMS-MAX-FILE-BYTES)))
                        (r2 (ss/corestate-r2 st))
-                       (cbufs (ss/r2extstate-chunk-bufs r2))
-                       (prev (map-get-or cbufs nm ""))
+                       (cname (ss/r2extstate-chunk-name r2))
+                       (cparts (if (equal cname nm) (ss/r2extstate-chunk-parts r2) nil))
+                       (cbytes (if (equal cname nm) (ss/r2extstate-chunk-bytes r2) 0))
                        (clen (len ch))
                        (mult (if (fx= sealed 1) 3 2))
                        (peak (cd/add-u60 (ss/corestate-loaded-bytes st) (cd/add-u60 (cd/mul-u60 mult tot) clen))))
                   (cond
                     ((or (null se) (has (ss/corestate-loaded-segs st) nm))
                      (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: unlisted or duplicate segment in load-chunk"))
+                    ((and (not (equal cname "")) (not (equal cname nm)))
+                     (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: concurrent partial load-chunk not permitted"))
                     ((or (fx> tot max-sz) (not (fx= tot (sg/segentry-length se)))
-                         (not (fx= off (len prev))) (fx> (fx+ off clen) tot))
+                         (not (fx= off cbytes)) (fx> (fx+ off clen) tot))
                      (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: load-chunk offset or length mismatch"))
                     ((or (fx< peak 0) (fx> peak (sg/manifest-heap-budget m0)))
                      (ss/core-fail-out st (sc/status-from-eng (en/EngAdmitCapacityExceeded))
                                        "adms: load-chunk peak exceeded recorded heap budget"))
                     (t
-                     (let ((buf1 (cat prev ch)))
-                       (if (fx= (len buf1) tot)
-                         (let* ((r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) (del cbufs nm)
+                     (let ((parts1 (cons ch cparts)) (nbytes (fx+ cbytes clen)))
+                       (if (fx= nbytes tot)
+                         (let* ((buf1 (push-chunks! (reverse parts1) (strbuf-new tot)))
+                                (eb (ext-bytes-from-str buf1))
+                                (r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) "" nil 0
                                                          (ss/r2extstate-open-search-defs r2)
                                                          (ss/r2extstate-ckpt-active r2)
                                                          (ss/r2extstate-ckpt-out-segs r2)
                                                          (ss/r2extstate-ckpt-attached-ext r2)
-                                                         (ss/r2extstate-ckpt-attached-mapped r2)))
+                                                         (ss/r2extstate-ckpt-attached-mapped r2)
+                                                         (ss/r2extstate-ckpt-rebased-snap r2)))
                                 (st0 (ss/core-state-with-r2 st r2b)))
-                           (step-load-ext st0 nm (ext-bytes-from-str buf1) nil))
-                         (let* ((r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) (put cbufs nm buf1)
+                           (if (fx= sealed 1)
+                             (match (rc/verify-sealed-outer-ext eb (sg/segentry-length se) (sg/segentry-crc32c se))
+                               ((res/Err _)
+                                (ss/core-fail-out st0 (sc/status-from-rec (rc/RecSegmentCorrupt))
+                                                  "adms: sealed segment outer CRC/length mismatch"))
+                               ((res/Ok _) (step-load-ext st0 nm eb nil)))
+                             (step-load-ext st0 nm eb nil)))
+                         (let* ((r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) nm parts1 nbytes
                                                          (ss/r2extstate-open-search-defs r2)
                                                          (ss/r2extstate-ckpt-active r2)
                                                          (ss/r2extstate-ckpt-out-segs r2)
                                                          (ss/r2extstate-ckpt-attached-ext r2)
-                                                         (ss/r2extstate-ckpt-attached-mapped r2)))
+                                                         (ss/r2extstate-ckpt-attached-mapped r2)
+                                                         (ss/r2extstate-ckpt-rebased-snap r2)))
                                 (st1 (ss/core-state-with-r2 st r2b)))
-                           (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (len buf1)) (pr/MvBool nil)))))))))))))))))
+                           (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt nbytes) (pr/MvBool nil)))))))))))))))))
 
   ;; OP-OPEN-DEFS body: [search-def-mv-list] delivered between OP-OPEN-BEGIN and OP-OPEN-END before replay.
   (def (handle-open-defs r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
@@ -574,11 +594,15 @@
             (ss/core-fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid open-defs list")
             (let* ((r2 (ss/corestate-r2 st))
                    (defs (vec-to-list xs 0 (vec-len xs) nil))
-                   (r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2) (ss/r2extstate-chunk-bufs r2)
+                   (r2b (ss/make-r2extstate (ss/r2extstate-loaded-mapped r2)
+                                            (ss/r2extstate-chunk-name r2)
+                                            (ss/r2extstate-chunk-parts r2)
+                                            (ss/r2extstate-chunk-bytes r2)
                                             defs (ss/r2extstate-ckpt-active r2)
                                             (ss/r2extstate-ckpt-out-segs r2)
                                             (ss/r2extstate-ckpt-attached-ext r2)
-                                            (ss/r2extstate-ckpt-attached-mapped r2))))
+                                            (ss/r2extstate-ckpt-attached-mapped r2)
+                                            (ss/r2extstate-ckpt-rebased-snap r2))))
               (ss/core-ok-out (ss/core-state-with-r2 st r2b) (pr/MvList (vec (pr/MvInt (vec-len xs)))))))))))
 
   ;; Convert a vector of Mv to a list (100% tail-recursive).
