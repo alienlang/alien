@@ -20,6 +20,8 @@
   (import db_mobile.validate :as val)
   (import db_mobile.segment :as sg)
   (import db_mobile.codec :as cd)
+  (import db_mobile.ffi_slot :as sl)
+  (import db_mobile.row_seg_view :as rsv)
   (import db_mobile.recover :as rc)
   (import db_mobile.engine :as en)
   (import db_mobile.query :as qr)
@@ -104,35 +106,81 @@
                   ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
                   ((res/Ok r0) (ss/make-stepout st (sc/encode-get-ok-resp r0) nil))))))))))
 
-  ;; Direct in-process point PK lookup returning raw Mv body [found, row-or-null], or nil on error/not-ready.
-  (def (fast-get-body r m) ((st (ss/CoreState r m)) (tid i64) (pk i64)) -> (? str)
-    (let ((eng (ss/corestate-eng st)))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
-        nil
-        (match (en/eng-get-row eng tid pk)
-          ((res/Err _) nil)
-          ((res/Ok r0) (sc/encode-get-body r0))))))
+  ;; Collect up to lim rows from sorted delta keys in [lo..hi] without hitting a full-table row cap.
+  (def- collect-delta-range-lim ((rmap (map i64 dbt/DbRow)) (ks (list i64)) (lo i64) (hi i64) (lim i64)
+                                 (cnt i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (cond
+      ((or (null ks) (fx>= cnt lim)) (reverse acc))
+      (t
+       (let ((k (car ks)))
+         (cond
+           ((fx< k lo) (collect-delta-range-lim rmap (cdr ks) lo hi lim cnt acc))
+           ((fx> k hi) (reverse acc))
+           (t (collect-delta-range-lim rmap (cdr ks) lo hi lim (fx+ cnt 1) (cons (get rmap k) acc))))))))
 
-  ;; Direct in-process PK range scan returning raw Mv rows list [rows...], or nil on error/not-ready.
-  ;; Uses zero-cons single-pass delta encoder for narrow delta-backed ranges, falling back to qry-exec otherwise.
-  (def (fast-range-body r m) ((st (ss/CoreState r m)) (tid i64) (lo i64) (hi i64) (lim i64)) -> (? str)
+  ;; Map a typed QryErr into a disjoint negative ABI error code for direct R1 reads.
+  (def- abi-err-from-qry ((qe qr/QryErr)) -> i64
+    (match qe
+      ((qr/QryNotFound) (sl/ADM-ABI-ERR-NOT-FOUND))
+      ((qr/QryBadArg) (sl/ADM-ABI-ERR-RANGE))
+      ((qr/QryWorkLimit) (sl/ADM-ABI-ERR-WORK-LIMIT))
+      (_ (sl/ADM-ABI-ERR-NO-RESP))))
+
+  ;; Direct in-process point PK lookup returning raw Mv body [found, row-or-null] or typed ABI error code.
+  (def (fast-get-body r m) ((st (ss/CoreState r m)) (tid i64) (pk i64)) -> (res/Result str i64)
     (let ((eng (ss/corestate-eng st)))
-      (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng) (en/engine-poisoned eng)
-              (fx> lo hi) (fx< lim 0))
-        nil
-        (let* ((snap (en/engine-pub-snap eng))
-               (ts (get-or (en/dbsnap-tables snap) tid nil)))
-          (cond
-            ((null ts) nil)
-            ((and (null (en/tablesnap-seg-view ts))
-                  (fx>= hi lo) (fx< (fx- hi lo) 256))
-             (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) lo hi lim))
-            (t
-             (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng))))
-               (match (qr/qry-exec snap sid tid (qr/AccPkRange lo hi) (qr/QPredTrue) nil nil
-                                   (qr/PageAll lim) (qr/make-qrybudget 10000000 16777216 100000))
-                 ((res/Err _) nil)
-                 ((res/Ok r0) (sc/encode-range-body (qr/qryresult-rows r0)))))))))))
+      (cond
+        ((or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+         (res/Err (sl/ADM-ABI-ERR-NOT-OPEN)))
+        ((en/engine-poisoned eng) (res/Err (sl/ADM-ABI-ERR-POISONED)))
+        (t
+         (match (en/eng-get-row eng tid pk)
+           ((res/Err ee)
+            (match ee
+              ((en/EngNotFound) (res/Err (sl/ADM-ABI-ERR-NOT-FOUND)))
+              ((en/EngPoisoned) (res/Err (sl/ADM-ABI-ERR-POISONED)))
+              ((en/EngInvalidState) (res/Err (sl/ADM-ABI-ERR-NOT-OPEN)))
+              (_ (res/Err (sl/ADM-ABI-ERR-NO-RESP)))))
+           ((res/Ok r0) (res/Ok (sc/encode-get-body r0))))))))
+
+  ;; Direct in-process PK range scan returning raw Mv rows list [rows...] or typed ABI error code.
+  ;; Uses overflow-safe narrow-span check for narrow delta ranges and stops cleanly after lim rows on wide spans.
+  (def (fast-range-body r m) ((st (ss/CoreState r m)) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
+    (let ((eng (ss/corestate-eng st)))
+      (cond
+        ((or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null eng))
+         (res/Err (sl/ADM-ABI-ERR-NOT-OPEN)))
+        ((en/engine-poisoned eng) (res/Err (sl/ADM-ABI-ERR-POISONED)))
+        ((or (fx> lo hi) (fx< lim 0)) (res/Err (sl/ADM-ABI-ERR-RANGE)))
+        (t
+         (let* ((snap (en/engine-pub-snap eng))
+                (ts (get-or (en/dbsnap-tables snap) tid nil)))
+           (if (null ts)
+             (res/Err (sl/ADM-ABI-ERR-NOT-FOUND))
+             (let ((sv (en/tablesnap-seg-view ts))
+                   (span (qr/narrow-span-or-neg lo hi 256)))
+               (cond
+                 ((and (null sv) (fx>= span 1))
+                  (res/Ok (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) lo hi span lim)))
+                 ((and (null sv) (fx> lim 0))
+                  (let* ((rm (en/tablesnap-delta-rows ts))
+                         (ks (cd/sort-i64 (map-keys rm) nil))
+                         (rs (collect-delta-range-lim rm ks lo hi lim 0 nil)))
+                    (res/Ok (sc/encode-range-body rs))))
+                 ((and (not (null sv)) (fx> lim 0))
+                  (match (rsv/row-seg-range-overlay-budgeted sv tid (en/tablesnap-delta-rows ts)
+                                                             (en/tablesnap-tombstones ts) lo hi lim 1000000)
+                    ((res/Err _) (res/Err (sl/ADM-ABI-ERR-NO-RESP)))
+                    ((res/Ok pr)
+                     (if (fx< (cdr pr) 0)
+                       (res/Err (sl/ADM-ABI-ERR-WORK-LIMIT))
+                       (res/Ok (sc/encode-range-body (car pr)))))))
+                 (t
+                  (let ((sid (qr/make-snapid (ss/corestate-handle-id st) (en/engine-published-lsn eng))))
+                    (match (qr/qry-exec snap sid tid (qr/AccPkRange lo hi) (qr/QPredTrue) nil nil
+                                        (qr/PageAll lim) (qr/make-qrybudget 10000000 16777216 100000))
+                      ((res/Err qe) (res/Err (abi-err-from-qry qe)))
+                      ((res/Ok r0) (res/Ok (sc/encode-range-body (qr/qryresult-rows r0)))))))))))))))
 
   ;; Zero-Mv-allocation fast path for canonical 43-byte ADMQ OP-GET on a READY handle; returns nil on fallback.
   (def (fast-step-get r m) ((st0 (ss/CoreState r m)) (raw str) (budget i64)) -> (? (ss/StepOut (ss/CoreState r m)))

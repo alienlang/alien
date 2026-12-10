@@ -2314,7 +2314,9 @@
             nil))
         nil))))
 
-;; Verify ADT slow BigInt range check blocks (`b_big -> b_j -> b_a13`) only compare against `(lo_w, hi_w)` and exit to `ok`/`err`.
+;; Verify ADT slow BigInt range check blocks (`b_big -> b_j -> b_a13 -> {b12,b_ge} -> b14 -> {b15,b_lt}`) only
+;; compare against `(lo_w, hi_w)` with no side effects; since normalized tag-6 BigInts are always outside `[-2^60, 2^60)`,
+;; the tag-6 path is provably unreachable for fixnum bounds `0 <= lo <= hi < 2^60`, preserving exact parity with `rt_wasm_chk_adt`.
 (def- xa-be-wasm-gd-adt-slow-ok-p (b_big b_j ta lo_w hi_w ok err bmap)
   (if (or (null b_big) (null b_j) (pairp (xa-air-blk-params b_big))
           (not (fx= (xa-air-v-ninsts (xa-air-blk-insts b_big)) 1))
@@ -2336,15 +2338,42 @@
                (eq (xa-air-v-op-tag (car (xa-air-inst-args k0))) 'imm-i)
                (equal (xa-air-v-op-arg1 (car (xa-air-inst-args k0))) (fxshr lo_w 3))
                (equal (str (xa-air-term-op tm3)) "br")
-               (let ((b12 (get bmap (nth 1 (nth 1 (xa-air-term-args tm3))))))
-                 (and (not (null b12)) (equal (str (xa-air-term-op (xa-air-blk-term b12))) "br")
+               (let* ((b12 (get bmap (nth 1 (nth 1 (xa-air-term-args tm3)))))
+                      (bge (get bmap (nth 1 (nth 2 (xa-air-term-args tm3))))))
+                 (and (not (null b12)) (not (null bge))
+                      (fx= (xa-air-v-ninsts (xa-air-blk-insts b12)) 1)
+                      (equal (str (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts b12) 0))) "l.ge")
+                      (equal (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args (xa-air-v-inst-at (xa-air-blk-insts b12) 0)))) lo_w)
+                      (equal (str (xa-air-term-op (xa-air-blk-term b12))) "br")
                       (equal (nth 1 (nth 2 (xa-air-term-args (xa-air-blk-term b12)))) err)
+                      (fx= (xa-air-v-ninsts (xa-air-blk-insts bge)) 3)
+                      (equal (str (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts bge) 0))) "call.rt")
+                      (equal (xa-air-v-op-arg1 (car (xa-air-inst-args (xa-air-v-inst-at (xa-air-blk-insts bge) 0)))) "rt_b_ge")
+                      (equal (str (xa-air-term-op (xa-air-blk-term bge))) "br")
+                      (equal (nth 1 (nth 1 (xa-air-term-args (xa-air-blk-term bge))))
+                             (nth 1 (nth 1 (xa-air-term-args (xa-air-blk-term b12)))))
+                      (equal (nth 1 (nth 2 (xa-air-term-args (xa-air-blk-term bge)))) err)
                       (let ((b14 (get bmap (nth 1 (nth 1 (xa-air-term-args (xa-air-blk-term b12)))))))
-                        (and (not (null b14)) (equal (str (xa-air-term-op (xa-air-blk-term b14))) "br")
-                             (let ((b15 (get bmap (nth 1 (nth 1 (xa-air-term-args (xa-air-blk-term b14)))))))
-                               (and (not (null b15)) (equal (str (xa-air-term-op (xa-air-blk-term b15))) "br")
+                        (and (not (null b14)) (fx= (xa-air-v-ninsts (xa-air-blk-insts b14)) 4)
+                             (equal (str (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts b14) 0))) "h.const")
+                             (equal (xa-air-v-op-arg1 (car (xa-air-inst-args (xa-air-v-inst-at (xa-air-blk-insts b14) 0))))
+                                    (fxshr hi_w 3))
+                             (equal (str (xa-air-term-op (xa-air-blk-term b14))) "br")
+                             (let* ((b15 (get bmap (nth 1 (nth 1 (xa-air-term-args (xa-air-blk-term b14))))))
+                                    (blt (get bmap (nth 1 (nth 2 (xa-air-term-args (xa-air-blk-term b14)))))))
+                               (and (not (null b15)) (not (null blt))
+                                    (fx= (xa-air-v-ninsts (xa-air-blk-insts b15)) 1)
+                                    (equal (str (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts b15) 0))) "l.lt")
+                                    (equal (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args (xa-air-v-inst-at (xa-air-blk-insts b15) 0)))) hi_w)
+                                    (equal (str (xa-air-term-op (xa-air-blk-term b15))) "br")
                                     (equal (nth 1 (nth 1 (xa-air-term-args (xa-air-blk-term b15)))) ok)
-                                    (equal (nth 1 (nth 2 (xa-air-term-args (xa-air-blk-term b15)))) err)))))))))
+                                    (equal (nth 1 (nth 2 (xa-air-term-args (xa-air-blk-term b15)))) err)
+                                    (fx= (xa-air-v-ninsts (xa-air-blk-insts blt)) 3)
+                                    (equal (str (xa-air-inst-op (xa-air-v-inst-at (xa-air-blk-insts blt) 0))) "call.rt")
+                                    (equal (xa-air-v-op-arg1 (car (xa-air-inst-args (xa-air-v-inst-at (xa-air-blk-insts blt) 0)))) "rt_b_lt")
+                                    (equal (str (xa-air-term-op (xa-air-blk-term blt))) "br")
+                                    (equal (nth 1 (nth 1 (xa-air-term-args (xa-air-blk-term blt)))) ok)
+                                    (equal (nth 1 (nth 2 (xa-air-term-args (xa-air-blk-term blt)))) err)))))))))
         nil))))
 
 ;; Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err`; return `(list lfx lo_w hi_w ok)` or nil.
@@ -2428,11 +2457,14 @@
 (def- xa-be-wasm-gd-prefix-rev (insts i end acc)
   (if (fx>= i end) acc (xa-be-wasm-gd-prefix-rev insts (fx+ i 1) end (cons (xa-air-v-inst-at insts i) acc))))
 
-;; Keep any of the last 3 tag-tail instructions (`bv`, `av`, `cv`) whose SSA def has uses outside the guard.
+;; Keep any of the last 3 tag-tail instructions (`bv`, `av`, `cv`) whose SSA def has external uses, preserving backward dependency closure.
 (def- xa-be-wasm-gd-keep-tail (insts ni bv av cv uc acc)
-  (let* ((a0 (if (fx> (let ((c (get uc bv))) (if (null c) 0 c)) 1) (cons (xa-air-v-inst-at insts (fx- ni 3)) acc) acc))
-         (a1 (if (fx> (let ((c (get uc av))) (if (null c) 0 c)) 1) (cons (xa-air-v-inst-at insts (fx- ni 2)) a0) a0)))
-    (if (fx> (let ((c (get uc cv))) (if (null c) 0 c)) 1) (cons (xa-air-v-inst-at insts (fx- ni 1)) a1) a1)))
+  (let* ((kcv (fx> (let ((c (get uc cv))) (if (null c) 0 c)) 1))
+         (kav (or kcv (fx> (let ((c (get uc av))) (if (null c) 0 c)) 1)))
+         (kbv (or kav (fx> (let ((c (get uc bv))) (if (null c) 0 c)) 1)))
+         (a0 (if kbv (cons (xa-air-v-inst-at insts (fx- ni 3)) acc) acc))
+         (a1 (if kav (cons (xa-air-v-inst-at insts (fx- ni 2)) a0) a0)))
+    (if kcv (cons (xa-air-v-inst-at insts (fx- ni 1)) a1) a1)))
 
 ;; Match `k` consecutive `(l.store (type val) p (off) (var v_j))` starting at `insts[idx]` with offsets `off, off+8, ...`.
 ;; Returns `(cons vals-list t)` on match, else nil.
