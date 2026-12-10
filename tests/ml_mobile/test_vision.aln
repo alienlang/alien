@@ -32,6 +32,7 @@
 (import ml_mobile.ref_vision :as rv)
 (import ml_mobile.safetensors_stream :as st)
 (import ml_mobile.packer_vision :as pv)
+(import ml_mobile.gguf_pack_io :as gp)
 (import ml_mobile.ggml_stream :as gm)
 (import ml_mobile.packer_speech :as ps)
 (import mlm_test_common :as tc)
@@ -43,7 +44,10 @@
         (cons "nolibc" (list "tests/ml_mobile/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/rt_ffi_e2e.aln"))
-        (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))))
+        (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
+        (cons "hf-siglip" (list "tests/ml_mobile/vision_hf_siglip_base_patch16_224.json"))
+        (cons "hf-clip" (list "tests/ml_mobile/vision_hf_clip_vit_base_patch32_pr15.json"))
+        (cons "pillow" (list "tests/ml_mobile/vision_pillow_goldens.txt"))))
 
 ;; Lookup single input path from suite-inputs.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -160,7 +164,27 @@
           (cons "uncovered tail" (cons (st-raw (cat "{" (cat a "}")) 8) "do not cover the whole data section"))
           (cons "byte length" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[2]" 0 4) "}")) 4) "does not match dtype and shape for tensor: x"))
           (cons "unknown dtype" (cons (st-raw (cat "{" (cat (tj "w.bias" "Q4" "[1]" 0 4) "}")) 4) "unknown safetensors dtype Q4 in tensor: w.bias"))
-          (cons "metadata non-string" (cons (st-raw (cat "{\"__metadata__\":{\"a\":1}," (cat a "}")) 4) "values must be strings")))))
+          (cons "metadata non-string" (cons (st-raw (cat "{\"__metadata__\":{\"a\":1}," (cat a "}")) 4) "values must be strings"))
+          (cons "leading whitespace" (cons (st-raw " {}" 0) "must be a JSON object starting at its first byte"))
+          (cons "rank 9" (cons (st-raw (cat "{" (cat (tj "x" "F32" "[1,1,1,1,1,1,1,1,1]" 0 4) "}")) 4) "safetensors tensor rank > 8: x"))
+          (cons "rank scan cap" (cons (st-raw (cat "{" (cat (tj "x" "F32" (cat "[" (cat (rep-str "1," 9) "x]")) 0 4) "}")) 4) "safetensors tensor rank > 8: x"))
+          (cons "rank 100000" (cons (st-raw (cat "{" (cat (tj "x" "F32" (cat "[" (cat (rep-str "1," 99999) "1]")) 0 4) "}")) 4) "safetensors tensor rank > 8: x"))
+          (cons "3 offsets" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4,x]}}" 4) "data_offsets must hold 2 integers: x"))
+          (cons "1 offset" (cons (st-raw "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0]}}" 4) "data_offsets must hold 2 integers: x")))))
+
+;; n copies of s concatenated.
+(def- rep-str ((s0 str) (n i64)) -> str (bytes-concat (rep-strs s0 n nil)))
+
+;; List of n copies of s.
+(def- rep-strs ((s0 str) (n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (rep-strs s0 (fx- n 1) (cons s0 acc))))
+
+;; Bytes lo .. hi - 1 as a string.
+(def- byte-run ((lo i64) (hi i64) (acc (list str))) -> str
+  (if (fx>= lo hi) (bytes-concat (reverse acc)) (byte-run (fx+ lo 1) hi (cons (bytes-byte lo) acc))))
+
+;; Metadata whose values need every JSON escape: a line feed and all 32 control bytes plus a quote and a backslash.
+(def- escape-metadata () -> (list (pair str str))
+  (list (cons "format" "pt") (cons "note" "a\nb") (cons (cat "c\tk" (bytes-byte 1)) (cat (byte-run 0 32 nil) "\"\\"))))
 
 ;; Labels of negative cases that were accepted or failed with the wrong message.
 (def- st-neg-bad ((cs (list (pair str (pair str str)))) (acc (list str))) -> (list str)
@@ -176,14 +200,16 @@
                    (st/make-stwritetensor "q\"uote\\d" "F16" (list 2) (cat (ad/le16 15360) (ad/le16 49152)))
                    (st/make-stwritetensor "bf" "BF16" (list 2) (cat (ad/le16 16256) (ad/le16 49152)))
                    (st/make-stwritetensor "s" "F32" nil (ad/le32 1065353216))
-                   (st/make-stwritetensor "ids" "I64" (list 1 2) (ad/zeros 16))))
-         (f (st/st-write ws (list (cons "format" "pt"))))
+                   (st/make-stwritetensor "ids" "I64" (list 1 2) (ad/zeros 16))
+                   (st/make-stwritetensor (cat "ctl" (byte-run 1 32 nil)) "F32" (list 1) (ad/le32 0))))
+         (f (st/st-write ws (escape-metadata)))
          (r (st/st-parse-header f)) (h (cdr (cdr r))))
     (cond
       ((null h) (cat "round trip rejected: " (car (cdr r))))
       ((not (fx= (fxand (fx- (stheader-doff h) 8) 7) 0)) "header not padded to 8 bytes")
-      ((not (equal (st/stheader-metadata h) (list (cons "format" "pt")))) "metadata lost")
-      ((not (fx= (len (st/stheader-tensors h)) 5)) "tensor count")
+      ((not (equal (st/stheader-metadata h) (escape-metadata))) "metadata with control bytes did not round-trip")
+      ((null (st/st-find-tensor h (cat "ctl" (byte-run 1 32 nil)))) "tensor name with control bytes did not round-trip")
+      ((not (fx= (len (st/stheader-tensors h)) 6)) "tensor count")
       (t (let* ((tq (st/st-find-tensor h "q\"uote\\d")) (tb (st/st-find-tensor h "bf")) (ti (st/st-find-tensor h "ids"))
                 (rf (if (null tq) (cons nil (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) tq)))
                 (rb (if (null tb) (cons nil (cons "" "")) (st/st-read-f32 (st/st-buf-reader f) tb)))
@@ -203,8 +229,10 @@
     (cond
       ((not (null bad)) (progn (print-err (cat "[FAIL] vision safetensors negatives: " (string-join bad "; "))) 1))
       ((not (null rt)) (progn (print-err (cat "[FAIL] vision safetensors round trip: " rt)) 1))
-      (t (progn (print (cat "[PASS] vision safetensors reader: round trip (escaped names, metadata, scalar, I64, exact F16/BF16 widening) and "
-                            (cat (str (len (st-neg-cases))) " malformed headers rejected with the offending tensor named"))) 0)))))
+      (t (progn (print (cat "[PASS] vision safetensors reader: round trip (escaped names, metadata with every control byte, scalar, I64, "
+                            (cat "exact F16/BF16 widening) and " (cat (str (len (st-neg-cases)))
+                                 " malformed headers rejected (leading whitespace, rank > 8 and 3 offsets while scanning) naming the tensor"))))
+                0)))))
 
 ;; ---- Pure checks: Q8_0 golden blocks (numpy oracle of gguf-py's Q8_0.quantize_blocks) ----
 
@@ -399,8 +427,8 @@
 (def- spec-records ((specs (list (pair str (list i64)))) (acc (list st/StWriteTensor))) -> (list st/StWriteTensor)
   (if (null specs) (reverse acc) (spec-records (cdr specs) (cons (st/make-stwritetensor (car (car specs)) "F32" (cdr (car specs)) "") acc))))
 
-;; Why the real inventory of c fails (inferred geometry or inventory), or nil.
-(def- real-inventory-error ((c pv/VisCfg)) -> (? str)
+;; Why the synthetic official-shape inventory of c fails (inferred geometry or inventory), or nil.
+(def- synth-inventory-error ((c pv/VisCfg)) -> (? str)
   (let* ((hr (inventory-header c)) (h (cdr (cdr hr))))
     (if (null h)
       (cat "header: " (car (cdr hr)))
@@ -420,16 +448,142 @@
 ;; Loop of ints->dec.
 (def- dec-loop ((xs (list i64)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (dec-loop (cdr xs) (cons (str (car xs)) acc))))
 
-;; The real-inventory suite: both official towers (12 layers, 768 wide) parse header-only and infer their exact
-;; geometry; tensor counts are reported.
-(def- check-real-inventory () -> i64 !io
-  (let ((e1 (real-inventory-error (pv/siglip-base-config))) (e2 (real-inventory-error (pv/clip-b32-config))))
-    (if (and (null e1) (null e2))
-      (progn (print (cat "[PASS] vision HuggingFace inventories: google/siglip-base-patch16-224 (" (cat (str (len (pv/vision-tensor-specs (pv/siglip-base-config))))
-                         (cat " tensors, 196 patches) and openai/clip-vit-base-patch32 (" (cat (str (len (pv/vision-tensor-specs (pv/clip-b32-config))))
-                         " tensors, 49 patches + class token, projection 512) parse header-only with their exact geometry")))))
+;; One real upstream HuggingFace header checked byte for byte: fixture path, JSON length N, upstream file size,
+;; SHA-256 of the upstream file's first 8 + N bytes, arch, expected geometry, tensor count and vision tensor count.
+(struct RealHdr (group str) (n i64) (fsize i64) (sha str) (arch i64) (cfg pv/VisCfg) (count i64) (vis i64))
+
+;; The pinned real headers. SigLIP: google/siglip-base-patch16-224 model.safetensors at revision
+;; 7fd15f0689c79d79e38b1c2e2e2370a7bf2761ed (LFS SHA-256 2c63cb7d1f2e95ba501893cbb8faeb4ea9a3af295498d35097126228659c2af8).
+;; CLIP: openai/clip-vit-base-patch32 ships only pytorch_model.bin at 3d74acf9, so the source is the Hub's official
+;; safetensors conversion pull request refs/pr/15 at revision b33cedfd0df4e43b8238760678fcc89e1a0d38b3 (LFS SHA-256
+;; 99d28a652e6ec46629ab7047a0ac82c69b1fe11e0ce672c43af65d3a9a3fc05d). Each fixture is the header JSON with its trailing
+;; space padding trimmed (restored from N before hashing), fetched with an HTTP range request for bytes 0 .. 8 + N - 1.
+(def- real-headers () -> (list RealHdr)
+  (list (make-realhdr (input-of "hf-siglip") 48432 812672320 "e5616e023b256b912f3fd3fb2bf6f62aba5edabd74f333f57e315b6af47aba05" 7
+                      (pv/siglip-base-config) 408 208)
+        (make-realhdr (input-of "hf-clip") 47608 605157884 "be9f99788d41ee5160fe903fe2861c1dcc94ec547d62a585f7f6c3e6965fb970" 8
+                      (pv/clip-b32-config) 400 201)))
+
+;; The exact first 8 + N upstream bytes rebuilt from a fixture: length prefix, the JSON, then its space padding.
+(def- real-prefix ((r RealHdr)) -> str !fs-ro
+  (let* ((t0 (read-file (realhdr-group r))) (js (if (s/ends-with t0 "\n") (sub t0 0 (fx- (len t0) 1)) t0)))
+    (cat (ad/le64 (realhdr-n r)) (cat js (rep-str " " (fx- (realhdr-n r) (len js)))))))
+
+;; Tensors named vision_model.* or visual_projection.*.
+(def- count-vision ((ts (list st/StTensor)) (acc i64)) -> i64
+  (if (null ts)
+    acc
+    (let ((nm (st/sttensor-name (car ts))))
+      (count-vision (cdr ts) (if (or (s/starts-with nm "vision_model.") (s/starts-with nm "visual_projection.")) (fx+ acc 1) acc)))))
+
+;; The first required tensor of specs that is not F32 in the header, or nil.
+(def- non-f32-spec ((h st/StHeader) (specs (list (pair str (list i64))))) -> (? str)
+  (cond ((null specs) nil)
+        ((let ((t0 (st/st-find-tensor h (car (car specs))))) (or (null t0) (not (equal (st/sttensor-dtype t0) "F32")))) (car (car specs)))
+        (t (non-f32-spec h (cdr specs)))))
+
+;; Why a real header fails (pinned hash, parse against the real file size, counts, F32 dtypes, inferred geometry or
+;; inventory), or nil.
+(def- real-header-error ((r RealHdr)) -> (? str) !fs-ro
+  (let* ((p (real-prefix r)) (hr (st/st-stream-header (st/st-buf-reader p) (realhdr-fsize r))) (h (cdr (cdr hr))) (g (realhdr-group r))
+         (nf (if (null h) nil (non-f32-spec h (pv/vision-tensor-specs (realhdr-cfg r))))))
+    (cond
+      ((not (equal (bytes->hexc (sha256 p)) (realhdr-sha r))) (cat g ": header bytes differ from the pinned upstream SHA-256"))
+      ((null h) (cat g (cat ": " (car (cdr hr)))))
+      ((not (fx= (len (st/stheader-tensors h)) (realhdr-count r))) (cat g ": tensor count"))
+      ((not (fx= (count-vision (st/stheader-tensors h) 0) (realhdr-vis r))) (cat g ": vision tensor count"))
+      ((not (null nf)) (cat g (cat ": missing or not F32: " nf)))
+      (t (let* ((ic (pv/vision-infer-config (realhdr-arch r) h 12)) (c2 (cdr (cdr ic))))
+           (cond ((null c2) (cat g (cat ": infer: " (car (cdr ic)))))
+                 ((not (equal (cfg-list c2) (cfg-list (realhdr-cfg r)))) (cat g (cat ": inferred geometry " (ints->dec (cfg-list c2)))))
+                 (t (let ((ie (pv/vision-inventory-error h c2))) (if (null ie) nil (cat g (cat ": " ie)))))))))))
+
+;; Errors of the real headers.
+(def- real-errors ((rs (list RealHdr)) (acc (list str))) -> (list str) !fs-ro
+  (if (null rs) (reverse acc) (real-errors (cdr rs) (let ((e (real-header-error (car rs)))) (if (null e) acc (cons e acc))))))
+
+;; The inventory suite: the two real upstream headers (pinned bytes, real file sizes, exact geometry and every
+;; required tensor present, F32 and correctly shaped), plus the synthetic official-shape writers parsed header-only.
+(def- check-real-inventory () -> i64 (!io !fs-ro)
+  (let ((re (real-errors (real-headers) nil)) (e1 (synth-inventory-error (pv/siglip-base-config))) (e2 (synth-inventory-error (pv/clip-b32-config))))
+    (if (and (null re) (null e1) (null e2))
+      (progn (print "[PASS] vision HuggingFace inventories: real upstream headers google/siglip-base-patch16-224@7fd15f06 (408 tensors, 208 vision) and openai/clip-vit-base-patch32 refs/pr/15@b33cedfd (400 tensors, 201 vision) match their pinned SHA-256, parse against the real file sizes and infer the exact geometry (196 patches; 49 patches + class token, projection 512); the synthetic writers agree")
              0)
-      (progn (print-err (cat "[FAIL] vision HuggingFace inventories: " (cat (if (null e1) "" e1) (cat " / " (if (null e2) "" e2))))) 1))))
+      (progn (print-err (cat "[FAIL] vision HuggingFace inventories: " (string-join (append re (append (if (null e1) nil (list e1)) (if (null e2) nil (list e2)))) " / "))) 1))))
+
+;; ---- Pure checks: Pillow 11.3.0 resize goldens (tests/ml_mobile/vision_pillow_goldens.txt) ----
+
+;; One Pillow golden: name, arch, s, w, h, image kind, seed, Pillow SHA-256, differing byte count and signed indices.
+(struct PilCase (name str) (arch i64) (s i64) (w i64) (h i64) (kind str) (seed i64) (sha str) (ndiff i64) (deltas (list str)))
+
+;; Decimal value of a token (-1 when it is not a non-negative integer).
+(def- to-i ((x str)) -> i64 (let ((v (s/parse-uint x))) (if (null v) -1 v)))
+
+;; The golden file's cases: CASE lines with their following D lines (comments skipped).
+(def- parse-pillow ((ls (list str)) (acc (list PilCase))) -> (list PilCase)
+  (cond
+    ((null ls) (reverse acc))
+    ((s/starts-with (car ls) "CASE ")
+     (let ((t0 (s/split-ws (car ls))))
+       (parse-pillow (cdr ls) (cons (make-pilcase (at-s t0 1) (to-i (at-s t0 2)) (to-i (at-s t0 3)) (to-i (at-s t0 4)) (to-i (at-s t0 5))
+                                                  (at-s t0 6) (to-i (at-s t0 7)) (at-s t0 8) (to-i (at-s t0 9)) nil)
+                                    acc))))
+    ((and (s/starts-with (car ls) "D ") (pairp acc))
+     (let ((c (car acc)))
+       (parse-pillow (cdr ls) (cons (make-pilcase (pilcase-name c) (pilcase-arch c) (pilcase-s c) (pilcase-w c) (pilcase-h c) (pilcase-kind c)
+                                                  (pilcase-seed c) (pilcase-sha c) (pilcase-ndiff c)
+                                                  (append (pilcase-deltas c) (cdr (s/split-ws (car ls)))))
+                                    (cdr acc)))))
+    (t (parse-pillow (cdr ls) acc))))
+
+;; The source image of a case: `dot` is black with red 110 at pixel (1, 0), `lcg` is det-rgb with tight rows.
+(def- pillow-image ((c PilCase)) -> str
+  (let ((w (pilcase-w c)) (h (pilcase-h c)))
+    (if (equal (pilcase-kind c) "dot")
+      (cat (ad/zeros 3) (cat (bytes-byte 110) (ad/zeros (fx- (fx* 3 (fx* w h)) 4))))
+      (det-rgb w h (fx* 3 w) (pilcase-seed c)))))
+
+;; a with every recorded delta applied (+i adds 1 to byte i, -i subtracts 1), or "" when a delta is malformed, out of
+;; ascending order or leaves 0 .. 255.
+(def- apply-deltas ((a str) (ds (list str)) (pos i64) (acc (list str))) -> str
+  (if (null ds)
+    (bytes-concat (reverse (cons (sub a pos (len a)) acc)))
+    (let* ((d (car ds)) (i (to-i (sub d 1 (len d)))) (sg (cond ((s/starts-with d "+") 1) ((s/starts-with d "-") -1) (t 0))))
+      (if (or (fx= sg 0) (fx< i pos) (fx>= i (len a)) (fx< (fx+ (byte a i) sg) 0) (fx> (fx+ (byte a i) sg) 255))
+        ""
+        (apply-deltas a (cdr ds) (fx+ i 1) (cons (bytes-byte (fx+ (byte a i) sg)) (cons (sub a pos i) acc)))))))
+
+;; Why AMPK-RS1 plus the recorded 1-LSB deltas is not Pillow's exact output for a case, or nil.
+(def- pillow-case-error ((c PilCase)) -> (? str)
+  (let ((a (rv/ref-resize (pilcase-arch c) (pilcase-s c) (pillow-image c) (pilcase-w c) (pilcase-h c) (fx* 3 (pilcase-w c)))))
+    (cond
+      ((null a) (cat (pilcase-name c) ": AMPK-RS1 tap bound"))
+      ((not (fx= (len (pilcase-deltas c)) (pilcase-ndiff c))) (cat (pilcase-name c) ": delta count"))
+      (t (let ((p (apply-deltas a (pilcase-deltas c) 0 nil)))
+           (cond ((equal p "") (cat (pilcase-name c) ": malformed delta"))
+                 ((not (equal (bytes->hexc (sha256 p)) (pilcase-sha c)))
+                  (cat (pilcase-name c) ": AMPK-RS1 plus the recorded 1-LSB deltas differs from Pillow's output"))
+                 (t nil)))))))
+
+;; Errors and the summed byte counts (differing . total) of the cases.
+(def- pillow-loop ((cs (list PilCase)) (nd i64) (tot i64) (bad (list str))) -> (pair i64 (pair i64 (list str)))
+  (if (null cs)
+    (cons nd (cons tot (reverse bad)))
+    (let ((e (pillow-case-error (car cs))) (c (car cs)))
+      (pillow-loop (cdr cs) (fx+ nd (pilcase-ndiff c)) (fx+ tot (fx* 3 (fx* (pilcase-s c) (pilcase-s c)))) (if (null e) bad (cons e bad))))))
+
+;; The Pillow golden suite: 4 cases (the SigLIP 225 x 224 red-110 dot that Pillow rounds to 109, SigLIP 300 x 400, and
+;; CLIP 300 x 400 and 400 x 300 shortest-edge rescale plus centre crop) where AMPK-RS1 equals Pillow 11.3.0 except on
+;; the recorded bytes, each exactly 1 LSB off: the documented AMPK-RS1 tolerance.
+(def- check-pillow () -> i64 (!io !fs-ro)
+  (let* ((cs (parse-pillow (s/split-lines (read-file (input-of "pillow"))) nil)) (r (pillow-loop cs 0 0 nil)))
+    (cond
+      ((not (fx= (len cs) 4)) (progn (print-err "[FAIL] vision Pillow goldens: expected 4 cases") 1))
+      ((not (null (cdr (cdr r)))) (progn (print-err (cat "[FAIL] vision Pillow goldens: " (string-join (cdr (cdr r)) "; "))) 1))
+      (t (progn (print (bytes-concat (list "[PASS] vision Pillow 11.3.0 goldens: AMPK-RS1 equals Pillow's bicubic resize + crop on 4 cases (SigLIP 225x224 red 110 -> Pillow 109, "
+                                           "SigLIP 300x400, CLIP 300x400 and 400x300 shortest-edge rescale + centre crop) except "
+                                           (str (car r)) " of " (str (car (cdr r))) " bytes, each exactly 1 LSB (tolerance max |diff| = 1)")))
+                0)))))
 
 ;; The tiny synthetic SigLIP tower (48 x 48 image, 36 patches).
 (def- sig-cfg () -> pv/VisCfg (pv/make-viscfg 7 64 2 2 128 48 8 64))
@@ -485,7 +639,26 @@
           (cons "head size" (cons (pack-st 7 sf 3 1 0) "head size"))
           (cons "F16 overflow" (cons (pack-st 7 (with-tensor sf qn "F32" (list 64 64) (cat (ad/le32 1203982336) (ad/zeros 16380))) 2 1 0) (cat "F16 overflow in safetensors tensor: " qn)))
           (cons "non-finite" (cons (pack-st 8 (with-tensor cf qn "F32" (list 64 64) (cat (ad/le32 2143289344) (ad/zeros 16380))) 2 8 0) (cat "non-finite value in safetensors tensor: " qn)))
-          (cons "layout without Q8_0" (cons (pack-st 7 sf 2 1 1) "layouts 1 and 2 need Q8_0")))))
+          (cons "layout without Q8_0" (cons (pack-st 7 sf 2 1 1) "layouts 1 and 2 need Q8_0"))
+          (cons "zero patch" (cons (pack-st 7 (with-tensor sf "vision_model.embeddings.patch_embedding.weight" "F32" (list 64 3 0 0) "") 2 1 0)
+                                   "missing or malformed tensor: vision_model.embeddings.patch_embedding.weight"))
+          (cons "huge grid" (cons (pack-st 7 (with-tensor sf "vision_model.embeddings.position_embedding.weight" "F32" (list 281474976710655 0) "") 2 1 0)
+                                  "missing or malformed tensor: vision_model.embeddings.position_embedding.weight"))
+          (cons "zero ffn" (cons (pack-st 7 (with-tensor sf "vision_model.encoder.layers.0.mlp.fc1.weight" "F32" (list 0 64) "") 2 1 0)
+                                 "missing or malformed tensor: vision_model.encoder.layers.0.mlp.fc1.weight"))
+          (cons "zero projection" (cons (pack-st 8 (with-tensor cf "visual_projection.weight" "F32" (list 0 64) "") 2 1 0)
+                                        "missing or malformed tensor: visual_projection.weight"))
+          (cons "Q8_0 scale overflow" (cons (pack-st 7 (with-tensor sf qn "F32" (list 64 64) (cat (ad/le32 1259902592) (ad/zeros 16380))) 2 8 0)
+                                            (cat "Q8_0 scale overflows binary16 in safetensors tensor: " qn)))
+          (cons "Q8_0 scale overflow l2" (cons (pack-st 8 (with-tensor cf qn "F32" (list 64 64) (cat (ad/le32 1259902592) (ad/zeros 16380))) 2 8 2)
+                                               (cat "Q8_0 scale overflows binary16 in safetensors tensor: " qn)))
+          (cons "probe query overflow" (cons (pack-st 7 (probe-overflow sf) 2 1 0) "non-finite precomputed SigLIP probe query")))))
+
+;; The SigLIP source with finite probe[0] = 1e20 and in_proj_weight[0][0] = 1e20, whose precomputed query 1e40
+;; overflows binary32.
+(def- probe-overflow ((sf str)) -> str
+  (with-tensor (with-tensor sf "vision_model.head.probe" "F32" (list 1 1 64) (cat (ad/le32 1621981420) (ad/zeros 252)))
+               "vision_model.head.attention.in_proj_weight" "F32" (list 192 64) (cat (ad/le32 1621981420) (ad/zeros 49148))))
 
 ;; Labels of packer negatives that packed or failed with the wrong message.
 (def- packer-neg-bad ((cs (list (pair str (pair (pair bool str) str)))) (acc (list str))) -> (list str)
@@ -732,7 +905,7 @@
 ;; Hosted runtime C sources (text + speech + vision).
 (def- hosted-c-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
         "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
         "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
         "ext/ml_mobile/ampk_ffi.c" "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
@@ -742,10 +915,10 @@
   (list "-DAMPK_HAVE_INTERPOSE" "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
         "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap" "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
 
-;; Build the hosted vision_harness with cc, opt and extra flags: (ok . path).
-(def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (dir str) (tag str)) -> (pair bool str) (!io !fs-ro !exec)
-  (let* ((bin (cat dir (cat "/vision_" tag))) (fenv (cat dir (cat "/vfenv_" (cat tag ".o"))))
-         (dp (cat dir (cat "/vdp_" (cat tag ".o")))) (i8 (cat dir (cat "/vi8_" (cat tag ".o"))))
+;; The DotProd, I8MM and FP-environment objects every hosted build links, compiled with cc, opt and extra flags:
+;; (dp i8 fenv) or nil after printing the compiler error.
+(def- aux-objs ((cc str) (opt str) (extra (list str)) (dir str) (tag str)) -> (? (list str)) (!io !fs-ro !exec)
+  (let* ((fenv (cat dir (cat "/vfenv_" (cat tag ".o")))) (dp (cat dir (cat "/vdp_" (cat tag ".o")))) (i8 (cat dir (cat "/vi8_" (cat tag ".o"))))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
          (c0 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv))) ""))
          (c1 (if (fx= (at c0 0) 0)
@@ -753,11 +926,63 @@
                c0))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8)))))) "")
-               c1))
+               c1)))
+    (if (fx= (at c2 0) 0) (list dp i8 fenv) (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c2 2))))) nil))))
+
+;; Build the hosted vision_harness with cc, opt and extra flags: (ok . path).
+(def- build-hosted ((cc str) (opt str) (extra (list str)) (with-wrap bool) (dir str) (tag str)) -> (pair bool str) (!io !fs-ro !exec)
+  (let* ((bin (cat dir (cat "/vision_" tag))) (aux (aux-objs cc opt extra dir tag))
+         (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
          (srcs (append (hosted-c-srcs) (cons (input-of "harness") (if with-wrap (list (input-of "interpose")) nil))))
          (lflags (append (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1") (if with-wrap (wrap-ld-flags) nil)))
-         (c3 (if (fx= (at c2 0) 0) (sh/exec-cmd (cons cc (append base (append lflags (append srcs (list dp i8 fenv "-pthread" "-o" bin))))) "") c2)))
+         (c3 (if (null aux) (vec 1 "" "auxiliary objects") (sh/exec-cmd (cons cc (append base (append lflags (append srcs (append aux (list "-pthread" "-o" bin)))))) ""))))
     (if (fx= (at c3 0) 0) (cons t bin) (progn (print-err (cat "[FAIL] vision build " (cat tag (cat ": " (at c3 2))))) (cons nil "")))))
+
+;; Hosted runtime sources of the standalone vision profile: text, full attention and vision (no speech or Whisper).
+(def- vision-c-srcs ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((or (s/contains (car xs) "ampk_ops_speech") (s/contains (car xs) "ampk_whisper")) (vision-c-srcs (cdr xs)))
+        (t (cons (car xs) (vision-c-srcs (cdr xs))))))
+
+;; Compile each source to an object with the production flags and -DAMPK_VISION_STRONG=1 alone: objects or nil.
+(def- vision-objs ((cc str) (srcs (list str)) (dir str) (tag str) (acc (list str))) -> (? (list str)) (!io !fs-ro !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let* ((o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename (car srcs)) ".o"))))))
+           (c (sh/exec-cmd (cons cc (append (tc/base-flags) (cons "-O2" (append (tc/host-isa nil) (list "-DAMPK_VISION_STRONG=1" "-c" (car srcs) "-o" o))))) "")))
+      (if (fx= (at c 0) 0) (vision-objs cc (cdr srcs) dir tag (cons o acc)) (progn (print-err (cat "[FAIL] vision archive compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
+
+;; Build vision_harness against a static archive whose ampk_run.o defines AMPK_VISION_STRONG=1 alone (no
+;; AMPK_SPEECH_STRONG): the standalone vision archive (no speech or Whisper objects) or, with-speech, the whole runtime
+;; archived, where only the absence of a weak ampk_full_attn lets archive extraction pull the shared attention: (ok . path).
+(def- build-vision-archive ((cc str) (dir str) (tag str) (with-speech bool)) -> (pair bool str) (!io !fs-ro !exec)
+  (let* ((arb (sh/sys-which "ar")) (lib (cat dir (cat "/libampk_" (cat tag ".a")))) (bin (cat dir (cat "/vision_" tag)))
+         (objs (vision-objs cc (if with-speech (hosted-c-srcs) (vision-c-srcs (hosted-c-srcs))) dir tag nil))
+         (aux (aux-objs cc "-O2" nil dir tag))
+         (a (cond ((null arb) (vec 1 "" "ar not found")) ((or (null objs) (null aux)) (vec 1 "" "compile failed"))
+                  (t (sh/exec-cmd (cons arb (cons "rcs" (cons lib (append objs aux)))) ""))))
+         (l (if (fx= (at a 0) 0)
+              (sh/exec-cmd (cons cc (append (tc/base-flags) (cons "-O2" (append (tc/host-isa nil) (list (input-of "harness") lib "-pthread" "-o" bin))))) "")
+              a)))
+    (if (fx= (at l 0) 0) (cons t bin) (progn (print-err (cat "[FAIL] vision archive " (cat tag (cat ": " (at l 2))))) (cons nil "")))))
+
+;; The standalone vision profile on the host: the vision-only archive and the whole-runtime archive (both ampk_run.o
+;; with AMPK_VISION_STRONG=1 alone) embed SigLIP F16 and CLIP Q8_0 layout 1 bit-exact with the full build and pass
+;; the argument, statelessness and UNSUPPORTED checks; the FFI keeps a rejected request side-effect free.
+(def- run-vision-profile ((cc str) (dir str) (ssig str) (csig str) (full-bin str)) -> i64 (!io !fs-ro !exec)
+  (let ((bo (build-vision-archive cc dir "vonly" nil)) (ba (build-vision-archive cc dir "vall" t)))
+    (if (not (and (car bo) (car ba)))
+      1
+      (let ((f (fx+ (fx+ (check-field "vision-only archive SigLIP" (list (cdr bo) "vision-e2e" (fx dir "sig_f16") "2" (fx dir "vad")) "sig=" ssig)
+                         (check-field "vision-only archive CLIP" (list (cdr bo) "vision-e2e" (fx dir "clip_q8l1") "2") "sig=" csig))
+                    (fx+ (fx+ (check-field "vision-strong archive SigLIP" (list (cdr ba) "vision-e2e" (fx dir "sig_f16") "2") "sig=" ssig)
+                              (check-field "vision-strong archive CLIP" (list (cdr ba) "vision-e2e" (fx dir "clip_q8l1") "2" (fx dir "vad")) "sig=" csig))
+                         (fx+ (if (car (run-pass "vision-ffi full" (list full-bin "vision-ffi" (fx dir "clip_q8l1") (fx dir "vad")))) 0 1)
+                              (if (car (run-pass "vision-ffi vision-only" (list (cdr bo) "vision-ffi" (fx dir "sig_f16") (fx dir "vad")))) 0 1))))))
+        (if (fx= f 0)
+          (print "[PASS] vision standalone profile: a vision-only archive (no speech objects) and a whole-runtime archive, both with AMPK_VISION_STRONG=1 alone, embed SigLIP and CLIP bit-exact with the full build; the FFI keeps the previous embedding on ARG and reports UNSUPPORTED first")
+          nil)
+        f))))
 
 ;; The token after key= in text ("" when absent).
 (def- field ((txt str) (key str)) -> str
@@ -873,7 +1098,7 @@
                 (c1 (if (fx= (at c0 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_dotprod.c" "-o" dp))) "") c0))
                 (c2 (if (fx= (at c1 0) 0) (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod+i8mm" "-ffreestanding" "-fno-stack-protector" "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "") c1))
                 (srcs (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
-                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+                            "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c" "ext/ml_mobile/ampk_run.c"
                             "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_whisper.c" (input-of "harness") (input-of "nolibc")))
                 (c3 (if (fx= (at c2 0) 0)
@@ -912,55 +1137,109 @@
         (cons "ext/ml_mobile/ampk_plan_ops.c" (list "-Os")) (cons "ext/ml_mobile/ampk_sample.c" (list "-Os"))
         (cons "ext/ml_mobile/ampk_tok.c" (list "-Os")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Os"))))
 
-;; Exports of every wasm module (text set plus image embedding when vision is linked).
-(def- wasm-exports ((vision bool)) -> (list str)
+;; Exports of a wasm module: the text set, plus the speech entry points when speech is linked and image embedding
+;; when vision is.
+(def- wasm-exports ((speech bool) (vision bool)) -> (list str)
   (append (list "--no-entry" "--strip-all" "--export=ampk_wasm_open_begin" "--export=ampk_wasm_stage" "--export=ampk_wasm_image_ingress"
                 "--export=ampk_wasm_open_write" "--export=ampk_wasm_open_finish" "--export=ampk_wasm_open_abort"
                 "--export=ampk_wasm_initial_extent" "--export=ampk_wasm_retained_bytes" "--export=ampk_wasm_ctl_buf"
                 "--export=ampk_wasm_budget_prefix" "--export=ampk_budget" "--export=ampk_open_reader" "--export=ampk_close"
                 "--export=ampk_prefill" "--export=ampk_append" "--export=ampk_sample" "--export=ampk_decode" "--export=ampk_reset"
                 "--export=ampk_logits" "--export=ampk_tokenize" "--export=ampk_token_bytes" "--export=ampk_verify_hash")
-          (if vision (list "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset" "--export=ampk_image_embed") nil)))
+          (append (if speech (list "--export=ampk_audio_encode" "--export=ampk_vad_step" "--export=ampk_vad_reset") nil)
+                  (if vision (list "--export=ampk_image_embed") nil))))
 
-;; Link a wasm module: byte size or -1.
-(def- wasm-link ((wld str) (objs (list str)) (vision bool) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
-  (let ((l (sh/exec-cmd (cons wld (append (wasm-exports vision) (append extra (append (list "-o" out) objs)))) "")))
+;; Link a wasm module with the given speech/vision exports: byte size or -1.
+(def- wasm-link ((wld str) (objs (list str)) (speech bool) (vision bool) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
+  (let ((l (sh/exec-cmd (cons wld (append (wasm-exports speech vision) (append extra (append (list "-o" out) objs)))) "")))
     (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) (progn (print-err (cat "[FAIL] vision wasm link " (cat out (cat ": " (at l 2))))) -1))))
 
-;; Build the four wasm modules (full simd128, full relaxed, full WASI, text) and check the weak/strong pruning: the
-;; text module links 0 bytes of a lazily offered ampk_ops_vision.o (--start-lib), while the full ampk_run.o pulls it:
-;; (paths . failures) with paths (simd relaxed wasi text).
+;; Compile the wasm objects (wasm-objs results): text units, the three ampk_run.c builds (text, full, standalone
+;; vision), full attention, speech + Whisper, vision, the relaxed tier and the WASI glue; nil when one fails.
+(def- wasm-obj-sets ((cl str) (dir str)) -> (? (list (list str))) (!io !fs-ro !exec)
+  (let ((rs (list (wasm-objs cl (wasm-text-units nil) dir "wt_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os"))) dir "wt_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os" "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os" "-DAMPK_VISION_STRONG=1"))) dir "wv_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" (list "-O2"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_speech.c" (list "-O2")) (cons "ext/ml_mobile/ampk_whisper.c" (list "-Os"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-O2"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-O2" "-mrelaxed-simd"))
+                                      (cons "ext/ml_mobile/ampk_tiers.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))
+                                      (cons "ext/ml_mobile/ampk_cpu.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Os" "-DAMPK_WASI"))) dir "ww_" nil))))
+    (if (all-objs-p rs) (car-objs rs nil) nil)))
+
+;; Every wasm-objs result compiled.
+(def- all-objs-p ((rs (list (pair (list str) (? (vec any)))))) -> bool (cond ((null rs) t) ((null (cdr (car rs))) (all-objs-p (cdr rs))) (t nil)))
+
+;; The object lists of wasm-objs results.
+(def- car-objs ((rs (list (pair (list str) (? (vec any))))) (acc (list (list str)))) -> (list (list str))
+  (if (null rs) (reverse acc) (car-objs (cdr rs) (cons (car (car rs)) acc))))
+
+;; Build the five wasm modules (full simd128, full relaxed, full WASI, text, standalone vision simd128) and check the
+;; weak/strong pruning: the text module links 0 bytes of lazily offered full-attention, speech and vision objects
+;; (--start-lib), the standalone vision module 0 bytes of lazily offered speech objects, while the full and vision
+;; ampk_run.o builds pull what they need. Returns (paths . failures) with paths (simd relaxed wasi text vision).
 (def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs-ro !exec)
-  (let* ((full-defs (list "-DAMPK_SPEECH_STRONG=1" "-DAMPK_VISION_STRONG=1"))
-         (base (wasm-objs cl (wasm-text-units nil) dir "wt_" nil))
-         (run-t (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Os"))) dir "wt_" nil))
-         (run-f (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (cons "-Os" full-defs))) dir "wf_" nil))
-         (sv (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_speech.c" (list "-O2")) (cons "ext/ml_mobile/ampk_whisper.c" (list "-Os"))
-                                 (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-O2"))) dir "wf_" nil))
-         (rel (wasm-objs cl (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" (list "-O2" "-mrelaxed-simd"))
-                                  (cons "ext/ml_mobile/ampk_tiers.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))
-                                  (cons "ext/ml_mobile/ampk_cpu.c" (list "-O2" "-DAMPK_WASM_RELAXED_BUILD"))) dir "wr_" nil))
-         (wasi (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Os" "-DAMPK_WASI"))) dir "ww_" nil)))
-    (if (or (not (null (cdr base))) (not (null (cdr run-t))) (not (null (cdr run-f))) (not (null (cdr sv))) (not (null (cdr rel))) (not (null (cdr wasi))))
+  (let ((os (wasm-obj-sets cl dir)))
+    (if (null os)
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
-      (let* ((bo (car base)) (full (append bo (append (car run-f) (car sv))))
-             (vobj (car (reverse (car sv)))) (sp-objs (reverse (cdr (reverse (car sv)))))
-             (rel-objs (append (car rel) (append (drop-tiers bo) (append (car run-f) (car sv)))))
+      (let* ((bo (at-l os 0)) (run-t (at-l os 1)) (run-f (at-l os 2)) (run-v (at-l os 3)) (ao (at-l os 4)) (so (at-l os 5)) (vo (at-l os 6))
+             (full (append bo (append run-f (append ao (append so vo)))))
+             (rel-objs (append (at-l os 7) (append (drop-tiers bo) (append run-f (append ao (append so vo))))))
              (p-s (cat dir "/ampk_full_simd128.wasm")) (p-r (cat dir "/ampk_full_relaxed.wasm"))
-             (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm"))
-             (z1 (wasm-link wld full t nil p-s)) (z2 (wasm-link wld rel-objs t nil p-r))
-             (z3 (wasm-link wld (append full (car wasi)) t (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8") p-w))
-             (zt (wasm-link wld (append bo (car run-t)) nil nil p-t))
-             (zta (wasm-link wld (append bo (append (car run-t) (list "--start-lib" vobj "--end-lib"))) nil nil (cat dir "/ampk_text_lazy.wasm")))
-             (zfl (wasm-link wld (append bo (append (car run-f) (append sp-objs (list "--start-lib" vobj "--end-lib"))))
-                             t nil (cat dir "/ampk_full_lazy.wasm")))
-             (prune-ok (and (fx> zt 0) (fx= zta zt) (fx= zfl z1) (fx> z1 zt))))
+             (p-w (cat dir "/ampk_full_wasi.wasm")) (p-t (cat dir "/ampk_text_simd128.wasm")) (p-v (cat dir "/ampk_vision_simd128.wasm"))
+             (z1 (wasm-link wld full t t nil p-s)) (z2 (wasm-link wld rel-objs t t nil p-r))
+             (z3 (wasm-link wld (append full (at-l os 8)) t t (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8") p-w))
+             (zt (wasm-link wld (append bo run-t) nil nil nil p-t))
+             (zv (wasm-link wld (append bo (append run-v (append ao vo))) nil t nil p-v))
+             (zta (wasm-link wld (append bo (append run-t (lazy-objs (append ao (append so vo))))) nil nil nil (cat dir "/ampk_text_lazy.wasm")))
+             (zfl (wasm-link wld (append bo (append run-f (append ao (append so (lazy-objs vo))))) t t nil (cat dir "/ampk_full_lazy.wasm")))
+             (zvl (wasm-link wld (append bo (append run-v (append ao (append vo (lazy-objs so))))) nil t nil (cat dir "/ampk_vision_lazy.wasm")))
+             (prune-ok (and (fx> zt 0) (fx= zta zt) (fx= zfl z1) (fx= zvl zv) (fx> zv zt) (fx< zv z1))))
         (if prune-ok
-          (print (cat "[PASS] vision weak/strong pruning: the text module links 0 bytes of ampk_ops_vision.c (" (cat (str zt)
-                      (cat " B with and without it offered lazily) while the full ampk_run.o pulls it (" (cat (str z1) " B)")))))
-          (print-err (cat "[FAIL] vision weak/strong pruning: text " (cat (str zt) (cat " B, text+lazy vision " (cat (str zta)
-                     (cat " B, full " (cat (str z1) (cat " B, full lazy " (cat (str zfl) " B"))))))))))
-        (cons (list p-s p-r p-w p-t) (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0)) 0 1) (if prune-ok 0 1)))))))
+          (print (bytes-concat (list "[PASS] vision weak/strong pruning: the text module links 0 bytes of full attention, speech and vision ("
+                                     (str zt) " B with them offered lazily), the standalone vision module 0 bytes of speech (" (str zv)
+                                     " B with speech offered lazily) and the full ampk_run.o pulls vision (" (str z1) " B)")))
+          (print-err (bytes-concat (list "[FAIL] vision weak/strong pruning: text " (str zt) " B, text+lazy " (str zta) " B, vision " (str zv)
+                                         " B, vision+lazy speech " (str zvl) " B, full " (str z1) " B, full lazy " (str zfl) " B"))))
+        (cons (list p-s p-r p-w p-t p-v) (fx+ (if (and (fx> z1 0) (fx> z2 0) (fx> z3 0) (fx> zt 0) (fx> zv 0)) 0 1) (if prune-ok 0 1)))))))
+
+;; Objects offered lazily to wasm-ld (linked only when referenced).
+(def- lazy-objs ((os (list str))) -> (list str) (cons "--start-lib" (append os (list "--end-lib"))))
+
+;; Element i of a list of string lists.
+(def- at-l ((xs (list (list str))) (i i64)) -> (list str) (if (fx<= i 0) (car xs) (at-l (cdr xs) (fx- i 1))))
+
+;; Static Section 7.5 audit: each shipped module decodes (MVP, bulk-memory, SIMD128 and relaxed-SIMD encodings) to
+;; exactly one memory.grow instruction, with a decoder canary (two grows counted, a truncated body refused).
+(def- check-wasm-grow ((ps0 (list str))) -> i64 (!io !fs-ro)
+  (let* ((cs (map-grow ps0 nil))
+         (canary (bytes-concat (list (bytes-byte 0) "asm" (bytes-byte 1) (ad/zeros 3) (hex-bytes "010401600000030201000a0e010c0041004000"
+                                                                                                   "1a410140001a0b"))))
+         (c2 (tc/wasm-mem-grow-count canary)) (cbad (tc/wasm-mem-grow-count (sub canary 0 (fx- (len canary) 2)))))
+    (if (and (all-ones cs) (fx= c2 2) (fx= cbad -1))
+      (progn (print "[PASS] vision wasm single memory.grow audit: full simd128, full relaxed, full WASI, text and standalone vision modules decode to exactly 1 memory.grow each (decoder canary: 2 counted, truncated body refused)") 0)
+      (progn (print-err (cat "[FAIL] vision wasm single memory.grow audit: counts " (cat (ints->dec cs) (cat " canary " (cat (str c2) (cat " truncated " (str cbad))))))) 1))))
+
+;; memory.grow counts of the module files.
+(def- map-grow ((ps0 (list str)) (acc (list i64))) -> (list i64) !fs-ro
+  (if (null ps0) (reverse acc) (map-grow (cdr ps0) (cons (tc/wasm-mem-grow-count (read-file (car ps0))) acc))))
+
+;; Every count is exactly 1.
+(def- all-ones ((xs (list i64))) -> bool (cond ((null xs) t) ((fx= (car xs) 1) (all-ones (cdr xs))) (t nil)))
+
+;; Bytes of the concatenated lowercase hex strings.
+(def- hex-bytes ((a str) (b str)) -> str
+  (let ((h (cat a b))) (bytes-concat (hb-loop h 0 nil))))
+
+;; Loop of hex-bytes.
+(def- hb-loop ((h str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= (fx+ i 1) (len h)) (reverse acc) (hb-loop h (fx+ i 2) (cons (bytes-byte (fx+ (fx* 16 (hexd (byte h i))) (hexd (byte h (fx+ i 1))))) acc))))
+
+;; Value of a lowercase hex digit.
+(def- hexd ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
 
 ;; Objects other than the simd128 tier table and CPU probe (replaced by their relaxed builds).
 (def- drop-tiers ((os (list str))) -> (list str)
@@ -968,13 +1247,15 @@
         ((or (s/ends-with (car os) "ampk_tiers.c.o") (s/ends-with (car os) "ampk_cpu.c.o")) (drop-tiers (cdr os)))
         (t (cons (car os) (drop-tiers (cdr os))))))
 
-;; Node/Bun driver: browser loader imageEmbed on simd128 and relaxed modules, WASI fd ingress on the WASI module,
-;; UNSUPPORTED from a text-only module and from a non-vision model, and 0 memory.grow after open.
+;; Node/Bun driver: browser loader imageEmbed on the full simd128, standalone vision and relaxed modules (parity,
+;; Uint8ClampedArray input, invalid arguments refused before the ingress buffer is written, closed instances), WASI
+;; fd ingress on the WASI module, UNSUPPORTED from a text-only module and from a non-vision model ahead of argument
+;; checks, and 0 memory.grow after open.
 (def- wasm-driver-js () -> str
   (bytes-concat
     (list "import fs from 'node:fs'; import path from 'node:path'; import { createRequire } from 'node:module';\n"
           "const req = createRequire(import.meta.url);\n"
-          "const [ld, simdP, relP, wasiP, textP, sigP, clipP, vadP, sigFa, clipFa, sigFe, clipFe, clipFf] = process.argv.slice(2);\n"
+          "const [ld, simdP, relP, wasiP, textP, visP, sigP, clipP, vadP, sigFa, clipFa, sigFe, clipFe, clipFf] = process.argv.slice(2);\n"
           "const A = req(path.resolve(ld)); const rd = (p) => new Uint8Array(fs.readFileSync(p));\n"
           "const CEIL = 256 * 1024 * 1024;\n"
           "function fail(m) { console.error('[FAIL] wasm_vision: ' + m); process.exit(1); }\n"
@@ -985,21 +1266,36 @@
           "  for (let i = 0; i < u.length; i++) h = ((h ^ BigInt(u[i])) * 1099511628211n) & ((1n << 64n) - 1n); return h.toString(16).padStart(16, '0'); }\n"
           "const imgA = detRgb(97, 61, 296, 1);\n"
           "const imgE = detRgb(2048, 2048, 6147, 5);\n"
-          "async function browser(bytes, tier) { const rt = await A.instantiate({ [tier]: bytes, simd128: bytes }, { forceModule: tier, memoryCeiling: CEIL });\n"
+          "function code(f) { try { f(); } catch (e) { return e.code; } return 0; }\n"
+          "function badArgs(rt, tier) { const ing = rt.e.ampk_wasm_image_ingress(rt._ctl + 264) >>> 0; const span = 3 * 2049 + 64;\n"
+          "  const snap = () => Buffer.from(new Uint8Array(rt.e.memory.buffer, ing, span)).toString('hex'); const before = snap();\n"
+          "  const junk = new Uint8Array(6 * 4100).fill(0x5a);\n"
+          "  const bad = [[100, 1, 1, 3], [[1, 2, 3], 1, 1, 3], [junk, 4294967297, 1, 3], [junk, 1.9, 1, 3], [junk, 1, 2, 4294967299],\n"
+          "    [new Uint8Array(1048580).fill(0x5a), 1, 2, 1048577], [junk, 2049, 1, 6147], [junk, 1, 2049, 3], [junk, 0, 1, 3], [junk, -1, 1, 3],\n"
+          "    [junk, NaN, 1, 3], [junk, '1', 1, 3], [junk, 1, 1, 2], [junk, 1, 1, 3.5], [new Uint8Array(5).fill(0x5a), 1, 2, 3]];\n"
+          "  bad.forEach((a, i) => { const c = code(() => rt.imageEmbed(...a)); if (c !== 1) fail(tier + ' bad imageEmbed case ' + i + ' code ' + c);\n"
+          "    if (snap() !== before) fail(tier + ' bad imageEmbed case ' + i + ' wrote the ingress buffer'); }); return bad.length; }\n"
+          "let nBad = 0;\n"
+          "async function browser(bytes, tier, withVad) { const rt = await A.instantiate({ [tier]: bytes, simd128: bytes }, { forceModule: tier, memoryCeiling: CEIL });\n"
+          "  if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 1) fail(tier + ' imageEmbed before open must fail ARG');\n"
           "  for (const [p, want, wantE] of [[sigP, sigFa, sigFe], [clipP, clipFa, clipFe]]) { await rt.open(rd(p), { memoryCeiling: CEIL }); const m0 = rt.memoryBytes();\n"
-          "    const e1 = rt.imageEmbed(imgA, 97, 61, 296); const e2 = rt.imageEmbed(imgA, 97, 61, 296);\n"
+          "    const e1 = rt.imageEmbed(imgA, 97, 61, 296); const e2 = rt.imageEmbed(new Uint8ClampedArray(imgA), 97, 61, 296);\n"
           "    if (fnv(e1) !== want || fnv(e2) !== want) fail(tier + ' parity ' + fnv(e1) + ' != ' + want);\n"
+          "    nBad = badArgs(rt, tier);\n"
           "    const eE = rt.imageEmbed(imgE, 2048, 2048, 6147); if (fnv(eE) !== wantE) fail(tier + ' 2048x2048 parity ' + fnv(eE) + ' != ' + wantE);\n"
           "    let bigOk = false; try { rt.imageEmbed(new Uint8Array(3 * 2049), 2049, 1, 6147); } catch (e) { bigOk = e.code === 1; } if (!bigOk) fail('input above max_input must fail ARG');\n"
           "    let argOk = false; try { rt.imageEmbed(imgA, 97, 61, 290); } catch (e) { argOk = e.code === 1; } if (!argOk) fail('short stride must fail ARG');\n"
-          "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow after open'); rt.close(); }\n"
-          "  await rt.open(rd(vadP), { memoryCeiling: CEIL }); let u = false; try { rt.imageEmbed(imgA, 97, 61, 296); } catch (e) { u = e.code === 4; }\n"
-          "  if (!u) fail('non-vision model must fail UNSUPPORTED'); rt.close(); }\n"
-          "await browser(rd(simdP), 'simd128');\n"
+          "    if (rt.memoryBytes() !== m0) fail(tier + ' memory.grow after open'); rt.close();\n"
+          "    if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 1) fail(tier + ' imageEmbed after close must fail ARG'); }\n"
+          "  if (withVad) { await rt.open(rd(vadP), { memoryCeiling: CEIL });\n"
+          "    if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 4 || code(() => rt.imageEmbed(100, 0, 1, 3)) !== 4) fail('non-vision model must fail UNSUPPORTED before argument checks');\n"
+          "    rt.close(); } }\n"
+          "await browser(rd(simdP), 'simd128', true);\n"
+          "await browser(rd(visP), 'simd128', false);\n"
           "let relMsg = 'relaxed skipped (engine lacks relaxed SIMD)';\n"
-          "if (A.detectWasmTier() === 'relaxed') { await browser(rd(relP), 'relaxed'); relMsg = 'relaxed'; } else console.log('[SKIP] wasm_vision relaxed: engine lacks WebAssembly relaxed SIMD');\n"
+          "if (A.detectWasmTier() === 'relaxed') { await browser(rd(relP), 'relaxed', true); relMsg = 'relaxed'; } else console.log('[SKIP] wasm_vision relaxed: engine lacks WebAssembly relaxed SIMD');\n"
           "{ const rt = await A.instantiate({ simd128: rd(textP) }, { forceModule: 'simd128', memoryCeiling: CEIL }); await rt.open(rd(sigP), { memoryCeiling: CEIL });\n"
-          "  let u = false; try { rt.imageEmbed(imgA, 97, 61, 296); } catch (e) { u = e.code === 4; } if (!u) fail('text-only module must fail UNSUPPORTED'); rt.close(); }\n"
+          "  if (code(() => rt.imageEmbed(imgA, 97, 61, 296)) !== 4 || code(() => rt.imageEmbed(100, 0, 0, 0)) !== 4) fail('text-only module must fail UNSUPPORTED'); rt.close(); }\n"
           "{ const fds = new Map(); let mem = null;\n"
           "  const imp = { wasi_snapshot_preview1: {\n"
           "    fd_filestat_get: (fd, b) => { const d = fds.get(fd); if (!d) return 8; const dv = new DataView(mem.buffer); new Uint8Array(mem.buffer, b, 64).fill(0); dv.setUint8(b + 16, 4); dv.setBigUint64(b + 32, BigInt(d.length), true); return 0; },\n"
@@ -1020,7 +1316,7 @@
           "  fds.set(5, rgbFile(detRgb(4096, 4096, 12288, 6), 4096, 4096, 12288)); const embF = wasiEmbed(5, 4096, 4096);\n"
           "  if (fnv(embF) !== clipFf) fail('WASI 4096x4096 parity ' + fnv(embF) + ' != ' + clipFf);\n"
           "  if (rt.memoryBytes() !== m0) fail('WASI memory.grow after open'); e.ampk_close(m); }\n"
-          "console.log('[PASS] wasm_vision simd128 + ' + relMsg + ' + wasi SigLIP/CLIP bit-exact (97x61, 2048x2048 default and 4096x4096 opt-in max_input), text-only and non-vision UNSUPPORTED, 0 memory.grow after open');\n")))
+          "console.log('[PASS] wasm_vision full simd128 + standalone vision simd128 + ' + relMsg + ' + wasi SigLIP/CLIP bit-exact (97x61, 2048x2048 default and 4096x4096 opt-in max_input), ' + nBad + ' invalid imageEmbed calls -> ARG with the ingress buffer untouched, closed -> ARG, text-only and non-vision UNSUPPORTED first, 0 memory.grow after open');\n")))
 
 ;; Build the wasm modules and run the driver under Node and Bun: failures plus skip marks.
 (def- run-wasm ((dir str) (ss (list str)) (cs (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -1034,10 +1330,11 @@
              (let* ((drv (cat dir "/wasm_vision_e2e.mjs")) (_ (write-file drv (wasm-driver-js)))
                     (args (append (list drv (input-of "loader"))
                                   (append ps0 (list (fx dir "sig_f16") (fx dir "clip_q8l1") (fx dir "vad") (at-s ss 1) (at-s cs 2)
-                                                    (at-s ss 2) (at-s cs 3) (at-s cs 4))))))
+                                                    (at-s ss 2) (at-s cs 3) (at-s cs 4)))))
+                    (fg (fx+ (cdr bw) (check-wasm-grow ps0))))
                (if (and (null nd) (null bn))
-                 (fx+ (cdr bw) (tc/skip "vision wasm32 E2E: neither node nor bun found"))
-                 (fx+ (cdr bw) (fx+ (run-js "node" nd args) (run-js "bun" bn args)))))))))))
+                 (fx+ fg (tc/skip "vision wasm32 E2E: neither node nor bun found"))
+                 (fx+ fg (fx+ (run-js "node" nd args) (run-js "bun" bn args)))))))))))
 
 ;; Run the wasm driver under one engine, re-reporting its [SKIP] lines (one skip mark each) and its [PASS] line.
 (def- run-js ((name str) (eng (? str)) (args (list str))) -> i64 (!io !exec)
@@ -1071,11 +1368,53 @@
           (progn (print (cat "[PASS] vision alien ffi e2e: rt-image-embed matches C (" (cat (s/trim (at rr 1)) ")"))) 0)
           (progn (print-err (cat "[FAIL] vision alien ffi e2e: " (cat (at rr 1) (at rr 2)))) 1))))))
 
+;; ---- File-backed packing (ml_mobile.gguf_pack_io pack-safetensors-vision-file) ----
+
+;; Header-only write records (name, dtype, shape) of parsed tensors, in file order.
+(def- hdr-records ((ts (list st/StTensor)) (acc (list st/StWriteTensor))) -> (list st/StWriteTensor)
+  (if (null ts)
+    (reverse acc)
+    (hdr-records (cdr ts) (cons (st/make-stwritetensor (st/sttensor-name (car ts)) (st/sttensor-dtype (car ts)) (st/sttensor-shape (car ts)) "") acc))))
+
+;; Write a sparse `.safetensors` file of more than 64 MiB: an unused 72,000,000-byte U8 tensor (a hole) first, then
+;; every tensor of the synthetic source sf (parsed as h), so each vision tensor lies past the 64 MiB read-file limit.
+(def- write-big-safetensors ((path str) (sf str) (h st/StHeader)) -> bool (!fs !fs-ro)
+  (let* ((pad (st/make-stwritetensor "text_model.unused_padding" "U8" (list 72000000) ""))
+         (ho (st/st-write-header-only (cons pad (hdr-records (st/stheader-tensors h) nil)) (st/stheader-metadata h)))
+         (data (sub sf (st/stheader-data-offset h) (len sf)))
+         (fd (fd-open path 85 420)))
+    (if (fx< fd 0)
+      nil
+      (let* ((w0 (fd-pwrite fd (car ho) 0)) (w1 (fd-pwrite fd data (fx+ (len (car ho)) 72000000)))
+             (tr (fd-ftruncate fd (fx+ (len (car ho)) (cdr ho)))) (c (fd-close fd)))
+        (and (fx= w0 (len (car ho))) (fx= w1 (len data)) (fx= tr 0) (fx= c 0))))))
+
+;; File-backed packing: the synthetic SigLIP and CLIP sources read straight from disk through the `!fs-ro`
+;; positional reader pack byte-identical to the in-memory packer, as does a sparse file above 64 MiB whose tensors
+;; all lie past the read-file limit; a missing file fails cleanly.
+(def- check-file-pack ((dir str) (pk (list (pair str str)))) -> i64 (!io !fs !fs-ro)
+  (let* ((big (cat dir "/vis_big.safetensors")) (sf (pkg-of pk "src_sig")) (h (cdr (cdr (st/st-parse-header sf))))
+         (wb (and (not (null h)) (write-big-safetensors big sf h)))
+         (st0 (sys-stat big)) (bsz (if (null st0) -1 (nth 0 st0)))
+         (r1 (gp/pack-safetensors-vision-file 7 (cat dir "/vis_src_sig.safetensors") 2 8 1 4))
+         (r2 (gp/pack-safetensors-vision-file 8 (cat dir "/vis_src_clip.safetensors") 2 1 0 4))
+         (r3 (if wb (gp/pack-safetensors-vision-file 7 big 2 8 1 4) (cons nil "big file not written")))
+         (r4 (gp/pack-safetensors-vision-file 7 (cat dir "/vis_missing.safetensors") 2 8 1 4)))
+    (sys-unlink big)
+    (cond
+      ((not (and (car r1) (equal (cdr r1) (pkg-of pk "sig_q8l1")))) (progn (print-err (cat "[FAIL] vision file-backed packing SigLIP: " (cdr r1))) 1))
+      ((not (and (car r2) (equal (cdr r2) (pkg-of pk "clip_f16")))) (progn (print-err (cat "[FAIL] vision file-backed packing CLIP: " (cdr r2))) 1))
+      ((not (and (car r3) (fx> bsz 67108864) (equal (cdr r3) (pkg-of pk "sig_q8l1")))) (progn (print-err (cat "[FAIL] vision file-backed packing > 64 MiB: " (cdr r3))) 1))
+      ((or (car r4) (not (s/contains (cdr r4) "not a regular file"))) (progn (print-err "[FAIL] vision file-backed packing: a missing file must fail cleanly") 1))
+      (t (progn (print (cat "[PASS] vision file-backed packing: pack-safetensors-vision-file streams SigLIP Q8_0 L1, CLIP F16 and a sparse "
+                            (cat (str bsz) " B file (every tensor past 64 MiB) through the !fs-ro positional reader, byte-identical to the in-memory packer")))
+                0)))))
+
 ;; ---- Entry point ----
 
 ;; Run every pure check: failures.
-(def- run-pure-checks ((pk (list (pair str str)))) -> i64 !io
-  (fx+ (fx+ (check-safetensors) (check-q8-golden))
+(def- run-pure-checks ((pk (list (pair str str)))) -> i64 (!io !fs-ro)
+  (fx+ (fx+ (check-safetensors) (fx+ (check-q8-golden) (check-pillow)))
        (fx+ (fx+ (check-resize) (check-real-inventory))
             (check-packer (pkg-of pk "src_sig") (pkg-of pk "src_clip") (pkg-of pk "sig_f16") (pkg-of pk "sig_q8l0")
                           (pkg-of pk "clip_f16") (pkg-of pk "clip_q8l0")))))
@@ -1102,8 +1441,8 @@
                  (ss (car (cdr me))) (cs (cdr (cdr me))))
             (if (or (null ss) (null cs))
               (fx+ 1 (fx+ fd (car me)))
-              (fx+ (fx+ fd (fx+ sk-g sk-a)) (fx+ (car me) (fx+ (run-a64 dir (car ss) (car cs))
-                                                                  (fx+ (run-wasm dir ss cs) (run-ffi dir (at-s cs 1)))))))))))))
+              (fx+ (fx+ (fx+ fd (fx+ sk-g sk-a)) (run-vision-profile cl dir (car ss) (car cs) (cdr b-cl)))
+                   (fx+ (car me) (fx+ (run-a64 dir (car ss) (car cs)) (fx+ (run-wasm dir ss cs) (run-ffi dir (at-s cs 1)))))))))))))
 
 ;; Entry point (supports --emit DIR for tests/run_sanitizers_test.aln, --fast DIR, --full DIR).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
@@ -1120,7 +1459,7 @@
       ((not (car bf)) (progn (print-err (cat "[FAIL] vision fixtures: " (car (cdr bf)))) 1))
       (emit-only (progn (print (cat "[PASS] vision fixtures written (" (cat (str nv) " diff cases + synthetic SigLIP & CLIP packages)"))) 0))
       (t (let* ((pk (cdr (cdr bf)))
-                (tot (fx+ (run-pure-checks pk) (run-native dir pk full)))
+                (tot (fx+ (fx+ (run-pure-checks pk) (check-file-pack dir pk)) (run-native dir pk full)))
                 (fails (tc/fails-of tot)) (skips (tc/skips-of tot)))
            (cond
              ((fx> fails 0) (print-err (cat "[FAIL] vision: " (cat (str fails) " check(s) failed"))) 1)
