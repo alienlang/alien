@@ -69,15 +69,20 @@
                     1)))
          (if (not (fx= s3 0))
            1
-           (progn
+           (let ((hdr-dir (cat out-dir "/headers")))
+             (sh/rm-rf hdr-dir)
+             (sh/mkdir-p hdr-dir)
+             (sh/cp-file "ext/media_mobile/core/amm_core.h" (cat hdr-dir "/amm_core.h"))
+             (write-file (cat hdr-dir "/module.modulemap")
+                         "module AlienMediaCore {\n    header \"amm_core.h\"\n    export *\n}\n")
              (sh/rm-rf xcf)
              (let ((r (sh/exec-cmd (list "xcodebuild" "-create-xcframework"
                                          "-library" (cat out-dir "/ios/libAlienMediaCore.a")
-                                         "-headers" "ext/media_mobile/core"
+                                         "-headers" hdr-dir
                                          "-library" (cat out-dir "/ios-sim/libAlienMediaCore.a")
-                                         "-headers" "ext/media_mobile/core"
+                                         "-headers" hdr-dir
                                          "-library" (cat out-dir "/macos/libAlienMediaCore.a")
-                                         "-headers" "ext/media_mobile/core"
+                                         "-headers" hdr-dir
                                          "-output" xcf) "")))
                (if (= (at r 0) 0)
                  (progn (print (cat "Built " xcf)) 0)

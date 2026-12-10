@@ -121,6 +121,7 @@ typedef struct AmmTestHooks {
     int  delay_start_ms;
     int  delay_cmd_ms;
     int  force_trap_once;
+    int  fail_teardown;
     void (*on_starting_hook)(void);
     void (*on_cmd_enter_hook)(void);
 } AmmTestHooks;

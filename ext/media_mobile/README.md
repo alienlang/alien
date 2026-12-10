@@ -17,7 +17,7 @@ Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK fo
 - `5` (`AMM_ERR_OOM`): Output allocation failure.
 - `6` (`AMM_ERR_ENCODE_FAILED`): Encoder failure.
 - `7` (`AMM_ERR_PROFILE_DISABLED`): Operation unavailable in `AMM_PROFILE=0` decode-only build.
-- `8` (`AMM_ERR_TRAPPED`): Recoverable runtime trap; runtime is latched fail-closed until `amm_shutdown()`.
+- `8` (`AMM_ERR_TRAPPED`): Recoverable runtime trap; runtime is latched fail-closed for the process lifetime (no re-init; call `amm_shutdown()` only to release resources).
 - `9` (`AMM_ERR_SHUTDOWN`): Runtime has been shut down or disposed.
 
 ## Building
@@ -31,3 +31,5 @@ Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK fo
 - **Apple XCFramework (3 arm64 slices):** `./ext/media_mobile/ios/build_xcframework.aln` (prints `[SKIP]` off macOS or without Xcode).
 - **Android 15 (16 KiB-aligned JNI `.so`):** `./ext/media_mobile/android/build_aar.aln` (prints `[SKIP]` without Android NDK).
 - **Web / Wasm32 (zero-import):** `./ext/media_mobile/web/build_web.aln <out_dir>` and `node ext/media_mobile/web/test_web_sdk.mjs <out_dir>`.
+  - **Build flag note (`--wasm-strip` vs `--wasm-compact`):** Release Wasm32 artifacts intentionally use `--wasm-strip` (1 MiB Wasm shadow stack) rather than `--wasm-compact` (which shrinks the Wasm shadow stack to 192 KiB and causes VP8 lossy decode to trap with stack exhaustion). Measured sizes are reported by `build_web.aln` (for `--wasm-strip`, decode-only is 1,308,440 B raw / 497,668 B gzip9 and full is 1,964,528 B raw / 757,152 B gzip9; `--wasm-compact` trims ~10-15% but fails VP8 decode).
+  - **Live Wasm linear-memory OOB contract:** Static invalid spans (`ptr == 0`, `len <= 0`, `ptr + len > 2^32 - 1`, overlapping buffers) return `-1` (`-AMM_ERR_INVALID_ARG`). Spans that pass static range checks but exceed live `memory.size` fail closed via `rt_ffi_ptr_add_raw` -> `export-c` `0` recoverable trap sentinel BEFORE any read or write occurs (because `wasm32-web` forbids `!try` and exposes no user-level `memory.size` builtin), and `AlienMediaWasm` poisons and discards the instance on any `0` sentinel.
