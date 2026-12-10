@@ -1130,9 +1130,11 @@ fun xaBeWasmVty(name: Any?, valtbl: Any?): Any? {
     }
 }
 
-// Test whether a value name is GC-traced (AIR type val).
+// Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`).
 fun xaBeWasmValP(name: Any?, valtbl: Any?): Any? {
-    return xaBeWasmVty(name, valtbl) == "val"
+    val e = if (valtbl == null) null else valtbl[name]
+    return ((if (e == null) "val" else xaBeWasmTyname(nth(1L, e))) == "val" &&
+        !(pairp(e) && xaAirVHasFactP(nth(2L, e), "fix") != null))
 }
 
 // Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
@@ -1604,12 +1606,18 @@ fun xaBeWasmAcrossAll(blks: Any?, infos: Any?, livein: Any?, i: Any?, n: Any?, v
     }
 }
 
-// Count how many safepoints each val name crosses across the `across` map.
-fun xaBeWasmAcrossCounts(keys: Any?, across: Any?, m: Any?): Any? {
+// Count how many non-cold safepoints each val name crosses across the `across` map.
+fun xaBeWasmAcrossCounts(keys: Any?, across: Any?, blks: Any?, m: Any?): Any? {
     if (keys == null) {
         return m
     } else {
-        return xaBeWasmAcrossCounts(keys.second, across, xaBeWasmKconstCount(across[keys.first], m))
+        val b = if (blks == null) null else xaAirVBlkAt(blks, keys.first / 100000L)
+        return xaBeWasmAcrossCounts(
+            keys.second,
+            across,
+            blks,
+            if (b != null && xaAirVHasAttrP(xaAirBlkAttrs(b), "cold") != null) m else xaBeWasmKconstCount(across[keys.first], m)
+        )
     }
 }
 
@@ -1667,7 +1675,7 @@ fun xaBeWasmSlotResLoop(names: Any?, slots: Any?, mult: Any?, acnt: Any?, uses: 
 }
 
 // Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets.
-fun xaBeWasmSlotResMap(slots: Any?, across: Any?, uses: Any?): Any? {
+fun xaBeWasmSlotResMap(slots: Any?, across: Any?, uses: Any?, blks: Any?): Any? {
     val ks = mapKeys(slots)
     if (ks == null) {
         return emptyMap()
@@ -1676,7 +1684,7 @@ fun xaBeWasmSlotResMap(slots: Any?, across: Any?, uses: Any?): Any? {
             ks,
             slots,
             xaBeWasmSlotMult(ks, slots, emptyMap()),
-            xaBeWasmAcrossCounts(mapKeys(across), across, emptyMap()),
+            xaBeWasmAcrossCounts(mapKeys(across), across, blks, emptyMap()),
             uses,
             emptyMap()
         )
@@ -1840,10 +1848,12 @@ fun xaBeWasmKconstInsts(insts: Any?, i: Any?, n: Any?, lvt: Any?, dm: Any?, uses
     } else {
         val ins = xaAirVInstAt(insts, i)
         val ds = xaAirInstDsts(ins)
-        val hc = (xaAirInstOp(ins).toString() == "h.const" && pairp(ds) && ds.second == null)
+        val onm = xaAirInstOp(ins).toString()
+        val hc = (onm == "h.const" && pairp(ds) && ds.second == null)
+        val fw = (onm == "l.fix.word" && pairp(ds) && ds.second == null)
         val op = if (hc != null) xaAirInstArgs(ins).first else null
         val w = if (hc != null) xaBeWasmKconstWord(op) else null
-        val nm = if (hc != null) xaAirVDstName(ds.first) else null
+        val nm = if (hc != null || fw != null) xaAirVDstName(ds.first) else null
         val k = run {
             if (nm == null) {
                 0L
@@ -1857,7 +1867,7 @@ fun xaBeWasmKconstInsts(insts: Any?, i: Any?, n: Any?, lvt: Any?, dm: Any?, uses
             }
         }
         val rm = if (w != null && lvt[nm] == 126L && (k <= 1L || (w >= -64L && w < 64L))) (m.first + (nm to w)) else m.first
-        val np = if (hc != null && (w != null || xaBeWasmStaticConstP(op, dm) != null)) (m.second + (nm to true)) else m.second
+        val np = if (fw != null || (hc != null && (w != null || xaBeWasmStaticConstP(op, dm) != null))) (m.second + (nm to true)) else m.second
         return xaBeWasmKconstInsts(insts, i + 1L, n, lvt, dm, uses, Pair(rm, np))
     }
 }
@@ -5604,7 +5614,7 @@ fun xaBeWasmOptFixtureBytes(): Any? {
                 )),
                 Pair("funcs", listOf(
                     xaBeWasmOptFixtureFn(nth(0L, fs), 0L, 0L, null),
-                    xaBeWasmOptFixtureFn(nth(1L, fs), 1L, 5L, listOf(0L, 2L)),
+                    xaBeWasmOptFixtureFn(nth(1L, fs), 1L, 5L, null),
                     xaBeWasmOptFixtureFn(nth(2L, fs), 2L, 1L, null)
                 )),
                 Pair("memory", listOf(1L, 1L)),

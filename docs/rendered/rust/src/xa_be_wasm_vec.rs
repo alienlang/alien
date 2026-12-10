@@ -2386,10 +2386,16 @@ fn xa_be_wasm_push_unary(ins: Val, op: Val, fx: Val, mc: Val, acc: Val) -> Val {
             {
                 let svt = xa_be_wasm_vt(sty);
                 let dvt = xa_be_wasm_vt(dt);
-                let r = xa_be_wasm_op(src, svt, None, fx, mc, acc);
-                let a1 = (if ((svt == 125) && (dvt == 126)) { cons(172, cons(188, head(r))) } else { (if ((svt == 126) && (dvt == 125)) { cons(190, cons(167, head(r))) } else { xa_be_wasm_conv(svt, dvt, head(r)) }) });
-                let a2 = (if ((dvt == 126) && (dt == "i32") && (!(svt == 125))) { cons(196, a1) } else { a1 });
-                vec![a2, tail(r), dvt]
+                if (al_eq(xa_air_v_op_tag(src), sym("imm-i")) && (dvt == 124)) {
+                    vec![xa_obj_wasm_f64_const_bits(xa_air_v_op_arg1(src), acc), mc, 124]
+                } else if (al_eq(xa_air_v_op_tag(src), sym("imm-i")) && (dvt == 125)) {
+                    vec![xa_obj_wasm_f32_const_bits(xa_air_v_op_arg1(src), acc), mc, 125]
+                } else {
+                    let r = xa_be_wasm_op(src, svt, None, fx, mc, acc);
+                    let a1 = (if ((svt == 125) && (dvt == 126)) { cons(172, cons(188, head(r))) } else { (if ((svt == 126) && (dvt == 125)) { cons(190, cons(167, head(r))) } else { xa_be_wasm_conv(svt, dvt, head(r)) }) });
+                    let a2 = (if ((dvt == 126) && (dt == "i32") && (!(svt == 125))) { cons(196, a1) } else { a1 });
+                    vec![a2, tail(r), dvt]
+                }
             }
         ),
         "l.not"(

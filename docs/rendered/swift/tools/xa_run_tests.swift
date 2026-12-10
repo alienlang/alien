@@ -1549,6 +1549,7 @@ func xrtCompilerModules() -> Any? {
         "src/xa_be_wasm_isel.aln",
         "src/xa_be_wasm_vec.aln",
         "src/xa_be_wasm_diet.aln",
+        "src/xa_be_wasm_cfg.aln",
         "src/xa_comp_mac.aln",
         "src/xa_comp_mac_struct.aln",
         "src/xa_comp_newtype.aln",
@@ -2608,6 +2609,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             "p2b-wasm-diet-speed",
             "",
             xrtAlnScript(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", nil),
+            env,
+            wd,
+            120
+        ),
+        xrtCmdJob(
+            "p3-wasm-cfg-loop",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/p3_wasm_cfg_loop_test.aln", nil),
             env,
             wd,
             120

@@ -2381,10 +2381,16 @@ function xaBeWasmPushUnary(ins: unknown, op: unknown, fx: unknown, mc: unknown, 
       (() => {
         const svt = xaBeWasmVt(sty);
         const dvt = xaBeWasmVt(dt);
-        const r = xaBeWasmOp(src, svt, null, fx, mc, acc);
-        const a1 = (((svt === 125n) && (dvt === 126n)) ? cons(172n, cons(188n, head(r))) : (((svt === 126n) && (dvt === 125n)) ? cons(190n, cons(167n, head(r))) : xaBeWasmConv(svt, dvt, head(r))));
-        const a2 = (((dvt === 126n) && al_equal(dt, "i32") && (!(svt === 125n))) ? cons(196n, a1) : a1);
-        return [a2, tail(r), dvt];
+        if ((al_eq(xaAirVOpTag(src), sym("imm-i")) && (dvt === 124n))) {
+          return [xaObjWasmF64ConstBits(xaAirVOpArg1(src), acc), mc, 124n];
+        } else if ((al_eq(xaAirVOpTag(src), sym("imm-i")) && (dvt === 125n))) {
+          return [xaObjWasmF32ConstBits(xaAirVOpArg1(src), acc), mc, 125n];
+        } else {
+          const r = xaBeWasmOp(src, svt, null, fx, mc, acc);
+          const a1 = (((svt === 125n) && (dvt === 126n)) ? cons(172n, cons(188n, head(r))) : (((svt === 126n) && (dvt === 125n)) ? cons(190n, cons(167n, head(r))) : xaBeWasmConv(svt, dvt, head(r))));
+          const a2 = (((dvt === 126n) && al_equal(dt, "i32") && (!(svt === 125n))) ? cons(196n, a1) : a1);
+          return [a2, tail(r), dvt];
+        }
       })()
     ),
     "l.not"(

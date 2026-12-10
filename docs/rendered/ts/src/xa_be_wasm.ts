@@ -1150,9 +1150,13 @@ export function xaBeWasmVty(name: unknown, valtbl: unknown): unknown {
   }
 }
 
-/** Test whether a value name is GC-traced (AIR type val). */
+/** Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`). */
 export function xaBeWasmValP(name: unknown, valtbl: unknown): unknown {
-  return al_equal(xaBeWasmVty(name, valtbl), "val");
+  const e = ((valtbl === null) ? null : (valtbl.get(name) ?? null));
+  return (
+    al_equal(((e === null) ? "val" : xaBeWasmTyname(nth(1n, e))), "val") &&
+    al_bool((!(pairp(e) && al_truthy(xaAirVHasFactP(nth(2n, e), "fix")))))
+  );
 }
 
 /** Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list). */
@@ -1572,12 +1576,17 @@ export function xaBeWasmAcrossAll(blks: unknown, infos: unknown, livein: unknown
   }
 }
 
-/** Count how many safepoints each val name crosses across the `across` map. */
-export function xaBeWasmAcrossCounts(keys: unknown, across: unknown, m: unknown): unknown {
+/** Count how many non-cold safepoints each val name crosses across the `across` map. */
+export function xaBeWasmAcrossCounts(keys: unknown, across: unknown, blks: unknown, m: unknown): unknown {
   if ((keys === null)) {
     return m;
   } else {
-    return xaBeWasmAcrossCounts(tail(keys), across, xaBeWasmKconstCount((across.get(head(keys)) ?? null), m));
+    const b = ((blks === null) ? null : xaAirVBlkAt(blks, al_div(head(keys), 100000n)));
+    return xaBeWasmAcrossCounts(tail(keys), across, blks, (
+      ((!(b === null)) && al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "cold")))
+        ? m
+        : xaBeWasmKconstCount((across.get(head(keys)) ?? null), m)
+    ));
   }
 }
 
@@ -1634,12 +1643,12 @@ export function xaBeWasmSlotResLoop(names: unknown, slots: unknown, mult: unknow
 }
 
 /** Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets. */
-export function xaBeWasmSlotResMap(slots: unknown, across: unknown, uses: unknown): unknown {
+export function xaBeWasmSlotResMap(slots: unknown, across: unknown, uses: unknown, blks: unknown): unknown {
   const ks = mapKeys(slots);
   if ((ks === null)) {
     return new Map();
   } else {
-    return xaBeWasmSlotResLoop(ks, slots, xaBeWasmSlotMult(ks, slots, new Map()), xaBeWasmAcrossCounts(mapKeys(across), across, new Map()), uses, new Map());
+    return xaBeWasmSlotResLoop(ks, slots, xaBeWasmSlotMult(ks, slots, new Map()), xaBeWasmAcrossCounts(mapKeys(across), across, blks, new Map()), uses, new Map());
   }
 }
 
@@ -1765,10 +1774,12 @@ export function xaBeWasmKconstInsts(insts: unknown, i: unknown, n: unknown, lvt:
   } else {
     const ins = xaAirVInstAt(insts, i);
     const ds = xaAirInstDsts(ins);
-    const hc = (al_equal(al_str(xaAirInstOp(ins)), "h.const") && (pairp(ds) && al_bool((tail(ds) === null))));
+    const onm = al_str(xaAirInstOp(ins));
+    const hc = (al_equal(onm, "h.const") && (pairp(ds) && al_bool((tail(ds) === null))));
+    const fw = (al_equal(onm, "l.fix.word") && (pairp(ds) && al_bool((tail(ds) === null))));
     const op = (al_truthy(hc) ? head(xaAirInstArgs(ins)) : null);
     const w = (al_truthy(hc) ? xaBeWasmKconstWord(op) : null);
-    const nm = (al_truthy(hc) ? xaAirVDstName(head(ds)) : null);
+    const nm = ((al_truthy(hc) || al_truthy(fw)) ? xaAirVDstName(head(ds)) : null);
     const k = (
       (nm === null)
         ? 0n
@@ -1789,7 +1800,8 @@ export function xaBeWasmKconstInsts(insts: unknown, i: unknown, n: unknown, lvt:
         : head(m)
     );
     const np = (
-      (al_truthy(hc) && ((!(w === null)) || al_truthy(xaBeWasmStaticConstP(op, dm))))
+      (al_truthy(fw) ||
+        (al_truthy(hc) && ((!(w === null)) || al_truthy(xaBeWasmStaticConstP(op, dm)))))
         ? mapPut(tail(m), nm, true)
         : tail(m)
     );
@@ -4486,7 +4498,7 @@ export function xaBeWasmOptFixtureBytes(): unknown {
           sym("funcs"),
           [
             xaBeWasmOptFixtureFn(nth(0n, fs), 0n, 0n, null),
-            xaBeWasmOptFixtureFn(nth(1n, fs), 1n, 5n, [0n, 2n]),
+            xaBeWasmOptFixtureFn(nth(1n, fs), 1n, 5n, null),
             xaBeWasmOptFixtureFn(nth(2n, fs), 2n, 1n, null)
           ]
         ),

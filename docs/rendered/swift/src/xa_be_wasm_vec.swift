@@ -2354,18 +2354,24 @@ private func xaBeWasmPushUnary(_ ins: Any?, _ op: Any?, _ fx: Any?, _ mc: Any?, 
             ({
                 let svt = xaBeWasmVt(sty)
                 let dvt = xaBeWasmVt(dt)
-                let r = xaBeWasmOp(src, svt, nil, fx, mc, acc)
-                let a1 = ({
-                    if (svt == 125 && dvt == 126) {
-                        return (172, (188, r.0))
-                    } else if (svt == 126 && dvt == 125) {
-                        return (190, (167, r.0))
-                    } else {
-                        return xaBeWasmConv(svt, dvt, r.0)
-                    }
-                }())
-                let a2 = ((dvt == 126 && dt == "i32" && !(svt == 125)) ? (196, a1) : a1)
-                return [a2, r.1, dvt]
+                if (xaAirVOpTag(src) == "imm-i" && dvt == 124) {
+                    return [xaObjWasmF64ConstBits(xaAirVOpArg1(src), acc), mc, 124]
+                } else if (xaAirVOpTag(src) == "imm-i" && dvt == 125) {
+                    return [xaObjWasmF32ConstBits(xaAirVOpArg1(src), acc), mc, 125]
+                } else {
+                    let r = xaBeWasmOp(src, svt, nil, fx, mc, acc)
+                    let a1 = ({
+                        if (svt == 125 && dvt == 126) {
+                            return (172, (188, r.0))
+                        } else if (svt == 126 && dvt == 125) {
+                            return (190, (167, r.0))
+                        } else {
+                            return xaBeWasmConv(svt, dvt, r.0)
+                        }
+                    }())
+                    let a2 = ((dvt == 126 && dt == "i32" && !(svt == 125)) ? (196, a1) : a1)
+                    return [a2, r.1, dvt]
+                }
             }())
         ),
         "l.not"(

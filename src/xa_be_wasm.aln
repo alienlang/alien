@@ -563,8 +563,11 @@
   (let ((e (if (null valtbl) nil (get valtbl name))))
     (if (null e) "val" (xa-be-wasm-tyname (nth 1 e)))))
 
-;; Test whether a value name is GC-traced (AIR type val).
-(def xa-be-wasm-val-p (name valtbl) (equal (xa-be-wasm-vty name valtbl) "val"))
+;; Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`).
+(def xa-be-wasm-val-p (name valtbl)
+  (let ((e (if (null valtbl) nil (get valtbl name))))
+    (and (equal (if (null e) "val" (xa-be-wasm-tyname (nth 1 e))) "val")
+         (not (and (pairp e) (xa-air-v-has-fact-p (nth 2 e) "fix"))))))
 
 ;; Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
 (def xa-be-wasm-rt-nogc-p (nm)
@@ -828,11 +831,12 @@
       (xa-be-wasm-across-all blks infos livein (fx+ i 1) n valtbl ng
         (xa-be-wasm-across-blk insts (fx- (xa-air-v-ninsts insts) 1) live valtbl i ng acc)))))
 
-;; Count how many safepoints each val name crosses across the `across` map.
-(def xa-be-wasm-across-counts (keys across m)
-  (if (null keys)
-    m
-    (xa-be-wasm-across-counts (cdr keys) across (xa-be-wasm-kconst-count (get across (car keys)) m))))
+;; Count how many non-cold safepoints each val name crosses across the `across` map.
+(def xa-be-wasm-across-counts (keys across blks m)
+  (if (null keys) m
+    (let ((b (if (null blks) nil (xa-air-v-blk-at blks (/ (car keys) 100000)))))
+      (xa-be-wasm-across-counts (cdr keys) across blks
+        (if (and (not (null b)) (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold")) m (xa-be-wasm-kconst-count (get across (car keys)) m))))))
 
 ;; Count how many distinct val names map to each shadow slot index in `slots`.
 (def xa-be-wasm-slot-mult (ks slots m)
@@ -857,12 +861,9 @@
           m)))))
 
 ;; Build the exclusive slot-resident map (val-name -> shadow slot index) for a function's `slots` and `across` sets.
-(def xa-be-wasm-slot-res-map (slots across uses)
+(def xa-be-wasm-slot-res-map (slots across uses blks)
   (let ((ks (map-keys slots)))
-    (if (null ks)
-      (map)
-      (xa-be-wasm-slot-res-loop ks slots (xa-be-wasm-slot-mult ks slots (map))
-        (xa-be-wasm-across-counts (map-keys across) across (map)) uses (map)))))
+    (if (null ks) (map) (xa-be-wasm-slot-res-loop ks slots (xa-be-wasm-slot-mult ks slots (map)) (xa-be-wasm-across-counts (map-keys across) across blks (map)) uses (map)))))
 
 ;; Assign one shadow slot per val name appearing in any across set, returning (slot-map . K).
 (def xa-be-wasm-assign-slots (keys across m k)
@@ -873,10 +874,9 @@
 
 ;; Assign slots to fresh names.
 (def xa-be-wasm-assign-names (names m k)
-  (cond
-    ((null names) (cons m k))
-    ((not (null (get m (car names)))) (xa-be-wasm-assign-names (cdr names) m k))
-    (t (xa-be-wasm-assign-names (cdr names) (put m (car names) k) (fx+ k 1)))))
+  (cond ((null names) (cons m k))
+        ((not (null (get m (car names)))) (xa-be-wasm-assign-names (cdr names) m k))
+        (t (xa-be-wasm-assign-names (cdr names) (put m (car names) k) (fx+ k 1)))))
 
 ;;; Constant rematerialization (as on native, docs/AIR.md): an h.const of nil or of a fixnum is never a heap pointer,
 ;;; so each use can re-emit its tagged word as an i64.const instead of reading a local. Such a value then needs no
@@ -945,19 +945,19 @@
 
 ;; Scan instructions i..n-1 for xa-be-wasm-kconst-blks.
 (def xa-be-wasm-kconst-insts (insts i n lvt dm uses m)
-  (if (fx>= i n)
-    m
+  (if (fx>= i n) m
     (let* ((ins (xa-air-v-inst-at insts i))
            (ds (xa-air-inst-dsts ins))
-           (hc (and (equal (str (xa-air-inst-op ins)) "h.const") (pairp ds) (null (cdr ds))))
+           (onm (str (xa-air-inst-op ins)))
+           (hc (and (equal onm "h.const") (pairp ds) (null (cdr ds))))
+           (fw (and (equal onm "l.fix.word") (pairp ds) (null (cdr ds))))
            (op (if hc (car (xa-air-inst-args ins)) nil))
            (w (if hc (xa-be-wasm-kconst-word op) nil))
-           (nm (if hc (xa-air-v-dst-name (car ds)) nil))
+           (nm (if (or hc fw) (xa-air-v-dst-name (car ds)) nil))
            (k (if (null nm) 0 (let ((c (get uses nm))) (if (null c) 0 c))))
            (rm (if (and (not (null w)) (eq (get lvt nm) 126) (or (fx<= k 1) (and (>= w -64) (< w 64))))
-                 (put (car m) nm w)
-                 (car m)))
-           (np (if (and hc (or (not (null w)) (xa-be-wasm-static-const-p op dm))) (put (cdr m) nm t) (cdr m))))
+                 (put (car m) nm w) (car m)))
+           (np (if (or fw (and hc (or (not (null w)) (xa-be-wasm-static-const-p op dm)))) (put (cdr m) nm t) (cdr m))))
       (xa-be-wasm-kconst-insts insts (fx+ i 1) n lvt dm uses (cons rm np)))))
 
 ;; Value table for the GC liveness analysis: non-pointer constants are retyped i64, so they get no shadow slot.
@@ -2787,7 +2787,7 @@
         (list (cons 'types (list (list (list 127 126 126) (list 126)) (list (list 126) (list 126))
                                  (list (list 126 126) (list 126))))
               (cons 'funcs (list (xa-be-wasm-opt-fixture-fn (nth 0 fs) 0 0 nil)
-                                 (xa-be-wasm-opt-fixture-fn (nth 1 fs) 1 5 (list 0 2))
+                                 (xa-be-wasm-opt-fixture-fn (nth 1 fs) 1 5 nil)
                                  (xa-be-wasm-opt-fixture-fn (nth 2 fs) 2 1 nil)))
               (cons 'memory (list 1 1))
               (cons 'datas segments)
