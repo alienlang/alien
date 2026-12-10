@@ -28,13 +28,14 @@
     hallinkstepout-ok hallinkstepout-code hallinkstepout-link hallinkstepout-reg
     hallinkstepout-broker hallinkstepout-ifc hallinkstepout-tbl hallinkstepout-frame
     ;; Qualification, initialization & LinkFacts bridge
-    hal-link-qual-ok-p hal-link-init hal-link-with-interlock hal-link-with-old-epoch-flushed
+    hal-link-qual-ok-p hal-link-init hal-link-test-with-interlock hal-link-with-old-epoch-flushed
     hal-link-facts
-    ;; Per-buffer ACT-RELEASE-FRAMES (14) accounting (never ACT-FENCED-ACK = 17)
+    ;; Per-buffer ACT-RELEASE-FRAMES (14) accounting & lending lifecycle (never ACT-FENCED-ACK = 17)
+    hal-link-lend-bufs hal-link-any-lost-p
     hal-link-apply-hal-acts hal-link-mark-cpu-ipc-retired hal-link-scrub-and-release-bufs
     hal-link-all-fenced-and-released-p hal-link-healthy-rx-count hal-link-healthy-tx-count
-    ;; Checked-reserve TX post & non-coherent RX completion
-    hal-link-tx-post hal-link-rx-complete
+    ;; Checked-reserve TX post, TX credit refund & non-coherent RX completion
+    hal-link-tx-post hal-link-tx-complete hal-link-rx-complete
     ;; Path A automatic fault recovery scaffold & deliver-before-relinquish
     hal-link-attempt-recovery hal-link-on-hal-latch)
 
@@ -85,13 +86,14 @@
     (ht/link-may-come-up-p qual-opt))
 
   ;; Construct n initial HalBufSlot records with 1:1 HAL slot/epoch binding.
-  (def- make-init-bufs ((i i64) (n i64) (slot-base i64) (ep i64) (acc-rev (list HalBufSlot)))
-    -> (list HalBufSlot)
+  ;; Qualified bring-up lends buffers immediately (POSTED, flags clear); unqualified stays FREE.
+  (def- make-init-bufs ((i i64) (n i64) (slot-base i64) (ep i64) (lent bool)
+                        (acc-rev (list HalBufSlot))) -> (list HalBufSlot)
     (if (fx>= i n)
       (reverse acc-rev)
-      (make-init-bufs (fx+ i 1) n slot-base ep
-                      (cons (make-halbufslot i 1 (l2/BUF-STATE-FREE)
-                                             (fx+ slot-base i) ep nil nil t nil nil)
+      (make-init-bufs (fx+ i 1) n slot-base ep lent
+                      (cons (make-halbufslot i 1 (if lent (l2/BUF-STATE-POSTED) (l2/BUF-STATE-FREE))
+                                             (fx+ slot-base i) ep nil nil (not lent) nil nil)
                             acc-rev))))
 
   ;; Initialize a driver-neutral HW-HAL link adapter; unqualified LinkQual stays permanently DOWN.
@@ -99,13 +101,13 @@
                       (qual-opt (res/Option ht/LinkQual)) (non-coherent bool) (mac str)
                       (rx-count i64) (tx-count i64)) -> HalLinkState
     (let* ((qok (hal-link-qual-ok-p qual-opt))
-           (rxs (make-init-bufs 0 rx-count 100 ifc-epoch nil))
-           (txs (make-init-bufs 0 tx-count 200 ifc-epoch nil)))
+           (rxs (make-init-bufs 0 rx-count 100 ifc-epoch qok nil))
+           (txs (make-init-bufs 0 tx-count 200 ifc-epoch qok nil)))
       (make-hallinkstate ifc-id ifc-epoch group-id group-gen qual-opt qok non-coherent 0 0
                          rxs txs (if qok tx-count 0) tx-count qok mac t nil)))
 
-  ;; Return a HalLinkState copy with updated checked-interlock-present flag (for mock/contract tests).
-  (def hal-link-with-interlock ((link HalLinkState) (present bool)) -> HalLinkState
+  ;; Test-only contract hook: return a HalLinkState copy with updated checked-interlock-present flag (L3).
+  (def hal-link-test-with-interlock ((link HalLinkState) (present bool)) -> HalLinkState
     (make-hallinkstate
       (hallinkstate-ifc-id link) (hallinkstate-ifc-epoch link)
       (hallinkstate-group-id link) (hallinkstate-expected-group-gen link)
@@ -249,15 +251,60 @@
         (hallinkstate-link-up link) (hallinkstate-mac link)
         (hallinkstate-old-epoch-flushed link) (hallinkstate-checked-interlock-present link))))
 
-  ;; True iff every buffer in bs is non-lost, ACT-RELEASE-FRAMES confirmed, CPU/IPC retired, and scrubbed.
+  ;; Lend healthy FREE buffers for a new active epoch: sets POSTED, clears act-release-seen,
+  ;; cpu-ipc-retired, and scrubbed, and rebinds hal-epoch to new-epoch (M2).
+  (def- lend-buf-list ((bs (list HalBufSlot)) (new-ep i64) (acc-rev (list HalBufSlot))) -> (list HalBufSlot)
+    (if (null bs)
+      (reverse acc-rev)
+      (let ((b (car bs)))
+        (if (and (not (halbufslot-lost b)) (not (halbufslot-retired b))
+                 (fx= (halbufslot-state b) (l2/BUF-STATE-FREE)))
+          (lend-buf-list (cdr bs) new-ep
+                         (cons (make-halbufslot (halbufslot-buf-id b) (halbufslot-buf-gen b)
+                                                (l2/BUF-STATE-POSTED) (halbufslot-hal-slot b)
+                                                new-ep nil nil nil nil nil)
+                               acc-rev))
+          (lend-buf-list (cdr bs) new-ep (cons b acc-rev))))))
+
+  ;; Lend all healthy FREE RX and TX buffers for new-epoch, clearing stale release/retire/scrub flags (M2).
+  (def hal-link-lend-bufs ((link HalLinkState) (new-epoch i64)) -> HalLinkState
+    (make-hallinkstate
+      (hallinkstate-ifc-id link) new-epoch
+      (hallinkstate-group-id link) (hallinkstate-expected-group-gen link)
+      (hallinkstate-qual link) (hallinkstate-qualified link)
+      (hallinkstate-non-coherent link) (hallinkstate-dma-sync-cpu link)
+      (hallinkstate-dma-sync-dev link)
+      (lend-buf-list (hallinkstate-rx-bufs link) new-epoch nil)
+      (lend-buf-list (hallinkstate-tx-bufs link) new-epoch nil)
+      (hallinkstate-tx-credits link) (hallinkstate-tx-max-credits link)
+      (hallinkstate-link-up link) (hallinkstate-mac link)
+      (hallinkstate-old-epoch-flushed link) (hallinkstate-checked-interlock-present link)))
+
+  ;; True iff any buffer in bs was marked ACT-LOST.
+  (def- any-buf-lost-p ((bs (list HalBufSlot))) -> bool
+    (cond
+      ((null bs) nil)
+      ((halbufslot-lost (car bs)) t)
+      (t (any-buf-lost-p (cdr bs)))))
+
+  ;; True iff any RX or TX buffer was permanently lost via ACT-LOST (M2).
+  (def hal-link-any-lost-p ((link HalLinkState)) -> bool
+    (or (any-buf-lost-p (hallinkstate-rx-bufs link))
+        (any-buf-lost-p (hallinkstate-tx-bufs link))))
+
+  ;; True iff no buffer is lost and every lent (non-FREE) buffer has ACT-RELEASE-FRAMES + CPU/IPC retire + scrub.
   (def- all-bufs-released-p ((bs (list HalBufSlot))) -> bool
     (if (null bs)
       t
       (let ((b (car bs)))
-        (if (and (not (halbufslot-lost b)) (halbufslot-act-release-seen b)
-                 (halbufslot-cpu-ipc-retired b) (halbufslot-scrubbed b))
-          (all-bufs-released-p (cdr bs))
-          nil))))
+        (cond
+          ((halbufslot-lost b) nil)
+          ((and (fx= (halbufslot-state b) (l2/BUF-STATE-FREE)) (halbufslot-scrubbed b))
+           (all-bufs-released-p (cdr bs)))
+          ((and (halbufslot-act-release-seen b) (halbufslot-cpu-ipc-retired b)
+                (halbufslot-scrubbed b))
+           (all-bufs-released-p (cdr bs)))
+          (t nil)))))
 
   ;; Count healthy (non-lost, non-retired, scrubbed, FREE) buffers in bs.
   (def- count-healthy-bufs ((bs (list HalBufSlot)) (acc i64)) -> i64
@@ -318,13 +365,14 @@
                            (ifc/ifcfsmresult-broker r) (ifc/ifcfsmresult-ifc r)
                            (ifc/ifcfsmresult-tuple-tbl r) "")))
 
-  ;; Post one Ethernet frame through LinkBackend: checks (halreg-power-latch == 0) AND
-  ;; (halgroup-gen == expected-gen) in the same HalReg transaction as short-lived hal-reserve,
-  ;; invokes check-post-interlock AFTER reserve (mock/contract hook for invalidation after reserve),
-  ;; zero-pads to >= 60 B, syncs DMA-TO-DEVICE if non-coherent, and releases via hal-reserve-done.
+  ;; Post one Ethernet frame through LinkBackend (M1): pads frame, checks (halreg-power-latch == 0) AND
+  ;; (halgroup-gen == expected-gen) alongside short-lived hal-reserve, executes check-post-interlock AND
+  ;; non-waiting on-ring-post (ring write + doorbell) INSIDE the active reservation BEFORE hal-reserve-done,
+  ;; syncs DMA-TO-DEVICE if non-coherent, and decrements tx-credits by 1.
   (def hal-link-tx-post ((link HalLinkState) (reg hc/HalReg) (broker cs/NetBrokerState)
                          (ifc-st ifc/IfcLifecycle) (tbl ifc/TupleTable) (raw-eth str)
-                         (check-post-interlock (fn (hc/HalReg i64 i64) bool))) -> HalLinkStepOut
+                         (check-post-interlock (fn (hc/HalReg i64 i64) bool))
+                         (on-ring-post (fn (hc/HalReg str) bool))) -> HalLinkStepOut
     (let* ((gid (hallinkstate-group-id link))
            (grp (hc/hal-group reg gid))
            (latched (not (fx= (hc/halreg-power-latch reg) 0)))
@@ -339,30 +387,32 @@
         ((not (fx= (hc/halgroup-gen grp) (hallinkstate-expected-group-gen link)))
          (link-deliver-fault link reg broker ifc-st tbl "ERR_STALE"))
         (t
-         (let ((resv (hc/hal-reserve reg gid)))
-           (if (not (hc/halres-ok resv))
-             (let* ((reg1 (hc/halres-reg resv))
-                    (g1 (hc/hal-group reg1 gid)))
-               (if (or (not (fx= (hc/halreg-power-latch reg1) 0))
-                       (fx= (hc/halgroup-state g1) (hc/GS-DRAINING)))
-                 (hal-link-on-hal-latch link reg1 broker ifc-st tbl)
-                 (link-deliver-fault link reg1 broker ifc-st tbl (hc/halres-code resv))))
-             (let* ((reg1 (hc/halres-reg resv))
-                    (tk (if (null (hc/halres-acts resv)) 0 (hc/halact-b (car (hc/halres-acts resv)))))
-                    (interlock-ok (check-post-interlock reg1 gid (hallinkstate-expected-group-gen link)))
-                    (done (hc/hal-reserve-done reg1 gid tk))
-                    (reg2 (hc/halres-reg done)))
-               (if (not interlock-ok)
-                 (let ((g2 (hc/hal-group reg2 gid)))
-                   (if (or (not (fx= (hc/halreg-power-latch reg2) 0))
-                           (fx= (hc/halgroup-state g2) (hc/GS-DRAINING)))
-                     (hal-link-on-hal-latch link reg2 broker ifc-st tbl)
-                     (link-deliver-fault link reg2 broker ifc-st tbl "ERR_DEV_FAULT")))
-                 (match (l2/l2l3-eth-pad-frame raw-eth)
-                   ((res/Err e)
-                    (make-hallinkstepout nil e link reg2 broker ifc-st tbl ""))
-                   ((res/Ok padded)
+         (match (l2/l2l3-eth-pad-frame raw-eth)
+           ((res/Err e)
+            (make-hallinkstepout nil e link reg broker ifc-st tbl ""))
+           ((res/Ok padded)
+            (let ((resv (hc/hal-reserve reg gid)))
+              (if (not (hc/halres-ok resv))
+                (let* ((reg1 (hc/halres-reg resv))
+                       (g1 (hc/hal-group reg1 gid)))
+                  (if (or (not (fx= (hc/halreg-power-latch reg1) 0))
+                          (fx= (hc/halgroup-state g1) (hc/GS-DRAINING)))
+                    (hal-link-on-hal-latch link reg1 broker ifc-st tbl)
+                    (link-deliver-fault link reg1 broker ifc-st tbl (hc/halres-code resv))))
+                (let* ((reg1 (hc/halres-reg resv))
+                       (tk (if (null (hc/halres-acts resv)) 0 (hc/halact-b (car (hc/halres-acts resv)))))
+                       (interlock-ok (check-post-interlock reg1 gid (hallinkstate-expected-group-gen link)))
+                       (posted-ok (if interlock-ok (on-ring-post reg1 padded) nil))
+                       (done (hc/hal-reserve-done reg1 gid tk))
+                       (reg2 (hc/halres-reg done)))
+                  (if (not posted-ok)
+                    (let ((g2 (hc/hal-group reg2 gid)))
+                      (if (or (not (fx= (hc/halreg-power-latch reg2) 0))
+                              (fx= (hc/halgroup-state g2) (hc/GS-DRAINING)))
+                        (hal-link-on-hal-latch link reg2 broker ifc-st tbl)
+                        (link-deliver-fault link reg2 broker ifc-st tbl "ERR_DEV_FAULT")))
                     (let* ((add-sync (if (hallinkstate-non-coherent link) 1 0))
+                           (cred2 (fx- (hallinkstate-tx-credits link) 1))
                            (link2 (make-hallinkstate
                                     (hallinkstate-ifc-id link) (hallinkstate-ifc-epoch link)
                                     gid (hallinkstate-expected-group-gen link)
@@ -370,11 +420,25 @@
                                     (hallinkstate-non-coherent link) (hallinkstate-dma-sync-cpu link)
                                     (fx+ (hallinkstate-dma-sync-dev link) add-sync)
                                     (hallinkstate-rx-bufs link) (hallinkstate-tx-bufs link)
-                                    (hallinkstate-tx-credits link) (hallinkstate-tx-max-credits link)
+                                    (if (fx> cred2 0) cred2 0) (hallinkstate-tx-max-credits link)
                                     (hallinkstate-link-up link) (hallinkstate-mac link)
                                     (hallinkstate-old-epoch-flushed link)
                                     (hallinkstate-checked-interlock-present link))))
                       (make-hallinkstepout t "" link2 reg2 broker ifc-st tbl padded))))))))))))
+
+  ;; Refund one TX credit upon device TX completion, clamped at tx-max-credits (M1).
+  (def hal-link-tx-complete ((link HalLinkState)) -> HalLinkState
+    (let* ((cur (hallinkstate-tx-credits link))
+           (cap (hallinkstate-tx-max-credits link))
+           (nxt (if (fx< cur cap) (fx+ cur 1) cap)))
+      (make-hallinkstate
+        (hallinkstate-ifc-id link) (hallinkstate-ifc-epoch link)
+        (hallinkstate-group-id link) (hallinkstate-expected-group-gen link)
+        (hallinkstate-qual link) (hallinkstate-qualified link)
+        (hallinkstate-non-coherent link) (hallinkstate-dma-sync-cpu link)
+        (hallinkstate-dma-sync-dev link) (hallinkstate-rx-bufs link) (hallinkstate-tx-bufs link)
+        nxt cap (hallinkstate-link-up link) (hallinkstate-mac link)
+        (hallinkstate-old-epoch-flushed link) (hallinkstate-checked-interlock-present link))))
 
   ;; Process an RX completion with DMA-FROM-DEVICE sync (if non-coherent) and HAL prefix-0 normalization.
   (def hal-link-rx-complete ((link HalLinkState) (buf-id i64) (buf-gen i64) (ifc-epoch i64)
@@ -458,19 +522,19 @@
                    link reg4 st1 ifc1 tbl1 tkt
                    (or (not p-clear) (fx= (hc/halgroup-state g4) (hc/GS-DRAINING)))
                    (ifc/ifcfsmresult-code pub))
-                 (let ((link2 (make-hallinkstate
-                                (hallinkstate-ifc-id link)
-                                (ifc/ifclifecycle-ticket-epoch (ifc/ifcfsmresult-ifc pub))
-                                gid new-gen
-                                (hallinkstate-qual link) (hallinkstate-qualified link)
-                                (hallinkstate-non-coherent link)
-                                (hallinkstate-dma-sync-cpu link)
-                                (hallinkstate-dma-sync-dev link)
-                                (hallinkstate-rx-bufs link) (hallinkstate-tx-bufs link)
-                                (hallinkstate-tx-max-credits link)
-                                (hallinkstate-tx-max-credits link)
-                                t (hallinkstate-mac link) t
-                                (hallinkstate-checked-interlock-present link))))
+                 (let* ((new-ep (ifc/ifclifecycle-ticket-epoch (ifc/ifcfsmresult-ifc pub)))
+                        (link2a (make-hallinkstate
+                                  (hallinkstate-ifc-id link) new-ep gid new-gen
+                                  (hallinkstate-qual link) (hallinkstate-qualified link)
+                                  (hallinkstate-non-coherent link)
+                                  (hallinkstate-dma-sync-cpu link)
+                                  (hallinkstate-dma-sync-dev link)
+                                  (hallinkstate-rx-bufs link) (hallinkstate-tx-bufs link)
+                                  (hallinkstate-tx-max-credits link)
+                                  (hallinkstate-tx-max-credits link)
+                                  t (hallinkstate-mac link) t
+                                  (hallinkstate-checked-interlock-present link)))
+                        (link2 (hal-link-lend-bufs link2a new-ep)))
                    (make-hallinkstepout t "up" link2 reg4
                                         (ifc/ifcfsmresult-broker pub)
                                         (ifc/ifcfsmresult-ifc pub)
@@ -488,38 +552,47 @@
                                   (check-up-interlock (fn (hc/HalReg i64 i64) bool))) -> HalLinkStepOut
     (let* ((gid (hallinkstate-group-id link))
            (now (cs/netbrokerstate-now-ms broker))
+           (any-lost (hal-link-any-lost-p link))
            (all-rel (hal-link-all-fenced-and-released-p link))
            (hrx (hal-link-healthy-rx-count link))
            (htx (hal-link-healthy-tx-count link)))
-      (if (or (not (hallinkstate-qualified link))
-              (not all-rel)
-              (fx< hrx (ifc/IFC-MIN-HEALTHY-RX-BUFS))
-              (fx< htx (ifc/IFC-MIN-HEALTHY-TX-BUFS)))
-        (make-hallinkstepout nil "ERR_STATE" link reg broker ifc-st tbl "")
-        (let ((sr (ifc/net-ifc-start-recovery broker ifc-st tbl)))
-          (if (not (ifc/ifcfsmresult-ok sr))
-            (make-hallinkstepout nil (ifc/ifcfsmresult-code sr) link reg
-                                 (ifc/ifcfsmresult-broker sr) (ifc/ifcfsmresult-ifc sr)
-                                 (ifc/ifcfsmresult-tuple-tbl sr) "")
-            (let* ((st1 (ifc/ifcfsmresult-broker sr))
-                   (ifc1 (ifc/ifcfsmresult-ifc sr))
-                   (tbl1 (ifc/ifcfsmresult-tuple-tbl sr))
-                   (tkt (ifc/ifclifecycle-ticket ifc1))
-                   (rsp (hc/hal-respawn reg gid dom-gen)))
-              (if (not (hc/halres-ok rsp))
-                (let* ((reg1 (hc/halres-reg rsp))
-                       (latched (not (fx= (hc/halreg-power-latch reg1) 0)))
-                       (code (hc/halres-code rsp))
-                       (ifc-n (ifc/net-ifc-note-respawn-refusal ifc1 code latched nil now)))
-                  (fail-starter-to-fencing link reg1 st1 ifc-n tbl1 tkt latched code))
-                (let* ((reg1 (hc/halres-reg rsp))
-                       (new-gen (hc/halgroup-gen (hc/hal-group reg1 gid)))
-                       (done (hc/hal-respawn-done reg1 gid new-gen installed)))
-                  (if (not (hc/halres-ok done))
-                    (let* ((reg2 (hc/halres-reg done))
-                           (latched (not (fx= (hc/halreg-power-latch reg2) 0)))
-                           (code (hc/halres-code done))
-                           (ifc-n (ifc/net-ifc-note-respawn-refusal ifc1 code latched nil now)))
-                      (fail-starter-to-fencing link reg2 st1 ifc-n tbl1 tkt latched code))
-                    (recovery-publish-step link (hc/halres-reg done) st1 ifc1 tbl1 tkt gid new-gen
-                                           all-rel hrx htx check-up-interlock)))))))))))
+      (cond
+        ((not (hallinkstate-qualified link))
+         (make-hallinkstepout nil "ERR_STATE" link reg broker ifc-st tbl ""))
+        ;; ACT-LOST or < 4 healthy RX/TX buffers transitions interface directly to DEAD (M2).
+        ((or any-lost (and all-rel (or (fx< hrx (ifc/IFC-MIN-HEALTHY-RX-BUFS))
+                                       (fx< htx (ifc/IFC-MIN-HEALTHY-TX-BUFS)))))
+         (let ((dr (ifc/net-ifc-on-fatal-buf-loss broker ifc-st tbl "ERR_STATE")))
+           (make-hallinkstepout nil "ERR_STATE" link reg
+                                (ifc/ifcfsmresult-broker dr) (ifc/ifcfsmresult-ifc dr)
+                                (ifc/ifcfsmresult-tuple-tbl dr) "")))
+        ((not all-rel)
+         (make-hallinkstepout nil "ERR_STATE" link reg broker ifc-st tbl ""))
+        (t
+         (let ((sr (ifc/net-ifc-start-recovery broker ifc-st tbl)))
+           (if (not (ifc/ifcfsmresult-ok sr))
+             (make-hallinkstepout nil (ifc/ifcfsmresult-code sr) link reg
+                                  (ifc/ifcfsmresult-broker sr) (ifc/ifcfsmresult-ifc sr)
+                                  (ifc/ifcfsmresult-tuple-tbl sr) "")
+             (let* ((st1 (ifc/ifcfsmresult-broker sr))
+                    (ifc1 (ifc/ifcfsmresult-ifc sr))
+                    (tbl1 (ifc/ifcfsmresult-tuple-tbl sr))
+                    (tkt (ifc/ifclifecycle-ticket ifc1))
+                    (rsp (hc/hal-respawn reg gid dom-gen)))
+               (if (not (hc/halres-ok rsp))
+                 (let* ((reg1 (hc/halres-reg rsp))
+                        (latched (not (fx= (hc/halreg-power-latch reg1) 0)))
+                        (code (hc/halres-code rsp))
+                        (ifc-n (ifc/net-ifc-note-respawn-refusal ifc1 code latched nil now)))
+                   (fail-starter-to-fencing link reg1 st1 ifc-n tbl1 tkt latched code))
+                 (let* ((reg1 (hc/halres-reg rsp))
+                        (new-gen (hc/halgroup-gen (hc/hal-group reg1 gid)))
+                        (done (hc/hal-respawn-done reg1 gid new-gen installed)))
+                   (if (not (hc/halres-ok done))
+                     (let* ((reg2 (hc/halres-reg done))
+                            (latched (not (fx= (hc/halreg-power-latch reg2) 0)))
+                            (code (hc/halres-code done))
+                            (ifc-n (ifc/net-ifc-note-respawn-refusal ifc1 code latched nil now)))
+                       (fail-starter-to-fencing link reg2 st1 ifc-n tbl1 tkt latched code))
+                     (recovery-publish-step link (hc/halres-reg done) st1 ifc1 tbl1 tkt gid new-gen
+                                            all-rel hrx htx check-up-interlock))))))))))))
