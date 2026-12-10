@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>AlienGames — Mobile-First Wasm Showcase</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/alien-games-icon-dark.svg" />
+  <link rel="stylesheet" href="./assets/alien_game_ui.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="./assets/alien-games-icon-dark.svg" alt="AlienGames" />
+      <div>
+        <div>ALIEN GAMES</div>
+        <div class="brand-sub">Zero-Server Wasm32 Showcase</div>
+      </div>
+    </div>
+    <nav class="nav-links">
+      <a class="pill" href="../">Playground</a>
+      <a class="pill pill-mint" href="https://github.com/alienlang/alien" target="_blank" rel="noopener">alienlang/alien</a>
+    </nav>
+  </header>
+
+  <main class="hub-wrap">
+    <section class="hero">
+      <img class="hero-banner" src="./assets/alien-games-banner-dark.svg" alt="AlienGames — Mobile-First Wasm Arcade" />
+      <p>
+        Pure deterministic Alien (<code>.aln</code>) games compiled directly to zero-import WebAssembly.
+        Built for blazing 60/120 Hz mobile runtime speed, instant hot-reload, live mid-gameplay code mutation,
+        and Lean 4 formally verified simulation &amp; wire-protocol invariants.
+      </p>
+      <div class="badge-row">
+        <span class="pill pill-mint">Zero-Import Wasm 1.0</span>
+        <span class="pill">21/21 Lean 4 Theorems (0 sorry)</span>
+        <span class="pill">AGDL v1 + AGST v1 + AGOV v1</span>
+        <span class="pill">Mobile Touch + 60 Hz Fixed Step</span>
+      </div>
+    </section>
+
+    <section class="game-grid">
+      <article class="game-card live">
+        <h3>Saucer Breaker <span class="tag tag-live">Play Now</span></h3>
+        <p>
+          Pilot Zorp's hovering <code>(( ))</code> plasma saucer across all 6 Alien worlds
+          (Europa, Mars, Kepler, Pandora, Titan, Gliese). Includes multiball orbs, powerup capsules,
+          WebAudio procedural SFX, live mid-gameplay AGOV v1 parameter sliders, and bit-exact AGST v1 save/restore.
+        </p>
+        <ul class="meta-list">
+          <li>12-export ag_* Wasm32 ABI (0 imports)</li>
+          <li>Self-verifying SHA-256 AGST v1 snapshots</li>
+          <li>Live 16-param AGOV v1 tuner drawer</li>
+        </ul>
+        <a class="btn btn-primary" href="./saucer_breaker/">Play Saucer Breaker</a>
+      </article>
+
+      <article class="game-card">
+        <h3>Nebula Drop <span class="tag">Wave 3</span></h3>
+        <p>
+          Alien crystal physics &amp; merge puzzler powered by <code>lib/audio_rt</code> WebAudio Wasm synth kernels,
+          <code>lib/game/collide</code>, and persistent <code>db_mobile</code> leaderboards.
+        </p>
+        <ul class="meta-list">
+          <li>Real-time Wasm audio_rt synthesis</li>
+          <li>Deterministic 2D circle &amp; polygon physics</li>
+          <li>Offline mobile high-score persistence</li>
+        </ul>
+        <span class="btn" style="opacity:0.55;cursor:default;">Coming in Wave 3</span>
+      </article>
+
+      <article class="game-card">
+        <h3>Swarm of Gliese <span class="tag">Wave 4</span></h3>
+        <p>
+          5,000-entity Alien bullet-heaven survival arena showcasing WebGL2 instanced sprites,
+          SoA SIMD128 hot loops, and head-to-head Rust / C / TypeScript Wasm benchmarks (G1–G3).
+        </p>
+        <ul class="meta-list">
+          <li>5,000+ active entities at 60/120 Hz</li>
+          <li>Zero-GC Structure-of-Arrays simulation</li>
+          <li>WebGL2 instanced renderer + Canvas2D fallback</li>
+        </ul>
+        <span class="btn" style="opacity:0.55;cursor:default;">Coming in Wave 4</span>
+      </article>
+
+      <article class="game-card">
+        <h3>Kepler Dash <span class="tag">Wave 5</span></h3>
+        <p>
+          Tactical Alien rover runner with live mid-gameplay <code>AGMP v1</code> sandboxed <code>.aln</code>
+          code mutation, optional AlienOS Desktop launcher, and native iOS/Android hosts.
+        </p>
+        <ul class="meta-list">
+          <li>Live fuel-metered AGMP v1 code mutation</li>
+          <li>Optional AlienOS Desktop launchability</li>
+          <li>Native iOS / Android + Web Wasm parity</li>
+        </ul>
+        <span class="btn" style="opacity:0.55;cursor:default;">Coming in Wave 5</span>
+      </article>
+    </section>
+  </main>
+</body>
+</html>

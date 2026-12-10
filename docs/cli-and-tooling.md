@@ -95,7 +95,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make bench`:** Runs the 7-language head-to-head Mini-Alien benchmark suite ([`./bench/run_bench.aln`](../bench/run_bench.aln): Alien `-O1`/`-O2` vs C, Rust, Go, Node.js, Erlang, and Python) and automatically updates benchmark charts and tables (`update-bench-docs`).
 - **`make verify`:**
   - Runs Workload 5 Lean 4.36.0 extraction, core suite proofs, and live compiler gates (AIR x86-64 `-O1`/`-O2` encoding proofs, optimizer certificates, `seccomp-bpf` bytecode parity, x86-64 encoder over opcodes `0..244`).
-  - Runs all subsystem Make prerequisites before [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln): `verify-acr`, `verify-ml`, `verify-crypto`, `verify-mvc`, `verify-domains` (`verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts` in parallel), `verify-os`, `verify-os-extract`, `verify-os-unified-extract`, `verify-os-capstone`, `verify-alienfs`, `verify-aliennet`, `verify-alienboot`, `verify-alienhal`, `verify-interlock`, `verify-os-ui`, `verify-audio-rt`, and `verify-ml-mobile`.
+  - Runs all subsystem Make prerequisites before [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln): `verify-acr`, `verify-ml`, `verify-crypto`, `verify-mvc`, `verify-domains` (`verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-browser`, `verify-touch`, `verify-contracts` in parallel), `verify-os`, `verify-os-extract`, `verify-os-unified-extract`, `verify-os-capstone`, `verify-alienfs`, `verify-aliennet`, `verify-alienboot`, `verify-alienhal`, `verify-interlock`, `verify-os-ui`, `verify-audio-rt`, `verify-game`, and `verify-ml-mobile`.
   - Updates benchmark charts and docs (`update-bench-docs`, skipped when `UPDATE_BENCH_DOCS=0`). **Needs only `lean` (zero `python3`); fails closed (exit 1) if `lean` is missing.**
 - **`make verify-acr` / `verify-ml` / `verify-crypto-lean` / `verify-crypto` / `verify-mvc` / `verify-wave6`:**
   - `verify-acr` (`bench/verify/acr/*.lean`, 18 files), `verify-ml` (`bench/verify/ml/*.lean`, 3 files), and `verify-mvc` (`bench/verify/mvc/*.lean` + `bench/verify/privacy/*.lean`).
@@ -1036,6 +1036,9 @@ All major subsystem and formal-verification runners support parallel execution a
 - **`make test-audio-rt`:**
   - **Runner / Behavior:** `tests/audio_rt/run_audio_rt_tests.aln` (fail-closed runner over the `audio_rt` suites listed in its manifest: pure suites run in parallel with `--caps none --strict-types -O2`, effectful toolchain audit/oracle suites run with `-O2`, plus the Lean gate of `make verify-audio-rt`, skipped with a `[SKIP]` line when `lean` is missing)
   - **Parallelism & Tier Knobs:** `AUDIO_RT_TEST_JOBS=4` (`--jobs N` in 1..16, `--filter SUBSTR`, `--lean-only`, `--require-lean`)
+- **`make test-game` / `make verify-game` / `make games-site`:**
+  - **Runner / Behavior:** `tests/game/run_game_tests.aln` runs pure `--caps none --strict-types -O2` AlienGames SDK v0.1, schema-hash drift, and *Saucer Breaker* suites (`tests/game/*.aln`), builds the zero-server Wasm32 showcase static site (`tools/scripts/build-games-site.aln` -> `build/games-site/`), and executes headless Wasm32 E2E tests (`tests/web/games_wasm_e2e_test.mjs`) under Node; `make verify-game` runs `bench/verify/game/check-game-extraction.aln` (fresh `alien-lean` extraction check + 21 Lean 4 theorems over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln`, `0 sorry`, standard axioms only).
+  - **Parallelism & Tier Knobs:** `make games-site` builds `build/games-site/` directly for local preview or static Pages deployment.
 - **`make test-dw`:**
   - **Runner / Behavior:** `tests/run_pkg_test.aln dw` (AlienDW warehouse + loopback `dw.dist_net` suite)
   - **Parallelism & Tier Knobs:** `PKG_TEST_FAST=1`
@@ -1079,7 +1082,7 @@ All major subsystem and formal-verification runners support parallel execution a
 - **`make test-sanitizers`:**
   - **Runner / Behavior:** `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c`, AlienTouch C11 core, `ext/ml_mobile/`, and `ext/db_mobile/core/`)
   - **Parallelism & Tier Knobs:** `SAN_STRICT_FLAG=--strict`
-- **`make verify` (`verify-{acr,ml,crypto,mvc,domains,os,os-extract,os-unified-extract,os-capstone,alienfs,aliennet,alienboot,alienhal,os-ui,interlock,audio-rt,ml-mobile}`):**
+- **`make verify` (`verify-{acr,ml,crypto,mvc,domains,os,os-extract,os-unified-extract,os-capstone,alienfs,aliennet,alienboot,alienhal,os-ui,interlock,audio-rt,game,ml-mobile}`):**
   - **Runner / Behavior:** Lean 4 formal proof gates (`verify-acr`, `verify-ml`, `verify-domains`, and `verify-os` run in parallel)
   - **Parallelism & Tier Knobs:** `VERIFY_JOBS=16`
 

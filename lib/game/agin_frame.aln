@@ -1,0 +1,48 @@
+;;; lib/game/agin_frame.aln -- Verified AGIN v1 binary input framing & continuation projection.
+;;;
+;;; Float-free, crypto-free, zero imports, first-order single-return fixnum logic.
+;;; Extracted into Lean 4 (`bench/verify/game/GameExtracted.lean`) and proved in
+;;; `bench/verify/game/GameProofs.lean` (obligation G-P2).
+
+(module game.agin_frame
+  (export agin-header-bytes agin-slot-bytes agin-max-touches agin-max-bytes
+          agin-expected-bytes agin-valid-header? agin-valid-touch-phase?
+          agin-slot-kept-on-continuation? agin-continuation-phase agin-continuation-ptr-flags)
+
+  (def agin-header-bytes () -> i64 64)
+  (def agin-slot-bytes () -> i64 16)
+  (def agin-max-touches () -> i64 4)
+  (def agin-max-bytes () -> i64 128)
+
+  ;; Exact expected byte length 64 + touch_count * 16, or -2 if out of bounds.
+  (def agin-expected-bytes ((touch-count i64)) -> i64
+    (if (and (fx>= touch-count 0) (fx<= touch-count 4))
+      (fx+ 64 (fx* touch-count 16))
+      -2))
+
+  ;; Validates AGIN v1 header invariants (version=1, flags in [0..3], pad=0, exact length).
+  (def agin-valid-header? ((version i64) (flags i64) (touch-count i64) (in-len i64) (pad0 i64)) -> bool
+    (and (fx= version 1)
+         (fx= (fxand flags 3) flags)
+         (fx>= flags 0)
+         (fx= pad0 0)
+         (fx>= touch-count 0)
+         (fx<= touch-count 4)
+         (fx= in-len (agin-expected-bytes touch-count))))
+
+  ;; Validates touch phase_flags: bits 0..1 = phase (0..3), bit 2 = slot_tap_coalesced, bits 3..31 = 0.
+  (def agin-valid-touch-phase? ((phase-flags i64)) -> bool
+    (and (fx>= phase-flags 0) (fx<= phase-flags 7)))
+
+  ;; Canonical continuation filter: keeps ONLY began (0) or moved (1), drops ended (2) and cancelled (3).
+  (def agin-slot-kept-on-continuation? ((phase-flags i64)) -> bool
+    (and (agin-valid-touch-phase? phase-flags)
+         (fx<= (fxand phase-flags 3) 1)))
+
+  ;; Canonical continuation phase rewrite: kept slots become moved (1) with slot_tap_coalesced=0; dropped -> -1.
+  (def agin-continuation-phase ((phase-flags i64)) -> i64
+    (if (agin-slot-kept-on-continuation? phase-flags) 1 -1))
+
+  ;; Canonical continuation pointer flags: retain only bit 0 (down), clear all edge bits.
+  (def agin-continuation-ptr-flags ((ptr-flags i64)) -> i64
+    (fxand ptr-flags 1)))
