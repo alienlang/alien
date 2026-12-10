@@ -149,7 +149,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **15x** smaller than Go (`5.65 MB`) and **29x** smaller than Rust (`10.84 MB`), second only to dynamic C (`65 KB`).
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static hazards (vs **146** Rust, **968** C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - **198-module** compiler (**178** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
+  - **198-module** compiler (**178** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
 - **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (NIST FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, TLS 1.3, and `SecretSlot` non-moving key slabs) with **27** Lean 4 `0 sorry` proof files ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - Faster than or at parity with OpenSSL 3.5.9 (up to **3.46x**) and Go 1.27.3 (up to **4.73x**) across PQC, ECC, AEAD, and hashes ([benchmarks](bench/crypto/README.md)).
@@ -253,9 +253,6 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   }
 }
 ```
-
-*Every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice into byte-identical binaries.*
-See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for daily commands, 10-target cross-compilation, and dev tools (`alien-lsp`, `alien-flamegraph`, `alien-prop`).
 
 **Deep links:** [Language Intro](docs/language-intro.md) · [Language Guide](docs/language-guide.md) · [10 Targets & FFI](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant) · [Concurrency & ACR](docs/concurrency-guide.md) ·
 [Cryptography & Benchmarks](docs/CRYPTOGRAPHY.md) · [Why Verification & Caught Bugs](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification) · [All Benchmarks](docs/benchmarks.md) · [Compiler Internals](docs/internals.md)
