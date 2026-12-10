@@ -553,7 +553,7 @@
                   nil)
                 0))))))))
 
-;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when any A100/H100 ML/RecSys/Tabular JSON exists.
+;; Runs tools/scripts/gen-recsys-svgs.aln (with --check in check-mode) when any A100/H100/B300 ML/RecSys/Tabular JSON exists.
 (def- sync-recsys-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let ((rec-p (sh/path-join root "bench/ml/results_a100_recsys.json"))
         (tab-p (sh/path-join root "bench/ml/results_a100_tabular.json"))
@@ -575,6 +575,7 @@
         (swg-p (sh/path-join root "bench/ml/results_a100_fused_swiglu.json"))
         (qkv-p (sh/path-join root "bench/ml/results_a100_fused_qkv_rope.json"))
         (h10-p (sh/path-join root "bench/ml/results_msl_2xh100_sm90a_oss.json"))
+        (b30-p (sh/path-join root "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
         (scr-p (sh/path-join root "tools/scripts/gen-recsys-svgs.aln")))
     (if (not (and (or (sh/file-p rec-p) (sh/file-p tab-p) (sh/file-p crs-p)
                       (sh/file-p gbd-p) (sh/file-p glw-p) (sh/file-p gmt-p)
@@ -582,7 +583,7 @@
                       (sh/file-p emb-p) (sh/file-p mmo-p) (sh/file-p fsk-p)
                       (sh/file-p fs2-p) (sh/file-p fp8-p) (sh/file-p fln-p)
                       (sh/file-p hst-p) (sh/file-p adw-p) (sh/file-p swg-p)
-                      (sh/file-p qkv-p) (sh/file-p h10-p))
+                      (sh/file-p qkv-p) (sh/file-p h10-p) (sh/file-p b30-p))
                   (sh/file-p scr-p)))
       0
       (let* ((local-ar (sh/path-join root "build/alien-run"))
@@ -593,7 +594,7 @@
              (rc (at res 0)))
         (if (not (fx= rc 0))
           (progn
-            (print-err (cat "ERROR: A100/H100 ML/RecSys/Tabular SVG check/update failed: " (str (at res 2))))
+            (print-err (cat "ERROR: A100/H100/B300 ML/RecSys/Tabular SVG check/update failed: " (str (at res 2))))
             1)
           (progn
             (if (not quiet)
