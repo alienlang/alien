@@ -8,6 +8,7 @@
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudioTypes.h>
 #include <TargetConditionals.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -137,6 +138,9 @@ static int adsp_apple_create_and_start(void *user, struct adsp_ca_ctx *ctx, uint
         hw_asbd.mSampleRate > 0.0) {
       eff_rate_d = (double)hw_asbd.mSampleRate;
     }
+  }
+  if (!isfinite(eff_rate_d) || eff_rate_d <= 0.0 || eff_rate_d > 4294967295.0) {
+    return adsp_apple_cleanup_fail(au, 1, -10);
   }
   if (out_eff_rate) *out_eff_rate = (uint32_t)(eff_rate_d + 0.5);
   if (out_eff_max_slice) *out_eff_max_slice = (uint32_t)eff_slice;
