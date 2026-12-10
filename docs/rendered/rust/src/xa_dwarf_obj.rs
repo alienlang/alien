@@ -427,7 +427,7 @@ pub fn xa_dwo_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_o
     let bt = (if al_truthy(&(need_bt)) { xa_dw_base_types(cu_off0) } else { cons("", HashMap::new()) });
     let cu_off1 = al_wrap((cu_off0 + head(bt).len()));
     let callees = if (mapp(inlm) && (inlm.len() > 0)) {
-        xa_dw_all_inl_callees(map_keys(inlm), inlm, HashMap::new(), None)
+        xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, HashMap::new(), None)
     } else {
         None
     };
@@ -1093,7 +1093,7 @@ pub fn xa_dwo_m_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line
     let bt = (if al_truthy(&(need_bt)) { xa_dw_base_types(cu_off0) } else { cons("", HashMap::new()) });
     let cu_off1 = al_wrap((cu_off0 + head(bt).len()));
     let callees = if (mapp(inlm) && (inlm.len() > 0)) {
-        xa_dw_all_inl_callees(map_keys(inlm), inlm, HashMap::new(), None)
+        xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, HashMap::new(), None)
     } else {
         None
     };

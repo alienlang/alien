@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 71 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 74 fns, 0 structs | 0 effectful]
 # effects: pmap=1
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -450,7 +450,7 @@ def xa_dwl_eff_a64_fp(w):
         al_num_eq((w & 1595948032), 505421824)):
         return [1, 0]
     elif al_num_eq((w & 520093696), 234881024):
-        if al_num_eq((w & 2682317824), 234892288):
+        if (al_num_eq((w & 3219192832), 234892288) or al_num_eq((w & 3219192832), 234896384)):
             return xa_dwl_a64_w1((w & 31))
         else:
             return [1, 0]
@@ -772,7 +772,9 @@ def xa_dwl_x64_pfx(s, i, end, f2f3):
             return [i, 0, f2f3]
 
 # True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
-def xa_dwl_x64_fp_store_p(s, i, end, val):
+# When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
+# (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
+def xa_dwl_x64_fp_store_p(s, i, end, val, def_p):
     pf = xa_dwl_x64_pfx(s, i, end, None)
     oi = al_at(pf, 0)
     rex = al_at(pf, 1)
@@ -782,7 +784,7 @@ def xa_dwl_x64_fp_store_p(s, i, end, val):
     else:
         op = al_at(s, oi)
         if (al_num_eq(op, 196) or al_num_eq(op, 197)):
-            return True
+            return al_bool((not al_truthy(def_p)))
         elif al_num_eq(op, 15):
             if (al_wrap((oi + 2)) >= end):
                 return None
@@ -790,35 +792,60 @@ def xa_dwl_x64_fp_store_p(s, i, end, val):
                 op2 = al_at(s, al_wrap((oi + 1)))
                 mi = al_wrap((oi + 2))
                 m = al_at(s, mi)
-                is_w = (
-                    al_bool(al_num_eq(op2, 17)) or
-                    (
-                        al_bool(al_num_eq(op2, 41)) or
+                if (al_num_eq(op2, 56) or al_num_eq(op2, 58)):
+                    return al_bool((not al_truthy(def_p)))
+                else:
+                    is_w = (
+                        al_bool(al_num_eq(op2, 17)) or
                         (
-                            al_bool(al_num_eq(op2, 126)) or
+                            al_bool(al_num_eq(op2, 19)) or
                             (
-                                al_bool(al_num_eq(op2, 127)) or
+                                al_bool(al_num_eq(op2, 23)) or
                                 (
-                                    al_bool(al_num_eq(op2, 214)) or
+                                    al_bool(al_num_eq(op2, 41)) or
                                     (
-                                        al_bool(al_num_eq(op2, 171)) or
+                                        al_bool(al_num_eq(op2, 43)) or
                                         (
-                                            al_bool(al_num_eq(op2, 179)) or
+                                            al_bool(al_num_eq(op2, 126)) or
                                             (
-                                                al_bool(al_num_eq(op2, 187)) or
+                                                al_bool(al_num_eq(op2, 127)) or
                                                 (
-                                                    al_bool(al_num_eq(op2, 186)) or
+                                                    al_bool(al_num_eq(op2, 214)) or
                                                     (
-                                                        al_bool(al_num_eq(op2, 164)) or
+                                                        al_bool(al_num_eq(op2, 231)) or
                                                         (
-                                                            al_bool(al_num_eq(op2, 165)) or
+                                                            al_bool(al_num_eq(op2, 171)) or
                                                             (
-                                                                al_bool(al_num_eq(op2, 172)) or
+                                                                al_bool(al_num_eq(op2, 179)) or
                                                                 (
-                                                                    al_bool(al_num_eq(op2, 173)) or
+                                                                    al_bool(al_num_eq(op2, 187)) or
                                                                     (
-                                                                        al_bool(al_num_eq(op2, 176)) or
-                                                                        (al_bool(al_num_eq(op2, 177)) or (al_bool((op2 >= 144)) and al_bool((op2 <= 159))))
+                                                                        al_bool(al_num_eq(op2, 186)) or
+                                                                        (
+                                                                            al_bool(al_num_eq(op2, 164)) or
+                                                                            (
+                                                                                al_bool(al_num_eq(op2, 165)) or
+                                                                                (
+                                                                                    al_bool(al_num_eq(op2, 172)) or
+                                                                                    (
+                                                                                        al_bool(al_num_eq(op2, 173)) or
+                                                                                        (
+                                                                                            al_bool(al_num_eq(op2, 176)) or
+                                                                                            (
+                                                                                                al_bool(al_num_eq(op2, 177)) or
+                                                                                                (
+                                                                                                    al_bool(al_num_eq(op2, 192)) or
+                                                                                                    (
+                                                                                                        al_bool(al_num_eq(op2, 193)) or
+                                                                                                        (al_bool(al_num_eq(op2, 199)) or (al_bool((op2 >= 144)) and al_bool((op2 <= 159))))
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
                                                                     )
                                                                 )
                                                             )
@@ -832,16 +859,19 @@ def xa_dwl_x64_fp_store_p(s, i, end, val):
                             )
                         )
                     )
-                )
-                sz = (
-                    16
-                    if ((al_num_eq(op2, 17) or al_num_eq(op2, 41) or al_num_eq(op2, 127)) and (not al_truthy(f2f3)))
-                    else 8
-                )
-                if al_truthy(is_w):
-                    return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz)
-                else:
-                    return None
+                    sz = (
+                        16
+                        if (al_num_eq(op2, 41) or
+                            al_num_eq(op2, 43) or
+                            al_num_eq(op2, 127) or
+                            al_num_eq(op2, 231) or
+                            (al_num_eq(op2, 17) and (not al_truthy(f2f3))))
+                        else 8
+                    )
+                    if al_truthy(is_w):
+                        return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz, def_p)
+                    else:
+                        return None
         else:
             if (al_wrap((oi + 1)) >= end):
                 return None
@@ -862,21 +892,24 @@ def xa_dwl_x64_fp_store_p(s, i, end, val):
                                     (
                                         al_bool(al_num_eq(op, 137)) or
                                         (
-                                            al_bool(al_num_eq(op, 192)) or
+                                            (al_bool(al_num_eq(op, 143)) and al_bool(al_num_eq(g, 0))) or
                                             (
-                                                al_bool(al_num_eq(op, 193)) or
+                                                al_bool(al_num_eq(op, 192)) or
                                                 (
-                                                    al_bool(al_num_eq(op, 198)) or
+                                                    al_bool(al_num_eq(op, 193)) or
                                                     (
-                                                        al_bool(al_num_eq(op, 199)) or
+                                                        al_bool(al_num_eq(op, 198)) or
                                                         (
-                                                            (al_bool((op >= 208)) and al_bool((op <= 211))) or
+                                                            al_bool(al_num_eq(op, 199)) or
                                                             (
+                                                                (al_bool((op >= 208)) and al_bool((op <= 211))) or
                                                                 (
-                                                                    (al_bool(al_num_eq(op, 246)) or al_bool(al_num_eq(op, 247))) and
-                                                                    (al_bool(al_num_eq(g, 2)) or al_bool(al_num_eq(g, 3)))
-                                                                ) or
-                                                                ((al_bool(al_num_eq(op, 254)) or al_bool(al_num_eq(op, 255))) and al_bool((g < 2)))
+                                                                    (
+                                                                        (al_bool(al_num_eq(op, 246)) or al_bool(al_num_eq(op, 247))) and
+                                                                        (al_bool(al_num_eq(g, 2)) or al_bool(al_num_eq(g, 3)))
+                                                                    ) or
+                                                                    ((al_bool(al_num_eq(op, 254)) or al_bool(al_num_eq(op, 255))) and al_bool((g < 2)))
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -890,16 +923,17 @@ def xa_dwl_x64_fp_store_p(s, i, end, val):
                     )
                 )
                 if al_truthy(is_w):
-                    return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, 8)
+                    return xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, 8, def_p)
                 else:
                     return None
 
 # True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
-def xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz):
-    if ((not al_num_eq((rex & 1), 0)) or (not al_num_eq((m & 7), 5))):
+def xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz, def_p):
+    md = (m >> 6)
+    rm = (m & 7)
+    if (not al_num_eq((rex & 1), 0)):
         return None
-    else:
-        md = (m >> 6)
+    elif al_num_eq(rm, 5):
         if (al_num_eq(md, 1) and (al_wrap((mi + 1)) < end)):
             d = xa_dwl_s8(al_at(s, al_wrap((mi + 1))))
             return (al_bool((d < al_wrap((val + 8)))) and al_bool((al_wrap((d + sz)) > val)))
@@ -908,10 +942,26 @@ def xa_dwl_x64_rbp_hit_p(s, mi, end, m, rex, val, sz):
             return (al_bool((d < al_wrap((val + 8)))) and al_bool((al_wrap((d + sz)) > val)))
         else:
             return None
+    elif (al_num_eq(rm, 4) and (al_num_eq(md, 1) or al_num_eq(md, 2)) and (al_wrap((mi + 1)) < end)):
+        sib = al_at(s, al_wrap((mi + 1)))
+        if (not al_num_eq((sib & 7), 5)):
+            return None
+        elif (not (al_num_eq((rex & 2), 0) and al_num_eq(((sib >> 3) & 7), 4))):
+            return al_bool((not al_truthy(def_p)))
+        elif (al_num_eq(md, 1) and (al_wrap((mi + 2)) < end)):
+            d = xa_dwl_s8(al_at(s, al_wrap((mi + 2))))
+            return (al_bool((d < al_wrap((val + 8)))) and al_bool((al_wrap((d + sz)) > val)))
+        elif (al_num_eq(md, 2) and (al_wrap((mi + 5)) < end)):
+            d = xa_dwl_s32(s, al_wrap((mi + 2)))
+            return (al_bool((d < al_wrap((val + 8)))) and al_bool((al_wrap((d + sz)) > val)))
+        else:
+            return None
+    else:
+        return None
 
 # True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
-# Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
-def xa_dwl_a64_fp_store_p(w, val, x16o, x17o):
+# Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`; fails closed as `(not def-p)` on untracked base or writeback.
+def xa_dwl_a64_fp_store_p(w, val, x16o, x17o, def_p):
     op0 = ((w >> 25) & 15)
     if (not al_num_eq((op0 & 5), 4)):
         return None
@@ -926,7 +976,7 @@ def xa_dwl_a64_fp_store_p(w, val, x16o, x17o):
             if (not al_num_eq((w & 4194304), 0)):
                 return None
             elif (boff is None):
-                return True
+                return al_bool((not al_truthy(def_p)))
             else:
                 imm7 = ((w >> 15) & 127)
                 si7 = (al_wrap((imm7 - 128)) if (imm7 >= 64) else imm7)
@@ -939,7 +989,7 @@ def xa_dwl_a64_fp_store_p(w, val, x16o, x17o):
             if (not (al_num_eq(opc, 0) or (al_truthy(v) and al_num_eq(opc, 2)))):
                 return None
             elif ((boff is None) or (not al_num_eq((w & 3072), 0))):
-                return True
+                return al_bool((not al_truthy(def_p)))
             else:
                 imm9 = ((w >> 12) & 511)
                 d = al_wrap((boff + (al_wrap((imm9 - 512)) if (imm9 >= 256) else imm9)))
@@ -950,7 +1000,7 @@ def xa_dwl_a64_fp_store_p(w, val, x16o, x17o):
             if (not (al_num_eq(opc, 0) or (al_truthy(v) and al_num_eq(opc, 2)))):
                 return None
             elif (boff is None):
-                return True
+                return al_bool((not al_truthy(def_p)))
             else:
                 imm12 = ((w >> 10) & 4095)
                 sz = (16 if (al_truthy(v) and al_num_eq(opc, 2)) else al_wrap((1 << (((w >> 30) & 3) & 63))))
@@ -991,6 +1041,7 @@ def xa_dwl_fp_write_mask_x64(s, i, end):
     pf = xa_dwl_x64_pfx(s, i, end, None)
     oi = al_at(pf, 0)
     rex = al_at(pf, 1)
+    f2f3 = al_at(pf, 2)
     if (oi >= end):
         return 0
     else:
@@ -1013,20 +1064,19 @@ def xa_dwl_fp_write_mask_x64(s, i, end):
                 ((op2 >= 81) and (op2 <= 95)) or
                 al_num_eq(op2, 110) or
                 al_num_eq(op2, 111) or
+                (al_num_eq(op2, 126) and al_truthy(f2f3)) or
                 al_num_eq(op2, 194) or
                 al_num_eq(op2, 198) or
                 ((op2 >= 208) and (op2 <= 213)) or
                 ((op2 >= 216) and (op2 <= 255))):
                 return xa_dwl_bit(reg)
-            elif (al_num_eq(op2, 17) or
-                al_num_eq(op2, 41) or
-                al_num_eq(op2, 126) or
-                al_num_eq(op2, 127) or
-                al_num_eq(op2, 214)):
+            elif (al_num_eq(op2, 17) or al_num_eq(op2, 41) or al_num_eq(op2, 127) or al_num_eq(op2, 214)):
                 if al_truthy(mod3):
                     return xa_dwl_bit(xa_dwl_rm(m, rex))
                 else:
                     return 0
+            elif al_num_eq(op2, 126):
+                return 0
             elif (al_num_eq(op2, 46) or
                 al_num_eq(op2, 47) or
                 al_num_eq(op2, 44) or
@@ -1187,6 +1237,38 @@ def xa_dwl_nofall_set(s, off, decs, m, a64):
         )
         return xa_dwl_nofall_set(s, off, tail(decs), (map_put(m, nxt, True) if al_num_eq(head(eff), 0) else m), a64)
 
+# True when decoded instruction `pk` tears down or modifies the frame pointer (`rbp`/`x29`).
+def xa_dwl_frame_teardown_p(pk, a64):
+    kind = xa_dwc_pk_kind(pk)
+    if al_truthy(a64):
+        return (
+            al_bool(al_num_eq(kind, 5)) or
+            (
+                al_bool(al_num_eq(kind, 6)) or
+                (al_bool(al_num_eq(kind, 14)) or (al_bool(al_num_eq(kind, 15)) or al_bool(al_num_eq(kind, 20))))
+            )
+        )
+    else:
+        return (
+            al_bool(al_num_eq(kind, 5)) or
+            (
+                al_bool(al_num_eq(kind, 6)) or
+                (
+                    al_bool(al_num_eq(kind, 7)) or
+                    (
+                        al_bool(al_num_eq(kind, 14)) or
+                        (
+                            al_bool(al_num_eq(kind, 15)) or
+                            (
+                                al_bool(al_num_eq(kind, 17)) or
+                                (al_bool(al_num_eq(kind, 2)) and al_bool(al_num_eq(xa_dwc_pk_arg(pk), 5)))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+
 # Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
 # stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
 def xa_dwl_local_end_off(s, off, fnlen, i, start_off, tcnt, xloc, x16o, x17o, a64):
@@ -1202,7 +1284,6 @@ def xa_dwl_local_end_off(s, off, fnlen, i, start_off, tcnt, xloc, x16o, x17o, a6
             return i
         else:
             nxt = al_wrap((i + xa_dwc_pk_len(pk)))
-            kind = xa_dwc_pk_kind(pk)
             tag = head(xloc)
             w = (xa_dwa_word(s, al_wrap((off + i))) if al_truthy(a64) else 0)
             eff = (
@@ -1212,19 +1293,15 @@ def xa_dwl_local_end_off(s, off, fnlen, i, start_off, tcnt, xloc, x16o, x17o, a6
             )
             k = head(eff)
             if al_eq(tag, sym("mem")):
-                td = (
-                    (al_bool(al_num_eq(kind, 6)) or al_bool(al_num_eq(kind, 20)))
-                    if al_truthy(a64)
-                    else (al_bool(al_num_eq(kind, 5)) or (al_bool(al_num_eq(kind, 6)) or al_bool(al_num_eq(kind, 7))))
-                )
+                td = xa_dwl_frame_teardown_p(pk, a64)
                 if (al_truthy(td) or al_num_eq(k, 4)):
                     return i
                 elif al_num_eq(k, 0):
                     return nxt
                 elif al_truthy((
-                    xa_dwl_a64_fp_store_p(w, tail(xloc), x16o, x17o)
+                    xa_dwl_a64_fp_store_p(w, tail(xloc), x16o, x17o, None)
                     if al_truthy(a64)
-                    else xa_dwl_x64_fp_store_p(s, al_wrap((off + i)), al_wrap((off + nxt)), tail(xloc))
+                    else xa_dwl_x64_fp_store_p(s, al_wrap((off + i)), al_wrap((off + nxt)), tail(xloc), None)
                 )):
                     return i
                 else:
@@ -1261,6 +1338,74 @@ def xa_dwl_local_end_off(s, off, fnlen, i, start_off, tcnt, xloc, x16o, x17o, a6
                 else:
                     return xa_dwl_local_end_off(s, off, fnlen, nxt, start_off, tcnt, xloc, x16o, x17o, a64)
 
+# Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
+def xa_dwl_a64_prev_x1617(s, off, rel, tcnt, nofall, pmap):
+    p1 = (
+        pmap.get(rel)
+        if (mapp(pmap) and
+            (not (mapp(tcnt) and (rel in tcnt))) and
+            (not (mapp(nofall) and (rel in nofall))))
+        else None
+    )
+    if (not numberp(p1)):
+        return cons(None, None)
+    else:
+        p2 = (
+            pmap.get(p1)
+            if ((not (mapp(tcnt) and (p1 in tcnt))) and (not (mapp(nofall) and (p1 in nofall))))
+            else None
+        )
+        st0 = (
+            (
+                lambda w2:
+                    xa_dwl_a64_track_x1617(w2, xa_dwl_effect_a64(w2), None, None)
+            )(xa_dwa_word(s, al_wrap((off + p2))))
+            if numberp(p2)
+            else cons(None, None)
+        )
+        w1 = xa_dwa_word(s, al_wrap((off + p1)))
+        return xa_dwl_a64_track_x1617(w1, xa_dwl_effect_a64(w1), head(st0), tail(st0))
+
+# True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
+# instructions without crossing a branch target, call, frame teardown, or unknown instruction.
+def xa_dwl_mem_written_p(s, off, fnlen, cur, soff, val, tcnt, nofall, pmap, a64, steps):
+    if ((steps <= 0) or
+        ((cur < soff) and ((mapp(tcnt) and (cur in tcnt)) or (mapp(nofall) and (cur in nofall))))):
+        return None
+    else:
+        prel = (pmap.get(cur) if mapp(pmap) else None)
+        if (not numberp(prel)):
+            return None
+        else:
+            pk = (
+                xa_dwa_decode(s, al_wrap((off + prel)), al_wrap((off + fnlen)))
+                if al_truthy(a64)
+                else xa_dwc_decode(s, al_wrap((off + prel)), al_wrap((off + fnlen)))
+            )
+            if (al_num_eq(pk, 0) or al_truthy(xa_dwl_frame_teardown_p(pk, a64))):
+                return None
+            else:
+                w = (xa_dwa_word(s, al_wrap((off + prel))) if al_truthy(a64) else 0)
+                eff = (
+                    xa_dwl_effect_a64(w)
+                    if al_truthy(a64)
+                    else xa_dwl_effect(s, al_wrap((off + prel)), al_wrap((off + cur)))
+                )
+                k = head(eff)
+                if (al_num_eq(k, 0) or al_num_eq(k, 3) or al_num_eq(k, 4)):
+                    return None
+                elif al_truthy((
+                    (
+                        lambda xo:
+                            xa_dwl_a64_fp_store_p(w, val, head(xo), tail(xo), True)
+                    )(xa_dwl_a64_prev_x1617(s, off, prel, tcnt, nofall, pmap))
+                    if al_truthy(a64)
+                    else xa_dwl_x64_fp_store_p(s, al_wrap((off + prel)), al_wrap((off + cur)), val, True)
+                )):
+                    return True
+                else:
+                    return xa_dwl_mem_written_p(s, off, fnlen, prel, soff, val, tcnt, nofall, pmap, a64, al_wrap((steps - 1)))
+
 # Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 def xa_dwl_find_fn_entry(lbls, m):
     if ((lbls is None) or (not mapp(m))):
@@ -1277,7 +1422,7 @@ def xa_dwl_one_loclist(saddr, eaddr, expr, pos, rel1):
     return cons(bytes, rels)
 
 # Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
-# preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+# preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
 def xa_dwl_try_one_var(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64):
     idx = al_at(rec, 0)
     saddr = (fstarts.get(idx) if mapp(fstarts) else None)
@@ -1290,9 +1435,10 @@ def xa_dwl_try_one_var(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64)
         else:
             xloc = al_at(rec, 5)
             off = al_wrap((flo - vb))
+            fnlen = al_wrap((fhi - flo))
             prel = (pmap.get(soff) if mapp(pmap) else None)
             w_ok = (
-                True
+                xa_dwl_mem_written_p(img, off, fnlen, soff, soff, tail(xloc), tcnt, nofall, pmap, a64, 4)
                 if al_eq(head(xloc), sym("mem"))
                 else (
                     xa_dwl_inst_writes_loc_p(img, al_wrap((off + prel)), al_wrap((off + soff)), xloc, a64)
@@ -1303,7 +1449,7 @@ def xa_dwl_try_one_var(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64)
             if (not al_truthy(w_ok)):
                 return None
             else:
-                eoff = xa_dwl_local_end_off(img, off, al_wrap((fhi - flo)), soff, soff, tcnt, xloc, None, None, a64)
+                eoff = xa_dwl_local_end_off(img, off, fnlen, soff, soff, tcnt, xloc, None, None, a64)
                 eaddr = al_wrap((flo + eoff))
                 expr = xa_dwl_local_expr(al_at(rec, 4), xloc, a64)
                 if ((eaddr <= saddr) or (eaddr > fhi) or al_num_eq(al_len(expr), 0)):
@@ -1323,35 +1469,43 @@ def xa_dwl_collect_raw_vars(recs, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap
         hit = (hit0 if (not (hit0 is None)) else (xa_dwl_try_one_var(fb, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64) if vecp(fb) else None))
         return xa_dwl_collect_raw_vars(tail(recs), fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64, (acc if (hit is None) else cons(hit, acc)))
 
-# Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`.
-def xa_dwl_clip_outer(done, nm, inner_s, acc):
+# Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
+def xa_dwl_clip_outer(done, nm, inner_s, inner_e, acc):
     if (done is None):
         return reverse(acc)
     else:
         it = head(done)
-        if (al_equal(al_at(it, 0), nm) and (al_at(it, 5) > inner_s)):
-            return xa_dwl_clip_outer(tail(done), nm, inner_s, (
-                cons(
-                    [
-                        al_at(it, 0),
-                        al_at(it, 1),
-                        al_at(it, 2),
-                        al_at(it, 3),
-                        al_at(it, 4),
-                        inner_s,
-                        al_at(it, 6),
-                        al_at(it, 7)
-                    ],
-                    acc
-                )
-                if (al_at(it, 4) < inner_s)
-                else acc
-            ))
+        if (al_equal(al_at(it, 0), nm) and (al_at(it, 4) < inner_e) and (al_at(it, 5) > inner_s)):
+            return xa_dwl_clip_outer(tail(done), nm, inner_s, inner_e, (cons(
+                [
+                    al_at(it, 0),
+                    al_at(it, 1),
+                    al_at(it, 2),
+                    al_at(it, 3),
+                    al_at(it, 4),
+                    inner_s,
+                    al_at(it, 6),
+                    al_at(it, 7)
+                ],
+                acc
+            ) if (al_at(it, 4) < inner_s) else (cons(
+                [
+                    al_at(it, 0),
+                    al_at(it, 1),
+                    al_at(it, 2),
+                    al_at(it, 3),
+                    inner_e,
+                    al_at(it, 5),
+                    al_at(it, 6),
+                    al_at(it, 7)
+                ],
+                acc
+            ) if (al_at(it, 5) > inner_e) else acc)))
         else:
-            return xa_dwl_clip_outer(tail(done), nm, inner_s, cons(it, acc))
+            return xa_dwl_clip_outer(tail(done), nm, inner_s, inner_e, cons(it, acc))
 
 # Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
-# any earlier outer binding of the same name at the inner binding's start address.
+# any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 def xa_dwl_resolve_shadows(raws, seen, done):
     if (raws is None):
         return done
@@ -1359,7 +1513,7 @@ def xa_dwl_resolve_shadows(raws, seen, done):
         it = head(raws)
         nm = al_at(it, 0)
         if (nm in seen):
-            done1 = xa_dwl_clip_outer(done, nm, al_at(it, 4), None)
+            done1 = xa_dwl_clip_outer(done, nm, al_at(it, 4), al_at(it, 5), None)
             nit = [
                 al_at(it, 0),
                 al_at(it, 1),

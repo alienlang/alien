@@ -1476,6 +1476,11 @@ func xarThreadBadHeadP(_ hn: Any?) -> Any? {
         hn == "future" ||
         hn == "map" ||
         hn == "->>" ||
+        hn == "quasiquote" ||
+        hn == "unquote" ||
+        hn == "unquote-splicing" ||
+        hn == "defmacro" ||
+        hn == "pack-dyn" ||
         xarT18BindingP(sym(hn)) != nil)
 }
 

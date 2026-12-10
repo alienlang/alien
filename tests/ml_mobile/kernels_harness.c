@@ -271,6 +271,34 @@ static int run_dot_k(cursor *c, const ampk_tier *tier, long idx, int q6) {
     return 1;
 }
 
+/* DL18 / DL14 nb wq_hex ws_hex a_hex want_0 ... want_3: Layout 1 (R=4, C=Bq). */
+static int run_dot_l1(cursor *c, const ampk_tier *tier, long idx, int q4) {
+    size_t nb;
+    if (!parse_dec(next_token(c), &nb) || nb == 0 || nb > MAX_L2_NB) return 0;
+    size_t qbytes = nb * (q4 ? 64u : 128u);
+    size_t sbytes = nb * 8u;
+    size_t abytes = nb * AMPK_A8_32_BYTES;
+    g_w = g_wb + (sizeof g_w_static - qbytes);
+    g_a = g_ab + (sizeof g_a_static - abytes);
+    if (!parse_bytes(next_token(c), g_w, qbytes) || !parse_bytes(next_token(c), g_ws2, sbytes) ||
+        !parse_bytes(next_token(c), g_a, abytes))
+        return 0;
+    uint32_t want[4];
+    for (size_t i = 0; i < 4u; i++) {
+        if (!parse_u32(next_token(c), &want[i])) return 0;
+    }
+    float out[4];
+    if (q4) tier->dot_q4_0_l1(g_w, g_ws2, g_a, nb, out);
+    else tier->dot_q8_0_l1(g_w, g_ws2, g_a, nb, out);
+    for (size_t i = 0; i < 4u; i++) {
+        if (ampk_f32_bits(out[i]) != want[i]) {
+            report(q4 ? "DL14" : "DL18", idx, ampk_f32_bits(out[i]), want[i]);
+            break;
+        }
+    }
+    return 1;
+}
+
 /* DL28 / DL24 m nb wq_hex ws_hex a_0 ... a_{m-1} want_0 ... want_{8*m-1}: Layout 2 (R=8, C=8). */
 static int run_dot_l2(cursor *c, const ampk_tier *tier, long idx, int q4) {
     size_t m, nb;
@@ -355,6 +383,8 @@ static int run_record(cursor *c, const ampk_tier *tier, const char *kind, long i
     if (hx_streq(kind, "DQ4")) return run_dot_q(c, tier, idx, 1);
     if (hx_streq(kind, "DQ4K")) return run_dot_k(c, tier, idx, 0);
     if (hx_streq(kind, "DQ6K")) return run_dot_k(c, tier, idx, 1);
+    if (hx_streq(kind, "DL18")) return run_dot_l1(c, tier, idx, 0);
+    if (hx_streq(kind, "DL14")) return run_dot_l1(c, tier, idx, 1);
     if (hx_streq(kind, "DL28")) return run_dot_l2(c, tier, idx, 0);
     if (hx_streq(kind, "DL24")) return run_dot_l2(c, tier, idx, 1);
     if (hx_streq(kind, "DF32")) return run_dot_f32(c, tier, idx);

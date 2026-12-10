@@ -1563,7 +1563,7 @@ function xaDwAbstractSubs(callees, lmap, off, parts, m) {
     return cons(xaDwJoin(reverse(parts)), m);
   } else {
     const nm = head(callees);
-    const fl = (mapp(lmap) ? (lmap.get(nm) ?? null) : null);
+    const fl = (mapp(lmap) ? xaDwGet2(lmap, nm, xaDwLineKey(nm)) : null);
     const file = (pairp(fl) ? head(fl) : 1n);
     const line = (pairp(fl) ? tail(fl) : 1n);
     const die = xaDwJoin([xaDwU8(10n), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1n)]);
@@ -1811,7 +1811,7 @@ function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, extra) {
   const off1 = al_wrap((off0 + al_len(head(bt))));
   const callees = (
     (mapp(inlm) && (al_len(inlm) > 0n))
-      ? xaDwAllInlCallees(mapKeys(inlm), inlm, new Map(), null)
+      ? xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, new Map(), null)
       : null
   );
   const ab = (

@@ -322,11 +322,15 @@ function xaeTestT18BindingForms() {
                                   "Invalid ->> step:",
                                   xaeMakeEnv()
                                 ))
-                                  ? xaeAssertErrMsg(
-                                    "t18-thread-bad-when-match",
-                                    "(->> 1 (when-match _ 2))",
-                                    "Invalid ->> step:",
-                                    xaeMakeEnv()
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg(
+                                      "t18-thread-bad-when-match",
+                                      "(->> 1 (when-match _ 2))",
+                                      "Invalid ->> step:",
+                                      xaeMakeEnv()
+                                    ))
+                                      ? xaeAssertErrMsg("t18-thread-bad-nil-head", "(->> 1 (nil 2))", "Invalid ->> step:", xaeMakeEnv())
+                                      : null
                                   )
                                   : null
                               )

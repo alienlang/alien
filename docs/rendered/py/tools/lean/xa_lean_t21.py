@@ -17,8 +17,10 @@ def xal_t21_dyn_desugar(forms, pre, roots):
     if (not al_truthy(xat21_has_dyn_p([forms]))):
         return cons(True, forms)
     else:
-        xf = xal_expand_thread_forms(forms)
-        return xat21_dyn_desugar(xf, pre, xal_t18b_compute_reach(xf, roots))
+        return xal_let_ok(
+            xf(xal_expand_thread_forms(forms))(),
+            xat21_dyn_desugar(xf, pre, xal_t18b_compute_reach(xf, roots))
+        )
 
 # True for a `(dyn spec)` type form.
 def xal_t21_dyn_type_p(e) -> bool:

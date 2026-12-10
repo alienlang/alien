@@ -355,11 +355,16 @@ func xaeTestT18BindingForms() any {
 																	xaeMakeEnv(),
 																),
 																func() any {
-																	return xaeAssertErrMsg(
-																		"t18-thread-bad-when-match",
-																		"(->> 1 (when-match _ 2))",
-																		"Invalid ->> step:",
-																		xaeMakeEnv(),
+																	return alAnd(
+																		xaeAssertErrMsg(
+																			"t18-thread-bad-when-match",
+																			"(->> 1 (when-match _ 2))",
+																			"Invalid ->> step:",
+																			xaeMakeEnv(),
+																		),
+																		func() any {
+																			return xaeAssertErrMsg("t18-thread-bad-nil-head", "(->> 1 (nil 2))", "Invalid ->> step:", xaeMakeEnv())
+																		},
 																	)
 																},
 															)

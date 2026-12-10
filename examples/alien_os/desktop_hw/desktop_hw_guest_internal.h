@@ -7,12 +7,22 @@
 
 #include "desktop_hw_abi.h"
 
-/* ---- Freestanding Alien-compiled Ring-0 decision kernels (desktop_hw_leaves.o) ---- */
+/* ---- Freestanding Alien-compiled Ring-0 decision, compositor & strip kernels (desktop_hw_leaves.o) ---- */
 extern int64_t dhw_aln_ptr_route(const uint8_t *args, uint64_t args_len);
 extern int64_t dhw_aln_layer_allowed(int64_t kind, int64_t layer, int64_t holder, int64_t quarantined);
 extern int64_t dhw_aln_burn_allowed(const uint8_t *args, uint64_t args_len);
 extern int64_t dhw_aln_dag_acquire_ok(int64_t held_max_rank, int64_t hal_held, int64_t next_lock);
 extern int64_t dhw_aln_commit_check(const uint8_t *args, uint64_t args_len);
+extern int64_t dhw_aln_app_fill_rect(uint8_t *fb, uint64_t fb_len, const uint8_t *args, uint64_t args_len);
+extern int64_t dhw_aln_app_blit(uint8_t *fb, uint64_t fb_len, const uint8_t *src, uint64_t src_len,
+                                const uint8_t *args, uint64_t args_len);
+extern int64_t dhw_aln_app_dim_blank(uint8_t *fb, uint64_t fb_len, int64_t mode);
+extern int64_t dhw_aln_draw_text_app(uint8_t *fb, uint64_t fb_len, const uint8_t *targs, uint64_t targs_len,
+                                     const uint8_t *font, uint64_t font_len);
+extern int64_t dhw_aln_paint_strip(uint8_t *fb, uint64_t fb_len, const uint8_t *state, uint64_t state_len,
+                                   const uint8_t *font, uint64_t font_len);
+extern int64_t dhw_aln_verify_strip(const uint8_t *fb, uint64_t fb_len, uint8_t *state, uint64_t state_len,
+                                    const uint8_t *font, uint64_t font_len);
 
 /* ---- Hardware Ring-0 / Ring-3 Isolation Structures ---- */
 typedef struct {
@@ -131,6 +141,11 @@ void serial_puts(const char *s);
 void serial_put_u64(uint64_t v);
 void serial_put_i64(int64_t v);
 void serial_put_hex32(uint32_t v);
+int dhw_ring0_slices_disjoint(uint64_t a_ptr, uint64_t a_len, uint64_t b_ptr, uint64_t b_len);
+int dhw_ring0_check_fb_slice(uint64_t fb_ptr, uint64_t fb_len);
+int dhw_ring0_verify_live_strip(void);
+int dhw_ring0_test_slice_custody(int emit_canon_flush);
+
 int run_ring3_domain_ex(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0,
                         uint32_t commit_blocked, uint32_t preempt_ticks);
 int run_ring3_domain(uint32_t dom_id, void (*entry_fn)(uint64_t), uint64_t arg0);
@@ -156,6 +171,7 @@ void draw_tcb_strip(int secure, const char *row1, const char *row2,
                     const StripSlot slots[3], const char *clock_str);
 uint64_t fnv52_strip(void);
 uint64_t fnv52_full_fb(void);
+uint32_t draw_unlocked_desktop_apps_labeled(const char *ev_label);
 uint32_t draw_unlocked_desktop_apps(void);
 void dim_app_area(void);
 void draw_consent_overlay(int granted);
@@ -186,7 +202,8 @@ void run_guest_scenario_c(void);
 void run_guest_scenario_d(void);
 void run_guest_scenario_e(uint32_t sealed_wctr);
 void run_guest_scenario_f(void);
-void run_guest_scenario_g(void);
+void run_guest_scenario_g(uint32_t emit_canon_flush);
 void run_guest_scenario_h(uint32_t blk_op);
+void run_guest_scenario_i(uint32_t interactive_flags);
 
 #endif /* DESKTOP_HW_GUEST_INTERNAL_H */
