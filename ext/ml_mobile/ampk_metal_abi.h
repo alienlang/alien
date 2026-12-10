@@ -37,6 +37,8 @@ typedef int32_t ampk_i32;
 
 /* Maximum Metal reduction length allowed by Section 8.4 (2^20). */
 #define AMPK_MTL_MAX_REDUCTION (1u << 20)
+/* Maximum head_dim supported by fixed 256-float threadgroup buffers in ampk_k_kv_write / ampk_k_attn. */
+#define AMPK_MTL_MAX_HEAD_DIM 256u
 
 /* Number of named pipelines in the Metal text shader library. */
 #define AMPK_MTL_PIPELINE_COUNT 12u
