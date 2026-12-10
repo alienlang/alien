@@ -1,0 +1,351 @@
+#!/usr/bin/env alien-run
+;;; Phase 5 Track 3: Parallel Wasm32 lowering/finishing determinism, live-range local coloring,
+;;; and post-lowering bytecode peephole soundness + `-g` DWARF parity regression test.
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p5_wasm_par_size_test.aln
+
+;; Trim trailing CR/LF characters from stdout.
+(def- p5w-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (p5w-trim (sub s 0 (- n 1)))
+      s)))
+
+;; Run a command via sys-exec and return stdout or raise an error with stderr.
+(def- p5w-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "p5_wasm_par_size_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover a host binary via PATH, /opt/llvm/bin, or $HOME/bin without hardcoded user paths.
+(def- p5w-find-bin ((name str)) -> str !exec
+  (let* ((cmd (cat "command -v " name " 2>/dev/null || "
+                   "([ -x \"/opt/llvm/bin/" name "\" ] && printf '%s' \"/opt/llvm/bin/" name "\") || "
+                   "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true"))
+         (p (sys-exec (list "sh" "-c" cmd) "")))
+    (p5w-trim (at p 1))))
+
+;; Compute SHA-256 hex digest of a file using sha256sum.
+(def- p5w-sha256 ((path str)) -> str !exec
+  (let* ((out (p5w-trim (p5w-exec-ok (cat "sha256 " path) (list "sha256sum" path))))
+         (sp (string-find out " " 0)))
+    (if (> sp 0) (sub out 0 sp) out)))
+
+;; Assert that two files have identical SHA-256 digests.
+(def- p5w-assert-same-sha ((label str) (a str) (b str)) -> i64 !exec
+  (let ((ha (p5w-sha256 a))
+        (hb (p5w-sha256 b)))
+    (if (equal ha hb)
+      0
+      (error (cat "p5_wasm_par_size_test: " label " SHA-256 mismatch: " ha " vs " hb)))))
+
+;; Generate `n` distinct multi-temporary helper functions to exercise parallel LPT waves and local coloring.
+(def- p5w-gen-helpers ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (apply cat (reverse acc))
+    (let* ((nm (cat "hfn_" (str i)))
+           (fn-src
+             (cat "(def " nm " ((x i64)) -> i64\n"
+                  "  (let* ((a0 (fx+ x " (str (+ i 1)) "))\n"
+                  "         (a1 (fx* a0 3))\n"
+                  "         (a2 (fx- a1 " (str i) "))\n"
+                  "         (a3 (fx+ a2 (fxmod a1 7)))\n"
+                  "         (a4 (fx* a3 2))\n"
+                  "         (a5 (fx+ a4 (if (fx= (fxmod a3 2) 0) 11 13)))\n"
+                  "         (a6 (fx- a5 a0))\n"
+                  "         (a7 (fx+ a6 (fx* a2 2))))\n"
+                  "    (fxmod a7 1000003)))\n")))
+      (p5w-gen-helpers (+ i 1) n (cons fn-src acc)))))
+
+;; Generate a chain of calls across `hfn_0 .. hfn_{n-1}` so none are shaken away.
+(def- p5w-gen-calls ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (apply cat (reverse acc))
+    (p5w-gen-calls (+ i 1) n (cons (cat "(hfn_" (str i) " acc)") acc))))
+
+;; Generate a single function with 24 sequential non-overlapping temporaries for local-coloring assertion.
+(def- p5w-seq-temps-src () -> str
+  (cat "(def seq-temps ((x i64)) -> i64\n"
+       "  (let ((t0 (fx+ x 1)))\n"
+       "  (let ((t1 (fx+ t0 2)))\n"
+       "  (let ((t2 (fx+ t1 3)))\n"
+       "  (let ((t3 (fx+ t2 4)))\n"
+       "  (let ((t4 (fx+ t3 5)))\n"
+       "  (let ((t5 (fx+ t4 6)))\n"
+       "  (let ((t6 (fx+ t5 7)))\n"
+       "  (let ((t7 (fx+ t6 8)))\n"
+       "  (let ((t8 (fx+ t7 9)))\n"
+       "  (let ((t9 (fx+ t8 10)))\n"
+       "  (let ((t10 (fx+ t9 11)))\n"
+       "  (let ((t11 (fx+ t10 12)))\n"
+       "  (let ((t12 (fx+ t11 13)))\n"
+       "  (let ((t13 (fx+ t12 14)))\n"
+       "  (let ((t14 (fx+ t13 15)))\n"
+       "  (let ((t15 (fx+ t14 16)))\n"
+       "    (fx+ t15 17))))))))))))))))))\n"))
+
+;; Generate full stress program exercising nested loops, shadowing, closures, f64/SIMD, and GC stress.
+(def- p5w-stress-src ((with-simd bool)) -> str
+  (cat (p5w-gen-helpers 0 36 nil)
+       (p5w-seq-temps-src)
+       "(def- call-all ((x i64)) -> i64\n"
+       "  (let* ((acc x)\n"
+       "         (acc (fx+ acc (hfn_0 acc))) (acc (fx+ acc (hfn_1 acc)))\n"
+       "         (acc (fx+ acc (hfn_2 acc))) (acc (fx+ acc (hfn_3 acc)))\n"
+       "         (acc (fx+ acc (hfn_4 acc))) (acc (fx+ acc (hfn_5 acc)))\n"
+       "         (acc (fx+ acc (hfn_6 acc))) (acc (fx+ acc (hfn_7 acc)))\n"
+       "         (acc (fx+ acc (hfn_8 acc))) (acc (fx+ acc (hfn_9 acc)))\n"
+       "         (acc (fx+ acc (hfn_10 acc))) (acc (fx+ acc (hfn_11 acc)))\n"
+       "         (acc (fx+ acc (hfn_12 acc))) (acc (fx+ acc (hfn_13 acc)))\n"
+       "         (acc (fx+ acc (hfn_14 acc))) (acc (fx+ acc (hfn_15 acc)))\n"
+       "         (acc (fx+ acc (hfn_16 acc))) (acc (fx+ acc (hfn_17 acc)))\n"
+       "         (acc (fx+ acc (hfn_18 acc))) (acc (fx+ acc (hfn_19 acc)))\n"
+       "         (acc (fx+ acc (hfn_20 acc))) (acc (fx+ acc (hfn_21 acc)))\n"
+       "         (acc (fx+ acc (hfn_22 acc))) (acc (fx+ acc (hfn_23 acc)))\n"
+       "         (acc (fx+ acc (hfn_24 acc))) (acc (fx+ acc (hfn_25 acc)))\n"
+       "         (acc (fx+ acc (hfn_26 acc))) (acc (fx+ acc (hfn_27 acc)))\n"
+       "         (acc (fx+ acc (hfn_28 acc))) (acc (fx+ acc (hfn_29 acc)))\n"
+       "         (acc (fx+ acc (hfn_30 acc))) (acc (fx+ acc (hfn_31 acc)))\n"
+       "         (acc (fx+ acc (hfn_32 acc))) (acc (fx+ acc (hfn_33 acc)))\n"
+       "         (acc (fx+ acc (hfn_34 acc))) (acc (fx+ acc (hfn_35 acc))))\n"
+       "    (fxmod acc 1000003)))\n"
+       "(def- inner-loop ((i i64) (j i64) (m i64) (s i64)) -> i64\n"
+       "  (if (fx>= j m)\n"
+       "    s\n"
+       "    (let* ((tmp1 (fx* i 31))\n"
+       "           (tmp2 (fx+ tmp1 j))\n"
+       "           (tmp3 (if (fx= (fxmod tmp2 3) 0) (fx+ tmp2 5) (fx- tmp2 2))))\n"
+       "      (inner-loop i (fx+ j 1) m (fx+ s tmp3)))))\n"
+       "(def- nested-loops ((i i64) (n i64) (m i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (nested-loops (fx+ i 1) n m (fx+ acc (inner-loop i 0 m 0)))))\n"
+       "(def- make-adder ((k i64)) (lambda (x) (fx+ x k)))\n"
+       "(def- closure-sum ((n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc (closure-sum (fx- n 1) ((make-adder n) acc))))\n"
+       "(def- gc-alloc-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    acc\n"
+       "    (let* ((xs (list i (fx+ i 1) (fx+ i 2) (fx+ i 3)))\n"
+       "           (s (cat \"k\" (str i))))\n"
+       "      (gc-alloc-loop (fx+ i 1) n (fx+ acc (fx+ (car xs) (len s)))))))\n"
+       (if with-simd
+         (cat "(def- fill-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+              "  (if (fx>= i n) v (fill-f64 (f64-vec-set v i (f64 (+ i 1))) (fx+ i 1) n)))\n"
+              "(def- simd-sum ((n i64)) -> i64\n"
+              "  (int (f64-vec-sum (fill-f64 (f64-vec-make n 0.0) 0 n))))\n")
+         "(def- simd-sum ((n i64)) -> i64 (fx/ (fx* n (fx+ n 1)) 2))\n")
+       "(def- branch-shadow ((base i64)) -> i64\n"
+       "  (let* ((kept (fx+ base 100))\n"
+       "         (r1 (let ((kept (fx+ base 7))) (if (fx= (fxmod kept 2) 1) (fx+ kept 10) (fx- kept 3))))\n"
+       "         (r2 (cond ((fx< base 0) -1) ((fx= base 0) 0) (t (fx+ kept 23)))))\n"
+       "    (fx+ kept (fx+ r1 r2))))\n"
+       "(def main () !io\n"
+       "  (let* ((r-all (call-all 17))\n"
+       "         (r-seq (seq-temps 10))\n"
+       "         (r-loop (nested-loops 0 12 10 0))\n"
+       "         (r-clo (closure-sum 20 0))\n"
+       "         (r-gc (gc-alloc-loop 0 800 0))\n"
+       "         (r-simd (simd-sum 64))\n"
+       "         (r-br (branch-shadow 42)))\n"
+       "    (print (list r-all r-seq r-loop r-clo r-gc r-simd r-br))))\n"))
+
+;; WASI runner script for Node v24 and Bun 1.3.
+(def- p5w-wasi-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const buf = fs.readFileSync(process.argv[2]);\n"
+       "if (!WebAssembly.validate(buf)) { console.error('invalid wasm'); process.exit(1); }\n"
+       "let mem = null, out = '';\n"
+       "const imports = {\n"
+       "  wasi_snapshot_preview1: {\n"
+       "    fd_write(fd, iovs, n, nwritten) {\n"
+       "      const dv = new DataView(mem.buffer);\n"
+       "      let total = 0;\n"
+       "      for (let i = 0; i < n; i++) {\n"
+       "        const p = dv.getUint32(iovs + i * 8, true);\n"
+       "        const l = dv.getUint32(iovs + i * 8 + 4, true);\n"
+       "        out += Buffer.from(mem.buffer, p, l).toString('utf8');\n"
+       "        total += l;\n"
+       "      }\n"
+       "      dv.setUint32(nwritten, total, true);\n"
+       "      return 0;\n"
+       "    },\n"
+       "    fd_read() { return 0; },\n"
+       "    clock_time_get(id, prec, outp) {\n"
+       "      new DataView(mem.buffer).setBigUint64(outp, 0n, true);\n"
+       "      return 0;\n"
+       "    },\n"
+       "    proc_exit(code) { process.exit(code); }\n"
+       "  }\n"
+       "};\n"
+       "(async () => {\n"
+       "  const { instance } = await WebAssembly.instantiate(buf, imports);\n"
+       "  mem = instance.exports.memory;\n"
+       "  instance.exports._start();\n"
+       "  process.stdout.write(out);\n"
+       "})().catch(e => { console.error(e); process.exit(1); });\n"))
+
+;; Node inspection script checking 0 B Code-section drift with `-g`, zero uncompacted patterns, and local coloring.
+(def- p5w-inspect-js () -> str
+  (cat "const fs = require('fs');\n"
+       "function parseCode(path) {\n"
+       "  const b = fs.readFileSync(path);\n"
+       "  let p = 8;\n"
+       "  function uleb() { let v=0, s=0; while(true){ const x=b[p++]; v|=(x&127)<<s; if(!(x&128)) return v; s+=7; } }\n"
+       "  function sleb() { let v=0, s=0; while(true){ const x=b[p++]; v|=(x&127)<<s; s+=7; if(!(x&128)) return (x&64)?(v|(-1<<s)):v; } }\n"
+       "  let codeBuf = null, maxLocals = 0, totalLocals = 0, badPats = 0;\n"
+       "  while (p < b.length) {\n"
+       "    const id = b[p++], sz = uleb(), end = p + sz;\n"
+       "    if (id === 10) {\n"
+       "      codeBuf = b.subarray(p, end);\n"
+       "      const cnt = uleb();\n"
+       "      for (let i = 0; i < cnt; i++) {\n"
+       "        const fsz = uleb(), fend = p + fsz;\n"
+       "        const nruns = uleb();\n"
+       "        let fl = 0;\n"
+       "        for (let r = 0; r < nruns; r++) { fl += uleb(); p++; }\n"
+       "        totalLocals += fl;\n"
+       "        if (fl > maxLocals) maxLocals = fl;\n"
+       "        let prevOp = -1, prevArg = -1;\n"
+       "        while (p < fend) {\n"
+       "          const op = b[p++];\n"
+       "          let arg = -1;\n"
+       "          if (op===2||op===3||op===4||op===6) sleb();\n"
+       "          else if (op===7||op===8||op===9||op===12||op===13||op===16||op===18||op===210) arg=uleb();\n"
+       "          else if (op===14) { const n=uleb(); for(let k=0;k<=n;k++) uleb(); }\n"
+       "          else if (op===17||op===19) { uleb(); uleb(); }\n"
+       "          else if (op>=32&&op<=38) arg=uleb();\n"
+       "          else if (op>=40&&op<=62) { uleb(); uleb(); }\n"
+       "          else if (op===63||op===64) p++;\n"
+       "          else if (op===65||op===66) arg=sleb();\n"
+       "          else if (op===67) p+=4;\n"
+       "          else if (op===68) p+=8;\n"
+       "          else if (op===208) p++;\n"
+       "          else if (op===252) { const sub=uleb(); if(sub===8||sub===10){uleb();uleb();} else if(sub===9||sub===11) uleb(); }\n"
+       "          else if (op===253) { const sub=uleb(); if(sub<=11||sub===92||sub===93){uleb();uleb();} else if(sub===12||sub===13) p+=16; else if(sub>=21&&sub<=34) p++; else if(sub>=84&&sub<=91){uleb();uleb();p++;} }\n"
+       "          if (op === 1) badPats++;\n"
+       "          if (prevOp === 65 && prevArg === 0 && op === 70) badPats++;\n"
+       "          if (prevOp === 66 && prevArg === 0 && op === 81) badPats++;\n"
+       "          if (prevOp === 33 && op === 32 && prevArg === arg) badPats++;\n"
+       "          prevOp = op; prevArg = arg;\n"
+       "        }\n"
+       "      }\n"
+       "    }\n"
+       "    p = end;\n"
+       "  }\n"
+       "  return { codeBuf, maxLocals, totalLocals, badPats };\n"
+       "}\n"
+       "const plain = parseCode(process.argv[2]);\n"
+       "const dbg = parseCode(process.argv[3]);\n"
+       "if (Buffer.compare(plain.codeBuf, dbg.codeBuf) !== 0) {\n"
+       "  console.error('code section drift:', plain.codeBuf.length, 'vs', dbg.codeBuf.length);\n"
+       "  process.exit(1);\n"
+       "}\n"
+       "if (plain.badPats !== 0) {\n"
+       "  console.error('remaining uncompacted patterns:', plain.badPats);\n"
+       "  process.exit(1);\n"
+       "}\n"
+       "if (plain.maxLocals >= 160) {\n"
+       "  console.error('expected colored maxLocals < 160, got', plain.maxLocals);\n"
+       "  process.exit(1);\n"
+       "}\n"
+       "console.log('INSPECT OK maxLocals=' + plain.maxLocals + ' totalLocals=' + plain.totalLocals + ' codeBytes=' + plain.codeBuf.length);\n"))
+
+;; Compile `src` to `out` with `ALIEN_PAR_WORKERS=<w>` and extra CLI flags `flags`.
+(def- p5w-compile ((alien str) (src str) (out str) (workers str) (flags (list str))) -> i64 !exec
+  (let* ((base (list "env" (cat "ALIEN_PAR_WORKERS=" workers) alien "--file" src "--target" "wasm32-wasi"
+                 "--no-macro-cache" "--out-obj" out))
+         (argv (append base flags)))
+    (progn
+      (p5w-exec-ok (cat "compile " out " w=" workers) argv)
+      0)))
+
+;; Run compiled WASI module under `rt-bin` and verify stdout matches `expected`.
+(def- p5w-run-check ((label str) (rt-bin str) (runner str) (wasm str) (expected str)) -> i64 !exec
+  (let ((got (p5w-trim (p5w-exec-ok label (list rt-bin runner wasm)))))
+    (if (equal got expected)
+      0
+      (error (cat "p5_wasm_par_size_test: " label " output mismatch: expected '" expected "', got '" got "'")))))
+
+;; Run all Phase 5 Track 3 determinism, soundness, coloring, peephole, and DWARF checks.
+(def- p5w-run-all ((tmp str) (alien str) (node str) (bun str) (dwdump str)) -> i64 (!io !fs !exec)
+  (let* ((src-full (cat tmp "/stress_full.aln"))
+         (src-emb (cat tmp "/stress_emb.aln"))
+         (runner (cat tmp "/run_wasi.js"))
+         (inspect (cat tmp "/inspect.js"))
+         (o1-w1 (cat tmp "/o1_w1.wasm"))
+         (o1-w4 (cat tmp "/o1_w4.wasm"))
+         (o1-g-w1 (cat tmp "/o1_g_w1.wasm"))
+         (o1-g-w4 (cat tmp "/o1_g_w4.wasm"))
+         (o2-w1 (cat tmp "/o2_w1.wasm"))
+         (o2-w4 (cat tmp "/o2_w4.wasm"))
+         (o2-g-w4 (cat tmp "/o2_g_w4.wasm"))
+         (cmp-w1 (cat tmp "/cmp_w1.wasm"))
+         (cmp-w4 (cat tmp "/cmp_w4.wasm"))
+         (emb-w1 (cat tmp "/emb_w1.wasm"))
+         (emb-w4 (cat tmp "/emb_w4.wasm"))
+         (gc-w4 (cat tmp "/gc_w4.wasm")))
+    (write-file src-full (p5w-stress-src t))
+    (write-file src-emb (p5w-stress-src nil))
+    (write-file runner (p5w-wasi-js))
+    (write-file inspect (p5w-inspect-js))
+    ;; 1. Determinism: 1 worker vs 4 workers across -O1, -O1 -g, -O2, --wasm-compact, --wasm-embedded
+    (p5w-compile alien src-full o1-w1 "1" (list "-O1"))
+    (p5w-compile alien src-full o1-w4 "4" (list "-O1"))
+    (p5w-assert-same-sha "-O1 w1 vs w4" o1-w1 o1-w4)
+    (p5w-compile alien src-full o1-g-w1 "1" (list "-O1" "-g"))
+    (p5w-compile alien src-full o1-g-w4 "4" (list "-O1" "-g"))
+    (p5w-assert-same-sha "-O1 -g w1 vs w4" o1-g-w1 o1-g-w4)
+    (p5w-compile alien src-full o2-w1 "1" (list "-O2"))
+    (p5w-compile alien src-full o2-w4 "4" (list "-O2"))
+    (p5w-assert-same-sha "-O2 w1 vs w4" o2-w1 o2-w4)
+    (p5w-compile alien src-full o2-g-w4 "4" (list "-O2" "-g"))
+    (p5w-compile alien src-full cmp-w1 "1" (list "-O1" "--wasm-compact"))
+    (p5w-compile alien src-full cmp-w4 "4" (list "-O1" "--wasm-compact"))
+    (p5w-assert-same-sha "--wasm-compact w1 vs w4" cmp-w1 cmp-w4)
+    (p5w-compile alien src-emb emb-w1 "1" (list "-O1" "--wasm-embedded"))
+    (p5w-compile alien src-emb emb-w4 "4" (list "-O1" "--wasm-embedded"))
+    (p5w-assert-same-sha "--wasm-embedded w1 vs w4" emb-w1 emb-w4)
+    (p5w-compile alien src-full gc-w4 "4" (list "-O1" "--gc-size" "65536"))
+    ;; 2. Live execution soundness on Node v24 and Bun 1.3
+    (let ((expected (p5w-trim (p5w-exec-ok "node baseline -O1" (list node runner o1-w4)))))
+      (p5w-run-check "node -O1 -g" node runner o1-g-w4 expected)
+      (p5w-run-check "node -O2" node runner o2-w4 expected)
+      (p5w-run-check "node -O2 -g" node runner o2-g-w4 expected)
+      (p5w-run-check "node --wasm-compact" node runner cmp-w4 expected)
+      (p5w-run-check "node --wasm-embedded" node runner emb-w4 expected)
+      (p5w-run-check "node --gc-size 65536" node runner gc-w4 expected)
+      (if (> (len bun) 0)
+        (progn
+          (p5w-run-check "bun -O1" bun runner o1-w4 expected)
+          (p5w-run-check "bun -O2" bun runner o2-w4 expected)
+          (p5w-run-check "bun --wasm-compact" bun runner cmp-w4 expected)
+          (p5w-run-check "bun --wasm-embedded" bun runner emb-w4 expected)
+          (p5w-run-check "bun --gc-size 65536" bun runner gc-w4 expected))
+        (print "[SKIP] p5_wasm_par_size_test: bun not found"))
+      ;; 3. Bytecode inspection: 0 B Code-section drift with -g, 0 uncompacted patterns, colored locals < 160
+      (p5w-exec-ok "inspect -O1" (list node inspect o1-w4 o1-g-w4))
+      (p5w-exec-ok "inspect -O2" (list node inspect o2-w4 o2-g-w4))
+      ;; 4. DWARF verification
+      (if (> (len dwdump) 0)
+        (let ((v1 (p5w-exec-ok "llvm-dwarfdump -O1 -g" (list dwdump "--verify" o1-g-w4)))
+              (v2 (p5w-exec-ok "llvm-dwarfdump -O2 -g" (list dwdump "--verify" o2-g-w4))))
+          (if (and (>= (string-find v1 "No errors." 0) 0) (>= (string-find v2 "No errors." 0) 0))
+            0
+            (error "p5_wasm_par_size_test: llvm-dwarfdump --verify did not report No errors.")))
+        (print "[SKIP] p5_wasm_par_size_test: llvm-dwarfdump not found"))
+      0)))
+
+;; Entrypoint creating an isolated temp dir, running all checks, and cleaning up.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((node (p5w-find-bin "node"))
+        (bun (p5w-find-bin "bun"))
+        (dwdump (p5w-find-bin "llvm-dwarfdump")))
+    (if (= (len node) 0)
+      (progn (print "[SKIP] p5_wasm_par_size_test: node not found") 0)
+      (let* ((tmp (p5w-trim (p5w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/p5-wasm-par-size.XXXXXX"))))
+             (rc (p5w-run-all tmp "./build/alien" node bun dwdump)))
+        (sys-exec (list "rm" "-rf" tmp) "")
+        (print "p5_wasm_par_size_test: ALL PASS")
+        rc))))

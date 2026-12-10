@@ -2763,6 +2763,7 @@ pub fn xrt_mt_ml_jobs(cfg: Val) -> Val {
         xrt_cmd_job("p2b-wasm-diet-speed", "", xrt_aln_script(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", None), env, wd, 120),
         xrt_cmd_job("p3-wasm-cfg-loop", "", xrt_aln_script(repo, "tests/multi_target/p3_wasm_cfg_loop_test.aln", None), env, wd, 120),
         xrt_cmd_job("p4-wasm-quotes-dwarf", "", xrt_aln_script(repo, "tests/multi_target/p4_wasm_quotes_dwarf_test.aln", None), env, wd, 120),
+        xrt_cmd_job("p5-wasm-par-size", "", xrt_aln_script(repo, "tests/multi_target/p5_wasm_par_size_test.aln", None), env, wd, 120),
         xrt_cmd_job("wasm32-rt-diet", "", xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", None), env, wd, 180),
         xrt_cmd_job("wasm32-simd-2x128", "", xrt_aln_script(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", None), env, wd, 300),
         xrt_cmd_job("native-elf-diet", "", xrt_aln_script(repo, "tests/multi_target/native_elf_diet_test.aln", None), env, wd, 180),
