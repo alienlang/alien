@@ -185,8 +185,97 @@
     (need (is-err? slim-bad-trail-ff) "slim bundler validates raw untrimmed suffix after auto-boot guard")
     (need (and (s/contains min-css "width:1 px") (s/contains min-css "url(/img/foo\\)/*keep*/c.svg)")
                (s/contains min-css "calc(100% - 8px)") (not (s/contains min-css "comment"))
-               (equal (wb/minify-css ":root { --payload: {a;}; }") ":root{--payload:{a;};}\n"))
-          "minify-css preserves 1/**/px token separation, escaped url(...), calc() spacing & custom-property {a;} semicolons")
+               (equal (wb/minify-css ":root { --payload: {a;}; }") ":root{--payload:{a;};}\n")
+               (equal (wb/minify-css ".foo\\{ .bar { color: red; }") ".foo\\{ .bar{color:red;}\n"))
+          "minify-css preserves 1/**/px token separation, escaped url(...), calc() spacing, custom-property {a;} & escaped-brace descendant combinator")
+    ;; Wave 23C audit regressions: regex after binary division, U+2028 inside /* */ ASI,
+    ;; nested/destructured param shadow, multiline static import & template-literal import data.
+    (let* ((div-re (wb/minify-glue-js "const ok = 8 / /[//]/.test(\"/\");\n"))
+           (u2028-cmt (wb/minify-glue-js (cat "function f(){return/*" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168) "*/ 1;}\n")))
+           (destr-proto (cat "export const N = 7;\nexport function f(x = 0 /* ) */, [N] = [2]) { return N; }\n"))
+           (destr-out (wb/bundle-core-js-sources destr-proto
+                        "import * as AM from \"./am_web_protocol.mjs\";\nexport function g() { return AM.f(); }\n"
+                        "export class TextMeasurer {}\n"
+                        "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n"
+                        "export function G() {}\n"
+                        "export function R() {}\n"
+                        "export class AlienWebHost {}\nexport async function boot() {}\n"))
+           (rw-data (wb/rewrite-core-imports
+                      (cat "import {\n  AlienWebHost\n} from \"./am_web_host.mjs\";\n"
+                           "import from, { TextMeasurer } from \"./am_web_measure.mjs\";\n"
+                           "import { \"./am_web_host.mjs\" as h1 } from \"./other.mjs\";\n"
+                           "import { \"host\" as h2 } from \"./am_web_host.mjs\";\n"
+                           "const x = 1\rimport { scanFlatJson } from './am_web_native.mjs';\n"
+                           "const z = 3" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)
+                           "import { installStandardServices } from \"./am_web_native.mjs\";\n"
+                           "const z2 = 4" (bytes-byte 226) (bytes-byte 128) (bytes-byte 169)
+                           "import { TextMeasurer as TM2 } from \"./am_web_measure.mjs\";\n"
+                           "let n = 0; n++\nimport \"./am_web_native.mjs\";\n"
+                           "let m = 4; m++\n/ 2; import { AlienWebHost as H4 } from \"./am_web_host.mjs\";\n"
+                           "const q = {}\n/ 2; import { AlienWebHost as H5 } from \"./am_web_host.mjs\";\n"
+                           "if (true) {}\n/[/*]/.test(\"*\");\nimport { AlienWebHost as H6 } from \"./am_web_host.mjs\";\n"
+                           "const o = { k: c ? 1 : 2 };\nlabel: {} /[/*]/.test(\"*\");\nimport { AlienWebHost as H7 } from \"./am_web_host.mjs\";\n"
+                           "const nc = a ?? b; const nc2 = c?.5 : 1;\nouter: {}\n/[/*]/.test(s);\nimport { AlienWebHost as H10 } from \"./am_web_host.mjs\";\n"
+                           "switch (k) { case 1: v = a ?? b; break; case 2: {}\n/[/*]/.test(s); }\n"
+                           "const ar = () => {\n}\n/[\"/*]/.test(s);\nimport { AlienWebHost as H9 } from \"./am_web_host.mjs\";\n"
+                           "const isUrl = s => /^https?:\\/\\//.test(s);\nconst isRe2 = s =>\n/'\\//.test(s);\n"
+                           "const rd = /a/ / 2; const rm = /a/ * 2;\n"
+                           "const qf = function({a}) {} / 2;\nimport { AlienWebHost as H8 } from \"./am_web_host.mjs\";\n"
+                           "export { TextMeasurer as TM3 } from \"./am_web_measure.mjs\";\n"
+                           "export * as nsHost from \"./am_web_host.mjs\";\n"
+                           "export const keepStr = \"./am_web_host.mjs\";\n"
+                           "class C { x;\nimport\n\"./am_web_host.mjs\"() {} }\n"
+                           "// cmt" (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)
+                           "import \"./am_web_host.mjs\";\n"
+                           "import" (bytes-byte 194) (bytes-byte 160) "{ AlienWebHost as H3 } from \"./am_web_host.mjs\";\n"
+                           "const y = 2/*\n*/import { AlienWebNativeRegistry } from './am_web_native.mjs';\n"
+                           "const path = \"./am_web_host.mjs\";\n"
+                           "const settings = { import: \"./am_web_host.mjs\" };\n"
+                           "const obj = { import: 0 };\nobj.\nimport\n\"./am_web_host.mjs\";\n"
+                           "const " (bytes-byte 207) (bytes-byte 128) "import = 0;\n"
+                           (bytes-byte 207) (bytes-byte 128) "import\n\"./am_web_host.mjs\";\n"
+                           "const import" (bytes-byte 207) (bytes-byte 128) " = 0;\n"
+                           "import" (bytes-byte 207) (bytes-byte 128) "\n\"./am_web_host.mjs\";\n"
+                           "const tmpl = `\nimport { AlienWebHost } from \"./am_web_host.mjs\";\n`;\n"))))
+      (need (s/contains div-re "const ok=8/ /[//]/.test(\"/\");")
+            (cat "minify-glue-js must keep regex after binary /: got " div-re))
+      (need (s/contains u2028-cmt "return\n1;")
+            (cat "minify-glue-js must treat U+2028 in /* */ as ASI newline: got " u2028-cmt))
+      (need (s/contains destr-out "function f(x=0 ,[N]=[2]){return N;}")
+            (cat "commented/destructured param [N] must disable bare constant folding of N: got " destr-out))
+      (need (and (s/contains rw-data "import{AlienWebHost}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import from,{TextMeasurer} from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{\"./am_web_host.mjs\" as h1}from \"./other.mjs\";")
+                 (s/contains rw-data "import{\"host\" as h2}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{scanFlatJson}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{installStandardServices}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "import{TextMeasurer as TM2}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "n++\nimport \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "m++\n/2;import{AlienWebHost as H4}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const q={}\n/2;import{AlienWebHost as H5}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "if(true){}\n/[/*]/.test(\"*\");import{AlienWebHost as H6}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const o={k:c?1:2};label:{}/[/*]/.test(\"*\");import{AlienWebHost as H7}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const nc=a??b;const nc2=c?.5:1;outer:{}\n/[/*]/.test(s);import{AlienWebHost as H10}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "switch(k){case 1:v=a??b;break;case 2:{}\n/[/*]/.test(s);}")
+                 (s/contains rw-data "const ar=()=>{}\n/[\"/*]/.test(s);import{AlienWebHost as H9}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const isUrl=s=>/^https?:\\/\\//.test(s);")
+                 (s/contains rw-data "const isRe2=s=>\n/'\\//.test(s);")
+                 (s/contains rw-data "const rd=/a/ /2;const rm=/a/ *2;")
+                 (s/contains rw-data "const qf=function({a}){}/2;import{AlienWebHost as H8}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export{TextMeasurer as TM3}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export*as nsHost from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "export const keepStr=\"./am_web_host.mjs\";")
+                 (s/contains rw-data "class C{x;import\n\"./am_web_host.mjs\"(){}}")
+                 (s/contains rw-data "import \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data (cat "import" (bytes-byte 194) (bytes-byte 160) "{AlienWebHost as H3}from \"./alien_touch_web.mjs\";"))
+                 (s/contains rw-data "import{AlienWebNativeRegistry}from \"./alien_touch_web.mjs\";")
+                 (s/contains rw-data "const path=\"./am_web_host.mjs\";")
+                 (s/contains rw-data "const settings={import:\"./am_web_host.mjs\"};")
+                 (s/contains rw-data "obj.\nimport\n\"./am_web_host.mjs\";")
+                 (s/contains rw-data (cat (bytes-byte 207) (bytes-byte 128) "import\n\"./am_web_host.mjs\";"))
+                 (s/contains rw-data (cat "import" (bytes-byte 207) (bytes-byte 128) "\n\"./am_web_host.mjs\";"))
+                 (s/contains rw-data "const tmpl=`\nimport { AlienWebHost } from \"./am_web_host.mjs\";\n`;"))
+            (cat "rewrite-core-imports must rewrite static imports (incl. ES2022 string names, from-binding, CR/U+2028/U+2029/NBSP/comment ASI) while preserving data & Unicode idents: got " rw-data)))
     (need (and (s/contains rw-app "\"./alien_touch_web.mjs\"")
                (not (s/contains rw-app "am_web_host.mjs"))
                (not (s/contains rw-app "am_web_measure.mjs")))
