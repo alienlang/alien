@@ -898,6 +898,15 @@
                    "  const char *q1=\"WAIT_FLUSH 0\\nPTR 650 200 1 1 50\\nWAIT_FLUSH 2\\n\";\n"
                    "  if(write(fd,q1,strlen(q1))!=(ssize_t)strlen(q1))return 3;\n"
                    "  if(rd_until(fd,\"(ok flush 2 2 4252810266012233)\")!=0)return 4;\n"
+                   "  /* Disconnect mid-wait (WAIT_FLUSH 999999) and verify a fresh client is NOT wedged, plus >8KiB single overlong line yields one error. */\n"
+                   "  if(write(fd,\"WAIT_FLUSH 999999\\n\",18)!=18)return 10;\n"
+                   "  usleep(30000); close(fd);\n"
+                   "  fd=socket(AF_UNIX,SOCK_STREAM,0);\n"
+                   "  for(int i=0;i<100;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(10000);}\n"
+                   "  char big[9002]; memset(big,'A',9000); big[9000]='\\n'; big[9001]=0;\n"
+                   "  if(write(fd,big,9001)!=9001)return 11;\n"
+                   "  if(write(fd,\"STATUS\\n\",7)!=7)return 12;\n"
+                   "  if(rd_until(fd,\"(ok status\")!=0)return 13;\n"
                    "  kill(vp, SIGUSR1);\n"
                    "  const char *q2=\"SAK\\nWAIT_LOCK 1\\n\";\n"
                    "  if(write(fd,q2,strlen(q2))!=(ssize_t)strlen(q2))return 5;\n"
@@ -915,6 +924,8 @@
     (and pre-ok
          (fx= (at run 0) 0)
          (has-sub (at run 1) "(ok flush 2 2 4252810266012233)")
+         (has-sub (at run 1) "(err line_too_long)\n(ok status")
+         (not (has-sub (at run 1) "(err line_too_long)\n(err line_too_long)"))
          (has-sub (at run 1) "(accepted sak 1)")
          (has-sub (at run 1) "(ok locked 1 640742966430645)")
          (has-sub (at run 1) "(ok quit)")
@@ -1110,6 +1121,51 @@
          (not (sh/exists-p (cat snaps "/x.ppm")))
          (not (has-sub (at rls 1) ".tmp.")))))
 
+;; Regression: delayed WAIT_SNAP_POST_LOAD arriving after writer entered post-load stall must not hang.
+(def- test-delayed-post-load-wait ((work str)) -> bool (!fs-ro !fs !exec)
+  (let* ((sdir (cat work "/sock_dpl"))
+         (snaps (cat work "/snaps_dpl"))
+         (sock (cat sdir "/dpl.sock"))
+         (csrc (cat work "/dpl_cli.c"))
+         (cexe (cat work "/dpl_cli"))
+         (_ (progn (sh/mkdir-p sdir) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" sdir) "")
+                   (sh/mkdir-p snaps) (sh/exec-timeout 10 nil (list "chmod" "0700" "--" snaps) "")))
+         (_ (write-file csrc
+              (cat "#define _GNU_SOURCE\n#include <poll.h>\n#include <stdio.h>\n#include <string.h>\n"
+                   "#include <sys/socket.h>\n#include <sys/un.h>\n#include <sys/wait.h>\n#include <unistd.h>\n"
+                   "static int rd_until(int fd, const char *want){\n"
+                   "  char b[4096]; size_t n=0; b[0]=0;\n"
+                   "  while(n<sizeof(b)-1){struct pollfd p={fd,POLLIN,0}; if(poll(&p,1,1500)<=0)break;\n"
+                   "    ssize_t r=read(fd,b+n,sizeof(b)-1-n); if(r<=0)break; n+=(size_t)r; b[n]=0;\n"
+                   "    if(strstr(b,want))return 0;}\n"
+                   "  return -1;\n}\n"
+                   "int main(int c, char **v){\n"
+                   "  if(c<5)return 2;\n"
+                   "  pid_t vp=fork(); if(vp==0){execl(v[1],v[1],\"--kernel\",v[2],\"--scenario\",\"i\",\"--interactive-sock\",v[3],\"--snap-dir\",v[4],\"--timeout\",\"10\",NULL); _exit(99);}\n"
+                   "  int fd=socket(AF_UNIX,SOCK_STREAM,0); struct sockaddr_un a; memset(&a,0,sizeof a); a.sun_family=AF_UNIX;\n"
+                   "  snprintf(a.sun_path,sizeof a.sun_path,\"%s\",v[3]);\n"
+                   "  for(int i=0;i<150;++i){if(connect(fd,(struct sockaddr*)&a,sizeof a)==0)break; usleep(20000);}\n"
+                   "  const char *q1=\"WAIT_FLUSH 0\\nSTALL_SNAP post_load 300\\nSNAP y.ppm\\n\";\n"
+                   "  if(write(fd,q1,strlen(q1))!=(ssize_t)strlen(q1))return 3;\n"
+                   "  if(rd_until(fd,\"(ok stalled)\")!=0)return 4;\n"
+                   "  usleep(120000);\n"
+                   "  if(write(fd,\"WAIT_SNAP_POST_LOAD\\n\",20)!=20)return 5;\n"
+                   "  if(rd_until(fd,\"(ok snap_post_load)\")!=0)return 6;\n"
+                   "  const char *q2=\"SAK\\nWAIT_LOCK 1\\nWAIT_SNAP\\n\";\n"
+                   "  if(write(fd,q2,strlen(q2))!=(ssize_t)strlen(q2))return 7;\n"
+                   "  if(rd_until(fd,\"(err snap_aborted_by_sak)\")!=0)return 8;\n"
+                   "  if(write(fd,\"QUIT\\n\",5)!=5)return 9;\n"
+                   "  if(rd_until(fd,\"(ok quit)\")!=0)return 10;\n"
+                   "  close(fd); int st=0; waitpid(vp,&st,0);\n"
+                   "  return (WIFEXITED(st)&&WEXITSTATUS(st)==0)?0:11;\n}\n")))
+         (rc (sh/exec-timeout 30 nil (list "cc" "-O2" "-std=c11" csrc "-o" cexe) ""))
+         (rr (if (fx= (at rc 0) 0)
+               (sh/exec-timeout 20 nil
+                 (list cexe (cat work "/desktop_hw_vmm") (cat work "/desktop_hw_guest.elf") sock snaps) "")
+               rc)))
+    (and (fx= (at rr 0) 0)
+         (not (sh/exists-p (cat snaps "/y.ppm"))))))
+
 ;; Group 14: Off-loop SNAP security (lock-gap refusal, EEXIST no-replace, bad names/FIFO, post-load barrier ack,
 ;; zero leftover .tmp.* files, prior snapshot byte preservation, & SAK preemption during stalled WAIT_SNAP).
 (def- test-group14-snap-security ((work str)) -> sym (!io !fs-ro !fs !exec)
@@ -1142,6 +1198,7 @@
          (good2-raw (if (sh/file-p good2-p) (read-file good2-p) ""))
          (rls (sh/exec-timeout 10 nil (list "ls" "-A" "--" sdir) ""))
          (ws-ok (test-sak-during-wait-snap work))
+         (dpl-ok (test-delayed-post-load-wait work))
          (ok (and (fx= (at r 0) 0)
                   (has-sub out "(err bad_snap_name)")
                   (has-sub out "(ok snap good.ppm 0)")
@@ -1160,7 +1217,7 @@
                   (not (sh/exists-p (cat sdir "/during_lock.ppm")))
                   (not (sh/exists-p (cat sdir "/s_pre.ppm")))
                   (not (sh/exists-p (cat sdir "/s_post.ppm")))
-                  ws-ok)))
+                  ws-ok dpl-ok)))
     (report ok "Group 14 (Off-Loop SNAP Security): lock-gap, EEXIST, post-load ack, 0 .tmp, & SAK-during-WAIT_SNAP"
             (if ok "bad_names=REJ fifo=EEXIST eexist=OK post_load_hits=1 tmp=0 sak_during_wait_snap=OK good=3072016B"
               (cat "rc=" (str (at r 0)) " good_sz=" (str (len good-raw)) " ws_ok=" (str ws-ok) " out=" (s/trim out))))))
