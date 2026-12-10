@@ -279,6 +279,14 @@
       (list (cat "  and.b64 %rd38, " preg ", " (str mask) ";")
             (cat "  setp.ne.u64 %p1, %rd38, 0; and.pred %p1, %p1, " pred "; or.pred %p0, %p0, %p1;"))))
 
+  ;; Check non-null pointer unconditionally (folded into %p0 to avoid extra trap blocks on sm_90+).
+  (def- chk-nonnull ((preg str)) -> (list str)
+    (list (cat "  setp.eq.u64 %p1, " preg ", 0; or.pred %p0, %p0, %p1;")))
+
+  ;; Check conditional non-null pointer when pred is true (folded into %p0).
+  (def- chk-nonnull-cond ((pred str) (preg str)) -> (list str)
+    (list (cat "  setp.eq.u64 %p1, " preg ", 0; and.pred %p1, %p1, " pred "; or.pred %p0, %p0, %p1;")))
+
   ;; Load 1 scalar element of dt at addr -> f32 dst.
   (def- ld-scal-f32 ((dt sym) (addr str) (dst str)) -> (list str)
     (cond
@@ -340,74 +348,72 @@
   ;; Compute gated activation forward: y = act(g) * u -> overwrites g reg with y!
   (def- emit-act-fwd-1 ((tag str) (fg str) (fu str)) -> (list str)
     (list
-      (cat "  @!%p10 bra L_AF_G_" tag ";")
-      ;; SwiGLU: sig = 1 / (1 + exp(-clamp(g, -88, 88))), y = (g * sig) * u
-      (cat "  neg.f32 %f30, " fg "; min.f32 %f30, %f30, 0f42b00000; max.f32 %f30, %f30, 0fc2b00000;")
-      "  mul.rn.f32 %f30, %f30, 0f3fb8aa3b; ex2.approx.f32 %f30, %f30;"
-      "  add.rn.f32 %f30, %f30, 0f3f800000; div.rn.f32 %f30, 0f3f800000, %f30;"
-      (cat "  mul.rn.f32 %f30, " fg ", %f30; mul.rn.f32 " fg ", %f30, " fu ";")
-      (cat "  bra L_AF_D_" tag ";")
-      (cat "L_AF_G_" tag ":")
-      (cat "  @!%p11 bra L_AF_R_" tag ";")
-      ;; GEGLU (tanh approx): clamp g to [-12, 12] for a (where tanh(a)=+/-1 exact in f32!) to prevent g^3 Inf!
-      (cat "  abs.f32 %f34, " fg "; min.f32 %f34, %f34, 0f41400000; copysign.f32 %f34, " fg ", %f34;")
-      "  mul.rn.f32 %f30, %f34, %f34; mul.rn.f32 %f30, %f30, %f34;"
-      "  fma.rn.f32 %f30, %f30, 0f3d372713, %f34; mul.rn.f32 %f30, %f30, 0f3f4c422a;"
-      "  abs.f32 %f31, %f30; mul.rn.f32 %f31, %f31, 0fc0000000; max.f32 %f31, %f31, 0fc2b00000;"
-      "  mul.rn.f32 %f31, %f31, 0f3fb8aa3b; ex2.approx.f32 %f31, %f31;"
-      "  sub.rn.f32 %f32, 0f3f800000, %f31; add.rn.f32 %f33, 0f3f800000, %f31; div.rn.f32 %f32, %f32, %f33;"
-      "  copysign.f32 %f32, %f30, %f32;"
-      (cat "  add.rn.f32 %f32, %f32, 0f3f800000; mul.rn.f32 %f32, %f32, 0f3f000000; mul.rn.f32 %f32, %f32, " fg ";")
-      (cat "  mul.rn.f32 " fg ", %f32, " fu ";")
-      (cat "  bra L_AF_D_" tag ";")
-      (cat "L_AF_R_" tag ":")
-      ;; ReGLU: y = (g > 0 ? g : 0) * u (NaN-propagating if g is NaN!)
-      (cat "  setp.gt.f32 %p16, " fg ", 0f00000000; setp.neu.f32 %p17, " fg ", " fg "; or.pred %p16, %p16, %p17;")
-      (cat "  selp.f32 %f30, " fg ", 0f00000000, %p16; mul.rn.f32 " fg ", %f30, " fu ";")
-      (cat "L_AF_D_" tag ":")))
+      (cat
+        "  @!%p10 bra L_AF_G_" tag ";\n"
+        "  neg.f32 %f30, " fg "; min.f32 %f30, %f30, 0f42b00000; max.f32 %f30, %f30, 0fc2b00000;\n"
+        "  mul.rn.f32 %f30, %f30, 0f3fb8aa3b; ex2.approx.f32 %f30, %f30;\n"
+        "  add.rn.f32 %f30, %f30, 0f3f800000; div.rn.f32 %f30, 0f3f800000, %f30;\n"
+        "  mul.rn.f32 %f30, " fg ", %f30; setp.lt.f32 %p16, " fg ", 0fc2b00000; selp.f32 %f30, 0f00000000, %f30, %p16;\n"
+        "  mul.rn.f32 " fg ", %f30, " fu ";\n"
+        "  bra L_AF_D_" tag ";\n"
+        "L_AF_G_" tag ":\n"
+        "  @!%p11 bra L_AF_R_" tag ";\n"
+        "  abs.f32 %f34, " fg "; min.f32 %f34, %f34, 0f41400000; copysign.f32 %f34, " fg ", %f34;\n"
+        "  mul.rn.f32 %f30, %f34, %f34; mul.rn.f32 %f30, %f30, %f34;\n"
+        "  fma.rn.f32 %f30, %f30, 0f3d372713, %f34; mul.rn.f32 %f30, %f30, 0f3f4c422a;\n"
+        "  abs.f32 %f31, %f30; mul.rn.f32 %f31, %f31, 0fc0000000; max.f32 %f31, %f31, 0fc2b00000;\n"
+        "  mul.rn.f32 %f31, %f31, 0f3fb8aa3b; ex2.approx.f32 %f31, %f31;\n"
+        "  sub.rn.f32 %f32, 0f3f800000, %f31; add.rn.f32 %f33, 0f3f800000, %f31; div.rn.f32 %f32, %f32, %f33;\n"
+        "  copysign.f32 %f32, %f30, %f32;\n"
+        "  add.rn.f32 %f32, %f32, 0f3f800000; mul.rn.f32 %f32, %f32, 0f3f000000; mul.rn.f32 %f32, %f32, " fg ";\n"
+        "  mul.rn.f32 " fg ", %f32, " fu ";\n"
+        "  bra L_AF_D_" tag ";\n"
+        "L_AF_R_" tag ":\n"
+        "  setp.gt.f32 %p16, " fg ", 0f00000000; setp.neu.f32 %p17, " fg ", " fg "; or.pred %p16, %p16, %p17;\n"
+        "  selp.f32 %f30, " fg ", 0f00000000, %p16; mul.rn.f32 " fg ", %f30, " fu ";\n"
+        "L_AF_D_" tag ":")))
 
   ;; Compute gated activation backward: inputs (fg=g, fu=u, fdy=dy) -> overwrites fg=dg, fu=du!
   (def- emit-act-bwd-1 ((tag str) (fg str) (fu str) (fdy str)) -> (list str)
     (list
-      (cat "  @!%p10 bra L_AB_G_" tag ";")
-      ;; SwiGLU bwd: sig = sigmoid(g), act = g*sig, dact = sig*(1 + g*(1-sig))
-      (cat "  neg.f32 %f30, " fg "; min.f32 %f30, %f30, 0f42b00000; max.f32 %f30, %f30, 0fc2b00000;")
-      "  mul.rn.f32 %f30, %f30, 0f3fb8aa3b; ex2.approx.f32 %f30, %f30;"
-      "  add.rn.f32 %f30, %f30, 0f3f800000; div.rn.f32 %f30, 0f3f800000, %f30;"
-      (cat "  mul.rn.f32 %f31, " fg ", %f30;")
-      (cat "  sub.rn.f32 %f32, 0f3f800000, %f30; fma.rn.f32 %f32, " fg ", %f32, 0f3f800000; mul.rn.f32 %f32, %f30, %f32;")
-      (cat "  setp.lt.f32 %p16, " fg ", 0fc2a00000; selp.f32 %f32, 0f00000000, %f32, %p16;")
-      (cat "  mul.rn.f32 " fg ", " fdy ", " fu "; mul.rn.f32 " fg ", " fg ", %f32;")
-      (cat "  mul.rn.f32 " fu ", " fdy ", %f31;")
-      (cat "  bra L_AB_D_" tag ";")
-      (cat "L_AB_G_" tag ":")
-      (cat "  @!%p11 bra L_AB_R_" tag ";")
-      ;; GEGLU bwd: e = exp(-2|a|), t = copysign((1-e)/(1+e), a), sech2 = (|g|>12 ? 0 : 4e/(1+e)^2)
-      ;; Guarding |g| > 12 (where |a| > 67 and sech^2 < 1e-58) prevents g^3*exp(-88) overflow for huge |g|!
-      (cat "  abs.f32 %f37, " fg "; setp.gt.f32 %p16, %f37, 0f41400000;")
-      (cat "  min.f32 %f34, %f37, 0f41400000; copysign.f32 %f34, " fg ", %f34;")
-      "  mul.rn.f32 %f30, %f34, %f34; mul.rn.f32 %f31, %f30, %f34;"
-      "  fma.rn.f32 %f31, %f31, 0f3d372713, %f34; mul.rn.f32 %f31, %f31, 0f3f4c422a;"
-      "  abs.f32 %f32, %f31; mul.rn.f32 %f32, %f32, 0fc0000000; max.f32 %f32, %f32, 0fc2b00000;"
-      "  mul.rn.f32 %f32, %f32, 0f3fb8aa3b; ex2.approx.f32 %f32, %f32;"
-      "  sub.rn.f32 %f33, 0f3f800000, %f32; add.rn.f32 %f35, 0f3f800000, %f32; div.rn.f32 %f33, %f33, %f35;"
-      "  copysign.f32 %f33, %f31, %f33;"
-      "  add.rn.f32 %f36, %f33, 0f3f800000; mul.rn.f32 %f36, %f36, 0f3f000000;"
-      ;; act = 0.5*g*(1+t) using original g (exact even for |g|>12 where t=+/-1!)
-      (cat "  mul.rn.f32 %f37, " fg ", %f36;")
-      "  mul.rn.f32 %f35, %f35, %f35; mul.rn.f32 %f32, %f32, 0f40800000; div.rn.f32 %f32, %f32, %f35;"
-      "  fma.rn.f32 %f30, %f30, 0f3e095d4f, 0f3f800000; mul.rn.f32 %f30, %f30, 0f3f4c422a;"
-      "  mul.rn.f32 %f32, %f32, %f30; mul.rn.f32 %f32, %f32, %f34; mul.rn.f32 %f32, %f32, 0f3f000000;"
-      "  selp.f32 %f32, 0f00000000, %f32, %p16; add.rn.f32 %f32, %f32, %f36;"
-      (cat "  mul.rn.f32 " fg ", " fdy ", " fu "; mul.rn.f32 " fg ", " fg ", %f32;")
-      (cat "  mul.rn.f32 " fu ", " fdy ", %f37;")
-      (cat "  bra L_AB_D_" tag ";")
-      (cat "L_AB_R_" tag ":")
-      ;; ReGLU bwd: dg = (g > 0 ? dy*u : 0), du = (g > 0 ? dy*g : 0)
-      (cat "  setp.gt.f32 %p16, " fg ", 0f00000000; selp.f32 %f30, " fg ", 0f00000000, %p16;")
-      (cat "  mul.rn.f32 %f31, " fdy ", " fu "; selp.f32 " fg ", %f31, 0f00000000, %p16;")
-      (cat "  mul.rn.f32 " fu ", " fdy ", %f30;")
-      (cat "L_AB_D_" tag ":")))
+      (cat
+        "  @!%p10 bra L_AB_G_" tag ";\n"
+        "  neg.f32 %f30, " fg "; min.f32 %f30, %f30, 0f42b00000; max.f32 %f30, %f30, 0fc2b00000;\n"
+        "  mul.rn.f32 %f30, %f30, 0f3fb8aa3b; ex2.approx.f32 %f30, %f30;\n"
+        "  add.rn.f32 %f30, %f30, 0f3f800000; div.rn.f32 %f30, 0f3f800000, %f30;\n"
+        "  mul.rn.f32 %f31, " fg ", %f30; setp.lt.f32 %p16, " fg ", 0fc2b00000; selp.f32 %f31, 0f00000000, %f31, %p16;\n"
+        "  sub.rn.f32 %f32, 0f3f800000, %f30; fma.rn.f32 %f32, " fg ", %f32, 0f3f800000; mul.rn.f32 %f32, %f30, %f32;\n"
+        "  setp.lt.f32 %p16, " fg ", 0fc2a00000; selp.f32 %f32, 0f00000000, %f32, %p16;\n"
+        "  setp.gt.f32 %p16, " fg ", 0f41a00000; selp.f32 %f32, 0f3f800000, %f32, %p16;\n"
+        "  mul.rn.f32 " fg ", " fdy ", " fu "; mul.rn.f32 " fg ", " fg ", %f32;\n"
+        "  mul.rn.f32 " fu ", " fdy ", %f31;\n"
+        "  bra L_AB_D_" tag ";\n"
+        "L_AB_G_" tag ":\n"
+        "  @!%p11 bra L_AB_R_" tag ";\n"
+        "  abs.f32 %f37, " fg "; setp.gt.f32 %p16, %f37, 0f41400000; setp.neu.f32 %p17, " fg ", " fg ";\n"
+        "  min.f32 %f34, %f37, 0f41400000; copysign.f32 %f34, " fg ", %f34;\n"
+        "  mul.rn.f32 %f30, %f34, %f34; mul.rn.f32 %f31, %f30, %f34;\n"
+        "  fma.rn.f32 %f31, %f31, 0f3d372713, %f34; mul.rn.f32 %f31, %f31, 0f3f4c422a;\n"
+        "  abs.f32 %f32, %f31; mul.rn.f32 %f32, %f32, 0fc0000000; max.f32 %f32, %f32, 0fc2b00000;\n"
+        "  mul.rn.f32 %f32, %f32, 0f3fb8aa3b; ex2.approx.f32 %f32, %f32;\n"
+        "  sub.rn.f32 %f33, 0f3f800000, %f32; add.rn.f32 %f35, 0f3f800000, %f32; div.rn.f32 %f33, %f33, %f35;\n"
+        "  copysign.f32 %f33, %f31, %f33;\n"
+        "  add.rn.f32 %f36, %f33, 0f3f800000; mul.rn.f32 %f36, %f36, 0f3f000000;\n"
+        "  mul.rn.f32 %f37, " fg ", %f36;\n"
+        "  mul.rn.f32 %f35, %f35, %f35; mul.rn.f32 %f32, %f32, 0f40800000; div.rn.f32 %f32, %f32, %f35;\n"
+        "  fma.rn.f32 %f30, %f30, 0f3e095d4f, 0f3f800000; mul.rn.f32 %f30, %f30, 0f3f4c422a;\n"
+        "  mul.rn.f32 %f32, %f32, %f30; mul.rn.f32 %f32, %f32, %f34; mul.rn.f32 %f32, %f32, 0f3f000000;\n"
+        "  selp.f32 %f32, 0f00000000, %f32, %p16; add.rn.f32 %f32, %f32, %f36;\n"
+        "  selp.f32 %f32, %f37, %f32, %p17;\n"
+        "  mul.rn.f32 " fg ", " fdy ", " fu "; mul.rn.f32 " fg ", " fg ", %f32;\n"
+        "  mul.rn.f32 " fu ", " fdy ", %f37;\n"
+        "  bra L_AB_D_" tag ";\n"
+        "L_AB_R_" tag ":\n"
+        "  setp.gt.f32 %p16, " fg ", 0f00000000; setp.neu.f32 %p17, " fg ", " fg ";\n"
+        "  selp.f32 %f30, " fg ", 0f00000000, %p16; selp.f32 %f30, " fg ", %f30, %p17;\n"
+        "  mul.rn.f32 " fg ", " fdy ", " fu "; selp.f32 " fg ", " fg ", 0f00000000, %p16; selp.f32 " fg ", %f30, " fg ", %p17;\n"
+        "  mul.rn.f32 " fu ", " fdy ", %f30;\n"
+        "L_AB_D_" tag ":")))
 
   ;; ---------------------------------------------------------------------------
   ;; Kernel 1: fsg_fwd_<dt> (128-bit Vectorized Packed/Split SwiGLU/GEGLU/ReGLU + Bias)
@@ -439,6 +445,8 @@
         (chk-len "%rd9" "%rd34")
         (chk-align "%rd0" em) (chk-align-cond "%p2" "%rd1" em)
         (chk-align-cond "%p14" "%rd2" em) (chk-align-cond "%p3" "%rd3" em) (chk-align "%rd4" em)
+        (chk-nonnull "%rd0") (chk-nonnull-cond "%p2" "%rd1")
+        (chk-nonnull-cond "%p14" "%rd2") (chk-nonnull-cond "%p3" "%rd3") (chk-nonnull "%rd4")
         (list "  @%p0 trap;"
               ;; Vectorized 128-bit fast path: H % vw == 0 and all active pointers 16B aligned -> %p15
               (cat "  and.b32 %r40, %r5, " (str (fx- vw 1)) "; setp.eq.u32 %p15, %r40, 0;")
@@ -553,6 +561,9 @@
         (chk-align "%rd0" em) (chk-align "%rd1" em) (chk-align-cond "%p2" "%rd2" em)
         (chk-align-cond "%p14" "%rd3" em) (chk-align-cond "%p3" "%rd4" em)
         (chk-align "%rd5" em) (chk-align-cond "%p2" "%rd6" em)
+        (chk-nonnull "%rd0") (chk-nonnull "%rd1") (chk-nonnull-cond "%p2" "%rd2")
+        (chk-nonnull-cond "%p14" "%rd3") (chk-nonnull-cond "%p3" "%rd4")
+        (chk-nonnull "%rd5") (chk-nonnull-cond "%p2" "%rd6")
         (list "  @%p0 trap;"
               (cat "  and.b32 %r40, %r5, " (str (fx- vw 1)) "; setp.eq.u32 %p15, %r40, 0;")
               "  or.b64 %rd38, %rd0, %rd1; or.b64 %rd38, %rd38, %rd5;"
@@ -571,7 +582,7 @@
           (list (cat ".visible .entry " (fsg-bwd-name dt) "("))
           (ptr-params (list "dy" "g_in" "u_in" "bg" "bu" "dg_out" "du_out"))
           (scalar-params (list (cons "u32" "M") (cons "u32" "H") (cons "u32" "flags")))
-          (list ")" "{"
+          (list ")" (if (eq dt 'f32) ".maxnreg 40" ".maxnreg 52") "{"
                 "  .reg .pred %p<20>;"
                 "  .reg .b16 %h<4>;"
                 "  .reg .b32 %v<4>;"
@@ -669,9 +680,11 @@
                 "  setp.gt.u32 %p1, %r6, 128; or.pred %p0, %p0, %p1;"
                 "  add.u32 %r43, %r5, 255; shr.u32 %r43, %r43, 8;")
           (chk-grid-exact "x" "%r43") (chk-grid-exact "y" "%r6") (chk-grid-exact "z" "1")
-          (list "  mul.wide.u32 %rd34, %r4, %r5; mul.wide.u32 %rd35, %r6, %r5;")
+          (list "  mul.wide.u32 %rd34, %r4, %r5; mul.wide.u32 %rd35, %r6, %r5;"
+                "  setp.gt.u64 %p1, %rd34, 2147483647; or.pred %p0, %p0, %p1;")
           (chk-len "%rd2" "%rd34") (chk-len "%rd3" "%rd35")
           (chk-align "%rd0" em) (chk-align "%rd1" 3)
+          (chk-nonnull "%rd0") (chk-nonnull "%rd1")
           (list "  @%p0 trap;"
                 "  shl.b32 %r10, %r1, 8; add.u32 %r10, %r10, %r0;"
                 "  setp.ge.u32 %p2, %r10, %r5; @%p2 bra L_BS1_DONE;"
@@ -701,7 +714,7 @@
           (list (cat ".visible .entry " (fsg-bias-s2-name dt) "("))
           (ptr-params (list "part" "out"))
           (scalar-params (list (cons "u32" "C") (cons "u32" "S")))
-          (list ")" "{"
+          (list ")" (if (eq dt 'f32) ".maxnreg 24" ".maxnreg 26") "{"
                 "  .reg .pred %p<10>;"
                 "  .reg .b16 %h<4>;"
                 "  .reg .u32 %r<50>;"
@@ -720,6 +733,7 @@
           (list "  mul.wide.u32 %rd34, %r6, %r5; cvt.u64.u32 %rd35, %r5;")
           (chk-len "%rd2" "%rd34") (chk-len "%rd3" "%rd35")
           (chk-align "%rd0" 3) (chk-align "%rd1" em)
+          (chk-nonnull "%rd0") (chk-nonnull "%rd1")
           (list "  @%p0 trap;"
                 "  shl.b32 %r10, %r1, 8; add.u32 %r10, %r10, %r0;"
                 "  setp.ge.u32 %p2, %r10, %r5; @%p2 bra L_BS2_DONE;"
@@ -907,13 +921,13 @@
   (def- (compile-with! !e) ((arch str)
                             (load-k (fn (str str i64) (pair sym any) !e))
                             (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
-                            (c FusedSwigluCfg) (ks (list FsgKernel))
+                            (c FusedSwigluCfg) (mk-ks (fn () (list FsgKernel)))
                             (build (fn ((map str i64)) FsgPlan)) (n-ins i64)) -> (pair sym any) !e
     (let ((ce (fsg-cfg-ok c)))
       (cond
         ((not (fsg-arch-ok-p arch)) (cons 'err (cat "bad arch: " arch)))
         ((not (equal ce "")) (cons 'err ce))
-        (t (let ((kr (load-ks! load-k ks (map))))
+        (t (let ((kr (load-ks! load-k (funcall mk-ks) (map))))
              (if (eq (car kr) 'err) kr
                (let* ((kids (cdr kr)) (pl (funcall build kids))
                       (pr (funcall plan-c n-ins (fsgplan-out-regs pl) (fsgplan-lines pl))))
@@ -924,7 +938,7 @@
     ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c FusedSwigluCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (compile-with! arch load-k plan-c c (fsg-fwd-kernels arch c)
+    (compile-with! arch load-k plan-c c (lambda () (fsg-fwd-kernels arch c))
                    (lambda ((kids (map str i64))) (fsg-fwd-plan-build c refs kids)) n-ins))
 
   ;; Compile forward plan targeting sm_80.
@@ -939,7 +953,7 @@
     ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c FusedSwigluCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (compile-with! arch load-k plan-c c (fsg-bwd-kernels arch c)
+    (compile-with! arch load-k plan-c c (lambda () (fsg-bwd-kernels arch c))
                    (lambda ((kids (map str i64))) (fsg-bwd-plan-build c refs kids)) n-ins))
 
   ;; Compile backward plan targeting sm_80.
@@ -954,7 +968,7 @@
     ((arch str) (load-k (fn (str str i64) (pair sym any) !e))
      (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
      (c FusedSwigluCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
-    (compile-with! arch load-k plan-c c (fsg-train-kernels arch c)
+    (compile-with! arch load-k plan-c c (lambda () (fsg-train-kernels arch c))
                    (lambda ((kids (map str i64))) (fsg-train-plan-build c refs kids)) n-ins))
 
   ;; Compile fused forward+backward train plan targeting sm_80.
