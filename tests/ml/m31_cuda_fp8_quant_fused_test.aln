@@ -65,7 +65,7 @@
          (msh   (if is4 20 21))
          (rbias (if is4 524287 1048575)))
     (cond
-      ((fx> ab 2139095040) (fxor sign 127))
+      ((fx> ab 2139095040) 127)
       ((fx>= ab max-b) (fxor sign max-q))
       ((fx< ab sub-b)
        ;; Subnormal RNE on f32-rounded magnitude (exact match to GPU mul.rn.f32 + cvt.rni.u32.f32)
@@ -184,6 +184,9 @@
   (assert-true "g1b-cfg-eps-inf" (not (fp8/fp8-quant-cfg-ok-p (fp8/make-fp8quantcfg 'bf16 'e4m3 16 16 (f64/ 1.0 0.0)))))
   (assert-raises "g1b-bad-arch" (lambda () (fp8/fp8-quant-dual-ptx-for "sm_75" 'bf16 'e4m3)))
   (assert-raises "g1b-bad-mode" (lambda () (fp8/fp8-dequant-plan-build (fp8/make-fp8quantcfg 'bf16 'e4m3 16 16 1e-12) 2 (map) (map))))
+  ;; Host grid helpers must never overflow 61-bit fixnums at maxfx = 2^60 - 1
+  (assert-true "g1b-splits-maxfx" (fx= (fp8/fp8-amax-splits 1152921504606846975) 256))
+  (assert-true "g1b-q1d-maxfx" (equal (fp8/fp8-quant-1d-grid 'f32 1152921504606846975) (list 65535 1 1)))
   ;; Verify sm_90 PTX uses real Hopper hardware FP8 conversion instructions
   (assert-true "g1b-sm90-e4m3-hw"
     (fx> (count-sub (fp8/fp8-quant-dual-ptx-for "sm_90" 'bf16 'e4m3) "cvt.rn.satfinite.e4m3x2.f32" 0 0) 0))
@@ -592,6 +595,365 @@
     (list (cons 'u8 64) (cons 'f32 1)))
   t)
 
+;; ---------------------------------------------------------------------------
+;; Gate 1d: Pure-Alien Semantic PTX Evaluator (guards, wraparound exits,
+;;          inv_scale reciprocity, and sm_80 canonical NaN parity)
+;; ---------------------------------------------------------------------------
+
+(def- u32-mask ((x i64)) -> i64 (fxand x 4294967295))
+
+(def- parse-hex-lp ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (char-code-at s0 i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t (error (cat "bad hex: " s0))))))
+      (parse-hex-lp s0 (fx+ i 1) n (fx+ (fxshl acc 4) d)))))
+
+(def- split-stmts-lp ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (parts (if (or (fx= (len ln) 0) (s/starts-with ln "//") (s/starts-with ln ".")) nil (s/split-str ln ";"))))
+      (split-stmts-lp (cdr lines) (append (reverse parts) acc)))))
+
+(def- trim-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let ((t0 (s/trim (car xs))))
+      (trim-nonempty (cdr xs) (if (or (fx= (len t0) 0) (equal t0 "{") (equal t0 "}")) acc (cons t0 acc))))))
+
+(def- fill-str-vec ((xs (list str)) (i i64) (v (vec str))) -> (vec str)
+  (if (null xs) v (fill-str-vec (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
+
+(def- build-ptx-vec ((xs (list str)) (i i64) (acc (list str)) (lbls (map str i64)))
+    -> (pair (vec str) (map str i64))
+  (if (null xs) (cons (fill-str-vec (reverse acc) 0 (vec-make i "")) lbls)
+    (let ((st (car xs)))
+      (if (s/ends-with st ":")
+        (build-ptx-vec (cdr xs) i acc (put lbls (sub st 0 (fx- (len st) 1)) i))
+        (build-ptx-vec (cdr xs) (fx+ i 1) (cons st acc) lbls)))))
+
+(def- parse-ptx-body ((ptx str)) -> (pair (vec str) (map str i64))
+  (let* ((bpos (s/index-of ptx "{"))
+         (body (if (fx< bpos 0) ptx (sub ptx (fx+ bpos 1) (len ptx))))
+         (raw (trim-nonempty (split-stmts-lp (s/split-str body "\n") nil) nil)))
+    (build-ptx-vec raw 0 nil (map))))
+
+(def- split-ops-lp ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (split-ops-lp (cdr xs) (cons (s/trim (car xs)) acc))))
+
+(def- ptx-val ((tok str) (regs (map str i64)) (fregs (map str f64))) -> i64
+  (cond
+    ((s/starts-with tok "%") (map-get-or regs tok 0))
+    ((s/starts-with tok "0x") (parse-hex-lp tok 2 (len tok) 0))
+    ((s/starts-with tok "0f") (parse-hex-lp tok 2 (len tok) 0))
+    (t (int tok))))
+
+(def- ptx-fval ((tok str) (fregs (map str f64))) -> f64
+  (cond
+    ((s/starts-with tok "%") (map-get-or fregs tok 0.0))
+    ((s/starts-with tok "0f") (bc/bits-to-f32 (parse-hex-lp tok 2 (len tok) 0)))
+    (t (f64 (int tok)))))
+
+(def- f32-cmp-p ((op str) (a f64) (b f64)) -> bool
+  (let ((unord (or (not (f64= a a)) (not (f64= b b)))))
+    (cond
+      ((equal op "eq") (and (not unord) (f64= a b)))
+      ((equal op "lt") (and (not unord) (f64< a b)))
+      ((equal op "le") (and (not unord) (not (f64> a b))))
+      ((equal op "gt") (and (not unord) (f64> a b)))
+      ((equal op "ge") (and (not unord) (not (f64< a b))))
+      ((equal op "ltu") (or unord (f64< a b)))
+      ((equal op "leu") (or unord (not (f64> a b))))
+      ((equal op "gtu") (or unord (f64> a b)))
+      ((equal op "geu") (or unord (not (f64< a b))))
+      (t (error (cat "f32-cmp-p: " op))))))
+
+(def- int-cmp-p ((op str) (a i64) (b i64)) -> bool
+  (cond
+    ((equal op "eq") (fx= a b))
+    ((equal op "ne") (not (fx= a b)))
+    ((equal op "lt") (fx< a b))
+    ((equal op "le") (fx<= a b))
+    ((equal op "gt") (fx> a b))
+    ((equal op "ge") (fx>= a b))
+    (t (error (cat "int-cmp-p: " op)))))
+
+(def- f32-rne-u32 ((x f64)) -> i64
+  (cond
+    ((or (not (f64= x x)) (not (f64> x 0.0))) 0)
+    ((not (f64< x 4294967295.0)) 4294967295)
+    (t (let* ((fl (int x)) (fr (f64- x (f64 fl))))
+         (cond ((f64> fr 0.5) (fx+ fl 1))
+               ((f64< fr 0.5) fl)
+               ((fx= (fxand fl 1) 1) (fx+ fl 1))
+               (t fl))))))
+
+(def- f32-min-v ((a f64) (b f64)) -> f64
+  (cond ((not (f64= a a)) b) ((not (f64= b b)) a) ((f64< b a) b) (t a)))
+
+(def- f32-max-v ((a f64) (b f64)) -> f64
+  (cond ((not (f64= a a)) b) ((not (f64= b b)) a) ((f64> b a) b) (t a)))
+
+(def- f32-div-safe ((a f64) (b f64)) -> f64
+  (if (f64= b 0.0) (f64/ a b) (round-f32 (f64/ a b))))
+
+(def- strip-brackets ((s0 str)) -> str
+  (if (and (s/starts-with s0 "[") (s/ends-with s0 "]")) (sub s0 1 (fx- (len s0) 1)) s0))
+
+;; Step a small subset of PTX instructions for guard/loop/math semantic certification.
+;; Returns (list status pc regs fregs preds) where status is 'ok, 'trap, 'stop, or 'budget.
+(def- ptx-exec-lp ((insns (vec str)) (lbls (map str i64)) (stop-pc i64) (pc i64) (steps i64)
+                   (regs (map str i64)) (fregs (map str f64)) (preds (map str bool))
+                   (params (map str i64)) (fparams (map str f64))) -> (list any)
+  (cond
+    ((fx= pc stop-pc) (list 'stop pc regs fregs preds))
+    ((fx>= pc (vec-len insns)) (list 'stop pc regs fregs preds))
+    ((fx<= steps 0) (list 'budget pc regs fregs preds))
+    (t
+     (let* ((raw0 (vec-ref insns pc))
+            (has-at (s/starts-with raw0 "@"))
+            (sp0 (if has-at (s/index-of raw0 " ") -1))
+            (ptok (if has-at (sub raw0 1 sp0) ""))
+            (pneg (and has-at (s/starts-with ptok "!")))
+            (pnm (if pneg (sub ptok 1 (len ptok)) ptok))
+            (pv (if has-at (let ((b (map-get-or preds pnm nil))) (if pneg (not b) b)) t))
+            (raw (if has-at (s/trim (sub raw0 (fx+ sp0 1) (len raw0))) raw0)))
+       (if (not pv)
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs preds params fparams)
+         (let* ((sp1 (s/index-of raw " "))
+                (op (if (fx< sp1 0) raw (sub raw 0 sp1)))
+                (rest (if (fx< sp1 0) "" (s/trim (sub raw (fx+ sp1 1) (len raw)))))
+                (ops (if (fx= (len rest) 0) nil (split-ops-lp (s/split-str rest ",") nil))))
+           (cond
+             ((equal op "trap") (list 'trap pc regs fregs preds))
+             ((equal op "ret") (list 'stop pc regs fregs preds))
+             ((equal op "bra")
+              (ptx-exec-lp insns lbls stop-pc (get lbls (car ops)) (fx- steps 1) regs fregs preds params fparams))
+             ((or (s/starts-with op "ld.global.") (s/starts-with op "st.global.")
+                  (s/starts-with op "abs.") (s/starts-with op "max.NaN.")
+                  (s/starts-with op "shfl.") (equal op "bar.sync"))
+              (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs preds params fparams))
+             ((equal op "ld.param.f32")
+              (let ((pn (strip-brackets (at ops 1))))
+                (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs
+                             (put fregs (at ops 0) (round-f32 (map-get-or fparams pn 0.0))) preds params fparams)))
+             ((s/starts-with op "ld.param.")
+              (let ((pn (strip-brackets (at ops 1))))
+                (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1)
+                             (put regs (at ops 0) (map-get-or params pn 0)) fregs preds params fparams)))
+             ((equal op "mov.b32")
+              (let ((dst (at ops 0)) (src (at ops 1)))
+                (cond
+                  ((and (s/starts-with dst "%f") (not (s/starts-with src "%f")))
+                   (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs
+                                (put fregs dst (bc/bits-to-f32 (ptx-val src regs fregs))) preds params fparams))
+                  ((and (not (s/starts-with dst "%f")) (s/starts-with src "%f"))
+                   (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1)
+                                (put regs dst (u32-mask (bc/f32-to-bits (ptx-fval src fregs)))) fregs preds params fparams))
+                  (t (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1)
+                                  (put regs dst (u32-mask (ptx-val src regs fregs))) fregs preds params fparams)))))
+             ((s/starts-with op "mov.")
+              (let ((dst (at ops 0)) (src (at ops 1)))
+                (if (s/starts-with dst "%f")
+                  (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs
+                               (put fregs dst (ptx-fval src fregs)) preds params fparams)
+                  (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1)
+                               (put regs dst (ptx-val src regs fregs)) fregs preds params fparams))))
+             (t (ptx-exec-alu insns lbls stop-pc pc steps op ops regs fregs preds params fparams)))))))))
+
+(def- ptx-exec-alu ((insns (vec str)) (lbls (map str i64)) (stop-pc i64) (pc i64) (steps i64)
+                    (op str) (ops (list str)) (regs (map str i64)) (fregs (map str f64))
+                    (preds (map str bool)) (params (map str i64)) (fparams (map str f64))) -> (list any)
+  (let ((dst (at ops 0)))
+    (cond
+      ((equal op "add.u32")
+       (let ((v (u32-mask (fx+ (ptx-val (at ops 1) regs fregs) (ptx-val (at ops 2) regs fregs)))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "sub.u32")
+       (let ((v (u32-mask (fx- (ptx-val (at ops 1) regs fregs) (ptx-val (at ops 2) regs fregs)))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "add.u64")
+       (let ((v (fx+ (ptx-val (at ops 1) regs fregs) (ptx-val (at ops 2) regs fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "mul.wide.u32")
+       (let ((v (fx* (u32-mask (ptx-val (at ops 1) regs fregs)) (u32-mask (ptx-val (at ops 2) regs fregs)))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "div.u32")
+       (let ((v (fx/ (u32-mask (ptx-val (at ops 1) regs fregs)) (u32-mask (ptx-val (at ops 2) regs fregs)))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((or (equal op "shr.u32") (equal op "shr.b32"))
+       (let ((v (fxshr (u32-mask (ptx-val (at ops 1) regs fregs)) (ptx-val (at ops 2) regs fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((or (equal op "shl.b32") (equal op "shl.b64"))
+       (let ((v (fxshl (ptx-val (at ops 1) regs fregs) (ptx-val (at ops 2) regs fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1)
+                      (put regs dst (if (equal op "shl.b32") (u32-mask v) v)) fregs preds params fparams)))
+      ((or (equal op "and.b32") (equal op "and.b64"))
+       (let ((v (fxand (ptx-val (at ops 1) regs fregs) (ptx-val (at ops 2) regs fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "or.b32")
+       (let ((v (u32-mask (fxor (ptx-val (at ops 1) regs fregs) (ptx-val (at ops 2) regs fregs)))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "min.u32")
+       (let* ((a (u32-mask (ptx-val (at ops 1) regs fregs))) (b (u32-mask (ptx-val (at ops 2) regs fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst (if (fx< a b) a b)) fregs preds params fparams)))
+      ((or (equal op "cvt.u64.u32") (equal op "cvt.u32.u64") (equal op "cvt.u32.u16"))
+       (let ((v (u32-mask (ptx-val (at ops 1) regs fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "cvt.rni.u32.f32")
+       (let ((v (f32-rne-u32 (ptx-fval (at ops 1) fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "cvt.f32.f16")
+       (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs dst 0.0) preds params fparams))
+      ((equal op "mul.rn.f32")
+       (let ((v (round-f32 (f64* (ptx-fval (at ops 1) fregs) (ptx-fval (at ops 2) fregs)))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs dst v) preds params fparams)))
+      ((equal op "div.rn.f32")
+       (let ((v (f32-div-safe (ptx-fval (at ops 1) fregs) (ptx-fval (at ops 2) fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs dst v) preds params fparams)))
+      ((equal op "max.f32")
+       (let ((v (f32-max-v (ptx-fval (at ops 1) fregs) (ptx-fval (at ops 2) fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs dst v) preds params fparams)))
+      ((equal op "min.f32")
+       (let ((v (f32-min-v (ptx-fval (at ops 1) fregs) (ptx-fval (at ops 2) fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs dst v) preds params fparams)))
+      ((equal op "or.pred")
+       (let ((v (or (map-get-or preds (at ops 1) nil) (map-get-or preds (at ops 2) nil))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs (put preds dst v) params fparams)))
+      ((equal op "and.pred")
+       (let ((v (and (map-get-or preds (at ops 1) nil) (map-get-or preds (at ops 2) nil))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs (put preds dst v) params fparams)))
+      ((equal op "selp.u32")
+       (let* ((cond-p (map-get-or preds (at ops 3) nil))
+              (v (u32-mask (ptx-val (if cond-p (at ops 1) (at ops 2)) regs fregs))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) (put regs dst v) fregs preds params fparams)))
+      ((equal op "selp.f32")
+       (let* ((cond-p (map-get-or preds (at ops 3) nil))
+              (v (ptx-fval (if cond-p (at ops 1) (at ops 2)) fregs)))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs (put fregs dst v) preds params fparams)))
+      ((s/starts-with op "setp.")
+       (let* ((ps (s/split-str op ".")) (cmp (at ps 1)) (ty (at ps 2))
+              (res (if (equal ty "f32")
+                     (f32-cmp-p cmp (ptx-fval (at ops 1) fregs) (ptx-fval (at ops 2) fregs))
+                     (int-cmp-p cmp (ptx-val (at ops 1) regs fregs) (ptx-val (at ops 2) regs fregs)))))
+         (ptx-exec-lp insns lbls stop-pc (fx+ pc 1) (fx- steps 1) regs fregs (put preds dst res) params fparams)))
+      (t (error (cat "ptx-exec-alu unsupported op: " op))))))
+
+(def- find-insn-idx ((insns (vec str)) (i i64) (needle str)) -> i64
+  (cond
+    ((fx>= i (vec-len insns)) -1)
+    ((fx>= (s/index-of (vec-ref insns i) needle) 0) i)
+    (t (find-insn-idx insns (fx+ i 1) needle))))
+
+;; Check F1/F2 carry-checked scalar loop exit near 2^32 - 1 (reproduces infinite loop on base!).
+(def- chk-wrap-loop! ((lbl str) (ptx str) (start-lbl str) (end-lbl str) (regs (map str i64))) -> bool
+  (let* ((pr (parse-ptx-body ptx)) (insns (car pr)) (lbls (cdr pr))
+         (r (ptx-exec-lp insns lbls (get lbls end-lbl) (get lbls start-lbl) 40 regs (map) (map) (map) (map))))
+    (assert-true (cat "g1d-wrap " lbl " status=" (str (at r 0))) (eq (at r 0) 'stop))))
+
+;; Check F3/F4 guard prologue (entry up to instruction right after @%p0 trap).
+(def- chk-guard-prologue! ((lbl str) (ptx str) (params (map str i64)) (fparams (map str f64))
+                           (regs (map str i64)) (expect-trap bool)) -> bool
+  (let* ((pr (parse-ptx-body ptx)) (insns (car pr)) (lbls (cdr pr))
+         (tpc (find-insn-idx insns 0 "trap"))
+         (_ok (assert-true (cat lbl " has trap") (fx>= tpc 0)))
+         (r (ptx-exec-lp insns lbls (fx+ tpc 1) 0 120 regs (map) (map) params fparams))
+         (trapped (eq (at r 0) 'trap)))
+    (assert-true (cat "g1d-guard " lbl " trapped=" (str trapped) " expect=" (str expect-trap))
+                 (eq trapped expect-trap))))
+
+(def- mk-base-regs ((gx i64) (gy i64)) -> (map str i64)
+  (put (put (put (put (put (put (map) "%ntid.x" 256) "%ntid.y" 1) "%ntid.z" 1)
+             "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" 1))
+
+;; Check F4 reciprocal scale/inv_scale math block in amax_scale_s2 and quant_rowwise.
+(def- chk-scale-recip! ((lbl str) (ptx str) (amax f64) (fmax f64) (eps f64) (sc-reg str) (is-reg str)) -> bool
+  (let* ((pr (parse-ptx-body ptx)) (insns (car pr)) (lbls (cdr pr))
+         (spc (find-insn-idx insns 0 "setp.ltu.f32 %p3, %f0, 0f7f800000"))
+         (epc (fx+ (find-insn-idx insns spc (cat "div.rn.f32 " is-reg)) 1))
+         (fregs (put (put (put (map) "%f0" amax) "%f4" fmax) "%f5" eps))
+         (r (ptx-exec-lp insns lbls epc spc 30 (map) fregs (map) (map) (map)))
+         (fr (at r 3))
+         (sc (get fr sc-reg))
+         (isc (get fr is-reg))
+         (prod (f64* sc isc)))
+    (assert-true (cat "g1d-scale-finite " lbl) (and (f64= sc sc) (f64= (f64- sc sc) 0.0) (f64> sc 0.0)))
+    (assert-true (cat "g1d-inv-finite " lbl) (and (f64= isc isc) (f64= (f64- isc isc) 0.0) (f64> isc 0.0)))
+    (assert-true (cat "g1d-recip " lbl " prod=" (str prod)) (f64< (f64-abs (f64- prod 1.0)) 1e-5))))
+
+;; Check F5a sm_80 sw-f32-to-fp8 canonical NaN (0x7F for BOTH +NaN and -NaN) & specials.
+;; Inject raw 32-bit IEEE pattern into %r50 right after `mov.b32 %r50, %f10` so negative NaN sign bits are preserved!
+(def- chk-sw-fp8-bits! ((lbl str) (ptx str) (in-bits i64) (exp-byte i64)) -> bool
+  (let* ((pr (parse-ptx-body ptx)) (insns (car pr)) (lbls (cdr pr))
+         (spc (find-insn-idx insns (get lbls "L_QT_SCAL") "mov.b32 %r50, %f10"))
+         (epc (find-insn-idx insns spc "st.global.u8"))
+         (regs (put (map) "%r50" in-bits))
+         (r (ptx-exec-lp insns lbls epc (fx+ spc 1) 40 regs (map) (map) (map) (map)))
+         (got (get (at r 2) "%r59")))
+    (assert-true (cat "g1d-swfp8 " lbl " got=" (str got) " exp=" (str exp-byte)) (fx= got exp-byte))))
+
+;; Gate 1d: semantic PTX certification covering F1..F5a without needing a live GPU.
+(def- gate-1d! () -> bool
+  ;; F1: amax_s1 scalar 32-bit wraparound carry-exit for all 3 dtypes (S=256 and S=1)
+  (let ((r-am256 (put (put (put (map) "%r6" 4294967295) "%r9" 4294901760) "%r10" 65536))
+        (r-am1   (put (put (put (map) "%r6" 4294967295) "%r9" 4294967040) "%r10" 256)))
+    (chk-wrap-loop! "amax-bf16-s256" (fp8/fp8-amax-s1-ptx 'bf16) "L_AM_SLP" "L_AM_RED" r-am256)
+    (chk-wrap-loop! "amax-f16-s256"  (fp8/fp8-amax-s1-ptx 'f16)  "L_AM_SLP" "L_AM_RED" r-am256)
+    (chk-wrap-loop! "amax-f32-s1"    (fp8/fp8-amax-s1-ptx 'f32)  "L_AM_SLP" "L_AM_RED" r-am1))
+  ;; F2: quant_rowwise BOTH scalar loops (Pass 1 L_RW_A_S and Pass 2 L_RW_Q_S) near 2^32 - 1
+  (let ((r-rw (put (put (map) "%r7" 4294967295) "%r9" 4294967040)))
+    (chk-wrap-loop! "rw-bf16-e4-p1" (fp8/fp8-quant-rowwise-ptx 'bf16 'e4m3) "L_RW_A_S" "L_RW_RED" r-rw)
+    (chk-wrap-loop! "rw-bf16-e4-p2" (fp8/fp8-quant-rowwise-ptx 'bf16 'e4m3) "L_RW_Q_S" "L_RW_END" r-rw)
+    (chk-wrap-loop! "rw-f32-e5-p1"  (fp8/fp8-quant-rowwise-ptx 'f32  'e5m2) "L_RW_A_S" "L_RW_RED" r-rw)
+    (chk-wrap-loop! "rw-f32-e5-p2"  (fp8/fp8-quant-rowwise-ptx 'f32  'e5m2) "L_RW_Q_S" "L_RW_END" r-rw))
+  ;; F3: transpose & dual chk-grid-ceil overflow-free at K = 2^32 - 63 and 2^32 - 1 (0 false trap!)
+  (let* ((k-edge 4294967233)
+         (k-max  4294967295)
+         (pt-edge (put (put (put (put (put (put (put (put (map) "p_x" 4096) "p_x_len" k-edge)
+                                              "p_scale" 8192) "p_scale_len" 1)
+                                     "p_q_t" 12288) "p_q_t_len" k-edge)
+                            "p_M" 1) "p_K" k-edge))
+         (pd-max  (put (put (put (put (put (put (put (put (put (put (map) "p_x" 4096) "p_x_len" k-max)
+                                                       "p_scale" 8192) "p_scale_len" 1)
+                                              "p_q_t" 12288) "p_q_t_len" k-max)
+                                     "p_q_row" 16384) "p_q_row_len" k-max)
+                            "p_M" 1) "p_K" k-max)))
+    (chk-guard-prologue! "tr-k-2p32-63-ok" (fp8/fp8-quant-transpose-ptx 'f32 'e4m3) pt-edge (map) (mk-base-regs 67108864 1) nil)
+    (chk-guard-prologue! "tr-k-2p32-63-short-grid" (fp8/fp8-quant-transpose-ptx 'f32 'e4m3) pt-edge (map) (mk-base-regs 67108863 1) t)
+    (chk-guard-prologue! "dual-k-2p32-1-ok" (fp8/fp8-quant-dual-ptx-for "sm_90" 'bf16 'e4m3) pd-max (map) (mk-base-regs 67108864 1) nil)
+    (chk-guard-prologue! "dual-k-2p32-1-short-grid" (fp8/fp8-quant-dual-ptx-for "sm_90" 'bf16 'e4m3) pd-max (map) (mk-base-regs 67108863 1) t))
+  ;; F4: amax_scale_s2 & quant_rowwise eps >= 1e-30 parity + finite reciprocal scale/inv_scale
+  (let* ((ps2 (put (put (put (put (put (put (put (put (put (map) "p_part_amax" 4096) "p_part_amax_len" 1)
+                                                  "p_amax_out" 8192) "p_amax_out_len" 1)
+                                         "p_scale_out" 12288) "p_scale_out_len" 1)
+                                "p_inv_scale_out" 16384) "p_inv_scale_out_len" 1) "p_S" 1))
+         (prw (put (put (put (put (put (put (put (put (map) "p_x" 4096) "p_x_len" 16)
+                                              "p_q_out" 8192) "p_q_out_len" 16)
+                                     "p_inv_scale_out" 12288) "p_inv_scale_out_len" 1)
+                            "p_M" 1) "p_K" 16)))
+    (chk-guard-prologue! "s2-eps-1e-40" (fp8/fp8-amax-scale-s2-ptx) ps2 (put (put (map) "p_fp8_max" 448.0) "p_eps" 1e-40) (mk-base-regs 1 1) t)
+    (chk-guard-prologue! "s2-eps-1e-30" (fp8/fp8-amax-scale-s2-ptx) ps2 (put (put (map) "p_fp8_max" 448.0) "p_eps" 1e-30) (mk-base-regs 1 1) nil)
+    (chk-guard-prologue! "rw-eps-1e-40" (fp8/fp8-quant-rowwise-ptx 'bf16 'e4m3) prw (put (put (map) "p_fp8_max" 448.0) "p_eps" 1e-40) (mk-base-regs 1 1) t)
+    (chk-guard-prologue! "rw-eps-1e-30" (fp8/fp8-quant-rowwise-ptx 'bf16 'e4m3) prw (put (put (map) "p_fp8_max" 448.0) "p_eps" 1e-30) (mk-base-regs 1 1) nil)
+    (chk-scale-recip! "s2-tiny-fmax" (fp8/fp8-amax-scale-s2-ptx) 1e30 1e-10 1e-12 "%f7" "%f8")
+    (chk-scale-recip! "s2-huge-fmax" (fp8/fp8-amax-scale-s2-ptx) 0.0 1e38 1e-30 "%f7" "%f8")
+    (chk-scale-recip! "rw-tiny-fmax" (fp8/fp8-quant-rowwise-ptx 'f32 'e4m3) 1e30 1e-10 1e-12 "%f30" "%f31")
+    (chk-scale-recip! "rw-huge-fmax" (fp8/fp8-quant-rowwise-ptx 'f32 'e4m3) 0.0 1e38 1e-30 "%f30" "%f31"))
+  ;; F5a: sm_80 sw-f32-to-fp8 canonical 0x7F NaN for both -NaN & +NaN (matches sm_90 HW) + -0.0/Inf saturation
+  (let ((p4 (fp8/fp8-quant-tensor-ptx 'f32 'e4m3))
+        (p5 (fp8/fp8-quant-tensor-ptx 'f32 'e5m2)))
+    (chk-sw-fp8-bits! "e4-neg-qnan" p4 4290772992 127)  ;; 0xffc00000 -> 0x7F
+    (chk-sw-fp8-bits! "e4-neg-snan" p4 4286578689 127)  ;; 0xff800001 -> 0x7F
+    (chk-sw-fp8-bits! "e4-pos-qnan" p4 2143289344 127)  ;; 0x7fc00000 -> 0x7F
+    (chk-sw-fp8-bits! "e4-neg-zero" p4 2147483648 128)  ;; 0x80000000 -> 0x80
+    (chk-sw-fp8-bits! "e4-pos-inf"  p4 2139095040 126)  ;; 0x7f800000 -> 0x7E
+    (chk-sw-fp8-bits! "e4-neg-inf"  p4 4286578688 254)  ;; 0xff800000 -> 0xFE
+    (chk-sw-fp8-bits! "e5-neg-qnan" p5 4290772992 127)  ;; 0xffc00000 -> 0x7F
+    (chk-sw-fp8-bits! "e5-pos-inf"  p5 2139095040 123)  ;; 0x7f800000 -> 0x7B
+    (chk-sw-fp8-bits! "e5-neg-inf"  p5 4286578688 251)) ;; 0xff800000 -> 0xFB
+  t)
+
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
   (let* ((_g1a (gate-1a!))
          (_p1a (print "[PASS] Gate 1a: ml.cuda_fp8_quant_fused pure (--caps none, 0 !dyn, 0 bra.uni)\n"))
@@ -600,6 +962,8 @@
          (g1c-ran (gate-1c!))
          (_p1c (print (if g1c-ran "[PASS] Gate 1c: 34 kernels x 4 arches (136 compiles) ptxas -v 0-stack/0-spill/0-warn\n"
                           "[SKIP] Gate 1c: ptxas not found (set ALIEN_ML_REQUIRE_CUDA=1 to fail)\n")))
+         (_g1d (gate-1d!))
+         (_p1d (print "[PASS] Gate 1d: semantic PTX guard/wraparound/reciprocal/canonical-NaN checks\n"))
          (live (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "0") "1")))
     (if (not live)
       (progn (print "M31_CUDA_FP8_QUANT_FUSED_CPU_PASS\n") 0)
