@@ -103,7 +103,7 @@ Interleaved `[LINUX]` freestanding C11 (`nm -u == 0`, `-O2 -mfma -mavx2`) vs ups
 - **W8 (`WebRTC NS`, `88.1-119.0 dB` SNR parity)**:
   - 16 kHz (`160 fr`): `4.39 us` Alien C11 vs `5.62 us` WebRTC (`1.28x`), `4.63 us` Wasm V8 (`42,698 B`).
   - 48 kHz (`480 fr`): `8.74 us` Alien C11 vs `12.91 us` WebRTC (`1.48x`), `17.92 us` Wasm V8 (`57,236 B`).
-- **W9 (`PFDAF AEC 16 kHz`, `128 fr`)**: `6.22 us` C11 (`1,286.2x` RT), `5.26 us` Wasm V8 (`1,520.9x` RT, `29,945 B`), `46.33 dB` far-end ERLE, `29.12 dB` double-talk SI-SDR, `30.28 dB` / `20.51 dB` recovery on 1x and `+10 dB` shifted echo paths.
+- **W9 (`Dual-Filter PFDAF AEC 16 kHz`, `128 fr`)**: `8.42 us` C11 (`950.2x` RT), `14.14 us` Wasm V8 (`565.9x` RT, `39,666 B`), `50.84 dB` far-end ERLE, `37.38 dB` double-talk SI-SDR, `36.40 dB` 1x / `50.71 dB` partial `rho=0.8` / `16.91 dB` noisy `rho=0.8` / `43.65 dB` `+10 dB` shifted echo-path recovery.
 - **W10b (`VAD + NS + AGC2`, `105.1-106.9 dB` AGC2 SNR parity)**:
   - 16 kHz (`160 fr`): `7.17 us` Alien C11 vs `9.42 us` WebRTC (`1.31x`), `6.98 us` Wasm V8 (`67,513 B`).
   - 48 kHz (`480 fr`): `15.95 us` Alien C11 vs `25.00 us` WebRTC (`1.57x`), `24.39 us` Wasm V8 (`85,102 B`), 128-frame LCM `4.27 us` mean / `18.27 us` p99 / `25.92 us` max.
