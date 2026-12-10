@@ -79,7 +79,27 @@
     (print "[OK] cr19_emb_cache_caps_none (0 !dyn, --caps none clean)")
     t))
 
-;; Runs ptxas -v on one kernel for one arch, verifying 0 stack / 0 spill / 0 warnings / 0 bra.uni.
+;; True when thunk raises an error whose message contains `needle` (non-vacuous fail-closed check).
+(def- raises-with-p ((thunk (fn () any)) (needle str)) -> bool !try
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'err) (s/contains (str (at r 1)) needle))))
+
+;; Parses `Used N registers` from a `ptxas -v` log, returning -1 if absent.
+(def- parse-ptxas-regs ((log str)) -> i64
+  (let ((idx (string-find log "Used " 0)))
+    (if (fx< idx 0) -1
+      (let* ((start (fx+ idx 5))
+             (end (string-find log " registers" start)))
+        (if (fx<= end start) -1 (int (sub log start end)))))))
+
+;; Maximum allowed register count per kernel/arch (pins zero occupancy regression across ptxas 12.8 & 13.3).
+(def- ptx-reg-ceiling ((nm str) (arch str)) -> i64
+  (cond
+    ((s/contains nm "adagrad") (if (equal arch "sm_86") 35 29))
+    ((equal arch "sm_86") 14)
+    (t 20)))
+
+;; Runs ptxas -v on one kernel for one arch, verifying 0 stack / 0 spill / 0 warnings / 0 bra.uni / reg ceiling.
 (def- check-ptxas-one! ((ptxas str) (dir str) (arch str) (ks ec/EmbCacheKSpec)) -> bool (!fs !exec !try)
   (let* ((nm (ec/embcachekspec-name ks))
          (ptx (ec/embcachekspec-ptx ks))
@@ -88,7 +108,9 @@
          (ofile (cat dir "/" nm "_" arch ".cubin"))
          (_w (write-file pfile ptx))
          (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) "-o" ofile pfile) ""))
-         (log (cat (at r 1) "\n" (at r 2))))
+         (log (cat (at r 1) "\n" (at r 2)))
+         (regs (parse-ptxas-regs log))
+         (ceil (ptx-reg-ceiling nm arch)))
     (check (cat "ptxas " nm "/" arch ": " log) (fx= (at r 0) 0))
     (check (cat nm "/" arch " 0 stack: " log)
            (or (not (s/contains log "stack frame")) (s/contains log "0 bytes stack frame")))
@@ -97,6 +119,7 @@
     (check (cat nm "/" arch " 0 spill loads: " log)
            (or (not (s/contains log "spill loads")) (s/contains log "0 bytes spill loads")))
     (check (cat nm "/" arch " 0 warnings: " log) (not (s/contains log "warning")))
+    (check (cat nm "/" arch " regs=" (str regs) " <= " (str ceil)) (and (fx> regs 0) (fx<= regs ceil)))
     t))
 
 ;; Runs ptxas -v across a list of kernels for one arch.
@@ -321,8 +344,124 @@
                              (rm/make-stentry "table_ids" "I64" (list 1) t1)
                              (rm/make-stentry "weights" "F32" (list 1 4) w1))
                        "2" "4")))
-    (print "[OK] cr19_emb_cache_hostile_safetensors (14 hostile decode cases fail-closed without raising)")
+    (check "hostile: invalid cache_slots metadata (not multiple of 4)"
+           (st-decode-err-p
+             (ok "craft-cs3"
+                 (rm/st-encode e-ok (put (put (put (map) "num_tables" "2") "dim" "4") "cache_slots" "3")))))
+    (check "hostile: invalid cache_slots metadata (non-int)"
+           (st-decode-err-p
+             (ok "craft-cs-abc"
+                 (rm/st-encode e-ok (put (put (put (map) "num_tables" "2") "dim" "4") "cache_slots" "abc")))))
+    (print "[OK] cr19_emb_cache_hostile_safetensors (16 hostile decode cases fail-closed without raising)")
     t))
+
+;; Verifies host-side overflow, bounds, BackingStore key validation, and EmbCacheCfg/StepCfg hardening.
+(def- check-host-hardening! () -> bool (!io !try)
+  ;; 1. emb-cache-dedup-grads 61-bit fx* wraparound & upper bounds (must raise validation error, NOT OOB!)
+  (check "dedup-grads 61-bit dim wrap rejected cleanly"
+         (raises-with-p
+           (lambda () (ec/emb-cache-dedup-grads (i32-vec-make 4 0) (f32-vec-make 4 1.0) 4 576460752303423489))
+           "emb-cache-dedup-grads: invalid"))
+  (check "dedup-grads dim > 65536 rejected"
+         (raises-with-p
+           (lambda () (ec/emb-cache-dedup-grads (i32-vec-make 0 0) (f32-vec-make 0 0.0) 4 65537))
+           "emb-cache-dedup-grads: invalid"))
+  (check "dedup-grads cache-slots > 16M rejected"
+         (raises-with-p
+           (lambda () (ec/emb-cache-dedup-grads (i32-vec-make 0 0) (f32-vec-make 0 0.0) 16777217 4))
+           "emb-cache-dedup-grads: invalid"))
+  ;; 2. emb-cache-validate-unique-slots! upper bound & pigeonhole fast-fail
+  (check "validate-unique-slots! cache-slots > 16M rejected"
+         (raises-with-p
+           (lambda () (ec/emb-cache-validate-unique-slots! (i32-vec-make 1 0) 16777217))
+           "emb-cache-validate-unique-slots!: invalid"))
+  (check "validate-unique-slots! len > cache-slots rejected fast"
+         (raises-with-p
+           (lambda () (ec/emb-cache-validate-unique-slots! (i32-vec-make 5 0) 4))
+           "exceeds cache-slots"))
+  ;; 3. emb-cache-cfg-ok-p lr-bits / eps-bits finite bounds
+  (check "cfg-ok accepts lr=0.0, -0.0, FLT_MAX and eps=min-subnorm, FLT_MAX"
+         (and (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 0 1))
+              (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 2147483648 1))
+              (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 2139095039 2139095039))))
+  (check "cfg-ok rejects lr=+Inf/NaN/neg/oob and eps=0/-0/+Inf/NaN/neg/oob"
+         (and (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 2139095040 841731191)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 2143289344 841731191)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 3212836864 841731191)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 2147483649 841731191)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 -1 841731191)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 4294967296 841731191)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 1008981770 0)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 1008981770 2147483648)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 1008981770 2139095040)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 1008981770 2143289344)))
+              (not (ec/emb-cache-cfg-ok-p (ec/make-embcachecfg 'f32 'sum 4 16 32 1008981770 -1)))))
+  ;; 4. state-init / backing-store-init / BackingStore key bounds / safetensors-encode cache-slots
+  (check "state-init num-tables > 1048576 rejected"
+         (raises-with-p (lambda () (ec/emb-cache-state-init 1048577 4)) "emb-cache-state-init: invalid"))
+  (check "backing-store-init num-tables > 1048576 rejected"
+         (raises-with-p (lambda () (ec/backing-store-init 1048577 4)) "backing-store-init: invalid"))
+  (let ((bs (ec/backing-store-init 2 4))
+        (row (f32-vec-make 4 1.0)))
+    (check "bs-get-row neg tid rejected" (raises-with-p (lambda () (ec/backing-store-get-row bs -1 0)) "key out of range"))
+    (check "bs-get-row oob tid rejected" (raises-with-p (lambda () (ec/backing-store-get-row bs 2 0)) "key out of range"))
+    (check "bs-get-row neg rid rejected" (raises-with-p (lambda () (ec/backing-store-get-row bs 0 -1)) "key out of range"))
+    (check "bs-put-row neg tid rejected" (raises-with-p (lambda () (ec/backing-store-put-row bs -1 0 row)) "key out of range"))
+    (check "bs-put-row oob tid rejected" (raises-with-p (lambda () (ec/backing-store-put-row bs 2 0 row)) "key out of range"))
+    (check "bs-put-row neg rid rejected" (raises-with-p (lambda () (ec/backing-store-put-row bs 0 -5 row)) "key out of range"))
+    (check "bs-get-opt neg rid rejected" (raises-with-p (lambda () (ec/backing-store-get-opt bs 0 -1)) "key out of range"))
+    (check "bs-put-opt oob tid rejected" (raises-with-p (lambda () (ec/backing-store-put-opt bs 2 0 row)) "key out of range"))
+    (check "bs-fetch-batch neg tid rejected"
+           (raises-with-p (lambda () (ec/backing-store-fetch-batch bs (i64-vec-make 1 -1) (i64-vec-make 1 0))) "key out of range"))
+    (check "bs-writeback-batch neg rid rejected"
+           (raises-with-p (lambda () (ec/backing-store-writeback-batch bs (i64-vec-make 1 0) (i64-vec-make 1 -2) row)) "key out of range"))
+    (check "st-encode rejects invalid cache-slots (-1, 0, 3, 6, 16777220)"
+           (and (eq (car (ec/emb-cache-safetensors-encode bs -1)) 'err)
+                (eq (car (ec/emb-cache-safetensors-encode bs 0)) 'err)
+                (eq (car (ec/emb-cache-safetensors-encode bs 3)) 'err)
+                (eq (car (ec/emb-cache-safetensors-encode bs 6)) 'err)
+                (eq (car (ec/emb-cache-safetensors-encode bs 16777220)) 'err))))
+  ;; 5. check-step-cfg! 61-bit nb*d wraparound, nnz u32/i32 bound, mm/mu <= cs, lr/eps finite checks
+  (let ((lr0 (ec/emb-cache-f32-bits-lr-default))
+        (ep0 (ec/emb-cache-f32-bits-eps-default)))
+    (check "step-cfg rejects 61-bit nb*d wrap (nb = 2^56+1)"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 72057594037927937 1 0 0 0 nil lr0 ep0)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg rejects nb > 16M"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 16777217 1 0 0 0 nil lr0 ep0)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg rejects nnz > i32 max"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 1 2147483648 0 0 0 nil lr0 ep0)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg rejects mm > cs"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 0 0 0 5 0 nil lr0 ep0)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg rejects mu > cs"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 0 0 0 0 5 nil lr0 ep0)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg rejects mu > 0 with lr=+Inf"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 0 0 0 0 2 nil 2139095040 ep0)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg rejects mu > 0 with eps=+Inf"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 0 0 0 0 2 nil lr0 2139095040)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg rejects mu > 0 with eps=0"
+           (raises-with-p
+             (lambda () (ec/emb-cache-step-input-keys (ec/make-embcachestepcfg 'f32 'sum 4 32 0 0 0 0 2 nil lr0 0)))
+             "invalid EmbCacheStepCfg"))
+    (check "step-cfg accepts valid max boundaries (nb=16M, nnz=2^31-1, mm=cs, mu=cs, lr=FLT_MAX, eps=1)"
+           (fx> (length (ec/emb-cache-step-input-keys
+                          (ec/make-embcachestepcfg 'f32 'sum 4 32 16777216 2147483647 4 4 4 t 2139095039 1)))
+                0)))
+  (print "[OK] cr19_emb_cache_host_hardening (61-bit wrap, u32/i32 caps, BackingStore bounds, lr/eps finite, pigeonhole)")
+  t)
 
 ;; Builds `n` keys that saturate a small cache, then evicts them and verifies O(1) max-probe.
 (def- fill-seq-rids! ((tids !i64-vec) (rids !i64-vec) (i i64) (n i64) (base i64)) -> (pair i64-vec i64-vec)
@@ -410,7 +549,209 @@
                 ", dirty_wb=" (str (ec/embcachestate-total-dirty-wb st1))
                 ", bit-exact weights+opt_state + .safetensors v1 round-trip)")))
   (check-hostile-safetensors!)
+  (check-host-hardening!)
   (check-dedup-and-o1-probe!)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 1c: GPU-Free Semantic PTX Guard-Prologue Evaluator (All 7 Kernels)
+;; ---------------------------------------------------------------------------
+
+;; Parses a hex string (without prefix) into a non-negative i64.
+(def- ptx-hex-u32 ((h str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (byte h i))
+           (v (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t (error (cat "ptx-emu: bad hex " h))))))
+      (ptx-hex-u32 h (fx+ i 1) n (fx+ (fxshl acc 4) v)))))
+
+;; Parses a PTX immediate (decimal or 0fXXXXXXXX IEEE-754 binary32 hex) or register lookup.
+(def- ptx-eval-arg ((tok str) (regs (map str i64))) -> i64
+  (let ((t0 (s/trim tok)))
+    (cond
+      ((s/starts-with t0 "%") (if (has regs t0) (get regs t0) (error (cat "ptx-emu: undef reg " t0))))
+      ((s/starts-with t0 "0f") (ptx-hex-u32 (sub t0 2 (len t0)) 0 (fx- (len t0) 2) 0))
+      (t (int t0)))))
+
+;; Maps non-NaN IEEE-754 binary32 u32 bits to an exact signed order key (-0.0 == +0.0 == 0).
+(def- f32-bits-order-key ((b i64)) -> i64
+  (let ((u (fxand b 4294967295)))
+    (cond
+      ((fx= (fxand u 2147483647) 0) 0)
+      ((fx>= u 2147483648) (fx- 0 (fxand u 2147483647)))
+      (t u))))
+
+;; True when u32 IEEE-754 binary32 bit pattern `b` is NaN.
+(def- f32-bits-nan-p ((b i64)) -> bool
+  (fx> (fxand b 2147483647) 2139095040))
+
+;; Evaluates a PTX setp comparison (`u32`, `u64`, or `f32` unordered) returning 1 or 0.
+(def- ptx-eval-setp ((op str) (a i64) (b i64)) -> i64
+  (let ((res
+          (cond
+            ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64")) (fx= a b))
+            ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64")) (not (fx= a b)))
+            ((or (equal op "setp.lt.u32") (equal op "setp.lt.u64")) (fx< a b))
+            ((or (equal op "setp.gt.u32") (equal op "setp.gt.u64")) (fx> a b))
+            ((or (equal op "setp.ge.u32") (equal op "setp.ge.u64")) (fx>= a b))
+            ((equal op "setp.ltu.f32")
+             (or (f32-bits-nan-p a) (f32-bits-nan-p b) (fx< (f32-bits-order-key a) (f32-bits-order-key b))))
+            ((equal op "setp.leu.f32")
+             (or (f32-bits-nan-p a) (f32-bits-nan-p b) (fx<= (f32-bits-order-key a) (f32-bits-order-key b))))
+            ((equal op "setp.gtu.f32")
+             (or (f32-bits-nan-p a) (f32-bits-nan-p b) (fx> (f32-bits-order-key a) (f32-bits-order-key b))))
+            (t (error (cat "ptx-emu: unsupported setp " op))))))
+    (if res 1 0)))
+
+;; Splits a PTX statement body on whitespace/commas/brackets into clean tokens.
+(def- ptx-toks-clean ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (let* ((w0 (s/trim (car xs)))
+           (w1 (s/replace-all (s/replace-all (s/replace-all w0 "," "") "[" "") "]" "")))
+      (ptx-toks-clean (cdr xs) (if (fx> (len w1) 0) (cons w1 acc) acc)))))
+
+;; Executes one PTX guard statement, returning `(cons status regs)` where status is 'cont, 'trap, or 'reached.
+(def- ptx-exec-stmt ((stmt str) (params (map str i64)) (regs (map str i64))) -> (pair sym (map str i64))
+  (let ((st (s/trim stmt)))
+    (cond
+      ((or (fx= (len st) 0) (s/starts-with st ".") (s/starts-with st "//") (s/ends-with st ":")
+           (s/starts-with st "p_") (equal st "{") (equal st "}") (equal st ") {"))
+       (cons 'cont regs))
+      ((s/starts-with st "ld.global") (cons 'reached regs))
+      ((s/starts-with st "@%p_bad trap")
+       (if (fx= (map-get-or regs "%p_bad" 0) 0) (cons 'cont regs) (cons 'trap regs)))
+      (t
+       (let* ((toks (ptx-toks-clean (s/split-ws st) nil))
+              (op (car toks)) (dst (at toks 1)))
+         (cond
+           ((or (equal op "mov.u32") (equal op "mov.b32") (equal op "cvt.u64.u32"))
+            (cons 'cont (put regs dst (ptx-eval-arg (at toks 2) regs))))
+           ((or (equal op "ld.param.u32") (equal op "ld.param.u64"))
+            (let ((pn (at toks 2)))
+              (if (has params pn)
+                (cons 'cont (put regs dst (get params pn)))
+                (error (cat "ptx-emu: missing param " pn)))))
+           ((equal op "mul.wide.u32")
+            (cons 'cont (put regs dst (fx* (ptx-eval-arg (at toks 2) regs) (ptx-eval-arg (at toks 3) regs)))))
+           ((equal op "add.u64")
+            (cons 'cont (put regs dst (fx+ (ptx-eval-arg (at toks 2) regs) (ptx-eval-arg (at toks 3) regs)))))
+           ((equal op "and.b64")
+            (cons 'cont (put regs dst (fxand (ptx-eval-arg (at toks 2) regs) (ptx-eval-arg (at toks 3) regs)))))
+           ((s/starts-with op "setp.")
+            (cons 'cont (put regs dst (ptx-eval-setp op (ptx-eval-arg (at toks 2) regs) (ptx-eval-arg (at toks 3) regs)))))
+           (t (error (cat "ptx-emu: unexpected guard op: " st)))))))))
+
+;; Runs a sequence of semicolon-delimited PTX statements in one line.
+(def- ptx-exec-stmts ((stmts (list str)) (params (map str i64)) (regs (map str i64))) -> (pair sym (map str i64))
+  (if (null stmts) (cons 'cont regs)
+    (let ((r (ptx-exec-stmt (car stmts) params regs)))
+      (if (eq (car r) 'cont) (ptx-exec-stmts (cdr stmts) params (cdr r)) r))))
+
+;; Evaluates emitted PTX lines until trap or first global memory access ('reached).
+(def- ptx-run-guard-lines ((lines (list str)) (in-body bool) (params (map str i64))
+                           (regs (map str i64))) -> sym
+  (if (null lines) 'eof
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not in-body)
+         (ptx-run-guard-lines (cdr lines) (s/contains ln "{") params regs))
+        ((or (s/starts-with ln ".reg") (s/starts-with ln ".param"))
+         (ptx-run-guard-lines (cdr lines) t params regs))
+        (t
+         (let ((r (ptx-exec-stmts (s/split-str ln ";") params regs)))
+           (if (eq (car r) 'cont) (ptx-run-guard-lines (cdr lines) t params (cdr r)) (car r))))))))
+
+;; Runs a kernel's emitted PTX guard prologue with launch geometry & params; returns 'trap or 'reached.
+(def- eval-ptx-guard ((ptx str) (params (map str i64)) (ntx i64) (ncx i64)) -> sym
+  (let ((regs0 (put (put (put (put (put (put (put (put (map) "%ntid.x" ntx) "%ntid.y" 1) "%ntid.z" 1)
+                                   "%nctaid.x" ncx) "%nctaid.y" 1) "%nctaid.z" 1)
+                         "%ctaid.x" 0) "%tid.x" 0)))
+    (ptx-run-guard-lines (s/split-lines ptx) nil params regs0)))
+
+;; Builds a valid default param map for scatter or gather PTX guard emulation.
+(def- copy-params ((m i64) (cs i64) (d i64)) -> (map str i64)
+  (put (put (put (put (put (put (put (put (put (put (put (map)
+         "p_src" 65536) "p_src_len" (fx* m d))
+         "p_dst" 131072) "p_dst_len" (fx* m d))
+         "p_slots" 196608) "p_slots_len" m)
+         "p_cache" 262144) "p_cache_len" (fx* cs d))
+         "p_M" m) "p_cache_slots" cs) "p_D" d))
+
+;; Builds a valid default param map for adagrad PTX guard emulation.
+(def- ada-params ((m i64) (cs i64) (d i64) (lrb i64) (epsb i64)) -> (map str i64)
+  (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+         "p_slots" 65536) "p_slots_len" m)
+         "p_grads" 131072) "p_grads_len" (fx* m d))
+         "p_cache" 196608) "p_cache_len" (fx* cs d))
+         "p_state" 262144) "p_state_len" (fx* cs d))
+         "p_dirty" 327680) "p_dirty_len" cs)
+         "p_M" m) "p_cache_slots" cs) "p_D" d)
+         "p_lr_bits" lrb) "p_eps_bits" epsb))
+
+;; Verifies scatter & gather PTX guards for one dtype across valid boundaries, NULL ptrs, misalignment, and M>cs.
+(def- check-copy-guards-dt! ((dt sym)) -> bool
+  (let* ((sp (ec/emb-cache-scatter-ptx-for "sm_80" dt))
+         (gp (ec/emb-cache-gather-ptx-for "sm_80" dt))
+         (p-ok (copy-params 4 4 65536))
+         (p-gt (copy-params 5 4 8))
+         (bad-al (if (eq dt 'f32) 2 1)))
+    (check (cat "scatter/" (str dt) " valid max D=65536 M=cs reaches") (eq (eval-ptx-guard sp p-ok 256 4) 'reached))
+    (check (cat "gather/" (str dt) " valid max D=65536 M=cs reaches") (eq (eval-ptx-guard gp p-ok 256 4) 'reached))
+    (check (cat "scatter/" (str dt) " NULL src traps") (eq (eval-ptx-guard sp (put p-ok "p_src" 0) 256 4) 'trap))
+    (check (cat "scatter/" (str dt) " NULL slots traps") (eq (eval-ptx-guard sp (put p-ok "p_slots" 0) 256 4) 'trap))
+    (check (cat "scatter/" (str dt) " NULL cache traps") (eq (eval-ptx-guard sp (put p-ok "p_cache" 0) 256 4) 'trap))
+    (check (cat "gather/" (str dt) " NULL cache traps") (eq (eval-ptx-guard gp (put p-ok "p_cache" 0) 256 4) 'trap))
+    (check (cat "gather/" (str dt) " NULL slots traps") (eq (eval-ptx-guard gp (put p-ok "p_slots" 0) 256 4) 'trap))
+    (check (cat "gather/" (str dt) " NULL dst traps") (eq (eval-ptx-guard gp (put p-ok "p_dst" 0) 256 4) 'trap))
+    (check (cat "scatter/" (str dt) " misaligned src traps") (eq (eval-ptx-guard sp (put p-ok "p_src" (fx+ 65536 bad-al)) 256 4) 'trap))
+    (check (cat "gather/" (str dt) " misaligned dst traps") (eq (eval-ptx-guard gp (put p-ok "p_dst" (fx+ 131072 bad-al)) 256 4) 'trap))
+    (check (cat "scatter/" (str dt) " M > cslots traps") (eq (eval-ptx-guard sp p-gt 256 5) 'trap))
+    (check (cat "gather/" (str dt) " M > cslots reaches (read-only)") (eq (eval-ptx-guard gp p-gt 256 5) 'reached))
+    (check (cat "scatter/" (str dt) " short cache_len traps") (eq (eval-ptx-guard sp (put p-ok "p_cache_len" 1) 256 4) 'trap))
+    (check (cat "scatter/" (str dt) " bad ntid.x=128 traps") (eq (eval-ptx-guard sp p-ok 128 4) 'trap))
+    t))
+
+;; Gate 1c: Semantic GPU-free PTX guard-prologue verification across all 7 kernels.
+(def- gate-ptx-guard-emu! () -> bool !io
+  (check-copy-guards-dt! 'f32)
+  (check-copy-guards-dt! 'bf16)
+  (check-copy-guards-dt! 'f16)
+  (let* ((ap (ec/emb-cache-adagrad-ptx-for "sm_80"))
+         (lr0 (ec/emb-cache-f32-bits-lr-default))
+         (ep0 (ec/emb-cache-f32-bits-eps-default))
+         (p-ok (ada-params 4 4 65536 lr0 ep0)))
+    ;; Valid boundary controls (0 false traps!)
+    (check "adagrad valid default reaches" (eq (eval-ptx-guard ap p-ok 256 4) 'reached))
+    (check "adagrad valid lr=0.0 reaches" (eq (eval-ptx-guard ap (put p-ok "p_lr_bits" 0) 256 4) 'reached))
+    (check "adagrad valid lr=-0.0 reaches" (eq (eval-ptx-guard ap (put p-ok "p_lr_bits" 2147483648) 256 4) 'reached))
+    (check "adagrad valid lr=FLT_MAX eps=min-subnorm reaches"
+           (eq (eval-ptx-guard ap (put (put p-ok "p_lr_bits" 2139095039) "p_eps_bits" 1) 256 4) 'reached))
+    (check "adagrad valid eps=FLT_MAX reaches"
+           (eq (eval-ptx-guard ap (put p-ok "p_eps_bits" 2139095039) 256 4) 'reached))
+    ;; NULL pointer traps (every single pointer param individually!)
+    (check "adagrad NULL slots traps" (eq (eval-ptx-guard ap (put p-ok "p_slots" 0) 256 4) 'trap))
+    (check "adagrad NULL grads traps" (eq (eval-ptx-guard ap (put p-ok "p_grads" 0) 256 4) 'trap))
+    (check "adagrad NULL cache traps" (eq (eval-ptx-guard ap (put p-ok "p_cache" 0) 256 4) 'trap))
+    (check "adagrad NULL state traps" (eq (eval-ptx-guard ap (put p-ok "p_state" 0) 256 4) 'trap))
+    (check "adagrad NULL dirty traps" (eq (eval-ptx-guard ap (put p-ok "p_dirty" 0) 256 4) 'trap))
+    ;; +Inf / -Inf / NaN / negative lr & eps traps
+    (check "adagrad lr=+Inf traps" (eq (eval-ptx-guard ap (put p-ok "p_lr_bits" 2139095040) 256 4) 'trap))
+    (check "adagrad lr=-Inf traps" (eq (eval-ptx-guard ap (put p-ok "p_lr_bits" 4286578688) 256 4) 'trap))
+    (check "adagrad lr=qNaN traps" (eq (eval-ptx-guard ap (put p-ok "p_lr_bits" 2143289344) 256 4) 'trap))
+    (check "adagrad lr=-1.0 traps" (eq (eval-ptx-guard ap (put p-ok "p_lr_bits" 3212836864) 256 4) 'trap))
+    (check "adagrad lr=-subnorm traps" (eq (eval-ptx-guard ap (put p-ok "p_lr_bits" 2147483649) 256 4) 'trap))
+    (check "adagrad eps=0.0 traps" (eq (eval-ptx-guard ap (put p-ok "p_eps_bits" 0) 256 4) 'trap))
+    (check "adagrad eps=-0.0 traps" (eq (eval-ptx-guard ap (put p-ok "p_eps_bits" 2147483648) 256 4) 'trap))
+    (check "adagrad eps=+Inf traps" (eq (eval-ptx-guard ap (put p-ok "p_eps_bits" 2139095040) 256 4) 'trap))
+    (check "adagrad eps=qNaN traps" (eq (eval-ptx-guard ap (put p-ok "p_eps_bits" 2143289344) 256 4) 'trap))
+    (check "adagrad eps=-1.0 traps" (eq (eval-ptx-guard ap (put p-ok "p_eps_bits" 3212836864) 256 4) 'trap))
+    ;; Pigeonhole M > cslots & dimension/slice traps
+    (check "adagrad M > cslots traps" (eq (eval-ptx-guard ap (ada-params 5 4 8 lr0 ep0) 256 5) 'trap))
+    (check "adagrad short dirty_len traps" (eq (eval-ptx-guard ap (put p-ok "p_dirty_len" 3) 256 4) 'trap))
+    (check "adagrad misaligned dirty traps" (eq (eval-ptx-guard ap (put p-ok "p_dirty" 327682) 256 4) 'trap)))
+  (print "[OK] cr19_emb_cache_ptx_guard_emu (all 7 kernels: NULL ptrs, +Inf/NaN/neg lr&eps, M>cslots, valid max bounds)")
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -576,6 +917,11 @@
     "  if (mode == 13) lr_b = 0xbf800000u;\n"
     "  if (mode == 14) eps_b = 0x00000000u;\n"
     "  if (mode == 15) dlen = 3;\n"
+    "  if (mode == 16) lr_b = 0x7f800000u;\n"
+    "  if (mode == 17) eps_b = 0x7f800000u;\n"
+    "  if (mode == 18) d0 = 0;\n"
+    "  if (mode == 19) d4 = 0;\n"
+    "  if (mode == 20) { M = 5; gx = 5; slen = 40; klen = 5; }\n"
     "  CUresult r;\n"
     "  if (mode >= 12) {\n"
     "    void *a[] = {&d1,&klen,&d0,&slen,&d2,&clen,&d3,&clen,&d4,&dlen,&M,&cs,&D,&lr_b,&eps_b};\n"
@@ -615,9 +961,9 @@
     "  if (!san) {\n"
     "    int ok_modes[3] = {0, 9, 12};\n"
     "    for (int i = 0; i < 3; ++i) if (run_trap_child(argv[0], dir, ok_modes[i]) != 0) return 20 + i;\n"
-    "    int trap_modes[13] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13, 14, 15};\n"
-    "    for (int i = 0; i < 13; ++i) if (run_trap_child(argv[0], dir, trap_modes[i]) != 19) return 30 + i;\n"
-    "    printf(\"[OK] gpu_cr19_emb_cache_parity_traps (f32/bf16/f16 scatter+gather+adagrad x 6 dims x aligned/+2B/+4B + 13x 719 traps + 3x OK)\\n\");\n  }\n"
+    "    int trap_modes[18] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20};\n"
+    "    for (int i = 0; i < 18; ++i) if (run_trap_child(argv[0], dir, trap_modes[i]) != 19) return 30 + i;\n"
+    "    printf(\"[OK] gpu_cr19_emb_cache_parity_traps (f32/bf16/f16 scatter+gather+adagrad x 6 dims x aligned/+2B/+4B + 18x 719 traps + 3x OK)\\n\");\n  }\n"
     "  return 0;\n}\n"))
 
 ;; Writes all PTX kernel files into dir.
@@ -1011,6 +1357,7 @@
     (lambda ((dir str))
       (gate-caps! dir)
       (gate-pure-sim!)
+      (gate-ptx-guard-emu!)
       (gate-ptx-matrix! dir)
       (if (cuda-enabled-p)
         (if (gate-gpu-driver! dir) (gate-gpu-aba!) nil)
