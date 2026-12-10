@@ -154,60 +154,7 @@
   (def- jx-i64 ((xs (vec any)) (i i64) (lo i64) (hi i64)) -> (? i64)
     (if (and (fx>= i 0) (fx< i (vec-len xs))) (jv-i64 (vec-ref xs i) lo hi) nil))
 
-  ;; Extract Q4 rect [x y w h] starting at index 1 of command vec xs, or nil.
-  (def- jx-rect ((xs (vec any))) -> (? (vec i64))
-    (let ((x (jx-i64 xs 1 -536870912 536870911)) (y (jx-i64 xs 2 -536870912 536870911))
-          (w (jx-i64 xs 3 0 536870911)) (h (jx-i64 xs 4 0 536870911)))
-      (if (or (null x) (null y) (null w) (null h)) nil (vec x y w h))))
-
-  ;; Build a validated UiDrawCmd from a parsed Q4 rect vector rc.
-  (def- mk-rect-cmd ((kind i64) (rc (vec i64)) (arg i64) (rgba i64)) -> ds/UiDrawCmd
-    (ds/make-uidrawcmd kind (fxshr (vec-ref rc 0) 4) (fxshr (vec-ref rc 1) 4)
-                    (fxshr (vec-ref rc 2) 4) (fxshr (vec-ref rc 3) 4) arg rgba ""))
-
-  ;; Validate and decode one compact command JSON vector el; returns Ok [opt-cmd depth txt-used] or Err.
-  (def- decode-one-cmd ((el (vec any)) (mh i64) (depth i64) (tu i64)) -> (res/Result (vec any) str)
-    (let ((n (vec-len el)))
-      (if (or (fx< n 1) (not (stringp (vec-ref el 0))))
-        (ds/e-comp)
-        (let ((tag (vec-ref el 0)))
-          (cond
-            ((equal tag "pp")
-             (if (or (not (fx= n 1)) (fx<= depth 1)) (ds/e-comp)
-               (res/Ok (vec (ds/make-uidrawcmd (CMD-POP-CLIP) 0 0 0 0 0 0 "") (fx- depth 1) tu))))
-            ((equal tag "t")
-             (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
-                   (fs (jx-i64 el 3 16 4096)) (c (jx-i64 el 4 0 4294967295))
-                   (tv (if (and (fx= n 6) (stringp (vec-ref el 5))) (vec-ref el 5) nil)))
-               (cond
-                 ((or (null x) (null y) (null fs) (null c) (null tv)) (ds/e-comp))
-                 ((or (fx> (len tv) 128) (fx> (fx+ tu (len tv)) 1024) (fx>= (bytes-find-byte tv 0 0) 0))
-                  (res/Err "ERR_LIMIT: DrawText budget"))
-                 (t (res/Ok (vec (ds/make-uidrawcmd (CMD-DRAW-TEXT) (fxshr x 4) (fxshr y 4) 0 0 (fxshr fs 4) c tv)
-                                 depth (fx+ tu (len tv))))))))
-            (t
-             (let ((rc (if (fx>= n 5) (jx-rect el) nil)))
-               (cond
-                 ((null rc) (ds/e-comp))
-                 ((equal tag "pc")
-                  (if (or (not (fx= n 5)) (fx>= depth 128)) (ds/e-comp)
-                    (res/Ok (vec (mk-rect-cmd (CMD-PUSH-CLIP) rc 0 0) (fx+ depth 1) tu))))
-                 ((equal tag "r")
-                  (let ((c (jx-i64 el 5 0 4294967295)))
-                    (if (or (not (fx= n 6)) (null c)) (ds/e-comp)
-                      (res/Ok (vec (mk-rect-cmd (CMD-FILL-RECT) rc 0 c) depth tu)))))
-                 ((equal tag "h")
-                  (let ((nid (jx-i64 el 5 0 1000000)) (tid (jx-i64 el 6 0 mh)))
-                    (if (or (not (fx= n 7)) (null nid) (null tid)) (ds/e-comp) (res/Ok (vec nil depth tu)))))
-                 ((or (equal tag "rr") (equal tag "s"))
-                  (let* ((is-rr (equal tag "rr"))
-                         (a (jx-i64 el 5 0 (if is-rr 65536 4096))) (c (jx-i64 el 6 0 4294967295)))
-                    (if (or (not (fx= n 7)) (null a) (null c)) (ds/e-comp)
-                      (res/Ok (vec (mk-rect-cmd (if is-rr (CMD-FILL-RECT) (CMD-STROKE-RECT)) rc
-                                                (if is-rr (fxshr a 4) (ds/max-i 1 (fxshr a 4))) c) depth tu)))))
-                 (t (ds/e-comp))))))))))
-
-  ;; Validate and convert compact command vector cs into a list of UiDrawCmd.
+  ;; Validate and convert compact command vector cs into a list of UiDrawCmd without per-command tuple/rect allocs.
   (def- decode-cmds-loop ((cs (vec any)) (i i64) (mh i64) (depth i64) (tu i64) (acc (list ds/UiDrawCmd)))
     -> (res/Result (list ds/UiDrawCmd) str)
     (if (fx>= i (vec-len cs))
@@ -215,12 +162,66 @@
       (let ((el (vec-ref cs i)))
         (if (not (vecp el))
           (res/Err "ERR_COMPOSITOR: cmd not array")
-          (let ((r (decode-one-cmd el mh depth tu)))
-            (if (res/err-p r)
-              (res/Err (res/err-err r))
-              (let* ((v (res/ok-val r)) (c (vec-ref v 0)))
-                (decode-cmds-loop cs (fx+ i 1) mh (vec-ref v 1) (vec-ref v 2)
-                                  (if (null c) acc (cons c acc))))))))))
+          (let ((n (vec-len el)))
+            (if (or (fx< n 1) (not (stringp (vec-ref el 0))))
+              (res/Err "ERR_COMPOSITOR: invalid")
+              (let ((tag (vec-ref el 0)))
+                (cond
+                  ((equal tag "r")
+                   (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
+                         (w (jx-i64 el 3 0 536870911)) (h (jx-i64 el 4 0 536870911))
+                         (c (jx-i64 el 5 0 4294967295)))
+                     (if (or (not (fx= n 6)) (null x) (null y) (null w) (null h) (null c))
+                       (res/Err "ERR_COMPOSITOR: invalid")
+                       (decode-cmds-loop cs (fx+ i 1) mh depth tu
+                                         (cons (ds/make-uidrawcmd (CMD-FILL-RECT) (fxshr x 4) (fxshr y 4)
+                                                                  (fxshr w 4) (fxshr h 4) 0 c "") acc)))))
+                  ((equal tag "pp")
+                   (if (or (not (fx= n 1)) (fx<= depth 1))
+                     (res/Err "ERR_COMPOSITOR: invalid")
+                     (decode-cmds-loop cs (fx+ i 1) mh (fx- depth 1) tu
+                                       (cons (ds/make-uidrawcmd (CMD-POP-CLIP) 0 0 0 0 0 0 "") acc))))
+                  ((equal tag "t")
+                   (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
+                         (fs (jx-i64 el 3 16 4096)) (c (jx-i64 el 4 0 4294967295))
+                         (tv (if (and (fx= n 6) (stringp (vec-ref el 5))) (vec-ref el 5) nil)))
+                     (cond
+                       ((or (null x) (null y) (null fs) (null c) (null tv)) (res/Err "ERR_COMPOSITOR: invalid"))
+                       ((or (fx> (len tv) 128) (fx> (fx+ tu (len tv)) 1024) (fx>= (bytes-find-byte tv 0 0) 0))
+                        (res/Err "ERR_LIMIT: DrawText budget"))
+                       (t (decode-cmds-loop cs (fx+ i 1) mh depth (fx+ tu (len tv))
+                                            (cons (ds/make-uidrawcmd (CMD-DRAW-TEXT) (fxshr x 4) (fxshr y 4)
+                                                                     0 0 (fxshr fs 4) c tv) acc))))))
+                  (t (decode-cmds-other cs i mh depth tu acc el n tag))))))))))
+
+  ;; Validate non-FillRect/Text/PopClip compact commands ("pc", "h", "rr", "s") and continue decode-cmds-loop.
+  (def- decode-cmds-other ((cs (vec any)) (i i64) (mh i64) (depth i64) (tu i64) (acc (list ds/UiDrawCmd))
+                           (el (vec any)) (n i64) (tag str)) -> (res/Result (list ds/UiDrawCmd) str)
+    (let ((x (jx-i64 el 1 -536870912 536870911)) (y (jx-i64 el 2 -536870912 536870911))
+          (w (jx-i64 el 3 0 536870911)) (h (jx-i64 el 4 0 536870911)))
+      (cond
+        ((or (fx< n 5) (null x) (null y) (null w) (null h)) (res/Err "ERR_COMPOSITOR: invalid"))
+        ((equal tag "pc")
+         (if (or (not (fx= n 5)) (fx>= depth 128))
+           (res/Err "ERR_COMPOSITOR: invalid")
+           (decode-cmds-loop cs (fx+ i 1) mh (fx+ depth 1) tu
+                             (cons (ds/make-uidrawcmd (CMD-PUSH-CLIP) (fxshr x 4) (fxshr y 4)
+                                                      (fxshr w 4) (fxshr h 4) 0 0 "") acc))))
+        ((equal tag "h")
+         (let ((nid (jx-i64 el 5 0 1000000)) (tid (jx-i64 el 6 0 mh)))
+           (if (or (not (fx= n 7)) (null nid) (null tid))
+             (res/Err "ERR_COMPOSITOR: invalid")
+             (decode-cmds-loop cs (fx+ i 1) mh depth tu acc))))
+        ((or (equal tag "rr") (equal tag "s"))
+         (let* ((is-rr (equal tag "rr"))
+                (a (jx-i64 el 5 0 (if is-rr 65536 4096))) (c (jx-i64 el 6 0 4294967295)))
+           (if (or (not (fx= n 7)) (null a) (null c))
+             (res/Err "ERR_COMPOSITOR: invalid")
+             (decode-cmds-loop cs (fx+ i 1) mh depth tu
+                               (cons (ds/make-uidrawcmd (if is-rr (CMD-FILL-RECT) (CMD-STROKE-RECT))
+                                                        (fxshr x 4) (fxshr y 4) (fxshr w 4) (fxshr h 4)
+                                                        (if is-rr (fxshr a 4) (ds/max-i 1 (fxshr a 4))) c "") acc)))))
+        (t (res/Err "ERR_COMPOSITOR: invalid")))))
 
   ;; Strict CompactDisplayFrame decoder + validator over shared pure os_ui_json_lite.
   (def- decode-compact-frame ((raw str) (max-w i64) (max-h i64)) -> (res/Result (vec any) str)
@@ -237,7 +238,7 @@
                    (cs (if (has obj "c") (get obj "c") nil)))
               (cond
                 ((or (null ver) (null seq) (null w) (null h) (null bg) (null mh)
-                     (not (vecp cs)) (fx> (vec-len cs) 48) (not (fx= (len (map-keys obj)) 7)))
+                     (not (vecp cs)) (fx> (vec-len cs) 48) (not (fx= (map-len obj) 7)))
                  (ds/e-comp))
                 ((fx> (fx* w h) (ds/UI-MAX-VIEWPORT-PX)) (res/Err "ERR_LIMIT: viewport"))
                 (t (let ((cr (decode-cmds-loop cs 0 mh 1 0 nil)))
@@ -411,8 +412,9 @@
     (if (null ps)
       best
       (let* ((p (car ps))
-             (hit (and (fx>= x (uipaint-x p)) (fx< x (fx+ (uipaint-x p) (uipaint-w p)))
-                       (fx>= y (uipaint-y p)) (fx< y (fx+ (uipaint-y p) (uipaint-h p))))))
+             (dx (fx- x (uipaint-x p)))
+             (dy (fx- y (uipaint-y p)))
+             (hit (and (fx>= dx 0) (fx< dx (uipaint-w p)) (fx>= dy 0) (fx< dy (uipaint-h p)))))
         (paint-loop (cdr ps) x y (if hit p best)))))
 
   ;; The topmost painted surface at pixel (x, y), or 0 for the TCB (strip, background, off screen).
