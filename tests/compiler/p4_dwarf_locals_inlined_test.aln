@@ -910,6 +910,88 @@
                        ok-exact out))))))
     (fx+ f0 (fx+ f1 f2))))
 
+;; Program exercising disjoint sibling-branch same-name locals (`branch-shadow`) and tail-position inlined call (`tail-wrap`).
+(def- n5-soundness-program () -> str
+  (cat
+    "(def- sink (x) (!io) (print x) x)\n"
+    "(def- leaf-mul (x) (fx* x 5))\n"
+    "(def- tail-inl (x) (fx+ (leaf-mul x) 1))\n"
+    "(def tail-wrap (x) (tail-inl x))\n"
+    "(def branch-shadow (c a) (!io)\n"
+    "  (if (fx= c 0)\n"
+    "    (let ((x (fx+ a 111)))\n"
+    "      (sink x)\n"
+    "      (fx+ x 1))\n"
+    "    (let ((x (fx+ a 222)))\n"
+    "      (sink x)\n"
+    "      (fx+ x 2))))\n"
+    "(def main () (!io)\n"
+    "  (sink (tail-wrap 7))\n"
+    "  (branch-shadow 0 5)\n"
+    "  (branch-shadow 1 5)\n"
+    "  0)\n"
+    "(main)\n"))
+
+;; Extract the concrete (non-abstract) `DW_TAG_subprogram` block for `fn-name` starting from `from`, or `""` if absent.
+(def- extract-concrete-subp-loop ((dump str) (needle str) (from i64)) -> str
+  (let ((pos (string-find dump needle from)))
+    (if (fx< pos 0)
+      ""
+      (let* ((nxt (string-find dump "DW_TAG_subprogram" (fx+ pos (len needle))))
+             (blk (sub dump pos (if (fx< nxt 0) (len dump) nxt))))
+        (cond
+          ((has-sub-p blk "DW_AT_low_pc") blk)
+          ((fx< nxt 0) "")
+          (t (extract-concrete-subp-loop dump needle nxt)))))))
+
+;; Verify N5: disjoint sibling-branch locals preserved, tail-inline closes before cold stack guard, and AArch64 `cidr`
+;; emits 0 uninitialized pre-store `'mem` ranges on `stp`-paired call spills.
+(def- test-n5-dwarf-soundness ((cli str) (work str) (dd any)) -> i64 (!io !fs !exec !try)
+  (let* ((src (sh/path-join work "n5_sound.aln"))
+         (bx (sh/path-join work "n5_sound_x64"))
+         (ba (sh/path-join work "n5_sound_a64"))
+         (_ (write-file src (n5-soundness-program)))
+         (rx (run-cmd (list cli "--file" src "--bin" bx "-O2" "-g")))
+         (ra (run-cmd (list cli "--target" "aarch64-linux" "--file" src "--bin" ba "-O2" "-g")))
+         (f0 (fx+ (chk "N5 x86-64 soundness probe builds at -O2 -g" (fx= (car rx) 0) (cdr rx))
+                  (chk "N5 AArch64 soundness probe builds at -O2 -g" (fx= (car ra) 0) (cdr ra)))))
+    (if (or (null dd) (not (fx= f0 0)))
+      f0
+      (let* ((vx (run-cmd (list dd "--verify" bx)))
+             (va (run-cmd (list dd "--verify" ba)))
+             (dx (run-cmd (list dd "--debug-info" bx)))
+             (da (run-cmd (list dd "--debug-info" ba)))
+             (bs-x (extract-concrete-subp-loop (cdr dx) "DW_AT_name\t(\"branch-shadow\")" 0))
+             (bs-a (extract-concrete-subp-loop (cdr da) "DW_AT_name\t(\"branch-shadow\")" 0))
+             (tw-x (extract-concrete-subp-loop (cdr dx) "DW_AT_name\t(\"tail-wrap\")" 0))
+             (tw-lo (parse-attr-hex tw-x "DW_AT_low_pc\t(0x"))
+             (tw-hi (parse-attr-hex tw-x "DW_AT_high_pc\t(0x"))
+             (tw-inls (count-sub tw-x "DW_AT_abstract_origin\t(0x" 0 0))
+             ;; First `tail-inl` segment must close before the unlabeled cold stack guard (not span `[tw-lo, tw-hi)`).
+             (tw-split-ok (and (fx>= tw-lo 0) (fx> tw-hi tw-lo) (fx>= tw-inls 3)
+                               (let* ((hx (fmt-hex tw-hi))
+                                      (suf (cat (sub hx 2 (len hx)) ")")))
+                                 (fx<= (count-sub tw-x suf 0 0) 2))))
+             ;; AArch64 `cidr_test` built by `test-real-o2` must have no 8-byte pre-store uninit `b` in `numeric-tests`.
+             (ca (sh/path-join work "cidr_a64_O2_g"))
+             (dc (if (sh/file-p ca) (run-cmd (list dd "--debug-info" ca)) (cons 1 "")))
+             (nt-a (if (fx= (car dc) 0) (extract-concrete-subp-loop (cdr dc) "DW_AT_name\t(\"numeric-tests\")" 0) ""))
+             (nt-vrs (extract-subp-var-ranges (split-nl nt-a 0 nil) "" nil))
+             (nt-b (find-var-range nt-vrs "b"))
+             (ok-no-prestore (or (null nt-b) (fx> (fx- (at nt-b 3) (at nt-b 2)) 8))))
+        (fx+ (fx+ (chk "N5 x86-64 & AArch64 llvm-dwarfdump --verify 0 errors"
+                       (and (fx= (car vx) 0) (fx= (car va) 0)) (cat (cdr vx) (cdr va)))
+                  (chk "N5 disjoint sibling-branch locals: both x bindings preserved (x86-64 & AArch64)"
+                       (and (fx>= (count-sub bs-x "DW_AT_name\t(\"x\")" 0 0) 2)
+                            (fx>= (count-sub bs-a "DW_AT_name\t(\"x\")" 0 0) 2))
+                       (cat "x64=" (cat (str (count-sub bs-x "DW_AT_name\t(\"x\")" 0 0))
+                                        (cat " a64=" (str (count-sub bs-a "DW_AT_name\t(\"x\")" 0 0)))))))
+             (fx+ (chk "N5 tail-wrap inlined subroutine closes before unlabeled cold stack guard"
+                       tw-split-ok tw-x)
+                  (chk "N5 AArch64 cidr numeric-tests: no 8-byte uninitialized pre-store range on stp-paired spill"
+                       (and (fx= (car dc) 0) ok-no-prestore)
+                       (if (null nt-b) "clean" (str nt-b)))))))))
+
 ;; Entry point: create isolated temp workspace and verify locals + inlined frames on all 3 targets.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd0 (sh/cwd))
@@ -933,8 +1015,9 @@
                                      (fx+ (test-adv-and-par cli work dd gdb)
                                           (fx+ (fx+ (test-n1-frame-reuse cli work dd)
                                                     (test-n2-fpr-overwrite cli lib work dd objd))
-                                               (fx+ (test-n3-jt-join cli lib work dd objd)
-                                                    (test-n4-fused-len-gdb cli lib work dd gdb))))))))))))
+                                               (fx+ (fx+ (test-n3-jt-join cli lib work dd objd)
+                                                         (test-n4-fused-len-gdb cli lib work dd gdb))
+                                                    (test-n5-dwarf-soundness cli work dd))))))))))))
     (if (fx= fails 0)
       (progn (print "p4-dwarf-locals-inlined: ALL PASS") 0)
       (progn (print (cat "p4-dwarf-locals-inlined: " (cat (str fails) " check(s) failed"))) 1))))
