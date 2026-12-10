@@ -104,7 +104,10 @@ stage1_scrub_and_enter:
     mov %rdi, %r10        /* r10 = kernel_entry */
     mov %rsi, %r11        /* r11 = handoff_phys */
     mov %rdx, %r12        /* r12 = secret_phys */
-    mov %r9,  %rsp        /* switch immediately to kernel allowlist stack before wiping Stage-1 stack! */
+    /* Switch immediately to kernel allowlist stack with SysV ABI call-entry alignment (%rsp % 16 == 8) */
+    mov %r9,  %rsp
+    sub $8,   %rsp
+    movq $0,  (%rsp)      /* synthetic null return address */
 
     /* Scrub [scrub_base, scrub_base + scrub_len) in 8-byte qwords */
     mov %rcx, %rdi

@@ -390,7 +390,8 @@
          (s1-path (sh/path-join root "examples/alien_os/boot_stage1/stage1.aln"))
          (s1-cl (closure-bfs root memo (get memo "@stage1") nil nil))
          (w-cl (closure-bfs root memo (get memo "@bpk_wasm") nil nil))
-         (s1-paths (cons s1-path (mods-to-paths root (car s1-cl) nil)))
+         (s1-paths (cons s1-path (cons (sh/path-join root "examples/alien_os/boot_stage1/stage1_kvm_leaves.aln")
+                                       (mods-to-paths root (car s1-cl) nil))))
          (trap-hit (paths-find-trap s1-paths))
          (no-s1-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os/boot_stage1") (car s1-cl) (list "stage1.aln" "stage1_test.aln" "stage1_kvm_leaves.aln")))
          (no-w-sh (dir-no-shadow-p (sh/path-join root "examples/alien_os") (car w-cl) nil))
@@ -968,7 +969,7 @@
 ;; True when repo-relative path p belongs to the AlienOS Boot, Packages & Keystore (bpk) domain.
 (def- bpk-owned-path-p ((p str)) -> bool
   (any-pat-p p (list "lib/os_boot_*" "lib/os_keystore*" "lib/os_init*" "examples/alien_os/boot_stage1/*"
-                     "examples/alien_os/bpk_wasm.aln" "tests/run_os_boot_*" "tests/run_os_bpk_*"
+                     "examples/alien_os/bpk_wasm.aln" "tests/os_bpk_tpm_sim.c" "tests/run_os_boot_*" "tests/run_os_bpk_*"
                      "tests/run_os_vboot_*" "tests/run_os_keystore*" "tests/run_os_stage1_*" "tests/run_os_init_*"
                      "bench/alien_os/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBootAccess*"
                      "bench/verify/os/AlienOsBootCert.lean" "tools/scripts/alien-pkg.aln"
