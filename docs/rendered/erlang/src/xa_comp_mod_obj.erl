@@ -2054,7 +2054,14 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
         true -> nil;
         false -> xa_obj_x64_irs_rt_refs([EntryIr | [CbEnterIr | [ExpIr | al_cons(CbIr, UIrs)]]], #{}, nil)
     end,
-    ExtraRoots = xa_obj_rt_roots_for_opts(Cmod2, LibP, HasFfi, ExactP, true, IrRefs, BcloFlbls),
+    EbRoots = case (al_truthy(LibP) andalso al_truthy(xa_ffi_tgt_has_eb_host_p(TgtDesc))) of
+        true -> xa_ffi_eb_rt_roots();
+        false -> nil
+    end,
+    ExtraRoots = xa_append_fast(
+        EbRoots,
+        xa_obj_rt_roots_for_opts(Cmod2, LibP, HasFfi, ExactP, true, IrRefs, BcloFlbls)
+    ),
     URefs0 = case al_truthy(UsesJitP) of
         true -> nil;
         false -> xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil)
@@ -2554,12 +2561,19 @@ xa_obj_a64_build_ir(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, 
         true -> nil;
         false -> xa_obj_a64_irs_rt_refs([EntryIr | [ExpIr | al_cons(CbIr, UIrs)]], #{}, nil)
     end,
-    ExtraRoots = xa_obj_a64_jit_roots(
-        UsesJitP,
-        xa_obj_a64_darwin_main_roots(
-            AppleP,
-            LibP,
-            xa_obj_rt_roots_for_opts(Cmod2, LibP, HasFfi, ExactP, nil, IrRefs, BcloFlbls)
+    EbRoots = case (al_truthy(LibP) andalso al_truthy(xa_ffi_tgt_has_eb_host_p(TgtDesc))) of
+        true -> xa_ffi_eb_rt_roots();
+        false -> nil
+    end,
+    ExtraRoots = xa_append_fast(
+        EbRoots,
+        xa_obj_a64_jit_roots(
+            UsesJitP,
+            xa_obj_a64_darwin_main_roots(
+                AppleP,
+                LibP,
+                xa_obj_rt_roots_for_opts(Cmod2, LibP, HasFfi, ExactP, nil, IrRefs, BcloFlbls)
+            )
         )
     ),
     URefs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil),

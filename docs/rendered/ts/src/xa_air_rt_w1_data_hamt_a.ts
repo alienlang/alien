@@ -327,7 +327,18 @@ function xaAirRtW1dHamtPart01(): unknown {
           [
             sym("let*"),
             [
-              [sym("el"), sym("val"), [sym("loadx"), sym("val"), sym("op"), sym("i"), 8n, 16n]],
+              [
+                sym("el"),
+                sym("val"),
+                [
+                  sym("loadx"),
+                  sym("val"),
+                  [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5n]],
+                  sym("i"),
+                  8n,
+                  16n
+                ]
+              ],
               [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]]
             ],
             [
@@ -337,16 +348,10 @@ function xaAirRtW1dHamtPart01(): unknown {
                 sym("let*"),
                 [
                   [sym("ep"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("ew"), 1n]]],
-                  [
-                    sym("hk"),
-                    sym("i64"),
-                    [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("ep"), 8n], sym("d")]
-                  ],
-                  [
-                    sym("hv"),
-                    sym("i64"),
-                    [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("ep"), 16n], sym("d")]
-                  ],
+                  [sym("ek"), sym("val"), [sym("load"), sym("val"), sym("ep"), 8n]],
+                  [sym("ev"), sym("val"), [sym("load"), sym("val"), sym("ep"), 16n]],
+                  [sym("hk"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("ek"), sym("d")]],
+                  [sym("hv"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("ev"), sym("d")]],
                   [
                     sym("p"),
                     sym("i64"),
@@ -768,16 +773,10 @@ function xaAirRtW1dHashDPiece1(): unknown {
           sym("let*"),
           [
             [sym("pp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("w"), 1n]]],
-            [
-              sym("h1"),
-              sym("i64"),
-              [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("pp"), 8n], [sym("-"), sym("d"), 1n]]
-            ],
-            [
-              sym("h2"),
-              sym("i64"),
-              [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("pp"), 16n], [sym("-"), sym("d"), 1n]]
-            ],
+            [sym("a"), sym("val"), [sym("load"), sym("val"), sym("pp"), 8n]],
+            [sym("b"), sym("val"), [sym("load"), sym("val"), sym("pp"), 16n]],
+            [sym("h1"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("a"), [sym("-"), sym("d"), 1n]]],
+            [sym("h2"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("b"), [sym("-"), sym("d"), 1n]]],
             [sym("m"), sym("i64"), [sym("*"), [sym("xor"), sym("h1"), -7046029254386353131n], 1099511628211n]]
           ],
           [sym("ret"), [sym("*"), [sym("xor"), sym("h2"), sym("m")], 1099511628211n]]
@@ -915,7 +914,14 @@ function xaAirRtW1dHashDPiece2(): unknown {
                       [
                         sym("call"),
                         "rt_w1d_hash_d",
-                        [sym("loadx"), sym("val"), sym("op"), sym("i"), 8n, 16n],
+                        [
+                          sym("loadx"),
+                          sym("val"),
+                          [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("x")], 5n]],
+                          sym("i"),
+                          8n,
+                          16n
+                        ],
                         [sym("-"), sym("d"), 1n]
                       ]
                     ]

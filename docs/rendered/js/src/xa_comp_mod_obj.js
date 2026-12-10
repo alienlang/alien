@@ -1739,7 +1739,8 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
       ? null
       : xaObjX64IrsRtRefs(cons(entryIr, cons(cbEnterIr, cons(expIr, cons(cbIr, uIrs)))), new Map(), null)
   );
-  const extraRoots = xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls);
+  const ebRoots = ((al_truthy(libP) && al_truthy(xaFfiTgtHasEbHostP(tgtDesc))) ? xaFfiEbRtRoots() : null);
+  const extraRoots = xaAppendFast(ebRoots, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls));
   const uRefs0 = (al_truthy(usesJitP) ? null : xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null));
   const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
   const objAlts = (
@@ -2079,7 +2080,11 @@ function xaObjA64BuildIr(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, mi
       ? null
       : xaObjA64IrsRtRefs(cons(entryIr, cons(expIr, cons(cbIr, uIrs))), new Map(), null)
   );
-  const extraRoots = xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)));
+  const ebRoots = ((al_truthy(libP) && al_truthy(xaFfiTgtHasEbHostP(tgtDesc))) ? xaFfiEbRtRoots() : null);
+  const extraRoots = xaAppendFast(
+    ebRoots,
+    xaObjA64JitRoots(usesJitP, xaObjA64DarwinMainRoots(appleP, libP, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, null, irRefs, bcloFlbls)))
+  );
   const uRefs0 = xaAirRtShakeScanModFns(xaAirModFuncs(lmod), null);
   const ffiFl = (al_truthy(usesJitP) ? cons(true, true) : xaObjFfiTyFlags(exps, exts, cbs));
   const objAlts = (

@@ -1088,7 +1088,8 @@
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil
                     (xa-obj-x64-irs-rt-refs (cons entry-ir (cons cb-enter-ir (cons exp-ir (cons cb-ir u-irs)))) (map) nil)))
-         (extra-roots (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p t ir-refs bclo-flbls))
+         (eb-roots (if (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)) (xa-ffi-eb-rt-roots) nil))
+         (extra-roots (xa-append-fast eb-roots (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p t ir-refs bclo-flbls)))
          (u-refs0 (if uses-jit-p nil (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil)))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2)))
@@ -1328,9 +1329,11 @@
                      (t main-ir0)))
          (exact-p (not uses-jit-p))
          (ir-refs (if uses-jit-p nil (xa-obj-a64-irs-rt-refs (cons entry-ir (cons exp-ir (cons cb-ir u-irs))) (map) nil)))
-         (extra-roots (xa-obj-a64-jit-roots uses-jit-p
-                        (xa-obj-a64-darwin-main-roots apple-p lib-p
-                          (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p nil ir-refs bclo-flbls))))
+         (eb-roots (if (and lib-p (xa-ffi-tgt-has-eb-host-p tgt-desc)) (xa-ffi-eb-rt-roots) nil))
+         (extra-roots (xa-append-fast eb-roots
+                        (xa-obj-a64-jit-roots uses-jit-p
+                          (xa-obj-a64-darwin-main-roots apple-p lib-p
+                            (xa-obj-rt-roots-for-opts cmod2 lib-p has-ffi exact-p nil ir-refs bclo-flbls)))))
          (u-refs0 (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext u-refs0 extra-roots lib-p has-ffi (car ffi-fl) (cdr ffi-fl) cmod2)))

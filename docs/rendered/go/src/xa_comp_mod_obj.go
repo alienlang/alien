@@ -2104,7 +2104,8 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 			)
 		}
 	}()
-	extraRoots := xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls)
+	ebRoots := func() any { if (alTruthy(libP) && alTruthy(xaFfiTgtHasEbHostP(tgtDesc))) { return xaFfiEbRtRoots() }; return nil }()
+	extraRoots := xaAppendFast(ebRoots, xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, true, irRefs, bcloFlbls))
 	uRefs0 := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil) }()
 	ffiFl := func() any { if alTruthy(usesJitP) { return alCons(true, true) }; return xaObjFfiTyFlags(exps, exts, cbs) }()
 	objAlts := func() any { if alTruthy(usesJitP) { return nil }; return xaAirRtCompactObjAltsExt(uRefs0, extraRoots, libP, hasFfi, alHead(ffiFl), alTail(ffiFl), cmod2) }()
@@ -2537,12 +2538,16 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 	}()
 	exactP := (!alTruthy(usesJitP))
 	irRefs := func() any { if alTruthy(usesJitP) { return nil }; return xaObjA64IrsRtRefs(alCons(entryIr, alCons(expIr, alCons(cbIr, uIrs))), map[any]any{}, nil) }()
-	extraRoots := xaObjA64JitRoots(
-		usesJitP,
-		xaObjA64DarwinMainRoots(
-			appleP,
-			libP,
-			xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, nil, irRefs, bcloFlbls),
+	ebRoots := func() any { if (alTruthy(libP) && alTruthy(xaFfiTgtHasEbHostP(tgtDesc))) { return xaFfiEbRtRoots() }; return nil }()
+	extraRoots := xaAppendFast(
+		ebRoots,
+		xaObjA64JitRoots(
+			usesJitP,
+			xaObjA64DarwinMainRoots(
+				appleP,
+				libP,
+				xaObjRtRootsForOpts(cmod2, libP, hasFfi, exactP, nil, irRefs, bcloFlbls),
+			),
 		),
 	)
 	uRefs0 := xaAirRtShakeScanModFns(xaAirModFuncs(lmod), nil)

@@ -1804,7 +1804,15 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         xa_obj_x64_irs_rt_refs(cons(entry_ir, cons(cb_enter_ir, cons(exp_ir, cons(cb_ir, u_irs)))), HashMap::new(), None)
     };
-    let extra_roots = xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, true, ir_refs, bclo_flbls);
+    let eb_roots = if (al_truthy(&(lib_p)) && al_truthy(&(xa_ffi_tgt_has_eb_host_p(tgt_desc)))) {
+        xa_ffi_eb_rt_roots()
+    } else {
+        None
+    };
+    let extra_roots = xa_append_fast(
+        eb_roots,
+        xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, true, ir_refs, bclo_flbls)
+    );
     let u_refs0 = if al_truthy(&(uses_jit_p)) {
         None
     } else {
@@ -2182,7 +2190,15 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     } else {
         xa_obj_a64_irs_rt_refs(cons(entry_ir, cons(exp_ir, cons(cb_ir, u_irs))), HashMap::new(), None)
     };
-    let extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)));
+    let eb_roots = if (al_truthy(&(lib_p)) && al_truthy(&(xa_ffi_tgt_has_eb_host_p(tgt_desc)))) {
+        xa_ffi_eb_rt_roots()
+    } else {
+        None
+    };
+    let extra_roots = xa_append_fast(
+        eb_roots,
+        xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
+    );
     let u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None);
     let ffi_fl = (if al_truthy(&(uses_jit_p)) { cons(true, true) } else { xa_obj_ffi_ty_flags(exps, exts, cbs) });
     let obj_alts = if al_truthy(&(uses_jit_p)) {

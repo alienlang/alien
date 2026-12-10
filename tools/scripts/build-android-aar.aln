@@ -229,14 +229,21 @@
         (t (strip-comments-loop src (fx+ i 1) n 0 (cons (sub src i (fx+ i 1)) acc)))))))
 
 ;; Collect non-preprocessor, non-brace declaration lines from comment-stripped header text.
-(def- filter-hdr-lines ((lines (list str)) (acc (list str))) -> (list str)
+(def- filter-hdr-lines-loop ((lines (list str)) (in-eb bool) (acc (list str))) -> (list str)
   (if (null lines)
-    (reverse acc)
+    (reverse (if in-eb (cons "typedef struct ExtBytesRegistry { /* unterminated */" acc) acc))
     (let ((ln (s/trim (car lines))))
       (cond
+        (in-eb
+         (filter-hdr-lines-loop (cdr lines) (not (equal ln "} ExtBytesRegistry;")) acc))
+        ((equal ln "typedef struct ExtBytesRegistry {")
+         (filter-hdr-lines-loop (cdr lines) t acc))
         ((or (fx= (len ln) 0) (s/starts-with ln "#") (equal ln "extern \"C\" {") (equal ln "}") (equal ln "{"))
-         (filter-hdr-lines (cdr lines) acc))
-        (t (filter-hdr-lines (cdr lines) (cons ln acc)))))))
+         (filter-hdr-lines-loop (cdr lines) nil acc))
+        (t (filter-hdr-lines-loop (cdr lines) nil (cons ln acc)))))))
+
+(def- filter-hdr-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (filter-hdr-lines-loop lines nil acc))
 
 ;; Normalize a C99 type spelling (collapsing whitespace and normalizing pointer spacing).
 (def- norm-c-type ((raw str)) -> str
@@ -298,7 +305,14 @@
 (def- lifecycle-sym-p ((csym str) (pfx str)) -> bool
   (not (null (member csym (list (cat pfx "alien_abi_version") (cat pfx "alien_lib_init")
                                 (cat pfx "alien_lib_thread_detach") (cat pfx "alien_lib_shutdown")
-                                (cat pfx "alien_last_error"))))))
+                                (cat pfx "alien_last_error")
+                                (cat pfx "alien_ext_bytes_registry_init") (cat pfx "alien_ext_bytes_bind_registry")
+                                (cat pfx "alien_ext_bytes_disable_host_reg") (cat pfx "alien_ext_bytes_set_va_cap")
+                                (cat pfx "alien_ext_bytes_va_reserve") (cat pfx "alien_ext_bytes_va_release")
+                                (cat pfx "alien_ext_bytes_va_quarantine_raw") (cat pfx "alien_ext_bytes_register")
+                                (cat pfx "alien_ext_bytes_pin") (cat pfx "alien_ext_bytes_unpin")
+                                (cat pfx "alien_ext_bytes_revoke") (cat pfx "alien_ext_bytes_force_revoke_tag")
+                                (cat pfx "alien_ext_bytes_force_revoke_thread"))))))
 
 ;; Parse one C99 function prototype line into (ok csym ret-ty params), (skip), or (err . msg).
 (def- parse-one-decl ((ln str) (pfx str)) -> any
