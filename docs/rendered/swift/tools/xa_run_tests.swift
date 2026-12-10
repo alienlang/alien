@@ -2832,6 +2832,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "p4-dwarf-locals-inlined (-g)",
+            "",
+            [
+                repo,
+                needCd,
+                "p4dwarf",
+                xrtAlnScript(repo, "tests/compiler/p4_dwarf_locals_inlined_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "alien-s-selftest",
             "",
             [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", nil), envS]

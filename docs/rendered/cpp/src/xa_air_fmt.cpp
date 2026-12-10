@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 169 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2959,6 +2959,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+[[nodiscard]] AlVal xa_air_fmt_src_pos(auto src) {
+  if (al_is_int(src)) {
+    return src;
+  } else if (al_is_vec(src) && (al_len(src) >= int64_t{2}) && al_eq(al_at_c<0>(src), al_sym("inl"))) {
+    return al_at_c<1>(src);
+  } else {
+    return nullptr;
+  }
+}
+
 /// Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
 [[nodiscard]] AlVal xa_air_fmt_tail_clauses(auto facts, auto src, auto attrs) {
   const auto c1 = [&]() -> AlVal {
@@ -2974,7 +2985,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       );
     }
   }();
-  const auto c2 = al_if(al_is_null(src), [&]() { return c1; }, [&]() { return xa_append_fast(c1, al_list(xa_cat3("(src ", al_str(src), ")"))); });
+  const auto spos = xa_air_fmt_src_pos(src);
+  const auto c2 = al_if(al_is_null(spos), [&]() { return c1; }, [&]() { return xa_append_fast(c1, al_list(xa_cat3("(src ", al_str(spos), ")"))); });
   const auto c3 = al_if(al_is_null(attrs), [&]() { return c2; }, [&]() { return xa_append_fast(c2, xa_air_fmt_attrs_clauses(attrs, nullptr)); });
   return c3;
 }

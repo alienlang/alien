@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 100 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -57,14 +57,74 @@ export function xaDwsSrc(file: unknown, line: unknown): unknown {
   return al_wrap((al_wrap((file * 16777216n)) + line));
 }
 
+/** Raw packed position of a plain fixnum `src` or an inlined `#(inl pos chain)` vector. */
+export function xaDwsSrcPos(src: unknown): unknown {
+  if (numberp(src)) {
+    return src;
+  } else if ((vecp(src) && al_eq(al_at(src, 0n), sym("inl")))) {
+    return al_at(src, 1n);
+  } else {
+    return 0n;
+  }
+}
+
+/** Outermost-to-innermost inline chain `((callee . call-pos) ...)` of `src`, or nil when not inlined. */
+export function xaDwsSrcChain(src: unknown): unknown {
+  if ((vecp(src) && al_eq(al_at(src, 0n), sym("inl")))) {
+    return al_at(src, 2n);
+  } else {
+    return null;
+  }
+}
+
 /** File index of a source position. */
 export function xaDwsSrcFile(src: unknown): unknown {
-  return (src >> 24n);
+  return (xaDwsSrcPos(src) >> 24n);
 }
 
 /** Line of a source position. */
 export function xaDwsSrcLine(src: unknown): unknown {
-  return (src & 16777215n);
+  return (xaDwsSrcPos(src) & 16777215n);
+}
+
+/**
+ * Wrap call-site `call-src` with `callee-name` and per-site `site-id` for AIR-H inlining; skips compiler-internal
+ * wrapper names (`__*`) and returns nil when `-g` is off.
+ */
+export function xaDwsInlCtx(callSrc: unknown, calleeName: unknown, siteId: unknown): unknown {
+  if ((callSrc === null)) {
+    return null;
+  } else if (((!stringp(calleeName)) ||
+    al_truthy(xaDwPrefixP(calleeName, "__air_lam_")) ||
+    al_truthy(xaDwPrefixP(calleeName, "__")))) {
+    return callSrc;
+  } else {
+    return [sym("inl-site"), calleeName, callSrc, siteId];
+  }
+}
+
+/** Merge a cloned callee instruction's `inst-src` with `call-src` (nil, plain pos, or `#(inl-site callee orig site)`). */
+export function xaDwsInlMerge(instSrc: unknown, callSrc: unknown): unknown {
+  if ((callSrc === null)) {
+    return instSrc;
+  } else if ((vecp(callSrc) && al_eq(al_at(callSrc, 0n), sym("inl-site")))) {
+    const callee = al_at(callSrc, 1n);
+    const orig = al_at(callSrc, 2n);
+    const sid = ((al_len(callSrc) > 3n) ? al_at(callSrc, 3n) : 0n);
+    const cpos = xaDwsSrcPos(orig);
+    const outer = xaDwsSrcChain(orig);
+    const ipos = ((instSrc === null) ? cpos : xaDwsSrcPos(instSrc));
+    const __th_1 = ((instSrc === null) ? null : xaDwsSrcChain(instSrc));
+    const __th_2 = cons([callee, cpos, sid], __th_1);
+    const __th_3 = append(outer, __th_2);
+    return [sym("inl"), ipos, __th_3];
+  } else {
+    if ((instSrc === null)) {
+      return callSrc;
+    } else {
+      return instSrc;
+    }
+  }
 }
 
 /** Number of elements of the proper part of a list. */
@@ -439,10 +499,219 @@ export function xaDwsTables(paths: unknown, fi: unknown, tb: unknown): unknown {
   }
 }
 
-/** The `-g` debug context stored on the compiler module: `#(xa-dwarf tables checkpoints)` for program sources `paths`. */
+/** The `-g` debug context stored on the compiler module: `#(xa-dwarf tables checkpoints inl-ctx fn-locals)` for `paths`. */
 /** @caps (!fs-ro !try) */
 export function xaDwsCtx(paths: unknown): unknown {
-  return [sym("xa-dwarf"), xaDwsTables(paths, 1n, new Map()), null];
+  return [sym("xa-dwarf"), xaDwsTables(paths, 1n, new Map()), null, [1n, new Map(), new Map()], new Map()];
+}
+
+/** Rebuild the 5-slot `:dbg` vector preserving slots 3 (`inl-ctx`) and 4 (`fn-locals`) when present. */
+export function xaDwsDbgWithCkpts(d: unknown, ckpts: unknown): unknown {
+  return [
+    al_at(d, 0n),
+    al_at(d, 1n),
+    ckpts,
+    ((al_len(d) > 3n) ? al_at(d, 3n) : [1n, new Map(), new Map()]),
+    ((al_len(d) > 4n) ? al_at(d, 4n) : new Map())
+  ];
+}
+
+/** Initialize a worker chunk's `:dbg` vector with a disjoint `inl-ctx` id range starting at `base-id + 1`. */
+export function xaDwsDbgWorker(d: unknown, baseId: unknown): unknown {
+  if ((!vecp(d))) {
+    return d;
+  } else {
+    return [al_at(d, 0n), al_at(d, 1n), null, [al_wrap((baseId + 1n)), new Map(), new Map()], new Map()];
+  }
+}
+
+/** Copy all key/value pairs from map `src` into map `dst`. */
+export function xaDwsMergeMapLoop(ks: unknown, src: unknown, dst: unknown): unknown {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    return xaDwsMergeMapLoop(tail(ks), src, mapPut(dst, head(ks), (src.get(head(ks)) ?? null)));
+  }
+}
+
+/** Merge map `src` into map `dst` (nil-safe). */
+export function xaDwsMergeMap(src: unknown, dst: unknown): unknown {
+  if (((!mapp(src)) || (al_len(src) === 0n))) {
+    if (mapp(dst)) {
+      return dst;
+    } else {
+      return new Map();
+    }
+  } else {
+    return xaDwsMergeMapLoop(mapKeys(src), src, (mapp(dst) ? dst : new Map()));
+  }
+}
+
+/** True when `d` is a genuine `'xa-dwarf` `:dbg` metadata vector. */
+export function xaDwsDbgVecP(d: unknown): unknown {
+  return (vecp(d) && (al_bool((al_len(d) > 0n)) && al_eq(al_at(d, 0n), sym("xa-dwarf"))));
+}
+
+/** Merge worker `:dbg` vector `d2` (slots 3 `id->chain` and 4 `fn-locals`) into master `:dbg` vector `d1`. */
+export function xaDwsMergeDbg(d1: unknown, d2: unknown): unknown {
+  if (((!al_truthy(xaDwsDbgVecP(d1))) || (!al_truthy(xaDwsDbgVecP(d2))))) {
+    return d1;
+  } else {
+    const ic1 = ((al_len(d1) > 3n) ? al_at(d1, 3n) : [1n, new Map(), new Map()]);
+    const ic2 = ((al_len(d2) > 3n) ? al_at(d2, 3n) : null);
+    const icm = (
+      vecp(ic2)
+        ? [
+          ((al_at(ic2, 0n) > al_at(ic1, 0n)) ? al_at(ic2, 0n) : al_at(ic1, 0n)),
+          xaDwsMergeMap(al_at(ic2, 1n), al_at(ic1, 1n)),
+          xaDwsMergeMap(al_at(ic2, 2n), al_at(ic1, 2n))
+        ]
+        : ic1
+    );
+    const fl1 = ((al_len(d1) > 4n) ? al_at(d1, 4n) : new Map());
+    const fl2 = ((al_len(d2) > 4n) ? al_at(d2, 4n) : null);
+    return [al_at(d1, 0n), al_at(d1, 1n), al_at(d1, 2n), icm, xaDwsMergeMap(fl2, fl1)];
+  }
+}
+
+/** Merge worker `cmod`'s `:dbg` into master `mod` (no-op when `-g` is off). */
+export function xaDwsMergeDbgCm(mod: unknown, cm: unknown): unknown {
+  const d1 = xaCmodXcmdbg(mod);
+  const d2 = xaCmodXcmdbg(cm);
+  if (((!al_truthy(xaDwsDbgVecP(d1))) || (!al_truthy(xaDwsDbgVecP(d2))))) {
+    return mod;
+  } else {
+    return xaCmodUpd(mod, _dbg, xaDwsMergeDbg(d1, d2));
+  }
+}
+
+/** Merge element `idx` (worker `:dbg`) of chunk result `cres` into master `mod` (no-op when `-g` is off). */
+export function xaDwsMergeDbgCmod(mod: unknown, cres: unknown, idx: unknown): unknown {
+  if (((!al_truthy(xaDwsDbgVecP(xaCmodXcmdbg(mod)))) || (xaListLen(cres) <= idx))) {
+    return mod;
+  } else {
+    const d2 = nth(idx, cres);
+    if ((!al_truthy(xaDwsDbgVecP(d2)))) {
+      return mod;
+    } else {
+      return xaCmodUpd(mod, _dbg, xaDwsMergeDbg(xaCmodXcmdbg(mod), d2));
+    }
+  }
+}
+
+/** Intern an inline chain `chain` in `inl-ctx` (`#(next-id id->chain chain->id)`), returning `(id . new-inl-ctx)`. */
+export function xaDwsInternInl(chain: unknown, inlCtx: unknown): unknown {
+  const hit = ((al_at(inlCtx, 2n)).get(chain) ?? null);
+  if ((!(hit === null))) {
+    return cons(hit, inlCtx);
+  } else {
+    const id = al_at(inlCtx, 0n);
+    return cons(
+      id,
+      [al_wrap((id + 1n)), mapPut(al_at(inlCtx, 1n), id, chain), mapPut(al_at(inlCtx, 2n), chain, id)]
+    );
+  }
+}
+
+/** True when lexical binding name `nm` is a user-authored local variable (not a compiler-generated temp or gensym). */
+export function xaDwsLUserLocalP(nm: unknown): unknown {
+  return (
+    stringp(nm) &&
+    (
+      al_bool((al_len(nm) > 0n)) &&
+      (
+        al_bool((!(al_equal(nm, "_")))) &&
+        (
+          al_bool((!(al_truthy(xaDwPrefixP(nm, "__"))))) &&
+          (
+            al_bool((!(al_truthy(xaDwPrefixP(nm, "_xa_"))))) &&
+            (
+              al_bool((!(al_truthy(xaDwPrefixP(nm, "tcd_"))))) &&
+              (al_bool((stringFind(nm, "#", 0n) < 0n)) && al_bool((stringFind(nm, "@", 0n) < 0n)))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Record a named `let`/`let*`/`mv-let` binding on the lowering state's `-g` debug slot (no-op without `-g`),
+ * using the just-finished binding initializer's line when available.
+ */
+export function xaDwsLRecordLocal(st: unknown, nm: unknown, ssaVar: unknown): unknown {
+  const d = xaAirLStDbg(st);
+  if (((d === null) || (!stringp(ssaVar)) || (!al_truthy(xaDwsLUserLocalP(nm))))) {
+    return st;
+  } else {
+    const locs = ((al_len(d) > 2n) ? al_at(d, 2n) : null);
+    const dsrc = (((al_len(d) > 3n) && numberp(al_at(d, 3n))) ? al_at(d, 3n) : al_at(d, 0n));
+    return xaAirLStSetDbg(st, [al_at(d, 0n), al_at(d, 1n), cons([nm, dsrc, ssaVar, "val"], locs), null]);
+  }
+}
+
+/** Remap `"dbg-locals"` SSA names through H2L's `f64map` so unboxed `f64` locals track their `f64` vreg. */
+export function xaDwsH2lRemapLocs(locs: unknown, f64map: unknown, acc: unknown): unknown {
+  if ((locs === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(locs);
+    const v = al_at(it, 2n);
+    const hit = (f64map.get(v) ?? null);
+    return xaDwsH2lRemapLocs(tail(locs), f64map, cons((stringp(hit) ? [al_at(it, 0n), al_at(it, 1n), hit, "f64"] : it), acc));
+  }
+}
+
+/** Update the `"dbg-locals"` attribute in `attrs` using H2L's `f64map` (O(1) no-op when `-g` is off or `f64map` empty). */
+export function xaDwsH2lRemapAttrs(attrs: unknown, f64map: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else {
+    const a = head(attrs);
+    if ((pairp(a) && al_equal(head(a), "dbg-locals") && pairp(tail(a)))) {
+      return xaDwsH2lRemapAttrs(tail(attrs), f64map, cons(["dbg-locals", xaDwsH2lRemapLocs(head(tail(a)), f64map, null)], acc));
+    } else {
+      return xaDwsH2lRemapAttrs(tail(attrs), f64map, cons(a, acc));
+    }
+  }
+}
+
+/** Remap `"dbg-locals"` function attribute entries when `f64map` is non-empty (no-op without `-g`). */
+export function xaDwsH2lRemapLocals(attrs: unknown, f64map: unknown): unknown {
+  if (((attrs === null) ||
+    (!mapp(f64map)) ||
+    (al_len(f64map) === 0n) ||
+    (xaAirVGetAttr(attrs, "dbg-locals") === null))) {
+    return attrs;
+  } else {
+    return xaDwsH2lRemapAttrs(attrs, f64map, null);
+  }
+}
+
+/** Deduplicate recorded `(name, ssa-var)` local entries in program order, keeping the first declaration per pair. */
+export function xaDwsLDedupLocals(xs: unknown, seen: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(xs);
+    const k = cons(al_at(it, 0n), al_at(it, 2n));
+    if (seen.has(k)) {
+      return xaDwsLDedupLocals(tail(xs), seen, acc);
+    } else {
+      return xaDwsLDedupLocals(tail(xs), mapPut(seen, k, true), cons(it, acc));
+    }
+  }
+}
+
+/** Attach recorded `-g` local bindings as a `"dbg-locals"` function attribute when present (unchanged without `-g`). */
+export function xaDwsLAttachLocals(st: unknown, attrs: unknown): unknown {
+  const d = xaAirLStDbg(st);
+  if (((d === null) || (al_len(d) <= 2n) || (al_at(d, 2n) === null))) {
+    return attrs;
+  } else {
+    return cons(["dbg-locals", xaDwsLDedupLocals(reverse(al_at(d, 2n)), new Map(), null)], attrs);
+  }
 }
 
 /**
@@ -544,7 +813,7 @@ export function xaDwsLEvalCall(expr: unknown, env: unknown, inTail: unknown, wan
       inTail,
       wantMv,
       cons([sym("dbg-src"), al_at(d, 0n)], kstk),
-      xaAirLStSetDbg(st, [s, al_at(d, 1n)])
+      xaAirLStSetDbg(st, [s, al_at(d, 1n), ((al_len(d) > 2n) ? al_at(d, 2n) : null), null])
     );
   }
 }
@@ -564,18 +833,18 @@ export function xaDwsLEvalCond(test: unknown, env: unknown, trueBlk: unknown, fa
       allowT,
       allowF,
       cons([sym("dbg-src"), al_at(d, 0n)], kstk),
-      xaAirLStSetDbg(st, [s, al_at(d, 1n)])
+      xaAirLStSetDbg(st, [s, al_at(d, 1n), ((al_len(d) > 2n) ? al_at(d, 2n) : null), null])
     );
   }
 }
 
-/** Restore the current source position `src` saved by a `dbg-src` frame. */
+/** Restore the current source position `src` saved by a `dbg-src` frame, remembering the popped child line in slot 3. */
 export function xaDwsLRestore(st: unknown, src: unknown): unknown {
   const d = xaAirLStDbg(st);
   if ((d === null)) {
     return st;
   } else {
-    return xaAirLStSetDbg(st, [src, al_at(d, 1n)]);
+    return xaAirLStSetDbg(st, [src, al_at(d, 1n), ((al_len(d) > 2n) ? al_at(d, 2n) : null), al_at(d, 0n)]);
   }
 }
 
@@ -620,18 +889,30 @@ export function xaDwsX64Reset(cmod: unknown): unknown {
   if (((!vecp(d)) || (al_at(d, 2n) === null))) {
     return cmod;
   } else {
-    return xaCmodUpd(cmod, _dbg, [al_at(d, 0n), al_at(d, 1n), null]);
+    return xaCmodUpd(cmod, _dbg, xaDwsDbgWithCkpts(d, null));
   }
 }
 
-/** Codegen state `st` with a checkpoint for AIR-L instruction `i` of `insts` (unchanged without `-g` or position). */
+/** Destination vreg names of an AIR-L instruction's `dsts` list. */
+export function xaDwsDstNames(dsts: unknown, acc: unknown): unknown {
+  if ((dsts === null)) {
+    return reverse(acc);
+  } else {
+    const nm = xaAirVDstName(head(dsts));
+    return xaDwsDstNames(tail(dsts), (stringp(nm) ? cons(nm, acc) : acc));
+  }
+}
+
+/** Codegen state `st` with a checkpoint for AIR-L instruction `i` of `insts` (unchanged without `-g`). */
 export function xaDwsX64CkptAt(insts: unknown, i: unknown, st: unknown): unknown {
   const d = xaCmodXcmdbg(nth(2n, st));
   if ((!vecp(d))) {
     return st;
   } else {
-    const src = xaAirInstSrc(xaAirVInstAt(insts, i));
-    if ((src === null)) {
+    const ins = xaAirVInstAt(insts, i);
+    const src = xaAirInstSrc(ins);
+    const dns = xaDwsDstNames(xaAirInstDsts(ins), null);
+    if (((src === null) && (dns === null))) {
       return st;
     } else {
       return [
@@ -640,7 +921,7 @@ export function xaDwsX64CkptAt(insts: unknown, i: unknown, st: unknown): unknown
         xaCmodUpd(
           nth(2n, st),
           _dbg,
-          [al_at(d, 0n), al_at(d, 1n), cons([nth(0n, st), nth(1n, st), src], al_at(d, 2n))]
+          xaDwsDbgWithCkpts(d, cons([nth(0n, st), nth(1n, st), src, dns], al_at(d, 2n)))
         )
       ];
     }
@@ -660,8 +941,8 @@ export function xaDwsX64CkptEnd(insts: unknown, n: unknown, st: unknown): unknow
 }
 
 /**
- * `(instruction . src)` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest first) whose
- * list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+ * `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
+ * first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
  */
 export function xaDwsX64Assign(pos: unknown, ks: unknown, w: unknown, acc: unknown): unknown {
   if (((ks === null) || (!pairp(pos)))) {
@@ -669,11 +950,11 @@ export function xaDwsX64Assign(pos: unknown, ks: unknown, w: unknown, acc: unkno
   } else if (al_eq(pos, nth(w, head(ks)))) {
     return xaDwsX64Assign(pos, tail(ks), w, acc);
   } else {
-    return xaDwsX64Assign(tail(pos), ks, w, cons(cons(head(pos), nth(2n, head(ks))), acc));
+    return xaDwsX64Assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2n, head(ks)), nth(3n, head(ks)))), acc));
   }
 }
 
-/** Bucket the `(instruction . src)` pairs `rev` (reverse program order) by instruction content. */
+/** Bucket the `(instruction . info)` pairs `rev` (reverse program order) by instruction content. */
 export function xaDwsX64Bucket(rev: unknown, m: unknown): unknown {
   if ((rev === null)) {
     return m;
@@ -683,7 +964,7 @@ export function xaDwsX64Bucket(rev: unknown, m: unknown): unknown {
   }
 }
 
-/** The content -> `(object . src)` map of one function's freshly lowered IR `st3`, or nil without `-g`. */
+/** The content -> `(object . (src . dst-names))` map of one function's freshly lowered IR `st3`, or nil without `-g`. */
 export function xaDwsX64Map(st3: unknown): unknown {
   const d = xaCmodXcmdbg(nth(2n, st3));
   if (((!vecp(d)) || (al_at(d, 2n) === null))) {
@@ -695,7 +976,7 @@ export function xaDwsX64Map(st3: unknown): unknown {
   }
 }
 
-/** Remove the entry for object `ins` from bucket `es`: `(src . remaining)`, or nil when absent. */
+/** Remove the entry for object `ins` from bucket `es`: `(info . remaining)`, or nil when absent. */
 export function xaDwsTakeEq(es: unknown, ins: unknown, pre: unknown): unknown {
   if ((es === null)) {
     return null;
@@ -706,44 +987,382 @@ export function xaDwsTakeEq(es: unknown, ins: unknown, pre: unknown): unknown {
   }
 }
 
-/**
- * Final IR `ir` of function `fn-lbl` with its `xdbg_*` labels and, right after the entry label, the marker label
- * `xdbg_<fn>_m` that tells the production peephole to look past them (`ir` unchanged when `dm` is nil).
- */
-export function xaDwsX64Label(ir: unknown, dm: unknown, fnLbl: unknown): unknown {
-  if (((dm === null) || (!pairp(ir)))) {
-    return ir;
+/** True when GPR id `r` is callee-saved on `a64` (x19..x25, x28) or x86-64 (rbx=3, r14=14, r15=15). */
+export function xaDwsCsGprP(r: unknown, a64: unknown): unknown {
+  if (al_truthy(a64)) {
+    return ((al_bool((r >= 19n)) && al_bool((r <= 25n))) || al_bool((r === 28n)));
   } else {
-    const fl = (stringp(fnLbl) ? fnLbl : formatSexp(fnLbl));
-    const out = xaDwsX64LabelLoop(tail(ir), dm, fl, null, 0n, null);
-    return cons(head(ir), cons([0n, xaDwJoin(["xdbg_", fl, "_m"])], out));
+    return (al_bool((r === 3n)) || (al_bool((r === 14n)) || al_bool((r === 15n))));
+  }
+}
+
+/** True when final backend IR instruction `ins` does not fall through (jump, branch-reg, return, trap). */
+export function xaDwsNofallIrP(ins: unknown, a64: unknown): unknown {
+  if ((!pairp(ins))) {
+    return null;
+  } else {
+    const op = head(ins);
+    if (al_truthy(a64)) {
+      return (
+        al_eq(op, sym("b")) ||
+        (
+          al_eq(op, sym("b-far")) ||
+          (
+            al_eq(op, sym("br")) ||
+            (al_eq(op, sym("ret")) || (al_eq(op, sym("brk")) || al_eq(op, sym("udf"))))
+          )
+        )
+      );
+    } else {
+      return (
+        numberp(op) &&
+        (
+          al_bool((op === 7n)) ||
+          (
+            al_bool((op === 8n)) ||
+            (al_bool((op === 21n)) || (al_bool((op === 60n)) || al_bool((op === 115n))))
+          )
+        )
+      );
+    }
   }
 }
 
 /**
- * Walk the final IR, inserting a label wherever the instruction's position differs from `cur`. Never before a
- * tail-call store (op 150): the encoder fuses it with the instruction before it unless a label intervenes.
+ * Scan one AIR-L block's instructions for `f64` boxing (`l.store f64` + `l.tag 5`) and `i64` fixnum tagging
+ * (`l.shl 3` + `l.fix.word`), recording `boxed-var -> (unboxed-var . type)` in `ubm`.
  */
-export function xaDwsX64LabelLoop(xs: unknown, dm: unknown, fl: unknown, cur: unknown, k: unknown, acc: unknown): unknown {
+export function xaDwsUnboxScanInsts(insts: unknown, i: unknown, n: unknown, f64p: unknown, shl3: unknown, ubm: unknown): unknown {
+  if ((i >= n)) {
+    return [f64p, shl3, ubm];
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const dsts = xaAirInstDsts(ins);
+    const d0 = (pairp(dsts) ? xaAirVDstName(head(dsts)) : null);
+    if ((al_equal(op, "l.store") &&
+      (xaListLen(args) === 4n) &&
+      al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-type")) &&
+      al_equal(al_str(xaAirVOpArg1(nth(0n, args))), "f64") &&
+      al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(3n, args)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(2n, args)), sym("imm-i")) &&
+      (xaAirVOpArg1(nth(2n, args)) === 8n))) {
+      return xaDwsUnboxScanInsts(insts, al_wrap((i + 1n)), n, mapPut(f64p, xaAirVOpArg1(nth(1n, args)), xaAirVOpArg1(nth(3n, args))), shl3, ubm);
+    } else if ((al_equal(op, "l.tag") &&
+      stringp(d0) &&
+      (xaListLen(args) === 2n) &&
+      al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+      (xaAirVOpArg1(nth(1n, args)) === 5n) &&
+      f64p.has(xaAirVOpArg1(nth(0n, args))))) {
+      return xaDwsUnboxScanInsts(insts, al_wrap((i + 1n)), n, f64p, shl3, mapPut(ubm, d0, cons((f64p.get(xaAirVOpArg1(nth(0n, args))) ?? null), "f64")));
+    } else if ((al_equal(op, "l.shl") &&
+      stringp(d0) &&
+      (xaListLen(args) === 2n) &&
+      al_eq(xaAirVOpTag(nth(0n, args)), sym("var")) &&
+      al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+      (xaAirVOpArg1(nth(1n, args)) === 3n))) {
+      return xaDwsUnboxScanInsts(insts, al_wrap((i + 1n)), n, f64p, mapPut(shl3, d0, xaAirVOpArg1(nth(0n, args))), ubm);
+    } else if ((al_equal(op, "l.fix.word") &&
+      stringp(d0) &&
+      pairp(args) &&
+      al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+      shl3.has(xaAirVOpArg1(head(args))))) {
+      return xaDwsUnboxScanInsts(insts, al_wrap((i + 1n)), n, f64p, shl3, mapPut(ubm, d0, cons((shl3.get(xaAirVOpArg1(head(args))) ?? null), "i64")));
+    } else {
+      return xaDwsUnboxScanInsts(insts, al_wrap((i + 1n)), n, f64p, shl3, ubm);
+    }
+  }
+}
+
+/** Scan all blocks of AIR-L function `fn` to recover unboxed `f64`/`i64` SSA variables for boxed `val` locals. */
+export function xaDwsUnboxScanBlks(blocks: unknown, b: unknown, nb: unknown, f64p: unknown, shl3: unknown, ubm: unknown): unknown {
+  if ((b >= nb)) {
+    return ubm;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blocks, b));
+    const r = xaDwsUnboxScanInsts(insts, 0n, xaAirVNinsts(insts), f64p, shl3, ubm);
+    return xaDwsUnboxScanBlks(blocks, al_wrap((b + 1n)), nb, al_at(r, 0n), al_at(r, 1n), al_at(r, 2n));
+  }
+}
+
+/** Build `boxed-vname -> (unboxed-vname . ty)` map for an AIR-L function. */
+export function xaDwsUnboxScan(airLFn: unknown): unknown {
+  const blocks = xaAirFnBlocks(airLFn);
+  return xaDwsUnboxScanBlks(blocks, 0n, xaAirVNblks(blocks), new Map(), new Map(), new Map());
+}
+
+/** True when AIR type string `ty` is a supported DWARF base type (`val`, `i64`, `f64`, `b1`). */
+export function xaDwsDwarfType(ty: unknown): unknown {
+  if (al_equal(ty, "i64")) {
+    return "i64";
+  } else if (al_equal(ty, "f64")) {
+    return "f64";
+  } else if (al_equal(ty, "b1")) {
+    return "b1";
+  } else {
+    return "val";
+  }
+}
+
+/** Resolve one SSA variable `vname` of DWARF type `vty` to a backend location `xloc`, or nil when ineligible. */
+export function xaDwsResolveOneXloc(vname: unknown, vty: unknown, locMap: unknown, vmap: unknown, fr: unknown, a64: unknown, skipCsP: unknown, skipRawP: unknown): unknown {
+  const vid = (mapp(vmap) ? xaAirRaVmapGet(vmap, vname) : null);
+  const loc = ((numberp(vid) && mapp(locMap)) ? (locMap.get(vid) ?? null) : null);
+  const frameless = (al_truthy(a64) ? xaBeA64FrFramelessP(fr) : xaBeX64FrFramelessP(fr));
+  const rawP = (pairp(loc) && al_eq(head(loc), sym("raw-slot")));
+  const ok0 = (
+    al_bool((!(loc === null))) &&
+    (
+      al_bool((!(al_truthy(skipRawP) && al_truthy(rawP)))) &&
+      al_bool((!(pairp(loc) &&
+        (al_eq(head(loc), sym("simd-slot")) ||
+          al_eq(head(loc), sym("scratch-slot")) ||
+          al_eq(head(loc), sym("fp-tmp")) ||
+          al_eq(head(loc), sym("fp-tmp2")) ||
+          al_eq(head(loc), sym("simd-tmp")) ||
+          al_eq(head(loc), sym("simd-tmp2")) ||
+          al_eq(head(loc), sym("ymm-tmp"))))))
+    )
+  );
+  const xloc = (
+    al_truthy(ok0)
+      ? (al_truthy(a64) ? xaBeA64ResolveLoc(loc, fr) : xaBeX64ResolveLoc(loc, fr))
+      : null
+  );
+  if ((pairp(xloc) &&
+    (!(al_eq(head(xloc), sym("mem")) && al_truthy(frameless))) &&
+    (!(al_eq(head(xloc), sym("gpr")) && al_truthy(skipCsP) && al_truthy(xaDwsCsGprP(tail(xloc), a64)))) &&
+    (!(al_eq(head(xloc), sym("ymm")))) &&
+    (al_eq(head(xloc), sym("gpr")) ||
+      al_eq(head(xloc), sym("mem")) ||
+      (al_equal(vty, "f64") && (al_eq(head(xloc), sym("xmm")) || al_eq(head(xloc), sym("fpr"))))))) {
+    return xloc;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Resolve a function's recorded `"dbg-locals"` against RA `loc-map`, `vmap`, and frame `fr`.
+ * Returns `(resolved-list . vname->idxs-map)` where each resolved entry is `#(idx nm file line vty xloc ssa-var fb)`.
+ */
+export function xaDwsResolveLocals(locs: unknown, locMap: unknown, vmap: unknown, fr: unknown, valtbl: unknown, ubm: unknown, a64: unknown, skipCsP: unknown, skipRawP: unknown, idx: unknown, acc: unknown, vm: unknown): unknown {
+  if ((locs === null)) {
+    return cons(reverse(acc), vm);
+  } else {
+    const it = head(locs);
+    const nm = al_at(it, 0n);
+    const dsrc = al_at(it, 1n);
+    const fi = xaDwsSrcFile(dsrc);
+    const ln = xaDwsSrcLine(dsrc);
+    const v0 = al_at(it, 2n);
+    const vty00 = (mapp(valtbl) ? xaAirVValType(v0, valtbl) : al_at(it, 3n));
+    const vty0 = xaDwsDwarfType((stringp(vty00) ? vty00 : al_at(it, 3n)));
+    const xloc0 = xaDwsResolveOneXloc(v0, vty0, locMap, vmap, fr, a64, skipCsP, skipRawP);
+    const uh = (mapp(ubm) ? (ubm.get(v0) ?? null) : null);
+    const xlocU = (
+      (pairp(uh) && (!(al_equal(head(uh), v0))))
+        ? xaDwsResolveOneXloc(head(uh), tail(uh), locMap, vmap, fr, a64, skipCsP, skipRawP)
+        : null
+    );
+    if ((!(xlocU === null))) {
+      const hasFb = al_bool((!(xloc0 === null)));
+      const fbIdx = al_wrap((idx + 1n));
+      const fb = (al_truthy(hasFb) ? [fbIdx, nm, fi, ln, vty0, xloc0, v0, null] : null);
+      const rec = [idx, nm, fi, ln, tail(uh), xlocU, head(uh), fb];
+      const vm1 = mapPut(vm, head(uh), cons(idx, (vm.get(head(uh)) ?? null)));
+      const vm2 = (al_truthy(hasFb) ? mapPut(vm1, v0, cons(fbIdx, (vm1.get(v0) ?? null))) : vm1);
+      return xaDwsResolveLocals(tail(locs), locMap, vmap, fr, valtbl, ubm, a64, skipCsP, skipRawP, (al_truthy(hasFb) ? al_wrap((idx + 2n)) : al_wrap((idx + 1n))), cons(rec, acc), vm2);
+    } else if ((!(xloc0 === null))) {
+      const rec = [idx, nm, fi, ln, vty0, xloc0, v0, null];
+      return xaDwsResolveLocals(tail(locs), locMap, vmap, fr, valtbl, ubm, a64, skipCsP, skipRawP, al_wrap((idx + 1n)), cons(rec, acc), mapPut(vm, v0, cons(idx, (vm.get(v0) ?? null))));
+    } else {
+      return xaDwsResolveLocals(tail(locs), locMap, vmap, fr, valtbl, ubm, a64, skipCsP, skipRawP, idx, acc, vm);
+    }
+  }
+}
+
+/** Update `last-def` map (`vname -> seq`) for all names in `dnames` that appear in `vm`. */
+export function xaDwsMarkDefs(dnames: unknown, vm: unknown, seq: unknown, lastDef: unknown): unknown {
+  if ((dnames === null)) {
+    return lastDef;
+  } else {
+    const v = head(dnames);
+    return xaDwsMarkDefs(tail(dnames), vm, seq, (vm.has(v) ? mapPut(lastDef, v, seq) : lastDef));
+  }
+}
+
+/** Match every instruction in `xs` against `dm`, producing `(matched-list . last-def-map)` in program order. */
+export function xaDwsMatchIr(xs: unknown, dm: unknown, vm: unknown, a64: unknown, seq: unknown, acc: unknown, lastDef: unknown): unknown {
   if ((xs === null)) {
-    return reverse(acc);
+    return cons(reverse(acc), lastDef);
   } else {
     const ins = head(xs);
-    if (((!pairp(ins)) || al_eq(head(ins), 0n) || al_eq(head(ins), 150n))) {
-      return xaDwsX64LabelLoop(tail(xs), dm, fl, cur, k, cons(ins, acc));
+    if (al_truthy((al_truthy(a64) ? xaDwsA64NonInsP(ins) : (al_bool((!pairp(ins))) || al_eq(head(ins), 0n))))) {
+      return xaDwsMatchIr(tail(xs), dm, vm, a64, al_wrap((seq + 1n)), cons(cons(ins, null), acc), lastDef);
     } else {
       const hit = xaDwsTakeEq((dm.get(ins) ?? null), ins, null);
-      const src = ((hit === null) ? null : head(hit));
+      const info = ((hit === null) ? null : head(hit));
       const dm1 = ((hit === null) ? dm : mapPut(dm, ins, tail(hit)));
-      if (((src === null) || al_eq(src, cur))) {
-        return xaDwsX64LabelLoop(tail(xs), dm1, fl, cur, k, cons(ins, acc));
-      } else {
-        return xaDwsX64LabelLoop(tail(xs), dm1, fl, src, al_wrap((k + 1n)), cons(
-          ins,
-          cons([0n, xaDwJoin(["xdbg_", fl, "_", numberToString(k), "_", numberToString(src)])], acc)
-        ));
-      }
+      const ld1 = (
+        (pairp(info) &&
+          pairp(tail(info)) &&
+          (!(vm === null)) &&
+          (!(al_truthy(xaDwsNofallIrP(ins, a64)))))
+          ? xaDwsMarkDefs(tail(info), vm, seq, lastDef)
+          : lastDef
+      );
+      return xaDwsMatchIr(tail(xs), dm1, vm, a64, al_wrap((seq + 1n)), cons(cons(ins, info), acc), ld1);
     }
+  }
+}
+
+/** Build `seq -> (list of var-idxs)` map from `last-def` (`vname -> seq`) and `vm` (`vname -> idxs`). */
+export function xaDwsSeqVars(vnames: unknown, vm: unknown, lastDef: unknown, m: unknown): unknown {
+  if ((vnames === null)) {
+    return m;
+  } else {
+    const v = head(vnames);
+    const s = (lastDef.get(v) ?? null);
+    return xaDwsSeqVars(tail(vnames), vm, lastDef, ((s === null) ? m : mapPut(m, s, append((vm.get(v) ?? null), (m.get(s) ?? null)))));
+  }
+}
+
+/** Prepend `xdbg_vs_<fl>_<idx>` label instructions for each index in `idxs` onto reversed `acc`. */
+export function xaDwsEmitVsLbls(idxs: unknown, fl: unknown, a64: unknown, acc: unknown): unknown {
+  if ((idxs === null)) {
+    return acc;
+  } else {
+    const lbl = xaDwJoin(["xdbg_vs_", fl, "_", numberToString(head(idxs))]);
+    return xaDwsEmitVsLbls(tail(idxs), fl, a64, cons((al_truthy(a64) ? [sym("lbl"), lbl] : [0n, lbl]), acc));
+  }
+}
+
+/** Build a statement or inline-site label name for `src`, updating `inl-ctx`: `(label-name . new-inl-ctx)`. */
+export function xaDwsMkStmtLbl(fl: unknown, k: unknown, src: unknown, inlCtx: unknown): unknown {
+  const chain = xaDwsSrcChain(src);
+  if ((chain === null)) {
+    return cons(xaDwJoin(["xdbg_", fl, "_", numberToString(k), "_", numberToString(xaDwsSrcPos(src))]), inlCtx);
+  } else {
+    const ir = xaDwsInternInl(chain, inlCtx);
+    return cons(
+      xaDwJoin(
+        [
+          "xdbg_",
+          fl,
+          "_",
+          numberToString(k),
+          "_",
+          numberToString(xaDwsSrcPos(src)),
+          "_i",
+          numberToString(head(ir))
+        ]
+      ),
+      tail(ir)
+    );
+  }
+}
+
+/**
+ * Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
+ * after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
+ */
+export function xaDwsEmitLabels(pairs: unknown, fl: unknown, cur: unknown, k: unknown, seq: unknown, svM: unknown, inlCtx: unknown, a64: unknown, acc: unknown): unknown {
+  if ((pairs === null)) {
+    return cons(reverse(acc), inlCtx);
+  } else {
+    const p = head(pairs);
+    const ins = head(p);
+    const info = tail(p);
+    const src0 = (pairp(info) ? head(info) : null);
+    const curCh = xaDwsSrcChain(cur);
+    const src = ((pairp(info) && (src0 === null) && pairp(curCh)) ? nth(1n, head(curCh)) : src0);
+    const skipPre = (al_bool((!al_truthy(a64))) && (pairp(ins) && al_eq(head(ins), 150n)));
+    const emitS = (
+      al_bool((!al_truthy(skipPre))) &&
+      (al_bool((!(src === null))) && al_bool((!(al_equal(src, cur)))))
+    );
+    const sr = (al_truthy(emitS) ? xaDwsMkStmtLbl(fl, k, src, inlCtx) : null);
+    const acc1 = (
+      al_truthy(emitS)
+        ? cons(ins, cons((al_truthy(a64) ? [sym("lbl"), head(sr)] : [0n, head(sr)]), acc))
+        : cons(ins, acc)
+    );
+    const inl1 = (al_truthy(emitS) ? tail(sr) : inlCtx);
+    const cur1 = (al_truthy(emitS) ? src : cur);
+    const k1 = (al_truthy(emitS) ? al_wrap((k + 1n)) : k);
+    const vidxs = (((svM === null) || al_truthy(xaDwsNofallIrP(ins, a64))) ? null : (svM.get(seq) ?? null));
+    const next150 = (
+      al_bool((!al_truthy(a64))) &&
+      (
+        pairp(tail(pairs)) &&
+        (pairp(head(head(tail(pairs)))) && al_eq(head(head(head(tail(pairs)))), 150n))
+      )
+    );
+    const acc2 = ((pairp(vidxs) && (!al_truthy(next150))) ? xaDwsEmitVsLbls(vidxs, fl, a64, acc1) : acc1);
+    return xaDwsEmitLabels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1n)), svM, inl1, a64, acc2);
+  }
+}
+
+/**
+ * Final x86-64 IR labeling & `-g` metadata capture for one function: emits statement, inline-site, and local-var
+ * start labels, stores resolved locals and interned inline chains in `cmod`'s `:dbg`, and resets checkpoints.
+ */
+export function xaDwsX64FinishFn(ir: unknown, dm: unknown, fnLbl: unknown, airLFn: unknown, locMap: unknown, vmap: unknown, fr: unknown, skipCsP: unknown, skipRawP: unknown, cmod: unknown): unknown {
+  const d = xaCmodXcmdbg(cmod);
+  if (((!vecp(d)) || (dm === null) || (!pairp(ir)))) {
+    return cons(ir, xaDwsX64Reset(cmod));
+  } else {
+    const fl = (stringp(fnLbl) ? fnLbl : formatSexp(fnLbl));
+    const lattr = xaAirVGetAttr(xaAirFnAttrs(airLFn), "dbg-locals");
+    const ubm = ((lattr === null) ? null : xaDwsUnboxScan(airLFn));
+    const lr = (
+      (lattr === null)
+        ? cons(null, null)
+        : xaDwsResolveLocals(tail(lattr), locMap, vmap, fr, xaAirFnValtbl(airLFn), ubm, null, skipCsP, skipRawP, 0n, null, new Map())
+    );
+    const rlocs = head(lr);
+    const vm = tail(lr);
+    const mr = xaDwsMatchIr(tail(ir), dm, vm, null, 0n, null, new Map());
+    const svM = ((vm === null) ? null : xaDwsSeqVars(mapKeys(vm), vm, tail(mr), new Map()));
+    const inl0 = ((al_len(d) > 3n) ? al_at(d, 3n) : [1n, new Map(), new Map()]);
+    const er = xaDwsEmitLabels(head(mr), fl, null, 0n, 0n, svM, inl0, null, null);
+    const flm0 = ((al_len(d) > 4n) ? al_at(d, 4n) : new Map());
+    const flm1 = ((rlocs === null) ? flm0 : mapPut(flm0, fl, rlocs));
+    const cmod1 = xaCmodUpd(cmod, _dbg, [al_at(d, 0n), al_at(d, 1n), null, tail(er), flm1]);
+    return cons(cons(head(ir), cons([0n, xaDwJoin(["xdbg_", fl, "_m"])], head(er))), cmod1);
+  }
+}
+
+/** Final AArch64 IR labeling & `-g` metadata capture for one function (twin of `xa-dws-x64-finish-fn`). */
+export function xaDwsA64FinishFn(ir: unknown, dmCmod: unknown, fnLbl: unknown, airLFn: unknown, locMap: unknown, vmap: unknown, fr: unknown, skipCsP: unknown, skipRawP: unknown, cmod: unknown, evP: unknown): unknown {
+  const d0 = xaCmodXcmdbg(dmCmod);
+  const dm = ((vecp(d0) && mapp(al_at(d0, 2n))) ? al_at(d0, 2n) : null);
+  const d = xaCmodXcmdbg(cmod);
+  if ((al_truthy(evP) || (!vecp(d)) || (dm === null) || (!pairp(ir)))) {
+    return cons(ir, xaDwsX64Reset(cmod));
+  } else {
+    const fl = (stringp(fnLbl) ? fnLbl : formatSexp(fnLbl));
+    const lattr = xaAirVGetAttr(xaAirFnAttrs(airLFn), "dbg-locals");
+    const ubm = ((lattr === null) ? null : xaDwsUnboxScan(airLFn));
+    const lr = (
+      (lattr === null)
+        ? cons(null, null)
+        : xaDwsResolveLocals(tail(lattr), locMap, vmap, fr, xaAirFnValtbl(airLFn), ubm, true, skipCsP, skipRawP, 0n, null, new Map())
+    );
+    const rlocs = head(lr);
+    const vm = tail(lr);
+    const mr = xaDwsMatchIr(tail(ir), dm, vm, true, 0n, null, new Map());
+    const svM = ((vm === null) ? null : xaDwsSeqVars(mapKeys(vm), vm, tail(mr), new Map()));
+    const inl0 = ((al_len(d) > 3n) ? al_at(d, 3n) : [1n, new Map(), new Map()]);
+    const er = xaDwsEmitLabels(head(mr), fl, null, 0n, 0n, svM, inl0, true, null);
+    const flm0 = ((al_len(d) > 4n) ? al_at(d, 4n) : new Map());
+    const flm1 = ((rlocs === null) ? flm0 : mapPut(flm0, fl, rlocs));
+    const cmod1 = xaCmodUpd(cmod, _dbg, [al_at(d, 0n), al_at(d, 1n), null, tail(er), flm1]);
+    return cons(cons(head(ir), head(er)), cmod1);
   }
 }
 
@@ -835,8 +1454,11 @@ export function xaDwsA64CkptEnd(insts: unknown, n: unknown, term: unknown, st: u
   if ((!vecp(d))) {
     return st;
   } else {
-    const src = (((n < xaAirVNinsts(insts)) && (!(xaAirInstSrc(xaAirVInstAt(insts, n)) === null))) ? xaAirInstSrc(xaAirVInstAt(insts, n)) : (((!(term === null)) && (!(xaAirTermSrc(term) === null))) ? xaAirTermSrc(term) : null));
-    if ((src === null)) {
+    const inB = al_bool((n < xaAirVNinsts(insts)));
+    const ins = (al_truthy(inB) ? xaAirVInstAt(insts, n) : null);
+    const src = ((al_truthy(inB) && (!(xaAirInstSrc(ins) === null))) ? xaAirInstSrc(ins) : (((!(term === null)) && (!(xaAirTermSrc(term) === null))) ? xaAirTermSrc(term) : null));
+    const dns = (al_truthy(inB) ? xaDwsDstNames(xaAirInstDsts(ins), null) : null);
+    if (((src === null) && (dns === null))) {
       return st;
     } else {
       return [
@@ -845,7 +1467,7 @@ export function xaDwsA64CkptEnd(insts: unknown, n: unknown, term: unknown, st: u
         xaCmodUpd(
           nth(2n, st),
           _dbg,
-          [al_at(d, 0n), al_at(d, 1n), cons([nth(0n, st), nth(1n, st), src], al_at(d, 2n))]
+          xaDwsDbgWithCkpts(d, cons([nth(0n, st), nth(1n, st), src, dns], al_at(d, 2n)))
         )
       ];
     }
@@ -861,7 +1483,7 @@ export function xaDwsA64SaveMap(cmod: unknown, dm: unknown): unknown {
   if ((!vecp(d))) {
     return cmod;
   } else {
-    return xaCmodUpd(cmod, _dbg, [al_at(d, 0n), al_at(d, 1n), dm]);
+    return xaCmodUpd(cmod, _dbg, xaDwsDbgWithCkpts(d, dm));
   }
 }
 
@@ -895,60 +1517,48 @@ export function xaDwsA64NonInsP(ins: unknown): unknown {
   );
 }
 
-/**
- * Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
- * (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
- */
-export function xaDwsA64Label(ir: unknown, cmod: unknown, fnLbl: unknown): unknown {
-  const d = xaCmodXcmdbg(cmod);
-  if (((!vecp(d)) || (!(mapp(al_at(d, 2n)))) || (!pairp(ir)))) {
-    return ir;
+/** Parse `xdbg_<fn>_<k>_<src>` or `xdbg_<fn>_<k>_<src>_i<id>`: `#(k src inl-id)`, or nil for any other label. */
+export function xaDwsParseLabel(l: unknown): unknown {
+  if (((!(stringp(l) && al_truthy(xaDwPrefixP(l, "xdbg_")))) || al_truthy(xaDwPrefixP(l, "xdbg_vs_")))) {
+    return null;
   } else {
-    const fl = (stringp(fnLbl) ? fnLbl : formatSexp(fnLbl));
-    return cons(head(ir), xaDwsA64LabelLoop(tail(ir), al_at(d, 2n), fl, null, 0n, null));
-  }
-}
-
-/** Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes. */
-export function xaDwsA64LabelLoop(xs: unknown, dm: unknown, fl: unknown, cur: unknown, k: unknown, acc: unknown): unknown {
-  if ((xs === null)) {
-    return reverse(acc);
-  } else {
-    const ins = head(xs);
-    if (al_truthy(xaDwsA64NonInsP(ins))) {
-      return xaDwsA64LabelLoop(tail(xs), dm, fl, cur, k, cons(ins, acc));
+    const u2 = xaDwsLastUs(l, al_wrap((al_len(l) - 1n)));
+    const hasI = (
+      al_bool((u2 > 5n)) &&
+      (al_bool((al_wrap((u2 + 2n)) < al_len(l))) && al_bool((al_at(l, al_wrap((u2 + 1n))) === 105n)))
+    );
+    const inlId = (al_truthy(hasI) ? xaDwDigits(l, al_wrap((u2 + 2n))) : 0n);
+    const endS = (al_truthy(hasI) ? u2 : al_len(l));
+    const us = (al_truthy(hasI) ? xaDwsLastUs(l, al_wrap((u2 - 1n))) : u2);
+    const uk = ((us > 0n) ? xaDwsLastUs(l, al_wrap((us - 1n))) : -1n);
+    if (((inlId === null) || (uk < 5n))) {
+      return null;
     } else {
-      const hit = xaDwsTakeEq((dm.get(ins) ?? null), ins, null);
-      const src = ((hit === null) ? null : head(hit));
-      const dm1 = ((hit === null) ? dm : mapPut(dm, ins, tail(hit)));
-      if (((src === null) || al_eq(src, cur))) {
-        return xaDwsA64LabelLoop(tail(xs), dm1, fl, cur, k, cons(ins, acc));
+      const k = xaDwDigits(al_sub(l, al_wrap((uk + 1n)), us), 0n);
+      const src = xaDwDigits(al_sub(l, al_wrap((us + 1n)), endS), 0n);
+      if (((k === null) || (src === null))) {
+        return null;
       } else {
-        return xaDwsA64LabelLoop(tail(xs), dm1, fl, src, al_wrap((k + 1n)), cons(
-          ins,
-          cons([sym("lbl"), xaDwJoin(["xdbg_", fl, "_", numberToString(k), "_", numberToString(src)])], acc)
-        ));
+        return [k, src, inlId];
       }
     }
   }
 }
 
-/** Parse `xdbg_<fn>_<k>_<src>`: `(k . src)`, or nil for any other label. */
-export function xaDwsParseLabel(l: unknown): unknown {
-  if ((!(stringp(l) && al_truthy(xaDwPrefixP(l, "xdbg_"))))) {
+/** Parse `xdbg_vs_<fn>_<idx>`: `(fn . idx)`, or nil for any other label. */
+export function xaDwsParseVsLabel(l: unknown): unknown {
+  if ((!(stringp(l) && al_truthy(xaDwPrefixP(l, "xdbg_vs_"))))) {
     return null;
   } else {
-    const u2 = xaDwsLastUs(l, al_wrap((al_len(l) - 1n)));
-    const u1 = ((u2 > 0n) ? xaDwsLastUs(l, al_wrap((u2 - 1n))) : -1n);
-    if ((u1 < 5n)) {
+    const u = xaDwsLastUs(l, al_wrap((al_len(l) - 1n)));
+    if ((u <= 8n)) {
       return null;
     } else {
-      const k = xaDwDigits(al_sub(l, al_wrap((u1 + 1n)), u2), 0n);
-      const src = xaDwDigits(l, al_wrap((u2 + 1n)));
-      if (((k === null) || (src === null))) {
+      const idx = xaDwDigits(l, al_wrap((u + 1n)));
+      if ((idx === null)) {
         return null;
       } else {
-        return cons(k, src);
+        return cons(al_sub(l, 8n, u), idx);
       }
     }
   }
@@ -966,8 +1576,8 @@ export function xaDwsLastUs(s: unknown, i: unknown): unknown {
 }
 
 /**
- * Address -> `(k . src)` map of the `xdbg_*` labels of `lbls` in `[lo, hi)`; at one address the label with the
- * larger k (the later one, which the following bytes belong to) wins.
+ * Address -> `#(k src inl-id)` map of the `xdbg_*` statement labels of `lbls` in `[lo, hi)`; at one address the
+ * label with the larger k (the later one, which the following bytes belong to) wins.
  */
 export function xaDwsLabelMap(lbls: unknown, tbl: unknown, lo: unknown, hi: unknown, m: unknown): unknown {
   if ((lbls === null)) {
@@ -978,7 +1588,7 @@ export function xaDwsLabelMap(lbls: unknown, tbl: unknown, lo: unknown, hi: unkn
     const a = ((ks === null) ? null : xaDwLblAddr((tbl.get(l) ?? null)));
     const old = (numberp(a) ? (m.get(a) ?? null) : null);
     return xaDwsLabelMap(tail(lbls), tbl, lo, hi, (
-      (numberp(a) && (a >= lo) && (a < hi) && ((old === null) || (head(ks) > head(old))))
+      (numberp(a) && (a >= lo) && (a < hi) && ((old === null) || (al_at(ks, 0n) > al_at(old, 0n))))
         ? mapPut(m, a, ks)
         : m
     ));
@@ -991,12 +1601,144 @@ export function xaDwsLabelRows(tbl: unknown, lo: unknown, hi: unknown): unknown 
   return xaDwsRowsOf(xaDwcIsort(mapKeys(m)), m, null);
 }
 
-/** `(addr . src)` of the ascending addresses `as` from the address -> `(k . src)` map `m`. */
+/** `(addr . src)` of the ascending addresses `as` from the address -> `#(k src inl-id)` map `m`. */
 export function xaDwsRowsOf(as: unknown, m: unknown, acc: unknown): unknown {
   if ((as === null)) {
     return reverse(acc);
   } else {
-    return xaDwsRowsOf(tail(as), m, cons(cons(head(as), tail((m.get(head(as)) ?? null))), acc));
+    return xaDwsRowsOf(tail(as), m, cons(cons(head(as), al_at((m.get(head(as)) ?? null), 1n)), acc));
+  }
+}
+
+/** Collect `fn-lbl -> (idx -> addr)` map from `xdbg_vs_<fn>_<idx>` labels in `tbl` within `[lo, hi)`. */
+export function xaDwsVarStarts(lbls: unknown, tbl: unknown, lo: unknown, hi: unknown, m: unknown): unknown {
+  if ((lbls === null)) {
+    return m;
+  } else {
+    const l = head(lbls);
+    const vs = xaDwsParseVsLabel(l);
+    const a = ((vs === null) ? null : xaDwLblAddr((tbl.get(l) ?? null)));
+    if ((numberp(a) && (a >= lo) && (a < hi))) {
+      const fn = head(vs);
+      const sub = (m.get(fn) ?? null);
+      const sub1 = mapPut((mapp(sub) ? sub : new Map()), tail(vs), a);
+      return xaDwsVarStarts(tail(lbls), tbl, lo, hi, mapPut(m, fn, sub1));
+    } else {
+      return xaDwsVarStarts(tail(lbls), tbl, lo, hi, m);
+    }
+  }
+}
+
+/**
+ * Build per-function inline span trees from `tbl` and `id->chain` (`inl-map`): returns `fn-start-addr -> tree-list`.
+ * Each tree node is `#(callee call-file call-line low-pc high-pc children)`.
+ */
+export function xaDwsInlineSpans(tbl: unknown, inlMap: unknown, ufs: unknown, lo: unknown, hi: unknown): unknown {
+  if (((inlMap === null) || (al_len(inlMap) === 0n))) {
+    return new Map();
+  } else {
+    const m = xaDwsLabelMap(mapKeys(tbl), tbl, lo, hi, new Map());
+    const as = xaDwcIsort(mapKeys(m));
+    return xaDwsInlFns(ufs, as, m, inlMap, new Map());
+  }
+}
+
+/** Build inline span trees for each user function record `fs`, advancing through ascending label addresses `as`. */
+export function xaDwsInlFns(fs: unknown, as: unknown, m: unknown, inlMap: unknown, acc: unknown): unknown {
+  if ((fs === null)) {
+    return acc;
+  } else {
+    const f = head(fs);
+    const flo = al_at(f, 0n);
+    const fhi = al_at(f, 1n);
+    const as1 = xaDwsSkipBelow(as, flo);
+    const segs = xaDwsFnInlSegs(as1, fhi, m, inlMap, null);
+    const tree = xaDwsInlBuildLevel(segs, 0n, null);
+    return xaDwsInlFns(tail(fs), as1, m, inlMap, ((tree === null) ? acc : mapPut(acc, flo, tree)));
+  }
+}
+
+/** Skip addresses strictly below `lo`. */
+export function xaDwsSkipBelow(as: unknown, lo: unknown): unknown {
+  if ((pairp(as) && (head(as) < lo))) {
+    return xaDwsSkipBelow(tail(as), lo);
+  } else {
+    return as;
+  }
+}
+
+/** Collect `(seg-lo seg-hi chain)` segments inside one function `[flo, fhi)` from ascending label addresses `as`. */
+export function xaDwsFnInlSegs(as: unknown, fhi: unknown, m: unknown, inlMap: unknown, acc: unknown): unknown {
+  if (((as === null) || (head(as) >= fhi))) {
+    return reverse(acc);
+  } else {
+    const a = head(as);
+    const nxt = ((pairp(tail(as)) && (head(tail(as)) < fhi)) ? head(tail(as)) : fhi);
+    const id = al_at((m.get(a) ?? null), 2n);
+    const ch = ((id > 0n) ? (inlMap.get(id) ?? null) : null);
+    return xaDwsFnInlSegs(tail(as), fhi, m, inlMap, ((a < nxt) ? cons([a, nxt, ch], acc) : acc));
+  }
+}
+
+/** Build nested inline children at `depth` (capped at depth 8 so nesting always terminates cleanly). */
+export function xaDwsInlBuildKids(gsegs: unknown, depth: unknown): unknown {
+  if ((depth >= 8n)) {
+    return null;
+  } else {
+    return xaDwsInlBuildLevel(gsegs, depth, null);
+  }
+}
+
+/** Group contiguous segments at inline depth `depth` into `#(callee call-file call-line lo hi children)` nodes. */
+export function xaDwsInlBuildLevel(segs: unknown, depth: unknown, acc: unknown): unknown {
+  if ((segs === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(segs);
+    const ch = al_at(s, 2n);
+    const frame = xaDwsNthOrNil(ch, depth);
+    if ((frame === null)) {
+      return xaDwsInlBuildLevel(tail(segs), depth, acc);
+    } else {
+      const grp = xaDwsTakeSameFrame(segs, depth, frame, null);
+      const gsegs = head(grp);
+      const rest = tail(grp);
+      const glo = al_at(head(gsegs), 0n);
+      const ghi = al_at(xaDwLast(gsegs), 1n);
+      const kids = xaDwsInlBuildKids(gsegs, al_wrap((depth + 1n)));
+      const cpos = nth(1n, frame);
+      return xaDwsInlBuildLevel(rest, depth, (
+        (glo < ghi)
+          ? cons([head(frame), xaDwsSrcFile(cpos), xaDwsSrcLine(cpos), glo, ghi, kids], acc)
+          : acc
+      ));
+    }
+  }
+}
+
+/** Element `n` of list `xs`, or nil if out of range. */
+export function xaDwsNthOrNil(xs: unknown, n: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if ((n === 0n)) {
+    return head(xs);
+  } else {
+    return xaDwsNthOrNil(tail(xs), al_wrap((n - 1n)));
+  }
+}
+
+/** Take leading contiguous segments in `segs` whose frame at `depth` equals `frame`: `(taken . remaining)`. */
+export function xaDwsTakeSameFrame(segs: unknown, depth: unknown, frame: unknown, acc: unknown): unknown {
+  if ((segs === null)) {
+    return cons(reverse(acc), null);
+  } else {
+    const s = head(segs);
+    if ((al_equal(xaDwsNthOrNil(al_at(s, 2n), depth), frame) &&
+      ((acc === null) || (al_at(head(acc), 1n) === al_at(s, 0n))))) {
+      return xaDwsTakeSameFrame(tail(segs), depth, frame, cons(s, acc));
+    } else {
+      return cons(reverse(acc), segs);
+    }
   }
 }
 

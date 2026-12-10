@@ -315,7 +315,18 @@ def xa_air_rt_w1d_hamt_part_01():
                     [
                         sym("let*"),
                         [
-                            [sym("el"), sym("val"), [sym("loadx"), sym("val"), sym("op"), sym("i"), 8, 16]],
+                            [
+                                sym("el"),
+                                sym("val"),
+                                [
+                                    sym("loadx"),
+                                    sym("val"),
+                                    [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hn")], 5]],
+                                    sym("i"),
+                                    8,
+                                    16
+                                ]
+                            ],
                             [sym("ew"), sym("i64"), [sym("val->i64"), sym("el")]]
                         ],
                         [
@@ -325,16 +336,10 @@ def xa_air_rt_w1d_hamt_part_01():
                                 sym("let*"),
                                 [
                                     [sym("ep"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("ew"), 1]]],
-                                    [
-                                        sym("hk"),
-                                        sym("i64"),
-                                        [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("ep"), 8], sym("d")]
-                                    ],
-                                    [
-                                        sym("hv"),
-                                        sym("i64"),
-                                        [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("ep"), 16], sym("d")]
-                                    ],
+                                    [sym("ek"), sym("val"), [sym("load"), sym("val"), sym("ep"), 8]],
+                                    [sym("ev"), sym("val"), [sym("load"), sym("val"), sym("ep"), 16]],
+                                    [sym("hk"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("ek"), sym("d")]],
+                                    [sym("hv"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("ev"), sym("d")]],
                                     [
                                         sym("p"),
                                         sym("i64"),
@@ -745,16 +750,10 @@ def xa_air_rt_w1d_hash_d_piece_1():
                     sym("let*"),
                     [
                         [sym("pp"), sym("ptr"), [sym("i64->ptr"), [sym("-"), sym("w"), 1]]],
-                        [
-                            sym("h1"),
-                            sym("i64"),
-                            [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("pp"), 8], [sym("-"), sym("d"), 1]]
-                        ],
-                        [
-                            sym("h2"),
-                            sym("i64"),
-                            [sym("call"), "rt_w1d_hash_d", [sym("load"), sym("val"), sym("pp"), 16], [sym("-"), sym("d"), 1]]
-                        ],
+                        [sym("a"), sym("val"), [sym("load"), sym("val"), sym("pp"), 8]],
+                        [sym("b"), sym("val"), [sym("load"), sym("val"), sym("pp"), 16]],
+                        [sym("h1"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("a"), [sym("-"), sym("d"), 1]]],
+                        [sym("h2"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("b"), [sym("-"), sym("d"), 1]]],
                         [sym("m"), sym("i64"), [sym("*"), [sym("xor"), sym("h1"), -7046029254386353131], 1099511628211]]
                     ],
                     [sym("ret"), [sym("*"), [sym("xor"), sym("h2"), sym("m")], 1099511628211]]
@@ -889,7 +888,14 @@ def xa_air_rt_w1d_hash_d_piece_2():
                                             [
                                                 sym("call"),
                                                 "rt_w1d_hash_d",
-                                                [sym("loadx"), sym("val"), sym("op"), sym("i"), 8, 16],
+                                                [
+                                                    sym("loadx"),
+                                                    sym("val"),
+                                                    [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("x")], 5]],
+                                                    sym("i"),
+                                                    8,
+                                                    16
+                                                ],
                                                 [sym("-"), sym("d"), 1]
                                             ]
                                         ]

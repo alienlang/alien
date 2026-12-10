@@ -3802,7 +3802,10 @@ xa_air_l_lower_def(DefItem, St) ->
                         al_nth(1, Bi),
                         al_nth(2, Bi),
                         al_nth(3, Bi),
-                        xa_air_w13b_def_attrs(Fname, xa_air_l_st_fnsigs(St), xa_air_l_def_fn_attrs(DefItem, Retcnt))
+                        xa_dws_l_attach_locals(
+                            St2_1,
+                            xa_air_w13b_def_attrs(Fname, xa_air_l_st_fnsigs(St), xa_air_l_def_fn_attrs(DefItem, Retcnt))
+                        )
                     ),
                     al_cons(xa_air_ok(Fn), St2_1)
             end

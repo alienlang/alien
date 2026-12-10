@@ -3022,7 +3022,11 @@ template <typename V = AlVal>
         const auto dlo = al_if(al_truthy(dfwd), [&]() { return d0; }, [&]() { return d1; });
         const auto sq = al_if((al_mod(slo, int64_t{8}) == int64_t{0}), [&]() { return al_div(slo, int64_t{8}); }, [&]() { return int64_t{999}; });
         const auto dq = al_if((al_mod(dlo, int64_t{8}) == int64_t{0}), [&]() { return al_div(dlo, int64_t{8}); }, [&]() { return int64_t{999}; });
-        if ((sq >= int64_t{-64}) && (sq <= int64_t{63}) && (dq >= int64_t{-64}) && (dq <= int64_t{63})) {
+        if ((sq >= int64_t{-64}) &&
+          (sq <= int64_t{63}) &&
+          (dq >= int64_t{-64}) &&
+          (dq <= int64_t{63}) &&
+          ((!(al_nth(int64_t{3}, m1) == int64_t{28})) || (dlo >= int64_t{232}))) {
           const auto lr0 = (al_truthy(sfwd) ? int64_t{16} : int64_t{17});
           const auto lr1 = (al_truthy(sfwd) ? int64_t{17} : int64_t{16});
           const auto sr0 = (al_truthy(dfwd) ? int64_t{16} : int64_t{17});
@@ -3394,7 +3398,7 @@ template <typename V = AlVal>
   }
 }
 
-/// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off != -8`) directly with a subsequent
+/// Fold straight-line dead nil-init `stp-off` halves (`x16` at `[x29, off]`, `off < -8`) directly with a subsequent
 /// `stur-x`/`str-x rv, [x29, off]`, eliminating redundant prologue argument-spill stores before the first branch/call.
 // local
 [[nodiscard]] AlVal xa_be_a64_peep_fold_dead_fp_init(auto xs, auto acc) {
@@ -3432,10 +3436,10 @@ template <typename V = AlVal>
       const auto q = al_nth(int64_t{4}, ins);
       const auto o1 = al_fx_mul(q, int64_t{8});
       const auto o2 = al_fx_add(o1, int64_t{8});
-      const auto h1 = al_if(((rt1 == int64_t{16}) && (!(o1 == int64_t{-8}))), [&]() { return xa_be_a64_peep_fpinit_find(r1, o1, int64_t{16}, AlMap{}, nullptr); }, [&]() { return nullptr; });
+      const auto h1 = al_if(((rt1 == int64_t{16}) && (o1 < int64_t{-8})), [&]() { return xa_be_a64_peep_fpinit_find(r1, o1, int64_t{16}, AlMap{}, nullptr); }, [&]() { return nullptr; });
       const auto rt1n = al_if(al_is_null(h1), [&]() { return rt1; }, [&]() { return al_head(h1); });
       const auto r1a = al_if(al_is_null(h1), [&]() { return r1; }, [&]() { return al_tail(h1); });
-      const auto h2 = al_if(((rt2 == int64_t{16}) && (!(o2 == int64_t{-8}))), [&]() { return xa_be_a64_peep_fpinit_find(r1a, o2, int64_t{16}, AlMap{}, nullptr); }, [&]() { return nullptr; });
+      const auto h2 = al_if(((rt2 == int64_t{16}) && (o2 < int64_t{-8})), [&]() { return xa_be_a64_peep_fpinit_find(r1a, o2, int64_t{16}, AlMap{}, nullptr); }, [&]() { return nullptr; });
       const auto rt2n = al_if(al_is_null(h2), [&]() { return rt2; }, [&]() { return al_head(h2); });
       const auto r1b = al_if(al_is_null(h2), [&]() { return r1a; }, [&]() { return al_tail(h2); });
       if (al_is_null(h1) && al_is_null(h2)) {

@@ -1830,6 +1830,8 @@
       (vec repo need-cd "dwarf" (xrt-aln-script repo "tests/dwarf_debuginfo_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p3-dwarf-a64-macho (-g)" ""
       (vec repo need-cd "p3dwarf" (xrt-aln-script repo "tests/compiler/p3_dwarf_a64_macho_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p4-dwarf-locals-inlined (-g)" ""
+      (vec repo need-cd "p4dwarf" (xrt-aln-script repo "tests/compiler/p4_dwarf_locals_inlined_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-selftest" ""
       (vec repo need-cd "alien-s" (xrt-aln-script repo "tests/run_alien_s_selftest.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "alien-s-s2-mmio-test" ""
