@@ -455,6 +455,62 @@ theorem gp4_agst_saucer_breaker_sizes :
     game_agst_frame_agst_expected_bytes_typed 1 1128 = 1728 := by
   decide
 
+theorem gp1_valid_dt_rejects_negative :
+    game_core_step_ag_valid_dt_p_typed (-1) = false ∧
+    game_core_step_ag_valid_dt_p_typed (-16667) = false ∧
+    game_core_step_ag_valid_dt_p_typed 0 = true ∧
+    game_core_step_ag_valid_dt_p_typed 16667 = true := by
+  decide
+
+theorem gp1_valid_fixed_dt_range :
+    game_core_step_ag_valid_fixed_dt_p_typed 0 = false ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 4166 = false ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 8333 = true ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 16667 = true ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 33334 = false := by
+  decide
+
+theorem gp1_latch_edges_idempotent :
+    game_core_step_ag_latch_edges_typed 5 5 = 5 ∧
+    game_core_step_ag_latch_edges_typed 0 16 = 16 ∧
+    game_core_step_ag_latch_edges_typed 16 1 = 17 := by
+  decide
+
+theorem gp2_agin_rejects_out_of_range_touches :
+    game_agin_frame_agin_expected_bytes_typed (-1) = -2 ∧
+    game_agin_frame_agin_expected_bytes_typed 5 = -2 ∧
+    game_agin_frame_agin_expected_bytes_typed 64 = -2 := by
+  decide
+
+theorem gp2_agdl_rejects_invalid_opcodes :
+    game_agdl_frame_agdl_op_fixed_bytes_typed 0 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 6 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 13 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 99 = -2 := by
+  decide
+
+theorem gp3_fuel_zero_immediate_trap :
+    game_agmp_guard_agmp_fuel_step_typed 0 1 = -10 ∧
+    game_agmp_guard_agmp_fuel_step_typed 0 4 = -10 ∧
+    game_agmp_guard_agmp_fuel_step_typed 1 2 = -10 := by
+  decide
+
+theorem gp4_agst_rejects_unaligned_body :
+    game_agst_frame_agst_expected_bytes_typed 0 1 = -2 ∧
+    game_agst_frame_agst_expected_bytes_typed 0 3 = -2 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 5 = -2 := by
+  decide
+
+theorem gp4_agst_kepler_dash_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 468 = 540 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 468 = 1068 := by
+  decide
+
+theorem gp4_agst_titan_defense_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 1960 = 2032 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 1960 = 2560 := by
+  decide
+
 end GameProofs
 
 -- ===========================================================================
@@ -481,3 +537,12 @@ end GameProofs
 #print axioms GameProofs.gp4_agst_expected_bytes_exact
 #print axioms GameProofs.gp4_agst_oversize_returns_limit
 #print axioms GameProofs.gp4_agst_saucer_breaker_sizes
+#print axioms GameProofs.gp1_valid_dt_rejects_negative
+#print axioms GameProofs.gp1_valid_fixed_dt_range
+#print axioms GameProofs.gp1_latch_edges_idempotent
+#print axioms GameProofs.gp2_agin_rejects_out_of_range_touches
+#print axioms GameProofs.gp2_agdl_rejects_invalid_opcodes
+#print axioms GameProofs.gp3_fuel_zero_immediate_trap
+#print axioms GameProofs.gp4_agst_rejects_unaligned_body
+#print axioms GameProofs.gp4_agst_kepler_dash_sizes
+#print axioms GameProofs.gp4_agst_titan_defense_sizes
