@@ -3817,6 +3817,252 @@ theorem p13_jpeg_ac_step_ok_bounds (k r se : Int) (is_zrl : Bool)
   omega
 
 -- ===========================================================================
+-- P14: JPEG encoder DQT scaling & wire-legal canonical Huffman postcondition
+-- ===========================================================================
+
+private theorem isFix_of_bounds (n : Int) (h1 : -1152921504606846976 ≤ n) (h2 : n < 1152921504606846976) :
+    aIsFix n = true := by
+  simp only [aIsFix, aFxHalf, decide_eq_true_eq]
+  omega
+
+private theorem isFix_c (n : Int) (h1 : -1152921504606846976 ≤ n := by decide)
+    (h2 : n < 1152921504606846976 := by decide) : aIsFix n = true :=
+  isFix_of_bounds n h1 h2
+
+private theorem in61_of_bounds (n : Int) (h1 : -1152921504606846976 ≤ n) (h2 : n < 1152921504606846976) :
+    aIn61 (AVal.int n) = true := by
+  simp only [aIn61, decide_eq_true_eq]
+  omega
+
+private theorem ret61_of_bounds (n : Int) (h1 : -1152921504606846976 ≤ n) (h2 : n < 1152921504606846976) :
+    aRet61 (AVal.int n) = AVal.int n := by
+  simp only [aRet61, aIn61, decide_eq_true_eq]
+  split
+  · rfl
+  · omega
+
+private theorem fdiv_nonneg_bounds (a b : Int) (ha : 0 ≤ a) (hb : 1 ≤ b) :
+    0 ≤ Int.fdiv a b ∧ Int.fdiv a b ≤ a := by
+  rw [Int.fdiv_eq_ediv_of_nonneg a (by omega)]
+  exact ⟨Int.ediv_nonneg ha (by omega), Int.ediv_le_self b ha⟩
+
+private theorem qscale_eval (base q : Int) (hb0 : 1 ≤ base) (hb1 : base ≤ 255)
+    (hq0 : 1 ≤ q) (hq1 : q ≤ 100) :
+    let scale := if q < 50 then Int.fdiv 5000 q else 200 - 2 * q
+    let v := Int.fdiv (base * scale + 50) 100
+    let r := if v < 1 then 1 else if v > 255 then 255 else v
+    jpeg_enc_geom_jpeg_enc_qscale (AVal.int base) (AVal.int q) = AVal.int r ∧ 1 ≤ r ∧ r ≤ 255 := by
+  intro scale v r
+  have hbase_fix : aIsFix base = true := isFix_of_bounds base (by omega) (by omega)
+  have hq_fix : aIsFix q = true := isFix_of_bounds q (by omega) (by omega)
+  have hscale_lo : 0 ≤ scale := by
+    dsimp only [scale]
+    split
+    · exact (fdiv_nonneg_bounds 5000 q (by omega) hq0).1
+    · omega
+  have hscale_hi : scale ≤ 5000 := by
+    dsimp only [scale]
+    split
+    · exact (fdiv_nonneg_bounds 5000 q (by omega) hq0).2
+    · omega
+  have hscale_fix : aIsFix scale = true := isFix_of_bounds scale (by omega) (by omega)
+  have hprod_lo : 0 ≤ base * scale := Int.mul_nonneg (by omega) hscale_lo
+  have hprod_hi : base * scale ≤ 255 * 5000 := mul_le_prod (by omega) hb1 hscale_lo hscale_hi
+  have hnum_fix : aIsFix (base * scale + 50) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hv_b : 0 ≤ v ∧ v ≤ base * scale + 50 := fdiv_nonneg_bounds (base * scale + 50) 100 (by omega) (by omega)
+  have hv_fix : aIsFix v = true := isFix_of_bounds v (by omega) (by omega)
+  have hr_bounds : 1 ≤ r ∧ r ≤ 255 := by
+    dsimp only [r]
+    by_cases hv1 : v < 1
+    · simp [hv1]
+    · by_cases hv2 : v > 255
+      · simp [hv1, hv2]
+      · simp [hv1, hv2]; omega
+  have hr_fix : aIsFix r = true := isFix_of_bounds r (by omega) (by omega)
+  refine ⟨?_, hr_bounds.1, hr_bounds.2⟩
+  unfold jpeg_enc_geom_jpeg_enc_qscale
+  have hqc :
+      (if aTruth (aFxLt (AVal.int q) (AVal.int 1)) then AVal.int 1
+       else if aTruth (aFxGt (AVal.int q) (AVal.int 100)) then AVal.int 100 else AVal.int q) = AVal.int q := by
+    simp only [aFxLt, aFxGt, hq_fix, isFix_c 1, isFix_c 100, Bool.and_self, ite_true, aBool, aTruth]
+    have h1 : ¬ (q < 1) := by omega
+    have h2 : ¬ (q > 100) := by omega
+    simp [h1, h2]
+  have hsc :
+      (if aTruth (aFxLt (AVal.int q) (AVal.int 50)) then aFxDiv (AVal.int 5000) (AVal.int q)
+       else aFxSub (AVal.int 200) (aFxMul (AVal.int 2) (AVal.int q))) = AVal.int scale := by
+    dsimp only [scale]
+    by_cases hlt : q < 50
+    · have hq0ne : (q == 0) = false := by
+        cases h : (q == 0)
+        · rfl
+        · have : q = 0 := eq_of_beq h; omega
+      have hfd_b := fdiv_nonneg_bounds 5000 q (by omega) hq0
+      simp only [aFxLt, aFxDiv, hq_fix, isFix_c 50, isFix_c 5000, hlt, hq0ne, decide_true, Bool.and_self,
+                 Bool.not_true, Bool.false_eq_true, ite_true, ite_false, aBool, aTruth]
+      congr 1
+      exact wrap_id (Int.fdiv 5000 q) (by omega) (by omega)
+    · simp only [aFxLt, aFxMul, aFxSub, hq_fix, isFix_c 50, isFix_c 2, isFix_c 200, hlt, decide_false,
+                 Bool.and_self, Bool.false_eq_true, ite_true, ite_false, aBool, aTruth]
+      have hm : aFxMulInt 2 q = 2 * q := mul_id 2 q (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)
+      rw [hm]
+      have h2q_fix : aIsFix (2 * q) = true := isFix_of_bounds _ (by omega) (by omega)
+      simp only [h2q_fix, Bool.and_self, ite_true]
+      congr 1
+      exact sub_id 200 (2 * q) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)
+  have hv_eq :
+      aFxDiv (aFxAdd (aFxMul (AVal.int base) (AVal.int scale)) (AVal.int 50)) (AVal.int 100) = AVal.int v := by
+    simp only [aFxMul, hbase_fix, hscale_fix, Bool.and_self, ite_true]
+    rw [mul_id base scale (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    have hpm_fix : aIsFix (base * scale) = true := isFix_of_bounds _ (by omega) (by omega)
+    simp only [aFxAdd, hpm_fix, isFix_c 50, Bool.and_self, ite_true]
+    rw [add_id (base * scale) 50 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+    have h100ne : ((100 : Int) == 0) = false := by decide
+    simp only [aFxDiv, hnum_fix, isFix_c 100, h100ne, Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false]
+    congr 1
+    exact wrap_id v (by omega) (by omega)
+  have hcl :
+      (if aTruth (aFxLt (AVal.int v) (AVal.int 1)) then AVal.int 1
+       else if aTruth (aFxGt (AVal.int v) (AVal.int 255)) then AVal.int 255 else AVal.int v) = AVal.int r := by
+    dsimp only [r]
+    simp only [aFxLt, aFxGt, hv_fix, isFix_c 1, isFix_c 255, Bool.and_self, ite_true, aBool, aTruth]
+    by_cases hv1 : v < 1
+    · simp [hv1]
+    · by_cases hv2 : v > 255
+      · simp [hv1, hv2]
+      · simp [hv1, hv2]
+  have hgb : aIn61 (AVal.int base) = true := in61_of_bounds base (by omega) (by omega)
+  have hgq : aIn61 (AVal.int q) = true := in61_of_bounds q (by omega) (by omega)
+  simp only [aGuard, hgb, hgq, ite_true]
+  rw [hqc, hsc, hv_eq, hcl]
+  exact ret61_of_bounds r (by omega) (by omega)
+
+theorem p14_jpeg_enc_qscale_bounds (base q : Int)
+    (hb0 : 1 ≤ base) (hb1 : base ≤ 255) (hq0 : 1 ≤ q) (hq1 : q ≤ 100) :
+    (∃ r : Int, jpeg_enc_geom_jpeg_enc_qscale (AVal.int base) (AVal.int q) = AVal.int r ∧
+      1 ≤ r ∧ r ≤ 255) ∧
+    jpeg_enc_geom_jpeg_enc_qscale (AVal.int base) (AVal.int 50) = AVal.int base := by
+  constructor
+  · have h := qscale_eval base q hb0 hb1 hq0 hq1
+    exact ⟨_, h.1, h.2.1, h.2.2⟩
+  · have h50 := (qscale_eval base 50 hb0 hb1 (by omega) (by omega)).1
+    rw [h50]
+    congr 1
+    have hdiv : Int.fdiv (base * 100 + 50) 100 = base := by
+      rw [Int.fdiv_eq_ediv_of_nonneg (base * 100 + 50) (by omega)]
+      omega
+    have hlt50 : ¬ ((50 : Int) < 50) := by omega
+    simp only [hlt50, ite_false]
+    have h200 : (200 : Int) - 2 * 50 = 100 := by decide
+    rw [h200, hdiv]
+    have h1 : ¬ (base < 1) := by omega
+    have h2 : ¬ (base > 255) := by omega
+    simp [h1, h2]
+
+theorem p14_jpeg_enc_huff_kraft_ok_sound
+    (b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 : Int)
+    (h1l : -1152921504606846976 ≤ b1) (h1u : b1 < 1152921504606846976)
+    (h2l : -1152921504606846976 ≤ b2) (h2u : b2 < 1152921504606846976)
+    (h3l : -1152921504606846976 ≤ b3) (h3u : b3 < 1152921504606846976)
+    (h4l : -1152921504606846976 ≤ b4) (h4u : b4 < 1152921504606846976)
+    (h5l : -1152921504606846976 ≤ b5) (h5u : b5 < 1152921504606846976)
+    (h6l : -1152921504606846976 ≤ b6) (h6u : b6 < 1152921504606846976)
+    (h7l : -1152921504606846976 ≤ b7) (h7u : b7 < 1152921504606846976)
+    (h8l : -1152921504606846976 ≤ b8) (h8u : b8 < 1152921504606846976)
+    (h9l : -1152921504606846976 ≤ b9) (h9u : b9 < 1152921504606846976)
+    (h10l : -1152921504606846976 ≤ b10) (h10u : b10 < 1152921504606846976)
+    (h11l : -1152921504606846976 ≤ b11) (h11u : b11 < 1152921504606846976)
+    (h12l : -1152921504606846976 ≤ b12) (h12u : b12 < 1152921504606846976)
+    (h13l : -1152921504606846976 ≤ b13) (h13u : b13 < 1152921504606846976)
+    (h14l : -1152921504606846976 ≤ b14) (h14u : b14 < 1152921504606846976)
+    (h15l : -1152921504606846976 ≤ b15) (h15u : b15 < 1152921504606846976)
+    (h16l : -1152921504606846976 ≤ b16) (h16u : b16 < 1152921504606846976) :
+    jpeg_enc_geom_jpeg_enc_huff_kraft_ok_typed b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 = true →
+    (0 ≤ b1 ∧ b1 ≤ 255) ∧ (0 ≤ b2 ∧ b2 ≤ 255) ∧ (0 ≤ b3 ∧ b3 ≤ 255) ∧ (0 ≤ b4 ∧ b4 ≤ 255) ∧
+    (0 ≤ b5 ∧ b5 ≤ 255) ∧ (0 ≤ b6 ∧ b6 ≤ 255) ∧ (0 ≤ b7 ∧ b7 ≤ 255) ∧ (0 ≤ b8 ∧ b8 ≤ 255) ∧
+    (0 ≤ b9 ∧ b9 ≤ 255) ∧ (0 ≤ b10 ∧ b10 ≤ 255) ∧ (0 ≤ b11 ∧ b11 ≤ 255) ∧ (0 ≤ b12 ∧ b12 ≤ 255) ∧
+    (0 ≤ b13 ∧ b13 ≤ 255) ∧ (0 ≤ b14 ∧ b14 ≤ 255) ∧ (0 ≤ b15 ∧ b15 ≤ 255) ∧ (0 ≤ b16 ∧ b16 ≤ 255) ∧
+    1 ≤ b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15 + b16 ∧
+    b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15 + b16 ≤ 256 ∧
+    b1 * 32768 + b2 * 16384 + b3 * 8192 + b4 * 4096 + b5 * 2048 + b6 * 1024 + b7 * 512 + b8 * 256 +
+    b9 * 128 + b10 * 64 + b11 * 32 + b12 * 16 + b13 * 8 + b14 * 4 + b15 * 2 + b16 < 65536 := by
+  intro hok
+  unfold jpeg_enc_geom_jpeg_enc_huff_kraft_ok_typed at hok
+  cases hbo : jpeg_enc_geom_counts_byte_ok_typed b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16
+  · simp [hbo] at hok
+  · simp only [hbo, Bool.not_true, Bool.false_eq_true, dite_false, Bool.and_eq_true, decide_eq_true_eq] at hok
+    unfold jpeg_enc_geom_counts_byte_ok_typed at hbo
+    rw [wrap_id b1 h1l h1u, wrap_id b2 h2l h2u, wrap_id b3 h3l h3u, wrap_id b4 h4l h4u,
+        wrap_id b5 h5l h5u, wrap_id b6 h6l h6u, wrap_id b7 h7l h7u, wrap_id b8 h8l h8u,
+        wrap_id b9 h9l h9u, wrap_id b10 h10l h10u, wrap_id b11 h11l h11u, wrap_id b12 h12l h12u,
+        wrap_id b13 h13l h13u, wrap_id b14 h14l h14u, wrap_id b15 h15l h15u, wrap_id b16 h16l h16u,
+        wrap_c 0, wrap_c 255] at hbo
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hbo
+    rcases hbo with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1a, h1b⟩, h2a⟩, h2b⟩, h3a⟩, h3b⟩, h4a⟩, h4b⟩, h5a⟩, h5b⟩, h6a⟩, h6b⟩, h7a⟩, h7b⟩, h8a⟩, h8b⟩, h9a⟩, h9b⟩, h10a⟩, h10b⟩, h11a⟩, h11b⟩, h12a⟩, h12b⟩, h13a⟩, h13b⟩, h14a⟩, h14b⟩, h15a⟩, h15b⟩, h16a⟩, h16b⟩
+    have hsum_eq :
+        jpeg_enc_geom_counts_sum_typed b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 =
+        b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15 + b16 := by
+      unfold jpeg_enc_geom_counts_sum_typed
+      rw [add_id b1 b2 h1l h1u h2l h2u (by omega) (by omega),
+          add_id b3 b4 h3l h3u h4l h4u (by omega) (by omega),
+          add_id b5 b6 h5l h5u h6l h6u (by omega) (by omega),
+          add_id b7 b8 h7l h7u h8l h8u (by omega) (by omega),
+          add_id b9 b10 h9l h9u h10l h10u (by omega) (by omega),
+          add_id b11 b12 h11l h11u h12l h12u (by omega) (by omega),
+          add_id b13 b14 h13l h13u h14l h14u (by omega) (by omega),
+          add_id b15 b16 h15l h15u h16l h16u (by omega) (by omega),
+          add_id (b1 + b2) (b3 + b4) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b5 + b6) (b7 + b8) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b9 + b10) (b11 + b12) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b13 + b14) (b15 + b16) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b1 + b2 + (b3 + b4)) (b5 + b6 + (b7 + b8)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b9 + b10 + (b11 + b12)) (b13 + b14 + (b15 + b16)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+      omega
+    have hkraft_eq :
+        jpeg_enc_geom_counts_kraft_typed b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 =
+        b1 * 32768 + b2 * 16384 + b3 * 8192 + b4 * 4096 + b5 * 2048 + b6 * 1024 + b7 * 512 + b8 * 256 +
+        b9 * 128 + b10 * 64 + b11 * 32 + b12 * 16 + b13 * 8 + b14 * 4 + b15 * 2 + b16 := by
+      unfold jpeg_enc_geom_counts_kraft_typed
+      dsimp only []
+      rw [mul_id b1 32768 h1l h1u (by decide) (by decide) (by omega) (by omega),
+          mul_id b2 16384 h2l h2u (by decide) (by decide) (by omega) (by omega),
+          mul_id b3 8192 h3l h3u (by decide) (by decide) (by omega) (by omega),
+          mul_id b4 4096 h4l h4u (by decide) (by decide) (by omega) (by omega),
+          mul_id b5 2048 h5l h5u (by decide) (by decide) (by omega) (by omega),
+          mul_id b6 1024 h6l h6u (by decide) (by decide) (by omega) (by omega),
+          mul_id b7 512 h7l h7u (by decide) (by decide) (by omega) (by omega),
+          mul_id b8 256 h8l h8u (by decide) (by decide) (by omega) (by omega),
+          mul_id b9 128 h9l h9u (by decide) (by decide) (by omega) (by omega),
+          mul_id b10 64 h10l h10u (by decide) (by decide) (by omega) (by omega),
+          mul_id b11 32 h11l h11u (by decide) (by decide) (by omega) (by omega),
+          mul_id b12 16 h12l h12u (by decide) (by decide) (by omega) (by omega),
+          mul_id b13 8 h13l h13u (by decide) (by decide) (by omega) (by omega),
+          mul_id b14 4 h14l h14u (by decide) (by decide) (by omega) (by omega),
+          mul_id b15 2 h15l h15u (by decide) (by decide) (by omega) (by omega),
+          add_id (b1 * 32768) (b2 * 16384) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b3 * 8192) (b4 * 4096) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b5 * 2048) (b6 * 1024) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b7 * 512) (b8 * 256) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b9 * 128) (b10 * 64) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b11 * 32) (b12 * 16) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b13 * 8) (b14 * 4) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b15 * 2) b16 (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b1 * 32768 + b2 * 16384) (b3 * 8192 + b4 * 4096) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b5 * 2048 + b6 * 1024) (b7 * 512 + b8 * 256) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b9 * 128 + b10 * 64) (b11 * 32 + b12 * 16) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b13 * 8 + b14 * 4) (b15 * 2 + b16) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b1 * 32768 + b2 * 16384 + (b3 * 8192 + b4 * 4096)) (b5 * 2048 + b6 * 1024 + (b7 * 512 + b8 * 256)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id (b9 * 128 + b10 * 64 + (b11 * 32 + b12 * 16)) (b13 * 8 + b14 * 4 + (b15 * 2 + b16)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+          add_id _ _ (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+      omega
+    rw [hsum_eq, hkraft_eq, wrap_c 1, wrap_c 256, wrap_c 65536,
+        wrap_id (b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8 + b9 + b10 + b11 + b12 + b13 + b14 + b15 + b16) (by omega) (by omega),
+        wrap_id (b1 * 32768 + b2 * 16384 + b3 * 8192 + b4 * 4096 + b5 * 2048 + b6 * 1024 + b7 * 512 + b8 * 256 +
+                 b9 * 128 + b10 * 64 + b11 * 32 + b12 * 16 + b13 * 8 + b14 * 4 + b15 * 2 + b16) (by omega) (by omega)] at hok
+    omega
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -3867,5 +4113,7 @@ theorem p13_jpeg_ac_step_ok_bounds (k r se : Int) (is_zrl : Bool)
 #print axioms p12_jpeg_mcu_tight_1x1_reject
 #print axioms p13_jpeg_scan_spec_ok_iff
 #print axioms p13_jpeg_ac_step_ok_bounds
+#print axioms p14_jpeg_enc_qscale_bounds
+#print axioms p14_jpeg_enc_huff_kraft_ok_sound
 
 end MediaProofs
