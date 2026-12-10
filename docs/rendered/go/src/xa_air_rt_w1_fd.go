@@ -1890,8 +1890,9 @@ func xaAirRtW1fAdler32HwRoutine() any {
 	}
 }
 
-// Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
-// bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+// Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+// rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 func xaAirRtW1fMediaHwFlagsRoutine() any {
 	return []any{
 		alSym("routine"),
@@ -1902,7 +1903,7 @@ func xaAirRtW1fMediaHwFlagsRoutine() any {
 		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{
 			alSym("impl"),
-			[]any{alSym("wasm32"), []any{alSym("ret"), 1}},
+			[]any{alSym("wasm32"), []any{alSym("ret"), []any{alSym("call"), "rt_media_hw_probe", 0}}},
 			[]any{alSym("windows"), []any{alSym("ret"), 1}},
 			[]any{
 				alSym("apple"),
@@ -5459,7 +5460,31 @@ func xaAirRtW1fU8ByteOpRoutine() any {
 							[]any{[]any{alSym("done"), alSym("i64"), 0}},
 							[]any{
 								alSym("impl"),
-								[]any{alSym("wasm32"), []any{alSym("progn")}},
+								[]any{
+									alSym("wasm32"),
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("and"),
+											[]any{alSym(">="), alSym("cnt"), 16},
+											[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 1}, 0},
+										},
+										[]any{
+											alSym("progn"),
+											[]any{alSym("set!"), alSym("done"), []any{alSym("and"), alSym("cnt"), -16}},
+											[]any{
+												alSym("call"),
+												"rt_r4_byte_op_hw",
+												alSym("op"),
+												alSym("dp"),
+												alSym("ap"),
+												alSym("bp"),
+												alSym("done"),
+												1,
+											},
+										},
+									},
+								},
 								[]any{alSym("windows"), []any{alSym("progn")}},
 								[]any{
 									alSym("aarch64"),
@@ -6266,7 +6291,30 @@ func xaAirRtW1fU8Swizzle4Routine() any {
 					},
 					[]any{
 						alSym("impl"),
-						[]any{alSym("wasm32"), []any{alSym("progn")}},
+						[]any{
+							alSym("wasm32"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym(">="), alSym("cnt"), 4},
+									[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 1}, 0},
+								},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("set!"), alSym("done"), []any{alSym("and"), alSym("cnt"), -4}},
+									[]any{
+										alSym("call"),
+										"rt_r4_swizzle4_hw",
+										alSym("dp"),
+										alSym("sp"),
+										alSym("perm"),
+										alSym("done"),
+										1,
+									},
+								},
+							},
+						},
 						[]any{alSym("windows"), []any{alSym("progn")}},
 						[]any{
 							alSym("aarch64"),
@@ -6724,7 +6772,31 @@ func xaAirRtW1fU8DeinterleaveRoutine() any {
 					},
 					[]any{
 						alSym("impl"),
-						[]any{alSym("wasm32"), []any{alSym("progn")}},
+						[]any{
+							alSym("wasm32"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym(">="), alSym("cnt"), 16},
+									[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 1}, 0},
+								},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("set!"), alSym("done"), []any{alSym("and"), alSym("cnt"), -16}},
+									[]any{
+										alSym("call"),
+										"rt_r4_deinterleave_hw",
+										alSym("dp"),
+										alSym("dstr"),
+										alSym("sp"),
+										alSym("ch"),
+										alSym("done"),
+										1,
+									},
+								},
+							},
+						},
 						[]any{alSym("windows"), []any{alSym("progn")}},
 						[]any{
 							alSym("aarch64"),
@@ -7050,7 +7122,31 @@ func xaAirRtW1fU8InterleaveRoutine() any {
 					},
 					[]any{
 						alSym("impl"),
-						[]any{alSym("wasm32"), []any{alSym("progn")}},
+						[]any{
+							alSym("wasm32"),
+							[]any{
+								alSym("if"),
+								[]any{
+									alSym("and"),
+									[]any{alSym(">="), alSym("cnt"), 16},
+									[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 1}, 0},
+								},
+								[]any{
+									alSym("progn"),
+									[]any{alSym("set!"), alSym("done"), []any{alSym("and"), alSym("cnt"), -16}},
+									[]any{
+										alSym("call"),
+										"rt_r4_interleave_hw",
+										alSym("dp"),
+										alSym("sp"),
+										alSym("sstr"),
+										alSym("ch"),
+										alSym("done"),
+										1,
+									},
+								},
+							},
+						},
 						[]any{alSym("windows"), []any{alSym("progn")}},
 						[]any{
 							alSym("aarch64"),
@@ -7840,7 +7936,30 @@ func xaAirRtW1fU8MaccRoutine() any {
 						},
 						[]any{
 							alSym("impl"),
-							[]any{alSym("wasm32"), []any{alSym("progn")}},
+							[]any{
+								alSym("wasm32"),
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym(">="), alSym("hw_done"), 16},
+										[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 1}, 0},
+									},
+									[]any{
+										alSym("progn"),
+										[]any{alSym("set!"), alSym("done"), alSym("hw_done")},
+										[]any{
+											alSym("call"),
+											"rt_r4_macc_u8_hw",
+											alSym("dp"),
+											alSym("ptrs"),
+											alSym("p2"),
+											alSym("done"),
+											1,
+										},
+									},
+								},
+							},
 							[]any{alSym("windows"), []any{alSym("progn")}},
 							[]any{
 								alSym("aarch64"),
@@ -8658,7 +8777,31 @@ func xaAirRtW1fResampleHRoutine() any {
 						},
 						[]any{
 							alSym("impl"),
-							[]any{alSym("wasm32"), []any{alSym("progn")}},
+							[]any{
+								alSym("wasm32"),
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("and"),
+										[]any{alSym("=="), alSym("ch"), 4},
+										[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 1}, 0},
+									},
+									[]any{
+										alSym("progn"),
+										[]any{
+											alSym("call"),
+											"rt_r4_resample_h_hw",
+											alSym("dp"),
+											alSym("sp"),
+											alSym("ip2"),
+											alSym("wp2"),
+											alSym("op2"),
+											alSym("pp2"),
+										},
+										[]any{alSym("set!"), alSym("ran_hw"), 1},
+									},
+								},
+							},
 							[]any{alSym("windows"), []any{alSym("progn")}},
 							[]any{
 								alSym("portable"),
@@ -9513,7 +9656,18 @@ func xaAirRtW1fResampleV16Routine() any {
 							},
 							[]any{
 								alSym("impl"),
-								[]any{alSym("wasm32"), []any{alSym("progn")}},
+								[]any{
+									alSym("wasm32"),
+									[]any{
+										alSym("if"),
+										[]any{
+											alSym("and"),
+											[]any{alSym(">="), alSym("re"), 4},
+											[]any{alSym("!="), []any{alSym("and"), []any{alSym("call"), "rt_w1f_media_hw_flags"}, 1}, 0},
+										},
+										[]any{alSym("set!"), alSym("use_hw"), 1},
+									},
+								},
 								[]any{alSym("windows"), []any{alSym("progn")}},
 								[]any{
 									alSym("portable"),

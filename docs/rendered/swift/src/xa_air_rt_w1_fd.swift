@@ -1025,8 +1025,9 @@ func xaAirRtW1fAdler32HwRoutine() -> Any? {
     ]
 }
 
-/// Lazy cached media checksum hardware feature flags: bit 0 = probed, bit 1 = PCLMULQDQ/PMULL IEEE CRC-32,
-/// bit 2 = AVX2/NEON Adler-32, bit 3 = SSSE3 Adler-32. Honors ALIEN_NO_HW_MEDIA=1.
+/// Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
+/// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+/// rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 func xaAirRtW1fMediaHwFlagsRoutine() -> Any? {
     return [
         "routine",
@@ -1037,7 +1038,7 @@ func xaAirRtW1fMediaHwFlagsRoutine() -> Any? {
         ["attrs", "noguard"],
         [
             "impl",
-            ["wasm32", ["ret", 1]],
+            ["wasm32", ["ret", ["call", "rt_media_hw_probe", 0]]],
             ["windows", ["ret", 1]],
             ["apple", ["ret", ["if", ["==", ["arch-id"], 1], 7, 1]]],
             [
@@ -2839,7 +2840,18 @@ private func xaAirRtW1fU8ByteOpRoutine() -> Any? {
                             [["done", "i64", 0]],
                             [
                                 "impl",
-                                ["wasm32", ["progn"]],
+                                [
+                                    "wasm32",
+                                    [
+                                        "if",
+                                        ["and", [">=", "cnt", 16], ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 1], 0]],
+                                        [
+                                            "progn",
+                                            ["set!", "done", ["and", "cnt", -16]],
+                                            ["call", "rt_r4_byte_op_hw", "op", "dp", "ap", "bp", "done", 1]
+                                        ]
+                                    ]
+                                ],
                                 ["windows", ["progn"]],
                                 [
                                     "aarch64",
@@ -3291,7 +3303,18 @@ private func xaAirRtW1fU8Swizzle4Routine() -> Any? {
                     ],
                     [
                         "impl",
-                        ["wasm32", ["progn"]],
+                        [
+                            "wasm32",
+                            [
+                                "if",
+                                ["and", [">=", "cnt", 4], ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 1], 0]],
+                                [
+                                    "progn",
+                                    ["set!", "done", ["and", "cnt", -4]],
+                                    ["call", "rt_r4_swizzle4_hw", "dp", "sp", "perm", "done", 1]
+                                ]
+                            ]
+                        ],
                         ["windows", ["progn"]],
                         [
                             "aarch64",
@@ -3578,7 +3601,18 @@ private func xaAirRtW1fU8DeinterleaveRoutine() -> Any? {
                     ],
                     [
                         "impl",
-                        ["wasm32", ["progn"]],
+                        [
+                            "wasm32",
+                            [
+                                "if",
+                                ["and", [">=", "cnt", 16], ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 1], 0]],
+                                [
+                                    "progn",
+                                    ["set!", "done", ["and", "cnt", -16]],
+                                    ["call", "rt_r4_deinterleave_hw", "dp", "dstr", "sp", "ch", "done", 1]
+                                ]
+                            ]
+                        ],
                         ["windows", ["progn"]],
                         [
                             "aarch64",
@@ -3777,7 +3811,18 @@ private func xaAirRtW1fU8InterleaveRoutine() -> Any? {
                     ],
                     [
                         "impl",
-                        ["wasm32", ["progn"]],
+                        [
+                            "wasm32",
+                            [
+                                "if",
+                                ["and", [">=", "cnt", 16], ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 1], 0]],
+                                [
+                                    "progn",
+                                    ["set!", "done", ["and", "cnt", -16]],
+                                    ["call", "rt_r4_interleave_hw", "dp", "sp", "sstr", "ch", "done", 1]
+                                ]
+                            ]
+                        ],
                         ["windows", ["progn"]],
                         [
                             "aarch64",
@@ -4197,7 +4242,18 @@ private func xaAirRtW1fU8MaccRoutine() -> Any? {
                         ],
                         [
                             "impl",
-                            ["wasm32", ["progn"]],
+                            [
+                                "wasm32",
+                                [
+                                    "if",
+                                    ["and", [">=", "hw_done", 16], ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 1], 0]],
+                                    [
+                                        "progn",
+                                        ["set!", "done", "hw_done"],
+                                        ["call", "rt_r4_macc_u8_hw", "dp", "ptrs", "p2", "done", 1]
+                                    ]
+                                ]
+                            ],
                             ["windows", ["progn"]],
                             [
                                 "aarch64",
@@ -4624,7 +4680,18 @@ private func xaAirRtW1fResampleHRoutine() -> Any? {
                         ],
                         [
                             "impl",
-                            ["wasm32", ["progn"]],
+                            [
+                                "wasm32",
+                                [
+                                    "if",
+                                    ["and", ["==", "ch", 4], ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 1], 0]],
+                                    [
+                                        "progn",
+                                        ["call", "rt_r4_resample_h_hw", "dp", "sp", "ip2", "wp2", "op2", "pp2"],
+                                        ["set!", "ran_hw", 1]
+                                    ]
+                                ]
+                            ],
                             ["windows", ["progn"]],
                             [
                                 "portable",
@@ -5032,7 +5099,14 @@ private func xaAirRtW1fResampleV16Routine() -> Any? {
                             ],
                             [
                                 "impl",
-                                ["wasm32", ["progn"]],
+                                [
+                                    "wasm32",
+                                    [
+                                        "if",
+                                        ["and", [">=", "re", 4], ["!=", ["and", ["call", "rt_w1f_media_hw_flags"], 1], 0]],
+                                        ["set!", "use_hw", 1]
+                                    ]
+                                ],
                                 ["windows", ["progn"]],
                                 [
                                     "portable",
