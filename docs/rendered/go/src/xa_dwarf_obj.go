@@ -551,7 +551,7 @@ func xaDwoCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, base
 	needBt := ((mapp(pm) && (alLen(pm) > 0)) || (mapp(vm) && (alLen(vm) > 0)))
 	bt := func() any { if alTruthy(needBt) { return xaDwBaseTypes(cuOff0) }; return alCons("", map[any]any{}) }()
 	cuOff1 := alWrap((cuOff0 + alLen(alHead(bt))))
-	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(mapKeys(inlm), inlm, map[any]any{}, nil) }; return nil }()
+	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, map[any]any{}, nil) }; return nil }()
 	ab := func() any { if (callees == nil) { return alCons("", map[any]any{}) }; return xaDwAbstractSubs(callees, lmap, cuOff1, nil, map[any]any{}) }()
 	dies := xaDwoDies(
 		fs,
@@ -1227,7 +1227,7 @@ func xaDwoMCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, bas
 	needBt := ((mapp(pm) && (alLen(pm) > 0)) || (mapp(vm) && (alLen(vm) > 0)))
 	bt := func() any { if alTruthy(needBt) { return xaDwBaseTypes(cuOff0) }; return alCons("", map[any]any{}) }()
 	cuOff1 := alWrap((cuOff0 + alLen(alHead(bt))))
-	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(mapKeys(inlm), inlm, map[any]any{}, nil) }; return nil }()
+	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, map[any]any{}, nil) }; return nil }()
 	ab := func() any { if (callees == nil) { return alCons("", map[any]any{}) }; return xaDwAbstractSubs(callees, lmap, cuOff1, nil, map[any]any{}) }()
 	dies := xaDwoDies(
 		fs,
