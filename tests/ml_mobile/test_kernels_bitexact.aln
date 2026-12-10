@@ -592,42 +592,84 @@
     (let ((r (rand-ablocks nb s)))
       (rand-a-rows (fx- m 1) nb (xs32 (cdr r)) (cons (car r) acc)))))
 
-;; Compute 8 reference dot products for token activation row `a` against 8 layout-0 rows `raw-rows`.
-(def- ref-8rows ((q4 bool) (raw-rows (list i64)) (a (list i64)) (nb i64) (r i64) (acc (list str))) -> (list str)
-  (if (fx>= r 8)
+;; Compute `nr` reference dot products for activation row `a` against `nr` layout-0 rows `raw-rows`.
+(def- ref-nrows ((q4 bool) (raw-rows (list i64)) (a (list i64)) (nb i64) (r i64) (nr i64) (acc (list str))) -> (list str)
+  (if (fx>= r nr)
     (reverse acc)
     (let* ((rb (fx* nb (if q4 18 34)))
            (row (take-b (drop-b raw-rows (fx* r rb)) rb))
            (v (if q4 (rn/dot-q4-0-a8-32 row a nb) (rn/dot-q8-0-a8-32 row a nb))))
-      (ref-8rows q4 raw-rows a nb (fx+ r 1) (cons (hexn (rn/f32-bits v) 8) acc)))))
+      (ref-nrows q4 raw-rows a nb (fx+ r 1) nr (cons (hexn (rn/f32-bits v) 8) acc)))))
 
 ;; Compute 8 * m expected hex outputs across all m activation rows.
 (def- ref-m-rows ((q4 bool) (raw-rows (list i64)) (as (list (list i64))) (nb i64) (acc (list str))) -> (list str)
   (if (null as)
     acc
-    (ref-m-rows q4 raw-rows (cdr as) nb (append acc (ref-8rows q4 raw-rows (car as) nb 0 nil)))))
+    (ref-m-rows q4 raw-rows (cdr as) nb (append acc (ref-nrows q4 raw-rows (car as) nb 0 8 nil)))))
 
 ;; Hex-encode list of activation byte lists separated by spaces.
 (def- hex-a-list ((as (list (list i64))) (acc (list str))) -> str
   (if (null as) (string-join (reverse acc) " ") (hex-a-list (cdr as) (cons (hex-bytes (car as)) acc))))
 
-;; Layout-2 (R=8, C=8) multi-token records for m in {1, 2, 3, 5, 8, 9} across Q8_0 and XOR-0x88 Q4_0,
-;; packed via ml_mobile.ref_layout (also checking exact pack/unpack roundtrip!).
+;; Repeat a byte list `n` times.
+(def- rep-list ((n i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-list (fx- n 1) xs (append xs acc))))
+
+;; One 4-block cancellation row (products 2^24, 1, -2^24, 1 -> exact 2.0 under two-accumulator parity;
+;; sequential accumulation yields 1.0). Q4_0 uses nibble 9 (+1) / 7 (-1) in low nibble 0, rest 8 (0).
+(def- cancel-wrow ((q4 bool)) -> (list i64)
+  (let* ((pos1 (if q4 (cons 137 (rep-b 15 136 nil)) (cons 1 (rep-b 31 0 nil))))
+         (neg1 (if q4 (cons 135 (rep-b 15 136 nil)) (cons 255 (rep-b 31 0 nil)))))
+    (append (cons 0 (cons 120 pos1))
+            (append (cons 0 (cons 60 pos1))
+                    (append (cons 0 (cons 120 neg1)) (cons 0 (cons 60 pos1)))))))
+
+;; Matching 4-block A8_32 activation row for cancel-wrow: scales (2^12, 1, 2^12, 1), q[0] = 1.
+(def- cancel-arow () -> (list i64)
+  (append (hand-ablock 24576 1 (list 1))
+          (append (hand-ablock 15360 1 (list 1))
+                  (append (hand-ablock 24576 1 (list 1)) (hand-ablock 15360 1 (list 1))))))
+
+;; Layout-1 (R=4, C=Bq) records across nb in {1, 2, 3, 4, 5} plus a 4-block cancellation vector.
+(def- dl1-line ((q4 bool) (nb i64) (raw-rows (list i64)) (a (list i64))) -> str
+  (let* ((raw-str (bytes->str raw-rows nil))
+         (pk (if q4 (rl/pack-layout1-q4-0 raw-str 4 nb) (rl/pack-layout1-q8-0 raw-str 4 nb)))
+         (wants (ref-nrows q4 raw-rows a nb 0 4 nil)))
+    (cat (if q4 "DL14 " "DL18 ")
+         (cat (str nb) (cat " " (cat (str->hex (car pk) 0 nil) (cat " " (cat (str->hex (cdr pk) 0 nil)
+              (cat " " (cat (hex-bytes a) (cat " " (string-join wants " "))))))))))))
+
+;; Emit Layout-1 records for a list of block counts plus the cancellation case.
+(def- dl1-lines ((q4 bool) (nbs (list i64)) (s i64) (acc (list str))) -> (list str)
+  (if (null nbs)
+    (reverse (cons (dl1-line q4 4 (rep-list 4 (cancel-wrow q4) nil) (cancel-arow)) acc))
+    (let* ((nb (car nbs))
+           (w (rand-wblocks (fx* 4 nb) (if q4 18 34) s nil))
+           (ar (rand-ablocks nb (cdr w))))
+      (dl1-lines q4 (cdr nbs) (xs32 (cdr ar)) (cons (dl1-line q4 nb (car w) (car ar)) acc)))))
+
+;; Emit one Layout-2 record from raw 8-row layout-0 weights and m activation rows.
+(def- dl2-line ((q4 bool) (m i64) (nb i64) (raw-rows (list i64)) (as (list (list i64)))) -> str
+  (let* ((raw-str (bytes->str raw-rows nil))
+         (pk (if q4 (rl/pack-layout2-q4-0 raw-str 8 nb) (rl/pack-layout2-q8-0 raw-str 8 nb)))
+         (wants (ref-m-rows q4 raw-rows as nb nil)))
+    (cat (if q4 "DL24 " "DL28 ")
+         (cat (str m) (cat " " (cat (str nb) (cat " " (cat (str->hex (car pk) 0 nil)
+              (cat " " (cat (str->hex (cdr pk) 0 nil) (cat " " (cat (hex-a-list as nil)
+                   (cat " " (string-join wants " "))))))))))))))
+
+;; Layout-2 (R=8, C=8) multi-token records for m in {1..9} across nb in {1..4} plus a 5-token cancellation
+;; vector (exercising full 4-token tile + 1-token tail), packed via ml_mobile.ref_layout.
 (def- dl2-lines ((q4 bool) (ms (list i64)) (s i64) (acc (list str))) -> (list str)
   (if (null ms)
-    (reverse acc)
+    (let* ((ca (cancel-arow))
+           (as (list ca ca ca ca ca)))
+      (reverse (cons (dl2-line q4 5 4 (rep-list 8 (cancel-wrow q4) nil) as) acc)))
     (let* ((m (car ms))
-           (nb (if (fx= (fxand m 1) 1) 3 4))
+           (nb (fx+ 1 (fxmod m 4)))
            (w (rand-wblocks (fx* 8 nb) (if q4 18 34) s nil))
-           (raw-str (bytes->str (car w) nil))
-           (pk (if q4 (rl/pack-layout2-q4-0 raw-str 8 nb) (rl/pack-layout2-q8-0 raw-str 8 nb)))
-           (ar (rand-a-rows m nb (cdr w) nil))
-           (wants (ref-m-rows q4 (car w) (car ar) nb nil))
-           (line (cat (if q4 "DL24 " "DL28 ")
-                      (cat (str m) (cat " " (cat (str nb) (cat " " (cat (str->hex (car pk) 0 nil)
-                           (cat " " (cat (str->hex (cdr pk) 0 nil) (cat " " (cat (hex-a-list (car ar) nil)
-                                (cat " " (string-join wants " "))))))))))))))
-      (dl2-lines q4 (cdr ms) (xs32 (cdr ar)) (cons line acc)))))
+           (ar (rand-a-rows m nb (cdr w) nil)))
+      (dl2-lines q4 (cdr ms) (xs32 (cdr ar)) (cons (dl2-line q4 m nb (car w) (car ar)) acc)))))
 
 ;; Check ref_layout roundtrips for Layout 2 (R=8, C=8) and Layout 3 (Q4_K / Q6_K) on odd & even row counts.
 (def- check-layout-roundtrips () -> i64 !io
@@ -728,8 +770,10 @@
           (dq-lines 300 123456789 nil nil) (dq-lines 300 362436069 t nil)
           (hand-dqk-lines (hand-dqk)) (dqk-edge-lines)
           (dqk-lines 60 777666555 nil nil) (dqk-lines 60 444333222 t nil)
-          (dl2-lines nil (list 1 2 3 5 8 9) 918273645 nil)
-          (dl2-lines t (list 1 2 3 5 8 9) 546372819 nil)
+          (dl1-lines nil (list 1 2 3 4 5) 135792468 nil)
+          (dl1-lines t (list 1 2 3 4 5) 246813579 nil)
+          (dl2-lines nil (list 1 2 3 4 5 6 7 8 9) 918273645 nil)
+          (dl2-lines t (list 1 2 3 4 5 6 7 8 9) 546372819 nil)
           (df32-lines 390 521288629 nil)
           (cmp-pairs (cmp-values) (cmp-values) (cmp-values) nil) (relu-lines (cmp-values))
           (list (cat "DF32 1 80000000 3f800000 " (hexn (rn/f32-bits (rn/dot-f32 (list -0.0) (list 1.0))) 8))))))
