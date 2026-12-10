@@ -22,10 +22,32 @@
   (struct Scr (i0 i64) (i1 i64) (i2 i64) (l0 i64) (l1 i64) (f0 i64) (f1 i64) (d0 i64) (d1 i64) (v0 i64) (v1 i64))
 
   ;; Local allocation pool and lexical scope while building one leaf Wasm function body.
-  (struct Pool
+  (struct PoolRec
     (next i64) (types (list i64)) (scr Scr) (env (list (pair str i64)))
     (ins (list i64)) (outs (list i64))
-    (dcur (list (pair str i64))) (dwr (list (pair str i64))) (si i64))
+    (dcur (list (pair str i64))) (dwr (list (pair str i64))) (si i64)
+    (nonneg (list str)))
+
+  (type Pool PoolRec)
+  (def make-pool ((next i64) (types (list i64)) (scr Scr) (env (list (pair str i64)))
+                  (ins (list i64)) (outs (list i64))
+                  (dcur (list (pair str i64))) (dwr (list (pair str i64))) (si i64)) -> Pool
+    (make-PoolRec next types scr env ins outs dcur dwr si nil))
+  (def pool-next ((pl Pool)) -> i64 (PoolRec-next pl))
+  (def pool-types ((pl Pool)) -> (list i64) (PoolRec-types pl))
+  (def pool-scr ((pl Pool)) -> Scr (PoolRec-scr pl))
+  (def pool-env ((pl Pool)) -> (list (pair str i64)) (PoolRec-env pl))
+  (def pool-ins ((pl Pool)) -> (list i64) (PoolRec-ins pl))
+  (def pool-outs ((pl Pool)) -> (list i64) (PoolRec-outs pl))
+  (def pool-dcur ((pl Pool)) -> (list (pair str i64)) (PoolRec-dcur pl))
+  (def pool-dwr ((pl Pool)) -> (list (pair str i64)) (PoolRec-dwr pl))
+  (def pool-si ((pl Pool)) -> i64 (PoolRec-si pl))
+
+  ;; Remove `nm` from string list `xs`.
+  (def- remove-str ((xs (list str)) (nm str) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((equal (car xs) nm) (remove-str (cdr xs) nm acc))
+          (t (remove-str (cdr xs) nm (cons (car xs) acc)))))
 
   ;; Map an ADSP IR value type to its WebAssembly value type byte.
   (def ir-ty-to-wt ((ty ir/Ty)) -> i64
@@ -51,13 +73,21 @@
   ;; Allocate one new local of WebAssembly value type `wt`, returning `(local-idx . updated-pool)`.
   (def pool-alloc ((pl Pool) (wt i64)) -> (pair i64 Pool)
     (let ((idx (pool-next pl)))
-      (cons idx (make-pool (fx+ idx 1) (cons wt (pool-types pl)) (pool-scr pl) (pool-env pl)
-                           (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)))))
+      (cons idx (make-PoolRec (fx+ idx 1) (cons wt (pool-types pl)) (pool-scr pl) (pool-env pl)
+                              (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
+                              (PoolRec-nonneg pl)))))
 
-  ;; Bind lexical IR variable `name` to local index `idx` in `pl`.
+  ;; Bind lexical IR variable `name` to local index `idx` in `pl` (clearing `name` from `nonneg`).
   (def pool-bind ((pl Pool) (name str) (idx i64)) -> Pool
-    (make-pool (pool-next pl) (pool-types pl) (pool-scr pl) (cons (cons name idx) (pool-env pl))
-               (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)))
+    (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (cons (cons name idx) (pool-env pl))
+                  (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
+                  (remove-str (PoolRec-nonneg pl) name nil)))
+
+  ;; Bind non-negative `SFor`/`SLoopExit` loop counter `name` to local index `idx` in `pl`.
+  (def- pool-bind-nonneg ((pl Pool) (name str) (idx i64)) -> Pool
+    (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) (cons (cons name idx) (pool-env pl))
+                  (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)
+                  (cons name (PoolRec-nonneg pl))))
 
   ;; Exact canonical binary32 quiet NaN bit pattern (0x7FC00000).
   (def- F32-QNAN-BITS () -> i64 (fe/f32-bits (fe/nan-c)))
@@ -138,30 +168,76 @@
            ((sb8 !strbuf) (we/sb-op! (we/sb-i32-c! (we/sb-lget! sb7 tmp) hi) (we/OP-I32-GT-S))))
       (we/sb-select! sb8)))
 
-  ;; Emit an `IExpr` pushing its `i32` value onto the operand stack.
+  ;; Return shift `k` (`1..10`) when `c == 2^k`, else `-1`.
+  (def- pow2-sh ((c int)) -> i64
+    (cond ((= c 2) 1) ((= c 4) 2) ((= c 8) 3) ((= c 16) 4) ((= c 32) 5)
+          ((= c 64) 6) ((= c 128) 7) ((= c 256) 8) ((= c 512) 9) ((= c 1024) 10) (t -1)))
+
+  ;; True when every subterm of `e` is statically guaranteed non-negative (so peeling positive constants
+  ;; into Wasm unsigned `memarg.offset` can never leave a negative base that wraps across `2^32`).
+  (def- iexpr-nonneg-p ((pl Pool) (e ir/IExpr)) -> bool
+    (match e
+      ((ir/IConst c) (and (fixnump c) (fx>= c 0)))
+      ((ir/IVar n) (not (null (member n (PoolRec-nonneg pl)))))
+      ((ir/IAdd a b) (and (iexpr-nonneg-p pl a) (iexpr-nonneg-p pl b)))
+      ((ir/IMulc c a) (and (fixnump c) (fx>= c 0) (iexpr-nonneg-p pl a)))
+      ((ir/IMask _ _) t)
+      ((ir/IClamp lo _ _) (and (fixnump lo) (fx>= lo 0)))))
+
+  ;; Peel non-negative constant addend out of `e` (caller already verified `iexpr-nonneg-p`).
+  (def- peel-const-rec ((e ir/IExpr)) -> (pair (? ir/IExpr) i64)
+    (match e
+      ((ir/IConst c) (if (and (fixnump c) (fx>= c 0)) (cons nil c) (cons e 0)))
+      ((ir/IAdd a b)
+       (let* ((pa (peel-const-rec a))
+              (pb (peel-const-rec b))
+              (sum (fx+ (cdr pa) (cdr pb))))
+         (if-some (ba (car pa))
+           (if-some (bb (car pb)) (cons (ir/IAdd ba bb) sum) (cons ba sum))
+           (if-some (bb (car pb)) (cons bb sum) (cons nil sum)))))
+      (_ (cons e 0))))
+
+  ;; Emit an `IExpr` pushing its `i32` value onto the operand stack (with shift/sub/zero strength reductions).
   (def emit-iexpr! ((sb !strbuf) (pl Pool) (e ir/IExpr)) -> !strbuf
     (match e
       ((ir/IConst c) (we/sb-i32-c! sb c))
       ((ir/IVar n) (we/sb-lget! sb (pool-lookup pl n)))
-      ((ir/IAdd a b) (we/sb-op! (emit-iexpr! (emit-iexpr! sb pl a) pl b) (we/OP-I32-ADD)))
+      ((ir/IAdd a b)
+       (let ((neg-b (match b ((ir/IMulc c y) (if (= c -1) y nil)) (_ nil)))
+             (neg-a (match a ((ir/IMulc c y) (if (= c -1) y nil)) (_ nil))))
+         (cond
+           ((not (null neg-b)) (we/sb-op! (emit-iexpr! (emit-iexpr! sb pl a) pl neg-b) (we/OP-I32-SUB)))
+           ((not (null neg-a)) (we/sb-op! (emit-iexpr! (emit-iexpr! sb pl b) pl neg-a) (we/OP-I32-SUB)))
+           ((match b ((ir/IConst c) (= c 0)) (_ nil)) (emit-iexpr! sb pl a))
+           ((match a ((ir/IConst c) (= c 0)) (_ nil)) (emit-iexpr! sb pl b))
+           (t (we/sb-op! (emit-iexpr! (emit-iexpr! sb pl a) pl b) (we/OP-I32-ADD))))))
       ((ir/IMulc c a)
-       (if (= c 1)
-         (emit-iexpr! sb pl a)
-         (we/sb-op! (we/sb-i32-c! (emit-iexpr! sb pl a) c) (we/OP-I32-MUL))))
+       (let ((sh (pow2-sh c)))
+         (cond
+           ((= c 0) (we/sb-i32-c! sb 0))
+           ((= c 1) (emit-iexpr! sb pl a))
+           ((fx> sh 0) (we/sb-op! (we/sb-i32-c! (emit-iexpr! sb pl a) sh) (we/OP-I32-SHL)))
+           (t (we/sb-op! (we/sb-i32-c! (emit-iexpr! sb pl a) c) (we/OP-I32-MUL))))))
       ((ir/IMask k a)
        (we/sb-op! (we/sb-i32-c! (emit-iexpr! sb pl a) (fx- (fxshl 1 k) 1)) (we/OP-I32-AND)))
       ((ir/IClamp lo hi a)
        (emit-clamp-i32! (emit-iexpr! sb pl a) (scr-i0 (pool-scr pl)) lo hi))))
 
-  ;; Emit byte-offset `idx * eb` (i32) onto the operand stack when `idx` is non-constant.
+  ;; Emit byte-offset `idx * eb` (i32) onto the operand stack, fusing power-of-two `IMulc` shifts with `eb`!
   (def- emit-scaled-idx! ((sb !strbuf) (pl Pool) (idx ir/IExpr) (eb i64)) -> !strbuf
-    (let (((sb1 !strbuf) (emit-iexpr! sb pl idx)))
-      (cond
-        ((fx= eb 1) sb1)
-        ((fx= eb 2) (we/sb-op! (we/sb-i32-c! sb1 1) (we/OP-I32-SHL)))
-        ((fx= eb 4) (we/sb-op! (we/sb-i32-c! sb1 2) (we/OP-I32-SHL)))
-        ((fx= eb 8) (we/sb-op! (we/sb-i32-c! sb1 3) (we/OP-I32-SHL)))
-        (t (we/sb-op! (we/sb-i32-c! sb1 eb) (we/OP-I32-MUL))))))
+    (let ((eb-sh (cond ((fx= eb 1) 0) ((fx= eb 2) 1) ((fx= eb 4) 2) ((fx= eb 8) 3) (t -1))))
+      (if (fx>= eb-sh 0)
+        (match idx
+          ((ir/IMulc c a)
+           (let ((csh (pow2-sh c)))
+             (if (fx> csh 0)
+               (we/sb-op! (we/sb-i32-c! (emit-iexpr! sb pl a) (fx+ csh eb-sh)) (we/OP-I32-SHL))
+               (let (((sb1 !strbuf) (emit-iexpr! sb pl idx)))
+                 (if (fx= eb-sh 0) sb1 (we/sb-op! (we/sb-i32-c! sb1 eb-sh) (we/OP-I32-SHL)))))))
+          (_
+           (let (((sb1 !strbuf) (emit-iexpr! sb pl idx)))
+             (if (fx= eb-sh 0) sb1 (we/sb-op! (we/sb-i32-c! sb1 eb-sh) (we/OP-I32-SHL))))))
+        (we/sb-op! (we/sb-i32-c! (emit-iexpr! sb pl idx) eb) (we/OP-I32-MUL)))))
 
   ;; Push byte chunks from `xs` in order onto `sb`.
   (def- sb-push-strs! ((sb !strbuf) (xs (list str))) -> !strbuf
@@ -170,16 +246,26 @@
   ;; Concatenate a list of byte strings cleanly via one `!strbuf`.
   (def- join-bytes ((xs (list str))) -> str (strbuf-to-str (sb-push-strs! (strbuf-new 256) xs)))
 
-  ;; Emit memory address prefix (returns `(encoded-addr-bytes . offset)`).
+  ;; Emit memory address prefix folding non-negative constant addends into `memarg.offset` when every subterm
+  ;; is proven non-negative and `addr + c * eb <= 2^31 - 1` (impossible to wrap across `2^32` in Wasm32!).
   (def- emit-addr-and-off ((pl Pool) (addr i64) (idx ir/IExpr) (eb i64)) -> (pair str i64)
-    (if (fx< addr 0)
-      (error "audio_rt.emit_wasm_expr: unresolved region address")
-      (match idx
-        ((ir/IConst c)
-         (if (and (fixnump c) (fx>= c 0) (fx> eb 0) (fx<= c (fx/ 1073741824 eb)))
-           (cons (strbuf-to-str (we/sb-i32-c! (strbuf-new 8) 0)) (fx+ addr (fx* c eb)))
-           (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl idx eb)) addr)))
-        (_ (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl idx eb)) addr)))))
+    (cond
+      ((fx< addr 0)
+       (error "audio_rt.emit_wasm_expr: unresolved region address"))
+      ((not (iexpr-nonneg-p pl idx))
+       (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl idx eb)) addr))
+      (t
+       (let* ((pp (peel-const-rec idx))
+              (c (cdr pp))
+              (can-fold (and (fx>= c 0) (fx> eb 0) (fx<= c (fx/ 1073741824 eb))
+                             (fx<= (fx+ addr (fx* c eb)) 2147483647))))
+         (if-some (base (car pp))
+           (if (and can-fold (fx> c 0))
+             (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl base eb)) (fx+ addr (fx* c eb)))
+             (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl idx eb)) addr))
+           (if can-fold
+             (cons (strbuf-to-str (we/sb-i32-c! (strbuf-new 8) 0)) (fx+ addr (fx* c eb)))
+             (cons (strbuf-to-str (emit-scaled-idx! (strbuf-new 32) pl idx eb)) addr)))))))
 
   ;; Emit a load from region `rn` (slab or constant area) at index `idx`.
   (def- emit-load! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (ty ir/Ty) (rn str) (idx ir/IExpr))
@@ -251,16 +337,21 @@
                  span)
                (we/OP-I32-LT-U)))))
         ((ir/TF32x4)
+         ;; Compact `i32.const + i32x4.splat` (12 B vs 36 B for two `v128.const`s; V8 constant-folds identically).
          (let ((va (scr-v0 sc)))
            (we/sb-simd!
              (we/sb-simd!
-               (we/sb-v128-c-u32x4!
-                 (we/sb-simd!
-                   (we/sb-v128-c-u32x4!
-                     (we/sb-simd! (we/sb-lget! (we/sb-ltee! sb va) va) (we/SIMD-F32X4-ABS))
-                     lo lo lo lo)
-                   (we/SIMD-I32X4-SUB))
-                 span span span span)
+               (we/sb-simd!
+                 (we/sb-i32-c!
+                   (we/sb-simd!
+                     (we/sb-simd!
+                       (we/sb-i32-c!
+                         (we/sb-simd! (we/sb-lget! (we/sb-ltee! sb va) va) (we/SIMD-F32X4-ABS))
+                         lo)
+                       (we/SIMD-I32X4-SPLAT))
+                     (we/SIMD-I32X4-SUB))
+                   span)
+                 (we/SIMD-I32X4-SPLAT))
                (we/SIMD-I32X4-LT-U))
              (we/SIMD-V128-AND))))
         (_ sb))))
@@ -688,6 +779,46 @@
   (def- blk-bufs-of ((bb (list (pair i64 (list str)))) (si i64)) -> (list str)
     (cond ((null bb) nil) ((fx= (car (car bb)) si) (cdr (car bb))) (t (blk-bufs-of (cdr bb) si))))
 
+  ;; True when `e` is a pure leaf that never touches scratch locals (`f0`/`d0`/`v0`) during `emit-expr!`.
+  (def- scratch-free-leaf-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 _) t)
+      ((ir/XF64 _) t)
+      ((ir/XVar _) t)
+      ((ir/XSplat ty a)
+       (and (or (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2)))
+            (match a ((ir/XF32 _) t) ((ir/XF64 _) t) ((ir/XVar _) t) (_ nil))))
+      (_ nil)))
+
+  ;; Emit fused `denan(x, fb)` = `(x == x) ? x : fb`, evaluating `x` ONCE into scratch local instead of 3x!
+  (def- emit-denan! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool)
+                     (ty ir/Ty) (x ir/Expr) (fb ir/Expr)) -> !strbuf
+    (let ((sc (pool-scr pl)))
+      (match ty
+        ((ir/TF32)
+         (let* ((ta (scr-f0 sc))
+                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) ta))
+                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
+           (we/sb-select! (we/sb-op! (we/sb-lget! (we/sb-lget! sb2 ta) ta) (we/OP-F32-EQ)))))
+        ((ir/TF64)
+         (let* ((da (scr-d0 sc))
+                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) da))
+                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
+           (we/sb-select! (we/sb-op! (we/sb-lget! (we/sb-lget! sb2 da) da) (we/OP-F64-EQ)))))
+        ((ir/TF32x4)
+         (let* ((va (scr-v0 sc))
+                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) va))
+                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
+           (we/sb-simd! (we/sb-simd! (we/sb-lget! (we/sb-lget! sb2 va) va) (we/SIMD-F32X4-EQ))
+                        (we/SIMD-V128-BITSELECT))))
+        ((ir/TF64x2)
+         (let* ((va (scr-v0 sc))
+                ((sb1 !strbuf) (we/sb-ltee! (emit-expr! sb p wml pl x) va))
+                ((sb2 !strbuf) (emit-expr! sb1 p wml pl fb)))
+           (we/sb-simd! (we/sb-simd! (we/sb-lget! (we/sb-lget! sb2 va) va) (we/SIMD-F64X2-EQ))
+                        (we/SIMD-V128-BITSELECT))))
+        (_ sb))))
+
   ;; Emit any ADSP IR expression pushing its value onto the WebAssembly operand stack.
   (def emit-expr! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (e ir/Expr)) -> !strbuf
     (let ((sc (pool-scr pl)))
@@ -718,10 +849,19 @@
         ((ir/XIUn op ty a) (emit-iun! (emit-expr! sb p wml pl a) pl op ty))
         ((ir/XICmp op ty a b) (emit-icmp! (emit-expr! (emit-expr! sb p wml pl a) p wml pl b) op ty))
         ((ir/XSelect ty m a b)
-         (let* (((sb1 !strbuf) (emit-expr! sb p wml pl a))
-                ((sb2 !strbuf) (emit-expr! sb1 p wml pl b))
-                ((sb3 !strbuf) (emit-expr! sb2 p wml pl m)))
-           (if (ir/ty-vector-p ty) (we/sb-simd! sb3 (we/SIMD-V128-BITSELECT)) (we/sb-select! sb3))))
+         (let ((is-dn (and (or (equal ty (ir/TF32)) (equal ty (ir/TF64))
+                               (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2)))
+                           (scratch-free-leaf-p b)
+                           (match m
+                             ((ir/XFCmp op cty ca cb)
+                              (and (equal op (ir/FEq)) (equal cty ty) (equal ca cb) (equal ca a)))
+                             (_ nil)))))
+           (if is-dn
+             (emit-denan! sb p wml pl ty a b)
+             (let* (((sb1 !strbuf) (emit-expr! sb p wml pl a))
+                    ((sb2 !strbuf) (emit-expr! sb1 p wml pl b))
+                    ((sb3 !strbuf) (emit-expr! sb2 p wml pl m)))
+               (if (ir/ty-vector-p ty) (we/sb-simd! sb3 (we/SIMD-V128-BITSELECT)) (we/sb-select! sb3))))))
         ((ir/XGuard ty a r)
          (emit-guard! (emit-expr! (emit-expr! sb p wml pl a) p wml pl r) pl ty))
         ((ir/XCvt op from to a) (emit-cvt! (emit-expr! sb p wml pl a) pl op from to))
@@ -850,10 +990,10 @@
       (let ((pr (emit-stmt p wml pl (car ss))))
         (emit-stmts-acc p wml (cdr pr) (cdr ss) (cons (car pr) acc)))))
 
-  ;; Restore lexical environment `saved-env` onto `pl` while preserving newly allocated locals.
-  (def- restore-env ((pl Pool) (saved-env (list (pair str i64)))) -> Pool
-    (make-pool (pool-next pl) (pool-types pl) (pool-scr pl) saved-env
-               (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl)))
+  ;; Restore lexical environment `(saved-env, saved-nn)` onto `pl` while preserving newly allocated locals.
+  (def- restore-env ((pl Pool) (saved-env (list (pair str i64))) (saved-nn (list str))) -> Pool
+    (make-PoolRec (pool-next pl) (pool-types pl) (pool-scr pl) saved-env
+                  (pool-ins pl) (pool-outs pl) (pool-dcur pl) (pool-dwr pl) (pool-si pl) saved-nn))
 
   ;; Emit one IR statement returning `(encoded-bytes . updated-pool)`.
   (def- emit-stmt ((p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (s ir/Stmt)) -> (pair str Pool)
@@ -869,20 +1009,20 @@
       ((ir/SStore ty rn idx v)
        (cons (strbuf-to-str (emit-store! (strbuf-new 64) p wml pl ty rn idx v)) pl))
       ((ir/SIf c th el)
-       (let* ((saved (pool-env pl))
+       (let* ((saved (pool-env pl)) (snn (PoolRec-nonneg pl))
               (hd (strbuf-to-str (we/sb-if! (emit-expr! (strbuf-new 64) p wml pl c) (we/WT-VOID))))
               (pt (emit-stmts p wml pl th))
-              (pl1 (restore-env (cdr pt) saved)))
+              (pl1 (restore-env (cdr pt) saved snn)))
          (if (null el)
            (cons (cat hd (car pt) (bytes-byte 11)) pl1)
            (let* ((pe (emit-stmts p wml pl1 el))
-                  (pl2 (restore-env (cdr pe) saved)))
+                  (pl2 (restore-env (cdr pe) saved snn)))
              (cons (cat hd (car pt) (bytes-byte 5) (car pe) (bytes-byte 11)) pl2)))))
       ((ir/SFor vn n body)
-       (let* ((saved (pool-env pl))
+       (let* ((saved (pool-env pl)) (snn (PoolRec-nonneg pl))
               (ap (pool-alloc pl (we/WT-I32)))
               (vi (car ap))
-              (pl1 (pool-bind (cdr ap) vn vi))
+              (pl1 (pool-bind-nonneg (cdr ap) vn vi))
               (hd (strbuf-to-str
                     (we/sb-br-if!
                       (we/sb-op!
@@ -901,12 +1041,12 @@
                         (we/sb-br!
                           (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 24) vi) 1) (we/OP-I32-ADD)) vi)
                           0))))))
-         (cons (cat hd (car pb) tl) (restore-env (cdr pb) saved))))
+         (cons (cat hd (car pb) tl) (restore-env (cdr pb) saved snn))))
       ((ir/SLoopExit vn m ex body)
-       (let* ((saved (pool-env pl))
+       (let* ((saved (pool-env pl)) (snn (PoolRec-nonneg pl))
               (ap (pool-alloc pl (we/WT-I32)))
               (vi (car ap))
-              (pl1 (pool-bind (cdr ap) vn vi))
+              (pl1 (pool-bind-nonneg (cdr ap) vn vi))
               (hd (strbuf-to-str
                     (we/sb-br-if!
                       (emit-expr!
@@ -930,7 +1070,7 @@
                         (we/sb-br!
                           (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 24) vi) 1) (we/OP-I32-ADD)) vi)
                           0))))))
-         (cons (cat hd (car pb) tl) (restore-env (cdr pb) saved))))
+         (cons (cat hd (car pb) tl) (restore-env (cdr pb) saved snn))))
       ((ir/SOut pt e)
        (cons (strbuf-to-str (we/sb-lset! (emit-expr! (strbuf-new 64) p wml pl e) (nth pt (pool-outs pl)))) pl))
       ((ir/SDelayWrite ln v)
