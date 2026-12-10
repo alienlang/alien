@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 161 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_mac_mk_progn/1, xa_mac_mk_and_loop/2, xa_mac_mk_and/1, xa_mac_has_true_p/1, xa_mac_mk_or_loop/2, xa_mac_mk_or/1, xa_mac_desugar_list_loop/2, xa_mac_desugar_list/1, xa_mac_pat_is_var_p/1, xa_mac_pat_has_vars_loop/1, xa_mac_pat_has_vars_p/1, xa_mac_pt_vec_items/4, xa_mac_pt_or_items/3, xa_mac_pt_quote/3, xa_mac_pt_eval/6, xa_mac_pt_compound/7, xa_mac_pt_compound_sym/7, xa_mac_pt_cont/5, xa_mac_pb_push_vec/4, xa_mac_adt_fld_proj/4, xa_mac_mfld_hint/5, xa_mac_ty_opaque_p/2, xa_mac_ty_subst_eval/4, xa_mac_ty_subst_cont/4, xa_mac_mvty_note/3, xa_mac_pb_push_adt/6, xa_mac_pb_loop/5, xa_mac_pb_compound/8, xa_mac_pb_compound_sym/8, xa_mac_bind_simple/6, xa_mac_norm_top_else/1, xa_mac_split_match_clause/1, xa_mac_avl_subset_p/2, xa_mac_avl_set_eq_p/2, xa_mac_pat_var_sym_p/3, xa_mac_pat_flat_vars_loop/4, xa_mac_avl_vals_collect/3, xa_mac_avl_vals_stk/2, xa_mac_collect_ors_loop/2, xa_mac_check_or_alts_loop/4, xa_mac_check_one_or/3, xa_mac_check_or_list_loop/3, xa_mac_check_or_vars_pat/3, xa_mac_pat_has_or_vars_loop/3, xa_mac_pat_has_or_vars_p/3, xa_mac_pat_plug_or_alts/3, xa_mac_pat_plug_ctx/2, xa_mac_pat_find_or/3, xa_mac_pat_find_or_cont/3, xa_mac_pat_dist_ors/3, xa_mac_strs_to_syms/2, xa_mac_mk_nils/2, xa_mac_vec_pack_bnds/4, xa_mac_or_vals_loop/7, xa_mac_adt_or_tests/5, xa_mac_or_mv_slots/4, xa_mac_or_selected_arm/6, xa_mac_or_bind_once/11, xa_mac_pat_bind/6, xa_mac_match_clause_one/9, xa_mac_match_scls_loop/6, xa_mac_split_all_clauses/2, xa_mac_proper_list_p/1, xa_mac_adt_detect_pat/2, xa_mac_adt_detect/2, xa_mac_has_any_adt_pat/2, xa_mac_has_any_adt_p/2, xa_mac_has_any_adt_recv/2, xa_mac_adt_pat_in_list_p/2, xa_mac_adt_simple_fields_p/2, xa_mac_adt_norm_scls/2, xa_mac_adt_build_bnds/6, xa_mac_mat_is_wild_p/2, xa_mac_mat_row_wild_p/2, xa_mac_mat_any_wild_row_p/2, xa_mac_mat_mk_wilds/2, xa_mac_mat_replace_col/4, xa_mac_mat_flat_ors/2, xa_mac_mat_expand_col_alts/4, xa_mac_mat_expand_col_rows/3, xa_mac_mat_col_has_nonwild_p/3, xa_mac_mat_find_col/4, xa_mac_fn_tparam_p/2, xa_mac_mat_resolve/2, xa_mac_mat_targ_for/4, xa_mac_mat_subst_eval/4, xa_mac_mat_subst_cont/4, xa_mac_mat_field_domains/5, xa_mac_mat_spec_rows/6, xa_mac_mat_push_vmeta/8, xa_mac_mat_exhaust_loop/2, xa_mac_adt_ung_vrows/3, xa_mac_adt_ung_subs_rows/2, xa_mac_scrut_rawt/2, xa_mac_scrut_targs/3, xa_mac_adt_check_exhaust/6, xa_mac_adt_or_check2/9, xa_mac_adt_validate_scls/8, xa_mac_adt_pat_has_wild_loop/2, xa_mac_adt_split_wilds/3, xa_mac_adt_collect_sub_or/6, xa_mac_adt_collect_subs/3, xa_mac_adt_fields_eval/6, xa_mac_adt_fields_push/6, xa_mac_adt_fields_bnds/4, xa_mac_adt_fields_has_or_vars_p/2, xa_mac_adt_sub_one_flat/8, xa_mac_adt_sub_or_vals/6, xa_mac_adt_sub_disj_args/2, xa_mac_adt_sub_one/8, xa_mac_count_nodes_spine/4, xa_mac_count_nodes_lim/3, xa_mac_sbx_chk/2, xa_mac_adt_subchain_loop/5, xa_mac_adt_build_arms/7, xa_mac_pat_dup_push_or/5, xa_mac_pat_dup_loop/8, xa_mac_check_clause_dups/3, xa_mac_adt_or_multi_p/2, xa_mac_adt_needs_sequential_or_p/2, xa_mac_count_sym_loop/3, xa_mac_subst_sym_eval/4, xa_mac_subst_sym_cont/4, xa_mac_expand_match/4, xa_mac_expand_match_base/4, xa_mac_rw_list/4, xa_mac_rw_clauses/4, xa_mac_rw_bnd_type_in/2, xa_mac_rw_bnd_unique_in/2, xa_mac_rw_let/5, xa_mac_rw_cond/5, xa_mac_parse_recv_raw/4, xa_mac_recv_to_clauses_loop/2, xa_mac_recv_to_clauses/1, xa_mac_adt_detect_recv/2, xa_mac_recv_split_after/2, xa_mac_recv_stash_expr/2, xa_mac_recv_guard_wrap/3, xa_mac_recv_has_guard_p/1, xa_mac_recv_pvars/3, xa_mac_recv_gen_caps/3, xa_mac_recv_cap_setqs/3, xa_mac_recv_acc_capbnds/2, xa_mac_recv_zip_bnds/3, xa_mac_recv_rebind_body/3, xa_mac_recv_build_dispatch_loop/3, xa_mac_recv_build_dispatch/4, xa_mac_recv_clauses_loop/10, xa_mac_recv_drain_exprs/8, xa_mac_expand_recv_match/3, xa_mac_par_validate_bnds/2, xa_mac_par_build_thunks/4, xa_mac_par_build_extracts/5, xa_mac_rw_par_let/4, xa_mac_rw_future/4, xa_mac_thread_bad_head_p/1, xa_chk_shape_thread_steps/1, xa_mac_thread_apply/2, xa_mac_thread_build/3, xa_mac_rw_thread/4]).
 
@@ -2723,6 +2723,19 @@ xa_mac_rw_clauses(Cls, Kstk, Stbl, Gid) ->
 
 %% Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 %% expansion preserves the declared type for `xa-gtyp-*` checking.
+%% Strips a leading `!` from a unique container type symbol or parameterized form (for `(? !T)` binders).
+% local
+xa_strip_uniq_type(Typ) ->
+    case is_atom(Typ) of
+        true -> al_sym(al_sub(al_str(Typ), 1, al_len(al_str(Typ))));
+        false -> case ((is_list(Typ) andalso Typ =/= []) andalso is_atom(al_car(Typ))) of
+            true -> al_cons(al_sym(al_sub(al_str(al_car(Typ)), 1, al_len(al_str(al_car(Typ))))), al_cdr(Typ));
+            false -> Typ
+        end
+    end.
+
+%% Validates a typed `let`/`let*` binder `((x T) init)` and returns `(cons utyp stripped-type)` (`utyp` is the
+%% base container name for `!T` and `(? !T)`, else nil).
 xa_mac_rw_bnd_type_in(B, Stbl) ->
     case ((is_list(B) andalso B =/= []) andalso al_pairp(al_car(B))) of
         true ->
@@ -2743,13 +2756,41 @@ xa_mac_rw_bnd_type_in(B, Stbl) ->
                                 false -> al_cdr(H)
                             end
                     end,
-                    _Chk = xa_norm_type_val_in(Rawt, Stbl, nil, Fntp, true),
-                    _Bchk = xa_bor_chk_not_here(Rawt),
-                    Utyp = case al_truthy(xa_type_is_unique_p(Rawt)) of
-                        true -> xa_type_unique_base(Rawt);
+                    OptU = case (is_list(Rawt) andalso Rawt =/= []) of
+                        true ->
+                            case is_atom(al_car(Rawt)) of
+                                true ->
+                                    case (al_str(al_car(Rawt)) =:= "?") of
+                                        true ->
+                                            case al_pairp(al_cdr(Rawt)) of
+                                                true ->
+                                                    case al_null(al_cdr(al_cdr(Rawt))) of
+                                                        true ->
+                                                            xa_type_is_unique_p(al_nth(1, Rawt));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
                         false -> nil
                     end,
-                    al_cons(Utyp, Rawt)
+                    ChkT = case al_truthy(OptU) of
+                        true -> ['?', xa_strip_uniq_type(al_nth(1, Rawt))];
+                        false -> Rawt
+                    end,
+                    _Chk = xa_norm_type_val_in(ChkT, Stbl, nil, Fntp, true),
+                    _Bchk = xa_bor_chk_not_here(Rawt),
+                    Utyp = case al_truthy(OptU) of
+                        true -> xa_type_unique_base(al_nth(1, Rawt));
+                        false -> case al_truthy(xa_type_is_unique_p(Rawt)) of
+                            true -> xa_type_unique_base(Rawt);
+                            false -> nil
+                        end
+                    end,
+                    al_cons(Utyp, ChkT)
             end;
         false -> nil
     end.

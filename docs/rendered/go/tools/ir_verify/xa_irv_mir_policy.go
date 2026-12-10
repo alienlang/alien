@@ -1564,6 +1564,9 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_sys_getcwd") ||
 			alEqual(nm, "rt_b_self")) {
 			return 0
+		} else if (alEqual(nm, "rt_b_secret_slot_aead_seal_into") ||
+			alEqual(nm, "rt_b_secret_slot_aead_open_into")) {
+			return 6
 		} else if (alEqual(nm, "rt_b_secret_slot_aead_seal") || alEqual(nm, "rt_b_secret_slot_aead_open")) {
 			return 5
 		} else if (alEqual(nm, "rt_b_sys_fd_write_bytes") || alEqual(nm, "rt_b_secret_slot_hkdf_expand")) {

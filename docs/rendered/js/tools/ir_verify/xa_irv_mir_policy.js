@@ -1798,6 +1798,9 @@ function xavAmirRtArityBHi(nm, c5) {
         al_equal(nm, "rt_b_sys_getcwd") ||
         al_equal(nm, "rt_b_self"))) {
         return 0n;
+      } else if ((al_equal(nm, "rt_b_secret_slot_aead_seal_into") ||
+        al_equal(nm, "rt_b_secret_slot_aead_open_into"))) {
+        return 6n;
       } else if ((al_equal(nm, "rt_b_secret_slot_aead_seal") || al_equal(nm, "rt_b_secret_slot_aead_open"))) {
         return 5n;
       } else if ((al_equal(nm, "rt_b_sys_fd_write_bytes") || al_equal(nm, "rt_b_secret_slot_hkdf_expand"))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2734,6 +2734,20 @@ func xaMacRwClauses(cls any, kstk any, stbl any, gid any) any {
 
 // Validates a typed `let`/`let*` binder `((x T) init)` and returns `(unique-base . raw-type)` so macro
 // expansion preserves the declared type for `xa-gtyp-*` checking.
+// Strips a leading `!` from a unique container type symbol or parameterized form (for `(? !T)` binders).
+// local
+func xaStripUniqType(typ any) any {
+	if symbolp(typ) {
+		return alSym(alSub(alStr(typ), 1, alLen(alStr(typ))))
+	} else if (pairp(typ) && symbolp(alHead(typ))) {
+		return alCons(alSym(alSub(alStr(alHead(typ)), 1, alLen(alStr(alHead(typ))))), alTail(typ))
+	} else {
+		return typ
+	}
+}
+
+// Validates a typed `let`/`let*` binder `((x T) init)` and returns `(cons utyp stripped-type)` (`utyp` is the
+// base container name for `!T` and `(? !T)`, else nil).
 func xaMacRwBndTypeIn(b any, stbl any) any {
 	if (pairp(b) && pairp(alHead(b))) {
 		lhs := alHead(b)
@@ -2756,10 +2770,40 @@ func xaMacRwBndTypeIn(b any, stbl any) any {
 					}
 				}
 			}()
-			_chk := xaNormTypeValIn(rawt, stbl, nil, fntp, true)
+			optU := alAnd(
+				pairp(rawt),
+				func() any {
+					return alAnd(
+						symbolp(alHead(rawt)),
+						func() any {
+							return alAnd(
+								alEqual(alStr(alHead(rawt)), "?"),
+								func() any {
+									return alAnd(
+										pairp(alTail(rawt)),
+										func() any {
+											return alAnd((alTail(alTail(rawt)) == nil), func() any { return xaTypeIsUniqueP(nth(1, rawt)) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+			chkT := func() any { if alTruthy(optU) { return []any{alSym("?"), xaStripUniqType(nth(1, rawt))} }; return rawt }()
+			_chk := xaNormTypeValIn(chkT, stbl, nil, fntp, true)
 			_bchk := xaBorChkNotHere(rawt)
-			utyp := func() any { if alTruthy(xaTypeIsUniqueP(rawt)) { return xaTypeUniqueBase(rawt) }; return nil }()
-			return alCons(utyp, rawt)
+			utyp := func() any {
+				if alTruthy(optU) {
+					return xaTypeUniqueBase(nth(1, rawt))
+				} else if alTruthy(xaTypeIsUniqueP(rawt)) {
+					return xaTypeUniqueBase(rawt)
+				} else {
+					return nil
+				}
+			}()
+			return alCons(utyp, chkT)
 		}
 	} else {
 		return nil

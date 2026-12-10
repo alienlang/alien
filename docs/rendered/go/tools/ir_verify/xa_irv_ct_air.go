@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1590,6 +1590,12 @@ func xctRtKind(name string) any {
 		alEqual(name, "rt_b_bytes_chacha20_poly1305_open") ||
 		alEqual(name, "rt_b_bytes_aes256_gcm_siv_open")) {
 		return "aead-open"
+	} else if (alEqual(name, "rt_b_secret_slot_aead_seal_into") ||
+		alEqual(name, "rt_fbip_secret_slot_aead_seal_into")) {
+		return "sslot-seal-into"
+	} else if (alEqual(name, "rt_b_secret_slot_aead_open_into") ||
+		alEqual(name, "rt_fbip_secret_slot_aead_open_into")) {
+		return "sslot-open-into"
 	} else if alEqual(name, "rt_b_bytes_modexp_ct") {
 		return "modexp"
 	} else if alEqual(name, "rt_b_strbuf_new") {
@@ -1703,6 +1709,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return xctRtBlake2b(c, name, args, site, where)
 	} else if (alEqual(kind, "aead-ecb") || alEqual(kind, "aead-seal") || alEqual(kind, "aead-open")) {
 		return xctRtAead(c, kind, name, args, site, where)
+	} else if (alEqual(kind, "sslot-seal-into") || alEqual(kind, "sslot-open-into")) {
+		return xctRtSslotAeadInto(c, alEqual(kind, "sslot-open-into"), name, args, site, where)
 	} else if alEqual(kind, "modexp") {
 		return xctRtModexp(c, name, args, site, where)
 	} else if alEqual(kind, "strcopy") {
@@ -2167,6 +2175,56 @@ func xctRtAead(c XaiCfgMap, kind string, name string, args []any, site string, w
 	)
 	ret := func() any { if alTruthy(opn) { return xctWithPo(xctMk(nil, 0, 0, nil, nil, alPut(map[any]any{}, site, true), nil), 2) }; return xctWithLn(xctPtrAv(site, "str"), ln) }()
 	return c3, ret
+}
+
+// CT summary of `secret-slot-aead-{seal,open}-into` (`rt_b_` copy, `rt_fbip_` in place): dst/src/nonce/aad pointers,
+// alg, handle, lengths and src-len must all be public; secret SecretSlot key + src/aad/nonce content taint dst bytes
+// (with `open-into` returning a declassified `u8-vec | nil` verdict while keeping plaintext bytes secret-tainted).
+func xctRtSslotAeadInto(c XaiCfgMap, opn bool, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a2 := xctArg(args, 2)
+	a3 := xctArg(args, 3)
+	a4 := xctArg(args, 4)
+	a5 := xctArg(args, 5)
+	a6 := xctArg(args, 6)
+	c1 := xctNeedPub(
+		xctNeedPub(
+			xctNeedPub(c, a0, alCat("dst pointer passed to ", name), where),
+			a1,
+			alCat("alg passed to ", name),
+			where,
+		),
+		a2,
+		alCat("secret-slot handle passed to ", name),
+		where,
+	)
+	c2 := xctNeedPub(
+		xctNeedPub(
+			xctNeedPub(
+				xctNeedPub(c1, a3, alCat("nonce pointer passed to ", name), where),
+				a4,
+				alCat("aad pointer passed to ", name),
+				where,
+			),
+			a5,
+			alCat("src pointer passed to ", name),
+			where,
+		),
+		a6,
+		alCat("src-len passed to ", name),
+		where,
+	)
+	dids := xctBaseIds(a0)
+	ids := append(dids, append(xctBaseIds(a3), append(xctBaseIds(a4), xctBaseIds(a5))))
+	fb := xavStrStartsWithP(name, "rt_fbip_")
+	ms, _ := xctRgReadMeta(c2, ids)
+	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret length passed to ", name)) }; return c2 }()
+	c4 := func() any { if alTruthy(fb) { return xctRgWriteLoop(c3, dids, 16, true, nil) }; return c3 }()
+	c5 := xctRgPut(c4, site, nil, true, nil, "obj")
+	rs := func() any { if alTruthy(fb) { return xctRsUnion(alPut(map[any]any{}, site, true), xctMemRs(a0)) }; return alPut(map[any]any{}, site, true) }()
+	ret := func() any { if alTruthy(opn) { return xctWithPo(xctMk(nil, 0, 0, nil, nil, rs, nil), 5) }; return xctWithRs(xctPtrAv(site, "obj"), rs, nil) }()
+	return c5, ret
 }
 
 // CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public

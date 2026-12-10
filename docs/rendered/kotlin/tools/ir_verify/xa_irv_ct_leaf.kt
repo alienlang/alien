@@ -1326,6 +1326,8 @@ fun xclPolicy(arch: String, name: String): Any? {
                 listOf("rt_sha512_blocks_hw", 2L, 0L),
                 listOf("rt_sha512_blocks_avx512", 2L, 0L),
                 listOf("rt_keccak1x_hw", 2L, 0L),
+                listOf("rt_keccak1x_avx512", 2L, 0L),
+                listOf("rt_keccak1x_absorb_avx512", 2L, 0L),
                 listOf("rt_keccak4x_hw", 2L, 0L),
                 listOf("rt_ntt_avx2", 2L, 4L),
                 listOf("rt_pqmul_avx2", 2L, 2L),
@@ -1392,6 +1394,8 @@ fun xclKnownLeaves(arch: String): Any? {
                 "rt_sha512_blocks_hw",
                 "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
+                "rt_keccak1x_avx512",
+                "rt_keccak1x_absorb_avx512",
                 "rt_keccak4x_hw",
                 "rt_ntt_avx2",
                 "rt_pqmul_avx2",
@@ -2286,6 +2290,20 @@ fun xclX861b(code: String, p0: Long, q: Long, end: Long, addr: Long, pf: Long, r
         (b == 144L && bx == 0L) -> {
             return xclIns(n1, 14L, null, null, null, -1L, "nop")
         }
+        (b == 46L &&
+            pf == 1L &&
+            rex == 0L &&
+            (q + 9L) <= end &&
+            code[(q + 1L).toInt()] == 15L &&
+            code[(q + 2L).toInt()] == 31L &&
+            code[(q + 3L).toInt()] == 132L &&
+            code[(q + 4L).toInt()] == 0L &&
+            code[(q + 5L).toInt()] == 0L &&
+            code[(q + 6L).toInt()] == 0L &&
+            code[(q + 7L).toInt()] == 0L &&
+            code[(q + 8L).toInt()] == 0L) -> {
+            return xclIns(n1 + 8L, 14L, null, null, null, -1L, "nop")
+        }
         b == 168L -> {
             if ((q + 1L) >= end) {
                 return xclBad(0L, "truncated")
@@ -2388,6 +2406,14 @@ fun xclX860f(code: String, p0: Long, q: Long, end: Long, addr: Long, pf: Long, r
         val b = code[q.toInt()]
         val n1 = (q - p0) + 1L
         when {
+            b == 31L -> {
+                val mr = xclModrm(code, q + 1L, end, rex)
+                if (mr == null || !((mr[2] and 7L) == 0L)) {
+                    return xclBad(n1, "unmodeled 0x0f 0x1f")
+                } else {
+                    return xclIns(n1 + mr[0], 14L, null, null, null, -1L, "nop")
+                }
+            }
             b == 56L -> {
                 return xclX860f38(code, p0, q + 1L, end, pf, rex)
             }
@@ -2968,11 +2994,12 @@ fun xclX86Evex(code: String, p0: Long, q: Long, end: Long): Any? {
     }
 }
 
-// EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+// EVEX operand form of (map, pp, opcode, w) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
 // size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
-// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
-fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long): Pair<Long, Long> {
+// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size, and W-sensitive T1S forms validate W.
+fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long, w: Long): Pair<Long, Long> {
     val fv = 16L shl ll
+    val w1 = !(w == 0L)
     when {
         (mm == 1L && pp == 1L) -> {
             when {
@@ -2988,6 +3015,15 @@ fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long): Pair<Long, Long> {
                 o == 127L -> {
                     return Pair(4L, fv)
                 }
+                (o == 214L && ll == 0L && w1 != null) -> {
+                    return Pair(4L, 8L)
+                }
+                (o == 110L && ll == 0L) -> {
+                    return Pair(9L, if (w1 != null) 8L else 4L)
+                }
+                (o == 126L && ll == 0L) -> {
+                    return Pair(10L, if (w1 != null) 8L else 4L)
+                }
                 else -> {
                     return Pair(0L, 0L)
                 }
@@ -2997,6 +3033,9 @@ fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long): Pair<Long, Long> {
             when {
                 o == 111L -> {
                     return Pair(2L, fv)
+                }
+                (o == 126L && ll == 0L && w1 != null) -> {
+                    return Pair(2L, 8L)
                 }
                 o == 127L -> {
                     return Pair(4L, fv)
@@ -3008,8 +3047,14 @@ fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long): Pair<Long, Long> {
         }
         (mm == 2L && pp == 1L) -> {
             when {
-                member(o, listOf(0L, 220L, 221L, 222L, 223L, 64L)) != null -> {
+                member(o, listOf(0L, 220L, 221L, 222L, 223L, 64L, 180L, 181L)) != null -> {
                     return Pair(1L, fv)
+                }
+                (o == 88L && !(w1 != null)) -> {
+                    return Pair(2L, 4L)
+                }
+                (o == 89L && w1 != null) -> {
+                    return Pair(2L, 8L)
                 }
                 (o == 90L && ll > 0L) -> {
                     return Pair(2L, 16L)
@@ -3047,24 +3092,27 @@ fun xclEvexForm(mm: Long, pp: Long, o: Long, ll: Long): Pair<Long, Long> {
     }
 }
 
-// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
-// memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
-// destination.
+// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X (rejecting EVEX.X == 0
+// on GPR rm forms 9/10), scale a disp8 by the memory operand size, build through `xcl-vex-build`, then set the exact
+// memory width; vpternlog and vpmadd52 also read their destination.
 fun xclEvexOp(code: String, p0: Long, q: Long, end: Long, rx: Long, mm: Long, pp: Long, ll: Long, v: Long, e0: Long): Any? {
     val o = code[q.toInt()]
     val n1 = (q - p0) + 1L
-    val fs = xclEvexForm(mm, pp, o, ll)
+    val fs = xclEvexForm(mm, pp, o, ll, (rx shr 3L) and 1L)
     val f = fs.first
     val nm = fs.second
     val mr0 = xclModrm(code, q + 1L, end, rx)
-    if (f == 0L || mr0 == null || (mm == 2L && o == 90L && mr0[1] == 3L)) {
+    if (f == 0L ||
+        mr0 == null ||
+        (mm == 2L && o == 90L && mr0[1] == 3L) ||
+        ((f == 9L || f == 10L) && mr0[1] == 3L && (e0 and 64L) == 0L)) {
         return xclBad(n1, "unmodeled EVEX opcode map " + mm.toString() + " 0x" + xclHex(o))
     } else {
         val r3 = mr0[1] == 3L
         val m0 = mr0[4]
         val l = if (ll > 0L) 1L else 0L
         val g = mr0[2] or (if ((e0 and 16L) == 0L) 16L else 0L)
-        val e = if (r3 != null) mr0[3] or (if ((e0 and 64L) == 0L) 16L else 0L) else mr0[3]
+        val e = if (r3 != null && !(f == 9L || f == 10L)) mr0[3] or (if ((e0 and 64L) == 0L) 16L else 0L) else mr0[3]
         val mem = if (!(r3 != null) && mr0[1] == 1L) vecSet(m0, 2L, m0[2] * nm) else m0
         val isz = if (mm == 3L || (mm == 1L && o >= 112L && o <= 115L)) 1L else 0L
         val n = n1 + (mr0[0] + isz)
@@ -3083,7 +3131,7 @@ fun xclEvexOp(code: String, p0: Long, q: Long, end: Long, rx: Long, mm: Long, pp
             )
             val im = ins[4]
             val ins1 = if (im == null) ins else vecSet(ins, 4L, xclMemw(im, nm, im[4]))
-            if (mm == 3L && o == 37L) {
+            if ((mm == 3L && o == 37L) || (mm == 2L && (o == 180L || o == 181L))) {
                 return vecSet(ins1, 3L, xavAppendFast(xclVk(g, l), ins1[3]))
             } else {
                 return ins1

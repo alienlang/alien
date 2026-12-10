@@ -838,6 +838,9 @@ def xa_uq_ro_upd_idx(hn, argc):
         return 0
     elif (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy")):
         return 0
+    elif (al_equal(argc, 7) and
+        al_truthy(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))):
+        return 0
     elif (al_equal(argc, 7) and al_equal(hn, "f32-vec-dot-rows")):
         return 6
     elif (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows"))):
@@ -877,7 +880,13 @@ def xa_uq_drop_borrow_nm(bs, nm, acc):
 # reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 def xa_uq_ro_upd_borrows(hn, ro, targ, env):
     bs = xa_uq_collect_ro_borrows(ro, env, None)
-    if (al_truthy(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-copy")) and
+    if (al_truthy(xa_str_in(
+            hn,
+            "u8-vec-blit-2d",
+            "u8-vec-copy",
+            "secret-slot-aead-seal-into",
+            "secret-slot-aead-open-into"
+        )) and
         symbolp(targ) and
         (not (targ is None))):
         return xa_uq_drop_borrow_nm(bs, str(targ), None)

@@ -1775,6 +1775,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return int64_t{0};
   } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy")) {
     return int64_t{0};
+  } else if (al_equal(argc, int64_t{7}) &&
+    al_truthy(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))) {
+    return int64_t{0};
   } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "f32-vec-dot-rows")) {
     return int64_t{6};
   } else if (al_equal(argc, int64_t{6}) &&
@@ -1822,7 +1825,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 [[nodiscard]] AlVal xa_uq_ro_upd_borrows(auto hn, auto ro, auto targ, auto env) {
   const auto bs = xa_uq_collect_ro_borrows(ro, env, nullptr);
-  if (al_truthy(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-copy")) &&
+  if (al_truthy(xa_str_in(
+      hn,
+      "u8-vec-blit-2d",
+      "u8-vec-copy",
+      "secret-slot-aead-seal-into",
+      "secret-slot-aead-open-into"
+    )) &&
     al_is_sym(targ) &&
     (!al_is_null(targ))) {
     return xa_uq_drop_borrow_nm(bs, al_str(targ), nullptr);

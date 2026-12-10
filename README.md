@@ -141,9 +141,9 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **195-module** compiler (**175** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 - **Built-in Cryptography:**
   - Zero-dependency post-quantum stack (complete NIST triad: FIPS 203 ML-KEM, FIPS 204 ML-DSA, FIPS 205 SLH-DSA, plus TLS 1.3 and `SecretSlot` non-moving key slabs) with **27** Lean 4 `0 sorry` crypto proof files ([Cryptography](docs/CRYPTOGRAPHY.md)).
-  - **#1 faster than both OpenSSL 3.5.9 and Go 1.27.3 on 10/16 workloads** (5/5 ECC + 5/5 PQC, up to **3.16x** OpenSSL and **4.55x** Go) plus **22.6x** OpenSSL on 16 KiB RFC 8452 AES-256-GCM-SIV (**7,743 MB/s**) ([benchmarks](bench/crypto/README.md)).
-  - **1,445 MB/s** SHA-256 and **824 MB/s** SHA-512 throughput (at parity with OpenSSL 3.5.9).
-  - Constant-time checked across x86-64 and AArch64 (`932` + `20` IR/MIR taint checks, `158` `--ct-leaf` machine-code leaf checks), for your own code too: `alien-ir-verify --file app.aln --ct-check-all` ([example](examples/crypto_ct_verified.aln)).
+  - **Faster or equal to both OpenSSL 3.5.9 and Go 1.27.3 on all 16/16 workloads** (up to **3.46x** OpenSSL and **4.73x** Go across PQC, ECC, AEAD, and hashes) plus **22.6x** OpenSSL on 16 KiB RFC 8452 AES-256-GCM-SIV (**7,743 MB/s**) ([benchmarks](bench/crypto/README.md)).
+  - **4,344 / 3,902 MB/s** AES-128/256-GCM, **1,598 MB/s** ChaCha20-Poly1305 (AVX-512 IFMA), **1,423 / 727 / 499 MB/s** SHA-256 / SHA-512 / SHA3-256 (SHA-NI & AVX-512VL).
+  - Constant-time checked across x86-64 and AArch64 (`1,004` + `20` IR/MIR taint checks, `160` `--ct-leaf` machine-code leaf checks), for your own code too: `alien-ir-verify --file app.aln --ct-check-all` ([example](examples/crypto_ct_verified.aln)).
   - *Not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).*
 
 <p align="center">

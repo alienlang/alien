@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 61 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5129,6 +5129,131 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 128` on AVX2 x86-64 hosts.
+[[nodiscard]] AlVal xa_air_rt_w1f_u8_copy_avx_routine() {
+  return sexp(
+    al_sym("routine"),
+    "rt_w1f_u8_copy_avx",
+    sexp(
+      sexp(al_sym("d"), al_sym("i64")),
+      sexp(al_sym("s"), al_sym("i64")),
+      sexp(al_sym("n"), al_sym("i64"))
+    ),
+    al_sym("->"),
+    nullptr,
+    sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noinline")),
+    sexp(
+      al_sym("impl"),
+      sexp(
+        al_sym("x86-64"),
+        sexp(
+          al_sym("let"),
+          sexp(
+            sexp(al_sym("dp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("d"))),
+            sexp(al_sym("sp"), al_sym("ptr"), sexp(al_sym("i64->ptr"), al_sym("s"))),
+            sexp(al_sym("rem"), al_sym("i64"), al_sym("n"))
+          ),
+          sexp(
+            al_sym("while"),
+            sexp(al_sym("u>="), al_sym("rem"), int64_t{128}),
+            sexp(
+              al_sym("let"),
+              sexp(
+                sexp(
+                  al_sym("v0"),
+                  sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                  sexp(
+                    al_sym("vload"),
+                    sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                    al_sym("sp"),
+                    int64_t{0}
+                  )
+                ),
+                sexp(
+                  al_sym("v1"),
+                  sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                  sexp(
+                    al_sym("vload"),
+                    sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                    al_sym("sp"),
+                    int64_t{32}
+                  )
+                ),
+                sexp(
+                  al_sym("v2"),
+                  sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                  sexp(
+                    al_sym("vload"),
+                    sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                    al_sym("sp"),
+                    int64_t{64}
+                  )
+                ),
+                sexp(
+                  al_sym("v3"),
+                  sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                  sexp(
+                    al_sym("vload"),
+                    sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                    al_sym("sp"),
+                    int64_t{96}
+                  )
+                )
+              ),
+              sexp(
+                al_sym("vstore"),
+                sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                al_sym("dp"),
+                int64_t{0},
+                al_sym("v0")
+              ),
+              sexp(
+                al_sym("vstore"),
+                sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                al_sym("dp"),
+                int64_t{32},
+                al_sym("v1")
+              ),
+              sexp(
+                al_sym("vstore"),
+                sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                al_sym("dp"),
+                int64_t{64},
+                al_sym("v2")
+              ),
+              sexp(
+                al_sym("vstore"),
+                sexp(al_sym("vec"), al_sym("i32"), int64_t{8}),
+                al_sym("dp"),
+                int64_t{96},
+                al_sym("v3")
+              )
+            ),
+            sexp(al_sym("set!"), al_sym("dp"), sexp(al_sym("ptr+"), al_sym("dp"), int64_t{128})),
+            sexp(al_sym("set!"), al_sym("sp"), sexp(al_sym("ptr+"), al_sym("sp"), int64_t{128})),
+            sexp(al_sym("set!"), al_sym("rem"), sexp(al_sym("-"), al_sym("rem"), int64_t{128}))
+          ),
+          sexp(al_sym("vzeroupper")),
+          sexp(
+            al_sym("if"),
+            sexp(al_sym(">"), al_sym("rem"), int64_t{0}),
+            sexp(al_sym("memcpy"), al_sym("dp"), al_sym("sp"), al_sym("rem"))
+          )
+        )
+      ),
+      sexp(
+        al_sym("portable"),
+        sexp(
+          al_sym("memcpy"),
+          sexp(al_sym("i64->ptr"), al_sym("d")),
+          sexp(al_sym("i64->ptr"), al_sym("s")),
+          al_sym("n")
+        )
+      )
+    )
+  );
+}
+
 /// Checked overlap-safe memmove copy between u8-vecs: (u8-vec-copy dst dst-off src src-off count) -> u8-vec.
 /// Empty span or self-identity offset returns dst; affine writable dst updates in place via rt_w1d_u8_move/memcpy.
 [[nodiscard]] AlVal xa_air_rt_w1f_u8_copy_routine() {
@@ -5310,10 +5435,34 @@ template <typename C> inline auto al_reverse(const C& xs) {
               ),
               sexp(al_sym("call-void"), "rt_w1d_u8_move", al_sym("dp"), al_sym("sp"), al_sym("cnt")),
               sexp(
-                al_sym("memcpy"),
-                sexp(al_sym("i64->ptr"), al_sym("dp")),
-                sexp(al_sym("i64->ptr"), al_sym("sp")),
-                al_sym("cnt")
+                al_sym("if"),
+                sexp(
+                  al_sym("and"),
+                  sexp(al_sym("u>="), al_sym("cnt"), int64_t{128}),
+                  sexp(
+                    al_sym("!="),
+                    sexp(
+                      al_sym("load"),
+                      al_sym("i64"),
+                      sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_has_avx2_fma")),
+                      int64_t{0}
+                    ),
+                    int64_t{0}
+                  )
+                ),
+                sexp(
+                  al_sym("call-void"),
+                  "rt_w1f_u8_copy_avx",
+                  al_sym("dp"),
+                  al_sym("sp"),
+                  al_sym("cnt")
+                ),
+                sexp(
+                  al_sym("memcpy"),
+                  sexp(al_sym("i64->ptr"), al_sym("dp")),
+                  sexp(al_sym("i64->ptr"), al_sym("sp")),
+                  al_sym("cnt")
+                )
               )
             ),
             sexp(al_sym("ret"), al_sym("dst"))
@@ -5922,6 +6071,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_air_rt_w1f_fbip_u8_vec_set_u32_routine(),
     xa_air_rt_w1f_u8_vec_set_u56_routine(),
     xa_air_rt_w1f_fbip_u8_vec_set_u56_routine(),
+    xa_air_rt_w1f_u8_copy_avx_routine(),
     xa_air_rt_w1f_u8_copy_routine(),
     xa_air_rt_w1f_u8_vec_copy_routine(),
     xa_air_rt_w1f_fbip_u8_vec_copy_routine(),

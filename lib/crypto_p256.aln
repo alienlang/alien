@@ -546,13 +546,11 @@
   ;; Data blocks: t0..t63 at 16*j (0..1023), godd (64 entries) at 1024..1151, constants at 1152..1155.
   (def- p256-vm-progs () -> (list (pair sym (list int)))
     (append
-      (list (cons 'comb (append (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'lookup 12 0 220 2 8)
-                                      (w1 'cneg 16 16 284) (vm/ecc-w 1 'copy 0 12 0 2 0) (w1 'copy 8 84 0))
-                                (vm-comb-steps 1)
-                                (list (vm/ecc-w 1 'lookup 24 1008 283 2 8) (w1 'cneg 28 28 347) (w1 'copy 32 84 0))
+      (list (cons 'comb (append (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (vm/ecc-w 1 'comb 219 0 0 0 0))
                                 (vm-j2p 0 4 8) (vm-proj-add-prog) (list (w1 'cneg 4 4 208)) (vm-inv-prog 8 40)
                                 (list (w1 'mul 36 0 40) (w1 'mul 36 36 96) (w1 'unpack 209 36 0)
                                       (w1 'mul 36 4 40) (w1 'mul 36 36 96) (w1 'unpack 214 36 0))))
+            (cons 'combinv (list (vm/ecc-w 1 'invn 224 224 0 0 0)))
             (cons 'qchk (list (vm/ecc-w 1 'ldc 84 1152 0 4 0) (w1 'pack 100 209 0) (w1 'pack 104 214 0)
                               (w1 'mul 100 100 88) (w1 'mul 104 104 88) (w1 'copy 108 84 0)
                               (w1 'sqr 36 100 1) (w1 'mul 36 36 100) (w1 'add 40 100 100) (w1 'add 40 40 100)
@@ -646,11 +644,11 @@
              ((st !i64-vec) (put (put st (fx+ 220 jj) a) (fx+ 284 jj) (fxand s 1))))
         (vm-load-digits st (fx+ j 1) k0 k1 k2 k3 k4))))
 
-  ;; Constant-time k*G via the P-256 field VM (single VM call, 0 doublings): returns st with affine x, y in 209..218.
+  ;; Constant-time k*G via the P-256 field VM (single compiled op 16 comb call): returns st with affine x, y in 209..218.
   (def- comb-mul-vm ((k32 str)) -> i64-vec
     (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) (comb-odd k32)
       (let* ((even (fxand (even-mask k32) 1))
-             ((st !i64-vec) (vm-load-digits (put (i64-vec-make 352 0) 208 even) 0 k0 k1 k2 k3 k4)))
+             ((st !i64-vec) (vm-put5 (put (i64-vec-make 224 0) 208 even) 219 k0 k1 k2 k3 k4)))
         (p256-vm-run-san st comb))))
 
   ;; Test hook: affine (x32 . y32) of k*G through the comb for a 32-byte scalar 1 <= k < N, else ("" . "").
@@ -927,12 +925,26 @@
       nil
       (cons (limbs-be32 r0 r1 r2 r3 r4) (limbs-be32 s0 s1 s2 s3 s4))))
 
+  ;; Run comb + scalar inversion in one P-256 field VM call: x in 209..213, k^-1 in 224..228.
+  (defmacro p256-vm-run-comb-inv (st)
+    `(i64-vec-ecc ,st (p256-vm-code-str) ,(vm/ecc-range (p256-vm-progs) 'comb 0)
+                  ,(+ 4096 (vm/ecc-range (p256-vm-progs) 'combinv 1))))
+
+  ;; Constant-time x(k*G) + k^-1 mod N in one P-256 field VM call: x in 209..213, k^-1 in 224..228.
+  (def- combx-mul-vm ((k32 str)) -> i64-vec
+    (fe-let* ()
+      ((kl (be32-limbs k32 0)) (nk (sn-neg kl)) (e :s (even-mask k32)))
+      (let* ((k0 (ct-sel e kl-0 nk-0)) (k1 (ct-sel e kl-1 nk-1)) (k2 (ct-sel e kl-2 nk-2))
+             (k3 (ct-sel e kl-3 nk-3)) (k4 (ct-sel e kl-4 nk-4))
+             ((st !i64-vec) (vm-put5 (vm-put5 (i64-vec-make 229 0) 219 k0 k1 k2 k3 k4) 224 kl-0 kl-1 kl-2 kl-3 kl-4)))
+        (p256-vm-run-comb-inv st))))
+
   ;; ECDSA core for a range-checked nonce: r = x(k*G) mod N, s = k^-1 (h + r d) mod N in fixed-limb arithmetic.
   (def- sign-core ((k32 str) (priv32 str) (h32 str)) -> (? (pair str str))
-    (let ((st (comb-mul-vm k32)))
+    (let ((st (combx-mul-vm k32)))
       (fe-let* ()
         ((rl (sn-reduce (at st 209) (at st 210) (at st 211) (at st 212) (at st 213)))
-         (kl (be32-limbs k32 0)) (r2 (sn-r2)) (ki (sn-inv-std kl)) (kinv (sn-mul ki r2))
+         (r2 (sn-r2)) (kinv (sn-mul (at st 224) (at st 225) (at st 226) (at st 227) (at st 228) r2-0 r2-1 r2-2 r2-3 r2-4))
          (rm (sn-mul rl r2)) (dl (be32-limbs priv32 0)) (rd (sn-mul rm dl))
          (hl (be32-limbs h32 0)) (hd (sn-add hl rd)) (sl (sn-mul kinv hd)))
         (sign-finish rl sl))))
@@ -959,21 +971,29 @@
                       (limbs-be32 (at st 209) (at st 210) (at st 211) (at st 212) (at st 213))
                       (limbs-be32 (at st 214) (at st 215) (at st 216) (at st 217) (at st 218))))))))
 
+  ;; Compile-time RFC 6979 initial V0 (32 x 0x01) and pre-hashed HMAC-SHA256 midstate for K0 (32 x 0x00).
+  (defmacro rfc6979-v0-lit ()
+    (let ((go (lambda (self n acc) (if (= n 0) (bytes-concat acc) (self self (- n 1) (cons (bytes-byte 1) acc))))))
+      (go go 32 nil)))
+  (defmacro rfc6979-k0-lit ()
+    (let ((go (lambda (self n acc) (if (= n 0) (bytes-hmac-sha256-init (bytes-concat acc)) (self self (- n 1) (cons (bytes-byte 0) acc))))))
+      (go go 32 nil)))
+
   ;; Advance the RFC 6979 HMAC-DRBG state after a rejected candidate v1 and retry with one fewer attempt.
-  (def- rfc6979-next ((k str) (v1 str) (priv32 str) (h32 str) (tries i64)) -> (r/Result (pair str str) str)
-    (let* ((k2 (crypto/hmac-sha256 k (cat v1 (bytes-byte 0))))
-           (v2 (crypto/hmac-sha256 k2 v1)))
-      (rfc6979-try k2 v2 priv32 h32 (fx- tries 1))))
+  (def- rfc6979-next ((ks str) (v1 str) (priv32 str) (h32 str) (tries i64)) -> (r/Result (pair str str) str)
+    (let* ((k2-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac ks (cat v1 (bytes-byte 0)))))
+           (v2 (bytes-hmac-sha256-mac k2-st v1)))
+      (rfc6979-try k2-st v2 priv32 h32 (fx- tries 1))))
 
   ;; RFC 6979 HMAC-SHA256 nonce candidate search; only the accept/reject bit of each candidate is released.
-  (def- rfc6979-try ((k str) (v str) (priv32 str) (h32 str) (tries i64)) -> (r/Result (pair str str) str)
+  (def- rfc6979-try ((ks str) (v str) (priv32 str) (h32 str) (tries i64)) -> (r/Result (pair str str) str)
     (if (fx<= tries 0)
       (r/Err "x509_crypto: RFC 6979 nonce generation exhausted")
-      (let ((v1 (crypto/hmac-sha256 k v)))
+      (let ((v1 (bytes-hmac-sha256-mac ks v)))
         (if (not (sn-in-range v1))
-          (rfc6979-next k v1 priv32 h32 tries)
+          (rfc6979-next ks v1 priv32 h32 tries)
           (let ((rs (sign-core v1 priv32 h32)))
-            (if (null rs) (rfc6979-next k v1 priv32 h32 tries) (r/Ok rs)))))))
+            (if (null rs) (rfc6979-next ks v1 priv32 h32 tries) (r/Ok rs)))))))
 
   ;; Deterministically sign a 32-byte digest with a 32-byte P-256 private scalar per RFC 6979, returning (r32 . s32).
   (def p256-sign-digest ((priv32 str) (digest32 str)) -> (r/Result (pair str str) str)
@@ -985,12 +1005,12 @@
        (let* ((h1-b (bind ((h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) (be32-limbs digest32 0)
                       (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (sn-reduce h0 h1 h2 h3 h4)
                         (limbs-be32 c0 c1 c2 c3 c4))))
-              (v0 (rep-bytes 1 32))
-              (k1 (crypto/hmac-sha256 (rep-bytes 0 32) (cat v0 (bytes-byte 0) priv32 h1-b)))
-              (v1 (crypto/hmac-sha256 k1 v0))
-              (k2 (crypto/hmac-sha256 k1 (cat v1 (bytes-byte 1) priv32 h1-b)))
-              (v2 (crypto/hmac-sha256 k2 v1)))
-         (rfc6979-try k2 v2 priv32 h1-b 64)))))
+              (v0 (rfc6979-v0-lit))
+              (k1-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac (rfc6979-k0-lit) (cat v0 (bytes-byte 0) priv32 h1-b))))
+              (v1 (bytes-hmac-sha256-mac k1-st v0))
+              (k2-st (bytes-hmac-sha256-init (bytes-hmac-sha256-mac k1-st (cat v1 (bytes-byte 1) priv32 h1-b))))
+              (v2 (bytes-hmac-sha256-mac k2-st v1)))
+         (rfc6979-try k2-st v2 priv32 h1-b 64)))))
 
   ;; Hash msg with SHA-256 and deterministically sign with a 32-byte P-256 private scalar.
   (def p256-sign ((priv32 str) (msg str)) -> (r/Result (pair str str) str)
@@ -1161,13 +1181,15 @@
 
   ;; Verify an ECDSA P-256 signature (r, s) over an already-computed hash digest.
   (def p256-verify-digest ((pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
-    (if (or (<= r-val 0) (>= r-val (n-int)) (<= s-val 0) (>= s-val (n-int)))
-      (r/Ok nil)
-      (if (and (fx= (len pub-sec1) 65) (fx= (byte pub-sec1 0) 4))
-        (verify-uncompressed pub-sec1 (digest32 digest) r-val s-val)
-        (match (decode-point pub-sec1)
-          ((r/Err err) (r/Err err))
-          ((r/Ok q) (r/Ok (verify-scalars q (digest32 digest) r-val s-val)))))))
+    (cond
+      ((or (<= r-val 0) (>= r-val (n-int)) (<= s-val 0) (>= s-val (n-int)))
+       (r/Ok nil))
+      ((and (fx= (len pub-sec1) 65) (fx= (byte pub-sec1 0) 4))
+       (verify-uncompressed pub-sec1 (digest32 digest) r-val s-val))
+      (t
+       (match (decode-point pub-sec1)
+         ((r/Err err) (r/Err err))
+         ((r/Ok q) (r/Ok (verify-scalars q (digest32 digest) r-val s-val)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Public pure limb API: canonical five-limb values over the private constant-time kernels

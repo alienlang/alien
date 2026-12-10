@@ -296,12 +296,13 @@
 ;;; 2. Lazy CPUID + env probe: rt_aead_hw_probe(dummy) -> flags
 ;;;    bit 0 = 1 (probed sentinel), bit 1 = AES-NI + PCLMULQDQ + SSSE3, bit 2 = AVX2 + OSXSAVE,
 ;;;    bit 3 = VAES + VPCLMULQDQ (with bits 1 and 2), bit 4 = AVX-512F/VL + BMI2 with ZMM state (with bit 2),
-;;;    bit 6 = AVX-512BW on top of bits 3 and 4 (512-bit VAES + VPCLMULQDQ GCM)
+;;;    bit 6 = AVX-512BW on top of bits 3 and 4 (512-bit VAES + VPCLMULQDQ GCM),
+;;;    bit 7 = AVX-512IFMA on top of bit 4 (stitched ZMM ChaCha20 + radix-2^44 IFMA Poly1305)
 ;;; ----------------------------------------------------------------------------
 
 ;; Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (bit layout above; 1 = portable only).
-;; `ALIEN_NO_HW_AEAD=1` forces 1, `ALIEN_NO_HW_AEAD=2` clears bits 3, 4 and 6 (the 4-block AES-NI and AVX2 leaves) and
-;; `ALIEN_NO_HW_AEAD=3` clears bit 6 (the 8-block ymm loops), so tests check every leaf bit-for-bit on one host.
+;; `ALIEN_NO_HW_AEAD=1` forces 1, `=2` clears bits 3, 4, 6 and 7 (4-block AES-NI / AVX2 leaves), `=3` clears bits
+;; 6 and 7 (no 512-bit VAES/IFMA loops), and `=4` clears only bit 7 (AVX-512 vpmuludq instead of IFMA).
 (def- xa-rt-aead-probe-onto (acc)
   (xa-asm acc
     (label "rt_aead_hw_probe")
@@ -344,13 +345,16 @@
     (jcc "ne" ".Laead_env_lp")
     (cmp-ri 0 49)
     (jcc "e" ".Laead_env_sw")
-    (mov-ri 7 -65)
+    (mov-ri 7 -193)
     (cmp-ri 0 51)
+    (jcc "e" ".Laead_env_none")
+    (mov-ri 7 -129)
+    (cmp-ri 0 52)
     (jcc "e" ".Laead_env_none")
     (mov-ri 7 -1)
     (cmp-ri 0 50)
     (jcc "ne" ".Laead_env_lp")
-    (mov-ri 7 -89)
+    (mov-ri 7 -217)
     (jmp ".Laead_env_none")
     (label ".Laead_env_sw")
     (add-ri 4 24)
@@ -413,6 +417,11 @@
     (cmp-ri 11 230)
     (jcc "ne" ".Laead_probe_done")
     (or-ri 8 16)
+    ;; Bit 7: AVX-512IFMA (EBX bit 21 = 0x200000) with bit 4 (AVX-512F/VL + BMI2 + ZMM state).
+    (test-ri 3 2097152)
+    (jcc "e" ".Laead_probe_bw")
+    (or-ri 8 128)
+    (label ".Laead_probe_bw")
     ;; Bit 6: AVX-512BW (EBX bit 30, for 512-bit vpshufb) with bits 3 and 4.
     (test-ri 3 1073741824)
     (jcc "e" ".Laead_probe_done")
@@ -810,6 +819,13 @@
 (def- xa-aead-hpair (acc lo-src hi-src dst)
   (xa-asm acc (movdqu-xm 15 4 lo-src) (movdqu-mx 4 dst 15) (movdqu-xm 15 4 hi-src) (movdqu-mx 4 (+ dst 16) 15)))
 
+;; Fill the VAES broadcast round keys, counter steps, and byte-swap mask in `[rsp + 448..1247]`.
+(def- xa-aead-vaes-frame-tail (acc nr)
+  (let* ((a6 (xa-aead-store-u32s (xa-aead-store-u32s (xa-aead-yrk-loop acc 0 nr) 0 1056 '(1 0 0 0 2 0 0 0 3 0 0 0 4 0 0 0))
+               0 1120 '(5 0 0 0 6 0 0 0 7 0 0 0 8 0 0 0)))
+         (a7 (xa-aead-store-u32s a6 0 1184 '(8 0 0 0 8 0 0 0))))
+    (xa-aead-store-u32s a7 0 1216 '(202182159 134810123 67438087 66051 202182159 134810123 67438087 66051))))
+
 ;; With flags bit 3 (r8 = ctx, xmm10 = H^4'), compute H^5'..H^8' and fill the VAES frame: broadcast round keys,
 ;; H pairs, counter steps and the ymm byte-swap mask (label prefix `p`).
 (def- xa-aead-vaes-setup (acc nr p)
@@ -819,12 +835,8 @@
          (a3 (xa-asm (xa-aead-ghash-mul a2) (movdqu-mx 4 1280 10)))
          (a4 (xa-asm (xa-aead-ghash-mul a3) (movdqu-mx 4 1296 10)))
          (a5 (xa-aead-hpair (xa-aead-hpair (xa-aead-hpair (xa-aead-hpair a4 1296 1280 928) 1264 1248 960) 368 352 992)
-               336 320 1024))
-         (a6 (xa-aead-store-u32s (xa-aead-store-u32s (xa-aead-yrk-loop a5 0 nr) 0 1056 '(1 0 0 0 2 0 0 0 3 0 0 0 4 0 0 0))
-               0 1120 '(5 0 0 0 6 0 0 0 7 0 0 0 8 0 0 0)))
-         (a7 (xa-aead-store-u32s a6 0 1184 '(8 0 0 0 8 0 0 0))))
-    (xa-asm (xa-aead-store-u32s a7 0 1216 '(202182159 134810123 67438087 66051 202182159 134810123 67438087 66051))
-      (label (cat p "_novaes")))))
+               336 320 1024)))
+    (xa-asm (xa-aead-vaes-frame-tail a5 nr) (label (cat p "_novaes")))))
 
 ;; Emit the VAES CTR loops (128 bytes per iteration), entered with rsi = in, rdx = out, rcx = remaining,
 ;; r9 = is_decrypt, r8 = ctx; both fall through to the 4-block loop with fewer than 128 bytes left. Seal hashes the
@@ -851,55 +863,37 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 4c. VAES + VPCLMULQDQ 16-block AES-GCM bulk (flags bit 6; 4 blocks per zmm, 256 bytes per iteration)
 ;;; ----------------------------------------------------------------------------
-;;; Extra frame (zmm path only; the H-derived slots are wiped before the path falls through to the 4-block loop):
-;;;   [rsp + 1312..1327] : byte-swap mask copy
-;;;   [rsp + 1344..1599] : H power quads Q0..Q3 = (H^16'..H^13'), ..., (H^4'..H^1') (lane 0 first)
-;;;   [rsp + 1600..1663] : reduction constant in every lane (the counter offsets 1..4 during setup)
-;;;   [rsp + 1664..1919] : H power quads Q4..Q7 = (H^32'..H^29'), ..., (H^20'..H^17')
+;;; Shared frame/cache table offsets (base r10 = rsp when uncached, cache_ptr when cached; [448..1471] shares the
+;;; unused YMM frame region on ZMM hosts and is wiped once in xa-aead-gcm-wipe-any):
+;;;   [r10 +  448.. 703] : Karatsuba middles Qk0..Qk3 = vpshufd(Q_j, 0x4E) ^ Q_j
+;;;   [r10 +  704.. 959] : Karatsuba middles Qk4..Qk7
+;;;   [r10 +  960..1215] : H power quads Q0..Q3 = (H^16'..H^13'), ..., (H^4'..H^1') (lane 0 first)
+;;;   [r10 + 1216..1471] : H power quads Q4..Q7 = (H^32'..H^29'), ..., (H^20'..H^17')
+;;;   [rsp + 1472..1535] : reduction constant in every lane (public)
+;;;   [rsp + 1536..1551] : byte-swap mask copy (public)
 ;;; zmm16 + r holds round key r in every lane, zmm31 the byte-swap mask, zmm13 the next 4 counters and zmm15 the
 ;;; counter step 4; zmm0..zmm3 are the 16 blocks, zmm4..zmm7 the ciphertext being hashed, zmm8 / zmm9 / zmm14 the
-;;; lo / hi / middle products, zmm11 and zmm12 temporaries; AES-128 keeps Q0..Q3 in zmm27..zmm30. GHASH aggregates 32
-;;; blocks per reduction (two 16-block parts, the first by Q4..Q7), so the loop-carried X chain spans two iterations.
-;;; X stays in xmm10 with its upper bits zero.
-
-;; Add the 4 carry-less products of the byte-swapped ciphertext zmm(4 + j) (X folded into lane 0 when `xin` and
-;; j = 0) by the H quad at `[rsp + q + 64 j]` to lo zmm8 / hi zmm9 / middle zmm14 (`first` initializes them; zmm12
-;; temporary, `c` consumed). AES-128 (`nr` = 10) keeps Q0..Q3 in zmm27..zmm30, otherwise the quad is loaded into zmm11.
-(def- xa-aead-zghash-acc (acc j first nr q xin)
-  (let* ((c (+ 4 j))
-         (h (if (and (= nr 10) (= q 1344)) (+ 27 j) 11))
-         (a0 (xa-aead-z3 acc 2 0 0 c c 31 -1))
-         (a1 (if (and xin (= j 0)) (xa-aead-zxor a0 c c 10) a0))
-         (a2 (if (= h 11) (xa-aead-zld a1 11 4 (+ q (* 64 j))) a1)))
-    (if first
-      (xa-aead-zxor (xa-aead-zclmul (xa-aead-zclmul (xa-aead-zclmul (xa-aead-zclmul a2 8 c h 0) 9 c h 17) 14 c h 1) c c h 16) 14 14 c)
-      (let* ((a3 (xa-aead-zxor (xa-aead-zclmul a2 12 c h 0) 8 8 12))
-             (a4 (xa-aead-zxor (xa-aead-zclmul a3 12 c h 17) 9 9 12)))
-        (xa-aead-z3 (xa-aead-zclmul (xa-aead-zclmul a4 12 c h 1) c c h 16) 3 1 37 14 12 c 150)))))
+;;; lo / hi / Karatsuba middle products, zmm11 and zmm12 temporaries; AES-128 keeps Q0..Q3 in zmm27..zmm30. GHASH
+;;; aggregates 32 blocks per reduction using 3-vpclmulqdq Karatsuba (`zmm14 ^= zmm8 ^ zmm9` once at reduction).
 
 ;; Fold the middle zmm `mid` into zmm `lo` / `hi` and reduce every 128-bit lane into `hi` with the constant at
-;; `[rsp + 1600]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
+;; `[rsp + 1472]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
 (def- xa-aead-zreduce (acc lo hi mid t)
   (let* ((a0 (xa-aead-ev (xa-aead-ev acc 2 1 1 0 t 115 7 mid 8) 2 1 1 0 mid 115 3 mid 8))
-         (a1 (xa-aead-evm (xa-aead-zxor (xa-aead-zxor a0 lo lo t) hi hi mid) 2 1 3 0 lo 68 t 4 1600 64 0))
-         (a2 (xa-aead-evm (xa-aead-zxor (xa-aead-ev a1 2 1 1 0 0 112 lo lo 78) lo lo t) 2 1 3 0 lo 68 t 4 1600 64 0)))
+         (a1 (xa-aead-evm (xa-aead-zxor (xa-aead-zxor a0 lo lo t) hi hi mid) 2 1 3 0 lo 68 t 4 1472 64 0))
+         (a2 (xa-aead-evm (xa-aead-zxor (xa-aead-ev a1 2 1 1 0 0 112 lo lo 78) lo lo t) 2 1 3 0 lo 68 t 4 1472 64 0)))
     (xa-aead-z3 (xa-aead-ev a2 2 1 1 0 0 112 lo lo 78) 3 1 37 hi lo t 150)))
 
-;; zmm `dst` = zmm `a` * zmm `h` lane-wise, reduced (`a` and `h` kept; temporaries `lo`, `mid`, `t`).
-(def- xa-aead-zmulr (acc dst a h lo mid t)
-  (let ((a0 (xa-aead-zclmul (xa-aead-zclmul (xa-aead-zclmul (xa-aead-zclmul acc lo a h 0) dst a h 17) mid a h 1) t a h 16)))
-    (xa-aead-zreduce (xa-aead-zxor a0 mid mid t) lo dst mid t)))
-
-;; Emit one 16-block GHASH part over the big-endian block quads zmm4..zmm7 with the H quads at `[rsp + q]`: `init`
-;; starts new lo / hi / middle sums, `xin` folds X into the first block, and `red` reduces and folds the 4 lanes into
-;; xmm10 (X).
-(def- xa-aead-zghash-part (acc nr q xin init red)
-  (let ((a0 (xa-aead-zghash-acc (xa-aead-zghash-acc (xa-aead-zghash-acc (xa-aead-zghash-acc acc 0 init nr q xin) 1 nil nr q xin)
-                                  2 nil nr q xin)
-              3 nil nr q xin)))
+;; Emit one 16-block paired Karatsuba GHASH part over big-endian block quads zmm4..zmm7 with H quads at `[r10 + q]`
+;; and Karatsuba middles at `[r10 + qk]`: `init` starts new lo / hi / mid_k sums, `xin` folds X into the first block,
+;; and `red` finishes `mid = mid_k ^ lo ^ hi`, reduces, and folds the 4 lanes into xmm10 (X).
+(def- xa-aead-zghash-part (acc nr q qk xin init red)
+  (let ((a0 (xa-aead-gcm-zghash-k-pair (xa-aead-gcm-zghash-k-pair acc 0 init nr q qk xin) 2 nil nr q qk xin)))
     (if red
       (xa-aead-xvpxor
-        (xa-aead-vextracti128 (xa-aead-vx (xa-aead-ev (xa-aead-zreduce a0 8 9 14 12) 2 1 3 1 0 59 9 12 1) 1 1 1 9 239 9 12 -1)
+        (xa-aead-vextracti128
+          (xa-aead-vx (xa-aead-ev (xa-aead-zreduce (xa-aead-z3 a0 3 1 37 14 8 9 150) 8 9 14 12) 2 1 3 1 0 59 9 12 1)
+            1 1 1 9 239 9 12 -1)
           12 9 1)
         10 9 12)
       a0)))
@@ -940,54 +934,42 @@
 (def- xa-aead-zld4 (acc)
   (xa-aead-zld (xa-aead-zld (xa-aead-zld (xa-aead-zld acc 4 6 0) 5 6 64) 6 6 128) 7 6 192))
 
-;; Broadcast round keys rk[r..nr] into zmm(16 + r).
-(def- xa-aead-zrk-loop (acc r nr)
-  (if (> r nr) acc (xa-aead-zrk-loop (xa-aead-zbcast acc (+ 16 r) (* 16 r)) (+ r 1) nr)))
+;; Broadcast round keys rk[r..nr] from `[base + off0 + 16*r]` into zmm(16 + r).
+(def- xa-aead-zrk-loop (acc base off0 r nr)
+  (if (> r nr) acc (xa-aead-zrk-loop (xa-aead-evm acc 2 1 2 0 0 90 (+ 16 r) base (+ off0 (* 16 r)) 16 -1) base off0 (+ r 1) nr)))
 
-;; Emit `vinserti32x4 zmm_dst, zmm_src, [rsp + off], imm8`.
-(def- xa-aead-zins-m (acc dst src off imm) (xa-aead-evm acc 2 1 3 0 src 56 dst 4 off 16 imm))
-
-;; Compute the H quads in registers and store them: Q3 (zmm0) = H^4'..H^1', Q2 (zmm2) = Q3 * H^4,
-;; Q1 (zmm4) = Q3 * H^8 and Q0 (zmm8) = Q2 * H^8, then Q4..Q7 = Q0..Q3 * H^16 (3 dependent multiply levels); AES-128
-;; also copies Q0..Q3 into zmm27..zmm30.
-(def- xa-aead-zhpow (acc nr)
-  (let* ((a0 (xa-aead-zins-m (xa-aead-zins-m (xa-aead-zins-m (xa-aead-zbcast acc 0 368) 0 0 352 1) 0 0 336 2) 0 0 320 3))
-         (a1 (xa-aead-zmulr (xa-aead-zbcast a0 1 368) 2 0 1 3 5 6))
-         (a2 (xa-aead-zmulr (xa-aead-zmulr (xa-aead-z3 a1 3 1 67 3 2 2 0) 4 0 3 5 6 7) 8 2 3 9 12 14))
-         (a3 (xa-aead-zmulr (xa-aead-zmulr (xa-aead-z3 a2 3 1 67 15 8 8 0) 1 8 15 3 5 6) 7 4 15 9 12 14))
-         (a4 (xa-aead-zmulr (xa-aead-zmulr a3 3 2 15 5 6 9) 5 0 15 6 12 14))
-         (a5 (xa-aead-zst (xa-aead-zst (xa-aead-zst (xa-aead-zst a4 4 1344 8) 4 1408 4) 4 1472 2) 4 1536 0))
-         (a6 (xa-aead-zst (xa-aead-zst (xa-aead-zst (xa-aead-zst a5 4 1664 1) 4 1728 7) 4 1792 3) 4 1856 5)))
-    (if (= nr 10)
-      (xa-aead-ev (xa-aead-ev (xa-aead-ev (xa-aead-ev a6 2 1 1 1 0 111 27 8 -1) 2 1 1 1 0 111 28 4 -1) 2 1 1 1 0 111 29 2 -1)
-        2 1 1 1 0 111 30 0 -1)
-      a6)))
-
-;; Fill the zmm frame: the counters xmm11 + 1..4 into the lanes of zmm13 (built in xmm0..xmm3), round keys,
-;; byte-swap mask, reduction constant, H quads and the counter step (zmm15).
-(def- xa-aead-zsetup (acc nr)
+;; Fill the zmm state: counters xmm11 + 1..4 in zmm13, byte-swap mask, reduction constant, counter step (zmm15),
+;; round keys (directly from cache on cached calls to avoid store-to-load stalls), and base pointer r10.
+(def- xa-aead-zsetup (acc nr p)
   (let* ((a0 (xa-aead-vxm (xa-aead-vxm (xa-aead-vxm (xa-aead-vxm acc 0 1 1 11 254 0 4 304 -1) 0 1 1 0 254 1 4 304 -1)
                             0 1 1 1 254 2 4 304 -1)
                0 1 1 2 254 3 4 304 -1))
          (a1 (xa-aead-ev (xa-aead-ev (xa-aead-ev a0 2 1 3 0 0 56 13 1 1) 2 1 3 0 13 56 13 2 2) 2 1 3 0 13 56 13 3 3))
-         (a2 (xa-aead-zbcast (xa-aead-zrk-loop (xa-asm a1 (movdqu-mx 4 1312 6)) 0 nr) 31 1312))
-         (a3 (xa-aead-zst (xa-aead-zbcast (xa-asm a2 (movdqu-mx 4 256 7)) 12 256) 4 1600 12)))
-    (xa-aead-zbcast (xa-aead-store-u32s (xa-aead-zhpow a3 nr) 0 256 '(4 0 0 0)) 15 256)))
-
-;; Store zmm16 (zero) over the `n` 64-byte frame slots from `[rsp + off]`.
-(def- xa-aead-zwipe-slots (acc off n)
-  (if (= n 0) acc (xa-aead-zwipe-slots (xa-aead-zst acc 4 off 16) (+ off 64) (- n 1))))
+         (a2 (xa-aead-zbcast (xa-asm a1 (movdqu-mx 4 1536 6)) 31 1536))
+         (a3 (xa-aead-zst (xa-aead-zbcast (xa-asm a2 (movdqu-mx 4 256 7)) 12 256) 4 1472 12))
+         (a4 (xa-asm a3 (mov-rm 0 8 96) (cmp-ri 0 0) (jcc "ne" (cat p "_z_ch"))))
+         (a5 (xa-aead-gcm-zhpow-to (xa-aead-zrk-loop a4 4 0 0 nr) 4))
+         (a6 (if (= nr 10)
+               (xa-aead-ev (xa-aead-ev (xa-aead-ev (xa-aead-ev a5 2 1 1 1 0 111 27 8 -1) 2 1 1 1 0 111 28 4 -1)
+                             2 1 1 1 0 111 29 2 -1) 2 1 1 1 0 111 30 0 -1)
+               a5))
+         (a7 (xa-aead-zrk-loop (xa-asm a6 (mov-rr 10 4) (jmp (cat p "_z_hd")) (label (cat p "_z_ch")) (mov-rm 10 8 88))
+               10 64 0 nr))
+         (a8 (if (= nr 10)
+               (xa-aead-zld (xa-aead-zld (xa-aead-zld (xa-aead-zld a7 27 10 960) 28 10 1024) 29 10 1088) 30 10 1152)
+               a7)))
+    (xa-aead-zbcast (xa-aead-store-u32s (xa-asm a8 (label (cat p "_z_hd"))) 0 256 '(4 0 0 0)) 15 256)))
 
 ;; Zero zmm`i`..zmm31 (vzeroupper does not reach them).
 (def- xa-aead-zwipe-regs (acc i)
   (if (> i 31) acc (xa-aead-zwipe-regs (xa-aead-zxor acc i i i) (+ i 1))))
 
 ;; Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants
-;; (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 and the H-derived frame slots.
+;; (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 (frame slots are wiped in xa-aead-gcm-wipe-any).
 (def- xa-aead-zexit (acc)
   (let* ((a0 (xa-aead-vxm (xa-aead-ev acc 2 1 3 0 0 57 13 11 0) 0 1 1 11 250 11 4 304 -1))
-         (a1 (xa-asm a0 (vzeroupper) (movdqu-xm 6 4 1312) (movdqu-xm 7 4 1600) (movdqu-xm 8 4 320) (movdqu-xm 9 4 384))))
-    (xa-aead-zwipe-regs (xa-aead-zwipe-slots (xa-aead-zwipe-slots (xa-aead-zxor a1 16 16 16) 1344 4) 1664 4) 17)))
+         (a1 (xa-asm a0 (vzeroupper) (movdqu-xm 6 4 1536) (movdqu-xm 7 4 1472) (movdqu-xm 8 4 320) (movdqu-xm 9 4 384))))
+    (xa-aead-zwipe-regs (xa-aead-zxor a1 16 16 16) 17)))
 
 ;; Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
 ;; fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
@@ -998,19 +980,19 @@
                (mov-rm 0 8 72) (test-ri 0 64) (jcc "e" (cat p "_z_skip"))
                (cmp-ri 1 256) (jcc "b" (cat p "_z_skip"))
                (vzeroupper)))
-         (a1 (xa-asm (xa-aead-zstep (xa-asm (xa-aead-zsetup a0 nr) (cmp-ri 9 0) (jcc "ne" (cat p "_zo"))) nr nil '(4 5 6 7))
+         (a1 (xa-asm (xa-aead-zstep (xa-asm (xa-aead-zsetup a0 nr p) (cmp-ri 9 0) (jcc "ne" (cat p "_zo"))) nr nil '(4 5 6 7))
                (label (cat p "_zs1")) (cmp-ri 1 256) (jcc "b" (cat p "_zf1"))))
-         (a2 (xa-asm (xa-aead-zstep a1 nr (xa-aead-zghash-part nil nr 1664 t t nil) '(4 5 6 7))
+         (a2 (xa-asm (xa-aead-zstep a1 nr (xa-aead-zghash-part nil nr 1216 704 t t nil) '(4 5 6 7))
                (cmp-ri 1 256) (jcc "b" (cat p "_zf2"))))
-         (a3 (xa-asm (xa-aead-zstep a2 nr (xa-aead-zghash-part nil nr 1344 nil nil t) '(4 5 6 7))
+         (a3 (xa-asm (xa-aead-zstep a2 nr (xa-aead-zghash-part nil nr 960 448 nil nil t) '(4 5 6 7))
                (jmp (cat p "_zs1")) (label (cat p "_zf1"))))
-         (a4 (xa-asm (xa-aead-zghash-part a3 nr 1344 t t t) (jmp (cat p "_zx")) (label (cat p "_zf2"))))
-         (a5 (xa-asm (xa-aead-zghash-part a4 nr 1344 nil nil t) (jmp (cat p "_zx"))
+         (a4 (xa-asm (xa-aead-zghash-part a3 nr 960 448 t t t) (jmp (cat p "_zx")) (label (cat p "_zf2"))))
+         (a5 (xa-asm (xa-aead-zghash-part a4 nr 960 448 nil nil t) (jmp (cat p "_zx"))
                (label (cat p "_zo")) (cmp-ri 1 512) (jcc "b" (cat p "_zo1"))))
-         (a6 (xa-aead-zstep (xa-aead-zld4 a5) nr (xa-aead-zghash-part nil nr 1664 t t nil) '(0 1 2 3)))
-         (a7 (xa-asm (xa-aead-zstep (xa-aead-zld4 a6) nr (xa-aead-zghash-part nil nr 1344 nil nil t) '(0 1 2 3))
+         (a6 (xa-aead-zstep (xa-aead-zld4 a5) nr (xa-aead-zghash-part nil nr 1216 704 t t nil) '(0 1 2 3)))
+         (a7 (xa-asm (xa-aead-zstep (xa-aead-zld4 a6) nr (xa-aead-zghash-part nil nr 960 448 nil nil t) '(0 1 2 3))
                (jmp (cat p "_zo")) (label (cat p "_zo1")) (cmp-ri 1 256) (jcc "b" (cat p "_zx"))))
-         (a8 (xa-aead-zstep (xa-aead-zld4 a7) nr (xa-aead-zghash-part nil nr 1344 t t t) '(0 1 2 3))))
+         (a8 (xa-aead-zstep (xa-aead-zld4 a7) nr (xa-aead-zghash-part nil nr 960 448 t t t) '(0 1 2 3))))
     (xa-asm (xa-aead-zexit (xa-asm a8 (label (cat p "_zx")))) (label (cat p "_z_skip")))))
 
 ;; Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
@@ -1035,10 +1017,10 @@
                (movdqu-xm 12 6 32) (movdqu-xm 13 6 48)
                (pxor-xx 2 12) (pxor-xx 3 13)
                (movdqu-mx 2 32 2) (movdqu-mx 2 48 3)
-               ;; Seal hashes the ciphertext it wrote; open hashes the ciphertext it read.
+               ;; Seal hashes the ciphertext it wrote; open hashes the ciphertext it read (safe when src == dst).
                (cmp-ri 9 0)
                (jcc "e" (cat p "_bulk4_h"))
-               (movdqu-xm 0 6 0) (movdqu-xm 1 6 16) (movdqu-xm 2 6 32) (movdqu-xm 3 6 48)
+               (movdqa-xx 0 4) (movdqa-xx 1 5) (movdqa-xx 2 12) (movdqa-xx 3 13)
                (label (cat p "_bulk4_h"))))
          (a3 (xa-aead-ghash4 a2)))
     (xa-asm a3
@@ -1156,20 +1138,36 @@
       (pshufb-xx 11 6)
       (label (cat p "_j0_done")))))
 
-;; Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
-;; Leaves r8 = ctx.
+;; Emit GCM key-schedule + H-power setup with optional pre-expanded cache (ctx[88]=cache_ptr, ctx[96]=0 uncached /
+;; 1 MISS populate / 2 HIT reuse). Leaves r8 = ctx, xmm6 = bswap, xmm7 = poly, xmm8 = H^1', xmm9 = H^1'_k.
+(def- xa-aead-gcm-key-setup (acc nr p)
+  (let* ((a0 (xa-aead-load-xmm128
+               (xa-aead-load-xmm128 (xa-aead-store-u32s acc 0 304 '(1 0 0 0)) 6 0 256 '(202182159 134810123 67438087 66051))
+               7 0 256 '(0 3254779904 0 0)))
+         ;; Fast path on cache HIT (ctx[96] == 2): copy rk[0..nr] & H^1..4/H^1..4_k from cache, skip AES expand + H mul.
+         (a1 (xa-asm a0 (mov-rm 8 4 272) (mov-rm 0 8 96) (cmp-ri 0 2) (jcc "e" (cat p "_chit")) (mov-rm 7 8 0)))
+         (a2 (xa-aead-enc1 (xa-asm (xa-aead-expand-onto a1 nr) (pxor-xx 8 8)) 8 nr))
+         (a3 (xa-aead-vaes-setup (xa-asm (xa-aead-gcm-hpowers-onto (xa-aead-ghash-init-h (xa-asm a2 (pshufb-xx 8 6))))
+                                   (mov-rm 8 4 272)) nr p))
+         ;; On cache MISS (ctx[96] == 1), publish rk, H^1..4, and YMM H pairs or ZMM Q0..Q7 + Qk0..Qk7 into cache_ptr.
+         (a4 (xa-asm a3 (mov-rm 0 8 96) (cmp-ri 0 1) (jcc "ne" (cat p "_sj0")) (mov-rm 10 8 88)))
+         (a5 (xa-aead-gcm-copy16 (xa-aead-gcm-copy16 a4 10 64 4 0 (+ nr 1)) 10 320 4 320 8))
+         (a6 (xa-asm a5 (mov-rm 0 8 72) (test-ri 0 64) (jcc "ne" (cat p "_cmz"))
+               (and-ri 0 72) (cmp-ri 0 8) (jcc "ne" (cat p "_sj0"))))
+         (a7 (xa-asm (xa-aead-gcm-copy16 a6 10 1472 4 928 8) (jmp (cat p "_sj0")) (label (cat p "_cmz"))
+               (vzeroupper) (movdqu-mx 4 1536 6) (movdqu-mx 4 256 7)))
+         (a8 (xa-aead-gcm-zhpow-to (xa-aead-zst (xa-aead-zbcast a7 12 256) 4 1472 12) 10))
+         (a9 (xa-asm a8 (vzeroupper) (movdqu-xm 6 4 1536) (movdqu-xm 7 4 1472) (movdqu-xm 8 4 320) (movdqu-xm 9 4 384)
+               (jmp (cat p "_sj0")) (label (cat p "_chit")) (mov-rm 10 8 88)))
+         (a10 (xa-asm (xa-aead-gcm-copy16 (xa-aead-gcm-copy16 a9 4 0 10 64 (+ nr 1)) 4 320 10 320 8)
+                (movdqu-xm 8 10 320) (movdqu-xm 9 10 384)
+                (mov-rm 0 8 72) (and-ri 0 72) (cmp-ri 0 8) (jcc "ne" (cat p "_sj0")))))
+    (xa-asm (xa-aead-vaes-frame-tail (xa-aead-gcm-copy16 a10 4 928 10 1472 8) nr) (label (cat p "_sj0")))))
+
+;; Emit GCM setup for `nr` rounds: key schedule / cache load, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X,
+;; then GHASH AAD. Leaves r8 = ctx.
 (def- xa-aead-gcm-setup-onto (acc nr p)
-  (let* ((a1 (xa-aead-expand-onto acc nr))
-         ;; Materialize constants on stack: [rsp+304]=ctr1, xmm6=bswap_mask, xmm7=poly.
-         (a1b (xa-aead-store-u32s a1 0 304 '(1 0 0 0)))
-         (a1c (xa-aead-load-xmm128 a1b 6 0 256 '(202182159 134810123 67438087 66051)))
-         (a1d (xa-aead-load-xmm128 a1c 7 0 256 '(0 3254779904 0 0)))
-         ;; H = AES(K, 0), byte-swap into xmm8, then compute H1, H_mid and the stored powers H^1..H^4 (xmm10 = H^4').
-         (a3 (xa-aead-enc1 (xa-asm a1d (pxor-xx 8 8)) 8 nr))
-         (a4 (xa-aead-gcm-hpowers-onto (xa-aead-ghash-init-h (xa-asm a3 (pshufb-xx 8 6)))))
-         ;; Fill VAES H^5..H^8 frame while xmm10 holds H^4', then build J0 in xmm11 and E(K, J0) -> [rsp+240..255].
-         (a4b (xa-aead-vaes-setup (xa-asm a4 (mov-rm 8 4 272)) nr p))
-         (a5 (xa-asm (xa-aead-gcm-j0-onto a4b p) (movdqa-xx 0 11)))
+  (let* ((a5 (xa-asm (xa-aead-gcm-j0-onto (xa-aead-gcm-key-setup acc nr p) p) (movdqa-xx 0 11)))
          (a6 (xa-aead-enc1 a5 0 nr))
          (a7 (xa-asm a6
                (movdqu-mx 4 240 0)
@@ -1193,17 +1191,17 @@
                (jcc "e" (cat p "_aad_done")))))
     (xa-asm (xa-aead-ghash-partial a9 (cat p "_aad")) (label (cat p "_aad_done")) (mov-rm 8 4 272))))
 
-;; Zero the first 1312 bytes of the GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15
+;; Zero the first 1472 bytes of the GCM frame (round keys, H powers, Q/Qk, keystream and tag scratch) and xmm0..xmm15
 ;; before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
-;; zmm loop wiped zmm16..zmm31 and its frame slots).
+;; zmm loop wiped zmm16..zmm31).
 (def- xa-aead-gcm-wipe (acc)
-  (xa-aead-zero-xmms (xa-aead-wipe16 (xa-asm acc (pxor-xx 1 1)) 0 82) 0))
+  (xa-aead-zero-xmms (xa-aead-wipe16 (xa-asm acc (pxor-xx 1 1)) 0 92) 0))
 
-;; Zero the first 1312 frame bytes with 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
+;; Zero the first 1472 frame bytes with 23 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
 ;; (r8 = ctx), else run `xa-aead-gcm-wipe`; label prefix `p`.
 (def- xa-aead-gcm-wipe-any (acc p)
   (let ((a0 (xa-asm acc (mov-rm 9 8 72) (test-ri 9 64) (jcc "e" (cat p "_wsse")))))
-    (xa-asm (xa-aead-gcm-wipe (xa-asm (xa-aead-vzeroall (xa-aead-yst (xa-aead-zwipe-frame (xa-aead-zxor a0 0 0 0) 0 20) 4 1280 0))
+    (xa-asm (xa-aead-gcm-wipe (xa-asm (xa-aead-vzeroall (xa-aead-zwipe-frame (xa-aead-zxor a0 0 0 0) 0 23))
                                 (jmp (cat p "_wdone")) (label (cat p "_wsse"))))
       (label (cat p "_wdone")))))
 
@@ -1217,9 +1215,8 @@
 (def- xa-rt-aead-gcm-onto (acc nr name p)
   (let* ((a0 (xa-asm acc
                (label name)
-               (sub-ri 4 1920)
-               (mov-mr 4 272 7)
-               (mov-rm 7 7 0)))
+               (sub-ri 4 1600)
+               (mov-mr 4 272 7)))
          ;; Process plaintext/ciphertext in one pass: rsi=in_ptr, rdx=out_ptr, rcx=in_len, r9=is_decrypt.
          (a11 (xa-asm (xa-aead-gcm-setup-onto a0 nr p)
                 (mov-rm 8 4 272)
@@ -1269,7 +1266,7 @@
       (mov-ri 0 1)
       (label (cat p "_exit"))
       (mov-rm 8 4 272))))
-    (xa-asm (xa-aead-gcm-wipe-any a16 p) (add-ri 4 1920) (ret))))
+    (xa-asm (xa-aead-gcm-wipe-any a16 p) (add-ri 4 1600) (ret))))
 
 ;; Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds).
 (def- xa-rt-aead-gcm128-onto (acc)
@@ -2203,84 +2200,120 @@
     (xa-asm (xa-aead-vzeroall (xa-asm sk (label ".Lpm_done"))) (pop 3) (mov-ri 0 1) (ret))))
 
 ;; Emit an environment + CPUID capability probe at label lbl (local labels prefixed pfx): returns 1 (portable) when
-;; the 16-byte variable name with the four little-endian words envw is set to exactly "1", fail-val when AVX state
-;; (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, otherwise ok-val.
-(def- xa-rt-env-cpuid-probe-onto (acc lbl pfx envw ebx-mask fail-val ok-val)
-  (xa-asm acc
-    (label lbl)
-    (mov-rrip 8 "rt_cli_envp")
-    (cmp-ri 8 0)
-    (jcc "e" (cat pfx "cpuid"))
-    (sub-ri 4 24)
-    (mov-ri 0 (nth 0 envw)) (mov-mr32 4 0 0)
-    (mov-ri 0 (nth 1 envw)) (mov-mr32 4 4 0)
-    (mov-ri 0 (nth 2 envw)) (mov-mr32 4 8 0)
-    (mov-ri 0 (nth 3 envw)) (mov-mr32 4 12 0)
-    (label (cat pfx "env_lp"))
-    (mov-rm 9 8 0)
-    (cmp-ri 9 0)
-    (jcc "e" (cat pfx "env_none"))
-    (add-ri 8 8)
-    (mov-rr 10 4)
-    (mov-ri 11 16)
-    (label (cat pfx "env_cmp"))
-    (cmp-ri 11 0)
-    (jcc "e" (cat pfx "env_hit"))
-    (movzx-rm8 0 9 0)
-    (movzx-rm8 2 10 0)
-    (cmp-rr 0 2)
-    (jcc "ne" (cat pfx "env_lp"))
-    (add-ri 9 1)
-    (add-ri 10 1)
-    (sub-ri 11 1)
-    (jmp (cat pfx "env_cmp"))
-    (label (cat pfx "env_hit"))
-    (movzx-rm8 0 9 0)
-    (cmp-ri 0 49)
-    (jcc "ne" (cat pfx "env_lp"))
-    (movzx-rm8 0 9 1)
-    (cmp-ri 0 0)
-    (jcc "ne" (cat pfx "env_lp"))
-    (add-ri 4 24)
-    (mov-ri 0 1)
-    (ret)
-    (label (cat pfx "env_none"))
-    (add-ri 4 24)
-    (label (cat pfx "cpuid"))
-    (push 3)
-    (mov-ri 8 fail-val)
-    (mov-ri 0 1)
-    (xor-rr 1 1)
-    (cpuid)
-    (and-ri 1 402653184)
-    (cmp-ri 1 402653184)
-    (jcc "ne" (cat pfx "done"))
-    (xor-rr 1 1)
-    (xgetbv)
-    (and-ri 0 6)
-    (cmp-ri 0 6)
-    (jcc "ne" (cat pfx "done"))
-    (xor-rr 0 0)
-    (xor-rr 1 1)
-    (cpuid)
-    (cmp-ri 0 7)
-    (jcc "b" (cat pfx "done"))
-    (mov-ri 0 7)
-    (xor-rr 1 1)
-    (cpuid)
-    (and-ri 3 ebx-mask)
-    (cmp-ri 3 ebx-mask)
-    (jcc "ne" (cat pfx "done"))
-    (mov-ri 8 ok-val)
-    (label (cat pfx "done"))
-    (pop 3)
-    (mov-rr 0 8)
-    (ret)))
+;; the 16-byte variable name with the four little-endian words envw is set to "1", fail-val when AVX state
+;; (CPUID.1:ECX OSXSAVE + AVX, XCR0 bits 1-2) or any CPUID.7.0:EBX bit of ebx-mask is missing, ok-val otherwise,
+;; and upgrades to zval when zmask > 0, the env var is not "2", XCR0 has bits 1,2,5,6,7 (0xE6) and EBX has zmask.
+(def- xa-rt-env-cpuid-probe-onto (acc lbl pfx envw ebx-mask fail-val ok-val zmask zval)
+  (let* ((a0 (xa-asm acc
+               (label lbl)
+               (xor-rr 11 11)
+               (mov-rrip 8 "rt_cli_envp")
+               (cmp-ri 8 0)
+               (jcc "e" (cat pfx "cpuid"))
+               (sub-ri 4 24)
+               (mov-ri 0 (nth 0 envw)) (mov-mr32 4 0 0)
+               (mov-ri 0 (nth 1 envw)) (mov-mr32 4 4 0)
+               (mov-ri 0 (nth 2 envw)) (mov-mr32 4 8 0)
+               (mov-ri 0 (nth 3 envw)) (mov-mr32 4 12 0)
+               (label (cat pfx "env_lp"))
+               (mov-rm 9 8 0)
+               (cmp-ri 9 0)
+               (jcc "e" (cat pfx "env_none"))
+               (add-ri 8 8)
+               (mov-rr 10 4)
+               (mov-ri 11 16)
+               (label (cat pfx "env_cmp"))
+               (cmp-ri 11 0)
+               (jcc "e" (cat pfx "env_hit"))
+               (movzx-rm8 0 9 0)
+               (movzx-rm8 2 10 0)
+               (cmp-rr 0 2)
+               (jcc "ne" (cat pfx "env_lp"))
+               (add-ri 9 1)
+               (add-ri 10 1)
+               (sub-ri 11 1)
+               (jmp (cat pfx "env_cmp"))
+               (label (cat pfx "env_hit"))
+               (movzx-rm8 0 9 0)
+               (cmp-ri 0 49)
+               (jcc "ne" (if (> zmask 0) (cat pfx "env_c2") (cat pfx "env_lp")))
+               (movzx-rm8 0 9 1)
+               (cmp-ri 0 0)
+               (jcc "ne" (cat pfx "env_lp"))
+               (add-ri 4 24)
+               (mov-ri 0 1)
+               (ret)))
+         (a1 (if (> zmask 0)
+               (xa-asm a0
+                 (label (cat pfx "env_c2"))
+                 (cmp-ri 0 50)
+                 (jcc "ne" (cat pfx "env_lp"))
+                 (movzx-rm8 0 9 1)
+                 (cmp-ri 0 0)
+                 (jcc "ne" (cat pfx "env_lp"))
+                 (mov-ri 11 1)
+                 (jmp (cat pfx "env_done"))
+                 (label (cat pfx "env_none"))
+                 (xor-rr 11 11)
+                 (label (cat pfx "env_done"))
+                 (add-ri 4 24))
+               (xa-asm a0
+                 (label (cat pfx "env_none"))
+                 (add-ri 4 24))))
+         (a2 (xa-asm a1
+               (label (cat pfx "cpuid"))
+               (push 3)
+               (mov-ri 8 fail-val)
+               (mov-ri 0 1)
+               (xor-rr 1 1)
+               (cpuid)
+               (and-ri 1 402653184)
+               (cmp-ri 1 402653184)
+               (jcc "ne" (cat pfx "done"))
+               (xor-rr 1 1)
+               (xgetbv)
+               (mov-rr 10 0)
+               (and-ri 0 6)
+               (cmp-ri 0 6)
+               (jcc "ne" (cat pfx "done"))
+               (xor-rr 0 0)
+               (xor-rr 1 1)
+               (cpuid)
+               (cmp-ri 0 7)
+               (jcc "b" (cat pfx "done"))
+               (mov-ri 0 7)
+               (xor-rr 1 1)
+               (cpuid)
+               (mov-rr 9 3)
+               (and-ri 3 ebx-mask)
+               (cmp-ri 3 ebx-mask)
+               (jcc "ne" (cat pfx "done"))
+               (mov-ri 8 ok-val)))
+         (a3 (if (> zmask 0)
+               (xa-asm a2
+                 (test-rr 11 11)
+                 (jcc "ne" (cat pfx "done"))
+                 (and-ri 10 230)
+                 (cmp-ri 10 230)
+                 (jcc "ne" (cat pfx "done"))
+                 (mov-ri 0 zmask)
+                 (and-rr 9 0)
+                 (cmp-rr 9 0)
+                 (jcc "ne" (cat pfx "done"))
+                 (mov-ri 8 zval))
+               a2)))
+    (xa-asm a3
+      (label (cat pfx "done"))
+      (pop 3)
+      (mov-rr 0 8)
+      (ret))))
 
-;; Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when the environment has `ALIEN_NO_HW_PQC=1`,
-;; else bit 2 (scalar Keccak leaf) plus bit 1 when AVX2 (CPUID.7.0:EBX bit 5) is usable: 7 or 5.
+;; Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when `ALIEN_NO_HW_PQC=1`, else bit 2 (scalar
+;; Keccak leaf) plus bit 1 when AVX2 (EBX bit 5) is usable, plus bit 3 (AVX-512VL Keccak) when AVX512F+AVX512VL
+;; (EBX bits 16,31) and XCR0 0xE6 are usable and `ALIEN_NO_HW_PQC` is not "2": 15, 7 or 5.
 (def- xa-rt-pqc-probe-onto (acc)
-  (xa-rt-env-cpuid-probe-onto acc "rt_pqc_hw_probe" ".Lpqp_" '(1162431553 1330536270 1599555679 1027821904) 32 5 7))
+  (xa-rt-env-cpuid-probe-onto acc "rt_pqc_hw_probe" ".Lpqp_" '(1162431553 1330536270 1599555679 1027821904)
+    32 5 7 2147549184 15))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 8. Top-level emitter (pure instructions only; zero inline data in .text)
@@ -2303,6 +2336,10 @@
       (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_siv_open" rt-names)))
       (not (null (xa-sb-has-p "rt_b_secret_slot_aead_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_secret_slot_aead_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aead_seal_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_fbip_secret_slot_aead_seal_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_secret_slot_aead_open_into" rt-names)))
+      (not (null (xa-sb-has-p "rt_fbip_secret_slot_aead_open_into" rt-names)))
       (not (null (xa-sb-has-p "rt_b_secret_slot_aes128_ecb" rt-names)))
       (not (null (xa-sb-has-p "rt_b_secret_slot_hmac_into" rt-names)))
       (not (null (xa-sb-has-p "rt_b_secret_slot_hkdf_expand" rt-names)))
@@ -2676,7 +2713,7 @@
 ;; Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
 ;; and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
 (def- xa-rt-ecc-probe-onto (acc)
-  (xa-rt-env-cpuid-probe-onto acc "rt_ecc_hw_probe" ".Lecp_" '(1162431553 1330536270 1599555679 1027818309) 524576 1 3))
+  (xa-rt-env-cpuid-probe-onto acc "rt_ecc_hw_probe" ".Lecp_" '(1162431553 1330536270 1599555679 1027818309) 524576 1 3 0 0))
 
 ;; True when the field VM is present in the shaken runtime routine set `rt-names`.
 (def xa-rt-ecc-needed-p (rt-names)
@@ -2869,7 +2906,7 @@
 ;; Emit `rt_modexp_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_MOD=1`, else 3 when AVX2 (bit 5), BMI2 (bit 8)
 ;; and ADX (bit 19) of CPUID.7.0:EBX are present (with OSXSAVE + AVX state), else 1.
 (def- xa-rt-modexp-probe-onto (acc)
-  (xa-rt-env-cpuid-probe-onto acc "rt_modexp_hw_probe" ".Lmep_" '(1162431553 1330536270 1599555679 1027886925) 524576 1 3))
+  (xa-rt-env-cpuid-probe-onto acc "rt_modexp_hw_probe" ".Lmep_" '(1162431553 1330536270 1599555679 1027886925) 524576 1 3 0 0))
 
 ;; True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
 (def xa-rt-modexp-needed-p (rt-names)

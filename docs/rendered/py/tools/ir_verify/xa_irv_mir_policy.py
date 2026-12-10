@@ -1429,6 +1429,9 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_sys_getcwd") or
             al_equal(nm, "rt_b_self")):
             return 0
+        elif (al_equal(nm, "rt_b_secret_slot_aead_seal_into") or
+            al_equal(nm, "rt_b_secret_slot_aead_open_into")):
+            return 6
         elif (al_equal(nm, "rt_b_secret_slot_aead_seal") or al_equal(nm, "rt_b_secret_slot_aead_open")):
             return 5
         elif (al_equal(nm, "rt_b_sys_fd_write_bytes") or al_equal(nm, "rt_b_secret_slot_hkdf_expand")):

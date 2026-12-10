@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 61 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2889,6 +2889,74 @@ function xaAirRtW1fFbipU8VecSetU56Routine() {
   ];
 }
 
+/** Fast 128-byte-unrolled AVX2 non-overlapping byte copy for `u8-vec-copy` when `cnt >= 128` on AVX2 x86-64 hosts. */
+function xaAirRtW1fU8CopyAvxRoutine() {
+  return [
+    sym("routine"),
+    "rt_w1f_u8_copy_avx",
+    [[sym("d"), sym("i64")], [sym("s"), sym("i64")], [sym("n"), sym("i64")]],
+    sym("->"),
+    null,
+    [sym("attrs"), sym("noguard"), sym("noinline")],
+    [
+      sym("impl"),
+      [
+        sym("x86-64"),
+        [
+          sym("let"),
+          [
+            [sym("dp"), sym("ptr"), [sym("i64->ptr"), sym("d")]],
+            [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("s")]],
+            [sym("rem"), sym("i64"), sym("n")]
+          ],
+          [
+            sym("while"),
+            [sym("u>="), sym("rem"), 128n],
+            [
+              sym("let"),
+              [
+                [
+                  sym("v0"),
+                  [sym("vec"), sym("i32"), 8n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("sp"), 0n]
+                ],
+                [
+                  sym("v1"),
+                  [sym("vec"), sym("i32"), 8n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("sp"), 32n]
+                ],
+                [
+                  sym("v2"),
+                  [sym("vec"), sym("i32"), 8n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("sp"), 64n]
+                ],
+                [
+                  sym("v3"),
+                  [sym("vec"), sym("i32"), 8n],
+                  [sym("vload"), [sym("vec"), sym("i32"), 8n], sym("sp"), 96n]
+                ]
+              ],
+              [sym("vstore"), [sym("vec"), sym("i32"), 8n], sym("dp"), 0n, sym("v0")],
+              [sym("vstore"), [sym("vec"), sym("i32"), 8n], sym("dp"), 32n, sym("v1")],
+              [sym("vstore"), [sym("vec"), sym("i32"), 8n], sym("dp"), 64n, sym("v2")],
+              [sym("vstore"), [sym("vec"), sym("i32"), 8n], sym("dp"), 96n, sym("v3")]
+            ],
+            [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 128n]],
+            [sym("set!"), sym("sp"), [sym("ptr+"), sym("sp"), 128n]],
+            [sym("set!"), sym("rem"), [sym("-"), sym("rem"), 128n]]
+          ],
+          [sym("vzeroupper")],
+          [sym("if"), [sym(">"), sym("rem"), 0n], [sym("memcpy"), sym("dp"), sym("sp"), sym("rem")]]
+        ]
+      ],
+      [
+        sym("portable"),
+        [sym("memcpy"), [sym("i64->ptr"), sym("d")], [sym("i64->ptr"), sym("s")], sym("n")]
+      ]
+    ]
+  ];
+}
+
 /**
  * Checked overlap-safe memmove copy between u8-vecs: (u8-vec-copy dst dst-off src src-off count) -> u8-vec.
  * Empty span or self-identity offset returns dst; affine writable dst updates in place via rt_w1d_u8_move/memcpy.
@@ -2995,7 +3063,20 @@ function xaAirRtW1fU8CopyRoutine() {
               sym("if"),
               [sym("=="), [sym("val->i64"), sym("dst")], [sym("val->i64"), sym("src")]],
               [sym("call-void"), "rt_w1d_u8_move", sym("dp"), sym("sp"), sym("cnt")],
-              [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("sp")], sym("cnt")]
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym("u>="), sym("cnt"), 128n],
+                  [
+                    sym("!="),
+                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n],
+                    0n
+                  ]
+                ],
+                [sym("call-void"), "rt_w1f_u8_copy_avx", sym("dp"), sym("sp"), sym("cnt")],
+                [sym("memcpy"), [sym("i64->ptr"), sym("dp")], [sym("i64->ptr"), sym("sp")], sym("cnt")]
+              ]
             ],
             [sym("ret"), sym("dst")]
           ]
@@ -3412,6 +3493,7 @@ function xaAirRtW1fRoutines() {
     xaAirRtW1fFbipU8VecSetU32Routine(),
     xaAirRtW1fU8VecSetU56Routine(),
     xaAirRtW1fFbipU8VecSetU56Routine(),
+    xaAirRtW1fU8CopyAvxRoutine(),
     xaAirRtW1fU8CopyRoutine(),
     xaAirRtW1fU8VecCopyRoutine(),
     xaAirRtW1fFbipU8VecCopyRoutine(),

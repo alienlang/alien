@@ -546,6 +546,8 @@ func xaAirRtNogcExtP(_ fnm: Any?) -> Any? {
         fnm == "rt_pqc_hw_probe" ||
         fnm == "rt_keccak4x_hw" ||
         fnm == "rt_keccak1x_hw" ||
+        fnm == "rt_keccak1x_avx512" ||
+        fnm == "rt_keccak1x_absorb_avx512" ||
         fnm == "rt_pqmul_avx2" ||
         fnm == "rt_ntt_avx2" ||
         fnm == "rt_ecc_hw_probe" ||
@@ -599,36 +601,38 @@ func xaAirRtDefaultSigs() -> Any? {
     let m_23 = xaSbPut("rt_pqc_hw_probe", ["i64"], m_22)
     let m_24 = xaSbPut("rt_keccak4x_hw", ["i64"], m_23)
     let m_25 = xaSbPut("rt_keccak1x_hw", ["i64"], m_24)
-    let m_26 = xaSbPut("rt_pqmul_avx2", ["i64"], m_25)
-    let m_27 = xaSbPut("rt_ntt_avx2", ["i64"], m_26)
-    let m_28 = xaSbPut("rt_ecc_hw_probe", ["i64"], m_27)
-    let m_29 = xaSbPut("rt_fe25519_mul_hw", ["i64"], m_28)
-    let m_30 = xaSbPut("rt_fe25519_sq_hw", ["i64"], m_29)
-    let m_31 = xaSbPut("rt_p256_mont_mul_hw", ["i64"], m_30)
-    let m_32 = xaSbPut("rt_p256_mont_sq_hw", ["i64"], m_31)
-    let m_33 = xaSbPut("rt_fe25519_add_hw", ["i64"], m_32)
-    let m_34 = xaSbPut("rt_fe25519_sub_hw", ["i64"], m_33)
-    let m_35 = xaSbPut("rt_p256_add_hw", ["i64"], m_34)
-    let m_36 = xaSbPut("rt_p256_sub_hw", ["i64"], m_35)
-    let m_37 = xaSbPut("rt_p256_dbl_hw", ["i64"], m_36)
-    let m_38 = xaSbPut("rt_p256_madd_hw", ["i64"], m_37)
-    let m_39 = xaSbPut("rt_fe25519_ed_dbl_hw", ["i64"], m_38)
-    let m_40 = xaSbPut("rt_fe25519_ed_add_hw", ["i64"], m_39)
-    let m_41 = xaSbPut("rt_ecc_lookup_hw", ["i64"], m_40)
-    let m_42 = xaSbPut("rt_modexp_hw_probe", ["i64"], m_41)
-    let m_43 = xaSbPut("rt_mont_mul_hw", ["i64"], m_42)
-    let m_44 = xaSbPut("rt_mont_sqr_hw", ["i64"], m_43)
-    let m_45 = xaSbPut("rt_mont_gather_hw", ["i64"], m_44)
-    let m_46 = xaSbPut("rt_mont_rmodn_hw", ["i64"], m_45)
-    let m_47 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_46)
-    let m_48 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_47)
-    let m_49 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_48)
-    let m_50 = xaSbPut("rt_b_xa_try", ["val"], m_49)
-    let m_51 = xaSbPut("rt_unwind_return", nil, m_50)
-    let m_52 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_51)
-    let m_53 = xaSbPut("rt_restore_heap_regs", nil, m_52)
-    let m_54 = xaSbPut("xa_init_program", nil, m_53)
-    return m_54
+    let m_26 = xaSbPut("rt_keccak1x_avx512", ["i64"], m_25)
+    let m_27 = xaSbPut("rt_keccak1x_absorb_avx512", ["i64"], m_26)
+    let m_28 = xaSbPut("rt_pqmul_avx2", ["i64"], m_27)
+    let m_29 = xaSbPut("rt_ntt_avx2", ["i64"], m_28)
+    let m_30 = xaSbPut("rt_ecc_hw_probe", ["i64"], m_29)
+    let m_31 = xaSbPut("rt_fe25519_mul_hw", ["i64"], m_30)
+    let m_32 = xaSbPut("rt_fe25519_sq_hw", ["i64"], m_31)
+    let m_33 = xaSbPut("rt_p256_mont_mul_hw", ["i64"], m_32)
+    let m_34 = xaSbPut("rt_p256_mont_sq_hw", ["i64"], m_33)
+    let m_35 = xaSbPut("rt_fe25519_add_hw", ["i64"], m_34)
+    let m_36 = xaSbPut("rt_fe25519_sub_hw", ["i64"], m_35)
+    let m_37 = xaSbPut("rt_p256_add_hw", ["i64"], m_36)
+    let m_38 = xaSbPut("rt_p256_sub_hw", ["i64"], m_37)
+    let m_39 = xaSbPut("rt_p256_dbl_hw", ["i64"], m_38)
+    let m_40 = xaSbPut("rt_p256_madd_hw", ["i64"], m_39)
+    let m_41 = xaSbPut("rt_fe25519_ed_dbl_hw", ["i64"], m_40)
+    let m_42 = xaSbPut("rt_fe25519_ed_add_hw", ["i64"], m_41)
+    let m_43 = xaSbPut("rt_ecc_lookup_hw", ["i64"], m_42)
+    let m_44 = xaSbPut("rt_modexp_hw_probe", ["i64"], m_43)
+    let m_45 = xaSbPut("rt_mont_mul_hw", ["i64"], m_44)
+    let m_46 = xaSbPut("rt_mont_sqr_hw", ["i64"], m_45)
+    let m_47 = xaSbPut("rt_mont_gather_hw", ["i64"], m_46)
+    let m_48 = xaSbPut("rt_mont_rmodn_hw", ["i64"], m_47)
+    let m_49 = xaSbPut("rt_ffi_bmi2_probe", ["i64"], m_48)
+    let m_50 = xaSbPut("rt_ffi_leb128_dec_bmi2", ["val"], m_49)
+    let m_51 = xaSbPut("rt_ffi_leb128_enc_bmi2", ["val"], m_50)
+    let m_52 = xaSbPut("rt_b_xa_try", ["val"], m_51)
+    let m_53 = xaSbPut("rt_unwind_return", nil, m_52)
+    let m_54 = xaSbPut("rt_lib_run_init_on_tc", ["i64"], m_53)
+    let m_55 = xaSbPut("rt_restore_heap_regs", nil, m_54)
+    let m_56 = xaSbPut("xa_init_program", nil, m_55)
+    return m_56
 }
 
 /// Pre-scans module forms to collect every routine's declared return-type list before lowering calls.

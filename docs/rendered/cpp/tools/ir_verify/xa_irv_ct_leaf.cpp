@@ -1999,6 +1999,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         sexp("rt_sha512_blocks_hw", int64_t{2}, int64_t{0}),
         sexp("rt_sha512_blocks_avx512", int64_t{2}, int64_t{0}),
         sexp("rt_keccak1x_hw", int64_t{2}, int64_t{0}),
+        sexp("rt_keccak1x_avx512", int64_t{2}, int64_t{0}),
+        sexp("rt_keccak1x_absorb_avx512", int64_t{2}, int64_t{0}),
         sexp("rt_keccak4x_hw", int64_t{2}, int64_t{0}),
         sexp("rt_ntt_avx2", int64_t{2}, int64_t{4}),
         sexp("rt_pqmul_avx2", int64_t{2}, int64_t{2}),
@@ -2066,6 +2068,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
         "rt_sha512_blocks_hw",
         "rt_sha512_blocks_avx512",
         "rt_keccak1x_hw",
+        "rt_keccak1x_avx512",
+        "rt_keccak1x_absorb_avx512",
         "rt_keccak4x_hw",
         "rt_ntt_avx2",
         "rt_pqmul_avx2",
@@ -3101,6 +3105,27 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return xcl_x86_movs(code, p0, q, end, pf, rex, b);
   } else if ((b == int64_t{144}) && (bx == int64_t{0})) {
     return xcl_ins(n1, int64_t{14}, nullptr, nullptr, nullptr, int64_t{-1}, "nop");
+  } else if ((b == int64_t{46}) &&
+    (pf == int64_t{1}) &&
+    (rex == int64_t{0}) &&
+    (al_fx_add(q, int64_t{9}) <= end) &&
+    (al_at(code, al_fx_add(q, int64_t{1})) == int64_t{15}) &&
+    (al_at(code, al_fx_add(q, int64_t{2})) == int64_t{31}) &&
+    (al_at(code, al_fx_add(q, int64_t{3})) == int64_t{132}) &&
+    (al_at(code, al_fx_add(q, int64_t{4})) == int64_t{0}) &&
+    (al_at(code, al_fx_add(q, int64_t{5})) == int64_t{0}) &&
+    (al_at(code, al_fx_add(q, int64_t{6})) == int64_t{0}) &&
+    (al_at(code, al_fx_add(q, int64_t{7})) == int64_t{0}) &&
+    (al_at(code, al_fx_add(q, int64_t{8})) == int64_t{0})) {
+    return xcl_ins(
+      al_fx_add(n1, int64_t{8}),
+      int64_t{14},
+      nullptr,
+      nullptr,
+      nullptr,
+      int64_t{-1},
+      "nop"
+    );
   } else if (b == int64_t{168}) {
     if (al_fx_add(q, int64_t{1}) >= end) {
       return xcl_bad(int64_t{0}, "truncated");
@@ -3210,7 +3235,22 @@ inline std::string al_read_file(const std::string&) { return {}; }
   } else {
     const auto b = al_at(code, q);
     const auto n1 = al_fx_add(al_fx_sub(q, p0), int64_t{1});
-    if (b == int64_t{56}) {
+    if (b == int64_t{31}) {
+      const auto mr = xcl_modrm(code, al_fx_add(q, int64_t{1}), end, rex);
+      if (al_is_null(mr) || (!((al_at_c<2>(mr) & int64_t{7}) == int64_t{0}))) {
+        return xcl_bad(n1, "unmodeled 0x0f 0x1f");
+      } else {
+        return xcl_ins(
+          al_fx_add(n1, al_at_c<0>(mr)),
+          int64_t{14},
+          nullptr,
+          nullptr,
+          nullptr,
+          int64_t{-1},
+          "nop"
+        );
+      }
+    } else if (b == int64_t{56}) {
       return xcl_x86_0f38(code, p0, al_fx_add(q, int64_t{1}), end, pf, rex);
     } else if (b == int64_t{58}) {
       return xcl_x86_0f3a(code, p0, al_fx_add(q, int64_t{1}), end, pf, rex);
@@ -4186,11 +4226,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+/// EVEX operand form of (map, pp, opcode, w) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
 /// size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
-/// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
-[[nodiscard]] std::pair<int64_t, int64_t> xcl_evex_form(int64_t mm, int64_t pp, int64_t o, int64_t ll) {
+/// 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size, and W-sensitive T1S forms validate W.
+[[nodiscard]] std::pair<int64_t, int64_t> xcl_evex_form(int64_t mm, int64_t pp, int64_t o, int64_t ll, int64_t w) {
   const auto fv = al_shl(int64_t{16}, ll);
+  const auto w1 = (!(w == int64_t{0}));
   if ((mm == int64_t{1}) && (pp == int64_t{1})) {
     if (al_truthy(al_member(o, sexp(
       int64_t{239},
@@ -4214,20 +4255,41 @@ inline std::string al_read_file(const std::string&) { return {}; }
       return std::pair<int64_t, int64_t>{int64_t{3}, fv};
     } else if (o == int64_t{127}) {
       return std::pair<int64_t, int64_t>{int64_t{4}, fv};
+    } else if ((o == int64_t{214}) && (ll == int64_t{0}) && al_truthy(w1)) {
+      return std::pair<int64_t, int64_t>{int64_t{4}, int64_t{8}};
+    } else if ((o == int64_t{110}) && (ll == int64_t{0})) {
+      return std::pair<int64_t, int64_t>{int64_t{9}, (al_truthy(w1) ? int64_t{8} : int64_t{4})};
+    } else if ((o == int64_t{126}) && (ll == int64_t{0})) {
+      return std::pair<int64_t, int64_t>{int64_t{10}, (al_truthy(w1) ? int64_t{8} : int64_t{4})};
     } else {
       return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
     }
   } else if ((mm == int64_t{1}) && (pp == int64_t{2})) {
     if (o == int64_t{111}) {
       return std::pair<int64_t, int64_t>{int64_t{2}, fv};
+    } else if ((o == int64_t{126}) && (ll == int64_t{0}) && al_truthy(w1)) {
+      return std::pair<int64_t, int64_t>{int64_t{2}, int64_t{8}};
     } else if (o == int64_t{127}) {
       return std::pair<int64_t, int64_t>{int64_t{4}, fv};
     } else {
       return std::pair<int64_t, int64_t>{int64_t{0}, int64_t{0}};
     }
   } else if ((mm == int64_t{2}) && (pp == int64_t{1})) {
-    if (al_truthy(al_member(o, sexp(int64_t{0}, int64_t{220}, int64_t{221}, int64_t{222}, int64_t{223}, int64_t{64})))) {
+    if (al_truthy(al_member(o, sexp(
+      int64_t{0},
+      int64_t{220},
+      int64_t{221},
+      int64_t{222},
+      int64_t{223},
+      int64_t{64},
+      int64_t{180},
+      int64_t{181}
+    )))) {
       return std::pair<int64_t, int64_t>{int64_t{1}, fv};
+    } else if ((o == int64_t{88}) && (!al_truthy(w1))) {
+      return std::pair<int64_t, int64_t>{int64_t{2}, int64_t{4}};
+    } else if ((o == int64_t{89}) && al_truthy(w1)) {
+      return std::pair<int64_t, int64_t>{int64_t{2}, int64_t{8}};
     } else if ((o == int64_t{90}) && (ll > int64_t{0})) {
       return std::pair<int64_t, int64_t>{int64_t{2}, int64_t{16}};
     } else {
@@ -4252,26 +4314,29 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
-/// memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
-/// destination.
+/// EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X (rejecting EVEX.X == 0
+/// on GPR rm forms 9/10), scale a disp8 by the memory operand size, build through `xcl-vex-build`, then set the exact
+/// memory width; vpternlog and vpmadd52 also read their destination.
 [[nodiscard]] AlVal xcl_evex_op(std::string code, int64_t p0, int64_t q, int64_t end, int64_t rx, int64_t mm, int64_t pp, int64_t ll, int64_t v, int64_t e0) {
   const auto o = al_at(code, q);
   const auto n1 = al_fx_add(al_fx_sub(q, p0), int64_t{1});
-  const auto fs = xcl_evex_form(mm, pp, o, ll);
+  const auto fs = xcl_evex_form(mm, pp, o, ll, (al_shr(rx, int64_t{3}) & int64_t{1}));
   const auto f = al_head(fs);
   const auto nm = al_tail(fs);
   const auto mr0 = xcl_modrm(code, al_fx_add(q, int64_t{1}), end, rx);
   if ((f == int64_t{0}) ||
     al_is_null(mr0) ||
-    ((mm == int64_t{2}) && (o == int64_t{90}) && (al_at_c<1>(mr0) == int64_t{3}))) {
+    ((mm == int64_t{2}) && (o == int64_t{90}) && (al_at_c<1>(mr0) == int64_t{3})) ||
+    (((f == int64_t{9}) || (f == int64_t{10})) &&
+      (al_at_c<1>(mr0) == int64_t{3}) &&
+      ((e0 & int64_t{64}) == int64_t{0}))) {
     return xcl_bad(n1, al_cat("unmodeled EVEX opcode map ", al_str(mm), " 0x", xcl_hex(o)));
   } else {
     const auto r3 = (al_at_c<1>(mr0) == int64_t{3});
     const auto m0 = al_at_c<4>(mr0);
     const auto l = ((ll > int64_t{0}) ? int64_t{1} : int64_t{0});
     const auto g = (al_at_c<2>(mr0) | (((e0 & int64_t{16}) == int64_t{0}) ? int64_t{16} : int64_t{0}));
-    const auto e = al_if(al_truthy(r3), [&]() { return (al_at_c<3>(mr0) | (((e0 & int64_t{64}) == int64_t{0}) ? int64_t{16} : int64_t{0})); }, [&]() { return al_at_c<3>(mr0); });
+    const auto e = al_if((al_truthy(r3) && (!((f == int64_t{9}) || (f == int64_t{10})))), [&]() { return (al_at_c<3>(mr0) | (((e0 & int64_t{64}) == int64_t{0}) ? int64_t{16} : int64_t{0})); }, [&]() { return al_at_c<3>(mr0); });
     const auto mem = al_if(((!al_truthy(r3)) && (al_at_c<1>(mr0) == int64_t{1})), [&]() { return al_vec_set(m0, int64_t{2}, al_fx_mul(al_at_c<2>(m0), nm)); }, [&]() { return m0; });
     const auto isz = (((mm == int64_t{3}) || ((mm == int64_t{1}) && (o >= int64_t{112}) && (o <= int64_t{115}))) ? int64_t{1} : int64_t{0});
     const auto n = al_fx_add(n1, al_fx_add(al_at_c<0>(mr0), isz));
@@ -4290,7 +4355,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       );
       const auto im = al_at_c<4>(ins);
       const auto ins1 = al_if(al_is_null(im), [&]() { return ins; }, [&]() { return al_vec_set(ins, int64_t{4}, xcl_memw(im, nm, al_at_c<4>(im))); });
-      if ((mm == int64_t{3}) && (o == int64_t{37})) {
+      if (((mm == int64_t{3}) && (o == int64_t{37})) ||
+        ((mm == int64_t{2}) && ((o == int64_t{180}) || (o == int64_t{181})))) {
         return al_vec_set(ins1, int64_t{3}, xav_append_fast(xcl_vk(g, l), al_at_c<3>(ins1)));
       } else {
         return ins1;

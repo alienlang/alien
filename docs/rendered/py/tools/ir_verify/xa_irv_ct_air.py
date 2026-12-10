@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 229 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1112,6 +1112,12 @@ def xct_rt_kind(name: str):
         al_equal(name, "rt_b_bytes_chacha20_poly1305_open") or
         al_equal(name, "rt_b_bytes_aes256_gcm_siv_open")):
         return "aead-open"
+    elif (al_equal(name, "rt_b_secret_slot_aead_seal_into") or
+        al_equal(name, "rt_fbip_secret_slot_aead_seal_into")):
+        return "sslot-seal-into"
+    elif (al_equal(name, "rt_b_secret_slot_aead_open_into") or
+        al_equal(name, "rt_fbip_secret_slot_aead_open_into")):
+        return "sslot-open-into"
     elif al_equal(name, "rt_b_bytes_modexp_ct"):
         return "modexp"
     elif al_equal(name, "rt_b_strbuf_new"):
@@ -1208,6 +1214,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_blake2b(c, name, args, site, where)
     elif (al_equal(kind, "aead-ecb") or al_equal(kind, "aead-seal") or al_equal(kind, "aead-open")):
         return xct_rt_aead(c, kind, name, args, site, where)
+    elif (al_equal(kind, "sslot-seal-into") or al_equal(kind, "sslot-open-into")):
+        return xct_rt_sslot_aead_into(c, al_equal(kind, "sslot-open-into"), name, args, site, where)
     elif al_equal(kind, "modexp"):
         return xct_rt_modexp(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
@@ -1501,6 +1509,38 @@ def xct_rt_aead(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str, 
         else xct_with_ln(xct_ptr_av(site, "str"), ln)
     )
     return (c3, ret)
+
+# CT summary of `secret-slot-aead-{seal,open}-into` (`rt_b_` copy, `rt_fbip_` in place): dst/src/nonce/aad pointers,
+# alg, handle, lengths and src-len must all be public; secret SecretSlot key + src/aad/nonce content taint dst bytes
+# (with `open-into` returning a declassified `u8-vec | nil` verdict while keeping plaintext bytes secret-tainted).
+def xct_rt_sslot_aead_into(c: XaiCfgMap, opn: bool, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    a3 = xct_arg(args, 3)
+    a4 = xct_arg(args, 4)
+    a5 = xct_arg(args, 5)
+    a6 = xct_arg(args, 6)
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("dst pointer passed to " + name), where), a1, ("alg passed to " + name), where), a2, ("secret-slot handle passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, ("nonce pointer passed to " + name), where), a4, ("aad pointer passed to " + name), where), a5, ("src pointer passed to " + name), where), a6, ("src-len passed to " + name), where)
+    dids = xct_base_ids(a0)
+    ids = append(dids, append(xct_base_ids(a3), append(xct_base_ids(a4), xct_base_ids(a5))))
+    fb = xav_str_starts_with_p(name, "rt_fbip_")
+    ms, mfx = xct_rg_read_meta(c2, ids)
+    c3 = (xct_viol(c2, (where + ": secret length passed to " + name)) if al_truthy(ms) else c2)
+    c4 = (xct_rg_write_loop(c3, dids, 16, True, None) if al_truthy(fb) else c3)
+    c5 = xct_rg_put(c4, site, None, True, None, "obj")
+    rs = (
+        xct_rs_union(map_put({}, site, True), xct_mem_rs(a0))
+        if al_truthy(fb)
+        else map_put({}, site, True)
+    )
+    ret = (
+        xct_with_po(xct_mk(None, 0, 0, None, None, rs, None), 5)
+        if al_truthy(opn)
+        else xct_with_rs(xct_ptr_av(site, "obj"), rs, None)
+    )
+    return (c5, ret)
 
 # CT summary of `bytes-modexp-ct`: all three string pointers (`base`, `exp`, `mod`) and their lengths must be public
 # (lengths fix the limb count, fixed-window iterations, and allocation); Montgomery exponentiation with constant-time

@@ -123,6 +123,8 @@
     (xa-sb-put "rt_pqc_hw_probe" (list "rt_pqc_hw_probe" nil 1))
     (xa-sb-put "rt_keccak4x_hw" (list "rt_keccak4x_hw" nil 2))
     (xa-sb-put "rt_keccak1x_hw" (list "rt_keccak1x_hw" nil 2))
+    (xa-sb-put "rt_keccak1x_avx512" (list "rt_keccak1x_avx512" nil 2))
+    (xa-sb-put "rt_keccak1x_absorb_avx512" (list "rt_keccak1x_absorb_avx512" nil 5))
     (xa-sb-put "rt_pqmul_avx2" (list "rt_pqmul_avx2" nil 6))
     (xa-sb-put "rt_ntt_avx2" (list "rt_ntt_avx2" nil 4))
     (xa-sb-put "rt_ecc_hw_probe" (list "rt_ecc_hw_probe" nil 1))
@@ -407,6 +409,7 @@
         ("bytes_aes128_gcm_seal_iv" 4) ("bytes_aes128_gcm_open_iv" 4)
         ("bytes_aes256_gcm_seal_iv" 4) ("bytes_aes256_gcm_open_iv" 4)
         ("bytes_chacha20_poly1305_seal" 4) ("bytes_chacha20_poly1305_open" 4)
+        ("secret_slot_aead_seal_into" 7) ("secret_slot_aead_open_into" 7)
         ("bytes_sha512" 1) ("bytes_sha384" 1) ("bytes_sha1" 1) ("bytes_hmac_sha1" 2) ("bytes_hmac_sha256_init" 1) ("bytes_hmac_sha256_mac" 2) ("bytes_blake2b" 3) ("bytes_blake2b_param" 5) ("bytes_modexp_ct" 3) ("bytes_keccak_f1600" 1) ("bytes_keccak_absorb" 3) ("bytes_keccak_sponge" 4) ("i64_vec_ntt" 4)
         ("bytes_keccak_f1600_4x" 1) ("bytes_keccak_xof4x" 4) ("i64_vec_pqmul" 4) ("i64_vec_ecc" 4)
         ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1) ("i64_popcnt" 1) ("i64_ctz" 1) ("i64_clz" 1)
@@ -2128,7 +2131,8 @@
                        "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
                        "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
                        "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
-                       "rt_pqc_hw_probe" "rt_keccak4x_hw" "rt_keccak1x_hw" "rt_ntt_avx2"
+                       "rt_pqc_hw_probe" "rt_keccak4x_hw" "rt_keccak1x_hw"
+                       "rt_keccak1x_avx512" "rt_keccak1x_absorb_avx512" "rt_ntt_avx2"
                        "rt_pqmul_avx2" "rt_ecc_hw_probe" "rt_fe25519_mul_hw" "rt_fe25519_sq_hw"
                        "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
                        "rt_p256_add_hw" "rt_p256_sub_hw" "rt_p256_dbl_hw" "rt_p256_madd_hw"

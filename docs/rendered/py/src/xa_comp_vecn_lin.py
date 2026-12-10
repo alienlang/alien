@@ -968,7 +968,9 @@ def xa_vlin_sv_set_subtag(rtn):
         al_equal(rtn, "rt_b_u8_vec_copy") or
         al_equal(rtn, "rt_fbip_u8_vec_copy") or
         al_equal(rtn, "rt_b_u8_vec_fill") or
-        al_equal(rtn, "rt_fbip_u8_vec_fill")):
+        al_equal(rtn, "rt_fbip_u8_vec_fill") or
+        al_equal(rtn, "rt_b_secret_slot_aead_seal_into") or
+        al_equal(rtn, "rt_fbip_secret_slot_aead_seal_into")):
         return 248
     elif (al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
         return 104

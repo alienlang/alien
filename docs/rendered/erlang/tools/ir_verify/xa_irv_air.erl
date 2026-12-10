@@ -2128,6 +2128,8 @@ xav_air_builtin_clo_names() ->
         "u8-vec-set-u16",
         "u8-vec-set-u32",
         "u8-vec-set-u56",
+        "secret-slot-aead-seal-into",
+        "secret-slot-aead-open-into",
         "u8-vec-u16-at",
         "u8-vec-u32-at",
         "u8-vec-u56-at",

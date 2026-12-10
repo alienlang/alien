@@ -901,6 +901,9 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
         0
     } else if ((argc == 5) && (hn == "u8-vec-copy")) {
         0
+    } else if ((argc == 7) &&
+        al_truthy(&(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into")))) {
+        0
     } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
         6
     } else if ((argc == 6) && al_truthy(&(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
@@ -946,7 +949,13 @@ pub fn xa_uq_drop_borrow_nm(bs: Val, nm: Val, acc: Val) -> Val {
 /// reads every source byte before the call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
 pub fn xa_uq_ro_upd_borrows(hn: Val, ro: Val, targ: Val, env: Val) -> Val {
     let bs = xa_uq_collect_ro_borrows(ro, env, None);
-    if (al_truthy(&(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-copy"))) &&
+    if (al_truthy(&(xa_str_in(
+            hn,
+            "u8-vec-blit-2d",
+            "u8-vec-copy",
+            "secret-slot-aead-seal-into",
+            "secret-slot-aead-open-into"
+        ))) &&
         symbolp(targ) &&
         (!targ.is_none())) {
         xa_uq_drop_borrow_nm(bs, targ.to_string(), None)

@@ -566,6 +566,7 @@
     ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
     ((and (fx= argc 8) (equal bn "u8-vec-blit-2d")) 0)
     ((and (fx= argc 5) (equal bn "u8-vec-copy")) 0)
+    ((and (fx= argc 7) (or (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into"))) 0)
     ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
     ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
     ((or (and (fx= argc 4) (equal bn "f64-beam-reset"))
@@ -587,7 +588,8 @@
 (def xa-air-l-ro-upd-base (bn)
   (cond
     ((equal bn "f32-vec-rng-select") "i32-vec")
-    ((or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-copy")) "u8-vec")
+    ((or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-copy")
+         (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into")) "u8-vec")
     ((or (equal bn "i64-vec-ntt")
        (equal bn "i64-vec-pqmul")
        (equal bn "i64-vec-ecc"))

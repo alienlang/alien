@@ -445,6 +445,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list(int64_t{5}, "rt_b_secret_slot_aead_seal", "rt_clo_secret_slot_aead_seal");
   } else if (al_equal(name, "secret-slot-aead-open")) {
     return al_list(int64_t{5}, "rt_b_secret_slot_aead_open", "rt_clo_secret_slot_aead_open");
+  } else if (al_equal(name, "secret-slot-aead-seal-into")) {
+    return al_list(
+      int64_t{7},
+      "rt_b_secret_slot_aead_seal_into",
+      "rt_clo_secret_slot_aead_seal_into"
+    );
+  } else if (al_equal(name, "secret-slot-aead-open-into")) {
+    return al_list(
+      int64_t{7},
+      "rt_b_secret_slot_aead_open_into",
+      "rt_clo_secret_slot_aead_open_into"
+    );
   } else if (al_equal(name, "secret-slot-hmac-into")) {
     return al_list(int64_t{3}, "rt_b_secret_slot_hmac_into", "rt_clo_secret_slot_hmac_into");
   } else if (al_equal(name, "secret-slot-hkdf-expand")) {
@@ -677,6 +689,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return int64_t{1};
   } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "secret-slot-aead-seal")) {
     return "str";
+  } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "secret-slot-aead-seal-into")) {
+    return "u8-vec";
+  } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "secret-slot-aead-open-into")) {
+    return "opt:u8-vec";
   } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "secret-slot-hmac-into")) {
     return int64_t{1};
   } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "secret-slot-hkdf-expand")) {
@@ -759,6 +775,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return int64_t{1};
     } else {
       return "str";
+    }
+  } else if (al_equal(argc, int64_t{7}) &&
+    al_truthy(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))) {
+    if (al_equal(idx, int64_t{0}) || al_equal(idx, int64_t{5})) {
+      return "u8-vec";
+    } else if (al_equal(idx, int64_t{3}) || al_equal(idx, int64_t{4})) {
+      return "str";
+    } else {
+      return int64_t{1};
     }
   } else if (al_equal(argc, int64_t{3}) &&
     al_truthy(xa_str_in(hn, "secret-slot-hmac-into", "secret-slot-hkdf-iv12"))) {
@@ -945,7 +970,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_u8_vec_copy",
     "rt_fbip_u8_vec_copy",
     "rt_b_u8_vec_fill",
-    "rt_fbip_u8_vec_fill"
+    "rt_fbip_u8_vec_fill",
+    "rt_b_secret_slot_aead_seal_into",
+    "rt_fbip_secret_slot_aead_seal_into"
   ))) {
     return "u8-vec";
   } else if (al_truthy(xa_word_strbuf_rt_p(rtn))) {
@@ -1079,7 +1106,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                       "rt_b_secret_slot_ct_eq"
                     ),
                     [&]() -> AlVal {
-                      return (al_equal(rtn, "rt_keccak4x_hw") || al_equal(rtn, "rt_keccak1x_hw"));
+                      return (al_equal(rtn, "rt_keccak4x_hw") ||
+                        al_equal(rtn, "rt_keccak1x_hw") ||
+                        al_equal(rtn, "rt_keccak1x_avx512"));
                     }
                   );
                 }
@@ -1187,7 +1216,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_secret_slot_aead_open",
     "rt_b_u8_vec_copy",
     "rt_fbip_u8_vec_copy",
-    "rt_b_u8_vec_eq_range"
+    "rt_b_u8_vec_eq_range",
+    "rt_keccak1x_absorb_avx512"
   );
 }
 

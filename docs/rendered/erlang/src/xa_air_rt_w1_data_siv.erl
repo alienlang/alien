@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 9 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 12 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_w1d_siv_data/0, xa_air_rt_w1d_simd_x64_stubs/0, xa_air_rt_w1d_siv_routines/0]).
 
@@ -9,7 +9,48 @@ xa_air_rt_w1d_siv_data() ->
             data,
             "rt_d_sslot_hdr",
             "raw",
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            [
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0
+            ]
         ],
         [
             data,
@@ -845,8 +886,8 @@ xa_air_rt_w1d_sslot_builtins() ->
                             progn,
                             ['call-void', "rt_w1d_sslot_lock"],
                             [
-                                'let',
-                                [[tbl, i64, [load, i64, ['i64->ptr', [call, "rt_w1d_sslot_hdr"]], 8]]],
+                                'let*',
+                                [[hdr, ptr, ['i64->ptr', [call, "rt_w1d_sslot_hdr"]]], [tbl, i64, [load, i64, hdr, 8]]],
                                 [
                                     'if',
                                     ['!=', tbl, 0],
@@ -866,6 +907,41 @@ xa_air_rt_w1d_sslot_builtins() ->
                                             ]
                                         ]
                                     ]
+                                ],
+                                [
+                                    'let',
+                                    [[ctbl, i64, [load, i64, hdr, 32]]],
+                                    [
+                                        'if',
+                                        ['!=', ctbl, 0],
+                                        [
+                                            'let',
+                                            [[k, i64, 0]],
+                                            [
+                                                while,
+                                                ['<', k, 4],
+                                                [
+                                                    'let',
+                                                    [[ep, ptr, ['i64->ptr', ['+', ctbl, [shl, ['and', ['+', h, k], 31], 11]]]]],
+                                                    [
+                                                        'if',
+                                                        ['==', [load, i64, ep, 0], h],
+                                                        [
+                                                            progn,
+                                                            ['store-rel', i64, ep, 0, 0],
+                                                            ['store-rel', i64, ep, 16, 0],
+                                                            [
+                                                                'if',
+                                                                ['==', [load, i64, ep, 32], 0],
+                                                                [progn, ['call-void', "rt_w1d_aead_zero_buf", ep, 2048], [fence]]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ],
+                                                ['set!', k, ['+', k, 1]]
+                                            ]
+                                        ]
+                                    ]
                                 ]
                             ],
                             ['call-void', "rt_w1d_sslot_unlock"]
@@ -877,9 +953,351 @@ xa_air_rt_w1d_sslot_builtins() ->
         ]
     ].
 
+%% Pre-expanded MADV_DONTDUMP | MADV_WIPEONFORK AES-GCM cache (32 x 2048 B = 64 KiB) + exact byte-length DSE-immune wipe.
+% local
+xa_air_rt_w1d_sslot_gcm_cache() ->
+    [
+        [
+            routine,
+            "rt_w1d_sslot_gcm_has_cache",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [impl, ['x86-64-linux', [ret, 1]], [portable, [ret, 0]]]
+        ],
+        [
+            routine,
+            "rt_w1d_sslot_zero_bytes",
+            [[p, ptr], [n, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[n8, i64, ['and', n, -8]], [base, i64, ['ptr->i64', p]]],
+                ['if', ['>', n8, 0], ['call-void', "rt_w1d_aead_zero_buf", p, n8]],
+                [
+                    'let',
+                    [[i, i64, n8]],
+                    [
+                        while,
+                        ['<', i, n],
+                        ['store-rel', i8, ['i64->ptr', ['+', base, i]], 0, [trunc, i8, 0]],
+                        ['set!', i, ['+', i, 1]]
+                    ]
+                ],
+                [fence]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_sslot_gcm_table",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[hdr, ptr, ['i64->ptr', [call, "rt_w1d_sslot_hdr"]]], [ctbl, i64, [load, i64, hdr, 32]]],
+                ['if', ['!=', ctbl, 0], [ret, ctbl]],
+                [
+                    'let',
+                    [[m, i64, [call, "rt_pal_mmap_anon", 65536]]],
+                    ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
+                    [call, "rt_pal_madvise", m, 65536, 16],
+                    [call, "rt_pal_madvise", m, 65536, 18],
+                    [store, i64, hdr, 32, m],
+                    [ret, m]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_sslot_gcm_acquire",
+            [[h, i64], [alg, i64], [fl, i64], [kbuf, ptr], [info, ptr]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [store, i64, info, 0, 0],
+            [store, i64, info, 8, 0],
+            ['if', ['<=', h, 0], [ret, -1]],
+            [
+                'let',
+                [
+                    [idx, i64, ['and', h, 4095]],
+                    [gen, i64, [shr, h, 12]],
+                    [wantk, i64, ['if', ['==', alg, 1], 16, 32]],
+                    [ok, i64, -1]
+                ],
+                ['if', ['or', ['>=', idx, 4096], ['<=', gen, 0]], [ret, -1]],
+                ['call-void', "rt_w1d_sslot_lock"],
+                [
+                    'let*',
+                    [[hdr, ptr, ['i64->ptr', [call, "rt_w1d_sslot_hdr"]]], [tbl, i64, [load, i64, hdr, 8]]],
+                    [
+                        'if',
+                        ['!=', tbl, 0],
+                        [
+                            'let',
+                            [[sp, ptr, ['i64->ptr', ['+', tbl, [shl, idx, 7]]]]],
+                            [
+                                'if',
+                                ['and', ['==', [load, i64, sp, 0], gen], ['==', [load, i64, sp, 8], wantk]],
+                                [
+                                    progn,
+                                    ['set!', ok, wantk],
+                                    [
+                                        'let',
+                                        [[handled, i64, 0]],
+                                        [
+                                            'if',
+                                            ['and', ['!=', [call, "rt_w1d_sslot_gcm_has_cache"], 0], ['!=', ['and', fl, 2], 0]],
+                                            [
+                                                'let',
+                                                [[ctbl, i64, [call, "rt_w1d_sslot_gcm_table"]]],
+                                                [
+                                                    'if',
+                                                    ['!=', ctbl, 0],
+                                                    [
+                                                        'let',
+                                                        [[k, i64, 0], [free_ep, i64, 0], [evict_ep, i64, 0]],
+                                                        [
+                                                            while,
+                                                            ['<', k, 4],
+                                                            [
+                                                                'let*',
+                                                                [
+                                                                    [ep, i64, ['+', ctbl, [shl, ['and', ['+', h, k], 31], 11]]],
+                                                                    [e, ptr, ['i64->ptr', ep]],
+                                                                    [eh, i64, [load, i64, e, 0]]
+                                                                ],
+                                                                [
+                                                                    'if',
+                                                                    ['and', ['==', eh, h], ['==', [load, i64, e, 8], alg], ['==', [load, i64, e, 24], fl]],
+                                                                    [
+                                                                        'let',
+                                                                        [[st, i64, [load, i64, e, 16]]],
+                                                                        [
+                                                                            'if',
+                                                                            ['==', st, 2],
+                                                                            [
+                                                                                progn,
+                                                                                [store, i64, e, 32, ['+', [load, i64, e, 32], 1]],
+                                                                                [store, i64, info, 0, ep],
+                                                                                [store, i64, info, 8, 2],
+                                                                                ['set!', handled, 1],
+                                                                                ['set!', k, 4]
+                                                                            ],
+                                                                            ['if', ['==', st, 1], [progn, ['set!', handled, 2], ['set!', k, 4]]]
+                                                                        ]
+                                                                    ],
+                                                                    [
+                                                                        'if',
+                                                                        ['==', [load, i64, e, 32], 0],
+                                                                        [
+                                                                            'if',
+                                                                            ['and', ['==', eh, 0], ['==', free_ep, 0]],
+                                                                            ['set!', free_ep, ep],
+                                                                            ['if', ['==', evict_ep, 0], ['set!', evict_ep, ep]]
+                                                                        ]
+                                                                    ]
+                                                                ]
+                                                            ],
+                                                            ['set!', k, ['+', k, 1]]
+                                                        ],
+                                                        [
+                                                            'if',
+                                                            ['==', handled, 0],
+                                                            [
+                                                                'let',
+                                                                [[tgt, i64, ['if', ['!=', free_ep, 0], free_ep, evict_ep]]],
+                                                                [
+                                                                    'if',
+                                                                    ['!=', tgt, 0],
+                                                                    [
+                                                                        'let',
+                                                                        [[te, ptr, ['i64->ptr', tgt]]],
+                                                                        [
+                                                                            'if',
+                                                                            ['!=', [load, i64, te, 16], 0],
+                                                                            ['call-void', "rt_w1d_aead_zero_buf", ['ptr+', te, 64], 1984]
+                                                                        ],
+                                                                        [store, i64, te, 0, h],
+                                                                        [store, i64, te, 8, alg],
+                                                                        [store, i64, te, 16, 1],
+                                                                        [store, i64, te, 24, fl],
+                                                                        [store, i64, te, 32, 1],
+                                                                        [memcpy, kbuf, ['ptr+', sp, 16], wantk],
+                                                                        [store, i64, info, 0, tgt],
+                                                                        [store, i64, info, 8, 1],
+                                                                        ['set!', handled, 1]
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ],
+                                        ['if', ['!=', handled, 1], [memcpy, kbuf, ['ptr+', sp, 16], wantk]]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                ['call-void', "rt_w1d_sslot_unlock"],
+                [ret, ok]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_sslot_gcm_release",
+            [[ep, i64], [mode, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['if', ['==', ep, 0], [ret]],
+            ['call-void', "rt_w1d_sslot_lock"],
+            [
+                'let*',
+                [[e, ptr, ['i64->ptr', ep]], [u, i64, ['-', [load, i64, e, 32], 1]]],
+                [store, i64, e, 32, u],
+                [
+                    'if',
+                    ['==', [load, i64, e, 0], 0],
+                    ['if', ['==', u, 0], [progn, ['call-void', "rt_w1d_aead_zero_buf", e, 2048], [fence]]],
+                    ['if', ['==', mode, 1], ['store-rel', i64, e, 16, 2]]
+                ]
+            ],
+            ['call-void', "rt_w1d_sslot_unlock"]
+        ]
+    ].
+
+%% Shared zero-GC AEAD executor for SecretSlot (algs 1..4) and both str-returning and FBIP u8-vec-into entrypoints.
 % local
 xa_air_rt_w1d_sslot_aead() ->
     [
+        [
+            routine,
+            "rt_w1d_sslot_aead_exec",
+            [
+                [alg, i64],
+                [h, i64],
+                [np, i64],
+                [ap, i64],
+                [alen, i64],
+                [ip, i64],
+                [plen, i64],
+                [op, i64],
+                [tagp, i64],
+                [isdec, i64]
+            ],
+            '->',
+            [i64],
+            [attrs, noguard, noinline],
+            [
+                'let',
+                [[kbuf, ptr, [alloca, 96]]],
+                [
+                    'if',
+                    ['or', ['==', alg, 1], ['==', alg, 2]],
+                    [
+                        'let*',
+                        [
+                            [fl, i64, [call, "rt_w1d_aead_hw_flags"]],
+                            [info, ptr, [alloca, 16]],
+                            [klen, i64, [call, "rt_w1d_sslot_gcm_acquire", h, alg, fl, kbuf, info]]
+                        ],
+                        ['if', ['<', klen, 0], [ret, -1]],
+                        [
+                            'let*',
+                            [[cep, i64, [load, i64, info, 0]], [cmode, i64, [load, i64, info, 8]], [ctx, ptr, [alloca, 104]]],
+                            [store, i64, ctx, 0, ['ptr->i64', kbuf]],
+                            [store, i64, ctx, 8, np],
+                            [store, i64, ctx, 16, ap],
+                            [store, i64, ctx, 24, alen],
+                            [store, i64, ctx, 32, ip],
+                            [store, i64, ctx, 40, plen],
+                            [store, i64, ctx, 48, op],
+                            [store, i64, ctx, 56, tagp],
+                            [store, i64, ctx, 64, isdec],
+                            [store, i64, ctx, 72, fl],
+                            [store, i64, ctx, 80, 12],
+                            [store, i64, ctx, 88, cep],
+                            [store, i64, ctx, 96, cmode],
+                            [
+                                'let',
+                                [[ok, i64, [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', alg, 1], 10, 14]]]],
+                                ['if', ['!=', cep, 0], ['call-void', "rt_w1d_sslot_gcm_release", cep, cmode]],
+                                ['if', ['!=', cmode, 2], ['call-void', "rt_w1d_aead_zero_buf", kbuf, 32]],
+                                [ret, ok]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'let',
+                    [[klen, i64, [call, "rt_w1d_sslot_read", h, kbuf]], [kp, i64, ['ptr->i64', kbuf]], [ok, i64, 0]],
+                    ['if', ['!=', klen, 32], [progn, ['call-void', "rt_w1d_aead_zero_buf", kbuf, 96], [ret, -1]]],
+                    [
+                        'if',
+                        ['==', alg, 3],
+                        [
+                            'let',
+                            [[otk, ptr, [alloca, 64]], [tried, i64, 0]],
+                            ['call-void', "rt_w1d_chacha20_block_sw", kp, np, 0, otk],
+                            [
+                                'if',
+                                ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 68], 0],
+                                [
+                                    'let',
+                                    [[ctx, ptr, [alloca, 88]]],
+                                    ['call-void', "rt_w1d_cc_ctx_init", ctx, kp, np, ap, alen],
+                                    ['set!', ok, [call, "rt_w1d_cc_aead_hw", ctx, ip, plen, op, isdec, otk]],
+                                    ['set!', tried, 1]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['==', tried, 0],
+                                [
+                                    'if',
+                                    ['==', isdec, 0],
+                                    [
+                                        progn,
+                                        ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, ip, plen, op]],
+                                        ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, op, plen, tagp],
+                                        ['call-void', "rt_w1d_aead_zero_buf", otk, 64],
+                                        ['set!', ok, 1]
+                                    ],
+                                    [
+                                        'let',
+                                        [[tag, ptr, [alloca, 16]]],
+                                        ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, ip, plen, ['ptr->i64', tag]],
+                                        ['call-void', "rt_w1d_aead_zero_buf", otk, 64],
+                                        [
+                                            'if',
+                                            ['==', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], tagp], 1],
+                                            [
+                                                progn,
+                                                ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, ip, plen, op]],
+                                                ['set!', ok, 1]
+                                            ]
+                                        ],
+                                        ['call-void', "rt_w1d_aead_zero_buf", tag, 16]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        ['set!', ok, [call, "rt_w1d_aes256_gcm_siv_run", kp, np, ap, alen, ip, plen, op, tagp, isdec]]
+                    ],
+                    ['call-void', "rt_w1d_aead_zero_buf", kbuf, 32],
+                    [ret, ok]
+                ]
+            ]
+        ],
         [
             routine,
             "rt_b_secret_slot_aead_seal",
@@ -938,75 +1356,27 @@ xa_air_rt_w1d_sslot_aead() ->
                             'let*',
                             [
                                 [out, val, [call, "rt_str_alloc", ['+', plen, 16]]],
-                                [wantk, i64, ['if', ['==', alg, 1], 16, 32]],
-                                [kbuf, ptr, [alloca, 96]],
-                                [klen, i64, [call, "rt_w1d_sslot_read", h, kbuf]],
-                                [kp, i64, ['ptr->i64', kbuf]],
-                                [np, i64, ['+', ['-', ['val->i64', nonce], 2], 16]],
-                                [ap, i64, ['+', ['-', ['val->i64', aad], 2], 16]],
-                                [pp, i64, ['+', ['-', ['val->i64', pt], 2], 16]],
-                                [op, i64, ['+', ['-', ['val->i64', out], 2], 16]]
-                            ],
-                            [
-                                'if',
-                                ['!=', klen, wantk],
+                                [op, i64, ['+', ['-', ['val->i64', out], 2], 16]],
                                 [
-                                    progn,
-                                    ['call-void', "rt_w1d_aead_zero_buf", kbuf, 96],
-                                    ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]],
-                                    [ret, [nil]]
-                                ]
-                            ],
-                            [
-                                'if',
-                                ['or', ['==', alg, 1], ['==', alg, 2]],
-                                [
-                                    'let',
-                                    [[ctx, ptr, [alloca, 96]]],
-                                    [store, i64, ctx, 0, kp],
-                                    [store, i64, ctx, 8, np],
-                                    [store, i64, ctx, 16, ap],
-                                    [store, i64, ctx, 24, alen],
-                                    [store, i64, ctx, 32, pp],
-                                    [store, i64, ctx, 40, plen],
-                                    [store, i64, ctx, 48, op],
-                                    [store, i64, ctx, 56, ['+', op, plen]],
-                                    [store, i64, ctx, 64, 0],
-                                    [store, i64, ctx, 80, 12],
-                                    [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', alg, 1], 10, 14]]
-                                ],
-                                [
-                                    'if',
-                                    ['==', alg, 3],
+                                    rc,
+                                    i64,
                                     [
-                                        'let',
-                                        [[otk, ptr, [alloca, 64]], [done, i64, 0]],
-                                        ['call-void', "rt_w1d_chacha20_block_sw", kp, np, 0, otk],
-                                        [
-                                            'if',
-                                            ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 68], 0],
-                                            [
-                                                'let',
-                                                [[ctx, ptr, [alloca, 88]]],
-                                                ['call-void', "rt_w1d_cc_ctx_init", ctx, kp, np, ap, alen],
-                                                ['if', ['==', [call, "rt_w1d_cc_aead_hw", ctx, pp, plen, op, 0, otk], 1], ['set!', done, 1]]
-                                            ]
-                                        ],
-                                        [
-                                            'if',
-                                            ['==', done, 0],
-                                            [
-                                                progn,
-                                                ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, pp, plen, op]],
-                                                ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, op, plen, ['+', op, plen]],
-                                                ['call-void', "rt_w1d_aead_zero_buf", otk, 64]
-                                            ]
-                                        ]
-                                    ],
-                                    [call, "rt_w1d_aes256_gcm_siv_run", kp, np, ap, alen, pp, plen, op, ['+', op, plen], 0]
+                                        call,
+                                        "rt_w1d_sslot_aead_exec",
+                                        alg,
+                                        h,
+                                        ['+', ['-', ['val->i64', nonce], 2], 16],
+                                        ['+', ['-', ['val->i64', aad], 2], 16],
+                                        alen,
+                                        ['+', ['-', ['val->i64', pt], 2], 16],
+                                        plen,
+                                        op,
+                                        ['+', op, plen],
+                                        0
+                                    ]
                                 ]
                             ],
-                            ['call-void', "rt_w1d_aead_zero_buf", kbuf, 96],
+                            ['if', ['<', rc, 0], [progn, ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]], [ret, [nil]]]],
                             [ret, out]
                         ]
                     ]
@@ -1072,95 +1442,243 @@ xa_air_rt_w1d_sslot_aead() ->
                             [
                                 [clen, i64, ['-', clen0, 16]],
                                 [out, val, [call, "rt_str_alloc", clen]],
-                                [wantk, i64, ['if', ['==', alg, 1], 16, 32]],
-                                [kbuf, ptr, [alloca, 96]],
-                                [klen, i64, [call, "rt_w1d_sslot_read", h, kbuf]],
-                                [kp, i64, ['ptr->i64', kbuf]],
-                                [np, i64, ['+', ['-', ['val->i64', nonce], 2], 16]],
-                                [ap, i64, ['+', ['-', ['val->i64', aad], 2], 16]],
                                 [cp, i64, ['+', ['-', ['val->i64', ct], 2], 16]],
                                 [op, i64, ['+', ['-', ['val->i64', out], 2], 16]],
-                                [ok, i64, 0]
-                            ],
-                            [
-                                'if',
-                                ['!=', klen, wantk],
                                 [
-                                    progn,
-                                    ['call-void', "rt_w1d_aead_zero_buf", kbuf, 96],
-                                    ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]],
-                                    [ret, [nil]]
-                                ]
-                            ],
-                            [
-                                'if',
-                                ['or', ['==', alg, 1], ['==', alg, 2]],
-                                [
-                                    'let',
-                                    [[ctx, ptr, [alloca, 96]]],
-                                    [store, i64, ctx, 0, kp],
-                                    [store, i64, ctx, 8, np],
-                                    [store, i64, ctx, 16, ap],
-                                    [store, i64, ctx, 24, alen],
-                                    [store, i64, ctx, 32, cp],
-                                    [store, i64, ctx, 40, clen],
-                                    [store, i64, ctx, 48, op],
-                                    [store, i64, ctx, 56, ['+', cp, clen]],
-                                    [store, i64, ctx, 64, 1],
-                                    [store, i64, ctx, 80, 12],
-                                    ['set!', ok, [call, "rt_w1d_aes_gcm_dispatch", ctx, ['if', ['==', alg, 1], 10, 14]]]
-                                ],
-                                [
-                                    'if',
-                                    ['==', alg, 3],
+                                    rc,
+                                    i64,
                                     [
-                                        'let',
-                                        [[otk, ptr, [alloca, 64]], [tag, ptr, [alloca, 16]], [tried, i64, 0]],
-                                        ['call-void', "rt_w1d_chacha20_block_sw", kp, np, 0, otk],
-                                        [
-                                            'if',
-                                            ['!=', ['and', [call, "rt_w1d_aead_hw_flags"], 68], 0],
-                                            [
-                                                'let',
-                                                [[ctx, ptr, [alloca, 88]]],
-                                                ['call-void', "rt_w1d_cc_ctx_init", ctx, kp, np, ap, alen],
-                                                ['set!', ok, [call, "rt_w1d_cc_aead_hw", ctx, cp, clen, op, 1, otk]],
-                                                ['set!', tried, 1]
-                                            ]
-                                        ],
-                                        [
-                                            'if',
-                                            ['==', tried, 0],
-                                            [
-                                                progn,
-                                                ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, cp, clen, ['ptr->i64', tag]],
-                                                ['call-void', "rt_w1d_aead_zero_buf", otk, 64],
-                                                [
-                                                    'if',
-                                                    ['==', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], ['+', cp, clen]], 1],
-                                                    [
-                                                        progn,
-                                                        ['if', ['>', clen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, cp, clen, op]],
-                                                        ['set!', ok, 1]
-                                                    ]
-                                                ],
-                                                ['call-void', "rt_w1d_aead_zero_buf", tag, 16]
-                                            ]
-                                        ]
-                                    ],
-                                    [
-                                        'set!',
-                                        ok,
-                                        [call, "rt_w1d_aes256_gcm_siv_run", kp, np, ap, alen, cp, clen, op, ['+', cp, clen], 1]
+                                        call,
+                                        "rt_w1d_sslot_aead_exec",
+                                        alg,
+                                        h,
+                                        ['+', ['-', ['val->i64', nonce], 2], 16],
+                                        ['+', ['-', ['val->i64', aad], 2], 16],
+                                        alen,
+                                        cp,
+                                        clen,
+                                        op,
+                                        ['+', cp, clen],
+                                        1
                                     ]
                                 ]
                             ],
-                            ['call-void', "rt_w1d_aead_zero_buf", kbuf, 96],
-                            ['if', ['==', ok, 1], [ret, out], [ret, [nil]]]
+                            ['if', ['<', rc, 0], [progn, ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]], [ret, [nil]]]],
+                            ['if', ['==', rc, 1], [ret, out], [ret, [nil]]]
                         ]
                     ]
                 ]
             ]
+        ]
+    ].
+
+%% Pure FBIP `!u8-vec` in-place AEAD builtins (`secret-slot-aead-seal-into` and `secret-slot-aead-open-into`).
+% local
+xa_air_rt_w1d_sslot_aead_into() ->
+    [
+        [
+            routine,
+            "rt_w1d_sslot_aead_into",
+            [
+                [affine, i64],
+                [isdec, i64],
+                [dst, val],
+                [algv, val],
+                [hv, val],
+                [nonce, val],
+                [aad, val],
+                [src, val],
+                [slenv, val]
+            ],
+            '->',
+            [val],
+            [
+                'let',
+                [
+                    [dw, i64, ['val->i64', dst]],
+                    [sw, i64, ['val->i64', src]],
+                    [wa0, i64, ['val->i64', algv]],
+                    [wh, i64, ['val->i64', hv]],
+                    [wsl, i64, ['val->i64', slenv]],
+                    [wn, i64, ['val->i64', nonce]],
+                    [wa, i64, ['val->i64', aad]]
+                ],
+                ['if', ['!=', ['and', dw, 7], 5], [tailcall, "rt_w1d_err_not_u8v_val", dw]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', dw], -5], 248], 248],
+                    [tailcall, "rt_w1d_err_not_u8v_val", dw]
+                ],
+                ['if', ['!=', ['and', sw, 7], 5], [tailcall, "rt_w1d_err_not_u8v_val", sw]],
+                [
+                    'if',
+                    ['!=', ['and', [load, i64, ['i64->ptr', sw], -5], 248], 248],
+                    [tailcall, "rt_w1d_err_not_u8v_val", sw]
+                ],
+                [
+                    'if',
+                    ['!=', ['and', ['or', ['or', wa0, wh], wsl], 7], 0],
+                    [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                ],
+                [
+                    'if',
+                    ['or', ['!=', ['and', wn, 7], 2], ['!=', ['and', wa, 7], 2]],
+                    [progn, ['call-void', "rt_err_not_str"], [ret, [nil]]]
+                ],
+                [
+                    'let',
+                    [
+                        [alg, i64, [sar, wa0, 3]],
+                        [h, i64, [sar, wh, 3]],
+                        [slen, i64, [sar, wsl, 3]],
+                        [dlen, i64, [load, i64, ['i64->ptr', dw], 3]],
+                        [srclen, i64, [load, i64, ['i64->ptr', sw], 3]],
+                        [alen, i64, [load, i64, ['i64->ptr', ['-', wa, 2]], 8]]
+                    ],
+                    [
+                        'if',
+                        ['or', ['<', alg, 1], ['>', alg, 4]],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]], [ret, [nil]]]
+                    ],
+                    [
+                        'if',
+                        ['!=', [load, i64, ['i64->ptr', ['-', wn, 2]], 8], 12],
+                        [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_bad_nonce"]], [ret, [nil]]]
+                    ],
+                    ['if', ['or', ['<', slen, 0], ['>', slen, srclen]], [tailcall, "rt_prim_oob_val"]],
+                    ['if', ['and', ['==', isdec, 1], ['<', slen, 16]], [ret, [nil]]],
+                    [
+                        'let',
+                        [[plen, i64, ['if', ['==', isdec, 0], slen, ['-', slen, 16]]]],
+                        [
+                            'if',
+                            ['or', ['>', plen, 68719476704], ['>', alen, 68719476736]],
+                            [progn, ['call-void', "rt_fatal_str", [data, "rt_d_aead_too_long"]], [ret, [nil]]]
+                        ],
+                        [
+                            'if',
+                            ['==', isdec, 0],
+                            ['if', ['>', ['+', plen, 16], dlen], [tailcall, "rt_prim_oob_val"]],
+                            ['if', ['>', plen, dlen], [tailcall, "rt_prim_oob_val"]]
+                        ],
+                        [
+                            'let',
+                            [[sb, i64, ['tc-load', sandbox]], [reuse, i64, 0], [obj, i64, 0]],
+                            [
+                                'if',
+                                [
+                                    'and',
+                                    ['!=', affine, 0],
+                                    ['!=', sb, 2],
+                                    ['==', [call, "rt_w1d_vec_writable", ['-', ['val->i64', dst], 5]], 1]
+                                ],
+                                [
+                                    'if',
+                                    ['not', ['and', ['==', alg, 3], ['==', isdec, 1], ['==', ['val->i64', src], ['val->i64', dst]]]],
+                                    ['set!', reuse, 1]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['==', sb, 2],
+                                [
+                                    'call-void',
+                                    "rt_w1d_sb_charge",
+                                    [
+                                        '+',
+                                        ['+', 1, [shr, ['+', alen, plen], 4]],
+                                        ['if', ['==', reuse, 0], [shr, ['and', ['+', dlen, 23], -8], 6], 0]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'if',
+                                ['==', reuse, 1],
+                                ['set!', obj, ['-', ['val->i64', dst], 5]],
+                                [
+                                    'let',
+                                    [[total, i64, ['and', ['+', dlen, 23], -8]]],
+                                    ['set!', obj, [call, "rt_alloc", total]],
+                                    [
+                                        'let',
+                                        [[dsrc, i64, ['-', ['val->i64', dst], 5]]],
+                                        [memcpy, ['i64->ptr', ['+', obj, 8]], ['i64->ptr', ['+', dsrc, 8]], ['-', total, 8]],
+                                        [store, i64, ['i64->ptr', obj], 0, ['and', [load, i64, ['i64->ptr', dsrc], 0], -5]]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let*',
+                                [
+                                    [res, val, ['i64->val', ['or', obj, 5]]],
+                                    [ip, i64, ['+', ['val->i64', src], 11]],
+                                    [op, i64, ['+', ['val->i64', res], 11]],
+                                    [tagp, i64, ['if', ['==', isdec, 0], ['+', op, plen], ['+', ip, plen]]],
+                                    [
+                                        rc,
+                                        i64,
+                                        [
+                                            call,
+                                            "rt_w1d_sslot_aead_exec",
+                                            alg,
+                                            h,
+                                            ['+', ['-', ['val->i64', nonce], 2], 16],
+                                            ['+', ['-', ['val->i64', aad], 2], 16],
+                                            alen,
+                                            ip,
+                                            plen,
+                                            op,
+                                            tagp,
+                                            isdec
+                                        ]
+                                    ]
+                                ],
+                                ['if', ['<', rc, 0], [progn, ['call-void', "rt_fatal_str", [data, "rt_d_sslot_bad"]], [ret, [nil]]]],
+                                ['if', ['==', isdec, 0], [ret, res]],
+                                ['if', ['==', rc, 1], [ret, res]],
+                                ['if', ['>', plen, 0], ['call-void', "rt_w1d_sslot_zero_bytes", ['i64->ptr', op], plen]],
+                                [ret, [nil]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_secret_slot_aead_seal_into",
+            [[dst, val], [alg, val], [h, val], [nonce, val], [aad, val], [src, val], [slen, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_sslot_aead_into", 0, 0, dst, alg, h, nonce, aad, src, slen]
+        ],
+        [
+            routine,
+            "rt_fbip_secret_slot_aead_seal_into",
+            [[dst, val], [alg, val], [h, val], [nonce, val], [aad, val], [src, val], [slen, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_sslot_aead_into", 1, 0, dst, alg, h, nonce, aad, src, slen]
+        ],
+        [
+            routine,
+            "rt_b_secret_slot_aead_open_into",
+            [[dst, val], [alg, val], [h, val], [nonce, val], [aad, val], [src, val], [slen, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_sslot_aead_into", 0, 1, dst, alg, h, nonce, aad, src, slen]
+        ],
+        [
+            routine,
+            "rt_fbip_secret_slot_aead_open_into",
+            [[dst, val], [alg, val], [h, val], [nonce, val], [aad, val], [src, val], [slen, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [tailcall, "rt_w1d_sslot_aead_into", 1, 1, dst, alg, h, nonce, aad, src, slen]
         ]
     ].
 
@@ -1546,7 +2064,156 @@ xa_air_rt_w1d_sslot_kdf() ->
         ]
     ].
 
-%% Portable fallback stubs for the three x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
+%% AVX-512VL Keccak-f[1600] dispatch helpers (kept here to preserve the file-size cap on `xa_air_rt_w1_data_aead.aln`).
+% local
+xa_air_rt_w1d_keccak_avx512() ->
+    [
+        [
+            routine,
+            "rt_w1d_keccak_p_hw",
+            [[stp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[fl, i64, [call, "rt_w1d_pqc_hw_flags"]], [rcp, i64, ['val->i64', [data, "rt_d_keccak_rc"]]]],
+                [
+                    'if',
+                    ['!=', ['and', fl, 8], 0],
+                    ['if', ['==', [call, "rt_keccak1x_avx512", stp, rcp], 1], [ret, 1]]
+                ],
+                ['if', ['!=', ['and', fl, 4], 0], [ret, [call, "rt_keccak1x_hw", stp, rcp]]],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_keccak_absorb_hw",
+            [[stp, i64], [mp, i64], [n, i64], [rate, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['if', ['or', ['<', n, rate], ['==', ['and', [call, "rt_w1d_pqc_hw_flags"], 8], 0]], [ret, 0]],
+            [
+                'let',
+                [[nblk, i64, [udiv, n, rate]]],
+                [
+                    'if',
+                    [
+                        '==',
+                        [call, "rt_keccak1x_absorb_avx512", stp, mp, nblk, rate, ['val->i64', [data, "rt_d_keccak_rc"]]],
+                        1
+                    ],
+                    [ret, ['*', nblk, rate]]
+                ],
+                [ret, 0]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1d_ecc_p256_comb",
+            [[sb, i64], [tp, i64], [kp, i64], [hw, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [
+                    [k, ptr, ['i64->ptr', kp]],
+                    [k0, i64, [load, i64, k, 0]],
+                    [k1, i64, [load, i64, k, 8]],
+                    [k2, i64, [load, i64, k, 16]],
+                    [k3, i64, [load, i64, k, 24]],
+                    [k4, i64, [load, i64, k, 32]],
+                    [w0, i64, ['or', k0, [shl, k1, 52]]],
+                    [w1, i64, ['or', [shr, k1, 12], [shl, k2, 40]]],
+                    [w2, i64, ['or', [shr, k2, 24], [shl, k3, 28]]],
+                    [w3, i64, ['or', [shr, k3, 36], [shl, k4, 16]]],
+                    [u, ptr, [alloca, 32]],
+                    [z0, ptr, [alloca, 32]],
+                    [ny, ptr, [alloca, 32]],
+                    [z0i, i64, ['ptr->i64', z0]],
+                    [nyi, i64, ['ptr->i64', ny]]
+                ],
+                [store, i64, u, 0, ['or', [shr, w0, 1], [shl, w1, 63]]],
+                [store, i64, u, 8, ['or', [shr, w1, 1], [shl, w2, 63]]],
+                [store, i64, u, 16, ['or', [shr, w2, 1], [shl, w3, 63]]],
+                [store, i64, u, 24, [shr, w3, 1]],
+                [memset, z0, 0, 32],
+                [
+                    'let*',
+                    [
+                        [v0, i64, ['and', [load, i64, u, 0], 15]],
+                        [neg0, i64, ['xor', [shr, v0, 3], 1]],
+                        [idx0, i64, ['and', ['xor', v0, ['-', 0, neg0]], 7]]
+                    ],
+                    [
+                        'if',
+                        ['!=', hw, 0],
+                        ['call-void', "rt_ecc_lookup_hw", sb, tp, 2, 8, idx0],
+                        ['call-void', "rt_w1d_ecc_lookup", sb, tp, 8, 8, idx0]
+                    ],
+                    [
+                        'if',
+                        ['!=', hw, 0],
+                        ['call-void', "rt_p256_sub_hw", nyi, z0i, ['+', sb, 32]],
+                        ['call-void', "rt_w1d_ecc_sub", nyi, z0i, ['+', sb, 32], 1]
+                    ],
+                    ['call-void', "rt_w1d_ecc_cmov", ['+', sb, 32], nyi, 4, ['-', 0, neg0]],
+                    [memcpy, ['i64->ptr', ['+', sb, 64]], ['i64->ptr', ['+', sb, 672]], 32]
+                ],
+                [
+                    'let',
+                    [[j, i64, 1]],
+                    [
+                        while,
+                        ['<', j, 63],
+                        [
+                            'let*',
+                            [
+                                [wj, i64, [load, i64, u, [shl, [shr, j, 4], 3]]],
+                                [vj, i64, ['and', [shr, wj, [shl, ['and', j, 15], 2]], 15]],
+                                [neg, i64, ['xor', [shr, vj, 3], 1]],
+                                [idx, i64, ['and', ['xor', vj, ['-', 0, neg]], 7]],
+                                [tj, i64, ['+', tp, [shl, j, 9]]]
+                            ],
+                            [
+                                'if',
+                                ['!=', hw, 0],
+                                [
+                                    progn,
+                                    ['call-void', "rt_ecc_lookup_hw", ['+', sb, 96], tj, 2, 8, idx],
+                                    ['call-void', "rt_p256_madd_hw", sb, ['+', sb, 96], neg, ['+', sb, 320]]
+                                ],
+                                [
+                                    progn,
+                                    ['call-void', "rt_w1d_ecc_lookup", ['+', sb, 96], tj, 8, 8, idx],
+                                    ['call-void', "rt_w1d_ecc_p256_madd_sw", sb, ['+', sb, 96], neg, ['+', sb, 320]]
+                                ]
+                            ]
+                        ],
+                        ['set!', j, ['+', j, 1]]
+                    ]
+                ],
+                [
+                    'let',
+                    [[idx63, i64, ['and', [shr, [load, i64, u, 24], 60], 7]]],
+                    [
+                        'if',
+                        ['!=', hw, 0],
+                        ['call-void', "rt_ecc_lookup_hw", ['+', sb, 192], ['+', tp, 32256], 2, 8, idx63],
+                        ['call-void', "rt_w1d_ecc_lookup", ['+', sb, 192], ['+', tp, 32256], 8, 8, idx63]
+                    ],
+                    [memcpy, ['i64->ptr', ['+', sb, 256]], ['i64->ptr', ['+', sb, 672]], 32]
+                ],
+                ['call-void', "rt_w1d_aead_zero_buf", u, 32],
+                ['call-void', "rt_w1d_aead_zero_buf", ny, 32]
+            ]
+        ]
+    ].
+
+%% Portable fallback stubs for the five x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
 xa_air_rt_w1d_simd_x64_stubs() ->
     [
         [routine, "rt_aead_chacha20_avx512", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, -1]],
@@ -1559,7 +2226,17 @@ xa_air_rt_w1d_simd_x64_stubs() ->
             [attrs, noguard],
             [ret, 0]
         ],
-        [routine, "rt_aead_aes256_gcm_siv_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, -1]]
+        [routine, "rt_aead_aes256_gcm_siv_hw", [[ctx, i64]], '->', [i64], [attrs, noguard], [ret, -1]],
+        [routine, "rt_keccak1x_avx512", [[stp, i64], [rcp, i64]], '->', [i64], [attrs, noguard], [ret, 0]],
+        [
+            routine,
+            "rt_keccak1x_absorb_avx512",
+            [[stp, i64], [mp, i64], [nblk, i64], [rate, i64], [rcp, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [ret, 0]
+        ]
     ].
 
 %% Complete routine list merged into `xa-air-rt-w1d-routines`.
@@ -1572,7 +2249,16 @@ xa_air_rt_w1d_siv_routines() ->
                 xa_air_rt_w1d_sslot_core(),
                 xa_append_fast(
                     xa_air_rt_w1d_sslot_builtins(),
-                    xa_append_fast(xa_air_rt_w1d_sslot_aead(), xa_air_rt_w1d_sslot_kdf())
+                    xa_append_fast(
+                        xa_air_rt_w1d_sslot_gcm_cache(),
+                        xa_append_fast(
+                            xa_air_rt_w1d_sslot_aead(),
+                            xa_append_fast(
+                                xa_air_rt_w1d_sslot_aead_into(),
+                                xa_append_fast(xa_air_rt_w1d_sslot_kdf(), xa_air_rt_w1d_keccak_avx512())
+                            )
+                        )
+                    )
                 )
             )
         )

@@ -1813,7 +1813,7 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                             listOf(
                                 listOf("out", "val", listOf("call", "rt_str_alloc", listOf("+", "plen", 16L))),
                                 listOf("op", "i64", listOf("+", listOf("-", listOf("val->i64", "out"), 2L), 16L)),
-                                listOf("ctx", "ptr", listOf("alloca", 88L))
+                                listOf("ctx", "ptr", listOf("alloca", 104L))
                             ),
                             listOf("store", "i64", "ctx", 0L, listOf("+", listOf("-", listOf("val->i64", "key"), 2L), 16L)),
                             listOf(
@@ -1831,6 +1831,8 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                             listOf("store", "i64", "ctx", 56L, listOf("+", "op", "plen")),
                             listOf("store", "i64", "ctx", 64L, 0L),
                             listOf("store", "i64", "ctx", 80L, "nlen"),
+                            listOf("store", "i64", "ctx", 88L, 0L),
+                            listOf("store", "i64", "ctx", 96L, 0L),
                             listOf(
                                 "if",
                                 listOf(
@@ -1948,7 +1950,7 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                                 listOf(
                                     listOf("out", "val", listOf("call", "rt_str_alloc", "clen")),
                                     listOf("cp", "i64", listOf("+", listOf("-", listOf("val->i64", "ct"), 2L), 16L)),
-                                    listOf("ctx", "ptr", listOf("alloca", 88L))
+                                    listOf("ctx", "ptr", listOf("alloca", 104L))
                                 ),
                                 listOf("store", "i64", "ctx", 0L, listOf("+", listOf("-", listOf("val->i64", "key"), 2L), 16L)),
                                 listOf(
@@ -1966,6 +1968,8 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                                 listOf("store", "i64", "ctx", 56L, listOf("+", "cp", "clen")),
                                 listOf("store", "i64", "ctx", 64L, 1L),
                                 listOf("store", "i64", "ctx", 80L, "nlen"),
+                                listOf("store", "i64", "ctx", 88L, 0L),
+                                listOf("store", "i64", "ctx", 96L, 0L),
                                 listOf(
                                     "if",
                                     listOf(
@@ -2591,18 +2595,9 @@ private fun xaAirRtW1dKeccakSpongeSw(): Any? {
             null,
             listOf("attrs", "noguard"),
             listOf(
-                "let",
-                listOf(listOf("done", "i64", 0L)),
-                listOf(
-                    "if",
-                    listOf("!=", listOf("and", listOf("call", "rt_w1d_pqc_hw_flags"), 4L), 0L),
-                    listOf(
-                        "set!",
-                        "done",
-                        listOf("call", "rt_keccak1x_hw", "stp", listOf("val->i64", listOf("data", "rt_d_keccak_rc")))
-                    )
-                ),
-                listOf("if", listOf("==", "done", 0L), listOf("call-void", "rt_w1d_keccak_f1600_sw", "stp"))
+                "if",
+                listOf("==", listOf("call", "rt_w1d_keccak_p_hw", "stp"), 0L),
+                listOf("call-void", "rt_w1d_keccak_f1600_sw", "stp")
             )
         ),
         listOf(
@@ -2631,6 +2626,7 @@ private fun xaAirRtW1dKeccakSpongeSw(): Any? {
                     listOf("store", "i64", "st", "i", 0L),
                     listOf("set!", "i", listOf("+", "i", 8L))
                 ),
+                listOf("set!", "pos", listOf("call", "rt_w1d_keccak_absorb_hw", "stp", "mp", "n", "rate")),
                 listOf(
                     "while",
                     listOf("<=", listOf("+", "pos", "rate"), "n"),
@@ -6992,32 +6988,6 @@ private fun xaAirRtW1dEccInv(): Any? {
                         listOf(
                             "let*",
                             listOf(
-                                listOf("sd", "i64", listOf("sar", listOf("load", "i64", "dv", 72L), 63L)),
-                                listOf("se", "i64", listOf("sar", listOf("load", "i64", "ev", 72L), 63L)),
-                                listOf("d0", "i64", listOf("load", "i64", "dv", 0L)),
-                                listOf("e0", "i64", listOf("load", "i64", "ev", 0L)),
-                                listOf("md0", "i64", listOf("+", listOf("and", "u", "sd"), listOf("and", "v", "se"))),
-                                listOf("me0", "i64", listOf("+", listOf("and", "q", "sd"), listOf("and", "r", "se"))),
-                                listOf(
-                                    "cd0",
-                                    "i64",
-                                    listOf("and", listOf("+", listOf("*", "u", "d0"), listOf("*", "v", "e0")), "mask")
-                                ),
-                                listOf(
-                                    "ce0",
-                                    "i64",
-                                    listOf("and", listOf("+", listOf("*", "q", "d0"), listOf("*", "r", "e0")), "mask")
-                                ),
-                                listOf(
-                                    "md",
-                                    "i64",
-                                    listOf("-", "md0", listOf("and", listOf("+", listOf("*", 33506225L, "cd0"), "md0"), "mask"))
-                                ),
-                                listOf(
-                                    "me",
-                                    "i64",
-                                    listOf("-", "me0", listOf("and", listOf("+", listOf("*", 33506225L, "ce0"), "me0"), "mask"))
-                                ),
                                 listOf(
                                     "cf",
                                     "i64",
@@ -7044,32 +7014,6 @@ private fun xaAirRtW1dEccInv(): Any? {
                                         26L
                                     )
                                 ),
-                                listOf(
-                                    "cd",
-                                    "i64",
-                                    listOf(
-                                        "sar",
-                                        listOf(
-                                            "+",
-                                            listOf("+", listOf("*", "u", "d0"), listOf("*", "v", "e0")),
-                                            listOf("*", "md", 6497617L)
-                                        ),
-                                        26L
-                                    )
-                                ),
-                                listOf(
-                                    "ce",
-                                    "i64",
-                                    listOf(
-                                        "sar",
-                                        listOf(
-                                            "+",
-                                            listOf("+", listOf("*", "q", "d0"), listOf("*", "r", "e0")),
-                                            listOf("*", "me", 6497617L)
-                                        ),
-                                        26L
-                                    )
-                                ),
                                 listOf("j", "i64", 0L)
                             ),
                             listOf(
@@ -7082,9 +7026,6 @@ private fun xaAirRtW1dEccInv(): Any? {
                                         listOf("o1", "i64", listOf("+", "o", 8L)),
                                         listOf("fj", "i64", listOf("load", "i64", "fp", "o1")),
                                         listOf("gj", "i64", listOf("load", "i64", "gp", "o1")),
-                                        listOf("dj", "i64", listOf("load", "i64", "dv", "o1")),
-                                        listOf("ej", "i64", listOf("load", "i64", "ev", "o1")),
-                                        listOf("mj", "i64", listOf("load", "i64", "mp", "o1")),
                                         listOf(
                                             "af",
                                             "i64",
@@ -7094,7 +7035,62 @@ private fun xaAirRtW1dEccInv(): Any? {
                                             "ag",
                                             "i64",
                                             listOf("+", listOf("+", listOf("*", "q", "fj"), listOf("*", "r", "gj")), "cg")
-                                        ),
+                                        )
+                                    ),
+                                    listOf("store", "i64", "fp", "o", listOf("and", "af", "mask")),
+                                    listOf("store", "i64", "gp", "o", listOf("and", "ag", "mask")),
+                                    listOf("set!", "cf", listOf("sar", "af", 26L)),
+                                    listOf("set!", "cg", listOf("sar", "ag", 26L))
+                                ),
+                                listOf("set!", "j", listOf("+", "j", 1L))
+                            ),
+                            listOf("store", "i64", "fp", 72L, "cf"),
+                            listOf("store", "i64", "gp", 72L, "cg")
+                        ),
+                        listOf(
+                            "let*",
+                            listOf(
+                                listOf("sd", "i64", listOf("sar", listOf("load", "i64", "dv", 72L), 63L)),
+                                listOf("se", "i64", listOf("sar", listOf("load", "i64", "ev", 72L), 63L)),
+                                listOf("d0", "i64", listOf("load", "i64", "dv", 0L)),
+                                listOf("e0", "i64", listOf("load", "i64", "ev", 0L)),
+                                listOf("md0", "i64", listOf("+", listOf("and", "u", "sd"), listOf("and", "v", "se"))),
+                                listOf("me0", "i64", listOf("+", listOf("and", "q", "sd"), listOf("and", "r", "se"))),
+                                listOf("ud0", "i64", listOf("+", listOf("*", "u", "d0"), listOf("*", "v", "e0"))),
+                                listOf("qd0", "i64", listOf("+", listOf("*", "q", "d0"), listOf("*", "r", "e0"))),
+                                listOf(
+                                    "md",
+                                    "i64",
+                                    listOf(
+                                        "-",
+                                        "md0",
+                                        listOf("and", listOf("+", listOf("*", 33506225L, listOf("and", "ud0", "mask")), "md0"), "mask")
+                                    )
+                                ),
+                                listOf(
+                                    "me",
+                                    "i64",
+                                    listOf(
+                                        "-",
+                                        "me0",
+                                        listOf("and", listOf("+", listOf("*", 33506225L, listOf("and", "qd0", "mask")), "me0"), "mask")
+                                    )
+                                ),
+                                listOf("cd", "i64", listOf("sar", listOf("+", "ud0", listOf("*", "md", 6497617L)), 26L)),
+                                listOf("ce", "i64", listOf("sar", listOf("+", "qd0", listOf("*", "me", 6497617L)), 26L)),
+                                listOf("j", "i64", 0L)
+                            ),
+                            listOf(
+                                "while",
+                                listOf("<", "j", 9L),
+                                listOf(
+                                    "let*",
+                                    listOf(
+                                        listOf("o", "i64", listOf("shl", "j", 3L)),
+                                        listOf("o1", "i64", listOf("+", "o", 8L)),
+                                        listOf("dj", "i64", listOf("load", "i64", "dv", "o1")),
+                                        listOf("ej", "i64", listOf("load", "i64", "ev", "o1")),
+                                        listOf("mj", "i64", listOf("load", "i64", "mp", "o1")),
                                         listOf(
                                             "ad",
                                             "i64",
@@ -7114,19 +7110,13 @@ private fun xaAirRtW1dEccInv(): Any? {
                                             )
                                         )
                                     ),
-                                    listOf("store", "i64", "fp", "o", listOf("and", "af", "mask")),
-                                    listOf("store", "i64", "gp", "o", listOf("and", "ag", "mask")),
                                     listOf("store", "i64", "dv", "o", listOf("and", "ad", "mask")),
                                     listOf("store", "i64", "ev", "o", listOf("and", "ae", "mask")),
-                                    listOf("set!", "cf", listOf("sar", "af", 26L)),
-                                    listOf("set!", "cg", listOf("sar", "ag", 26L)),
                                     listOf("set!", "cd", listOf("sar", "ad", 26L)),
                                     listOf("set!", "ce", listOf("sar", "ae", 26L))
                                 ),
                                 listOf("set!", "j", listOf("+", "j", 1L))
                             ),
-                            listOf("store", "i64", "fp", 72L, "cf"),
-                            listOf("store", "i64", "gp", 72L, "cg"),
                             listOf("store", "i64", "dv", 72L, "cd"),
                             listOf("store", "i64", "ev", 72L, "ce")
                         )
@@ -8481,6 +8471,33 @@ private fun xaAirRtW1dEccDispatch(): Any? {
                     )
                 ),
                 listOf(
+                    "if",
+                    listOf("==", "op", 16L),
+                    listOf(
+                        "if",
+                        listOf(
+                            "and",
+                            listOf("==", "f", 1L),
+                            listOf("u<=", 220L, "n"),
+                            listOf("u<=", listOf("+", "d", 5L), "n"),
+                            listOf("u<=", listOf("shl", listOf("+", "a", 1024L), 5L), "cl")
+                        ),
+                        listOf(
+                            "progn",
+                            listOf(
+                                "call-void",
+                                "rt_w1d_ecc_p256_comb",
+                                "sb",
+                                listOf("+", "cb", listOf("shl", "a", 5L)),
+                                listOf("+", "sb", listOf("shl", "d", 3L)),
+                                "hw"
+                            ),
+                            listOf("ret", 1L)
+                        ),
+                        listOf("ret", 0L)
+                    )
+                ),
+                listOf(
                     "let*",
                     listOf(
                         listOf(
@@ -8849,6 +8866,7 @@ private fun xaAirRtW1dEccVmEntry(): Any? {
                         listOf("if", listOf("==", "op", 13L), listOf("set!", "cost", listOf("+", "cost", 64L))),
                         listOf("if", listOf("==", "op", 14L), listOf("set!", "cost", listOf("+", "cost", 128L))),
                         listOf("if", listOf("==", "op", 15L), listOf("set!", "cost", listOf("+", "cost", 24576L))),
+                        listOf("if", listOf("==", "op", 16L), listOf("set!", "cost", listOf("+", "cost", 16384L))),
                         listOf(
                             "if",
                             listOf(

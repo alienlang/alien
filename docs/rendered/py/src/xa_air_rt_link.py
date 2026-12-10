@@ -192,30 +192,32 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_24 = xa_sb_put("rt_pqc_hw_probe", ["rt_pqc_hw_probe", None, 1], __th_23)
     __th_25 = xa_sb_put("rt_keccak4x_hw", ["rt_keccak4x_hw", None, 2], __th_24)
     __th_26 = xa_sb_put("rt_keccak1x_hw", ["rt_keccak1x_hw", None, 2], __th_25)
-    __th_27 = xa_sb_put("rt_pqmul_avx2", ["rt_pqmul_avx2", None, 6], __th_26)
-    __th_28 = xa_sb_put("rt_ntt_avx2", ["rt_ntt_avx2", None, 4], __th_27)
-    __th_29 = xa_sb_put("rt_ecc_hw_probe", ["rt_ecc_hw_probe", None, 1], __th_28)
-    __th_30 = xa_sb_put("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", None, 3], __th_29)
-    __th_31 = xa_sb_put("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", None, 3], __th_30)
-    __th_32 = xa_sb_put("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", None, 3], __th_31)
-    __th_33 = xa_sb_put("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", None, 3], __th_32)
-    __th_34 = xa_sb_put("rt_fe25519_add_hw", ["rt_fe25519_add_hw", None, 3], __th_33)
-    __th_35 = xa_sb_put("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", None, 3], __th_34)
-    __th_36 = xa_sb_put("rt_p256_add_hw", ["rt_p256_add_hw", None, 3], __th_35)
-    __th_37 = xa_sb_put("rt_p256_sub_hw", ["rt_p256_sub_hw", None, 3], __th_36)
-    __th_38 = xa_sb_put("rt_p256_dbl_hw", ["rt_p256_dbl_hw", None, 2], __th_37)
-    __th_39 = xa_sb_put("rt_p256_madd_hw", ["rt_p256_madd_hw", None, 4], __th_38)
-    __th_40 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", None, 3], __th_39)
-    __th_41 = xa_sb_put("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", None, 4], __th_40)
-    __th_42 = xa_sb_put("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", None, 5], __th_41)
-    __th_43 = xa_sb_put("rt_modexp_hw_probe", ["rt_modexp_hw_probe", None, 1], __th_42)
-    __th_44 = xa_sb_put("rt_mont_mul_hw", ["rt_mont_mul_hw", None, 6], __th_43)
-    __th_45 = xa_sb_put("rt_mont_sqr_hw", ["rt_mont_sqr_hw", None, 6], __th_44)
-    __th_46 = xa_sb_put("rt_mont_gather_hw", ["rt_mont_gather_hw", None, 4], __th_45)
-    __th_47 = xa_sb_put("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", None, 4], __th_46)
-    __th_48 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_47)
-    __th_49 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_48)
-    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_49)
+    __th_27 = xa_sb_put("rt_keccak1x_avx512", ["rt_keccak1x_avx512", None, 2], __th_26)
+    __th_28 = xa_sb_put("rt_keccak1x_absorb_avx512", ["rt_keccak1x_absorb_avx512", None, 5], __th_27)
+    __th_29 = xa_sb_put("rt_pqmul_avx2", ["rt_pqmul_avx2", None, 6], __th_28)
+    __th_30 = xa_sb_put("rt_ntt_avx2", ["rt_ntt_avx2", None, 4], __th_29)
+    __th_31 = xa_sb_put("rt_ecc_hw_probe", ["rt_ecc_hw_probe", None, 1], __th_30)
+    __th_32 = xa_sb_put("rt_fe25519_mul_hw", ["rt_fe25519_mul_hw", None, 3], __th_31)
+    __th_33 = xa_sb_put("rt_fe25519_sq_hw", ["rt_fe25519_sq_hw", None, 3], __th_32)
+    __th_34 = xa_sb_put("rt_p256_mont_mul_hw", ["rt_p256_mont_mul_hw", None, 3], __th_33)
+    __th_35 = xa_sb_put("rt_p256_mont_sq_hw", ["rt_p256_mont_sq_hw", None, 3], __th_34)
+    __th_36 = xa_sb_put("rt_fe25519_add_hw", ["rt_fe25519_add_hw", None, 3], __th_35)
+    __th_37 = xa_sb_put("rt_fe25519_sub_hw", ["rt_fe25519_sub_hw", None, 3], __th_36)
+    __th_38 = xa_sb_put("rt_p256_add_hw", ["rt_p256_add_hw", None, 3], __th_37)
+    __th_39 = xa_sb_put("rt_p256_sub_hw", ["rt_p256_sub_hw", None, 3], __th_38)
+    __th_40 = xa_sb_put("rt_p256_dbl_hw", ["rt_p256_dbl_hw", None, 2], __th_39)
+    __th_41 = xa_sb_put("rt_p256_madd_hw", ["rt_p256_madd_hw", None, 4], __th_40)
+    __th_42 = xa_sb_put("rt_fe25519_ed_dbl_hw", ["rt_fe25519_ed_dbl_hw", None, 3], __th_41)
+    __th_43 = xa_sb_put("rt_fe25519_ed_add_hw", ["rt_fe25519_ed_add_hw", None, 4], __th_42)
+    __th_44 = xa_sb_put("rt_ecc_lookup_hw", ["rt_ecc_lookup_hw", None, 5], __th_43)
+    __th_45 = xa_sb_put("rt_modexp_hw_probe", ["rt_modexp_hw_probe", None, 1], __th_44)
+    __th_46 = xa_sb_put("rt_mont_mul_hw", ["rt_mont_mul_hw", None, 6], __th_45)
+    __th_47 = xa_sb_put("rt_mont_sqr_hw", ["rt_mont_sqr_hw", None, 6], __th_46)
+    __th_48 = xa_sb_put("rt_mont_gather_hw", ["rt_mont_gather_hw", None, 4], __th_47)
+    __th_49 = xa_sb_put("rt_mont_rmodn_hw", ["rt_mont_rmodn_hw", None, 4], __th_48)
+    __th_50 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_49)
+    __th_51 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_50)
+    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_51)
 
 # True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 def xa_air_rt_target_x64_sysv_p(target):
@@ -775,6 +777,8 @@ def xa_air_rt_bclo_table_b(m1):
         ["bytes_aes256_gcm_open_iv", 4],
         ["bytes_chacha20_poly1305_seal", 4],
         ["bytes_chacha20_poly1305_open", 4],
+        ["secret_slot_aead_seal_into", 7],
+        ["secret_slot_aead_open_into", 7],
         ["bytes_sha512", 1],
         ["bytes_sha384", 1],
         ["bytes_sha1", 1],
@@ -3437,6 +3441,8 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_pqc_hw_probe",
         "rt_keccak4x_hw",
         "rt_keccak1x_hw",
+        "rt_keccak1x_avx512",
+        "rt_keccak1x_absorb_avx512",
         "rt_ntt_avx2",
         "rt_pqmul_avx2",
         "rt_ecc_hw_probe",
