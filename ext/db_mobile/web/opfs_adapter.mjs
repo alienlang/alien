@@ -114,7 +114,11 @@ function strengthenGate(a, b) {
 }
 
 /** Pure edition classifier matching lib/db_mobile/store.aln `classify-edition` & Storage Design §3.2. */
-export function classifyEditionValues(expEd, expName, { destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, filesLv }) {
+export function classifyEditionValues(
+  expEd,
+  expName,
+  { destRv, creRv, stbRv, slot0Rv, slot1Rv, log1Stat, log1HeadRv = null, filesLv },
+) {
   const destOk = destRv.kind === 'ok' ? admdDecode(destRv.bytes, expEd, expName) : null;
   if (destOk !== null) {
     return { state: ED_STATE.DESTROYING, destroyRec: destOk, rec: null };
@@ -127,6 +131,7 @@ export function classifyEditionValues(expEd, expName, { destRv, creRv, stbRv, sl
     slot0Rv.kind === 'unreadable' ||
     slot1Rv.kind === 'unreadable' ||
     log1Stat.kind === 'unreadable' ||
+    (log1HeadRv !== null && log1HeadRv.kind === 'unreadable') ||
     filesLv.kind === 'unreadable';
 
   if (unreadable) {
@@ -137,7 +142,21 @@ export function classifyEditionValues(expEd, expName, { destRv, creRv, stbRv, sl
   const stbOk = stbRv.kind === 'ok' ? admtDecode(stbRv.bytes, expEd, expName) : null;
   const s0Hdr = slot0Rv.kind === 'ok' ? parseAdmnSlotHeader(slot0Rv.bytes) : null;
   const s1Hdr = slot1Rv.kind === 'ok' ? parseAdmnSlotHeader(slot1Rv.bytes) : null;
-  const log1Used = log1Stat.kind === 'size' && log1Stat.size > ADML_HEADER_BYTES;
+  let log1Used = log1Stat.kind === 'size' && log1Stat.size > ADML_HEADER_BYTES;
+  if (log1Used && log1Stat.size === 100 && log1HeadRv !== null && log1HeadRv.kind === 'ok') {
+    const b = log1HeadRv.bytes;
+    if (
+      b.byteLength >= 6 &&
+      b[0] === 0x41 &&
+      b[1] === 0x44 &&
+      b[2] === 0x4d &&
+      b[3] === 0x45 &&
+      b[4] === 1 &&
+      b[5] === 2
+    ) {
+      log1Used = false;
+    }
+  }
   const extraFiles = filesLv.kind === 'ok' && filesLv.files.some((f) => isPostCreateEngineFile(f));
   const evUse =
     s1Hdr !== null ||
@@ -942,6 +961,10 @@ export class OpfsAdapter {
     const slot0Rv = await this._readFileVal(edDirHandle, 'manifest.0', ADMN_SLOT_BYTES);
     const slot1Rv = await this._readFileVal(edDirHandle, 'manifest.1', ADMN_SLOT_BYTES);
     const log1Stat = await this._statFileVal(edDirHandle, 'log-1.adml');
+    const log1HeadRv =
+      log1Stat.kind === 'size' && log1Stat.size === 100
+        ? await this._readFileVal(edDirHandle, 'log-1.adml', 100)
+        : null;
     const filesLv = await this._listDirVal(edDirHandle);
 
     const cls = classifyEditionValues(edId, encName, {
@@ -951,6 +974,7 @@ export class OpfsAdapter {
       slot0Rv,
       slot1Rv,
       log1Stat,
+      log1HeadRv,
       filesLv,
     });
 
