@@ -554,12 +554,13 @@
 
 ;; `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 ;; first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+;; Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 (def xa-dws-x64-assign (pos ks w acc)
   (cond
     ((or (null ks) (not (pairp pos))) acc)
     ((eq pos (nth w (car ks))) (xa-dws-x64-assign pos (cdr ks) w acc))
     (t (xa-dws-x64-assign (cdr pos) ks w
-         (cons (cons (car pos) (cons (nth 2 (car ks)) (nth 3 (car ks)))) acc)))))
+         (cons (cons (car pos) (cons (nth 2 (car ks)) (if (fx= w 0) (nth 3 (car ks)) nil))) acc)))))
 
 ;; Bucket the `(instruction . info)` pairs `rev` (reverse program order) by instruction content.
 (def xa-dws-x64-bucket (rev m)
@@ -757,16 +758,20 @@
               (cdr ir))))))
 
 ;; Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-;; after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-(def xa-dws-emit-labels (pairs fl cur k seq sv-m inl-ctx a64 acc)
+;; after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+;; or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+(def xa-dws-emit-labels (pairs fl cur k seq sv-m inl-ctx a64 after-nf acc)
   (if (null pairs)
     (cons (reverse acc) inl-ctx)
     (let* ((p (car pairs))
            (ins (car p))
            (info (cdr p))
+           (is-non (if a64 (xa-dws-a64-non-ins-p ins) (or (not (pairp ins)) (eq (car ins) 0))))
            (src0 (if (pairp info) (car info) nil))
            (cur-ch (xa-dws-src-chain cur))
-           (src (if (and (pairp info) (null src0) (pairp cur-ch)) (nth 1 (car cur-ch)) src0))
+           (close-inl (and (not is-non) (pairp cur-ch)
+                           (or (and (pairp info) (null src0)) (and after-nf (null info)))))
+           (src (if close-inl (nth 1 (car cur-ch)) src0))
            (skip-pre (and (not a64) (pairp ins) (eq (car ins) 150)))
            (emit-s (and (not skip-pre) (not (null src)) (not (equal src cur))))
            (sr (if emit-s (xa-dws-mk-stmt-lbl fl k src inl-ctx) nil))
@@ -774,10 +779,11 @@
            (inl1 (if emit-s (cdr sr) inl-ctx))
            (cur1 (if emit-s src cur))
            (k1 (if emit-s (fx+ k 1) k))
-           (vidxs (if (or (null sv-m) (xa-dws-nofall-ir-p ins a64)) nil (get sv-m seq)))
+           (nf-p (and (not is-non) (xa-dws-nofall-ir-p ins a64)))
+           (vidxs (if (or (null sv-m) nf-p) nil (get sv-m seq)))
            (next-150 (and (not a64) (pairp (cdr pairs)) (pairp (car (car (cdr pairs)))) (eq (car (car (car (cdr pairs)))) 150)))
            (acc2 (if (and (pairp vidxs) (not next-150)) (xa-dws-emit-vs-lbls vidxs fl a64 acc1) acc1)))
-      (xa-dws-emit-labels (cdr pairs) fl cur1 k1 (fx+ seq 1) sv-m inl1 a64 acc2))))
+      (xa-dws-emit-labels (cdr pairs) fl cur1 k1 (fx+ seq 1) sv-m inl1 a64 (if is-non after-nf nf-p) acc2))))
 
 ;; Final x86-64 IR labeling & `-g` metadata capture for one function: emits statement, inline-site, and local-var
 ;; start labels, stores resolved locals and interned inline chains in `cmod`'s `:dbg`, and resets checkpoints.
@@ -795,7 +801,7 @@
              (mr (xa-dws-match-ir (cdr ir) dm vm nil 0 nil (map)))
              (sv-m (if (null vm) nil (xa-dws-seq-vars (map-keys vm) vm (cdr mr) (map))))
              (inl0 (if (fx> (vec-len d) 3) (at d 3) (vec 1 (map) (map))))
-             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 nil nil))
+             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 nil nil nil))
              (flm0 (if (fx> (vec-len d) 4) (at d 4) (map)))
              (flm1 (if (null rlocs) flm0 (put flm0 fl rlocs)))
              (cmod1 (xa-cmod-upd cmod :dbg (vec (at d 0) (at d 1) nil (cdr er) flm1))))
@@ -818,7 +824,7 @@
              (mr (xa-dws-match-ir (cdr ir) dm vm t 0 nil (map)))
              (sv-m (if (null vm) nil (xa-dws-seq-vars (map-keys vm) vm (cdr mr) (map))))
              (inl0 (if (fx> (vec-len d) 3) (at d 3) (vec 1 (map) (map))))
-             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 t nil))
+             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 t nil nil))
              (flm0 (if (fx> (vec-len d) 4) (at d 4) (map)))
              (flm1 (if (null rlocs) flm0 (put flm0 fl rlocs)))
              (cmod1 (xa-cmod-upd cmod :dbg (vec (at d 0) (at d 1) nil (cdr er) flm1))))
