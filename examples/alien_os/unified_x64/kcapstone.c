@@ -990,7 +990,10 @@ int capstone_reaper_step(void) {
         spin_unlock(&shoot_lock);
         if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
         __atomic_store_n(&percpu[c0].timer_on, prev_tmr, __ATOMIC_RELEASE);
-        if (tw < 0) quiesced = 0;
+        if (tw < 0) {
+            print("CAPSTONE_TLB_WAIT_TIMEOUT tlb_wait\n");
+            quiesced = 0;
+        }
     }
 
     if (!quiesced) {
@@ -1582,6 +1585,7 @@ static void sys_ipc_send_cap(unsigned d, u64 *f) {
                 spin_unlock(&shoot_lock);
                 if (!(rf_irq & 0x200ull)) __asm__ volatile("cli" ::: "memory");
                 if (tw < 0) {
+                    print("CAPSTONE_TLB_WAIT_TIMEOUT tlb_wait\n");
                     rf = spin_lock_irqsave(&frame_lock);
                     dst->ring_reserved--;
                     dst->ipc_in_flight--;
