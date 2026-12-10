@@ -639,10 +639,23 @@
                                               (ifclifecycle-owner-handle-gen ifc) q)
                          nil)))
 
-  ;; Transition an interface to terminal DEAD (no broker quarantine) on ACT-LOST or < 4 healthy buffers (M2).
+  ;; Transition a DOWN interface to terminal DEAD (no broker quarantine) on ACT-LOST or < 4 healthy buffers.
+  ;; Idempotent on DEAD; refuses UP, STARTING, or FENCING fail-closed with ERR_STATE so live state is never bypassed.
   (def net-ifc-on-fatal-buf-loss ((st cs/NetBrokerState) (ifc IfcLifecycle) (tbl TupleTable)
                                   (code str)) -> IfcFsmResult
-    (ifc-orderly-to-dead st ifc tbl (ifclifecycle-hal-latched ifc) t code))
+    (let ((fs (ifclifecycle-fsm-state ifc))
+          (q (core/net-quarantined-p st)))
+      (cond
+        ((fx= fs (IFC-FSM-DOWN))
+         (ifc-orderly-to-dead st ifc tbl (ifclifecycle-hal-latched ifc) t code))
+        ((fx= fs (IFC-FSM-DEAD))
+         (make-ifcfsmresult t "OK" st ifc tbl
+                            (abi/make-netoutcome (abi/NetOk) "dead" 1 0 0 0 "" 0 0 q)
+                            nil))
+        (t
+         (make-ifcfsmresult nil "ERR_STATE" st ifc tbl
+                            (abi/make-netoutcome (abi/NetErrClean) "ERR_STATE" 1 0 0 0 "" 0 0 q)
+                            nil)))))
 
   ;; Admin-free HAL-originated power-latch entrypoint across ALL 7 IfcLifecycle states (v2 Section 3.2).
   ;; UP -> FENCING(planned); STARTING -> FENCING(planned, partial-start-pending); FENCING -> latch in place;

@@ -130,6 +130,18 @@
       (hallinkstate-link-up link) (hallinkstate-mac link)
       flushed (hallinkstate-checked-interlock-present link)))
 
+  ;; Return a HalLinkState copy with updated link-up flag when transitioning to DEAD.
+  (def- hal-link-with-up ((link HalLinkState) (up bool)) -> HalLinkState
+    (make-hallinkstate
+      (hallinkstate-ifc-id link) (hallinkstate-ifc-epoch link)
+      (hallinkstate-group-id link) (hallinkstate-expected-group-gen link)
+      (hallinkstate-qual link) (hallinkstate-qualified link)
+      (hallinkstate-non-coherent link) (hallinkstate-dma-sync-cpu link)
+      (hallinkstate-dma-sync-dev link) (hallinkstate-rx-bufs link) (hallinkstate-tx-bufs link)
+      (hallinkstate-tx-credits link) (hallinkstate-tx-max-credits link)
+      up (hallinkstate-mac link)
+      (hallinkstate-old-epoch-flushed link) (hallinkstate-checked-interlock-present link)))
+
   ;; Build LinkFacts for l2l3 RX/TX normalization with HAL rx-prefix = 0 and rx-span = 1514.
   (def hal-link-facts ((link HalLinkState) (ipv4 str) (prefix-len i64) (mtu i64)) -> l2/LinkFacts
     (l2/make-linkfacts-hal (hallinkstate-ifc-id link) (hallinkstate-ifc-epoch link)
@@ -559,11 +571,13 @@
       (cond
         ((not (hallinkstate-qualified link))
          (make-hallinkstepout nil "ERR_STATE" link reg broker ifc-st tbl ""))
-        ;; ACT-LOST or < 4 healthy RX/TX buffers transitions interface directly to DEAD (M2).
+        ((not (fx= (ifc/ifclifecycle-fsm-state ifc-st) (ifc/IFC-FSM-DOWN)))
+         (make-hallinkstepout nil "ERR_STATE" link reg broker ifc-st tbl ""))
+        ;; ACT-LOST or < 4 healthy RX/TX buffers on a DOWN interface transitions directly to DEAD (M2).
         ((or any-lost (and all-rel (or (fx< hrx (ifc/IFC-MIN-HEALTHY-RX-BUFS))
                                        (fx< htx (ifc/IFC-MIN-HEALTHY-TX-BUFS)))))
          (let ((dr (ifc/net-ifc-on-fatal-buf-loss broker ifc-st tbl "ERR_STATE")))
-           (make-hallinkstepout nil "ERR_STATE" link reg
+           (make-hallinkstepout nil "ERR_STATE" (hal-link-with-up link nil) reg
                                 (ifc/ifcfsmresult-broker dr) (ifc/ifcfsmresult-ifc dr)
                                 (ifc/ifcfsmresult-tuple-tbl dr) "")))
         ((not all-rel)
