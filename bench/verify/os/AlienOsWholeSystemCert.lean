@@ -304,6 +304,17 @@ def heldOf (d : Int) : Int := orAll (
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
   decide
 
+def aoswl1Digest : String := ""
+def aosvp1Digest : String := ""
+
+theorem wos_v2_wl_profile_matrix_ok :
+    os_net_wl_access_os_wl_profile_matrix_ok_typed (os_whole_access_os_wc_tier_wl_profile_typed 1) 0 = true /\ aoswl1Digest.length = 0 := by
+  decide
+
+theorem wos_v2_vlt_profile_matrix_ok :
+    os_vault_access_os_vlt_profile_matrix_ok_typed (os_whole_access_os_wc_tier_vlt_profile_typed 1) 0 0 0 0 = true /\ aosvp1Digest.length = 0 := by
+  decide
+
 theorem wos_counter_t1_within_manifest :
     (netCaps.any fun c => c.dom == 9) = true /\
     (netCaps.all fun c => c.dom != 9 || netCeils.any fun k => k.dom == 9 && k.host == c.host && k.path == c.path &&
@@ -429,6 +440,17 @@ def heldOf (d : Int) : Int := orAll (
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
   decide
 
+def aoswl1Digest : String := ""
+def aosvp1Digest : String := ""
+
+theorem wos_v2_wl_profile_matrix_ok :
+    os_net_wl_access_os_wl_profile_matrix_ok_typed (os_whole_access_os_wc_tier_wl_profile_typed 2) 0 = true /\ aoswl1Digest.length = 0 := by
+  decide
+
+theorem wos_v2_vlt_profile_matrix_ok :
+    os_vault_access_os_vlt_profile_matrix_ok_typed (os_whole_access_os_wc_tier_vlt_profile_typed 2) 0 0 0 0 = true /\ aosvp1Digest.length = 0 := by
+  decide
+
 end T1Enc
 
 namespace T2
@@ -549,6 +571,17 @@ def heldOf (d : Int) : Int := orAll (
   (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))
 
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
+  decide
+
+def aoswl1Digest : String := ""
+def aosvp1Digest : String := "900add2d8f590a201d2b7f2ead951f42fd01a0ac11c140392d5852fb5b54f205"
+
+theorem wos_v2_wl_profile_matrix_ok :
+    os_net_wl_access_os_wl_profile_matrix_ok_typed (os_whole_access_os_wc_tier_wl_profile_typed 4) 0 = true /\ aoswl1Digest.length = 0 := by
+  decide
+
+theorem wos_v2_vlt_profile_matrix_ok :
+    os_vault_access_os_vlt_profile_matrix_ok_typed (os_whole_access_os_wc_tier_vlt_profile_typed 4) 1 0 0 0 = true /\ aosvp1Digest.length = 64 := by
   decide
 
 theorem wos_alienpic_upload_bound_photo_only :
@@ -698,6 +731,17 @@ def heldOf (d : Int) : Int := orAll (
   (ksCeils.filter (fun k => k.dom == d)).map (fun k => ksHeld k.ops))
 
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
+  decide
+
+def aoswl1Digest : String := ""
+def aosvp1Digest : String := "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7"
+
+theorem wos_v2_wl_profile_matrix_ok :
+    os_net_wl_access_os_wl_profile_matrix_ok_typed (os_whole_access_os_wc_tier_wl_profile_typed 5) 0 = true /\ aoswl1Digest.length = 0 := by
+  decide
+
+theorem wos_v2_vlt_profile_matrix_ok :
+    os_vault_access_os_vlt_profile_matrix_ok_typed (os_whole_access_os_wc_tier_vlt_profile_typed 5) 1 0 0 1 = true /\ aosvp1Digest.length = 64 := by
   decide
 
 theorem wos_files_system_view_never_leaves :
@@ -1139,6 +1183,17 @@ def heldOf (d : Int) : Int := orAll (
 theorem wos_held_matches_rows : (apps.all fun a => a.held == heldOf a.dom_id) = true := by
   decide
 
+def aoswl1Digest : String := "f50fd756831d70cbbf4a5d500c5ef5c6cae8de88f9d311d67c2c47c1accf7949"
+def aosvp1Digest : String := "e0355855ad192d64aa2cc01a035f1934b5020b90a28f40d26cfaa06729e0ab76"
+
+theorem wos_v2_wl_profile_matrix_ok :
+    os_net_wl_access_os_wl_profile_matrix_ok_typed (os_whole_access_os_wc_tier_wl_profile_typed 6) 1 = true /\ aoswl1Digest.length = 64 := by
+  decide
+
+theorem wos_v2_vlt_profile_matrix_ok :
+    os_vault_access_os_vlt_profile_matrix_ok_typed (os_whole_access_os_wc_tier_vlt_profile_typed 6) 1 0 0 0 = true /\ aosvp1Digest.length = 64 := by
+  decide
+
 end T3Hw
 
 end AlienOsWholeSystemCert
@@ -1149,6 +1204,8 @@ end AlienOsWholeSystemCert
 #print axioms AlienOsWholeSystemCert.T1.wos_all_caps_within_ceilings
 #print axioms AlienOsWholeSystemCert.T1.wos_no_app_holds_priv_authority
 #print axioms AlienOsWholeSystemCert.T1.wos_held_matches_rows
+#print axioms AlienOsWholeSystemCert.T1.wos_v2_wl_profile_matrix_ok
+#print axioms AlienOsWholeSystemCert.T1.wos_v2_vlt_profile_matrix_ok
 #print axioms AlienOsWholeSystemCert.T1.wos_counter_t1_within_manifest
 #print axioms AlienOsWholeSystemCert.T1.wos_counter_no_ui_no_devices
 #print axioms AlienOsWholeSystemCert.T1Enc.wos_aosw1_digest_pinned
@@ -1157,12 +1214,16 @@ end AlienOsWholeSystemCert
 #print axioms AlienOsWholeSystemCert.T1Enc.wos_all_caps_within_ceilings
 #print axioms AlienOsWholeSystemCert.T1Enc.wos_no_app_holds_priv_authority
 #print axioms AlienOsWholeSystemCert.T1Enc.wos_held_matches_rows
+#print axioms AlienOsWholeSystemCert.T1Enc.wos_v2_wl_profile_matrix_ok
+#print axioms AlienOsWholeSystemCert.T1Enc.wos_v2_vlt_profile_matrix_ok
 #print axioms AlienOsWholeSystemCert.T2.wos_aosw1_digest_pinned
 #print axioms AlienOsWholeSystemCert.T2.wos_profile_digests_pinned
 #print axioms AlienOsWholeSystemCert.T2.wos_all_launch_rows_consistent
 #print axioms AlienOsWholeSystemCert.T2.wos_all_caps_within_ceilings
 #print axioms AlienOsWholeSystemCert.T2.wos_no_app_holds_priv_authority
 #print axioms AlienOsWholeSystemCert.T2.wos_held_matches_rows
+#print axioms AlienOsWholeSystemCert.T2.wos_v2_wl_profile_matrix_ok
+#print axioms AlienOsWholeSystemCert.T2.wos_v2_vlt_profile_matrix_ok
 #print axioms AlienOsWholeSystemCert.T2.wos_alienpic_upload_bound_photo_only
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_aosw1_digest_pinned
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_profile_digests_pinned
@@ -1170,6 +1231,8 @@ end AlienOsWholeSystemCert
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_all_caps_within_ceilings
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_no_app_holds_priv_authority
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_held_matches_rows
+#print axioms AlienOsWholeSystemCert.T3Wasm.wos_v2_wl_profile_matrix_ok
+#print axioms AlienOsWholeSystemCert.T3Wasm.wos_v2_vlt_profile_matrix_ok
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_files_system_view_never_leaves
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_files_picker_mint
 #print axioms AlienOsWholeSystemCert.T3Wasm.wos_alienpic_photos_never_to_ai
@@ -1183,3 +1246,5 @@ end AlienOsWholeSystemCert
 #print axioms AlienOsWholeSystemCert.T3Hw.wos_all_caps_within_ceilings
 #print axioms AlienOsWholeSystemCert.T3Hw.wos_no_app_holds_priv_authority
 #print axioms AlienOsWholeSystemCert.T3Hw.wos_held_matches_rows
+#print axioms AlienOsWholeSystemCert.T3Hw.wos_v2_wl_profile_matrix_ok
+#print axioms AlienOsWholeSystemCert.T3Hw.wos_v2_vlt_profile_matrix_ok

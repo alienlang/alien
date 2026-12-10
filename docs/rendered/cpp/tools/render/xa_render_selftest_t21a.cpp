@@ -551,7 +551,32 @@ inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return
       cast,
       al_list("(newtype userid i64)", "(make-userid 20)", "(userid-val a)")
     ));
-  const auto th_ok = xar_thread_bad_head_p("newtype");
+  const auto th_ok = al_and(
+    xar_thread_bad_head_p("newtype"),
+    [&]() -> AlVal {
+      return al_and(
+        xar_thread_bad_head_p("pack-dyn"),
+        [&]() -> AlVal {
+          return al_and(
+            xar_thread_bad_head_p("quasiquote"),
+            [&]() -> AlVal {
+              return al_and(
+                xar_thread_bad_head_p("unquote"),
+                [&]() -> AlVal {
+                  return al_and(
+                    xar_thread_bad_head_p("unquote-splicing"),
+                    [&]() -> AlVal {
+                      return xar_thread_bad_head_p("defmacro");
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
   const auto py_ok = xar_st_run_py(td, "t21a py", py, "print(run_nt())", "42");
   const auto js_ok = xar_st_run_js(td, "t21a js", js, "console.log(runNt().toString());", "42");
   const auto ts_ok = xar_t21a_check_tsc(td, "t21a_nt", ts);

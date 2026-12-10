@@ -296,9 +296,36 @@
            (let ((nv (fx+ (fx* acc 10) (fx- b 48))))
              (if (fx> nv max-v) -1 (parse-clen-strict st (fx+ i 1) n nv max-v))))))))
 
-  ;; Parsed HTTP/1.1 headers (anchored line-by-line, case-insensitive, duplicate Content-Length rejected!).
+  ;; True iff byte b is an RFC 9110 tchar valid inside an HTTP header field name.
+  (def- http-tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
+        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
+        (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  ;; True iff s[i..n) is a non-empty RFC 9110 token without whitespace or control bytes.
+  (def- valid-http-name-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((or (fx<= n 0) (fx> n 256)) nil)
+      ((fx>= i n) t)
+      ((http-tchar-p (byte s i)) (valid-http-name-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff s[i..n) contains only HTAB, visible ASCII (32..126), or obs-text (>= 128), rejecting CR/LF/NUL/CTL.
+  (def- valid-http-val-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
+          (valid-http-val-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Parsed HTTP/1.1 headers (anchored line-by-line, case-insensitive, duplicate Content-Length/Auth & TE rejected).
   (struct HttpParsedHdrs
     (auth-tok str)
+    (has-auth bool)
     (accept-val str)
     (clen i64)
     (has-clen bool))
@@ -315,30 +342,45 @@
              (col (bytes-find-byte line 0 58)))
         (if (fx<= col 0)
           (res/Err "malformed HTTP header line")
-          (let* ((k (string-downcase (trim-ws (sub line 0 col))))
-                 (v (trim-ws (sub line (fx+ col 1) (len line)))))
+          (let ((raw-k (sub line 0 col))
+                (raw-v (sub line (fx+ col 1) (len line))))
             (cond
-              ((equal k "content-length")
-               (if (httpparsedhdrs-has-clen st)
-                 (res/Err "duplicate Content-Length header")
-                 (let ((cv (parse-clen-strict v 0 (len v) 0 max-b)))
-                   (if (fx< cv 0)
-                     (res/Err "invalid or oversized Content-Length")
-                     (parse-http-hdrs-loop hdrs next-p end max-b
-                                           (make-httpparsedhdrs (httpparsedhdrs-auth-tok st)
-                                                                (httpparsedhdrs-accept-val st) cv t))))))
-              ((equal k "authorization")
-               (let ((tok (if (and (fx>= (len v) 7) (equal (string-downcase (sub v 0 7)) "bearer "))
-                            (sub v 7 (len v))
-                            "")))
-                 (parse-http-hdrs-loop hdrs next-p end max-b
-                                       (make-httpparsedhdrs tok (httpparsedhdrs-accept-val st)
-                                                            (httpparsedhdrs-clen st) (httpparsedhdrs-has-clen st)))))
-              ((equal k "accept")
-               (parse-http-hdrs-loop hdrs next-p end max-b
-                                     (make-httpparsedhdrs (httpparsedhdrs-auth-tok st) (string-downcase v)
-                                                          (httpparsedhdrs-clen st) (httpparsedhdrs-has-clen st))))
-              (t (parse-http-hdrs-loop hdrs next-p end max-b st))))))))
+              ((not (valid-http-name-p raw-k 0 col))
+               (res/Err "invalid HTTP header name"))
+              ((not (valid-http-val-p raw-v 0 (len raw-v)))
+               (res/Err "invalid control byte in HTTP header value"))
+              (t
+               (let ((k (string-downcase raw-k))
+                     (v (trim-ws raw-v)))
+                 (cond
+                   ((equal k "transfer-encoding")
+                    (res/Err "Transfer-Encoding is not supported"))
+                   ((equal k "content-length")
+                    (if (httpparsedhdrs-has-clen st)
+                      (res/Err "duplicate Content-Length header")
+                      (let ((cv (parse-clen-strict v 0 (len v) 0 max-b)))
+                        (if (fx< cv 0)
+                          (res/Err "invalid or oversized Content-Length")
+                          (parse-http-hdrs-loop hdrs next-p end max-b
+                                                (make-httpparsedhdrs (httpparsedhdrs-auth-tok st)
+                                                                     (httpparsedhdrs-has-auth st)
+                                                                     (httpparsedhdrs-accept-val st) cv t))))))
+                   ((equal k "authorization")
+                    (if (httpparsedhdrs-has-auth st)
+                      (res/Err "duplicate Authorization header")
+                      (let ((tok (if (and (fx>= (len v) 7) (equal (string-downcase (sub v 0 7)) "bearer "))
+                                   (sub v 7 (len v))
+                                   "")))
+                        (parse-http-hdrs-loop hdrs next-p end max-b
+                                              (make-httpparsedhdrs tok t (httpparsedhdrs-accept-val st)
+                                                                   (httpparsedhdrs-clen st) (httpparsedhdrs-has-clen st))))))
+                   ((equal k "accept")
+                    (parse-http-hdrs-loop hdrs next-p end max-b
+                                          (make-httpparsedhdrs (httpparsedhdrs-auth-tok st)
+                                                               (httpparsedhdrs-has-auth st)
+                                                               (string-downcase v)
+                                                               (httpparsedhdrs-clen st) (httpparsedhdrs-has-clen st))))
+                   (t (parse-http-hdrs-loop hdrs next-p end max-b st)))))))))))
 
   ;; Handle one complete HTTP/1.1 request string against catalog, returning `(pair new-catalog http-response-bytes)`.
   (def dw-http-handle-request ((wcat DwWireCatalog) (req str)) -> (pair DwWireCatalog str)
@@ -349,13 +391,17 @@
         (let* ((rl-end (let ((p (string-find req "\r\n" 0))) (if (or (fx< p 0) (fx> p hend)) hend p)))
                (rline (sub req 0 rl-end))
                (sp1 (bytes-find-byte rline 0 32))
-               (sp2 (if (fx> sp1 0) (bytes-find-byte rline (fx+ sp1 1) 32) -1)))
-          (if (or (fx<= sp1 0) (fx<= sp2 sp1))
+               (sp2 (if (fx> sp1 0) (bytes-find-byte rline (fx+ sp1 1) 32) -1))
+               (sp3 (if (fx> sp2 sp1) (bytes-find-byte rline (fx+ sp2 1) 32) -1))
+               (ver (if (fx> sp2 sp1) (sub rline (fx+ sp2 1) (len rline)) "")))
+          (if (or (fx<= sp1 0) (fx<= sp2 sp1) (fx>= sp3 0)
+                  (not (valid-http-val-p rline 0 (len rline)))
+                  (not (or (equal ver "HTTP/1.1") (equal ver "HTTP/1.0"))))
             (cons wcat (http-resp 400 "Bad Request" "text/plain" "malformed request line"))
             (let ((meth (sub rline 0 sp1))
                   (path (sub rline (fx+ sp1 1) sp2))
                   (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend)))
-              (match (parse-http-hdrs-loop req hstart hend mfb (make-httpparsedhdrs "" "" 0 nil))
+              (match (parse-http-hdrs-loop req hstart hend mfb (make-httpparsedhdrs "" nil "" 0 nil))
                 ((res/Err msg) (cons wcat (http-resp 400 "Bad Request" "text/plain" msg)))
                 ((res/Ok ph)
                  (let* ((bstart (fx+ hend 4))
@@ -468,7 +514,7 @@
                 (hend (cdr pr))
                 (rl-end (let ((p (string-find buf "\r\n" 0))) (if (or (fx< p 0) (fx> p hend)) hend p)))
                 (hstart (if (fx< rl-end hend) (fx+ rl-end 2) hend)))
-           (match (parse-http-hdrs-loop buf hstart hend max-b (make-httpparsedhdrs "" "" 0 nil))
+           (match (parse-http-hdrs-loop buf hstart hend max-b (make-httpparsedhdrs "" nil "" 0 nil))
              ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
              ((res/Ok ph)
               (if (not (check-auth-ok cfg (httpparsedhdrs-auth-tok ph)))

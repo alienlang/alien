@@ -24,12 +24,16 @@
     passed
     (progn (print-err (cat "[FAIL] os_whole_proof: " msg)) nil)))
 
-;; The 20 composed roots in Appendix A order.
+;; All 33 composed roots (20 V1 + os-wc-v2-path-sink + 13 V2) extracted into OsWholeSystemExtracted.
 (def- roots () -> (list str)
   (list "os-wc-path-sink" "os-wc-flow-transfer-ok" "os-wc-render-ok" "os-wc-consent-mint-ok" "os-wc-consent-export-ok"
         "os-wc-coherent-p" "os-wc-epoch-step-ok" "os-wc-epoch-revokes-p" "os-wc-launch-record-ok" "os-wc-supervisor-p"
         "os-wc-held-gate-p" "os-wc-policy-update-ok" "os-wc-ks-priv-ok" "os-wc-dma-map-ok" "os-wc-flash-write-ok"
-        "os-wc-kind-bit" "os-wc-fs-within-p" "os-wc-net-within-p" "os-wc-ui-within-p" "os-wc-dev-within-p"))
+        "os-wc-kind-bit" "os-wc-fs-within-p" "os-wc-net-within-p" "os-wc-ui-within-p" "os-wc-dev-within-p"
+        "os-wc-v2-path-sink" "os-wc-wl-driver-containment-ok" "os-wc-wl-tx-route-ok" "os-wc-wl-scan-gate-ok"
+        "os-wc-wl-wpan-gate-ok" "os-wc-wl-wwan-gate-ok" "os-wc-wl-ble-att-gate-ok" "os-wc-vault-space-isolation-ok"
+        "os-wc-vault-blind-lease-ok" "os-wc-vault-blind-commit-ok" "os-wc-vault-ui-reveal-ok" "os-wc-vault-os-cred-ok"
+        "os-wc-v2-ext-coherent-p" "os-wc-v2-ext-epoch-revokes-p"))
 
 ;; The alien-lean --roots argument.
 (def- roots-arg () -> str
@@ -49,18 +53,20 @@
                      (t ""))))
       (def-names (cdr ls) (if (equal t0 "") acc (cons (car (s/split-ws t0)) acc))))))
 
-;; Section 7 item 3 (Lean-free): typed companions, the W5c bridge set and the frozen non-typed allowlist.
+;; Section 7 item 3 (Lean-free): typed companions, the W5c + W5-V2 bridge set and the frozen non-typed allowlist.
 (def- test-structure ((root str)) -> bool (!io !fs-ro !exec !try)
   (let* ((ext (read-file (sh/path-join root "bench/verify/os/OsWholeSystemExtracted.lean")))
-         (saf (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean")))
+         (saf1 (read-file (sh/path-join root "bench/verify/os/OsWholeSystemSafety.lean")))
+         (saf2 (read-file (sh/path-join root "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean")))
+         (saf-all (cat saf1 "\n" saf2))
          (names (def-names (s/split-lines ext) nil))
          (typed (keep names t nil))
          (untyped (s/sort-strings (keep names nil nil)))
-         (ok (chk (all-typed-roots (roots) names) "every composed root has a _typed companion" t))
-         (ok (chk (bridges-ok typed saf) "every copied kernel _typed definition has its W5c bridge lemma" ok))
-         (ok (and (inventory-ok root saf) ok))
+         (ok (chk (all-typed-roots (roots) names) "every composed root (V1+V2) has a _typed companion" t))
+         (ok (chk (bridges-ok typed saf-all) "every copied kernel _typed definition has its W5c/W5-V2 bridge lemma" ok))
+         (ok (and (inventory-ok root saf1) ok))
          (h (s/bytes-to-hex (sha256 (string-join untyped "\n")))))
-    (chk (and (fx= (len untyped) 246) (equal h "395f44942ed43a93781eabe63565094ae727b67d25c6383c8f8f42ce3f860d3f"))
+    (chk (and (fx= (len untyped) 291) (equal h "cef0630e31e801f93b24f63c8ba6d8aa4497b95f3db3c066f7d9a79b6784ca44"))
          (cat "the non-_typed definitions match the frozen allowlist (" (str (len untyped)) " names, sha256 " h ")") ok)))
 
 ;; The normalized conjunct lines of theorem nm: from the line after `theorem nm :` through the line ending in ":=",
@@ -294,7 +300,8 @@
 ;; The dependency stages of the base oleans (OsWholeSystemSafety's direct imports and their closure).
 (def- base-stages () -> (list (list str))
   (list (list "AlienPrelude")
-        (list "os/OsAccessExtracted" "os/OsNetAccessExtracted" "os/OsUiAccessExtracted" "os/OsDevAccessExtracted" "os/OsBootAccessExtracted")
+        (list "os/OsAccessExtracted" "os/OsNetAccessExtracted" "os/OsUiAccessExtracted" "os/OsDevAccessExtracted"
+              "os/OsBootAccessExtracted" "os/OsNetWlExtracted" "vault/OsVaultExtracted")
         (list "os/OsAccessSafety" "os/OsNetAccessSafety" "os/OsNetAccessBridge" "os/OsUiAccessSafety" "os/OsDevAccessSafety"
               "os/OsBootAccessSafety")))
 
@@ -587,7 +594,8 @@
               -1
               (let* ((base (sh/path-join tdir "base")) (_ (sh/mkdir-p base))
                      (lean-j4 (make-lean-j4 tdir lean-bin))
-                     (mods (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
+                     (mods (list "OsWholeSystemExtracted" "OsWholeSystemSafety" "OsWholeSystemSafetyV2"
+                                 "OsWholeSystemObligations" "AlienOsWholeSystemCert"))
                      (_ (run-jobs tdir (append (verify-jobs root lean-j4 tdir mods nil) (list (base-job root lean-bin base)))))
                      (v (verify-results tdir mods t))
                      (mu (test-mutations root lean-bin tdir base))

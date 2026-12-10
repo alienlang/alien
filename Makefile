@@ -1415,6 +1415,7 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/whole_v2/OsWholeSystemSafetyV2.lean ] || { echo "ERROR: missing bench/verify/whole_v2/OsWholeSystemSafetyV2.lean" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_whole_access_test.aln --require-lean $(ALIENFS_MODULARITY_BASE_ARGS); \
 	build/alien-run --lib-dir lib tools/os_whole_audit.aln --canonical --check bench/verify/os/AlienOsWholeSystemCert.lean
 
@@ -1515,7 +1516,7 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_ui_end2end_test.aln --require-lean
 
 # Run the AlienOS desktop suite (runtime checks; Lean and KVM gates run when lean / /dev/kvm are available).
-test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run
+test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_ui_hw_sm_test.aln; \
@@ -1525,6 +1526,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_hw_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_hw_a64_test.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \

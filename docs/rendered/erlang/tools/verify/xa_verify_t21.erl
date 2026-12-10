@@ -4930,6 +4930,16 @@ xat21_st_bad() ->
             "exceeds the closed-world budget (512 cases)"
         ]),
         al_vec([
+            "t21_thread_bad_pack_dyn",
+            "(def f ((x i64)) -> i64 (ensures (= result x)) (->> x (pack-dyn Foo)))",
+            "Invalid ->> step:"
+        ]),
+        al_vec([
+            "t21_thread_bad_if_some",
+            "(def f ((x (? i64))) -> i64 (->> x (if-some (v 1) v)))",
+            "Invalid ->> step:"
+        ]),
+        al_vec([
             "t21_law_dyn",
             "(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (law lget ((d (dyn Get))) (get-val d) (get-val d)) (def bad ((d (dyn Get))) -> i64 0) (def main () -> i64 (bad (pack-dyn Get (make-One 3))))",
             "(dyn get) in law lget"

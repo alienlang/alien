@@ -13,8 +13,10 @@ export function xalT21DynDesugar(forms: unknown, pre: unknown, roots: unknown): 
   if ((!al_truthy(xat21HasDynP([forms])))) {
     return cons(true, forms);
   } else {
-    const xf = xalExpandThreadForms(forms);
-    return xat21DynDesugar(xf, pre, xalT18bComputeReach(xf, roots));
+    return xalLetOk(
+      xf(xalExpandThreadForms(forms))(),
+      xat21DynDesugar(xf, pre, xalT18bComputeReach(xf, roots))
+    );
   }
 }
 

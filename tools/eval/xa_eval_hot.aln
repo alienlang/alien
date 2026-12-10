@@ -1128,7 +1128,7 @@
     ((and (pairp step) (xae-proper-list-p step))
      (let ((shd (car step)))
        (if (or (pairp shd)
-               (and (symbolp shd) (not (xae-thread-bad-head-p (string-downcase (str shd))))))
+               (and (symbolp shd) (not (null shd)) (not (xae-thread-bad-head-p (string-downcase (str shd))))))
          t
          (xae-raise (cat "Invalid ->> step: " (xae-format-sexp step))))))
     (t (xae-raise (cat "Invalid ->> step: " (xae-format-sexp step))))))

@@ -2828,7 +2828,8 @@ export function xrtMtMlJobs(cfg: unknown): unknown {
     xrtCmdJob("gc-los-nonmoving", "", xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null), env, wd, 180n),
     xrtCmdJob("rt-hamt-str-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", null), env, wd, 180n),
     xrtCmdJob("rt-gc-num-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_gc_num_perf_test.aln", null), env, wd, 180n),
-    xrtCmdJob("r2-ext-bytes", "", xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", null), env, wd, 180n)
+    xrtCmdJob("r2-ext-bytes", "", xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", null), env, wd, 180n),
+    xrtCmdJob("lib-bss-gc-cap", "", xrtAlnScript(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", null), env, wd, 180n)
   ];
 }
 

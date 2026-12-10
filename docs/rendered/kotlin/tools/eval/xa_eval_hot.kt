@@ -2029,7 +2029,8 @@ fun xaeThreadValidateStep(step: Any?): Any? {
         }
         (pairp(step) && xaeProperListP(step) != null) -> {
             val shd = step.first
-            if (pairp(shd) || (symbolp(shd) && !(xaeThreadBadHeadP(stringDowncase(shd.toString())) != null))) {
+            if (pairp(shd) ||
+                (symbolp(shd) && shd != null && !(xaeThreadBadHeadP(stringDowncase(shd.toString())) != null))) {
                 return true
             } else {
                 return xaeRaise("Invalid ->> step: " + xaeFormatSexp(step))

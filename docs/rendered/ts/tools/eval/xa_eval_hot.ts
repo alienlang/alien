@@ -2117,7 +2117,10 @@ export function xaeThreadValidateStep(step: unknown): unknown {
     }
   } else if ((pairp(step) && al_truthy(xaeProperListP(step)))) {
     const shd = head(step);
-    if ((pairp(shd) || (symbolp(shd) && (!al_truthy(xaeThreadBadHeadP(stringDowncase(al_str(shd)))))))) {
+    if ((pairp(shd) ||
+      (symbolp(shd) &&
+        (!(shd === null)) &&
+        (!al_truthy(xaeThreadBadHeadP(stringDowncase(al_str(shd)))))))) {
       return true;
     } else {
       return xaeRaise(("Invalid ->> step: " + xaeFormatSexp(step)));

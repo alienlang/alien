@@ -2969,6 +2969,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "lib-bss-gc-cap",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }

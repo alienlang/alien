@@ -68504,15 +68504,46 @@
       (store-rel i64 (i64->ptr (+ reg 16)) 0 0)
       (ret))
 
-    ;; Query runtime OS page size (power of 2 >= 4096 via getpagesize() on all POSIX --lib targets incl. Apple).
+    ;; Query runtime OS page size: getpagesize() on Apple (16 KiB) and Android (bionic AT_PAGESZ, 4 or 16 KiB devices);
+    ;; AT_PAGESZ from /proc/self/auxv via raw syscalls on other --lib targets (no libc symbol, so freestanding links
+    ;; resolve; 4, 16 or 64 KiB AArch64 kernels); 4096 when unreadable or not a power of 2 in [4 KiB, 64 KiB], and static.
     (routine "rt_lib_eb_pagesz" () -> (i64)
       (attrs noguard no-tc)
       (impl
         (static (ret 4096))
-        (portable
+        (apple
           (let ((pg i64 (sext i64 (trunc i32 (call-ext-raw "getpagesize" 0)))))
             (if (and (>= pg 4096) (== (and pg (- pg 1)) 0))
               (ret pg)
+              (ret 4096))))
+        (android
+          (let ((pg i64 (sext i64 (trunc i32 (call-ext-raw "getpagesize" 0)))))
+            (if (and (>= pg 4096) (== (and pg (- pg 1)) 0))
+              (ret pg)
+              (ret 4096))))
+        (windows (ret 4096))
+        (portable
+          (let ((pth ptr (alloca 16))
+                (ent ptr (alloca 16))
+                (got i64 0)
+                (pg i64 4096))
+            (store i32 pth 0 (trunc i32 1869770799))
+            (store i32 pth 4 (trunc i32 1702047587))
+            (store i32 pth 8 (trunc i32 1630496364))
+            (store i32 pth 12 (trunc i32 7764085))
+            (let ((afd i64 (sys openat -100 (ptr->i64 pth) 524288 0)))
+              (if (< afd 0) (ret 4096))
+              (while (< got 16)
+                (let ((nr i64 (sys read afd (+ (ptr->i64 ent) got) (- 16 got))))
+                  (if (== nr -4) (continue))
+                  (if (<= nr 0) (break))
+                  (set! got (+ got nr))
+                  (if (== got 16)
+                    (let ((at i64 (load i64 ent 0)))
+                      (if (== at 6) (set! pg (load i64 ent 8)))
+                      (if (and (!= at 0) (!= at 6)) (set! got 0))))))
+              (sys-void close afd)
+              (if (and (>= pg 4096) (<= pg 65536) (== (and pg (- pg 1)) 0)) (ret pg))
               (ret 4096))))))
 
     ;; Peek calling host thread's TC without attaching a fresh TC: -1 if uninitialized, 0 if unattached, >0 if attached.
@@ -378059,7 +378090,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (if (null callees)
     (cons (xa-dw-join (reverse parts)) m)
     (let* ((nm (car callees))
-           (fl (if (mapp lmap) (get lmap nm) nil))
+           (fl (if (mapp lmap) (xa-dw-get2 lmap nm (xa-dw-line-key nm)) nil))
            (file (if (pairp fl) (car fl) 1))
            (line (if (pairp fl) (cdr fl) 1))
            (die (xa-dw-join (list (xa-dw-u8 10) (xa-dw-cstr nm) (xa-dw-uleb file) (xa-dw-uleb line) (xa-dw-u8 1)))))
@@ -378199,7 +378230,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (need-bt (or (and (mapp pm) (fx> (map-len pm) 0)) (and (mapp vm) (fx> (map-len vm) 0))))
          (bt (if need-bt (xa-dw-base-types off0) (cons "" (map))))
          (off1 (fx+ off0 (string-length (car bt))))
-         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0)) (xa-dw-all-inl-callees (map-keys inlm) inlm (map) nil) nil))
+         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0)) (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil) nil))
          (ab (if (null callees) (cons "" (map)) (xa-dw-abstract-subs callees lmap off1 nil (map))))
          (subs (xa-dw-subprogram-dies fs pm vm inlm (cdr bt) (cdr ab) nil))
          (body (xa-dw-join (cons cu (cons (car bt) (cons (car ab) (append subs (list (xa-dw-u8 0))))))))
@@ -378785,7 +378816,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (need-bt (or (and (mapp pm) (fx> (map-len pm) 0)) (and (mapp vm) (fx> (map-len vm) 0))))
          (bt (if need-bt (xa-dw-base-types cu-off0) (cons "" (map))))
          (cu-off1 (fx+ cu-off0 (string-length (car bt))))
-         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0)) (xa-dw-all-inl-callees (map-keys inlm) inlm (map) nil) nil))
+         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0)) (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil) nil))
          (ab (if (null callees) (cons "" (map)) (xa-dw-abstract-subs callees lmap cu-off1 nil (map))))
          (dies (xa-dwo-dies fs pm vm inlm (cdr bt) (cdr ab)
                  (fx+ off0 (fx+ (string-length (car bt)) (string-length (car ab)))) nil nil nil))
@@ -379177,7 +379208,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (need-bt (or (and (mapp pm) (fx> (map-len pm) 0)) (and (mapp vm) (fx> (map-len vm) 0))))
          (bt (if need-bt (xa-dw-base-types cu-off0) (cons "" (map))))
          (cu-off1 (fx+ cu-off0 (string-length (car bt))))
-         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0)) (xa-dw-all-inl-callees (map-keys inlm) inlm (map) nil) nil))
+         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0)) (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil) nil))
          (ab (if (null callees) (cons "" (map)) (xa-dw-abstract-subs callees lmap cu-off1 nil (map))))
          (dies (xa-dwo-dies fs pm vm inlm (cdr bt) (cdr ab)
                  (fx+ base (fx+ cu-off1 (string-length (car ab)))) rel1 nil nil))
@@ -380115,12 +380146,13 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 
 ;; `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 ;; first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+;; Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 (def xa-dws-x64-assign (pos ks w acc)
   (cond
     ((or (null ks) (not (pairp pos))) acc)
     ((eq pos (nth w (car ks))) (xa-dws-x64-assign pos (cdr ks) w acc))
     (t (xa-dws-x64-assign (cdr pos) ks w
-         (cons (cons (car pos) (cons (nth 2 (car ks)) (nth 3 (car ks)))) acc)))))
+         (cons (cons (car pos) (cons (nth 2 (car ks)) (if (fx= w 0) (nth 3 (car ks)) nil))) acc)))))
 
 ;; Bucket the `(instruction . info)` pairs `rev` (reverse program order) by instruction content.
 (def xa-dws-x64-bucket (rev m)
@@ -380318,16 +380350,20 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
               (cdr ir))))))
 
 ;; Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-;; after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-(def xa-dws-emit-labels (pairs fl cur k seq sv-m inl-ctx a64 acc)
+;; after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+;; or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+(def xa-dws-emit-labels (pairs fl cur k seq sv-m inl-ctx a64 after-nf acc)
   (if (null pairs)
     (cons (reverse acc) inl-ctx)
     (let* ((p (car pairs))
            (ins (car p))
            (info (cdr p))
+           (is-non (if a64 (xa-dws-a64-non-ins-p ins) (or (not (pairp ins)) (eq (car ins) 0))))
            (src0 (if (pairp info) (car info) nil))
            (cur-ch (xa-dws-src-chain cur))
-           (src (if (and (pairp info) (null src0) (pairp cur-ch)) (nth 1 (car cur-ch)) src0))
+           (close-inl (and (not is-non) (pairp cur-ch)
+                           (or (and (pairp info) (null src0)) (and after-nf (null info)))))
+           (src (if close-inl (nth 1 (car cur-ch)) src0))
            (skip-pre (and (not a64) (pairp ins) (eq (car ins) 150)))
            (emit-s (and (not skip-pre) (not (null src)) (not (equal src cur))))
            (sr (if emit-s (xa-dws-mk-stmt-lbl fl k src inl-ctx) nil))
@@ -380335,10 +380371,11 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (inl1 (if emit-s (cdr sr) inl-ctx))
            (cur1 (if emit-s src cur))
            (k1 (if emit-s (fx+ k 1) k))
-           (vidxs (if (or (null sv-m) (xa-dws-nofall-ir-p ins a64)) nil (get sv-m seq)))
+           (nf-p (and (not is-non) (xa-dws-nofall-ir-p ins a64)))
+           (vidxs (if (or (null sv-m) nf-p) nil (get sv-m seq)))
            (next-150 (and (not a64) (pairp (cdr pairs)) (pairp (car (car (cdr pairs)))) (eq (car (car (car (cdr pairs)))) 150)))
            (acc2 (if (and (pairp vidxs) (not next-150)) (xa-dws-emit-vs-lbls vidxs fl a64 acc1) acc1)))
-      (xa-dws-emit-labels (cdr pairs) fl cur1 k1 (fx+ seq 1) sv-m inl1 a64 acc2))))
+      (xa-dws-emit-labels (cdr pairs) fl cur1 k1 (fx+ seq 1) sv-m inl1 a64 (if is-non after-nf nf-p) acc2))))
 
 ;; Final x86-64 IR labeling & `-g` metadata capture for one function: emits statement, inline-site, and local-var
 ;; start labels, stores resolved locals and interned inline chains in `cmod`'s `:dbg`, and resets checkpoints.
@@ -380356,7 +380393,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
              (mr (xa-dws-match-ir (cdr ir) dm vm nil 0 nil (map)))
              (sv-m (if (null vm) nil (xa-dws-seq-vars (map-keys vm) vm (cdr mr) (map))))
              (inl0 (if (fx> (vec-len d) 3) (at d 3) (vec 1 (map) (map))))
-             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 nil nil))
+             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 nil nil nil))
              (flm0 (if (fx> (vec-len d) 4) (at d 4) (map)))
              (flm1 (if (null rlocs) flm0 (put flm0 fl rlocs)))
              (cmod1 (xa-cmod-upd cmod :dbg (vec (at d 0) (at d 1) nil (cdr er) flm1))))
@@ -380379,7 +380416,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
              (mr (xa-dws-match-ir (cdr ir) dm vm t 0 nil (map)))
              (sv-m (if (null vm) nil (xa-dws-seq-vars (map-keys vm) vm (cdr mr) (map))))
              (inl0 (if (fx> (vec-len d) 3) (at d 3) (vec 1 (map) (map))))
-             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 t nil))
+             (er (xa-dws-emit-labels (car mr) fl nil 0 0 sv-m inl0 t nil nil))
              (flm0 (if (fx> (vec-len d) 4) (at d 4) (map)))
              (flm1 (if (null rlocs) flm0 (put flm0 fl rlocs)))
              (cmod1 (xa-cmod-upd cmod :dbg (vec (at d 0) (at d 1) nil (cdr er) flm1))))
@@ -381233,7 +381270,9 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (fx= (fxand w 1595948032) 505421824))
      (list 1 0))
     ((fx= (fxand w 520093696) 234881024)
-     (if (fx= (fxand w 2682317824) 234892288) (xa-dwl-a64-w1 (fxand w 31)) (list 1 0)))
+     (if (or (fx= (fxand w 3219192832) 234892288) (fx= (fxand w 3219192832) 234896384))
+       (xa-dwl-a64-w1 (fxand w 31))
+       (list 1 0)))
     (t (xa-dwl-a64-w1 (fxand w 31)))))
 
 ;; General-register effect of one 32-bit AArch64 instruction word `w`.
@@ -381482,7 +381521,9 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (t (vec i 0 f2f3))))))
 
 ;; True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
-(def xa-dwl-x64-fp-store-p (s i end val)
+;; When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
+;; (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
+(def xa-dwl-x64-fp-store-p (s i end val def-p)
   (let* ((pf (xa-dwl-x64-pfx s i end nil))
          (oi (at pf 0))
          (rex (at pf 1))
@@ -381491,19 +381532,26 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       nil
       (let ((op (char-code-at s oi)))
         (cond
-          ((or (fx= op 196) (fx= op 197)) t)
+          ((or (fx= op 196) (fx= op 197)) (not def-p))
           ((fx= op 15)
            (if (fx>= (fx+ oi 2) end)
              nil
              (let* ((op2 (char-code-at s (fx+ oi 1)))
                     (mi (fx+ oi 2))
-                    (m (char-code-at s mi))
-                    (is-w (or (fx= op2 17) (fx= op2 41) (fx= op2 126) (fx= op2 127) (fx= op2 214)
-                              (fx= op2 171) (fx= op2 179) (fx= op2 187) (fx= op2 186)
-                              (fx= op2 164) (fx= op2 165) (fx= op2 172) (fx= op2 173)
-                              (fx= op2 176) (fx= op2 177) (and (fx>= op2 144) (fx<= op2 159))))
-                    (sz (if (and (or (fx= op2 17) (fx= op2 41) (fx= op2 127)) (not f2f3)) 16 8)))
-               (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val sz) nil))))
+                    (m (char-code-at s mi)))
+               (if (or (fx= op2 56) (fx= op2 58))
+                 (not def-p)
+                 (let* ((is-w (or (fx= op2 17) (fx= op2 19) (fx= op2 23) (fx= op2 41) (fx= op2 43)
+                                  (fx= op2 126) (fx= op2 127) (fx= op2 214) (fx= op2 231)
+                                  (fx= op2 171) (fx= op2 179) (fx= op2 187) (fx= op2 186)
+                                  (fx= op2 164) (fx= op2 165) (fx= op2 172) (fx= op2 173)
+                                  (fx= op2 176) (fx= op2 177) (fx= op2 192) (fx= op2 193) (fx= op2 199)
+                                  (and (fx>= op2 144) (fx<= op2 159))))
+                        (sz (if (or (fx= op2 41) (fx= op2 43) (fx= op2 127) (fx= op2 231)
+                                    (and (fx= op2 17) (not f2f3)))
+                              16
+                              8)))
+                   (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val sz def-p) nil))))))
           (t
            (if (fx>= (fx+ oi 1) end)
              nil
@@ -381513,29 +381561,46 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                     (is-w (or (and (fx< op 56) (fx< (fxand op 7) 2))
                               (and (fx>= op 128) (fx<= op 131) (not (fx= g 7)))
                               (fx= op 134) (fx= op 135) (fx= op 136) (fx= op 137)
+                              (and (fx= op 143) (fx= g 0))
                               (fx= op 192) (fx= op 193) (fx= op 198) (fx= op 199)
                               (and (fx>= op 208) (fx<= op 211))
                               (and (or (fx= op 246) (fx= op 247)) (or (fx= g 2) (fx= g 3)))
                               (and (or (fx= op 254) (fx= op 255)) (fx< g 2)))))
-               (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val 8) nil)))))))))
+               (if is-w (xa-dwl-x64-rbp-hit-p s mi end m rex val 8 def-p) nil)))))))))
 
 ;; True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
-(def xa-dwl-x64-rbp-hit-p (s mi end m rex val sz)
-  (if (or (not (fx= (fxand rex 1) 0)) (not (fx= (fxand m 7) 5)))
-    nil
-    (let ((md (fxshr m 6)))
-      (cond
-        ((and (fx= md 1) (fx< (fx+ mi 1) end))
-         (let ((d (xa-dwl-s8 (char-code-at s (fx+ mi 1)))))
-           (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
-        ((and (fx= md 2) (fx< (fx+ mi 4) end))
-         (let ((d (xa-dwl-s32 s (fx+ mi 1))))
-           (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
-        (t nil)))))
+(def xa-dwl-x64-rbp-hit-p (s mi end m rex val sz def-p)
+  (let ((md (fxshr m 6))
+        (rm (fxand m 7)))
+    (cond
+      ((not (fx= (fxand rex 1) 0)) nil)
+      ((fx= rm 5)
+       (cond
+         ((and (fx= md 1) (fx< (fx+ mi 1) end))
+          (let ((d (xa-dwl-s8 (char-code-at s (fx+ mi 1)))))
+            (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+         ((and (fx= md 2) (fx< (fx+ mi 4) end))
+          (let ((d (xa-dwl-s32 s (fx+ mi 1))))
+            (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+         (t nil)))
+      ((and (fx= rm 4) (or (fx= md 1) (fx= md 2)) (fx< (fx+ mi 1) end))
+       (let ((sib (char-code-at s (fx+ mi 1))))
+         (cond
+           ((not (fx= (fxand sib 7) 5)) nil)
+           ((not (and (fx= (fxand rex 2) 0) (fx= (fxand (fxshr sib 3) 7) 4)))
+            (not def-p))
+           ((and (fx= md 1) (fx< (fx+ mi 2) end))
+            (let ((d (xa-dwl-s8 (char-code-at s (fx+ mi 2)))))
+              (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+           ((and (fx= md 2) (fx< (fx+ mi 5) end))
+            (let ((d (xa-dwl-s32 s (fx+ mi 2))))
+              (and (fx< d (fx+ val 8)) (fx> (fx+ d sz) val))))
+           (t nil))))
+      (t nil))))
 
 ;; True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
-;; Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
-(def xa-dwl-a64-fp-store-p (w val x16o x17o)
+;; Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`; fails closed as `(not def-p)` on untracked base or writeback.
+(def xa-dwl-a64-fp-store-p (w val x16o x17o def-p)
   (let ((op0 (fxand (fxshr w 25) 15)))
     (if (not (fx= (fxand op0 5) 4))
       nil
@@ -381548,7 +381613,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
           ((fx= (fxand w 973078528) 671088640)
            (cond
              ((not (fx= (fxand w 4194304) 0)) nil)
-             ((null boff) t)
+             ((null boff) (not def-p))
              (t
               (let* ((imm7 (fxand (fxshr w 15) 127))
                      (si7 (if (fx>= imm7 64) (fx- imm7 128) imm7))
@@ -381560,7 +381625,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (let ((opc (fxand (fxshr w 22) 3)))
              (cond
                ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil)
-               ((or (null boff) (not (fx= (fxand w 3072) 0))) t)
+               ((or (null boff) (not (fx= (fxand w 3072) 0))) (not def-p))
                (t
                 (let* ((imm9 (fxand (fxshr w 12) 511))
                        (d (fx+ boff (if (fx>= imm9 256) (fx- imm9 512) imm9)))
@@ -381570,7 +381635,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (let ((opc (fxand (fxshr w 22) 3)))
              (cond
                ((not (or (fx= opc 0) (and v (fx= opc 2)))) nil)
-               ((null boff) t)
+               ((null boff) (not def-p))
                (t
                 (let* ((imm12 (fxand (fxshr w 10) 4095))
                        (sz (if (and v (fx= opc 2)) 16 (fxshl 1 (fxand (fxshr w 30) 3))))
@@ -381608,7 +381673,8 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
 (def xa-dwl-fp-write-mask-x64 (s i end)
   (let* ((pf (xa-dwl-x64-pfx s i end nil))
          (oi (at pf 0))
-         (rex (at pf 1)))
+         (rex (at pf 1))
+         (f2f3 (at pf 2)))
     (if (fx>= oi end)
       0
       (let ((op (char-code-at s oi)))
@@ -381624,11 +381690,13 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
              (cond
                ((or (fx= op2 16) (and (fx>= op2 18) (fx<= op2 22)) (fx= op2 40) (fx= op2 42)
                     (and (fx>= op2 81) (fx<= op2 95)) (fx= op2 110) (fx= op2 111)
+                    (and (fx= op2 126) f2f3)
                     (fx= op2 194) (fx= op2 198) (and (fx>= op2 208) (fx<= op2 213))
                     (and (fx>= op2 216) (fx<= op2 255)))
                 (xa-dwl-bit reg))
-               ((or (fx= op2 17) (fx= op2 41) (fx= op2 126) (fx= op2 127) (fx= op2 214))
+               ((or (fx= op2 17) (fx= op2 41) (fx= op2 127) (fx= op2 214))
                 (if mod3 (xa-dwl-bit (xa-dwl-rm m rex)) 0))
+               ((fx= op2 126) 0)
                ((or (fx= op2 46) (fx= op2 47) (fx= op2 44) (fx= op2 45) (fx= op2 80) (fx= op2 197) (fx= op2 215)
                     (fx= op2 5) (fx= op2 11) (fx= op2 31) (fx= op2 49) (fx= op2 162) (fx= op2 163)
                     (and (fx>= op2 64) (fx<= op2 79)) (and (fx>= op2 128) (fx<= op2 159))
@@ -381730,6 +381798,14 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                   (xa-dwl-effect s (fx+ off rel) (fx+ off nxt)))))
       (xa-dwl-nofall-set s off (cdr decs) (if (fx= (car eff) 0) (put m nxt t) m) a64))))
 
+;; True when decoded instruction `pk` tears down or modifies the frame pointer (`rbp`/`x29`).
+(def xa-dwl-frame-teardown-p (pk a64)
+  (let ((kind (xa-dwc-pk-kind pk)))
+    (if a64
+      (or (fx= kind 5) (fx= kind 6) (fx= kind 14) (fx= kind 15) (fx= kind 20))
+      (or (fx= kind 5) (fx= kind 6) (fx= kind 7) (fx= kind 14) (fx= kind 15) (fx= kind 17)
+          (and (fx= kind 2) (fx= (xa-dwc-pk-arg pk) 5))))))
+
 ;; Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
 ;; stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
 (def xa-dwl-local-end-off (s off fnlen i start-off tcnt xloc x16o x17o a64)
@@ -381739,20 +381815,19 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (if (fx= pk 0)
         i
         (let* ((nxt (fx+ i (xa-dwc-pk-len pk)))
-               (kind (xa-dwc-pk-kind pk))
                (tag (car xloc))
                (w (if a64 (xa-dwa-word s (fx+ off i)) 0))
                (eff (if a64 (xa-dwl-effect-a64 w) (xa-dwl-effect s (fx+ off i) (fx+ off nxt))))
                (k (car eff)))
           (cond
             ((eq tag 'mem)
-             (let ((td (if a64 (or (fx= kind 6) (fx= kind 20)) (or (fx= kind 5) (fx= kind 6) (fx= kind 7)))))
+             (let ((td (xa-dwl-frame-teardown-p pk a64)))
                (cond
                  ((or td (fx= k 4)) i)
                  ((fx= k 0) nxt)
                  ((if a64
-                    (xa-dwl-a64-fp-store-p w (cdr xloc) x16o x17o)
-                    (xa-dwl-x64-fp-store-p s (fx+ off i) (fx+ off nxt) (cdr xloc)))
+                    (xa-dwl-a64-fp-store-p w (cdr xloc) x16o x17o nil)
+                    (xa-dwl-x64-fp-store-p s (fx+ off i) (fx+ off nxt) (cdr xloc) nil))
                   i)
                  (t
                   (let ((nx (if a64 (xa-dwl-a64-track-x1617 w eff x16o x17o) nil)))
@@ -381778,6 +381853,49 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                  ((or (fx< fpm 0) (not (fx= (fxand fpm (fxshl 1 r)) 0))) i)
                  (t (xa-dwl-local-end-off s off fnlen nxt start-off tcnt xloc x16o x17o a64)))))))))))
 
+;; Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
+(def xa-dwl-a64-prev-x1617 (s off rel tcnt nofall pmap)
+  (let ((p1 (if (and (mapp pmap) (not (and (mapp tcnt) (has tcnt rel))) (not (and (mapp nofall) (has nofall rel))))
+              (get pmap rel)
+              nil)))
+    (if (not (numberp p1))
+      (cons nil nil)
+      (let* ((p2 (if (and (not (and (mapp tcnt) (has tcnt p1))) (not (and (mapp nofall) (has nofall p1))))
+                   (get pmap p1)
+                   nil))
+             (st0 (if (numberp p2)
+                    (let ((w2 (xa-dwa-word s (fx+ off p2))))
+                      (xa-dwl-a64-track-x1617 w2 (xa-dwl-effect-a64 w2) nil nil))
+                    (cons nil nil)))
+             (w1 (xa-dwa-word s (fx+ off p1))))
+        (xa-dwl-a64-track-x1617 w1 (xa-dwl-effect-a64 w1) (car st0) (cdr st0))))))
+
+;; True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
+;; instructions without crossing a branch target, call, frame teardown, or unknown instruction.
+(def xa-dwl-mem-written-p (s off fnlen cur soff val tcnt nofall pmap a64 steps)
+  (if (or (fx<= steps 0)
+          (and (fx< cur soff) (or (and (mapp tcnt) (has tcnt cur)) (and (mapp nofall) (has nofall cur)))))
+    nil
+    (let ((prel (if (mapp pmap) (get pmap cur) nil)))
+      (if (not (numberp prel))
+        nil
+        (let ((pk (if a64
+                    (xa-dwa-decode s (fx+ off prel) (fx+ off fnlen))
+                    (xa-dwc-decode s (fx+ off prel) (fx+ off fnlen)))))
+          (if (or (fx= pk 0) (xa-dwl-frame-teardown-p pk a64))
+            nil
+            (let* ((w (if a64 (xa-dwa-word s (fx+ off prel)) 0))
+                   (eff (if a64 (xa-dwl-effect-a64 w) (xa-dwl-effect s (fx+ off prel) (fx+ off cur))))
+                   (k (car eff)))
+              (cond
+                ((or (fx= k 0) (fx= k 3) (fx= k 4)) nil)
+                ((if a64
+                   (let ((xo (xa-dwl-a64-prev-x1617 s off prel tcnt nofall pmap)))
+                     (xa-dwl-a64-fp-store-p w val (car xo) (cdr xo) t))
+                   (xa-dwl-x64-fp-store-p s (fx+ off prel) (fx+ off cur) val t))
+                 t)
+                (t (xa-dwl-mem-written-p s off fnlen prel soff val tcnt nofall pmap a64 (fx- steps 1)))))))))))
+
 ;; Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 (def xa-dwl-find-fn-entry (lbls m)
   (cond
@@ -381793,7 +381911,7 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     (cons bytes rels)))
 
 ;; Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
-;; preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+;; preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
 (def xa-dwl-try-one-var (rec fstarts flo fhi img vb tcnt nofall pmap a64)
   (let* ((idx (at rec 0))
          (saddr (if (mapp fstarts) (get fstarts idx) nil)))
@@ -381804,12 +381922,14 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
           nil
           (let* ((xloc (at rec 5))
                  (off (fx- flo vb))
+                 (fnlen (fx- fhi flo))
                  (prel (if (mapp pmap) (get pmap soff) nil))
-                 (w-ok (or (eq (car xloc) 'mem)
-                           (and (numberp prel) (xa-dwl-inst-writes-loc-p img (fx+ off prel) (fx+ off soff) xloc a64)))))
+                 (w-ok (if (eq (car xloc) 'mem)
+                         (xa-dwl-mem-written-p img off fnlen soff soff (cdr xloc) tcnt nofall pmap a64 4)
+                         (and (numberp prel) (xa-dwl-inst-writes-loc-p img (fx+ off prel) (fx+ off soff) xloc a64)))))
             (if (not w-ok)
               nil
-              (let* ((eoff (xa-dwl-local-end-off img off (fx- fhi flo) soff soff tcnt xloc nil nil a64))
+              (let* ((eoff (xa-dwl-local-end-off img off fnlen soff soff tcnt xloc nil nil a64))
                      (eaddr (fx+ flo eoff))
                      (expr (xa-dwl-local-expr (at rec 4) xloc a64)))
                 (if (or (fx<= eaddr saddr) (fx> eaddr fhi) (fx= (string-length expr) 0))
@@ -381833,27 +381953,30 @@ tF U17 ^3GdAgG !tF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (xa-dwl-collect-raw-vars (cdr recs) fstarts flo fhi img vb tcnt nofall pmap a64
         (if (null hit) acc (cons hit acc))))))
 
-;; Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`.
-(def xa-dwl-clip-outer (done nm inner-s acc)
+;; Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
+(def xa-dwl-clip-outer (done nm inner-s inner-e acc)
   (if (null done)
     (reverse acc)
     (let ((it (car done)))
-      (if (and (equal (at it 0) nm) (fx> (at it 5) inner-s))
-        (xa-dwl-clip-outer (cdr done) nm inner-s
-          (if (fx< (at it 4) inner-s)
-            (cons (vec (at it 0) (at it 1) (at it 2) (at it 3) (at it 4) inner-s (at it 6) (at it 7)) acc)
-            acc))
-        (xa-dwl-clip-outer (cdr done) nm inner-s (cons it acc))))))
+      (if (and (equal (at it 0) nm) (fx< (at it 4) inner-e) (fx> (at it 5) inner-s))
+        (xa-dwl-clip-outer (cdr done) nm inner-s inner-e
+          (cond
+            ((fx< (at it 4) inner-s)
+             (cons (vec (at it 0) (at it 1) (at it 2) (at it 3) (at it 4) inner-s (at it 6) (at it 7)) acc))
+            ((fx> (at it 5) inner-e)
+             (cons (vec (at it 0) (at it 1) (at it 2) (at it 3) inner-e (at it 5) (at it 6) (at it 7)) acc))
+            (t acc)))
+        (xa-dwl-clip-outer (cdr done) nm inner-s inner-e (cons it acc))))))
 
 ;; Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
-;; any earlier outer binding of the same name at the inner binding's start address.
+;; any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 (def xa-dwl-resolve-shadows (raws seen done)
   (if (null raws)
     done
     (let* ((it (car raws))
            (nm (at it 0)))
       (if (has seen nm)
-        (let ((done1 (xa-dwl-clip-outer done nm (at it 4) nil))
+        (let ((done1 (xa-dwl-clip-outer done nm (at it 4) (at it 5) nil))
               (nit (vec (at it 0) (at it 1) (at it 2) (at it 3) (at it 4) (at it 5) (at it 6) t)))
           (xa-dwl-resolve-shadows (cdr raws) seen (append done1 (list nit))))
         (xa-dwl-resolve-shadows (cdr raws) (put seen nm t) (append done (list it)))))))

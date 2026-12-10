@@ -259,6 +259,30 @@
         (r76-check s1 "NDK: shadow-prone JNI bridge links for arm64-v8a + x86_64 (16 KiB aligned)"
           (and (fx= (at r 0) 0) (sh/file-p aar)))))))
 
+;; Verify header parser fails closed when non-field declarations are smuggled inside `ExtBytesRegistry`.
+(def r76-eb-hdr-bypass ((st (list i64)) (tmp str) (plain str)) -> (list i64) (!io !fs !exec)
+  (let* ((fake (cat tmp "/fake_alien.sh"))
+         (_w (write-file fake
+               (cat "#!/bin/sh\n"
+                    "out=''\n"
+                    "while [ $# -gt 0 ]; do\n"
+                    "  if [ \"$1\" = '--emit-header' ]; then shift; out=\"$1\"; fi\n"
+                    "  shift\n"
+                    "done\n"
+                    "cat <<'HDR' > \"$out\"\n"
+                    "#include <stdint.h>\n"
+                    "typedef struct ExtBytesRegistry {\n"
+                    "    uint64_t magic;\n"
+                    "    typedef void (*evil_cb)(int64_t);\n"
+                    "} ExtBytesRegistry;\n"
+                    "int64_t ok_fn(int64_t x);\n"
+                    "HDR\n")))
+         (_c (sh/exec-cmd (list "chmod" "+x" fake) ""))
+         (r (r76-pack (list "--file" plain "--name" "BadHdr" "--package" "com.example.bad"
+                            "--out" (cat tmp "/bad_hdr_out") "--alien" fake "--dry-run"))))
+    (r76-check st "Header parser: rejects non-field typedef smuggled inside ExtBytesRegistry block"
+      (and (not (fx= (at r 0) 0)) (r76-has (at r 2) "unsupported")))))
+
 ;; Entry point: run every R76 regression in a private temp directory and fail on FAIL (or SKIP under --no-skip/CI).
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let ((tmp (sh/mktemp-dir "alien-aar-r76-")))
@@ -274,7 +298,8 @@
              (s3 (r76-check s2 "Codegen: public-method/native clashes fail closed (native_abi_version, native_foo + foo)"
                    (r76-xns-loop tmp (r76-xns-srcs) 0 t)))
              (s4 (r76-dedupe s3 tmp))
-             (s5 (r76-host-jvm s4 tmp shadow))
+             (s4b (r76-eb-hdr-bypass s4 tmp plain))
+             (s5 (r76-host-jvm s4b tmp shadow))
              (s6 (r76-ndk s5 tmp shadow plain))
              (_rm (sh/rm-rf tmp)))
         (print (cat "=== SUMMARY: PASS=" (str (nth 0 s6)) " FAIL=" (str (nth 1 s6)) " SKIP=" (str (nth 2 s6)) " ==="))

@@ -2,7 +2,9 @@
 ;; Rejects special forms and declarations from being used as thread-last (`->>`) pipeline steps.
 (def xal-thread-bad-head-p (hn)
   (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "if") (equal hn "cond")
-      (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
+      (equal hn "case") (equal hn "match") (equal hn "recv-match")
+      (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+      (equal hn "pack-dyn") (equal hn "let")
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")

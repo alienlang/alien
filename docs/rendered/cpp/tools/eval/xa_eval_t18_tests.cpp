@@ -580,11 +580,21 @@ template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { retur
                                   xae_make_env()
                                 ),
                                 [&]() -> AlVal {
-                                  return xae_assert_err_msg(
-                                    "t18-thread-bad-when-match",
-                                    "(->> 1 (when-match _ 2))",
-                                    "Invalid ->> step:",
-                                    xae_make_env()
+                                  return al_and(
+                                    xae_assert_err_msg(
+                                      "t18-thread-bad-when-match",
+                                      "(->> 1 (when-match _ 2))",
+                                      "Invalid ->> step:",
+                                      xae_make_env()
+                                    ),
+                                    [&]() -> AlVal {
+                                      return xae_assert_err_msg(
+                                        "t18-thread-bad-nil-head",
+                                        "(->> 1 (nil 2))",
+                                        "Invalid ->> step:",
+                                        xae_make_env()
+                                      );
+                                    }
                                   );
                                 }
                               );

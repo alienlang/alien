@@ -7,8 +7,10 @@ func xalT21DynDesugar(_ forms: Any?, _ pre: Any?, _ roots: Any?) -> Any? {
     if !(xat21HasDynP([forms]) != nil) {
         return (true, forms)
     } else {
-        let xf = xalExpandThreadForms(forms)
-        return xat21DynDesugar(xf, pre, xalT18bComputeReach(xf, roots))
+        return xalLetOk(
+            xf(xalExpandThreadForms(forms))(),
+            xat21DynDesugar(xf, pre, xalT18bComputeReach(xf, roots))
+        )
     }
 }
 

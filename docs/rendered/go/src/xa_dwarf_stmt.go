@@ -1099,6 +1099,7 @@ func xaDwsX64CkptEnd(insts any, n any, st any) any {
 
 // `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 // first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+// Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 func xaDwsX64Assign(pos any, ks any, w any, acc any) any {
 	if ((ks == nil) || (!pairp(pos))) {
 		return acc
@@ -1109,7 +1110,7 @@ func xaDwsX64Assign(pos any, ks any, w any, acc any) any {
 			alTail(pos),
 			ks,
 			w,
-			alCons(alCons(alHead(pos), alCons(nth(2, alHead(ks)), nth(3, alHead(ks)))), acc),
+			alCons(alCons(alHead(pos), alCons(nth(2, alHead(ks)), func() any { if (w == 0) { return nth(3, alHead(ks)) }; return nil }())), acc),
 		)
 	}
 }
@@ -1470,17 +1471,35 @@ func xaDwsMkStmtLbl(fl any, k any, src any, inlCtx any) any {
 }
 
 // Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-func xaDwsEmitLabels(pairs any, fl any, cur any, k any, seq any, svM any, inlCtx any, a64 any, acc any) any {
+// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+// or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+func xaDwsEmitLabels(pairs any, fl any, cur any, k any, seq any, svM any, inlCtx any, a64 any, afterNf any, acc any) any {
 	if (pairs == nil) {
 		return alCons(reverse(acc), inlCtx)
 	} else {
 		p := alHead(pairs)
 		ins := alHead(p)
 		info := alTail(p)
+		isNon := func() any { if alTruthy(a64) { return xaDwsA64NonInsP(ins) }; return ((!pairp(ins)) || alEq(alHead(ins), 0)) }()
 		src0 := func() any { if pairp(info) { return alHead(info) }; return nil }()
 		curCh := xaDwsSrcChain(cur)
-		src := func() any { if (pairp(info) && (src0 == nil) && pairp(curCh)) { return nth(1, alHead(curCh)) }; return src0 }()
+		closeInl := alAnd(
+			(!alTruthy(isNon)),
+			func() any {
+				return alAnd(
+					pairp(curCh),
+					func() any {
+						return alOr(
+							(pairp(info) && (src0 == nil)),
+							func() any {
+								return alAnd(afterNf, func() any { return (info == nil) })
+							},
+						)
+					},
+				)
+			},
+		)
+		src := func() any { if alTruthy(closeInl) { return nth(1, alHead(curCh)) }; return src0 }()
 		skipPre := ((!alTruthy(a64)) && pairp(ins) && alEq(alHead(ins), 150))
 		emitS := ((!alTruthy(skipPre)) && (!(src == nil)) && (!(alEqual(src, cur))))
 		sr := func() any { if alTruthy(emitS) { return xaDwsMkStmtLbl(fl, k, src, inlCtx) }; return nil }()
@@ -1488,13 +1507,25 @@ func xaDwsEmitLabels(pairs any, fl any, cur any, k any, seq any, svM any, inlCtx
 		inl1 := func() any { if alTruthy(emitS) { return alTail(sr) }; return inlCtx }()
 		cur1 := func() any { if alTruthy(emitS) { return src }; return cur }()
 		k1 := func() any { if alTruthy(emitS) { return alWrap((k + 1)) }; return k }()
-		vidxs := func() any { if ((svM == nil) || alTruthy(xaDwsNofallIrP(ins, a64))) { return nil }; return alGet(svM, seq) }()
+		nfP := alAnd((!alTruthy(isNon)), func() any { return xaDwsNofallIrP(ins, a64) })
+		vidxs := func() any { if ((svM == nil) || alTruthy(nfP)) { return nil }; return alGet(svM, seq) }()
 		next150 := ((!alTruthy(a64)) &&
 			pairp(alTail(pairs)) &&
 			pairp(alHead(alHead(alTail(pairs)))) &&
 			alEq(alHead(alHead(alHead(alTail(pairs)))), 150))
 		acc2 := func() any { if (pairp(vidxs) && (!alTruthy(next150))) { return xaDwsEmitVsLbls(vidxs, fl, a64, acc1) }; return acc1 }()
-		return xaDwsEmitLabels(alTail(pairs), fl, cur1, k1, alWrap((seq + 1)), svM, inl1, a64, acc2)
+		return xaDwsEmitLabels(
+			alTail(pairs),
+			fl,
+			cur1,
+			k1,
+			alWrap((seq + 1)),
+			svM,
+			inl1,
+			a64,
+			func() any { if alTruthy(isNon) { return afterNf }; return nfP }(),
+			acc2,
+		)
 	}
 }
 
@@ -1533,7 +1564,7 @@ func xaDwsX64FinishFn(ir any, dm any, fnLbl any, airLFn any, locMap any, vmap an
 		mr := xaDwsMatchIr(alTail(ir), dm, vm, nil, 0, nil, map[any]any{})
 		svM := func() any { if (vm == nil) { return nil }; return xaDwsSeqVars(mapKeys(vm), vm, alTail(mr), map[any]any{}) }()
 		inl0 := func() any { if (alLen(d) > 3) { return alAt(d, 3) }; return []any{1, map[any]any{}, map[any]any{}} }()
-		er := xaDwsEmitLabels(alHead(mr), fl, nil, 0, 0, svM, inl0, nil, nil)
+		er := xaDwsEmitLabels(alHead(mr), fl, nil, 0, 0, svM, inl0, nil, nil, nil)
 		flm0 := func() any { if (alLen(d) > 4) { return alAt(d, 4) }; return map[any]any{} }()
 		flm1 := func() any { if (rlocs == nil) { return flm0 }; return alPut(flm0, fl, rlocs) }()
 		cmod1 := xaCmodUpd(cmod, _dbg, []any{alAt(d, 0), alAt(d, 1), nil, alTail(er), flm1})
@@ -1577,7 +1608,7 @@ func xaDwsA64FinishFn(ir any, dmCmod any, fnLbl any, airLFn any, locMap any, vma
 		mr := xaDwsMatchIr(alTail(ir), dm, vm, true, 0, nil, map[any]any{})
 		svM := func() any { if (vm == nil) { return nil }; return xaDwsSeqVars(mapKeys(vm), vm, alTail(mr), map[any]any{}) }()
 		inl0 := func() any { if (alLen(d) > 3) { return alAt(d, 3) }; return []any{1, map[any]any{}, map[any]any{}} }()
-		er := xaDwsEmitLabels(alHead(mr), fl, nil, 0, 0, svM, inl0, true, nil)
+		er := xaDwsEmitLabels(alHead(mr), fl, nil, 0, 0, svM, inl0, true, nil, nil)
 		flm0 := func() any { if (alLen(d) > 4) { return alAt(d, 4) }; return map[any]any{} }()
 		flm1 := func() any { if (rlocs == nil) { return flm0 }; return alPut(flm0, fl, rlocs) }()
 		cmod1 := xaCmodUpd(cmod, _dbg, []any{alAt(d, 0), alAt(d, 1), nil, alTail(er), flm1})

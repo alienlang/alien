@@ -186,7 +186,8 @@
 
 ;; An allowed importer: the auditor or a Whole-OS test driver.
 (def- allowed-importer-p ((p str)) -> bool
-  (or (equal p "tools/os_whole_audit.aln") (and (s/starts-with p "tests/run_os_whole_") (s/ends-with p "_test.aln"))))
+  (or (equal p "tools/os_whole_audit.aln") (equal p "lib/os_whole_audit_v2.aln")
+      (and (s/starts-with p "tests/run_os_whole_") (s/ends-with p "_test.aln"))))
 
 ;; Run git -C root with args; returns (exit stdout stderr).
 (def- git-run ((root str) (args (list str))) -> any !exec

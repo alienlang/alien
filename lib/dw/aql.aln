@@ -196,36 +196,44 @@
       (parse-int-checked-lp st 1 (len st) t 0)
       (parse-int-checked-lp st 0 (len st) nil 0)))
 
-  (def- find-dot ((st str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (byte st i) 46) i)
-      (t (find-dot st (fx+ i 1) n))))
+  ;; Scan consecutive ASCII decimal digits starting at i, returning first non-digit index.
+  (def- scan-digits-end ((st str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte st i))) (and (fx>= b 48) (fx<= b 57))))
+      (scan-digits-end st (fx+ i 1) n)
+      i))
 
-  ;; Exact IEEE-754 power-of-10 scaling (10^k is exact in f64 for k <= 22 -> bit-exact decimal parsing!).
-  (def- pow10-f64 ((k i64) (acc f64)) -> f64
-    (if (fx<= k 0) acc (pow10-f64 (fx- k 1) (f64* acc 10.0))))
+  ;; Scan optional float exponent [eE][+-]?DIGITS, returning end index, i if absent, or -1 if malformed.
+  (def- scan-exp-end ((st str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte st i) 101) (fx= (byte st i) 69)))
+      (let* ((j (if (and (fx< (fx+ i 1) n) (or (fx= (byte st (fx+ i 1)) 45) (fx= (byte st (fx+ i 1)) 43)))
+                  (fx+ i 2)
+                  (fx+ i 1)))
+             (k (scan-digits-end st j n)))
+        (if (fx= k j) -1 k))
+      i))
 
-  ;; Overflow-free f64 digit accumulation (works for arbitrarily long integer/fractional parts!).
-  (def- parse-f64-digits-lp ((st str) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n) acc (parse-f64-digits-lp st (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- (byte st i) 48))))))
+  ;; True iff token st matches strict AQL float literal syntax -?DIGITS(.DIGITS)?([eE][+-]?DIGITS)? with dot or exponent.
+  (def- is-flt-lit-p ((st str)) -> bool
+    (let ((n (len st)))
+      (if (fx= n 0)
+        nil
+        (let* ((i1 (if (fx= (byte st 0) 45) 1 0))
+               (e1 (scan-digits-end st i1 n)))
+          (if (fx= e1 i1)
+            nil
+            (let* ((dot (and (fx< e1 n) (fx= (byte st e1) 46)))
+                   (e2 (if dot (scan-digits-end st (fx+ e1 1) n) e1)))
+              (if (and dot (fx= e2 (fx+ e1 1)))
+                nil
+                (let ((e3 (scan-exp-end st e2 n)))
+                  (and (fx= e3 n) (or dot (fx> e3 e2)))))))))))
 
-  (def- try-parse-flt ((st str)) -> (? f64)
-    (let* ((n (len st))
-           (neg (and (fx> n 0) (fx= (byte st 0) 45)))
-           (s0 (if neg (sub st 1 n) st))
-           (d (find-dot s0 0 (len s0))))
-      (if (or (fx<= d 0) (fx>= (fx+ d 1) (len s0))) nil
-        (let ((ip (sub s0 0 d)) (fp (sub s0 (fx+ d 1) (len s0))))
-          (if (and (all-digits-p ip 0 (len ip)) (all-digits-p fp 0 (len fp)))
-            (let* ((fl (len fp))
-                   (v (if (fx<= fl 15)
-                        (f64/ (parse-f64-digits-lp fp 0 fl (parse-f64-digits-lp ip 0 (len ip) 0.0)) (pow10-f64 fl 1.0))
-                        (f64+ (parse-f64-digits-lp ip 0 (len ip) 0.0)
-                              (f64/ (parse-f64-digits-lp fp 0 15 0.0) (pow10-f64 15 1.0)))))
-                   (sv (if neg (f64- 0.0 v) v)))
-              (if (f64= sv 0.0) 0.0 sv))
-            nil)))))
+  ;; Parse validated float literal via correctly rounded strtod, rejecting IEEE-754 overflow fail-closed.
+  (def- parse-flt-str-checked ((st str)) -> (res/Result f64 s/DwErr)
+    (let ((v (f64 st)))
+      (if (not (f64= (f64- v v) 0.0))
+        (res/Err (s/DwErrOverflow (cat "AQL float literal overflow: " st)))
+        (res/Ok (if (f64= v 0.0) 0.0 v)))))
 
   (def- parse-list-lp ((src str) (i i64) (n i64) (depth i64) (acc (list AqlSexp))) -> (res/Result SexpOut s/DwErr)
     (let ((p0 (skip-ws-comm src i n)))
@@ -252,9 +260,11 @@
                 (match (parse-int-str-checked tok)
                   ((res/Err e) (res/Err e))
                   ((res/Ok iv) (res/Ok (make-sexpout (SInt iv) p1)))))
-               (t (let ((fv (try-parse-flt tok)))
-                    (if (null fv) (res/Ok (make-sexpout (SAtom tok) p1))
-                      (res/Ok (make-sexpout (SFlt fv) p1))))))))))))
+               ((is-flt-lit-p tok)
+                (match (parse-flt-str-checked tok)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok fv) (res/Ok (make-sexpout (SFlt fv) p1)))))
+               (t (res/Ok (make-sexpout (SAtom tok) p1))))))))))
 
   ;; Parse a single AlienQL S-expression string (rejecting trailing garbage tokens after the form!).
   (def dw-aql-parse-sexp ((src str)) -> (res/Result AqlSexp s/DwErr)
@@ -346,7 +356,10 @@
             (cond
               ((and (equal op "col") (fx= (len args) 1))
                (match (car args)
-                 ((SInt ci) (res/Ok (p/ExprCol ci)))
+                 ((SInt ci)
+                  (if (or (fx< ci 0) (fx>= ci (pvec-len (colenv-names env))))
+                    (res/Err (s/DwErrInvalidArg (cat "AQL column index out of bounds: " (str ci))))
+                    (res/Ok (p/ExprCol ci))))
                  ((SAtom cn) (match (colenv-lookup env cn) ((res/Err e) (res/Err e)) ((res/Ok ci) (res/Ok (p/ExprCol ci)))))
                  (_ (res/Err (s/DwErrCorrupt "col expects column name or index")))))
               ((or (equal op "+") (equal op "-") (equal op "*") (equal op "/") (equal op "%"))
@@ -726,11 +739,22 @@
               (_ (res/Err (s/DwErrCorrupt ":rows expects (pre fol)")))))
            (t (res/Err (s/DwErrCorrupt (cat "unknown window clause: " kw)))))))))
 
+  ;; True iff sx is a colon-prefixed keyword atom (never matches string literals such as "" or ":none").
+  (def- is-kw-sexp-p ((sx AqlSexp)) -> bool
+    (match sx
+      ((SAtom nm) (and (fx> (len nm) 0) (fx= (byte nm 0) 58)))
+      (_ nil)))
+
   (def- sx-lit-dwval ((sx AqlSexp)) -> s/DwVal
     (match sx
       ((SInt v) (s/DwValI64 v))
       ((SFlt v) (s/DwValF64 v))
       ((SStr v) (s/DwValStr v))
+      ((SAtom nm)
+       (let ((lo (string-downcase nm)))
+         (cond ((equal lo "true") (s/DwValBool t))
+               ((equal lo "false") (s/DwValBool nil))
+               (t (s/DwValNull)))))
       (_ (s/DwValNull))))
 
   (def- bind-win-one ((env ColEnv) (nms (pvec str)) (sx AqlSexp)) -> (res/Result p/DwWinSpec s/DwErr)
@@ -780,8 +804,7 @@
                                               (cons (match (car r0) ((SInt k) k) (_ 1)) (cdr r0))
                                               (cons 1 r0)))
                                     (off (car off-pr)) (r1 (cdr off-pr))
-                                    (def-pr (if (and is-ll (not (null r1))
-                                                     (let ((t0 (atom-text (car r1)))) (or (null t0) (not (equal (slice t0 0 1) ":")))))
+                                    (def-pr (if (and is-ll (not (null r1)) (not (is-kw-sexp-p (car r1))))
                                               (cons (sx-lit-dwval (car r1)) (cdr r1))
                                               (cons (s/DwValNull) r1))))
                                (match (bind-win-kws env nms (cdr def-pr) (pvec-empty) (pvec-empty) -1 0)
@@ -1054,10 +1077,12 @@
                  (match (dw-aql-bind-sexp tabs (car (cdr args)))
                    ((res/Err e) (res/Err e))
                    ((res/Ok rb)
-                    (let ((sop (cond ((equal head "union-all") (p/SetUnionAll)) ((equal head "intersect") (p/SetIntersect))
-                                     ((equal head "except") (p/SetExcept)) (t (p/SetUnion)))))
-                      (res/Ok (make-dwaqlbound (p/dw-optimize-plan (p/PlanSetOp sop (dwaqlbound-plan lb) (dwaqlbound-plan rb)))
-                                               (dwaqlbound-col-names lb)))))))))
+                    (if (not (fx= (pvec-len (dwaqlbound-col-names lb)) (pvec-len (dwaqlbound-col-names rb))))
+                      (res/Err (s/DwErrInvalidArg (cat head " branch column count mismatch")))
+                      (let ((sop (cond ((equal head "union-all") (p/SetUnionAll)) ((equal head "intersect") (p/SetIntersect))
+                                       ((equal head "except") (p/SetExcept)) (t (p/SetUnion)))))
+                        (res/Ok (make-dwaqlbound (p/dw-optimize-plan (p/PlanSetOp sop (dwaqlbound-plan lb) (dwaqlbound-plan rb)))
+                                                 (dwaqlbound-col-names lb))))))))))
              (t (res/Err (s/DwErrCorrupt (cat "AQL query must start with query/with/union/intersect/except, got: " head))))))))
       (_ (res/Err (s/DwErrCorrupt "AQL query must be a list")))))
 
