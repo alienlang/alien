@@ -1228,23 +1228,29 @@
       (xa-m4b-rt-bss-objs nxt base tot (cons (list (car e) (fx+ base off) (fx- end off)) acc)))))
 
 ;; Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-;; (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+;; (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 (def xa-m4b-data-objs-from-parts (rtdata udata bsssize datavaddr)
   (let* ((rt-split (xa-rt-bss-split rtdata 0 49))
+         (u-split (xa-rt-bss-split udata 0 49))
          (prd (xa-pass1-data (car rt-split) 0 datavaddr (map)))
          (rtdsz (cadr prd))
-         (pud (xa-pass1-data udata rtdsz datavaddr (cddr prd)))
+         (pud (xa-pass1-data (car u-split) rtdsz datavaddr (cddr prd)))
          (datasz (cadr pud))
          (bssbase (fx+ datasz (xa-align8-pad datasz)))
          (bssend (fx+ bssbase bsssize))
          (rt-bss-size (cadr rt-split))
-         (rt-bss-base (if (fx= rt-bss-size 0) bssend (fx+ bssend (xa-align16-pad bssend)))))
+         (rt-bss-base (if (fx= rt-bss-size 0) bssend (fx+ bssend (xa-align16-pad bssend))))
+         (u-bss-size (cadr u-split))
+         (u-bss-base (let ((e (fx+ rt-bss-base rt-bss-size))) (if (fx= u-bss-size 0) e (fx+ e (xa-align16-pad e))))))
     (->> (xa-m4b-data-objs-walk (car prd) 0 datavaddr nil 0 nil)
       (xa-m4b-data-objs-walk (car pud) rtdsz datavaddr nil rtdsz)
       (cons (list "xa_bss_base" (fx+ datavaddr bssbase) bsssize))
       (xa-m4b-rt-bss-objs (cddr rt-split)
         (fx+ datavaddr rt-bss-base)
         rt-bss-size)
+      (xa-m4b-rt-bss-objs (cddr u-split)
+        (fx+ datavaddr u-bss-base)
+        u-bss-size)
       reverse)))
 
 ;; Read a little-endian 64-bit unsigned word from byte string `s` at `off`.

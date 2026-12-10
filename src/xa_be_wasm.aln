@@ -2271,6 +2271,8 @@
   (list (list 50)
         (list 0 "rt_wasm_crc32c_init") (list 46 0)
         (list 0 "rt_wasm_crc32c_tab") (list 49 4096)
+        (list 0 "rt_wasm_sp_nl") (list 48 " \n")
+        (list 50)
         (list 0 "rt_wasm_static_str_t") (list 46 6160) (list 46 1) (list 48 "t") (list 49 7)
         (list 0 "rt_wasm_static_sym_t") (list 46 8216) (list 46 0) (list 46 3928219553431546053) (list 46 0)
         (list 50)
@@ -2281,7 +2283,6 @@
         (list 0 "rt_wasm_tail_argv") (list 49 8192)
         (list 0 "rt_wasm_msg_oob") (list 48 (xa-be-wasm-msg-oob))
         (list 0 "rt_wasm_msg_stk") (list 48 (xa-be-wasm-msg-stk))
-        (list 0 "rt_wasm_sp_nl") (list 48 " \n")
         (list 50)
         (list 0 "rt_wasm_image_end")))
 
