@@ -920,7 +920,8 @@
 (def- check-all-lean-wiring ((root str) (mk str) (fails i64)) -> i64 (!io !fs-ro)
   (let* ((os-f (cat (read-file (sh/path-join root "tests/run_os_formal_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_capstone_verify_test.aln")) "\n"
-                    (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln"))))
+                    (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln")) "\n"
+                    (read-file (sh/path-join root "tests/run_os_net_wl_access_test.aln"))))
          (os-e (cat (read-file (sh/path-join root "tests/run_os_extract_lean_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_unified_extract_test.aln")) "\n"
                     (read-file (sh/path-join root "tests/run_os_net_freestanding_test.aln"))))
