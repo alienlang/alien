@@ -127,32 +127,37 @@
          (w10b (find-wl ws "w10b_voice_16k"))
          (w4 (find-wl ws "w4_conv_reverb"))
          (w5 (find-wl ws "w5_freeverb"))
-         (w9 (find-wl ws "w9_aec_16k"))
          (a8 (sj/jget-f64 w8 "linux_c11_us" 0.0)) (r8 (sj/jget-f64 w8 "linux_webrtc_us" 0.0))
          (a10 (sj/jget-f64 w10b "linux_c11_us" 0.0)) (r10 (sj/jget-f64 w10b "linux_webrtc_us" 0.0))
          (a4 (sj/jget-f64 w4 "linux_c11_us" 0.0)) (m4 (sj/jget-f64 w4 "wasm_v8_us" 0.0))
+         (b4 (sj/jget-f64 w4 "budget_us" 0.0))
          (a5 (sj/jget-f64 w5 "linux_c11_us" 0.0)) (m5 (sj/jget-f64 w5 "wasm_v8_us" 0.0))
-         (a9 (sj/jget-f64 w9 "linux_c11_us" 0.0))
          (vmax4 (if (f64> a4 m4) a4 m4))
-         (vmax5 (if (f64> a5 m5) a5 m5))
          (qp (sj/jget-map w45-doc "quality_parity" (map)))
          (aecq (sj/jget-map qp "w9_aec_16k_quality" (map)))
-         (erle (sj/jget-f64 aecq "far_end_erle_db" 0.0))
-         (sisdr (sj/jget-f64 aecq "double_talk_sisdr_db" 0.0)))
+         (aec3 (sj/jget-map aecq "speech_like_vs_webrtc_1_3_aec3" (map)))
+         (a9s (sj/jget-f64 aec3 "alien_w9_c11_us_per_10ms" 0.0))
+         (r9s (sj/jget-f64 aec3 "webrtc_aec3_us_per_10ms" 0.0))
+         (erle-s (sj/jget-f64 aec3 "alien_w9_speech_erle_db" 0.0))
+         (dt-s (sj/jget-f64 aec3 "alien_w9_speech_dt_sisdr_db" 0.0))
+         (_chk (if (and (f64> a8 0.0) (f64> r8 0.0) (f64> a10 0.0) (f64> r10 0.0)
+                        (f64> a4 0.0) (f64> m4 0.0) (f64> b4 0.0) (f64> a5 0.0) (f64> m5 0.0)
+                        (f64> a9s 0.0) (f64> r9s 0.0) (f64> erle-s 0.0) (f64> dt-s 0.0))
+                 t
+                 (error "gen_charts: missing or non-positive results_w45.json timing/quality metrics"))))
     (cat
       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 462\" width=\"390\" height=\"462\" role=\"img\" aria-label=\"Alien Audio DSP Voice and Spectral Performance\">\n"
       "  <style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;}</style>\n"
       "  <rect x=\"0\" y=\"0\" width=\"390\" height=\"462\" rx=\"12\" fill=\"" (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
       "  <text x=\"16\" y=\"30\" font-size=\"18.0\" font-weight=\"700\" fill=\"" (theme-fg th) "\">Alien Audio DSP: Spectral &amp; Voice</text>\n"
       "  <text x=\"16\" y=\"51\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">C11 [LINUX] vs WebRTC 1.3 / Wasm [ENGINE]</text>\n"
-      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">100% VAD; 88-119 dB NS; 105-107 dB AGC2</text>\n"
-      (svg-row th 88 "W8 NS 16 kHz (10 ms)" "Alien" a8 "WebRTC" r8 (f64* r8 1.1) "us" (cat (fmt2 (f64/ r8 a8)) "x WebRTC"))
-      (svg-row th 170 "W10b Voice 16k (10 ms)" "Alien" a10 "WebRTC" r10 (f64* r10 1.1) "us" (cat (fmt2 (f64/ r10 a10)) "x WebRTC"))
-      (svg-row th 252 "W4 1s Stereo Conv" "C11" a4 "Wasm" m4 (f64* vmax4 1.1) "us"
-               (cat (fmt0 (f64/ 2666.67 a4)) "x / " (fmt0 (f64/ 2666.67 m4)) "x RT"))
-      (svg-row th 334 "W5 Stereo Freeverb" "C11" a5 "Wasm" m5 (f64* vmax5 1.1) "us"
-               (cat (fmt0 (f64/ 2666.67 a5)) "x / " (fmt0 (f64/ 2666.67 m5)) "x RT"))
-      "  <text x=\"16\" y=\"426\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W9 AEC 16k: " (fmt2 a9) " us (" (fmt2 erle) " dB ERLE, " (fmt2 sisdr) " dB SI-SDR)</text>\n"
+      "  <text x=\"16\" y=\"69\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W9 Speech AEC: " (fmt2 erle-s) " dB ERLE, " (fmt2 dt-s) " dB DT</text>\n"
+      (svg-row th 88 "W9 AEC vs AEC3 (10 ms)" "Alien" a9s "AEC3" r9s (f64* r9s 1.1) "us" (cat (fmt2 (f64/ r9s a9s)) "x AEC3"))
+      (svg-row th 170 "W8 NS 16 kHz (10 ms)" "Alien" a8 "WebRTC" r8 (f64* r8 1.1) "us" (cat (fmt2 (f64/ r8 a8)) "x WebRTC"))
+      (svg-row th 252 "W10b Voice 16k (10 ms)" "Alien" a10 "WebRTC" r10 (f64* r10 1.1) "us" (cat (fmt2 (f64/ r10 a10)) "x WebRTC"))
+      (svg-row th 334 "W4 1s Stereo Conv" "C11" a4 "Wasm" m4 (f64* vmax4 1.1) "us"
+               (cat (fmt0 (f64/ b4 a4)) "x / " (fmt0 (f64/ b4 m4)) "x RT"))
+      "  <text x=\"16\" y=\"426\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">W5 Freeverb: " (fmt2 a5) "/" (fmt2 m5) " us (C11/Wasm)</text>\n"
       "  <text x=\"16\" y=\"446\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">Source: bench/audio_rt/results_w45.json</text>\n"
       "</svg>\n")))
 
