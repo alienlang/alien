@@ -2325,7 +2325,7 @@ private fun xavA64CspRename(st: List<Any?>, pairs: List<Any?>, gcs: Map<Any?, An
                     (pairp(fr) && fr.first == "c" && xavA64CspGcSafeP(x, fr.second)) -> {
                         (m + (pr.first to tn(pr)))
                     }
-                    (pairp(fr) && fr.first == "sel" && xavA64CspSelMatchP(x, fr.second) != null) -> {
+                    (pairp(fr) && fr.first == "sel" && xavA64CspSelMatchP(x, fr.second, gcs) != null) -> {
                         (m + (pr.first to tn(pr)))
                     }
                     else -> {
@@ -2897,6 +2897,18 @@ private fun xavA64CspStepRaw(st: List<Any?>, ins: List<Any?>, j: Long, cx: List<
                     cx[6]
                 )
             )
+        }
+        "csneg" -> {
+            val a = xavA64CspGtok(st, xavI2(ins), null)
+            val b = xavA64CspGtok(st, xavI3(ins), null)
+            if (!xavA64CspFrameTokP(b) &&
+                !(xavA64CspTcTokP(b) != null) &&
+                !(xavA64CspPtrSrcP(b, cx[2], cx[6]) != null) &&
+                xavA64CspTag0P(b, cx[6]) != null) {
+                return xavA64CspGset(st, d, xavA64CspCselTok(a, "tag0", cx[6]))
+            } else {
+                return xavA64CspStepMem(st, ins, j, cx)
+            }
         }
         "orr-r-lsl", "add-r-lsl", "sub-r-lsl", "eor-r-lsl", "and-r-lsl" -> {
             val a = xavA64CspGtok(st, xavI2(ins), null)
@@ -3889,18 +3901,29 @@ private fun xavA64CspRunBlk(v: List<Any?>, j: Long, e: Long, st: List<Any?>, cx:
         return st
     } else {
         val bid = if (j > s) bstart.getOrDefault(j, -1L) else -1L
-        val st1 = run {
-            if (bid >= 0L) {
-                xavA64CspRenameChain(
-                    st,
-                    xavA64CspEdgeRen(ax, ax[2][(j - 1L).toInt()], bid, ax[2][j.toInt()]),
-                    ax[8]
-                )
-            } else {
-                st
+        val ins = v[j.toInt()]
+        if (bid >= 0L && ins.first == "csneg") {
+            val st1 = xavA64CspStep(st, ins, j, cx)
+            val st2 = xavA64CspRenameChain(
+                st1,
+                xavA64CspEdgeRen(ax, ax[2][(j - 1L).toInt()], bid, ax[2][j.toInt()]),
+                ax[8]
+            )
+            return xavA64CspRunBlk(v, j + 1L, e, st2, cx, ax, bstart, s)
+        } else {
+            val st1 = run {
+                if (bid >= 0L) {
+                    xavA64CspRenameChain(
+                        st,
+                        xavA64CspEdgeRen(ax, ax[2][(j - 1L).toInt()], bid, ax[2][j.toInt()]),
+                        ax[8]
+                    )
+                } else {
+                    st
+                }
             }
+            return xavA64CspRunBlk(v, j + 1L, e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s)
         }
-        return xavA64CspRunBlk(v, j + 1L, e, xavA64CspStep(st1, v[j.toInt()], j, cx), cx, ax, bstart, s)
     }
 }
 

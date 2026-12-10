@@ -2219,7 +2219,7 @@ fun xaAirRtTrampDeps(key: Any?, rest: Any?): Any? {
         key == "rt_b_xa_try" -> {
             return Pair("rt_intern_buf", Pair("rt_b_vec", Pair("rt_arena_unwind_to", Pair("rt_err_catch_depth", Pair("rt_fatal_str", Pair("rt_call_clo", rest))))))
         }
-        key == "rt_unwind_return" -> {
+        (key == "rt_unwind_return" || key == "rt_bad_ret") -> {
             return Pair("rt_err_catch_depth", Pair("rt_arena_unwind_to", Pair("rt_fatal_str", rest)))
         }
         key == "rt_catch_barrier" -> {

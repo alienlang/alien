@@ -1409,10 +1409,10 @@ fun xaBeA64PeepFoldCselOp(ins: Any?, ins1: Any?): Any? {
             val b = nth(3L, ins1)
             val cc = nth(4L, ins1)
             when {
-                (a == d && !(b == d) && b < 31L && (!(cop == "csneg") || b == s)) -> {
+                (a == d && !(b == d) && b < 31L) -> {
                     return listOf(cop, dst, b, s, xaBeA64InvertCc(cc))
                 }
-                (b == d && !(a == d) && a < 31L && (!(cop == "csneg") || a == s)) -> {
+                (b == d && !(a == d) && a < 31L) -> {
                     return listOf(cop, dst, a, s, cc)
                 }
                 else -> {

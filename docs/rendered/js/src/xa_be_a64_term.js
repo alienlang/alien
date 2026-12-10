@@ -2038,14 +2038,17 @@ function xaBeA64LowerTermG2(st, opstr, args, dataMap, locMap, vmap, fr) {
       const __th_18 = xaBeA64Emit([sym("ldp-post"), 2n, 3n, 31n, 2n], __th_17);
       const __th_19 = xaBeA64Emit([sym("ldp-post"), 0n, 1n, 31n, 2n], __th_18);
       const __th_20 = xaBeA64Emit([sym("lbl"), lnoa], __th_19);
-      const __th_21 = xaBeA64Emit([sym("ldp-off"), 17n, 29n, 9n, 0n], __th_20);
-      const __th_22 = xaBeA64Emit([sym("str-x"), 17n, 28n, 208n], __th_21);
-      const __th_23 = xaBeA64EmitImm64(16n, m, __th_22);
-      const __th_24 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_23);
-      const __th_25 = xaBeA64Emit([sym("str-x"), 29n, 28n, 224n], __th_24);
-      const __th_26 = xaBeA64Emit([sym("ldp-off"), 16n, 17n, 9n, 2n], __th_25);
-      const __th_27 = xaBeA64Emit([sym("mov-rr"), 31n, 16n], __th_26);
-      return xaBeA64Emit([sym("br"), 17n], __th_27);
+      const __th_21 = xaBeA64EmitImm64(16n, m, __th_20);
+      const __th_22 = xaBeA64Emit([sym("str-x"), 16n, 28n, 216n], __th_21);
+      const __th_23 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 8n], __th_22);
+      const __th_24 = xaBeA64Emit([sym("str-x"), 16n, 28n, 224n], __th_23);
+      const __th_25 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 0n], __th_24);
+      const __th_26 = xaBeA64Emit([sym("str-x"), 16n, 28n, 208n], __th_25);
+      const __th_27 = xaBeA64Emit([sym("ldr-x"), 29n, 9n, 8n], __th_26);
+      const __th_28 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 16n], __th_27);
+      const __th_29 = xaBeA64Emit([sym("mov-rr"), 31n, 16n], __th_28);
+      const __th_30 = xaBeA64Emit([sym("ldr-x"), 16n, 9n, 24n], __th_29);
+      return xaBeA64Emit([sym("br"), 16n], __th_30);
     }
   } else if (al_equal(opstr, "trap")) {
     const kind = xaBeA64OpStr(xaAirVOpArg1(head(args)));

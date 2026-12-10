@@ -1359,15 +1359,9 @@ xa_be_a64_peep_fold_csel_op(Ins, Ins1) ->
                     A = al_nth(2, Ins1),
                     B = al_nth(3, Ins1),
                     Cc = al_nth(4, Ins1),
-                    case ((A =:= D) andalso
-                        (not (B =:= D)) andalso
-                        (B < 31) andalso
-                        ((not (Cop =:= csneg)) orelse (B =:= S))) of
+                    case ((A =:= D) andalso (not (B =:= D)) andalso (B < 31)) of
                         true -> [Cop, Dst, B, S, xa_be_a64_invert_cc(Cc)];
-                        false -> case ((B =:= D) andalso
-                            (not (A =:= D)) andalso
-                            (A < 31) andalso
-                            ((not (Cop =:= csneg)) orelse (A =:= S))) of
+                        false -> case ((B =:= D) andalso (not (A =:= D)) andalso (A < 31)) of
                             true -> [Cop, Dst, A, S, Cc];
                             false -> nil
                         end

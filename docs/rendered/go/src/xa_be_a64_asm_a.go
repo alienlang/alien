@@ -2023,7 +2023,22 @@ func xaBeA64PeepTryPairLdst(ins0 any, ins1 any) any {
 					rhi := func() any { if alTruthy(fwd) { return rt1 }; return rt0 }()
 					okAlign := (alMod(lo, sz) == 0)
 					q := func() any { if alTruthy(okAlign) { return alDiv(lo, sz) }; return 999 }()
-					okRange := alAnd(okAlign, func() any { return ((q >= -64) && (q <= 63)) })
+					okRange := alAnd(
+						okAlign,
+						func() any {
+							return alAnd(
+								(q >= -64),
+								func() any {
+									return alAnd(
+										(q <= 63),
+										func() any {
+											return alOr(ld0, func() any { return ((!(rn0 == 28)) || (lo >= 232)) })
+										},
+									)
+								},
+							)
+						},
+					)
 					okRegs := func() any {
 						if alTruthy(ld0) {
 							return ((!(rt0 == rt1)) &&
@@ -2764,8 +2779,29 @@ func xaBeA64PeepFoldDeadFpInit(xs any, acc any) any {
 		return reverse(acc)
 	} else {
 		ins := alHead(xs)
+		op := alHead(ins)
 		r1 := alTail(xs)
-		if (alEq(alHead(ins), alSym("stp-off")) &&
+		if (((!(acc == nil)) && alEq(op, alSym("lbl"))) ||
+			alEq(op, alSym("b")) ||
+			alEq(op, alSym("b-far")) ||
+			alEq(op, alSym("bcond")) ||
+			alEq(op, alSym("bcond-far")) ||
+			alEq(op, alSym("cbz")) ||
+			alEq(op, alSym("cbnz")) ||
+			alEq(op, alSym("cbz-far")) ||
+			alEq(op, alSym("cbnz-far")) ||
+			alEq(op, alSym("tbz")) ||
+			alEq(op, alSym("tbnz")) ||
+			alEq(op, alSym("tbz-far")) ||
+			alEq(op, alSym("tbnz-far")) ||
+			alEq(op, alSym("bl")) ||
+			alEq(op, alSym("blr")) ||
+			alEq(op, alSym("br")) ||
+			alEq(op, alSym("ret")) ||
+			alEq(op, alSym("brk")) ||
+			alEq(op, alSym("svc"))) {
+			return xaRevPrepend(acc, xs)
+		} else if (alEq(op, alSym("stp-off")) &&
 			(nth(3, ins) == 29) &&
 			((nth(1, ins) == 16) || (nth(2, ins) == 16))) {
 			rt1 := nth(1, ins)

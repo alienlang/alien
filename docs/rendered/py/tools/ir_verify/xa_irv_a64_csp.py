@@ -2026,7 +2026,9 @@ def xav_a64_csp_rename(st: list[Any], pairs: list[Any], gcs: dict[Any, Any]) -> 
             (lambda m, pr: (
                 lambda x, fr:
                     (m if (not al_truthy(fixnump(head(pr)))) else (map_put(m, head(pr), tn(pr)) if (pairp(xav_a64_csp_tnames(fr)) and
-                        al_truthy(xav_a64_csp_tok_has_p(x, head(xav_a64_csp_tnames(fr))))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and al_eq(head(fr), sym("c")) and al_truthy(xav_a64_csp_gc_safe_p(x, tail(fr)))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and al_eq(head(fr), sym("sel")) and al_truthy(xav_a64_csp_sel_match_p(x, tail(fr)))) else m))))
+                        al_truthy(xav_a64_csp_tok_has_p(x, head(xav_a64_csp_tnames(fr))))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and al_eq(head(fr), sym("c")) and al_truthy(xav_a64_csp_gc_safe_p(x, tail(fr)))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and
+                        al_eq(head(fr), sym("sel")) and
+                        al_truthy(xav_a64_csp_sel_match_p(x, tail(fr), gcs))) else m))))
             )((None if (not al_truthy(fixnump(head(pr)))) else (al_at(st, head(pr)) if (head(pr) >= 0) else al_map_get_or(al_at(st, 64), head(pr), al_at(st, 65)))), (head(tail(pr)) if al_truthy(fixnump(head(pr))) else None))),
             {},
             pairs
@@ -2439,6 +2441,16 @@ def xav_a64_csp_step_raw(st: list[Any], ins: list[Any], j: int, cx: list[Any]) -
             xav_a64_csp_gtok(st, xav_i3(ins), None),
             al_at(cx, 6)
         ))
+    elif al_equal(__xar_case_k, sym("csneg")):
+        a = xav_a64_csp_gtok(st, xav_i2(ins), None)
+        b = xav_a64_csp_gtok(st, xav_i3(ins), None)
+        if ((not al_truthy(xav_a64_csp_frame_tok_p(b))) and
+            (not al_truthy(xav_a64_csp_tc_tok_p(b))) and
+            (not al_truthy(xav_a64_csp_ptr_src_p(b, al_at(cx, 2), al_at(cx, 6)))) and
+            al_truthy(xav_a64_csp_tag0_p(b, al_at(cx, 6)))):
+            return xav_a64_csp_gset(st, d, xav_a64_csp_csel_tok(a, sym("tag0"), al_at(cx, 6)))
+        else:
+            return xav_a64_csp_step_mem(st, ins, j, cx)
     elif al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsl")):
         a = xav_a64_csp_gtok(st, xav_i2(ins), None)
         b = xav_a64_csp_gtok(st, xav_i3(ins), None)
@@ -3136,12 +3148,18 @@ def xav_a64_csp_run_blk(v: list[Any], j: int, e: int, st: list[Any], cx: list[An
         return st
     else:
         bid = (al_map_get_or(bstart, j, -1) if (j > s) else -1)
-        st1 = (
-            xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
-            if (bid >= 0)
-            else st
-        )
-        return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, al_at(v, j), j, cx), cx, ax, bstart, s)
+        ins = al_at(v, j)
+        if ((bid >= 0) and al_eq(head(ins), sym("csneg"))):
+            st1 = xav_a64_csp_step(st, ins, j, cx)
+            st2 = xav_a64_csp_rename_chain(st1, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
+            return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st2, cx, ax, bstart, s)
+        else:
+            st1 = (
+                xav_a64_csp_rename_chain(st, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8))
+                if (bid >= 0)
+                else st
+            )
+            return xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, ins, j, cx), cx, ax, bstart, s)
 
 # Sweep budget of the token fixpoint: far above the loop nesting depth plus the lattice height that bound the sweeps
 # of a monotone run.

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 99 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 100 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_peep_fold_select_ex/7, xa_be_a64_peep_branch_select/3, xa_be_a64_peep_al_isect/3, xa_be_a64_peep_const_isect/3, xa_be_a64_peep_al_has_key_p/2, xa_be_a64_peep_al_del_key_loop/3, xa_be_a64_peep_al_del_key/2, xa_be_a64_peep_kt_kill/2, xa_be_a64_peep_kt_set/4, xa_be_a64_peep_tag_keep_cs/2, xa_be_a64_peep_kt_bl/1, xa_be_a64_peep_regs1617_ue_loop/4, xa_be_a64_peep_reg_ue_p/3, xa_be_a64_peep_x16_ue_p/2, xa_be_a64_peep_x16_dead_tail_p/3, xa_be_a64_peep_eval_cmp_cc/3, xa_be_a64_peep_range_skip_b/2, xa_be_a64_peep_fold_range_cm/7, xa_be_a64_peep_fold_tbnz63_range/5, xa_be_a64_peep_fold_swidth_range/5, xa_be_a64_peep_fold_ccmp/4, xa_be_a64_peep_dedup_traps/1, xa_be_a64_peep_fold_range/6, xa_be_a64_peep_record_edge/10, xa_be_a64_peep_refine_bcond/4, xa_be_a64_peep_run_r6/15, xa_be_a64_peep_run_loop/16, xa_be_a64_peep_run/11, xa_be_a64_peep_gbit/1, xa_be_a64_str_pfx_loop/4, xa_be_a64_str_pfx_p/2, xa_be_a64_peep_aligned8_lbl_p/1, xa_be_a64_peep_noreturn_trap_p/1, xa_be_a64_peep_bl_use/4, xa_be_a64_peep_live_ud/4, xa_be_a64_peep_pure_dce_p/1, xa_be_a64_peep_retargetable_p/1, xa_be_a64_peep_split_blks_ex/14, xa_be_a64_peep_split_blks/13, xa_be_a64_post_narrow_ld_p/1, xa_be_a64_peep_has_post_live_p/1, xa_be_a64_peep_post_live/2]).
 
@@ -1680,8 +1680,21 @@ xa_be_a64_peep_trap_rw(Xs, DupM, Acc) ->
     end.
 
 %% Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+% local
+xa_be_a64_peep_has_catch_top_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case ((al_car(al_car(Xs)) =:= 'str-x') andalso
+            (al_nth(2, al_car(Xs)) =:= 28) andalso
+            (al_nth(3, al_car(Xs)) =:= 208)) of
+            true -> true;
+            false -> xa_be_a64_peep_has_catch_top_p(al_cdr(Xs))
+        end
+    end.
+
 xa_be_a64_peep_dedup_traps(Xs) ->
-    case (xa_be_a64_ir_count_op_loop(Xs, brk, 0) < 2) of
+    case ((xa_be_a64_ir_count_op_loop(Xs, brk, 0) < 2) orelse
+        al_truthy(xa_be_a64_peep_has_catch_top_p(Xs))) of
         true -> Xs;
         false ->
             NonbrM = xa_be_a64_peep_trap_nonbr_refs(Xs, #{}),
