@@ -194,8 +194,8 @@ Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](
 - **Storage layout and exact admission reconciliation:**
   - Keep [`Lut3D`](../lib/media_lut.aln#L17)'s existing `3 * N^3` `i32-vec` layout (zero API change, zero `B_cube` increase; `3 * 33^3 * 4 = 431,244` bytes fits cleanly in L2 cache).
   - Add `B_lut_axis = cap_align(1024) = 1,088` bytes and `W_lut_axis = 256` work units to:
-    - [`lut-apply-frame`](../lib/media_lut.aln#L795) (`wb` and `wk`), and
-    - [`admit-finalize`](../lib/media_pipeline.aln#L214) (`B_shared` and `W_pipe`, whenever `has_lut?` is true).
+    - [`lut-apply-frame`](../lib/media_lut.aln#L834) (`wb` and `wk`), and
+    - [`admit-finalize`](../lib/media_pipeline.aln#L213) (`B_shared` and `W_pipe`, whenever `has_lut?` is true).
 - **Correctness invariant:** an exhaustive differential test (`lut_fast_parity` in `tests/media/media_lut_test.aln`) verifies 100% bit-identity between the fast `lut-apply-buf!` loop and the Lean-proved P8 `mg/lut-*` specification across all `N in {2, 3, 17, 33, 65}`, all 8 cell corners, all 6 tetrahedra, tied fractions, identity/constant tables, and random non-affine tables.
 
 ---
