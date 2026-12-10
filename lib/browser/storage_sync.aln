@@ -19,7 +19,9 @@
     sync-req-counts sync-resp-counts
     browser-sync-encode-req-admc browser-sync-decode-req-admc
     browser-sync-encode-resp-admc browser-sync-decode-resp-admc
-    browser-sync-step-pair-admc)
+    browser-sync-step-pair-admc
+    browser-sync-new-v2 browser-sync-upsert-reading-item
+    browser-sync-step-admc-one browser-sync-export-snapshot-json)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -48,6 +50,9 @@
 
   ;; Table ID for SyncRow browser history.
   (def- TID-HISTORY () -> i64 2)
+
+  ;; Table ID for V15 SyncRow browser reading list (max row <= 1,920 B; 64-row ADMC page <= 122,880 B <= 256 KiB).
+  (def- TID-READING-LIST () -> i64 3)
 
   ;; Maximum URL length in bytes for replicated bookmarks and history.
   (def- MAX-URL-BYTES () -> i64 2048)
@@ -139,13 +144,15 @@
       ((sy/BindConfirmed _) t)
       (_ nil)))
 
-  ;; Count total stored rows (including tombstones) across bookmarks and history via FpTree root summaries.
+  ;; Count total stored rows (including tombstones) across bookmarks, history, and optional V15 reading list.
   (def- total-stored-rows ((rep sy/SyncReplica)) -> i64
     (let ((b-cnt (match (sy/sync-replica-root-summary rep (TID-BOOKMARKS))
                    ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0)))
           (h-cnt (match (sy/sync-replica-root-summary rep (TID-HISTORY))
+                   ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0)))
+          (r-cnt (match (sy/sync-replica-root-summary rep (TID-READING-LIST))
                    ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0))))
-      (fx+ b-cnt h-cnt)))
+      (fx+ b-cnt (fx+ h-cnt r-cnt))))
 
   ;; True iff pk already exists (live or tombstone) in table tid of rep.
   (def- table-has-pk-p ((rep sy/SyncReplica) (tid i64) (pk i64)) -> bool
@@ -279,21 +286,21 @@
       (fx+ (count-live-loop rep (TID-BOOKMARKS) b-pks 0)
            (count-live-loop rep (TID-HISTORY) h-pks 0))))
 
-  ;; True iff both bookmarks and history root FpSummaries match between replicas a and b.
+  ;; True iff every table root in the negotiated schema (bookmarks, history, and V15 reading_list when present) matches.
   (def- roots-converged-p ((a sy/SyncReplica) (b sy/SyncReplica)) -> bool
-    (let ((b-eq (match (sy/sync-replica-root-summary a (TID-BOOKMARKS))
-                  ((res/Ok sa)
-                   (match (sy/sync-replica-root-summary b (TID-BOOKMARKS))
-                     ((res/Ok sb) (ft/fpsummary-eq sa sb))
-                     ((res/Err _) nil)))
+    (let* ((b-eq (match (sy/sync-replica-root-summary a (TID-BOOKMARKS))
+                  ((res/Ok sa) (match (sy/sync-replica-root-summary b (TID-BOOKMARKS)) ((res/Ok sb) (ft/fpsummary-eq sa sb)) ((res/Err _) nil)))
                   ((res/Err _) nil)))
           (h-eq (match (sy/sync-replica-root-summary a (TID-HISTORY))
-                  ((res/Ok sa)
-                   (match (sy/sync-replica-root-summary b (TID-HISTORY))
-                     ((res/Ok sb) (ft/fpsummary-eq sa sb))
-                     ((res/Err _) nil)))
-                  ((res/Err _) nil))))
-      (and b-eq h-eq)))
+                  ((res/Ok sa) (match (sy/sync-replica-root-summary b (TID-HISTORY)) ((res/Ok sb) (ft/fpsummary-eq sa sb)) ((res/Err _) nil)))
+                  ((res/Err _) nil)))
+          (a-has-r (has (sy/syncreplica-tables a) (TID-READING-LIST)))
+          (b-has-r (has (sy/syncreplica-tables b) (TID-READING-LIST)))
+          (r-eq (if (not (or a-has-r b-has-r)) t
+                  (match (sy/sync-replica-root-summary a (TID-READING-LIST))
+                    ((res/Ok sa) (match (sy/sync-replica-root-summary b (TID-READING-LIST)) ((res/Ok sb) (ft/fpsummary-eq sa sb)) ((res/Err _) nil)))
+                    ((res/Err _) nil)))))
+      (and b-eq h-eq r-eq)))
 
   ;; Internal accumulator returned by step-pair-loop.
   (struct LoopOut
@@ -721,4 +728,92 @@
                                                         (fx+ pid 1) (browsersyncreplica-read-only req)))
                          (rsp-out (with-rep rsp (loopout-rsp lo))))
                      (res/Ok (make-browsersyncstepresult req1 rsp-out (loopout-conv lo)
-                                                         (loopout-chg lo) (loopout-rts lo)))))))))))))))
+                                                         (loopout-chg lo) (loopout-rts lo))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; V15 Versioned 3-Table ADMC v2 Schema (bookmarks + history + reading_list) & Peer-Group Auth Gate
+  ;; ---------------------------------------------------------------------------
+  (def- reading-list-table () -> val/MobileTable
+    (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+           (c1 (dbt/make-coldef "url" 'str nil ""))
+           (c2 (dbt/make-coldef "title" 'str nil ""))
+           (c3 (dbt/make-coldef "excerpt" 'str nil ""))
+           (c4 (dbt/make-coldef "saved_ms" 'i64 nil ""))
+           (sc (dbt/make-tableschema (TID-READING-LIST) "reading_list" 1 "id" (list c0 c1 c2 c3 c4) nil 'row))
+           (cids (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 5 0) 0 1) 1 2) 2 3) 3 4) 4 5))
+           (lims (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 5 (val/col-limit-none)) 0 (val/col-limit-none))
+                                                     1 (val/col-limit-bytes 1024))
+                                            2 (val/col-limit-bytes 256))
+                                   3 (val/col-limit-bytes 512))
+                          4 (val/col-limit-int-range 0 (dbt/DB-I61-MAX)))))
+      (val/make-mobiletable sc cids lims (val/SyncRow) nil 0)))
+
+  ;; Create a V15 3-table BrowserSyncReplica (distinct schema_fp_v2; pairing with 2-table v1 rejects RespSchemaMismatch).
+  (def browser-sync-new-v2 ((replica-id i64) (read-only bool)) -> (res/Result BrowserSyncReplica str)
+    (let ((tbls (list (bookmarks-table) (history-table) (reading-list-table))))
+      (match (sy/sync-replica-new replica-id tbls read-only nil (rg/HLC-DEFAULT-MAX-SKEW-MS))
+        ((res/Err e) (res/Err (sy/sync-err-msg e)))
+        ((res/Ok rep) (res/Ok (make-browsersyncreplica rep (sy/sync-mgr-empty) 1 read-only))))))
+
+  ;; Upsert a reading_list item (SyncRow, TID 3: url <= 1024 B, title <= 256 B, excerpt <= 512 B).
+  (def browser-sync-upsert-reading-item ((bsr BrowserSyncReplica) (pk i64) (url str) (title str)
+                                         (excerpt str) (pt i64)) -> (res/Result BrowserSyncReplica str)
+    (let* ((rep (browsersyncreplica-rep bsr))
+           (has-t3 (has (sy/syncreplica-tables rep) (TID-READING-LIST)))
+           (is-new (not (table-has-pk-p rep (TID-READING-LIST) pk)))
+           (next-rows (if is-new (fx+ (total-stored-rows rep) 1) (total-stored-rows rep)))
+           (est-bytes (fx+ (len url) (fx+ (len title) (len excerpt))))
+           (peers (sy/sync-mgr-count (browsersyncreplica-mgr bsr))))
+      (cond
+        ((not has-t3) (res/Err "ERR_SYNC_SCHEMA: reading_list requires V15 3-table browser-sync-new-v2 replica"))
+        ((browsersyncreplica-read-only bsr) (res/Err "ERR_SYNC_READ_ONLY: replica is read-only"))
+        ((not (confirmed-p bsr)) (res/Err "ERR_SYNC_UNCONFIRMED: group binding must be confirmed before writes"))
+        ((or (fx< pk 1) (fx< pt 0)) (res/Err "ERR_SYNC_ARG: reading_list pk must be >= 1 and pt >= 0"))
+        ((or (fx= (len url) 0) (fx> (len url) 1024)) (res/Err "ERR_SYNC_SIZE: reading_list url must be 1..1024 bytes"))
+        ((fx> (len title) 256) (res/Err "ERR_SYNC_SIZE: reading_list title exceeds 256 bytes"))
+        ((fx> (len excerpt) 512) (res/Err "ERR_SYNC_SIZE: reading_list excerpt exceeds 512 bytes"))
+        ((or (and is-new (fx>= (total-stored-rows rep) (BROWSER-SYNC-MAX-ROWS)))
+             (not (sync-replica-guard? peers next-rows est-bytes t)))
+         (res/Err "ERR_SYNC_LIMIT: replica exceeded BROWSER-SYNC-MAX-ROWS"))
+        (t
+         (let* ((vs (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 5 (dbt/DbNull)) 0 (dbt/DbInt pk))
+                                                        1 (dbt/DbText url))
+                                               2 (dbt/DbText title))
+                                      3 (dbt/DbText excerpt))
+                             4 (dbt/DbInt pt)))
+                (row (dbt/make-dbrow pk vs)))
+           (match (sy/sync-local-upsert-row rep (TID-READING-LIST) row pt)
+             ((res/Err e) (res/Err (sy/sync-err-msg e)))
+             ((res/Ok rep1) (res/Ok (with-rep bsr rep1)))))))))
+
+  ;; Single-step peer-group-authenticated ADMC v1 bridge enforcing:
+  ;; (1) transport-attested peer-group authorization (rejects authenticated non-members with RespNotMember),
+  ;; (2) exact schema_fp compatibility (rejects v1 <-> v2 with RespSchemaMismatch), and
+  ;; (3) atomic capacity rollback preserving BROWSER-SYNC-MAX-ROWS on both push and pull.
+  (def browser-sync-step-admc-one ((req BrowserSyncReplica) (rsp BrowserSyncReplica)
+                                   (pt i64) (peer-group-authorized? bool)) -> (res/Result BrowserSyncStepResult str)
+    (let* ((r-fp (sy/syncreplica-schema-fp (browsersyncreplica-rep req)))
+           (s-fp (sy/syncreplica-schema-fp (browsersyncreplica-rep rsp))))
+      (cond
+        ((not peer-group-authorized?)
+         (res/Err "ERR_SYNC_NOT_MEMBER: authenticated peer not authorized for replica group"))
+        ((not (equal r-fp s-fp))
+         (res/Err "ERR_SYNC_SCHEMA_MISMATCH: incompatible ADMC replica schema fingerprint (v1 vs v2)"))
+        (t (browser-sync-step-pair-admc req rsp pt 16)))))
+
+  ;; Compact JSON summary of replica schema, confirmed status, table counts, and ADMC v2 capabilities.
+  (def browser-sync-export-snapshot-json ((bsr BrowserSyncReplica)) -> str
+    (let* ((rep (browsersyncreplica-rep bsr))
+           (b-cnt (match (sy/sync-replica-root-summary rep (TID-BOOKMARKS)) ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0)))
+           (h-cnt (match (sy/sync-replica-root-summary rep (TID-HISTORY)) ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0)))
+           (r-cnt (match (sy/sync-replica-root-summary rep (TID-READING-LIST)) ((res/Ok s) (ft/fpsummary-count s)) ((res/Err _) 0)))
+           (is-v2 (has (sy/syncreplica-tables rep) (TID-READING-LIST))))
+      (cat "{\"ok\":true,\"schema\":" (if is-v2 "\"admc-v2-3tbl\"" "\"admc-v1-2tbl\"")
+           ",\"schema_fp_len\":" (str (len (sy/syncreplica-schema-fp rep)))
+           ",\"confirmed\":" (if (confirmed-p bsr) "true" "false")
+           ",\"bookmarks\":" (str b-cnt)
+           ",\"history\":" (str h-cnt)
+           ",\"reading_list\":" (str r-cnt)
+           ",\"total_rows\":" (str (fx+ b-cnt (fx+ h-cnt r-cnt)))
+           ",\"max_rows\":" (str (BROWSER-SYNC-MAX-ROWS))
+           ",\"max_wire_bytes\":" (str (BROWSER-SYNC-ADMC-MAX-BYTES)) "}"))))

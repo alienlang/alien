@@ -14,7 +14,7 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "14.0";
+const ASSET_VER = "15.0";
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1";
 const WAL_SALT = "ABRWAL11";
 const ZOOM_MIN = 0.75;
@@ -248,8 +248,9 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </head>
 <body>
 <main>
-<h1>AlienBrowser V14</h1>
-<p class="lead">OS-integrated browser engine compiled to Sub-900 KiB 3-Tier Lazy WebAssembly (0 imports): cold boot loads only <code>alien_browser_web.wasm</code> (887 KiB gz9, zero JS VM, zero media codecs), loading <code>alien_browser_js.wasm</code>, <code>alien_browser_media.wasm</code>, AlienFS OPFS A/B persistence, and opt-in Reader AI strictly on demand.</p>
+<h1>AlienBrowser V15</h1>
+<p class="lead">OS-integrated browser engine compiled to Sub-700 KiB 3-Tier Lazy WebAssembly (0 imports): cold boot loads only <code>alien_browser_web.wasm</code> (665 KiB gz9, zero JS VM, zero media codecs, zero AML/Omnibox/Reader bloat), loading <code>alien_browser_js.wasm</code>, <code>alien_browser_media.wasm</code>, AlienFS OPFS A/B persistence, and opt-in Reader AI strictly on demand.</p>
+<div style="background:linear-gradient(90deg, #0b5fff, #6d28d9, #1a7f37);color:#ffffff;padding:12px 16px;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,0.22);margin:10px 0 14px"><b>CSS V15 Live Gradient + Box-Shadow + Exact Straight-Alpha Compositing</b></div>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web (tap to type)">
 <select name="kl" id="home-preset">
@@ -260,23 +261,23 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <button type="submit">Search</button>
 </form>
 <div class="badges">
-<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">887 KiB Cold Wasm32 &middot; 0 Imports &middot; 543 Lean 4 Proofs &middot; 934 Security Checks &middot; AlienFS OPFS A/B</span>
+<span style="display:inline-block;background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px">665 KiB Cold Wasm32 &middot; 0 Imports &middot; 611 Lean 4 Proofs &middot; 1,020+ Security Checks &middot; Pike RegExp</span>
 </div>
-<p class="badges">New in V14: Sub-900 KiB Cold Wasm32 &middot; CSS min()/max()/clamp() + transform &middot; &lt;progress&gt;/&lt;meter&gt; gauges &middot; Lazy JS-DOM V14 (Promise, Map/Set, insertBefore, Object.entries/assign) &middot; AlienFS A/B CRC32C Persistence &middot; Opt-In Reader AI</p>
+<p class="badges">New in V15: Sub-700 KiB Cold Wasm32 &middot; CSS Gradients + box-shadow + ::before/::after + :nth-child &middot; Two-Phase Occlusion Shield &middot; Lazy JS-DOM V15 (Live Realm, fetch(), UTF-8 Pike VM RegExp) &middot; ADMC v2 3-Table Sync &middot; AlienAudio PCM</p>
 <details>
-<summary>AlienOS V14 Architecture (ANET-v2 60-Object Manifest + AOSN1 + AOSD1 + AlienFS OPFS A/B + 543 Lean 4 Proofs + 934 Security Assertions)</summary>
-<p>20 isolated microkernel domains, 60-object / 218-cap ANET-v2 capability manifest, AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 934 security assertions, AlienFS AOSOPFS1 crash-atomic A/B CRC32C persistence, BM25 Omnibox search, opt-in lazy Reader AI, and sub-900 KiB 3-tier zero-import lazy Wasm32.</p>
+<summary>AlienOS V15 Architecture (ANET-v2 60-Object Manifest + AOSN1 + AOSD1 + AlienFS OPFS A/B + 611 Lean 4 Proofs + 1,020+ Security Assertions)</summary>
+<p>20 isolated microkernel domains, 60-object / 218-cap ANET-v2 capability manifest, AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 1,020+ security assertions, 611 public Lean 4.36.0 0-sorry proofs, UTF-8 Pike VM RegExp, AlienFS AOSOPFS1 crash-atomic A/B CRC32C persistence, ADMC v2 3-table sync, AlienAudio PCM contract, and sub-700 KiB 3-tier zero-import lazy Wasm32.</p>
 </details>
 <div class="v13-stage">
 <div class="v13-abs">z-index: 5</div>
 <p class="v13-tag"><b>Pure CSS V14 Gauges, Math &amp; Layering</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
 <p>Diet Progress: <progress value="92" max="100"></progress> &nbsp; Shield Health: <meter value="96" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
 <p>Press <code>Tab</code> to cycle focus onto the multi-line <code>&lt;textarea&gt;</code> below and type with zero JS loaded:</p>
-<textarea id="v13-notes" name="notes">AlienBrowser V14 script-free start page (887 KiB cold Wasm32, 0 KB JS Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V15 script-free start page (665 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
 </div>
-<h2>V14 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
+<h2>V15 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
 <div class="grid">
-${link("aml://html-js-demo", "V14 Lazy JS-DOM Demo", "Promise, Map/Set, insertBefore, classList, dataset, fetch()")}
+${link("aml://html-js-demo", "V15 Lazy JS-DOM Demo", "Live Realm, UTF-8 Pike RegExp, fetch(), Promise, Map/Set, insertBefore")}
 ${link("about:pdf", "Zero-Cap PDF Viewer", "Lazy alien_browser_media.wasm PDF viewer")}
 ${link("about:audio", "Pure-Alien WAV Player", "440 Hz C-major WAV decoded in Wasm PCM")}
 ${link("aml://aml-demo", "AML Tier-1 Demo", "Pure S-expression reactive page")}
@@ -1372,8 +1373,10 @@ export function decodeImageViaMediaWasm(mw, bytes, isDataUri) {
   const fnName = isDataUri ? "browser_media_decode_data_uri_rgba" : "browser_media_decode_image_rgba";
   if (!mw.e[fnName]) return null;
   const maxCap = 16 * 1024 * 1024 + 64;
+  // Use a dedicated decode scratch slot so late image decodes NEVER overwrite mw.frame displayed by AML!
+  if (!mw.imgScratch) mw.imgScratch = { ptr: 0, cap: 0 };
   const raw = mw.withStrings([bytes], (b) =>
-    mw.callRawBytes(fnName, isDataUri ? [...b] : [...b, 4096n], mw.frame, 262144, maxCap));
+    mw.callRawBytes(fnName, isDataUri ? [...b] : [...b, 4096n], mw.imgScratch, 262144, maxCap));
   if (!raw || raw.length <= 8) return null;
   const dv = new DataView(raw.buffer, raw.byteOffset, 8);
   const w = dv.getUint32(0, true);
@@ -1498,6 +1501,9 @@ async function boot() {
         if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("media wasm must have 0 imports");
         const inst = await WebAssembly.instantiate(mod, {});
         mediaWasm = new AlienWasm(inst.exports);
+        if (fontBytes[0] && mediaWasm.e.browser_media_load_font) {
+          mediaWasm.withStrings([fontBytes[0]], ([p, len]) => Number(mediaWasm.e.browser_media_load_font(0n, p.v, len)));
+        }
         return mediaWasm;
       })().catch((err) => {
         mediaPromise = null;
@@ -1745,10 +1751,12 @@ async function boot() {
 
   // ----- painting -----
 
-  function blit() {
+  function blit(srcWasm = W) {
     const { w, h } = S.phys;
-    ctx.putImageData(W.frameImage(w, h), 0, 0);
+    ctx.putImageData(srcWasm.frameImage(w, h), 0, 0);
     S.hasFrame = true;
+    S.lastFrameWasm = srcWasm;
+    S.lastFrameDoc = S.doc;
     drawSelOverlay();
     drawFindOverlay();
     bootMsg.hidden = true;
@@ -1796,9 +1804,10 @@ async function boot() {
     ctx.restore();
   }
 
-  // Re-blit the last Wasm frame (still in linear memory) so overlays update without a repaint.
+  // Re-blit the last Wasm frame from its matching owner buffer so AML/HTML frames never cross-contaminate.
   function redrawOverlay() {
-    if (hasLiveFrame(S.hasFrame, S.doc, W)) blit();
+    const fw = S.lastFrameWasm || W;
+    if (S.lastFrameDoc === S.doc && hasLiveFrame(S.hasFrame, S.doc, fw)) blit(fw);
   }
 
   function renderArgsHtml() {
@@ -1910,9 +1919,16 @@ async function boot() {
     const d = S.doc;
     const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
     S.contentH = S.cssH + AML_MAX_SCROLL;
-    return W.withStrings([src], (s) =>
-      W.call("browser_render_aml_hidpi_rgba",
-        [...s, S.stateN, S.scrollY, S.cssW, S.cssH, S.dprQ4, prefersDark() ? 1 : 0, 0], W.frame, need, true));
+    const TW = W.e.browser_render_aml_hidpi_rgba ? W : mediaWasm;
+    if (!TW || !TW.e.browser_render_aml_hidpi_rgba) {
+      loadMediaWasm().then(() => { if (S.doc === d) repaint(); }).catch(() => {});
+      return { n: 0, error: null };
+    }
+    const r = TW.withStrings([src], (s) =>
+      TW.call("browser_render_aml_hidpi_rgba",
+        [...s, S.stateN, S.scrollY, S.cssW, S.cssH, S.dprQ4, prefersDark() ? 1 : 0, 0], TW.frame, need, true));
+    r.srcWasm = TW;
+    return r;
   }
 
   // Repaint at the current scroll offset; HTML and PDF reuse the cached WebPage (no re-parse).
@@ -1934,7 +1950,7 @@ async function boot() {
   function finishFrame(r, need, t0) {
     const ms = performance.now() - t0;
     if (r && r.n === need) {
-      blit();
+      blit(r.srcWasm || W);
       noteFrame(ms);
     } else if (r && r.error) {
       bootMsg.hidden = false;
@@ -2309,9 +2325,11 @@ async function boot() {
         repaint();
       }
     } else {
+      const TW = W.e.browser_aml_hidpi_click_json ? W : mediaWasm;
+      if (!TW || !TW.e.browser_aml_hidpi_click_json) return;
       const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
-      const r = W.withStrings([src], (s) =>
-        W.callJson("browser_aml_hidpi_click_json", [...s, S.stateN, S.scrollY, S.cssW, S.cssH, S.dprQ4, x, y]));
+      const r = TW.withStrings([src], (s) =>
+        TW.callJson("browser_aml_hidpi_click_json", [...s, S.stateN, S.scrollY, S.cssW, S.cssH, S.dprQ4, x, y]));
       if (!r || !r.ok) return;
       if (followLink(r.nav_url)) return;
       if (r.state_n !== S.stateN) {
@@ -2714,9 +2732,14 @@ async function boot() {
     urlInput.setAttribute("aria-expanded", "true");
   }
 
-  function runOmniboxSearch() {
+  async function runOmniboxSearch() {
     const q = urlInput.value.trim();
-    if (!q || !W || !W.e.browser_omnibox_search_json) {
+    if (!q || !W) {
+      closeOmniDrop();
+      return;
+    }
+    const TW = W.e.browser_omnibox_search_json ? W : await loadMediaWasm().catch(() => null);
+    if (!TW || !TW.e.browser_omnibox_search_json || urlInput.value.trim() !== q) {
       closeOmniDrop();
       return;
     }
@@ -2726,8 +2749,8 @@ async function boot() {
       docs.pop();
       docsJson = JSON.stringify(docs);
     }
-    const hits = W.withStrings([TE.encode(docsJson), capBytes(TE.encode(q), 256)], (ds, qs) =>
-      W.callJson("browser_omnibox_search_json", [...ds, ...qs]));
+    const hits = TW.withStrings([TE.encode(docsJson), capBytes(TE.encode(q), 256)], (ds, qs) =>
+      TW.callJson("browser_omnibox_search_json", [...ds, ...qs]));
     if (urlInput.value.trim() !== q) return;
     omniState.query = q;
     omniState.hits = Array.isArray(hits) ? hits.slice(0, 8) : [];
@@ -2813,10 +2836,10 @@ async function boot() {
 
   // ----- 1-Click Reader Mode -----
 
-  function toggleReaderMode() {
+  async function toggleReaderMode() {
     S.focusIdx = -1; focusedNonTextCtl = null; closeField(false);
     const d = S.doc;
-    if (!d || d.kind !== "html" || !W.e.browser_web_reader_mode_json) {
+    if (!d || d.kind !== "html") {
       showSubPill("Reader Mode is available on HTML pages", 1600);
       return;
     }
@@ -2843,25 +2866,44 @@ async function boot() {
       showSubPill("Original page restored", 1400);
       return;
     }
-    const r = W.callJson("browser_web_reader_mode_json", []);
+    // Generation-gated Safe Reader Mode publication barrier (§10.1.3):
+    // 1. Capture both S.navSeq and d.loadGen BEFORE awaiting lazy Media (no premature teardown if Media fails!).
+    const startNavSeq = S.navSeq;
+    const startGen = d.loadGen || 0;
+    const MAX_READER_HTML_BYTES = 2 * 1024 * 1024;
+    let r = null;
+    if (W.e.browser_web_reader_mode_json) {
+      r = W.callJson("browser_web_reader_mode_json", []);
+    } else {
+      const MW = await loadMediaWasm().catch(() => null);
+      // 2. Indivisible pre-commit generation + navigation recheck after awaiting lazy Media!
+      if (S.navSeq !== startNavSeq || S.doc !== d || (d.loadGen || 0) !== startGen) return;
+      if (MW && MW.e.browser_media_reader_mode_json) {
+        r = MW.withStrings([capBytes(TE.encode(d.src), MAX_READER_HTML_BYTES), capBytes(TE.encode(d.title || "Reader"), 1024)],
+          (hs, ts) => MW.callJson("browser_media_reader_mode_json", [...hs, ...ts, BigInt(S.cssW), BigInt(prefersDark() ? 1 : 0)]));
+      }
+    }
+    if (S.navSeq !== startNavSeq || S.doc !== d || (d.loadGen || 0) !== startGen) return;
     if (!r || !r.ok || !r.html) {
-      showSubPill((r && r.error) || "Reader Mode unavailable", 1600);
+      showSubPill("Reader Mode unavailable on this page", 1800);
       return;
     }
+    // 3. Commit teardown atomically ONLY after extraction succeeds & generation matches!
+    d.loadGen = startGen + 1;
     abortSubresources();
-    try {
-      if (W.e.browser_web_clear_subresources) W.e.browser_web_clear_subresources();
-    } catch {}
-    d.readerOrig = { src: d.src, title: d.title, themed: d.themed, url: d.url, base: d.base, scrollY: S.scrollY };
-    d.readerOn = true;
-    if (btnReader) btnReader.setAttribute("aria-pressed", "true");
-    d.loadGen = (d.loadGen || 0) + 1;
     d.jsState = {};
     d.jsFetchCache = {};
     d.jsLastApplyJson = null;
     d.jsClickKeys = [];
     d.jsBooted = false;
     d.jsBooting = false;
+    try {
+      if (jsWasm && jsWasm.e.browser_js_realm_reset_v15) jsWasm.e.browser_js_realm_reset_v15();
+      if (W.e.browser_web_clear_subresources) W.e.browser_web_clear_subresources();
+    } catch {}
+    d.readerOrig = { src: d.src, title: d.title, themed: d.themed, url: d.url, base: d.base, scrollY: S.scrollY };
+    d.readerOn = true;
+    if (btnReader) btnReader.setAttribute("aria-pressed", "true");
     d.src = r.html;
     d.title = r.title ? `${r.title} (Reader)` : d.title;
     d.themed = true;
@@ -4151,8 +4193,9 @@ async function boot() {
       f.matches = r && r.ok && Array.isArray(r.matches) ? r.matches : [];
       f.truncated = !!(r && r.truncated);
     } else if (q && d && d.kind === "aml") {
+      const TW = W.e.browser_find_in_page_json ? W : mediaWasm;
       const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
-      const r = W.withStrings([src, capBytes(TE.encode(q), 256)], (s, qq) => W.callJson("browser_find_in_page_json", [...s, ...qq]));
+      const r = (TW && TW.e.browser_find_in_page_json) ? TW.withStrings([src, capBytes(TE.encode(q), 256)], (s, qq) => TW.callJson("browser_find_in_page_json", [...s, ...qq])) : null;
       f.amlCount = r && r.ok ? r.match_count | 0 : 0;
     }
     if (f.idx >= f.matches.length) f.idx = 0;
@@ -4390,8 +4433,9 @@ async function boot() {
           images_laid_out: meta.imgCount, form_controls: meta.controlCount, form_values: S.formVals },
       }, null, 2);
     } else {
+      const TW = W.e.browser_audit_aml_json ? W : mediaWasm;
       const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
-      const rep = W.withStrings([src], (s) => W.callJson("browser_audit_aml_json", s)) || { ok: false };
+      const rep = (TW && TW.e.browser_audit_aml_json) ? (TW.withStrings([src], (s) => TW.callJson("browser_audit_aml_json", s)) || { ok: false }) : { ok: false, error: "Loading AML Studio..." };
       $("dt-cards").innerHTML = [
         card("risk tier", rep.risk_tier ?? "-"),
         card("findings", (rep.findings || []).length),

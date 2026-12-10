@@ -482,7 +482,7 @@ async function lazyJsWasmWorkerE2e() {
   const jsInst = await WebAssembly.instantiate(jsMod, {});
   const J = new AlienWasm(jsInst.exports);
 
-  assert.equal(Number(J.e.browser_js_version()), 14, "browser_js_version() must return 14");
+  assert.equal(Number(J.e.browser_js_version()), 15, "browser_js_version() must return 15");
 
   const pageHtml = `<!doctype html><html><body>` +
     `<div id="card" class="box" data-user-id="42">Init</div>` +

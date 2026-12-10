@@ -427,32 +427,35 @@
         (res/Err "ERR_DOM: LegacyDoc has no backing HtmlDoc")
         (cs/css-query-all hdoc selector))))
 
-  ;; Closed safe allowlist mapping HTML document-flow tags to AML node kinds (H6 fix: NEVER maps unknown
-  ;; HTML tags like <bind-text>/<embed>/<btn>/<link> to interactive/reactive/embed AML kinds!).
+  ;; Closed safe allowlist mapping HTML document-flow tags to AML node kinds (first-byte dispatched, O(1) for <div>!).
   (def- html-tag-to-aml-kind ((t0 str)) -> i64
-    (cond
-      ((equal t0 "#text") (ast/NK-TEXT))
-      ((equal t0 "a") (ast/NK-LINK))
-      ((equal t0 "main") (ast/NK-PAGE))
-      ((equal t0 "body") (ast/NK-PAGE))
-      ((equal t0 "section") (ast/NK-SECTION))
-      ((equal t0 "header") (ast/NK-HEADER))
-      ((equal t0 "footer") (ast/NK-FOOTER))
-      ((equal t0 "nav") (ast/NK-NAV))
-      ((equal t0 "article") (ast/NK-ARTICLE))
-      ((equal t0 "aside") (ast/NK-ASIDE))
-      ((equal t0 "h1") (ast/NK-H1)) ((equal t0 "h2") (ast/NK-H2)) ((equal t0 "h3") (ast/NK-H3))
-      ((equal t0 "h4") (ast/NK-H4)) ((equal t0 "h5") (ast/NK-H5)) ((equal t0 "h6") (ast/NK-H6))
-      ((equal t0 "p") (ast/NK-P)) ((equal t0 "span") (ast/NK-SPAN))
-      ((equal t0 "strong") (ast/NK-STRONG)) ((equal t0 "em") (ast/NK-EM))
-      ((equal t0 "code") (ast/NK-CODE)) ((equal t0 "pre") (ast/NK-PRE))
-      ((equal t0 "blockquote") (ast/NK-BLOCKQUOTE))
-      ((equal t0 "ul") (ast/NK-UL)) ((equal t0 "ol") (ast/NK-OL)) ((equal t0 "li") (ast/NK-LI))
-      ((equal t0 "table") (ast/NK-TABLE)) ((equal t0 "thead") (ast/NK-THEAD))
-      ((equal t0 "tbody") (ast/NK-TBODY)) ((equal t0 "tr") (ast/NK-TR))
-      ((equal t0 "th") (ast/NK-TH)) ((equal t0 "td") (ast/NK-TD))
-      ((equal t0 "hr") (ast/NK-HR)) ((equal t0 "br") (ast/NK-BR))
-      (t (ast/NK-BOX))))
+    (if (fx= (len t0) 0) (ast/NK-BOX)
+      (let ((b0 (byte t0 0)))
+        (cond
+          ((fx= b0 100) (ast/NK-BOX)) ;; 'd': div -> immediate O(1) hit!
+          ((fx= b0 112) (cond ((equal t0 "p") (ast/NK-P)) ((equal t0 "pre") (ast/NK-PRE)) (t (ast/NK-BOX))))
+          ((fx= b0 104) (cond ((equal t0 "h3") (ast/NK-H3)) ((equal t0 "h1") (ast/NK-H1)) ((equal t0 "h2") (ast/NK-H2))
+                              ((equal t0 "h4") (ast/NK-H4)) ((equal t0 "h5") (ast/NK-H5)) ((equal t0 "h6") (ast/NK-H6))
+                              ((equal t0 "header") (ast/NK-HEADER)) ((equal t0 "hr") (ast/NK-HR)) (t (ast/NK-BOX))))
+          ((fx= b0 35) (if (equal t0 "#text") (ast/NK-TEXT) (ast/NK-BOX)))
+          ((fx= b0 97) (cond ((equal t0 "a") (ast/NK-LINK)) ((equal t0 "article") (ast/NK-ARTICLE))
+                             ((equal t0 "aside") (ast/NK-ASIDE)) (t (ast/NK-BOX))))
+          ((fx= b0 98) (cond ((equal t0 "body") (ast/NK-PAGE)) ((equal t0 "br") (ast/NK-BR))
+                             ((equal t0 "blockquote") (ast/NK-BLOCKQUOTE)) (t (ast/NK-BOX))))
+          ((fx= b0 115) (cond ((equal t0 "span") (ast/NK-SPAN)) ((equal t0 "section") (ast/NK-SECTION))
+                              ((equal t0 "strong") (ast/NK-STRONG)) (t (ast/NK-BOX))))
+          ((fx= b0 116) (cond ((equal t0 "tr") (ast/NK-TR)) ((equal t0 "td") (ast/NK-TD)) ((equal t0 "th") (ast/NK-TH))
+                              ((equal t0 "table") (ast/NK-TABLE)) ((equal t0 "thead") (ast/NK-THEAD))
+                              ((equal t0 "tbody") (ast/NK-TBODY)) (t (ast/NK-BOX))))
+          ((fx= b0 108) (if (equal t0 "li") (ast/NK-LI) (ast/NK-BOX)))
+          ((fx= b0 109) (if (equal t0 "main") (ast/NK-PAGE) (ast/NK-BOX)))
+          ((fx= b0 102) (if (equal t0 "footer") (ast/NK-FOOTER) (ast/NK-BOX)))
+          ((fx= b0 110) (if (equal t0 "nav") (ast/NK-NAV) (ast/NK-BOX)))
+          ((fx= b0 101) (if (equal t0 "em") (ast/NK-EM) (ast/NK-BOX)))
+          ((fx= b0 99) (if (equal t0 "code") (ast/NK-CODE) (ast/NK-BOX)))
+          ((fx= b0 117) (if (equal t0 "ul") (ast/NK-UL) (ast/NK-BOX)))
+          ((fx= b0 111) (if (equal t0 "ol") (ast/NK-OL) (ast/NK-BOX)))
+          (t (ast/NK-BOX))))))
 
   ;; Safe Reader Mode sanitizer: drops script/style/iframe/object/embed/img/form/svg/head, strips all on* attrs,
   ;; validates every <a href> against UrlPolicy (converting unsafe links to inert text), and produces a

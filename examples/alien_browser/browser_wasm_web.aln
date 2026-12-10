@@ -1,9 +1,9 @@
 ;;; examples/alien_browser/browser_wasm_web.aln -- Lean primary live web/mobile Wasm32 entrypoint (0 imports)
-;;; Keeps ALL core browsing: AML .amlb v2, HTML5/CSS4/JS-DOM, TTF HiDPI, forms, Find-in-Page, hover preview,
-;;; canvas text select/copy, and AOSN1+AOSD1 Shield, while keeping heavy media codecs (PNG, JPEG, GIF, WebP,
-;;; BMP, SVG, PDF, FLAC, WAV, Zstd) strictly out of the cold bundle (lazy-loaded via
-;;; `examples/alien_browser/browser_wasm_media.aln`).
-;;; Build: build/alien --target wasm32-web -O2 --wasm-strip --lib-dir lib \
+;;; Keeps ALL cold HTML5+CSS5 browsing: real-web layout/paint, HiDPI TrueType, forms, Find-in-Page v12, hover preview,
+;;; canvas text select/copy, URL audit, subresource registration, and AOSN1+AOSD1 Shield, while keeping heavy media
+;;; codecs (PNG/JPEG/GIF/WebP/BMP/SVG/PDF/FLAC/WAV/Zstd), BM25 Omnibox, Reader Mode, AML Studio, WAL, and live OS
+;;; status strictly out of the cold bundle (lazy-loaded via `examples/alien_browser/browser_wasm_media.aln`).
+;;; Build: build/alien --target wasm32-web -O2 --wasm-strip --wasm-compact --lib-dir lib \
 ;;;          --file examples/alien_browser/browser_wasm_web.aln --out-obj alien_browser_web.wasm
 
 (import result :as res)
@@ -12,21 +12,12 @@
 (import browser.verify_sec :as vs)
 (import browser.limits :as lim)
 (import browser.sec_url :as u)
-(import browser.aml_parse :as ap)
-(import browser.aml_bin :as ab)
-(import browser.sec_validate :as sv)
-(import browser.session :as sess)
 (import browser.paint :as pt)
-(import browser.layout :as lay)
 (import browser.glyph_atlas :as ga)
-(import browser.aml_vm :as vm)
-(import browser.reader :as rdr)
 (import ttf :as ttf)
 (import browser.web_engine_core :as we)
 (import browser.web_media_core :as wm)
 (import browser.web_style :as ws)
-(import browser.legacy_html :as lh)
-(import browser.omnibox_search :as omni)
 
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -41,45 +32,6 @@
     (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap v) n))))
-
-;; Convert SecFinding list into JSON array string.
-(def- findings-to-json ((fs (list lim/SecFinding)) (first bool)) -> str
-  (if (null fs)
-    ""
-    (let* ((f (car fs))
-           (sep (if first "" ","))
-           (item (cat sep "{\"severity\":" (str (lim/secfinding-severity f))
-                      ",\"code\":" (json/quote-str (lim/secfinding-code f))
-                      ",\"detail\":" (json/quote-str (lim/secfinding-detail f)) "}")))
-      (cat item (findings-to-json (cdr fs) nil)))))
-
-;; Audit an .aml document string, returning JSON report with risk tier, no_auto_fetch, .amlb byte size, and findings.
-(def browser-audit-aml-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
-    (t
-     (with-arena
-       (let* ((src (ffi-read-str in-ptr in-len))
-              (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "playground.alien.dev" 443 nil))
-              (apol (sv/audit-default-policy)))
-         (match (ap/aml-parse src)
-           ((res/Err e)
-            (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
-           ((res/Ok doc)
-            (let* ((rep (sv/aml-sec-audit doc orig apol))
-                   (ok-s (if (sv/secreport-ok rep) "true" "false"))
-                   (naf-s (if (sv/secreport-no-auto-fetch rep) "true" "false"))
-                   (bin-len (match (ab/aml-encode-bin doc (sv/secreport-risk-tier rep))
-                              ((res/Ok b) (len b))
-                              ((res/Err _) 0)))
-                   (body (cat "{\"ok\":" ok-s
-                              ",\"risk_tier\":" (str (sv/secreport-risk-tier rep))
-                              ",\"no_auto_fetch\":" naf-s
-                              ",\"cap_mask\":" (str (sv/secreport-effective-cap-mask rep))
-                              ",\"aml_bytes\":" (str (len src))
-                              ",\"amlb_bytes\":" (str bin-len)
-                              ",\"findings\":[" (findings-to-json (sv/secreport-findings rep) t) "]}")))
-              (write-out body out-buf out-cap)))))))))
 
 ;; Audit a raw URL string against sec_url (SSRF, RFC 4291 IPv6, RFC 3492 Punycode homographs, scheme allowlist).
 (def browser-audit-url-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -96,94 +48,20 @@
                             ",\"origin\":" (json/quote-str (u/origin-to-str (u/safeurl-origin su))) "}")
                        out-buf out-cap))))))))
 
-;; Return lightweight zero-os_ref V14 runtime capability & security metadata JSON (full live AlienOS
-;; 20-domain boot/recycle probe is lazy-loaded in alien_browser_media.wasm / alien_browser.wasm).
+;; Return lightweight zero-os_ref V15 runtime capability & security metadata JSON (full live AlienOS
+;; 20-domain/60-object boot/recycle probe, BM25 Omnibox, Reader Mode, and AML Studio are lazy-loaded in
+;; alien_browser_media.wasm / unified Full alien_browser.wasm).
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
-    (write-out "{\"ok\":true,\"version\":\"14.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":543,\"security_assertions\":934,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+    (write-out "{\"ok\":true,\"version\":\"15.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":611,\"security_assertions\":1020,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
                out-buf out-cap)))
-
-;; Compute bitmask of dirty 256x256 tiles between prev and next hash vectors (bit i = 1 iff tile i changed).
-(def- dirty-tile-mask-go ((prev (vec i64)) (next (vec i64)) (i i64) (n i64) (acc i64)) -> i64
-  (if (or (fx>= i n) (fx>= i 30))
-    acc
-    (let* ((same? (and (fx< i (len prev)) (fx= (at prev i) (at next i))))
-           (acc1 (if same? acc (fxor acc (fxshl 1 i)))))
-      (dirty-tile-mask-go prev next (fx+ i 1) n acc1))))
-
-;; Read integer field 0 from BrowserSession VmState (or 0 when absent/non-i64).
-(def- session-state-i64 ((s sess/BrowserSession)) -> i64
-  (let ((vst (sess/browsersession-vm-state s)))
-    (if (or (null vst) (fx<= (len (vm/vmstate-fields vst)) 0))
-      0
-      (match (at (vm/vmstate-fields vst) 0)
-        ((vm/VI64 v) v)
-        (_ 0)))))
-
-;; `s` with the persisted counter `state-n` restored and scrolled down by `scroll-px` CSS px (clamped to
-;; [0, 4 MiB]); a failed restore or scroll keeps the previous session.
-(def- restore-session ((s sess/BrowserSession) (state-n i64) (scroll-px i64)) -> sess/BrowserSession
-  (let* ((s1 (if (fx= state-n 0) s (match (sess/session-set-input-i64 s 0 state-n) ((res/Ok x) x) ((res/Err _) s))))
-         (dy (clampi scroll-px 0 4194304)))
-    (if (fx= dy 0) s1 (match (sess/session-scroll s1 dy) ((res/Ok x) x) ((res/Err _) s1)))))
-
-;; Draw a crisp translucent emerald border overlay around every 256x256 tile whose bit is set in `dirty-mask`.
-(def- overlay-dirty-tiles! ((buf !u8-vec) (w i64) (h i64) (mask i64) (tx i64) (ty i64)
-                            (nx i64) (ny i64) (idx i64)) -> !u8-vec
-  (cond
-    ((fx>= ty ny) buf)
-    ((fx>= tx nx) (overlay-dirty-tiles! buf w h mask 0 (fx+ ty 1) nx ny idx))
-    ((or (fx>= idx 30) (fx= (fxand (fxshr mask idx) 1) 0))
-     (overlay-dirty-tiles! buf w h mask (fx+ tx 1) ty nx ny (fx+ idx 1)))
-    (t
-     (let* ((x0 (fxshl tx 8)) (y0 (fxshl ty 8))
-            (x1 (let ((v (fx+ x0 256))) (if (fx< v w) v w)))
-            (y1 (let ((v (fx+ y0 256))) (if (fx< v h) v h)))
-            (rc (lay/make-rectq4 (fxshl x0 4) (fxshl y0 4) (fxshl (fx- x1 x0) 4) (fxshl (fx- y1 y0) 4)))
-            (vp (lay/make-rectq4 0 0 (fxshl w 4) (fxshl h 4)))
-            (cmds (list (pt/DFillRect rc 1072693312) (pt/DStrokeRect rc 48 1072693503)))
-            (fr (pt/make-validatedframe "ov" 1 1 vp cmds nil))
-            ((b1 !u8-vec) (pt/compositor-paint-overlay-buf! buf fr w h nil (map) (lim/browser-default-limits))))
-       (overlay-dirty-tiles! b1 w h mask (fx+ tx 1) ty nx ny (fx+ idx 1))))))
-
-;; Run O(N) bounded Find-in-Page over an `.aml` document and return match count + first snippet JSON.
-(def browser-find-in-page-json ((in-ptr any) (in-len i64) (q-ptr any) (q-len i64)
-                                (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< in-len 0) (fx< q-len 0) (fx< out-cap 0) (fx> in-len 2097152) (fx> q-len 256)
-         (ffi-ptr-null? in-ptr) (ffi-ptr-null? q-ptr)) -1)
-    (t
-     (with-arena
-       (let* ((src (ffi-read-str in-ptr in-len))
-              (q (ffi-read-str q-ptr q-len))
-              (lims (lim/browser-default-limits)))
-         (match (ap/aml-parse-opts src lims)
-           ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
-           ((res/Ok doc)
-            (let* ((env (lay/make-layoutenv (* 640 16) (* 360 16) t 0 nil nil lims))
-                   (lb (lay/layout-aml-doc doc env))
-                   (fr (rdr/find-in-page lb q nil nil 128))
-                   (ms (rdr/findresult-matches fr))
-                   (cnt (len ms))
-                   (snip (if (fx> cnt 0) (rdr/findmatch-snippet (at ms 0)) "")))
-              (write-out (cat "{\"ok\":true,\"query\":" (json/quote-str q)
-                              ",\"match_count\":" (str cnt)
-                              ",\"truncated\":" (if (rdr/findresult-truncated fr) "true" "false")
-                              ",\"first_snippet\":" (json/quote-str snip) "}")
-                         out-buf out-cap)))))))))
-
-(export-c "browser_audit_aml_json" browser-audit-aml-json
-  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "browser_audit_url_json" browser-audit-url-json
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "browser_web_status_json" browser-web-status-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
-
-(export-c "browser_find_in_page_json" browser-find-in-page-json
-  ((in-ptr c-ptr) (in-len i64) (q-ptr c-ptr) (q-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 ;; ---------------------------------------------------------------------------
 ;; Stateful HiDPI TrueType real-browser exports (fonts + cached WebPage in the GC-rooted FFI state slot)
 ;; ---------------------------------------------------------------------------
@@ -815,179 +693,6 @@
                           ",\"source_bytes\":" (str (len (we/webpage-raw-html pg))) "}}")
                      out-buf out-cap))))))
 
-;; Load an `.aml` session at physical resolution with the sans TrueType font, restoring counter and scroll.
-(def- aml-hidpi-session ((src str) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont))
-                         (state-n i64) (scroll-phys i64)) -> (? sess/BrowserSession)
-  (let ((s0 (sess/session-set-font (sess/session-new pw ph bg (sv/audit-default-policy)) font)))
-    (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
-      ((res/Err _) nil)
-      ((res/Ok s1)
-       (restore-session s1 state-n scroll-phys)))))
-
-;; Compositor pixel size of an AML text command (`ceil(font-size-q4 / 16)`).
-(def- cmd-px ((fs i64)) -> i64 (fxshr (fx+ (clampi fs -536870912 536870911) 15) 4))
-
-;; True when some text command of an AML display list draws glyphs the sans paint atlas lacks (allocation-free).
-(def- cmds-need-warm? ((cmds (list pt/DisplayCmd)) (font ttf/TtfFont) (atl ga/GlyphAtlas)) -> bool
-  (cond
-    ((null cmds) nil)
-    ((match (car cmds)
-       ((pt/DDrawText _ _ fs _ txt) (not (ga/glyph-atlas-covers-text? atl font (cmd-px fs) txt)))
-       (_ nil))
-     t)
-    (t (cmds-need-warm? (cdr cmds) font atl))))
-
-;; Load the AML session for one HiDPI frame (physical `(pw, ph)`, scroll in CSS px scaled by `dq`).
-(def- aml-frame-session ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (dq i64) (pw i64) (ph i64)
-                         (dark i64) (font (? ttf/TtfFont))) -> (? sess/BrowserSession) !ffi
-  (aml-hidpi-session (ffi-read-str src-ptr src-len) pw ph (aml-bg dark) font state-n
-    (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16)))
-
-;; Page background of the AML HiDPI renderer for the dark flag.
-(def- aml-bg ((dark i64)) -> i64
-  (ga/themepalette-bg (if (fx= dark 0) (ga/theme-light) (ga/theme-dark))))
-
-;; `rc` moved up by `dy` (Q4 units).
-(def- shift-rect ((rc lay/RectQ4) (dy i64)) -> lay/RectQ4
-  (lay/make-rectq4 (lay/rectq4-x rc) (fx- (lay/rectq4-y rc) dy) (lay/rectq4-w rc) (lay/rectq4-h rc)))
-
-;; Display command moved up by `dy` (Q4 units, a whole number of pixels), for painting one frame strip.
-(def- shift-cmd ((c pt/DisplayCmd) (dy i64)) -> pt/DisplayCmd
-  (match c
-    ((pt/DFillRect rc rgba) (pt/DFillRect (shift-rect rc dy) rgba))
-    ((pt/DFillRoundedRect rc rad rgba) (pt/DFillRoundedRect (shift-rect rc dy) rad rgba))
-    ((pt/DStrokeRect rc bw rgba) (pt/DStrokeRect (shift-rect rc dy) bw rgba))
-    ((pt/DDrawText x y fs rgba txt) (pt/DDrawText x (fx- y dy) fs rgba txt))
-    ((pt/DDrawBitmap rc aid) (pt/DDrawBitmap (shift-rect rc dy) aid))
-    ((pt/DPushClip rc) (pt/DPushClip (shift-rect rc dy)))
-    ((pt/DHitRegion rc nid kind tgt) (pt/DHitRegion (shift-rect rc dy) nid kind tgt))
-    (_ c)))
-
-;; Display list `cmds` moved up by `dy`, prepended in reverse to `acc`.
-(def- shift-cmds ((cmds (list pt/DisplayCmd)) (dy i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
-  (if (null cmds) acc (shift-cmds (cdr cmds) dy (cons (shift-cmd (car cmds) dy) acc))))
-
-;; The rows from physical row `r` down of frame `fr`, as a frame of their own (viewport and commands shifted).
-(def- strip-frame ((fr pt/ValidatedFrame) (r i64)) -> pt/ValidatedFrame
-  (let ((dy (fxshl r 4)))
-    (pt/make-validatedframe (pt/validatedframe-owner-dom fr) (pt/validatedframe-owner-gen fr) (pt/validatedframe-nav-token fr)
-      (shift-rect (pt/validatedframe-viewport fr) dy) (reverse (shift-cmds (pt/validatedframe-cmds fr) dy nil))
-      (pt/validatedframe-hits fr))))
-
-;; Composite physical rows `[r, ph)` of an AML frame in `srows`-row strips straight into `out` (each strip buffer in
-;; its own scoped arena, so no frame-sized buffer is ever allocated). Returns 0, or -1 on a short write.
-(def- aml-strips ((s sess/BrowserSession) (fr pt/ValidatedFrame) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont))
-                  (atlas (? ga/GlyphAtlas)) (r i64) (srows i64) (out any)) -> i64 !ffi
-  (if (fx>= r ph)
-    0
-    (let* ((h (if (fx< (fx- ph r) srows) (fx- ph r) srows))
-           (nb (fx* (fx* pw h) 4))
-           (wrote (with-arena
-                    (let* (((b0 !u8-vec) (r/buf-make pw h))
-                           ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 (strip-frame fr r) pw h bg font atlas
-                                           (sess/browsersession-bitmaps s) (lim/browser-default-limits))))
-                      (if (fx= (u8-vec-len b1) nb) (ffi-write-bytes (ffi-ptr-add out (fx* (fx* r pw) 4)) nb b1) -1)))))
-      (if (fx= wrote nb) (aml-strips s fr pw ph bg font atlas (fx+ r h) srows out) -1))))
-
-;; Composite a loaded HiDPI AML session frame and copy it to the host buffer: strip by strip, or in one frame
-;; buffer when the dirty-tile overlay is requested. Returns the bytes written, -1 without a frame, or -2 (painting
-;; nothing) when `force` is false and the frame needs glyphs the paint atlas lacks.
-(def- aml-paint-out ((s sess/BrowserSession) (pw i64) (ph i64) (bg i64) (font (? ttf/TtfFont)) (atlas (? ga/GlyphAtlas))
-                     (dirty-mask i64) (force bool) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((fr (sess/browsersession-frame s)))
-    (cond
-      ((null fr) -1)
-      ((and (not force) (not (null font))
-            (or (null atlas) (cmds-need-warm? (pt/validatedframe-cmds fr) font atlas)))
-       -2)
-      ((fx<= dirty-mask 0)
-       (if (fx< (aml-strips s fr pw ph bg font atlas 0 (strip-rows pw 1) out-buf) 0) -1 (fx* (fx* pw ph) 4)))
-      (t
-       (let* (((b0 !u8-vec) (r/buf-make pw ph))
-              ((b1 !u8-vec) (pt/compositor-paint-into-buf-atlas! b0 fr pw ph bg font atlas
-                              (sess/browsersession-bitmaps s) (lim/browser-default-limits)))
-              ((b2 !u8-vec) (if (fx> dirty-mask 0)
-                              (overlay-dirty-tiles! b1 pw ph dirty-mask 0 0
-                                (fxshr (fx+ pw 255) 8) (fxshr (fx+ ph 255) 8) 0)
-                              b1)))
-         (ffi-write-bytes out-buf out-cap b2)
-         (fx* (fx* pw ph) 4))))))
-
-;; Warm the sans paint atlas for every text command of an AML display list at its compositor pixel size.
-(def- warm-cmds ((cmds (list pt/DisplayCmd)) (font ttf/TtfFont) (atl (? ga/GlyphAtlas)) (lims lim/BrowserLimits))
-  -> (? ga/GlyphAtlas)
-  (if (null cmds)
-    atl
-    (warm-cmds (cdr cmds) font
-      (match (car cmds)
-        ((pt/DDrawText _ _ fs _ txt) (ensure-atlas atl font (cmd-px fs) txt lims))
-        (_ atl))
-      lims)))
-
-;; Persist the sans paint atlas warmed for the AML frame (built outside any arena so only the atlas survives).
-(def- warm-aml-atlas ((st BwState) (src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (dq i64) (pw i64) (ph i64)
-                      (dark i64)) -> BwState !ffi
-  (let* ((font (bwstate-f0 st))
-         (s (aml-frame-session src-ptr src-len state-n scroll-y dq pw ph dark font))
-         (fr (if (null s) nil (sess/browsersession-frame s))))
-    (if (or (null font) (null fr))
-      st
-      (ffi-state-set (bw-with-paint st (warm-cmds (pt/validatedframe-cmds fr) font (bwstate-a0 st) (lim/browser-default-limits))
-                       (bwstate-a1 st) (bwstate-a2 st) (bwstate-fb st))))))
-
-;; One AML HiDPI frame in a scoped arena (scalar result, nothing evacuated): see `aml-paint-out` for the codes.
-(def- aml-render-once ((st BwState) (src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (dq i64) (pw i64) (ph i64)
-                       (dark i64) (dirty-mask i64) (force bool) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (with-arena
-    (let ((s3 (aml-frame-session src-ptr src-len state-n scroll-y dq pw ph dark (bwstate-f0 st))))
-      (if (null s3)
-        -1
-        (aml-paint-out s3 pw ph (aml-bg dark) (bwstate-f0 st) (bwstate-a0 st) dirty-mask force out-buf out-cap)))))
-
-;; Render an interactive `.aml` page at native HiDPI physical resolution (crisp TrueType text when fonts
-;; are loaded), with optional 256x256 dirty-tile highlights. Raw RGBA, `-1 - needed` resize protocol. Glyphs a
-;; frame needs are rasterized once into the persistent sans paint atlas, then the frame is painted from it.
-(def browser-render-aml-hidpi-rgba ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
-                                    (dpr-q4 i64) (dark i64) (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< src-len 0) (fx< out-cap 0) (fx> src-len 2097152) (ffi-ptr-null? src-ptr) (fx< vw 1) (fx< vh 1)) -1)
-    (t
-     (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
-            (wh (phys-dims vw vh dq))
-            (pw (car wh))
-            (ph (cdr wh))
-            (need (fx* (fx* pw ph) 4))
-            (st (bw-state)))
-       (if (or (ffi-ptr-null? out-buf) (fx< out-cap need))
-         (fx- -1 need)
-         (let ((n (aml-render-once st src-ptr src-len state-n scroll-y dq pw ph dark dirty-mask nil out-buf out-cap)))
-           (if (fx= n -2)
-             (aml-render-once (warm-aml-atlas st src-ptr src-len state-n scroll-y dq pw ph dark)
-               src-ptr src-len state-n scroll-y dq pw ph dark dirty-mask t out-buf out-cap)
-             n)))))))
-
-;; Dispatch a click (CSS px) on the same native-HiDPI AML layout that `browser_render_aml_hidpi_rgba`
-;; paints, so hit targets line up 1:1 with the visible frame. Returns JSON `{ok, state_n, nav_url}`.
-(def browser-aml-hidpi-click-json ((src-ptr any) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64)
-                                   (dpr-q4 i64) (x-px i64) (y-px i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< src-len 0) (fx< out-cap 0) (fx> src-len 2097152) (ffi-ptr-null? src-ptr) (fx< vw 1) (fx< vh 1)) -1)
-    (t
-     (with-arena
-       (let* ((dq (eff-dpr-q4 vw vh dpr-q4))
-              (wh (phys-dims vw vh dq))
-              (src (ffi-read-str src-ptr src-len))
-              (s0 (aml-hidpi-session src (car wh) (cdr wh) 0 (bwstate-f0 (bw-state)) state-n
-                    (fx/ (fx* (clampi scroll-y 0 1048576) dq) 16))))
-         (if (null s0)
-           (write-out "{\"ok\":false,\"error\":\"AML load failed\"}" out-buf out-cap)
-           (match (sess/session-click s0 (fx/ (fx* (clampi x-px -65536 65536) dq) 16) (fx/ (fx* (clampi y-px -65536 65536) dq) 16))
-             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
-             ((res/Ok s1)
-              (write-out (cat "{\"ok\":true,\"state_n\":" (str (session-state-i64 s1))
-                              ",\"nav_url\":" (json/quote-str (sess/browsersession-last-nav-url s1)) "}")
-                         out-buf out-cap)))))))))
-
 (export-c "browser_load_font" browser-load-font
   ((slot i64) (ptr c-ptr) (n i64)) -> i64)
 
@@ -1006,14 +711,6 @@
 
 (export-c "browser_web_meta_json" browser-web-meta-json
   ((out-buf c-ptr) (out-cap i64)) -> i64)
-
-(export-c "browser_render_aml_hidpi_rgba" browser-render-aml-hidpi-rgba
-  ((src-ptr c-ptr) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64) (dark i64)
-   (dirty-mask i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-
-(export-c "browser_aml_hidpi_click_json" browser-aml-hidpi-click-json
-  ((src-ptr c-ptr) (src-len i64) (state-n i64) (scroll-y i64) (vw i64) (vh i64) (dpr-q4 i64)
-   (x-px i64) (y-px i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 ;; ---------------------------------------------------------------------------
 ;; V9 subresource, form and find exports (state-slot caches gated by the Lean-verified `verify_sec` kernels)
@@ -1447,102 +1144,9 @@
   ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 ;; ---------------------------------------------------------------------------
-;; V11 exports (Lean Reader Mode, Tab/Shift+Tab Focus Cycling, ADML v1 WAL Persistence)
+;; V11/V15 exports (Tab/Shift+Tab Focus Cycling, Put Image RGBA, Inline Media, Find-in-Page V12)
+;; Reader Mode, BM25 Omnibox, AML Studio, and WAL live in lazy `alien_browser_media.wasm` & Full `alien_browser.wasm`.
 ;; ---------------------------------------------------------------------------
-
-;; HTML-escape raw text into sb so Reader Mode HTML cannot inject markup.
-(def- rdr-html-esc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (byte s i)))
-      (cond
-        ((fx= b 38) (rdr-html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
-        ((fx= b 60) (rdr-html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
-        ((fx= b 62) (rdr-html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
-        ((fx= b 34) (rdr-html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
-        (t (rdr-html-esc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
-;; HTML-escape string s for safe Reader Mode rendering.
-(def- rdr-html-esc ((s str)) -> str (rdr-html-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
-
-;; Parse one quoted AML string starting after opening quote; returns (unescaped . next-pos).
-(def- rdr-parse-aml-str ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
-  (if (fx>= i n)
-    (cons (strbuf-to-str sb) n)
-    (let ((b (byte s i)))
-      (cond
-        ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
-        ((and (fx= b 92) (fx< (fx+ i 1) n))
-         (rdr-parse-aml-str s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
-        (t (rdr-parse-aml-str s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
-;; Convert extracted Reader Mode AML blocks into clean HTML-escaped article fragments.
-(def- rdr-aml-to-html ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((q (bytes-find-byte s i 34)))
-      (if (fx< q 0)
-        (strbuf-to-str sb)
-        (let* ((pr (rdr-parse-aml-str s (fx+ q 1) n (strbuf-new 64)))
-               (txt (rdr-html-esc (car pr)))
-               (nxt (cdr pr))
-               (tag (cond
-                      ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h1 ")) "h1")
-                      ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h2 ")) "h2")
-                      ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h3 ")) "h3")
-                      ((and (fx>= q 23) (equal (sub s (fx- q 23) q) "(box :style codebox (p ")) "pre")
-                      (t "p")))
-               ((s1 !strbuf) (strbuf-push-str! sb (cat "<" tag ">" txt "</" tag ">"))))
-          (rdr-aml-to-html s nxt n s1))))))
-
-;; Build distraction-free Reader Mode JSON directly via legacy_html + reader (zero web_v10 dependency).
-(def- lean-reader-mode-json ((pg we/WebPage) (dark? bool)) -> str
-  (let* ((lims (lim/browser-clamp-limits (lim/browser-default-limits)))
-         (ldoc0 (lh/legacy-parse-html-forgiving (we/webpage-raw-html pg) lims))
-         (ldoc (lh/make-legacydoc (lh/legacydoc-title ldoc0) (lh/legacydoc-root ldoc0) nil nil nil nil
-                                  (lh/legacydoc-raw-doc ldoc0)))
-         (rs (match (lh/legacy-lower-to-aml-doc ldoc (we/webpage-vw pg) dark? lims)
-               ((res/Ok adoc) (rdr/reader-extract-aml adoc dark? lims))
-               ((res/Err _)
-                (rdr/make-readersummary (we/webpage-title pg) 0 0 0 0
-                                        "(aml 1 (head (title \"Reader\")) (view (page :style reader (p \"No readable content.\"))))"))))
-         (aml (rdr/readersummary-aml-src rs))
-         (vpos (string-find aml "(page :style reader " 0))
-         (body (if (fx< vpos 0)
-                 "<p>No readable article content found.</p>"
-                 (rdr-aml-to-html aml (fx+ vpos 20) (len aml) (strbuf-new 512))))
-         (bg (if dark? "#0e1116" "#fafafa"))
-         (fg (if dark? "#e6edf3" "#1f2328"))
-         (muted (if dark? "#8b949e" "#57606a"))
-         (cbg (if dark? "#161b22" "#eef1f5"))
-         (wc (rdr/readersummary-word-count rs))
-         (sec (rdr/readersummary-est-read-sec rs))
-         (mins (if (fx> sec 0) (ws/imax 1 (fx/ (fx+ sec 59) 60)) 0))
-         (ttl (rdr-html-esc (rdr/readersummary-title rs)))
-         (html (cat "<!DOCTYPE html><html><head><title>" ttl " - Reader</title><style>"
-                    "body{background:" bg ";color:" fg ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}"
-                    ".meta{color:" muted ";font-size:13px;margin-bottom:20px;}pre{background:" cbg ";padding:12px;border-radius:6px;}"
-                    "</style></head><body><article><h1>" ttl "</h1><p class=\"meta\">"
-                    (str wc) " words | " (str (ws/imax 1 mins)) " min read</p>" body "</article></body></html>")))
-    (cat "{\"ok\":true,\"title\":\"" (wm/web-json-escape (rdr/readersummary-title rs))
-         "\",\"word_count\":" (str wc)
-         ",\"est_read_sec\":" (str sec)
-         ",\"est_read_min\":" (str mins)
-         ",\"heading_count\":" (str (rdr/readersummary-heading-count rs))
-         ",\"para_count\":" (str (rdr/readersummary-para-count rs))
-         ",\"aml\":\"" (wm/web-json-escape aml)
-         "\",\"html\":\"" (wm/web-json-escape html) "\"}")))
-
-;; Extract distraction-free Reader Mode JSON from the active WebPage directly via legacy_html + reader.
-(def browser-web-reader-mode-json ((out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (fx< out-cap 0)
-    -1
-    (let* ((st (bw-state))
-           (pg (cur-page st)))
-      (if (null pg)
-        (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap)
-        (with-arena
-          (write-out (lean-reader-mode-json pg (bwstate-dark st)) out-buf out-cap))))))
 
 ;; Cycle keyboard focus across form controls of the active WebPage (`dir < 0` for Shift+Tab, else Tab).
 (def browser-web-focus-next-json ((cur-idx i64) (dir i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -1558,64 +1162,6 @@
                  (key (if (fx< dir 0) "Shift+Tab" "Tab")))
             (write-out (we/web-focus-next-control-json pg cur-ctl key) out-buf out-cap)))))))
 
-;; Extract integer field from a parsed JSON map with a fallback default.
-(def- json-int-or ((m any) (k str) (def-v i64)) -> i64
-  (let ((v (get-or m k nil)))
-    (cond ((fixnump v) v) ((f64p v) (int v)) (t def-v))))
-
-;; Extract string field from a parsed JSON map with a fallback default.
-(def- json-str-or ((m any) (k str) (def-v str)) -> str
-  (let ((v (get-or m k nil)))
-    (if (stringp v) v def-v)))
-
-;; Parse a JSON array of omnibox doc objects into `(list omni/OmniboxDoc)` (bounded to `OMNIBOX-MAX-DOCS`).
-(def- parse-omnibox-docs ((arr any) (i i64) (n i64) (acc (list omni/OmniboxDoc))) -> (list omni/OmniboxDoc)
-  (if (or (fx>= i n) (fx>= i (omni/OMNIBOX-MAX-DOCS)))
-    (reverse acc)
-    (let ((it (at arr i)))
-      (if (not (mapp it))
-        (parse-omnibox-docs arr (fx+ i 1) n acc)
-        (let* ((id0 (json-int-or it "id" (fx+ i 1)))
-               (id (if (fx< id0 1) (fx+ i 1) id0))
-               (kind (json-str-or it "kind" "history"))
-               (url (json-str-or it "url" ""))
-               (title (json-str-or it "title" ""))
-               (vis0 (json-int-or it "visits" 1))
-               (vis (if (fx< vis0 0) 0 vis0)))
-          (parse-omnibox-docs arr (fx+ i 1) n
-            (if (and (fx> (len url) 0)
-                     (or (equal kind "bookmark") (equal kind "history") (equal kind "tab")))
-              (cons (omni/make-omniboxdoc id kind url title vis) acc)
-              acc)))))))
-
-;; Execute pure BM25 Omnibox search over a JSON array of bookmark/history/tab docs and write JSON results.
-(def browser-omnibox-search-json ((docs-ptr any) (docs-len i64) (q-ptr any) (q-len i64)
-                                  (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< docs-len 2) (fx> docs-len 2097152) (ffi-ptr-null? docs-ptr)
-         (fx< q-len 0) (fx> q-len 256) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))
-         (fx< out-cap 0)) -1)
-    ((fx= q-len 0) (write-out "[]" out-ptr out-cap))
-    (t
-     (with-arena
-       (let* ((raw (ffi-read-str docs-ptr docs-len))
-              (q (ffi-read-str q-ptr q-len))
-              (pr (json/parse raw)))
-         (if (or (not (car pr)) (not (vecp (cdr pr))))
-           (write-out "[]" out-ptr out-cap)
-           (let ((docs (parse-omnibox-docs (cdr pr) 0 (len (cdr pr)) nil)))
-             (if (null docs)
-               (write-out "[]" out-ptr out-cap)
-               (match (omni/omnibox-index-build docs)
-                 ((res/Err _) (write-out "[]" out-ptr out-cap))
-                 ((res/Ok idx)
-                  (match (omni/omnibox-search-json idx q 12)
-                    ((res/Err _) (write-out "[]" out-ptr out-cap))
-                    ((res/Ok res-pr) (write-out (car res-pr) out-ptr out-cap)))))))))))))
-
-(export-c "browser_web_reader_mode_json" browser-web-reader-mode-json
-  ((out-buf c-ptr) (out-cap i64)) -> i64)
-
 (export-c "browser_web_focus_next_json" browser-web-focus-next-json
   ((cur-idx i64) (dir i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
@@ -1627,9 +1173,6 @@
 
 (export-c "browser_web_find_v12_json" browser-web-find-v12-json
   ((q-ptr c-ptr) (q-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
-
-(export-c "browser_omnibox_search_json" browser-omnibox-search-json
-  ((docs-ptr c-ptr) (docs-len i64) (q-ptr c-ptr) (q-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
 
 ;; --- V13 3-Tier Lazy JS Bridge & Keyboard Focus/Textarea Entrypoints ---
 

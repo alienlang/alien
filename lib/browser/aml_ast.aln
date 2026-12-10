@@ -195,17 +195,46 @@
          "lazy-list" "btn" "input" "toggle" "select" "embed"
          "bind-text" "if-view" "for-each"))
 
-  ;; Recursive linear search over kind-names-vec.
-  (def- kind-name-find ((vs (vec str)) (name str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((equal (at vs i) name) i)
-      (t (kind-name-find vs name (fx+ i 1) n))))
-
-  ;; Look up closed node kind ID from case-sensitive ASCII tag name, or -1 if unknown.
+  ;; Zero-allocation first-byte dispatched lookup of closed node kind ID (0..50) from ASCII tag name, or -1.
   (def node-kind-from-name ((name str)) -> i64
-    (let ((vs (kind-names-vec)))
-      (kind-name-find vs name 0 (len vs))))
+    (let ((n (len name)))
+      (if (fx= n 0) -1
+        (let ((b0 (byte name 0)))
+          (cond
+            ((fx= b0 112) ;; 'p': p(13), page(0), pre(18)
+             (cond ((equal name "p") 13) ((equal name "page") 0) ((equal name "pre") 18) (t -1)))
+            ((fx= b0 98) ;; 'b': box(40), btn(43), br(30), blockquote(19), bind-text(48)
+             (cond ((equal name "box") 40) ((equal name "btn") 43) ((equal name "br") 30)
+                   ((equal name "blockquote") 19) ((equal name "bind-text") 48) (t -1)))
+            ((fx= b0 104) ;; 'h': h1..h6(7..12), header(2), hr(29), hstack(37)
+             (cond ((equal name "h3") 9) ((equal name "h1") 7) ((equal name "h2") 8) ((equal name "h4") 10)
+                   ((equal name "h5") 11) ((equal name "h6") 12) ((equal name "header") 2)
+                   ((equal name "hr") 29) ((equal name "hstack") 37) (t -1)))
+            ((fx= b0 115) ;; 's': span(14), section(1), strong(15), svg(33), scroll(41), select(46)
+             (cond ((equal name "span") 14) ((equal name "section") 1) ((equal name "strong") 15)
+                   ((equal name "svg") 33) ((equal name "scroll") 41) ((equal name "select") 46) (t -1)))
+            ((fx= b0 116) ;; 't': text(34), tr(26), td(28), th(27), table(23), thead(24), tbody(25), toggle(45)
+             (cond ((equal name "text") 34) ((equal name "tr") 26) ((equal name "td") 28) ((equal name "th") 27)
+                   ((equal name "table") 23) ((equal name "thead") 24) ((equal name "tbody") 25)
+                   ((equal name "toggle") 45) (t -1)))
+            ((fx= b0 108) ;; 'l': li(22), link(31), lazy-list(42)
+             (cond ((equal name "li") 22) ((equal name "link") 31) ((equal name "lazy-list") 42) (t -1)))
+            ((fx= b0 105) ;; 'i': img(32), input(44), if-view(49)
+             (cond ((equal name "img") 32) ((equal name "input") 44) ((equal name "if-view") 49) (t -1)))
+            ((fx= b0 102) ;; 'f': flow(35), footer(3), for-each(50)
+             (cond ((equal name "flow") 35) ((equal name "footer") 3) ((equal name "for-each") 50) (t -1)))
+            ((fx= b0 97) ;; 'a': article(5), aside(6)
+             (cond ((equal name "article") 5) ((equal name "aside") 6) (t -1)))
+            ((fx= b0 101) ;; 'e': em(16), embed(47)
+             (cond ((equal name "em") 16) ((equal name "embed") 47) (t -1)))
+            ((fx= b0 103) (if (equal name "grid") 39 -1))
+            ((fx= b0 110) (if (equal name "nav") 4 -1))
+            ((fx= b0 99) (if (equal name "code") 17 -1))
+            ((fx= b0 117) (if (equal name "ul") 20 -1))
+            ((fx= b0 111) (if (equal name "ol") 21 -1))
+            ((fx= b0 118) (if (equal name "vstack") 36 -1))
+            ((fx= b0 122) (if (equal name "zstack") 38 -1))
+            (t -1))))))
 
   ;; Look up canonical tag name for kind ID 0..50, or "" if out of range.
   (def node-kind-name ((k i64)) -> str

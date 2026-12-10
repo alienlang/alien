@@ -1,5 +1,5 @@
 {
-  "suite": "alien_browser_v14",
+  "suite": "alien_browser_v15",
   "corpus": "200-card / ~1000-node interactive page, 1280x720 RGBA",
   "rounds": 5,
   "host": "192-vCPU AMD EPYC Genoa (Linux x86-64, pinned core)",
@@ -19,7 +19,7 @@
     },
     "parse_audit_us": {
       "amlb": 35,
-      "aml": 414,
+      "aml": 320,
       "legacy_html5_css4": 449
     },
     "layout_us": {
@@ -62,6 +62,14 @@
     "cold_legacy_e2e_after_us": 732,
     "cold_legacy_e2e_speedup": 1.08
   },
+  "perf_wave9_matched_ab": {
+    "protocol": "1 warmup + 5-round interleaved pinned-core A/B (V14 baseline vs V15 Perf Wave 9 on AMD EPYC Genoa)",
+    "aml_parse_audit_before_us": 621,
+    "aml_parse_audit_after_us": 320,
+    "aml_parse_audit_iqr_us": [320, 321],
+    "aml_parse_audit_q1_delta_us": 299,
+    "aml_parse_audit_speedup": 1.94
+  },
   "transport_wave14b_h3_us": {
     "amlb_5760b_fetch_us": 3083,
     "amlp1_30b_fetch_us": 2974,
@@ -69,19 +77,19 @@
   },
   "wasm32_bytes": {
     "gzip_method": "gzip -9",
-    "lean_web_raw": 2336738,
-    "lean_web_gzip": 908413,
-    "lazy_js_raw": 1464726,
-    "lazy_js_gzip": 559537,
-    "lazy_media_raw": 2351825,
-    "lazy_media_gzip": 919263,
-    "full_raw": 5539708,
-    "full_gzip": 2146216,
-    "full_exports": 47,
-    "slim_raw": 953807,
-    "slim_gzip": 371844,
-    "core_raw": 450124,
-    "core_gzip": 184046,
+    "lean_web_raw": 1735459,
+    "lean_web_gzip": 686327,
+    "lazy_js_raw": 1638944,
+    "lazy_js_gzip": 627148,
+    "lazy_media_raw": 4011349,
+    "lazy_media_gzip": 1549100,
+    "full_raw": 6178180,
+    "full_gzip": 2390560,
+    "full_exports": 50,
+    "slim_raw": 963167,
+    "slim_gzip": 375752,
+    "core_raw": 451073,
+    "core_gzip": 184403,
     "fonts_ofl_ttf_gzip": 52224,
     "boot_3ttf_ms": 8.5,
     "ios_safari_warm_boot_ms": 3,
@@ -90,7 +98,9 @@
     "ios_safari_render_ms": 27,
     "ios_safari_cold_js_fetches": 0,
     "ios_safari_cold_media_fetches": 0,
-    "ios_safari_protocol": "iOS 27.0 iPhone 18 Pro Simulator Mobile Safari localhost smoke run (http://127.0.0.1, ?v=14.0)",
+    "ios_safari_cold_persist_fetches": 0,
+    "ios_safari_cold_reader_ai_fetches": 0,
+    "ios_safari_protocol": "iOS 27.0 iPhone 18 Pro Simulator Mobile Safari localhost smoke run (http://127.0.0.1, ?v=15.0: 7/7 cold assets only, 0 JS/Media/Persist/AI fetches)",
     "soak_drift_mb": 0.0,
     "soak_peak_mb": 54.0
   },
@@ -135,14 +145,14 @@
     }
   },
   "verification": {
-    "lean_public_theorems": 543,
-    "lean_extracted_theorems": 57,
-    "lean_audited_theorems": 486,
-    "lean_total_theorems": 564,
-    "security_assertions": 934,
-    "fuzz_trials": 8000000,
-    "corpus_pages": 82,
-    "verification_gates": 19
+    "lean_public_theorems": 611,
+    "lean_extracted_theorems": 65,
+    "lean_audited_theorems": 546,
+    "lean_total_theorems": 632,
+    "security_assertions": 1042,
+    "fuzz_trials": 10000000,
+    "corpus_pages": 92,
+    "verification_gates": 20
   },
   "mobile_touch_w21c_bytes": {
     "ambc_raw": 11675,
@@ -155,8 +165,8 @@
     "ios_arm64_macho_gzip": 14290,
     "android_aarch64_elf64_raw": 41704,
     "android_aarch64_elf64_gzip": 14619,
-    "wasm32_aot_raw": 20418,
-    "wasm32_aot_gzip": 7637,
+    "wasm32_aot_raw": 17405,
+    "wasm32_aot_gzip": 6814,
     "lint_a11y_errors": 0
   }
 }
