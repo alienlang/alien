@@ -21,6 +21,40 @@ static inline int32_t ampk_wasm_hsum_i32(v128_t v) {
     return wasm_i32x4_extract_lane(s1, 0) + wasm_i32x4_extract_lane(s1, 1);
 }
 
+/* Horizontal sum of four int32x4 vectors into one int32x4 [sum(s0), sum(s1), sum(s2), sum(s3)]. */
+static inline v128_t ampk_wasm_hsum4_i32(v128_t s0, v128_t s1, v128_t s2, v128_t s3) {
+    v128_t p01 = wasm_i32x4_add(wasm_i32x4_shuffle(s0, s1, 0, 1, 4, 5),
+                                wasm_i32x4_shuffle(s0, s1, 2, 3, 6, 7));
+    v128_t p23 = wasm_i32x4_add(wasm_i32x4_shuffle(s2, s3, 0, 1, 4, 5),
+                                wasm_i32x4_shuffle(s2, s3, 2, 3, 6, 7));
+    return wasm_i32x4_add(wasm_i32x4_shuffle(p01, p23, 0, 2, 4, 6),
+                          wasm_i32x4_shuffle(p01, p23, 1, 3, 5, 7));
+}
+
+/* Cold fallback for zero/subnormal/inf/NaN f16 lanes in ampk_wasm_f16x4_to_f32x4. */
+__attribute__((noinline))
+static v128_t AMPK_WTIER_FN(ampk_wasm_f16x4_slow_)(const uint8_t *p) {
+    return wasm_f32x4_make(
+        ampk_f16_to_f32(ampk_load_u16(p)),
+        ampk_f16_to_f32(ampk_load_u16(p + 2u)),
+        ampk_f16_to_f32(ampk_load_u16(p + 4u)),
+        ampk_f16_to_f32(ampk_load_u16(p + 6u)));
+}
+
+/* Fast SIMD128 f16x4 -> f32x4 when all 4 lanes are normal (exact fallback for zero/subnormal/inf/NaN). */
+static inline v128_t ampk_wasm_f16x4_to_f32x4(const uint8_t *p) {
+    v128_t h4 = wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero(p));
+    v128_t ax = wasm_v128_and(h4, wasm_i32x4_splat(0x7FFF));
+    v128_t non_norm = wasm_u32x4_ge(wasm_i32x4_sub(ax, wasm_i32x4_splat(0x0400)),
+                                    wasm_i32x4_splat(0x7800));
+    if (__builtin_expect(wasm_v128_any_true(non_norm), 0)) {
+        return AMPK_WTIER_FN(ampk_wasm_f16x4_slow_)(p);
+    }
+    v128_t mag = wasm_i32x4_shl(wasm_i32x4_add(ax, wasm_i32x4_splat(0x1C000)), 13);
+    v128_t sign = wasm_i32x4_shl(wasm_v128_and(h4, wasm_i32x4_splat(0x8000)), 16);
+    return wasm_v128_or(sign, mag);
+}
+
 /* Exact int32 sum of 16 signed int8 products (SIMD128, Section 8.1): extmul_low/high + extadd_pairwise. */
 static inline v128_t ampk_wasm_dot16_s8(v128_t acc, v128_t a, v128_t b) {
     v128_t lo = wasm_i16x8_extmul_low_i8x16(a, b);
@@ -170,23 +204,56 @@ float ampk_dot_q8_0_a8_32_wasm(const uint8_t *w, const uint8_t *a, size_t nb) {
     return acc[0] + acc[1];
 }
 
+/* One 4-row Layout-1 Q8_0 block term: f32x4(isum) * (dw * da), zero FMA. */
+static inline v128_t ampk_wasm_q8_l1_block(const uint8_t *wq_b, const uint8_t *ws_b, const uint8_t *ab) {
+    v128_t a0 = wasm_v128_load(ab + 4);
+    v128_t a1 = wasm_v128_load(ab + 20);
+    v128_t vda = wasm_f32x4_splat(ampk_f16_to_f32(ampk_load_u16(ab)));
+    v128_t z = wasm_i32x4_splat(0);
+    v128_t s0 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_v128_load(wq_b + 0u), a0), wasm_v128_load(wq_b + 16u), a1);
+    v128_t s1 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_v128_load(wq_b + 32u), a0), wasm_v128_load(wq_b + 48u), a1);
+    v128_t s2 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_v128_load(wq_b + 64u), a0), wasm_v128_load(wq_b + 80u), a1);
+    v128_t s3 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_v128_load(wq_b + 96u), a0), wasm_v128_load(wq_b + 112u), a1);
+    v128_t sums = ampk_wasm_hsum4_i32(s0, s1, s2, s3);
+    v128_t dw = ampk_wasm_f16x4_to_f32x4(ws_b);
+    return wasm_f32x4_mul(wasm_f32x4_convert_i32x4(sums), wasm_f32x4_mul(dw, vda));
+}
+
 void ampk_dot_q8_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]) {
-    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+    v128_t acc0 = wasm_f32x4_splat(0.0f), acc1 = wasm_f32x4_splat(0.0f);
     for (size_t b = 0; b < nb; b++) {
-        const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+        v128_t term = ampk_wasm_q8_l1_block(wq + b * 128u, ws + b * 8u, a + b * AMPK_A8_32_BYTES);
+        if (b & 1u) acc1 = wasm_f32x4_add(acc1, term);
+        else acc0 = wasm_f32x4_add(acc0, term);
+    }
+    wasm_v128_store(out, wasm_f32x4_add(acc0, acc1));
+}
+
+/* One 4-row x mt-token Layout-2 Q8_0 block step into parity accumulator acc[0..mt-1]. */
+static inline void ampk_wasm_q8_l2_step(v128_t acc[8], const uint8_t *wb, const uint8_t *ws_r0,
+                                        const uint8_t *const *a_tile, size_t mt, size_t b, size_t r0) {
+    v128_t w00 = ampk_wasm_load2x8(wb + (r0 + 0u) * 8u, wb + 64u + (r0 + 0u) * 8u);
+    v128_t w10 = ampk_wasm_load2x8(wb + 128u + (r0 + 0u) * 8u, wb + 192u + (r0 + 0u) * 8u);
+    v128_t w01 = ampk_wasm_load2x8(wb + (r0 + 1u) * 8u, wb + 64u + (r0 + 1u) * 8u);
+    v128_t w11 = ampk_wasm_load2x8(wb + 128u + (r0 + 1u) * 8u, wb + 192u + (r0 + 1u) * 8u);
+    v128_t w02 = ampk_wasm_load2x8(wb + (r0 + 2u) * 8u, wb + 64u + (r0 + 2u) * 8u);
+    v128_t w12 = ampk_wasm_load2x8(wb + 128u + (r0 + 2u) * 8u, wb + 192u + (r0 + 2u) * 8u);
+    v128_t w03 = ampk_wasm_load2x8(wb + (r0 + 3u) * 8u, wb + 64u + (r0 + 3u) * 8u);
+    v128_t w13 = ampk_wasm_load2x8(wb + 128u + (r0 + 3u) * 8u, wb + 192u + (r0 + 3u) * 8u);
+    v128_t dw = ampk_wasm_f16x4_to_f32x4(ws_r0);
+    v128_t z = wasm_i32x4_splat(0);
+    for (size_t tk = 0; tk < mt; tk++) {
+        const uint8_t *ab = a_tile[tk] + b * AMPK_A8_32_BYTES;
         v128_t a0 = wasm_v128_load(ab + 4);
         v128_t a1 = wasm_v128_load(ab + 20);
-        float da = ampk_f16_to_f32(ampk_load_u16(ab));
-        for (size_t l = 0; l < 4u; l++) {
-            const uint8_t *ql = wq + (b * 4u + l) * 32u;
-            v128_t s = wasm_i32x4_splat(0);
-            s = ampk_wasm_dot16_s8(s, wasm_v128_load(ql), a0);
-            s = ampk_wasm_dot16_s8(s, wasm_v128_load(ql + 16), a1);
-            float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
-            acc[l][b & 1u] += (float)ampk_wasm_hsum_i32(s) * (dw * da);
-        }
+        v128_t vda = wasm_f32x4_splat(ampk_f16_to_f32(ampk_load_u16(ab)));
+        v128_t s0 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w00, a0), w10, a1);
+        v128_t s1 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w01, a0), w11, a1);
+        v128_t s2 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w02, a0), w12, a1);
+        v128_t s3 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, w03, a0), w13, a1);
+        v128_t sums = ampk_wasm_hsum4_i32(s0, s1, s2, s3);
+        acc[tk] = wasm_f32x4_add(acc[tk], wasm_f32x4_mul(wasm_f32x4_convert_i32x4(sums), wasm_f32x4_mul(dw, vda)));
     }
-    for (size_t l = 0; l < 4u; l++) out[l] = acc[l][0] + acc[l][1];
 }
 
 void ampk_dot_q8_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
@@ -194,31 +261,16 @@ void ampk_dot_q8_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uin
     for (size_t t0 = 0; t0 < m; t0 += 8u) {
         size_t mt = (m - t0 < 8u) ? (m - t0) : 8u;
         for (size_t r0 = 0; r0 < 8u; r0 += 4u) {
-            float acc[8][4][2];
-            AMPK_MEMSET(acc, 0, sizeof acc);
+            v128_t acc[2][8];
+            for (size_t tk = 0; tk < 8u; tk++) {
+                acc[0][tk] = wasm_f32x4_splat(0.0f);
+                acc[1][tk] = wasm_f32x4_splat(0.0f);
+            }
             for (size_t b = 0; b < nb; b++) {
-                const uint8_t *wb = wq + b * 256u;
-                v128_t w0[4], w1[4];
-                float dw[4];
-                for (size_t l = 0; l < 4u; l++) {
-                    size_t row = r0 + l;
-                    w0[l] = ampk_wasm_load2x8(wb + row * 8u, wb + 64u + row * 8u);
-                    w1[l] = ampk_wasm_load2x8(wb + 128u + row * 8u, wb + 192u + row * 8u);
-                    dw[l] = ampk_f16_to_f32(ampk_load_u16(ws + (b * 8u + row) * 2u));
-                }
-                for (size_t tk = 0; tk < mt; tk++) {
-                    const uint8_t *ab = a_ptrs[t0 + tk] + b * AMPK_A8_32_BYTES;
-                    v128_t a0 = wasm_v128_load(ab + 4);
-                    v128_t a1 = wasm_v128_load(ab + 20);
-                    float da = ampk_f16_to_f32(ampk_load_u16(ab));
-                    for (size_t l = 0; l < 4u; l++) {
-                        v128_t s = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(wasm_i32x4_splat(0), w0[l], a0), w1[l], a1);
-                        acc[tk][l][b & 1u] += (float)ampk_wasm_hsum_i32(s) * (dw[l] * da);
-                    }
-                }
+                ampk_wasm_q8_l2_step(acc[b & 1u], wq + b * 256u, ws + (b * 8u + r0) * 2u, a_ptrs + t0, mt, b, r0);
             }
             for (size_t tk = 0; tk < mt; tk++) {
-                for (size_t l = 0; l < 4u; l++) out[(t0 + tk) * 8u + r0 + l] = acc[tk][l][0] + acc[tk][l][1];
+                wasm_v128_store(out + (t0 + tk) * 8u + r0, wasm_f32x4_add(acc[0][tk], acc[1][tk]));
             }
         }
     }
@@ -246,18 +298,19 @@ static float ampk_wasm_dot_q6_k_strided(const uint8_t *hdr, size_t h_stride, con
                 v128_t ql0 = wasm_v128_load(ql + o);
                 v128_t ql1 = wasm_v128_load(ql + o + 32u);
                 v128_t qh0 = wasm_v128_load(qh + o);
+                v128_t z = wasm_i32x4_splat(0);
                 v128_t q1 = wasm_i8x16_sub(wasm_v128_or(wasm_v128_and(ql0, m0f),
                                                         wasm_i8x16_shl(wasm_v128_and(qh0, m03), 4)), c32);
+                int32_t d0 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(z, q1, wasm_v128_load(aq + o)));
                 v128_t q2 = wasm_i8x16_sub(wasm_v128_or(wasm_v128_and(ql1, m0f),
                                                         wasm_i8x16_shl(wasm_v128_and(wasm_u8x16_shr(qh0, 2), m03), 4)), c32);
+                int32_t d2 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(z, q2, wasm_v128_load(aq + o + 32u)));
                 v128_t q3 = wasm_i8x16_sub(wasm_v128_or(wasm_u8x16_shr(ql0, 4),
                                                         wasm_i8x16_shl(wasm_v128_and(wasm_u8x16_shr(qh0, 4), m03), 4)), c32);
+                int32_t d4 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(z, q3, wasm_v128_load(aq + o + 64u)));
                 v128_t q4 = wasm_i8x16_sub(wasm_v128_or(wasm_u8x16_shr(ql1, 4),
                                                         wasm_i8x16_shl(wasm_u8x16_shr(qh0, 6), 4)), c32);
-                int32_t d0 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(wasm_i32x4_splat(0), q1, wasm_v128_load(aq + o)));
-                int32_t d2 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(wasm_i32x4_splat(0), q2, wasm_v128_load(aq + o + 32u)));
-                int32_t d4 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(wasm_i32x4_splat(0), q3, wasm_v128_load(aq + o + 64u)));
-                int32_t d6 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(wasm_i32x4_splat(0), q4, wasm_v128_load(aq + o + 96u)));
+                int32_t d6 = ampk_wasm_hsum_i32(ampk_wasm_dot16_s8(z, q4, wasm_v128_load(aq + o + 96u)));
                 sum_s += (int32_t)(int8_t)sc[is] * d0 + (int32_t)(int8_t)sc[is + 2u] * d2 +
                          (int32_t)(int8_t)sc[is + 4u] * d4 + (int32_t)(int8_t)sc[is + 6u] * d6;
             }
@@ -313,97 +366,111 @@ float AMPK_WTIER_FN(ampk_dot_q4_0_a8_32_)(const uint8_t *w, const uint8_t *a, si
     return acc[0] + acc[1];
 }
 
-void AMPK_WTIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a,
-                                           size_t nb, float out[4]) {
-    float acc[4][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+/* One 4-row Layout-1 XOR-0x88 Q4_0 block term (SIMD128 exact >> 4; Relaxed-SIMD bias subtract). */
+static inline v128_t ampk_wasm_q4_l1_block(const uint8_t *wq_b, const uint8_t *ws_b, const uint8_t *ab) {
+    v128_t a0 = wasm_v128_load(ab + 4);
+    v128_t a1 = wasm_v128_load(ab + 20);
+    v128_t vda = wasm_f32x4_splat(ampk_f16_to_f32(ampk_load_u16(ab)));
+    v128_t z = wasm_i32x4_splat(0);
+    v128_t p0 = wasm_v128_load(wq_b + 0u), p1 = wasm_v128_load(wq_b + 16u);
+    v128_t p2 = wasm_v128_load(wq_b + 32u), p3 = wasm_v128_load(wq_b + 48u);
 #if defined(AMPK_WASM_RELAXED)
     const v128_t x88 = wasm_u8x16_splat(0x88u);
     const v128_t m0f = wasm_u8x16_splat(0x0Fu);
+    v128_t r0 = wasm_v128_xor(p0, x88), r1 = wasm_v128_xor(p1, x88);
+    v128_t r2 = wasm_v128_xor(p2, x88), r3 = wasm_v128_xor(p3, x88);
+    v128_t s0 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wasm_v128_and(r0, m0f)), a1, wasm_u8x16_shr(r0, 4));
+    v128_t s1 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wasm_v128_and(r1, m0f)), a1, wasm_u8x16_shr(r1, 4));
+    v128_t s2 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wasm_v128_and(r2, m0f)), a1, wasm_u8x16_shr(r2, 4));
+    v128_t s3 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wasm_v128_and(r3, m0f)), a1, wasm_u8x16_shr(r3, 4));
+    v128_t bias = wasm_i32x4_splat(8 * (int32_t)(int16_t)ampk_load_u16(ab + 2));
+    v128_t sums = wasm_i32x4_sub(ampk_wasm_hsum4_i32(s0, s1, s2, s3), bias);
 #else
     const v128_t hi_mask = wasm_u8x16_splat(0xF0u);
+    v128_t s0 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_i8x16_shl(p0, 4), a0), wasm_v128_and(p0, hi_mask), a1);
+    v128_t s1 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_i8x16_shl(p1, 4), a0), wasm_v128_and(p1, hi_mask), a1);
+    v128_t s2 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_i8x16_shl(p2, 4), a0), wasm_v128_and(p2, hi_mask), a1);
+    v128_t s3 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wasm_i8x16_shl(p3, 4), a0), wasm_v128_and(p3, hi_mask), a1);
+    v128_t sums = wasm_i32x4_shr(ampk_wasm_hsum4_i32(s0, s1, s2, s3), 4);
 #endif
+    v128_t dw = ampk_wasm_f16x4_to_f32x4(ws_b);
+    return wasm_f32x4_mul(wasm_f32x4_convert_i32x4(sums), wasm_f32x4_mul(dw, vda));
+}
+
+void AMPK_WTIER_FN(ampk_dot_q4_0_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a,
+                                           size_t nb, float out[4]) {
+    v128_t acc0 = wasm_f32x4_splat(0.0f), acc1 = wasm_f32x4_splat(0.0f);
     for (size_t b = 0; b < nb; b++) {
-        const uint8_t *ab = a + b * AMPK_A8_32_BYTES;
+        v128_t term = ampk_wasm_q4_l1_block(wq + b * 64u, ws + b * 8u, a + b * AMPK_A8_32_BYTES);
+        if (b & 1u) acc1 = wasm_f32x4_add(acc1, term);
+        else acc0 = wasm_f32x4_add(acc0, term);
+    }
+    wasm_v128_store(out, wasm_f32x4_add(acc0, acc1));
+}
+
+/* One 4-row x mt-token Layout-2 XOR-0x88 Q4_0 block step into parity accumulator acc[0..mt-1]. */
+static inline void ampk_wasm_q4_l2_step(v128_t acc[8], const uint8_t *wb, const uint8_t *ws_r0,
+                                        const uint8_t *const *a_tile, size_t mt, size_t b, size_t r0) {
+    v128_t p0 = ampk_wasm_load2x8(wb + (r0 + 0u) * 8u, wb + 64u + (r0 + 0u) * 8u);
+    v128_t p1 = ampk_wasm_load2x8(wb + (r0 + 1u) * 8u, wb + 64u + (r0 + 1u) * 8u);
+    v128_t p2 = ampk_wasm_load2x8(wb + (r0 + 2u) * 8u, wb + 64u + (r0 + 2u) * 8u);
+    v128_t p3 = ampk_wasm_load2x8(wb + (r0 + 3u) * 8u, wb + 64u + (r0 + 3u) * 8u);
+#if defined(AMPK_WASM_RELAXED)
+    const v128_t x88 = wasm_u8x16_splat(0x88u);
+    const v128_t m0f = wasm_u8x16_splat(0x0Fu);
+    v128_t r0v = wasm_v128_xor(p0, x88), r1v = wasm_v128_xor(p1, x88);
+    v128_t r2v = wasm_v128_xor(p2, x88), r3v = wasm_v128_xor(p3, x88);
+    v128_t wlo0 = wasm_v128_and(r0v, m0f), whi0 = wasm_u8x16_shr(r0v, 4);
+    v128_t wlo1 = wasm_v128_and(r1v, m0f), whi1 = wasm_u8x16_shr(r1v, 4);
+    v128_t wlo2 = wasm_v128_and(r2v, m0f), whi2 = wasm_u8x16_shr(r2v, 4);
+    v128_t wlo3 = wasm_v128_and(r3v, m0f), whi3 = wasm_u8x16_shr(r3v, 4);
+#else
+    const v128_t hi_mask = wasm_u8x16_splat(0xF0u);
+    v128_t wlo0 = wasm_i8x16_shl(p0, 4), whi0 = wasm_v128_and(p0, hi_mask);
+    v128_t wlo1 = wasm_i8x16_shl(p1, 4), whi1 = wasm_v128_and(p1, hi_mask);
+    v128_t wlo2 = wasm_i8x16_shl(p2, 4), whi2 = wasm_v128_and(p2, hi_mask);
+    v128_t wlo3 = wasm_i8x16_shl(p3, 4), whi3 = wasm_v128_and(p3, hi_mask);
+#endif
+    v128_t dw = ampk_wasm_f16x4_to_f32x4(ws_r0);
+    v128_t z = wasm_i32x4_splat(0);
+    for (size_t tk = 0; tk < mt; tk++) {
+        const uint8_t *ab = a_tile[tk] + b * AMPK_A8_32_BYTES;
         v128_t a0 = wasm_v128_load(ab + 4);
         v128_t a1 = wasm_v128_load(ab + 20);
-        float da = ampk_f16_to_f32(ampk_load_u16(ab));
+        v128_t vda = wasm_f32x4_splat(ampk_f16_to_f32(ampk_load_u16(ab)));
 #if defined(AMPK_WASM_RELAXED)
-        int32_t bias = 8 * (int32_t)(int16_t)ampk_load_u16(ab + 2);
-#endif
-        for (size_t l = 0; l < 4u; l++) {
-            const uint8_t *ql = wq + (b * 4u + l) * 16u;
-            v128_t packed = wasm_v128_load(ql);
-#if defined(AMPK_WASM_RELAXED)
-            v128_t raw = wasm_v128_xor(packed, x88);
-            v128_t s = ampk_wasm_dot16_s8_u4(wasm_i32x4_splat(0), a0, wasm_v128_and(raw, m0f));
-            s = ampk_wasm_dot16_s8_u4(s, a1, wasm_u8x16_shr(raw, 4));
-            int32_t isum = ampk_wasm_hsum_i32(s) - bias;
+        v128_t s0 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo0), a1, whi0);
+        v128_t s1 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo1), a1, whi1);
+        v128_t s2 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo2), a1, whi2);
+        v128_t s3 = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(z, a0, wlo3), a1, whi3);
+        v128_t bias = wasm_i32x4_splat(8 * (int32_t)(int16_t)ampk_load_u16(ab + 2));
+        v128_t sums = wasm_i32x4_sub(ampk_wasm_hsum4_i32(s0, s1, s2, s3), bias);
 #else
-            v128_t w_lo = wasm_i8x16_shl(packed, 4);
-            v128_t w_hi = wasm_v128_and(packed, hi_mask);
-            v128_t s = ampk_wasm_dot16_s8(wasm_i32x4_splat(0), w_lo, a0);
-            s = ampk_wasm_dot16_s8(s, w_hi, a1);
-            int32_t isum = ampk_wasm_hsum_i32(s) / 16;
+        v128_t s0 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo0, a0), whi0, a1);
+        v128_t s1 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo1, a0), whi1, a1);
+        v128_t s2 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo2, a0), whi2, a1);
+        v128_t s3 = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(z, wlo3, a0), whi3, a1);
+        v128_t sums = wasm_i32x4_shr(ampk_wasm_hsum4_i32(s0, s1, s2, s3), 4);
 #endif
-            float dw = ampk_f16_to_f32(ampk_load_u16(ws + (b * 4u + l) * 2u));
-            acc[l][b & 1u] += (float)isum * (dw * da);
-        }
+        acc[tk] = wasm_f32x4_add(acc[tk], wasm_f32x4_mul(wasm_f32x4_convert_i32x4(sums), wasm_f32x4_mul(dw, vda)));
     }
-    for (size_t l = 0; l < 4u; l++) out[l] = acc[l][0] + acc[l][1];
 }
 
 void AMPK_WTIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                            size_t m, size_t nb, float *out) {
-#if defined(AMPK_WASM_RELAXED)
-    const v128_t x88 = wasm_u8x16_splat(0x88u);
-    const v128_t m0f = wasm_u8x16_splat(0x0Fu);
-#else
-    const v128_t hi_mask = wasm_u8x16_splat(0xF0u);
-#endif
     for (size_t t0 = 0; t0 < m; t0 += 8u) {
         size_t mt = (m - t0 < 8u) ? (m - t0) : 8u;
         for (size_t r0 = 0; r0 < 8u; r0 += 4u) {
-            float acc[8][4][2];
-            AMPK_MEMSET(acc, 0, sizeof acc);
+            v128_t acc[2][8];
+            for (size_t tk = 0; tk < 8u; tk++) {
+                acc[0][tk] = wasm_f32x4_splat(0.0f);
+                acc[1][tk] = wasm_f32x4_splat(0.0f);
+            }
             for (size_t b = 0; b < nb; b++) {
-                const uint8_t *wb = wq + b * 128u;
-                v128_t wlo[4], whi[4];
-                float dw[4];
-                for (size_t l = 0; l < 4u; l++) {
-                    size_t row = r0 + l;
-                    v128_t packed = ampk_wasm_load2x8(wb + row * 8u, wb + 64u + row * 8u);
-#if defined(AMPK_WASM_RELAXED)
-                    v128_t raw = wasm_v128_xor(packed, x88);
-                    wlo[l] = wasm_v128_and(raw, m0f);
-                    whi[l] = wasm_u8x16_shr(raw, 4);
-#else
-                    wlo[l] = wasm_i8x16_shl(packed, 4);
-                    whi[l] = wasm_v128_and(packed, hi_mask);
-#endif
-                    dw[l] = ampk_f16_to_f32(ampk_load_u16(ws + (b * 8u + row) * 2u));
-                }
-                for (size_t tk = 0; tk < mt; tk++) {
-                    const uint8_t *ab = a_ptrs[t0 + tk] + b * AMPK_A8_32_BYTES;
-                    v128_t a0 = wasm_v128_load(ab + 4);
-                    v128_t a1 = wasm_v128_load(ab + 20);
-                    float da = ampk_f16_to_f32(ampk_load_u16(ab));
-#if defined(AMPK_WASM_RELAXED)
-                    int32_t bias = 8 * (int32_t)(int16_t)ampk_load_u16(ab + 2);
-#endif
-                    for (size_t l = 0; l < 4u; l++) {
-#if defined(AMPK_WASM_RELAXED)
-                        v128_t s = ampk_wasm_dot16_s8_u4(ampk_wasm_dot16_s8_u4(wasm_i32x4_splat(0), a0, wlo[l]), a1, whi[l]);
-                        int32_t isum = ampk_wasm_hsum_i32(s) - bias;
-#else
-                        v128_t s = ampk_wasm_dot16_s8(ampk_wasm_dot16_s8(wasm_i32x4_splat(0), wlo[l], a0), whi[l], a1);
-                        int32_t isum = ampk_wasm_hsum_i32(s) / 16;
-#endif
-                        acc[tk][l][b & 1u] += (float)isum * (dw[l] * da);
-                    }
-                }
+                ampk_wasm_q4_l2_step(acc[b & 1u], wq + b * 128u, ws + (b * 8u + r0) * 2u, a_ptrs + t0, mt, b, r0);
             }
             for (size_t tk = 0; tk < mt; tk++) {
-                for (size_t l = 0; l < 4u; l++) out[(t0 + tk) * 8u + r0 + l] = acc[tk][l][0] + acc[tk][l][1];
+                wasm_v128_store(out + (t0 + tk) * 8u + r0, wasm_f32x4_add(acc[0][tk], acc[1][tk]));
             }
         }
     }
