@@ -2,37 +2,37 @@
   <rect width="386" height="468" rx="12" fill="#0d1117" stroke="#30363d"/>
   <rect x="10" y="10" width="366" height="448" rx="8" fill="#161b22"/>
   <text x="20" y="36" fill="#e6edf3" font-size="16.5" font-weight="700">AlienKey Vault &amp; Blind Auth (p50)</text>
-  <text x="20" y="56" fill="#8b949e" font-size="13">x86-64 ABBA | vaultd 167.68 KiB, UI 13.20 KiB gz9</text>
+  <text x="20" y="56" fill="#8b949e" font-size="13">x86-64 ABBA | vaultd 159.11 KiB, UI 13.20 KiB gz9</text>
   <text x="20" y="86" fill="#e6edf3" font-size="14" font-weight="600">All 18 Extracted Roots (os_vault_access)</text>
-  <text x="20" y="106" fill="#a78bfa" font-size="13.5" font-weight="600">Alien -O2: 23.05 ns</text>
-  <text x="366" y="106" text-anchor="end" fill="#8b949e" font-size="13.5">C11 -O3: 2.24 ns</text>
+  <text x="20" y="106" fill="#a78bfa" font-size="13.5" font-weight="600">Alien -O2: 30.73 ns</text>
+  <text x="366" y="106" text-anchor="end" fill="#8b949e" font-size="13.5">C11 -O3: 2.34 ns</text>
   <rect x="20" y="112" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="112" width="346" height="9" rx="4" fill="#a78bfa"/>
   <rect x="20" y="125" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="125" width="33" height="9" rx="4" fill="#6e7681"/>
+  <rect x="20" y="125" width="26" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="156" fill="#e6edf3" font-size="14" font-weight="600">256 B Entry Seal/Open + Wipe (GCM-SIV)</text>
-  <text x="20" y="176" fill="#a78bfa" font-size="13.5" font-weight="600">Alien: 2.14 us</text>
-  <text x="366" y="176" text-anchor="end" fill="#8b949e" font-size="13.5">OpenSSL 3.5: 6.41 us</text>
+  <text x="20" y="176" fill="#a78bfa" font-size="13.5" font-weight="600">Alien: 2.28 us</text>
+  <text x="366" y="176" text-anchor="end" fill="#8b949e" font-size="13.5">OpenSSL 3.5: 7.41 us</text>
   <rect x="20" y="182" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="182" width="115" height="9" rx="4" fill="#a78bfa"/>
+  <rect x="20" y="182" width="106" height="9" rx="4" fill="#a78bfa"/>
   <rect x="20" y="195" width="346" height="9" rx="4" fill="#21262d"/>
   <rect x="20" y="195" width="346" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="226" fill="#e6edf3" font-size="14" font-weight="600">Two-Phase Blind Auth Cut (Phase 1..3)</text>
-  <text x="20" y="246" fill="#a78bfa" font-size="13.5" font-weight="600">Alien: 0.37 us</text>
-  <text x="366" y="246" text-anchor="end" fill="#8b949e" font-size="13.5">C11 -O3: 0.75 us</text>
+  <text x="20" y="246" fill="#a78bfa" font-size="13.5" font-weight="600">Alien: 0.39 us</text>
+  <text x="366" y="246" text-anchor="end" fill="#8b949e" font-size="13.5">C11 -O3: 0.26 us</text>
   <rect x="20" y="252" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="252" width="169" height="9" rx="4" fill="#a78bfa"/>
+  <rect x="20" y="252" width="346" height="9" rx="4" fill="#a78bfa"/>
   <rect x="20" y="265" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="265" width="346" height="9" rx="4" fill="#6e7681"/>
+  <rect x="20" y="265" width="231" height="9" rx="4" fill="#6e7681"/>
   <text x="20" y="296" fill="#e6edf3" font-size="14" font-weight="600">Argon2id Master Unlock (19.5 MiB, t=2)</text>
-  <text x="20" y="316" fill="#a78bfa" font-size="13.5" font-weight="600">Alien: 255.15 ms</text>
-  <text x="366" y="316" text-anchor="end" fill="#8b949e" font-size="13.5">OpenSSL 3.5: 73.34 ms</text>
+  <text x="20" y="316" fill="#a78bfa" font-size="13.5" font-weight="600">Alien: 19.20 ms</text>
+  <text x="366" y="316" text-anchor="end" fill="#8b949e" font-size="13.5">OpenSSL 3.5: 49.17 ms</text>
   <rect x="20" y="322" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="322" width="346" height="9" rx="4" fill="#a78bfa"/>
+  <rect x="20" y="322" width="135" height="9" rx="4" fill="#a78bfa"/>
   <rect x="20" y="335" width="346" height="9" rx="4" fill="#21262d"/>
-  <rect x="20" y="335" width="99" height="9" rx="4" fill="#6e7681"/>
-  <text x="20" y="370" fill="#e6edf3" font-size="13" font-weight="600">Passkey CAS+Ed25519: 94.78 us | Wasm SIV: 552.13 us</text>
-  <text x="20" y="392" fill="#e6edf3" font-size="13" font-weight="600">Wasm32 Argon2id: 1319.97 ms (0 imports, verified)</text>
+  <rect x="20" y="335" width="346" height="9" rx="4" fill="#6e7681"/>
+  <text x="20" y="370" fill="#e6edf3" font-size="13" font-weight="600">Passkey CAS+Ed25519: 95.32 us | Wasm SIV: 441.05 us</text>
+  <text x="20" y="392" fill="#e6edf3" font-size="13" font-weight="600">Wasm32 Argon2id: 154.31 ms (0 imports, verified)</text>
   <text x="20" y="416" fill="#8b949e" font-size="13">0 B delta: Stage1/T0/T1/Browser-Cold | 122 Lean thms</text>
   <text x="20" y="438" fill="#8b949e" font-size="13">Lower is better | bench/alien_os/alienvault_bench.aln</text>
 </svg>
