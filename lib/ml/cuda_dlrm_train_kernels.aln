@@ -526,7 +526,8 @@
                      (append (list (list "setp.eq.u32 %p29, %r80, 0") (list "setp.gt.u32 %p29, %r80, 65535")
                                    (list "setp.eq.u32 %p29, %r81, 0") (list "setp.gt.u32 %p29, %r81, 2147483647")
                                    (list "mov.u32 %r93, %nctaid.y" "setp.ne.u32 %p29, %r93, 1")
-                                   (list "mov.u32 %r93, %nctaid.x" "mul.wide.u32 %rd28, %r93, 256"
+                                   (list "mov.u32 %r93, %nctaid.x" "setp.gt.u32 %p29, %r93, 16777216"
+                                         "or.pred %p28, %p28, %p29" "mul.wide.u32 %rd28, %r93, 256"
                                          "cvt.u64.u32 %rd29, %r81" "setp.lt.u64 %p29, %rd28, %rd29"))
                              (ptx-elem-align-checks (list (cons "%rd1" 'f32) (cons "%rd2" 'f32)
                                                           (cons "%rd3" dt) (cons "%rd4" 'f32)))))
