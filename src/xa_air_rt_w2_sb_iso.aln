@@ -1228,7 +1228,7 @@
                       (ret cached)))
                   (tailcall "rt_w2s_jev_rawbox" v lo hi)))
               (if (or (== sub 104) (== sub 232) (== sub 168)
-                      (== sub 40) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
+                      (== sub 40) (== sub 64) (== sub 120) (== sub 152) (== sub 176) (== sub 200))
                 (progn
                   (let-mv ((cached val) (hit i64)) (call "rt_w2s_jev_memo_get" v)
                     (if (!= hit 0)
@@ -1240,6 +1240,7 @@
           (ret v))))
 
     (routine "rt_jit_evacuate_val" ((v val) (lo i64) (hi i64)) -> (val)
+      (call-void "rt_ext_bytes_prescan_no_host" (val->i64 v))
       (let* ((w i64 (val->i64 v))
              (tg i64 (and w 7)))
         (if (or (== tg 0) (== w 7))

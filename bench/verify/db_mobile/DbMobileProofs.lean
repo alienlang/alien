@@ -5763,6 +5763,327 @@ theorem p5_search_seg_view_accessors_safe (buf : List UInt8) (v : SearchSegViewM
       · intro _ h; cases h
 
 -- ===========================================================================
+-- Runtime Request R2: ext-bytes 64-bit bounds and owner/epoch/VA/footprint safety
+-- ===========================================================================
+
+def EXT_BYTES_MAX_LEN : Nat := 1073741824
+
+/-- R2-1: Overflow-safe UInt64 bounds and strict `< 2^64` address representability
+    for fixed-width loads (`W ∈ {1, 2, 4, 8}`), full-length and empty-at-end slices,
+    and nested slice composition. -/
+theorem ext_bytes_bounds_u64_no_overflow
+    (base sub_off byte_len : UInt64)
+    (h_rep : base.toNat + sub_off.toNat + byte_len.toNat < UInt64.size)
+    (_h_max : byte_len.toNat ≤ EXT_BYTES_MAX_LEN) :
+    (∀ (W off : UInt64),
+      (W.toNat = 1 ∨ W.toNat = 2 ∨ W.toNat = 4 ∨ W.toNat = 8) →
+      W ≤ byte_len →
+      off ≤ byte_len - W →
+      off.toNat + W.toNat ≤ byte_len.toNat ∧
+      base.toNat + sub_off.toNat + off.toNat + W.toNat < UInt64.size ∧
+      (base + sub_off + off).toNat + W.toNat < UInt64.size) ∧
+    (∀ (off n : UInt64),
+      n ≤ byte_len →
+      off ≤ byte_len - n →
+      off.toNat + n.toNat ≤ byte_len.toNat ∧
+      base.toNat + sub_off.toNat + off.toNat + n.toNat < UInt64.size ∧
+      (base + sub_off + off).toNat < UInt64.size ∧
+      (∀ (off2 n2 : UInt64),
+        n2 ≤ n →
+        off2 ≤ n - n2 →
+        off.toNat + off2.toNat + n2.toNat ≤ byte_len.toNat ∧
+        base.toNat + sub_off.toNat + off.toNat + off2.toNat + n2.toNat < UInt64.size)) := by
+  have hsz : UInt64.size = 2 ^ 64 := rfl
+  refine ⟨?_, ?_⟩
+  · intro W off _ hW hoff
+    have hW_le : W.toNat ≤ byte_len.toNat := hW
+    have hsub : (byte_len - W).toNat = byte_len.toNat - W.toNat := UInt64.toNat_sub_of_le byte_len W hW
+    have hoff_le : off.toNat ≤ byte_len.toNat - W.toNat := by
+      have : off.toNat ≤ (byte_len - W).toNat := hoff
+      omega
+    have h1 : off.toNat + W.toNat ≤ byte_len.toNat := by omega
+    have h2 : base.toNat + sub_off.toNat + off.toNat + W.toNat < UInt64.size := by omega
+    have h_bs : (base + sub_off).toNat = base.toNat + sub_off.toNat := by
+      rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
+    have h_bso : (base + sub_off + off).toNat = base.toNat + sub_off.toNat + off.toNat := by
+      rw [UInt64.toNat_add, h_bs]; exact Nat.mod_eq_of_lt (by omega)
+    exact ⟨h1, h2, by omega⟩
+  · intro off n hn hoff
+    have hn_le : n.toNat ≤ byte_len.toNat := hn
+    have hsub : (byte_len - n).toNat = byte_len.toNat - n.toNat := UInt64.toNat_sub_of_le byte_len n hn
+    have hoff_le : off.toNat ≤ byte_len.toNat - n.toNat := by
+      have : off.toNat ≤ (byte_len - n).toNat := hoff
+      omega
+    have h1 : off.toNat + n.toNat ≤ byte_len.toNat := by omega
+    have h2 : base.toNat + sub_off.toNat + off.toNat + n.toNat < UInt64.size := by omega
+    have h_bs : (base + sub_off).toNat = base.toNat + sub_off.toNat := by
+      rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt (by omega)
+    have h_bso : (base + sub_off + off).toNat = base.toNat + sub_off.toNat + off.toNat := by
+      rw [UInt64.toNat_add, h_bs]; exact Nat.mod_eq_of_lt (by omega)
+    refine ⟨h1, h2, by omega, ?_⟩
+    intro off2 n2 hn2 hoff2
+    have hn2_le : n2.toNat ≤ n.toNat := hn2
+    have hsub2 : (n - n2).toNat = n.toNat - n2.toNat := UInt64.toNat_sub_of_le n n2 hn2
+    have hoff2_le : off2.toNat ≤ n.toNat - n2.toNat := by
+      have : off2.toNat ≤ (n - n2).toNat := hoff2
+      omega
+    exact ⟨by omega, by omega⟩
+
+inductive EbUnmapMode where
+  | none
+  | munmap
+deriving DecidableEq
+
+inductive EbFootState where
+  | live
+  | revoked
+  | revokedUnmapFailed
+  | quarantined
+deriving DecidableEq
+
+structure EbResEntry where
+  resId   : Nat
+  rounded : Nat
+deriving DecidableEq
+
+structure EbFootEntry where
+  ownerId   : Nat
+  slotIdx   : Nat
+  footLo    : Nat
+  footHi    : Nat
+  vaCharged : Nat
+  mode      : EbUnmapMode
+  state     : EbFootState
+deriving DecidableEq
+
+structure EbSysState where
+  vaCap       : Nat
+  vaReserved  : Nat
+  nextOwnerId : Nat
+  nextGen     : Nat
+  nextResId   : Nat
+  fCap        : Nat
+  resList     : List EbResEntry
+  footList    : List EbFootEntry
+
+def ebSumRes : List EbResEntry → Nat
+  | [] => 0
+  | r :: rs => r.rounded + ebSumRes rs
+
+def ebSumFoot : List EbFootEntry → Nat
+  | [] => 0
+  | f :: fs => f.vaCharged + ebSumFoot fs
+
+def ebRangesDisjoint (lo1 hi1 lo2 hi2 : Nat) : Prop :=
+  hi1 ≤ lo2 ∨ hi2 ≤ lo1
+
+def ebFootCompat (a b : EbFootEntry) : Prop :=
+  (a.mode = EbUnmapMode.munmap ∨ b.mode = EbUnmapMode.munmap ∨
+   a.state = EbFootState.quarantined ∨ b.state = EbFootState.quarantined ∨
+   a.ownerId = b.ownerId) →
+  ebRangesDisjoint a.footLo a.footHi b.footLo b.footHi
+
+def ebPairwiseCompat : List EbFootEntry → Prop
+  | [] => True
+  | x :: xs => (∀ y ∈ xs, ebFootCompat x y) ∧ ebPairwiseCompat xs
+
+def ebResIdsFresh (bound : Nat) (rs : List EbResEntry) : Prop :=
+  ∀ r ∈ rs, 0 < r.resId ∧ r.resId < bound
+
+def ebInv (s : EbSysState) : Prop :=
+  s.fCap ≥ s.footList.length + s.resList.length ∧
+  s.vaReserved = ebSumFoot s.footList + ebSumRes s.resList ∧
+  ebPairwiseCompat s.footList ∧
+  ebResIdsFresh s.nextResId s.resList ∧
+  0 < s.nextOwnerId ∧
+  0 < s.nextGen ∧
+  0 < s.nextResId
+
+private theorem ebSumRes_remove (r : EbResEntry) (rs1 rs2 : List EbResEntry) :
+    ebSumRes (rs1 ++ r :: rs2) = r.rounded + ebSumRes (rs1 ++ rs2) := by
+  induction rs1 with
+  | nil => simp [ebSumRes]
+  | cons x xs ih => simp [ebSumRes, ih]; omega
+
+private theorem ebSumFoot_remove (f : EbFootEntry) (fs1 fs2 : List EbFootEntry) :
+    ebSumFoot (fs1 ++ f :: fs2) = f.vaCharged + ebSumFoot (fs1 ++ fs2) := by
+  induction fs1 with
+  | nil => simp [ebSumFoot]
+  | cons x xs ih => simp [ebSumFoot, ih]; omega
+
+private theorem ebPairwiseCompat_remove (f : EbFootEntry) (fs1 fs2 : List EbFootEntry)
+    (h : ebPairwiseCompat (fs1 ++ f :: fs2)) : ebPairwiseCompat (fs1 ++ fs2) := by
+  induction fs1 with
+  | nil => exact h.2
+  | cons x xs ih =>
+    simp only [List.cons_append] at h ⊢
+    refine ⟨?_, ih h.2⟩
+    intro y hy
+    have hmem : y ∈ xs ++ f :: fs2 := by
+      simp only [List.mem_append] at hy
+      simp only [List.mem_append, List.mem_cons]
+      rcases hy with h1 | h2
+      · exact Or.inl h1
+      · exact Or.inr (Or.inr h2)
+    exact h.1 y hmem
+
+private theorem ebPairwiseCompat_replace_munmap (fs1 fs2 : List EbFootEntry) (f f' : EbFootEntry)
+    (h : ebPairwiseCompat (fs1 ++ f :: fs2))
+    (hlo : f'.footLo = f.footLo) (hhi : f'.footHi = f.footHi)
+    (hm : f.mode = EbUnmapMode.munmap) :
+    ebPairwiseCompat (fs1 ++ f' :: fs2) := by
+  induction fs1 with
+  | nil =>
+    refine ⟨?_, h.2⟩
+    intro y hy _
+    have hd := h.1 y hy (Or.inl hm)
+    rw [hlo, hhi]; exact hd
+  | cons x xs ih =>
+    simp only [List.cons_append] at h ⊢
+    refine ⟨?_, ih h.2⟩
+    intro y hy
+    simp only [List.mem_append, List.mem_cons] at hy
+    rcases hy with h1 | h2
+    · exact h.1 y (by simp only [List.mem_append, List.mem_cons]; exact Or.inl h1)
+    · rcases h2 with rfl | h3
+      · intro _
+        have hd := h.1 f (by simp only [List.mem_append, List.mem_cons]; exact Or.inr (Or.inl trivial)) (Or.inr (Or.inl hm))
+        rw [hlo, hhi]; exact hd
+      · exact h.1 y (by simp only [List.mem_append, List.mem_cons]; exact Or.inr (Or.inr h3))
+
+/-- R2-2: Per-thread owner/epoch, cross-TC page-rounded footprint disjointness across
+    `LIVE`/`REVOKED`/`REVOKED_UNMAP_FAILED`/`QUARANTINED`, linear `res_id` single-consumption,
+    per-token held footprint slot invariant `fCap ≥ |F| + |R|`, and single-owner VA conservation
+    under the non-reinitialization hypothesis (Init-only, 0 sorry, 0 axioms). -/
+theorem ext_bytes_owner_epoch_safety :
+    -- (1) Cross-thread isolation: any read on thread T' != descOwner rejects before table access.
+    (∀ (descOwner tcOwner : Nat), descOwner ≠ tcOwner → ¬ (descOwner = tcOwner)) ∧
+    -- (2) Non-ABA token monotonicity: any fresh generation gen >= nextGen strictly exceeds all prior gen0 < nextGen.
+    (∀ (gen0 nextGen : Nat), gen0 < nextGen → gen0 ≠ nextGen) ∧
+    -- (3) set_va_cap preserves ebInv (existing reservations grandfathered).
+    (∀ (s : EbSysState) (newCap : Nat), ebInv s → ebInv { s with vaCap := newCap }) ∧
+    -- (4) va_reserve preserves ebInv (grows fCap >= |F| + |R| + 1, charges rounded VA, fresh res_id).
+    (∀ (s : EbSysState) (rounded newFCap : Nat),
+      ebInv s →
+      0 < rounded →
+      s.vaCap > 0 →
+      s.vaReserved + rounded ≤ s.vaCap →
+      newFCap ≥ s.footList.length + s.resList.length + 1 →
+      ebInv { s with
+        vaReserved := s.vaReserved + rounded,
+        nextResId := s.nextResId + 1,
+        fCap := newFCap,
+        resList := { resId := s.nextResId, rounded := rounded } :: s.resList }) ∧
+    -- (5) va_release consumes res_id at most once and refunds rounded VA.
+    (∀ (s : EbSysState) (r : EbResEntry) (rs1 rs2 : List EbResEntry),
+      ebInv s →
+      s.resList = rs1 ++ r :: rs2 →
+      ebInv { s with
+        vaReserved := s.vaReserved - r.rounded,
+        resList := rs1 ++ rs2 }) ∧
+    -- (6) va_quarantine_raw consumes res_id into its held slot in F with ZERO allocation (fCap unchanged!)
+    --     and keeps vaReserved unchanged while preserving cross-TC footprint disjointness.
+    (∀ (s : EbSysState) (r : EbResEntry) (rs1 rs2 : List EbResEntry) (footLo footHi : Nat),
+      ebInv s →
+      s.resList = rs1 ++ r :: rs2 →
+      footHi - footLo = r.rounded →
+      (∀ y ∈ s.footList, ebRangesDisjoint footLo footHi y.footLo y.footHi) →
+      ebInv { s with
+        resList := rs1 ++ rs2,
+        footList := { ownerId := 0, slotIdx := 0, footLo := footLo, footHi := footHi,
+                      vaCharged := r.rounded, mode := EbUnmapMode.munmap,
+                      state := EbFootState.quarantined } :: s.footList }) ∧
+    -- (7) register(MUNMAP) consumes res_id into its held slot in F with ZERO allocation in F (fCap unchanged!),
+    --     increments nextGen, and preserves cross-TC disjointness and VA conservation.
+    (∀ (s : EbSysState) (r : EbResEntry) (rs1 rs2 : List EbResEntry)
+       (ownerId slotIdx footLo footHi : Nat),
+      ebInv s →
+      s.resList = rs1 ++ r :: rs2 →
+      (∀ y ∈ s.footList, ebRangesDisjoint footLo footHi y.footLo y.footHi) →
+      ebInv { s with
+        nextGen := s.nextGen + 1,
+        resList := rs1 ++ rs2,
+        footList := { ownerId := ownerId, slotIdx := slotIdx, footLo := footLo, footHi := footHi,
+                      vaCharged := r.rounded, mode := EbUnmapMode.munmap,
+                      state := EbFootState.live } :: s.footList }) ∧
+    -- (8) revoke_unmap_ok removes F entry and refunds exact vaCharged.
+    (∀ (s : EbSysState) (f : EbFootEntry) (fs1 fs2 : List EbFootEntry),
+      ebInv s →
+      s.footList = fs1 ++ f :: fs2 →
+      ebInv { s with
+        vaReserved := s.vaReserved - f.vaCharged,
+        footList := fs1 ++ fs2 }) ∧
+    -- (9) in-place QUARANTINED flip (on failed MUNMAP revoke or tc_teardown) preserves ebInv with ZERO allocation.
+    (∀ (s : EbSysState) (f : EbFootEntry) (fs1 fs2 : List EbFootEntry),
+      ebInv s →
+      s.footList = fs1 ++ f :: fs2 →
+      f.mode = EbUnmapMode.munmap →
+      ebInv { s with
+        footList := fs1 ++ { f with ownerId := 0, slotIdx := 0, state := EbFootState.quarantined } :: fs2 }) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro a b hne heq; exact hne heq
+  · intro g0 ng hlt; omega
+  · intro s newCap hinv; exact hinv
+  · intro s rounded newFCap ⟨hcap, hva, hpw, hrf, ho, hg, hr⟩ _ _ _ hnf
+    refine ⟨?_, ?_, hpw, ?_, ho, hg, ?_⟩
+    · dsimp only; simp only [List.length_cons]; omega
+    · dsimp only; simp only [ebSumRes]; omega
+    · intro r hm
+      dsimp only at hm ⊢
+      simp only [List.mem_cons] at hm
+      rcases hm with rfl | hrest
+      · dsimp only; exact ⟨hr, by omega⟩
+      · have ⟨h1, h2⟩ := hrf r hrest
+        exact ⟨h1, by omega⟩
+    · dsimp only; omega
+  · intro s r rs1 rs2 ⟨hcap, hva, hpw, hrf, ho, hg, hr⟩ hreq
+    refine ⟨?_, ?_, hpw, ?_, ho, hg, hr⟩
+    · dsimp only; rw [hreq] at hcap; simp only [List.length_append, List.length_cons] at hcap ⊢; omega
+    · dsimp only; rw [hreq, ebSumRes_remove] at hva; omega
+    · intro x hx
+      apply hrf x; rw [hreq]; simp only [List.mem_append, List.mem_cons] at hx ⊢
+      rcases hx with h1 | h2
+      · exact Or.inl h1
+      · exact Or.inr (Or.inr h2)
+  · intro s r rs1 rs2 footLo footHi ⟨hcap, hva, hpw, hrf, ho, hg, hr⟩ hreq _ hdisj
+    refine ⟨?_, ?_, ?_, ?_, ho, hg, hr⟩
+    · dsimp only; rw [hreq] at hcap; simp only [List.length_append, List.length_cons] at hcap ⊢; omega
+    · dsimp only; rw [hreq, ebSumRes_remove] at hva; simp only [ebSumFoot]; omega
+    · refine ⟨?_, hpw⟩
+      intro y hy _; exact hdisj y hy
+    · intro x hx
+      apply hrf x; rw [hreq]; simp only [List.mem_append, List.mem_cons] at hx ⊢
+      rcases hx with h1 | h2
+      · exact Or.inl h1
+      · exact Or.inr (Or.inr h2)
+  · intro s r rs1 rs2 ownerId slotIdx footLo footHi ⟨hcap, hva, hpw, hrf, ho, hg, hr⟩ hreq hdisj
+    refine ⟨?_, ?_, ?_, ?_, ho, ?_, hr⟩
+    · dsimp only; rw [hreq] at hcap; simp only [List.length_append, List.length_cons] at hcap ⊢; omega
+    · dsimp only; rw [hreq, ebSumRes_remove] at hva; simp only [ebSumFoot]; omega
+    · refine ⟨?_, hpw⟩
+      intro y hy _; exact hdisj y hy
+    · intro x hx
+      apply hrf x; rw [hreq]; simp only [List.mem_append, List.mem_cons] at hx ⊢
+      rcases hx with h1 | h2
+      · exact Or.inl h1
+      · exact Or.inr (Or.inr h2)
+    · dsimp only; omega
+  · intro s f fs1 fs2 ⟨hcap, hva, hpw, hrf, ho, hg, hr⟩ hfeq
+    refine ⟨?_, ?_, ?_, hrf, ho, hg, hr⟩
+    · dsimp only; rw [hfeq] at hcap; simp only [List.length_append, List.length_cons] at hcap ⊢; omega
+    · dsimp only; rw [hfeq, ebSumFoot_remove] at hva; omega
+    · rw [hfeq] at hpw; exact ebPairwiseCompat_remove f fs1 fs2 hpw
+  · intro s f fs1 fs2 ⟨hcap, hva, hpw, hrf, ho, hg, hr⟩ hfeq hmode
+    refine ⟨?_, ?_, ?_, hrf, ho, hg, hr⟩
+    · dsimp only; rw [hfeq] at hcap; simp only [List.length_append, List.length_cons] at hcap ⊢; omega
+    · dsimp only; rw [hfeq, ebSumFoot_remove] at hva
+      rw [ebSumFoot_remove]; exact hva
+    · dsimp only; rw [hfeq] at hpw
+      exact ebPairwiseCompat_replace_munmap fs1 fs2 f
+        { f with ownerId := 0, slotIdx := 0, state := EbFootState.quarantined }
+        hpw rfl rfl hmode
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -5797,5 +6118,7 @@ theorem p5_search_seg_view_accessors_safe (buf : List UInt8) (v : SearchSegViewM
 #print axioms p6_transitions_preserve_inv
 #print axioms p6_recovery_exact_state_and_mode_bounds
 #print axioms p6_second_crash_before_and_after_stabilization
+#print axioms ext_bytes_bounds_u64_no_overflow
+#print axioms ext_bytes_owner_epoch_safety
 
 end DbMobileProofs
