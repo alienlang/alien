@@ -2935,6 +2935,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             env,
             wd,
             180L
+        ),
+        xrtCmdJob(
+            "rt-gc-num-perf",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/rt_gc_num_perf_test.aln", null),
+            env,
+            wd,
+            180L
         )
     )
 }
