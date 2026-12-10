@@ -1867,24 +1867,34 @@ private fun xaBeX64NzcRefs(stk: Any?, m: Any?): Any? {
     }
 }
 
-// Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+// Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
 private fun xaBeX64NzcAllForms(blks: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
         val b = xaAirVBlkAt(blks, i)
         val insts = xaAirBlkInsts(b)
-        val acc1 = xaBeX64NzcInstsForms(insts, 0L, xaAirVNinsts(insts), Pair(xaAirBlkTerm(b), acc))
-        return xaBeX64NzcAllForms(blks, i + 1L, n, acc1)
+        val tm = xaAirBlkTerm(b)
+        return xaBeX64NzcAllForms(
+            blks,
+            i + 1L,
+            n,
+            xaBeX64NzcInstsForms(
+                insts,
+                0L,
+                xaAirVNinsts(insts),
+                if (tm == null) acc else Pair(xaAirTermArgs(tm), acc)
+            )
+        )
     }
 }
 
-// Pushes the instructions i..n-1 of one block onto acc.
+// Pushes the operand lists of instructions i..n-1 of one block onto acc.
 private fun xaBeX64NzcInstsForms(insts: Any?, i: Any?, n: Any?, acc: Any?): Any? {
     if (i >= n) {
         return acc
     } else {
-        return xaBeX64NzcInstsForms(insts, i + 1L, n, Pair(xaAirVInstAt(insts, i), acc))
+        return xaBeX64NzcInstsForms(insts, i + 1L, n, Pair(xaAirInstArgs(xaAirVInstAt(insts, i)), acc))
     }
 }
 
@@ -2020,10 +2030,10 @@ private fun xaBeX64NzcScan(insts: Any?, i: Any?, n: Any?, v: Any?, k: Any?, vFix
 // the entry block, is not the other arm too, and has exactly one incoming reference (this branch).
 private fun xaBeX64NzcBlk(blks: Any?, i: Any?, defs: Any?, refs: Any?, valtbl: Any?, entry: Any?, res: Any?): Any? {
     val tm = xaAirBlkTerm(xaAirVBlkAt(blks, i))
-    val targs = if (pairp(tm)) xaAirTermArgs(tm) else null
+    val targs = if (tm != null) xaAirTermArgs(tm) else null
     val c = if (pairp(targs)) targs.first else null
     val cdef = run {
-        if (pairp(tm) &&
+        if (tm != null &&
             xaAirTermOp(tm).toString() == "br" &&
             xaAirVOpTag(c) == "var" &&
             defs.containsKey(xaAirVOpArg1(c))) {
@@ -2405,7 +2415,8 @@ fun xaBeX64EmitRmw(e: Any?, ctx: Any?, st: Any?): Any? {
 }
 
 // Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
-fun xaBeX64PredSets(blks: Any?, b: Any?, nb: Any?, bmap: Any?, acc: Any?): Any? {
+// !unique: acc: !map, -> !map
+fun xaBeX64PredSets(blks: Any?, b: Any?, nb: Any?, bmap: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (b >= nb) {
         return acc
     } else {
@@ -2420,28 +2431,23 @@ fun xaBeX64PredSets(blks: Any?, b: Any?, nb: Any?, bmap: Any?, acc: Any?): Any? 
 }
 
 // Record block `b` as a predecessor of every successor id in `ss`.
-fun xaBeX64PredAdd(b: Any?, ss: Any?, acc: Any?): Any? {
+// !unique: acc: !map, -> !map
+fun xaBeX64PredAdd(b: Any?, ss: Any?, acc: Map<Any?, Any?>): Map<Any?, Any?> {
     if (ss == null) {
         return acc
     } else {
-        return xaBeX64PredAdd(
-            b,
-            ss.second,
-            (acc + (ss.first to Pair(b, if (acc.containsKey(ss.first)) acc[ss.first] else null)))
-        )
+        return xaBeX64PredAdd(b, ss.second, (acc + (ss.first to Pair(b, acc[ss.first]))))
     }
 }
 
-// Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
-// block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
-// xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+// Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 fun xaBeX64FtAlignM(ord: Any?, blks: Any?, bmap: Any?, alignM: Any?): Any? {
-    return xaBeX64FtAlignLoop(
-        ord,
-        null,
-        xaBeX64PredSets(blks, 0L, xaAirVNblks(blks), bmap, emptyMap()),
-        alignM
-    )
+    val nb = xaAirVNblks(blks)
+    if (nb <= 1L || !(xaBeX64BlksHasLhP(blks, 1L, nb) != null)) {
+        return alignM
+    } else {
+        return xaBeX64FtAlignLoop(ord, null, xaBeX64PredSets(blks, 0L, nb, bmap, emptyMap()), alignM)
+    }
 }
 
 // Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.

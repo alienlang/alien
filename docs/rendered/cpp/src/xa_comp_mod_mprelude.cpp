@@ -4336,7 +4336,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
 /// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
 [[nodiscard]] AlVal xa_air_opt_hl_fns(auto fns0, auto data_kinds0, auto mod_data) {
-  const auto wcr = xa_air_wproof_certify_fns(fns0, data_kinds0);
+  const auto wcr = xa_air_wproof_certify_fns_opt(fns0, data_kinds0);
   const auto fns = al_head(wcr);
   const auto data_kinds = al_tail(wcr);
   const auto kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data);

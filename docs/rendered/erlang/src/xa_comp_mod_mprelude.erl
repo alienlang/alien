@@ -3448,7 +3448,7 @@ xa_air_opt_hl_merge_loop(ResVec, Idx, N, AccRev) ->
 %% Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
 %% module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
 xa_air_opt_hl_fns(Fns0, DataKinds0, ModData) ->
-    Wcr = xa_air_wproof_certify_fns(Fns0, DataKinds0),
+    Wcr = xa_air_wproof_certify_fns_opt(Fns0, DataKinds0),
     Fns = al_car(Wcr),
     DataKinds = al_cdr(Wcr),
     KdCtx = xa_air_opt_kd_collect_seeds(Fns, ModData),

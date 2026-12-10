@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/11, xa_be_x64_lv_rewrite_blk/10, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/4, xa_be_x64_liveness_opt_r3/6, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5, xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/6, xa_be_x64_ddb_push_tgts/4, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/3, xa_be_x64_pp_const_ret_p/3, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/3, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8]).
+-export([xa_be_x64_lv_arity_use_mask/1, xa_be_x64_lv_call_use_mask/2, xa_be_x64_lv_get/2, xa_be_x64_lv_step/6, xa_be_x64_lv_body_ud/4, xa_be_x64_lv_split/10, xa_be_x64_lv_prep_blks/5, xa_be_x64_lv_solve/2, xa_be_x64_lv_dead_def_p/2, xa_be_x64_lv_retarget_prod/4, xa_be_x64_lv_retarget_rmw/3, xa_be_x64_lv_prod_use_mask/1, xa_be_x64_lv_fold_lea_mem/4, xa_be_x64_lv_transp_touches_p/2, xa_be_x64_lv_cmov_transp_p/1, xa_be_x64_lv_find_cmov_post/4, xa_be_x64_lv_find_cmov_pre/5, xa_be_x64_lv_prepend_rewritten/8, xa_be_x64_lv_sc_rw_mask/2, xa_be_x64_lv_pick_free_sc/3, xa_be_x64_lv_sc_find/6, xa_be_x64_lv_try_mov_next/11, xa_be_x64_lv_try_mov_next2/11, xa_be_x64_lv_rewrite_blk/10, xa_be_x64_lv_rw_setcc/9, xa_be_x64_lv_rw_mov/11, xa_be_x64_lv_rw_mov_subst/4, xa_be_x64_liveness_opt_r3/6, xa_be_x64_liveness_opt_r2/5, xa_be_x64_liveness_opt_ex/4, xa_be_x64_liveness_opt/1, xa_be_x64_stub_scan/5, xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/3, xa_be_x64_pp_const_ret_p/3, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/3, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8]).
 
 %% Map a known fixed call arity `k` (0..5) to the SysV GPR argument mask plus `r10`, `rsp`, `rbp`, `r12`, `r13`.
 xa_be_x64_lv_arity_use_mask(K) ->
@@ -3020,22 +3020,53 @@ xa_be_x64_ddb_root_lbls_p(Lbls, RootM) ->
         end
     end.
 
-%% Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-xa_be_x64_ddb_seed(Blks, I, Nb, RootM, Work, Reach) ->
+%% Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+%% then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+% !unique: Reach: !map
+% -spec xa_be_x64_ddb_seed(any(), any(), any(), any(), any(), any(), map()) -> any().
+xa_be_x64_ddb_seed(Blks, I, Nb, RootM, L2b, Work, Reach) ->
     case (I >= Nb) of
-        true -> al_cons(Work, Reach);
+        true -> xa_be_x64_ddb_bfs(Blks, Nb, L2b, Work, Reach);
         false ->
             B = al_at(Blks, I),
             case ((I =:= 0) orelse al_truthy(xa_be_x64_ddb_root_lbls_p(al_at(B, 1), RootM))) of
-                true -> xa_be_x64_ddb_seed(Blks, al_wrap((I + 1)), Nb, RootM, al_cons(I, Work), al_put(Reach, I, true));
-                false -> xa_be_x64_ddb_seed(Blks, al_wrap((I + 1)), Nb, RootM, Work, Reach)
+                true -> xa_be_x64_ddb_seed(Blks, al_wrap((I + 1)), Nb, RootM, L2b, al_cons(I, Work), al_put(Reach, I, true));
+                false -> xa_be_x64_ddb_seed(Blks, al_wrap((I + 1)), Nb, RootM, L2b, Work, Reach)
             end
     end.
 
-%% Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-xa_be_x64_ddb_push_tgts(RevIns, L2b, Work, Reach) ->
+%% Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+% !unique: Reach: !map
+% -spec xa_be_x64_ddb_bfs(any(), any(), any(), any(), map()) -> any().
+xa_be_x64_ddb_bfs(Blks, Nb, L2b, Work, Reach) ->
+    case (Work =:= nil orelse Work =:= []) of
+        true -> Reach;
+        false ->
+            Bid = al_car(Work),
+            B = al_at(Blks, Bid),
+            xa_be_x64_ddb_bfs_ins(
+                al_at(B, 2),
+                al_at(B, 3),
+                al_wrap((Bid + 1)),
+                Blks,
+                Nb,
+                L2b,
+                al_cdr(Work),
+                Reach
+            )
+    end.
+
+%% Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+% local
+% !unique: Reach: !map
+% -spec xa_be_x64_ddb_bfs_ins(any(), any(), any(), any(), any(), any(), any(), map()) -> any().
+xa_be_x64_ddb_bfs_ins(RevIns, FtP, FtId, Blks, Nb, L2b, Work, Reach) ->
     case (RevIns =:= nil orelse RevIns =:= []) of
-        true -> al_cons(Work, Reach);
+        true ->
+            case (al_truthy(FtP) andalso (FtId < Nb) andalso (not maps:is_key(FtId, Reach))) of
+                true -> xa_be_x64_ddb_bfs(Blks, Nb, L2b, al_cons(FtId, Work), al_put(Reach, FtId, true));
+                false -> xa_be_x64_ddb_bfs(Blks, Nb, L2b, Work, Reach)
+            end;
         false ->
             Ins = al_car(RevIns),
             Op = al_car(Ins),
@@ -3051,25 +3082,18 @@ xa_be_x64_ddb_push_tgts(RevIns, L2b, Work, Reach) ->
                 false -> maps:get(Tgt, L2b, nil)
             end,
             case ((not (Tbid =:= nil orelse Tbid =:= [])) andalso (not maps:is_key(Tbid, Reach))) of
-                true -> xa_be_x64_ddb_push_tgts(al_cdr(RevIns), L2b, al_cons(Tbid, Work), al_put(Reach, Tbid, true));
-                false -> xa_be_x64_ddb_push_tgts(al_cdr(RevIns), L2b, Work, Reach)
-            end
-    end.
-
-%% Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-xa_be_x64_ddb_bfs(Blks, Nb, L2b, Work, Reach) ->
-    case (Work =:= nil orelse Work =:= []) of
-        true -> Reach;
-        false ->
-            Bid = al_car(Work),
-            B = al_at(Blks, Bid),
-            R1 = xa_be_x64_ddb_push_tgts(al_at(B, 2), L2b, al_cdr(Work), Reach),
-            W1 = al_car(R1),
-            Rc1 = al_cdr(R1),
-            FtId = al_wrap((Bid + 1)),
-            case (al_truthy(al_at(B, 3)) andalso (FtId < Nb) andalso (not maps:is_key(FtId, Rc1))) of
-                true -> xa_be_x64_ddb_bfs(Blks, Nb, L2b, al_cons(FtId, W1), al_put(Rc1, FtId, true));
-                false -> xa_be_x64_ddb_bfs(Blks, Nb, L2b, W1, Rc1)
+                true ->
+                    xa_be_x64_ddb_bfs_ins(
+                        al_cdr(RevIns),
+                        FtP,
+                        FtId,
+                        Blks,
+                        Nb,
+                        L2b,
+                        al_cons(Tbid, Work),
+                        al_put(Reach, Tbid, true)
+                    );
+                false -> xa_be_x64_ddb_bfs_ins(al_cdr(RevIns), FtP, FtId, Blks, Nb, L2b, Work, Reach)
             end
     end.
 
@@ -3224,8 +3248,7 @@ xa_be_x64_drop_dead_blks(Ir, Ref0) ->
                         false ->
                             Blks = xa_air_list_to_vec(BlksRaw),
                             Nb = al_len(Blks),
-                            Sd = xa_be_x64_ddb_seed(Blks, 0, Nb, al_nth(1, Idx), nil, #{}),
-                            Reach = xa_be_x64_ddb_bfs(Blks, Nb, L2b, al_car(Sd), al_cdr(Sd)),
+                            Reach = xa_be_x64_ddb_seed(Blks, 0, Nb, al_nth(1, Idx), L2b, nil, #{}),
                             case (al_len(Reach) =:= Nb) of
                                 true -> Ir1;
                                 false -> xa_be_x64_ddb_emit(Blks, 0, Nb, Reach, nil)

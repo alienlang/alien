@@ -2622,20 +2622,15 @@ xa_air_h2l_check_known_p(Kind, XOp, Kmap) ->
         ((Kind =:= "f64") orelse (Kind =:= "fix")) andalso
         (xa_sb_get_val(xa_air_v_op_arg1(XOp), Kmap) =:= Kind)).
 
-%% Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
-%% facts or attributes when an unchanged instruction can be forwarded verbatim.
+%% Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
-    Fields = al_cdr(Ins),
-    OpArgs = al_cdr(Fields),
-    ArgMeta = al_cdr(OpArgs),
-    Meta = al_cdr(ArgMeta),
-    Op0 = al_car(OpArgs),
+    Dsts = xa_air_inst_dsts(Ins),
+    Op0 = xa_air_inst_op(Ins),
     Op = case is_list(Op0) of
         true -> Op0;
         false -> al_str(Op0)
     end,
-    Dsts = al_car(Fields),
-    Src = al_car(al_cdr(Meta)),
+    Src = xa_air_inst_src(Ins),
     St0 = xa_air_h2l_st_set_src(St, Src),
     Action = xa_air_h2l_vs_action(Dsts, xa_air_h2l_st_vs(St0)),
     case (Action =:= skip) of
@@ -2658,7 +2653,7 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                 nil,
                 St0
             );
-            false -> OrigArgs = al_car(ArgMeta),
+            false -> OrigArgs = xa_air_inst_args(Ins),
             Subst = xa_air_h2l_st_subst(St0),
             Args = case ((OrigArgs =:= nil orelse OrigArgs =:= []) orelse (al_len(Subst) =:= 0)) of
                 true -> OrigArgs;
@@ -2667,16 +2662,16 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
             case (Op =:= "h.const") of
                 true -> xa_air_h2l_f64_const_raw(Dsts, Args, xa_air_h2l_emit_inst(Ins, St0));
                 false -> case ((Op =:= "call") andalso
-                    (not al_null(xa_air_h2l_getor_callee(Args, Dsts, al_nth(2, Meta), Valtbl, Blocks, St0)))) of
+                    (not al_null(xa_air_h2l_getor_callee(Args, Dsts, xa_air_inst_attrs(Ins), Valtbl, Blocks, St0)))) of
                     true -> xa_air_h2l_lower_get_or(
-                        xa_air_h2l_getor_callee(Args, Dsts, al_nth(2, Meta), Valtbl, Blocks, St0),
+                        xa_air_h2l_getor_callee(Args, Dsts, xa_air_inst_attrs(Ins), Valtbl, Blocks, St0),
                         Dsts,
                         Args,
-                        al_nth(2, Meta),
+                        xa_air_inst_attrs(Ins),
                         St0
                     );
                     false -> case (al_truthy(string_eq_at(Op, 0, "l.")) orelse (Op =:= "call") orelse (Op =:= "call.clo")) of
-                        true -> A0 = al_nth(2, Meta),
+                        true -> A0 = xa_air_inst_attrs(Ins),
                         A1 = case ((Op =:= "call") andalso (not al_null(xa_air_v_get_attr(A0, "bmask")))) of
                             true -> xa_air_h2l_drop_attr(A0, "bmask");
                             false -> A0
@@ -2684,7 +2679,7 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                         xa_air_h2l_emit_inst(
                             case ((Args =:= OrigArgs) andalso (A1 =:= A0)) of
                                 true -> Ins;
-                                false -> xa_air_mk_inst(Dsts, Op0, Args, al_car(Meta), Src, A1)
+                                false -> xa_air_mk_inst(Dsts, Op0, Args, xa_air_inst_facts(Ins), Src, A1)
                             end,
                             St0
                         );
@@ -2695,9 +2690,9 @@ xa_air_h2l_inst(Ins, Valtbl, Blocks, St) ->
                             Dsts,
                             OrigArgs,
                             Args,
-                            al_car(Meta),
+                            xa_air_inst_facts(Ins),
                             Src,
-                            al_nth(2, Meta),
+                            xa_air_inst_attrs(Ins),
                             Subst,
                             Valtbl,
                             Blocks,

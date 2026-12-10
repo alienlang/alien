@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 277 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -386,6 +386,11 @@ template <typename T> inline bool al_is_f64(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_f64(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -581,7 +586,7 @@ using XaAirRaCmp = std::function<bool(A, A)>;
 [[nodiscard]] AlVal xa_air_ra_norm_rep(auto ty);
 [[nodiscard]] AlVal xa_air_ra_norm_rep_slow(auto ty);
 [[nodiscard]] AlVal xa_air_ra_bridge_vregs_scan(auto vars, auto valtbl, auto vid, auto ok, auto reps, auto acc);
-[[nodiscard]] AlVal xa_air_ra_bridge_vmap_loop(auto vars, auto vid, auto vmap);
+[[nodiscard]] AlMap xa_air_ra_bridge_vmap_loop(auto vars, auto vid, AlMap vmap);
 [[nodiscard]] AlVal xa_air_ra_rpo_order_cv(auto mfn, auto cold_v);
 [[nodiscard]] AlVal xa_air_ra_xc_inst_defs(auto insts, auto i, auto n, auto d);
 [[nodiscard]] AlVal xa_air_ra_xc_insts_out_p(auto insts, auto i, auto n, auto dv);
@@ -2192,7 +2197,7 @@ template <typename A = AlVal>
 [[nodiscard]] AlVal xa_air_ra_bridge_vregs_v(auto vars, auto valtbl) {
   const auto r = xa_air_ra_bridge_vregs_scan(vars, valtbl, int64_t{0}, true, nullptr, nullptr);
   return al_list(
-    al_if((al_truthy(al_at_c<0>(r)) && (!al_is_null(valtbl)) && (al_len(valtbl) == al_at_c<1>(r))), [&]() { return valtbl; }, [&]() { return xa_air_ra_bridge_vmap_loop(vars, int64_t{0}, AlMap{}); }),
+    al_if((al_truthy(al_at_c<0>(r)) && (!al_is_null(valtbl)) && (al_len(valtbl) == al_at_c<1>(r))), [&]() { return valtbl; }, [&]() { return xa_air_ra_bridge_vmap_loop(vars, int64_t{0}, {}); }),
     xa_air_list_to_vec(al_reverse(al_at_c<2>(r))),
     xa_air_list_to_vec(al_reverse(al_at_c<3>(r)))
   );
@@ -2220,7 +2225,8 @@ template <typename A = AlVal>
 }
 
 /// Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
-[[nodiscard]] AlVal xa_air_ra_bridge_vmap_loop(auto vars, auto vid, auto vmap) {
+// !unique: vmap: !map, -> !map
+[[nodiscard]] AlMap xa_air_ra_bridge_vmap_loop(auto vars, auto vid, AlMap vmap) {
   if (al_is_null(vars)) {
     return vmap;
   } else {
@@ -2253,7 +2259,8 @@ template <typename A = AlVal>
 }
 
 /// Maps every AIR block label name to its dense integer block ID.
-[[nodiscard]] AlVal xa_air_ra_bridge_blk_map_loop(auto blocks, auto i, auto n, auto bmap) {
+// !unique: bmap: !map, -> !map
+[[nodiscard]] AlMap xa_air_ra_bridge_blk_map_loop(auto blocks, auto i, auto n, AlMap bmap) {
   if (i >= n) {
     return bmap;
   } else {
@@ -3279,7 +3286,7 @@ template <typename A = AlVal>
   const auto vmap = al_nth(int64_t{0}, vr);
   const auto vrep_m = al_nth(int64_t{1}, vr);
   const auto vregs = al_nth(int64_t{2}, vr);
-  const auto bmap = xa_air_ra_bridge_blk_map_loop(blocks, int64_t{0}, nblks, AlMap{});
+  const auto bmap = xa_air_ra_bridge_blk_map_loop(blocks, int64_t{0}, nblks, {});
   const auto bpvids = xa_air_ra_bridge_blk_param_vids_loop(blocks, int64_t{0}, nblks, vmap, nullptr);
   const auto abn_edges_m = [&]() -> AlVal {
     if ((nblks == int64_t{0}) ||
@@ -4533,80 +4540,78 @@ template <typename A = AlVal>
   if ((n < int64_t{2}) || (!al_truthy(xa_air_ra_tgt_cold_calls_p(target)))) {
     return air_fn;
   } else {
-    const auto bi = xa_air_ra_xc_blocks(
-      blocks,
-      int64_t{0},
-      n,
-      xa_air_ra_bridge_blk_map_loop(blocks, int64_t{0}, n, AlMap{}),
-      nullptr,
-      nullptr,
-      nullptr
-    );
-    const auto pd = al_if(al_truthy(al_at_c<2>(bi)), [&]() { return nullptr; }, [&]() { return xa_air_ra_xc_preds(al_at_c<0>(bi), int64_t{0}, n, AlMap{}, AlMap{}); });
-    const auto done = [&]() -> AlVal {
-      if (al_is_null(pd)) {
-        return nullptr;
-      } else {
-        return xa_air_ra_xc_peel(
-          xa_air_ra_xc_pick(al_tail(pd), nullptr, true, int64_t{0}, n, nullptr),
-          al_head(pd),
-          al_tail(pd),
-          AlMap{}
-        );
-      }
-    }();
-    const auto cands = [&]() -> AlVal {
-      if (al_is_null(done) || (al_len(done) == n)) {
-        return al_cons(AlMap{}, int64_t{0});
-      } else {
-        return xa_air_ra_xc_cands(
-          blocks,
-          int64_t{0},
-          n,
-          al_at_c<1>(bi),
-          done,
-          xa_air_ra_xc_reach(
-            xa_air_ra_xc_pick(nullptr, done, nullptr, int64_t{0}, n, nullptr),
-            al_at_c<0>(bi),
-            AlMap{}
-          ),
-          xa_air_ra_xc_bypass(al_at_c<0>(bi), al_head(pd), n, done),
-          AlMap{},
-          int64_t{0}
-        );
-      }
-    }();
-    const auto mk = [&]() -> AlVal {
-      if (al_len(al_head(cands)) == int64_t{0}) {
-        return cands;
-      } else {
-        return xa_air_ra_xc_gainers(
-          al_map_keys(al_head(cands)),
-          blocks,
-          al_at_c<0>(bi),
-          done,
-          al_cons(xa_air_ra_xc_region_defs(blocks, int64_t{0}, n, done, AlMap{}), xa_air_fn_valtbl(air_fn)),
-          xa_air_list_to_vec(al_at_c<1>(bi)),
-          AlMap{},
-          int64_t{0}
-        );
-      }
-    }();
-    if ((al_len(al_head(mk)) == int64_t{0}) || (al_tail(mk) > int64_t{2})) {
+    const auto bi0 = xa_air_fn_blkidx(air_fn);
+    const auto bmap = al_if((al_is_map(bi0) && (al_len(bi0) == n)), [&]() { return bi0; }, [&]() { return xa_air_ra_bridge_blk_map_loop(blocks, int64_t{0}, n, {}); });
+    if (!(al_truthy(xa_air_opt_licm_has_retreat_p(blocks, int64_t{0}, n, bmap)))) {
       return air_fn;
     } else {
-      return xa_air_mk_fn(
-        xa_air_fn_name(air_fn),
-        xa_air_fn_params(air_fn),
-        xa_air_fn_rets(air_fn),
-        xa_air_fn_effects(air_fn),
-        xa_air_fn_caps(air_fn),
-        xa_air_ra_xc_mark(blocks, int64_t{0}, n, al_head(mk), nullptr),
-        xa_air_fn_valtbl(air_fn),
-        xa_air_fn_valord(air_fn),
-        xa_air_fn_blkidx(air_fn),
-        xa_air_fn_attrs(air_fn)
-      );
+      const auto bi = xa_air_ra_xc_blocks(blocks, int64_t{0}, n, bmap, nullptr, nullptr, nullptr);
+      const auto pd = al_if(al_truthy(al_at_c<2>(bi)), [&]() { return nullptr; }, [&]() { return xa_air_ra_xc_preds(al_at_c<0>(bi), int64_t{0}, n, AlMap{}, AlMap{}); });
+      const auto done = [&]() -> AlVal {
+        if (al_is_null(pd)) {
+          return nullptr;
+        } else {
+          return xa_air_ra_xc_peel(
+            xa_air_ra_xc_pick(al_tail(pd), nullptr, true, int64_t{0}, n, nullptr),
+            al_head(pd),
+            al_tail(pd),
+            AlMap{}
+          );
+        }
+      }();
+      const auto cands = [&]() -> AlVal {
+        if (al_is_null(done) || (al_len(done) == n)) {
+          return al_cons(AlMap{}, int64_t{0});
+        } else {
+          return xa_air_ra_xc_cands(
+            blocks,
+            int64_t{0},
+            n,
+            al_at_c<1>(bi),
+            done,
+            xa_air_ra_xc_reach(
+              xa_air_ra_xc_pick(nullptr, done, nullptr, int64_t{0}, n, nullptr),
+              al_at_c<0>(bi),
+              AlMap{}
+            ),
+            xa_air_ra_xc_bypass(al_at_c<0>(bi), al_head(pd), n, done),
+            AlMap{},
+            int64_t{0}
+          );
+        }
+      }();
+      const auto mk = [&]() -> AlVal {
+        if (al_len(al_head(cands)) == int64_t{0}) {
+          return cands;
+        } else {
+          return xa_air_ra_xc_gainers(
+            al_map_keys(al_head(cands)),
+            blocks,
+            al_at_c<0>(bi),
+            done,
+            al_cons(xa_air_ra_xc_region_defs(blocks, int64_t{0}, n, done, AlMap{}), xa_air_fn_valtbl(air_fn)),
+            xa_air_list_to_vec(al_at_c<1>(bi)),
+            AlMap{},
+            int64_t{0}
+          );
+        }
+      }();
+      if ((al_len(al_head(mk)) == int64_t{0}) || (al_tail(mk) > int64_t{2})) {
+        return air_fn;
+      } else {
+        return xa_air_mk_fn(
+          xa_air_fn_name(air_fn),
+          xa_air_fn_params(air_fn),
+          xa_air_fn_rets(air_fn),
+          xa_air_fn_effects(air_fn),
+          xa_air_fn_caps(air_fn),
+          xa_air_ra_xc_mark(blocks, int64_t{0}, n, al_head(mk), nullptr),
+          xa_air_fn_valtbl(air_fn),
+          xa_air_fn_valord(air_fn),
+          xa_air_fn_blkidx(air_fn),
+          xa_air_fn_attrs(air_fn)
+        );
+      }
     }
   }
 }
@@ -5050,9 +5055,9 @@ template <typename A = AlVal>
 /// register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
 /// are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
 /// saves; -1 when no candidate is free.
-[[nodiscard]] AlVal xa_air_ra_lx_pick_free_cs(auto cands, auto active, auto rs, auto s, auto cm, auto cx, auto st, auto vid) {
+/// Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
+[[nodiscard]] AlVal xa_air_ra_lx_pick_free_cs_u(auto cands, auto active, auto rs, auto s, auto cm, auto cx, int64_t used, auto vid) {
   const auto r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, al_at_c<11>(cx), vid);
-  const auto used = al_at_c<4>(st);
   const auto bit = al_if((r < int64_t{0}), [&]() { return int64_t{0}; }, [&]() { return al_shl(int64_t{1}, r); });
   if ((bit == int64_t{0}) ||
     (!((al_at_c<10>(cx) & bit) == int64_t{0})) ||
@@ -5074,6 +5079,10 @@ template <typename A = AlVal>
       return r;
     }
   }
+}
+
+[[nodiscard]] AlVal xa_air_ra_lx_pick_free_cs(auto cands, auto active, auto rs, auto s, auto cm, auto cx, auto st, auto vid) {
+  return xa_air_ra_lx_pick_free_cs_u(cands, active, rs, s, cm, cx, al_at_c<4>(st), vid);
 }
 
 /// True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one

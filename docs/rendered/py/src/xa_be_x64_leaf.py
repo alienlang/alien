@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2397,6 +2397,34 @@ def xa_be_x64_simd_flt_lane_binop(opc, ety, d_a, d_b, tx, t2, st):
     __th_4 = xa_be_x64_emit([opc, tx, t2], __th_3)
     return xa_be_x64_emit([(115 if al_truthy(f32_p) else 96), 5, d_a, tx], __th_4)
 
+# Zero-alloc pre-check: true iff `insts[i..n)` contains any `v.load` or `v.store` instruction.
+# local
+def xa_be_x64_vsf_insts_vmem_p(insts: list[Any], i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        op0 = xa_air_inst_op(al_vec_ref(insts, i))
+        op = (op0 if stringp(op0) else str(op0))
+        if ((al_len(op) >= 6) and
+            al_num_eq(al_at(op, 0), 118) and
+            (al_equal(op, "v.load") or al_equal(op, "v.store"))):
+            return True
+        else:
+            return xa_be_x64_vsf_insts_vmem_p(insts, al_wrap((i + 1)), n)
+
+# Zero-alloc pre-check across `blocks[b..nb)`: skips use-count map and pick passes on non-SIMD functions.
+# local
+def xa_be_x64_vsf_has_vmem_p(blocks: list[Any], b: int, nb: int) -> bool:
+    if (b >= nb):
+        return None
+    elif al_truthy((
+        lambda is_:
+            xa_be_x64_vsf_insts_vmem_p(is_, 0, al_len(is_))
+    )(xa_air_blk_insts(al_vec_ref(blocks, b)))):
+        return True
+    else:
+        return xa_be_x64_vsf_has_vmem_p(blocks, al_wrap((b + 1)), nb)
+
 # Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
 # v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
 # `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
@@ -2405,15 +2433,14 @@ def xa_be_x64_simd_flt_lane_binop(opc, ety, d_a, d_b, tx, t2, st):
 def xa_be_x64_vsib_fold_fn(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = xa_air_v_nblks(blocks)
-    nbs = (
-        None
-        if al_num_eq(nb, 0)
-        else xa_be_x64_vsf_blks(blocks, 0, nb, xa_air_fn_valtbl(fn), xa_be_x64_count_fn_uses(blocks, nb, None, 0), None, None)
-    )
-    if (nbs is None):
+    if (al_num_eq(nb, 0) or (not al_truthy(xa_be_x64_vsf_has_vmem_p(blocks, 0, nb)))):
         return fn
     else:
-        return xa_air_opt_rebuild_fn_bi(fn, nbs, xa_air_fn_blkidx(fn))
+        nbs = xa_be_x64_vsf_blks(blocks, 0, nb, xa_air_fn_valtbl(fn), xa_be_x64_count_fn_uses(blocks, nb, None, 0), None, None)
+        if (nbs is None):
+            return fn
+        else:
+            return xa_air_opt_rebuild_fn_bi(fn, nbs, xa_air_fn_blkidx(fn))
 
 # Blocks `blocks[b..)` with their vector addresses folded onto `acc`; nil when no block changed.
 def xa_be_x64_vsf_blks(blocks, b, nb, valtbl, ucm, acc, chg):
@@ -4226,47 +4253,145 @@ def xa_be_x64_fpx_user_table():
     else:
         return p
 
+# Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
+# local
+def xa_be_x64_fpx_args_priv_p(args, rem) -> bool:
+    if (not pairp(args)):
+        if (rem is None):
+            return None
+        else:
+            return xa_be_x64_fpx_args_priv_p(head(rem), tail(rem))
+    else:
+        o = head(args)
+        tag = (head(o) if pairp(o) else None)
+        if (al_eq(tag, sym("imm-sym")) or al_eq(tag, sym("imm-data"))):
+            nm = xa_air_v_op_arg1(o)
+            if al_truthy(xa_be_x64_fpx_private_label_p((nm if stringp(nm) else str(nm)))):
+                return True
+            else:
+                return xa_be_x64_fpx_args_priv_p(tail(args), rem)
+        elif al_eq(tag, sym("blk-ref")):
+            a2 = xa_air_v_op_arg2(o)
+            if pairp(a2):
+                return xa_be_x64_fpx_args_priv_p(a2, (cons(tail(args), rem) if pairp(tail(args)) else rem))
+            else:
+                return xa_be_x64_fpx_args_priv_p(tail(args), rem)
+        elif al_eq(tag, sym("sw-arm")):
+            br = xa_air_v_op_arg2(o)
+            a2 = (xa_air_v_op_arg2(br) if (pairp(br) and al_eq(head(br), sym("blk-ref"))) else None)
+            if pairp(a2):
+                return xa_be_x64_fpx_args_priv_p(a2, (cons(tail(args), rem) if pairp(tail(args)) else rem))
+            else:
+                return xa_be_x64_fpx_args_priv_p(tail(args), rem)
+        else:
+            return xa_be_x64_fpx_args_priv_p(tail(args), rem)
+
+# True when `op` can trigger FP feature legalization or cached-flag folding.
+# local
+def xa_be_x64_fpx_op_interesting_p(op0):
+    op = (op0 if stringp(op0) else str(op0))
+    return (
+        (
+            lambda c0, c2:
+                (
+                    (
+                        al_bool(al_num_eq(c0, 118)) and
+                        (
+                            al_bool(al_num_eq(c2, 102)) and
+                            (al_equal(op, "v.fma") or (al_equal(op, "v.f16.widen") or al_equal(op, "v.f16.narrow")))
+                        )
+                    ) or
+                    (
+                        al_bool(al_num_eq(c0, 108)) and
+                        (
+                            (
+                                al_bool(al_num_eq(c2, 102)) and
+                                (
+                                    al_equal(op, "l.fma") or
+                                    (al_equal(op, "l.fmsub") or (al_equal(op, "l.f16.widen") or al_equal(op, "l.f16.narrow")))
+                                )
+                            ) or
+                            (
+                                (al_bool(al_num_eq(c2, 99)) and al_equal(op, "l.cpu.has")) or
+                                (al_bool(al_num_eq(c2, 115)) and al_equal(op, "l.sym.addr"))
+                            )
+                        )
+                    )
+                )
+        )(al_at(op, 0), al_at(op, 2))
+        if (al_len(op) >= 5)
+        else None
+    )
+
+# One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
+# local
+def xa_be_x64_fpx_user_needs_p(bs, b: int, nb: int, is_, i: int, ni: int) -> bool:
+    if (i < ni):
+        in_ = al_vec_ref(is_, i)
+        op = xa_air_inst_op(in_)
+        if (al_truthy(xa_be_x64_fpx_op_interesting_p(op)) or
+            al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_inst_args(in_), None))):
+            return True
+        else:
+            return xa_be_x64_fpx_user_needs_p(bs, b, nb, is_, al_wrap((i + 1)), ni)
+    elif (b >= nb):
+        return None
+    else:
+        blk = al_vec_ref(bs, b)
+        tm = xa_air_blk_term(blk)
+        if ((not (tm is None)) and al_truthy(xa_be_x64_fpx_args_priv_p(xa_air_term_args(tm), None))):
+            return True
+        else:
+            nis = xa_air_blk_insts(blk)
+            return xa_be_x64_fpx_user_needs_p(bs, al_wrap((b + 1)), nb, nis, 0, al_len(nis))
+
 # Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
 def xa_be_x64_legalize_fpx(orig, p, runtime):
-    fn = xa_be_x64_fpx_fold(orig)
-    bs = xa_air_fn_blocks(fn)
-    d = xa_be_x64_fpx_defs(bs, 0, 0, None, 0)
-    mask = (tail(d) & 3)
-    r = xa_be_x64_fpx_summary(fn, d, runtime)
-    nm = xa_air_fn_name(fn)
-    fp = (p if (al_truthy(p) or al_truthy(runtime)) else (xa_be_x64_fpx_user_table() if (al_truthy(xa_be_x64_fpx_any_private_p(al_at(r, 1))) or
-        al_truthy(xa_be_x64_fpx_any_private_p(al_at(r, 2)))) else None))
-    own = ((xa_sb_get_val(nm, fp) if al_truthy(fp) else None) if al_truthy(runtime) else None)
-    bad = (xa_be_x64_fpx_member(al_at(r, 2), fp) if al_truthy(fp) else None)
-    need = al_or(al_at(r, 0), lambda: (xa_be_x64_fpx_member(al_at(r, 1), fp) if al_truthy(fp) else None))
-    _check = (
-        raise_err(("unproven x64 FP feature in " + nm))
-        if (al_truthy(bad) or (al_truthy(need) and (not al_truthy(own))))
-        else True
-    )
-    marked = (
-        xa_air_mk_fn(
-            nm,
-            xa_air_fn_params(fn),
-            xa_air_fn_rets(fn),
-            xa_air_fn_effects(fn),
-            xa_air_fn_caps(fn),
-            bs,
-            xa_air_fn_valtbl(fn),
-            xa_air_fn_valord(fn),
-            xa_air_fn_blkidx(fn),
-            cons(["fpre", "avx2-fma"], xa_air_fn_attrs(fn))
-        )
-        if al_truthy(own)
-        else fn
-    )
-    if al_num_eq(mask, 0):
-        return marked
+    bs0 = xa_air_fn_blocks(orig)
+    if ((runtime is None) and
+        (p is None) and
+        (not al_truthy(xa_be_x64_fpx_user_needs_p(bs0, 0, xa_air_v_nblks(bs0), None, 0, 0)))):
+        return orig
     else:
-        return xa_air_opt_rebuild_fn(
-            marked,
-            xa_be_x64_fpx_rewrite_blocks(bs, 0, fn, ["avx2-fma", "f16c"], 1, None)
+        fn = xa_be_x64_fpx_fold(orig)
+        bs = xa_air_fn_blocks(fn)
+        d = xa_be_x64_fpx_defs(bs, 0, 0, None, 0)
+        mask = (tail(d) & 3)
+        r = xa_be_x64_fpx_summary(fn, d, runtime)
+        nm = xa_air_fn_name(fn)
+        fp = (p if (al_truthy(p) or al_truthy(runtime)) else (xa_be_x64_fpx_user_table() if (al_truthy(xa_be_x64_fpx_any_private_p(al_at(r, 1))) or
+            al_truthy(xa_be_x64_fpx_any_private_p(al_at(r, 2)))) else None))
+        own = ((xa_sb_get_val(nm, fp) if al_truthy(fp) else None) if al_truthy(runtime) else None)
+        bad = (xa_be_x64_fpx_member(al_at(r, 2), fp) if al_truthy(fp) else None)
+        need = al_or(al_at(r, 0), lambda: (xa_be_x64_fpx_member(al_at(r, 1), fp) if al_truthy(fp) else None))
+        _check = (
+            raise_err(("unproven x64 FP feature in " + nm))
+            if (al_truthy(bad) or (al_truthy(need) and (not al_truthy(own))))
+            else True
         )
+        marked = (
+            xa_air_mk_fn(
+                nm,
+                xa_air_fn_params(fn),
+                xa_air_fn_rets(fn),
+                xa_air_fn_effects(fn),
+                xa_air_fn_caps(fn),
+                bs,
+                xa_air_fn_valtbl(fn),
+                xa_air_fn_valord(fn),
+                xa_air_fn_blkidx(fn),
+                cons(["fpre", "avx2-fma"], xa_air_fn_attrs(fn))
+            )
+            if al_truthy(own)
+            else fn
+        )
+        if al_num_eq(mask, 0):
+            return marked
+        else:
+            return xa_air_opt_rebuild_fn(
+                marked,
+                xa_be_x64_fpx_rewrite_blocks(bs, 0, fn, ["avx2-fma", "f16c"], 1, None)
+            )
 
 # Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
 # context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.

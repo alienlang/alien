@@ -3337,7 +3337,7 @@ xa_be_x64_wide_abi_blks(Blks, B, Nb, Valtbl) ->
             Insts = xa_air_blk_insts(Blk),
             Hit = xa_be_x64_wide_abi_insts(Insts, 0, xa_air_v_ninsts(Insts), Valtbl),
             Tm = xa_air_blk_term(Blk),
-            Top = case (is_list(Tm) andalso Tm =/= []) of
+            Top = case (not (Tm =:= nil orelse Tm =:= [])) of
                 true -> al_str(xa_air_term_op(Tm));
                 false -> ""
             end,

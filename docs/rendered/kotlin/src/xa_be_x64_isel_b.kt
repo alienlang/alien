@@ -3248,7 +3248,7 @@ fun xaBeX64WideAbiBlks(blks: Any?, b: Any?, nb: Any?, valtbl: Any?): Any? {
         val insts = xaAirBlkInsts(blk)
         val hit = xaBeX64WideAbiInsts(insts, 0L, xaAirVNinsts(insts), valtbl)
         val tm = xaAirBlkTerm(blk)
-        val top = if (pairp(tm)) xaAirTermOp(tm).toString() else ""
+        val top = if (tm != null) xaAirTermOp(tm).toString() else ""
         when {
             hit != null -> {
                 return hit

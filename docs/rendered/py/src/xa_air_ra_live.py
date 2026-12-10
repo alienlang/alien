@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1178,9 +1178,268 @@ def xa_air_ra_liv_bm_dispatch(w, max_blks, pre_fn, wl_fn, dec_fn):
     st = sym("st#")
     return [sym("let"), [[pre, [pre_fn, sym("blks"), 0, sym("nblks"), None, None, None, None, None]]], [sym("cond"), [[sym("null"), pre], [sym("xa-air-ra-liveness-general"), sym("mfn"), sym("order"), sym("max-iters")]], [[sym("fx>"), sym("nblks"), max_blks], [sym("xa-air-ra-liveness-general-ha"), sym("mfn"), sym("order"), sym("max-iters"), [sym("nth"), 4, pre]]], [True, [sym("let*"), [[front, [sym("reverse"), sym("order")]], [wl, [sym("xa-air-ra-liv-st-wl"), front, sym("nblks")]], [eff, [sym("if"), [sym("and"), [sym("numberp"), sym("max-iters")], [sym("fx>"), sym("max-iters"), 0]], sym("max-iters"), [sym("fx*"), sym("nblks"), 32]]], [res, [wl_fn, [sym("cons"), front, None], wl, 0, 0, sym("blks"), sym("nblks"), [sym("nth"), 0, pre], [sym("nth"), 1, pre], [sym("nth"), 2, pre], [sym("nth"), 3, pre], [sym("xa-air-ra-liv-preds-pv"), sym("blks"), sym("nblks")], [sym("xa-air-ra-liv-st-new"), front, wl, w, sym("nblks")], 0, eff]], [st, [sym("nth"), 0, res]]], [sym("list"), [dec_fn, st, 0, 0, sym("nblks"), None], [dec_fn, st, [sym("fx*"), w, sym("nblks")], 0, sym("nblks"), None], [sym("nth"), 1, res], [sym("nth"), 2, res], [sym("nth"), 4, pre]]]]]]
 
-# Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
-# to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`. A bitmask solver keeps its
-# in-place state vector within 4000 slots (larger vectors leave the nursery, where every in-place update copies).
+# Sets bit `v` in `(nw+1)`-word `!i64-vec` `bv` (slot `nw` marks out-of-range); returns updated `bv`.
+# local
+# !unique: bv: !i64-vec, -> !i64-vec
+def xa_air_ra_bmn_set(bv: list[int], v, nw: int, lim: int) -> list[int]:
+    if ((not numberp(v)) or (v < 0) or (v >= lim)):
+        return i64_vec_set(bv, nw, 1)
+    else:
+        w = al_wrap((v // 60))
+        b = al_wrap((v - al_wrap((w * 60))))
+        return i64_vec_set(bv, w, (al_vec_ref(bv, w) | al_wrap((1 << (b & 63)))))
+
+# Fused single-function `!i64-vec` block use/def scanner (keeps both `uv` and `dv` uniquely owned without borrows).
+# local
+# !unique: uv: !i64-vec, dv: !i64-vec
+def xa_air_ra_liv_bmn_blk_ud(minsts, i: int, n: int, nw: int, lim: int, uops, dops, uv: list[int], dv: list[int], has_a):
+    if pairp(uops):
+        v = head(uops)[1]
+        if ((not numberp(v)) or (v < 0) or (v >= lim)):
+            return xa_air_ra_liv_bmn_blk_ud(minsts, i, n, nw, lim, tail(uops), dops, i64_vec_set(uv, nw, 1), dv, has_a)
+        else:
+            w = al_wrap((v // 60))
+            bit = al_wrap((1 << (al_wrap((v - al_wrap((w * 60)))) & 63)))
+            return xa_air_ra_liv_bmn_blk_ud(minsts, i, n, nw, lim, tail(uops), dops, (
+                i64_vec_set(uv, w, (al_vec_ref(uv, w) | bit))
+                if al_num_eq((al_vec_ref(dv, w) & bit), 0)
+                else uv
+            ), dv, has_a)
+    elif pairp(dops):
+        return xa_air_ra_liv_bmn_blk_ud(minsts, i, n, nw, lim, None, tail(dops), uv, xa_air_ra_bmn_set(dv, head(dops)[1], nw, lim), has_a)
+    elif (i >= n):
+        if (al_num_eq(al_vec_ref(uv, nw), 0) and al_num_eq(al_vec_ref(dv, nw), 0)):
+            return [uv, dv, has_a]
+        else:
+            return None
+    else:
+        mi = al_vec_ref(minsts, i)
+        return xa_air_ra_liv_bmn_blk_ud(minsts, al_wrap((i + 1)), n, nw, lim, mi[1], mi[2], uv, dv, (has_a if al_truthy(has_a) else al_bool((not al_num_eq((mi[4] & 16), 0)))))
+
+# Encodes vreg list `xs` into an `(nw+1)`-word `!i64-vec` (slot `nw` flags OOB).
+# local
+# !unique: bv: !i64-vec, -> !i64-vec
+def xa_air_ra_bmn_from_list(xs, nw: int, lim: int, bv: list[int]) -> list[int]:
+    if (xs is None):
+        return bv
+    else:
+        return xa_air_ra_bmn_from_list(tail(xs), nw, lim, xa_air_ra_bmn_set(bv, head(xs), nw, lim))
+
+# Encodes edge-copy source vreg IDs into `(nw+1)`-word `!i64-vec` `bv` (slot `nw` flags OOB).
+# local
+# !unique: bv: !i64-vec, -> !i64-vec
+def xa_air_ra_liv_bmn_ec_srcs(pairs, nw: int, lim: int, bv: list[int]) -> list[int]:
+    if (pairs is None):
+        return bv
+    else:
+        return xa_air_ra_liv_bmn_ec_srcs(tail(pairs), nw, lim, xa_air_ra_bmn_set(bv, tail(head(pairs)), nw, lim))
+
+# Bitwise-ORs `nw` words of `b` into `!i64-vec` `a`.
+# local
+# !unique: a: !i64-vec, -> !i64-vec
+def xa_air_ra_bmn_or_into(w: int, nw: int, a: list[int], b) -> list[int]:
+    if (w >= nw):
+        return a
+    else:
+        return xa_air_ra_bmn_or_into(al_wrap((w + 1)), nw, i64_vec_set(a, w, (al_vec_ref(a, w) | al_vec_ref(b, w))), b)
+
+# Builds a per-successor assoc list of `nw`-word edge-copy source `i64-vec`s, or nil on out-of-range.
+# local
+def xa_air_ra_liv_bmn_ec_map(ecs, nw: int, lim: int, ec_map):
+    if (ecs is None):
+        if (ec_map is None):
+            return []
+        else:
+            return ec_map
+    else:
+        e = head(ecs)
+        sbid = nth(0, e)
+        srcs: list[int] = xa_air_ra_liv_bmn_ec_srcs(nth(1, e), nw, lim, ([0] * (al_wrap((nw + 1)))))  # !unique
+        if (not al_num_eq(al_vec_ref(srcs, nw), 0)):
+            return None
+        else:
+            prev = (None if vecp(ec_map) else xa_air_ra_alist_get_int(sbid, ec_map))
+            merged = (srcs if (prev is None) else xa_air_ra_bmn_or_into(0, nw, srcs, prev))
+            return xa_air_ra_liv_bmn_ec_map(tail(ecs), nw, lim, xa_air_ra_alist_put_int(sbid, merged, (None if vecp(ec_map) else ec_map), None))
+
+# Precomputes `nw`-word bitmask tables and arena presence across all blocks.
+# local
+def xa_air_ra_liv_bmn_pre(blks, i: int, nblks: int, nw: int, lim: int, use_acc, def_acc, param_acc, ec_acc, has_a):
+    if (i >= nblks):
+        return [
+            xa_air_list_to_vec(reverse(use_acc)),
+            xa_air_list_to_vec(reverse(def_acc)),
+            xa_air_list_to_vec(reverse(param_acc)),
+            xa_air_list_to_vec(reverse(ec_acc)),
+            has_a
+        ]
+    else:
+        blk = al_vec_ref(blks, i)
+        minsts = blk[4]
+        ud = xa_air_ra_liv_bmn_blk_ud(minsts, 0, al_len(minsts), nw, lim, None, None, ([0] * (al_wrap((nw + 1)))), ([0] * (al_wrap((nw + 1)))), has_a)
+        if (ud is None):
+            return None
+        else:
+            p_bm = xa_air_ra_bmn_from_list(blk[3], nw, lim, ([0] * (al_wrap((nw + 1)))))
+            if (not al_num_eq(al_vec_ref(p_bm, nw), 0)):
+                return None
+            else:
+                ec_map = xa_air_ra_liv_bmn_ec_map(blk[6], nw, lim, None)
+                if (ec_map is None):
+                    return None
+                else:
+                    return xa_air_ra_liv_bmn_pre(blks, al_wrap((i + 1)), nblks, nw, lim, cons(nth(0, ud), use_acc), cons(nth(1, ud), def_acc), cons(p_bm, param_acc), cons(ec_map, ec_acc), nth(2, ud))
+
+# Zeros `nw` scratch words starting at `scr` in `!i64-vec` `st`.
+# local
+# !unique: st: !i64-vec, -> !i64-vec
+def xa_air_ra_liv_bmn_zero(j: int, nw: int, scr: int, st: list[int]) -> list[int]:
+    if (j >= nw):
+        return st
+    else:
+        return xa_air_ra_liv_bmn_zero(al_wrap((j + 1)), nw, scr, i64_vec_set(st, al_wrap((scr + j)), 0))
+
+# ORs one successor's `(live-in(s) & ~param(s)) | ec(b->s)` into scratch `[scr, scr + nw)`.
+# local
+# !unique: st: !i64-vec, -> !i64-vec
+def xa_air_ra_liv_bmn_or_succ(j: int, nw: int, sbase: int, scr: int, sp, ec, st: list[int]) -> list[int]:
+    if (j >= nw):
+        return st
+    else:
+        e = (xa_air_ra_bm_andnot(al_vec_ref(st, al_wrap((sbase + j))), al_vec_ref(sp, j)) | (0 if (ec is None) else al_vec_ref(ec, j)))
+        cur = al_vec_ref(st, al_wrap((scr + j)))
+        nv = (cur | e)
+        return xa_air_ra_liv_bmn_or_succ(al_wrap((j + 1)), nw, sbase, scr, sp, ec, (st if al_num_eq(nv, cur) else i64_vec_set(st, al_wrap((scr + j)), nv)))
+
+# Accumulates `nw`-word live-out over successors `succs` into scratch `[scr, scr + nw)`.
+# local
+# !unique: st: !i64-vec, -> !i64-vec
+def xa_air_ra_liv_bmn_out(succs, n: int, nw: int, scr: int, param_vec, ec_map, st: list[int]) -> list[int]:
+    if (succs is None):
+        return st
+    else:
+        s = head(succs)
+        if ((s >= 0) and (s < n)):
+            sp = al_vec_ref(param_vec, s)
+            ec = (None if vecp(ec_map) else xa_air_ra_alist_get_int(s, ec_map))
+            return xa_air_ra_liv_bmn_out(tail(succs), n, nw, scr, param_vec, ec_map, xa_air_ra_liv_bmn_or_succ(0, nw, al_wrap((nw * s)), scr, sp, ec, st))
+        else:
+            return xa_air_ra_liv_bmn_out(tail(succs), n, nw, scr, param_vec, ec_map, st)
+
+# Commits scratch live-out and recomputes live-in for block `bid`, setting `st[scr]` to 1 iff live-in changed.
+# local
+# !unique: st: !i64-vec, -> !i64-vec
+def xa_air_ra_liv_bmn_commit(j: int, nw: int, ib: int, ob: int, scr: int, uv, dv, chg: int, st: list[int]) -> list[int]:
+    if (j >= nw):
+        return i64_vec_set(st, scr, chg)
+    else:
+        no = al_vec_ref(st, al_wrap((scr + j)))
+        ni = (al_vec_ref(uv, j) | xa_air_ra_bm_andnot(no, al_vec_ref(dv, j)))
+        oi = al_vec_ref(st, al_wrap((ib + j)))
+        oo = al_vec_ref(st, al_wrap((ob + j)))
+        st1: list[int] = (st if al_num_eq(no, oo) else i64_vec_set(st, al_wrap((ob + j)), no))  # !unique
+        st2: list[int] = (st1 if al_num_eq(ni, oi) else i64_vec_set(st1, al_wrap((ib + j)), ni))  # !unique
+        return xa_air_ra_liv_bmn_commit(al_wrap((j + 1)), nw, ib, ob, scr, uv, dv, (chg if al_num_eq(ni, oi) else 1), st2)
+
+# General `nw`-word FIFO worklist liveness solver (same termination/truncation contract as 60/120/240-bit solvers).
+# local
+# !unique: st: !i64-vec
+def xa_air_ra_liv_bmn_wl(q, wl, k: int, e: int, cx, st: list[int], iters: int):
+    blks = cx[0]
+    n = cx[1]
+    nw = cx[2]
+    fbase = cx[3]
+    scr = cx[4]
+    pv = cx[9]
+    max_iters = cx[10]
+    if (k < e):
+        b = al_vec_ref(pv, al_wrap((al_wrap((2 * n)) + k)))
+        if (wl >= 0):
+            bit = al_wrap((1 << (b & 63)))
+            if al_num_eq((wl & bit), 0):
+                return xa_air_ra_liv_bmn_wl(xa_air_ra_q_push(b, q), (wl | bit), al_wrap((k + 1)), e, cx, st, iters)
+            else:
+                return xa_air_ra_liv_bmn_wl(q, wl, al_wrap((k + 1)), e, cx, st, iters)
+        elif al_num_eq(al_vec_ref(st, al_wrap((fbase + b))), 0):
+            return xa_air_ra_liv_bmn_wl(xa_air_ra_q_push(b, q), wl, al_wrap((k + 1)), e, cx, i64_vec_set(st, al_wrap((fbase + b)), 1), iters)
+        else:
+            return xa_air_ra_liv_bmn_wl(q, wl, al_wrap((k + 1)), e, cx, st, iters)
+    elif al_truthy(xa_air_ra_q_empty_p(q)):
+        return [st, iters, None]
+    elif ((max_iters > 0) and (iters >= max_iters)):
+        return [st, iters, True]
+    else:
+        pop = xa_air_ra_q_pop(q)
+        bid = head(pop)
+        q1 = tail(pop)
+        st1: list[int] = (i64_vec_set(st, al_wrap((fbase + bid)), 0) if (wl < 0) else st)  # !unique
+        st2: list[int] = xa_air_ra_liv_bmn_out((al_vec_ref(blks, bid))[5], n, nw, scr, cx[7], al_vec_ref(cx[8], bid), xa_air_ra_liv_bmn_zero(0, nw, scr, st1))  # !unique
+        ib = al_wrap((nw * bid))
+        ob = al_wrap((al_wrap((nw * n)) + ib))
+        st3: list[int] = xa_air_ra_liv_bmn_commit(0, nw, ib, ob, scr, al_vec_ref(cx[5], bid), al_vec_ref(cx[6], bid), 0, st2)  # !unique
+        chg = al_vec_ref(st3, scr)
+        wl1 = (wl if (wl < 0) else xa_air_ra_bm_andnot(wl, al_wrap((1 << (bid & 63)))))
+        if al_num_eq(chg, 0):
+            return xa_air_ra_liv_bmn_wl(q1, wl1, 0, 0, cx, st3, al_wrap((iters + 1)))
+        else:
+            return xa_air_ra_liv_bmn_wl(q1, wl1, xa_air_ra_lp_start(pv, bid), al_vec_ref(pv, bid), cx, st3, al_wrap((iters + 1)))
+
+# Decodes `nw` words at `[k, k + nw)` into a reversed ascending integer list.
+# local
+def xa_air_ra_liv_bmn_dec_words(st, k: int, w: int, nw: int, acc):
+    if (w >= nw):
+        return acc
+    else:
+        return xa_air_ra_liv_bmn_dec_words(st, k, al_wrap((w + 1)), nw, xa_air_ra_bm_to_list_rev(al_vec_ref(st, al_wrap((k + w))), al_wrap((60 * w)), acc))
+
+# Decodes `nw`-word sets of blocks `[i, n)` at word base `base` into canonical ascending integer-set lists.
+# local
+def xa_air_ra_liv_bmn_decode(st, base: int, nw: int, i: int, n: int, acc):
+    if (i >= n):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        return xa_air_ra_liv_bmn_decode(st, base, nw, al_wrap((i + 1)), n, cons(
+            reverse(xa_air_ra_liv_bmn_dec_words(st, al_wrap((base + al_wrap((nw * i)))), 0, nw, None)),
+            acc
+        ))
+
+# General `nw`-word bitmask liveness driver for `240 < nv <= 2400` when state size fits within 4000 slots.
+# local
+def xa_air_ra_liveness_bmn(mfn, blks, nblks: int, nw: int, order, max_iters):
+    lim = al_wrap((60 * nw))
+    pre = xa_air_ra_liv_bmn_pre(blks, 0, nblks, nw, lim, None, None, None, None, None)
+    if (pre is None):
+        return xa_air_ra_liveness_general(mfn, order, max_iters)
+    else:
+        front = reverse(order)
+        wl = xa_air_ra_liv_st_wl(front, nblks)
+        eff = (max_iters if (numberp(max_iters) and (max_iters > 0)) else al_wrap((nblks * 32)))
+        fbase = al_wrap((al_wrap((2 * nw)) * nblks))
+        cx = [
+            blks,
+            nblks,
+            nw,
+            fbase,
+            al_wrap((fbase + nblks)),
+            nth(0, pre),
+            nth(1, pre),
+            nth(2, pre),
+            nth(3, pre),
+            xa_air_ra_liv_preds_pv(blks, nblks),
+            eff
+        ]
+        res = xa_air_ra_liv_bmn_wl(cons(front, None), wl, 0, 0, cx, xa_air_ra_liv_st_new(front, wl, nw, nblks), 0)
+        st = nth(0, res)
+        return [
+            xa_air_ra_liv_bmn_decode(st, 0, nw, 0, nblks, None),
+            xa_air_ra_liv_bmn_decode(st, al_wrap((nw * nblks)), nw, 0, nblks, None),
+            nth(1, res),
+            nth(2, res),
+            nth(4, pre)
+        ]
+
+# Top-level liveness entry point dispatching to 60-bit, 120-bit, 240-bit, or general W-word bitmask solvers before
+# falling back to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
 def xa_air_ra_liveness(mfn, order, max_iters):
     blks = mfn[3]
     nblks = al_len(blks)
@@ -1205,6 +1464,16 @@ def xa_air_ra_liveness(mfn, order, max_iters):
         return xa_air_ra_liv_bm_dispatch(2, 799, xa_air_ra_liv_bm2_precompute, xa_air_ra_liv_bm2_wl_loop, xa_air_ra_liv_bm2_decode)
     elif ((nv <= 240) and al_truthy(xa_air_ra_liv_vregs_lim_ok_p(vregs, 0, nv, 240))):
         return xa_air_ra_liv_bm_dispatch(4, 443, xa_air_ra_liv_bm4_precompute, xa_air_ra_liv_bm4_wl_loop, xa_air_ra_liv_bm4_decode)
+    elif ((nv <= 2400) and
+        al_truthy((
+            lambda nw:
+                (
+                    xa_air_ra_liv_vregs_lim_ok_p(vregs, 0, nv, al_wrap((60 * nw)))
+                    if (al_wrap((al_wrap((al_wrap((al_wrap((2 * nw)) * nblks)) + nblks)) + nw)) <= 4000)
+                    else None
+                )
+        )(al_wrap((al_wrap((nv + 59)) // 60))))):
+        return xa_air_ra_liveness_bmn(mfn, blks, nblks, al_wrap((al_wrap((nv + 59)) // 60)), order, max_iters)
     else:
         return xa_air_ra_liveness_general(mfn, order, max_iters)
 

@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -2853,16 +2856,12 @@ export function xaAirLRegInstsVt(insts: unknown, i: unknown, n: unknown, blkId: 
     return [valtbl, valordRev, vid];
   } else {
     const ins = al_vec_ref(insts, i);
-    const ia = (pairp(ins) ? tail(ins) : null);
-    const dsts = (pairp(ia) ? head(ia) : null);
+    const dsts = xaAirInstDsts(ins);
     if ((dsts === null)) {
       return xaAirLRegInstsVt(insts, al_wrap((i + 1n)), n, blkId, valtbl, valordRev, vid);
     } else {
-      const ib = (pairp(ia) ? tail(ia) : null);
-      const op = (pairp(ib) ? head(ib) : null);
-      const ic = (pairp(ib) ? tail(ib) : null);
-      const id = (pairp(ic) ? tail(ic) : null);
-      const facts = (pairp(id) ? head(id) : null);
+      const op = xaAirInstOp(ins);
+      const facts = xaAirInstFacts(ins);
       if ((tail(dsts) === null)) {
         const d = head(dsts);
         const dname = head(d);
@@ -2876,11 +2875,34 @@ export function xaAirLRegInstsVt(insts: unknown, i: unknown, n: unknown, blkId: 
 }
 
 /**
- * Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
- * building `valtbl`, `valord`, and `blkidx`.
+ * Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
+ * `rt_fbip_map_put` and zero per-block helper tuple allocations.
  */
-export function xaAirLBuildBlksLoop(rawBlks: unknown, blkId: unknown, loophdr: unknown, selfTgt: unknown, blkAcc: unknown, valtbl: unknown, valordRev: unknown, vid: unknown, blkidx: unknown): unknown {
-  if ((rawBlks === null)) {
+// local
+/** @unique valtbl: !map, blkidx: !map */
+function xaAirLBuildBlksU(rawBlks: unknown, blkId: bigint, loophdr: unknown, selfTgt: unknown, blkAcc: unknown, bparams: unknown, curB: bigint, insts: unknown, i: bigint, ni: bigint, dsts: unknown, iop: unknown, ifacts: unknown, valtbl: ReadonlyMap<unknown, unknown>, valordRev: unknown, vid: bigint, blkidx: ReadonlyMap<unknown, unknown>): unknown {
+  if (pairp(dsts)) {
+    const d = head(dsts);
+    return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, i, ni, tail(dsts), iop, ifacts, mapPut(valtbl, head(d), [vid, head(tail(d)), ifacts, curB, al_wrap((i - 1n)), iop]), cons(head(d), valordRev), al_wrap((vid + 1n)), blkidx);
+  } else if (pairp(bparams)) {
+    const p = head(bparams);
+    return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, tail(bparams), curB, insts, i, ni, null, null, null, mapPut(valtbl, head(p), [vid, head(tail(p)), nth(2n, p), curB, -1n, "param"]), cons(head(p), valordRev), al_wrap((vid + 1n)), blkidx);
+  } else if ((i < ni)) {
+    const ins = al_vec_ref(insts, i);
+    const ds = xaAirInstDsts(ins);
+    if ((ds === null)) {
+      return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, null, null, null, valtbl, valordRev, vid, blkidx);
+    } else {
+      const op = xaAirInstOp(ins);
+      const facts = xaAirInstFacts(ins);
+      const d0 = head(ds);
+      if ((tail(ds) === null)) {
+        return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, null, null, null, mapPut(valtbl, head(d0), [vid, head(tail(d0)), facts, curB, i, op]), cons(head(d0), valordRev), al_wrap((vid + 1n)), blkidx);
+      } else {
+        return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, curB, insts, al_wrap((i + 1n)), ni, ds, op, facts, valtbl, valordRev, vid, blkidx);
+      }
+    }
+  } else if ((rawBlks === null)) {
     return [reverse(blkAcc), valtbl, reverse(valordRev), blkidx];
   } else {
     const rb = head(rawBlks);
@@ -2889,24 +2911,22 @@ export function xaAirLBuildBlksLoop(rawBlks: unknown, blkId: unknown, loophdr: u
     const r3 = (pairp(r2) ? tail(r2) : null);
     const r4 = (pairp(r3) ? tail(r3) : null);
     const bname = (pairp(rb) ? head(rb) : null);
-    const bparams = (pairp(r1) ? head(r1) : null);
+    const bps = (pairp(r1) ? head(r1) : null);
     const instsVec = xaAirListToVec((pairp(r2) ? head(r2) : null));
     const term = (pairp(r3) ? head(r3) : null);
     const battrs0 = head(r4);
     const battrs = ((al_truthy(loophdr) && al_equal(bname, selfTgt)) ? cons("loop-header", battrs0) : battrs0);
-    const blk = xaAirMkBlk(blkId, bname, bparams, instsVec, term, battrs);
-    const nblkidx = mapPut(blkidx, bname, blkId);
-    const instN = al_len(instsVec);
-    const sti = (
-      (bparams === null)
-        ? xaAirLRegInstsVt(instsVec, 0n, instN, blkId, valtbl, valordRev, vid)
-        : (() => {
-          const stp = xaAirLRegParamsVt(bparams, blkId, valtbl, valordRev, vid);
-          return xaAirLRegInstsVt(instsVec, 0n, instN, blkId, head(stp), head(tail(stp)), nth(2n, stp));
-        })()
-    );
-    return xaAirLBuildBlksLoop(tail(rawBlks), al_wrap((blkId + 1n)), loophdr, selfTgt, cons(blk, blkAcc), nth(0n, sti), nth(1n, sti), nth(2n, sti), nblkidx);
+    const blk = xaAirMkBlk(blkId, bname, bps, instsVec, term, battrs);
+    return xaAirLBuildBlksU(tail(rawBlks), al_wrap((blkId + 1n)), loophdr, selfTgt, cons(blk, blkAcc), bps, blkId, instsVec, 0n, al_len(instsVec), null, null, null, valtbl, valordRev, vid, mapPut(blkidx, bname, blkId));
   }
+}
+
+/**
+ * Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
+ * building `valtbl`, `valord`, and `blkidx`.
+ */
+export function xaAirLBuildBlksLoop(rawBlks: unknown, blkId: unknown, loophdr: unknown, selfTgt: unknown, blkAcc: unknown, valtbl: unknown, valordRev: unknown, vid: unknown, blkidx: unknown): unknown {
+  return xaAirLBuildBlksU(rawBlks, blkId, loophdr, selfTgt, blkAcc, null, blkId, null, 0n, 0n, null, null, null, ((al_len(valtbl) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(valtbl), valtbl, new Map())), valordRev, vid, ((al_len(blkidx) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(blkidx), blkidx, new Map())));
 }
 
 /** Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs. */

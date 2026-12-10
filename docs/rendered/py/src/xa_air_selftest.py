@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+# effects: pmap=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -42,6 +43,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Counts the number of active arena frames currently nested on a LIFO region stack.
@@ -1088,100 +1090,86 @@ def xa_air_v_p1_stores_ptr_p(opstr, args, defd):
         else None
     )
 
-# Abstractly executes Rule P1 across a block, poisoning raw ptrs at safepoints and snapshotting catch edges.
-def xa_air_v_step_p1_insts(insts, i, n, rstk, defd, poisoned, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, errs, handler_states):
+# True iff every block in vector `blks[i..n)` already holds vector-form instructions.
+# local
+def xa_air_v_p1_blks_vec_p(blks, i: int, n: int) -> bool:
     if (i >= n):
-        return [rstk, defd, poisoned, errs, handler_states]
+        return True
+    elif (not vecp(xa_air_blk_insts(al_vec_ref(blks, i)))):
+        return None
     else:
-        inst = xa_air_v_inst_at(insts, i)
-        op = xa_air_inst_op(inst)
-        opstr = str(op)
-        args = xa_air_inst_args(inst)
-        dsts = xa_air_inst_dsts(inst)
-        src = xa_air_inst_src(inst)
-        flags = xa_air_v_op_flags(xa_air_op_info(op))
-        ivars = xa_air_v_inst_vars(inst)
-        e1 = xa_air_v_check_p1_vars(ivars, poisoned, emit_p, fn_name, blk_name, src, errs)
-        sp_p = xa_air_v_is_safepoint_p(inst, fn_map, priv_p)
-        is_call = xa_air_v_any_call_op_p(opstr)
-        callee_known = (
-            (
-                lambda cn:
-                    (xa_sb_has_p(cn, fn_map) if (not (cn is None)) else None)
-            )(xa_air_v_callee_name(args))
-            if (al_equal(opstr, "call") or al_equal(opstr, "call.u"))
-            else None
-        )
-        e2 = (
-            xa_air_v_check_p1_call_ptrs(ivars, defd, emit_p, opstr, fn_name, blk_name, src, e1)
-            if (al_truthy(sp_p) and al_truthy(is_call) and (callee_known is None))
-            else e1
-        )
-        p1 = (
-            (
-                poisoned
-                if ((defd is None) or al_num_eq(al_len(defd), 0))
-                else xa_air_v_poison_all(map_keys(defd), defd, poisoned)
+        return xa_air_v_p1_blks_vec_p(blks, al_wrap((i + 1)), n)
+
+# Normalizes list-form blocks and per-block instruction lists into flat vectors for dense P1 checking.
+# local
+def xa_air_v_p1_norm(src, i: int, n: int, acc) -> list[Any]:
+    if al_truthy((al_bool((i >= n)) if vecp(src) else al_bool((src is None)))):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        blk = (al_vec_ref(src, i) if vecp(src) else head(src))
+        is_ = xa_air_blk_insts(blk)
+        nb = (
+            blk
+            if vecp(is_)
+            else xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                xa_air_list_to_vec(is_),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
             )
-            if al_truthy(sp_p)
-            else poisoned
         )
-        p2 = xa_air_v_set_del_dsts(dsts, p1)
-        defd_base = ({} if al_truthy(sp_p) else defd)
-        d0 = xa_air_v_add_ptr_dsts(dsts, defd_base)
-        d1 = (
-            xa_sb_put(xa_air_v_p1_mem_key(), True, d0)
-            if al_truthy(xa_air_v_p1_stores_ptr_p(opstr, args, defd))
-            else d0
+        return xa_air_v_p1_norm((src if vecp(src) else tail(src)), al_wrap((i + 1)), n, cons(nb, acc))
+
+# Runs Rule P1 verification on `fn` using dense bitsets (normalizing list-form AIR fixtures once if needed).
+def xa_air_v_p1_run(fn, rpo_num, rstack_m, fn_map, priv_p, errs):
+    raw = xa_air_fn_blocks(fn)
+    blocks = ((
+        raw
+        if al_truthy(xa_air_v_p1_blks_vec_p(raw, 0, al_len(raw)))
+        else xa_air_v_p1_norm(raw, 0, al_len(raw), None)
+    ) if vecp(raw) else ([] if (raw is None) else xa_air_v_p1_norm(raw, 0, 0, None)))
+    nb = al_len(blocks)
+    valtbl = xa_air_fn_valtbl(fn)
+    if (nb <= 0):
+        return errs
+    else:
+        c1 = xa_air_v_p1_col_all(
+            xa_air_fn_params(fn),
+            blocks,
+            0,
+            nb,
+            None,
+            None,
+            0,
+            None,
+            0,
+            None,
+            valtbl,
+            {},
+            1,
+            None
         )
-        p3 = (
-            xa_air_v_poison_ptr_dsts(dsts, p2)
-            if (al_truthy(xa_air_v_args_any_in_map_p(args, poisoned)) or
-                (al_truthy(xa_air_v_ptr_mem_load_op_p(opstr)) and
-                    al_truthy(xa_sb_has_p(xa_air_v_p1_mem_key(), poisoned))))
-            else p2
-        )
-        cf = xa_air_v_stack_catch_frame(rstk)
-        is_ce = (al_bool((not al_num_eq((flags & 128), 0))) or al_equal(opstr, "h.catch.enter"))
-        need_hs = (
-            is_ce
-            if al_truthy(is_ce)
-            else ((is_call if (not (nth(1, cf) is None)) else None) if (not (cf is None)) else None)
-        )
-        p3_catch = (
-            (
-                p3
-                if ((d1 is None) or al_num_eq(al_len(d1), 0))
-                else xa_air_v_poison_all(map_keys(d1), d1, p3)
-            )
-            if al_truthy(need_hs)
-            else p3
-        )
-        hs1 = (
-            (lambda hid: cons([[[hid, None, True]], d1, p3_catch], handler_states))(nth(1, cf))
-            if ((not (cf is None)) and (not (nth(1, cf) is None)) and al_truthy(is_call))
-            else handler_states
-        )
-        if al_truthy(is_ce):
-            hes = xa_air_v_inst_handler_edges_args(args, blkidx, None)
-            hid = (head(head(hes)) if pairp(hes) else None)
-            hs2 = cons([hes, d1, p3_catch], hs1)
-            nr = cons([sym("catch"), hid, 0, 0], rstk)
-            return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs2)
-        elif ((not al_num_eq((flags & 256), 0)) or al_equal(opstr, "h.catch.exit")):
-            nr = (
-                tail(rstk)
-                if (pairp(rstk) and pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch")))
-                else rstk
-            )
-            return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
-        elif ((not al_num_eq((flags & 32), 0)) or al_equal(opstr, "h.arena.enter")):
-            return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, cons(sym("arena"), rstk), d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
-        elif ((not al_num_eq((flags & 64), 0)) or al_equal(opstr, "h.arena.exit")):
-            nr = (tail(rstk) if (pairp(rstk) and al_eq(head(rstk), sym("arena"))) else rstk)
-            return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
+        if (not al_truthy(nth(2, c1))):
+            return errs
         else:
-            return xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, rstk, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
+            pmap = nth(0, c1)
+            nbits = nth(1, c1)
+            nw = al_wrap((al_wrap((al_wrap((nbits - 1)) // 58)) + 1))
+            zbs = (0 if al_num_eq(nw, 1) else ([0] * nw))
+            b0d0 = xa_air_v_p1_bs_seed(xa_air_fn_params(fn), valtbl, pmap, zbs, nw)
+            b0d = xa_air_v_p1_bs_seed(xa_air_blk_params(blocks[0]), valtbl, pmap, b0d0, nw)
+            ctx = [pmap, nw, zbs, blocks, xa_air_fn_blkidx(fn), fn_map, priv_p, rstack_m, xa_air_fn_name(fn)]
+            df = xa_air_v_p1_bs_df(
+                [0],
+                ctx,
+                vec_set(xa_air_mk_vec_fill(nb, zbs), 0, b0d),
+                xa_air_mk_vec_fill(nb, zbs),
+                i64_vec_set(([0] * nb), 0, 1),
+                i64_vec_set(([0] * nb), 0, 1)
+            )
+            return xa_air_v_p1_bs_emit(blocks, 0, nb, rpo_num, nth(0, df), nth(1, df), nth(2, df), ctx, errs)
 
 # Transfers live and poisoned ptr status from CFG edge arguments to successor block parameters.
 def xa_air_v_p1_edge_params(arg_ops, params, dout, pout, dacc, pacc):
@@ -1244,43 +1232,6 @@ def xa_air_v_p1_prop_handlers(hstates, blkidx, blocks, din_m, pin_m, wl, in_wl, 
         res = xa_air_v_p1_prop_edges(hedges, nth(1, hs), nth(2, hs), blocks, din_m, pin_m, wl, in_wl, ordered_vars)
         return xa_air_v_p1_prop_handlers(tail(hstates), blkidx, blocks, head(res), nth(1, res), nth(2, res), nth(3, res), ordered_vars)
 
-# Forward fixpoint dataflow computing live and safepoint-poisoned ptr sets across reachable blocks.
-def xa_air_v_p1_df_loop(wl, in_wl, blocks, blkidx, rstack_m, din_m, pin_m, fn_map, priv_p, ordered_vars):
-    if (wl is None):
-        return cons(din_m, pin_m)
-    else:
-        b = head(wl)
-        rem_wl = tail(wl)
-        rem_iwl = xa_air_v_set_del(b, in_wl)
-        rh = xa_sb_get(b, rstack_m)
-        rstk = (None if (rh is None) else tail(rh))
-        blk = xa_air_v_blk_at(blocks, b)
-        insts = xa_air_blk_insts(blk)
-        di = (lambda h: ({} if (h is None) else tail(h)))(xa_sb_get(b, din_m))
-        pi = (lambda h: ({} if (h is None) else tail(h)))(xa_sb_get(b, pin_m))
-        sres = xa_air_v_step_p1_insts(insts, 0, xa_air_v_ninsts(insts), rstk, di, pi, fn_map, priv_p, ordered_vars, blkidx, None, None, None, None, None)
-        orstk = head(sres)
-        dout = nth(1, sres)
-        pout = nth(2, sres)
-        hstates0 = nth(4, sres)
-        term = xa_air_blk_term(blk)
-        cf = xa_air_v_stack_catch_frame(orstk)
-        hstates = (
-            (
-                lambda dkeys:
-                    cons([[[nth(1, cf), None, True]], dout, xa_air_v_poison_all(dkeys, dout, pout)], hstates0)
-            )((None if ((dout is None) or al_num_eq(al_len(dout), 0)) else map_keys(dout)))
-            if ((not (term is None)) and
-                (not (cf is None)) and
-                (not (nth(1, cf) is None)) and
-                al_equal(str(xa_air_term_op(term)), "h.catch-ret"))
-            else hstates0
-        )
-        tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
-        r1 = xa_air_v_p1_prop_edges(tedges, dout, pout, blocks, din_m, pin_m, rem_wl, rem_iwl, ordered_vars)
-        r2 = xa_air_v_p1_prop_handlers(hstates, blkidx, blocks, head(r1), nth(1, r1), nth(2, r1), nth(3, r1), ordered_vars)
-        return xa_air_v_p1_df_loop(nth(2, r2), nth(3, r2), blocks, blkidx, rstack_m, head(r2), nth(1, r2), fn_map, priv_p, ordered_vars)
-
 # Determines whether a tailcall terminator may trigger GC, honoring callee effects and privileged nogc.
 def xa_air_v_tailcall_safepoint_p(term, fn_map, priv_p):
     opstr = str(xa_air_term_op(term))
@@ -1314,45 +1265,6 @@ def xa_air_v_tailcall_safepoint_p(term, fn_map, priv_p):
             return True
     else:
         return None
-
-# Emits final Rule P1 diagnostics for instructions and terminators across all blocks.
-def xa_air_v_p1_emit_blks(blocks, b, nb, rpo_num, rstack_m, din_m, pin_m, blkidx, fn_map, priv_p, ordered_vars, fn_name, errs):
-    if (b >= nb):
-        return errs
-    else:
-        blk = xa_air_v_blk_at(blocks, b)
-        bname = xa_air_blk_name(blk)
-        insts = xa_air_blk_insts(blk)
-        rh = xa_sb_get(b, rstack_m)
-        rstk = (None if (rh is None) else tail(rh))
-        reach = xa_sb_has_p(b, rpo_num)
-        di = ((lambda h: ({} if (h is None) else tail(h)))(xa_sb_get(b, din_m)) if al_truthy(reach) else {})
-        pi = ((lambda h: ({} if (h is None) else tail(h)))(xa_sb_get(b, pin_m)) if al_truthy(reach) else {})
-        sres = xa_air_v_step_p1_insts(insts, 0, xa_air_v_ninsts(insts), rstk, di, pi, fn_map, priv_p, ordered_vars, blkidx, True, fn_name, bname, errs, None)
-        dout = nth(1, sres)
-        pout = nth(2, sres)
-        e1 = nth(3, sres)
-        term = xa_air_blk_term(blk)
-        if (term is None):
-            return xa_air_v_p1_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, din_m, pin_m, blkidx, fn_map, priv_p, ordered_vars, fn_name, e1)
-        else:
-            tvars = xa_air_v_term_vars(term)
-            e2 = xa_air_v_check_p1_vars(tvars, pout, True, fn_name, bname, xa_air_term_src(term), e1)
-            tc_op = str(xa_air_term_op(term))
-            tc_known = (
-                (
-                    lambda cn:
-                        (xa_sb_has_p(cn, fn_map) if (not (cn is None)) else None)
-                )(xa_air_v_callee_name(xa_air_term_args(term)))
-                if (al_equal(tc_op, "tailcall") or al_equal(tc_op, "tailcall.u"))
-                else None
-            )
-            e3 = (
-                xa_air_v_check_p1_call_ptrs(tvars, dout, True, tc_op, fn_name, bname, xa_air_term_src(term), e2)
-                if ((tc_known is None) and al_truthy(xa_air_v_tailcall_safepoint_p(term, fn_map, priv_p)))
-                else e2
-            )
-            return xa_air_v_p1_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, din_m, pin_m, blkidx, fn_map, priv_p, ordered_vars, fn_name, e3)
 
 # Maps a numeric heap header kind byte (8, 16, 24, 32, 48, or default) to its 3-bit runtime pointer tag.
 def xa_air_v_hdr_kind_tag(kind):
@@ -2220,24 +2132,7 @@ def xa_air_v_check_p1_and_alloc_ext(fn, rpo_num, rstack_m, data_map, fn_map, pri
     blkidx = xa_air_fn_blkidx(fn)
     valtbl = xa_air_fn_valtbl(fn)
     fn_name = xa_air_fn_name(fn)
-    e1 = (
-        errs
-        if (do_p1 is None)
-        else (
-            lambda p1_b0_in0:
-                (
-                    lambda p1_b0_in:
-                        (
-                            lambda p1res:
-                                xa_air_v_p1_emit_blks(blocks, 0, nb, rpo_num, rstack_m, head(p1res), tail(p1res), blkidx, fn_map, priv_p, ordered_vars, fn_name, errs)
-                        )(xa_air_v_p1_df_loop([0], xa_sb_put(0, True, {}), blocks, blkidx, rstack_m, xa_sb_put(0, p1_b0_in, {}), xa_sb_put(0, {}, {}), fn_map, priv_p, ordered_vars))
-                )((
-                        xa_air_v_seed_ptr_params(xa_air_blk_params(xa_air_v_blk_at(blocks, 0)), valtbl, p1_b0_in0)
-                        if (nb > 0)
-                        else p1_b0_in0
-                    ))
-        )(xa_air_v_seed_ptr_params(xa_air_fn_params(fn), valtbl, {}))
-    )
+    e1 = (errs if (do_p1 is None) else xa_air_v_p1_run(fn, rpo_num, rstack_m, fn_map, priv_p, errs))
     if (do_alloc is None):
         return e1
     else:
@@ -3432,6 +3327,114 @@ def xa_air_m4a_eff_caps_par_stage(errs):
     else:
         return errs
 
+# Converts vector of AIR instructions `v[i..n)` to cons-list AIR instruction records for list-form verifier tests.
+# local
+def xa_air_m4a_insts_to_list(v, i: int, n: int, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        ins = al_vec_ref(v, i)
+        return xa_air_m4a_insts_to_list(v, al_wrap((i + 1)), n, cons(
+            [
+                sym("air-inst"),
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                xa_air_inst_args(ins),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            ],
+            acc
+        ))
+
+# Rebuilds a parsed AIR module with cons-list blocks, instructions, and terminators to test list-form fixtures.
+# local
+def xa_air_m4a_blks_to_list(blks, i: int, n: int, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        b = al_vec_ref(blks, i)
+        is_ = xa_air_blk_insts(b)
+        tm = xa_air_blk_term(b)
+        ltm = (
+            None
+            if (tm is None)
+            else [
+                sym("air-term"),
+                xa_air_term_op(tm),
+                xa_air_term_args(tm),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            ]
+        )
+        return xa_air_m4a_blks_to_list(blks, al_wrap((i + 1)), n, cons(
+            [
+                sym("air-blk"),
+                xa_air_blk_id(b),
+                xa_air_blk_name(b),
+                xa_air_blk_params(b),
+                xa_air_m4a_insts_to_list(is_, 0, al_len(is_), None),
+                ltm,
+                xa_air_blk_attrs(b)
+            ],
+            acc
+        ))
+
+# local
+def xa_air_m4a_fns_to_list_blks(fns, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        f = head(fns)
+        bs = xa_air_fn_blocks(f)
+        return xa_air_m4a_fns_to_list_blks(tail(fns), cons(
+            xa_air_mk_fn(
+                xa_air_fn_name(f),
+                xa_air_fn_params(f),
+                xa_air_fn_rets(f),
+                xa_air_fn_effects(f),
+                xa_air_fn_caps(f),
+                xa_air_m4a_blks_to_list(bs, 0, al_len(bs), None),
+                xa_air_fn_valtbl(f),
+                xa_air_fn_valord(f),
+                xa_air_fn_blkidx(f),
+                xa_air_fn_attrs(f)
+            ),
+            acc
+        ))
+
+# local
+def xa_air_m4a_mk_list_mod(pr):
+    m = tail(pr)
+    return xa_air_mk_mod(
+        xa_air_mod_name(m),
+        xa_air_mod_data(m),
+        xa_air_m4a_fns_to_list_blks(xa_air_mod_funcs(m), None),
+        xa_air_mod_attrs(m)
+    )
+
+# Unit check for list-form AIR fixtures passed directly to `xa-air-verify-mod-opts` (blocks, instructions, and terms as lists):
+# rejects a raw `ptr` used across a safepoint with Rule P1 without crashing, and accepts a clean list-form module.
+# local
+def xa_air_m4a_list_p1_stage(acc):
+    helper = "(func helper ((x val)) -> (val) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) (ret x)))"
+    sig = "(func f ((x val)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) "
+    pbad = xa_air_parse_str(("(air-module lp1 (attrs privileged) " + helper + " " + sig + "(= (p1 ptr) (l.addr x)) (= (_c val) (call helper x)) (= (w i64) (l.load (type i64) p1 (i 0))) (ret w))))"))
+    pok = xa_air_parse_str(("(air-module lp2 (attrs privileged) " + helper + " " + sig + "(= (p1 ptr) (l.addr x)) (= (w i64) (l.load (type i64) p1 (i 0))) (= (_c val) (call helper x)) (ret w))))"))
+    r_bad = (xa_air_verify_mod_opts(xa_air_m4a_mk_list_mod(pbad), True) if al_truthy(head(pbad)) else None)
+    r_ok = (xa_air_verify_mod_opts(xa_air_m4a_mk_list_mod(pok), True) if al_truthy(head(pok)) else None)
+    e1 = (
+        acc
+        if (pairp(r_bad) and
+            (head(r_bad) is None) and
+            al_truthy(xa_air_m4a_errs_have_p(nth(1, r_bad), "Rule P1 violation: ptr p1 used after a safepoint")))
+        else cons(["list-form-p1-reject", r_bad], acc)
+    )
+    if (pairp(r_ok) and al_truthy(head(r_ok))):
+        return e1
+    else:
+        return cons(["list-form-p1-accept", r_ok], e1)
+
 # End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 # and tail-call return signatures.
 def xa_air_m4a_selftest():
@@ -3454,7 +3457,7 @@ def xa_air_m4a_selftest():
         ["efw", 66560]
     ], None)
     e8 = xa_air_m4a_ow_stage(xa_air_m4a_r1_stage(xa_air_m4a_data_stage(xa_air_m4a_priv_neg_stage(xa_air_m4a_unpriv_stage(xa_air_m4a_priv_stage(e0))))))
-    e9 = xa_air_m4a_eff_caps_par_stage(xa_air_m4a_eff_caps_clo_stage(xa_air_m4a_eff_caps_stage(xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(e8)))))
+    e9 = xa_air_m4a_list_p1_stage(xa_air_m4a_eff_caps_par_stage(xa_air_m4a_eff_caps_clo_stage(xa_air_m4a_eff_caps_stage(xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(e8))))))
     if (e9 is None):
         return [True, "xa-air-m4a-selftest"]
     else:

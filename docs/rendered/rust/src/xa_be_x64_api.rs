@@ -1640,7 +1640,7 @@ fn xa_be_x64_nzc_refs(stk: Val, m: Val) -> Val {
     }
 }
 
-/// Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+/// Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
 // local
 fn xa_be_x64_nzc_all_forms(blks: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
@@ -1648,18 +1648,18 @@ fn xa_be_x64_nzc_all_forms(blks: Val, i: Val, n: Val, acc: Val) -> Val {
     } else {
         let b = xa_air_v_blk_at(blks, i);
         let insts = xa_air_blk_insts(b);
-        let acc1 = xa_be_x64_nzc_insts_forms(insts, 0, xa_air_v_ninsts(insts), cons(xa_air_blk_term(b), acc));
-        xa_be_x64_nzc_all_forms(blks, al_wrap((i + 1)), n, acc1)
+        let tm = xa_air_blk_term(b);
+        xa_be_x64_nzc_all_forms(blks, al_wrap((i + 1)), n, xa_be_x64_nzc_insts_forms(insts, 0, xa_air_v_ninsts(insts), (if tm.is_none() { acc } else { cons(xa_air_term_args(tm), acc) })))
     }
 }
 
-/// Pushes the instructions i..n-1 of one block onto acc.
+/// Pushes the operand lists of instructions i..n-1 of one block onto acc.
 // local
 fn xa_be_x64_nzc_insts_forms(insts: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         acc
     } else {
-        xa_be_x64_nzc_insts_forms(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+        xa_be_x64_nzc_insts_forms(insts, al_wrap((i + 1)), n, cons(xa_air_inst_args(xa_air_v_inst_at(insts, i)), acc))
     }
 }
 
@@ -1818,9 +1818,9 @@ fn xa_be_x64_nzc_scan(insts: Val, i: Val, n: Val, v: Val, k: Val, v_fix_p: Val, 
 // local
 fn xa_be_x64_nzc_blk(blks: Val, i: Val, defs: Val, refs: Val, valtbl: Val, entry: Val, res: Val) -> Val {
     let tm = xa_air_blk_term(xa_air_v_blk_at(blks, i));
-    let targs = (if pairp(tm) { xa_air_term_args(tm) } else { None });
+    let targs = (if (!tm.is_none()) { xa_air_term_args(tm) } else { None });
     let c = (if pairp(targs) { head(targs) } else { None });
-    let cdef = if (pairp(tm) &&
+    let cdef = if ((!tm.is_none()) &&
             (xa_air_term_op(tm).to_string() == "br") &&
             al_eq(xa_air_v_op_tag(c), sym("var")) &&
             defs.contains_key(xa_air_v_op_arg1(c))) {
@@ -2193,7 +2193,8 @@ pub fn xa_be_x64_emit_rmw(e: Val, ctx: Val, st: Val) -> Val {
 }
 
 /// Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
-pub fn xa_be_x64_pred_sets(blks: Val, b: Val, nb: Val, bmap: Val, acc: Val) -> Val {
+// !unique: acc: !map, -> !map
+pub fn xa_be_x64_pred_sets(blks: Val, b: Val, nb: Val, bmap: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (b >= nb) {
         acc
     } else {
@@ -2202,19 +2203,23 @@ pub fn xa_be_x64_pred_sets(blks: Val, b: Val, nb: Val, bmap: Val, acc: Val) -> V
 }
 
 /// Record block `b` as a predecessor of every successor id in `ss`.
-pub fn xa_be_x64_pred_add(b: Val, ss: Val, acc: Val) -> Val {
+// !unique: acc: !map, -> !map
+pub fn xa_be_x64_pred_add(b: Val, ss: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if ss.is_none() {
         acc
     } else {
-        xa_be_x64_pred_add(b, tail(ss), map_put(acc, head(ss), cons(b, (if acc.contains_key(head(ss)) { acc.get(head(ss)) } else { None }))))
+        xa_be_x64_pred_add(b, tail(ss), map_put(acc, head(ss), cons(b, acc.get(head(ss)))))
     }
 }
 
-/// Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
-/// block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
-/// xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+/// Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 pub fn xa_be_x64_ft_align_m(ord: Val, blks: Val, bmap: Val, align_m: Val) -> Val {
-    xa_be_x64_ft_align_loop(ord, None, xa_be_x64_pred_sets(blks, 0, xa_air_v_nblks(blks), bmap, HashMap::new()), align_m)
+    let nb = xa_air_v_nblks(blks);
+    if ((nb <= 1) || (!(al_truthy(&(xa_be_x64_blks_has_lh_p(blks, 1, nb)))))) {
+        align_m
+    } else {
+        xa_be_x64_ft_align_loop(ord, None, xa_be_x64_pred_sets(blks, 0, nb, bmap, HashMap::new()), align_m)
+    }
 }
 
 /// Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.

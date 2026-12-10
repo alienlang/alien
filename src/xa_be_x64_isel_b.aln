@@ -1891,7 +1891,7 @@
            (insts (xa-air-blk-insts blk))
            (hit (xa-be-x64-wide-abi-insts insts 0 (xa-air-v-ninsts insts) valtbl))
            (tm (xa-air-blk-term blk))
-           (top (if (pairp tm) (str (xa-air-term-op tm)) "")))
+           (top (if (not (null tm)) (str (xa-air-term-op tm)) "")))
       (cond
         ((not (null hit)) hit)
         ((and (or (equal top "ret") (xa-air-v-tailcall-op-p top))

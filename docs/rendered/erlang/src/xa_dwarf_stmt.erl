@@ -590,10 +590,11 @@ xa_dws_l_restore(St, Src) ->
 
 %% Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 xa_dws_l_stamp(Ins, D) ->
-    case ((not (is_list(Ins) andalso Ins =/= [])) orelse
-        (not (al_car(Ins) =:= 'air-inst')) orelse
-        al_null(al_at(D, 0)) orelse
-        (not al_null(xa_air_inst_src(Ins)))) of
+    IsInst = case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
+        true -> (al_at(Ins, 0) =:= 'air-inst');
+        false -> ((is_list(Ins) andalso Ins =/= []) andalso (al_car(Ins) =:= 'air-inst'))
+    end,
+    case ((not al_truthy(IsInst)) orelse al_null(al_at(D, 0)) orelse (not al_null(xa_air_inst_src(Ins)))) of
         true -> Ins;
         false ->
             xa_air_mk_inst(
@@ -608,8 +609,11 @@ xa_dws_l_stamp(Ins, D) ->
 
 %% Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 xa_dws_l_stamp_term(Term, D) ->
-    case ((not (is_list(Term) andalso Term =/= [])) orelse
-        (not (al_car(Term) =:= 'air-term')) orelse
+    IsTerm = case (is_tuple(Term) andalso element(1, Term) =:= al_vec) of
+        true -> (al_at(Term, 0) =:= 'air-term');
+        false -> ((is_list(Term) andalso Term =/= []) andalso (al_car(Term) =:= 'air-term'))
+    end,
+    case ((not al_truthy(IsTerm)) orelse
         al_null(al_at(D, 0)) orelse
         (not al_null(xa_air_term_src(Term)))) of
         true -> Term;

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 242 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3345,8 +3345,32 @@ func xaAirOptCi64RepP(ks any, cntM any) any {
 	}
 }
 
+// Zero-alloc pre-check: true when `insts` contains at least 2 non-imm32 `imm-i` operands (needed for intra-block CSE).
+// local
+func xaAirOptCi64Has2P(insts []any, i int64, n int64, seen int64) bool {
+	if (seen >= 2) {
+		return true
+	} else if (i >= n) {
+		return nil
+	} else {
+		args := xaAirInstArgs(alVecRef(insts, i))
+		s1 := func() any { if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) { return alWrap((seen + alWrap((func() any { if alTruthy(xaAirOptCi64BigImmP(alHead(args))) { return 1 }; return 0 }() + func() any { if alTruthy(xaAirOptCi64BigImmP(alHead(alTail(args)))) { return 1 }; return 0 }())))) }; return seen }()
+		return xaAirOptCi64Has2P(insts, alWrap((i + 1)), n, s1)
+	}
+}
+
+// Copies unchanged blocks `0..end-1` in reverse onto `acc` on the first edited block in `xa-air-opt-ci64-blks`.
+// local
+func xaAirOptCi64BlkPfx(blocks []any, i int64, end int64, acc any) any {
+	if (i >= end) {
+		return acc
+	} else {
+		return xaAirOptCi64BlkPfx(blocks, alWrap((i + 1)), end, alCons(alVecRef(blocks, i), acc))
+	}
+}
+
 // Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
-// block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
+// block (xa-air-opt-ci64-runs), skipping map/list allocations on blocks without at least two big immediates.
 // local
 func xaAirOptCi64Blks(blocks []any, b int64, nb int64, valtbl any, id any, acc any, chg any) any {
 	if (b >= nb) {
@@ -3356,7 +3380,7 @@ func xaAirOptCi64Blks(blocks []any, b int64, nb int64, valtbl any, id any, acc a
 		insts := xaAirBlkInsts(blk)
 		ni := alLen(insts)
 		r := func() any {
-			if (ni < 2) {
+			if ((ni < 2) || (!(alTruthy(xaAirOptCi64Has2P(insts, 0, ni, 0))))) {
 				return nil
 			} else {
 				cr := xaAirOptCi64Count(insts, 0, ni, valtbl, map[any]any{}, nil)
@@ -3374,10 +3398,11 @@ func xaAirOptCi64Blks(blocks []any, b int64, nb int64, valtbl any, id any, acc a
 				nb,
 				valtbl,
 				func() any { if (r == nil) { return id }; return nth(1, r) }(),
-				alCons(blk, acc),
+				func() any { if alTruthy(chg) { return alCons(blk, acc) }; return acc }(),
 				chg,
 			)
 		} else {
+			pfx := func() any { if alTruthy(chg) { return acc }; return xaAirOptCi64BlkPfx(blocks, 0, b, nil) }()
 			return xaAirOptCi64Blks(
 				blocks,
 				alWrap((b + 1)),
@@ -3391,7 +3416,7 @@ func xaAirOptCi64Blks(blocks []any, b int64, nb int64, valtbl any, id any, acc a
 					xaAirListToVec(reverse(nth(0, r))),
 					xaAirBlkTerm(blk),
 					xaAirBlkAttrs(blk),
-				), acc),
+				), pfx),
 				true,
 			)
 		}
@@ -4815,7 +4840,7 @@ func xaAirOptKbSpSuccs(fblk any) any {
 	term := nth(3, fblk)
 	return xaAirOptKbSpInstRefs(
 		nth(2, fblk),
-		func() any { if pairp(term) { return xaAirOptKbSpRefs(xaAirTermArgs(term), nil) }; return nil }(),
+		func() any { if (!(term == nil)) { return xaAirOptKbSpRefs(xaAirTermArgs(term), nil) }; return nil }(),
 	)
 }
 

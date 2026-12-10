@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 180 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4362,7 +4362,8 @@ func xaBeX64BuildMirNogc(airFn any, target any, nogcFns any) any {
 	vmap := nth(0, vr)
 	vrepM := nth(1, vr)
 	vregs := nth(2, vr)
-	bmap := xaAirRaBridgeBlkMapLoop(blocks, 0, nblks, map[any]any{})
+	bi0 := xaAirFnBlkidx(airFn)
+	bmap := func() any { if (mapp(bi0) && (alLen(bi0) == nblks)) { return bi0 }; return xaAirRaBridgeBlkMapLoop(blocks, 0, nblks, map[any]any{}) }()
 	bpvids := xaAirRaBridgeBlkParamVidsLoop(blocks, 0, nblks, vmap, nil)
 	allCallerClobs := xaAirRaTgtAllCaller(target)
 	abnEdgesM := func() any {
@@ -4672,15 +4673,31 @@ func xaBeX64FpxFold(fn any) any {
 	}
 }
 
-// Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations.
-func xaBeX64FpxWidth(ins any) any {
-	ty := xaAirVDstType(alHead(xaAirInstDsts(ins)))
-	if (alEqual(xaAirInstOp(ins), "v.fma") &&
-		alTruthy(xaAirVVecTypeP(ty)) &&
-		alTruthy(xaAirVFloatTypeP(nth(1, ty)))) {
-		return alWrap((func() any { if alEqual(alStr(nth(1, ty)), "f32") { return 4 }; return 8 }() * nth(2, ty)))
+// Zero-alloc scan: true iff any non-entry block in `blks[i..n)` has the `"loop-header"` attribute.
+func xaBeX64BlksHasLhP(blks any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		attrs := xaAirBlkAttrs(xaAirVBlkAt(blks, i))
+		return alAnd(pairp(attrs), func() any { return xaAirVHasAttrP(attrs, "loop-header") })
+	}()) {
+		return true
 	} else {
+		return xaBeX64BlksHasLhP(blks, alWrap((i + 1)), n)
+	}
+}
+
+// Classify FP v.fma by result width; check opcode first so non-v.fma instructions skip destination unpacking.
+func xaBeX64FpxWidth(ins any) any {
+	if (!(alEqual(xaAirInstOp(ins), "v.fma"))) {
 		return 0
+	} else {
+		ty := xaAirVDstType(alHead(xaAirInstDsts(ins)))
+		if (alTruthy(xaAirVVecTypeP(ty)) && alTruthy(xaAirVFloatTypeP(nth(1, ty)))) {
+			return alWrap((func() any { if alEqual(alStr(nth(1, ty)), "f32") { return 4 }; return 8 }() * nth(2, ty)))
+		} else {
+			return 0
+		}
 	}
 }
 

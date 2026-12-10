@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -243,40 +243,80 @@ def xa_air_opt_fmap_inter_loop(keys: XaAirOptStrList, m1: dict[Any, Any], m2: di
             common = xa_air_opt_facts_inter_loop(fl1, fl2, None)
             return xa_air_opt_fmap_inter_loop(tail(keys), m1, m2, (acc if (common is None) else xa_air_opt_fmap_put(acc, vn, common)))
 
-# Walk two persistent update logs down to their lowest common ancestor (bounded step cap).
-def xa_air_opt_lca_walk(l1, d1: int, l2, d2: int, k1s: XaAirOptStrList, k2m: XaAirOptStrSet, steps: int) -> list[Any]:
+# Walk two persistent update logs down to their lowest common ancestor (bounded step cap), collecting `l2` keys in a
+# plain list to avoid HAMT allocations on ancestor or tiny-delta joins.
+def xa_air_opt_lca_walk(l1, d1: int, l2, d2: int, k1s: XaAirOptStrList, k2s: XaAirOptStrList, steps: int) -> list[Any]:
     if al_eq(l1, l2):
-        return [True, l1, d1, k1s, k2m]
+        return [True, l1, d1, k1s, k2s]
     elif (steps >= 512):
         return [None, None, 0, None, None]
     elif (d1 > d2):
-        return xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2, d2, cons(l1[0], k1s), k2m, al_wrap((steps + 1)))
+        return xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2, d2, cons(l1[0], k1s), k2s, al_wrap((steps + 1)))
     elif (d2 > d1):
-        return xa_air_opt_lca_walk(l1, d1, l2[2], al_wrap((d2 - 1)), k1s, map_put(k2m, l2[0], True), al_wrap((steps + 1)))
+        return xa_air_opt_lca_walk(l1, d1, l2[2], al_wrap((d2 - 1)), k1s, cons(l2[0], k2s), al_wrap((steps + 1)))
     else:
-        return xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2[2], al_wrap((d2 - 1)), cons(l1[0], k1s), map_put(k2m, l2[0], True), al_wrap((steps + 1)))
+        return xa_air_opt_lca_walk(l1[2], al_wrap((d1 - 1)), l2[2], al_wrap((d2 - 1)), cons(l1[0], k1s), cons(l2[0], k2s), al_wrap((steps + 1)))
+
+# Linear membership test for tiny LCA delta lists (<= 4 keys), avoiding map allocation on common if/else joins.
+# local
+def xa_air_opt_lca_mem_p(k: str, xs) -> bool:
+    if (xs is None):
+        return None
+    elif al_equal(head(xs), k):
+        return True
+    else:
+        return xa_air_opt_lca_mem_p(k, tail(xs))
+
+# Builds a `!map` membership set from `xs` in place when an LCA delta list exceeds the linear scan threshold.
+# local
+# !unique: acc: !map, -> !map
+def xa_air_opt_lca_to_set(xs, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (xs is None):
+        return acc
+    else:
+        return xa_air_opt_lca_to_set(tail(xs), map_put(acc, head(xs), True))
+
+# Returns `k2s` unchanged for <= 4 keys (linear scan), else a `!map` set for O(1) lookup.
+# local
+def xa_air_opt_lca_k2(k2s):
+    t1 = (tail(k2s) if pairp(k2s) else None)
+    t2 = (tail(t1) if pairp(t1) else None)
+    t3 = (tail(t2) if pairp(t2) else None)
+    t4 = (tail(t3) if pairp(t3) else None)
+    if (t4 is None):
+        return k2s
+    else:
+        return xa_air_opt_lca_to_set(k2s, {})
+
+# Membership test against either a tiny delta list or a hash set produced by `xa-air-opt-lca-k2`.
+# local
+def xa_air_opt_lca_has_p(k: str, k2) -> bool:
+    if mapp(k2):
+        return al_bool((k in k2))
+    else:
+        return xa_air_opt_lca_mem_p(k, k2)
 
 # Intersects only the delta keys modified since the LCA of two persistent fact-maps.
-def xa_air_opt_fmap_inter_delta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
+# !unique: seen: !map
+def xa_air_opt_fmap_inter_delta(k1s: XaAirOptStrList, k2, seen: dict[Any, Any], m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
     if (k1s is None):
         return acc
     else:
         vn = head(k1s)
-        if ((not (vn in k2m)) or (vn in seen)):
-            return xa_air_opt_fmap_inter_delta(tail(k1s), k2m, seen, m1, m2, acc)
+        if ((not al_truthy(xa_air_opt_lca_has_p(vn, k2))) or (vn in seen)):
+            return xa_air_opt_fmap_inter_delta(tail(k1s), k2, seen, m1, m2, acc)
         else:
-            nseen = map_put(seen, vn, True)
             fl1 = m1.get(vn)
             fl2 = m2.get(vn)
             if ((fl1 is None) or (fl2 is None)):
-                return xa_air_opt_fmap_inter_delta(tail(k1s), k2m, nseen, m1, m2, acc)
+                return xa_air_opt_fmap_inter_delta(tail(k1s), k2, map_put(seen, vn, True), m1, m2, acc)
             else:
                 common = xa_air_opt_facts_inter_loop(fl1, fl2, None)
                 cur = xa_air_opt_fmap_get(acc, vn)
                 if ((common is None) or al_equal(common, cur)):
-                    return xa_air_opt_fmap_inter_delta(tail(k1s), k2m, nseen, m1, m2, acc)
+                    return xa_air_opt_fmap_inter_delta(tail(k1s), k2, map_put(seen, vn, True), m1, m2, acc)
                 else:
-                    return xa_air_opt_fmap_inter_delta(tail(k1s), k2m, nseen, m1, m2, xa_air_opt_fmap_put(acc, vn, common))
+                    return xa_air_opt_fmap_inter_delta(tail(k1s), k2, map_put(seen, vn, True), m1, m2, xa_air_opt_fmap_put(acc, vn, common))
 
 # Fallback cap only when two maps share no common ancestor within 512 log steps.
 def xa_air_opt_join_limit() -> int:
@@ -297,17 +337,39 @@ def xa_air_opt_fmap_inter(fm1: list[Any], fm2: list[Any]) -> list[Any]:
             if al_eq(m1, m2):
                 return fm1
             else:
-                lca = xa_air_opt_lca_walk(fm1[1], d1, fm2[1], d2, None, {}, 0)
+                lca = xa_air_opt_lca_walk(fm1[1], d1, fm2[1], d2, None, None, 0)
                 if al_truthy(nth(0, lca)):
                     blog = nth(1, lca)
                     bd = nth(2, lca)
                     k1s = nth(3, lca)
-                    k2m = nth(4, lca)
-                    base = (xa_air_opt_fmap_empty() if (blog is None) else [blog[1], blog, bd])
-                    if ((k1s is None) or al_num_eq(al_len(k2m), 0)):
-                        return base
+                    k2s = nth(4, lca)
+                    if ((k1s is None) and al_eq(blog, fm1[1])):
+                        return fm1
+                    elif ((k2s is None) and al_eq(blog, fm2[1])):
+                        return fm2
+                    elif ((k1s is None) or (k2s is None)):
+                        if (blog is None):
+                            return xa_air_opt_fmap_empty()
+                        else:
+                            return [blog[1], blog, bd]
+                    elif (tail(k1s) is None):
+                        k = head(k1s)
+                        base = (xa_air_opt_fmap_empty() if (blog is None) else [blog[1], blog, bd])
+                        if al_truthy(xa_air_opt_lca_mem_p(k, k2s)):
+                            fl1 = m1.get(k)
+                            fl2 = m2.get(k)
+                            if ((fl1 is None) or (fl2 is None)):
+                                return base
+                            else:
+                                common = xa_air_opt_facts_inter_loop(fl1, fl2, None)
+                                if ((common is None) or al_equal(common, xa_air_opt_fmap_get(base, k))):
+                                    return base
+                                else:
+                                    return xa_air_opt_fmap_put(base, k, common)
+                        else:
+                            return base
                     else:
-                        return xa_air_opt_fmap_inter_delta(k1s, k2m, {}, m1, m2, base)
+                        return xa_air_opt_fmap_inter_delta(k1s, xa_air_opt_lca_k2(k2s), {}, m1, m2, (xa_air_opt_fmap_empty() if (blog is None) else [blog[1], blog, bd]))
                 else:
                     n1 = al_len(m1)
                     n2 = al_len(m2)
@@ -344,21 +406,21 @@ def xa_air_opt_pmap_add(pm: list[Any], k: str, v) -> list[Any]:
     return [nm, nlog, al_wrap((pm[2] + 1))]
 
 # Intersects delta keys modified since the LCA of two persistent scalar maps.
-def xa_air_opt_pmap_inter_delta(k1s: XaAirOptStrList, k2m: XaAirOptStrSet, seen: XaAirOptStrSet, m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
+# !unique: seen: !map
+def xa_air_opt_pmap_inter_delta(k1s: XaAirOptStrList, k2, seen: dict[Any, Any], m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
     if (k1s is None):
         return acc
     else:
         k = head(k1s)
-        if ((not (k in k2m)) or (k in seen)):
-            return xa_air_opt_pmap_inter_delta(tail(k1s), k2m, seen, m1, m2, acc)
+        if ((not al_truthy(xa_air_opt_lca_has_p(k, k2))) or (k in seen)):
+            return xa_air_opt_pmap_inter_delta(tail(k1s), k2, seen, m1, m2, acc)
         else:
-            nseen = map_put(seen, k, True)
             h1 = xa_sb_get(k, m1)
             h2 = xa_sb_get(k, m2)
             if ((not (h1 is None)) and (not (h2 is None)) and al_equal(tail(h1), tail(h2))):
-                return xa_air_opt_pmap_inter_delta(tail(k1s), k2m, nseen, m1, m2, xa_air_opt_pmap_put(acc, k, tail(h1)))
+                return xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, True), m1, m2, xa_air_opt_pmap_put(acc, k, tail(h1)))
             else:
-                return xa_air_opt_pmap_inter_delta(tail(k1s), k2m, nseen, m1, m2, acc)
+                return xa_air_opt_pmap_inter_delta(tail(k1s), k2, map_put(seen, k, True), m1, m2, acc)
 
 # Intersects two scalar maps over an explicit key list when LCA fallback triggers.
 def xa_air_opt_pmap_inter_keys(keys: XaAirOptStrList, m1: dict[Any, Any], m2: dict[Any, Any], acc: list[Any]) -> list[Any]:
@@ -388,17 +450,34 @@ def xa_air_opt_pmap_inter(pm1: list[Any], pm2: list[Any]) -> list[Any]:
             if al_eq(m1, m2):
                 return pm1
             else:
-                lca = xa_air_opt_lca_walk(pm1[1], d1, pm2[1], d2, None, {}, 0)
+                lca = xa_air_opt_lca_walk(pm1[1], d1, pm2[1], d2, None, None, 0)
                 if al_truthy(nth(0, lca)):
                     blog = nth(1, lca)
                     bd = nth(2, lca)
                     k1s = nth(3, lca)
-                    k2m = nth(4, lca)
-                    base = (xa_air_opt_pmap_empty() if (blog is None) else [blog[1], blog, bd])
-                    if ((k1s is None) or al_num_eq(al_len(k2m), 0)):
-                        return base
+                    k2s = nth(4, lca)
+                    if ((k1s is None) and al_eq(blog, pm1[1])):
+                        return pm1
+                    elif ((k2s is None) and al_eq(blog, pm2[1])):
+                        return pm2
+                    elif ((k1s is None) or (k2s is None)):
+                        if (blog is None):
+                            return xa_air_opt_pmap_empty()
+                        else:
+                            return [blog[1], blog, bd]
+                    elif (tail(k1s) is None):
+                        k = head(k1s)
+                        base = (xa_air_opt_pmap_empty() if (blog is None) else [blog[1], blog, bd])
+                        if al_truthy(xa_air_opt_lca_mem_p(k, k2s)):
+                            v1 = m1.get(k)
+                            if al_equal(v1, m2.get(k)):
+                                return xa_air_opt_pmap_add(base, k, v1)
+                            else:
+                                return base
+                        else:
+                            return base
                     else:
-                        return xa_air_opt_pmap_inter_delta(k1s, k2m, {}, m1, m2, base)
+                        return xa_air_opt_pmap_inter_delta(k1s, xa_air_opt_lca_k2(k2s), {}, m1, m2, (xa_air_opt_pmap_empty() if (blog is None) else [blog[1], blog, bd]))
                 else:
                     n1 = al_len(m1)
                     n2 = al_len(m2)
@@ -514,12 +593,8 @@ def xa_air_opt_subst_inst(ins, subst):
     if al_num_eq(al_len(subst), 0):
         return ins
     else:
-        ia = (tail(ins) if pairp(ins) else None)
-        ib = (tail(ia) if pairp(ia) else None)
-        ic = (tail(ib) if pairp(ib) else None)
-        args = (head(ic) if pairp(ic) else None)
-        id = (tail(ic) if pairp(ic) else None)
-        facts = (head(id) if pairp(id) else None)
+        args = xa_air_inst_args(ins)
+        facts = xa_air_inst_facts(ins)
         nargs = xa_air_opt_subst_ops_if_changed(args, args, subst)
         nfacts = (
             xa_air_opt_subst_facts(facts, subst, None)
@@ -529,9 +604,7 @@ def xa_air_opt_subst_inst(ins, subst):
         if (al_eq(nargs, args) and al_eq(nfacts, facts)):
             return ins
         else:
-            op = (head(ib) if pairp(ib) else None)
-            ie = (tail(id) if pairp(id) else None)
-            ig = (tail(ie) if pairp(ie) else None)
+            op = xa_air_inst_op(ins)
             kept_args = (
                 cons(head(args), tail(nargs))
                 if ((not al_eq(args, nargs)) and
@@ -541,12 +614,12 @@ def xa_air_opt_subst_inst(ins, subst):
                 else nargs
             )
             return xa_air_mk_inst(
-                (head(ia) if pairp(ia) else None),
+                xa_air_inst_dsts(ins),
                 op,
                 kept_args,
                 nfacts,
-                (head(ie) if pairp(ie) else None),
-                (head(ig) if pairp(ig) else None)
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
             )
 
 # Applies operand substitution to every instruction in a block's instruction vector.
@@ -622,117 +695,86 @@ def xa_air_opt_apply_subst_blks(blocks, b, nb, subst, acc):
         return xa_air_list_to_vec(reverse(acc))
     else:
         blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        insts = (head(bd) if pairp(bd) else None)
-        be = (tail(bd) if pairp(bd) else None)
-        term = (head(be) if pairp(be) else None)
-        bf = (tail(be) if pairp(be) else None)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
         ninsts = xa_air_opt_subst_insts_if_changed(insts, 0, al_len(insts), subst)
         nterm = xa_air_opt_subst_term(term, subst)
-        params = (head(bc) if pairp(bc) else None)
+        params = xa_air_blk_params(blk)
         nparams = xa_air_opt_subst_params(params, subst)
         nblk = (
             blk
             if (al_eq(ninsts, insts) and al_eq(nterm, term) and al_eq(nparams, params))
             else xa_air_mk_blk(
-                (head(ba) if pairp(ba) else None),
-                (head(bb) if pairp(bb) else None),
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
                 nparams,
                 ninsts,
                 nterm,
-                (head(bf) if pairp(bf) else None)
+                xa_air_blk_attrs(blk)
             )
         )
         return xa_air_opt_apply_subst_blks(blocks, al_wrap((b + 1)), nb, subst, cons(nblk, acc))
 
-# Rebuild valtbl, valord, blkidx cleanly from blocks vector
-# Registers a block's SSA parameters into the rebuilt value table and declaration-order list.
-def xa_air_opt_reg_params_vt(params, blk_id, valtbl, valord_rev, vid):
-    if (params is None):
-        return [valtbl, valord_rev, vid]
+# Copies all entries of `src` (key list `ks`) into a fresh unique `!map` `dst`.
+# !unique: dst: !map, -> !map
+def xa_air_copy_to_umap(ks, src, dst: dict[Any, Any]) -> dict[Any, Any]:
+    if (ks is None):
+        return dst
     else:
-        p = head(params)
-        pname = nth(0, p)
-        pty = nth(1, p)
-        pfacts = nth(2, p)
-        return xa_air_opt_reg_params_vt(tail(params), blk_id, map_put(valtbl, pname, [vid, pty, pfacts, blk_id, -1, "param"]), cons(pname, valord_rev), al_wrap((vid + 1)))
+        return xa_air_copy_to_umap(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
 
-# Registers an instruction's destination SSA values into the rebuilt value table with def coordinates.
-def xa_air_opt_reg_dsts_vt(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
-    if (dsts is None):
-        return [valtbl, valord_rev, vid]
-    else:
-        d = head(dsts)
-        dname = nth(0, d)
-        dty = nth(1, d)
-        return xa_air_opt_reg_dsts_vt(tail(dsts), op, facts, blk_id, idx, map_put(valtbl, dname, [vid, dty, facts, blk_id, idx, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
-
-# Scans a block's instruction vector to populate the rebuilt value table and value-order list,
-# inlining the common 0-dst and 1-dst cases to avoid per-instruction helper tuple allocation and walking
-# the air-inst spine once for dsts, op and facts instead of once per accessor call.
+# Unified in-place `!map` builder for `xa-air-opt-rebuild-blks-loop` and `xa-air-opt-rebuild-vt-loop` (`full-p`:
+# renumber blocks + build `blkidx`, else check `bid == b` and return `(valtbl valord)` or `nil`).
 # local
-def xa_air_opt_reg_insts_vt(insts: list[Any], i: int, n: int, blk_id: int, valtbl, valord_rev, vid):
-    if (i >= n):
-        return [valtbl, valord_rev, vid]
-    else:
+# !unique: valtbl: !map, blkidx: !map
+def xa_air_opt_rebuild_u(blocks: list[Any], b: int, nb: int, full_p, blk_acc, bparams, cur_b: int, insts, i: int, ni: int, dsts, iop, ifacts, valtbl: dict[Any, Any], valord_rev, vid: int, blkidx: dict[Any, Any]):
+    if pairp(dsts):
+        d = head(dsts)
+        return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, i, ni, tail(dsts), iop, ifacts, map_put(valtbl, head(d), [vid, head(tail(d)), ifacts, cur_b, al_wrap((i - 1)), iop]), cons(head(d), valord_rev), al_wrap((vid + 1)), blkidx)
+    elif pairp(bparams):
+        p = head(bparams)
+        return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, tail(bparams), cur_b, insts, i, ni, None, None, None, map_put(valtbl, head(p), [vid, head(tail(p)), nth(2, p), cur_b, -1, "param"]), cons(head(p), valord_rev), al_wrap((vid + 1)), blkidx)
+    elif (i < ni):
         ins = al_vec_ref(insts, i)
-        ia = (tail(ins) if pairp(ins) else None)
-        dsts = (head(ia) if pairp(ia) else None)
-        if (dsts is None):
-            return xa_air_opt_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
+        ds = xa_air_inst_dsts(ins)
+        if (ds is None):
+            return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, valtbl, valord_rev, vid, blkidx)
         else:
-            ib = (tail(ia) if pairp(ia) else None)
-            op = (head(ib) if pairp(ib) else None)
-            ic = (tail(ib) if pairp(ib) else None)
-            id = (tail(ic) if pairp(ic) else None)
-            facts = (head(id) if pairp(id) else None)
-            if (tail(dsts) is None):
-                d = head(dsts)
-                dname = nth(0, d)
-                dty = nth(1, d)
-                return xa_air_opt_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, [vid, dty, facts, blk_id, i, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
+            op = xa_air_inst_op(ins)
+            facts = xa_air_inst_facts(ins)
+            d0 = head(ds)
+            if (tail(ds) is None):
+                return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, map_put(valtbl, head(d0), [vid, head(tail(d0)), facts, cur_b, i, op]), cons(head(d0), valord_rev), al_wrap((vid + 1)), blkidx)
             else:
-                st = xa_air_opt_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid)
-                return xa_air_opt_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
+                return xa_air_opt_rebuild_u(blocks, b, nb, full_p, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, ds, op, facts, valtbl, valord_rev, vid, blkidx)
+    elif (b >= nb):
+        if al_truthy(full_p):
+            return [xa_air_list_to_vec(reverse(blk_acc)), valtbl, reverse(valord_rev), blkidx]
+        else:
+            return [valtbl, reverse(valord_rev)]
+    else:
+        blk0 = al_vec_ref(blocks, b)
+        bid = xa_air_blk_id(blk0)
+        if ((not al_truthy(full_p)) and (not al_equal(bid, b))):
+            return None
+        else:
+            bname = xa_air_blk_name(blk0)
+            bps = xa_air_blk_params(blk0)
+            is_ = xa_air_blk_insts(blk0)
+            nblk = (
+                blk0
+                if ((not al_truthy(full_p)) or al_num_eq(bid, b))
+                else xa_air_mk_blk(b, bname, bps, is_, xa_air_blk_term(blk0), xa_air_blk_attrs(blk0))
+            )
+            return xa_air_opt_rebuild_u(blocks, al_wrap((b + 1)), nb, full_p, (cons(nblk, blk_acc) if al_truthy(full_p) else None), bps, b, is_, 0, al_len(is_), None, None, None, valtbl, valord_rev, vid, (map_put(blkidx, bname, b) if al_truthy(full_p) else blkidx))
 
 # Renumbers blocks contiguously from 0 while rebuilding blkidx, valtbl, and valord.
 def xa_air_opt_rebuild_blks_loop(blocks, b, nb, blk_acc, valtbl, valord_rev, vid, blkidx):
-    if (b >= nb):
-        return [xa_air_list_to_vec(reverse(blk_acc)), valtbl, reverse(valord_rev), blkidx]
-    else:
-        blk0 = al_vec_ref(blocks, b)
-        ba = (tail(blk0) if pairp(blk0) else None)
-        bid = (head(ba) if pairp(ba) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bname = (head(bb) if pairp(bb) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bparams = (head(bc) if pairp(bc) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        insts = (head(bd) if pairp(bd) else None)
-        be = (tail(bd) if pairp(bd) else None)
-        nblk = (
-            blk0
-            if al_num_eq(bid, b)
-            else xa_air_mk_blk(
-                b,
-                bname,
-                bparams,
-                insts,
-                (head(be) if pairp(be) else None),
-                (lambda bf: (head(bf) if pairp(bf) else None))((tail(be) if pairp(be) else None))
-            )
-        )
-        nblkidx = map_put(blkidx, bname, b)
-        stp = xa_air_opt_reg_params_vt(bparams, b, valtbl, valord_rev, vid)
-        sti = xa_air_opt_reg_insts_vt(insts, 0, al_len(insts), b, nth(0, stp), nth(1, stp), nth(2, stp))
-        return xa_air_opt_rebuild_blks_loop(blocks, al_wrap((b + 1)), nb, cons(nblk, blk_acc), nth(0, sti), nth(1, sti), nth(2, sti), nblkidx)
+    return xa_air_opt_rebuild_u(blocks, b, nb, True, blk_acc, None, b, None, 0, 0, None, None, None, ({} if al_num_eq(al_len(valtbl), 0) else xa_air_copy_to_umap(map_keys(valtbl), valtbl, {})), valord_rev, vid, ({} if al_num_eq(al_len(blkidx), 0) else xa_air_copy_to_umap(map_keys(blkidx), blkidx, {})))
 
 # Reconstructs an AIR function record with fresh valtbl, valord, and blkidx after IR rewrites.
 def xa_air_opt_rebuild_fn(fn, blocks):
-    bi = xa_air_opt_rebuild_blks_loop(blocks, 0, al_len(blocks), None, {}, None, 0, {})
+    bi = xa_air_opt_rebuild_u(blocks, 0, al_len(blocks), True, None, None, 0, None, 0, 0, None, None, None, {}, None, 0, {})
     return xa_air_mk_fn(
         xa_air_fn_name(fn),
         xa_air_fn_params(fn),
@@ -747,30 +789,14 @@ def xa_air_opt_rebuild_fn(fn, blocks):
     )
 
 # The valtbl and valord walk of xa-air-opt-rebuild-blks-loop for blocks already numbered by position; returns
-# `(valtbl valord)`, or nil as soon as a block's id differs from its index. Walks the air-blk spine once for
-# id, params and insts.
+# `(valtbl valord)`, or nil as soon as a block's id differs from its index.
 def xa_air_opt_rebuild_vt_loop(blocks, b: int, nb: int, valtbl, valord_rev, vid: int):
-    if (b >= nb):
-        return [valtbl, reverse(valord_rev)]
-    else:
-        blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        if (not al_equal((head(ba) if pairp(ba) else None), b)):
-            return None
-        else:
-            bb = (tail(ba) if pairp(ba) else None)
-            bc = (tail(bb) if pairp(bb) else None)
-            bparams = (head(bc) if pairp(bc) else None)
-            bd = (tail(bc) if pairp(bc) else None)
-            insts = (head(bd) if pairp(bd) else None)
-            stp = xa_air_opt_reg_params_vt(bparams, b, valtbl, valord_rev, vid)
-            sti = xa_air_opt_reg_insts_vt(insts, 0, al_len(insts), b, nth(0, stp), nth(1, stp), nth(2, stp))
-            return xa_air_opt_rebuild_vt_loop(blocks, al_wrap((b + 1)), nb, nth(0, sti), nth(1, sti), nth(2, sti))
+    return xa_air_opt_rebuild_u(blocks, b, nb, None, None, None, b, None, 0, 0, None, None, None, ({} if al_num_eq(al_len(valtbl), 0) else xa_air_copy_to_umap(map_keys(valtbl), valtbl, {})), valord_rev, vid, {})
 
 # xa-air-opt-rebuild-fn for blocks whose `blkidx` (name -> index) is already known, as after pruning: rebuilds only
 # valtbl and valord, falling back to the full rebuild when a block id does not match its position.
 def xa_air_opt_rebuild_fn_bi(fn, blocks, blkidx):
-    vr = xa_air_opt_rebuild_vt_loop(blocks, 0, al_len(blocks), {}, None, 0)
+    vr = xa_air_opt_rebuild_u(blocks, 0, al_len(blocks), None, None, None, 0, None, 0, 0, None, None, None, {}, None, 0, {})
     if (vr is None):
         return xa_air_opt_rebuild_fn(fn, blocks)
     else:
@@ -1029,18 +1055,10 @@ def xa_air_opt_efp_merge(ks, cs, ok):
 def xa_air_opt_has_handler_p(blocks, b, nb):
     if (b >= nb):
         return None
+    elif al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "handler")):
+        return True
     else:
-        blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        be = (tail(bd) if pairp(bd) else None)
-        bf = (tail(be) if pairp(be) else None)
-        if al_truthy(xa_air_opt_tags_has_p((head(bf) if pairp(bf) else None), "handler")):
-            return True
-        else:
-            return xa_air_opt_has_handler_p(blocks, al_wrap((b + 1)), nb)
+        return xa_air_opt_has_handler_p(blocks, al_wrap((b + 1)), nb)
 
 # Successor IDs of terminator operands with at most two distinct `blk-ref` targets (the `jump` / `br` shapes),
 # exactly as xa-air-opt-blk-succs-args lists them, without its bookkeeping tuple; 'slow for a `sw-arm` or a third
@@ -1120,7 +1138,8 @@ def xa_air_opt_blk_succs(blk, blkidx):
     return xa_air_opt_blk_succs_opt(blk, blkidx, True)
 
 # Maps each reachable block ID in an RPO list to its 0-based RPO rank using direct map updates.
-def xa_air_opt_build_rpo_num(rpo, idx, m):
+# !unique: m: !map, -> !map
+def xa_air_opt_build_rpo_num(rpo, idx, m: dict[Any, Any]) -> dict[Any, Any]:
     if (rpo is None):
         return m
     else:
@@ -1272,20 +1291,28 @@ def xa_air_opt_blks_cfg_rpo(blocks, blkidx):
     idom = xa_air_v_compute_idom_loop(rpo, preds_m, map_put({}, 0, 0), rpo_num)
     return [cfg, rpo, rpo_num, idom]
 
-# Successor-list vector and predecessor map of blocks `b` down to 0, built like xa-air-v-build-cfg-desc (terminator then
-# handler edges, unique successors in first-seen order, predecessors in ascending block order).
-def xa_air_opt_pri_loop(blocks, b: int, blkidx, succ_acc, preds_m):
+# Successor-list vector and predecessor map of blocks `b` down to 0 using `!map`, skipping catch scans without handlers.
+# !unique: preds_m: !map
+def xa_air_opt_pri_loop(blocks, b: int, blkidx, has_hnd, succ_acc, preds_m: dict[Any, Any]):
     if (b < 0):
         return cons(xa_air_list_to_vec(succ_acc), preds_m)
     else:
         blk = al_vec_ref(blocks, b)
         term = xa_air_blk_term(blk)
         tedges = (None if (term is None) else xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None))
-        insts = xa_air_blk_insts(blk)
-        cres = xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, None)
-        alledges = (tedges if (cres is None) else xa_append_fast(tedges, head(cres)))
+        alledges = (
+            (
+                lambda insts:
+                    (
+                        lambda cres:
+                            (tedges if (cres is None) else xa_append_fast(tedges, head(cres)))
+                    )(xa_air_v_catch_edges_insts(insts, 0, xa_air_v_ninsts(insts), blkidx, None, None))
+            )(xa_air_blk_insts(blk))
+            if al_truthy(has_hnd)
+            else tedges
+        )
         succs = xa_air_v_edges_to_succs(alledges, None)
-        return xa_air_opt_pri_loop(blocks, al_wrap((b - 1)), blkidx, cons(succs, succ_acc), xa_air_v_add_preds(b, succs, preds_m))
+        return xa_air_opt_pri_loop(blocks, al_wrap((b - 1)), blkidx, has_hnd, cons(succs, succ_acc), xa_air_opt_add_preds_u(b, succs, preds_m))
 
 # `(preds-m rpo idom)` of xa-air-opt-blks-cfg-rpo (its `(nth 2 (nth 0 r))`, `(nth 1 r)` and `(nth 3 r)`), without the
 # edge, incoming-edge and handler-target tables, and with a dense RPO walk up to the dense cap.
@@ -1295,10 +1322,11 @@ def xa_air_opt_blks_pri(blocks, blkidx):
         cr = xa_air_opt_blks_cfg_rpo(blocks, blkidx)
         return [nth(2, nth(0, cr)), nth(1, cr), nth(3, cr)]
     else:
-        sp = xa_air_opt_pri_loop(blocks, al_wrap((nb - 1)), blkidx, None, {})
+        has_hnd = xa_air_opt_has_handler_p(blocks, 0, nb)
+        sp = xa_air_opt_pri_loop(blocks, al_wrap((nb - 1)), blkidx, has_hnd, None, {})
         preds_m = tail(sp)
-        rpo = xa_air_opt_rpo_dense(blocks, blkidx, True, head(sp))
-        idom = xa_air_v_compute_idom_loop(rpo, preds_m, map_put({}, 0, 0), xa_air_opt_build_rpo_num(rpo, 0, {}))
+        rpo = xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, head(sp))
+        idom = xa_air_opt_idom_dense(rpo, preds_m, nb, xa_air_opt_rpo_rank(rpo, nb))
         return [preds_m, rpo, idom]
 
 # Returns full CFG, RPO, and immediate-dominator tables for an AIR function.
@@ -1352,32 +1380,18 @@ def xa_air_opt_prune_renum_loop(blocks, b, nb, rpo_num, next_id, blk_acc, blkidx
         return [xa_air_list_to_vec(reverse(blk_acc)), blkidx, id_map]
     elif (al_num_eq(b, 0) or al_truthy(xa_air_opt_rn_has(rpo_num, b))):
         blk0 = al_vec_ref(blocks, b)
-        ba = (tail(blk0) if pairp(blk0) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bname = (head(bb) if pairp(bb) else None)
+        bname = xa_air_blk_name(blk0)
         nblk = (
             blk0
             if al_num_eq(b, next_id)
-            else (
-                lambda bc:
-                    (
-                        lambda bd:
-                            (
-                                lambda be:
-                                    (
-                                        lambda bf:
-                                            xa_air_mk_blk(
-                                                next_id,
-                                                bname,
-                                                (head(bc) if pairp(bc) else None),
-                                                (head(bd) if pairp(bd) else None),
-                                                (head(be) if pairp(be) else None),
-                                                (head(bf) if pairp(bf) else None)
-                                            )
-                                    )((tail(be) if pairp(be) else None))
-                            )((tail(bd) if pairp(bd) else None))
-                    )((tail(bc) if pairp(bc) else None))
-            )((tail(bb) if pairp(bb) else None))
+            else xa_air_mk_blk(
+                next_id,
+                bname,
+                xa_air_blk_params(blk0),
+                xa_air_blk_insts(blk0),
+                xa_air_blk_term(blk0),
+                xa_air_blk_attrs(blk0)
+            )
         )
         return xa_air_opt_prune_renum_loop(blocks, al_wrap((b + 1)), nb, rpo_num, al_wrap((next_id + 1)), cons(nblk, blk_acc), map_put(blkidx, bname, next_id), (None if (id_map is None) else map_put(id_map, b, next_id)))
     else:
@@ -1421,7 +1435,7 @@ def xa_air_opt_prune_unreachable(fn):
 
 # Effect-safe DCE (shared between H and L)
 # Computes an instruction's effects using the descriptor already looked up by the caller.
-def xa_air_opt_inst_eff_with_info(inst: list[Any], info: list[Any]) -> int:
+def xa_air_opt_inst_eff_with_info(inst, info: list[Any]) -> int:
     attrs = xa_air_inst_attrs(inst)
     op_eff = xa_air_v_op_eff(info)
     if (attrs is None):
@@ -1430,7 +1444,7 @@ def xa_air_opt_inst_eff_with_info(inst: list[Any], info: list[Any]) -> int:
         return (op_eff | tail(xa_air_v_attr_eff_mask(attrs, 0, None)))
 
 # Computes base and explicit effects; unknown opcodes conservatively have every effect.
-def xa_air_opt_inst_eff_mask(inst: list[Any]) -> int:
+def xa_air_opt_inst_eff_mask(inst) -> int:
     info = xa_air_op_info(xa_air_inst_op(inst))
     if (info is None):
         return 511
@@ -1530,7 +1544,7 @@ def xa_air_opt_dce_dead_effects_p(inst, single):
 
 # Checks whether an instruction is dead and effect-safe to drop: non-protected, no non-read
 # effects (mask & 510 == 0), at least one destination, and zero remaining destination uses.
-def xa_air_opt_dce_droppable_p(inst: list[Any], uses_m: XaAirOptUseMap) -> bool:
+def xa_air_opt_dce_droppable_p(inst, uses_m: XaAirOptUseMap) -> bool:
     dsts = xa_air_inst_dsts(inst)
     if (dsts is None):
         return None
@@ -1616,13 +1630,8 @@ def xa_air_opt_count_uses_blks(blocks: list[Any], b: int, nb: int, uses_m: XaAir
         return uses_m
     else:
         blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        insts = (head(bd) if pairp(bd) else None)
-        be = (tail(bd) if pairp(bd) else None)
-        term = (head(be) if pairp(be) else None)
+        insts = xa_air_blk_insts(blk)
+        term = xa_air_blk_term(blk)
         u1 = xa_air_opt_count_uses_insts(insts, 0, al_len(insts), uses_m)
         u2 = (u1 if (term is None) else xa_air_opt_count_uses_ops(xa_air_term_args(term), u1))
         return xa_air_opt_count_uses_blks(blocks, al_wrap((b + 1)), nb, u2)
@@ -2164,8 +2173,7 @@ def xa_air_opt_dce_live_sweep(blocks, todo, live: dict[Any, Any], edits, b, inst
     if (i >= 0):
         ins = al_vec_ref(insts, i)
         first = al_eq(dst_tail, sym("start"))
-        ia = (tail(ins) if pairp(ins) else None)
-        dsts = ((head(ia) if pairp(ia) else None) if al_truthy(first) else dst_tail)
+        dsts = (xa_air_inst_dsts(ins) if al_truthy(first) else dst_tail)
         unused = (pairp(dsts) and al_bool((not (head(head(dsts)) in live))))
         if (al_truthy(unused) and pairp(tail(dsts))):
             return xa_air_opt_dce_live_sweep(blocks, todo, live, edits, b, insts, i, acc, changed, tail(dsts))
@@ -2176,39 +2184,19 @@ def xa_air_opt_dce_live_sweep(blocks, todo, live: dict[Any, Any], edits, b, inst
                 else xa_air_opt_dce_copy_suffix(insts, al_wrap((i + 1)), al_wrap((al_len(insts) - 1)), None)
             ), True, sym("start"))
         else:
-            ib = (tail(ia) if pairp(ia) else None)
-            ic = (tail(ib) if pairp(ib) else None)
-            return xa_air_opt_dce_live_sweep(blocks, todo, xa_air_opt_dce_live_ops((head(ic) if pairp(ic) else None), live), edits, b, insts, al_wrap((i - 1)), (cons(ins, acc) if al_truthy(changed) else None), changed, sym("start"))
+            return xa_air_opt_dce_live_sweep(blocks, todo, xa_air_opt_dce_live_ops(xa_air_inst_args(ins), live), edits, b, insts, al_wrap((i - 1)), (cons(ins, acc) if al_truthy(changed) else None), changed, sym("start"))
     else:
         next_edits = (
             (
                 lambda blk:
-                    (
-                        lambda ba:
-                            (
-                                lambda bb:
-                                    (
-                                        lambda bc:
-                                            (
-                                                lambda bd:
-                                                    (
-                                                        lambda be:
-                                                            (
-                                                                lambda bf:
-                                                                    map_put(edits, b, xa_air_mk_blk(
-                                                                        (head(ba) if pairp(ba) else None),
-                                                                        (head(bb) if pairp(bb) else None),
-                                                                        (head(bc) if pairp(bc) else None),
-                                                                        xa_air_list_to_vec(acc),
-                                                                        (head(be) if pairp(be) else None),
-                                                                        (head(bf) if pairp(bf) else None)
-                                                                    ))
-                                                            )((tail(be) if pairp(be) else None))
-                                                    )((tail(bd) if pairp(bd) else None))
-                                            )((tail(bc) if pairp(bc) else None))
-                                    )((tail(bb) if pairp(bb) else None))
-                            )((tail(ba) if pairp(ba) else None))
-                    )((tail(blk) if pairp(blk) else None))
+                    map_put(edits, b, xa_air_mk_blk(
+                        xa_air_blk_id(blk),
+                        xa_air_blk_name(blk),
+                        xa_air_blk_params(blk),
+                        xa_air_list_to_vec(acc),
+                        xa_air_blk_term(blk),
+                        xa_air_blk_attrs(blk)
+                    ))
             )(al_vec_ref(blocks, b))
             if al_truthy(changed)
             else edits
@@ -2221,13 +2209,8 @@ def xa_air_opt_dce_live_sweep(blocks, todo, live: dict[Any, Any], edits, b, inst
         else:
             next_b = head(todo)
             blk = al_vec_ref(blocks, next_b)
-            ba = (tail(blk) if pairp(blk) else None)
-            bb = (tail(ba) if pairp(ba) else None)
-            bc = (tail(bb) if pairp(bb) else None)
-            bd = (tail(bc) if pairp(bc) else None)
-            next_insts = (head(bd) if pairp(bd) else None)
-            be = (tail(bd) if pairp(bd) else None)
-            term = (head(be) if pairp(be) else None)
+            next_insts = xa_air_blk_insts(blk)
+            term = xa_air_blk_term(blk)
             return xa_air_opt_dce_live_sweep(blocks, tail(todo), (live if (term is None) else xa_air_opt_dce_live_ops(xa_air_term_args(term), live)), next_edits, next_b, next_insts, al_wrap((al_len(next_insts) - 1)), None, None, sym("start"))
 
 # Start the reverse SSA sweep with no open block and a private mark set.
@@ -2977,8 +2960,9 @@ def xa_air_opt_l_fminmax_fn(fn):
         else:
             return xa_air_opt_dce_fn(xa_air_opt_prune_unreachable(xa_air_opt_rebuild_fn_bi(fn, xa_air_list_to_vec(head(r)), xa_air_fn_blkidx(fn))))
 
-# Counts incoming edges into `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
-def xa_air_opt_l_dp_count_ops(args, blkidx, pm):
+# Counts incoming edges into `!map` `pm` for every `blk-ref` operand in `args`, including the target each `sw-arm` wraps.
+# !unique: pm: !map, -> !map
+def xa_air_opt_l_dp_count_ops(args, blkidx, pm: dict[Any, Any]) -> dict[Any, Any]:
     if (not pairp(args)):
         return pm
     else:
@@ -2997,36 +2981,38 @@ def xa_air_opt_l_dp_count_ops(args, blkidx, pm):
             else (lambda c: map_put(pm, tid, al_wrap(((0 if (c is None) else c) + 1))))(pm.get(tid))
         ))
 
-# Scans instructions i..n-1 of a block to count abnormal edges (`h.case`/`h.catch.enter`) into `pm`.
-def xa_air_opt_l_dp_count_insts(insts: list[Any], i: int, n: int, blkidx, pm):
+# Scans instructions i..n-1 of a block to count abnormal edges (`h.case`/`h.catch.enter`) into `!map` `pm`.
+# !unique: pm: !map, -> !map
+def xa_air_opt_l_dp_count_insts(insts: list[Any], i: int, n: int, blkidx, pm: dict[Any, Any]) -> dict[Any, Any]:
     if (i >= n):
         return pm
     else:
         ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        pm1 = (
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        return xa_air_opt_l_dp_count_insts(insts, al_wrap((i + 1)), n, blkidx, (
             xa_air_opt_l_dp_count_ops(xa_air_inst_args(ins), blkidx, pm)
-            if (al_equal(op, "h.case") or al_equal(op, "h.catch.enter"))
+            if ((al_len(op) > 1) and
+                al_num_eq(al_at(op, 0), 104) and
+                (al_equal(op, "h.case") or al_equal(op, "h.catch.enter")))
             else pm
-        )
-        return xa_air_opt_l_dp_count_insts(insts, al_wrap((i + 1)), n, blkidx, pm1)
+        ))
 
-# Counts all incoming CFG edges for blocks b..nb-1; entry (0) and handler blocks are pinned to >= 2.
-def xa_air_opt_l_dp_pred_counts(blocks: list[Any], b: int, nb: int, blkidx, pm):
+# Counts all incoming CFG edges for blocks b..nb-1 into `!map` `pm`; entry (0) and handler blocks are pinned to >= 2.
+# !unique: pm: !map, -> !map
+def xa_air_opt_l_dp_pred_counts(blocks: list[Any], b: int, nb: int, blkidx, pm: dict[Any, Any]) -> dict[Any, Any]:
     if (b >= nb):
         return pm
     else:
         blk = al_vec_ref(blocks, b)
-        pm0 = (
+        insts = xa_air_blk_insts(blk)
+        tm = xa_air_blk_term(blk)
+        pm1: dict[Any, Any] = xa_air_opt_l_dp_count_insts(insts, 0, al_len(insts), blkidx, (
             map_put(pm, b, 2)
             if (al_num_eq(b, 0) or al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))
             else pm
-        )
-        insts = xa_air_blk_insts(blk)
-        pm1 = xa_air_opt_l_dp_count_insts(insts, 0, al_len(insts), blkidx, pm0)
-        tm = xa_air_blk_term(blk)
-        pm2 = (pm1 if (tm is None) else xa_air_opt_l_dp_count_ops(xa_air_term_args(tm), blkidx, pm1))
-        return xa_air_opt_l_dp_pred_counts(blocks, al_wrap((b + 1)), nb, blkidx, pm2)
+        ))  # !unique
+        return xa_air_opt_l_dp_pred_counts(blocks, al_wrap((b + 1)), nb, blkidx, (pm1 if (tm is None) else xa_air_opt_l_dp_count_ops(xa_air_term_args(tm), blkidx, pm1)))
 
 # True when SSA var `vx` is defined strictly after `vy` in RPO/instruction order (so `vy` dominates `vx`).
 def xa_air_opt_l_dp_after_p(vx, vy, valtbl, rpo_pos):

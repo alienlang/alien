@@ -2922,7 +2922,7 @@ def xa_be_x64_wide_abi_blks(blks, b, nb, valtbl):
         insts = xa_air_blk_insts(blk)
         hit = xa_be_x64_wide_abi_insts(insts, 0, xa_air_v_ninsts(insts), valtbl)
         tm = xa_air_blk_term(blk)
-        top = (str(xa_air_term_op(tm)) if pairp(tm) else "")
+        top = (str(xa_air_term_op(tm)) if (not (tm is None)) else "")
         if (not (hit is None)):
             return hit
         elif ((al_equal(top, "ret") or al_truthy(xa_air_v_tailcall_op_p(top))) and

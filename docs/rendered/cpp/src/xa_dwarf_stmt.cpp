@@ -1086,10 +1086,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 [[nodiscard]] AlVal xa_dws_l_stamp(auto ins, auto d) {
-  if ((!al_is_pair(ins)) ||
-    (!(al_eq(al_head(ins), al_sym("air-inst")))) ||
-    al_is_null(al_at_c<0>(d)) ||
-    (!al_is_null(xa_air_inst_src(ins)))) {
+  const auto is_inst = (al_is_vec(ins) ? al_eq(al_at_c<0>(ins), al_sym("air-inst")) : (al_is_pair(ins) && al_eq(al_head(ins), al_sym("air-inst"))));
+  if ((!al_truthy(is_inst)) || al_is_null(al_at_c<0>(d)) || (!al_is_null(xa_air_inst_src(ins)))) {
     return ins;
   } else {
     return xa_air_mk_inst(
@@ -1105,10 +1103,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 [[nodiscard]] AlVal xa_dws_l_stamp_term(auto term, auto d) {
-  if ((!al_is_pair(term)) ||
-    (!(al_eq(al_head(term), al_sym("air-term")))) ||
-    al_is_null(al_at_c<0>(d)) ||
-    (!al_is_null(xa_air_term_src(term)))) {
+  const auto is_term = (al_is_vec(term) ? al_eq(al_at_c<0>(term), al_sym("air-term")) : (al_is_pair(term) && al_eq(al_head(term), al_sym("air-term"))));
+  if ((!al_truthy(is_term)) || al_is_null(al_at_c<0>(d)) || (!al_is_null(xa_air_term_src(term)))) {
     return term;
   } else {
     return xa_air_mk_term(

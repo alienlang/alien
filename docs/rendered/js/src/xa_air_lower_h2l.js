@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 168 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -519,7 +519,7 @@ function xaAirLR1wPreds(blocks, b, nb, m) {
     const blk = al_vec_ref(blocks, b);
     const tm = xaAirBlkTerm(blk);
     const insts = xaAirBlkInsts(blk);
-    const ts = (pairp(tm) ? xaAirLR1wTargets(xaAirTermArgs(tm), null) : null);
+    const ts = ((!(tm === null)) ? xaAirLR1wTargets(xaAirTermArgs(tm), null) : null);
     return xaAirLR1wPreds(blocks, al_wrap((b + 1n)), nb, xaAirLR1wPredsAdd(xaAirLR1wCatchTargets(insts, 0n, al_len(insts), ts), b, m));
   }
 }
@@ -764,7 +764,7 @@ function xaAirLR1wTaintBlks(blocks, b, nb, fn, preds, tm) {
     const insts = xaAirBlkInsts(blk);
     const tm1 = xaAirLR1wTaintInsts(insts, 0n, al_len(insts), b, fn, preds, tm);
     const term = xaAirBlkTerm(blk);
-    return xaAirLR1wTaintBlks(blocks, al_wrap((b + 1n)), nb, fn, preds, (pairp(term) ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1));
+    return xaAirLR1wTaintBlks(blocks, al_wrap((b + 1n)), nb, fn, preds, ((!(term === null)) ? xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) : tm1));
   }
 }
 
@@ -2748,11 +2748,8 @@ function xaAirWproofShapeRaw(fi, roots, lvl, b, i, j, acc) {
     return acc;
   } else {
     const r = head(roots);
-    const w1 = (
-      (stringp(r) && al_truthy(xaAirWproofOpsKfP(fi, lvl, [[sym("var"), r]], b, i)))
-        ? xaAirWproofObjAtoms(fi, r)
-        : null
-    );
+    const oa = (stringp(r) ? xaAirWproofObjAtoms(fi, r) : null);
+    const w1 = ((pairp(oa) && al_truthy(xaAirWproofOpsKfP(fi, lvl, [[sym("var"), r]], b, i))) ? oa : null);
     const as = (stringp(r) ? xaAirWproofGuardAtoms(fi, lvl, r, b, b, i, 64n, w1) : null);
     return xaAirWproofShapeRaw(fi, tail(roots), lvl, b, i, al_wrap((j + 1n)), (
       stringp(xaAirWproofAtomTail(as, "w:"))
@@ -3130,5 +3127,141 @@ function xaAirWproofModuleProposalsP(cmod) {
       )
       : null
   );
+}
+
+/** In-place `!map` predecessor accumulator matching `xa-air-v-add-preds` semantics with zero HAMT node copies. */
+/** @param {bigint} b @param {ReadonlyMap<unknown, unknown>} predsM @unique predsM: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirOptAddPredsU(b, succs, predsM) {
+  if ((succs === null)) {
+    return predsM;
+  } else {
+    const s = head(succs);
+    return xaAirOptAddPredsU(b, tail(succs), mapPut(predsM, s, cons(b, (predsM.get(s) ?? null))));
+  }
+}
+
+/** In-place `!map` incoming-edge accumulator matching `xa-air-v-add-in-edges` semantics with zero HAMT node copies. */
+/** @param {bigint} b @param {ReadonlyMap<unknown, unknown>} inEdgesM @unique inEdgesM: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirOptAddInEdgesU(b, edges, inEdgesM) {
+  if ((edges === null)) {
+    return inEdgesM;
+  } else {
+    const e = head(edges);
+    const s = head(e);
+    return xaAirOptAddInEdgesU(b, tail(edges), mapPut(inEdgesM, s, cons(cons(b, tail(e)), (inEdgesM.get(s) ?? null))));
+  }
+}
+
+/**
+ * True when any candidate in `cand-map` has >= 2 return values (the only case `xa-air-opt-h-inline-post-slot-facts`
+ * queries `fn-fix-m`).
+ */
+/** @returns {boolean} */
+function xaAirOptHMvCandsP(ks, candMap) {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const fn = (candMap.get(head(ks)) ?? null);
+    return (al_bool((!(fn === null))) && pairp(tail(xaAirFnRets(fn))));
+  })())) {
+    return true;
+  } else {
+    return xaAirOptHMvCandsP(tail(ks), candMap);
+  }
+}
+
+/**
+ * Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
+ * affect multi-return slot fixpoint results.
+ */
+function xaAirOptHFilterMvFns(funcs, acc) {
+  if ((funcs === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(funcs);
+    return xaAirOptHFilterMvFns(tail(funcs), (pairp(tail(xaAirFnRets(fn))) ? cons(fn, acc) : acc));
+  }
+}
+
+/**
+ * Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
+ * Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+ */
+// local
+/** @param {bigint} nb @param {bigint} b @param {bigint} cur @param {bigint} f1 @param {bigint} f2 @param {bigint[]} idv @unique idv: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirOptIdomDStep(mode, rpo, predsM, nb, b, ps, cur, f1, f2, idv, rnv) {
+  if (al_eq(mode, sym("int"))) {
+    if ((f1 === f2)) {
+      return xaAirOptIdomDStep(sym("mrg"), rpo, predsM, nb, b, ps, f1, 0n, 0n, idv, rnv);
+    } else if ((al_vec_ref(rnv, f1) > al_vec_ref(rnv, f2))) {
+      return xaAirOptIdomDStep(sym("int"), rpo, predsM, nb, b, ps, cur, al_vec_ref(idv, f1), f2, idv, rnv);
+    } else {
+      return xaAirOptIdomDStep(sym("int"), rpo, predsM, nb, b, ps, cur, f1, al_vec_ref(idv, f2), idv, rnv);
+    }
+  } else if (al_eq(mode, sym("mrg"))) {
+    if ((ps === null)) {
+      if ((al_vec_ref(idv, b) === cur)) {
+        return xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, idv, rnv);
+      } else {
+        return xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, i64VecSet(i64VecSet(idv, b, cur), nb, 1n), rnv);
+      }
+    } else {
+      const p = head(ps);
+      if ((al_vec_ref(idv, p) < 0n)) {
+        return xaAirOptIdomDStep(sym("mrg"), rpo, predsM, nb, b, tail(ps), cur, 0n, 0n, idv, rnv);
+      } else {
+        return xaAirOptIdomDStep(sym("int"), rpo, predsM, nb, b, tail(ps), cur, p, cur, idv, rnv);
+      }
+    }
+  } else if (al_eq(mode, sym("fst"))) {
+    if ((ps === null)) {
+      return xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, idv, rnv);
+    } else if ((al_vec_ref(idv, head(ps)) >= 0n)) {
+      return xaAirOptIdomDStep(sym("mrg"), rpo, predsM, nb, b, tail(ps), head(ps), 0n, 0n, idv, rnv);
+    } else {
+      return xaAirOptIdomDStep(sym("fst"), rpo, predsM, nb, b, tail(ps), 0n, 0n, 0n, idv, rnv);
+    }
+  } else if ((rpo === null)) {
+    return idv;
+  } else {
+    const nb0 = head(rpo);
+    if ((nb0 === 0n)) {
+      return xaAirOptIdomDStep(sym("blk"), tail(rpo), predsM, nb, 0n, null, 0n, 0n, 0n, idv, rnv);
+    } else {
+      return xaAirOptIdomDStep(sym("fst"), tail(rpo), predsM, nb, nb0, (predsM.get(nb0) ?? null), 0n, 0n, 0n, idv, rnv);
+    }
+  }
+}
+
+/** Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag). */
+// local
+/** @param {bigint} nb @param {bigint[]} idv @unique idv: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirOptIdomDFix(rpo, predsM, nb, idv, rnv) {
+  const v1 = xaAirOptIdomDStep(sym("blk"), rpo, predsM, nb, 0n, null, 0n, 0n, 0n, i64VecSet(idv, nb, 0n), rnv); // !unique
+  if ((al_vec_ref(v1, nb) === 0n)) {
+    return v1;
+  } else {
+    return xaAirOptIdomDFix(rpo, predsM, nb, v1, rnv);
+  }
+}
+
+/** Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} m @unique m: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirOptIdomDTomap(rpo, idv, m) {
+  if ((rpo === null)) {
+    return m;
+  } else {
+    const b = head(rpo);
+    const d = al_vec_ref(idv, b);
+    return xaAirOptIdomDTomap(tail(rpo), idv, ((d >= 0n) ? mapPut(m, b, d) : m));
+  }
+}
+
+/** Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`. */
+/** @param {bigint} nb @unique -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirOptIdomDense(rpo, predsM, nb, rnv) {
+  const idv = xaAirOptIdomDFix(rpo, predsM, nb, i64VecSet(new Array(al_idx(al_wrap((nb + 1n)))).fill(-1n), 0n, 0n), rnv); // !unique
+  return xaAirOptIdomDTomap(rpo, idv, new Map());
 }
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 205 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 206 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_special_key_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_h_fix2_cmp_p/1, xa_air_opt_h_both_fix_attrs_loop/2, xa_air_opt_h_both_fix_attrs_p/1, xa_air_opt_gvn_neg_key/1, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_arith_op_p/1, xa_air_opt_gvn_arith_opnd_key/1, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_fxcmp_key/3, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/5, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_abnormal_args/3, xa_air_opt_gvn_body_preds/5, xa_air_opt_gvn_preds/4, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_entry_safe_across_call_p/1, xa_air_opt_gvn_filter_keys/3, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_of/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_barrier_safe_key_p/1, xa_air_opt_gvn_arith_key_p/1, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_add/3, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_no_succ_p/1, xa_air_opt_gvn_no_blkref_p/1, xa_air_opt_gvn_rpo/10, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_gvn_opt/7, xa_air_opt_jt_pure_insts_p/4, xa_air_opt_jt_cand/3, xa_air_opt_jt_find_cands/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_facts_info/1, xa_air_opt_jt_def_info/1, xa_air_opt_jt_param_info/2, xa_air_opt_jt_inst_info/4, xa_air_opt_jt_scan_blk/3, xa_air_opt_jt_scan_blks/3, xa_air_opt_jt_const_scan/4, xa_air_opt_jt_info/4, xa_air_opt_jt_val_facts_info/2, xa_air_opt_jt_b1/1, xa_air_opt_jt_eq_info/5, xa_air_opt_jt_and_info/2, xa_air_opt_jt_is_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_opnd_ty/2, xa_air_opt_jt_aget/2, xa_air_opt_jt_args_bound_p/2, xa_air_opt_jt_subst_args/2, xa_air_opt_jt_subst_args_loop/3, xa_air_opt_jt_key_truth/3, xa_air_opt_jt_eval_insts/10, xa_air_opt_jt_cond_truth/7, xa_air_opt_jt_edge_ref/2, xa_air_opt_jt_edge_ref_loop/4, xa_air_opt_jt_bind_params/3, xa_air_opt_jt_decide_edge/9, xa_air_opt_jt_decide_preds/10, xa_air_opt_jt_decide_cands/9, xa_air_opt_jt_blk_defs/5, xa_air_opt_jt_dsts_put/3, xa_air_opt_jt_params_put/3, xa_air_opt_jt_defs_map/3, xa_air_opt_jt_use_name/4, xa_air_opt_jt_use_args/4, xa_air_opt_jt_use_ops/4, xa_air_opt_jt_use_insts/6, xa_air_opt_jt_use_blk/4, xa_air_opt_jt_use_blocks/5, xa_air_opt_jt_use_rpo/5, xa_air_opt_jt_min_rpo/3, xa_air_opt_jt_need_dom_p/2, xa_air_opt_jt_subst_sargs/5, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom_preds/5, xa_air_opt_jt_idom_pass/6, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_all_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_jt_inst_defs_map/3, xa_air_opt_jt_rename_params/6, xa_air_opt_jt_sig_args/3, xa_air_opt_jt_lift_ok_p/11, xa_air_opt_jt_valid_loop/12, xa_air_opt_jt_subst_insts_vec/5, xa_air_opt_jt_lift_tgts_map/3, xa_air_opt_jt_rewrite_args/3, xa_air_opt_jt_rep_get/2, xa_air_opt_jt_group/2, xa_air_opt_jt_apply/7, xa_air_opt_jt/5, xa_air_opt_h_pre_op_p/1, xa_air_opt_h_pre_classify/14, xa_air_opt_h_pre_preds_ok_p/3, xa_air_opt_h_pre_mark/2, xa_air_opt_h_pre_drop0/4, xa_air_opt_h_pre_hit_reps/3, xa_air_opt_h_pre_scan/12, xa_air_opt_h_pre_apply/7, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_gvn/5, xa_air_opt_l_sc_add_edges_ops/5, xa_air_opt_l_sc_scan_body_insts/7, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_bparam_set/2, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/12, xa_air_opt_l_sc_find_elim/10, xa_air_opt_l_sc_filter_mask/3, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_br/3, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_has_cand_p/4, xa_air_opt_l_fd_use_ops_wl/4, xa_air_opt_l_fd_use_ops/3, xa_air_opt_l_fd_scan_eq/4, xa_air_opt_l_fd_add_want/4, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_analyze1/6, xa_air_opt_l_fd_collect_want/8, xa_air_opt_l_fd_count_want_insts/5, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_blk_uses/2, xa_air_opt_l_fd_split_j1/9, xa_air_opt_l_fd_subst_map/3, xa_air_opt_l_fd_append_vec/5, xa_air_opt_l_fd_append_list/3, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_same_cond_p/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fd_get_blk/3, xa_air_opt_l_fd_all_vars_p/1, xa_air_opt_l_fd_param_fusable_p/1, xa_air_opt_l_fd_params_fusable_p/1, xa_air_opt_l_fd_kills_carried_p/1, xa_air_opt_l_fd_kills_carried_insts_p/3, xa_air_opt_l_fd_arms_kill_p/2, xa_air_opt_l_fd_fuse_from/12, xa_air_opt_l_fd_loop/10, xa_air_opt_l_fd_rebuild/5, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_kgf_hdr_base/1, xa_air_opt_l_kgf_memq/2, xa_air_opt_l_kgf_contra_p/3, xa_air_opt_l_kgf_cond/3, xa_air_opt_l_kgf_scan/5, xa_air_opt_l_kgf_rebuild/5, xa_air_opt_l_kgf_pairs_map/2, xa_air_opt_l_kind_guard_fold/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_l_fold_loadx_inst/6, xa_air_opt_l_fold_storex_inst/5, xa_air_opt_l_sr_void_inst/25]).
+-export([xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_special_key_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_h_fix2_cmp_p/1, xa_air_opt_h_both_fix_attrs_loop/2, xa_air_opt_h_both_fix_attrs_p/1, xa_air_opt_gvn_neg_key/1, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_arith_op_p/1, xa_air_opt_gvn_arith_opnd_key/1, xa_air_opt_gvn_arith_key/2, xa_air_opt_gvn_fxcmp_key/3, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/5, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_abnormal_args/3, xa_air_opt_gvn_body_preds/5, xa_air_opt_gvn_preds/4, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_key_mem_p/1, xa_air_opt_gvn_entry_safe_across_call_p/1, xa_air_opt_gvn_filter_keys/3, xa_air_opt_gvn_filter_pure/1, xa_air_opt_gvn_av_of/1, xa_air_opt_gvn_av_empty/0, xa_air_opt_gvn_safe_p/2, xa_air_opt_gvn_barrier_safe_key_p/1, xa_air_opt_gvn_arith_key_p/1, xa_air_opt_gvn_av_safe/1, xa_air_opt_gvn_av_add/3, xa_air_opt_gvn_av_put/3, xa_air_opt_gvn_av_inter/2, xa_air_opt_gvn_sandbox_key/2, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_no_succ_p/1, xa_air_opt_gvn_no_blkref_p/1, xa_air_opt_gvn_rpo/10, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_gvn_opt/7, xa_air_opt_jt_pure_insts_p/4, xa_air_opt_jt_cand/3, xa_air_opt_jt_find_cands/7, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_facts_info/1, xa_air_opt_jt_def_info/1, xa_air_opt_jt_param_info/2, xa_air_opt_jt_inst_info/4, xa_air_opt_jt_scan_blk/3, xa_air_opt_jt_scan_blks/3, xa_air_opt_jt_const_scan/4, xa_air_opt_jt_info/4, xa_air_opt_jt_val_facts_info/2, xa_air_opt_jt_b1/1, xa_air_opt_jt_eq_info/5, xa_air_opt_jt_and_info/2, xa_air_opt_jt_is_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_opnd_ty/2, xa_air_opt_jt_aget/2, xa_air_opt_jt_args_bound_p/2, xa_air_opt_jt_subst_args/2, xa_air_opt_jt_subst_args_loop/3, xa_air_opt_jt_key_truth/3, xa_air_opt_jt_eval_insts/10, xa_air_opt_jt_cond_truth/7, xa_air_opt_jt_edge_ref/2, xa_air_opt_jt_edge_ref_loop/4, xa_air_opt_jt_bind_params/3, xa_air_opt_jt_decide_edge/9, xa_air_opt_jt_decide_preds/10, xa_air_opt_jt_decide_cands/9, xa_air_opt_jt_blk_defs/5, xa_air_opt_jt_dsts_put/3, xa_air_opt_jt_params_put/3, xa_air_opt_jt_defs_map/3, xa_air_opt_jt_use_name/4, xa_air_opt_jt_use_args/4, xa_air_opt_jt_use_ops/4, xa_air_opt_jt_use_insts/6, xa_air_opt_jt_use_blk/4, xa_air_opt_jt_use_blocks/5, xa_air_opt_jt_use_rpo/5, xa_air_opt_jt_min_rpo/3, xa_air_opt_jt_need_dom_p/2, xa_air_opt_jt_subst_sargs/5, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom_preds/5, xa_air_opt_jt_idom_pass/6, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_all_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_jt_inst_defs_map/3, xa_air_opt_jt_rename_params/6, xa_air_opt_jt_sig_args/3, xa_air_opt_jt_lift_ok_p/11, xa_air_opt_jt_valid_loop/12, xa_air_opt_jt_subst_insts_vec/5, xa_air_opt_jt_lift_tgts_map/3, xa_air_opt_jt_rewrite_args/3, xa_air_opt_jt_rep_get/2, xa_air_opt_jt_group/2, xa_air_opt_jt_apply/7, xa_air_opt_jt/5, xa_air_opt_h_pre_op_p/1, xa_air_opt_h_pre_classify/14, xa_air_opt_h_pre_preds_ok_p/3, xa_air_opt_h_pre_mark/2, xa_air_opt_h_pre_drop0/4, xa_air_opt_h_pre_hit_reps/3, xa_air_opt_h_pre_scan/12, xa_air_opt_h_pre_apply/7, xa_air_opt_h_pre_after_jt/4, xa_air_opt_gvn_jt/7, xa_air_opt_gvn/5, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_bparam_set/2, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/12, xa_air_opt_l_sc_find_elim/10, xa_air_opt_l_sc_filter_mask/3, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fd_br/3, xa_air_opt_l_fd_jump/2, xa_air_opt_l_fd_has_cand_p/4, xa_air_opt_l_fd_use_ops_wl/4, xa_air_opt_l_fd_use_ops/3, xa_air_opt_l_fd_scan_eq/4, xa_air_opt_l_fd_add_want/4, xa_air_opt_l_fd_incnt_ops/3, xa_air_opt_l_fd_analyze1/6, xa_air_opt_l_fd_collect_want/8, xa_air_opt_l_fd_count_want_insts/5, xa_air_opt_l_fd_count_want/5, xa_air_opt_l_fd_blk_uses/2, xa_air_opt_l_fd_split_j1/9, xa_air_opt_l_fd_subst_map/3, xa_air_opt_l_fd_append_vec/5, xa_air_opt_l_fd_append_list/3, xa_air_opt_l_fd_subst_ops/3, xa_air_opt_l_fd_same_cond_p/3, xa_air_opt_l_fd_plain_blk_p/1, xa_air_opt_l_fd_get_blk/3, xa_air_opt_l_fd_all_vars_p/1, xa_air_opt_l_fd_param_fusable_p/1, xa_air_opt_l_fd_params_fusable_p/1, xa_air_opt_l_fd_kills_carried_p/1, xa_air_opt_l_fd_kills_carried_insts_p/3, xa_air_opt_l_fd_arms_kill_p/2, xa_air_opt_l_fd_fuse_from/12, xa_air_opt_l_fd_loop/10, xa_air_opt_l_fd_rebuild/5, xa_air_opt_l_fuse_diamonds_core/4, xa_air_opt_l_kgf_def/3, xa_air_opt_l_kgf_op/1, xa_air_opt_l_kgf_var_imm/1, xa_air_opt_l_kgf_hdr_base/1, xa_air_opt_l_kgf_memq/2, xa_air_opt_l_kgf_contra_p/3, xa_air_opt_l_kgf_cond/3, xa_air_opt_l_kgf_scan/5, xa_air_opt_l_kgf_rebuild/5, xa_air_opt_l_kgf_pairs_map/2, xa_air_opt_l_kind_guard_fold/1, xa_air_opt_l_fn/1, xa_air_opt_l_fn_core/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_l_fold_loadx_inst/6, xa_air_opt_l_fold_storex_inst/5, xa_air_opt_l_sr_void_inst/25]).
 
 %% Fast-path predicate for common pure/read-only AIR-H and AIR-L ops that never act as GVN memory/GC barriers
 %% when carrying no attribute overrides, dispatching by 1st and 3rd character to avoid xa-air-op-info scans.
@@ -918,20 +918,28 @@ xa_air_opt_gvn_av_put(Av, Key, Ent) ->
         false -> xa_air_opt_gvn_av_add(Av, Key, Ent)
     end.
 
-%% Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
-%% subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+%% Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (reusing `f` directly
+%% whenever both inputs are already barrier-safe, cutting AIR-H and pure AIR-L join work in half).
 xa_air_opt_gvn_av_inter(A1, A2) ->
     F = xa_air_opt_pmap_inter(A1, A2),
     case (F =:= A1) of
         true -> A1;
-        false -> case (al_at(F, 2) =:= 0) of
-            true -> xa_air_opt_gvn_av_empty();
-            false -> al_vec([
-                al_at(F, 0),
-                al_at(F, 1),
-                al_at(F, 2),
-                xa_air_opt_pmap_inter(xa_air_opt_gvn_av_safe(A1), xa_air_opt_gvn_av_safe(A2))
-            ])
+        false -> case (F =:= A2) of
+            true -> A2;
+            false -> case (al_at(F, 2) =:= 0) of
+                true -> xa_air_opt_gvn_av_empty();
+                false -> S1 = xa_air_opt_gvn_av_safe(A1),
+                S2 = xa_air_opt_gvn_av_safe(A2),
+                al_vec([
+                    al_at(F, 0),
+                    al_at(F, 1),
+                    al_at(F, 2),
+                    case ((al_at(S1, 0) =:= al_at(A1, 0)) andalso (al_at(S2, 0) =:= al_at(A2, 0))) of
+                        true -> F;
+                        false -> xa_air_opt_pmap_inter(S1, S2)
+                    end
+                ])
+            end
         end
     end.
 
@@ -975,38 +983,9 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl) 
                 true -> Orig;
                 false -> xa_air_opt_subst_inst(Orig, Subst)
             end,
-            Ia = case (is_list(Ins) andalso Ins =/= []) of
-                true -> al_cdr(Ins);
-                false -> nil
-            end,
-            Dsts0 = case (is_list(Ia) andalso Ia =/= []) of
-                true -> al_car(Ia);
-                false -> nil
-            end,
-            Ib = case (is_list(Ia) andalso Ia =/= []) of
-                true -> al_cdr(Ia);
-                false -> nil
-            end,
-            Op0 = case (is_list(Ib) andalso Ib =/= []) of
-                true -> al_car(Ib);
-                false -> nil
-            end,
-            Ic = case (is_list(Ib) andalso Ib =/= []) of
-                true -> al_cdr(Ib);
-                false -> nil
-            end,
-            Iargs = case (is_list(Ic) andalso Ic =/= []) of
-                true -> al_car(Ic);
-                false -> nil
-            end,
-            Id = case (is_list(Ic) andalso Ic =/= []) of
-                true -> al_cdr(Ic);
-                false -> nil
-            end,
-            Ie = case (is_list(Id) andalso Id =/= []) of
-                true -> al_cdr(Id);
-                false -> nil
-            end,
+            Dsts0 = xa_air_inst_dsts(Ins),
+            Op0 = xa_air_inst_op(Ins),
+            Iargs = xa_air_inst_args(Ins),
             Op = case is_list(Op0) of
                 true -> Op0;
                 false -> al_str(Op0)
@@ -1022,22 +1001,14 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl) 
                 false -> nil
             end,
             One = ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))),
-            Facts = case (al_truthy(One) andalso (is_list(Id) andalso Id =/= [])) of
-                true -> al_car(Id);
+            Facts = case al_truthy(One) of
+                true -> xa_air_inst_facts(Ins);
                 false -> nil
             end,
             AvM = al_at(Av, 0),
             AvNonempty = (al_len(AvM) > 0),
             Attrs = case (al_truthy(One) orelse al_truthy(AvNonempty)) of
-                true ->
-                    Ig = case (is_list(Ie) andalso Ie =/= []) of
-                        true -> al_cdr(Ie);
-                        false -> nil
-                    end,
-                    case (is_list(Ig) andalso Ig =/= []) of
-                        true -> al_car(Ig);
-                        false -> nil
-                    end;
+                true -> xa_air_inst_attrs(Ins);
                 false -> nil
             end,
             Key0 = case (al_truthy(One) andalso
@@ -1107,10 +1078,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl) 
                     end,
                     case ((not (Known =:= nil orelse Known =:= [])) andalso
                         (al_truthy(Hi) orelse al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(Dst), "b1")))) of
-                        true -> Src = case (is_list(Ie) andalso Ie =/= []) of
-                            true -> al_car(Ie);
-                            false -> nil
-                        end,
+                        true -> Src = xa_air_inst_src(Ins),
                         Truth = (Known =:= '$alien:sym:true'),
                         Prefix = case al_truthy(Chg) of
                             true -> Acc;
@@ -1247,6 +1215,22 @@ xa_air_opt_gvn_in_rest(Preds, ExitM, Bname, Av) ->
             end
     end.
 
+%% Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
+%% exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
+% local
+% -spec xa_air_opt_gvn_preds_ok_p(any(), any()) -> boolean().
+xa_air_opt_gvn_preds_ok_p(Preds, ExitM) ->
+    case (Preds =:= nil orelse Preds =:= []) of
+        true -> true;
+        false ->
+            St = maps:get(al_car(Preds), ExitM, nil),
+            case ((St =:= nil orelse St =:= []) orelse
+                (al_null(al_cdr(St)) andalso (al_at(al_car(St), 2) =:= 0))) of
+                true -> nil;
+                false -> xa_air_opt_gvn_preds_ok_p(al_cdr(Preds), ExitM)
+            end
+    end.
+
 %% Starts handler or loop-entry paths without facts not proven on each incoming edge.
 xa_air_opt_gvn_in(Preds, ExitM, Bname) ->
     case (not (is_list(Preds) andalso Preds =/= [])) of
@@ -1255,12 +1239,16 @@ xa_air_opt_gvn_in(Preds, ExitM, Bname) ->
             State = maps:get(al_car(Preds), ExitM, nil),
             case (State =:= nil orelse State =:= []) of
                 true -> xa_air_opt_gvn_av_empty();
-                false ->
-                    Av0 = xa_air_opt_gvn_in_edge(State, Bname),
-                    case al_null(al_cdr(Preds)) of
-                        true -> Av0;
-                        false -> xa_air_opt_gvn_in_rest(al_cdr(Preds), ExitM, Bname, Av0)
+                false -> case al_null(al_cdr(Preds)) of
+                    true -> xa_air_opt_gvn_in_edge(State, Bname);
+                    false -> case (al_null(al_cdr(State)) andalso (al_at(al_car(State), 2) =:= 0)) of
+                        true -> xa_air_opt_gvn_av_empty();
+                        false -> case (not al_truthy(xa_air_opt_gvn_preds_ok_p(al_cdr(Preds), ExitM))) of
+                            true -> xa_air_opt_gvn_av_empty();
+                            false -> xa_air_opt_gvn_in_rest(al_cdr(Preds), ExitM, Bname, xa_air_opt_gvn_in_edge(State, Bname))
+                        end
                     end
+                end
             end
     end.
 
@@ -1353,67 +1341,25 @@ xa_air_opt_gvn_no_blkref_p(Args) ->
 %% terminal (a shared trap or bare `ret`) cannot introduce a normal or exceptional successor. Rewrite any operands but
 %% skip its potentially quadratic predecessor intersection, instruction walk, and unused exit-state insertion.
 % local
-% -spec xa_air_opt_gvn_rpo_opt(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+% !unique: Edits: !map
+% -spec xa_air_opt_gvn_rpo_opt(any(), list(), any(), any(), any(), any(), map(), any(), any(), any(), any()) -> any().
 xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, Hi, Valtbl, HasHnd) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> [Subst, Edits, CfgChg, ExitM, Tests];
         false ->
             B = al_car(Rpo),
             Blk = al_at(Blocks, B),
-            Ba = case (is_list(Blk) andalso Blk =/= []) of
-                true -> al_cdr(Blk);
-                false -> nil
-            end,
-            Bb = case (is_list(Ba) andalso Ba =/= []) of
-                true -> al_cdr(Ba);
-                false -> nil
-            end,
-            Bname = case (is_list(Bb) andalso Bb =/= []) of
-                true -> al_car(Bb);
-                false -> nil
-            end,
-            Bc = case (is_list(Bb) andalso Bb =/= []) of
-                true -> al_cdr(Bb);
-                false -> nil
-            end,
-            Bparams = case (is_list(Bc) andalso Bc =/= []) of
-                true -> al_car(Bc);
-                false -> nil
-            end,
-            Bd = case (is_list(Bc) andalso Bc =/= []) of
-                true -> al_cdr(Bc);
-                false -> nil
-            end,
-            Insts = case (is_list(Bd) andalso Bd =/= []) of
-                true -> al_car(Bd);
-                false -> nil
-            end,
+            Bname = xa_air_blk_name(Blk),
+            Bparams = xa_air_blk_params(Blk),
+            Insts = xa_air_blk_insts(Blk),
             Ni = al_len(Insts),
-            Be = case (is_list(Bd) andalso Bd =/= []) of
-                true -> al_cdr(Bd);
-                false -> nil
-            end,
-            Term0 = case (is_list(Be) andalso Be =/= []) of
-                true -> al_car(Be);
-                false -> nil
-            end,
-            Bf = case (is_list(Be) andalso Be =/= []) of
-                true -> al_cdr(Be);
-                false -> nil
-            end,
-            Battrs = case (is_list(Bf) andalso Bf =/= []) of
-                true -> al_car(Bf);
-                false -> nil
-            end,
+            Term0 = xa_air_blk_term(Blk),
+            Battrs = xa_air_blk_attrs(Blk),
             case ((Ni =:= 0) andalso al_truthy(xa_air_opt_gvn_no_succ_p(Term0))) of
                 true ->
                     Nt = case (al_len(Subst) =:= 0) of
                         true -> Term0;
                         false -> xa_air_opt_subst_term(Term0, Subst)
-                    end,
-                    Ne = case (Nt =:= Term0) of
-                        true -> Edits;
-                        false -> al_put(Edits, B, xa_air_mk_blk(B, Bname, Bparams, Insts, Nt, Battrs))
                     end,
                     xa_air_opt_gvn_rpo_opt(
                         al_cdr(Rpo),
@@ -1422,7 +1368,10 @@ xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, H
                         ExitM,
                         Subst,
                         Tests,
-                        Ne,
+                        case (Nt =:= Term0) of
+                            true -> Edits;
+                            false -> al_put(Edits, B, xa_air_mk_blk(B, Bname, Bparams, Insts, Nt, Battrs))
+                        end,
                         CfgChg,
                         Hi,
                         Valtbl,
@@ -1456,21 +1405,28 @@ xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, H
                         false -> xa_air_opt_subst_term(Term0, Nsubst)
                     end,
                     Nterm = xa_air_opt_gvn_term(Term, Av, Ntests),
-                    Nedits = case (al_truthy(al_car(al_cdr(al_cdr(al_cdr(al_cdr(Ir)))))) orelse (not (Nterm =:= Term0))) of
-                        true -> al_put(Edits, B, xa_air_mk_blk(B, Bname, Bparams, al_nth(0, Ir), Nterm, Battrs));
-                        false -> Edits
+                    EdP = case al_car(al_cdr(al_cdr(al_cdr(al_cdr(Ir))))) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            (not (Nterm =:= Term0))
                     end,
-                    Br = xa_air_opt_gvn_branch(Nterm, Av, Ntests),
+                    NoS = xa_air_opt_gvn_no_succ_p(Nterm),
                     xa_air_opt_gvn_rpo_opt(
                         al_cdr(Rpo),
                         Blocks,
                         PredM,
-                        al_put(ExitM, B, al_cons(Av, Br)),
+                        case al_truthy(NoS) of
+                            true -> ExitM;
+                            false -> al_put(ExitM, B, al_cons(Av, xa_air_opt_gvn_branch(Nterm, Av, Ntests)))
+                        end,
                         Nsubst,
                         Ntests,
-                        Nedits,
+                        case al_truthy(EdP) of
+                            true -> al_put(Edits, B, xa_air_mk_blk(B, Bname, Bparams, al_nth(0, Ir), Nterm, Battrs));
+                            false -> Edits
+                        end,
                         case CfgChg of
-                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                             _ ->
                                 (not (Nterm =:= Term))
                         end,
@@ -1483,53 +1439,182 @@ xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, H
 
 %% Compatibility wrapper running GVN RPO walk with handler checks enabled.
 xa_air_opt_gvn_rpo(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, Hi, Valtbl) ->
-    xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, Hi, Valtbl, true).
+    xa_air_opt_gvn_rpo_opt(
+        Rpo,
+        Blocks,
+        PredM,
+        ExitM,
+        Subst,
+        Tests,
+        case (al_len(Edits) =:= 0) of
+            true -> #{};
+            false -> xa_air_copy_to_umap(maps:keys(Edits), Edits, #{})
+        end,
+        CfgChg,
+        Hi,
+        Valtbl,
+        true
+    ).
+
+%% In-place `!map` predecessor-edge builder for `xa-air-opt-gvn-preds-opt`; returns `nil` on `h.case`.
+% local
+% !unique: Preds: !map
+% -spec xa_air_opt_gvn_preds_u(any(), list(), any(), any(), integer(), any(), any(), integer(), integer(), any(), map()) -> any().
+xa_air_opt_gvn_preds_u(Rpo, Blocks, Blkidx, ScanInstsP, B, Targs, Insts, I, Ni, AbArgs, Preds) ->
+    case (is_list(Targs) andalso Targs =/= []) of
+        true -> A = al_car(Targs),
+        Tag = case (is_list(A) andalso A =/= []) of
+            true -> al_car(A);
+            false -> nil
+        end,
+        S = case (Tag =:= 'blk-ref') of
+            true -> maps:get(al_nth(1, A), Blkidx, nil);
+            false -> case (Tag =:= 'sw-arm') of
+                true -> Bref = al_nth(2, A),
+                case ((is_list(Bref) andalso Bref =/= []) andalso (al_car(Bref) =:= 'blk-ref')) of
+                    true -> maps:get(al_nth(1, Bref), Blkidx, nil);
+                    false -> nil
+                end;
+                false -> nil
+            end
+        end,
+        Prev = case (S =:= nil orelse S =:= []) of
+            true -> nil;
+            false -> maps:get(S, Preds, nil)
+        end,
+        Skip = ((S =:= nil orelse S =:= []) orelse
+            (Prev =:= handler) orelse
+            ((is_list(Prev) andalso Prev =/= []) andalso (al_car(Prev) =:= B))),
+        xa_air_opt_gvn_preds_u(
+            Rpo,
+            Blocks,
+            Blkidx,
+            ScanInstsP,
+            B,
+            al_cdr(Targs),
+            Insts,
+            I,
+            Ni,
+            nil,
+            case al_truthy(Skip) of
+                true -> Preds;
+                false -> al_put(Preds, S, al_cons(B, Prev))
+            end
+        );
+        false -> case (is_list(AbArgs) andalso AbArgs =/= []) of
+            true -> A_1 = al_car(AbArgs),
+            Ref = case (xa_air_v_op_tag(A_1) =:= 'sw-arm') of
+                true -> al_nth(2, A_1);
+                false -> A_1
+            end,
+            S_1 = case (xa_air_v_op_tag(Ref) =:= 'blk-ref') of
+                true -> maps:get(al_nth(1, Ref), Blkidx, nil);
+                false -> nil
+            end,
+            xa_air_opt_gvn_preds_u(
+                Rpo,
+                Blocks,
+                Blkidx,
+                ScanInstsP,
+                B,
+                nil,
+                Insts,
+                I,
+                Ni,
+                al_cdr(AbArgs),
+                case (S_1 =:= nil orelse S_1 =:= []) of
+                    true -> Preds;
+                    false -> al_put(Preds, S_1, handler)
+                end
+            );
+            false -> case (I < Ni) of
+                true -> Ins = al_at(Insts, I),
+                Op = xa_air_inst_op(Ins),
+                case ((Op =:= "h.case") orelse (Op =:= 'h.case')) of
+                    true -> nil;
+                    false -> case ((Op =:= "h.catch.enter") orelse (Op =:= 'h.catch.enter')) of
+                        true -> xa_air_opt_gvn_preds_u(
+                            Rpo,
+                            Blocks,
+                            Blkidx,
+                            ScanInstsP,
+                            B,
+                            nil,
+                            Insts,
+                            al_wrap((I + 1)),
+                            Ni,
+                            xa_air_inst_args(Ins),
+                            Preds
+                        );
+                        false -> xa_air_opt_gvn_preds_u(
+                            Rpo,
+                            Blocks,
+                            Blkidx,
+                            ScanInstsP,
+                            B,
+                            nil,
+                            Insts,
+                            al_wrap((I + 1)),
+                            Ni,
+                            nil,
+                            Preds
+                        )
+                    end
+                end;
+                false -> case (Rpo =:= nil orelse Rpo =:= []) of
+                    true -> Preds;
+                    false -> Nb = al_car(Rpo),
+                    Blk = al_at(Blocks, Nb),
+                    Term = xa_air_blk_term(Blk),
+                    Is = case al_truthy(ScanInstsP) of
+                        true -> xa_air_blk_insts(Blk);
+                        false -> nil
+                    end,
+                    xa_air_opt_gvn_preds_u(
+                        al_cdr(Rpo),
+                        Blocks,
+                        Blkidx,
+                        ScanInstsP,
+                        Nb,
+                        case (Term =:= nil orelse Term =:= []) of
+                            true -> nil;
+                            false -> xa_air_term_args(Term)
+                        end,
+                        Is,
+                        0,
+                        case (Is =:= nil orelse Is =:= []) of
+                            true -> 0;
+                            false -> al_len(Is)
+                        end,
+                        nil,
+                        Preds
+                    )
+                end
+            end
+        end
+    end.
 
 %% Builds predecessor lists from reachable blocks, skipping instruction scans when no handler/h.case is possible.
 xa_air_opt_gvn_preds_opt(Rpo, Blocks, Blkidx, Preds, ScanInstsP) ->
-    case ((Preds =:= nil orelse Preds =:= []) orelse (Rpo =:= nil orelse Rpo =:= [])) of
-        true -> Preds;
+    case (Preds =:= nil orelse Preds =:= []) of
+        true -> nil;
         false ->
-            B = al_car(Rpo),
-            Blk = al_at(Blocks, B),
-            Ba = case (is_list(Blk) andalso Blk =/= []) of
-                true -> al_cdr(Blk);
-                false -> nil
-            end,
-            Bb = case (is_list(Ba) andalso Ba =/= []) of
-                true -> al_cdr(Ba);
-                false -> nil
-            end,
-            Bc = case (is_list(Bb) andalso Bb =/= []) of
-                true -> al_cdr(Bb);
-                false -> nil
-            end,
-            Bd = case (is_list(Bc) andalso Bc =/= []) of
-                true -> al_cdr(Bc);
-                false -> nil
-            end,
-            Be = case (is_list(Bd) andalso Bd =/= []) of
-                true -> al_cdr(Bd);
-                false -> nil
-            end,
-            Term = case (is_list(Be) andalso Be =/= []) of
-                true -> al_car(Be);
-                false -> nil
-            end,
-            P1 = case (Term =:= nil orelse Term =:= []) of
-                true -> Preds;
-                false -> xa_air_opt_l_spred_args(xa_air_term_args(Term), B, Blkidx, Preds)
-            end,
-            P2 = case al_truthy(ScanInstsP) of
-                true ->
-                    Insts = case (is_list(Bd) andalso Bd =/= []) of
-                        true -> al_car(Bd);
-                        false -> nil
-                    end,
-                    xa_air_opt_gvn_body_preds(Insts, 0, al_len(Insts), Blkidx, P1);
-                false -> P1
-            end,
-            xa_air_opt_gvn_preds_opt(al_cdr(Rpo), Blocks, Blkidx, P2, ScanInstsP)
+            xa_air_opt_gvn_preds_u(
+                Rpo,
+                Blocks,
+                Blkidx,
+                ScanInstsP,
+                0,
+                nil,
+                nil,
+                0,
+                0,
+                nil,
+                case (al_len(Preds) =:= 0) of
+                    true -> #{};
+                    false -> xa_air_copy_to_umap(maps:keys(Preds), Preds, #{})
+                end
+            )
     end.
 
 %% Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
@@ -1539,8 +1624,45 @@ xa_air_opt_gvn_opt_aux(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
     Nb = al_len(Blocks),
     case (not al_truthy(xa_air_opt_gvn_cands_blks_p(Blocks, 0, Nb, 0, Hi))) of
         true -> [Blocks, nil, nil, RrOpt, nil];
-        false ->
-            RrIn = case (RrOpt =:= nil orelse RrOpt =:= []) of
+        false -> case ((Nb =:= 1) andalso
+            (not al_truthy(Hi)) andalso
+            (not al_truthy(HasHnd)) andalso
+            (not al_truthy(ScanBodyP)) andalso
+            al_truthy(xa_air_opt_gvn_no_succ_p(xa_air_blk_term(al_at(Blocks, 0))))) of
+            true -> Blk = al_at(Blocks, 0),
+            Insts = xa_air_blk_insts(Blk),
+            Term0 = xa_air_blk_term(Blk),
+            Battrs = xa_air_blk_attrs(Blk),
+            Ir = xa_air_opt_gvn_insts(
+                Insts,
+                0,
+                al_len(Insts),
+                xa_air_opt_gvn_av_empty(),
+                xa_air_opt_tags_has_p(Battrs, "cold"),
+                #{},
+                #{},
+                nil,
+                nil,
+                nil,
+                Valtbl
+            ),
+            Nsubst = al_nth(2, Ir),
+            Term = case (al_len(Nsubst) =:= 0) of
+                true -> Term0;
+                false -> xa_air_opt_subst_term(Term0, Nsubst)
+            end,
+            case (al_truthy(al_car(al_cdr(al_cdr(al_cdr(al_cdr(Ir)))))) orelse (not (Term =:= Term0))) of
+                true ->
+                    [
+                        al_vec([xa_air_mk_blk(0, xa_air_blk_name(Blk), xa_air_blk_params(Blk), al_nth(0, Ir), Term, Battrs)]),
+                        true,
+                        nil,
+                        RrOpt,
+                        nil
+                    ];
+                false -> [Blocks, nil, nil, RrOpt, nil]
+            end;
+            false -> RrIn = case (RrOpt =:= nil orelse RrOpt =:= []) of
                 true -> xa_air_opt_blks_rpo_opt(Blocks, Blkidx, HasHnd);
                 false -> RrOpt
             end,
@@ -1584,6 +1706,7 @@ xa_air_opt_gvn_opt_aux(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
                             ]
                     end
             end
+        end
     end.
 
 %% Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
@@ -3620,103 +3743,223 @@ xa_air_opt_gvn(Blocks, Blkidx, RrOpt, Hi, Valtbl) ->
     ).
 
 %% Records every incoming blk-ref edge count, and edge arguments only for blocks that declare block parameters.
-xa_air_opt_l_sc_add_edges_ops(Args, Blocks, Blkidx, InEdgesM, InCntM) ->
-    case (Args =:= nil orelse Args =:= []) of
-        true -> al_cons(InEdgesM, InCntM);
-        false ->
-            A = al_car(Args),
-            Tag = case (is_list(A) andalso A =/= []) of
-                true -> al_car(A);
+%% Unified in-place `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
+% local
+% !unique: InEdgesM: !map, InCntM: !map, AbnormalM: !map, HasCeM: !map
+% -spec xa_air_opt_l_sc_scan_u(any(), list(), any(), any(), integer(), any(), any(), integer(), integer(), any(), map(), map(), map(), map()) -> any().
+xa_air_opt_l_sc_scan_u(Rpo, Blocks, Blkidx, ScanBodyP, B, Targs, Insts, I, Ni, AbArgs, InEdgesM, InCntM, AbnormalM, HasCeM) ->
+    case (is_list(Targs) andalso Targs =/= []) of
+        true -> A = al_car(Targs),
+        Tag = case (is_list(A) andalso A =/= []) of
+            true -> al_car(A);
+            false -> nil
+        end,
+        Bref = case (Tag =:= 'blk-ref') of
+            true -> A;
+            false -> case ((Tag =:= 'sw-arm') andalso al_pairp(al_nth(2, A)) andalso (al_car(al_nth(2, A)) =:= 'blk-ref')) of
+                true -> al_nth(2, A);
                 false -> nil
-            end,
-            Bref = case (Tag =:= 'blk-ref') of
-                true -> A;
-                false -> case ((Tag =:= 'sw-arm') andalso al_pairp(al_nth(2, A)) andalso (al_car(al_nth(2, A)) =:= 'blk-ref')) of
-                    true -> al_nth(2, A);
-                    false -> nil
-                end
-            end,
-            Tid = case (Bref =:= nil orelse Bref =:= []) of
-                true -> nil;
-                false -> maps:get(al_nth(1, Bref), Blkidx, nil)
-            end,
-            case (Tid =:= nil orelse Tid =:= []) of
-                true -> xa_air_opt_l_sc_add_edges_ops(al_cdr(Args), Blocks, Blkidx, InEdgesM, InCntM);
-                false ->
-                    PrevC = maps:get(Tid, InCntM, nil),
-                    Nc = case (PrevC =:= nil orelse PrevC =:= []) of
-                        true -> 1;
-                        false -> al_wrap((PrevC + 1))
-                    end,
-                    Ne = case al_pairp(xa_air_blk_params(al_at(Blocks, Tid))) of
+            end
+        end,
+        Tid = case (Bref =:= nil orelse Bref =:= []) of
+            true -> nil;
+            false -> maps:get(al_nth(1, Bref), Blkidx, nil)
+        end,
+        case (Tid =:= nil orelse Tid =:= []) of
+            true ->
+                xa_air_opt_l_sc_scan_u(
+                    Rpo,
+                    Blocks,
+                    Blkidx,
+                    ScanBodyP,
+                    B,
+                    al_cdr(Targs),
+                    Insts,
+                    I,
+                    Ni,
+                    nil,
+                    InEdgesM,
+                    InCntM,
+                    AbnormalM,
+                    HasCeM
+                );
+            false ->
+                PrevC = maps:get(Tid, InCntM, nil),
+                Nc = case (PrevC =:= nil orelse PrevC =:= []) of
+                    true -> 1;
+                    false -> al_wrap((PrevC + 1))
+                end,
+                HasP = al_pairp(xa_air_blk_params(al_at(Blocks, Tid))),
+                xa_air_opt_l_sc_scan_u(
+                    Rpo,
+                    Blocks,
+                    Blkidx,
+                    ScanBodyP,
+                    B,
+                    al_cdr(Targs),
+                    Insts,
+                    I,
+                    Ni,
+                    nil,
+                    case al_truthy(HasP) of
                         true -> al_put(InEdgesM, Tid, al_cons(al_nth(2, Bref), maps:get(Tid, InEdgesM, nil)));
                         false -> InEdgesM
                     end,
-                    xa_air_opt_l_sc_add_edges_ops(al_cdr(Args), Blocks, Blkidx, Ne, al_put(InCntM, Tid, Nc))
-            end
-    end.
-
-%% Marks abnormal targets from h.catch.enter or h.case instructions and flags blocks containing h.catch.enter.
-xa_air_opt_l_sc_scan_body_insts(Insts, I, N, B, Blkidx, AbnormalM, HasCeM) ->
-    case (I >= N) of
-        true -> al_cons(AbnormalM, HasCeM);
-        false ->
-            Ins = al_at(Insts, I),
-            Op = xa_air_inst_op(Ins),
-            case ((Op =:= "h.catch.enter") orelse (Op =:= 'h.catch.enter')) of
-                true -> xa_air_opt_l_sc_scan_body_insts(
-                    Insts,
-                    al_wrap((I + 1)),
-                    N,
-                    B,
-                    Blkidx,
-                    xa_air_opt_gvn_abnormal_args(xa_air_inst_args(Ins), Blkidx, AbnormalM),
-                    al_put(HasCeM, B, true)
-                );
-                false -> case ((Op =:= "h.case") orelse (Op =:= 'h.case')) of
-                    true -> xa_air_opt_l_sc_scan_body_insts(
-                        Insts,
-                        al_wrap((I + 1)),
-                        N,
-                        B,
-                        Blkidx,
-                        xa_air_opt_gvn_abnormal_args(xa_air_inst_args(Ins), Blkidx, AbnormalM),
-                        HasCeM
-                    );
-                    false -> xa_air_opt_l_sc_scan_body_insts(Insts, al_wrap((I + 1)), N, B, Blkidx, AbnormalM, HasCeM)
-                end
-            end
-    end.
-
-%% Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata.
-xa_air_opt_l_sc_scan_rpo(Rpo, Blocks, Blkidx, ScanBodyP, InEdgesM, InCntM, AbnormalM, HasCeM) ->
-    case (Rpo =:= nil orelse Rpo =:= []) of
-        true -> [InEdgesM, InCntM, AbnormalM, HasCeM];
-        false ->
-            B = al_car(Rpo),
-            Blk = al_at(Blocks, B),
-            Term = xa_air_blk_term(Blk),
-            Er = case (Term =:= nil orelse Term =:= []) of
-                true -> al_cons(InEdgesM, InCntM);
-                false -> xa_air_opt_l_sc_add_edges_ops(xa_air_term_args(Term), Blocks, Blkidx, InEdgesM, InCntM)
+                    al_put(InCntM, Tid, Nc),
+                    AbnormalM,
+                    HasCeM
+                )
+        end;
+        false -> case (is_list(AbArgs) andalso AbArgs =/= []) of
+            true -> A_1 = al_car(AbArgs),
+            Ref = case (xa_air_v_op_tag(A_1) =:= 'sw-arm') of
+                true -> al_nth(2, A_1);
+                false -> A_1
             end,
-            Br = case al_truthy(ScanBodyP) of
-                true ->
-                    Insts = xa_air_blk_insts(Blk),
-                    xa_air_opt_l_sc_scan_body_insts(Insts, 0, al_len(Insts), B, Blkidx, AbnormalM, HasCeM);
-                false -> al_cons(AbnormalM, HasCeM)
+            S = case (xa_air_v_op_tag(Ref) =:= 'blk-ref') of
+                true -> maps:get(al_nth(1, Ref), Blkidx, nil);
+                false -> nil
             end,
-            xa_air_opt_l_sc_scan_rpo(
-                al_cdr(Rpo),
+            xa_air_opt_l_sc_scan_u(
+                Rpo,
                 Blocks,
                 Blkidx,
                 ScanBodyP,
-                al_car(Er),
-                al_cdr(Er),
-                al_car(Br),
-                al_cdr(Br)
-            )
+                B,
+                nil,
+                Insts,
+                I,
+                Ni,
+                al_cdr(AbArgs),
+                InEdgesM,
+                InCntM,
+                case (S =:= nil orelse S =:= []) of
+                    true -> AbnormalM;
+                    false -> al_put(AbnormalM, S, true)
+                end,
+                HasCeM
+            );
+            false -> case (I < Ni) of
+                true -> Ins = al_at(Insts, I),
+                Op = xa_air_inst_op(Ins),
+                case ((Op =:= "h.catch.enter") orelse (Op =:= 'h.catch.enter')) of
+                    true -> xa_air_opt_l_sc_scan_u(
+                        Rpo,
+                        Blocks,
+                        Blkidx,
+                        ScanBodyP,
+                        B,
+                        nil,
+                        Insts,
+                        al_wrap((I + 1)),
+                        Ni,
+                        xa_air_inst_args(Ins),
+                        InEdgesM,
+                        InCntM,
+                        AbnormalM,
+                        al_put(HasCeM, B, true)
+                    );
+                    false -> case ((Op =:= "h.case") orelse (Op =:= 'h.case')) of
+                        true -> xa_air_opt_l_sc_scan_u(
+                            Rpo,
+                            Blocks,
+                            Blkidx,
+                            ScanBodyP,
+                            B,
+                            nil,
+                            Insts,
+                            al_wrap((I + 1)),
+                            Ni,
+                            xa_air_inst_args(Ins),
+                            InEdgesM,
+                            InCntM,
+                            AbnormalM,
+                            HasCeM
+                        );
+                        false -> xa_air_opt_l_sc_scan_u(
+                            Rpo,
+                            Blocks,
+                            Blkidx,
+                            ScanBodyP,
+                            B,
+                            nil,
+                            Insts,
+                            al_wrap((I + 1)),
+                            Ni,
+                            nil,
+                            InEdgesM,
+                            InCntM,
+                            AbnormalM,
+                            HasCeM
+                        )
+                    end
+                end;
+                false -> case (Rpo =:= nil orelse Rpo =:= []) of
+                    true -> [InEdgesM, InCntM, AbnormalM, HasCeM];
+                    false -> Nb = al_car(Rpo),
+                    Blk = al_at(Blocks, Nb),
+                    Term = xa_air_blk_term(Blk),
+                    Is = case al_truthy(ScanBodyP) of
+                        true -> xa_air_blk_insts(Blk);
+                        false -> nil
+                    end,
+                    xa_air_opt_l_sc_scan_u(
+                        al_cdr(Rpo),
+                        Blocks,
+                        Blkidx,
+                        ScanBodyP,
+                        Nb,
+                        case (Term =:= nil orelse Term =:= []) of
+                            true -> nil;
+                            false -> xa_air_term_args(Term)
+                        end,
+                        Is,
+                        0,
+                        case (Is =:= nil orelse Is =:= []) of
+                            true -> 0;
+                            false -> al_len(Is)
+                        end,
+                        nil,
+                        InEdgesM,
+                        InCntM,
+                        AbnormalM,
+                        HasCeM
+                    )
+                end
+            end
+        end
     end.
+
+%% Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
+xa_air_opt_l_sc_scan_rpo(Rpo, Blocks, Blkidx, ScanBodyP, InEdgesM, InCntM, AbnormalM, HasCeM) ->
+    xa_air_opt_l_sc_scan_u(
+        Rpo,
+        Blocks,
+        Blkidx,
+        ScanBodyP,
+        0,
+        nil,
+        nil,
+        0,
+        0,
+        nil,
+        case (al_len(InEdgesM) =:= 0) of
+            true -> #{};
+            false -> xa_air_copy_to_umap(maps:keys(InEdgesM), InEdgesM, #{})
+        end,
+        case (al_len(InCntM) =:= 0) of
+            true -> #{};
+            false -> xa_air_copy_to_umap(maps:keys(InCntM), InCntM, #{})
+        end,
+        case (al_len(AbnormalM) =:= 0) of
+            true -> #{};
+            false -> xa_air_copy_to_umap(maps:keys(AbnormalM), AbnormalM, #{})
+        end,
+        case (al_len(HasCeM) =:= 0) of
+            true -> #{};
+            false -> xa_air_copy_to_umap(maps:keys(HasCeM), HasCeM, #{})
+        end
+    ).
 
 %% Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 %% `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic

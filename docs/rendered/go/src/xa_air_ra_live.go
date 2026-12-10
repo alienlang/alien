@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -2076,9 +2077,440 @@ func xaAirRaLivBmDispatch(w any, maxBlks any, preFn any, wlFn any, decFn any) an
 	return alQuasiquote(alList(alSym("let"), alList(alList(alUnquote(pre), alList(alUnquote(preFn), alSym("blks"), 0, alSym("nblks"), nil, nil, nil, nil, nil))), alList(alSym("cond"), alList(alList(alSym("null"), alUnquote(pre)), alList(alSym("xa-air-ra-liveness-general"), alSym("mfn"), alSym("order"), alSym("max-iters"))), alList(alList(alSym("fx>"), alSym("nblks"), alUnquote(maxBlks)), alList(alSym("xa-air-ra-liveness-general-ha"), alSym("mfn"), alSym("order"), alSym("max-iters"), alList(alSym("nth"), 4, alUnquote(pre)))), alList(true, alList(alSym("let*"), alList(alList(alUnquote(front), alList(alSym("reverse"), alSym("order"))), alList(alUnquote(wl), alList(alSym("xa-air-ra-liv-st-wl"), alUnquote(front), alSym("nblks"))), alList(alUnquote(eff), alList(alSym("if"), alList(alSym("and"), alList(alSym("numberp"), alSym("max-iters")), alList(alSym("fx>"), alSym("max-iters"), 0)), alSym("max-iters"), alList(alSym("fx*"), alSym("nblks"), 32))), alList(alUnquote(res), alList(alUnquote(wlFn), alList(alSym("cons"), alUnquote(front), nil), alUnquote(wl), 0, 0, alSym("blks"), alSym("nblks"), alList(alSym("nth"), 0, alUnquote(pre)), alList(alSym("nth"), 1, alUnquote(pre)), alList(alSym("nth"), 2, alUnquote(pre)), alList(alSym("nth"), 3, alUnquote(pre)), alList(alSym("xa-air-ra-liv-preds-pv"), alSym("blks"), alSym("nblks")), alList(alSym("xa-air-ra-liv-st-new"), alUnquote(front), alUnquote(wl), alUnquote(w), alSym("nblks")), 0, alUnquote(eff))), alList(alUnquote(st), alList(alSym("nth"), 0, alUnquote(res)))), alList(alSym("list"), alList(alUnquote(decFn), alUnquote(st), 0, 0, alSym("nblks"), nil), alList(alUnquote(decFn), alUnquote(st), alList(alSym("fx*"), alUnquote(w), alSym("nblks")), 0, alSym("nblks"), nil), alList(alSym("nth"), 1, alUnquote(res)), alList(alSym("nth"), 2, alUnquote(res)), alList(alSym("nth"), 4, alUnquote(pre))))))))
 }
 
-// Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
-// to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`. A bitmask solver keeps its
-// in-place state vector within 4000 slots (larger vectors leave the nursery, where every in-place update copies).
+// Sets bit `v` in `(nw+1)`-word `!i64-vec` `bv` (slot `nw` marks out-of-range); returns updated `bv`.
+// local
+// !unique: bv: !i64-vec, -> !i64-vec
+func xaAirRaBmnSet(bv []int64, v any, nw int64, lim int64) []int64 {
+	if ((!numberp(v)) || (v < 0) || (v >= lim)) {
+		return i64VecSet(bv, nw, 1)
+	} else {
+		w := alWrap(alDiv(v, 60))
+		b := alWrap((v - alWrap((w * 60))))
+		return i64VecSet(bv, w, (alVecRef(bv, w) | alWrap(alShl(1, b))))
+	}
+}
+
+// Fused single-function `!i64-vec` block use/def scanner (keeps both `uv` and `dv` uniquely owned without borrows).
+// local
+// !unique: uv: !i64-vec, dv: !i64-vec
+func xaAirRaLivBmnBlkUd(minsts any, i int64, n int64, nw int64, lim int64, uops any, dops any, uv []int64, dv []int64, hasA any) any {
+	if pairp(uops) {
+		v := alVecRef(alHead(uops), 1)
+		if ((!numberp(v)) || (v < 0) || (v >= lim)) {
+			return xaAirRaLivBmnBlkUd(minsts, i, n, nw, lim, alTail(uops), dops, i64VecSet(uv, nw, 1), dv, hasA)
+		} else {
+			w := alWrap(alDiv(v, 60))
+			bit := alWrap(alShl(1, alWrap((v - alWrap((w * 60))))))
+			return xaAirRaLivBmnBlkUd(
+				minsts,
+				i,
+				n,
+				nw,
+				lim,
+				alTail(uops),
+				dops,
+				func() any { if ((alVecRef(dv, w) & bit) == 0) { return i64VecSet(uv, w, (alVecRef(uv, w) | bit)) }; return uv }(),
+				dv,
+				hasA,
+			)
+		}
+	} else if pairp(dops) {
+		return xaAirRaLivBmnBlkUd(
+			minsts,
+			i,
+			n,
+			nw,
+			lim,
+			nil,
+			alTail(dops),
+			uv,
+			xaAirRaBmnSet(dv, alVecRef(alHead(dops), 1), nw, lim),
+			hasA,
+		)
+	} else if (i >= n) {
+		if ((alVecRef(uv, nw) == 0) && (alVecRef(dv, nw) == 0)) {
+			return []any{uv, dv, hasA}
+		} else {
+			return nil
+		}
+	} else {
+		mi := alVecRef(minsts, i)
+		return xaAirRaLivBmnBlkUd(
+			minsts,
+			alWrap((i + 1)),
+			n,
+			nw,
+			lim,
+			alVecRef(mi, 1),
+			alVecRef(mi, 2),
+			uv,
+			dv,
+			alOr(hasA, func() any { return (!((alVecRef(mi, 4) & 16) == 0)) }),
+		)
+	}
+}
+
+// Encodes vreg list `xs` into an `(nw+1)`-word `!i64-vec` (slot `nw` flags OOB).
+// local
+// !unique: bv: !i64-vec, -> !i64-vec
+func xaAirRaBmnFromList(xs any, nw int64, lim int64, bv []int64) []int64 {
+	if (xs == nil) {
+		return bv
+	} else {
+		return xaAirRaBmnFromList(alTail(xs), nw, lim, xaAirRaBmnSet(bv, alHead(xs), nw, lim))
+	}
+}
+
+// Encodes edge-copy source vreg IDs into `(nw+1)`-word `!i64-vec` `bv` (slot `nw` flags OOB).
+// local
+// !unique: bv: !i64-vec, -> !i64-vec
+func xaAirRaLivBmnEcSrcs(pairs any, nw int64, lim int64, bv []int64) []int64 {
+	if (pairs == nil) {
+		return bv
+	} else {
+		return xaAirRaLivBmnEcSrcs(alTail(pairs), nw, lim, xaAirRaBmnSet(bv, alTail(alHead(pairs)), nw, lim))
+	}
+}
+
+// Bitwise-ORs `nw` words of `b` into `!i64-vec` `a`.
+// local
+// !unique: a: !i64-vec, -> !i64-vec
+func xaAirRaBmnOrInto(w int64, nw int64, a []int64, b any) []int64 {
+	if (w >= nw) {
+		return a
+	} else {
+		return xaAirRaBmnOrInto(alWrap((w + 1)), nw, i64VecSet(a, w, (alVecRef(a, w) | alVecRef(b, w))), b)
+	}
+}
+
+// Builds a per-successor assoc list of `nw`-word edge-copy source `i64-vec`s, or nil on out-of-range.
+// local
+func xaAirRaLivBmnEcMap(ecs any, nw int64, lim int64, ecMap any) any {
+	if (ecs == nil) {
+		if (ecMap == nil) {
+			return []any{}
+		} else {
+			return ecMap
+		}
+	} else {
+		e := alHead(ecs)
+		sbid := nth(0, e)
+		var srcs []int64 = xaAirRaLivBmnEcSrcs(nth(1, e), nw, lim, i64VecMake(alWrap((nw + 1)), 0)) // !unique
+		if (!(alVecRef(srcs, nw) == 0)) {
+			return nil
+		} else {
+			prev := func() any { if vecp(ecMap) { return nil }; return xaAirRaAlistGetInt(sbid, ecMap) }()
+			merged := func() any { if (prev == nil) { return srcs }; return xaAirRaBmnOrInto(0, nw, srcs, prev) }()
+			return xaAirRaLivBmnEcMap(
+				alTail(ecs),
+				nw,
+				lim,
+				xaAirRaAlistPutInt(
+					sbid,
+					merged,
+					func() any { if vecp(ecMap) { return nil }; return ecMap }(),
+					nil,
+				),
+			)
+		}
+	}
+}
+
+// Precomputes `nw`-word bitmask tables and arena presence across all blocks.
+// local
+func xaAirRaLivBmnPre(blks any, i int64, nblks int64, nw int64, lim int64, useAcc any, defAcc any, paramAcc any, ecAcc any, hasA any) any {
+	if (i >= nblks) {
+		return []any{
+			xaAirListToVec(reverse(useAcc)),
+			xaAirListToVec(reverse(defAcc)),
+			xaAirListToVec(reverse(paramAcc)),
+			xaAirListToVec(reverse(ecAcc)),
+			hasA,
+		}
+	} else {
+		blk := alVecRef(blks, i)
+		minsts := alVecRef(blk, 4)
+		ud := xaAirRaLivBmnBlkUd(
+			minsts,
+			0,
+			alLen(minsts),
+			nw,
+			lim,
+			nil,
+			nil,
+			i64VecMake(alWrap((nw + 1)), 0),
+			i64VecMake(alWrap((nw + 1)), 0),
+			hasA,
+		)
+		if (ud == nil) {
+			return nil
+		} else {
+			pBm := xaAirRaBmnFromList(alVecRef(blk, 3), nw, lim, i64VecMake(alWrap((nw + 1)), 0))
+			if (!(alVecRef(pBm, nw) == 0)) {
+				return nil
+			} else {
+				ecMap := xaAirRaLivBmnEcMap(alVecRef(blk, 6), nw, lim, nil)
+				if (ecMap == nil) {
+					return nil
+				} else {
+					return xaAirRaLivBmnPre(
+						blks,
+						alWrap((i + 1)),
+						nblks,
+						nw,
+						lim,
+						alCons(nth(0, ud), useAcc),
+						alCons(nth(1, ud), defAcc),
+						alCons(pBm, paramAcc),
+						alCons(ecMap, ecAcc),
+						nth(2, ud),
+					)
+				}
+			}
+		}
+	}
+}
+
+// Zeros `nw` scratch words starting at `scr` in `!i64-vec` `st`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivBmnZero(j int64, nw int64, scr int64, st []int64) []int64 {
+	if (j >= nw) {
+		return st
+	} else {
+		return xaAirRaLivBmnZero(alWrap((j + 1)), nw, scr, i64VecSet(st, alWrap((scr + j)), 0))
+	}
+}
+
+// ORs one successor's `(live-in(s) & ~param(s)) | ec(b->s)` into scratch `[scr, scr + nw)`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivBmnOrSucc(j int64, nw int64, sbase int64, scr int64, sp any, ec any, st []int64) []int64 {
+	if (j >= nw) {
+		return st
+	} else {
+		e := (xaAirRaBmAndnot(alVecRef(st, alWrap((sbase + j))), alVecRef(sp, j)) | func() any { if (ec == nil) { return 0 }; return alVecRef(ec, j) }())
+		cur := alVecRef(st, alWrap((scr + j)))
+		nv := (cur | e)
+		return xaAirRaLivBmnOrSucc(
+			alWrap((j + 1)),
+			nw,
+			sbase,
+			scr,
+			sp,
+			ec,
+			func() any { if (nv == cur) { return st }; return i64VecSet(st, alWrap((scr + j)), nv) }(),
+		)
+	}
+}
+
+// Accumulates `nw`-word live-out over successors `succs` into scratch `[scr, scr + nw)`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivBmnOut(succs any, n int64, nw int64, scr int64, paramVec any, ecMap any, st []int64) []int64 {
+	if (succs == nil) {
+		return st
+	} else {
+		s := alHead(succs)
+		if ((s >= 0) && (s < n)) {
+			sp := alVecRef(paramVec, s)
+			ec := func() any { if vecp(ecMap) { return nil }; return xaAirRaAlistGetInt(s, ecMap) }()
+			return xaAirRaLivBmnOut(
+				alTail(succs),
+				n,
+				nw,
+				scr,
+				paramVec,
+				ecMap,
+				xaAirRaLivBmnOrSucc(0, nw, alWrap((nw * s)), scr, sp, ec, st),
+			)
+		} else {
+			return xaAirRaLivBmnOut(alTail(succs), n, nw, scr, paramVec, ecMap, st)
+		}
+	}
+}
+
+// Commits scratch live-out and recomputes live-in for block `bid`, setting `st[scr]` to 1 iff live-in changed.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+func xaAirRaLivBmnCommit(j int64, nw int64, ib int64, ob int64, scr int64, uv any, dv any, chg int64, st []int64) []int64 {
+	if (j >= nw) {
+		return i64VecSet(st, scr, chg)
+	} else {
+		no := alVecRef(st, alWrap((scr + j)))
+		ni := (alVecRef(uv, j) | xaAirRaBmAndnot(no, alVecRef(dv, j)))
+		oi := alVecRef(st, alWrap((ib + j)))
+		oo := alVecRef(st, alWrap((ob + j)))
+		var st1 []int64 = func() any { if (no == oo) { return st }; return i64VecSet(st, alWrap((ob + j)), no) }() // !unique
+		var st2 []int64 = func() any { if (ni == oi) { return st1 }; return i64VecSet(st1, alWrap((ib + j)), ni) }() // !unique
+		return xaAirRaLivBmnCommit(
+			alWrap((j + 1)),
+			nw,
+			ib,
+			ob,
+			scr,
+			uv,
+			dv,
+			func() any { if (ni == oi) { return chg }; return 1 }(),
+			st2,
+		)
+	}
+}
+
+// General `nw`-word FIFO worklist liveness solver (same termination/truncation contract as 60/120/240-bit solvers).
+// local
+// !unique: st: !i64-vec
+func xaAirRaLivBmnWl(q any, wl any, k int64, e int64, cx any, st []int64, iters int64) any {
+	blks := alVecRef(cx, 0)
+	n := alVecRef(cx, 1)
+	nw := alVecRef(cx, 2)
+	fbase := alVecRef(cx, 3)
+	scr := alVecRef(cx, 4)
+	pv := alVecRef(cx, 9)
+	maxIters := alVecRef(cx, 10)
+	if (k < e) {
+		b := alVecRef(pv, alWrap((alWrap((2 * n)) + k)))
+		if (wl >= 0) {
+			bit := alWrap(alShl(1, b))
+			if ((wl & bit) == 0) {
+				return xaAirRaLivBmnWl(xaAirRaQPush(b, q), (wl | bit), alWrap((k + 1)), e, cx, st, iters)
+			} else {
+				return xaAirRaLivBmnWl(q, wl, alWrap((k + 1)), e, cx, st, iters)
+			}
+		} else if (alVecRef(st, alWrap((fbase + b))) == 0) {
+			return xaAirRaLivBmnWl(
+				xaAirRaQPush(b, q),
+				wl,
+				alWrap((k + 1)),
+				e,
+				cx,
+				i64VecSet(st, alWrap((fbase + b)), 1),
+				iters,
+			)
+		} else {
+			return xaAirRaLivBmnWl(q, wl, alWrap((k + 1)), e, cx, st, iters)
+		}
+	} else if alTruthy(xaAirRaQEmptyP(q)) {
+		return []any{st, iters, nil}
+	} else if ((maxIters > 0) && (iters >= maxIters)) {
+		return []any{st, iters, true}
+	} else {
+		pop := xaAirRaQPop(q)
+		bid := alHead(pop)
+		q1 := alTail(pop)
+		var st1 []int64 = func() any { if (wl < 0) { return i64VecSet(st, alWrap((fbase + bid)), 0) }; return st }() // !unique
+		var st2 []int64 = xaAirRaLivBmnOut(
+			alVecRef(alVecRef(blks, bid), 5),
+			n,
+			nw,
+			scr,
+			alVecRef(cx, 7),
+			alVecRef(alVecRef(cx, 8), bid),
+			xaAirRaLivBmnZero(0, nw, scr, st1),
+		) // !unique
+		ib := alWrap((nw * bid))
+		ob := alWrap((alWrap((nw * n)) + ib))
+		var st3 []int64 = xaAirRaLivBmnCommit(
+			0,
+			nw,
+			ib,
+			ob,
+			scr,
+			alVecRef(alVecRef(cx, 5), bid),
+			alVecRef(alVecRef(cx, 6), bid),
+			0,
+			st2,
+		) // !unique
+		chg := alVecRef(st3, scr)
+		wl1 := func() any { if (wl < 0) { return wl }; return xaAirRaBmAndnot(wl, alWrap(alShl(1, bid))) }()
+		if (chg == 0) {
+			return xaAirRaLivBmnWl(q1, wl1, 0, 0, cx, st3, alWrap((iters + 1)))
+		} else {
+			return xaAirRaLivBmnWl(
+				q1,
+				wl1,
+				xaAirRaLpStart(pv, bid),
+				alVecRef(pv, bid),
+				cx,
+				st3,
+				alWrap((iters + 1)),
+			)
+		}
+	}
+}
+
+// Decodes `nw` words at `[k, k + nw)` into a reversed ascending integer list.
+// local
+func xaAirRaLivBmnDecWords(st any, k int64, w int64, nw int64, acc any) any {
+	if (w >= nw) {
+		return acc
+	} else {
+		return xaAirRaLivBmnDecWords(
+			st,
+			k,
+			alWrap((w + 1)),
+			nw,
+			xaAirRaBmToListRev(alVecRef(st, alWrap((k + w))), alWrap((60 * w)), acc),
+		)
+	}
+}
+
+// Decodes `nw`-word sets of blocks `[i, n)` at word base `base` into canonical ascending integer-set lists.
+// local
+func xaAirRaLivBmnDecode(st any, base int64, nw int64, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAirRaLivBmnDecode(
+			st,
+			base,
+			nw,
+			alWrap((i + 1)),
+			n,
+			alCons(reverse(xaAirRaLivBmnDecWords(st, alWrap((base + alWrap((nw * i)))), 0, nw, nil)), acc),
+		)
+	}
+}
+
+// General `nw`-word bitmask liveness driver for `240 < nv <= 2400` when state size fits within 4000 slots.
+// local
+func xaAirRaLivenessBmn(mfn any, blks any, nblks int64, nw int64, order any, maxIters any) any {
+	lim := alWrap((60 * nw))
+	pre := xaAirRaLivBmnPre(blks, 0, nblks, nw, lim, nil, nil, nil, nil, nil)
+	if (pre == nil) {
+		return xaAirRaLivenessGeneral(mfn, order, maxIters)
+	} else {
+		front := reverse(order)
+		wl := xaAirRaLivStWl(front, nblks)
+		eff := func() any { if (numberp(maxIters) && (maxIters > 0)) { return maxIters }; return alWrap((nblks * 32)) }()
+		fbase := alWrap((alWrap((2 * nw)) * nblks))
+		cx := []any{
+			blks,
+			nblks,
+			nw,
+			fbase,
+			alWrap((fbase + nblks)),
+			nth(0, pre),
+			nth(1, pre),
+			nth(2, pre),
+			nth(3, pre),
+			xaAirRaLivPredsPv(blks, nblks),
+			eff,
+		}
+		res := xaAirRaLivBmnWl(alCons(front, nil), wl, 0, 0, cx, xaAirRaLivStNew(front, wl, nw, nblks), 0)
+		st := nth(0, res)
+		return []any{
+			xaAirRaLivBmnDecode(st, 0, nw, 0, nblks, nil),
+			xaAirRaLivBmnDecode(st, alWrap((nw * nblks)), nw, 0, nblks, nil),
+			nth(1, res),
+			nth(2, res),
+			nth(4, pre),
+		}
+	}
+}
+
+// Top-level liveness entry point dispatching to 60-bit, 120-bit, 240-bit, or general W-word bitmask solvers before
+// falling back to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
 func xaAirRaLiveness(mfn any, order any, maxIters any) any {
 	blks := alVecRef(mfn, 3)
 	nblks := alLen(blks)
@@ -2119,6 +2551,17 @@ func xaAirRaLiveness(mfn any, order any, maxIters any) any {
 		return xaAirRaLivBmDispatch(2, 799, xaAirRaLivBm2Precompute, xaAirRaLivBm2WlLoop, xaAirRaLivBm2Decode)
 	} else if ((nv <= 240) && alTruthy(xaAirRaLivVregsLimOkP(vregs, 0, nv, 240))) {
 		return xaAirRaLivBmDispatch(4, 443, xaAirRaLivBm4Precompute, xaAirRaLivBm4WlLoop, xaAirRaLivBm4Decode)
+	} else if ((nv <= 2400) &&
+		alTruthy(func() any {
+			nw := alWrap(alDiv(alWrap((nv + 59)), 60))
+			return alAnd(
+				(alWrap((alWrap((alWrap((alWrap((2 * nw)) * nblks)) + nblks)) + nw)) <= 4000),
+				func() any {
+					return xaAirRaLivVregsLimOkP(vregs, 0, nv, alWrap((60 * nw)))
+				},
+			)
+		}())) {
+		return xaAirRaLivenessBmn(mfn, blks, nblks, alWrap(alDiv(alWrap((nv + 59)), 60)), order, maxIters)
 	} else {
 		return xaAirRaLivenessGeneral(mfn, order, maxIters)
 	}

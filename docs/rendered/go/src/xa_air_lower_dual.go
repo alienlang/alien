@@ -2018,10 +2018,18 @@ func xaAirIntFpRetRegP(lay any, fidx any) bool {
 
 // Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 func xaAirIntAbiAttr(ins any) any {
-	if (!pairp(ins)) {
+	tag := func() any {
+		if vecp(ins) {
+			return alVecRef(ins, 0)
+		} else if pairp(ins) {
+			return alHead(ins)
+		} else {
+			return nil
+		}
+	}()
+	if (tag == nil) {
 		return nil
 	} else {
-		tag := alHead(ins)
 		attrs := func() any {
 			if alEq(tag, alSym("air-inst")) {
 				return xaAirInstAttrs(ins)
@@ -3219,7 +3227,7 @@ func xaAirW13bVerifyAbiBlks(blks any, b any, nb any, fm any) any {
 			return e1
 		} else {
 			tm := xaAirBlkTerm(blk)
-			top := func() any { if pairp(tm) { return alStr(xaAirTermOp(tm)) }; return "" }()
+			top := func() any { if (!(tm == nil)) { return alStr(xaAirTermOp(tm)) }; return "" }()
 			e2 := func() any { if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) { return xaAirW13bVerifyAbiSite(tm, xaAirTermArgs(tm), nil, fm) }; return nil }()
 			if (!(e2 == nil)) {
 				return e2

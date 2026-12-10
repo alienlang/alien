@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -2044,10 +2047,11 @@ export function xaCwhMerge(rs: unknown, ps: unknown, oks: unknown, fresh: unknow
 }
 
 /**
- * One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
- * `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+ * One closed-world walk under hypotheses `hyps`, returning `(list sr ctx1 logs)` so `xa-cwh-solve` can reuse the base
+ * pass's converged return kinds, caller graph, and logs for incremental hypothesis iterations.
  */
-export function xaCwhPass(defs: unknown, sqs: unknown, ir: unknown, cands: unknown, fnSigs: unknown, elig: unknown, hyps: unknown): unknown {
+// local
+function xaCwhPassRaw(defs: unknown, sqs: unknown, ir: unknown, cands: unknown, fnSigs: unknown, elig: unknown, hyps: unknown): unknown {
   const names = tail(ir);
   const bottoms = xaAirLCwBotKinds(names, new Map());
   const eh = cons(elig, hyps);
@@ -2090,10 +2094,149 @@ export function xaCwhPass(defs: unknown, sqs: unknown, ir: unknown, cands: unkno
     new Map(),
     new Map()
   ];
-  if ((tail(fx_2) === null)) {
-    return xaAirLCwScanDefs(defs, sqs, sctx, new Map());
+  const sr = (
+    (tail(fx_2) === null)
+      ? xaAirLCwScanDefs(defs, sqs, sctx, new Map())
+      : xaAirLCwScanLogged(defs, sqs, head(ir), tail(fx_2), sctx, new Map())
+  );
+  return [sr, ctx1, tail(fx_2)];
+}
+
+/**
+ * One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+ * `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+ */
+export function xaCwhPass(defs: unknown, sqs: unknown, ir: unknown, cands: unknown, fnSigs: unknown, elig: unknown, hyps: unknown): unknown {
+  return nth(0n, xaCwhPassRaw(defs, sqs, ir, cands, fnSigs, elig, hyps));
+}
+
+/** Seeds the backward BFS queue and seen set with every hypothesis target in `dm`, then runs `xa-cwh-aff-bfs`. */
+// local
+/** @unique seen: !map */
+function xaCwhAffSeed(ks: unknown, callers: unknown, dm: unknown, wl: unknown, seen: ReadonlyMap<unknown, unknown>): unknown {
+  if ((ks === null)) {
+    return xaCwhAffBfs(wl, null, callers, dm, seen, wl);
   } else {
-    return xaAirLCwScanLogged(defs, sqs, head(ir), tail(fx_2), sctx, new Map());
+    const nm = head(ks);
+    if ((al_truthy(xaSbHasP(nm, dm)) && (!seen.has(nm)))) {
+      return xaCwhAffSeed(tail(ks), callers, dm, cons(nm, wl), mapPut(seen, nm, true));
+    } else {
+      return xaCwhAffSeed(tail(ks), callers, dm, wl, seen);
+    }
+  }
+}
+
+/**
+ * Backward BFS over caller graph `callers`: collects every inferred def in `dm` that is in `hyps` or transitively calls
+ * one, returning `(aff-list . aff-set)`.
+ */
+// local
+/** @unique seen: !map */
+function xaCwhAffBfs(wl: unknown, csRem: unknown, callers: unknown, dm: unknown, seen: ReadonlyMap<unknown, unknown>, acc: unknown): unknown {
+  if (pairp(csRem)) {
+    const c = head(csRem);
+    if ((al_truthy(xaSbHasP(c, dm)) && (!seen.has(c)))) {
+      return xaCwhAffBfs(cons(c, wl), tail(csRem), callers, dm, mapPut(seen, c, true), cons(c, acc));
+    } else {
+      return xaCwhAffBfs(wl, tail(csRem), callers, dm, seen, acc);
+    }
+  } else if ((wl === null)) {
+    return cons(acc, seen);
+  } else {
+    const nm = head(wl);
+    const cs = xaSbGetVal(nm, callers);
+    return xaCwhAffBfs(tail(wl), ((cs === null) ? null : mapKeys(cs)), callers, dm, seen, acc);
+  }
+}
+
+/** Resets return kinds of affected defs `xs` to `'bot` while leaving all unaffected entries of `rk` intact. */
+// local
+function xaCwhResetRk(xs: unknown, rk: unknown): unknown {
+  if ((xs === null)) {
+    return rk;
+  } else {
+    return xaCwhResetRk(tail(xs), xaSbPut(head(xs), sym("bot"), rk));
+  }
+}
+
+/**
+ * Incremental closed-world walk under `hyps`: re-runs `xa-air-l-cw-fix` only on the backward-reachable affected subset
+ * from `hyps` (reusing `base`'s converged return kinds, caller graph, memo caches, and logs for all unaffected defs).
+ */
+// local
+function xaCwhPassInc(defs: unknown, sqs: unknown, ir: unknown, cands: unknown, fnSigs: unknown, elig: unknown, hyps: unknown, base: unknown): unknown {
+  const logs0 = nth(2n, base);
+  if ((logs0 === null)) {
+    return xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps);
+  } else {
+    const dm = head(ir);
+    const names = tail(ir);
+    const ctxB = nth(1n, base);
+    const rk0 = al_vec_ref(ctxB, 4n);
+    const callers0 = al_vec_ref(ctxB, 5n);
+    const bcache0 = al_vec_ref(ctxB, 8n);
+    const rcache0 = al_vec_ref(ctxB, 9n);
+    const aff = xaCwhAffSeed(mapKeys(hyps), callers0, dm, null, new Map());
+    const affList = head(aff);
+    const affSet = tail(aff);
+    const eh = cons(elig, hyps);
+    if ((affList === null)) {
+      const sctx = [
+        cands,
+        fnSigs,
+        xaAirLCwInitProofs(mapKeys(cands), cands, new Map()),
+        new Map(),
+        rk0,
+        new Map(),
+        null,
+        null,
+        bcache0,
+        rcache0,
+        eh,
+        new Map(),
+        new Map()
+      ];
+      return xaAirLCwScanLogged(defs, sqs, dm, logs0, sctx, new Map());
+    } else {
+      const rkSeed = xaCwhResetRk(affList, rk0);
+      const ctx0 = [
+        cands,
+        fnSigs,
+        new Map(),
+        new Map(),
+        rkSeed,
+        callers0,
+        null,
+        null,
+        bcache0,
+        rcache0,
+        eh,
+        new Map(),
+        new Map()
+      ];
+      const fx_2 = xaAirLCwFix(affList, affSet, dm, ctx0, al_wrap((al_wrap((8n * xaListLen(names))) + 64n)), logs0);
+      const ctx1 = head(fx_2);
+      const sctx = [
+        cands,
+        fnSigs,
+        xaAirLCwInitProofs(mapKeys(cands), cands, new Map()),
+        new Map(),
+        al_vec_ref(ctx1, 4n),
+        new Map(),
+        null,
+        null,
+        al_vec_ref(ctx1, 8n),
+        al_vec_ref(ctx1, 9n),
+        eh,
+        new Map(),
+        new Map()
+      ];
+      if ((tail(fx_2) === null)) {
+        return xaAirLCwScanDefs(defs, sqs, sctx, new Map());
+      } else {
+        return xaAirLCwScanLogged(defs, sqs, dm, tail(fx_2), sctx, new Map());
+      }
+    }
   }
 }
 
@@ -2103,25 +2246,27 @@ export function xaCwhPass(defs: unknown, sqs: unknown, ir: unknown, cands: unkno
  */
 export function xaCwhSolve(defs: unknown, sqs: unknown, cands: unknown, fnSigs: unknown, elig: unknown): unknown {
   const ir = xaAirLCwInferDefs(defs, sqs, new Map(), null);
-  const sr0 = xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, new Map());
+  const b0 = xaCwhPassRaw(defs, sqs, ir, cands, fnSigs, elig, new Map());
+  const sr0 = nth(0n, b0);
   const seeds = xaCwhSeeds(defs, sqs, elig, head(sr0), new Map());
   if ((al_len(seeds) === 0n)) {
     return sr0;
   } else {
-    return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, seeds, sr0, 0n);
+    return xaCwhIterInc(defs, sqs, ir, cands, fnSigs, elig, seeds, sr0, b0, 0n);
   }
 }
 
-/** Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses. */
-export function xaCwhIter(defs: unknown, sqs: unknown, ir: unknown, cands: unknown, fnSigs: unknown, elig: unknown, hyps: unknown, sr0: unknown, round: unknown): unknown {
-  const sr = xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps);
+/** Incremental re-walk under `hyps` until no hypothesis fails; `sr0`/`b0` hold the base walk without hypotheses. */
+// local
+function xaCwhIterInc(defs: unknown, sqs: unknown, ir: unknown, cands: unknown, fnSigs: unknown, elig: unknown, hyps: unknown, sr0: unknown, b0: unknown, round: unknown): unknown {
+  const sr = xaCwhPassInc(defs, sqs, ir, cands, fnSigs, elig, hyps, b0);
   const pr = xaCwhPrune(mapKeys(hyps), hyps, al_vec_ref(head(sr), 11n), al_vec_ref(head(sr), 3n), null);
   if ((!al_truthy(tail(pr)))) {
     return sr;
   } else if (((round >= 4n) || (al_len(head(pr)) === 0n))) {
     return sr0;
   } else {
-    return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, head(pr), sr0, al_wrap((round + 1n)));
+    return xaCwhIterInc(defs, sqs, ir, cands, fnSigs, elig, head(pr), sr0, b0, al_wrap((round + 1n)));
   }
 }
 

@@ -635,6 +635,21 @@
       (xa-air-wproof-lenof-insts insts (fx+ i 1) n subst valtbl blocks
         (if (null kt) acc (xa-sb-put (car (car (xa-air-inst-dsts ins))) (cons (nth 1 desc) kt) acc))))))
 
+;; `subst` over every block of `blocks` from index `b` (no length-read scan).
+(def- xa-air-wproof-scan-subst-blks (blocks b nb subst)
+  (if (fx>= b nb)
+    subst
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-wproof-scan-subst-blks blocks (fx+ b 1) nb (xa-air-wproof-subst-insts insts 0 (vec-len insts) subst)))))
+
+;; `lenof` over every block of `blocks` from index `b` using precomputed substitution `subst`.
+(def- xa-air-wproof-scan-lenof-blks (blocks b nb valtbl subst lenof)
+  (if (fx>= b nb)
+    lenof
+    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+      (xa-air-wproof-scan-lenof-blks blocks (fx+ b 1) nb valtbl subst
+        (xa-air-wproof-lenof-insts insts 0 (vec-len insts) subst valtbl blocks lenof)))))
+
 ;; `(subst . lenof)` over every block of `blocks` from index `b`.
 (def xa-air-wproof-scan-blks (blocks b nb valtbl subst lenof)
   (if (fx>= b nb)
@@ -644,14 +659,18 @@
       (xa-air-wproof-scan-blks blocks (fx+ b 1) nb valtbl s1
         (xa-air-wproof-lenof-insts insts 0 (vec-len insts) s1 valtbl blocks lenof)))))
 
-;; Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom)` of an AIR-H function; the substitution and the
-;; length map are complete before any relation is evaluated.
+;; Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
+;; substitution, length map, and dense successor vector are computed once before any relation or path query.
 (def xa-air-wproof-h-info (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (vec-len blocks))
          (valtbl (xa-air-fn-valtbl fn))
-         (sl (xa-air-wproof-scan-blks blocks 0 (vec-len blocks) valtbl (xa-air-wproof-subst-of fn) (map)))
-         (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn))))
-    (vec fn blocks valtbl (car sl) (cdr sl) (nth 0 cr) (nth 1 cr) (nth 2 cr) -1 (map))))
+         (subst (xa-air-wproof-subst-of fn))
+         (lenof (xa-air-wproof-scan-lenof-blks blocks 0 nb valtbl subst (map)))
+         (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn)))
+         (preds (nth 0 cr)))
+    (vec fn blocks valtbl subst lenof preds (nth 1 cr) (nth 2 cr) -1 (map)
+      (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil)))))
 
 ;; Exact Pillar C normal form of AIR-H operand `op` in the function of analysis record `fi`, or nil.
 (def xa-air-wproof-h-eval (fi op)
@@ -792,17 +811,23 @@
     (reverse acc)
     (xa-air-wproof-arg-roots (cdr args) subst (cons (xa-air-h2l-vs-root (car args) subst) acc))))
 
-;; W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
-;; -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
-;; `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
-(def xa-air-wproof-site-facts (fi b i args ins lvl)
+;; W1/W2 facts at the call in block `b` before instruction `i` (`-1` for terminator), skipping `shape-raw` when
+;; `need-shape-p` is nil (the callee has no struct shape needs).
+(def- xa-air-wproof-site-facts-opt (fi b i args ins lvl need-shape-p)
   (let* ((insts (xa-air-blk-insts (vec-ref (vec-ref fi 1) b)))
          (upto (if (fx< i 0) (vec-len insts) i))
          (roots (xa-air-wproof-arg-roots args (vec-ref fi 3) nil))
          (pos (xa-air-wproof-pos-map roots 0 (map)))
          (r0 (if (xa-air-wproof-safe-insts-p insts 0 upto) (get ins b) nil))
-         (rels (xa-air-wproof-ctor-rels fi roots lvl b i r0)))
-    (xa-air-wproof-shape-raw fi roots lvl b i 0 (xa-air-wproof-solve-rels rels roots pos nil))))
+         (rels (xa-air-wproof-ctor-rels fi roots lvl b i r0))
+         (base (xa-air-wproof-solve-rels rels roots pos nil)))
+    (if need-shape-p (xa-air-wproof-shape-raw fi roots lvl b i 0 base) base)))
+
+;; W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
+;; -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
+;; `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
+(def xa-air-wproof-site-facts (fi b i args ins lvl)
+  (xa-air-wproof-site-facts-opt fi b i args ins lvl t))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Module-wide certification
@@ -849,16 +874,17 @@
              (ins (xa-air-wproof-rels-walk fi (vec-ref fi 6) nil (map))))
         (xa-air-wproof-sites-facts fi ss ins nm nil)))))
 
-;; Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms, and every `shape`
-;; fact the callee needs (`nm`) whose atoms one argument's raw atoms contain.
+;; Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+;; declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
 (def xa-air-wproof-sites-facts (fi ss ins nm acc)
   (if (null ss)
     (reverse acc)
     (let* ((s (car ss))
-           (fs (xa-air-wproof-site-facts fi (vec-ref s 0) (vec-ref s 1) (vec-ref s 3) ins nil)))
+           (cneeds (get nm (vec-ref s 2)))
+           (fs (xa-air-wproof-site-facts-opt fi (vec-ref s 0) (vec-ref s 1) (vec-ref s 3) ins nil t)))
       (xa-air-wproof-sites-facts fi (cdr ss) ins nm
         (cons (vec (vec-ref s 0) (vec-ref s 1) (vec-ref s 2) (vec-ref s 3)
-                (xa-air-wproof-facts-union fs (xa-air-wproof-shape-up (get nm (vec-ref s 2)) fs nil)))
+                (if (null cneeds) fs (xa-air-wproof-facts-union fs (xa-air-wproof-shape-up cneeds fs nil))))
           acc)))))
 
 ;; Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
@@ -1109,8 +1135,9 @@
 ;; (xa-air-wproof-param-alias).
 (def xa-air-wproof-subst-of (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
-         (s0 (car (xa-air-wproof-scan-blks blocks 0 (vec-len blocks) (xa-air-fn-valtbl fn) (map) (map)))))
-    (xa-air-wproof-param-alias blocks 1 (vec-len blocks) (xa-air-wproof-l-edges blocks 0 (vec-len blocks) (map)) s0)))
+         (nb (vec-len blocks))
+         (s0 (xa-air-wproof-scan-subst-blks blocks 0 nb (map))))
+    (xa-air-wproof-param-alias blocks 1 nb (xa-air-wproof-l-edges blocks 0 nb (map)) s0)))
 
 ;; `subst` extended, for blocks `b..nb-1` in order, with every parameter that each incoming edge binds to one same
 ;; root (edges passing the parameter itself, the back edges of a loop that keeps it, are ignored): such a parameter
@@ -1347,6 +1374,18 @@
              (r (xa-air-wproof-analyze fns1 data-kinds)))
         (if (null r)
           (cons fns data-kinds)
+          (cons (car r) (xa-sb-put (xa-air-wproof-tbl-key) (cdr r) data-kinds)))))))
+
+;; Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
+;; already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
+(def xa-air-wproof-certify-fns-opt (fns data-kinds)
+  (let ((names (xa-air-wproof-fn-map fns (map))))
+    (if (not (xa-air-wproof-pre-p fns names))
+      (cons fns data-kinds)
+      (let* ((fns1 (xa-air-wproof-final-h fns data-kinds))
+             (r (xa-air-wproof-analyze fns1 data-kinds)))
+        (if (null r)
+          (cons fns1 data-kinds)
           (cons (car r) (xa-sb-put (xa-air-wproof-tbl-key) (cdr r) data-kinds)))))))
 
 ;; True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
@@ -1700,20 +1739,21 @@
 (def xa-air-wproof-l-info (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks))
-         (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn))))
+         (cr (xa-air-opt-blks-pri blocks (xa-air-fn-blkidx fn)))
+         (preds (nth 0 cr)))
     (vec fn blocks (xa-air-fn-valtbl fn) (xa-air-wproof-subst-of fn)
       (cons (xa-air-wproof-l-pdefs blocks 0 nb (map)) (xa-air-wproof-l-edges blocks 0 nb (map)))
-      (nth 0 cr) (nth 1 cr) (nth 2 cr) -1 (map))))
+      preds (nth 1 cr) (nth 2 cr) -1 (map) (xa-air-wproof-succs-v preds 0 nb (xa-air-mk-vec-fill nb nil)))))
 
 ;; Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
 (def xa-air-wproof-fi-at (fi b)
   (vec (vec-ref fi 0) (vec-ref fi 1) (vec-ref fi 2) (vec-ref fi 3) (vec-ref fi 4) (vec-ref fi 5) (vec-ref fi 6)
-    (vec-ref fi 7) b (vec-ref fi 9)))
+    (vec-ref fi 7) b (vec-ref fi 9) (if (fx> (vec-len fi) 10) (vec-ref fi 10) nil)))
 
 ;; Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
 (def xa-air-wproof-fi-ws (fi ws)
   (vec (vec-ref fi 0) (vec-ref fi 1) (vec-ref fi 2) (vec-ref fi 3) (vec-ref fi 4) (vec-ref fi 5) (vec-ref fi 6)
-    (vec-ref fi 7) (vec-ref fi 8) ws))
+    (vec-ref fi 7) (vec-ref fi 8) ws (if (fx> (vec-len fi) 10) (vec-ref fi 10) nil)))
 
 ;; True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
 ;; through the true edge of `l.eq (l.and W 7) 0` where `W` is `v`'s value word (or an `l.or` of it with another word).
@@ -2437,23 +2477,73 @@
     ((has seen (car work)) (xa-air-wproof-reach (cdr work) nbr seen))
     (t (xa-air-wproof-reach (xa-append-fast (get nbr (car work)) (cdr work)) nbr (put seen (car work) t)))))
 
+;; Adds block `x` as a successor of each predecessor in `ps` inside dense `!vec` `sm`.
+(def- xa-air-wproof-succ-add-v (ps (x i64) (sm !vec)) -> !vec
+  (if (null ps)
+    sm
+    (let ((p (car ps)))
+      (xa-air-wproof-succ-add-v (cdr ps) x (vec-set sm p (cons x (vec-ref sm p)))))))
+
+;; Builds a dense successor vector (length `nb`) once from predecessor map `preds`.
+(def- xa-air-wproof-succs-v (preds (b i64) (nb i64) (sm !vec)) -> !vec
+  (if (fx>= b nb)
+    sm
+    (xa-air-wproof-succs-v preds (fx+ b 1) nb (xa-air-wproof-succ-add-v (get preds b) b sm))))
+
+;; Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
+(def- xa-air-wproof-reach-v (work (nbr vec) (seen !i64-vec) acc)
+  (cond
+    ((null work) (cons seen acc))
+    ((not (fx= (i64-vec-ref seen (car work)) 0)) (xa-air-wproof-reach-v (cdr work) nbr seen acc))
+    (t
+     (let ((x (car work)))
+       (xa-air-wproof-reach-v (xa-append-fast (vec-ref nbr x) (cdr work)) nbr (i64-vec-set seen x 1) (cons x acc))))))
+
+;; Dense `!i64-vec` backward reachability from `work` through predecessor map `nbr`.
+(def- xa-air-wproof-reach-m (work nbr (seen !i64-vec)) -> !i64-vec
+  (cond
+    ((null work) seen)
+    ((not (fx= (i64-vec-ref seen (car work)) 0)) (xa-air-wproof-reach-m (cdr work) nbr seen))
+    (t
+     (let ((x (car work)))
+       (xa-air-wproof-reach-m (xa-append-fast (get nbr x) (cdr work)) nbr (i64-vec-set seen x 1))))))
+
+;; True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
+(def- xa-air-wproof-mid-kf-v (fi own ks (bk i64-vec))
+  (cond
+    ((null ks) t)
+    ((and (not (fx= (i64-vec-ref bk (car ks)) 0))
+          (let ((is (xa-air-blk-insts (vec-ref (vec-ref fi 1) (car ks)))))
+            (not (xa-air-wproof-kf-insts-p fi own is 0 (vec-len is)))))
+     nil)
+    (t (xa-air-wproof-mid-kf-v fi own (cdr ks) bk))))
+
 ;; True when no instruction that may kill a witness with chain `own` lies on any path from just after instruction `j`
 ;; of block `q` (-1: the block start) to just before instruction `upto` of block `p` (-1: its terminator); false when
 ;; no such path exists. Blocks on a path through a cycle are checked whole.
 (def xa-air-wproof-kf-p (fi own q j p upto)
   (let* ((blocks (vec-ref fi 1))
+         (nb (vec-len blocks))
          (qis (xa-air-blk-insts (vec-ref blocks q)))
          (pis (xa-air-blk-insts (vec-ref blocks p)))
          (pn (if (fx< upto 0) (vec-len pis) upto))
-         (sm (xa-air-wproof-succs fi 0 (vec-len blocks) (map)))
-         (fw (xa-air-wproof-reach (get sm q) sm (map)))
-         (direct (and (fx= q p) (fx< j pn)))
-         (around (has fw p)))
-    (and (or direct around)
-         (or (not direct) (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) pn))
-         (or (not around)
-             (and (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) (vec-len qis)) (xa-air-wproof-kf-insts-p fi own pis 0 pn)
-                  (xa-air-wproof-mid-kf-p fi own (map-keys fw) (xa-air-wproof-reach (get (vec-ref fi 5) p) (vec-ref fi 5) (map))))))))
+         (direct (and (fx= q p) (fx< j pn))))
+    (if (and direct (not (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) pn)))
+      nil
+      (let* ((sm (if (and (fx> (vec-len fi) 10) (vecp (vec-ref fi 10)))
+                   (vec-ref fi 10)
+                   (xa-air-wproof-succs-v (vec-ref fi 5) 0 nb (xa-air-mk-vec-fill nb nil))))
+             (qsuccs (vec-ref sm q)))
+        (if (null qsuccs)
+          direct
+          (let* ((fwr (xa-air-wproof-reach-v qsuccs sm (i64-vec-make nb 0) nil))
+                 (around (not (fx= (i64-vec-ref (car fwr) p) 0))))
+            (if (not around)
+              direct
+              (and (xa-air-wproof-kf-insts-p fi own qis (fx+ j 1) (vec-len qis))
+                   (xa-air-wproof-kf-insts-p fi own pis 0 pn)
+                   (xa-air-wproof-mid-kf-v fi own (cdr fwr)
+                     (xa-air-wproof-reach-m (get (vec-ref fi 5) p) (vec-ref fi 5) (i64-vec-make nb 0)))))))))))
 
 ;; True when every block of `ks` that can also reach the target (`bk`) is kill-free as a whole.
 (def xa-air-wproof-mid-kf-p (fi own ks bk)
@@ -2503,13 +2593,20 @@
     ((fx< j (xa-list-len (cdr (car eds)))) (xa-air-wproof-nth-args (cdr eds) j (cons (nth j (cdr (car eds))) acc)))
     (t (xa-air-wproof-nth-args (cdr eds) j acc))))
 
-;; `(b . i)` of the instruction defining root `r`, else nil.
+;; `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
 (def xa-air-wproof-def-pos (fi r)
-  (let ((b (xa-air-wproof-l-def-blk fi r)))
-    (if (or (fx< b 0) (fx>= b (vec-len (vec-ref fi 1))))
+  (let* ((ve (xa-air-v-val-entry r (vec-ref fi 2)))
+         (blocks (vec-ref fi 1))
+         (b (if (and (pairp ve) (numberp (nth 3 ve))) (nth 3 ve) -1)))
+    (if (or (fx< b 0) (fx>= b (vec-len blocks)))
       nil
-      (let ((i (xa-air-wproof-dst-idx (xa-air-blk-insts (vec-ref (vec-ref fi 1) b)) 0 r)))
-        (if (fx< i 0) nil (cons b i))))))
+      (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
+             (vi (if (pairp ve) (nth 3 (if (pairp ve) (cdr ve) nil)) nil)))
+        (if (and (numberp vi) (fx>= vi 0) (fx< vi (vec-len insts))
+                 (xa-air-wproof-dsts-have-p (xa-air-inst-dsts (vec-ref insts vi)) r))
+          (cons b vi)
+          (let ((i (xa-air-wproof-dst-idx insts 0 r)))
+            (if (fx< i 0) nil (cons b i))))))))
 
 ;; Index of the instruction of `insts` (from `i`) that defines `r`, else -1.
 (def xa-air-wproof-dst-idx (insts i r)

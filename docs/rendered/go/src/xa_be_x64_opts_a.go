@@ -3221,24 +3221,44 @@ func xaBeX64DdbRootLblsP(lbls any, rootM any) any {
 	}
 }
 
-// Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-func xaBeX64DdbSeed(blks any, i any, nb any, rootM any, work any, reach any) any {
+// Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+// then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+// !unique: reach: !map
+func xaBeX64DdbSeed(blks any, i any, nb any, rootM any, l2b any, work any, reach map[any]any) any {
 	if (i >= nb) {
-		return alCons(work, reach)
+		return xaBeX64DdbBfs(blks, nb, l2b, work, reach)
 	} else {
 		b := alVecRef(blks, i)
 		if ((i == 0) || alTruthy(xaBeX64DdbRootLblsP(alAt(b, 1), rootM))) {
-			return xaBeX64DdbSeed(blks, alWrap((i + 1)), nb, rootM, alCons(i, work), alPut(reach, i, true))
+			return xaBeX64DdbSeed(blks, alWrap((i + 1)), nb, rootM, l2b, alCons(i, work), alPut(reach, i, true))
 		} else {
-			return xaBeX64DdbSeed(blks, alWrap((i + 1)), nb, rootM, work, reach)
+			return xaBeX64DdbSeed(blks, alWrap((i + 1)), nb, rootM, l2b, work, reach)
 		}
 	}
 }
 
-// Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-func xaBeX64DdbPushTgts(revIns any, l2b any, work any, reach any) any {
+// Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+// !unique: reach: !map
+func xaBeX64DdbBfs(blks any, nb any, l2b any, work any, reach map[any]any) any {
+	if (work == nil) {
+		return reach
+	} else {
+		bid := alHead(work)
+		b := alVecRef(blks, bid)
+		return xaBeX64DdbBfsIns(alAt(b, 2), alAt(b, 3), alWrap((bid + 1)), blks, nb, l2b, alTail(work), reach)
+	}
+}
+
+// Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+// local
+// !unique: reach: !map
+func xaBeX64DdbBfsIns(revIns any, ftP any, ftId any, blks any, nb any, l2b any, work any, reach map[any]any) any {
 	if (revIns == nil) {
-		return alCons(work, reach)
+		if (alTruthy(ftP) && (ftId < nb) && (!(alHas(reach, ftId)))) {
+			return xaBeX64DdbBfs(blks, nb, l2b, alCons(ftId, work), alPut(reach, ftId, true))
+		} else {
+			return xaBeX64DdbBfs(blks, nb, l2b, work, reach)
+		}
 	} else {
 		ins := alHead(revIns)
 		op := alHead(ins)
@@ -3253,28 +3273,18 @@ func xaBeX64DdbPushTgts(revIns any, l2b any, work any, reach any) any {
 		}()
 		tbid := func() any { if (tgt == nil) { return nil }; return alGet(l2b, tgt) }()
 		if ((!(tbid == nil)) && (!(alHas(reach, tbid)))) {
-			return xaBeX64DdbPushTgts(alTail(revIns), l2b, alCons(tbid, work), alPut(reach, tbid, true))
+			return xaBeX64DdbBfsIns(
+				alTail(revIns),
+				ftP,
+				ftId,
+				blks,
+				nb,
+				l2b,
+				alCons(tbid, work),
+				alPut(reach, tbid, true),
+			)
 		} else {
-			return xaBeX64DdbPushTgts(alTail(revIns), l2b, work, reach)
-		}
-	}
-}
-
-// Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-func xaBeX64DdbBfs(blks any, nb any, l2b any, work any, reach any) any {
-	if (work == nil) {
-		return reach
-	} else {
-		bid := alHead(work)
-		b := alVecRef(blks, bid)
-		r1 := xaBeX64DdbPushTgts(alAt(b, 2), l2b, alTail(work), reach)
-		w1 := alHead(r1)
-		rc1 := alTail(r1)
-		ftId := alWrap((bid + 1))
-		if (alTruthy(alAt(b, 3)) && (ftId < nb) && (!(alHas(rc1, ftId)))) {
-			return xaBeX64DdbBfs(blks, nb, l2b, alCons(ftId, w1), alPut(rc1, ftId, true))
-		} else {
-			return xaBeX64DdbBfs(blks, nb, l2b, w1, rc1)
+			return xaBeX64DdbBfsIns(alTail(revIns), ftP, ftId, blks, nb, l2b, work, reach)
 		}
 	}
 }
@@ -3415,8 +3425,7 @@ func xaBeX64DropDeadBlks(ir any, ref0 any) any {
 			} else {
 				blks := xaAirListToVec(blksRaw)
 				nb := alLen(blks)
-				sd := xaBeX64DdbSeed(blks, 0, nb, nth(1, idx), nil, map[any]any{})
-				reach := xaBeX64DdbBfs(blks, nb, l2b, alHead(sd), alTail(sd))
+				reach := xaBeX64DdbSeed(blks, 0, nb, nth(1, idx), l2b, nil, map[any]any{})
 				if (alLen(reach) == nb) {
 					return ir1
 				} else {

@@ -1930,7 +1930,7 @@ func xaBeX64NzcRefs(stk any, m any) any {
 	}
 }
 
-// Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+// Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
 // local
 func xaBeX64NzcAllForms(blks any, i any, n any, acc any) any {
 	if (i >= n) {
@@ -1938,18 +1938,33 @@ func xaBeX64NzcAllForms(blks any, i any, n any, acc any) any {
 	} else {
 		b := xaAirVBlkAt(blks, i)
 		insts := xaAirBlkInsts(b)
-		acc1 := xaBeX64NzcInstsForms(insts, 0, xaAirVNinsts(insts), alCons(xaAirBlkTerm(b), acc))
-		return xaBeX64NzcAllForms(blks, alWrap((i + 1)), n, acc1)
+		tm := xaAirBlkTerm(b)
+		return xaBeX64NzcAllForms(
+			blks,
+			alWrap((i + 1)),
+			n,
+			xaBeX64NzcInstsForms(
+				insts,
+				0,
+				xaAirVNinsts(insts),
+				func() any { if (tm == nil) { return acc }; return alCons(xaAirTermArgs(tm), acc) }(),
+			),
+		)
 	}
 }
 
-// Pushes the instructions i..n-1 of one block onto acc.
+// Pushes the operand lists of instructions i..n-1 of one block onto acc.
 // local
 func xaBeX64NzcInstsForms(insts any, i any, n any, acc any) any {
 	if (i >= n) {
 		return acc
 	} else {
-		return xaBeX64NzcInstsForms(insts, alWrap((i + 1)), n, alCons(xaAirVInstAt(insts, i), acc))
+		return xaBeX64NzcInstsForms(
+			insts,
+			alWrap((i + 1)),
+			n,
+			alCons(xaAirInstArgs(xaAirVInstAt(insts, i)), acc),
+		)
 	}
 }
 
@@ -2112,10 +2127,10 @@ func xaBeX64NzcScan(insts any, i any, n any, v any, k any, vFixP any, nzs any, r
 // local
 func xaBeX64NzcBlk(blks any, i any, defs any, refs any, valtbl any, entry any, res any) any {
 	tm := xaAirBlkTerm(xaAirVBlkAt(blks, i))
-	targs := func() any { if pairp(tm) { return xaAirTermArgs(tm) }; return nil }()
+	targs := func() any { if (!(tm == nil)) { return xaAirTermArgs(tm) }; return nil }()
 	c := func() any { if pairp(targs) { return alHead(targs) }; return nil }()
 	cdef := func() any {
-		if (pairp(tm) &&
+		if ((!(tm == nil)) &&
 			alEqual(alStr(xaAirTermOp(tm)), "br") &&
 			alEq(xaAirVOpTag(c), alSym("var")) &&
 			alHas(defs, xaAirVOpArg1(c))) {
@@ -2507,7 +2522,8 @@ func xaBeX64EmitRmw(e any, ctx any, st any) any {
 }
 
 // Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
-func xaBeX64PredSets(blks any, b any, nb any, bmap any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaBeX64PredSets(blks any, b any, nb any, bmap any, acc map[any]any) map[any]any {
 	if (b >= nb) {
 		return acc
 	} else {
@@ -2522,28 +2538,23 @@ func xaBeX64PredSets(blks any, b any, nb any, bmap any, acc any) any {
 }
 
 // Record block `b` as a predecessor of every successor id in `ss`.
-func xaBeX64PredAdd(b any, ss any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaBeX64PredAdd(b any, ss any, acc map[any]any) map[any]any {
 	if (ss == nil) {
 		return acc
 	} else {
-		return xaBeX64PredAdd(
-			b,
-			alTail(ss),
-			alPut(acc, alHead(ss), alCons(b, func() any { if alHas(acc, alHead(ss)) { return alGet(acc, alHead(ss)) }; return nil }())),
-		)
+		return xaBeX64PredAdd(b, alTail(ss), alPut(acc, alHead(ss), alCons(b, alGet(acc, alHead(ss)))))
 	}
 }
 
-// Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
-// block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
-// xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+// Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 func xaBeX64FtAlignM(ord any, blks any, bmap any, alignM any) any {
-	return xaBeX64FtAlignLoop(
-		ord,
-		nil,
-		xaBeX64PredSets(blks, 0, xaAirVNblks(blks), bmap, map[any]any{}),
-		alignM,
-	)
+	nb := xaAirVNblks(blks)
+	if ((nb <= 1) || (!(alTruthy(xaBeX64BlksHasLhP(blks, 1, nb))))) {
+		return alignM
+	} else {
+		return xaBeX64FtAlignLoop(ord, nil, xaBeX64PredSets(blks, 0, nb, bmap, map[any]any{}), alignM)
+	}
 }
 
 // Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.

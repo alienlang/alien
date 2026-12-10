@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 203 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2005,6 +2005,30 @@ function xaAirWeightHfnsLoop(hfns, acc) {
   }
 }
 
+/** Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
+function xaAirHfnWeightMap(hfns, acc) {
+  if ((hfns === null)) {
+    return acc;
+  } else {
+    const f = head(hfns);
+    return xaAirHfnWeightMap(tail(hfns), mapPut(acc, xaAirFnName(f), xaAirHfnWeight(f)));
+  }
+}
+
+/** Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight). */
+// local
+function xaAirWeightHfnsOrigLoop(hfns, wmap, acc) {
+  if ((hfns === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(hfns);
+    const w0 = (wmap.get(xaAirFnName(f)) ?? null);
+    return xaAirWeightHfnsOrigLoop(tail(hfns), wmap, cons(cons(((w0 === null) ? xaAirHfnWeight(f) : w0), f), acc));
+  }
+}
+
 /** Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index). */
 function xaAirLptMinIdx(loads, i, k, bestI, bestV) {
   if ((i >= k)) {
@@ -3550,7 +3574,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
   const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-  const wcr = xaAirWproofCertifyFns(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
+  const wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
   const dataKinds = tail(wcr);
   const cmodp = xaAirPreinternDataLoop(modData, cmod0b);
   const fSp = xaAirSplitTopFn(head(wcr), topFn, xaCmodXcmfuns(cmodp), null, null);
@@ -3563,7 +3587,12 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const id0 = xaCmodXcmid(cmodp);
   const nU = xaListLen(uHfns);
   const nchunks = xaAirChooseNchunks(nU, preJitP);
-  const uChunks = xaAirLptPartition(xaAirWeightHfnsLoop(uHfns, null), nchunks);
+  const uWeighted = (
+    al_truthy(xaSbHasP(xaAirWproofTblKey(), dataKinds))
+      ? xaAirWeightHfnsLoop(uHfns, null)
+      : xaAirWeightHfnsOrigLoop(uHfns, xaAirHfnWeightMap(hfuncs, new Map()), null)
+  );
+  const uChunks = xaAirLptPartition(uWeighted, nchunks);
   const kUser = xaListLen(uChunks);
   const wopts = [preJitP, prof];
   if (al_truthy(preJitP)) {
