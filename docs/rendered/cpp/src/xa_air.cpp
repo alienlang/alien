@@ -1809,6 +1809,8 @@ template <typename A = AlVal, typename B = AlVal>
     return sexp(int64_t{40}, int64_t{5}, int64_t{-5}, int64_t{3}, nullptr);
   } else if (al_equal(name, "closure")) {
     return sexp(int64_t{32}, int64_t{4}, int64_t{-4}, int64_t{-1}, true);
+  } else if (al_equal(name, "ext-bytes")) {
+    return sexp(int64_t{64}, int64_t{5}, int64_t{-5}, int64_t{35}, nullptr);
   } else if (al_equal(name, "f32-vec")) {
     return sexp(int64_t{88}, int64_t{5}, int64_t{-5}, int64_t{-1}, true);
   } else if (al_equal(name, "f64")) {
@@ -1900,6 +1902,14 @@ template <typename A = AlVal, typename B = AlVal>
     return sexp(int64_t{200}, nullptr);
   } else if (al_equal(name, "extra-args")) {
     return sexp(int64_t{512}, true);
+  } else if (al_equal(name, "ext-bytes-live-cnt")) {
+    return sexp(int64_t{73752}, nullptr);
+  } else if (al_equal(name, "ext-bytes-owner-id")) {
+    return sexp(int64_t{73728}, nullptr);
+  } else if (al_equal(name, "ext-bytes-tab-cap")) {
+    return sexp(int64_t{73744}, nullptr);
+  } else if (al_equal(name, "ext-bytes-tab-ptr")) {
+    return sexp(int64_t{73736}, nullptr);
   } else if (al_equal(name, "ffi-cleanup-top")) {
     return sexp(int64_t{70064}, nullptr);
   } else if (al_equal(name, "ffi-depth")) {

@@ -2884,6 +2884,7 @@ inline std::string al_string_downcase(std::string s) {
             al_equal(nm, "ffi-handle-poison") ||
             al_equal(nm, "ffi-handle-free") ||
             al_equal(nm, "ffi-handle-valid-p") ||
+            al_equal(nm, "ffi-ext-bytes-wrap") ||
             al_equal(nm, "ffi-secret-alloc") ||
             al_equal(nm, "ffi-zeroize!") ||
             al_equal(nm, "ffi-write-u8") ||

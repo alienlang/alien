@@ -1011,6 +1011,8 @@ fn xa_be_wasm_caps_alloc_hdr(op_h: Val, m: Val) -> Val {
             map_put(map_put(map_put(m, "uses-heap", true), "has-f64s", true), "has-f64", true)
         } else if (sub == 136) {
             map_put(map_put(m, "uses-heap", true), "has-i64v", true)
+        } else if (sub == 64) {
+            map_put(map_put(m, "uses-heap", true), "has-ext-bytes", true)
         } else if (sub == 152) {
             map_put(map_put(m, "uses-heap", true), "has-i64s", true)
         } else if (sub == 168) {
@@ -1114,13 +1116,18 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
         } else {
             m9
         };
+        let m10b = if al_truthy(&(xa_be_wasm_str_has_p(nm, "ext_bytes"))) {
+            map_put(m10, "has-ext-bytes", true)
+        } else {
+            m10
+        };
         let m11 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "_map"))) ||
                 (nm == "rt_b_make_map") ||
                 al_truthy(&(xa_be_wasm_str_has_p(nm, "parse_lisp"))) ||
                 al_truthy(&(xa_be_wasm_str_has_p(nm, "wire_dec")))) {
-            map_put(m10, "has-map", true)
+            map_put(m10b, "has-map", true)
         } else {
-            m10
+            m10b
         };
         let m12 = if (al_truthy(&(xa_be_wasm_str_has_p(nm, "_vec"))) ||
                 al_truthy(&(xa_be_wasm_str_has_p(nm, "vecx"))) ||
@@ -1161,6 +1168,8 @@ fn xa_be_wasm_caps_rt_name(nm: Val, m: Val) -> Val {
             (nm == "rt_b_sys_time_ns") ||
             (nm == "rt_b_bytes_u64_at") ||
             (nm == "rt_b_bytes_i64_at") ||
+            (nm == "rt_ext_bytes_u64_at") ||
+            (nm == "rt_ext_bytes_i64_at") ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "parse_lisp"))) ||
             al_truthy(&(xa_be_wasm_str_has_p(nm, "wire_dec"))) ||
             (nm == "rt_ffi_i64_to_val") ||

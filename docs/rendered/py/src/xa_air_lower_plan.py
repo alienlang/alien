@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1356,6 +1356,21 @@ def xa_air_l_finish_args_raw(tag, data, vnames, kstk, st):
     else:
         return None
 
+# True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
+# local
+def xa_air_l_ext_bytes_nogc_rt_p(rt_name):
+    return xa_str_in(
+        rt_name,
+        "rt_ext_bytes_len",
+        "rt_ext_bytes_u8_at",
+        "rt_ext_bytes_u16_at",
+        "rt_ext_bytes_u32_at",
+        "rt_ext_bytes_eq",
+        "rt_ext_bytes_eq_str_at",
+        "rt_ext_bytes_cmp_str_range",
+        "rt_ext_bytes_crc32c"
+    )
+
 # Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 # local
 def xa_air_l_finish_args_call_rt(data, vnames, kstk, st):
@@ -1363,7 +1378,8 @@ def xa_air_l_finish_args_call_rt(data, vnames, kstk, st):
     cap = nth(1, data)
     in_tail = nth(2, data)
     want_mv = nth(3, data)
-    xattrs = xa_air_l_nth_or_nil(data, 4)
+    xattrs0 = xa_air_l_nth_or_nil(data, 4)
+    xattrs = (cons(["nogc", True], xattrs0) if al_truthy(xa_air_l_ext_bytes_nogc_rt_p(rt_name)) else xattrs0)
     attrs = (xattrs if (cap is None) else cons(["cap", cap], xattrs))
     st1 = (st if (cap is None) else xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)))
     mv_rt_p = (
@@ -1380,7 +1396,10 @@ def xa_air_l_finish_args_call_rt(data, vnames, kstk, st):
     call_args = cons([sym("imm-sym"), rt_name], xa_air_l_map_vars(vnames, None))
     tg = xa_air_l_tail_retguard_kind(st1)
     tg_ok = (al_bool((tg is None)) or stringp(tg))
-    if (al_equal(rt_name, "rt_b_funcall") and pairp(vnames) and (xa_list_len(tail(vnames)) > 1030)):
+    if (al_equal(rt_name, "rt_ffi_ext_bytes_wrap") and
+        al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st1)))):
+        return xa_air_l_cont([sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st1)
+    elif (al_equal(rt_name, "rt_b_funcall") and pairp(vnames) and (xa_list_len(tail(vnames)) > 1030)):
         return xa_air_l_cont([sym("err"), "Too many call arguments (max 1030)"], kstk, st1)
     elif (al_equal(rt_name, "rt_b_funcall") and
         pairp(vnames) and

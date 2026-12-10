@@ -4425,6 +4425,15 @@ private fun xaAirRtW2pPoolPart15(): Any? {
                 listOf("!=", listOf("and", listOf("val->i64", "fn"), 7L), 4L),
                 listOf("progn", listOf("call-void", "rt_err_notfn"), listOf("ret", listOf(null)))
             ),
+            listOf(
+                "impl",
+                listOf("wasm32", listOf("progn")),
+                listOf(
+                    "portable",
+                    listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "fn")),
+                    listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "xs"))
+                )
+            ),
             listOf("if", listOf("==", listOf("val->i64", "xs"), 7L), listOf("ret", listOf(null))),
             listOf(
                 "let",
@@ -4748,6 +4757,15 @@ private fun xaAirRtW2pPoolPart16(): Any? {
                         )
                     ),
                     listOf("progn", listOf("call-void", "rt_err_type"), listOf("ret", listOf(null)))
+                ),
+                listOf(
+                    "impl",
+                    listOf("wasm32", listOf("progn")),
+                    listOf(
+                        "portable",
+                        listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "fn")),
+                        listOf("call-void", "rt_ext_bytes_prescan_no_host", "wv")
+                    )
                 ),
                 listOf(
                     "let",
@@ -5939,6 +5957,17 @@ private fun xaAirRtW2pPfoldForm(): Any? {
                     ),
                     listOf("progn", listOf("call-void", "rt_err_notfn"), listOf("ret", listOf(null)))
                 ),
+                listOf(
+                    "impl",
+                    listOf("wasm32", listOf("progn")),
+                    listOf(
+                        "portable",
+                        listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "map_fn")),
+                        listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "combine")),
+                        listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "init")),
+                        listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "xs"))
+                    )
+                ),
                 listOf("if", listOf("==", listOf("val->i64", "xs"), 7L), listOf("ret", "init"))
             ),
             listOf(
@@ -6491,6 +6520,11 @@ private fun xaAirRtW2pParRunForm(): Any? {
                                     )
                                 ),
                                 listOf("progn", listOf("call-void", "rt_err_type"), listOf("ret", listOf(null)))
+                            ),
+                            listOf(
+                                "impl",
+                                listOf("wasm32", listOf("progn")),
+                                listOf("portable", listOf("call-void", "rt_ext_bytes_prescan_no_host", "wt"))
                             )
                         ),
                         listOf(
@@ -6630,6 +6664,7 @@ private fun xaAirRtW2pPoolPart17(): Any? {
                 ),
                 listOf(
                     "portable",
+                    listOf("call-void", "rt_ext_bytes_prescan_no_host", listOf("val->i64", "thunk")),
                     listOf(
                         "if",
                         listOf(

@@ -562,6 +562,9 @@ pub fn xa_be_x64_retguard_code(attrs: Val) -> Val {
             "raw-i64-struct" => {
                 21
             }
+            "ext-bytes" => {
+                22
+            }
             _ => {
                 None
             }

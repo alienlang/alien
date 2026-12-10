@@ -2251,6 +2251,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_tail(lr)
         );
       }
+    } else if (al_truthy(xa_air_l_builtin_sym_p(bnm)) &&
+      al_equal(bnm, "ffi-ext-bytes-wrap") &&
+      al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st)))) {
+      return xa_air_l_cont(
+        al_list(al_sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"),
+        kstk,
+        st
+      );
     } else if (al_truthy(xa_air_l_builtin_sym_p(bnm))) {
       const auto bi = xa_air_l_rt_builtin(bnm);
       const auto cap0 = al_if(al_is_null(bi), [&]() { return xa_op_required_cap(bnm); }, [&]() { return al_nth(int64_t{3}, bi); });

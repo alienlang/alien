@@ -809,6 +809,7 @@ function xaAcrParFutureAbi(): unknown {
         [sym("!="), [sym("and"), [sym("val->i64"), sym("thunk")], 7n], 4n],
         [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [null]]]
       ],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("thunk")]],
       [
         sym("if"),
         [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
@@ -1198,6 +1199,8 @@ function xaAcrParMapAbi(): unknown {
           ],
           [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [null]]]
         ],
+        [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+        [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wv")],
         [
           sym("let"),
           [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5n]], 8n]]],
@@ -1474,6 +1477,8 @@ function xaAcrParMapAbi(): unknown {
         [sym("!="), [sym("and"), [sym("val->i64"), sym("fn")], 7n], 4n],
         [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [null]]]
       ],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]],
       [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7n], [sym("ret"), [null]]],
       [
         sym("let"),
@@ -1633,6 +1638,10 @@ function xaAcrParFoldAbi(): unknown {
         ],
         [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [null]]]
       ],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("map_fn")]],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("combine")]],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("init")]],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]],
       [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7n], [sym("ret"), sym("init")]],
       [
         sym("let"),
@@ -2490,6 +2499,7 @@ function xaAcrParRunAbi(): unknown {
           ],
           [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [null]]]
         ],
+        [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wt")],
         [
           sym("let"),
           [

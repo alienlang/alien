@@ -781,6 +781,11 @@ private func xaAirRtW1dHashDPiece2() -> Any? {
                         ]
                     ]
                 ],
+                [
+                    "if",
+                    ["==", "sub", 64],
+                    ["progn", ["call-void", "rt_fatal_str", ["data", "rt_d_msg_eb_nothash"]], ["ret", 0]]
+                ],
                 ["tailcall", "rt_w1d_mix_i64", "sub"]
             ]
         ],

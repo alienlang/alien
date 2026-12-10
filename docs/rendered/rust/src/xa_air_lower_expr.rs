@@ -1387,6 +1387,10 @@ pub fn xa_air_l_eval(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk: Val,
             } else {
                 xa_air_l_return(vec![sym("ok"), tail(head(lr))], in_tail, want_mv, kstk, tail(lr))
             }
+        } else if (al_truthy(&(xa_air_l_builtin_sym_p(bnm))) &&
+            (bnm == "ffi-ext-bytes-wrap") &&
+            al_truthy(&(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st))))) {
+            xa_air_l_cont(vec![sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st)
         } else if al_truthy(&(xa_air_l_builtin_sym_p(bnm))) {
             let bi = xa_air_l_rt_builtin(bnm);
             let cap0 = (if bi.is_none() { xa_op_required_cap(bnm) } else { nth(3, bi) });

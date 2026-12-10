@@ -940,6 +940,11 @@ export function xaBeWasmRtSysRoutines(): unknown {
           [sym("=="), sym("code"), 21n],
           [sym("if"), [sym("=="), sym("kd"), 152n], [sym("ret"), sym("v")]]
         ],
+        [
+          sym("if"),
+          [sym("=="), sym("code"), 22n],
+          [sym("if"), [sym("=="), sym("kd"), 64n], [sym("ret"), sym("v")]]
+        ],
         [sym("call-void"), "rt_err_type"],
         [sym("ret"), sym("v")]
       ]

@@ -724,6 +724,7 @@ export function xaRecNonnilCodeP(fc: unknown): unknown {
         "map",
         "slice",
         "strbuf",
+        "ext-bytes",
         "pid",
         "future",
         "i64-vec",

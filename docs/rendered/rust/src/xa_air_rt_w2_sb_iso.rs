@@ -3684,6 +3684,7 @@ fn xa_air_rt_w2s_jev_part_06() -> Val {
                                     vec![sym("=="), sym("sub"), 232],
                                     vec![sym("=="), sym("sub"), 168],
                                     vec![sym("=="), sym("sub"), 40],
+                                    vec![sym("=="), sym("sub"), 64],
                                     vec![sym("=="), sym("sub"), 120],
                                     vec![sym("=="), sym("sub"), 152],
                                     vec![sym("=="), sym("sub"), 176],
@@ -3727,6 +3728,15 @@ fn xa_air_rt_w2s_jev_part_06() -> Val {
             vec![vec![sym("v"), sym("val")], vec![sym("lo"), sym("i64")], vec![sym("hi"), sym("i64")]],
             sym("->"),
             vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![
+                    sym("!="),
+                    vec![sym("call"), "rt_ext_bytes_prescan_no_host_chk", vec![sym("val->i64"), sym("v")]],
+                    0
+                ],
+                vec![sym("ret"), vec![None]]
+            ],
             vec![
                 sym("let*"),
                 vec![

@@ -2538,6 +2538,7 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-handle-poison") orelse
                     (Nm =:= "ffi-handle-free") orelse
                     (Nm =:= "ffi-handle-valid-p") orelse
+                    (Nm =:= "ffi-ext-bytes-wrap") orelse
                     (Nm =:= "ffi-secret-alloc") orelse
                     (Nm =:= "ffi-zeroize!") orelse
                     (Nm =:= "ffi-write-u8") orelse

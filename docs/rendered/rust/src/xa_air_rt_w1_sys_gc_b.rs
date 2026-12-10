@@ -655,7 +655,7 @@ fn xa_air_rt_w1s_rt_w1s_gc_scan_minor_loop_generic_scan() -> Val {
                     sym("if"),
                     vec![
                         sym("=="),
-                        vec![sym("and"), vec![sym("shr"), 577282104, vec![sym("shr"), sym("sub"), 3]], 1],
+                        vec![sym("and"), vec![sym("shr"), 577282360, vec![sym("shr"), sym("sub"), 3]], 1],
                         0
                     ],
                     vec![
@@ -3327,6 +3327,7 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_01() -> Val {
                                 sym("or"),
                                 vec![sym("=="), sym("sub"), 24],
                                 vec![sym("=="), sym("sub"), 40],
+                                vec![sym("=="), sym("sub"), 64],
                                 vec![sym("=="), sym("sub"), 120],
                                 vec![sym("=="), sym("sub"), 152],
                                 vec![sym("=="), sym("sub"), 176],
@@ -4453,6 +4454,7 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_04() -> Val {
                             sym("or"),
                             vec![sym("=="), sym("sub"), 24],
                             vec![sym("=="), sym("sub"), 40],
+                            vec![sym("=="), sym("sub"), 64],
                             vec![sym("=="), sym("sub"), 120],
                             vec![sym("=="), sym("sub"), 152],
                             vec![sym("=="), sym("sub"), 176],
@@ -6833,7 +6835,7 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_11() -> Val {
                                 sym("if"),
                                 vec![
                                     sym("!="),
-                                    vec![sym("and"), vec![sym("shr"), 577282106, vec![sym("shr"), sym("sub"), 3]], 1],
+                                    vec![sym("and"), vec![sym("shr"), 577282362, vec![sym("shr"), sym("sub"), 3]], 1],
                                     0
                                 ],
                                 vec![sym("ret"), vec![sym("or"), sym("dst"), sym("tg")], sym("dst")]
@@ -7025,7 +7027,7 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_12() -> Val {
                                                 ],
                                                 vec![
                                                     sym("if"),
-                                                    vec![sym("!="), vec![sym("and"), vec![sym("shr"), 38305832, vec![sym("shr"), sym("sub"), 3]], 1], 0],
+                                                    vec![sym("!="), vec![sym("and"), vec![sym("shr"), 38306088, vec![sym("shr"), sym("sub"), 3]], 1], 0],
                                                     vec![
                                                         sym("progn"),
                                                         vec![sym("set!"), sym("sb"), vec![sym("+"), sym("cur"), 8]],
@@ -7211,6 +7213,11 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_13() -> Val {
                     sym("if"),
                     vec![sym("or"), vec![sym("=="), sym("tg"), 0], vec![sym("=="), sym("v"), 7]],
                     vec![sym("ret"), sym("v")]
+                ],
+                vec![
+                    sym("impl"),
+                    vec![sym("wasm32"), vec![sym("progn")]],
+                    vec![sym("portable"), vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("v")]]
                 ],
                 vec![
                     sym("let*"),
@@ -7758,7 +7765,7 @@ fn xa_air_rt_w1s_gc_arena_routines_b_part_14() -> Val {
                     ],
                     vec![
                         sym("if"),
-                        vec![sym("!="), vec![sym("and"), vec![sym("shr"), 38305832, vec![sym("shr"), sym("sub"), 3]], 1], 0],
+                        vec![sym("!="), vec![sym("and"), vec![sym("shr"), 38306088, vec![sym("shr"), sym("sub"), 3]], 1], 0],
                         vec![
                             sym("call-void"),
                             "rt_w1s_fwd_range",

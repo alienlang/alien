@@ -1838,9 +1838,9 @@ fun xaGtypNeverNilP(tp: Any?): Any? {
             return (xaTypIsStructP(tp) != null ||
                 xaSymLitP(tp) != null ||
                 xaStrIn(
-                    tp, "i64", "f64", "str", "sym", "slice", "strbuf", "pid", "vec", "pvec",
-                    "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec",
-                    "u8-vec"
+                    tp, "i64", "f64", "str", "sym", "slice", "strbuf", "ext-bytes", "pid",
+                    "vec", "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec",
+                    "f32-vec", "i32-vec", "u8-vec"
                 ) != null)
         }
         pairp(tp) == null -> {

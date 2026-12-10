@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1404,6 +1404,22 @@ function xaAirLFinishArgsRaw(tag, data, vnames, kstk, st) {
   }
 }
 
+/** True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`. */
+// local
+function xaAirLExtBytesNogcRtP(rtName) {
+  return xaStrIn(
+    rtName,
+    "rt_ext_bytes_len",
+    "rt_ext_bytes_u8_at",
+    "rt_ext_bytes_u16_at",
+    "rt_ext_bytes_u32_at",
+    "rt_ext_bytes_eq",
+    "rt_ext_bytes_eq_str_at",
+    "rt_ext_bytes_cmp_str_range",
+    "rt_ext_bytes_crc32c"
+  );
+}
+
 /** Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission. */
 // local
 function xaAirLFinishArgsCallRt(data, vnames, kstk, st) {
@@ -1411,7 +1427,8 @@ function xaAirLFinishArgsCallRt(data, vnames, kstk, st) {
   const cap = nth(1n, data);
   const inTail = nth(2n, data);
   const wantMv = nth(3n, data);
-  const xattrs = xaAirLNthOrNil(data, 4n);
+  const xattrs0 = xaAirLNthOrNil(data, 4n);
+  const xattrs = (al_truthy(xaAirLExtBytesNogcRtP(rtName)) ? cons(["nogc", true], xattrs0) : xattrs0);
   const attrs = ((cap === null) ? xattrs : cons(["cap", cap], xattrs));
   const st1 = ((cap === null) ? st : xaAirLStAddCap(st, xaAirCapBit(cap)));
   const mvRtP = (
@@ -1428,7 +1445,10 @@ function xaAirLFinishArgsCallRt(data, vnames, kstk, st) {
   const callArgs = cons([sym("imm-sym"), rtName], xaAirLMapVars(vnames, null));
   const tg = xaAirLTailRetguardKind(st1);
   const tgOk = (al_bool((tg === null)) || stringp(tg));
-  if ((al_equal(rtName, "rt_b_funcall") && pairp(vnames) && (xaListLen(tail(vnames)) > 1030n))) {
+  if ((al_equal(rtName, "rt_ffi_ext_bytes_wrap") &&
+    al_truthy(xaSbHasP(" ?wasm", xaAirLStFnsigs(st1))))) {
+    return xaAirLCont([sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"], kstk, st1);
+  } else if ((al_equal(rtName, "rt_b_funcall") && pairp(vnames) && (xaListLen(tail(vnames)) > 1030n))) {
     return xaAirLCont([sym("err"), "Too many call arguments (max 1030)"], kstk, st1);
   } else if ((al_equal(rtName, "rt_b_funcall") &&
     pairp(vnames) &&

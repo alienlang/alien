@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2559,6 +2559,8 @@ def xa_air_l_pred_kind(hn):
         return "slice"
     elif al_equal(hn, "strbufp"):
         return "strbuf"
+    elif al_equal(hn, "ext-bytes-p"):
+        return "ext-bytes"
     elif al_equal(hn, "functionp"):
         return "closure"
     elif al_equal(hn, "i64-vecp"):
@@ -2685,6 +2687,40 @@ def xa_air_l_w13_fp_builtin(hn):
         return [1, 1, "rt_b_f16_bits_to_f32", None]
     elif al_equal(hn, "f32->f16-bits"):
         return [1, 1, "rt_b_f32_to_f16_bits", None]
+    else:
+        return None
+
+# Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
+# local
+def xa_air_l_rt_builtin_eb(hn):
+    if al_equal(hn, "ffi-ext-bytes-wrap"):
+        return [1, 1, "rt_ffi_ext_bytes_wrap", "ffi"]
+    elif al_equal(hn, "ext-bytes-from-str"):
+        return [1, 1, "rt_ext_bytes_from_str", None]
+    elif al_equal(hn, "ext-bytes-len"):
+        return [1, 1, "rt_ext_bytes_len", None]
+    elif al_equal(hn, "ext-bytes-u8-at"):
+        return [2, 2, "rt_ext_bytes_u8_at", None]
+    elif al_equal(hn, "ext-bytes-u16-at"):
+        return [2, 2, "rt_ext_bytes_u16_at", None]
+    elif al_equal(hn, "ext-bytes-u32-at"):
+        return [2, 2, "rt_ext_bytes_u32_at", None]
+    elif al_equal(hn, "ext-bytes-i64-at"):
+        return [2, 2, "rt_ext_bytes_i64_at", None]
+    elif al_equal(hn, "ext-bytes-u64-at"):
+        return [2, 2, "rt_ext_bytes_u64_at", None]
+    elif al_equal(hn, "ext-bytes-slice"):
+        return [3, 3, "rt_ext_bytes_slice", None]
+    elif al_equal(hn, "ext-bytes-to-str"):
+        return [3, 3, "rt_ext_bytes_to_str", None]
+    elif al_equal(hn, "ext-bytes-crc32c"):
+        return [4, 4, "rt_ext_bytes_crc32c", None]
+    elif al_equal(hn, "ext-bytes-eq"):
+        return [2, 2, "rt_ext_bytes_eq", None]
+    elif al_equal(hn, "ext-bytes-eq-str-at"):
+        return [3, 3, "rt_ext_bytes_eq_str_at", None]
+    elif al_equal(hn, "ext-bytes-cmp-str-range"):
+        return [4, 4, "rt_ext_bytes_cmp_str_range", None]
     else:
         return None
 
@@ -2977,7 +3013,7 @@ def xa_air_l_rt_builtin_lo(hn):
     elif al_equal(hn, "__xa_str_range_eq"):
         return [4, 4, "rt_str_range_eq", None]
     else:
-        return xa_air_l_w13_fp_builtin(hn)
+        return al_or(xa_air_l_rt_builtin_eb(hn), lambda: xa_air_l_w13_fp_builtin(hn))
 
 # Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 def xa_air_l_rt_builtin_mid(hn):

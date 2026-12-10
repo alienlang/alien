@@ -4658,6 +4658,11 @@ function xaAirRtW2pEncValPiece4() {
     ],
     [
       sym("if"),
+      [sym("=="), sym("sub"), 64n],
+      [sym("progn"), [sym("call-void"), "rt_w2p_enc_abort", sym("est"), 0n], [sym("ret")]]
+    ],
+    [
+      sym("if"),
       [sym("=="), sym("sub"), 200n],
       [
         sym("let*"),
@@ -4950,6 +4955,11 @@ function xaAirRtW2pLockPart14() {
       [sym("i64"), sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
+        sym("if"),
+        [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0n],
+        [sym("ret"), 0n, 1n]
+      ],
+      [
         sym("let"),
         [[sym("msg"), sym("i64"), [sym("call"), "rt_w2p_msg_alloc", 0n]]],
         [sym("if"), [sym("=="), sym("msg"), 0n], [sym("ret"), 0n, 2n]],
@@ -5027,7 +5037,7 @@ function xaAirRtW2pLockPart14() {
         [
           sym("if"),
           [sym("=="), sym("ek"), 1n],
-          [sym("call-void"), "rt_prim_oob"],
+          [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_w2p_eb_escape"]],
           [
             sym("if"),
             [sym("=="), sym("ek"), 2n],

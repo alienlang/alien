@@ -2039,6 +2039,7 @@ func xaOpRequiredCap(_ hname0: Any?) -> Any? {
                 nm == "ffi-handle-poison" ||
                 nm == "ffi-handle-free" ||
                 nm == "ffi-handle-valid-p" ||
+                nm == "ffi-ext-bytes-wrap" ||
                 nm == "ffi-secret-alloc" ||
                 nm == "ffi-zeroize!" ||
                 nm == "ffi-write-u8" ||

@@ -1590,7 +1590,7 @@ private func xaObjFinishX64Tmpl(_ cmod0: Any?, _ topFn: Any?, _ libP: Any?, _ li
     let rtBssLabels = cddr(rtSplit)
     let ndata = xaNormInsts(xaAppendFast(rtSplit.0, udata))
     let watch = xaObjStrSetLoop(
-        (libP != nil ? xaFfiLifecycleNames(libPfx) : ["main"]),
+        (libP != nil ? xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) : ["main"]),
         xaObjStrSetLoop(xaObjExportCSyms(exps, nil), [:])
     )
     let _dup = xaObjX64SdefsCheckDup(
@@ -1613,7 +1613,7 @@ private func xaObjFinishX64Tmpl(_ cmod0: Any?, _ topFn: Any?, _ libP: Any?, _ li
     )
     let _xchk = xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc))
     let expCsyms = xaObjExportCSyms(exps, nil)
-    let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : ("main", expCsyms))
+    let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) : ("main", expCsyms))
     let bopts = [
         ("lib-p", libP),
         ("lib-pfx", (stringp(libPfx) ? libPfx : "")),
@@ -1791,7 +1791,7 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
         let rtBssLabels = cddr(rtSplit)
         let ndata = xaNormInsts(rtSplit.0)
         let watch = xaObjStrSetLoop(
-            (libP != nil ? xaFfiLifecycleNames(libPfx) : ["main"]),
+            (libP != nil ? xaFfiLifecycleNamesForTgt(libPfx, tgtDesc) : ["main"]),
             xaObjStrSetLoop(xaObjExportCSyms(exps, nil), [:])
         )
         let _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, [:]))
@@ -1805,7 +1805,7 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
         let extSyms = xaObjX64CollectExts(ncode, defM, [:], nil)
         let _xchk = xaObjCheckExts(extSyms, xaObjAllowedExtsTd(exts, tgtDesc))
         let expCsyms = xaObjExportCSyms(exps, nil)
-        let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : ("main", expCsyms))
+        let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) : ("main", expCsyms))
         let bopts = [
             ("lib-p", libP),
             ("lib-pfx", (stringp(libPfx) ? libPfx : "")),
@@ -2178,7 +2178,7 @@ func xaObjA64BuildIr(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any
     let rtSplit = xaRtBssSplit(rtRaw, "lbl", "zeros")
     let dataAll = xaAppendFast(rtSplit.0, udata)
     let expCsyms = xaObjExportCSyms(exps, nil)
-    let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNames(libPfx), expCsyms) : ("main", expCsyms))
+    let gdefs = (libP != nil ? xaAppendFast(xaFfiLifecycleNamesForTgt(libPfx, tgtDesc), expCsyms) : ("main", expCsyms))
     let watch = xaObjStrSetLoop(gdefs, [:])
     let _dup = xaObjA64CheckDupLabels(dataAll, watch, xaObjA64CheckDupLabels(codeAll, watch, [:]))
     let _xcol = xaObjCheckExternCollisions(
@@ -2842,7 +2842,7 @@ func xaCompileAirObjOptsIrFpc(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?
     let _verify = (checkP != nil ? xaAirM4bVerifyUser(nth(1, prep)) : true)
     let objBytes = xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk)
     if hasHdr != nil {
-        writeFile(hdrPath, xaFfiEmitHeaderExt(ffi.0, ffi.1, pfx))
+        writeFile(hdrPath, xaFfiEmitHeaderForTgt(ffi.0, ffi.1, pfx, td))
     }
     if hasMm != nil {
         writeFile(

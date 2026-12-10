@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 238 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3204,6 +3204,8 @@ func xaAirLPredKind(hn any) any {
 		return "slice"
 	} else if alEqual(hn, "strbufp") {
 		return "strbuf"
+	} else if alEqual(hn, "ext-bytes-p") {
+		return "ext-bytes"
 	} else if alEqual(hn, "functionp") {
 		return "closure"
 	} else if alEqual(hn, "i64-vecp") {
@@ -3342,6 +3344,42 @@ func xaAirLW13FpBuiltin(hn any) any {
 		return []any{1, 1, "rt_b_f16_bits_to_f32", nil}
 	} else if alEqual(hn, "f32->f16-bits") {
 		return []any{1, 1, "rt_b_f32_to_f16_bits", nil}
+	} else {
+		return nil
+	}
+}
+
+// Returns `(list min-args max-args rt-name cap-or-nil)` for `ext-bytes-*` and `ffi-ext-bytes-wrap` builtins, else nil.
+// local
+func xaAirLRtBuiltinEb(hn any) any {
+	if alEqual(hn, "ffi-ext-bytes-wrap") {
+		return []any{1, 1, "rt_ffi_ext_bytes_wrap", "ffi"}
+	} else if alEqual(hn, "ext-bytes-from-str") {
+		return []any{1, 1, "rt_ext_bytes_from_str", nil}
+	} else if alEqual(hn, "ext-bytes-len") {
+		return []any{1, 1, "rt_ext_bytes_len", nil}
+	} else if alEqual(hn, "ext-bytes-u8-at") {
+		return []any{2, 2, "rt_ext_bytes_u8_at", nil}
+	} else if alEqual(hn, "ext-bytes-u16-at") {
+		return []any{2, 2, "rt_ext_bytes_u16_at", nil}
+	} else if alEqual(hn, "ext-bytes-u32-at") {
+		return []any{2, 2, "rt_ext_bytes_u32_at", nil}
+	} else if alEqual(hn, "ext-bytes-i64-at") {
+		return []any{2, 2, "rt_ext_bytes_i64_at", nil}
+	} else if alEqual(hn, "ext-bytes-u64-at") {
+		return []any{2, 2, "rt_ext_bytes_u64_at", nil}
+	} else if alEqual(hn, "ext-bytes-slice") {
+		return []any{3, 3, "rt_ext_bytes_slice", nil}
+	} else if alEqual(hn, "ext-bytes-to-str") {
+		return []any{3, 3, "rt_ext_bytes_to_str", nil}
+	} else if alEqual(hn, "ext-bytes-crc32c") {
+		return []any{4, 4, "rt_ext_bytes_crc32c", nil}
+	} else if alEqual(hn, "ext-bytes-eq") {
+		return []any{2, 2, "rt_ext_bytes_eq", nil}
+	} else if alEqual(hn, "ext-bytes-eq-str-at") {
+		return []any{3, 3, "rt_ext_bytes_eq_str_at", nil}
+	} else if alEqual(hn, "ext-bytes-cmp-str-range") {
+		return []any{4, 4, "rt_ext_bytes_cmp_str_range", nil}
 	} else {
 		return nil
 	}
@@ -3636,7 +3674,7 @@ func xaAirLRtBuiltinLo(hn any) any {
 	} else if alEqual(hn, "__xa_str_range_eq") {
 		return []any{4, 4, "rt_str_range_eq", nil}
 	} else {
-		return xaAirLW13FpBuiltin(hn)
+		return alOr(xaAirLRtBuiltinEb(hn), func() any { return xaAirLW13FpBuiltin(hn) })
 	}
 }
 

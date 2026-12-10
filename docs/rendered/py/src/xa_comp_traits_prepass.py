@@ -1869,6 +1869,7 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-handle-poison") or
                 al_equal(nm, "ffi-handle-free") or
                 al_equal(nm, "ffi-handle-valid-p") or
+                al_equal(nm, "ffi-ext-bytes-wrap") or
                 al_equal(nm, "ffi-secret-alloc") or
                 al_equal(nm, "ffi-zeroize!") or
                 al_equal(nm, "ffi-write-u8") or

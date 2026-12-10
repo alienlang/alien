@@ -1035,6 +1035,8 @@ private func xaBeWasmCapsAllocHdr(_ opH: Any?, _ m: Any?) -> Any? {
             return ((m.merging(["uses-heap": true]) { _, new in new }).merging(["has-f64s": true]) { _, new in new }).merging(["has-f64": true]) { _, new in new }
         } else if sub == 136 {
             return (m.merging(["uses-heap": true]) { _, new in new }).merging(["has-i64v": true]) { _, new in new }
+        } else if sub == 64 {
+            return (m.merging(["uses-heap": true]) { _, new in new }).merging(["has-ext-bytes": true]) { _, new in new }
         } else if sub == 152 {
             return (m.merging(["uses-heap": true]) { _, new in new }).merging(["has-i64s": true]) { _, new in new }
         } else if sub == 168 {
@@ -1116,14 +1118,15 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
         let m8 = (xaBeWasmStrHasP(nm, "i64_vec") != nil ? m7.merging(["has-i64v": true]) { _, new in new } : m7)
         let m9 = ((xaBeWasmStrHasP(nm, "u8_vec") != nil || nm == "rt_b_bytes_from_tvec") ? m8.merging(["has-u8v": true]) { _, new in new } : m8)
         let m10 = (xaBeWasmStrHasP(nm, "slice") != nil ? m9.merging(["has-slice": true]) { _, new in new } : m9)
+        let m10b = (xaBeWasmStrHasP(nm, "ext_bytes") != nil ? m10.merging(["has-ext-bytes": true]) { _, new in new } : m10)
         let m11 = ({
             if (xaBeWasmStrHasP(nm, "_map") != nil ||
                 nm == "rt_b_make_map" ||
                 xaBeWasmStrHasP(nm, "parse_lisp") != nil ||
                 xaBeWasmStrHasP(nm, "wire_dec") != nil) {
-                return m10.merging(["has-map": true]) { _, new in new }
+                return m10b.merging(["has-map": true]) { _, new in new }
             } else {
-                return m10
+                return m10b
             }
         }())
         let m12 = ({
@@ -1159,6 +1162,8 @@ private func xaBeWasmCapsRtName(_ nm: Any?, _ m: Any?) -> Any? {
             nm == "rt_b_sys_time_ns" ||
             nm == "rt_b_bytes_u64_at" ||
             nm == "rt_b_bytes_i64_at" ||
+            nm == "rt_ext_bytes_u64_at" ||
+            nm == "rt_ext_bytes_i64_at" ||
             xaBeWasmStrHasP(nm, "parse_lisp") != nil ||
             xaBeWasmStrHasP(nm, "wire_dec") != nil ||
             nm == "rt_ffi_i64_to_val" ||
