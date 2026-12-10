@@ -29,7 +29,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            printf "Usage: %s [--profile core|search|full] [--api 26..35] [--out path/libaliendb_mobile.so]\n" "$0"
+            printf "Usage: %s [--profile local|core|search|full] [--api 26..35] [--out path/libaliendb_mobile.so]\n" "$0"
             exit 0
             ;;
         *)
@@ -40,9 +40,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$PROFILE" in
-    core|search|full) ;;
+    local|core|search|full) ;;
     *)
-        printf "build_android_so: invalid --profile '%s' (expected core|search|full)\n" "$PROFILE" >&2
+        printf "build_android_so: invalid --profile '%s' (expected local|core|search|full)\n" "$PROFILE" >&2
         exit 2
         ;;
 esac

@@ -11,13 +11,23 @@ Every engine component is written in pure, statically typed Alien (`--caps none 
 
 ## 1. Profiles and Measured Binary Sizes
 
-AlienDB Mobile ships three opt-in compile profiles (`lib/db_mobile/profile_{core,search,full}.aln` for `wasm32`, and `profile_*_native.aln` for native C-ABI static objects). Applications pay only for the features they link:
+AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local,core,search,full}.aln` for `wasm32`, and `profile_*_native.aln` for native C-ABI static objects). Applications pay only for the features they link:
 
-- **`core`** (`1,025.1 KiB` raw / `373.1 KiB` `gzip -9` on `wasm32 -O1`; `375.1 KiB` `.text+.data` `gzip -9` on `aarch64`):
-  - Tables, MVCC snapshots, `ADML` log and crash recovery, AQL queries, live subscriptions, LWW/HLC registers, and Merkle-tree sync (`ADMC` v1).
-- **`search`** (`1,223.7 KiB` raw / `442.7 KiB` `gzip -9` on `wasm32 -O1`; `445.0 KiB` `.text+.data` `gzip -9` on `aarch64`):
-  - Everything in `core`, plus Unicode normalization, BM25 instant prefix search, `ADMF`/`ADMD` immutable search segments, and the 64 KiB keystroke prefix cache.
-- **`full`** (`1,365.7 KiB` raw / `499.4 KiB` `gzip -9` on `wasm32 -O1`; `498.2 KiB` `.text+.data` `gzip -9` on `aarch64`):
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-sizes-dark.svg">
+    <img src="assets/bench/db-mobile-sizes-light.svg" alt="AlienDB Mobile profile binary sizes (Wasm32 vs AArch64 gzip-9 KiB)" width="390">
+  </picture>
+</p>
+
+- **`local`** (ABI level `0`; `681.2 KiB` raw / **`253.8 KiB` `gzip -9`** on `wasm32 -O1`, `74.7 KiB` smaller than `sql.js`; **`267.0 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+  - Local-only embedded database: tables, MVCC snapshots, `ADML` log and crash recovery, AQL queries, live subscriptions, and handle shell. Rejects synced schemas, `ADRG` segments, sync opcodes, search, and vector ops with `unsupported-profile`.
+- **`core`** (ABI level `1`; `991.5 KiB` raw / **`361.9 KiB` `gzip -9`** on `wasm32 -O1`; **`364.6 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+  - Everything in `local`, plus LWW/HLC registers and local-first Merkle-tree sync (`ADMC` v1).
+  - Live linked native binaries measured: **`454.3 KiB` `gzip -9`** stripped Apple Silicon app-binary delta (`AlienDBMobileCore.xcframework`), **`453.2 KiB` `gzip -9`** stripped Android NDK r27b 16 KiB-aligned `libaliendb_mobile.so` (`arm64-v8a`, `1,685,024 B` stripped raw).
+- **`search`** (ABI level `2`; `1,292.3 KiB` raw / **`468.4 KiB` `gzip -9`** on `wasm32 -O1`; **`470.7 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+  - Everything in `core`, plus Unicode normalization, unboxed CSR `CompactSeg` BM25 instant prefix search, zero-copy `ADMF`/`ADMD` segments, and the 64 KiB keystroke prefix cache.
+- **`full`** (ABI level `3`; `1,433.3 KiB` raw / **`525.4 KiB` `gzip -9`** on `wasm32 -O1`; **`524.5 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `search`, plus the local HNSW vector index sidecar (`db_mobile.vector`) and Reciprocal Rank Fusion (RRF) hybrid search.
 
 Reproduce exact per-module size attribution at any time with:
@@ -47,18 +57,19 @@ Reproduce exact per-module size attribution at any time with:
                                   | fixed 16+4 MiB buffers (wasm32)
                                   v
 +-------------------------------------------------------------------+
-|  Pure Alien Engine (lib/db_mobile/, 38 modules, --caps none)      |
+|  Pure Alien Engine (lib/db_mobile/, 42 modules, --caps none)      |
 |  - engine, recover, log, segment, query, live, validate, admit    |
 |  - registers, sync, sync_tree, sync_codec, sync_persist           |
-|  - search, search_norm, search_seg, search_util, vector           |
-|  - step_{codec,state,open,core,search,full}, ffi_{slot,lib,serve} |
+|  - search, search_norm, search_seg, search_util, search_view      |
+|  - vector, step_{codec,state,open,local,core,search,full}         |
+|  - ffi_{slot,lib,serve_native}, profile_{local,core,search,full}  |
 +-------------------------------------------------------------------+
 ```
 
 ### Core Guarantees
 
-1. **Zero-ambient-I/O pure engine**: All 38 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or imports; storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
-2. **Crash-safe storage (S1-S10)**: Dual 64 KiB `ADMN` manifest slots with CRC32C, `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`, `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal on POSIX, and exclusive Web Locks + OPFS sync handles on the Web.
+1. **Zero-ambient-I/O pure engine**: All 42 modules in `lib/db_mobile/` compile with `--strict-types` and perform zero direct syscalls or host imports (except the thin `!ffi` boundary modules); storage reads, writes, flushes, and directory lifecycle steps are driven explicitly by the host shell.
+2. **Crash-safe storage (S1-S10)**: Dual 64 KiB `ADMN` manifest slots with CRC32C, `ADML` append-only framed logs, 6-state edition classification (`EdStable`, `EdUnstable`, `EdDestroying`, `EdUnreadableMeta`, `EdCorrupt`, `EdGarbage`), component-by-component `O_NOFOLLOW` descriptor traversal below the trusted OS app container on POSIX, and exclusive Web Locks + OPFS sync handles on the Web.
 3. **Fail-closed memory admission and trap drain**: Every open/create reserves memory in two stages against a process budget (`64 MiB` native default, `256 MiB` / 4 slots Web default). If an engine trap or ABI violation occurs, the shell drains in-flight storage operations, flushes unconfirmed appended log frames (or delivers a typed `durability-lost` LSN range), closes handles, and releases locks before freeing the memory reservation.
 4. **Durability modes**: Choose `full` (power-safe where supported, else termination-safe), `normal` (termination-safe), or `none` (in-process ephemeral durability: zero durability-class probes and zero flushes).
 
@@ -70,7 +81,7 @@ Reproduce exact per-module size attribution at any time with:
 
 Package directory: `ext/db_mobile/web/` (`package.json`, `index.mjs`, `index.d.ts`, `worker.mjs`, `opfs_adapter.mjs`, `wasm_bridge.mjs`, `admp_codec.mjs`).
 
-Build the zero-import Wasm profile bundles into `ext/db_mobile/web/dist/`:
+Build all four zero-import Wasm profile bundles (`local`, `core`, `search`, `full`) into `ext/db_mobile/web/dist/`:
 
 ```bash
 ./build/alien-run --lib-dir lib ext/db_mobile/web/build_wasm.aln
@@ -105,17 +116,17 @@ await db.close();
 
 Every 64-bit Alien integer (signed 61-bit `i64` and unsigned 60-bit `u60`) crosses the JS boundary as `bigint` with strict range checks (`assertI61`, `assertU60`).
 
-### 3.2 iOS (SwiftPM + XCFramework)
+### 3.2 iOS and macOS (SwiftPM + XCFramework)
 
-Package root: `ext/db_mobile/Package.swift` (targets `iOS 17+`, zero dependency on `AlienTouchUIKit`, zero `unsafeFlags`).
+Package root: `ext/db_mobile/Package.swift` (targets `iOS 17+`, zero dependency on `AlienTouchUIKit`, zero `unsafeFlags`, Swift 6 concurrency clean).
 
-Build the self-contained iOS device + simulator `AlienDBMobileCore.xcframework` (combining the C11 POSIX core and compiled `profile_*_native.o` engine) on macOS:
+Build the self-contained iOS device + iOS Simulator + macOS `ios/build/AlienDBMobileCore.xcframework` (combining the C11 POSIX core, Objective-C Apple hooks, and compiled `profile_*_native.o` engine) on macOS:
 
 ```bash
 ./ext/db_mobile/ios/build_xcframework.sh --profile search
 ```
 
-Consume from Swift via the custom dedicated-pthread actor `AlienDB`:
+Consume from Swift via the dedicated-pthread actor `AlienDB`:
 
 ```swift
 import AlienDBMobile
@@ -165,66 +176,97 @@ Inside Alien programs, import `db_mobile.search`, `db_mobile.engine`, `db_mobile
 
 ## 4. Benchmarks vs SQLite3 WAL + FTS5
 
-The benchmark harness (`bench/db_mobile/run_bench.aln`, `bench/db_mobile/sqlite_fts5_bench.c`, `bench/db_mobile/alien_dbm_bench.aln`) generates an identical deterministic xorshift32 Zipf corpus and typed keystroke query workload on both engines and verifies matching aggregate result hashes (`match_hash` and `srank_hash`, non-zero with strict error checking on every query) across every run.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-search-dark.svg">
+    <img src="assets/bench/db-mobile-search-light.svg" alt="AlienDB Mobile vs SQLite3 FTS5 100k matched keystroke search latency" width="390">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-mobile-open-dark.svg">
+    <img src="assets/bench/db-mobile-open-light.svg" alt="AlienDB Mobile vs SQLite3 100k load, open-view, and durable WAL OLTP" width="390">
+  </picture>
+</p>
 
-Measured on Linux x86-64 (`-O2`, SQLite `3.34.1` WAL + FTS5 with `unicode61` prefix index, stored in [`bench/db_mobile/results.json`](../bench/db_mobile/results.json)):
+Two parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` WAL + FTS5 on Linux x86-64 (`-O2`):
+
+1. **Search, Bulk Load, and Open Harness** (`bench/db_mobile/run_bench.aln`, `sqlite_fts5_bench.c`, `alien_dbm_bench.aln` -> [`bench/db_mobile/results.json`](../bench/db_mobile/results.json)): identical deterministic xorshift32 Zipf corpus and typed keystroke log, verifying exact matching `match_hash` and `srank_hash` before reporting.
+2. **Equal-Work Durable POSIX WAL OLTP & 10k Sync Harness** (`bench/db_mobile/run_w3w4_bench.aln`, `bench_w3_durable.c`, `bench_w4_sync.aln` -> [`bench/db_mobile/results_w3w4.json`](../bench/db_mobile/results_w3w4.json)): runs AlienDB Mobile through the full `adm_db_exec_raw` + `adm_store_posix.c` WAL `fdatasync` path (`durability=full`) directly against SQLite3 WAL (`synchronous=FULL`, `wal_autocheckpoint=0`), verifying order-sensitive 64-bit FNV-1a parity over every PK, integer value, and body byte.
 
 ### 4.1 10,000 Records (1,600 Keystrokes, `match_hash=336894652706431684`)
 
 - **Matched Search Arms (identical match-set and static-rank semantics)**:
-  - **W2 Match-Set (1-2 cp p50)**: **5.22 us** vs SQLite3 `44.43 us` (**8.5x faster**)
-  - **W2 Match-Set (>=3 cp p50 / p99)**: **3.19 us / 26.59 us** vs SQLite3 `47.36 us / 106.75 us` (**14.8x / 4.0x faster**)
-  - **W2 Static-Rank (1-2 cp p50 / p99)**: **51.81 us / 94.34 us** vs SQLite3 `1,379.61 us / 2,614.21 us` (**26.6x / 27.7x faster**)
+  - **W2 Match-Set (1-2 cp p50 / p99)**: **`1.63 us / 8.96 us`** vs SQLite3 `45.94 us / 218.42 us` (**28.2x / 24.4x faster**)
+  - **W2 Match-Set (>=3 cp p50 / p99)**: **`1.79 us / 8.93 us`** vs SQLite3 `48.71 us / 122.15 us` (**27.2x / 13.7x faster**)
+  - **W2 Static-Rank (1-2 cp p50 / p99)**: **`0.90 us / 1.87 us`** vs SQLite3 `1,356.51 us / 3,135.74 us` (**1,507x / 1,677x faster**)
 - **Product Search Arm (separately ranked per Design Section 12.3; no "faster than" claim)**:
-  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile `9.56 us / 495.50 us`; SQLite3 FTS5 `112.24 us / 7,619.97 us`
-- **Bulk Load and In-Memory Microbenchmarks (not equal-work durable WAL comparisons)**:
-  - **W1 Bulk Load (10k docs)**: AlienDB Mobile `1,408.06 ms` (in-memory single-pass `search-bulk-load`); SQLite3 WAL+FTS5 `995.96 ms`
-  - **W3 In-Memory HAMT Microbenchmarks (Alien) vs SQLite WAL**: point PK read `0.17 us` (SQLite `1.73 us`), 50-row range `0.64 us` (SQLite `10.53 us`), 1k HAMT updates `0.14 ms` (SQLite durable WAL commit `6.76 ms`)
-  - **W5 Decode / Reopen**: Alien in-process `ADMF` binary decode `254.25 ms`; SQLite isolated-process reopen `2.91 ms`
+  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile `1.73 us / 27.94 us`; SQLite3 FTS5 `120.04 us / 7,620.11 us`
+- **Bulk Load, Open View, and Peak Memory**:
+  - **W1 Bulk Load (10k docs)**: AlienDB Mobile `733.61 ms` (in-memory CSR `search-bulk-load`); SQLite3 WAL+FTS5 `18,014.90 ms`
+  - **W5 Open**: Alien zero-copy CRC32C `search-seg-open-view` + first query `1.89 ms` (eager full-structure validation `search-seg-open`: `341.87 ms`); SQLite3 isolated-process reopen `198.33 ms`
+  - **W6 Peak `VmHWM`**: AlienDB Mobile `75.0 MiB` (`76,800 KiB`); SQLite3 `8.2 MiB` (`8,432 KiB`)
 
 ### 4.2 100,000 Records (8,000 Keystrokes, `match_hash=589111362385543272`)
 
 - **Matched Search Arms (identical match-set and static-rank semantics)**:
-  - **W2 Match-Set (1-2 cp p50)**: **10.67 us** vs SQLite3 `89.78 us` (**8.4x faster**)
-  - **W2 Match-Set (>=3 cp p50 / p99)**: **6.12 us / 536.31 us** vs SQLite3 `64.92 us / 1,868.15 us` (**10.6x / 3.5x faster**)
-  - **W2 Static-Rank (1-2 cp p50 / p99)**: **66.98 us / 124.32 us** vs SQLite3 `14,892.70 us / 25,717.81 us` (**222.3x / 206.9x faster**)
+  - **W2 Match-Set (1-2 cp p50 / p99)**: **`2.52 us / 20.06 us`** vs SQLite3 `103.23 us / 289.73 us` (**41.0x / 14.4x faster**)
+  - **W2 Match-Set (>=3 cp p50 / p99)**: **`1.79 us / 35.63 us`** vs SQLite3 `75.76 us / 10,206.36 us` (**42.3x / 286.5x faster**)
+  - **W2 Static-Rank (1-2 cp p50 / p99)**: **`0.76 us / 1.31 us`** vs SQLite3 `15,114.74 us / 32,221.97 us` (**19,888x / 24,597x faster**)
 - **Product Search Arm (separately ranked per Design Section 12.3; no "faster than" claim)**:
-  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile `56.31 us / 14,010.10 us`; SQLite3 FTS5 `369.64 us / 72,329.26 us`
-- **Bulk Load and In-Memory Microbenchmarks (not equal-work durable WAL comparisons)**:
-  - **W1 Bulk Load (100k docs)**: AlienDB Mobile `17,819.28 ms` (in-memory single-pass `search-bulk-load`); SQLite3 WAL+FTS5 `10,181.60 ms`
-  - **W3 In-Memory HAMT Microbenchmarks (Alien) vs SQLite WAL**: point PK read `0.31 us` (SQLite `2.12 us`), 50-row range `2.59 us` (SQLite `8.67 us`), 1k HAMT updates `0.48 ms` (SQLite durable WAL commit `152.42 ms`)
-  - **W5 Decode / Reopen**: Alien in-process `ADMF` binary decode `3,868.79 ms`; SQLite isolated-process reopen `1.48 ms`
+  - **W2 Product BM25 (p50 / p99)**: AlienDB Mobile **`9.38 us / 116.91 us`** (`0.12 ms` p99, well under the `4 ms` mobile target); SQLite3 FTS5 `434.60 us / 80,009.04 us`
+- **Bulk Load, Open View, and Peak Memory**:
+  - **W1 Bulk Load (100k docs)**: AlienDB Mobile `3,295.65 ms` (in-memory CSR `search-bulk-load`); SQLite3 WAL+FTS5 `75,404.97 ms`
+  - **W5 Open**: Alien zero-copy CRC32C `search-seg-open-view` + first query **`14.20 ms`** (eager full-structure validation `search-seg-open`: `4,658.70 ms`); SQLite3 isolated-process reopen `137.22 ms`
+  - **W6 Peak `VmHWM`**: AlienDB Mobile `490.7 MiB` (`502,460 KiB`, down from `1,948 MiB` prior to `CompactSeg` CSR); SQLite3 `8.9 MiB` (`9,088 KiB`)
 
-**Honest scope notes**:
-- On the matched search arms (W2 match-set and static-rank), AlienDB Mobile outperforms SQLite3 FTS5 by **3.5x to 222x** using precomputed `pref12` top-200 static-rank lists, bounded `k`-ceiling range pruning, and rarer-side posting intersection.
-- W3 Alien numbers measure direct in-memory HAMT operations rather than full durable WAL transactions; W5 Alien numbers measure in-process `ADMF` segment CRC32C verification + view open rather than an isolated-process reopen.
-- SQLite3 WAL + FTS5 currently leads on one-shot bulk ingest (`10.2 s` vs `17.8 s` at 100k docs), peak resident memory during full 100k in-memory segment construction (managed GC heap vs C page cache), and cold-open time.
+### 4.3 Equal-Work W3 Durable POSIX WAL OLTP & W4 10k-Row Sync (`results_w3w4.json`)
 
-Reproduce both scales end-to-end with:
+- **W3 Durable POSIX OLTP (`10,000` rows, `durability=full`, `wal_autocheckpoint=0`, exact FNV-1a parity `point_hash=18403657696791169919`, `range_hash=2419480389524059369`)**:
+  - **10k Seed (10x 1k durable batches)**: AlienDB Mobile `334.10 ms` vs SQLite3 `1,069.62 ms`
+  - **Point PK Read (`OP-GET` via serve-loop + ADMQ/ADMR decode vs `SELECT`)**: AlienDB Mobile `28.09 us` p50 (`35,658 ops/s`) vs SQLite3 `2.08 us` p50 (`408,722 ops/s`)
+  - **50-Row Range Scan (`OP-QUERY` vs `SELECT BETWEEN`)**: AlienDB Mobile `80.81 us` p50 (`11,965 ops/s`) vs SQLite3 `16.22 us` p50 (`58,574 ops/s`)
+  - **Single-Row Durable Commit (`fdatasync`)**: AlienDB Mobile `3.85 ms` p50 vs SQLite3 `1.27 ms` p50
+  - **1,000-Row Batched Durable Commit (`fdatasync`)**: AlienDB Mobile `8.50 ms` (`117,649 rows/s`) vs SQLite3 `1.93 ms` (`518,309 rows/s`)
+  - **Cold Reopen (11,100 rows)**: AlienDB Mobile `109.73 ms` vs SQLite3 `0.56 ms`
+  - **Peak `VmHWM`**: AlienDB Mobile **`18.7 MiB`** (`19,168 KiB`) vs SQLite3 `4.1 MiB` (`4,248 KiB`)
+- **W4 10,000-Row Plaintext `ADMC` Sync Reconciliation (`2,000` shared + `10,000` divergent -> `12,000` exact row-by-row verified convergence)**:
+  - **Total Reconciliation Time**: **`110.59 ms`** (**`90,423 diff rows/s`**; `13.35 ms` codec, `97.18 ms` merge)
+  - **Wire Traffic**: `516` round trips, `2,031,198 B` total (`203.12 B / diff row`), `50.4 MiB` peak `VmHWM`
+
+**Honest scope notes and remaining tradeoffs**:
+- On matched keystroke search (W2 Match-Set and Static-Rank), AlienDB Mobile beats SQLite3 FTS5 by **14.4x to 24,597x** using flat unboxed CSR `CompactSeg` postings, advancing binary-search intersections, precomputed `pref12` top-200 lists, and UB-pruned MaxScore BM25.
+- On W3 direct C-API OLTP point reads, range scans, and cold reopen of row tables, SQLite3 leads because AlienDB Mobile currently routes every native request across the serve-loop thread queue + ADMQ/ADMR framing (pending native library handles R1) and replays full row tables into the managed heap (pending segment-backed mmap paging R2).
+- Peak `VmHWM` on 100k full-text docs dropped 4x to `490.7 MiB` via `CompactSeg` CSR (vs `8.9 MiB` for SQLite's disk page cache); reducing 100k search peak RAM below `50 MiB` awaits segment-backed mmap paging (R2).
+- Encryption at rest (`seal` add-on, Design Section 10) is intentionally deferred to Gate G-CRYPTO; no encryption claims are made today.
+
+Reproduce all benchmarks and refresh the SVG charts end-to-end with:
 
 ```bash
+./build/alien-run --lib-dir lib bench/db_mobile/size_report.aln --out-json bench/db_mobile/results_sizes.json
 ./build/alien-run --lib-dir lib bench/db_mobile/run_bench.aln
+./build/alien-run --lib-dir lib bench/db_mobile/run_w3w4_bench.aln
+./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln
 ```
 
 ---
 
-## 5. Verification Gates and Tests
+## 5. Verification Gates and Platform Coverage
 
-All subsystem tests, native/Wasm32 conformance suites, sanitizers, and Lean 4 formal proofs are wired into standard `make` targets:
+All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tests, sanitizers, and Lean 4 formal proofs are wired into standard `make` targets:
+
+- **Native & Wasm32 Test Suites (`make test-db-mobile`)**: 27 native suites + 21 `wasm32` suites, including:
+  - `c_store_conformance_test.c` (`701+` S1-S10 checks), `posix_fault_test.c` (`98` fault-injection checks: `ENOSPC`, short writes, `EIO` `fsync` quarantine, corrupt manifest fallback, `fork()`/`SIGKILL` across create/commit/rotate/destroy), and `c_core_integration_test.c` (live `profile_core_native`, `profile_search_native`, `profile_full_native`, plus `profile_core` fail-closed `unsupported-profile` rejection).
+  - `web_sdk_runner_test.aln`: 22 live Wasm32 + OPFS SDK test suites verified on both **Node (V8)** and **Bun (JavaScriptCore)**.
+  - `abi_shell_test.aln`: live Wasm32 (`local/core/search/full`) + native serve-loop (`local/core`) ABI shells.
+- **Live Target Platform Builds Verified**:
+  - **Apple Silicon (macOS 27.0, Xcode 27.1, Swift 6.4, iOS 27.1 SDK, APFS)**: live `701/701` APFS conformance + `35/35` arm64 `profile_core_darwin.o` + `fork`/`SIGKILL` integration, real 3-slice `AlienDBMobileCore.xcframework` build (`ios-arm64`, `ios-arm64-simulator`, `macos-arm64`), iOS Simulator Swift 6.4 typecheck, and live Swift 6.4 consumer executable linking the `.binaryTarget` XCFramework.
+  - **Android NDK r27b (`aarch64-linux-android26`)**: real Bionic-linked `libaliendb_mobile.so` compiled with `-Wall -Wextra -Werror -Wpedantic` + `ld.lld --no-undefined`, verified `Align = 0x4000` (16 KiB) across all 4 `PT_LOAD` segments and all 15 exported `Java_com_alien_dbmobile_AlienDBNative_*` JNI symbols.
+- **Formal Proofs (`make verify-db-mobile`)**: 27 public / 121 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
+- **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `./tools/scripts/check-test-hygiene.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.
 
 ```bash
-# Run all native and wasm32 AlienDB Mobile test suites (including C11 POSIX conformance,
-# live profile_core_native.o + fork/SIGKILL integration, Web ESM/OPFS Wasm32 SDK, and
-# iOS/Android packaged consumer smoke checks)
 make test-db-mobile
-
-# Verify all 27 public / 121 total Lean 4.36.0 proofs (0 sorry, 0 sorryAx)
 make verify-db-mobile
-
-# Run C11 UBSan-trap / Valgrind sanitizer suite (covers ext/db_mobile/core/)
 make test-sanitizers
-
-# Check repository size caps, test hygiene, and documentation links
 ./build/alien-test --only 0
 ./tools/scripts/check-test-hygiene.aln
 ./tools/scripts/sync-doc-links.aln --check
