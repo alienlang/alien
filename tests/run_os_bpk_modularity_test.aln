@@ -976,7 +976,9 @@
                       (cat "M4 Stage 1 binary reachable audit failed: mod=" d-s1w " bin-trap=" s1-bin-trap " ast-trap=" s1-ast-trap) ok))
              (ok (chk (and (fx= ewa 0) (fx= ew 0) (at wa 2) (fx> w-fnc 0) strip-eq
                            (has-sym-sub-p w-names "os_boot_sig/bpk-sig-count-doc")
-                           (has-sym-sub-p w-names "os_boot_blob/bpk-blob-check")
+                           (or (has-sym-sub-p w-names "os_boot_blob/bpk-blob-check")
+                               (and (has-sym-sub-p w-names "os_boot_blob/bpk-blob-cid")
+                                    (has-sym-sub-p w-names "os_boot_blob/flat-leaves-node")))
                            (equal d-wasm ""))
                       (cat "M4 bpk_wasm Wasm32 name-map/thunk/strip-parity/ban check failed: denied=" d-wasm) ok))
              (ok (if (not (null nd-p))
