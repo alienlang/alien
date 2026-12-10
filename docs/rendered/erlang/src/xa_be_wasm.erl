@@ -3374,6 +3374,9 @@ xa_be_wasm_own_data() ->
         [46, 0],
         [0, "rt_wasm_crc32c_tab"],
         [49, 4096],
+        [0, "rt_wasm_sp_nl"],
+        [48, " \n"],
+        [50],
         [0, "rt_wasm_static_str_t"],
         [46, 6160],
         [46, 1],
@@ -3399,8 +3402,6 @@ xa_be_wasm_own_data() ->
         [48, xa_be_wasm_msg_oob()],
         [0, "rt_wasm_msg_stk"],
         [48, xa_be_wasm_msg_stk()],
-        [0, "rt_wasm_sp_nl"],
-        [48, " \n"],
         [50],
         [0, "rt_wasm_image_end"]
     ].

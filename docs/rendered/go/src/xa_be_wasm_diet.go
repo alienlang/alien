@@ -5140,21 +5140,38 @@ func xaBeWasmBparamLoop(ps any, k any, iedges any, sm any, eff any) any {
 	}
 }
 
-// One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
+// One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
 // local
-func xaBeWasmBparamPass(blks any, bi any, nb any, reach any, rincs any, eff any, sm any) any {
+func xaBeWasmBparamPass(blks any, bi any, nb any, reach any, inCnt any, rincs any, eff any, sm any) any {
 	if (bi >= nb) {
 		return sm
 	} else {
 		b := xaAirVBlkAt(blks, bi)
 		bn := xaAirBlkName(b)
 		ps := xaAirBlkParams(b)
-		iedges := func() any { if ((bi == 0) || (ps == nil) || (alGet(reach, bn) == nil)) { return nil }; return alGet(rincs, bn) }()
+		ic := alGet(inCnt, bn)
+		iedges := func() any {
+			if ((bi == 0) ||
+				(ps == nil) ||
+				(alGet(reach, bn) == nil) ||
+				(ic == nil) ||
+				alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler"))) {
+				return nil
+			} else {
+				es := alGet(rincs, bn)
+				if ((!(es == nil)) && (xaListLen(es) == ic)) {
+					return es
+				} else {
+					return nil
+				}
+			}
+		}()
 		return xaBeWasmBparamPass(
 			blks,
 			alWrap((bi + 1)),
 			nb,
 			reach,
+			inCnt,
 			rincs,
 			eff,
 			func() any { if (iedges == nil) { return sm }; return xaBeWasmBparamLoop(ps, 0, iedges, sm, eff) }(),
@@ -5164,10 +5181,10 @@ func xaBeWasmBparamPass(blks any, bi any, nb any, reach any, rincs any, eff any,
 
 // Propagate string-proven block parameters across reachable blocks to fixed point.
 // local
-func xaBeWasmBparamStrs(blks any, nb any, reach any, rincs any, eff any, sm any) any {
-	sm1 := xaBeWasmBparamPass(blks, 0, nb, reach, rincs, eff, sm)
+func xaBeWasmBparamStrs(blks any, nb any, reach any, inCnt any, rincs any, eff any, sm any) any {
+	sm1 := xaBeWasmBparamPass(blks, 0, nb, reach, inCnt, rincs, eff, sm)
 	if (alLen(sm1) > alLen(sm)) {
-		return xaBeWasmBparamStrs(blks, nb, reach, rincs, eff, sm1)
+		return xaBeWasmBparamStrs(blks, nb, reach, inCnt, rincs, eff, sm1)
 	} else {
 		return sm1
 	}
@@ -5390,7 +5407,7 @@ func xaBeWasmSpecPrintFns(fns any, dm any, acc any) any {
 					)
 					sg := xaBeWasmSeedGuards(blks, 0, nb, entry, reach, nth(0, rcfg), map[any]any{})
 					eff := xaBeWasmComputeEff(blks, nb, entry, reach, nth(1, rcfg), sg)
-					sm := xaBeWasmBparamStrs(blks, nb, reach, nth(2, rcfg), eff, nth(0, st))
+					sm := xaBeWasmBparamStrs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st))
 					return xaAirMkFn(
 						xaAirFnName(fn),
 						xaAirFnParams(fn),
