@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 35 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 47 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -585,8 +585,12 @@ function xaObjCoffRelocTblSz(nrels) {
   }
 }
 
-/** Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field). */
-function xaObjCoffEmit(bundle0) {
+/**
+ * Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle and optional DWARF 4 section list `dsecs`.
+ * Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes identical whether `dsecs` is nil or not.
+ */
+// local
+function xaObjCoffEmitWithDsecs(bundle0, dsecs) {
   const bundle = xaObjPruneBssBundle(bundle0);
   const textPayload = xaObjBText(bundle);
   const textSz = xaObjCoffPayloadLen(textPayload);
@@ -607,6 +611,8 @@ function xaObjCoffEmit(bundle0) {
   const pdataSz = nth(3n, unwRes);
   const prelocs = nth(4n, unwRes);
   const npRels = xaListLen(prelocs);
+  const ndw = xaListLen(dsecs);
+  const nsec = al_wrap((6n + ndw));
   const gset = xaObjCoffGlobalSet(globalsIn, new Map());
   const localM = xaObjCoffIndexLocals(localsIn, new Map());
   const flocals = xaObjCoffFilterLocals(localsIn, gset, null);
@@ -624,8 +630,10 @@ function xaObjCoffEmit(bundle0) {
   const sa4 = xaObjCoffPushAuxSec(xdataSz, 0n, 5n, nth(0n, sr4));
   const sr5 = xaObjCoffPushSym(".pdata", 0n, 6n, 0n, 3n, 1n, nth(1n, sr4), nth(2n, sr4), sa4);
   const sa5 = xaObjCoffPushAuxSec(pdataSz, npRels, 6n, nth(0n, sr5));
-  const srf = xaObjCoffPushSym("@feat.00", 0n, -1n, 0n, 3n, 0n, nth(1n, sr5), nth(2n, sr5), sa5);
-  const sl = xaObjCoffEmitDefSyms(flocals, 3n, 13n, nth(1n, srf), nth(2n, srf), nth(0n, srf));
+  const sdw = xaObjCoffPushDwSyms(dsecs, 7n, nth(1n, sr5), nth(2n, sr5), sa5, null);
+  const dwShnames = nth(3n, sdw);
+  const srf = xaObjCoffPushSym("@feat.00", 0n, -1n, 0n, 3n, 0n, nth(0n, sdw), nth(1n, sdw), nth(2n, sdw));
+  const sl = xaObjCoffEmitDefSyms(flocals, 3n, al_wrap((13n + al_wrap((2n * ndw)))), nth(1n, srf), nth(2n, srf), nth(0n, srf));
   const sg = xaObjCoffEmitDefSyms(globalsIn, 2n, nth(0n, sl), nth(1n, sl), nth(2n, sl), nth(3n, sl));
   const se = xaObjCoffEmitExtSyms(extsIn, nth(0n, sg), new Map(), nth(1n, sg), nth(2n, sg), nth(3n, sg));
   const nsyms = nth(0n, se);
@@ -639,19 +647,17 @@ function xaObjCoffEmit(bundle0) {
   const drPair = xaObjCoffProcDrelocs(drelocsIn, dataSz, localM, extM, new Map(), null);
   const drelocs = head(drPair);
   const dpatchM = tail(drPair);
-  const hdrEnd = 260n;
+  const hdrEnd = al_wrap((20n + al_wrap((nsec * 40n))));
   const textPtr = ((textSz > 0n) ? hdrEnd : 0n);
   const afterText = al_wrap((hdrEnd + textSz));
   const trelPtr = ((ntRels > 0n) ? afterText : 0n);
-  const trelSz = xaObjCoffRelocTblSz(ntRels);
-  const afterTrel = al_wrap((afterText + trelSz));
+  const afterTrel = al_wrap((afterText + xaObjCoffRelocTblSz(ntRels)));
   const dataOff = xaObjElfAlign(afterTrel, 4n);
   const padData = al_wrap((dataOff - afterTrel));
   const dataPtr = ((dataSz > 0n) ? dataOff : 0n);
   const afterData = al_wrap((dataOff + dataSz));
   const drelPtr = ((ndRels > 0n) ? afterData : 0n);
-  const drelSz = xaObjCoffRelocTblSz(ndRels);
-  const afterDrel = al_wrap((afterData + drelSz));
+  const afterDrel = al_wrap((afterData + xaObjCoffRelocTblSz(ndRels)));
   const xdataOff = xaObjElfAlign(afterDrel, 4n);
   const padXdata = al_wrap((xdataOff - afterDrel));
   const xdataPtr = ((xdataSz > 0n) ? xdataOff : 0n);
@@ -661,31 +667,337 @@ function xaObjCoffEmit(bundle0) {
   const pdataPtr = ((pdataSz > 0n) ? pdataOff : 0n);
   const afterPdata = al_wrap((pdataOff + pdataSz));
   const prelPtr = ((npRels > 0n) ? afterPdata : 0n);
-  const prelSz = xaObjCoffRelocTblSz(npRels);
-  const symPtr = al_wrap((afterPdata + prelSz));
+  const afterPrel = al_wrap((afterPdata + xaObjCoffRelocTblSz(npRels)));
+  const dwLayRes = xaObjCoffLayoutDw(dsecs, afterPrel, null);
+  const symPtr = head(dwLayRes);
+  const dwLays = tail(dwLayRes);
   const outRev = (() => {
     const __th_1 = null;
-    const __th_2 = xaObjCoffPushFhdr(6n, symPtr, nsyms, __th_1);
+    const __th_2 = xaObjCoffPushFhdr(nsec, symPtr, nsyms, __th_1);
     const __th_3 = xaObjCoffPushShdr(".text", textSz, textPtr, trelPtr, ntRels, 1615855648n, __th_2);
     const __th_4 = xaObjCoffPushShdr(".rdata", 0n, 0n, 0n, 0n, 1077936192n, __th_3);
     const __th_5 = xaObjCoffPushShdr(".data", dataSz, dataPtr, drelPtr, ndRels, 3226468416n, __th_4);
     const __th_6 = xaObjCoffPushShdr(".bss", bssSz, 0n, 0n, 0n, 3226468480n, __th_5);
     const __th_7 = xaObjCoffPushShdr(".xdata", xdataSz, xdataPtr, 0n, 0n, 1076887616n, __th_6);
     const __th_8 = xaObjCoffPushShdr(".pdata", pdataSz, pdataPtr, prelPtr, npRels, 1076887616n, __th_7);
-    const __th_9 = xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_8);
-    const __th_10 = xaObjCoffPushRelocTbl(trelocs, ntRels, __th_9);
-    const __th_11 = xaObjElfPushZeros(padData, __th_10);
-    const __th_12 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_11);
-    const __th_13 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_12);
-    const __th_14 = xaObjElfPushZeros(padXdata, __th_13);
-    const __th_15 = xaObjElfPushBytesList(xdataBytes, __th_14);
-    const __th_16 = xaObjElfPushZeros(padPdata, __th_15);
-    const __th_17 = xaObjElfPushBytesList(pdataBytes, __th_16);
-    const __th_18 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_17);
-    const __th_19 = xaObjElfPushBytesList(symBytes, __th_18);
-    const __th_20 = xaObjElfPushU32(strSz, __th_19);
-    return xaObjElfPushBytesList(reverse(strRev), __th_20);
+    const __th_9 = xaObjCoffPushDwShdrs(dwShnames, dwLays, __th_8);
+    const __th_10 = xaObjCoffPushPayloadPatched(textPayload, tpatchM, __th_9);
+    const __th_11 = xaObjCoffPushRelocTbl(trelocs, ntRels, __th_10);
+    const __th_12 = xaObjElfPushZeros(padData, __th_11);
+    const __th_13 = xaObjCoffPushPayloadPatched(dataPayload, dpatchM, __th_12);
+    const __th_14 = xaObjCoffPushRelocTbl(drelocs, ndRels, __th_13);
+    const __th_15 = xaObjElfPushZeros(padXdata, __th_14);
+    const __th_16 = xaObjElfPushBytesList(xdataBytes, __th_15);
+    const __th_17 = xaObjElfPushZeros(padPdata, __th_16);
+    const __th_18 = xaObjElfPushBytesList(pdataBytes, __th_17);
+    const __th_19 = xaObjCoffPushRelocTbl(prelocs, npRels, __th_18);
+    const __th_20 = xaObjCoffPushDwBodies(dsecs, dwLays, __th_19);
+    const __th_21 = xaObjElfPushBytesList(symBytes, __th_20);
+    const __th_22 = xaObjElfPushU32(strSz, __th_21);
+    return xaObjElfPushBytesList(reverse(strRev), __th_22);
   })();
   return reverse(outRev);
+}
+
+/** Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field). */
+function xaObjCoffEmit(bundle0) {
+  return xaObjCoffEmitWithDsecs(bundle0, null);
+}
+
+/**
+ * Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
+ * `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
+ * register. Both `xa_qs_chk` and `xa_qs_slow` open with `push rbp; mov rbp, rsp` (which leaves RFLAGS untouched)
+ * so the SEH unwind collector emits exact `SET_FPREG` + `PUSH_NONVOL` records; `xa_qs_fix` is a frameless leaf.
+ */
+function xaObjCoffQsRoutinesIr() {
+  const pushfq = bytesByte(156n);
+  const popfq = bytesByte(157n);
+  const a0 = xaAsm(
+    null,
+    label("xa_qs_chk"),
+    push(5n),
+    movRr(5n, 4n),
+    ascii(pushfq),
+    push(0n),
+    movRrip(0n, "xa_qs_state"),
+    testRr(0n, 0n),
+    jcc("e", ".Lxa_qs_call_slow"),
+    label(".Lxa_qs_ret"),
+    pop(0n),
+    ascii(popfq),
+    pop(5n),
+    ret(),
+    label(".Lxa_qs_call_slow"),
+    call("xa_qs_slow"),
+    jmp(".Lxa_qs_ret"),
+    label("xa_qs_slow"),
+    push(5n),
+    movRr(5n, 4n),
+    push(3n),
+    push(6n),
+    push(7n),
+    push(1n),
+    push(2n),
+    push(8n),
+    push(9n),
+    push(10n),
+    push(11n),
+    leaRip(3n, "xa_qs_state"),
+    label(".Lxa_qs_retry"),
+    movRm(0n, 3n, 0n),
+    testRr(0n, 0n),
+    jcc("ne", ".Lxa_qs_out"),
+    movRi(0n, 0n),
+    movRi(1n, 1n),
+    lockCmpxchgMr(3n, 8n, 1n),
+    jcc("ne", ".Lxa_qs_spin"),
+    movRm(0n, 3n, 0n),
+    testRr(0n, 0n),
+    jcc("ne", ".Lxa_qs_unlock"),
+    call("xa_qs_fix"),
+    movRi(0n, 1n),
+    movMr(3n, 0n, 0n),
+    label(".Lxa_qs_unlock"),
+    movRi(0n, 0n),
+    movMr(3n, 8n, 0n),
+    jmp(".Lxa_qs_out"),
+    label(".Lxa_qs_spin"),
+    pause(),
+    jmp(".Lxa_qs_retry"),
+    label(".Lxa_qs_out"),
+    pop(11n),
+    pop(10n),
+    pop(9n),
+    pop(8n),
+    pop(2n),
+    pop(1n),
+    pop(7n),
+    pop(6n),
+    pop(3n),
+    pop(5n),
+    ret()
+  );
+  return xaQsFixIr(a0);
+}
+
+/**
+ * Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
+ * and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
+ */
+function xaObjCoffInitProgramIrQs(cmod, topFn, tcR15P) {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  const sq = (al_truthy(xaCmodSandboxP(qmod0)) ? null : xaQsStaticQuos(reverse(xaCmodXcmquos(qmod0)), null));
+  if ((sq === null)) {
+    const ipr = xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P);
+    return [head(ipr), tail(ipr), null];
+  } else {
+    const st0 = [qmod0, new Map(), null, 0n, new Map(), null, 0n, new Map(), new Map(), null, 0n];
+    const ir = xaQsImagesLoop(sq, null, st0);
+    const st1 = al_at(ir, 1n);
+    const qmod1 = al_at(st1, 0n);
+    const ncells = al_at(st1, 10n);
+    const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), xaQsQidSet(sq, new Map()), null);
+    const ipr = xaObjX64InitProgramIrFor(qmod1, eager, topFn, tcR15P);
+    const packed = bytesConcat(reverse(al_at(st1, 9n)));
+    const qsd = xaQsData(al_at(ir, 0n), al_at(st1, 5n), reverse(al_at(st1, 2n)), packed, ncells, qmod1);
+    return [head(ipr), xaAppendFast(tail(ipr), xaObjCoffQsRoutinesIr()), qsd];
+  }
+}
+
+/** Convert a section payload (binary string or list of byte ints) to a binary string. */
+// local
+function xaObjCoffAsStr(payload) {
+  if (stringp(payload)) {
+    return payload;
+  } else {
+    return xaDwcBytes(reverse(payload));
+  }
+}
+
+/** Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24). */
+// local
+function xaObjCoffDwTargetSym(k) {
+  if (al_eq(k, sym("text"))) {
+    return 0n;
+  } else if (al_eq(k, sym("abbrev"))) {
+    return 12n;
+  } else if (al_eq(k, sym("info"))) {
+    return 14n;
+  } else if (al_eq(k, sym("line"))) {
+    return 16n;
+  } else if (al_eq(k, sym("ranges"))) {
+    return 18n;
+  } else if (al_eq(k, sym("frame"))) {
+    return 22n;
+  } else if (al_eq(k, sym("loc"))) {
+    return 24n;
+  } else {
+    throw new Error(("xa-obj-coff-emit-dbg: unknown DWARF reloc target: " + al_str(k)));
+  }
+}
+
+/** Convert DWARF relocs `(off ty tgt addend)` into `(coff-rels . patch-map)` using ADDR64 (1) and SECREL (11). */
+// local
+function xaObjCoffProcDwRels(rels, patchM, acc) {
+  if ((rels === null)) {
+    return cons(reverse(acc), patchM);
+  } else {
+    const r = head(rels);
+    const off = nth(0n, r);
+    const ty = nth(1n, r);
+    const sidx = xaObjCoffDwTargetSym(nth(2n, r));
+    const add = nth(3n, r);
+    const rtype = ((ty === 1n) ? 1n : 11n);
+    const pm1 = ((ty === 1n) ? xaObjCoffPatchU64(patchM, off, add) : xaObjCoffPatchU32(patchM, off, add));
+    return xaObjCoffProcDwRels(tail(rels), pm1, cons([off, sidx, rtype], acc));
+  }
+}
+
+/**
+ * Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
+ * Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+ */
+// local
+/** @caps (!fs-ro !try) */
+function xaObjCoffBuildDwarf(textS, dataS, locals, globals, dbg, funs, ftypes) {
+  const bs = xaDwoMBundleSyms(append(locals, globals), dataS, new Map(), new Map(), null);
+  const lmap = al_at(bs, 0n);
+  const usrcs = nth(1n, dbg);
+  const rsrcs = nth(2n, dbg);
+  const sc = xaDwScanSources(usrcs);
+  const ctx = [
+    lmap,
+    al_at(bs, 1n),
+    xaDwLamOwners(al_at(bs, 2n), new Map()),
+    al_at(sc, 0n),
+    al_at(sc, 1n),
+    xaDwScanRtSources(rsrcs, 1n, new Map(), null),
+    al_wrap((al_len(rsrcs) + 1n))
+  ];
+  const fs = xaDwFillLines(xaDwFnRecords(xaDwcIsort(mapKeys(lmap)), al_len(textS), ctx, null), al_at(sc, 2n));
+  const ufs = xaDwFilterUser(fs, true, null);
+  const rfs = xaDwFilterUser(fs, null, null);
+  const disp = xaDwDisplay(dbg);
+  const ppr = (
+    (funs === null)
+      ? cons(new Map(), "")
+      : xaDwlCuParams(ufs, funs, ftypes, textS, 0n, new Map(), 0n, null, null)
+  );
+  const pm = head(ppr);
+  const locS = tail(ppr);
+  const l1 = xaDwoLine(ufs, al_at(disp, 1n), 0n);
+  const l1b = xaDwoBytes(l1);
+  const l2 = xaDwoLine(rfs, append(al_at(disp, 3n), ["<alien-runtime>"]), al_len(l1b));
+  const rg1 = xaDwRanges(xaDwoRelRuns(ufs), null);
+  const rgS = (rg1 + xaDwRanges(xaDwoRelRuns(rfs), null));
+  const i1 = xaDwoCuInfoPm(
+    ufs,
+    ((al_at(disp, 1n) === null) ? "<unknown>" : head(al_at(disp, 1n))),
+    al_at(disp, 0n),
+    0n,
+    0n,
+    0n,
+    pm
+  );
+  const i1b = xaDwoBytes(i1);
+  const i2 = xaDwoCuInfoPm(rfs, "<alien-runtime>", al_at(disp, 2n), al_len(rg1), al_len(l1b), al_len(i1b), null);
+  const a1 = xaDwoAranges(xaDwRuns(ufs, 0n, null, null), 0n, 0n);
+  const a1b = xaDwoBytes(a1);
+  const a2 = xaDwoAranges(xaDwRuns(rfs, 0n, null, null), al_len(i1b), al_len(a1b));
+  const fr = xaDwcDebugFrame(textS, 0n, xaDwCfiFuncs(fs, 0n, null), null);
+  const ir = xaObjCoffProcDwRels(append(tail(i1), tail(i2)), new Map(), null);
+  const lr = xaObjCoffProcDwRels(append(tail(l1), tail(l2)), new Map(), null);
+  const ar = xaObjCoffProcDwRels(append(tail(a1), tail(a2)), new Map(), null);
+  const frr = xaObjCoffProcDwRels(xaDwoFrameRel(al_at(fr, 3n), null), new Map(), null);
+  const c1 = 1108344896n;
+  const c8 = 1111490624n;
+  return [
+    [".debug_abbrev", xaDwAbbrev(), new Map(), null, c1],
+    [".debug_info", (i1b + xaDwoBytes(i2)), tail(ir), head(ir), c1],
+    [".debug_line", (l1b + xaDwoBytes(l2)), tail(lr), head(lr), c1],
+    [".debug_ranges", rgS, new Map(), null, c1],
+    [".debug_aranges", (a1b + xaDwoBytes(a2)), tail(ar), head(ar), c1],
+    [".debug_frame", al_at(fr, 0n), tail(frr), head(frr), c8],
+    [".debug_loc", locS, new Map(), null, c1]
+  ];
+}
+
+/**
+ * Emit COFF section + aux symbol entries for DWARF sections `dsecs` from section number `secn`, returning
+ * `(str-rev str-off acc shdr-names)` with inline names for <= 8 bytes or `"/<str-table-offset>"` for > 8 bytes.
+ */
+// local
+function xaObjCoffPushDwSyms(dsecs, secn, strRev, strOff, acc, namesRev) {
+  if ((dsecs === null)) {
+    return [strRev, strOff, acc, reverse(namesRev)];
+  } else {
+    const ds = head(dsecs);
+    const nm = nth(0n, ds);
+    const sz = al_len(nth(1n, ds));
+    const nr = xaListLen(nth(3n, ds));
+    const shname = ((al_len(nm) <= 8n) ? nm : ("/" + al_str(strOff)));
+    const sr = xaObjCoffPushSym(nm, 0n, secn, 0n, 3n, 1n, strRev, strOff, acc);
+    const sa = xaObjCoffPushAuxSec(sz, nr, secn, nth(0n, sr));
+    return xaObjCoffPushDwSyms(tail(dsecs), al_wrap((secn + 1n)), nth(1n, sr), nth(2n, sr), sa, cons(shname, namesRev));
+  }
+}
+
+/** Compute `(file-off raw-ptr rel-ptr nrels pad)` layout tuples for DWARF sections `dsecs` starting at `pos`. */
+// local
+function xaObjCoffLayoutDw(dsecs, pos, acc) {
+  if ((dsecs === null)) {
+    return cons(pos, reverse(acc));
+  } else {
+    const ds = head(dsecs);
+    const sz = al_len(nth(1n, ds));
+    const nr = xaListLen(nth(3n, ds));
+    const al = ((nth(4n, ds) === 1111490624n) ? 8n : 4n);
+    const off = xaObjElfAlign(pos, al);
+    const pad = al_wrap((off - pos));
+    const rptr = ((sz > 0n) ? off : 0n);
+    const afterD = al_wrap((off + sz));
+    const relPtr = ((nr > 0n) ? afterD : 0n);
+    const relSz = xaObjCoffRelocTblSz(nr);
+    return xaObjCoffLayoutDw(tail(dsecs), al_wrap((afterD + relSz)), cons([sz, rptr, relPtr, nr, pad, nth(4n, ds)], acc));
+  }
+}
+
+/** Push 40-byte COFF section headers for DWARF sections using their `/offset` string-table names. */
+// local
+function xaObjCoffPushDwShdrs(names, lays, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const l = head(lays);
+    return xaObjCoffPushDwShdrs(tail(names), tail(lays), xaObjCoffPushShdr(head(names), nth(0n, l), nth(1n, l), nth(2n, l), nth(3n, l), nth(5n, l), acc));
+  }
+}
+
+/** Push raw payloads (with inline reloc patches) and relocation tables for DWARF sections `dsecs`. */
+// local
+function xaObjCoffPushDwBodies(dsecs, lays, acc) {
+  if ((dsecs === null)) {
+    return acc;
+  } else {
+    const ds = head(dsecs);
+    const l = head(lays);
+    const __th_1 = acc;
+    const __th_2 = xaObjElfPushZeros(nth(4n, l), __th_1);
+    const __th_3 = xaObjCoffPushPayloadPatched(nth(1n, ds), nth(2n, ds), __th_2);
+    const __th_4 = xaObjCoffPushRelocTbl(nth(3n, ds), nth(3n, l), __th_3);
+    return xaObjCoffPushDwBodies(tail(dsecs), tail(lays), __th_4);
+  }
+}
+
+/**
+ * Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+ * `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
+ */
+/** @caps (!fs-ro !try) */
+function xaObjCoffEmitDbg(bundle0, dbg, funs, ftypes) {
+  const bundle = xaObjPruneBssBundle(bundle0);
+  const dsecs = xaObjCoffBuildDwarf(xaObjCoffAsStr(xaObjBText(bundle)), xaObjCoffAsStr(xaObjBData(bundle)), xaObjBLocals(bundle), xaObjBGlobals(bundle), dbg, funs, ftypes);
+  return xaObjCoffEmitWithDsecs(bundle, dsecs);
 }
 

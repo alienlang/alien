@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 69 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 72 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -207,35 +207,69 @@ function xaDwoSymNames(syms, acc) {
   }
 }
 
+/** Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`. */
+// local
+function xaDwoParamRels(ps, pos, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const p = head(ps);
+    const nlen = al_len(head(p));
+    const locOff = tail(p);
+    if ((locOff === null)) {
+      return xaDwoParamRels(tail(ps), al_wrap((pos + al_wrap((nlen + 6n)))), acc);
+    } else {
+      return xaDwoParamRels(tail(ps), al_wrap((pos + al_wrap((nlen + 10n)))), cons([al_wrap((pos + al_wrap((nlen + 6n)))), 10n, sym("loc"), locOff], acc));
+    }
+  }
+}
+
 /**
- * Subprogram DIEs of the records from DIE offset `pos`: `(bytes-list . relocs)` with a `.text` relocation on every
- * low_pc.
+ * Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
+ * returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
  */
-function xaDwoDies(fs, pos, parts, rel) {
+function xaDwoDiesPm(fs, pm, ty, pos, parts, rel) {
   if ((fs === null)) {
     return cons(reverse(parts), rel);
   } else {
     const f = head(fs);
-    const die = xaDwSubprogramDie(f);
+    const ps = ((al_truthy(pm) && (al_at(f, 5n) > 0n)) ? (pm.get(al_at(f, 0n)) ?? null) : null);
+    const die = ((ps === null) ? xaDwSubprogramDie(f) : xaDwSubprogramDieParams(f, ps, ty));
     const lp = al_wrap((al_wrap((2n + al_len(al_at(f, 2n)))) + (
       (al_at(f, 5n) > 0n)
         ? al_wrap((al_len(xaDwUleb(al_at(f, 4n))) + al_len(xaDwUleb(al_at(f, 5n)))))
         : 0n
     )));
-    return xaDwoDies(tail(fs), al_wrap((pos + al_len(die))), cons(die, parts), cons([al_wrap((pos + lp)), 1n, sym("text"), al_at(f, 0n)], rel));
+    const rel1 = cons([al_wrap((pos + lp)), 1n, sym("text"), al_at(f, 0n)], rel);
+    const rel2 = ((ps === null) ? rel1 : xaDwoParamRels(ps, al_wrap((pos + al_wrap((lp + 12n)))), rel1));
+    return xaDwoDiesPm(tail(fs), pm, ty, al_wrap((pos + al_len(die))), cons(die, parts), rel2);
   }
 }
 
-/**
- * One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
- * the CU base address, the range list and the line program.
- */
-function xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base) {
+/** Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`. */
+function xaDwoDies(fs, pos, parts, rel) {
+  return xaDwoDiesPm(fs, null, 0n, pos, parts, rel);
+}
+
+/** One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`. */
+function xaDwoCuInfoPm(fs, name, compDir, rangesOff, lineOff, base, pm) {
   const pre = xaDwJoin([xaDwU8(1n), xaDwCstr(xaDwProducer()), xaDwU16(xaDwLang()), xaDwCstr(name), xaDwCstr(compDir)]);
   const lowpc = al_wrap((al_wrap((base + 11n)) + al_len(pre)));
   const cu = xaDwJoin([pre, xaDwU64(0n), xaDwU32(rangesOff), xaDwU32(lineOff)]);
-  const dies = xaDwoDies(fs, al_wrap((al_wrap((base + 11n)) + al_len(cu))), null, null);
-  const body = xaDwJoin(cons(cu, append(head(dies), [xaDwU8(0n)])));
+  const hasPm = (al_bool((!(pm === null))) && al_bool((!(mapKeys(pm) === null))));
+  const ty = al_wrap((11n + al_len(cu)));
+  const bt = (al_truthy(hasPm) ? xaDwBaseTypeDie() : "");
+  const dies = xaDwoDiesPm(fs, (al_truthy(hasPm) ? pm : null), ty, al_wrap((al_wrap((base + 11n)) + al_wrap((al_len(cu) + al_len(bt))))), null, null);
+  const body = xaDwJoin(
+    cons(
+      cu,
+      (
+        al_truthy(hasPm)
+          ? cons(bt, append(head(dies), [xaDwU8(0n)]))
+          : append(head(dies), [xaDwU8(0n)])
+      )
+    )
+  );
   const hdr = xaDwJoin([xaDwU16(4n), xaDwU32(0n), xaDwU8(8n)]);
   return cons(
     xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]),
@@ -249,6 +283,11 @@ function xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base) {
       tail(dies)
     )
   );
+}
+
+/** One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`. */
+function xaDwoCuInfo(fs, name, compDir, rangesOff, lineOff, base) {
+  return xaDwoCuInfoPm(fs, name, compDir, rangesOff, lineOff, base, null);
 }
 
 /**
