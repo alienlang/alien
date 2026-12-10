@@ -899,6 +899,9 @@ int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model *
 }
 
 int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     if (fd < 0 || !out) return ampk_set_err(e, AMPK_ERR_ARG, "invalid fd or output pointer");
     int dup_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd < 0) return ampk_set_err(e, AMPK_ERR_ARG, "failed to duplicate fd");
@@ -915,6 +918,9 @@ int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e)
 }
 
 int ampk_open_path(const char *path, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     if (!path || !out) return ampk_set_err(e, AMPK_ERR_ARG, "invalid path or output pointer");
     /* O_NONBLOCK prevents hanging on a FIFO / named pipe with no writer before fstat rejects it. */
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);

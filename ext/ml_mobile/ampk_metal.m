@@ -161,15 +161,8 @@ static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
     }
 
     /* 4. Buffer-loaded 5-tuple & eta preservation probe (STRICT vs FTZ_V1 directional pin). */
-    static const uint32_t p5_in[24] = {
-        0x20000000u, 0x20000000u, 0x00800000u, 0x00000000u, 0x01000000u, 0x00800000u,
-        0xA0000000u, 0x1F800000u, 0x00800000u, 0x00800001u,
-        0x3F7FFFFFu, 0x00800000u, 0x20000001u, 0x1FFFFFFEu,
-        0x00400000u, 0x7F000000u, 0x00800000u, 0x00000001u,
-        0x80000001u, 0x80000000u,
-        0x00000047u, 0x0000008Fu, 0x80000047u, 0x00000000u
-    };
-    AMPK_MEMCPY(in_u, p5_in, sizeof(p5_in));
+    ampk_metal_probe_ftz_p5(in_u);
+    AMPK_MEMSET(out_u, 0x5A, 48u);
     pa.mode = AMPK_MTL_PROBE_FTZ_PARAMS; pa.count = 24u;
     if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_PROBE_MATH, cbuf, ibuf, obuf, &pa, sizeof(pa), 1u, 32u) ||
         ctrl->status != 0u || !mtl_verify_ftz_params(qe, out_u)) return 0;
@@ -180,6 +173,7 @@ static int mtl_probe_math(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *qe,
             0x00800001u, 0x00800000u, 0x00000001u, 0x3f2aaaabu
         };
         AMPK_MEMCPY(in_u, sub_in, sizeof(sub_in));
+        AMPK_MEMSET(out_u, 0x5A, 16u);
         pa.mode = AMPK_MTL_PROBE_SUBNORMAL; pa.count = 8u;
         if (!mtl_dispatch_probe(ctx, AMPK_MTL_PIPE_PROBE_MATH, cbuf, ibuf, obuf, &pa, sizeof(pa), 1u, 32u) ||
             ctrl->status != 0u || out_u[0] != 0x00400000u || out_u[1] != 0x00000003u ||
@@ -352,13 +346,10 @@ static int mtl_probe_attn_kv(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *q
         uint32_t rng = q8 ? 0x13579BDFu : 0x2468ACE0u;
         for (uint32_t p = 0u; p < vs; p++) {
             float kv[32], vv[32];
-            for (uint32_t j = 0u; j < hd; j++) {
-                if (is_ftz) {
-                    uint32_t a0 = (p * 7u + j * 3u + (uint32_t)q8) & 15u;
-                    uint32_t b0 = (p * 5u + j * 11u + 1u) & 15u;
-                    kv[j] = (((p + j) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)a0 * 0.03125f);
-                    vv[j] = (((p + j + 1u) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)b0 * 0.03125f);
-                } else {
+            if (is_ftz) {
+                ampk_metal_probe_ftz_kv_row(p, q8, kv, vv);
+            } else {
+                for (uint32_t j = 0u; j < hd; j++) {
                     rng = rng * 1664525u + 1013904223u;
                     kv[j] = ((float)((int32_t)(rng >> 16) - 32768)) * 0.0001f;
                     rng = rng * 1664525u + 1013904223u;
@@ -507,9 +498,9 @@ static int mtl_probe_class1_subnormals(ampk_metal_ctx *ctx, id<MTLBuffer> sbuf, 
 
     /* 4. ARGMAX same-lane (tx=1) and cross-lane (tx=64) subnormal ordering. */
     static const uint32_t am_cases[3][4] = {
-        {0x00000047u, 0x0000008Fu, 1u, 0x0000008Fu}, /* [1e-40, 2e-40] -> idx 1 */
-        {0x80000047u, 0x00000000u, 1u, 0x00000000u}, /* [-1e-40, +0.0] -> idx 1 */
-        {0x80000000u, 0x00000000u, 0u, 0x80000000u}  /* [-0.0, +0.0] -> idx 0 */
+        {0x000116C2u, 0x00022D84u, 1u, 0x00022D84u}, /* [1e-40f, 2*1e-40f] -> idx 1 */
+        {0x800116C2u, 0x00000000u, 1u, 0x00000000u}, /* [-1e-40f, +0.0f] -> idx 1 */
+        {0x80000000u, 0x00000000u, 0u, 0x80000000u}  /* [-0.0f, +0.0f] -> idx 0 */
     };
     uint32_t *lg = (uint32_t *)(void *)(sb + 4096u);
     for (uint32_t c = 0u; c < 3u; c++) {
@@ -675,15 +666,7 @@ static int mtl_probe_exact_kernels(ampk_metal_ctx *ctx, const ampk_metal_qual_en
 
     if (qe->profile == AMPK_MTL_PROF_FTZ_V1) {
         /* Fixed trace-normal vectors verified by exact pre-rounding oracle (Addendum Section 6.2). */
-        for (uint32_t i = 0u; i < 256u; i++) {
-            x_in[i] = ((i & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(i & 15u) * 0.0625f);
-        }
-        for (uint32_t i = 0u; i < 32u; i++) {
-            y_in[i] = ((i & 2u) ? -1.0f : 1.0f) * (0.3125f + (float)((i + 3u) & 15u) * 0.0625f);
-            w_f32[i] = 1.0f + (float)i * 0.015625f;
-            b_f32[i] = -0.125f + (float)(i & 7u) * 0.03125f;
-            w_q8[2u + i] = (uint8_t)(int8_t)((int32_t)(i * 7u) - 100);
-        }
+        ampk_metal_probe_ftz_vectors(x_in, y_in, w_f32, b_f32, w_q8, cos_t, sin_t);
     } else {
         uint32_t rng = 0x9E3779B9u;
         for (uint32_t i = 0u; i < 256u; i++) {
@@ -697,9 +680,9 @@ static int mtl_probe_exact_kernels(ampk_metal_ctx *ctx, const ampk_metal_qual_en
             b_f32[i] = -0.1f + (float)i * 0.005f;
             w_q8[2u + i] = (uint8_t)(int8_t)((int32_t)(i * 7u) - 100);
         }
+        for (uint32_t i = 0u; i < 16u; i++) { cos_t[i] = 0.8f; sin_t[i] = 0.6f; }
     }
     ampk_store_u16(w_q8, ampk_f32_to_f16(0.0625f));
-    for (uint32_t i = 0u; i < 16u; i++) { cos_t[i] = 0.8f; sin_t[i] = 0.6f; }
     tok_in[0] = 0;
     return mtl_probe_kernels_a(ctx, sbuf, wbuf, x_in, w_f32, w_q8) &&
            mtl_probe_kernels_b(ctx, sbuf, wbuf, x_in, y_in, w_f32) &&
@@ -738,10 +721,21 @@ static int mtl_run_open_probe(ampk_metal_ctx *ctx, const ampk_metal_qual_entry *
     return ampk_fenv_call(mtl_probe_fenv_body, &pe) == AMPK_OK;
 }
 
-/* Probe highest supported MTLGPUFamilyApple* descending (supportsFamily: is cumulative). */
+/* Probe highest supported MTLGPUFamilyApple* descending (supportsFamily: is cumulative).
+ * Bounded strictly to Apple GPU families defined by the active SDK & running OS so
+ * MTL_DEBUG_LAYER=1 never sees an undefined MTLGPUFamily enum value. */
 static uint32_t mtl_probe_highest_apple_family(id<MTLDevice> dev) {
     if (!dev) return AMPK_MTL_FAMILY_NONE;
-    for (uint32_t fam = 1015u; fam >= AMPK_MTL_FAMILY_APPLE1; fam--) {
+    uint32_t max_fam = AMPK_MTL_FAMILY_APPLE8;
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 140000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 170000)
+    if (@available(macOS 14.0, iOS 17.0, *)) max_fam = (uint32_t)MTLGPUFamilyApple9;
+#endif
+#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000) || \
+    (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000)
+    if (@available(macOS 26.0, iOS 26.0, *)) max_fam = (uint32_t)MTLGPUFamilyApple10;
+#endif
+    for (uint32_t fam = max_fam; fam >= AMPK_MTL_FAMILY_APPLE1; fam--) {
         if ([dev supportsFamily:(MTLGPUFamily)fam]) return fam;
     }
     return AMPK_MTL_FAMILY_NONE;

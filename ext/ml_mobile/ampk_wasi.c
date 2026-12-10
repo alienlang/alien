@@ -47,8 +47,11 @@ static int wasi_pread_exact(int32_t fd, uint64_t offset, uint8_t *dst, uint32_t 
 
 /* Open a package on a WASI file descriptor using two-stage ampk_wasm_open_* + provisional/final filestat. */
 int ampk_wasi_open_fd(int32_t fd, const ampk_open_opts *o, ampk_model **out, ampk_err *e) {
+    if (out) *out = NULL;
+    if (o && o->metal_profile_policy > AMPK_METAL_POLICY_STRICT_ONLY) {
+        return ampk_set_err(e, AMPK_ERR_ARG, "unknown metal_profile_policy");
+    }
     if (fd < 0 || !out) return ampk_set_err(e, AMPK_ERR_ARG, "invalid WASI fd or output");
-    *out = NULL;
     uint64_t fsize = 0u;
     if (!wasi_stat_size(fd, &fsize) || fsize < AMPK_PREFIX_BYTES) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "invalid WASI package file");

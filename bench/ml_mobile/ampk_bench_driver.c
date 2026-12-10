@@ -382,6 +382,7 @@ static void print_interval_pg(const char *name, const paging_snap *a, const pagi
 typedef struct {
     int warm;
     int reset_verified;
+    uint32_t metal_profile;
     int32_t prefill_chunks;
     int32_t dec_passes;
     int32_t n_appended;
@@ -401,17 +402,23 @@ typedef struct {
     const pass_rec *passes;
 } bench_out;
 
+static const char *metal_profile_json(uint32_t prof) {
+    if (prof == AMPK_MTL_PROF_STRICT) return "\"metal-strict-v1\"";
+    if (prof == AMPK_MTL_PROF_FTZ_V1) return "\"metal-ftz-v1\"";
+    return "null";
+}
+
 static void emit_measured_json(const bench_cfg *c, const bench_out *o) {
     double dec_tps = (o->decode_ns > 0u) ? ((double)o->dec_passes * 1e9 / (double)o->decode_ns) : 0.0;
     double pre_tps = (o->prefill_ns > 0u) ? ((double)c->n_prompt * 1e9 / (double)o->prefill_ns) : 0.0;
     printf("{\"adapter\":\"ampk\",\"mode\":\"%s\",\"schedule\":\"%s\",\"weights\":\"%s\","
-           "\"requested_threads\":%u,\"disable_pinning\":%d,\"reset_verified\":%d,"
+           "\"metal_profile\":%s,\"requested_threads\":%u,\"disable_pinning\":%d,\"reset_verified\":%d,"
            "\"prompt_tokens\":%d,\"logical_prefill_calls\":1,\"prefill_chunks\":%d,"
            "\"logits_projected\":%d,\"logits_consumed\":%d,"
            "\"gen_tokens\":%d,\"consumed_decode_passes\":%d,\"displaced_work_ns\":0,\"uncertainty\":0.0,"
            "\"open_ns\":%llu,\"prefill_ns\":%llu,\"ttft_ns\":%llu,\"bridge_ns\":%llu,\"decode_ns\":%llu,",
            c->mode, (c->n_fixed > 0) ? "fixed" : "free", c->weights_str,
-           c->threads, c->disable_pinning, o->reset_verified,
+           metal_profile_json(o->metal_profile), c->threads, c->disable_pinning, o->reset_verified,
            (int)c->n_prompt, (int)o->prefill_chunks, (int)c->gen_tokens, (int)c->gen_tokens,
            (int)c->gen_tokens, (int)o->dec_passes,
            (unsigned long long)o->open_ns, (unsigned long long)o->prefill_ns,
@@ -559,6 +566,7 @@ static int run_measured(const bench_cfg *c) {
         anon_src = "\"sampled_10ms\"";
     }
 #endif
+    uint32_t mprof = ampk_metal_active_profile(m);
     ampk_close(m);
     m = NULL;
 
@@ -575,7 +583,7 @@ static int run_measured(const bench_cfg *c) {
         }
     }
     bench_out out = {
-        warm, reset_verified, prefill_chunks, dec_passes, n_appended, eos_sampled, first_eos_pos,
+        warm, reset_verified, mprof, prefill_chunks, dec_passes, n_appended, eos_sampled, first_eos_pos,
         t_open_end - t_open_start, t_pre_end - t_pre_start, t_ttft_end - t_ttft_start,
         t_br_end - t_br_start, t_dec_end - t_dec_start,
         pg0, pg_pre, pg1, pg2, pg3, ms, anon_src, sampled, delivered, appended, passes
