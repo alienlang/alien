@@ -129,7 +129,22 @@ static void test_spsc_fifo_stress(void) {
   }
   pthread_join(th, NULL);
   assert(adsp_fifo_avail_read(&fifo) == 0u);
-  printf("[PASS] test_spsc_fifo_stress (50,000 frames)\n");
+  /* Null and uninitialized FIFO guards must never dereference NULL. */
+  assert(adsp_fifo_avail_read(NULL) == 0u);
+  assert(adsp_fifo_avail_write(NULL) == 0u);
+  assert(adsp_fifo_push(NULL, out, 4u) == 0u);
+  assert(adsp_fifo_pop(NULL, out, 4u) == 0u);
+  struct adsp_spsc_fifo zf;
+  memset(&zf, 0, sizeof(zf));
+  assert(adsp_fifo_avail_read(&zf) == 0u);
+  assert(adsp_fifo_avail_write(&zf) == 0u);
+  assert(adsp_fifo_push(&zf, out, 4u) == 0u);
+  assert(adsp_fifo_pop(&zf, out, 4u) == 0u);
+  assert(adsp_fifo_init(&zf, backing, 0u, 1u) == -1);
+  assert(adsp_fifo_init(&zf, backing, 3u, 1u) == -1);
+  assert(adsp_fifo_init(&zf, backing, 256u, 0u) == -1);
+  assert(adsp_fifo_init(&zf, backing, 256u, 33u) == -1);
+  printf("[PASS] test_spsc_fifo_stress (50,000 frames + null/uninit guards)\n");
 }
 
 /* ---- Test 2: CoreAudio Full-Duplex (spy validity + live W9 AEC + failed pull + TS jump) ---- */
@@ -209,14 +224,39 @@ static void test_coreaudio_duplex(void) {
   assert(dstats.capture_pull_errors == 1u);
   assert(dstats.far_end_underflows == 384u);
   assert(adsp_fifo_pop(&send_f, send_out, 256u) == 256u);
-  /* Regression for H1 (uint32 wraparound rejection) & M5 (invalid timestamp clears baseline cleanly). */
+  /* Regression for uint32 wraparound, sample_rate==0, aliased/uninit FIFOs, NaN TS, and bad-buf TS baseline. */
   struct adsp_ca_duplex_ctx bad_ca;
   assert(adsp_ca_duplex_ctx_init(&bad_ca, &vt, slab, 16000u, 512u, UINT32_MAX, 3u, 1u, 1u,
                                  mock_ca_pull, &cap, &far_f, &send_f, &stats, &dstats) == -1);
+  assert(adsp_ca_duplex_ctx_init(&bad_ca, &vt, slab, 0u, 512u, 1u, 1u, 1u, 1u,
+                                 mock_ca_pull, &cap, &far_f, &send_f, &stats, &dstats) == -1);
+  assert(adsp_ca_duplex_ctx_init(&bad_ca, &vt, slab, 16000u, 512u, 1u, 1u, 1u, 1u,
+                                 mock_ca_pull, &cap, &far_f, &far_f, &stats, &dstats) == -1);
+  struct adsp_spsc_fifo uninit_f;
+  memset(&uninit_f, 0, sizeof(uninit_f));
+  uninit_f.chans = 1u;
+  assert(adsp_ca_duplex_ctx_init(&bad_ca, &vt, slab, 16000u, 512u, 1u, 1u, 1u, 1u,
+                                 mock_ca_pull, &cap, &uninit_f, &send_f, &stats, &dstats) == -1);
   struct adsp_ca_timestamp bad_ts = { 0.0, 0u };
+  struct adsp_ca_timestamp nan_ts = { (double)NAN, ADSP_CA_TS_SAMPLE_TIME_VALID };
+  struct adsp_ca_timestamp inf_ts = { (double)INFINITY, ADSP_CA_TS_SAMPLE_TIME_VALID };
   ADSP_RT_SCOPE_ENTER();
   assert(adsp_ca_duplex_render_callback(&ctx, &flags, &bad_ts, 128u, &list) == ADSP_CA_OK);
   ts.sample_time = 900.0;
+  assert(adsp_ca_duplex_render_callback(&ctx, &flags, &ts, 128u, &list) == ADSP_CA_OK);
+  /* NaN / Inf sample_time must clear baseline cleanly instead of poisoning last_sample_time. */
+  assert(adsp_ca_duplex_render_callback(&ctx, &flags, &nan_ts, 128u, &list) == ADSP_CA_OK);
+  ts.sample_time = 1200.0;
+  assert(adsp_ca_duplex_render_callback(&ctx, &flags, &ts, 128u, &list) == ADSP_CA_OK);
+  assert(adsp_ca_duplex_render_callback(&ctx, &flags, &inf_ts, 128u, &list) == ADSP_CA_OK);
+  ts.sample_time = 1500.0;
+  assert(adsp_ca_duplex_render_callback(&ctx, &flags, &ts, 128u, &list) == ADSP_CA_OK);
+  /* Bad-buffer callback updates TS baseline so next contiguous callback is not double-counted as TS jump. */
+  struct adsp_ca_buffer bad_b0 = { 1u, 16u, spk };
+  struct adsp_ca_buffer_list bad_list = { 1u, &bad_b0 };
+  ts.sample_time = 1628.0;
+  assert(adsp_ca_duplex_render_callback(&ctx, &flags, &ts, 128u, &bad_list) == ADSP_CA_ERR_PARAM);
+  ts.sample_time = 1756.0;
   assert(adsp_ca_duplex_render_callback(&ctx, &flags, &ts, 128u, &list) == ADSP_CA_OK);
   ADSP_RT_SCOPE_LEAVE();
   assert(dstats.ts_discontinuities == 1u);
@@ -400,10 +440,225 @@ static void test_aaudio_duplex_accounting_and_recovery(void) {
          (long long)lhs, (long long)R_delta, (unsigned long long)acct.resync_events);
 }
 
+struct overread_hal {
+  int32_t ret_val;
+  int32_t xrun_cnt;
+  uint32_t calls;
+};
+
+static int32_t overread_fn(void *user, void *in_stream, float *dst, int32_t n) {
+  (void)in_stream;
+  struct overread_hal *h = (struct overread_hal *)user;
+  h->calls++;
+  if (n > 0) memset(dst, 0, (size_t)n * sizeof(float));
+  return h->ret_val;
+}
+
+static int32_t overread_xrun(void *user, void *in_stream) {
+  (void)in_stream;
+  return ((struct overread_hal *)user)->xrun_cnt;
+}
+
+struct acct_reader_arg {
+  const struct adsp_aa_duplex_account *acct;
+  uint32_t stop;
+};
+
+static void *acct_reader_thread(void *p) {
+  struct acct_reader_arg *a = (struct acct_reader_arg *)p;
+  uint64_t sink = 0u;
+  while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) {
+    sink += __atomic_load_n(&a->acct->handoff_frames, __ATOMIC_RELAXED);
+    sink += __atomic_load_n(&a->acct->speaker_frames, __ATOMIC_RELAXED);
+    sink += __atomic_load_n(&a->acct->kernel_ok_frames, __ATOMIC_RELAXED);
+  }
+  return (void *)(uintptr_t)sink;
+}
+
+static void test_aaudio_duplex_hardening(void) {
+  struct adsp_kernel_vtable vt = make_spy_vt();
+  int ml = 0;
+  struct spy_slab *slab = (struct spy_slab *)adsp_slab_alloc(vt.slab_bytes(), vt.slab_align(), &ml);
+  assert(slab != NULL && vt.init(slab, 16000u) == 0);
+
+  float cb[1024], fb[1024], sb[1024];
+  struct adsp_spsc_fifo cf, ff, sf, uf;
+  assert(adsp_fifo_init(&cf, cb, 1024u, 1u) == 0);
+  assert(adsp_fifo_init(&ff, fb, 1024u, 1u) == 0);
+  assert(adsp_fifo_init(&sf, sb, 1024u, 1u) == 0);
+  memset(&uf, 0, sizeof(uf));
+  uf.chans = 1u;
+
+  struct overread_hal hal = { 512, 0, 0u };
+  struct adsp_aa_input_ops iops = { &hal, overread_fn, overread_xrun, NULL };
+  struct adsp_aa_duplex_ctx bad;
+  /* Reject sample_rate==0, aliased FIFOs, uninitialized FIFO, and contradictory/out-of-range watermarks. */
+  assert(adsp_aa_duplex_ctx_init(&bad, &vt, slab, 0u, 128u, 1u, 1u, 1u, 1u,
+                                 (void *)1, &iops, 256u, 0u, 0u, &cf, &ff, &sf, NULL, NULL) == -1);
+  assert(adsp_aa_duplex_ctx_init(&bad, &vt, slab, 16000u, 128u, 1u, 1u, 1u, 1u,
+                                 (void *)1, &iops, 256u, 0u, 0u, &cf, &cf, &sf, NULL, NULL) == -1);
+  assert(adsp_aa_duplex_ctx_init(&bad, &vt, slab, 16000u, 128u, 1u, 1u, 1u, 1u,
+                                 (void *)1, &iops, 256u, 0u, 0u, &uf, &ff, &sf, NULL, NULL) == -1);
+  assert(adsp_aa_duplex_ctx_init(&bad, &vt, slab, 16000u, 128u, 1u, 1u, 1u, 1u,
+                                 (void *)1, &iops, 256u, 200u, 100u, &cf, &ff, &sf, NULL, NULL) == -1);
+  assert(adsp_aa_duplex_ctx_init(&bad, &vt, slab, 16000u, 128u, 1u, 1u, 1u, 1u,
+                                 (void *)1, &iops, 256u, 0u, 2048u, &cf, &ff, &sf, NULL, NULL) == -1);
+
+  /* Over-reporting HAL (ret_val=512 > h_max=128) must be clamped on both ordinary read and xrun drain! */
+  struct adsp_aa_duplex_account acct;
+  memset(&acct, 0, sizeof(acct));
+  struct adsp_aa_duplex_ctx ctx;
+  assert(adsp_aa_duplex_ctx_init(&ctx, &vt, slab, 16000u, 128u, 1u, 1u, 1u, 1u,
+                                 (void *)1, &iops, 256u, 0u, 0u, &cf, &ff, &sf, NULL, &acct) == 0);
+  adsp_gate_open(&ctx.gate);
+  float spk[128];
+
+  /* Concurrent reader polling acct while callbacks run verifies atomic TSan-clean accounting! */
+  struct acct_reader_arg rarg = { &acct, 0u };
+  pthread_t rth;
+  assert(pthread_create(&rth, NULL, acct_reader_thread, &rarg) == 0);
+  hal.xrun_cnt = 1;
+  assert(adsp_aa_duplex_data_callback(&ctx, spk, 128) == ADSP_AA_CONTINUE);
+  /* 1 ordinary read (clamped to 128) + 2 drain reads (128+128 == input_capacity 256): no underflow, no OOB! */
+  assert(hal.calls == 3u);
+  assert(__atomic_load_n(&acct.discarded_resync_frames, __ATOMIC_RELAXED) == 384u);
+  for (int i = 0; i < 64; i++) {
+    assert(adsp_aa_duplex_data_callback(&ctx, spk, 128) == ADSP_AA_CONTINUE);
+  }
+  __atomic_store_n(&rarg.stop, 1u, __ATOMIC_RELEASE);
+  pthread_join(rth, NULL);
+
+  adsp_aa_duplex_ctx_destroy(&ctx);
+  adsp_slab_free(slab, vt.slab_bytes(), ml);
+  printf("[PASS] test_aaudio_duplex_hardening (overread clamp, drain bound, TSan atomic acct, init guards)\n");
+}
+
+/* Pins for every duplex/FIFO guard: all aliasing pairs, null-buffer and malformed FIFOs (capacity, power of two, mask,
+ * channel count), watermark bounds, and atomic accounting on all 12 account counters under a concurrent reader. */
+struct pin_hal {
+  int32_t ret;
+  int32_t xrun_cnt;
+};
+
+static int32_t pin_read(void *user, void *in_stream, float *dst, int32_t n) {
+  (void)in_stream;
+  struct pin_hal *h = (struct pin_hal *)user;
+  int32_t r = (h->ret < 0 || h->ret > n) ? n : h->ret;
+  if (r > 0) memset(dst, 0, (size_t)r * sizeof(float));
+  return r;
+}
+
+static int32_t pin_xrun(void *user, void *in_stream) {
+  (void)in_stream;
+  return ((struct pin_hal *)user)->xrun_cnt;
+}
+
+static void *pin_reader(void *p) {
+  struct acct_reader_arg *a = (struct acct_reader_arg *)p;
+  const uint64_t *f = (const uint64_t *)(const void *)a->acct;
+  uint64_t sink = 0u;
+  while (!__atomic_load_n(&a->stop, __ATOMIC_ACQUIRE)) {
+    for (int i = 0; i < 12; i++) sink += __atomic_load_n(&f[i], __ATOMIC_RELAXED);
+  }
+  return (void *)(uintptr_t)sink;
+}
+
+static void test_duplex_guard_pins(void) {
+  struct adsp_kernel_vtable vt = make_spy_vt();
+  int ml = 0;
+  struct spy_slab *slab = (struct spy_slab *)adsp_slab_alloc(vt.slab_bytes(), vt.slab_align(), &ml);
+  assert(slab != NULL && vt.init(slab, 16000u) == 0);
+  float cb[1024], fb[1024], sb[1024], sb2[256], bk[1024];
+  struct adsp_spsc_fifo cf, ff, sf, sf2, cf2, nb, c1, np2, bm, ch0;
+  assert(adsp_fifo_init(&cf, cb, 1024u, 1u) == 0);
+  assert(adsp_fifo_init(&ff, fb, 1024u, 1u) == 0);
+  assert(adsp_fifo_init(&sf, sb, 1024u, 1u) == 0);
+  assert(adsp_fifo_init(&sf2, sb2, 256u, 1u) == 0);
+  assert(adsp_fifo_init(&cf2, bk, 512u, 2u) == 0);
+  /* Malformed FIFOs: no backing buffer, capacity 1, non-power-of-two, corrupted mask, zero channels. */
+  memset(&nb, 0, sizeof(nb)); nb.cap_frames = 1024u; nb.mask = 1023u; nb.chans = 1u;
+  memset(&c1, 0, sizeof(c1)); c1.buf = bk; c1.cap_frames = 1u; c1.mask = 0u; c1.chans = 1u;
+  memset(&np2, 0, sizeof(np2)); np2.buf = bk; np2.cap_frames = 1000u; np2.mask = 999u; np2.chans = 1u;
+  memset(&bm, 0, sizeof(bm)); bm.buf = bk; bm.cap_frames = 512u; bm.mask = 1023u; bm.chans = 1u;
+  memset(&ch0, 0, sizeof(ch0)); ch0.buf = bk; ch0.cap_frames = 512u; ch0.mask = 511u; ch0.chans = 0u;
+  float t4[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+  struct adsp_spsc_fifo *bad[5] = {&nb, &c1, &np2, &bm, &ch0};
+  /* Per-call FIFO helpers guard NULL (all 4) and NULL backing buffer (push/pop) cheaply;
+   * full geometry is validated at adsp_fifo_init and duplex ctx_init time. */
+  __atomic_store_n(&nb.wr_idx, 600u, __ATOMIC_RELAXED);
+  __atomic_store_n(&nb.rd_idx, 596u, __ATOMIC_RELAXED);
+  assert(adsp_fifo_push(&nb, t4, 4u) == 0u && adsp_fifo_pop(&nb, t4, 4u) == 0u);
+  struct adsp_spsc_fifo init_bad;
+  assert(adsp_fifo_init(NULL, bk, 512u, 1u) == -1);
+  assert(adsp_fifo_init(&init_bad, NULL, 512u, 1u) == -1);
+  assert(adsp_fifo_init(&init_bad, bk, 1u, 1u) == -1);
+  assert(adsp_fifo_init(&init_bad, bk, 1000u, 1u) == -1);
+  assert(adsp_fifo_init(&init_bad, bk, 512u, 0u) == -1);
+  assert(adsp_fifo_init(&init_bad, bk, 512u, 33u) == -1);
+
+  struct pin_hal hal = { -1, 0 };
+  struct adsp_aa_input_ops iops = { &hal, pin_read, pin_xrun, NULL };
+  struct adsp_aa_duplex_ctx bad_ctx;
+#define AA_INIT(c, f, s, lo, hi) adsp_aa_duplex_ctx_init(&bad_ctx, &vt, slab, 16000u, 128u, 1u, 1u, 1u, 1u, (void *)1, \
+                                                         &iops, 256u, (lo), (hi), (c), (f), (s), NULL, NULL)
+  assert(AA_INIT(&cf, &ff, &cf, 0u, 0u) == -1);     /* capture aliases send */
+  assert(AA_INIT(&cf, &ff, &ff, 0u, 0u) == -1);     /* far-end aliases send */
+  assert(AA_INIT(&cf2, &ff, &sf, 0u, 0u) == -1);    /* capture FIFO channel count != cap_chans */
+  assert(AA_INIT(&cf, &ff, &sf, 2048u, 0u) == -1);  /* low watermark beyond capacity */
+  assert(AA_INIT(&cf, &ff, &sf, 100u, 300u) == 0);  /* valid watermarks still accepted */
+  adsp_aa_duplex_ctx_destroy(&bad_ctx);
+  for (int i = 0; i < 5; i++) {
+    assert(AA_INIT(bad[i], &ff, &sf, 0u, 0u) == -1);
+    assert(AA_INIT(&cf, bad[i], &sf, 0u, 0u) == -1);
+    assert(AA_INIT(&cf, &ff, bad[i], 0u, 0u) == -1);
+  }
+#undef AA_INIT
+  struct mock_ca_cap cap = { 0, 0u };
+  struct adsp_ca_duplex_ctx bad_ca;
+  for (int i = 0; i < 5; i++) {
+    assert(adsp_ca_duplex_ctx_init(&bad_ca, &vt, slab, 16000u, 512u, 1u, 1u, 1u, 1u, mock_ca_pull, &cap,
+                                   &ff, bad[i], NULL, NULL) == -1);
+    assert(adsp_ca_duplex_ctx_init(&bad_ca, &vt, slab, 16000u, 512u, 1u, 1u, 1u, 1u, mock_ca_pull, &cap,
+                                   bad[i], &sf, NULL, NULL) == -1);
+  }
+
+  /* Every account counter path (drop, repeat, zero fill, xrun drain + backlog discard, far-end underflow, send
+   * drops) runs while a telemetry thread reads all 12 counters: TSan must stay silent. */
+  struct adsp_aa_duplex_account acct;
+  memset(&acct, 0, sizeof(acct));
+  struct adsp_aa_duplex_ctx ctx;
+  assert(adsp_aa_duplex_ctx_init(&ctx, &vt, slab, 16000u, 128u, 1u, 1u, 1u, 1u, (void *)1, &iops, 256u, 100u, 300u,
+                                 &cf, &ff, &sf2, NULL, &acct) == 0);
+  adsp_gate_open(&ctx.gate);
+  struct acct_reader_arg rarg = { &acct, 0u };
+  pthread_t rth;
+  assert(pthread_create(&rth, NULL, pin_reader, &rarg) == 0);
+  float spk[128], prime[400];
+  memset(prime, 0, sizeof(prime));
+  for (int it = 0; it < 40; it++) {
+    switch (it % 4) {
+      case 0: hal.ret = -1; break;                                                    /* full read */
+      case 1: hal.ret = 50; break;                                                    /* low -> repeat + zero fill */
+      case 2: assert(adsp_fifo_push(&cf, prime, 400u) == 400u); hal.ret = -1; break;  /* high -> drop */
+      default: hal.xrun_cnt++; hal.ret = -1; break;                                   /* xrun -> drain */
+    }
+    assert(adsp_aa_duplex_data_callback(&ctx, spk, 128) == ADSP_AA_CONTINUE);
+  }
+  __atomic_store_n(&rarg.stop, 1u, __ATOMIC_RELEASE);
+  pthread_join(rth, NULL);
+  const uint64_t *cnt = (const uint64_t *)(const void *)&acct;
+  for (int i = 0; i < 12; i++) assert(cnt[i] > 0u);
+  adsp_aa_duplex_ctx_destroy(&ctx);
+  adsp_slab_free(slab, vt.slab_bytes(), ml);
+  printf("[PASS] test_duplex_guard_pins (aliasing, malformed FIFOs, watermark bounds, 12-counter TSan accounting)\n");
+}
+
 int main(void) {
   test_spsc_fifo_stress();
   test_coreaudio_duplex();
   test_aaudio_duplex_accounting_and_recovery();
+  test_aaudio_duplex_hardening();
+  test_duplex_guard_pins();
   printf("ALL DUPLEX SHIM TESTS PASSED!\n");
   return 0;
 }

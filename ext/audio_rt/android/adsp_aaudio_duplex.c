@@ -10,6 +10,12 @@ static void stat_add64(uint64_t *p, uint64_t d) {
   if (p && d > 0u) __atomic_fetch_add(p, d, __ATOMIC_RELAXED);
 }
 
+static int valid_fifo_for(const struct adsp_spsc_fifo *f, uint32_t chans) {
+  return f && f->buf && f->cap_frames >= 2u &&
+         (f->cap_frames & (f->cap_frames - 1u)) == 0u &&
+         f->mask == (f->cap_frames - 1u) && f->chans == chans;
+}
+
 static int32_t duplex_stop(struct adsp_aa_duplex_ctx *ctx) {
   __atomic_store_n(&ctx->teardown_req, 1u, __ATOMIC_RELEASE);
   return ADSP_AA_STOP;
@@ -29,7 +35,7 @@ int adsp_aa_duplex_ctx_init(struct adsp_aa_duplex_ctx *ctx,
                             struct adsp_aa_duplex_account *acct) {
   if (!ctx || !vt || !slab || !in_ops || !in_ops->read_nonblocking ||
       !cap_fifo || !far_fifo || !send_fifo) return -1;
-  if (h_max == 0u || h_max > ADSP_DEFAULT_H_MAX) return -1;
+  if (sample_rate == 0u || h_max == 0u || h_max > ADSP_DEFAULT_H_MAX) return -1;
   if (!adsp_validate_kernel_vtable(vt, h_max)) return -1;
   if (cap_chans == 0u || far_chans == 0u || spk_chans == 0u || send_chans == 0u) return -1;
   if (cap_chans >= ADSP_AA_MAX_CHANS || far_chans >= ADSP_AA_MAX_CHANS ||
@@ -41,7 +47,13 @@ int adsp_aa_duplex_ctx_init(struct adsp_aa_duplex_ctx *ctx,
     return -1;
   }
   if (input_capacity > 32768u) return -1;
-  if (cap_fifo->chans != cap_chans || far_fifo->chans != far_chans || send_fifo->chans != send_chans) {
+  if (cap_fifo == far_fifo || cap_fifo == send_fifo || far_fifo == send_fifo) return -1;
+  if (!valid_fifo_for(cap_fifo, cap_chans) || !valid_fifo_for(far_fifo, far_chans) ||
+      !valid_fifo_for(send_fifo, send_chans)) {
+    return -1;
+  }
+  if (fifo_low_water > cap_fifo->cap_frames || fifo_high_water > cap_fifo->cap_frames ||
+      (fifo_high_water > 0u && fifo_low_water > fifo_high_water)) {
     return -1;
   }
 
@@ -118,7 +130,7 @@ static int drain_on_xrun(struct adsp_aa_duplex_ctx *ctx) {
   uint32_t backlog = adsp_fifo_avail_read(ctx->cap_fifo);
   if (backlog > 0u) {
     adsp_fifo_pop(ctx->cap_fifo, NULL, backlog);
-    if (ctx->acct) ctx->acct->discarded_resync_frames += backlog;
+    if (ctx->acct) stat_add64(&ctx->acct->discarded_resync_frames, backlog);
   }
   uint32_t remaining = ctx->input_capacity;
   uint32_t reads = 0u;
@@ -134,8 +146,9 @@ static int drain_on_xrun(struct adsp_aa_duplex_ctx *ctx) {
       break;
     }
     if (got <= 0) break;
-    if (ctx->acct) ctx->acct->discarded_resync_frames += (uint64_t)got;
-    remaining -= (uint32_t)got;
+    uint32_t ugot = ((uint32_t)got > ask) ? ask : (uint32_t)got;
+    if (ctx->acct) stat_add64(&ctx->acct->discarded_resync_frames, ugot);
+    remaining -= ugot;
   }
   ctx->pending_next_gap = 1u;
   return disconn;
@@ -204,7 +217,8 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
       input_disconn = 1;
       ctx->pending_next_gap = 1u;
     } else if (r > 0) {
-      adsp_fifo_push(ctx->cap_fifo, ctx->read_ilv_buf, (uint32_t)r);
+      uint32_t ur = ((uint32_t)r > to_read) ? to_read : (uint32_t)r;
+      adsp_fifo_push(ctx->cap_fifo, ctx->read_ilv_buf, ur);
     }
   }
 
@@ -219,8 +233,8 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
         uint64_t delta = (uint64_t)(xc - ctx->last_xrun_count);
         ctx->last_xrun_count = xc;
         if (ctx->acct) {
-          ctx->acct->resync_events++;
-          ctx->acct->xrun_delta_sum += delta;
+          stat_add64(&ctx->acct->resync_events, 1u);
+          stat_add64(&ctx->acct->xrun_delta_sum, delta);
         }
         if (drain_on_xrun(ctx)) input_disconn = 1;
       }
@@ -236,14 +250,14 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
     /* On input disconnect: discard no FIFO frames silently, just zero-fill entire slice & mark 0.0! */
     memset(ctx->cap_ilv_buf, 0, (size_t)frames * ch * sizeof(float));
     for (uint32_t i = 0u; i < frames; i++) ctx->val_buf[i] = 0.0f;
-    if (ctx->acct) ctx->acct->zero_filled_frames += frames;
+    if (ctx->acct) stat_add64(&ctx->acct->zero_filled_frames, frames);
     out_pos = frames;
   } else {
     uint32_t fill = adsp_fifo_avail_read(ctx->cap_fifo);
     /* High watermark: drop 1 frame before delivering; next surviving real sample gets 0.0. */
     if (ctx->fifo_high_water > 0u && fill > ctx->fifo_high_water && fill > frames) {
       adsp_fifo_pop(ctx->cap_fifo, NULL, 1u);
-      if (ctx->acct) ctx->acct->dropped_frames++;
+      if (ctx->acct) stat_add64(&ctx->acct->dropped_frames, 1u);
       ctx->pending_next_gap = 1u;
       fill--;
     }
@@ -252,7 +266,7 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
         fill > 0u && ctx->has_last_cap_fr && out_pos < frames) {
       memcpy(ctx->cap_ilv_buf, ctx->last_cap_fr, (size_t)ch * sizeof(float));
       ctx->val_buf[out_pos++] = 0.0f;
-      if (ctx->acct) ctx->acct->repeated_frames++;
+      if (ctx->acct) stat_add64(&ctx->acct->repeated_frames, 1u);
     }
     /* Pop available real capture frames from FIFO. */
     uint32_t want = frames - out_pos;
@@ -273,11 +287,11 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
       uint32_t zf = frames - out_pos;
       memset(ctx->cap_ilv_buf + (size_t)out_pos * ch, 0, (size_t)zf * ch * sizeof(float));
       for (uint32_t i = 0u; i < zf; i++) ctx->val_buf[out_pos + i] = 0.0f;
-      if (ctx->acct) ctx->acct->zero_filled_frames += zf;
+      if (ctx->acct) stat_add64(&ctx->acct->zero_filled_frames, zf);
       ctx->pending_next_gap = 1u;
     }
   }
-  if (ctx->acct) ctx->acct->handoff_frames += frames;
+  if (ctx->acct) stat_add64(&ctx->acct->handoff_frames, frames);
 
   /* Deinterleave capture + pop & deinterleave far-end. */
   for (uint32_t c = 0u; c < ch; c++) {
@@ -287,7 +301,7 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
   uint32_t got_far = adsp_fifo_pop(ctx->far_fifo, ctx->far_ilv_buf, frames);
   if (got_far < frames) {
     uint32_t miss = frames - got_far;
-    if (ctx->acct) ctx->acct->far_end_underflows += miss;
+    if (ctx->acct) stat_add64(&ctx->acct->far_end_underflows, miss);
     memset(ctx->far_ilv_buf + (size_t)got_far * ctx->far_chans, 0,
            (size_t)miss * ctx->far_chans * sizeof(float));
   }
@@ -314,7 +328,7 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
     for (uint32_t c = 0u; c < ctx->spk_chans; c++) out_ptrs[oidx++] = ctx->spk_buf + (size_t)c * h_max + done;
     for (uint32_t c = 0u; c < ctx->send_chans; c++) out_ptrs[oidx++] = ctx->send_buf + (size_t)c * h_max + done;
 
-    if (ctx->acct) ctx->acct->kernel_attempted_frames += chunk;
+    if (ctx->acct) stat_add64(&ctx->acct->kernel_attempted_frames, chunk);
     if (ctx->vt.process(ctx->slab, in_ptrs, out_ptrs, chunk) != 0) {
       adsp_gate_mark_gap(&ctx->gate);
       if (ctx->stats) stat_add64(&ctx->stats->chunk_errors, 1u);
@@ -341,11 +355,11 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx,
       }
     }
     uint32_t pushed = adsp_fifo_push(ctx->send_fifo, ctx->send_ilv_buf, done);
-    if (pushed < done && ctx->acct) ctx->acct->send_drops += (done - pushed);
+    if (pushed < done && ctx->acct) stat_add64(&ctx->acct->send_drops, done - pushed);
   }
   if (ctx->acct) {
-    ctx->acct->speaker_frames += frames;
-    ctx->acct->kernel_ok_frames += done;
+    stat_add64(&ctx->acct->speaker_frames, frames);
+    stat_add64(&ctx->acct->kernel_ok_frames, done);
   }
   if (ctx->stats) stat_add64(&ctx->stats->callbacks_admitted, 1u);
   adsp_gate_exit(&ctx->gate);
