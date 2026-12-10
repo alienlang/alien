@@ -1810,20 +1810,24 @@ def xa_be_a64_peep_mid_can_cross_p(mem, mid):
             return (
                 (
                     (
-                        True
-                        if (not al_eq(k0, mk))
-                        else (
-                            (al_bool((not al_num_eq(rt0, mr1))) and al_bool((not al_num_eq(rt0, mr2))))
-                            if al_truthy(ld0)
+                        (
+                            True
+                            if (not al_eq(k0, mk))
                             else (
-                                al_bool((not al_truthy(mld))) or
                                 (al_bool((not al_num_eq(rt0, mr1))) and al_bool((not al_num_eq(rt0, mr2))))
+                                if al_truthy(ld0)
+                                else (
+                                    al_bool((not al_truthy(mld))) or
+                                    (al_bool((not al_num_eq(rt0, mr1))) and al_bool((not al_num_eq(rt0, mr2))))
+                                )
                             )
                         )
+                        if ((not al_truthy(mld)) or
+                            (not al_eq(mk, sym("x"))) or
+                            ((not al_num_eq(mr1, 29)) and (not al_num_eq(mr2, 29))))
+                        else None
                     )
-                    if ((not al_truthy(mld)) or
-                        (not al_eq(mk, sym("x"))) or
-                        ((not al_num_eq(mr1, 29)) and (not al_num_eq(mr2, 29))))
+                    if ((not al_truthy(ld0)) or (not al_eq(k0, sym("x"))) or (not al_num_eq(rt0, 29)))
                     else None
                 )
                 if ((al_wrap((o0 + sz0)) <= mo) or (al_wrap((mo + mw)) <= o0))
@@ -2179,22 +2183,47 @@ def xa_be_a64_peep_fpinit_cross_p(ins, off):
         return (
             (
                 lambda o:
-                    (al_bool((not al_num_eq(o, off))) and al_bool((not al_num_eq(al_wrap((o + 8)), off))))
+                    (al_bool((al_wrap((o + 16)) <= off)) or al_bool((al_wrap((off + 8)) <= o)))
             )(al_wrap((nth(4, ins) * 8)))
             if al_num_eq(nth(3, ins), 29)
             else None
         )
-    elif (al_eq(op, sym("stur-x")) or
-        al_eq(op, sym("str-x")) or
-        al_eq(op, sym("ldur-x")) or
-        al_eq(op, sym("ldr-x"))):
-        return (al_bool(al_num_eq(nth(2, ins), 29)) and al_bool((not al_num_eq(nth(3, ins), off))))
-    elif al_eq(op, sym("ldp-off")):
+    elif (al_eq(op, sym("stur-x")) or al_eq(op, sym("str-x"))):
         return (
             (
                 lambda o:
-                    (al_bool((not al_num_eq(o, off))) and al_bool((not al_num_eq(al_wrap((o + 8)), off))))
-            )(al_wrap((nth(4, ins) * 8)))
+                    (al_bool((al_wrap((o + 8)) <= off)) or al_bool((al_wrap((off + 8)) <= o)))
+            )(nth(3, ins))
+            if al_num_eq(nth(2, ins), 29)
+            else None
+        )
+    elif (al_eq(op, sym("ldur-x")) or al_eq(op, sym("ldr-x"))):
+        return (
+            (
+                (
+                    lambda o:
+                        (al_bool((al_wrap((o + 8)) <= off)) or al_bool((al_wrap((off + 8)) <= o)))
+                )(nth(3, ins))
+                if (not al_num_eq(nth(1, ins), 29))
+                else None
+            )
+            if al_num_eq(nth(2, ins), 29)
+            else None
+        )
+    elif al_eq(op, sym("ldp-off")):
+        return (
+            (
+                (
+                    (
+                        lambda o:
+                            (al_bool((al_wrap((o + 16)) <= off)) or al_bool((al_wrap((off + 8)) <= o)))
+                    )(al_wrap((nth(4, ins) * 8)))
+                    if (not al_num_eq(nth(2, ins), 29))
+                    else None
+                )
+                if (not al_num_eq(nth(1, ins), 29))
+                else None
+            )
             if al_num_eq(nth(3, ins), 29)
             else None
         )

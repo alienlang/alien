@@ -3290,11 +3290,20 @@ def xa_fev_bi_num(hn, args, fuel, mem):
                     return [True, al_wrap((a * b)), fuel, mem]
                 else:
                     return None
-            elif (al_equal(hn, "fx/") or al_equal(hn, "/")):
+            elif al_equal(hn, "fx/"):
                 if al_num_eq(b, 0):
                     return None
                 else:
-                    return [True, al_div(a, b), fuel, mem]
+                    return [True, al_wrap((a // b)), fuel, mem]
+            elif al_equal(hn, "/"):
+                if al_num_eq(b, 0):
+                    return None
+                else:
+                    r = al_div(a, b)
+                    if al_truthy(xa_fixnum_fits(r)):
+                        return [True, r, fuel, mem]
+                    else:
+                        return None
             elif (al_equal(hn, "fxmod") or al_equal(hn, "mod")):
                 if al_num_eq(b, 0):
                     return None
@@ -3558,7 +3567,19 @@ def xa_fev_apply_bi(hn, args, fuel, mem):
                 return None
         elif al_equal(hn, "eq"):
             if al_num_eq(n, 2):
-                return [True, al_eq(head(args), nth(1, args)), f1, mem]
+                a = head(args)
+                b = nth(1, args)
+                if al_eq(a, b):
+                    return [True, True, f1, mem]
+                elif ((stringp(a) and stringp(b)) or
+                    (f64p(a) and f64p(b)) or
+                    (numberp(a) and
+                        numberp(b) and
+                        (not al_truthy(xa_fev_fixp(a))) and
+                        (not al_truthy(xa_fev_fixp(b))))):
+                    return None
+                else:
+                    return [True, None, f1, mem]
             else:
                 return None
         elif al_equal(hn, "equal"):

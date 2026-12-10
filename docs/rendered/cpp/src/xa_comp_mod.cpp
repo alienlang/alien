@@ -4957,11 +4957,22 @@ using XaCompPred = std::function<bool(A)>;
         } else {
           return nullptr;
         }
-      } else if (al_equal(hn, "fx/") || al_equal(hn, "/")) {
+      } else if (al_equal(hn, "fx/")) {
         if (b == int64_t{0}) {
           return nullptr;
         } else {
-          return al_list(true, al_div(a, b), fuel, mem);
+          return al_list(true, al_fx_div(a, b), fuel, mem);
+        }
+      } else if (al_equal(hn, "/")) {
+        if (b == int64_t{0}) {
+          return nullptr;
+        } else {
+          const auto r = al_div(a, b);
+          if (al_truthy(xa_fixnum_fits(r))) {
+            return al_list(true, r, fuel, mem);
+          } else {
+            return nullptr;
+          }
         }
       } else if (al_equal(hn, "fxmod") || al_equal(hn, "mod")) {
         if (b == int64_t{0}) {
@@ -5282,7 +5293,20 @@ using XaCompPred = std::function<bool(A)>;
       }
     } else if (al_equal(hn, "eq")) {
       if (n == int64_t{2}) {
-        return al_list(true, al_eq(al_head(args), al_nth(int64_t{1}, args)), f1, mem);
+        const auto a = al_head(args);
+        const auto b = al_nth(int64_t{1}, args);
+        if (al_eq(a, b)) {
+          return al_list(true, true, f1, mem);
+        } else if ((al_is_str(a) && al_is_str(b)) ||
+          (al_is_f64(a) && al_is_f64(b)) ||
+          (al_is_int(a) &&
+            al_is_int(b) &&
+            (!al_truthy(xa_fev_fixp(a))) &&
+            (!al_truthy(xa_fev_fixp(b))))) {
+          return nullptr;
+        } else {
+          return al_list(true, nullptr, f1, mem);
+        }
       } else {
         return nullptr;
       }
