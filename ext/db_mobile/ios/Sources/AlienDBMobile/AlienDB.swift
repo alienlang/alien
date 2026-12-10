@@ -5,10 +5,80 @@ import AlienDBMobileCore
 public struct AlienDBOpenResult: Sendable, Equatable, Hashable {
     public let writable: Bool
     public let durabilityDegraded: Bool
+    public let manifestGeneration: UInt64
 
-    public init(writable: Bool, durabilityDegraded: Bool) {
+    public init(writable: Bool, durabilityDegraded: Bool, manifestGeneration: UInt64 = 0) {
         self.writable = writable
         self.durabilityDegraded = durabilityDegraded
+        self.manifestGeneration = manifestGeneration
+    }
+}
+
+/// Opt-in ADME v1 sealing key configuration for Swift callers.
+/// Note: Foundation `Data` is a value type whose caller-owned backing storage is not automatically
+/// zeroed when dropped; callers holding long-lived key material should wipe their own buffers.
+/// When passing keys across the C ABI, `AlienDB` copies key bytes into temporary stack/heap buffers
+/// and zeroes those temporary copies via `adm_seal_wipe_bytes` immediately after each call.
+public struct SealConfig: Sendable {
+    public let dbId: Data
+    public let dekAtRest: Data
+    public let groupId: UInt64
+    public let dekSync: Data?
+    public let minGeneration: UInt64
+
+    public init(
+        dbId: Data,
+        dekAtRest: Data,
+        groupId: UInt64 = 0,
+        dekSync: Data? = nil,
+        minGeneration: UInt64 = 0
+    ) {
+        self.dbId = dbId
+        self.dekAtRest = dekAtRest
+        self.groupId = groupId
+        self.dekSync = dekSync
+        self.minGeneration = minGeneration
+    }
+
+    internal func withCKeyConfig<R>(_ body: (UnsafePointer<AdmSealKeyConfig>) throws -> R) throws -> R {
+        guard dbId.count == Int(ADM_SEAL_DB_ID_BYTES),
+              dekAtRest.count == Int(ADM_SEAL_KEY_BYTES) else {
+            throw AlienDBError.wrongKey
+        }
+        let maxU60: UInt64 = (UInt64(1) << 60) - 1
+        guard groupId <= maxU60, minGeneration <= maxU60 else {
+            throw AlienDBError.badArg
+        }
+        if let sy = dekSync, (sy.count != Int(ADM_SEAL_KEY_BYTES) || groupId < 1) {
+            throw AlienDBError.wrongKey
+        }
+        var didCopy = Array(dbId)
+        var arCopy = Array(dekAtRest)
+        var syCopy = dekSync.map { Array($0) } ?? []
+        defer {
+            didCopy.withUnsafeMutableBytes { adm_seal_wipe_bytes($0.baseAddress, $0.count) }
+            arCopy.withUnsafeMutableBytes { adm_seal_wipe_bytes($0.baseAddress, $0.count) }
+            if !syCopy.isEmpty {
+                syCopy.withUnsafeMutableBytes { adm_seal_wipe_bytes($0.baseAddress, $0.count) }
+            }
+        }
+        return try didCopy.withUnsafeBufferPointer { didPtr in
+            try arCopy.withUnsafeBufferPointer { arPtr in
+                try syCopy.withUnsafeBufferPointer { syPtr in
+                    var cfg = AdmSealKeyConfig(
+                        db_id: didPtr.baseAddress,
+                        db_id_len: didPtr.count,
+                        dek_atrest: arPtr.baseAddress,
+                        dek_atrest_len: arPtr.count,
+                        group_id: groupId,
+                        dek_sync: syCopy.isEmpty ? nil : syPtr.baseAddress,
+                        dek_sync_len: syCopy.count,
+                        min_generation: minGeneration
+                    )
+                    return try body(&cfg)
+                }
+            }
+        }
     }
 }
 
@@ -440,10 +510,253 @@ public actor AlienDB {
             target.deliver(AlienDBDurabilityLossEvent(fromLsn: fromLsn, toLsn: toLsn))
         }, rawHub)
 
+        var outGen: UInt64 = 0
+        _ = adm_db_manifest_generation(opened, &outGen)
+
         return AlienDBOpenResult(
             writable: outWritable != 0,
-            durabilityDegraded: outDegraded != 0
+            durabilityDegraded: outDegraded != 0,
+            manifestGeneration: outGen
         )
+    }
+
+    /// Create a new ADME v1 sealed database under the private container root.
+    public func createSealed(
+        name: String,
+        seal: SealConfig,
+        durabilityMode: AlienDBDurabilityMode = .full,
+        heapBudgetBytes: UInt64 = 32 * 1024 * 1024,
+        createRequest: Data
+    ) async throws -> Data {
+        let s = try ensureShell()
+        try validateDatabaseName(name)
+        guard !createRequest.isEmpty && createRequest.count <= Self.maxRequestBytes else {
+            throw AlienDBError.requestTooLarge(createRequest.count)
+        }
+
+        ensureResponseBuffer()
+        var respLen: Int = 0
+        let status: Int32 = try seal.withCKeyConfig { cSeal in
+            name.withCString { cName in
+                createRequest.withUnsafeBytes { reqPtr in
+                    responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                        let reqBase = reqPtr.bindMemory(to: UInt8.self).baseAddress
+                        return adm_db_create_sealed(
+                            s,
+                            cName,
+                            durabilityMode.rawValue,
+                            heapBudgetBytes,
+                            cSeal,
+                            reqBase,
+                            createRequest.count,
+                            dstPtr.baseAddress,
+                            dstPtr.count,
+                            &respLen
+                        )
+                    }
+                }
+            }
+        }
+        try AlienDBError.throwIfError(status)
+        guard respLen <= Self.maxResponseBytes else {
+            throw AlienDBError.responseTooLarge(respLen)
+        }
+        return Data(responseBuffer[0..<respLen])
+    }
+
+    /// Open an existing ADME v1 sealed database and attach the durability-lost observation callback.
+    public func openSealed(
+        name: String,
+        seal: SealConfig,
+        requireWritable: Bool = true
+    ) async throws -> AlienDBOpenResult {
+        let s = try ensureShell()
+        guard handle == nil else { throw AlienDBError.locked }
+        try validateDatabaseName(name)
+
+        var newHandle: OpaquePointer?
+        var outWritable: Int32 = 0
+        var outDegraded: Int32 = 0
+        let status: Int32 = try seal.withCKeyConfig { cSeal in
+            name.withCString { cName in
+                adm_db_open_sealed(
+                    s,
+                    cName,
+                    requireWritable ? 1 : 0,
+                    cSeal,
+                    &newHandle,
+                    &outWritable,
+                    &outDegraded
+                )
+            }
+        }
+        try AlienDBError.throwIfError(status)
+        guard let opened = newHandle else {
+            throw AlienDBError.io
+        }
+        self.handle = opened
+        _ = durabilityHub.takeLastLoss()
+
+        let rawHub = Unmanaged.passUnretained(durabilityHub).toOpaque()
+        _ = adm_db_set_durability_lost_cb(opened, { ctx, fromLsn, toLsn in
+            guard let ctx = ctx else { return }
+            let target = Unmanaged<DurabilityHub>.fromOpaque(ctx).takeUnretainedValue()
+            target.deliver(AlienDBDurabilityLossEvent(fromLsn: fromLsn, toLsn: toLsn))
+        }, rawHub)
+
+        var outGen: UInt64 = 0
+        _ = adm_db_manifest_generation(opened, &outGen)
+
+        return AlienDBOpenResult(
+            writable: outWritable != 0,
+            durabilityDegraded: outDegraded != 0,
+            manifestGeneration: outGen
+        )
+    }
+
+    /// Return the authenticated manifest generation of the currently open database handle.
+    public func manifestGeneration() async throws -> UInt64 {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        var outGen: UInt64 = 0
+        let status = adm_db_manifest_generation(h, &outGen)
+        try AlienDBError.throwIfError(status)
+        return outGen
+    }
+
+    /// Seal a raw ADMC sync envelope with ADME v1 direction separation (1 = SyncReq, 2 = SyncResp).
+    public func syncSeal(direction: Int32, rawAdmc: Data) async throws -> Data {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        guard !rawAdmc.isEmpty && rawAdmc.count <= Self.maxRequestBytes else {
+            throw AlienDBError.requestTooLarge(rawAdmc.count)
+        }
+        ensureResponseBuffer()
+        var outLen: Int = 0
+        let status: Int32 = rawAdmc.withUnsafeBytes { inPtr in
+            responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                let inBase = inPtr.bindMemory(to: UInt8.self).baseAddress
+                return adm_db_sync_seal(
+                    h,
+                    direction,
+                    inBase,
+                    rawAdmc.count,
+                    dstPtr.baseAddress,
+                    dstPtr.count,
+                    &outLen
+                )
+            }
+        }
+        try AlienDBError.throwIfError(status)
+        return Data(responseBuffer[0..<outLen])
+    }
+
+    /// Open and authenticate an ADME v1 sealed ADMC sync envelope with expected direction (1 = SyncReq, 2 = SyncResp).
+    public func syncOpen(expectedDirection: Int32, sealedEnvelope: Data) async throws -> Data {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        guard !sealedEnvelope.isEmpty && sealedEnvelope.count <= Self.maxRequestBytes else {
+            throw AlienDBError.requestTooLarge(sealedEnvelope.count)
+        }
+        ensureResponseBuffer()
+        var outLen: Int = 0
+        let status: Int32 = sealedEnvelope.withUnsafeBytes { inPtr in
+            responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                let inBase = inPtr.bindMemory(to: UInt8.self).baseAddress
+                return adm_db_sync_open(
+                    h,
+                    expectedDirection,
+                    inBase,
+                    sealedEnvelope.count,
+                    dstPtr.baseAddress,
+                    dstPtr.count,
+                    &outLen
+                )
+            }
+        }
+        try AlienDBError.throwIfError(status)
+        return Data(responseBuffer[0..<outLen])
+    }
+
+    /// Initiate one ADME v1 sealed sync pass (returns sealed SyncReq envelope, kind, and clock-skew flag).
+    public func syncPassSealed(
+        peerId: String,
+        passId: Int64,
+        budgetRoundTrips: Int64 = 16
+    ) async throws -> (outEnvelope: Data, kind: Int32, clockSkew: Bool) {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        _ = try AlienDBIntegerLimits.validate(passId)
+        _ = try AlienDBIntegerLimits.validate(budgetRoundTrips)
+
+        ensureResponseBuffer()
+        var outLen: Int = 0
+        var outKind: Int32 = 0
+        var outSkew: Int32 = 0
+        let status: Int32 = peerId.withCString { cPeer in
+            responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                return adm_db_sync_pass_sealed(
+                    h,
+                    cPeer,
+                    passId,
+                    budgetRoundTrips,
+                    dstPtr.baseAddress,
+                    dstPtr.count,
+                    &outLen,
+                    &outKind,
+                    &outSkew
+                )
+            }
+        }
+        try AlienDBError.throwIfError(status)
+        return (Data(responseBuffer[0..<outLen]), outKind, outSkew != 0)
+    }
+
+    /// Execute one ADME v1 sealed sync step: open incoming ADMC envelope, run durable OP-SYNC-STEP,
+    /// and seal the outgoing ADMC envelope with direction separation inferred from `role` (0 = responder, 1 = initiator).
+    public func syncStepSealed(
+        role: Int32,
+        peerId: String,
+        inSealedEnvelope: Data,
+        physicalTimeMs: Int64 = 0,
+        maxRespRows: Int64 = 256
+    ) async throws -> (outEnvelope: Data, kindOrChanged: Int32, clockSkew: Bool) {
+        guard !isShutdown else { throw AlienDBError.poisoned }
+        guard let h = handle else { throw AlienDBError.notOpen }
+        guard role == 0 || role == 1 else { throw AlienDBError.badArg }
+        _ = try AlienDBIntegerLimits.validate(physicalTimeMs)
+        _ = try AlienDBIntegerLimits.validate(maxRespRows)
+        guard !inSealedEnvelope.isEmpty && inSealedEnvelope.count <= Self.maxRequestBytes else {
+            throw AlienDBError.requestTooLarge(inSealedEnvelope.count)
+        }
+
+        ensureResponseBuffer()
+        var outLen: Int = 0
+        var outKindOrChanged: Int32 = 0
+        var outSkew: Int32 = 0
+        let status: Int32 = peerId.withCString { cPeer in
+            inSealedEnvelope.withUnsafeBytes { inPtr in
+                responseBuffer.withUnsafeMutableBufferPointer { dstPtr in
+                    let inBase = inPtr.bindMemory(to: UInt8.self).baseAddress
+                    return adm_db_sync_step_sealed(
+                        h,
+                        role,
+                        cPeer,
+                        inBase,
+                        inSealedEnvelope.count,
+                        physicalTimeMs,
+                        maxRespRows,
+                        dstPtr.baseAddress,
+                        dstPtr.count,
+                        &outLen,
+                        &outKindOrChanged,
+                        &outSkew
+                    )
+                }
+            }
+        }
+        try AlienDBError.throwIfError(status)
+        return (Data(responseBuffer[0..<outLen]), outKindOrChanged, outSkew != 0)
     }
 
     /// Execute one framed ADMQ request on the open database handle and return the ADMR response.
