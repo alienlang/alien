@@ -1314,16 +1314,20 @@
          (dfb-c (cat dir "/studio_delay_fb_dsp.c"))
          (dfb-wasm (cat dir "/studio_delay_fb.wasm"))
          (dfb-a64 (cat dir "/studio_delay_fb_a64.o"))
+         (agc2-c (cat dir "/studio_agc2_dsp.c"))
+         (agc2-wasm (cat dir "/studio_agc2.wasm"))
+         (agc2-c11-hex (cat dir "/studio_agc2_c11.hex"))
          (dfb-c11-hex (cat dir "/studio_delay_fb_c11.hex"))
          (ml-golden (cat dir "/studio_ml_c11.json"))
-         (a-ok (run "AlienPic Studio v9: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile ADMC/ADMF/ADMD/ADMV HNSW+RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON + mobile_media)"
+         (a-ok (run "AlienPic Studio v11: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 + db_mobile CompactSeg-CSR+ADGP/ADSM+ADMF/ADMD/ADMV+HNSW/RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON+AGC2-48k + mobile_media VP8L-p0/p4+crop)"
                  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
                        "examples/alienpic/studio/studio_bridges.aln"
                        "--emit-ampk" ampk "--emit-captioner-ampk" cap-ampk
                        "--emit-qwen3-ampk" qwen3-ampk "--emit-smollm2-ampk" smol-ampk
                        "--emit-audio-c" aud-c "--emit-limiter-c" lim-c
                        "--emit-biquad-c" bq-c "--emit-delay-fb-c" dfb-c
-                       "--emit-delay-fb-wasm" dfb-wasm "--emit-delay-fb-a64" dfb-a64)))
+                       "--emit-delay-fb-wasm" dfb-wasm "--emit-delay-fb-a64" dfb-a64
+                       "--emit-agc2-c" agc2-c "--emit-agc2-wasm" agc2-wasm)))
          (node (sh/sys-which "node"))
          (qemu (or (sh/sys-which "qemu-aarch64")
                    (let ((hq (cat (sh/getenv-or "HOME" "") "/bin/qemu-aarch64")))
@@ -1348,15 +1352,16 @@
                                  "ext/ml_mobile/ampk_sample.c" "ext/ml_mobile/ampk_tok.c"
                                  "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
                                  "ext/ml_mobile/ampk_metal_meta.c"
-                                 aud-c lim-c bq-c dfb-c
+                                 aud-c lim-c bq-c dfb-c agc2-c
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
              (cmp (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
                     (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
-                  (run "AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 E2E"
+                  (run "AlienPic Studio v11 + ext/ml_mobile 3-family BPE + audio_rt C11 E2E (incl. AGC2 48 kHz)"
                        (list "env" (cat "STUDIO_DFB_HEX_OUT=" dfb-c11-hex)
+                             (cat "STUDIO_AGC2_HEX_OUT=" agc2-c11-hex)
                              (cat "STUDIO_ML_GOLDEN_OUT=" ml-golden)
                              bin bc ampk cap-ampk qwen3-ampk smol-ampk))
                   1))
@@ -1390,10 +1395,31 @@
              (mlw-ok (if (= (+ a-ok r) 0)
                        (studio-ml-wasm-gate dir clang node ml-golden cap-ampk qwen3-ampk smol-ampk)
                        1))
+             (agc2-w-ok (cond
+                          ((null node)
+                           (progn (print "[SKIP] AlienPic Studio v11 AGC2 Wasm32 parity: node not found") 0))
+                          ((not (= (+ a-ok r) 0)) 1)
+                          (t (run "AlienPic Studio v11 AGC2 48 kHz Wasm32 vs C11 480-frame bit-exact parity (Node)"
+                               (list node "-e"
+                                 (cat "const fs=require('fs'),b=fs.readFileSync(process.argv[1]);"
+                                      "const c11=fs.readFileSync(process.argv[2],'utf8').trim().split(/\\s+/);"
+                                      "if(c11.length!==480||!WebAssembly.validate(b))process.exit(2);"
+                                      "const m=new WebAssembly.Module(b);"
+                                      "if(WebAssembly.Module.imports(m).length!==0)process.exit(6);"
+                                      "WebAssembly.instantiate(m,{}).then(({exports:ex})=>{"
+                                      "if(ex.init(48000)!==0)process.exit(3);"
+                                      "const in0=new Float32Array(ex.memory.buffer,ex.io_in_offset(0),480);"
+                                      "const in1=new Float32Array(ex.memory.buffer,ex.io_in_offset(1),480);"
+                                      "const u32=new Uint32Array(ex.memory.buffer,ex.io_out_offset(0),480);"
+                                      "for(let i=0;i<480;i++){in0[i]=(i&3)===0?0.25:-0.125;in1[i]=1.0;}"
+                                      "if(ex.process(480)!==0||ex.process(480)!==0)process.exit(4);"
+                                      "for(let i=0;i<480;i++){const h=u32[i].toString(16).padStart(8,'0');if(h!==c11[i]){console.error('agc2 bit mismatch',i,h,c11[i]);process.exit(5);}}"
+                                      "console.log('[PASS] studio audio_rt v11 AGC2 48 kHz Wasm32 vs C11 480/480 frames 0-ULP bit-exact parity');});")
+                                 agc2-wasm agc2-c11-hex)))))
              (db10-ok (if (= (+ a-ok r) 0)
                         (studio-db-v10-gate dir clang node)
                         1)))
-        (+ a-ok (+ emit (+ cmp (+ r (+ w-ok (+ a64-ok (+ mlw-ok db10-ok)))))))))))
+        (+ a-ok (+ emit (+ cmp (+ r (+ w-ok (+ a64-ok (+ mlw-ok (+ agc2-w-ok db10-ok))))))))))))
 
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
