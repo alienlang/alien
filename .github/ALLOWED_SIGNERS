@@ -1,0 +1,9 @@
+# Pinned OpenSSH allowed_signers file for Alien-ML Mobile benchmark protocol (ampk-bench-v13)
+# append-only integrity_repair commit signature verification (docs/ALIEN-ML-MOBILE-BENCH-DESIGN.md Section 3.5).
+#
+# Format (OpenSSH ssh-keygen -Y verify / git verify-commit):
+#   <principal> namespaces="git" <ssh-key-type> <base64-pubkey>
+#
+# Maintain strictly fail-closed: gen_charts.aln --verify-git-history refuses any commit
+# appending an integrity_repair event unless git verify-commit succeeds against a pinned
+# maintainer key listed in this file.

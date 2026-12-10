@@ -9,7 +9,8 @@
   (import str :as s)
   (export jn jt jf m-of m-put v-rep-str v-rep-int v-rep-f64 v-rep-bool v-seq-int v-alt-po
           jcs-hash-raw chain-ev write-text-hashed write-json-hashed write-f64-bin write-u32-bin
-          build-ampk-bin
+          build-ampk-bin build-ampk-bin-dup
+          mk-elf-manifest with-elf-engine mk-py-audit base-models-pins mk-verified-corpus
           base-dev base-model base-wl base-decode-reps base-warm-iv base-mem-tf
           base-decode-row base-memory-row base-ttft-row base-whisper-core base-whisper-fb-off
           base-whisper-row base-vision-row
@@ -114,15 +115,35 @@
       (strbuf-to-str sb)
       (u32-bin-loop (cdr xs) (strbuf-push-u32! sb (car xs)))))
 
-  ;; Build a minimal valid Appendix A.1/A.2/A.7 .ampk binary for exec_artifact_sha256 tests.
+  ;; Build a REAL Appendix A.1/A.2/A.7 .ampk binary (u32 count + (key, off, len) META tail table;
+  ;; keys 1..2 are UTF-8 model_name/chat_template, key 3 is u32 token-ID array) (BP-07).
   (def build-ampk-bin ((hdr-flags i64) (packer-id str) (xxh i64) (disp-name str) (chat-tmpl str)
                        (tok-bytes str) (opt-bytes str)) -> str
+    (build-ampk-core hdr-flags packer-id xxh disp-name chat-tmpl (bytes-u32 128001) tok-bytes opt-bytes nil))
+
+  ;; Build an .ampk binary with an optional duplicate section kind for negative testing (BP-07).
+  (def build-ampk-bin-dup ((hdr-flags i64) (packer-id str) (xxh i64) (disp-name str) (chat-tmpl str)
+                           (tok-id-bytes str) (tok-bytes str) (opt-bytes str) (dup-sec bool)) -> str
+    (build-ampk-core hdr-flags packer-id xxh disp-name chat-tmpl tok-id-bytes tok-bytes opt-bytes dup-sec))
+
+  ;; Core Appendix A.7 .ampk binary builder.
+  (def- build-ampk-core ((hdr-flags i64) (packer-id str) (xxh i64) (disp-name str) (chat-tmpl str)
+                         (tok-id-bytes str) (tok-bytes str) (opt-bytes str) (dup-sec bool)) -> str
     (let* ((pid (sub (cat packer-id "                        ") 0 24))
            (has-opt (fx> (len opt-bytes) 0))
-           (scnt (if has-opt 7 6))
-           ;; META fixed 512 bytes: u32 name_len at 496, u32 tmpl_len at 500, rest zero; followed by disp + token-ID tail
-           (mfix (cat (zero-str 496) (bytes-u32 (len disp-name)) (bytes-u32 (len chat-tmpl)) (zero-str 8)))
-           (meta (cat mfix disp-name chat-tmpl (bytes-u32 128001)))
+           (scnt (fx+ (if has-opt 7 6) (if dup-sec 1 0)))
+           ;; Real Appendix A.7 META tail: u32 count=3, 3*(key, off, len) = 4 + 36 = 40 bytes header, then payloads.
+           (off-k1 40)
+           (off-k2 (fx+ off-k1 (len disp-name)))
+           (off-k3 (fx+ off-k2 (len chat-tmpl)))
+           (tail (cat (bytes-u32 3)
+                      (bytes-u32 1) (bytes-u32 off-k1) (bytes-u32 (len disp-name))
+                      (bytes-u32 2) (bytes-u32 off-k2) (bytes-u32 (len chat-tmpl))
+                      (bytes-u32 3) (bytes-u32 off-k3) (bytes-u32 (len tok-id-bytes))
+                      disp-name chat-tmpl tok-id-bytes))
+           ;; Put non-zero numeric values at prefix offsets 496/500 to prove real A.7 parser ignores them as lengths!
+           (mfix (cat (zero-str 496) (bytes-u32 77777) (bytes-u32 88888) (zero-str 8)))
+           (meta (cat mfix tail))
            (tensors "TENSORS_DATA_0123")
            (plan "PLAN_DATA_012345")
            (mplan "MEMPLAN_DATA_012")
@@ -143,9 +164,142 @@
            (s4 (sec-desc 5 0 off4 (len mplan) 6))
            (s5 (sec-desc 6 0 off5 (len tok-bytes) 6))
            (s6 (sec-desc 3 0 off6 (len weights) 16))
-           (s7 (if has-opt (sec-desc 99 1 off7 (len opt-bytes) 6) (zero-str 32)))
-           (stbl (cat s1 s2 s3 s4 s5 s6 s7 (zero-str (fx* 9 32)))))
+           (s7 (cond (has-opt (sec-desc 99 1 off7 (len opt-bytes) 6))
+                     (dup-sec (sec-desc 2 0 off2 (len tensors) 6))
+                     (t (zero-str 32))))
+           (s8 (if (and has-opt dup-sec) (sec-desc 2 0 off2 (len tensors) 6) (zero-str 32)))
+           (stbl (cat s1 s2 s3 s4 s5 s6 s7 s8 (zero-str (fx* 8 32)))))
       (cat hdr stbl meta tensors plan mplan tok-bytes weights opt-bytes)))
+
+  ;; Build a canonical normalized ELF engine manifest for tag (its JCS sha256 equals hash-elf-engine-manifest).
+  (def mk-elf-manifest ((tag str)) -> (map str any)
+    (m-of (list (cons "elf_header" (m-of (list (cons "e_entry" tag) (cons "e_phoff" 64))))
+                (cons "phdrs" (vec "PT_LOAD:0x1000"))
+                (cons "sections" (m-of (list (cons ".text" tag))))
+                (cons "shaders" (vec)))))
+
+  ;; Attach a matching elf_engine_manifest and engine_sha256 for tag to row.
+  (def with-elf-engine ((row (map str any)) (tag str)) -> (map str any)
+    (let ((mf (mk-elf-manifest tag)))
+      (m-put row (list (cons "elf_engine_manifest" mf) (cons "engine_sha256" (jcs-hash-raw mf))))))
+
+  ;; Build a valid Section 4 Python engine audit record (0700 scratch, -I -S -B, non-empty pycache_prefix).
+  (def mk-py-audit () -> (map str any)
+    (m-of (list (cons "flag_I" (jt)) (cons "flag_S" (jt)) (cons "flag_B" (jt))
+                (cons "pycache_prefix" "/tmp/run_pycache_0700")
+                (cons "pycache_prefix_empty" (jt)) (cons "preflight_zero_pyc" (jt))
+                (cons "sys_path_closed" (jt)) (cons "fresh_empty_scratch_dir" (jt))
+                (cons "scratch_dir_mode" "0700") (cons "scratch_read_detected" (jf))
+                (cons "os_native_confined" (jt)) (cons "native_unmanifested_read" (jf))
+                (cons "manifest_paths" (vec "stdlib/encodings/utf_8.py" "venv/mlx_lm/generate.py"))
+                (cons "audit_events" (vec
+                  (m-of (list (cons "kind" "open_code") (cons "path" "stdlib/encodings/__pycache__/utf_8.pyc") (cons "exists" (jf))))
+                  (m-of (list (cons "kind" "open_code") (cons "path" "stdlib/encodings/utf_8.py") (cons "exists" (jt)))))))))
+
+  ;; Build complete valid models.json pin object for standard ampk-bench-v13 fixture rows (BP-04).
+  (def base-models-pins () -> (map str any)
+    (let* ((canon-rp (m-of (list (cons "seed" 0))))
+           (arm-pin (m-of (list (cons "canonical" canon-rp) (cons "best_allowlist" (vec "ubatch")))))
+           (wh-wl (m-of (list (cons "prompt_sha256" (jn)) (cons "continuation_sha256" (jn))
+                              (cons "audio_corpus_sha256" "whisp_aud") (cons "transcript_sha256" "whisp_tr")
+                              (cons "image_corpus_sha256" (jn)) (cons "preprocessing_id" (jn))
+                              (cons "mode" "fixed-continuation"))))
+           (vis-wl (m-of (list (cons "prompt_sha256" (jn)) (cons "continuation_sha256" (jn))
+                               (cons "audio_corpus_sha256" (jn)) (cons "transcript_sha256" (jn))
+                               (cons "image_corpus_sha256" "vis_img_sha")
+                               (cons "preprocessing_id" "siglip-bicubic-224-v1") (cons "mode" "n/a")))))
+      (m-of (list
+        (cons "schema_version" 1)
+        (cons "workload_pins"
+              (m-of (list (cons "model_src_sha1|128|free" (base-wl "free"))
+                          (cons "model_src_sha1|128|fixed-continuation" (base-wl "fixed-continuation"))
+                          (cons "whisper_src_sha1|128|fixed-continuation" wh-wl)
+                          (cons "model_src_sha1|128|n/a" vis-wl))))
+        (cons "kv_capacity_pins" (m-of (list (cons "model_src_sha1|128" 4096) (cons "whisper_src_sha1|128" 4096))))
+        (cons "comparator_runtime_params"
+              (m-of (list (cons "llama.cpp" arm-pin) (cons "mlx-lm" arm-pin) (cons "mlx-swift" arm-pin)
+                          (cons "executorch" arm-pin) (cons "whisper.cpp" arm-pin) (cons "mlx-whisper" arm-pin)
+                          (cons "mlx" arm-pin))))
+        (cons "whisper_audio_ctx_pin" 1500)
+        (cons "whisper_system_settings" (map))
+        (cons "sanity_nll_caps" (m-of (list (cons "model_src_sha1" 0.5))))
+        (cons "fp32_ref_pins" (m-of (list (cons "model_src_sha1|128|decode" "ref_dec_h1")
+                                          (cons "model_src_sha1|128|prefill" "ref_pre_h1"))))
+        (cons "control_pins" (map))
+        (cons "xnnpack_export_pins" (m-of (list (cons "model_src_sha1" "xnn_exp_sha"))))
+        (cons "xnnpack_control_pins"
+              (m-of (list (cons "default" (m-of (list (cons "runtime_params_sha256" (jcs-hash-raw canon-rp))
+                                                      (cons "threads" 4)))))))
+        (cons "exec_artifact_quant_pins" (m-of (list (cons "exec_art_sha1" "F16"))))
+        (cons "freshness_pins"
+              (m-of (list (cons "model_src_sha1" (m-of (list (cons "comparator_artifact_sha256" "art_sha1")))))))))))
+
+  ;; Build a compact self-consistent verified fixture corpus (status="verified", real fp32_references, valid corpus_sha256).
+  (def mk-verified-corpus ((m-exc i64) (p-per i64) (m-pre i64)) -> (map str any)
+    (let* ((ntot (fx* m-exc p-per))
+           (core (base-whisper-core))
+           (fbo (base-whisper-fb-off))
+           (uni (m-put core (list (cons "temperature_inc" 0) (cons "entropy_thold" 2.4) (cons "logprob_thold" -1))))
+           (wrefs (vec (vec "the" "signal" "passed" "clean")))
+           (pprompts (v-rep-str 4 "parity prompt"))
+           (fp-dec (m-of (list (cons "reference_sha256" "ref_dec_h1")
+                               (cons "fp32_mean_nll" 0.95)
+                               (cons "fp32_argmax" (v-rep-int ntot 1))
+                               (cons "fp32_near_tie_mask" (v-rep-bool ntot nil)))))
+           (fp-pre (m-of (list (cons "reference_sha256" "ref_pre_h1")
+                               (cons "fp32_mean_nll" 0.95)
+                               (cons "fp32_argmax" (v-rep-int m-pre 1))
+                               (cons "fp32_near_tie_mask" (v-rep-bool m-pre nil)))))
+           (lm-fm (m-of (list (cons "decode" (m-of (list (cons "delta_nll_max_ratio" 1.01) (cons "excerpt_max_ratio" 1.05)
+                                                         (cons "pos_max_nats" 4) (cons "top1_rational" (m-of (list (cons "num" 1) (cons "den" 100)))))))
+                              (cons "prefill" (m-of (list (cons "delta_nll_max_ratio" 1.015) (cons "prompt_max_nats" 2)
+                                                          (cons "top1_rational" (m-of (list (cons "num" 3) (cons "den" 200))))))))))
+           (lm-sys (m-of (list (cons "decode" (m-of (list (cons "delta_nll_max_ratio" 1.05) (cons "excerpt_max_ratio" 1.12)
+                                                          (cons "pos_max_nats" 6) (cons "top1_rational" (m-of (list (cons "num" 3) (cons "den" 100)))))))
+                               (cons "prefill" (m-of (list (cons "delta_nll_max_ratio" 1.06) (cons "prompt_max_nats" 4)
+                                                           (cons "top1_rational" (m-of (list (cons "num" 1) (cons "den" 25))))))))))
+           (lm-del (m-of (list (cons "decode" (m-of (list (cons "delta_nll_max_ratio" 1.02) (cons "excerpt_max_ratio" 1.05)
+                                                          (cons "pos_max_nats" 4) (cons "top1_rational" (m-of (list (cons "num" 1) (cons "den" 100)))))))
+                               (cons "prefill" (m-of (list (cons "delta_nll_max_ratio" 1.02) (cons "prompt_max_nats" 2)
+                                                           (cons "top1_rational" (m-of (list (cons "num" 1) (cons "den" 100))))))))))
+           (wh (m-of (list (cons "utterance_count" 1)
+                           (cons "whisper_ref_tokens" wrefs)
+                           (cons "whisper_ref_tokens_sha256" (jcs-hash-raw wrefs))
+                           (cons "whisper_gate_core_settings" core)
+                           (cons "whisper_gate_core_settings_id" (jcs-hash-raw core))
+                           (cons "whisper_gate_fallback_off_defaults" fbo)
+                           (cons "whisper_gate_fallback_off_settings_id" (jcs-hash-raw uni))
+                           (cons "whisper_norm_id" "whisper-nfkd-ascii-v1")
+                           (cons "whisper_ref_max_edits" 80)
+                           (cons "natural_stop_audio_corpus_sha256" "ns_aud_sha1")
+                           (cons "natural_stop_transcript_sha256" (jcs-hash-raw wrefs))
+                           (cons "comparator_sanity_wer_rational" (m-of (list (cons "num" 1) (cons "den" 10))))
+                           (cons "format_matched_wer_rational" (m-of (list (cons "num" 1) (cons "den" 200))))
+                           (cons "system_wer_rational" (m-of (list (cons "num" 1) (cons "den" 100)))))))
+           (vi (m-of (list (cons "expected_dim" 768) (cons "image_count" 100)
+                           (cons "fp32_vision_ref_sha256" "vis_ref_h1")
+                           (cons "image_corpus_sha256" "vis_img_sha")
+                           (cons "preprocessing_id" "siglip-bicubic-224-v1")
+                           (cons "comparator_mean_min" 0.95) (cons "comparator_min_min" 0.9)
+                           (cons "q8_0_mean_min" 0.999) (cons "q8_0_min_min" 0.99)
+                           (cons "f16_mean_min" 0.9999) (cons "f16_min_min" 0.999))))
+           (body (m-of (list (cons "schema" "ampk-corpus-v1") (cons "corpus_id" "ml_mobile_gate_v1")
+                             (cons "status" "verified")
+                             (cons "decode_excerpt_count" m-exc)
+                             (cons "decode_positions_per_excerpt" p-per)
+                             (cons "decode_scored_positions" ntot)
+                             (cons "decode_excerpts" (v-rep-str m-exc "excerpt"))
+                             (cons "prefill_prompt_count" m-pre)
+                             (cons "prefill_prompts" (v-rep-str m-pre "prompt"))
+                             (cons "parity_prompt_count" 4)
+                             (cons "parity_prompts" pprompts)
+                             (cons "parity_prompts_sha256" (jcs-hash-raw pprompts))
+                             (cons "fp32_ref_index" (m-of (list (cons "model_src_sha1|128|decode" "ref_dec_h1")
+                                                                (cons "model_src_sha1|128|prefill" "ref_pre_h1"))))
+                             (cons "fp32_references" (m-of (list (cons "ref_dec_h1" fp-dec) (cons "ref_pre_h1" fp-pre))))
+                             (cons "llm_margins" (m-of (list (cons "format_matched" lm-fm) (cons "system" lm-sys) (cons "delegate" lm-del))))
+                             (cons "whisper" wh) (cons "vision" vi)))))
+      (put body "corpus_sha256" (jcs-hash-raw body))))
 
   ;; Encode one 32-byte AMPK section descriptor.
   (def- sec-desc ((kind i64) (flags i64) (off i64) (sz i64) (al i64)) -> str
@@ -245,15 +399,18 @@
       (m-of (list (cons "memory" (m-of (list (cons "whole" whole) (cons "post_open" po) (cons "post_first_pass" pfp))))
                   (cons "paging_measured" (jt))))))
 
-  ;; Build a complete valid ampk-bench-v13 decode row.
+  ;; Build a complete valid ampk-bench-v13 decode row (with real ELF manifest / Python audit).
   (def base-decode-row ((rid str) (arm str) (cfg str) (os str) (bk str) (wm str) (repack str)
                         (r i64) (win-ns i64) (disp-ns i64)) -> (map str any)
     (let* ((rp (m-of (list (cons "seed" 0))))
            (rpsha (jcs-hash-raw rp))
            (fb (and (equal wm "map") (not (equal repack "on"))))
            (vz (not (or (equal wm "map") fb)))
-           (iv (base-warm-iv os r)))
-      (m-of (list
+           (iv (base-warm-iv os r))
+           (elf-mf (mk-elf-manifest (cat "eng_" arm)))
+           (eng-sha (jcs-hash-raw elf-mf))
+           (is-py (or (equal arm "mlx-lm") (equal arm "mlx-whisper")))
+           (r0 (m-of (list
         (cons "row_id" rid) (cons "metric_family" "decode") (cons "arm" arm) (cons "kind" "native")
         (cons "session_id" "s1") (cons "status" "measured") (cons "config" cfg)
         (cons "comparison_class" "format-matched") (cons "matched_to_row_id" (jn))
@@ -263,7 +420,8 @@
         (cons "model" (base-model "model_src_sha1"))
         (cons "workload" (base-wl "free"))
         (cons "version" "v1") (cons "build_flags" "-O2")
-        (cons "engine_sha256" (cat "eng_" arm)) (cons "engine_manifest_verified" (jt))
+        (cons "engine_sha256" eng-sha) (cons "engine_manifest_verified" (jt))
+        (cons "elf_engine_manifest" elf-mf)
         (cons "artifact_sha256" "art_sha1") (cons "exec_artifact_sha256" "exec_art_sha1")
         (cons "source_artifact_sha256" "src_art_sha1")
         (cons "runtime_params" rp) (cons "runtime_params_sha256" rpsha)
@@ -297,6 +455,7 @@
         (cons "prefill_ns" (v-rep-str r "10000000"))
         (cons "ttft_warm_ms" (v-rep-int r 10))
         (cons "whisper" (jn)) (cons "vision" (jn))))))
+      (if is-py (put r0 "python_engine_audit" (mk-py-audit)) r0)))
 
   ;; Build a complete valid dedicated memory peak row (charged_peak or rss_peak).
   (def base-memory-row ((rid str) (arm str) (cfg str) (os str) (bk str) (wm str) (repack str)
@@ -437,7 +596,8 @@
                            (cons "audio_corpus_sha256" "whisp_aud") (cons "transcript_sha256" "whisp_tr")
                            (cons "image_corpus_sha256" (jn)) (cons "preprocessing_id" (jn))
                            (cons "mode" "fixed-continuation")))))
-      (m-put base (list (cons "metric_family" "whisper") (cons "workload" wl) (cons "whisper" wh)
+      (m-put base (list (cons "metric_family" "whisper") (cons "model" (base-model "whisper_src_sha1"))
+                        (cons "workload" wl) (cons "whisper" wh)
                         (cons "timed_faults" (m-of (list (cons "whisper_encode" iv) (cons "whisper_decode" iv)
                                                          (cons "paging_measured" (jt)))))))))
 
