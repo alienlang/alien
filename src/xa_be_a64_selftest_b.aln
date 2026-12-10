@@ -796,7 +796,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok

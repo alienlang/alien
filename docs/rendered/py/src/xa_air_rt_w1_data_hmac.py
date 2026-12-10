@@ -215,12 +215,13 @@ def xa_air_rt_w1d_hmac_init_raw_routine():
                         ],
                         [
                             sym("progn"),
-                            [sym("call-void"), "rt_w1d_sha256_block_scalar", sym("op"), [sym("ptr->i64"), sym("scratch")]],
+                            [sym("call-void"), "rt_w1d_sha256_blocks_scalar", sym("op"), [sym("ptr->i64"), sym("scratch")], 1],
                             [
                                 sym("call-void"),
-                                "rt_w1d_sha256_block_scalar",
+                                "rt_w1d_sha256_blocks_scalar",
                                 [sym("ptr+"), sym("op"), 32],
-                                [sym("+"), [sym("ptr->i64"), sym("scratch")], 64]
+                                [sym("+"), [sym("ptr->i64"), sym("scratch")], 64],
+                                1
                             ]
                         ]
                     ]
@@ -378,22 +379,10 @@ def xa_air_rt_w1d_hmac_mac_raw_routine():
                         [
                             sym("if"),
                             [sym("!="), sym("shani"), 0],
-                            [
-                                sym("progn"),
-                                [sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
-                                [sym("set!"), sym("pos"), [sym("shl"), sym("nblks"), 6]]
-                            ],
-                            [
-                                sym("let"),
-                                [[sym("end_p"), sym("i64"), [sym("shl"), sym("nblks"), 6]]],
-                                [
-                                    sym("while"),
-                                    [sym("<"), sym("pos"), sym("end_p")],
-                                    [sym("call-void"), "rt_w1d_sha256_block_scalar", sym("scratch"), [sym("+"), sym("mp"), sym("pos")]],
-                                    [sym("set!"), sym("pos"), [sym("+"), sym("pos"), 64]]
-                                ]
-                            ]
-                        ]
+                            [sym("call-void"), "rt_sha256_blocks_shani", sym("scratch"), sym("mp"), sym("nblks")],
+                            [sym("call-void"), "rt_w1d_sha256_blocks_scalar", sym("scratch"), sym("mp"), sym("nblks")]
+                        ],
+                        [sym("set!"), sym("pos"), [sym("shl"), sym("nblks"), 6]]
                     ]
                 ],
                 [
@@ -451,19 +440,11 @@ def xa_air_rt_w1d_hmac_mac_raw_routine():
                                     2
                                 ],
                                 [
-                                    sym("progn"),
-                                    [
-                                        sym("call-void"),
-                                        "rt_w1d_sha256_block_scalar",
-                                        sym("scratch"),
-                                        [sym("+"), [sym("ptr->i64"), sym("scratch")], 32]
-                                    ],
-                                    [
-                                        sym("call-void"),
-                                        "rt_w1d_sha256_block_scalar",
-                                        sym("scratch"),
-                                        [sym("+"), [sym("ptr->i64"), sym("scratch")], 96]
-                                    ]
+                                    sym("call-void"),
+                                    "rt_w1d_sha256_blocks_scalar",
+                                    sym("scratch"),
+                                    [sym("+"), [sym("ptr->i64"), sym("scratch")], 32],
+                                    2
                                 ]
                             ]
                         ],
@@ -512,9 +493,10 @@ def xa_air_rt_w1d_hmac_mac_raw_routine():
                                 ],
                                 [
                                     sym("call-void"),
-                                    "rt_w1d_sha256_block_scalar",
+                                    "rt_w1d_sha256_blocks_scalar",
                                     sym("scratch"),
-                                    [sym("+"), [sym("ptr->i64"), sym("scratch")], 32]
+                                    [sym("+"), [sym("ptr->i64"), sym("scratch")], 32],
+                                    1
                                 ]
                             ]
                         ]
@@ -620,9 +602,10 @@ def xa_air_rt_w1d_hmac_mac_raw_routine():
                     ],
                     [
                         sym("call-void"),
-                        "rt_w1d_sha256_block_scalar",
+                        "rt_w1d_sha256_blocks_scalar",
                         sym("scratch"),
-                        [sym("+"), [sym("ptr->i64"), sym("scratch")], 32]
+                        [sym("+"), [sym("ptr->i64"), sym("scratch")], 32],
+                        1
                     ]
                 ],
                 [

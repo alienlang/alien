@@ -2130,7 +2130,7 @@ xa_air_rt_w1d_crypto_part_01() ->
                 'if',
                 ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0], 0],
                 [tailcall, "rt_sha256_blocks_shani", st, blk, 1],
-                [tailcall, "rt_w1d_sha256_block_scalar", st, blk]
+                [tailcall, "rt_w1d_sha256_blocks_scalar", st, blk, 1]
             ]
         ],
         [
@@ -2186,14 +2186,10 @@ xa_air_rt_w1d_crypto_part_01() ->
                                 [
                                     'if',
                                     ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_sha_ni"]], 0], 0],
-                                    [progn, ['call-void', "rt_sha256_blocks_shani", st, ['+', buf, pos], rem_b], ['set!', pos, end_p]],
-                                    [
-                                        while,
-                                        ['<', pos, end_p],
-                                        ['call-void', "rt_w1d_sha256_block_scalar", st, ['+', buf, pos]],
-                                        ['set!', pos, ['+', pos, 64]]
-                                    ]
-                                ]
+                                    ['call-void', "rt_sha256_blocks_shani", st, ['+', buf, pos], rem_b],
+                                    ['call-void', "rt_w1d_sha256_blocks_scalar", st, ['+', buf, pos], rem_b]
+                                ],
+                                ['set!', pos, end_p]
                             ]
                         ]
                     ]
@@ -2288,18 +2284,10 @@ xa_air_rt_w1d_crypto_part_02() ->
                         [
                             'if',
                             ['!=', shani, 0],
-                            [progn, ['call-void', "rt_sha256_blocks_shani", st, msg_ptr, nblks], ['set!', pos, [shl, nblks, 6]]],
-                            [
-                                'let',
-                                [[end_p, i64, [shl, nblks, 6]]],
-                                [
-                                    while,
-                                    ['<', pos, end_p],
-                                    ['call-void', "rt_w1d_sha256_block_scalar", st, ['+', msg_ptr, pos]],
-                                    ['set!', pos, ['+', pos, 64]]
-                                ]
-                            ]
-                        ]
+                            ['call-void', "rt_sha256_blocks_shani", st, msg_ptr, nblks],
+                            ['call-void', "rt_w1d_sha256_blocks_scalar", st, msg_ptr, nblks]
+                        ],
+                        ['set!', pos, [shl, nblks, 6]]
                     ]
                 ],
                 [
@@ -2323,7 +2311,7 @@ xa_air_rt_w1d_crypto_part_02() ->
                                 'if',
                                 ['!=', shani, 0],
                                 ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', blk], 1],
-                                ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', blk]]
+                                ['call-void', "rt_w1d_sha256_blocks_scalar", st, ['ptr->i64', blk], 1]
                             ],
                             [store, i64, blk, 0, 0],
                             [store, i64, blk, 8, 0],
@@ -2345,7 +2333,7 @@ xa_air_rt_w1d_crypto_part_02() ->
                         'if',
                         ['!=', shani, 0],
                         ['call-void', "rt_sha256_blocks_shani", st, ['ptr->i64', blk], 1],
-                        ['call-void', "rt_w1d_sha256_block_scalar", st, ['ptr->i64', blk]]
+                        ['call-void', "rt_w1d_sha256_blocks_scalar", st, ['ptr->i64', blk], 1]
                     ]
                 ],
                 [
@@ -2573,11 +2561,7 @@ xa_air_rt_w1d_hmac_sha256_raw_piece_2() ->
                     'if',
                     ['!=', shani, 0],
                     ['call-void', "rt_sha256_blocks_shani", scratch, ['+', ['ptr->i64', scratch], 32], 2],
-                    [
-                        progn,
-                        ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', ['ptr->i64', scratch], 32]],
-                        ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', ['ptr->i64', scratch], 96]]
-                    ]
+                    ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, ['+', ['ptr->i64', scratch], 32], 2]
                 ]
             ],
             [
@@ -2586,7 +2570,7 @@ xa_air_rt_w1d_hmac_sha256_raw_piece_2() ->
                     'if',
                     ['!=', shani, 0],
                     ['call-void', "rt_sha256_blocks_shani", scratch, ['+', ['ptr->i64', scratch], 32], 1],
-                    ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', ['ptr->i64', scratch], 32]]
+                    ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, ['+', ['ptr->i64', scratch], 32], 1]
                 ],
                 [
                     'let',
@@ -2600,18 +2584,10 @@ xa_air_rt_w1d_hmac_sha256_raw_piece_2() ->
                             [
                                 'if',
                                 ['!=', shani, 0],
-                                [progn, ['call-void', "rt_sha256_blocks_shani", scratch, mp, nblks], ['set!', pos, [shl, nblks, 6]]],
-                                [
-                                    'let',
-                                    [[end_p, i64, [shl, nblks, 6]]],
-                                    [
-                                        while,
-                                        ['<', pos, end_p],
-                                        ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', mp, pos]],
-                                        ['set!', pos, ['+', pos, 64]]
-                                    ]
-                                ]
-                            ]
+                                ['call-void', "rt_sha256_blocks_shani", scratch, mp, nblks],
+                                ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, mp, nblks]
+                            ],
+                            ['set!', pos, [shl, nblks, 6]]
                         ]
                     ],
                     [
@@ -2640,7 +2616,7 @@ xa_air_rt_w1d_hmac_sha256_raw_piece_2() ->
                                     'if',
                                     ['!=', shani, 0],
                                     ['call-void', "rt_sha256_blocks_shani", scratch, ['+', ['ptr->i64', scratch], 96], 1],
-                                    ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', ['ptr->i64', scratch], 96]]
+                                    ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, ['+', ['ptr->i64', scratch], 96], 1]
                                 ],
                                 [store, i64, mblk, 0, 0],
                                 [store, i64, mblk, 8, 0],
@@ -2662,7 +2638,7 @@ xa_air_rt_w1d_hmac_sha256_raw_piece_2() ->
                             'if',
                             ['!=', shani, 0],
                             ['call-void', "rt_sha256_blocks_shani", scratch, ['+', ['ptr->i64', scratch], 96], 1],
-                            ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', ['ptr->i64', scratch], 96]]
+                            ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, ['+', ['ptr->i64', scratch], 96], 1]
                         ]
                     ]
                 ]
@@ -2691,11 +2667,7 @@ xa_air_rt_w1d_hmac_sha256_raw_piece_2() ->
             'if',
             ['!=', shani, 0],
             ['call-void', "rt_sha256_blocks_shani", scratch, ['+', ['ptr->i64', scratch], 160], 2],
-            [
-                progn,
-                ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', ['ptr->i64', scratch], 160]],
-                ['call-void', "rt_w1d_sha256_block_scalar", scratch, ['+', ['ptr->i64', scratch], 224]]
-            ]
+            ['call-void', "rt_w1d_sha256_blocks_scalar", scratch, ['+', ['ptr->i64', scratch], 160], 2]
         ],
         [
             'let',

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2799,7 +2799,7 @@ def xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_
 # need the general conversion unless we can prove their range, not just their tag.
 def xa_be_a64_leaf_sig_ok_p(params, ret_ty, n):
     if (params is None):
-        return xa_be_a64_in_list_p(ret_ty, ["i64", "bool", "void"])
+        return xa_be_a64_in_list_p(ret_ty, ["i64", "int", "bool", "void"])
     else:
         fty = xa_be_x64_param_fty(head(params))
         return (
@@ -2877,27 +2877,27 @@ def xa_be_a64_leaf_labels(xs, i, lm, spellings):
     else:
         return xa_be_a64_leaf_labels(tail(xs), al_wrap((i + 1)), lm, spellings)
 
-# Map A64 condition codes to the NZCV bits they can observe (bits 19..16).
+# Map A64 condition codes to the NZCV bits they can observe (bits 23..20).
 # Treat unsupported conditions as proof failures, not as flag-preserving ops.
 def xa_be_a64_leaf_cc_mask(cc):
     if (al_equal(cc, "eq") or al_equal(cc, "ne")):
-        return 262144
+        return 4194304
     elif al_truthy(xa_be_a64_in_list_p(cc, ["cs", "hs", "cc", "lo"])):
-        return 131072
+        return 2097152
     elif (al_equal(cc, "mi") or al_equal(cc, "pl")):
-        return 524288
+        return 8388608
     elif (al_equal(cc, "vs") or al_equal(cc, "vc")):
-        return 65536
+        return 1048576
     elif (al_equal(cc, "hi") or al_equal(cc, "ls")):
-        return 393216
+        return 6291456
     elif (al_equal(cc, "ge") or al_equal(cc, "lt")):
-        return 589824
+        return 9437184
     elif (al_equal(cc, "gt") or al_equal(cc, "le")):
-        return 851968
+        return 13631488
     else:
         return -1
 
-# Prove a read uses an initialized x0..x15, or the zero register only in an
+# Prove a read uses an initialized x0..x17, or the zero register only in an
 # encoding field that cannot denote SP. A64 position 31 is not uniformly XZR.
 def xa_be_a64_leaf_read_p(r, defs, zr_p):
     return al_or(
@@ -2906,7 +2906,7 @@ def xa_be_a64_leaf_read_p(r, defs, zr_p):
             numberp(r) and
             (
                 al_bool((r >= 0)) and
-                (al_bool((r <= 15)) and al_bool((not al_num_eq((defs & al_wrap((1 << (r & 63)))), 0))))
+                (al_bool((r <= 17)) and al_bool((not al_num_eq((defs & al_wrap((1 << (r & 63)))), 0))))
             )
         )
     )
@@ -2929,7 +2929,7 @@ def xa_be_a64_leaf_transfer(ins, defs, arity, reads, zr_p, write_p, cc_pos, flag
     dst = nth(1, ins)
     cc = (xa_be_a64_leaf_cc_mask(nth(cc_pos, ins)) if al_truthy(cc_pos) else 0)
     if (al_num_eq(xa_list_len(ins), arity) and
-        ((not al_truthy(write_p)) or (numberp(dst) and (dst >= 0) and (dst <= 15))) and
+        ((not al_truthy(write_p)) or (numberp(dst) and (dst >= 0) and (dst <= 17))) and
         (cc >= 0) and
         al_num_eq((cc & defs), cc) and
         al_truthy(xa_be_a64_leaf_reads_p(ins, reads, defs, zr_p))):
@@ -2938,7 +2938,7 @@ def xa_be_a64_leaf_transfer(ins, defs, arity, reads, zr_p, write_p, cc_pos, flag
         return sym("fail")
 
 # MIR allowlist, with explicit architectural read/write fields. No framing,
-# SP, IP0/IP1, platform register, TC, memory (except rt_val_t), FP, call,
+# SP, platform register x18, TC, memory (except rt_val_t), FP, call,
 # indirect control flow, division, or syscall may reach the clone.
 def xa_be_a64_leaf_mins(ins, defs):
     __xar_case_k = head(ins)
@@ -2971,17 +2971,17 @@ def xa_be_a64_leaf_mins(ins, defs):
     elif al_equal(__xar_case_k, sym("add-r-lsl")) or al_equal(__xar_case_k, sym("add-r-lsr")) or al_equal(__xar_case_k, sym("add-r-asr")) or al_equal(__xar_case_k, sym("sub-r-lsl")) or al_equal(__xar_case_k, sym("sub-r-lsr")) or al_equal(__xar_case_k, sym("sub-r-asr")) or al_equal(__xar_case_k, sym("and-r-lsl")) or al_equal(__xar_case_k, sym("and-r-lsr")) or al_equal(__xar_case_k, sym("and-r-asr")) or al_equal(__xar_case_k, sym("orr-r-lsl")) or al_equal(__xar_case_k, sym("orr-r-lsr")) or al_equal(__xar_case_k, sym("orr-r-asr")) or al_equal(__xar_case_k, sym("eor-r-lsl")) or al_equal(__xar_case_k, sym("eor-r-lsr")) or al_equal(__xar_case_k, sym("eor-r-asr")):
         return xa_be_a64_leaf_transfer(ins, defs, 5, [2, 3], True, True, None, 0)
     elif al_equal(__xar_case_k, sym("adds-r")) or al_equal(__xar_case_k, sym("subs-r")):
-        return xa_be_a64_leaf_transfer(ins, defs, 4, [2, 3], True, True, None, 983040)
+        return xa_be_a64_leaf_transfer(ins, defs, 4, [2, 3], True, True, None, 15728640)
     elif al_equal(__xar_case_k, sym("adds-i")) or al_equal(__xar_case_k, sym("subs-i")) or al_equal(__xar_case_k, sym("adds-i12")) or al_equal(__xar_case_k, sym("subs-i12")):
-        return xa_be_a64_leaf_transfer(ins, defs, 4, [2], None, True, None, 983040)
+        return xa_be_a64_leaf_transfer(ins, defs, 4, [2], None, True, None, 15728640)
     elif al_equal(__xar_case_k, sym("cmp-i")) or al_equal(__xar_case_k, sym("cmn-i")) or al_equal(__xar_case_k, sym("cmp-i12")) or al_equal(__xar_case_k, sym("cmn-i12")) or al_equal(__xar_case_k, sym("tst-bm")) or al_equal(__xar_case_k, sym("tst-bm0")):
-        return xa_be_a64_leaf_transfer(ins, defs, (4 if al_truthy(xa_be_a64_in_list_p(head(ins), [sym("tst-bm"), sym("tst-bm0")])) else 3), [1], None, None, None, 983040)
+        return xa_be_a64_leaf_transfer(ins, defs, (4 if al_truthy(xa_be_a64_in_list_p(head(ins), [sym("tst-bm"), sym("tst-bm0")])) else 3), [1], None, None, None, 15728640)
     elif al_equal(__xar_case_k, sym("cmp-r")) or al_equal(__xar_case_k, sym("cmp-r-asr63")) or al_equal(__xar_case_k, sym("tst-r")):
-        return xa_be_a64_leaf_transfer(ins, defs, 3, [1, 2], True, None, None, 983040)
+        return xa_be_a64_leaf_transfer(ins, defs, 3, [1, 2], True, None, None, 15728640)
     elif al_equal(__xar_case_k, sym("cmp-r-lsl")) or al_equal(__xar_case_k, sym("cmp-r-lsr")) or al_equal(__xar_case_k, sym("cmp-r-asr")) or al_equal(__xar_case_k, sym("tst-r-lsl")) or al_equal(__xar_case_k, sym("tst-r-lsr")) or al_equal(__xar_case_k, sym("tst-r-asr")):
-        return xa_be_a64_leaf_transfer(ins, defs, 4, [1, 2], True, None, None, 983040)
+        return xa_be_a64_leaf_transfer(ins, defs, 4, [1, 2], True, None, None, 15728640)
     elif al_equal(__xar_case_k, sym("ccmp-i")):
-        return xa_be_a64_leaf_transfer(ins, defs, 5, [1], True, None, 4, 983040)
+        return xa_be_a64_leaf_transfer(ins, defs, 5, [1], True, None, 4, 15728640)
     elif al_equal(__xar_case_k, sym("csel")) or al_equal(__xar_case_k, sym("csinc")) or al_equal(__xar_case_k, sym("csinv")) or al_equal(__xar_case_k, sym("csneg")):
         return xa_be_a64_leaf_transfer(ins, defs, 5, [2, 3], True, True, 4, 0)
     elif al_equal(__xar_case_k, sym("cset")):
@@ -3080,7 +3080,7 @@ def xa_be_a64_leaf_emit(code, i, labels, seen, pfx, ret_ty, acc):
             acc
         ) if (not (pos is None)) else (cons(
             ins,
-            (cons([sym("sbfm"), 0, 0, 3, 63], acc) if al_equal(ret_ty, "i64") else (cons([sym("cset"), 0, "ne"], cons([sym("cmp-i"), 0, 7], acc)) if al_equal(ret_ty, "bool") else acc))
+            (cons([sym("sbfm"), 0, 0, 3, 63], acc) if (al_equal(ret_ty, "i64") or al_equal(ret_ty, "int")) else (cons([sym("cset"), 0, "ne"], cons([sym("cmp-i"), 0, 7], acc)) if al_equal(ret_ty, "bool") else acc))
         ) if al_eq(op, sym("ret")) else cons(ins, acc)))))))
         return xa_be_a64_leaf_emit(code, al_wrap((i + 1)), labels, seen, pfx, ret_ty, a)
 
@@ -3094,10 +3094,29 @@ def xa_be_a64_leaf_strip_mv(xs, acc):
     else:
         return xa_be_a64_leaf_strip_mv(tail(xs), cons(head(xs), acc))
 
+# Drop zero-byte `-g` DWARF statement/marker labels (`xdbg_*`) before cloning so
+# `-g` and non-`-g` builds produce byte-identical leaf clones (any branch to a
+# stripped label fails closed in `xa-be-a64-leaf-mir-ok-p`).
+def xa_be_a64_leaf_strip_dbg(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif (pairp(head(xs)) and
+        al_eq(head(head(xs)), sym("lbl")) and
+        stringp(nth(1, head(xs))) and
+        al_truthy(xa_dw_prefix_p(nth(1, head(xs)), "xdbg_"))):
+        return xa_be_a64_leaf_strip_dbg(tail(xs), acc)
+    else:
+        return xa_be_a64_leaf_strip_dbg(tail(xs), cons(head(xs), acc))
+
 # Verify and clone the compiled body or decline without changing the export.
 def xa_be_a64_leaf_clone(ir, flbl, c_sym, fixr, nargs, ret_ty):
-    if (al_equal(head(ir), [sym("lbl"), flbl]) and (xa_list_len(ir) <= 2048)):
-        body = xa_be_a64_leaf_strip_head(xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(tail(ir)), None), fixr, None)
+    rest = (
+        xa_be_a64_leaf_strip_dbg(tail(ir), None)
+        if (pairp(ir) and al_equal(head(ir), [sym("lbl"), flbl]))
+        else sym("fail")
+    )
+    if ((not al_eq(rest, sym("fail"))) and (xa_list_len(rest) <= 2048)):
+        body = xa_be_a64_leaf_strip_head(xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(rest), None), fixr, None)
         labels = xa_be_a64_leaf_labels(body, 0, {}, map_put({}, str(flbl), True))
         code = xa_air_list_to_vec(body)
         seen = (
@@ -3202,7 +3221,7 @@ def xa_be_a64_leaf_tramp(d, flbl, idx, general):
     hit = (None if (idx is None) else idx.get(flbl))
     c_sym = xa_ffi_exp_c_sym(d)
     ps = xa_ffi_exp_params(d)
-    rt = xa_ffi_exp_ret(d)
+    rt = str(xa_ffi_exp_ret(d))
     clone = (
         xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt)
         if (pairp(hit) and
@@ -3291,6 +3310,12 @@ def xa_be_a64_leaf_selftest():
         [sym("zr-select"), True, [[sym("cmp-i"), 0, 0], [sym("csel"), 0, 1, 31, "ne"], [sym("ret")]]],
         [sym("stack-scratch-read"), None, [[sym("mov-rr"), 0, 16], [sym("ret")]]],
         [sym("ip1-read"), None, [[sym("mov-rr"), 0, 17], [sym("ret")]]],
+        [
+            sym("ip0-defined"),
+            True,
+            [[sym("adr-ldr-x"), 16, "rt_val_t"], [sym("mov-rr"), 0, 16], [sym("ret")]]
+        ],
+        [sym("ip1-defined"), True, [[sym("movz"), 17, 8, 0], [sym("add-r"), 0, 0, 17], [sym("ret")]]],
         [sym("caller-scratch-read"), None, [[sym("mov-rr"), 0, 9], [sym("ret")]]],
         [sym("partial-write"), None, [[sym("movk"), 2, 12, 0], [sym("mov-rr"), 0, 2], [sym("ret")]]],
         [
@@ -3458,6 +3483,29 @@ def xa_be_a64_leaf_selftest():
                 [sym("lbl"), 91],
                 [sym("brk"), 0]
             ]
+        ],
+        [
+            sym("dbg-labels-transparent"),
+            True,
+            [
+                [sym("lbl"), "f"],
+                [sym("lbl"), "xdbg_f_0"],
+                [sym("ldr-x"), 16, 28, 504],
+                [sym("cmp-sp"), 31, 16],
+                [sym("bcond"), "ls", "rt_sb_stack_err"],
+                [sym("lbl"), "xdbg_f_1"],
+                [sym("tst-bm"), 0, 0, 2],
+                [sym("bcond"), "ne", 91],
+                [sym("add-i"), 0, 0, 8],
+                [sym("ret")],
+                [sym("lbl"), 91],
+                [sym("brk"), 0]
+            ]
+        ],
+        [
+            sym("dbg-branch-fails"),
+            None,
+            [[sym("lbl"), "f"], [sym("lbl"), "xdbg_f_0"], [sym("b"), "xdbg_f_0"]]
         ]
     ], 0)
     ip = [cons("x", "i64")]

@@ -1388,6 +1388,7 @@ func xaBeA64Selftest() -> Any? {
         xaBeA64Cmp0TstSelftest() != nil &&
         xaBeA64ShcmpReuseSelftest() != nil &&
         xaBeA64R12Selftest() != nil &&
+        stringp(xaBeA64LeafSelftest()) &&
         badChk.0 == nil &&
         badBig.0 == nil &&
         badStl.0 == nil &&
