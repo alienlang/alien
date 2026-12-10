@@ -2934,7 +2934,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_cons("rt_gc_run", rest);
   } else if (al_equal(key, "rt_b_xa_try")) {
     return al_cons("rt_intern_buf", al_cons("rt_b_vec", al_cons("rt_arena_unwind_to", al_cons("rt_err_catch_depth", al_cons("rt_fatal_str", al_cons("rt_call_clo", rest))))));
-  } else if (al_equal(key, "rt_unwind_return")) {
+  } else if (al_equal(key, "rt_unwind_return") || al_equal(key, "rt_bad_ret")) {
     return al_cons("rt_err_catch_depth", al_cons("rt_arena_unwind_to", al_cons("rt_fatal_str", rest)));
   } else if (al_equal(key, "rt_catch_barrier")) {
     return al_cons("rt_err_catch_depth", al_cons("rt_arena_unwind_to", al_cons("rt_fatal_str", rest)));

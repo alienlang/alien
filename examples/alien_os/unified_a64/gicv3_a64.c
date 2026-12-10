@@ -8,14 +8,42 @@
 static int32_t g_intid_owner_slot[96];
 static uint32_t g_gic_ready = 0U;
 
+#ifdef A64_HOST_TEST
+static uint8_t g_host_gicd_buf[A64_GICD_MMIO_LEN];
+static uint8_t g_host_gicr_buf[A64_GICR_STRIDE];
+
+static uint8_t *a64_gicd_ptr(void) {
+  return g_host_gicd_buf;
+}
+
+static uint8_t *a64_gicr_ptr(void) {
+  return g_host_gicr_buf;
+}
+
+static uint64_t a64_gicr_len(void) {
+  return (uint64_t)sizeof(g_host_gicr_buf);
+}
+#else
+static uint8_t *a64_gicd_ptr(void) {
+  return (uint8_t *)(uintptr_t)A64_PA_TO_KVA(A64_GICD_BASE);
+}
+
+static uint8_t *a64_gicr_ptr(void) {
+  return (uint8_t *)(uintptr_t)A64_PA_TO_KVA(A64_GICR_BASE);
+}
+
+static uint64_t a64_gicr_len(void) {
+  return A64_GICR_REGION_LEN;
+}
+#endif
+
 /* Dynamically binds a discovered VirtIO-MMIO SPI INTID (32..95) to owner_slot and enables it in GICD.
  * Fails closed (-1) if GICv3 is not ready or hal_a64_gic_spi_enable fails, without updating ownership. */
 int a64_gicv3_bind_spi(uint32_t intid, int32_t owner_slot) {
   if (!g_gic_ready || intid < 32U || intid >= 96U) {
     return -1;
   }
-  if (hal_a64_gic_spi_enable((uint8_t *)(uintptr_t)A64_GICD_BASE,
-                             A64_GICD_MMIO_LEN, (int64_t)intid) != 0LL) {
+  if (hal_a64_gic_spi_enable(a64_gicd_ptr(), A64_GICD_MMIO_LEN, (int64_t)intid) != 0LL) {
     return -1;
   }
   g_intid_owner_slot[intid] = owner_slot;
@@ -29,13 +57,11 @@ int a64_gicv3_init(void) {
   for (uint32_t i = 0; i < 96U; i++) {
     g_intid_owner_slot[i] = A64_OWNER_NONE;
   }
-  if (hal_a64_gic_dist_enable((uint8_t *)(uintptr_t)A64_GICD_BASE,
-                              A64_GICD_MMIO_LEN) != 0LL) {
+  if (hal_a64_gic_dist_enable(a64_gicd_ptr(), A64_GICD_MMIO_LEN) != 0LL) {
     return -1;
   }
   int64_t aff32 = hal_a64_gic_mpidr_aff();
-  if (hal_a64_gic_redist_wake((uint8_t *)(uintptr_t)A64_GICR_BASE,
-                              A64_GICR_REGION_LEN, aff32) != 0LL) {
+  if (hal_a64_gic_redist_wake(a64_gicr_ptr(), a64_gicr_len(), aff32) != 0LL) {
     return -1;
   }
   if (hal_a64_gic_cpu_init() != 0LL) {
@@ -51,8 +77,7 @@ int a64_gicv3_init_secondary(void) {
     return -1;
   }
   int64_t aff32 = hal_a64_gic_mpidr_aff();
-  if (hal_a64_gic_redist_wake((uint8_t *)(uintptr_t)A64_GICR_BASE,
-                              A64_GICR_REGION_LEN, aff32) != 0LL) {
+  if (hal_a64_gic_redist_wake(a64_gicr_ptr(), a64_gicr_len(), aff32) != 0LL) {
     return -1;
   }
   if (hal_a64_gic_cpu_init() != 0LL) {

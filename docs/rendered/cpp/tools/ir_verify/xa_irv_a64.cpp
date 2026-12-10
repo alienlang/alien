@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 149 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 150 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -522,6 +522,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 [[nodiscard]] std::string xav_a64_chk_inst_g2(std::vector<AlVal> ins, std::string fn_name, int64_t idx, auto op, int64_t n);
 [[nodiscard]] bool xav_a64_local_lbl_p(auto lbl);
+[[nodiscard]] int64_t xav_a64_code_lbl_mark();
 [[nodiscard]] int64_t xav_a64_skip_lbl_idx(std::vector<AlVal> imap, int64_t i, int64_t n);
 [[nodiscard]] int64_t xav_a64_env_entry_mark();
 [[nodiscard]] int64_t xav_a64_code_addr_mark(auto lbl, XaiStrSet fn_entries, bool strict_p);
@@ -2146,9 +2147,13 @@ inline std::string al_read_file(const std::string&) { return {}; }
       return "";
     } else if (al_eq(op, al_sym("stp-off")) &&
       al_truthy(is_crec) &&
-      (lo == int64_t{0}) &&
-      (xav_i2(ins) == int64_t{29}) &&
-      (!((al_at_c<17>(st) & xav_bit(xav_i1(ins))) == int64_t{0}))) {
+      (((lo == int64_t{0}) &&
+          (xav_i2(ins) == int64_t{29}) &&
+          (!((al_at_c<17>(st) & xav_bit(xav_i1(ins))) == int64_t{0}))) ||
+        ((lo == int64_t{16}) &&
+          al_has(al_at_c<15>(st), xav_i1(ins)) &&
+          al_has(al_at_c<13>(st), xav_i2(ins)) &&
+          (al_get(al_at_c<13>(st), xav_i2(ins)) == xav_a64_code_lbl_mark())))) {
       return "";
     } else {
       return al_cat(fn_name, "@", al_str(idx), ": forbidden store escaping TC/frame/stack pointer to memory");
@@ -2201,9 +2206,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
   if (al_eq(al_head(ins), al_sym("str-x"))) {
     return xav_a64_crec_field_ok_p(xav_i1(ins), f, st);
   } else if (al_eq(al_head(ins), al_sym("stp-off"))) {
-    return ((f == int64_t{0}) &&
-      xav_a64_crec_field_ok_p(xav_i1(ins), int64_t{0}, st) &&
-      xav_a64_crec_field_ok_p(xav_i2(ins), int64_t{8}, st));
+    return (((f == int64_t{0}) &&
+        xav_a64_crec_field_ok_p(xav_i1(ins), int64_t{0}, st) &&
+        xav_a64_crec_field_ok_p(xav_i2(ins), int64_t{8}, st)) ||
+      ((f == int64_t{16}) &&
+        xav_a64_crec_field_ok_p(xav_i1(ins), int64_t{16}, st) &&
+        xav_a64_crec_field_ok_p(xav_i2(ins), int64_t{24}, st)));
   } else {
     return false;
   }
@@ -4616,27 +4624,113 @@ inline std::string al_read_file(const std::string&) { return {}; }
     }()));
 }
 
-/// Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1.
+/// True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+/// `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+// local
+[[nodiscard]] bool xav_a64_catch_enter_5_at_p(std::vector<AlVal> imap, int64_t s, int64_t lim, int64_t k) {
+  return ((k >= s) &&
+    (al_fx_add(k, int64_t{4}) < lim) &&
+    al_truthy([&]() -> AlVal {
+      const auto i0 = al_at(imap, k);
+      const auto i1 = al_at(imap, al_fx_add(k, int64_t{1}));
+      const auto i2 = al_at(imap, al_fx_add(k, int64_t{2}));
+      return al_and(
+        al_eq(al_head(i0), al_sym("stp-off")),
+        [&]() -> AlVal {
+          return al_and(
+            (xav_i2(i0) == int64_t{29}),
+            [&]() -> AlVal {
+              return al_and(
+                (xav_i4(i0) == int64_t{0}),
+                [&]() -> AlVal {
+                  return al_and(
+                    (xav_i3(i0) < int64_t{31}),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_eq(al_head(i1), al_sym("mov-rr")),
+                        [&]() -> AlVal {
+                          return al_and(
+                            (xav_i2(i1) == int64_t{31}),
+                            [&]() -> AlVal {
+                              return al_and(
+                                (xav_i1(i1) < int64_t{31}),
+                                [&]() -> AlVal {
+                                  return al_and(
+                                    (!(xav_i1(i1) == xav_i3(i0))),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        al_eq(al_head(i2), al_sym("adr-lbl")),
+                                        [&]() -> AlVal {
+                                          return al_and(
+                                            (xav_i1(i2) < int64_t{31}),
+                                            [&]() -> AlVal {
+                                              return al_and(
+                                                (!(xav_i1(i2) == xav_i3(i0))),
+                                                [&]() -> AlVal {
+                                                  return al_and(
+                                                    (!(xav_i1(i2) == xav_i1(i1))),
+                                                    [&]() -> AlVal {
+                                                      return al_and(
+                                                        xav_a64_local_lbl_p(al_nth(int64_t{2}, i2)),
+                                                        [&]() -> AlVal {
+                                                          return [&]() -> AlVal {
+                                                            const auto r = xav_i3(i0);
+                                                            const auto t1 = xav_i1(i1);
+                                                            const auto t2 = xav_i1(i2);
+                                                            return (al_equal(al_at(imap, al_fx_add(k, int64_t{3})), al_list(al_sym("stp-off"), t1, t2, r, int64_t{2})) &&
+                                                              al_equal(al_at(imap, al_fx_add(k, int64_t{4})), al_list(al_sym("str-x"), r, int64_t{28}, int64_t{208})));
+                                                          }();
+                                                        }
+                                                      );
+                                                    }
+                                                  );
+                                                }
+                                              );
+                                            }
+                                          );
+                                        }
+                                      );
+                                    }
+                                  );
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }()));
+}
+
+/// Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
 // local
 [[nodiscard]] int64_t xav_a64_catch_enter_k(std::vector<AlVal> imap, int64_t s, int64_t lim, int64_t i) {
   const auto op = al_head(al_at(imap, i));
   if (!(al_eq(op, al_sym("str-x")) || al_eq(op, al_sym("stp-off")))) {
     return int64_t{-1};
+  } else if (xav_a64_catch_enter_at_p(imap, s, lim, i)) {
+    return i;
+  } else if (xav_a64_catch_enter_at_p(imap, s, lim, al_fx_sub(i, int64_t{2}))) {
+    return al_fx_sub(i, int64_t{2});
+  } else if (xav_a64_catch_enter_at_p(imap, s, lim, al_fx_sub(i, int64_t{4}))) {
+    return al_fx_sub(i, int64_t{4});
+  } else if (xav_a64_catch_enter_at_p(imap, s, lim, al_fx_sub(i, int64_t{5}))) {
+    return al_fx_sub(i, int64_t{5});
+  } else if (xav_a64_catch_enter_5_at_p(imap, s, lim, i)) {
+    return i;
+  } else if (xav_a64_catch_enter_5_at_p(imap, s, lim, al_fx_sub(i, int64_t{3}))) {
+    return al_fx_sub(i, int64_t{3});
+  } else if (xav_a64_catch_enter_5_at_p(imap, s, lim, al_fx_sub(i, int64_t{4}))) {
+    return al_fx_sub(i, int64_t{4});
   } else {
-    const auto k = [&]() -> AlVal {
-      if (xav_a64_catch_enter_at_p(imap, s, lim, i)) {
-        return i;
-      } else if (xav_a64_catch_enter_at_p(imap, s, lim, al_fx_sub(i, int64_t{2}))) {
-        return al_fx_sub(i, int64_t{2});
-      } else if (xav_a64_catch_enter_at_p(imap, s, lim, al_fx_sub(i, int64_t{4}))) {
-        return al_fx_sub(i, int64_t{4});
-      } else if (xav_a64_catch_enter_at_p(imap, s, lim, al_fx_sub(i, int64_t{5}))) {
-        return al_fx_sub(i, int64_t{5});
-      } else {
-        return int64_t{-1};
-      }
-    }();
-    return k;
+    return int64_t{-1};
   }
 }
 
@@ -4733,7 +4827,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 /// unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
 /// call of rt_unwind_return, which delivers this function's own x0).
 // local
-[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string, std::vector<AlVal>> xav_a64_catch_step(std::vector<AlVal> ins, std::vector<AlVal> st, std::vector<AlVal> nst, std::vector<AlVal> imap, int64_t s, int64_t k, int64_t i, XaiStrIntMap l2b, std::string fn_name) {
+[[nodiscard]] std::tuple<bool, std::vector<AlVal>, std::string, std::vector<AlVal>> xav_a64_catch_step(std::vector<AlVal> ins, std::vector<AlVal> st, std::vector<AlVal> nst, std::vector<AlVal> imap, int64_t s, int64_t lim, int64_t k, int64_t i, XaiStrIntMap l2b, std::string fn_name) {
   const auto op = al_head(ins);
   const auto h = al_at_c<26>(st);
   if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
@@ -4747,8 +4841,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return std::make_tuple(al_truthy(ok), nst, err, edges);
   } else if (!(xav_a64_top_store_p(ins, st))) {
     return std::make_tuple(true, nst, "", {});
-  } else if ((k >= int64_t{0}) && (i == al_fx_add(k, int64_t{5}))) {
-    const auto lk = xav_lbl_key(al_nth(int64_t{2}, al_at(imap, al_fx_add(k, int64_t{3}))));
+  } else if ((k >= int64_t{0}) &&
+    (((i == al_fx_add(k, int64_t{5})) && xav_a64_catch_enter_at_p(imap, s, lim, k)) ||
+      ((i == al_fx_add(k, int64_t{4})) && xav_a64_catch_enter_5_at_p(imap, s, lim, k)))) {
+    const auto lk = xav_lbl_key(al_nth(int64_t{2}, al_at(imap, al_fx_sub(i, int64_t{2}))));
     const auto r = xav_i1(ins);
     if (!(al_has(l2b, lk))) {
       return std::make_tuple(false, nst, al_cat(fn_name, "@", al_str(i), ": catch handler label is not a local block"), {});
@@ -4848,7 +4944,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     if ((!al_truthy(ok)) || (!(al_equal(xav_a64_fuel_tick_err(imap, s, i, st, fn_name), "")))) {
       return std::make_tuple(false, st, ((!al_truthy(ok)) ? al_str(err) : al_str(xav_a64_fuel_tick_err(imap, s, i, st, fn_name))), acc, false);
     } else {
-      const auto [okc, nst2, errc, edges] = xav_a64_catch_step(ins, st, nst, imap, s, k, i, l2b, fn_name);
+      const auto [okc, nst2, errc, edges] = xav_a64_catch_step(ins, st, nst, imap, s, lim, k, i, l2b, fn_name);
       const auto acc1 = al_if(al_is_null(edges), [&]() { return acc; }, [&]() { return al_append(edges, acc); });
       if (!al_truthy(okc)) {
         return std::make_tuple(false, st, errc, acc, false);

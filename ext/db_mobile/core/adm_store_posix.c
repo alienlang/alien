@@ -2203,6 +2203,7 @@ static AdmStatus cache_evict_slot(AdmStoreHandle *h, size_t idx) {
     close(s->fd);
     s->fd = -1;
     s->used = false;
+    s->writable = false;
     s->dirty = false;
     s->name[0] = '\0';
     return ADM_OK;
@@ -2231,6 +2232,26 @@ static AdmStatus cache_get_fd(AdmStoreHandle *h, const char *fname, bool for_wri
     }
     for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
         if (h->cache[i].used && strcmp(h->cache[i].name, fname) == 0) {
+            if (for_write && !h->cache[i].writable) {
+                int nfd = openat(h->ed_fd, fname, O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+                if (nfd < 0) {
+                    if (errno == ENOENT) {
+                        return ADM_ERR_NOT_FOUND;
+                    }
+                    if (errno == ELOOP) {
+                        return ADM_ERR_CORRUPT;
+                    }
+                    return errno_to_write_status(errno);
+                }
+                struct stat nst;
+                if (fstat(nfd, &nst) < 0 || !S_ISREG(nst.st_mode)) {
+                    close(nfd);
+                    return ADM_ERR_CORRUPT;
+                }
+                close(h->cache[i].fd);
+                h->cache[i].fd = nfd;
+                h->cache[i].writable = true;
+            }
             h->cache[i].lru_tick = ++h->lru_clock;
             *out_fd = h->cache[i].fd;
             if (out_slot != NULL) {
@@ -2278,11 +2299,19 @@ static AdmStatus cache_get_fd(AdmStoreHandle *h, const char *fname, bool for_wri
         }
         return errno_to_write_status(errno);
     }
+    {
+        struct stat fst;
+        if (fstat(fd, &fst) < 0 || !S_ISREG(fst.st_mode)) {
+            close(fd);
+            return ADM_ERR_CORRUPT;
+        }
+    }
     if (created_now) {
         h->dir_dirty = true;
     }
     h->cache[victim].used = true;
     h->cache[victim].fd = fd;
+    h->cache[victim].writable = for_write;
     h->cache[victim].dirty = false;
     h->cache[victim].lru_tick = ++h->lru_clock;
     strncpy(h->cache[victim].name, fname, sizeof(h->cache[victim].name) - 1u);
@@ -2401,6 +2430,7 @@ static void close_lru_slot_by_name(AdmStoreHandle *h, const char *fname) {
             close(h->cache[i].fd);
             h->cache[i].fd = -1;
             h->cache[i].used = false;
+            h->cache[i].writable = false;
             h->cache[i].dirty = false;
             h->cache[i].name[0] = '\0';
         }
@@ -2424,15 +2454,6 @@ static AdmStatus activate_log_fd(AdmStoreHandle *h, uint64_t log_seq, bool creat
         return ADM_OK;
     }
 
-    /* Close previous active log FD before opening the rotated log. */
-    if (h->active_log_fd >= 0) {
-        close(h->active_log_fd);
-        h->active_log_fd = -1;
-        h->active_log_seq = 0u;
-    }
-    /* Avoid duplicate FDs if fname was cached in the 16-entry LRU. */
-    close_lru_slot_by_name(h, fname);
-
     int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create_if_missing ? O_CREAT : 0);
     bool created_now = false;
     if (create_if_missing) {
@@ -2446,20 +2467,29 @@ static AdmStatus activate_log_fd(AdmStoreHandle *h, uint64_t log_seq, bool creat
         if (errno == ENOENT) {
             return ADM_ERR_NOT_FOUND;
         }
-        if (errno == ELOOP) {
+        if (errno == ELOOP || errno == EISDIR) {
             return ADM_ERR_CORRUPT;
         }
         return errno_to_write_status(errno);
     }
-    if (created_now) {
-        h->dir_dirty = true;
-    }
     struct stat lst;
-    uint64_t sz = (fstat(fd, &lst) == 0) ? (uint64_t)lst.st_size : 0u;
+    if (fstat(fd, &lst) < 0 || !S_ISREG(lst.st_mode)) {
+        close(fd);
+        return ADM_ERR_CORRUPT;
+    }
+    uint64_t sz = (uint64_t)lst.st_size;
     AdmLogLedger *lg = alloc_log_ledger(h, log_seq, sz);
     if (lg == NULL) {
         close(fd);
         return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    if (created_now) {
+        h->dir_dirty = true;
+    }
+    /* Close previous active log FD and any cached LRU FD only after the new log FD & ledger are ready. */
+    close_lru_slot_by_name(h, fname);
+    if (h->active_log_fd >= 0) {
+        close(h->active_log_fd);
     }
     h->active_log_fd = fd;
     h->active_log_seq = log_seq;

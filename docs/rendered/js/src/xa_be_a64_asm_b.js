@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 100 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1656,8 +1656,21 @@ function xaBeA64PeepTrapRw(xs, dupM, acc) {
 }
 
 /** Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups). */
+// local
+function xaBeA64PeepHasCatchTopP(xs) {
+  if ((xs === null)) {
+    return null;
+  } else if ((al_eq(head(head(xs)), sym("str-x")) &&
+    al_equal(nth(2n, head(xs)), 28n) &&
+    al_equal(nth(3n, head(xs)), 208n))) {
+    return true;
+  } else {
+    return xaBeA64PeepHasCatchTopP(tail(xs));
+  }
+}
+
 function xaBeA64PeepDedupTraps(xs) {
-  if ((xaBeA64IrCountOpLoop(xs, sym("brk"), 0n) < 2n)) {
+  if (((xaBeA64IrCountOpLoop(xs, sym("brk"), 0n) < 2n) || al_truthy(xaBeA64PeepHasCatchTopP(xs)))) {
     return xs;
   } else {
     const nonbrM = xaBeA64PeepTrapNonbrRefs(xs, new Map());
