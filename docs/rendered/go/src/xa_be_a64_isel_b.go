@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 91 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 92 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -410,15 +410,23 @@ func xaBeA64EmitCallExt(rawP any, dsts any, args any, locMap any, vmap any, fr a
 	st2 := func() any {
 		if alTruthy(rawP) {
 			return st1
+		} else if (spillBytes <= 504) {
+			__th_1 := st1
+			__th_2 := xaBeA64Emit([]any{alSym("add-i12"), 17, 28, 17}, __th_1)
+			__th_3 := xaBeA64Emit([]any{alSym("ldr-x"), 16, 17, 424}, __th_2)
+			__th_4 := xaBeA64Emit([]any{alSym("stp-off"), 16, 29, 31, alDiv(spillBytes, 8)}, __th_3)
+			__th_5 := xaBeA64EmitSpAddr(16, spillBytes, __th_4)
+			__th_6 := xaBeA64Emit([]any{alSym("str-x"), 16, 17, 424}, __th_5)
+			return xaBeA64Emit([]any{alSym("stp-off"), 27, 26, 17, 48}, __th_6)
 		} else {
 			__th_1 := st1
 			__th_2 := xaBeA64EmitLoadOff(alSym("x"), 16, 28, 70056, 17, __th_1)
 			__th_3 := xaBeA64EmitStoreOff(alSym("x"), 16, 31, spillBytes, 17, __th_2)
 			__th_4 := xaBeA64EmitStoreOff(alSym("x"), 29, 31, alWrap((spillBytes + 8)), 17, __th_3)
 			__th_5 := xaBeA64EmitSpAddr(16, spillBytes, __th_4)
-			__th_6 := xaBeA64EmitStoreOff(alSym("x"), 16, 28, 70056, 17, __th_5)
-			__th_7 := xaBeA64EmitStoreOff(alSym("x"), 27, 28, 70016, 17, __th_6)
-			return xaBeA64EmitStoreOff(alSym("x"), 26, 28, 70024, 17, __th_7)
+			__th_6 := xaBeA64Emit([]any{alSym("add-i12"), 17, 28, 17}, __th_5)
+			__th_7 := xaBeA64Emit([]any{alSym("str-x"), 16, 17, 424}, __th_6)
+			return xaBeA64Emit([]any{alSym("stp-off"), 27, 26, 17, 48}, __th_7)
 		}
 	}()
 	st3 := func() any {
@@ -441,10 +449,16 @@ func xaBeA64EmitCallExt(rawP any, dsts any, args any, locMap any, vmap any, fr a
 	st4 := func() any {
 		if alTruthy(rawP) {
 			return st3
+		} else if (spillBytes <= 32760) {
+			__th_1 := st3
+			__th_2 := xaBeA64Emit([]any{alSym("add-i12"), 17, 28, 17}, __th_1)
+			__th_3 := xaBeA64Emit([]any{alSym("ldp-off"), 27, 26, 17, 48}, __th_2)
+			__th_4 := xaBeA64Emit([]any{alSym("ldr-x"), 16, 31, spillBytes}, __th_3)
+			return xaBeA64Emit([]any{alSym("str-x"), 16, 17, 424}, __th_4)
 		} else {
 			__th_1 := st3
-			__th_2 := xaBeA64EmitLoadOff(alSym("x"), 27, 28, 70016, 17, __th_1)
-			__th_3 := xaBeA64EmitLoadOff(alSym("x"), 26, 28, 70024, 17, __th_2)
+			__th_2 := xaBeA64Emit([]any{alSym("add-i12"), 17, 28, 17}, __th_1)
+			__th_3 := xaBeA64Emit([]any{alSym("ldp-off"), 27, 26, 17, 48}, __th_2)
 			__th_4 := xaBeA64EmitLoadOff(alSym("x"), 16, 31, spillBytes, 17, __th_3)
 			return xaBeA64EmitStoreOff(alSym("x"), 16, 28, 70056, 17, __th_4)
 		}
@@ -551,13 +565,11 @@ func xaBeA64EmitCatchEnter(args any, blkLblMap any, bmap any, st any) any {
 	__th_12 := xaBeA64Emit([]any{alSym("lbl"), lzer}, __th_11)
 	__th_13 := xaBeA64EmitAddOff(2, 28, 8704, 17, __th_12)
 	__th_14 := xaBeA64Emit([]any{alSym("lbl"), lpush}, __th_13)
-	__th_15 := xaBeA64Emit([]any{alSym("str-x"), 1, 2, 0}, __th_14)
-	__th_16 := xaBeA64Emit([]any{alSym("str-x"), 29, 2, 8}, __th_15)
-	__th_17 := xaBeA64Emit([]any{alSym("mov-rr"), 0, 31}, __th_16)
-	__th_18 := xaBeA64Emit([]any{alSym("str-x"), 0, 2, 16}, __th_17)
-	__th_19 := xaBeA64Emit([]any{alSym("adr-lbl"), 0, hlbl}, __th_18)
-	__th_20 := xaBeA64Emit([]any{alSym("str-x"), 0, 2, 24}, __th_19)
-	return xaBeA64Emit([]any{alSym("str-x"), 2, 28, 208}, __th_20)
+	__th_15 := xaBeA64Emit([]any{alSym("stp-off"), 1, 29, 2, 0}, __th_14)
+	__th_16 := xaBeA64Emit([]any{alSym("mov-rr"), 0, 31}, __th_15)
+	__th_17 := xaBeA64Emit([]any{alSym("adr-lbl"), 16, hlbl}, __th_16)
+	__th_18 := xaBeA64Emit([]any{alSym("stp-off"), 0, 16, 2, 2}, __th_17)
+	return xaBeA64Emit([]any{alSym("str-x"), 2, 28, 208}, __th_18)
 }
 
 // Scalar FP & Conversions
@@ -2841,6 +2853,17 @@ func xaBeA64EmitSelectCsel(dg any, cc any, kt any, kf any, opT any, opF any, loc
 	}
 }
 
+// Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
+func xaBeA64EmitSelectFcsel(dx any, cc any, opT any, opF any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	tx := func() any { if alEq(xaAirVOpTag(opT), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opT), locMap, vmap, fr)) }; return -1 }()
+	fx_2 := func() any { if alEq(xaAirVOpTag(opF), alSym("var")) { return xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opF), locMap, vmap, fr)) }; return -1 }()
+	rt := func() any { if (tx >= 0) { return tx }; return 30 }()
+	rf := func() any { if (fx_2 >= 0) { return fx_2 }; return 31 }()
+	st1 := func() any { if (tx >= 0) { return st }; return xaBeA64LoadOpFpr(opT, 30, locMap, vmap, fr, dataMap, st) }()
+	st2 := func() any { if (fx_2 >= 0) { return st1 }; return xaBeA64LoadOpFpr(opF, 31, locMap, vmap, fr, dataMap, st1) }()
+	return xaBeA64Emit([]any{alSym("fcsel-d"), dx, rt, rf, cc}, st2)
+}
+
 // Main per-instruction lowering dispatcher
 // Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
 func xaBeA64SelArmKind(op any, locMap any, vmap any, fr any) any {
@@ -3355,6 +3378,7 @@ func xaBeA64LowerInstOpLow(ins any, ipos any, ctx any, st any, opstr any, args a
 			opT := nth(1, args)
 			opF := nth(2, args)
 			dg := xaBeA64OpGprId(d0Xloc)
+			dx := xaBeA64OpFprId(d0Xloc)
 			kt := func() any { if (dg >= 0) { return xaBeA64SelArmKind(opT, locMap, vmap, fr) }; return nil }()
 			kf := func() any { if (dg >= 0) { return xaBeA64SelArmKind(opF, locMap, vmap, fr) }; return nil }()
 			if ((dg >= 0) &&
@@ -3371,6 +3395,18 @@ func xaBeA64LowerInstOpLow(ins any, ipos any, ctx any, st any, opstr any, args a
 					}
 				}()
 				return xaBeA64EmitSelectCsel(dg, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
+			} else if ((dx >= 0) && alEqual(alStr(d0Ty), "f64")) {
+				cg := func() any { if alEq(xaAirVOpTag(opC), alSym("var")) { return xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr)) }; return -1 }()
+				st1 := func() any {
+					if (cg >= 0) {
+						return xaBeA64Emit([]any{alSym("cmp-i"), cg, 0}, st)
+					} else {
+						__th_1 := st
+						__th_2 := xaBeA64LoadOpGpr(opC, 16, locMap, vmap, fr, nil, dataMap, __th_1)
+						return xaBeA64Emit([]any{alSym("cmp-i"), 16, 0}, __th_2)
+					}
+				}()
+				return xaBeA64EmitSelectFcsel(dx, "ne", opT, opF, locMap, vmap, fr, dataMap, st1)
 			} else {
 				lfR := xaBeA64NewLbl(".Lself_", st)
 				lf := alHead(lfR)

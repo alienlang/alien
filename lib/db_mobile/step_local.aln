@@ -551,21 +551,11 @@
                        ((res/Ok sr)
                         (let* ((lsn (en/stageresult-lsn sr))
                                (swi (ss/make-stagedwriteinfo tids wops drops 0 0 nil))
-                               (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                                       (ss/PHASE-READY) (en/stageresult-engine sr)
-                                                       (ss/corestate-live st) 0 0 0 0
-                                                       (ss/corestate-pending-flush-lsn st) (ss/corestate-sel-slot st)
-                                                       (ss/corestate-sel-manifest st) (ss/corestate-require-writable st)
-                                                       (ss/corestate-read-only-req st) (ss/corestate-dur-degraded st)
-                                                       (ss/corestate-open-free-bytes st) (ss/corestate-gc-headroom st)
-                                                       (ss/corestate-max-seen-log-seq st)
-                                                       (ss/corestate-max-seen-ckpt-id st)
-                                                       (ss/corestate-has-more-obsolete st)
-                                                       (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
-                                                       (ss/corestate-active-structs st) nil nil
-                                                       (put (ss/corestate-staged-tids st) lsn swi)
-                                                       (ss/corestate-sub-specs st) (ss/corestate-decode-budget st)
-                                                       lsn nil nil))
+                               (st1 (ss/core-state-with-ready-step st (en/stageresult-engine sr)
+                                                                   (ss/corestate-live st) 0 0 0
+                                                                   (ss/corestate-pending-flush-lsn st)
+                                                                   (put (ss/corestate-staged-tids st) lsn swi)
+                                                                   lsn nil nil))
                                (resp (pr/MvList (vec (pr/MvInt lsn)
                                                      (pr/MvBytes (en/stageresult-frame-bytes sr))
                                                      (pr/MvBool (en/stageresult-flush-before-publish sr))
@@ -597,16 +587,7 @@
            (ops (car (cdr (cdr dr))))
            (drops (cdr (cdr (cdr dr))))
            (reg1 (if (null tids) (ss/corestate-live st) (lv/live-invalidate-tables (ss/corestate-live st) pub tids)))
-           (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/PHASE-READY)
-                                   eng1 reg1 0 0 0 0 pend-fl
-                                   (ss/corestate-sel-slot st) (ss/corestate-sel-manifest st)
-                                   (ss/corestate-require-writable st) (ss/corestate-read-only-req st)
-                                   (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
-                                   (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
-                                   (ss/corestate-max-seen-ckpt-id st) (ss/corestate-has-more-obsolete st)
-                                   (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
-                                   (ss/corestate-active-structs st) nil nil stm1
-                                   (ss/corestate-sub-specs st) (ss/corestate-decode-budget st) 0 ops drops)))
+           (st1 (ss/core-state-with-ready-step st eng1 reg1 0 0 0 pend-fl stm1 0 ops drops)))
       (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt pub) (pr/MvInt (en/engine-durable-frontier eng1))
                                           (sc/i64-list-to-mv (lv/live-dirty-ids reg1)))))))
 
@@ -653,18 +634,7 @@
                             (fx< lsn (en/engine-next-lsn eng)))
                      (let* ((pfl (ss/corestate-pending-flush-lsn st))
                             (npfl (if (fx> lsn pfl) lsn pfl))
-                            (st1 (ss/make-corestate (ss/corestate-profile st) (ss/corestate-handle-id st)
-                                                    (ss/PHASE-READY) eng (ss/corestate-live st) 0 0 0 0
-                                                    npfl (ss/corestate-sel-slot st) (ss/corestate-sel-manifest st)
-                                                    (ss/corestate-require-writable st) (ss/corestate-read-only-req st)
-                                                    (ss/corestate-dur-degraded st) (ss/corestate-open-free-bytes st)
-                                                    (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st)
-                                                    (ss/corestate-max-seen-ckpt-id st)
-                                                    (ss/corestate-has-more-obsolete st)
-                                                    (ss/corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0
-                                                    (ss/corestate-active-structs st) nil nil
-                                                    (ss/corestate-staged-tids st) (ss/corestate-sub-specs st)
-                                                    (ss/corestate-decode-budget st) 0 nil nil)))
+                            (st1 (ss/core-state-with-pending-flush st npfl)))
                        (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (en/engine-published-lsn eng))
                                                            (pr/MvInt (en/engine-durable-frontier eng))
                                                            (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st)))))))

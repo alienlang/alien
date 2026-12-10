@@ -6,11 +6,12 @@
 //   - G4: Full game Wasm32 compile & in-browser AGMP v1 live mutation latency (imported from bench_g4.mjs)
 
 import fs from 'node:fs';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 
-function gz9(path) {
-  const b = fs.readFileSync(path);
+function gz9(filePath) {
+  const b = fs.readFileSync(filePath);
   return { raw_bytes: b.byteLength, gzip9_bytes: zlib.gzipSync(b, { level: 9 }).byteLength };
 }
 
@@ -71,7 +72,8 @@ async function main() {
 
   const nodeBench = runJson('node', ['bench/games/bench_w4.mjs']);
   let bunBench = { status: 'SKIP', reason: 'bun not found' };
-  const bunBin = fs.existsSync('/home/yariv/bin/bun') ? '/home/yariv/bin/bun' : 'bun';
+  const homeBun = process.env.HOME ? path.join(process.env.HOME, 'bin', 'bun') : null;
+  const bunBin = process.env.BUN_BIN || (homeBun && fs.existsSync(homeBun) ? homeBun : 'bun');
   try {
     bunBench = runJson(bunBin, ['bench/games/bench_w4.mjs']);
   } catch (_) {}

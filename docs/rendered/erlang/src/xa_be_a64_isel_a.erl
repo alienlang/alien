@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 132 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/11, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_call_stage_args/8, xa_be_a64_call_recv/7, xa_be_a64_tier2_max_insts/5, xa_be_a64_tier2_max_blks/5, xa_be_a64_tier2_out_bytes/1, xa_be_a64_ir_has_tier2_in_p/1, xa_be_a64_tier2_in_p/1, xa_be_a64_entry_split_v2/11, xa_be_a64_load_tier2_params/3, xa_be_a64_emit_entry_params_v2/8, xa_be_a64_split_call_args_lay/11, xa_be_a64_store_tier2_args/6, xa_be_a64_emit_abi_args_setup/10, xa_be_a64_raw_mv_gpr_pairs/4, xa_be_a64_emit_recv_raw_mv/6, xa_be_a64_t2_scan_entry/5, xa_be_a64_t2_scan_calls/4, xa_be_a64_tier2_dump_ev/2, xa_be_a64_lower_isa/8]).
+-export([xa_be_a64_save_regs_onto_gc/3, xa_be_a64_init_nil_slots_loop/3, xa_be_a64_init_nil_quads/3, xa_be_a64_init_nil_slots_reg/4, xa_be_a64_init_nil_slots/3, xa_be_a64_root_reg_offs/3, xa_be_a64_save_raw_pairs/3, xa_be_a64_restore_roots_counted/3, xa_be_a64_restore_raw_pairs/3, xa_be_a64_emit_prof_entry/2, xa_be_a64_emit_prof_exit/2, xa_be_a64_collect_entry_names/2, xa_be_a64_fn_entry_aliases/2, xa_be_a64_emit_entry_aliases/2, xa_be_a64_sub_sp/2, xa_be_a64_emit_sb_fuel/1, xa_be_a64_emit_stack_guard/2, xa_be_a64_emit_prologue_opts/5, xa_be_a64_emit_epilogue/2, xa_be_a64_extra_arg_slot_ok_p/2, xa_be_a64_entry_param_split/10, xa_be_a64_load_extra_params_loop/3, xa_be_a64_load_extra_params/4, xa_be_a64_clo_self_pairs/4, xa_be_a64_emit_entry_params/8, xa_be_a64_wrap_reg_width/4, xa_be_a64_imm_pow2_k/1, xa_be_a64_emit_alu_gpr/11, xa_be_a64_emit_alu_ovf_core/11, xa_be_a64_swap_cc/1, xa_be_a64_cmp_imm_fits_p/1, xa_be_a64_mk_cmp_imm/2, xa_be_a64_emit_cmp_flags_cc/9, xa_be_a64_emit_cmp_flags/8, xa_be_a64_emit_cmp_b1/9, xa_be_a64_emit_shift/10, xa_be_a64_emit_divrem/11, xa_be_a64_emit_addr_add/8, xa_be_a64_load_from_mem/6, xa_be_a64_reg_ok_p/1, xa_be_a64_emit_regoff_load/8, xa_be_a64_emit_load_ex/10, xa_be_a64_emit_load/9, xa_be_a64_load_op_fpr_typed_with_tmp/9, xa_be_a64_load_op_fpr_typed/8, xa_be_a64_store_to_mem/10, xa_be_a64_emit_store/7, xa_be_a64_emit_idx_addr/10, xa_be_a64_zero_disp_p/1, xa_be_a64_disp_imm/1, xa_be_a64_imm_scale/1, xa_be_a64_reg_off_regs_ok_p/2, xa_be_a64_mty_access_size/1, xa_be_a64_emit_loadx_ex/9, xa_be_a64_emit_loadx/8, xa_be_a64_emit_storex/7, xa_be_a64_emit_store_wb/6, xa_be_a64_save_plan_map/2, xa_be_a64_csp_saves/2, xa_be_a64_pairs_max_raw/2, xa_be_a64_plan_max_raw/2, xa_be_a64_emit_csp_saves_cold_onto/3, xa_be_a64_emit_csp_reloads_cold_onto/3, xa_be_a64_emit_csp_scrub_gc_cold_onto/4, xa_be_a64_emit_csp_saves_cold/3, xa_be_a64_emit_csp_restores_cold/3, xa_be_a64_emit_alloc_const_fast/8, xa_be_a64_emit_alloc/11, xa_be_a64_emit_fill_clo_env/4, xa_be_a64_stage_args_loop/8, xa_be_a64_stage_argv_loop/8, xa_be_a64_scrub_stage_slots_loop/4, xa_be_a64_scrub_stage_slots/3, xa_be_a64_emit_clo_new/8, xa_be_a64_split_call_args/10, xa_be_a64_store_extra_call_args_loop/8, xa_be_a64_store_extra_call_args/7, xa_be_a64_load_imm_call_args/6, xa_be_a64_emit_fixed_args_setup/8, xa_be_a64_mv_reg_for_idx/1, xa_be_a64_emit_recv_fill_nil_xlocs/3, xa_be_a64_mv_build_parcopy_1to7/4, xa_be_a64_any_live_in_n_p/2, xa_be_a64_clamp_mv_regs_loop/4, xa_be_a64_mv_off_ok_p/1, xa_be_a64_fp_ret_count_ok_p/1, xa_be_a64_emit_recv_mv_extra_8plus/5, xa_be_a64_drop_first_n/2, xa_be_a64_dsts_need_mv_p/3, xa_be_a64_emit_mv_gpr_recv_core/6, xa_be_a64_vname_live_p/3, xa_be_a64_split_recv_dsts_ex/10, xa_be_a64_split_recv_dsts/9, xa_be_a64_emit_fminmax/9, xa_be_a64_emit_recv_results_ex/6, xa_be_a64_emit_recv_results/5, xa_be_a64_emit_argv_ptr/4, xa_be_a64_args_all_gpr_p/2, xa_be_a64_emit_call_clo_ex/9, xa_be_a64_emit_call_clo/8, xa_be_a64_emit_call_rt_ex/9, xa_be_a64_emit_call_rt/8, xa_be_a64_call_stage_args/8, xa_be_a64_call_recv/7, xa_be_a64_tier2_max_insts/5, xa_be_a64_tier2_max_blks/5, xa_be_a64_tier2_out_bytes/1, xa_be_a64_ir_has_tier2_in_p/1, xa_be_a64_tier2_in_p/1, xa_be_a64_entry_split_v2/11, xa_be_a64_load_tier2_params/3, xa_be_a64_emit_entry_params_v2/8, xa_be_a64_split_call_args_lay/11, xa_be_a64_store_tier2_args/6, xa_be_a64_emit_abi_args_setup/10, xa_be_a64_raw_mv_gpr_pairs/4, xa_be_a64_emit_recv_raw_mv/6, xa_be_a64_t2_scan_entry/5, xa_be_a64_t2_scan_calls/4, xa_be_a64_tier2_dump_ev/2, xa_be_a64_lower_isa/8]).
 
 %% Save callee-saved root GPRs into counted GC slots, pairing adjacent slots into `stp-off` when in simm7 range.
 xa_be_a64_save_regs_onto_gc(Regs, Idx, St) ->
@@ -804,13 +804,122 @@ xa_be_a64_wrap_reg_width(Reg, Wty, SignedP, St) ->
         end
     end.
 
+%% Return `k` in `1..59` when fixnum `v` equals `2^k`, else `-1`.
+% local
+% -spec xa_be_a64_pow2_shift_loop(integer(), integer()) -> integer().
+xa_be_a64_pow2_shift_loop(V, K) ->
+    case (V =:= 1) of
+        true -> K;
+        false -> case (K >= 59) of
+            true -> -1;
+            false -> xa_be_a64_pow2_shift_loop((V bsr 1), al_wrap((K + 1)))
+        end
+    end.
+
+%% Return exact shift count `k` in `1..59` when integer `c` is an exact power of two `2^k`, else `-1`.
+% -spec xa_be_a64_imm_pow2_k(any()) -> integer().
+xa_be_a64_imm_pow2_k(C) ->
+    case (is_number(C) andalso
+        (not is_float(C)) andalso
+        (C >= 2) andalso
+        (C =< 576460752303423488) andalso
+        ((C band al_wrap((C - 1))) =:= 0)) of
+        true -> xa_be_a64_pow2_shift_loop(C, 0);
+        false -> -1
+    end.
+
+%% Emit a single-instruction ARMv8 strength-reduced multiply by `imm` (`0`, `±1`, `2^k`, `2^k+1`, `1-2^k`), or return nil.
+% local
+xa_be_a64_try_mul_imm(RD, Ra, Imm, St) ->
+    case (Imm =:= 0) of
+        true -> xa_be_a64_emit([movz, RD, 0, 0], St);
+        false -> case (Imm =:= 1) of
+            true -> case (RD =:= Ra) of
+                true -> St;
+                false -> xa_be_a64_emit(['mov-rr', RD, Ra], St)
+            end;
+            false -> case (Imm =:= -1) of
+                true -> xa_be_a64_emit(['neg-r', RD, Ra], St);
+                false -> K0 = xa_be_a64_imm_pow2_k(Imm),
+                case (K0 > 0) of
+                    true -> xa_be_a64_emit([ubfm, RD, Ra, al_wrap((64 - K0)), al_wrap((63 - K0))], St);
+                    false ->
+                        K1 = case (Imm > 2) of
+                            true -> xa_be_a64_imm_pow2_k((Imm - 1));
+                            false -> -1
+                        end,
+                        case (K1 > 0) of
+                            true -> xa_be_a64_emit(['add-r-lsl', RD, Ra, Ra, K1], St);
+                            false ->
+                                K2 = case (Imm < -1) of
+                                    true -> xa_be_a64_imm_pow2_k((1 - Imm));
+                                    false -> -1
+                                end,
+                                case (K2 > 0) of
+                                    true -> xa_be_a64_emit(['sub-r-lsl', RD, Ra, Ra, K2], St);
+                                    false -> nil
+                                end
+                        end
+                end
+            end
+        end
+    end.
+
+%% Emit 2-instruction 24-bit `add-i12 + add-i` / `sub-i12 + sub-i` when `|imm|` in `(65535, 16777215]` avoids 3-insn `movz+movk+add`.
+% local
+xa_be_a64_try_addsub24(Kind, RD, Ra, Imm, St) ->
+    NegP = (Imm < 0),
+    Mag = case al_truthy(NegP) of
+        true -> (0 - Imm);
+        false -> Imm
+    end,
+    case ((Mag > 65535) andalso (Mag =< 16777215) andalso (not (al_mod(Mag, 4096) =:= 0))) of
+        true ->
+            SubP = case (Kind =:= add) of
+                true -> NegP;
+                false -> (not al_truthy(NegP))
+            end,
+            Hi = al_div(Mag, 4096),
+            Lo = al_mod(Mag, 4096),
+            _Th1 = St,
+            _Th2 = xa_be_a64_emit(
+                [
+                    case al_truthy(SubP) of
+                        true -> 'sub-i12';
+                        false -> 'add-i12'
+                    end,
+                    RD,
+                    Ra,
+                    Hi
+                ],
+                _Th1
+            ),
+            xa_be_a64_emit(
+                [
+                    case al_truthy(SubP) of
+                        true -> 'sub-i';
+                        false -> 'add-i'
+                    end,
+                    RD,
+                    RD,
+                    Lo
+                ],
+                _Th2
+            );
+        false -> nil
+    end.
+
 %% Helper for 3-address GPR ALU
 %% Lower 3-address GPR ALU ops (`l.add/sub/mul/and/or/xor`), exploiting commuted immediates,
-%% 12-bit/shifted ADD/SUB immediates, and ARMv8 logical bitmask encodings before falling back to register ops.
+%% 12-bit/shifted/24-bit ADD/SUB immediates, 1-insn MUL strength reduction, and ARMv8 bitmask encodings.
 xa_be_a64_emit_alu_gpr(RrOp, Kind, DstXloc, OpA, OpB, Dty, LocMap, Vmap, Fr, DataMap, St) ->
     SwapP = ((xa_air_v_op_tag(OpA) =:= 'imm-i') andalso
         (not (xa_air_v_op_tag(OpB) =:= 'imm-i')) andalso
-        ((Kind =:= add) orelse (Kind =:= 'and') orelse (Kind =:= 'or') orelse (Kind =:= 'xor'))),
+        ((Kind =:= add) orelse
+            (Kind =:= mul) orelse
+            (Kind =:= 'and') orelse
+            (Kind =:= 'or') orelse
+            (Kind =:= 'xor'))),
     Lhs = case al_truthy(SwapP) of
         true -> OpB;
         false -> OpA
@@ -923,59 +1032,113 @@ end, al_div((0 - RImm), 4096));
                     _Th2_2 = xa_be_a64_emit([al_car(AsImm), RD, Ra_1, al_cdr(AsImm)], _Th1_2),
                     _Th3_2 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th2_2),
                     xa_be_a64_store_gpr(DstXloc, RD, _Th3_2);
-                    false -> case (not (Bm =:= nil orelse Bm =:= [])) of
+                    false -> case (al_truthy(IsAddsub) andalso
+                        al_truthy(RImmP) andalso
+                        al_truthy(begin
+                            Mag = case (RImm < 0) of
+                                true -> (0 - RImm);
+                                false -> RImm
+                            end,
+                            ((Mag >= 65536) andalso (Mag =< 16777215) andalso (not (al_mod(Mag, 4096) =:= 0)))
+                        end)) of
                         true -> Ra_2 = case (Lg >= 0) of
                             true -> Lg;
                             false -> 16
                         end,
-                        BaseBm = case Kind of
-                            'and' -> 'and-bm';
-                            'or' -> 'orr-bm';
-                            _ -> 'eor-bm'
-                        end,
-                        BmOp = case (al_nth(0, Bm) =:= 1) of
-                            true -> BaseBm;
-                            false -> xa_be_a64_bm0_op(BaseBm)
-                        end,
-                        _Th1_3 = case (Lg >= 0) of
+                        S0 = case (Lg >= 0) of
                             true -> St;
                             false -> xa_be_a64_load_op_gpr(Lhs, Ra_2, LocMap, Vmap, Fr, nil, DataMap, St)
                         end,
-                        _Th2_3 = xa_be_a64_emit([BmOp, RD, Ra_2, al_nth(1, Bm), al_nth(2, Bm)], _Th1_3),
-                        _Th3_3 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th2_3),
-                        xa_be_a64_store_gpr(DstXloc, RD, _Th3_3);
-                        false -> case ((Lg >= 0) andalso (Rg >= 0)) of
+                        _Th1_3 = xa_be_a64_try_addsub24(Kind, RD, Ra_2, RImm, S0),
+                        _Th2_3 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th1_3),
+                        xa_be_a64_store_gpr(DstXloc, RD, _Th2_3);
+                        false -> case ((Kind =:= mul) andalso al_truthy(RImmP) andalso (RImm =:= 0)) of
                             true -> _Th1_4 = St,
-                            _Th2_4 = xa_be_a64_emit([RrOp, RD, Lg, Rg], _Th1_4),
-                            _Th3_4 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th2_4),
-                            xa_be_a64_store_gpr(DstXloc, RD, _Th3_4);
-                            false -> case (Lg >= 0) of
-                                true -> _Th1_5 = St,
-                                _Th2_5 = xa_be_a64_load_op_gpr(Rhs, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
-                                _Th3_5 = xa_be_a64_emit([RrOp, RD, Lg, 16], _Th2_5),
-                                _Th4 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th3_5),
-                                xa_be_a64_store_gpr(DstXloc, RD, _Th4);
-                                false -> case (Rg >= 0) of
-                                    true -> _Th1_6 = St,
-                                    _Th2_6 = xa_be_a64_load_op_gpr(Lhs, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_6),
-                                    _Th3_6 = xa_be_a64_emit([RrOp, RD, 16, Rg], _Th2_6),
-                                    _Th4_1 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th3_6),
-                                    xa_be_a64_store_gpr(DstXloc, RD, _Th4_1);
-                                    false -> T0 = xa_be_a64_pick_gpr_temp(
-                                        case (Dg >= 0) of
-                                            true -> [Dg];
-                                            false -> nil
+                            _Th2_4 = xa_be_a64_emit([movz, RD, 0, 0], _Th1_4),
+                            _Th3_3 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th2_4),
+                            xa_be_a64_store_gpr(DstXloc, RD, _Th3_3);
+                            false -> case ((Kind =:= mul) andalso
+                                al_truthy(RImmP) andalso
+                                al_truthy(begin
+                                    Ra_3 = case (Lg >= 0) of
+                                        true -> Lg;
+                                        false -> 16
+                                    end,
+                                    _Th1_5 = case (Lg >= 0) of
+                                        true -> St;
+                                        false -> xa_be_a64_load_op_gpr(Lhs, Ra_3, LocMap, Vmap, Fr, nil, DataMap, St)
+                                    end,
+                                    _Th2_5 = xa_be_a64_try_mul_imm(RD, Ra_3, RImm, _Th1_5),
+                                    _Th3_4 = (_Th2_5 =:= nil orelse _Th2_5 =:= []),
+                                    (not al_truthy(_Th3_4))
+                                end)) of
+                                true -> Ra_4 = case (Lg >= 0) of
+                                    true -> Lg;
+                                    false -> 16
+                                end,
+                                S0_1 = case (Lg >= 0) of
+                                    true -> St;
+                                    false -> xa_be_a64_load_op_gpr(Lhs, Ra_4, LocMap, Vmap, Fr, nil, DataMap, St)
+                                end,
+                                _Th1_6 = xa_be_a64_try_mul_imm(RD, Ra_4, RImm, S0_1),
+                                _Th2_6 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th1_6),
+                                xa_be_a64_store_gpr(DstXloc, RD, _Th2_6);
+                                false -> case (not (Bm =:= nil orelse Bm =:= [])) of
+                                    true -> Ra_5 = case (Lg >= 0) of
+                                        true -> Lg;
+                                        false -> 16
+                                    end,
+                                    BaseBm = case Kind of
+                                        'and' -> 'and-bm';
+                                        'or' -> 'orr-bm';
+                                        _ -> 'eor-bm'
+                                    end,
+                                    BmOp = case (al_nth(0, Bm) =:= 1) of
+                                        true -> BaseBm;
+                                        false -> xa_be_a64_bm0_op(BaseBm)
+                                    end,
+                                    _Th1_7 = case (Lg >= 0) of
+                                        true -> St;
+                                        false -> xa_be_a64_load_op_gpr(Lhs, Ra_5, LocMap, Vmap, Fr, nil, DataMap, St)
+                                    end,
+                                    _Th2_7 = xa_be_a64_emit([BmOp, RD, Ra_5, al_nth(1, Bm), al_nth(2, Bm)], _Th1_7),
+                                    _Th3_5 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th2_7),
+                                    xa_be_a64_store_gpr(DstXloc, RD, _Th3_5);
+                                    false -> case ((Lg >= 0) andalso (Rg >= 0)) of
+                                        true -> _Th1_8 = St,
+                                        _Th2_8 = xa_be_a64_emit([RrOp, RD, Lg, Rg], _Th1_8),
+                                        _Th3_6 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th2_8),
+                                        xa_be_a64_store_gpr(DstXloc, RD, _Th3_6);
+                                        false -> case (Lg >= 0) of
+                                            true -> _Th1_9 = St,
+                                            _Th2_9 = xa_be_a64_load_op_gpr(Rhs, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_9),
+                                            _Th3_7 = xa_be_a64_emit([RrOp, RD, Lg, 16], _Th2_9),
+                                            _Th4 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th3_7),
+                                            xa_be_a64_store_gpr(DstXloc, RD, _Th4);
+                                            false -> case (Rg >= 0) of
+                                                true -> _Th1_10 = St,
+                                                _Th2_10 = xa_be_a64_load_op_gpr(Lhs, 16, LocMap, Vmap, Fr, nil, DataMap, _Th1_10),
+                                                _Th3_8 = xa_be_a64_emit([RrOp, RD, 16, Rg], _Th2_10),
+                                                _Th4_1 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th3_8),
+                                                xa_be_a64_store_gpr(DstXloc, RD, _Th4_1);
+                                                false -> T0 = xa_be_a64_pick_gpr_temp(
+                                                    case (Dg >= 0) of
+                                                        true -> [Dg];
+                                                        false -> nil
+                                                    end
+                                                ),
+                                                Tmp0 = xa_be_a64_fr_tmp0(Fr),
+                                                _Th1_11 = St,
+                                                _Th2_11 = xa_be_a64_emit_store_off(x, T0, 29, Tmp0, 17, _Th1_11),
+                                                _Th3_9 = xa_be_a64_load_op_gpr(Lhs, T0, LocMap, Vmap, Fr, nil, DataMap, _Th2_11),
+                                                _Th4_2 = xa_be_a64_load_op_gpr(Rhs, 16, LocMap, Vmap, Fr, nil, DataMap, _Th3_9),
+                                                _Th5 = xa_be_a64_emit([RrOp, RD, T0, 16], _Th4_2),
+                                                _Th6 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th5),
+                                                _Th7 = xa_be_a64_emit_load_off(x, T0, 29, Tmp0, 17, _Th6),
+                                                xa_be_a64_store_gpr(DstXloc, RD, _Th7)
+                                            end
                                         end
-                                    ),
-                                    Tmp0 = xa_be_a64_fr_tmp0(Fr),
-                                    _Th1_7 = St,
-                                    _Th2_7 = xa_be_a64_emit_store_off(x, T0, 29, Tmp0, 17, _Th1_7),
-                                    _Th3_7 = xa_be_a64_load_op_gpr(Lhs, T0, LocMap, Vmap, Fr, nil, DataMap, _Th2_7),
-                                    _Th4_2 = xa_be_a64_load_op_gpr(Rhs, 16, LocMap, Vmap, Fr, nil, DataMap, _Th3_7),
-                                    _Th5 = xa_be_a64_emit([RrOp, RD, T0, 16], _Th4_2),
-                                    _Th6 = xa_be_a64_wrap_reg_width(RD, Dty, true, _Th5),
-                                    _Th7 = xa_be_a64_emit_load_off(x, T0, 29, Tmp0, 17, _Th6),
-                                    xa_be_a64_store_gpr(DstXloc, RD, _Th7)
+                                    end
                                 end
                             end
                         end
@@ -3352,18 +3515,31 @@ xa_be_a64_stage_argv_loop(Args, J, Argc, Fr, LocMap, Vmap, DataMap, St) ->
             )
     end.
 
-%% Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`).
+%% Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`), pairing adjacent slots into `stp-off` when in range.
 xa_be_a64_scrub_stage_slots_loop(Idx, Cnt, Fr, St) ->
     case (Idx >= Cnt) of
         true -> St;
         false ->
             Off = xa_be_a64_stage_slot_off(Fr, Idx),
-            xa_be_a64_scrub_stage_slots_loop(
-                al_wrap((Idx + 1)),
-                Cnt,
-                Fr,
-                xa_be_a64_emit_store_off(x, 16, 29, Off, 17, St)
-            )
+            case ((al_wrap((Idx + 1)) < Cnt) andalso
+                (al_wrap((Off - 8)) >= -512) andalso
+                (al_wrap((Off - 8)) =< 504) andalso
+                (al_mod(Off, 8) =:= 0)) of
+                true ->
+                    xa_be_a64_scrub_stage_slots_loop(
+                        al_wrap((Idx + 2)),
+                        Cnt,
+                        Fr,
+                        xa_be_a64_emit(['stp-off', 16, 16, 29, al_div(al_wrap((Off - 8)), 8)], St)
+                    );
+                false ->
+                    xa_be_a64_scrub_stage_slots_loop(
+                        al_wrap((Idx + 1)),
+                        Cnt,
+                        Fr,
+                        xa_be_a64_emit_store_off(x, 16, 29, Off, 17, St)
+                    )
+            end
     end.
 
 %% Scrub used GC staging slots back to tagged nil after a call so dead pointers are not retained.

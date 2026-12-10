@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 91 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 92 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -282,37 +282,43 @@ export function xaBeA64EmitCallExt(rawP: unknown, dsts: unknown, args: unknown, 
   const fpSegBytes = (al_truthy(rawP) ? 0n : 16n);
   const totalFrame = al_wrap((spillBytes + fpSegBytes));
   const st1 = ((totalFrame > 0n) ? xaBeA64EmitAddOff(31n, 31n, al_wrap((0n - totalFrame)), 17n, st) : st);
-  const st2 = (
-    al_truthy(rawP)
-      ? st1
-      : (() => {
-        const __th_1 = st1;
-        const __th_2 = xaBeA64EmitLoadOff(sym("x"), 16n, 28n, 70056n, 17n, __th_1);
-        const __th_3 = xaBeA64EmitStoreOff(sym("x"), 16n, 31n, spillBytes, 17n, __th_2);
-        const __th_4 = xaBeA64EmitStoreOff(sym("x"), 29n, 31n, al_wrap((spillBytes + 8n)), 17n, __th_3);
-        const __th_5 = xaBeA64EmitSpAddr(16n, spillBytes, __th_4);
-        const __th_6 = xaBeA64EmitStoreOff(sym("x"), 16n, 28n, 70056n, 17n, __th_5);
-        const __th_7 = xaBeA64EmitStoreOff(sym("x"), 27n, 28n, 70016n, 17n, __th_6);
-        return xaBeA64EmitStoreOff(sym("x"), 26n, 28n, 70024n, 17n, __th_7);
-      })()
-  );
+  const st2 = (al_truthy(rawP) ? st1 : ((spillBytes <= 504n) ? (() => {
+    const __th_1 = st1;
+    const __th_2 = xaBeA64Emit([sym("add-i12"), 17n, 28n, 17n], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldr-x"), 16n, 17n, 424n], __th_2);
+    const __th_4 = xaBeA64Emit([sym("stp-off"), 16n, 29n, 31n, al_div(spillBytes, 8n)], __th_3);
+    const __th_5 = xaBeA64EmitSpAddr(16n, spillBytes, __th_4);
+    const __th_6 = xaBeA64Emit([sym("str-x"), 16n, 17n, 424n], __th_5);
+    return xaBeA64Emit([sym("stp-off"), 27n, 26n, 17n, 48n], __th_6);
+  })() : (() => {
+    const __th_1 = st1;
+    const __th_2 = xaBeA64EmitLoadOff(sym("x"), 16n, 28n, 70056n, 17n, __th_1);
+    const __th_3 = xaBeA64EmitStoreOff(sym("x"), 16n, 31n, spillBytes, 17n, __th_2);
+    const __th_4 = xaBeA64EmitStoreOff(sym("x"), 29n, 31n, al_wrap((spillBytes + 8n)), 17n, __th_3);
+    const __th_5 = xaBeA64EmitSpAddr(16n, spillBytes, __th_4);
+    const __th_6 = xaBeA64Emit([sym("add-i12"), 17n, 28n, 17n], __th_5);
+    const __th_7 = xaBeA64Emit([sym("str-x"), 16n, 17n, 424n], __th_6);
+    return xaBeA64Emit([sym("stp-off"), 27n, 26n, 17n, 48n], __th_7);
+  })()));
   const st3 = (() => {
     const __th_1 = st2;
     const __th_2 = xaBeA64EmitExtStackArgsLoop(clsList, cargs, argTys, appleP, nfixed, locMap, vmap, fr, dataMap, __th_1);
     const __th_3 = xaBeA64EmitExtRegArgs(clsList, cargs, locMap, vmap, fr, dataMap, __th_2);
     return xaBeA64Emit([sym("bl"), cName], __th_3);
   })();
-  const st4 = (
-    al_truthy(rawP)
-      ? st3
-      : (() => {
-        const __th_1 = st3;
-        const __th_2 = xaBeA64EmitLoadOff(sym("x"), 27n, 28n, 70016n, 17n, __th_1);
-        const __th_3 = xaBeA64EmitLoadOff(sym("x"), 26n, 28n, 70024n, 17n, __th_2);
-        const __th_4 = xaBeA64EmitLoadOff(sym("x"), 16n, 31n, spillBytes, 17n, __th_3);
-        return xaBeA64EmitStoreOff(sym("x"), 16n, 28n, 70056n, 17n, __th_4);
-      })()
-  );
+  const st4 = (al_truthy(rawP) ? st3 : ((spillBytes <= 32760n) ? (() => {
+    const __th_1 = st3;
+    const __th_2 = xaBeA64Emit([sym("add-i12"), 17n, 28n, 17n], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldp-off"), 27n, 26n, 17n, 48n], __th_2);
+    const __th_4 = xaBeA64Emit([sym("ldr-x"), 16n, 31n, spillBytes], __th_3);
+    return xaBeA64Emit([sym("str-x"), 16n, 17n, 424n], __th_4);
+  })() : (() => {
+    const __th_1 = st3;
+    const __th_2 = xaBeA64Emit([sym("add-i12"), 17n, 28n, 17n], __th_1);
+    const __th_3 = xaBeA64Emit([sym("ldp-off"), 27n, 26n, 17n, 48n], __th_2);
+    const __th_4 = xaBeA64EmitLoadOff(sym("x"), 16n, 31n, spillBytes, 17n, __th_3);
+    return xaBeA64EmitStoreOff(sym("x"), 16n, 28n, 70056n, 17n, __th_4);
+  })()));
   const st5 = ((totalFrame > 0n) ? xaBeA64EmitAddOff(31n, 31n, totalFrame, 17n, st4) : st4);
   if ((dsts === null)) {
     return st5;
@@ -421,13 +427,11 @@ export function xaBeA64EmitCatchEnter(args: unknown, blkLblMap: unknown, bmap: u
   const __th_12 = xaBeA64Emit([sym("lbl"), lzer], __th_11);
   const __th_13 = xaBeA64EmitAddOff(2n, 28n, 8704n, 17n, __th_12);
   const __th_14 = xaBeA64Emit([sym("lbl"), lpush], __th_13);
-  const __th_15 = xaBeA64Emit([sym("str-x"), 1n, 2n, 0n], __th_14);
-  const __th_16 = xaBeA64Emit([sym("str-x"), 29n, 2n, 8n], __th_15);
-  const __th_17 = xaBeA64Emit([sym("mov-rr"), 0n, 31n], __th_16);
-  const __th_18 = xaBeA64Emit([sym("str-x"), 0n, 2n, 16n], __th_17);
-  const __th_19 = xaBeA64Emit([sym("adr-lbl"), 0n, hlbl], __th_18);
-  const __th_20 = xaBeA64Emit([sym("str-x"), 0n, 2n, 24n], __th_19);
-  return xaBeA64Emit([sym("str-x"), 2n, 28n, 208n], __th_20);
+  const __th_15 = xaBeA64Emit([sym("stp-off"), 1n, 29n, 2n, 0n], __th_14);
+  const __th_16 = xaBeA64Emit([sym("mov-rr"), 0n, 31n], __th_15);
+  const __th_17 = xaBeA64Emit([sym("adr-lbl"), 16n, hlbl], __th_16);
+  const __th_18 = xaBeA64Emit([sym("stp-off"), 0n, 16n, 2n, 2n], __th_17);
+  return xaBeA64Emit([sym("str-x"), 2n, 28n, 208n], __th_18);
 }
 
 /**
@@ -2415,6 +2419,25 @@ export function xaBeA64EmitSelectCsel(dg: unknown, cc: unknown, kt: unknown, kf:
   }
 }
 
+/** Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads). */
+export function xaBeA64EmitSelectFcsel(dx: unknown, cc: unknown, opT: unknown, opF: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
+  const tx = (
+    al_eq(xaAirVOpTag(opT), sym("var"))
+      ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opT), locMap, vmap, fr))
+      : -1n
+  );
+  const fx_2 = (
+    al_eq(xaAirVOpTag(opF), sym("var"))
+      ? xaBeA64OpFprId(xaBeA64VregLoc(xaAirVOpArg1(opF), locMap, vmap, fr))
+      : -1n
+  );
+  const rt = ((tx >= 0n) ? tx : 30n);
+  const rf = ((fx_2 >= 0n) ? fx_2 : 31n);
+  const st1 = ((tx >= 0n) ? st : xaBeA64LoadOpFpr(opT, 30n, locMap, vmap, fr, dataMap, st));
+  const st2 = ((fx_2 >= 0n) ? st1 : xaBeA64LoadOpFpr(opF, 31n, locMap, vmap, fr, dataMap, st1));
+  return xaBeA64Emit([sym("fcsel-d"), dx, rt, rf, cc], st2);
+}
+
 /**
  * Main per-instruction lowering dispatcher
  * Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
@@ -2846,6 +2869,7 @@ function xaBeA64LowerInstOpLow(ins: unknown, ipos: unknown, ctx: unknown, st: un
         const opT = nth(1n, args);
         const opF = nth(2n, args);
         const dg = xaBeA64OpGprId(d0Xloc);
+        const dx = xaBeA64OpFprId(d0Xloc);
         const kt = ((dg >= 0n) ? xaBeA64SelArmKind(opT, locMap, vmap, fr) : null);
         const kf = ((dg >= 0n) ? xaBeA64SelArmKind(opF, locMap, vmap, fr) : null);
         if (((dg >= 0n) &&
@@ -2866,6 +2890,22 @@ function xaBeA64LowerInstOpLow(ins: unknown, ipos: unknown, ctx: unknown, st: un
               })()
           );
           return xaBeA64EmitSelectCsel(dg, "ne", kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1);
+        } else if (((dx >= 0n) && al_equal(al_str(d0Ty), "f64"))) {
+          const cg = (
+            al_eq(xaAirVOpTag(opC), sym("var"))
+              ? xaBeA64OpGprId(xaBeA64VregLoc(xaAirVOpArg1(opC), locMap, vmap, fr))
+              : -1n
+          );
+          const st1 = (
+            (cg >= 0n)
+              ? xaBeA64Emit([sym("cmp-i"), cg, 0n], st)
+              : (() => {
+                const __th_1 = st;
+                const __th_2 = xaBeA64LoadOpGpr(opC, 16n, locMap, vmap, fr, null, dataMap, __th_1);
+                return xaBeA64Emit([sym("cmp-i"), 16n, 0n], __th_2);
+              })()
+          );
+          return xaBeA64EmitSelectFcsel(dx, "ne", opT, opF, locMap, vmap, fr, dataMap, st1);
         } else {
           const lfR = xaBeA64NewLbl(".Lself_", st);
           const lf = head(lfR);

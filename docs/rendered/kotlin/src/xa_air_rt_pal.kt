@@ -120,6 +120,12 @@ fun xaAirRtPalData(): Any? {
             "string",
             "FFI: ffi-state-get/set requires main thread\n"
         ),
+        listOf(
+            "data",
+            "rt_d_ffi_handle_thread",
+            "string",
+            "FFI: ffi-handle-* is not supported on ACR green actors or par-pool workers\n"
+        ),
         listOf("data", "rt_d_ffi_bmi2_flags", "raw", listOf(0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L)),
         listOf(
             "data",

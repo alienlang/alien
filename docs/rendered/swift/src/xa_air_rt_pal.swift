@@ -102,6 +102,12 @@ func xaAirRtPalData() -> Any? {
         ["data", "rt_d_ffi_not_u8v_or_str", "string", "FFI: expected u8-vec or str\n"],
         ["data", "rt_d_ffi_ptr_ovf", "string", "FFI: pointer arithmetic overflow\n"],
         ["data", "rt_d_ffi_state_thread", "string", "FFI: ffi-state-get/set requires main thread\n"],
+        [
+            "data",
+            "rt_d_ffi_handle_thread",
+            "string",
+            "FFI: ffi-handle-* is not supported on ACR green actors or par-pool workers\n"
+        ],
         ["data", "rt_d_ffi_bmi2_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
         [
             "data",

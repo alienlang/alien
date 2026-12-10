@@ -686,6 +686,7 @@ def xa_air_rt_pal_ffi_errors_and_pointers():
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
+            [sym("call-void"), "rt_ffi_handle_poison_busy"],
             [
                 sym("let*"),
                 [

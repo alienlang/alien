@@ -703,25 +703,10 @@
           (ffi-state-set (bw-with-font (bw-state) slot font atlas mets))
           0))))))
 
-;; Boxes of `bs[i, n)` that `web-paint-page!` would paint for CSS rows `[s0, s1)` (same 8 px cull margin and
-;; opacity test), in display order, prepended to `acc` in reverse.
-(def- vis-boxes ((bs (vec we/WebBox)) (i i64) (n i64) (s0 i64) (s1 i64) (acc (list we/WebBox))) -> (list we/WebBox)
-  (if (fx>= i n)
-    acc
-    (let ((b (at bs i)))
-      (vis-boxes bs (fx+ i 1) n s0 s1 (if (box-visible? b s0 s1) (cons b acc) acc)))))
-
-;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)`, so each paint strip scans only on-screen boxes
-;; (decoded images and controls are kept: the engine culls images itself).
+;; `pg` restricted to the boxes visible in CSS rows `[s0, s1)` with remapped overflow clips, so each paint strip
+;; scans only on-screen boxes and clips (decoded images and controls are kept: the engine culls images itself).
 (def- visible-page ((pg we/WebPage) (s0 i64) (s1 i64)) -> we/WebPage
-  (if (or (fx> (len (we/webpage-stickies pg)) 0) (fx> (len (we/webpage-fixeds pg)) 0))
-    pg
-    (let ((bs (we/webpage-boxes pg)))
-      (we/make-webpage-v9 (we/webpage-url pg) (we/webpage-title pg) (we/webpage-bg-rgba pg) (we/webpage-content-h pg)
-        (we/webpage-vw pg) (we/webpage-vh pg) (apply vec (reverse (vis-boxes bs 0 (len bs) s0 s1 nil)))
-        (we/webpage-scripts-ran pg) (we/webpage-scripts-skipped pg) (we/webpage-ignored-tags pg)
-        (we/webpage-console-logs pg) (we/webpage-js-state pg) (we/webpage-raw-html pg)
-        (we/webpage-imgs pg) (we/webpage-controls pg)))))
+  (we/web-page-visible-view pg s0 s1))
 
 ;; Effective font slot of a box (mirrors the page engine: bold and mono fall back to sans when not loaded).
 (def- eff-slot ((st BwState) (slot i64)) -> i64
@@ -1841,10 +1826,13 @@
            (let ((q (if (fx= q-len 0) "" (ffi-read-str q-ptr q-len))))
              (write-out (we/web-find-in-page-v12-json pg q) out-ptr out-cap))))))))
 
-;; Extract integer field from a parsed JSON map with a fallback default.
+;; Extract integer field from a parsed JSON map with a fallback default (bounds-checked before f64->int).
 (def- json-int-or ((m any) (k str) (def-v i64)) -> i64
   (let ((v (get-or m k nil)))
-    (cond ((fixnump v) v) ((f64p v) (int v)) (t def-v))))
+    (cond
+      ((fixnump v) v)
+      ((and (f64p v) (f64= v v) (f64> v -1000000000000.0) (f64< v 1000000000000.0)) (int v))
+      (t def-v))))
 
 ;; Extract string field from a parsed JSON map with a fallback default.
 (def- json-str-or ((m any) (k str) (def-v str)) -> str
@@ -1866,7 +1854,7 @@
                (vis0 (json-int-or it "visits" 1))
                (vis (if (fx< vis0 0) 0 vis0)))
           (parse-omnibox-docs arr (fx+ i 1) n
-            (if (and (fx> (len url) 0)
+            (if (and (fx> (len url) 0) (fx<= (len url) 2048) (fx<= (len title) 512)
                      (or (equal kind "bookmark") (equal kind "history") (equal kind "tab")))
               (cons (omni/make-omniboxdoc id kind url title vis) acc)
               acc)))))))
