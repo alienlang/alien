@@ -876,6 +876,7 @@ export class AlienDBWorkerHost {
         gcHeadroom,
         incarnation,
         sealState,
+        searchDefs: options?.searchDefs ?? null,
       });
 
       let [
@@ -929,6 +930,7 @@ export class AlienDBWorkerHost {
             selSlot0,
             selSlot1,
             sealState,
+            searchDefs: options?.searchDefs ?? null,
           });
           incarnation = roIncarnation;
           finalReadOnly = true;
@@ -1122,6 +1124,7 @@ export class AlienDBWorkerHost {
       gcHeadroom,
       incarnation,
       sealState = null,
+      searchDefs = null,
     },
   ) {
     const [hdr, _schemaFp, activeLogSeq, _structs, segs, logs] = selBody;
@@ -1182,13 +1185,86 @@ export class AlienDBWorkerHost {
       [maxLogSeq, maxCkptId, _obsolete, _reqFiles, suspects, hasMoreObsolete] = inspRes.body;
     }
 
+    // Pre-replay OP-OPEN-DEFS when searchDefs are supplied (Design §6.2 & §6.3).
+    if (Array.isArray(searchDefs) && searchDefs.length > 0) {
+      const defList = searchDefs.map((sd) => {
+        if (Array.isArray(sd)) {
+          const fields = Array.isArray(sd[2])
+            ? sd[2].map((f) => (Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)]))
+            : [];
+          return [BigInt(sd[0]), BigInt(sd[1]), fields, Boolean(sd[3]), BigInt(sd[4]), Boolean(sd[5])];
+        }
+        const fields = (sd.fields || []).map((f) =>
+          Array.isArray(f) ? [BigInt(f[0]), Number(f[1])] : [BigInt(f.colIdx), Number(f.weight)],
+        );
+        return [
+          BigInt(sd.tableId ?? sd.tid),
+          BigInt(sd.defVersion ?? sd.def_version ?? 1),
+          fields,
+          Boolean(sd.hasRank ?? sd.rankHasCol ?? false),
+          BigInt(sd.rankCol ?? sd.rankColIdx ?? 0),
+          Boolean(sd.rankDesc ?? false),
+        ];
+      });
+      bridge.exec(OP.OPEN_DEFS, defList, { throwOnError: true });
+    }
+
+    const WEB_CHUNK_BYTES = 1048576;
+    const WEB_MAX_SEALED_SEG_BYTES = 67371192;
     for (const seg of segs) {
       const segName = seg[1];
-      const rv = await this.adapter._readFileVal(openCtx.ed.edDir, segName);
+      const expLen = Number(seg[2] ?? 0n);
+      if (!sealState && expLen > WEB_CHUNK_BYTES) {
+        // Bounded <= 1 MiB OPFS chunk reads reusing one sync access handle (Design §5.2; Opus L22; Sol #16).
+        const reader = await this.adapter._openChunkReader(openCtx.ed.edDir, segName);
+        if (reader.kind !== 'ok') {
+          throw new AlienDBError(
+            reader.kind === 'absent' ? 'database-corrupt' : 'persist-failed',
+            `chunked open failed for ${segName}`,
+          );
+        }
+        try {
+          if (reader.totalSize !== expLen) {
+            throw new AlienDBError(
+              'database-corrupt',
+              `segment ${segName} size ${reader.totalSize} != manifest length ${expLen}`,
+            );
+          }
+          let off = 0;
+          while (off < expLen) {
+            const chBytes = reader.readAt(off, WEB_CHUNK_BYTES);
+            if (!chBytes || chBytes.length === 0) {
+              throw new AlienDBError('persist-failed', `chunked read failed for ${segName}`);
+            }
+            bridge.exec(OP.LOAD_CHUNK, [segName, BigInt(off), BigInt(expLen), chBytes, false], { throwOnError: true });
+            off += chBytes.length;
+          }
+        } finally {
+          reader.close();
+        }
+        continue;
+      }
+      // Check exact authoritative manifest length BEFORE allocating buffer in OPFS (Sol #16).
+      const readOpts = sealState
+        ? { maxBytes: WEB_MAX_SEALED_SEG_BYTES }
+        : (expLen > 0 ? { exactBytes: expLen } : { maxBytes: WEB_CHUNK_BYTES });
+      const rv = await this.adapter._readFileVal(openCtx.ed.edDir, segName, readOpts);
       if (rv.kind !== 'ok') {
         throw new AlienDBError(
           rv.kind === 'absent' ? 'database-corrupt' : 'persist-failed',
           `failed loading segment ${segName}`,
+        );
+      }
+      if (!sealState && expLen > 0 && rv.actualSize !== expLen) {
+        throw new AlienDBError(
+          'database-corrupt',
+          `segment ${segName} size ${rv.actualSize} != manifest length ${expLen}`,
+        );
+      }
+      if (sealState && rv.actualSize > WEB_MAX_SEALED_SEG_BYTES) {
+        throw new AlienDBError(
+          'database-corrupt',
+          `sealed segment ${segName} exceeds max size (${rv.actualSize})`,
         );
       }
       let segBytes = rv.bytes;
@@ -1199,6 +1275,18 @@ export class AlienDBWorkerHost {
           segName,
           segBytes,
         );
+        if (segBytes.length > WEB_CHUNK_BYTES) {
+          let off = 0;
+          const tot = segBytes.length;
+          while (off < tot) {
+            const end = Math.min(off + WEB_CHUNK_BYTES, tot);
+            bridge.exec(OP.LOAD_CHUNK, [segName, BigInt(off), BigInt(tot), segBytes.subarray(off, end), false], {
+              throwOnError: true,
+            });
+            off = end;
+          }
+          continue;
+        }
       }
       bridge.exec(OP.LOAD, [0n, segName, segBytes, false], { throwOnError: true });
     }
@@ -1370,23 +1458,47 @@ export class AlienDBWorkerHost {
   }
 
   /** Enqueue one serialized operation on dbId. */
-  _enqueue(dbId, taskFn, { allowClosing = false } = {}) {
+  _enqueue(dbId, taskFn, { allowClosing = false, cancelToken = null } = {}) {
     const db = this._getDb(dbId);
     if (db.trapped || db.draining || db.closed || (!allowClosing && db.closing)) {
       return Promise.reject(new AlienDBError('handle-poisoned', 'database handle is closing, poisoned, or closed'));
     }
     return new Promise((resolve, reject) => {
-      db.pendingQueue.push({ taskFn, resolve, reject });
+      db.pendingQueue.push({ taskFn, resolve, reject, cancelToken, cancelled: false });
       if (!db.running) {
         this._pumpQueue(db);
       }
     });
   }
 
+  /** Out-of-band AbortSignal cancellation bypassing _enqueue (Design §6.2). */
+  cancelCheckpoint(dbId, cancelToken) {
+    if (cancelToken === null || cancelToken === undefined) return false;
+    const db = this._openDbs.get(dbId);
+    if (!db) return false;
+    if (db.activeCancelToken === cancelToken) {
+      db.activeCancelObserved = true;
+      return true;
+    }
+    for (let i = 0; i < db.pendingQueue.length; i++) {
+      if (db.pendingQueue[i].cancelToken === cancelToken) {
+        db.pendingQueue[i].cancelled = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
   async _pumpQueue(db) {
     db.running = true;
     while (db.pendingQueue.length > 0 && !db.trapped && !db.closed) {
       const item = db.pendingQueue.shift();
+      if (item.cancelled) {
+        item.reject(new AlienDBError('aborted', 'queued checkpoint cancelled before starting'));
+        continue;
+      }
+      db.activeCancelToken = item.cancelToken ?? null;
+      db.activeCancelObserved = false;
       try {
         const res = await item.taskFn(db);
         item.resolve(res);
@@ -1398,6 +1510,9 @@ export class AlienDBWorkerHost {
           break;
         }
         item.reject(err);
+      } finally {
+        db.activeCancelToken = null;
+        db.activeCancelObserved = false;
       }
     }
     db.running = false;
@@ -1759,12 +1874,17 @@ export class AlienDBWorkerHost {
   }
 
   /** Execute complete durable checkpoint protocol (OP-MAINTAIN -> OPFS segments -> OP-WRITTEN -> manifest -> cleanup). */
-  async maintainCheckpoint(dbId) {
+  async maintainCheckpoint(dbId, { cancelToken = null } = {}) {
     return await this._enqueue(dbId, async (db) => {
       const capIncarnation = db.incarnation;
       const doFlush = db.durMode !== DUR_MODE_NONE;
+      const WEB_CHUNK_BYTES = 1048576;
 
-      // Flush pending appended log frames first so published == durable (required for synced ADRG checkpoints).
+      if (db.activeCancelObserved) {
+        throw new AlienDBError('aborted', 'checkpoint cancelled before start');
+      }
+
+      // Flush pending appended log frames first so published == durable (required for uniform quiescent guard).
       if (doFlush) {
         const logName = db.activeLogName;
         const ledger = db.logLedger.get(logName);
@@ -1788,17 +1908,110 @@ export class AlienDBWorkerHost {
         }
       }
 
+      if (db.activeCancelObserved) {
+        throw new AlienDBError('aborted', 'checkpoint cancelled before engine start');
+      }
+
       const freeBytes = await this.adapter.sampleFreeSpace(false);
       const ckptId = db.nextCkptId ?? 1n;
       const [segName, segBytes, targetSlotBg, manifestGen, manifestBytes, regSegName, regSegBytes] =
         this._execEngine(db, OP.MAINTAIN, [1n, ckptId, freeBytes]);
+      // Advance attempt ID immediately upon engine acceptance (Design §6.2).
+      db.nextCkptId = ckptId + 1n;
 
       const hasRegSeg = typeof regSegName === 'string' && regSegName.length > 0;
       let segToWrite = segBytes;
       let regToWrite = regSegBytes;
       let manToWrite = manifestBytes;
       try {
+        const readStreamedToBuf = async (name, label) => {
+          let off = 0;
+          let expTot = -1;
+          let buf = null;
+          let done = false;
+          while (!done) {
+            await new Promise((r) => setTimeout(r, 0));
+            if (db.activeCancelObserved) {
+              throw new AlienDBError('aborted', `checkpoint cancelled during ${label} streaming`);
+            }
+            const [chBytes, totLenBg, chDone] = this._execEngine(
+              db,
+              OP.CHECKPOINT_READ_CHUNK,
+              [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)],
+            );
+            const totLen = Number(totLenBg);
+            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > 67108948) {
+              throw new AlienDBError('protocol-error', `invalid streamed ${label} total length ${totLen}`);
+            }
+            if (expTot < 0) {
+              expTot = totLen;
+              buf = new Uint8Array(expTot);
+            } else if (totLen !== expTot) {
+              throw new AlienDBError('protocol-error', `streamed ${label} total length changed`);
+            }
+            done = Boolean(chDone);
+            if (chBytes.length === 0 && !done) {
+              throw new AlienDBError('protocol-error', `zero-length non-final chunk for ${name}`);
+            }
+            if (chBytes.length > 0) {
+              if (off + chBytes.length > expTot) {
+                throw new AlienDBError('protocol-error', `streamed ${label} exceeded total length`);
+              }
+              buf.set(chBytes, off);
+              off += chBytes.length;
+            }
+          }
+          if (expTot <= 0 || off !== expTot) {
+            throw new AlienDBError('protocol-error', `truncated streamed ${label} (${off} !== ${expTot})`);
+          }
+          return buf;
+        };
+
+        const streamToFile = async (name, label) => {
+          let off = 0;
+          let expTot = -1;
+          let done = false;
+          while (!done) {
+            await new Promise((r) => setTimeout(r, 0));
+            if (db.activeCancelObserved) {
+              throw new AlienDBError('aborted', `checkpoint cancelled during ${label} streaming`);
+            }
+            const [chBytes, totLenBg, chDone] = this._execEngine(
+              db,
+              OP.CHECKPOINT_READ_CHUNK,
+              [name, BigInt(off), BigInt(WEB_CHUNK_BYTES)],
+            );
+            const totLen = Number(totLenBg);
+            if (!Number.isSafeInteger(totLen) || totLen <= 0 || totLen > 67108948) {
+              throw new AlienDBError('protocol-error', `invalid streamed ${label} total length ${totLen}`);
+            }
+            if (expTot < 0) expTot = totLen;
+            else if (totLen !== expTot) {
+              throw new AlienDBError('protocol-error', `streamed ${label} total length changed`);
+            }
+            done = Boolean(chDone);
+            if (chBytes.length === 0 && !done) {
+              throw new AlienDBError('protocol-error', `zero-length non-final chunk for ${name}`);
+            }
+            if (chBytes.length > 0) {
+              if (off + chBytes.length > expTot) {
+                throw new AlienDBError('protocol-error', `streamed ${label} exceeded total length`);
+              }
+              await this.trackStorageOp(dbId, db.session.writeFileChunk(name, off, chBytes));
+              off += chBytes.length;
+            }
+          }
+          if (expTot <= 0 || off !== expTot) {
+            throw new AlienDBError('protocol-error', `truncated streamed ${label} (${off} !== ${expTot})`);
+          }
+        };
+
         if (db.sealed) {
+          // Stream plaintext > 3 MiB before sealing (Opus C2; Sol #10).
+          const plainSeg = segBytes.length > 0 ? segBytes : await readStreamedToBuf(segName, 'segment');
+          const plainReg = hasRegSeg
+            ? (regSegBytes.length > 0 ? regSegBytes : await readStreamedToBuf(regSegName, 'register'))
+            : null;
           let sSalt = null;
           let rSalt = null;
           let mSalt = null;
@@ -1806,20 +2019,20 @@ export class AlienDBWorkerHost {
             sSalt = this._randomNonZeroSalt24();
             segToWrite = db.sealBridge.sealSegment(
               db.sealKr,
-              sealSegKindFromAdms(segBytes, sealSegKindFromName(segName)),
+              sealSegKindFromAdms(plainSeg, sealSegKindFromName(segName)),
               segName,
               sSalt,
-              segBytes,
+              plainSeg,
               65536,
             );
             if (hasRegSeg) {
               rSalt = this._randomNonZeroSalt24();
               regToWrite = db.sealBridge.sealSegment(
                 db.sealKr,
-                sealSegKindFromAdms(regSegBytes, sealSegKindFromName(regSegName)),
+                sealSegKindFromAdms(plainReg, sealSegKindFromName(regSegName)),
                 regSegName,
                 rSalt,
-                regSegBytes,
+                plainReg,
                 65536,
               );
             }
@@ -1830,16 +2043,29 @@ export class AlienDBWorkerHost {
             if (rSalt) rSalt.fill(0);
             if (mSalt) mSalt.fill(0);
           }
+          await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
+        } else if (segBytes.length > 0) {
+          await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
+        } else {
+          await streamToFile(segName, 'segment');
         }
-        await this.trackStorageOp(dbId, db.session.writeFile(segName, segToWrite, { truncate: true }));
         if (doFlush) {
           await this.trackStorageOp(dbId, db.session.flushFile(segName));
         }
         if (hasRegSeg) {
-          await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regToWrite, { truncate: true }));
+          if (db.sealed || regSegBytes.length > 0) {
+            await this.trackStorageOp(dbId, db.session.writeFile(regSegName, regToWrite, { truncate: true }));
+          } else {
+            await streamToFile(regSegName, 'register');
+          }
           if (doFlush) {
             await this.trackStorageOp(dbId, db.session.flushFile(regSegName));
           }
+        }
+        // Final best-effort cancellation check strictly BEFORE the first manifest slot write starts!
+        await new Promise((r) => setTimeout(r, 0));
+        if (db.activeCancelObserved) {
+          throw new AlienDBError('aborted', 'checkpoint cancelled before manifest write');
         }
       } catch (err) {
         if (this._isTrapError(db, err)) throw err;
@@ -1878,7 +2104,6 @@ export class AlienDBWorkerHost {
       if (!pubRes) {
         throw new AlienDBError('unknown-outcome', 'handle retired before OP-MANIFEST-PUBLISHED');
       }
-      db.nextCkptId = ckptId + 1n;
 
       const obsoleteFiles = Array.isArray(pubRes[0]) ? pubRes[0] : [];
       const deletedBytes = await this._deleteObsoleteFiles(db.session, db.activeLogName, obsoleteFiles);
@@ -1899,7 +2124,7 @@ export class AlienDBWorkerHost {
         registerSegmentName: hasRegSeg ? regSegName : null,
         obsoleteFiles,
       };
-    });
+    }, { cancelToken });
   }
 
   async syncCreateGroup(dbId, groupId) {
@@ -2277,9 +2502,15 @@ export class AlienDBWorkerHost {
   // -------------------------------------------------------------------------
 
   attachPort(port) {
+    const portId = (this._nextPortId = (this._nextPortId ?? 0) + 1);
+    const scopeTok = (tok) => (tok === null || tok === undefined ? null : `${portId}:${tok}`);
     const onMessage = async (ev) => {
       const msg = ev.data ?? ev;
       if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'cancel-checkpoint') {
+        this.cancelCheckpoint(msg.dbId, scopeTok(msg.cancelToken));
+        return;
+      }
       const { id, cmd, args } = msg;
       try {
         let result;
@@ -2312,7 +2543,7 @@ export class AlienDBWorkerHost {
         } else if (cmd === 'maintain') {
           result = await this.maintain(args.dbId, args.args);
         } else if (cmd === 'maintainCheckpoint') {
-          result = await this.maintainCheckpoint(args.dbId);
+          result = await this.maintainCheckpoint(args.dbId, { cancelToken: scopeTok(args.cancelToken) });
         } else if (cmd === 'syncCreateGroup') {
           result = await this.syncCreateGroup(args.dbId, args.groupId);
         } else if (cmd === 'syncJoin') {
