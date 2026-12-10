@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -559,33 +559,30 @@ fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
                 (
                     (lbl == "rt_fx_ovf") ||
                     (
-                        (lbl == "rt_fatal_str") ||
+                        (lbl == "rt_f64_both") ||
                         (
-                            (lbl == "rt_f64_both") ||
+                            (lbl == "rt_f64_box") ||
                             (
-                                (lbl == "rt_f64_box") ||
+                                (lbl == "rt_f64_box_slow") ||
                                 (
-                                    (lbl == "rt_f64_box_slow") ||
+                                    (lbl == "rt_f64_to_str_raw") ||
                                     (
-                                        (lbl == "rt_f64_to_str_raw") ||
+                                        (lbl == "rt_f64_unbox") ||
                                         (
-                                            (lbl == "rt_f64_unbox") ||
+                                            (lbl == "rt_fma_soft_f64") ||
                                             (
-                                                (lbl == "rt_fma_soft_f64") ||
+                                                (lbl == "rt_fma_soft_f32") ||
                                                 (
-                                                    (lbl == "rt_fma_soft_f32") ||
+                                                    (lbl == "rt_fmsub_soft_f64") ||
                                                     (
-                                                        (lbl == "rt_fmsub_soft_f64") ||
+                                                        (lbl == "rt_fmsub_soft_f32") ||
                                                         (
-                                                            (lbl == "rt_fmsub_soft_f32") ||
+                                                            (lbl == "rt_fma_soft_v2f64") ||
                                                             (
-                                                                (lbl == "rt_fma_soft_v2f64") ||
+                                                                (lbl == "rt_fma_soft_v4f32") ||
                                                                 (
-                                                                    (lbl == "rt_fma_soft_v4f32") ||
-                                                                    (
-                                                                        (lbl == "rt_f16_to_f32") ||
-                                                                        ((lbl == "rt_f32_to_f16") || ((lbl == "rt_f16_widen_v") || (lbl == "rt_f16_narrow_v")))
-                                                                    )
+                                                                    (lbl == "rt_f16_to_f32") ||
+                                                                    ((lbl == "rt_f32_to_f16") || ((lbl == "rt_f16_widen_v") || (lbl == "rt_f16_narrow_v")))
                                                                 )
                                                             )
                                                         )
@@ -872,11 +869,50 @@ fn xav_amir_rt_ffi_allow_p(lbl: String) -> bool {
     }
 }
 
+/// True when `lbl` is a runtime-internal argument-taking `rt_err_*` helper that compiled user MIR never calls directly
+/// (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
+// local
+fn xav_amir_rt_internal_err_p(lbl: String) -> bool {
+    if (lbl.len() >= 10) {
+        if al_truthy(&(string_eq_at(lbl, 0, "rt_err_"))) {
+            (
+                (lbl == "rt_err_i64_msg") ||
+                (
+                    (lbl == "rt_err_arity_clo") ||
+                    (
+                        (lbl == "rt_err_vsz") ||
+                        (
+                            (lbl == "rt_err_expects") ||
+                            (
+                                (lbl == "rt_err_len_type") ||
+                                (
+                                    (lbl == "rt_err_not_f64") ||
+                                    (
+                                        (lbl == "rt_err_not_i64v") ||
+                                        (
+                                            (lbl == "rt_err_not_f64v") ||
+                                            ((lbl == "rt_err_not_f32v") || ((lbl == "rt_err_not_i32v") || (lbl == "rt_err_not_u8v")))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-/// Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
+/// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
 // local
 fn xav_amir_rt_callable_fast_p(lbl: String) -> bool {
-    if (lbl == "rt_err_i64_msg") {
+    if al_truthy(&(xav_amir_rt_internal_err_p(lbl))) {
         None
     } else if al_truthy(&(string_eq_at(lbl, 0, "rt_b_"))) {
         true
@@ -2403,10 +2439,232 @@ pub fn xav_amir_vec_scratch_err(st: XaiAmirSt, sz: i64, tgt: String, fn_name: St
     }
 }
 
+/// Count of leading SysV argument registers (`rdi`, `rsi`, `rdx`) that MUST hold tagged Alien values (never `vk == 2`
+/// `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
+// local
+fn xav_amir_rt_val_arg_n(tgt: String) -> i64 {
+    if ((tgt == "rt_err_i64_val") ||
+        (tgt == "rt_neg") ||
+        (tgt == "rt_f64_unbox") ||
+        (tgt == "rt_val_to_i64") ||
+        (tgt == "rt_val_to_raw_i64") ||
+        (tgt == "rt_fbip_reverse")) {
+        1
+    } else if ((tgt == "rt_str_append2") ||
+        (tgt == "rt_add2") ||
+        (tgt == "rt_add2_fold") ||
+        (tgt == "rt_sub2") ||
+        (tgt == "rt_sub2_fold") ||
+        (tgt == "rt_mul2") ||
+        (tgt == "rt_mul2_fold") ||
+        (tgt == "rt_div2") ||
+        (tgt == "rt_mod2") ||
+        (tgt == "rt_cmp") ||
+        (tgt == "rt_cmp_i") ||
+        (tgt == "rt_equal_bool")) {
+        2
+    } else if ((tgt == "rt_fbip_vec_set") || (tgt == "rt_fbip_map_put")) {
+        3
+    } else if (!((tgt.len() >= 6) && al_truthy(&(string_eq_at(tgt, 0, "rt_b_"))))) {
+        0
+    } else {
+        match al_at(tgt, 5) {
+            97 => {
+                if ((tgt == "rt_b_at") || (tgt == "rt_b_assoc")) {
+                    2
+                } else {
+                    0
+                }
+            }
+            99 => {
+                if ((tgt == "rt_b_car") ||
+                    (tgt == "rt_b_cdr") ||
+                    (tgt == "rt_b_cadr") ||
+                    (tgt == "rt_b_cddr") ||
+                    (tgt == "rt_b_caar") ||
+                    (tgt == "rt_b_cdar") ||
+                    (tgt == "rt_b_char_code")) {
+                    1
+                } else if ((tgt == "rt_b_cons") || (tgt == "rt_b_char_code_at")) {
+                    2
+                } else {
+                    0
+                }
+            }
+            101 => {
+                if ((tgt == "rt_b_eq") || (tgt == "rt_b_equal")) {
+                    2
+                } else {
+                    0
+                }
+            }
+            102 => {
+                if ((tgt == "rt_b_format_sexp") ||
+                    (tgt == "rt_b_f64p") ||
+                    (tgt == "rt_b_functionp") ||
+                    (tgt == "rt_b_f64_to_int") ||
+                    (tgt == "rt_b_f64_to_str") ||
+                    (tgt == "rt_b_f64_vecp") ||
+                    (tgt == "rt_b_f64_vec_len") ||
+                    (tgt == "rt_b_f32_vecp") ||
+                    (tgt == "rt_b_f32_vec_len")) {
+                    1
+                } else {
+                    0
+                }
+            }
+            103 => {
+                if ((tgt == "rt_b_gt") || (tgt == "rt_b_ge")) {
+                    2
+                } else {
+                    0
+                }
+            }
+            105 => {
+                if ((tgt == "rt_b_int") ||
+                    (tgt == "rt_b_i64_vecp") ||
+                    (tgt == "rt_b_i64_vec_len") ||
+                    (tgt == "rt_b_i32_vecp") ||
+                    (tgt == "rt_b_i32_vec_len")) {
+                    1
+                } else {
+                    0
+                }
+            }
+            108 => {
+                if ((tgt == "rt_b_len") || (tgt == "rt_b_length") || (tgt == "rt_b_list_to_vec")) {
+                    1
+                } else if ((tgt == "rt_b_lt") || (tgt == "rt_b_le")) {
+                    2
+                } else {
+                    0
+                }
+            }
+            109 => {
+                if ((tgt == "rt_b_mapp") ||
+                    (tgt == "rt_b_map_len") ||
+                    (tgt == "rt_b_map_keys") ||
+                    (tgt == "rt_b_map_from_pairs")) {
+                    1
+                } else if ((tgt == "rt_b_map_get") ||
+                    (tgt == "rt_b_map_has") ||
+                    (tgt == "rt_b_map_del") ||
+                    (tgt == "rt_b_map_merge") ||
+                    (tgt == "rt_b_member")) {
+                    2
+                } else if (tgt == "rt_b_map_put") {
+                    3
+                } else {
+                    0
+                }
+            }
+            110 => {
+                if ((tgt == "rt_b_null") ||
+                    (tgt == "rt_b_not") ||
+                    (tgt == "rt_b_numberp") ||
+                    (tgt == "rt_b_number_to_string")) {
+                    1
+                } else if ((tgt == "rt_b_nth") || (tgt == "rt_b_num_eq")) {
+                    2
+                } else {
+                    0
+                }
+            }
+            112 => {
+                if ((tgt == "rt_b_pairp") ||
+                    (tgt == "rt_b_pidp") ||
+                    (tgt == "rt_b_pvecp") ||
+                    (tgt == "rt_b_pvec_len")) {
+                    1
+                } else if ((tgt == "rt_b_pvec_ref") || (tgt == "rt_b_pvec_push")) {
+                    2
+                } else if (tgt == "rt_b_put") {
+                    3
+                } else {
+                    0
+                }
+            }
+            114 => {
+                if (tgt == "rt_b_reverse") {
+                    1
+                } else {
+                    0
+                }
+            }
+            115 => {
+                if ((tgt == "rt_b_str") ||
+                    (tgt == "rt_b_sym") ||
+                    (tgt == "rt_b_symbolp") ||
+                    (tgt == "rt_b_stringp") ||
+                    (tgt == "rt_b_slicep") ||
+                    (tgt == "rt_b_string_length") ||
+                    (tgt == "rt_b_slice_len") ||
+                    (tgt == "rt_b_string_to_symbol") ||
+                    (tgt == "rt_b_symbol_to_string") ||
+                    (tgt == "rt_b_string_to_number") ||
+                    (tgt == "rt_b_slice_to_string") ||
+                    (tgt == "rt_b_slice_to_symbol")) {
+                    1
+                } else if ((tgt == "rt_b_string_ref") ||
+                    (tgt == "rt_b_string_join") ||
+                    (tgt == "rt_b_slice_ref") ||
+                    (tgt == "rt_b_slice_eq")) {
+                    2
+                } else if ((tgt == "rt_b_substring") ||
+                    (tgt == "rt_b_string_eq_at") ||
+                    (tgt == "rt_b_string_find") ||
+                    (tgt == "rt_b_slice")) {
+                    3
+                } else {
+                    0
+                }
+            }
+            117 => {
+                if ((tgt == "rt_b_u8_vecp") || (tgt == "rt_b_u8_vec_len")) {
+                    1
+                } else {
+                    0
+                }
+            }
+            118 => {
+                if ((tgt == "rt_b_vecp") || (tgt == "rt_b_vec_len")) {
+                    1
+                } else if ((tgt == "rt_b_vec_ref") || (tgt == "rt_b_vec_make")) {
+                    2
+                } else if (tgt == "rt_b_vec_set") {
+                    3
+                } else {
+                    0
+                }
+            }
+            _ => {
+                0
+            }
+        }
+    }
+}
+
+/// Reject raw (`vk == 2`) values passed into guaranteed tagged-`val` SysV argument registers of runtime routine `tgt`.
+// local
+fn xav_amir_rt_val_arg_err(tgt: String, vk: i64, fn_name: String, idx: i64) -> String {
+    let n = xav_amir_rt_val_arg_n(tgt);
+    if (n <= 0) {
+        ""
+    } else if (xav_vk_get(vk, 7) == 2) {
+        concat(fn_name, "@", idx.to_string(), ": raw/unboxed value passed in rdi to ", tgt)
+    } else if ((n >= 2) && (xav_vk_get(vk, 6) == 2)) {
+        concat(fn_name, "@", idx.to_string(), ": raw/unboxed value passed in rsi to ", tgt)
+    } else if ((n >= 3) && (xav_vk_get(vk, 2) == 2)) {
+        concat(fn_name, "@", idx.to_string(), ": raw/unboxed value passed in rdx to ", tgt)
+    } else {
+        ""
+    }
+}
+
 /// Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 /// callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
-/// frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-/// `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
+/// frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
+/// `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
 pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val>, fn_name: String, idx: i64) -> String {
     let fpm = al_at(st, 10);
     let dm = xav_cd_dead(al_at(st, 13));
@@ -2454,25 +2712,59 @@ pub fn xav_amir_call_prov_err(op: i64, tgt: Val, st: XaiAmirSt, rt_tbls: Vec<Val
         }
     } else if (xav_amir_vec_scratch_size(tgt) > 0) {
         xav_amir_vec_scratch_err(st, xav_amir_vec_scratch_size(tgt), tgt, fn_name, idx)
+    } else if (tgt == "rt_err_i64_val") {
+        let pe = if al_truthy(&(clean)) {
+            ""
+        } else {
+            xav_amir_check_sysv_n(1, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+        };
+        if (!(pe == "")) {
+            pe
+        } else {
+            xav_amir_rt_val_arg_err(tgt, al_at(st, 5), fn_name, idx)
+        }
     } else if al_truthy(&(xav_trap_label_p(tgt))) {
         ""
-    } else if al_truthy(&(clean)) {
-        ""
     } else if (tgt == "rt_alloc_clo") {
-        xav_amir_check_sysv_n(4, fpm, dm, tgt, -1, 7, -1, fn_name, idx)
-    } else if (tgt == "rt_tail_guard") {
-        xav_amir_check_tg_regs(fpm, dm, tgt, fn_name, idx)
-    } else if (tgt == "rt_tail_guard_chk") {
-        let e0 = xav_amir_check_arg_reg(0, fpm, dm, tgt, -1, -1, -1, fn_name, idx);
-        if (!(e0 == "")) {
-            e0
+        if al_truthy(&(clean)) {
+            ""
         } else {
-            xav_amir_check_arg_reg(11, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+            xav_amir_check_sysv_n(4, fpm, dm, tgt, -1, 7, -1, fn_name, idx)
+        }
+    } else if (tgt == "rt_tail_guard") {
+        if al_truthy(&(clean)) {
+            ""
+        } else {
+            xav_amir_check_tg_regs(fpm, dm, tgt, fn_name, idx)
+        }
+    } else if (tgt == "rt_tail_guard_chk") {
+        if al_truthy(&(clean)) {
+            ""
+        } else {
+            let e0 = xav_amir_check_arg_reg(0, fpm, dm, tgt, -1, -1, -1, fn_name, idx);
+            if (!(e0 == "")) {
+                e0
+            } else {
+                xav_amir_check_arg_reg(11, fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+            }
         }
     } else if (tgt == "rt_call_clo_vec") {
-        xav_amir_check_clo_regs(fpm, dm, tgt, -1, fn_name, idx)
+        if al_truthy(&(clean)) {
+            ""
+        } else {
+            xav_amir_check_clo_regs(fpm, dm, tgt, -1, fn_name, idx)
+        }
     } else {
-        xav_amir_check_sysv_n(xav_amir_rt_arity(tgt), fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+        let pe = if al_truthy(&(clean)) {
+            ""
+        } else {
+            xav_amir_check_sysv_n(xav_amir_rt_arity(tgt), fpm, dm, tgt, -1, -1, -1, fn_name, idx)
+        };
+        if (!(pe == "")) {
+            pe
+        } else {
+            xav_amir_rt_val_arg_err(tgt, al_at(st, 5), fn_name, idx)
+        }
     }
 }
 

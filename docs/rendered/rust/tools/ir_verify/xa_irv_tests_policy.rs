@@ -7937,7 +7937,13 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                                             xav_pol_neg_bsx_cases(),
                                                             append(
                                                                 append(xav_pol_neg_link_cases_a(), xav_pol_neg_link_cases_b()),
-                                                                append(xav_pol_neg_link_adr_cases(), append(xav_pol_neg_vscr_cases(), xav_pol_neg_vscr_ext_cases()))
+                                                                append(
+                                                                    xav_pol_neg_link_adr_cases(),
+                                                                    append(
+                                                                        xav_pol_neg_vscr_cases(),
+                                                                        append(xav_pol_neg_vscr_ext_cases(), xav_pol_neg_r191_low4_cases())
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )

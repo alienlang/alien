@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1044,7 +1044,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         case int64_t{102}:
         {
           return (al_equal(lbl, "rt_fx_ovf") ||
-            al_equal(lbl, "rt_fatal_str") ||
             al_equal(lbl, "rt_f64_both") ||
             al_equal(lbl, "rt_f64_box") ||
             al_equal(lbl, "rt_f64_box_slow") ||
@@ -1263,11 +1262,30 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when `lbl` is a runtime-internal argument-taking `rt_err_*` helper that compiled user MIR never calls directly
+/// (user MIR only emits `rt_err_i64_val` and 0-argument error traps).
+// local
+[[nodiscard]] bool xav_amir_rt_internal_err_p(std::string lbl) {
+  return ((al_len(lbl) >= int64_t{10}) &&
+    al_string_eq_at(lbl, int64_t{0}, "rt_err_") &&
+    (al_equal(lbl, "rt_err_i64_msg") ||
+      al_equal(lbl, "rt_err_arity_clo") ||
+      al_equal(lbl, "rt_err_vsz") ||
+      al_equal(lbl, "rt_err_expects") ||
+      al_equal(lbl, "rt_err_len_type") ||
+      al_equal(lbl, "rt_err_not_f64") ||
+      al_equal(lbl, "rt_err_not_i64v") ||
+      al_equal(lbl, "rt_err_not_f64v") ||
+      al_equal(lbl, "rt_err_not_f32v") ||
+      al_equal(lbl, "rt_err_not_i32v") ||
+      al_equal(lbl, "rt_err_not_u8v")));
+}
+
 /// Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-/// Explicitly excludes `rt_err_i64_msg`, an internal returning helper matched by `rt_err_*` in `xav-trap-label-p`.
+/// Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
 // local
 [[nodiscard]] bool xav_amir_rt_callable_fast_p(std::string lbl) {
-  if (al_equal(lbl, "rt_err_i64_msg")) {
+  if (xav_amir_rt_internal_err_p(lbl)) {
     return false;
   } else if (al_string_eq_at(lbl, int64_t{0}, "rt_b_")) {
     return true;
@@ -3017,10 +3035,250 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Count of leading SysV argument registers (`rdi`, `rsi`, `rdx`) that MUST hold tagged Alien values (never `vk == 2`
+/// `'raw`, such as a forged tag-2/tag-5 immediate) for runtime routine `tgt`, or 0 when arguments may be raw.
+// local
+[[nodiscard]] int64_t xav_amir_rt_val_arg_n(std::string tgt) {
+  if (al_equal(tgt, "rt_err_i64_val") ||
+    al_equal(tgt, "rt_neg") ||
+    al_equal(tgt, "rt_f64_unbox") ||
+    al_equal(tgt, "rt_val_to_i64") ||
+    al_equal(tgt, "rt_val_to_raw_i64") ||
+    al_equal(tgt, "rt_fbip_reverse")) {
+    return int64_t{1};
+  } else if (al_equal(tgt, "rt_str_append2") ||
+    al_equal(tgt, "rt_add2") ||
+    al_equal(tgt, "rt_add2_fold") ||
+    al_equal(tgt, "rt_sub2") ||
+    al_equal(tgt, "rt_sub2_fold") ||
+    al_equal(tgt, "rt_mul2") ||
+    al_equal(tgt, "rt_mul2_fold") ||
+    al_equal(tgt, "rt_div2") ||
+    al_equal(tgt, "rt_mod2") ||
+    al_equal(tgt, "rt_cmp") ||
+    al_equal(tgt, "rt_cmp_i") ||
+    al_equal(tgt, "rt_equal_bool")) {
+    return int64_t{2};
+  } else if (al_equal(tgt, "rt_fbip_vec_set") || al_equal(tgt, "rt_fbip_map_put")) {
+    return int64_t{3};
+  } else if (!((al_len(tgt) >= int64_t{6}) && al_string_eq_at(tgt, int64_t{0}, "rt_b_"))) {
+    return int64_t{0};
+  } else {
+    const auto xar_case_k = al_at_c<5>(tgt);
+    if (al_is_int(xar_case_k)) {
+      switch (al_int(xar_case_k)) {
+        case int64_t{97}:
+        {
+          if (al_equal(tgt, "rt_b_at") || al_equal(tgt, "rt_b_assoc")) {
+            return int64_t{2};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{99}:
+        {
+          if (al_equal(tgt, "rt_b_car") ||
+            al_equal(tgt, "rt_b_cdr") ||
+            al_equal(tgt, "rt_b_cadr") ||
+            al_equal(tgt, "rt_b_cddr") ||
+            al_equal(tgt, "rt_b_caar") ||
+            al_equal(tgt, "rt_b_cdar") ||
+            al_equal(tgt, "rt_b_char_code")) {
+            return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_cons") || al_equal(tgt, "rt_b_char_code_at")) {
+            return int64_t{2};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{101}:
+        {
+          if (al_equal(tgt, "rt_b_eq") || al_equal(tgt, "rt_b_equal")) {
+            return int64_t{2};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{102}:
+        {
+          if (al_equal(tgt, "rt_b_format_sexp") ||
+            al_equal(tgt, "rt_b_f64p") ||
+            al_equal(tgt, "rt_b_functionp") ||
+            al_equal(tgt, "rt_b_f64_to_int") ||
+            al_equal(tgt, "rt_b_f64_to_str") ||
+            al_equal(tgt, "rt_b_f64_vecp") ||
+            al_equal(tgt, "rt_b_f64_vec_len") ||
+            al_equal(tgt, "rt_b_f32_vecp") ||
+            al_equal(tgt, "rt_b_f32_vec_len")) {
+            return int64_t{1};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{103}:
+        {
+          if (al_equal(tgt, "rt_b_gt") || al_equal(tgt, "rt_b_ge")) {
+            return int64_t{2};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{105}:
+        {
+          if (al_equal(tgt, "rt_b_int") ||
+            al_equal(tgt, "rt_b_i64_vecp") ||
+            al_equal(tgt, "rt_b_i64_vec_len") ||
+            al_equal(tgt, "rt_b_i32_vecp") ||
+            al_equal(tgt, "rt_b_i32_vec_len")) {
+            return int64_t{1};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{108}:
+        {
+          if (al_equal(tgt, "rt_b_len") ||
+            al_equal(tgt, "rt_b_length") ||
+            al_equal(tgt, "rt_b_list_to_vec")) {
+            return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_lt") || al_equal(tgt, "rt_b_le")) {
+            return int64_t{2};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{109}:
+        {
+          if (al_equal(tgt, "rt_b_mapp") ||
+            al_equal(tgt, "rt_b_map_len") ||
+            al_equal(tgt, "rt_b_map_keys") ||
+            al_equal(tgt, "rt_b_map_from_pairs")) {
+            return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_map_get") ||
+            al_equal(tgt, "rt_b_map_has") ||
+            al_equal(tgt, "rt_b_map_del") ||
+            al_equal(tgt, "rt_b_map_merge") ||
+            al_equal(tgt, "rt_b_member")) {
+            return int64_t{2};
+          } else if (al_equal(tgt, "rt_b_map_put")) {
+            return int64_t{3};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{110}:
+        {
+          if (al_equal(tgt, "rt_b_null") ||
+            al_equal(tgt, "rt_b_not") ||
+            al_equal(tgt, "rt_b_numberp") ||
+            al_equal(tgt, "rt_b_number_to_string")) {
+            return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_nth") || al_equal(tgt, "rt_b_num_eq")) {
+            return int64_t{2};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{112}:
+        {
+          if (al_equal(tgt, "rt_b_pairp") ||
+            al_equal(tgt, "rt_b_pidp") ||
+            al_equal(tgt, "rt_b_pvecp") ||
+            al_equal(tgt, "rt_b_pvec_len")) {
+            return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_pvec_ref") || al_equal(tgt, "rt_b_pvec_push")) {
+            return int64_t{2};
+          } else if (al_equal(tgt, "rt_b_put")) {
+            return int64_t{3};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{114}:
+        {
+          if (al_equal(tgt, "rt_b_reverse")) {
+            return int64_t{1};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{115}:
+        {
+          if (al_equal(tgt, "rt_b_str") ||
+            al_equal(tgt, "rt_b_sym") ||
+            al_equal(tgt, "rt_b_symbolp") ||
+            al_equal(tgt, "rt_b_stringp") ||
+            al_equal(tgt, "rt_b_slicep") ||
+            al_equal(tgt, "rt_b_string_length") ||
+            al_equal(tgt, "rt_b_slice_len") ||
+            al_equal(tgt, "rt_b_string_to_symbol") ||
+            al_equal(tgt, "rt_b_symbol_to_string") ||
+            al_equal(tgt, "rt_b_string_to_number") ||
+            al_equal(tgt, "rt_b_slice_to_string") ||
+            al_equal(tgt, "rt_b_slice_to_symbol")) {
+            return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_string_ref") ||
+            al_equal(tgt, "rt_b_string_join") ||
+            al_equal(tgt, "rt_b_slice_ref") ||
+            al_equal(tgt, "rt_b_slice_eq")) {
+            return int64_t{2};
+          } else if (al_equal(tgt, "rt_b_substring") ||
+            al_equal(tgt, "rt_b_string_eq_at") ||
+            al_equal(tgt, "rt_b_string_find") ||
+            al_equal(tgt, "rt_b_slice")) {
+            return int64_t{3};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{117}:
+        {
+          if (al_equal(tgt, "rt_b_u8_vecp") || al_equal(tgt, "rt_b_u8_vec_len")) {
+            return int64_t{1};
+          } else {
+            return int64_t{0};
+          }
+        }
+        case int64_t{118}:
+        {
+          if (al_equal(tgt, "rt_b_vecp") || al_equal(tgt, "rt_b_vec_len")) {
+            return int64_t{1};
+          } else if (al_equal(tgt, "rt_b_vec_ref") || al_equal(tgt, "rt_b_vec_make")) {
+            return int64_t{2};
+          } else if (al_equal(tgt, "rt_b_vec_set")) {
+            return int64_t{3};
+          } else {
+            return int64_t{0};
+          }
+        }
+        default: break;
+      }
+    }
+    return int64_t{0};
+  }
+}
+
+/// Reject raw (`vk == 2`) values passed into guaranteed tagged-`val` SysV argument registers of runtime routine `tgt`.
+// local
+[[nodiscard]] std::string xav_amir_rt_val_arg_err(std::string tgt, int64_t vk, std::string fn_name, int64_t idx) {
+  const auto n = xav_amir_rt_val_arg_n(tgt);
+  if (n <= int64_t{0}) {
+    return "";
+  } else if (xav_vk_get(vk, int64_t{7}) == int64_t{2}) {
+    return al_cat(fn_name, "@", al_str(idx), ": raw/unboxed value passed in rdi to ", tgt);
+  } else if ((n >= int64_t{2}) && (xav_vk_get(vk, int64_t{6}) == int64_t{2})) {
+    return al_cat(fn_name, "@", al_str(idx), ": raw/unboxed value passed in rsi to ", tgt);
+  } else if ((n >= int64_t{3}) && (xav_vk_get(vk, int64_t{2}) == int64_t{2})) {
+    return al_cat(fn_name, "@", al_str(idx), ": raw/unboxed value passed in rdx to ", tgt);
+  } else {
+    return "";
+  }
+}
+
 /// Intra-procedural argument provenance check for direct `rt_*` calls/jumps, direct user calls/tail-jumps (against the
 /// callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
-/// frame-pointer and call-clobbered-dead rules (with audited exceptions for `rt_alloc_clo`, `rt_tail_guard`,
-/// `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers; a trap label is exempt only after those).
+/// frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
+/// `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
 [[nodiscard]] std::string xav_amir_call_prov_err(int64_t op, auto tgt, XaiAmirSt st, std::vector<AlVal> rt_tbls, std::string fn_name, int64_t idx) {
   const auto fpm = al_at_c<10>(st);
   const auto dm = xav_cd_dead(al_at_c<13>(st));
@@ -3136,41 +3394,59 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       fn_name,
       idx
     );
+  } else if (al_equal(tgt, "rt_err_i64_val")) {
+    const auto pe = [&]() -> AlVal {
+      if (al_truthy(clean)) {
+        return "";
+      } else {
+        return xav_amir_check_sysv_n(
+          int64_t{1},
+          fpm,
+          dm,
+          tgt,
+          int64_t{-1},
+          int64_t{-1},
+          int64_t{-1},
+          fn_name,
+          idx
+        );
+      }
+    }();
+    if (!(al_equal(pe, ""))) {
+      return pe;
+    } else {
+      return xav_amir_rt_val_arg_err(al_narrow<std::string>(tgt), al_at_c<5>(st), fn_name, idx);
+    }
   } else if (al_truthy(xav_trap_label_p(tgt))) {
     return "";
-  } else if (al_truthy(clean)) {
-    return "";
   } else if (al_equal(tgt, "rt_alloc_clo")) {
-    return xav_amir_check_sysv_n(
-      int64_t{4},
-      fpm,
-      dm,
-      tgt,
-      int64_t{-1},
-      int64_t{7},
-      int64_t{-1},
-      fn_name,
-      idx
-    );
-  } else if (al_equal(tgt, "rt_tail_guard")) {
-    return xav_amir_check_tg_regs(fpm, dm, tgt, fn_name, idx);
-  } else if (al_equal(tgt, "rt_tail_guard_chk")) {
-    const auto e0 = xav_amir_check_arg_reg(
-      int64_t{0},
-      fpm,
-      dm,
-      tgt,
-      int64_t{-1},
-      int64_t{-1},
-      int64_t{-1},
-      fn_name,
-      idx
-    );
-    if (!(al_equal(e0, ""))) {
-      return e0;
+    if (al_truthy(clean)) {
+      return "";
     } else {
-      return xav_amir_check_arg_reg(
-        int64_t{11},
+      return xav_amir_check_sysv_n(
+        int64_t{4},
+        fpm,
+        dm,
+        tgt,
+        int64_t{-1},
+        int64_t{7},
+        int64_t{-1},
+        fn_name,
+        idx
+      );
+    }
+  } else if (al_equal(tgt, "rt_tail_guard")) {
+    if (al_truthy(clean)) {
+      return "";
+    } else {
+      return xav_amir_check_tg_regs(fpm, dm, tgt, fn_name, idx);
+    }
+  } else if (al_equal(tgt, "rt_tail_guard_chk")) {
+    if (al_truthy(clean)) {
+      return "";
+    } else {
+      const auto e0 = xav_amir_check_arg_reg(
+        int64_t{0},
         fpm,
         dm,
         tgt,
@@ -3180,21 +3456,51 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         fn_name,
         idx
       );
+      if (!(al_equal(e0, ""))) {
+        return e0;
+      } else {
+        return xav_amir_check_arg_reg(
+          int64_t{11},
+          fpm,
+          dm,
+          tgt,
+          int64_t{-1},
+          int64_t{-1},
+          int64_t{-1},
+          fn_name,
+          idx
+        );
+      }
     }
   } else if (al_equal(tgt, "rt_call_clo_vec")) {
-    return xav_amir_check_clo_regs(fpm, dm, tgt, int64_t{-1}, fn_name, idx);
+    if (al_truthy(clean)) {
+      return "";
+    } else {
+      return xav_amir_check_clo_regs(fpm, dm, tgt, int64_t{-1}, fn_name, idx);
+    }
   } else {
-    return xav_amir_check_sysv_n(
-      xav_amir_rt_arity(al_narrow<std::string>(tgt)),
-      fpm,
-      dm,
-      tgt,
-      int64_t{-1},
-      int64_t{-1},
-      int64_t{-1},
-      fn_name,
-      idx
-    );
+    const auto pe = [&]() -> AlVal {
+      if (al_truthy(clean)) {
+        return "";
+      } else {
+        return xav_amir_check_sysv_n(
+          xav_amir_rt_arity(al_narrow<std::string>(tgt)),
+          fpm,
+          dm,
+          tgt,
+          int64_t{-1},
+          int64_t{-1},
+          int64_t{-1},
+          fn_name,
+          idx
+        );
+      }
+    }();
+    if (!(al_equal(pe, ""))) {
+      return pe;
+    } else {
+      return xav_amir_rt_val_arg_err(al_narrow<std::string>(tgt), al_at_c<5>(st), fn_name, idx);
+    }
   }
 }
 

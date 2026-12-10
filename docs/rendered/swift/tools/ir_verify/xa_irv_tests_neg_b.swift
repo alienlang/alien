@@ -2434,6 +2434,7 @@ private func xavAirNegGroup25() -> [Any] {
             xavAmirCatchRetTailSeq(4),
             [
                 [0, 12],
+                [4, 7, 7],
                 [4, 6, 7],
                 [70, 10, 224],
                 [22, 10, 4],
@@ -2774,9 +2775,12 @@ private func xavAirNegGroup26() -> [Any] {
                 [142, 5, -8, 4],
                 [9, "rt_type_err"],
                 [0, 12],
+                [4, 7, 7],
                 [4, 6, 7],
                 [9, "rt_b_cons"],
                 [3, 5, -48, 0],
+                [4, 7, 7],
+                [4, 6, 7],
                 [9, "rt_b_cons"],
                 [2, 7, 5, -48],
                 [9, "rt_b_car"],
@@ -3070,7 +3074,15 @@ private func xavAirNegGroup27() -> [Any] {
             xavAmirCatchExitSeq(),
             [[4, 1, 1094795585], [3, 5, -48, 1], [0, 20]],
             xavAmirCatchRetTailSeq(2),
-            [[0, 12], [4, 6, 7], [2, 0, 5, -48], [3, 5, -40, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [
+                [0, 12],
+                [4, 7, 7],
+                [4, 6, 7],
+                [2, 0, 5, -48],
+                [3, 5, -40, 0],
+                [9, "rt_b_cons"],
+                [9, "rt_type_err"]
+            ]
         ),
         xavAmirNegSegs(
             "air-mir-neg-r35-h1-pop-rc-nslots",
@@ -3096,7 +3108,15 @@ private func xavAirNegGroup27() -> [Any] {
             xavAmirCatchExitSeq(),
             [[142, 5, -8, 4], [4, 1, 1094795585], [3, 5, -48, 1], [0, 20]],
             xavAmirCatchRetTailSeq(2),
-            [[0, 12], [4, 6, 7], [2, 0, 5, -48], [3, 5, -16, 0], [9, "rt_b_cons"], [9, "rt_type_err"]]
+            [
+                [0, 12],
+                [4, 7, 7],
+                [4, 6, 7],
+                [2, 0, 5, -48],
+                [3, 5, -16, 0],
+                [9, "rt_b_cons"],
+                [9, "rt_type_err"]
+            ]
         ),
         xavAmirNegSegs(
             "air-mir-neg-r35-h1-nested-wrong-handler",
@@ -3469,6 +3489,7 @@ private func xavAirNegGroup28() -> [Any] {
                 [19, 5],
                 [21],
                 [0, 12],
+                [4, 7, 7],
                 [4, 6, 7],
                 [3, 5, -40, 0],
                 [9, "rt_b_cons"],
@@ -3532,6 +3553,7 @@ private func xavAirNegGroup28() -> [Any] {
                                 [19, 5],
                                 [21],
                                 [0, 12],
+                                [4, 7, 7],
                                 [4, 6, 7],
                                 [3, 5, -40, 0],
                                 [9, "rt_b_cons"],
@@ -3582,6 +3604,7 @@ private func xavAirNegGroup28() -> [Any] {
                                 [19, 5],
                                 [21],
                                 [0, 12],
+                                [4, 7, 7],
                                 [4, 6, 7],
                                 [3, 5, -40, 0],
                                 [9, "rt_b_cons"],
@@ -3799,6 +3822,7 @@ private func xavAirNegGroup29() -> [Any] {
                 [4, 7, 7],
                 [9, "rt_unwind_return"],
                 [0, 12],
+                [4, 7, 7],
                 [4, 6, 7],
                 [9, "rt_b_cons"],
                 [9, "rt_type_err"]
@@ -3968,6 +3992,7 @@ private func xavAirNegGroup29() -> [Any] {
             [19, 5],
             [21],
             [0, 12],
+            [4, 7, 7],
             [4, 6, 7],
             [3, 5, -16, 0],
             [9, "rt_b_cons"],
@@ -4144,6 +4169,7 @@ private func xavAirNegGroup29() -> [Any] {
             [19, 5],
             [21],
             [0, 12],
+            [4, 7, 7],
             [4, 6, 7],
             [3, 5, -16, 0],
             [9, "rt_b_cons"],
@@ -4946,6 +4972,7 @@ private func xavAirNegGroup31() -> [Any] {
                 [19, 5],
                 [21],
                 [0, 12],
+                [4, 7, 7],
                 [4, 6, 7],
                 [3, 5, -16, 0],
                 [9, "rt_b_cons"],
@@ -5179,6 +5206,7 @@ private func xavAirNegGroup31() -> [Any] {
             [4, 6, 7],
             [9, "rt_type_err"],
             [0, 12],
+            [4, 7, 7],
             [4, 6, 7],
             [3, 5, -16, 0],
             [9, "rt_b_cons"],
