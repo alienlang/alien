@@ -1315,7 +1315,19 @@
                        (null (map-keys (cs/netbrokerv2ext-dom-receipt-counts ex3)))
                        (null (map-keys (cs/netbrokerv2ext-closing-retire ex3)))
                        (fx= (corev2/net-v2-dom-receipt-total st3-sw 5 1) 0))
-                  "ANET-V2-0-L1: dead-owner net-retire-sweep deletes receipt & prunes count (no ghost RECEIPT-RETIRED)" ok)))
+                  "ANET-V2-0-L1: dead-owner net-retire-sweep deletes receipt & prunes count (no ghost RECEIPT-RETIRED)" ok))
+         ;; Live-owner net-poll-v2 consuming the final RECEIPT-RETIRED prunes dom-receipt-counts map key
+         (r4 (corev2/net-request-v2 st0 c-br br-slot 1 1 "https://api.example.com/" "GET" nil "" 0 nil))
+         (o4 (cs/netcallresult-outcome r4))
+         (h4 (abi/netoutcome-handle o4))
+         (hg4 (abi/netoutcome-handle-gen o4))
+         (cr4 (corev2/net-close-retire (cs/netcallresult-state r4) c-br h4 hg4 5000))
+         (st4-sw (corev2/net-retire-sweep (cs/netcallresult-state cr4) h4 t))
+         (p4 (corev2/net-poll-v2 st4-sw c-br h4 hg4))
+         (ex4 (cs/netbrokerstate-v2-ext (cs/netcallresult-state p4)))
+         (ok (chk (and (equal (abi/netoutcome-code (cs/netcallresult-outcome p4)) "close_retired")
+                       (null (map-keys (cs/netbrokerv2ext-dom-receipt-counts ex4))))
+                  "net-poll-v2 prunes zeroed dom-receipt-counts entry on final RECEIPT-RETIRED consumption" ok)))
     ok))
 
 ;; Main entry point for the AlienNet Phase 1 adversarial test runner.
