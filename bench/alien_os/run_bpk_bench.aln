@@ -682,7 +682,9 @@
          (h-loc (if (null home) "" (sh/path-join home ".local/include/libtpms/tpm_library.h")))
          (a-loc (if (null home) "" (sh/path-join home ".local/lib/libtpms.a")))
          (has-loc (and (fx> (len h-loc) 0) (sh/file-p h-loc) (sh/file-p a-loc)))
-         (has-sys (sh/file-p "/usr/include/libtpms/tpm_library.h"))
+         (has-sys (and (sh/file-p "/usr/include/libtpms/tpm_library.h")
+                       (or (sh/file-p "/usr/lib64/libtpms.so") (sh/file-p "/usr/lib/x86_64-linux-gnu/libtpms.so")
+                           (sh/file-p "/usr/lib/libtpms.so") (sh/file-p "/usr/lib64/libtpms.a"))))
          (gcc-p (sh/which "gcc"))
          (ld-p (sh/which "ld")))
     (cond
@@ -722,7 +724,7 @@
                                            "-mno-sse" "-mno-sse2" "-mno-mmx" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                            (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj) ""))
                     (r6 (sh/exec-cmd (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib"
-                                           "-z" "max-page-size=0x1000" "--no-warn-rwx-segments"
+                                           "-z" "max-page-size=0x1000"
                                            ent-obj gst-obj s1-obj "-o" gst-elf) ""))
                     (r7 (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
                                            (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-o" vmm-bin) "")))
