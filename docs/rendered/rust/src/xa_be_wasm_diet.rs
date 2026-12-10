@@ -3562,7 +3562,7 @@ fn xa_be_wasm_root_insts(insts: Val, i: Val, n: Val, dm: Val, acc: Val) -> Val {
             } else {
                 a0
             }
-        } } else { (if (op == "l.alloc") { cons("rt_alloc_slow", cons("rt_alloc", cons("rt_gc_run", a0))) } else { (if (op == "l.alloc.fill") { cons(
+        } } else { (if (op == "l.alloc") { cons("rt_cons_slow", cons("rt_alloc_slow", cons("rt_alloc", cons("rt_gc_run", a0)))) } else { (if (op == "l.alloc.fill") { cons(
             "rt_alloc_slow",
             cons("rt_alloc", cons("rt_gc_run", cons("rt_wasm_alloc_fill", cons("rt_rem_slot", a0))))
         ) } else { (if (op == "l.store.wb") { cons("rt_rem_slot", a0) } else { (if (op == "h.clo.new") { if (xa_list_len(args) > 1) {
@@ -3575,7 +3575,7 @@ fn xa_be_wasm_root_insts(insts: Val, i: Val, n: Val, dm: Val, acc: Val) -> Val {
                 "rt_arena_exit",
                 cons("rt_arena_exit_mv", cons("rt_arena_unwind_to_depth", cons("rt_w2p_wasm_arena_unwind", a0)))
             )
-        ) } else { (if (op == "l.bswap") { cons("rt_wasm_bswap64", a0) } else { (if (op == "l.mulh") { cons("rt_wasm_mulh", a0) } else { (if (op == "l.umulh") { cons("rt_wasm_umulh", a0) } else { (if (op == "l.sys") { cons(concat("rt_wasm_sys_", xa_air_v_op_arg1(head(args)).to_string()), a0) } else { (if ((op == "l.fma") || (op == "v.fma")) { cons("rt_fma_soft_f64", cons("rt_fma_soft_f32", a0)) } else { (if ((op == "l.fmsub") || (op == "v.fmsub")) { cons("rt_fmsub_soft_f64", cons("rt_fmsub_soft_f32", a0)) } else { (if (op == "l.f16.to.f32") { cons("rt_f16_to_f32", a0) } else { (if (op == "l.f32.to.f16") { cons("rt_f32_to_f16", a0) } else { a0 }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) });
+        ) } else { (if (op == "l.bswap") { cons("rt_wasm_bswap64", a0) } else { (if (op == "l.mulh") { cons("rt_wasm_mulh", a0) } else { (if (op == "l.umulh") { cons("rt_wasm_umulh", a0) } else { (if (op == "l.sys") { cons(concat("rt_wasm_sys_", xa_air_v_op_arg1(head(args)).to_string()), a0) } else { (if ((op == "l.fma") || (op == "v.fma")) { cons("rt_fma_soft_f64", cons("rt_fma_soft_f32", a0)) } else { (if ((op == "l.fmsub") || (op == "v.fmsub")) { cons("rt_fmsub_soft_f64", cons("rt_fmsub_soft_f32", a0)) } else { (if ((op == "l.f16.widen") || (op == "v.f16.widen")) { cons("rt_f16_to_f32", a0) } else { (if ((op == "l.f16.narrow") || (op == "v.f16.narrow")) { cons("rt_f32_to_f16", a0) } else { a0 }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) });
         xa_be_wasm_root_insts(insts, al_wrap((i + 1)), n, dm, a1)
     }
 }

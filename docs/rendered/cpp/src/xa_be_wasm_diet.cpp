@@ -5192,7 +5192,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return a0;
         }
       } else if (al_equal(op, "l.alloc")) {
-        return al_cons("rt_alloc_slow", al_cons("rt_alloc", al_cons("rt_gc_run", a0)));
+        return al_cons("rt_cons_slow", al_cons("rt_alloc_slow", al_cons("rt_alloc", al_cons("rt_gc_run", a0))));
       } else if (al_equal(op, "l.alloc.fill")) {
         return al_cons("rt_alloc_slow", al_cons("rt_alloc", al_cons("rt_gc_run", al_cons("rt_wasm_alloc_fill", al_cons("rt_rem_slot", a0)))));
       } else if (al_equal(op, "l.store.wb")) {
@@ -5224,9 +5224,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return al_cons("rt_fma_soft_f64", al_cons("rt_fma_soft_f32", a0));
       } else if (al_equal(op, "l.fmsub") || al_equal(op, "v.fmsub")) {
         return al_cons("rt_fmsub_soft_f64", al_cons("rt_fmsub_soft_f32", a0));
-      } else if (al_equal(op, "l.f16.to.f32")) {
+      } else if (al_equal(op, "l.f16.widen") || al_equal(op, "v.f16.widen")) {
         return al_cons("rt_f16_to_f32", a0);
-      } else if (al_equal(op, "l.f32.to.f16")) {
+      } else if (al_equal(op, "l.f16.narrow") || al_equal(op, "v.f16.narrow")) {
         return al_cons("rt_f32_to_f16", a0);
       } else {
         return a0;
