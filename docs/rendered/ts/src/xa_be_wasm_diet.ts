@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 105 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 109 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1830,6 +1830,186 @@ function xaBeWasmDietErrorRoutines(): unknown {
         [sym("sys-void"), sym("exit_group"), 1n],
         [sym("ret")]
       ]
+    ],
+    [
+      sym("routine"),
+      "rt_err_vsz",
+      [[sym("mx"), sym("i64")]],
+      sym("->"),
+      null,
+      [sym("attrs"), sym("noguard"), sym("noreturn")],
+      [sym("call-void"), "rt_restore_heap_regs"],
+      [
+        sym("if"),
+        [
+          sym("not"),
+          [
+            sym("or"),
+            [sym("=="), sym("mx"), 33554432n],
+            [sym("=="), sym("mx"), 134217724n],
+            [sym("=="), sym("mx"), 268435456n]
+          ]
+        ],
+        [sym("tailcall"), "rt_prim_oob"]
+      ],
+      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_err_pfx"]],
+      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_ef_vsz1"]],
+      [
+        sym("let"),
+        [
+          [sym("buf"), sym("ptr"), [sym("alloca"), 16n]],
+          [sym("idx"), sym("i64"), 16n],
+          [sym("u"), sym("i64"), sym("mx")]
+        ],
+        [
+          sym("while"),
+          [sym("!="), sym("u"), 0n],
+          [sym("set!"), sym("idx"), [sym("-"), sym("idx"), 1n]],
+          [
+            sym("store"),
+            sym("i8"),
+            sym("buf"),
+            sym("idx"),
+            [sym("trunc"), sym("i8"), [sym("+"), [sym("urem"), sym("u"), 10n], 48n]]
+          ],
+          [sym("set!"), sym("u"), [sym("udiv"), sym("u"), 10n]]
+        ],
+        [
+          sym("call-void"),
+          "rt_write_all",
+          2n,
+          [sym("+"), [sym("ptr->i64"), sym("buf")], sym("idx")],
+          [sym("-"), 16n, sym("idx")]
+        ]
+      ],
+      [sym("call-void"), "rt_write_cstr", 2n, [sym("data"), "rt_d_ef_vsz2"]],
+      [sym("sys-void"), sym("exit_group"), 1n],
+      [sym("ret")]
+    ]
+  ];
+}
+
+/** Subtype-pruned `rt_err_i64_msg` omitting unconstructible subtype error strings from closed-world `.data`. */
+// local
+function xaBeWasmDietErrI64Routine(caps: unknown): unknown {
+  const nop = [sym("set!"), sym("sub"), sym("sub")];
+  const aBig = (
+    al_truthy((caps.get("has-big") ?? null))
+      ? [sym("if"), [sym("=="), sym("tg"), 6n], [sym("ret"), [sym("data"), "rt_d_msg_i64ovf"]]]
+      : [sym("set!"), sym("tg"), sym("tg")]
+  );
+  const aSym = (
+    al_truthy((caps.get("uses-syms") ?? null))
+      ? [sym("if"), [sym("=="), sym("tg"), 3n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_sym"]]]
+      : [sym("set!"), sym("tg"), sym("tg")]
+  );
+  const aVec = (
+    al_truthy((caps.get("has-vec") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 104n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_vec"]]]
+      : nop
+  );
+  const aF32v = (
+    al_truthy((caps.get("has-f32v") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 88n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f32v"]]]
+      : nop
+  );
+  const aI64v = (
+    al_truthy((caps.get("has-i64v") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 136n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i64v"]]]
+      : nop
+  );
+  const aMap = (
+    al_truthy((caps.get("has-map") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 168n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_map"]]]
+      : nop
+  );
+  const aI32v = (
+    al_truthy((caps.get("has-i32v") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 184n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_i32v"]]]
+      : nop
+  );
+  const aSlc = (
+    al_truthy((caps.get("has-slice") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 200n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_slice"]]]
+      : nop
+  );
+  const aF64 = (
+    al_truthy((caps.get("has-f64") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 216n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64"]]]
+      : nop
+  );
+  const aU8v = (
+    al_truthy((caps.get("has-u8v") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 248n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_u8v"]]]
+      : nop
+  );
+  const aF64v = (
+    al_truthy((caps.get("has-f64v") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 56n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_f64v"]]]
+      : nop
+  );
+  const aPid = (
+    al_truthy((caps.get("has-pid") ?? null))
+      ? [sym("if"), [sym("=="), sym("sub"), 72n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pid"]]]
+      : nop
+  );
+  const aSt = (
+    (al_truthy((caps.get("has-f64s") ?? null)) || al_truthy((caps.get("has-i64s") ?? null)))
+      ? [
+        sym("if"),
+        [sym("or"), [sym("=="), sym("sub"), 120n], [sym("=="), sym("sub"), 152n]],
+        [sym("ret"), [sym("data"), "rt_d_msg_i64ty_struct"]]
+      ]
+      : nop
+  );
+  return [
+    sym("routine"),
+    "rt_err_i64_msg",
+    [[sym("w"), sym("i64")]],
+    sym("->"),
+    [sym("val")],
+    [sym("attrs"), sym("noguard")],
+    [
+      sym("let"),
+      [[sym("tg"), sym("i64"), [sym("and"), sym("w"), 7n]]],
+      aBig,
+      [sym("if"), [sym("=="), sym("tg"), 0n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_int"]]],
+      [sym("if"), [sym("=="), sym("tg"), 1n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_pair"]]],
+      [sym("if"), [sym("=="), sym("tg"), 2n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_str"]]],
+      aSym,
+      [sym("if"), [sym("=="), sym("tg"), 4n], [sym("ret"), [sym("data"), "rt_d_msg_i64ty_fn"]]],
+      [
+        sym("if"),
+        [sym("=="), sym("tg"), 5n],
+        [
+          sym("if"),
+          [sym("u<"), sym("w"), 4096n],
+          [sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]],
+          [
+            sym("let"),
+            [
+              [
+                sym("sub"),
+                sym("i64"),
+                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n]
+              ]
+            ],
+            aVec,
+            aF32v,
+            aI64v,
+            aMap,
+            aI32v,
+            aSlc,
+            aF64,
+            aU8v,
+            aF64v,
+            aPid,
+            aSt,
+            [sym("ret"), [sym("data"), "rt_d_msg_i64ty_obj"]]
+          ]
+        ]
+      ],
+      [sym("ret"), [sym("data"), "rt_d_msg_i64ty_nil"]]
     ]
   ];
 }
@@ -5468,7 +5648,10 @@ function xaBeWasmRtDietOverridesFor(caps: unknown, rtSet: unknown, compactP: unk
       xaBeWasmDietAtRoutine(caps, rtSet),
       cons(
         xaBeWasmDietStrRoutine(caps, rtSet),
-        cons(xaBeWasmDietFmtInnerRoutine(caps, rtSet), cons(xaBeWasmDietKeyCmpAtomRoutine(caps), r3))
+        cons(
+          xaBeWasmDietFmtInnerRoutine(caps, rtSet),
+          cons(xaBeWasmDietErrI64Routine(caps), cons(xaBeWasmDietKeyCmpAtomRoutine(caps), r3))
+        )
       )
     )
   );
@@ -6720,9 +6903,106 @@ function xaBeWasmEmitPrintSpPfx(fd: unknown, ops: unknown, src: unknown, attrs: 
   }
 }
 
-/** Rewrite string-proven `rt_b_print`/`rt_b_print_err` and fixnum `rt_b_str` calls in block instructions `i..n-1`. */
+/**
+ * Detect a tag-0 fixnum guard `((l.and (l.val.bits x) 7) == 0)` or `(!= 0)` in block `insts` for `cond-nm`.
+ * Returns `(cons var eq-p)` (`eq-p` true when `cond-nm` true implies fixnum, false when `cond-nm` false implies fixnum).
+ */
 // local
-function xaBeWasmSpecInsts(insts: unknown, i: unknown, n: unknown, sm: unknown, gm: unknown, fm: unknown, acc: unknown): unknown {
+function xaBeWasmBlkTag0Var(insts: unknown, i: unknown, n: unknown, condNm: unknown, bm: unknown, am: unknown, em: unknown): unknown {
+  if ((i >= n)) {
+    return (em.get(condNm) ?? null);
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    const ds = xaAirInstDsts(ins);
+    const dn = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const bm1 = (
+      (al_truthy(dn) &&
+        al_equal(op, "l.val.bits") &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("var")))
+        ? mapPut(bm, dn, xaAirVOpArg1(head(args)))
+        : bm
+    );
+    const am1 = (
+      (al_truthy(dn) &&
+        al_equal(op, "l.and") &&
+        pairp(tail(args)) &&
+        al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+        al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+        al_equal(xaAirVOpArg1(nth(1n, args)), 7n) &&
+        al_truthy((bm1.get(xaAirVOpArg1(head(args))) ?? null)))
+        ? mapPut(am, dn, (bm1.get(xaAirVOpArg1(head(args))) ?? null))
+        : am
+    );
+    const em1 = (
+      (al_truthy(dn) &&
+        (al_equal(op, "l.eq") || al_equal(op, "l.ne")) &&
+        pairp(tail(args)) &&
+        al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+        al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i")) &&
+        al_equal(xaAirVOpArg1(nth(1n, args)), 0n) &&
+        al_truthy((am1.get(xaAirVOpArg1(head(args))) ?? null)))
+        ? mapPut(em, dn, cons((am1.get(xaAirVOpArg1(head(args))) ?? null), al_equal(op, "l.eq")))
+        : em
+    );
+    return xaBeWasmBlkTag0Var(insts, al_wrap((i + 1n)), n, condNm, bm1, am1, em1);
+  }
+}
+
+/** Attach tag-0 fixnum guard vars strictly to single-predecessor guarded targets (`in-cnt[t] == 1`). */
+// local
+function xaBeWasmSeedFixGuards(blks: unknown, bi: unknown, nb: unknown, entry: unknown, reach: unknown, inCnt: unknown, fg: unknown): unknown {
+  if ((bi >= nb)) {
+    return fg;
+  } else {
+    const b = xaAirVBlkAt(blks, bi);
+    const bn = xaAirBlkName(b);
+    if (((reach.get(bn) ?? null) === null)) {
+      return xaBeWasmSeedFixGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, fg);
+    } else {
+      const tm = xaAirBlkTerm(b);
+      const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
+      const targs = ((tm === null) ? null : xaAirTermArgs(tm));
+      const fg1 = (
+        (al_equal(top, "br") &&
+          (xaListLen(targs) >= 3n) &&
+          al_eq(xaAirVOpTag(head(targs)), sym("var")) &&
+          al_eq(head(nth(1n, targs)), sym("blk-ref")) &&
+          al_eq(head(nth(2n, targs)), sym("blk-ref")))
+          ? (() => {
+            const gv = xaBeWasmBlkTag0Var(xaAirBlkInsts(b), 0n, xaAirVNinsts(xaAirBlkInsts(b)), xaAirVOpArg1(head(targs)), new Map(), new Map(), new Map());
+            if ((gv === null)) {
+              return fg;
+            } else {
+              const tgt = nth(1n, (al_truthy(tail(gv)) ? nth(1n, targs) : nth(2n, targs)));
+              const oth = nth(1n, (al_truthy(tail(gv)) ? nth(2n, targs) : nth(1n, targs)));
+              const ic = (() => {
+                const v = (inCnt.get(tgt) ?? null);
+                if ((v === null)) {
+                  return 0n;
+                } else {
+                  return v;
+                }
+              })();
+              if (((!(al_equal(tgt, entry))) && (!(al_equal(tgt, bn))) && (!(al_equal(tgt, oth))) && (ic === 1n))) {
+                return mapPut(fg, tgt, head(gv));
+              } else {
+                return fg;
+              }
+            }
+          })()
+          : fg
+      );
+      return xaBeWasmSeedFixGuards(blks, al_wrap((bi + 1n)), nb, entry, reach, inCnt, fg1);
+    }
+  }
+}
+
+/** Rewrite string-proven `rt_b_print`/`rt_b_print_err` and string/fixnum `rt_b_str` calls in block instructions `i..n-1`. */
+// local
+function xaBeWasmSpecInsts(insts: unknown, i: unknown, n: unknown, sm: unknown, gm: unknown, fm: unknown, fgm: unknown, acc: unknown): unknown {
   if ((i >= n)) {
     return acc;
   } else {
@@ -6735,9 +7015,14 @@ function xaBeWasmSpecInsts(insts: unknown, i: unknown, n: unknown, sm: unknown, 
     const at = xaAirInstAttrs(ins);
     if ((al_equal(nm, "rt_b_str") &&
       (xaListLen(cargs) === 1n) &&
+      al_truthy(xaBeWasmAllStrOpsP(cargs, sm, gm)))) {
+      return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(xaAirMkInst(xaAirInstDsts(ins), "h.refine", cargs, xaAirInstFacts(ins), src, at), acc));
+    } else if ((al_equal(nm, "rt_b_str") &&
+      (xaListLen(cargs) === 1n) &&
       al_eq(xaAirVOpTag(head(cargs)), sym("var")) &&
-      al_truthy((fm.get(xaAirVOpArg1(head(cargs))) ?? null)))) {
-      return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, cons(
+      (al_truthy((fm.get(xaAirVOpArg1(head(cargs))) ?? null)) ||
+        ((!(fgm === null)) && al_truthy((fgm.get(xaAirVOpArg1(head(cargs))) ?? null)))))) {
+      return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(
         xaAirMkInst(
           xaAirInstDsts(ins),
           "call.rt",
@@ -6752,7 +7037,7 @@ function xaBeWasmSpecInsts(insts: unknown, i: unknown, n: unknown, sm: unknown, 
       al_truthy(xaBeWasmAllStrOpsP(cargs, sm, gm)))) {
       const fd = (al_equal(nm, "rt_b_print") ? 1n : 2n);
       if ((cargs === null)) {
-        return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, cons(
+        return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(
           xaAirMkInst(
             xaAirInstDsts(ins),
             "call.rt",
@@ -6765,7 +7050,7 @@ function xaBeWasmSpecInsts(insts: unknown, i: unknown, n: unknown, sm: unknown, 
         ));
       } else {
         const pr = xaBeWasmEmitPrintSpPfx(fd, cargs, src, at, acc);
-        return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, cons(
+        return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(
           xaAirMkInst(
             xaAirInstDsts(ins),
             "call.rt",
@@ -6778,22 +7063,23 @@ function xaBeWasmSpecInsts(insts: unknown, i: unknown, n: unknown, sm: unknown, 
         ));
       }
     } else {
-      return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, cons(ins, acc));
+      return xaBeWasmSpecInsts(insts, al_wrap((i + 1n)), n, sm, gm, fm, fgm, cons(ins, acc));
     }
   }
 }
 
-/** Rewrite all blocks of one function for flow-sensitive string-print and fixnum-`str` specialization. */
+/** Rewrite all blocks of one function for flow-sensitive string-print and string/fixnum-`str` specialization. */
 // local
-function xaBeWasmSpecBlks(blks: unknown, bi: unknown, nb: unknown, reach: unknown, eff: unknown, sm: unknown, fm: unknown, acc: unknown): unknown {
+function xaBeWasmSpecBlks(blks: unknown, bi: unknown, nb: unknown, reach: unknown, eff: unknown, feff: unknown, sm: unknown, fm: unknown, acc: unknown): unknown {
   if ((bi >= nb)) {
     return xaAirListToVec(reverse(acc));
   } else {
     const b = xaAirVBlkAt(blks, bi);
     const bn = xaAirBlkName(b);
     const gm = (((reach.get(bn) ?? null) === null) ? null : xaBeWasmBlkGm(bn, eff));
+    const fgm = (((reach.get(bn) ?? null) === null) ? null : xaBeWasmBlkGm(bn, feff));
     const insts = xaAirBlkInsts(b);
-    const irev = xaBeWasmSpecInsts(insts, 0n, xaAirVNinsts(insts), sm, gm, fm, null);
+    const irev = xaBeWasmSpecInsts(insts, 0n, xaAirVNinsts(insts), sm, gm, fm, fgm, null);
     const tm = xaAirBlkTerm(b);
     const top = ((tm === null) ? "" : al_str(xaAirTermOp(tm)));
     const targs = ((tm === null) ? null : xaAirTermArgs(tm));
@@ -6807,7 +7093,8 @@ function xaBeWasmSpecBlks(blks: unknown, bi: unknown, nb: unknown, reach: unknow
       al_truthy(xaBeWasmAllStrOpsP(tail(targs), sm, gm))) ? cons(irev, xaAirMkTerm("trap", [[sym("imm-sym"), "user_str"], nth(1n, targs)], tsrc, tat)) : ((al_equal(tnm, "rt_b_str") &&
       (xaListLen(tcargs) === 1n) &&
       al_eq(xaAirVOpTag(head(tcargs)), sym("var")) &&
-      al_truthy((fm.get(xaAirVOpArg1(head(tcargs))) ?? null))) ? cons(
+      (al_truthy((fm.get(xaAirVOpArg1(head(tcargs))) ?? null)) ||
+        ((!(fgm === null)) && al_truthy((fgm.get(xaAirVOpArg1(head(tcargs))) ?? null))))) ? cons(
       irev,
       xaAirMkTerm("tailcall.rt", cons([sym("imm-sym"), "rt_b_number_to_string"], tcargs), tsrc, tat)
     ) : (((al_equal(tnm, "rt_b_print") || al_equal(tnm, "rt_b_print_err")) &&
@@ -6831,7 +7118,7 @@ function xaBeWasmSpecBlks(blks: unknown, bi: unknown, nb: unknown, reach: unknow
         );
       }
     })() : cons(irev, tm))));
-    return xaBeWasmSpecBlks(blks, al_wrap((bi + 1n)), nb, reach, eff, sm, fm, cons(
+    return xaBeWasmSpecBlks(blks, al_wrap((bi + 1n)), nb, reach, eff, feff, sm, fm, cons(
       xaAirMkBlk(
         xaAirBlkId(b),
         bn,
@@ -6845,7 +7132,23 @@ function xaBeWasmSpecBlks(blks: unknown, bi: unknown, nb: unknown, reach: unknow
   }
 }
 
-/** Apply flow-sensitive string-print and fixnum-`str` specialization across function list `fns`. */
+/** Seed `sm` and `fm` from proven closed-world parameter facts (`(kind string)` and `"fix"`) on `ps`. */
+// local
+function xaBeWasmSfSeedParams(ps: unknown, sm: unknown, fm: unknown): unknown {
+  if ((ps === null)) {
+    return cons(sm, fm);
+  } else {
+    const p = head(ps);
+    const pn = xaAirVParamName(p);
+    const fs = xaAirVParamFacts(p);
+    const kf = xaAirVGetFact(fs, "kind");
+    const isS = (pairp(kf) && al_equal(al_str(tail(kf)), "string"));
+    const isF = xaAirVHasFactP(fs, "fix");
+    return xaBeWasmSfSeedParams(tail(ps), (al_truthy(isS) ? mapPut(sm, pn, true) : sm), (al_truthy(isF) ? mapPut(fm, pn, true) : fm));
+  }
+}
+
+/** Apply flow-sensitive string-print and string/fixnum-`str` specialization across function list `fns`. */
 // local
 function xaBeWasmSpecPrintFns(fns: unknown, dm: unknown, acc: unknown): unknown {
   if ((fns === null)) {
@@ -6860,11 +7163,15 @@ function xaBeWasmSpecPrintFns(fns: unknown, dm: unknown, acc: unknown): unknown 
           ? fn
           : (() => {
             const entry = xaAirBlkName(xaAirVBlkAt(blks, 0n));
-            const st = xaBeWasmSfBlks(blks, 0n, nb, dm, new Map(), new Map(), new Map(), new Map());
+            const p0 = xaBeWasmSfSeedParams(xaAirFnParams(fn), new Map(), new Map());
+            const p1 = xaBeWasmSfSeedParams(xaAirBlkParams(xaAirVBlkAt(blks, 0n)), head(p0), tail(p0));
+            const st = xaBeWasmSfBlks(blks, 0n, nb, dm, head(p1), tail(p1), new Map(), new Map());
             const reach = xaBeWasmCfgReach([entry], new Map(), nth(3n, st));
             const rcfg = xaBeWasmBuildReachCfg(blks, 0n, nb, reach, nth(3n, st), new Map(), new Map(), new Map());
             const sg = xaBeWasmSeedGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), new Map());
             const eff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), sg);
+            const fg = xaBeWasmSeedFixGuards(blks, 0n, nb, entry, reach, nth(0n, rcfg), new Map());
+            const feff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1n, rcfg), fg);
             const sm = xaBeWasmBparamStrs(blks, nb, reach, nth(0n, rcfg), nth(2n, rcfg), eff, nth(0n, st));
             return xaAirMkFn(
               xaAirFnName(fn),
@@ -6872,7 +7179,7 @@ function xaBeWasmSpecPrintFns(fns: unknown, dm: unknown, acc: unknown): unknown 
               xaAirFnRets(fn),
               xaAirFnEffects(fn),
               xaAirFnCaps(fn),
-              xaBeWasmSpecBlks(blks, 0n, nb, reach, eff, sm, nth(1n, st), null),
+              xaBeWasmSpecBlks(blks, 0n, nb, reach, eff, feff, sm, nth(1n, st), null),
               xaAirFnValtbl(fn),
               xaAirFnValord(fn),
               xaAirFnBlkidx(fn),

@@ -2631,19 +2631,25 @@ xa_be_wasm_push_unary(Ins, Op, Fx, Mc, Acc) ->
         ("l.bitcast")(begin
             Svt = xa_be_wasm_vt(Sty),
             Dvt = xa_be_wasm_vt(Dt),
-            R_6 = xa_be_wasm_op(Src, Svt, nil, Fx, Mc, Acc),
-            A1 = case ((Svt =:= 125) andalso (Dvt =:= 126)) of
-                true -> [172 | al_cons(188, al_car(R_6))];
-                false -> case ((Svt =:= 126) andalso (Dvt =:= 125)) of
-                    true -> [190 | al_cons(167, al_car(R_6))];
-                    false -> xa_be_wasm_conv(Svt, Dvt, al_car(R_6))
+            case ((xa_air_v_op_tag(Src) =:= 'imm-i') andalso (Dvt =:= 124)) of
+                true -> [xa_obj_wasm_f64_const_bits(xa_air_v_op_arg1(Src), Acc), Mc, 124];
+                false -> case ((xa_air_v_op_tag(Src) =:= 'imm-i') andalso (Dvt =:= 125)) of
+                    true -> [xa_obj_wasm_f32_const_bits(xa_air_v_op_arg1(Src), Acc), Mc, 125];
+                    false -> R_6 = xa_be_wasm_op(Src, Svt, nil, Fx, Mc, Acc),
+                    A1 = case ((Svt =:= 125) andalso (Dvt =:= 126)) of
+                        true -> [172 | al_cons(188, al_car(R_6))];
+                        false -> case ((Svt =:= 126) andalso (Dvt =:= 125)) of
+                            true -> [190 | al_cons(167, al_car(R_6))];
+                            false -> xa_be_wasm_conv(Svt, Dvt, al_car(R_6))
+                        end
+                    end,
+                    A2 = case ((Dvt =:= 126) andalso (Dt =:= "i32") andalso (not (Svt =:= 125))) of
+                        true -> al_cons(196, A1);
+                        false -> A1
+                    end,
+                    [A2, al_cdr(R_6), Dvt]
                 end
-            end,
-            A2 = case ((Dvt =:= 126) andalso (Dt =:= "i32") andalso (not (Svt =:= 125))) of
-                true -> al_cons(196, A1);
-                false -> A1
-            end,
-            [A2, al_cdr(R_6), Dvt]
+            end
         end),
         ("l.not")(case (Dt =:= "b1") of
             true ->
