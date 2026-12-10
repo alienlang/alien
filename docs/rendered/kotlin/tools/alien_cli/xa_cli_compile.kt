@@ -909,9 +909,10 @@ fun xacDebugInfoErr(opts: XacOpts): Any? {
         (xacNonX64TargetP(opts) != null &&
             !(xacA64TargetP(opts) != null) &&
             !(xacAppleTargetP(opts) != null) &&
+            !(xacAndroidTargetP(opts) != null) &&
             !(xacWindowsTargetP(opts) != null) &&
             !(xacWasmTargetP(opts) != null)) -> {
-            return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)"
+            return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux & Android, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)"
         }
         (xacAppleDebugLinkP(opts) && !xacAppleLinkHostOkP()) -> {
             return "-g with " + run {

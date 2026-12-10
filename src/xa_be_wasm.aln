@@ -2652,6 +2652,7 @@
          (shk-fns (car shk))
          (remap (if (null dbg) (cdr shk) (nth 1 shk)))
          (dbg-rows (if (null dbg) nil (nth 2 shk)))
+         (dbg-lmaps (if (null dbg) nil (nth 3 shk)))
          (exports (xa-be-wasm-remap-exports exports0 remap nil))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
          (types (xa-obj-wasm-pp-types (reverse (get mc6 "typelist")) (car imp-r) shk-fns))
@@ -2665,7 +2666,8 @@
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
                      (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 remap nil)))
-                     (cons 'customs (xa-be-wasm-dwarf-customs (nth 2 types) all-nms dbg-rows nimp (cdr r0) (cdr r1) remap dbg)))))
+                     (cons 'customs (xa-obj-wasm-dwarf-customs (nth 2 types) all-nms dbg-rows dbg-lmaps nimp
+                                      (cdr r0) (cdr r1) remap dbg cmod (get mc6 "dbg-vmaps"))))))
     (xa-obj-wasm-emit spec)))
 
 ;; Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.

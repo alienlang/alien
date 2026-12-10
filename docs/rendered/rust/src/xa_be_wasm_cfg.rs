@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3387,25 +3387,44 @@ fn xa_be_wasm_clr_rewrite(rev: Val, np: Val, cmap: Val, acc: Val) -> Val {
     }
 }
 
-/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
-pub fn xa_be_wasm_color_locals(body_rev: Val, np: Val, locals: Val) -> Val {
+/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+// local
+fn xa_be_wasm_color_locals_map(body_rev: Val, np: Val, locals: Val) -> Val {
     if (locals.is_none() || tail(locals).is_none()) {
-        body_rev
+        cons(body_rev, None)
     } else {
         let lvt = xa_be_wasm_clr_lvt_map(locals, np, HashMap::new());
         let sc = xa_be_wasm_clr_scan(reverse(body_rev), np, 0, vec![vec![0, 0, -1]], 1, map_put(HashMap::new(), 0, -1), map_put(HashMap::new(), 0, 0), None, HashMap::new());
         let linfo = tail(sc);
         if (linfo.len() <= 1) {
-            body_rev
+            cons(body_rev, None)
         } else {
             let by_vt = xa_be_wasm_clr_group_ivs(map_keys(linfo), linfo, head(sc), lvt, HashMap::new());
             let asgn = xa_be_wasm_clr_assign_all(vec![127, 126, 125, 124, 123], by_vt, HashMap::new(), None);
             if (!al_truthy(&(tail(asgn)))) {
-                body_rev
+                cons(body_rev, None)
             } else {
-                xa_be_wasm_clr_rewrite(body_rev, np, head(asgn), None)
+                cons(xa_be_wasm_clr_rewrite(body_rev, np, head(asgn), None), head(asgn))
             }
         }
+    }
+}
+
+/// Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+pub fn xa_be_wasm_color_locals(body_rev: Val, np: Val, locals: Val) -> Val {
+    head(xa_be_wasm_color_locals_map(body_rev, np, locals))
+}
+
+/// Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
+// local
+fn xa_be_wasm_clr_compose_lmap(ks: Val, cmap: Val, lmap: Val) -> Val {
+    if ks.is_none() {
+        lmap
+    } else {
+        let k = head(ks);
+        let c = cmap.get(k);
+        let f = (if c.is_none() { None } else { lmap.get(c) });
+        xa_be_wasm_clr_compose_lmap(tail(ks), cmap, (if f.is_none() { lmap } else { map_put(lmap, k, f) }))
     }
 }
 
@@ -3416,9 +3435,16 @@ fn xa_be_wasm_finish_one(r: Val, tidx: Val, amap: Val, thunks: Val, trap_fn: Val
     let res0 = xa_be_wasm_resolve_body(nth(4, r), amap, thunks, None);
     let res1 = xa_be_wasm_peep_opt(res0, np);
     let rw = xa_obj_wasm_pp_body_rw(res1, np, nth(3, r), nth(2, r), trap_fn);
-    let crev = xa_be_wasm_color_locals(head(rw), np, nth(3, r));
+    let cp = xa_be_wasm_color_locals_map(head(rw), np, nth(3, r));
+    let crev = head(cp);
+    let cmap = tail(cp);
     let lr = xa_obj_wasm_pp_relocal(crev, np, nth(3, r));
-    vec![tidx, head(lr), crev, tail(rw), tail(lr)]
+    let lmap = if mapp(cmap) {
+        xa_be_wasm_clr_compose_lmap(map_keys(cmap), cmap, tail(lr))
+    } else {
+        tail(lr)
+    };
+    vec![tidx, head(lr), crev, tail(rw), lmap]
 }
 
 /// Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.

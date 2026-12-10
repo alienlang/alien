@@ -1212,8 +1212,10 @@
           (let ((dbg (if (fx> (xa-list-len tgt-desc) 8) (nth 8 tgt-desc) nil)))
             (if (null dbg)
               (xa-obj-coff-emit bundle)
-              (let ((tt (xa-cmod-typtbl cmod0)))
-                (xa-obj-coff-emit-dbg bundle dbg (xa-cmod-xcmfuns cmod0) (if (pairp tt) (car tt) nil)))))
+              (let* ((sp (xa-dwo-split-xdbg-bundle bundle))
+                     (tt (xa-cmod-typtbl modf))
+                     (extra (vec (cdr sp) (xa-cmod-xcmdbg modf) (xa-cmod-xcmfuns modf) (if (pairp tt) (car tt) nil))))
+                (xa-obj-coff-emit-dbg (car sp) dbg extra))))
           (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))))
 
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
@@ -1992,13 +1994,13 @@
                       (error (cat "--wasm-min-pages (" (str mn) ") exceeds --wasm-max-pages (" (str mx) ")")) t))
                   t))
          ;; Descriptor slot 8 carries the --wasm-* map (wasm32, with optional "dbg") or `-g` source description
-         ;; (+ prebuilt ctx for ELF64/Mach-O 64, plain spec for Win64 COFF); unset keeps 8 slots.
+         ;; (+ prebuilt ctx for ELF64/Mach-O 64/Android/Win64 COFF); unset keeps 8 slots.
          (tname (xa-tgt-name td0))
          (adbg (cond
                  ((null (get opts "debug-comp-dir")) nil)
-                 ((or (xa-tgt-apple-p td0) (equal tname "x86-64-linux") (equal tname "aarch64-linux"))
+                 ((or (xa-tgt-apple-p td0) (xa-tgt-android-p td0) (xa-tgt-coff-p td0)
+                      (equal tname "x86-64-linux") (equal tname "aarch64-linux"))
                   (let ((d0 (xa-dwarf-obj-cli-dbg opts))) (append d0 (list (xa-dws-ctx (nth 1 d0))))))
-                 ((xa-tgt-coff-p td0) (xa-dwarf-obj-cli-dbg opts))
                  (t nil)))
          (wdbg (if (and (xa-tgt-wasm-p td0) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
          (wo1 (if (null wdbg) wo (put (if (null wo) (map) wo) "dbg" wdbg)))

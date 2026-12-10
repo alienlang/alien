@@ -325,6 +325,12 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline bool al_is_vec(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_str(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
@@ -1455,7 +1461,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+/// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..14 = syms 12..26).
 // local
 [[nodiscard]] AlVal xa_obj_coff_dw_target_sym(auto k) {
   if (al_eq(k, al_sym("text"))) {
@@ -1472,6 +1478,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     return int64_t{22};
   } else if (al_eq(k, al_sym("loc"))) {
     return int64_t{24};
+  } else if (al_eq(k, al_sym("str"))) {
+    return int64_t{26};
   } else {
     throw std::runtime_error(al_str(al_cat("xa-obj-coff-emit-dbg: unknown DWARF reloc target: ", al_str(k))));
   }
@@ -1521,11 +1529,12 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_obj_coff_proc_dw_rels(rels, sec_sz, AlMap{}, nullptr);
 }
 
-/// Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
-/// Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+/// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+/// and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
+/// Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // local
 // effects: (!fs-ro !try)
-[[nodiscard]] AlVal xa_obj_coff_build_dwarf(auto text_s, auto data_s, auto locals, auto globals, auto dbg, auto funs, auto ftypes) {
+[[nodiscard]] AlVal xa_obj_coff_build_dwarf(auto text_s, auto data_s, auto locals, auto globals, auto dbg, auto extra) {
   const auto bs = xa_dwo_m_bundle_syms(al_append(locals, globals), data_s, AlMap{}, AlMap{}, nullptr);
   const auto lmap = al_at_c<0>(bs);
   const auto usrcs = al_nth(int64_t{1}, dbg);
@@ -1547,26 +1556,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto ufs = xa_dw_filter_user(fs, true, nullptr);
   const auto rfs = xa_dw_filter_user(fs, nullptr, nullptr);
   const auto disp = xa_dw_display(dbg);
-  const auto ppr = [&]() -> AlVal {
-    if (al_is_null(funs)) {
-      return al_cons(AlMap{}, "");
-    } else {
-      return xa_dwl_cu_params(
-        ufs,
-        funs,
-        ftypes,
-        text_s,
-        int64_t{0},
-        AlMap{},
-        int64_t{0},
-        nullptr,
-        nullptr
-      );
-    }
-  }();
-  const auto pm = al_head(ppr);
-  const auto loc_s = al_tail(ppr);
-  const auto l1 = xa_dwo_line(ufs, al_at_c<1>(disp), nullptr, int64_t{0});
+  const auto ex = xa_dwo_build_extra(ufs, text_s, sc, extra, nullptr, nullptr, xa_dw_scan_structs(usrcs));
+  const auto uss = al_head(ex);
+  const auto uext = al_tail(ex);
+  const auto loc_s = al_if(al_is_vec(uext), [&]() { return al_at_c<4>(uext); }, [&]() { return ""; });
+  const auto l1 = xa_dwo_line(ufs, al_at_c<1>(disp), uss, int64_t{0});
   const auto l1b = xa_dwo_bytes(l1);
   const auto l2 = xa_dwo_line(
     rfs,
@@ -1577,26 +1571,29 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto line_s = al_cat(l1b, xa_dwo_bytes(l2));
   const auto rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), nullptr);
   const auto rg_s = al_cat(rg1, xa_dw_ranges(xa_dwo_rel_runs(rfs), nullptr));
-  const auto i1 = xa_dwo_cu_info_pm(
+  const auto i1 = xa_dwo_cu_info(
     ufs,
     al_if(al_is_null(al_at_c<1>(disp)), [&]() { return "<unknown>"; }, [&]() { return al_head(al_at_c<1>(disp)); }),
     al_at_c<0>(disp),
     int64_t{0},
     int64_t{0},
     int64_t{0},
-    pm
+    uext,
+    xa_dw_strtab_new()
   );
-  const auto i1b = xa_dwo_bytes(i1);
-  const auto i2 = xa_dwo_cu_info_pm(
+  const auto i1b = al_at_c<0>(i1);
+  const auto i2 = xa_dwo_cu_info(
     rfs,
     "<alien-runtime>",
     al_at_c<2>(disp),
     al_len(rg1),
     al_len(l1b),
     al_len(i1b),
-    nullptr
+    nullptr,
+    al_at_c<1>(i1)
   );
-  const auto info_s = al_cat(i1b, xa_dwo_bytes(i2));
+  const auto info_s = al_cat(i1b, al_at_c<0>(i2));
+  const auto str_s = xa_dw_strtab_bytes(al_at_c<1>(i2));
   const auto a1 = xa_dwo_aranges(xa_dw_runs(ufs, int64_t{0}, nullptr, nullptr), int64_t{0}, int64_t{0});
   const auto a1b = xa_dwo_bytes(a1);
   const auto a2 = xa_dwo_aranges(xa_dw_runs(rfs, int64_t{0}, nullptr, nullptr), al_len(i1b), al_len(a1b));
@@ -1609,7 +1606,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
   const auto fr_s = al_at_c<0>(fr);
   const auto ir = xa_obj_coff_proc_dw_rels(
-    al_append(al_tail(i1), al_tail(i2)),
+    al_append(al_at_c<2>(i1), al_at_c<2>(i2)),
     al_len(info_s),
     AlMap{},
     nullptr
@@ -1641,7 +1638,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     al_list(".debug_ranges", rg_s, AlMap{}, nullptr, c1),
     al_list(".debug_aranges", ar_s, al_tail(ar), al_head(ar), c1),
     al_list(".debug_frame", fr_s, al_tail(frr), al_head(frr), c8),
-    al_list(".debug_loc", loc_s, AlMap{}, nullptr, c1)
+    al_list(".debug_loc", loc_s, AlMap{}, nullptr, c1),
+    al_list(".debug_str", str_s, AlMap{}, nullptr, c1)
   );
 }
 
@@ -1754,10 +1752,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+/// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
 /// `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // effects: (!fs-ro !try)
-[[nodiscard]] AlVal xa_obj_coff_emit_dbg(auto bundle0, auto dbg, auto funs, auto ftypes) {
+[[nodiscard]] AlVal xa_obj_coff_emit_dbg(auto bundle0, auto dbg, auto extra) {
   const auto bundle = xa_obj_prune_bss_bundle(bundle0);
   const auto dsecs = xa_obj_coff_build_dwarf(
     xa_obj_coff_as_str(xa_obj_b_text(bundle)),
@@ -1765,8 +1763,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xa_obj_b_locals(bundle),
     xa_obj_b_globals(bundle),
     dbg,
-    funs,
-    ftypes
+    extra
   );
   return xa_obj_coff_emit_with_dsecs(bundle, dsecs);
 }

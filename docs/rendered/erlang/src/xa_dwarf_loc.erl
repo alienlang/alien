@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 % effects: pmap=1
 -module(alien_mod).
--export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_call_mask/0, xa_dwl_call_mask_a64/0, xa_dwl_bit/1, xa_dwl_a64_bit/1, xa_dwl_a64_w1/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_eff_a64_br/1, xa_dwl_eff_a64_imm/1, xa_dwl_eff_a64_reg/1, xa_dwl_eff_a64_ldst/1, xa_dwl_eff_a64_fp/1, xa_dwl_effect_a64/1, xa_dwl_init/4, xa_dwl_low/2, xa_dwl_step/5, xa_dwl_not/2, xa_dwl_step_all/6, xa_dwl_close/3, xa_dwl_call_stub_p/7, xa_dwl_a64_far_trap_p/7, xa_dwl_walk/8, xa_dwl_target_counts/2, xa_dwl_fn_locs/5, xa_dwl_dwreg/2, xa_dwl_expr/2, xa_dwl_loclist/4, xa_dwl_fn_params/7, xa_dwl_cu_params/9, xa_dwl_local_expr/3, xa_dwl_s8/1, xa_dwl_s32/2, xa_dwl_x64_pfx/4, xa_dwl_x64_fp_store_p/5, xa_dwl_x64_rbp_hit_p/8, xa_dwl_a64_fp_store_p/5, xa_dwl_a64_track_x1617/4, xa_dwl_fp_write_mask_x64/3, xa_dwl_fp_write_mask_a64/1, xa_dwl_prev_map/6, xa_dwl_inst_writes_loc_p/5, xa_dwl_jt_addrs/5, xa_dwl_add_jt_targets/4, xa_dwl_nofall_set/5, xa_dwl_frame_teardown_p/2, xa_dwl_local_end_off/10, xa_dwl_a64_prev_x1617/6, xa_dwl_mem_written_p/11, xa_dwl_find_fn_entry/2, xa_dwl_one_loclist/5, xa_dwl_try_one_var/10, xa_dwl_collect_raw_vars/11, xa_dwl_clip_outer/5, xa_dwl_resolve_shadows/3, xa_dwl_emit_var_locs/6, xa_dwl_fn_vars/13, xa_dwl_param_loc_rels/4, xa_dwl_fn_params_rel/9, xa_dwl_cu_all/15]).
+-export([xa_dwl_param_name/1, xa_dwl_f64_type_p/1, xa_dwl_f64_fn_p/2, xa_dwl_any_f64_p/1, xa_dwl_params/1, xa_dwl_params_loop/2, xa_dwl_call_mask/0, xa_dwl_call_mask_a64/0, xa_dwl_bit/1, xa_dwl_a64_bit/1, xa_dwl_a64_w1/1, xa_dwl_reg/2, xa_dwl_rm/2, xa_dwl_opreg/2, xa_dwl_rm_write/2, xa_dwl_effect/3, xa_dwl_eff_pfx/3, xa_dwl_eff_alu/3, xa_dwl_eff_grp/4, xa_dwl_eff_1b/3, xa_dwl_eff_op/4, xa_dwl_eff_0f/4, xa_dwl_eff_a64_br/1, xa_dwl_eff_a64_imm/1, xa_dwl_eff_a64_reg/1, xa_dwl_eff_a64_ldst/1, xa_dwl_eff_a64_fp/1, xa_dwl_effect_a64/1, xa_dwl_init/4, xa_dwl_low/2, xa_dwl_step/5, xa_dwl_not/2, xa_dwl_step_all/6, xa_dwl_close/3, xa_dwl_call_stub_p/7, xa_dwl_a64_far_trap_p/7, xa_dwl_walk/8, xa_dwl_target_counts/2, xa_dwl_fn_locs/5, xa_dwl_dwreg/2, xa_dwl_ptr_type_p/1, xa_dwl_expr/2, xa_dwl_expr_ptr/2, xa_dwl_loclist/5, xa_dwl_fn_params/7, xa_dwl_cu_params/9, xa_dwl_local_expr/3, xa_dwl_s8/1, xa_dwl_s32/2, xa_dwl_x64_pfx/4, xa_dwl_x64_fp_store_p/5, xa_dwl_x64_rbp_hit_p/8, xa_dwl_a64_fp_store_p/5, xa_dwl_a64_track_x1617/4, xa_dwl_fp_write_mask_x64/3, xa_dwl_fp_write_mask_a64/1, xa_dwl_prev_map/6, xa_dwl_inst_writes_loc_p/5, xa_dwl_jt_addrs/5, xa_dwl_add_jt_targets/4, xa_dwl_nofall_set/5, xa_dwl_frame_teardown_p/2, xa_dwl_local_end_off/10, xa_dwl_a64_prev_x1617/6, xa_dwl_mem_written_p/11, xa_dwl_find_fn_entry/2, xa_dwl_one_loclist/5, xa_dwl_try_one_var/10, xa_dwl_collect_raw_vars/11, xa_dwl_clip_outer/5, xa_dwl_resolve_shadows/3, xa_dwl_emit_var_locs/6, xa_dwl_fn_vars/13, xa_dwl_param_loc_rels/5, xa_dwl_param_type_key/1, xa_dwl_fn_ptypes/2, xa_dwl_fn_params_rel/10, xa_dwl_cu_all/15]).
 
 %% Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
 xa_dwl_param_name(P) ->
@@ -818,18 +818,38 @@ xa_dwl_dwreg(R, A64) ->
         end
     end.
 
+%% True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
+xa_dwl_ptr_type_p(Ty) ->
+    case is_list(Ty) of
+        true ->
+            case xa_dw_prefix_p(Ty, "struct:") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_dw_prefix_p(Ty, "data:")
+            end;
+        false -> nil
+    end.
+
 %% Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
 %% (low three bits clear), as a computed value.
 xa_dwl_expr(R, A64) ->
     xa_dwc_bytes(lists:reverse([al_wrap((112 + xa_dwl_dwreg(R, A64))), 0, 18, 55, 26, 40, 2, 0, 51, 38, 159])).
 
+%% Location expression of a tagged heap pointer in register `r`: clears the 3-bit low heap tag (`word & ~7`)
+%% before `DW_OP_stack_value` so `DW_TAG_pointer_type` dereferences (`p *p`) read the real heap object.
+xa_dwl_expr_ptr(R, A64) ->
+    xa_dwc_bytes(lists:reverse([al_wrap((112 + xa_dwl_dwreg(R, A64))), 0, 55, 32, 26, 159])).
+
 %% Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
-xa_dwl_loclist(Rs, Base, Acc, A64) ->
+xa_dwl_loclist(Rs, Base, Acc, A64, PtrP) ->
     case (Rs =:= nil orelse Rs =:= []) of
         true -> xa_dw_join(lists:reverse(al_cons(xa_dw_join([xa_dw_u64(0), xa_dw_u64(0)]), Acc)));
         false ->
             R = al_car(Rs),
-            E = xa_dwl_expr(al_nth(2, R), A64),
+            E = case al_truthy(PtrP) of
+                true -> xa_dwl_expr_ptr(al_nth(2, R), A64);
+                false -> xa_dwl_expr(al_nth(2, R), A64)
+            end,
             xa_dwl_loclist(
                 al_cdr(Rs),
                 Base,
@@ -841,7 +861,8 @@ xa_dwl_loclist(Rs, Base, Acc, A64) ->
                         E
                     ]
                 ), Acc),
-                A64
+                A64,
+                PtrP
             )
     end.
 
@@ -870,7 +891,7 @@ xa_dwl_fn_params(Names, Ranges, Base, Pos, Loc, Acc, A64) ->
                         A64
                     );
                 false ->
-                    Ll = xa_dwl_loclist(Rs, Base, nil, A64),
+                    Ll = xa_dwl_loclist(Rs, Base, nil, A64, nil),
                     xa_dwl_fn_params(
                         al_cdr(Names),
                         al_cdr(Ranges),
@@ -921,15 +942,19 @@ xa_dwl_cu_params(Fs, Funs, Ftypes, Img, Vb, M, Pos, Loc, A64) ->
             end
     end.
 
-%% DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
-%% location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+%% DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`, or
+%% `"struct:*"`/`"data:*"`) at resolved location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
 xa_dwl_local_expr(Vty, Xloc, A64) ->
     Tag = al_car(Xloc),
     Val = al_cdr(Xloc),
+    PtrP = xa_dwl_ptr_type_p(Vty),
     case (Tag =:= gpr) of
-        true -> case (Vty =:= "val") of
-            true -> xa_dwl_expr(Val, A64);
-            false -> xa_dw_u8(al_wrap((80 + xa_dwl_dwreg(Val, A64))))
+        true -> case al_truthy(PtrP) of
+            true -> xa_dwl_expr_ptr(Val, A64);
+            false -> case (Vty =:= "val") of
+                true -> xa_dwl_expr(Val, A64);
+                false -> xa_dw_u8(al_wrap((80 + xa_dwl_dwreg(Val, A64))))
+            end
         end;
         false -> case ((Tag =:= xmm) orelse (Tag =:= fpr)) of
             true -> Dwr = case al_truthy(A64) of
@@ -942,9 +967,12 @@ xa_dwl_local_expr(Vty, Xloc, A64) ->
             end;
             false -> case (Tag =:= mem) of
                 true -> Fb = (xa_dw_u8(145) ++ xa_dw_sleb(al_wrap((Val - 16)))),
-                case (Vty =:= "val") of
-                    true -> (Fb ++ xa_dwc_bytes(lists:reverse([6, 18, 55, 26, 40, 2, 0, 51, 38, 159])));
-                    false -> Fb
+                case al_truthy(PtrP) of
+                    true -> (Fb ++ xa_dwc_bytes(lists:reverse([6, 55, 32, 26, 159])));
+                    false -> case (Vty =:= "val") of
+                        true -> (Fb ++ xa_dwc_bytes(lists:reverse([6, 18, 55, 26, 40, 2, 0, 51, 38, 159])));
+                        false -> Fb
+                    end
                 end;
                 false -> ""
             end
@@ -1940,23 +1968,58 @@ xa_dwl_fn_vars(Recs, Fstarts, Flo, Fhi, Img, Vb, Pos, Loc, Rels, A64, Rel1, Jts,
     end.
 
 %% Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-xa_dwl_param_loc_rels(Rs, Pos, Rel1, Acc) ->
+xa_dwl_param_loc_rels(Rs, Pos, Rel1, PtrP, Acc) ->
     case ((Rs =:= nil orelse Rs =:= []) orelse (Rel1 =:= nil orelse Rel1 =:= [])) of
         true -> Acc;
         false ->
             R = al_car(Rs),
-            E = xa_dwl_expr(al_nth(2, R), true),
+            E = case al_truthy(PtrP) of
+                true -> xa_dwl_expr_ptr(al_nth(2, R), true);
+                false -> xa_dwl_expr(al_nth(2, R), true)
+            end,
             Esz = al_wrap((18 + al_len(E))),
             xa_dwl_param_loc_rels(
                 al_cdr(Rs),
                 al_wrap((Pos + Esz)),
                 Rel1,
+                PtrP,
                 [al_cons(al_wrap((Pos + 8)), Rel1) | al_cons(al_cons(Pos, Rel1), Acc)]
             )
     end.
 
-%% Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries.
-xa_dwl_fn_params_rel(Names, Ranges, Base, Pos, Loc, Rels, Acc, A64, Rel1) ->
+%% Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
+xa_dwl_param_type_key(Ty) ->
+    case is_list(Ty) of
+        true -> S = string:lowercase(Ty),
+        case (al_truthy(xa_dw_prefix_p(S, "struct:")) orelse al_truthy(xa_dw_prefix_p(S, "data:"))) of
+            true -> S;
+            false -> "val"
+        end;
+        false -> case is_atom(Ty) of
+            true -> xa_dwl_param_type_key(al_str(Ty));
+            false -> case (is_list(Ty) andalso Ty =/= []) of
+                true -> xa_dwl_param_type_key(al_car(Ty));
+                false -> "val"
+            end
+        end
+    end.
+
+%% Parameter type-key list for function `name` from `ftypes` (nil when unavailable).
+xa_dwl_fn_ptypes(Name, Ftypes) ->
+    Hit = case (Ftypes =:= nil orelse Ftypes =:= []) of
+        true -> nil;
+        false -> xa_sb_get(Name, Ftypes)
+    end,
+    case ((is_list(Hit) andalso Hit =/= []) andalso
+        al_pairp(al_cdr(Hit)) andalso
+        al_pairp(al_car(al_cdr(Hit)))) of
+        true -> al_car(al_cdr(Hit));
+        false -> nil
+    end.
+
+%% Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries and
+%% carrying per-parameter type keys `(list name loc-off-or-nil ty-key)`.
+xa_dwl_fn_params_rel(Names, Ptys, Ranges, Base, Pos, Loc, Rels, Acc, A64, Rel1) ->
     case (Names =:= nil orelse Names =:= []) of
         true -> [lists:reverse(Acc), Pos, Loc, Rels];
         false ->
@@ -1964,10 +2027,19 @@ xa_dwl_fn_params_rel(Names, Ranges, Base, Pos, Loc, Rels, Acc, A64, Rel1) ->
                 true -> al_car(Ranges);
                 false -> nil
             end,
+            Tk = case (is_list(Ptys) andalso Ptys =/= []) of
+                true -> xa_dwl_param_type_key(al_car(Ptys));
+                false -> "val"
+            end,
+            Pt1 = case (is_list(Ptys) andalso Ptys =/= []) of
+                true -> al_cdr(Ptys);
+                false -> nil
+            end,
             case (Rs =:= nil orelse Rs =:= []) of
                 true ->
                     xa_dwl_fn_params_rel(
                         al_cdr(Names),
+                        Pt1,
                         case (is_list(Ranges) andalso Ranges =/= []) of
                             true -> al_cdr(Ranges);
                             false -> nil
@@ -1976,21 +2048,23 @@ xa_dwl_fn_params_rel(Names, Ranges, Base, Pos, Loc, Rels, Acc, A64, Rel1) ->
                         Pos,
                         Loc,
                         Rels,
-                        al_cons([al_car(Names)], Acc),
+                        al_cons([al_car(Names), nil, Tk], Acc),
                         A64,
                         Rel1
                     );
                 false ->
-                    Ll = xa_dwl_loclist(Rs, Base, nil, A64),
-                    Pr = xa_dwl_param_loc_rels(Rs, Pos, Rel1, Rels),
+                    PtrP = xa_dwl_ptr_type_p(Tk),
+                    Ll = xa_dwl_loclist(Rs, Base, nil, A64, PtrP),
+                    Pr = xa_dwl_param_loc_rels(Rs, Pos, Rel1, PtrP, Rels),
                     xa_dwl_fn_params_rel(
                         al_cdr(Names),
+                        Pt1,
                         al_cdr(Ranges),
                         Base,
                         al_wrap((Pos + al_len(Ll))),
                         al_cons(Ll, Loc),
                         Pr,
-                        al_cons(al_cons(al_car(Names), Pos), Acc),
+                        al_cons([al_car(Names), Pos, Tk], Acc),
                         A64,
                         Rel1
                     )
@@ -2014,11 +2088,16 @@ xa_dwl_cu_all(Fs, Funs, Ftypes, Img, Vb, FnLocalsMap, VarStarts, Jts, A64, Rel1,
                 true -> xa_dwl_params(xa_sb_get_val(al_at(F, 2), Funs));
                 false -> nil
             end,
+            Ptys = case (Pnames =:= nil orelse Pnames =:= []) of
+                true -> nil;
+                false -> xa_dwl_fn_ptypes(al_at(F, 2), Ftypes)
+            end,
             Pr = case (Pnames =:= nil orelse Pnames =:= []) of
                 true -> [nil, Pos, Loc, Rels];
                 false ->
                     xa_dwl_fn_params_rel(
                         Pnames,
+                        Ptys,
                         xa_dwl_fn_locs(Img, al_wrap((Flo - Vb)), al_wrap((Fhi - Flo)), al_len(Pnames), A64),
                         Flo,
                         Pos,

@@ -945,7 +945,7 @@ func xaObjCoffAsStr(payload any) any {
 	}
 }
 
-// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+// Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..14 = syms 12..26).
 // local
 func xaObjCoffDwTargetSym(k any) any {
 	if alEq(k, alSym("text")) {
@@ -962,6 +962,8 @@ func xaObjCoffDwTargetSym(k any) any {
 		return 22
 	} else if alEq(k, alSym("loc")) {
 		return 24
+	} else if alEq(k, alSym("str")) {
+		return 26
 	} else {
 		panic(alCat("xa-obj-coff-emit-dbg: unknown DWARF reloc target: ", alStr(k)))
 	}
@@ -1000,11 +1002,12 @@ func xaObjCoffDwRelsCheck(rels any, secSz any) any {
 	return xaObjCoffProcDwRels(rels, secSz, map[any]any{}, nil)
 }
 
-// Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
-// Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+// Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+// and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
+// Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 // local
 // !caps: (!fs-ro !try)
-func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any, funs any, ftypes any) any {
+func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any, extra any) any {
 	bs := xaDwoMBundleSyms(append(locals, globals), dataS, map[any]any{}, map[any]any{}, nil)
 	lmap := alAt(bs, 0)
 	usrcs := nth(1, dbg)
@@ -1023,34 +1026,46 @@ func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any,
 	ufs := xaDwFilterUser(fs, true, nil)
 	rfs := xaDwFilterUser(fs, nil, nil)
 	disp := xaDwDisplay(dbg)
-	ppr := func() any { if (funs == nil) { return alCons(map[any]any{}, "") }; return xaDwlCuParams(ufs, funs, ftypes, textS, 0, map[any]any{}, 0, nil, nil) }()
-	pm := alHead(ppr)
-	locS := alTail(ppr)
-	l1 := xaDwoLine(ufs, alAt(disp, 1), nil, 0)
+	ex := xaDwoBuildExtra(ufs, textS, sc, extra, nil, nil, xaDwScanStructs(usrcs))
+	uss := alHead(ex)
+	uext := alTail(ex)
+	locS := func() any { if vecp(uext) { return alAt(uext, 4) }; return "" }()
+	l1 := xaDwoLine(ufs, alAt(disp, 1), uss, 0)
 	l1b := xaDwoBytes(l1)
 	l2 := xaDwoLine(rfs, append(alAt(disp, 3), []any{"<alien-runtime>"}), nil, alLen(l1b))
 	lineS := alCat(l1b, xaDwoBytes(l2))
 	rg1 := xaDwRanges(xaDwoRelRuns(ufs), nil)
 	rgS := alCat(rg1, xaDwRanges(xaDwoRelRuns(rfs), nil))
-	i1 := xaDwoCuInfoPm(
+	i1 := xaDwoCuInfo(
 		ufs,
 		func() any { if (alAt(disp, 1) == nil) { return "<unknown>" }; return alHead(alAt(disp, 1)) }(),
 		alAt(disp, 0),
 		0,
 		0,
 		0,
-		pm,
+		uext,
+		xaDwStrtabNew(),
 	)
-	i1b := xaDwoBytes(i1)
-	i2 := xaDwoCuInfoPm(rfs, "<alien-runtime>", alAt(disp, 2), alLen(rg1), alLen(l1b), alLen(i1b), nil)
-	infoS := alCat(i1b, xaDwoBytes(i2))
+	i1b := alAt(i1, 0)
+	i2 := xaDwoCuInfo(
+		rfs,
+		"<alien-runtime>",
+		alAt(disp, 2),
+		alLen(rg1),
+		alLen(l1b),
+		alLen(i1b),
+		nil,
+		alAt(i1, 1),
+	)
+	infoS := alCat(i1b, alAt(i2, 0))
+	strS := xaDwStrtabBytes(alAt(i2, 1))
 	a1 := xaDwoAranges(xaDwRuns(ufs, 0, nil, nil), 0, 0)
 	a1b := xaDwoBytes(a1)
 	a2 := xaDwoAranges(xaDwRuns(rfs, 0, nil, nil), alLen(i1b), alLen(a1b))
 	arS := alCat(a1b, xaDwoBytes(a2))
 	fr := xaDwcDebugFrame(textS, 0, xaDwCfiFuncs(fs, 0, nil), nil)
 	frS := alAt(fr, 0)
-	ir := xaObjCoffProcDwRels(append(alTail(i1), alTail(i2)), alLen(infoS), map[any]any{}, nil)
+	ir := xaObjCoffProcDwRels(append(alAt(i1, 2), alAt(i2, 2)), alLen(infoS), map[any]any{}, nil)
 	lr := xaObjCoffProcDwRels(append(alTail(l1), alTail(l2)), alLen(lineS), map[any]any{}, nil)
 	ar := xaObjCoffProcDwRels(append(alTail(a1), alTail(a2)), alLen(arS), map[any]any{}, nil)
 	frr := xaObjCoffProcDwRels(xaDwoFrameRel(alAt(fr, 3), nil), alLen(frS), map[any]any{}, nil)
@@ -1064,6 +1079,7 @@ func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any,
 		[]any{".debug_aranges", arS, alTail(ar), alHead(ar), c1},
 		[]any{".debug_frame", frS, alTail(frr), alHead(frr), c8},
 		[]any{".debug_loc", locS, map[any]any{}, nil, c1},
+		[]any{".debug_str", strS, map[any]any{}, nil, c1},
 	}
 }
 
@@ -1148,10 +1164,10 @@ func xaObjCoffPushDwBodies(dsecs any, lays any, acc any) any {
 	}
 }
 
-// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+// Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
 // `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 // !caps: (!fs-ro !try)
-func xaObjCoffEmitDbg(bundle0 any, dbg any, funs any, ftypes any) any {
+func xaObjCoffEmitDbg(bundle0 any, dbg any, extra any) any {
 	bundle := xaObjPruneBssBundle(bundle0)
 	dsecs := xaObjCoffBuildDwarf(
 		xaObjCoffAsStr(xaObjBText(bundle)),
@@ -1159,8 +1175,7 @@ func xaObjCoffEmitDbg(bundle0 any, dbg any, funs any, ftypes any) any {
 		xaObjBLocals(bundle),
 		xaObjBGlobals(bundle),
 		dbg,
-		funs,
-		ftypes,
+		extra,
 	)
 	return xaObjCoffEmitWithDsecs(bundle, dsecs)
 }

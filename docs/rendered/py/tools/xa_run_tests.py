@@ -2511,6 +2511,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             xrt_aln_script(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p5-dwarf-10target-structs (-g)", "", [
+            repo,
+            need_cd,
+            "p5dwarf",
+            xrt_aln_script(repo, "tests/compiler/p5_dwarf_10target_structs_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", [repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-s2-mmio-test", "", [
             repo,

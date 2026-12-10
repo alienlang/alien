@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 171 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 195 fns, 0 structs | 3 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1386,40 +1386,707 @@ def xa_obj_wasm_pp_shake(fs, nimp, roots):
         remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m)
         return cons(xa_obj_wasm_pp_hot_keep(sorted, remap, None), remap)
 
-# Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-def xa_obj_wasm_pp_keep_dbg(fs, i, seen, remap, acc, dacc):
+# Like `xa-obj-wasm-pp-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+def xa_obj_wasm_pp_keep_dbg(fs, i, seen, remap, acc, dacc, lacc):
     if (fs is None):
-        return cons(reverse(acc), reverse(dacc))
+        return [reverse(acc), reverse(dacc), reverse(lacc)]
     elif (seen.get(i) is None):
-        return xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, acc, dacc)
+        return xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, acc, dacc, lacc)
     else:
         f = head(fs)
         fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None)
-        return xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons([nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+        return xa_obj_wasm_pp_keep_dbg(tail(fs), al_wrap((i + 1)), seen, remap, cons([nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc), cons(nth(4, f), lacc))
 
-# Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-def xa_obj_wasm_pp_hot_keep_dbg(es, remap, acc, dacc):
+# Like `xa-obj-wasm-pp-hot-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+def xa_obj_wasm_pp_hot_keep_dbg(es, remap, acc, dacc, lacc):
     if (es is None):
-        return cons(reverse(acc), reverse(dacc))
+        return [reverse(acc), reverse(dacc), reverse(lacc)]
     else:
         f = tail(tail(head(es)))
         fxr = xa_obj_wasm_pp_fix_dbg(nth(2, f), remap, nth(4, f), None, 0, None)
-        return xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons([nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc))
+        return xa_obj_wasm_pp_hot_keep_dbg(tail(es), remap, cons([nth(0, f), nth(1, f), head(fxr)], acc), cons(tail(fxr), dacc), cons(nth(4, f), lacc))
 
-# Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+# Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
 def xa_obj_wasm_pp_shake_dbg(fs, nimp, roots):
     seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, {}), {})
     imp_m = xa_obj_wasm_pp_imp_map(0, nimp, {})
     if (al_wrap((nimp + al_len(seen))) <= 128):
         remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m)
-        kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None)
-        return [head(kr), remap, tail(kr)]
+        kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None, None)
+        return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
     else:
         cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
         sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
         remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m)
-        kr = xa_obj_wasm_pp_hot_keep_dbg(sorted, remap, None, None)
-        return [head(kr), remap, tail(kr)]
+        kr = xa_obj_wasm_pp_hot_keep_dbg(sorted, remap, None, None, None)
+        return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
+
+# Record per-user-function Wasm local map, local types, param types and `dbg-locals` on `mc` when `-g` is active.
+def xa_obj_wasm_rec_dbg_vmap(mc, rt_p, nm, fn, fx, pv):
+    if (al_truthy(rt_p) or (xa_be_wasm_o(mc, "dbg") is None)):
+        return mc
+    else:
+        vm0 = mc.get("dbg-vmaps")
+        dl = xa_air_v_get_attr(xa_air_fn_attrs(fn), "dbg-locals")
+        rec = [fx.get("loc"), fx.get("lvt"), pv, (tail(dl) if pairp(dl) else None)]
+        return map_put(mc, "dbg-vmaps", map_put((vm0 if mapp(vm0) else {}), str(nm), rec))
+
+# Map final user function index -> t for original user range `[i, end)` through `remap`.
+# local
+def xa_obj_wasm_dw_user_set(i, end, remap, m):
+    if (i >= end):
+        return m
+    else:
+        ni = remap.get(i)
+        return xa_obj_wasm_dw_user_set(al_wrap((i + 1)), end, remap, (m if (ni is None) else map_put(m, ni, True)))
+
+# Look up `(file . line)` for Wasm debug function name `nm` in source scan `lmap`.
+# local
+def xa_obj_wasm_dw_fl(nm, lmap):
+    k = xa_dw_line_key(nm)
+    h = lmap.get(nm)
+    if (h is None):
+        return lmap.get(k)
+    else:
+        return h
+
+# Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+# local
+def xa_obj_wasm_dw_subs(spans, names, drows, lmaps, user_set, lmap, idx, acc):
+    if (spans is None):
+        return reverse(acc)
+    else:
+        sp = head(spans)
+        low = head(sp)
+        sz = tail(sp)
+        nm = (head(names) if pairp(names) else None)
+        stmts = (head(drows) if pairp(drows) else None)
+        lm = (head(lmaps) if pairp(lmaps) else None)
+        fl = (
+            xa_obj_wasm_dw_fl(nm, lmap)
+            if ((not (user_set.get(idx) is None)) and stringp(nm) and (sz > 0))
+            else None
+        )
+        return xa_obj_wasm_dw_subs(tail(spans), (tail(names) if pairp(names) else None), (tail(drows) if pairp(drows) else None), (tail(lmaps) if pairp(lmaps) else None), user_set, lmap, al_wrap((idx + 1)), (acc if (fl is None) else cons([nm, head(fl), tail(fl), low, sz, stmts, lm], acc)))
+
+# Compute `(cons min-low max-end)` across subprogram records `subs`.
+# local
+def xa_obj_wasm_dw_bounds(subs, lo, hi):
+    if (subs is None):
+        return cons(lo, hi)
+    else:
+        s = head(subs)
+        a = nth(3, s)
+        b = al_wrap((a + nth(4, s)))
+        return xa_obj_wasm_dw_bounds(tail(subs), (a if (a < lo) else lo), (b if (b > hi) else hi))
+
+# DWARF v4 `.debug_abbrev` for WebAssembly (`addr_size = 4`, params/locals via `DW_OP_WASM_location`, inlines, structs).
+# local
+def xa_obj_wasm_dw_abbrev():
+    return xa_dwc_bytes(
+        reverse(
+            [
+                1,
+                17,
+                1,
+                37,
+                14,
+                19,
+                5,
+                3,
+                14,
+                27,
+                14,
+                16,
+                23,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
+                2,
+                46,
+                0,
+                3,
+                14,
+                58,
+                6,
+                59,
+                6,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
+                3,
+                46,
+                1,
+                3,
+                14,
+                58,
+                6,
+                59,
+                6,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
+                4,
+                36,
+                0,
+                3,
+                14,
+                62,
+                11,
+                11,
+                11,
+                0,
+                0,
+                5,
+                5,
+                0,
+                3,
+                14,
+                73,
+                19,
+                2,
+                24,
+                0,
+                0,
+                6,
+                52,
+                0,
+                3,
+                14,
+                58,
+                15,
+                59,
+                15,
+                73,
+                19,
+                2,
+                24,
+                0,
+                0,
+                7,
+                46,
+                0,
+                3,
+                14,
+                58,
+                15,
+                59,
+                15,
+                32,
+                11,
+                0,
+                0,
+                8,
+                29,
+                0,
+                49,
+                19,
+                17,
+                1,
+                18,
+                6,
+                88,
+                15,
+                89,
+                15,
+                0,
+                0,
+                9,
+                29,
+                1,
+                49,
+                19,
+                17,
+                1,
+                18,
+                6,
+                88,
+                15,
+                89,
+                15,
+                0,
+                0,
+                10,
+                19,
+                1,
+                3,
+                14,
+                11,
+                15,
+                0,
+                0,
+                11,
+                13,
+                0,
+                3,
+                14,
+                73,
+                19,
+                56,
+                15,
+                0,
+                0,
+                12,
+                15,
+                0,
+                11,
+                11,
+                73,
+                19,
+                0,
+                0,
+                0
+            ]
+        )
+    )
+
+# Encode `DW_OP_WASM_location 0x00 <uleb128 idx>, DW_OP_stack_value` as a `DW_FORM_exprloc` byte string.
+# local
+def xa_obj_wasm_dw_loc_expr(idx):
+    e = xa_dw_join([xa_dw_u8(237), xa_dw_u8(0), xa_dw_uleb(idx), xa_dw_u8(159)])
+    return (xa_dw_uleb(al_len(e)) + e)
+
+# Emit one Wasm DWARF base type (abbrev 4) into `st`, returning `(bytes . st1)`.
+# local
+def xa_obj_wasm_dw_one_bt(name, enc, sz, st):
+    sr = xa_dw_strtab_add(name, st)
+    return cons(xa_dw_join([xa_dw_u8(4), xa_dw_u32(head(sr)), xa_dw_u8(enc), xa_dw_u8(sz)]), tail(sr))
+
+# Emit the four Wasm base types (`aln_value`, `i64`, `f64`, `b1`) from CU offset `off`: `#(bytes ty-map st1)`.
+# local
+def xa_obj_wasm_dw_base_types(off, st):
+    r0 = xa_obj_wasm_dw_one_bt("aln_value", 5, 8, st)
+    o1 = al_wrap((off + 7))
+    r1 = xa_obj_wasm_dw_one_bt("i64", 5, 8, tail(r0))
+    o2 = al_wrap((o1 + 7))
+    r2 = xa_obj_wasm_dw_one_bt("f64", 4, 8, tail(r1))
+    o3 = al_wrap((o2 + 7))
+    r3 = xa_obj_wasm_dw_one_bt("b1", 2, 1, tail(r2))
+    tm = map_put(map_put(map_put(map_put({}, "val", off), "i64", o1), "f64", o2), "b1", o3)
+    return [xa_dw_join([head(r0), head(r1), head(r2), head(r3)]), tm, tail(r3)]
+
+# Emit Wasm `DW_TAG_member` DIEs (abbrev 11) for struct fields `fs`: `(bytes . st1)`.
+# local
+def xa_obj_wasm_dw_members(fs, ty_map, st, parts):
+    if (fs is None):
+        return cons(xa_dw_join(reverse(parts)), st)
+    else:
+        f = head(fs)
+        sr = xa_dw_strtab_add(al_at(f, 0), st)
+        t0 = ty_map.get(al_at(f, 1))
+        ty = (t0 if numberp(t0) else ty_map.get("val"))
+        die = xa_dw_join([xa_dw_u8(11), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_dw_uleb(al_at(f, 2))])
+        return xa_obj_wasm_dw_members(tail(fs), ty_map, tail(sr), cons(die, parts))
+
+# Emit Wasm `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs: `#(bytes ty-map1 st1)`.
+# local
+def xa_obj_wasm_dw_structs(specs, ty_map, off, st, parts):
+    if (specs is None):
+        return [xa_dw_join(reverse(parts)), ty_map, st]
+    else:
+        sp = head(specs)
+        sr = xa_dw_strtab_add(al_at(sp, 0), st)
+        head_2 = xa_dw_join([xa_dw_u8(10), xa_dw_u32(head(sr)), xa_dw_uleb(al_at(sp, 2))])
+        mr = xa_obj_wasm_dw_members(al_at(sp, 3), ty_map, tail(sr), None)
+        sdie = xa_dw_join([head_2, head(mr), xa_dw_u8(0)])
+        slen = al_len(sdie)
+        poff = al_wrap((off + slen))
+        pdie = xa_dw_join([xa_dw_u8(12), xa_dw_u8(4), xa_dw_u32(off)])
+        tlen = al_wrap((slen + al_len(pdie)))
+        return xa_obj_wasm_dw_structs(tail(specs), map_put(ty_map, al_at(sp, 1), poff), al_wrap((off + tlen)), tail(mr), cons(pdie, cons(sdie, parts)))
+
+# Emit Wasm abstract `DW_TAG_subprogram` DIEs (abbrev 7) for inlined `callees`: `#(bytes abs-map st1)`.
+# local
+def xa_obj_wasm_dw_abs_subs(callees, lmap, off, st, parts, m):
+    if (callees is None):
+        return [xa_dw_join(reverse(parts)), m, st]
+    else:
+        nm = head(callees)
+        fl = (xa_dw_get2(lmap, nm, xa_dw_line_key(nm)) if mapp(lmap) else None)
+        file = (head(fl) if pairp(fl) else 1)
+        line = (tail(fl) if pairp(fl) else 1)
+        sr = xa_dw_strtab_add(nm, st)
+        die = xa_dw_join([xa_dw_u8(7), xa_dw_u32(head(sr)), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)])
+        return xa_obj_wasm_dw_abs_subs(tail(callees), lmap, al_wrap((off + al_len(die))), tail(sr), cons(die, parts), map_put(m, nm, off))
+
+# Build `#(abs-lo abs-hi chain)` segments for inline tree construction from one Wasm function's `(rel-off . src)` rows.
+# local
+def xa_obj_wasm_dw_inl_segs(stmts, low, sz, acc):
+    if (stmts is None):
+        return reverse(acc)
+    else:
+        r = head(stmts)
+        rest = tail(stmts)
+        ro = head(r)
+        ch = xa_dws_src_chain(tail(r))
+        nxt = (head(head(rest)) if (pairp(rest) and (head(head(rest)) < sz)) else sz)
+        return xa_obj_wasm_dw_inl_segs(rest, low, sz, (
+            cons([al_wrap((low + ro)), al_wrap((low + nxt)), ch], acc)
+            if ((ro >= 0) and (ro < nxt))
+            else acc
+        ))
+
+# Build map `sub-low -> inline-tree-nodes` across all Wasm user subprograms `subs`.
+# local
+def xa_obj_wasm_dw_inlm(subs, m):
+    if (subs is None):
+        return m
+    else:
+        s = head(subs)
+        low = nth(3, s)
+        segs = xa_obj_wasm_dw_inl_segs(nth(5, s), low, nth(4, s), None)
+        nodes = (None if (segs is None) else xa_dws_inl_build_level(segs, 0, None))
+        return xa_obj_wasm_dw_inlm(tail(subs), (m if (nodes is None) else map_put(m, low, nodes)))
+
+# Mutual helper for nested Wasm `DW_TAG_inlined_subroutine` DIEs (32-bit `low_pc` / `high_pc`).
+# local
+def xa_obj_wasm_dw_inl_dies_kids(kids, abs_map):
+    return xa_obj_wasm_dw_inl_dies(kids, abs_map, None)
+
+# Encode Wasm `DW_TAG_inlined_subroutine` DIEs (abbrevs 8/9, 32-bit PCs) for inline tree `nodes`.
+# local
+def xa_obj_wasm_dw_inl_dies(nodes, abs_map, acc):
+    if (nodes is None):
+        return xa_dw_join(reverse(acc))
+    else:
+        nd = head(nodes)
+        aoff = abs_map.get(al_at(nd, 0))
+        kids = al_at(nd, 5)
+        cf = (al_at(nd, 1) if (al_at(nd, 1) > 0) else 1)
+        cl = (al_at(nd, 2) if (al_at(nd, 2) > 0) else 1)
+        lo = al_at(nd, 3)
+        hi = al_at(nd, 4)
+        if ((not numberp(aoff)) or (lo >= hi)):
+            return xa_obj_wasm_dw_inl_dies(tail(nodes), abs_map, acc)
+        else:
+            return xa_obj_wasm_dw_inl_dies(tail(nodes), abs_map, cons(
+                (
+                    xa_dw_join(
+                        [
+                            xa_dw_u8(8),
+                            xa_dw_u32(aoff),
+                            xa_dw_u32(lo),
+                            xa_dw_u32(al_wrap((hi - lo))),
+                            xa_dw_uleb(cf),
+                            xa_dw_uleb(cl)
+                        ]
+                    )
+                    if (kids is None)
+                    else xa_dw_join(
+                        [
+                            xa_dw_u8(9),
+                            xa_dw_u32(aoff),
+                            xa_dw_u32(lo),
+                            xa_dw_u32(al_wrap((hi - lo))),
+                            xa_dw_uleb(cf),
+                            xa_dw_uleb(cl),
+                            xa_obj_wasm_dw_inl_dies_kids(kids, abs_map),
+                            xa_dw_u8(0)
+                        ]
+                    )
+                ),
+                acc
+            ))
+
+# Emit Wasm `DW_TAG_formal_parameter` DIEs (abbrev 5) for parameter names `pnames` at Wasm locals `k..`: `(bytes . st1)`.
+# Wasm32 Alien values are 64-bit tagged `i64` words (or unboxed `f64`), so parameters stay typed `aln_value`/`f64`
+# to match the Wasm local's exact width while compound `DW_TAG_structure_type` DIEs live in the CU.
+# local
+def xa_obj_wasm_dw_param_dies(pnames, pv, k, ty_map, st, acc):
+    if ((pnames is None) or (pv is None)):
+        return cons(xa_dw_join(reverse(acc)), st)
+    else:
+        sr = xa_dw_strtab_add(head(pnames), st)
+        tk = ("f64" if al_num_eq(head(pv), 124) else "val")
+        t0 = ty_map.get(tk)
+        ty = (t0 if numberp(t0) else ty_map.get("val"))
+        die = xa_dw_join([xa_dw_u8(5), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_obj_wasm_dw_loc_expr(k)])
+        return xa_obj_wasm_dw_param_dies(tail(pnames), tail(pv), al_wrap((k + 1)), ty_map, tail(sr), cons(die, acc))
+
+# Map AIR/Wasm local type `vty` and Wasm value type `lvt` to a DWARF type-map key.
+# local
+def xa_obj_wasm_dw_vty(vty, lvt):
+    if (al_equal(vty, "f64") or al_equal(lvt, "f64")):
+        return "f64"
+    elif (al_equal(vty, "i64") or al_equal(lvt, "i64")):
+        return "i64"
+    elif (al_equal(vty, "b1") or al_equal(lvt, "b1")):
+        return "b1"
+    else:
+        return "val"
+
+# Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
+# local
+def xa_obj_wasm_dw_var_dies(dlocs, vmap, lvt, lmap, np, ty_map, seen, st, acc):
+    if (dlocs is None):
+        return cons(xa_dw_join(reverse(acc)), st)
+    else:
+        d = head(dlocs)
+        vnm = al_at(d, 0)
+        dsrc = al_at(d, 1)
+        ssa = al_at(d, 2)
+        vty = al_at(d, 3)
+        pre = (vmap.get(ssa) if mapp(vmap) else None)
+        fin = (None if (not numberp(pre)) else (pre if (pre < np) else (lmap.get(pre) if mapp(lmap) else None)))
+        if ((fin is None) or (vnm in seen)):
+            return xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, np, ty_map, seen, st, acc)
+        else:
+            sr = xa_dw_strtab_add(vnm, st)
+            f = (xa_dws_src_file(dsrc) if numberp(dsrc) else 1)
+            l = (xa_dws_src_line(dsrc) if numberp(dsrc) else 1)
+            tk = xa_obj_wasm_dw_vty(vty, (lvt.get(ssa) if mapp(lvt) else None))
+            t0 = ty_map.get(tk)
+            ty = (t0 if numberp(t0) else ty_map.get("val"))
+            die = xa_dw_join(
+                [
+                    xa_dw_u8(6),
+                    xa_dw_u32(head(sr)),
+                    xa_dw_uleb((f if (f > 0) else 1)),
+                    xa_dw_uleb((l if (l > 0) else 1)),
+                    xa_dw_u32(ty),
+                    xa_obj_wasm_dw_loc_expr(fin)
+                ]
+            )
+            return xa_obj_wasm_dw_var_dies(tail(dlocs), vmap, lvt, lmap, np, ty_map, map_put(seen, vnm, True), tail(sr), cons(die, acc))
+
+# Encode all Wasm `DW_TAG_subprogram` DIEs (with params, locals and inlined children): `(bytes-list . st1)`.
+# local
+def xa_obj_wasm_dw_sub_dies(subs, funs, ftypes, dbg_vmaps, inlm, ty_map, abs_map, st, acc):
+    if (subs is None):
+        return cons(reverse(acc), st)
+    else:
+        s = head(subs)
+        nm = nth(0, s)
+        low = nth(3, s)
+        sz = nth(4, s)
+        lmap = nth(6, s)
+        sr = xa_dw_strtab_add(nm, st)
+        vmr = (dbg_vmaps.get(nm) if mapp(dbg_vmaps) else None)
+        pv = (al_at(vmr, 2) if vecp(vmr) else None)
+        np = xa_list_len(pv)
+        pnames = (xa_dwl_params(xa_sb_get_val(nm, funs)) if ((not (funs is None)) and (np > 0)) else None)
+        pr = (
+            cons("", tail(sr))
+            if (pnames is None)
+            else xa_obj_wasm_dw_param_dies(pnames, pv, 0, ty_map, tail(sr), None)
+        )
+        dlocs = (al_at(vmr, 3) if (vecp(vmr) and (al_len(vmr) > 3)) else None)
+        vr = (
+            cons("", tail(pr))
+            if (dlocs is None)
+            else xa_obj_wasm_dw_var_dies(dlocs, al_at(vmr, 0), al_at(vmr, 1), lmap, np, ty_map, {}, tail(pr), None)
+        )
+        inls = (inlm.get(low) if mapp(inlm) else None)
+        ib = ("" if (inls is None) else xa_obj_wasm_dw_inl_dies(inls, abs_map, None))
+        kids = xa_dw_join([head(pr), head(vr), ib])
+        has_kids = al_bool((al_len(kids) > 0))
+        die = (
+            xa_dw_join(
+                [
+                    xa_dw_u8(3),
+                    xa_dw_u32(head(sr)),
+                    xa_dw_u32(nth(1, s)),
+                    xa_dw_u32(nth(2, s)),
+                    xa_dw_u32(low),
+                    xa_dw_u32(sz),
+                    kids,
+                    xa_dw_u8(0)
+                ]
+            )
+            if al_truthy(has_kids)
+            else xa_dw_join(
+                [
+                    xa_dw_u8(2),
+                    xa_dw_u32(head(sr)),
+                    xa_dw_u32(nth(1, s)),
+                    xa_dw_u32(nth(2, s)),
+                    xa_dw_u32(low),
+                    xa_dw_u32(sz)
+                ]
+            )
+        )
+        return xa_obj_wasm_dw_sub_dies(tail(subs), funs, ftypes, dbg_vmaps, inlm, ty_map, abs_map, tail(vr), cons(die, acc))
+
+# Emit statement-level `.debug_line` opcodes for one Wasm subprogram's exact `(rel-off . src)` list.
+# local
+def xa_obj_wasm_dw_line_stmts(stmts, sz, cur_rel, cur_file, cur_line, acc):
+    if (stmts is None):
+        return cons(cur_rel, acc)
+    else:
+        r = head(stmts)
+        ro = head(r)
+        src = tail(r)
+        f = xa_dws_src_file(src)
+        l = xa_dws_src_line(src)
+        if ((ro <= cur_rel) or
+            (ro >= sz) or
+            (f <= 0) or
+            (l <= 0) or
+            (al_num_eq(f, cur_file) and al_num_eq(l, cur_line))):
+            return xa_obj_wasm_dw_line_stmts(tail(stmts), sz, cur_rel, cur_file, cur_line, acc)
+        else:
+            a1 = (acc if al_num_eq(f, cur_file) else cons(xa_dw_uleb(f), cons(xa_dw_u8(4), acc)))
+            a2 = (
+                a1
+                if al_num_eq(l, cur_line)
+                else cons(xa_dw_sleb(al_wrap((l - cur_line))), cons(xa_dw_u8(3), a1))
+            )
+            a3 = cons(xa_dw_u8(1), cons(xa_dw_uleb(al_wrap((ro - cur_rel))), cons(xa_dw_u8(2), a2)))
+            return xa_obj_wasm_dw_line_stmts(tail(stmts), sz, ro, f, l, a3)
+
+# Emit `.debug_line` sequences for all Wasm user subprograms `subs` (`addr_size = 4`, Code-section-relative PCs).
+# local
+def xa_obj_wasm_dw_line_seqs(subs, acc):
+    if (subs is None):
+        return xa_dw_join(reverse(acc))
+    else:
+        s = head(subs)
+        f = nth(1, s)
+        l = nth(2, s)
+        low = nth(3, s)
+        sz = nth(4, s)
+        stmts = nth(5, s)
+        a0 = cons(
+            xa_dw_u8(1),
+            cons(
+                xa_dw_sleb(al_wrap((l - 1))),
+                cons(
+                    xa_dw_u8(3),
+                    cons(
+                        xa_dw_uleb(f),
+                        cons(
+                            xa_dw_u8(4),
+                            cons(xa_dw_u32(low), cons(xa_dw_u8(2), cons(xa_dw_u8(5), cons(xa_dw_u8(0), acc))))
+                        )
+                    )
+                )
+            )
+        )
+        sr = xa_obj_wasm_dw_line_stmts(stmts, sz, 0, f, l, a0)
+        a1 = cons(
+            xa_dw_u8(1),
+            cons(
+                xa_dw_u8(1),
+                cons(xa_dw_u8(0), cons(xa_dw_uleb(al_wrap((sz - head(sr)))), cons(xa_dw_u8(2), tail(sr))))
+            )
+        )
+        return xa_obj_wasm_dw_line_seqs(tail(subs), a1)
+
+# Build DWARF v4 `.debug_line` payload for Wasm user subprograms `subs` and source file list `usrcs`.
+# local
+def xa_obj_wasm_dw_line(subs, usrcs):
+    files = (["<alien>"] if (usrcs is None) else usrcs)
+    pro = xa_dw_join(
+        [
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(251),
+            xa_dw_u8(14),
+            xa_dw_u8(13),
+            xa_dw_u8(0),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(1),
+            xa_dw_u8(0),
+            xa_dw_u8(0),
+            xa_dw_u8(0),
+            xa_dw_u8(1),
+            xa_dw_u8(0),
+            xa_dw_u8(0),
+            xa_dw_u8(1),
+            xa_dw_u8(0),
+            xa_dw_line_files(files, None)
+        ]
+    )
+    prog = xa_obj_wasm_dw_line_seqs(subs, None)
+    ulen = al_wrap((al_wrap((6 + al_len(pro))) + al_len(prog)))
+    return xa_dw_join([xa_dw_u32(ulen), xa_dw_u16(4), xa_dw_u32(al_len(pro)), pro, prog])
+
+# Build WebAssembly DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`)
+# with formal parameters, locals (`DW_OP_WASM_location`), inlined subroutines, and struct/ADT DIEs.
+# !caps: (!fs-ro !try)
+def xa_obj_wasm_dwarf_customs(funcs, all_names, dbg_rows, dbg_lmaps, nimp, u_start, u_end, remap, dbg, cmod, dbg_vmaps):
+    if (dbg is None):
+        return None
+    else:
+        disp = xa_dw_display(dbg)
+        cdir = al_at(disp, 0)
+        usrcs = al_at(disp, 1)
+        scan = xa_dw_scan_sources(nth(1, dbg))
+        lmap = al_at(scan, 0)
+        structs = xa_dw_scan_structs(nth(1, dbg))
+        spans = xa_obj_wasm_code_spans(funcs)
+        kept = xa_be_wasm_keep_names(all_names, 0, remap, None)
+        fnames = xa_be_wasm_drop_n(kept, nimp)
+        uset = xa_obj_wasm_dw_user_set(u_start, u_end, remap, {})
+        subs = xa_obj_wasm_dw_subs(spans, fnames, dbg_rows, dbg_lmaps, uset, lmap, nimp, None)
+        bnds = (cons(0, 0) if (subs is None) else xa_obj_wasm_dw_bounds(subs, nth(3, head(subs)), 0))
+        cu_lo = head(bnds)
+        cu_sz = al_wrap((tail(bnds) - cu_lo))
+        p0 = xa_dw_strtab_add(xa_dw_producer(), xa_dw_strtab_new())
+        p1 = xa_dw_strtab_add((head(usrcs) if pairp(usrcs) else "<alien>"), tail(p0))
+        p2 = xa_dw_strtab_add(cdir, tail(p1))
+        cu_die = xa_dw_join(
+            [
+                xa_dw_u8(1),
+                xa_dw_u32(head(p0)),
+                xa_dw_u16(xa_dw_lang()),
+                xa_dw_u32(head(p1)),
+                xa_dw_u32(head(p2)),
+                xa_dw_u32(0),
+                xa_dw_u32(cu_lo),
+                xa_dw_u32(cu_sz)
+            ]
+        )
+        off0 = al_wrap((11 + al_len(cu_die)))
+        bt = xa_obj_wasm_dw_base_types(off0, tail(p2))
+        off1 = al_wrap((off0 + al_len(al_at(bt, 0))))
+        st_ty = (
+            ["", al_at(bt, 1), al_at(bt, 2)]
+            if (structs is None)
+            else xa_obj_wasm_dw_structs(structs, al_at(bt, 1), off1, al_at(bt, 2), None)
+        )
+        off2 = al_wrap((off1 + al_len(al_at(st_ty, 0))))
+        inlm = xa_obj_wasm_dw_inlm(subs, {})
+        callees = (
+            xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, {}, None)
+            if (al_len(inlm) > 0)
+            else None
+        )
+        ab = (
+            ["", {}, al_at(st_ty, 2)]
+            if (callees is None)
+            else xa_obj_wasm_dw_abs_subs(callees, lmap, off2, al_at(st_ty, 2), None, {})
+        )
+        funs = (None if (cmod is None) else xa_cmod_xcmfuns(cmod))
+        tt = (None if (cmod is None) else xa_cmod_typtbl(cmod))
+        ftypes = (head(tt) if pairp(tt) else None)
+        sd = xa_obj_wasm_dw_sub_dies(subs, funs, ftypes, dbg_vmaps, inlm, al_at(st_ty, 1), al_at(ab, 1), al_at(ab, 2), None)
+        body = xa_dw_join(
+            cons(
+                cu_die,
+                cons(
+                    al_at(bt, 0),
+                    cons(al_at(st_ty, 0), cons(al_at(ab, 0), xa_append_fast(head(sd), [xa_dw_u8(0)])))
+                )
+            )
+        )
+        info = xa_dw_join([xa_dw_u32(al_wrap((7 + al_len(body)))), xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(4), body])
+        abbrev = xa_obj_wasm_dw_abbrev()
+        line = xa_obj_wasm_dw_line(subs, usrcs)
+        dstr = xa_dw_strtab_bytes(tail(sd))
+        return [[".debug_abbrev", abbrev], [".debug_info", info], [".debug_line", line], [".debug_str", dstr]]
 
 # Mark signature indices referenced by surviving functions or imports.
 def xa_obj_wasm_pp_type_uses(recs, col, m):

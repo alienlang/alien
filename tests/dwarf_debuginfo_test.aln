@@ -438,21 +438,26 @@
       (uncovered-syms (cdr names) syms rows
         (if (and (fx> (cdr sy) 0) (null (row-for rows (car sy)))) (cons (car names) acc) acc)))))
 
-;; Checks that -g refuses the targets it does not cover yet (the Android ones) with a clear message, and refuses Win64
-;; --link-exe -g while accepting Win64 --out-obj -g.
+;; Checks that -g supports Android ELF64 and Win64 COFF --out-obj (passing llvm-dwarfdump --verify when
+;; installed), while rejecting Win64 --link-exe -g with an actionable diagnostic.
 (def check-unsupported ((cli str) (src-path str) (work str)) -> i64 (!io !fs !exec)
-  (let* ((r1 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "bad-a64and.o") "-g" "--target" "aarch64-linux-android")))
-         (r2 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "bad-and.o") "-g" "--target" "x86-64-linux-android")))
+  (let* ((a64and (sh/path-join work "a64and.o"))
+         (x64and (sh/path-join work "x64and.o"))
+         (r1 (run (list cli "--file" src-path "--out-obj" a64and "-g" "--target" "aarch64-linux-android")))
+         (r2 (run (list cli "--file" src-path "--out-obj" x64and "-g" "--target" "x86-64-linux-android")))
          (win-obj (sh/path-join work "win.obj"))
          (r3 (run (list cli "--file" src-path "--out-obj" win-obj "-g" "--target" "x86-64-pc-windows-msvc")))
          (r4 (run (list cli "--file" src-path "--link-exe" (sh/path-join work "win.exe") "-g" "--target" "x86-64-pc-windows-msvc")))
+         (dd (find-dwarfdump))
+         (v1 (if (or (null dd) (not (fx= (car r1) 0))) nil (run (list dd "--verify" a64and))))
+         (v2 (if (or (null dd) (not (fx= (car r2) 0))) nil (run (list dd "--verify" x64and))))
          (wb (if (and (fx= (car r3) 0) (sh/file-p win-obj)) (read-file win-obj) "")))
-    (fx+ (check "-g --target aarch64-linux-android fails with a clear unsupported message"
-                (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target aarch64-linux-android" 0) 0))
-                (cdr r1))
-      (fx+ (check "-g --target x86-64-linux-android fails with a clear unsupported message"
-                  (and (not (fx= (car r2) 0)) (fx>= (string-find (cdr r2) "-g is not supported for --target x86-64-linux-android" 0) 0))
-                  (cdr r2))
+    (fx+ (check "-g --target aarch64-linux-android --out-obj produces a verified ELF64 object"
+                (and (fx= (car r1) 0) (sh/file-p a64and) (or (null v1) (fx= (car v1) 0)))
+                (if (null v1) (cdr r1) (cdr v1)))
+      (fx+ (check "-g --target x86-64-linux-android --out-obj produces a verified ELF64 object"
+                  (and (fx= (car r2) 0) (sh/file-p x64and) (or (null v2) (fx= (car v2) 0)))
+                  (if (null v2) (cdr r2) (cdr v2)))
         (fx+ (check "-g --target x86-64-pc-windows-msvc --out-obj produces a valid COFF64 object"
                     (and (fx= (car r3) 0) (fx>= (len wb) 20) (fx= (rd wb 0 2) 34404))
                     (cdr r3))
@@ -839,6 +844,13 @@
                         (cat (cdr o1) " / " (cdr o2)))))))
     (fx+ f1 (fx+ f2 f3))))
 
+;; True when any 24-byte `Elf64_Rela` entry in `ri` starting at `pos` has relocation type `want`.
+(def rela-has-type ((ri str) (pos i64) (want i64)) -> bool
+  (cond
+    ((fx> (fx+ pos 24) (len ri)) nil)
+    ((fx= (rd ri (fx+ pos 8) 4) want) t)
+    (t (rela-has-type ri (fx+ pos 24) want))))
+
 ;; AArch64 `--out-obj -g`: the object keeps the plain object's code and data bytes and gains the debug sections with
 ;; R_AARCH64_ABS32/ABS64 relocations; llvm-dwarfdump verifies it when installed.
 (def check-a64-obj ((cli str) (work str) (path str)) -> i64 (!io !fs !exec)
@@ -858,7 +870,7 @@
         (check "AArch64 --out-obj -g: same .text/.data bytes, debug sections with R_AARCH64_ABS32/ABS64 relocations, verified"
                (and (equal (sec-bytes a sa ".text") (sec-bytes b sb ".text")) (equal (sec-bytes a sa ".data") (sec-bytes b sb ".data"))
                     (has sb ".debug_info") (has sb ".debug_line") (has sb ".debug_frame") (fx>= (len ri) 48)
-                    (fx= (rd ri 8 4) 258) (fx= (rd ri 32 4) 257) (or (null vr) (fx= (car vr) 0)))
+                    (rela-has-type ri 0 258) (rela-has-type ri 0 257) (or (null vr) (fx= (car vr) 0)))
                (if (null vr) "" (cdr vr)))))))
 
 ;; Every M1 check on the M1 program (written next to the M0 program).
