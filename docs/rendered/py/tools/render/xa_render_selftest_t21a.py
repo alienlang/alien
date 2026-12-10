@@ -288,7 +288,27 @@ def xar_t21a_test_run(td) -> bool:
         if al_truthy(xar_t21a_has_all(csrc, ["(newtype UserId i64)", "(make-userid 20)", "(userid-val a)"]))
         else None
     )
-    th_ok = xar_thread_bad_head_p("newtype")
+    th_ok = (
+        (
+            (
+                (
+                    (
+                        xar_thread_bad_head_p("defmacro")
+                        if al_truthy(xar_thread_bad_head_p("unquote-splicing"))
+                        else None
+                    )
+                    if al_truthy(xar_thread_bad_head_p("unquote"))
+                    else None
+                )
+                if al_truthy(xar_thread_bad_head_p("quasiquote"))
+                else None
+            )
+            if al_truthy(xar_thread_bad_head_p("pack-dyn"))
+            else None
+        )
+        if al_truthy(xar_thread_bad_head_p("newtype"))
+        else None
+    )
     py_ok = xar_st_run_py(td, "t21a py", py, "print(run_nt())", "42")
     js_ok = xar_st_run_js(td, "t21a js", js, "console.log(runNt().toString());", "42")
     ts_ok = xar_t21a_check_tsc(td, "t21a_nt", ts)

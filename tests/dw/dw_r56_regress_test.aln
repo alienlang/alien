@@ -541,10 +541,48 @@
       (fx>= sl 0)
       (fx<= sl 63))))
 
+;; Verify AQL binder/parser bounds, float overflow/precision, lag/lead defaults, and set-op arity checks.
+(def aql-wire-regress () -> bool
+  (let* ((sc (match (s/dw-make-schema "t"
+                      (s/dw-pvec-from-list (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                                                 (s/make-dwcoldef "name" (s/DwStrView) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "sc"))))
+         (rows (s/dw-pvec-from-list
+                 (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValStr "a")))
+                       (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValStr "b"))))))
+         (tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows 0))
+         (tabs (put (map) "t" tbl))
+         (big-flt (cat "1" (bytes-concat (list "00000000000000000000000000000000000000000000000000"
+                                               "00000000000000000000000000000000000000000000000000"
+                                               "00000000000000000000000000000000000000000000000000"
+                                               "00000000000000000000000000000000000000000000000000"
+                                               "00000000000000000000000000000000000000000000000000"
+                                               "00000000000000000000000000000000000000000000000000"
+                                               "000000000000000.0"))))
+         (col-hi (match (aql/dw-aql-parse-plan tabs "(query :from t :select ((col 999)))")
+                   ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+         (col-neg (match (aql/dw-aql-parse-plan tabs "(query :from t :where (= (col -1) 0))")
+                    ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+         (flt-ovf (and (match (aql/dw-aql-parse-sexp big-flt) ((res/Err (s/DwErrOverflow _)) t) (_ nil))
+                       (match (aql/dw-aql-parse-sexp "1e309") ((res/Err (s/DwErrOverflow _)) t) (_ nil))))
+         (flt-prec (and (match (aql/dw-aql-parse-sexp "0.0000000000000005")
+                          ((res/Ok (aql/SFlt v)) (f64> v 0.0)) (_ nil))
+                        (match (aql/dw-aql-parse-sexp "1.5e2")
+                          ((res/Ok (aql/SFlt v)) (f64= v 150.0)) (_ nil))))
+         (lag-ok (and (res/ok-p (aql/dw-aql-parse-plan tabs "(query :from t :window ((as (lag name 1 \"\" :order ((asc 0))) p)))"))
+                      (res/ok-p (aql/dw-aql-parse-plan tabs "(query :from t :window ((as (lag name 1 \":none\" :order ((asc 0))) p)))"))
+                      (res/ok-p (aql/dw-aql-parse-plan tabs "(query :from t :window ((as (lag name 1 :order ((asc 0))) p)))"))
+                      (res/ok-p (aql/dw-aql-parse-plan tabs "(query :from t :window ((as (lag name :order ((asc 0))) p)))"))))
+         (un-bad (match (aql/dw-aql-parse-plan tabs "(union (query :from t :select (id)) (query :from t :select (id name)))")
+                   ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))))
+    (and col-hi col-neg flt-ovf flt-prec lag-ok un-bad)))
+
 ;; Runs every group; any failure raises with its label.
 (def main () -> str
   (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
            (join-scope) (offset-and-neg-limit) (topn-fallible-proj)
-           (sql-render-regress) (exec-helper-smoke) (p2-multijoin-regress))
+           (sql-render-regress) (exec-helper-smoke) (p2-multijoin-regress)
+           (aql-wire-regress))
     "DW_R56_OK ALL_TESTS_PASSED"
     "FAIL dw r56"))

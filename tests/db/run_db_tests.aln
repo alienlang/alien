@@ -867,13 +867,21 @@
                    (mmap-ok (match (stor/disk-db-read-ckpt-mmap dir (stor/diskdb-epoch d1e)) ((res/Ok _) t) (_ nil)))
                    (uring-r (stor/disk-db-exec-batch-uring d1e (list "TEST")))
                    (uring-ok (match uring-r ((stor/DiskTxnOk _ n) (= n 4)) (_ nil)))
-                   (_ (match uring-r
-                        ((stor/DiskTxnOk d2 _) (stor/disk-db-close d2))
-                        ((stor/DiskTxnErr d2 _) (stor/disk-db-close d2)))))
+                   (d1f (match uring-r ((stor/DiskTxnOk dx _) dx) ((stor/DiskTxnErr dx _) dx)))
+                   ;; Regression: uring batch enforces WAL-HARD-CEILING before writing without fencing.
+                   (ceil-db (stor/make-diskdb (stor/diskdb-dir d1f) (stor/diskdb-mode d1f) (stor/diskdb-epoch d1f)
+                              (wal/WAL-HARD-CEILING) (stor/diskdb-ckpt-thresh d1f) (stor/diskdb-engine d1f)
+                              (stor/diskdb-crc-tbl d1f) (stor/diskdb-wal-fd d1f) (stor/diskdb-lock-fd d1f)
+                              (stor/diskdb-wal-scratch d1f) (stor/diskdb-wal-alloc-end d1f)
+                              (stor/diskdb-last-ckpt-err d1f)))
+                   (ceil-r (stor/disk-db-exec-batch-uring ceil-db (list "OVER")))
+                   (ceil-ok (match ceil-r ((stor/DiskTxnErr d2 (dbt/DbErrRange _)) (not (stor/diskdb-fenced-p d2))) (_ nil)))
+                   (_ (stor/disk-db-close d1f)))
               (and (chk "int-fast-put-0lease-hist-empty" hist0-ok)
                    (chk "int-fast-put-si-conflict" si-conflict-ok)
                    (chk "int-mmap-ckpt-read" mmap-ok)
-                   (chk "int-uring-batch-write" uring-ok))))))))))
+                   (chk "int-uring-batch-write" uring-ok)
+                   (chk "int-uring-wal-ceiling" ceil-ok))))))))))
 
 ;; Run the storage mmap/uring integration cases in a fresh scratch directory that is always removed.
 (def- test-storage-integration () -> bool (!io !fs !fs-ro !exec !try)
