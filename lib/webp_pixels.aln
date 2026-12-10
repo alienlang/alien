@@ -298,13 +298,37 @@
          (copy-match-nc-d2 out i end v0 v1)))
       (t (copy-match-nc-d3 out i end dist))))
 
-  ;; Copies pixels in scan order for dist >= 2 with embedded color-cache at out[cbase..] (6-param leaf loop!).
+  ;; Copies non-overlapping dist >= 4 runs with embedded color-cache at out[cbase..]: 4x unrolled + tail.
+  (def- copy-match-cc-d4 ((out !i32-vec) (i i64) (end i64) (dist i64) (cbase i64) (cb i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((s (fx- i dist))
+              (v0 (i32-vec-ref out s))
+              (v1 (i32-vec-ref out (fx+ s 1)))
+              (v2 (i32-vec-ref out (fx+ s 2)))
+              (v3 (i32-vec-ref out (fx+ s 3)))
+              ((o1 !i32-vec) (i32-vec-set out i v0))
+              ((o2 !i32-vec) (i32-vec-set o1 (fx+ cbase (hash-inl v0 cb)) v0))
+              ((o3 !i32-vec) (i32-vec-set o2 (fx+ i 1) v1))
+              ((o4 !i32-vec) (i32-vec-set o3 (fx+ cbase (hash-inl v1 cb)) v1))
+              ((o5 !i32-vec) (i32-vec-set o4 (fx+ i 2) v2))
+              ((o6 !i32-vec) (i32-vec-set o5 (fx+ cbase (hash-inl v2 cb)) v2))
+              ((o7 !i32-vec) (i32-vec-set o6 (fx+ i 3) v3)))
+         (copy-match-cc-d4 (i32-vec-set o7 (fx+ cbase (hash-inl v3 cb)) v3) (fx+ i 4) end dist cbase cb)))
+      ((fx< i end)
+       (let* ((v (i32-vec-ref out (fx- i dist)))
+              ((o1 !i32-vec) (i32-vec-set out i v)))
+         (copy-match-cc-d4 (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb)))
+      (t out)))
+
+  ;; Copies pixels in scan order for dist >= 2 with embedded color-cache at out[cbase..] (dispatches 4x unrolled d>=4).
   (def- copy-match-cc ((out !i32-vec) (i i64) (end i64) (dist i64) (cbase i64) (cb i64)) -> !i32-vec
-    (if (fx>= i end)
-      out
-      (let* ((v (i32-vec-ref out (fx- i dist)))
-             ((o1 !i32-vec) (i32-vec-set out i v)))
-        (copy-match-cc (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb))))
+    (cond
+      ((fx>= dist 4) (copy-match-cc-d4 out i end dist cbase cb))
+      ((fx>= i end) out)
+      (t (let* ((v (i32-vec-ref out (fx- i dist)))
+                ((o1 !i32-vec) (i32-vec-set out i v)))
+           (copy-match-cc (i32-vec-set o1 (fx+ cbase (hash-inl v cb)) v) (fx+ i 1) end dist cbase cb)))))
 
   ;; Continues directly inside the SAME FlatGroup when match ended intra-tile (i < i-end), else refreshes tile.
   (def- resume-same-or-next ((m Model) (fg FlatGroup) (p i64) (i i64) (x i64) (y i64) (i-end i64)
@@ -421,24 +445,26 @@
                              ((o1 !i32-vec) (i32-vec-set out i v1))
                              (i1 (fx+ i 1))
                              (p1 (fx+ p b1)))
-                        ;; 2nd pixel directly from same 56-bit word when b1 <= 19 (at least 30 valid bits remain!)
-                        (if (and (fx< i1 i-end) (fx<= b1 19))
+                        ;; 2nd pixel directly from same 56-bit word whenever remaining bits cover each 10-bit lookup (<= 49b).
+                        (if (and (fx< i1 i-end) (fx<= b1 29))
                           (let* ((wa (fxshr w2 bn))
                                  (ge2 (i32-vec-ref g-tab (fxand wa 1023)))
                                  (gn2 (fxand ge2 15))
-                                 (sym2 (fxshr ge2 4)))
-                            (if (and (fx> gn2 0) (fx< sym2 256))
+                                 (sym2 (fxshr ge2 4))
+                                 (u1 (fx+ b1 gn2)))
+                            (if (and (fx> gn2 0) (fx< sym2 256) (fx<= u1 29))
                               (let* ((wb (fxshr wa gn2))
                                      (re2 (i32-vec-ref r-tab (fxand wb 1023)))
-                                     (rn2 (fxand re2 15)))
-                                (if (fx> rn2 0)
+                                     (rn2 (fxand re2 15))
+                                     (u2 (fx+ u1 rn2)))
+                                (if (and (fx> rn2 0) (fx<= u2 39))
                                   (let* ((wc (fxshr wb rn2))
                                          (be2 (i32-vec-ref b-tab (fxand wc 1023)))
                                          (bn2 (fxand be2 15)))
                                     (if (fx> bn2 0)
                                       (let ((v2 (fxor (fxshl (fxshr re2 4) 16) (fxor (fxshl sym2 8) (fxshr be2 4)))))
                                         (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab
-                                                          (fx+ p1 (fx+ gn2 (fx+ rn2 bn2))) (fx+ i1 1) i-end tbase
+                                                          (fx+ p (fx+ u2 bn2)) (fx+ i1 1) i-end tbase
                                                           (i32-vec-set o1 i1 v2)))
                                       (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab p1 i1 i-end tbase o1)))
                                   (fast-lit-nc-1023 s safe-end g-tab r-tab b-tab p1 i1 i-end tbase o1)))
