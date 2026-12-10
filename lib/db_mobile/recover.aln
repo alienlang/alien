@@ -19,7 +19,9 @@
     openendplan-new-log-name openendplan-new-log-header openendplan-newly-obsolete openendplan-fence-required
     u60-to-dec parse-log-seq parse-seg-ckpt-id
     genesis-payload-encode genesis-payload-decode
-    open-select inspect-dir check-higher-unlisted-log verify-segments replay-log-chain build-open-end-manifest)
+    open-select inspect-dir check-higher-unlisted-log verify-segments verify-segments-ext
+    verify-sealed-outer-ext replay-log-chain build-open-end-manifest
+    split-replaced-segs append-seg-end split-logs-at-cut append-str-lists find-seg-by-name filter-obs-keep-rows)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -365,18 +367,13 @@
        t)
       (t (struct-matches-p (cdr xs) oid dv sk))))
 
-  ;; Verify one listed SegEntry against its file bytes and manifest metadata (sections 6.5, 6.6, 6.10 S7, 7.5):
-  ;; - segentry-crc32c is the segment's CRC32C over bytes [0 .. len-4) (skipping the 4-byte trailer);
-  ;; - genesis.adms checks cut=0, checkpoint-id=0, and S7 creation params + replica-id + initial schema;
-  ;; - rows/registers segments check schema-fp, schema-version, cut-lsn == manifest-cut-lsn, and filename <c>;
-  ;; - owned segments check an available owning StructEntry (id, def-version, matching kind) and filename <c>;
-  ;;   search-deletion segments require cut-lsn == manifest-cut-lsn (section 6.6 step 1), while immutable search and
-  ;;   vector segments allow retained cut-lsn <= manifest-cut-lsn.
-  (def- verify-one-seg ((m sg/Manifest) (se sg/SegEntry) (seg-map (map str str))) -> (? RecErr)
+  ;; Verify one listed SegEntry directly in place over an ext-bytes view with ZERO heap copy of segment bytes:
+  ;; checks (1) header_payload_len + 84 == len == segentry-length, (2) computed_crc == stored 4-byte trailer,
+  ;; (3) computed_crc == segentry-crc32c, and all header/manifest/genesis/ownership invariants.
+  (def- verify-one-seg-ext ((m sg/Manifest) (se sg/SegEntry) (seg-map (map str ext-bytes))) -> (? RecErr)
     (let ((nm (sg/segentry-name se))
           (ek (sg/segentry-kind se)))
       (cond
-        ;; parse-seg-ckpt-id below already rejects every non-canonical non-genesis name; genesis must be exact.
         ((or (fx< ek (sg/SEG-KIND-GENESIS)) (fx> ek (sg/SEG-KIND-VECTOR))
              (and (fx= ek (sg/SEG-KIND-GENESIS)) (not (equal nm "genesis.adms"))))
          (RecSegmentCorrupt))
@@ -384,67 +381,103 @@
          (let ((b (map-get-or seg-map nm nil)))
            (if (null b)
              (RecMissingFile)
-             (let ((n (len b)))
+             (let ((n (ext-bytes-len b)))
                (cond
                  ((or (fx< n (sg/ADMS-MIN-BYTES)) (not (fx= n (sg/segentry-length se)))) (RecSegmentCorrupt))
-                 ((not (fx= (bytes-crc32c b 0 (fx- n (sg/ADMS-TRAILER-BYTES))) (sg/segentry-crc32c se)))
-                  (RecSegmentCorrupt))
-                 (t (match (sg/adms-decode b)
-                      ((res/Err _) (RecSegmentCorrupt))
-                      ((res/Ok seg)
-                       (let* ((h (sg/segment-header seg))
-                              (k ek)
-                              (is-gen (fx= k (sg/SEG-KIND-GENESIS)))
-                              (is-owned (seg-owned-kind-p k))
-                              (mcut (sg/manifest-cut-lsn m)))
-                         (cond
-                           ((not (fx= (sg/segheader-kind h) k)) (RecSegmentCorrupt))
-                           ((not (fx= (sg/segheader-cut-lsn h) (sg/segentry-cut-lsn se))) (RecSegmentCorrupt))
-                           ((not (fx= (sg/segheader-owner-id h) (sg/segentry-owner-id se))) (RecSegmentCorrupt))
-                           ((not (fx= (sg/segheader-def-version h) (sg/segentry-def-version se))) (RecSegmentCorrupt))
-                           (is-gen
-                            (if (or (not (fx= (sg/segheader-cut-lsn h) 0)) (not (fx= (sg/segheader-checkpoint-id h) 0)))
-                              (RecSegmentCorrupt)
-                              (match (genesis-payload-decode (sg/segment-payload seg))
-                                ((res/Err e) e)
-                                ((res/Ok gp)
-                                 (if (and (fx= (genesisparams-dur-mode gp) (sg/manifest-dur-mode m))
-                                          (fx= (genesisparams-dur-class gp) (sg/manifest-dur-class m))
-                                          (fx= (genesisparams-heap-budget gp) (sg/manifest-heap-budget m)))
-                                   nil
-                                   (RecSegmentCorrupt))))))
-                           ((not (fx= (parse-seg-ckpt-id nm) (sg/segheader-checkpoint-id h))) (RecSegmentCorrupt))
-                           (is-owned
-                            (cond
-                              ((and (fx= k (sg/SEG-KIND-SEARCH-DEL)) (not (fx= (sg/segheader-cut-lsn h) mcut)))
-                               (RecSegmentCorrupt))
-                              ((fx> (sg/segheader-cut-lsn h) mcut) (RecSegmentCorrupt))
-                              ((not (struct-matches-p (sg/manifest-structs m) (sg/segentry-owner-id se)
-                                                      (sg/segentry-def-version se) (expected-struct-kind k)))
-                               (RecSegmentCorrupt))
-                              (t nil)))
-                           (t (cond
-                                ((not (equal (sg/segheader-schema-fp h) (sg/manifest-schema-fp m))) (RecSegmentCorrupt))
-                                ((not (fx= (sg/segheader-schema-version h) (sg/manifest-schema-version m)))
+                 (t
+                  (let* ((crc-len (fx- n (sg/ADMS-TRAILER-BYTES)))
+                         (computed (ext-bytes-crc32c 0 b 0 crc-len))
+                         (trailer (ext-bytes-u32-at b crc-len)))
+                    (cond
+                      ((not (fx= computed trailer)) (RecSegmentCorrupt))
+                      ((not (fx= computed (sg/segentry-crc32c se))) (RecSegmentCorrupt))
+                      (t (match (sg/adms-header-decode-ext b)
+                           ((res/Err _) (RecSegmentCorrupt))
+                           ((res/Ok h)
+                            (let* ((k ek)
+                                   (is-gen (fx= k (sg/SEG-KIND-GENESIS)))
+                                   (is-owned (seg-owned-kind-p k))
+                                   (mcut (sg/manifest-cut-lsn m)))
+                              (cond
+                                ((not (fx= (fx+ (sg/ADMS-MIN-BYTES) (sg/segheader-payload-len h)) n))
                                  (RecSegmentCorrupt))
-                                ((not (fx= (sg/segheader-cut-lsn h) mcut)) (RecSegmentCorrupt))
-                                (t nil))))))))))))))))
+                                ((not (fx= (sg/segheader-kind h) k)) (RecSegmentCorrupt))
+                                ((not (fx= (sg/segheader-cut-lsn h) (sg/segentry-cut-lsn se))) (RecSegmentCorrupt))
+                                ((not (fx= (sg/segheader-owner-id h) (sg/segentry-owner-id se))) (RecSegmentCorrupt))
+                                ((not (fx= (sg/segheader-def-version h) (sg/segentry-def-version se)))
+                                 (RecSegmentCorrupt))
+                                (is-gen
+                                 (if (or (not (fx= (sg/segheader-cut-lsn h) 0))
+                                         (not (fx= (sg/segheader-checkpoint-id h) 0)))
+                                   (RecSegmentCorrupt)
+                                   (let ((gpay (ext-bytes-to-str b (sg/ADMS-HEADER-BYTES)
+                                                                 (sg/segheader-payload-len h))))
+                                     (match (genesis-payload-decode gpay)
+                                       ((res/Err e) e)
+                                       ((res/Ok gp)
+                                        (if (and (fx= (genesisparams-dur-mode gp) (sg/manifest-dur-mode m))
+                                                 (fx= (genesisparams-dur-class gp) (sg/manifest-dur-class m))
+                                                 (fx= (genesisparams-heap-budget gp) (sg/manifest-heap-budget m)))
+                                          nil
+                                          (RecSegmentCorrupt)))))))
+                                ((not (fx= (parse-seg-ckpt-id nm) (sg/segheader-checkpoint-id h)))
+                                 (RecSegmentCorrupt))
+                                (is-owned
+                                 (cond
+                                   ((and (fx= k (sg/SEG-KIND-SEARCH-DEL)) (not (fx= (sg/segheader-cut-lsn h) mcut)))
+                                    (RecSegmentCorrupt))
+                                   ((fx> (sg/segheader-cut-lsn h) mcut) (RecSegmentCorrupt))
+                                   ((not (struct-matches-p (sg/manifest-structs m) (sg/segentry-owner-id se)
+                                                           (sg/segentry-def-version se) (expected-struct-kind k)))
+                                    (RecSegmentCorrupt))
+                                   (t nil)))
+                                (t (cond
+                                     ((not (equal (sg/segheader-schema-fp h) (sg/manifest-schema-fp m)))
+                                      (RecSegmentCorrupt))
+                                     ((not (fx= (sg/segheader-schema-version h) (sg/manifest-schema-version m)))
+                                      (RecSegmentCorrupt))
+                                     ((not (fx= (sg/segheader-cut-lsn h) mcut)) (RecSegmentCorrupt))
+                                     (t nil)))))))))))))))))))
 
-  ;; Verify every listed segment in manifest (100% tail-recursive).
-  (def- verify-segs-loop ((m sg/Manifest) (segs (list sg/SegEntry)) (seg-map (map str str)) (saw-gen bool))
+  ;; Verify every listed segment in manifest against an ext-bytes map (100% tail-recursive).
+  (def- verify-segs-loop-ext ((m sg/Manifest) (segs (list sg/SegEntry)) (seg-map (map str ext-bytes)) (saw-gen bool))
       -> (res/Result i64 RecErr)
     (if (null segs)
       (if saw-gen (res/Ok (len (sg/manifest-segs m))) (res/Err (RecInconsistentManifest)))
-      (let ((e (verify-one-seg m (car segs) seg-map)))
+      (let ((e (verify-one-seg-ext m (car segs) seg-map)))
         (if (not (null e))
           (res/Err e)
-          (verify-segs-loop m (cdr segs) seg-map
-                            (or saw-gen (fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-GENESIS))))))))
+          (verify-segs-loop-ext m (cdr segs) seg-map
+                                (or saw-gen (fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-GENESIS))))))))
 
-  ;; Verify all listed segments in manifest against seg-map: checks presence, exact length, CRC32C, ADMS envelope,
-  ;; header agreement with SegEntry & Manifest, and genesis.adms creation-parameter parity (section 6.10 S7).
+  ;; Verify all listed segments in manifest directly in place over ext-bytes views (zero heap copy).
+  (def verify-segments-ext ((m sg/Manifest) (seg-map (map str ext-bytes))) -> (res/Result i64 RecErr)
+    (verify-segs-loop-ext m (sg/manifest-segs m) seg-map nil))
+
+  ;; Verify outer ADME v1 envelope length, stored 4-byte outer trailer CRC32C, AND manifest SegEntry.crc32c binding
+  ;; before authenticated decryption via seal/open-adms-segment (keeps outer ADME and inner ADMS checks separate).
+  (def verify-sealed-outer-ext ((raw ext-bytes) (expected-len i64) (expected-outer-crc i64)) -> (res/Result i64 RecErr)
+    (let ((n (ext-bytes-len raw)))
+      (cond
+        ((or (fx< n 4) (not (fx= n expected-len))) (res/Err (RecSegmentCorrupt)))
+        (t (let* ((crc-len (fx- n 4))
+                  (computed (ext-bytes-crc32c 0 raw 0 crc-len))
+                  (trailer (ext-bytes-u32-at raw crc-len)))
+             (cond
+               ((not (fx= computed trailer)) (res/Err (RecSegmentCorrupt)))
+               ((not (fx= computed expected-outer-crc)) (res/Err (RecSegmentCorrupt)))
+               (t (res/Ok n))))))))
+
+  ;; Wrap a (map str str) into (map str ext-bytes) for backwards-compatible verify-segments callers.
+  (def- wrap-seg-map ((ks (list str)) (src (map str str)) (acc (!map str ext-bytes))) -> (map str ext-bytes)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (wrap-seg-map (cdr ks) src (put acc k (ext-bytes-from-str (get src k)))))))
+
+  ;; Verify all listed segments in manifest against a string-backed seg-map (delegates to verify-segments-ext).
   (def verify-segments ((m sg/Manifest) (seg-map (map str str))) -> (res/Result i64 RecErr)
-    (verify-segs-loop m (sg/manifest-segs m) seg-map nil))
+    (verify-segments-ext m (wrap-seg-map (map-keys seg-map) seg-map (map))))
 
   ;; ---------------------------------------------------------------------------
   ;; Multi-Log Replay Chain (section 6.7)
@@ -668,4 +701,64 @@
                    ((res/Err _) (res/Err (RecInconsistentManifest)))
                    ((res/Ok mbytes)
                     (res/Ok (make-openendplan (fx- 1 selected-slot) new-m mbytes new-name lhdr dropped
-                                              fence))))))))))))))
+                                              fence)))))))))))))
+
+  ;; Keep genesis and non-row/non-register segments (ADMF/ADMD/vector); collect replaced row/reg segments (tail-rec).
+  (def split-replaced-segs ((segs (list sg/SegEntry)) (keep (list sg/SegEntry)) (obs (list str)) (obs-b i64))
+      -> (values (list sg/SegEntry) (list str) i64)
+    (if (null segs)
+      (values (reverse keep) (reverse obs) obs-b)
+      (let* ((se (car segs)) (k (sg/segentry-kind se)))
+        (if (or (fx= k (sg/SEG-KIND-GENESIS)) (fx= k (sg/SEG-KIND-SEARCH))
+                (fx= k (sg/SEG-KIND-SEARCH-DEL)) (fx= k (sg/SEG-KIND-VECTOR)))
+          (split-replaced-segs (cdr segs) (cons se keep) obs obs-b)
+          (split-replaced-segs (cdr segs) keep (cons (sg/segentry-name se) obs)
+                               (fx+ obs-b (sg/segentry-length se)))))))
+
+  ;; Append a SegEntry to tail of xs (100% tail-recursive).
+  (def append-seg-end ((xs (list sg/SegEntry)) (e sg/SegEntry) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
+    (if (null xs) (reverse (cons e acc)) (append-seg-end (cdr xs) e (cons (car xs) acc))))
+
+  ;; Partition logs at cut: drop closed logs fully <= cut into obs-names/obs-bytes, keep active & uncovered closed
+  ;; logs, and track exact retained closed-log bytes & filtered log-sizes map (100% tail-recursive).
+  (def split-logs-at-cut ((logs (list sg/LogEntry)) (cut i64) (lsz (map i64 i64)) (keep (list sg/LogEntry))
+                          (obs (list str)) (obs-b i64) (ret-b i64) (new-lsz (map i64 i64)))
+      -> (values (list sg/LogEntry) (list str) i64 i64 (map i64 i64))
+    (cond
+      ((null logs) (values (reverse keep) (reverse obs) obs-b ret-b new-lsz))
+      ((null (cdr logs))
+       (let* ((a (car logs)) (sq (sg/logentry-seq a)) (sz (if (has lsz sq) (get lsz sq) 0)))
+         (values (reverse (cons a keep)) (reverse obs) obs-b ret-b (put new-lsz sq sz))))
+      (t
+       (let* ((c (car logs))
+              (nxt (car (cdr logs)))
+              (sq (sg/logentry-seq c))
+              (sz (if (has lsz sq) (get lsz sq) 0)))
+         (if (fx<= (fx- (sg/logentry-first-lsn nxt) 1) cut)
+           (split-logs-at-cut (cdr logs) cut lsz keep (cons (sg/logentry-name c) obs) (fx+ obs-b sz) ret-b new-lsz)
+           (split-logs-at-cut (cdr logs) cut lsz (cons c keep) obs obs-b (fx+ ret-b sz) (put new-lsz sq sz)))))))
+
+  ;; Prepend rev in reverse onto tail (100% tail-recursive).
+  (def- rev-str-onto ((rev (list str)) (tail (list str))) -> (list str)
+    (if (null rev) tail (rev-str-onto (cdr rev) (cons (car rev) tail))))
+
+  ;; Concatenate two string lists (100% tail-recursive).
+  (def append-str-lists ((a (list str)) (b (list str))) -> (list str) (rev-str-onto (reverse a) b))
+
+  ;; Look up SegEntry by name in segs (100% tail-recursive).
+  (def find-seg-by-name ((segs (list sg/SegEntry)) (nm str)) -> (? sg/SegEntry)
+    (cond ((null segs) nil) ((equal (sg/segentry-name (car segs)) nm) (car segs)) (t (find-seg-by-name (cdr segs) nm))))
+
+  ;; True iff nm is a SEG-KIND-ROWS entry in segs (100% tail-recursive).
+  (def- row-seg-name-p ((segs (list sg/SegEntry)) (nm str)) -> bool
+    (cond
+      ((null segs) nil)
+      ((and (fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-ROWS)) (equal (sg/segentry-name (car segs)) nm)) t)
+      (t (row-seg-name-p (cdr segs) nm))))
+
+  ;; Exclude any old SEG-KIND-ROWS segment names from obs when a host-mapped view remains un-rebased (tail-rec).
+  (def filter-obs-keep-rows ((obs (list str)) (old-segs (list sg/SegEntry)) (acc (list str))) -> (list str)
+    (cond
+      ((null obs) (reverse acc))
+      ((row-seg-name-p old-segs (car obs)) (filter-obs-keep-rows (cdr obs) old-segs acc))
+      (t (filter-obs-keep-rows (cdr obs) old-segs (cons (car obs) acc))))))
