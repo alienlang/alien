@@ -6,6 +6,7 @@
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_listwise_loss_test.aln
 
 (import ml.cuda_listwise_rank_loss :as lw)
+(import ml.math_pure :as mp)
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
@@ -151,6 +152,35 @@
       (check "listnet padded grad==0" (f64= (at (cdr ln-ref) 4) 0.0))
       (check "lambdarank tied-label slate loss==0" (f64= (at (car lr-ref) 2) 0.0))
       (check "lambdarank padded grad==0" (f64= (at (cdr lr-ref) 18) 0.0))
+      ;; Host CPU reference fail-closed validation + extreme/NaN/Inf parity pins
+      (let ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+            (s2 (list->f64v '(1.0 2.0))) (y2 (list->f64v '(1.0 1.0))) (sl1 (list->i64v '(2))))
+        (check "cpu ln rejects B=0" (raises-p (lambda () (lw/listnet-ce-cpu-fp64-ref s2 y2 sl1 0 2 1.0))))
+        (check "cpu ln rejects L=0" (raises-p (lambda () (lw/listnet-ce-cpu-fp64-ref s2 y2 sl1 1 0 1.0))))
+        (check "cpu ln rejects short scores" (raises-p (lambda () (lw/listnet-ce-cpu-fp64-ref (list->f64v '(1.0)) y2 sl1 1 2 1.0))))
+        (check "cpu ln rejects neg scale" (raises-p (lambda () (lw/listnet-ce-cpu-fp64-ref s2 y2 sl1 1 2 -1.0))))
+        (check "cpu ln rejects NaN scale" (raises-p (lambda () (lw/listnet-ce-cpu-fp64-ref s2 y2 sl1 1 2 nan))))
+        (check "cpu lr rejects sigma=0" (raises-p (lambda () (lw/lambdarank-cpu-fp64-ref s2 y2 sl1 1 2 0.0 1.0))))
+        (check "cpu lr rejects Inf sigma" (raises-p (lambda () (lw/lambdarank-cpu-fp64-ref s2 y2 sl1 1 2 inf 1.0))))
+        (check "cpu lr rejects neg B/L" (raises-p (lambda () (lw/lambdarank-cpu-fp64-ref s2 y2 sl1 -1 -2 1.0 1.0))))
+        (let ((r-ln-ninf (lw/listnet-ce-cpu-fp64-ref (list->f64v (list ninf 1.0)) (list->f64v '(0.0 1.0)) sl1 1 2 1.0))
+              (r-ln-big (lw/listnet-ce-cpu-fp64-ref (list->f64v '(2.0e38 -2.0e38)) (list->f64v '(1.0 0.0)) sl1 1 2 1.0))
+              (r-ln-nan (lw/listnet-ce-cpu-fp64-ref (list->f64v (list 1.0 nan)) (list->f64v '(1.0 1.0)) sl1 1 2 1.0))
+              (r-lr-wsig (lw/lambdarank-cpu-fp64-ref (list->f64v '(10.0 0.0)) (list->f64v '(4.0 0.0)) sl1 1 2 1.0e38 1.0))
+              (r-lr-ny (lw/lambdarank-cpu-fp64-ref s2 (list->f64v (list nan 1.0)) sl1 1 2 1.0 1.0))
+              (r-lr-ny3 (lw/lambdarank-cpu-fp64-ref (list->f64v '(1.0 2.0 3.0)) (list->f64v (list 2.0 nan 1.0)) (list->i64v '(3)) 1 3 1.0 1.0))
+              (r-lr-ny1 (lw/lambdarank-cpu-fp64-ref (list->f64v '(1.0)) (list->f64v (list nan)) (list->i64v '(1)) 1 1 1.0 1.0))
+              (r-lr-pad (lw/lambdarank-cpu-fp64-ref (list->f64v (list 1.0 nan)) (list->f64v (list 2.0 nan)) (list->i64v '(1)) 1 2 1.0 1.0)))
+          (check "cpu ln -Inf w/ y=0 gives 0.0" (and (f64= (at (car r-ln-ninf) 0) 0.0) (f64= (at (cdr r-ln-ninf) 0) 0.0)))
+          (check "cpu ln +-2e38 w/ y=0 gives 0.0" (f64= (at (car r-ln-big) 0) 0.0))
+          (check "cpu ln NaN score propagates NaN" (not (f64= (at (car r-ln-nan) 0) (at (car r-ln-nan) 0))))
+          (check "cpu lr w=4 sigma=1e38 gives 0.0" (and (f64= (at (car r-lr-wsig) 0) 0.0) (f64= (at (cdr r-lr-wsig) 0) 0.0)))
+          (check "cpu lr NaN label propagates NaN (2-elem)" (and (not (f64= (at (car r-lr-ny) 0) (at (car r-lr-ny) 0)))
+                                                                 (not (f64= (at (cdr r-lr-ny) 0) (at (cdr r-lr-ny) 0)))))
+          (check "cpu lr NaN label propagates NaN (3-elem)" (and (not (f64= (at (car r-lr-ny3) 0) (at (car r-lr-ny3) 0)))
+                                                                 (not (f64= (at (cdr r-lr-ny3) 2) (at (cdr r-lr-ny3) 2)))))
+          (check "cpu lr NaN label propagates NaN (singleton)" (not (f64= (at (car r-lr-ny1) 0) (at (car r-lr-ny1) 0))))
+          (check "cpu lr padded NaN ignored" (and (f64= (at (car r-lr-pad) 0) 0.0) (f64= (at (cdr r-lr-pad) 1) 0.0)))))
       (print (cat "[OK] cr19_w18_contracts_fd (listnet_fd=" (str ln-err) ", lambdarank_fd=" (str lr-err) ")"))))
   t)
 
@@ -166,21 +196,32 @@
     (check (cat name ": has mul.wide.u32") (s/contains ptx "mul.wide.u32"))
     t))
 
-;; Compiles one PTX file with ptxas -v on arch and verifies 0 stack, 0 spills, 0 warnings.
-(def- check-ptxas-one! ((ptxas str) (dir str) (tag str) (arch str) (ptx str)) -> bool (!fs !exec !try)
+;; Parses integer after "Used " in ptxas -v output, or -1 when absent.
+(def- parse-ptxas-regs ((txt str)) -> i64
+  (let ((i (string-find txt "Used " 0)))
+    (if (fx< i 0) -1
+      (let* ((st (fx+ i 5))
+             (sp (string-find txt " " st)))
+        (if (fx< sp 0) -1 (int (sub txt st sp)))))))
+
+;; Compiles one PTX file with ptxas -v on arch and verifies 0 stack, 0 spills, 0 warnings, and reg cap.
+(def- check-ptxas-one! ((ptxas str) (dir str) (tag str) (arch str) (ptx str) (reg-cap i64)) -> bool (!fs !exec !try)
   (let* ((pf (cat dir "/" tag "_" arch ".ptx"))
          (cf (cat dir "/" tag "_" arch ".cubin"))
          (_w (write-file pf ptx))
          (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) pf "-o" cf) ""))
-         (txt (cat (at r 1) "\n" (at r 2))))
+         (txt (cat (at r 1) "\n" (at r 2)))
+         (regs (parse-ptxas-regs txt)))
     (check (cat tag "@" arch ": ptxas rc==0: " txt) (fx= (at r 0) 0))
     (check (cat tag "@" arch ": 0 stack") (s/contains txt "0 bytes stack frame"))
     (check (cat tag "@" arch ": 0 spill stores") (s/contains txt "0 bytes spill stores"))
     (check (cat tag "@" arch ": 0 spill loads") (s/contains txt "0 bytes spill loads"))
     (check (cat tag "@" arch ": 0 warnings") (not (s/contains txt "warning")))
+    (check (cat tag "@" arch ": regs " (str regs) " <= " (str reg-cap))
+           (and (fx> regs 0) (fx<= regs reg-cap)))
     t))
 
-;; Audits and ptxas-compiles all 6 kernels across sm_80/86/90/100 (24/24 builds).
+;; Audits and ptxas-compiles all 6 kernels across sm_80/86/89/90/100/120 (54/54 builds).
 (def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ptxas (find-cuda-tool "ptxas"))
          (k80 (lw/lw-all-kernels-for "sm_80"))
@@ -189,23 +230,361 @@
     (gate-ptx-loop! ptxas dir k80 k90)
     (if (equal ptxas "")
       (print "[SKIP] cr19_w18_ptxas: ptxas not found (structural audit passed 6/6)")
-      (print "[OK] cr19_w18_ptxas (24/24 sm_80/86/90/100: 0 stack, 0 spill, 0 warnings)"))
+      (print "[OK] cr19_w18_ptxas (54/54 sm_80/86/89/90/100/120: 0 stack, 0 spill, 0 warnings, reg caps pinned)"))
     t))
 
 (def- gate-ptx-loop! ((ptxas str) (dir str) (k80 (list lw/LwKSpec)) (k90 (list lw/LwKSpec))) -> bool (!fs !exec !try)
   (if (null k80) t
     (let* ((a (car k80)) (b (car k90)) (nm (lw/lwkspec-name a))
-           (p80 (lw/lwkspec-ptx a)) (p90 (lw/lwkspec-ptx b)))
+           (p80 (lw/lwkspec-ptx a)) (p90 (lw/lwkspec-ptx b))
+           (cap (if (s/contains nm "lambdarank") 26 32)))
       (audit-ptx nm p80)
       (audit-ptx nm p90)
       (if (not (equal ptxas ""))
         (progn
-          (check-ptxas-one! ptxas dir nm "sm_80" p80)
-          (check-ptxas-one! ptxas dir nm "sm_86" p80)
-          (check-ptxas-one! ptxas dir nm "sm_90" p90)
-          (check-ptxas-one! ptxas dir nm "sm_100" p90))
+          (check-ptxas-one! ptxas dir nm "sm_80" p80 cap)
+          (check-ptxas-one! ptxas dir nm "sm_86" p80 cap)
+          (check-ptxas-one! ptxas dir nm "sm_89" p80 cap)
+          (check-ptxas-one! ptxas dir nm "sm_90" p80 cap)
+          (check-ptxas-one! ptxas dir nm "sm_100" p80 cap)
+          (check-ptxas-one! ptxas dir nm "sm_120" p80 cap)
+          (check-ptxas-one! ptxas dir (cat nm "_m90") "sm_90" p90 cap)
+          (check-ptxas-one! ptxas dir (cat nm "_m90") "sm_100" p90 cap)
+          (check-ptxas-one! ptxas dir (cat nm "_m90") "sm_120" p90 cap))
         nil)
       (gate-ptx-loop! ptxas dir (cdr k80) (cdr k90)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1d: GPU-Free Semantic PTX Guard & Math Evaluator
+;; ---------------------------------------------------------------------------
+
+;; Exact 64-bit unsigned integer as (hi32 . lo32) pair.
+(def- u64-mk ((hi i64) (lo i64)) -> (pair i64 i64)
+  (cons (fxand hi 4294967295) (fxand lo 4294967295)))
+
+;; Converts non-negative fixnum into (hi32 . lo32) u64 pair.
+(def- u64-of ((x i64)) -> (pair i64 i64) (u64-mk (fxshr x 32) x))
+
+;; Adds two u64 pairs modulo 2^64.
+(def- u64-add ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (let* ((lo (fx+ (cdr a) (cdr b))) (c (fxshr lo 32)))
+    (u64-mk (fx+ (fx+ (car a) (car b)) c) lo)))
+
+;; Shifts u64 pair left by k bits (0 <= k < 32).
+(def- u64-shl ((a (pair i64 i64)) (k i64)) -> (pair i64 i64)
+  (if (fx= k 0) a (u64-mk (fxor (fxshl (car a) k) (fxshr (cdr a) (fx- 32 k))) (fxshl (cdr a) k))))
+
+;; Bitwise OR on u64 pairs.
+(def- u64-or ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (u64-mk (fxor (car a) (car b)) (fxor (cdr a) (cdr b))))
+
+;; Bitwise AND on u64 pairs.
+(def- u64-and ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (u64-mk (fxand (car a) (car b)) (fxand (cdr a) (cdr b))))
+
+;; Unsigned equality on u64 pairs.
+(def- u64-eq ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+  (and (fx= (car a) (car b)) (fx= (cdr a) (cdr b))))
+
+;; Unsigned less-than on u64 pairs.
+(def- u64-lt ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+  (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cdr a) (cdr b)))))
+
+;; Multiplies two u32 ints into a (hi32 . lo32) u64 pair.
+(def- u64-mul32 ((a i64) (b i64)) -> (pair i64 i64)
+  (let* ((a0 (fxand a 65535)) (a1 (fxand (fxshr a 16) 65535))
+         (b0 (fxand b 65535)) (b1 (fxand (fxshr b 16) 65535))
+         (p0 (fx* a0 b0)) (pm (fx+ (fx* a0 b1) (fx* a1 b0))) (p2 (fx* a1 b1))
+         (lo (fx+ p0 (fxshl (fxand pm 65535) 16)))
+         (hi (fx+ (fx+ p2 (fxshr pm 16)) (fxshr lo 32))))
+    (u64-mk hi lo)))
+
+;; Trims every string in xs.
+(def- trim-list ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (trim-list (cdr xs) (cons (s/trim (car xs)) acc))))
+
+;; Appends trimmed non-empty statements from semicolon-split parts onto acc.
+(def- push-semi-stmts ((parts (list str)) (acc (list str))) -> (list str)
+  (if (null parts) acc
+    (let ((p (s/trim (car parts))))
+      (push-semi-stmts (cdr parts)
+        (if (or (equal p "") (s/starts-with p ".") (s/starts-with p "//") (equal p "{") (equal p "}"))
+          acc (cons p acc))))))
+
+;; Collects PTX statements from lines between start-line (inclusive if "") and stop-sub (exclusive).
+(def- collect-ptx-stmts ((lines (list str)) (started bool) (start-sub str) (stop-sub str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not started)
+         (if (or (equal start-sub "") (s/contains ln start-sub))
+           (collect-ptx-stmts (cdr lines) t start-sub stop-sub (push-semi-stmts (s/split-str ln ";") acc))
+           (collect-ptx-stmts (cdr lines) nil start-sub stop-sub acc)))
+        ((s/contains ln stop-sub) (reverse acc))
+        (t (collect-ptx-stmts (cdr lines) t start-sub stop-sub (push-semi-stmts (s/split-str ln ";") acc)))))))
+
+;; Reads u32 register or decimal literal.
+(def- lw-rd32 ((r32 (map str i64)) (tok str)) -> i64
+  (if (s/starts-with tok "%") (map-get-or r32 tok 0) (fxand (int tok) 4294967295)))
+
+;; Reads u64 register or literal.
+(def- lw-rd64 ((r64 (map str (pair i64 i64))) (tok str)) -> (pair i64 i64)
+  (if (s/starts-with tok "%") (map-get-or r64 tok (u64-mk 0 0)) (u64-of (int tok))))
+
+;; Evaluates a PTX integer comparison for listwise guard prologue.
+(def- lw-cmp-int ((op str) (r32 (map str i64)) (r64 (map str (pair i64 i64))) (a str) (b str)) -> bool
+  (cond
+    ((equal op "setp.eq.u32") (fx= (lw-rd32 r32 a) (lw-rd32 r32 b)))
+    ((equal op "setp.ne.u32") (not (fx= (lw-rd32 r32 a) (lw-rd32 r32 b))))
+    ((equal op "setp.gt.u32") (fx> (lw-rd32 r32 a) (lw-rd32 r32 b)))
+    ((equal op "setp.ge.u32") (fx>= (lw-rd32 r32 a) (lw-rd32 r32 b)))
+    ((equal op "setp.lt.u32") (fx< (lw-rd32 r32 a) (lw-rd32 r32 b)))
+    ((equal op "setp.eq.u64") (u64-eq (lw-rd64 r64 a) (lw-rd64 r64 b)))
+    ((equal op "setp.ne.u64") (not (u64-eq (lw-rd64 r64 a) (lw-rd64 r64 b))))
+    ((equal op "setp.lt.u64") (u64-lt (lw-rd64 r64 a) (lw-rd64 r64 b)))
+    (t (error (cat "lw-sem: unsupported cmp " op)))))
+
+;; Evaluates listwise PTX guard prologue statements + slate_lens[0] trap, returning 'ok or 'trap.
+(def- eval-lw-guard ((stmts (list str)) (r32 (map str i64)) (r64 (map str (pair i64 i64)))
+                     (rp (map str bool)) (sl0 i64)) -> sym
+  (if (null stmts)
+    'ok
+    (let ((st (car stmts))
+          (rest (cdr stmts)))
+      (cond
+        ((s/starts-with st "@")
+         (let* ((sp (string-find st " " 0))
+                (ptok (sub st 1 sp))
+                (body (s/trim (sub st (fx+ sp 1) (len st))))
+                (pv (map-get-or rp ptok nil)))
+           (cond
+             ((not pv) (eval-lw-guard rest r32 r64 rp sl0))
+             ((equal body "trap") 'trap)
+             (t (eval-lw-guard (cons body rest) r32 r64 rp sl0)))))
+        (t
+         (let* ((sp (string-find st " " 0))
+                (op (if (fx< sp 0) st (sub st 0 sp)))
+                (ops (if (fx< sp 0) nil (trim-list (s/split-str (sub st (fx+ sp 1) (len st)) ",") nil))))
+           (cond
+             ((equal op "ld.param.u64")
+              (let ((pn (sub (at ops 1) 1 (fx- (len (at ops 1)) 1))))
+                (eval-lw-guard rest r32 (put r64 (at ops 0) (map-get-or r64 pn (u64-mk 0 0))) rp sl0)))
+             ((equal op "ld.param.u32")
+              (let ((pn (sub (at ops 1) 1 (fx- (len (at ops 1)) 1))))
+                (eval-lw-guard rest (put r32 (at ops 0) (map-get-or r32 pn 0)) r64 rp sl0)))
+             ((or (equal op "cvta.to.global.u64") (equal op "mov.u64"))
+              (eval-lw-guard rest r32 (put r64 (at ops 0) (lw-rd64 r64 (at ops 1))) rp sl0))
+             ((or (equal op "mov.u32") (equal op "mov.b32") (equal op "mov.b16"))
+              (let ((v (if (equal (at ops 1) "moe_smem") 0 (lw-rd32 r32 (at ops 1)))))
+                (eval-lw-guard rest (put r32 (at ops 0) v) r64 rp sl0)))
+             ((equal op "cvt.u64.u32")
+              (eval-lw-guard rest r32 (put r64 (at ops 0) (u64-mk 0 (lw-rd32 r32 (at ops 1)))) rp sl0))
+             ((equal op "mul.wide.u32")
+              (eval-lw-guard rest r32 (put r64 (at ops 0) (u64-mul32 (lw-rd32 r32 (at ops 1)) (lw-rd32 r32 (at ops 2)))) rp sl0))
+             ((equal op "mul.lo.u32")
+              (eval-lw-guard rest (put r32 (at ops 0) (fxand (fx* (lw-rd32 r32 (at ops 1)) (lw-rd32 r32 (at ops 2))) 4294967295)) r64 rp sl0))
+             ((equal op "add.u64")
+              (eval-lw-guard rest r32 (put r64 (at ops 0) (u64-add (lw-rd64 r64 (at ops 1)) (lw-rd64 r64 (at ops 2)))) rp sl0))
+             ((equal op "shl.b64")
+              (eval-lw-guard rest r32 (put r64 (at ops 0) (u64-shl (lw-rd64 r64 (at ops 1)) (lw-rd32 r32 (at ops 2)))) rp sl0))
+             ((equal op "or.b64")
+              (eval-lw-guard rest r32 (put r64 (at ops 0) (u64-or (lw-rd64 r64 (at ops 1)) (lw-rd64 r64 (at ops 2)))) rp sl0))
+             ((equal op "and.b64")
+              (eval-lw-guard rest r32 (put r64 (at ops 0) (u64-and (lw-rd64 r64 (at ops 1)) (lw-rd64 r64 (at ops 2)))) rp sl0))
+             ((equal op "or.pred")
+              (eval-lw-guard rest r32 r64 (put rp (at ops 0) (or (map-get-or rp (at ops 1) nil) (map-get-or rp (at ops 2) nil))) sl0))
+             ((equal op "and.pred")
+              (eval-lw-guard rest r32 r64 (put rp (at ops 0) (and (map-get-or rp (at ops 1) nil) (map-get-or rp (at ops 2) nil))) sl0))
+             ((equal op "ld.global.nc.u32")
+              (eval-lw-guard rest (put r32 (at ops 0) (fxand sl0 4294967295)) r64 rp sl0))
+             ((s/starts-with op "setp.")
+              (eval-lw-guard rest r32 r64 (put rp (at ops 0) (lw-cmp-int op r32 r64 (at ops 1) (at ops 2))) sl0))
+             (t (error (cat "lw-sem: unsupported guard op " op))))))))))
+
+;; Simulates f32 overflow rounding to +/-Inf for inner-loop PTX evaluator.
+(def- lw-f32 ((x f64)) -> f64
+  (cond ((not (f64= x x)) x)
+        ((f64> x 3.4028234663852886e38) (f64/ 1.0 0.0))
+        ((f64< x -3.4028234663852886e38) (f64/ -1.0 0.0))
+        (t x)))
+
+;; Reads f32 register or PTX 0f hex constant.
+(def- lw-rdf ((rf (map str f64)) (tok str)) -> f64
+  (cond
+    ((s/starts-with tok "%") (map-get-or rf tok 0.0))
+    ((equal tok "0f00000000") 0.0)
+    ((equal tok "0f3F800000") 1.0)
+    ((equal tok "0f3FB8AA3B") 1.4426950216293335)
+    ((equal tok "0f3F317218") 0.6931471824645996)
+    (t 0.0)))
+
+;; Evaluates a PTX float32 comparison for listwise inner math.
+(def- lw-cmp-f32 ((op str) (a f64) (b f64)) -> bool
+  (let ((nanp (or (not (f64= a a)) (not (f64= b b)))))
+    (cond
+      ((equal op "setp.gt.f32") (and (not nanp) (f64> a b)))
+      ((equal op "setp.lt.f32") (and (not nanp) (f64< a b)))
+      ((equal op "setp.ge.f32") (and (not nanp) (not (f64< a b))))
+      ((equal op "setp.neu.f32") (or nanp (not (f64= a b))))
+      ((equal op "setp.nan.f32") nanp)
+      (t (error (cat "lw-sem: unsupported f32 cmp " op))))))
+
+;; Steps emitted PTX f32 math statements on register map rf and pred map rp.
+(def- eval-lw-math ((stmts (list str)) (rf (map str f64)) (rp (map str bool))) -> (map str f64)
+  (if (null stmts)
+    rf
+    (let ((st (car stmts))
+          (rest (cdr stmts)))
+      (if (s/starts-with st "@")
+        (let* ((sp (string-find st " " 0)) (ptok (sub st 1 sp))
+               (body (s/trim (sub st (fx+ sp 1) (len st)))))
+          (if (map-get-or rp ptok nil)
+            (eval-lw-math (cons body rest) rf rp)
+            (eval-lw-math rest rf rp)))
+        (let* ((sp (string-find st " " 0))
+               (op (sub st 0 sp))
+               (ops (trim-list (s/split-str (sub st (fx+ sp 1) (len st)) ",") nil)))
+          (cond
+            ((equal op "add.rn.f32") (eval-lw-math rest (put rf (at ops 0) (lw-f32 (f64+ (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2))))) rp))
+            ((equal op "sub.rn.f32") (eval-lw-math rest (put rf (at ops 0) (lw-f32 (f64- (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2))))) rp))
+            ((equal op "mul.rn.f32") (eval-lw-math rest (put rf (at ops 0) (lw-f32 (f64* (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2))))) rp))
+            ((equal op "fma.rn.f32")
+             (let ((v (lw-f32 (f64+ (lw-f32 (f64* (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2)))) (lw-rdf rf (at ops 3))))))
+               (eval-lw-math rest (put rf (at ops 0) v) rp)))
+            ((equal op "neg.f32") (eval-lw-math rest (put rf (at ops 0) (f64- 0.0 (lw-rdf rf (at ops 1)))) rp))
+            ((equal op "abs.f32")
+             (let ((a (lw-rdf rf (at ops 1))))
+               (eval-lw-math rest (put rf (at ops 0) (if (f64< a 0.0) (f64- 0.0 a) a)) rp)))
+            ((equal op "max.NaN.f32")
+             (let ((a (lw-rdf rf (at ops 1)))
+                   (b (lw-rdf rf (at ops 2))))
+               (eval-lw-math rest
+                 (put rf
+                   (at ops 0)
+                   (cond
+                     ((or (not (f64= a a)) (not (f64= b b))) (f64/ 0.0 0.0))
+                     ((f64> a b) a)
+                     (t b)))
+                 rp)))
+            ((equal op "max.f32")
+             (let ((a (lw-rdf rf (at ops 1))) (b (lw-rdf rf (at ops 2))))
+               (eval-lw-math rest (put rf (at ops 0) (cond ((not (f64= a a)) b) ((not (f64= b b)) a) ((f64> a b) a) (t b))) rp)))
+            ((equal op "ex2.approx.f32")
+             (let* ((a (lw-rdf rf (at ops 1)))
+                    (v (cond ((not (f64= a a)) a) ((f64> a 128.0) (f64/ 1.0 0.0)) ((f64< a -150.0) 0.0)
+                             (t (lw-f32 (mp/exp (f64* a 0.6931471805599453)))))))
+               (eval-lw-math rest (put rf (at ops 0) v) rp)))
+            ((equal op "lg2.approx.f32")
+             (let* ((a (lw-rdf rf (at ops 1)))
+                    (v (cond ((or (not (f64= a a)) (f64< a 0.0)) (f64/ 0.0 0.0))
+                             ((f64= a 0.0) (f64/ -1.0 0.0))
+                             ((not (f64= (f64- a a) 0.0)) a)
+                             (t (lw-f32 (f64/ (mp/log a) 0.6931471805599453))))))
+               (eval-lw-math rest (put rf (at ops 0) v) rp)))
+            ((equal op "rcp.rn.f32")
+             (let* ((a (lw-rdf rf (at ops 1)))
+                    (v (cond ((not (f64= a a)) a) ((not (f64= (f64- a a) 0.0)) 0.0) (t (lw-f32 (f64/ 1.0 a))))))
+               (eval-lw-math rest (put rf (at ops 0) v) rp)))
+            ((equal op "selp.f32")
+             (let ((v (if (map-get-or rp (at ops 3) nil) (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2)))))
+               (eval-lw-math rest (put rf (at ops 0) v) rp)))
+            ((s/starts-with op "setp.")
+             (eval-lw-math rest rf (put rp (at ops 0) (lw-cmp-f32 op (lw-rdf rf (at ops 1)) (lw-rdf rf (at ops 2))))))
+            (t (error (cat "lw-sem: unsupported math op " op)))))))))
+
+;; Runs one listwise guard-prologue case and asserts outcome == exp.
+(def- chk-lw-g ((lbl str) (stmts (list str)) (r32 (map str i64)) (r64 (map str (pair i64 i64))) (sl0 i64) (exp sym)) -> bool
+  (let ((got (eval-lw-guard stmts r32 r64 (make-map) sl0)))
+    (check (cat lbl ": expected " (str exp) " got " (str got)) (eq got exp))))
+
+;; Exercises full semantic guard matrix (valid, 5x NULL, 5x 64b wrap, 7x alias, align, short, dims, slate_lens).
+(def- check-lw-guard-matrix ((tag str) (ptx str) (is-lr bool) (dt sym)) -> bool
+  (let* ((stop (if is-lr "mov.f32 %f20" "setp.eq.u32 %p1, %r1, 0"))
+         (stmts (collect-ptx-stmts (s/split-lines ptx) nil "ld.param.u64" stop nil))
+         (max-l (if is-lr 256 4096))
+         (r32 (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "%ntid.x" 256) "%ntid.y" 1) "%ntid.z" 1)
+                  "%nctaid.x" 1) "%nctaid.y" 1) "%nctaid.z" 1) "%ctaid.x" 0)
+                  "p_b_size" 1) "p_slate_l" 4) "p_scale_bits" (lw/lw-f32-bits 1.0))
+                  "p_sigma_bits" (lw/lw-f32-bits 1.0)))
+         (r64 (put (put (put (put (put (put (put (put (put (put (make-map)
+                  "p_scores" (u64-mk 0 1048576)) "p_scores_len" (u64-of 4))
+                  "p_labels" (u64-mk 0 2097152)) "p_labels_len" (u64-of 4))
+                  "p_slate_lens" (u64-mk 0 3145728)) "p_slate_lens_len" (u64-of 1))
+                  "p_losses" (u64-mk 0 4194304)) "p_losses_len" (u64-of 1))
+                  "p_d_scores" (u64-mk 0 5242880)) "p_d_scores_len" (u64-of 4)))
+         (wp (u64-mk 4294967295 4294967288))
+         (wp4 (u64-mk 4294967295 4294967292)))
+    (chk-lw-g (cat tag " valid") stmts r32 r64 4 'ok)
+    ;; All 5 NULL pointer traps
+    (chk-lw-g (cat tag " null scores") stmts r32 (put r64 "p_scores" (u64-mk 0 0)) 4 'trap)
+    (chk-lw-g (cat tag " null labels") stmts r32 (put r64 "p_labels" (u64-mk 0 0)) 4 'trap)
+    (chk-lw-g (cat tag " null slate_lens") stmts r32 (put r64 "p_slate_lens" (u64-mk 0 0)) 4 'trap)
+    (chk-lw-g (cat tag " null losses") stmts r32 (put r64 "p_losses" (u64-mk 0 0)) 4 'trap)
+    (chk-lw-g (cat tag " null d_scores") stmts r32 (put r64 "p_d_scores" (u64-mk 0 0)) 4 'trap)
+    ;; All 5 64-bit ptr+len wraparound traps + wrap-alias
+    (chk-lw-g (cat tag " wrap scores") stmts r32 (put r64 "p_scores" wp) 4 'trap)
+    (chk-lw-g (cat tag " wrap labels") stmts r32 (put r64 "p_labels" wp) 4 'trap)
+    (chk-lw-g (cat tag " wrap slate_lens") stmts r32 (put r64 "p_slate_lens" wp4) 4 'trap)
+    (chk-lw-g (cat tag " wrap losses") stmts r32 (put r64 "p_losses" wp4) 4 'trap)
+    (chk-lw-g (cat tag " wrap d_scores") stmts r32 (put r64 "p_d_scores" wp) 4 'trap)
+    (chk-lw-g (cat tag " wrap alias") stmts r32 (put (put r64 "p_scores" wp) "p_d_scores" wp) 4 'trap)
+    ;; All 7 output aliasing pairs
+    (chk-lw-g (cat tag " alias ds/sc") stmts r32 (put r64 "p_d_scores" (u64-mk 0 1048576)) 4 'trap)
+    (chk-lw-g (cat tag " alias ds/lb") stmts r32 (put r64 "p_d_scores" (u64-mk 0 2097152)) 4 'trap)
+    (chk-lw-g (cat tag " alias ds/sl") stmts r32 (put r64 "p_d_scores" (u64-mk 0 3145728)) 4 'trap)
+    (chk-lw-g (cat tag " alias ds/lo") stmts r32 (put r64 "p_d_scores" (u64-mk 0 4194304)) 4 'trap)
+    (chk-lw-g (cat tag " alias lo/sc") stmts r32 (put r64 "p_losses" (u64-mk 0 1048576)) 4 'trap)
+    (chk-lw-g (cat tag " alias lo/lb") stmts r32 (put r64 "p_losses" (u64-mk 0 2097152)) 4 'trap)
+    (chk-lw-g (cat tag " alias lo/sl") stmts r32 (put r64 "p_losses" (u64-mk 0 3145728)) 4 'trap)
+    ;; Alignment, short slice, grid/dim/scalar, and slate_lens traps
+    (chk-lw-g (cat tag " unalign sc") stmts r32 (put r64 "p_scores" (u64-mk 0 (if (eq dt 'f32) 1048578 1048577))) 4 'trap)
+    (chk-lw-g (cat tag " short ds") stmts r32 (put r64 "p_d_scores_len" (u64-of 3)) 4 'trap)
+    (chk-lw-g (cat tag " bad ntid") stmts (put r32 "%ntid.x" 128) r64 4 'trap)
+    (chk-lw-g (cat tag " bad L>max") stmts (put r32 "p_slate_l" (fx+ max-l 1)) r64 4 'trap)
+    (chk-lw-g (cat tag " bad scale NaN") stmts (put r32 "p_scale_bits" 2143289344) r64 4 'trap)
+    (if is-lr (chk-lw-g (cat tag " bad sigma=0") stmts (put r32 "p_sigma_bits" 0) r64 4 'trap) t)
+    (chk-lw-g (cat tag " bad sl>L") stmts r32 r64 5 'trap)
+    (chk-lw-g (cat tag " bad sl=-1") stmts r32 r64 -1 'trap)
+    t))
+
+;; Gate 1d: GPU-free semantic PTX guard & inner-loop numerical/NaN verification across all 6 kernels.
+(def- gate-ptx-sem! () -> bool !io
+  (let* ((ln-f32 (lw/listnet-ce-ptx 'f32)) (ln-bf16 (lw/listnet-ce-ptx 'bf16)) (ln-f16 (lw/listnet-ce-ptx 'f16))
+         (lr-f32 (lw/lambdarank-ptx 'f32)) (lr-bf16 (lw/lambdarank-ptx 'bf16)) (lr-f16 (lw/lambdarank-ptx 'f16))
+         (nan (f64/ 0.0 0.0)))
+    (check-lw-guard-matrix "ln_f32" ln-f32 nil 'f32)
+    (check-lw-guard-matrix "ln_bf16" ln-bf16 nil 'bf16)
+    (check-lw-guard-matrix "ln_f16" ln-f16 nil 'f16)
+    (check-lw-guard-matrix "lr_f32" lr-f32 t 'f32)
+    (check-lw-guard-matrix "lr_bf16" lr-bf16 t 'bf16)
+    (check-lw-guard-matrix "lr_f16" lr-f16 t 'f16)
+    ;; Semantic ListNet Pass-2 inner math: y==0 with s-m=-Inf must NOT produce NaN; y=NaN MUST propagate NaN
+    (let* ((ln-m (collect-ptx-stmts (s/split-lines ln-f32) nil "sub.rn.f32 %f2, %f0, %f18" "add.u32 %r5, %r5, 256" nil))
+           (rf0 (put (put (put (put (put (make-map) "%f0" -2.0e38) "%f18" 2.0e38) "%f1" 0.0) "%f20" 0.0) "%f21" 0.0))
+           (r-y0 (eval-lw-math ln-m rf0 (make-map)))
+           (r-yn (eval-lw-math ln-m (put rf0 "%f1" nan) (make-map))))
+      (check "ln PTX P2 y=0 * -Inf -> dot == 0.0" (f64= (map-get-or r-y0 "%f21" nan) 0.0))
+      (check "ln PTX P2 y=NaN -> dot is NaN" (let ((v (map-get-or r-yn "%f21" 0.0))) (not (f64= v v)))))
+    ;; Semantic LambdaRank inner pair math: w=4 sigma=1e38 -> 0.0; y=NaN -> NaN loss & grad; s=NaN -> NaN
+    (let* ((lr-m (collect-ptx-stmts (s/split-lines lr-f32) nil "setp.gt.f32 %p4, %f1, %f3" "add.u32 %r9, %r9, 1" nil))
+           (mk-lr (lambda ((si f64) (sj f64) (yi f64) (yj f64) (sig f64))
+                    (put (put (put (put (put (put (put (make-map) "%f0" si) "%f2" sj) "%f1" yi) "%f3" yj)
+                              "%f15" sig) "%f20" 0.0) "%f21" 0.0)))
+           (r-wsig (eval-lw-math lr-m (funcall mk-lr 10.0 0.0 4.0 0.0 1.0e38) (make-map)))
+           (r-ny (eval-lw-math lr-m (funcall mk-lr 1.0 2.0 nan 1.0 1.0) (make-map)))
+           (r-ns (eval-lw-math lr-m (funcall mk-lr nan 1.0 2.0 1.0 1.0) (make-map))))
+      (check "lr PTX w=4 sigma=1e38 -> loss==0, grad==0"
+             (and (f64= (map-get-or r-wsig "%f20" nan) 0.0) (f64= (map-get-or r-wsig "%f21" nan) 0.0)))
+      (check "lr PTX y=NaN -> NaN loss & grad"
+             (let ((lo (map-get-or r-ny "%f20" 0.0)) (gr (map-get-or r-ny "%f21" 0.0)))
+               (and (not (f64= lo lo)) (not (f64= gr gr)))))
+      (check "lr PTX s=NaN -> NaN loss & grad"
+             (let ((lo (map-get-or r-ns "%f20" 0.0)) (gr (map-get-or r-ns "%f21" 0.0)))
+               (and (not (f64= lo lo)) (not (f64= gr gr)))))
+      (check "lr PTX uses max.NaN.f32 (no NaN-dropping max.f32)" (not (s/contains lr-f32 "max.f32"))))
+    (print "[OK] cr19_w18_ptx_sem (6/6 kernels NULL/wrap/alias/dim traps + PTX numerical/NaN pins)")
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2a & Gate 3: C11 CUDA Driver-API Exact-Size + Guard-Band + Traps + Sanitizer
@@ -574,6 +953,7 @@
       (gate-caps! dir)
       (gate-contracts-and-fd!)
       (gate-ptx-matrix! dir)
+      (gate-ptx-sem!)
       (if (cuda-enabled-p)
         (if (gate-gpu-driver! dir) (gate-gpu-aba!) nil)
         (if (cuda-required-p)
