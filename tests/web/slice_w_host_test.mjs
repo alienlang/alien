@@ -1926,6 +1926,25 @@ test("wave22b audit: rAF receiver binding, wheel/PAN NaN guard, 65KB paste clamp
   ok(!r2.committed.nodes.has(2), "SCROLL_TO + DESTROY in same patch succeeds without post-commit crash");
   rEnv.host.destroy();
 });
+test("wave24b: protocol predicates reject non-integers/strings/BigInt/Symbol & host.write survives memory.grow in buf_cap", async () => {
+  for (const bad of [1.5, 100.5, "1", "100", NaN, Infinity, -Infinity, null, undefined, 1n, Symbol("x")]) {
+    eq(P.AM.amProfilePropI32Admitted(2, bad), false, `propI32 rejects ${String(bad)}`);
+    eq(P.AM.amProfilePropStrAdmitted(2, bad), false, `propStr rejects ${String(bad)}`);
+    eq(P.AM.amProfileEventAdmitted(2, bad), false, `evAdmitted rejects ${String(bad)}`);
+    eq(P.AM.amProfileEventBindable(2, 0, bad), false, `evBindable rejects ${String(bad)}`);
+    eq(P.AM.amProfileEffectAdmitted(2, bad), false, `effAdmitted rejects ${String(bad)}`);
+  }
+  const env = await booted();
+  const mem = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+  env.host.mem = mem;
+  env.host.x.memory = mem;
+  let grew = 0;
+  env.host.x.am_wasm_buf_ptr = () => 64;
+  env.host.x.am_wasm_buf_cap = () => { if (!grew) { grew = 1; mem.grow(1); } return 256; };
+  ok(env.host.write(1, new Uint8Array([1, 2, 3, 4])), "host.write refreshes mem.buffer after buf_cap grows memory");
+  eq(new Uint8Array(mem.buffer, 64, 4)[3], 4, "written bytes land in grown buffer");
+  env.host.destroy();
+});
 test("static: combined seven core modules <= 24 KiB gzip (gzip -9 and -6)", () => {
   let t9 = 0, t6 = 0;
   for (const f of CORE) {
