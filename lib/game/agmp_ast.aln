@@ -7,7 +7,7 @@
   (export AgmpExpr AgmpNum AgmpVar AgmpLet AgmpIf AgmpSeq AgmpUnOp AgmpBinOp AgmpClamp
           AgmpTel AgmpParam AgmpSetParam AgmpSpawn AgmpFx AgmpRepeat
           AgmpParseRes make-agmpparseres agmpparseres-expr agmpparseres-pos
-          agmp-parse-source agmp-expr-nodes)
+          agmp-parse-source agmp-expr-nodes agmp-ast-bounds-ok?)
 
   (data AgmpExpr
     (AgmpNum (val f64))
@@ -61,6 +61,7 @@
   (def- pow10-f64 ((k i64) (acc f64)) -> f64
     (if (fx<= k 0) acc (pow10-f64 (fx- k 1) (f64* acc 10.0))))
 
+  ;; Parses an optional decimal number token, rejecting >12 integer digits to prevent 61-bit fixnum wraparound.
   (def- parse-number-opt ((tok str)) -> (r/Option f64)
     (let ((n (len tok)))
       (if (fx= n 0)
@@ -73,6 +74,7 @@
                    (ival (car ip))
                    (p1 (cdr ip)))
               (cond
+                ((fx> (fx- p1 p0) 12) (r/None))
                 ((fx= p1 n)
                  (let ((v (gcore/ag-i64->f64 ival)))
                    (r/Some (gcore/ag-clean-f64 (if neg (f64- 0.0 v) v)))))
@@ -127,6 +129,15 @@
            ((r/Some r1)
             (parse-expr-list src (agmpparseres-pos r1) n depth (cons (agmpparseres-expr r1) acc))))))))
 
+  ;; True when `tok` starts like a numeric literal (digit, or +/- followed by a digit).
+  (def- numeric-like? ((tok str)) -> bool
+    (let ((n (len tok)))
+      (cond
+        ((fx= n 0) nil)
+        ((digit? (byte tok 0)) t)
+        ((and (fx> n 1) (or (fx= (byte tok 0) 45) (fx= (byte tok 0) 43)) (digit? (byte tok 1))) t)
+        (t nil))))
+
   (def- parse-let-bindings ((src str) (pos i64) (n i64) (depth i64) (acc (list (pair str AgmpExpr)))) -> (r/Option (pair (list (pair str AgmpExpr)) i64))
     (let ((p (skip-ws src pos n)))
       (cond
@@ -139,13 +150,15 @@
            (if (fx= p1 p2)
              (r/None)
              (let ((vname (sub src p1 p2)))
-               (match (parse-expr src p2 n depth)
-                 ((r/None) (r/None))
-                 ((r/Some rv)
-                  (match (expect-rparen src (agmpparseres-pos rv) n)
-                    ((r/None) (r/None))
-                    ((r/Some p3)
-                     (parse-let-bindings src p3 n depth (cons (cons vname (agmpparseres-expr rv)) acc)))))))))))))
+               (if (numeric-like? vname)
+                 (r/None)
+                 (match (parse-expr src p2 n depth)
+                   ((r/None) (r/None))
+                   ((r/Some rv)
+                    (match (expect-rparen src (agmpparseres-pos rv) n)
+                      ((r/None) (r/None))
+                      ((r/Some p3)
+                       (parse-let-bindings src p3 n depth (cons (cons vname (agmpparseres-expr rv)) acc))))))))))))))
 
   (def- fold-lets ((binds (list (pair str AgmpExpr))) (body AgmpExpr)) -> AgmpExpr
     (if (null binds)
@@ -355,7 +368,10 @@
              (let ((tok (sub src p p1)))
                (match (parse-number-opt tok)
                  ((r/Some num) (r/Some (make-agmpparseres (AgmpNum num) p1)))
-                 ((r/None) (r/Some (make-agmpparseres (AgmpVar tok) p1)))))))))))
+                 ((r/None)
+                  (if (numeric-like? tok)
+                    (r/None)
+                    (r/Some (make-agmpparseres (AgmpVar tok) p1))))))))))))
 
   (def- expr-list-nodes ((es (list AgmpExpr)) (acc i64)) -> i64
     (if (null es) acc (expr-list-nodes (cdr es) (fx+ acc (agmp-expr-nodes (car es))))))
@@ -379,6 +395,30 @@
       ((AgmpFx _ _ x y sz) (fx+ 1 (fx+ (agmp-expr-nodes x) (fx+ (agmp-expr-nodes y) (agmp-expr-nodes sz)))))
       ((AgmpRepeat _ b) (fx+ 1 (agmp-expr-nodes b)))))
 
+  ;; Checks that every list element AST node satisfies index and repeat bounds.
+  (def- expr-list-bounds-ok? ((es (list AgmpExpr))) -> bool
+    (if (null es) t (and (agmp-ast-bounds-ok? (car es)) (expr-list-bounds-ok? (cdr es)))))
+
+  ;; Returns true when all tel/param indices are in [0, 63] and repeat counts are in [0, 1024].
+  (def agmp-ast-bounds-ok? ((e AgmpExpr)) -> bool
+    (match e
+      ((AgmpNum _) t)
+      ((AgmpVar _) t)
+      ((AgmpLet _ v b) (and (agmp-ast-bounds-ok? v) (agmp-ast-bounds-ok? b)))
+      ((AgmpIf c t0 f0) (and (agmp-ast-bounds-ok? c) (agmp-ast-bounds-ok? t0) (agmp-ast-bounds-ok? f0)))
+      ((AgmpSeq es) (expr-list-bounds-ok? es))
+      ((AgmpUnOp _ a) (agmp-ast-bounds-ok? a))
+      ((AgmpBinOp _ a b) (and (agmp-ast-bounds-ok? a) (agmp-ast-bounds-ok? b)))
+      ((AgmpClamp x lo hi) (and (agmp-ast-bounds-ok? x) (agmp-ast-bounds-ok? lo) (agmp-ast-bounds-ok? hi)))
+      ((AgmpTel idx) (and (fx>= idx 0) (fx< idx 64)))
+      ((AgmpParam idx) (and (fx>= idx 0) (fx< idx 64)))
+      ((AgmpSetParam idx v) (and (fx>= idx 0) (fx< idx 64) (agmp-ast-bounds-ok? v)))
+      ((AgmpSpawn _ _ x y vx vy aux)
+       (and (agmp-ast-bounds-ok? x) (agmp-ast-bounds-ok? y)
+            (agmp-ast-bounds-ok? vx) (agmp-ast-bounds-ok? vy) (agmp-ast-bounds-ok? aux)))
+      ((AgmpFx _ _ x y sz) (and (agmp-ast-bounds-ok? x) (agmp-ast-bounds-ok? y) (agmp-ast-bounds-ok? sz)))
+      ((AgmpRepeat cnt b) (and (fx>= cnt 0) (fx<= cnt 1024) (agmp-ast-bounds-ok? b)))))
+
   (def agmp-parse-source ((src str)) -> (r/Option AgmpExpr)
     (let ((n (len src)))
       (if (or (fx= n 0) (fx> n 16384))
@@ -389,5 +429,4 @@
            (if (and (fx= (skip-ws src (agmpparseres-pos res) n) n)
                     (fx<= (agmp-expr-nodes (agmpparseres-expr res)) 512))
              (r/Some (agmpparseres-expr res))
-             (r/None)))))))
-)
+             (r/None))))))))
