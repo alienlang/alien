@@ -1,0 +1,16 @@
+;; tests/fixtures/os_whole/mic_fixture.aosw1 -- the Desktop test harness microphone app (dom 64, holder 3,
+;; consent-mask 4, media-mask 6, mic-sinks 3) certified in consistency mode (it exists only in
+;; examples/alien_os/desktop/apps/test_desktop_apps.aln, outside the canonical tables).
+(aosw1
+  (version 1)
+  (mode consistency)
+  (tier-code 5)
+  (live (boot 7) (os-svn 1) (arch-bit 4))
+  (app (name "mic-fixture") (dom 64) (trust-class 2) (untrusted 0) (holder 3)
+       (ui-row (consent-mask 4) (owner-mask 0) (media-mask 6) (cam-sinks 0) (mic-sinks 3) (sub-mode 0))
+       (launch (digest-ok 1) (cid-ok 1) (signer-ok 1) (reg-state 2) (app-svn 1) (app-floor 0) (min-os-svn 0)
+               (entry-mask 7) (iso 1) (sip-verified 0) (quarantined 0) (scope 0) (lock-state 1) (tier-mask 127)
+               (install-classes 15))
+       (ceil (ui (kinds 55) (surf-rights 5) (in-mask 31) (cam-rights 3)))
+       (caps (ui (id 1) (cap-kind 4) (rights 1) (surf-kind 0) (layer 0))
+             (ui (id 2) (cap-kind 1) (rights 1) (surf-kind 0) (layer 1)))))
