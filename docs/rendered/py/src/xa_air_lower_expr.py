@@ -759,16 +759,16 @@ def xa_air_l_ro_upd_idx(bn, argc):
     elif (al_num_eq(argc, 8) and al_equal(bn, "u8-vec-byte-op")):
         return 1
     elif ((al_num_eq(argc, 8) and
-            al_truthy(xa_str_in(bn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16"))) or
+            (al_equal(bn, "u8-vec-blit-2d") or
+                al_equal(bn, "u8-vec-macc-u8") or
+                al_equal(bn, "u8-vec-resample-h") or
+                al_equal(bn, "u8-vec-resample-v16"))) or
         (al_num_eq(argc, 7) and
-            al_truthy(xa_str_in(
-                bn,
-                "u8-vec-deinterleave",
-                "u8-vec-interleave",
-                "secret-slot-aead-seal-into",
-                "secret-slot-aead-open-into"
-            ))) or
-        (al_num_eq(argc, 6) and al_truthy(xa_str_in(bn, "u8-vec-lut256", "u8-vec-swizzle4"))) or
+            (al_equal(bn, "u8-vec-deinterleave") or
+                al_equal(bn, "u8-vec-interleave") or
+                al_equal(bn, "secret-slot-aead-seal-into") or
+                al_equal(bn, "secret-slot-aead-open-into"))) or
+        (al_num_eq(argc, 6) and (al_equal(bn, "u8-vec-lut256") or al_equal(bn, "u8-vec-swizzle4"))) or
         (al_num_eq(argc, 5) and al_equal(bn, "u8-vec-copy"))):
         return 0
     elif (al_num_eq(argc, 7) and al_equal(bn, "f32-vec-dot-rows")):
@@ -792,22 +792,19 @@ def xa_air_l_ro_upd_idx(bn, argc):
 # Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 # `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 def xa_air_l_ro_upd_base(bn):
-    if al_truthy(xa_str_in(bn, "f32-vec-rng-select", "u8-vec-resample-h")):
+    if (al_equal(bn, "f32-vec-rng-select") or al_equal(bn, "u8-vec-resample-h")):
         return "i32-vec"
-    elif al_truthy(xa_str_in(
-        bn,
-        "u8-vec-blit-2d",
-        "u8-vec-copy",
-        "u8-vec-byte-op",
-        "u8-vec-lut256",
-        "u8-vec-swizzle4",
-        "u8-vec-deinterleave",
-        "u8-vec-interleave",
-        "u8-vec-macc-u8",
-        "u8-vec-resample-v16",
-        "secret-slot-aead-seal-into",
-        "secret-slot-aead-open-into"
-    )):
+    elif (al_equal(bn, "u8-vec-blit-2d") or
+        al_equal(bn, "u8-vec-copy") or
+        al_equal(bn, "u8-vec-byte-op") or
+        al_equal(bn, "u8-vec-lut256") or
+        al_equal(bn, "u8-vec-swizzle4") or
+        al_equal(bn, "u8-vec-deinterleave") or
+        al_equal(bn, "u8-vec-interleave") or
+        al_equal(bn, "u8-vec-macc-u8") or
+        al_equal(bn, "u8-vec-resample-v16") or
+        al_equal(bn, "secret-slot-aead-seal-into") or
+        al_equal(bn, "secret-slot-aead-open-into")):
         return "u8-vec"
     elif (al_equal(bn, "i64-vec-ntt") or al_equal(bn, "i64-vec-pqmul") or al_equal(bn, "i64-vec-ecc")):
         return "i64-vec"
