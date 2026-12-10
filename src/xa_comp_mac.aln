@@ -748,6 +748,14 @@
     ((equal name "ffi-free-buf")    (list 2 "rt_ffi_free_buf" "rt_clo_ffi_free_buf"))
     ((equal name "ffi-state-get")   (list 0 "rt_ffi_state_get" "rt_clo_ffi_state_get"))
     ((equal name "ffi-state-set")   (list 1 "rt_ffi_state_set" "rt_clo_ffi_state_set"))
+    ((equal name "ffi-handle-new")  (list 1 "rt_ffi_handle_new" "rt_clo_ffi_handle_new"))
+    ((equal name "ffi-handle-get")  (list 1 "rt_ffi_handle_get" "rt_clo_ffi_handle_get"))
+    ((equal name "ffi-handle-set")  (list 2 "rt_ffi_handle_set" "rt_clo_ffi_handle_set"))
+    ((equal name "ffi-handle-take") (list 1 "rt_ffi_handle_take" "rt_clo_ffi_handle_take"))
+    ((equal name "ffi-handle-put")  (list 2 "rt_ffi_handle_put" "rt_clo_ffi_handle_put"))
+    ((equal name "ffi-handle-poison") (list 1 "rt_ffi_handle_poison" "rt_clo_ffi_handle_poison"))
+    ((equal name "ffi-handle-free") (list 1 "rt_ffi_handle_free" "rt_clo_ffi_handle_free"))
+    ((equal name "ffi-handle-valid-p") (list 1 "rt_ffi_handle_valid_p" "rt_clo_ffi_handle_valid_p"))
     ((equal name "ffi-secret-alloc") (list 1 "rt_ffi_secret_alloc" "rt_clo_ffi_secret_alloc"))
     ((equal name "ffi-zeroize!")    (list 2 "rt_ffi_zeroize" "rt_clo_ffi_zeroize"))
     ((equal name "ffi-read-u8")     (list 2 "rt_ffi_read_u8" "rt_clo_ffi_read_u8"))
@@ -2466,13 +2474,14 @@
      (if (xa-str-in hname "fx-" "string-length" "char-code" "length" "vec-len" "len"
            "map-len" "pvec-len" "slice-len" "f64-vec-len" "i64-vec-len" "f32-vec-len"
            "i32-vec-len" "u8-vec-len" "u8-vec-sum" "strbuf-len" "ffi-alloc-buf" "ffi-secret-alloc"
+           "ffi-handle-new" "ffi-handle-poison" "ffi-handle-free" "ffi-handle-valid-p"
            "i64-popcnt" "i64-ctz" "i64-clz")
        1 0))
     ((equal argc 2)
      (if (or (xa-word-pure2-p hname) (xa-str-in hname "fx-" "fx+" "fx*" "fx/" "fxmod" "fxand" "fxor" "fxxor"
            "fxshl" "fxshr" "char-code-at" "byte" "bytes-skip-ws" "bytes-scan-atom" "bytes-find-html-special"
            "slice-ref" "i32-vec-ref" "u8-vec-ref" "i64-vec-count-distinct-sel" "ffi-ptr-add" "ffi-read-i64" "ffi-read-i64-fx" "ffi-read-i32" "ffi-read-u32" "ffi-read-u32-be" "ffi-read-u8"
-           "ffi-zeroize!"))
+           "ffi-zeroize!" "ffi-handle-set" "ffi-handle-put"))
        1 0))
     ((equal argc 3)
      (if (xa-str-in hname "string-find" "bytes-find-byte" "bytes-crc32c" "u8-vec-find" "ffi-write-bytes"
