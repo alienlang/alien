@@ -493,7 +493,21 @@
              (pr (if hp (ops/row-u8-ref bytes chunks crows rb (fx- y 1)) cr)))
         (emit-adaptive-row sb (car cr) (cdr cr) (car pr) (cdr pr) hp rb bpp bb cb y h bytes chunks crows))))
 
-  ;; Filters all h scanlines with a fixed filter mode 0..4, reusing one scratch buffer when needed.
+  ;; Filters all h scanlines with fixed mode 0 (None) or 2 (Up) directly into sb with zero scratch allocation.
+  (def- filter-fixed-direct ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                             (fmode i64) (y i64) (h i64)) -> str
+    (if (fx>= y h)
+      (strbuf-to-str sb)
+      (let* ((cr (ops/row-u8-ref bytes chunks crows rb y))
+             (hp (fx> y 0))
+             (pr (if hp (ops/row-u8-ref bytes chunks crows rb (fx- y 1)) cr))
+             ((s1 !strbuf) (strbuf-push-byte! sb fmode)))
+        (if (or (fx= fmode 0) (not hp))
+          (filter-fixed-direct (push-u8-row s1 (car cr) (cdr cr) 0 rb) bytes chunks crows rb fmode (fx+ y 1) h)
+          (filter-fixed-direct (push-up-row s1 (car cr) (cdr cr) (car pr) (cdr pr) 0 rb)
+                               bytes chunks crows rb fmode (fx+ y 1) h)))))
+
+  ;; Filters all h scanlines with fixed mode 1 (Sub), 3 (Avg), or 4 (Paeth), reusing one scratch buffer.
   (def- filter-fixed-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
                            (bpp i64) (fmode i64) (cb !u8-vec) (y i64) (h i64)) -> str
     (if (fx>= y h)
@@ -502,27 +516,25 @@
              (hp (fx> y 0))
              (pr (if hp (ops/row-u8-ref bytes chunks crows rb (fx- y 1)) cr))
              (cur (car cr)) (coff (cdr cr)) (prev (car pr)) (poff (cdr pr))
-             ((s1 !strbuf) (strbuf-push-byte! sb fmode)))
-        (cond
-          ((or (fx= fmode 0) (and (fx= fmode 2) (not hp)))
-           (filter-fixed-rows (push-u8-row s1 cur coff 0 rb) bytes chunks crows rb bpp fmode cb (fx+ y 1) h))
-          ((fx= fmode 2)
-           (filter-fixed-rows (push-up-row s1 cur coff prev poff 0 rb) bytes chunks crows rb bpp fmode cb (fx+ y 1) h))
-          (t (let* ((inf 922337203685477580)
-                    ((cb1 !u8-vec)
-                     (cond
-                       ((or (fx= fmode 1) (and (fx= fmode 4) (not hp))) (run-sub cur coff cb rb bpp inf))
-                       ((fx= fmode 3) (run-avg cur coff prev poff hp cb rb bpp inf))
-                       (t (run-paeth cur coff prev poff cb rb bpp inf)))))
-               (push-fixed-scratch s1 cb1 0 rb bytes chunks crows bpp fmode (fx+ y 1) h)))))))
+             ((s1 !strbuf) (strbuf-push-byte! sb fmode))
+             (inf 922337203685477580)
+             ((cb1 !u8-vec)
+              (cond
+                ((or (fx= fmode 1) (and (fx= fmode 4) (not hp))) (run-sub cur coff cb rb bpp inf))
+                ((fx= fmode 3) (run-avg cur coff prev poff hp cb rb bpp inf))
+                (t (run-paeth cur coff prev poff cb rb bpp inf)))))
+        (push-fixed-scratch s1 cb1 0 rb bytes chunks crows bpp fmode (fx+ y 1) h))))
 
   ;; Filters all h scanlines into affine strbuf sb according to filter-mode (-1 = adaptive, 0..4 = fixed).
   (def- filter-all-rows ((sb !strbuf) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
                          (bpp i64) (fmode i64) (h i64)) -> str
-    (if (fx< fmode 0)
-      (filter-adaptive-rows sb bytes chunks crows rb bpp
-                            (u8-vec-make (fx+ rb 8) 0) (u8-vec-make (fx+ rb 8) 0) 0 h)
-      (filter-fixed-rows sb bytes chunks crows rb bpp fmode (u8-vec-make (fx+ rb 8) 0) 0 h)))
+    (cond
+      ((fx< fmode 0)
+       (filter-adaptive-rows sb bytes chunks crows rb bpp
+                             (u8-vec-make (fx+ rb 8) 0) (u8-vec-make (fx+ rb 8) 0) 0 h))
+      ((or (fx= fmode 0) (fx= fmode 2))
+       (filter-fixed-direct sb bytes chunks crows rb fmode 0 h))
+      (t (filter-fixed-rows sb bytes chunks crows rb bpp fmode (u8-vec-make (fx+ rb 8) 0) 0 h))))
 
   ;; Appends a big-endian 32-bit unsigned integer to affine strbuf sb.
   (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
