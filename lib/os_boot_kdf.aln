@@ -100,15 +100,29 @@
         (i64-vec-make 0 0)
       (pack-u32-words s 0 (i64-vec-make 8 0))))
 
-  ;; Emit 8 little-endian u32 words from v into a single !strbuf.
-  (def- unpack-u32-words ((v i64-vec) (i i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i 8) sb (unpack-u32-words v (fx+ i 1) (strbuf-push-u32! sb (i64-vec-ref v i)))))
+  ;; Emit 8 validated u32 words into a single 32-byte !strbuf.
+  (def- pack-8-u32 ((w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64) (w6 i64) (w7 i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 32))
+           ((sb !strbuf) (strbuf-push-u32! sb w0))
+           ((sb !strbuf) (strbuf-push-u32! sb w1))
+           ((sb !strbuf) (strbuf-push-u32! sb w2))
+           ((sb !strbuf) (strbuf-push-u32! sb w3))
+           ((sb !strbuf) (strbuf-push-u32! sb w4))
+           ((sb !strbuf) (strbuf-push-u32! sb w5))
+           ((sb !strbuf) (strbuf-push-u32! sb w6))
+           ((sb !strbuf) (strbuf-push-u32! sb w7)))
+      (strbuf-to-str sb)))
 
-  ;; Convert an 8-word secret i64-vec back to a 32-byte string (ERR_ARG on wrong length).
+  ;; Convert an 8-word secret i64-vec back to a 32-byte string (ERR_ARG on wrong length or out-of-u32 word).
   (def bpk-kdf-secret-to-bytes ((v i64-vec)) -> (res/Result str str)
     (if (not (fx= (len v) 8))
         (res/Err (sys/os-err "ERR_ARG" "secret word buffer must hold 8 words"))
-      (res/Ok (strbuf-to-str (unpack-u32-words v 0 (strbuf-new 32))))))
+      (let* ((w0 (i64-vec-ref v 0)) (w1 (i64-vec-ref v 1)) (w2 (i64-vec-ref v 2)) (w3 (i64-vec-ref v 3))
+             (w4 (i64-vec-ref v 4)) (w5 (i64-vec-ref v 5)) (w6 (i64-vec-ref v 6)) (w7 (i64-vec-ref v 7))
+             (all (fxor (fxor (fxor w0 w1) (fxor w2 w3)) (fxor (fxor w4 w5) (fxor w6 w7)))))
+        (if (not (fx= (fxshr all 32) 0))
+            (res/Err (sys/os-err "ERR_ARG" "secret word out of u32 range"))
+          (res/Ok (pack-8-u32 w0 w1 w2 w3 w4 w5 w6 w7))))))
 
   ;; Overwrite every word in linear !i64-vec with zero (avoids language-level aliasing; GC copies still need RAM scrub).
   (def- zero-words-loop ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
