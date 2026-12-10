@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 189 fns, 0 structs | 18 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2255,10 +2255,18 @@ pub fn xa_obj_a64_build_bundle(ir: Val, lib_p: Val, lib_pfx: Val, minos: Val, sd
 }
 
 /// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+// !caps: (!fs-ro !try)
 pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, check_p: Val) -> Val {
     let bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p), lib_p, lib_pfx, minos, sdk, exts, tgt_desc);
     if al_truthy(&(xa_tgt_apple_p(tgt_desc))) {
-        xa_obj_macho_emit(bundle)
+        let pb = xa_obj_prune_bss_bundle(bundle);
+        let obj = xa_obj_macho_emit(pb);
+        let dbg = nth(8, tgt_desc);
+        if dbg.is_none() {
+            obj
+        } else {
+            xa_dwarf_obj_macho_add(obj, dbg, cons(xa_obj_b_locals(pb), xa_obj_b_globals(pb)))
+        }
     } else {
         xa_obj_elf_emit(bundle)
     }
@@ -2658,6 +2666,7 @@ pub fn xa_obj_wasm_nosimd_check_cli() -> Val {
 }
 
 /// Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+// !caps: (!fs-ro !try)
 pub fn xa_obj_finish_isa(prep: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, nursery_bytes: Val, check_p: Val, shk: Val) -> Val {
     let isa = xa_tgt_isa(td);
     if (isa == "x86-64") {
@@ -3027,7 +3036,12 @@ pub fn xa_compile_air_obj_cli() -> Val {
     } else {
         true
     };
-    let td = (if wo.is_none() { td0 } else { xa_append_fast(td0, vec![wo]) });
+    let adbg = if (al_truthy(&(xa_tgt_apple_p(td0))) && (!opts.get("debug-comp-dir").is_none())) {
+        xa_dwarf_obj_cli_dbg(opts)
+    } else {
+        None
+    };
+    let td = (if (!wo.is_none()) { xa_append_fast(td0, vec![wo]) } else { (if (!adbg.is_none()) { xa_append_fast(td0, vec![adbg]) } else { td0 }) });
     let lib_p = (!opts.get("lib").is_none());
     let lib_pfx = opts.get("lib-prefix");
     let hdr = opts.get("emit-header");

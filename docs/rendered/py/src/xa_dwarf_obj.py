@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 42 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 5 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -517,17 +517,21 @@ def xa_dwo_set_nth(xs, n, v, i, acc):
 def xa_dw_patch_ehdr_n(h, shoff, shnum, shstrndx):
     return xa_dw_join([al_sub(h, 0, 40), xa_dw_u64(shoff), al_sub(h, 48, 60), xa_dw_u16(shnum), xa_dw_u16(shstrndx)])
 
-# Add DWARF debug info, CFI and source-named symbols to the x86-64 or AArch64 ELF object `b`. `dbg` is the source
-# description of `xa-dwarf-elf-from-capture`.
+# Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
+# Dispatches automatically on the object magic bytes (`0xFEEDFACF` Mach-O 64 vs `0x7F "ELF"` ELF64); `dbg` is the
+# source description of `xa-dwarf-elf-from-capture`.
 # !caps: (!fs-ro !try)
 def xa_dwarf_obj_add(b, dbg):
-    shoff = xa_dwo_rd(b, 40, 8)
-    hs = xa_dwo_shdrs(b, shoff, 0, xa_dwo_rd(b, 60, 2), None)
-    names = xa_dwo_sec_names(b, hs, al_at(nth(xa_dwo_rd(b, 62, 2), hs), 4), None)
-    if (not al_truthy(xa_dwo_layout_ok_p(b, names))):
-        raise RuntimeError("-g: debug info supports the x86-64 and AArch64 ELF objects of the Alien object writer only")
+    if ((al_len(b) >= 32) and al_num_eq(xa_dwo_rd(b, 0, 4), 4277009103)):
+        return xa_dwarf_obj_macho_add(b, dbg, None)
     else:
-        return xa_dwo_add_checked(b, hs, dbg, al_bool(al_num_eq(xa_dwo_rd(b, 18, 2), 183)))
+        shoff = xa_dwo_rd(b, 40, 8)
+        hs = xa_dwo_shdrs(b, shoff, 0, xa_dwo_rd(b, 60, 2), None)
+        names = xa_dwo_sec_names(b, hs, al_at(nth(xa_dwo_rd(b, 62, 2), hs), 4), None)
+        if (not al_truthy(xa_dwo_layout_ok_p(b, names))):
+            raise RuntimeError("-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only")
+        else:
+            return xa_dwo_add_checked(b, hs, dbg, al_bool(al_num_eq(xa_dwo_rd(b, 18, 2), 183)))
 
 # `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object): function model, CFI, DWARF, symbol
 # table and the rewritten object.
@@ -561,6 +565,634 @@ def xa_dwo_add_checked(b, hs, dbg, a64):
     dw = xa_dwo_debug_sections(xa_dw_filter_user(fs, True, None), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), ["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2))
     return xa_dwo_assemble(al_sub(b, 0, 64), xa_dwo_sections(b, hs, None, dw, xa_dwo_zero(al_at(fr, 0), frel), frel, xa_dwo_symtab(st, strs, syms, xa_dwo_rec_map(fs, {}), ("<unknown>" if (al_at(disp, 1) is None) else head(al_at(disp, 1)))), a64))
 
+# True when `b` has the exact 4-command, 3-section ARM64 `MH_OBJECT` layout of `xa-obj-macho-emit`.
+def xa_dwo_m_layout_ok_p(b):
+    return (
+        al_bool((al_len(b) >= 480)) and
+        (
+            al_bool(al_num_eq(xa_dwo_rd(b, 0, 4), 4277009103)) and
+            (
+                al_bool(al_num_eq(xa_dwo_rd(b, 4, 4), 16777228)) and
+                (
+                    al_bool(al_num_eq(xa_dwo_rd(b, 12, 4), 1)) and
+                    (
+                        al_bool(al_num_eq(xa_dwo_rd(b, 16, 4), 4)) and
+                        (
+                            al_bool(al_num_eq(xa_dwo_rd(b, 20, 4), 440)) and
+                            (
+                                al_bool(al_num_eq(xa_dwo_rd(b, 32, 4), 25)) and
+                                (
+                                    al_bool(al_num_eq(xa_dwo_rd(b, 36, 4), 312)) and
+                                    (
+                                        al_bool(al_num_eq(xa_dwo_rd(b, 96, 4), 3)) and
+                                        (
+                                            al_bool(al_num_eq(xa_dwo_rd(b, 344, 4), 50)) and
+                                            (al_bool(al_num_eq(xa_dwo_rd(b, 368, 4), 2)) and al_bool(al_num_eq(xa_dwo_rd(b, 392, 4), 11)))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Parse `n` `nlist_64` records starting at `off` in `b`, resolving names through `strtab`, into a list of
+# `#(name n_type n_sect n_desc n_value)` records.
+def xa_dwo_m_nlists(b, off, i, n, strtab, acc):
+    if (i >= n):
+        return reverse(acc)
+    else:
+        p = al_wrap((off + al_wrap((i * 16))))
+        strx = xa_dwo_rd(b, p, 4)
+        nm = (xa_dwo_cstr_at(strtab, strx) if (strx < al_len(strtab)) else "")
+        return xa_dwo_m_nlists(b, off, al_wrap((i + 1)), n, strtab, cons(
+            [
+                nm,
+                al_at(b, al_wrap((p + 4))),
+                al_at(b, al_wrap((p + 5))),
+                xa_dwo_rd(b, al_wrap((p + 6)), 2),
+                xa_dwo_rd(b, al_wrap((p + 8)), 8)
+            ],
+            acc
+        ))
+
+# Pack `r_word1` of a section-relative `ARM64_RELOC_UNSIGNED` (type 0, length 3 = 8-byte, extern = 0, pcrel = 0)
+# targeting 1-based section ordinal `sect-ord` (1 = `__TEXT,__text`), matching `llvm-mc`.
+def xa_dwo_m_rel1(sect_ord):
+    return ((sect_ord & 16777215) | 100663296)
+
+# Build `lmap` (`offset -> label-list`), `fidn` (`fid -> source-name`) and `all-names` from ObjBundle `locals`/`globals`.
+def xa_dwo_m_bundle_syms(defs, data, lmap, fidn, names):
+    if (defs is None):
+        return [lmap, fidn, names]
+    else:
+        d = head(defs)
+        nm = xa_obj_sym_name(d)
+        sec = xa_obj_sym_sec(d)
+        off = xa_obj_sym_off(d)
+        lmap1 = (
+            map_put(lmap, off, cons(nm, lmap.get(off)))
+            if (al_eq(sec, sym("text")) and al_truthy(xa_dw_fn_label_p(nm)))
+            else lmap
+        )
+        fid = (
+            xa_dw_digits(nm, 4)
+            if (al_eq(sec, sym("data")) and al_truthy(xa_dw_prefix_p(nm, "xen_")))
+            else None
+        )
+        fidn1 = (
+            map_put(fidn, fid, xa_dwo_cstr_at(data, off))
+            if (al_truthy(fid) and (off < al_len(data)))
+            else fidn
+        )
+        return xa_dwo_m_bundle_syms(tail(defs), data, lmap1, fidn1, cons(nm, names))
+
+# Build fallback `lmap` from Mach-O `LC_SYMTAB` `__text` symbols when called without ObjBundle metadata.
+def xa_dwo_m_symtab_lmap(syms, m):
+    if (syms is None):
+        return m
+    else:
+        s = head(syms)
+        nm0 = al_at(s, 0)
+        nty = al_at(s, 1)
+        nm = (
+            al_sub(nm0, 1, al_len(nm0))
+            if (al_num_eq((nty & 1), 1) and (al_len(nm0) > 1) and al_num_eq(al_at(nm0, 0), 95))
+            else nm0
+        )
+        return xa_dwo_m_symtab_lmap(tail(syms), (
+            map_put(m, al_at(s, 4), cons(nm, m.get(al_at(s, 4))))
+            if (al_num_eq(al_at(s, 2), 1) and al_num_eq((nty & 14), 14) and al_truthy(xa_dw_fn_label_p(nm)))
+            else m
+        ))
+
+# Mach-O subprogram DIEs from offset `pos`: `(bytes-list . relocs)` with section-relative `ARM64_RELOC_UNSIGNED`
+# (`rel1`) and `__text`-relative `DW_AT_low_pc` in place (so `llvm-dwarfdump`, `dsymutil` and `objdump` agree).
+def xa_dwo_m_dies(fs, pos, rel1, parts, rel):
+    if (fs is None):
+        return cons(reverse(parts), rel)
+    else:
+        f = head(fs)
+        die = xa_dw_subprogram_die(f)
+        lp = al_wrap((al_wrap((2 + al_len(al_at(f, 2)))) + (
+            al_wrap((al_len(xa_dw_uleb(al_at(f, 4))) + al_len(xa_dw_uleb(al_at(f, 5)))))
+            if (al_at(f, 5) > 0)
+            else 0
+        )))
+        return xa_dwo_m_dies(tail(fs), al_wrap((pos + al_len(die))), rel1, cons(die, parts), cons(cons(al_wrap((pos + lp)), rel1), rel))
+
+# One Mach-O compile unit at `__debug_info` offset `base`: `(bytes . relocs)`. Cross-section offsets are in-place;
+# CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges`).
+def xa_dwo_m_cu_info(fs, name, comp_dir, ranges_off, line_off, base, rel1):
+    cu = xa_dw_join(
+        [
+            xa_dw_u8(1),
+            xa_dw_cstr(xa_dw_producer()),
+            xa_dw_u16(xa_dw_lang()),
+            xa_dw_cstr(name),
+            xa_dw_cstr(comp_dir),
+            xa_dw_u64(0),
+            xa_dw_u32(ranges_off),
+            xa_dw_u32(line_off)
+        ]
+    )
+    dies = xa_dwo_m_dies(fs, al_wrap((al_wrap((base + 11)) + al_len(cu))), rel1, None, None)
+    body = xa_dw_join(cons(cu, append(head(dies), [xa_dw_u8(0)])))
+    hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)])
+    return cons(xa_dw_join([xa_dw_u32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]), tail(dies))
+
+# Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and in-place `__text` offsets.
+def xa_dwo_m_line_rows(fs, st, pos, rel1, acc, rel):
+    if ((fs is None) and (st is None)):
+        return cons(acc, rel)
+    elif ((fs is None) or
+        al_num_eq(al_at(head(fs), 5), 0) or
+        (pairp(st) and (not al_num_eq(nth(3, st), al_at(head(fs), 0))))):
+        if (st is None):
+            return xa_dwo_m_line_rows(tail(fs), None, pos, rel1, acc, rel)
+        else:
+            c = xa_dw_line_close(st)
+            return xa_dwo_m_line_rows(fs, None, al_wrap((pos + al_len(c))), rel1, cons(c, acc), rel)
+    else:
+        f = head(fs)
+        row = xa_dw_line_row(f, st)
+        return xa_dwo_m_line_rows(tail(fs), [al_at(f, 0), al_at(f, 4), al_at(f, 5), al_at(f, 1)], al_wrap((pos + al_len(row))), rel1, cons(row, acc), (cons(cons(al_wrap((pos + 3)), rel1), rel) if (st is None) else rel))
+
+# One Mach-O line program at `__debug_line` offset `base`: `(bytes . relocs)`.
+def xa_dwo_m_line(fs, paths, base, rel1):
+    fixed = xa_dwc_bytes(reverse([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0]))
+    hrest = (fixed + xa_dw_line_files(paths, None))
+    rows = xa_dwo_m_line_rows(fs, None, al_wrap((al_wrap((base + 10)) + al_len(hrest))), rel1, None, None)
+    prog = xa_dw_join(reverse(head(rows)))
+    after_len = xa_dw_join([xa_dw_u16(4), xa_dw_u32(al_len(hrest)), hrest, prog])
+    return cons((xa_dw_u32(al_len(after_len)) + after_len), tail(rows))
+
+# One Mach-O `__debug_ranges` list from offset `pos`: `(bytes . relocs)`, with `ARM64_RELOC_UNSIGNED` on every entry.
+def xa_dwo_m_ranges(runs, pos, rel1, acc, rel):
+    if (runs is None):
+        return cons(xa_dw_join(reverse(cons(xa_dw_u64(0), cons(xa_dw_u64(0), acc)))), rel)
+    else:
+        r = head(runs)
+        return xa_dwo_m_ranges(tail(runs), al_wrap((pos + 16)), rel1, cons(xa_dw_u64(tail(r)), cons(xa_dw_u64(head(r)), acc)), cons(cons(al_wrap((pos + 8)), rel1), cons(cons(pos, rel1), rel)))
+
+# One Mach-O `__debug_aranges` set at offset `base` for CU at `cu-off`: `(bytes . relocs)`.
+def xa_dwo_m_aranges(runs, cu_off, base, rel1):
+    tr = xa_dwo_m_aranges_tuples(runs, al_wrap((base + 16)), rel1, None, None)
+    body = xa_dw_join(
+        [
+            xa_dw_u16(2),
+            xa_dw_u32(cu_off),
+            xa_dw_u8(8),
+            xa_dw_u8(0),
+            xa_dw_u32(0),
+            head(tr),
+            xa_dw_u64(0),
+            xa_dw_u64(0)
+        ]
+    )
+    return cons((xa_dw_u32(al_len(body)) + body), tail(tr))
+
+# Mach-O aranges `(addr, len)` tuple bytes and `ARM64_RELOC_UNSIGNED` relocations from offset `pos`.
+def xa_dwo_m_aranges_tuples(runs, pos, rel1, acc, rel):
+    if (runs is None):
+        return cons(xa_dw_join(reverse(acc)), rel)
+    else:
+        r = head(runs)
+        return xa_dwo_m_aranges_tuples(tail(runs), al_wrap((pos + 16)), rel1, cons((xa_dw_u64(head(r)) + xa_dw_u64(al_wrap((tail(r) - head(r))))), acc), cons(cons(pos, rel1), rel))
+
+# Collect Mach-O `ARM64_RELOC_UNSIGNED` relocation pairs for FDE initial locations (addresses already in place).
+def xa_dwo_m_frame_rels(locs, rel1, acc):
+    if (locs is None):
+        return acc
+    else:
+        return xa_dwo_m_frame_rels(tail(locs), rel1, cons(cons(head(head(locs)), rel1), acc))
+
+# Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
+# `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel)`.
+def xa_dwo_m_debug_sections(ufs, usrcs, rfs, rsrcs, comp_dir, rt_comp_dir, rel1):
+    l1 = xa_dwo_m_line(ufs, usrcs, 0, rel1)
+    l1b = xa_dwo_bytes(l1)
+    l2 = xa_dwo_m_line(rfs, rsrcs, al_len(l1b), rel1)
+    u_runs = xa_dw_runs(ufs, 0, None, None)
+    r_runs = xa_dw_runs(rfs, 0, None, None)
+    rg1 = xa_dwo_m_ranges(u_runs, 0, rel1, None, None)
+    rg1b = xa_dwo_bytes(rg1)
+    rg2 = xa_dwo_m_ranges(r_runs, al_len(rg1b), rel1, None, None)
+    i1 = xa_dwo_m_cu_info(ufs, ("<unknown>" if (usrcs is None) else head(usrcs)), comp_dir, 0, 0, 0, rel1)
+    i1b = xa_dwo_bytes(i1)
+    i2 = xa_dwo_m_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1b), al_len(l1b), al_len(i1b), rel1)
+    a1 = xa_dwo_m_aranges(u_runs, 0, 0, rel1)
+    a1b = xa_dwo_bytes(a1)
+    a2 = xa_dwo_m_aranges(r_runs, al_len(i1b), al_len(a1b), rel1)
+    return [
+        (i1b + xa_dwo_bytes(i2)),
+        append(tail(i1), tail(i2)),
+        (l1b + xa_dwo_bytes(l2)),
+        append(tail(l1), tail(l2)),
+        (rg1b + xa_dwo_bytes(rg2)),
+        append(tail(rg1), tail(rg2)),
+        (a1b + xa_dwo_bytes(a2)),
+        append(tail(a1), tail(a2))
+    ]
+
+# Collect the set of all existing symbol names in parsed `syms` to prevent rename collisions.
+def xa_dwo_m_sym_name_set(syms, m):
+    if (syms is None):
+        return m
+    else:
+        return xa_dwo_m_sym_name_set(tail(syms), map_put(m, al_at(head(syms), 0), True))
+
+# Map local symbol index -> `"_<source-name>"` for local `xfn_*` user functions, skipping any candidate name that
+# collides with an existing symbol (such as `_main`, `export-c` globals, libc undefs, or an earlier rename).
+def xa_dwo_m_rename_map(locals, syms, n_anc, i, recs, used, m):
+    if ((locals is None) or (syms is None)):
+        return m
+    else:
+        d = head(locals)
+        s = head(syms)
+        nm = xa_obj_sym_name(d)
+        off = xa_obj_sym_off(d)
+        f = (
+            recs.get(off)
+            if (al_eq(xa_obj_sym_sec(d), sym("text")) and
+                al_num_eq(al_at(s, 2), 1) and
+                al_num_eq(al_at(s, 4), off) and
+                al_truthy(xa_dw_prefix_p(nm, "xfn")))
+            else None
+        )
+        cand = (("_" + al_at(f, 2)) if (al_truthy(f) and al_eq(al_at(f, 3), True)) else None)
+        ok = (al_bool((not (cand is None))) and al_bool((not (cand in used))))
+        return xa_dwo_m_rename_map(tail(locals), tail(syms), n_anc, al_wrap((i + 1)), recs, (map_put(used, cand, True) if al_truthy(ok) else used), (map_put(m, al_wrap((n_anc + i)), cand) if al_truthy(ok) else m))
+
+# Shift `n_value` of every defined `__DATA,__bss` (`n_sect == 3`, `N_SECT`, non-STAB) symbol by `delta`.
+def xa_dwo_m_shift_bss_syms(sym_list, delta, acc):
+    if al_num_eq(delta, 0):
+        return sym_list
+    elif (sym_list is None):
+        return reverse(acc)
+    else:
+        s = head(sym_list)
+        nty = nth(1, s)
+        nsec = nth(2, s)
+        in_bss = (
+            al_bool(al_num_eq((nty & 224), 0)) and
+            (al_bool(al_num_eq((nty & 14), 14)) and al_bool(al_num_eq(nsec, 3)))
+        )
+        return xa_dwo_m_shift_bss_syms(tail(sym_list), delta, cons(
+            ([nth(0, s), nty, nsec, nth(3, s), al_wrap((nth(4, s) + delta))] if al_truthy(in_bss) else s),
+            acc
+        ))
+
+# Drop the first `k` elements of list `xs`.
+def xa_dwo_m_drop(xs, k):
+    if ((k <= 0) or (xs is None)):
+        return xs
+    else:
+        return xa_dwo_m_drop(tail(xs), al_wrap((k - 1)))
+
+# Convert parsed `#(name n_type n_sect n_desc n_value)` records to `(name n_type n_sect n_desc n_value)` for
+# `xa-macho-build-strtab`, applying local symbol renames from `rmap` without changing any index.
+def xa_dwo_m_syms_to_list(syms, i, rmap, acc):
+    if (syms is None):
+        return reverse(acc)
+    else:
+        s = head(syms)
+        rn = rmap.get(i)
+        nm = (al_at(s, 0) if (rn is None) else rn)
+        return xa_dwo_m_syms_to_list(tail(syms), al_wrap((i + 1)), rmap, cons([nm, al_at(s, 1), al_at(s, 2), al_at(s, 3), al_at(s, 4)], acc))
+
+# Sort and serialize a Mach-O relocation list `(r_address . r_word1)` into `(count . flat-bytes)`.
+def xa_dwo_m_enc_rel(rels):
+    sorted = xa_macho_sort_relocs_desc(rels)
+    return cons(xa_list_len(sorted), xa_macho_relocs_str_loop(sorted, None, 0, None))
+
+# Emit the 960-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 9 sections, `LC_BUILD_VERSION`,
+# `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad).
+def xa_dwo_m_header(mh_flags, lc_bver, lc_dysym, vmsize, filesize, sects, sym_off, nsyms, str_off, str_sz):
+    a0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (lambda __th_8: xa_macho_push_u32(0, __th_8))(xa_macho_push_u32(mh_flags, __th_7))
+                                                    )(xa_macho_push_u32(920, __th_6))
+                                            )(xa_macho_push_u32(4, __th_5))
+                                    )(xa_macho_push_u32(1, __th_4))
+                            )(xa_macho_push_u32(0, __th_3))
+                    )(xa_macho_push_u32(16777228, __th_2))
+            )(xa_macho_push_u32(4277009103, __th_1))
+    )(None)
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (lambda __th_11: xa_macho_push_u32(0, __th_11))(xa_macho_push_u32(9, __th_10))
+                                                                            )(xa_macho_push_u32(7, __th_9))
+                                                                    )(xa_macho_push_u32(7, __th_8))
+                                                            )(xa_macho_push_u64(filesize, __th_7))
+                                                    )(xa_macho_push_u64(960, __th_6))
+                                            )(xa_macho_push_u64(vmsize, __th_5))
+                                    )(xa_macho_push_u64(0, __th_4))
+                            )(xa_macho_push_fixed_str("", 16, __th_3))
+                    )(xa_macho_push_u32(792, __th_2))
+            )(xa_macho_push_u32(25, __th_1))
+    )(a0)
+    a2 = xa_dwo_m_push_sects(sects, a1)
+    head_2 = xa_macho_blist_str_loop(reverse(a2), None, 0, None)
+    symcmd = xa_macho_blist_str_loop(
+        reverse(
+            (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    (lambda __th_6: xa_macho_push_u32(str_sz, __th_6))(xa_macho_push_u32(str_off, __th_5))
+                                            )(xa_macho_push_u32(nsyms, __th_4))
+                                    )(xa_macho_push_u32(sym_off, __th_3))
+                            )(xa_macho_push_u32(24, __th_2))
+                    )(xa_macho_push_u32(2, __th_1))
+            )(None)
+        ),
+        None,
+        0,
+        None
+    )
+    return bytes_concat([head_2, lc_bver, symcmd, lc_dysym, xa_dw_zeros(8)])
+
+# Push a list of 9 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
+def xa_dwo_m_push_sects(sects, acc):
+    if (sects is None):
+        return acc
+    else:
+        s = head(sects)
+        return xa_dwo_m_push_sects(tail(sects), xa_macho_push_sect64(
+            al_at(s, 0),
+            al_at(s, 1),
+            al_at(s, 2),
+            al_at(s, 3),
+            al_at(s, 4),
+            al_at(s, 5),
+            al_at(s, 6),
+            al_at(s, 7),
+            al_at(s, 8),
+            acc
+        ))
+
+# Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 6 `__DWARF` sections, relocations,
+# renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr bss-sz text-pad
+# data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 6 DWARF blobs + 5 encoded reloc pairs.
+def xa_dwo_m_assemble(orig, dw, sym_list):
+    text = al_at(orig, 3)
+    data = al_at(orig, 4)
+    text_sz = al_len(text)
+    data_sz = al_len(data)
+    data_addr = al_at(orig, 8)
+    text_pad = al_at(orig, 7)
+    data_off = al_wrap((960 + data_addr))
+    bss_addr = al_at(orig, 5)
+    bss_sz = al_at(orig, 6)
+    ab = al_at(dw, 0)
+    inf = al_at(dw, 1)
+    ln = al_at(dw, 2)
+    rg = al_at(dw, 3)
+    ar = al_at(dw, 4)
+    fr = al_at(dw, 5)
+    after_data = al_wrap((data_off + data_sz))
+    d0_off = xa_macho_align_up(after_data, 8)
+    d0_pad = al_wrap((d0_off - after_data))
+    d0_addr = al_wrap((d0_off - 960))
+    ab_off = d0_off
+    ab_addr = d0_addr
+    in_off = al_wrap((ab_off + al_len(ab)))
+    in_addr = al_wrap((ab_addr + al_len(ab)))
+    ln_off = al_wrap((in_off + al_len(inf)))
+    ln_addr = al_wrap((in_addr + al_len(inf)))
+    rg_off = al_wrap((ln_off + al_len(ln)))
+    rg_addr = al_wrap((ln_addr + al_len(ln)))
+    ar_off = al_wrap((rg_off + al_len(rg)))
+    ar_addr = al_wrap((rg_addr + al_len(rg)))
+    ar_end_off = al_wrap((ar_off + al_len(ar)))
+    ar_end_addr = al_wrap((ar_addr + al_len(ar)))
+    fr_off = xa_macho_align_up(ar_end_off, 8)
+    fr_pad = al_wrap((fr_off - ar_end_off))
+    fr_addr = xa_macho_align_up(ar_end_addr, 8)
+    fr_end_off = al_wrap((fr_off + al_len(fr)))
+    new_bss_addr = xa_macho_align_up(al_wrap((fr_addr + al_len(fr))), 16)
+    vmsize = al_wrap((new_bss_addr + bss_sz))
+    filesize = al_wrap((fr_end_off - 960))
+    rel0 = xa_macho_align_up(fr_end_off, 8)
+    rel0_pad = al_wrap((rel0 - fr_end_off))
+    tn = al_at(orig, 9)
+    tb = al_at(orig, 10)
+    dn = al_at(orig, 11)
+    db = al_at(orig, 12)
+    in_r = al_at(dw, 6)
+    ln_r = al_at(dw, 7)
+    rg_r = al_at(dw, 8)
+    ar_r = al_at(dw, 9)
+    fr_r = al_at(dw, 10)
+    trel_off = (rel0 if (tn > 0) else 0)
+    p1 = al_wrap((rel0 + al_len(tb)))
+    drel_off = (p1 if (dn > 0) else 0)
+    p2 = al_wrap((p1 + al_len(db)))
+    irel_off = (p2 if (head(in_r) > 0) else 0)
+    p3 = al_wrap((p2 + al_len(tail(in_r))))
+    lrel_off = (p3 if (head(ln_r) > 0) else 0)
+    p4 = al_wrap((p3 + al_len(tail(ln_r))))
+    rgrel_off = (p4 if (head(rg_r) > 0) else 0)
+    p5 = al_wrap((p4 + al_len(tail(rg_r))))
+    arel_off = (p5 if (head(ar_r) > 0) else 0)
+    p6 = al_wrap((p5 + al_len(tail(ar_r))))
+    frel_off = (p6 if (head(fr_r) > 0) else 0)
+    p7 = al_wrap((p6 + al_len(tail(fr_r))))
+    sym_off = xa_macho_align_up(p7, 8)
+    sym_pad = al_wrap((sym_off - p7))
+    sym_list2 = xa_dwo_m_shift_bss_syms(sym_list, al_wrap((new_bss_addr - bss_addr)), None)
+    nsyms = xa_list_len(sym_list2)
+    str_off = al_wrap((sym_off + al_wrap((nsyms * 16))))
+    st_res = xa_macho_build_strtab(sym_list2, 1, [bytes_byte(0)], None)
+    sects = [
+        ["__text", "__TEXT", 0, text_sz, 960, 4, trel_off, tn, 2147484672],
+        ["__data", "__DATA", data_addr, data_sz, data_off, 4, drel_off, dn, 0],
+        ["__bss", "__DATA", new_bss_addr, bss_sz, 0, 4, 0, 0, 1],
+        ["__debug_abbrev", "__DWARF", ab_addr, al_len(ab), ab_off, 0, 0, 0, 33554432],
+        ["__debug_info", "__DWARF", in_addr, al_len(inf), in_off, 0, irel_off, head(in_r), 33554432],
+        ["__debug_line", "__DWARF", ln_addr, al_len(ln), ln_off, 0, lrel_off, head(ln_r), 33554432],
+        ["__debug_ranges", "__DWARF", rg_addr, al_len(rg), rg_off, 0, rgrel_off, head(rg_r), 33554432],
+        ["__debug_aranges", "__DWARF", ar_addr, al_len(ar), ar_off, 0, arel_off, head(ar_r), 33554432],
+        ["__debug_frame", "__DWARF", fr_addr, al_len(fr), fr_off, 3, frel_off, head(fr_r), 33554432]
+    ]
+    hdr = xa_dwo_m_header(al_at(orig, 0), al_at(orig, 1), al_at(orig, 2), vmsize, filesize, sects, sym_off, nsyms, str_off, nth(0, st_res))
+    return bytes_concat(
+        [
+            hdr,
+            text,
+            xa_dw_zeros(text_pad),
+            data,
+            xa_dw_zeros(d0_pad),
+            ab,
+            inf,
+            ln,
+            rg,
+            ar,
+            xa_dw_zeros(fr_pad),
+            fr,
+            xa_dw_zeros(rel0_pad),
+            tb,
+            db,
+            tail(in_r),
+            tail(ln_r),
+            tail(rg_r),
+            tail(ar_r),
+            tail(fr_r),
+            xa_dw_zeros(sym_pad),
+            xa_macho_nlists_str_loop(nth(2, st_res), None, 0, None),
+            nth(1, st_res)
+        ]
+    )
+
+# Add Apple `__DWARF` 4 sections, AArch64 CFI (including callee-saved x19..x28) and `ARM64_RELOC_UNSIGNED`
+# relocations to the Mach-O 64 `MH_OBJECT` byte string `b`. `sym-info` is `(locals . globals)` from the ObjBundle
+# (enabling source-named DIEs, lines and local `xfn_*` symbol renaming) or nil for standalone Mach-O `.o` post-pass.
+# !caps: (!fs-ro !try)
+def xa_dwarf_obj_macho_add(b, dbg, sym_info):
+    if (not al_truthy(xa_dwo_m_layout_ok_p(b))):
+        raise RuntimeError("-g: debug info supports the ARM64 Mach-O 64 objects of the Alien object writer only")
+    else:
+        text_sz = xa_dwo_rd(b, 144, 8)
+        text_off = xa_dwo_rd(b, 152, 4)
+        trel_off = xa_dwo_rd(b, 160, 4)
+        n_trel = xa_dwo_rd(b, 164, 4)
+        data_addr = xa_dwo_rd(b, 216, 8)
+        data_sz = xa_dwo_rd(b, 224, 8)
+        data_off = xa_dwo_rd(b, 232, 4)
+        drel_off = xa_dwo_rd(b, 240, 4)
+        n_drel = xa_dwo_rd(b, 244, 4)
+        bss_addr = xa_dwo_rd(b, 296, 8)
+        bss_sz = xa_dwo_rd(b, 304, 8)
+        sym_off = xa_dwo_rd(b, 376, 4)
+        nsyms = xa_dwo_rd(b, 380, 4)
+        str_off = xa_dwo_rd(b, 384, 4)
+        str_sz = xa_dwo_rd(b, 388, 4)
+        n_loc = xa_dwo_rd(b, 404, 4)
+        text = al_sub(b, text_off, al_wrap((text_off + text_sz)))
+        data = al_sub(b, data_off, al_wrap((data_off + data_sz)))
+        strtab = al_sub(b, str_off, al_wrap((str_off + str_sz)))
+        syms = xa_dwo_m_nlists(b, sym_off, 0, nsyms, strtab, None)
+        rel1 = xa_dwo_m_rel1(1)
+        bs = (
+            xa_dwo_m_bundle_syms(append(head(sym_info), tail(sym_info)), data, {}, {}, None)
+            if pairp(sym_info)
+            else [xa_dwo_m_symtab_lmap(syms, {}), {}, None]
+        )
+        lmap = al_at(bs, 0)
+        usrcs = nth(1, dbg)
+        rsrcs = nth(2, dbg)
+        sc = xa_dw_scan_sources(usrcs)
+        ctx = [
+            lmap,
+            al_at(bs, 1),
+            xa_dw_lam_owners(al_at(bs, 2), {}),
+            al_at(sc, 0),
+            al_at(sc, 1),
+            xa_dw_scan_rt_sources(rsrcs, 1, {}, True),
+            al_wrap((al_len(rsrcs) + 1))
+        ]
+        fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), text_sz, ctx, None), al_at(sc, 2))
+        fr0 = xa_dwc_debug_frame(text, 0, xa_dw_cfi_funcs(fs, 0, None), True)
+        frels = xa_dwo_m_frame_rels(al_at(fr0, 3), rel1, None)
+        disp = xa_dw_display(dbg)
+        dw0 = xa_dwo_m_debug_sections(xa_dw_filter_user(fs, True, None), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), ["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2), rel1)
+        n_anc = (al_wrap((n_loc - xa_list_len(head(sym_info)))) if pairp(sym_info) else -1)
+        rmap = (
+            xa_dwo_m_rename_map(head(sym_info), xa_dwo_m_drop(syms, n_anc), n_anc, 0, xa_dwo_rec_map(fs, {}), xa_dwo_m_sym_name_set(syms, {}), {})
+            if (pairp(sym_info) and (n_anc >= 0))
+            else {}
+        )
+        sym_list = xa_dwo_m_syms_to_list(syms, 0, rmap, None)
+        orig = [
+            xa_dwo_rd(b, 24, 4),
+            al_sub(b, 344, 368),
+            al_sub(b, 392, 472),
+            text,
+            data,
+            bss_addr,
+            bss_sz,
+            al_wrap((data_addr - text_sz)),
+            data_addr,
+            n_trel,
+            (al_sub(b, trel_off, al_wrap((trel_off + al_wrap((n_trel * 8))))) if (n_trel > 0) else ""),
+            n_drel,
+            (al_sub(b, drel_off, al_wrap((drel_off + al_wrap((n_drel * 8))))) if (n_drel > 0) else "")
+        ]
+        dw = [
+            xa_dw_abbrev(),
+            al_at(dw0, 0),
+            al_at(dw0, 2),
+            al_at(dw0, 4),
+            al_at(dw0, 6),
+            al_at(fr0, 0),
+            xa_dwo_m_enc_rel(al_at(dw0, 1)),
+            xa_dwo_m_enc_rel(al_at(dw0, 3)),
+            xa_dwo_m_enc_rel(al_at(dw0, 5)),
+            xa_dwo_m_enc_rel(al_at(dw0, 7)),
+            xa_dwo_m_enc_rel(frels)
+        ]
+        return xa_dwo_m_assemble(orig, dw, sym_list)
+
+# Build the `-g` source description list from parsed `xa-compile-air-obj-cli` options, or nil when `-g` is off.
+def xa_dwarf_obj_cli_dbg(opts):
+    if (opts.get("debug-comp-dir") is None):
+        return None
+    else:
+        return [
+            opts.get("debug-comp-dir"),
+            reverse(opts.get("debug-src")),
+            reverse(opts.get("debug-rt")),
+            reverse(opts.get("debug-map")),
+            opts.get("debug-rt-root")
+        ]
+
+# True for an Apple Mach-O 64 target triple supported by `-g`.
+def xa_dwo_apple_target_p(tgt):
+    return (
+        al_equal(tgt, "aarch64-apple-darwin") or
+        (al_equal(tgt, "aarch64-apple-ios") or al_equal(tgt, "aarch64-apple-ios-sim"))
+    )
+
 # Options of `xa-compile-air-obj-cli` beyond its own table: the `-g` source description (`--debug-comp-dir <dir>`,
 # repeated `--debug-src <path>`, `--debug-rt <path>` and `--debug-map OLD=NEW`, and `--debug-rt-root <dir>`);
 # anything else is the unknown-option error.
@@ -590,22 +1222,24 @@ def xa_dwarf_obj_cli_opt(a, rest, opts):
     else:
         raise RuntimeError(("xa-compile-air-obj-cli: unknown option: " + str(a)))
 
+# Rewrite object file `path` in place with DWARF debug info using `xa-dwarf-obj-add` (auto-detecting ELF64 or
+# Mach-O 64 by magic bytes). Returns 0.
+# !caps: (!fs !try)
+def xa_dwarf_obj_add_file(path, dbg):
+    write_file(path, xa_dwarf_obj_add(read_file(path), dbg))
+    return 0
+
 # After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
-# info (x86-64 and AArch64 Linux targets only). Returns the CLI exit status 0.
+# info (x86-64/AArch64 Linux ELF and Apple Silicon Mach-O 64; Apple objects are already enriched in `xa-obj-finish-a64`).
 # !caps: (!fs !try)
 def xa_dwarf_obj_cli_post(opts, out_obj):
+    tgt = opts.get("target")
     if (opts.get("debug-comp-dir") is None):
         return 0
-    elif (not (al_equal(opts.get("target"), "x86-64-linux") or al_equal(opts.get("target"), "aarch64-linux"))):
-        raise RuntimeError(("-g: debug info is not supported for --target " + str(opts.get("target")) + " yet"))
-    else:
-        obj = xa_dwarf_obj_add(read_file(out_obj), [
-            opts.get("debug-comp-dir"),
-            reverse(opts.get("debug-src")),
-            reverse(opts.get("debug-rt")),
-            reverse(opts.get("debug-map")),
-            opts.get("debug-rt-root")
-        ])
-        write_file(out_obj, obj)
+    elif al_truthy(xa_dwo_apple_target_p(tgt)):
         return 0
+    elif (not (al_equal(tgt, "x86-64-linux") or al_equal(tgt, "aarch64-linux"))):
+        raise RuntimeError(("-g: debug info is not supported for --target " + str(tgt) + " yet"))
+    else:
+        return xa_dwarf_obj_add_file(out_obj, xa_dwarf_obj_cli_dbg(opts))
 

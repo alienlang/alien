@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_dwc_op1_tbl/0, xa_dwc_op2_tbl/0, xa_dwc_pk/3, xa_dwc_pk_len/1, xa_dwc_pk_kind/1, xa_dwc_pk_arg/1, xa_dwc_no_target/0, xa_dwc_simm/3, xa_dwc_modrm_size/3, xa_dwc_imm_size/5, xa_dwc_mreg/2, xa_dwc_mrm/2, xa_dwc_dest_mask/3, xa_dwc_rm_dest_mask/3, xa_dwc_clobber/2, xa_dwc_cls_grp1/7, xa_dwc_cls_mov/5, xa_dwc_mem_disp/2, xa_dwc_mem_rsp_p/3, xa_dwc_mem_rbp_p/3, xa_dwc_cls_lea/5, xa_dwc_cls_alu/4, xa_dwc_cls_ff/3, xa_dwc_cls_1b_mid/8, xa_dwc_cls_1b_hi/7, xa_dwc_cls_1b/7, xa_dwc_cls_0f/8, xa_dwc_cls_vex/7, xa_dwc_dec_1b/6, xa_dwc_dec_0f3/6, xa_dwc_dec_0f/6, xa_dwc_vex_imm_p/2, xa_dwc_dec_vex_body/8, xa_dwc_dec_vex/5, xa_dwc_legacy_pfx_p/1, xa_dwc_dec_pfx/6, xa_dwc_decode/3, xa_dwc_st_fld/1, xa_dwc_st/3, xa_dwc_st_sp/1, xa_dwc_st_fp/1, xa_dwc_st_sv/1, xa_dwc_st_weak_p/1, xa_dwc_st_strip/1, xa_dwc_st_cs_p/1, xa_dwc_st_with_cs/2, xa_dwc_st_weak/1, xa_dwc_st_entry/0, xa_dwc_st_frame/0, xa_dwc_st_push/4, xa_dwc_st_pop/4, xa_dwc_step/3, xa_dwc_st_pair_push/4, xa_dwc_st_pair_pop/4, xa_dwc_step_strong/3, xa_dwc_step_frame/3, xa_dwc_path_end_p/1, xa_dwc_meet/2, xa_dwc_merge/2, xa_dwc_fn_decode/6, xa_dwc_fn_check_targets/6, xa_dwc_ev_target/2, xa_dwc_fn_targets/3, xa_dwc_ev_points/3, xa_dwc_merge_asc/3, xa_dwc_rev_onto/2, xa_dwc_merge_pass/2, xa_dwc_merge_runs/1, xa_dwc_runs/3, xa_dwc_isort/1, xa_dwc_dedup/3, xa_dwc_join_in/2, xa_dwc_record_edge/6, xa_dwc_sp_lookahead/5, xa_dwc_sp_walk/5, xa_dwc_sp_merge/2, xa_dwc_evs_from/2, xa_dwc_step_ev/7, xa_dwc_body_next/2, xa_dwc_sweep/13, xa_dwc_sweep_fix/8, xa_dwc_fn_rows/5, xa_dwc_cs_reg_p/1, xa_dwc_cs_scan/6, xa_dwc_cs_target_in_p/2, xa_dwc_cs_result/1, xa_dwc_cs_saves/2, xa_dwc_cs_mark/3, xa_dwc_uleb/2, xa_dwc_uint/3, xa_dwc_rule/1, xa_dwc_rule_cs_p/1, xa_dwc_rule_sv/1, xa_dwc_emit_cs/3, xa_dwc_rule_entry/1, xa_dwc_st_entry_a64/0, xa_dwc_emit_a64_reg/3, xa_dwc_emit_a64_pair/2, xa_dwc_emit_rbp/2, xa_dwc_emit_rule/5, xa_dwc_emit_advance/2, xa_dwc_fn_ops/5, xa_dwc_bytes/1, xa_dwc_bytes_loop/2, xa_dwc_pad8/2, xa_dwc_cie/1, xa_dwc_fde/3, xa_dwc_frames_loop/9, xa_dwc_debug_frame/4]).
+-export([xa_dwc_op1_tbl/0, xa_dwc_op2_tbl/0, xa_dwc_pk/3, xa_dwc_pk_len/1, xa_dwc_pk_kind/1, xa_dwc_pk_arg/1, xa_dwc_no_target/0, xa_dwc_simm/3, xa_dwc_modrm_size/3, xa_dwc_imm_size/5, xa_dwc_mreg/2, xa_dwc_mrm/2, xa_dwc_dest_mask/3, xa_dwc_rm_dest_mask/3, xa_dwc_clobber/2, xa_dwc_cls_grp1/7, xa_dwc_cls_mov/5, xa_dwc_mem_disp/2, xa_dwc_mem_rsp_p/3, xa_dwc_mem_rbp_p/3, xa_dwc_cls_lea/5, xa_dwc_cls_alu/4, xa_dwc_cls_ff/3, xa_dwc_cls_1b_mid/8, xa_dwc_cls_1b_hi/7, xa_dwc_cls_1b/7, xa_dwc_cls_0f/8, xa_dwc_cls_vex/7, xa_dwc_dec_1b/6, xa_dwc_dec_0f3/6, xa_dwc_dec_0f/6, xa_dwc_vex_imm_p/2, xa_dwc_dec_vex_body/8, xa_dwc_dec_vex/5, xa_dwc_legacy_pfx_p/1, xa_dwc_dec_pfx/6, xa_dwc_decode/3, xa_dwc_st_fld/1, xa_dwc_st/3, xa_dwc_st_sp/1, xa_dwc_st_fp/1, xa_dwc_st_sv/1, xa_dwc_st_weak_p/1, xa_dwc_st_strip/1, xa_dwc_st_cs_p/1, xa_dwc_st_with_cs/2, xa_dwc_st_weak/1, xa_dwc_st_entry/0, xa_dwc_st_frame/0, xa_dwc_st_push/4, xa_dwc_st_pop/4, xa_dwc_step/3, xa_dwc_st_pair_push/4, xa_dwc_st_pair_pop/4, xa_dwc_step_strong/3, xa_dwc_step_frame/3, xa_dwc_path_end_p/1, xa_dwc_meet/2, xa_dwc_merge/2, xa_dwc_fn_decode/6, xa_dwc_fn_check_targets/6, xa_dwc_ev_target/3, xa_dwc_fn_targets/4, xa_dwc_ev_points/3, xa_dwc_merge_asc/3, xa_dwc_rev_onto/2, xa_dwc_merge_pass/2, xa_dwc_merge_runs/1, xa_dwc_runs/3, xa_dwc_isort/1, xa_dwc_dedup/3, xa_dwc_join_in/2, xa_dwc_record_edge/6, xa_dwc_sp_lookahead/5, xa_dwc_sp_walk/5, xa_dwc_sp_merge/2, xa_dwc_evs_from/2, xa_dwc_step_ev/7, xa_dwc_body_next/2, xa_dwc_sweep/13, xa_dwc_sweep_fix/8, xa_dwc_fn_rows/5, xa_dwc_cs_reg_p/1, xa_dwc_cs_scan/6, xa_dwc_cs_target_in_p/2, xa_dwc_cs_result/1, xa_dwc_cs_saves/2, xa_dwc_cs_mark/3, xa_dwc_uleb/2, xa_dwc_uint/3, xa_dwc_rule/1, xa_dwc_rule_cs_p/1, xa_dwc_rule_sv/1, xa_dwc_emit_cs/3, xa_dwc_rule_entry/1, xa_dwc_st_entry_a64/0, xa_dwc_emit_a64_reg/3, xa_dwc_emit_a64_pair/2, xa_dwc_emit_rbp/2, xa_dwc_emit_rule/5, xa_dwc_emit_advance/2, xa_dwc_fn_ops/5, xa_dwc_bytes/1, xa_dwc_bytes_loop/2, xa_dwc_pad8/2, xa_dwc_cie/1, xa_dwc_fde/3, xa_dwc_frames_loop/9, xa_dwc_debug_frame/4]).
 
 %% One-byte opcode map. Immediate kinds: 0 none, 1 imm8, 2 imm16/32 (`66` selects 16), 3 imm16, 4 imm16/32/64
 %% (`B8`-`BF`), 5 moffs (8 bytes, 4 with `67`), 6 imm16+imm8 (`enter`), 7 group (`F6`/`F7` /0 and /1 only).
@@ -1004,8 +1004,8 @@ xa_dwc_st_pair_pop(Sp, Fp, Sv, N) ->
             )
     end.
 
-%% Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
-%% completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+%% Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+%% instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 xa_dwc_step_strong(St, Pk, A64) ->
     K = xa_dwc_pk_kind(Pk),
     R = xa_dwc_step_frame(St, Pk, A64),
@@ -1015,6 +1015,7 @@ xa_dwc_step_strong(St, Pk, A64) ->
             (K =:= 7) orelse
             (K =:= 14) orelse
             (K =:= 15) orelse
+            (K =:= 20) orelse
             ((K =:= 2) andalso (xa_dwc_pk_arg(Pk) =:= 5))) of
             true -> xa_dwc_st_with_cs(R, nil);
             false -> xa_dwc_st_with_cs(R, xa_dwc_st_cs_p(St))
@@ -1022,7 +1023,7 @@ xa_dwc_step_strong(St, Pk, A64) ->
     end.
 
 %% Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
-%% overwrites it, so the pair's rule is lost.
+%% overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
 xa_dwc_step_frame(St, Pk, A64) ->
     A = xa_dwc_pk_arg(Pk),
     Sp = xa_dwc_st_sp(St),
@@ -1034,7 +1035,10 @@ xa_dwc_step_frame(St, Pk, A64) ->
     end,
     case xa_dwc_pk_kind(Pk) of
         1 -> xa_dwc_st_push(Sp, Fp, Sv, A);
-        21 -> xa_dwc_st_push(Sp, Fp, Sv, A);
+        21 -> case al_truthy(A64) of
+            true -> St;
+            false -> xa_dwc_st_push(Sp, Fp, Sv, A)
+        end;
         2 -> xa_dwc_st_pop(Sp, Fp, Sv, A);
         3 -> xa_dwc_st(
             case (Sp < 0) of
@@ -1184,15 +1188,16 @@ xa_dwc_fn_check_targets(S, I, End, Base, Tgts, A64) ->
     end.
 
 %% Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
-%% `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
-%% file (or a self-call to the next instruction), never a local subroutine.
-xa_dwc_ev_target(Ev, Fnlen) ->
+%% `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+%% unrelocated reference to another section or symbol in an object file, never a local subroutine.
+xa_dwc_ev_target(Ev, Fnlen, A64) ->
     K = xa_dwc_pk_kind(al_cdr(Ev)),
-    case ((K =:= 9) orelse
+    A = xa_dwc_pk_arg(al_cdr(Ev)),
+    case (((K =:= 9) andalso (not (al_truthy(A64) andalso (A =:= -4)))) orelse
         (K =:= 10) orelse
-        ((K =:= 18) andalso (not (xa_dwc_pk_arg(al_cdr(Ev)) =:= 0)))) of
+        ((K =:= 18) andalso (not (A =:= 0)) andalso (not (al_truthy(A64) andalso (A =:= -4))))) of
         true ->
-            T2 = al_wrap((al_wrap((al_car(Ev) + xa_dwc_pk_len(al_cdr(Ev)))) + xa_dwc_pk_arg(al_cdr(Ev)))),
+            T2 = al_wrap((al_wrap((al_car(Ev) + xa_dwc_pk_len(al_cdr(Ev)))) + A)),
             case ((T2 >= 0) andalso (T2 < Fnlen)) of
                 true -> T2;
                 false -> -1
@@ -1201,18 +1206,19 @@ xa_dwc_ev_target(Ev, Fnlen) ->
     end.
 
 %% Internal targets of the (forward) events, unsorted.
-xa_dwc_fn_targets(Evs, Fnlen, Acc) ->
+xa_dwc_fn_targets(Evs, Fnlen, Acc, A64) ->
     case (Evs =:= nil orelse Evs =:= []) of
         true -> Acc;
         false ->
-            Tg = xa_dwc_ev_target(al_car(Evs), Fnlen),
+            Tg = xa_dwc_ev_target(al_car(Evs), Fnlen, A64),
             xa_dwc_fn_targets(
                 al_cdr(Evs),
                 Fnlen,
                 case (Tg < 0) of
                     true -> Acc;
                     false -> al_cons(Tg, Acc)
-                end
+                end,
+                A64
             )
     end.
 
@@ -1322,7 +1328,7 @@ xa_dwc_join_in(Cur, Pd) ->
 %% this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
 %% (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
 xa_dwc_record_edge(Pending, Ev, Fnlen, P, Out, A64) ->
-    Tg = xa_dwc_ev_target(Ev, Fnlen),
+    Tg = xa_dwc_ev_target(Ev, Fnlen, A64),
     case (Tg < 0) of
         true -> [Pending];
         false ->
@@ -1372,7 +1378,7 @@ xa_dwc_sp_walk(Work, All, Fnlen, Fuel, Res) ->
                 Pk = al_cdr(al_car(Es)),
                 K = xa_dwc_pk_kind(Pk),
                 A = xa_dwc_pk_arg(Pk),
-                Tg = xa_dwc_ev_target(al_car(Es), Fnlen),
+                Tg = xa_dwc_ev_target(al_car(Es), Fnlen, nil),
                 F = al_wrap((Fuel - 1)),
                 case ((K =:= 1) orelse (K =:= 21)) of
                     true -> xa_dwc_sp_walk(al_cons(al_cons(al_cdr(Es), al_wrap((D + 8))), Rest), All, Fnlen, F, Res);
@@ -1608,16 +1614,25 @@ xa_dwc_fn_rows(S, Off, Fnlen, Seed, A64) ->
     Dec = xa_dwc_fn_decode(S, Off, al_wrap((Off + Fnlen)), Off, nil, A64),
     Evs0 = lists:reverse(al_cdr(Dec)),
     Tgts = case al_truthy(al_car(Dec)) of
-        true -> xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(Evs0, Fnlen, nil)), -1, nil);
+        true -> xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(Evs0, Fnlen, nil, A64)), -1, nil);
         false -> nil
     end,
-    Csr = case (al_truthy(A64) orelse (not al_truthy(al_car(Dec)))) of
+    Csr = case (not al_truthy(al_car(Dec))) of
         true -> nil;
-        false -> xa_dwc_cs_scan(Evs0, 0, 0, -1, nil, Tgts)
+        false -> case al_truthy(A64) of
+            true -> case (Seed =:= xa_dwc_st_entry_a64()) of
+                true -> xa_dwa_cs_scan(S, Off, Fnlen, Evs0, Tgts);
+                false -> nil
+            end;
+            false -> xa_dwc_cs_scan(Evs0, 0, 0, -1, nil, Tgts)
+        end
     end,
     Evs = case (Csr =:= nil orelse Csr =:= []) of
         true -> Evs0;
-        false -> xa_dwc_cs_mark(Evs0, al_cdr(Csr), nil)
+        false -> case al_truthy(A64) of
+            true -> xa_dwa_cs_mark(Evs0, al_cdr(Csr), nil);
+            false -> xa_dwc_cs_mark(Evs0, al_cdr(Csr), nil)
+        end
     end,
     case ((not al_truthy(al_car(Dec))) orelse
         (not al_truthy(xa_dwc_fn_check_targets(S, Off, al_wrap((Off + Fnlen)), Off, Tgts, A64)))) of

@@ -2978,7 +2978,7 @@ pub fn xa_be_a64_emit_fused_mul_addsub(m: Val, ctx: Val, st: Val) -> Val {
 /// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
 fn xa_be_a64_lower_blk_insts_op(insts: Val, i: Val, n: Val, bstart: Val, air_fn: Val, ctx: Val, st0: Val, ins: Val, op0: Val, c0: Val) -> Val {
-    let st = xa_be_a64_ev_mark(ctx, i, st0);
+    let st = xa_be_a64_ev_mark(ctx, i, xa_dws_x64_ckpt_at(insts, i, st0));
     let rot = if ((c0 == 108) && (op0.len() > 2) && (al_at(op0, 2) == 115)) {
         xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st)
     } else {
@@ -3280,7 +3280,12 @@ pub fn xa_be_a64_lower_blks_loop(ord: Val, air_fn: Val, ctx: Val, st: Val) -> Va
             None
         };
         let emit_n = (if pairp(bfus) { al_wrap((ni - 2)) } else { (if al_eq(bfus, sym("fuse")) { al_wrap((ni - 1)) } else { ni }) });
-        let st2 = xa_be_a64_ev_mark(ctx, ni, xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1));
+        let st2 = xa_be_a64_ev_mark(ctx, ni, xa_dws_a64_ckpt_end(
+            insts,
+            emit_n,
+            term,
+            xa_be_a64_lower_blk_insts(insts, 0, emit_n, bstart, air_fn, ctx, st1)
+        ));
         let st3 = (if pairp(bfus) { {
             let fk = head(bfus);
             let fm = tail(bfus);

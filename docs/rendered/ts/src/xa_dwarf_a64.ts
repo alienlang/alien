@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 10 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 20 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -114,9 +114,24 @@ export function xaDwaClsImm(w: unknown): unknown {
   }
 }
 
+/** True when load/store word `w` (paired when `pair`) writes back to its base register `Rn` (GPR, FP, or `ldraa!`). */
+export function xaDwaLdstWbP(w: unknown, pair: unknown): unknown {
+  if (al_truthy(pair)) {
+    return (al_bool((!((w & 25165824n) === 16777216n))) && al_bool((!((w & 25165824n) === 0n))));
+  } else {
+    return (
+      (
+        al_bool(((w & 989855744n) === 939524096n)) &&
+        (al_bool(((w & 2097152n) === 0n)) && al_bool(((w & 1024n) === 1024n)))
+      ) ||
+      al_bool(((w & 991955968n) === 941624320n))
+    );
+  }
+}
+
 /**
- * Classify a load/store word: the frame-record pair forms, any load into x29 (kind 14), any write-back to sp
- * (kind 13), or nil (plain).
+ * Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
+ * write-back to sp (kind 13), or nil (plain).
  */
 export function xaDwaClsLdst(w: unknown): unknown {
   const rt = (w & 31n);
@@ -130,19 +145,13 @@ export function xaDwaClsLdst(w: unknown): unknown {
     return xaDwcPk(4n, 20n, al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n))));
   } else if ((al_truthy(pair) && al_truthy(load) && ((rt === 29n) || (rt2 === 29n)))) {
     return xaDwcPk(4n, 14n, 0n);
-  } else if (((!al_truthy(pair)) && al_truthy(load) && (rt === 29n) && ((w & 1006632960n) === 939524096n))) {
+  } else if (((!al_truthy(pair)) &&
+    (rt === 29n) &&
+    ((al_truthy(load) && ((w & 1006632960n) === 939524096n)) || ((w & 991953920n) === 941622272n)))) {
     return xaDwcPk(4n, 14n, 0n);
-  } else if (((rn === 31n) &&
-    al_truthy(pair) &&
-    (!((w & 25165824n) === 16777216n)) &&
-    (!((w & 25165824n) === 0n)))) {
-    return xaDwcPk(4n, 13n, 0n);
-  } else if (((rn === 31n) &&
-    (!al_truthy(pair)) &&
-    ((w & 1006632960n) === 939524096n) &&
-    ((w & 16777216n) === 0n) &&
-    ((w & 2097152n) === 0n) &&
-    ((w & 1024n) === 1024n))) {
+  } else if (((rn === 29n) && al_truthy(xaDwaLdstWbP(w, pair)))) {
+    return xaDwcPk(4n, 14n, 0n);
+  } else if (((rn === 31n) && al_truthy(xaDwaLdstWbP(w, pair)))) {
     return xaDwcPk(4n, 13n, 0n);
   } else {
     return null;
@@ -189,9 +198,205 @@ export function xaDwaDecode(s: unknown, i: unknown, end: unknown): unknown {
   }
 }
 
+/** True for an AArch64 callee-saved GPR tracked in `.debug_frame` (x19..x28). */
+export function xaDwaCsRegP(r: unknown): unknown {
+  return (al_bool((r >= 19n)) && al_bool((r <= 28n)));
+}
+
+/**
+ * True when every instruction in `[off, off + end)` leaves x19..x28 untouched and makes no calls (safe for
+ * shrink-wrapped fast paths before `stp x29, x30, [sp, #-N]!`).
+ */
+export function xaDwaPreCleanP(s: unknown, off: unknown, i: unknown, end: unknown): unknown {
+  if ((i >= end)) {
+    return true;
+  } else {
+    const eff = xaDwlEffectA64(xaDwaWord(s, al_wrap((off + i))));
+    const k = head(eff);
+    if (((k === 3n) || (k === 4n))) {
+      return null;
+    } else if (((k === 1n) && (!((head(tail(eff)) & 536346624n) === 0n)))) {
+      return null;
+    } else if (((k === 2n) && al_truthy(xaDwaCsRegP(head(tail(eff)))))) {
+      return null;
+    } else {
+      return xaDwaPreCleanP(s, off, al_wrap((i + 4n)), end);
+    }
+  }
+}
+
+/** First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil. */
+export function xaDwaFindStp(evs: unknown): unknown {
+  if ((evs === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const pk = tail(head(evs));
+    return (
+      al_bool((xaDwcPkKind(pk) === 19n)) &&
+      (al_bool((xaDwcPkArg(pk) > 0n)) && al_bool(((xaDwcPkArg(pk) & 7n) === 0n)))
+    );
+  })())) {
+    return head(evs);
+  } else {
+    return xaDwaFindStp(tail(evs));
+  }
+}
+
+/** True when CFA slot `slot` already holds a recorded callee-saved register in `acc`. */
+export function xaDwaCsSlotUsedP(acc: unknown, slot: unknown): unknown {
+  if ((acc === null)) {
+    return null;
+  } else if ((tail(head(acc)) === slot)) {
+    return true;
+  } else {
+    return xaDwaCsSlotUsedP(tail(acc), slot);
+  }
+}
+
+/**
+ * Record `(r . slot)` into `#(seen acc last-p)` when `r` is an unseen, unmodified x19..x28 register at a positive
+ * 8-aligned slot; returns `'clobber` if the store overwrites an already-recorded save slot.
+ */
+export function xaDwaCsRec(r: unknown, slot: unknown, p: unknown, dirty: unknown, st: unknown): unknown {
+  if (al_eq(st, sym("clobber"))) {
+    return sym("clobber");
+  } else {
+    const seen = al_at(st, 0n);
+    const acc = al_at(st, 1n);
+    if (al_truthy(xaDwaCsSlotUsedP(acc, slot))) {
+      return sym("clobber");
+    } else if ((al_truthy(xaDwaCsRegP(r)) &&
+      (slot > 0n) &&
+      ((slot & 7n) === 0n) &&
+      ((seen & al_wrap((1n << (r & 63n)))) === 0n) &&
+      ((dirty & al_wrap((1n << (r & 63n)))) === 0n))) {
+      return [(seen | al_wrap((1n << (r & 63n)))), cons(cons(r, slot), acc), p];
+    } else {
+      return st;
+    }
+  }
+}
+
+/**
+ * Try to record callee-saved GPR stores from one non-writeback `[x29]` or `[sp]` GPR store `w` at offset `p`
+ * (including mixed pairs such as `stp x1, x25, [x29, #-48]`), returning updated state, `'clobber`, or nil.
+ */
+export function xaDwaCsStore(w: unknown, p: unknown, fpD: unknown, spD: unknown, dirty: unknown, st: unknown): unknown {
+  const rt = (w & 31n);
+  const rt2 = ((w >> 10n) & 31n);
+  if (((fpD > 0n) && ((w & 4290773984n) === 2835350432n))) {
+    const doff = al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n)));
+    return xaDwaCsRec(rt2, al_wrap((fpD - al_wrap((doff + 8n)))), p, dirty, xaDwaCsRec(rt, al_wrap((fpD - doff)), p, dirty, st));
+  } else if (((fpD > 0n) && ((w & 4292874208n) === 4160750496n))) {
+    return xaDwaCsRec(rt, al_wrap((fpD - xaDwaSext(((w >> 12n) & 511n), 9n))), p, dirty, st);
+  } else if (((fpD > 0n) && ((w & 4290773984n) === 4177527712n))) {
+    return xaDwaCsRec(rt, al_wrap((fpD - al_wrap((8n * ((w >> 10n) & 4095n))))), p, dirty, st);
+  } else if (((spD > 0n) && ((w & 4290773984n) === 2835350496n))) {
+    const doff = al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n)));
+    return xaDwaCsRec(rt2, al_wrap((spD - al_wrap((doff + 8n)))), p, dirty, xaDwaCsRec(rt, al_wrap((spD - doff)), p, dirty, st));
+  } else if (((spD > 0n) && ((w & 4290773984n) === 4177527776n))) {
+    return xaDwaCsRec(rt, al_wrap((spD - al_wrap((8n * ((w >> 10n) & 4095n))))), p, dirty, st);
+  } else if (((spD > 0n) && ((w & 4292874208n) === 4160750560n))) {
+    return xaDwaCsRec(rt, al_wrap((spD - xaDwaSext(((w >> 12n) & 511n), 9n))), p, dirty, st);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
+ * tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
+ */
+export function xaDwaCsWalk(s: unknown, off: unknown, fnlen: unknown, p: unknown, fpD: unknown, spD: unknown, tgts: unknown, left: unknown, dirty: unknown, st: unknown): unknown {
+  if (((p >= fnlen) || (left <= 0n) || al_truthy(xaDwcCsTargetInP(tgts, p)))) {
+    if ((al_at(st, 1n) === null)) {
+      return null;
+    } else {
+      return cons(reverse(al_at(st, 1n)), al_at(st, 2n));
+    }
+  } else {
+    const w = xaDwaWord(s, al_wrap((off + p)));
+    const st1 = xaDwaCsStore(w, p, fpD, spD, dirty, st);
+    if (al_eq(st1, sym("clobber"))) {
+      return null;
+    } else if ((!(st1 === null))) {
+      return xaDwaCsWalk(s, off, fnlen, al_wrap((p + 4n)), fpD, spD, tgts, al_wrap((left - 1n)), dirty, st1);
+    } else if (((w & 4286579711n) === 3506439167n)) {
+      return xaDwaCsWalk(s, off, fnlen, al_wrap((p + 4n)), fpD, ((spD < 0n) ? -1n : al_wrap((spD + xaDwaAddsubImm(w)))), tgts, al_wrap((left - 1n)), dirty, st);
+    } else if (((w & 4286579711n) === 2432697343n)) {
+      const imm = xaDwaAddsubImm(w);
+      return xaDwaCsWalk(s, off, fnlen, al_wrap((p + 4n)), fpD, ((spD < imm) ? -1n : al_wrap((spD - imm))), tgts, al_wrap((left - 1n)), dirty, st);
+    } else if (((w & 4292871167n) === 3407873023n)) {
+      return xaDwaCsWalk(s, off, fnlen, al_wrap((p + 4n)), fpD, -1n, tgts, al_wrap((left - 1n)), dirty, st);
+    } else {
+      const pk = xaDwaDecode(s, al_wrap((off + p)), al_wrap((off + fnlen)));
+      const eff = ((xaDwcPkKind(pk) === 0n) ? xaDwlEffectA64(w) : [4n]);
+      const ek = head(eff);
+      if (((ek === 0n) || (ek === 3n) || (ek === 4n))) {
+        if ((al_at(st, 1n) === null)) {
+          return null;
+        } else {
+          return cons(reverse(al_at(st, 1n)), al_at(st, 2n));
+        }
+      } else {
+        const wmask = ((ek === 1n) ? head(tail(eff)) : xaDwlA64Bit(head(tail(eff))));
+        if ((!((wmask & 536870912n) === 0n))) {
+          if ((al_at(st, 1n) === null)) {
+            return null;
+          } else {
+            return cons(reverse(al_at(st, 1n)), al_at(st, 2n));
+          }
+        } else {
+          return xaDwaCsWalk(s, off, fnlen, al_wrap((p + 4n)), fpD, spD, tgts, al_wrap((left - 1n)), (dirty | (wmask & 536346624n)), st);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Scan an AArch64 function `[off, off+fnlen)` for prologue callee-saved x19..x28 saves: `(saves . completing-offset)`
+ * or nil when none exist or the prologue is unsafe.
+ */
+export function xaDwaCsScan(s: unknown, off: unknown, fnlen: unknown, evs: unknown, tgts: unknown): unknown {
+  const stp = xaDwaFindStp(evs);
+  if ((stp === null)) {
+    return null;
+  } else {
+    const p0 = head(stp);
+    const n = xaDwcPkArg(tail(stp));
+    if ((!(al_truthy(xaDwaPreCleanP(s, off, 0n, p0))))) {
+      return null;
+    } else {
+      const p1 = al_wrap((p0 + 4n));
+      const hasFp = (
+        al_bool((p1 < fnlen)) &&
+        (
+          al_bool((!(al_truthy(xaDwcCsTargetInP(tgts, p1))))) &&
+          al_bool((xaDwaWord(s, al_wrap((off + p1))) === 2432697341n))
+        )
+      );
+      return xaDwaCsWalk(s, off, fnlen, (al_truthy(hasFp) ? al_wrap((p0 + 8n)) : p1), (al_truthy(hasFp) ? n : -1n), n, tgts, 48n, 0n, [0n, null, -1n]);
+    }
+  }
+}
+
+/** Insert the synthetic kind-21 event at offset `p` (completing the AArch64 callee-saved set) in ascending offset order. */
+export function xaDwaCsMark(evs: unknown, p: unknown, acc: unknown): unknown {
+  if ((evs === null)) {
+    return reverse(cons(cons(p, xaDwcPk(4n, 21n, 0n)), acc));
+  } else if ((head(head(evs)) === p)) {
+    return xaDwcRevOnto(cons(cons(p, xaDwcPk(4n, 21n, 0n)), acc), tail(evs));
+  } else if ((head(head(evs)) > p)) {
+    return xaDwcRevOnto(cons(cons(p, xaDwcPk(4n, 21n, 0n)), acc), evs);
+  } else {
+    return xaDwaCsMark(tail(evs), p, cons(head(evs), acc));
+  }
+}
+
 /**
  * Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
- * flagged `:dbg` gets `#(xa-dwarf-capture parts funs)` instead, the linker parts having the x86-64 finisher's shape.
+ * flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
  */
 export function xaDwarfA64Link(cmod: unknown, codeChunks: unknown, rtData: unknown, udata: unknown, jitNoteP: unknown): unknown {
   if ((xaCmodXcmdbg(cmod) === null)) {
@@ -200,15 +405,23 @@ export function xaDwarfA64Link(cmod: unknown, codeChunks: unknown, rtData: unkno
     return [
       sym("xa-dwarf-capture"),
       xaBeA64LinkRuntimeParts(codeChunks, rtData, udata, jitNoteP),
-      xaCmodXcmfuns(cmod)
+      xaCmodXcmfuns(cmod),
+      (() => {
+        const tt = xaCmodTyptbl(cmod);
+        if (pairp(tt)) {
+          return head(tt);
+        } else {
+          return null;
+        }
+      })()
     ];
   }
 }
 
 /**
  * `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
- * appends DWARF 4 debug info, AArch64 CFI and a symbol table to the unchanged image (`dbg` as for
- * `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF as one byte string.
+ * appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a
+ * symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
  */
 /** @caps (!jit !io !fs-ro !try) */
 export function xaCompileAirA64ElfDbg(forms: unknown, capsStr: unknown, shk: unknown, prof: unknown, pure: unknown, o2: unknown, contracts: unknown, traceFn: unknown, dbg: unknown): unknown {
@@ -216,7 +429,7 @@ export function xaCompileAirA64ElfDbg(forms: unknown, capsStr: unknown, shk: unk
     xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
     xaBeA64CliLseP()
   );
-  const cap = xaBeA64BuildElfFromCmod(xaCmodUpd(cmod0, _dbg, true), prof);
+  const cap = xaBeA64BuildElfFromCmod(xaCmodUpd(cmod0, _dbg, xaDwsCtx(nth(1n, dbg))), prof);
   if ((vecp(cap) && al_eq(al_at(cap, 0n), sym("xa-dwarf-capture")))) {
     return xaDwarfElfFromCapture(cap, dbg, true);
   } else {

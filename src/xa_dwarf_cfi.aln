@@ -513,18 +513,19 @@
   (let ((sp2 (if (fx< sp n) -1 (fx- sp n))))
     (if (and (fx>= sp n) (fx= sv sp)) (xa-dwc-st sp2 -1 0) (xa-dwc-st sp2 -1 (if (fx= sv 0) -1 sv)))))
 
-;; Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
-;; completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+;; Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+;; instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 (def xa-dwc-step-strong (st pk a64)
   (let* ((k (xa-dwc-pk-kind pk))
          (r (xa-dwc-step-frame st pk a64)))
     (cond
       ((fx= k 21) (xa-dwc-st-with-cs r t))
-      ((or (fx= k 6) (fx= k 7) (fx= k 14) (fx= k 15) (and (fx= k 2) (fx= (xa-dwc-pk-arg pk) 5))) (xa-dwc-st-with-cs r nil))
+      ((or (fx= k 6) (fx= k 7) (fx= k 14) (fx= k 15) (fx= k 20) (and (fx= k 2) (fx= (xa-dwc-pk-arg pk) 5)))
+       (xa-dwc-st-with-cs r nil))
       (t (xa-dwc-st-with-cs r (xa-dwc-st-cs-p st))))))
 
 ;; Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
-;; overwrites it, so the pair's rule is lost.
+;; overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
 (def xa-dwc-step-frame (st pk a64)
   (let* ((a (xa-dwc-pk-arg pk))
          (sp (xa-dwc-st-sp st))
@@ -533,7 +534,7 @@
          (lost (if (fx= sv 0) -1 sv)))
     (case (xa-dwc-pk-kind pk)
       (1 (xa-dwc-st-push sp fp sv a))
-      (21 (xa-dwc-st-push sp fp sv a))
+      (21 (if a64 st (xa-dwc-st-push sp fp sv a)))
       (2 (xa-dwc-st-pop sp fp sv a))
       (3 (xa-dwc-st (if (fx< sp 0) -1 (fx+ sp a)) fp sv))
       (4 (xa-dwc-st (if (fx< sp a) -1 (fx- sp a)) fp sv))
@@ -608,21 +609,24 @@
        (if (fx= pk 0) nil (xa-dwc-fn-check-targets s (fx+ i (xa-dwc-pk-len pk)) end base tgts a64))))))
 
 ;; Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
-;; `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
-;; file (or a self-call to the next instruction), never a local subroutine.
-(def xa-dwc-ev-target (ev fnlen)
-  (let ((k (xa-dwc-pk-kind (cdr ev))))
-    (if (or (fx= k 9) (fx= k 10) (and (fx= k 18) (not (fx= (xa-dwc-pk-arg (cdr ev)) 0))))
-      (let ((t2 (fx+ (fx+ (car ev) (xa-dwc-pk-len (cdr ev))) (xa-dwc-pk-arg (cdr ev)))))
+;; `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+;; unrelocated reference to another section or symbol in an object file, never a local subroutine.
+(def xa-dwc-ev-target (ev fnlen a64)
+  (let ((k (xa-dwc-pk-kind (cdr ev)))
+        (a (xa-dwc-pk-arg (cdr ev))))
+    (if (or (and (fx= k 9) (not (and a64 (fx= a -4))))
+            (fx= k 10)
+            (and (fx= k 18) (not (fx= a 0)) (not (and a64 (fx= a -4)))))
+      (let ((t2 (fx+ (fx+ (car ev) (xa-dwc-pk-len (cdr ev))) a)))
         (if (and (fx>= t2 0) (fx< t2 fnlen)) t2 -1))
       -1)))
 
 ;; Internal targets of the (forward) events, unsorted.
-(def xa-dwc-fn-targets (evs fnlen acc)
+(def xa-dwc-fn-targets (evs fnlen acc a64)
   (if (null evs)
     acc
-    (let ((tg (xa-dwc-ev-target (car evs) fnlen)))
-      (xa-dwc-fn-targets (cdr evs) fnlen (if (fx< tg 0) acc (cons tg acc))))))
+    (let ((tg (xa-dwc-ev-target (car evs) fnlen a64)))
+      (xa-dwc-fn-targets (cdr evs) fnlen (if (fx< tg 0) acc (cons tg acc)) a64))))
 
 ;; Ascending block-start offsets contributed by the (forward) events: each event and the instruction after it.
 (def xa-dwc-ev-points (evs fnlen acc)
@@ -687,7 +691,7 @@
 ;; this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
 ;; (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
 (def xa-dwc-record-edge (pending ev fnlen p out a64)
-  (let ((tg (xa-dwc-ev-target ev fnlen)))
+  (let ((tg (xa-dwc-ev-target ev fnlen a64)))
     (if (fx< tg 0)
       (cons pending nil)
       (let* ((st (if (fx= (xa-dwc-pk-kind (cdr ev)) 18) (if a64 (xa-dwc-st-entry-a64) (xa-dwc-st-entry)) out))
@@ -718,7 +722,7 @@
             (pk (cdr (car es)))
             (k (xa-dwc-pk-kind pk))
             (a (xa-dwc-pk-arg pk))
-            (tg (xa-dwc-ev-target (car es) fnlen))
+            (tg (xa-dwc-ev-target (car es) fnlen nil))
             (f (fx- fuel 1)))
        (cond
          ((or (fx= k 1) (fx= k 21)) (xa-dwc-sp-walk (cons (cons (cdr es) (fx+ d 8)) rest) all fnlen f res))
@@ -810,9 +814,15 @@
 (def xa-dwc-fn-rows (s off fnlen seed a64)
   (let* ((dec (xa-dwc-fn-decode s off (fx+ off fnlen) off nil a64))
          (evs0 (reverse (cdr dec)))
-         (tgts (if (car dec) (xa-dwc-dedup (xa-dwc-isort (xa-dwc-fn-targets evs0 fnlen nil)) -1 nil) nil))
-         (csr (if (or a64 (not (car dec))) nil (xa-dwc-cs-scan evs0 0 0 -1 nil tgts)))
-         (evs (if (null csr) evs0 (xa-dwc-cs-mark evs0 (cdr csr) nil))))
+         (tgts (if (car dec) (xa-dwc-dedup (xa-dwc-isort (xa-dwc-fn-targets evs0 fnlen nil a64)) -1 nil) nil))
+         (csr (cond
+                ((not (car dec)) nil)
+                (a64 (if (fx= seed (xa-dwc-st-entry-a64)) (xa-dwa-cs-scan s off fnlen evs0 tgts) nil))
+                (t (xa-dwc-cs-scan evs0 0 0 -1 nil tgts))))
+         (evs (cond
+                ((null csr) evs0)
+                (a64 (xa-dwa-cs-mark evs0 (cdr csr) nil))
+                (t (xa-dwc-cs-mark evs0 (cdr csr) nil)))))
     (if (or (not (car dec)) (not (xa-dwc-fn-check-targets s off (fx+ off fnlen) off tgts a64)))
       nil
       (let ((pts (xa-dwc-dedup (xa-dwc-merge-asc (cons 0 (xa-dwc-ev-points evs fnlen nil)) tgts nil) -1 nil)))

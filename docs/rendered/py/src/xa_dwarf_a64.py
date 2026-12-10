@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 10 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 20 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -94,8 +94,24 @@ def xa_dwa_cls_imm(w):
     else:
         return None
 
-# Classify a load/store word: the frame-record pair forms, any load into x29 (kind 14), any write-back to sp
-# (kind 13), or nil (plain).
+# True when load/store word `w` (paired when `pair`) writes back to its base register `Rn` (GPR, FP, or `ldraa!`).
+def xa_dwa_ldst_wb_p(w, pair):
+    if al_truthy(pair):
+        return (
+            al_bool((not al_num_eq((w & 25165824), 16777216))) and
+            al_bool((not al_num_eq((w & 25165824), 0)))
+        )
+    else:
+        return (
+            (
+                al_bool(al_num_eq((w & 989855744), 939524096)) and
+                (al_bool(al_num_eq((w & 2097152), 0)) and al_bool(al_num_eq((w & 1024), 1024)))
+            ) or
+            al_bool(al_num_eq((w & 991955968), 941624320))
+        )
+
+# Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
+# write-back to sp (kind 13), or nil (plain).
 def xa_dwa_cls_ldst(w):
     rt = (w & 31)
     rn = ((w >> 5) & 31)
@@ -109,21 +125,13 @@ def xa_dwa_cls_ldst(w):
     elif (al_truthy(pair) and al_truthy(load) and (al_num_eq(rt, 29) or al_num_eq(rt2, 29))):
         return xa_dwc_pk(4, 14, 0)
     elif ((not al_truthy(pair)) and
-        al_truthy(load) and
         al_num_eq(rt, 29) and
-        al_num_eq((w & 1006632960), 939524096)):
+        ((al_truthy(load) and al_num_eq((w & 1006632960), 939524096)) or
+            al_num_eq((w & 991953920), 941622272))):
         return xa_dwc_pk(4, 14, 0)
-    elif (al_num_eq(rn, 31) and
-        al_truthy(pair) and
-        (not al_num_eq((w & 25165824), 16777216)) and
-        (not al_num_eq((w & 25165824), 0))):
-        return xa_dwc_pk(4, 13, 0)
-    elif (al_num_eq(rn, 31) and
-        (not al_truthy(pair)) and
-        al_num_eq((w & 1006632960), 939524096) and
-        al_num_eq((w & 16777216), 0) and
-        al_num_eq((w & 2097152), 0) and
-        al_num_eq((w & 1024), 1024)):
+    elif (al_num_eq(rn, 29) and al_truthy(xa_dwa_ldst_wb_p(w, pair))):
+        return xa_dwc_pk(4, 14, 0)
+    elif (al_num_eq(rn, 31) and al_truthy(xa_dwa_ldst_wb_p(w, pair))):
         return xa_dwc_pk(4, 13, 0)
     else:
         return None
@@ -161,8 +169,168 @@ def xa_dwa_decode(s, i, end):
             else:
                 return xa_dwc_pk(4, 0, 0)
 
+# True for an AArch64 callee-saved GPR tracked in `.debug_frame` (x19..x28).
+def xa_dwa_cs_reg_p(r):
+    return (al_bool((r >= 19)) and al_bool((r <= 28)))
+
+# True when every instruction in `[off, off + end)` leaves x19..x28 untouched and makes no calls (safe for
+# shrink-wrapped fast paths before `stp x29, x30, [sp, #-N]!`).
+def xa_dwa_pre_clean_p(s, off, i, end):
+    if (i >= end):
+        return True
+    else:
+        eff = xa_dwl_effect_a64(xa_dwa_word(s, al_wrap((off + i))))
+        k = head(eff)
+        if (al_num_eq(k, 3) or al_num_eq(k, 4)):
+            return None
+        elif (al_num_eq(k, 1) and (not al_num_eq((head(tail(eff)) & 536346624), 0))):
+            return None
+        elif (al_num_eq(k, 2) and al_truthy(xa_dwa_cs_reg_p(head(tail(eff))))):
+            return None
+        else:
+            return xa_dwa_pre_clean_p(s, off, al_wrap((i + 4)), end)
+
+# First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+def xa_dwa_find_stp(evs):
+    if (evs is None):
+        return None
+    elif al_truthy((
+        lambda pk:
+            (
+                al_bool(al_num_eq(xa_dwc_pk_kind(pk), 19)) and
+                (al_bool((xa_dwc_pk_arg(pk) > 0)) and al_bool(al_num_eq((xa_dwc_pk_arg(pk) & 7), 0)))
+            )
+    )(tail(head(evs)))):
+        return head(evs)
+    else:
+        return xa_dwa_find_stp(tail(evs))
+
+# True when CFA slot `slot` already holds a recorded callee-saved register in `acc`.
+def xa_dwa_cs_slot_used_p(acc, slot):
+    if (acc is None):
+        return None
+    elif al_num_eq(tail(head(acc)), slot):
+        return True
+    else:
+        return xa_dwa_cs_slot_used_p(tail(acc), slot)
+
+# Record `(r . slot)` into `#(seen acc last-p)` when `r` is an unseen, unmodified x19..x28 register at a positive
+# 8-aligned slot; returns `'clobber` if the store overwrites an already-recorded save slot.
+def xa_dwa_cs_rec(r, slot, p, dirty, st):
+    if al_eq(st, sym("clobber")):
+        return sym("clobber")
+    else:
+        seen = al_at(st, 0)
+        acc = al_at(st, 1)
+        if al_truthy(xa_dwa_cs_slot_used_p(acc, slot)):
+            return sym("clobber")
+        elif (al_truthy(xa_dwa_cs_reg_p(r)) and
+            (slot > 0) and
+            al_num_eq((slot & 7), 0) and
+            al_num_eq((seen & al_wrap((1 << (r & 63)))), 0) and
+            al_num_eq((dirty & al_wrap((1 << (r & 63)))), 0)):
+            return [(seen | al_wrap((1 << (r & 63)))), cons(cons(r, slot), acc), p]
+        else:
+            return st
+
+# Try to record callee-saved GPR stores from one non-writeback `[x29]` or `[sp]` GPR store `w` at offset `p`
+# (including mixed pairs such as `stp x1, x25, [x29, #-48]`), returning updated state, `'clobber`, or nil.
+def xa_dwa_cs_store(w, p, fp_d, sp_d, dirty, st):
+    rt = (w & 31)
+    rt2 = ((w >> 10) & 31)
+    if ((fp_d > 0) and al_num_eq((w & 4290773984), 2835350432)):
+        doff = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)))
+        return xa_dwa_cs_rec(rt2, al_wrap((fp_d - al_wrap((doff + 8)))), p, dirty, xa_dwa_cs_rec(rt, al_wrap((fp_d - doff)), p, dirty, st))
+    elif ((fp_d > 0) and al_num_eq((w & 4292874208), 4160750496)):
+        return xa_dwa_cs_rec(rt, al_wrap((fp_d - xa_dwa_sext(((w >> 12) & 511), 9))), p, dirty, st)
+    elif ((fp_d > 0) and al_num_eq((w & 4290773984), 4177527712)):
+        return xa_dwa_cs_rec(rt, al_wrap((fp_d - al_wrap((8 * ((w >> 10) & 4095))))), p, dirty, st)
+    elif ((sp_d > 0) and al_num_eq((w & 4290773984), 2835350496)):
+        doff = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)))
+        return xa_dwa_cs_rec(rt2, al_wrap((sp_d - al_wrap((doff + 8)))), p, dirty, xa_dwa_cs_rec(rt, al_wrap((sp_d - doff)), p, dirty, st))
+    elif ((sp_d > 0) and al_num_eq((w & 4290773984), 4177527776)):
+        return xa_dwa_cs_rec(rt, al_wrap((sp_d - al_wrap((8 * ((w >> 10) & 4095))))), p, dirty, st)
+    elif ((sp_d > 0) and al_num_eq((w & 4292874208), 4160750560)):
+        return xa_dwa_cs_rec(rt, al_wrap((sp_d - xa_dwa_sext(((w >> 12) & 511), 9))), p, dirty, st)
+    else:
+        return None
+
+# Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
+# tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
+def xa_dwa_cs_walk(s, off, fnlen, p, fp_d, sp_d, tgts, left, dirty, st):
+    if ((p >= fnlen) or (left <= 0) or al_truthy(xa_dwc_cs_target_in_p(tgts, p))):
+        if (al_at(st, 1) is None):
+            return None
+        else:
+            return cons(reverse(al_at(st, 1)), al_at(st, 2))
+    else:
+        w = xa_dwa_word(s, al_wrap((off + p)))
+        st1 = xa_dwa_cs_store(w, p, fp_d, sp_d, dirty, st)
+        if al_eq(st1, sym("clobber")):
+            return None
+        elif (not (st1 is None)):
+            return xa_dwa_cs_walk(s, off, fnlen, al_wrap((p + 4)), fp_d, sp_d, tgts, al_wrap((left - 1)), dirty, st1)
+        elif al_num_eq((w & 4286579711), 3506439167):
+            return xa_dwa_cs_walk(s, off, fnlen, al_wrap((p + 4)), fp_d, (-1 if (sp_d < 0) else al_wrap((sp_d + xa_dwa_addsub_imm(w)))), tgts, al_wrap((left - 1)), dirty, st)
+        elif al_num_eq((w & 4286579711), 2432697343):
+            imm = xa_dwa_addsub_imm(w)
+            return xa_dwa_cs_walk(s, off, fnlen, al_wrap((p + 4)), fp_d, (-1 if (sp_d < imm) else al_wrap((sp_d - imm))), tgts, al_wrap((left - 1)), dirty, st)
+        elif al_num_eq((w & 4292871167), 3407873023):
+            return xa_dwa_cs_walk(s, off, fnlen, al_wrap((p + 4)), fp_d, -1, tgts, al_wrap((left - 1)), dirty, st)
+        else:
+            pk = xa_dwa_decode(s, al_wrap((off + p)), al_wrap((off + fnlen)))
+            eff = (xa_dwl_effect_a64(w) if al_num_eq(xa_dwc_pk_kind(pk), 0) else [4])
+            ek = head(eff)
+            if (al_num_eq(ek, 0) or al_num_eq(ek, 3) or al_num_eq(ek, 4)):
+                if (al_at(st, 1) is None):
+                    return None
+                else:
+                    return cons(reverse(al_at(st, 1)), al_at(st, 2))
+            else:
+                wmask = (head(tail(eff)) if al_num_eq(ek, 1) else xa_dwl_a64_bit(head(tail(eff))))
+                if (not al_num_eq((wmask & 536870912), 0)):
+                    if (al_at(st, 1) is None):
+                        return None
+                    else:
+                        return cons(reverse(al_at(st, 1)), al_at(st, 2))
+                else:
+                    return xa_dwa_cs_walk(s, off, fnlen, al_wrap((p + 4)), fp_d, sp_d, tgts, al_wrap((left - 1)), (dirty | (wmask & 536346624)), st)
+
+# Scan an AArch64 function `[off, off+fnlen)` for prologue callee-saved x19..x28 saves: `(saves . completing-offset)`
+# or nil when none exist or the prologue is unsafe.
+def xa_dwa_cs_scan(s, off, fnlen, evs, tgts):
+    stp = xa_dwa_find_stp(evs)
+    if (stp is None):
+        return None
+    else:
+        p0 = head(stp)
+        n = xa_dwc_pk_arg(tail(stp))
+        if (not al_truthy(xa_dwa_pre_clean_p(s, off, 0, p0))):
+            return None
+        else:
+            p1 = al_wrap((p0 + 4))
+            has_fp = (
+                al_bool((p1 < fnlen)) and
+                (
+                    al_bool((not al_truthy(xa_dwc_cs_target_in_p(tgts, p1)))) and
+                    al_bool(al_num_eq(xa_dwa_word(s, al_wrap((off + p1))), 2432697341))
+                )
+            )
+            return xa_dwa_cs_walk(s, off, fnlen, (al_wrap((p0 + 8)) if al_truthy(has_fp) else p1), (n if al_truthy(has_fp) else -1), n, tgts, 48, 0, [0, None, -1])
+
+# Insert the synthetic kind-21 event at offset `p` (completing the AArch64 callee-saved set) in ascending offset order.
+def xa_dwa_cs_mark(evs, p, acc):
+    if (evs is None):
+        return reverse(cons(cons(p, xa_dwc_pk(4, 21, 0)), acc))
+    elif al_num_eq(head(head(evs)), p):
+        return xa_dwc_rev_onto(cons(cons(p, xa_dwc_pk(4, 21, 0)), acc), tail(evs))
+    elif (head(head(evs)) > p):
+        return xa_dwc_rev_onto(cons(cons(p, xa_dwc_pk(4, 21, 0)), acc), evs)
+    else:
+        return xa_dwa_cs_mark(tail(evs), p, cons(head(evs), acc))
+
 # Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-# flagged `:dbg` gets `#(xa-dwarf-capture parts funs)` instead, the linker parts having the x86-64 finisher's shape.
+# flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
 def xa_dwarf_a64_link(cmod, code_chunks, rt_data, udata, jit_note_p):
     if (xa_cmod_xcmdbg(cmod) is None):
         return xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
@@ -170,19 +338,20 @@ def xa_dwarf_a64_link(cmod, code_chunks, rt_data, udata, jit_note_p):
         return [
             sym("xa-dwarf-capture"),
             xa_be_a64_link_runtime_parts(code_chunks, rt_data, udata, jit_note_p),
-            xa_cmod_xcmfuns(cmod)
+            xa_cmod_xcmfuns(cmod),
+            (lambda tt: (head(tt) if pairp(tt) else None))(xa_cmod_typtbl(cmod))
         ]
 
 # `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
-# appends DWARF 4 debug info, AArch64 CFI and a symbol table to the unchanged image (`dbg` as for
-# `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF as one byte string.
+# appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a
+# symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 # !caps: (!jit !io !fs-ro !try)
 def xa_compile_air_a64_elf_dbg(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, dbg):
     cmod0 = xa_be_a64_cmod_with_lse(
         xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, True),
         xa_be_a64_cli_lse_p()
     )
-    cap = xa_be_a64_build_elf_from_cmod(xa_cmod_upd(cmod0, _dbg, True), prof)
+    cap = xa_be_a64_build_elf_from_cmod(xa_cmod_upd(cmod0, _dbg, xa_dws_ctx(nth(1, dbg))), prof)
     if (vecp(cap) and al_eq(al_at(cap, 0), sym("xa-dwarf-capture"))):
         return xa_dwarf_elf_from_capture(cap, dbg, True)
     else:

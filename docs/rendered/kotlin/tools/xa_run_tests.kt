@@ -3044,6 +3044,18 @@ private fun xrtWave1CoreJobs(repo: Any?, needCd: Any?, wd: Any?, selfExe: Any?, 
         ),
         xrtMkJob(
             "temp-cmd",
+            "p3-dwarf-a64-macho (-g)",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p3dwarf",
+                xrtAlnScript(repo, "tests/compiler/p3_dwarf_a64_macho_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "alien-s-selftest",
             "",
             listOf(

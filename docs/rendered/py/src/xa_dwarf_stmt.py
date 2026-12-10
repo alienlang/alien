@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 52 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 57 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -670,6 +670,98 @@ def xa_dws_peep(insts, o2):
         return cons(head(res), cons(head(tail(insts)), xa_dws_merge(tail(res), tail(sp), None)))
     else:
         return res
+
+# Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
+# terminator when present, else the terminator's own position.
+def xa_dws_a64_ckpt_end(insts, n, term, st):
+    d = xa_cmod_xcmdbg(nth(2, st))
+    if (not vecp(d)):
+        return st
+    else:
+        src = (xa_air_inst_src(xa_air_v_inst_at(insts, n)) if ((n < xa_air_v_ninsts(insts)) and (not (xa_air_inst_src(xa_air_v_inst_at(insts, n)) is None))) else (xa_air_term_src(term) if ((not (term is None)) and (not (xa_air_term_src(term) is None))) else None))
+        if (src is None):
+            return st
+        else:
+            return [
+                nth(0, st),
+                nth(1, st),
+                xa_cmod_upd(
+                    nth(2, st),
+                    _dbg,
+                    [al_at(d, 0), al_at(d, 1), cons([nth(0, st), nth(1, st), src], al_at(d, 2))]
+                )
+            ]
+
+# Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
+# post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
+def xa_dws_a64_save_map(cmod, dm):
+    d = xa_cmod_xcmdbg(cmod)
+    if (not vecp(d)):
+        return cmod
+    else:
+        return xa_cmod_upd(cmod, _dbg, [al_at(d, 0), al_at(d, 1), dm])
+
+# True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction.
+def xa_dws_a64_non_ins_p(ins):
+    return (
+        True
+        if (not pairp(ins))
+        else (
+            lambda op:
+                (
+                    al_eq(op, sym("lbl")) or
+                    (
+                        al_eq(op, sym("align8")) or
+                        (
+                            al_eq(op, sym("align16")) or
+                            (
+                                al_eq(op, sym("align32")) or
+                                (
+                                    al_eq(op, sym("zeros")) or
+                                    (
+                                        al_eq(op, sym("u64")) or
+                                        (al_eq(op, sym("u64-lbl")) or (al_eq(op, sym("bytes")) or al_eq(op, sym("air-mark"))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+        )(head(ins))
+    )
+
+# Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
+# (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
+def xa_dws_a64_label(ir, cmod, fn_lbl):
+    d = xa_cmod_xcmdbg(cmod)
+    if ((not vecp(d)) or (not mapp(al_at(d, 2))) or (not pairp(ir))):
+        return ir
+    else:
+        fl = (fn_lbl if stringp(fn_lbl) else format_sexp(fn_lbl))
+        return cons(head(ir), xa_dws_a64_label_loop(tail(ir), al_at(d, 2), fl, None, 0, None))
+
+# Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
+def xa_dws_a64_label_loop(xs, dm, fl, cur, k, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        if al_truthy(xa_dws_a64_non_ins_p(ins)):
+            return xa_dws_a64_label_loop(tail(xs), dm, fl, cur, k, cons(ins, acc))
+        else:
+            hit = xa_dws_take_eq(dm.get(ins), ins, None)
+            src = (None if (hit is None) else head(hit))
+            dm1 = (dm if (hit is None) else map_put(dm, ins, tail(hit)))
+            if ((src is None) or al_eq(src, cur)):
+                return xa_dws_a64_label_loop(tail(xs), dm1, fl, cur, k, cons(ins, acc))
+            else:
+                return xa_dws_a64_label_loop(tail(xs), dm1, fl, src, al_wrap((k + 1)), cons(
+                    ins,
+                    cons(
+                        [sym("lbl"), xa_dw_join(["xdbg_", fl, "_", number_to_string(k), "_", number_to_string(src)])],
+                        acc
+                    )
+                ))
 
 # Parse `xdbg_<fn>_<k>_<src>`: `(k . src)`, or nil for any other label.
 def xa_dws_parse_label(l):

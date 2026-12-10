@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 52 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 57 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -333,6 +333,11 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -475,6 +480,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] AlVal xa_dws_bare_dot_p(auto s, auto q, auto n);
 [[nodiscard]] AlVal xa_dws_pad13(auto xs, auto i, auto info, auto acc);
 [[nodiscard]] AlVal xa_dws_x64_label_loop(auto xs, auto dm, auto fl, auto cur, auto k, auto acc);
+[[nodiscard]] AlVal xa_dws_a64_label_loop(auto xs, auto dm, auto fl, auto cur, auto k, auto acc);
 [[nodiscard]] AlVal xa_dws_last_us(auto s, auto i);
 [[nodiscard]] AlVal xa_dws_rows_of(auto as, auto m, auto acc);
 
@@ -1358,6 +1364,118 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return al_cons(al_head(res), al_cons(al_head(al_tail(insts)), xa_dws_merge(al_tail(res), al_tail(sp), nullptr)));
   } else {
     return res;
+  }
+}
+
+/// Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
+/// terminator when present, else the terminator's own position.
+[[nodiscard]] AlVal xa_dws_a64_ckpt_end(auto insts, auto n, auto term, auto st) {
+  const auto d = xa_cmod_xcmdbg(al_nth(int64_t{2}, st));
+  if (!al_is_vec(d)) {
+    return st;
+  } else {
+    const auto src = [&]() -> AlVal {
+      if ((n < xa_air_v_ninsts(insts)) &&
+        (!(al_is_null(xa_air_inst_src(xa_air_v_inst_at(insts, n)))))) {
+        return xa_air_inst_src(xa_air_v_inst_at(insts, n));
+      } else if ((!al_is_null(term)) && (!al_is_null(xa_air_term_src(term)))) {
+        return xa_air_term_src(term);
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_null(src)) {
+      return st;
+    } else {
+      return al_list(
+        al_nth(int64_t{0}, st),
+        al_nth(int64_t{1}, st),
+        xa_cmod_upd(
+          al_nth(int64_t{2}, st),
+          al_sym(":dbg"),
+          std::vector<AlVal>{
+            al_at_c<0>(d),
+            al_at_c<1>(d),
+            al_cons(al_list(al_nth(int64_t{0}, st), al_nth(int64_t{1}, st), src), al_at_c<2>(d)),
+          }
+        )
+      );
+    }
+  }
+}
+
+/// Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
+/// post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
+[[nodiscard]] AlVal xa_dws_a64_save_map(auto cmod, auto dm) {
+  const auto d = xa_cmod_xcmdbg(cmod);
+  if (!al_is_vec(d)) {
+    return cmod;
+  } else {
+    return xa_cmod_upd(cmod, al_sym(":dbg"), std::vector<AlVal>{al_at_c<0>(d), al_at_c<1>(d), dm});
+  }
+}
+
+/// True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction.
+[[nodiscard]] AlVal xa_dws_a64_non_ins_p(auto ins) {
+  return al_or(
+    (!al_is_pair(ins)),
+    [&]() -> AlVal {
+      return [&]() -> AlVal {
+        const auto op = al_head(ins);
+        return (al_eq(op, al_sym("lbl")) ||
+          al_eq(op, al_sym("align8")) ||
+          al_eq(op, al_sym("align16")) ||
+          al_eq(op, al_sym("align32")) ||
+          al_eq(op, al_sym("zeros")) ||
+          al_eq(op, al_sym("u64")) ||
+          al_eq(op, al_sym("u64-lbl")) ||
+          al_eq(op, al_sym("bytes")) ||
+          al_eq(op, al_sym("air-mark")));
+      }();
+    }
+  );
+}
+
+/// Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
+/// (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
+[[nodiscard]] AlVal xa_dws_a64_label(auto ir, auto cmod, auto fn_lbl) {
+  const auto d = xa_cmod_xcmdbg(cmod);
+  if ((!al_is_vec(d)) || (!al_is_map(al_at_c<2>(d))) || (!al_is_pair(ir))) {
+    return ir;
+  } else {
+    const auto fl = al_if(al_is_str(fn_lbl), [&]() { return fn_lbl; }, [&]() { return al_format_sexp(fn_lbl); });
+    return al_cons(al_head(ir), xa_dws_a64_label_loop(al_tail(ir), al_at_c<2>(d), fl, nullptr, int64_t{0}, nullptr));
+  }
+}
+
+/// Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
+[[nodiscard]] AlVal xa_dws_a64_label_loop(auto xs, auto dm, auto fl, auto cur, auto k, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    if (al_truthy(xa_dws_a64_non_ins_p(ins))) {
+      return xa_dws_a64_label_loop(al_tail(xs), dm, fl, cur, k, al_cons(ins, acc));
+    } else {
+      const auto hit = xa_dws_take_eq(al_get(dm, ins), ins, nullptr);
+      const auto src = al_if(al_is_null(hit), [&]() { return nullptr; }, [&]() { return al_head(hit); });
+      const auto dm1 = al_if(al_is_null(hit), [&]() { return dm; }, [&]() { return al_put(dm, ins, al_tail(hit)); });
+      if (al_is_null(src) || al_eq(src, cur)) {
+        return xa_dws_a64_label_loop(al_tail(xs), dm1, fl, cur, k, al_cons(ins, acc));
+      } else {
+        return xa_dws_a64_label_loop(
+          al_tail(xs),
+          dm1,
+          fl,
+          src,
+          al_fx_add(k, int64_t{1}),
+          al_cons(ins, al_cons(al_list(
+            al_sym("lbl"),
+            xa_dw_join(al_list("xdbg_", fl, "_", al_str(k), "_", al_str(src)))
+          ), acc))
+        );
+      }
+    }
   }
 }
 

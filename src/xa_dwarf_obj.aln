@@ -347,15 +347,18 @@
 (def xa-dw-patch-ehdr-n (h shoff shnum shstrndx)
   (xa-dw-join (list (substring h 0 40) (xa-dw-u64 shoff) (substring h 48 60) (xa-dw-u16 shnum) (xa-dw-u16 shstrndx))))
 
-;; Add DWARF debug info, CFI and source-named symbols to the x86-64 or AArch64 ELF object `b`. `dbg` is the source
-;; description of `xa-dwarf-elf-from-capture`.
+;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
+;; Dispatches automatically on the object magic bytes (`0xFEEDFACF` Mach-O 64 vs `0x7F "ELF"` ELF64); `dbg` is the
+;; source description of `xa-dwarf-elf-from-capture`.
 (def xa-dwarf-obj-add (b dbg) (!fs-ro !try)
-  (let* ((shoff (xa-dwo-rd b 40 8))
-         (hs (xa-dwo-shdrs b shoff 0 (xa-dwo-rd b 60 2) nil))
-         (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil)))
-    (if (not (xa-dwo-layout-ok-p b names))
-      (error "-g: debug info supports the x86-64 and AArch64 ELF objects of the Alien object writer only")
-      (xa-dwo-add-checked b hs dbg (fx= (xa-dwo-rd b 18 2) 183)))))
+  (if (and (fx>= (string-length b) 32) (fx= (xa-dwo-rd b 0 4) 4277009103))
+    (xa-dwarf-obj-macho-add b dbg nil)
+    (let* ((shoff (xa-dwo-rd b 40 8))
+           (hs (xa-dwo-shdrs b shoff 0 (xa-dwo-rd b 60 2) nil))
+           (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil)))
+      (if (not (xa-dwo-layout-ok-p b names))
+        (error "-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only")
+        (xa-dwo-add-checked b hs dbg (fx= (xa-dwo-rd b 18 2) 183))))))
 
 ;; `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object): function model, CFI, DWARF, symbol
 ;; table and the rewritten object.
@@ -383,8 +386,424 @@
         a64))))
 
 ;; ---------------------------------------------------------------------------
+;; Mach-O 64 (`MH_OBJECT` ARM64) DWARF 4 post-pass
+;; ---------------------------------------------------------------------------
+;; Appends the six Apple `__DWARF` sections (`__debug_abbrev`, `__debug_info`, `__debug_line`, `__debug_ranges`,
+;; `__debug_aranges`, `__debug_frame`, all with `S_ATTR_DEBUG` = 0x02000000) to the single `LC_SEGMENT_64` of an
+;; `MH_OBJECT` produced by `xa-obj-macho-emit`, leaving `__TEXT,__text`, `__DATA,__data`, existing relocations and
+;; symbol indices untouched, and placing zerofill `__DATA,__bss` last in `vmaddr` (matching `llvm-mc`). Uses
+;; section-relative `ARM64_RELOC_UNSIGNED` (type 0, length 3 = 8-byte, extern = 0, pcrel = 0, symbolnum = 1 for
+;; `__TEXT,__text`) with in-place `__text` offsets, and renames local `xfn_*` user function symbols to
+;; `_<source-name>` in place whenever that name does not collide with any existing symbol.
+
+;; True when `b` has the exact 4-command, 3-section ARM64 `MH_OBJECT` layout of `xa-obj-macho-emit`.
+(def xa-dwo-m-layout-ok-p (b)
+  (and (fx>= (string-length b) 480)
+       (fx= (xa-dwo-rd b 0 4) 4277009103)
+       (fx= (xa-dwo-rd b 4 4) 16777228)
+       (fx= (xa-dwo-rd b 12 4) 1)
+       (fx= (xa-dwo-rd b 16 4) 4)
+       (fx= (xa-dwo-rd b 20 4) 440)
+       (fx= (xa-dwo-rd b 32 4) 25)
+       (fx= (xa-dwo-rd b 36 4) 312)
+       (fx= (xa-dwo-rd b 96 4) 3)
+       (fx= (xa-dwo-rd b 344 4) 50)
+       (fx= (xa-dwo-rd b 368 4) 2)
+       (fx= (xa-dwo-rd b 392 4) 11)))
+
+;; Parse `n` `nlist_64` records starting at `off` in `b`, resolving names through `strtab`, into a list of
+;; `#(name n_type n_sect n_desc n_value)` records.
+(def xa-dwo-m-nlists (b off i n strtab acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((p (fx+ off (fx* i 16)))
+           (strx (xa-dwo-rd b p 4))
+           (nm (if (fx< strx (string-length strtab)) (xa-dwo-cstr-at strtab strx) "")))
+      (xa-dwo-m-nlists b off (fx+ i 1) n strtab
+        (cons (vec nm (char-code-at b (fx+ p 4)) (char-code-at b (fx+ p 5))
+                   (xa-dwo-rd b (fx+ p 6) 2) (xa-dwo-rd b (fx+ p 8) 8))
+              acc)))))
+
+;; Pack `r_word1` of a section-relative `ARM64_RELOC_UNSIGNED` (type 0, length 3 = 8-byte, extern = 0, pcrel = 0)
+;; targeting 1-based section ordinal `sect-ord` (1 = `__TEXT,__text`), matching `llvm-mc`.
+(def xa-dwo-m-rel1 (sect-ord)
+  (fxor (fxand sect-ord 16777215) 100663296))
+
+;; Build `lmap` (`offset -> label-list`), `fidn` (`fid -> source-name`) and `all-names` from ObjBundle `locals`/`globals`.
+(def xa-dwo-m-bundle-syms (defs data lmap fidn names)
+  (if (null defs)
+    (vec lmap fidn names)
+    (let* ((d (car defs))
+           (nm (xa-obj-sym-name d))
+           (sec (xa-obj-sym-sec d))
+           (off (xa-obj-sym-off d))
+           (lmap1 (if (and (eq sec 'text) (xa-dw-fn-label-p nm)) (put lmap off (cons nm (get lmap off))) lmap))
+           (fid (if (and (eq sec 'data) (xa-dw-prefix-p nm "xen_")) (xa-dw-digits nm 4) nil))
+           (fidn1 (if (and fid (fx< off (string-length data))) (put fidn fid (xa-dwo-cstr-at data off)) fidn)))
+      (xa-dwo-m-bundle-syms (cdr defs) data lmap1 fidn1 (cons nm names)))))
+
+;; Build fallback `lmap` from Mach-O `LC_SYMTAB` `__text` symbols when called without ObjBundle metadata.
+(def xa-dwo-m-symtab-lmap (syms m)
+  (if (null syms)
+    m
+    (let* ((s (car syms))
+           (nm0 (at s 0))
+           (nty (at s 1))
+           (nm (if (and (fx= (fxand nty 1) 1) (fx> (string-length nm0) 1) (fx= (char-code-at nm0 0) 95))
+                 (substring nm0 1 (string-length nm0))
+                 nm0)))
+      (xa-dwo-m-symtab-lmap (cdr syms)
+        (if (and (fx= (at s 2) 1) (fx= (fxand nty 14) 14) (xa-dw-fn-label-p nm))
+          (put m (at s 4) (cons nm (get m (at s 4))))
+          m)))))
+
+;; Mach-O subprogram DIEs from offset `pos`: `(bytes-list . relocs)` with section-relative `ARM64_RELOC_UNSIGNED`
+;; (`rel1`) and `__text`-relative `DW_AT_low_pc` in place (so `llvm-dwarfdump`, `dsymutil` and `objdump` agree).
+(def xa-dwo-m-dies (fs pos rel1 parts rel)
+  (if (null fs)
+    (cons (reverse parts) rel)
+    (let* ((f (car fs))
+           (die (xa-dw-subprogram-die f))
+           (lp (fx+ (fx+ 2 (string-length (at f 2)))
+                    (if (fx> (at f 5) 0) (fx+ (string-length (xa-dw-uleb (at f 4))) (string-length (xa-dw-uleb (at f 5)))) 0))))
+      (xa-dwo-m-dies (cdr fs) (fx+ pos (string-length die)) rel1 (cons die parts)
+        (cons (cons (fx+ pos lp) rel1) rel)))))
+
+;; One Mach-O compile unit at `__debug_info` offset `base`: `(bytes . relocs)`. Cross-section offsets are in-place;
+;; CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges`).
+(def xa-dwo-m-cu-info (fs name comp-dir ranges-off line-off base rel1)
+  (let* ((cu (xa-dw-join (list (xa-dw-u8 1) (xa-dw-cstr (xa-dw-producer)) (xa-dw-u16 (xa-dw-lang)) (xa-dw-cstr name)
+                               (xa-dw-cstr comp-dir) (xa-dw-u64 0) (xa-dw-u32 ranges-off) (xa-dw-u32 line-off))))
+         (dies (xa-dwo-m-dies fs (fx+ (fx+ base 11) (string-length cu)) rel1 nil nil))
+         (body (xa-dw-join (cons cu (append (car dies) (list (xa-dw-u8 0))))))
+         (hdr (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 8)))))
+    (cons (xa-dw-join (list (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body)) (cdr dies))))
+
+;; Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and in-place `__text` offsets.
+(def xa-dwo-m-line-rows (fs st pos rel1 acc rel)
+  (cond
+    ((and (null fs) (null st)) (cons acc rel))
+    ((or (null fs) (fx= (at (car fs) 5) 0) (and (pairp st) (not (fx= (nth 3 st) (at (car fs) 0)))))
+     (if (null st)
+       (xa-dwo-m-line-rows (cdr fs) nil pos rel1 acc rel)
+       (let ((c (xa-dw-line-close st)))
+         (xa-dwo-m-line-rows fs nil (fx+ pos (string-length c)) rel1 (cons c acc) rel))))
+    (t
+     (let* ((f (car fs))
+            (row (xa-dw-line-row f st)))
+       (xa-dwo-m-line-rows (cdr fs) (list (at f 0) (at f 4) (at f 5) (at f 1)) (fx+ pos (string-length row))
+         rel1 (cons row acc)
+         (if (null st) (cons (cons (fx+ pos 3) rel1) rel) rel))))))
+
+;; One Mach-O line program at `__debug_line` offset `base`: `(bytes . relocs)`.
+(def xa-dwo-m-line (fs paths base rel1)
+  (let* ((fixed (xa-dwc-bytes (reverse (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0))))
+         (hrest (string-append fixed (xa-dw-line-files paths nil)))
+         (rows (xa-dwo-m-line-rows fs nil (fx+ (fx+ base 10) (string-length hrest)) rel1 nil nil))
+         (prog (xa-dw-join (reverse (car rows))))
+         (after-len (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 (string-length hrest)) hrest prog))))
+    (cons (string-append (xa-dw-u32 (string-length after-len)) after-len) (cdr rows))))
+
+;; One Mach-O `__debug_ranges` list from offset `pos`: `(bytes . relocs)`, with `ARM64_RELOC_UNSIGNED` on every entry.
+(def xa-dwo-m-ranges (runs pos rel1 acc rel)
+  (if (null runs)
+    (cons (xa-dw-join (reverse (cons (xa-dw-u64 0) (cons (xa-dw-u64 0) acc)))) rel)
+    (let ((r (car runs)))
+      (xa-dwo-m-ranges (cdr runs) (fx+ pos 16) rel1
+        (cons (xa-dw-u64 (cdr r)) (cons (xa-dw-u64 (car r)) acc))
+        (cons (cons (fx+ pos 8) rel1) (cons (cons pos rel1) rel))))))
+
+;; One Mach-O `__debug_aranges` set at offset `base` for CU at `cu-off`: `(bytes . relocs)`.
+(def xa-dwo-m-aranges (runs cu-off base rel1)
+  (let* ((tr (xa-dwo-m-aranges-tuples runs (fx+ base 16) rel1 nil nil))
+         (body (xa-dw-join (list (xa-dw-u16 2) (xa-dw-u32 cu-off) (xa-dw-u8 8) (xa-dw-u8 0) (xa-dw-u32 0) (car tr)
+                                 (xa-dw-u64 0) (xa-dw-u64 0)))))
+    (cons (string-append (xa-dw-u32 (string-length body)) body) (cdr tr))))
+
+;; Mach-O aranges `(addr, len)` tuple bytes and `ARM64_RELOC_UNSIGNED` relocations from offset `pos`.
+(def xa-dwo-m-aranges-tuples (runs pos rel1 acc rel)
+  (if (null runs)
+    (cons (xa-dw-join (reverse acc)) rel)
+    (let ((r (car runs)))
+      (xa-dwo-m-aranges-tuples (cdr runs) (fx+ pos 16) rel1
+        (cons (string-append (xa-dw-u64 (car r)) (xa-dw-u64 (fx- (cdr r) (car r)))) acc)
+        (cons (cons pos rel1) rel)))))
+
+;; Collect Mach-O `ARM64_RELOC_UNSIGNED` relocation pairs for FDE initial locations (addresses already in place).
+(def xa-dwo-m-frame-rels (locs rel1 acc)
+  (if (null locs) acc (xa-dwo-m-frame-rels (cdr locs) rel1 (cons (cons (car (car locs)) rel1) acc))))
+
+;; Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
+;; `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel)`.
+(def xa-dwo-m-debug-sections (ufs usrcs rfs rsrcs comp-dir rt-comp-dir rel1)
+  (let* ((l1 (xa-dwo-m-line ufs usrcs 0 rel1))
+         (l1b (xa-dwo-bytes l1))
+         (l2 (xa-dwo-m-line rfs rsrcs (string-length l1b) rel1))
+         (u-runs (xa-dw-runs ufs 0 nil nil))
+         (r-runs (xa-dw-runs rfs 0 nil nil))
+         (rg1 (xa-dwo-m-ranges u-runs 0 rel1 nil nil))
+         (rg1b (xa-dwo-bytes rg1))
+         (rg2 (xa-dwo-m-ranges r-runs (string-length rg1b) rel1 nil nil))
+         (i1 (xa-dwo-m-cu-info ufs (if (null usrcs) "<unknown>" (car usrcs)) comp-dir 0 0 0 rel1))
+         (i1b (xa-dwo-bytes i1))
+         (i2 (xa-dwo-m-cu-info rfs "<alien-runtime>" rt-comp-dir (string-length rg1b) (string-length l1b)
+               (string-length i1b) rel1))
+         (a1 (xa-dwo-m-aranges u-runs 0 0 rel1))
+         (a1b (xa-dwo-bytes a1))
+         (a2 (xa-dwo-m-aranges r-runs (string-length i1b) (string-length a1b) rel1)))
+    (vec (string-append i1b (xa-dwo-bytes i2)) (append (cdr i1) (cdr i2))
+         (string-append l1b (xa-dwo-bytes l2)) (append (cdr l1) (cdr l2))
+         (string-append rg1b (xa-dwo-bytes rg2)) (append (cdr rg1) (cdr rg2))
+         (string-append a1b (xa-dwo-bytes a2)) (append (cdr a1) (cdr a2)))))
+
+;; Collect the set of all existing symbol names in parsed `syms` to prevent rename collisions.
+(def xa-dwo-m-sym-name-set (syms m)
+  (if (null syms) m (xa-dwo-m-sym-name-set (cdr syms) (put m (at (car syms) 0) t))))
+
+;; Map local symbol index -> `"_<source-name>"` for local `xfn_*` user functions, skipping any candidate name that
+;; collides with an existing symbol (such as `_main`, `export-c` globals, libc undefs, or an earlier rename).
+(def xa-dwo-m-rename-map (locals syms n-anc i recs used m)
+  (if (or (null locals) (null syms))
+    m
+    (let* ((d (car locals))
+           (s (car syms))
+           (nm (xa-obj-sym-name d))
+           (off (xa-obj-sym-off d))
+           (f (if (and (eq (xa-obj-sym-sec d) 'text) (fx= (at s 2) 1) (fx= (at s 4) off) (xa-dw-prefix-p nm "xfn"))
+                (get recs off)
+                nil))
+           (cand (if (and f (eq (at f 3) t)) (string-append "_" (at f 2)) nil))
+           (ok (and (not (null cand)) (not (has used cand)))))
+      (xa-dwo-m-rename-map (cdr locals) (cdr syms) n-anc (fx+ i 1) recs
+        (if ok (put used cand t) used)
+        (if ok (put m (fx+ n-anc i) cand) m)))))
+
+;; Shift `n_value` of every defined `__DATA,__bss` (`n_sect == 3`, `N_SECT`, non-STAB) symbol by `delta`.
+(def xa-dwo-m-shift-bss-syms (sym-list delta acc)
+  (cond
+    ((fx= delta 0) sym-list)
+    ((null sym-list) (reverse acc))
+    (t
+     (let* ((s (car sym-list))
+            (nty (nth 1 s))
+            (nsec (nth 2 s))
+            (in-bss (and (fx= (fxand nty 224) 0) (fx= (fxand nty 14) 14) (fx= nsec 3))))
+       (xa-dwo-m-shift-bss-syms (cdr sym-list) delta
+         (cons (if in-bss (list (nth 0 s) nty nsec (nth 3 s) (fx+ (nth 4 s) delta)) s) acc))))))
+
+;; Drop the first `k` elements of list `xs`.
+(def xa-dwo-m-drop (xs k)
+  (if (or (fx<= k 0) (null xs)) xs (xa-dwo-m-drop (cdr xs) (fx- k 1))))
+
+;; Convert parsed `#(name n_type n_sect n_desc n_value)` records to `(name n_type n_sect n_desc n_value)` for
+;; `xa-macho-build-strtab`, applying local symbol renames from `rmap` without changing any index.
+(def xa-dwo-m-syms-to-list (syms i rmap acc)
+  (if (null syms)
+    (reverse acc)
+    (let* ((s (car syms))
+           (rn (get rmap i))
+           (nm (if (null rn) (at s 0) rn)))
+      (xa-dwo-m-syms-to-list (cdr syms) (fx+ i 1) rmap
+        (cons (list nm (at s 1) (at s 2) (at s 3) (at s 4)) acc)))))
+
+;; Sort and serialize a Mach-O relocation list `(r_address . r_word1)` into `(count . flat-bytes)`.
+(def xa-dwo-m-enc-rel (rels)
+  (let ((sorted (xa-macho-sort-relocs-desc rels)))
+    (cons (xa-list-len sorted) (xa-macho-relocs-str-loop sorted nil 0 nil))))
+
+;; Emit the 960-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 9 sections, `LC_BUILD_VERSION`,
+;; `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad).
+(def xa-dwo-m-header (mh-flags lc-bver lc-dysym vmsize filesize sects sym-off nsyms str-off str-sz)
+  (let* ((a0 (->> nil
+               (xa-macho-push-u32 4277009103)
+               (xa-macho-push-u32 16777228)
+               (xa-macho-push-u32 0)
+               (xa-macho-push-u32 1)
+               (xa-macho-push-u32 4)
+               (xa-macho-push-u32 920)
+               (xa-macho-push-u32 mh-flags)
+               (xa-macho-push-u32 0)))
+         (a1 (->> a0
+               (xa-macho-push-u32 25)
+               (xa-macho-push-u32 792)
+               (xa-macho-push-fixed-str "" 16)
+               (xa-macho-push-u64 0)
+               (xa-macho-push-u64 vmsize)
+               (xa-macho-push-u64 960)
+               (xa-macho-push-u64 filesize)
+               (xa-macho-push-u32 7)
+               (xa-macho-push-u32 7)
+               (xa-macho-push-u32 9)
+               (xa-macho-push-u32 0)))
+         (a2 (xa-dwo-m-push-sects sects a1))
+         (head (xa-macho-blist-str-loop (reverse a2) nil 0 nil))
+         (symcmd (xa-macho-blist-str-loop
+                   (reverse (->> nil
+                              (xa-macho-push-u32 2)
+                              (xa-macho-push-u32 24)
+                              (xa-macho-push-u32 sym-off)
+                              (xa-macho-push-u32 nsyms)
+                              (xa-macho-push-u32 str-off)
+                              (xa-macho-push-u32 str-sz)))
+                   nil 0 nil)))
+    (bytes-concat (list head lc-bver symcmd lc-dysym (xa-dw-zeros 8)))))
+
+;; Push a list of 9 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
+(def xa-dwo-m-push-sects (sects acc)
+  (if (null sects)
+    acc
+    (let ((s (car sects)))
+      (xa-dwo-m-push-sects (cdr sects)
+        (xa-macho-push-sect64 (at s 0) (at s 1) (at s 2) (at s 3) (at s 4) (at s 5) (at s 6) (at s 7) (at s 8) acc)))))
+
+;; Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 6 `__DWARF` sections, relocations,
+;; renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr bss-sz text-pad
+;; data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 6 DWARF blobs + 5 encoded reloc pairs.
+(def xa-dwo-m-assemble (orig dw sym-list)
+  (let* ((text (at orig 3))
+         (data (at orig 4))
+         (text-sz (string-length text))
+         (data-sz (string-length data))
+         (data-addr (at orig 8))
+         (text-pad (at orig 7))
+         (data-off (fx+ 960 data-addr))
+         (bss-addr (at orig 5))
+         (bss-sz (at orig 6))
+         (ab (at dw 0))
+         (inf (at dw 1))
+         (ln (at dw 2))
+         (rg (at dw 3))
+         (ar (at dw 4))
+         (fr (at dw 5))
+         (after-data (fx+ data-off data-sz))
+         (d0-off (xa-macho-align-up after-data 8))
+         (d0-pad (fx- d0-off after-data))
+         (d0-addr (fx- d0-off 960))
+         (ab-off d0-off) (ab-addr d0-addr)
+         (in-off (fx+ ab-off (string-length ab))) (in-addr (fx+ ab-addr (string-length ab)))
+         (ln-off (fx+ in-off (string-length inf))) (ln-addr (fx+ in-addr (string-length inf)))
+         (rg-off (fx+ ln-off (string-length ln))) (rg-addr (fx+ ln-addr (string-length ln)))
+         (ar-off (fx+ rg-off (string-length rg))) (ar-addr (fx+ rg-addr (string-length rg)))
+         (ar-end-off (fx+ ar-off (string-length ar))) (ar-end-addr (fx+ ar-addr (string-length ar)))
+         (fr-off (xa-macho-align-up ar-end-off 8))
+         (fr-pad (fx- fr-off ar-end-off))
+         (fr-addr (xa-macho-align-up ar-end-addr 8))
+         (fr-end-off (fx+ fr-off (string-length fr)))
+         (new-bss-addr (xa-macho-align-up (fx+ fr-addr (string-length fr)) 16))
+         (vmsize (fx+ new-bss-addr bss-sz))
+         (filesize (fx- fr-end-off 960))
+         (rel0 (xa-macho-align-up fr-end-off 8))
+         (rel0-pad (fx- rel0 fr-end-off))
+         (tn (at orig 9)) (tb (at orig 10))
+         (dn (at orig 11)) (db (at orig 12))
+         (in-r (at dw 6)) (ln-r (at dw 7)) (rg-r (at dw 8)) (ar-r (at dw 9)) (fr-r (at dw 10))
+         (trel-off (if (fx> tn 0) rel0 0))
+         (p1 (fx+ rel0 (string-length tb)))
+         (drel-off (if (fx> dn 0) p1 0))
+         (p2 (fx+ p1 (string-length db)))
+         (irel-off (if (fx> (car in-r) 0) p2 0))
+         (p3 (fx+ p2 (string-length (cdr in-r))))
+         (lrel-off (if (fx> (car ln-r) 0) p3 0))
+         (p4 (fx+ p3 (string-length (cdr ln-r))))
+         (rgrel-off (if (fx> (car rg-r) 0) p4 0))
+         (p5 (fx+ p4 (string-length (cdr rg-r))))
+         (arel-off (if (fx> (car ar-r) 0) p5 0))
+         (p6 (fx+ p5 (string-length (cdr ar-r))))
+         (frel-off (if (fx> (car fr-r) 0) p6 0))
+         (p7 (fx+ p6 (string-length (cdr fr-r))))
+         (sym-off (xa-macho-align-up p7 8))
+         (sym-pad (fx- sym-off p7))
+         (sym-list2 (xa-dwo-m-shift-bss-syms sym-list (fx- new-bss-addr bss-addr) nil))
+         (nsyms (xa-list-len sym-list2))
+         (str-off (fx+ sym-off (fx* nsyms 16)))
+         (st-res (xa-macho-build-strtab sym-list2 1 (list (bytes-byte 0)) nil))
+         (sects (list (vec "__text" "__TEXT" 0 text-sz 960 4 trel-off tn 2147484672)
+                      (vec "__data" "__DATA" data-addr data-sz data-off 4 drel-off dn 0)
+                      (vec "__bss" "__DATA" new-bss-addr bss-sz 0 4 0 0 1)
+                      (vec "__debug_abbrev" "__DWARF" ab-addr (string-length ab) ab-off 0 0 0 33554432)
+                      (vec "__debug_info" "__DWARF" in-addr (string-length inf) in-off 0 irel-off (car in-r) 33554432)
+                      (vec "__debug_line" "__DWARF" ln-addr (string-length ln) ln-off 0 lrel-off (car ln-r) 33554432)
+                      (vec "__debug_ranges" "__DWARF" rg-addr (string-length rg) rg-off 0 rgrel-off (car rg-r) 33554432)
+                      (vec "__debug_aranges" "__DWARF" ar-addr (string-length ar) ar-off 0 arel-off (car ar-r) 33554432)
+                      (vec "__debug_frame" "__DWARF" fr-addr (string-length fr) fr-off 3 frel-off (car fr-r) 33554432)))
+         (hdr (xa-dwo-m-header (at orig 0) (at orig 1) (at orig 2) vmsize filesize sects sym-off nsyms str-off (nth 0 st-res))))
+    (bytes-concat
+      (list hdr text (xa-dw-zeros text-pad) data (xa-dw-zeros d0-pad)
+            ab inf ln rg ar (xa-dw-zeros fr-pad) fr (xa-dw-zeros rel0-pad)
+            tb db (cdr in-r) (cdr ln-r) (cdr rg-r) (cdr ar-r) (cdr fr-r)
+            (xa-dw-zeros sym-pad) (xa-macho-nlists-str-loop (nth 2 st-res) nil 0 nil) (nth 1 st-res)))))
+
+;; Add Apple `__DWARF` 4 sections, AArch64 CFI (including callee-saved x19..x28) and `ARM64_RELOC_UNSIGNED`
+;; relocations to the Mach-O 64 `MH_OBJECT` byte string `b`. `sym-info` is `(locals . globals)` from the ObjBundle
+;; (enabling source-named DIEs, lines and local `xfn_*` symbol renaming) or nil for standalone Mach-O `.o` post-pass.
+(def xa-dwarf-obj-macho-add (b dbg sym-info) (!fs-ro !try)
+  (if (not (xa-dwo-m-layout-ok-p b))
+    (error "-g: debug info supports the ARM64 Mach-O 64 objects of the Alien object writer only")
+    (let* ((text-sz (xa-dwo-rd b 144 8))
+           (text-off (xa-dwo-rd b 152 4))
+           (trel-off (xa-dwo-rd b 160 4))
+           (n-trel (xa-dwo-rd b 164 4))
+           (data-addr (xa-dwo-rd b 216 8))
+           (data-sz (xa-dwo-rd b 224 8))
+           (data-off (xa-dwo-rd b 232 4))
+           (drel-off (xa-dwo-rd b 240 4))
+           (n-drel (xa-dwo-rd b 244 4))
+           (bss-addr (xa-dwo-rd b 296 8))
+           (bss-sz (xa-dwo-rd b 304 8))
+           (sym-off (xa-dwo-rd b 376 4))
+           (nsyms (xa-dwo-rd b 380 4))
+           (str-off (xa-dwo-rd b 384 4))
+           (str-sz (xa-dwo-rd b 388 4))
+           (n-loc (xa-dwo-rd b 404 4))
+           (text (substring b text-off (fx+ text-off text-sz)))
+           (data (substring b data-off (fx+ data-off data-sz)))
+           (strtab (substring b str-off (fx+ str-off str-sz)))
+           (syms (xa-dwo-m-nlists b sym-off 0 nsyms strtab nil))
+           (rel1 (xa-dwo-m-rel1 1))
+           (bs (if (pairp sym-info)
+                 (xa-dwo-m-bundle-syms (append (car sym-info) (cdr sym-info)) data (map) (map) nil)
+                 (vec (xa-dwo-m-symtab-lmap syms (map)) (map) nil)))
+           (lmap (at bs 0))
+           (usrcs (nth 1 dbg))
+           (rsrcs (nth 2 dbg))
+           (sc (xa-dw-scan-sources usrcs))
+           (ctx (vec lmap (at bs 1) (xa-dw-lam-owners (at bs 2) (map)) (at sc 0) (at sc 1)
+                     (xa-dw-scan-rt-sources rsrcs 1 (map) t) (fx+ (length rsrcs) 1)))
+           (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) text-sz ctx nil) (at sc 2)))
+           (fr0 (xa-dwc-debug-frame text 0 (xa-dw-cfi-funcs fs 0 nil) t))
+           (frels (xa-dwo-m-frame-rels (at fr0 3) rel1 nil))
+           (disp (xa-dw-display dbg))
+           (dw0 (xa-dwo-m-debug-sections (xa-dw-filter-user fs t nil) (at disp 1) (xa-dw-filter-user fs nil nil)
+                  (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2) rel1))
+           (n-anc (if (pairp sym-info) (fx- n-loc (xa-list-len (car sym-info))) -1))
+           (rmap (if (and (pairp sym-info) (fx>= n-anc 0))
+                   (xa-dwo-m-rename-map (car sym-info) (xa-dwo-m-drop syms n-anc) n-anc 0 (xa-dwo-rec-map fs (map))
+                     (xa-dwo-m-sym-name-set syms (map)) (map))
+                   (map)))
+           (sym-list (xa-dwo-m-syms-to-list syms 0 rmap nil))
+           (orig (vec (xa-dwo-rd b 24 4) (substring b 344 368) (substring b 392 472) text data bss-addr bss-sz
+                      (fx- data-addr text-sz) data-addr n-trel
+                      (if (fx> n-trel 0) (substring b trel-off (fx+ trel-off (fx* n-trel 8))) "")
+                      n-drel (if (fx> n-drel 0) (substring b drel-off (fx+ drel-off (fx* n-drel 8))) "")))
+           (dw (vec (xa-dw-abbrev) (at dw0 0) (at dw0 2) (at dw0 4) (at dw0 6) (at fr0 0)
+                    (xa-dwo-m-enc-rel (at dw0 1)) (xa-dwo-m-enc-rel (at dw0 3)) (xa-dwo-m-enc-rel (at dw0 5))
+                    (xa-dwo-m-enc-rel (at dw0 7)) (xa-dwo-m-enc-rel frels))))
+      (xa-dwo-m-assemble orig dw sym-list))))
+
+;; ---------------------------------------------------------------------------
 ;; `xa-compile-air-obj-cli` hooks
 ;; ---------------------------------------------------------------------------
+
+;; Build the `-g` source description list from parsed `xa-compile-air-obj-cli` options, or nil when `-g` is off.
+(def xa-dwarf-obj-cli-dbg (opts)
+  (if (null (get opts "debug-comp-dir"))
+    nil
+    (list (get opts "debug-comp-dir") (reverse (get opts "debug-src")) (reverse (get opts "debug-rt"))
+          (reverse (get opts "debug-map")) (get opts "debug-rt-root"))))
+
+;; True for an Apple Mach-O 64 target triple supported by `-g`.
+(def xa-dwo-apple-target-p (tgt)
+  (or (equal tgt "aarch64-apple-darwin") (equal tgt "aarch64-apple-ios") (equal tgt "aarch64-apple-ios-sim")))
 
 ;; Options of `xa-compile-air-obj-cli` beyond its own table: the `-g` source description (`--debug-comp-dir <dir>`,
 ;; repeated `--debug-src <path>`, `--debug-rt <path>` and `--debug-map OLD=NEW`, and `--debug-rt-root <dir>`);
@@ -405,15 +824,18 @@
                                        (get opts "debug-map")))))))
     (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))
 
+;; Rewrite object file `path` in place with DWARF debug info using `xa-dwarf-obj-add` (auto-detecting ELF64 or
+;; Mach-O 64 by magic bytes). Returns 0.
+(def xa-dwarf-obj-add-file (path dbg) (!fs !try)
+  (progn (write-file path (xa-dwarf-obj-add (read-file path) dbg)) 0))
+
 ;; After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
-;; info (x86-64 and AArch64 Linux targets only). Returns the CLI exit status 0.
+;; info (x86-64/AArch64 Linux ELF and Apple Silicon Mach-O 64; Apple objects are already enriched in `xa-obj-finish-a64`).
 (def xa-dwarf-obj-cli-post (opts out-obj) (!fs !try)
-  (cond
-    ((null (get opts "debug-comp-dir")) 0)
-    ((not (or (equal (get opts "target") "x86-64-linux") (equal (get opts "target") "aarch64-linux")))
-     (error (cat "-g: debug info is not supported for --target " (str (get opts "target")) " yet")))
-    (t
-     (let ((obj (xa-dwarf-obj-add (read-file out-obj)
-                  (list (get opts "debug-comp-dir") (reverse (get opts "debug-src")) (reverse (get opts "debug-rt"))
-                        (reverse (get opts "debug-map")) (get opts "debug-rt-root")))))
-       (progn (write-file out-obj obj) 0)))))
+  (let ((tgt (get opts "target")))
+    (cond
+      ((null (get opts "debug-comp-dir")) 0)
+      ((xa-dwo-apple-target-p tgt) 0)
+      ((not (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
+       (error (cat "-g: debug info is not supported for --target " (str tgt) " yet")))
+      (t (xa-dwarf-obj-add-file out-obj (xa-dwarf-obj-cli-dbg opts))))))

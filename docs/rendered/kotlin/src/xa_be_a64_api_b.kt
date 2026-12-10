@@ -1924,13 +1924,13 @@ fun xaBeA64EmitFnBodyEx(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, fr:
         fnLblMap, dataMap, locMap, vmap, fr, raRes, blkLblMap, bmap, useCntM,
         bjoinM, splanM, jres.first, epiInfo, cmod1, noTcP, evP
     )
-    val st0 = listOf(null, null, epiR.second)
+    val st0 = listOf(null, null, xaDwsX64Reset(epiR.second))
     val st1 = xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0)
     val st2 = xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1)
     val st3 = xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2)
     val cold = reverse(nth(1L, st3))
     val irList = xaRevPrepend(nth(0L, st3), if (evP != null) Pair(listOf("air-mark", "cold"), cold) else cold)
-    return Pair(irList, nth(2L, st3))
+    return Pair(irList, xaDwsA64SaveMap(nth(2L, st3), xaDwsX64Map(st3)))
 }
 
 // Emit one function's lowered AArch64 IR using default switch and bool-join settings.
@@ -4040,8 +4040,8 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
             return xaAirOk(
                 xaBeA64EvPayload(
                     evP,
-                    irList,
-                    newCmod,
+                    if (evP != null) irList else xaDwsA64Label(irList, em.second, xaBeA64FnLbl(fname, fnLblMap)),
+                    xaDwsX64Reset(newCmod),
                     listOf(nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)),
                     listOf(
                         airLFn,

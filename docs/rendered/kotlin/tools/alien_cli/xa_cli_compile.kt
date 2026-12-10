@@ -269,8 +269,9 @@ fun xacAirDbgArgs(opts: XacOpts, spec: String): String {
     return sub(full, 0L, full.length - 1L) + " " + spec + ")"
 }
 
-// Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
-// was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+// Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects and Apple Silicon Mach-O
+// `--out-obj` / `--link-staticlib`), or nil when it can or was not given. A `--debug-prefix-map` needs `-g` and the
+// form OLD=NEW with a non-empty OLD.
 fun xacDebugInfoErr(opts: XacOpts): Any? {
     val badMap = xacDebugBadMap(opts["debug-prefix-map-rev"])
     when {
@@ -283,8 +284,26 @@ fun xacDebugInfoErr(opts: XacOpts): Any? {
         opts["debug-info"] == null -> {
             return null
         }
-        (xacNonX64TargetP(opts) != null && !(xacA64TargetP(opts) != null)) -> {
-            return "-g is not supported for --target " + opts["target"] + " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)"
+        (xacNonX64TargetP(opts) != null &&
+            !(xacA64TargetP(opts) != null) &&
+            !(xacAppleTargetP(opts) != null)) -> {
+            return "-g is not supported for --target " + opts["target"] + " yet (x86-64/AArch64 Linux and Apple Silicon Mach-O only, see docs/DEBUG-INFO.md)"
+        }
+        (xacAppleTargetP(opts) != null &&
+            (opts["link-exe"] != null || opts["link-shared"] != null || opts["darwin-tmp-link"] != null)) -> {
+            return "-g is not supported with " + run {
+                when {
+                    opts["link-shared"] != null -> {
+                        "--link-shared"
+                    }
+                    opts["link-exe"] != null -> {
+                        "--link-exe"
+                    }
+                    else -> {
+                        "temporary linking"
+                    }
+                }
+            } + " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)"
         }
         (opts["xao-cache"] != null || opts["auto-xao"] != null) -> {
             return "-g is not supported with --xao-cache or --auto-xao yet"

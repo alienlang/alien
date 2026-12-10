@@ -3827,6 +3827,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p3-dwarf-a64-macho (-g)",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p3dwarf",
+        xrt_aln_script(repo, "tests/compiler/p3_dwarf_a64_macho_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "alien-s-selftest",
       "",
       std::vector<AlVal>{

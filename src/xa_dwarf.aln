@@ -1163,7 +1163,7 @@
          (disp (xa-dw-display dbg))
          (ufs (xa-dw-filter-user fs t nil))
          (dw (xa-dw-debug-sections ufs (xa-dws-label-rows tbl lo hi)
-               (if a64 nil (xa-dwl-cu-params ufs funs (if (fx> (vec-len cap) 3) (at cap 3) nil) img 4194304 (map) 0 nil))
+               (xa-dwl-cu-params ufs funs (if (fx> (vec-len cap) 3) (at cap 3) nil) img 4194304 (map) 0 nil a64)
                (at disp 1)
                (xa-dw-filter-user fs nil nil)
                (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2)))

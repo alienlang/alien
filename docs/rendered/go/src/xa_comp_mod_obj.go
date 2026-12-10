@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 189 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2610,6 +2610,7 @@ func xaObjA64BuildBundle(ir any, libP any, libPfx any, minos any, sdk any, exts 
 }
 
 // Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+// !caps: (!fs-ro !try)
 func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any, nurseryBytes any, checkP any) any {
 	bundle := xaObjA64BuildBundle(
 		xaObjA64BuildIr(
@@ -2635,7 +2636,14 @@ func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		tgtDesc,
 	)
 	if alTruthy(xaTgtAppleP(tgtDesc)) {
-		return xaObjMachoEmit(bundle)
+		pb := xaObjPruneBssBundle(bundle)
+		obj := xaObjMachoEmit(pb)
+		dbg := nth(8, tgtDesc)
+		if (dbg == nil) {
+			return obj
+		} else {
+			return xaDwarfObjMachoAdd(obj, dbg, alCons(xaObjBLocals(pb), xaObjBGlobals(pb)))
+		}
 	} else {
 		return xaObjElfEmit(bundle)
 	}
@@ -3077,6 +3085,7 @@ func xaObjWasmNosimdCheckCli() any {
 }
 
 // Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+// !caps: (!fs-ro !try)
 func xaObjFinishIsa(prep any, td any, libP any, pfx any, minos any, sdk any, nurseryBytes any, checkP any, shk any) any {
 	isa := xaTgtIsa(td)
 	if alEqual(isa, "x86-64") {
@@ -3533,7 +3542,16 @@ func xaCompileAirObjCli() any {
 			return true
 		}
 	}()
-	td := func() any { if (wo == nil) { return td0 }; return xaAppendFast(td0, []any{wo}) }()
+	adbg := func() any { if (alTruthy(xaTgtAppleP(td0)) && (!(alGet(opts, "debug-comp-dir") == nil))) { return xaDwarfObjCliDbg(opts) }; return nil }()
+	td := func() any {
+		if (!(wo == nil)) {
+			return xaAppendFast(td0, []any{wo})
+		} else if (!(adbg == nil)) {
+			return xaAppendFast(td0, []any{adbg})
+		} else {
+			return td0
+		}
+	}()
 	libP := (!(alGet(opts, "lib") == nil))
 	libPfx := alGet(opts, "lib-prefix")
 	hdr := alGet(opts, "emit-header")

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 189 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 189 fns, 0 structs | 18 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2051,10 +2051,17 @@ def xa_obj_a64_build_bundle(ir, lib_p, lib_pfx, minos, sdk, exts, tgt_desc):
     return bundle
 
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
+# !caps: (!fs-ro !try)
 def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc, nursery_bytes, check_p):
     bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p), lib_p, lib_pfx, minos, sdk, exts, tgt_desc)
     if al_truthy(xa_tgt_apple_p(tgt_desc)):
-        return xa_obj_macho_emit(bundle)
+        pb = xa_obj_prune_bss_bundle(bundle)
+        obj = xa_obj_macho_emit(pb)
+        dbg = nth(8, tgt_desc)
+        if (dbg is None):
+            return obj
+        else:
+            return xa_dwarf_obj_macho_add(obj, dbg, cons(xa_obj_b_locals(pb), xa_obj_b_globals(pb)))
     else:
         return xa_obj_elf_emit(bundle)
 
@@ -2407,6 +2414,7 @@ def xa_obj_wasm_nosimd_check_cli():
     return 0
 
 # Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
+# !caps: (!fs-ro !try)
 def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, shk):
     isa = xa_tgt_isa(td)
     if al_equal(isa, "x86-64"):
@@ -2710,7 +2718,12 @@ def xa_compile_air_obj_cli():
         if ((not (wo is None)) and numberp(wo.get("min-pages")))
         else True
     )
-    td = (td0 if (wo is None) else xa_append_fast(td0, [wo]))
+    adbg = (
+        xa_dwarf_obj_cli_dbg(opts)
+        if (al_truthy(xa_tgt_apple_p(td0)) and (not (opts.get("debug-comp-dir") is None)))
+        else None
+    )
+    td = (xa_append_fast(td0, [wo]) if (not (wo is None)) else (xa_append_fast(td0, [adbg]) if (not (adbg is None)) else td0))
     lib_p = al_bool((not (opts.get("lib") is None)))
     lib_pfx = opts.get("lib-prefix")
     hdr = opts.get("emit-header")

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 52 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 57 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -963,6 +963,110 @@ func xaDwsPeep(insts any, o2 any) any {
 		return alCons(alHead(res), alCons(alHead(alTail(insts)), xaDwsMerge(alTail(res), alTail(sp), nil)))
 	} else {
 		return res
+	}
+}
+
+// Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
+// terminator when present, else the terminator's own position.
+func xaDwsA64CkptEnd(insts any, n any, term any, st any) any {
+	d := xaCmodXcmdbg(nth(2, st))
+	if (!vecp(d)) {
+		return st
+	} else {
+		src := func() any {
+			if ((n < xaAirVNinsts(insts)) && (!(xaAirInstSrc(xaAirVInstAt(insts, n)) == nil))) {
+				return xaAirInstSrc(xaAirVInstAt(insts, n))
+			} else if ((!(term == nil)) && (!(xaAirTermSrc(term) == nil))) {
+				return xaAirTermSrc(term)
+			} else {
+				return nil
+			}
+		}()
+		if (src == nil) {
+			return st
+		} else {
+			return []any{
+				nth(0, st),
+				nth(1, st),
+				xaCmodUpd(
+					nth(2, st),
+					_dbg,
+					[]any{alAt(d, 0), alAt(d, 1), alCons([]any{nth(0, st), nth(1, st), src}, alAt(d, 2))},
+				),
+			}
+		}
+	}
+}
+
+// Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
+// post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
+func xaDwsA64SaveMap(cmod any, dm any) any {
+	d := xaCmodXcmdbg(cmod)
+	if (!vecp(d)) {
+		return cmod
+	} else {
+		return xaCmodUpd(cmod, _dbg, []any{alAt(d, 0), alAt(d, 1), dm})
+	}
+}
+
+// True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction.
+func xaDwsA64NonInsP(ins any) any {
+	return alOr(
+		(!pairp(ins)),
+		func() any {
+			return func() any {
+				op := alHead(ins)
+				return (alEq(op, alSym("lbl")) ||
+					alEq(op, alSym("align8")) ||
+					alEq(op, alSym("align16")) ||
+					alEq(op, alSym("align32")) ||
+					alEq(op, alSym("zeros")) ||
+					alEq(op, alSym("u64")) ||
+					alEq(op, alSym("u64-lbl")) ||
+					alEq(op, alSym("bytes")) ||
+					alEq(op, alSym("air-mark")))
+			}()
+		},
+	)
+}
+
+// Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
+// (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
+func xaDwsA64Label(ir any, cmod any, fnLbl any) any {
+	d := xaCmodXcmdbg(cmod)
+	if ((!vecp(d)) || (!(mapp(alAt(d, 2)))) || (!pairp(ir))) {
+		return ir
+	} else {
+		fl := func() any { if stringp(fnLbl) { return fnLbl }; return formatSexp(fnLbl) }()
+		return alCons(alHead(ir), xaDwsA64LabelLoop(alTail(ir), alAt(d, 2), fl, nil, 0, nil))
+	}
+}
+
+// Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
+func xaDwsA64LabelLoop(xs any, dm any, fl any, cur any, k any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		if alTruthy(xaDwsA64NonInsP(ins)) {
+			return xaDwsA64LabelLoop(alTail(xs), dm, fl, cur, k, alCons(ins, acc))
+		} else {
+			hit := xaDwsTakeEq(alGet(dm, ins), ins, nil)
+			src := func() any { if (hit == nil) { return nil }; return alHead(hit) }()
+			dm1 := func() any { if (hit == nil) { return dm }; return alPut(dm, ins, alTail(hit)) }()
+			if ((src == nil) || alEq(src, cur)) {
+				return xaDwsA64LabelLoop(alTail(xs), dm1, fl, cur, k, alCons(ins, acc))
+			} else {
+				return xaDwsA64LabelLoop(
+					alTail(xs),
+					dm1,
+					fl,
+					src,
+					alWrap((k + 1)),
+					alCons(ins, alCons([]any{alSym("lbl"), xaDwJoin([]any{"xdbg_", fl, "_", alStr(k), "_", alStr(src)})}, acc)),
+				)
+			}
+		}
 	}
 }
 

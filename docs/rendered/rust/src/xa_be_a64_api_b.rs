@@ -1794,7 +1794,7 @@ pub fn xa_be_a64_emit_fn_body_ex(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap:
         no_tc_p,
         ev_p
     ];
-    let st0 = vec![None, None, tail(epi_r)];
+    let st0 = vec![None, None, xa_dws_x64_reset(tail(epi_r))];
     let st1 = xa_be_a64_emit_prologue_opts(fn_lbl, entry_aliases, noguard_p, fr, st0);
     let st2 = xa_be_a64_emit_entry_params(air_l_fn, ra_res, loc_map, vmap, fr, target, clo_self_vids, st1);
     let st3 = xa_be_a64_lower_blks_loop(emit_ord, air_l_fn, ctx, st2);
@@ -1803,7 +1803,7 @@ pub fn xa_be_a64_emit_fn_body_ex(air_l_fn: Val, ra_res: Val, loc_map: Val, vmap:
         nth(0, st3),
         (if al_truthy(&(ev_p)) { cons(vec![sym("air-mark"), sym("cold")], cold) } else { cold })
     );
-    cons(ir_list, nth(2, st3))
+    cons(ir_list, xa_dws_a64_save_map(nth(2, st3), xa_dws_x64_map(st3)))
 }
 
 /// Emit one function's lowered AArch64 IR using default switch and bool-join settings.
@@ -3941,8 +3941,12 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
             xa_air_ok(
                 xa_be_a64_ev_payload(
                     ev_p,
-                    ir_list,
-                    new_cmod,
+                    if al_truthy(&(ev_p)) {
+                        ir_list
+                    } else {
+                        xa_dws_a64_label(ir_list, tail(em), xa_be_a64_fn_lbl(fname, fn_lbl_map))
+                    },
+                    xa_dws_x64_reset(new_cmod),
                     vec![n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)],
                     vec![
                         air_l_fn,

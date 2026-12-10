@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 52 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 57 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_dws_src/2, xa_dws_src_file/1, xa_dws_src_line/1, xa_dws_plen/2, xa_dws_key/1, xa_dws_sig/3, xa_dws_same_p/2, xa_dws_same_loop/2, xa_dws_same_level/4, xa_dws_line_at/4, xa_dws_sym_name/1, xa_dws_def_name/1, xa_dws_child_ctx/2, xa_dws_quote_p/2, xa_dws_visit/10, xa_dws_step/8, xa_dws_bare_dot_p/3, xa_dws_walk_top/8, xa_dws_source_recs/2, xa_dws_add_recs/2, xa_dws_tables/3, xa_dws_ctx/1, xa_dws_def_info/2, xa_dws_def_with_info/3, xa_dws_def_keep/2, xa_dws_pad13/4, xa_dws_pick/5, xa_dws_l_src/2, xa_dws_l_eval_call/6, xa_dws_l_eval_cond/8, xa_dws_l_restore/2, xa_dws_l_stamp/2, xa_dws_l_stamp_term/2, xa_dws_x64_reset/1, xa_dws_x64_ckpt_at/3, xa_dws_x64_ckpt_end/3, xa_dws_x64_assign/4, xa_dws_x64_bucket/2, xa_dws_x64_map/1, xa_dws_take_eq/3, xa_dws_x64_label/3, xa_dws_x64_label_loop/6, xa_dws_dbg_label_p/1, xa_dws_ir_marked_p/1, xa_dws_split/4, xa_dws_merge/3, xa_dws_peep/2, xa_dws_parse_label/1, xa_dws_last_us/2, xa_dws_label_map/5, xa_dws_label_rows/3, xa_dws_rows_of/3]).
+-export([xa_dws_src/2, xa_dws_src_file/1, xa_dws_src_line/1, xa_dws_plen/2, xa_dws_key/1, xa_dws_sig/3, xa_dws_same_p/2, xa_dws_same_loop/2, xa_dws_same_level/4, xa_dws_line_at/4, xa_dws_sym_name/1, xa_dws_def_name/1, xa_dws_child_ctx/2, xa_dws_quote_p/2, xa_dws_visit/10, xa_dws_step/8, xa_dws_bare_dot_p/3, xa_dws_walk_top/8, xa_dws_source_recs/2, xa_dws_add_recs/2, xa_dws_tables/3, xa_dws_ctx/1, xa_dws_def_info/2, xa_dws_def_with_info/3, xa_dws_def_keep/2, xa_dws_pad13/4, xa_dws_pick/5, xa_dws_l_src/2, xa_dws_l_eval_call/6, xa_dws_l_eval_cond/8, xa_dws_l_restore/2, xa_dws_l_stamp/2, xa_dws_l_stamp_term/2, xa_dws_x64_reset/1, xa_dws_x64_ckpt_at/3, xa_dws_x64_ckpt_end/3, xa_dws_x64_assign/4, xa_dws_x64_bucket/2, xa_dws_x64_map/1, xa_dws_take_eq/3, xa_dws_x64_label/3, xa_dws_x64_label_loop/6, xa_dws_dbg_label_p/1, xa_dws_ir_marked_p/1, xa_dws_split/4, xa_dws_merge/3, xa_dws_peep/2, xa_dws_a64_ckpt_end/4, xa_dws_a64_save_map/2, xa_dws_a64_non_ins_p/1, xa_dws_a64_label/3, xa_dws_a64_label_loop/6, xa_dws_parse_label/1, xa_dws_last_us/2, xa_dws_label_map/5, xa_dws_label_rows/3, xa_dws_rows_of/3]).
 
 %% Pack a file index and a 1-based line into a source position.
 xa_dws_src(File, Line) ->
@@ -843,6 +843,113 @@ xa_dws_peep(Insts, O2) ->
     case (is_list(Res) andalso Res =/= []) of
         true -> [al_car(Res) | al_cons(al_car(al_cdr(Insts)), xa_dws_merge(al_cdr(Res), al_cdr(Sp), nil))];
         false -> Res
+    end.
+
+%% Checkpoint at the end of an AArch64 block's separately lowered instructions: the first instruction fused into the
+%% terminator when present, else the terminator's own position.
+xa_dws_a64_ckpt_end(Insts, N, Term, St) ->
+    D = xa_cmod_xcmdbg(al_nth(2, St)),
+    case (not (is_tuple(D) andalso element(1, D) =:= al_vec)) of
+        true -> St;
+        false ->
+            Src = case ((N < xa_air_v_ninsts(Insts)) andalso
+                (not al_null(xa_air_inst_src(xa_air_v_inst_at(Insts, N))))) of
+                true -> xa_air_inst_src(xa_air_v_inst_at(Insts, N));
+                false -> case ((not (Term =:= nil orelse Term =:= [])) andalso (not al_null(xa_air_term_src(Term)))) of
+                    true -> xa_air_term_src(Term);
+                    false -> nil
+                end
+            end,
+            case (Src =:= nil orelse Src =:= []) of
+                true -> St;
+                false ->
+                    [
+                        al_nth(0, St),
+                        al_nth(1, St),
+                        xa_cmod_upd(
+                            al_nth(2, St),
+                            ':dbg',
+                            al_vec([al_at(D, 0), al_at(D, 1), al_cons([al_nth(0, St), al_nth(1, St), Src], al_at(D, 2))])
+                        )
+                    ]
+            end
+    end.
+
+%% Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
+%% post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
+xa_dws_a64_save_map(Cmod, Dm) ->
+    D = xa_cmod_xcmdbg(Cmod),
+    case (not (is_tuple(D) andalso element(1, D) =:= al_vec)) of
+        true -> Cmod;
+        false -> xa_cmod_upd(Cmod, ':dbg', al_vec([al_at(D, 0), al_at(D, 1), Dm]))
+    end.
+
+%% True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction.
+xa_dws_a64_non_ins_p(Ins) ->
+    case (not (is_list(Ins) andalso Ins =/= [])) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            begin
+                Op = al_car(Ins),
+                ((Op =:= lbl) orelse
+                    (Op =:= align8) orelse
+                    (Op =:= align16) orelse
+                    (Op =:= align32) orelse
+                    (Op =:= zeros) orelse
+                    (Op =:= u64) orelse
+                    (Op =:= 'u64-lbl') orelse
+                    (Op =:= bytes) orelse
+                    (Op =:= 'air-mark'))
+            end
+    end.
+
+%% Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
+%% (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
+xa_dws_a64_label(Ir, Cmod, FnLbl) ->
+    D = xa_cmod_xcmdbg(Cmod),
+    case ((not (is_tuple(D) andalso element(1, D) =:= al_vec)) orelse
+        (not is_map(al_at(D, 2))) orelse
+        (not (is_list(Ir) andalso Ir =/= []))) of
+        true -> Ir;
+        false ->
+            Fl = case is_list(FnLbl) of
+                true -> FnLbl;
+                false -> format_sexp(FnLbl)
+            end,
+            al_cons(al_car(Ir), xa_dws_a64_label_loop(al_cdr(Ir), al_at(D, 2), Fl, nil, 0, nil))
+    end.
+
+%% Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
+xa_dws_a64_label_loop(Xs, Dm, Fl, Cur, K, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            case al_truthy(xa_dws_a64_non_ins_p(Ins)) of
+                true -> xa_dws_a64_label_loop(al_cdr(Xs), Dm, Fl, Cur, K, al_cons(Ins, Acc));
+                false ->
+                    Hit = xa_dws_take_eq(maps:get(Ins, Dm, nil), Ins, nil),
+                    Src = case (Hit =:= nil orelse Hit =:= []) of
+                        true -> nil;
+                        false -> al_car(Hit)
+                    end,
+                    Dm1 = case (Hit =:= nil orelse Hit =:= []) of
+                        true -> Dm;
+                        false -> al_put(Dm, Ins, al_cdr(Hit))
+                    end,
+                    case ((Src =:= nil orelse Src =:= []) orelse (Src =:= Cur)) of
+                        true -> xa_dws_a64_label_loop(al_cdr(Xs), Dm1, Fl, Cur, K, al_cons(Ins, Acc));
+                        false ->
+                            xa_dws_a64_label_loop(
+                                al_cdr(Xs),
+                                Dm1,
+                                Fl,
+                                Src,
+                                al_wrap((K + 1)),
+                                [Ins | al_cons([lbl, xa_dw_join(["xdbg_", Fl, "_", al_str(K), "_", al_str(Src)])], Acc)]
+                            )
+                    end
+            end
     end.
 
 %% Parse `xdbg_<fn>_<k>_<src>`: `(k . src)`, or nil for any other label.

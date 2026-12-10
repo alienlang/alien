@@ -2857,6 +2857,13 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
     ]),
     xrtMkJob(sym("temp-cmd"), "tls-layout-sandbox", "", [repo, needCd, "tlschk", xrtAlnScript(repo, "tests/rt3_tls_check.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "dwarf-debuginfo (-g)", "", [repo, needCd, "dwarf", xrtAlnScript(repo, "tests/dwarf_debuginfo_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p3-dwarf-a64-macho (-g)", "", [
+      repo,
+      needCd,
+      "p3dwarf",
+      xrtAlnScript(repo, "tests/compiler/p3_dwarf_a64_macho_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "alien-s-selftest", "", [repo, needCd, "alien-s", xrtAlnScript(repo, "tests/run_alien_s_selftest.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-s2-mmio-test", "", [repo, needCd, "alien-s-mmio", xrtAlnScript(repo, "tests/run_alien_s_s2_mmio_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "alien-s-s2-atomics-test", "", [

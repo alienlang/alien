@@ -1971,19 +1971,16 @@ function xaDwarfElfFromCapture(cap, dbg, a64) {
   const frames = xaDwcDebugFrame(al_sub(img, codeoff, al_at(parts, 2n)), lo, xaDwCfiFuncs(fs, lo, null), a64);
   const disp = xaDwDisplay(dbg);
   const ufs = xaDwFilterUser(fs, true, null);
-  const dw = xaDwDebugSections(ufs, xaDwsLabelRows(tbl, lo, hi), (
-    al_truthy(a64)
-      ? null
-      : xaDwlCuParams(
-        ufs,
-        funs,
-        ((al_len(cap) > 3n) ? al_at(cap, 3n) : null),
-        img,
-        4194304n,
-        new Map(),
-        0n,
-        null
-      )
+  const dw = xaDwDebugSections(ufs, xaDwsLabelRows(tbl, lo, hi), xaDwlCuParams(
+    ufs,
+    funs,
+    ((al_len(cap) > 3n) ? al_at(cap, 3n) : null),
+    img,
+    4194304n,
+    new Map(),
+    0n,
+    null,
+    a64
   ), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
   const lay = [
     codeoff,

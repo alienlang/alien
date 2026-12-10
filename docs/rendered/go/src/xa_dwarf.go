@@ -2293,22 +2293,17 @@ func xaDwarfElfFromCapture(cap_2 any, dbg any, a64 any) any {
 	dw := xaDwDebugSections(
 		ufs,
 		xaDwsLabelRows(tbl, lo, hi),
-		func() any {
-			if alTruthy(a64) {
-				return nil
-			} else {
-				return xaDwlCuParams(
-					ufs,
-					funs,
-					func() any { if (alLen(cap_2) > 3) { return alAt(cap_2, 3) }; return nil }(),
-					img,
-					4194304,
-					map[any]any{},
-					0,
-					nil,
-				)
-			}
-		}(),
+		xaDwlCuParams(
+			ufs,
+			funs,
+			func() any { if (alLen(cap_2) > 3) { return alAt(cap_2, 3) }; return nil }(),
+			img,
+			4194304,
+			map[any]any{},
+			0,
+			nil,
+			a64,
+		),
 		alAt(disp, 1),
 		xaDwFilterUser(fs, nil, nil),
 		append(alAt(disp, 3), []any{"<alien-runtime>"}),

@@ -4062,7 +4062,7 @@ inline std::string al_string_downcase(std::string s) {
 /// (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
 [[nodiscard]] AlVal xa_be_a64_lower_blk_insts_op(auto insts, auto i, auto n, auto bstart, auto air_fn, auto ctx, auto st0, auto ins, auto op0, auto c0) {
-  const auto st = xa_be_a64_ev_mark(ctx, i, st0);
+  const auto st = xa_be_a64_ev_mark(ctx, i, xa_dws_x64_ckpt_at(insts, i, st0));
   const auto rot = al_if(((c0 == int64_t{108}) && (al_len(op0) > int64_t{2}) && (al_at_c<2>(op0) == int64_t{115})), [&]() { return xa_be_a64_try_rotate(insts, i, n, air_fn, ctx, st); }, [&]() { return nullptr; });
   if (al_is_null(rot)) {
     return xa_be_a64_lower_blk_insts_fuse(insts, i, n, bstart, air_fn, ctx, st, ins, op0, c0);
@@ -4580,7 +4580,12 @@ inline std::string al_string_downcase(std::string s) {
     const auto st2 = xa_be_a64_ev_mark(
       ctx,
       ni,
-      xa_be_a64_lower_blk_insts(insts, int64_t{0}, emit_n, bstart, air_fn, ctx, st1)
+      xa_dws_a64_ckpt_end(
+        insts,
+        emit_n,
+        term,
+        xa_be_a64_lower_blk_insts(insts, int64_t{0}, emit_n, bstart, air_fn, ctx, st1)
+      )
     );
     const auto st3 = [&]() -> AlVal {
       if (al_is_pair(bfus)) {

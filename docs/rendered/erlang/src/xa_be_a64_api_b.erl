@@ -2004,7 +2004,7 @@ xa_be_a64_emit_fn_body_ex(AirLFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, 
         NoTcP,
         EvP
     ]),
-    St0 = [nil, nil, al_cdr(EpiR)],
+    St0 = [nil, nil, xa_dws_x64_reset(al_cdr(EpiR))],
     St1 = xa_be_a64_emit_prologue_opts(FnLbl, EntryAliases, NoguardP, Fr, St0),
     St2 = xa_be_a64_emit_entry_params(AirLFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, St1),
     St3 = xa_be_a64_lower_blks_loop(EmitOrd, AirLFn, Ctx, St2),
@@ -2016,7 +2016,7 @@ xa_be_a64_emit_fn_body_ex(AirLFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, 
             false -> Cold
         end
     ),
-    al_cons(IrList, al_nth(2, St3)).
+    al_cons(IrList, xa_dws_a64_save_map(al_nth(2, St3), xa_dws_x64_map(St3))).
 
 %% Emit one function's lowered AArch64 IR using default switch and bool-join settings.
 xa_be_a64_emit_fn_body(AirLFn, RaRes, LocMap, Vmap, Fr, Target, CloSelfVids, FnLblMap, DataMap, BlkLblMap, Bmap, UseCntM, EmitOrd, Cmod1) ->
@@ -4193,8 +4193,11 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                     xa_air_ok(
                         xa_be_a64_ev_payload(
                             EvP,
-                            IrList,
-                            NewCmod,
+                            case al_truthy(EvP) of
+                                true -> IrList;
+                                false -> xa_dws_a64_label(IrList, al_cdr(Em), xa_be_a64_fn_lbl(Fname, FnLblMap))
+                            end,
+                            xa_dws_x64_reset(NewCmod),
                             [NVregs, NGcSlots, TotBytes, xa_air_ra_res_mode(RaRes)],
                             al_vec([
                                 AirLFn,
