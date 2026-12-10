@@ -1018,8 +1018,10 @@
     (aosa1-wire str) (manifest AppManifest) (wasm-bytes str) (store-sigblock str) (sysbundle str) (aossig1 str))
 
   ;; Encode AOSSIG1 (14 B framing): "AOSSIG1\x00" || u32_le(len(store_sigblock)) || store_sigblock || u8(0) || u8(0).
-  (def bpk-aossig1-encode ((store-sigblock str)) -> str
-    (cat "AOSSIG1" (bpk-u8 0) (bpk-u32 (len store-sigblock)) store-sigblock (bpk-u8 0) (bpk-u8 0)))
+  (def bpk-aossig1-encode ((store-sigblock str)) -> (res/Result str str)
+    (if (fx> (len store-sigblock) 54481)
+      (bpk-err "ERR_LIMIT" "AOSSIG1 SigBlock exceeds 54481 bytes")
+      (res/Ok (cat "AOSSIG1" (bpk-u8 0) (bpk-u32 (len store-sigblock)) store-sigblock (bpk-u8 0) (bpk-u8 0)))))
 
   ;; Decode AOSSIG1 fail-closed: exact 14 + len(store_sigblock) == len(b), has_pub == 0 and has_rot == 0.
   (def bpk-aossig1-decode ((b str)) -> (res/Result str str)
@@ -1034,13 +1036,27 @@
              (t (res/Ok (sub b 12 (fx+ 12 n)))))))))
 
   ;; Encode AOSPKG2 (17 B framing): "AOSPKG2\x00\x01" || u32_le(len(sb)) || sb || u32_le(len(sig)) || sig (<= 2 MiB).
+  ;; Pre-validates part caps, combined size <= BPK-AOSPKG2-MAX, and manifest entry.size == len(wasm_bytes) before allocating.
   (def bpk-aospkg2-encode ((aosa1-wire str) (wasm-bytes str) (store-sigblock str)) -> (res/Result str str)
-    (let* ((sb (bpk-sysbundle-encode aosa1-wire (list wasm-bytes)))
-           (sig (bpk-aossig1-encode store-sigblock))
-           (total (fx+ (fx+ 17 (len sb)) (len sig))))
-      (if (fx> total (BPK-AOSPKG2-MAX))
-        (bpk-err "ERR_LIMIT" "AOSPKG2 exceeds 2,097,152 B cap")
-        (res/Ok (cat "AOSPKG2" (bpk-u8 0) (bpk-u8 1) (bpk-u32 (len sb)) sb (bpk-u32 (len sig)) sig)))))
+    (let ((na (len aosa1-wire)) (nw (len wasm-bytes)) (ns (len store-sigblock)))
+      (cond
+        ((fx> ns 54481) (bpk-err "ERR_LIMIT" "AOSPKG2 SigBlock exceeds 54481 bytes"))
+        ((fx> na 65536) (bpk-err "ERR_LIMIT" "AOSPKG2 AOSA1 exceeds 65536 bytes"))
+        ((fx> nw (BPK-AOSPKG2-MAX)) (bpk-err "ERR_LIMIT" "AOSPKG2 wasm payload exceeds 2,097,152 B cap"))
+        ((fx> (fx+ (fx+ 35 na) (fx+ nw ns)) (BPK-AOSPKG2-MAX))
+         (bpk-err "ERR_LIMIT" "AOSPKG2 exceeds 2,097,152 B cap"))
+        (t
+         (match (bpk-aosa1-decode aosa1-wire)
+           ((res/Err e) (res/Err e))
+           ((res/Ok m)
+            (let ((es (appmanifest-entries m)))
+              (if (or (not (fx= (len es) 1)) (not (fx= (appentry-size (car es)) nw)))
+                (bpk-arg "AOSPKG2 manifest entry size differs from wasm_bytes length")
+                (match (bpk-aossig1-encode store-sigblock)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok sig)
+                   (let ((sb (bpk-sysbundle-encode aosa1-wire (list wasm-bytes))))
+                     (res/Ok (cat "AOSPKG2" (bpk-u8 0) (bpk-u8 1) (bpk-u32 (len sb)) sb (bpk-u32 (len sig)) sig)))))))))))))
 
   ;; Decode AOSPKG2 fail-closed within 2 MiB: checks exact 17 B outer end, AOSSIG1 14 B inner end, SysBundle
   ;; AOSA1 decode, and exact inner end 4 + len(aosa1_wire) + entry.size == len(sysbundle).

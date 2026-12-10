@@ -118,6 +118,8 @@
              (not (ui/os-ui-valid-id-p owner-dom)) (not (ui/os-ui-valid-id-p sys-req-id))
              (fx<= (len action-digest) 0)
              (fx< tgt-kind (st/SYSTGT-STAGING)) (fx> tgt-kind (st/SYSTGT-CLIPBOARD))
+             (and (fx= kind (st/CONSENT-INSTALL)) (not (fx= tgt-kind (st/SYSTGT-STAGING))))
+             (and (fx= tgt-kind (st/SYSTGT-CLIPBOARD)) (not (fx= kind (st/CONSENT-SYSTEM-ACTION))))
              (not (ui/os-ui-valid-id-p consumer-dom))
              (not (ui/os-ui-valid-id-p consumer-epoch)) (not (ui/os-ui-valid-id-p receipt-slot))
              (not (ui/os-ui-valid-ts-p now-ms)))
