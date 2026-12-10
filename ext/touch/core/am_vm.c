@@ -573,11 +573,24 @@ static inline bool vn_get_vec_fast(const AmExecCtx *ctx, uintptr_t s0_base,
 }
 
 static inline bool vn_get_str_fast(const AmExecCtx *ctx, uintptr_t s0_base,
-                                   size_t s0_used, uint16_t str_hdr16, AmVal v,
-                                   const uint8_t **out_ptr, uint32_t *out_len) {
+                                   size_t s0_used, uint16_t str_hdr16,
+                                   uintptr_t s3_base, size_t s3_used, uint16_t s3_str_hdr16,
+                                   AmVal v, const uint8_t **out_ptr, uint32_t *out_len) {
 #if AM_NATIVE_LE_FAST
     if (am_val_tag(v) != AM_TAG_STR) return false;
     uintptr_t p = (uintptr_t)am_val_raw_ptr(v);
+    /* Fast check for spaces[3] (interned code-arena constant strings, >90% of VNode string props). */
+    if (s3_used >= 8U && p >= s3_base && (size_t)(p - s3_base) <= (s3_used - 8U)) {
+        uint64_t hw = am_hdr_word((const void *)p);
+        uint32_t plen = (uint32_t)(hw >> 32);
+        if ((uint16_t)hw == s3_str_hdr16 &&
+            (size_t)plen <= (s3_used - (size_t)(p - s3_base)) - 8U) {
+            *out_ptr = (const uint8_t *)p + 8U;
+            *out_len = plen;
+            return true;
+        }
+    }
+    /* Fast check for spaces[0] (current frame nursery dynamic strings). */
     if (s0_used >= 8U && p >= s0_base && (size_t)(p - s0_base) <= (s0_used - 8U)) {
         uint64_t hw = am_hdr_word((const void *)p);
         uint32_t plen = (uint32_t)(hw >> 32);
@@ -588,24 +601,9 @@ static inline bool vn_get_str_fast(const AmExecCtx *ctx, uintptr_t s0_base,
             return true;
         }
     }
-    /* Fast check for spaces[1] (interned code-arena constant strings). */
-    if (ctx->nspaces > 1U && ctx->spaces[1] != NULL && ctx->spaces[1]->base != NULL) {
-        uintptr_t s1_base = (uintptr_t)ctx->spaces[1]->base;
-        size_t s1_used = ctx->spaces[1]->used;
-        if (s1_used >= 8U && p >= s1_base && (size_t)(p - s1_base) <= (s1_used - 8U)) {
-            uint64_t hw = am_hdr_word((const void *)p);
-            uint32_t plen = (uint32_t)(hw >> 32);
-            uint16_t s1_hdr16 = (uint16_t)AM_TAG_STR | ((uint16_t)ctx->spaces[1]->arena_id << 8);
-            if ((uint16_t)hw == s1_hdr16 &&
-                (size_t)plen <= (s1_used - (size_t)(p - s1_base)) - 8U) {
-                *out_ptr = (const uint8_t *)p + 8U;
-                *out_len = plen;
-                return true;
-            }
-        }
-    }
 #else
     (void)s0_base; (void)s0_used; (void)str_hdr16;
+    (void)s3_base; (void)s3_used; (void)s3_str_hdr16;
 #endif
     return am_val_get_str(ctx, v, out_ptr, out_len);
 }
@@ -667,6 +665,16 @@ vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
                          : (uint16_t)AM_PROP_TEST_ID;
     uint64_t pair_hdr_expect = (uint64_t)AM_TAG_PAIR | ((uint64_t)s0_aid << 8) | (UINT64_C(16) << 32);
     uint16_t str_hdr16 = (uint16_t)AM_TAG_STR | ((uint16_t)s0_aid << 8);
+    uintptr_t s3_base = 0U;
+    size_t s3_used = 0U;
+    uint16_t s3_str_hdr16 = 0U;
+#if AM_NATIVE_LE_FAST
+    if (ctx->nspaces > 3U && ctx->spaces[3] != NULL && ctx->spaces[3]->base != NULL) {
+        s3_base = (uintptr_t)ctx->spaces[3]->base;
+        s3_used = ctx->spaces[3]->used;
+        s3_str_hdr16 = (uint16_t)AM_TAG_STR | ((uint16_t)ctx->spaces[3]->arena_id << 8);
+    }
+#endif
 
     uint32_t np = 0;
     uint32_t field_id = 0;
@@ -713,7 +721,8 @@ vn_fill_body(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_used, uint8_t s0_aid,
         } else if (pid >= AM_PROP_TEXT && pid <= max_str_pid) {
             const uint8_t *s;
             uint32_t l;
-            if (!vn_get_str_fast(ctx, s0_base, s0_used, str_hdr16, pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
+            if (!vn_get_str_fast(ctx, s0_base, s0_used, str_hdr16, s3_base, s3_used, s3_str_hdr16,
+                                 pr->cdr, &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
             if (pid == AM_PROP_NATIVE_KIND) {
                 if (k != AM_VIEW_NATIVE || !am_ascii_id_valid(s, l, AM_NATIVE_KIND_MAX_BYTES)) {
                     return AM_ERR_INVALID;

@@ -590,6 +590,7 @@
                              (str (len ib)) "B, android=" (str (len ab)) "B (0 generic vec/struct stubs)"))
                  0))))))))))
 
+;; Decode a 32-bit little-endian unsigned word from byte string bs at byte offset off.
 (def- read-u32-le ((bs str) (off i64)) -> i64
   (fxor (byte bs off)
         (fxor (fxshl (byte bs (+ off 1)) 8)
@@ -707,39 +708,92 @@
     (match fr
       ((fe/FeErr _ m) (progn (print (cat "[FAIL] w23c fe-compile: " m)) 1))
       ((fe/FeOk m)
-       (let* ((r-ios (aa/aot-arm64-emit-obj m "w23c" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
-              (bs (aa/aot-arm64-ok-bytes r-ios))
-              (flags (read-u32-le bs 24))
-              ;; Mach-O layout: 32B header + 72B LC_SEGMENT_64 + 80B __text section_64 -> __const starts @184:
-              ;; vmaddr u64 @184+32=216, fileoff u32 @184+48=232.
-              (const-addr (read-u32-le bs 216))
-              (const-off  (read-u32-le bs 232))
-              ;; Require fe-compile to succeed AND aot-arm64-emit-obj to fail with the exact 4096 B page-guard error.
-              (huge-err (match fr-huge
-                          ((fe/FeErr _ _) nil)
-                          ((fe/FeOk mh)
-                           (let ((rh (aa/aot-arm64-emit-obj mh "w23ch" (aa/TgtIosArm64) 0)))
-                             (let ((msg (aa/aot-arm64-err-msg rh)))
-                               (and (= (aa/aot-arm64-err-code rh) (p/AM-ERR-VERIFY))
-                                    (>= (len msg) 48)
-                                    (equal (sub msg 0 48) "aot_arm64: stack frame exceeds 4096 B page guard")))))))
-              (okbig-ok (match fr-okbig
-                          ((fe/FeErr _ _) nil)
-                          ((fe/FeOk mb)
-                           (not (aa/aot-arm64-err? (aa/aot-arm64-emit-obj mb "w23cb" (aa/TgtIosArm64) 0)))))))
-         (cond
-           ((not norm-ok)
-            (progn (print "[FAIL] w23c u32/bool return normalization opcodes missing in stubs") 1))
-           ((not (= flags 0))
-            (progn (print (cat "[FAIL] w23c full Mach-O must clear MH_SUBSECTIONS_VIA_SYMBOLS, got flags=" (str flags))) 1))
-           ((or (not (= (fxand const-addr 7) 0)) (not (= (fxand const-off 7) 0)))
-            (progn (print (cat "[FAIL] w23c Mach-O __const misaligned: addr=" (str const-addr) " off=" (str const-off))) 1))
-           ((not huge-err)
-            (progn (print "[FAIL] w23c oversized >4096 B stack frame was not rejected with exact 4096 B page-guard error") 1))
-           ((not okbig-ok)
-            (progn (print "[FAIL] w23c accepted <=4096 B near-boundary stack frame unexpectedly rejected") 1))
-           (t
-            (progn (print "[PASS] w23c ARM64 audit guards: Mach-O flags=0, 8B-aligned __const, u32/bool ret norm & 4096B frame cap (reject+accept) verified") 0))))))))
+        (let* ((r-ios (aa/aot-arm64-emit-obj m "w23c" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1)))
+               (bs (aa/aot-arm64-ok-bytes r-ios))
+               (flags (read-u32-le bs 24))
+               ;; Mach-O layout: 32B header + 72B LC_SEGMENT_64 + 80B __text section_64 -> __const starts @184:
+               ;; vmaddr u64 @184+32=216, fileoff u32 @184+48=232.
+               (const-addr (read-u32-le bs 216))
+               (const-off  (read-u32-le bs 232))
+               ;; Require fe-compile to succeed AND aot-arm64-emit-obj to fail with the exact 4096 B page-guard error.
+               (huge-err
+                 (match fr-huge
+                   ((fe/FeErr _ _) nil)
+                   ((fe/FeOk mh)
+                     (let* ((rh (aa/aot-arm64-emit-obj mh "w23ch" (aa/TgtIosArm64) 0))
+                            (msg (aa/aot-arm64-err-msg rh)))
+                       (and (= (aa/aot-arm64-err-code rh) (p/AM-ERR-VERIFY))
+                            (>= (len msg) 48)
+                            (equal (sub msg 0 48) "aot_arm64: stack frame exceeds 4096 B page guard"))))))
+               (okbig-ok (match fr-okbig
+                           ((fe/FeErr _ _) nil)
+                           ((fe/FeOk mb)
+                            (not (aa/aot-arm64-err? (aa/aot-arm64-emit-obj mb "w23cb" (aa/TgtIosArm64) 0)))))))
+          (cond
+            ((not norm-ok)
+             (progn (print "[FAIL] w23c u32/bool return normalization opcodes missing in stubs") 1))
+            ((not (= flags 0))
+             (progn (print (cat "[FAIL] w23c full Mach-O must clear MH_SUBSECTIONS_VIA_SYMBOLS, got flags=" (str flags))) 1))
+            ((or (not (= (fxand const-addr 7) 0)) (not (= (fxand const-off 7) 0)))
+             (progn (print (cat "[FAIL] w23c Mach-O __const misaligned: addr=" (str const-addr) " off=" (str const-off))) 1))
+            ((not huge-err)
+             (progn (print "[FAIL] w23c oversized >4096 B stack frame was not rejected with exact 4096 B page-guard error") 1))
+            ((not okbig-ok)
+             (progn (print "[FAIL] w23c accepted <=4096 B near-boundary stack frame unexpectedly rejected") 1))
+            (t
+             (progn (print "[PASS] w23c ARM64 audit guards: Mach-O flags=0, 8B-aligned __const, u32/bool ret norm & 4096B frame cap (reject+accept) verified") 0))))))))
+
+;; Wave 24A regression: verifies STUB-MK-VEC6 isolated fast/slow opcodes + FP-link (#48),
+;; inline 59-bit constant shifts (shl/shr-a/shr-l -> 0 am_rt_i59_op relocs), spaces[1] peel
+;; (LDR x12, [x19, #24]) in emit-spaces-scan, and immediate args[2] check in STUB-MK-VNODE.
+(def- check-w24a-vec6-shifts-spaces1 () -> i64 (!io)
+  (let* ((src (cat "(def init () -> i64 1)\n"
+                   "(def update ((s i64) (ev Event))\n"
+                   "  (let* ((a (mob-shl s 5))\n"
+                   "         (b (mob-shr-arith a 2))\n"
+                   "         (c (mob-shr-log (+ b 1) 1))\n"
+                   "         (v6 (vec s a b c (+ s 1) (+ s 2))))\n"
+                   "    (cons (+ (vec-get v6 0) (vec-get v6 5)) nil)))\n"
+                   "(def view ((s i64)) (v-node 0 1 nil nil nil nil nil))\n"))
+         (op-stp-v6-0 (enc/ins-stp 13 5 11 0))
+         (op-stp-v6-2 (enc/ins-stp 4 3 11 2))
+         (op-stp-v6-4 (enc/ins-stp 2 1 11 4))
+         (op-str-v6-6 (enc/ins-str-x 0 11 6))
+         (op-stp-fp48 (enc/ins-stp 29 30 31 6))
+         (op-add-fp48 (enc/ins-add-imm 29 31 48))
+         (op-ldr-sp1  (enc/ins-ldr-x 12 19 3)) ; LDR x12, [x19, #24] (ctx->spaces[1])
+         (op-ldr-vn2  (enc/ins-ldr-x 10 1 2))  ; LDR x10, [x1, #16]  (args[2] immediate check)
+         (op-cmp-vec  (enc/ins-cmp-imm 2 4095))
+         (v6-ok (and (stub-has-fp-link? (stubs/STUB-MK-VEC6) op-stp-fp48 op-add-fp48)
+                     (stub-has-word? (stubs/STUB-MK-VEC6) op-stp-v6-0)
+                     (stub-has-word? (stubs/STUB-MK-VEC6) op-stp-v6-2)
+                     (stub-has-word? (stubs/STUB-MK-VEC6) op-stp-v6-4)
+                     (stub-has-word? (stubs/STUB-MK-VEC6) op-str-v6-6)))
+         (sp1-ok (and (stub-has-word? (stubs/STUB-STRUCT-GET) op-ldr-sp1)
+                      (stub-has-word? (stubs/STUB-VEC-GET) op-ldr-sp1)
+                      (stub-has-word? (stubs/STUB-MK-VNODE) op-ldr-vn2)))
+         (fr (fe/fe-compile src)))
+    (match fr
+      ((fe/FeErr _ m) (progn (print (cat "[FAIL] w24a fe-compile: " m)) 1))
+      ((fe/FeOk m)
+       (match (mir/compile-mir-to-arm64 m)
+         ((res/Err _) (progn (print "[FAIL] w24a compile-mir-to-arm64 failed") 1))
+         ((res/Ok cm)
+          (let* ((txt (em/compiledmodule-text cm))
+                 (i1 (aa/aot-arm64-emit-obj m "w24a" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-LEGACY-V1))))
+            (cond
+              ((aa/aot-arm64-err? i1)
+               (progn (print (cat "[FAIL] w24a emit-obj failed: " (aa/aot-arm64-err-msg i1))) 1))
+              ((not v6-ok)
+               (progn (print "[FAIL] w24a STUB-MK-VEC6 fast/slow opcodes or FP-link missing") 1))
+              ((not sp1-ok)
+               (progn (print "[FAIL] w24a spaces[1] peel or STUB-MK-VNODE args[2] fast-fail missing") 1))
+              ((s/contains (aa/aot-arm64-ok-bytes i1) "am_rt_i59_op")
+               (progn (print "[FAIL] w24a constant shl/shr-a/shr-l unexpectedly emitted am_rt_i59_op reloc") 1))
+              ((text-has-aligned-word? txt 0 op-cmp-vec)
+               (progn (print "[FAIL] w24a 6-elem vec unexpectedly fell back to generic STUB-MK-VEC") 1))
+              (t
+               (progn (print "[PASS] w24a ARM64 STUB-MK-VEC6 + inline constant shifts (0 i59_op relocs) + spaces[1] peel + MK-VNODE fast-fail verified") 0))))))))))
 
 ;; Top-level test driver: emit for every (target, profile) combination.
 (def- run-all () -> i64 (!io !fs-ro)
@@ -769,8 +823,9 @@
          (f16 (check-w392-cstr-guard))
          (f17 (check-w22e-struct-vec3-reg-stubs))
          (f18 (check-w23a-vec45-struct4-leaf))
-         (f19 (check-w23c-audit-guards)))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 f19))))))))))))))))))))
+         (f19 (check-w23c-audit-guards))
+         (f20 (check-w24a-vec6-shifts-spaces1)))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 f20)))))))))))))))))))))
 
 ;; Entry point: discard SCRATCH_DIR arg if supplied; exit 0 on all-pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
