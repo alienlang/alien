@@ -327,7 +327,10 @@
              ((or (not (has (cs/netbrokerstate-slots st0) slot-id))
                   (not (cs/net-slot-usable-for-s0-p st0 caller (get (cs/netbrokerstate-slots st0) slot-id))))
               (hs/loop-res hst-s (cs/net-outcome-clean "ERR_RIGHTS" nil)))
-             (t (hs/loop-res hst-s (hdup/host-duplex-dispatch p0 (url/parsedurl-scheme-bit pu0)))))
+             (t (hs/loop-res hst-s
+                             (hdup/host-duplex-dispatch p0 (url/parsedurl-scheme-bit pu0)
+                                                        url-str "" (url/parsedurl-port pu0)
+                                                        (url/parsedurl-host pu0)))))
            (host-run-open-tcp hst-s caller slot-id url-str timeout-ms)))
         ((res/Err _) (host-run-open-tcp hst-s caller slot-id url-str timeout-ms)))))
 

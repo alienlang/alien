@@ -41,7 +41,7 @@
     DuplexTlsLanePair make-duplextlslanepair duplextlslanepair-p
     duplextlslanepair-tx-conn duplextlslanepair-rx-conn duplextlslanepair-facts
     duplextlslanepair-peer-ip duplextlslanepair-peer-port duplextlslanepair-scheme-bit
-    duplextlslanepair-spill
+    duplextlslanepair-spill duplextlslanepair-consumed-handle
     DuplexTlsRetireResult make-duplextlsretireresult duplextlsretireresult-p
     duplextlsretireresult-tx-conn duplextlsretireresult-rx-conn
     duplextlsretireresult-both-scrubbed duplextlsretireresult-fd-closed-once
@@ -664,7 +664,8 @@
   ;; 7. v2 IPv6 TCP, Fail-Closed IPv6 TLS & Scheme-Aware Duplex TLS Handoff
   ;; ---------------------------------------------------------------------------
 
-  ;; Split duplex TLS 1.3 lane pair with preserved SecretSlot ownership and optional 101 spill.
+  ;; Split duplex TLS 1.3 lane pair with preserved SecretSlot ownership, optional 101 spill,
+  ;; and consumed (closed=t) parent handle so callers never accidentally reuse it.
   (struct DuplexTlsLanePair
     (tx-conn tls/TLSConnection)
     (rx-conn tls/TLSConnection)
@@ -672,7 +673,8 @@
     (peer-ip str)
     (peer-port i64)
     (scheme-bit i64)
-    (spill str))
+    (spill str)
+    (consumed-handle TlsConnHandle))
 
   ;; Outcome of joined duplex TLS retirement scrubbing both latest TX and RX lane states.
   (struct DuplexTlsRetireResult
@@ -745,7 +747,8 @@
                (res/Ok h))))))))
 
   ;; Atomically split a live TlsConnHandle into exclusive TX and RX lanes via acr-tls-handoff-duplex.
-  ;; NEVER calls acr-tls-scrub(latest-conn) after success so transferred SecretSlot keys stay live!
+  ;; Never scrubs on nil (stale handle could share SecretSlots with live successor lanes) and returns
+  ;; a consumed closed handle on success so callers cannot accidentally re-handoff.
   (def os-net-tls-handoff-duplex ((h TlsConnHandle) (scheme-bit i64) (spill str))
     -> (res/Result DuplexTlsLanePair str) !io
     (cond
@@ -755,21 +758,34 @@
        (let* ((latest (tlsconnhandle-conn h))
               (split (tls/acr-tls-handoff-duplex latest)))
          (if (null split)
-           (let ((_scrubbed (tls/acr-tls-close-scrub latest)))
-             (res/Err (abi/net-err-reset)))
-           (res/Ok (make-duplextlslanepair (car split) (cdr split) (tlsconnhandle-facts h)
-                                           (tlsconnhandle-peer-ip h) (tlsconnhandle-peer-port h)
-                                           scheme-bit spill)))))))
+           (res/Err (abi/net-err-reset))
+           (let ((consumed (make-tlsconnhandle latest (tlsconnhandle-facts h)
+                                               (tlsconnhandle-peer-ip h) (tlsconnhandle-peer-port h)
+                                               (tlsconnhandle-tls-mode h) (tlsconnhandle-kex-policy h)
+                                               t)))
+             (res/Ok (make-duplextlslanepair (car split) (cdr split) (tlsconnhandle-facts h)
+                                             (tlsconnhandle-peer-ip h) (tlsconnhandle-peer-port h)
+                                             scheme-bit spill consumed))))))))
 
-  ;; Joined duplex TLS retirement separating socket retirement from key retirement (v2 Section 5.1):
-  ;; unconditionally scrubs BOTH latest-tx and latest-rx across TX-first and RX-first abort without double-close.
+  ;; True iff a TLSConnection has empty session secrets, empty ticket, and all 4 SecretSlots zeroed.
+  (def- conn-scrubbed-p ((c tls/TLSConnection)) -> bool
+    (let ((slots (tls/acr-tls-dir-slots c)))
+      (and (equal (tls/acr-tls-session-secrets c) "")
+           (equal (tls/acr-tls-take-ticket c) "")
+           (fx= (at slots 1) 0) (fx= (at slots 2) 0)
+           (fx= (at slots 3) 0) (fx= (at slots 4) 0))))
+
+  ;; Joined duplex TLS retirement separating idempotent socket retirement from key scrub (v2 Section 5.1):
+  ;; always attempts owner-CAS acr-tls-close so fds never leak, verifies zero double-close, and derives
+  ;; both-scrubbed from actual scrubbed slot/secret state on both latest-tx and latest-rx.
   (def os-net-tls-duplex-retire-both ((latest-tx tls/TLSConnection) (latest-rx tls/TLSConnection)
                                       (tx-already-aborted bool) (rx-already-aborted bool))
     -> DuplexTlsRetireResult !io
-    (if (or tx-already-aborted rx-already-aborted)
-      (let ((tx2 (tls/acr-tls-scrub latest-tx))
-            (rx2 (tls/acr-tls-scrub latest-rx)))
-        (make-duplextlsretireresult tx2 rx2 t t))
-      (let ((tx2 (tls/acr-tls-close-scrub latest-tx))
-            (rx2 (tls/acr-tls-scrub latest-rx)))
-        (make-duplextlsretireresult tx2 rx2 t t)))))
+    (let* ((closed-first (tls/acr-tls-close latest-tx))
+           (closed-second (tls/acr-tls-close latest-tx))
+           (tx2 (tls/acr-tls-scrub latest-tx))
+           (rx2 (tls/acr-tls-scrub latest-rx))
+           (both-ok (and (conn-scrubbed-p tx2) (conn-scrubbed-p rx2)))
+           (fd-once (and (or closed-first tx-already-aborted rx-already-aborted)
+                         (not closed-second))))
+      (make-duplextlsretireresult tx2 rx2 both-ok fd-once))))

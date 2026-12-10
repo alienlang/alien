@@ -418,7 +418,7 @@
          (ns-res (ip6/os-net-ipv6-handle-eth-frame lf c0 peer-mac ns-slla-pkt 1000))
          (ns-ok (match ns-res
                   ((ip6/Ipv6RxNdpNaReply _f c-after)
-                   (null (ip6/os-net-ndp-cache-lookup c-after peer6 1000)))
+                   (null (ip6/os-net-ndp-cache-lookup lf c-after peer6 1000)))
                   (_ nil)))
          ;; Solicit gw6 -> pending, then test duplicate TLLA NA drop vs valid solicited NA
          (sol-pair (ip6/os-net-ndp-try-solicit lf c0 gw6 1000))
@@ -458,11 +458,11 @@
         (ck "duplicate/conflicting TLLA NA dropped" (match dup-na-res ((ip6/Ipv6RxDrop _ _) t) (_ nil)))
         (ck "valid solicited NA completes pending entry"
             (and (not (null (car sol-pair)))
-                 (equal (ip6/os-net-ndp-cache-lookup c-resolved gw6 1020) peer-mac)))
+                 (equal (ip6/os-net-ndp-cache-lookup lf c-resolved gw6 1020) peer-mac)))
         (ck "quarantine blocks outbound NS & NA control posts"
             (and (null (car quar-sol)) (match quar-ns ((ip6/Ipv6RxDrop _ _) t) (_ nil))))
         (ck "Neighbor Cache flushed unconditionally on ifc_epoch bump"
-            (null (ip6/os-net-ndp-cache-lookup c-flushed gw6 1030)))))))
+            (null (ip6/os-net-ndp-cache-lookup lf c-flushed gw6 1030)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 3: Duplex TLS (os_net_ws, os_net_alnr), Real Slot Handoff & Codecs
@@ -509,17 +509,27 @@
              ((res/Ok pair)
               (let* ((tx0 (tlsh/duplextlslanepair-tx-conn pair))
                      (rx0 (tlsh/duplextlslanepair-rx-conn pair))
-                     ;; Exercise TX immediately after handoff (proves SecretSlot was NOT prematurely scrubbed!)
+                     (consumed (tlsh/duplextlslanepair-consumed-handle pair))
+                     ;; Consumed handle is closed=t and rejects re-handoff ERR_STATE
+                     (re-consumed-err (err-eq-p (tlsh/os-net-tls-handoff-duplex consumed 2 "") "ERR_STATE"))
+                     ;; Stale original handle rejects re-handoff WITHOUT wiping live tx0/rx0 SecretSlots!
+                     (re-stale-err (err-eq-p (tlsh/os-net-tls-handoff-duplex h 2 "") "ERR_NET_RESET"))
+                     ;; Exercise TX immediately after stale re-handoff (proves SecretSlots stayed live!)
                      (tx1 (atls/acr-tls-write tx0 "ping"))
                      ;; Exercise RX immediately after handoff via acr-tls-read-duplex (lane 2)
                      (rx-res (if (null tx1) nil (atls/acr-tls-read-duplex rx0 3000 (lambda () t))))
                      (got-echo (and (not (null rx-res)) (equal (cdr rx-res) "ping")))
-                     ;; Run TX KeyUpdate right before joined RX-first abort scrub of BOTH lanes!
-                     (tx2 (if (null tx1) tx0 (let ((ku (atls/acr-tls-key-update tx1 nil))) (if (null ku) tx1 ku))))
+                     ;; Run TX KeyUpdate right before real joined retirement (pass actual tx-aborted!)
+                     (ku (if (null tx1) nil (atls/acr-tls-key-update tx1 nil)))
+                     (tx-aborted (null ku))
+                     (tx2 (if (null ku) (if (null tx1) tx0 tx1) ku))
                      (rx1 (if (null rx-res) rx0 (car rx-res)))
-                     (ret (tlsh/os-net-tls-duplex-retire-both tx2 rx1 nil t))
+                     (ret (tlsh/os-net-tls-duplex-retire-both tx2 rx1 tx-aborted nil))
+                     ;; Confirm fd is actually closed: subsequent close & write both return nil
+                     (fd-really-closed (and (not (atls/acr-tls-close tx2))
+                                            (null (atls/acr-tls-write tx2 "x"))))
                      (_cl (anet/acr-tcp-close lfd)))
-                (and got-echo
+                (and re-consumed-err re-stale-err got-echo fd-really-closed
                      (tlsh/duplextlsretireresult-both-scrubbed ret)
                      (tlsh/duplextlsretireresult-fd-closed-once ret)))))))))))
 
@@ -591,8 +601,11 @@
          (cl-empty-6 (wsc/os-net-ws-close-delivery-unit "" 1005 "" 6))
          (cl-2b-7 (wsc/os-net-ws-close-delivery-unit (bs (list 3 232)) 1000 "" 7))
          (cl-2b-8 (wsc/os-net-ws-close-delivery-unit (bs (list 3 232)) 1000 "" 8))
-         ;; set-and-wake idle TX KeyUpdate + TX-first / RX-first abort + paused in-flight write
-         (sess0 (match (ws/os-net-ws-session-new 1024 "") ((res/Ok p) (car p)) ((res/Err _) (ws/make-wsduplexsession d0 1 nil nil nil nil 0 nil nil 0 0 nil 0))))
+         ;; set-and-wake idle TX KeyUpdate + TX-first / RX-first abort + paused in-flight write (stub-model)
+         (sess0 (match (ws/os-net-ws-session-new 1024 "")
+                  ((res/Ok p) (car p))
+                  ((res/Err _) (ws/make-wsduplexsession d0 1 nil nil nil nil 0 nil nil 0 0 nil 0
+                                                        (wsc/os-net-ws-utf8-init) -1000 0))))
          (sess-ku (ws/os-net-ws-session-run-idle-tx-wakeup (ws/os-net-ws-session-notify-key-update sess0)))
          (sess-ab-tx (ws/os-net-ws-session-abort-tx-first sess-ku))
          (sess-ab-rx (ws/os-net-ws-session-abort-rx-first sess-ku))
@@ -636,17 +649,17 @@
             (match cl-2b-7 ((wsc/WsEvCloseTruncated s _) (equal s "ws_close_truncated")) (_ nil)))
         (ck "Close 2 B code (8 B) at remaining=8 -> full 8 B Close unit"
             (match cl-2b-8 ((wsc/WsEvCloseUnit u _ _ c) (and (fx= (len u) 8) (fx= c 8))) (_ nil)))
-        (ck "set-and-wake wakes idle TX writer to run KeyUpdate"
+        (ck "set-and-wake wakes idle TX writer to run KeyUpdate (stub-model)"
             (and (fx= (ws/wsduplexsession-tx-key-updates sess-ku) 1)
                  (not (ws/wsduplexsession-tx-update-owed sess-ku))))
-        (ck "TX-first & RX-first abort single fd close + both lanes scrubbed"
+        (ck "TX-first & RX-first abort single fd close + both lanes scrubbed (stub-model)"
             (and (ws/wsduplexsession-tx-scrubbed sess-ab-tx)
                  (ws/wsduplexsession-rx-scrubbed sess-ab-tx)
                  (fx= (ws/wsduplexsession-fd-close-count sess-ab-tx) 1)
                  (ws/wsduplexsession-tx-scrubbed sess-ab-rx)
                  (ws/wsduplexsession-rx-scrubbed sess-ab-rx)
                  (fx= (ws/wsduplexsession-fd-close-count sess-ab-rx) 1)))
-        (ck "paused in-flight write aborted with zero post-invalidation socket writes"
+        (ck "paused in-flight write aborted with zero post-invalidation socket writes (stub-model)"
             (and (equal (cdr paused-res) "ERR_REVOKED")
                  (fx= (ws/wsduplexsession-post-inval-writes (car paused-res)) 0)))
         (ck "ALNR > 65,520 B payload rejected ERR_NET_PROTO" (err-eq-p alnr-big "ERR_NET_PROTO"))
@@ -754,13 +767,160 @@
             (and (equal (abi/netoutcome-code hd-ws) "ERR_NOSYS")
                  (equal (abi/netoutcome-code hd-quic) "ERR_NOSYS")))))))
 
-;; Entrypoint running all 4 Wave 2 adversarial test sections.
+;; Exhaust n pong replies in a single window to test the 10/s WS Pong rate limit.
+(def- drain-pongs ((sess ws/WsDuplexSession) (n i64) (now-ms i64)) -> (res/Result ws/WsDuplexSession str)
+  (if (fx<= n 0)
+    (res/Ok sess)
+    (match (ws/os-net-ws-session-try-pong sess now-ms "1234" "p")
+      ((res/Err e) (res/Err e))
+      ((res/Ok p) (drain-pongs (car p) (fx- n 1) now-ms)))))
+
+;; Section 5a: Adversarial review regressions for H3 VLQ wrap, H3 bounds, H3 header rules & DNS/NDP.
+(def- test-review-regressions-h3-net () -> i64 !io
+  (let* ((sk0 (h3/os-net-h3-skipper-new))
+         ;; H3-VLQ-WRAP: 21 DF FF FF FF FF FF FF F7 (flen wraps to -9 in 61-bit) and 2^60 boundary
+         (vlq-neg (bs (list 33 223 255 255 255 255 255 255 247)))
+         (vlq-2e60 (bs (list 33 208 0 0 0 0 0 0 0)))
+         ;; H3-UNBOUNDED-BUF: DATA len=1000000 streams immediately; huge GOAWAY/SETTINGS/CANCEL_PUSH rejected
+         (data-hdr (cat (bs (list 0)) (match (h3/os-net-h3-vlq-encode 1000000) ((res/Ok b) b) ((res/Err _) ""))))
+         (data-step (h3/os-net-h3-skipper-feed sk0 (cat data-hdr "12345")))
+         (data-stream-ok
+           (match data-step
+             ((res/Ok p)
+              (and (fx= (h3/h3frameskipper-data-rem (car p)) 999995)
+                   (fx= (len (h3/h3frameskipper-buf (car p))) 0)
+                   (fx= (length (cdr p)) 1)))
+             ((res/Err _) nil)))
+         (goaway-huge (cat (bs (list 7)) (match (h3/os-net-h3-vlq-encode 1000000) ((res/Ok b) b) ((res/Err _) ""))))
+         (set-huge (cat (bs (list 4)) (match (h3/os-net-h3-vlq-encode 512) ((res/Ok b) b) ((res/Err _) ""))))
+         (cp-huge (cat (bs (list 3)) (match (h3/os-net-h3-vlq-encode 16) ((res/Ok b) b) ((res/Err _) ""))))
+         ;; H3-HEADER-VALIDATION: duplicate SETTINGS IDs, uppercase name, conn header, 101, trailer pseudo-header
+         (dup-set-id (match (h3/os-net-h3-encode-frame 4 (bs (list 1 0 1 0))) ((res/Ok b) b) ((res/Err _) "")))
+         (hdr-upper (match (h3/os-net-h3-qpack-encode-static (list (cons ":status" "200") (cons "Content-Type" "text/plain"))) ((res/Ok b) b) ((res/Err _) "")))
+         (hdr-conn (match (h3/os-net-h3-qpack-encode-static (list (cons ":status" "200") (cons "connection" "keep-alive"))) ((res/Ok b) b) ((res/Err _) "")))
+         (hdr-101 (match (h3/os-net-h3-qpack-encode-static (list (cons ":status" "101"))) ((res/Ok b) b) ((res/Err _) "")))
+         (hdr-dup-st (match (h3/os-net-h3-qpack-encode-static (list (cons ":status" "200") (cons ":status" "200"))) ((res/Ok b) b) ((res/Err _) "")))
+         (hdr-200 (match (h3/os-net-h3-qpack-encode-static (list (cons ":status" "200"))) ((res/Ok b) b) ((res/Err _) "")))
+         (c0 (match (h3/os-net-h3-on-ctrl-frame (h3/os-net-h3-conn-new 3) (h3/H3FrmSettings nil)) ((res/Ok c) c) ((res/Err _) (h3/os-net-h3-conn-new 3))))
+         (c1 (match (h3/os-net-h3-admit-stream c0 1024) ((res/Ok p) (car p)) ((res/Err _) c0)))
+         (c2 (match (h3/os-net-h3-on-req-frame c1 0 (h3/H3FrmHeaders hdr-200)) ((res/Ok c) c) ((res/Err _) c1)))
+         ;; DNS-GAPS: mismatched CNAME final names + host plain-UDP IPv6 resolver fail-closed
+         (a-pos (ndns/DnsAnsPositive "a.example.com" (list (bs (list 93 184 216 34))) 60 60 1))
+         (aaaa-mismatch (ndns/DnsAnsPositive "b.example.com" (list (ip6-raw "2001:db8::1")) 60 60 1))
+         (dns-cname-err (ndns/os-net-dns-joint-verdict a-pos aaaa-mismatch nil (map) 4 16 0 0))
+         (host-udp6-ok (ndns/os-net-dns-resolver-allowed-p nil nil 6 (map)))
+         ;; NDP-EPOCH-API: lookup bound to LinkFactsV6 epoch, echo hop_limit=255, UDP ulen==plen
+         (own-mac (bs (list 2 1 2 3 4 5)))
+         (peer-mac (bs (list 2 9 8 7 6 5)))
+         (own6 (ip6-raw "fd00:1::10"))
+         (gw6 (ip6-raw "fd00:1::1"))
+         (ll6 (ip6-raw "fe80::10"))
+         (lf1 (ip6/make-linkfactsv6 1 1 t nil own-mac own6 64 gw6 ll6 1500))
+         (lf2 (ip6/make-linkfactsv6 1 2 t nil own-mac own6 64 gw6 ll6 1500))
+         (nc0 (ip6/os-net-ndp-cache-new nil 1 0))
+         (nc-sol (cdr (ip6/os-net-ndp-try-solicit lf1 nc0 gw6 100)))
+         (na-ok (ip6/os-net-ipv6-handle-eth-frame lf1 nc-sol peer-mac
+                                                  (mk-na-ip6 gw6 ll6 255 (ip6/NDP-FLAG-SOLICITED) gw6
+                                                             (cat (bs (list 2 1)) peer-mac)) 110))
+         (nc-res (match na-ok ((ip6/Ipv6RxNdpNaResolved _ _ cr) cr) (_ nc-sol)))
+         (echo-bad-hl (mk-raw-ip6 gw6 own6 58 64 (ip6/os-net-icmpv6-build gw6 own6 128 0 "abcd")))
+         (udp-short (match (ip6/os-net-ipv6-udp-build gw6 own6 1234 5678 "hi")
+                      ((res/Ok u) (ip6/os-net-ipv6-udp-parse gw6 own6 (cat u "extra")))
+                      ((res/Err e) (res/Err e)))))
+    (run-section "5a. Review Regressions (H3 VLQ/Bounds/Headers, DNS CNAME/UDP6, NDP Epoch/Echo/UDP)"
+      (list
+        (ck "H3-VLQ-WRAP: 8-byte VLQ -hdr-len (21 DF..F7) fails closed ERR_NET_PROTO"
+            (err-eq-p (h3/os-net-h3-skipper-feed sk0 vlq-neg) "ERR_NET_PROTO"))
+        (ck "H3-VLQ-WRAP: 8-byte VLQ 2^60 boundary fails closed ERR_NET_PROTO"
+            (err-eq-p (h3/os-net-h3-skipper-feed sk0 vlq-2e60) "ERR_NET_PROTO"))
+        (ck "H3-UNBOUNDED-BUF: large DATA streams chunks with zero full-length buffering" data-stream-ok)
+        (ck "H3-UNBOUNDED-BUF: huge GOAWAY/SETTINGS/CANCEL_PUSH rejected before buffering"
+            (and (err-eq-p (h3/os-net-h3-skipper-feed sk0 goaway-huge) "ERR_NET_PROTO")
+                 (err-eq-p (h3/os-net-h3-skipper-feed sk0 set-huge) "ERR_NET_PROTO")
+                 (err-eq-p (h3/os-net-h3-skipper-feed sk0 cp-huge) "ERR_NET_PROTO")))
+        (ck "H3-HEADER-VALIDATION: duplicate SETTINGS IDs rejected ERR_NET_PROTO"
+            (err-eq-p (h3/os-net-h3-skipper-feed sk0 dup-set-id) "ERR_NET_PROTO"))
+        (ck "H3-HEADER-VALIDATION: uppercase/connection/101/dup-:status/trailer-pseudo rejected"
+            (and (err-eq-p (h3/os-net-h3-qpack-decode-static hdr-upper) "ERR_NET_PROTO")
+                 (err-eq-p (h3/os-net-h3-qpack-decode-static hdr-conn) "ERR_NET_PROTO")
+                 (err-eq-p (h3/os-net-h3-on-req-frame c1 0 (h3/H3FrmHeaders hdr-101)) "ERR_NET_PROTO")
+                 (err-eq-p (h3/os-net-h3-on-req-frame c1 0 (h3/H3FrmHeaders hdr-dup-st)) "ERR_NET_PROTO")
+                 (err-eq-p (h3/os-net-h3-on-req-frame c2 0 (h3/H3FrmHeaders hdr-200)) "ERR_NET_PROTO")))
+        (ck "DNS-GAPS: mismatched A/AAAA CNAME final names rejected ERR_NET_PROTO"
+            (err-eq-p dns-cname-err "ERR_NET_PROTO"))
+        (ck "DNS-GAPS: host plain-UDP IPv6 resolver rejected (fail closed)" (not host-udp6-ok))
+        (ck "NDP-EPOCH-API: lookup with bumped LinkFactsV6 epoch returns nil without RX flush"
+            (and (equal (ip6/os-net-ndp-cache-lookup lf1 nc-res gw6 120) peer-mac)
+                 (null (ip6/os-net-ndp-cache-lookup lf2 nc-res gw6 120))))
+        (ck "NDP-EPOCH-API: Echo Request with hop_limit != 255 dropped"
+            (match (ip6/os-net-ipv6-handle-eth-frame lf1 nc0 peer-mac echo-bad-hl 120)
+              ((ip6/Ipv6RxDrop _ _) t) (_ nil)))
+        (ck "NDP-EPOCH-API: IPv6 UDP ulen < plen rejected ERR_NET_PROTO"
+            (err-eq-p udp-short "ERR_NET_PROTO"))))))
+
+;; Section 5b: Adversarial review regressions for WS prealloc, Close/UTF-8, Pong rate & 101 parser.
+(def- test-review-regressions-ws () -> i64 !io
+  (let* (;; WS-PREALLOC: header-only 1 MiB frame against quota=6 fails ERR_LIMIT with 0 payload bytes!
+         (hdr-1mib (bs (list 130 127 0 0 0 0 0 16 0 0)))
+         (pre-quota-err (wsc/os-net-ws-decoder-feed (wsc/os-net-ws-decoder-new 6) hdr-1mib))
+         ;; WS-PREALLOC: cumulative > 1 MiB continuation header fails ERR_NET_PROTO before payload!
+         (f1-small (mk-server-ws-frame nil 0 2 nil "abc"))
+         (cont-1mib-hdr (bs (list 128 127 0 0 0 0 0 16 0 0)))
+         (pre-cum-err (wsc/os-net-ws-decoder-feed (wsc/os-net-ws-decoder-new 2000000)
+                                                  (cat f1-small cont-1mib-hdr)))
+         ;; WS-CLOSE-SEMANTICS: decoder closed latch rejects post-Close data frames
+         (cl-frm (mk-server-ws-frame t 0 8 nil (bs (list 3 232))))
+         (post-cl-err (wsc/os-net-ws-decoder-feed (wsc/os-net-ws-decoder-new 1024)
+                                                  (cat cl-frm (mk-server-ws-frame t 0 1 nil "late"))))
+         ;; Outbound Close validation, closing latch, outbound Text UTF-8 & 10/s Pong rate limit
+         (sess0 (match (ws/os-net-ws-session-new 1024 "") ((res/Ok p) (car p))
+                  ((res/Err _) (ws/make-wsduplexsession (wsc/os-net-ws-decoder-new 1024) 1 nil nil nil nil 0 nil nil 0 0 nil 0 (wsc/os-net-ws-utf8-init) -1000 0))))
+         (env-cl-1b (match (wsc/os-net-ws-encode-envelope 8 t "x") ((res/Ok e) e) ((res/Err _) "")))
+         (env-cl-1006 (match (wsc/os-net-ws-encode-envelope 8 t (bs (list 3 238))) ((res/Ok e) e) ((res/Err _) "")))
+         (env-cl-ok (match (wsc/os-net-ws-encode-envelope 8 t (bs (list 3 232))) ((res/Ok e) e) ((res/Err _) "")))
+         (env-bad-utf8 (match (wsc/os-net-ws-encode-envelope 1 t (bs (list 255))) ((res/Ok e) e) ((res/Err _) "")))
+         (env-ok-txt (match (wsc/os-net-ws-encode-envelope 1 t "ok") ((res/Ok e) e) ((res/Err _) "")))
+         (sent-cl (ws/os-net-ws-session-send-envelope sess0 env-cl-ok "1234"))
+         (after-cl-err (match sent-cl ((res/Ok p) (ws/os-net-ws-session-send-envelope (car p) env-ok-txt "1234")) ((res/Err e) (res/Err e))))
+         (pong10 (drain-pongs sess0 10 1000))
+         (pong11-err (match pong10 ((res/Ok s) (ws/os-net-ws-session-try-pong s 1000 "1234" "p")) ((res/Err e) (res/Err e))))
+         (pong-next-sec (match pong10 ((res/Ok s) (ws/os-net-ws-session-try-pong s 2000 "1234" "p")) ((res/Err e) (res/Err e))))
+         ;; 101 parser & verify: reject 1010, notupgrade, extensions, subprotocol; accept token list
+         (ws-key "dGhlIHNhbXBsZSBub25jZQ==")
+         (want-acc (ws/os-net-ws-compute-accept ws-key))
+         (r-1010 (cat "HTTP/1.1 1010 Bad\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " want-acc "\r\n\r\n"))
+         (r-notupg (cat "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\nConnection: notupgrade\r\nSec-WebSocket-Accept: " want-acc "\r\n\r\n"))
+         (r-toklist (cat "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: " want-acc "\r\n\r\n"))
+         (r-ext (cat "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Extensions: permessage-deflate\r\nSec-WebSocket-Accept: " want-acc "\r\n\r\n"))
+         (r-proto (cat "HTTP/1.1 101 Switching\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Accept: " want-acc "\r\n\r\n")))
+    (run-section "5b. Review Regressions (WS Prealloc, Close/UTF-8, Pong Rate, 101 Validation)"
+      (list
+        (ck "WS-PREALLOC: header-only 1 MiB frame rejected ERR_LIMIT before buffering" (err-eq-p pre-quota-err "ERR_LIMIT"))
+        (ck "WS-PREALLOC: header-only cumulative > 1 MiB rejected ERR_NET_PROTO before buffering" (err-eq-p pre-cum-err "ERR_NET_PROTO"))
+        (ck "WS-CLOSE-SEMANTICS: post-Close data frame rejected ERR_NET_PROTO" (err-eq-p post-cl-err "ERR_NET_PROTO"))
+        (ck "WS-CLOSE-SEMANTICS: invalid outbound Close/Text rejected ERR_ARG and Close latches closing"
+            (and (err-eq-p (ws/os-net-ws-session-send-envelope sess0 env-cl-1b "1234") "ERR_ARG")
+                 (err-eq-p (ws/os-net-ws-session-send-envelope sess0 env-cl-1006 "1234") "ERR_ARG")
+                 (err-eq-p (ws/os-net-ws-session-send-envelope sess0 env-bad-utf8 "1234") "ERR_ARG")
+                 (err-eq-p after-cl-err "ERR_STATE")))
+        (ck "WS-CLOSE-SEMANTICS: 10/s Pong rate limit enforced and resets next second"
+            (and (res/ok-p pong10) (err-eq-p pong11-err "ERR_LIMIT") (res/ok-p pong-next-sec)))
+        (ck "WS-CLOSE-SEMANTICS: 1010, notupgrade, extensions & subprotocol rejected; token list accepted"
+            (and (err-eq-p (ws/os-net-ws-verify-101-upgrade r-1010 ws-key) "ERR_NET_PROTO")
+                 (err-eq-p (ws/os-net-ws-verify-101-upgrade r-notupg ws-key) "ERR_NET_PROTO")
+                 (err-eq-p (ws/os-net-ws-verify-101-upgrade r-ext ws-key) "ERR_NET_PROTO")
+                 (err-eq-p (ws/os-net-ws-verify-101-upgrade r-proto ws-key) "ERR_NET_PROTO")
+                 (res/ok-p (ws/os-net-ws-verify-101-upgrade r-toklist ws-key))))))))
+
+;; Entrypoint running all Wave 2 adversarial test sections.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !try)
   (let* ((f1 (test-ipv6-dns-and-zones))
          (f2 (test-native-ipv6-ndp))
          (f3 (test-duplex-ws-alnr))
          (f4 (test-h3-and-quic))
-         (tot (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+         (f5a (test-review-regressions-h3-net))
+         (f5b (test-review-regressions-ws))
+         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5a f5b))))
     (if (fx= tot 0)
       (progn
         (print "[PASS] run_os_net_v2_transports_test: all Wave 2 IPv6/NDP, AAAA, Duplex WS/ALNR, H3 & QUIC checks OK")
