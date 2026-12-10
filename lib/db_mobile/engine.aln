@@ -51,21 +51,9 @@
   (def ENG-BASE-HEAP-BYTES () -> i64 128)
 
   ;; Typed engine errors with constant messages and stable integer codes (1..14).
-  (data EngErr
-    (EngBadArg)
-    (EngSchemaErr)
-    (EngNotFound)
-    (EngReadOnly)
-    (EngPoisoned)
-    (EngInvalidState)
-    (EngRebuildFenceRequired)
-    (EngAdmitPersistBacklog)
-    (EngAdmitMaintenanceRequired)
-    (EngAdmitStorageFull)
-    (EngAdmitCapacityExceeded)
-    (EngBadPayload)
-    (EngFrameTooLarge)
-    (EngInvariantErr))
+  (data EngErr (EngBadArg) (EngSchemaErr) (EngNotFound) (EngReadOnly) (EngPoisoned) (EngInvalidState)
+    (EngRebuildFenceRequired) (EngAdmitPersistBacklog) (EngAdmitMaintenanceRequired) (EngAdmitStorageFull)
+    (EngAdmitCapacityExceeded) (EngBadPayload) (EngFrameTooLarge) (EngInvariantErr))
 
   ;; Constant error text (no value is formatted).
   (def eng-err-msg ((e EngErr)) -> str
@@ -94,14 +82,8 @@
       ((EngBadPayload) 12) ((EngFrameTooLarge) 13) ((EngInvariantErr) 14)))
 
   ;; Immutable persistent snapshot of one table (optional lazy RowSegView + delta overlay + tombstones).
-  (struct TableSnap
-    (table val/MobileTable)
-    (pk-idx i64)
-    (delta-rows (map i64 dbt/DbRow))
-    (tombstones (map i64 bool))
-    (seg-view (? rsv/RowSegView))
-    (row-count i64)
-    (live-bytes i64)
+  (struct TableSnap (table val/MobileTable) (pk-idx i64) (delta-rows (map i64 dbt/DbRow))
+    (tombstones (map i64 bool)) (seg-view (? rsv/RowSegView)) (row-count i64) (live-bytes i64)
     (pinned-seg-bytes i64))
 
   ;; Materialize the full row map for ts, propagating any RowSegView corruption or schema failure.
@@ -120,43 +102,25 @@
 
   ;; Look up a single row in ts in O(1) for delta/tombstone or O(log N) on RowSegView without full-table decode.
   (def tablesnap-get-row ((ts TableSnap) (pk i64)) -> (res/Result (? dbt/DbRow) EngErr)
-    (let ((delta (tablesnap-delta-rows ts))
-          (sv (tablesnap-seg-view ts)))
-      (cond
-        ((has delta pk) (res/Ok (get delta pk)))
-        ((has (tablesnap-tombstones ts) pk) (res/Ok nil))
-        ((null sv) (res/Ok nil))
-        (t (let ((tid (dbt/tableschema-id (val/mobiletable-schema (tablesnap-table ts)))))
-             (match (rsv/row-seg-get sv tid pk)
-               ((res/Err e) (res/Err (map-codec-err e)))
-               ((res/Ok r) (res/Ok r))))))))
+    (let ((hit (get-or (tablesnap-delta-rows ts) pk nil)))
+      (if (not (null hit))
+        (res/Ok hit)
+        (let ((sv (tablesnap-seg-view ts)))
+          (if (or (null sv) (has (tablesnap-tombstones ts) pk))
+            (res/Ok nil)
+            (match (rsv/row-seg-get sv (dbt/tableschema-id (val/mobiletable-schema (tablesnap-table ts))) pk)
+              ((res/Err e) (res/Err (map-codec-err e))) ((res/Ok r) (res/Ok r))))))))
 
   ;; Immutable persistent snapshot of all tables and canonical ADSC v1 schema bytes at a point in the LSN sequence.
-  (struct DbSnap
-    (schema-version i64)
-    (schema-fp str)
-    (schema-bytes str)
-    (tables (map i64 TableSnap))
+  (struct DbSnap (schema-version i64) (schema-fp str) (schema-bytes str) (tables (map i64 TableSnap))
     (total-live-bytes i64))
 
   ;; One staged commit in ascending LSN order (with retained prior-version bytes held until flush).
-  (struct StagedEntry
-    (lsn i64)
-    (snap DbSnap)
-    (frame-bytes i64)
-    (appended bool)
-    (flush-before-publish bool)
-    (ckpt-est i64)
-    (retained-delta i64)
-    (sets-rebuild-fence bool))
+  (struct StagedEntry (lsn i64) (snap DbSnap) (frame-bytes i64) (appended bool) (flush-before-publish bool)
+    (ckpt-est i64) (retained-delta i64) (sets-rebuild-fence bool))
 
   ;; One normal-mode commit published ahead of its flush (section 6.4).
-  (struct PubUnflushed
-    (lsn i64)
-    (snap DbSnap)
-    (frame-bytes i64)
-    (ckpt-est i64)
-    (retained-delta i64))
+  (struct PubUnflushed (lsn i64) (snap DbSnap) (frame-bytes i64) (ckpt-est i64) (retained-delta i64))
 
   ;; Pending two-phase manifest publication state (section 6.6).
   (data PendingPub
@@ -234,21 +198,11 @@
   (struct StageResult (engine Engine) (lsn i64) (frame-bytes str) (flush-before-publish bool))
 
   ;; Output of `eng-ckpt-start` (shell writes seg-bytes, calls eng-ckpt-seg-written, writes manifest, acks gen).
-  (struct CkptStartResult
-    (engine Engine)
-    (seg-name str)
-    (seg-bytes str)
-    (target-slot i64)
-    (manifest-gen i64)
+  (struct CkptStartResult (engine Engine) (seg-name str) (seg-bytes str) (target-slot i64) (manifest-gen i64)
     (manifest-bytes str))
 
   ;; Output of `eng-rotate-start` (shell writes log-header, writes manifest, calls eng-on-manifest-published).
-  (struct RotateStartResult
-    (engine Engine)
-    (log-name str)
-    (log-header str)
-    (target-slot i64)
-    (manifest-gen i64)
+  (struct RotateStartResult (engine Engine) (log-name str) (log-header str) (target-slot i64) (manifest-gen i64)
     (manifest-bytes str))
 
   ;; Output of `eng-on-manifest-published` (obsolete files now safe to delete on disk).
@@ -581,15 +535,15 @@
   (def eng-get-row ((eng Engine) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) EngErr)
     (if (engine-poisoned eng)
       (res/Err (EngPoisoned))
-      (let ((tbls (dbsnap-tables (engine-pub-snap eng))))
-        (if (not (has tbls tid)) (res/Err (EngNotFound)) (tablesnap-get-row (get tbls tid) pk)))))
+      (let ((ts (get-or (dbsnap-tables (engine-pub-snap eng)) tid nil)))
+        (if (null ts) (res/Err (EngNotFound)) (tablesnap-get-row ts pk)))))
 
   ;; Read one row from the newest STAGED snapshot of eng in O(1)/O(log N) (for duplicate-key / update validation).
   (def eng-get-staged-row ((eng Engine) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) EngErr)
     (if (engine-poisoned eng)
       (res/Err (EngPoisoned))
-      (let ((tbls (dbsnap-tables (engine-staged-head-snap eng))))
-        (if (not (has tbls tid)) (res/Err (EngNotFound)) (tablesnap-get-row (get tbls tid) pk)))))
+      (let ((ts (get-or (dbsnap-tables (engine-staged-head-snap eng)) tid nil)))
+        (if (null ts) (res/Err (EngNotFound)) (tablesnap-get-row ts pk)))))
 
   ;; Latch the rebuild/log-limit checkpoint fence so writes wait until a checkpoint clears it (section 6.8 step 4).
   (def eng-set-rebuild-fence ((eng Engine)) -> Engine
@@ -612,81 +566,82 @@
       (let ((tbls (dbsnap-tables (engine-pub-snap eng))))
         (if (not (has tbls tid)) (res/Err (EngNotFound)) (res/Ok (tablesnap-row-count (get tbls tid)))))))
 
-  ;; Apply one WriteOp against snap, returning `(next-snap . replaced-old-bytes)` (100% checked, RowSegView-aware).
-  (def- apply-one-op ((snap DbSnap) (op cd/WriteOp)) -> (res/Result (pair DbSnap i64) EngErr)
-    (let ((tbls (dbsnap-tables snap)))
-      (match op
-        ((cd/OpPut tid row)
-         (if (not (has tbls tid))
-           (res/Err (EngNotFound))
-           (let* ((ts (get tbls tid)) (mt (tablesnap-table ts)) (pki (tablesnap-pk-idx ts)))
-             (match (val/validate-row-checked mt pki row)
-               ((res/Err _) (res/Err (EngSchemaErr)))
-               ((res/Ok crow)
-                (let ((pk (dbt/dbrow-pk crow)))
-                  (match (tablesnap-get-row ts pk)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok old-r)
-                     (let* ((existed (not (null old-r)))
-                            (old-b (if (null old-r) 0 (row-live-bytes mt old-r)))
-                            (new-b (row-live-bytes mt crow)))
-                       (match (if existed (res/Ok (tablesnap-row-count ts))
-                                (ad/admit-table-rows (tablesnap-row-count ts) 1))
-                         ((res/Err e) (res/Err (map-admit-err e)))
-                         ((res/Ok next-rc)
-                          (let* ((tlb (cd/add-u60 (fx- (tablesnap-live-bytes ts) old-b) new-b))
-                                 (tot (cd/add-u60 (fx- (dbsnap-total-live-bytes snap) old-b) new-b))
-                                 (delta (tablesnap-delta-rows ts)) (sv (tablesnap-seg-view ts))
-                                 (from-seg (and existed (not (null sv)) (not (has delta pk))))
-                                 (pin1 (if from-seg (cd/add-u60 (tablesnap-pinned-seg-bytes ts) old-b)
-                                         (tablesnap-pinned-seg-bytes ts)))
-                                 (tombs (tablesnap-tombstones ts))
-                                 (tombs1 (if (has tombs pk) (del tombs pk) tombs)))
-                            (if (or (fx< tlb 0) (fx< tot 0) (fx< pin1 0))
-                              (res/Err (EngAdmitCapacityExceeded))
-                              (let ((ts1 (make-tablesnap mt pki (put delta pk crow) tombs1 sv next-rc tlb pin1)))
-                                (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap)
-                                                           (dbsnap-schema-bytes snap) (put tbls tid ts1) tot)
-                                              old-b))))))))))))))))
-        ((cd/OpDel tid pk)
-         (if (not (has tbls tid))
-           (res/Err (EngNotFound))
-           (let ((ts (get tbls tid)))
-             (match (tablesnap-get-row ts pk)
-               ((res/Err e) (res/Err e))
-               ((res/Ok old-r)
-                (if (null old-r)
-                  (res/Ok (cons snap 0))
-                  (let* ((mt (tablesnap-table ts)) (sv (tablesnap-seg-view ts))
-                         (delta (tablesnap-delta-rows ts)) (tombs (tablesnap-tombstones ts))
-                         (from-seg (and (not (null sv)) (not (has delta pk))))
-                         (delta1 (if (has delta pk) (del delta pk) delta))
-                         (old-b (row-live-bytes mt old-r))
-                         (pin1 (if from-seg (cd/add-u60 (tablesnap-pinned-seg-bytes ts) old-b)
-                                 (tablesnap-pinned-seg-bytes ts))))
-                    (if (fx< pin1 0)
-                      (res/Err (EngAdmitCapacityExceeded))
-                      (match (if (null sv) (res/Ok nil) (rsv/row-seg-has sv tid pk))
-                        ((res/Err e) (res/Err (map-codec-err e)))
-                        ((res/Ok in-seg)
-                         (let* ((tombs1 (if in-seg (put tombs pk t) tombs))
-                                (ts1 (make-tablesnap mt (tablesnap-pk-idx ts) delta1 tombs1 sv
-                                                     (fx- (tablesnap-row-count ts) 1)
-                                                     (fx- (tablesnap-live-bytes ts) old-b) pin1)))
-                           (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap)
-                                                      (dbsnap-schema-bytes snap) (put tbls tid ts1)
-                                                      (fx- (dbsnap-total-live-bytes snap) old-b))
-                                         old-b))))))))))))))))
+  ;; Apply one WriteOp against TableSnap ts and running total-live-bytes tot-live;
+  ;; returns `(next-ts . (next-tot-live . replaced-old-bytes))`.
+  (def- apply-one-op-ts ((ts TableSnap) (op cd/WriteOp) (tot-live i64))
+      -> (res/Result (pair TableSnap (pair i64 i64)) EngErr)
+    (match op
+      ((cd/OpPut _ row)
+       (let ((mt (tablesnap-table ts)) (pki (tablesnap-pk-idx ts)))
+         (match (val/validate-row-checked mt pki row)
+           ((res/Err _) (res/Err (EngSchemaErr)))
+           ((res/Ok crow)
+            (let ((pk (dbt/dbrow-pk crow)))
+              (match (tablesnap-get-row ts pk)
+                ((res/Err e) (res/Err e))
+                ((res/Ok old-r)
+                 (let* ((ex (not (null old-r))) (old-b (if (null old-r) 0 (row-live-bytes mt old-r)))
+                        (new-b (row-live-bytes mt crow)))
+                   (match (if ex (res/Ok (tablesnap-row-count ts)) (ad/admit-table-rows (tablesnap-row-count ts) 1))
+                     ((res/Err e) (res/Err (map-admit-err e)))
+                     ((res/Ok nrc)
+                      (let* ((tlb (cd/add-u60 (fx- (tablesnap-live-bytes ts) old-b) new-b))
+                             (tot (cd/add-u60 (fx- tot-live old-b) new-b))
+                             (delta (tablesnap-delta-rows ts)) (sv (tablesnap-seg-view ts))
+                             (pin1 (if (and ex (not (null sv)) (not (has delta pk)))
+                                     (cd/add-u60 (tablesnap-pinned-seg-bytes ts) old-b)
+                                     (tablesnap-pinned-seg-bytes ts)))
+                             (tm (tablesnap-tombstones ts))
+                             (tm1 (if (and (not (null sv)) (has tm pk)) (del tm pk) tm)))
+                        (if (or (fx< tlb 0) (fx< tot 0) (fx< pin1 0))
+                          (res/Err (EngAdmitCapacityExceeded))
+                          (res/Ok (cons (make-tablesnap mt pki (put delta pk crow) tm1 sv nrc tlb pin1)
+                                        (cons tot old-b)))))))))))))))
+      ((cd/OpDel tid pk)
+       (match (tablesnap-get-row ts pk)
+         ((res/Err e) (res/Err e))
+         ((res/Ok old-r)
+          (if (null old-r)
+            (res/Ok (cons ts (cons tot-live 0)))
+            (let* ((mt (tablesnap-table ts)) (sv (tablesnap-seg-view ts)) (delta (tablesnap-delta-rows ts))
+                   (old-b (row-live-bytes mt old-r))
+                   (pin1 (if (and (not (null sv)) (not (has delta pk)))
+                           (cd/add-u60 (tablesnap-pinned-seg-bytes ts) old-b) (tablesnap-pinned-seg-bytes ts)))
+                   (d1 (if (has delta pk) (del delta pk) delta)))
+              (if (fx< pin1 0)
+                (res/Err (EngAdmitCapacityExceeded))
+                (match (if (null sv) (res/Ok nil) (rsv/row-seg-has sv tid pk))
+                  ((res/Err e) (res/Err (map-codec-err e)))
+                  ((res/Ok in-s)
+                   (let ((tm1 (if in-s (put (tablesnap-tombstones ts) pk t) (tablesnap-tombstones ts))))
+                     (res/Ok (cons (make-tablesnap mt (tablesnap-pk-idx ts) d1 tm1 sv
+                                                   (fx- (tablesnap-row-count ts) 1)
+                                                   (fx- (tablesnap-live-bytes ts) old-b) pin1)
+                                   (cons (fx- tot-live old-b) old-b))))))))))))))
+
+  ;; Apply WriteOps sequentially while caching the active TableSnap across consecutive ops on the same tid.
+  (def- apply-ops-cached ((snap DbSnap) (tbls (map i64 TableSnap)) (cur-tid i64) (cur-ts (? TableSnap))
+                          (tot-live i64) (ops (list cd/WriteOp)) (rep-acc i64))
+      -> (res/Result (pair DbSnap i64) EngErr)
+    (if (null ops)
+      (res/Ok (cons (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap) (dbsnap-schema-bytes snap)
+                                 (if (null cur-ts) tbls (put tbls cur-tid cur-ts)) tot-live) rep-acc))
+      (let* ((op (car ops)) (tid (match op ((cd/OpPut t0 _) t0) ((cd/OpDel t0 _) t0)))
+             (same (and (not (null cur-ts)) (fx= tid cur-tid)))
+             (tbls1 (if (or same (null cur-ts)) tbls (put tbls cur-tid cur-ts)))
+             (ts0 (if same cur-ts (get-or tbls1 tid nil))))
+        (if (null ts0)
+          (res/Err (EngNotFound))
+          (match (apply-one-op-ts ts0 op tot-live)
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (let ((nxt (cd/add-u60 rep-acc (cdr (cdr pr)))))
+               (if (fx< nxt 0) (res/Err (EngAdmitCapacityExceeded))
+                 (apply-ops-cached snap tbls1 tid (car pr) (car (cdr pr)) (cdr ops) nxt)))))))))
 
   ;; Apply WriteOps sequentially to snap, accumulating replaced-old-bytes for retained-snapshot heap accounting.
   (def- apply-ops-loop ((snap DbSnap) (ops (list cd/WriteOp)) (rep-acc i64)) -> (res/Result (pair DbSnap i64) EngErr)
-    (if (null ops)
-      (res/Ok (cons snap rep-acc))
-      (match (apply-one-op snap (car ops))
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let ((nxt (cd/add-u60 rep-acc (cdr pr))))
-           (if (fx< nxt 0) (res/Err (EngAdmitCapacityExceeded)) (apply-ops-loop (car pr) (cdr ops) nxt)))))))
+    (apply-ops-cached snap (dbsnap-tables snap) 0 nil (dbsnap-total-live-bytes snap) ops rep-acc))
 
   ;; ---------------------------------------------------------------------------
   ;; Commit Protocol: Stage, Append-OK, Flush-OK, and S2 IO-Fail Poisoning
@@ -801,7 +756,7 @@
          (match (apply-ops-loop (engine-staged-head-snap eng) ops 0)
            ((res/Err e) (res/Err e))
            ((res/Ok pr-op)
-            (match (cd/admw-encode ops)
+            (match (cd/admw-encode-validated ops)
               ((res/Err e) (res/Err (map-codec-err e)))
               ((res/Ok pay)
                (stage-frame-core eng (lg/ADML-OP-WRITE) (car pr-op) (cdr pr-op) pay nil free-bytes)))))))))
@@ -1621,13 +1576,26 @@
       ((fx> (tablesnap-row-count (get tbls (car tids))) 0) nil)
       (t (all-tables-empty-p (cdr tids) tbls))))
 
+  ;; Load rows of one table into TableSnap ts with running total-live-bytes (100% tail-recursive).
+  (def- load-table-rows-ts ((ts TableSnap) (tid i64) (tot-live i64) (rows (list dbt/DbRow)))
+      -> (res/Result (pair TableSnap i64) EngErr)
+    (if (null rows)
+      (res/Ok (cons ts tot-live))
+      (match (apply-one-op-ts ts (cd/OpPut tid (car rows)) tot-live)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (load-table-rows-ts (car pr) tid (car (cdr pr)) (cdr rows))))))
+
   ;; Load rows of one table into snap (100% tail-recursive).
   (def- load-table-rows ((snap DbSnap) (tid i64) (rows (list dbt/DbRow))) -> (res/Result DbSnap EngErr)
-    (if (null rows)
-      (res/Ok snap)
-      (match (apply-one-op snap (cd/OpPut tid (car rows)))
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr) (load-table-rows (car pr) tid (cdr rows))))))
+    (let* ((tbls (dbsnap-tables snap))
+           (ts0 (get-or tbls tid nil)))
+      (if (null ts0)
+        (res/Err (EngNotFound))
+        (match (load-table-rows-ts ts0 tid (dbsnap-total-live-bytes snap) rows)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (res/Ok (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap)
+                                (dbsnap-schema-bytes snap) (put tbls tid (car pr)) (cdr pr))))))))
 
   ;; Load all decoded AdrsTableRows into snap, rejecting any tid absent from the embedded schema (100% tail-rec).
   (def- load-adrs-tables ((snap DbSnap) (xs (list cd/AdrsTableRows))) -> (res/Result DbSnap EngErr)
