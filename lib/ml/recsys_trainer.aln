@@ -129,9 +129,9 @@
     (let (((v0 !f32-vec) (f32-vec-make n 0.0)))
       (fill-init-f32v-loop v0 0 n seed scale)))
 
-  ;; Smallest power of two >= n (minimum 16).
+  ;; Smallest power of two >= n (minimum 16, capped at 2^59 to prevent 61-bit shift wraparound).
   (def- next-pow2 ((n i64) (p i64)) -> i64
-    (if (fx>= p n) p (next-pow2 n (fxshl p 1))))
+    (if (or (fx>= p n) (fx>= p 576460752303423488)) p (next-pow2 n (fxshl p 1))))
 
   ;; Frees a list of positive GPU handles, collecting the first error while freeing all remaining handles.
   (def- free-handles-loop! ((sess rt/RtSession) (hs (list i64)) (err0 (? str)))
@@ -384,19 +384,52 @@
   ;; Trainer Creation & Teardown
   ;; ---------------------------------------------------------------------------
 
+  ;; True iff positive a * b <= lim without fixnum wraparound.
+  (def- prod2-le-p ((a i64) (b i64) (lim i64)) -> bool
+    (and (fx> a 0) (fx> b 0) (fx<= a (fx/ lim b))))
+
+  ;; Validates RecSysTrainCfg hyperparameters and TBE index bounds fail-closed before allocating GPU state.
+  (def- train-cfg-err ((cfg RecSysTrainCfg)) -> str
+    (let ((dc (recsystraincfg-dlrm-cfg cfg))
+          (vc (recsystraincfg-vocab-size cfg))
+          (bl (recsystraincfg-bag-len cfg))
+          (lr (recsystraincfg-lr cfg))
+          (tlr (recsystraincfg-tbe-lr cfg))
+          (b1 (recsystraincfg-beta1 cfg))
+          (b2 (recsystraincfg-beta2 cfg))
+          (ep (recsystraincfg-eps cfg))
+          (wd (recsystraincfg-wd cfg))
+          (mn (recsystraincfg-max-grad-norm cfg)))
+      (cond
+        ((not (dtf/dlrm-train-cfg-ok-p dc)) "invalid DlrmTrainCfg")
+        ((not (eq (dtf/dlrmtraincfg-dt dc) 'f32))
+         "trainer currently requires dt='f32 for TBE+DLRM fusion")
+        ((or (fx<= vc 0) (fx<= bl 0)) "vocab-size and bag-len must be > 0")
+        ((fx> vc 2147483647) "vocab-size exceeds i32 index limit")
+        ((not (prod2-le-p (dtf/dlrmtraincfg-nt dc) vc 1073741823)) "nt * vocab-size exceeds row limit")
+        ((not (prod2-le-p (fx* (dtf/dlrmtraincfg-nt dc) vc) (dtf/dlrmtraincfg-d dc) 16777216))
+         "tbe table element count exceeds the 64 MiB f32 upload limit")
+        ((not (prod2-le-p (dtf/dlrmtraincfg-nt dc) (dtf/dlrmtraincfg-b dc) 2147483647))
+         "nt * batch-size exceeds i32 bag limit")
+        ((not (prod2-le-p (fx* (dtf/dlrmtraincfg-nt dc) (dtf/dlrmtraincfg-b dc)) bl 2147483647))
+         "nt * batch-size * bag-len exceeds i32 CSR offset limit")
+        ((or (not (num/f64-finite-p lr)) (f64< lr 0.0)) "lr must be finite and >= 0")
+        ((or (not (num/f64-finite-p tlr)) (f64< tlr 0.0)) "tbe-lr must be finite and >= 0")
+        ((or (not (num/f64-finite-p b1)) (f64< b1 0.0) (num/f64-ge b1 1.0)) "beta1 must be finite in [0, 1)")
+        ((or (not (num/f64-finite-p b2)) (f64< b2 0.0) (num/f64-ge b2 1.0)) "beta2 must be finite in [0, 1)")
+        ((or (not (num/f64-finite-p ep)) (num/f64-le ep 0.0)) "eps must be finite and > 0")
+        ((or (not (num/f64-finite-p wd)) (f64< wd 0.0)) "wd must be finite and >= 0")
+        ((or (not (num/f64-finite-p mn)) (f64< mn 0.0)) "max-grad-norm must be finite and >= 0 (0 disables clipping)")
+        (t ""))))
+
   ;; Creates a live GPU RecSysTrainer (f32 DLRM-V2 + TBE + multi-tensor AdamW + CUDA-Graph plan).
   (def recsys-train-create! ((sess rt/RtSession) (cfg RecSysTrainCfg))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((dc (recsystraincfg-dlrm-cfg cfg)))
-      (cond
-        ((not (dtf/dlrm-train-cfg-ok-p dc))
-         (cons 'err "recsys-train-create!: invalid DlrmTrainCfg"))
-        ((not (eq (dtf/dlrmtraincfg-dt dc) 'f32))
-         (cons 'err "recsys-train-create!: trainer currently requires dt='f32 for TBE+DLRM fusion"))
-        ((or (fx<= (recsystraincfg-vocab-size cfg) 0) (fx<= (recsystraincfg-bag-len cfg) 0))
-         (cons 'err "recsys-train-create!: vocab-size and bag-len must be > 0"))
-        (t
-         (let* ((prev-det (session-det-flag! sess))
+    (let ((cerr (train-cfg-err cfg)))
+      (if (not (equal cerr ""))
+        (cons 'err (cat "recsys-train-create!: " cerr))
+        (let* ((dc (recsystraincfg-dlrm-cfg cfg))
+               (prev-det (session-det-flag! sess))
                 (_cg (rt/rt-set-plan-cgraph sess (recsystraincfg-use-cgraph cfg)))
                 (_det (rt/rt-set-deterministic sess t))
                 (ls0 (rm/loss-scaler-default))
@@ -449,7 +482,7 @@
                                                            (at tv 0) (at tv 1) (at tv 2) (at tv 3)
                                                            (at tv 4) (at tv 5) (at tv 6) (at tv 7)
                                                            (at tv 8) (at tv 9) (at tv 10) (at tv 11)
-                                                           ls0 0 0 prev-det))))))))))))))))
+                                                           ls0 0 0 prev-det)))))))))))))))
 
   ;; Replaces the trainer's dynamic LossScaler and re-initializes GPU optim-state with its parameters.
   (def recsys-train-set-loss-scaler! ((sess rt/RtSession) (tr RecSysTrainer) (ls rm/LossScaler))

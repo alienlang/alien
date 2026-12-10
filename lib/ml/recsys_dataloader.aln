@@ -484,30 +484,63 @@
   ;; Public DataLoader Lifecycle
   ;; ---------------------------------------------------------------------------
 
-  ;; Validates DlrmDataCfg, returning "" when valid or an error string.
-  (def- dlrm-cfg-err ((c DlrmDataCfg)) -> str
-    (cond
-      ((fx<= (dlrmdatacfg-num-samples c) 0) "num-samples must be > 0")
-      ((fx<= (dlrmdatacfg-batch-size c) 0) "batch-size must be > 0")
-      ((fx< (dlrmdatacfg-num-samples c) (dlrmdatacfg-batch-size c)) "num-samples must be >= batch-size")
-      ((fx<= (dlrmdatacfg-in-dim c) 0) "in-dim must be > 0")
-      ((fx<= (dlrmdatacfg-nt c) 0) "nt must be > 0")
-      ((fx<= (dlrmdatacfg-vocab-size c) 0) "vocab-size must be > 0")
-      ((fx<= (dlrmdatacfg-bag-len c) 0) "bag-len must be > 0")
-      ((equal (dt-wire (dlrmdatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
-      (t "")))
+  ;; True iff positive a * b <= lim without fixnum wraparound.
+  (def- prod2-le-p ((a i64) (b i64) (lim i64)) -> bool
+    (and (fx> a 0) (fx> b 0) (fx<= a (fx/ lim b))))
 
-  ;; Validates HstuDataCfg, returning "" when valid or an error string.
+  ;; Largest BulkTensor upload payload (the 64 MiB runtime string limit), and the i64-vec length limit that bounds the
+  ;; epoch permutation; validating against them keeps create and next fail-closed instead of raising mid-allocation.
+  (def- max-payload-bytes () -> i64 67108864)
+  (def- max-perm-len () -> i64 33554432)
+
+  ;; Validates DlrmDataCfg, returning "" when valid or an error string (guards i32 CSR offsets & upload payloads).
+  (def- dlrm-cfg-err ((c DlrmDataCfg)) -> str
+    (let ((ns (dlrmdatacfg-num-samples c))
+          (b (dlrmdatacfg-batch-size c))
+          (id (dlrmdatacfg-in-dim c))
+          (nt (dlrmdatacfg-nt c))
+          (vc (dlrmdatacfg-vocab-size c))
+          (bl (dlrmdatacfg-bag-len c))
+          (eb (if (eq (dlrmdatacfg-dt c) 'f32) 4 2)))
+      (cond
+        ((fx<= ns 0) "num-samples must be > 0")
+        ((fx> ns (max-perm-len)) "num-samples exceeds the epoch permutation length limit")
+        ((fx<= b 0) "batch-size must be > 0")
+        ((fx< ns b) "num-samples must be >= batch-size")
+        ((fx<= id 0) "in-dim must be > 0")
+        ((fx<= nt 0) "nt must be > 0")
+        ((fx<= vc 0) "vocab-size must be > 0")
+        ((fx> vc 2147483647) "vocab-size exceeds i32 index limit")
+        ((fx<= bl 0) "bag-len must be > 0")
+        ((equal (dt-wire (dlrmdatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
+        ((not (prod2-le-p b id (fx/ (max-payload-bytes) eb))) "batch-size * in-dim exceeds the 64 MiB dense payload limit")
+        ((not (prod2-le-p nt b (fx- (fx/ (max-payload-bytes) 4) 1))) "nt * batch-size exceeds the i32 CSR offsets payload limit")
+        ((not (prod2-le-p (fx* nt b) bl (fx/ (max-payload-bytes) 4)))
+         "nt * batch-size * bag-len exceeds the i32 CSR index payload limit")
+        (t ""))))
+
+  ;; Validates HstuDataCfg, returning "" when valid or an error string (guards i32 cu_seqlens & upload payloads).
   (def- hstu-cfg-err ((c HstuDataCfg)) -> str
-    (cond
-      ((fx<= (hstudatacfg-num-samples c) 0) "num-samples must be > 0")
-      ((fx<= (hstudatacfg-batch-size c) 0) "batch-size must be > 0")
-      ((fx< (hstudatacfg-num-samples c) (hstudatacfg-batch-size c)) "num-samples must be >= batch-size")
-      ((fx<= (hstudatacfg-d-model c) 0) "d-model must be > 0")
-      ((fx<= (hstudatacfg-min-seq-len c) 0) "min-seq-len must be > 0")
-      ((fx< (hstudatacfg-max-seq-len c) (hstudatacfg-min-seq-len c)) "max-seq-len must be >= min-seq-len")
-      ((equal (dt-wire (hstudatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
-      (t "")))
+    (let ((ns (hstudatacfg-num-samples c))
+          (b (hstudatacfg-batch-size c))
+          (dm (hstudatacfg-d-model c))
+          (mn (hstudatacfg-min-seq-len c))
+          (mx (hstudatacfg-max-seq-len c))
+          (eb (if (eq (hstudatacfg-dt c) 'f32) 4 2)))
+      (cond
+        ((fx<= ns 0) "num-samples must be > 0")
+        ((fx> ns (max-perm-len)) "num-samples exceeds the epoch permutation length limit")
+        ((fx<= b 0) "batch-size must be > 0")
+        ((fx< ns b) "num-samples must be >= batch-size")
+        ((fx<= dm 0) "d-model must be > 0")
+        ((fx<= mn 0) "min-seq-len must be > 0")
+        ((fx< mx mn) "max-seq-len must be >= min-seq-len")
+        ((equal (dt-wire (hstudatacfg-dt c)) "") "dt must be 'f32, 'bf16, or 'f16")
+        ((not (prod2-le-p b mx 2147483647)) "batch-size * max-seq-len exceeds i32 cu_seqlens limit")
+        ((fx>= b (fx/ (max-payload-bytes) 4)) "batch-size exceeds the i32 cu_seqlens payload limit")
+        ((not (prod2-le-p (fx* b mx) dm (fx/ (max-payload-bytes) eb)))
+         "batch-size * max-seq-len * d-model exceeds the 64 MiB token payload limit")
+        (t ""))))
 
   ;; Creates a double-buffered GPU RecSysLoader for tabular DLRM-V2 training/eval.
   (def recsys-loader-create-dlrm! ((sess rt/RtSession) (cfg DlrmDataCfg))
