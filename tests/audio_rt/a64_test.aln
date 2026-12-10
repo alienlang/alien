@@ -82,10 +82,38 @@
          (match (ea/emit-a64-elf p-fit) ((res/Ok _) t) (_ nil))
          (match (ea/emit-a64-elf p-big) ((res/Err _) t) (_ nil)))))
 
+;; Build `n`-deep right-nested fused scalar `XSelect(XFCmp(...))` chain (regression for Sol HIGH select-depth).
+(def- mk-deep-select ((n i64)) -> ir/Expr
+  (if (fx<= n 0)
+    (ir/XF32 0)
+    (ir/XSelect (ir/TF32) (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0)) (ir/XF32 1065353216)
+                (mk-deep-select (fx- n 1)))))
+
+;; Build `n`-deep `IAdd(..., IConst 1)` chain (regression for Sol MEDIUM O(N) constant-peeling).
+(def- mk-deep-iadd ((n i64)) -> ir/IExpr
+  (if (fx<= n 0) (ir/IVar "i") (ir/IAdd (mk-deep-iadd (fx- n 1)) (ir/IConst 1))))
+
+;; Regression test: 32-deep fused scalar select chain + 30-deep IAdd index emit & pass `a64_audit` cleanly!
+(def- t-regalloc-regressions () -> bool
+  (let* ((st-sel (ir/make-step "sel32" (ir/SKFrame) 1 1 (list (ir/SOut 0 (mk-deep-select 32)))))
+         (k-sel (ir/make-kernel "adsp_sel32_reg" 64 1 1 (list 48000) 4 8 4 t 16384 nil (list st-sel)))
+         (p-sel (sc/program-build k-sel 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (regs-i (list (ir/make-region "arr" (ir/EF32) 32 16 (ir/KState) "j30")))
+         (st-i (ir/make-step "j30" (ir/SKFrame) 1 1
+                             (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                                   (ir/SFor "i" 2
+                                     (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
+                                                                    (ir/XLoad (ir/TF32) "arr" (mk-deep-iadd 30))))))
+                                   (ir/SOut 0 (ir/XVar "acc")))))
+         (k-i (ir/make-kernel "adsp_j30_reg" 64 1 1 (list 48000) 4 8 4 t 16384 regs-i (list st-i)))
+         (p-i (sc/program-build k-i 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+    (and (match (ea/emit-a64-elf p-sel) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-elf p-i) ((res/Ok _) t) (_ nil)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-emit-certified) (t-reject-unfused)) 1))
+  (first-fail (list (t-emit-certified) (t-reject-unfused) (t-regalloc-regressions)) 1))
