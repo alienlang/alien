@@ -566,7 +566,14 @@
         (equal (mp-text "multipart/form-data; boundary=x" "--x\r\n--X--a: 1\r\n\r\nv\r\n--x--") "-@-=v")
         (match (reencode2 "multipart/form-data; boundary=x" "--x\r\n--X--a: 1\r\n\r\nv\r\n--x--" "x") ((res/Ok _) t) (_ nil))
         (equal (mp-text "multipart/form-data; boundary=B" (cat "--B\na:" (rep "v" 16380) "\n\nbody\n--B--")) "ERR")
-        (match (reencode2 "multipart/form-data; boundary=B" (cat "--B\na:" (rep "v" 16377) "\n\nbody\n--B--") "B") ((res/Ok _) t) (_ nil)))
+        (match (reencode2 "multipart/form-data; boundary=B" (cat "--B\na:" (rep "v" 16377) "\n\nbody\n--B--") "B") ((res/Ok _) t) (_ nil))
+        (err-is (m/multipart-part-new (rep "a" 16375) nil nil "") "mime: formatted header exceeds 16384 bytes")
+        (match (m/rfc2047-decode (sub (rep "=?UTF-8?Q?a?= " 1170) 0 16379)) ((res/Ok d) (fx= (len d) 1170)) (_ nil))
+        (let ((huge (int (cat "1" (rep "0" 350)))))
+          (and (fx= (m/mimeopts-max-bytes (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 67108864)
+               (fx= (m/mimeopts-max-parts (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 0)
+               (fx= (m/mimeopts-max-headers-per-part (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 0)
+               (fx= (m/mimeopts-max-header-bytes (m/mime-opts huge (- 0 huge) (f64 "nan") (f64 "inf"))) 0))))
       0)))
 
 ;; Parses with ct, re-encodes with boundary b and requires the re-parse to return equal parts.

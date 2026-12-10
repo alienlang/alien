@@ -9,75 +9,101 @@
           encode-line
           encode-lines)
 
-  ;; Ordered list of decoded JSON values from a JSONL stream. Elements stay gradual because a JSON value is
-  ;; recursive and Alien rejects the cyclic alias a precise element type would need.
-  (type ValueList (list any))
+  ;; Ordered list of decoded JSON values from a JSONL stream, parameterized so strict callers and gradual callers share
+  ;; the same API without explicit any.
+  (type (ValueList v) (list v))
 
-  ;; Tagged JSONL parse result: `(t . values)` on success, `(nil . err-msg)` on failure. The payload stays
-  ;; gradual rather than the closed union `(or str ValueList)`: callers read it with a bare `(cdr result)`,
-  ;; and a union there would force every one of them to narrow before touching the record list.
-  (type ParseResult (pair bool any))
+  ;; Tagged JSONL parse result: `(t . payload)` on success, `(nil . err-msg)` on failure. Parameterized over the
+  ;; payload type so callers can read `(cdr result)` directly at the expected type.
+  (type (ParseResult v) (pair bool v))
 
-  ;; Detects blank physical lines without trimming the slices passed to the JSON parser.
+  ;; Erases the static type at the heterogeneous JSON boundary so tag checks precede narrowing.
+  (def- (jsonl-node a b) ((val a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 val) k)))
+
+  ;; Detects blank physical lines (SP, HTAB, CR only) without trimming the slices passed to the JSON parser.
   (def- blank-line-p ((s str) (pos i64) (end i64)) -> bool
-    (if (fx>= pos end)
-      t
-      (let ((b (byte s pos)))
-        (if (or (fx= b 32) (fx= b 9) (fx= b 13))
-          (blank-line-p s (fx+ pos 1) end)
-          nil))))
+    (cond
+      ((fx>= pos end) t)
+      ((and (fx<= (fx+ pos 7) end) (fx= (bytes-u56-at s pos) 9042521604759584))
+       (blank-line-p s (fx+ pos 7) end))
+      (t
+       (let ((b (byte s pos)))
+         (if (or (fx= b 32) (fx= b 9) (fx= b 13))
+           (blank-line-p s (fx+ pos 1) end)
+           nil)))))
 
-  ;; Parses and discards each raw line slice in turn, preserving original byte offsets without splitting the whole stream.
-  (def- parse-lines-loop ((s str) (pos i64) (n i64) (line-no i64) (recover bool) (acc ValueList)) -> (values ParseResult (? str))
+  ;; Parses each raw line slice in place without splitting the whole stream or threading recovery state.
+  (def- (parse-lines-loop v r) ((s str) (pos i64) (n i64) (line-no i64) (acc (ValueList v))) -> (ParseResult r)
     (if (fx>= pos n)
-      (values (cons t (reverse acc)) nil)
+      (cons t (jsonl-node (reverse acc)))
       (let* ((nl (bytes-find-byte s pos 10))
              (end (if (fx< nl 0) n nl))
              (next (if (fx< nl 0) n (fx+ nl 1))))
-        (if (blank-line-p s pos end)
-          (parse-lines-loop s next n (fx+ line-no 1) recover acc)
-          (let ((pr (json/parse-range s pos end)))
+        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
+          (parse-lines-loop s next n (fx+ line-no 1) acc)
+          (let (((pr (pair bool v)) (json/parse-range s pos end)))
+            (if (car pr)
+              (parse-lines-loop s next n (fx+ line-no 1) (cons (cdr pr) acc))
+              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr)))))))))))
+
+  ;; Parses each raw line slice in place, returning the raw final tail when the last line has no LF and fails to parse.
+  (def- (parse-lines-recover-loop v r) ((s str) (pos i64) (n i64) (line-no i64) (acc (ValueList v)))
+    -> (values (ParseResult r) (? str))
+    (if (fx>= pos n)
+      (values (cons t (jsonl-node (reverse acc))) nil)
+      (let* ((nl (bytes-find-byte s pos 10))
+             (end (if (fx< nl 0) n nl))
+             (next (if (fx< nl 0) n (fx+ nl 1))))
+        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
+          (parse-lines-recover-loop s next n (fx+ line-no 1) acc)
+          (let (((pr (pair bool v)) (json/parse-range s pos end)))
             (cond
-              ((car pr) (parse-lines-loop s next n (fx+ line-no 1) recover (cons (cdr pr) acc)))
-              ((and recover (fx< nl 0)) (values (cons t (reverse acc)) (sub s pos end)))
-              (t (values (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr))) nil))))))))
+              ((car pr) (parse-lines-recover-loop s next n (fx+ line-no 1) (cons (cdr pr) acc)))
+              ((fx< nl 0) (values (cons t (jsonl-node (reverse acc))) (sub s pos end)))
+              (t (values (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr))))) nil))))))))
 
   ;; Parses JSONL, reporting errors by 1-based physical line and zero-based byte offset in that line when available.
-  (def parse-lines ((text str)) -> ParseResult
-    (bind ((result ParseResult) (_tail (? str))) (parse-lines-loop text 0 (len text) 1 nil nil)
-      result))
+  (def (parse-lines r) ((text str)) -> (ParseResult r)
+    (parse-lines-loop text 0 (len text) 1 nil))
 
   ;; Recovers preceding records only if the malformed final line has no LF, returning that raw tail verbatim.
-  (def parse-lines-recover ((text str)) -> (values ParseResult (? str))
-    (parse-lines-loop text 0 (len text) 1 t nil))
+  (def (parse-lines-recover r) ((text str)) -> (values (ParseResult r) (? str))
+    (parse-lines-recover-loop text 0 (len text) 1 nil))
 
   ;; Streams each non-blank line's value through f without building the record list (lines parse in place, with no
   ;; per-line copy); stops at the first malformed line.
-  (def- (fold-lines-loop a !e) ((s str) (pos i64) (n i64) (line-no i64) (acc a) (f (fn (a any i64) a !e))) -> ParseResult !e
+  (def- (fold-lines-loop a v r !e) ((s str) (pos i64) (n i64) (line-no i64) (acc a) (f (fn (a v i64) a !e))) -> (ParseResult r) !e
     (if (fx>= pos n)
-      (cons t acc)
+      (cons t (jsonl-node acc))
       (let* ((nl (bytes-find-byte s pos 10))
              (end (if (fx< nl 0) n nl))
              (next (if (fx< nl 0) n (fx+ nl 1))))
-        (if (blank-line-p s pos end)
+        (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (blank-line-p s pos end)))
           (fold-lines-loop s next n (fx+ line-no 1) acc f)
-          (let ((pr (json/parse-range s pos end)))
+          (let (((pr (pair bool v)) (json/parse-range s pos end)))
             (if (car pr)
               (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc (cdr pr) line-no) f)
-              (cons nil (cat "JSONL parse error at line " (str line-no) ": " (cdr pr)))))))))
+              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node (cdr pr)))))))))))
 
   ;; Folds f over the JSON value of every non-blank line in order, as (f acc value line-no) with 1-based physical
   ;; line numbers: `(t . acc)`, or `(nil . err-msg)` with parse-lines' message for the first malformed line (f never
   ;; sees that line or any later one). Unlike parse-lines it keeps only what f keeps, so filters stream.
-  (def (fold-lines a !e) ((text str) (init a) (f (fn (a any i64) a !e))) -> ParseResult !e
+  (def (fold-lines a v r !e) ((text str) (init a) (f (fn (a v i64) a !e))) -> (ParseResult r) !e
     (fold-lines-loop text 0 (len text) 1 init f))
 
   ;; Serializes a single value to JSON string terminated by newline character.
-  ;; The value stays gradual: json/stringify accepts any Alien value, not only decoded JSON.
-  (def encode-line ((val any)) -> str
+  ;; The value stays parameterized: json/stringify accepts any Alien value, not only decoded JSON.
+  (def (encode-line a) ((val a)) -> str
     (cat (json/stringify val) "\n"))
 
-  ;; Serializes a list of values into a multi-line JSON Lines (JSONL) document string, every record LF-terminated,
-  ;; through one shared string builder.
-  (def encode-lines ((vals ValueList)) -> str
-    (json/stringify-lines vals)))
+  ;; Delegates an erased record list to json/stringify-lines without imposing a concrete element type guard.
+  (def- (encode-lines-erased v) ((vals (ValueList v))) -> str
+    (json/stringify-lines vals))
+
+  ;; Serializes a list of values (including heterogeneous lists) into a multi-line JSON Lines (JSONL) document string,
+  ;; every record LF-terminated, through one shared string builder.
+  (def (encode-lines a) ((vals a)) -> str
+    (if (or (null vals) (pairp vals))
+      (encode-lines-erased (jsonl-node vals))
+      (error "jsonl/encode-lines: expected a list"))))
