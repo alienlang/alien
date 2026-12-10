@@ -3035,10 +3035,13 @@ static int32_t db_read_response_locked(AdmDbHandle *h, uint8_t *resp_buf, size_t
     /* Drain preserved committed pump response first without re-executing any mutation. */
     if (h->pending_pump_resp != NULL) {
         *out_resp_len = h->pending_pump_len;
-        if (resp_buf != NULL && h->pending_pump_len > resp_cap) {
+        if (h->pending_pump_len > resp_cap) {
             return ADM_ERR_CAPACITY_EXCEEDED;
         }
-        if (resp_buf != NULL && h->pending_pump_len > 0u) {
+        if (resp_buf == NULL && h->pending_pump_len > 0u) {
+            return ADM_ERR_BAD_ARG;
+        }
+        if (h->pending_pump_len > 0u) {
             memcpy(resp_buf, h->pending_pump_resp, h->pending_pump_len);
         }
         free(h->pending_pump_resp);
@@ -3428,29 +3431,19 @@ static int32_t db_check_live(AdmDbHandle *h) {
     return ADM_OK;
 }
 
-static int32_t copy_resp_out(const uint8_t *src, size_t src_len, uint8_t *resp_buf, size_t resp_cap,
-                             size_t *out_resp_len) {
-    *out_resp_len = src_len;
-    if (resp_buf != NULL) {
-        if (src_len > resp_cap) {
-            return ADM_ERR_CAPACITY_EXCEEDED;
-        }
-        if (src_len > 0u) {
-            memcpy(resp_buf, src, src_len);
-        }
-    }
-    return ADM_OK;
-}
-
-/* Deliver a committed pump response; if resp_cap is undersized, preserve it in
- * h->pending_pump_resp so adm_db_read_response() can drain it without re-running the mutation. */
-static int32_t deliver_pump_resp(AdmDbHandle *h, const uint8_t *src, size_t src_len,
-                                 uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
+static void clear_pending_pump_resp(AdmDbHandle *h) {
     free(h->pending_pump_resp);
     h->pending_pump_resp = NULL;
     h->pending_pump_len = 0u;
+}
+
+/* Deliver a pump response; if resp_cap is undersized, preserve it in
+ * h->pending_pump_resp so adm_db_read_response() can drain it without re-running the mutation. */
+static int32_t deliver_pump_resp(AdmDbHandle *h, const uint8_t *src, size_t src_len,
+                                 uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len) {
+    clear_pending_pump_resp(h);
     *out_resp_len = src_len;
-    if (resp_buf != NULL && src_len > resp_cap) {
+    if (src_len > resp_cap) {
         uint8_t *copy = (uint8_t *)malloc(src_len > 0u ? src_len : 1u);
         if (copy != NULL && src_len > 0u) {
             memcpy(copy, src, src_len);
@@ -3795,6 +3788,7 @@ int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t wr
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
+    clear_pending_pump_resp(h);
 
     uint8_t *wresp = NULL;
     size_t wlen = 0u;
@@ -3813,7 +3807,7 @@ int32_t adm_db_write_raw(AdmDbHandle *h, const uint8_t *write_req_buf, size_t wr
         return ADM_ERR_BAD_RECORD;
     }
     if (admr_st != ADM_ADMR_STATUS_OK) {
-        st = copy_resp_out(wresp, wlen, resp_buf, resp_cap, out_resp_len);
+        st = deliver_pump_resp(h, wresp, wlen, resp_buf, resp_cap, out_resp_len);
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
@@ -3985,6 +3979,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
+    clear_pending_pump_resp(h);
 
     /* Ensure published == durable before checkpointing (required for synced ADRG segments). */
     if (h->dur_mode != (int32_t)ADM_DUR_MODE_NONE && h->appended_lsn > h->flushed_lsn) {
@@ -4020,7 +4015,7 @@ int32_t adm_db_maintain_checkpoint(AdmDbHandle *h, uint8_t *resp_buf, size_t res
     }
     if (admr_st != ADM_ADMR_STATUS_OK) {
         abuf_free(&body);
-        st = copy_resp_out(ckpt_resp, ckpt_len, resp_buf, resp_cap, out_resp_len);
+        st = deliver_pump_resp(h, ckpt_resp, ckpt_len, resp_buf, resp_cap, out_resp_len);
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
@@ -4273,6 +4268,7 @@ static int32_t sync_step_durable_internal(AdmDbHandle *h, const uint8_t *req_buf
         pthread_mutex_unlock(&h->op_mu);
         return st;
     }
+    clear_pending_pump_resp(h);
 
     /* Execute sync op and preserve its original ADMR response in an allocated buffer. */
     uint8_t *orig_resp = NULL;
@@ -4290,7 +4286,7 @@ static int32_t sync_step_durable_internal(AdmDbHandle *h, const uint8_t *req_buf
         return ADM_ERR_BAD_RECORD;
     }
     if (admr_st != ADM_ADMR_STATUS_OK) {
-        st = copy_resp_out(orig_resp, orig_len, resp_buf, resp_cap, out_resp_len);
+        st = deliver_pump_resp(h, orig_resp, orig_len, resp_buf, resp_cap, out_resp_len);
         free(orig_resp);
         pthread_mutex_unlock(&h->op_mu);
         return st;
