@@ -151,6 +151,18 @@
                     "  mov.u32 %r69, smem;"
                     "  mov.b16 %h7, 0;"))))
 
+  ;; Emits a single-predicate NULL check over all ptrs using unsigned min into %rd30 (0 iff any ptr == 0).
+  (def- null-ptr-min-lines ((ptrs (list str)) (first bool)) -> (list str)
+    (if (null ptrs) nil
+      (cons (if first (cat "mov.u64 %rd30, " (car ptrs))
+              (cat "min.u64 %rd30, %rd30, " (car ptrs)))
+            (null-ptr-min-lines (cdr ptrs) nil))))
+
+  ;; Emits NULL-pointer guard into %p29 (true iff any register in ptrs is 0).
+  (def- null-ptr-check ((ptrs (list str))) -> (list str)
+    (append (null-ptr-min-lines ptrs t)
+            (list "setp.eq.u64 %p29, %rd30, 0")))
+
   ;; Fail-closed CTA-uniform guard for 64x128x32 grouped-MoE TC kernel.
   (def- tc-guard ((mode sym)) -> (list str)
     (let* ((swiglu (eq mode 'swiglu))
@@ -166,6 +178,7 @@
                           '("setp.eq.u32 %p29, %r71, 0") '("setp.gt.u32 %p29, %r71, 2147483647")
                           '("setp.eq.u32 %p29, %r72, 0") '("setp.gt.u32 %p29, %r72, 2147483647")
                           '("setp.eq.u32 %p29, %r73, 0") '("setp.gt.u32 %p29, %r73, 2147483647")
+                          (null-ptr-check '("%rd1" "%rd2" "%rd3" "%rd4"))
                           (mr/elem-align-check '("%rd1" "%rd2" "%rd4") 1)
                           (mr/elem-align-check '("%rd3") 3)
                           '("mov.u32 %r91, %nctaid.z" "setp.ne.u32 %p29, %r91, %r70")

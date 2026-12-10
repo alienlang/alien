@@ -97,6 +97,14 @@
           (ins (cat "setp.ne.u64 " ps ", " tmp-rd ", 0"))
           (ins (cat "or.pred " pt ", " pt ", " ps))))
 
+  ;; Traps fail-closed if any pointer parameter in pnames is NULL (0); emitted post-trap for 0 register overhead.
+  (def- guard-nonnull-ptrs ((pnames (list str)) (ps str) (tmp-rd str)) -> (list str)
+    (if (null pnames) nil
+      (cons (ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
+            (cons (ins (cat "setp.eq.u64 " ps ", " tmp-rd ", 0"))
+                  (cons (ins (cat "@" ps " trap"))
+                        (guard-nonnull-ptrs (cdr pnames) ps tmp-rd))))))
+
   ;; Bitwise-ORs pointer parameters pnames into acc-rd using tmp-rd.
   (def- or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
     (if (null pnames) nil
@@ -169,8 +177,9 @@
              (ins (cat "setp.ne.u64 " ps ", " tr ", 0"))
              (ins (cat "or.pred " pt ", " pt ", " ps)))
        (guard-align "p_db" 3 pt ps tr)
-       (list (ins (cat "@" pt " trap"))
-             (ins (cat "and.b64 " tr ", " ao ", 15"))
+       (list (ins (cat "@" pt " trap")))
+       (guard-nonnull-ptrs (append ptrs (list "p_db")) ps tr)
+       (list (ins (cat "and.b64 " tr ", " ao ", 15"))
              (ins (cat "setp.ne.u64 %p4, " tr ", 0"))
              (ins "and.b32 %r3, %r2, 7") (ins (cat "setp.ne.u32 " ps ", %r3, 0"))
              (ins (cat "or.pred %p4, %p4, " ps))))))

@@ -15,8 +15,10 @@
 ;;;            (incl. negative & >=max_seq OOB positions, bad eps, odd D, bad gridDim.x/y)
 
 (import ml.cuda_fused_qkv_rope :as fqr)
+(import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import sh :as sh)
+(import str :as s)
 
 ;; ---------------------------------------------------------------------------
 ;; Generic Assertions & Helpers
@@ -363,6 +365,10 @@
     (assert-true "n>ms" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil nil 16 2 2 64 8 1e-6))))
     (assert-true "n>ms pos ok" (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil t 16 2 2 64 8 1e-6)))
     (assert-true "htot>65535" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil nil 1 40000 20000 64 8 1e-6))))
+    (assert-true "hkv-fx61-wrap" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil t 1 1 576460752303423488 64 8 1e-6))))
+    (assert-true "hq-fx61-wrap" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil t 1 576460752303423488 1 64 8 1e-6))))
+    (assert-true "hq-fx61-wrap-max" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil t 1 1152921504606846975 32767 64 8 1e-6))))
+    (assert-true "n-htot-fx61-wrap" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil t 576460752303423488 2 1 64 8 1e-6))))
     (assert-true "n*htot>i31" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd nil t 1000000 2000 500 64 8 1e-6))))
     (assert-true "eps=0" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd t nil 8 2 2 64 8 0.0))))
     (assert-true "eps<0" (not (fqr/fqr-cfg-ok-p (fqr/make-fusedqkvropecfg 'f32 'half-split 'nhd t nil 8 2 2 64 8 -1e-6))))
@@ -371,6 +377,10 @@
     (assert-true "splits-lo" (fx= (fqr/fqr-dw-splits 17) 1))
     (assert-true "splits-mid" (fx= (fqr/fqr-dw-splits 130) 3))
     (assert-true "splits-hi" (fx= (fqr/fqr-dw-splits 100000) 64))
+    (assert-true "splits-maxfx" (fx= (fqr/fqr-dw-splits 1152921504606846975) 64))
+    (assert-true "splits-64/65" (and (fx= (fqr/fqr-dw-splits 64) 1) (fx= (fqr/fqr-dw-splits 65) 2) (fx= (fqr/fqr-dw-splits 129) 3)))
+    (assert-true "splits-4032/4033/4097/8192" (and (fx= (fqr/fqr-dw-splits 4032) 63) (fx= (fqr/fqr-dw-splits 4033) 64)
+                                                    (fx= (fqr/fqr-dw-splits 4097) 64) (fx= (fqr/fqr-dw-splits 8192) 64)))
     (assert-true "distinct outs" (distinct-i64-p (fqr/fqrplan-out-regs pl) (map)))
     (assert-true "6 train outs" (fx= (len (fqr/fqrplan-out-regs pl)) 6))
     (print "[PASS] Gate 1b: fail-closed config/bounds/eps/flags/splits/distinct-out-regs invariants\n")
@@ -775,10 +785,113 @@
       (progn (print "[SKIP] Gate 2c: ALIEN_ML_SKIP_TRAPS=1\n") nil)
       (run-gate-2c! bin))))
 
+;; Exact IEEE binary32 round via ml.bin_codec (preserves f32 overflow -> Inf, underflow -> 0, Inf*0 -> NaN).
+(def- f32r ((x f64)) -> f64
+  (bc/bits-to-f32 (bc/f32-to-bits x)))
+
+;; Absolute value for f64.
+(def- abs64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Evaluates one f32 PTX statement from the emitted fqr_bwd QK-RMSNorm block (exact IEEE binary32).
+(def- bwd-ptx-step ((st (map str f64)) (raw str) (w-val f64)) -> (map str f64)
+  (let ((t0 (s/trim raw)))
+    (cond
+      ((or (equal t0 "") (s/starts-with t0 "L_") (s/starts-with t0 "@!%p")
+           (s/starts-with t0 "cvt.u64.") (s/starts-with t0 "add.u64")) st)
+      ((s/starts-with t0 "ld.global.")
+       (let* ((sp (s/index-of t0 " "))
+              (cm (s/index-of t0 ","))
+              (dst (s/trim (sub t0 (fx+ sp 1) cm))))
+         (put st dst (f32r w-val))))
+      ((or (s/starts-with t0 "cvt.f32.f16 ") (s/starts-with t0 "cvt.u32.u16 ")
+           (s/starts-with t0 "mov.b32 "))
+       (let* ((sp (s/index-of t0 " "))
+              (ps (s/split-str (sub t0 (fx+ sp 1) (len t0)) ", ")))
+         (put st (at ps 0) (get-or st (at ps 1) 0.0))))
+      ((s/starts-with t0 "shl.b32 ") st)
+      ((s/starts-with t0 "mul.rn.f32 ")
+       (let ((ps (s/split-str (sub t0 11 (len t0)) ", ")))
+         (put st (at ps 0) (f32r (f64* (get-or st (at ps 1) 0.0) (get-or st (at ps 2) 0.0))))))
+      ((s/starts-with t0 "sub.rn.f32 ")
+       (let ((ps (s/split-str (sub t0 11 (len t0)) ", ")))
+         (put st (at ps 0) (f32r (f64- (get-or st (at ps 1) 0.0) (get-or st (at ps 2) 0.0))))))
+      ((s/starts-with t0 "fma.rn.f32 ")
+       (let ((ps (s/split-str (sub t0 11 (len t0)) ", ")))
+         (put st (at ps 0)
+              (f32r (f64+ (f64* (get-or st (at ps 1) 0.0) (get-or st (at ps 2) 0.0))
+                          (get-or st (at ps 3) 0.0))))))
+      ((s/starts-with t0 "shfl.sync.bfly.b32 ")
+       (let ((ps (s/split-str (sub t0 19 (len t0)) ", ")))
+         ;; Uniform single-pair test lane: 1 active lane (D=2) contributes only to lane 0, others hold 0.0.
+         (put st (at ps 0) 0.0)))
+      ((s/starts-with t0 "add.rn.f32 ")
+       (let ((ps (s/split-str (sub t0 11 (len t0)) ", ")))
+         (put st (at ps 0) (f32r (f64+ (get-or st (at ps 1) 0.0) (get-or st (at ps 2) 0.0))))))
+      (t st))))
+
+;; Splits one PTX line on ";" and steps every statement in order.
+(def- bwd-ptx-stmts ((st (map str f64)) (xs (list str)) (w-val f64)) -> (map str f64)
+  (if (null xs) st (bwd-ptx-stmts (bwd-ptx-step st (car xs) w-val) (cdr xs) w-val)))
+
+;; Executes the emitted fqr_bwd QK-RMSNorm block (L_BW_W0..L_BW_ST) for pair 0 (D=2, k=0 active, k=1..3 skipped).
+(def- eval-bwd-qkn-loop ((ls (list str)) (st (map str f64)) (w-val f64) (in-blk bool) (skip bool)) -> (map str f64)
+  (if (null ls) st
+    (let ((tr (s/trim (car ls))))
+      (cond
+        ((not in-blk)
+         (eval-bwd-qkn-loop (cdr ls) st w-val (s/contains tr "mov.f32 %f20, 0f00000000;") nil))
+        ((equal tr "L_BW_ST:") st)
+        ((equal tr "L_BW_W0:") (eval-bwd-qkn-loop (cdr ls) st w-val t t))
+        ((equal tr "L_BW_W3:") (eval-bwd-qkn-loop (cdr ls) st w-val t nil))
+        (skip (eval-bwd-qkn-loop (cdr ls) st w-val t t))
+        (t (eval-bwd-qkn-loop (cdr ls) (bwd-ptx-stmts st (s/split-str tr ";") w-val) w-val t nil))))))
+
+;; Runs emitted fqr_bwd QK-RMSNorm math for dt on (x0, x1, g0, g1, w, rstd) with D=2 and returns (dx0 . dx1).
+(def- eval-bwd-qkn-dt ((dt sym) (x0 f64) (x1 f64) (g0 f64) (g1 f64) (w f64) (rstd f64)) -> (pair f64 f64)
+  (let* ((ptx (fqr/fqr-bwd-ptx "sm_80" dt))
+         (st0 (put (put (put (put (put (put (put (map) "%f0" (f32r g0)) "%f1" (f32r g1))
+                                       "%f8" (f32r x0)) "%f9" (f32r x1))
+                                  "%f20" 0.0) "%f22" (f32r rstd)) "%f29" (f32r 0.5)))
+         (st1 (eval-bwd-qkn-loop (s/split-lines ptx) st0 w nil nil)))
+    (cons (get-or st1 "%f0" 0.0) (get-or st1 "%f1" 0.0))))
+
+;; Verifies emitted fqr_bwd PTX avoids rstd^3 FP32 overflow (small eps/x -> NaN/-Inf) and underflow (large x).
+(def- chk-bwd-qkn-one-dt! ((dt sym)) -> bool (!io)
+  (let* (;; 1. Zero-row with valid eps=1e-28 -> rstd=1e14 (rstd^3=1e42 overflows f32 -> Inf*0=NaN on base!)
+         (z (eval-bwd-qkn-dt dt 0.0 0.0 1.0 -2.0 1.5 1e14))
+         (z0 (car z)) (z1 (cdr z))
+         ;; 2. Tiny x=1e-14, eps=1e-28 -> rstd=7.0710678e13 (rstd^3=+Inf -> dx=-Inf on base!)
+         (t0 (eval-bwd-qkn-dt dt 1e-14 1e-14 1.0 1.0 1.0 7.0710678e13))
+         (ta (car t0))
+         ;; 3. Large x=1e14, eps=1e-6 -> rstd=1e-14 (rstd^3=1e-42 underflows to 0 -> projection dropped on base!)
+         (l0 (eval-bwd-qkn-dt dt 1e14 1e14 1.0 1.0 1.0 1e-14))
+         (la (car l0))
+         ;; 4. Normal regime control: x=(1.0, -2.0), g=(0.5, 1.5), w=1.25, eps=1e-6 -> rstd=0.6324554
+         (n0 (eval-bwd-qkn-dt dt 1.0 -2.0 0.5 1.5 1.25 0.6324554))
+         (na (car n0)) (nb (cdr n0)))
+    (assert-true (cat (str dt) " zero-row small-eps dx0 finite") (finite-p z0))
+    (assert-true (cat (str dt) " zero-row small-eps dx0 == 1.5e14") (f64< (abs64 (f64- z0 1.5e14)) 1e8))
+    (assert-true (cat (str dt) " zero-row small-eps dx1 == -3.0e14") (f64< (abs64 (f64- z1 -3.0e14)) 2e8))
+    (assert-true (cat (str dt) " tiny-x small-eps dx finite") (finite-p ta))
+    (assert-true (cat (str dt) " tiny-x small-eps dx == 3.535534e13") (f64< (abs64 (f64- ta 3.535534e13)) 1e8))
+    (assert-true (cat (str dt) " large-x projection kept (dx == 0)") (and (finite-p la) (f64< (abs64 la) 1e-19)))
+    (assert-true (cat (str dt) " normal-regime dx0") (f64< (abs64 (f64- na 0.7905694)) 1e-4))
+    (assert-true (cat (str dt) " normal-regime dx1") (f64< (abs64 (f64- nb 0.3952847)) 1e-4))
+    t))
+
+(def- run-gate-1d! () -> bool (!io)
+  (chk-bwd-qkn-one-dt! 'bf16)
+  (chk-bwd-qkn-one-dt! 'f16)
+  (chk-bwd-qkn-one-dt! 'f32)
+  (print "[PASS] Gate 1d: emitted fqr_bwd PTX IEEE-f32 QK-RMSNorm math (0 rstd^3 NaN/Inf overflow & 0 large-x underflow across bf16/f16/f32)\n")
+  t)
+
 (def xa-cli-main () -> i64 (!io !fs !net !exec !try)
   (run-gate-1a!)
   (run-gate-1b!)
   (run-gate-1c!)
+  (run-gate-1d!)
   (if (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "0") "1")
     (let ((full (run-live-gates!)))
       (print (if full "M37_CUDA_FUSED_QKV_ROPE_PASS\n" "M37_CUDA_FUSED_QKV_ROPE_SAN_PASS\n"))

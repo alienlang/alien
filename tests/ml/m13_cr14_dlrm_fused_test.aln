@@ -412,7 +412,11 @@
          (nm (sub hdr 16 (s/index-of hdr "(")))
          (trap-i (line-index ls "  @%p28 trap;" 0)))
     (check-needs nm (dl-guard-spec nm) (guard-needs ls (param-regs ls (map)) nil nil))
-    (check-lines nm ls (append (list "  setp.ne.u32 %p28, %r92, 256;" "  setp.gt.u64 %p29, %rd24, 4294967295;")
+    (check-lines nm ls (append (list "  setp.ne.u32 %p28, %r92, 256;"
+                                     "  mov.u32 %r92, %ntid.y;"
+                                     "  mov.u32 %r92, %ntid.z;"
+                                     "  mov.u32 %r92, %nctaid.z;"
+                                     "  setp.gt.u64 %p29, %rd24, 4294967295;")
                                (dl-guard-bounds nm)))
     (check (cat nm " traps before its first global access") (and (fx>= trap-i 0) (fx< trap-i (first-global ls 0))))
     (check (cat nm " ReLU keeps NaN (max.NaN.f32, no max.f32)")
@@ -430,18 +434,79 @@
 (def- sum-guard-kernels ((ks (list dl/DlrmKSpec)) (acc i64)) -> i64
   (if (null ks) acc (sum-guard-kernels (cdr ks) (fx+ acc (check-guard-kernel (dl/dlrmkspec-ptx (car ks)))))))
 
+;; Resolves a register or integer literal in the CR14 launch guard evaluator.
+(def- g14-val ((m (map str i64)) (x str)) -> i64
+  (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
+
+;; Evaluates one instruction of a cuda_dlrm_fused launch guard prefix.
+(def- g14-step ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)
+  (let* ((d (car a))
+         (x1 (cond ((null (cdr a)) 0)
+                   ((s/starts-with (nth 1 a) "[") 0)
+                   (t (g14-val m (nth 1 a)))))
+         (x2 (if (fx< (length a) 3) 0 (g14-val m (nth 2 a)))))
+    (cond
+      ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+       (put m d (get env (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1)))))
+      ((or (equal op "cvta.to.global.u64") (equal op "mov.b16")) m)
+      ((or (equal op "mov.u32") (equal op "cvt.u64.u32")) (put m d (fxand x1 4294967295)))
+      ((equal op "mov.u64") (put m d x1))
+      ((or (equal op "mul.wide.u32") (equal op "mul.lo.u64")) (put m d (fx* x1 x2)))
+      ((equal op "add.u32") (put m d (fxand (fx+ x1 x2) 4294967295)))
+      ((equal op "add.u64") (put m d (fx+ x1 x2)))
+      ((equal op "shr.u64") (put m d (fxshr x1 x2)))
+      ((equal op "and.b64") (put m d (fxand x1 x2)))
+      ((equal op "setp.eq.u32") (put m d (if (fx= x1 x2) 1 0)))
+      ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64")) (put m d (if (fx= x1 x2) 0 1)))
+      ((or (equal op "setp.lt.u32") (equal op "setp.lt.u64")) (put m d (if (fx< x1 x2) 1 0)))
+      ((or (equal op "setp.gt.u32") (equal op "setp.gt.u64")) (put m d (if (fx> x1 x2) 1 0)))
+      ((equal op "or.pred") (put m d (fxor x1 x2)))
+      (t (error (cat "m13_cr14_dlrm_fused_test: unexpected guard op: " op))))))
+
+;; Runs a cuda_dlrm_fused kernel's PTX launch guard prefix up to "@%p28 trap;".
+(def- g14-eval ((ls (list str)) (env (map str i64)) (m (map str i64)) (on bool)) -> sym
+  (if (null ls) (error "m13_cr14_dlrm_fused_test: missing @%p28 trap;")
+    (let ((tr (s/trim (car ls))))
+      (cond
+        ((not on) (g14-eval (cdr ls) env m (equal tr "{")))
+        ((or (equal tr "") (s/starts-with tr ".")) (g14-eval (cdr ls) env m t))
+        ((equal tr "@%p28 trap;") (if (fx= 1 (get-or m "%p28" 0)) 'trap 'ok))
+        (t (let* ((body (sub tr 0 (fx- (len tr) 1)))
+                  (sp (s/index-of body " ")))
+             (g14-eval (cdr ls) env (g14-step m env (sub body 0 sp) (s/split-str (sub body (fx+ sp 1) (len body)) ", ")) t)))))))
+
+;; Evaluates a PTX module's guard prefix with given parameter map and block/grid dims.
+(def- g14-run ((ptx str) (env (map str i64)) (bx i64) (by i64) (bz i64) (gx i64) (gy i64) (gz i64)) -> sym
+  (let ((sr (put (put (put (put (put (put (map) "%ntid.x" bx) "%ntid.y" by) "%ntid.z" bz)
+                               "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" gz)))
+    (g14-eval (s/split-lines ptx) env sr nil)))
+
 ;; Verifies every DLRM kernel traps fail-closed (slice lengths, blockDim, 32-bit counts, scalar bounds) before it
 ;; touches global memory, alignment-tests every vector-accessed base, and that the host predicates match.
 (def- gate1-guards! () -> bool !io
   (let* ((specs (all-ptx-specs))
-         (nv (sum-guard-kernels specs 0)))
+         (nv (sum-guard-kernels specs 0))
+         (di-env (put (put (put (put (put (put (put (put (put (put (map)
+                                                                   "p_dense" 65536) "p_dense_len" 16)
+                                                              "p_sparse" 131072) "p_sparse_len" 16)
+                                                    "p_out" 196608) "p_out_len" 24)
+                                          "p_b" 1) "p_t" 1) "p_d" 16) "p_out_stride" 24))
+         (di-bf16 (dl/dlrm-dot-interact-concat-ptx 'bf16 'bf16 'bf16))
+         (di-f16 (dl/dlrm-dot-interact-concat-ptx 'f16 'f16 'f16))
+         (di-f32 (dl/dlrm-dot-interact-concat-ptx 'f32 'f32 'f32)))
     (check (cat "vector accesses found: " (str nv)) (fx> nv 0))
+    (check "dot-interact bf16 valid (256,1,1) ok" (eq (g14-run di-bf16 di-env 256 1 1 1 1 1) 'ok))
+    (check "dot-interact bf16 ntid.y=2 traps" (eq (g14-run di-bf16 di-env 256 2 1 1 1 1) 'trap))
+    (check "dot-interact bf16 ntid.z=2 traps" (eq (g14-run di-bf16 di-env 256 1 2 1 1 1) 'trap))
+    (check "dot-interact f16 ntid.y=2 traps" (eq (g14-run di-f16 di-env 256 2 1 1 1 1) 'trap))
+    (check "dot-interact f32 ntid.z=2 traps" (eq (g14-run di-f32 di-env 256 1 2 1 1 1) 'trap))
+    (check "dot-interact bf16 nctaid.z=2 traps" (eq (g14-run di-bf16 di-env 256 1 1 1 1 2) 'trap))
     (check "dot-interact out_stride >= 2^31 rejected (padding loop bound)"
            (not (dl/dlrm-dot-interact-concat-args-ok-p 1 1 1 2147483648)))
     (check "hidden dim >= 2^31 rejected (bias-relu launch bound)"
            (not (dl/dlrm-cfg-ok-p (dl/make-dlrmfusedcfg 'f32 1 1 '(2147483648 1) 1 1 '(32 1) 'sum nil nil))))
     (print (cat "[PASS] Gate 1d: fail-closed launch guards in " (str (length specs)) " kernels, " (str nv)
-                " vector accesses alignment-tested"))
+                " vector accesses alignment-tested (+ semantic ntid.y/z trap checks)"))
     t))
 
 ;; ---------------------------------------------------------------------------

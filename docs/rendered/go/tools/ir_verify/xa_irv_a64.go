@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 150 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1740,9 +1740,11 @@ func xavA64CheckPtrEscape(ins []any, st []any, base int64, lo int64, fnName stri
 			return ""
 		} else if (alEq(op, alSym("stp-off")) &&
 			alTruthy(isCrec) &&
-			(lo == 0) &&
-			(xavI2(ins) == 29) &&
-			(!((alAt(st, 17) & xavBit(xavI1(ins))) == 0))) {
+			(((lo == 0) && (xavI2(ins) == 29) && (!((alAt(st, 17) & xavBit(xavI1(ins))) == 0))) ||
+				((lo == 16) &&
+					alHas(alAt(st, 15), xavI1(ins)) &&
+					alHas(alAt(st, 13), xavI2(ins)) &&
+					(alGet(alAt(st, 13), xavI2(ins)) == xavA64CodeLblMark())))) {
 			return ""
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": forbidden store escaping TC/frame/stack pointer to memory")
@@ -1795,9 +1797,12 @@ func xavA64CrecStoreOkP(ins []any, f int64, st []any) bool {
 	if alEq(alHead(ins), alSym("str-x")) {
 		return xavA64CrecFieldOkP(xavI1(ins), f, st)
 	} else if alEq(alHead(ins), alSym("stp-off")) {
-		return ((f == 0) &&
-			alTruthy(xavA64CrecFieldOkP(xavI1(ins), 0, st)) &&
-			alTruthy(xavA64CrecFieldOkP(xavI2(ins), 8, st)))
+		return (((f == 0) &&
+				alTruthy(xavA64CrecFieldOkP(xavI1(ins), 0, st)) &&
+				alTruthy(xavA64CrecFieldOkP(xavI2(ins), 8, st))) ||
+			((f == 16) &&
+				alTruthy(xavA64CrecFieldOkP(xavI1(ins), 16, st)) &&
+				alTruthy(xavA64CrecFieldOkP(xavI2(ins), 24, st))))
 	} else {
 		return nil
 	}
@@ -4100,27 +4105,113 @@ func xavA64CatchEnterAtP(imap []any, s int64, lim int64, k int64) bool {
 		}()))
 }
 
-// Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1.
+// True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+// `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+// local
+func xavA64CatchEnter5AtP(imap []any, s int64, lim int64, k int64) bool {
+	return ((k >= s) &&
+		(alWrap((k + 4)) < lim) &&
+		alTruthy(func() any {
+			i0 := alAt(imap, k)
+			i1 := alAt(imap, alWrap((k + 1)))
+			i2 := alAt(imap, alWrap((k + 2)))
+			return alAnd(
+				alEq(alHead(i0), alSym("stp-off")),
+				func() any {
+					return alAnd(
+						(xavI2(i0) == 29),
+						func() any {
+							return alAnd(
+								(xavI4(i0) == 0),
+								func() any {
+									return alAnd(
+										(xavI3(i0) < 31),
+										func() any {
+											return alAnd(
+												alEq(alHead(i1), alSym("mov-rr")),
+												func() any {
+													return alAnd(
+														(xavI2(i1) == 31),
+														func() any {
+															return alAnd(
+																(xavI1(i1) < 31),
+																func() any {
+																	return alAnd(
+																		(!(xavI1(i1) == xavI3(i0))),
+																		func() any {
+																			return alAnd(
+																				alEq(alHead(i2), alSym("adr-lbl")),
+																				func() any {
+																					return alAnd(
+																						(xavI1(i2) < 31),
+																						func() any {
+																							return alAnd(
+																								(!(xavI1(i2) == xavI3(i0))),
+																								func() any {
+																									return alAnd(
+																										(!(xavI1(i2) == xavI1(i1))),
+																										func() any {
+																											return alAnd(
+																												xavA64LocalLblP(nth(2, i2)),
+																												func() any {
+																													return func() any {
+																														r := xavI3(i0)
+																														t1 := xavI1(i1)
+																														t2 := xavI1(i2)
+																														return (alEqual(alAt(imap, alWrap((k + 3))), []any{alSym("stp-off"), t1, t2, r, 2}) &&
+																															alEqual(alAt(imap, alWrap((k + 4))), []any{alSym("str-x"), r, 28, 208}))
+																													}()
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
+}
+
+// Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
 // local
 func xavA64CatchEnterK(imap []any, s int64, lim int64, i int64) int64 {
 	op := alHead(alAt(imap, i))
 	if (!(alEq(op, alSym("str-x")) || alEq(op, alSym("stp-off")))) {
 		return -1
+	} else if alTruthy(xavA64CatchEnterAtP(imap, s, lim, i)) {
+		return i
+	} else if alTruthy(xavA64CatchEnterAtP(imap, s, lim, alWrap((i - 2)))) {
+		return alWrap((i - 2))
+	} else if alTruthy(xavA64CatchEnterAtP(imap, s, lim, alWrap((i - 4)))) {
+		return alWrap((i - 4))
+	} else if alTruthy(xavA64CatchEnterAtP(imap, s, lim, alWrap((i - 5)))) {
+		return alWrap((i - 5))
+	} else if alTruthy(xavA64CatchEnter5AtP(imap, s, lim, i)) {
+		return i
+	} else if alTruthy(xavA64CatchEnter5AtP(imap, s, lim, alWrap((i - 3)))) {
+		return alWrap((i - 3))
+	} else if alTruthy(xavA64CatchEnter5AtP(imap, s, lim, alWrap((i - 4)))) {
+		return alWrap((i - 4))
 	} else {
-		k := func() any {
-			if alTruthy(xavA64CatchEnterAtP(imap, s, lim, i)) {
-				return i
-			} else if alTruthy(xavA64CatchEnterAtP(imap, s, lim, alWrap((i - 2)))) {
-				return alWrap((i - 2))
-			} else if alTruthy(xavA64CatchEnterAtP(imap, s, lim, alWrap((i - 4)))) {
-				return alWrap((i - 4))
-			} else if alTruthy(xavA64CatchEnterAtP(imap, s, lim, alWrap((i - 5)))) {
-				return alWrap((i - 5))
-			} else {
-				return -1
-			}
-		}()
-		return k
+		return -1
 	}
 }
 
@@ -4207,7 +4298,7 @@ func xavA64UnwindEdges(st []any, h any, fnName string, idx int64, trapP bool) (b
 // unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
 // call of rt_unwind_return, which delivers this function's own x0).
 // local
-func xavA64CatchStep(ins []any, st []any, nst []any, imap []any, s int64, k int64, i int64, l2b XaiStrIntMap, fnName string) (bool, []any, string, []any) {
+func xavA64CatchStep(ins []any, st []any, nst []any, imap []any, s int64, lim int64, k int64, i int64, l2b XaiStrIntMap, fnName string) (bool, []any, string, []any) {
 	op := alHead(ins)
 	h := alAt(st, 26)
 	if (alEq(op, alSym("bl")) || alEq(op, alSym("blr"))) {
@@ -4221,8 +4312,10 @@ func xavA64CatchStep(ins []any, st []any, nst []any, imap []any, s int64, k int6
 		return ok, nst, err, edges
 	} else if (!(alTruthy(xavA64TopStoreP(ins, st)))) {
 		return true, nst, "", nil
-	} else if ((k >= 0) && (i == alWrap((k + 5)))) {
-		lk := xavLblKey(nth(2, alAt(imap, alWrap((k + 3)))))
+	} else if ((k >= 0) &&
+		(((i == alWrap((k + 5))) && alTruthy(xavA64CatchEnterAtP(imap, s, lim, k))) ||
+			((i == alWrap((k + 4))) && alTruthy(xavA64CatchEnter5AtP(imap, s, lim, k))))) {
+		lk := xavLblKey(nth(2, alAt(imap, alWrap((i - 2)))))
 		r := xavI1(ins)
 		if (!(alHas(l2b, lk))) {
 			return nil, nst, alCat(fnName, "@", alStr(i), ": catch handler label is not a local block"), nil
@@ -4306,7 +4399,7 @@ func xavA64StepBlkBody(imap []any, s int64, i int64, lim int64, st []any, fnEntr
 		if ((!alTruthy(ok)) || (!(alEqual(xavA64FuelTickErr(imap, s, i, st, fnName), "")))) {
 			return nil, st, func() any { if (!alTruthy(ok)) { return err }; return xavA64FuelTickErr(imap, s, i, st, fnName) }(), acc, nil
 		} else {
-			okc, nst2, errc, edges := xavA64CatchStep(ins, st, nst, imap, s, k, i, l2b, fnName)
+			okc, nst2, errc, edges := xavA64CatchStep(ins, st, nst, imap, s, lim, k, i, l2b, fnName)
 			acc1 := func() any { if (edges == nil) { return acc }; return append(edges, acc) }()
 			if (!alTruthy(okc)) {
 				return nil, st, errc, acc, nil
