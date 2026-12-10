@@ -1,8 +1,9 @@
 ;;; bench/ml/bench_openai_server.aln -- Pure-Alien OpenAI HTTP/SSE Server Benchmark Orchestrator
 ;;;
-;;; Compiles build/alien-serve (--acr -O2), boots a live Pure-Alien OpenAI-compatible HTTP/SSE
-;;; server serving a real Llama-3.1-8B-Instruct checkpoint on 127.0.0.1:<ephemeral>, drives
-;;; Workloads A/B/C/D via bench/ml/bench_openai_load.py, and prints a clean JSON summary.
+;;; Compiles build/alien-serve and build/bench-openai-load (--acr -O2), boots a live Pure-Alien
+;;; OpenAI-compatible HTTP/SSE server serving a real Llama-3.1-8B-Instruct checkpoint on
+;;; 127.0.0.1:<ephemeral>, drives Workloads A/B/C/D via bench/ml/bench_openai_load.aln,
+;;; and prints a clean JSON summary.
 ;;;
 ;;; Usage:
 ;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_openai_server.aln --out-elf /tmp/bench_oai
@@ -33,7 +34,7 @@
     (t (sh/exec-cmd (list "/bin/sleep" "0.2") "") (wait-ready path (fx- left 1)))))
 
 ;; Launches alien-serve in background, runs the requested load mode, stops cleanly, and checks leak output.
-(def run-alien-session ((srv-bin str) (ckpt str) (extra-srv str) (load-mode str) (out-json str) (tag str)) -> i64
+(def run-alien-session ((srv-bin str) (load-bin str) (ckpt str) (extra-srv str) (load-mode str) (out-json str) (tag str)) -> i64
   (!io !fs !fs-ro !exec)
   (let* ((uid (str (fxand (sys-time-ns) 1073741823)))
          (rfile (cat "/tmp/alien_serve_ready_" tag "_" uid))
@@ -53,8 +54,7 @@
         (sh/exec-cmd (list "/bin/kill" "-9" pid) "")
         1)
       (let* ((_p (print (cat "=== alien-serve (" tag ") ready on 127.0.0.1:" port " (pid=" pid ") ===")))
-             (lr (sh/exec-cmd (list "/usr/bin/python3" "bench/ml/bench_openai_load.py"
-                                    "--port" port "--mode" load-mode "--out-json" out-json) ""))
+             (lr (sh/exec-cmd (list load-bin "--port" port "--mode" load-mode "--out-json" out-json) ""))
              (_st (write-file sfile "stop\n"))
              (_w (sh/exec-cmd (list "/bin/sh" "-c" (cat "for i in $(seq 1 50); do kill -0 " pid " 2>/dev/null || break; sleep 0.2; done")) "")))
         (print (at lr 1))
@@ -63,19 +63,30 @@
         (sh/exec-cmd (list "/bin/rm" "-f" rfile sfile lfile) "")
         (at lr 0)))))
 
-;; Entry point building alien-serve and executing Workloads A/B/C/D (warm + cold prefix cache A/B).
+;; Entry point building alien-serve and bench-openai-load, then executing Workloads A/B/C/D.
 (def main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (after-dashes (cdr (sys-argv))))
          (ckpt (arg-or args "--ckpt-dir" "/tmp/llama3_1_8b_ckpt"))
          (out-dir (arg-or args "--out-dir" "/tmp/wave5_results"))
          (srv-bin "build/alien-serve")
-         (_b (sh/exec-cmd (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
-                                "--file" "tools/ml/alien_serve.aln" "--out-elf" srv-bin) "")))
-    (if (not (fx= (at _b 0) 0))
-      (progn (print (cat "ERROR building alien-serve: " (at _b 2))) 1)
-      (let* ((rc1 (run-alien-session srv-bin ckpt "" "all" (cat out-dir "/alien_all.json") "warm"))
-             (rc2 (run-alien-session srv-bin ckpt "--no-prefix-cache" "workload-b-cold"
-                                     (cat out-dir "/alien_b_cold.json") "cold")))
-        (if (and (fx= rc1 0) (fx= rc2 0))
-          (progn (print "BENCH_OPENAI_SERVER_DONE") 0)
-          1)))))
+         (load-bin "build/bench-openai-load")
+         (_b1 (sh/exec-cmd (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                 "--file" "tools/ml/alien_serve.aln" "--out-elf" srv-bin) ""))
+         (_b2 (if (fx= (at _b1 0) 0)
+                (sh/exec-cmd (list "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                                   "--file" "bench/ml/bench_openai_load.aln" "--out-elf" load-bin) "")
+                (vec 1 "" ""))))
+    (cond
+      ((not (fx= (at _b1 0) 0))
+       (print (cat "ERROR building alien-serve: " (at _b1 2)))
+       1)
+      ((not (fx= (at _b2 0) 0))
+       (print (cat "ERROR building bench-openai-load: " (at _b2 2)))
+       1)
+      (t
+       (let* ((rc1 (run-alien-session srv-bin load-bin ckpt "" "all" (cat out-dir "/alien_all.json") "warm"))
+              (rc2 (run-alien-session srv-bin load-bin ckpt "--no-prefix-cache" "workload-b-cold"
+                                      (cat out-dir "/alien_b_cold.json") "cold")))
+         (if (and (fx= rc1 0) (fx= rc2 0))
+           (progn (print "BENCH_OPENAI_SERVER_DONE") 0)
+           1))))))
