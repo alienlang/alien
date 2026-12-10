@@ -603,35 +603,45 @@
 (def- map-meds ((acc (list (list f64)))) -> (list f64)
   (if (null acc) nil (cons (med (car acc)) (map-meds (cdr acc)))))
 
+;; True iff x is a finite f64 (neither NaN nor +/-Inf).
+(def- f64-finite? ((x f64)) -> bool
+  (and (f64= x x) (not (f64= x (f64 "inf"))) (not (f64= x (f64 "-inf")))))
+
+;; Formats a finite f64 to 2 decimals for JSON, or "null" for NaN/Inf.
+(def- json-f64-2 ((x f64)) -> str
+  (if (f64-finite? x) (strx/fmt-f64-2 x) "null"))
+
 ;; Prints one result row and returns it as a JSON object string.
 (def- report! ((name str) (alien f64) (pts (list f64)) (pt-names (list str)) (perr f64)) -> str (!io)
   (let* ((best (best-pt pts -1.0))
-         (sp (if (f64> best 0.0) (f64/ best alien) 0.0))
+         (sp (if (and (f64-finite? best) (f64-finite? alien) (f64> best 0.0) (f64> alien 0.0)) (f64/ best alien) 0.0))
          (cells (pt-cells pts pt-names)))
     (print (cat "  " (strx/pad-right name 34 " ") " alien " (strx/fmt-f64-1 alien) " us | " cells
                 " | best-pytorch/alien " (strx/fmt-f64-2 sp) "x"))
-    (cat "{\"name\": \"" name "\", \"alien_us\": " (strx/fmt-f64-2 alien) ", \"pytorch_us\": {" (pt-json pts pt-names)
-         "}, \"speedup_vs_best_pytorch\": " (strx/fmt-f64-2 sp) ", \"parity_max_rel\": " (str perr) "}")))
+    (cat "{\"name\": \"" name "\", \"alien_us\": " (json-f64-2 alien) ", \"pytorch_us\": {" (pt-json pts pt-names)
+         "}, \"speedup_vs_best_pytorch\": " (json-f64-2 sp) ", \"parity_max_rel\": "
+         (if (f64-finite? perr) (str perr) "null") "}")))
 
-;; Fastest positive PyTorch time.
+;; Fastest positive finite PyTorch time.
 (def- best-pt ((pts (list f64)) (best f64)) -> f64
   (cond
     ((null pts) best)
-    ((and (f64> (car pts) 0.0) (or (f64< best 0.0) (f64< (car pts) best))) (best-pt (cdr pts) (car pts)))
+    ((and (f64-finite? (car pts)) (f64> (car pts) 0.0) (or (f64< best 0.0) (f64< (car pts) best)))
+     (best-pt (cdr pts) (car pts)))
     (t (best-pt (cdr pts) best))))
 
 ;; "name t us" cells for the PyTorch variants.
 (def- pt-cells ((pts (list f64)) (names (list str))) -> str
   (if (null pts)
     ""
-    (cat (car names) " " (if (f64> (car pts) 0.0) (strx/fmt-f64-1 (car pts)) "n/a") " us"
+    (cat (car names) " " (if (and (f64-finite? (car pts)) (f64> (car pts) 0.0)) (strx/fmt-f64-1 (car pts)) "n/a") " us"
          (if (null (cdr pts)) "" "; ") (pt-cells (cdr pts) (cdr names)))))
 
 ;; JSON members for the PyTorch variants.
 (def- pt-json ((pts (list f64)) (names (list str))) -> str
   (if (null pts)
     ""
-    (cat "\"" (car names) "\": " (strx/fmt-f64-2 (car pts)) (if (null (cdr pts)) "" ", ") (pt-json (cdr pts) (cdr names)))))
+    (cat "\"" (car names) "\": " (json-f64-2 (car pts)) (if (null (cdr pts)) "" ", ") (pt-json (cdr pts) (cdr names)))))
 
 ;; Checks a parity value against tol and prints it.
 (def- parity! ((name str) (err f64) (tol f64)) -> bool (!io)
