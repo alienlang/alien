@@ -59,7 +59,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
 - **Hardened Sandboxing (2 Isolation Tiers, Bounded Fuel & Memory)**:
   - Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`).
   - Isolate higher-risk code inside [Tier-2 OS-isolated `seccomp-bpf` subprocesses](verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit) (`--safe-jit`).
-- **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 15 Native Tools)**:
+- **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 16 Native Tools)**:
   - The entire 200-module compiler (`180` core + `20` opt-in ACR), all 16 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
   - Every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
 - **Full Stack on One Language (`*`, `0` Core Bytes Added)**:
