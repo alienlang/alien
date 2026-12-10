@@ -49,6 +49,23 @@
                   (bytes-u64 gid) "0123456789abcdef0123456789abcdef" (bytes-u64 1) (bytes-u64 1))))
     (cat hdr (bytes-u32 (bytes-crc32c hdr 0 64)))))
 
+;; Return n zero bytes.
+(def- zeros-loop ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (zeros-loop (fx- n 1) (strbuf-push-byte! sb 0))))
+
+;; Return a string of n zero bytes.
+(def- zeros ((n i64)) -> str
+  (zeros-loop n (strbuf-new n)))
+
+;; Build a valid ADMS v1 segment for kind, checkpoint_id, and payload.
+(def- mk-adms ((kind i64) (cid i64) (payload str)) -> str
+  (let ((oid (if (or (fx= kind 4) (fx= kind 5) (fx= kind 6)) 1 0))
+        (dv (if (or (fx= kind 4) (fx= kind 5) (fx= kind 6)) 1 0)))
+    (match (sg/adms-encode (sg/make-segheader kind "0123456789abcdef0123456789abcdef" 1 oid dv 10 (len payload) cid)
+                           payload)
+      ((res/Ok b) b)
+      ((res/Err e) (error (sg/seg-err-msg e))))))
+
 ;; Verify 100% byte-for-byte parity between native SecretSlot and Wasm32 Option 6A, wiped-ring errors, and long names.
 (def- test-native-wasm-parity () -> bool !io
   (let* ((did (seq-bytes 16 32))
@@ -86,12 +103,12 @@
     (chk (equal lh-n lh-w) "ADML header native vs wasm parity")
     (chk (equal fr-n fr-w) "ADML frame native vs wasm parity")
     (chk (equal sy-n sy-w) "ADMC sync native vs wasm parity")
-    (chk (equal (unwrap-str (sl/open-segment kr-n "seg-1-0.adms" seg-w) "open-seg") seg-pt) "cross-open ADMS")
+    (chk (equal (unwrap-str (sl/open-segment kr-n 2 "seg-1-0.adms" seg-w) "open-seg") seg-pt) "cross-open ADMS")
     (chk (equal (unwrap-str (sl/open-sync-msg kr-n 1 sy-w) "open-sy") (mk-dummy-admc 1 42)) "cross-open ADMC")
     ;; Opus M2: 400-byte filename must return SealBadHeader (14) on native SecretSlot without aborting!
     (chk (fx= (err-code (sl/seal-segment kr-n 2 long-name (seq-bytes 58 24) 4096 "x")) 14) "native 400B seal-segment")
-    (chk (fx= (err-code (sl/open-segment kr-n long-name seg-n)) 14) "native 400B open-segment")
-    (chk (fx= (err-code (sl/open-segment-chunk kr-n long-name seg-hdr 0 (sub seg-n 80 (fx+ 80 4112)))) 14)
+    (chk (fx= (err-code (sl/open-segment kr-n 2 long-name seg-n)) 14) "native 400B open-segment")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 long-name seg-hdr 0 (sub seg-n 80 (fx+ 80 4112)))) 14)
          "native 400B open-segment-chunk")
     (chk (fx= (sl/seal-self-test be-n) 0) "native seal-self-test")
     ;; Wiped ring returned by seal-keyring-wipe! must cleanly return SealKeyWiped (19) on native and wasm.
@@ -104,6 +121,69 @@
       (chk (fx= (err-code (sl/seal-sync-msg wn 1 rsalt (mk-dummy-admc 1 42))) 19) "native wiped seal-sync-msg")
       (chk (fx= (err-code (sl/open-sync-msg wn 1 sy-n)) 19) "native wiped open-sync-msg"))
     (print "  [parity] native SecretSlot == Wasm32 Option 6A: ADMN, ADMS, ADML, ADMC 100% bit-exact")
+    t))
+
+;; Verify Gate G-CRYPTO native SecretSlot regressions: forged SealedSegHeader, all-zero keys, and ADMS cross-checks.
+(def- test-native-crypto-regressions () -> bool !io
+  (let* ((did (seq-bytes 16 32))
+         (dek (seq-bytes 32 32))
+         (ks (seq-bytes 80 32))
+         (ssalt (seq-bytes 49 24))
+         (be-n (skn/seal-backend-native))
+         (be-w (skw/seal-backend-wasm))
+         (kr-n (match (sl/seal-keyring-new be-n 1 did dek 42 ks) ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (kr-w (match (sl/seal-keyring-new be-w 1 did dek 42 ks) ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e)))))
+         ;; HIGH-1 forged SealedSegHeader reproducers
+         (hdr-400-salt (sl/make-sealedsegheader 2 did (seq-bytes 1 400) 4096 1 100))
+         (hdr-zero-salt (sl/make-sealedsegheader 2 did (zeros 24) 4096 1 100))
+         (hdr-bad-cnt (sl/make-sealedsegheader 2 did ssalt 4096 10 100))
+         ;; MEDIUM-2 ADMS inner cross-check fixtures
+         (adms-rows (mk-adms 2 7 "native-adms-rows-payload"))
+         (adms-gen (mk-adms 1 0 "native-adms-genesis-payload"))
+         (adms-kind3 (mk-adms 3 7 "native-adms-reg-payload"))
+         (adms-cid9 (mk-adms 2 9 "native-adms-wrong-cid"))
+         (env-rows-n (unwrap-out (sl/seal-adms-segment kr-n 2 "seg-7-0.adms" (seq-bytes 61 24) 4096 adms-rows) "adms-n"))
+         (env-rows-w (unwrap-out (sl/seal-adms-segment kr-w 2 "seg-7-0.adms" (seq-bytes 61 24) 4096 adms-rows) "adms-w"))
+         (env-gen-n (unwrap-out (sl/seal-adms-segment kr-n 1 "genesis.adms" (seq-bytes 62 24) 4096 adms-gen) "gen-n"))
+         (forged-kind (unwrap-out (sl/seal-segment kr-n 2 "seg-7-0.adms" (seq-bytes 63 24) 4096 adms-kind3) "fk"))
+         (forged-cid (unwrap-out (sl/seal-segment kr-n 2 "seg-7-0.adms" (seq-bytes 64 24) 4096 adms-cid9) "fc"))
+         (hdr-rows (match (sl/open-segment-header env-rows-n) ((res/Ok h) h) ((res/Err e) (error (sl/seal-err-msg e)))))
+         (c0-rows (sub env-rows-n 80 (fx- (len env-rows-n) 4))))
+    ;; MEDIUM-1: all-zero 32-byte DEK_atrest or K_sync rejected on native SecretSlot
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 did (zeros 32) 0 nil)) 3) "native all-zero DEK_atrest")
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 nil nil 42 (zeros 32))) 3) "native all-zero K_sync")
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 did (zeros 32) 42 ks)) 3) "native all-zero DEK in combined ring")
+    (chk (fx= (err-code (sl/seal-keyring-new be-n 1 did dek 42 (zeros 32))) 3) "native all-zero K_sync in combined ring")
+    ;; HIGH-1: all 3 forged SealedSegHeader reproducers return res/Err safely (zero SecretSlot abort, zero neg len)
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 "seg-1-0.adms" hdr-400-salt 0 (zeros 116))) 4)
+         "native 400B salt in SealedSegHeader")
+    (chk (fx= (err-code (sl/seal-segment-chunk-range hdr-400-salt 0)) 4) "native range 400B salt")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 "seg-1-0.adms" hdr-zero-salt 0 (zeros 116))) 4)
+         "native all-zero salt in SealedSegHeader")
+    (chk (fx= (err-code (sl/seal-segment-chunk-range hdr-zero-salt 0)) 4) "native range all-zero salt")
+    (chk (fx= (err-code (sl/seal-segment-chunk-range hdr-bad-cnt 9)) 14) "native range chunk_count mismatch")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 2 "seg-1-0.adms" hdr-bad-cnt 9 (zeros 16))) 14)
+         "native open-chunk chunk_count mismatch")
+    ;; MEDIUM-2: seal-adms-segment / open-adms-segment parity + expected-seg-kind / inner kind / checkpoint_id checks
+    (chk (equal env-rows-n env-rows-w) "ADMS seal-adms-segment native vs wasm parity")
+    (chk (equal (unwrap-str (sl/open-adms-segment kr-n 2 "seg-7-0.adms" env-rows-n) "open-adms-rows") adms-rows)
+         "native open-adms-segment rows")
+    (chk (equal (unwrap-str (sl/open-adms-segment kr-n 1 "genesis.adms" env-gen-n) "open-adms-gen") adms-gen)
+         "native open-adms-segment genesis")
+    (chk (fx= (err-code (sl/open-segment kr-n 3 "seg-7-0.adms" env-rows-n)) 14) "native open-segment kind mismatch")
+    (chk (fx= (err-code (sl/open-segment-chunk kr-n 3 "seg-7-0.adms" hdr-rows 0 c0-rows)) 14)
+         "native open-segment-chunk kind mismatch")
+    (chk (fx= (err-code (sl/seal-adms-segment kr-n 2 "seg-7-0.adms" (seq-bytes 65 24) 4096 adms-kind3)) 14)
+         "native seal-adms-segment inner kind mismatch")
+    (chk (fx= (err-code (sl/seal-adms-segment kr-n 2 "seg-7-0.adms" (seq-bytes 66 24) 4096 adms-cid9)) 14)
+         "native seal-adms-segment checkpoint_id mismatch")
+    (chk (fx= (err-code (sl/open-adms-segment kr-n 2 "seg-7-0.adms" forged-kind)) 14)
+         "native open-adms-segment forged inner kind mismatch")
+    (chk (fx= (err-code (sl/open-adms-segment kr-n 2 "seg-7-0.adms" forged-cid)) 14)
+         "native open-adms-segment forged checkpoint_id mismatch")
+    (sl/seal-keyring-wipe! kr-n)
+    (sl/seal-keyring-wipe! kr-w)
+    (print "  [g-crypto] native forged-header, zero-key, and ADMS cross-check regressions passed")
     t))
 
 ;; Count occurrences of needle in fd over [addr..end), skipping unreadable ranges.
@@ -300,6 +380,7 @@
 ;; Entry point for native SecretSlot parity, slab wipe verification, and seal profile ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (test-native-wasm-parity)
+  (test-native-crypto-regressions)
   (test-secret-slot-slab-wipe)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
