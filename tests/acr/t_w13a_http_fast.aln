@@ -435,16 +435,107 @@
     (spawn-clients me port 8 150)
     (check "concurrent checksum" (fx= (collect 8 0) (fx* 1200 (byte-sum (bench-body) 0 0))))))
 
+;; Exercises memo-delta length/OWS boundaries (0, 7, 8, 14, 20B), same-last-byte non-repeats, tab/no-space
+;; transitions, obs-text, common interned header names, exact/mixed-case Connection, and PUT fast request line.
+(def- check-memo-boundaries ((port i64)) -> bool !io
+  (let ((fd (connect port)))
+    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000001\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo warm 8B" (echo-wire "GET|3|00000001|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000002\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo 8B diff last" (echo-wire "GET|3|00000002|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000012\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo 8B same last diff mid" (echo-wire "GET|3|00000012|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id: 00000012\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo 8B exact repeat" (echo-wire "GET|3|00000012|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id: 1234567\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo 7B" (echo-wire "GET|3|1234567|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id: 12345678901234\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo 14B" (echo-wire "GET|3|12345678901234|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id: 12345678901234567890\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo 20B fallback" (echo-wire "GET|3|12345678901234567890|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id: \r\nConnection: keep-alive\r\n"))
+    (expect fd "memo empty after sp" (echo-wire "GET|3||-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id:   padded  \r\nConnection: keep-alive\r\n"))
+    (expect fd "memo extra ows" (echo-wire "GET|3|padded|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id:\ttabbed\t\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo tab miss fallback" (echo-wire "GET|3|tabbed|-|-|") 0)
+    (write-all fd (req "GET" "/echo" "X-Request-Id:nospace\r\nConnection: keep-alive\r\n"))
+    (expect fd "memo no space" (echo-wire "GET|3|nospace|-|-|") 0)
+    (write-all fd (req "GET" "/echo" (cat "X-Request-Id: caf" (bytes-byte 233) "1234\r\nConnection: keep-alive\r\n")))
+    (expect fd "memo 8B obs-text" (echo-wire (cat "GET|3|caf" (bytes-byte 233) "1234|-|-|")) 0)
+    (write-all fd (cat (req "PUT" "/echo"
+                         (cat "cOoKiE: a=1\r\nOrigin: https://x\r\nReferer: /\r\nUpgrade: h2c\r\n"
+                              "aUtHoRiZaTiOn: Bearer t\r\nCache-Control: no-cache\r\n"
+                              "X-Forwarded-For: 1.2.3.4\r\nX-Request-Id: put1\r\nConnection: Keep-Alive\r\n"
+                              "Content-Length: 3\r\n"))
+                       "put"))
+    (expect fd "PUT + common headers" (echo-wire "PUT|11|put1|-|-|put") 0)
+    (net/acr-tcp-close fd)
+    ;; RFC 9112 Section 6.1: HTTP/1.0 with Transfer-Encoding must close after responding even with Connection: keep-alive.
+    (let ((fd10 (connect port)))
+      (write-all fd10 (cat "POST /echo HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n"
+                           "Transfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"))
+      (let ((w10 (read-to-close fd10 nil)))
+        (net/acr-tcp-close fd10)
+        (check "HTTP/1.0 TE closes connection" (equal w10 (resp-wire "200 OK" "text/plain" "POST|3|-|-|-|hi" "close" nil)))))))
+
+;; Exercises single-route fused legacy router across 4B/8B/long paths, same-length misses, non-map 500, and direct call.
+(def- check-single-legacy-edges () -> bool (!io !actors !dyn)
+  (let* ((r-eight (http/acr-http-router
+                    (list (list "GET" "/eight88" (lambda ((rq http/HttpReq)) -> http/HttpResp
+                                                   (http/acr-http-text 200 "ok8"))))))
+         (r-long (http/acr-http-router
+                   (list (list "GET" "/longer-than-eight" (lambda ((rq http/HttpReq)) -> http/HttpResp
+                                                            (http/acr-http-text 200 "okL"))))))
+         (r-bad (http/acr-http-router (list (list "GET" "/bad1" (lambda ((rq http/HttpReq)) -> i64 42)))))
+         (r-bare (http/acr-http-router
+                   (list (list "GET" "/bare" (lambda ((rq http/HttpReq)) -> (record (:status i64) (:body str))
+                                               (map ':status 200 ':body "direct"))))))
+         (s8 (http/acr-http-start 0 r-eight (map)))
+         (sL (http/acr-http-start 0 r-long (map)))
+         (sB (http/acr-http-start 0 r-bad (map)))
+         (fd8 (connect (http/acr-http-port s8)))
+         (fdL (connect (http/acr-http-port sL)))
+         (fdB (connect (http/acr-http-port sB)))
+         (fake (map ':method "GET" ':path "/bare" ':query "" ':version "HTTP/1.1"
+                    ':headers (map "host" "x") ':body "" ':fd -1 ':keep-alive t ':write-timeout-ms 1000))
+         (direct (r-bare fake)))
+    (check "direct router normalizes bare map"
+      (and (mapp direct) (fx= (get direct ':status) 200) (mapp (get direct ':headers))
+           (equal (get direct ':body) "direct")))
+    (write-all fd8 (req "GET" "/eight88" ""))
+    (expect fd8 "8B exact hit" (resp-wire "200 OK" "text/plain" "ok8" "keep-alive" nil) 0)
+    (write-all fd8 (req "GET" "/eight89" ""))
+    (expect fd8 "8B same-len miss" (resp-wire "404 Not Found" "text/plain" "Not Found" "keep-alive" nil) 0)
+    (write-all fd8 (req "POST" "/eight88" ""))
+    (expect fd8 "8B method miss" (resp-wire "404 Not Found" "text/plain" "Not Found" "keep-alive" nil) 0)
+    (write-all fdL (req "GET" "/longer-than-eight" ""))
+    (expect fdL "long exact hit" (resp-wire "200 OK" "text/plain" "okL" "keep-alive" nil) 0)
+    (write-all fdL (req "GET" "/longer-than-nine!" ""))
+    (expect fdL "long miss" (resp-wire "404 Not Found" "text/plain" "Not Found" "keep-alive" nil) 0)
+    (write-all fdB (req "GET" "/bad1" ""))
+    (expect fdB "single legacy non-map 500"
+      (resp-wire "500 Internal Server Error" "text/plain" "Invalid Handler Response" "keep-alive" nil) 0)
+    (net/acr-tcp-close fd8)
+    (net/acr-tcp-close fdL)
+    (net/acr-tcp-close fdB)
+    (http/acr-http-stop s8)
+    (http/acr-http-stop sL)
+    (http/acr-http-stop sB)
+    t))
+
 ;; Runs every part.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
   (let* ((srv (start-typed))
          (port (http/acr-http-port srv)))
     (check-identity port)
     (check-framing port)
+    (check-memo-boundaries port)
     (reject-cases port nil)
     (reject-cases port t)
     (check-checksum port)
     (http/acr-http-stop srv)
     (check-legacy)
+    (check-single-legacy-edges)
     (print "PASS t_w13a_http_fast")
     0))
