@@ -315,7 +315,12 @@ static int init_tpm_state(const VmmOpts *o, TpmCrbState *tpm) {
                 return -1;
             }
             uint64_t cur_wctr = tpm_nv_get_wctr(&tpm->nv);
-            if (tpm->nv.nv_gen < anc.anchor_nv_gen || cur_wctr < anc.anchor_wctr) {
+            uint8_t cur_digest[32];
+            uint32_t cur_dw = (uint32_t)tpm_nv_get_digest(&tpm->nv, cur_digest);
+            if (tpm->nv.nv_gen < anc.anchor_nv_gen || cur_wctr < anc.anchor_wctr ||
+                (anc.digest_written != 0u &&
+                 (cur_dw == 0u || (tpm->nv.nv_gen == anc.anchor_nv_gen &&
+                                   memcmp(cur_digest, anc.anchor_digest, 32u) != 0)))) {
                 fprintf(stderr,
                         "desktop_hw_vmm: TPM_NV_REPLAY: nv_gen=%" PRIu64 " anchor_nv_gen=%" PRIu64
                         " wctr=%" PRIu64 " anchor_wctr=%" PRIu64 "\n",
@@ -393,6 +398,7 @@ int main(int argc, char **argv) {
     TpmCrbState tpm;
     BlkState blk;
     memset(&blk, 0, sizeof blk);
+    blk.dirfd = -1;
 
     int init_err = (!gpu.scanout_rgb || (o.lock_ppm && !gpu.lock_rgb) || (o.unlock_ppm && !gpu.unlock_rgb));
     if (!init_err && o.floor_file && load_floor_file(o.floor_file, &ks.cur_wctr) != 0) {
