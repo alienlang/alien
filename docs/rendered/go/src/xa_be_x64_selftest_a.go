@@ -9246,7 +9246,7 @@ func xaBeX64SelftestC17(s any) any {
 																																																																																																												xaBeX64IrHasExactOpP(p2LoopIr, []any{1, 1, 7}),
 																																																																																																												func() any {
 																																																																																																													return alAnd(
-																																																																																																														xaBeX64IrHasExactOpP(p2DblMov, []any{148, 0, 8, 7, 0, 0}),
+																																																																																																														xaBeX64IrHasExactOpP(p2DblMov, []any{148, 0, 7, 7, 0, 0}),
 																																																																																																														func() any {
 																																																																																																															return alAnd(
 																																																																																																																xaBeX64IrHasExactOpP(p2DblLea, []any{148, 0, 8, 8, 0, 0}),

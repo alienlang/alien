@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 91 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 92 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -244,32 +244,46 @@ def xa_be_a64_emit_call_ext(raw_p, dsts, args, loc_map, vmap, fr, valtbl, data_m
         if (total_frame > 0)
         else st
     )
-    st2 = (
-        st1
-        if al_truthy(raw_p)
-        else (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                xa_be_a64_emit_store_off(sym("x"), 26, 28, 70024, 17, __th_7)
-                                                        )(xa_be_a64_emit_store_off(sym("x"), 27, 28, 70016, 17, __th_6))
-                                                )(xa_be_a64_emit_store_off(sym("x"), 16, 28, 70056, 17, __th_5))
-                                        )(xa_be_a64_emit_sp_addr(16, spill_bytes, __th_4))
-                                )(xa_be_a64_emit_store_off(sym("x"), 29, 31, al_wrap((spill_bytes + 8)), 17, __th_3))
-                        )(xa_be_a64_emit_store_off(sym("x"), 16, 31, spill_bytes, 17, __th_2))
-                )(xa_be_a64_emit_load_off(sym("x"), 16, 28, 70056, 17, __th_1))
-        )(st1)
-    )
+    st2 = (st1 if al_truthy(raw_p) else ((
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    xa_be_a64_emit([sym("stp-off"), 27, 26, 17, 48], __th_6)
+                                            )(xa_be_a64_emit([sym("str-x"), 16, 17, 424], __th_5))
+                                    )(xa_be_a64_emit_sp_addr(16, spill_bytes, __th_4))
+                            )(xa_be_a64_emit([sym("stp-off"), 16, 29, 31, al_div(spill_bytes, 8)], __th_3))
+                    )(xa_be_a64_emit([sym("ldr-x"), 16, 17, 424], __th_2))
+            )(xa_be_a64_emit([sym("add-i12"), 17, 28, 17], __th_1))
+    )(st1) if (spill_bytes <= 504) else (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            xa_be_a64_emit([sym("stp-off"), 27, 26, 17, 48], __th_7)
+                                                    )(xa_be_a64_emit([sym("str-x"), 16, 17, 424], __th_6))
+                                            )(xa_be_a64_emit([sym("add-i12"), 17, 28, 17], __th_5))
+                                    )(xa_be_a64_emit_sp_addr(16, spill_bytes, __th_4))
+                            )(xa_be_a64_emit_store_off(sym("x"), 29, 31, al_wrap((spill_bytes + 8)), 17, __th_3))
+                    )(xa_be_a64_emit_store_off(sym("x"), 16, 31, spill_bytes, 17, __th_2))
+            )(xa_be_a64_emit_load_off(sym("x"), 16, 28, 70056, 17, __th_1))
+    )(st1)))
     st3 = (
         lambda __th_1:
             (
@@ -280,23 +294,31 @@ def xa_be_a64_emit_call_ext(raw_p, dsts, args, loc_map, vmap, fr, valtbl, data_m
                     )(xa_be_a64_emit_ext_reg_args(cls_list, cargs, loc_map, vmap, fr, data_map, __th_2))
             )(xa_be_a64_emit_ext_stack_args_loop(cls_list, cargs, arg_tys, apple_p, nfixed, loc_map, vmap, fr, data_map, __th_1))
     )(st2)
-    st4 = (
-        st3
-        if al_truthy(raw_p)
-        else (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        xa_be_a64_emit_store_off(sym("x"), 16, 28, 70056, 17, __th_4)
-                                )(xa_be_a64_emit_load_off(sym("x"), 16, 31, spill_bytes, 17, __th_3))
-                        )(xa_be_a64_emit_load_off(sym("x"), 26, 28, 70024, 17, __th_2))
-                )(xa_be_a64_emit_load_off(sym("x"), 27, 28, 70016, 17, __th_1))
-        )(st3)
-    )
+    st4 = (st3 if al_truthy(raw_p) else ((
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_be_a64_emit([sym("str-x"), 16, 17, 424], __th_4)
+                            )(xa_be_a64_emit([sym("ldr-x"), 16, 31, spill_bytes], __th_3))
+                    )(xa_be_a64_emit([sym("ldp-off"), 27, 26, 17, 48], __th_2))
+            )(xa_be_a64_emit([sym("add-i12"), 17, 28, 17], __th_1))
+    )(st3) if (spill_bytes <= 32760) else (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_be_a64_emit_store_off(sym("x"), 16, 28, 70056, 17, __th_4)
+                            )(xa_be_a64_emit_load_off(sym("x"), 16, 31, spill_bytes, 17, __th_3))
+                    )(xa_be_a64_emit([sym("ldp-off"), 27, 26, 17, 48], __th_2))
+            )(xa_be_a64_emit([sym("add-i12"), 17, 28, 17], __th_1))
+    )(st3)))
     st5 = (xa_be_a64_emit_add_off(31, 31, total_frame, 17, st4) if (total_frame > 0) else st4)
     if (dsts is None):
         return st5
@@ -400,13 +422,11 @@ def xa_be_a64_emit_catch_enter(args, blk_lbl_map, bmap, st):
     __th_12 = xa_be_a64_emit([sym("lbl"), lzer], __th_11)
     __th_13 = xa_be_a64_emit_add_off(2, 28, 8704, 17, __th_12)
     __th_14 = xa_be_a64_emit([sym("lbl"), lpush], __th_13)
-    __th_15 = xa_be_a64_emit([sym("str-x"), 1, 2, 0], __th_14)
-    __th_16 = xa_be_a64_emit([sym("str-x"), 29, 2, 8], __th_15)
-    __th_17 = xa_be_a64_emit([sym("mov-rr"), 0, 31], __th_16)
-    __th_18 = xa_be_a64_emit([sym("str-x"), 0, 2, 16], __th_17)
-    __th_19 = xa_be_a64_emit([sym("adr-lbl"), 0, hlbl], __th_18)
-    __th_20 = xa_be_a64_emit([sym("str-x"), 0, 2, 24], __th_19)
-    return xa_be_a64_emit([sym("str-x"), 2, 28, 208], __th_20)
+    __th_15 = xa_be_a64_emit([sym("stp-off"), 1, 29, 2, 0], __th_14)
+    __th_16 = xa_be_a64_emit([sym("mov-rr"), 0, 31], __th_15)
+    __th_17 = xa_be_a64_emit([sym("adr-lbl"), 16, hlbl], __th_16)
+    __th_18 = xa_be_a64_emit([sym("stp-off"), 0, 16, 2, 2], __th_17)
+    return xa_be_a64_emit([sym("str-x"), 2, 28, 208], __th_18)
 
 # Scalar FP & Conversions
 # Lower 3-address scalar FP binary ops (`l.fadd/fsub/fmul/fdiv`), promoting f32 through f64 to match x64 semantics.
@@ -2425,6 +2445,24 @@ def xa_be_a64_emit_select_csel(dg, cc, kt, kf, op_t, op_f, loc_map, vmap, fr, da
         )
         return xa_be_a64_emit([sym("csel"), dg, rt, rf, cc], st2)
 
+# Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
+def xa_be_a64_emit_select_fcsel(dx, cc, op_t, op_f, loc_map, vmap, fr, data_map, st):
+    tx = (
+        xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_t), loc_map, vmap, fr))
+        if al_eq(xa_air_v_op_tag(op_t), sym("var"))
+        else -1
+    )
+    fx = (
+        xa_be_a64_op_fpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_f), loc_map, vmap, fr))
+        if al_eq(xa_air_v_op_tag(op_f), sym("var"))
+        else -1
+    )
+    rt = (tx if (tx >= 0) else 30)
+    rf = (fx if (fx >= 0) else 31)
+    st1 = (st if (tx >= 0) else xa_be_a64_load_op_fpr(op_t, 30, loc_map, vmap, fr, data_map, st))
+    st2 = (st1 if (fx >= 0) else xa_be_a64_load_op_fpr(op_f, 31, loc_map, vmap, fr, data_map, st1))
+    return xa_be_a64_emit([sym("fcsel-d"), dx, rt, rf, cc], st2)
+
 # Main per-instruction lowering dispatcher
 # Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
 def xa_be_a64_sel_arm_kind(op, loc_map, vmap, fr):
@@ -2833,6 +2871,7 @@ def xa_be_a64_lower_inst_op_low(ins, ipos, ctx, st, opstr, args, dsts, data_map,
             op_t = nth(1, args)
             op_f = nth(2, args)
             dg = xa_be_a64_op_gpr_id(d0_xloc)
+            dx = xa_be_a64_op_fpr_id(d0_xloc)
             kt = (xa_be_a64_sel_arm_kind(op_t, loc_map, vmap, fr) if (dg >= 0) else None)
             kf = (xa_be_a64_sel_arm_kind(op_f, loc_map, vmap, fr) if (dg >= 0) else None)
             if ((dg >= 0) and
@@ -2855,6 +2894,24 @@ def xa_be_a64_lower_inst_op_low(ins, ipos, ctx, st, opstr, args, dsts, data_map,
                     )(st)
                 )
                 return xa_be_a64_emit_select_csel(dg, "ne", kt, kf, op_t, op_f, loc_map, vmap, fr, data_map, st1)
+            elif ((dx >= 0) and al_equal(str(d0_ty), "f64")):
+                cg = (
+                    xa_be_a64_op_gpr_id(xa_be_a64_vreg_loc(xa_air_v_op_arg1(op_c), loc_map, vmap, fr))
+                    if al_eq(xa_air_v_op_tag(op_c), sym("var"))
+                    else -1
+                )
+                st1 = (
+                    xa_be_a64_emit([sym("cmp-i"), cg, 0], st)
+                    if (cg >= 0)
+                    else (
+                        lambda __th_1:
+                            (
+                                lambda __th_2:
+                                    xa_be_a64_emit([sym("cmp-i"), 16, 0], __th_2)
+                            )(xa_be_a64_load_op_gpr(op_c, 16, loc_map, vmap, fr, None, data_map, __th_1))
+                    )(st)
+                )
+                return xa_be_a64_emit_select_fcsel(dx, "ne", op_t, op_f, loc_map, vmap, fr, data_map, st1)
             else:
                 lf_r = xa_be_a64_new_lbl(".Lself_", st)
                 lf = head(lf_r)

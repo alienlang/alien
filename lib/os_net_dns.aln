@@ -564,27 +564,29 @@
         (is-nxdomain (res/Ok (DnsAnsNxDomain)))
         (t (res/Ok (DnsAnsNoData (dns/dns-name-format (dns/dns-name-canonical cur))))))))
 
-  ;; Validate a raw DNS response for want-qtype (A or AAAA), returning DnsQueryOutcome (K11).
+  ;; Validate a raw DNS response for want-qtype (A=1 or AAAA=28 only), returning DnsQueryOutcome (K11).
   (def os-net-dns-validate-outcome ((wire str) (qname str) (want-qtype i64) (check-id bool)
                                     (expected-id i64) (max-bytes i64)) -> (res/Result DnsQueryOutcome str)
-    (match (parse-nonroot-qname qname)
-      ((res/Err e) (res/Err e))
-      ((res/Ok qname-dn)
-       (if (or (fx<= max-bytes 0) (fx> (len wire) max-bytes))
-         (res/Err (abi/net-err-proto))
-         (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
-           ((res/Err _e) (res/Err (abi/net-err-proto)))
-           ((res/Ok msg)
-            (let ((hdr (dns/dnsmessage-header msg)))
-              (cond
-                ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
-                ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
-                ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
-                 (res/Err (abi/net-err-proto)))
-                (t (walk-outcome-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
-                                       want-qtype 0 -1
-                                       (fx= (dns/dnsheader-rcode hdr)
-                                            (dns/dns-rcode-nxdomain))))))))))))
+    (if (and (not (fx= want-qtype 1)) (not (fx= want-qtype 28)))
+      (res/Err "ERR_ARG")
+      (match (parse-nonroot-qname qname)
+        ((res/Err e) (res/Err e))
+        ((res/Ok qname-dn)
+         (if (or (fx<= max-bytes 0) (fx> (len wire) max-bytes))
+           (res/Err (abi/net-err-proto))
+           (match (dns/dns-decode-opts wire (os-net-dns-decode-opts))
+             ((res/Err _e) (res/Err (abi/net-err-proto)))
+             ((res/Ok msg)
+              (let ((hdr (dns/dnsmessage-header msg)))
+                (cond
+                  ((not (header-ok-p hdr check-id expected-id)) (res/Err (abi/net-err-proto)))
+                  ((msg-has-opt-p msg) (res/Err (abi/net-err-proto)))
+                  ((not (question-ok-qtype-p (dns/dnsmessage-questions msg) qname-dn want-qtype))
+                   (res/Err (abi/net-err-proto)))
+                  (t (walk-outcome-chain (dns/dnsmessage-answers msg) qname-dn (list qname-dn)
+                                         want-qtype 0 -1
+                                         (fx= (dns/dnsheader-rcode hdr)
+                                              (dns/dns-rcode-nxdomain)))))))))))))
 
   ;; Validate a UDP A response as DnsQueryOutcome (distinguishing NOERROR/NODATA vs NXDOMAIN).
   (def os-net-dns-validate-udp-a-outcome ((wire str) (qname str) (expected-id i64) (mtu i64))

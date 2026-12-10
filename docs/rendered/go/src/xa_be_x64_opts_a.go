@@ -4174,14 +4174,17 @@ func xaBeX64ListLongerP(xs any, n any) any {
 	}
 }
 
-// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps.
+// True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 // local
 func xaBeX64TightB1P(xs any, h any, k any) any {
 	if ((xs == nil) || (k <= 0)) {
 		return nil
 	} else if ((alHead(alHead(xs)) == 7) && alEqual(nth(1, alHead(xs)), h)) {
 		return true
-	} else if (alHead(alHead(xs)) == 60) {
+	} else if alTruthy(func() any {
+		op := alHead(alHead(xs))
+		return ((op == 9) || (op == 59) || (op == 60))
+	}()) {
 		return nil
 	} else {
 		return xaBeX64TightB1P(alTail(xs), h, alWrap((k - 1)))

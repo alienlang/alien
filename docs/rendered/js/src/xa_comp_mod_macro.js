@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 180 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 215 fns, 0 structs | 19 effectful]
 // effects: xa-jit-call=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -84,6 +84,117 @@ function xaUmacHasDefmacroLoop(stk) {
       return xaUmacHasDefmacroLoop(xaModPushAny(tail(tail(f)), rem));
     } else {
       return xaUmacHasDefmacroLoop(rem);
+    }
+  }
+}
+
+/**
+ * Zero-alloc single-pass macro-free pre-scan combining `defmacro` detection, `(progn ...)` declaration rejection, and
+ * forbidden `__xam_*` definition checks while preserving exact error precedence (returns `t` if any `defmacro` exists).
+ */
+// local
+function xaUmacScanMfLoop(stk, pgErr, xamErr) {
+  if ((pairp(stk) === null)) {
+    if ((!(pgErr === null))) {
+      throw new Error(pgErr);
+    } else if ((!(xamErr === null))) {
+      throw new Error(xamErr);
+    } else {
+      return null;
+    }
+  } else {
+    const it = head(stk);
+    const inPg = head(it);
+    const f = tail(it);
+    const rem = tail(stk);
+    if ((pairp(f) && symbolp(head(f)))) {
+      const hn = stringDowncase(al_str(head(f)));
+      if (al_equal(hn, "defmacro")) {
+        if (al_truthy(inPg)) {
+          if (pairp(tail(f))) {
+            const pe = (
+              (pgErr === null)
+                ? ("defmacro must be a top-level form, not inside (progn ...): " + formatSexp(nth(1n, f)))
+                : pgErr
+            );
+            return xaUmacScanMfLoop(rem, pe, xamErr);
+          } else {
+            return xaUmacScanMfLoop(rem, pgErr, xamErr);
+          }
+        } else {
+          return true;
+        }
+      } else if ((al_truthy(inPg) && pairp(tail(f)) && (al_equal(hn, "trait") || al_equal(hn, "impl")))) {
+        const pe = (
+          (pgErr === null)
+            ? ("Trait error: " + (hn + " must be a top-level form, not inside (progn ...)"))
+            : pgErr
+        );
+        return xaUmacScanMfLoop(rem, pe, xamErr);
+      } else if ((pairp(tail(f)) &&
+        (al_equal(hn, "def") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun-local")))) {
+        const fn = xaDefHdrName(nth(1n, f));
+        const xe = (
+          ((xamErr === null) && (!(fn === null)) && al_truthy(xaUmacXamPfxP(al_str(fn))))
+            ? ("Forbidden internal macro symbol in user code: " + al_str(fn))
+            : xamErr
+        );
+        return xaUmacScanMfLoop(rem, pgErr, xe);
+      } else if ((al_equal(hn, "module") && pairp(tail(f)) && pairp(tail(tail(f))))) {
+        return xaUmacScanMfLoop(xaUmacTagForms(tail(tail(f)), inPg, rem), pgErr, xamErr);
+      } else if ((al_equal(hn, "progn") && pairp(tail(f)))) {
+        return xaUmacScanMfLoop(xaUmacTagForms(tail(f), true, rem), pgErr, xamErr);
+      } else {
+        return xaUmacScanMfLoop(rem, pgErr, xamErr);
+      }
+    } else {
+      return xaUmacScanMfLoop(rem, pgErr, xamErr);
+    }
+  }
+}
+
+/** Top-level zero-alloc spine walk avoiding `(nil . f)` tag consing on plain macro-free programs. */
+// local
+function xaUmacScanMfTop(forms, pgErr, xamErr) {
+  if ((pairp(forms) === null)) {
+    if ((!(pgErr === null))) {
+      throw new Error(pgErr);
+    } else if ((!(xamErr === null))) {
+      throw new Error(xamErr);
+    } else {
+      return null;
+    }
+  } else {
+    const f = head(forms);
+    const rem = tail(forms);
+    if ((pairp(f) && symbolp(head(f)))) {
+      const hn = stringDowncase(al_str(head(f)));
+      if (al_equal(hn, "defmacro")) {
+        return true;
+      } else if ((pairp(tail(f)) &&
+        (al_equal(hn, "def") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun-local")))) {
+        const fn = xaDefHdrName(nth(1n, f));
+        const xe = (
+          ((xamErr === null) && (!(fn === null)) && al_truthy(xaUmacXamPfxP(al_str(fn))))
+            ? ("Forbidden internal macro symbol in user code: " + al_str(fn))
+            : xamErr
+        );
+        return xaUmacScanMfTop(rem, pgErr, xe);
+      } else if ((al_equal(hn, "module") && pairp(tail(f)) && pairp(tail(tail(f))))) {
+        return xaUmacScanMfLoop(xaUmacTagForms(tail(tail(f)), null, xaUmacTagForms(rem, null, null)), pgErr, xamErr);
+      } else if ((al_equal(hn, "progn") && pairp(tail(f)))) {
+        return xaUmacScanMfLoop(xaUmacTagForms(tail(f), true, xaUmacTagForms(rem, null, null)), pgErr, xamErr);
+      } else {
+        return xaUmacScanMfTop(rem, pgErr, xamErr);
+      }
+    } else {
+      return xaUmacScanMfTop(rem, pgErr, xamErr);
     }
   }
 }
@@ -561,34 +672,57 @@ function xaUmacParseMgIdLoop(s, i, n, acc) {
   }
 }
 
+/** Check one symbol atom for a `__mg_<id>_*` id, updating `best` (generic `>` handles bignum ids safely). */
+// local
+function xaUmacMaxMgSym(x, best) {
+  const raw = al_str(x);
+  const n = al_len(raw);
+  if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
+    const s = stringDowncase(raw);
+    if (al_truthy(stringEqAt(s, 0n, "__mg_"))) {
+      const v = xaUmacParseMgIdLoop(s, 5n, n, 0n);
+      if ((v > best)) {
+        return v;
+      } else {
+        return best;
+      }
+    } else {
+      return best;
+    }
+  } else {
+    return best;
+  }
+}
+
+/** Zero-alloc cdr-spine walker finding the highest `__mg_<id>_*` gensym id without consing two stack frames per pair. */
+// local
+function xaUmacMaxMgSpine(x, rem, best) {
+  if (pairp(x)) {
+    const a = head(x);
+    if (pairp(a)) {
+      return xaUmacMaxMgSpine(a, cons(tail(x), rem), best);
+    } else if (symbolp(a)) {
+      return xaUmacMaxMgSpine(tail(x), rem, xaUmacMaxMgSym(a, best));
+    } else if (vecp(a)) {
+      return xaUmacMaxMgSpine(tail(x), xaUmacPushVec(a, 0n, al_len(a), rem), best);
+    } else {
+      return xaUmacMaxMgSpine(tail(x), rem, best);
+    }
+  } else if (symbolp(x)) {
+    return xaUmacMaxMgLoop(rem, xaUmacMaxMgSym(x, best));
+  } else if (vecp(x)) {
+    return xaUmacMaxMgLoop(xaUmacPushVec(x, 0n, al_len(x), rem), best);
+  } else {
+    return xaUmacMaxMgLoop(rem, best);
+  }
+}
+
 /** Find the highest numeric `__mg_<id>_*` gensym id already present in user source so fresh gensyms never collide. */
 function xaUmacMaxMgLoop(stk, best) {
   if ((stk === null)) {
     return best;
   } else {
-    const x = head(stk);
-    const rem = tail(stk);
-    if (symbolp(x)) {
-      const raw = al_str(x);
-      const n = al_len(raw);
-      if (((n > 6n) && (al_at(raw, 0n) === 95n) && (al_at(raw, 1n) === 95n))) {
-        const s = stringDowncase(raw);
-        if (al_equal(al_sub(s, 0n, 5n), "__mg_")) {
-          const v = xaUmacParseMgIdLoop(s, 5n, n, 0n);
-          return xaUmacMaxMgLoop(rem, ((v > best) ? v : best));
-        } else {
-          return xaUmacMaxMgLoop(rem, best);
-        }
-      } else {
-        return xaUmacMaxMgLoop(rem, best);
-      }
-    } else if (pairp(x)) {
-      return xaUmacMaxMgLoop(cons(head(x), cons(tail(x), rem)), best);
-    } else if (vecp(x)) {
-      return xaUmacMaxMgLoop(xaUmacPushVec(x, 0n, al_len(x), rem), best);
-    } else {
-      return xaUmacMaxMgLoop(rem, best);
-    }
+    return xaUmacMaxMgSpine(head(stk), tail(stk), best);
   }
 }
 
@@ -2505,6 +2639,81 @@ function xaUmacReadySet(ready, acc) {
   }
 }
 
+/** Set ASCII first-byte bit `c` in 61-bit-fixnum-safe triple mask `#(m0 m1 m2 hi-p)`. */
+// local
+function xaUmacMaskAddByte(c, m0, m1, m2, hi) {
+  if ((c < 60n)) {
+    return [(m0 | al_wrap((1n << (c & 63n)))), m1, m2, hi];
+  } else if ((c < 120n)) {
+    return [m0, (m1 | al_wrap((1n << (al_wrap((c - 60n)) & 63n)))), m2, hi];
+  } else if ((c < 128n)) {
+    return [m0, m1, (m2 | al_wrap((1n << (al_wrap((c - 120n)) & 63n)))), hi];
+  } else {
+    return [m0, m1, m2, true];
+  }
+}
+
+/** Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros. */
+// local
+function xaUmacBuildRmeta(ready, rset, m0, m1, m2, hi) {
+  if ((ready === null)) {
+    return [rset, m0, m1, m2, hi];
+  } else {
+    const mn = stringDowncase(al_str(nth(1n, head(ready))));
+    const c = ((al_len(mn) > 0n) ? al_at(mn, 0n) : 0n);
+    const v1 = xaUmacMaskAddByte(c, m0, m1, m2, hi);
+    const v2 = (
+      ((c >= 97n) && (c <= 122n))
+        ? xaUmacMaskAddByte(al_wrap((c - 32n)), al_at(v1, 0n), al_at(v1, 1n), al_at(v1, 2n), al_at(v1, 3n))
+        : v1
+    );
+    return xaUmacBuildRmeta(tail(ready), rset, al_at(v2, 0n), al_at(v2, 1n), al_at(v2, 2n), al_at(v2, 3n));
+  }
+}
+
+/**
+ * Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
+ * without allocating `string-downcase` or hashing into `rset`.
+ */
+// local
+function xaUmacSymInRmetaP(s, rmeta) {
+  const raw = al_str(s);
+  const n = al_len(raw);
+  if ((n === 0n)) {
+    return xaSbHasP("", al_at(rmeta, 0n));
+  } else {
+    const c = al_at(raw, 0n);
+    const cand = ((c < 60n) ? al_bool((!((al_at(rmeta, 1n) & al_wrap((1n << (c & 63n)))) === 0n))) : ((c < 120n) ? al_bool((!((al_at(rmeta, 2n) & al_wrap((1n << (al_wrap((c - 60n)) & 63n)))) === 0n))) : ((c < 128n) ? al_bool((!((al_at(rmeta, 3n) & al_wrap((1n << (al_wrap((c - 120n)) & 63n)))) === 0n))) : al_at(rmeta, 4n))));
+    if (al_truthy(cand)) {
+      const rset = al_at(rmeta, 0n);
+      return al_or(xaSbHasP(raw, rset), () => xaSbHasP(stringDowncase(raw), rset));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Fast first-byte-filtered cdr-spine scan checking whether `x` mentions any macro in `rmeta`. */
+// local
+function xaUmacMentionsFastSpine(x, rem, rmeta) {
+  if (pairp(x)) {
+    const hd = head(x);
+    if (pairp(hd)) {
+      return xaUmacMentionsFastSpine(hd, cons(tail(x), rem), rmeta);
+    } else if ((symbolp(hd) && al_truthy(xaUmacSymInRmetaP(hd, rmeta)))) {
+      return true;
+    } else {
+      return xaUmacMentionsFastSpine(tail(x), rem, rmeta);
+    }
+  } else if ((symbolp(x) && al_truthy(xaUmacSymInRmetaP(x, rmeta)))) {
+    return true;
+  } else if ((rem === null)) {
+    return null;
+  } else {
+    return xaUmacMentionsFastSpine(head(rem), tail(rem), rmeta);
+  }
+}
+
 /** Scan one cdr spine for macro name mentions, queuing only nested pairs. */
 function xaUmacMentionsSpine(x, rem, rset) {
   if (pairp(x)) {
@@ -2529,6 +2738,28 @@ function xaUmacMentionsAny(stk, rset) {
     return null;
   } else {
     return xaUmacMentionsSpine(head(stk), tail(stk), rset);
+  }
+}
+
+/** First-byte-filtered partition loop avoiding `string-downcase` on 95%+ of AST symbols. */
+// local
+function xaUmacPartitionFast(forms, rmeta, idx, skel, work) {
+  if ((forms === null)) {
+    return cons(reverse(skel), reverse(work));
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      (al_eq(head(f), sym("defmacro")) || al_equal(stringDowncase(al_str(head(f))), "defmacro")) &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)) &&
+      al_truthy(xaUmacSymInRmetaP(nth(1n, f), rmeta)))) {
+      return xaUmacPartitionFast(tail(forms), rmeta, idx, skel, work);
+    } else if (al_truthy(xaUmacMentionsFastSpine(f, null, rmeta))) {
+      return xaUmacPartitionFast(tail(forms), rmeta, al_wrap((idx + 1n)), cons(cons(sym("slot"), idx), skel), cons(cons(idx, f), work));
+    } else {
+      return xaUmacPartitionFast(tail(forms), rmeta, idx, cons(cons(sym("keep"), f), skel), work);
+    }
   }
 }
 
@@ -2925,9 +3156,10 @@ function xaUmacPrepOpts(forms0, allowStash, ifm) {
   const _pchk = (al_truthy(hasm) ? xaModEnforcePrivs(mforms) : null);
   const _clash = xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, null));
   const _tmc = xaTrChkMacroCollide(mforms, ifm);
-  const startId = (xaUmacMaxMgLoop([mforms], 0n) + 1n);
+  const maxMg = xaUmacMaxMgLoop([mforms], -1n);
+  const startId = ((maxMg < 0n) ? 1n : (maxMg + 1n));
   const scope = (al_truthy(hasm) ? xaModScopeBindMap(forms, ifm) : null);
-  return [hasm, mforms, startId, impUnqual, scope];
+  return [hasm, mforms, startId, impUnqual, scope, al_bool((maxMg < 0n))];
 }
 
 /** Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes). */
@@ -3200,11 +3432,865 @@ function xaUmacPruneDeadHelpers(forms, hset) {
   }
 }
 
+/** Collect metadata `(mmod-al defids-map updated-authcounts)` for ready macros without building sandbox AST functions. */
+// local
+function xaUmacReadyMeta(ready, hasauth, authcounts, preMset, mmodAcc, defidsMap) {
+  if ((ready === null)) {
+    return [reverse(mmodAcc), defidsMap, authcounts];
+  } else {
+    const mf = head(ready);
+    const mname = stringDowncase(al_str(nth(1n, mf)));
+    const mids = xaUmacMgIdsLoop([tail(tail(tail(mf)))], null);
+    const isPre = (al_bool((!(preMset === null))) && al_bool((!(xaAvlGet(mname, preMset) === null))));
+    const isXamp = xaModXamMangledP(mname);
+    const ownm0 = ((al_truthy(isPre) || al_truthy(isXamp)) ? null : xaModPrivOfFn(mname));
+    const mkey = (((!(ownm0 === null)) && al_truthy(hasauth)) ? ("mac:" + mname) : null);
+    const mhit = ((mkey === null) ? null : xaAvlGet(mkey, authcounts));
+    const _redef = (
+      ((!(mhit === null)) && (tail(mhit) <= 0n))
+        ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + al_str(nth(1n, mf)))); })()
+        : true
+    );
+    const ownm = (((!(mhit === null)) && (tail(mhit) > 0n)) ? ownm0 : null);
+    const ac2 = ((ownm === null) ? authcounts : xaAvlPut(mkey, (tail(mhit) - 1n), authcounts));
+    const nmmod = ((ownm === null) ? mmodAcc : cons(cons(mname, ownm), mmodAcc));
+    return xaUmacReadyMeta(tail(ready), hasauth, ac2, preMset, nmmod, mapPut(defidsMap, mname, mids));
+  }
+}
+
+/** Convert an alist of `(k . v)` pairs into a map (first occurrence wins). */
+// local
+function xaUmacFwAlMap(al, mp) {
+  if ((al === null)) {
+    return mp;
+  } else {
+    return xaUmacFwAlMap(tail(al), (mp.has(head(head(al))) ? mp : mapPut(mp, head(head(al)), tail(head(al)))));
+  }
+}
+
+/** Build `mod -> (bare-name -> qualified-sym)` resolution map from `ral`. */
+// local
+function xaUmacFwRmap(rl, mp) {
+  if ((rl === null)) {
+    return mp;
+  } else {
+    return xaUmacFwRmap(tail(rl), (
+      mp.has(head(head(rl)))
+        ? mp
+        : mapPut(mp, head(head(rl)), xaUmacFwAlMap(tail(head(rl)), new Map()))
+    ));
+  }
+}
+
+/** Build `priv-sym -> owning-mod` map from AVL `privmap`. */
+// local
+function xaUmacFwPrivMap(privmap) {
+  if ((privmap === null)) {
+    return new Map();
+  } else {
+    return xaUmacFwAlMap(xaUmacPrivPairs(xaAvlKeysStk([privmap], null), privmap, null), new Map());
+  }
+}
+
 /**
- * Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
- * macros, compile dispatchers+walker bundle, and partition forms into work batches.
+ * Expand one macro call `(hn . args)` via the direct host evaluator under strict input node/depth caps, per-call and
+ * cumulative allocation byte caps, and bounded hygiene + module resolution; advances `st` (`#(mid tot gm fuel mem)`).
  */
-function xaUmacPlanPassIf(forms, allowPre, ifm) {
+// local
+function xaUmacFwInvoke(hn, args, lex, ctx, st) {
+  const mid = al_at(st, 0n);
+  const tot = al_at(st, 1n);
+  const gm = al_at(st, 2n);
+  const fuel = al_at(st, 3n);
+  const wmem = al_at(st, 4n);
+  if (((tot >= 200000n) ||
+    (wmem <= 0n) ||
+    (!(al_truthy(xaUmacFwArgOkP([cons(args, 0n)], 16384n, 256n)))))) {
+    return null;
+  } else {
+    const cmem = ((wmem < 4194304n) ? wmem : 4194304n);
+    const ev = xaFevCallMacro(hn, args, mid, al_at(ctx, 0n), fuel, cmem);
+    if ((ev === null)) {
+      return null;
+    } else {
+      const ex = nth(1n, ev);
+      const remFuel = nth(2n, ev);
+      const remWmem = al_wrap((wmem - al_wrap((cmem - nth(3n, ev)))));
+      const bud0 = ((remFuel < 65536n) ? remFuel : 65536n);
+      const cr = xaUmacFchkOutL([cons(ex, 0n)], args, mid, 0n, hn, ctx, gm, bud0);
+      if ((cr === null)) {
+        return null;
+      } else {
+        const mr = xaUmacFmrOut(ex, hn, lex, ctx);
+        const f2 = al_wrap((remFuel - al_wrap((bud0 - tail(cr)))));
+        if (((mr === null) || (f2 <= 0n) || (remWmem <= 0n))) {
+          return null;
+        } else {
+          return cons(tail(mr), [(mid + 1n), al_wrap((tot + 1n)), head(cr), f2, remWmem]);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * CPS expression-level macro walker helpers mirroring `__xam_qq_ev`, `__xam_ev_let`, `__xam_ev_cond`, `__xam_ev_case`,
+ * `__xam_ev_match`, and `__xam_ev_tstep`; returns `(cons val st)` or `nil` on fallback.
+ */
+// local
+function xaUmacFwQqEv(form, depth, lex, ctx, st, kstk) {
+  if ((pairp(form) === null)) {
+    return xaUmacFwCo(form, ctx, st, kstk);
+  } else {
+    const hd = head(form);
+    const tl = tail(form);
+    if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
+      if ((pairp(tl) === null)) {
+        return xaUmacFwCo(form, ctx, st, kstk);
+      } else {
+        return xaUmacFwQqEv(head(tl), depth, lex, ctx, st, cons([17n, tail(tl), depth, lex], cons([14n, hd], kstk)));
+      }
+    } else if ((symbolp(hd) &&
+      (al_equal(stringDowncase(al_str(hd)), "unquote") ||
+        al_equal(stringDowncase(al_str(hd)), "unquote-splicing")) &&
+      pairp(tl) &&
+      (tail(tl) === null))) {
+      if ((depth === 0n)) {
+        return xaUmacFwEv(head(tl), lex, 0n, ctx, st, cons([15n, hd], kstk));
+      } else {
+        return xaUmacFwQqEv(head(tl), al_wrap((depth - 1n)), lex, ctx, st, cons([15n, hd], kstk));
+      }
+    } else if ((symbolp(hd) &&
+      al_equal(stringDowncase(al_str(hd)), "quasiquote") &&
+      pairp(tl) &&
+      (tail(tl) === null))) {
+      return xaUmacFwQqEv(head(tl), al_wrap((depth + 1n)), lex, ctx, st, cons([15n, hd], kstk));
+    } else {
+      return xaUmacFwQqEv(hd, depth, lex, ctx, st, cons([13n, tl, depth, lex], kstk));
+    }
+  }
+}
+
+/** Queue expression list `xs` onto compiled host walker continuation `kstk`. */
+// local
+function xaUmacFwEvList(xs, lex, ctx, st, kstk) {
+  if ((xs === null)) {
+    return xaUmacFwCo(null, ctx, st, kstk);
+  } else {
+    return xaUmacFwEv(head(xs), lex, 0n, ctx, st, cons([0n, null, tail(xs), lex], kstk));
+  }
+}
+
+/** Step through `let`/`let*`/`par-let` binding initializers in the compiled host walker. */
+// local
+function xaUmacFwLetStep(hd, nd, td, body, blex, isSt, olex, ctx, st, kstk) {
+  if ((td === null)) {
+    return xaUmacFwEvList(body, blex, ctx, st, cons([1n, [hd, reverse(nd)]], kstk));
+  } else {
+    const b0 = head(td);
+    const nlex = (al_truthy(isSt) ? blex : olex);
+    if ((pairp(b0) && (xaUmacFwLen(b0, 0n) === 2n))) {
+      return xaUmacFwEv(nth(1n, b0), nlex, 0n, ctx, st, cons([2n, hd, nd, tail(td), body, head(b0), xaUmacFwBindOne(head(b0), blex), isSt, olex], kstk));
+    } else if ((pairp(b0) && (xaUmacFwLen(b0, 0n) === 1n))) {
+      return xaUmacFwLetStep(hd, cons(b0, nd), tail(td), body, xaUmacFwBindOne(head(b0), blex), isSt, olex, ctx, st, kstk);
+    } else if (symbolp(b0)) {
+      return xaUmacFwLetStep(hd, cons(b0, nd), tail(td), body, xaUmacFwBindOne(b0, blex), isSt, olex, ctx, st, kstk);
+    } else {
+      return xaUmacFwEvList(body, blex, ctx, st, cons([1n, [hd, xaAppendFast(reverse(nd), td)]], kstk));
+    }
+  }
+}
+
+/** Expand one `match`/`recv-match` clause in the compiled host walker; returns `nil` on `record` pattern (fallback). */
+// local
+function xaUmacFwMatchCl(cl, done, rest, isrecv, lex, ctx, st, kstk) {
+  if (((pairp(cl) === null) || (xaUmacFwLen(cl, 0n) < 2n))) {
+    return xaUmacFwCo(cl, ctx, st, cons([16n, done, rest, isrecv, lex], kstk));
+  } else {
+    const pat = head(cl);
+    const crem = tail(cl);
+    if ((al_truthy(isrecv) &&
+      pairp(pat) &&
+      symbolp(head(pat)) &&
+      al_equal(stringDowncase(al_str(head(pat))), ":after") &&
+      pairp(tail(pat)))) {
+      return xaUmacFwEv(nth(1n, pat), lex, 0n, ctx, st, cons([10n, done, rest, head(pat), crem, isrecv, lex], kstk));
+    } else {
+      const nlex = xaUmacFwPatLex(pat, lex);
+      if ((nlex === null)) {
+        return null;
+      } else if ((symbolp(head(crem)) &&
+        al_equal(stringDowncase(al_str(head(crem))), ":when") &&
+        pairp(tail(crem)) &&
+        pairp(tail(tail(crem))))) {
+        return xaUmacFwEv(nth(1n, crem), nlex, 0n, ctx, st, cons([8n, done, rest, pat, head(crem), tail(tail(crem)), isrecv, lex, nlex], kstk));
+      } else {
+        return xaUmacFwEvList(crem, nlex, ctx, st, cons([9n, done, rest, pat, null, isrecv, lex], kstk));
+      }
+    }
+  }
+}
+
+/** Expand one `->>` step in the compiled host walker. */
+// local
+function xaUmacFwTstep(tstep, done, rest, lex, ctx, st, kstk) {
+  if ((pairp(tstep) && (xaUmacFwLen(tstep, 0n) >= 1n))) {
+    if (symbolp(head(tstep))) {
+      return xaUmacFwEvList(tail(tstep), lex, ctx, st, cons([12n, done, rest, head(tstep), true, lex], kstk));
+    } else {
+      return xaUmacFwEvList(tstep, lex, ctx, st, cons([12n, done, rest, null, null, lex], kstk));
+    }
+  } else {
+    return xaUmacFwCo(tstep, ctx, st, cons([12n, done, rest, null, null, lex], kstk));
+  }
+}
+
+/** Compiled host mirror of `__xam_ev`: expands expressions under lexical scope `lex` and returns `(cons val st)` or `nil`. */
+// local
+function xaUmacFwEv(expr, lex, step, ctx, st, kstk) {
+  if ((pairp(expr) === null)) {
+    return xaUmacFwCo(expr, ctx, st, kstk);
+  } else if (((step === 0n) && (xaUmacMentionsFastSpine(expr, null, al_at(ctx, 6n)) === null))) {
+    return xaUmacFwCo(expr, ctx, st, kstk);
+  } else if ((xaUmacFwLen(expr, 0n) < 0n)) {
+    if ((symbolp(head(expr)) &&
+      al_truthy(xaSbHasP(stringDowncase(al_str(head(expr))), al_at(ctx, 1n))) &&
+      (!lex.has(stringDowncase(al_str(head(expr))))))) {
+      return null;
+    } else {
+      return xaUmacFwCo(expr, ctx, st, kstk);
+    }
+  } else {
+    const hd = head(expr);
+    const args = tail(expr);
+    if ((symbolp(hd) === null)) {
+      return xaUmacFwEvList(expr, lex, ctx, st, kstk);
+    } else {
+      const hn = stringDowncase(al_str(hd));
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+        return xaUmacFwCo(expr, ctx, st, kstk);
+      } else if ((al_equal(hn, "quasiquote") && pairp(args) && (tail(args) === null))) {
+        return xaUmacFwQqEv(head(args), 0n, lex, ctx, st, cons([15n, hd], kstk));
+      } else if ((al_truthy(xaSbHasP(hn, al_at(ctx, 1n))) && (!lex.has(hn)))) {
+        if ((step >= 256n)) {
+          return null;
+        } else {
+          const r = xaUmacFwInvoke(hn, args, lex, ctx, st);
+          if ((r === null)) {
+            return null;
+          } else {
+            return xaUmacFwEv(head(r), lex, al_wrap((step + 1n)), ctx, tail(r), kstk);
+          }
+        }
+      } else if ((al_equal(hn, "let") || al_equal(hn, "par-let") || al_equal(hn, "let*"))) {
+        if (pairp(args)) {
+          if (((head(args) === null) || (pairp(head(args)) === null))) {
+            return xaUmacFwEvList(tail(args), lex, ctx, st, cons([1n, [hd, head(args)]], kstk));
+          } else {
+            return xaUmacFwLetStep(hd, null, head(args), tail(args), lex, al_equal(hn, "let*"), lex, ctx, st, kstk);
+          }
+        } else {
+          return xaUmacFwCo(expr, ctx, st, kstk);
+        }
+      } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          return xaUmacFwEv(nth(1n, args), lex, 0n, ctx, st, cons([3n, hd, head(args), tail(tail(args)), xaUmacFwBindPs(head(args), lex)], kstk));
+        } else {
+          return xaUmacFwCo(expr, ctx, st, kstk);
+        }
+      } else if (al_equal(hn, "lambda")) {
+        if (pairp(args)) {
+          const aft = tail(args);
+          const blex = xaUmacFwBindPs(head(args), lex);
+          if ((pairp(aft) && symbolp(head(aft)) && al_equal(al_str(head(aft)), "->") && pairp(tail(aft)))) {
+            return xaUmacFwEvList(tail(tail(aft)), blex, ctx, st, cons([1n, [hd, head(args), head(aft), nth(1n, aft)]], kstk));
+          } else {
+            return xaUmacFwEvList(aft, blex, ctx, st, cons([1n, [hd, head(args)]], kstk));
+          }
+        } else {
+          return xaUmacFwCo(expr, ctx, st, kstk);
+        }
+      } else if (al_equal(hn, "cond")) {
+        if ((args === null)) {
+          return xaUmacFwCo([hd], ctx, st, kstk);
+        } else {
+          const cl = head(args);
+          if ((pairp(cl) && (xaUmacFwLen(cl, 0n) >= 1n))) {
+            return xaUmacFwEvList(cl, lex, ctx, st, cons([5n, null, tail(args), lex], cons([1n, [hd]], kstk)));
+          } else {
+            return xaUmacFwCo(expr, ctx, st, kstk);
+          }
+        }
+      } else if (al_equal(hn, "case")) {
+        if (pairp(args)) {
+          return xaUmacFwEv(head(args), lex, 0n, ctx, st, cons([4n, hd, tail(args), lex], kstk));
+        } else {
+          return xaUmacFwCo(expr, ctx, st, kstk);
+        }
+      } else if (al_equal(hn, "match")) {
+        if (pairp(args)) {
+          return xaUmacFwEv(head(args), lex, 0n, ctx, st, cons([7n, hd, tail(args), lex], kstk));
+        } else {
+          return xaUmacFwCo(expr, ctx, st, kstk);
+        }
+      } else if (al_equal(hn, "recv-match")) {
+        if ((args === null)) {
+          return xaUmacFwCo([hd], ctx, st, kstk);
+        } else {
+          return xaUmacFwMatchCl(head(args), null, tail(args), true, lex, ctx, st, cons([1n, [hd]], kstk));
+        }
+      } else if (al_equal(hn, "->>")) {
+        if (pairp(args)) {
+          return xaUmacFwEv(head(args), lex, 0n, ctx, st, cons([11n, hd, tail(args), lex], kstk));
+        } else {
+          return xaUmacFwCo(expr, ctx, st, kstk);
+        }
+      } else if ((pairp(args) && al_truthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")))) {
+        return null;
+      } else {
+        return xaUmacFwEvList(args, lex, ctx, st, cons([1n, [hd]], kstk));
+      }
+    }
+  }
+}
+
+/** Continuation dispatcher mirroring `__xam_co`; returns `(cons val st)` or `nil` on fallback. */
+// local
+function xaUmacFwCo(val, ctx, st, kstk) {
+  if ((kstk === null)) {
+    return cons(val, st);
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const k = head(fr);
+    if ((k === 0n)) {
+      const nd = cons(val, nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaUmacFwCo(reverse(nd), ctx, st, rem);
+      } else {
+        return xaUmacFwEv(head(td), nth(3n, fr), 0n, ctx, st, cons([0n, nd, tail(td), nth(3n, fr)], rem));
+      }
+    } else if ((k === 1n)) {
+      return xaUmacFwCo(xaAppendFast(nth(1n, fr), val), ctx, st, rem);
+    } else if ((k === 2n)) {
+      return xaUmacFwLetStep(nth(1n, fr), cons([nth(5n, fr), val], nth(2n, fr)), nth(3n, fr), nth(4n, fr), nth(6n, fr), nth(7n, fr), nth(8n, fr), ctx, st, rem);
+    } else if ((k === 3n)) {
+      return xaUmacFwEvList(nth(3n, fr), nth(4n, fr), ctx, st, cons([1n, [nth(1n, fr), nth(2n, fr), val]], rem));
+    } else if ((k === 4n)) {
+      const cls = nth(2n, fr);
+      if ((cls === null)) {
+        return xaUmacFwCo([nth(1n, fr), val], ctx, st, rem);
+      } else {
+        const cl = head(cls);
+        if ((pairp(cl) && (xaUmacFwLen(cl, 0n) >= 1n))) {
+          return xaUmacFwEvList(tail(cl), nth(3n, fr), ctx, st, cons([6n, null, tail(cls), head(cl), nth(3n, fr)], cons([1n, [nth(1n, fr), val]], rem)));
+        } else {
+          return xaUmacFwCo(xaAppendFast([nth(1n, fr), val], cls), ctx, st, rem);
+        }
+      }
+    } else if ((k === 5n)) {
+      const nd = cons(val, nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaUmacFwCo(reverse(nd), ctx, st, rem);
+      } else {
+        const cl = head(td);
+        if ((pairp(cl) && (xaUmacFwLen(cl, 0n) >= 1n))) {
+          return xaUmacFwEvList(cl, nth(3n, fr), ctx, st, cons([5n, nd, tail(td), nth(3n, fr)], rem));
+        } else {
+          return xaUmacFwCo(xaAppendFast(reverse(nd), td), ctx, st, rem);
+        }
+      }
+    } else if ((k === 6n)) {
+      const nd = cons(cons(nth(3n, fr), val), nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaUmacFwCo(reverse(nd), ctx, st, rem);
+      } else {
+        const cl = head(td);
+        if ((pairp(cl) && (xaUmacFwLen(cl, 0n) >= 1n))) {
+          return xaUmacFwEvList(tail(cl), nth(4n, fr), ctx, st, cons([6n, nd, tail(td), head(cl), nth(4n, fr)], rem));
+        } else {
+          return xaUmacFwCo(xaAppendFast(reverse(nd), td), ctx, st, rem);
+        }
+      }
+    } else if ((k === 7n)) {
+      const cls = nth(2n, fr);
+      if ((cls === null)) {
+        return xaUmacFwCo([nth(1n, fr), val], ctx, st, rem);
+      } else {
+        return xaUmacFwMatchCl(head(cls), null, tail(cls), null, nth(3n, fr), ctx, st, cons([1n, [nth(1n, fr), val]], rem));
+      }
+    } else if ((k === 8n)) {
+      return xaUmacFwEvList(nth(5n, fr), nth(8n, fr), ctx, st, cons([9n, nth(1n, fr), nth(2n, fr), nth(3n, fr), [nth(4n, fr), val], nth(6n, fr), nth(7n, fr)], rem));
+    } else if ((k === 9n)) {
+      const cl = cons(nth(3n, fr), xaAppendFast(nth(4n, fr), val));
+      const nd = cons(cl, nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaUmacFwCo(reverse(nd), ctx, st, rem);
+      } else {
+        return xaUmacFwMatchCl(head(td), nd, tail(td), nth(5n, fr), nth(6n, fr), ctx, st, rem);
+      }
+    } else if ((k === 10n)) {
+      return xaUmacFwEvList(nth(4n, fr), nth(6n, fr), ctx, st, cons([9n, nth(1n, fr), nth(2n, fr), [nth(3n, fr), val], null, nth(5n, fr), nth(6n, fr)], rem));
+    } else if ((k === 11n)) {
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaUmacFwCo([nth(1n, fr), val], ctx, st, rem);
+      } else {
+        return xaUmacFwTstep(head(td), null, tail(td), nth(3n, fr), ctx, st, cons([1n, [nth(1n, fr), val]], rem));
+      }
+    } else if ((k === 12n)) {
+      const st0 = (al_truthy(nth(4n, fr)) ? cons(nth(3n, fr), val) : val);
+      const nd = cons(st0, nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaUmacFwCo(reverse(nd), ctx, st, rem);
+      } else {
+        return xaUmacFwTstep(head(td), nd, tail(td), nth(5n, fr), ctx, st, rem);
+      }
+    } else if ((k === 13n)) {
+      return xaUmacFwQqEv(nth(1n, fr), nth(2n, fr), nth(3n, fr), ctx, st, cons([14n, val], rem));
+    } else if ((k === 14n)) {
+      return xaUmacFwCo(cons(nth(1n, fr), val), ctx, st, rem);
+    } else if ((k === 15n)) {
+      return xaUmacFwCo([nth(1n, fr), val], ctx, st, rem);
+    } else if ((k === 17n)) {
+      const xs = nth(1n, fr);
+      if ((pairp(xs) === null)) {
+        return xaUmacFwCo(cons(val, xs), ctx, st, rem);
+      } else {
+        return xaUmacFwQqEv(head(xs), nth(2n, fr), nth(3n, fr), ctx, st, cons([17n, tail(xs), nth(2n, fr), nth(3n, fr)], cons([14n, val], rem)));
+      }
+    } else {
+      const nd = cons(val, nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaUmacFwCo(reverse(nd), ctx, st, rem);
+      } else {
+        return xaUmacFwMatchCl(head(td), nd, tail(td), nth(3n, fr), nth(4n, fr), ctx, st, rem);
+      }
+    }
+  }
+}
+
+/** Extract module context from a top-level `def` header (mirror of `__xam_def_ctx`). */
+// local
+function xaUmacFwDefCtx(own, hdr) {
+  if ((!(own === null))) {
+    return own;
+  } else {
+    const s = (pairp(hdr) ? head(hdr) : hdr);
+    if (((s === null) || (symbolp(s) === null))) {
+      return null;
+    } else {
+      const nm = stringDowncase(al_str(s));
+      const i = xaModLastSlash(nm, 0n, -1n);
+      if (((i <= 0n) ||
+        (stringFind((nm + "/"), "/", al_wrap((i + 1n))) === al_wrap((i + 1n))) ||
+        (stringFind(nm, "__xam_", 0n) === 0n) ||
+        (stringFind(nm, "__xa_mh_", al_wrap((i + 1n))) === al_wrap((i + 1n))))) {
+        return null;
+      } else {
+        return al_sub(nm, 0n, i);
+      }
+    }
+  }
+}
+
+/** Build initial lexical map carrying optional module owner under integer key `0`. */
+// local
+function xaUmacFwCtx(m) {
+  if ((m === null)) {
+    return new Map();
+  } else {
+    return mapPut(new Map(), 0n, m);
+  }
+}
+
+/** Expand parameter refinement predicates in `ps` under `lex`; returns `(cons ps2 st2)` or `nil`. */
+// local
+function xaUmacFwExpPs(ps, lex, ctx, st, acc) {
+  if ((ps === null)) {
+    return cons(reverse(acc), st);
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && (xaUmacFwLen(p, 0n) === 3n))) {
+      const r = xaUmacFwEv(nth(2n, p), lex, 0n, ctx, st, null);
+      if ((r === null)) {
+        return null;
+      } else {
+        return xaUmacFwExpPs(tail(ps), lex, ctx, tail(r), cons([head(p), nth(1n, p), head(r)], acc));
+      }
+    } else {
+      return xaUmacFwExpPs(tail(ps), lex, ctx, st, cons(p, acc));
+    }
+  }
+}
+
+/** Exact mirror of `__xam_has_res_l`: true when `result` appears unquoted inside return refinement candidate `stk`. */
+// local
+function xaUmacFwHasResL(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      if (al_equal(stringDowncase(al_str(x)), "result")) {
+        return true;
+      } else {
+        return xaUmacFwHasResL(rem);
+      }
+    } else if (pairp(x)) {
+      const hd = head(x);
+      if ((symbolp(hd) &&
+        (al_equal(stringDowncase(al_str(hd)), "quote") ||
+          al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit")))) {
+        return xaUmacFwHasResL(rem);
+      } else {
+        return xaUmacFwHasResL(cons(head(x), cons(tail(x), rem)));
+      }
+    } else {
+      return xaUmacFwHasResL(rem);
+    }
+  }
+}
+
+/** Exact mirror of `__xam_ret_ref_p`: true when a 2-element return type `(T pred)` carries an expandable refinement. */
+// local
+function xaUmacFwRetRefP(rt) {
+  if ((pairp(rt) && (xaUmacFwLen(rt, 0n) === 2n) && pairp(nth(1n, rt)))) {
+    const t0 = head(rt);
+    const p0 = nth(1n, rt);
+    if ((symbolp(t0) && (!(t0 === null)))) {
+      const ts = stringDowncase(al_str(t0));
+      if (al_truthy(xaStrIn(ts, "values", "fn", "function", "struct", "?", "tuple"))) {
+        return null;
+      } else if (al_truthy(xaStrIn(ts, "list", "vec", "pvec", "!vec", "map", "!map", "pair", "future"))) {
+        return al_or(
+          xaUmacFwHasResL([p0]),
+          () => (
+            pairp(p0)
+              ? (
+                symbolp(head(p0))
+                  ? xaStrIn(
+                    stringDowncase(al_str(head(p0))),
+                    "=",
+                    "<",
+                    ">",
+                    "<=",
+                    ">=",
+                    "fx=",
+                    "fx<",
+                    "fx>",
+                    "fx<=",
+                    "fx>=",
+                    "f64=",
+                    "f64<",
+                    "f64>",
+                    "f64<=",
+                    "f64>=",
+                    "and",
+                    "or",
+                    "not",
+                    "eq",
+                    "equal",
+                    "null",
+                    "pairp",
+                    "vecp",
+                    "pvecp",
+                    "mapp",
+                    "numberp",
+                    "stringp",
+                    "symbolp",
+                    "futurep"
+                  )
+                  : null
+              )
+              : null
+          )
+        );
+      } else {
+        return true;
+      }
+    } else {
+      return true;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Expand return refinement + capability + body tail of a `def` form (mirror of `__xam_exp_rest`); returns `(cons rest2 st2)` or `nil`. */
+// local
+function xaUmacFwExpRest(rest, lex, ctx, st) {
+  if ((pairp(rest) &&
+    symbolp(head(rest)) &&
+    al_equal(al_str(head(rest)), "->") &&
+    pairp(tail(rest)) &&
+    pairp(tail(tail(rest))))) {
+    const rt = nth(1n, rest);
+    const aft = tail(tail(rest));
+    const rt2 = (
+      al_truthy(xaUmacFwRetRefP(rt))
+        ? (() => {
+          const r0 = xaUmacFwEv(nth(1n, rt), mapPut(lex, "result", true), 0n, ctx, st, null);
+          if ((r0 === null)) {
+            return null;
+          } else {
+            return cons([head(rt), head(r0)], tail(r0));
+          }
+        })()
+        : cons(rt, st)
+    );
+    if ((rt2 === null)) {
+      return null;
+    } else if ((pairp(aft) && al_truthy(xaUmacCapSpecP(head(aft))) && pairp(tail(aft)))) {
+      const r1 = xaUmacFwEvList(tail(aft), lex, ctx, tail(rt2), null);
+      if ((r1 === null)) {
+        return null;
+      } else {
+        return cons(cons(head(rest), cons(head(rt2), cons(head(aft), head(r1)))), tail(r1));
+      }
+    } else {
+      const r1 = xaUmacFwEvList(aft, lex, ctx, tail(rt2), null);
+      if ((r1 === null)) {
+        return null;
+      } else {
+        return cons(cons(head(rest), cons(head(rt2), head(r1))), tail(r1));
+      }
+    }
+  } else if ((pairp(rest) && al_truthy(xaUmacCapSpecP(head(rest))) && pairp(tail(rest)))) {
+    const r1 = xaUmacFwEvList(tail(rest), lex, ctx, st, null);
+    if ((r1 === null)) {
+      return null;
+    } else {
+      return cons(cons(head(rest), head(r1)), tail(r1));
+    }
+  } else {
+    return xaUmacFwEvList(rest, lex, ctx, st, null);
+  }
+}
+
+/** Expand a top-level macro call chain (mirror of `__xam_exp_top_mac`); returns `(cons ef st2)` or `nil`. */
+// local
+function xaUmacFwTopMac(f, step, lex, ctx, st) {
+  if ((pairp(f) &&
+    symbolp(head(f)) &&
+    al_truthy(xaSbHasP(stringDowncase(al_str(head(f))), al_at(ctx, 1n))))) {
+    if (((xaUmacFwLen(f, 0n) < 0n) || (step >= 256n))) {
+      return null;
+    } else {
+      const r = xaUmacFwInvoke(stringDowncase(al_str(head(f))), tail(f), lex, ctx, st);
+      if ((r === null)) {
+        return null;
+      } else {
+        return xaUmacFwTopMac(head(r), al_wrap((step + 1n)), lex, ctx, tail(r));
+      }
+    }
+  } else {
+    return cons(f, st);
+  }
+}
+
+/** Wrap expanded forms `xs` in `(__xa_mod_top own form)` onto `acc`. */
+// local
+function xaUmacFwWrapMtop(own, xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    return xaUmacFwWrapMtop(own, tail(xs), cons([sym("__xa_mod_top"), own, head(xs)], acc));
+  }
+}
+
+/**
+ * Tail-recursive top-level walker mirroring `__xam_tl` with explicit `tk` stack for `impl` and `__xa_mod_top`;
+ * returns `(cons forms st)` or `nil` on fallback.
+ */
+// local
+function xaUmacFwTl(todo, acc, own, ctx, st, tk) {
+  if ((todo === null)) {
+    const done = reverse(acc);
+    if ((tk === null)) {
+      return cons(done, st);
+    } else {
+      const fr = head(tk);
+      const rtk = tail(tk);
+      if ((head(fr) === 0n)) {
+        return xaUmacFwTl(nth(1n, fr), cons(cons(nth(2n, fr), cons(nth(3n, fr), done)), nth(4n, fr)), nth(5n, fr), ctx, st, rtk);
+      } else {
+        return xaUmacFwTl(nth(1n, fr), xaUmacFwWrapMtop(nth(2n, fr), done, nth(3n, fr)), nth(4n, fr), ctx, st, rtk);
+      }
+    }
+  } else {
+    const f = head(todo);
+    const rem = tail(todo);
+    if ((pairp(f) && symbolp(head(f)))) {
+      const hn = stringDowncase(al_str(head(f)));
+      if ((al_equal(hn, "module") ||
+        al_equal(hn, "import") ||
+        al_equal(hn, "defmacro") ||
+        al_equal(hn, "law") ||
+        al_equal(hn, "bidi-law") ||
+        al_equal(hn, "verify-theorem"))) {
+        return null;
+      } else if (al_truthy(xaSbHasP(hn, al_at(ctx, 1n)))) {
+        const r = xaUmacFwTopMac(f, 0n, xaUmacFwCtx(own), ctx, st);
+        if ((r === null)) {
+          return null;
+        } else {
+          const ef = head(r);
+          const st1 = tail(r);
+          if ((pairp(ef) &&
+            symbolp(head(ef)) &&
+            al_equal(stringDowncase(al_str(head(ef))), "progn") &&
+            (xaUmacFwLen(ef, 0n) >= 1n))) {
+            return xaUmacFwTl(xaAppendFast(tail(ef), rem), acc, own, ctx, st1, tk);
+          } else {
+            return xaUmacFwTl(cons(ef, rem), acc, own, ctx, st1, tk);
+          }
+        }
+      } else if ((al_equal(hn, "progn") && (xaUmacFwLen(f, 0n) >= 1n))) {
+        return xaUmacFwTl(xaAppendFast(tail(f), rem), acc, own, ctx, st, tk);
+      } else if (al_truthy(xaStrIn(
+        hn,
+        "struct",
+        "defstruct",
+        "data",
+        "type",
+        "trait",
+        "export",
+        "extern-c",
+        "export-c",
+        "__xa_struct_meta",
+        "__xa_data_meta",
+        "__xa_mod_priv_meta"
+      ))) {
+        return xaUmacFwTl(rem, cons(f, acc), own, ctx, st, tk);
+      } else if ((xaUmacMentionsFastSpine(f, null, al_at(ctx, 6n)) === null)) {
+        return xaUmacFwTl(rem, cons(f, acc), own, ctx, st, tk);
+      } else if ((al_equal(hn, "impl") && (xaUmacFwLen(f, 0n) >= 2n))) {
+        return xaUmacFwTl(tail(tail(f)), null, own, ctx, st, cons([0n, rem, head(f), nth(1n, f), acc, own], tk));
+      } else if (((al_equal(hn, "def") ||
+          al_equal(hn, "defun") ||
+          al_equal(hn, "def-") ||
+          al_equal(hn, "defun-local")) &&
+        (xaUmacFwLen(f, 0n) >= 4n))) {
+        const ps = nth(2n, f);
+        const lex = xaUmacFwBindPs(ps, xaUmacFwCtx(xaUmacFwDefCtx(own, nth(1n, f))));
+        const pr = xaUmacFwExpPs(ps, lex, ctx, st, null);
+        if ((pr === null)) {
+          return null;
+        } else {
+          const rr = xaUmacFwExpRest(tail(tail(tail(f))), lex, ctx, tail(pr));
+          if ((rr === null)) {
+            return null;
+          } else {
+            return xaUmacFwTl(rem, cons(cons(head(f), cons(nth(1n, f), cons(head(pr), head(rr)))), acc), own, ctx, tail(rr), tk);
+          }
+        }
+      } else if ((al_equal(hn, "__xa_mod_top") && (xaUmacFwLen(f, 0n) === 3n))) {
+        return xaUmacFwTl([nth(2n, f)], null, nth(1n, f), ctx, st, cons([1n, rem, nth(1n, f), acc, own], tk));
+      } else {
+        const r = xaUmacFwEv(f, xaUmacFwCtx(own), 0n, ctx, st, null);
+        if ((r === null)) {
+          return null;
+        } else {
+          return xaUmacFwTl(rem, cons(head(r), acc), own, ctx, tail(r), tk);
+        }
+      }
+    } else if ((xaUmacMentionsFastSpine(f, null, al_at(ctx, 6n)) === null)) {
+      return xaUmacFwTl(rem, cons(f, acc), own, ctx, st, tk);
+    } else {
+      const r = xaUmacFwEv(f, xaUmacFwCtx(own), 0n, ctx, st, null);
+      if ((r === null)) {
+        return null;
+      } else {
+        return xaUmacFwTl(rem, cons(head(r), acc), own, ctx, tail(r), tk);
+      }
+    }
+  }
+}
+
+/** Expand every `(idx . form)` item of `work` directly in host code; returns `(list amap mid tot gm rem-fuel)` or `nil`. */
+// local
+function xaUmacFwWorkLoop(work, amap, ctx, st) {
+  if ((work === null)) {
+    return [amap, al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n)];
+  } else {
+    const p = head(work);
+    const r = xaUmacFwTl([tail(p)], null, null, ctx, st, null);
+    if ((r === null)) {
+      return null;
+    } else {
+      return xaUmacFwWorkLoop(tail(work), xaAvlPut(al_str(head(p)), head(r), amap), ctx, tail(r));
+    }
+  }
+}
+
+/**
+ * Attempt direct pure host macro expansion for one wave under global fuel budget `left`; returns
+ * `(list amap nid ntot gm rem-left)` on success, or `nil` to fall back seamlessly to the sandbox JIT.
+ */
+// local
+function xaUmacFastExecWave(ready, helpers, work, forms, startId, privmap, mmodAl, ral, rset, rmeta, defidsMap, prevGm, left) {
+  if ((left <= 0n)) {
+    return null;
+  } else {
+    const fenv = xaFevBuildEnv(ready, helpers, forms);
+    if ((fenv === null)) {
+      return null;
+    } else {
+      const wcap = ((left < 20000000n) ? left : 20000000n);
+      const ctx = [
+        fenv,
+        rset,
+        xaUmacFwPrivMap(privmap),
+        xaUmacFwAlMap(mmodAl, new Map()),
+        defidsMap,
+        xaUmacFwRmap(ral, new Map()),
+        rmeta
+      ];
+      const gm0 = (
+        (!(prevGm === null))
+          ? prevGm
+          : xaUmacFwIdsPut(xaUmacMgUniqLoop([forms], null, null), xaUmacFwMgc(work, null, new Map()))
+      );
+      const st0 = [startId, 0n, gm0, wcap, 16777216n];
+      const res = xaUmacFwWorkLoop(work, null, ctx, st0);
+      if ((res === null)) {
+        return null;
+      } else {
+        const used = (wcap - nth(4n, res));
+        const remLeft = ((left > used) ? (left - used) : 0n);
+        return [nth(0n, res), nth(1n, res), nth(2n, res), nth(3n, res), remLeft];
+      }
+    }
+  }
+}
+
+/**
+ * Materialize the sandbox bundle `(helpers + compiled macros + walker)` lazily only when the direct host fast path
+ * cannot handle a wave (e.g., complex helpers, shadowed builtins, errors, or fuel/depth fallbacks).
+ */
+// local
+function xaUmacBuildBundle(ready, helpers, privmap, hasauth, authcounts, preMset, ral) {
+  const crMacs = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, hasauth, authcounts, preMset, null, ral);
+  const macFns = head(crMacs);
+  const walker = xaStdParseLisp(xaUmacWalkerSrc());
+  return xaAppendFast(helpers, xaAppendFast(macFns, walker));
+}
+
+/**
+ * Plan one macro-expansion wave lazily (without compiling macro ASTs or parsing `xa-umac-walker-src` unless fallback
+ * runs); returns `(t . (ready helpers skel work rset privmap hasauth authcounts pre-mset mmod-al ral defids-map forms2 rmeta))`
+ * or `(nil . err-msg)`.
+ */
+// local
+function xaUmacPlanPassLazy(forms, allowPre, ifm) {
   const _tmc = (al_truthy(allowPre) ? true : xaTrChkMacroCollide(forms, ifm));
   const col = xaUmacCollectMacros(forms, null, null);
   const allMset = head(col);
@@ -3226,14 +4312,49 @@ function xaUmacPlanPassIf(forms, allowPre, ifm) {
     const hasauth = nth(2n, pmInfo);
     const authcounts = (al_truthy(hasauth) ? nth(3n, pmInfo) : null);
     const preMset = (al_truthy(allowPre) ? xaXaoBeforeSepMacs(forms, null) : null);
-    const crMacs = xaUmacCompileReady(ready, 0n, null, null, null, null, privmap, hasauth, authcounts, preMset, null, xaUmacMresTable(forms, ready, preMset));
-    const macFns = head(crMacs);
-    const forms2 = (al_truthy(hasauth) ? xaModUpdatePrivmeta(forms, tail(crMacs), null) : forms);
-    const walker = xaStdParseLisp(xaUmacWalkerSrc());
-    const bundle = xaAppendFast(helpers, xaAppendFast(macFns, walker));
+    const ral = xaUmacMresTable(forms, ready, preMset);
+    const rmeta0 = xaUmacReadyMeta(ready, hasauth, authcounts, preMset, null, new Map());
+    const mmodAl = nth(0n, rmeta0);
+    const defidsMap = nth(1n, rmeta0);
+    const ac2 = nth(2n, rmeta0);
+    const forms2 = (al_truthy(hasauth) ? xaModUpdatePrivmeta(forms, ac2, null) : forms);
     const rset = xaUmacReadySet(ready, null);
-    const part = xaUmacPartition(forms2, rset, 0n, null, null);
-    return cons(true, [bundle, head(part), tail(part), rset, helpers]);
+    const rmeta = xaUmacBuildRmeta(ready, rset, 0n, 0n, 0n, null);
+    const part = xaUmacPartitionFast(forms2, rmeta, 0n, null, null);
+    return cons(
+      true,
+      [
+        ready,
+        helpers,
+        head(part),
+        tail(part),
+        rset,
+        privmap,
+        hasauth,
+        authcounts,
+        preMset,
+        mmodAl,
+        ral,
+        defidsMap,
+        forms2,
+        rmeta
+      ]
+    );
+  }
+}
+
+/**
+ * Plan one macro-expansion wave: reject any trait-method/macro collision (catching wave-generated macros), split ready
+ * macros, compile dispatchers+walker bundle, and partition forms into work batches.
+ */
+function xaUmacPlanPassIf(forms, allowPre, ifm) {
+  const pl = xaUmacPlanPassLazy(forms, allowPre, ifm);
+  if ((head(pl) === null)) {
+    return pl;
+  } else {
+    const pi = tail(pl);
+    const bundle = xaUmacBuildBundle(nth(0n, pi), nth(1n, pi), nth(5n, pi), nth(6n, pi), nth(7n, pi), nth(8n, pi), nth(10n, pi));
+    return cons(true, [bundle, nth(2n, pi), nth(3n, pi), nth(4n, pi), nth(1n, pi)]);
   }
 }
 
@@ -3247,15 +4368,10 @@ function xaUmacPlanPass(forms) {
   return xaUmacPlanPassIf(forms, null, null);
 }
 
-/**
- * Execute iterative macro-expansion waves (up to 16 passes) in sandbox batches, tracking every macro name defined
- * in the unit across all waves (`seen-unit`, scanning forms after `__xa_xao_unit_sep__` when `allow-pre`) and
- * rejecting every wave's and final post-expansion traits colliding with cumulative unit macros or unqualified imports
- * (`imp-unqual`); cross-unit prelude macro collisions are reported with exact owner paths by `alien-link`.
- * Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
- */
+/** Internal wave loop threading optional cached gensym-owner map `prev-gm` across consecutive fast-path waves. */
+// local
 /** @caps !jit */
-function xaUmacRunPassCore(forms, startId, passNum, allowPre, hset, left, ifm, seenUnit, impUnqual) {
+function xaUmacRunPassCoreGm(forms, startId, passNum, allowPre, hset, left, ifm, seenUnit, impUnqual, prevGm) {
   const uforms = (al_truthy(allowPre) ? xaXaoAfterSep(forms) : forms);
   const seenUnit2 = xaTrMacroNames(uforms, seenUnit);
   const _tmc = xaTrChkMacroSet(uforms, ifm, seenUnit2);
@@ -3267,27 +4383,45 @@ function xaUmacRunPassCore(forms, startId, passNum, allowPre, hset, left, ifm, s
     return cons(null, "Macro expansion meta-pass limit exceeded (max 16)");
   } else {
     const _pchk = (al_equal(passNum, 0n) ? xaModChkPrivsPre(uforms) : true);
-    const plan = xaUmacPlanPassIf(forms, allowPre, ifm);
+    const plan = xaUmacPlanPassLazy(forms, allowPre, ifm);
     if ((head(plan) === null)) {
       return plan;
     } else {
-      const pinfo = tail(plan);
-      const bundle = nth(0n, pinfo);
-      const skel = nth(1n, pinfo);
-      const work = nth(2n, pinfo);
-      const hset2 = xaUmacRecordPrivHelpers(nth(4n, pinfo), hset);
-      const smgs = xaUmacMgUniqLoop([forms], null, null);
-      const bres = xaUmacExecBatches(bundle, work, startId, 0n, null, true, 512n, left, nth(3n, pinfo), smgs);
-      if ((head(bres) === null)) {
-        return bres;
+      const pi = tail(plan);
+      const ready = nth(0n, pi);
+      const helpers = nth(1n, pi);
+      const skel = nth(2n, pi);
+      const work = nth(3n, pi);
+      const rset = nth(4n, pi);
+      const hset2 = xaUmacRecordPrivHelpers(helpers, hset);
+      const fast = xaUmacFastExecWave(ready, helpers, work, nth(12n, pi), startId, nth(5n, pi), nth(9n, pi), nth(10n, pi), rset, nth(13n, pi), nth(11n, pi), prevGm, left);
+      if ((!(fast === null))) {
+        const nforms = xaUmacSpliceSkel(skel, nth(0n, fast), null);
+        return xaUmacRunPassCoreGm(nforms, nth(1n, fast), (passNum + 1n), allowPre, hset2, nth(4n, fast), ifm, seenUnit2, impUnqual, nth(3n, fast));
       } else {
-        const bo = tail(bres);
-        const nforms = xaUmacSpliceSkel(skel, nth(0n, bo), null);
-        const nid = nth(1n, bo);
-        return xaUmacRunPassCore(nforms, nid, (passNum + 1n), allowPre, hset2, nth(3n, bo), ifm, seenUnit2, impUnqual);
+        const bundle = xaUmacBuildBundle(ready, helpers, nth(5n, pi), nth(6n, pi), nth(7n, pi), nth(8n, pi), nth(10n, pi));
+        const smgs = xaUmacMgUniqLoop([forms], null, null);
+        const bres = xaUmacExecBatches(bundle, work, startId, 0n, null, true, 512n, left, rset, smgs);
+        if ((head(bres) === null)) {
+          return bres;
+        } else {
+          const bo = tail(bres);
+          const nforms = xaUmacSpliceSkel(skel, nth(0n, bo), null);
+          return xaUmacRunPassCoreGm(nforms, nth(1n, bo), (passNum + 1n), allowPre, hset2, nth(3n, bo), ifm, seenUnit2, impUnqual, null);
+        }
       }
     }
   }
+}
+
+/**
+ * Execute iterative macro-expansion waves (up to 16 passes), preferring the direct pure host fast path when eligible
+ * and falling back seamlessly to sandbox batches, tracking every macro name defined in the unit across all waves.
+ * Returns `(t final-forms hset seen-unit)` or `(nil . err-msg)`.
+ */
+/** @caps !jit */
+function xaUmacRunPassCore(forms, startId, passNum, allowPre, hset, left, ifm, seenUnit, impUnqual) {
+  return xaUmacRunPassCoreGm(forms, startId, passNum, allowPre, hset, left, ifm, seenUnit, impUnqual, null);
 }
 
 /**
@@ -3345,7 +4479,7 @@ function xaUmacRunPassTryMpm(forms, startId, passNum, hset, left, seenAll, impUn
     const ptry = xaTry(
       (() => {
         const _pchk = (al_equal(passNum, 0n) ? xaModChkPrivsPre(forms) : true);
-        return xaUmacPlanPass(forms);
+        return xaUmacPlanPassLazy(forms, null, null);
       })
     );
     if ((!(al_equal(al_at(ptry, 0n), sym("ok"))))) {
@@ -3355,28 +4489,56 @@ function xaUmacRunPassTryMpm(forms, startId, passNum, hset, left, seenAll, impUn
       if ((head(plan) === null)) {
         return plan;
       } else {
-        const pinfo = tail(plan);
-        const bundle = nth(0n, pinfo);
-        const skel = nth(1n, pinfo);
-        const work = nth(2n, pinfo);
-        const hset2 = xaUmacRecordPrivHelpers(nth(4n, pinfo), hset);
-        const smgs = xaUmacMgUniqLoop([forms], null, null);
-        const bres = xaUmacExecBatches(bundle, work, startId, 0n, null, true, 512n, left, nth(3n, pinfo), smgs);
-        if ((head(bres) === null)) {
-          return bres;
-        } else {
-          const bo = tail(bres);
+        const pi = tail(plan);
+        const ready = nth(0n, pi);
+        const helpers = nth(1n, pi);
+        const skel = nth(2n, pi);
+        const work = nth(3n, pi);
+        const rset = nth(4n, pi);
+        const hset2 = xaUmacRecordPrivHelpers(helpers, hset);
+        const ftry = xaTry(
+          (() => {
+            return xaUmacFastExecWave(ready, helpers, work, nth(12n, pi), startId, nth(5n, pi), nth(9n, pi), nth(10n, pi), rset, nth(13n, pi), nth(11n, pi), null, left);
+          })
+        );
+        const fast = (al_equal(al_at(ftry, 0n), sym("ok")) ? al_at(ftry, 1n) : null);
+        if ((!(fast === null))) {
           const stry = xaTry(
             (() => {
-              return xaUmacSpliceSkel(skel, nth(0n, bo), null);
+              return xaUmacSpliceSkel(skel, nth(0n, fast), null);
             })
           );
           if ((!(al_equal(al_at(stry, 0n), sym("ok"))))) {
             return cons(null, (stringp(al_at(stry, 1n)) ? al_at(stry, 1n) : formatSexp(al_at(stry, 1n))));
           } else {
-            const nforms = al_at(stry, 1n);
-            const nid = nth(1n, bo);
-            return xaUmacRunPassTryMpm(nforms, nid, (passNum + 1n), hset2, nth(3n, bo), seen2, impUnqual, mpmAllowed);
+            return xaUmacRunPassTryMpm(al_at(stry, 1n), nth(1n, fast), (passNum + 1n), hset2, nth(4n, fast), seen2, impUnqual, mpmAllowed);
+          }
+        } else {
+          const btry = xaTry(
+            (() => {
+              return xaUmacBuildBundle(ready, helpers, nth(5n, pi), nth(6n, pi), nth(7n, pi), nth(8n, pi), nth(10n, pi));
+            })
+          );
+          if ((!(al_equal(al_at(btry, 0n), sym("ok"))))) {
+            return cons(null, (stringp(al_at(btry, 1n)) ? al_at(btry, 1n) : formatSexp(al_at(btry, 1n))));
+          } else {
+            const smgs = xaUmacMgUniqLoop([forms], null, null);
+            const bres = xaUmacExecBatches(al_at(btry, 1n), work, startId, 0n, null, true, 512n, left, rset, smgs);
+            if ((head(bres) === null)) {
+              return bres;
+            } else {
+              const bo = tail(bres);
+              const stry = xaTry(
+                (() => {
+                  return xaUmacSpliceSkel(skel, nth(0n, bo), null);
+                })
+              );
+              if ((!(al_equal(al_at(stry, 0n), sym("ok"))))) {
+                return cons(null, (stringp(al_at(stry, 1n)) ? al_at(stry, 1n) : formatSexp(al_at(stry, 1n))));
+              } else {
+                return xaUmacRunPassTryMpm(al_at(stry, 1n), nth(1n, bo), (passNum + 1n), hset2, nth(3n, bo), seen2, impUnqual, mpmAllowed);
+              }
+            }
           }
         }
       }
@@ -3467,8 +4629,7 @@ function xaModLocalizeGenPrivs(forms, pm) {
  */
 /** @caps !jit */
 function xaExpandUserMacrosSafeOpts(forms0, allowStash, ifm) {
-  if ((xaUmacHasDefmacroP(forms0) === null)) {
-    const _chkx = xaUmacChkNoXamDefs(forms0);
+  if ((xaUmacScanMfTop(forms0, null, null) === null)) {
     return cons(true, cons(forms0, null));
   } else {
     const pr = xaUmacPrepOpts(forms0, allowStash, ifm);
@@ -3477,7 +4638,8 @@ function xaExpandUserMacrosSafeOpts(forms0, allowStash, ifm) {
     const startId = nth(2n, pr);
     const impUnqual = nth(3n, pr);
     const scope = nth(4n, pr);
-    const res = xaUmacRunPassCore(mforms, startId, 0n, null, null, xaUmacTotalFuel(), ifm, null, impUnqual);
+    const zeroMg = nth(5n, pr);
+    const res = xaUmacRunPassCoreGm(mforms, startId, 0n, null, null, xaUmacTotalFuel(), ifm, null, impUnqual, (al_truthy(zeroMg) ? new Map() : null));
     if ((head(res) === null)) {
       return res;
     } else {
@@ -3598,8 +4760,7 @@ function xaExpandUserMacrosOpts(forms0, allowStash) {
 function xaExpandUserMacrosPm(forms0, allowStash, ifm) {
   const forms1 = xaNtDesugarForms(forms0);
   const spm = null;
-  if ((xaUmacHasDefmacroP(forms1) === null)) {
-    const _chkx = xaUmacChkNoXamDefs(forms1);
+  if ((xaUmacScanMfTop(forms1, null, null) === null)) {
     return cons(forms1, spm);
   } else {
     const r = xaExpandUserMacrosSafeOpts(forms1, allowStash, ifm);
