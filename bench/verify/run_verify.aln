@@ -10049,6 +10049,8 @@
              "NT4_Active_disjoint_permits"
              "NT4_Tombstone_tw_ack"
              "NT4_Total_reachable_permit_coverage"
+             "NT4_Total_step_preserves_reachable"
+             "NT4_Total_classify_implies_permit"
              "NT5_rfc5961_exact_match_rst"
              "NT6_ooo_reassembly_cap"
              "NT7_rto_monotonic_bounded_backoff"
