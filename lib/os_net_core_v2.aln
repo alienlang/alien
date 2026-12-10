@@ -482,10 +482,7 @@
                                                            (core/net-quarantined-p st))))))
           ((and (has rrmap rkey)
                 (fx= (cs/closeretirereceipt-status (get rrmap rkey)) (cs/RECEIPT-RETIRED)))
-           (let* ((dkey (cs/net-dom-gen-key dom gen))
-                  (cp (get-dom-rc ext0 dom gen))
-                  (drc1 (put (cs/netbrokerv2ext-dom-receipt-counts ext0) dkey
-                             (cons (car cp) (if (fx> (cdr cp) 0) (fx- (cdr cp) 1) 0))))
+           (let* ((drc1 (dec-active-receipt-count (cs/netbrokerv2ext-dom-receipt-counts ext0) dom gen))
                   (ext1 (ext-with-receipts ext0 (del rrmap rkey) drc1
                                            (cs/netbrokerv2ext-handle-receipts ext0) crmap)))
              (cs/net-call-res (cs/net-broker-with-v2-ext st ext1)

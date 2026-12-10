@@ -3616,7 +3616,10 @@ static bool rt_nvfp4_mul_u64(uint64_t a, uint64_t b, uint64_t *res) {
 }
 
 static bool rt_nvfp4_fits(const RtSlot *s, RtDtype dt, uint64_t need) {
-    return s && s->dtype == dt && s->numel >= 0 && (uint64_t)s->numel >= need;
+    if (!s || s->dtype != dt || s->numel < 0 || (uint64_t)s->numel < need) return false;
+    size_t es = rt_dtype_size(dt);
+    if (es > 1u && ((uint64_t)s->dev_ptr & (uint64_t)(es - 1u)) != 0ULL) return false;
+    return true;
 }
 
 static bool rt_nvfp4_overlap(const RtSlot *a, const RtSlot *b) {
@@ -3751,7 +3754,8 @@ static int rt_g4_embed_scale(RtState *st, char **a, char *errcode, char *errbuf,
     double sc_d = 0.0;
     if (!rt_nvfp4_slot(st, a[0], false, &ids) || !rt_nvfp4_slot(st, a[1], false, &emb) ||
         !rt_nvfp4_slot(st, a[2], false, &out) || !rt_parse_int(a[3], &M) || !rt_parse_int(a[4], &H) ||
-        !rt_nvfp4_parse_f64(a[5], &sc_d) || !isfinite(sc_d) || M < 1 || M > 65535 || H < 1) {
+        !rt_nvfp4_parse_f64(a[5], &sc_d) || !isfinite(sc_d) || !isfinite((float)sc_d) ||
+        M < 1 || M > 65535 || H < 1) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_EMBED_SCALE expects ids emb out M H scale");
         return -1;
     }
@@ -3782,7 +3786,8 @@ static int rt_g4_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf, siz
     double eps_d = 0.0;
     if (!rt_nvfp4_slot(st, a[0], false, &x) || !rt_nvfp4_slot(st, a[1], true, &w) ||
         !rt_nvfp4_slot(st, a[2], false, &out) || !rt_parse_int(a[3], &M) || !rt_parse_int(a[4], &D) ||
-        !rt_nvfp4_parse_f64(a[5], &eps_d) || !isfinite(eps_d) || eps_d <= 0.0 || M < 1 || D < 1) {
+        !rt_nvfp4_parse_f64(a[5], &eps_d) || !isfinite(eps_d) || eps_d <= 0.0 ||
+        !isfinite((float)eps_d) || (float)eps_d <= 0.0f || M < 1 || D < 1) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_RMSNORM expects x w|0 out M D eps");
         return -1;
     }
@@ -3809,7 +3814,8 @@ static int rt_g4_post_norm_res(RtState *st, char **a, char *errcode, char *errbu
     if (!rt_nvfp4_slot(st, a[0], false, &x) || !rt_nvfp4_slot(st, a[1], false, &w) ||
         !rt_nvfp4_slot(st, a[2], false, &res) || !rt_nvfp4_slot(st, a[3], true, &ls) ||
         !rt_nvfp4_slot(st, a[4], false, &out) || !rt_parse_int(a[5], &M) || !rt_parse_int(a[6], &D) ||
-        !rt_nvfp4_parse_f64(a[7], &eps_d) || !isfinite(eps_d) || eps_d <= 0.0 || M < 1 || D < 1) {
+        !rt_nvfp4_parse_f64(a[7], &eps_d) || !isfinite(eps_d) || eps_d <= 0.0 ||
+        !isfinite((float)eps_d) || (float)eps_d <= 0.0f || M < 1 || D < 1) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_POST_NORM_RES expects x w res ls|0 out M D eps");
         return -1;
     }
@@ -3866,7 +3872,8 @@ static int rt_g4_softcap(RtState *st, char **a, char *errcode, char *errbuf, siz
     double cap_d = 0.0;
     if (!rt_nvfp4_slot(st, a[0], false, &logits) || !rt_nvfp4_slot(st, a[1], false, &out) ||
         !rt_parse_int(a[2], &M) || !rt_parse_int(a[3], &V) ||
-        !rt_nvfp4_parse_f64(a[4], &cap_d) || !isfinite(cap_d) || cap_d <= 0.0 || M < 1 || V < 1) {
+        !rt_nvfp4_parse_f64(a[4], &cap_d) || !isfinite(cap_d) || cap_d <= 0.0 ||
+        !isfinite((float)cap_d) || (float)cap_d <= 0.0f || M < 1 || V < 1) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_SOFTCAP expects logits out M V cap");
         return -1;
     }
@@ -4343,7 +4350,7 @@ static int rt_nvfp4_gemm_splitk(RtState *st, char **a, char *errcode, char *errb
         RT_NVFP4_ERR("ERR_INVALID_ARG", "NVFP4_GEMM_SPLITK_BF16 expects x w s1 s2 res|0 scratch out M(1..64) N(%%8) K(%%64) splits(1..32)");
         return -1;
     }
-    int max_sp = (K + 127) / 128;
+    int max_sp = (int)(((uint64_t)K + 127ULL) / 128ULL);
     if (splits > max_sp) splits = max_sp;
     uint64_t mk = 0, mn = 0, w_bytes = 0, s1_bytes = 0, sc_need = 0;
     if (!rt_nvfp4_mul_u64((uint64_t)M, (uint64_t)K, &mk) ||
@@ -4395,7 +4402,8 @@ static int rt_g4_post_norm_res_rmsnorm(RtState *st, char **a, char *errcode, cha
         !rt_nvfp4_slot(st, a[4], false, &w2) || !rt_nvfp4_slot(st, a[5], false, &h_out) ||
         !rt_nvfp4_slot(st, a[6], false, &xn_out) ||
         !rt_parse_int(a[7], &M) || !rt_parse_int(a[8], &D) ||
-        !rt_nvfp4_parse_f64(a[9], &eps_d) || !isfinite(eps_d) || eps_d <= 0.0 || M < 1 || D < 1) {
+        !rt_nvfp4_parse_f64(a[9], &eps_d) || !isfinite(eps_d) || eps_d <= 0.0 ||
+        !isfinite((float)eps_d) || (float)eps_d <= 0.0f || M < 1 || D < 1) {
         RT_NVFP4_ERR("ERR_INVALID_ARG", "G4_POST_NORM_RES_RMSNORM expects x w1 res ls|0 w2 h_out xn_out M D eps");
         return -1;
     }
