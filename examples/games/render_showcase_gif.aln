@@ -1,7 +1,10 @@
 #!/usr/bin/env alien-run
-;;; examples/games/render_showcase_gif.aln -- Rule 14 pure-Alien showcase GIF renderer & freshness checker.
-;;; Builds & runs render_showcase_gif_core.aln against live Saucer Breaker, Swarm of Gliese, and Titan Defense
-;;; engines to generate and `--check` docs/assets/alien-games-showcase.gif (640x400, <= 1.5 MiB, infinite loop).
+;;; examples/games/render_showcase_gif.aln -- Rule 14 pure-Alien 2D + 3D showcase GIF renderer & freshness checker.
+;;; Builds & runs render_showcase_gif_core.aln against live Plasma Rift (2D) and Hyperion 3D (3D) engines
+;;; to generate and `--check`:
+;;;   - docs/assets/alien-games-showcase.gif (640x400, <= 1.5 MiB, infinite loop)
+;;;   - docs/assets/alien-games-2d-plasma-rift.gif (360x440)
+;;;   - docs/assets/alien-games-3d-hyperion.gif (360x440)
 
 (import sh :as sh)
 
@@ -12,13 +15,12 @@
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cli-args))
-         (chk (has-flag? args "--check"))
+         (chk (or (has-flag? args "--check") (has-flag? args "check")))
          (alien-bin (sh/abs-path "build/alien"))
          (tmp (sh/mktemp-dir "alien-games-gif"))
          (_ (sh/mkdir-p tmp))
-         (_ (write-file (cat tmp "/saucer_breaker.aln") (read-file "examples/games/saucer_breaker/saucer_breaker.aln")))
-         (_ (write-file (cat tmp "/swarm_gliese.aln") (read-file "examples/games/swarm_gliese/swarm_gliese.aln")))
-         (_ (write-file (cat tmp "/titan_defense.aln") (read-file "examples/games/titan_defense/titan_defense.aln")))
+         (_ (write-file (cat tmp "/plasma_rift.aln") (read-file "examples/games/plasma_rift/plasma_rift.aln")))
+         (_ (write-file (cat tmp "/hyperion_3d.aln") (read-file "examples/games/hyperion_3d/hyperion_3d.aln")))
          (_ (write-file (cat tmp "/driver.aln") (read-file "examples/games/render_showcase_gif_core.aln")))
          (entry (if chk "main-check" "main-gen"))
          (rr (sh/exec-cmd (list alien-bin "-O2" "--lib-dir" "lib" "--file" (cat tmp "/driver.aln") "--run" entry) "")))
