@@ -3,6 +3,7 @@
 // Uses a shared steady-state V8 warmup and interleaved round-robin sampling via process.hrtime.bigint() so
 // all ops run at identical TurboFan tiering/GC conditions.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 
@@ -110,6 +111,60 @@ function main() {
   const sig = summarize(specs.sig_hybrid_verify);
   const bootE2e = summarize(specs.boot_init_e2e);
 
+  // Matched Node.js native OpenSSL (node:crypto) reference for BlobRef 256 KiB Merkle & Ed25519 verify.
+  const pay256 = Buffer.alloc(262144, 65);
+  const leafHdr = Buffer.alloc(14);
+  leafHdr.write('AOSB1', 0, 'ascii');
+  leafHdr[5] = 0;
+  leafHdr.writeBigUInt64LE(65536n, 6);
+  const nodeHdr = Buffer.alloc(10);
+  nodeHdr.write('AOSB1', 0, 'ascii');
+  nodeHdr[5] = 1;
+  nodeHdr.writeUInt32LE(4, 6);
+  const nodeBlobMerkle = () => {
+    const h = crypto.createHash('sha256');
+    h.update(nodeHdr);
+    for (let off = 0; off < 262144; off += 65536) {
+      const lh = crypto.createHash('sha256');
+      lh.update(leafHdr);
+      lh.update(pay256.subarray(off, off + 65536));
+      h.update(lh.digest());
+    }
+    return h.digest();
+  };
+  // Independent golden Alien BlobRef CID for 256 KiB of 0x41 (64 KiB chunks, from os_boot_blob/bpk-blob-cid).
+  const expCid = Buffer.from('3969be51955ee0a87df8fd263a77e3dc53372e2239059d6bac108b650ec3e803', 'hex');
+  const ncBlobNs = [];
+  for (let w = 0; w < 5; w++) {
+    if (!nodeBlobMerkle().equals(expCid)) throw new Error('node:crypto blob ref mismatch vs golden Alien CID');
+  }
+  for (let i = 0; i < 25; i++) {
+    const t0 = process.hrtime.bigint();
+    const ok = nodeBlobMerkle().equals(expCid);
+    const dt = Number(process.hrtime.bigint() - t0);
+    if (!ok) throw new Error('node:crypto blob ref mismatch');
+    ncBlobNs.push(dt);
+  }
+  const { publicKey: edPub, privateKey: edPriv } = crypto.generateKeyPairSync('ed25519');
+  const stmt40 = Buffer.alloc(40, 0x42);
+  const edSig = crypto.sign(null, stmt40, edPriv);
+  const ncEdNs = [];
+  for (let w = 0; w < 5; w++) {
+    if (!crypto.verify(null, stmt40, edPub, edSig)) throw new Error('node:crypto ed25519 verify failed');
+  }
+  for (let i = 0; i < 40; i++) {
+    const t0 = process.hrtime.bigint();
+    let ok = 0;
+    for (let j = 0; j < 20; j++) if (crypto.verify(null, stmt40, edPub, edSig)) ok++;
+    const dt = Number(process.hrtime.bigint() - t0);
+    if (ok !== 20) throw new Error('node:crypto ed25519 batch failed');
+    ncEdNs.push(dt / 20);
+  }
+  const ncBlobP50Ns = round2(percentile(ncBlobNs, 50, 100));
+  const ncBlobP99Ns = round2(percentile(ncBlobNs, 99, 100));
+  const ncEdP50Ns = round2(percentile(ncEdNs, 50, 100));
+  const ncEdP99Ns = round2(percentile(ncEdNs, 99, 100));
+
   const out = {
     runtime: `node ${process.version}`,
     timing_scope: 'post_init_warm_interleaved_cpu',
@@ -117,6 +172,25 @@ function main() {
     wasm_gzip_bytes: gzBytes,
     pre_init_guards_passed: true,
     neg_checks_passed: true,
+    node_crypto_ref: {
+      timing_scope: 'separate_post_wasm_cpu',
+      blob_per_mib_ms: {
+        p50: round2((ncBlobP50Ns * 4) / 1e6),
+        p99: round2((ncBlobP99Ns * 4) / 1e6),
+        p50_ns: round2(ncBlobP50Ns * 4),
+        p99_ns: round2(ncBlobP99Ns * 4),
+        samples: 25,
+        batch: 1,
+      },
+      ed25519_only_verify_us: {
+        p50: round2(ncEdP50Ns / 1000),
+        p99: round2(ncEdP99Ns / 1000),
+        p50_ns: ncEdP50Ns,
+        p99_ns: ncEdP99Ns,
+        samples: 40,
+        batch: 20,
+      },
+    },
     ops: {
       roots_5: roots,
       aosa1_decode_sha256: aosa1,
