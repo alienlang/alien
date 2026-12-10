@@ -252,8 +252,13 @@
              (w (rn/r32 (f64* 0.5 (f64- 1.0 (mp/cos ang))))))
         (hann400-loop (fx+ i 1) (cons w acc)))))
 
+  ;; First-quadrant binary32 cos(2*pi*q/400) for q in [1, 99], matching g_qcos400 bit for bit.
+  (def- qcos400 ((q i64)) -> f64
+    (rn/r32 (mp/cos (f64/ (f64* 6.28318530717958647692 (f64 q)) 400.0))))
+
   ;; Build 400-point FFT twiddles: (cos-list . sin-list) where row0[k] = f32(cos(-2*pi*k/400))
-  ;; and row1[k] = f32(sin(-2*pi*k/400)) for k = 0..399 (ampk_speech_abi.h).
+  ;; and row1[k] = f32(sin(-2*pi*k/400)) for k = 0..399 using exact quarter-turn symmetry
+  ;; (matches fill_default_twiddles400 in ext/ml_mobile/ampk_ops_speech.c bit for bit).
   (def fft400-twiddles () -> (pair (list f64) (list f64))
     (tw400-loop 0 nil nil))
 
@@ -261,10 +266,16 @@
   (def- tw400-loop ((k i64) (rc (list f64)) (rs (list f64))) -> (pair (list f64) (list f64))
     (if (fx>= k 400)
       (cons (reverse rc) (reverse rs))
-      (let* ((ang (f64/ (f64* -6.28318530717958647692 (f64 k)) 400.0))
-             (cv (rn/r32 (mp/cos ang)))
-             (sv (if (fx= k 0) 0.0 (rn/r32 (mp/sin ang)))))
-        (tw400-loop (fx+ k 1) (cons cv rc) (cons sv rs)))))
+      (let* ((cs (cond
+                   ((fx= k 0) (cons 1.0 0.0))
+                   ((fx< k 100) (cons (qcos400 k) (num/f64-neg (qcos400 (fx- 100 k)))))
+                   ((fx= k 100) (cons 0.0 -1.0))
+                   ((fx< k 200) (cons (num/f64-neg (qcos400 (fx- 200 k))) (num/f64-neg (qcos400 (fx- k 100)))))
+                   ((fx= k 200) (cons -1.0 0.0))
+                   ((fx< k 300) (cons (num/f64-neg (qcos400 (fx- k 200))) (qcos400 (fx- 300 k))))
+                   ((fx= k 300) (cons 0.0 1.0))
+                   (t (cons (qcos400 (fx- 400 k)) (qcos400 (fx- k 300)))))))
+        (tw400-loop (fx+ k 1) (cons (car cs) rc) (cons (cdr cs) rs)))))
 
   ;; ---- Vector conversion helpers ----
 
@@ -1095,13 +1106,16 @@
          (max-elig-logit lv ev (fx+ i 1) hi t (if found (rn/fmax32 mv v) v))))
       (t (max-elig-logit lv ev (fx+ i 1) hi found mv))))
 
-  ;; Sum expdiff32(logits[i], max-ts) across eligible timestamps i in [lo, hi).
-  (def- sum-elig-ts-exp ((lv (pvec f64)) (ev (pvec bool)) (i i64) (hi i64) (max-ts f64) (acc f64)) -> f64
+  ;; Sum expdiff32(logits[i], max-ts) across eligible timestamps i in [lo, hi) in exact 8-partial order.
+  (def- sum-elig-ts-exp ((lv (pvec f64)) (ev (pvec bool)) (i i64) (hi i64) (max-ts f64)
+                         (lane i64) (ep (pvec f64))) -> f64
     (cond
-      ((fx>= i hi) acc)
+      ((fx>= i hi) (reduce8 ep))
       ((pvec-ref ev i)
-       (sum-elig-ts-exp lv ev (fx+ i 1) hi max-ts (rn/r32-add acc (expdiff32 (rn/r32 (pvec-ref lv i)) max-ts))))
-      (t (sum-elig-ts-exp lv ev (fx+ i 1) hi max-ts acc))))
+       (let* ((k (fxand lane 7))
+              (nv (rn/r32-add (pvec-ref ep k) (expdiff32 (rn/r32 (pvec-ref lv i)) max-ts))))
+         (sum-elig-ts-exp lv ev (fx+ i 1) hi max-ts (fx+ lane 1) (pvec-set ep k nv))))
+      (t (sum-elig-ts-exp lv ev (fx+ i 1) hi max-ts lane ep))))
 
   ;; Pack bool pvec[0..vocab-1] into ceil(vocab / 8) bytes (bit (id & 7) of byte (id >> 3) = 1 iff eligible).
   (def- pack-mask-bytes ((ev (pvec bool)) (vocab i64) (b i64) (nbytes i64) (acc (list i64))) -> (list i64)
@@ -1147,7 +1161,7 @@
            (mts (max-elig-logit lv ev3 fts vocab nil 0.0))
            (mtxt (max-elig-logit lv ev3 0 fts nil 0.0)))
       (if (and (car mts) (car mtxt))
-        (let* ((sum-ts (sum-elig-ts-exp lv ev3 fts vocab (cdr mts) 0.0))
+        (let* ((sum-ts (sum-elig-ts-exp lv ev3 fts vocab (cdr mts) 0 (zero-pvec-f 8 (pvec-empty))))
                (ts-lp (rn/r32-add (cdr mts) (log32 sum-ts))))
           (if (f64> ts-lp (cdr mtxt)) (mask-range ev3 0 fts) ev3))
         ev3)))
