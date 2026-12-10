@@ -1,0 +1,300 @@
+;;; bench/media/w10_oracle.aln -- Wave 10 libjpeg-turbo 3.1.0 build, parity, and 2,000-mutant oracle shard.
+
+(module w10_oracle
+  (export jpeg-simd-available jpeg-cmake-flags build-jpeg-nosimd verify-san-jpeg
+          check-jpeg-simd-active parity-jpeg-decode parity-jpeg-encode
+          run-jpeg-mutants-oracle parse-cli-overrides
+          pinned-sources scored-rows arm-settings)
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+
+  ;; Runs argv in dir with env pairs, aborting on nonzero exit, returning trimmed stdout.
+  (def- run-step-env ((dir str) (env (list (pair str str))) (argv (list str))) -> str (!exec !try)
+    (let ((r (sh/exec-in-dir dir env argv "")))
+      (if (fx= (at r 0) 0)
+        (s/trim (at r 1))
+        (error (cat "w10_oracle: command failed (rc=" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
+
+  ;; Runs argv in dir with default env, aborting on nonzero exit.
+  (def- run-step ((dir str) (argv (list str))) -> str (!exec !try)
+    (run-step-env dir nil argv))
+
+  ;; True when libjpeg-turbo SIMD assembly can be enabled on this host (AArch64 NEON or x86-64 with nasm/yasm).
+  (def jpeg-simd-available () -> bool (!fs-ro !exec)
+    (let* ((ur (sh/exec-cmd (list "uname" "-m") ""))
+           (arch (if (fx= (at ur 0) 0) (s/trim (at ur 1)) "")))
+      (cond
+        ((or (equal arch "aarch64") (equal arch "arm64")) t)
+        ((not (null (sh/which "nasm"))) t)
+        ((not (null (sh/which "yasm"))) t)
+        (t nil))))
+
+  ;; Canonical CMake flags for libjpeg-turbo 3.1.0 by flavor ("plain", "san", or "nosimd").
+  (def jpeg-cmake-flags ((flavor str) (sf str) (simd-ok bool)) -> (list str)
+    (let ((base (list "-DENABLE_SHARED=OFF" "-DENABLE_STATIC=ON" "-DWITH_TURBOJPEG=OFF"
+                      "-DWITH_ARITH_DEC=OFF" "-DWITH_ARITH_ENC=OFF" "-DWITH_JAVA=OFF")))
+      (cond
+        ((equal flavor "san")
+         (append (list (cat "-DCMAKE_C_FLAGS=" sf) "-DCMAKE_C_FLAGS_RELEASE=-DNDEBUG" "-DWITH_SIMD=OFF") base))
+        ((equal flavor "nosimd")
+         (append (list "-DCMAKE_C_FLAGS=-O2" "-DWITH_SIMD=OFF") base))
+        (t
+         (append (list (cat "-DCMAKE_C_FLAGS=" sf) (if simd-ok "-DWITH_SIMD=ON" "-DWITH_SIMD=OFF")) base)))))
+
+  ;; Builds SIMD-disabled portable-C libjpeg-turbo 3.1.0 into <deps>/prefix-nosimd (reused when present).
+  (def build-jpeg-nosimd ((root str) (deps str) (cc str) (cmake str) (prebuilt-only bool)) -> str (!io !fs !fs-ro !exec !try)
+    (let* ((src (sh/path-join deps "libjpeg-turbo-3.1.0"))
+           (bdir (sh/path-join deps "nosimd-b-jpeg"))
+           (prefix (sh/path-join deps "prefix-nosimd"))
+           (libj (sh/path-join prefix "lib/libjpeg.a")))
+      (cond
+        ((sh/file-p libj) prefix)
+        (prebuilt-only (error "--prebuilt-only: prefix-nosimd/lib/libjpeg.a is missing"))
+        (t
+         (sh/rm-rf bdir)
+         (sh/mkdir-p bdir)
+         (sh/mkdir-p prefix)
+         (run-step root (append (list cmake "-S" src "-B" bdir
+                                      "-DCMAKE_BUILD_TYPE=Release"
+                                      (cat "-DCMAKE_C_COMPILER=" cc)
+                                      (cat "-DCMAKE_INSTALL_PREFIX=" prefix)
+                                      "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+                                      "-DCMAKE_INSTALL_LIBDIR=lib")
+                                (jpeg-cmake-flags "nosimd" "" nil)))
+         (run-step root (list cmake "--build" bdir "-j" "4"))
+         (run-step root (list cmake "--install" bdir))
+         (if (sh/file-p libj) prefix (error "w10_oracle: prefix-nosimd build did not produce libjpeg.a"))))))
+
+  ;; True when an archive member list contains any SIMD assembly object (jsimd_none.c.o is the scalar stub).
+  (def- has-simd-member ((ms (list str))) -> bool
+    (cond
+      ((null ms) nil)
+      ((let ((m (s/trim (car ms))))
+         (and (not (equal m "jsimd_none.c.o"))
+              (or (s/starts-with m "jsimd_") (s/contains m "-avx2") (s/contains m "-sse2") (s/contains m "-neon"))))
+       t)
+      (t (has-simd-member (cdr ms)))))
+
+  ;; Verifies that the sanitized libjpeg.a exists, was configured with WITH_SIMD=OFF, and contains zero SIMD objects.
+  (def verify-san-jpeg ((deps str)) -> str (!fs-ro !exec !try)
+    (let* ((libj (sh/path-join deps "prefix-san/lib/libjpeg.a"))
+           (cache (sh/path-join deps "san-b-jpeg/CMakeCache.txt")))
+      (cond
+        ((not (sh/file-p libj)) (error "w10_oracle: prefix-san/lib/libjpeg.a is missing"))
+        ((and (sh/file-p cache) (not (s/contains (read-file cache) "WITH_SIMD:BOOL=OFF")))
+         (error "w10_oracle: sanitized libjpeg-turbo was not configured with WITH_SIMD=OFF"))
+        ((has-simd-member (s/split-lines (run-step "." (list "ar" "t" libj))))
+         (error "w10_oracle: sanitized libjpeg.a contains SIMD object members"))
+        (t "san-jpeg-verified-nosimd"))))
+
+  ;; Queries media_arms jpeg-simd-check and returns true iff active SIMD kernels are enabled.
+  (def check-jpeg-simd-active ((c-arm str)) -> bool (!exec !try)
+    (equal (run-step "." (list c-arm "jpeg-simd-check")) "simd=1"))
+
+  ;; Extracts key=value from a space-separated arm output line (stripping outer quotes).
+  (def- rec-field ((line str) (key str)) -> str
+    (let* ((t1 (if (and (fx>= (len line) 2) (s/starts-with line "\"") (s/ends-with line "\""))
+                 (sub line 1 (fx- (len line) 1))
+                 line))
+           (pfx (cat key "=")))
+      (rec-field-go (s/split-ws t1) pfx)))
+
+  ;; Scans whitespace-split tokens for prefix pfx.
+  (def- rec-field-go ((ws (list str)) (pfx str)) -> str
+    (cond ((null ws) "")
+          ((s/starts-with (car ws) pfx) (sub (car ws) (len pfx) (len (car ws))))
+          (t (rec-field-go (cdr ws) pfx))))
+
+  ;; Verifies 0-diff JPEG decode parity between Alien, libjpeg-turbo, and portable-C JSIMD_FORCENONE=1.
+  (def parity-jpeg-decode ((alien-bin str) (c-arm str) (c-env (list (pair str str)))
+                           (file str) (want-meta str) (dir str) (row-id str)) -> str (!fs !fs-ro !exec !try)
+    (let* ((pa (sh/path-join dir "ja.raw"))
+           (pc (sh/path-join dir "jc.raw"))
+           (pp (sh/path-join dir "jp.raw"))
+           (ra (run-step "." (list alien-bin "--call" "main" "--args" (str (list "dec-jpeg" file "1" pa "0" "0" "0")))))
+           (rc (run-step-env "." c-env (list c-arm "dec-jpeg" file "1" pc)))
+           (rp (run-step-env "." (cons (cons "JSIMD_FORCENONE" "1") c-env) (list c-arm "dec-jpeg" file "1" pp)))
+           (ma (rec-field ra "meta"))
+           (mc (rec-field rc "meta"))
+           (mp (rec-field rp "meta")))
+      (cond
+        ((not (and (equal ma want-meta) (equal mc want-meta) (equal mp want-meta)))
+         (error (cat "w10_oracle jpeg-decode geometry mismatch on " row-id ": alien=" ma " turbo=" mc " portable=" mp " want=" want-meta)))
+        ((not (sh/files-equal-p pa pc))
+         (error (cat "w10_oracle jpeg-decode pixel mismatch (Alien vs libjpeg-turbo) on " row-id)))
+        ((not (sh/files-equal-p pa pp))
+         (error (cat "w10_oracle jpeg-decode pixel mismatch (Alien vs portable-C JDCT_ISLOW) on " row-id)))
+        (t "identical"))))
+
+  ;; Verifies one JPEG encode mode (opt or fast): 0 warnings, PSNR/size gate, and 0-diff round-trip decode.
+  (def- check-enc-pair ((alien-bin str) (c-arm str) (c-env (list (pair str str)))
+                        (raw str) (w str) (h str) (ch str) (opt bool) (dir str) (row-id str)) -> str (!fs !fs-ro !exec !try)
+    (let* ((tag (if opt "opt" "fast"))
+           (aj (sh/path-join dir (cat "ea_" tag ".jpg")))
+           (tj (sh/path-join dir (cat "ec_" tag ".jpg")))
+           (da (sh/path-join dir (cat "da_" tag ".raw")))
+           (dc (sh/path-join dir (cat "dc_" tag ".raw")))
+           (amode (if opt "enc-jpeg" "enc-jpeg-fast"))
+           (_ (run-step "." (list alien-bin "--call" "main" "--args" (str (list amode raw "1" w h ch aj)))))
+           (_ (run-step-env "." c-env (list c-arm "enc-jpeg" raw w h ch (if opt "1" "0") "1" tj)))
+           (ev (run-step-env "." c-env (list c-arm "jpeg-eval-encode" raw w h ch aj tj)))
+           (_ (run-step "." (list alien-bin "--call" "main" "--args" (str (list "dec-jpeg" aj "1" da "0" "0" "0")))))
+           (_ (run-step-env "." c-env (list c-arm "dec-jpeg" aj "1" dc))))
+      (cond
+        ((not (s/starts-with ev "JPEG_EVAL_OK "))
+         (error (cat "w10_oracle jpeg-encode eval failed on " row-id " (" tag "): " ev)))
+        ((not (sh/files-equal-p da dc))
+         (error (cat "w10_oracle jpeg-encode round-trip decode mismatch on " row-id " (" tag ")")))
+        (t ev))))
+
+  ;; Verifies JPEG encode parity for both opt and fast matched pairs; returns "identical".
+  (def parity-jpeg-encode ((alien-bin str) (c-arm str) (c-env (list (pair str str)))
+                           (raw str) (w str) (h str) (ch str) (dir str) (row-id str)) -> str (!fs !fs-ro !exec !try)
+    (progn
+      (check-enc-pair alien-bin c-arm c-env raw w h ch t dir row-id)
+      (check-enc-pair alien-bin c-arm c-env raw w h ch nil dir row-id)
+      "identical"))
+
+  ;; Writes numbered JPEG mutant paths dir/0.jpg .. dir/(n-1).jpg to list-path.
+  (def- write-mutant-list ((dir str) (list-path str) (n i64)) -> str !fs
+    (let ((ps (num-paths dir 0 n nil)))
+      (write-file list-path (cat (s/join-nonempty ps "\n") "\n"))
+      list-path))
+
+  ;; Builds (dir/0.jpg ... dir/(n-1).jpg).
+  (def- num-paths ((dir str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc) (num-paths dir (fx+ i 1) n (cons (sh/path-join dir (cat (str i) ".jpg")) acc))))
+
+  ;; Classifies paired Alien and libjpeg-turbo oracle lines across all 2,000 JPEG mutants.
+  (def- classify-jpeg-lines ((al (list str)) (cl (list str)) (bok i64) (berr i64) (swarn i64) (pdiv i64) (fails (list str)))
+    -> (map str any)
+    (if (or (null al) (null cl))
+      (let ((f (if (and (null al) (null cl)) (reverse fails) (cons "line count mismatch" (reverse fails)))))
+        (put (put (put (put (put (put (map) "inputs" (fx+ bok (fx+ berr (fx+ swarn pdiv))))
+                                 "both_ok" bok)
+                            "both_err" berr)
+                       "alien_strict_warn" swarn)
+                  "policy_divergences" pdiv)
+             "failures" (apply vec f)))
+      (let* ((a (car al)) (c (car cl))
+             (ao (rec-field a "alien")) (as (rec-field a "sha")) (ap (rec-field a "path"))
+             (co (rec-field c "jpeg")) (cs (rec-field c "sha")) (cw (s/parse-uint (rec-field c "warn_n")))
+             (wn (if (fixnump cw) cw 0)))
+        (cond
+          ((or (equal co "harness") (equal co "missing"))
+           (classify-jpeg-lines (cdr al) (cdr cl) bok berr swarn pdiv (cons (cat "harness:" ap) fails)))
+          ((and (equal ao "acc") (equal co "acc") (fx= wn 0))
+           (if (equal as cs)
+             (classify-jpeg-lines (cdr al) (cdr cl) (fx+ bok 1) berr swarn pdiv fails)
+             (classify-jpeg-lines (cdr al) (cdr cl) bok berr swarn pdiv (cons (cat "sha-mismatch:" ap) fails))))
+          ((and (equal ao "rej") (or (equal co "rej") (equal co "lim")))
+           (classify-jpeg-lines (cdr al) (cdr cl) bok (fx+ berr 1) swarn pdiv fails))
+          ((and (equal ao "rej") (equal co "acc") (fx> wn 0))
+           (classify-jpeg-lines (cdr al) (cdr cl) bok berr (fx+ swarn 1) pdiv fails))
+          ((and (equal ao "acc") (equal co "acc") (fx> wn 0))
+           (if (equal as cs)
+             (classify-jpeg-lines (cdr al) (cdr cl) bok berr swarn (fx+ pdiv 1) fails)
+             (classify-jpeg-lines (cdr al) (cdr cl) bok berr swarn pdiv (cons (cat "warn-sha-mismatch:" ap) fails))))
+          ((and (equal ao "acc") (or (equal co "rej") (equal co "lim")))
+           (classify-jpeg-lines (cdr al) (cdr cl) bok berr swarn (fx+ pdiv 1) fails))
+          (t
+           (classify-jpeg-lines (cdr al) (cdr cl) bok berr swarn (fx+ pdiv 1) fails))))))
+
+  ;; Runs the 2,000-mutant JPEG differential oracle (Alien vs plain + ASan/UBSan libjpeg-turbo 3.1.0).
+  (def run-jpeg-mutants-oracle ((root str) (alien-comp str) (alien-bin str) (oracle-bin str) (oracle-san str)
+                                (asan-env (list (pair str str))) (dir str)) -> (map str any) (!io !fs !fs-ro !exec !try)
+    (let* ((mdir (sh/path-join dir "jpeg"))
+           (_ (progn (sh/rm-rf mdir) (sh/mkdir-p mdir)))
+           (_ (run-step root (list alien-comp "--strict-types" "--caps" "io,fs" "--lib-dir" "lib"
+                                   "--file" "tests/media/jpeg_mutants_test.aln" "--run" "dump" "--args" (str (list mdir)))))
+           (lst (write-mutant-list mdir (sh/path-join dir "jpeg-mutants.list") 2000))
+           (aout (sh/path-join dir "jpeg-mutants.alien"))
+           (_ (sh/rm-rf aout))
+           (_ (run-step "." (list alien-bin "--call" "main" "--args" (str (list "oracle-jpeg" lst "0" aout "0" "0" "0")))))
+           (plain (run-step-env "." (list (cons "JSIMD_FORCENONE" "1")) (list oracle-bin "jpeg" lst)))
+           (san (run-step-env "." (cons (cons "JSIMD_FORCENONE" "1") asan-env) (list oracle-san "jpeg" lst)))
+           (_ (if (equal plain san) nil (error "w10_oracle: sanitized and plain JPEG oracle outputs differ")))
+           (res (classify-jpeg-lines (s/split-lines (s/trim (read-file aout))) (s/split-lines plain) 0 0 0 0 nil))
+           (fs (get res "failures")))
+      (if (and (vecp fs) (fx= (vec-len fs) 0))
+        (progn
+          (print (cat "[PASS] jpeg-mutants: 2000 inputs (both_ok=" (str (get res "both_ok"))
+                      " both_err=" (str (get res "both_err"))
+                      " strict_warn=" (str (get res "alien_strict_warn"))
+                      " policy_div=" (str (get res "policy_divergences"))
+                      "), sanitized ASan/UBSan run clean and identical"))
+          res)
+        (error (cat "w10_oracle: jpeg-mutants failed with " (str (vec-len fs)) " failure(s): " (str (vec-ref fs 0)))))))
+
+  ;; Strips optional --deps-dir <dir> and --san-cc <cc> flags from argv, returning (deps-dir san-cc rest-args).
+  (def parse-cli-overrides ((args (list str)) (deps str) (scc str) (rest (list str))) -> (list any)
+    (cond
+      ((null args) (list deps scc (reverse rest)))
+      ((and (equal (car args) "--deps-dir") (not (null (cdr args))))
+       (parse-cli-overrides (cdr (cdr args)) (nth 1 args) scc rest))
+      ((and (equal (car args) "--san-cc") (not (null (cdr args))))
+       (parse-cli-overrides (cdr (cdr args)) deps (nth 1 args) rest))
+      (t (parse-cli-overrides (cdr args) deps scc (cons (car args) rest)))))
+
+  ;; Pinned library sources: name, URL, SHA-256, and local file name.
+  (def pinned-sources () -> (list (list str))
+    (list (list "zlib 1.3.1" "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz"
+                "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c" "zlib-1.3.1.tar.gz")
+          (list "libpng 1.6.59" "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz"
+                "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5" "libpng-1.6.59.tar.gz")
+          (list "libwebp 1.6.0" "https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz"
+                "93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136" "libwebp-1.6.0.tar.gz")
+          (list "Wuffs 0.4.0-alpha.12" "https://raw.githubusercontent.com/google/wuffs/v0.4.0-alpha.12/release/c/wuffs-v0.4.c"
+                "458066457347bd6d9bc3c906aa8292bea4488577727569ddd9436fdd89d5f04d" "wuffs-v0.4.c")
+          (list "libjpeg-turbo 3.1.0" "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
+                "9564c72b1dfd1d6fe6274c5f95a8d989b59854575d4bbee44ade7bc17aa9bc93" "libjpeg-turbo-3.1.0.tar.gz")))
+
+  ;; The frozen 23-row scored set (W1 18 + W8 VP8 + W10 4 JPEG rows).
+  (def scored-rows () -> (list (list str))
+    (list (list "png-decode/photo1080_rgb8" "png-decode" "photo1080_rgb8.png" "1920x1080x3x8")
+          (list "png-decode/photo1080_rgb8_adam7" "png-decode" "photo1080_rgb8_adam7.png" "1920x1080x3x8")
+          (list "png-decode/photo12mp_rgb8" "png-decode" "photo12mp_rgb8.png" "4032x3024x3x8")
+          (list "png-decode/gray1080_g8" "png-decode" "gray1080_g8.png" "1920x1080x1x8")
+          (list "png-decode/sticker1024_rgba8" "png-decode" "sticker1024_rgba8.png" "1024x1024x4x8")
+          (list "png-decode/ui840_rgba8" "png-decode" "ui840_rgba8.png" "840x630x4x8")
+          (list "png-decode/ui840_rgb8" "png-decode" "ui840_rgb8.png" "840x630x3x8")
+          (list "png-decode/ui840_pal8" "png-decode" "ui840_pal8.png" "840x630x3x8")
+          (list "png-encode/photo_1920x1080.rgb" "png-encode" "photo_1920x1080.rgb" "1920" "1080" "3")
+          (list "png-encode/sticker_1024x1024.rgba" "png-encode" "sticker_1024x1024.rgba" "1024" "1024" "4")
+          (list "png-encode/ui_840x630.rgb" "png-encode" "ui_840x630.rgb" "840" "630" "3")
+          (list "png-encode/gray_1920x1080.g8" "png-encode" "gray_1920x1080.g8" "1920" "1080" "1")
+          (list "vp8l-decode/photo1080_ll" "vp8l-decode" "photo1080_ll.webp" "1920x1080x4x8")
+          (list "vp8l-decode/sticker1024_ll" "vp8l-decode" "sticker1024_ll.webp" "1024x1024x4x8")
+          (list "vp8l-decode/ui840_ll" "vp8l-decode" "ui840_ll.webp" "840x630x4x8")
+          (list "vp8-decode/photo1080_q75" "vp8-decode" "photo1080_q75.webp" "1920x1080x4x8")
+          (list "vp8l-encode/photo_1920x1080.rgba" "vp8l-encode" "photo_1920x1080.rgba" "1920" "1080" "4")
+          (list "vp8l-encode/sticker_1024x1024.rgba" "vp8l-encode" "sticker_1024x1024.rgba" "1024" "1024" "4")
+          (list "vp8l-encode/ui_840x630.rgba" "vp8l-encode" "ui_840x630.rgba" "840" "630" "4")
+          (list "jpeg-decode/photo1080_q75" "jpeg-decode" "photo1080_q75.jpg" "1920x1080x3x8")
+          (list "jpeg-decode/photo12mp_prog_q85" "jpeg-decode" "photo12mp_prog_q85.jpg" "4032x3024x3x8")
+          (list "jpeg-encode/photo_1920x1080_q75" "jpeg-encode" "photo_1920x1080.rgb" "1920" "1080" "3")
+          (list "jpeg-encode/gray_1920x1080_q75" "jpeg-encode" "gray_1920x1080.g8" "1920" "1080" "1")))
+
+  ;; Builds a map from (key value) string pairs.
+  (def- kv-map ((kvs (list (list str))) (acc (map str any))) -> (map str any)
+    (if (null kvs) acc (kv-map (cdr kvs) (put acc (nth 0 (car kvs)) (nth 1 (car kvs))))))
+
+  ;; Per-arm configuration recorded with every result.
+  (def arm-settings () -> (map str any)
+    (kv-map
+      (list (list "alien" "-O2; png, webp, jpeg-decode-image, jpeg-encode (Q75, optimize-huffman=t)")
+            (list "alien-fast" "-O2; jpeg-encode-fast (Q75, optimize-huffman=nil)")
+            (list "alien-p6" "-O2; webp-lossless-encode-with-opts (preset 6, exact = t)")
+            (list "libpng" "1.6.59 + zlib 1.3.1, -O3; expand to Alien's layout; level 6, default adaptive filters")
+            (list "wuffs" "0.4.0-alpha.12, -O3; 8-bit gray, RGB, RGBA, or palette to Alien's layout")
+            (list "libwebp" "1.6.0, -O3; WebPGetFeatures + allocating WebPDecode (MODE_RGBA)")
+            (list "libwebp-p0" "1.6.0; WebPConfigLosslessPreset(0), exact = 1")
+            (list "libwebp-p6" "1.6.0; WebPConfigLosslessPreset(6), exact = 1")
+            (list "libjpeg-turbo" "3.1.0, -O3; JDCT_ISLOW, fancy upsampling, no block smoothing")
+            (list "libjpeg-turbo-c" "3.1.0, -O3; JSIMD_FORCENONE=1 portable C JDCT_ISLOW")
+            (list "libjpeg-turbo-opt" "3.1.0, -O3; Q75, JDCT_ISLOW, optimize_coding=TRUE")
+            (list "libjpeg-turbo-fast" "3.1.0, -O3; Q75, JDCT_ISLOW, optimize_coding=FALSE")
+            (list "libyuv-reused" "libyuv 71532fd (LIBYUV_VERSION 1990), CMake Release with a cleared build environment, -O3 arm; reference only; destination allocated before timing")
+            (list "libyuv-fresh" "libyuv 71532fd as libyuv-reused; reference only; a zeroed destination allocated inside the timed region"))
+      (map))))
