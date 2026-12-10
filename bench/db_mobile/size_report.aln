@@ -160,26 +160,32 @@
               (parse-fn-names-loop sub0 nend end (fx- rem 1)
                                    (put acc (car ir) (sub sub0 (cdr nr) nend)))))))))))
 
-;; Locate subsection 1 inside a Wasm custom name section bounds-checked.
-(def- parse-name-section ((ns str) (p i64) (n i64)) -> (map i64 str)
+;; Locate subsection 1 (function names) inside a Wasm custom name section bounds-checked; fails closed if absent/malformed.
+(def- parse-name-section ((ns str) (p i64) (n i64)) -> (res/Result (map i64 str) str)
   (if (fx>= p n)
-    (map)
+    (res/Err "missing function-name subsection in Wasm name section")
     (let ((subid (char-code-at ns p)))
       (match (read-leb ns (fx+ p 1) n)
-        ((res/Err _) (map))
+        ((res/Err e) (res/Err e))
         ((res/Ok sl)
-          (let ((nxt (fx+ (cdr sl) (car sl))))
-            (cond
-              ((fx> nxt n) (map))
-              ((fx= subid 1)
-               (let ((sub0 (sub ns (cdr sl) nxt)))
-                 (match (read-leb sub0 0 (len sub0))
-                   ((res/Err _) (map))
-                   ((res/Ok cr)
-                    (match (parse-fn-names-loop sub0 (cdr cr) (len sub0) (car cr) (map))
-                      ((res/Ok m) m)
-                      ((res/Err _) (map)))))))
-              (t (parse-name-section ns nxt n)))))))))
+         (let ((nxt (fx+ (cdr sl) (car sl))))
+           (cond
+             ((fx> nxt n) (res/Err "truncated Wasm name subsection"))
+             ((fx= subid 1)
+              (let ((sub0 (sub ns (cdr sl) nxt)))
+                (match (read-leb sub0 0 (len sub0))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok cr) (parse-fn-names-loop sub0 (cdr cr) (len sub0) (car cr) (map))))))
+             (t (parse-name-section ns nxt n)))))))))
+
+;; Count how many defined function indices in ks have non-empty names in nms (fails closed if name coverage is broken).
+;; Closure-entry thunks (`__thunk_*`) are intentionally left unnamed by xa-be-wasm-debug-name.
+(def- count-named-defs-loop ((ks (list i64)) (nms (map i64 str)) (named i64) (total i64)) -> (pair i64 i64)
+  (if (null ks)
+    (cons named total)
+    (let* ((k (car ks))
+           (ok (and (has nms k) (not (equal (get nms k) "")))))
+      (count-named-defs-loop (cdr ks) nms (if ok (fx+ named 1) named) (fx+ total 1)))))
 
 ;; Classify a Wasm function name into its module bucket (<runtime>, module prefix, or <other>).
 ;; Strips compiler-generated __air_lam_ prefixes so module lambdas attribute to their owning module.
@@ -203,29 +209,55 @@
            (prev (if (has acc bkt) (get acc bkt) 0)))
       (attr-loop (cdr ks) szs nms (put acc bkt (fx+ prev sz))))))
 
-;; Compute per-module code-body byte attribution from an unstripped Wasm binary (bounds-safe).
-(def- wasm-attribution ((raw str)) -> (map str i64)
+;; Check parsed Wasm function names for forbidden dead runtime bloat symbols (returns list of leaked names).
+(def- find-leaked-rt-loop ((ks (list i64)) (nms (map i64 str)) (acc (list str))) -> (list str)
+  (if (null ks)
+    (reverse acc)
+    (let* ((nm (get nms (car ks)))
+           (bad (or (s/starts-with nm "rt_ryu")
+                    (equal nm "rt_f64_parse_exact")
+                    (equal nm "rt_f64_parse_str")
+                    (equal nm "rt_divmod_big")
+                    (equal nm "rt_b_str")
+                    (equal nm "rt_b_format_sexp")
+                    (equal nm "rt_b_error"))))
+      (find-leaked-rt-loop (cdr ks) nms (if bad (cons nm acc) acc)))))
+
+;; Compute `(attr-map . leaked-rt-names)` from an unstripped Wasm binary; fails closed on missing/malformed sections or names.
+(def- wasm-attribution-and-leaks ((raw str)) -> (res/Result (pair (map str i64) (list str)) str)
   (let ((n (len raw)))
     (if (or (fx< n 8) (not (fx= (char-code-at raw 0) 0)) (not (string-eq-at raw 1 "asm")))
-      (map)
+      (res/Err "missing or invalid Wasm binary header")
       (match (scan-wasm-sections raw 8 n "" "" "")
-        ((res/Err _) (map))
+        ((res/Err e) (res/Err e))
         ((res/Ok secs)
          (match (count-imp-funcs (car secs))
-           ((res/Err _) (map))
+           ((res/Err e) (res/Err e))
            ((res/Ok imp-cnt)
             (let ((cs (car (cdr secs)))
                   (ns (cdr (cdr secs))))
-              (if (equal cs "")
-                (map)
-                (match (read-leb cs 0 (len cs))
-                  ((res/Err _) (map))
-                  ((res/Ok cr)
-                   (match (parse-code-bodies cs (cdr cr) (len cs) imp-cnt (car cr) (map))
-                     ((res/Err _) (map))
-                     ((res/Ok szs)
-                      (let ((nms (if (equal ns "") (map) (parse-name-section ns 0 (len ns)))))
-                        (attr-loop (map-keys szs) szs nms (map))))))))))))))))
+              (cond
+                ((equal cs "") (res/Err "missing Wasm code section"))
+                ((equal ns "") (res/Err "missing Wasm custom name section"))
+                (t
+                 (match (read-leb cs 0 (len cs))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok cr)
+                    (match (parse-code-bodies cs (cdr cr) (len cs) imp-cnt (car cr) (map))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok szs)
+                       (match (parse-name-section ns 0 (len ns))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok nms)
+                          (let* ((ks (map-keys szs))
+                                 (nc (count-named-defs-loop ks nms 0 0))
+                                 (named (car nc))
+                                 (total (cdr nc)))
+                            (if (or (fx<= total 0) (fx<= named 0) (fx< (fx* named 4) (fx* total 3)))
+                              (res/Err (cat "incomplete Wasm function names: "
+                                            (cat (str named) (cat "/" (str total)))))
+                              (res/Ok (cons (attr-loop ks szs nms (map))
+                                            (find-leaked-rt-loop (map-keys nms) nms nil)))))))))))))))))))))
 
 ;; Measure GNU gzip -9 -n compressed byte size of file path (returns -1 on failure).
 (def- gzip9-size ((path str)) -> i64 (!io !exec)
@@ -255,26 +287,33 @@
       (res/Err (cat "size_report build failed for profile " prof))
       (let* ((wraw (sh/file-size wout))
              (wgz (if has-gzip (gzip9-size wout) -1))
-             (wnamed-b (sh/read-file-or wnamed ""))
-             (attr (wasm-attribution wnamed-b))
-             (rt-b (if (has attr "<runtime>") (get attr "<runtime>") 0))
-             (agz (if (and has-gzip has-objcopy)
-                    (let ((rx (sh/exec-cmd
-                                (list "sh" "-c"
-                                      "objcopy -O binary --only-section=.text \"$1\" \"$2.t\" && objcopy -O binary --only-section=.data \"$1\" \"$2.d\" && cat \"$2.t\" \"$2.d\" > \"$2\""
-                                      "_" aout ablob) "")))
-                      (if (fx= (at rx 0) 0) (gzip9-size ablob) -1))
-                    -1)))
-        (print (cat "  " prof " (" opt "): wasm32 raw=" (str wraw) " B, gz9="
-                    (if (fx>= wgz 0) (cat (str wgz) (cat " B (" (cat (s/fmt-f64-1 (f64/ (f64 wgz) 1024.0)) " KiB)")))
-                      "[SKIP]")
-                    ", rt_code=" (str rt-b) " B; aarch64 (.text+.data) gz9="
-                    (if (fx>= agz 0) (cat (str agz) (cat " B (" (cat (s/fmt-f64-1 (f64/ (f64 agz) 1024.0)) " KiB)")))
-                      "[SKIP]")))
-        (res/Ok (put (put (put (put (put (map) "wasm32_raw_bytes" wraw) "wasm32_gzip9_bytes" wgz)
-                               "wasm32_runtime_code_bytes" rt-b)
-                          "aarch64_text_data_gzip9_bytes" agz)
-                     "wasm32_code_by_module" attr))))))
+             (wnamed-b (sh/read-file-or wnamed "")))
+        (match (wasm-attribution-and-leaks wnamed-b)
+          ((res/Err e) (res/Err (cat "size_report: Wasm attribution failed for " (cat prof (cat ": " e)))))
+          ((res/Ok al)
+           (let* ((attr (car al))
+                  (leaks (cdr al))
+                  (rt-b (if (has attr "<runtime>") (get attr "<runtime>") 0))
+                  (agz (if (and has-gzip has-objcopy)
+                         (let ((rx (sh/exec-cmd
+                                     (list "sh" "-c"
+                                           "objcopy -O binary --only-section=.text \"$1\" \"$2.t\" && objcopy -O binary --only-section=.data \"$1\" \"$2.d\" && cat \"$2.t\" \"$2.d\" > \"$2\""
+                                           "_" aout ablob) "")))
+                           (if (fx= (at rx 0) 0) (gzip9-size ablob) -1))
+                         -1)))
+             (print (cat "  " prof " (" opt "): wasm32 raw=" (str wraw) " B, gz9="
+                         (if (fx>= wgz 0) (cat (str wgz) (cat " B (" (cat (s/fmt-f64-1 (f64/ (f64 wgz) 1024.0)) " KiB)")))
+                           "[SKIP]")
+                         ", rt_code=" (str rt-b) " B, rt_leaks=" (str (len leaks))
+                         "; aarch64 (.text+.data) gz9="
+                         (if (fx>= agz 0) (cat (str agz) (cat " B (" (cat (s/fmt-f64-1 (f64/ (f64 agz) 1024.0)) " KiB)")))
+                           "[SKIP]")))
+             (if (not (null leaks))
+               (res/Err (cat "size_report: forbidden dead runtime symbols leaked into " prof ": " (string-join leaks ", ")))
+               (res/Ok (put (put (put (put (put (map) "wasm32_raw_bytes" wraw) "wasm32_gzip9_bytes" wgz)
+                                      "wasm32_runtime_code_bytes" rt-b)
+                                 "aarch64_text_data_gzip9_bytes" agz)
+                            "wasm32_code_by_module" attr))))))))))
 
 ;; Measure a list of profile names sequentially into acc (100% tail-recursive).
 (def- measure-profiles-loop ((root str) (wd str) (names (list str)) (opt str) (has-gzip bool) (has-objcopy bool)

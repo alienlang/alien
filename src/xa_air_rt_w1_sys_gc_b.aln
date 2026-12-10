@@ -1326,6 +1326,15 @@
                   (cg_e i64 (sym-addr "xa_const_globals_end")))
               (if (u< cg_s cg_e)
                 (call-void "rt_w1s_gc_scan_range_minor" cg_s cg_e ns nsz to_slot))))))
+      ;; Per-thread R1 library handle table (62 slots at TC+72704..73695, live bitmask at TC+73696).
+      (let ((hmask i64 (load i64 (i64->ptr (+ tc 73696)) 0)))
+        (if (!= hmask 0)
+          (let ((hi i64 0))
+            (while (< hi 62)
+              (if (!= (and (shr hmask hi) 1) 0)
+                (let ((hslot i64 (+ (+ tc 72704) (shl hi 4))))
+                  (call-void "rt_w1s_gc_scan_range_minor" hslot (+ hslot 8) ns nsz to_slot)))
+              (set! hi (+ hi 1))))))
       ;; Remembered set entries on minor GC; an entry with bit 0 set (rt_w2s_rem_push_obj) names a whole old-gen
       ;; object to scan by its header, skipped once rt_freeze_const_globals forwarded it.
       (let ((rcnt i64 (tc-load remset-count))
@@ -1494,7 +1503,16 @@
                       (let ((nv i64 (call "rt_w1s_gc_copy_2gen" ov ns ne os oe to_slot is_maj)))
                         (if (!= nv ov)
                           (store i64 (i64->ptr slot_addr) 0 nv)))))))
-              (set! ri (+ ri 1)))))))
+              (set! ri (+ ri 1))))))
+      ;; Per-thread R1 library handle table (62 slots at TC+72704..73695, live bitmask at TC+73696).
+      (let ((hmask i64 (load i64 (i64->ptr (+ tc 73696)) 0)))
+        (if (!= hmask 0)
+          (let ((hi i64 0))
+            (while (< hi 62)
+              (if (!= (and (shr hmask hi) 1) 0)
+                (let ((hslot i64 (+ (+ tc 72704) (shl hi 4))))
+                  (call-void "rt_w1s_gc_scan_range_2gen" hslot (+ hslot 8) ns ne os oe to_slot is_maj)))
+              (set! hi (+ hi 1)))))))
    ))
 
 ;; Part 8 of the xa-air-rt-w1s-gc-arena-routines-b Alien-S routine bundle: oversized `rt_gc_run` factored via xa-air-rt-w1s-rt-gc-run-form.
@@ -2030,6 +2048,15 @@
               (call-void "rt_w1s_fwd_range" sr_s sr_e))
             (if (u< mg_s mg_e)
               (call-void "rt_w1s_fwd_range" mg_s mg_e))))
+        ;; Per-thread R1 library handle table (62 slots at TC+72704..73695, live bitmask at TC+73696).
+        (let ((hmask i64 (load i64 (i64->ptr (+ tc 73696)) 0)))
+          (if (!= hmask 0)
+            (let ((hi i64 0))
+              (while (< hi 62)
+                (if (!= (and (shr hmask hi) 1) 0)
+                  (let ((hslot i64 (+ (+ tc 72704) (shl hi 4))))
+                    (call-void "rt_w1s_fwd_range" hslot (+ hslot 8))))
+                (set! hi (+ hi 1))))))
         (let ((rcnt i64 (tc-load remset-count))
               (rbuf i64 (tc-load remset-buf))
               (ri i64 0))
