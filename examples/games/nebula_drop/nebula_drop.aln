@@ -284,6 +284,28 @@
                           b (if (f64< nlf 0.0) 0.0 nlf)) (fx+ b 1) nx) (fx+ b 2) ny) (fx+ b 4) nvy)
                         (fx+ i 1) dt))))))
 
+  ;; Clamps every orb slot's velocity into the AGST restore range [-1000, 1000]; inactive slots too, because a merge
+  ;; can retire an orb after this tick's integration pushed it past the limit and unpack-orbs checks all 48 slots.
+  (def- clamp-orbs-vel ((fb f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i 48)
+      fb
+      (let* ((b (fx+ 5 (fx* i 4)))
+             (vx (f64-vec-ref fb (fx+ b 2)))
+             (vy (f64-vec-ref fb (fx+ b 3))))
+        (if (or (f64< vx -1000.0) (f64> vx 1000.0) (f64< vy -1000.0) (f64> vy 1000.0))
+          (let* ((cvx
+                   (cond
+                     ((f64< vx -1000.0) -1000.0)
+                     ((f64> vx 1000.0) 1000.0)
+                     (t vx)))
+                 (cvy
+                   (cond
+                     ((f64< vy -1000.0) -1000.0)
+                     ((f64> vy 1000.0) 1000.0)
+                     (t vy))))
+            (clamp-orbs-vel (f64-vec-set (f64-vec-set fb (fx+ b 2) cvx) (fx+ b 3) cvy) (fx+ i 1)))
+          (clamp-orbs-vel fb (fx+ i 1))))))
+
   (def- integrate-orbs ((st NdState) (dt f64) (i i64)) -> NdState
     (if (fx>= i 48) st
       (let* ((oi (ndstate-oi st)) (ob (fx* i 3)))
@@ -507,7 +529,7 @@
                               (gcore/ag-f64-max 0.0 (f64- (f64-vec-ref (ndstate-fb st-s) 2) (f64* dt 2.0)))))
                  (is-go (if (not (f64< dt0 (f64-vec-ref params 6))) 1 0))
                  (st-f (make-ndstate (i32-vec-set (ndstate-sc st-s) 7 is-go)
-                                     (f64-vec-set (ndstate-fb st-s) 2 dt0)
+                                     (clamp-orbs-vel (f64-vec-set (ndstate-fb st-s) 2 dt0) 0)
                                      (ndstate-oi st-s) (ndstate-pcols st-s) params)))
             (if (fx> is-go 0)
               (add-hap (add-sfx st-f (gsfx/SFX_GAME_OVER) 0.85 0.65 0.0) 0 40 0.85)
@@ -768,7 +790,8 @@
                       (dx (bytes-f64-at body 40)) (ctim (bytes-f64-at body 48))
                       (dtim (bytes-f64-at body 56)) (dcd (bytes-f64-at body 64))
                       (flt (bytes-f64-at body 72)))
-                 (if (or (fx> bt 9) (fx> go 1) (fx> ct 9) (fx> nt 9) (fx> ptd 1)
+                 (if (or (fx= rng 0) (fx< (gcore/agsnapshotheader-world-id h) 0) (fx> (gcore/agsnapshotheader-world-id h) 5)
+                         (fx> bt 9) (fx> combo 1000000) (fx> go 1) (fx> ct 9) (fx> nt 9) (fx> ptd 1)
                          (fx< vw 64) (fx> vw 8192) (fx< vh 64) (fx> vh 8192)
                          (not (gcore/ag-f64-canonical? dx)) (f64< dx 0.0) (f64> dx 360.0)
                          (not (gcore/ag-f64-canonical? ctim)) (f64< ctim 0.0) (f64> ctim 60.0)
