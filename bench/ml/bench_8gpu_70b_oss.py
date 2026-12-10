@@ -321,6 +321,7 @@ def bench_prefill_cell(model, seq_len, iters, warmup):
 @torch.inference_mode()
 def worker(rank, args):
     """Worker process: runs all decode and prefill benchmarks."""
+    os.environ.setdefault("NCCL_SHM_DISABLE", "0")
     configure_torch()
     torch.cuda.set_device(rank)
     dist.init_process_group(
@@ -331,11 +332,13 @@ def worker(rank, args):
     try:
         shape = Shape()
         if rank == 0:
-            nccl_ver = torch.cuda.nccl.version()
+            rt_nccl = _detect_nccl_version()
+            compile_nccl = ".".join(map(str, torch.cuda.nccl.version()))
             print(json.dumps({
                 "framework": "pytorch",
                 "torch": torch.__version__,
-                "nccl": f"{nccl_ver[0]}.{nccl_ver[1]}.{nccl_ver[2]}",
+                "nccl": rt_nccl,
+                "pytorch_nccl_compile_version": compile_nccl,
                 "cuda_graphs": True,
                 "tp": WORLD,
                 "shape": {
@@ -405,6 +408,10 @@ def worker(rank, args):
                 )
 
         if rank == 0 and args.out_json:
+            results["nccl_version"] = _detect_nccl_version()
+            results["pytorch_nccl_compile_version"] = ".".join(
+                map(str, torch.cuda.nccl.version())
+            )
             with open(args.out_json, "w") as f:
                 json.dump(results, f, indent=2)
 
@@ -431,7 +438,18 @@ def merge_results(aln_json_path, pt_json_path, out_path):
         ("prefill_bf16_S128", "ttft_ms", 128),
         ("prefill_bf16_S512", "ttft_ms", 512),
     ]
-    nccl_ver = _detect_nccl_version()
+    aln_nccl = aln.get("nccl_version", "unknown")
+    pt_nccl = pt.get("nccl_version", _detect_nccl_version())
+    pt_compile_nccl = pt.get(
+        "pytorch_nccl_compile_version",
+        ".".join(map(str, torch.cuda.nccl.version())),
+    )
+    nccl_ver = (
+        aln_nccl if aln_nccl == pt_nccl
+        else f"alien={aln_nccl}, pytorch={pt_nccl}"
+    )
+    oneshot_b = aln.get("alien_ml_dist_oneshot_bytes", 1048576)
+    hostred_b = aln.get("alien_ml_dist_hostred_bytes", 1048576)
     results = {}
     for key, ms_key, bsq in cells:
         a_reps = aln[key]["reps_ms"]
@@ -462,9 +480,12 @@ def merge_results(aln_json_path, pt_json_path, out_path):
             "gpu": "NVIDIA A100-40GB",
             "gpu_count": 8,
             "nccl_version": nccl_ver,
+            "alien_nccl_version": aln_nccl,
+            "pytorch_nccl_version": pt_nccl,
+            "pytorch_nccl_compile_version": pt_compile_nccl,
             "nccl_shm_disable": 0,
-            "alien_ml_dist_oneshot_bytes": 1048576,
-            "alien_ml_dist_hostred_bytes": 8388608,
+            "alien_ml_dist_oneshot_bytes": oneshot_b,
+            "alien_ml_dist_hostred_bytes": hostred_b,
             "script_sha256": sha,
             "protocol": {
                 "steps": aln.get("steps", 10),
@@ -521,6 +542,7 @@ def main():
         merge_results(*args.merge)
         return 0
 
+    os.environ.setdefault("NCCL_SHM_DISABLE", "0")
     import tempfile
     with tempfile.TemporaryDirectory(prefix="llama3-70b-tp8-") as temp:
         args.rendezvous = os.path.join(temp, "rendezvous")

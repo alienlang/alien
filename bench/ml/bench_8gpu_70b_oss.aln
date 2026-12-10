@@ -221,6 +221,13 @@
 (def- repeat-n ((x i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0) acc (repeat-n x (fx- n 1) (cons x acc))))
 
+;; Runs n eager prefill iterations using full-duplex AVX-512 host-reduced AllReduce.
+(def- prefill-n! ((sess rt/RtSession) (m ModelSt) (pb PBuf) (sl i64)
+                  (pg i64) (seq i64) (n i64)) -> i64 (!io !net !try)
+  (if (fx<= n 0) seq
+    (let ((seq2 (prefill-fwd! sess m pb sl pg seq)))
+      (prefill-n! sess m pb sl pg seq2 (fx- n 1)))))
+
 ;; One prefill layer.
 (def- prefill-layer! ((sess rt/RtSession) (m ModelSt) (pb PBuf)
                       (lw LayerW) (sl i64) (pg i64) (seq i64)
@@ -482,13 +489,13 @@
   (let ((raw (get (must "info" (rt/rt-info sess)) "last_batch_ms")))
     (if (null raw) 0.0 (f64 raw))))
 
-;; Benchmarks prefill with CUDA Graph capture, returns GPU ms.
+;; Benchmarks prefill with tuned cuBLASLt + AVX-512 full-duplex DMA AllReduce over fast IPC.
 (def- bench-prefill! ((sess rt/RtSession) (m ModelSt) (sl i64)
                       (pg i64) (iters i64) (warmup i64))
   -> f64 (!io !fs !net !try)
   (let* ((pb (alloc-pbuf! sess sl))
          (seq0 1000)
-         ;; cuBLASLt prepare: populate heuristic cache for all 4 prefill GEMM shapes
+         ;; cuBLASLt prepare: populate tuned heuristic cache for all 4 prefill GEMM shapes
          (lw0 (car (modelst-layers m)))
          (_lp1 (must "lt-prep-qkv" (lt/lt-gemm-prepare! sess "none"
            (pbuf-h pb) (layerw-wqkv lw0) (pbuf-qkv pb)
@@ -502,17 +509,15 @@
          (_lp4 (must "lt-prep-dn" (lt/lt-gemm-prepare! sess "none"
            (pbuf-ffo pb) (layerw-wdn lw0) (pbuf-tout pb)
            sl (tp-d) (tp-ff) nil t 0 0)))
-         ;; Eager warmup (also warms cuBLASLt algo cache)
-         (_ws (prefill-fwd! sess m pb sl pg seq0))
-         (_sy (must "sync-pf-w" (rt/rt-sync sess)))
-         (seq1 (fx+ seq0 200))
-         (_cb (must "cg-begin-pf" (cg/cg-begin! sess)))
-         (_ce (prefill-fwd! sess m pb sl pg seq1))
-         (gid (must "cg-end-pf" (cg/cg-end! sess)))
-         (_wr (must "cg-warm-pf" (cg/cg-run! sess gid t warmup)))
-         (_tr (must "cg-run-pf" (cg/cg-run! sess gid t iters)))
-         (ms (last-batch-ms! sess)))
-    (must "cg-free-pf" (cg/cg-free! sess gid))
+         ;; Warmup iterations (warms cuBLASLt algo cache + sets up host-reduce SHM channel)
+         (seq1 (prefill-n! sess m pb sl pg seq0 warmup))
+         (_sw (must "sync-pf-warm" (rt/rt-sync sess)))
+         (_b0 (must "bar-pf0" (rt/rt-dist-barrier sess pg (fx+ seq1 1))))
+         (t0 (sys-time-ns))
+         (seq2 (prefill-n! sess m pb sl pg (fx+ seq1 10) iters))
+         (_se (must "sync-pf-end" (rt/rt-sync sess)))
+         (_b1 (must "bar-pf1" (rt/rt-dist-barrier sess pg (fx+ seq2 1))))
+         (ms (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* (f64 iters) 1000000.0))))
     (free-pbuf! sess pb)
     ms))
 
@@ -548,20 +553,42 @@
          ",\"tokens_per_second\":" (f2 tok-s)
          ",\"reps_ms\":[" (f4 a) "," (f4 b) "," (f4 c) "]}")))
 
-;; Emits the full JSON string with all 5 cells.
+;; Formats integer NCCL version code (e.g. 23207 -> "2.32.7") or "unknown".
+(def- fmt-nccl-ver ((v i64)) -> str
+  (if (fx<= v 0) "unknown"
+    (cat (str (fx/ v 10000)) "." (str (fx/ (fxmod v 10000) 100)) "." (str (fxmod v 100)))))
+
+;; Extracts nccl_version=<int> token from DIST_PG_INFO payload.
+(def- find-nccl-ver ((toks (list str))) -> str
+  (cond ((null toks) "unknown")
+        ((s/starts-with (car toks) "nccl_version=")
+         (fmt-nccl-ver (parse-i64 (sub (car toks) 13 (len (car toks))) 0)))
+        (t (find-nccl-ver (cdr toks)))))
+
+;; Queries Alien runtime's actual ncclGetVersion via DIST_PG_INFO on pg 0.
+(def- detect-nccl-ver! ((sess rt/RtSession)) -> str (!io !net !try)
+  (let* ((r (rt/rt-rpc sess "DIST_PG_INFO 0"))
+         (toks (if (eq (car r) 'ok) (s/split-ws (str (cdr r))) nil)))
+    (find-nccl-ver toks)))
+
+;; Emits the full JSON string with all 5 cells and runtime provenance.
 (def- emit-json ((d1a f64) (d1b f64) (d1c f64)
                  (d8a f64) (d8b f64) (d8c f64)
                  (d32a f64) (d32b f64) (d32c f64)
                  (p128a f64) (p128b f64) (p128c f64)
                  (p512a f64) (p512b f64) (p512c f64)
-                 (steps i64) (warmup i64)) -> str
+                 (steps i64) (warmup i64) (nccl-ver str)) -> str
   (cat "{"
     (json-cell "decode_bf16_B1_S512" "ms_per_step" d1a d1b d1c 1) ","
     (json-cell "decode_bf16_B8_S512" "ms_per_step" d8a d8b d8c 8) ","
     (json-cell "decode_bf16_B32_S512" "ms_per_step" d32a d32b d32c 32) ","
     (json-cell "prefill_bf16_S128" "ttft_ms" p128a p128b p128c 128) ","
     (json-cell "prefill_bf16_S512" "ttft_ms" p512a p512b p512c 512)
-    ",\"steps\":" (str steps) ",\"warmup\":" (str warmup) "}"))
+    ",\"steps\":" (str steps) ",\"warmup\":" (str warmup)
+    ",\"nccl_version\":\"" nccl-ver "\""
+    ",\"nccl_shm_disable\":0"
+    ",\"alien_ml_dist_oneshot_bytes\":1048576"
+    ",\"alien_ml_dist_hostred_bytes\":1048576}"))
 
 ;; ---------------------------------------------------------------------------
 ;; Worker (one GPU rank)
@@ -575,7 +602,10 @@
          (_fa (must "fa" (rt/rt-rpc sess "FLASH_ATTN_PREPARE")))
          (_di (must "dist" (rt/rt-dist-init sess 0 rank w "nccl"
                 "127.0.0.1" port "70b_tp8" 120000)))
+         (nccl-ver (detect-nccl-ver! sess))
          (_dg (must "dist-graph" (rt/rt-rpc sess "DIST_GRAPH_ENABLE 0 1")))
+         (_dh (must "dist-hostred" (rt/rt-rpc sess "DIST_HOSTRED 0 1048576")))
+         (_fi (must "fast-ipc" (cg/cg-enable-fast-ipc! sess)))
          (probe-h (must "probe" (rt/rt-fill sess "bf16" 64 1.0)))
          (_par (must "probe-ar" (rt/rt-dist-allreduce-into sess 0 999
                 "sum" probe-h probe-h)))
@@ -616,7 +646,7 @@
           (if (fx> (len out-json) 0)
             (sh/write-atomic out-json
               (emit-json d1a d1b d1c d8a d8b d8c d32a d32b d32c
-                p128a p128b p128c p512a p512b p512c steps warmup) 420)
+                p128a p128b p128c p512a p512b p512c steps warmup nccl-ver) 420)
             nil))
         nil))
     (free-model! sess m)
@@ -633,14 +663,17 @@
 ;; Coordinator
 ;; ---------------------------------------------------------------------------
 
-;; Spawns W worker processes.
+;; Spawns W worker processes with programmatic NCCL_SHM_DISABLE=0 and collective thresholds.
 (def- spawn-workers! ((self str) (rt-bin str) (w i64) (port str)
                       (steps str) (warmup str) (out-json str)
                       (r i64) (acc (list i64))) -> (list i64) (!exec)
   (if (fx>= r w) (reverse acc)
     (spawn-workers! self rt-bin w port steps warmup out-json
       (fx+ r 1)
-      (cons (proc-spawn (list self "--call" "xa-cli-main" "--"
+      (cons (proc-spawn (list "/usr/bin/env" "NCCL_SHM_DISABLE=0"
+                              "ALIEN_ML_DIST_ONESHOT_BYTES=1048576"
+                              "ALIEN_ML_DIST_HOSTRED_BYTES=1048576"
+                              self "--call" "xa-cli-main" "--"
                               "--role" "worker" "--rt" rt-bin
                               "--rank" (str r) "--world" (str w)
                               "--port" port "--steps" steps

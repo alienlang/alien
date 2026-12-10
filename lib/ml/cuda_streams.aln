@@ -15,6 +15,7 @@
           event-sync! event-elapsed-ms! event-free!
           nccl-allreduce-async! nccl-allgather-async! nccl-reducescatter-async!
           nccl-broadcast-async! nccl-comm-sync!
+          shm-dma-ag-async! shm-dma-rs-async! shm-dma-sync!
           ddp-bucket-allreduce-async! ddp-bucket-allreduce-out-async!)
 
   (def- next-id () -> i64 !io
@@ -201,9 +202,25 @@
     (rpc! sess (string-join (list "NCCL_BROADCAST_ASYNC" (str pg-id) (str in-h) (str out-h)
                                   (str root) (str wait-eid) (str done-eid)) " ")))
 
-  ;; Synchronizes the dedicated NCCL comm stream.
+  ;; Synchronizes the dedicated NCCL comm stream (and any active SHM DMA channels).
   (def nccl-comm-sync! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
     (rpc! sess "NCCL_COMM_SYNC"))
+
+  ;; Launches non-blocking pipelined Host-SHM DMA AllGather (automatic NCCL fallback).
+  (def shm-dma-ag-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
+                          (wait-eid i64) (done-eid i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "SHM_DMA_AG_ASYNC" (str pg-id) (str in-h) (str out-h)
+                                  (str wait-eid) (str done-eid)) " ")))
+
+  ;; Launches non-blocking 7/8-remote Host-SHM DMA ReduceScatter-Avg (automatic NCCL fallback).
+  (def shm-dma-rs-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
+                          (wait-eid i64) (done-eid i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "SHM_DMA_RS_ASYNC" (str pg-id) (str in-h) (str out-h)
+                                  (str wait-eid) (str done-eid)) " ")))
+
+  ;; Synchronizes a group's Host-SHM DMA streams and worker threads.
+  (def shm-dma-sync! ((sess rt/RtSession) (pg-id i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "SHM_DMA_SYNC " (str pg-id))))
 
   ;; Fused in-place bucketed DDP AllReduce: waits on wait-eid, packs all handles via fused PTX
   ;; into a single contiguous staging buffer, launches 1 ncclAllReduce on comm_stream, unpacks

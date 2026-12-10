@@ -1,16 +1,20 @@
 {
   "meta": {
     "benchmark": "8-GPU End-to-End Multi-GPU LLM Pre-Training (BF16 FSDP8 ZeRO-2 no-reshard)",
-    "gpu": "NVIDIA A100-SXM4-40GB",
+    "gpu": "NVIDIA A100-40GB",
     "gpu_count": 8,
-    "nccl_version": "2.28.9",
+    "nccl_version": "2.32.7",
+    "alien_nccl_version": "2.32.7",
+    "pytorch_nccl_version": "2.32.7",
+    "pytorch_nccl_compile_version": "2.27.3",
+    "nccl_shm_disable": 0,
     "script_sha256": {
-      "aln": "630dc832f670984291e24088acc0d38d84efeed287b02c45965d4673d6a0e5fe",
-      "py": "4f547ad2be95f4010569fc0c972e0d4346ca967839d5ebb9a55b722c0531d019"
+      "aln": "10080b6eacf76a8818bc314bb7e1dde876da194b15fef7eb5db197137778c81c",
+      "py": "12603f2bfad46809131d20fe1c438bcefc3697a6e84116a7cd48dff3ce2922a1"
     },
     "frameworks": {
-      "alien_ml": "Alien-ML (FlashAttn-2 BF16 BSHD, FSDP8 ZeRO-2 no-reshard, NCCL overlap, sharded FP32 AdamW)",
-      "pytorch": "PyTorch (FSDP2 reshard_after_forward=False, torch.compile, SDPA FA enable_gqa, reduce_dtype=bf16, fused FP32 AdamW, NCCL 2.28.9)"
+      "alien_ml": "Alien-ML (FlashAttn-2 BF16 BSHD, FSDP8 ZeRO-2 no-reshard, full-duplex Host-SHM DMA AG/RS + AVX-512 with NCCL 2.32.7 fallback, step-pipelined sharded FP32 AdamW)",
+      "pytorch": "PyTorch (FSDP2 reshard_after_forward=False, torch.compile, SDPA FA enable_gqa, reduce_dtype=bf16, fused FP32 AdamW, NCCL 2.32.7)"
     }
   },
   "results": {
@@ -27,27 +31,27 @@
         "sq": 512
       },
       "alien_ml": {
-        "reported": 794.79,
-        "tok_s": 20614.3,
-        "tflops_per_gpu": 15.04,
+        "reported": 571.1,
+        "tok_s": 28688.5,
+        "tflops_per_gpu": 20.94,
         "reps_ms": [
-          794.79,
-          803.23,
-          788.63
+          562.25,
+          571.1,
+          576.84
         ],
-        "nccl_version": "2.28.9",
-        "speedup_vs_pt": 1.07
+        "nccl_version": "2.32.7",
+        "speedup_vs_pt": 1.41
       },
       "pytorch": {
-        "reported": 852.6,
-        "tok_s": 19216.5,
-        "tflops_per_gpu": 14.02,
+        "reported": 802.41,
+        "tok_s": 20418.5,
+        "tflops_per_gpu": 14.9,
         "reps_ms": [
-          847.82,
-          881.78,
-          852.6
+          802.41,
+          816.45,
+          793.32
         ],
-        "nccl_version": "2.28.9"
+        "nccl_version": "2.32.7"
       }
     },
     "llama3_1b_s1024_fsdp8": {
@@ -63,27 +67,27 @@
         "sq": 1024
       },
       "alien_ml": {
-        "reported": 796.14,
-        "tok_s": 20579.3,
-        "tflops_per_gpu": 15.02,
+        "reported": 571.95,
+        "tok_s": 28645.9,
+        "tflops_per_gpu": 20.91,
         "reps_ms": [
-          791.73,
-          802.94,
-          796.14
+          571.25,
+          574.37,
+          571.95
         ],
-        "nccl_version": "2.28.9",
-        "speedup_vs_pt": 1.1
+        "nccl_version": "2.32.7",
+        "speedup_vs_pt": 1.42
       },
       "pytorch": {
-        "reported": 879.61,
-        "tok_s": 18626.4,
-        "tflops_per_gpu": 13.59,
+        "reported": 813.34,
+        "tok_s": 20144.1,
+        "tflops_per_gpu": 14.7,
         "reps_ms": [
-          879.61,
-          880.23,
-          833.2
+          813.34,
+          818.54,
+          781.55
         ],
-        "nccl_version": "2.28.9"
+        "nccl_version": "2.32.7"
       }
     },
     "llama3_3b_s512_fsdp8": {
@@ -99,27 +103,27 @@
         "sq": 512
       },
       "alien_ml": {
-        "reported": 2284.79,
-        "tok_s": 7170.9,
-        "tflops_per_gpu": 15.16,
+        "reported": 1567.64,
+        "tok_s": 10451.4,
+        "tflops_per_gpu": 22.09,
         "reps_ms": [
-          2284.79,
-          2321.97,
-          2279.74
+          1571.92,
+          1567.64,
+          1559.61
         ],
-        "nccl_version": "2.28.9",
-        "speedup_vs_pt": 1.09
+        "nccl_version": "2.32.7",
+        "speedup_vs_pt": 1.5
       },
       "pytorch": {
-        "reported": 2481.54,
-        "tok_s": 6602.4,
-        "tflops_per_gpu": 13.96,
+        "reported": 2352.27,
+        "tok_s": 6965.2,
+        "tflops_per_gpu": 14.72,
         "reps_ms": [
-          2481.54,
-          2526.76,
-          2436.53
+          2352.27,
+          2390.64,
+          2317.06
         ],
-        "nccl_version": "2.28.9"
+        "nccl_version": "2.32.7"
       }
     },
     "llama3_3b_s1024_fsdp8": {
@@ -135,27 +139,27 @@
         "sq": 1024
       },
       "alien_ml": {
-        "reported": 2291.97,
-        "tok_s": 7148.4,
-        "tflops_per_gpu": 15.11,
+        "reported": 1568.11,
+        "tok_s": 10448.2,
+        "tflops_per_gpu": 22.09,
         "reps_ms": [
-          2291.97,
-          2321.42,
-          2282.5
+          1571.98,
+          1568.11,
+          1565.05
         ],
-        "nccl_version": "2.28.9",
-        "speedup_vs_pt": 1.04
+        "nccl_version": "2.32.7",
+        "speedup_vs_pt": 1.45
       },
       "pytorch": {
-        "reported": 2380.39,
-        "tok_s": 6882.9,
-        "tflops_per_gpu": 14.55,
+        "reported": 2266.33,
+        "tok_s": 7229.3,
+        "tflops_per_gpu": 15.28,
         "reps_ms": [
-          2361.43,
-          2380.39,
-          2439.27
+          2266.33,
+          2237.13,
+          2340.35
         ],
-        "nccl_version": "2.28.9"
+        "nccl_version": "2.32.7"
       }
     },
     "llama3_8b_16l_s512_fsdp8": {
@@ -171,27 +175,27 @@
         "sq": 512
       },
       "alien_ml": {
-        "reported": 2808.06,
-        "tok_s": 2917.3,
-        "tflops_per_gpu": 7.64,
+        "reported": 1883.57,
+        "tok_s": 4349.2,
+        "tflops_per_gpu": 11.38,
         "reps_ms": [
-          2812.83,
-          2808.06,
-          2796.04
+          1900.79,
+          1881.86,
+          1883.57
         ],
-        "nccl_version": "2.28.9",
-        "speedup_vs_pt": 1.08
+        "nccl_version": "2.32.7",
+        "speedup_vs_pt": 1.5
       },
       "pytorch": {
-        "reported": 3044.0,
-        "tok_s": 2691.2,
-        "tflops_per_gpu": 7.04,
+        "reported": 2822.13,
+        "tok_s": 2902.8,
+        "tflops_per_gpu": 7.6,
         "reps_ms": [
-          3143.19,
-          3044.0,
-          2997.56
+          2914.5,
+          2746.53,
+          2822.13
         ],
-        "nccl_version": "2.28.9"
+        "nccl_version": "2.32.7"
       }
     },
     "llama3_8b_16l_s1024_fsdp8": {
@@ -207,33 +211,33 @@
         "sq": 1024
       },
       "alien_ml": {
-        "reported": 2803.84,
-        "tok_s": 2921.7,
-        "tflops_per_gpu": 7.65,
+        "reported": 1903.41,
+        "tok_s": 4303.9,
+        "tflops_per_gpu": 11.26,
         "reps_ms": [
-          2846.99,
-          2803.84,
-          2800.11
+          1901.79,
+          1903.5,
+          1903.41
         ],
-        "nccl_version": "2.28.9",
-        "speedup_vs_pt": 1.08
+        "nccl_version": "2.32.7",
+        "speedup_vs_pt": 1.48
       },
       "pytorch": {
-        "reported": 3020.39,
-        "tok_s": 2712.2,
-        "tflops_per_gpu": 7.1,
+        "reported": 2820.99,
+        "tok_s": 2903.9,
+        "tflops_per_gpu": 7.6,
         "reps_ms": [
-          3033.07,
-          2958.43,
-          3020.39
+          2902.52,
+          2806.38,
+          2820.99
         ],
-        "nccl_version": "2.28.9"
+        "nccl_version": "2.32.7"
       }
     }
   },
   "summary": {
     "alien_ml_wins_vs_pt": 6,
     "total_cells_vs_pt": 6,
-    "avg_speedup_vs_pt": 1.08
+    "avg_speedup_vs_pt": 1.46
   }
 }
