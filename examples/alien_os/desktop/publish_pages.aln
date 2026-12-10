@@ -18,7 +18,7 @@
 
 ;; Ordered list of every required deployed asset in a zero-server AlienOS Desktop Pages bundle.
 (def- required-files () -> (list str)
-  (list "index.html" "desktop.css" "desktop_host.mjs" "desktop_wm_input.mjs"
+  (list "index.html" "desktop.css" "alien-os-icon-dark.svg" "desktop_host.mjs" "desktop_wm_input.mjs"
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"
@@ -27,9 +27,9 @@
         "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm"
         "desktop_manifest.json" "manifest.json"))
 
-;; Ordered list of the 12 static web assets pinned in desktop_manifest.json.
+;; Ordered list of the 13 static web assets pinned in desktop_manifest.json.
 (def- required-web-assets () -> (list str)
-  (list "index.html" "desktop.css" "desktop_host.mjs" "desktop_wm_input.mjs"
+  (list "index.html" "desktop.css" "alien-os-icon-dark.svg" "desktop_host.mjs" "desktop_wm_input.mjs"
         "desktop_media_bridge.mjs" "desktop_core.mjs" "desktop_fs_bridge.mjs"
         "web_fs_persist.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"))
