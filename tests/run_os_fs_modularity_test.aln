@@ -856,6 +856,63 @@
                  (audit-profile root "T3-HW(desktop-hw)" (append t3h-base (car t3h-opt)) (forbidden-t3) nil
                                 (list "os_vfs" "os_ui_access") (fx+ (cdr t3h-opt) 1))))))))))
 
+;; Section 6.1 forbidden set for the T2-Sync sans-I/O sync subprofile (direct OR transitive).
+(def- forbidden-t2-sync () -> (list str)
+  (list "os_sys" "crypto*" "os_fs_desktop" "os_fs_crypto*" "os_fs_compat" "os_access_cert" "os_ui*" "os_display*" "os_consent" "os_media"
+        "os_net_flow*" "os_net_tls_host" "os_net_host_loop" "os_net_native_loop" "os_net_wasm*" "os_net_mock" "os_net_dns" "os_net_http1" "posix*" "libc*"))
+
+;; Section 6.1 forbidden set for the T3-HW-Sync desktop+sync composition subprofile.
+(def- forbidden-t3-hw-sync () -> (list str)
+  (list "crypto*" "os_fs_compat" "os_access_cert" "os_net_flow*" "os_net_wasm*" "os_net_mock" "os_net_dns" "os_net_http1" "posix*" "libc*"))
+
+;; Section 6.1 forbidden set for the T3-Wasm-Desktop deployment root (examples/alien_os/desktop/desktop_wasm.aln).
+(def- forbidden-t3-wasm-desktop () -> (list str)
+  (list "os_access_cert" "os_fs_crypto*" "os_fs_sync" "os_fs_net_sync" "os_net_*" "posix*" "libc*"))
+
+;; Source text of a fixture root importing every module in mods (one import per line).
+(def- import-src ((mods (list str)) (acc str)) -> str
+  (if (null mods) acc (import-src (cdr mods) (cat acc "(import " (car mods) ")\n"))))
+
+;; Audit the Section 6.1 Desktop FS / AOSYNC1 roots: T3-Wasm-Desktop (the full desktop_wasm.aln deployment root), T2-Sync and
+;; T3-HW-Sync (fixture-only composition roots with their exact exclusions), the full T2 / T3-HW module-union compatibility probes,
+;; and one negative forbidden-import fixture per root; absent roots are skipped.
+(def- audit-desktop-sync-profiles ((root str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((dw (sh/path-join root "examples/alien_os/desktop/desktop_wasm.aln"))
+         (rd (probe-optional-root (sh/path-join root "lib/os_fs_desktop.aln")))
+         (rn (probe-optional-root (sh/path-join root "lib/os_fs_net_sync.aln")))
+         (have (and (res/ok-p rd) (res/ok-val rd) (res/ok-p rn) (res/ok-val rn))))
+    (cond
+      ((or (res/err-p rd) (res/err-p rn)) (progn (print-err "[FAIL] os_fs_modularity: Desktop FS / sync optional root invalid") nil))
+      ((not have) (progn (print "[SKIP] T3-Wasm-Desktop / T2-Sync / T3-HW-Sync: lib/os_fs_desktop.aln or lib/os_fs_net_sync.aln not present") t))
+      (t
+       (sh/with-temp-dir "alien-modularity-ds"
+         (lambda ((tmp str)) -> bool
+           (let* ((p-t2s (sh/path-join tmp "t2_sync_root.aln")) (p-t3s (sh/path-join tmp "t3_hw_sync_root.aln"))
+                  (p-t2u (sh/path-join tmp "t2_union_root.aln")) (p-t3u (sh/path-join tmp "t3_hw_union_root.aln"))
+                  (n-dw (sh/path-join tmp "neg_desktop_sync.aln")) (n-t2 (sh/path-join tmp "neg_t2_sync_flow.aln")) (n-t3 (sh/path-join tmp "neg_t3_sync_compat.aln"))
+                  (w-ok (and (sh/write-atomic p-t2s (import-src (list "os_fs_net_sync") "") 420)
+                             (sh/write-atomic p-t3s (import-src (list "os_fs_desktop" "os_fs_net_sync") "") 420)
+                             (sh/write-atomic p-t2u (import-src (append (required-t2) (list "os_fs_net_sync")) "") 420)
+                             (sh/write-atomic p-t3u (import-src (append (required-t3-hw) (list "os_fs_desktop" "os_fs_net_sync")) "") 420)
+                             (sh/write-atomic n-dw (import-src (list "os_fs_desktop" "os_fs_net_sync") "") 420)
+                             (sh/write-atomic n-t2 (import-src (list "os_fs_net_sync" "os_net_flow") "") 420)
+                             (sh/write-atomic n-t3 (import-src (list "os_fs_desktop" "os_fs_net_sync" "os_fs_compat") "") 420)))
+                  (ok (chk w-ok "failed writing Desktop FS / sync fixture roots" t))
+                  (ok (and ok (at (audit-profile root "T3-Wasm-Desktop(desktop_wasm.aln)" (list dw) (forbidden-t3-wasm-desktop) nil
+                                                 (list "os_fs_desktop" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core" "os_fs_query") 0) 0)))
+                  (ok (and ok (at (audit-profile root "T2-Sync(os_fs_net_sync)" (list p-t2s) (forbidden-t2-sync) nil
+                                                 (list "os_fs_net_sync" "os_fs_store" "os_fs_core" "os_fs_sync" "os_net_core_pipe") 0) 0)))
+                  (ok (and ok (at (audit-profile root "T3-HW-Sync(os_fs_desktop+os_fs_net_sync)" (list p-t3s) (forbidden-t3-hw-sync) nil
+                                                 (list "os_fs_desktop" "os_fs_net_sync" "os_fs_sync" "os_net_core_pipe") 0) 0)))
+                  (ok (and ok (at (audit-profile root "T2-full-union(+os_fs_net_sync)" (list p-t2u) (forbidden-t2) nil (append (required-t2) (list "os_fs_net_sync")) 0) 0)))
+                  (ok (and ok (at (audit-profile root "T3-HW-full-union(+os_fs_desktop+os_fs_net_sync)" (list p-t3u) (forbidden-t3) nil
+                                                 (append (required-t3-hw) (list "os_fs_desktop" "os_fs_net_sync")) 0) 0)))
+                  (ok (probe-expect-violation root n-dw (forbidden-t3-wasm-desktop) "os_fs_net_sync" "T3-Wasm-Desktop+os_fs_net_sync" ok))
+                  (ok (probe-expect-violation root n-t2 (forbidden-t2-sync) "os_net_flow" "T2-Sync+os_net_flow" ok))
+                  (ok (probe-expect-violation root n-t3 (forbidden-t3-hw-sync) "os_fs_compat" "T3-HW-Sync+os_fs_compat" ok)))
+             (if ok (print "[PASS] Desktop FS / AOSYNC1 roots: T3-Wasm-Desktop, T2-Sync, T3-HW-Sync, T2/T3-HW full unions, 3 negative fixtures") nil)
+             ok)))))))
+
 ;; Scan a `(module <mn> ...)` body strictly, validating EVERY `(import ...)` form and rejecting nested `(module ...)`.
 (def- scan-s21-mod-body ((body (list any)) (mn str) (acc (list str))) -> (res/Result (list str) str)
   (if (null body)
@@ -981,7 +1038,7 @@
         (t (audit-opt-mod-bounds-loop alien-bin root (cdr specs) ok checked quiet))))))
 
 ;; Audit Section 2.1 direct-import boundaries, hard LOC caps, AND compiler `--check-only` validity across
-;; ALL 8 landed core/cert modules PLUS all 5 opt-in extension modules whenever present on disk.
+;; ALL 8 landed core/cert modules PLUS all 7 opt-in extension modules (incl. desktop FS & AOSYNC1 sync) whenever present.
 (def- audit-per-module-boundaries-core ((alien-bin str) (root str) (quiet bool)) -> bool (!io !fs-ro !exec !try)
   (let* ((req-specs (list (vec "os_access" (list "result" "os_sys") 1400)
                           (vec "os_access_profiles" (list "result" "os_sys" "os_access") 600)
@@ -995,7 +1052,10 @@
                           (vec "os_fs_sync" (list "result" "str" "ct" "os_access" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core") 1400)
                           (vec "os_fs_crypto_aosk" (list "result" "str" "crypto_safe" "os_access" "os_fs_wire" "os_fs_log" "os_fs_store") 2000)
                           (vec "os_fs_crypto" (list "result" "str" "crypto_safe" "os_access" "os_access_profiles" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core" "os_fs_crypto_aosk") 2000)
-                          (vec "os_fs_compat" (list "result" "str" "os_sys" "os_access" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core") 400)))
+                          (vec "os_fs_compat" (list "result" "str" "os_sys" "os_access" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core") 400)
+                          (vec "os_fs_desktop" (list "result" "str" "os_sys" "os_access" "os_access_profiles" "os_fs_wire" "os_fs_log" "os_fs_store" "os_fs_core" "os_fs_query") 1000)
+                          (vec "os_fs_net_sync" (list "result" "str" "ct" "os_access" "os_fs_wire" "os_fs_store" "os_fs_core" "os_fs_sync"
+                                                      "os_net_abi" "os_net_access" "os_net_core_state" "os_net_core" "os_net_core_pipe") 900)))
          (ok1 (audit-mod-bounds-loop alien-bin root req-specs t quiet))
          (ro (audit-opt-mod-bounds-loop alien-bin root opt-specs ok1 0 quiet))
          (tot (fx+ (len req-specs) (cdr ro))))
@@ -1009,7 +1069,7 @@
   (audit-per-module-boundaries-core (sh/path-join root "build/alien") root nil))
 
 ;; 1. Verify transitive import closures across all 6 profiles using distinct real deployable roots.
-(def- test-six-profile-closures ((root str)) -> (vec any) (!io !fs-ro !exec !try)
+(def- test-six-profile-closures ((root str)) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((t0-p (sh/path-join root "examples/alien_os/embedded/embedded_min.aln"))
          (t1-p (sh/path-join root "examples/alien_os/embedded/embedded_io.aln"))
          (enc-p (sh/path-join root "examples/alien_os/embedded/embedded_io_enc.aln"))
@@ -1038,8 +1098,9 @@
          (r2 (audit-t2-profile root))
          (r3w (audit-t3-wasm-profile root))
          (r3h (audit-t3-hw-profile root))
+         (ok-ds (audit-desktop-sync-profiles root))
          (ok-pm (audit-per-module-boundaries root))
-         (ok (and ok-pm (at r0 0) (at r1 0) (at r-enc 0) (at r2 0) (at r3w 0) (at r3h 0)))
+         (ok (and ok-pm ok-ds (at r0 0) (at r1 0) (at r-enc 0) (at r2 0) (at r3w 0) (at r3h 0)))
          (passed (fx+ (fx+ (at r0 1) (at r1 1))
                       (fx+ (fx+ (at r-enc 1) (at r2 1)) (fx+ (at r3w 1) (at r3h 1)))))
          (partial (fx+ (fx+ (at r0 2) (at r1 2))
@@ -2027,12 +2088,17 @@
         (vec all-ok (or (not all-ok) mode-chg (at p1 1) (at p2 1) (at p3 1))
              (or (at p1 2) (at p2 2) (at p3 2)))))))))
 
-;; True iff `tgt` is a whitelisted AlienFS target, including the hardware conformance runner.
+;; True iff `tgt` is a whitelisted AlienFS target, including the hardware conformance and Desktop FS / AOSYNC1 sync gates.
 (def- mk-alienfs-target-p ((tgt str)) -> bool ()
   (or (equal tgt "test-alienfs") (equal tgt "test-alienfs-hw-storage") (equal tgt "test-alienfs-hw-storage-release")
       (equal tgt "test-alienfs-modularity")
       (equal tgt "test-alienfs-extensions") (equal tgt "verify-alienfs")
-      (equal tgt "bench-alienfs")))
+      (equal tgt "bench-alienfs") (equal tgt "test-alienfs-desktop-sync")
+      (equal tgt "test-os-desktop-browser") (equal tgt "test-alienfs-desktop-browser")))
+
+;; Exact standalone (non-continued) recipe line wiring the Track 3 desktop sync runner into `test-os-desktop` (design Section 7.1 item 2).
+(def- mk-desktop-sync-wiring-line () -> str ()
+  "\tbuild/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln")
 
 ;; Extract target name before the first `:` on a non-indented Makefile rule line (or `""` if not a rule).
 (def- mk-rule-target ((ln str)) -> str ()
@@ -2358,6 +2424,9 @@
                 (if keep-af acc (cons (cat cur-tgt "->" ln) acc)))
               (mk-project-lines-loop (cdr lines) cur-tgt nil nil seen-goal 0 after-af keep-af
                 (cons (cat cur-tgt "->" (mk-project-wiring-line ln t keep-af)) acc))))
+           ;; The single Section 7.1 Track 3 runner line inside `test-os-desktop` is AlienFS wiring (exact text only).
+           ((and (equal cur-tgt "test-os-desktop") (equal ln (mk-desktop-sync-wiring-line)))
+            (mk-project-lines-loop (cdr lines) cur-tgt nil ec seen-goal 0 after-af keep-af (if keep-af (cons ln acc) acc)))
            (t (mk-project-lines-loop (cdr lines) cur-tgt nil ec seen-goal 0 after-af keep-af
                 (if keep-af acc (cons (cat cur-tgt "->" ln) acc))))))
         ((equal tr "")
