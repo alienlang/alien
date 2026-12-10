@@ -22,7 +22,8 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
 - **Zero-Dependency Web Host (`ext/game/web/`):**
   - `alien_game_host.mjs` (`~11.8 KiB` gzip-9): Zero-import Wasm verifier, leak-free `SlabRegistry`, unified `AlienCompositeRenderer` (WebGL2 HDR Bloom + Canvas2D HUD + Ghost overlay), boot tick-0 & 60-tick checkpoints, bounded Fresh-Instance Recovery, 120-tick hot-reload probation with rollback, zero-server `?agmp=` / `?replay=` URL sharing, and opt-in replay ring log.
   - `game_render_gl.mjs` (`~8.7 KiB` gzip-9): Unified WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF `AGDL v1` renderer supporting world-theme aurora backdrops (`op=12`), barycentric-rimmed 3D/2D triangles (`op=5`), additive neon glow (`flags & 1`), separable 2-pass Gaussian HDR bloom, and automatic Canvas2D fallback.
-  - `game_audio.mjs` + `adsp_game_sfx.unshared.wasm` (`4.2 KiB` gzip-9, 0 imports): Lazy-loaded 64-voice polyphonic SVF+ADSR synthesizer emitted directly from `lib/audio_rt/kernels_w2.aln` (`audio_rt.emit_wasm` + `audio_rt.wasm_audit`), with `commit_seq`-keyed deduplication and headless fallback.
+  - `game_audio.mjs` + `game_audio_worklet.mjs` + `adsp_game_sfx.unshared.wasm` (`4.2 KiB` gzip-9, 0 imports): Off-thread `AudioWorklet` 64-voice polyphonic SVF+ADSR synthesizer emitted directly from `lib/audio_rt/kernels_w2.aln` (`audio_rt.emit_wasm` + `audio_rt.wasm_audit`), with reactive synthwave arpeggiation synced to `active_mutator_gen`, `commit_seq`-keyed deduplication, and headless fallback.
+  - `game_rollback_net.mjs` + `rollback_lab.html` (`/games/rollback-lab/`): Playable dual-peer 16-tick rollback netcode lab with simulated latency/packet-loss sliders, bit-exact `AGST v1` convergence hashing, and zero-server WebRTC DataChannel P2P pairing.
   - `game_store.mjs`: Lazy `db_mobile`-aligned high-score store probing OPFS + WebLocks + Wasm tail calls, falling back cleanly to `localStorage` and in-memory storage on missing APIs or quota errors.
   - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`44.4 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
 
@@ -103,7 +104,7 @@ Run the full AlienGames pure unit test suite, site builder, and headless Wasm32 
 make test-game
 ```
 
-Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 6 pure leaf modules in `lib/game/` and verifies all 40 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
+Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 7 pure leaf modules in `lib/game/` and verifies all 50 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
 
 ```bash
 make verify-game
@@ -124,13 +125,14 @@ node bench/games/run_all_benchmarks.mjs
 
 ## Formal Verification (`make verify-game`)
 
-Six pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
+Seven pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
 
 - **Fixed-Timestep Accumulator (`G-P1`):** Proves sub-step clamping (`0 <= steps <= max_sub`), accumulator remainder bounds (`0 <= next_accum < fixed_dt`), `alpha_q16` bounds (`[0, 65535]`), and zero 61-bit fixnum overflow.
 - **Wire-Protocol Frame Safety (`G-P2`):** Proves `AGIN v1`, `AGDL v1`, and `AGST v1` header/alignment/record-length bounds and padding invariants.
 - **Live Mutator Fuel & Parameter Bounds (`G-P3`):** Proves weighted fuel metering terminates cleanly at `AG_ERR_FUEL` (`-10`) without signed `i32` wraparound and enforces closed canonical parameter ranges.
 - **Snapshot Commit Gating (`G-P4`):** Proves `agst-commit-allowed?` authorizes state commits if and only if both envelope validation and game-body validation return `0`.
 - **Deterministic Rollback & Ghost Replay Safety (`G-P5`):** Proves the 16-tick ring-buffer window is bijective with zero slot collisions, rollback targets never rewind past `confirmed_tick` or exceed 16 ticks, `confirmed_tick` advances monotonically, zero-misprediction incurs zero resimulation ticks, and `?replay=` ghost cursors stay strictly bounded.
+- **3D Projection, Near-Plane & Triangle Budget Safety (`G-P6`):** Proves strictly positive perspective depth denominators (`z_mm >= 500`), focal-length & screen-coordinate clamping bounds, painter's-algorithm depth ordering, bounded AGDL triangle budgets (`<= 1024`), and fog/Lambert shading channel clamping.
 
 ## Writing a New Game
 

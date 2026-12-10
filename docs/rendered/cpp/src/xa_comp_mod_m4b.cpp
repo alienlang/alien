@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 217 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 218 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -518,6 +518,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
+[[nodiscard]] AlVal xa_qs_fix_ir(auto a0);
 [[nodiscard]] AlVal xa_air_m4b_init_program_core(auto qmod0, auto rquos, auto top_fn, auto sst, auto pre_ir);
 [[nodiscard]] AlVal xa_air_m4b_export_p(auto cmod, auto nm);
 [[nodiscard]] AlVal xa_air_m4b_inline_private(auto names, auto locals, auto exports, auto acc);
@@ -858,7 +859,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`.
-// local
 [[nodiscard]] AlVal xa_qs_qid_set(auto sq, auto m) {
   if (al_is_null(sq)) {
     return m;
@@ -1064,7 +1064,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     pop(int64_t{3}),
     pop(int64_t{0}),
     ascii(popfq),
-    ret(),
+    ret()
+  );
+  return xa_qs_fix_ir(a0);
+}
+
+/// Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` and return the combined forward IR list.
+/// Unpacks `xqp_all` into `.bss` `xa_qs_cells` and populates `xa_qs_roots` without touching `rsp`/`rbp`/XMM.
+[[nodiscard]] AlVal xa_qs_fix_ir(auto a0) {
+  const auto a1 = xa_asm(
+    a0,
     label("xa_qs_fix"),
     lea_rip(int64_t{6}, "xa_qs_cells"),
     mov_rr(int64_t{2}, int64_t{6}),
@@ -1077,14 +1086,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     jcc("e", ".Lxa_qs_roots"),
     mov_mr(int64_t{2}, int64_t{0}, int64_t{11})
   );
-  const auto a1 = xa_qs_fix_field_ir(
+  const auto a2 = xa_qs_fix_field_ir(
     int64_t{4},
     int64_t{16},
     "d",
-    xa_qs_fix_field_ir(int64_t{0}, int64_t{8}, "a", a0)
+    xa_qs_fix_field_ir(int64_t{0}, int64_t{8}, "a", a1)
   );
   return al_reverse(xa_asm(
-    a1,
+    a2,
     add_ri(int64_t{7}, int64_t{8}),
     add_ri(int64_t{2}, int64_t{24}),
     sub_ri(int64_t{1}, int64_t{1}),
