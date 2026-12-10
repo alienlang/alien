@@ -1105,6 +1105,45 @@
             "ALL_TESTS_PASSED" t1)
           t1))))))
 
+;; Build one strict pure suite for wasm32-wasip1 at -O1 and -O2 and run both under Node WASI when available.
+(def run-pure-wasm32 (repo-dir alien tmp-dir name file tally) (!io !fs !exec)
+  (if (pkg-fast-p) tally
+    (let ((node (sh/sys-which "node")))
+      (if (null node)
+        (progn
+          (print (cat "[SKIP] " name " wasm32 -O1/-O2: node not found"))
+          tally)
+        (let* ((src (read-file (sh/path-join repo-dir file)))
+               (wrap (cat (s/replace-all src "(def main () -> str" "(def wasm-test-main () -> str")
+                          "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))
+               (wsrc (sh/path-join tmp-dir (cat name "_wasi.aln")))
+               (runner (sh/path-join tmp-dir "run_wasi.cjs"))
+               (w1 (sh/path-join tmp-dir (cat name "_w1.wasm")))
+               (w2 (sh/path-join tmp-dir (cat name "_w2.wasm")))
+               (_w1 (write-file wsrc wrap))
+               (_w2 (write-file runner
+                      (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
+                           "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                           "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                           ".then(({instance})=>{process.exitCode=w.start(instance)||0;})"
+                           ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n")))
+               (t1 (run-marker-check repo-dir (cat name " build wasm32 -O1")
+                     (list alien "-O1" "--target" "wasm32-wasip1" "--strict-types" "--caps" "io"
+                           "--lib-dir" "lib" "--file" wsrc "--out-obj" w1)
+                     nil nil tally))
+               (t2 (if (sh/file-p w1)
+                     (run-marker-check repo-dir (cat name " wasm32 -O1 (node wasi)") (list node runner w1)
+                       nil "ALL_TESTS_PASSED" t1)
+                     t1))
+               (t3 (run-marker-check repo-dir (cat name " build wasm32 -O2")
+                     (list alien "-O2" "--target" "wasm32-wasip1" "--strict-types" "--caps" "io"
+                           "--lib-dir" "lib" "--file" wsrc "--out-obj" w2)
+                     nil nil t2)))
+          (if (sh/file-p w2)
+            (run-marker-check repo-dir (cat name " wasm32 -O2 (node wasi)") (list node runner w2)
+              nil "ALL_TESTS_PASSED" t3)
+            t3))))))
+
 ;; Runs each case function of fns under qemu-aarch64 against one strict pure aarch64-linux -O2 build of file, requiring
 ;; marker ([SKIP] without qemu-aarch64).
 (def run-a64-cases (repo-dir alien tmp-dir name file fns marker tally) (!io !fs-ro !exec)
@@ -1970,8 +2009,8 @@
     (run-modes repo-dir alien "glob_redos --strict-types --caps io" "tests/glob_redos_test.aln"
       (list "--strict-types" "--caps" "io") "GLOB_REDOS_OK" (list 'o1 'o2))))
 
-;; Section cbor: strict zero-capability parity, AArch64 conformance, and native scale and resource checks.
-(def run-cbor ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Section cbor: strict zero-capability parity, AArch64 and Wasm32 conformance, and native scale and resource checks.
+(def run-cbor ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "cbor compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/cbor.aln"
@@ -1980,13 +2019,14 @@
     (run-modes repo-dir alien "cbor --strict-types --caps none" "tests/cbor_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "cbor" "tests/cbor_test.aln")
+    (run-pure-wasm32 repo-dir alien tmp-dir "cbor" "tests/cbor_test.aln")
     (run-modes repo-dir alien "cbor 100k round trips, bridge budgets and resource caps" "tests/cbor_scale_test.aln"
       (list "--strict-types" "--caps" "io,exec,fs-ro") "CBOR_SCALE_OK" (list 'o1 'o2))
     (run-modes repo-dir alien "cbor legacy wide, nested, diagnostic and hex guards" "tests/cbor_bomb_time.aln"
       (list "--strict-types" "--caps" "io") "CBOR_BOMB_OK" (list 'o1 'o2))))
 
-;; Section msgpack: strict zero-capability conformance on both backends and native throughput and rejection gates.
-(def run-msgpack ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Section msgpack: strict zero-capability conformance on x64/AArch64/Wasm32 and native throughput and rejection gates.
+(def run-msgpack ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "msgpack compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/msgpack.aln"
@@ -1994,6 +2034,7 @@
     (run-modes repo-dir alien "msgpack --strict-types --caps none" "tests/msgpack_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "msgpack" "tests/msgpack_test.aln")
+    (run-pure-wasm32 repo-dir alien tmp-dir "msgpack" "tests/msgpack_test.aln")
     (run-modes repo-dir alien "msgpack native scale and bomb rejection" "tests/msgpack_scale_test.aln"
       (list "--strict-types" "--caps" "io") "MSGPACK_SCALE_OK" (list 'o2))))
 
@@ -2528,7 +2569,8 @@
             "spectral_test.aln"
             "vad_test.aln"
             "ns_test.aln"
-            "voice2_test.aln")
+            "voice2_test.aln"
+            "opt_p21_test.aln")
       tally)))
 
 ;; Section dw: the AlienDW M1a-W12 suite (its file and lock tests need the default capabilities), the round-54,

@@ -825,7 +825,17 @@
                                                   "{\"choices\":[{\"index\":0,\"finish_reason\":true,\"delta\":{\"content\":\"hi\"}}]}")))
   (assert-false "R2-F3 reject obj choice.finish_reason"
                 (car (sse/accumulate-openai-event (sse/openai-state-init)
-                                                  "{\"choices\":[{\"index\":0,\"finish_reason\":{},\"delta\":{\"content\":\"hi\"}}]}"))))
+                                                  "{\"choices\":[{\"index\":0,\"finish_reason\":{},\"delta\":{\"content\":\"hi\"}}]}")))
+  ;; Fused parse-openai-stream parity on duplicate/escaped keys, non-zero choice errors, and escaped content
+  (assert-false "stream dup error rejected"
+                (car (sse/parse-openai-stream "data: {\"error\":null,\"error\":\"boom\"}\n\ndata: [DONE]\n\n")))
+  (assert-false "stream escaped error key rejected"
+                (car (sse/parse-openai-stream "data: {\"\\u0065rror\":\"boom\"}\n\ndata: [DONE]\n\n")))
+  (assert-false "stream non-zero choice bad content rejected"
+                (car (sse/parse-openai-stream "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":99}}]}\n\ndata: [DONE]\n\n")))
+  (assert-equal "stream escaped content key preserved"
+                (cons t (list "ok" nil))
+                (sse/parse-openai-stream "data: {\"choices\":[{\"delta\":{\"\\u0063ontent\":\"ok\"}}]}\n\ndata: [DONE]\n\n")))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point

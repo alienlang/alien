@@ -4,11 +4,8 @@
 (module os_shell
   (export os-exec-cmd os-exec-cmd-fx)
 
-  (import os :as os)
-  (import os_sys :as y)
+  (import os_vfs :as vfs)
   (import os_kernel :as k)
-  (import os_app_driver :as drv)
-  (import os_apps :as apps)
   (import os_capstone_demo :as cap)
 
   ;; True when string `x` starts with prefix `p`.
@@ -174,17 +171,34 @@
                     (vec st (cat "UAM-DEMO FAILED (step 4, rolled back): " (at r4 1)))
                     (vec (at r4 0) (cat "1. " (at r1 1) "\n2. " (at r2 1) "\n3. " (at r3 1) "\n4. " (at r4 1))))))))))))
 
-  ;; Listing of registered SDK apps with roles and help.
+  ;; Listing of built-in capability-checked shell apps with roles and help.
   (def- apps-text () -> str
-    (cat "SDK APPS (Tier 1 os, run with loader-derived caps over the AlienOS driver):\n"
-         (string-join (apps-lines (apps/os-app-specs) nil) "\n")))
+    (cat "SDK APPS (compact built-in capability-checked apps over os_kernel + os_vfs with loader-derived caps):\n"
+         "  app-cat      roles=main  [path] read a file via an attenuated RO DirCap; proves RO write and ../ denial\n"
+         "  app-pipe     roles=main,worker  [text] linear IPC across domains; proves sender use-after-move ERR_MOVED\n"
+         "  app-monitor  roles=main  [ticks] domain/generation/clock health probe with a virtual timer"))
 
-  ;; Format one line per registered app.
-  (def- apps-lines ((xs (list os/AppSpec)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc)
-      (let ((a (car xs)))
-        (apps-lines (cdr xs) (cons (cat "  " (pad-right (os/appspec-name a) 12) " roles=" (string-join (os/appspec-roles a) ",")
-                                        "  " (os/appspec-doc a)) acc)))))
+  ;; Map a kernel capability check error string onto canonical Tier 2 error codes.
+  (def- map-cap-err ((msg str)) -> str
+    (cond ((or (starts-p msg "ERR_CAP_STALE_EPOCH") (starts-p msg "ERR_OBJ")) (cat "ERR_STALE: " msg))
+          ((or (starts-p msg "ERR_CAP_REVOKED_SLOT") (starts-p msg "ERR_CAP_UNKNOWN")) (cat "ERR_REVOKED: " msg))
+          ((starts-p msg "ERR_CAP_RIGHTS") (cat "ERR_RIGHTS: " msg))
+          (t (cat "ERR_PERM: " msg))))
+
+  ;; Verify slot `cid` exists, is owned by `dom`, passes `os-cap-check` for `req`, and binds `expect-obj` when non-empty.
+  (def- slot-check-owned ((st (map str any)) (dom str) (cid str) (req i64) (expect-obj str)) -> (vec any)
+    (let ((c (get-or (get st "caps") cid nil)))
+      (cond
+        ((null c) (vec nil (cat "ERR_REVOKED: unknown slot " cid)))
+        ((not (equal (get c "owner") dom))
+         (vec nil (cat "ERR_PERM: slot " cid " not owned by " dom)))
+        (t
+         (let ((chk (k/os-cap-check st cid req)))
+           (cond
+             ((not (at chk 0)) (vec nil (map-cap-err (at chk 1))))
+             ((and (not (equal expect-obj "")) (not (equal (get c "obj_id") expect-obj)))
+              (vec nil (cat "ERR_KIND: slot " cid " bound to " (get c "obj_id") ", expected " expect-obj)))
+             (t (vec t c))))))))
 
   ;; Revoke every active slot minted since `from` (the app's launch-derived authority) after a run.
   (def- revoke-since ((st (map str any)) (i i64) (end i64)) -> (map str any)
@@ -193,37 +207,175 @@
         (revoke-since (if (and (has (get st "caps") cid) (at (k/os-cap-check st cid 0) 0)) (at (k/os-cap-revoke-slot st cid) 0) st)
                       (fx+ i 1) end))))
 
-  ;; Run SDK app `name` over the AlienOS demo driver: `(vec new-state output)`; launch-derived slots are revoked afterwards.
+  ;; Derive a launch-scoped slot from `parent` (owned by `shell` on `expect-obj`) with `mask`: `(vec ok st1 slot-or-err)`.
+  (def- derive-launch ((st (map str any)) (parent str) (mask i64) (expect-obj str)) -> (vec any)
+    (let ((chk (slot-check-owned st "shell" parent (fxor mask 32) expect-obj)))
+      (if (not (at chk 0))
+        (vec nil st (at chk 1))
+        (let ((r (k/os-cap-derive st parent "shell" mask)))
+          (if (starts-p (at r 1) "GRANT OK")
+            (let ((st1 (at r 0)))
+              (vec t st1 (cat "c" (str (fx- (k/os-as-i64 (get st1 "next_cap") 8) 1)))))
+            (vec nil st (map-cap-err (at r 1))))))))
+
+  ;; Finalize an app run: revoke all launch-derived slots since `start` and package `(vec st2 output effects code)`.
+  (def- finish-app ((st (map str any)) (start i64) (con str) (code i64) (msg str)) -> (vec any)
+    (let ((st1 (revoke-since st start (k/os-as-i64 (get st "next_cap") 8))))
+      (vec st1 (cat con "[exit " (str code) "] " msg) (vec) code)))
+
+  ;; Run `app-cat` directly over `os_kernel` + `os_vfs` using derived + RO-attenuated `o1` DirCap slots.
+  (def- exec-app-cat ((st (map str any)) (start i64) (root-slot str) (args (list str))) -> (vec any)
+    (let* ((rel (if (null args) "etc/motd" (car args)))
+           (rchk (slot-check-owned st "shell" root-slot 32 "o1")))
+      (if (not (at rchk 0))
+        (finish-app st start "" 1 (at rchk 1))
+        (let ((ro-r (k/os-cap-derive st root-slot "shell" 1)))
+          (if (not (starts-p (at ro-r 1) "GRANT OK"))
+            (finish-app st start "" 1 (map-cap-err (at ro-r 1)))
+            (let* ((st1 (at ro-r 0))
+                   (ro (cat "c" (str (fx- (k/os-as-i64 (get st1 "next_cap") 8) 1))))
+                   (full (vfs/os-vfs-join "/" rel))
+                   (ro-chk (slot-check-owned st1 "shell" ro 1 "o1")))
+              (cond
+                ((or (equal full "") (not (vfs/os-vfs-canon-p full)) (not (vfs/os-vfs-under-p full "/")))
+                 (finish-app st1 start "" 1 "ERR_PATH: non-canonical path"))
+                ((not (at ro-chk 0)) (finish-app st1 start "" 1 (at ro-chk 1)))
+                ((not (has (get st1 "fs") full)) (finish-app st1 start "" 1 (cat "ERR_ENOENT: " full)))
+                (t (let* ((txt (get (get st1 "fs") full))
+                          (wr-chk (slot-check-owned st1 "shell" ro 2 "o1"))
+                          (wr-ok (at wr-chk 0))
+                          (wr-msg (if wr-ok "ALLOWED" (at wr-chk 1)))
+                          (tr-ok (not (equal (vfs/os-vfs-join "/" (cat "../" rel)) "")))
+                          (tr-msg (if tr-ok "ALLOWED" "ERR_PATH: non-canonical path"))
+                          (con (cat "app-cat: " rel " (" (str (len txt)) " bytes via read-only DirCap)\n" txt
+                                    "\n  write via RO handle: " wr-msg "\n  ../ traversal: " tr-msg "\n")))
+                     (if (and (not wr-ok) (not tr-ok))
+                       (finish-app st1 start con 0 "app-cat: RO write and traversal denied")
+                       (finish-app st1 start con 2 "app-cat: PROOF FAILED")))))))))))
+
+  ;; Find the newest frame delivered in `iv` from `src` to `dst` with `seq >= ipc-start` still owned by `dst`.
+  (def- ipc-recv-arrived ((iv (vec any)) (frames (map str any)) (i i64) (ipc-start i64) (src str) (dst str)) -> str
+    (if (fx< i 0) ""
+      (let* ((rec (at iv i))
+             (seq (k/os-as-i64 (get-or rec "seq" 0) 0)))
+        (if (fx< seq ipc-start) ""
+          (let* ((fid (fld-s rec "frame"))
+                 (fr (get-or frames fid nil)))
+            (if (and (equal (fld-s rec "src") src) (equal (fld-s rec "dst") dst)
+                     (mapp fr) (equal (fld-s fr "owner") dst)
+                     (not (equal (fld-s fr "state") "reclaimed")))
+              fid
+              (ipc-recv-arrived iv frames (fx- i 1) ipc-start src dst)))))))
+
+  ;; Run `app-pipe` over `os_kernel`: cap-checked send via derived `tx-slot`, cap-checked recv via `c4`, + ERR_MOVED trap.
+  (def- exec-app-pipe ((st-orig (map str any)) (st (map str any)) (start i64) (tx-slot str) (args (list str))) -> (vec any)
+    (let ((rx-chk (slot-check-owned st "ramfs" "c4" 16 "o2")))
+      (if (not (at rx-chk 0))
+        (vec st-orig (cat "LAUNCH DENIED: " (at rx-chk 1)) (vec) 1)
+        (let ((tx-chk (slot-check-owned st "shell" tx-slot 8 "o2")))
+          (if (not (at tx-chk 0))
+            (finish-app st start "" 1 (at tx-chk 1))
+            (let* ((ipc-start (k/os-as-i64 (get st "next_ipc") 1))
+                   (text (if (null args) "hello-over-linear-ipc" (car args)))
+                   (r1 (k/os-frame-alloc st "shell" "pipe-msg" text)))
+              (if (not (starts-p (at r1 1) "ALLOC "))
+                (finish-app st start "" 1 (at r1 1))
+                (let* ((st1 (at r1 0))
+                       (fid (cat "f" (str (fx- (k/os-as-i64 (get st1 "next_frame") 9) 1))))
+                       (r2 (k/os-ipc-send-move st1 "shell" "ramfs" fid)))
+                  (if (not (starts-p (at r2 1) "IPC MOVE #"))
+                    (finish-app st1 start "" 1 (at r2 1))
+                    (let* ((st2 (at r2 0))
+                           (seq (fx- (k/os-as-i64 (get st2 "next_ipc") 2) 1))
+                           (rx2 (slot-check-owned st2 "ramfs" "c4" 16 "o2"))
+                           (iv (get st2 "ipc"))
+                           (rfid (if (at rx2 0)
+                                   (ipc-recv-arrived iv (get st2 "frames") (fx- (len iv) 1) ipc-start "shell" "ramfs")
+                                   "")))
+                      (cond
+                        ((not (at rx2 0)) (finish-app st2 start "" 1 (at rx2 1)))
+                        ((equal rfid "") (finish-app st2 start "" 2 "app-pipe: worker received nothing"))
+                        (t
+                         (let* ((r3 (k/os-frame-read st2 "ramfs" rfid))
+                                (pfx (cat "READ OK [" rfid " owned by ramfs]: ")))
+                           (if (not (starts-p (at r3 1) pfx))
+                             (finish-app (at r3 0) start "" 2 (cat "app-pipe: worker read failed: " (at r3 1)))
+                             (let* ((recv-txt (sub (at r3 1) (len pfx) (len (at r3 1))))
+                                    (rmoves (fld-i (get (get (at r3 0) "frames") rfid) "moves"))
+                                    (r4 (k/os-frame-read (at r3 0) "shell" fid))
+                                    (r5 (k/os-ipc-send-move (at r4 0) "shell" "ramfs" fid))
+                                    (d1 (fx>= (string-find (at r4 1) "ERR_MOVED" 0) 0))
+                                    (d2 (fx>= (string-find (at r5 1) "ERR_MOVED" 0) 0))
+                                    (con (cat "app-pipe: moved " fid "@0 to ramfs (ipc #" (str seq) ")\n"
+                                              "  worker[worker] received " rfid "@" rmoves ": " recv-txt "\n"
+                                              "  sender re-read " fid "@0: " (if d1 (cat "ERR_MOVED: " (at r4 1)) "ALLOWED") "\n"
+                                              "  sender re-send: " (if d2 (cat "ERR_MOVED: " (at r5 1)) "ALLOWED") "\n")))
+                               (if (and d1 d2)
+                                 (finish-app (at r5 0) start con 0 "app-pipe: use-after-move trapped")
+                                 (finish-app (at r5 0) start con 2 "app-pipe: PROOF FAILED")))))))))))))))))
+
+  ;; Format domain health rows for `app-monitor`.
+  (def- fmt-mon-rows ((ks (list str)) (doms (map str any)) (acc (list str))) -> str
+    (if (null ks) (string-join (reverse acc) "\n")
+      (let* ((nm (car ks)) (d (get doms nm)))
+        (fmt-mon-rows (cdr ks) doms
+                      (cons (cat "  " (pad-right nm 8) " RUNNING gen=" (fld-i d "restarts") " restarts=" (fld-i d "restarts")) acc)))))
+
+  ;; Convert kernel tick to virtual nanoseconds, saturating at the exact 52-bit counter limit (`2^52 - 1`).
+  (def- clock-ns ((st (map str any))) -> i64
+    (let ((tk (k/os-as-i64 (get st "tick") 1)))
+      (if (fx> tk 4503599627) 4503599627370495 (fx* tk 1000000))))
+
+  ;; Parse bounded ticks in 1..1000000 for `app-monitor`, returning -1 on invalid input.
+  (def- parse-mon-ticks ((args (list str))) -> i64
+    (if (null args) 25
+      (let ((n (parse-uint (car args) -1)))
+        (if (and (fx>= n 1) (fx<= n 1000000)) n -1))))
+
+  ;; Run `app-monitor` directly over `os_kernel`: 52-bit timer limit check, virtual clock advance, & dynamic due check.
+  (def- exec-app-monitor ((st (map str any)) (start i64) (args (list str))) -> (vec any)
+    (let ((n (parse-mon-ticks args)))
+      (if (fx< n 1)
+        (finish-app st start "" 1 (cat "ERR_ARG: ticks must be an integer in 1..1000000 (got " (car args) ")"))
+        (let* ((t0 (clock-ns st))
+               (dt (fx* n 1000000)))
+          (if (or (fx< t0 0) (fx> t0 4503599627370495) (fx> dt (fx- 4503599627370495 t0)))
+            (finish-app st start "" 1 "ERR_LIMIT: timer deadline exceeds 52-bit counter limit")
+            (let* ((doms (get st "domains"))
+                   (deadline (fx+ t0 dt))
+                   (due0 (fx>= t0 deadline))
+                   (rt (k/os-tick st n))
+                   (st1 (at rt 0))
+                   (t1 (clock-ns st1))
+                   (due1 (fx>= t1 deadline))
+                   (con (cat "app-monitor: " (str (map-len doms)) " domains\n"
+                             (fmt-mon-rows (map-keys doms) doms nil)
+                             "\n  clock " (str t0) " ns -> " (str t1) " ns (+" (str n) " ticks)"
+                             "\n  timer due before advance: " (if due0 "yes" "no")
+                             ", after: " (if due1 "yes" "no") "\n")))
+              (if (and (not due0) due1 (fx> t1 t0))
+                (finish-app st1 start con 0 "app-monitor: healthy")
+                (finish-app st1 start con 2 "app-monitor: clock or timer inconsistent"))))))))
+
+  ;; Run built-in capability-checked app `name` over `os_kernel` + `os_vfs`: `(vec new-state output)`.
   (def- run-app ((st (map str any)) (name str) (args (list str))) -> (vec any)
     (let ((r (run-app-fx st name args))) (vec (at r 0) (at r 1))))
 
-  ;; Collect the unique principal domain names present in `rows` whose role is in `declared`.
-  (def- launch-doms ((rows (list any)) (declared (list str)) (acc (list str))) -> (list str)
-    (if (null rows) (reverse acc)
-      (let* ((row (car rows))
-             (rname (if (mapp row) (get-or row "role" nil) nil))
-             (p (if (mapp row) (get-or row "principal" nil) nil)))
-        (if (and (stringp rname) (not (null (member rname declared))) (y/principal-p p))
-          (let ((dom (y/principal-dom p)))
-            (launch-doms (cdr rows) declared (if (null (member dom acc)) (cons dom acc) acc)))
-          (launch-doms (cdr rows) declared acc)))))
-
-  ;; Run an app and also return its effects and exit code: `(vec new-state output effects code)`.
+  ;; Run an app with loader-derived caps (revoked afterwards; untouched rollback on denied launch) and return `(vec st output effects code)`.
   (def- run-app-fx ((st (map str any)) (name str) (args (list str))) -> (vec any)
-    (let ((spec (apps/os-app-find name)))
-      (cond ((null spec) (vec st (cat "ERR_ARG: unknown app " name " (type 'apps')") (vec) 1))
-            ((null (os/appspec-roles spec)) (vec st "LAUNCH DENIED: ERR_ARG: app spec lacks an entry role" (vec) 1))
-            (t (let* ((d (drv/aod-driver)) (start (k/os-as-i64 (get st "next_cap") 8))
-                      (roles (os/appspec-roles spec))
-                      (rows (drv/aod-launch-rows st roles))
-                      (doms (launch-doms rows roles nil))
-                      (la (os/os-launch-for d (drv/aod-wrap st doms) rows spec)))
-                 (if (not (at la 1)) (vec st (cat "LAUNCH DENIED: " (at la 2)) (vec) 1)
-                   (let* ((out (os/os-run d (at la 0) (at la 2) spec args 2000))
-                          (st1 (drv/aod-unwrap (os/runout-kst out)))
-                          (st2 (revoke-since st1 start (k/os-as-i64 (get st1 "next_cap") 8))))
-                     (vec st2 (cat (os/runout-console out) "[exit " (str (os/runout-code out)) "] " (os/runout-msg out))
-                          (os/runout-effects out) (os/runout-code out)))))))))
+    (let ((canon (if (starts-p name "app-") name (cat "app-" name))))
+      (if (not (or (equal canon "app-cat") (equal canon "app-pipe") (equal canon "app-monitor")))
+        (vec st (cat "ERR_ARG: unknown app " name " (type 'apps')") (vec) 1)
+        (let* ((start (k/os-as-i64 (get st "next_cap") 8))
+               (d1 (derive-launch st "c1" 35 "o1")))
+          (if (not (at d1 0))
+            (vec st (cat "LAUNCH DENIED: " (at d1 2)) (vec) 1)
+            (let ((d2 (derive-launch (at d1 1) "c7" 8 "o2")))
+              (cond
+                ((not (at d2 0)) (vec st (cat "LAUNCH DENIED: " (at d2 2)) (vec) 1))
+                ((equal canon "app-cat") (exec-app-cat (at d2 1) start (at d1 2) args))
+                ((equal canon "app-pipe") (exec-app-pipe st (at d2 1) start (at d2 2) args))
+                (t (exec-app-monitor (at d2 1) start args)))))))))
 
   ;; Help text summarizing available interactive AlienOS shell commands.
   (def- help-text () -> str
@@ -240,8 +392,8 @@
          "  ls | cat <path> [dom] | write <path> <dom> <text>\n"
          "  crash <dom>                   Inject fault + Layer-0 reclaim + init supervisor restart\n"
          "  mir-demo [case]               Simulate Phase V1 alien-ir-verify MIR policy checks\n"
-         "  capstone-boot | cap <subcmd>  Capstone V2/V2.1 & AOSW1 (boot, consent, export, vtpm-boot, ks-*, neg-*, aosw-*)\n"
-         "  apps | run <app> [args]       List / run SDK apps (os, injected caps only)\n"
+         "  capstone-boot | cap <subcmd>  Capstone V2/V2.1 & AOSW1 (boot, consent, export, vtpm-boot, vtpm-lab, ks-*, neg-*, aosw-*)\n"
+         "  apps | run <app> [args]       List / run built-in capability-checked apps (loader-derived caps)\n"
          "  tick [n] | reset | help"))
 
   ;; Validate numeric argument for `tick`, rejecting zero or non-decimal tokens without advancing time.

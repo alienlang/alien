@@ -3622,6 +3622,11 @@
     (vec "OsNetTcpExtracted" 'extracted "bench/verify/os/OsNetTcpExtracted.lean" "lib/os_net_tcp_access.aln"
          (rv-os-net-tcp-access-roots))
     (vec "OsNetTcpSafety" 'proof "bench/verify/os/OsNetTcpSafety.lean" nil nil)
+    (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os_net_wl_access.aln"
+         (rv-os-net-wl-access-roots))
+    (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
+    (vec "OsNetWlObligations" 'proof "bench/verify/os/OsNetWlObligations.lean" nil nil)
+    (vec "AlienOsWlCert" 'proof "bench/verify/os/AlienOsWlCert.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os_net_freestanding.aln" "os-net-freestanding")
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)
@@ -3793,6 +3798,15 @@
        "os-net-tcp-setup-ctrl-ok,os-net-tcp-tls-hs-ok,os-net-tcp-claimed-tx-ok,"
        "os-net-tcp-ctrl-emit-ok,os-net-tcp-session-ctl-ok,os-net-tcp-tw-ack-ok,"
        "os-net-tcp-reachable-tuple-p,os-net-tcp-classify-permit"))
+
+;; alien-lean roots of OsNetWlExtracted: all 23 pure functions of the zero-import AlienOS Wireless
+;; decision kernel lib/os_net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
+(def rv-os-net-wl-access-roots ()
+  (cat "os-wl-valid-id-p,os-wl-valid-ts-p,os-wl-flag-p,os-wl-lease-ok,os-wl-rfkill-clear-p,"
+       "os-wl-driver-role-ok,os-wl-fw-stage-ok,os-wl-scan-admit-ok,os-wl-scan-deliver-ok,"
+       "os-wl-mac-addr-ok,os-wl-wifi-auth-ok,os-wl-eapol-rx-ok,os-wl-key-install-ok,"
+       "os-wl-ble-rpa-ok,os-wl-ble-pair-ok,os-wl-ble-att-ok,os-wl-wpan-tx-ok,os-wl-wpan-rx-ok,"
+       "os-wl-6lo-frag-ok,os-wl-wwan-pdn-ok,os-wl-route-ifc-ok,os-wl-tx-emit-ok,os-wl-profile-matrix-ok"))
 
 ;; alien-lean roots of PrivacyPolicyExtracted: the pure lib/privacy/policy.aln decision core that PrivacySafety.lean
 ;; and the AlienPic certificate (bench/verify/privacy/AlienPicPrivacyCert.lean) prove facts about.
@@ -9083,6 +9097,31 @@
     ((equal label "AlienOsDevCert.lean") (list "Init" "AlienPrelude" "OsDevAccessExtracted" "OsDevAccessSafety"))
     (t nil)))
 
+;; Required AlienOS Wireless witness theorem names pinned in OsNetWlObligations.lean (46 witnesses across 23 roots).
+(def rv-os-wl-witness-names ()
+  (list "Witness_R01_accept" "Witness_R01_reject" "Witness_R02_accept" "Witness_R02_reject"
+        "Witness_R03_accept" "Witness_R03_reject" "Witness_R04_accept" "Witness_R04_reject"
+        "Witness_R05_accept" "Witness_R05_reject" "Witness_R06_accept" "Witness_R06_reject"
+        "Witness_R07_accept" "Witness_R07_reject" "Witness_R08_accept" "Witness_R08_reject"
+        "Witness_R09_accept" "Witness_R09_reject" "Witness_R10_accept" "Witness_R10_reject"
+        "Witness_R11_accept" "Witness_R11_reject" "Witness_R12_accept" "Witness_R12_reject"
+        "Witness_R13_accept" "Witness_R13_reject" "Witness_R14_accept" "Witness_R14_reject"
+        "Witness_R15_accept" "Witness_R15_reject" "Witness_R16_accept" "Witness_R16_reject"
+        "Witness_R17_accept" "Witness_R17_reject" "Witness_R18_accept" "Witness_R18_reject"
+        "Witness_R19_accept" "Witness_R19_reject" "Witness_R20_accept" "Witness_R20_reject"
+        "Witness_R21_accept" "Witness_R21_reject" "Witness_R22_accept" "Witness_R22_reject"
+        "Witness_R23_accept" "Witness_R23_reject"))
+
+;; Required AlienOS Wireless safety theorem stems pinned in OsNetWlSafety.lean and OsNetWlObligations.lean.
+(def rv-os-wl-safety-stems ()
+  (list "WL1_no_downgrade_floor" "WL2_scan_indicator_and_privacy" "WL3_rfkill_total_dominance"
+        "WL4_driver_role_and_key_confinement" "WL5_replay_krack_and_nonce_safety"
+        "WL5_eapol_m3_first_accept" "WL5_eapol_gtk_first_accept" "WL5_wpan_rx_first_accept"
+        "WL6_anti_tracking_address_hygiene" "WL7_phase_tx_cut_and_bidirectional_route_isolation"
+        "WL8_ble_cap_and_universal_egress_provenance" "WL9_6lowpan_frag1_first_uncompressed"
+        "WL10_wwan_mbim_positive_roaming_and_quota" "WL11_firmware_reset_bound_modes"
+        "WL12_policy_profile_matrix"))
+
 ;; Required AlienNet safety theorem names checked in OsNetAccessSafety.lean (design Section 3.4, Appendix A.8).
 (def rv-aliennet-safety-stems ()
   (list "N1_lifecycle_and_quarantine" "N2_zone_classification" "N3_zone_sink_confinement" "N4_provenance_egress"
@@ -9224,6 +9263,10 @@
     ((equal label "OsNetAccessBridge.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsNetAccessExtracted"))
     ((equal label "OsNetTcpExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetTcpSafety.lean") (list "Init" "AlienPrelude" "OsNetTcpExtracted"))
+    ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
+    ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
+    ((equal label "AlienOsWlCert.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
     ((equal label "OsNetFreestandingBridge.lean")
      (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
@@ -9248,7 +9291,7 @@
     ((or (s/starts-with label "OsBoot") (s/starts-with label "AlienOsBoot")) "AlienOS boot")
     ((or (s/starts-with label "OsDev") (s/starts-with label "AlienOsDev")) "HW-HAL")
     ((or (s/starts-with label "OsUi") (s/starts-with label "AlienOsDesktop")) "AlienOS desktop")
-    ((or (s/starts-with label "OsNet") (s/starts-with label "AlienOsNet")) "AlienNet")
+    ((or (s/starts-with label "OsNet") (s/starts-with label "AlienOsNet") (s/starts-with label "AlienOsWl")) "AlienNet")
     (t "AlienFS")))
 
 ;; First import in names not in allowed, or nil.
@@ -10289,6 +10332,19 @@
              "NT7_rto_monotonic_bounded_backoff"
              "NT8_mss_clamping_and_small_mss_rejection"
              "NT_cc_step_rfc5681_witness")))
+    ((equal label "OsNetWlSafety.lean")
+     (rv-prefix-names "OsNetWlSafety." (rv-os-wl-safety-stems)))
+    ((equal label "OsNetWlObligations.lean")
+     (append (rv-prefix-names "OsNetWlObligations.Obl_" (rv-os-wl-safety-stems))
+             (rv-prefix-names "OsNetWlObligations." (rv-os-wl-witness-names))))
+    ((equal label "AlienOsWlCert.lean")
+     (rv-prefix-names "AlienOsWlCert."
+       (list "cert_aoswl1_digests_pinned"
+             "cert_wired_profiles_zero_wl_flags"
+             "cert_wireless_demo_profiles_admitted"
+             "cert_demo_driver_domains_confined"
+             "cert_demo_radios_distinct_and_disjoint"
+             "cert_owe_wwan_route_isolation")))
     ((equal label "OsNetFreestandingBridge.lean")
      (rv-prefix-names "OsNetFreestandingBridge."
        (list "F1_os_net_zone_v4_equiv"

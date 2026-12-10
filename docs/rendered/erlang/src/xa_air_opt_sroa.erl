@@ -4599,17 +4599,7 @@ xa_air_sroa_clo_fns_loop(Fs, Orig, Fm, Dk, Acc, Chg) ->
 %% Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 %% become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 xa_air_sroa_clo_fns(Fns, Dk) ->
-    xa_air_sroa_clo_fns_loop(
-        Fns,
-        Fns,
-        xa_air_sroa_fn_map(Fns, #{}),
-        case (Dk =:= nil orelse Dk =:= []) of
-            true -> #{};
-            false -> Dk
-        end,
-        nil,
-        nil
-    ).
+    xa_air_opt_par_sroa_clo_fns(Fns, Dk).
 
 %% Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 %% `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a

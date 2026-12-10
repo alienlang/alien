@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 37 effectful]
+// [Alien pure view (rust) | 207 fns, 0 structs | 37 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -16,8 +16,6 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
-fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
-fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
@@ -2857,10 +2855,22 @@ pub fn xa_air_opt_hl_fns_loop(fns: Val, data_kinds: Val, kd_ctx: Val, acc: Val) 
     }
 }
 
-/// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
+/// Worker inner loop running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt on one LPT bucket.
+// local
+fn xa_air_opt_hl_par_loop(items: Val, dk: Val, kd_ctx: Val, acc: Val) -> Val {
+    if items.is_none() {
+        cons(true, reverse(acc))
+    } else {
+        let it = head(items);
+        let nfn = xa_air_opt_l_fn(xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(xa_air_opt_h_fn_dk(tail(it), dk), dk), kd_ctx));
+        xa_air_opt_hl_par_loop(tail(items), dk, kd_ctx, cons(cons(head(it), nfn), acc))
+    }
+}
+
+/// Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one LPT bucket.
 pub fn xa_air_opt_hl_par_chunk(task: Val) -> Val {
     let sh = tail(task);
-    xa_air_opt_hl_fns_loop(head(task), head(sh), tail(sh), None)
+    xa_air_opt_hl_par_loop(head(task), head(sh), tail(sh), None)
 }
 
 /// Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
@@ -2883,22 +2893,29 @@ pub fn xa_air_opt_hl_merge_loop(res_vec: Val, idx: Val, n: Val, acc_rev: Val) ->
     }
 }
 
-/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-/// module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
-pub fn xa_air_opt_hl_fns(fns0: Val, data_kinds0: Val, mod_data: Val) -> Val {
+/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
+pub fn xa_air_opt_hl_fns_opts(fns0: Val, data_kinds0: Val, mod_data: Val, min_n: i64, min_w: i64) -> Val {
     let wcr = xa_air_wproof_certify_fns_opt(fns0, data_kinds0);
     let fns = head(wcr);
     let data_kinds = tail(wcr);
     let kd_ctx = xa_air_opt_kd_collect_seeds(fns, mod_data);
-    let n = xa_list_len(fns);
-    if (n >= 24) {
-        let nw = 8;
-        let tasks = xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), cons(data_kinds, kd_ctx), None);
-        let res_vec = pmap_vec(xa_air_opt_hl_par_chunk, tasks);
-        xa_air_opt_hl_merge_loop(res_vec, 0, res_vec.len(), None)
-    } else {
+    let tg = xa_air_opt_par_tag_all(fns, 0, None, 0);
+    let n = nth(1, tg);
+    let tw = nth(2, tg);
+    if ((n < min_n) || (tw < min_w)) {
         xa_air_opt_hl_fns_loop(fns, data_kinds, kd_ctx, None)
+    } else {
+        let buckets = xa_air_opt_par_lpt_buckets(nth(0, tg), xa_air_choose_nchunks(n, None));
+        let tasks = xa_air_opt_par_mk_tasks(buckets, cons(data_kinds, kd_ctx), None);
+        let m = xa_air_opt_par_merge_res(pmap_vec(xa_air_opt_hl_par_chunk, tasks));
+        xa_air_opt_par_strip_idx(tail(m), None)
     }
+}
+
+/// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using LPT `pmap-vec` for >= 24 functions and >= 200 inst weight;
+/// the module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+pub fn xa_air_opt_hl_fns(fns0: Val, data_kinds0: Val, mod_data: Val) -> Val {
+    xa_air_opt_hl_fns_opts(fns0, data_kinds0, mod_data, 24, 200)
 }
 
 /// Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).

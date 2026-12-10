@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 148 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1265,17 +1265,21 @@ export function xaAirIpaSpecHofLoop(fs: unknown, orig: unknown, st: unknown, acc
 
 /** Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total). */
 export function xaAirIpaSpecHof(funcs: unknown, dataKinds: unknown): unknown {
-  const fm = xaAirSroaFnMap(funcs, new Map());
-  const st = [fm, new Map(), new Map(), new Map(), 0n, 0n, null];
-  const p1 = xaAirIpaSpecHofLoop(funcs, funcs, st, null, null);
-  const r1 = head(p1);
-  const st1 = tail(p1);
-  if (al_eq(r1, funcs)) {
+  if ((!al_truthy(xaAirOptParAnyLoopOptP(funcs)))) {
     return funcs;
   } else {
-    const fm2 = xaAirSroaFnMap(r1, new Map());
-    const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
-    return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
+    const fm = xaAirSroaFnMap(funcs, new Map());
+    const st = [fm, new Map(), new Map(), new Map(), 0n, 0n, null];
+    const p1 = xaAirIpaSpecHofLoop(funcs, funcs, st, null, null);
+    const r1 = head(p1);
+    const st1 = tail(p1);
+    if (al_eq(r1, funcs)) {
+      return funcs;
+    } else {
+      const fm2 = xaAirSroaFnMap(r1, new Map());
+      const st2 = [fm2, nth(1n, st1), nth(2n, st1), nth(3n, st1), nth(4n, st1), nth(5n, st1), null];
+      return head(xaAirIpaSpecHofLoop(r1, r1, st2, null, null));
+    }
   }
 }
 
@@ -1322,14 +1326,8 @@ export function xaAirOptHInlineInstsSiteP(insts: unknown, i: bigint, n: bigint, 
     return null;
   } else {
     const ins = al_vec_ref(insts, i);
-    const args = xaAirInstArgs(ins);
-    if ((al_equal(al_str(xaAirInstOp(ins)), "call") &&
-      pairp(args) &&
-      al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
-      al_truthy((() => {
-        const cn = al_str(xaAirVOpArg1(head(args)));
-        return (al_bool(candMap.has(cn)) && al_bool((!(al_equal(cn, self)))));
-      })()))) {
+    const cn = (al_equal(al_str(xaAirInstOp(ins)), "call") ? xaAirVCalleeName(xaAirInstArgs(ins)) : null);
+    if ((stringp(cn) && candMap.has(cn) && (!(al_equal(cn, self))))) {
       return true;
     } else {
       return xaAirOptHInlineInstsSiteP(insts, al_wrap((i + 1n)), n, candMap, self);
@@ -2554,6 +2552,434 @@ export function xaAirOptLSbposSplitCands(rpo: unknown, blocks: unknown, preds: u
       )
     );
     return xaAirOptLSbposSplitCands(tail(rpo), blocks, preds, inM, outM, blkidx, info, (al_truthy(ok) ? cons(b, acc) : acc));
+  }
+}
+
+/** Fast check whether any function carries `loop-opt` (avoids building whole-module maps on `-O1` modules). */
+export function xaAirOptParAnyLoopOptP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy(xaAirIpaLoopOptP(head(fns)))) {
+    return true;
+  } else {
+    return xaAirOptParAnyLoopOptP(tail(fns));
+  }
+}
+
+/** Merge two `(idx . val)` lists sorted strictly ascending by fixnum `car`. */
+// local
+function xaAirOptParMergeIdx2(a: unknown, b: unknown, acc: unknown): unknown {
+  if ((a === null)) {
+    return xaRevPrepend(acc, b);
+  } else if ((b === null)) {
+    return xaRevPrepend(acc, a);
+  } else if ((head(head(a)) <= head(head(b)))) {
+    return xaAirOptParMergeIdx2(tail(a), b, cons(head(a), acc));
+  } else {
+    return xaAirOptParMergeIdx2(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Pairwise merge pass for bottom-up `idx`-ascending merge sort and k-way merge. */
+// local
+function xaAirOptParPassIdx(runs: unknown, acc: unknown): unknown {
+  if ((runs === null)) {
+    return reverse(acc);
+  } else if ((tail(runs) === null)) {
+    return reverse(cons(head(runs), acc));
+  } else {
+    return xaAirOptParPassIdx(tail(tail(runs)), cons(xaAirOptParMergeIdx2(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Reduce `idx`-ascending lists into one `idx`-ascending list in O(n log k). */
+export function xaAirOptParMergeRunsIdx(runs: unknown): unknown {
+  if ((runs === null)) {
+    return null;
+  } else if ((tail(runs) === null)) {
+    return head(runs);
+  } else {
+    return xaAirOptParMergeRunsIdx(xaAirOptParPassIdx(runs, null));
+  }
+}
+
+/** Split list into singleton runs for bottom-up `idx`-ascending merge sort. */
+// local
+function xaAirOptParSingletons(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptParSingletons(tail(xs), cons([head(xs)], acc));
+  }
+}
+
+/** Stable deterministic sort of `(idx . payload)` pairs ascending by `idx`. */
+// local
+function xaAirOptParIsortAsc(xs: unknown): unknown {
+  if (((xs === null) || (tail(xs) === null))) {
+    return xs;
+  } else {
+    return xaAirOptParMergeRunsIdx(xaAirOptParSingletons(xs, null));
+  }
+}
+
+/** Sort each LPT bucket of `(idx . item)` pairs ascending by `idx` for O(n log k) ordered merge. */
+// local
+function xaAirOptParSortBuckets(buckets: unknown, acc: unknown): unknown {
+  if ((buckets === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptParSortBuckets(tail(buckets), cons(xaAirOptParIsortAsc(head(buckets)), acc));
+  }
+}
+
+/**
+ * Partition `(weight . (idx . item))` into up to `nchunks` heaviest-first LPT buckets via `xa-air-lpt-partition`,
+ * with each bucket internally sorted ascending by `idx` for O(n log k) order restoration.
+ */
+export function xaAirOptParLptBuckets(witems: unknown, nchunks: bigint): unknown {
+  return xaAirOptParSortBuckets(xaAirLptPartition(witems, nchunks), null);
+}
+
+/** Collect `(chg . idx-sorted-pairs)` results from `pmap-vec` vector `res-vec` and return `(any-chg . runs)`. */
+// local
+function xaAirOptParCollectRes(resVec: unknown, i: bigint, n: bigint, chg: unknown, runs: unknown): unknown {
+  if ((i >= n)) {
+    return cons(chg, reverse(runs));
+  } else {
+    const r = al_vec_ref(resVec, i);
+    const ps = tail(r);
+    return xaAirOptParCollectRes(resVec, al_wrap((i + 1n)), n, (al_truthy(chg) ? chg : head(r)), ((ps === null) ? runs : cons(ps, runs)));
+  }
+}
+
+/** Merge `pmap-vec` results `res-vec` of `(chg . idx-sorted-pairs)` into `(any-chg . all-sorted-pairs)`. */
+export function xaAirOptParMergeRes(resVec: unknown): unknown {
+  const c = xaAirOptParCollectRes(resVec, 0n, al_len(resVec), null, null);
+  return cons(head(c), xaAirOptParMergeRunsIdx(tail(c)));
+}
+
+/** Strip `(idx . fn)` indices from a full `0..n-1` sorted list to recover module function order. */
+export function xaAirOptParStripIdx(pairs: unknown, acc: unknown): unknown {
+  if ((pairs === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirOptParStripIdx(tail(pairs), cons(tail(head(pairs)), acc));
+  }
+}
+
+/** Tag every function in `fns` as `(weight . (idx . fn))` using `xa-air-hfn-weight` and return `(witems count total-weight)`. */
+export function xaAirOptParTagAll(fns: unknown, idx: bigint, acc: unknown, tw: bigint): unknown {
+  if ((fns === null)) {
+    return [reverse(acc), idx, tw];
+  } else {
+    const fn = head(fns);
+    const w = xaAirHfnWeight(fn);
+    return xaAirOptParTagAll(tail(fns), al_wrap((idx + 1n)), cons(cons(w, cons(idx, fn)), acc), al_wrap((tw + w)));
+  }
+}
+
+/** Pack buckets with shared payload `sh` into a vector of `(bucket . sh)` tasks for `pmap-vec`. */
+export function xaAirOptParMkTasks(buckets: unknown, sh: unknown, acc: unknown): unknown {
+  if ((buckets === null)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirOptParMkTasks(tail(buckets), sh, cons(cons(head(buckets), sh), acc));
+  }
+}
+
+/** Worker inner loop running `xa-air-opt-h-fn-dk-lit` on one LPT bucket of `(idx . fn)` pairs. */
+// local
+function xaAirOptParHLoop(items: unknown, dk: unknown, literals: unknown, acc: unknown, chg: unknown): unknown {
+  if ((items === null)) {
+    return cons(chg, reverse(acc));
+  } else {
+    const it = head(items);
+    const fn = tail(it);
+    const nfn = xaAirOptHFnDkLit(fn, dk, literals);
+    return xaAirOptParHLoop(tail(items), dk, literals, cons(cons(head(it), nfn), acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
+  }
+}
+
+/** `pmap-vec` worker for per-function AIR-H optimization. */
+export function xaAirOptParHWorker(task: unknown): unknown {
+  const sh = tail(task);
+  return xaAirOptParHLoop(head(task), head(sh), tail(sh), null, null);
+}
+
+/** Deterministic LPT parallel AIR-H function optimization with configurable threshold (`min-n`, `min-w`). */
+export function xaAirOptParHFnsOpts(fns: unknown, literals: unknown, dk: unknown, minN: bigint, minW: bigint): unknown {
+  if ((fns === null)) {
+    return null;
+  } else {
+    const tg = xaAirOptParTagAll(fns, 0n, null, 0n);
+    const n = nth(1n, tg);
+    const tw = nth(2n, tg);
+    if (((n < minN) || (tw < minW))) {
+      return xaAirOptHFnsLoop(fns, literals, dk, null);
+    } else {
+      const buckets = xaAirOptParLptBuckets(nth(0n, tg), xaAirChooseNchunks(n, null));
+      const tasks = xaAirOptParMkTasks(buckets, cons(dk, literals), null);
+      const m = xaAirOptParMergeRes(pmapVec(xaAirOptParHWorker, tasks));
+      if (al_truthy(head(m))) {
+        return xaAirOptParStripIdx(tail(m), null);
+      } else {
+        return fns;
+      }
+    }
+  }
+}
+
+/** Deterministic LPT parallel AIR-H per-function pass (sequential below 24 functions or 200 inst weight). */
+export function xaAirOptParHFns(fns: unknown, literals: unknown, dk: unknown): unknown {
+  return xaAirOptParHFnsOpts(fns, literals, dk, 24n, 200n);
+}
+
+/** Worker inner loop running `xa-air-opt-l-fn` on one LPT bucket of `(idx . fn)` pairs. */
+// local
+function xaAirOptParLLoop(items: unknown, acc: unknown, chg: unknown): unknown {
+  if ((items === null)) {
+    return cons(chg, reverse(acc));
+  } else {
+    const it = head(items);
+    const fn = tail(it);
+    const nfn = xaAirOptLFn(fn);
+    return xaAirOptParLLoop(tail(items), cons(cons(head(it), nfn), acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
+  }
+}
+
+/** `pmap-vec` worker for per-function AIR-L optimization (zero shared IPC payload). */
+export function xaAirOptParLWorker(bucket: unknown): unknown {
+  return xaAirOptParLLoop(bucket, null, null);
+}
+
+/** Deterministic LPT parallel AIR-L function optimization with configurable threshold (`min-n`, `min-w`). */
+export function xaAirOptParLFnsOpts(fns: unknown, minN: bigint, minW: bigint): unknown {
+  if ((fns === null)) {
+    return null;
+  } else {
+    const tg = xaAirOptParTagAll(fns, 0n, null, 0n);
+    const n = nth(1n, tg);
+    const tw = nth(2n, tg);
+    if (((n < minN) || (tw < minW))) {
+      return xaAirOptLFnsLoop(fns, null);
+    } else {
+      const buckets = xaAirOptParLptBuckets(nth(0n, tg), xaAirChooseNchunks(n, null));
+      const m = xaAirOptParMergeRes(pmapVec(xaAirOptParLWorker, xaAirListToVec(buckets)));
+      if (al_truthy(head(m))) {
+        return xaAirOptParStripIdx(tail(m), null);
+      } else {
+        return fns;
+      }
+    }
+  }
+}
+
+/** Deterministic LPT parallel AIR-L per-function pass (sequential below 24 functions or 200 inst weight). */
+export function xaAirOptParLFns(fns: unknown): unknown {
+  return xaAirOptParLFnsOpts(fns, 24n, 200n);
+}
+
+/** Zero-alloc check whether `blocks[b..nb-1]` has any `tailcall`/`tailcall.u` into `cand-map` (excluding `self`). */
+// local
+function xaAirOptParHasTcSiteP(blocks: unknown, b: bigint, nb: bigint, candMap: unknown, self: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const term = xaAirBlkTerm(al_vec_ref(blocks, b));
+    const cn = (
+      ((!(term === null)) &&
+        al_truthy((() => {
+          const op = al_str(xaAirTermOp(term));
+          return (al_equal(op, "tailcall") || al_equal(op, "tailcall.u"));
+        })()))
+        ? xaAirVCalleeName(xaAirTermArgs(term))
+        : null
+    );
+    if ((stringp(cn) && (!(al_equal(cn, self))) && candMap.has(cn))) {
+      return true;
+    } else {
+      return xaAirOptParHasTcSiteP(blocks, al_wrap((b + 1n)), nb, candMap, self);
+    }
+  }
+}
+
+/** Tailcall devirtualization across `fns` skipping functions with no eligible tailcall (zero alloc on misses). */
+// local
+function xaAirOptParTcdFastLoop(fns: unknown, orig: unknown, candMap: unknown, acc: unknown, chg: unknown): unknown {
+  if ((fns === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return orig;
+    }
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nfn = (
+      al_truthy(xaAirOptParHasTcSiteP(blks, 0n, al_len(blks), candMap, xaAirFnName(fn)))
+        ? xaAirOptHTcDevirtFn(fn, candMap)
+        : fn
+    );
+    return xaAirOptParTcdFastLoop(tail(fns), orig, candMap, cons(nfn, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
+  }
+}
+
+/** Fast sparse tailcall-devirt driver preserving list identity when unchanged. */
+export function xaAirOptParTcDevirtFns(fns: unknown, orig: unknown, candMap: unknown): unknown {
+  return xaAirOptParTcdFastLoop(fns, orig, candMap, null, null);
+}
+
+/** Zero-alloc check whether `insts[i..n-1]` has any `call.clo` or `rt_b_funcall` site. */
+// local
+function xaAirOptParHasKcloInstsP(insts: unknown, i: bigint, n: bigint): unknown {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirInstOp(ins);
+    if ((al_equal(op, "call.clo") ||
+      (al_equal(op, "call.rt") && al_equal(xaAirVCalleeName(xaAirInstArgs(ins)), "rt_b_funcall")))) {
+      return true;
+    } else {
+      return xaAirOptParHasKcloInstsP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Zero-alloc check whether `blocks[b..nb-1]` has any known-closure or guarded scalar-tail site. */
+// local
+function xaAirOptParHasKcloBlksP(blocks: unknown, b: bigint, nb: bigint): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : xaAirTermOp(term));
+    if ((al_equal(top, "tailcall.clo") ||
+      ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) &&
+        al_equal(xaAirTermAttrs(term), [["ret-guard", "any"]])) ||
+      al_truthy(xaAirOptParHasKcloInstsP(insts, 0n, al_len(insts))))) {
+      return true;
+    } else {
+      return xaAirOptParHasKcloBlksP(blocks, al_wrap((b + 1n)), nb);
+    }
+  }
+}
+
+/** Known-closure specialization across `funcs` skipping functions with no closure or guarded-tail site. */
+// local
+function xaAirOptParKcloFastLoop(funcs: unknown, orig: unknown, targets: unknown, acc: unknown, chg: unknown): unknown {
+  if ((funcs === null)) {
+    if (al_truthy(chg)) {
+      return reverse(acc);
+    } else {
+      return orig;
+    }
+  } else {
+    const fn = head(funcs);
+    const blks = xaAirFnBlocks(fn);
+    const nfn = (
+      al_truthy(xaAirOptParHasKcloBlksP(blks, 0n, al_len(blks)))
+        ? xaAirOptHKnownCloFn(fn, targets)
+        : fn
+    );
+    return xaAirOptParKcloFastLoop(tail(funcs), orig, targets, cons(nfn, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nfn, fn))))));
+  }
+}
+
+/** Fast sparse known-closure driver preserving list identity when unchanged. */
+export function xaAirOptParKnownCloFns(funcs: unknown, targets: unknown): unknown {
+  return xaAirOptParKcloFastLoop(funcs, funcs, targets, null, null);
+}
+
+/** Fast-skip check whether any function has both `loop-opt` and at least one `h.clo.new` instruction. */
+// local
+function xaAirOptParAnySroaCloP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const fn = head(fns);
+    return (
+      al_truthy(xaAirIpaLoopOptP(fn))
+        ? xaAirIpaBlksCloNewP(xaAirFnBlocks(fn), 0n, al_len(xaAirFnBlocks(fn)))
+        : null
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirOptParAnySroaCloP(tail(fns));
+  }
+}
+
+/** Closure-devirtualization module driver that skips building `fn-map` when no `loop-opt` function allocates a closure. */
+export function xaAirOptParSroaCloFns(fns: unknown, dk: unknown): unknown {
+  if ((!al_truthy(xaAirOptParAnySroaCloP(fns)))) {
+    return fns;
+  } else {
+    return xaAirSroaCloFnsLoop(
+      fns,
+      fns,
+      xaAirSroaFnMap(fns, new Map()),
+      ((dk === null) ? new Map() : dk),
+      null,
+      null
+    );
+  }
+}
+
+/** Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes. */
+export function xaAirOptParDetCheckStr(src: unknown): unknown {
+  const pr = xaAirParseStr(src);
+  if (al_truthy(xaAirErrP(pr))) {
+    return ("ERR:parse:" + al_str(tail(pr)));
+  } else {
+    const hmod = tail(pr);
+    const mname = xaAirModName(hmod);
+    const mdata = xaAirModData(hmod);
+    const mattrs = xaAirModAttrs(hmod);
+    const dk = xaAirH2lBuildDataKinds(mdata, new Map());
+    const kinds = xaAirOptHInlineBuildDataKinds(mdata, new Map());
+    const lits = (kinds.get(sym("literal-vecs")) ?? null);
+    const hfns = xaAirModFuncs(hmod);
+    const hsS = xaAirPrintMod(xaAirMkMod(mname, mdata, xaAirOptHFnsLoop(hfns, lits, dk, null), mattrs));
+    const hp = xaAirOptParHFnsOpts(hfns, lits, dk, 2n, 1n);
+    const hpS = xaAirPrintMod(xaAirMkMod(mname, mdata, hp, mattrs));
+    const hlsS = xaAirPrintMod(xaAirMkMod(mname, mdata, xaAirOptHlFnsOpts(hfns, dk, mdata, 999999n, 999999n), mattrs));
+    const hlpS = xaAirPrintMod(xaAirMkMod(mname, mdata, xaAirOptHlFnsOpts(hfns, dk, mdata, 2n, 1n), mattrs));
+    const hlr = xaAirH2lMod(xaAirMkMod(mname, mdata, hp, mattrs));
+    if ((!(al_equal(hsS, hpS)))) {
+      return "ERR:airh-mismatch";
+    } else if ((!(al_equal(hlsS, hlpS)))) {
+      return "ERR:hl-mismatch";
+    } else if (al_truthy(xaAirErrP(hlr))) {
+      return ("ERR:h2l:" + al_str(tail(hlr)));
+    } else {
+      const lmod = tail(hlr);
+      const lfns = xaAirModFuncs(lmod);
+      const lsS = xaAirPrintMod(
+        xaAirMkMod(
+          xaAirModName(lmod),
+          xaAirModData(lmod),
+          xaAirOptLFnsLoop(lfns, null),
+          xaAirModAttrs(lmod)
+        )
+      );
+      const lpS = xaAirPrintMod(
+        xaAirMkMod(
+          xaAirModName(lmod),
+          xaAirModData(lmod),
+          xaAirOptParLFnsOpts(lfns, 2n, 1n),
+          xaAirModAttrs(lmod)
+        )
+      );
+      if (al_equal(lsS, lpS)) {
+        return "OK";
+      } else {
+        return "ERR:airl-mismatch";
+      }
+    }
   }
 }
 

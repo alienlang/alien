@@ -4243,7 +4243,7 @@ func xaAirOptHInlineLocalFns(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
     if Int64(candMap.count) == 0 {
         return funcs
     } else {
-        let devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, nil, nil)
+        let devirtFns = xaAirOptParTcDevirtFns(funcs, funcs, candMap)
         let candMap2 = (devirtFns == funcs ? candMap : xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap))
         let fixM1 = (xaAirOptHMvCandsP(mapKeys(candMap2), candMap2) != nil ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, nil)) : [:])
         let pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, nil, nil)
@@ -4251,7 +4251,7 @@ func xaAirOptHInlineLocalFns(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
             return pass1
         } else {
             let candP1 = xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
-            let devirt2 = (Int64(candP1.count) == 0 ? pass1 : xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, nil, nil))
+            let devirt2 = (Int64(candP1.count) == 0 ? pass1 : xaAirOptParTcDevirtFns(pass1, pass1, candP1))
             let candMap3 = (devirt2 == pass1 ? candP1 : xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1))
             let fixM2 = (xaAirOptHMvCandsP(mapKeys(candMap3), candMap3) != nil ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, nil)) : [:])
             if Int64(candMap3.count) == 0 {
@@ -4508,7 +4508,7 @@ func xaAirOptHKnownCloLocal(_ funcs: Any?) -> Any? {
     if Int64(targets.count) == 0 {
         return funcs
     } else {
-        return xaAirOptHKnownCloFns(funcs, targets, nil)
+        return xaAirOptParKnownCloFns(funcs, targets)
     }
 }
 
@@ -4714,26 +4714,11 @@ func xaAirOptHModOpts(_ hmod: Any?, _ noInlineP: Any?) -> Any? {
     } else {
         let kinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), [:])
         let literals = kinds["literal-vecs"]
+        let dk = xaAirH2lBuildDataKinds(xaAirModData(hmod), [:])
         let hmod1 = (noInlineP != nil ? hmod : xaAirOptHInlineMod(hmod))
-        let fns1 = xaAirOptHFnsLoop(
-            xaAirModFuncs(hmod1),
-            literals,
-            xaAirH2lBuildDataKinds(xaAirModData(hmod1), [:]),
-            nil
-        )
+        let fns1 = xaAirOptParHFns(xaAirModFuncs(hmod1), literals, dk)
         let hmod2 = (noInlineP != nil ? hmod1 : xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1))))
-        let fns2 = ({
-            if noInlineP != nil {
-                return fns1
-            } else {
-                return xaAirOptHFnsLoop(
-                    xaAirModFuncs(hmod2),
-                    literals,
-                    xaAirH2lBuildDataKinds(xaAirModData(hmod2), [:]),
-                    nil
-                )
-            }
-        }())
+        let fns2 = (noInlineP != nil ? fns1 : xaAirOptParHFns(xaAirModFuncs(hmod2), literals, dk))
         let privP = xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged")
         let fns = xaAirLFixEffectsOpts(fns2, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)))

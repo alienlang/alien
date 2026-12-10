@@ -126,38 +126,55 @@
       (ffi-state-set fresh)
       0))
 
+  ;; Returns true iff arbitrary-precision integer x fits in signed 61-bit fixnum range [lo, hi].
+  (def- in-range? ((x int) (lo i64) (hi i64)) -> bool
+    (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+
+  ;; Narrows a validated fixnum int to i64.
+  (def- to-fx ((x int)) -> i64
+    (if (fixnump x) (fx+ x 0) 0))
+
   ;; Processes caller-owned NV21 linear-memory buffers into packed RGBA8 under two-phase 64 MiB admission.
-  (def media-wasm-process-nv21-rgba ((y-ptr int) (y-stride i64) (uv-ptr int) (uv-stride i64)
-                                     (src-w i64) (src-h i64) (preset-id i64) (frame-seed i64)
-                                     (dst-ptr int) (dst-cap i64) (dst-w i64) (dst-h i64)) -> i64 (!ffi)
+  (def media-wasm-process-nv21-rgba ((y-ptr int) (y-stride int) (uv-ptr int) (uv-stride int)
+                                     (src-w int) (src-h int) (preset-id int) (frame-seed int)
+                                     (dst-ptr int) (dst-cap int) (dst-w int) (dst-h int)) -> i64 (!ffi)
     (let ((st (ensure-state)))
       (cond
         ((or (ffi-ptr-null? y-ptr) (ffi-ptr-null? uv-ptr) (ffi-ptr-null? dst-ptr)
-             (fx< preset-id 0) (fx> preset-id 5)
-             (fx< frame-seed 0) (fx> frame-seed 2147483647)
-             (fx< src-w 1) (fx> src-w 4096) (fx< src-h 1) (fx> src-h 4096)
-             (fx< dst-w 1) (fx> dst-w 4096) (fx< dst-h 1) (fx> dst-h 4096))
+             (not (in-range? preset-id 0 5))
+             (not (in-range? frame-seed 0 2147483647))
+             (not (in-range? src-w 1 4096)) (not (in-range? src-h 1 4096))
+             (not (in-range? dst-w 1 4096)) (not (in-range? dst-h 1 4096)))
          (fail-with st -1 "media_wasm: invalid argument"))
         (t
-         (let* ((uv-w (fxshr (fx+ src-w 1) 1))
-                (uv-h (fxshr (fx+ src-h 1) 1))
+         (let* ((sw (to-fx src-w))
+                (sh (to-fx src-h))
+                (dw (to-fx dst-w))
+                (dh (to-fx dst-h))
+                (pid (to-fx preset-id))
+                (fseed (to-fx frame-seed))
+                (uv-w (fxshr (fx+ sw 1) 1))
+                (uv-h (fxshr (fx+ sh 1) 1))
                 (uv-row (fxshl uv-w 1))
                 (max-b (h4-max-bytes)))
            (cond
-             ((or (fx< y-stride src-w) (fx> y-stride max-b)
-                  (fx< uv-stride uv-row) (fx> uv-stride max-b)
-                  (fx< dst-cap 0))
+             ((or (not (in-range? y-stride sw max-b))
+                  (not (in-range? uv-stride uv-row max-b))
+                  (< dst-cap 0))
               (fail-with st -2 "media_wasm: stride or dst-cap out of bounds"))
              (t
-              (let* ((y-span (fx+ (fx* (fx- src-h 1) y-stride) src-w))
-                     (uv-span (fx+ (fx* (fx- uv-h 1) uv-stride) uv-row))
-                     (dst-bytes (fx* (fx* dst-w dst-h) 4)))
+              (let* ((ys (to-fx y-stride))
+                     (uvs (to-fx uv-stride))
+                     (y-span (fx+ (fx* (fx- sh 1) ys) sw))
+                     (uv-span (fx+ (fx* (fx- uv-h 1) uvs) uv-row))
+                     (dst-bytes (fx* (fx* dw dh) 4)))
                 (cond
                   ((or (fx> y-span max-b) (fx> uv-span max-b)
-                       (fx> dst-bytes max-b) (fx> dst-bytes dst-cap))
+                       (fx> dst-bytes max-b) (< dst-cap dst-bytes))
                    (fail-with st -2 "media_wasm: plane span or dst-bytes exceeds capacity"))
                   (t
-                   (let ((b-overhead (fx+ (mf/cap-align y-span)
+                   (let ((eff-cap (if (and (fixnump dst-cap) (fx<= dst-cap max-b)) (to-fx dst-cap) max-b))
+                         (b-overhead (fx+ (mf/cap-align y-span)
                                        (fx+ (mf/cap-align uv-span)
                                          (fx+ (mf/cap-align dst-bytes) (h4-meta-bytes))))))
                      (if (fx>= b-overhead max-b)
@@ -170,23 +187,24 @@
                          (ffi-ptr-add uv-ptr uv-span)
                          (ffi-ptr-add dst-ptr dst-bytes)
                          (ok-with st 0)
-                         (process-phase2 st y-ptr y-stride y-span uv-ptr uv-stride uv-span
-                                         src-w src-h uv-w uv-h preset-id frame-seed
-                                         dst-ptr dst-cap dst-w dst-h dst-bytes b-overhead))))))))))))))
+                         (process-phase2 st y-ptr ys y-span uv-ptr uvs uv-span
+                                         sw sh uv-w uv-h pid fseed
+                                         dst-ptr eff-cap dw dh dst-bytes b-overhead))))))))))))))
 
   ;; Writes last UTF-8 diagnostic into out-ptr[0..out-cap); returns bytes written, -1 invalid, or -65536 - needed.
-  (def media-wasm-last-error ((out-ptr int) (out-cap i64)) -> i64 (!ffi)
+  (def media-wasm-last-error ((out-ptr int) (out-cap int)) -> i64 (!ffi)
     (cond
-      ((or (ffi-ptr-null? out-ptr) (fx< out-cap 0) (fx> out-cap 65536)) -1)
+      ((or (ffi-ptr-null? out-ptr) (not (in-range? out-cap 0 65536))) -1)
       (t
-       (let* ((st (ffi-state-get))
+       (let* ((cap (to-fx out-cap))
+              (st (ffi-state-get))
               (msg (if (wasmdemostate-p st) (wasmdemostate-last-err st) ""))
               (needed (len msg)))
          (cond
-           ((fx< out-cap needed) (fx- -65536 needed))
+           ((fx< cap needed) (fx- -65536 needed))
            ((fx= needed 0) 0)
            (t
             (progn
               (ffi-ptr-add out-ptr needed)
-              (ffi-write-bytes out-ptr out-cap msg)
+              (ffi-write-bytes out-ptr cap msg)
               needed))))))))

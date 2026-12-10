@@ -4567,7 +4567,7 @@ fun xaAirOptHInlineLocalFns(funcs: Any?, dataKinds: Any?): Any? {
     if (candMap.size == 0L) {
         return funcs
     } else {
-        val devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, null, null)
+        val devirtFns = xaAirOptParTcDevirtFns(funcs, funcs, candMap)
         val candMap2 = if (devirtFns == funcs) candMap else xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap)
         val fixM1 = if (xaAirOptHMvCandsP(mapKeys(candMap2), candMap2) != null) xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, null)) else emptyMap()
         val pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, null, null)
@@ -4575,7 +4575,7 @@ fun xaAirOptHInlineLocalFns(funcs: Any?, dataKinds: Any?): Any? {
             return pass1
         } else {
             val candP1 = xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
-            val devirt2 = if (candP1.size == 0L) pass1 else xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, null, null)
+            val devirt2 = if (candP1.size == 0L) pass1 else xaAirOptParTcDevirtFns(pass1, pass1, candP1)
             val candMap3 = if (devirt2 == pass1) candP1 else xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1)
             val fixM2 = if (xaAirOptHMvCandsP(mapKeys(candMap3), candMap3) != null) xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, null)) else emptyMap()
             if (candMap3.size == 0L) {
@@ -4846,7 +4846,7 @@ fun xaAirOptHKnownCloLocal(funcs: Any?): Any? {
     if (targets.size == 0L) {
         return funcs
     } else {
-        return xaAirOptHKnownCloFns(funcs, targets, null)
+        return xaAirOptParKnownCloFns(funcs, targets)
     }
 }
 
@@ -5069,26 +5069,11 @@ fun xaAirOptHModOpts(hmod: Any?, noInlineP: Any?): Any? {
     } else {
         val kinds = xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), emptyMap())
         val literals = kinds["literal-vecs"]
+        val dk = xaAirH2lBuildDataKinds(xaAirModData(hmod), emptyMap())
         val hmod1 = if (noInlineP != null) hmod else xaAirOptHInlineMod(hmod)
-        val fns1 = xaAirOptHFnsLoop(
-            xaAirModFuncs(hmod1),
-            literals,
-            xaAirH2lBuildDataKinds(xaAirModData(hmod1), emptyMap()),
-            null
-        )
+        val fns1 = xaAirOptParHFns(xaAirModFuncs(hmod1), literals, dk)
         val hmod2 = if (noInlineP != null) hmod1 else xaAirOptHInlineMod(xaAirMkMod(xaAirModName(hmod1), xaAirModData(hmod1), fns1, xaAirModAttrs(hmod1)))
-        val fns2 = run {
-            if (noInlineP != null) {
-                fns1
-            } else {
-                xaAirOptHFnsLoop(
-                    xaAirModFuncs(hmod2),
-                    literals,
-                    xaAirH2lBuildDataKinds(xaAirModData(hmod2), emptyMap()),
-                    null
-                )
-            }
-        }
+        val fns2 = if (noInlineP != null) fns1 else xaAirOptParHFns(xaAirModFuncs(hmod2), literals, dk)
         val privP = xaAirVHasAttrP(xaAirModAttrs(hmod2), "privileged")
         val fns = xaAirLFixEffectsOpts(fns2, privP)
         return xaAirOk(xaAirMkMod(xaAirModName(hmod2), xaAirModData(hmod2), fns, xaAirModAttrs(hmod2)))

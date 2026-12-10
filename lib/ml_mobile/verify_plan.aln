@@ -44,22 +44,26 @@
            (< result 281474976710656)))
     (- (+ v (- a 1)) (mod (+ v (- a 1)) a)))
 
-  ;; B29 [E] W1: Static six-region slab layout matching Section 6.3 over `model_kind in {1=text, 2=whisper, 3=vad, 4=vision}`,
-  ;; `eff_ctx <= t_max` (with `eff_ctx = t_max = 0` and `kv_per_tok = 0` for VAD and vision, and `1 <= eff_ctx <= t_max`
-  ;; for text and Whisper), `eff_threads <= max_threads`, and vision `max_input <= 4096`.
+  ;; B29 [E] W1 + W6: Static six-region slab layout matching Section 6.3 and `ampk_compute_layout` in
+  ;; `ext/ml_mobile/ampk_run.c` over `model_kind in {1=text, 2=whisper, 3=vad, 4=vision}`, `eff_ctx <= t_max` (with
+  ;; `eff_ctx = t_max = 0` and `kv_per_tok = 0` for VAD and vision, and `1 <= eff_ctx <= t_max` for text and Whisper),
+  ;; `eff_threads <= max_threads`, and vision `max_input <= 4096`.
   ;; Exact Section 6.3 regions:
   ;;   Region 0: header/descriptors (`s0`, pad0 < 64)
   ;;   Region 1: plan/workspace (`s1`, pad1 < 64)
   ;;   Region 2: activation buffers (`s2`, up to 16 KiB aligned: pad2 < 16384)
   ;;   Region 3: KV cache (`s3_eff = eff_ctx * kv_per_tok <= s3_max = t_max * kv_per_tok`, empty for VAD/vision)
-  ;;   Region 4: per-thread scratch (`s4_eff = eff_threads * per_thread <= s4_max = max_threads * per_thread`)
-  ;;             plus WebAssembly image-ingress (`3 * max_input^2 <= 50,331,648` for vision, 0 otherwise; pad4 < 65536)
+  ;;   Region 4: per-thread scratch (`s4_eff = eff_threads * per_thread <= s4_max = max_threads * per_thread`), then
+  ;;             for vision the AMPK-RS1 resize workspace (`ampk_vis_ws(image_size)`, at most 192,832 bytes, after a
+  ;;             64-byte alignment pad < 64; 0 otherwise), then the WebAssembly image ingress (`3 * max_input^2 <=
+  ;;             50,331,648` for vision, 0 otherwise, after a pad < 64), then the region pad4 < 65536
   ;;   Region 5: weights copy / staging (`s5`, 64 KiB aligned: pad5 < 65536)
   (def regions-fit
        ((kind i64) (eff-ctx i64) (t-max i64) (eff-threads i64) (max-threads i64) (max-input i64)
         (s0 i64) (s1 i64) (s2 i64) (kv-per-tok i64) (per-thread i64) (s5 i64)
         (pad0 i64) (pad1 i64) (pad2 i64) (pad3 i64) (pad4 i64) (pad5 i64)
-        (s3-eff i64) (s3-max i64) (s4-scr-eff i64) (s4-scr-max i64) (s4-ingress i64)) -> i64
+        (s3-eff i64) (s3-max i64) (s4-scr-eff i64) (s4-scr-max i64) (s4-ingress i64)
+        (s4-vis-ws i64) (pad-vis i64) (pad-ing i64)) -> i64
     (requires
       (and (>= kind 1) (<= kind 4)
            (>= eff-ctx 0) (<= eff-ctx t-max) (<= t-max 131072)
@@ -71,6 +75,7 @@
            (>= s0 0) (>= s1 0) (>= s2 0) (>= kv-per-tok 0) (>= per-thread 64) (>= s5 0)
            (>= pad0 0) (< pad0 64) (>= pad1 0) (< pad1 64) (>= pad2 0) (< pad2 16384)
            (>= pad3 0) (< pad3 64) (>= pad4 0) (< pad4 65536) (>= pad5 0) (< pad5 65536)
+           (>= pad-vis 0) (< pad-vis 64) (>= pad-ing 0) (< pad-ing 64)
            (= s3-eff (* eff-ctx kv-per-tok))
            (= s3-max (* t-max kv-per-tok))
            (>= s3-eff 0) (<= s3-eff s3-max)
@@ -79,8 +84,10 @@
            (>= s4-scr-eff 0) (<= s4-scr-eff s4-scr-max)
            (= s4-ingress (if (= kind 4) (* 3 (* max-input max-input)) 0))
            (>= s4-ingress 0) (<= s4-ingress 50331648)
+           (>= s4-vis-ws 0) (<= s4-vis-ws 192832)
+           (or (= kind 4) (and (= s4-vis-ws 0) (= pad-vis 0) (= pad-ing 0)))
            (< (+ (+ (+ (+ (+ (+ s0 pad0) (+ s1 pad1)) (+ s2 pad2)) (+ s3-max pad3))
-                    (+ (+ s4-scr-max s4-ingress) pad4))
+                    (+ (+ (+ (+ s4-scr-max pad-vis) (+ s4-vis-ws pad-ing)) s4-ingress) pad4))
                  (+ s5 pad5))
               281474976710656)))
     (ensures
@@ -89,19 +96,24 @@
              (o2 (+ o1 (+ s1 pad1)))
              (o3 (+ o2 (+ s2 pad2)))
              (o4 (+ o3 (+ s3-max pad3)))
-             (o5 (+ o4 (+ (+ s4-scr-max s4-ingress) pad4))))
+             (ov (+ o4 (+ s4-scr-max pad-vis)))
+             (oi (+ ov (+ s4-vis-ws pad-ing)))
+             (o5 (+ oi (+ s4-ingress pad4))))
         (and (<= (+ o0 s0) o1)
              (<= (+ o1 s1) o2)
              (<= (+ o2 s2) o3)
              (<= (+ o3 s3-eff) o4)
-             (<= (+ o4 (+ s4-scr-eff s4-ingress)) o5)
+             (<= (+ o4 s4-scr-eff) ov)
+             (<= (+ ov s4-vis-ws) oi)
+             (<= (+ oi s4-ingress) o5)
              (<= (+ o5 s5) result)
              (or (= kind 1) (= kind 2) (= s3-eff 0))
-             (or (= kind 4) (= s4-ingress 0))
+             (or (= kind 4) (and (= s4-ingress 0) (= s4-vis-ws 0)))
              (<= s4-ingress 50331648)
+             (<= s4-vis-ws 192832)
              (< result 281474976710656))))
     (+ (+ (+ (+ (+ (+ s0 pad0) (+ s1 pad1)) (+ s2 pad2)) (+ s3-max pad3))
-          (+ (+ s4-scr-max s4-ingress) pad4))
+          (+ (+ (+ (+ s4-scr-max pad-vis) (+ s4-vis-ws pad-ing)) s4-ingress) pad4))
        (+ s5 pad5)))
 
   ;; B31 [E] W1: Context-guard invariant composed with Region 3 KV-row byte bounds: `n <= eff_ctx - pos` and
@@ -131,11 +143,13 @@
            (< (+ result kv-row-bytes) 281474976710656)))
     (+ base-off (* (+ pos tok) kv-row-bytes)))
 
-  ;; B34 [E] W1: Per-thread scratch formula matching `ampk_per_thread_scratch` in `ext/ml_mobile/ampk_plan_ops.c`
-  ;; across the full META caps of `ext/ml_mobile/ampk_validate.c`:
-  ;; `emb in [0, 32768]` (0 for VAD, >= 1 otherwise), `vad_ch0..3, vad_kw0..3 in [0, 1024]` with
-  ;; `vad_c_j = 4 * vad_ch_j * vad_kw_j <= 4,194,304`, and `need <= 4,194,304`. Computes `align64(need)` and proves
-  ;; every op's scratch demand within META's caps is `<= result`, 64-byte aligned, `>= 64`, and `< 2^48`.
+  ;; B34 [E] W1 + W6: Per-thread scratch formula matching `ampk_per_thread_scratch` in `ext/ml_mobile/ampk_plan_ops.c`
+  ;; (and `per-thread-scratch` in `lib/ml_mobile/ampk_plan_ops_check.aln`) across the full META caps of
+  ;; `ext/ml_mobile/ampk_validate.c`: `emb in [0, 32768]` (0 for VAD, >= 1 otherwise), `vad_ch0..3, vad_kw0..3 in
+  ;; [0, 1024]` with `vad_c_j = 4 * vad_ch_j * vad_kw_j <= 4,194,304`, the vision `patch_size in [1, 32]` with the
+  ;; PATCH_EMBED gathered patch `pe_scr = 12 * patch_size^2 <= 12,288` (patch_size 0 otherwise), and
+  ;; `need <= 4,194,304`. Computes `align64(need)` and proves every op's scratch demand within META's caps is
+  ;; `<= result`, 64-byte aligned, `>= 64`, and `< 2^48`.
   (def scratch-fits
        ((kind i64) (qpk i64) (head-dim i64) (attn i64) (emb i64) (fft-bins i64) (mel-bins i64)
         (vad-stft i64)
@@ -143,6 +157,7 @@
         (vad-ch1 i64) (vad-kw1 i64) (vad-c1 i64)
         (vad-ch2 i64) (vad-kw2 i64) (vad-c2 i64)
         (vad-ch3 i64) (vad-kw3 i64) (vad-c3 i64)
+        (patch-size i64) (pe-scr i64)
         (need i64) (op-scratch i64)) -> i64
     (requires
       (and (>= kind 1) (<= kind 4)
@@ -163,6 +178,8 @@
            (= vad-c2 (* 4 (* vad-ch2 vad-kw2))) (>= vad-c2 0) (<= vad-c2 4194304)
            (>= vad-ch3 0) (<= vad-ch3 1024) (>= vad-kw3 0) (<= vad-kw3 1024)
            (= vad-c3 (* 4 (* vad-ch3 vad-kw3))) (>= vad-c3 0) (<= vad-c3 4194304)
+           (>= patch-size 0) (<= patch-size 32) (or (= kind 4) (= patch-size 0)) (or (not (= kind 4)) (>= patch-size 1))
+           (= pe-scr (* 12 (* patch-size patch-size))) (>= pe-scr 0) (<= pe-scr 12288)
            (>= need 64) (<= need 4194304)
            (or (= kind 3) (and (>= need attn) (>= need (* (/ (+ emb 31) 32) 36))))
            (or (not (= kind 2))
@@ -170,6 +187,7 @@
            (or (not (= kind 3))
                (and (>= need (* 4 vad-stft)) (>= need 1024)
                     (>= need vad-c0) (>= need vad-c1) (>= need vad-c2) (>= need vad-c3)))
+           (or (not (= kind 4)) (>= need pe-scr))
            (>= op-scratch 0)
            (or (<= op-scratch 64)
                (and (or (= kind 1) (= kind 2) (= kind 4))
@@ -180,7 +198,8 @@
                (and (= kind 3)
                     (or (<= op-scratch (* 4 vad-stft)) (<= op-scratch 1024)
                         (<= op-scratch vad-c0) (<= op-scratch vad-c1)
-                        (<= op-scratch vad-c2) (<= op-scratch vad-c3))))))
+                        (<= op-scratch vad-c2) (<= op-scratch vad-c3)))
+               (and (= kind 4) (<= op-scratch pe-scr)))))
     (ensures
       (and (>= result 64)
            (= (mod result 64) 0)

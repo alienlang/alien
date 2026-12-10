@@ -2490,7 +2490,7 @@ func xaBeX64LvRwSetcc(ins any, rem any, o0 any, out any, outLives any, lblToBid 
 func xaBeX64LvMovOvwP(o0 any, o0Op any, r any) any {
 	__xar_case_k := o0Op
 	switch __xar_case_k {
-	case 2, 14, 38, 135, 143, 40, 42, 44, 120, 148, 187, 56, 69, 77, 78, 139, 189:
+	case 2, 14, 38, 135, 143, 40, 42, 44, 120, 148, 187, 56, 69, 77, 189:
 		return (nth(1, o0) == r)
 	case 145:
 		return (nth(2, o0) == r)
@@ -2717,8 +2717,14 @@ func xaBeX64LvRwMovSubst(o0 any, o0Op any, r any, s any, rDeadP any) any {
 		} else {
 			return nil
 		}
-	case 56, 69, 78, 189, 139:
+	case 56, 69, 189:
 		if ((nth(2, o0) == r) && (alTruthy(rDeadP) || (nth(1, o0) == r))) {
+			return []any{o0Op, nth(1, o0), s}
+		} else {
+			return nil
+		}
+	case 78, 139:
+		if (alTruthy(rDeadP) && (nth(2, o0) == r) && (!(nth(1, o0) == r))) {
 			return []any{o0Op, nth(1, o0), s}
 		} else {
 			return nil

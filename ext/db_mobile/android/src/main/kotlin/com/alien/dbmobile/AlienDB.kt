@@ -41,8 +41,11 @@ enum class AlienDBStatus(val code: Int) {
     UNKNOWN_OUTCOME(-14),
     DURABILITY_LOST(-15),
     IO(-16),
-    NOT_OPEN(-17),
-    ALREADY_OPEN(-18);
+    NOT_OPEN(-100),
+    ALREADY_OPEN(-101),
+    UNSUPPORTED_PROFILE(-17),
+    AUTH_FAILED(-18),
+    WRONG_KEY(-19);
 
     companion object {
         fun fromCode(code: Int): AlienDBStatus =
@@ -81,8 +84,32 @@ enum class AlienDBDurabilityClass(val code: Int) {
 /** Result metadata returned when opening a database handle. */
 data class AlienDBOpenResult(
     val writable: Boolean,
-    val durabilityDegraded: Boolean
+    val durabilityDegraded: Boolean,
+    val manifestGeneration: Long = 0L
 )
+
+/** Result metadata returned from a sealed sync pass or step. */
+data class AlienDBSealedSyncResult(
+    val outEnvelope: ByteArray,
+    val kindOrChanged: Int,
+    val clockSkew: Boolean
+)
+
+/** Opt-in ADME v1 sealing key configuration for Android/Kotlin callers. Call wipe() when done. */
+class SealConfig(
+    val dbId: ByteArray,
+    val dekAtRest: ByteArray,
+    val groupId: Long = 0L,
+    val dekSync: ByteArray? = null,
+    val minGeneration: Long = 0L
+) {
+    /** Zeroize all key byte arrays held by this configuration. */
+    fun wipe() {
+        dbId.fill(0)
+        dekAtRest.fill(0)
+        dekSync?.fill(0)
+    }
+}
 
 /** Event emitted when a flush fails for already-appended frames in normal or full durability mode. */
 data class AlienDBDurabilityLossEvent(
@@ -590,12 +617,81 @@ internal object AlienDBNative {
     ): ByteArray?
 
     @JvmStatic
+    external fun nativeDbCreateSealed(
+        shellHandle: Long,
+        dbName: String,
+        durMode: Int,
+        heapBudgetBytes: Long,
+        dbId: ByteArray,
+        dekAtRest: ByteArray,
+        groupId: Long,
+        dekSync: ByteArray?,
+        createReq: ByteArray,
+        outStatus: IntArray
+    ): ByteArray?
+
+    @JvmStatic
     external fun nativeDbOpen(
         shellHandle: Long,
         dbName: String,
         requireWritable: Boolean,
         outFlags: IntArray
     ): Long
+
+    @JvmStatic
+    external fun nativeDbOpenSealed(
+        shellHandle: Long,
+        dbName: String,
+        requireWritable: Boolean,
+        dbId: ByteArray,
+        dekAtRest: ByteArray,
+        groupId: Long,
+        dekSync: ByteArray?,
+        minGeneration: Long,
+        outFlags: IntArray
+    ): Long
+
+    @JvmStatic
+    external fun nativeDbManifestGeneration(
+        dbHandle: Long,
+        outGen: LongArray
+    ): Int
+
+    @JvmStatic
+    external fun nativeDbSyncSeal(
+        dbHandle: Long,
+        direction: Int,
+        rawAdmc: ByteArray,
+        outStatus: IntArray
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeDbSyncOpen(
+        dbHandle: Long,
+        expectedDir: Int,
+        sealedEnv: ByteArray,
+        outStatus: IntArray
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeDbSyncPassSealed(
+        dbHandle: Long,
+        peerId: String,
+        passId: Long,
+        budgetRoundTrips: Long,
+        outMeta: IntArray
+    ): ByteArray?
+
+    @JvmStatic
+    external fun nativeDbSyncStepSealed(
+        dbHandle: Long,
+        role: Int,
+        peerId: String,
+        inSealedEnv: ByteArray,
+        physicalTimeMs: Long,
+        maxRespRows: Long,
+        outMeta: IntArray
+    ): ByteArray?
 
     @JvmStatic
     external fun nativeDbExecRaw(
@@ -974,11 +1070,189 @@ class AlienDB private constructor(
             synchronized(subscribersLock) {
                 hasOpenHandle = true
             }
+            val outGen = LongArray(1)
+            AlienDBNative.nativeDbManifestGeneration(opened, outGen)
             AlienDBOpenResult(
                 writable = outFlags[1] != 0,
-                durabilityDegraded = outFlags[2] != 0
+                durabilityDegraded = outFlags[2] != 0,
+                manifestGeneration = outGen[0]
             )
         }
+
+    /** Create a new ADME v1 sealed database under <dataDir>/no_backup/AlienDB-Mobile-v1/. */
+    suspend fun createSealed(
+        name: String,
+        seal: SealConfig,
+        durabilityMode: AlienDBDurabilityMode = AlienDBDurabilityMode.FULL,
+        heapBudgetBytes: Long = DEFAULT_HEAP_BUDGET_BYTES,
+        createRequest: ByteArray
+    ): ByteArray = runOnDbThread {
+        validateDatabaseName(name)
+        if (createRequest.isEmpty() || createRequest.size > MAX_REQUEST_BYTES) {
+            throw AlienDBException(AlienDBStatus.BAD_ARG, "create request exceeds 16 MiB ADMQ limit")
+        }
+        val shell = ensureShellLocked()
+        val outStatus = IntArray(1)
+        val resp = AlienDBNative.nativeDbCreateSealed(
+            shell,
+            name,
+            durabilityMode.code,
+            heapBudgetBytes,
+            seal.dbId,
+            seal.dekAtRest,
+            seal.groupId,
+            seal.dekSync,
+            createRequest,
+            outStatus
+        )
+        if (resp == null || outStatus[0] != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(outStatus[0]))
+        }
+        resp
+    }
+
+    /** Open an existing ADME v1 sealed database on the dedicated single-thread CoroutineDispatcher. */
+    suspend fun openSealed(
+        name: String,
+        seal: SealConfig,
+        requireWritable: Boolean = true
+    ): AlienDBOpenResult = runOnDbThread {
+        validateDatabaseName(name)
+        if (dbHandle != 0L) {
+            throw AlienDBException(AlienDBStatus.LOCKED, "database handle already open")
+        }
+        val shell = ensureShellLocked()
+        val outFlags = IntArray(3)
+        val opened = AlienDBNative.nativeDbOpenSealed(
+            shell,
+            name,
+            requireWritable,
+            seal.dbId,
+            seal.dekAtRest,
+            seal.groupId,
+            seal.dekSync,
+            seal.minGeneration,
+            outFlags
+        )
+        if (opened <= 0L || outFlags[0] != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(outFlags[0]))
+        }
+        dbHandle = opened
+        synchronized(subscribersLock) {
+            hasOpenHandle = true
+        }
+        val outGen = LongArray(1)
+        AlienDBNative.nativeDbManifestGeneration(opened, outGen)
+        AlienDBOpenResult(
+            writable = outFlags[1] != 0,
+            durabilityDegraded = outFlags[2] != 0,
+            manifestGeneration = outGen[0]
+        )
+    }
+
+    /** Return the authenticated manifest generation of the currently open database handle. */
+    suspend fun manifestGeneration(): Long = runOnDbThread {
+        if (dbHandle == 0L) {
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
+        }
+        val outGen = LongArray(1)
+        val rc = AlienDBNative.nativeDbManifestGeneration(dbHandle, outGen)
+        if (rc != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(rc))
+        }
+        outGen[0]
+    }
+
+    /** Seal a raw ADMC sync envelope with ADME v1 direction separation (1 = SyncReq, 2 = SyncResp). */
+    suspend fun syncSeal(direction: Int, rawAdmc: ByteArray): ByteArray = runOnDbThread {
+        if (dbHandle == 0L) {
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
+        }
+        val outStatus = IntArray(1)
+        val outEnv = AlienDBNative.nativeDbSyncSeal(dbHandle, direction, rawAdmc, outStatus)
+        if (outEnv == null || outStatus[0] != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(outStatus[0]))
+        }
+        outEnv
+    }
+
+    /** Open and authenticate an ADME v1 sealed ADMC sync envelope with expected direction (1 = SyncReq, 2 = SyncResp). */
+    suspend fun syncOpen(expectedDir: Int, sealedEnv: ByteArray): ByteArray = runOnDbThread {
+        if (dbHandle == 0L) {
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
+        }
+        val outStatus = IntArray(1)
+        val outAdmc = AlienDBNative.nativeDbSyncOpen(dbHandle, expectedDir, sealedEnv, outStatus)
+        if (outAdmc == null || outStatus[0] != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(outStatus[0]))
+        }
+        outAdmc
+    }
+
+    /** Initiate one ADME v1 sealed sync pass, returning a sealed SyncReq envelope. */
+    suspend fun syncPassSealed(
+        peerId: String,
+        passId: Long,
+        budgetRoundTrips: Long = 16L
+    ): AlienDBSealedSyncResult = runOnDbThread {
+        if (dbHandle == 0L) {
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
+        }
+        validateSigned61(passId)
+        validateSigned61(budgetRoundTrips)
+        val outMeta = IntArray(3)
+        val outEnv = AlienDBNative.nativeDbSyncPassSealed(
+            dbHandle,
+            peerId,
+            passId,
+            budgetRoundTrips,
+            outMeta
+        )
+        if (outEnv == null || outMeta[0] != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(outMeta[0]))
+        }
+        AlienDBSealedSyncResult(
+            outEnvelope = outEnv,
+            kindOrChanged = outMeta[1],
+            clockSkew = outMeta[2] != 0
+        )
+    }
+
+    /** Execute one ADME v1 sealed sync step with direction separation inferred from role (0 = responder, 1 = initiator). */
+    suspend fun syncStepSealed(
+        role: Int,
+        peerId: String,
+        inSealedEnv: ByteArray,
+        physicalTimeMs: Long = 0L,
+        maxRespRows: Long = 256L
+    ): AlienDBSealedSyncResult = runOnDbThread {
+        if (dbHandle == 0L) {
+            throw AlienDBException(AlienDBStatus.NOT_OPEN, "database handle is not open")
+        }
+        if (role != 0 && role != 1) {
+            throw AlienDBException(AlienDBStatus.BAD_ARG, "syncStepSealed role must be 0 or 1")
+        }
+        validateSigned61(physicalTimeMs)
+        validateSigned61(maxRespRows)
+        val outMeta = IntArray(3)
+        val outEnv = AlienDBNative.nativeDbSyncStepSealed(
+            dbHandle,
+            role,
+            peerId,
+            inSealedEnv,
+            physicalTimeMs,
+            maxRespRows,
+            outMeta
+        )
+        if (outEnv == null || outMeta[0] != AlienDBStatus.OK.code) {
+            throw AlienDBException(AlienDBStatus.fromCode(outMeta[0]))
+        }
+        AlienDBSealedSyncResult(
+            outEnvelope = outEnv,
+            kindOrChanged = outMeta[1],
+            clockSkew = outMeta[2] != 0
+        )
+    }
 
     /**
      * Execute one framed ADMQ request on the open database handle and return the ADMR response.
