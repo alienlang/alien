@@ -1913,9 +1913,10 @@
 ;;; safepoint whose live slots reach past the count known to be in [rbp-8], it stores nil into the slots below the new
 ;;; count that may not hold a GC-safe value yet and then stores the new count. Over a CFG that contains every real
 ;;; edge (indirect jumps reach every label; every call and external jump may reach a catch landing pad) it keeps:
-;;;  (1) every slot below the count held in [rbp-8] holds a value that is GC-safe right now: it was written (or
-;;;      nil-filled) after the last safepoint that left it unscanned, so a GC at ANY point, including an error path
-;;;      that allocates before unwinding, only scans valid values;
+;;;  (1) every slot below the count held in [rbp-8] holds a value that is GC-safe at every reachable safepoint or
+;;;      external transfer: it was written (or nil-filled) after the last safepoint that left it unscanned (slots
+;;;      unconditionally written in the entry straight-line prefix before any label, branch, external transfer, exit,
+;;;      or safepoint omit their dead prologue nil-fill because no GC can observe them before that write);
 ;;;  (2) at every safepoint, every slot that may be read afterwards (fall-through, landing pad, or by the callee
 ;;;      through a staged-argument pointer) is below the count, so the GC sees and updates it.
 ;;; Slots that may be read before any write (live at entry) are nil-filled in the prologue exactly as before, which
@@ -2215,7 +2216,7 @@
              ((or (vec-ref st 4) (not (null (vec-ref st 5)))) 'bail)
              ((not (null id)) (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 2 id i) (xa-gcd-flush gen kill evs)) st))
              ((vec-ref st 1) (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 7 i 0) (xa-gcd-flush gen kill evs)) st))
-             (t (xa-gcd-fwd (cdr xs) (fx+ i 1) gen kill evs st)))))
+             (t (xa-gcd-fwd (cdr xs) (fx+ i 1) 0 0 (cons (vec 8) (xa-gcd-flush gen kill evs)) st)))))
         ((7 8)
          (let ((id (get (vec-ref st 0) (car (cdr ins)))))
            (cond
@@ -2331,11 +2332,25 @@
 (def xa-gcd-zeros (k acc)
   (if (fx<= k 0) acc (xa-gcd-zeros (fx- k 1) (cons 0 acc))))
 
+;; Mask of GC slots unconditionally written (and never read before written) in the entry straight-line prefix
+;; before the first label, branch, exit, or safepoint. `evs` is in reverse program order, so the entry prefix
+;; is the final contiguous run of tag-0 `(vec 0 gen kill)` events.
+(def xa-gcd-entry-kill (evs gen kill)
+  (if (null evs)
+    (fxand kill (fxxor gen -1))
+    (let ((e (car evs)))
+      (if (fx= (vec-ref e 0) 0)
+        (xa-gcd-entry-kill (cdr evs)
+          (fxor (vec-ref e 1) (fxand gen (fxxor (vec-ref e 2) -1)))
+          (fxor kill (vec-ref e 2)))
+        (xa-gcd-entry-kill (cdr evs) 0 0)))))
+
 ;; Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
-;; count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
-;; count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
-;; safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
-;; every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+;; count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue or entry prefix, always
+;; scanned). The count known to be in [rbp-8] is F at every block region start (label) and the stored need after each
+;; store; a safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after
+;; nil-filling every dead slot between `l1` and `nd` (slots < `l1` were already scanned at every earlier safepoint in
+;; this straight-line region, while slots >= `l1` may hold stale pointers from an earlier GC and must be nil-filled).
 (def xa-gcd-decide (recs l rg base acc)
   (if (null recs)
     (reverse acc)
@@ -2347,7 +2362,7 @@
       (if (fx>= l1 nd)
         (xa-gcd-decide (cdr recs) l1 (vec-ref rc 2) base acc)
         (xa-gcd-decide (cdr recs) nd (vec-ref rc 2) base
-          (cons (list (vec-ref rc 3) (fxand (xa-gcd-lowmask nd) (fxxor (fxor le (xa-gcd-lowmask base)) -1)) nd) acc))))))
+          (cons (list (vec-ref rc 3) (fxand (xa-gcd-lowmask nd) (fxxor (fxor le (xa-gcd-lowmask l1)) -1)) nd) acc))))))
 
 ;; Prepend nil stores for every slot in mask m (slot i lives at [rbp-16-8i]) onto a reversed accumulator.
 (def xa-gcd-emit-fills (m i acc)
@@ -2437,7 +2452,9 @@
 ;; raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
 ;; materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
 ;; enter every such label.
-(def xa-gcd-run (chunks ns base dnew dold nogc cold)
+;; Extended entry point returning `(initmask plan count ekill)` or nil when the pass declines (`ekill` is the entry
+;; straight-line unconditionally-written slot mask, valid only for suppressing prologue nil-fills below the floor).
+(def xa-gcd-run-ex (chunks ns base dnew dold nogc cold)
   (if (or (fx<= ns base) (fx> ns 50) (null chunks))
     nil
     (let* ((lp (xa-gcd-label-ids (car chunks) (cdr chunks) 0 (map) nil nil))
@@ -2449,18 +2466,26 @@
       (if (or (eq fw 'bail) (not (fx= (nth 3 lp) (len ids))))
         nil
         (let* ((nl (len ids))
-               (sol (xa-gcd-solve (car fw) nl hids (apply vec (xa-gcd-zeros nl nil)) 0))
-               (fl (cond
-                     ((null sol) ns)
-                     ((not (xa-gcd-needs-above-p (cdr sol) base)) base)
-                     (t (let ((pos (apply vec (xa-gcd-label-pos (car fw) nil))))
-                          (xa-gcd-loop-floor (cdr sol) cold
-                            (xa-gcd-back-edges (car fw) pos hids (xa-gcd-iota nl nil) nil) pos base))))))
-          (if (fx>= fl ns)
+               (sol (xa-gcd-solve (car fw) nl hids (apply vec (xa-gcd-zeros nl nil)) 0)))
+          (if (null sol)
             nil
-            (list (fxand (fxor (xa-gcd-lowmask fl) (car sol)) (fxxor (xa-gcd-lowmask base) -1))
-                  (xa-gcd-decide (cdr sol) fl -1 fl nil)
-                  fl)))))))
+            (let* ((fl (if (not (xa-gcd-needs-above-p (cdr sol) base))
+                         base
+                         (let ((pos (apply vec (xa-gcd-label-pos (car fw) nil))))
+                           (xa-gcd-loop-floor (cdr sol) cold
+                             (xa-gcd-back-edges (car fw) pos hids (xa-gcd-iota nl nil) nil) pos base))))
+                   (ekill (if (fx<= fl base) 0 (xa-gcd-entry-kill (car fw) 0 0)))
+                   (initm (fxand (fxor (fxand (xa-gcd-lowmask fl) (fxxor ekill -1)) (car sol))
+                                 (fxxor (xa-gcd-lowmask base) -1)))
+                   (fullm (fxand (xa-gcd-lowmask ns) (fxxor (xa-gcd-lowmask base) -1))))
+              (if (and (fx>= fl ns) (fx= initm fullm))
+                nil
+                (list initm (if (fx>= fl ns) nil (xa-gcd-decide (cdr sol) fl -1 fl nil)) fl ekill)))))))))
+
+;; Public 3-tuple entry point returning `(initmask plan count)` or nil (see `xa-gcd-run-ex`).
+(def xa-gcd-run (chunks ns base dnew dold nogc cold)
+  (let ((r (xa-gcd-run-ex chunks ns base dnew dold nogc cold)))
+    (if (null r) nil (list (nth 0 r) (nth 1 r) (nth 2 r)))))
 
 ;; Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.
 (def xa-gas-mem ((base i64) (disp i64)) -> str

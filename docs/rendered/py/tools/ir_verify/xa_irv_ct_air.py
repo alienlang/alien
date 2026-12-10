@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1118,6 +1118,9 @@ def xct_rt_kind(name: str):
     elif (al_equal(name, "rt_b_secret_slot_aead_open_into") or
         al_equal(name, "rt_fbip_secret_slot_aead_open_into")):
         return "sslot-open-into"
+    elif (al_equal(name, "rt_b_i32_vec_argon2_fill_block") or
+        al_equal(name, "rt_fbip_i32_vec_argon2_fill_block")):
+        return "argon2-fill"
     elif al_equal(name, "rt_b_bytes_modexp_ct"):
         return "modexp"
     elif al_equal(name, "rt_b_strbuf_new"):
@@ -1216,6 +1219,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_aead(c, kind, name, args, site, where)
     elif (al_equal(kind, "sslot-seal-into") or al_equal(kind, "sslot-open-into")):
         return xct_rt_sslot_aead_into(c, al_equal(kind, "sslot-open-into"), name, args, site, where)
+    elif al_equal(kind, "argon2-fill"):
+        return xct_rt_argon2_fill(c, name, args, site, where)
     elif al_equal(kind, "modexp"):
         return xct_rt_modexp(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
@@ -1510,6 +1515,43 @@ def xct_rt_aead(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str, 
     )
     return (c3, ret)
 
+# True when v is statically known to be the exact tagged `nil` sentinel (word 7, non-pointer).
+def xct_exact_nil_p(v) -> bool:
+    return (
+        (al_bool(al_num_eq(xct_ko(v), 7)) and al_bool((xct_rs(v) is None)))
+        if al_truthy(xct_known_p(v))
+        else None
+    )
+
+# CT summary of `i32-vec-argon2-fill-block`: vector pointers, offsets, and xor flag must be public; joins input
+# content taints (skipping exact `nil` zero-block sentinels) and returns an `i64vec`-kinded result with public length.
+def xct_rt_argon2_fill(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    a3 = xct_arg(args, 3)
+    a4 = xct_arg(args, 4)
+    a5 = xct_arg(args, 5)
+    a6 = (xct_top() if (al_len(args) < 7) else xct_arg(args, 6))
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("dst pointer passed to " + name), where), a1, ("dst offset passed to " + name), where), a2, ("prev pointer passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, ("prev offset passed to " + name), where), a4, ("ref pointer passed to " + name), where), a5, ("ref offset passed to " + name), where), a6, ("xor flag passed to " + name), where)
+    dids = xct_base_ids(a0)
+    pids = (None if al_truthy(xct_exact_nil_p(a2)) else xct_base_ids(a2))
+    rids = (None if al_truthy(xct_exact_nil_p(a4)) else xct_base_ids(a4))
+    ids = append(dids, append(pids, rids))
+    fb = xav_str_starts_with_p(name, "rt_fbip_")
+    ms, mfx = xct_rg_read_meta(c2, ids)
+    s, fx = xct_rg_read_loop(c2, ids, 16, None, True)
+    c3 = (xct_viol(c2, (where + ": secret length passed to " + name)) if al_truthy(ms) else c2)
+    c4 = (xct_rg_write_loop(c3, dids, 16, s, None) if al_truthy(fb) else c3)
+    c5 = xct_rg_put(c4, site, None, s, None, "i64vec")
+    rs = (
+        xct_rs_union(map_put({}, site, True), xct_mem_rs(a0))
+        if al_truthy(fb)
+        else map_put({}, site, True)
+    )
+    return (c5, xct_with_rs(xct_ptr_av(site, "i64vec"), rs, None))
+
 # CT summary of `secret-slot-aead-{seal,open}-into` (`rt_b_` copy, `rt_fbip_` in place): dst/src/nonce/aad pointers,
 # alg, handle, lengths and src-len must all be public; secret SecretSlot key + src/aad/nonce content taint dst bytes
 # (with `open-into` returning a declassified `u8-vec | nil` verdict while keeping plaintext bytes secret-tainted).
@@ -1520,7 +1562,7 @@ def xct_rt_sslot_aead_into(c: XaiCfgMap, opn: bool, name: str, args: list[Any], 
     a3 = xct_arg(args, 3)
     a4 = xct_arg(args, 4)
     a5 = xct_arg(args, 5)
-    a6 = xct_arg(args, 6)
+    a6 = (xct_top() if (al_len(args) < 7) else xct_arg(args, 6))
     c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("dst pointer passed to " + name), where), a1, ("alg passed to " + name), where), a2, ("secret-slot handle passed to " + name), where)
     c2 = xct_need_pub(xct_need_pub(xct_need_pub(xct_need_pub(c1, a3, ("nonce pointer passed to " + name), where), a4, ("aad pointer passed to " + name), where), a5, ("src pointer passed to " + name), where), a6, ("src-len passed to " + name), where)
     dids = xct_base_ids(a0)

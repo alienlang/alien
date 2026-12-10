@@ -1179,7 +1179,7 @@ private func xavAmirRtArityBLo(_ nm: String, _ c5: Int64) -> Int64 {
             return 4
         } else if (nm == "rt_b_i32_vec_mask_range" || nm == "rt_b_i32_vec_filter_range") {
             return 5
-        } else if nm == "rt_b_i32_vec_pack_cond" {
+        } else if (nm == "rt_b_i32_vec_pack_cond" || nm == "rt_b_i32_vec_argon2_fill_block") {
             return 6
         } else if (xavStrStartsWithP(nm, "rt_b_i64_vec_") != nil || xavStrStartsWithP(nm, "rt_b_i32_vec_") != nil) {
             return 2

@@ -693,6 +693,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return "u8-vec";
   } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "secret-slot-aead-open-into")) {
     return "opt:u8-vec";
+  } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "i32-vec-argon2-fill-block")) {
+    return "i32-vec";
   } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "secret-slot-hmac-into")) {
     return int64_t{1};
   } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "secret-slot-hkdf-expand")) {
@@ -782,6 +784,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return "u8-vec";
     } else if (al_equal(idx, int64_t{3}) || al_equal(idx, int64_t{4})) {
       return "str";
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "i32-vec-argon2-fill-block")) {
+    if (al_equal(idx, int64_t{0})) {
+      return "i32-vec";
+    } else if (al_equal(idx, int64_t{2}) || al_equal(idx, int64_t{4})) {
+      return int64_t{0};
     } else {
       return int64_t{1};
     }
@@ -989,7 +999,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_fbip_u8_vec_resample_v16"
   ))) {
     return "u8-vec";
-  } else if (al_truthy(xa_str_in(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h"))) {
+  } else if (al_truthy(xa_str_in(
+    rtn,
+    "rt_b_u8_vec_resample_h",
+    "rt_fbip_u8_vec_resample_h",
+    "rt_b_i32_vec_argon2_fill_block",
+    "rt_fbip_i32_vec_argon2_fill_block"
+  ))) {
     return "i32-vec";
   } else if (al_truthy(xa_word_strbuf_rt_p(rtn))) {
     return "strbuf";
@@ -1082,6 +1098,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
                 "rt_aead_chacha20_avx2",
                 "rt_aead_chacha20_avx512",
                 "rt_aead_aes256_gcm_siv_hw",
+                "rt_argon2_fill_block_avx512",
+                "rt_argon2_fill_block_avx2",
                 "rt_media_hw_probe",
                 "rt_crc32_ieee_hw",
                 "rt_adler32_hw",
@@ -1292,7 +1310,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_b_u8_vec_deinterleave",
     "rt_fbip_u8_vec_deinterleave",
     "rt_b_u8_vec_interleave",
-    "rt_fbip_u8_vec_interleave"
+    "rt_fbip_u8_vec_interleave",
+    "rt_b_i32_vec_argon2_fill_block",
+    "rt_fbip_i32_vec_argon2_fill_block"
   );
 }
 
@@ -1339,6 +1359,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_fbip_i64_vec_ntt",
     "rt_sha512_blocks_hw",
     "rt_sha512_blocks_avx512",
+    "rt_argon2_fill_block_avx512",
+    "rt_argon2_fill_block_avx2",
     "rt_b_bytes_keccak_xof4x",
     "rt_ntt_avx2",
     "rt_b_i64_vec_pqmul",

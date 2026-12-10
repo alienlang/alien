@@ -1146,6 +1146,8 @@ pub fn xcl_policy(arch: String, name: String) -> Val {
             vec!["rt_aead_chacha20_avx2", 1, 1],
             vec!["rt_aead_chacha20_avx512", 1, 1],
             vec!["rt_aead_aes256_gcm_siv_hw", 1, 1],
+            vec!["rt_argon2_fill_block_avx512", 2, 0],
+            vec!["rt_argon2_fill_block_avx2", 2, 0],
             vec!["rt_sha512_blocks_hw", 2, 0],
             vec!["rt_sha512_blocks_avx512", 2, 0],
             vec!["rt_keccak1x_hw", 2, 0],
@@ -1213,6 +1215,8 @@ pub fn xcl_known_leaves(arch: String) -> Val {
                 "rt_aead_chacha20_avx2",
                 "rt_aead_chacha20_avx512",
                 "rt_aead_aes256_gcm_siv_hw",
+                "rt_argon2_fill_block_avx512",
+                "rt_argon2_fill_block_avx2",
                 "rt_sha512_blocks_hw",
                 "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
@@ -2441,6 +2445,8 @@ pub fn xcl_evex_form(mm: i64, pp: i64, o: i64, ll: i64, w: i64) -> (i64, i64) {
     } else if ((mm == 3) && (pp == 1)) {
         if al_truthy(&(member(o, vec![68, 37, 67, 3, 15]))) {
             cons(1, fv)
+        } else if ((o == 0) && (ll > 0) && al_truthy(&(w1))) {
+            cons(2, fv)
         } else if (o == 56) {
             cons(1, 16)
         } else if (o == 58) {

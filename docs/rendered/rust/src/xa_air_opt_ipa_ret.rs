@@ -4121,8 +4121,8 @@ fn xa_air_opt_sb_peel_fwd(b: i64, blocks: Vec<Val>, blkidx: Val) -> Val {
     }
 }
 
-/// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> (l.shl 3) -> [l.fix.word] -> (l.eq _ (i 8*K)) -> br`.
-/// Returns `(b-load K eq-on-hot hot-ref bval-nm bz-nm bsh-nm)` or nil.
+/// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> [(l.shl 3) -> [l.fix.word]] -> (l.eq _ K|8*K) -> br`.
+/// Returns `(b-load K t-ref f-ref bval-nm bz-nm bsh-nm)` or nil.
 // local
 fn xa_air_opt_sb_match_load(b_load: i64, s_nm: Val, idx_v: Val, tr_args: Val, blocks: Vec<Val>, blkidx: Val) -> Val {
     let lblk = al_vec_ref(blocks, b_load);
@@ -4138,7 +4138,8 @@ fn xa_air_opt_sb_match_load(b_load: i64, s_nm: Val, idx_v: Val, tr_args: Val, bl
         al_truthy(&(xa_air_opt_licm_var_p(head(tr_args)))) &&
         (nth(1, head(tr_args)) == idx_v)) { xa_air_v_param_name(head(lps)) } else { None }) });
     if (idx_ref.is_none() ||
-        (!((ni == 4) || (ni == 5))) ||
+        (ni < 3) ||
+        (ni > 5) ||
         tm.is_none() ||
         (!(xa_air_opt_licm_opstr(xa_air_term_op(tm)) == "br")) ||
         al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(lblk), "handler"))) ||
@@ -4147,14 +4148,11 @@ fn xa_air_opt_sb_match_load(b_load: i64, s_nm: Val, idx_v: Val, tr_args: Val, bl
     } else {
         let i0 = linsts[0];
         let i1 = linsts[1];
-        let i2 = linsts[2];
         let i_cmp = al_vec_ref(linsts, al_wrap((ni - 1)));
         let d0 = xa_air_inst_dsts(i0);
         let a0 = xa_air_inst_args(i0);
         let d1 = xa_air_inst_dsts(i1);
         let a1 = xa_air_inst_args(i1);
-        let d2 = xa_air_inst_dsts(i2);
-        let a2 = xa_air_inst_args(i2);
         let b8 = if ((xa_air_opt_licm_opstr(xa_air_inst_op(i0)) == "l.loadx") &&
                 pairp(d0) &&
                 tail(d0).is_none() &&
@@ -4182,19 +4180,27 @@ fn xa_air_opt_sb_match_load(b_load: i64, s_nm: Val, idx_v: Val, tr_args: Val, bl
         } else {
             None
         };
-        let bsh = if ((!bz.is_none()) &&
-                (xa_air_opt_licm_opstr(xa_air_inst_op(i2)) == "l.shl") &&
-                pairp(d2) &&
-                tail(d2).is_none() &&
-                (xa_list_len(a2) == 2) &&
-                al_truthy(&(xa_air_opt_licm_var_p(nth(0, a2)))) &&
-                (nth(1, nth(0, a2)) == bz) &&
-                (xa_air_opt_loop_imm(nth(1, a2)) == 3)) {
-            xa_air_v_dst_name(head(d2))
+        let bsh = if ((!bz.is_none()) && (ni >= 4)) {
+            {
+                let i2 = linsts[2];
+                let d2 = xa_air_inst_dsts(i2);
+                let a2 = xa_air_inst_args(i2);
+                if ((xa_air_opt_licm_opstr(xa_air_inst_op(i2)) == "l.shl") &&
+                    pairp(d2) &&
+                    tail(d2).is_none() &&
+                    (xa_list_len(a2) == 2) &&
+                    al_truthy(&(xa_air_opt_licm_var_p(nth(0, a2)))) &&
+                    (nth(1, nth(0, a2)) == bz) &&
+                    (xa_air_opt_loop_imm(nth(1, a2)) == 3)) {
+                    xa_air_v_dst_name(head(d2))
+                } else {
+                    sym("bad")
+                }
+            }
         } else {
             None
         };
-        let bval = if ((!bsh.is_none()) && (ni == 5)) {
+        let bval = if ((!bsh.is_none()) && (!(al_eq(bsh, sym("bad")))) && (ni == 5)) {
             {
                 let i3 = linsts[3];
                 let d3 = xa_air_inst_dsts(i3);
@@ -4216,27 +4222,39 @@ fn xa_air_opt_sb_match_load(b_load: i64, s_nm: Val, idx_v: Val, tr_args: Val, bl
         let dc = xa_air_inst_dsts(i_cmp);
         let ac = xa_air_inst_args(i_cmp);
         let tas = xa_air_term_args(tm);
-        let k8 = if ((!bsh.is_none()) &&
+        let cvar = if ((!bz.is_none()) &&
+                (!(al_eq(bsh, sym("bad")))) &&
                 (!(al_eq(bval, sym("bad")))) &&
                 (xa_air_opt_licm_opstr(xa_air_inst_op(i_cmp)) == "l.eq") &&
                 pairp(dc) &&
                 tail(dc).is_none() &&
                 (xa_list_len(ac) == 2) &&
                 al_truthy(&(xa_air_opt_licm_var_p(nth(0, ac)))) &&
-                (nth(1, nth(0, ac)) == bsh) &&
                 al_truthy(&(xa_air_opt_licm_var_p(nth(0, tas)))) &&
                 (nth(1, nth(0, tas)) == xa_air_v_dst_name(head(dc)))) {
-            xa_air_opt_loop_imm(nth(1, ac))
+            nth(1, nth(0, ac))
         } else {
             None
         };
-        if (numberp(k8) &&
-            (k8 >= 0) &&
-            (k8 <= 2040) &&
-            (al_mod(k8, 8) == 0) &&
+        let kv = {
+            let imm = (if cvar.is_none() { None } else { xa_air_opt_loop_imm(nth(1, ac)) });
+            if ((!bsh.is_none()) &&
+                (cvar == bsh) &&
+                numberp(imm) &&
+                (imm >= 0) &&
+                (imm <= 2040) &&
+                (al_mod(imm, 8) == 0)) {
+                (imm >> 3)
+            } else if ((cvar == bz) && numberp(imm) && (imm >= 0) && (imm <= 255)) {
+                imm
+            } else {
+                None
+            }
+        };
+        if (numberp(kv) &&
             al_truthy(&(xa_air_opt_loop_ref_p(nth(1, tas)))) &&
             al_truthy(&(xa_air_opt_loop_ref_p(nth(2, tas))))) {
-            vec![b_load, (k8 >> 3), nth(1, tas), nth(2, tas), bval, bz, bsh]
+            vec![b_load, kv, nth(1, tas), nth(2, tas), bval, bz, bsh]
         } else {
             None
         }

@@ -5407,7 +5407,7 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
   );
 }
 
-/// Portable fallback stubs for the five x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
+/// Portable fallback stubs for the seven x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
 [[nodiscard]] AlVal xa_air_rt_w1d_simd_x64_stubs() {
   return sexp(
     sexp(
@@ -5460,6 +5460,34 @@ template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
         sexp(al_sym("nblk"), al_sym("i64")),
         sexp(al_sym("rate"), al_sym("i64")),
         sexp(al_sym("rcp"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("i64")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), int64_t{0})
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_argon2_fill_block_avx512",
+      sexp(
+        sexp(al_sym("dstp"), al_sym("i64")),
+        sexp(al_sym("prevp"), al_sym("i64")),
+        sexp(al_sym("refp"), al_sym("i64")),
+        sexp(al_sym("xorp"), al_sym("i64"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("i64")),
+      sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("ret"), int64_t{0})
+    ),
+    sexp(
+      al_sym("routine"),
+      "rt_argon2_fill_block_avx2",
+      sexp(
+        sexp(al_sym("dstp"), al_sym("i64")),
+        sexp(al_sym("prevp"), al_sym("i64")),
+        sexp(al_sym("refp"), al_sym("i64")),
+        sexp(al_sym("xorp"), al_sym("i64"))
       ),
       al_sym("->"),
       sexp(al_sym("i64")),

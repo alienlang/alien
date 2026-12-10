@@ -4808,8 +4808,8 @@ func xaAirOptSbPeelFwd(b int64, blocks []any, blkidx any) any {
 	}
 }
 
-// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> (l.shl 3) -> [l.fix.word] -> (l.eq _ (i 8*K)) -> br`.
-// Returns `(b-load K eq-on-hot hot-ref bval-nm bz-nm bsh-nm)` or nil.
+// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> [(l.shl 3) -> [l.fix.word]] -> (l.eq _ K|8*K) -> br`.
+// Returns `(b-load K t-ref f-ref bval-nm bz-nm bsh-nm)` or nil.
 // local
 func xaAirOptSbMatchLoad(bLoad int64, sNm any, idxV any, trArgs any, blocks []any, blkidx any) any {
 	lblk := alVecRef(blocks, bLoad)
@@ -4833,7 +4833,8 @@ func xaAirOptSbMatchLoad(bLoad int64, sNm any, idxV any, trArgs any, blocks []an
 		}
 	}()
 	if ((idxRef == nil) ||
-		(!((ni == 4) || (ni == 5))) ||
+		(ni < 3) ||
+		(ni > 5) ||
 		(tm == nil) ||
 		(!(alEqual(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br"))) ||
 		alTruthy(xaAirOptLicmTagP(xaAirBlkAttrs(lblk), "handler")) ||
@@ -4842,14 +4843,11 @@ func xaAirOptSbMatchLoad(bLoad int64, sNm any, idxV any, trArgs any, blocks []an
 	} else {
 		i0 := alVecRef(linsts, 0)
 		i1 := alVecRef(linsts, 1)
-		i2 := alVecRef(linsts, 2)
 		iCmp := alVecRef(linsts, alWrap((ni - 1)))
 		d0 := xaAirInstDsts(i0)
 		a0 := xaAirInstArgs(i0)
 		d1 := xaAirInstDsts(i1)
 		a1 := xaAirInstArgs(i1)
-		d2 := xaAirInstDsts(i2)
-		a2 := xaAirInstArgs(i2)
 		b8 := func() any {
 			if (alEqual(xaAirOptLicmOpstr(xaAirInstOp(i0)), "l.loadx") &&
 				pairp(d0) &&
@@ -4882,21 +4880,27 @@ func xaAirOptSbMatchLoad(bLoad int64, sNm any, idxV any, trArgs any, blocks []an
 			}
 		}()
 		bsh := func() any {
-			if ((!(bz == nil)) &&
-				alEqual(xaAirOptLicmOpstr(xaAirInstOp(i2)), "l.shl") &&
-				pairp(d2) &&
-				(alTail(d2) == nil) &&
-				(xaListLen(a2) == 2) &&
-				alTruthy(xaAirOptLicmVarP(nth(0, a2))) &&
-				alEqual(nth(1, nth(0, a2)), bz) &&
-				alEqual(xaAirOptLoopImm(nth(1, a2)), 3)) {
-				return xaAirVDstName(alHead(d2))
+			if ((!(bz == nil)) && (ni >= 4)) {
+				i2 := alVecRef(linsts, 2)
+				d2 := xaAirInstDsts(i2)
+				a2 := xaAirInstArgs(i2)
+				if (alEqual(xaAirOptLicmOpstr(xaAirInstOp(i2)), "l.shl") &&
+					pairp(d2) &&
+					(alTail(d2) == nil) &&
+					(xaListLen(a2) == 2) &&
+					alTruthy(xaAirOptLicmVarP(nth(0, a2))) &&
+					alEqual(nth(1, nth(0, a2)), bz) &&
+					alEqual(xaAirOptLoopImm(nth(1, a2)), 3)) {
+					return xaAirVDstName(alHead(d2))
+				} else {
+					return alSym("bad")
+				}
 			} else {
 				return nil
 			}
 		}()
 		bval := func() any {
-			if ((!(bsh == nil)) && (ni == 5)) {
+			if ((!(bsh == nil)) && (!(alEq(bsh, alSym("bad")))) && (ni == 5)) {
 				i3 := alVecRef(linsts, 3)
 				d3 := xaAirInstDsts(i3)
 				a3 := xaAirInstArgs(i3)
@@ -4917,29 +4921,41 @@ func xaAirOptSbMatchLoad(bLoad int64, sNm any, idxV any, trArgs any, blocks []an
 		dc := xaAirInstDsts(iCmp)
 		ac := xaAirInstArgs(iCmp)
 		tas := xaAirTermArgs(tm)
-		k8 := func() any {
-			if ((!(bsh == nil)) &&
+		cvar := func() any {
+			if ((!(bz == nil)) &&
+				(!(alEq(bsh, alSym("bad")))) &&
 				(!(alEq(bval, alSym("bad")))) &&
 				alEqual(xaAirOptLicmOpstr(xaAirInstOp(iCmp)), "l.eq") &&
 				pairp(dc) &&
 				(alTail(dc) == nil) &&
 				(xaListLen(ac) == 2) &&
 				alTruthy(xaAirOptLicmVarP(nth(0, ac))) &&
-				alEqual(nth(1, nth(0, ac)), bsh) &&
 				alTruthy(xaAirOptLicmVarP(nth(0, tas))) &&
 				alEqual(nth(1, nth(0, tas)), xaAirVDstName(alHead(dc)))) {
-				return xaAirOptLoopImm(nth(1, ac))
+				return nth(1, nth(0, ac))
 			} else {
 				return nil
 			}
 		}()
-		if (numberp(k8) &&
-			(k8 >= 0) &&
-			(k8 <= 2040) &&
-			(alMod(k8, 8) == 0) &&
+		kv := func() any {
+			imm := func() any { if (cvar == nil) { return nil }; return xaAirOptLoopImm(nth(1, ac)) }()
+			if ((!(bsh == nil)) &&
+				alEqual(cvar, bsh) &&
+				numberp(imm) &&
+				(imm >= 0) &&
+				(imm <= 2040) &&
+				(alMod(imm, 8) == 0)) {
+				return alShr(imm, 3)
+			} else if (alEqual(cvar, bz) && numberp(imm) && (imm >= 0) && (imm <= 255)) {
+				return imm
+			} else {
+				return nil
+			}
+		}()
+		if (numberp(kv) &&
 			alTruthy(xaAirOptLoopRefP(nth(1, tas))) &&
 			alTruthy(xaAirOptLoopRefP(nth(2, tas)))) {
-			return []any{bLoad, alShr(k8, 3), nth(1, tas), nth(2, tas), bval, bz, bsh}
+			return []any{bLoad, kv, nth(1, tas), nth(2, tas), bval, bz, bsh}
 		} else {
 			return nil
 		}

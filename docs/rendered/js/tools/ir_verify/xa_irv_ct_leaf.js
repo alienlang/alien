@@ -1284,6 +1284,8 @@ function xclPolicy(arch, name) {
         ["rt_aead_chacha20_avx2", 1n, 1n],
         ["rt_aead_chacha20_avx512", 1n, 1n],
         ["rt_aead_aes256_gcm_siv_hw", 1n, 1n],
+        ["rt_argon2_fill_block_avx512", 2n, 0n],
+        ["rt_argon2_fill_block_avx2", 2n, 0n],
         ["rt_sha512_blocks_hw", 2n, 0n],
         ["rt_sha512_blocks_avx512", 2n, 0n],
         ["rt_keccak1x_hw", 2n, 0n],
@@ -1354,6 +1356,8 @@ function xclKnownLeaves(arch) {
         "rt_aead_chacha20_avx2",
         "rt_aead_chacha20_avx512",
         "rt_aead_aes256_gcm_siv_hw",
+        "rt_argon2_fill_block_avx512",
+        "rt_argon2_fill_block_avx2",
         "rt_sha512_blocks_hw",
         "rt_sha512_blocks_avx512",
         "rt_keccak1x_hw",
@@ -2653,6 +2657,8 @@ function xclEvexForm(mm, pp, o, ll, w) {
   } else if (((mm === 3n) && (pp === 1n))) {
     if (al_truthy(member(o, [68n, 37n, 67n, 3n, 15n]))) {
       return cons(1n, fv);
+    } else if (((o === 0n) && (ll > 0n) && al_truthy(w1))) {
+      return cons(2n, fv);
     } else if ((o === 56n)) {
       return cons(1n, 16n);
     } else if ((o === 58n)) {

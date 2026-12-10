@@ -1498,6 +1498,28 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 					fit61M,
 					fstore1,
 				)
+			} else if ((c2 == 108) &&
+				alEqual(opstr, "l.load") &&
+				alTruthy(xaAirVTypeIsP(xaAirVDstType(alHead(dsts)), "i64")) &&
+				pairp(alTail(alTail(args))) &&
+				alTruthy(xaAirOptLSrLenLoadFit61P(args, valtbl))) {
+				return xaAirOptLSrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					blocks,
+					tag0M,
+					ci64M,
+					cb1M,
+					notB1M,
+					defM,
+					subst,
+					[]any{alPut(fit61M, d0, true), allocM, fstore1},
+					tmpId,
+					accKeep,
+					nchgKeep,
+				)
 			} else if ((c2 == 108) && alEqual(opstr, "l.loadx") && pairp(args)) {
 				lxf := xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
 				return xaAirOptLSrInsts(
@@ -2523,7 +2545,12 @@ func xaAirOptLSrBinopFacts(insts []any, i int64, n int64, valtbl any, blocks any
 	ntag0 := func() any { if alTruthy(isT0) { return alPut(tag0M, d0, true) }; return tag0M }()
 	ndef := func() any {
 		if (alEqual(opstr, "l.shl") && (!(cb == nil)) && alTruthy(xaAirLFixnumFits(alTail(cb)))) {
-			return alPut(defM, d0, []any{alSym("shl"), a0, (alTail(cb) & 63)})
+			sh := (alTail(cb) & 63)
+			if (sh == 3) {
+				return alPut(alPut(defM, d0, []any{alSym("shl"), a0, sh}), "!s3!", true)
+			} else {
+				return alPut(defM, d0, []any{alSym("shl"), a0, sh})
+			}
 		} else if (alEqual(opstr, "l.add") &&
 			alEq(xaAirVOpTag(a0), alSym("var")) &&
 			(!(cb == nil)) &&
@@ -3193,6 +3220,9 @@ func xaAirOptLSrCompare(insts []any, i int64, n int64, valtbl any, blocks any, t
 				return nil
 			}
 		}()
+		shl3R := func() any { if ((zb == nil) && (selOp == nil) && (alLen(opstr) == 4) && alHas(defM, "!s3!")) { return xaAirOptLSrCmpShl3(opstr, a0, a1, ca, cb, attrs, defM, fit61M, valtbl, blocks) }; return nil }()
+		defM1 := func() any { if pairp(shl3R) { return alHead(shl3R) }; return defM }()
+		shl3 := func() any { if pairp(shl3R) { return alTail(shl3R) }; return nil }()
 		if (pairp(zb) && alTruthy(alTail(zb))) {
 			return xaAirOptLSrInsts(
 				insts,
@@ -3273,6 +3303,49 @@ func xaAirOptLSrCompare(insts []any, i int64, n int64, valtbl any, blocks any, t
 					nchgKeep,
 				)
 			}
+		} else if (pairp(shl3) && alEq(alHead(shl3), alSym("const"))) {
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				alPut(cb1M, d0, func() any { if alTruthy(alTail(shl3)) { return alSym("true") }; return alSym("false") }()),
+				notB1M,
+				defM1,
+				subst,
+				ext1,
+				tmpId,
+				xaAirOptLSrAcc(insts, i, xaAirOptLB1FoldInst(dsts, isrc, nil, alTail(shl3)), acc, chg, true),
+				true,
+			)
+		} else if (pairp(shl3) && alEq(alHead(shl3), alSym("cmp"))) {
+			return xaAirOptLSrInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				valtbl,
+				blocks,
+				tag0M,
+				ci64M,
+				cb1M,
+				notB1M,
+				defM1,
+				subst,
+				ext1,
+				tmpId,
+				xaAirOptLSrAcc(
+					insts,
+					i,
+					xaAirMkInst(dsts, nth(1, shl3), []any{nth(2, shl3), nth(3, shl3)}, nil, isrc, nil),
+					acc,
+					chg,
+					true,
+				),
+				true,
+			)
 		} else {
 			return xaAirOptLSrInsts(
 				insts,
@@ -3284,7 +3357,7 @@ func xaAirOptLSrCompare(insts []any, i int64, n int64, valtbl any, blocks any, t
 				ci64M,
 				cb1M,
 				notB1M,
-				defM,
+				defM1,
 				subst,
 				ext1,
 				tmpId,
@@ -4412,7 +4485,7 @@ func xaAirOptLThreadTerm(term any, insts any, ptM any, cbrM any) any {
 		t1 := alHead(cr)
 		cchg := alTail(cr)
 		if (!(cchg == nil)) {
-			return cr
+			return alCons(xaAirOptCollapseSameBr(t1), true)
 		} else {
 			opstr := alStr(xaAirTermOp(t1))
 			if ((alLen(ptM) > 0) &&
@@ -4421,7 +4494,8 @@ func xaAirOptLThreadTerm(term any, insts any, ptM any, cbrM any) any {
 				if (alTail(r) == nil) {
 					return alCons(t1, nil)
 				} else {
-					return alCons(xaAirMkTerm(xaAirTermOp(t1), alHead(r), xaAirTermSrc(t1), xaAirTermAttrs(t1)), true)
+					nt := xaAirMkTerm(xaAirTermOp(t1), alHead(r), xaAirTermSrc(t1), xaAirTermAttrs(t1))
+					return alCons(func() any { if alEqual(opstr, "br") { return xaAirOptCollapseSameBr(nt) }; return nt }(), true)
 				}
 			} else {
 				return alCons(t1, nil)

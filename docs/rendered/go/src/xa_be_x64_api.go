@@ -3156,7 +3156,7 @@ func xaBeX64Gcd(ir any, fr any, cmodIn any, cmodOut any, coldFirst any) any {
 			if (sp == nil) {
 				return nil
 			} else {
-				return xaGcdRun(
+				return xaGcdRunEx(
 					[]any{bodyGcd},
 					nTot,
 					k,
@@ -3172,13 +3172,23 @@ func xaBeX64Gcd(ir any, fr any, cmodIn any, cmodOut any, coldFirst any) any {
 		} else {
 			fl0 := nth(2, dyn)
 			plan0 := nth(1, dyn)
+			ekill := nth(3, dyn)
 			fl := xaBeX64GcdSafeFloor(bodyGcd, coldIdx, plan0, fl0, nTot)
-			if (fl >= nTot) {
+			init0 := alHead(dyn)
+			initm := func() any { if (fl == fl0) { return init0 }; return (((xaGcdLowmask(fl) & (ekill ^ -1)) | init0) & (xaGcdLowmask(k) ^ -1)) }()
+			fullm := (xaGcdLowmask(nTot) & (xaGcdLowmask(k) ^ -1))
+			if ((fl >= nTot) && (initm == fullm)) {
 				return ir
 			} else {
-				init0 := alHead(dyn)
-				initm := func() any { if (fl == fl0) { return init0 }; return ((xaGcdLowmask(fl) | init0) & (xaGcdLowmask(k) ^ -1)) }()
-				plan := func() any { if (fl == fl0) { return plan0 }; return xaBeX64GcdFilterPlan(plan0, fl, (xaGcdLowmask(fl) ^ -1), nil) }()
+				plan := func() any {
+					if (fl >= nTot) {
+						return nil
+					} else if (fl == fl0) {
+						return plan0
+					} else {
+						return xaBeX64GcdFilterPlan(plan0, fl, (xaGcdLowmask(fl) ^ -1), nil)
+					}
+				}()
 				sub := alWrap((alWrap((8 * alWrap((nTot - k)))) + nth(1, sp)))
 				pre := xaBeX64GcdSetCount(nth(0, sp), k, fl, nil)
 				acc := func() any { if (sub > 0) { return alCons([]any{12, 4, sub}, pre) }; return pre }()
