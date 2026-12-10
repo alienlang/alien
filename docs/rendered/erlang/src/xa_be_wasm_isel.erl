@@ -2667,8 +2667,8 @@ xa_be_wasm_lower_inst(Ins, Bi, Ii, Fx, Mc, Acc) ->
         end),
         (("l.load")("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load_opt(Ins, Bi, Ii, Fx, Mc, Acc)),
         (("l.store")("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store_opt(Ins, Bi, Ii, Fx, Mc, Acc)),
-        ("l.loadx")(xa_be_wasm_emit_loadx_opt(Ins, Bi, Fx, Mc, Acc)),
-        ("l.storex")(xa_be_wasm_emit_storex_opt(Ins, Bi, Fx, Mc, Acc)),
+        ("l.loadx")(xa_be_wasm_emit_loadx_opt(Ins, Bi, Ii, Fx, Mc, Acc)),
+        ("l.storex")(xa_be_wasm_emit_storex_opt(Ins, Bi, Ii, Fx, Mc, Acc)),
         ("l.store.wb")(xa_be_wasm_emit_store_wb(Ins, Fx, Mc, Acc)),
         ("l.alloc")(xa_be_wasm_emit_alloc(Ins, Bi, Ii, Fx, Mc, Acc)),
         ("l.alloc.fill")(xa_be_wasm_emit_alloc_fill(Ins, Bi, Ii, Fx, Mc, Acc)),
@@ -4336,7 +4336,12 @@ xa_be_wasm_emit_insts(Insts, I, N, Bi, Fx, Mc, Acc) ->
                 false -> case (not al_null(maps:get(al_wrap((al_wrap((Bi * 4294967296)) + I)), maps:get("vpair-pos", Fx, nil), nil))) of
                     true -> R = xa_be_wasm_emit_vpair(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), Fx, Mc, Acc),
                     xa_be_wasm_emit_insts(Insts, al_wrap((I + 2)), N, Bi, Fx, al_cdr(R), al_car(R));
-                    false -> R_1 = xa_be_wasm_lower_inst(Ins, Bi, I, Fx, Mc, Acc),
+                    false -> Src = xa_air_inst_src(Ins),
+                    Acc0 = case (is_number(Src) andalso (not al_null(xa_be_wasm_o(Mc, "dbg")))) of
+                        true -> al_cons([dbg, Src], Acc);
+                        false -> Acc
+                    end,
+                    R_1 = xa_be_wasm_lower_inst(Ins, Bi, I, Fx, Mc, Acc0),
                     A1 = case (al_truthy(maps:get("use-tlim8", Fx, nil)) andalso
                         al_truthy(xa_be_wasm_may_grow_p(Ins, maps:get("nogc", al_cdr(R_1), nil)))) of
                         true ->

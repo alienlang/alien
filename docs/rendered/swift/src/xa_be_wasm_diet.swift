@@ -4185,7 +4185,7 @@ private func xaBeWasmRootOps(_ ops: Any?, _ dm: Any?, _ constP: Any?, _ acc: Any
                 } else if kd == "bigint" {
                     return ("rt_init_bigs_wasm", ("rt_cstr_to_num", acc))
                 } else if (kd == "pair" || kd == "vec" || kd == "map") {
-                    return ("rt_b_cons", ("rt_b_vec", ("rt_b_map_from_pairs", ("rt_init_syms_wasm", ("rt_intern_buf_ptr", acc)))))
+                    return ("rt_b_cons", ("rt_b_vec", ("rt_w2p_alloc_vec_nil", ("rt_rem_slot", ("rt_b_map_from_pairs", ("rt_init_syms_wasm", ("rt_intern_buf_ptr", acc)))))))
                 } else {
                     return acc
                 }

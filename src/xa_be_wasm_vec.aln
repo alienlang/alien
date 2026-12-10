@@ -141,7 +141,7 @@
         (cons 'exports '(("check" 0 3) ("memory" 2 0)))))))
 
 ;; Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
-(def- xa-be-wasm-fpx-fixture-bytes (src) (!io !try !jit)
+(def- xa-be-wasm-fpx-fixture-bytes (src) (!io !fs-ro !try !jit)
   (let* ((parsed (xa-air-parse-str src))
          (raw (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
          (verified (xa-air-m4b-require-verified (xa-air-verify-mod-opts raw t)))
@@ -434,14 +434,16 @@
            (hdr (bytes-concat (list (bytes-byte b0) (bytes-byte b1) (bytes-byte b2) (bytes-byte b3)))))
       (xa-be-wasm-emit-packed-blob (cdr ents) (cons (list 48 s) (cons (list 48 hdr) acc))))))
 
-;; Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
-(def- xa-be-wasm-build-d7 (mod lbigs lquos lsyms)
-  (let* ((d0 (->> (xa-asm nil (label "xa_user_globals_start") (label "xa_const_globals_start"))
-               (xa-asm-lbl "xa_wasm_big_slots_start")
-               (xa-be-wasm-emit-zero-slots lbigs "xbig_" mod)
-               (xa-be-wasm-emit-zero-slots lquos "xq_" mod)
-               (xa-asm-lbl "xa_wasm_sym_slots_start")
-               (xa-be-wasm-emit-zero-slots lsyms "xsym_" mod)
+;; Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
+(def- xa-be-wasm-build-d7 (mod lbigs lquos lsyms qbss qdata)
+  (let* ((d0a (->> (xa-asm nil (label "xa_user_globals_start") (label "xa_const_globals_start"))
+                (xa-asm-lbl "xa_wasm_big_slots_start")
+                (xa-be-wasm-emit-zero-slots lbigs "xbig_" mod)
+                (xa-be-wasm-emit-zero-slots lquos "xq_" mod)
+                (xa-asm-lbl "xa_wasm_sym_slots_start")
+                (xa-be-wasm-emit-zero-slots lsyms "xsym_" mod)))
+         (d0b (if (null qbss) d0a (xa-append-fast qbss d0a)))
+         (d0 (->> d0b
                (xa-asm-lbl "xa_const_globals_end")
                (xa-asm-lbl "xa_mut_globals_start")
                (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod)
@@ -449,7 +451,7 @@
                (xa-asm-lbl "xa_user_globals_end")))
          (d1 (if (null lsyms) d0 (cons (list 50) (xa-be-wasm-emit-packed-blob lsyms (xa-asm d0 (label "xa_wasm_sym_blob"))))))
          (d2 (if (null lbigs) d1 (cons (list 50) (xa-be-wasm-emit-packed-blob lbigs (xa-asm d1 (label "xa_wasm_big_blob")))))))
-    d2))
+    (if (null qdata) d2 (xa-append-fast qdata d2))))
 
 ;; Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
 (def- xa-be-wasm-build-tail-rev (mod ref-final)
@@ -468,7 +470,8 @@
          (sr (xa-be-wasm-scan-recs pre-recs nimp oob-fidx (map) (map) (map)))
          (rt-blks (xa-be-wasm-split-data-blocks (xa-norm-insts (xa-be-wasm-rt-data bclo-refs)) nil nil nil nil nil))
          (owndata (xa-be-wasm-own-data))
-         (d7 (xa-be-wasm-build-d7 mod (get mc3 "live-bigs") (get mc3 "live-quos") (get mc3 "live-syms")))
+         (d7 (xa-be-wasm-build-d7 mod (get mc3 "live-bigs") (get mc3 "live-quos") (get mc3 "live-syms")
+               (get mc3 "qs-bss") (get mc3 "qs-data")))
          (raw-blks (xa-be-wasm-split-data-blocks (xa-norm-insts (xa-air-pool-raw-data (xa-cmod-xcmdata mod)))
                      nil nil nil nil nil))
          (base-ref (->> (put (put (put (map) "rt_static_roots_start" t) "rt_str_empty" t) "rt_semi_size" t)
@@ -518,7 +521,8 @@
                (res1 (xa-be-wasm-peep-setget res0 np))
                (pp (xa-obj-wasm-pp-body res1 np (nth 3 r) (nth 2 r) (xa-be-wasm-fidx "rt_wasm_oob_trap" mc))))
           (xa-be-wasm-finish-funcs-live (cdr recs) (fx+ idx 1) thunk-base live-seen amap (cdr tr)
-            (cons (list (car tr) (nth 2 pp) (nth 0 pp) (nth 1 pp) (nth 3 pp)) acc) (cons (nth 0 r) names)))))))
+            (cons (list (car tr) (nth 2 pp) (nth 0 pp) (nth 1 pp) (nth 3 pp)) acc)
+            (cons (nth 0 r) names)))))))
 
 ;;; ============================================================================
 ;;; Wasm32 User AIR Shaking, Closed-World Subtype Analysis & Compact Runtime Diet
@@ -925,24 +929,43 @@
       (cons (list "xa_init_program" nil nil nil nil)
         (->> mc (xa-be-wasm-mput "live-syms" nil) (xa-be-wasm-mput "live-bigs" nil)
           (xa-be-wasm-mput "live-quos" nil) (xa-be-wasm-mput "has-init" nil)))
-      (let* ((need-q (pairp lquos))
-             (fx (if need-q (xa-be-wasm-gen-fx 0 256) nil))
-             (a0 (if need-q (xa-be-wasm-pro fx mc nil) nil))
+      (let* ((qsr (xa-be-wasm-qs-build lquos mc))
+             (equos (nth 0 qsr))
+             (qbss (nth 1 qsr))
+             (qdata (nth 2 qsr))
+             (qnc (nth 3 qsr))
+             (qnr (nth 4 qsr))
+             (mc1 (nth 5 qsr))
+             (need-q (pairp equos))
+             (nslots (if need-q (xa-be-wasm-q-need-slots equos) 0))
+             (_chk (if need-q (xa-be-wasm-q-check-cap nslots mc1) t))
+             (fx (if need-q (xa-be-wasm-gen-fx 0 nslots) nil))
+             (a0 (if need-q (xa-be-wasm-pro fx mc1 nil) nil))
              (a1 (if (fx= nsyms 0)
                    a0
                    (->> a0
                      (xa-be-wasm-addr64 "xa_wasm_sym_slots_start" 0)
                      (xa-obj-wasm-i64-const nsyms)
                      (xa-be-wasm-addr64 "xa_wasm_sym_blob" 0)
-                     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_syms_wasm" mc)))))
+                     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_syms_wasm" mc1)))))
              (a2 (if (fx= nbigs 0)
                    a1
                    (->> a1
                      (xa-be-wasm-addr64 "xa_wasm_big_slots_start" 0)
                      (xa-obj-wasm-i64-const nbigs)
                      (xa-be-wasm-addr64 "xa_wasm_big_blob" 0)
-                     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_bigs_wasm" mc)))))
-             (r3 (if need-q (xa-be-wasm-init-quotes lquos fx mc a2) (cons a2 mc)))
+                     (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_bigs_wasm" mc1)))))
+             (a2q (if (fx= qnc 0)
+                    a2
+                    (->> a2
+                      (xa-be-wasm-addr32 "xa_qs_cells" 0)
+                      (xa-be-wasm-addr32 "xqp_all" 0)
+                      (xa-obj-wasm-i32-const qnc)
+                      (xa-be-wasm-addr32 "xa_qs_src" 0)
+                      (xa-be-wasm-addr32 "xa_qs_roots" 0)
+                      (xa-obj-wasm-i32-const qnr)
+                      (xa-obj-wasm-call (xa-be-wasm-fidx "rt_wasm_qs_unpack" mc1)))))
+             (r3 (if need-q (xa-be-wasm-init-quotes equos fx mc1 a2q) (cons a2q mc1)))
              (mc3 (cdr r3))
              (a4 (if has-top
                    (let* ((a (xa-obj-wasm-call (xa-be-wasm-fidx top-fn mc3) (car r3)))
@@ -952,7 +975,8 @@
              (a5 (if need-q (xa-be-wasm-epi fx mc3 a4) a4)))
         (cons (list "xa_init_program" nil nil (if need-q (xa-be-wasm-gen-locals) nil) a5)
           (->> mc3 (xa-be-wasm-mput "live-syms" lsyms) (xa-be-wasm-mput "live-bigs" lbigs)
-            (xa-be-wasm-mput "live-quos" lquos) (xa-be-wasm-mput "has-init" t)))))))
+            (xa-be-wasm-mput "live-quos" lquos) (xa-be-wasm-mput "qs-bss" qbss)
+            (xa-be-wasm-mput "qs-data" qdata) (xa-be-wasm-mput "has-init" t)))))))
 
 ;;; ============================================================================
 ;;; Wave 2: Zero-Sandbox AIR Pruning, Expression Treeing, Peepholes & Diet Stubs
@@ -1529,12 +1553,14 @@
     ((fx= (car xs) 33)
      (let* ((r1 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
             (idx (car r1))
-            (rest (cdr r1)))
+            (rest (cdr r1))
+            (sk (xa-obj-wasm-pp-skip-dbg rest acc))
+            (rest2 (car sk)))
        (if (and (fx>= idx np) (equal (get sc idx) 1) (equal (get gc idx) 1) (null (get tc idx))
-                (pairp rest) (not (pairp (car rest))) (fx= (car rest) 32))
-         (let ((r2 (xa-obj-wasm-pp-uleb (cdr rest) 0 1)))
+                (pairp rest2) (not (pairp (car rest2))) (fx= (car rest2) 32))
+         (let ((r2 (xa-obj-wasm-pp-uleb (cdr rest2) 0 1)))
            (if (fx= (car r2) idx)
-             (xa-be-wasm-peep-rw (cdr r2) np gc sc tc acc)
+             (xa-be-wasm-peep-rw (cdr r2) np gc sc tc (cdr sk))
              (let ((cp (xa-obj-wasm-pp-copy-imm 33 (cdr xs) (cons 33 acc))))
                (xa-be-wasm-peep-rw (car cp) np gc sc tc (cdr cp)))))
          (let ((cp (xa-obj-wasm-pp-copy-imm 33 (cdr xs) (cons 33 acc))))
@@ -1568,7 +1594,8 @@
     (list "__wasm_memcpy" (list "i64" "i64" "i64") nil (list 126 126 126) nil)
     (list "__wasm_memset" (list "i64" "i32" "i64") nil (list 126 127 126) nil)
     (list "__wasm_chk32" (list "i64") (list "i32") (list 126) (list 127))
-    (list "__wasm_chk32_off" (list "i64" "i64") (list "i32") (list 126 126) (list 127))))
+    (list "__wasm_chk32_off" (list "i64" "i64") (list "i32") (list 126 126) (list 127))
+    (list "rt_wasm_qs_unpack" (list "i32" "i32" "i32" "i32" "i32" "i32") nil (list 127 127 127 127 127 127) nil)))
 
 ;; Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
 (def- xa-be-wasm-pro-nat-body (ng mc)
@@ -1587,6 +1614,7 @@
 ;; Bodies of Wave 2 outlined compact helper stubs (`pro_nat`, `ld32`/`st32`, `x8`/`x4`, `div`/`rem`, `f64_to_i64`, `memcpy`/`memset`).
 (def xa-be-wasm-diet-stub-body (nm mc)
   (xa-be-wasm-str-case nm
+    ("rt_wasm_qs_unpack" (xa-be-wasm-qs-unpack-body))
     ("__wasm_pro_nat" (xa-be-wasm-pro-nat-body nil mc))
     ("__wasm_pro_nat_ng" (xa-be-wasm-pro-nat-body t mc))
     ("__wasm_ld32" (list nil (xa-be-wasm-asm nil (lget 0) (call-fn "__wasm_chk4" mc) (mem 52 2 0))))

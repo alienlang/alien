@@ -236,7 +236,7 @@ def xa_be_wasm_sdot_fixture_bytes(src):
 
 # Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 # local
-# !caps: (!io !try !jit)
+# !caps: (!io !fs-ro !try !jit)
 def xa_be_wasm_fpx_fixture_bytes(src):
     parsed = xa_air_parse_str(src)
     raw = (raise_err(tail(parsed)) if al_truthy(xa_air_err_p(parsed)) else tail(parsed))
@@ -625,9 +625,26 @@ def xa_be_wasm_emit_packed_blob(ents, acc):
         hdr = bytes_concat([bytes_byte(b0), bytes_byte(b1), bytes_byte(b2), bytes_byte(b3)])
         return xa_be_wasm_emit_packed_blob(tail(ents), cons([48, s], cons([48, hdr], acc)))
 
-# Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
+# Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
 # local
-def xa_be_wasm_build_d7(mod, lbigs, lquos, lsyms):
+def xa_be_wasm_build_d7(mod, lbigs, lquos, lsyms, qbss, qdata):
+    d0a = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            xa_be_wasm_emit_zero_slots(lsyms, "xsym_", mod, __th_5)
+                                    )(xa_asm_lbl("xa_wasm_sym_slots_start", __th_4))
+                            )(xa_be_wasm_emit_zero_slots(lquos, "xq_", mod, __th_3))
+                    )(xa_be_wasm_emit_zero_slots(lbigs, "xbig_", mod, __th_2))
+            )(xa_asm_lbl("xa_wasm_big_slots_start", __th_1))
+    )(xa_asm(None, label("xa_user_globals_start"), label("xa_const_globals_start")))
+    d0b = (d0a if (qbss is None) else xa_append_fast(qbss, d0a))
     d0 = (
         lambda __th_1:
             (
@@ -638,27 +655,12 @@ def xa_be_wasm_build_d7(mod, lbigs, lquos, lsyms):
                                 lambda __th_4:
                                     (
                                         lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            (
-                                                                                lambda __th_10:
-                                                                                    xa_asm_lbl("xa_user_globals_end", __th_10)
-                                                                            )(xa_asm_lbl("xa_mut_globals_end", __th_9))
-                                                                    )(xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod)), mod, __th_8))
-                                                            )(xa_asm_lbl("xa_mut_globals_start", __th_7))
-                                                    )(xa_asm_lbl("xa_const_globals_end", __th_6))
-                                            )(xa_be_wasm_emit_zero_slots(lsyms, "xsym_", mod, __th_5))
-                                    )(xa_asm_lbl("xa_wasm_sym_slots_start", __th_4))
-                            )(xa_be_wasm_emit_zero_slots(lquos, "xq_", mod, __th_3))
-                    )(xa_be_wasm_emit_zero_slots(lbigs, "xbig_", mod, __th_2))
-            )(xa_asm_lbl("xa_wasm_big_slots_start", __th_1))
-    )(xa_asm(None, label("xa_user_globals_start"), label("xa_const_globals_start")))
+                                            xa_asm_lbl("xa_user_globals_end", __th_5)
+                                    )(xa_asm_lbl("xa_mut_globals_end", __th_4))
+                            )(xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod)), mod, __th_3))
+                    )(xa_asm_lbl("xa_mut_globals_start", __th_2))
+            )(xa_asm_lbl("xa_const_globals_end", __th_1))
+    )(d0b)
     d1 = (
         d0
         if (lsyms is None)
@@ -669,7 +671,10 @@ def xa_be_wasm_build_d7(mod, lbigs, lquos, lsyms):
         if (lbigs is None)
         else cons([50], xa_be_wasm_emit_packed_blob(lbigs, xa_asm(d1, label("xa_wasm_big_blob"))))
     )
-    return d2
+    if (qdata is None):
+        return d2
+    else:
+        return xa_append_fast(qdata, d2)
 
 # Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
 # local
@@ -702,7 +707,7 @@ def xa_be_wasm_layout_data_shaken(pre_recs, nimp, export_fidxs, bclo_refs, mc3):
     sr = xa_be_wasm_scan_recs(pre_recs, nimp, oob_fidx, {}, {}, {})
     rt_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(bclo_refs)), None, None, None, None, None)
     owndata = xa_be_wasm_own_data()
-    d7 = xa_be_wasm_build_d7(mod, mc3.get("live-bigs"), mc3.get("live-quos"), mc3.get("live-syms"))
+    d7 = xa_be_wasm_build_d7(mod, mc3.get("live-bigs"), mc3.get("live-quos"), mc3.get("live-syms"), mc3.get("qs-bss"), mc3.get("qs-data"))
     raw_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(mod))), None, None, None, None, None)
     base_ref = (
         lambda __th_1:
@@ -1390,9 +1395,18 @@ def xa_be_wasm_gen_init_program_diet(top_fn, recs, mc0):
             )(mc)
         )
     else:
-        need_q = pairp(lquos)
-        fx = (xa_be_wasm_gen_fx(0, 256) if al_truthy(need_q) else None)
-        a0 = (xa_be_wasm_pro(fx, mc, None) if al_truthy(need_q) else None)
+        qsr = xa_be_wasm_qs_build(lquos, mc)
+        equos = nth(0, qsr)
+        qbss = nth(1, qsr)
+        qdata = nth(2, qsr)
+        qnc = nth(3, qsr)
+        qnr = nth(4, qsr)
+        mc1 = nth(5, qsr)
+        need_q = pairp(equos)
+        nslots = (xa_be_wasm_q_need_slots(equos) if al_truthy(need_q) else 0)
+        _chk = (xa_be_wasm_q_check_cap(nslots, mc1) if al_truthy(need_q) else True)
+        fx = (xa_be_wasm_gen_fx(0, nslots) if al_truthy(need_q) else None)
+        a0 = (xa_be_wasm_pro(fx, mc1, None) if al_truthy(need_q) else None)
         a1 = (
             a0
             if al_num_eq(nsyms, 0)
@@ -1404,7 +1418,7 @@ def xa_be_wasm_gen_init_program_diet(top_fn, recs, mc0):
                                 lambda __th_3:
                                     (
                                         lambda __th_4:
-                                            xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc), __th_4)
+                                            xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), __th_4)
                                     )(xa_be_wasm_addr64("xa_wasm_sym_blob", 0, __th_3))
                             )(xa_obj_wasm_i64_const(nsyms, __th_2))
                     )(xa_be_wasm_addr64("xa_wasm_sym_slots_start", 0, __th_1))
@@ -1421,13 +1435,39 @@ def xa_be_wasm_gen_init_program_diet(top_fn, recs, mc0):
                                 lambda __th_3:
                                     (
                                         lambda __th_4:
-                                            xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", mc), __th_4)
+                                            xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", mc1), __th_4)
                                     )(xa_be_wasm_addr64("xa_wasm_big_blob", 0, __th_3))
                             )(xa_obj_wasm_i64_const(nbigs, __th_2))
                     )(xa_be_wasm_addr64("xa_wasm_big_slots_start", 0, __th_1))
             )(a1)
         )
-        r3 = (xa_be_wasm_init_quotes(lquos, fx, mc, a2) if al_truthy(need_q) else cons(a2, mc))
+        a2q = (
+            a2
+            if al_num_eq(qnc, 0)
+            else (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    (
+                                                        lambda __th_6:
+                                                            (
+                                                                lambda __th_7:
+                                                                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_qs_unpack", mc1), __th_7)
+                                                            )(xa_obj_wasm_i32_const(qnr, __th_6))
+                                                    )(xa_be_wasm_addr32("xa_qs_roots", 0, __th_5))
+                                            )(xa_be_wasm_addr32("xa_qs_src", 0, __th_4))
+                                    )(xa_obj_wasm_i32_const(qnc, __th_3))
+                            )(xa_be_wasm_addr32("xqp_all", 0, __th_2))
+                    )(xa_be_wasm_addr32("xa_qs_cells", 0, __th_1))
+            )(a2)
+        )
+        r3 = (xa_be_wasm_init_quotes(equos, fx, mc1, a2q) if al_truthy(need_q) else cons(a2q, mc1))
         mc3 = tail(r3)
         a4 = (
             (
@@ -1455,7 +1495,13 @@ def xa_be_wasm_gen_init_program_diet(top_fn, recs, mc0):
                                 lambda __th_3:
                                     (
                                         lambda __th_4:
-                                            xa_be_wasm_mput("has-init", True, __th_4)
+                                            (
+                                                lambda __th_5:
+                                                    (
+                                                        lambda __th_6:
+                                                            xa_be_wasm_mput("has-init", True, __th_6)
+                                                    )(xa_be_wasm_mput("qs-data", qdata, __th_5))
+                                            )(xa_be_wasm_mput("qs-bss", qbss, __th_4))
                                     )(xa_be_wasm_mput("live-quos", lquos, __th_3))
                             )(xa_be_wasm_mput("live-bigs", lbigs, __th_2))
                     )(xa_be_wasm_mput("live-syms", lsyms, __th_1))
@@ -2569,16 +2615,18 @@ def xa_be_wasm_peep_rw(xs, np, gc, sc, tc, acc):
         r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1)
         idx = head(r1)
         rest = tail(r1)
+        sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
+        rest2 = head(sk)
         if ((idx >= np) and
             al_equal(sc.get(idx), 1) and
             al_equal(gc.get(idx), 1) and
             (tc.get(idx) is None) and
-            pairp(rest) and
-            (not pairp(head(rest))) and
-            al_num_eq(head(rest), 32)):
-            r2 = xa_obj_wasm_pp_uleb(tail(rest), 0, 1)
+            pairp(rest2) and
+            (not pairp(head(rest2))) and
+            al_num_eq(head(rest2), 32)):
+            r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1)
             if al_num_eq(head(r2), idx):
-                return xa_be_wasm_peep_rw(tail(r2), np, gc, sc, tc, acc)
+                return xa_be_wasm_peep_rw(tail(r2), np, gc, sc, tc, tail(sk))
             else:
                 cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc))
                 return xa_be_wasm_peep_rw(head(cp), np, gc, sc, tc, tail(cp))
@@ -2615,7 +2663,14 @@ def xa_be_wasm_diet_stub_specs():
         ["__wasm_memcpy", ["i64", "i64", "i64"], None, [126, 126, 126], None],
         ["__wasm_memset", ["i64", "i32", "i64"], None, [126, 127, 126], None],
         ["__wasm_chk32", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]]
+        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
+        [
+            "rt_wasm_qs_unpack",
+            ["i32", "i32", "i32", "i32", "i32", "i32"],
+            None,
+            [127, 127, 127, 127, 127, 127],
+            None
+        ]
     ]
 
 # Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
@@ -2663,6 +2718,7 @@ def xa_be_wasm_pro_nat_body(ng, mc):
 def xa_be_wasm_diet_stub_body(nm, mc):
     return xa_be_wasm_str_case(
         nm,
+        "rt_wasm_qs_unpack"(xa_be_wasm_qs_unpack_body()),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(True, mc)),
         "__wasm_ld32"([None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),

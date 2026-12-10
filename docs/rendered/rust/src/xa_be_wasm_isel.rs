@@ -2513,8 +2513,8 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
         ),
         ("l.load"("l.load.imm", "l.load.acq", "l.load.sc"))(xa_be_wasm_emit_load_opt(ins, bi, ii, fx, mc, acc)),
         ("l.store"("l.store.rel", "l.store.sc"))(xa_be_wasm_emit_store_opt(ins, bi, ii, fx, mc, acc)),
-        "l.loadx"(xa_be_wasm_emit_loadx_opt(ins, bi, fx, mc, acc)),
-        "l.storex"(xa_be_wasm_emit_storex_opt(ins, bi, fx, mc, acc)),
+        "l.loadx"(xa_be_wasm_emit_loadx_opt(ins, bi, ii, fx, mc, acc)),
+        "l.storex"(xa_be_wasm_emit_storex_opt(ins, bi, ii, fx, mc, acc)),
         "l.store.wb"(xa_be_wasm_emit_store_wb(ins, fx, mc, acc)),
         "l.alloc"(xa_be_wasm_emit_alloc(ins, bi, ii, fx, mc, acc)),
         "l.alloc.fill"(xa_be_wasm_emit_alloc_fill(ins, bi, ii, fx, mc, acc)),
@@ -3962,7 +3962,13 @@ pub fn xa_be_wasm_emit_insts(insts: Val, i: Val, n: Val, bi: Val, fx: Val, mc: V
             let r = xa_be_wasm_emit_vpair(ins, xa_air_v_inst_at(insts, al_wrap((i + 1))), fx, mc, acc);
             xa_be_wasm_emit_insts(insts, al_wrap((i + 2)), n, bi, fx, tail(r), head(r))
         } else {
-            let r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc);
+            let src = xa_air_inst_src(ins);
+            let acc0 = if (numberp(src) && (!(xa_be_wasm_o(mc, "dbg")).is_none())) {
+                cons(vec![sym("dbg"), src], acc)
+            } else {
+                acc
+            };
+            let r = xa_be_wasm_lower_inst(ins, bi, i, fx, mc, acc0);
             let a1 = if (al_truthy(&(fx.get("use-tlim8"))) &&
                     al_truthy(&(xa_be_wasm_may_grow_p(ins, tail(r).get("nogc"))))) {
                 xa_obj_wasm_local_set(fx.get("tlim8"), xa_obj_wasm_global_get(xa_be_wasm_g_lim(8), head(r)))
