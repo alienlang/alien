@@ -1678,6 +1678,22 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{0}, "rt_ffi_state_get", "rt_clo_ffi_state_get");
   } else if (al_equal(name, "ffi-state-set")) {
     return al_list(int64_t{1}, "rt_ffi_state_set", "rt_clo_ffi_state_set");
+  } else if (al_equal(name, "ffi-handle-new")) {
+    return al_list(int64_t{1}, "rt_ffi_handle_new", "rt_clo_ffi_handle_new");
+  } else if (al_equal(name, "ffi-handle-get")) {
+    return al_list(int64_t{1}, "rt_ffi_handle_get", "rt_clo_ffi_handle_get");
+  } else if (al_equal(name, "ffi-handle-set")) {
+    return al_list(int64_t{2}, "rt_ffi_handle_set", "rt_clo_ffi_handle_set");
+  } else if (al_equal(name, "ffi-handle-take")) {
+    return al_list(int64_t{1}, "rt_ffi_handle_take", "rt_clo_ffi_handle_take");
+  } else if (al_equal(name, "ffi-handle-put")) {
+    return al_list(int64_t{2}, "rt_ffi_handle_put", "rt_clo_ffi_handle_put");
+  } else if (al_equal(name, "ffi-handle-poison")) {
+    return al_list(int64_t{1}, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison");
+  } else if (al_equal(name, "ffi-handle-free")) {
+    return al_list(int64_t{1}, "rt_ffi_handle_free", "rt_clo_ffi_handle_free");
+  } else if (al_equal(name, "ffi-handle-valid-p")) {
+    return al_list(int64_t{1}, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p");
   } else if (al_equal(name, "ffi-secret-alloc")) {
     return al_list(int64_t{1}, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc");
   } else if (al_equal(name, "ffi-zeroize!")) {
@@ -4800,6 +4816,10 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
       "strbuf-len",
       "ffi-alloc-buf",
       "ffi-secret-alloc",
+      "ffi-handle-new",
+      "ffi-handle-poison",
+      "ffi-handle-free",
+      "ffi-handle-valid-p",
       "i64-popcnt",
       "i64-ctz",
       "i64-clz"
@@ -4838,7 +4858,9 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
         "ffi-read-u32",
         "ffi-read-u32-be",
         "ffi-read-u8",
-        "ffi-zeroize!"
+        "ffi-zeroize!",
+        "ffi-handle-set",
+        "ffi-handle-put"
       ))) {
       return int64_t{1};
     } else {

@@ -23,6 +23,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
   - [Packed `i64-vec` (`7`)](#packed-i64-vec-7)
   - [Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`24`)](#native-scalar-f64--256-bit-avx2fma3-f64-vec-24)
   - [Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)](#zero-copy-ffi-simd-linear-algebra-ffi-2)
+  - [Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)](#per-thread-gc-rooted-ffi-library-handles-ffi-8)
   - [IEEE-754 Bit Casts (`2`)](#ieee-754-bit-casts-2)
   - [Packed 8-Wide AVX2 `f32-vec` (`10`)](#packed-8-wide-avx2-f32-vec-10)
   - [`f32` Gather-Dot, Best-First Beam & Compact-Code Primitives (`12`)](#f32-gather-dot-best-first-beam--compact-code-primitives-12)
@@ -477,12 +478,12 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
 - **[`funcall`](../src/xa_air_rt_w1_sys.aln#L136):**
   - **Signature:** `(funcall f arg ...)`
   - **Cap:** `pure` *(or `!dyn`)*
-  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L2143)); see [Tail Calls](language-guide.md#tail-calls).
+  - **Description:** Invoke closure/builtin `f` with arguments. Proper O(1)-stack tail call in tail position (including functions with `-> any`, `-> bool`, or built-in scalar/collection return types via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L2151)); see [Tail Calls](language-guide.md#tail-calls).
 - **[`apply`](../src/xa_air_rt_w1_sys.aln#L144):**
   - **Signature:** `(apply f a ... xs)`
   - **Cap:** `pure` *(or `!dyn`)*
   - **Description:** Invoke `f` with leading args plus list `xs`. Accepts arbitrarily long lists for variadic `+`, `*`, `list`, `vec`, `append`, `cat`; all other callees capped at **1,030 arguments** with named arity diagnostics.
-- **[`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2634):**
+- **[`parse-lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2661):**
   - **Signature:** `(parse-lisp src)`
   - **Cap:** `pure`
   - **Description:** Parse string `src` into a list of S-expressions (supports `#(...)`, `|...|`, `f64` literals). Available in AOT, `--jit-aln`, and both sandbox tiers. Raises `Expected string` on non-string input, or `Unexpected ')'`, `Unclosed '(' ...`, `Dangling quote ...`, `Unterminated string literal`, or `Unterminated |symbol|` on malformed input. For pure non-trapping parsing, see [`try-parse-lisp`](#safe-container-lookups--pure-parse-embedded-stdlib-6).
@@ -490,7 +491,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(format-sexp x)`
   - **Cap:** `pure`
   - **Description:** Print `x` as a round-trippable S-expression string (Ryu shortest decimal for `f64`, `|...|` escaping for special symbols).
-- **[`format-program`](../src/xa_air_rt_w1_sys_gc_b.aln#L2828):**
+- **[`format-program`](../src/xa_air_rt_w1_sys_gc_b.aln#L2855):**
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
@@ -522,7 +523,7 @@ Unshadowed predicates drive **flow-sensitive type narrowing** on nullable `(? T)
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
-- **[`cli-args`](../src/xa_air_rt_w1_sys_gc_b.aln#L2315):**
+- **[`cli-args`](../src/xa_air_rt_w1_sys_gc_b.aln#L2342):**
   - **Signature:** `(cli-args)`
   - **Cap:** `!io`
   - **Description:** Return program user arguments (after `--` or runtime flags) as a list of strings.
@@ -903,14 +904,51 @@ Explicit fused arithmetic and half-precision conversions are pure (`--caps none`
 
 ### Zero-Copy FFI SIMD Linear Algebra (`!ffi`, `2`)
 
-- **[`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1929):**
+- **[`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1937):**
   - **Signature:** `(ffi-f64-dot-ptr a-ptr b-ptr n)`
   - **Cap:** `!ffi`
   - **Description:** Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`).
-- **[`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1930):**
+- **[`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1938):**
   - **Signature:** `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)`
   - **Cap:** `!ffi`
   - **Description:** Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`).
+
+### Per-Thread GC-Rooted FFI Library Handles (`!ffi`, `8`)
+
+Per-thread, GC-rooted opaque handle table (62 slots per thread context, 48-bit process-unique atomic generations) for `--lib` C-ABI and `wasm32` libraries. Fail closed in Tier-1 sandboxes, parallel pool workers, and ACR green actors; `alien_lib_thread_detach` returns busy (`-1`) while live or busy handles remain on the thread; any trapping `export-c` call automatically poisons busy handles on unwind (native `rt_ffi_set_last_err_val`, `wasm32` `rt_wasm_reset_state`, and `wasm32` EH catch blocks) without touching idle sibling handles.
+
+- **[`ffi-handle-new`](../src/xa_air_lower.aln#L1902):**
+  - **Signature:** `(ffi-handle-new val)`
+  - **Cap:** `!ffi`
+  - **Description:** Allocate a per-thread GC-rooted handle storing `val` (marking active `with-arena` frames dirty) and return its positive 56-bit generation-tagged token (`0` when all 62 slots are occupied).
+- **[`ffi-handle-get`](../src/xa_air_lower.aln#L1903):**
+  - **Signature:** `(ffi-handle-get h)`
+  - **Cap:** `!ffi`
+  - **Description:** Return the value stored in live-idle handle `h`, or `nil` if `h` is invalid, stale, freed, busy, or poisoned.
+- **[`ffi-handle-set`](../src/xa_air_lower.aln#L1904):**
+  - **Signature:** `(ffi-handle-set h val)`
+  - **Cap:** `!ffi`
+  - **Description:** Replace the value stored in live-idle handle `h` (marking active arenas dirty); returns `1` on success or `0` otherwise.
+- **[`ffi-handle-take`](../src/xa_air_lower.aln#L1905):**
+  - **Signature:** `(ffi-handle-take h)`
+  - **Cap:** `!ffi`
+  - **Description:** Transition live-idle handle `h` to busy (`valid-p == 2`), keeping its value GC-rooted and rejecting reentrant `take`/`get`/`set`/`free` calls; returns the stored value, or `nil` if not live-idle.
+- **[`ffi-handle-put`](../src/xa_air_lower.aln#L1906):**
+  - **Signature:** `(ffi-handle-put h val)`
+  - **Cap:** `!ffi`
+  - **Description:** Commit `val` into busy handle `h` (marking active arenas dirty) and transition it back to idle (`valid-p == 1`); returns `1` on success or `0` if not busy/matching.
+- **[`ffi-handle-poison`](../src/xa_air_lower.aln#L1907):**
+  - **Signature:** `(ffi-handle-poison h)`
+  - **Cap:** `!ffi`
+  - **Description:** Poison occupied handle `h`, dropping its GC root and clearing busy/live bits while preserving its generation until freed; returns `1` on success or `0` otherwise.
+- **[`ffi-handle-free`](../src/xa_air_lower.aln#L1908):**
+  - **Signature:** `(ffi-handle-free h)`
+  - **Cap:** `!ffi`
+  - **Description:** Free a non-busy occupied handle `h` (live-idle or poisoned); returns `1` on success or `0` if invalid, stale, or busy.
+- **[`ffi-handle-valid-p`](../src/xa_air_lower.aln#L1909):**
+  - **Signature:** `(ffi-handle-valid-p h)`
+  - **Cap:** `!ffi`
+  - **Description:** Return `1` when `h` is live-idle, `2` when live-busy, `-1` when poisoned, or `0` when invalid, stale, freed, or owned by another thread.
 
 > **Coercion & numerical rules for `f64-vec`**:
 > - Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
@@ -1991,7 +2029,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
 
 ### OS, Filesystem & Process Syscalls
 
-- **[`sys-argv`](../src/xa_air_rt_w1_sys_gc_b.aln#L2318):**
+- **[`sys-argv`](../src/xa_air_rt_w1_sys_gc_b.aln#L2345):**
   - **Signature:** `(sys-argv)`
   - **Cap:** `!io`
   - **Description:** Raw process `argv` vector from the Linux kernel as a list of strings.
@@ -1999,7 +2037,7 @@ All `xa-jit-*` builtins require the **`!jit`** capability and the embedded compi
   - **Signature:** `(sys-time-ns)`
   - **Cap:** `!io`
   - **Description:** Current monotonic/system timestamp in nanoseconds.
-- **[`sys-wall-seconds`](../src/xa_air_rt_w1_sys_gc_b.aln#L2347):**
+- **[`sys-wall-seconds`](../src/xa_air_rt_w1_sys_gc_b.aln#L2374):**
   - **Signature:** `(sys-wall-seconds)`
   - **Cap:** `!io`
   - **Description:** Current Unix epoch wall-clock time in whole seconds (`CLOCK_REALTIME`; Linux vDSO under `--acr`, OS PAL on Darwin/Windows, WASI realtime on `wasm32-wasi`), or `-1` on error (always on hostless `wasm32-unknown-unknown`, which has no wall clock).

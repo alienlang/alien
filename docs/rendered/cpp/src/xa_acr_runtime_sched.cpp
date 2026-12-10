@@ -13996,6 +13996,16 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                 al_sym("!="),
                 sexp(al_sym("load"), al_sym("i64"), al_sym("tp"), int64_t{70056}),
                 int64_t{0}
+              ),
+              sexp(
+                al_sym("!="),
+                sexp(al_sym("load"), al_sym("i64"), al_sym("tp"), int64_t{73696}),
+                int64_t{0}
+              ),
+              sexp(
+                al_sym("!="),
+                sexp(al_sym("load"), al_sym("i64"), al_sym("tp"), int64_t{73704}),
+                int64_t{0}
               )
             ),
             sexp(al_sym("ret"), int64_t{0})

@@ -5386,6 +5386,8 @@ func xaAcrLinksParkDirect() any {
 						[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 69648}, 0},
 						[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 69720}, 0},
 						[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 70056}, 0},
+						[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 73696}, 0},
+						[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("tp"), 73704}, 0},
 					},
 					[]any{alSym("ret"), 0},
 				},

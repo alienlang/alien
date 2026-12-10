@@ -390,6 +390,8 @@ fn xa_be_a64_rt_data_globals_base_core() -> Val {
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_next_local_id"],
         vec![sym("u64"), 2],
+        vec![sym("lbl"), "rt_ffi_handle_next_gen"],
+        vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_actor_lock"],
         vec![sym("u64"), 0],
         vec![sym("lbl"), "rt_actor_buckets"],

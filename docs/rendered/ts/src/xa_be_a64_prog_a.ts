@@ -410,6 +410,8 @@ function xaBeA64RtDataGlobalsBaseCore(): unknown {
     [sym("u64"), 0n],
     [sym("lbl"), "rt_next_local_id"],
     [sym("u64"), 2n],
+    [sym("lbl"), "rt_ffi_handle_next_gen"],
+    [sym("u64"), 0n],
     [sym("lbl"), "rt_actor_lock"],
     [sym("u64"), 0n],
     [sym("lbl"), "rt_actor_buckets"],

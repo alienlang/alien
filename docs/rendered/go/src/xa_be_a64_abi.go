@@ -705,6 +705,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_unix_connect") ||
 			alEqual(rtName, "rt_b_write_stdout") ||
 			alEqual(rtName, "rt_f64_to_str_raw") ||
+			alEqual(rtName, "rt_ffi_handle_new") ||
+			alEqual(rtName, "rt_ffi_handle_get") ||
 			alEqual(rtName, "rt_val_to_raw_i64")) {
 			return 1
 		} else if (alEqual(rtName, "rt_b_bytes_i64_at") ||
@@ -714,7 +716,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_char_code_at") ||
 			alEqual(rtName, "rt_b_f32_vec_make") ||
 			alEqual(rtName, "rt_b_i32_vec_make") ||
-			alEqual(rtName, "rt_b_i64_vec_make")) {
+			alEqual(rtName, "rt_b_i64_vec_make") ||
+			alEqual(rtName, "rt_ffi_handle_set") ||
+			alEqual(rtName, "rt_ffi_handle_put")) {
 			return 2
 		} else if (alEqual(rtName, "rt_b_f64_vec_axpy") ||
 			alEqual(rtName, "rt_b_node_connect") ||
@@ -728,7 +732,9 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_recv_deadline") ||
 			alEqual(rtName, "rt_b_recv_mbox_raw") ||
 			alEqual(rtName, "rt_b_string_length") ||
-			alEqual(rtName, "rt_b_f64_vec_sum_u")) {
+			alEqual(rtName, "rt_b_f64_vec_sum_u") ||
+			alEqual(rtName, "rt_ffi_handle_free") ||
+			alEqual(rtName, "rt_ffi_handle_take")) {
 			return 1
 		} else if (alEqual(rtName, "rt_arena_unwind_to") ||
 			alEqual(rtName, "rt_b_bytes_skip_ws") ||
@@ -766,7 +772,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_slice_to_string") ||
 			alEqual(rtName, "rt_b_slice_to_symbol") ||
 			alEqual(rtName, "rt_b_string_downcase") ||
-			alEqual(rtName, "rt_b_f64_vec_scale_u")) {
+			alEqual(rtName, "rt_b_f64_vec_scale_u") ||
+			alEqual(rtName, "rt_ffi_handle_poison")) {
 			return 1
 		} else if (alEqual(rtName, "rt_b_bytes_scan_atom") ||
 			alEqual(rtName, "rt_b_map_get_sym_raw") ||
@@ -789,7 +796,8 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 			alEqual(rtName, "rt_b_string_to_number") ||
 			alEqual(rtName, "rt_b_string_to_symbol") ||
 			alEqual(rtName, "rt_b_symbol_to_string") ||
-			alEqual(rtName, "rt_b_u8_vec_from_list")) {
+			alEqual(rtName, "rt_b_u8_vec_from_list") ||
+			alEqual(rtName, "rt_ffi_handle_valid_p")) {
 			return 1
 		} else if alEqual(rtName, "rt_b_bytes_write_file") {
 			return 3

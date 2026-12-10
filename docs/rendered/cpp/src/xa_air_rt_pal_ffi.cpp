@@ -1052,6 +1052,7 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
       al_sym("->"),
       nullptr,
       sexp(al_sym("attrs"), al_sym("noguard")),
+      sexp(al_sym("call-void"), "rt_ffi_handle_poison_busy"),
       sexp(
         al_sym("let*"),
         sexp(

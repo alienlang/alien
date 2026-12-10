@@ -2138,6 +2138,14 @@ export function xaOpRequiredCap(hname0: unknown): unknown {
           al_equal(nm, "ffi-read-u8") ||
           al_equal(nm, "ffi-state-get") ||
           al_equal(nm, "ffi-state-set") ||
+          al_equal(nm, "ffi-handle-new") ||
+          al_equal(nm, "ffi-handle-get") ||
+          al_equal(nm, "ffi-handle-set") ||
+          al_equal(nm, "ffi-handle-take") ||
+          al_equal(nm, "ffi-handle-put") ||
+          al_equal(nm, "ffi-handle-poison") ||
+          al_equal(nm, "ffi-handle-free") ||
+          al_equal(nm, "ffi-handle-valid-p") ||
           al_equal(nm, "ffi-secret-alloc") ||
           al_equal(nm, "ffi-zeroize!") ||
           al_equal(nm, "ffi-write-u8") ||

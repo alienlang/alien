@@ -3965,6 +3965,46 @@ function xaAirRtW1sGcArenaRoutinesBPart05() {
       [
         sym("let"),
         [
+          [
+            sym("hmask"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73696n]], 0n]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("hmask"), 0n],
+          [
+            sym("let"),
+            [[sym("hi"), sym("i64"), 0n]],
+            [
+              sym("while"),
+              [sym("<"), sym("hi"), 62n],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("shr"), sym("hmask"), sym("hi")], 1n], 0n],
+                [
+                  sym("let"),
+                  [[sym("hslot"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704n], [sym("shl"), sym("hi"), 4n]]]],
+                  [
+                    sym("call-void"),
+                    "rt_w1s_gc_scan_range_minor",
+                    sym("hslot"),
+                    [sym("+"), sym("hslot"), 8n],
+                    sym("ns"),
+                    sym("nsz"),
+                    sym("to_slot")
+                  ]
+                ]
+              ],
+              [sym("set!"), sym("hi"), [sym("+"), sym("hi"), 1n]]
+            ]
+          ]
+        ]
+      ],
+      [
+        sym("let"),
+        [
           [sym("rcnt"), sym("i64"), [sym("tc-load"), sym("remset-count")]],
           [sym("rbuf"), sym("i64"), [sym("tc-load"), sym("remset-buf")]],
           [sym("ri"), sym("i64"), 0n]
@@ -4764,6 +4804,49 @@ function xaAirRtW1sGcArenaRoutinesBPart07() {
                 ]
               ],
               [sym("set!"), sym("ri"), [sym("+"), sym("ri"), 1n]]
+            ]
+          ]
+        ]
+      ],
+      [
+        sym("let"),
+        [
+          [
+            sym("hmask"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73696n]], 0n]
+          ]
+        ],
+        [
+          sym("if"),
+          [sym("!="), sym("hmask"), 0n],
+          [
+            sym("let"),
+            [[sym("hi"), sym("i64"), 0n]],
+            [
+              sym("while"),
+              [sym("<"), sym("hi"), 62n],
+              [
+                sym("if"),
+                [sym("!="), [sym("and"), [sym("shr"), sym("hmask"), sym("hi")], 1n], 0n],
+                [
+                  sym("let"),
+                  [[sym("hslot"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704n], [sym("shl"), sym("hi"), 4n]]]],
+                  [
+                    sym("call-void"),
+                    "rt_w1s_gc_scan_range_2gen",
+                    sym("hslot"),
+                    [sym("+"), sym("hslot"), 8n],
+                    sym("ns"),
+                    sym("ne"),
+                    sym("os"),
+                    sym("oe"),
+                    sym("to_slot"),
+                    sym("is_maj")
+                  ]
+                ]
+              ],
+              [sym("set!"), sym("hi"), [sym("+"), sym("hi"), 1n]]
             ]
           ]
         ]
@@ -6378,6 +6461,38 @@ function xaAirRtW1sGcArenaRoutinesBPart13() {
               sym("if"),
               [sym("u<"), sym("mg_s"), sym("mg_e")],
               [sym("call-void"), "rt_w1s_fwd_range", sym("mg_s"), sym("mg_e")]
+            ]
+          ]
+        ],
+        [
+          sym("let"),
+          [
+            [
+              sym("hmask"),
+              sym("i64"),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73696n]], 0n]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("!="), sym("hmask"), 0n],
+            [
+              sym("let"),
+              [[sym("hi"), sym("i64"), 0n]],
+              [
+                sym("while"),
+                [sym("<"), sym("hi"), 62n],
+                [
+                  sym("if"),
+                  [sym("!="), [sym("and"), [sym("shr"), sym("hmask"), sym("hi")], 1n], 0n],
+                  [
+                    sym("let"),
+                    [[sym("hslot"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704n], [sym("shl"), sym("hi"), 4n]]]],
+                    [sym("call-void"), "rt_w1s_fwd_range", sym("hslot"), [sym("+"), sym("hslot"), 8n]]
+                  ]
+                ],
+                [sym("set!"), sym("hi"), [sym("+"), sym("hi"), 1n]]
+              ]
             ]
           ]
         ],

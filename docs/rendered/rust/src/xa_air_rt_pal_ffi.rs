@@ -704,6 +704,7 @@ fn xa_air_rt_pal_ffi_errors_and_pointers() -> Val {
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("call-void"), "rt_ffi_handle_poison_busy"],
             vec![
                 sym("let*"),
                 vec![

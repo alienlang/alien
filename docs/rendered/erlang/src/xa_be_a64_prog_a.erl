@@ -359,6 +359,8 @@ xa_be_a64_rt_data_globals_base_core() ->
         [u64, 0],
         [lbl, "rt_next_local_id"],
         [u64, 2],
+        [lbl, "rt_ffi_handle_next_gen"],
+        [u64, 0],
         [lbl, "rt_actor_lock"],
         [u64, 0],
         [lbl, "rt_actor_buckets"],

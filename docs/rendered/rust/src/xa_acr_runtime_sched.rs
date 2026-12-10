@@ -4250,7 +4250,9 @@ fn xa_acr_rt_sched_park_direct() -> Val {
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 65496], 0],
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 69648], 0],
                             vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 69720], 0],
-                            vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 70056], 0]
+                            vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 70056], 0],
+                            vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 73696], 0],
+                            vec![sym("!="), vec![sym("load"), sym("i64"), sym("tp"), 73704], 0]
                         ],
                         vec![sym("ret"), 0]
                     ]

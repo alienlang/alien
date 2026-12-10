@@ -3625,7 +3625,7 @@ fun xaBeA64PeepAligned8LblP(lbl: Any?): Any? {
                                 return (n == 16L && (lbl == "rt_dead_thr_head" || lbl == "rt_dead_thr_lock"))
                             }
                             102L -> {
-                                return (n == 17L && lbl == "rt_ffi_state_root")
+                                return ((n == 17L && lbl == "rt_ffi_state_root") || (n == 22L && lbl == "rt_ffi_handle_next_gen"))
                             }
                             104L -> {
                                 when (n) {

@@ -1284,9 +1284,18 @@ export function xaBeX64RtFixedArity2(rtName: unknown): unknown {
         al_equal(rtName, "rt_ffi_alloc_buf") ||
         al_equal(rtName, "rt_ffi_state_set") ||
         al_equal(rtName, "rt_ffi_secret_alloc") ||
+        al_equal(rtName, "rt_ffi_handle_new") ||
+        al_equal(rtName, "rt_ffi_handle_get") ||
+        al_equal(rtName, "rt_ffi_handle_take") ||
+        al_equal(rtName, "rt_ffi_handle_poison") ||
+        al_equal(rtName, "rt_ffi_handle_free") ||
+        al_equal(rtName, "rt_ffi_handle_valid_p") ||
         al_equal(rtName, "rt_ffi_bmi2_probe"))) {
         return 1n;
-      } else if ((al_equal(rtName, "rt_ffi_free_buf") || al_equal(rtName, "rt_ffi_zeroize"))) {
+      } else if ((al_equal(rtName, "rt_ffi_free_buf") ||
+        al_equal(rtName, "rt_ffi_zeroize") ||
+        al_equal(rtName, "rt_ffi_handle_set") ||
+        al_equal(rtName, "rt_ffi_handle_put"))) {
         return 2n;
       } else if ((al_equal(rtName, "rt_fbip_vec_set") ||
         al_equal(rtName, "rt_fbip_map_put") ||

@@ -2530,6 +2530,14 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-read-u8") orelse
                     (Nm =:= "ffi-state-get") orelse
                     (Nm =:= "ffi-state-set") orelse
+                    (Nm =:= "ffi-handle-new") orelse
+                    (Nm =:= "ffi-handle-get") orelse
+                    (Nm =:= "ffi-handle-set") orelse
+                    (Nm =:= "ffi-handle-take") orelse
+                    (Nm =:= "ffi-handle-put") orelse
+                    (Nm =:= "ffi-handle-poison") orelse
+                    (Nm =:= "ffi-handle-free") orelse
+                    (Nm =:= "ffi-handle-valid-p") orelse
                     (Nm =:= "ffi-secret-alloc") orelse
                     (Nm =:= "ffi-zeroize!") orelse
                     (Nm =:= "ffi-write-u8") orelse

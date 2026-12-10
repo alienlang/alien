@@ -1197,6 +1197,22 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![0, "rt_ffi_state_get", "rt_clo_ffi_state_get"]
     } else if (name == "ffi-state-set") {
         vec![1, "rt_ffi_state_set", "rt_clo_ffi_state_set"]
+    } else if (name == "ffi-handle-new") {
+        vec![1, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"]
+    } else if (name == "ffi-handle-get") {
+        vec![1, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"]
+    } else if (name == "ffi-handle-set") {
+        vec![2, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"]
+    } else if (name == "ffi-handle-take") {
+        vec![1, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"]
+    } else if (name == "ffi-handle-put") {
+        vec![2, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"]
+    } else if (name == "ffi-handle-poison") {
+        vec![1, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"]
+    } else if (name == "ffi-handle-free") {
+        vec![1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
+    } else if (name == "ffi-handle-valid-p") {
+        vec![1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
     } else if (name == "ffi-secret-alloc") {
         vec![1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     } else if (name == "ffi-zeroize!") {
@@ -3888,14 +3904,14 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 1) {
-        if al_truthy(&(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "i64-popcnt", "i64-ctz", "i64-clz"))) {
+        if al_truthy(&(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "i64-popcnt", "i64-ctz", "i64-clz"))) {
             1
         } else {
             0
         }
     } else if (argc == 2) {
         if (al_truthy(&(xa_word_pure2_p(hname))) ||
-            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
+            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put")))) {
             1
         } else {
             0

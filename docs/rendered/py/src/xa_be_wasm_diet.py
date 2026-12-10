@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 68 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -31,6 +31,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
     return True if a == b else None
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Compact Wasm32 no-op Linux/multicore GC hook overrides plus 2-gen weak-symbol sweeper (`rt_w1s_gc_sweep_syms_2gen`).
@@ -1509,10 +1512,73 @@ def xa_be_wasm_diet_crc32c_routines():
         ]
     ]
 
-# Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks.
+# Compact Wasm32 `rt_b_error` formatting multi-argument user errors without native actor/JIT sandbox hooks,
+# plus `rt_wasm_error_str` for specialized single-string `(error msg)` sites without pulling `rt_b_format_sexp`.
 # local
 def xa_be_wasm_diet_error_routines():
     return [
+        [
+            sym("routine"),
+            "rt_wasm_error_str",
+            [[sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
+            [sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_nl"]],
+            [sym("sys-void"), sym("exit_group"), 1],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_wasm_f64_from_num",
+            [[sym("x"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("w"), sym("i64"), [sym("val->i64"), sym("x")]],
+                    [sym("tg"), sym("i64"), [sym("and"), sym("w"), 7]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 0],
+                    [sym("tailcall"), "rt_f64_box", [sym("i64->f64"), [sym("sar"), sym("w"), 3]]]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 5],
+                    [
+                        sym("progn"),
+                        [
+                            sym("if"),
+                            [
+                                sym("!="),
+                                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5]], 0], 248],
+                                216
+                            ],
+                            [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [None]]]
+                        ],
+                        [sym("ret"), sym("x")]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("tg"), 6],
+                    [
+                        sym("let"),
+                        [[sym("f"), sym("f64"), [sym("call"), "rt_f64_unbox", sym("x")]]],
+                        [sym("tailcall"), "rt_f64_box", sym("f")]
+                    ]
+                ],
+                [sym("call-void"), "rt_err_not_num"],
+                [sym("ret"), [None]]
+            ]
+        ],
         [
             sym("routine"),
             "rt_b_error",
@@ -2899,6 +2965,363 @@ def xa_be_wasm_diet_hamt_routines(rt_set):
     )
     return xa_append_fast(p0, g0)
 
+# Subtype-pruned `rt_w1d_key_cmp_atom` omitting unconstructible vector/slice/float/symbol arms and avoiding `rt_b_str`
+# on rank-10 atoms when `has-pid` is false (`#<fn>` < `#<future>` < `#<obj>` matches `rt_b_str` order exactly).
+# All arm templates live in one quoted list (>= 128 cells) so they pack into the lazy static quote DAG (zero init-prefix cost).
+# local
+def xa_be_wasm_diet_key_cmp_atom_routine(caps):
+    tpl = [
+        [sym("set!"), sym("ra"), sym("ra")],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 1],
+            [
+                sym("tailcall"),
+                "rt_w1d_cmp_f64",
+                [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]], 8],
+                [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]], 8]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 3],
+            [
+                sym("let"),
+                [
+                    [sym("sa"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("a")]],
+                    [sym("sb"), sym("val"), [sym("call"), "rt_b_symbol_to_string", sym("b")]]
+                ],
+                [sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 8],
+            [
+                sym("let*"),
+                [
+                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                    [sym("sa"), sym("val"), [sym("load"), sym("val"), sym("oa"), 8]],
+                    [sym("sb"), sym("val"), [sym("load"), sym("val"), sym("ob"), 8]]
+                ],
+                [
+                    sym("tailcall"),
+                    "rt_w1d_cmp_bytes",
+                    [
+                        sym("+"),
+                        [sym("-"), [sym("val->i64"), sym("sa")], 2],
+                        [sym("+"), 16, [sym("load"), sym("i64"), sym("oa"), 16]]
+                    ],
+                    [sym("load"), sym("i64"), sym("oa"), 24],
+                    [
+                        sym("+"),
+                        [sym("-"), [sym("val->i64"), sym("sb")], 2],
+                        [sym("+"), 16, [sym("load"), sym("i64"), sym("ob"), 16]]
+                    ],
+                    [sym("load"), sym("i64"), sym("ob"), 24]
+                ]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 9],
+            [
+                sym("let*"),
+                [
+                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
+                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
+                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
+                [
+                    sym("let"),
+                    [[sym("i"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("la")],
+                        [
+                            sym("let"),
+                            [
+                                [sym("va"), sym("i64"), [sym("loadx"), sym("i64"), sym("oa"), sym("i"), 8, 16]],
+                                [sym("vb"), sym("i64"), [sym("loadx"), sym("i64"), sym("ob"), sym("i"), 8, 16]]
+                            ],
+                            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
+                            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 11],
+            [
+                sym("let*"),
+                [
+                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
+                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
+                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
+                [
+                    sym("let"),
+                    [[sym("i"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("la")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("cf"),
+                                    sym("i64"),
+                                    [
+                                        sym("call"),
+                                        "rt_w1d_cmp_f64",
+                                        [sym("loadx"), sym("f64"), sym("oa"), sym("i"), 8, 16],
+                                        [sym("loadx"), sym("f64"), sym("ob"), sym("i"), 8, 16]
+                                    ]
+                                ]
+                            ],
+                            [sym("if"), [sym("!="), sym("cf"), 0], [sym("ret"), sym("cf")]]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 12],
+            [
+                sym("let*"),
+                [
+                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
+                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
+                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
+                [
+                    sym("let"),
+                    [[sym("i"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("la")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("cf"),
+                                    sym("i64"),
+                                    [
+                                        sym("call"),
+                                        "rt_w1d_cmp_f64",
+                                        [sym("f32->f64"), [sym("loadx"), sym("f32"), sym("oa"), sym("i"), 4, 16]],
+                                        [sym("f32->f64"), [sym("loadx"), sym("f32"), sym("ob"), sym("i"), 4, 16]]
+                                    ]
+                                ]
+                            ],
+                            [sym("if"), [sym("!="), sym("cf"), 0], [sym("ret"), sym("cf")]]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 13],
+            [
+                sym("let*"),
+                [
+                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
+                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
+                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
+                [
+                    sym("let"),
+                    [[sym("i"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("la")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("va"),
+                                    sym("i64"),
+                                    [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("oa"), sym("i"), 4, 16]]
+                                ],
+                                [
+                                    sym("vb"),
+                                    sym("i64"),
+                                    [sym("sext"), sym("i64"), [sym("loadx"), sym("i32"), sym("ob"), sym("i"), 4, 16]]
+                                ]
+                            ],
+                            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
+                            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("ra"), 14],
+            [
+                sym("let*"),
+                [
+                    [sym("oa"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("a")], 5]]],
+                    [sym("ob"), sym("ptr"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("b")], 5]]],
+                    [sym("la"), sym("i64"), [sym("load"), sym("i64"), sym("oa"), 8]],
+                    [sym("lb"), sym("i64"), [sym("load"), sym("i64"), sym("ob"), 8]]
+                ],
+                [sym("if"), [sym("<"), sym("la"), sym("lb")], [sym("ret"), -1]],
+                [sym("if"), [sym(">"), sym("la"), sym("lb")], [sym("ret"), 1]],
+                [
+                    sym("let"),
+                    [[sym("i"), sym("i64"), 0]],
+                    [
+                        sym("while"),
+                        [sym("<"), sym("i"), sym("la")],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("va"),
+                                    sym("i64"),
+                                    [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("oa"), sym("i"), 1, 16]]
+                                ],
+                                [
+                                    sym("vb"),
+                                    sym("i64"),
+                                    [sym("zext"), sym("i64"), [sym("loadx"), sym("i8"), sym("ob"), sym("i"), 1, 16]]
+                                ]
+                            ],
+                            [sym("if"), [sym("<"), sym("va"), sym("vb")], [sym("ret"), -1]],
+                            [sym("if"), [sym(">"), sym("va"), sym("vb")], [sym("ret"), 1]]
+                        ],
+                        [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                    ]
+                ],
+                [sym("ret"), 0]
+            ]
+        ],
+        [
+            sym("let*"),
+            [
+                [sym("sa"), sym("val"), [sym("call"), "rt_b_str", sym("a")]],
+                [sym("sb"), sym("val"), [sym("call"), "rt_b_str", sym("b")]]
+            ],
+            [sym("tailcall"), "rt_w1d_cmp_str", sym("sa"), sym("sb")]
+        ],
+        [
+            sym("let*"),
+            [
+                [sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]],
+                [sym("wb"), sym("i64"), [sym("val->i64"), sym("b")]],
+                [sym("ta"), sym("i64"), [sym("and"), sym("wa"), 7]],
+                [sym("tb"), sym("i64"), [sym("and"), sym("wb"), 7]],
+                [
+                    sym("ka"),
+                    sym("i64"),
+                    [
+                        sym("if"),
+                        [sym("=="), sym("ta"), 4],
+                        0,
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), sym("ta"), 5],
+                                [
+                                    sym("=="),
+                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5]], 0], 248],
+                                    176
+                                ]
+                            ],
+                            1,
+                            2
+                        ]
+                    ]
+                ],
+                [
+                    sym("kb"),
+                    sym("i64"),
+                    [
+                        sym("if"),
+                        [sym("=="), sym("tb"), 4],
+                        0,
+                        [
+                            sym("if"),
+                            [
+                                sym("and"),
+                                [sym("=="), sym("tb"), 5],
+                                [
+                                    sym("=="),
+                                    [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wb"), 5]], 0], 248],
+                                    176
+                                ]
+                            ],
+                            1,
+                            2
+                        ]
+                    ]
+                ]
+            ],
+            [
+                sym("ret"),
+                [
+                    sym("if"),
+                    [sym("<"), sym("ka"), sym("kb")],
+                    -1,
+                    [sym("if"), [sym(">"), sym("ka"), sym("kb")], 1, 0]
+                ]
+            ]
+        ],
+        [[sym("a"), sym("val")], [sym("b"), sym("val")], [sym("ra"), sym("i64")]],
+        [sym("i64")],
+        [sym("if"), [sym("=="), sym("ra"), 0], [sym("tailcall"), "rt_w1d_cmp_num", sym("a"), sym("b")]],
+        [sym("if"), [sym("=="), sym("ra"), 2], [sym("tailcall"), "rt_w1d_cmp_str", sym("a"), sym("b")]],
+        [sym("if"), [sym("=="), sym("ra"), 4], [sym("ret"), 0]]
+    ]
+    noop = nth(0, tpl)
+    return [
+        sym("routine"),
+        "rt_w1d_key_cmp_atom",
+        nth(11, tpl),
+        sym("->"),
+        nth(12, tpl),
+        nth(13, tpl),
+        (nth(1, tpl) if al_truthy(caps.get("has-f64")) else noop),
+        nth(14, tpl),
+        (nth(2, tpl) if al_truthy(caps.get("uses-syms")) else noop),
+        nth(15, tpl),
+        (nth(3, tpl) if al_truthy(caps.get("has-slice")) else noop),
+        (nth(4, tpl) if al_truthy(caps.get("has-i64v")) else noop),
+        (nth(5, tpl) if al_truthy(caps.get("has-f64v")) else noop),
+        (nth(6, tpl) if al_truthy(caps.get("has-f32v")) else noop),
+        (nth(7, tpl) if al_truthy(caps.get("has-i32v")) else noop),
+        (nth(8, tpl) if al_truthy(caps.get("has-u8v")) else noop),
+        (nth(9, tpl) if al_truthy(caps.get("has-pid")) else nth(10, tpl))
+    ]
+
 # Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 # local
 def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p):
@@ -2962,7 +3385,10 @@ def xa_be_wasm_rt_diet_overrides_for(caps, rt_set, compact_p):
             xa_be_wasm_diet_at_routine(caps, rt_set),
             cons(
                 xa_be_wasm_diet_str_routine(caps, rt_set),
-                cons(xa_be_wasm_diet_fmt_inner_routine(caps, rt_set), r3)
+                cons(
+                    xa_be_wasm_diet_fmt_inner_routine(caps, rt_set),
+                    cons(xa_be_wasm_diet_key_cmp_atom_routine(caps), r3)
+                )
             )
         )
     )
@@ -3380,6 +3806,16 @@ def xa_be_wasm_rt_fixpoint(rem, caps, vis, st0, rt_full_set, own_base, base_root
     else:
         return xa_be_wasm_rt_fixpoint(al_wrap((rem - 1)), caps_next, vis_next, st0, rt_full_set, own_base, base_roots, td, bclo_tbl, compact_p)
 
+# True when string `s` appears in string list `xs` (Stage-0 tail-recursive).
+# local
+def xa_be_wasm_has_str_p(xs, s):
+    if (xs is None):
+        return None
+    elif al_equal(head(xs), s):
+        return True
+    else:
+        return xa_be_wasm_has_str_p(tail(xs), s)
+
 # Build Wasm32 runtime functions and data in a single pre-lowering pass with a zero-portable fast path.
 # Returns `(list rfns own-fns rt-dm rt-lbl-map rt-mod-data caps bclo-refs1)`.
 def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, caps0):
@@ -3408,10 +3844,16 @@ def xa_be_wasm_build_rt(td, lmod, cmod, dm, bclo_flbls, bclo_refs0, exps, exts, 
         if pairp(exps)
         else r1
     )
-    r3 = (
+    r3a = (
         cons("rt_ffi_cleanup_unwind", r2)
         if (pairp(exts) or al_truthy(caps0.get("uses-ffi-cleanup")))
         else r2
+    )
+    r3 = (
+        cons("rt_ffi_handle_poison_busy", r3a)
+        if (al_truthy(xa_be_wasm_has_str_p(r0, "rt_ffi_handle_take")) or
+            al_truthy(xa_be_wasm_has_str_p(r0, "rt_ffi_handle_new")))
+        else r3a
     )
     r4 = (
         xa_append_fast(
@@ -3598,7 +4040,7 @@ def xa_be_wasm_str_rt_p(nm):
         else_(None)
     )
 
-# True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, or `rt_b_str` direct call or tail call.
+# True when `fn` mentions any `rt_b_print`, `rt_b_print_err`, `rt_b_str`, or single-arg `trap user`.
 # local
 def xa_be_wasm_fn_has_ps_p(blks, bi, nb):
     if (bi >= nb):
@@ -3606,14 +4048,20 @@ def xa_be_wasm_fn_has_ps_p(blks, bi, nb):
     else:
         b = xa_air_v_blk_at(blks, bi)
         tm = xa_air_blk_term(b)
-        tn = (
-            xa_air_v_callee_name(xa_air_term_args(tm))
-            if ((not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "tailcall.rt"))
-            else None
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        tn = (xa_air_v_callee_name(targs) if al_equal(top, "tailcall.rt") else None)
+        is_uerr = (
+            al_equal(top, "trap") and
+            (
+                al_bool(al_num_eq(xa_list_len(targs), 2)) and
+                al_equal(str(xa_air_v_op_arg1(head(targs))), "user")
+            )
         )
         if (al_equal(tn, "rt_b_print") or
             al_equal(tn, "rt_b_print_err") or
             al_equal(tn, "rt_b_str") or
+            al_truthy(is_uerr) or
             al_truthy(xa_be_wasm_insts_has_ps_p(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b))))):
             return True
         else:
@@ -4146,6 +4594,22 @@ def xa_be_wasm_spec_blks(blks, bi, nb, reach, eff, sm, fm, acc):
         tat = (None if (tm is None) else xa_air_term_attrs(tm))
         tsrc = (None if (tm is None) else xa_air_term_src(tm))
         pair = (cons(
+            cons(
+                xa_air_mk_inst(
+                    None,
+                    "call.rt",
+                    [[sym("imm-sym"), "rt_wasm_error_str"], nth(1, targs)],
+                    None,
+                    tsrc,
+                    None
+                ),
+                irev
+            ),
+            xa_air_mk_term("unreachable", None, tsrc, tat)
+        ) if (al_equal(top, "trap") and
+            al_num_eq(xa_list_len(targs), 2) and
+            al_equal(str(xa_air_v_op_arg1(head(targs))), "user") and
+            al_truthy(xa_be_wasm_all_str_ops_p(tail(targs), sm, gm))) else (cons(
             irev,
             xa_air_mk_term("tailcall.rt", cons([sym("imm-sym"), "rt_b_number_to_string"], tcargs), tsrc, tat)
         ) if (al_equal(tnm, "rt_b_str") and
@@ -4178,7 +4642,7 @@ def xa_be_wasm_spec_blks(blks, bi, nb, reach, eff, sm, fm, acc):
                     )(xa_be_wasm_emit_print_sp_pfx(fd, tcargs, tsrc, None, irev))
                 )
         )((1 if al_equal(tnm, "rt_b_print") else 2)) if ((al_equal(tnm, "rt_b_print") or al_equal(tnm, "rt_b_print_err")) and
-            al_truthy(xa_be_wasm_all_str_ops_p(tcargs, sm, gm))) else cons(irev, tm)))
+            al_truthy(xa_be_wasm_all_str_ops_p(tcargs, sm, gm))) else cons(irev, tm))))
         return xa_be_wasm_spec_blks(blks, al_wrap((bi + 1)), nb, reach, eff, sm, fm, cons(
             xa_air_mk_blk(
                 xa_air_blk_id(b),
@@ -4247,6 +4711,834 @@ def xa_be_wasm_spec_print_mod(lmod, dm):
         xa_air_mod_name(lmod),
         xa_air_mod_data(lmod),
         xa_be_wasm_spec_print_fns(xa_air_mod_funcs(lmod), dm, None),
+        xa_air_mod_attrs(lmod)
+    )
+
+# True when `fn` mentions any `rt_b_f64` direct call or tail call.
+# local
+def xa_be_wasm_fn_has_f64_p(blks, bi, nb):
+    if (bi >= nb):
+        return None
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        tm = xa_air_blk_term(b)
+        tn = (
+            xa_air_v_callee_name(xa_air_term_args(tm))
+            if ((not (tm is None)) and al_equal(str(xa_air_term_op(tm)), "tailcall.rt"))
+            else None
+        )
+        if (al_equal(tn, "rt_b_f64") or
+            al_truthy(xa_be_wasm_insts_has_f64_p(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b))))):
+            return True
+        else:
+            return xa_be_wasm_fn_has_f64_p(blks, al_wrap((bi + 1)), nb)
+
+# Helper for `xa-be-wasm-fn-has-f64-p` over block instructions `i..n-1`.
+# local
+def xa_be_wasm_insts_has_f64_p(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        cn = (
+            xa_air_v_callee_name(xa_air_inst_args(ins))
+            if al_equal(str(xa_air_inst_op(ins)), "call.rt")
+            else None
+        )
+        if al_equal(cn, "rt_b_f64"):
+            return True
+        else:
+            return xa_be_wasm_insts_has_f64_p(insts, al_wrap((i + 1)), n)
+
+# True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+# local
+def xa_be_wasm_num_ty_p(t0):
+    if al_equal(t0, 1):
+        return True
+    elif stringp(t0):
+        return xa_str_in(string_downcase(t0), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum")
+    elif (symbolp(t0) and (not (t0 is None))):
+        return xa_str_in(string_downcase(str(t0)), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum")
+    else:
+        return None
+
+# Collect AIR parameter names declared as `(vec T)` with numeric `T` under `--strict-types`.
+# local
+def xa_be_wasm_num_vec_params_loop(aps, rts, acc):
+    if ((aps is None) or (rts is None)):
+        return acc
+    else:
+        ap = xa_air_v_param_name(head(aps))
+        rt = head(rts)
+        is_nv = (
+            (
+                (
+                    (
+                        (xa_be_wasm_num_ty_p(nth(1, rt)) if al_equal(string_downcase(str(head(rt))), "vec") else None)
+                        if symbolp(head(rt))
+                        else None
+                    )
+                    if (tail(tail(rt)) is None)
+                    else None
+                )
+                if pairp(tail(rt))
+                else None
+            )
+            if pairp(rt)
+            else None
+        )
+        return xa_be_wasm_num_vec_params_loop(tail(aps), tail(rts), (map_put(acc, ap, True) if al_truthy(is_nv) else acc))
+
+# Return map of parameter names in `fn` statically declared `(vec <num>)` under `--strict-types`.
+# local
+def xa_be_wasm_num_vec_params(fn, cmod):
+    tt = (None if (cmod is None) else xa_cmod_typtbl(cmod))
+    st0 = (None if (tt is None) else head(tail(tt)))
+    grec = (
+        xa_sb_get_val((" ?gfn:" + string_downcase(xa_air_fn_name(fn))), st0)
+        if ((not (st0 is None)) and al_truthy(xa_cmod_strict_types_p(cmod)))
+        else None
+    )
+    if (pairp(grec) and pairp(head(grec))):
+        return xa_be_wasm_num_vec_params_loop(xa_air_fn_params(fn), head(grec), {})
+    else:
+        return {}
+
+# Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
+# local
+def xa_be_wasm_adt_ftypes(tag_w, st0):
+    if ((st0 is None) or (not al_num_eq((tag_w & 7), 0))):
+        return None
+    else:
+        tagk = (tag_w >> 3)
+        dstr = xa_sb_get_val(("datatag:" + str(tagk)), st0)
+        if (dstr is None):
+            return None
+        else:
+            dhit = xa_sb_get_val(("data:" + al_sub(dstr, 7, al_len(dstr))), st0)
+            if (dhit is None):
+                return None
+            else:
+                idx = al_wrap((tagk - head(dhit)))
+                vmeta = nth(1, dhit)
+                if ((idx >= 0) and (idx < xa_list_len(vmeta))):
+                    return nth(3, nth(idx, vmeta))
+                else:
+                    return None
+
+# Collect `(val -> src-vec)` map for `l.load (imm-type "val") src 11` (plain-vec slot 0) and `l.load (imm-type "val") src 3`
+# (record slot 0; excludes `(len v)` which is `l.load (imm-type "i64") src 3`), plus `(val -> imm-i)` map.
+# local
+def xa_be_wasm_collect_tag_loads_insts(insts, i, n, lm, km):
+    if (i >= n):
+        return cons(lm, km)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if ((ds is None) or pairp(tail(ds))):
+            return xa_be_wasm_collect_tag_loads_insts(insts, al_wrap((i + 1)), n, lm, km)
+        else:
+            dn = xa_air_v_dst_name(head(ds))
+            op = str(xa_air_inst_op(ins))
+            args = xa_air_inst_args(ins)
+            lm1 = (
+                map_put(lm, dn, xa_air_v_op_arg1(nth(1, args)))
+                if (al_equal(op, "l.load") and
+                    (xa_list_len(args) >= 3) and
+                    al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")) and
+                    al_equal(xa_air_v_op_arg1(nth(0, args)), "val") and
+                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+                    al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) and
+                    al_truthy((lambda off: (al_equal(off, 11) or al_equal(off, 3)))(xa_air_v_op_arg1(nth(2, args)))))
+                else lm
+            )
+            km1 = (
+                map_put(km, dn, xa_air_v_op_arg1(head(args)))
+                if (al_equal(op, "h.const") and
+                    pairp(args) and
+                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) and
+                    numberp(xa_air_v_op_arg1(head(args))) and
+                    (not f64p(xa_air_v_op_arg1(head(args)))))
+                else km
+            )
+            return xa_be_wasm_collect_tag_loads_insts(insts, al_wrap((i + 1)), n, lm1, km1)
+
+# Collect slot-0 load map `lm` and integer constant map `km` across all reachable blocks.
+# local
+def xa_be_wasm_collect_tag_loads_blks(blks, bi, nb, reach, lm, km):
+    if (bi >= nb):
+        return cons(lm, km)
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        pr = (
+            cons(lm, km)
+            if (reach.get(xa_air_blk_name(b)) is None)
+            else xa_be_wasm_collect_tag_loads_insts(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)), lm, km)
+        )
+        return xa_be_wasm_collect_tag_loads_blks(blks, al_wrap((bi + 1)), nb, reach, head(pr), tail(pr))
+
+# Return common source var `src` if every incoming edge in `iedges` passes a slot-0 load of `src` at index `k`, else nil.
+# local
+def xa_be_wasm_common_tag_src(iedges, k, lm, acc):
+    if (iedges is None):
+        return acc
+    else:
+        op = nth(k, tail(head(iedges)))
+        src = (
+            lm.get(xa_air_v_op_arg1(op))
+            if (pairp(op) and al_eq(xa_air_v_op_tag(op), sym("var")))
+            else None
+        )
+        if (src is None):
+            return None
+        elif (acc is None):
+            return xa_be_wasm_common_tag_src(tail(iedges), k, lm, src)
+        elif al_equal(acc, src):
+            return xa_be_wasm_common_tag_src(tail(iedges), k, lm, acc)
+        else:
+            return None
+
+# Extend slot-0 load map `lm` with block parameters of non-handler blocks whose every incoming edge carries a slot-0 load of the same var.
+# local
+def xa_be_wasm_bparam_tag_loads(blks, bi, nb, reach, in_cnt, rincs, lm):
+    if (bi >= nb):
+        return lm
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        ps = xa_air_blk_params(b)
+        ic = in_cnt.get(bn)
+        iedges = (
+            None
+            if (al_num_eq(bi, 0) or
+                (ps is None) or
+                (reach.get(bn) is None) or
+                (ic is None) or
+                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))
+            else (
+                lambda es:
+                    (es if ((not (es is None)) and al_num_eq(xa_list_len(es), ic)) else None)
+            )(rincs.get(bn))
+        )
+        lm1 = (
+            (
+                lambda src:
+                    (lm if (src is None) else map_put(lm, xa_air_v_param_name(head(ps)), src))
+            )(xa_be_wasm_common_tag_src(iedges, 0, lm, None))
+            if ((not (iedges is None)) and (tail(ps) is None))
+            else lm
+        )
+        return xa_be_wasm_bparam_tag_loads(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, lm1)
+
+# Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
+# (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
+# `(cons 'adt (cons sv ftypes))` or nil.
+# local
+def xa_be_wasm_blk_num_guard(insts, i, n, cond_nm, st0, lm, bm, am, em):
+    if (i >= n):
+        return em.get(cond_nm)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        dn = (xa_air_v_dst_name(head(ds)) if (pairp(ds) and (tail(ds) is None)) else None)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        bm1 = (
+            map_put(bm, dn, xa_air_v_op_arg1(head(args)))
+            if (al_truthy(dn) and
+                al_equal(op, "l.val.bits") and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+            else bm
+        )
+        am1 = (
+            map_put(am, dn, bm1.get(xa_air_v_op_arg1(head(args))))
+            if (al_truthy(dn) and
+                al_equal(op, "l.and") and
+                pairp(tail(args)) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+                al_equal(xa_air_v_op_arg1(nth(1, args)), 7) and
+                al_truthy(bm1.get(xa_air_v_op_arg1(head(args)))))
+            else am
+        )
+        em1 = (map_put(em, dn, cons(sym("fix"), am1.get(xa_air_v_op_arg1(head(args))))) if (al_truthy(dn) and
+            al_equal(op, "l.eq") and
+            pairp(tail(args)) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+            al_equal(xa_air_v_op_arg1(nth(1, args)), 0) and
+            al_truthy(am1.get(xa_air_v_op_arg1(head(args))))) else ((
+            lambda bv:
+                (
+                    lambda sv:
+                        (
+                            lambda fts:
+                                (em if (fts is None) else map_put(em, dn, cons(sym("adt"), cons(sv, fts))))
+                        )(xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(nth(1, args)), st0))
+                )(lm.get(bv))
+        )(bm1.get(xa_air_v_op_arg1(head(args)))) if (al_truthy(dn) and
+            (not (st0 is None)) and
+            al_equal(op, "l.eq") and
+            pairp(tail(args)) and
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+            al_truthy((
+                lambda bv:
+                    (al_bool((not (bv is None))) and al_bool((not (lm.get(bv) is None))))
+            )(bm1.get(xa_air_v_op_arg1(head(args)))))) else em))
+        return xa_be_wasm_blk_num_guard(insts, al_wrap((i + 1)), n, cond_nm, st0, lm, bm1, am1, em1)
+
+# Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
+# local
+def xa_be_wasm_blk_fxcall_var(insts, i, n):
+    if (i >= n):
+        return None
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        cn = (xa_air_v_callee_name(args) if al_equal(op, "call.rt") else None)
+        if ((not (cn is None)) and
+            al_truthy(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) and
+            (xa_list_len(args) >= 2) and
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))):
+            return xa_air_v_op_arg1(nth(1, args))
+        else:
+            return xa_be_wasm_blk_fxcall_var(insts, al_wrap((i + 1)), n)
+
+# Seed single-predecessor successor `sn` with fixnum var `fxv` if not entry/self and not already guarded.
+# local
+def xa_be_wasm_seed_succ_fx(fg, sn, entry, bn, in_cnt, fxv):
+    if ((fxv is None) or al_equal(sn, entry) or al_equal(sn, bn) or (not (fg.get(sn) is None))):
+        return fg
+    else:
+        ic = (lambda v: (0 if (v is None) else v))(in_cnt.get(sn))
+        if al_num_eq(ic, 1):
+            return map_put(fg, sn, fxv)
+        else:
+            return fg
+
+# Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
+# plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
+# local
+def xa_be_wasm_seed_num_guards(blks, bi, nb, entry, reach, in_cnt, st0, lm, fg, ag):
+    if (bi >= nb):
+        return cons(fg, ag)
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        if (reach.get(bn) is None):
+            return xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, fg, ag)
+        else:
+            insts = xa_air_blk_insts(b)
+            ni = xa_air_v_ninsts(insts)
+            fxv = xa_be_wasm_blk_fxcall_var(insts, 0, ni)
+            tm = xa_air_blk_term(b)
+            top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+            targs = (None if (tm is None) else xa_air_term_args(tm))
+            res = ((
+                lambda tn:
+                    (
+                        lambda fn:
+                            (
+                                lambda ic:
+                                    (
+                                        lambda pr0:
+                                            (
+                                                lambda fg1:
+                                                    (lambda fg2: cons(fg2, tail(pr0)))(xa_be_wasm_seed_succ_fx(fg1, fn, entry, bn, in_cnt, fxv))
+                                            )(xa_be_wasm_seed_succ_fx(head(pr0), tn, entry, bn, in_cnt, fxv))
+                                    )((
+                                            (
+                                                lambda g:
+                                                    (cons(fg, ag) if (g is None) else (cons(map_put(fg, tn, tail(g)), ag) if al_eq(head(g), sym("fix")) else cons(fg, map_put(ag, tn, tail(g)))))
+                                            )(xa_be_wasm_blk_num_guard(insts, 0, ni, xa_air_v_op_arg1(head(targs)), st0, lm, {}, {}, {}))
+                                            if ((not al_equal(tn, entry)) and
+                                                (not al_equal(tn, bn)) and
+                                                (not al_equal(tn, fn)) and
+                                                al_num_eq(ic, 1))
+                                            else cons(fg, ag)
+                                        ))
+                            )((lambda v: (0 if (v is None) else v))(in_cnt.get(tn)))
+                    )(nth(1, nth(2, targs)))
+            )(nth(1, nth(1, targs))) if (al_equal(top, "br") and
+                (xa_list_len(targs) >= 3) and
+                al_eq(xa_air_v_op_tag(head(targs)), sym("var")) and
+                al_eq(head(nth(1, targs)), sym("blk-ref")) and
+                al_eq(head(nth(2, targs)), sym("blk-ref"))) else (cons(xa_be_wasm_seed_succ_fx(fg, nth(1, head(targs)), entry, bn, in_cnt, fxv), ag) if (al_equal(top, "jmp") and pairp(targs) and al_eq(head(head(targs)), sym("blk-ref"))) else cons(fg, ag)))
+            return xa_be_wasm_seed_num_guards(blks, al_wrap((bi + 1)), nb, entry, reach, in_cnt, st0, lm, head(res), tail(res))
+
+# Collect numeric-proven SSA defs in block `bn` (given `nvp`, `km`, and dominating ADT variant guard map `agm`) into `nm`.
+# local
+def xa_be_wasm_nm_insts(insts, i, n, nvp, km, agm, nm):
+    if (i >= n):
+        return cons(nm, nvp)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if ((ds is None) or pairp(tail(ds))):
+            return xa_be_wasm_nm_insts(insts, al_wrap((i + 1)), n, nvp, km, agm, nm)
+        else:
+            dn = xa_air_v_dst_name(head(ds))
+            op = str(xa_air_inst_op(ins))
+            args = xa_air_inst_args(ins)
+            nvp1 = (
+                map_put(nvp, dn, True)
+                if (al_equal(op, "h.refine") and
+                    pairp(args) and
+                    al_eq(xa_air_v_op_tag(head(args)), sym("var")) and
+                    (not (nvp.get(xa_air_v_op_arg1(head(args))) is None)))
+                else nvp
+            )
+            fk = xa_air_h2l_extract_fact_kind(xa_air_inst_facts(ins))
+            is_n = (
+                True
+                if al_equal(fk, "fix")
+                else (
+                    True
+                    if al_equal(fk, "bigint")
+                    else (
+                        True
+                        if al_equal(fk, "f64")
+                        else (
+                            True
+                            if al_equal(op, "l.fix.word")
+                            else al_or(
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    lambda srcv, off:
+                                                        (
+                                                            True
+                                                            if ((not (nvp1.get(srcv) is None)) and (off >= 3))
+                                                            else (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                lambda fts:
+                                                                                    (
+                                                                                        lambda k:
+                                                                                            ((xa_be_wasm_num_ty_p(nth(k, fts)) if (k < xa_list_len(fts)) else None) if (k >= 0) else None)
+                                                                                    )((al_wrap((off - 19)) >> 3))
+                                                                            )(agm.get(srcv))
+                                                                            if al_num_eq((al_wrap((off - 19)) & 7), 0)
+                                                                            else None
+                                                                        )
+                                                                        if (off >= 19)
+                                                                        else None
+                                                                    )
+                                                                    if (not (agm.get(srcv) is None))
+                                                                    else None
+                                                                )
+                                                                if (not (agm is None))
+                                                                else None
+                                                            )
+                                                        )
+                                                )(xa_air_v_op_arg1(nth(1, args)), xa_air_v_op_arg1(nth(2, args)))
+                                                if al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i"))
+                                                else None
+                                            )
+                                            if al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))
+                                            else None
+                                        )
+                                        if (xa_list_len(args) >= 3)
+                                        else None
+                                    )
+                                    if al_equal(op, "l.load")
+                                    else None
+                                ),
+                                lambda: (
+                                    True
+                                    if (al_equal(op, "l.loadx") and
+                                        (xa_list_len(args) >= 2) and
+                                        al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) and
+                                        (not (nvp1.get(xa_air_v_op_arg1(nth(1, args))) is None)))
+                                    else (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        lambda srcv:
+                                                            (
+                                                                True
+                                                                if (not (nvp1.get(srcv) is None))
+                                                                else (
+                                                                    (
+                                                                        (
+                                                                            (
+                                                                                lambda iv:
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                lambda fts, k:
+                                                                                                    (xa_be_wasm_num_ty_p(nth(k, fts)) if (k < xa_list_len(fts)) else None)
+                                                                                            )(agm.get(srcv), al_wrap((iv - 1)))
+                                                                                            if (iv >= 1)
+                                                                                            else None
+                                                                                        )
+                                                                                        if numberp(iv)
+                                                                                        else None
+                                                                                    )
+                                                                            )(km.get(xa_air_v_op_arg1(nth(2, args))))
+                                                                            if al_eq(xa_air_v_op_tag(nth(2, args)), sym("var"))
+                                                                            else None
+                                                                        )
+                                                                        if (not (agm.get(srcv) is None))
+                                                                        else None
+                                                                    )
+                                                                    if (not (agm is None))
+                                                                    else None
+                                                                )
+                                                            )
+                                                    )(xa_air_v_op_arg1(nth(1, args)))
+                                                    if al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))
+                                                    else None
+                                                )
+                                                if al_equal(xa_air_v_callee_name(args), "rt_b_vec_ref")
+                                                else None
+                                            )
+                                            if (xa_list_len(args) >= 3)
+                                            else None
+                                        )
+                                        if al_equal(op, "call.rt")
+                                        else None
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            return xa_be_wasm_nm_insts(insts, al_wrap((i + 1)), n, nvp1, km, agm, (map_put(nm, dn, True) if al_truthy(is_n) else nm))
+
+# True when every key in `ks` maps to an `equal` value in `m1` and `m2` (value-aware map equality for ADT fact maps).
+# local
+def xa_be_wasm_ag_map_vals_eq_p(ks, m1, m2):
+    if (ks is None):
+        return True
+    elif al_equal(m1.get(head(ks)), m2.get(head(ks))):
+        return xa_be_wasm_ag_map_vals_eq_p(tail(ks), m1, m2)
+    else:
+        return None
+
+# True when two ADT variant maps have identical keys and equal field-type lists.
+# local
+def xa_be_wasm_ag_map_eq_p(m1, m2):
+    return (
+        xa_be_wasm_ag_map_vals_eq_p(map_keys(m1), m1, m2)
+        if al_num_eq(al_len(m1), al_len(m2))
+        else None
+    )
+
+# Intersect two dominating ADT variant maps `m1` and `m2`, retaining a key ONLY when both agree on the exact field-type list.
+# local
+def xa_be_wasm_ag_inter(ks, m1, m2, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        v1 = m1.get(k)
+        v2 = m2.get(k)
+        return xa_be_wasm_ag_inter(tail(ks), m1, m2, (map_put(acc, k, v1) if ((not (v2 is None)) and al_equal(v1, v2)) else acc))
+
+# Intersect predecessor ADT maps across `preds` in `eff` (missing entry = `'top`).
+# local
+def xa_be_wasm_ag_pred_inter(preds, eff, acc):
+    if (preds is None):
+        return acc
+    else:
+        pv = eff.get(head(preds))
+        if (pv is None):
+            return xa_be_wasm_ag_pred_inter(tail(preds), eff, acc)
+        elif al_eq(acc, sym("top")):
+            return xa_be_wasm_ag_pred_inter(tail(preds), eff, pv)
+        else:
+            return xa_be_wasm_ag_pred_inter(tail(preds), eff, xa_be_wasm_ag_inter(map_keys(acc), acc, pv, {}))
+
+# One forward pass for per-block dominating ADT variant maps.
+# local
+def xa_be_wasm_ag_pass(blks, bi, nb, entry, reach, rpreds, ag, eff, changed):
+    if (bi >= nb):
+        return cons(eff, changed)
+    else:
+        bn = xa_air_blk_name(xa_air_v_blk_at(blks, bi))
+        if (al_equal(bn, entry) or (reach.get(bn) is None)):
+            return xa_be_wasm_ag_pass(blks, al_wrap((bi + 1)), nb, entry, reach, rpreds, ag, eff, changed)
+        else:
+            inter = xa_be_wasm_ag_pred_inter(rpreds.get(bn), eff, sym("top"))
+            if al_eq(inter, sym("top")):
+                return xa_be_wasm_ag_pass(blks, al_wrap((bi + 1)), nb, entry, reach, rpreds, ag, eff, changed)
+            else:
+                gv = ag.get(bn)
+                nxt = (inter if (gv is None) else map_put(inter, head(gv), tail(gv)))
+                old = eff.get(bn)
+                diff = (al_bool((old is None)) or al_bool((not al_truthy(xa_be_wasm_ag_map_eq_p(old, nxt)))))
+                return xa_be_wasm_ag_pass(blks, al_wrap((bi + 1)), nb, entry, reach, rpreds, ag, (map_put(eff, bn, nxt) if al_truthy(diff) else eff), (changed if al_truthy(changed) else diff))
+
+# Iterate ADT variant must-analysis to fixed point.
+# local
+def xa_be_wasm_ag_loop(blks, nb, entry, reach, rpreds, ag, eff):
+    pr = xa_be_wasm_ag_pass(blks, 0, nb, entry, reach, rpreds, ag, eff, None)
+    if al_truthy(tail(pr)):
+        return xa_be_wasm_ag_loop(blks, nb, entry, reach, rpreds, ag, head(pr))
+    else:
+        return head(pr)
+
+# Collect numeric-proven SSA defs across all reachable blocks into `nm`.
+# local
+def xa_be_wasm_nm_blks(blks, bi, nb, reach, nvp, km, ag_eff, nm):
+    if (bi >= nb):
+        return nm
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        pr = (
+            cons(nm, nvp)
+            if (reach.get(bn) is None)
+            else xa_be_wasm_nm_insts(xa_air_blk_insts(b), 0, xa_air_v_ninsts(xa_air_blk_insts(b)), nvp, km, xa_be_wasm_blk_gm(bn, ag_eff), nm)
+        )
+        return xa_be_wasm_nm_blks(blks, al_wrap((bi + 1)), nb, reach, tail(pr), km, ag_eff, head(pr))
+
+# Rewrite `call.rt rt_b_f64 v` -> `call.rt rt_wasm_f64_from_num v` in instructions `i..n-1` when `v` is proven numeric.
+# Adds trapping `rt_b_fx_*` fixnum facts to `fgm` strictly AFTER visiting the call so earlier `(f64 x)` never sees them.
+# Returns `(cons rev-insts fgm-out)`.
+# local
+def xa_be_wasm_spec_f64_insts(insts, i, n, nm, fgm, acc):
+    if (i >= n):
+        return cons(acc, fgm)
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        op = str(xa_air_inst_op(ins))
+        args = xa_air_inst_args(ins)
+        cn = (xa_air_v_callee_name(args) if al_equal(op, "call.rt") else None)
+        cargs = (None if (cn is None) else tail(args))
+        fgm1 = (
+            map_put(({} if (fgm is None) else fgm), xa_air_v_op_arg1(head(cargs)), True)
+            if ((not (cn is None)) and
+                al_truthy(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) and
+                pairp(cargs) and
+                al_eq(xa_air_v_op_tag(head(cargs)), sym("var")))
+            else fgm
+        )
+        if (al_equal(cn, "rt_b_f64") and
+            al_num_eq(xa_list_len(cargs), 1) and
+            al_eq(xa_air_v_op_tag(head(cargs)), sym("var")) and
+            al_truthy(xa_be_wasm_is_str_var_p(xa_air_v_op_arg1(head(cargs)), nm, fgm))):
+            return xa_be_wasm_spec_f64_insts(insts, al_wrap((i + 1)), n, nm, fgm1, cons(
+                xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "call.rt",
+                    cons([sym("imm-sym"), "rt_wasm_f64_from_num"], cargs),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                acc
+            ))
+        else:
+            return xa_be_wasm_spec_f64_insts(insts, al_wrap((i + 1)), n, nm, fgm1, cons(ins, acc))
+
+# Rewrite all blocks of one function for numeric `(f64 x)` specialization.
+# local
+def xa_be_wasm_spec_f64_blks(blks, bi, nb, reach, fg_eff, nm, acc):
+    if (bi >= nb):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        fgm = (None if (reach.get(bn) is None) else xa_be_wasm_blk_gm(bn, fg_eff))
+        insts = xa_air_blk_insts(b)
+        pr = xa_be_wasm_spec_f64_insts(insts, 0, xa_air_v_ninsts(insts), nm, fgm, None)
+        irev = head(pr)
+        fgm_out = tail(pr)
+        tm = xa_air_blk_term(b)
+        top = ("" if (tm is None) else str(xa_air_term_op(tm)))
+        targs = (None if (tm is None) else xa_air_term_args(tm))
+        tnm = (xa_air_v_callee_name(targs) if al_equal(top, "tailcall.rt") else None)
+        tcargs = (None if (tnm is None) else tail(targs))
+        tm1 = (
+            xa_air_mk_term(
+                "tailcall.rt",
+                cons([sym("imm-sym"), "rt_wasm_f64_from_num"], tcargs),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            )
+            if (al_equal(tnm, "rt_b_f64") and
+                al_num_eq(xa_list_len(tcargs), 1) and
+                al_eq(xa_air_v_op_tag(head(tcargs)), sym("var")) and
+                al_truthy(xa_be_wasm_is_str_var_p(xa_air_v_op_arg1(head(tcargs)), nm, fgm_out)))
+            else tm
+        )
+        return xa_be_wasm_spec_f64_blks(blks, al_wrap((bi + 1)), nb, reach, fg_eff, nm, cons(
+            xa_air_mk_blk(
+                xa_air_blk_id(b),
+                bn,
+                xa_air_blk_params(b),
+                xa_air_list_to_vec(reverse(irev)),
+                tm1,
+                xa_air_blk_attrs(b)
+            ),
+            acc
+        ))
+
+# True when every reachable incoming `(pred . args)` edge passes a var in `nvp` (or `pn` itself on a back-edge).
+# local
+def xa_be_wasm_all_inc_nvp_p(iedges, k, pn, nvp):
+    if (iedges is None):
+        return True
+    elif al_truthy((
+        lambda op:
+            (
+                (
+                    (lambda vn: (al_equal(vn, pn) or al_bool((not (nvp.get(vn) is None)))))(xa_air_v_op_arg1(op))
+                    if al_eq(xa_air_v_op_tag(op), sym("var"))
+                    else None
+                )
+                if pairp(op)
+                else None
+            )
+    )(nth(k, tail(head(iedges))))):
+        return xa_be_wasm_all_inc_nvp_p(tail(iedges), k, pn, nvp)
+    else:
+        return None
+
+# Check block parameters `ps` from index `k` against incoming edges and add invariant `nvp` params (handles self-loops).
+# local
+def xa_be_wasm_bparam_nvp_loop(ps, k, iedges, nvp):
+    if (ps is None):
+        return nvp
+    else:
+        pn = xa_air_v_param_name(head(ps))
+        return xa_be_wasm_bparam_nvp_loop(tail(ps), al_wrap((k + 1)), iedges, (
+            map_put(nvp, pn, True)
+            if ((nvp.get(pn) is None) and al_truthy(xa_be_wasm_all_inc_nvp_p(iedges, k, pn, nvp)))
+            else nvp
+        ))
+
+# One pass propagating loop-invariant `(vec <num>)` block params across reachable non-handler blocks.
+# local
+def xa_be_wasm_bparam_nvp_pass(blks, bi, nb, reach, in_cnt, rincs, nvp):
+    if (bi >= nb):
+        return nvp
+    else:
+        b = xa_air_v_blk_at(blks, bi)
+        bn = xa_air_blk_name(b)
+        ps = xa_air_blk_params(b)
+        ic = in_cnt.get(bn)
+        iedges = (
+            None
+            if (al_num_eq(bi, 0) or
+                (ps is None) or
+                (reach.get(bn) is None) or
+                (ic is None) or
+                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))
+            else (
+                lambda es:
+                    (es if ((not (es is None)) and al_num_eq(xa_list_len(es), ic)) else None)
+            )(rincs.get(bn))
+        )
+        return xa_be_wasm_bparam_nvp_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, (nvp if (iedges is None) else xa_be_wasm_bparam_nvp_loop(ps, 0, iedges, nvp)))
+
+# Propagate `(vec <num>)` block params to fixed point (including tail-recursive loop headers).
+# local
+def xa_be_wasm_bparam_nvps(blks, nb, reach, in_cnt, rincs, nvp):
+    nvp1 = xa_be_wasm_bparam_nvp_pass(blks, 0, nb, reach, in_cnt, rincs, nvp)
+    if (al_len(nvp1) > al_len(nvp)):
+        return xa_be_wasm_bparam_nvps(blks, nb, reach, in_cnt, rincs, nvp1)
+    else:
+        return nvp1
+
+# Apply flow-sensitive numeric `(f64 x)` specialization across function list `fns`.
+# local
+def xa_be_wasm_spec_f64_fns(fns, cmod, st0, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        blks = xa_air_fn_blocks(fn)
+        nb = xa_air_v_nblks(blks)
+        return xa_be_wasm_spec_f64_fns(tail(fns), cmod, st0, cons(
+            (
+                fn
+                if ((nb <= 0) or (not al_truthy(xa_be_wasm_fn_has_f64_p(blks, 0, nb))))
+                else (
+                    lambda entry:
+                        (
+                            lambda st:
+                                (
+                                    lambda reach:
+                                        (
+                                            lambda rcfg:
+                                                (
+                                                    lambda tl:
+                                                        (
+                                                            lambda lm:
+                                                                (
+                                                                    lambda km:
+                                                                        (
+                                                                            lambda gs:
+                                                                                (
+                                                                                    lambda fg_eff:
+                                                                                        (
+                                                                                            lambda ag_eff:
+                                                                                                (
+                                                                                                    lambda nvp0:
+                                                                                                        (
+                                                                                                            lambda nvp:
+                                                                                                                (
+                                                                                                                    lambda nm0:
+                                                                                                                        (
+                                                                                                                            lambda nm:
+                                                                                                                                xa_air_mk_fn(
+                                                                                                                                    xa_air_fn_name(fn),
+                                                                                                                                    xa_air_fn_params(fn),
+                                                                                                                                    xa_air_fn_rets(fn),
+                                                                                                                                    xa_air_fn_effects(fn),
+                                                                                                                                    xa_air_fn_caps(fn),
+                                                                                                                                    xa_be_wasm_spec_f64_blks(blks, 0, nb, reach, fg_eff, nm, None),
+                                                                                                                                    xa_air_fn_valtbl(fn),
+                                                                                                                                    xa_air_fn_valord(fn),
+                                                                                                                                    xa_air_fn_blkidx(fn),
+                                                                                                                                    xa_air_fn_attrs(fn)
+                                                                                                                                )
+                                                                                                                        )(xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), fg_eff, nm0))
+                                                                                                                )(xa_be_wasm_nm_blks(blks, 0, nb, reach, nvp, km, ag_eff, nth(1, st)))
+                                                                                                        )((
+                                                                                                                nvp0
+                                                                                                                if al_num_eq(al_len(nvp0), 0)
+                                                                                                                else xa_be_wasm_bparam_nvps(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), nvp0)
+                                                                                                            ))
+                                                                                                )(xa_be_wasm_num_vec_params(fn, cmod))
+                                                                                        )((
+                                                                                                {}
+                                                                                                if al_num_eq(al_len(tail(gs)), 0)
+                                                                                                else xa_be_wasm_ag_loop(blks, nb, entry, reach, nth(1, rcfg), tail(gs), map_put({}, entry, {}))
+                                                                                            ))
+                                                                                )(xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), head(gs)))
+                                                                        )(xa_be_wasm_seed_num_guards(blks, 0, nb, entry, reach, nth(0, rcfg), st0, lm, {}, {}))
+                                                                )(tail(tl))
+                                                        )(xa_be_wasm_bparam_tag_loads(blks, 0, nb, reach, nth(0, rcfg), nth(2, rcfg), head(tl)))
+                                                )(xa_be_wasm_collect_tag_loads_blks(blks, 0, nb, reach, {}, {}))
+                                        )(xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), {}, {}, {}))
+                                )(xa_be_wasm_cfg_reach([entry], {}, nth(3, st)))
+                        )(xa_be_wasm_sf_blks(blks, 0, nb, None, {}, {}, {}, {}))
+                )(xa_air_blk_name(xa_air_v_blk_at(blks, 0)))
+            ),
+            acc
+        ))
+
+# Apply flow-sensitive numeric `(f64 x)` specialization across module `lmod`.
+def xa_be_wasm_spec_f64_mod(lmod, cmod):
+    tt = (None if (cmod is None) else xa_cmod_typtbl(cmod))
+    st0 = (head(tail(tt)) if ((not (tt is None)) and al_truthy(xa_cmod_strict_types_p(cmod))) else None)
+    return xa_air_mk_mod(
+        xa_air_mod_name(lmod),
+        xa_air_mod_data(lmod),
+        xa_be_wasm_spec_f64_fns(xa_air_mod_funcs(lmod), cmod, st0, None),
         xa_air_mod_attrs(lmod)
     )
 

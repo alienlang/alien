@@ -123,6 +123,12 @@ pub fn xa_air_rt_pal_data() -> Val {
             "string",
             "FFI: ffi-state-get/set requires main thread\n"
         ],
+        vec![
+            sym("data"),
+            "rt_d_ffi_handle_thread",
+            "string",
+            "FFI: ffi-handle-* is not supported on ACR green actors or par-pool workers\n"
+        ],
         vec![sym("data"), "rt_d_ffi_bmi2_flags", "raw", vec![0, 0, 0, 0, 0, 0, 0, 0]],
         vec![
             sym("data"),
