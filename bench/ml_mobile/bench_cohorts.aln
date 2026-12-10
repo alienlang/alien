@@ -522,7 +522,9 @@
           (put m2 "exec_artifact_quant_pins" (bj/JObj eq1)))
         m2)))
 
-  ;; Compute canonical SHA-256 of the claim-scoped (corpus, models) pin projection from intact replay_bundle_file (BP-33/BP-36).
+  ;; Compute canonical SHA-256 of the claim-scoped (corpus, models) pin projection from intact replay_bundle_file.
+  ;; Uses the exact Step 1 quality-dispatcher modality rule (whisper/vision only on whisper_*/vision_embed or
+  ;; memory metrics with static-bound whisper/metric_family) so decode/prefill/ttft never drop LLM pins (BP-33/36/40).
   (def- claim-scoped-pins-jcs-sha ((bf str) (files (map str str))
                                    (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
     (let* ((mdl (obj-or-empty ra "model"))
@@ -534,10 +536,12 @@
           ((res/Ok bctx)
            (let* ((bc (car (car bctx)))
                   (bm (cdr (car bctx)))
+                  (is-mem (mem-metric? metric))
                   (is-whisp (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token")
-                                (not (bj/obj-null? ra "whisper"))))
-                  (is-vis (or (equal metric "vision_embed")
-                              (equal (bj/obj-str ra "metric_family" "") "vision")))
+                                (and is-mem (not (bj/obj-null? ra "whisper")))))
+                  (is-vis (and (not is-whisp)
+                               (or (equal metric "vision_embed")
+                                   (and is-mem (equal (bj/obj-str ra "metric_family" "") "vision")))))
                   (mslice (claim-models-slice bm ra rc src is-whisp is-vis))
                   (m-fp32 (obj-or-empty mslice "fp32_ref_pins"))
                   (cslice (claim-corpus-slice bc src is-whisp is-vis m-fp32))
@@ -940,10 +944,9 @@
                                           (logstate-anomalies st) (logstate-d1-err st))))
                  (cons st2 (list (cohortstate-ckey c))))))))))
 
-  ;; Check static requested config equality between archived row and cohort's registered config.
-  ;; Required static requested config keys that MUST be present and JCS-equal between archived row and reg (BP-03).
+  ;; Required static requested config keys that MUST be present and JCS-equal between archived row and reg (BP-03/BP-40).
   (def- required-static-keys () -> (list str)
-    (list "arm" "version" "build_flags" "config" "comparison_class"
+    (list "metric_family" "arm" "version" "build_flags" "config" "comparison_class"
           "engine_sha256" "artifact_sha256" "exec_artifact_sha256" "source_artifact_sha256"
           "runtime_params_sha256" "quant" "prompt_tokens" "gen_tokens" "kv_capacity_tokens"
           "kv_type" "threads" "affinity_requested" "qos_class_requested" "backend_requested"
@@ -1298,7 +1301,12 @@
 
   ;; ---- Latest-Cohort Dominance, Exact K \ {schedule} Decode Join, & Domain 2 Projection ----
 
-  ;; Find latest non-void, non-stale-pins cohort on key ckey (highest registration_seq, BP-37).
+  ;; True iff cohort c is a stale-pins PASS (excluded from X_latest and K \ {schedule} decode join;
+  ;; stale fails and incompletes still dominate so reverting pins cannot hide a newer failure! BP-37/BP-39/BP-41).
+  (def- stale-pass-p ((c CohortState)) -> bool
+    (and (cohortstate-stale-pins c) (equal (cohortstate-status c) "pass")))
+
+  ;; Find latest non-void, non-stale-pass cohort on key ckey (highest registration_seq, BP-37/BP-39).
   (def- latest-nonvoid-for-k ((cohorts (map str CohortState)) (ids (list str)) (ckey str)
                               (best (res/Option CohortState))) -> (res/Option CohortState)
     (if (null ids)
@@ -1306,7 +1314,7 @@
       (let ((c (get cohorts (car ids))))
         (if (and (equal (cohortstate-ckey c) ckey)
                  (not (equal (cohortstate-status c) "void_pre_warmup"))
-                 (not (cohortstate-stale-pins c)))
+                 (not (stale-pass-p c)))
           (let ((take-it (match best
                            ((res/None) t)
                            ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
@@ -1454,13 +1462,14 @@
             (bundle-matches-live-pins? c files corpus models)
             (check-cohort-rows-present-and-fresh? c (cohortstate-planned-order c) rows rows-by-id files corpus models)))))
 
-  ;; True iff any non-void cohort on (ckey-base, sched) exists in cohorts.
+  ;; True iff any non-void, non-stale-pass cohort on (ckey-base, sched) exists in cohorts (BP-39/BP-41).
   (def- has-nonvoid-for-base-sched? ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)) -> bool
     (if (null ids)
       nil
       (let ((c (get cohorts (car ids))))
         (if (and (equal (cohortstate-ckey-base c) ckb) (equal (cohortstate-schedule c) sched)
-                 (not (equal (cohortstate-status c) "void_pre_warmup")))
+                 (not (equal (cohortstate-status c) "void_pre_warmup"))
+                 (not (stale-pass-p c)))
           t
           (has-nonvoid-for-base-sched? cohorts (cdr ids) ckb sched)))))
 
@@ -1486,7 +1495,7 @@
         ((res/None) nil)
         ((res/Some lc) (cohort-cond123? lc cohorts order rows rows-by-id files corpus models)))))
 
-  ;; Find latest non-void, non-stale-pins cohort matching (ckey-base, schedule) (BP-37).
+  ;; Find latest non-void, non-stale-pass cohort matching (ckey-base, schedule) (BP-37/BP-39/BP-41).
   (def- find-latest-base-sched ((cohorts (map str CohortState)) (ids (list str)) (ckb str) (sched str)
                                 (best (res/Option CohortState))) -> (res/Option CohortState)
     (if (null ids)
@@ -1494,7 +1503,7 @@
       (let ((c (get cohorts (car ids))))
         (if (and (equal (cohortstate-ckey-base c) ckb) (equal (cohortstate-schedule c) sched)
                  (not (equal (cohortstate-status c) "void_pre_warmup"))
-                 (not (cohortstate-stale-pins c)))
+                 (not (stale-pass-p c)))
           (let ((take-it (match best
                            ((res/None) t)
                            ((res/Some b) (fx> (cohortstate-reg-seq c) (cohortstate-reg-seq b))))))
