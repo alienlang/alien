@@ -318,10 +318,12 @@
                                 (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl)
             ((res/Err _) (chk nil "ring-src" e2))
             ((res/Ok f4)
-             (let* ((pl128 (mf/pipeline-limits 128 100000))
-                    (bad-plan (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 95 8 24 pl128))
+             (let* ((pl-ok (mf/pipeline-limits 1408 100000))
+                    (pl-short (mf/pipeline-limits 1407 100000))
+                    (bad-plan (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 95 8 24 pl-ok))
+                    (bad-wb (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) 96 8 24 pl-short))
                     ((ring0 !u8-vec) (u8-vec-make 96 42))
-                    (ok-plan (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) (u8-vec-len ring0) 8 24 pl128)))
+                    (ok-plan (myuv/yuv-to-rgba-plan f4 (myuv/YuvLibyuvBt601) (u8-vec-len ring0) 8 24 pl-ok)))
                (match ok-plan
                  ((res/Err _) (chk nil "ring-plan-ok" e2))
                  ((res/Ok plan)
@@ -332,7 +334,7 @@
                          ((ring2 !u8-vec) (myuv/yuv-to-rgba-into-planned plan ring1))
                          ((pre-ar !u8-vec) (u8-vec-make 96 42))
                          ((ring3 !u8-vec) (with-arena (myuv/yuv-to-rgba-into-planned plan pre-ar)))
-                         (ok-ring (and (is-err? bad-plan) (fx= minl 96) short-ok
+                         (ok-ring (and (is-err? bad-plan) (is-err? bad-wb) (fx= minl 96) short-ok
                                        (fx= (u8-vec-ref ring2 0) 42)
                                        (fx= (u8-vec-ref ring2 7) 42)
                                        (fx= (u8-vec-ref ring2 11) 255)
@@ -907,6 +909,118 @@
        (chk (res/ok-p (mpar/par-run fw2 sp fl-wide pl))
             "wide-panorama-65536x200-ceil-round-par-run" e1)))))
 
+;; Reference P8 scalar LUT evaluation for one RGB triple via Lean-proved mg/lut-* roots.
+(def- lut-ref-rgb ((entries i32-vec) (n i64) (r i64) (g i64) (b i64)) -> i64
+  (let* ((s-g (fx* n 3))
+         (s-b (fx* n s-g))
+         (pr (mg/lut-pos r n))
+         (pg (mg/lut-pos g n))
+         (pb (mg/lut-pos b n))
+         (ir (mg/lut-idx pr n))
+         (ig (mg/lut-idx pg n))
+         (ib (mg/lut-idx pb n))
+         (fr (mg/lut-frac pr ir))
+         (fg (mg/lut-frac pg ig))
+         (fb (mg/lut-frac pb ib))
+         (w0 (mg/lut-tet-w0 fr fg fb))
+         (w1 (mg/lut-tet-w1 fr fg fb))
+         (w2 (mg/lut-tet-w2 fr fg fb))
+         (w3 (mg/lut-tet-w3 fr fg fb))
+         (c0 (fx+ (fx* ir 3) (fx+ (fx* ig s-g) (fx* ib s-b))))
+         (c3 (fx+ c0 (fx+ 3 (fx+ s-g s-b))))
+         (c1
+           (cond
+             ((fx>= fr fg) (if (fx>= fr fb) (fx+ c0 3) (fx+ c0 s-b)))
+             ((fx>= fg fb) (fx+ c0 s-g))
+             (t (fx+ c0 s-b))))
+         (c2
+           (cond
+             ((fx>= fr fg)
+              (if (fx>= fg fb) (fx+ c0 (fx+ 3 s-g)) (fx+ c0 (fx+ 3 s-b))))
+             ((fx>= fr fb) (fx+ c0 (fx+ 3 s-g)))
+             (t (fx+ c0 (fx+ s-g s-b)))))
+         (or0 (mg/lut-tet-interp w0 (i32-vec-ref entries c0) w1 (i32-vec-ref entries c1)
+                                 w2 (i32-vec-ref entries c2) w3 (i32-vec-ref entries c3)))
+         (og0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 1)) w1 (i32-vec-ref entries (fx+ c1 1))
+                                 w2 (i32-vec-ref entries (fx+ c2 1)) w3 (i32-vec-ref entries (fx+ c3 1))))
+         (ob0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 2)) w1 (i32-vec-ref entries (fx+ c1 2))
+                                 w2 (i32-vec-ref entries (fx+ c2 2)) w3 (i32-vec-ref entries (fx+ c3 2)))))
+    (fxor or0 (fxor (fxshl og0 8) (fxshl ob0 16)))))
+
+;; Fills deterministic non-affine Q8 LUT entries for grid size n.
+(def- fill-nonaffine-lut! ((v !i32-vec) (i i64) (tot i64) (seed i64)) -> i32-vec
+  (if (fx>= i tot)
+    v
+    (let ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (fill-nonaffine-lut! (i32-vec-set v i (fxmod ns 65281)) (fx+ i 1) tot ns))))
+
+;; Checks fast lut-apply-buf! output against Lean-proved mg/lut-* across all pixels in orig.
+(def- check-lut-parity-go ((entries i32-vec) (n i64) (orig u8-vec) (out u8-vec)
+                           (i i64) (npx i64) (ch i64)) -> bool
+  (if (fx>= i npx)
+    t
+    (let* ((pi (fx* i ch))
+           (r (u8-vec-ref orig pi))
+           (g (u8-vec-ref orig (fx+ pi 1)))
+           (b (u8-vec-ref orig (fx+ pi 2)))
+           (ref (lut-ref-rgb entries n r g b))
+           (ok (and (fx= (u8-vec-ref out pi) (fxand ref 255))
+                    (fx= (u8-vec-ref out (fx+ pi 1)) (fxand (fxshr ref 8) 255))
+                    (fx= (u8-vec-ref out (fx+ pi 2)) (fxshr ref 16))
+                    (if (fx= ch 4)
+                      (fx= (u8-vec-ref out (fx+ pi 3)) (u8-vec-ref orig (fx+ pi 3)))
+                      t))))
+      (if ok (check-lut-parity-go entries n orig out (fx+ i 1) npx ch) nil))))
+
+;; Runs lut_fast_parity for one grid size n on both rgb8 (ch=3) and rgba8 (ch=4).
+(def- check-lut-fast-size ((n i64)) -> bool
+  (let* ((tot (fx* 3 (fx* n (fx* n n))))
+         (es (fill-nonaffine-lut! (i32-vec-make tot 0) 0 tot (fx+ 1000 n)))
+         (npx 256)
+         (orig3 (synth-u8 (fx* npx 3) (fx+ 50 n)))
+         (orig4 (synth-u8 (fx* npx 4) (fx+ 90 n))))
+    (match (mlut/lut-from-entries n es)
+      ((res/Err _) nil)
+      ((res/Ok lut)
+       (let* (((b3 !u8-vec) (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)))
+              ((b4 !u8-vec) (u8-vec-copy (u8-vec-make (fx* npx 4) 0) 0 orig4 0 (fx* npx 4)))
+              (o3 (mlut/lut-apply-buf! lut b3 0 (fx* npx 3) npx 1 3))
+              (o4 (mlut/lut-apply-buf! lut b4 0 (fx* npx 4) npx 1 4)))
+         (and (check-lut-parity-go es n orig3 o3 0 npx 3)
+              (check-lut-parity-go es n orig4 o4 0 npx 4)))))))
+
+;; W6-C lut_fast_parity across N in {2, 3, 17, 33, 65} and W6-D >65536-tap resize fallback tests.
+(def- test-w6-lut-and-resize ((errs (list str))) -> (list str)
+  (let* ((fl-big (mf/frame-limits 200000 200000 200000 200000))
+         (pl-big (mf/pipeline-limits 67108864 200000000))
+         (e0 (chk (and (check-lut-fast-size 2)
+                       (check-lut-fast-size 3)
+                       (check-lut-fast-size 17)
+                       (check-lut-fast-size 33)
+                       (check-lut-fast-size 65))
+                  "lut_fast_parity" errs))
+         ;; Horizontal >65,536-tap Area downscale fallback: 100000x1 -> 1x1 gray8 (half 0, half 255 -> 128)
+         ((row100k !u8-vec) (u8-vec-fill (u8-vec-make 100000 0) 50000 50000 255))
+         (e1
+          (match (mf/frame-make-packed 100000 1 'gray8 row100k fl-big)
+            ((res/Err _) (chk nil "resize-100k-h-src" e0))
+            ((res/Ok fh)
+             (match (mres/resize-frame fh 1 1 (mres/ResizeArea) fl-big pl-big)
+               ((res/Err _) (chk nil "resize-100k-h-run" e0))
+               ((res/Ok oh)
+                (chk (fx= (u8-vec-ref (mf/frame-buffer oh 0) 0) 128) "resize-100k-h-fallback" e0))))))
+         ;; Vertical >65,536-tap Area downscale fallback: 1x100000 -> 1x1 gray8 (half 0, half 255 -> 128)
+         ((col100k !u8-vec) (u8-vec-fill (u8-vec-make 100000 0) 50000 50000 255))
+         (e2
+          (match (mf/frame-make-packed 1 100000 'gray8 col100k fl-big)
+            ((res/Err _) (chk nil "resize-100k-v-src" e1))
+            ((res/Ok fv)
+             (match (mres/resize-frame fv 1 1 (mres/ResizeArea) fl-big pl-big)
+               ((res/Err _) (chk nil "resize-100k-v-run" e1))
+               ((res/Ok ov)
+                (chk (fx= (u8-vec-ref (mf/frame-buffer ov 0) 0) 128) "resize-100k-v-fallback" e1)))))))
+    e2))
+
 ;; Main entry point returning MEDIA_W5_CAMERA_OK on success or FAIL list on failure.
 (def main () -> str (!io !fs-ro)
   (let* ((e0 (test-frame-and-premul nil))
@@ -945,7 +1059,8 @@
                          ((res/Ok o) (check-resize-oracle rgb-src 9 7 (mf/frame-buffer o 0) 5 4 3 t 0 0 0))
                          ((res/Err _) nil)))))))
          (e6 (chk rs-ok "resize-rgba-alpha-and-rgb8-tail-oracle" e5))
-         (errs (test-wide-par e6)))
+         (e7 (test-w6-lut-and-resize e6))
+         (errs (test-wide-par e7)))
     (if (null errs)
       "MEDIA_W5_CAMERA_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))

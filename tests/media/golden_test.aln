@@ -416,14 +416,94 @@
 (def- repeated ((gs (list Golden))) -> str
   (cond ((null gs) "") ((listed (cdr gs) (golden-file (car gs))) (golden-file (car gs))) (t (repeated (cdr gs)))))
 
+;; Appends a big-endian 32-bit unsigned integer to sb.
+(def- push-be32! ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! sb (fxand (fxshr v 24) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 8) 255))
+    (fxand v 255)))
+
+;; Builds one PNG chunk (len, type, data, crc32).
+(def- mk-chunk ((ctype str) (data str)) -> str
+  (let* ((body (cat ctype data))
+         (crc (crc32-ieee-str 0 body 0 (len body)))
+         ((sb !strbuf) (strbuf-new (fx+ 12 (len data))))
+         ((s1 !strbuf) (push-be32! sb (len data)))
+         ((s2 !strbuf) (strbuf-push-str! s1 body)))
+    (strbuf-to-str (push-be32! s2 crc))))
+
+;; Builds a minimal non-interlaced 8-bit RGBA PNG from raw filtered scanlines.
+(def- mk-rgba-png ((w i64) (h i64) (raw-scans str)) -> str
+  (let* (((ih !strbuf) (strbuf-new 13))
+         ((i1 !strbuf) (push-be32! ih w))
+         ((i2 !strbuf) (push-be32! i1 h))
+         ((i3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! i2 8) 6) 0) 0) 0))
+         (ihdr (mk-chunk "IHDR" (strbuf-to-str i3)))
+         (idat (mk-chunk "IDAT" (z/zlib-compress raw-scans)))
+         (iend (mk-chunk "IEND" ""))
+         (sig (strbuf-to-str
+                (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                  (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                    (strbuf-new 8) 137) 80) 78) 71) 13) 10) 26) 10))))
+    (cat sig ihdr idat iend)))
+
+;; Appends 4 bytes (one RGBA pixel) to sb.
+(def- push-px4! ((sb !strbuf) (a i64) (b i64) (c i64) (d i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb a) b) c) d))
+
+;; Verifies W6-D PNG Filter 2 (Up) direct-path y==0 and Filter 2 -> Filter 1/3/4 prev-row resync.
+(def- check-png-up-resync () -> str
+  ;; 2x5 RGBA (rb=8, bpp=4):
+  ;; Row 0 (ft=2, y==0): raw=[10,20,30,255, 40,50,60,255] -> decoded=[10,20,30,255, 40,50,60,255]
+  ;; Row 1 (ft=2, Up):   raw=[5,5,5,0, 1,2,3,0]           -> decoded=[15,25,35,255, 41,52,63,255]
+  ;; Row 2 (ft=1, Sub):  raw=[100,10,20,255, 10,20,30,0]  -> decoded=[100,10,20,255, 110,30,50,255]
+  ;; Row 3 (ft=2, Up):   raw=[20,30,40,0, 5,6,7,0]        -> decoded=[120,40,60,255, 115,36,57,255]
+  ;; Row 4 (ft=3, Avg):  raw=[10,20,30,128, 10,20,30,0]
+  ;;   x=0..3: a=0, b=[120,40,60,255] -> floor(b/2)=[60,20,30,127] -> [70,40,60,255]
+  ;;   x=4..7: a=[70,40,60,255], b=[115,36,57,255] -> floor((a+b)/2)=[92,38,58,255] -> [102,58,88,255]
+  ;; Row 5 (ft=2, Up):   raw=[1,1,1,0, 2,2,2,0]           -> decoded=[71,41,61,255, 104,60,90,255]
+  ;; Row 6 (ft=4, Paeth):raw=[0,0,0,0, 0,0,0,0]
+  ;;   x=0..3: a=0, b=[71,41,61,255], c=0 -> paeth=b -> [71,41,61,255]
+  ;;   x=4..7: a=[71,41,61,255], b=[104,60,90,255], c=[71,41,61,255] -> p=b -> [104,60,90,255]
+  (let* (((s0 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! (strbuf-new 63) 2) 10 20 30 255) 40 50 60 255))
+         ((s1 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s0 2) 5 5 5 0) 1 2 3 0))
+         ((s2 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s1 1) 100 10 20 255) 10 20 30 0))
+         ((s3 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s2 2) 20 30 40 0) 5 6 7 0))
+         ((s4 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s3 3) 10 20 30 128) 10 20 30 0))
+         ((s5 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s4 2) 1 1 1 0) 2 2 2 0))
+         ((s6 !strbuf) (push-px4! (push-px4! (strbuf-push-byte! s5 4) 0 0 0 0) 0 0 0 0))
+         (png-bytes (mk-rgba-png 2 7 (strbuf-to-str s6))))
+    (match (png/png-decode png-bytes)
+      ((res/Err e) (cat "png-up-resync decode err: " e))
+      ((res/Ok dec)
+       (let* ((im (png/pngdecoded-image dec))
+              (p (img/image-bytes im)))
+         (if (and (fx= (img/image-width im) 2) (fx= (img/image-height im) 7)
+                  (fx= (u8-vec-ref p 0) 10) (fx= (u8-vec-ref p 4) 40)
+                  (fx= (u8-vec-ref p 8) 15) (fx= (u8-vec-ref p 12) 41)
+                  (fx= (u8-vec-ref p 16) 100) (fx= (u8-vec-ref p 20) 110)
+                  (fx= (u8-vec-ref p 24) 120) (fx= (u8-vec-ref p 28) 115)
+                  (fx= (u8-vec-ref p 32) 70) (fx= (u8-vec-ref p 33) 40) (fx= (u8-vec-ref p 34) 60) (fx= (u8-vec-ref p 35) 255)
+                  (fx= (u8-vec-ref p 36) 102) (fx= (u8-vec-ref p 37) 58) (fx= (u8-vec-ref p 38) 88) (fx= (u8-vec-ref p 39) 255)
+                  (fx= (u8-vec-ref p 40) 71) (fx= (u8-vec-ref p 44) 104)
+                  (fx= (u8-vec-ref p 48) 71) (fx= (u8-vec-ref p 49) 41) (fx= (u8-vec-ref p 50) 61)
+                  (fx= (u8-vec-ref p 52) 104) (fx= (u8-vec-ref p 53) 60) (fx= (u8-vec-ref p 54) 90))
+           ""
+           "png-up-resync pixel mismatch"))))))
+
 ;; Checks every golden vector against its manifest row.
 (def main () -> str (!io !fs-ro)
   (let* ((gs (parse-rows (split-on (read-file (cat (golden-dir) "golden.manifest")) 10 0 nil) nil))
          (cov (check-coverage gs))
-         (bad (check-all gs)))
+         (bad (check-all gs))
+         (up-err (check-png-up-resync)))
     (cond
       ((fx< (length gs) 60) (cat "FAIL: golden manifest has only " (str (length gs)) " rows"))
       ((fx> (len (repeated gs)) 0) (cat "FAIL: golden manifest lists " (repeated gs) " twice"))
       ((fx> (len cov) 0) (cat "FAIL: " cov))
       ((fx> (len bad) 0) (cat "FAIL: " bad))
+      ((fx> (len up-err) 0) (cat "FAIL: " up-err))
       (t (cat "MEDIA_GOLDEN_OK png=" (str (count-kind gs "png" 0)) " webp=" (str (count-kind gs "webp" 0)))))))

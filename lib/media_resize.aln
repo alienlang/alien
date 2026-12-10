@@ -103,7 +103,7 @@
                                            (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 ny-taps))))
                          (mf/sat-bytes-add (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-w 1))))
                                            (mf/sat-bytes-mul 2 (mf/cap-align (fx* 8 (fx+ dst-h 1)))))))
-               (b-band-h (mf/cap-align h-bytes))
+               (b-band-h (mf/sat-bytes-add (mf/cap-align h-bytes) 320))
                (max-dh (fx/ (fx+ dst-h (fx- bands 1)) bands))
                (band-out-raw (mf/sat-bytes-mul (mf/sat-bytes-mul max-dh dst-w) ch))
                (b-band-out (mf/cap-align band-out-raw))
@@ -367,9 +367,38 @@
                  ((h3 !i32-vec) (i32-vec-set h2 (fx+ ho 3) (mg/area-h-q8 s3 src-w))))
             (h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w))))))
 
-  ;; Runs horizontal pass over band source rows r = 0..nrows-1 into affine hbuf.
-  (def- h-pass-rows! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
-                      (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
+  ;; Builds length-5 horizontal resample descriptor [dst-w ch mode round-bias shift-or-div] once per band.
+  (def- make-h-params ((plan ResizePlan)) -> i64-vec
+    (let* ((dst-w (resizeplan-dst-w plan))
+           (ch (resizeplan-ch plan))
+           (src-w (resizeplan-src-w plan))
+           ((p0 !i64-vec) (i64-vec-set (i64-vec-make 5 0) 0 dst-w))
+           ((p1 !i64-vec) (i64-vec-set p0 1 ch)))
+      (match (resizeplan-mode plan)
+        ((ResizeBilinear)
+         (let* (((p2 !i64-vec) (i64-vec-set p1 2 0))
+                ((p3 !i64-vec) (i64-vec-set p2 3 32)))
+           (i64-vec-set p3 4 6)))
+        ((ResizeArea)
+         (let* (((p2 !i64-vec) (i64-vec-set p1 2 1))
+                ((p3 !i64-vec) (i64-vec-set p2 3 (fxshr src-w 1))))
+           (i64-vec-set p3 4 src-w))))))
+
+  ;; Runs R4 u8-vec-resample-h across band source rows r = 0..nrows-1 reusing hparams read-only.
+  (def- h-pass-r4! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
+                     (hparams i64-vec) (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
+    (if (fx>= r nrows)
+      hbuf
+      (let* ((srow (mg/plane-row-offset src-off src-stride r))
+             (hrow (fx* r (fx* (resizeplan-dst-w plan) (resizeplan-ch plan))))
+             ((h1 !i32-vec) (u8-vec-resample-h hbuf hrow src srow
+                                               (resizeplan-x-idx plan) (resizeplan-x-w plan)
+                                               (resizeplan-x-off plan) hparams)))
+        (h-pass-r4! plan src src-off src-stride hparams h1 (fx+ r 1) nrows))))
+
+  ;; Scalar fallback horizontal pass when any output pixel exceeds 65,536 taps.
+  (def- h-pass-rows-scalar! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
+                             (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
     (if (fx>= r nrows)
       hbuf
       (let* ((dst-w (resizeplan-dst-w plan))
@@ -388,7 +417,14 @@
                                  (resizeplan-x-w plan) 0 dst-w (resizeplan-src-w plan))
                    (h-area-row! src srow hbuf hrow (resizeplan-x-off plan) (resizeplan-x-idx plan)
                                 (resizeplan-x-w plan) 0 dst-w (resizeplan-src-w plan) ch))))))
-        (h-pass-rows! plan src src-off src-stride h1 (fx+ r 1) nrows))))
+        (h-pass-rows-scalar! plan src src-off src-stride h1 (fx+ r 1) nrows))))
+
+  ;; Runs horizontal pass over band source rows r = 0..nrows-1 via R4 u8-vec-resample-h (or scalar if >65536 taps).
+  (def- h-pass-rows! ((plan ResizePlan) (src u8-vec) (src-off i64) (src-stride i64)
+                      (hbuf !i32-vec) (r i64) (nrows i64)) -> !i32-vec
+    (if (fx<= (axis-taps (resizeplan-mode plan) (resizeplan-src-w plan) (resizeplan-dst-w plan)) 65536)
+      (h-pass-r4! plan src src-off src-stride (make-h-params plan) hbuf r nrows)
+      (h-pass-rows-scalar! plan src src-off src-stride hbuf r nrows)))
 
   ;; Bilinear vertical pass across all elements i in 0..row-elems-1 (4-element u8-vec-set-u32 fast path + tail).
   (def- v-bilin-row! ((hbuf i32-vec) (hr0 i64) (hr1 i64) (w0 i64) (w1 i64)
@@ -456,10 +492,29 @@
          (v-area-row! hbuf y-idx y-w sy0 row-elems ks ke src-h d1 drow (fx+ i 1))))
       (t dst)))
 
-  ;; Runs vertical pass over output rows y in [y0, y1) into affine dst[dst-off..].
-  (def- v-pass-rows! ((plan ResizePlan) (hbuf i32-vec) (sy0 i64)
-                      (y0 i64) (y i64) (y1 i64)
-                      (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
+  ;; Builds length-9 vertical resample descriptor [dst-w band-h ch sy0 y0 dstride mode round-bias shift-or-div] once per band.
+  (def- make-v-params ((plan ResizePlan) (sy0 i64) (y0 i64) (band-h i64) (dst-stride i64)) -> i64-vec
+    (let* ((src-h (resizeplan-src-h plan))
+           ((p0 !i64-vec) (i64-vec-set (i64-vec-make 9 0) 0 (resizeplan-dst-w plan)))
+           ((p1 !i64-vec) (i64-vec-set p0 1 band-h))
+           ((p2 !i64-vec) (i64-vec-set p1 2 (resizeplan-ch plan)))
+           ((p3 !i64-vec) (i64-vec-set p2 3 sy0))
+           ((p4 !i64-vec) (i64-vec-set p3 4 y0))
+           ((p5 !i64-vec) (i64-vec-set p4 5 dst-stride)))
+      (match (resizeplan-mode plan)
+        ((ResizeBilinear)
+         (let* (((p6 !i64-vec) (i64-vec-set p5 6 0))
+                ((p7 !i64-vec) (i64-vec-set p6 7 2097152)))
+           (i64-vec-set p7 8 22)))
+        ((ResizeArea)
+         (let* (((p6 !i64-vec) (i64-vec-set p5 6 1))
+                ((p7 !i64-vec) (i64-vec-set p6 7 (fx* 128 src-h))))
+           (i64-vec-set p7 8 (fx* 256 src-h)))))))
+
+  ;; Scalar fallback vertical pass when any output row exceeds 65,536 taps.
+  (def- v-pass-rows-scalar! ((plan ResizePlan) (hbuf i32-vec) (sy0 i64)
+                             (y0 i64) (y i64) (y1 i64)
+                             (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
     (if (fx>= y y1)
       dst
       (let* ((row-elems (fx* (resizeplan-dst-w plan) (resizeplan-ch plan)))
@@ -478,7 +533,19 @@
                        (ke (i64-vec-ref (resizeplan-y-off plan) (fx+ y 1))))
                    (v-area-row! hbuf (resizeplan-y-idx plan) (resizeplan-y-w plan) sy0 row-elems
                                 ks ke (resizeplan-src-h plan) dst drow 0))))))
-        (v-pass-rows! plan hbuf sy0 y0 (fx+ y 1) y1 d1 dst-off dst-stride))))
+        (v-pass-rows-scalar! plan hbuf sy0 y0 (fx+ y 1) y1 d1 dst-off dst-stride))))
+
+  ;; Runs vertical pass over output rows [y0, y1) via R4 u8-vec-resample-v16 (or scalar if >65536 taps).
+  (def- v-pass-rows! ((plan ResizePlan) (hbuf i32-vec) (sy0 i64)
+                      (y0 i64) (y i64) (y1 i64)
+                      (dst !u8-vec) (dst-off i64) (dst-stride i64)) -> !u8-vec
+    (if (fx<= (axis-taps (resizeplan-mode plan) (resizeplan-src-h plan) (resizeplan-dst-h plan)) 65536)
+      (let ((row-elems (fx* (resizeplan-dst-w plan) (resizeplan-ch plan)))
+            (vparams (make-v-params plan sy0 y0 (fx- y1 y0) dst-stride)))
+        (u8-vec-resample-v16 dst dst-off hbuf row-elems
+                             (resizeplan-y-idx plan) (resizeplan-y-w plan)
+                             (resizeplan-y-off plan) vparams))
+      (v-pass-rows-scalar! plan hbuf sy0 y0 y y1 dst dst-off dst-stride)))
 
   ;; Resizes band source rows [sy0, sy1) (starting at src-off) into output band [y0, y1) at dst-off (totality-guarded,
   ;; including full vertical tap-span coverage verification so mismatched bands never trap).

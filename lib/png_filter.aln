@@ -502,7 +502,7 @@
   ;; Fast flat-string non-interlaced and Adam7 reconstruction (tot <= max-flat-bytes)
   ;; ---------------------------------------------------------------------------
 
-  ;; Direct flat-string non-interlaced row decode for 8/16-bit non-palette non-tRNS images.
+  ;; Direct flat-string non-interlaced row decode for 8/16-bit non-palette non-tRNS images (R4 Up + W4B direct u8-vec).
   (def- decode-direct-str-rows ((raw str) (pos i64) (dst !u8-vec) (y i64) (h i64) (rb i64)
                                 (bpp i64)) -> (res/Result u8-vec str)
     (if (fx>= y h)
@@ -513,7 +513,11 @@
         (match (pu/unfilter-check-str-u8 raw pos (u8-vec-len dst) row-off prev-off has-prev rb bpp)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (let (((d1 !u8-vec) (pu/unfilter-str-to-u8-unchecked! raw pos dst row-off prev-off has-prev rb bpp)))
+           (let* ((ft (byte raw pos))
+                  ((d1 !u8-vec)
+                   (if (and (fx= ft 2) has-prev)
+                     (u8-vec-byte-op 0 dst row-off raw (fx+ pos 1) dst prev-off rb)
+                     (pu/unfilter-str-to-u8-unchecked! raw pos dst row-off prev-off has-prev rb bpp))))
              (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp)))))))
 
   ;; Fast path for non-interlaced 8-bit palette rows when all rows use filter 0 (avoids per-row substring copy).

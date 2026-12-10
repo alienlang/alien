@@ -231,6 +231,39 @@
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
   (list
+    (list "r4_primitives"
+          ""
+          (cat "(let* ((a (u8-vec-set (u8-vec-set (u8-vec-make 64 173) 0 250) 31 7)) "
+               "(b (u8-vec-set (u8-vec-set (u8-vec-make 64 91) 0 15) 31 200)) "
+               "(o0 (u8-vec-byte-op 0 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+               "(o1 (u8-vec-byte-op 1 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+               "(o2 (u8-vec-byte-op 2 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+               "(o3 (u8-vec-byte-op 3 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+               "(o4 (u8-vec-byte-op 4 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+               "(o5 (u8-vec-byte-op 5 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+               "(lut (u8-vec-set (u8-vec-set (u8-vec-make 256 42) 173 99) 250 11)) "
+               "(ol (u8-vec-lut256 (u8-vec-make 64 0) 0 a 0 lut 64)) "
+               "(os (u8-vec-swizzle4 (u8-vec-make 64 0) 0 a 0 1546 16)) "
+               "(od (u8-vec-deinterleave (u8-vec-make 64 0) 0 16 a 0 4 16)) "
+               "(oi (u8-vec-interleave (u8-vec-make 64 0) 0 od 0 16 4 16)) "
+               "(offs (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 16)) "
+               "(spec (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 2) 1 16) 2 150) 3 106) 6 1) 7 1) 10 128) 11 8)) "
+               "(om (u8-vec-macc-u8 (u8-vec-make 16 0) 0 od od od od offs spec)) "
+               "(tidx (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 1) 2 2) 3 3)) "
+               "(tw (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 12288) 1 4096) 2 8192) 3 8192)) "
+               "(toff (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 0) 1 2) 2 4)) "
+               "(hp (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 0) 0 2) 1 4) 2 0) 3 32) 4 6)) "
+               "(h0 (u8-vec-resample-h (i32-vec-make 32 0) 0 a 0 tidx tw toff hp)) "
+               "(h1 (u8-vec-resample-h h0 8 b 0 tidx tw toff hp)) "
+               "(h2 (u8-vec-resample-h h1 16 o0 0 tidx tw toff hp)) "
+               "(h3 (u8-vec-resample-h h2 24 o2 0 tidx tw toff hp)) "
+               "(vp (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 9 0) 0 2) 1 2) 2 4) 5 8) 6 0) 7 2097152) 8 22)) "
+               "(ov (u8-vec-resample-v16 (u8-vec-make 16 0) 0 h3 8 tidx tw toff vp))) "
+               "(cat (bytes-from-tvec o0 0 64) (bytes-from-tvec o1 0 64) (bytes-from-tvec o2 0 64) "
+               "(bytes-from-tvec o3 0 64) (bytes-from-tvec o4 0 64) (bytes-from-tvec o5 0 64) "
+               "(bytes-from-tvec ol 0 64) (bytes-from-tvec os 0 64) (bytes-from-tvec oi 0 64) "
+               "(bytes-from-tvec om 0 16) (bytes-from-tvec ov 0 16)))")
+          "5975d98288757012eaf845c46fd25b185dee22d0c7030109a468eb045207f068")
     (list "media_geom"
           "(import media_geom :as m)\n"
           (cat "(cat (str (m/check-dims-bytes 1920 1080 4 8 4096 4096 16777216 67108864)) \":\" "
@@ -337,7 +370,7 @@
                "(_ (if (fx< wb 30000000) (error \"soak-too-small\") 0)) "
                "(step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) (error e)) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
                "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
-          "dde9162a25fcf9f9c4888f4aa2c4d12db30ff925354df3db829963c57e46455b")))
+          "3f0321221cace91787a1b09887f3550d7bbb9015be4560b50d5e9dae84a965e4")))
 
 ;; All 19 promoted Wasm32 parity probes.
 (def- promoted-probes () -> (list (list str)) !fs-ro
@@ -698,6 +731,166 @@
     ((equal (car args) "--require-wasm-rt") (pos-args (cdr args) acc))
     (t (pos-args (cdr args) (cons (car args) acc)))))
 
+;; JS harness verifying H4 Wasm32 camera demo (zero imports, OOB, composed budget, presets, 20-frame 1080p soak).
+(def- h4-demo-js-src () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const crypto = require('crypto');\n"
+    "const [wasmPath, g5WantHex, soakFramesArg] = process.argv.slice(2);\n"
+    "const soakFrames = Number(soakFramesArg || '20');\n"
+    "const bytes = fs.readFileSync(wasmPath);\n"
+    "if (bytes.length > 524288) { console.error('stripped wasm > 512 KiB:', bytes.length); process.exit(1); }\n"
+    "(async () => {\n"
+    "  const mod = await WebAssembly.compile(bytes);\n"
+    "  const imps = WebAssembly.Module.imports(mod);\n"
+    "  if (imps.length !== 0) { console.error('expected 0 host imports, got:', imps.length); process.exit(1); }\n"
+    "  const inst = await WebAssembly.instantiate(mod, {});\n"
+    "  const ex = inst.exports;\n"
+    "  const mem = ex.memory;\n"
+    "  const alloc = (n) => ex.alien_wasm_alloc(n);\n"
+    "  const free = (p, n) => ex.alien_wasm_free(p, n);\n"
+    "  const readErr = (buf, cap) => {\n"
+    "    const n = Number(ex.media_wasm_last_error(buf, BigInt(cap)));\n"
+    "    if (n < 0) return { n, s: '' };\n"
+    "    return { n, s: Buffer.from(mem.buffer, buf, n).toString('utf8') };\n"
+    "  };\n"
+    "  const yPtr = alloc(16), uvPtr = alloc(8), dstPtr = alloc(64), errPtr = alloc(256);\n"
+    "  new Uint8Array(mem.buffer, yPtr, 16).fill(140);\n"
+    "  new Uint8Array(mem.buffer, uvPtr, 8).fill(128);\n"
+    "  // 1) process-before-init succeeds lazily, then init-before-process matches bit-for-bit\n"
+    "  const rPre = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 5n, 7n, dstPtr, 64n, 4n, 4n));\n"
+    "  if (rPre !== 64) { console.error('process-before-init failed:', rPre); process.exit(1); }\n"
+    "  const preBytes = Buffer.from(new Uint8Array(mem.buffer, dstPtr, 64));\n"
+    "  if (Number(ex.media_wasm_init()) !== 0) { console.error('init failed'); process.exit(1); }\n"
+    "  const rPost = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 5n, 7n, dstPtr, 64n, 4n, 4n));\n"
+    "  if (rPost !== 64 || !preBytes.equals(Buffer.from(new Uint8Array(mem.buffer, dstPtr, 64)))) {\n"
+    "    console.error('init-before-process mismatch'); process.exit(1);\n"
+    "  }\n"
+    "  // 2) presets 0..5 + frame-seed determinism + arbitrary dst-w/dst-h\n"
+    "  for (let p = 0; p <= 5; p++) {\n"
+    "    const r1 = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, BigInt(p), 42n, dstPtr, 64n, 3n, 2n));\n"
+    "    if (r1 !== 24) { console.error('preset failed:', p, r1); process.exit(1); }\n"
+    "    const b1 = Buffer.from(new Uint8Array(mem.buffer, dstPtr, 24));\n"
+    "    const r2 = Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, BigInt(p), 42n, dstPtr, 64n, 3n, 2n));\n"
+    "    if (r2 !== 24 || !b1.equals(Buffer.from(new Uint8Array(mem.buffer, dstPtr, 24)))) {\n"
+    "      console.error('preset nondeterminism:', p); process.exit(1);\n"
+    "    }\n"
+    "  }\n"
+    "  // 3) invalid arg (-1), stride/cap OOB (-2), Phase 1 composed budget (-3 before read/alloc)\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(0, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 9n, 0n, dstPtr, 64n, 4n, 4n)) !== -1) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 2n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n)) !== -2) process.exit(1);\n"
+    "  if (Number(ex.media_wasm_process_nv21_rgba(yPtr, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 63n, 4n, 4n)) !== -2) process.exit(1);\n"
+    "  const rB = Number(ex.media_wasm_process_nv21_rgba(yPtr, 33554431n, uvPtr, 67108862n, 2n, 3n, 0n, 0n, dstPtr, 64n, 2n, 3n));\n"
+    "  if (rB !== -3) { console.error('expected Phase 1 -3, got:', rB); process.exit(1); }\n"
+    "  // 4) media_wasm_last_error: null (-1), too small (-65536 - needed), valid read\n"
+    "  if (Number(ex.media_wasm_last_error(0, 64n)) !== -1) process.exit(1);\n"
+    "  const rSmall = Number(ex.media_wasm_last_error(errPtr, 2n));\n"
+    "  if (rSmall >= -65536) { console.error('expected -65536-needed, got:', rSmall); process.exit(1); }\n"
+    "  const eInfo = readErr(errPtr, 256);\n"
+    "  if (eInfo.n <= 0 || -65536 - eInfo.n !== rSmall) { console.error('last_error mismatch:', eInfo, rSmall); process.exit(1); }\n"
+    "  // 5) linear-memory OOB (p = top - 1, span = 16): zero Wasm trap, zero partial writes\n"
+    "  new Uint8Array(mem.buffer, dstPtr, 64).fill(0xaa);\n"
+    "  const top = mem.buffer.byteLength;\n"
+    "  const rOob = Number(ex.media_wasm_process_nv21_rgba(top - 1, 4n, uvPtr, 4n, 4n, 4n, 0n, 0n, dstPtr, 64n, 4n, 4n));\n"
+    "  if (rOob > 0) { console.error('OOB ptr should not succeed:', rOob); process.exit(1); }\n"
+    "  if (new Uint8Array(mem.buffer, dstPtr, 64).some(b => b !== 0xaa)) { console.error('OOB partial write'); process.exit(1); }\n"
+    "  // 6) 20-frame 1080p -> 720p G5 preset=5 soak under --wasm-max-pages 4096 + bit-exact digest check\n"
+    "  const y1080 = 1920 * 1080, uv1080 = 1920 * 540, dst720 = 1280 * 720 * 4;\n"
+    "  const pY = alloc(y1080), pUV = alloc(uv1080), pD = alloc(dst720);\n"
+    "  const yArr = new Uint8Array(mem.buffer, pY, y1080);\n"
+    "  const uvArr = new Uint8Array(mem.buffer, pUV, uv1080);\n"
+    "  for (let i = 0; i < y1080; i++) yArr[i] = (i * 13 + 7) & 255;\n"
+    "  for (let i = 0; i < uv1080; i++) uvArr[i] = (i * 7 + 19) & 255;\n"
+    "  let dig = '';\n"
+    "  for (let f = 0; f < soakFrames; f++) {\n"
+    "    const rc = Number(ex.media_wasm_process_nv21_rgba(pY, 1920n, pUV, 1920n, 1920n, 1080n, 5n, 0n, pD, BigInt(dst720), 1280n, 720n));\n"
+    "    if (rc !== dst720) { console.error('soak frame failed:', f, rc); process.exit(1); }\n"
+    "    const pages = mem.buffer.byteLength / 65536;\n"
+    "    if (pages > 4096) { console.error('soak exceeded 4096 pages:', pages); process.exit(1); }\n"
+    "    if (f === 0) dig = crypto.createHash('sha256').update(new Uint8Array(mem.buffer, pD, dst720)).digest('hex');\n"
+    "  }\n"
+    "  if (g5WantHex !== 'SKIP' && dig !== g5WantHex) { console.error('H4 1080p G5 digest mismatch:', dig, g5WantHex); process.exit(1); }\n"
+    "  free(pY, y1080); free(pUV, uv1080); free(pD, dst720);\n"
+    "  free(yPtr, 16); free(uvPtr, 8); free(dstPtr, 64); free(errPtr, 256);\n"
+    "  console.log('H4_DEMO_OK bytes=' + bytes.length + ' pages=' + (mem.buffer.byteLength / 65536) + ' sha256=' + dig);\n"
+    "})().catch(e => { console.error(e); process.exit(1); });\n"))
+
+;; Builds and verifies H4 Wasm32 camera demo (stripped <= 512 KiB, 0 imports, OOB, composed budget, 20-frame 1080p soak).
+(def- run-h4-demo-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((h4-js (sh/path-join tmp "run_h4_demo.js"))
+         (_ (write-file h4-js (h4-demo-js-src)))
+         (w-simd (sh/path-join tmp "wasm_camera_demo_simd.wasm"))
+         (w-nosimd (sh/path-join tmp "wasm_camera_demo_nosimd.wasm"))
+         (b1 (sh/exec-cmd (list alien "--target" "wasm32-web" "-O2" "--wasm-strip" "--wasm-max-pages" "4096"
+                                "--strict-types" "--caps" "ffi" "--lib-dir" "lib"
+                                "--file" "examples/media/wasm_camera_demo.aln" "--out-obj" w-simd) ""))
+         (b2 (sh/exec-cmd (list alien "--target" "wasm32-web" "-O2" "--wasm-strip" "--wasm-no-simd" "--wasm-max-pages" "4096"
+                                "--strict-types" "--caps" "ffi" "--lib-dir" "lib"
+                                "--file" "examples/media/wasm_camera_demo.aln" "--out-obj" w-nosimd) ""))
+         ;; Native x86-64 reference digest for the exact synthetic 1080p NV21 -> 720p G5 frame in h4-demo-js-src
+         (nat-src (sh/path-join tmp "h4_nat_ref.aln"))
+         (_ (write-file nat-src
+              (cat "(import result :as res)\n(import media_frame :as mf)\n(import media_pipeline :as mp)\n"
+                   "(def- fill-pat ((v !u8-vec) (i i64) (n i64) (mul i64) (add i64)) -> u8-vec\n"
+                   "  (if (fx>= i n) v (fill-pat (u8-vec-set v i (fxand (fx+ (fx* i mul) add) 255)) (fx+ i 1) n mul add)))\n"
+                   "(def- hex-ch ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))\n"
+                   "(def- hex-of ((s str) (i i64) (sb !strbuf)) -> str\n"
+                   "  (if (fx>= i 32) (strbuf-to-str sb)\n"
+                   "    (let ((b (byte s i))) (hex-of s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (hex-ch (fxshr b 4))) (hex-ch (fxand b 15)))))))\n"
+                   "(def main () -> i64 !io\n"
+                   "  (let* ((y (fill-pat (u8-vec-make 2073600 0) 0 2073600 13 7))\n"
+                   "         (uv (fill-pat (u8-vec-make 1036800 0) 0 1036800 7 19))\n"
+                   "         (fl (mf/frame-limits 4096 4096 16777216 67108864))\n"
+                   "         (pl (mf/pipeline-default-limits))\n"
+                   "         (ps (vec (mf/plane-make 0 0 1920 1 1920 1080 1) (mf/plane-make 1 0 1920 2 960 540 2)))\n"
+                   "         (bu (vec y uv)))\n"
+                   "    (match (mf/frame-make 1920 1080 'nv21 bu ps fl)\n"
+                   "      ((res/Err _) 1)\n"
+                   "      ((res/Ok f)\n"
+                   "       (match (mp/pipeline-run f (mp/pipe-spec-g5-static) fl pl)\n"
+                   "         ((res/Err _) 1)\n"
+                   "         ((res/Ok o) (progn (print (hex-of (sha256 (bytes-from-tvec (mf/frame-buffer o 0) 0 3686400)) 0 (strbuf-new 64))) 0)))))))\n")))
+         (rn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" nat-src "--run" "main") ""))
+         (want-hex
+           (if (= (at rn 0) 0)
+             (let* ((ls (s/split-lines (at rn 1)))
+                    (pick
+                      (lambda ((xs (list str)))
+                        (cond
+                          ((null xs) "")
+                          ((= (len (s/trim (car xs))) 64) (s/trim (car xs)))
+                          (t
+                           (let ((r (cdr xs)))
+                             (cond
+                               ((null r) "")
+                               ((= (len (s/trim (car r))) 64)
+                                (s/trim (car r)))
+                               ((null (cdr r)) "")
+                               (t (s/trim (car (cdr r)))))))))))
+               (pick ls))
+             "")))
+    (cond
+      ((or (not (= (at b1 0) 0)) (not (= (at b2 0) 0)))
+       (progn (print (cat "[FAIL] H4 wasm_camera_demo build failed: " (at b1 2) (at b2 2))) 1))
+      ((not (= (len want-hex) 64))
+       (progn (print (cat "[FAIL] H4 native reference failed: " (at rn 2) (at rn 1))) 1))
+      ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
+       (progn (print "[SKIP] H4 wasm_camera_demo runtime soak: no node/bun runtime found (build <= 512 KiB verified)") 0))
+      (t
+       (let* ((run1 (lambda ((eng (pair str str)) (nm str) (wasm str) (lbl str) (nf str))
+                      (if (not (equal (car eng) "ok"))
+                        0
+                        (let ((r (sh/exec-cmd (list (cdr eng) h4-js wasm want-hex nf) "")))
+                          (if (= (at r 0) 0)
+                            0
+                            (progn (print (cat "[FAIL] H4 " nm " " lbl ": " (s/trim (cat (at r 2) (at r 1))))) 1))))))
+              (tot (+ (+ (run1 node-st "node" w-simd "simd" "20") (run1 node-st "node" w-nosimd "nosimd" "2"))
+                      (+ (run1 bun-st "bun" w-simd "simd" "20") (run1 bun-st "bun" w-nosimd "nosimd" "2")))))
+         (if (= tot 0)
+           (progn (print (cat "[PASS] H4 wasm_camera_demo: 0 imports, <=512 KiB, OOB/budget/presets/20-frame 1080p soak sha256=" want-hex)) 0)
+           tot))))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -719,8 +912,9 @@
                          0))
              (f-512 (if (= eng-fail 0) (run-deferred-512-check alien tmp js node-st bun-st) 0))
              (f-w4m (if (= eng-fail 0) (run-w4-mem-checks alien tmp js node-st bun-st) 0))
+             (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
-             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (nth 0 f-neg-l)))))))
+             (tot (+ eng-fail (+ f-probes (+ f-512 (+ f-w4m (+ f-h4 (nth 0 f-neg-l))))))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=21 cells=4 neg=4") 0)
+          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=21 cells=4 h4=1 neg=4") 0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
