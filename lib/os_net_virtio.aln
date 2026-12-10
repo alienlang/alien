@@ -957,19 +957,8 @@
            (can-reinit (and confirmed hw-hal tlb-ok (not terminal-plat) all-fenced
                             (not (core/net-quarantined-p st2))
                             (fx< new-ep (cs/NET-MAX-ID))))
-           ;; Sync IfcLifecycle hw-hal-present & lent-fenced with verified disposition.
-           (ifc2 (ifc/make-ifclifecycle
-                   (ifc/ifclifecycle-ifc-id ifc2-raw) (ifc/ifclifecycle-fsm-state ifc2-raw)
-                   (ifc/ifclifecycle-cause ifc2-raw) (ifc/ifclifecycle-ticket ifc2-raw)
-                   (ifc/ifclifecycle-ticket-epoch ifc2-raw)
-                   (ifc/ifclifecycle-owner-op-id ifc2-raw) (ifc/ifclifecycle-owner-handle ifc2-raw)
-                   (ifc/ifclifecycle-owner-handle-gen ifc2-raw)
-                   (ifc/ifclifecycle-owner-slot-id ifc2-raw)
-                   (ifc/ifclifecycle-owner-slot-epoch ifc2-raw)
-                   (ifc/ifclifecycle-passive-waiters ifc2-raw)
-                   hw-hal all-fenced
-                   (ifc/ifclifecycle-partial-start-pending ifc2-raw)
-                   (ifc/ifclifecycle-superseded-ticket ifc2-raw)))
+           ;; Sync IfcLifecycle hw-hal-present & lent-fenced with verified disposition (preserving v2 fields).
+           (ifc2 (ifc/net-ifc-with-hal-disposition ifc2-raw hw-hal all-fenced))
            (drv2 (make-virtiodriverstate
                    (virtiodriverstate-ifc-id drv) new-ep (virtiodriverstate-backend-kind drv)
                    (virtiodriverstate-rx-prefix drv) (virtiodriverstate-rx-span drv)

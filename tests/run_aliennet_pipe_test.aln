@@ -745,16 +745,28 @@
          (ok (chk (and (ifc/ifcfsmresult-ok dn1)
                        (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc dn1)) (ifc/IFC-FSM-DOWN)))
                   "FENCING(planned) completes to DOWN(planned)" ok))
-         ;; One-shot CAS DOWN(planned) -> STARTING(planned); second resume fails ERR_STATE!
-         (rs1 (ifc/net-ifc-on-resume (ifc/ifcfsmresult-broker dn1) (ifc/ifcfsmresult-ifc dn1)
-                                     (ifc/ifcfsmresult-tuple-tbl dn1) kern ksid 0 0 0))
-         (rs2 (ifc/net-ifc-on-resume (ifc/ifcfsmresult-broker rs1) (ifc/ifcfsmresult-ifc rs1)
-                                     (ifc/ifcfsmresult-tuple-tbl rs1) kern ksid 0 0 0))
+         ;; Path B admin net-resume after net-quiesce fails closed ERR_NOSYS in v2 (Section 3.2).
+         (rs-b (ifc/net-ifc-on-resume (ifc/ifcfsmresult-broker dn1) (ifc/ifcfsmresult-ifc dn1)
+                                      (ifc/ifcfsmresult-tuple-tbl dn1) kern ksid 0 0 0))
+         (ok (chk (and (not (ifc/ifcfsmresult-ok rs-b))
+                       (equal (ifc/ifcfsmresult-code rs-b) "ERR_NOSYS"))
+                  "Path B net-ifc-on-resume fails closed ERR_NOSYS in v2" ok))
+         ;; Path A automatic fault recovery: default interlock=nil fails closed; with mock interlock=t,
+         ;; one-shot CAS DOWN(fault) -> STARTING(fault) rejects second claimant with ERR_STATE.
+         (i-pa (ifc/net-ifc-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
+         (f-pa (ifc/net-ifc-on-fault st0 i-pa tt0))
+         (dn-pa (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker f-pa) (ifc/ifcfsmresult-ifc f-pa)
+                                            (ifc/ifcfsmresult-tuple-tbl f-pa)
+                                            (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc f-pa)) t))
+         (rs1 (ifc/net-ifc-start-recovery (ifc/ifcfsmresult-broker dn-pa) (ifc/ifcfsmresult-ifc dn-pa)
+                                          (ifc/ifcfsmresult-tuple-tbl dn-pa)))
+         (rs2 (ifc/net-ifc-start-recovery (ifc/ifcfsmresult-broker rs1) (ifc/ifcfsmresult-ifc rs1)
+                                          (ifc/ifcfsmresult-tuple-tbl rs1)))
          (ok (chk (and (ifc/ifcfsmresult-ok rs1)
                        (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc rs1)) (ifc/IFC-FSM-STARTING))
                        (not (ifc/ifcfsmresult-ok rs2))
                        (equal (ifc/ifcfsmresult-code rs2) "ERR_STATE"))
-                  "One-shot DOWN(planned) -> STARTING CAS rejects second claimant with ERR_STATE" ok))
+                  "One-shot DOWN(fault) -> STARTING CAS rejects second claimant with ERR_STATE" ok))
          ;; Supersede STARTING with fault -> ONE epoch bump (2 -> 3), partial-start-pending = t!
          (old-tkt (ifc/ifclifecycle-ticket (ifc/ifcfsmresult-ifc rs1)))
          (sup (ifc/net-ifc-on-fault (ifc/ifcfsmresult-broker rs1) (ifc/ifcfsmresult-ifc rs1)
@@ -1275,8 +1287,8 @@
          ;; 2. net-ifc-publish-up with missing ifc-id and ticket-epoch=-1 fails closed with ERR_STATE (no crash).
          (pn (boot-t2-native))
          (st-pn (pipe/netpipestate-broker pn))
-         (bad-ifc (ifc/make-ifclifecycle 99 (ifc/IFC-FSM-STARTING) (ifc/IFC-CAUSE-FAULT) 1 -1
-                                         0 0 0 0 0 nil t t nil 0))
+         (bad-ifc (ifc/make-ifclifecycle-v1 99 (ifc/IFC-FSM-STARTING) (ifc/IFC-CAUSE-FAULT) 1 -1
+                                            0 0 0 0 0 nil t t nil 0))
          (pub-miss (ifc/net-ifc-publish-up st-pn bad-ifc tbl0 1 nil))
          (ok (chk (and (not (ifc/ifcfsmresult-ok pub-miss))
                        (equal (ifc/ifcfsmresult-code pub-miss) "ERR_STATE"))
@@ -1463,7 +1475,7 @@
          (pol-v6 (prof/make-netpolicy 3 1 10 (prof/netpolicy-aosp1-digest t1p) (prof/os-net-zero-digest32)
                                       (list (prof/make-netdomainspec 9 nil t)) (list ifc-spec) nil nil nil nil))
          (st0 (res/ok-val (cs/net-broker-boot 1 1000 pol-v6 nil nil (cs/net-boot-prereqs-ok))))
-         (i0 (ifc/net-ifc-lifecycle-new 1 1 t))
+         (i0 (ifc/net-ifc-with-interlock-present (ifc/net-ifc-lifecycle-new 1 1 t) t))
          (tt0 (ifc/net-tuple-table-new 1))
          (f1 (ifc/net-ifc-on-fault st0 i0 tt0))
          (dn1 (ifc/net-ifc-complete-fence (ifc/ifcfsmresult-broker f1) (ifc/ifcfsmresult-ifc f1)

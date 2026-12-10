@@ -64,6 +64,12 @@
      ("os_sys" "acr_*" "crypto*" "os_net_core*" "os_net_access" "os_net_profiles"
       "os_net_cert" "os_net_dns" "os_net_l2l3" "os_net_flow*" "os_net_http1"
       "os_net_tls_host" "os_net_host_loop" "os_net_wasm*" "os_net_mock" "os_net_entropy_*"))
+    ("T1-HAL"
+     "examples/alien_os/embedded/embedded_net_hal_udp.aln"
+     "tests/fixtures/os_net_closures/t1_hal.txt"
+     ("os_net_virtio" "os_net_native_loop" "os_net_tcp*" "os_net_ipv6" "os_net_dns" "dns"
+      "os_net_http1*" "http*" "os_net_flow*" "os_net_ws*" "os_net_alnr*" "os_net_h3"
+      "os_net_quic_host" "os_net_host_*" "acr_*" "crypto*" "web.*" "web/*" "browser.*" "browser/*"))
     ("T2-host-flow"
      "examples/alien_os/net/net_t2_host_flow.aln"
      "tests/fixtures/os_net_closures/t2_host_flow.txt"
@@ -74,7 +80,8 @@
 
 ;; All pure AlienNet modules that must compile with --caps none --strict-types and never reach os_sys.
 (def- net-pure-modules () -> (list str)
-  (list "os_net_access" "os_net_url" "os_net_abi" "os_net_profiles" "os_net_dns"
+  (list "os_net_access" "os_net_tcp_access" "os_net_tcp" "os_net_timed" "os_net_url"
+        "os_net_abi" "os_net_profiles" "os_net_dns"
         "os_net_l2l3" "os_net_client" "os_net_core_state" "os_net_core" "os_net_core_route"
         "os_net_core_v2" "os_net_core_ifc" "os_net_core_t1" "os_net_core_pipe" "os_net_flow"
         "os_net_http1_codec" "os_net_http1"))
@@ -82,6 +89,10 @@
 ;; Exact direct (import ...) specifications for every lib/os_net_*.aln module (v1 Section 2.3 + v2 Section 1.1).
 (def- net-direct-import-specs () -> (list any)
   '(("os_net_access" ())
+    ("os_net_tcp_access" ())
+    ("os_net_tcp" ("os_net_abi" "os_net_access" "os_net_tcp_access" "os_net_l2l3" "result"))
+    ("os_net_timed" ("os_net_abi" "crypto" "result"))
+    ("os_net_hal_link" ("os_sys" "os_net_abi" "os_access" "os_hal_types" "os_hal_core" "os_net_l2l3" "os_net_core_state" "os_net_core" "os_net_core_v2" "os_net_core_ifc" "os_net_core_t1" "os_net_native_core" "os_fs_store" "os_fs_core" "result"))
     ("os_net_url" ("result"))
     ("os_net_profiles" ("os_net_access" "os_net_url" "result"))
     ("os_net_cert" ("os_net_profiles" "os_net_access" "crypto_hash" "result"))
