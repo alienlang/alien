@@ -34,7 +34,8 @@ const shellCommands = [
   "check-cap", "revoke-obj", "revoke-slot", "alloc", "ipc-send", "read-frame", "uam-demo", "crash",
   "mir-demo", "tick", "reset", "apps", "run app-cat", "run app-pipe", "run app-monitor",
   "capstone-boot", "cap boot", "cap vtpm-boot", "cap consent", "cap export",
-  "cap ks-mint", "cap ks-seal", "cap ks-commit", "cap neg-rollback", "cap neg-unseal", "cap status",
+  "cap ks-mint", "cap ks-seal", "cap ks-commit", "cap neg-rollback", "cap neg-unseal",
+  "cap aosw-audit", "cap aosw-neg", "cap status",
 ];
 
 // Complete a partial command line to the longest unambiguous prefix of the known commands.
@@ -402,6 +403,98 @@ function auditNodes(doc, st) {
   ];
 }
 
+// Strictly allowlisted static ?demo=<name> deep-link presets (zero arbitrary command execution).
+export const demoPresets = Object.freeze({
+  "vtpm-boot": Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap vtpm-boot", "cap ks-mint", "cap ks-seal export.log", "cap ks-commit export.log", "cap status"]),
+  }),
+  "aosw-audit": Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap vtpm-boot", "cap ks-mint", "cap ks-commit export.log", "cap aosw-audit"]),
+  }),
+  "aosw-neg": Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap vtpm-boot", "cap aosw-neg", "cap status"]),
+  }),
+  consent: Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap boot", "cap consent sunset 450", "cap status"]),
+  }),
+  export: Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap boot", "cap consent sunset 450", "cap export h1 10.42.0.1 alien-pic", "cap status"]),
+  }),
+  status: Object.freeze({
+    tab: "capstone",
+    cmds: Object.freeze(["cap vtpm-boot", "cap status"]),
+  }),
+});
+
+// Resolve ?demo=<name> strictly against the static allowlist; unknown or prototype keys return null.
+export function resolveDemoPreset(search) {
+  if (typeof search !== "string" || !search) return null;
+  const name = new URLSearchParams(search).get("demo");
+  if (typeof name !== "string" || !Object.hasOwn(demoPresets, name)) return null;
+  return demoPresets[name];
+}
+
+// Live client-side AOSW1 audit summary matching `collect-aosw-findings` in os_capstone_demo.aln.
+export function evaluateAoswAudit(st) {
+  const cs = st?.capstone;
+  if (!cs || typeof cs !== "object" || cs.booted !== 1) {
+    return { status: "NOT_BOOTED", findings: ["Capstone not booted"] };
+  }
+  const v21 = cs.v21 && typeof cs.v21 === "object" ? cs.v21 : null;
+  const findings = [];
+  const svn = Number(cs.svn ?? 0);
+  const floor = Number(cs.floor ?? 0);
+  const effSvn = v21 ? Number(v21.nv_ctr_svn ?? 0) - Number(v21.svn_base ?? 0) : svn;
+  const s6 = v21?.vtpm_stage === "S6" && v21?.pcr12_closed === 1;
+  if (svn < floor || effSvn < floor) findings.push("ERR_WOS_LAUNCH: svn/eff_svn below floor");
+  if (!s6) findings.push(`ERR_WOS_LAUNCH: vTPM not S6/PCR12 closed (stage=${txt(v21?.vtpm_stage ?? "none")})`);
+
+  // Check real microkernel CapTable + ObjectTable epochs for untrusted sandbox privilege escalation.
+  const objs = st?.objects && typeof st.objects === "object" ? st.objects : {};
+  const caps = values(st?.caps).sort((a, b) => idNum(a) - idNum(b));
+  const liveSlots = new Map();
+  for (const c of caps) {
+    const alive = c?.active === true && (!c?.parent || liveSlots.get(c.parent) === true);
+    liveSlots.set(c?.id, alive);
+    if (!alive || c?.owner !== "sandbox") continue;
+    const obj = Object.hasOwn(objs, txt(c?.obj_id)) ? objs[c.obj_id] : null;
+    const valid = obj?.active === true && c?.obj_epoch === obj.epoch;
+    if (valid && (Number(c?.rights ?? 0) & 254) !== 0) {
+      findings.push(`ERR_WOS_CONTAIN: sandbox holds privileged cap ${txt(c?.id)}`);
+      break;
+    }
+  }
+  if (v21) {
+    const kn = Number(v21.ks_next ?? 1);
+    const ksOk = kn === 1 ? v21.ks_cap === "" : v21.ks_cap === `ks${kn - 1}`;
+    if (!ksOk) findings.push("ERR_WOS_CONTAIN: KeystoreCap mismatch");
+  }
+  if (Number(cs.dom_hwm ?? 1) > 1 || Number(cs.dom_sinks ?? 0) !== 23) {
+    findings.push(`ERR_WOS_FLOW: alien-pic dom_hwm=${txt(cs.dom_hwm)} sinks=${txt(cs.dom_sinks)}`);
+  }
+  if (s6) {
+    const fgen = Number(v21.fresh_gen ?? 0);
+    const wctr = Number(v21.write_ctr ?? 0);
+    const blks = Array.isArray(v21.sealed_blocks) ? v21.sealed_blocks.length : -1;
+    const expBlks = Math.min(20, Math.max(0, fgen - 1));
+    if (fgen < 1 || v21.cow_phase !== "IDLE" || wctr !== fgen + 2 || blks !== expBlks) {
+      findings.push(`ERR_WOS_EPOCH: V2.1 freshness/CoW incoherent (phase=${txt(v21.cow_phase)})`);
+    }
+  }
+  for (const d of values(st?.domains)) {
+    if (d?.status !== "running") {
+      findings.push(`ERR_WOS_DOMAIN: domain ${txt(d?.name)} status=${txt(d?.status)}`);
+      break;
+    }
+  }
+  return { status: findings.length === 0 ? "PASS" : "FAIL", findings };
+}
+
 function capstoneNodes(doc, st) {
   const cs = st.capstone;
   if (!cs || typeof cs !== "object") {
@@ -415,9 +508,27 @@ function capstoneNodes(doc, st) {
   const exps = (Array.isArray(cs.exports) ? cs.exports : []).slice().reverse().map(txt);
   const dens = (Array.isArray(cs.denials) ? cs.denials : []).slice().reverse().map(txt);
   const blks = (v21 && Array.isArray(v21.sealed_blocks) ? v21.sealed_blocks : []).slice().reverse().map(txt);
+  const wosDenials = dens.filter((d) => d.includes("ERR_WOS_")).length;
   const s6 = v21?.vtpm_stage === "S6";
   const effSvn = v21 ? Number(v21.nv_ctr_svn ?? 2) - Number(v21.svn_base ?? 0) : Number(cs.svn ?? 2);
+  const audit = evaluateAoswAudit(st);
+  const auditPill = audit.status === "PASS"
+    ? pill(doc, "pill-ok", "6/6 PASS (20 roots)")
+    : audit.status === "NOT_BOOTED"
+      ? pill(doc, "pill-warn", "NOT BOOTED")
+      : pill(doc, "pill-bad", `FAIL (${audit.findings.length})`);
   return [
+    title(doc, "Whole-OS Proven Access (AOSW1 / AOSWS1 · Live State Audit)"),
+    table(doc, ["Audit", "Containment", "Provenance", "Epoch (AOSWS1)", "WOS Denials"], [[
+      auditPill,
+      pill(doc, "pill-info", s6 ? "init KS / NoPriv" : "NoPriv"),
+      pill(doc, cs.dom_hwm > 1 ? "pill-bad" : "pill-ok", `hwm=${txt(cs.dom_hwm)}`),
+      strong(doc, s6 ? `gen=${txt(v21.fresh_gen)} (S6)` : "pre-S6"),
+      wosDenials > 0 ? pill(doc, "pill-warn", `${wosDenials} ERR_WOS`) : pill(doc, "pill-ok", "0"),
+    ]]),
+    ...(audit.status === "FAIL"
+      ? [el(doc, "div", "", ...audit.findings.map((f) => el(doc, "div", "audit-item fault", f)))]
+      : []),
     title(doc, "Stage-1 FloorPort & Domain Provenance (alien-pic)"),
     table(doc, ["SVN", "FloorPort", "Space Epoch", "dom_hwm", "sinks", "CoW Logs"], [[
       pill(doc, cs.booted === 1 ? "pill-ok" : "pill-warn", cs.booted === 1 ? `svn=${txt(cs.svn)}` : "pre-boot"),
@@ -474,6 +585,7 @@ export function inspectorNodes(doc, st, tab) {
 async function main() {
   const termOut = document.getElementById("term-output");
   const cmdInput = document.getElementById("cmd-input");
+  const cmdSend = document.getElementById("cmd-send");
   const statsBar = document.getElementById("stats-bar");
   const inspBody = document.getElementById("inspector-body");
   let activeTab = "domains";
@@ -485,8 +597,8 @@ async function main() {
   function appendEntry(cmd, out) {
     // SDK app runs report "[exit 0]" even when their output proves expected denials.
     const appOk = /\[exit 0\]/.test(out);
-    const isErr = !appOk && /ERR_|TRAP|DENIED|REJECT|REFUSED|\[exit [1-9]/.test(out);
-    const isOk = appOk || /OK|PASS|booted|rebooted/.test(out);
+    const isErr = !appOk && /ERR_|TRAP|DENIED|REJECT|REFUSED|AUDIT FAIL|\[exit [1-9]/.test(out);
+    const isOk = !isErr && (appOk || /OK|PASS|booted|rebooted/.test(out));
     termOut.append(el(document, "div", "entry",
       cmd ? el(document, "div", "entry-cmd", `alien-os> ${cmd}`) : null,
       el(document, "div", isErr ? "entry-err" : isOk ? "entry-ok" : "entry-out", out)));
@@ -531,15 +643,23 @@ async function main() {
     });
   });
 
+  function submitInput() {
+    const v = cmdInput.value.trim();
+    cmdInput.value = "";
+    if (!v) return;
+    history.push(v);
+    if (history.length > limits.maxHistory) history.shift();
+    histIdx = history.length;
+    runCmd(v);
+  }
+
+  if (cmdSend) {
+    cmdSend.addEventListener("click", submitInput);
+  }
+
   cmdInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
-      const v = cmdInput.value.trim();
-      cmdInput.value = "";
-      if (!v) return;
-      history.push(v);
-      if (history.length > limits.maxHistory) history.shift();
-      histIdx = history.length;
-      runCmd(v);
+      submitInput();
     } else if (ev.key === "Tab") {
       cmdInput.value = completeCommand(cmdInput.value.trimStart());
       ev.preventDefault();
@@ -560,7 +680,13 @@ async function main() {
     osState = boot.state;
     appendEntry("", boot.output);
     render();
-    cmdInput.focus();
+    const preset = typeof window !== "undefined" ? resolveDemoPreset(window.location?.search ?? "") : null;
+    if (preset) {
+      const tb = document.querySelector(`.tabs button[data-tab="${preset.tab}"]`);
+      if (tb) tb.click();
+      await Promise.all(preset.cmds.map((c) => runCmd(c)));
+    }
+    if (typeof window !== "undefined" && window.matchMedia?.("(pointer: fine)")?.matches) cmdInput.focus();
   } catch (err) {
     appendEntry("", `BOOT ERROR: ${err.message}`);
   }

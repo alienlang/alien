@@ -1,17 +1,16 @@
-/* AlienOS Capstone Ring-3 AlienFS Service (dom_id = 3).
- * Settles the device frontier with a verified recovery flush, then mounts Region 3 through blk_drv (40): canonical
- * dual-mirror AOSB row selection, bounded AOSLOG1 replay of the committed circular interval (SPACE_CREATE, BLOB,
- * COMMIT, SNAP_OP and Checkpoint parts), Row-3 mirror repair and Row-2 same-generation trailing-torn repair, the
- * signed AOSP1 / AOSBS1 policy and sealed-manifest check, and the kernel's staged recovery before SYS_SVC_READY.
- * Serves OP_FS_STAT/READ/CREATE/WRITE/DELETE/LIST (full and 24 B stateless seek pages) and named Space-3 snapshots
- * (create/delete/read) plus the picker (8 B and 24 B seek forms), broker and consent paths, checking rights against
- * the signed policy view with the kernel-authenticated writer provenance of each ticket. Read replies carry the
- * effective policy descriptor the kernel folds into the recipient; mutation success replies are deliverable only
- * after the kernel SPACE_MUT_END bound them. Mutations publish canonical BLOB / COMMIT / SNAP_OP frames with exact-gap
- * PAD framing, Deviation D1 two-phase write-verify on every block, both AOSB mirrors and canonical compaction inside
- * kernel publication reservations; any issued fault latches the kernel store fence (g_store_halted is only a
- * redundant guest guard). Framing, PAD planning, the Space-3 index, quotas, labels, ObjectMeta validation and access
- * decisions run in the MIR-verified Typed Alien-S leaves co-emitted into .text.alien_fs (capstone_fs_leaves.aln). */
+/* AlienOS Capstone Ring-3 AlienFS Service (dom_id = 3), unified across V1 and V2.1 storage modes.
+ * Settles the device frontier with a verified recovery flush, then mounts Region 3 through blk_drv (40):
+ *   - V1 mode (plaintext FloorPort): canonical dual-mirror AOSB row selection, bounded AOSLOG1 replay of the
+ *     committed circular interval (SPACE_CREATE, BLOB, COMMIT, SNAP_OP and Checkpoint parts), Row-3 mirror repair
+ *     and Row-2 same-generation trailing-torn repair, Deviation D1 two-phase write-verify and circular compaction.
+ *   - V2.1 mode (TPM / Ring-0 KeystoreCap): receives the REGION3 KeystoreCap via OP_FS_ATTACH_KEYSTORE, checks for
+ *     V1 plaintext downgrade, runs KS_OP_AOSK_RECONCILE / GENESIS or authenticated AOSKSB01 + encrypted AOSKBLK1
+ *     manifest replay (canonical 1:BLOB / 4:CHECKPOINT + 0:PAD, and AOSKBLB2 for 3,964..4,004 B blobs), and commits
+ *     every mutation through the 4-step non-circular CoW protocol (RESERVE / SEAL_BLOCK / STAGE_ROOT / COMMIT).
+ * Both modes share the same signed AOSP1 / AOSBS1 policy and sealed-manifest verification, the unified Section 2.2
+ * kernel information-flow authority (CAP32_OP_TICKET_PROV, SPACE_MUT_PLAN / END, reply-descriptor taint folding,
+ * writer egress freeze, STORE_FENCE and staged recovery before SYS_SVC_READY), all OP_FS_* / picker / broker /
+ * consent RPC handlers, and all 24/24 MIR-verified Typed Alien-S storage leaves in .text.alien_fs. */
 #include "user_cap_rt.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-const-variable"
@@ -21,7 +20,8 @@
 #include "capstone_fs_leaves.h"
 
 static int g_v1_saw_aosk;
-extern i64 v21_files_main(u64 a0, u64 a1, u64 a2);
+static int g_v21_mode;
+static int v21_blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap);
 
 /* clang-format off */
 #include "user_cap_files_store.inc"
@@ -229,7 +229,10 @@ static int mount_region3(u8 sb[100], int *repair_blk, int *same_gen) {
     if ((g_sb_flags & 6u) != 0) return 0; /* encrypted-store or emergency-quarantine flag */
     for (u32 kb = 2; kb <= 3; ++kb) {
         if (!blk_read_4k(kb, g_blk_buf)) return 0;
-        if (u_memeq(g_blk_buf, "AOSK", 4)) return 0;
+        if (u_memeq(g_blk_buf, "AOSK", 4)) {
+            g_v1_saw_aosk = 1;
+            return 0;
+        }
     }
     u_memset(S, 0, sizeof *S);
     g_cache_blk = 0xffffffffu;
@@ -270,6 +273,10 @@ static int repair_same_gen(int dirty, const u8 sb[100]) {
     g_sb_next[dirty] = nx;
     return 1;
 }
+
+/* clang-format off */
+#include "user_cap_files_v21.inc"
+/* clang-format on */
 
 /* ---- Replies and rights ---- */
 /* Sends one envelope reply (moved page) with the kernel policy descriptor `desc` in R8; returns the send result. */
@@ -478,6 +485,43 @@ static void run_publication(const struct req *r, struct pubop *op, const u8 *blo
         return refuse_clean(r, (b == AOS_ESTALE || b == AOS_EREVOKED) ? CAP_ERR_STALE
                                : b == AOS_EPERM                        ? CAP_ERR_RIGHTS
                                                                        : CAP_ERR_STATE);
+    if (g_v21_mode) {
+        const u8 *new_cids[2] = {0, 0};
+        const u8 *new_data[2] = {0, 0};
+        u32 new_lens[2] = {0, 0};
+        u32 n_new = 0;
+        if (blob_cid && blob_len > 0 && !blob_find(blob_cid)) {
+            new_cids[0] = blob_cid;
+            new_data[0] = op->blob;
+            new_lens[0] = blob_len;
+            n_new = 1u;
+        }
+        u16 e = v21_publish_state(n_new, new_cids, new_data, new_lens);
+        if (e == CAP_ERR_QUOTA || e == CAP_ERR_STATE) {
+            if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, 0ull) < 0) {
+                store_halt();
+                u_memcpy(S, B, sizeof *S);
+                reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE);
+                (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
+                return;
+            }
+            return refuse_clean(r, e);
+        }
+        if (e != CAP_ERR_OK) {
+            store_halt();
+            reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
+            (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
+            return;
+        }
+        if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, g_sb_seq) < 0) {
+            store_halt();
+            reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_ISSUED_INDETERMINATE);
+            (void)sys1(SYS_EXIT, CAP_ERR_DEV_FAULT);
+            return;
+        }
+        (void)rebuild_sp3_index();
+        return reply_ok(r, OUTCOME_COMMITTED, rlen, rep, 0, 0);
+    }
     u16 e = publish_op(op, &boff);
     if (e == CAP_ERR_QUOTA || e == CAP_ERR_STATE) {
         if (sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_END, 3ull, 0ull) < 0) {
@@ -506,10 +550,12 @@ static int begin_mutation(const struct req *r, u32 add_blobs) {
         reply_err(r, CAP_ERR_DEV_FAULT, OUTCOME_CLEAN_NONE);
         return 0;
     }
-    u16 c = maybe_compact(add_blobs);
-    if (c != CAP_ERR_OK) {
-        reply_err(r, c, c == CAP_ERR_DEV_FAULT ? OUTCOME_ISSUED_INDETERMINATE : OUTCOME_CLEAN_NONE);
-        return 0;
+    if (!g_v21_mode) {
+        u16 c = maybe_compact(add_blobs);
+        if (c != CAP_ERR_OK) {
+            reply_err(r, c, c == CAP_ERR_DEV_FAULT ? OUTCOME_ISSUED_INDETERMINATE : OUTCOME_CLEAN_NONE);
+            return 0;
+        }
     }
     u_memcpy(B, S, sizeof *S);
     return 1;
@@ -564,10 +610,10 @@ static int mount_repair(int recovering, int repair_blk, int same_gen, const u8 s
 }
 
 i64 user_main(u64 a0, u64 a1, u64 a2) {
-    if (sys1(SYS_CAP_INSPECT, CAP_KEYSTORE) >= 0) return v21_files_main(a0, a1, a2);
     (void)a0;
     (void)a1;
     (void)a2;
+    g_v21_mode = (sys1(SYS_CAP_INSPECT, CAP_KEYSTORE) >= 0) ? 1 : 0;
     if (sys2(SYS_MEM_ALLOC_PAGES, U_HEAP, 1) != 1) return 1;
     struct dom_ident_out *id = (struct dom_ident_out *)(uintptr_t)U_HEAP;
     if (sys1(SYS_DOM_IDENT, U_HEAP) != 0) return 2;
@@ -575,14 +621,25 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
         if (id->deps[i].dep_dom_id == DOM_BLK_DRV) g_blk_gen = id->deps[i].dep_dom_gen;
     if (g_blk_gen == 0) return 2;
     if (!alloc_heap()) return 6;
-    if (!blk_flush_recovery()) return 8; /* settle the device frontier before inspecting media */
 
-    u8 sb[100];
-    int repair_blk = -1, same_gen = 0;
-    if (!mount_region3(sb, &repair_blk, &same_gen)) return g_v1_saw_aosk ? (i64)CAP_ERR_CORRUPT : 3;
-    i64 rr = sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_RECOVER, CAP32_SPACES_ALL, 0);
-    if (rr < 0 && rr != AOS_EINVAL) return 5;
-    if (repair_blk >= 0 && !mount_repair(rr == 0, repair_blk, same_gen, sb)) return 7;
+    if (g_v21_mode) {
+        if (sys2(SYS_MEM_ALLOC_PAGES, KS_BUF_VA, 1) != 1) return 1;
+        v21_wait_attach_keystore();
+        if (!blk_flush_recovery()) return 8;
+        i64 rr = sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_RECOVER, CAP32_SPACES_ALL, 0);
+        if (rr < 0 && rr != AOS_EINVAL) return 5;
+        int mr = v21_mount_region3(rr == 0);
+        if (mr != 1) return (mr < 0) ? (i64)(-mr) : (i64)CAP_ERR_CORRUPT;
+    } else {
+        if (!blk_flush_recovery()) return 8; /* settle the device frontier before inspecting media */
+
+        u8 sb[100];
+        int repair_blk = -1, same_gen = 0;
+        if (!mount_region3(sb, &repair_blk, &same_gen)) return g_v1_saw_aosk ? (i64)CAP_ERR_CORRUPT : 3;
+        i64 rr = sys3(SYS_CAP32_OP, CAP32_OP_SPACE_MUT_RECOVER, CAP32_SPACES_ALL, 0);
+        if (rr < 0 && rr != AOS_EINVAL) return 5;
+        if (repair_blk >= 0 && !mount_repair(rr == 0, repair_blk, same_gen, sb)) return 7;
+    }
 
     struct svc_ready_obs *obs = (struct svc_ready_obs *)(uintptr_t)(U_HEAP + 512);
     u_memset(obs, 0, sizeof *obs);
@@ -591,7 +648,8 @@ i64 user_main(u64 a0, u64 a1, u64 a2) {
     /* The mounted Space-3 root follows the observation block: the kernel retains it as the committed root every
      * client publication plan must be built on. */
     u_memcpy((u8 *)(uintptr_t)(U_HEAP + 512 + sizeof *obs), S->sp[3].root, 32);
-    if (sys2(SYS_SVC_READY, U_HEAP + 512, g_sb_seq) <= 0) return 4; /* stays fenced: nothing reopened */
+    if (sys2(SYS_SVC_READY, U_HEAP + 512, g_sb_seq) <= 0)
+        return 4; /* stays fenced: nothing reopened */
 
     for (;;) {
         u64 rdx = 0, pva = 0, sgen = 0, rtok = 0;

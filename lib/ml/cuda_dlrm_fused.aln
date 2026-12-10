@@ -327,9 +327,13 @@
   ;; scalars never reads or writes out of bounds. The predicate depends only on parameters and %ntid/%nctaid, so the
   ;; trap is CTA-uniform.
   (def- guard ((needs (list any)) (extra (list (list str)))) -> (list str)
-    (append (list (ins "mov.u32 %r92, %ntid.x") (ins "setp.ne.u32 %p28, %r92, 256")
-                  (ins "mov.u32 %r92, %nctaid.z") (ins "setp.ne.u32 %p29, %r92, 1")
-                  (ins "or.pred %p28, %p28, %p29"))
+    (append (list "  mov.u32 %r92, %ntid.x;" "  setp.ne.u32 %p28, %r92, 256;"
+                  "  mov.u32 %r92, %ntid.y;" "  setp.ne.u32 %p29, %r92, 1;"
+                  "  or.pred %p28, %p28, %p29;"
+                  "  mov.u32 %r92, %ntid.z;" "  setp.ne.u32 %p29, %r92, 1;"
+                  "  or.pred %p28, %p28, %p29;"
+                  "  mov.u32 %r92, %nctaid.z;" "  setp.ne.u32 %p29, %r92, 1;"
+                  "  or.pred %p28, %p28, %p29;")
             (need-lines needs nil)
             (extra-lines extra)
             (list (ins "@%p28 trap"))))

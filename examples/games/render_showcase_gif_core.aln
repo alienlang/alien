@@ -1,0 +1,274 @@
+;;; examples/games/render_showcase_gif.aln -- Rule 14 pure-Alien interactive showcase GIF renderer.
+;;;
+;;; Steps Saucer Breaker, Swarm of Gliese, and Titan Defense live through their real pure-Alien
+;;; simulation engines, rasterizes their AGDL v1 binary draw-lists side-by-side onto a 640x400
+;;; RGB canvas, and encodes docs/assets/alien-games-showcase.gif via lib/gif_encode.aln.
+;;; Supports `--check` to verify docs/assets/alien-games-showcase.gif is fresh & <= 1.5 MiB.
+
+(import sh :as sh)
+(import result :as r)
+(import image :as img)
+(import image_codec :as ic)
+(import gif_encode :as gife)
+(import game.core :as gcore)
+(import saucer_breaker :as sb)
+(import swarm_gliese :as sg)
+(import titan_defense :as td)
+
+;; Canvas: 640x400 RGB8 (3 panels of 196x348 -> exact 360:640 portrait aspect ratio!)
+;; Panel x offsets: 14, 222, 430; y offset: 40 (top 40px header bar!)
+
+(def- put-px ((buf !u8-vec) (x i64) (y i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (or (fx< x 0) (fx>= x 640) (fx< y 0) (fx>= y 400))
+    buf
+    (let ((idx (fx* (fx+ (fx* y 640) x) 3)))
+      (u8-vec-set (u8-vec-set (u8-vec-set buf idx r0) (fx+ idx 1) g0) (fx+ idx 2) b0))))
+
+(def- fill-row ((buf !u8-vec) (x i64) (x1 i64) (y i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= x x1) buf
+    (fill-row (put-px buf x y r0 g0 b0) (fx+ x 1) x1 y r0 g0 b0)))
+
+(def- fill-rect ((buf !u8-vec) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* ((cx0 (if (fx< x0 0) 0 x0)) (cy0 (if (fx< y0 0) 0 y0))
+         (cx1 (if (fx> x1 640) 640 x1)) (cy1 (if (fx> y1 400) 400 y1)))
+    (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
+      buf
+      (fill-rect (fill-row buf cx0 cx1 cy0 r0 g0 b0) cx0 (fx+ cy0 1) cx1 cy1 r0 g0 b0))))
+
+(def- draw-circle-row ((buf !u8-vec) (cx i64) (cy i64) (r2 i64) (ri2 i64) (x i64) (x1 i64) (y i64)
+                       (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx> x x1) buf
+    (let* ((dx (fx- x cx)) (dy (fx- y cy)) (d2 (fx+ (fx* dx dx) (fx* dy dy)))
+           (in (and (fx<= d2 r2) (fx>= d2 ri2) (fx>= x bx0) (fx< x bx1) (fx>= y by0) (fx< y by1))))
+      (draw-circle-row (if in (put-px buf x y r0 g0 b0) buf)
+                       cx cy r2 ri2 (fx+ x 1) x1 y bx0 by0 bx1 by1 r0 g0 b0))))
+
+(def- draw-circle-loop ((buf !u8-vec) (cx i64) (cy i64) (rad i64) (r2 i64) (ri2 i64) (y i64) (y1 i64)
+                        (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx> y y1) buf
+    (draw-circle-loop (draw-circle-row buf cx cy r2 ri2 (fx- cx rad) (fx+ cx rad) y bx0 by0 bx1 by1 r0 g0 b0)
+                      cx cy rad r2 ri2 (fx+ y 1) y1 bx0 by0 bx1 by1 r0 g0 b0)))
+
+(def- draw-line-steps ((buf !u8-vec) (x0 f64) (y0 f64) (dx f64) (dy f64) (i i64) (n i64)
+                       (bx0 i64) (by0 i64) (bx1 i64) (by1 i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx> i n) buf
+    (let* ((t (f64/ (gcore/ag-i64->f64 i) (gcore/ag-i64->f64 n)))
+           (px (f64->int (f64+ x0 (f64* dx t))))
+           (py (f64->int (f64+ y0 (f64* dy t))))
+           (in (and (fx>= px bx0) (fx< px bx1) (fx>= py by0) (fx< py by1)))
+           ((b1 !u8-vec) (if in (put-px (put-px buf px py r0 g0 b0) (fx+ px 1) py r0 g0 b0) buf)))
+      (draw-line-steps b1 x0 y0 dx dy (fx+ i 1) n bx0 by0 bx1 by1 r0 g0 b0))))
+
+(def- rgba-r ((c i64)) -> i64 (fxand (fxshr c 24) 255))
+(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))
+(def- rgba-b ((c i64)) -> i64 (fxand (fxshr c 8) 255))
+
+(def- draw-stars ((buf !u8-vec) (bx0 i64) (by0 i64) (bw i64) (bh i64) (seed i64) (scroll f64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) buf
+    (let* ((h1 (fxand (fx+ (fx* (fx+ i 1) 2654435761) (fx* seed 1013904223)) 2147483647))
+           (h2 (fxand (fx+ (fx* (fx+ i 7) 1597334677) (fx* seed 2246822519)) 2147483647))
+           (sx (fx+ bx0 (fxmod h1 bw)))
+           (sy (fx+ by0 (fxmod (fx+ h2 (f64->int (f64* scroll 10.0))) bh))))
+      (draw-stars (put-px buf sx sy 165 215 255) bx0 by0 bw bh seed scroll (fx+ i 1) n))))
+
+;; Rasterize one AGDL v1 binary draw-list into panel rectangle [px0, py0, pw, ph]
+(def- raster-agdl-loop ((buf !u8-vec) (dl str) (off i64) (end i64) (px0 i64) (py0 i64) (pw i64) (ph i64)) -> !u8-vec
+  (if (fx>= off end) buf
+    (let* ((op (byte dl off))
+           (sx (f64/ (gcore/ag-i64->f64 pw) 360.0))
+           (sy (f64/ (gcore/ag-i64->f64 ph) 640.0)))
+      (cond
+        ((and (fx= op 1) (fx<= (fx+ off 8) end))
+         (let ((c (bytes-u32-at dl (fx+ off 4))))
+           (raster-agdl-loop (fill-rect buf px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
+                             dl (fx+ off 8) end px0 py0 pw ph)))
+        ((and (fx= op 2) (fx<= (fx+ off 28) end))
+         (let* ((x (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
+                (y (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
+                (w (let ((ww (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))) (if (fx< ww 1) 1 ww)))
+                (h (let ((hh (f64->int (f64* (bytes-f32-at dl (fx+ off 16)) sy)))) (if (fx< hh 1) 1 hh)))
+                (c (bytes-u32-at dl (fx+ off 20)))
+                (bx0 (if (fx< x px0) px0 x)) (by0 (if (fx< y py0) py0 y))
+                (bx1 (if (fx> (fx+ x w) (fx+ px0 pw)) (fx+ px0 pw) (fx+ x w)))
+                (by1 (if (fx> (fx+ y h) (fx+ py0 ph)) (fx+ py0 ph) (fx+ y h))))
+           (raster-agdl-loop (fill-rect buf bx0 by0 bx1 by1 (rgba-r c) (rgba-g c) (rgba-b c))
+                             dl (fx+ off 28) end px0 py0 pw ph)))
+        ((and (fx= op 3) (fx<= (fx+ off 24) end))
+         (let* ((cx (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
+                (cy (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
+                (rad (let ((rr (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))) (if (fx< rr 2) 2 rr)))
+                (c (bytes-u32-at dl (fx+ off 16))))
+           (raster-agdl-loop (draw-circle-loop buf cx cy rad (fx* rad rad) 0 (fx- cy rad) (fx+ cy rad)
+                                               px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
+                             dl (fx+ off 24) end px0 py0 pw ph)))
+        ((and (fx= op 4) (fx<= (fx+ off 28) end))
+         (let* ((x0 (f64+ (gcore/ag-i64->f64 px0) (f64* (bytes-f32-at dl (fx+ off 4)) sx)))
+                (y0 (f64+ (gcore/ag-i64->f64 py0) (f64* (bytes-f32-at dl (fx+ off 8)) sy)))
+                (x1 (f64+ (gcore/ag-i64->f64 px0) (f64* (bytes-f32-at dl (fx+ off 12)) sx)))
+                (y1 (f64+ (gcore/ag-i64->f64 py0) (f64* (bytes-f32-at dl (fx+ off 16)) sy)))
+                (c (bytes-u32-at dl (fx+ off 24))))
+           (raster-agdl-loop (draw-line-steps buf x0 y0 (f64- x1 x0) (f64- y1 y0) 0 28
+                                              px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
+                             dl (fx+ off 28) end px0 py0 pw ph)))
+        ((and (fx= op 5) (fx<= (fx+ off 32) end)) (raster-agdl-loop buf dl (fx+ off 32) end px0 py0 pw ph))
+        ((and (fx= op 6) (fx<= (fx+ off 24) end))
+         (let* ((tlen (fxand (fxshr (bytes-u32-at dl off) 16) 65535))
+                (rec (fx+ 24 (fxand (fx+ tlen 3) 1073741820))))
+           (raster-agdl-loop buf dl (fx+ off rec) end px0 py0 pw ph)))
+        ((and (fx= op 7) (fx<= (fx+ off 20) end))
+         (let ((seed (bytes-u32-at dl (fx+ off 4))) (scr (bytes-f32-at dl (fx+ off 8))))
+           (raster-agdl-loop (draw-stars buf px0 py0 pw ph seed scr 0 36) dl (fx+ off 20) end px0 py0 pw ph)))
+        ((and (fx= op 8) (fx<= (fx+ off 28) end))
+         (let* ((cx (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
+                (cy (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
+                (ri (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))
+                (ro (let ((rr (f64->int (f64* (bytes-f32-at dl (fx+ off 16)) sx)))) (if (fx< rr 3) 3 rr)))
+                (c (bytes-u32-at dl (fx+ off 20))))
+           (raster-agdl-loop (draw-circle-loop buf cx cy ro (fx* ro ro) (fx* ri ri) (fx- cy ro) (fx+ cy ro)
+                                               px0 py0 (fx+ px0 pw) (fx+ py0 ph) (rgba-r c) (rgba-g c) (rgba-b c))
+                             dl (fx+ off 28) end px0 py0 pw ph)))
+        ((and (fx= op 9) (fx<= (fx+ off 36) end))
+         (let* ((cx (fx+ px0 (f64->int (f64* (bytes-f32-at dl (fx+ off 4)) sx))))
+                (cy (fx+ py0 (f64->int (f64* (bytes-f32-at dl (fx+ off 8)) sy))))
+                (w (let ((ww (f64->int (f64* (bytes-f32-at dl (fx+ off 12)) sx)))) (if (fx< ww 2) 2 ww)))
+                (h (let ((hh (f64->int (f64* (bytes-f32-at dl (fx+ off 16)) sy)))) (if (fx< hh 2) 2 hh)))
+                (c (bytes-u32-at dl (fx+ off 24)))
+                (x0 (fx- cx (fx/ w 2))) (y0 (fx- cy (fx/ h 2)))
+                (bx0 (if (fx< x0 px0) px0 x0)) (by0 (if (fx< y0 py0) py0 y0))
+                (bx1 (if (fx> (fx+ x0 w) (fx+ px0 pw)) (fx+ px0 pw) (fx+ x0 w)))
+                (by1 (if (fx> (fx+ y0 h) (fx+ py0 ph)) (fx+ py0 ph) (fx+ y0 h))))
+           (raster-agdl-loop (fill-rect buf bx0 by0 bx1 by1 (rgba-r c) (rgba-g c) (rgba-b c))
+                             dl (fx+ off 36) end px0 py0 pw ph)))
+        ((and (fx= op 10) (fx<= (fx+ off 20) end)) (raster-agdl-loop buf dl (fx+ off 20) end px0 py0 pw ph))
+        ((and (fx= op 11) (fx<= (fx+ off 12) end)) (raster-agdl-loop buf dl (fx+ off 12) end px0 py0 pw ph))
+        ((and (fx= op 12) (fx<= (fx+ off 20) end)) (raster-agdl-loop buf dl (fx+ off 20) end px0 py0 pw ph))
+        (t buf)))))
+
+(def- draw-border ((buf !u8-vec) (x0 i64) (y0 i64) (w i64) (h i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (let* (((b1 !u8-vec) (fill-rect buf (fx- x0 2) (fx- y0 2) (fx+ (fx+ x0 w) 2) y0 r0 g0 b0))
+         ((b2 !u8-vec) (fill-rect b1 (fx- x0 2) (fx+ y0 h) (fx+ (fx+ x0 w) 2) (fx+ (fx+ y0 h) 2) r0 g0 b0))
+         ((b3 !u8-vec) (fill-rect b2 (fx- x0 2) y0 x0 (fx+ y0 h) r0 g0 b0)))
+    (fill-rect b3 (fx+ x0 w) y0 (fx+ (fx+ x0 w) 2) (fx+ y0 h) r0 g0 b0)))
+
+;; Tiny 3x5 bitmap glyphs for crisp panel headers ("SAUCER BREAKER", "SWARM OF GLIESE", "TITAN DEFENSE")
+(def- glyph-bits ((ch i64)) -> i64
+  (cond
+    ((fx= ch 65) 11245) ((fx= ch 66) 27566) ((fx= ch 67) 14627) ((fx= ch 68) 27502)
+    ((fx= ch 69) 31143) ((fx= ch 70) 31140) ((fx= ch 71) 14699) ((fx= ch 72) 23533)
+    ((fx= ch 73) 29847) ((fx= ch 75) 23277) ((fx= ch 76) 18727) ((fx= ch 77) 24429)
+    ((fx= ch 78) 24557) ((fx= ch 79) 11114) ((fx= ch 80) 27556) ((fx= ch 82) 27565)
+    ((fx= ch 83) 14478) ((fx= ch 84) 29842) ((fx= ch 85) 23407) ((fx= ch 86) 23402) ((fx= ch 87) 23549)
+    ((fx= ch 48) 11114) ((fx= ch 49) 11415) ((fx= ch 50) 29671) ((fx= ch 51) 29647)
+    ((fx= ch 52) 23497) ((fx= ch 53) 31183) ((fx= ch 54) 14831) ((fx= ch 55) 29257)
+    ((fx= ch 56) 11119) ((fx= ch 57) 31689) (t 0)))
+
+(def- draw-glyph-px ((buf !u8-vec) (bits i64) (x i64) (y i64) (sc i64) (i i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= i 15) buf
+    (let* ((bit (fxand (fxshr bits (fx- 14 i)) 1))
+           (gx (fx+ x (fx* (fxmod i 3) sc)))
+           (gy (fx+ y (fx* (fx/ i 3) sc)))
+           ((b1 !u8-vec) (if (fx= bit 1) (fill-rect buf gx gy (fx+ gx sc) (fx+ gy sc) r0 g0 b0) buf)))
+      (draw-glyph-px b1 bits x y sc (fx+ i 1) r0 g0 b0))))
+
+(def- draw-text ((buf !u8-vec) (s str) (i i64) (x i64) (y i64) (sc i64) (r0 i64) (g0 i64) (b0 i64)) -> !u8-vec
+  (if (fx>= i (len s)) buf
+    (let ((bits (glyph-bits (byte s i))))
+      (draw-text (if (fx> bits 0) (draw-glyph-px buf bits x y sc 0 r0 g0 b0) buf)
+                 s (fx+ i 1) (fx+ x (fx* 4 sc)) y sc r0 g0 b0))))
+
+(def- mk-agin ((kd i64) (kp i64) (px f64) (py f64) (tdn bool)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 80))
+         ((s1 !strbuf) (strbuf-push-u32! s0 1313425217))
+         ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s1 1) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 kd) kp))
+         ((s4 !strbuf) (strbuf-push-f32! (strbuf-push-f32! s3 px) py))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 (if tdn 1 0)) 360) 640))
+         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 65536) (if tdn 1 0)))
+         ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
+    (if (not tdn)
+      (strbuf-to-str s7)
+      (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! s7 1) 1) 0) px) py)))))
+
+(def- step-sb-n ((st sb/SbState) (n i64) (tick i64)) -> sb/SbState
+  (if (fx<= n 0) st
+    (let* ((px (f64+ 180.0 (f64* 110.0 (gcore/ag-sin (f64* (gcore/ag-i64->f64 tick) 0.09)))))
+           (in (mk-agin 0 (if (fx= tick 1) 16 0) px 560.0 t)))
+      (step-sb-n (cdr (sb/sb-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+
+(def- step-sg-n ((st sg/SgState) (n i64) (tick i64)) -> sg/SgState
+  (if (fx<= n 0) st
+    (let* ((kd (if (fx< (fxmod tick 40) 20) 2 1))
+           (in (mk-agin kd 0 180.0 320.0 nil)))
+      (step-sg-n (cdr (sg/sg-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+
+(def- step-td-n ((st td/TdState) (n i64) (tick i64)) -> td/TdState
+  (if (fx<= n 0) st
+    (let ((in (if (fx= tick 2) (mk-agin 0 0 144.0 258.0 t) (mk-agin 0 0 180.0 320.0 nil))))
+      (step-td-n (cdr (td/td-step st in "" 16667)) (fx- n 1) (fx+ tick 1)))))
+
+(def- render-frame ((s1 sb/SbState) (s2 sg/SgState) (s3 td/TdState) (fidx i64)) -> img/Image
+  (let* (((b0 !u8-vec) (fill-rect (u8-vec-make 768000 0) 0 0 640 400 7 12 24))
+         ;; Top header bar
+         ((b1 !u8-vec) (fill-rect b0 0 0 640 34 11 20 40))
+         ((b2 !u8-vec) (fill-rect b1 0 33 640 35 0 240 255))
+         ((b3 !u8-vec) (draw-text b2 "ALIENGAMES  LIVE WASM32 ARCADE" 0 16 11 2 0 240 255))
+         ;; Rasterize real AGDL v1 output of all 3 live games!
+         (dl1 (sb/sb-render s1))
+         (dl2 (sg/sg-render s2))
+         (dl3 (td/td-render s3))
+         ((b4 !u8-vec) (raster-agdl-loop b3 dl1 40 (len dl1) 14 44 196 344))
+         ((b5 !u8-vec) (raster-agdl-loop b4 dl2 40 (len dl2) 222 44 196 344))
+         ((b6 !u8-vec) (raster-agdl-loop b5 dl3 40 (len dl3) 430 44 196 344))
+         ;; Neon panel borders + titles
+         ((b7 !u8-vec) (draw-border b6 14 44 196 344 0 240 255))
+         ((b8 !u8-vec) (draw-border b7 222 44 196 344 57 255 136))
+         ((b9 !u8-vec) (draw-border b8 430 44 196 344 251 191 36))
+         ((b10 !u8-vec) (fill-rect b9 14 44 210 62 7 14 30))
+         ((b11 !u8-vec) (fill-rect b10 222 44 418 62 7 14 30))
+         ((b12 !u8-vec) (fill-rect b11 430 44 626 62 7 14 30))
+         ((b13 !u8-vec) (draw-text b12 "SAUCER BREAKER" 0 24 48 2 0 240 255))
+         ((b14 !u8-vec) (draw-text b13 "SWARM OF GLIESE" 0 230 48 2 57 255 136))
+         ((b15 !u8-vec) (draw-text b14 "TITAN DEFENSE" 0 448 48 2 251 191 36)))
+    (match (img/image-make 640 400 3 8 b15)
+      ((r/Ok im) im)
+      ((r/Err _) (error "image-make failed")))))
+
+(def- build-frames ((s1 sb/SbState) (s2 sg/SgState) (s3 td/TdState) (i i64) (n i64) (tick i64)
+                    (acc-im (list img/Image)) (acc-d (list i64))) -> (pair (list img/Image) (list i64))
+  (if (fx>= i n)
+    (cons (reverse acc-im) (reverse acc-d))
+    (let* ((ns1 (step-sb-n s1 6 tick))
+           (ns2 (step-sg-n s2 6 tick))
+           (ns3 (step-td-n s3 6 tick))
+           (im (render-frame ns1 ns2 ns3 i)))
+      (build-frames ns1 ns2 ns3 (fx+ i 1) n (fx+ tick 6) (cons im acc-im) (cons 10 acc-d)))))
+
+(def- has-flag? ((args (list str)) (f str)) -> bool
+  (cond ((null args) nil)
+        ((equal (car args) f) t)
+        (t (has-flag? (cdr args) f))))
+
+(def- run-gif ((chk bool)) -> i64 (!io !fs !fs-ro)
+  (let* ((out-path "docs/assets/alien-games-showcase.gif")
+         (s1 (step-sb-n (sb/sb-init 7 360 640) 20 0))
+         (s2 (step-sg-n (sg/sg-init 11 360 640) 30 0))
+         (s3 (step-td-n (td/td-init 42 360 640) 40 0))
+         (fd (build-frames s1 s2 s3 0 24 40 nil nil)))
+    (match (gife/encode (car fd) (cdr fd) 0 nil (ic/codec-default-limits))
+      ((r/Err e) (progn (print (cat "[FAIL] render_showcase_gif: " e)) 1))
+      ((r/Ok bytes)
+        (cond
+          ((fx> (len bytes) 1572864)
+           (progn (print (cat "[FAIL] render_showcase_gif: exceeds 1.5 MiB cap (" (str (len bytes)) " B)")) 1))
+          (chk
+           (if (and (sh/file-p out-path) (gcore/ag-bytes-eq? (read-file out-path) bytes))
+             (progn (print (cat "[PASS] render_showcase_gif --check: fresh (" (str (len bytes)) " B, 24 frames, 640x400)")) 0)
+             (progn (print "[FAIL] render_showcase_gif --check: stale or missing GIF") 1)))
+          (t
+           (progn
+             (write-file out-path bytes)
+             (print (cat "[PASS] render_showcase_gif: wrote " out-path " (" (str (len bytes)) " B, 24 frames, 640x400)"))
+             0)))))))
+
+(def main-gen () -> i64 (!io !fs !fs-ro) (run-gif nil))
+(def main-check () -> i64 (!io !fs !fs-ro) (run-gif t))

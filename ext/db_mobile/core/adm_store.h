@@ -118,6 +118,7 @@ typedef struct AdmEdClass {
 typedef struct AdmCacheSlot {
     bool used;
     int fd;
+    bool writable;
     bool dirty;
     uint64_t lru_tick;
     char name[64];

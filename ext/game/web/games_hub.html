@@ -6,6 +6,9 @@
   <title>AlienGames — Mobile-First Wasm Showcase</title>
   <link rel="icon" type="image/svg+xml" href="./assets/alien-games-icon-dark.svg" />
   <link rel="stylesheet" href="./assets/alien_game_ui.css" />
+  <style>
+    .card-art { width: 100%; height: auto; border-radius: 10px; margin-bottom: 10px; display: block; border: 1px solid rgba(0, 240, 255, 0.18); }
+  </style>
 </head>
 <body>
   <header class="topbar">
@@ -27,35 +30,37 @@
     <section class="hero">
       <img class="hero-banner" src="./assets/alien-games-banner-dark.svg" alt="AlienGames — Mobile-First Wasm Arcade" />
       <p>
-        Pure deterministic Alien (<code>.aln</code>) games compiled directly to zero-import WebAssembly.
+        Five pure deterministic Alien (<code>.aln</code>) games compiled directly to zero-import WebAssembly.
         Built for blazing 60/120 Hz mobile runtime speed, instant hot-reload, live mid-gameplay code mutation,
         and Lean 4 formally verified simulation &amp; wire-protocol invariants.
       </p>
       <div class="badge-row">
         <span class="pill pill-mint">Zero-Import Wasm 1.0</span>
-        <span class="pill">21/21 Lean 4 Theorems (0 sorry)</span>
-        <span class="pill">AGDL v1 + AGST v1 + AGOV v1</span>
+        <span class="pill">Lean 4 Verified (0 sorry)</span>
+        <span class="pill">1.68 ms Live .aln Hot-Reload</span>
         <span class="pill">Mobile Touch + 60 Hz Fixed Step</span>
       </div>
     </section>
 
     <section class="game-grid">
       <article class="game-card live">
+        <img class="card-art" src="./assets/alien-games-card-saucer.svg" alt="Saucer Breaker" />
         <h3>Saucer Breaker <span class="tag tag-live">Play Now</span></h3>
         <p>
           Pilot Zorp's hovering <code>(( ))</code> plasma saucer across all 6 Alien worlds
-          (Europa, Mars, Kepler, Pandora, Titan, Gliese). Includes multiball orbs, powerup capsules,
-          real-time <code>audio_rt</code> Wasm synth SFX, live in-browser <code>AGMP v1</code> code mutation, and bit-exact <code>AGST v1</code> save/restore.
+          (Europa, Mars, Kepler, Pandora, Titan, Gliese) with multiball orbs, powerup capsules,
+          real-time <code>audio_rt</code> synth SFX, and live in-browser <code>AGMP v1</code> code mutation.
         </p>
         <ul class="meta-list">
           <li>12-export ag_* Wasm32 ABI (0 imports)</li>
-          <li>Live in-browser .aln &rarr; audited Wasm 1.0 mutator (1.7 ms p50)</li>
+          <li>Live in-browser .aln &rarr; audited Wasm 1.0 mutator (1.68 ms p50)</li>
           <li>64-voice audio_rt Wasm synth + persistent Best Score</li>
         </ul>
         <a class="btn btn-primary" href="./saucer_breaker/">Play Saucer Breaker</a>
       </article>
 
       <article class="game-card live">
+        <img class="card-art" src="./assets/alien-games-card-nebula.svg" alt="Nebula Drop" />
         <h3>Nebula Drop <span class="tag tag-live">Play Now</span></h3>
         <p>
           Suika-style Alien orbital gravity-well merger across 10 expressive Alien tiers
@@ -63,13 +68,14 @@
         </p>
         <ul class="meta-list">
           <li>Deterministic 2D circle physics (48 orbs, 4 solver iters)</li>
-          <li>4.1 KiB audio_rt synth64 Wasm harmonic merge chimes</li>
+          <li>4.2 KiB audio_rt synth64 Wasm harmonic merge chimes</li>
           <li>Live AGMP v1 code mutator + db_mobile-aligned storage</li>
         </ul>
         <a class="btn btn-primary" href="./nebula_drop/">Play Nebula Drop</a>
       </article>
 
       <article class="game-card live">
+        <img class="card-art" src="./assets/alien-games-card-swarm.svg" alt="Swarm of Gliese" />
         <h3>Swarm of Gliese <span class="tag tag-live">Play Now</span></h3>
         <p>
           Pilot Nova's Hover-Pod against swarms of Xeno-Drones, Plasma Beetles, and Void Asteroids
@@ -77,7 +83,7 @@
           and magnetic Star-Shard XP level-ups.
         </p>
         <ul class="meta-list">
-          <li>Zero-GC SoA Wasm32 simulation (38.9 &mu;s/tick 5k swarm kernel)</li>
+          <li>Zero-GC SoA Wasm32 simulation (#1 on V8: 34.6 &mu;s/tick)</li>
           <li>WebGL2 instanced renderer + Canvas2D fallback</li>
           <li>Live AGMP v1 code mutator + audio_rt synth64 SFX</li>
         </ul>
@@ -85,6 +91,7 @@
       </article>
 
       <article class="game-card live">
+        <img class="card-art" src="./assets/alien-games-card-kepler.svg" alt="Kepler Dash" />
         <h3>Kepler Dash <span class="tag tag-live">Play Now</span></h3>
         <p>
           Procedural one-thumb swipe Alien roguelite across neon Kepler Night-Market &amp; Europa Ice-Cavern
@@ -94,9 +101,25 @@
         <ul class="meta-list">
           <li>Procedural 11x17 sectors + A* Security Probes</li>
           <li>Live AGMP v1 code mutator + audio_rt synth64 SFX</li>
-          <li>Native iOS / Android + Web Wasm32 parity (0 imports)</li>
+          <li>Native arm64 iOS / Android + Web Wasm32 parity</li>
         </ul>
         <a class="btn btn-primary" href="./kepler_dash/">Play Kepler Dash</a>
+      </article>
+
+      <article class="game-card live">
+        <img class="card-art" src="./assets/alien-games-card-titan.svg" alt="Titan Defense" />
+        <h3>Titan Defense <span class="tag tag-live">Play Now</span></h3>
+        <p>
+          Live-codeable Alien Tower Defense on Titan's methane canyons. Build Plasma Turrets, Cryo Pylons,
+          and chain-lightning Tesla Coils against A* Xeno-Swarms, then live-code turret rules mid-wave
+          and share custom <code>?agmp=</code> mod links.
+        </p>
+        <ul class="meta-list">
+          <li>A* path-validated 9x13 canyon grid (never walls off!)</li>
+          <li>Live-codeable turret targeting/chain-lightning via AGMP v1</li>
+          <li>Zero-server shareable ?agmp= live-mod URLs</li>
+        </ul>
+        <a class="btn btn-primary" href="./titan_defense/">Play Titan Defense</a>
       </article>
     </section>
   </main>
