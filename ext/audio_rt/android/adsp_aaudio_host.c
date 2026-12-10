@@ -6,6 +6,7 @@
 #include "adsp_aaudio.h"
 
 #include <aaudio/AAudio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -39,6 +40,11 @@ static void adsp_ndk_error_cb(AAudioStream *stream, void *userData, aaudio_resul
 static int adsp_ndk_open_mode(struct adsp_aa_ctx *ctx, uint32_t req_rate, uint32_t speaker_chans,
                               uint32_t h_max, aaudio_sharing_mode_t sharing,
                               struct adsp_aa_stream_info *out_info, AAudioStream **out_stream) {
+  if (!ctx || req_rate == 0u || req_rate > (uint32_t)INT32_MAX ||
+      h_max == 0u || h_max > (uint32_t)INT32_MAX ||
+      speaker_chans == 0u || speaker_chans > ADSP_AA_MAX_CHANS) {
+    return -1;
+  }
   AAudioStreamBuilder *builder = NULL;
   if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK || !builder) return -1;
 
@@ -63,7 +69,7 @@ static int adsp_ndk_open_mode(struct adsp_aa_ctx *ctx, uint32_t req_rate, uint32
     AAudioStream_close(s);
     return -3;
   }
-  int32_t want_sz = (burst > 0 && (burst * 2) <= cap) ? (burst * 2) : cap;
+  int32_t want_sz = (burst > 0 && burst <= cap / 2) ? (burst * 2) : cap;
   int32_t set_sz = AAudioStream_setBufferSizeInFrames(s, want_sz);
   int32_t eff_sz = (set_sz > 0) ? set_sz : AAudioStream_getBufferSizeInFrames(s);
 
@@ -91,7 +97,10 @@ static int adsp_ndk_open_stream(void *user, struct adsp_aa_ctx *ctx, uint32_t re
   /* Prefer exclusive mode at req_rate; fall back to shared mode when exclusive cannot provide rate (section 8.2). */
   int rc = adsp_ndk_open_mode(ctx, req_rate, speaker_chans, h_max, AAUDIO_SHARING_MODE_EXCLUSIVE, out_info, &s);
   if (rc != 0 || (out_info && out_info->sample_rate != (int32_t)req_rate)) {
-    if (s) { AAudioStream_close(s); s = NULL; }
+    if (s) {
+      if (AAudioStream_close(s) != AAUDIO_OK) return -2;
+      s = NULL;
+    }
     rc = adsp_ndk_open_mode(ctx, req_rate, speaker_chans, h_max, AAUDIO_SHARING_MODE_SHARED, out_info, &s);
     if (rc != 0 || !s) return -1;
   }
