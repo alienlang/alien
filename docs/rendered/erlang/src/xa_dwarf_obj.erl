@@ -482,7 +482,7 @@ xa_dwo_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base, Uext) ->
     end,
     CuOff1 = al_wrap((CuOff0 + al_len(al_car(Bt)))),
     Callees = case (is_map(Inlm) andalso (al_len(Inlm) > 0)) of
-        true -> xa_dw_all_inl_callees(maps:keys(Inlm), Inlm, #{}, nil);
+        true -> xa_dw_all_inl_callees(xa_dwc_isort(maps:keys(Inlm)), Inlm, #{}, nil);
         false -> nil
     end,
     Ab = case (Callees =:= nil orelse Callees =:= []) of
@@ -1192,7 +1192,7 @@ xa_dwo_m_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base, Rel1, Uext) ->
     end,
     CuOff1 = al_wrap((CuOff0 + al_len(al_car(Bt)))),
     Callees = case (is_map(Inlm) andalso (al_len(Inlm) > 0)) of
-        true -> xa_dw_all_inl_callees(maps:keys(Inlm), Inlm, #{}, nil);
+        true -> xa_dw_all_inl_callees(xa_dwc_isort(maps:keys(Inlm)), Inlm, #{}, nil);
         false -> nil
     end,
     Ab = case (Callees =:= nil orelse Callees =:= []) of

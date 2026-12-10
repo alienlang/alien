@@ -2201,7 +2201,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return al_cons(xa_dw_join(al_reverse(parts)), m);
   } else {
     const auto nm = al_head(callees);
-    const auto fl = al_if(al_is_map(lmap), [&]() { return al_get(lmap, nm); }, [&]() { return nullptr; });
+    const auto fl = al_if(al_is_map(lmap), [&]() { return xa_dw_get2(lmap, nm, xa_dw_line_key(nm)); }, [&]() { return nullptr; });
     const auto file = al_if(al_is_pair(fl), [&]() { return al_head(fl); }, [&]() { return int64_t{1}; });
     const auto line = al_if(al_is_pair(fl), [&]() { return al_tail(fl); }, [&]() { return int64_t{1}; });
     const auto die = xa_dw_join(
@@ -2510,7 +2510,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (al_is_map(vm) && (al_len(vm) > int64_t{0})));
   const auto bt = al_if(al_truthy(need_bt), [&]() { return xa_dw_base_types(off0); }, [&]() { return al_cons("", AlMap{}); });
   const auto off1 = al_fx_add(off0, al_len(al_head(bt)));
-  const auto callees = al_if((al_is_map(inlm) && (al_len(inlm) > int64_t{0})), [&]() { return xa_dw_all_inl_callees(al_map_keys(inlm), inlm, AlMap{}, nullptr); }, [&]() { return nullptr; });
+  const auto callees = al_if((al_is_map(inlm) && (al_len(inlm) > int64_t{0})), [&]() { return xa_dw_all_inl_callees(xa_dwc_isort(al_map_keys(inlm)), inlm, AlMap{}, nullptr); }, [&]() { return nullptr; });
   const auto ab = al_if(al_is_null(callees), [&]() { return al_cons("", AlMap{}); }, [&]() { return xa_dw_abstract_subs(callees, lmap, off1, nullptr, AlMap{}); });
   const auto subs = xa_dw_subprogram_dies(fs, pm, vm, inlm, al_tail(bt), al_tail(ab), nullptr);
   const auto body = xa_dw_join(al_cons(cu, al_cons(al_head(bt), al_cons(al_head(ab), al_append(subs, al_list(xa_dw_u8(int64_t{0})))))));
