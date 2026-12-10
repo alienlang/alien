@@ -2360,7 +2360,32 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
                                                                                                                                               return al_or(
                                                                                                                                                 al_equal(hn, "map"),
                                                                                                                                                 [&]() -> AlVal {
-                                                                                                                                                  return al_or(al_equal(hn, "->>"), [&]() -> AlVal { return xar_t18_binding_p(al_sym(hn)); });
+                                                                                                                                                  return al_or(
+                                                                                                                                                    al_equal(hn, "->>"),
+                                                                                                                                                    [&]() -> AlVal {
+                                                                                                                                                      return al_or(
+                                                                                                                                                        al_equal(hn, "quasiquote"),
+                                                                                                                                                        [&]() -> AlVal {
+                                                                                                                                                          return al_or(
+                                                                                                                                                            al_equal(hn, "unquote"),
+                                                                                                                                                            [&]() -> AlVal {
+                                                                                                                                                              return al_or(
+                                                                                                                                                                al_equal(hn, "unquote-splicing"),
+                                                                                                                                                                [&]() -> AlVal {
+                                                                                                                                                                  return al_or(
+                                                                                                                                                                    al_equal(hn, "defmacro"),
+                                                                                                                                                                    [&]() -> AlVal {
+                                                                                                                                                                      return al_or(al_equal(hn, "pack-dyn"), [&]() -> AlVal { return xar_t18_binding_p(al_sym(hn)); });
+                                                                                                                                                                    }
+                                                                                                                                                                  );
+                                                                                                                                                                }
+                                                                                                                                                              );
+                                                                                                                                                            }
+                                                                                                                                                          );
+                                                                                                                                                        }
+                                                                                                                                                      );
+                                                                                                                                                    }
+                                                                                                                                                  );
                                                                                                                                                 }
                                                                                                                                               );
                                                                                                                                             }

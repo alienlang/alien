@@ -296,7 +296,27 @@ pub fn xar_t21a_test_run(td: Val) -> bool {
     } else {
         None
     };
-    let th_ok = xar_thread_bad_head_p("newtype");
+    let th_ok = if al_truthy(&(xar_thread_bad_head_p("newtype"))) {
+        if al_truthy(&(xar_thread_bad_head_p("pack-dyn"))) {
+            if al_truthy(&(xar_thread_bad_head_p("quasiquote"))) {
+                if al_truthy(&(xar_thread_bad_head_p("unquote"))) {
+                    if al_truthy(&(xar_thread_bad_head_p("unquote-splicing"))) {
+                        xar_thread_bad_head_p("defmacro")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let py_ok = xar_st_run_py(td, "t21a py", py, "print(run_nt())", "42");
     let js_ok = xar_st_run_js(td, "t21a js", js, "console.log(runNt().toString());", "42");
     let ts_ok = xar_t21a_check_tsc(td, "t21a_nt", ts);
