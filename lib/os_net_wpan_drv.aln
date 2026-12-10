@@ -182,21 +182,28 @@
       (wpandrvstate-hw-rx-fifo st) (wpandrvstate-rx-fifo-flushed-count st)
       (wpandrvstate-rx-fifo-flushed-count st) (wpandrvstate-dropped-oversize st)))
 
-  ;; Grant RX-only slice access with live (rf-ep, ifc-ep); requires RX_FIFO_FLUSH after any revoke.
+  ;; Grant RX-only slice access with live monotonic (rf-ep, ifc-ep); requires empty FIFO and post-revoke RX_FIFO_FLUSH.
   (def wpan-drv-grant-rx-slice ((st WpanDrvState) (rf-ep i64) (ifc-ep i64))
       -> (res/Result WpanDrvState str)
     (let ((rev-cnt (wpandrvstate-revoked-at-flush-count st)))
-      (if (and (fx>= rev-cnt 0)
-               (or (not (null (wpandrvstate-hw-rx-fifo st)))
-                   (not (fx> (wpandrvstate-rx-fifo-flushed-count st) rev-cnt))))
-        (res/Err "ERR_STATE: wpan_fifo_not_flushed")
-        (res/Ok (make-wpandrvstate
-                  (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
-                  (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) nil
-                  rf-ep ifc-ep
-                  (map) (wpandrvstate-last-slot-gen st)
-                  (wpandrvstate-hw-rx-fifo st) (wpandrvstate-rx-fifo-flushed-count st)
-                  -1 (wpandrvstate-dropped-oversize st))))))
+      (cond
+        ((not (and (valid-id-p rf-ep) (valid-id-p ifc-ep)))
+         (res/Err (sys/os-err "ERR_ARG" "wpan_drv grant epochs out of positive 52-bit range")))
+        ((or (fx< rf-ep (wpandrvstate-rf-power-epoch st))
+             (fx< ifc-ep (wpandrvstate-ifc-epoch st)))
+         (res/Err (sys/os-err "ERR_STALE" "wpan_drv grant epoch regression rejected")))
+        ((or (not (null (wpandrvstate-hw-rx-fifo st)))
+             (and (fx>= rev-cnt 0)
+                  (not (fx> (wpandrvstate-rx-fifo-flushed-count st) rev-cnt))))
+         (res/Err "ERR_STATE: wpan_fifo_not_flushed"))
+        (t
+         (res/Ok (make-wpandrvstate
+                   (wpandrvstate-boot-id st) (wpandrvstate-radio-id st) (wpandrvstate-att-gen st)
+                   (wpandrvstate-dom-id st) (wpandrvstate-bus-kind st) nil
+                   rf-ep ifc-ep
+                   (map) (wpandrvstate-last-slot-gen st)
+                   (wpandrvstate-hw-rx-fifo st) (wpandrvstate-rx-fifo-flushed-count st)
+                   -1 (wpandrvstate-dropped-oversize st)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Transceiver Hardware RX FIFO Simulation & Explicit RX_FIFO_FLUSH
