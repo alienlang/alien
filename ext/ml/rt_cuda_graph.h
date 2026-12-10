@@ -339,6 +339,7 @@ static bool rt_cgraph_discard(RtState *st, int gid) {
     cg->emb_hist_cap = 0;
     cg->emb_hist_pushes = 0;
     cg->in_use = false;
+    if (!rt_lt_graphs_live(st) && !st->cu.is_capturing) st->cu.splitk.used_in_cgraph = false;
     rt_cublaslt_reap_retired(st); /* rt_cublaslt.h: buffers of freed streams wait for the last graph. */
     return true;
 }
