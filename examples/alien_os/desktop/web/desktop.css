@@ -108,8 +108,18 @@ html, body {
   white-space: nowrap;
 }
 
+.workspace-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
 .canvas-stage {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   display: flex;
   align-items: center;
@@ -152,36 +162,30 @@ html, body {
   z-index: 9999;
 }
 
-/* Interactive SecInspector Attack Lab & AlienBrowser V16 Engine drawers (responsive 390px..1280px). */
+/* Docked SecInspector Attack Lab & AlienBrowser V16 Engine drawers (never occlude #desktop-canvas). */
 .lab-panel[hidden] {
   display: none;
 }
 
 .lab-panel {
-  position: fixed;
-  right: max(10px, env(safe-area-inset-right, 0px));
-  bottom: max(10px, env(safe-area-inset-bottom, 0px));
-  z-index: 60;
-  width: min(460px, calc(100vw - 20px));
-  max-height: calc(100dvh - 88px);
+  flex: 0 0 360px;
+  width: 360px;
+  max-width: 40vw;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   box-sizing: border-box;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 12px;
-  background: rgba(13, 17, 23, 0.97);
-  border: 1px solid #30363d;
-  border-radius: 10px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  background: #0d1117;
+  border-left: 1px solid #30363d;
   display: flex;
   flex-direction: column;
   gap: 8px;
   font-size: 12px;
   line-height: 1.4;
   touch-action: pan-y;
-}
-
-.lab-panel[hidden] {
-  display: none;
 }
 
 .lab-panel-header {
@@ -335,21 +339,34 @@ html, body {
   background: #0d1117;
 }
 
+@media (max-width: 899px) {
+  .workspace-body {
+    flex-direction: column;
+  }
+  .lab-panel {
+    flex: 0 1 auto;
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    max-height: 40dvh;
+    border-left: 0;
+    border-top: 1px solid #30363d;
+  }
+}
+
 @media (max-width: 520px) {
   .shell-bar {
     font-size: 12px;
     padding: 5px 6px;
   }
-  .ctrl-btn,
-  .pass-input {
+  .ctrl-btn {
     min-height: 36px;
     font-size: 12px;
     padding: 5px 8px;
   }
-  .lab-panel {
-    left: max(8px, env(safe-area-inset-left, 0px));
-    right: max(8px, env(safe-area-inset-right, 0px));
-    width: auto;
-    max-height: calc(100dvh - 110px);
+  .pass-input {
+    min-height: 36px;
+    font-size: 16px;
+    padding: 5px 8px;
   }
 }
