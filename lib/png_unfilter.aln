@@ -3,7 +3,8 @@
 ;;; across x86-64, AArch64, and wasm32.
 
 (module png_unfilter
-  (export unfilter-str-row)
+  (export unfilter-str-row unfilter-check-u8 unfilter-check-str-u8 unfilter-check-u8-u8
+          unfilter-str-to-u8! unfilter-u8-to-u8!)
 
   (import result :as res)
   (import png_geom :as pg)
@@ -516,4 +517,374 @@
                         ((fx= bpp 4) (s-paeth4-sb raw si prev 0 end 0 0 (strbuf-new rb)))
                         ((fx= bpp 1) (s-paeth1-sb raw si prev 0 end 0 0 (strbuf-new rb)))
                         ((fx= bpp 2) (s-paeth2-sb raw si prev 0 end 0 0 (strbuf-new rb)))
-                        (t (s-gen-row raw si prev t rb bpp 4 0 (u8-vec-make rb 0)))))))))))))))
+                        (t (s-gen-row raw si prev t rb bpp 4 0 (u8-vec-make rb 0))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct-to-!u8-vec validation and kernels (str and u8-vec sources, all bpp 1..8)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pre-write bounds, filter-type, divisibility, and strict disjointness check; returns "" when valid.
+  (def- unfilter-check-u8-err ((src-len i64) (pos i64) (ft i64) (dlen i64) (row-off i64)
+                               (prev-off i64) (has-prev bool) (rb i64) (bpp i64)) -> str
+    (cond
+      ((or (fx< pos 0) (fx<= rb 0) (fx< bpp 1) (fx> bpp 8) (fx>= pos src-len) (fx> rb (fx- (fx- src-len pos) 1)))
+       "png: invalid scanline span")
+      ((not (fx= (fxmod rb bpp) 0))
+       "png: scanline width not divisible by bpp")
+      ((or (fx< ft 0) (fx> ft 4))
+       "png: invalid scanline filter type")
+      ((or (fx< row-off 0) (fx> row-off dlen) (fx> rb (fx- dlen row-off)))
+       "png: invalid destination scanline span")
+      ((and has-prev (or (fx< prev-off 0) (fx> prev-off dlen) (fx> rb (fx- dlen prev-off))))
+       "png: previous scanline too short")
+      ((and has-prev (not (or (fx<= (fx+ row-off rb) prev-off) (fx<= (fx+ prev-off rb) row-off))))
+       "png: overlapping scanline spans")
+      (t "")))
+
+  ;; Validates scanline spans and disjointness before writing into dst; returns Ok 0 or Err message.
+  (def unfilter-check-u8 ((src-len i64) (pos i64) (ft i64) (dlen i64) (row-off i64)
+                          (prev-off i64) (has-prev bool) (rb i64) (bpp i64)) -> (res/Result i64 str)
+    (let ((err (unfilter-check-u8-err src-len pos ft dlen row-off prev-off has-prev rb bpp)))
+      (if (fx= (len err) 0) (res/Ok 0) (res/Err err))))
+
+  ;; Validates flat-string source scanline and destination !u8-vec spans before direct unfiltering.
+  (def unfilter-check-str-u8 ((raw str) (pos i64) (dlen i64) (row-off i64)
+                              (prev-off i64) (has-prev bool) (rb i64) (bpp i64)) -> (res/Result i64 str)
+    (let* ((rlen (len raw))
+           (ft (if (and (fx>= pos 0) (fx< pos rlen)) (byte raw pos) -1)))
+      (unfilter-check-u8 rlen pos ft dlen row-off prev-off has-prev rb bpp)))
+
+  ;; Validates u8-vec source scanline and destination !u8-vec spans before direct unfiltering.
+  (def unfilter-check-u8-u8 ((raw u8-vec) (pos i64) (dlen i64) (row-off i64)
+                             (prev-off i64) (has-prev bool) (rb i64) (bpp i64)) -> (res/Result i64 str)
+    (let* ((rlen (u8-vec-len raw))
+           (ft (if (and (fx>= pos 0) (fx< pos rlen)) (u8-vec-ref raw pos) -1)))
+      (unfilter-check-u8 rlen pos ft dlen row-off prev-off has-prev rb bpp)))
+
+  ;; Direct None / row-0 Up copy from raw[si..end) into dst[di..): 7-byte, 4-byte, 1-byte steps.
+  (def- u8-copy-str! ((raw str) (si i64) (end i64) (dst !u8-vec) (di i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 7) end)
+       (u8-copy-str! raw (fx+ si 7) end (u8-vec-set-u56 dst di (bytes-u56-at raw si)) (fx+ di 7)))
+      ((fx<= (fx+ si 4) end)
+       (u8-copy-str! raw (fx+ si 4) end (u8-vec-set-u32 dst di (bytes-u32-at raw si)) (fx+ di 4)))
+      ((fx< si end)
+       (u8-copy-str! raw (fx+ si 1) end (u8-vec-set dst di (byte raw si)) (fx+ di 1)))
+      (t dst)))
+
+  ;; Direct SWAR Up unfilter into dst[di..) reading prev from dst[pi..): 7-byte, 4-byte, 1-byte steps.
+  ;; Wave 6 R4 drop-in hook: replace with (u8-vec-byte-op 0 dst row-off raw si dst prev-off rb) once R4 lands.
+  (def- u8-up-str! ((raw str) (si i64) (end i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 7) end)
+       (let* ((w1 (bytes-u56-at raw si)) (w2 (u8-vec-u56-at dst pi)) (o (add-bytes7 w1 w2)))
+         (u8-up-str! raw (fx+ si 7) end (u8-vec-set-u56 dst di o) (fx+ di 7) (fx+ pi 7))))
+      ((fx<= (fx+ si 4) end)
+       (let* ((w1 (bytes-u32-at raw si)) (w2 (u8-vec-u32-at dst pi)) (o (add-bytes4 w1 w2)))
+         (u8-up-str! raw (fx+ si 4) end (u8-vec-set-u32 dst di o) (fx+ di 4) (fx+ pi 4))))
+      ((fx< si end)
+       (let ((v (fxand (fx+ (byte raw si) (u8-vec-ref dst pi)) 255)))
+         (u8-up-str! raw (fx+ si 1) end (u8-vec-set dst di v) (fx+ di 1) (fx+ pi 1))))
+      (t dst)))
+
+  ;; Direct bpp=1 Sub unfilter into dst[di..): 4 bytes/step via bytes-u32-at + u8-vec-set-u32.
+  (def- u8-sub1-str! ((raw str) (si i64) (end i64) (a0 i64) (dst !u8-vec) (di i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (r0 (fxand (fx+ (fxand w 255) a0) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) r0) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) r1) 255))
+              (r3 (fxand (fx+ (fxshr w 24) r2) 255))
+              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
+         (u8-sub1-str! raw (fx+ si 4) end r3 (u8-vec-set-u32 dst di o) (fx+ di 4))))
+      ((fx< si end)
+       (let ((r0 (fxand (fx+ (byte raw si) a0) 255)))
+         (u8-sub1-str! raw (fx+ si 1) end r0 (u8-vec-set dst di r0) (fx+ di 1))))
+      (t dst)))
+
+  ;; Direct bpp=1 Average unfilter (row > 0) into dst[di..) reading prev from dst[pi..).
+  (def- u8-avg1-str! ((raw str) (si i64) (end i64) (a0 i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (p (u8-vec-u32-at dst pi))
+              (r0 (fxand (fx+ (fxand w 255) (fxshr (fx+ a0 (fxand p 255)) 1)) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (fxshr (fx+ r0 (fxand (fxshr p 8) 255)) 1)) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (fxshr (fx+ r1 (fxand (fxshr p 16) 255)) 1)) 255))
+              (r3 (fxand (fx+ (fxshr w 24) (fxshr (fx+ r2 (fxshr p 24)) 1)) 255))
+              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
+         (u8-avg1-str! raw (fx+ si 4) end r3 (u8-vec-set-u32 dst di o) (fx+ di 4) (fx+ pi 4))))
+      ((fx< si end)
+       (let ((r0 (fxand (fx+ (byte raw si) (fxshr (fx+ a0 (u8-vec-ref dst pi)) 1)) 255)))
+         (u8-avg1-str! raw (fx+ si 1) end r0 (u8-vec-set dst di r0) (fx+ di 1) (fx+ pi 1))))
+      (t dst)))
+
+  ;; Direct bpp=1 Paeth unfilter (row > 0) into dst[di..) reading prev from dst[pi..).
+  (def- u8-paeth1-str! ((raw str) (si i64) (end i64) (a0 i64) (c0 i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 4) end)
+       (let* ((w (bytes-u32-at raw si))
+              (p (u8-vec-u32-at dst pi))
+              (b0 (fxand p 255)) (b1 (fxand (fxshr p 8) 255)) (b2 (fxand (fxshr p 16) 255)) (b3 (fxshr p 24))
+              (r0 (fxand (fx+ (fxand w 255) (pg/paeth a0 b0 c0)) 255))
+              (r1 (fxand (fx+ (fxand (fxshr w 8) 255) (pg/paeth r0 b1 b0)) 255))
+              (r2 (fxand (fx+ (fxand (fxshr w 16) 255) (pg/paeth r1 b2 b1)) 255))
+              (r3 (fxand (fx+ (fxshr w 24) (pg/paeth r2 b3 b2)) 255))
+              (o (fxor (fxor r0 (fxshl r1 8)) (fxor (fxshl r2 16) (fxshl r3 24)))))
+         (u8-paeth1-str! raw (fx+ si 4) end r3 b3 (u8-vec-set-u32 dst di o) (fx+ di 4) (fx+ pi 4))))
+      ((fx< si end)
+       (let* ((b0 (u8-vec-ref dst pi))
+              (r0 (fxand (fx+ (byte raw si) (pg/paeth a0 b0 c0)) 255)))
+         (u8-paeth1-str! raw (fx+ si 1) end r0 b0 (u8-vec-set dst di r0) (fx+ di 1) (fx+ pi 1))))
+      (t dst)))
+
+  ;; Direct bpp=3 Sub unfilter into dst[di..): 4px (12B) unrolled 3-lane SWAR + 3B tail.
+  (def- u8-sub3-str! ((raw str) (si i64) (end i64) (a i64) (dst !u8-vec) (di i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 12) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u32-at raw (fx+ si 4))) (w2 (bytes-u32-at raw (fx+ si 8)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 a) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxand w1 65280) 24))))
+              (r1 (fxand (fx+ rw1 r0) 1095233372415))
+              (rw2 (fxor (fxand (fxshr w1 16) 255) (fxor (fxshl (fxshr w1 24) 16) (fxshl (fxand w2 255) 32))))
+              (r2 (fxand (fx+ rw2 r1) 1095233372415))
+              (rw3 (fxor (fxand (fxshr w2 8) 255) (fxor (fxand w2 16711680) (fxshl (fxshr w2 24) 32))))
+              (r3 (fxand (fx+ rw3 r2) 1095233372415))
+              (o0 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o1 (fxor (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))
+                        (fxor (fxshl (fxand r2 255) 16) (fxshl (fxand r2 16711680) 8))))
+              (o2 (fxor (fxor (fxshr r2 32) (fxshl (fxand r3 255) 8))
+                        (fxor (fxand r3 16711680) (fxshr (fxand r3 1095216660480) 8))))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst di o0))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ di 4) o1)))
+         (u8-sub3-str! raw (fx+ si 12) end r3 (u8-vec-set-u32 d2 (fx+ di 8) o2) (fx+ di 12))))
+      ((fx<= (fx+ si 3) end)
+       (let* ((w0 (bytes-u16-at raw si)) (b2 (byte raw (fx+ si 2)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxshr w0 8) 16) (fxshl b2 32))))
+              (r0 (fxand (fx+ rw0 a) 1095233372415))
+              (o2 (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8)))
+              ((d1 !u8-vec) (u8-vec-set-u16 dst di o2)))
+         (u8-sub3-str! raw (fx+ si 3) end r0 (u8-vec-set d1 (fx+ di 2) (fxshr r0 32)) (fx+ di 3))))
+      (t dst)))
+
+  ;; Direct bpp=3 Average unfilter (row > 0) into dst[di..) reading prev from dst[pi..).
+  (def- u8-avg3-str! ((raw str) (si i64) (end i64) (a i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 12) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u32-at raw (fx+ si 4))) (w2 (bytes-u32-at raw (fx+ si 8)))
+              (p0 (u8-vec-u32-at dst pi)) (p1 (u8-vec-u32-at dst (fx+ pi 4))) (p2 (u8-vec-u32-at dst (fx+ pi 8)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxand p0 65280) 8) (fxshl (fxand p0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 (fxand (fxshr (fx+ a b0) 1) 1095233372415)) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxand w1 65280) 24))))
+              (b1 (fxor (fxshr p0 24) (fxor (fxshl (fxand p1 255) 16) (fxshl (fxand p1 65280) 24))))
+              (r1 (fxand (fx+ rw1 (fxand (fxshr (fx+ r0 b1) 1) 1095233372415)) 1095233372415))
+              (rw2 (fxor (fxand (fxshr w1 16) 255) (fxor (fxshl (fxshr w1 24) 16) (fxshl (fxand w2 255) 32))))
+              (b2 (fxor (fxand (fxshr p1 16) 255) (fxor (fxshl (fxshr p1 24) 16) (fxshl (fxand p2 255) 32))))
+              (r2 (fxand (fx+ rw2 (fxand (fxshr (fx+ r1 b2) 1) 1095233372415)) 1095233372415))
+              (rw3 (fxor (fxand (fxshr w2 8) 255) (fxor (fxand w2 16711680) (fxshl (fxshr w2 24) 32))))
+              (b3 (fxor (fxand (fxshr p2 8) 255) (fxor (fxand p2 16711680) (fxshl (fxshr p2 24) 32))))
+              (r3 (fxand (fx+ rw3 (fxand (fxshr (fx+ r2 b3) 1) 1095233372415)) 1095233372415))
+              (o0 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o1 (fxor (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))
+                        (fxor (fxshl (fxand r2 255) 16) (fxshl (fxand r2 16711680) 8))))
+              (o2 (fxor (fxor (fxshr r2 32) (fxshl (fxand r3 255) 8))
+                        (fxor (fxand r3 16711680) (fxshr (fxand r3 1095216660480) 8))))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst di o0))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ di 4) o1)))
+         (u8-avg3-str! raw (fx+ si 12) end r3 (u8-vec-set-u32 d2 (fx+ di 8) o2) (fx+ di 12) (fx+ pi 12))))
+      ((fx<= (fx+ si 3) end)
+       (let* ((w0 (bytes-u16-at raw si)) (wb (byte raw (fx+ si 2)))
+              (p0 (u8-vec-u16-at dst pi)) (pb (u8-vec-ref dst (fx+ pi 2)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxshr w0 8) 16) (fxshl wb 32))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxshr p0 8) 16) (fxshl pb 32))))
+              (r0 (fxand (fx+ rw0 (fxand (fxshr (fx+ a b0) 1) 1095233372415)) 1095233372415))
+              (o2 (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8)))
+              ((d1 !u8-vec) (u8-vec-set-u16 dst di o2)))
+         (u8-avg3-str! raw (fx+ si 3) end r0 (u8-vec-set d1 (fx+ di 2) (fxshr r0 32)) (fx+ di 3) (fx+ pi 3))))
+      (t dst)))
+
+  ;; Direct bpp=3 Paeth unfilter (row > 0) into dst[di..) reading prev from dst[pi..): 4px (12B) SWAR + 3B tail.
+  (def- u8-paeth3-str! ((raw str) (si i64) (end i64) (a i64) (c i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 12) end)
+       (let* ((w0 (bytes-u32-at raw si)) (w1 (bytes-u32-at raw (fx+ si 4))) (w2 (bytes-u32-at raw (fx+ si 8)))
+              (p0 (u8-vec-u32-at dst pi)) (p1 (u8-vec-u32-at dst (fx+ pi 4))) (p2 (u8-vec-u32-at dst (fx+ pi 8)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxand w0 65280) 8) (fxshl (fxand w0 16711680) 16))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxand p0 65280) 8) (fxshl (fxand p0 16711680) 16))))
+              (r0 (fxand (fx+ rw0 (swar-paeth3 a b0 c)) 1095233372415))
+              (rw1 (fxor (fxshr w0 24) (fxor (fxshl (fxand w1 255) 16) (fxshl (fxand w1 65280) 24))))
+              (b1 (fxor (fxshr p0 24) (fxor (fxshl (fxand p1 255) 16) (fxshl (fxand p1 65280) 24))))
+              (r1 (fxand (fx+ rw1 (swar-paeth3 r0 b1 b0)) 1095233372415))
+              (rw2 (fxor (fxand (fxshr w1 16) 255) (fxor (fxshl (fxshr w1 24) 16) (fxshl (fxand w2 255) 32))))
+              (b2 (fxor (fxand (fxshr p1 16) 255) (fxor (fxshl (fxshr p1 24) 16) (fxshl (fxand p2 255) 32))))
+              (r2 (fxand (fx+ rw2 (swar-paeth3 r1 b2 b1)) 1095233372415))
+              (rw3 (fxor (fxand (fxshr w2 8) 255) (fxor (fxand w2 16711680) (fxshl (fxshr w2 24) 32))))
+              (b3 (fxor (fxand (fxshr p2 8) 255) (fxor (fxand p2 16711680) (fxshl (fxshr p2 24) 32))))
+              (r3 (fxand (fx+ rw3 (swar-paeth3 r2 b3 b2)) 1095233372415))
+              (o0 (fxor (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8))
+                        (fxor (fxshr (fxand r0 1095216660480) 16) (fxshl (fxand r1 255) 24))))
+              (o1 (fxor (fxor (fxand (fxshr r1 16) 255) (fxshr (fxand r1 1095216660480) 24))
+                        (fxor (fxshl (fxand r2 255) 16) (fxshl (fxand r2 16711680) 8))))
+              (o2 (fxor (fxor (fxshr r2 32) (fxshl (fxand r3 255) 8))
+                        (fxor (fxand r3 16711680) (fxshr (fxand r3 1095216660480) 8))))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst di o0))
+              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ di 4) o1)))
+         (u8-paeth3-str! raw (fx+ si 12) end r3 b3 (u8-vec-set-u32 d2 (fx+ di 8) o2) (fx+ di 12) (fx+ pi 12))))
+      ((fx<= (fx+ si 3) end)
+       (let* ((w0 (bytes-u16-at raw si)) (wb (byte raw (fx+ si 2)))
+              (p0 (u8-vec-u16-at dst pi)) (pb (u8-vec-ref dst (fx+ pi 2)))
+              (rw0 (fxor (fxand w0 255) (fxor (fxshl (fxshr w0 8) 16) (fxshl wb 32))))
+              (b0 (fxor (fxand p0 255) (fxor (fxshl (fxshr p0 8) 16) (fxshl pb 32))))
+              (r0 (fxand (fx+ rw0 (swar-paeth3 a b0 c)) 1095233372415))
+              (o2 (fxor (fxand r0 255) (fxshr (fxand r0 16711680) 8)))
+              ((d1 !u8-vec) (u8-vec-set-u16 dst di o2)))
+         (u8-paeth3-str! raw (fx+ si 3) end r0 b0 (u8-vec-set d1 (fx+ di 2) (fxshr r0 32)) (fx+ di 3) (fx+ pi 3))))
+      (t dst)))
+
+  ;; Direct bpp=4 Sub unfilter into dst[di..): 2px (8B)/step using 4-byte SWAR add.
+  (def- u8-sub4-str! ((raw str) (si i64) (end i64) (left i64) (dst !u8-vec) (di i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 8) end)
+       (let* ((r0 (add-bytes4 (bytes-u32-at raw si) left))
+              (r1 (add-bytes4 (bytes-u32-at raw (fx+ si 4)) r0))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst di r0)))
+         (u8-sub4-str! raw (fx+ si 8) end r1 (u8-vec-set-u32 d1 (fx+ di 4) r1) (fx+ di 8))))
+      ((fx<= (fx+ si 4) end)
+       (let ((r0 (add-bytes4 (bytes-u32-at raw si) left)))
+         (u8-sub4-str! raw (fx+ si 4) end r0 (u8-vec-set-u32 dst di r0) (fx+ di 4))))
+      (t dst)))
+
+  ;; Direct bpp=4 Average unfilter (row > 0) into dst[di..) reading prev from dst[pi..).
+  (def- u8-avg4-str! ((raw str) (si i64) (end i64) (left i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 8) end)
+       (let* ((a0 (u8-vec-u32-at dst pi))
+              (p0 (fx+ (fxand left a0) (fxand (fxshr (fxxor left a0) 1) 2139062143)))
+              (r0 (add-bytes4 (bytes-u32-at raw si) p0))
+              (a1 (u8-vec-u32-at dst (fx+ pi 4)))
+              (p1 (fx+ (fxand r0 a1) (fxand (fxshr (fxxor r0 a1) 1) 2139062143)))
+              (r1 (add-bytes4 (bytes-u32-at raw (fx+ si 4)) p1))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst di r0)))
+         (u8-avg4-str! raw (fx+ si 8) end r1 (u8-vec-set-u32 d1 (fx+ di 4) r1) (fx+ di 8) (fx+ pi 8))))
+      ((fx<= (fx+ si 4) end)
+       (let* ((a0 (u8-vec-u32-at dst pi))
+              (p0 (fx+ (fxand left a0) (fxand (fxshr (fxxor left a0) 1) 2139062143)))
+              (r0 (add-bytes4 (bytes-u32-at raw si) p0)))
+         (u8-avg4-str! raw (fx+ si 4) end r0 (u8-vec-set-u32 dst di r0) (fx+ di 4) (fx+ pi 4))))
+      (t dst)))
+
+  ;; Direct bpp=4 Paeth unfilter (row > 0) into dst[di..) reading prev from dst[pi..).
+  (def- u8-paeth4-str! ((raw str) (si i64) (end i64) (a i64) (c i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 8) end)
+       (let* ((rw0 (unpack4-14 (bytes-u32-at raw si)))
+              (b0 (unpack4-14 (u8-vec-u32-at dst pi)))
+              (r0 (fxand (fx+ rw0 (swar-paeth4 a b0 c)) 1121570315550975))
+              (o0 (pack4-14 r0))
+              (rw1 (unpack4-14 (bytes-u32-at raw (fx+ si 4))))
+              (b1 (unpack4-14 (u8-vec-u32-at dst (fx+ pi 4))))
+              (r1 (fxand (fx+ rw1 (swar-paeth4 r0 b1 b0)) 1121570315550975))
+              (o1 (pack4-14 r1))
+              ((d1 !u8-vec) (u8-vec-set-u32 dst di o0)))
+         (u8-paeth4-str! raw (fx+ si 8) end r1 b1 (u8-vec-set-u32 d1 (fx+ di 4) o1) (fx+ di 8) (fx+ pi 8))))
+      ((fx<= (fx+ si 4) end)
+       (let* ((rw0 (unpack4-14 (bytes-u32-at raw si)))
+              (b0 (unpack4-14 (u8-vec-u32-at dst pi)))
+              (r0 (fxand (fx+ rw0 (swar-paeth4 a b0 c)) 1121570315550975))
+              (o0 (pack4-14 r0)))
+         (u8-paeth4-str! raw (fx+ si 4) end r0 b0 (u8-vec-set-u32 dst di o0) (fx+ di 4) (fx+ pi 4))))
+      (t dst)))
+
+  ;; Direct generic unfilter from str into dst[row-off..) for bpp in (6, 8) and row-0 Average across all bpp.
+  (def- s-gen-row-to-u8! ((raw str) (si i64) (dst !u8-vec) (row-off i64) (prev-off i64)
+                          (has-prev bool) (rb i64) (bpp i64) (ft i64) (i i64)) -> !u8-vec
+    (if (fx>= i rb)
+      dst
+      (let* ((a (if (fx>= i bpp) (u8-vec-ref dst (fx+ row-off (fx- i bpp))) 0))
+             (b (if has-prev (u8-vec-ref dst (fx+ prev-off i)) 0))
+             (c (if (and has-prev (fx>= i bpp)) (u8-vec-ref dst (fx+ prev-off (fx- i bpp))) 0))
+             (pred (cond ((fx= ft 1) a) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c))))
+             (v (fxand (fx+ (byte raw (fx+ si i)) pred) 255)))
+        (s-gen-row-to-u8! raw si (u8-vec-set dst (fx+ row-off i) v) row-off prev-off has-prev rb bpp ft (fx+ i 1)))))
+
+  ;; Unfilters one flat-string PNG scanline at raw[pos .. pos+1+rb) directly into affine dst[row-off..row-off+rb).
+  ;; Validates all spans, bpp, filter type, and strict disjointness from dst[prev-off..prev-off+rb) before writing.
+  (def unfilter-str-to-u8! ((raw str) (pos i64) (dst !u8-vec) (row-off i64) (prev-off i64)
+                            (has-prev bool) (rb i64) (bpp i64)) -> !u8-vec
+    (let* ((rlen (len raw))
+           (ft (if (and (fx>= pos 0) (fx< pos rlen)) (byte raw pos) -1))
+           (err (unfilter-check-u8-err rlen pos ft (u8-vec-len dst) row-off prev-off has-prev rb bpp)))
+      (if (fx> (len err) 0)
+        dst
+        (let* ((si (fx+ pos 1))
+               (end (fx+ si rb)))
+          (cond
+            ((or (fx= ft 0) (and (fx= ft 2) (not has-prev)))
+             (u8-copy-str! raw si end dst row-off))
+            ((or (fx= ft 1) (and (fx= ft 4) (not has-prev)))
+             (cond
+               ((fx= bpp 3) (u8-sub3-str! raw si end 0 dst row-off))
+               ((fx= bpp 4) (u8-sub4-str! raw si end 0 dst row-off))
+               ((fx= bpp 1) (u8-sub1-str! raw si end 0 dst row-off))
+               (t (s-gen-row-to-u8! raw si dst row-off prev-off nil rb bpp 1 0))))
+            ((fx= ft 2) (u8-up-str! raw si end dst row-off prev-off))
+            ((fx= ft 3)
+             (cond
+               ((and has-prev (fx= bpp 3)) (u8-avg3-str! raw si end 0 dst row-off prev-off))
+               ((and has-prev (fx= bpp 4)) (u8-avg4-str! raw si end 0 dst row-off prev-off))
+               ((and has-prev (fx= bpp 1)) (u8-avg1-str! raw si end 0 dst row-off prev-off))
+               (t (s-gen-row-to-u8! raw si dst row-off prev-off has-prev rb bpp 3 0))))
+            (t (cond
+                 ((fx= bpp 3) (u8-paeth3-str! raw si end 0 0 dst row-off prev-off))
+                 ((fx= bpp 4) (u8-paeth4-str! raw si end 0 0 dst row-off prev-off))
+                 ((fx= bpp 1) (u8-paeth1-str! raw si end 0 0 dst row-off prev-off))
+                 (t (s-gen-row-to-u8! raw si dst row-off prev-off t rb bpp 4 0)))))))))
+
+  ;; Direct SWAR Up unfilter from u8-vec raw[si..end) into dst[di..) reading prev from dst[pi..).
+  (def- u8-up-u8! ((raw u8-vec) (si i64) (end i64) (dst !u8-vec) (di i64) (pi i64)) -> !u8-vec
+    (cond
+      ((fx<= (fx+ si 7) end)
+       (let* ((w1 (u8-vec-u56-at raw si)) (w2 (u8-vec-u56-at dst pi)) (o (add-bytes7 w1 w2)))
+         (u8-up-u8! raw (fx+ si 7) end (u8-vec-set-u56 dst di o) (fx+ di 7) (fx+ pi 7))))
+      ((fx<= (fx+ si 4) end)
+       (let* ((w1 (u8-vec-u32-at raw si)) (w2 (u8-vec-u32-at dst pi)) (o (add-bytes4 w1 w2)))
+         (u8-up-u8! raw (fx+ si 4) end (u8-vec-set-u32 dst di o) (fx+ di 4) (fx+ pi 4))))
+      ((fx< si end)
+       (let ((v (fxand (fx+ (u8-vec-ref raw si) (u8-vec-ref dst pi)) 255)))
+         (u8-up-u8! raw (fx+ si 1) end (u8-vec-set dst di v) (fx+ di 1) (fx+ pi 1))))
+      (t dst)))
+
+  ;; Direct generic unfilter from u8-vec raw[si..si+rb) into dst[row-off..) for all bpp 1..8 and row-0 Average.
+  (def- s-gen-u8-to-u8! ((raw u8-vec) (si i64) (dst !u8-vec) (row-off i64) (prev-off i64)
+                         (has-prev bool) (rb i64) (bpp i64) (ft i64) (i i64)) -> !u8-vec
+    (if (fx>= i rb)
+      dst
+      (let* ((a (if (fx>= i bpp) (u8-vec-ref dst (fx+ row-off (fx- i bpp))) 0))
+             (b (if has-prev (u8-vec-ref dst (fx+ prev-off i)) 0))
+             (c (if (and has-prev (fx>= i bpp)) (u8-vec-ref dst (fx+ prev-off (fx- i bpp))) 0))
+             (pred (cond ((fx= ft 1) a) ((fx= ft 3) (fxshr (fx+ a b) 1)) (t (pg/paeth a b c))))
+             (v (fxand (fx+ (u8-vec-ref raw (fx+ si i)) pred) 255)))
+        (s-gen-u8-to-u8! raw si (u8-vec-set dst (fx+ row-off i) v) row-off prev-off has-prev rb bpp ft (fx+ i 1)))))
+
+  ;; Unfilters one u8-vec PNG scanline at raw[pos .. pos+1+rb) directly into affine dst[row-off..row-off+rb).
+  ;; Validates all spans, bpp, filter type, and strict disjointness from dst[prev-off..prev-off+rb) before writing.
+  (def unfilter-u8-to-u8! ((raw u8-vec) (pos i64) (dst !u8-vec) (row-off i64) (prev-off i64)
+                           (has-prev bool) (rb i64) (bpp i64)) -> !u8-vec
+    (let* ((rlen (u8-vec-len raw))
+           (ft (if (and (fx>= pos 0) (fx< pos rlen)) (u8-vec-ref raw pos) -1))
+           (err (unfilter-check-u8-err rlen pos ft (u8-vec-len dst) row-off prev-off has-prev rb bpp)))
+      (if (fx> (len err) 0)
+        dst
+        (let* ((si (fx+ pos 1))
+               (end (fx+ si rb)))
+          (cond
+            ((or (fx= ft 0) (and (fx= ft 2) (not has-prev))) (u8-vec-copy dst row-off raw si rb))
+            ((or (fx= ft 1) (and (fx= ft 4) (not has-prev)))
+             (s-gen-u8-to-u8! raw si dst row-off prev-off nil rb bpp 1 0))
+            ((fx= ft 2) (u8-up-u8! raw si end dst row-off prev-off))
+            (t (s-gen-u8-to-u8! raw si dst row-off prev-off has-prev rb bpp ft 0))))))))
