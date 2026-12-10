@@ -404,6 +404,9 @@ function sanitizeWorkerOptions(options = {}) {
   if (clean.wasmUrl !== undefined && clean.wasmUrl !== null) {
     clean.wasmUrl = String(clean.wasmUrl);
   }
+  if (clean.sealWasmUrl !== undefined && clean.sealWasmUrl !== null) {
+    clean.sealWasmUrl = String(clean.sealWasmUrl);
+  }
   return clean;
 }
 
@@ -418,6 +421,7 @@ export class AlienDBMobile {
     this.readOnly = Boolean(meta.readOnly);
     this.durabilityDegraded = Boolean(meta.durabilityDegraded);
     this.persisted = Boolean(meta.persisted);
+    this.manifestGeneration = meta.manifestGeneration ?? 0n;
     this._closed = false;
   }
 
