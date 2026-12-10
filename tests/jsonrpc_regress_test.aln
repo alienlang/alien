@@ -991,4 +991,22 @@
         (ok-e (xa-try (lambda () (rpc/encode-error 1 (int "1152921504606846976") "big")))))
     (assert-true "valid encode-result 1.5 ok" (and (vecp ok-r) (eq (at ok-r 0) 'ok)))
     (assert-true "valid encode-error bigint ok" (and (vecp ok-e) (eq (at ok-e 0) 'ok))))
+
+  ;; 64 MiB wire-string ceiling must hold across all scalar fast paths in try-encode-result
+  (let* ((a1024 (cat (repeat-zeros 512 "") (repeat-zeros 512 "")))
+         (a64k (cat a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024
+                    a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024
+                    a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024
+                    a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024
+                    a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024
+                    a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024
+                    a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024
+                    a1024 a1024 a1024 a1024 a1024 a1024 a1024 a1024))
+         (a1m (cat a64k a64k a64k a64k a64k a64k a64k a64k a64k a64k a64k a64k a64k a64k a64k a64k))
+         (a16m (cat a1m a1m a1m a1m a1m a1m a1m a1m a1m a1m a1m a1m a1m a1m a1m a1m))
+         (big-id (sub (cat a16m a16m a16m a16m) 0 67108850)))
+    (assert-throws "64 MiB ceiling on nil result" (lambda () (rpc/try-encode-result big-id nil)))
+    (assert-throws "64 MiB ceiling on true result" (lambda () (rpc/try-encode-result big-id t)))
+    (assert-throws "64 MiB ceiling on json-false result" (lambda () (rpc/try-encode-result big-id (json/json-false))))
+    (assert-throws "64 MiB ceiling on clean str result" (lambda () (rpc/try-encode-result big-id "ok"))))
   "ALL_TRY_TESTS_PASSED")
