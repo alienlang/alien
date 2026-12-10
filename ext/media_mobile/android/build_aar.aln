@@ -1,0 +1,46 @@
+#!/usr/bin/env alien-run
+;;; ext/media_mobile/android/build_aar.aln -- Builds Android 15 16 KiB-aligned libalien_media_jni.so.
+;;; Links with -Wl,-z,max-page-size=16384. Prints [SKIP] and exits 0 when Android NDK is absent.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Returns trimmed stdout of a shell expression, or empty string on failure.
+(def- sh-out ((cmd str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "sh" "-c" cmd) "")))
+    (if (= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Locates Android NDK clang for aarch64-linux-android35, or empty string when absent.
+(def- find-ndk-clang () -> str !exec
+  (sh-out "for d in \"$ANDROID_NDK_HOME\" \"$ANDROID_NDK_ROOT\" \"$HOME/Android/Sdk/ndk\"/*; do p=\"$d/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang\"; if [ -x \"$p\" ]; then printf '%s' \"$p\"; exit 0; fi; done"))
+
+;; Entrypoint: checks NDK availability, compiles aarch64 Alien .o + amm_core.c + amm_jni.c into 16 KiB-aligned .so.
+(def xa-cli-main () -> i64 (!exec !fs !io)
+  (let* ((ndk-cc (find-ndk-clang))
+         (args (cdr (sys-argv)))
+         (profile (if (and (pairp args) (equal (car args) "full")) "1" "0"))
+         (entry (if (equal profile "1") "lib/media_ffi_full_native.aln" "lib/media_ffi_decode_native.aln")))
+    (if (equal ndk-cc "")
+      (progn
+        (print "[SKIP] build_aar: Android NDK (aarch64-linux-android35-clang) not found")
+        0)
+      (let* ((out-dir "ext/media_mobile/android/build/jniLibs/arm64-v8a")
+             (a-obj (cat out-dir "/amm_alien.o"))
+             (so-out (cat out-dir "/libalien_media_jni.so")))
+        (sh/mkdir-p out-dir)
+        (let ((r1 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--target" "aarch64-linux-android"
+                                     "--android-api" "35" "--out-obj" a-obj "--lib"
+                                     "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_"
+                                     "--file" entry) "")))
+          (if (not (= (at r1 0) 0))
+            (progn (print "build_aar: alien aarch64-linux-android compile failed") 1)
+            (let ((r2 (sh/exec-cmd (list ndk-cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                         "-O2" "-shared" "-fPIC" "-Wl,-z,max-page-size=16384"
+                                         (cat "-DAMM_PROFILE=" profile)
+                                         "-Iext/media_mobile/core"
+                                         "ext/media_mobile/core/amm_core.c"
+                                         "ext/media_mobile/android/jni/amm_jni.c"
+                                         a-obj "-lm" "-o" so-out) "")))
+              (if (= (at r2 0) 0)
+                (progn (print (cat "Built " so-out)) 0)
+                (progn (print "build_aar: NDK link failed") 1)))))))))
