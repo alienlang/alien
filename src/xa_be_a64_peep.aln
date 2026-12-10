@@ -765,11 +765,9 @@
           (let ((d (nth 1 ins)) (s (nth 2 ins))
                 (dst (nth 1 ins1)) (a (nth 2 ins1)) (b (nth 3 ins1)) (cc (nth 4 ins1)))
             (cond
-              ((and (equal a d) (not (equal b d)) (fx< b 31)
-                    (or (not (eq cop 'csneg)) (equal b s)))
+              ((and (equal a d) (not (equal b d)) (fx< b 31))
                (list cop dst b s (xa-be-a64-invert-cc cc)))
-              ((and (equal b d) (not (equal a d)) (fx< a 31)
-                    (or (not (eq cop 'csneg)) (equal a s)))
+              ((and (equal b d) (not (equal a d)) (fx< a 31))
                (list cop dst a s cc))
               (t nil))))))))
 

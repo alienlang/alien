@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 149 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/5, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_fp_dest_mask/1, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -1578,9 +1578,13 @@ end + Lo));
                                     true -> "";
                                     false -> case ((Op =:= 'stp-off') andalso
                                         al_truthy(IsCrec) andalso
-                                        (Lo =:= 0) andalso
-                                        (xav_i2(Ins) =:= 29) andalso
-                                        (not ((al_at(St, 17) band xav_bit(xav_i1(Ins))) =:= 0))) of
+                                        (((Lo =:= 0) andalso
+                                                (xav_i2(Ins) =:= 29) andalso
+                                                (not ((al_at(St, 17) band xav_bit(xav_i1(Ins))) =:= 0))) orelse
+                                            ((Lo =:= 16) andalso
+                                                maps:is_key(xav_i1(Ins), al_at(St, 15)) andalso
+                                                maps:is_key(xav_i2(Ins), al_at(St, 13)) andalso
+                                                (maps:get(xav_i2(Ins), al_at(St, 13), nil) =:= xav_a64_code_lbl_mark())))) of
                                         true -> "";
                                         false -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden store escaping TC/frame/stack pointer to memory")
                                     end
@@ -1642,7 +1646,7 @@ xav_a64_crec_store_ok_p(Ins, F, St) ->
     case (al_car(Ins) =:= 'str-x') of
         true -> xav_a64_crec_field_ok_p(xav_i1(Ins), F, St);
         false -> case (al_car(Ins) =:= 'stp-off') of
-            true -> case (F =:= 0) of
+            true -> case case (F =:= 0) of
                 true ->
                     case al_truthy(xav_a64_crec_field_ok_p(xav_i1(Ins), 0, St)) of
                         true ->
@@ -1650,6 +1654,18 @@ xav_a64_crec_store_ok_p(Ins, F, St) ->
                         false -> nil
                     end;
                 false -> nil
+            end of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (F =:= 16) of
+                        true ->
+                            case al_truthy(xav_a64_crec_field_ok_p(xav_i1(Ins), 16, St)) of
+                                true ->
+                                    xav_a64_crec_field_ok_p(xav_i2(Ins), 24, St);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end
             end;
             false -> nil
         end
@@ -4205,28 +4221,113 @@ xav_a64_catch_enter_at_p(Imap, S, Lim, K) ->
         false -> nil
     end.
 
-%% Return the start of the catch-enter sequence (xav-a64-catch-enter-at-p) that store instruction `i` belongs to, or -1.
+%% True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+%% `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+% local
+% -spec xav_a64_catch_enter_5_at_p(list(), integer(), integer(), integer()) -> boolean().
+xav_a64_catch_enter_5_at_p(Imap, S, Lim, K) ->
+    case (K >= S) of
+        true ->
+            case (al_wrap((K + 4)) < Lim) of
+                true ->
+                    begin
+                        I0 = al_at(Imap, K),
+                        I1 = al_at(Imap, al_wrap((K + 1))),
+                        I2 = al_at(Imap, al_wrap((K + 2))),
+                        case (al_car(I0) =:= 'stp-off') of
+                            true ->
+                                case (xav_i2(I0) =:= 29) of
+                                    true ->
+                                        case (xav_i4(I0) =:= 0) of
+                                            true ->
+                                                case (xav_i3(I0) < 31) of
+                                                    true ->
+                                                        case (al_car(I1) =:= 'mov-rr') of
+                                                            true ->
+                                                                case (xav_i2(I1) =:= 31) of
+                                                                    true ->
+                                                                        case (xav_i1(I1) < 31) of
+                                                                            true ->
+                                                                                case (not (xav_i1(I1) =:= xav_i3(I0))) of
+                                                                                    true ->
+                                                                                        case (al_car(I2) =:= 'adr-lbl') of
+                                                                                            true ->
+                                                                                                case (xav_i1(I2) < 31) of
+                                                                                                    true ->
+                                                                                                        case (not (xav_i1(I2) =:= xav_i3(I0))) of
+                                                                                                            true ->
+                                                                                                                case (not (xav_i1(I2) =:= xav_i1(I1))) of
+                                                                                                                    true ->
+                                                                                                                        case al_truthy(xav_a64_local_lbl_p(al_nth(2, I2))) of
+                                                                                                                            true ->
+                                                                                                                                begin
+                                                                                                                                    R = xav_i3(I0),
+                                                                                                                                    T1 = xav_i1(I1),
+                                                                                                                                    T2 = xav_i1(I2),
+                                                                                                                                    ((al_at(Imap, al_wrap((K + 3))) =:= ['stp-off', T1, T2, R, 2]) andalso
+                                                                                                                                        (al_at(Imap, al_wrap((K + 4))) =:= ['str-x', R, 28, 208]))
+                                                                                                                                end;
+                                                                                                                            false -> nil
+                                                                                                                        end;
+                                                                                                                    false -> nil
+                                                                                                                end;
+                                                                                                            false -> nil
+                                                                                                        end;
+                                                                                                    false -> nil
+                                                                                                end;
+                                                                                            false -> nil
+                                                                                        end;
+                                                                                    false -> nil
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
 % local
 % -spec xav_a64_catch_enter_k(list(), integer(), integer(), integer()) -> integer().
 xav_a64_catch_enter_k(Imap, S, Lim, I) ->
     Op = al_car(al_at(Imap, I)),
     case (not ((Op =:= 'str-x') orelse (Op =:= 'stp-off'))) of
         true -> -1;
-        false ->
-            K = case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, I)) of
-                true -> I;
-                false -> case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, al_wrap((I - 2)))) of
-                    true -> al_wrap((I - 2));
-                    false -> case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, al_wrap((I - 4)))) of
-                        true -> al_wrap((I - 4));
-                        false -> case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, al_wrap((I - 5)))) of
-                            true -> al_wrap((I - 5));
-                            false -> -1
+        false -> case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, I)) of
+            true -> I;
+            false -> case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, al_wrap((I - 2)))) of
+                true -> al_wrap((I - 2));
+                false -> case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, al_wrap((I - 4)))) of
+                    true -> al_wrap((I - 4));
+                    false -> case al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, al_wrap((I - 5)))) of
+                        true -> al_wrap((I - 5));
+                        false -> case al_truthy(xav_a64_catch_enter_5_at_p(Imap, S, Lim, I)) of
+                            true -> I;
+                            false -> case al_truthy(xav_a64_catch_enter_5_at_p(Imap, S, Lim, al_wrap((I - 3)))) of
+                                true -> al_wrap((I - 3));
+                                false -> case al_truthy(xav_a64_catch_enter_5_at_p(Imap, S, Lim, al_wrap((I - 4)))) of
+                                    true -> al_wrap((I - 4));
+                                    false -> -1
+                                end
+                            end
                         end
                     end
                 end
-            end,
-            K
+            end
+        end
     end.
 
 %% True when store `i` is the compiler's catch-record pop `(ldr-x R 28 208) (ldr-x R R 0) (str-x R 28 208)`: it
@@ -4330,8 +4431,8 @@ xav_a64_unwind_edges(St, H, FnName, Idx, TrapP) ->
 %% unknown, and a call (a potential throw) yields an unwind edge to the innermost own handler (a trap edge for a direct
 %% call of rt_unwind_return, which delivers this function's own x0).
 % local
-% -spec xav_a64_catch_step(list(), list(), list(), list(), integer(), integer(), integer(), xai_str_int_map(), string()) -> {boolean(), list(), string(), list()}.
-xav_a64_catch_step(Ins, St, Nst, Imap, S, K, I, L2b, FnName) ->
+% -spec xav_a64_catch_step(list(), list(), list(), list(), integer(), integer(), integer(), integer(), xai_str_int_map(), string()) -> {boolean(), list(), string(), list()}.
+xav_a64_catch_step(Ins, St, Nst, Imap, S, Lim, K, I, L2b, FnName) ->
     Op = al_car(Ins),
     H = al_at(St, 26),
     case ((Op =:= bl) orelse (Op =:= blr)) of
@@ -4339,8 +4440,10 @@ xav_a64_catch_step(Ins, St, Nst, Imap, S, K, I, L2b, FnName) ->
         {values, Ok, Nst, Err, Edges};
         false -> case (not al_truthy(xav_a64_top_store_p(Ins, St))) of
             true -> {values, true, Nst, "", nil};
-            false -> case ((K >= 0) andalso (I =:= al_wrap((K + 5)))) of
-                true -> Lk = xav_lbl_key(al_nth(2, al_at(Imap, al_wrap((K + 3))))),
+            false -> case ((K >= 0) andalso
+                (((I =:= al_wrap((K + 5))) andalso al_truthy(xav_a64_catch_enter_at_p(Imap, S, Lim, K))) orelse
+                    ((I =:= al_wrap((K + 4))) andalso al_truthy(xav_a64_catch_enter_5_at_p(Imap, S, Lim, K))))) of
+                true -> Lk = xav_lbl_key(al_nth(2, al_at(Imap, al_wrap((I - 2))))),
                 R = xav_i1(Ins),
                 case (not maps:is_key(Lk, L2b)) of
                     true -> {values, nil, Nst, (FnName ++ "@" ++ al_str(I) ++ ": catch handler label is not a local block"), nil};
@@ -4441,7 +4544,7 @@ xav_a64_step_blk_body(Imap, S, I, Lim, St, FnEntries, LocalLbls, L2b, StrictP, F
     false -> xav_a64_fuel_tick_err(Imap, S, I, St, FnName)
 end, Acc, nil};
                 false ->
-                    {values, Okc, Nst2, Errc, Edges} = xav_a64_catch_step(Ins, St, Nst, Imap, S, K, I, L2b, FnName),
+                    {values, Okc, Nst2, Errc, Edges} = xav_a64_catch_step(Ins, St, Nst, Imap, S, Lim, K, I, L2b, FnName),
                     Acc1 = case (Edges =:= nil orelse Edges =:= []) of
                         true -> Acc;
                         false -> (Edges ++ Acc)
