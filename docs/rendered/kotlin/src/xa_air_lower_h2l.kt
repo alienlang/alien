@@ -1289,6 +1289,22 @@ fun xaAirH2lInstKind(op: Any?, args: Any?, facts: Any?, kindMap: Any?, dataMap: 
                     rtn == "rt_b_f64_vec_mask_filter") -> {
                     return "u8-vec"
                 }
+                (rtn == "rt_ext_bytes_from_str" ||
+                    rtn == "rt_ext_bytes_slice" ||
+                    rtn == "rt_ffi_ext_bytes_wrap") -> {
+                    return "ext-bytes"
+                }
+                rtn == "rt_ext_bytes_to_str" -> {
+                    return "string"
+                }
+                (rtn == "rt_ext_bytes_len" ||
+                    rtn == "rt_ext_bytes_u8_at" ||
+                    rtn == "rt_ext_bytes_u16_at" ||
+                    rtn == "rt_ext_bytes_u32_at" ||
+                    rtn == "rt_ext_bytes_crc32c" ||
+                    rtn == "rt_ext_bytes_cmp_str_range") -> {
+                    return "fix"
+                }
                 rtn == "rt_b_future" -> {
                     return "future"
                 }
@@ -1380,6 +1396,9 @@ fun xaAirH2lKindSpec(k: Any?): Any? {
         }
         k == "f64-vec" -> {
             return Pair("subtags", listOf(56L))
+        }
+        k == "ext-bytes" -> {
+            return Pair("subtags", listOf(64L))
         }
         k == "pid" -> {
             return Pair("subtags", listOf(72L))

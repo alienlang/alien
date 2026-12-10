@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3110,6 +3110,108 @@ pub fn xa_o2_cse_rw_cont(val: Val, kstk: Val, rhs: Val, repl: Val, watched: Val)
     }
 }
 
+/// Collect RHS expressions of binding list `bnds` (each `(var rhs)` or `((var : T) rhs)`), prepending onto `acc`.
+// local
+fn xa_o2_cse_bnd_rhses(bnds: Val, acc: Val) -> Val {
+    if bnds.is_none() {
+        acc
+    } else {
+        let b = head(bnds);
+        xa_o2_cse_bnd_rhses(tail(bnds), (if (pairp(b) && pairp(tail(b))) { cons(nth(1, b), acc) } else { acc }))
+    }
+}
+
+/// Collect RHS expressions of parallel-`let` sibling bindings evaluated strictly after index `idx`.
+// local
+fn xa_o2_cse_later_rhses(allb: Val, idx: Val, cur: Val, acc: Val) -> Val {
+    if allb.is_none() {
+        reverse(acc)
+    } else {
+        let b = head(allb);
+        xa_o2_cse_later_rhses(tail(allb), idx, al_wrap((cur + 1)), (if ((cur > idx) && pairp(b) && pairp(tail(b))) { cons(nth(1, b), acc) } else { acc }))
+    }
+}
+
+/// Collect expression lists from `cond` clauses onto `acc` without treating clause heads as call symbols.
+// local
+fn xa_o2_cse_cond_exprs(clauses: Val, acc: Val) -> Val {
+    if clauses.is_none() {
+        acc
+    } else {
+        let cl = head(clauses);
+        xa_o2_cse_cond_exprs(tail(clauses), (if pairp(cl) { xa_rev_prepend(cl, acc) } else { acc }))
+    }
+}
+
+/// Collect body expressions from `case` clauses onto `acc` without treating datum lists as calls.
+// local
+fn xa_o2_cse_case_exprs(clauses: Val, acc: Val) -> Val {
+    if clauses.is_none() {
+        acc
+    } else {
+        let cl = head(clauses);
+        xa_o2_cse_case_exprs(tail(clauses), (if (pairp(cl) && pairp(tail(cl))) { xa_rev_prepend(tail(cl), acc) } else { acc }))
+    }
+}
+
+/// Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
+/// could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
+// local
+fn xa_o2_cse_scope_has_ffi_p(stk: Val, funs: Val, ctxinfo: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if pairp(x).is_none() {
+            xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+        } else if (symbolp(head(x)) &&
+            ((head(x).to_string() == "quote") || (head(x).to_string() == "__xa_vec_lit"))) {
+            xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+        } else if symbolp(head(x)) {
+            let hn = head(x).to_string();
+            let cap = xa_op_required_cap(hn);
+            let frec = xa_sb_get_val(hn, funs);
+            if ((hn == "let") || (hn == "let*")) {
+                let bnds = (if pairp(tail(x)) { nth(1, x) } else { None });
+                let body = (if pairp(tail(x)) { tail(tail(x)) } else { None });
+                xa_o2_cse_scope_has_ffi_p(xa_o2_cse_bnd_rhses(bnds, xa_rev_prepend(body, rem)), funs, ctxinfo)
+            } else if (hn == "mv-let") {
+                let rhs = (if (pairp(tail(x)) && pairp(tail(tail(x)))) { nth(2, x) } else { None });
+                let body = (if (pairp(tail(x)) && pairp(tail(tail(x)))) { tail(tail(tail(x))) } else { None });
+                xa_o2_cse_scope_has_ffi_p(cons(rhs, xa_rev_prepend(body, rem)), funs, ctxinfo)
+            } else if (hn == "cond") {
+                xa_o2_cse_scope_has_ffi_p(xa_o2_cse_cond_exprs(tail(x), rem), funs, ctxinfo)
+            } else if (hn == "case") {
+                let scr = (if pairp(tail(x)) { nth(1, x) } else { None });
+                let cls = (if pairp(tail(x)) { tail(tail(x)) } else { None });
+                xa_o2_cse_scope_has_ffi_p(cons(scr, xa_o2_cse_case_exprs(cls, rem)), funs, ctxinfo)
+            } else if ((hn == "lambda") || (hn == "fn")) {
+                xa_o2_cse_scope_has_ffi_p(rem, funs, ctxinfo)
+            } else if (hn == "set!") {
+                let val = (if (pairp(tail(x)) && pairp(tail(tail(x)))) { nth(2, x) } else { None });
+                xa_o2_cse_scope_has_ffi_p(cons(val, rem), funs, ctxinfo)
+            } else if ((hn == "funcall") || (hn == "apply")) {
+                true
+            } else if ((cap == "ffi") || (cap == "io+ffi")) {
+                true
+            } else if ((!frec.is_none()) &&
+                (xa_o2_funs_pure_raw_p(hn, funs, xa_nth_safe(6, ctxinfo), xa_nth_safe(7, ctxinfo), nth(2, ctxinfo))).is_none()) {
+                true
+            } else if (frec.is_none() &&
+                xa_o2_special_head_p(hn).is_none() &&
+                xa_o2_noncall_head_p(hn).is_none() &&
+                xa_builtin_info(hn).is_none()) {
+                true
+            } else {
+                xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(tail(x), rem), funs, ctxinfo)
+            }
+        } else {
+            xa_o2_cse_scope_has_ffi_p(xa_rev_prepend(x, rem), funs, ctxinfo)
+        }
+    }
+}
+
 /// Attempts dominating CSE for one `let`/`let*` binding: checks eligibility, verifies recurrence, and
 /// rewrites the scope.
 pub fn xa_o2_try_cse_in(vname: Val, rhs: Val, scope: Val, allb: Val, idx: Val, isstar: Val, oshad: Val, rtenv: Val, mset: Val, globs: Val, ctxinfo: Val) -> Val {
@@ -3134,6 +3236,17 @@ pub fn xa_o2_try_cse_in(vname: Val, rhs: Val, scope: Val, allb: Val, idx: Val, i
             } else {
                 let watched = tail(ai);
                 if (isstar.is_none() && al_truthy(&(xa_o2_cse_other_binds_p(watched, allb, idx, 0)))) {
+                    None
+                } else if ((!ctxinfo.is_none()) &&
+                    (!(xa_sb_get_val(opname, nth(1, ctxinfo))).is_none()) &&
+                    al_truthy(&({
+                        let chk = if isstar.is_none() {
+                            xa_append_fast(xa_o2_cse_later_rhses(allb, idx, 0, None), scope)
+                        } else {
+                            scope
+                        };
+                        xa_o2_cse_scope_has_ffi_p(chk, nth(1, ctxinfo), ctxinfo)
+                    }))) {
                     None
                 } else if al_truthy(&(xa_o2_cse_occurs_loop(xa_push_exprs_with(None, None, scope), rhs, watched))) {
                     xa_o2_cse_rw_list(scope, None, None, rhs, string_to_symbol(vname), watched)

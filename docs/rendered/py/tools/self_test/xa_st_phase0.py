@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 130 fns, 0 structs | 18 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1396,6 +1396,164 @@ def xat_ms_check_all(root, want, srcs):
         else:
             return (rel + " (" + tail(head(srcs)) + "): " + d)
 
+# Extract the substring of `txt` for `(routine "<rname>" ...` up to the next `(routine "` or EOF.
+# local
+def xat_r2_routine_slice(txt, rname):
+    needle = ("(routine \"" + (rname + "\""))
+    s = string_find(txt, needle, 0)
+    if (s < 0):
+        return ""
+    else:
+        e = string_find(txt, "(routine \"", al_wrap((s + al_len(needle))))
+        if (e < 0):
+            return al_sub(txt, s, al_len(txt))
+        else:
+            return al_sub(txt, s, e)
+
+# Parse a non-negative decimal integer starting at index `i` in `s`, returning `(val . next-i)` or `nil`.
+# local
+def xat_r2_parse_nat(s, i, acc, any):
+    if (i >= al_len(s)):
+        if al_truthy(any):
+            return cons(acc, i)
+        else:
+            return None
+    else:
+        c = al_at(s, i)
+        if ((c >= 48) and (c <= 57)):
+            return xat_r2_parse_nat(s, al_wrap((i + 1)), al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))), True)
+        elif al_truthy(any):
+            return cons(acc, i)
+        else:
+            return None
+
+# Scan all `(+ tc <N>)` raw offsets in `txt` and fail if any 8-byte access overlaps TC+73728..73759.
+# local
+def xat_r2_scan_raw_tc_offs(rel, txt, pos):
+    hit = string_find(txt, "(+ tc ", pos)
+    if (hit < 0):
+        return None
+    else:
+        p0 = al_wrap((hit + 6))
+        pr = xat_r2_parse_nat(txt, p0, 0, None)
+        if ((not (pr is None)) and (head(pr) >= 73721) and (head(pr) <= 73759)):
+            return (rel + ": raw (+ tc " + (str(head(pr)) + ") overlaps TC+73728..73759 (ext-bytes slots)"))
+        else:
+            return xat_r2_scan_raw_tc_offs(rel, txt, p0)
+
+# Check one file for stale pre-R2 bitmasks and (optionally) forbidden raw `(+ tc N)` overlaps.
+# local
+# !caps: !fs-ro
+def xat_r2_kind64_check_file(root, rel, chk_tc):
+    p = xat_path_join(root, rel)
+    txt = (read_file(p) if al_truthy(xat_stat_exists(p)) else "")
+    if al_num_eq(al_len(txt), 0):
+        return None
+    elif al_truthy(xat_contains(txt, "38305832")):
+        return (rel + ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)")
+    elif al_truthy(xat_contains(txt, "577282104")):
+        return (rel + ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)")
+    elif al_truthy(xat_contains(txt, "577282106")):
+        return (rel + ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)")
+    elif al_truthy(chk_tc):
+        return xat_r2_scan_raw_tc_offs(rel, txt, 0)
+    else:
+        return None
+
+# Verify each `(rel rname token)` entry contains `token` inside that specific routine's body.
+# local
+# !caps: !fs-ro
+def xat_r2_check_routines(root, specs):
+    if (specs is None):
+        return None
+    else:
+        sp = head(specs)
+        rel = nth(0, sp)
+        rname = nth(1, sp)
+        tok = nth(2, sp)
+        p = xat_path_join(root, rel)
+        txt = (read_file(p) if al_truthy(xat_stat_exists(p)) else "")
+        if al_num_eq(al_len(txt), 0):
+            return xat_r2_check_routines(root, tail(specs))
+        else:
+            body = xat_r2_routine_slice(txt, rname)
+            if al_num_eq(al_len(body), 0):
+                return (rel + ": missing expected R2 scanner routine " + rname)
+            elif (not al_truthy(xat_contains(body, tok))):
+                return (rel + ": routine " + (rname + (" missing kind-64 marker " + tok)))
+            else:
+                return xat_r2_check_routines(root, tail(specs))
+
+# Scan the R2 kind-64 inventory files and return the first violation, or nil.
+# local
+# !caps: !fs-ro
+def xat_r2_kind64_loop(root, files, chk_tc):
+    if (files is None):
+        return None
+    else:
+        e = xat_r2_kind64_check_file(root, head(files), chk_tc)
+        if (e is None):
+            return xat_r2_kind64_loop(root, tail(files), chk_tc)
+        else:
+            return e
+
+# Verify TC+73728..73759 named slots exist in src/xa_air.aln and no other TC slot or raw (+ tc N) overlaps them.
+# local
+# !caps: !fs-ro
+def xat_r2_tc_overlap_check(root):
+    air_p = xat_path_join(root, "src/xa_air.aln")
+    air_s = (read_file(air_p) if al_truthy(xat_stat_exists(air_p)) else "")
+    if al_num_eq(al_len(air_s), 0):
+        return None
+    elif (not (al_truthy(xat_contains(air_s, "\"ext-bytes-owner-id\"")) and
+        al_truthy(xat_contains(air_s, "(73728 nil)")) and
+        al_truthy(xat_contains(air_s, "\"ext-bytes-tab-ptr\"")) and
+        al_truthy(xat_contains(air_s, "(73736 nil)")) and
+        al_truthy(xat_contains(air_s, "\"ext-bytes-tab-cap\"")) and
+        al_truthy(xat_contains(air_s, "(73744 nil)")) and
+        al_truthy(xat_contains(air_s, "\"ext-bytes-live-cnt\"")) and
+        al_truthy(xat_contains(air_s, "(73752 nil)")))):
+        return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions"
+    else:
+        return xat_r2_kind64_loop(root, [
+            "src/xa_acr_runtime_core.aln",
+            "src/xa_acr_runtime.aln",
+            "src/xa_acr_par.aln",
+            "src/xa_air_rt_core.aln",
+            "src/xa_air_rt_w1_sys_gc.aln",
+            "src/xa_air_rt_w1_sys_gc_b.aln",
+            "src/xa_air_rt_w2_par.aln",
+            "src/xa_air_rt_w2_par_lock.aln",
+            "src/xa_air_rt_w2_par_pool.aln",
+            "src/xa_air_rt_w2_par_tcp.aln",
+            "src/xa_air_rt_w2_sb.aln",
+            "src/xa_air_rt_w2_sb_iso.aln",
+            "src/xa_air_rt_w1_data_hamt_a.aln",
+            "src/xa_air_rt_w1_data_poly.aln"
+        ], True)
+
+# Combined Phase 0 R2 lint returning nil on success or an error message.
+# !caps: !fs-ro
+def xat_phase0_r2_lint(root):
+    rerr = xat_r2_check_routines(root, [
+        ["src/xa_air_rt_core.aln", "rt_gc_scan_obj", "38306088"],
+        ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_2gen", "(== sub 64)"],
+        ["src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_evac_slots", "(== sub 64)"],
+        ["src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_remset_ptr_obj_p", "(== sub 64)"],
+        ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_minor", "(== sub 64)"],
+        ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_freeze_copy_nolock", "577282362"],
+        ["src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_fwd_obj", "38306088"],
+        ["src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_fields", "(== sub 64)"],
+        ["src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_reloc_range", "(== sub 64)"],
+        ["src/xa_air_rt_w2_sb_iso.aln", "rt_w2s_jev_rec", "(== sub 64)"],
+        ["src/xa_air_rt_w2_sb.aln", "rt_w2s_iso_enc_val", "(== sub 64)"],
+        ["src/xa_air_rt_w1_data_siv.aln", "rt_ext_bytes_prescan_no_host_chk", "(== sub 64)"]
+    ])
+    if (rerr is None):
+        return xat_r2_tc_overlap_check(root)
+    else:
+        return rerr
+
 # Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
 # xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
 # !caps: !fs-ro
@@ -1965,6 +2123,24 @@ def xat_run_phase0(cfg):
                             al_truthy(t18_err))
                         else xat_phase0_size_lint(root)
                     )
+                    r2_err = (
+                        None
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
+                            al_truthy(t11_sc) or
+                            al_truthy(sl_sc) or
+                            al_truthy(obj_err) or
+                            al_truthy(embed_err) or
+                            al_truthy(rg_err) or
+                            al_truthy(ml_err) or
+                            al_truthy(t18_err) or
+                            al_truthy(size_err))
+                        else xat_phase0_r2_lint(root)
+                    )
                     sl_ms = xat_ms_since(t_sl)
                     ip = (
                         None
@@ -1981,7 +2157,8 @@ def xat_run_phase0(cfg):
                             al_truthy(rg_err) or
                             al_truthy(ml_err) or
                             al_truthy(t18_err) or
-                            al_truthy(size_err))
+                            al_truthy(size_err) or
+                            al_truthy(r2_err))
                         else xat_phase0_init_prefix(comp)
                     )
                     ms = xat_ms_since(t0)
@@ -2013,6 +2190,8 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 Wave-T18 Stage-0 source guard: " + t18_err)
                     elif al_truthy(size_err):
                         return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + size_err)
+                    elif al_truthy(r2_err):
+                        return ("Phase 0 R2 kind-64 / TC-offset lint: " + r2_err)
                     elif stringp(ip):
                         return ("Phase 0 init-prefix budget (docs/internals.md): " + ip)
                     elif (fcnt < 8):

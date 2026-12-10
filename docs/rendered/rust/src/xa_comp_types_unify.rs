@@ -2247,7 +2247,22 @@ pub fn xa_gtyp_eff_opaque_atom_ok_p(s: Val) -> Val {
     al_or(
         xa_sym_lit_p(s),
         || al_or(
-            xa_str_in(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+            xa_str_in(
+                s,
+                "i64",
+                "f64",
+                "f32",
+                "i32",
+                "u8",
+                "bool",
+                "str",
+                "sym",
+                "nil",
+                "slice",
+                "strbuf",
+                "ext-bytes",
+                "pid"
+            ),
             || al_or(
                 xa_str_in(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
                 || xa_str_in(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")

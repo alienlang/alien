@@ -722,6 +722,8 @@ func xaGtypPredKindMustP(_ bn: Any?, _ k: Any?) -> Any? {
         return k == "slice"
     } else if bn == "strbufp" {
         return k == "strbuf"
+    } else if bn == "ext-bytes-p" {
+        return k == "ext-bytes"
     } else if bn == "pidp" {
         return k == "pid"
     } else if bn == "pairp" {
@@ -1084,6 +1086,7 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
                 (bn == "symbolp" && inner == "sym") ||
                 (bn == "slicep" && inner == "slice") ||
                 (bn == "strbufp" && inner == "strbuf") ||
+                (bn == "ext-bytes-p" && inner == "ext-bytes") ||
                 (bn == "pidp" && (inner == "pid" || (pairp(inner) && inner.0 == "g" && nth(1, inner) == "pid"))) ||
                 xaGtypVnPredMatchP(bn, inner) != nil ||
                 (bn == "i64-vecp" && inner == "i64-vec") ||
@@ -1170,6 +1173,12 @@ func xaGtypNarrowPredType(_ bn: Any?, _ cur: Any?, _ truth: Any?, _ st0: Any?) -
     } else if bn == "strbufp" {
         if xaGtypNarrowScalarOkP(inner, "strbuf") != nil {
             return (true, "strbuf")
+        } else {
+            return (true, "__err__")
+        }
+    } else if bn == "ext-bytes-p" {
+        if xaGtypNarrowScalarOkP(inner, "ext-bytes") != nil {
+            return (true, "ext-bytes")
         } else {
             return (true, "__err__")
         }
@@ -2454,7 +2463,21 @@ func xaGtypPackedVecStrP(_ t0: Any?) -> Any? {
 func xaGtypScalarStrP(_ t0: Any?) -> Any? {
     return (stringp(t0) &&
         (xaSymLitP(t0) != nil ||
-            xaStrIn(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil") != nil))
+            xaStrIn(
+                t0,
+                "i64",
+                "f64",
+                "bool",
+                "str",
+                "sym",
+                "slice",
+                "strbuf",
+                "ext-bytes",
+                "pid",
+                "fn",
+                "future",
+                "nil"
+            ) != nil))
 }
 
 /// Length of a literal list argument (`(list e ...)`, `'(e ...)`, `nil`) written at a call site, or `nil`
@@ -2569,7 +2592,7 @@ func xaGtypNolenKnownP(_ t0: Any?) -> Any? {
     if (pairp(t0) && t0.0 == "?") {
         return xaGtypNolenKnownP(nth(1, t0))
     } else if stringp(t0) {
-        return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future")
+        return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "ext-bytes", "pid", "fn", "future")
     } else if (pairp(t0) && t0.0 == "fn") {
         return true
     } else if (pairp(t0) && (t0.0 == "g" || t0.0 == "m")) {
@@ -2586,7 +2609,7 @@ func xaGtypNolenKnownP(_ t0: Any?) -> Any? {
 /// vectors stay legal.
 func xaGtypNoidxKnownP(_ t0: Any?) -> Any? {
     if stringp(t0) {
-        return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future", "map")
+        return xaStrIn(t0, "i64", "f64", "bool", "sym", "strbuf", "ext-bytes", "pid", "fn", "future", "map")
     } else if (pairp(t0) && t0.0 == "fn") {
         return true
     } else if (pairp(t0) && (t0.0 == "g" || t0.0 == "m")) {

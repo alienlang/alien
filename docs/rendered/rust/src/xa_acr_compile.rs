@@ -3204,7 +3204,10 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let exps = (if pairp(ffi) { tail(ffi) } else { None });
             let cbs = xa_ffi_collect_callbacks(cmod0b);
             let has_ffi = ((!exps.is_none()) || ((!exts.is_none()) || (!cbs.is_none())));
-            let extra_roots = xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls));
+            let extra_roots = xa_append_fast(
+                (if al_truthy(&(lib_p)) { xa_ffi_eb_rt_roots() } else { None }),
+                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+            );
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
             let rt_mod = head(rt_pr);
             let rt_lbl_map = xa_acr_lib_rt_lbls(lib_p, merged_lbls, tail(rt_pr));
@@ -3277,7 +3280,7 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let ncode = xa_norm_insts(code_all);
             let ndata = xa_norm_insts(xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata)));
             let watch = xa_obj_str_set_loop(
-                (if al_truthy(&(lib_p)) { xa_ffi_lifecycle_names(pfx) } else { vec!["main"] }),
+                (if al_truthy(&(lib_p)) { xa_ffi_lifecycle_names_for_tgt(pfx, td1) } else { vec!["main"] }),
                 xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new())
             );
             let _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, HashMap::new()));
@@ -3293,7 +3296,7 @@ pub fn xa_acr_compile_x64_obj_td_fpc(forms: Val, td: Val, o2_p: Val, preempt_p: 
             let _xchk = xa_obj_check_exts(ext_syms, xa_obj_str_set_loop(acr_exts, xa_obj_allowed_exts_td(exts, td1)));
             let exp_csyms = xa_obj_export_c_syms(exps, None);
             let gdefs = if al_truthy(&(lib_p)) {
-                xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms)
+                xa_append_fast(xa_ffi_lifecycle_names_for_tgt(pfx, td1), exp_csyms)
             } else {
                 cons("main", exp_csyms)
             };

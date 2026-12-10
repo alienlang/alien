@@ -1361,6 +1361,8 @@ func xaAirKindInfoLo(name any) any {
 		return []any{40, 5, -5, 3, nil}
 	} else if alEqual(name, "closure") {
 		return []any{32, 4, -4, -1, true}
+	} else if alEqual(name, "ext-bytes") {
+		return []any{64, 5, -5, 35, nil}
 	} else if alEqual(name, "f32-vec") {
 		return []any{88, 5, -5, -1, true}
 	} else if alEqual(name, "f64") {
@@ -1452,6 +1454,14 @@ func xaAirTcSlotInfoLo(name any) any {
 		return []any{200, nil}
 	} else if alEqual(name, "extra-args") {
 		return []any{512, true}
+	} else if alEqual(name, "ext-bytes-live-cnt") {
+		return []any{73752, nil}
+	} else if alEqual(name, "ext-bytes-owner-id") {
+		return []any{73728, nil}
+	} else if alEqual(name, "ext-bytes-tab-cap") {
+		return []any{73744, nil}
+	} else if alEqual(name, "ext-bytes-tab-ptr") {
+		return []any{73736, nil}
 	} else if alEqual(name, "ffi-cleanup-top") {
 		return []any{70064, nil}
 	} else if alEqual(name, "ffi-depth") {

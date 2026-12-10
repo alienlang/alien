@@ -4595,6 +4595,15 @@ function xaAirRtW2pPoolPart15(): unknown {
         [sym("!="), [sym("and"), [sym("val->i64"), sym("fn")], 7n], 4n],
         [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [null]]]
       ],
+      [
+        sym("impl"),
+        [sym("wasm32"), [sym("progn")]],
+        [
+          sym("portable"),
+          [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+          [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]]
+        ]
+      ],
       [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7n], [sym("ret"), [null]]],
       [
         sym("let"),
@@ -4924,6 +4933,15 @@ function xaAirRtW2pPoolPart16(): unknown {
             ]
           ],
           [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [null]]]
+        ],
+        [
+          sym("impl"),
+          [sym("wasm32"), [sym("progn")]],
+          [
+            sym("portable"),
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wv")]
+          ]
         ],
         [
           sym("let"),
@@ -6182,6 +6200,17 @@ function xaAirRtW2pPfoldForm(): unknown {
           ],
           [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [null]]]
         ],
+        [
+          sym("impl"),
+          [sym("wasm32"), [sym("progn")]],
+          [
+            sym("portable"),
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("map_fn")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("combine")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("init")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]]
+          ]
+        ],
         [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7n], [sym("ret"), sym("init")]]
       ],
       [
@@ -6744,6 +6773,11 @@ function xaAirRtW2pParRunForm(): unknown {
                   ]
                 ],
                 [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [null]]]
+              ],
+              [
+                sym("impl"),
+                [sym("wasm32"), [sym("progn")]],
+                [sym("portable"), [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wt")]]
               ]
             ],
             [
@@ -6887,6 +6921,7 @@ function xaAirRtW2pPoolPart17(): unknown {
         ],
         [
           sym("portable"),
+          [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("thunk")]],
           [
             sym("if"),
             [

@@ -550,6 +550,7 @@ xa_typ_never_nil_p(Tp) ->
                         "sym",
                         "slice",
                         "strbuf",
+                        "ext-bytes",
                         "pid",
                         "vec",
                         "pvec",
@@ -2017,63 +2018,120 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
         true -> 0;
         false ->
             case al_at(Hn, 0) of
-                102 -> case (((Hn =:= "fx-") andalso ((Argc =:= 1) orelse (Argc =:= 2))) orelse
-                    ((Argc =:= 2) andalso
-                        al_truthy(xa_str_in(
-                            Hn,
-                            "fx+",
-                            "fx*",
-                            "fx/",
-                            "fxmod",
-                            "fx<",
-                            "fx>",
-                            "fx<=",
-                            "fx>=",
-                            "fx=",
-                            "fxand",
-                            "fxor",
-                            "fxxor",
-                            "fxshl",
-                            "fxshr",
-                            "fxmulhi"
-                        )))) of
+                101 -> case ((Argc =:= 1) andalso (Hn =:= "ext-bytes-from-str")) of
+                    true -> "str";
+                    false -> case ((Argc =:= 1) andalso (Hn =:= "ext-bytes-len")) of
+                        true -> "ext-bytes";
+                        false -> case ((Argc =:= 2) andalso
+                            al_truthy(xa_str_in(
+                                Hn,
+                                "ext-bytes-u8-at",
+                                "ext-bytes-u16-at",
+                                "ext-bytes-u32-at",
+                                "ext-bytes-i64-at",
+                                "ext-bytes-u64-at"
+                            ))) of
+                            true -> case (Idx =:= 0) of
+                                true -> "ext-bytes";
+                                false -> 1
+                            end;
+                            false -> case ((Argc =:= 2) andalso (Hn =:= "ext-bytes-eq")) of
+                                true -> "ext-bytes";
+                                false -> case ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "ext-bytes-slice", "ext-bytes-to-str"))) of
+                                    true -> case (Idx =:= 0) of
+                                        true -> "ext-bytes";
+                                        false -> 1
+                                    end;
+                                    false -> case ((Argc =:= 3) andalso (Hn =:= "ext-bytes-eq-str-at")) of
+                                        true -> case (Idx =:= 0) of
+                                            true -> "ext-bytes";
+                                            false -> case (Idx =:= 1) of
+                                                true -> 1;
+                                                false -> "str"
+                                            end
+                                        end;
+                                        false -> case ((Argc =:= 4) andalso (Hn =:= "ext-bytes-crc32c")) of
+                                            true -> case (Idx =:= 1) of
+                                                true -> "ext-bytes";
+                                                false -> 1
+                                            end;
+                                            false -> case ((Argc =:= 4) andalso (Hn =:= "ext-bytes-cmp-str-range")) of
+                                                true -> case (Idx =:= 0) of
+                                                    true -> "ext-bytes";
+                                                    false -> case (Idx =:= 3) of
+                                                        true -> "str";
+                                                        false -> 1
+                                                    end
+                                                end;
+                                                false -> 0
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end;
+                102 -> case ((Argc =:= 1) andalso (Hn =:= "ffi-ext-bytes-wrap")) of
                     true -> 1;
-                    false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64sqrt", "f64->int", "f64->str", "f64->bits"))) orelse
+                    false -> case (((Hn =:= "fx-") andalso ((Argc =:= 1) orelse (Argc =:= 2))) orelse
                         ((Argc =:= 2) andalso
-                            al_truthy(xa_str_in(Hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=")))) of
-                        true -> "f64";
-                        false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64-vec-len", "f64-vec-sum"))) orelse
-                            ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul")))) of
-                            true -> "f64-vec";
-                            false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-scale")) of
-                                true -> case (Idx =:= 0) of
-                                    true -> "f64-vec";
-                                    false -> "f64"
-                                end;
-                                false -> case ((Argc =:= 3) andalso (Hn =:= "f64-vec-set")) of
+                            al_truthy(xa_str_in(
+                                Hn,
+                                "fx+",
+                                "fx*",
+                                "fx/",
+                                "fxmod",
+                                "fx<",
+                                "fx>",
+                                "fx<=",
+                                "fx>=",
+                                "fx=",
+                                "fxand",
+                                "fxor",
+                                "fxxor",
+                                "fxshl",
+                                "fxshr",
+                                "fxmulhi"
+                            )))) of
+                        true -> 1;
+                        false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64sqrt", "f64->int", "f64->str", "f64->bits"))) orelse
+                            ((Argc =:= 2) andalso
+                                al_truthy(xa_str_in(Hn, "f64+", "f64-", "f64*", "f64/", "f64<", "f64>", "f64=")))) of
+                            true -> "f64";
+                            false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "f64-vec-len", "f64-vec-sum"))) orelse
+                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hn, "f64-vec-dot", "f64-vec-add", "f64-vec-mul")))) of
+                                true -> "f64-vec";
+                                false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-scale")) of
                                     true -> case (Idx =:= 0) of
                                         true -> "f64-vec";
-                                        false -> case (Idx =:= 1) of
-                                            true -> 1;
-                                            false -> 0
-                                        end
+                                        false -> "f64"
                                     end;
-                                    false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-ref")) of
+                                    false -> case ((Argc =:= 3) andalso (Hn =:= "f64-vec-set")) of
                                         true -> case (Idx =:= 0) of
                                             true -> "f64-vec";
-                                            false -> 1
-                                        end;
-                                        false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
-                                            true -> case (Idx =:= 0) of
+                                            false -> case (Idx =:= 1) of
                                                 true -> 1;
                                                 false -> 0
+                                            end
+                                        end;
+                                        false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-ref")) of
+                                            true -> case (Idx =:= 0) of
+                                                true -> "f64-vec";
+                                                false -> 1
                                             end;
-                                            false -> case ((Argc =:= 1) andalso (Hn =:= "force")) of
-                                                true -> "future";
-                                                false -> Ty = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
-                                                case (Ty =:= nil orelse Ty =:= []) of
-                                                    true -> 0;
-                                                    false -> Ty
+                                            false -> case ((Argc =:= 2) andalso (Hn =:= "f64-vec-make")) of
+                                                true -> case (Idx =:= 0) of
+                                                    true -> 1;
+                                                    false -> 0
+                                                end;
+                                                false -> case ((Argc =:= 1) andalso (Hn =:= "force")) of
+                                                    true -> "future";
+                                                    false -> Ty = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
+                                                    case (Ty =:= nil orelse Ty =:= []) of
+                                                        true -> 0;
+                                                        false -> Ty
+                                                    end
                                                 end
                                             end
                                         end

@@ -8068,6 +8068,16 @@ inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
         )
       ),
       sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("fn"))
+      ),
+      sexp(
+        al_sym("call-void"),
+        "rt_ext_bytes_prescan_no_host",
+        sexp(al_sym("val->i64"), al_sym("args"))
+      ),
+      sexp(
         al_sym("if"),
         sexp(
           al_sym("=="),

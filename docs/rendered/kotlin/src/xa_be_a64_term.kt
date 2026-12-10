@@ -514,6 +514,9 @@ fun xaBeA64RetguardCode(attrs: Any?): Any? {
             k == "raw-i64-struct" -> {
                 return 21L
             }
+            k == "ext-bytes" -> {
+                return 22L
+            }
             else -> {
                 return null
             }

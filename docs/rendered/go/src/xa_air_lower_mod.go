@@ -300,6 +300,8 @@ func xaAirLCmodPrimGuardExpr(varSym any, pt any) any {
 		return []any{alSym("__xa_b_slicep"), varSym}
 	} else if alEqual(pt, "strbuf") {
 		return []any{alSym("__xa_b_strbufp"), varSym}
+	} else if alEqual(pt, "ext-bytes") {
+		return []any{alSym("__xa_b_ext-bytes-p"), varSym}
 	} else if alEqual(pt, "pid") {
 		return []any{alSym("__xa_b_pidp"), varSym}
 	} else if alEqual(pt, "future") {
@@ -703,6 +705,7 @@ func xaAirLCmodGuardReservedNames() XaAirLStrList {
 		"__xa_b_mapp",
 		"__xa_b_slicep",
 		"__xa_b_strbufp",
+		"__xa_b_ext-bytes-p",
 		"__xa_b_pidp",
 		"__xa_b_futurep",
 		"__xa_b_i64-vecp",

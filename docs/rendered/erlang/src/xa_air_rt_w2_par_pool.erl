@@ -3061,6 +3061,15 @@ xa_air_rt_w2p_pool_part_15() ->
                 ['!=', ['and', ['val->i64', fn], 7], 4],
                 [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]
             ],
+            [
+                impl,
+                [wasm32, [progn]],
+                [
+                    portable,
+                    ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', fn]],
+                    ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', xs]]
+                ]
+            ],
             ['if', ['==', ['val->i64', xs], 7], [ret, [nil]]],
             [
                 'let',
@@ -3296,6 +3305,15 @@ xa_air_rt_w2p_pool_part_16() ->
                         ['!=', ['and', [load, i64, ['i64->ptr', ['-', wv, 5]], 0], 248], 104]
                     ],
                     [progn, ['call-void', "rt_err_type"], [ret, [nil]]]
+                ],
+                [
+                    impl,
+                    [wasm32, [progn]],
+                    [
+                        portable,
+                        ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', fn]],
+                        ['call-void', "rt_ext_bytes_prescan_no_host", wv]
+                    ]
                 ],
                 [
                     'let',
@@ -4147,6 +4165,17 @@ xa_air_rt_w2p_pfold_form() ->
                     ['or', ['!=', ['and', ['val->i64', map_fn], 7], 4], ['!=', ['and', ['val->i64', combine], 7], 4]],
                     [progn, ['call-void', "rt_err_notfn"], [ret, [nil]]]
                 ],
+                [
+                    impl,
+                    [wasm32, [progn]],
+                    [
+                        portable,
+                        ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', map_fn]],
+                        ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', combine]],
+                        ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', init]],
+                        ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', xs]]
+                    ]
+                ],
                 ['if', ['==', ['val->i64', xs], 7], [ret, init]]
             ],
             [
@@ -4541,7 +4570,8 @@ xa_air_rt_w2p_par_run_form() ->
                                     ['!=', ['and', [load, i64, ['i64->ptr', ['-', wt, 5]], 0], 248], 104]
                                 ],
                                 [progn, ['call-void', "rt_err_type"], [ret, [nil]]]
-                            ]
+                            ],
+                            [impl, [wasm32, [progn]], [portable, ['call-void', "rt_ext_bytes_prescan_no_host", wt]]]
                         ],
                         [
                             xa_air_rt_w2p_concat(
@@ -4645,6 +4675,7 @@ xa_air_rt_w2p_pool_part_17() ->
                 ],
                 [
                     portable,
+                    ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', thunk]],
                     [
                         'if',
                         ['or', ['==', ['tc-load', sandbox], 2], ['!=', [call, "rt_w2p_in_jit_call_p"], 0]],

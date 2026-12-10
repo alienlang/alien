@@ -1701,7 +1701,11 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let rt_split = xa_rt_bss_split(xa_append_fast(rt_base, rt_pal), 0, 49);
     let rt_bss_labels = tail(tail(rt_split));
     let ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata));
-    let watch = xa_obj_str_set_loop((if al_truthy(&(lib_p)) { xa_ffi_lifecycle_names(lib_pfx) } else { vec!["main"] }), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new()));
+    let watch = xa_obj_str_set_loop(if al_truthy(&(lib_p)) {
+        xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc)
+    } else {
+        vec!["main"]
+    }, xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new()));
     let _dup = xa_obj_x64_sdefs_check_dup(rt_sdefs, watch, xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, HashMap::new())));
     let def_m = {
         let __th_1 = map_put(HashMap::new(), "xa_bss_base", true);
@@ -1719,7 +1723,7 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc));
     let exp_csyms = xa_obj_export_c_syms(exps, None);
     let gdefs = if al_truthy(&(lib_p)) {
-        xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+        xa_append_fast(xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc), exp_csyms)
     } else {
         cons("main", exp_csyms)
     };
@@ -1895,7 +1899,11 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         let rt_split = xa_rt_bss_split(xa_append_fast(xa_append_fast(rt_base, rt_pal), udata), 0, 49);
         let rt_bss_labels = tail(tail(rt_split));
         let ndata = xa_norm_insts(head(rt_split));
-        let watch = xa_obj_str_set_loop((if al_truthy(&(lib_p)) { xa_ffi_lifecycle_names(lib_pfx) } else { vec!["main"] }), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new()));
+        let watch = xa_obj_str_set_loop(if al_truthy(&(lib_p)) {
+            xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc)
+        } else {
+            vec!["main"]
+        }, xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), HashMap::new()));
         let _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, HashMap::new()));
         let def_m = {
             let __th_1 = map_put(HashMap::new(), "xa_bss_base", true);
@@ -1908,7 +1916,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         let _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc));
         let exp_csyms = xa_obj_export_c_syms(exps, None);
         let gdefs = if al_truthy(&(lib_p)) {
-            xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+            xa_append_fast(xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc), exp_csyms)
         } else {
             cons("main", exp_csyms)
         };
@@ -2276,7 +2284,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     let data_all = xa_append_fast(head(rt_split), udata);
     let exp_csyms = xa_obj_export_c_syms(exps, None);
     let gdefs = if al_truthy(&(lib_p)) {
-        xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+        xa_append_fast(xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc), exp_csyms)
     } else {
         cons("main", exp_csyms)
     };
@@ -2860,7 +2868,7 @@ pub fn xa_compile_air_obj_opts_ir_fpc(forms: Val, tgt_desc: Val, out_obj_path: V
     let _verify = (if al_truthy(&(check_p)) { xa_air_m4b_verify_user(nth(1, prep)) } else { true });
     let obj_bytes = xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, shk);
     if al_truthy(&(has_hdr)) {
-        write_file(hdr_path, xa_ffi_emit_header_ext(head(ffi), tail(ffi), pfx));
+        write_file(hdr_path, xa_ffi_emit_header_for_tgt(head(ffi), tail(ffi), pfx, td));
     }
     if al_truthy(&(has_mm)) {
         write_file(

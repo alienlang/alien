@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 122 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 130 fns, 0 structs | 18 effectful]
 // effects: sys-exec=3
 
 #include <any>
@@ -226,6 +226,12 @@ template <typename A, typename B> inline auto al_fx_sub(const A& a, const B& b) 
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) - static_cast<uint64_t>(static_cast<int64_t>(b)));
   } else { return AlVal(a) - AlVal(b); }
+}
+template <typename A, typename B> inline auto al_fx_mul(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) * static_cast<uint64_t>(static_cast<int64_t>(b)));
+  } else { return AlVal(a) * AlVal(b); }
 }
 template <typename A, typename B> inline bool al_eq(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
@@ -2336,6 +2342,203 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Extract the substring of `txt` for `(routine "<rname>" ...` up to the next `(routine "` or EOF.
+// local
+[[nodiscard]] AlVal xat_r2_routine_slice(auto txt, auto rname) {
+  const auto needle = al_cat("(routine \"", al_cat(rname, "\""));
+  const auto s = al_string_find(txt, needle, int64_t{0});
+  if (s < int64_t{0}) {
+    return "";
+  } else {
+    const auto e = al_string_find(txt, "(routine \"", al_fx_add(s, al_len(needle)));
+    if (e < int64_t{0}) {
+      return al_sub(txt, s, al_len(txt));
+    } else {
+      return al_sub(txt, s, e);
+    }
+  }
+}
+
+/// Parse a non-negative decimal integer starting at index `i` in `s`, returning `(val . next-i)` or `nil`.
+// local
+[[nodiscard]] AlVal xat_r2_parse_nat(auto s, auto i, auto acc, auto any) {
+  if (i >= al_len(s)) {
+    if (al_truthy(any)) {
+      return al_cons(acc, i);
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto c = al_at(s, i);
+    if ((c >= int64_t{48}) && (c <= int64_t{57})) {
+      return xat_r2_parse_nat(
+        s,
+        al_fx_add(i, int64_t{1}),
+        al_fx_add(al_fx_mul(acc, int64_t{10}), al_fx_sub(c, int64_t{48})),
+        true
+      );
+    } else if (al_truthy(any)) {
+      return al_cons(acc, i);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Scan all `(+ tc <N>)` raw offsets in `txt` and fail if any 8-byte access overlaps TC+73728..73759.
+// local
+[[nodiscard]] AlVal xat_r2_scan_raw_tc_offs(auto rel, auto txt, auto pos) {
+  const auto hit = al_string_find(txt, "(+ tc ", pos);
+  if (hit < int64_t{0}) {
+    return nullptr;
+  } else {
+    const auto p0 = al_fx_add(hit, int64_t{6});
+    const auto pr = xat_r2_parse_nat(txt, p0, int64_t{0}, nullptr);
+    if ((!al_is_null(pr)) && (al_head(pr) >= int64_t{73721}) && (al_head(pr) <= int64_t{73759})) {
+      return al_cat(rel, ": raw (+ tc ", al_cat(al_str(al_head(pr)), ") overlaps TC+73728..73759 (ext-bytes slots)"));
+    } else {
+      return xat_r2_scan_raw_tc_offs(rel, txt, p0);
+    }
+  }
+}
+
+/// Check one file for stale pre-R2 bitmasks and (optionally) forbidden raw `(+ tc N)` overlaps.
+// local
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_r2_kind64_check_file(auto root, auto rel, auto chk_tc) {
+  const auto p = xat_path_join(root, rel);
+  const auto txt = al_if(al_truthy(xat_stat_exists(p)), [&]() { return al_read_file(p); }, [&]() { return ""; });
+  if (al_len(txt) == int64_t{0}) {
+    return nullptr;
+  } else if (al_truthy(xat_contains(txt, "38305832"))) {
+    return al_cat(rel, ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)");
+  } else if (al_truthy(xat_contains(txt, "577282104"))) {
+    return al_cat(rel, ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)");
+  } else if (al_truthy(xat_contains(txt, "577282106"))) {
+    return al_cat(rel, ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)");
+  } else if (al_truthy(chk_tc)) {
+    return xat_r2_scan_raw_tc_offs(rel, txt, int64_t{0});
+  } else {
+    return nullptr;
+  }
+}
+
+/// Verify each `(rel rname token)` entry contains `token` inside that specific routine's body.
+// local
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_r2_check_routines(auto root, auto specs) {
+  if (al_is_null(specs)) {
+    return nullptr;
+  } else {
+    const auto sp = al_head(specs);
+    const auto rel = al_nth(int64_t{0}, sp);
+    const auto rname = al_nth(int64_t{1}, sp);
+    const auto tok = al_nth(int64_t{2}, sp);
+    const auto p = xat_path_join(root, rel);
+    const auto txt = al_if(al_truthy(xat_stat_exists(p)), [&]() { return al_read_file(p); }, [&]() { return ""; });
+    if (al_len(txt) == int64_t{0}) {
+      return xat_r2_check_routines(root, al_tail(specs));
+    } else {
+      const auto body = xat_r2_routine_slice(txt, rname);
+      if (al_len(body) == int64_t{0}) {
+        return al_cat(rel, ": missing expected R2 scanner routine ", rname);
+      } else if (!(al_truthy(xat_contains(body, tok)))) {
+        return al_cat(rel, ": routine ", al_cat(rname, al_cat(" missing kind-64 marker ", tok)));
+      } else {
+        return xat_r2_check_routines(root, al_tail(specs));
+      }
+    }
+  }
+}
+
+/// Scan the R2 kind-64 inventory files and return the first violation, or nil.
+// local
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_r2_kind64_loop(auto root, auto files, auto chk_tc) {
+  if (al_is_null(files)) {
+    return nullptr;
+  } else {
+    const auto e = xat_r2_kind64_check_file(root, al_head(files), chk_tc);
+    if (al_is_null(e)) {
+      return xat_r2_kind64_loop(root, al_tail(files), chk_tc);
+    } else {
+      return e;
+    }
+  }
+}
+
+/// Verify TC+73728..73759 named slots exist in src/xa_air.aln and no other TC slot or raw (+ tc N) overlaps them.
+// local
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_r2_tc_overlap_check(auto root) {
+  const auto air_p = xat_path_join(root, "src/xa_air.aln");
+  const auto air_s = al_if(al_truthy(xat_stat_exists(air_p)), [&]() { return al_read_file(air_p); }, [&]() { return ""; });
+  if (al_len(air_s) == int64_t{0}) {
+    return nullptr;
+  } else if (!(al_truthy(xat_contains(air_s, "\"ext-bytes-owner-id\"")) &&
+    al_truthy(xat_contains(air_s, "(73728 nil)")) &&
+    al_truthy(xat_contains(air_s, "\"ext-bytes-tab-ptr\"")) &&
+    al_truthy(xat_contains(air_s, "(73736 nil)")) &&
+    al_truthy(xat_contains(air_s, "\"ext-bytes-tab-cap\"")) &&
+    al_truthy(xat_contains(air_s, "(73744 nil)")) &&
+    al_truthy(xat_contains(air_s, "\"ext-bytes-live-cnt\"")) &&
+    al_truthy(xat_contains(air_s, "(73752 nil)")))) {
+    return "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions";
+  } else {
+    return xat_r2_kind64_loop(
+      root,
+      al_list(
+        "src/xa_acr_runtime_core.aln",
+        "src/xa_acr_runtime.aln",
+        "src/xa_acr_par.aln",
+        "src/xa_air_rt_core.aln",
+        "src/xa_air_rt_w1_sys_gc.aln",
+        "src/xa_air_rt_w1_sys_gc_b.aln",
+        "src/xa_air_rt_w2_par.aln",
+        "src/xa_air_rt_w2_par_lock.aln",
+        "src/xa_air_rt_w2_par_pool.aln",
+        "src/xa_air_rt_w2_par_tcp.aln",
+        "src/xa_air_rt_w2_sb.aln",
+        "src/xa_air_rt_w2_sb_iso.aln",
+        "src/xa_air_rt_w1_data_hamt_a.aln",
+        "src/xa_air_rt_w1_data_poly.aln"
+      ),
+      true
+    );
+  }
+}
+
+/// Combined Phase 0 R2 lint returning nil on success or an error message.
+// effects: !fs-ro
+[[nodiscard]] AlVal xat_phase0_r2_lint(auto root) {
+  const auto rerr = xat_r2_check_routines(
+    root,
+    al_list(
+      al_list("src/xa_air_rt_core.aln", "rt_gc_scan_obj", "38306088"),
+      al_list("src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_2gen", "(== sub 64)"),
+      al_list("src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_evac_slots", "(== sub 64)"),
+      al_list("src/xa_air_rt_w1_sys_gc.aln", "rt_w1s_remset_ptr_obj_p", "(== sub 64)"),
+      al_list("src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_gc_scan_obj_minor", "(== sub 64)"),
+      al_list("src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_freeze_copy_nolock", "577282362"),
+      al_list("src/xa_air_rt_w1_sys_gc_b.aln", "rt_w1s_fwd_obj", "38306088"),
+      al_list("src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_fields", "(== sub 64)"),
+      al_list("src/xa_air_rt_w2_par_tcp.aln", "rt_w2p_xf_reloc_range", "(== sub 64)"),
+      al_list("src/xa_air_rt_w2_sb_iso.aln", "rt_w2s_jev_rec", "(== sub 64)"),
+      al_list("src/xa_air_rt_w2_sb.aln", "rt_w2s_iso_enc_val", "(== sub 64)"),
+      al_list(
+        "src/xa_air_rt_w1_data_siv.aln",
+        "rt_ext_bytes_prescan_no_host_chk",
+        "(== sub 64)"
+      )
+    )
+  );
+  if (al_is_null(rerr)) {
+    return xat_r2_tc_overlap_check(root);
+  } else {
+    return rerr;
+  }
+}
+
 /// Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
 /// xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
 // effects: !fs-ro
@@ -3257,6 +3460,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               return xat_phase0_size_lint(root);
             }
           }();
+          const auto r2_err = [&]() -> AlVal {
+            if (al_truthy(dups) ||
+              al_truthy(w12_sc) ||
+              al_truthy(t7_sc) ||
+              al_truthy(t9a_sc) ||
+              al_truthy(t9b_sc) ||
+              al_truthy(t9c_sc) ||
+              al_truthy(t11_sc) ||
+              al_truthy(sl_sc) ||
+              al_truthy(obj_err) ||
+              al_truthy(embed_err) ||
+              al_truthy(rg_err) ||
+              al_truthy(ml_err) ||
+              al_truthy(t18_err) ||
+              al_truthy(size_err)) {
+              return nullptr;
+            } else {
+              return xat_phase0_r2_lint(root);
+            }
+          }();
           const auto sl_ms = xat_ms_since(t_sl);
           const auto ip = [&]() -> AlVal {
             if (al_truthy(dups) ||
@@ -3272,7 +3495,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
               al_truthy(rg_err) ||
               al_truthy(ml_err) ||
               al_truthy(t18_err) ||
-              al_truthy(size_err)) {
+              al_truthy(size_err) ||
+              al_truthy(r2_err)) {
               return nullptr;
             } else {
               return xat_phase0_init_prefix(comp);
@@ -3307,6 +3531,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             return al_cat("Phase 0 Wave-T18 Stage-0 source guard: ", t18_err);
           } else if (al_truthy(size_err)) {
             return al_cat("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): ", size_err);
+          } else if (al_truthy(r2_err)) {
+            return al_cat("Phase 0 R2 kind-64 / TC-offset lint: ", r2_err);
           } else if (al_is_str(ip)) {
             return al_cat("Phase 0 init-prefix budget (docs/internals.md): ", ip);
           } else if (fcnt < int64_t{8}) {

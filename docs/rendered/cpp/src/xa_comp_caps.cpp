@@ -1553,6 +1553,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       "nil",
       "slice",
       "strbuf",
+      "ext-bytes",
       "pid"
     ),
     [&]() -> AlVal {

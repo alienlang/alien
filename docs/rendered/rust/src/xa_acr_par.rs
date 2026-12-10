@@ -932,6 +932,7 @@ fn xa_acr_par_future_abi() -> Val {
                 vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("thunk")], 7], 4],
                 vec![sym("progn"), vec![sym("call-void"), "rt_err_notfn"], vec![sym("ret"), vec![None]]]
             ],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("thunk")]],
             vec![
                 sym("if"),
                 vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
@@ -1369,6 +1370,8 @@ fn xa_acr_par_map_abi() -> Val {
                     ],
                     vec![sym("progn"), vec![sym("call-void"), "rt_err_type"], vec![sym("ret"), vec![None]]]
                 ],
+                vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("fn")]],
+                vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wv")],
                 vec![
                     sym("let"),
                     vec![
@@ -1687,6 +1690,8 @@ fn xa_acr_par_map_abi() -> Val {
                 vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("fn")], 7], 4],
                 vec![sym("progn"), vec![sym("call-void"), "rt_err_notfn"], vec![sym("ret"), vec![None]]]
             ],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("fn")]],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("xs")]],
             vec![sym("if"), vec![sym("=="), vec![sym("val->i64"), sym("xs")], 7], vec![sym("ret"), vec![None]]],
             vec![
                 sym("let"),
@@ -1875,6 +1880,10 @@ fn xa_acr_par_fold_abi() -> Val {
                 ],
                 vec![sym("progn"), vec![sym("call-void"), "rt_err_notfn"], vec![sym("ret"), vec![None]]]
             ],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("map_fn")]],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("combine")]],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("init")]],
+            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("xs")]],
             vec![sym("if"), vec![sym("=="), vec![sym("val->i64"), sym("xs")], 7], vec![sym("ret"), sym("init")]],
             vec![
                 sym("let"),
@@ -2839,6 +2848,7 @@ fn xa_acr_par_run_abi() -> Val {
                     ],
                     vec![sym("progn"), vec![sym("call-void"), "rt_err_type"], vec![sym("ret"), vec![None]]]
                 ],
+                vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wt")],
                 vec![
                     sym("let"),
                     vec![

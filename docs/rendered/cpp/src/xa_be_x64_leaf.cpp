@@ -3053,18 +3053,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     );
   } else if (al_truthy(tc_r15_p)) {
     return xa_append_fast(
-      al_list(
-        al_list(int64_t{0}, al_cat(pfx, "alien_abi_version")),
-        al_list(int64_t{4}, int64_t{0}, int64_t{1}),
-        al_list(int64_t{21}),
-        al_list(int64_t{0}, al_cat(pfx, "alien_lib_init")),
-        al_list(int64_t{7}, "rt_lib_init"),
-        al_list(int64_t{0}, al_cat(pfx, "alien_lib_thread_detach")),
-        al_list(int64_t{7}, "rt_lib_thread_detach"),
-        al_list(int64_t{0}, al_cat(pfx, "alien_lib_shutdown")),
-        al_list(int64_t{7}, "rt_lib_shutdown"),
-        al_list(int64_t{0}, al_cat(pfx, "alien_last_error")),
-        al_list(int64_t{7}, "rt_lib_last_error")
+      xa_append_fast(
+        xa_be_x64_emit_eb_lifecycle_wrappers(pfx),
+        al_list(
+          al_list(int64_t{0}, al_cat(pfx, "alien_abi_version")),
+          al_list(int64_t{4}, int64_t{0}, int64_t{1}),
+          al_list(int64_t{21}),
+          al_list(int64_t{0}, al_cat(pfx, "alien_lib_init")),
+          al_list(int64_t{7}, "rt_lib_init"),
+          al_list(int64_t{0}, al_cat(pfx, "alien_lib_thread_detach")),
+          al_list(int64_t{7}, "rt_lib_thread_detach"),
+          al_list(int64_t{0}, al_cat(pfx, "alien_lib_shutdown")),
+          al_list(int64_t{7}, "rt_lib_shutdown"),
+          al_list(int64_t{0}, al_cat(pfx, "alien_last_error")),
+          al_list(int64_t{7}, "rt_lib_last_error")
+        )
       ),
       xa_be_x64_emit_tc_r15_lib_helpers()
     );

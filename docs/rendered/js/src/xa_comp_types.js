@@ -576,6 +576,7 @@ function xaTypNeverNilP(tp) {
       "sym",
       "slice",
       "strbuf",
+      "ext-bytes",
       "pid",
       "vec",
       "pvec",
@@ -1809,9 +1810,65 @@ function xaTypBuiltinArgType(hn, argc, idx) {
     return 0n;
   } else {
     switch (al_at(hn, 0n)) {
+      case 101n:
+      {
+        if ((al_equal(argc, 1n) && al_equal(hn, "ext-bytes-from-str"))) {
+          return "str";
+        } else if ((al_equal(argc, 1n) && al_equal(hn, "ext-bytes-len"))) {
+          return "ext-bytes";
+        } else if ((al_equal(argc, 2n) &&
+          al_truthy(xaStrIn(
+            hn,
+            "ext-bytes-u8-at",
+            "ext-bytes-u16-at",
+            "ext-bytes-u32-at",
+            "ext-bytes-i64-at",
+            "ext-bytes-u64-at"
+          )))) {
+          if (al_equal(idx, 0n)) {
+            return "ext-bytes";
+          } else {
+            return 1n;
+          }
+        } else if ((al_equal(argc, 2n) && al_equal(hn, "ext-bytes-eq"))) {
+          return "ext-bytes";
+        } else if ((al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str")))) {
+          if (al_equal(idx, 0n)) {
+            return "ext-bytes";
+          } else {
+            return 1n;
+          }
+        } else if ((al_equal(argc, 3n) && al_equal(hn, "ext-bytes-eq-str-at"))) {
+          if (al_equal(idx, 0n)) {
+            return "ext-bytes";
+          } else if (al_equal(idx, 1n)) {
+            return 1n;
+          } else {
+            return "str";
+          }
+        } else if ((al_equal(argc, 4n) && al_equal(hn, "ext-bytes-crc32c"))) {
+          if (al_equal(idx, 1n)) {
+            return "ext-bytes";
+          } else {
+            return 1n;
+          }
+        } else if ((al_equal(argc, 4n) && al_equal(hn, "ext-bytes-cmp-str-range"))) {
+          if (al_equal(idx, 0n)) {
+            return "ext-bytes";
+          } else if (al_equal(idx, 3n)) {
+            return "str";
+          } else {
+            return 1n;
+          }
+        } else {
+          return 0n;
+        }
+      }
       case 102n:
       {
-        if (((al_equal(hn, "fx-") && (al_equal(argc, 1n) || al_equal(argc, 2n))) ||
+        if ((al_equal(argc, 1n) && al_equal(hn, "ffi-ext-bytes-wrap"))) {
+          return 1n;
+        } else if (((al_equal(hn, "fx-") && (al_equal(argc, 1n) || al_equal(argc, 2n))) ||
           (al_equal(argc, 2n) &&
             al_truthy(xaStrIn(
               hn,

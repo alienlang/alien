@@ -949,6 +949,8 @@ def xa_be_wasm_caps_alloc_hdr(op_h, m):
             return map_put(map_put(map_put(m, "uses-heap", True), "has-f64s", True), "has-f64", True)
         elif al_num_eq(sub, 136):
             return map_put(map_put(m, "uses-heap", True), "has-i64v", True)
+        elif al_num_eq(sub, 64):
+            return map_put(map_put(m, "uses-heap", True), "has-ext-bytes", True)
         elif al_num_eq(sub, 152):
             return map_put(map_put(m, "uses-heap", True), "has-i64s", True)
         elif al_num_eq(sub, 168):
@@ -1029,13 +1031,18 @@ def xa_be_wasm_caps_rt_name(nm, m):
             else m8
         )
         m10 = (map_put(m9, "has-slice", True) if al_truthy(xa_be_wasm_str_has_p(nm, "slice")) else m9)
+        m10b = (
+            map_put(m10, "has-ext-bytes", True)
+            if al_truthy(xa_be_wasm_str_has_p(nm, "ext_bytes"))
+            else m10
+        )
         m11 = (
-            map_put(m10, "has-map", True)
+            map_put(m10b, "has-map", True)
             if (al_truthy(xa_be_wasm_str_has_p(nm, "_map")) or
                 al_equal(nm, "rt_b_make_map") or
                 al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) or
                 al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")))
-            else m10
+            else m10b
         )
         m12 = (
             map_put(m11, "has-vec", True)
@@ -1076,6 +1083,8 @@ def xa_be_wasm_caps_rt_name(nm, m):
             al_equal(nm, "rt_b_sys_time_ns") or
             al_equal(nm, "rt_b_bytes_u64_at") or
             al_equal(nm, "rt_b_bytes_i64_at") or
+            al_equal(nm, "rt_ext_bytes_u64_at") or
+            al_equal(nm, "rt_ext_bytes_i64_at") or
             al_truthy(xa_be_wasm_str_has_p(nm, "parse_lisp")) or
             al_truthy(xa_be_wasm_str_has_p(nm, "wire_dec")) or
             al_equal(nm, "rt_ffi_i64_to_val") or

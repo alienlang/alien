@@ -808,6 +808,7 @@ def xa_acr_par_future_abi():
                 [sym("!="), [sym("and"), [sym("val->i64"), sym("thunk")], 7], 4],
                 [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [None]]]
             ],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("thunk")]],
             [
                 sym("if"),
                 [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
@@ -1184,6 +1185,8 @@ def xa_acr_par_map_abi():
                     ],
                     [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [None]]]
                 ],
+                [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+                [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wv")],
                 [
                     sym("let"),
                     [[sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wv"), 5]], 8]]],
@@ -1447,6 +1450,8 @@ def xa_acr_par_map_abi():
                 [sym("!="), [sym("and"), [sym("val->i64"), sym("fn")], 7], 4],
                 [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [None]]]
             ],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]],
             [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7], [sym("ret"), [None]]],
             [
                 sym("let"),
@@ -1605,6 +1610,10 @@ def xa_acr_par_fold_abi():
                 ],
                 [sym("progn"), [sym("call-void"), "rt_err_notfn"], [sym("ret"), [None]]]
             ],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("map_fn")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("combine")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("init")]],
+            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("xs")]],
             [sym("if"), [sym("=="), [sym("val->i64"), sym("xs")], 7], [sym("ret"), sym("init")]],
             [
                 sym("let"),
@@ -2441,6 +2450,7 @@ def xa_acr_par_run_abi():
                     ],
                     [sym("progn"), [sym("call-void"), "rt_err_type"], [sym("ret"), [None]]]
                 ],
+                [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("wt")],
                 [
                     sym("let"),
                     [

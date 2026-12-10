@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 168 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -611,8 +611,8 @@ def xa_ffi_check_abi_regs(params, isa, ctx):
     else:
         return True
 
-# Return the 5 logical C lifecycle export names with `--lib-prefix` applied.
-def xa_ffi_lifecycle_names(lib_pfx):
+# Return the 5 core C lifecycle export names with `--lib-prefix` applied (used on Win64 and Wasm32).
+def xa_ffi_lifecycle_names_core(lib_pfx):
     return [
         (lib_pfx + "alien_abi_version"),
         (lib_pfx + "alien_lib_init"),
@@ -620,6 +620,62 @@ def xa_ffi_lifecycle_names(lib_pfx):
         (lib_pfx + "alien_lib_shutdown"),
         (lib_pfx + "alien_last_error")
     ]
+
+# Return the 13 R2 ext-bytes runtime routine names rooted by POSIX `--lib` lifecycle wrappers.
+def xa_ffi_eb_rt_roots():
+    return [
+        "rt_lib_ext_bytes_registry_init",
+        "rt_lib_ext_bytes_bind_registry",
+        "rt_lib_ext_bytes_disable_host_reg",
+        "rt_lib_ext_bytes_set_va_cap",
+        "rt_lib_ext_bytes_va_reserve",
+        "rt_lib_ext_bytes_va_release",
+        "rt_lib_ext_bytes_va_quarantine_raw",
+        "rt_lib_ext_bytes_register",
+        "rt_lib_ext_bytes_pin",
+        "rt_lib_ext_bytes_unpin",
+        "rt_lib_ext_bytes_revoke",
+        "rt_lib_ext_bytes_force_revoke_tag",
+        "rt_lib_ext_bytes_force_revoke_thread"
+    ]
+
+# Return true when `tgt-desc` supports the 13 POSIX native R2 ext-bytes host-mapping lifecycle exports.
+def xa_ffi_tgt_has_eb_host_p(tgt_desc):
+    return (
+        al_bool((tgt_desc is None)) or
+        (
+            al_bool((not al_truthy(xa_tgt_wasm_p(tgt_desc)))) and
+            al_bool((not al_truthy(xa_tgt_win64_abi_p(tgt_desc))))
+        )
+    )
+
+# Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+def xa_ffi_lifecycle_names(lib_pfx):
+    return xa_append_fast(
+        xa_ffi_lifecycle_names_core(lib_pfx),
+        [
+            (lib_pfx + "alien_ext_bytes_registry_init"),
+            (lib_pfx + "alien_ext_bytes_bind_registry"),
+            (lib_pfx + "alien_ext_bytes_disable_host_reg"),
+            (lib_pfx + "alien_ext_bytes_set_va_cap"),
+            (lib_pfx + "alien_ext_bytes_va_reserve"),
+            (lib_pfx + "alien_ext_bytes_va_release"),
+            (lib_pfx + "alien_ext_bytes_va_quarantine_raw"),
+            (lib_pfx + "alien_ext_bytes_register"),
+            (lib_pfx + "alien_ext_bytes_pin"),
+            (lib_pfx + "alien_ext_bytes_unpin"),
+            (lib_pfx + "alien_ext_bytes_revoke"),
+            (lib_pfx + "alien_ext_bytes_force_revoke_tag"),
+            (lib_pfx + "alien_ext_bytes_force_revoke_thread")
+        ]
+    )
+
+# Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+def xa_ffi_lifecycle_names_for_tgt(lib_pfx, tgt_desc):
+    if al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc)):
+        return xa_ffi_lifecycle_names(lib_pfx)
+    else:
+        return xa_ffi_lifecycle_names_core(lib_pfx)
 
 # Normalize a logical C symbol name to its target linker symbol name by prepending `sym-pfx`.
 def xa_ffi_norm_sym(sym_pfx, c_name):
@@ -2115,14 +2171,81 @@ def xa_ffi_header_export_names(exports, seen):
         else:
             return xa_ffi_header_export_names(tail(exports), map_put(seen, nm, True))
 
-# Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
-def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
+# Hex-encode ASCII prefix bytes so case-distinct prefixes (e.g. `db_` vs `DB_`) get collision-free header guards.
+# local
+def xa_ffi_hex_nibble(n):
+    return al_sub("0123456789ABCDEF", n, al_wrap((n + 1)))
+
+# Tail-recursively hex-encode `s` from index `i` to `n`.
+# local
+def xa_ffi_hex_encode_loop(s, i, n, acc):
+    if (i >= n):
+        return xa_ffi_join_strs(reverse(acc), "")
+    else:
+        b = al_at(s, i)
+        hi = xa_ffi_hex_nibble(((b >> 4) & 15))
+        lo = xa_ffi_hex_nibble((b & 15))
+        return xa_ffi_hex_encode_loop(s, al_wrap((i + 1)), n, cons((hi + lo), acc))
+
+# Emit the shared versioned ExtBytesRegistry v1 typedef and constants wrapped in ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED.
+# local
+def xa_ffi_emit_eb_registry_block():
+    return xa_ffi_join_strs([
+        "#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n",
+        "#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n",
+        "#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+        "#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+        "#define EXT_BYTES_REGISTRY_ABI_V1 1U\n",
+        "#define EXT_BYTES_UNMAP_NONE 0U\n",
+        "#define EXT_BYTES_UNMAP_MUNMAP 1U\n",
+        "#define EXT_BYTES_REVOKE_RETRYABLE 0U\n",
+        "#define EXT_BYTES_REVOKE_QUARANTINE 1U\n",
+        "#define EXT_BYTES_OK 0\n",
+        "#define EXT_BYTES_ERR_INVAL (-1)\n",
+        "#define EXT_BYTES_ERR_BUSY (-2)\n",
+        "#define EXT_BYTES_ERR_NOMEM (-3)\n",
+        "#define EXT_BYTES_ERR_VA_CAP (-4)\n",
+        "#define EXT_BYTES_ERR_RANGE (-5)\n",
+        "#define EXT_BYTES_ERR_ALIGN (-6)\n",
+        "#define EXT_BYTES_ERR_OVERLAP (-7)\n",
+        "#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n",
+        "#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n",
+        "#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n",
+        "#define EXT_BYTES_ERR_PINNED (-11)\n",
+        "#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n",
+        "#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n",
+        "#define EXT_BYTES_ERR_TABLE_FULL (-14)\n",
+        "typedef struct ExtBytesRegistry {\n",
+        "    uint64_t magic;\n",
+        "    uint32_t abi_version;\n",
+        "    uint32_t reg_size;\n",
+        "    uint64_t va_lock;\n",
+        "    uint64_t next_owner_id;\n",
+        "    uint64_t next_gen;\n",
+        "    uint64_t va_cap;\n",
+        "    uint64_t va_reserved;\n",
+        "    uint64_t r_ptr;\n",
+        "    uint64_t r_len;\n",
+        "    uint64_t r_cap;\n",
+        "    uint64_t next_res_id;\n",
+        "    uint64_t f_ptr;\n",
+        "    uint64_t f_len;\n",
+        "    uint64_t f_cap;\n",
+        "    uint64_t reserved0;\n",
+        "    uint64_t reserved1;\n",
+        "} ExtBytesRegistry;\n",
+        "#endif /* ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED */\n\n"
+    ], "")
+
+# Target-aware C99/C++-compatible header emitter: omits the 13 POSIX R2 host-mapping exports on Win64 and Wasm32.
+def xa_ffi_emit_header_for_tgt(exports, externs, lib_pfx, tgt_desc):
     pfx = ("" if (lib_pfx is None) else lib_pfx)
     if (xa_ffi_lib_prefix_valid_p(pfx) is None):
         raise RuntimeError(("FFI error: invalid --lib-prefix identifier: " + str(pfx)))
     else:
+        has_eb = xa_ffi_tgt_has_eb_host_p(tgt_desc)
         guard = (
-            ("ALIEN_FFI_" + (xa_ffi_upper_ascii(pfx) + "_EXPORTS_H"))
+            ("ALIEN_FFI_HDR_" + (xa_ffi_hex_encode_loop(pfx, 0, al_len(pfx), None) + "_H"))
             if (al_len(pfx) > 0)
             else "ALIEN_FFI_EXPORTS_H"
         )
@@ -2160,6 +2283,53 @@ def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
             "\n\n"
         ], "")
         incs = ("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n" + "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
+        eb_reg = (xa_ffi_emit_eb_registry_block() if al_truthy(has_eb) else "")
+        eb_life = (
+            xa_ffi_join_strs([
+                "/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_disable_host_reg(void);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_va_release(uint64_t res_id);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n",
+                "int64_t ",
+                pfx,
+                "alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_pin(int64_t slot_tok);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_unpin(int64_t slot_tok);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_revoke(int64_t slot_tok);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n",
+                "int32_t ",
+                pfx,
+                "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n"
+            ], "")
+            if al_truthy(has_eb)
+            else "\n"
+        )
         life = xa_ffi_join_strs([
             "/* Alien library lifecycle and error-reporting exports */\n",
             "uint32_t ",
@@ -2176,7 +2346,8 @@ def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
             "alien_lib_shutdown(void);\n",
             "const char *",
             pfx,
-            "alien_last_error(void);\n\n"
+            "alien_last_error(void);\n",
+            eb_life
         ], "")
         body = (
             ""
@@ -2184,7 +2355,11 @@ def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
             else ("/* User-exported Alien functions (export-c) */\n" + (xa_ffi_emit_exports_loop_cb_pfx(exports, cb_map, pfx, "") + "\n"))
         )
         ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " + (guard + " */\n"))
-        return xa_ffi_join_strs([hdr, incs, cb_sec, life, body, ftr], "")
+        return xa_ffi_join_strs([hdr, incs, eb_reg, cb_sec, life, body, ftr], "")
+
+# Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
+def xa_ffi_emit_header_ext(exports, externs, lib_pfx):
+    return xa_ffi_emit_header_for_tgt(exports, externs, lib_pfx, None)
 
 # Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
 def xa_ffi_emit_header(exports, lib_pfx):

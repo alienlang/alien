@@ -727,6 +727,41 @@ def xa_air_rt_w2s_iso_codec_part_02():
                         ],
                         [
                             sym("if"),
+                            [sym("=="), sym("sub"), 64],
+                            [
+                                sym("let"),
+                                [[sym("bk"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8]]],
+                                [sym("if"), [sym("=="), sym("bk"), 7], [sym("ret"), -1]],
+                                [
+                                    sym("let"),
+                                    [
+                                        [sym("off"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 16]],
+                                        [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 24]],
+                                        [sym("bko"), sym("i64"), [sym("-"), sym("bk"), 2]]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("or"), [sym("<"), sym("slen"), 0], [sym("u>"), sym("slen"), 4194304]],
+                                        [sym("ret"), -1]
+                                    ],
+                                    [sym("if"), [sym("<"), [sym("call"), "rt_w2s_iso_enc_u8", sym("cur_ptr"), 22], 0], [sym("ret"), -1]],
+                                    [
+                                        sym("if"),
+                                        [sym("<"), [sym("call"), "rt_w2s_iso_enc_u32", sym("cur_ptr"), sym("slen")], 0],
+                                        [sym("ret"), -1]
+                                    ],
+                                    [
+                                        sym("tailcall"),
+                                        "rt_w2s_iso_enc_bytes",
+                                        sym("cur_ptr"),
+                                        [sym("+"), sym("bko"), 16, sym("off")],
+                                        sym("slen")
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
+                            sym("if"),
                             [sym("=="), sym("sub"), 200],
                             [
                                 sym("let*"),
@@ -1028,6 +1063,35 @@ def xa_air_rt_w2s_iso_dec_val_tags_a():
                             [sym("ret"), [sym("i64->val"), [sym("or"), sym("vp"), 5]]]
                         ]
                     ]
+                ]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("=="), sym("tag"), 22],
+            [
+                sym("let*"),
+                [
+                    [sym("slen"), sym("i64"), [sym("call"), "rt_w2s_iso_dec_u32", sym("cur_ptr")]],
+                    [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cur_ptr")]],
+                    [sym("p"), sym("i64"), [sym("load"), sym("i64"), sym("cp"), 0]],
+                    [sym("e"), sym("i64"), [sym("load"), sym("i64"), sym("cp"), 8]]
+                ],
+                [
+                    sym("if"),
+                    [
+                        sym("or"),
+                        [sym("=="), [sym("load"), sym("i64"), sym("cp"), 16], 0],
+                        [sym("u>"), sym("slen"), [sym("-"), sym("e"), sym("p")]],
+                        [sym("u>"), sym("slen"), 4194304]
+                    ],
+                    [sym("progn"), [sym("store"), sym("i64"), sym("cp"), 16, 0], [sym("ret"), [None]]]
+                ],
+                [sym("store"), sym("i64"), sym("cp"), 0, [sym("+"), sym("p"), sym("slen")]],
+                [
+                    sym("let"),
+                    [[sym("sv"), sym("val"), [sym("call"), "rt_w2s_str_from_buf", sym("p"), sym("slen")]]],
+                    [sym("ret"), [sym("call"), "rt_ext_bytes_from_str", sym("sv")]]
                 ]
             ]
         ],
@@ -3041,6 +3105,7 @@ def xa_air_rt_w2s_iso_part_04():
                             [sym("storex"), sym("val"), sym("req_pp"), 2, 8, 16, sym("fn_args")],
                             [sym("storex"), sym("val"), sym("req_pp"), 3, 8, 16, sym("mem_v")],
                             [sym("storex"), sym("val"), sym("req_pp"), 4, 8, 16, sym("steps_v")],
+                            [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn_args")]],
                             [
                                 sym("let*"),
                                 [

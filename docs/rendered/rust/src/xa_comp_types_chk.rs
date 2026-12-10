@@ -1980,6 +1980,8 @@ pub fn xa_inline_type_guard_base(vsym: Val, pt: Val, st0: Val) -> Val {
         vec![sym("__xa_b_slicep"), vsym]
     } else if (pt == "strbuf") {
         vec![sym("__xa_b_strbufp"), vsym]
+    } else if (pt == "ext-bytes") {
+        vec![sym("__xa_b_ext-bytes-p"), vsym]
     } else if (pt == "pid") {
         vec![sym("__xa_b_pidp"), vsym]
     } else if (pt == "future") {
@@ -2224,6 +2226,7 @@ pub fn xa_lam_rt_tail_guard_kind(pt: Val) -> Val {
             "vec",
             "map",
             "slice",
+            "ext-bytes",
             "pid",
             "future",
             "i64-vec",

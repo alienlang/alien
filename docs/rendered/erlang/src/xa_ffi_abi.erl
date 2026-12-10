@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 168 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_mk_export_err/5, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_exp_on_error/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_internal_sym_prefix/2, xa_ffi_check_c_symbol_namespace/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_atomic_param_type_valid_p/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_c_fn_params/1, xa_ffi_c_fn_ret/1, xa_ffi_raw_c_fn_form_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_c_fn_type/2, xa_ffi_parse_params_loop_opts/6, xa_ffi_parse_params_loop/4, xa_ffi_special_form_name_p/1, xa_ffi_parse_extern/1, xa_ffi_on_error_ret_valid_p/1, xa_ffi_on_error_in_range_p/2, xa_ffi_parse_export_on_error/3, xa_ffi_parse_export/1, xa_ffi_parse_callback/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names/1, xa_ffi_norm_sym/2, xa_ffi_type_eq_p/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_internal_prefix/1, xa_ffi_libc_reserved_p/1, xa_ffi_export_reserved_why/2, xa_ffi_lifecycle_reserved_loop/1, xa_ffi_lib_prefix_reserved_why/1, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/5, xa_ffi_cli_obj_val_flag_p/1, xa_ffi_cli_strict_c_abi_after_dd_p/2, xa_ffi_cli_strict_c_abi_p/0, xa_ffi_strict_i64_narrow_p/3, xa_ffi_strict_i64_err/4, xa_ffi_check_exp_params_loop_opts/7, xa_ffi_check_exp_params_loop/6, xa_ffi_optional_param_p/1, xa_ffi_fixed_target_p/3, xa_ffi_validate_exports_loop/10, xa_ffi_check_denied_caps_loop/3, xa_ffi_param_types_key_loop/2, xa_ffi_sig_type_key/2, xa_ffi_cb_sig_key/3, xa_ffi_cb_sanitize_fn/1, xa_ffi_head_is_p/2, xa_ffi_cb_names_loop/3, xa_ffi_cb_encode/1, xa_ffi_cb_canon_p/1, xa_ffi_split_loop/6, xa_ffi_split/2, xa_ffi_cb_zip_loop/3, xa_ffi_cb_decode/1, xa_ffi_push_list_ltr/2, xa_ffi_push_any/2, xa_ffi_cb_has_p/1, xa_ffi_cb_rw_expr/2, xa_ffi_cb_rw_bnds/3, xa_ffi_cb_rw_clauses/4, xa_ffi_cb_rw_list/3, xa_ffi_append_tail/2, xa_ffi_append_tail_loop/2, xa_ffi_cb_rewrite_body/1, xa_ffi_collect_cbs_loop/4, xa_ffi_push_any_ltr/2, xa_ffi_cmod_all_exprs_loop/3, xa_ffi_collect_callbacks_full/1, xa_ffi_cmod_cb_used_p/1, xa_ffi_collect_callbacks_forms/1, xa_ffi_collect_callback_map/1, xa_ffi_cb_label_of/2, xa_ffi_cb_params_2list/2, xa_ffi_cb_descs_frozen/2, xa_ffi_check_cb_params_loop_opts/6, xa_ffi_check_cb_params_loop/5, xa_ffi_validate_callbacks_loop/7, xa_ffi_has_c_fn_param_p/1, xa_ffi_extern_params_map_loop/2, xa_ffi_first_class_extern_err/2, xa_ffi_cb_mismatch_err/5, xa_ffi_cb_cond_results/3, xa_ffi_cb_prove_loop/3, xa_ffi_check_ext_call_args/5, xa_ffi_cb_env_bind_loop/5, xa_ffi_cb_env_unbind_params/2, xa_ffi_push_env_exprs/3, xa_ffi_check_cb_target_local/2, xa_ffi_check_cb_calls_loop/2, xa_ffi_push_case_bodies/3, xa_ffi_list_len_ok_p/1, xa_ffi_cmod_env_items_loop/3, xa_ffi_cb_body_env/1, xa_ffi_check_callback_call_sites/3, xa_ffi_last_elem/1, xa_ffi_check_callbacks_early/1, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_c_stdint_name_p/1, xa_ffi_c_header_reserved_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_type_to_c99_with_cb/2, xa_ffi_c99_params_loop_cb/5, xa_ffi_c99_params_loop/4, xa_ffi_next_cb_typedef/3, xa_ffi_collect_cb_typedefs_params/6, xa_ffi_collect_cb_typedefs_decls/6, xa_ffi_emit_exports_loop_cb_pfx/4, xa_ffi_emit_exports_loop_cb/3, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_header_export_names/2, xa_ffi_emit_header_ext/3, xa_ffi_emit_header/2, xa_ffi_c_fn_ty_p/1, xa_ffi_param_ty_of/1, xa_ffi_type_size/1, xa_ffi_align_up/2, xa_ffi_classify_win64_loop/3, xa_ffi_classify_indep8_loop/7, xa_ffi_classify_apple_a64_loop/7, xa_ffi_classify_args/3, xa_ffi_modulemap_path_safe_p/3, xa_ffi_emit_modulemap/2, xa_ffi_collect_callbacks/1]).
+-export([xa_ffi_mk_extern/4, xa_ffi_mk_export/4, xa_ffi_mk_export_err/5, xa_ffi_ext_alien_name/1, xa_ffi_ext_c_sym/1, xa_ffi_ext_params/1, xa_ffi_ext_ret/1, xa_ffi_exp_c_sym/1, xa_ffi_exp_alien_fn/1, xa_ffi_exp_params/1, xa_ffi_exp_ret/1, xa_ffi_exp_on_error/1, xa_ffi_c_ident_start_p/1, xa_ffi_c_ident_cont_p/1, xa_ffi_c_ident_loop/3, xa_ffi_c_ident_p/1, xa_ffi_internal_sym_prefix/2, xa_ffi_check_c_symbol_namespace/1, xa_ffi_lib_prefix_valid_p/1, xa_ffi_list_len_loop/2, xa_ffi_list_len/1, xa_ffi_str_in_p/2, xa_ffi_type_tok/1, xa_ffi_atomic_param_type_valid_p/1, xa_ffi_param_type_valid_p/1, xa_ffi_ret_type_valid_p/1, xa_ffi_c_fn_params/1, xa_ffi_c_fn_ret/1, xa_ffi_raw_c_fn_form_p/1, xa_ffi_type_is_fpr_p/1, xa_ffi_type_to_alien_norm/1, xa_ffi_raw_type_atom/1, xa_ffi_alien_type_compat_p/4, xa_ffi_parse_c_fn_type/2, xa_ffi_parse_params_loop_opts/6, xa_ffi_parse_params_loop/4, xa_ffi_special_form_name_p/1, xa_ffi_parse_extern/1, xa_ffi_on_error_ret_valid_p/1, xa_ffi_on_error_in_range_p/2, xa_ffi_parse_export_on_error/3, xa_ffi_parse_export/1, xa_ffi_parse_callback/1, xa_ffi_count_regs_loop/3, xa_ffi_check_abi_regs/3, xa_ffi_lifecycle_names_core/1, xa_ffi_eb_rt_roots/0, xa_ffi_tgt_has_eb_host_p/1, xa_ffi_lifecycle_names/1, xa_ffi_lifecycle_names_for_tgt/2, xa_ffi_norm_sym/2, xa_ffi_type_eq_p/2, xa_ffi_param_types_eq_p/2, xa_ffi_sigs_equal_p/4, xa_ffi_internal_prefix/1, xa_ffi_libc_reserved_p/1, xa_ffi_export_reserved_why/2, xa_ffi_lifecycle_reserved_loop/1, xa_ffi_lib_prefix_reserved_why/1, xa_ffi_seed_sym_map/4, xa_ffi_validate_externs_loop/5, xa_ffi_cli_obj_val_flag_p/1, xa_ffi_cli_strict_c_abi_after_dd_p/2, xa_ffi_cli_strict_c_abi_p/0, xa_ffi_strict_i64_narrow_p/3, xa_ffi_strict_i64_err/4, xa_ffi_check_exp_params_loop_opts/7, xa_ffi_check_exp_params_loop/6, xa_ffi_optional_param_p/1, xa_ffi_fixed_target_p/3, xa_ffi_validate_exports_loop/10, xa_ffi_check_denied_caps_loop/3, xa_ffi_param_types_key_loop/2, xa_ffi_sig_type_key/2, xa_ffi_cb_sig_key/3, xa_ffi_cb_sanitize_fn/1, xa_ffi_head_is_p/2, xa_ffi_cb_names_loop/3, xa_ffi_cb_encode/1, xa_ffi_cb_canon_p/1, xa_ffi_split_loop/6, xa_ffi_split/2, xa_ffi_cb_zip_loop/3, xa_ffi_cb_decode/1, xa_ffi_push_list_ltr/2, xa_ffi_push_any/2, xa_ffi_cb_has_p/1, xa_ffi_cb_rw_expr/2, xa_ffi_cb_rw_bnds/3, xa_ffi_cb_rw_clauses/4, xa_ffi_cb_rw_list/3, xa_ffi_append_tail/2, xa_ffi_append_tail_loop/2, xa_ffi_cb_rewrite_body/1, xa_ffi_collect_cbs_loop/4, xa_ffi_push_any_ltr/2, xa_ffi_cmod_all_exprs_loop/3, xa_ffi_collect_callbacks_full/1, xa_ffi_cmod_cb_used_p/1, xa_ffi_collect_callbacks_forms/1, xa_ffi_collect_callback_map/1, xa_ffi_cb_label_of/2, xa_ffi_cb_params_2list/2, xa_ffi_cb_descs_frozen/2, xa_ffi_check_cb_params_loop_opts/6, xa_ffi_check_cb_params_loop/5, xa_ffi_validate_callbacks_loop/7, xa_ffi_has_c_fn_param_p/1, xa_ffi_extern_params_map_loop/2, xa_ffi_first_class_extern_err/2, xa_ffi_cb_mismatch_err/5, xa_ffi_cb_cond_results/3, xa_ffi_cb_prove_loop/3, xa_ffi_check_ext_call_args/5, xa_ffi_cb_env_bind_loop/5, xa_ffi_cb_env_unbind_params/2, xa_ffi_push_env_exprs/3, xa_ffi_check_cb_target_local/2, xa_ffi_check_cb_calls_loop/2, xa_ffi_push_case_bodies/3, xa_ffi_list_len_ok_p/1, xa_ffi_cmod_env_items_loop/3, xa_ffi_cb_body_env/1, xa_ffi_check_callback_call_sites/3, xa_ffi_last_elem/1, xa_ffi_check_callbacks_early/1, xa_ffi_validate_mod/1, xa_ffi_collect_decls_loop/3, xa_ffi_collect_decls/1, xa_ffi_upper_ascii_loop/4, xa_ffi_upper_ascii/1, xa_ffi_type_to_c99/1, xa_ffi_c_keyword_p/1, xa_ffi_c_stdint_name_p/1, xa_ffi_c_header_reserved_p/1, xa_ffi_sanitize_param_loop/4, xa_ffi_c_param_name/2, xa_ffi_c99_decl/2, xa_ffi_c99_dedup_param_k/3, xa_ffi_c99_dedup_param/3, xa_ffi_type_to_c99_with_cb/2, xa_ffi_c99_params_loop_cb/5, xa_ffi_c99_params_loop/4, xa_ffi_next_cb_typedef/3, xa_ffi_collect_cb_typedefs_params/6, xa_ffi_collect_cb_typedefs_decls/6, xa_ffi_emit_exports_loop_cb_pfx/4, xa_ffi_emit_exports_loop_cb/3, xa_ffi_emit_exports_loop/2, xa_ffi_join_strs/2, xa_ffi_header_export_names/2, xa_ffi_emit_header_for_tgt/4, xa_ffi_emit_header_ext/3, xa_ffi_emit_header/2, xa_ffi_c_fn_ty_p/1, xa_ffi_param_ty_of/1, xa_ffi_type_size/1, xa_ffi_align_up/2, xa_ffi_classify_win64_loop/3, xa_ffi_classify_indep8_loop/7, xa_ffi_classify_apple_a64_loop/7, xa_ffi_classify_args/3, xa_ffi_modulemap_path_safe_p/3, xa_ffi_emit_modulemap/2, xa_ffi_collect_callbacks/1]).
 
 %% Construct a normalized extern-c declaration record: (extern-c alien-name c-sym params-typed ret-type).
 xa_ffi_mk_extern(AlienName, CSym, ParamsTyped, RetType) ->
@@ -651,8 +651,8 @@ xa_ffi_check_abi_regs(Params, Isa, Ctx) ->
         false -> true
     end.
 
-%% Return the 5 logical C lifecycle export names with `--lib-prefix` applied.
-xa_ffi_lifecycle_names(LibPfx) ->
+%% Return the 5 core C lifecycle export names with `--lib-prefix` applied (used on Win64 and Wasm32).
+xa_ffi_lifecycle_names_core(LibPfx) ->
     [
         (LibPfx ++ "alien_abi_version"),
         (LibPfx ++ "alien_lib_init"),
@@ -660,6 +660,57 @@ xa_ffi_lifecycle_names(LibPfx) ->
         (LibPfx ++ "alien_lib_shutdown"),
         (LibPfx ++ "alien_last_error")
     ].
+
+%% Return the 13 R2 ext-bytes runtime routine names rooted by POSIX `--lib` lifecycle wrappers.
+xa_ffi_eb_rt_roots() ->
+    [
+        "rt_lib_ext_bytes_registry_init",
+        "rt_lib_ext_bytes_bind_registry",
+        "rt_lib_ext_bytes_disable_host_reg",
+        "rt_lib_ext_bytes_set_va_cap",
+        "rt_lib_ext_bytes_va_reserve",
+        "rt_lib_ext_bytes_va_release",
+        "rt_lib_ext_bytes_va_quarantine_raw",
+        "rt_lib_ext_bytes_register",
+        "rt_lib_ext_bytes_pin",
+        "rt_lib_ext_bytes_unpin",
+        "rt_lib_ext_bytes_revoke",
+        "rt_lib_ext_bytes_force_revoke_tag",
+        "rt_lib_ext_bytes_force_revoke_thread"
+    ].
+
+%% Return true when `tgt-desc` supports the 13 POSIX native R2 ext-bytes host-mapping lifecycle exports.
+xa_ffi_tgt_has_eb_host_p(TgtDesc) ->
+    ((TgtDesc =:= nil orelse TgtDesc =:= []) orelse
+        ((not al_truthy(xa_tgt_wasm_p(TgtDesc))) andalso (not al_truthy(xa_tgt_win64_abi_p(TgtDesc))))).
+
+%% Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+xa_ffi_lifecycle_names(LibPfx) ->
+    xa_append_fast(
+        xa_ffi_lifecycle_names_core(LibPfx),
+        [
+            (LibPfx ++ "alien_ext_bytes_registry_init"),
+            (LibPfx ++ "alien_ext_bytes_bind_registry"),
+            (LibPfx ++ "alien_ext_bytes_disable_host_reg"),
+            (LibPfx ++ "alien_ext_bytes_set_va_cap"),
+            (LibPfx ++ "alien_ext_bytes_va_reserve"),
+            (LibPfx ++ "alien_ext_bytes_va_release"),
+            (LibPfx ++ "alien_ext_bytes_va_quarantine_raw"),
+            (LibPfx ++ "alien_ext_bytes_register"),
+            (LibPfx ++ "alien_ext_bytes_pin"),
+            (LibPfx ++ "alien_ext_bytes_unpin"),
+            (LibPfx ++ "alien_ext_bytes_revoke"),
+            (LibPfx ++ "alien_ext_bytes_force_revoke_tag"),
+            (LibPfx ++ "alien_ext_bytes_force_revoke_thread")
+        ]
+    ).
+
+%% Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+xa_ffi_lifecycle_names_for_tgt(LibPfx, TgtDesc) ->
+    case al_truthy(xa_ffi_tgt_has_eb_host_p(TgtDesc)) of
+        true -> xa_ffi_lifecycle_names(LibPfx);
+        false -> xa_ffi_lifecycle_names_core(LibPfx)
+    end.
 
 %% Normalize a logical C symbol name to its target linker symbol name by prepending `sym-pfx`.
 xa_ffi_norm_sym(SymPfx, CName) ->
@@ -2549,8 +2600,78 @@ xa_ffi_header_export_names(Exports, Seen) ->
             end
     end.
 
-%% Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
-xa_ffi_emit_header_ext(Exports, Externs, LibPfx) ->
+%% Hex-encode ASCII prefix bytes so case-distinct prefixes (e.g. `db_` vs `DB_`) get collision-free header guards.
+% local
+xa_ffi_hex_nibble(N) ->
+    al_sub("0123456789ABCDEF", N, al_wrap((N + 1))).
+
+%% Tail-recursively hex-encode `s` from index `i` to `n`.
+% local
+xa_ffi_hex_encode_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_ffi_join_strs(lists:reverse(Acc), "");
+        false ->
+            B = al_at(S, I),
+            Hi = xa_ffi_hex_nibble(((B bsr 4) band 15)),
+            Lo = xa_ffi_hex_nibble((B band 15)),
+            xa_ffi_hex_encode_loop(S, al_wrap((I + 1)), N, al_cons((Hi ++ Lo), Acc))
+    end.
+
+%% Emit the shared versioned ExtBytesRegistry v1 typedef and constants wrapped in ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED.
+% local
+xa_ffi_emit_eb_registry_block() ->
+    xa_ffi_join_strs(
+        [
+            "#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n",
+            "#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n",
+            "#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+            "#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+            "#define EXT_BYTES_REGISTRY_ABI_V1 1U\n",
+            "#define EXT_BYTES_UNMAP_NONE 0U\n",
+            "#define EXT_BYTES_UNMAP_MUNMAP 1U\n",
+            "#define EXT_BYTES_REVOKE_RETRYABLE 0U\n",
+            "#define EXT_BYTES_REVOKE_QUARANTINE 1U\n",
+            "#define EXT_BYTES_OK 0\n",
+            "#define EXT_BYTES_ERR_INVAL (-1)\n",
+            "#define EXT_BYTES_ERR_BUSY (-2)\n",
+            "#define EXT_BYTES_ERR_NOMEM (-3)\n",
+            "#define EXT_BYTES_ERR_VA_CAP (-4)\n",
+            "#define EXT_BYTES_ERR_RANGE (-5)\n",
+            "#define EXT_BYTES_ERR_ALIGN (-6)\n",
+            "#define EXT_BYTES_ERR_OVERLAP (-7)\n",
+            "#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n",
+            "#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n",
+            "#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n",
+            "#define EXT_BYTES_ERR_PINNED (-11)\n",
+            "#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n",
+            "#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n",
+            "#define EXT_BYTES_ERR_TABLE_FULL (-14)\n",
+            "typedef struct ExtBytesRegistry {\n",
+            "    uint64_t magic;\n",
+            "    uint32_t abi_version;\n",
+            "    uint32_t reg_size;\n",
+            "    uint64_t va_lock;\n",
+            "    uint64_t next_owner_id;\n",
+            "    uint64_t next_gen;\n",
+            "    uint64_t va_cap;\n",
+            "    uint64_t va_reserved;\n",
+            "    uint64_t r_ptr;\n",
+            "    uint64_t r_len;\n",
+            "    uint64_t r_cap;\n",
+            "    uint64_t next_res_id;\n",
+            "    uint64_t f_ptr;\n",
+            "    uint64_t f_len;\n",
+            "    uint64_t f_cap;\n",
+            "    uint64_t reserved0;\n",
+            "    uint64_t reserved1;\n",
+            "} ExtBytesRegistry;\n",
+            "#endif /* ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED */\n\n"
+        ],
+        ""
+    ).
+
+%% Target-aware C99/C++-compatible header emitter: omits the 13 POSIX R2 host-mapping exports on Win64 and Wasm32.
+xa_ffi_emit_header_for_tgt(Exports, Externs, LibPfx, TgtDesc) ->
     Pfx = case (LibPfx =:= nil orelse LibPfx =:= []) of
         true -> "";
         false -> LibPfx
@@ -2558,8 +2679,9 @@ xa_ffi_emit_header_ext(Exports, Externs, LibPfx) ->
     case al_null(xa_ffi_lib_prefix_valid_p(Pfx)) of
         true -> error(("FFI error: invalid --lib-prefix identifier: " ++ al_str(Pfx)));
         false ->
+            HasEb = xa_ffi_tgt_has_eb_host_p(TgtDesc),
             Guard = case (al_len(Pfx) > 0) of
-                true -> ("ALIEN_FFI_" ++ (xa_ffi_upper_ascii(Pfx) ++ "_EXPORTS_H"));
+                true -> ("ALIEN_FFI_HDR_" ++ (xa_ffi_hex_encode_loop(Pfx, 0, al_len(Pfx), nil) ++ "_H"));
                 false -> "ALIEN_FFI_EXPORTS_H"
             end,
             ExportNames = xa_ffi_header_export_names(Exports, #{}),
@@ -2605,6 +2727,59 @@ xa_ffi_emit_header_ext(Exports, Externs, LibPfx) ->
                 ""
             ),
             Incs = ("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n" ++ "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"),
+            EbReg = case al_truthy(HasEb) of
+                true -> xa_ffi_emit_eb_registry_block();
+                false -> ""
+            end,
+            EbLife = case al_truthy(HasEb) of
+                true ->
+                    xa_ffi_join_strs(
+                        [
+                            "/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_disable_host_reg(void);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_va_release(uint64_t res_id);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n",
+                            "int64_t ",
+                            Pfx,
+                            "alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_pin(int64_t slot_tok);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_unpin(int64_t slot_tok);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_revoke(int64_t slot_tok);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n",
+                            "int32_t ",
+                            Pfx,
+                            "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n"
+                        ],
+                        ""
+                    );
+                false -> "\n"
+            end,
             Life = xa_ffi_join_strs(
                 [
                     "/* Alien library lifecycle and error-reporting exports */\n",
@@ -2622,7 +2797,8 @@ xa_ffi_emit_header_ext(Exports, Externs, LibPfx) ->
                     "alien_lib_shutdown(void);\n",
                     "const char *",
                     Pfx,
-                    "alien_last_error(void);\n\n"
+                    "alien_last_error(void);\n",
+                    EbLife
                 ],
                 ""
             ),
@@ -2631,8 +2807,12 @@ xa_ffi_emit_header_ext(Exports, Externs, LibPfx) ->
                 false -> ("/* User-exported Alien functions (export-c) */\n" ++ (xa_ffi_emit_exports_loop_cb_pfx(Exports, CbMap, Pfx, "") ++ "\n"))
             end,
             Ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " ++ (Guard ++ " */\n")),
-            xa_ffi_join_strs([Hdr, Incs, CbSec, Life, Body, Ftr], "")
+            xa_ffi_join_strs([Hdr, Incs, EbReg, CbSec, Life, Body, Ftr], "")
     end.
+
+%% Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
+xa_ffi_emit_header_ext(Exports, Externs, LibPfx) ->
+    xa_ffi_emit_header_for_tgt(Exports, Externs, LibPfx, nil).
 
 %% Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.
 xa_ffi_emit_header(Exports, LibPfx) ->

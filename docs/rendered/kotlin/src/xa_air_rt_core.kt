@@ -68,6 +68,7 @@ fun xaAirRtCoreData(): Any? {
         listOf("data", "rt_d_type_i32v", "string", "i32-vec"),
         listOf("data", "rt_d_type_slice", "string", "slice"),
         listOf("data", "rt_d_type_strbuf", "string", "strbuf"),
+        listOf("data", "rt_d_type_eb", "string", "ext-bytes"),
         listOf("data", "rt_d_type_f64", "string", "f64"),
         listOf("data", "rt_d_type_u8v", "string", "u8-vec"),
         listOf("data", "rt_d_type_f64v", "string", "f64-vec"),
@@ -748,6 +749,7 @@ private fun xaAirRtCoreIoErrPart2(): Any? {
                             listOf("if", listOf("==", "kind", 184L), listOf("ret", listOf("data", "rt_d_type_i32v"))),
                             listOf("if", listOf("==", "kind", 200L), listOf("ret", listOf("data", "rt_d_type_slice"))),
                             listOf("if", listOf("==", "kind", 208L), listOf("ret", listOf("data", "rt_d_type_strbuf"))),
+                            listOf("if", listOf("==", "kind", 64L), listOf("ret", listOf("data", "rt_d_type_eb"))),
                             listOf("if", listOf("==", "kind", 216L), listOf("ret", listOf("data", "rt_d_type_f64"))),
                             listOf("if", listOf("==", "kind", 248L), listOf("ret", listOf("data", "rt_d_type_u8v"))),
                             listOf("if", listOf("==", "kind", 56L), listOf("ret", listOf("data", "rt_d_type_f64v"))),
@@ -1709,7 +1711,7 @@ private fun xaAirRtCoreGcPart1(): Any? {
                     ),
                     listOf(
                         "if",
-                        listOf("!=", listOf("and", listOf("shr", 38305832L, listOf("shr", "sub", 3L)), 1L), 0L),
+                        listOf("!=", listOf("and", listOf("shr", 38306088L, listOf("shr", "sub", 3L)), 1L), 0L),
                         listOf(
                             "call-void",
                             "rt_gc_scan_range",

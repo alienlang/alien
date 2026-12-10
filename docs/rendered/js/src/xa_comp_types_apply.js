@@ -1621,6 +1621,7 @@ function xaGtypNeverNilP(tp) {
           "sym",
           "slice",
           "strbuf",
+          "ext-bytes",
           "pid",
           "vec",
           "pvec",

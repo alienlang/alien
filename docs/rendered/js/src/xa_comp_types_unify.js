@@ -2343,7 +2343,22 @@ function xaGtypEffOpaqueAtomOkP(s) {
   return al_or(
     xaSymLitP(s),
     () => al_or(
-      xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+      xaStrIn(
+        s,
+        "i64",
+        "f64",
+        "f32",
+        "i32",
+        "u8",
+        "bool",
+        "str",
+        "sym",
+        "nil",
+        "slice",
+        "strbuf",
+        "ext-bytes",
+        "pid"
+      ),
       () => al_or(
         xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
         () => xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")

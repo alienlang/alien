@@ -985,6 +985,34 @@ pub fn xa_builtin_info_e(name: Val) -> Val {
         vec![2, "rt_b_elt", "rt_clo_elt"]
     } else if (name == "error") {
         vec![-1, "rt_b_error", "rt_clo_error"]
+    } else if (name == "ext-bytes-p") {
+        vec![1, "rt_ext_bytes_p", "rt_clo_ext_bytes_p"]
+    } else if (name == "ext-bytes-from-str") {
+        vec![1, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str"]
+    } else if (name == "ext-bytes-len") {
+        vec![1, "rt_ext_bytes_len", "rt_clo_ext_bytes_len"]
+    } else if (name == "ext-bytes-u8-at") {
+        vec![2, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at"]
+    } else if (name == "ext-bytes-u16-at") {
+        vec![2, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at"]
+    } else if (name == "ext-bytes-u32-at") {
+        vec![2, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at"]
+    } else if (name == "ext-bytes-i64-at") {
+        vec![2, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at"]
+    } else if (name == "ext-bytes-u64-at") {
+        vec![2, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at"]
+    } else if (name == "ext-bytes-slice") {
+        vec![3, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice"]
+    } else if (name == "ext-bytes-to-str") {
+        vec![3, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str"]
+    } else if (name == "ext-bytes-crc32c") {
+        vec![4, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c"]
+    } else if (name == "ext-bytes-eq") {
+        vec![2, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq"]
+    } else if (name == "ext-bytes-eq-str-at") {
+        vec![3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"]
+    } else if (name == "ext-bytes-cmp-str-range") {
+        vec![4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"]
     } else {
         None
     }
@@ -1213,6 +1241,8 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"]
     } else if (name == "ffi-handle-valid-p") {
         vec![1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"]
+    } else if (name == "ffi-ext-bytes-wrap") {
+        vec![1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"]
     } else if (name == "ffi-secret-alloc") {
         vec![1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"]
     } else if (name == "ffi-zeroize!") {
@@ -2243,7 +2273,7 @@ pub fn xa_numeric_type_name_p(s: Val) -> Val {
 
 /// Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 pub fn xa_builtin_type_name_p(s: Val) -> Val {
-    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record", "dyn")
+    xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "ext-bytes", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record", "dyn")
 }
 
 /// True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
@@ -3558,6 +3588,8 @@ pub fn xa_norm_sym_type(s: Val) -> Val {
         "slice"
     } else if (s == "strbuf") {
         "strbuf"
+    } else if (s == "ext-bytes") {
+        "ext-bytes"
     } else if ((s == "f64-vec") ||
         (s == "i64-vec") ||
         (s == "f32-vec") ||
@@ -3904,14 +3936,14 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 1) {
-        if al_truthy(&(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "i64-popcnt", "i64-ctz", "i64-clz"))) {
+        if al_truthy(&(xa_str_in(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "ext-bytes-len", "i64-popcnt", "i64-ctz", "i64-clz"))) {
             1
         } else {
             0
         }
     } else if (argc == 2) {
         if (al_truthy(&(xa_word_pure2_p(hname))) ||
-            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put")))) {
+            al_truthy(&(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put", "ext-bytes-u8-at", "ext-bytes-u16-at", "ext-bytes-u32-at")))) {
             1
         } else {
             0
@@ -3923,7 +3955,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 4) {
-        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
+        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec", "ext-bytes-crc32c", "ext-bytes-cmp-str-range"))) {
             1
         } else {
             0
@@ -3940,18 +3972,19 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
 
 /// Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
-    if ((argc == 3) && al_truthy(&(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq")))) {
+    if ((argc == 3) &&
+        al_truthy(&(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at")))) {
         "bool"
     } else if ((argc == 5) && (hname == "ffi-memeq")) {
         "bool"
     } else if (argc == 1) {
-        if al_truthy(&(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
+        if al_truthy(&(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
             "bool"
         } else {
             0
         }
     } else if (argc == 2) {
-        if al_truthy(&(xa_str_in(hname, "eq", "equal", "map-has", "has", "slice-eq", "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=", "<", ">", "<=", ">=", "="))) {
+        if al_truthy(&(xa_str_in(hname, "eq", "equal", "map-has", "has", "slice-eq", "ext-bytes-eq", "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=", "<", ">", "<=", ">=", "="))) {
             "bool"
         } else {
             0
@@ -3980,7 +4013,7 @@ pub fn xa_typ_builtin_ret_str(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 3) {
-        if al_truthy(&(xa_str_in(hname, "substring", "sub", "bytes-from-tvec"))) {
+        if al_truthy(&(xa_str_in(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str"))) {
             "str"
         } else {
             0
@@ -4003,8 +4036,12 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
             let sr = xa_typ_builtin_ret_str(hname, argc);
             if (!(sr == 0)) {
                 sr
-            } else if ((argc == 2) && (hname == "ffi-read-u64-be")) {
+            } else if ((argc == 2) &&
+                al_truthy(&(xa_str_in(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at")))) {
                 "int"
+            } else if (((argc == 1) && al_truthy(&(xa_str_in(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap")))) ||
+                ((argc == 3) && (hname == "ext-bytes-slice"))) {
+                "ext-bytes"
             } else if (((argc == 1) && al_truthy(&(xa_str_in(hname, "strbuf-new", "strbuf-clear!")))) ||
                 al_truthy(&(xa_strbuf_update_p(hname, argc)))) {
                 "strbuf"

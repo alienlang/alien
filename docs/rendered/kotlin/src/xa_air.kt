@@ -1164,6 +1164,9 @@ fun xaAirKindInfoLo(name: Any?): Any? {
         name == "closure" -> {
             return listOf(32L, 4L, -4L, -1L, true)
         }
+        name == "ext-bytes" -> {
+            return listOf(64L, 5L, -5L, 35L, null)
+        }
         name == "f32-vec" -> {
             return listOf(88L, 5L, -5L, -1L, true)
         }
@@ -1295,6 +1298,18 @@ fun xaAirTcSlotInfoLo(name: Any?): Any? {
         }
         name == "extra-args" -> {
             return listOf(512L, true)
+        }
+        name == "ext-bytes-live-cnt" -> {
+            return listOf(73752L, null)
+        }
+        name == "ext-bytes-owner-id" -> {
+            return listOf(73728L, null)
+        }
+        name == "ext-bytes-tab-cap" -> {
+            return listOf(73744L, null)
+        }
+        name == "ext-bytes-tab-ptr" -> {
+            return listOf(73736L, null)
         }
         name == "ffi-cleanup-top" -> {
             return listOf(70064L, null)

@@ -3107,6 +3107,15 @@ pub fn xa_be_a64_peep_aligned8_lbl_p(lbl: Val) -> Val {
                             100 => {
                                 ((n == 16) && ((lbl == "rt_dead_thr_head") || (lbl == "rt_dead_thr_lock")))
                             }
+                            101 => {
+                                (
+                                    ((n == 18) && (lbl == "rt_ext_bytes_state")) ||
+                                    (
+                                        ((n == 20) && (lbl == "rt_ext_bytes_reg_ptr")) ||
+                                        ((n == 24) && (lbl == "rt_ext_bytes_default_reg"))
+                                    )
+                                )
+                            }
                             102 => {
                                 (
                                     ((n == 17) && (lbl == "rt_ffi_state_root")) ||

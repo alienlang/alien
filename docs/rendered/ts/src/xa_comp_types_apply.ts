@@ -1621,6 +1621,7 @@ export function xaGtypNeverNilP(tp: unknown): unknown {
           "sym",
           "slice",
           "strbuf",
+          "ext-bytes",
           "pid",
           "vec",
           "pvec",

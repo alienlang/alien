@@ -608,7 +608,7 @@ function xaAirRtW1sRtW1sGcScanMinorLoopGenericScan() {
         sym("progn"),
         [
           sym("if"),
-          [sym("=="), [sym("and"), [sym("shr"), 577282104n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+          [sym("=="), [sym("and"), [sym("shr"), 577282360n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
           [sym("progn"), [sym("set!"), sym("scan"), [sym("+"), sym("scan"), sym("totb")]], [sym("continue")]]
         ],
         [
@@ -2999,6 +2999,7 @@ function xaAirRtW1sGcArenaRoutinesBPart01() {
                 sym("or"),
                 [sym("=="), sym("sub"), 24n],
                 [sym("=="), sym("sub"), 40n],
+                [sym("=="), sym("sub"), 64n],
                 [sym("=="), sym("sub"), 120n],
                 [sym("=="), sym("sub"), 152n],
                 [sym("=="), sym("sub"), 176n],
@@ -4061,6 +4062,7 @@ function xaAirRtW1sGcArenaRoutinesBPart04() {
               sym("or"),
               [sym("=="), sym("sub"), 24n],
               [sym("=="), sym("sub"), 40n],
+              [sym("=="), sym("sub"), 64n],
               [sym("=="), sym("sub"), 120n],
               [sym("=="), sym("sub"), 152n],
               [sym("=="), sym("sub"), 176n],
@@ -6244,7 +6246,7 @@ function xaAirRtW1sGcArenaRoutinesBPart11() {
               ],
               [
                 sym("if"),
-                [sym("!="), [sym("and"), [sym("shr"), 577282106n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+                [sym("!="), [sym("and"), [sym("shr"), 577282362n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
                 [sym("ret"), [sym("or"), sym("dst"), sym("tg")], sym("dst")]
               ],
               [sym("ret"), [sym("or"), sym("dst"), sym("tg")], 0n]
@@ -6410,7 +6412,7 @@ function xaAirRtW1sGcArenaRoutinesBPart12() {
                         ],
                         [
                           sym("if"),
-                          [sym("!="), [sym("and"), [sym("shr"), 38305832n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+                          [sym("!="), [sym("and"), [sym("shr"), 38306088n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
                           [
                             sym("progn"),
                             [sym("set!"), sym("sb"), [sym("+"), sym("cur"), 8n]],
@@ -6561,6 +6563,11 @@ function xaAirRtW1sGcArenaRoutinesBPart13() {
           sym("if"),
           [sym("or"), [sym("=="), sym("tg"), 0n], [sym("=="), sym("v"), 7n]],
           [sym("ret"), sym("v")]
+        ],
+        [
+          sym("impl"),
+          [sym("wasm32"), [sym("progn")]],
+          [sym("portable"), [sym("call-void"), "rt_ext_bytes_prescan_no_host", sym("v")]]
         ],
         [
           sym("let*"),
@@ -7062,7 +7069,7 @@ function xaAirRtW1sGcArenaRoutinesBPart14() {
           [sym("call-void"), "rt_w1s_fwd_range", [sym("+"), sym("p"), 8n], [sym("+"), sym("p"), 24n]],
           [
             sym("if"),
-            [sym("!="), [sym("and"), [sym("shr"), 38305832n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+            [sym("!="), [sym("and"), [sym("shr"), 38306088n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
             [sym("call-void"), "rt_w1s_fwd_range", [sym("+"), sym("p"), 8n], [sym("+"), sym("p"), 16n]],
             [
               sym("if"),

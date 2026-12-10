@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3917,6 +3917,122 @@ func xaO2CseRwCont(val any, kstk any, rhs any, repl any, watched any) any {
 	}
 }
 
+// Collect RHS expressions of binding list `bnds` (each `(var rhs)` or `((var : T) rhs)`), prepending onto `acc`.
+// local
+func xaO2CseBndRhses(bnds any, acc any) any {
+	if (bnds == nil) {
+		return acc
+	} else {
+		b := alHead(bnds)
+		return xaO2CseBndRhses(
+			alTail(bnds),
+			func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(nth(1, b), acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect RHS expressions of parallel-`let` sibling bindings evaluated strictly after index `idx`.
+// local
+func xaO2CseLaterRhses(allb any, idx any, cur any, acc any) any {
+	if (allb == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(allb)
+		return xaO2CseLaterRhses(
+			alTail(allb),
+			idx,
+			alWrap((cur + 1)),
+			func() any { if ((cur > idx) && pairp(b) && pairp(alTail(b))) { return alCons(nth(1, b), acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect expression lists from `cond` clauses onto `acc` without treating clause heads as call symbols.
+// local
+func xaO2CseCondExprs(clauses any, acc any) any {
+	if (clauses == nil) {
+		return acc
+	} else {
+		cl := alHead(clauses)
+		return xaO2CseCondExprs(
+			alTail(clauses),
+			func() any { if pairp(cl) { return xaRevPrepend(cl, acc) }; return acc }(),
+		)
+	}
+}
+
+// Collect body expressions from `case` clauses onto `acc` without treating datum lists as calls.
+// local
+func xaO2CseCaseExprs(clauses any, acc any) any {
+	if (clauses == nil) {
+		return acc
+	} else {
+		cl := alHead(clauses)
+		return xaO2CseCaseExprs(
+			alTail(clauses),
+			func() any { if (pairp(cl) && pairp(alTail(cl))) { return xaRevPrepend(alTail(cl), acc) }; return acc }(),
+		)
+	}
+}
+
+// Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
+// could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
+// local
+func xaO2CseScopeHasFfiP(stk any, funs any, ctxinfo any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(x) == nil) {
+			return xaO2CseScopeHasFfiP(rem, funs, ctxinfo)
+		} else if (symbolp(alHead(x)) &&
+			(alEqual(alStr(alHead(x)), "quote") || alEqual(alStr(alHead(x)), "__xa_vec_lit"))) {
+			return xaO2CseScopeHasFfiP(rem, funs, ctxinfo)
+		} else if symbolp(alHead(x)) {
+			hn := alStr(alHead(x))
+			cap_2 := xaOpRequiredCap(hn)
+			frec := xaSbGetVal(hn, funs)
+			if (alEqual(hn, "let") || alEqual(hn, "let*")) {
+				bnds := func() any { if pairp(alTail(x)) { return nth(1, x) }; return nil }()
+				body := func() any { if pairp(alTail(x)) { return alTail(alTail(x)) }; return nil }()
+				return xaO2CseScopeHasFfiP(xaO2CseBndRhses(bnds, xaRevPrepend(body, rem)), funs, ctxinfo)
+			} else if alEqual(hn, "mv-let") {
+				rhs := func() any { if (pairp(alTail(x)) && pairp(alTail(alTail(x)))) { return nth(2, x) }; return nil }()
+				body := func() any { if (pairp(alTail(x)) && pairp(alTail(alTail(x)))) { return alTail(alTail(alTail(x))) }; return nil }()
+				return xaO2CseScopeHasFfiP(alCons(rhs, xaRevPrepend(body, rem)), funs, ctxinfo)
+			} else if alEqual(hn, "cond") {
+				return xaO2CseScopeHasFfiP(xaO2CseCondExprs(alTail(x), rem), funs, ctxinfo)
+			} else if alEqual(hn, "case") {
+				scr := func() any { if pairp(alTail(x)) { return nth(1, x) }; return nil }()
+				cls := func() any { if pairp(alTail(x)) { return alTail(alTail(x)) }; return nil }()
+				return xaO2CseScopeHasFfiP(alCons(scr, xaO2CseCaseExprs(cls, rem)), funs, ctxinfo)
+			} else if (alEqual(hn, "lambda") || alEqual(hn, "fn")) {
+				return xaO2CseScopeHasFfiP(rem, funs, ctxinfo)
+			} else if alEqual(hn, "set!") {
+				val := func() any { if (pairp(alTail(x)) && pairp(alTail(alTail(x)))) { return nth(2, x) }; return nil }()
+				return xaO2CseScopeHasFfiP(alCons(val, rem), funs, ctxinfo)
+			} else if (alEqual(hn, "funcall") || alEqual(hn, "apply")) {
+				return true
+			} else if (alEqual(cap_2, "ffi") || alEqual(cap_2, "io+ffi")) {
+				return true
+			} else if ((!(frec == nil)) &&
+				(xaO2FunsPureRawP(hn, funs, xaNthSafe(6, ctxinfo), xaNthSafe(7, ctxinfo), nth(2, ctxinfo)) == nil)) {
+				return true
+			} else if ((frec == nil) &&
+				(xaO2SpecialHeadP(hn) == nil) &&
+				(xaO2NoncallHeadP(hn) == nil) &&
+				(xaBuiltinInfo(hn) == nil)) {
+				return true
+			} else {
+				return xaO2CseScopeHasFfiP(xaRevPrepend(alTail(x), rem), funs, ctxinfo)
+			}
+		} else {
+			return xaO2CseScopeHasFfiP(xaRevPrepend(x, rem), funs, ctxinfo)
+		}
+	}
+}
+
 // Attempts dominating CSE for one `let`/`let*` binding: checks eligibility, verifies recurrence, and
 // rewrites the scope.
 func xaO2TryCseIn(vname any, rhs any, scope any, allb any, idx any, isstar any, oshad any, rtenv any, mset any, globs any, ctxinfo any) any {
@@ -3941,6 +4057,13 @@ func xaO2TryCseIn(vname any, rhs any, scope any, allb any, idx any, isstar any, 
 			} else {
 				watched := alTail(ai)
 				if ((isstar == nil) && alTruthy(xaO2CseOtherBindsP(watched, allb, idx, 0))) {
+					return nil
+				} else if ((!(ctxinfo == nil)) &&
+					(!(xaSbGetVal(opname, nth(1, ctxinfo)) == nil)) &&
+					alTruthy(func() any {
+						chk := func() any { if (isstar == nil) { return xaAppendFast(xaO2CseLaterRhses(allb, idx, 0, nil), scope) }; return scope }()
+						return xaO2CseScopeHasFfiP(chk, nth(1, ctxinfo), ctxinfo)
+					}())) {
 					return nil
 				} else if alTruthy(xaO2CseOccursLoop(xaPushExprsWith(nil, nil, scope), rhs, watched)) {
 					return xaO2CseRwList(scope, nil, nil, rhs, alSym(vname), watched)

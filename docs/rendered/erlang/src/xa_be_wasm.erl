@@ -645,6 +645,7 @@ xa_be_wasm_rt_sys_routines() ->
                 ['if', ['==', code, 19], ['if', ['==', kd, 176], [ret, v]]],
                 ['if', ['==', code, 20], ['if', ['==', kd, 120], [ret, v]]],
                 ['if', ['==', code, 21], ['if', ['==', kd, 152], [ret, v]]],
+                ['if', ['==', code, 22], ['if', ['==', kd, 64], [ret, v]]],
                 ['call-void', "rt_err_type"],
                 [ret, v]
             ]

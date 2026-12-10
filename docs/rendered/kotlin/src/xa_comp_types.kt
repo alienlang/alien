@@ -598,8 +598,9 @@ fun xaTypNeverNilP(tp: Any?): Any? {
         }
         else -> {
             return xaStrIn(
-                tp, "f64", "str", "sym", "slice", "strbuf", "pid", "vec", "pvec", "map",
-                "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"
+                tp, "f64", "str", "sym", "slice", "strbuf", "ext-bytes", "pid", "vec",
+                "pvec", "map", "pair", "fn", "future", "i64-vec", "f64-vec", "f32-vec",
+                "i32-vec", "u8-vec"
             )
         }
     }
@@ -2003,8 +2004,78 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
         return 0L
     } else {
         when (hn[0]) {
+            101L -> {
+                when {
+                    (argc == 1L && hn == "ext-bytes-from-str") -> {
+                        return "str"
+                    }
+                    (argc == 1L && hn == "ext-bytes-len") -> {
+                        return "ext-bytes"
+                    }
+                    (argc == 2L &&
+                        xaStrIn(
+                            hn, "ext-bytes-u8-at", "ext-bytes-u16-at", "ext-bytes-u32-at",
+                            "ext-bytes-i64-at", "ext-bytes-u64-at"
+                        ) != null) -> {
+                        if (idx == 0L) {
+                            return "ext-bytes"
+                        } else {
+                            return 1L
+                        }
+                    }
+                    (argc == 2L && hn == "ext-bytes-eq") -> {
+                        return "ext-bytes"
+                    }
+                    (argc == 3L && xaStrIn(hn, "ext-bytes-slice", "ext-bytes-to-str") != null) -> {
+                        if (idx == 0L) {
+                            return "ext-bytes"
+                        } else {
+                            return 1L
+                        }
+                    }
+                    (argc == 3L && hn == "ext-bytes-eq-str-at") -> {
+                        when {
+                            idx == 0L -> {
+                                return "ext-bytes"
+                            }
+                            idx == 1L -> {
+                                return 1L
+                            }
+                            else -> {
+                                return "str"
+                            }
+                        }
+                    }
+                    (argc == 4L && hn == "ext-bytes-crc32c") -> {
+                        if (idx == 1L) {
+                            return "ext-bytes"
+                        } else {
+                            return 1L
+                        }
+                    }
+                    (argc == 4L && hn == "ext-bytes-cmp-str-range") -> {
+                        when {
+                            idx == 0L -> {
+                                return "ext-bytes"
+                            }
+                            idx == 3L -> {
+                                return "str"
+                            }
+                            else -> {
+                                return 1L
+                            }
+                        }
+                    }
+                    else -> {
+                        return 0L
+                    }
+                }
+            }
             102L -> {
                 when {
+                    (argc == 1L && hn == "ffi-ext-bytes-wrap") -> {
+                        return 1L
+                    }
                     ((hn == "fx-" && (argc == 1L || argc == 2L)) ||
                         (argc == 2L &&
                             xaStrIn(

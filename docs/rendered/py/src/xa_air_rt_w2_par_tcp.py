@@ -117,6 +117,7 @@ def xa_air_rt_w2p_xfer_part_01():
                             sym("or"),
                             [sym("=="), sym("sub"), 24],
                             [sym("=="), sym("sub"), 40],
+                            [sym("=="), sym("sub"), 64],
                             [sym("=="), sym("sub"), 120],
                             [sym("=="), sym("sub"), 152],
                             [sym("=="), sym("sub"), 176],
@@ -900,6 +901,15 @@ def xa_air_rt_w2p_xfer_part_03():
                     ],
                     [
                         sym("if"),
+                        [
+                            sym("and"),
+                            [sym("=="), sym("sub"), 64],
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8], 7]
+                        ],
+                        [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("st")], 48, 1], [sym("ret"), 0]]
+                    ],
+                    [
+                        sym("if"),
                         [sym("and"), [sym("not"), sym("is_sbin")], [sym("!="), [sym("and"), sym("hdr"), 1799], 0]],
                         [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("st")], 48, 4], [sym("ret"), 0]]
                     ],
@@ -1098,6 +1108,7 @@ def xa_air_rt_w2p_xfer_fast_value():
                     [
                         sym("or"),
                         [sym("=="), sym("sub"), 40],
+                        [sym("=="), sym("sub"), 64],
                         [sym("=="), sym("sub"), 144],
                         [sym("=="), sym("sub"), 176],
                         [sym("!="), [sym("and"), sym("hdr"), 1799], 0]
@@ -1279,6 +1290,7 @@ def xa_air_rt_w2p_xfer_part_04():
                                                         sym("or"),
                                                         [sym("=="), sym("sub"), 24],
                                                         [sym("=="), sym("sub"), 40],
+                                                        [sym("=="), sym("sub"), 64],
                                                         [sym("=="), sym("sub"), 120],
                                                         [sym("=="), sym("sub"), 152],
                                                         [sym("=="), sym("sub"), 176],
@@ -1323,6 +1335,7 @@ def xa_air_rt_w2p_xfer_part_04():
                                                 [
                                                     sym("or"),
                                                     [sym("=="), sym("csub"), 40],
+                                                    [sym("=="), sym("csub"), 64],
                                                     [sym("=="), sym("csub"), 144],
                                                     [sym("=="), sym("csub"), 176],
                                                     [sym("!="), [sym("and"), sym("chdr"), 1799], 0]
@@ -1857,6 +1870,11 @@ def xa_air_rt_w2p_xfer_pack_opt_piece_1():
         sym("->"),
         [sym("i64"), sym("i64")],
         [sym("attrs"), sym("noguard")],
+        [
+            sym("if"),
+            [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0],
+            [sym("ret"), 0, 4]
+        ],
         [
             sym("let*"),
             [
@@ -2407,6 +2425,7 @@ def xa_air_rt_w2p_xfer_part_06():
             sym("->"),
             [sym("val")],
             [sym("attrs"), sym("noguard")],
+            [sym("if"), [sym("=="), sym("status"), 4], [sym("ret"), [sym("data"), "rt_d_w2p_eb_escape"]]],
             [sym("if"), [sym("=="), sym("status"), 3], [sym("ret"), [sym("data"), "rt_d_w2p_msg_xfer_big"]]],
             [sym("if"), [sym("=="), sym("status"), 1], [sym("ret"), [sym("data"), "rt_d_w2p_msg_xfer_cell"]]],
             [sym("ret"), [sym("data"), "rt_d_w2p_msg_xfer_bad"]]
@@ -2559,6 +2578,7 @@ def xa_air_rt_w2p_xfer_part_06():
                                                         sym("or"),
                                                         [sym("=="), sym("sub"), 24],
                                                         [sym("=="), sym("sub"), 40],
+                                                        [sym("=="), sym("sub"), 64],
                                                         [sym("=="), sym("sub"), 120],
                                                         [sym("=="), sym("sub"), 152],
                                                         [sym("=="), sym("sub"), 176],
@@ -4390,7 +4410,7 @@ def xa_air_rt_w2p_tcp_part_05():
                 ],
                 [
                     sym("if"),
-                    [sym("=="), sym("op"), 3],
+                    [sym("or"), [sym("=="), sym("op"), 3], [sym("=="), sym("op"), 22]],
                     [
                         sym("progn"),
                         [sym("if"), [sym("u>"), [sym("+"), sym("cur"), 4], sym("end")], [sym("ret"), 0]],

@@ -473,6 +473,7 @@ def xa_typ_never_nil_p(tp):
             "sym",
             "slice",
             "strbuf",
+            "ext-bytes",
             "pid",
             "vec",
             "pvec",
@@ -1508,8 +1509,56 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
         return 0
     else:
         __xar_case_k = al_at(hn, 0)
-        if al_equal(__xar_case_k, 102):
-            if ((al_equal(hn, "fx-") and (al_equal(argc, 1) or al_equal(argc, 2))) or
+        if al_equal(__xar_case_k, 101):
+            if (al_equal(argc, 1) and al_equal(hn, "ext-bytes-from-str")):
+                return "str"
+            elif (al_equal(argc, 1) and al_equal(hn, "ext-bytes-len")):
+                return "ext-bytes"
+            elif (al_equal(argc, 2) and
+                al_truthy(xa_str_in(
+                    hn,
+                    "ext-bytes-u8-at",
+                    "ext-bytes-u16-at",
+                    "ext-bytes-u32-at",
+                    "ext-bytes-i64-at",
+                    "ext-bytes-u64-at"
+                ))):
+                if al_equal(idx, 0):
+                    return "ext-bytes"
+                else:
+                    return 1
+            elif (al_equal(argc, 2) and al_equal(hn, "ext-bytes-eq")):
+                return "ext-bytes"
+            elif (al_equal(argc, 3) and al_truthy(xa_str_in(hn, "ext-bytes-slice", "ext-bytes-to-str"))):
+                if al_equal(idx, 0):
+                    return "ext-bytes"
+                else:
+                    return 1
+            elif (al_equal(argc, 3) and al_equal(hn, "ext-bytes-eq-str-at")):
+                if al_equal(idx, 0):
+                    return "ext-bytes"
+                elif al_equal(idx, 1):
+                    return 1
+                else:
+                    return "str"
+            elif (al_equal(argc, 4) and al_equal(hn, "ext-bytes-crc32c")):
+                if al_equal(idx, 1):
+                    return "ext-bytes"
+                else:
+                    return 1
+            elif (al_equal(argc, 4) and al_equal(hn, "ext-bytes-cmp-str-range")):
+                if al_equal(idx, 0):
+                    return "ext-bytes"
+                elif al_equal(idx, 3):
+                    return "str"
+                else:
+                    return 1
+            else:
+                return 0
+        elif al_equal(__xar_case_k, 102):
+            if (al_equal(argc, 1) and al_equal(hn, "ffi-ext-bytes-wrap")):
+                return 1
+            elif ((al_equal(hn, "fx-") and (al_equal(argc, 1) or al_equal(argc, 2))) or
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(
                         hn,

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 110 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 118 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -447,6 +447,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 
+[[nodiscard]] AlVal xa_be_wasm_strip_eb_step(auto x, auto k);
+[[nodiscard]] AlVal xa_be_wasm_strip_eb_list(auto xs, auto acc, auto or_p, auto k);
+[[nodiscard]] AlVal xa_be_wasm_strip_eb_cont(auto v, auto k);
+[[nodiscard]] AlVal xa_be_wasm_eb_zb_loop(auto nms, auto base_fmap, auto ovrmap, auto acc);
+[[nodiscard]] AlVal xa_be_wasm_has_str_p(auto xs, auto s);
 [[nodiscard]] AlVal xa_be_wasm_build_rt_general(auto td, auto cmod, auto roots, auto own_base, auto bclo_refs0, auto bclo_tbl, auto caps0);
 [[nodiscard]] AlVal xa_be_wasm_insts_has_ps_p(auto insts, auto i, auto n);
 [[nodiscard]] AlVal xa_be_wasm_insts_has_f64_p(auto insts, auto i, auto n);
@@ -4870,6 +4875,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return noop;
     }
   }();
+  const auto eb_arm = [&]() -> AlVal {
+    if (al_truthy(al_get(caps, "has-ext-bytes"))) {
+      return sexp(
+        al_sym("if"),
+        sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
+        sexp(
+          al_sym("tailcall"),
+          "rt_w1d_fmt_tag_len",
+          sexp(al_sym("data"), "rt_d_fmt_eb_pfx"),
+          sexp(
+            al_sym("load"),
+            al_sym("i64"),
+            sexp(al_sym("i64->ptr"), al_sym("op_i")),
+            int64_t{24}
+          )
+        )
+      );
+    } else {
+      return noop;
+    }
+  }();
   const auto vec_arm = [&]() -> AlVal {
     if (al_truthy(al_get(caps, "has-vec"))) {
       return sexp(
@@ -5223,6 +5249,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
             sexp(al_sym("ret"), sexp(al_sym("data"), "rt_d_fmt_fut"))
           ),
+          eb_arm,
           pid_arm,
           vec_arm,
           raws_arm
@@ -9391,17 +9418,174 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when S-expr `x` is a kind-64 / code-22 test `(== sub 64)`, `(== kind 64)`, or `(== code 22)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_eb_test_p(auto x) {
+  return (al_is_pair(x) &&
+    al_eq(al_head(x), al_sym("==")) &&
+    al_is_pair(al_tail(x)) &&
+    al_is_pair(al_tail(al_tail(x))) &&
+    al_is_null(al_tail(al_tail(al_tail(x)))) &&
+    (((al_eq(al_nth(int64_t{1}, x), al_sym("sub")) ||
+          al_eq(al_nth(int64_t{1}, x), al_sym("kind"))) &&
+        al_equal(al_nth(int64_t{2}, x), int64_t{64})) ||
+      (al_eq(al_nth(int64_t{1}, x), al_sym("code")) &&
+        al_equal(al_nth(int64_t{2}, x), int64_t{22}))));
+}
+
+/// Strip kind-64 / code-22 arms and revert GC bitmasks in one Alien-S expression when `has-ext-bytes` is false.
+/// Uses explicit continuation stack so Stage-0 compliance holds (zero non-tail direct self-recursion).
+// local
+[[nodiscard]] AlVal xa_be_wasm_strip_eb_expr(auto expr) {
+  return xa_be_wasm_strip_eb_step(expr, nullptr);
+}
+
+/// Continuation trampoline for `xa-be-wasm-strip-eb-expr`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_strip_eb_step(auto x, auto k) {
+  if (al_equal(x, int64_t{38306088})) {
+    return xa_be_wasm_strip_eb_cont(int64_t{38305832}, k);
+  } else if (al_equal(x, int64_t{577282360})) {
+    return xa_be_wasm_strip_eb_cont(int64_t{577282104}, k);
+  } else if (al_equal(x, int64_t{577282362})) {
+    return xa_be_wasm_strip_eb_cont(int64_t{577282106}, k);
+  } else if (!al_is_pair(x)) {
+    return xa_be_wasm_strip_eb_cont(x, k);
+  } else if (al_eq(al_head(x), al_sym("if")) &&
+    al_is_pair(al_tail(x)) &&
+    al_truthy(xa_be_wasm_eb_test_p(al_nth(int64_t{1}, x))) &&
+    al_is_null(al_tail(al_tail(al_tail(x))))) {
+    return xa_be_wasm_strip_eb_cont(sexp(al_sym("progn")), k);
+  } else {
+    return xa_be_wasm_strip_eb_list(x, nullptr, al_eq(al_head(x), al_sym("or")), k);
+  }
+}
+
+/// Strip elements of list `xs`, dropping `(== sub 64)` from `(or ...)` forms.
+// local
+[[nodiscard]] AlVal xa_be_wasm_strip_eb_list(auto xs, auto acc, auto or_p, auto k) {
+  if (al_is_null(xs)) {
+    return xa_be_wasm_strip_eb_cont(al_reverse(acc), k);
+  } else if (al_truthy(or_p) && al_truthy(xa_be_wasm_eb_test_p(al_head(xs)))) {
+    return xa_be_wasm_strip_eb_list(al_tail(xs), acc, or_p, k);
+  } else {
+    return xa_be_wasm_strip_eb_step(al_head(xs), al_cons(al_list(acc, al_tail(xs), or_p), k));
+  }
+}
+
+/// Apply one continuation frame of `xa-be-wasm-strip-eb-step`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_strip_eb_cont(auto v, auto k) {
+  if (al_is_null(k)) {
+    return v;
+  } else {
+    const auto fr = al_head(k);
+    return xa_be_wasm_strip_eb_list(
+      al_nth(int64_t{1}, fr),
+      al_cons(v, al_nth(int64_t{0}, fr)),
+      al_nth(int64_t{2}, fr),
+      al_tail(k)
+    );
+  }
+}
+
+/// Collect routine forms matching `nms` from `forms` into a name -> form map for zero-bloat Wasm32 pruning.
+// local
+[[nodiscard]] AlVal xa_be_wasm_eb_collect_forms(auto forms, auto acc) {
+  if (al_is_null(forms)) {
+    return acc;
+  } else {
+    const auto f = al_head(forms);
+    return xa_be_wasm_eb_collect_forms(
+      al_tail(forms),
+      [&]() -> AlVal {
+        if (al_is_pair(f) &&
+          al_equal(xa_air_rt_kw_str(al_head(f)), "routine") &&
+          al_is_pair(al_tail(f)) &&
+          al_is_str(al_nth(int64_t{1}, f)) &&
+          al_truthy(xa_be_wasm_has_str_p(
+            sexp(
+              "rt_type_name",
+              "rt_w1d_hash_d",
+              "rt_wasm_retguard",
+              "rt_gc_scan_obj",
+              "rt_w1s_gc_scan_major_loop",
+              "rt_w1s_gc_scan_minor_loop",
+              "rt_w1s_arena_evac_val",
+              "rt_w1s_evac_slots",
+              "rt_w1s_remset_ptr_obj_p",
+              "rt_w1s_gc_scan_obj_2gen",
+              "rt_w1s_gc_scan_obj_minor"
+            ),
+            al_nth(int64_t{1}, f)
+          ))) {
+          return al_put(acc, al_nth(int64_t{1}, f), f);
+        } else {
+          return acc;
+        }
+      }()
+    );
+  }
+}
+
+/// Produce stripped Wasm32 overrides for shared routines containing kind-64 / code-22 arms when `has-ext-bytes` is nil.
+// local
+[[nodiscard]] AlVal xa_be_wasm_eb_zero_bloat_overrides(auto caps, auto eb_fmap, auto st_base) {
+  if (al_truthy(al_get(caps, "has-ext-bytes"))) {
+    return nullptr;
+  } else {
+    return xa_be_wasm_eb_zb_loop(
+      sexp(
+        "rt_type_name",
+        "rt_w1d_hash_d",
+        "rt_wasm_retguard",
+        "rt_gc_scan_obj",
+        "rt_w1s_gc_scan_major_loop",
+        "rt_w1s_gc_scan_minor_loop",
+        "rt_w1s_arena_evac_val",
+        "rt_w1s_evac_slots",
+        "rt_w1s_remset_ptr_obj_p",
+        "rt_w1s_gc_scan_obj_2gen",
+        "rt_w1s_gc_scan_obj_minor"
+      ),
+      eb_fmap,
+      al_nth(int64_t{4}, st_base),
+      nullptr
+    );
+  }
+}
+
+/// Lookup and strip each named routine in `nms` from `ovrmap` (preferred) or `base-fmap`, prepending to `acc`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_eb_zb_loop(auto nms, auto base_fmap, auto ovrmap, auto acc) {
+  if (al_is_null(nms)) {
+    return acc;
+  } else {
+    const auto nm = al_head(nms);
+    const auto f0 = al_get(ovrmap, nm);
+    const auto f = al_if(al_is_null(f0), [&]() { return al_get(base_fmap, nm); }, [&]() { return f0; });
+    return xa_be_wasm_eb_zb_loop(
+      al_tail(nms),
+      base_fmap,
+      ovrmap,
+      al_if(al_is_null(f), [&]() { return acc; }, [&]() { return al_cons(xa_be_wasm_strip_eb_expr(f), acc); })
+    );
+  }
+}
+
 /// Run monotonic capability-refinement and raw runtime shaking to a genuine fixpoint (fails closed if `rem` exhausts).
 // local
-[[nodiscard]] AlVal xa_be_wasm_rt_fixpoint(auto rem, auto caps, auto vis, auto st0, auto rt_full_set, auto own_base, auto base_roots, auto td, auto bclo_tbl, auto compact_p) {
-  const auto ovrs = xa_append_fast(
+[[nodiscard]] AlVal xa_be_wasm_rt_fixpoint(auto rem, auto caps, auto vis, auto st0, auto rt_full_set, auto own_base, auto base_roots, auto td, auto bclo_tbl, auto compact_p, auto eb_fmap) {
+  const auto ovrs0 = xa_append_fast(
     own_base,
     xa_append_fast(
       xa_be_wasm_rt_override_routines(),
       xa_be_wasm_rt_diet_overrides_for(caps, rt_full_set, compact_p)
     )
   );
-  const auto st = xa_be_wasm_overlay_forms(ovrs, st0, true);
+  const auto st_pre = xa_be_wasm_overlay_forms(ovrs0, st0, true);
+  const auto zb = xa_be_wasm_eb_zero_bloat_overrides(caps, eb_fmap, st_pre);
+  const auto st = al_if(al_is_null(zb), [&]() { return st_pre; }, [&]() { return xa_be_wasm_overlay_forms(zb, st_pre, true); });
   const auto w = xa_be_wasm_rt_iter_roots(base_roots, caps, vis);
   const auto vis_next = xa_air_rt_raw_worklist_indexed(
     w,
@@ -9430,7 +9614,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       base_roots,
       td,
       bclo_tbl,
-      compact_p
+      compact_p,
+      eb_fmap
     );
   }
 }
@@ -9632,6 +9817,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     "rt_wasm_mulh"
   );
   const auto base_roots = xa_append_fast(sys_roots, roots);
+  const auto eb_fmap = xa_be_wasm_eb_collect_forms(forms, AlMap{});
   const auto fp = xa_be_wasm_rt_fixpoint(
     int64_t{16},
     caps0,
@@ -9642,7 +9828,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     base_roots,
     td,
     bclo_tbl,
-    compact_p
+    compact_p,
+    eb_fmap
   );
   const auto caps = al_nth(int64_t{0}, fp);
   const auto vis = al_nth(int64_t{1}, fp);

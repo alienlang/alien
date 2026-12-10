@@ -1182,6 +1182,11 @@ func xaBeWasmRtSysRoutines() any {
 					[]any{alSym("=="), alSym("code"), 21},
 					[]any{alSym("if"), []any{alSym("=="), alSym("kd"), 152}, []any{alSym("ret"), alSym("v")}},
 				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("code"), 22},
+					[]any{alSym("if"), []any{alSym("=="), alSym("kd"), 64}, []any{alSym("ret"), alSym("v")}},
+				},
 				[]any{alSym("call-void"), "rt_err_type"},
 				[]any{alSym("ret"), alSym("v")},
 			},

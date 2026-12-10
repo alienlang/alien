@@ -430,7 +430,7 @@ def xa_air_rt_w1s_gc_major_fast_generic():
                 sym("progn"),
                 [
                     sym("if"),
-                    [sym("=="), [sym("and"), [sym("shr"), 577282104, [sym("shr"), sym("sub"), 3]], 1], 0],
+                    [sym("=="), [sym("and"), [sym("shr"), 577282360, [sym("shr"), sym("sub"), 3]], 1], 0],
                     [
                         sym("progn"),
                         [sym("set!"), sym("scan"), [sym("+"), sym("scan"), [sym("shr"), sym("hdr"), 8]]],
@@ -1152,7 +1152,7 @@ def xa_air_rt_w1s_gc_major_sbin_generic():
                 sym("progn"),
                 [
                     sym("if"),
-                    [sym("=="), [sym("and"), [sym("shr"), 577282104, [sym("shr"), sym("sub"), 3]], 1], 0],
+                    [sym("=="), [sym("and"), [sym("shr"), 577282360, [sym("shr"), sym("sub"), 3]], 1], 0],
                     [
                         sym("progn"),
                         [sym("set!"), sym("scan"), [sym("+"), sym("scan"), [sym("shr"), sym("hdr"), 8]]],
@@ -2918,7 +2918,7 @@ def xa_air_rt_w1s_gc_arena_routines_part_05():
                                 sym("progn"),
                                 [
                                     sym("if"),
-                                    [sym("=="), [sym("and"), [sym("shr"), 577282104, [sym("shr"), sym("sub"), 3]], 1], 0],
+                                    [sym("=="), [sym("and"), [sym("shr"), 577282360, [sym("shr"), sym("sub"), 3]], 1], 0],
                                     [sym("progn"), [sym("set!"), sym("scan"), [sym("+"), sym("scan"), sym("totb")]], [sym("continue")]]
                                 ],
                                 [
@@ -3274,6 +3274,7 @@ def xa_air_rt_w1s_gc_arena_routines_part_05():
                         sym("or"),
                         [sym("=="), sym("sub"), 24],
                         [sym("=="), sym("sub"), 40],
+                        [sym("=="), sym("sub"), 64],
                         [sym("=="), sym("sub"), 120],
                         [sym("=="), sym("sub"), 152],
                         [sym("=="), sym("sub"), 176],
@@ -3452,6 +3453,7 @@ def xa_air_rt_w1s_gc_arena_routines_part_06():
                                             [sym("=="), sym("sub"), 24],
                                             [sym("=="), sym("sub"), 32],
                                             [sym("=="), sym("sub"), 40],
+                                            [sym("=="), sym("sub"), 64],
                                             [sym("=="), sym("sub"), 104],
                                             [sym("=="), sym("sub"), 120],
                                             [sym("=="), sym("sub"), 152],

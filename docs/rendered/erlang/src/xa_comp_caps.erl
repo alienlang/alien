@@ -1013,6 +1013,7 @@ xa_fncap_rawt_scalar_p(S) ->
         "nil",
         "slice",
         "strbuf",
+        "ext-bytes",
         "pid"
     ) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;

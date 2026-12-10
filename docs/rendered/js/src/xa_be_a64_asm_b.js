@@ -3405,6 +3405,16 @@ function xaBeA64PeepAligned8LblP(lbl) {
                   (al_equal(lbl, "rt_dead_thr_head") || al_equal(lbl, "rt_dead_thr_lock"))
                 );
               }
+              case 101n:
+              {
+                return (
+                  (al_bool((n === 18n)) && al_equal(lbl, "rt_ext_bytes_state")) ||
+                  (
+                    (al_bool((n === 20n)) && al_equal(lbl, "rt_ext_bytes_reg_ptr")) ||
+                    (al_bool((n === 24n)) && al_equal(lbl, "rt_ext_bytes_default_reg"))
+                  )
+                );
+              }
               case 102n:
               {
                 return (

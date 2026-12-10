@@ -1639,7 +1639,7 @@
                   (exps (if (pairp ffi) (cdr ffi) nil))
                   (cbs (xa-ffi-collect-callbacks cmod0b))
                   (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-                  (extra-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls)))
+                  (extra-roots (xa-append-fast (if lib-p (xa-ffi-eb-rt-roots) nil) (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p has-ffi bclo-flbls))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
                   (rt-lbl-map (xa-acr-lib-rt-lbls lib-p merged-lbls (cdr rt-pr)))
@@ -1694,7 +1694,7 @@
                            (cdr data-split)))
                   (ncode (xa-norm-insts code-all))
                   (ndata (xa-norm-insts (xa-append-fast (car rt-split) (xa-append-fast acr-data udata))))
-                  (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names pfx) (list "main"))
+                  (watch (xa-obj-str-set-loop (if lib-p (xa-ffi-lifecycle-names-for-tgt pfx td1) (list "main"))
                            (xa-obj-str-set-loop (xa-obj-export-c-syms exps nil) (map))))
                   (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
                   (def-m (->> (put (map) "xa_bss_base" t)
@@ -1709,7 +1709,7 @@
                   (_xchk (xa-obj-check-exts ext-syms (xa-obj-str-set-loop acr-exts (xa-obj-allowed-exts-td exts td1))))
                   (exp-csyms (xa-obj-export-c-syms exps nil))
                   (gdefs (if lib-p
-                           (xa-append-fast (xa-ffi-lifecycle-names pfx) exp-csyms)
+                           (xa-append-fast (xa-ffi-lifecycle-names-for-tgt pfx td1) exp-csyms)
                            (cons "main" exp-csyms))))
              (cons (xa-obj-elf-emit
                      (xa-emit-x64-obj-bundle-opts ncode ndata (cadr rt-split) gdefs ext-syms

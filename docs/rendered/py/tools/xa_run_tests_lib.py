@@ -442,6 +442,7 @@ def xa_run_tests_lib__xrt_fmt_check_test_files_a() -> list[str]:
         "tests/multi_target/gc_los_nonmoving_test.aln",
         "tests/multi_target/rt_hamt_str_perf_test.aln",
         "tests/multi_target/rt_gc_num_perf_test.aln",
+        "tests/multi_target/r2_ext_bytes_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",

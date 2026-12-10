@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 168 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -711,8 +711,8 @@ export function xaFfiCheckAbiRegs(params: unknown, isa: unknown, ctx: unknown): 
   }
 }
 
-/** Return the 5 logical C lifecycle export names with `--lib-prefix` applied. */
-export function xaFfiLifecycleNames(libPfx: unknown): unknown {
+/** Return the 5 core C lifecycle export names with `--lib-prefix` applied (used on Win64 and Wasm32). */
+export function xaFfiLifecycleNamesCore(libPfx: unknown): unknown {
   return [
     (libPfx + "alien_abi_version"),
     (libPfx + "alien_lib_init"),
@@ -720,6 +720,64 @@ export function xaFfiLifecycleNames(libPfx: unknown): unknown {
     (libPfx + "alien_lib_shutdown"),
     (libPfx + "alien_last_error")
   ];
+}
+
+/** Return the 13 R2 ext-bytes runtime routine names rooted by POSIX `--lib` lifecycle wrappers. */
+export function xaFfiEbRtRoots(): unknown {
+  return [
+    "rt_lib_ext_bytes_registry_init",
+    "rt_lib_ext_bytes_bind_registry",
+    "rt_lib_ext_bytes_disable_host_reg",
+    "rt_lib_ext_bytes_set_va_cap",
+    "rt_lib_ext_bytes_va_reserve",
+    "rt_lib_ext_bytes_va_release",
+    "rt_lib_ext_bytes_va_quarantine_raw",
+    "rt_lib_ext_bytes_register",
+    "rt_lib_ext_bytes_pin",
+    "rt_lib_ext_bytes_unpin",
+    "rt_lib_ext_bytes_revoke",
+    "rt_lib_ext_bytes_force_revoke_tag",
+    "rt_lib_ext_bytes_force_revoke_thread"
+  ];
+}
+
+/** Return true when `tgt-desc` supports the 13 POSIX native R2 ext-bytes host-mapping lifecycle exports. */
+export function xaFfiTgtHasEbHostP(tgtDesc: unknown): unknown {
+  return (
+    al_bool((tgtDesc === null)) ||
+    (al_bool((!al_truthy(xaTgtWasmP(tgtDesc)))) && al_bool((!al_truthy(xaTgtWin64AbiP(tgtDesc)))))
+  );
+}
+
+/** Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied. */
+export function xaFfiLifecycleNames(libPfx: unknown): unknown {
+  return xaAppendFast(
+    xaFfiLifecycleNamesCore(libPfx),
+    [
+      (libPfx + "alien_ext_bytes_registry_init"),
+      (libPfx + "alien_ext_bytes_bind_registry"),
+      (libPfx + "alien_ext_bytes_disable_host_reg"),
+      (libPfx + "alien_ext_bytes_set_va_cap"),
+      (libPfx + "alien_ext_bytes_va_reserve"),
+      (libPfx + "alien_ext_bytes_va_release"),
+      (libPfx + "alien_ext_bytes_va_quarantine_raw"),
+      (libPfx + "alien_ext_bytes_register"),
+      (libPfx + "alien_ext_bytes_pin"),
+      (libPfx + "alien_ext_bytes_unpin"),
+      (libPfx + "alien_ext_bytes_revoke"),
+      (libPfx + "alien_ext_bytes_force_revoke_tag"),
+      (libPfx + "alien_ext_bytes_force_revoke_thread")
+    ]
+  );
+}
+
+/** Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32. */
+export function xaFfiLifecycleNamesForTgt(libPfx: unknown, tgtDesc: unknown): unknown {
+  if (al_truthy(xaFfiTgtHasEbHostP(tgtDesc))) {
+    return xaFfiLifecycleNames(libPfx);
+  } else {
+    return xaFfiLifecycleNamesCore(libPfx);
+  }
 }
 
 /** Normalize a logical C symbol name to its target linker symbol name by prepending `sym-pfx`. */
@@ -2437,15 +2495,86 @@ export function xaFfiHeaderExportNames(exports: unknown, seen: unknown): unknown
   }
 }
 
-/** Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports. */
-export function xaFfiEmitHeaderExt(exports: unknown, externs: unknown, libPfx: unknown): unknown {
+/** Hex-encode ASCII prefix bytes so case-distinct prefixes (e.g. `db_` vs `DB_`) get collision-free header guards. */
+// local
+function xaFfiHexNibble(n: unknown): unknown {
+  return al_sub("0123456789ABCDEF", n, al_wrap((n + 1n)));
+}
+
+/** Tail-recursively hex-encode `s` from index `i` to `n`. */
+// local
+function xaFfiHexEncodeLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return xaFfiJoinStrs(reverse(acc), "");
+  } else {
+    const b = al_at(s, i);
+    const hi = xaFfiHexNibble(((b >> 4n) & 15n));
+    const lo = xaFfiHexNibble((b & 15n));
+    return xaFfiHexEncodeLoop(s, al_wrap((i + 1n)), n, cons((hi + lo), acc));
+  }
+}
+
+/** Emit the shared versioned ExtBytesRegistry v1 typedef and constants wrapped in ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED. */
+// local
+function xaFfiEmitEbRegistryBlock(): unknown {
+  return xaFfiJoinStrs([
+    "#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n",
+    "#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n",
+    "#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+    "#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+    "#define EXT_BYTES_REGISTRY_ABI_V1 1U\n",
+    "#define EXT_BYTES_UNMAP_NONE 0U\n",
+    "#define EXT_BYTES_UNMAP_MUNMAP 1U\n",
+    "#define EXT_BYTES_REVOKE_RETRYABLE 0U\n",
+    "#define EXT_BYTES_REVOKE_QUARANTINE 1U\n",
+    "#define EXT_BYTES_OK 0\n",
+    "#define EXT_BYTES_ERR_INVAL (-1)\n",
+    "#define EXT_BYTES_ERR_BUSY (-2)\n",
+    "#define EXT_BYTES_ERR_NOMEM (-3)\n",
+    "#define EXT_BYTES_ERR_VA_CAP (-4)\n",
+    "#define EXT_BYTES_ERR_RANGE (-5)\n",
+    "#define EXT_BYTES_ERR_ALIGN (-6)\n",
+    "#define EXT_BYTES_ERR_OVERLAP (-7)\n",
+    "#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n",
+    "#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n",
+    "#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n",
+    "#define EXT_BYTES_ERR_PINNED (-11)\n",
+    "#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n",
+    "#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n",
+    "#define EXT_BYTES_ERR_TABLE_FULL (-14)\n",
+    "typedef struct ExtBytesRegistry {\n",
+    "    uint64_t magic;\n",
+    "    uint32_t abi_version;\n",
+    "    uint32_t reg_size;\n",
+    "    uint64_t va_lock;\n",
+    "    uint64_t next_owner_id;\n",
+    "    uint64_t next_gen;\n",
+    "    uint64_t va_cap;\n",
+    "    uint64_t va_reserved;\n",
+    "    uint64_t r_ptr;\n",
+    "    uint64_t r_len;\n",
+    "    uint64_t r_cap;\n",
+    "    uint64_t next_res_id;\n",
+    "    uint64_t f_ptr;\n",
+    "    uint64_t f_len;\n",
+    "    uint64_t f_cap;\n",
+    "    uint64_t reserved0;\n",
+    "    uint64_t reserved1;\n",
+    "} ExtBytesRegistry;\n",
+    "#endif /* ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED */\n\n"
+  ], "");
+}
+
+/** Target-aware C99/C++-compatible header emitter: omits the 13 POSIX R2 host-mapping exports on Win64 and Wasm32. */
+export function xaFfiEmitHeaderForTgt(exports: unknown, externs: unknown, libPfx: unknown, tgtDesc: unknown): unknown {
   const pfx = ((libPfx === null) ? "" : libPfx);
   if ((xaFfiLibPrefixValidP(pfx) === null)) {
     throw new Error(("FFI error: invalid --lib-prefix identifier: " + al_str(pfx)));
   } else {
+    const hasEb = xaFfiTgtHasEbHostP(tgtDesc);
     const guard = (
       (al_len(pfx) > 0n)
-        ? ("ALIEN_FFI_" + (xaFfiUpperAscii(pfx) + "_EXPORTS_H"))
+        ? ("ALIEN_FFI_HDR_" + (xaFfiHexEncodeLoop(pfx, 0n, al_len(pfx), null) + "_H"))
         : "ALIEN_FFI_EXPORTS_H"
     );
     const exportNames = xaFfiHeaderExportNames(exports, new Map());
@@ -2482,6 +2611,53 @@ export function xaFfiEmitHeaderExt(exports: unknown, externs: unknown, libPfx: u
       "\n\n"
     ], "");
     const incs = ("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n" + "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    const ebReg = (al_truthy(hasEb) ? xaFfiEmitEbRegistryBlock() : "");
+    const ebLife = (
+      al_truthy(hasEb)
+        ? xaFfiJoinStrs([
+          "/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_disable_host_reg(void);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_va_release(uint64_t res_id);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n",
+          "int64_t ",
+          pfx,
+          "alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_pin(int64_t slot_tok);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_unpin(int64_t slot_tok);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_revoke(int64_t slot_tok);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n",
+          "int32_t ",
+          pfx,
+          "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n"
+        ], "")
+        : "\n"
+    );
     const life = xaFfiJoinStrs([
       "/* Alien library lifecycle and error-reporting exports */\n",
       "uint32_t ",
@@ -2498,7 +2674,8 @@ export function xaFfiEmitHeaderExt(exports: unknown, externs: unknown, libPfx: u
       "alien_lib_shutdown(void);\n",
       "const char *",
       pfx,
-      "alien_last_error(void);\n\n"
+      "alien_last_error(void);\n",
+      ebLife
     ], "");
     const body = (
       (exports === null)
@@ -2506,8 +2683,13 @@ export function xaFfiEmitHeaderExt(exports: unknown, externs: unknown, libPfx: u
         : ("/* User-exported Alien functions (export-c) */\n" + (xaFfiEmitExportsLoopCbPfx(exports, cbMap, pfx, "") + "\n"))
     );
     const ftr = ("#ifdef __cplusplus\n}\n#endif\n\n#endif /* " + (guard + " */\n"));
-    return xaFfiJoinStrs([hdr, incs, cbSec, life, body, ftr], "");
+    return xaFfiJoinStrs([hdr, incs, ebReg, cbSec, life, body, ftr], "");
   }
+}
+
+/** Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports. */
+export function xaFfiEmitHeaderExt(exports: unknown, externs: unknown, libPfx: unknown): unknown {
+  return xaFfiEmitHeaderForTgt(exports, externs, libPfx, null);
 }
 
 /** Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry. */

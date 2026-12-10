@@ -432,7 +432,7 @@ function xaAirRtW1sGcMajorFastGeneric(): unknown {
         sym("progn"),
         [
           sym("if"),
-          [sym("=="), [sym("and"), [sym("shr"), 577282104n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+          [sym("=="), [sym("and"), [sym("shr"), 577282360n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
           [
             sym("progn"),
             [sym("set!"), sym("scan"), [sym("+"), sym("scan"), [sym("shr"), sym("hdr"), 8n]]],
@@ -1156,7 +1156,7 @@ export function xaAirRtW1sGcMajorSbinGeneric(): unknown {
         sym("progn"),
         [
           sym("if"),
-          [sym("=="), [sym("and"), [sym("shr"), 577282104n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+          [sym("=="), [sym("and"), [sym("shr"), 577282360n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
           [
             sym("progn"),
             [sym("set!"), sym("scan"), [sym("+"), sym("scan"), [sym("shr"), sym("hdr"), 8n]]],
@@ -2952,7 +2952,7 @@ function xaAirRtW1sGcArenaRoutinesPart05(): unknown {
                 sym("progn"),
                 [
                   sym("if"),
-                  [sym("=="), [sym("and"), [sym("shr"), 577282104n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
+                  [sym("=="), [sym("and"), [sym("shr"), 577282360n, [sym("shr"), sym("sub"), 3n]], 1n], 0n],
                   [sym("progn"), [sym("set!"), sym("scan"), [sym("+"), sym("scan"), sym("totb")]], [sym("continue")]]
                 ],
                 [
@@ -3308,6 +3308,7 @@ function xaAirRtW1sGcArenaRoutinesPart05(): unknown {
             sym("or"),
             [sym("=="), sym("sub"), 24n],
             [sym("=="), sym("sub"), 40n],
+            [sym("=="), sym("sub"), 64n],
             [sym("=="), sym("sub"), 120n],
             [sym("=="), sym("sub"), 152n],
             [sym("=="), sym("sub"), 176n],
@@ -3491,6 +3492,7 @@ function xaAirRtW1sGcArenaRoutinesPart06(): unknown {
                       [sym("=="), sym("sub"), 24n],
                       [sym("=="), sym("sub"), 32n],
                       [sym("=="), sym("sub"), 40n],
+                      [sym("=="), sym("sub"), 64n],
                       [sym("=="), sym("sub"), 104n],
                       [sym("=="), sym("sub"), 120n],
                       [sym("=="), sym("sub"), 152n],

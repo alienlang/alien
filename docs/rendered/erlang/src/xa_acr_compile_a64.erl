@@ -1714,10 +1714,17 @@ xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                     HasFfi = ((not (Exps =:= nil orelse Exps =:= [])) orelse
                         (not (Exts =:= nil orelse Exts =:= [])) orelse
                         (not (Cbs =:= nil orelse Cbs =:= []))),
+                    EbRoots = case al_truthy(LibP1) of
+                        true -> xa_ffi_eb_rt_roots();
+                        false -> nil
+                    end,
                     ExtraRoots = xa_obj_a64_darwin_main_roots(
                         AppleP,
                         LibP1,
-                        xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP1, HasFfi, BcloFlbls))
+                        xa_append_fast(
+                            EbRoots,
+                            xa_append_fast(URefs, xa_obj_rt_roots_for(Cmod0c, LibP1, HasFfi, BcloFlbls))
+                        )
                     ),
                     RtPr = xa_air_rt_shaken_mod_and_lbl_map_opts(Td1, nil, ExtraRoots, nil),
                     RtMod = al_car(RtPr),
@@ -1826,7 +1833,7 @@ xa_acr_compile_a64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                     DataAll = xa_append_fast(al_car(RtSplit), xa_append_fast(AcrData, Udata)),
                     ExpCsyms = xa_obj_export_c_syms(Exps, nil),
                     Gdefs = case al_truthy(LibP1) of
-                        true -> xa_append_fast(xa_ffi_lifecycle_names(Pfx), ExpCsyms);
+                        true -> xa_append_fast(xa_ffi_lifecycle_names_for_tgt(Pfx, Td1), ExpCsyms);
                         false -> al_cons("main", ExpCsyms)
                     end,
                     Opts = [

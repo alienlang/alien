@@ -2703,7 +2703,10 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       const exps = (pairp(ffi) ? tail(ffi) : null);
       const cbs = xaFfiCollectCallbacks(cmod0b);
       const hasFfi = (al_bool((!(exps === null))) || (al_bool((!(exts === null))) || al_bool((!(cbs === null)))));
-      const extraRoots = xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls));
+      const extraRoots = xaAppendFast(
+        (al_truthy(libP) ? xaFfiEbRtRoots() : null),
+        xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+      );
       const rtPr = xaAirRtShakenModAndLblMapOpts(td1, null, extraRoots, null);
       const rtMod = head(rtPr);
       const rtLblMap = xaAcrLibRtLbls(libP, mergedLbls, tail(rtPr));
@@ -2765,7 +2768,7 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       const ncode = xaNormInsts(codeAll);
       const ndata = xaNormInsts(xaAppendFast(head(rtSplit), xaAppendFast(acrData, udata)));
       const watch = xaObjStrSetLoop(
-        (al_truthy(libP) ? xaFfiLifecycleNames(pfx) : ["main"]),
+        (al_truthy(libP) ? xaFfiLifecycleNamesForTgt(pfx, td1) : ["main"]),
         xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map())
       );
       const _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, new Map()));
@@ -2780,7 +2783,11 @@ export function xaAcrCompileX64ObjTdFpc(forms: unknown, td: unknown, o2P: unknow
       const acrExts = xaAirRtPalExtNamesLoop(optRforms0, null);
       const _xchk = xaObjCheckExts(extSyms, xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)));
       const expCsyms = xaObjExportCSyms(exps, null);
-      const gdefs = (al_truthy(libP) ? xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) : cons("main", expCsyms));
+      const gdefs = (
+        al_truthy(libP)
+          ? xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms)
+          : cons("main", expCsyms)
+      );
       return cons(
         xaObjElfEmit(
           xaEmitX64ObjBundleOpts(

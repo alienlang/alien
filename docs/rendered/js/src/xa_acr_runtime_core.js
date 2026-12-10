@@ -1243,7 +1243,7 @@ function xaAcrRtCoreTcPoolGet() {
             [
               sym("call-void"),
               "rt_acr_madvise_pages",
-              [sym("+"), sym("tc"), 73728n],
+              [sym("+"), sym("tc"), 73760n],
               [sym("+"), sym("tc"), 122880n],
               sym("pg")
             ]
@@ -2629,6 +2629,7 @@ function xaAcrRtCoreMsgPool() {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("v")]],
       [
         sym("let"),
         [[sym("msg"), sym("i64"), [sym("call"), "rt_acr_msg_alloc"]]],
@@ -6940,6 +6941,7 @@ function xaAcrRtCoreCapCopy() {
                         [
                           sym("or"),
                           [sym("=="), sym("sub"), 24n],
+                          [sym("=="), sym("sub"), 64n],
                           [sym("=="), sym("sub"), 120n],
                           [sym("=="), sym("sub"), 152n],
                           [sym("=="), sym("sub"), 176n],

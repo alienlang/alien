@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 160 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 168 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -206,6 +206,12 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -1138,8 +1144,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Return the 5 logical C lifecycle export names with `--lib-prefix` applied.
-[[nodiscard]] AlVal xa_ffi_lifecycle_names(auto lib_pfx) {
+/// Return the 5 core C lifecycle export names with `--lib-prefix` applied (used on Win64 and Wasm32).
+[[nodiscard]] AlVal xa_ffi_lifecycle_names_core(auto lib_pfx) {
   return al_list(
     al_cat(lib_pfx, "alien_abi_version"),
     al_cat(lib_pfx, "alien_lib_init"),
@@ -1147,6 +1153,62 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_cat(lib_pfx, "alien_lib_shutdown"),
     al_cat(lib_pfx, "alien_last_error")
   );
+}
+
+/// Return the 13 R2 ext-bytes runtime routine names rooted by POSIX `--lib` lifecycle wrappers.
+[[nodiscard]] AlVal xa_ffi_eb_rt_roots() {
+  return al_list(
+    "rt_lib_ext_bytes_registry_init",
+    "rt_lib_ext_bytes_bind_registry",
+    "rt_lib_ext_bytes_disable_host_reg",
+    "rt_lib_ext_bytes_set_va_cap",
+    "rt_lib_ext_bytes_va_reserve",
+    "rt_lib_ext_bytes_va_release",
+    "rt_lib_ext_bytes_va_quarantine_raw",
+    "rt_lib_ext_bytes_register",
+    "rt_lib_ext_bytes_pin",
+    "rt_lib_ext_bytes_unpin",
+    "rt_lib_ext_bytes_revoke",
+    "rt_lib_ext_bytes_force_revoke_tag",
+    "rt_lib_ext_bytes_force_revoke_thread"
+  );
+}
+
+/// Return true when `tgt-desc` supports the 13 POSIX native R2 ext-bytes host-mapping lifecycle exports.
+[[nodiscard]] AlVal xa_ffi_tgt_has_eb_host_p(auto tgt_desc) {
+  return (al_is_null(tgt_desc) ||
+    ((!al_truthy(xa_tgt_wasm_p(tgt_desc))) && (!al_truthy(xa_tgt_win64_abi_p(tgt_desc)))));
+}
+
+/// Return the 18 logical C lifecycle export names (5 core + 13 R2 ext-bytes) with `--lib-prefix` applied.
+[[nodiscard]] AlVal xa_ffi_lifecycle_names(auto lib_pfx) {
+  return xa_append_fast(
+    xa_ffi_lifecycle_names_core(lib_pfx),
+    al_list(
+      al_cat(lib_pfx, "alien_ext_bytes_registry_init"),
+      al_cat(lib_pfx, "alien_ext_bytes_bind_registry"),
+      al_cat(lib_pfx, "alien_ext_bytes_disable_host_reg"),
+      al_cat(lib_pfx, "alien_ext_bytes_set_va_cap"),
+      al_cat(lib_pfx, "alien_ext_bytes_va_reserve"),
+      al_cat(lib_pfx, "alien_ext_bytes_va_release"),
+      al_cat(lib_pfx, "alien_ext_bytes_va_quarantine_raw"),
+      al_cat(lib_pfx, "alien_ext_bytes_register"),
+      al_cat(lib_pfx, "alien_ext_bytes_pin"),
+      al_cat(lib_pfx, "alien_ext_bytes_unpin"),
+      al_cat(lib_pfx, "alien_ext_bytes_revoke"),
+      al_cat(lib_pfx, "alien_ext_bytes_force_revoke_tag"),
+      al_cat(lib_pfx, "alien_ext_bytes_force_revoke_thread")
+    )
+  );
+}
+
+/// Target-aware lifecycle export list: 18 names on POSIX native targets, 5 core names on Win64 and Wasm32.
+[[nodiscard]] AlVal xa_ffi_lifecycle_names_for_tgt(auto lib_pfx, auto tgt_desc) {
+  if (al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc))) {
+    return xa_ffi_lifecycle_names(lib_pfx);
+  } else {
+    return xa_ffi_lifecycle_names_core(lib_pfx);
+  }
 }
 
 /// Normalize a logical C symbol name to its target linker symbol name by prepending `sym-pfx`.
@@ -3118,13 +3180,87 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
-/// Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
-[[nodiscard]] AlVal xa_ffi_emit_header_ext(auto exports, auto externs, auto lib_pfx) {
+/// Hex-encode ASCII prefix bytes so case-distinct prefixes (e.g. `db_` vs `DB_`) get collision-free header guards.
+// local
+[[nodiscard]] AlVal xa_ffi_hex_nibble(auto n) {
+  return al_sub("0123456789ABCDEF", n, al_fx_add(n, int64_t{1}));
+}
+
+/// Tail-recursively hex-encode `s` from index `i` to `n`.
+// local
+[[nodiscard]] AlVal xa_ffi_hex_encode_loop(auto s, auto i, auto n, auto acc) {
+  if (i >= n) {
+    return xa_ffi_join_strs(al_reverse(acc), "");
+  } else {
+    const auto b = al_at(s, i);
+    const auto hi = xa_ffi_hex_nibble((al_shr(b, int64_t{4}) & int64_t{15}));
+    const auto lo = xa_ffi_hex_nibble((b & int64_t{15}));
+    return xa_ffi_hex_encode_loop(s, al_fx_add(i, int64_t{1}), n, al_cons(al_cat(hi, lo), acc));
+  }
+}
+
+/// Emit the shared versioned ExtBytesRegistry v1 typedef and constants wrapped in ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED.
+// local
+[[nodiscard]] AlVal xa_ffi_emit_eb_registry_block() {
+  return xa_ffi_join_strs(
+    al_list(
+      "#ifndef ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED\n",
+      "#define ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED 1\n",
+      "#define EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+      "#define ALIEN_EXT_BYTES_REGISTRY_MAGIC 0x5232455854425954ULL\n",
+      "#define EXT_BYTES_REGISTRY_ABI_V1 1U\n",
+      "#define EXT_BYTES_UNMAP_NONE 0U\n",
+      "#define EXT_BYTES_UNMAP_MUNMAP 1U\n",
+      "#define EXT_BYTES_REVOKE_RETRYABLE 0U\n",
+      "#define EXT_BYTES_REVOKE_QUARANTINE 1U\n",
+      "#define EXT_BYTES_OK 0\n",
+      "#define EXT_BYTES_ERR_INVAL (-1)\n",
+      "#define EXT_BYTES_ERR_BUSY (-2)\n",
+      "#define EXT_BYTES_ERR_NOMEM (-3)\n",
+      "#define EXT_BYTES_ERR_VA_CAP (-4)\n",
+      "#define EXT_BYTES_ERR_RANGE (-5)\n",
+      "#define EXT_BYTES_ERR_ALIGN (-6)\n",
+      "#define EXT_BYTES_ERR_OVERLAP (-7)\n",
+      "#define EXT_BYTES_ERR_OWNER_EXHAUSTED (-8)\n",
+      "#define EXT_BYTES_ERR_GEN_EXHAUSTED (-9)\n",
+      "#define EXT_BYTES_ERR_ACTIVE_FRAME (-10)\n",
+      "#define EXT_BYTES_ERR_PINNED (-11)\n",
+      "#define EXT_BYTES_ERR_INVALID_SLOT (-12)\n",
+      "#define EXT_BYTES_ERR_UNMAP_FAILED (-13)\n",
+      "#define EXT_BYTES_ERR_TABLE_FULL (-14)\n",
+      "typedef struct ExtBytesRegistry {\n",
+      "    uint64_t magic;\n",
+      "    uint32_t abi_version;\n",
+      "    uint32_t reg_size;\n",
+      "    uint64_t va_lock;\n",
+      "    uint64_t next_owner_id;\n",
+      "    uint64_t next_gen;\n",
+      "    uint64_t va_cap;\n",
+      "    uint64_t va_reserved;\n",
+      "    uint64_t r_ptr;\n",
+      "    uint64_t r_len;\n",
+      "    uint64_t r_cap;\n",
+      "    uint64_t next_res_id;\n",
+      "    uint64_t f_ptr;\n",
+      "    uint64_t f_len;\n",
+      "    uint64_t f_cap;\n",
+      "    uint64_t reserved0;\n",
+      "    uint64_t reserved1;\n",
+      "} ExtBytesRegistry;\n",
+      "#endif /* ALIEN_EXT_BYTES_REGISTRY_V1_DEFINED */\n\n"
+    ),
+    ""
+  );
+}
+
+/// Target-aware C99/C++-compatible header emitter: omits the 13 POSIX R2 host-mapping exports on Win64 and Wasm32.
+[[nodiscard]] AlVal xa_ffi_emit_header_for_tgt(auto exports, auto externs, auto lib_pfx, auto tgt_desc) {
   const auto pfx = al_if(al_is_null(lib_pfx), [&]() { return ""; }, [&]() { return lib_pfx; });
   if (al_is_null(xa_ffi_lib_prefix_valid_p(pfx))) {
     throw std::runtime_error(al_str(al_cat("FFI error: invalid --lib-prefix identifier: ", al_str(pfx))));
   } else {
-    const auto guard = al_if((al_len(pfx) > int64_t{0}), [&]() { return al_cat("ALIEN_FFI_", al_cat(xa_ffi_upper_ascii(pfx), "_EXPORTS_H")); }, [&]() { return "ALIEN_FFI_EXPORTS_H"; });
+    const auto has_eb = xa_ffi_tgt_has_eb_host_p(tgt_desc);
+    const auto guard = al_if((al_len(pfx) > int64_t{0}), [&]() { return al_cat("ALIEN_FFI_HDR_", al_cat(xa_ffi_hex_encode_loop(pfx, int64_t{0}, al_len(pfx), nullptr), "_H")); }, [&]() { return "ALIEN_FFI_EXPORTS_H"; });
     const auto export_names = xa_ffi_header_export_names(exports, AlMap{});
     const auto cb_r1 = xa_ffi_collect_cb_typedefs_decls(
       externs,
@@ -3172,6 +3308,58 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       ""
     );
     const auto incs = al_cat("#include <stdint.h>\n#include <stddef.h>\n#include <stdbool.h>\n\n", "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    const auto eb_reg = al_if(al_truthy(has_eb), [&]() { return xa_ffi_emit_eb_registry_block(); }, [&]() { return ""; });
+    const auto eb_life = [&]() -> AlVal {
+      if (al_truthy(has_eb)) {
+        return xa_ffi_join_strs(
+          al_list(
+            "/* Runtime Request R2 ext-bytes host mapping lifecycle exports */\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_registry_init(ExtBytesRegistry *reg, size_t reg_size, uint32_t abi_version);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_bind_registry(ExtBytesRegistry *reg);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_disable_host_reg(void);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_set_va_cap(uint64_t cap_bytes);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_va_release(uint64_t res_id);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_va_quarantine_raw(uint64_t res_id, uint64_t foot_lo, uint64_t foot_hi);\n",
+            "int64_t ",
+            pfx,
+            "alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_pin(int64_t slot_tok);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_unpin(int64_t slot_tok);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_revoke(int64_t slot_tok);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_force_revoke_tag(uint64_t owner_tag, uint32_t flags);\n",
+            "int32_t ",
+            pfx,
+            "alien_ext_bytes_force_revoke_thread(uint32_t flags);\n\n"
+          ),
+          ""
+        );
+      } else {
+        return "\n";
+      }
+    }();
     const auto life = xa_ffi_join_strs(
       al_list(
         "/* Alien library lifecycle and error-reporting exports */\n",
@@ -3189,14 +3377,20 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
         "alien_lib_shutdown(void);\n",
         "const char *",
         pfx,
-        "alien_last_error(void);\n\n"
+        "alien_last_error(void);\n",
+        eb_life
       ),
       ""
     );
     const auto body = al_if(al_is_null(exports), [&]() { return ""; }, [&]() { return al_cat("/* User-exported Alien functions (export-c) */\n", al_cat(xa_ffi_emit_exports_loop_cb_pfx(exports, cb_map, pfx, ""), "\n")); });
     const auto ftr = al_cat("#ifdef __cplusplus\n}\n#endif\n\n#endif /* ", al_cat(guard, " */\n"));
-    return xa_ffi_join_strs(al_list(hdr, incs, cb_sec, life, body, ftr), "");
+    return xa_ffi_join_strs(al_list(hdr, incs, eb_reg, cb_sec, life, body, ftr), "");
   }
+}
+
+/// Emit a deterministic, C99/C++-compatible header with deduplicated callback typedefs, lifecycle exports, and user exports.
+[[nodiscard]] AlVal xa_ffi_emit_header_ext(auto exports, auto externs, auto lib_pfx) {
+  return xa_ffi_emit_header_for_tgt(exports, externs, lib_pfx, nullptr);
 }
 
 /// Emit a deterministic, C99/C++-compatible header declaring the 5 lifecycle exports and every `(export-c ...)` entry.

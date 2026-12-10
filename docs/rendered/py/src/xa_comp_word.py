@@ -681,7 +681,15 @@ def xa_word_rt_nogc_p(rtn):
                     "rt_b_crc32_ieee_str",
                     "rt_b_crc32_ieee_u8_vec",
                     "rt_b_adler32_update",
-                    "rt_b_adler32_combine"
+                    "rt_b_adler32_combine",
+                    "rt_ext_bytes_len",
+                    "rt_ext_bytes_u8_at",
+                    "rt_ext_bytes_u16_at",
+                    "rt_ext_bytes_u32_at",
+                    "rt_ext_bytes_eq",
+                    "rt_ext_bytes_eq_str_at",
+                    "rt_ext_bytes_cmp_str_range",
+                    "rt_ext_bytes_crc32c"
                 )
             )
         )
@@ -709,7 +717,13 @@ def xa_word_rt_arity2_p(rtn):
                             "rt_b_bytes_hmac_sha1",
                             "rt_b_bytes_hmac_sha256_mac",
                             "rt_b_secret_slot_aes128_ecb",
-                            "rt_b_secret_slot_ct_eq"
+                            "rt_b_secret_slot_ct_eq",
+                            "rt_ext_bytes_u8_at",
+                            "rt_ext_bytes_u16_at",
+                            "rt_ext_bytes_u32_at",
+                            "rt_ext_bytes_i64_at",
+                            "rt_ext_bytes_u64_at",
+                            "rt_ext_bytes_eq"
                         ),
                         lambda: (
                             al_equal(rtn, "rt_keccak4x_hw") or
@@ -756,6 +770,9 @@ def xa_word_rt_arity1_p(rtn):
                     "rt_b_bytes_keccak_f1600_4x",
                     "rt_pqc_hw_probe",
                     "rt_media_hw_probe",
+                    "rt_ext_bytes_from_str",
+                    "rt_ext_bytes_len",
+                    "rt_ffi_ext_bytes_wrap",
                     "rt_b_secret_slot_from_bytes",
                     "rt_b_secret_slot_random",
                     "rt_b_secret_slot_len",
@@ -795,7 +812,10 @@ def xa_word_rt_arity3_p(rtn):
         "rt_b_u8_vec_set_u32",
         "rt_fbip_u8_vec_set_u32",
         "rt_b_u8_vec_set_u56",
-        "rt_fbip_u8_vec_set_u56"
+        "rt_fbip_u8_vec_set_u56",
+        "rt_ext_bytes_slice",
+        "rt_ext_bytes_to_str",
+        "rt_ext_bytes_eq_str_at"
     )
 
 # Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
@@ -873,6 +893,8 @@ def xa_word_rt_arity4_p(rtn):
         "rt_b_bytes_chacha20_poly1305_open",
         "rt_b_bytes_aes256_gcm_siv_seal",
         "rt_b_bytes_aes256_gcm_siv_open",
+        "rt_ext_bytes_crc32c",
+        "rt_ext_bytes_cmp_str_range",
         "rt_b_secret_slot_hkdf_expand",
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",

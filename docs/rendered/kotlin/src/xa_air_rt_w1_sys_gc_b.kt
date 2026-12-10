@@ -598,7 +598,7 @@ private fun xaAirRtW1sRtW1sGcScanMinorLoopGenericScan(): Any? {
                 "progn",
                 listOf(
                     "if",
-                    listOf("==", listOf("and", listOf("shr", 577282104L, listOf("shr", "sub", 3L)), 1L), 0L),
+                    listOf("==", listOf("and", listOf("shr", 577282360L, listOf("shr", "sub", 3L)), 1L), 0L),
                     listOf("progn", listOf("set!", "scan", listOf("+", "scan", "totb")), listOf("continue"))
                 ),
                 listOf(
@@ -3511,6 +3511,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart01(): Any? {
                             "or",
                             listOf("==", "sub", 24L),
                             listOf("==", "sub", 40L),
+                            listOf("==", "sub", 64L),
                             listOf("==", "sub", 120L),
                             listOf("==", "sub", 152L),
                             listOf("==", "sub", 176L),
@@ -4544,6 +4545,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart04(): Any? {
                             "or",
                             listOf("==", "sub", 24L),
                             listOf("==", "sub", 40L),
+                            listOf("==", "sub", 64L),
                             listOf("==", "sub", 120L),
                             listOf("==", "sub", 152L),
                             listOf("==", "sub", 176L),
@@ -6442,7 +6444,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart11(): Any? {
                             ),
                             listOf(
                                 "if",
-                                listOf("!=", listOf("and", listOf("shr", 577282106L, listOf("shr", "sub", 3L)), 1L), 0L),
+                                listOf("!=", listOf("and", listOf("shr", 577282362L, listOf("shr", "sub", 3L)), 1L), 0L),
                                 listOf("ret", listOf("or", "dst", "tg"), "dst")
                             ),
                             listOf("ret", listOf("or", "dst", "tg"), 0L)
@@ -6601,7 +6603,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart12(): Any? {
                                                 ),
                                                 listOf(
                                                     "if",
-                                                    listOf("!=", listOf("and", listOf("shr", 38305832L, listOf("shr", "sub", 3L)), 1L), 0L),
+                                                    listOf("!=", listOf("and", listOf("shr", 38306088L, listOf("shr", "sub", 3L)), 1L), 0L),
                                                     listOf(
                                                         "progn",
                                                         listOf("set!", "sb", listOf("+", "cur", 8L)),
@@ -6738,6 +6740,11 @@ private fun xaAirRtW1sGcArenaRoutinesBPart13(): Any? {
                 "let",
                 listOf(listOf("tg", "i64", listOf("and", "v", 7L))),
                 listOf("if", listOf("or", listOf("==", "tg", 0L), listOf("==", "v", 7L)), listOf("ret", "v")),
+                listOf(
+                    "impl",
+                    listOf("wasm32", listOf("progn")),
+                    listOf("portable", listOf("call-void", "rt_ext_bytes_prescan_no_host", "v"))
+                ),
                 listOf(
                     "let*",
                     listOf(
@@ -7183,7 +7190,7 @@ private fun xaAirRtW1sGcArenaRoutinesBPart14(): Any? {
                     listOf("call-void", "rt_w1s_fwd_range", listOf("+", "p", 8L), listOf("+", "p", 24L)),
                     listOf(
                         "if",
-                        listOf("!=", listOf("and", listOf("shr", 38305832L, listOf("shr", "sub", 3L)), 1L), 0L),
+                        listOf("!=", listOf("and", listOf("shr", 38306088L, listOf("shr", "sub", 3L)), 1L), 0L),
                         listOf("call-void", "rt_w1s_fwd_range", listOf("+", "p", 8L), listOf("+", "p", 16L)),
                         listOf(
                             "if",

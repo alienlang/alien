@@ -1492,33 +1492,38 @@ xa_air_l_eval(Expr, Env, InTail, WantMv, Kstk, St) ->
                                                 true -> xa_air_l_cont([err, al_cdr(al_car(Lr))], Kstk, al_cdr(Lr));
                                                 false -> xa_air_l_return([ok, al_cdr(al_car(Lr))], InTail, WantMv, Kstk, al_cdr(Lr))
                                             end;
-                                            false -> case al_truthy(xa_air_l_builtin_sym_p(Bnm)) of
-                                                true -> Bi = xa_air_l_rt_builtin(Bnm),
-                                                Cap0 = case (Bi =:= nil orelse Bi =:= []) of
-                                                    true -> xa_op_required_cap(Bnm);
-                                                    false -> al_nth(3, Bi)
-                                                end,
-                                                Cap = case ((Cap0 =:= "dyn") andalso al_truthy(xa_air_l_pure_clo_ok_p(St))) of
-                                                    true -> nil;
-                                                    false -> Cap0
-                                                end,
-                                                Attrs_1 = case (Cap =:= nil orelse Cap =:= []) of
-                                                    true -> nil;
-                                                    false -> [["cap", Cap]]
-                                                end,
-                                                St0_1 = case (Cap =:= nil orelse Cap =:= []) of
-                                                    true -> St;
-                                                    false -> xa_air_l_st_add_cap(St, xa_air_cap_bit(Cap))
-                                                end,
-                                                R_7 = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [['imm-sym', Nm]], Attrs_1, St0_1),
-                                                xa_air_l_return([ok, al_car(R_7)], InTail, WantMv, Kstk, al_cdr(R_7));
-                                                false -> case (Nm =:= "t") of
-                                                    true -> R_8 = xa_air_l_emit_t(St),
-                                                    xa_air_l_return([ok, al_car(R_8)], InTail, WantMv, Kstk, al_cdr(R_8));
-                                                    false -> case (Nm =:= "nil") of
-                                                        true -> R_9 = xa_air_l_emit_nil(St),
-                                                        xa_air_l_return([ok, al_car(R_9)], InTail, WantMv, Kstk, al_cdr(R_9));
-                                                        false -> xa_air_l_cont([err, ("Unbound variable: " ++ Nm)], Kstk, St)
+                                            false -> case (al_truthy(xa_air_l_builtin_sym_p(Bnm)) andalso
+                                                (Bnm =:= "ffi-ext-bytes-wrap") andalso
+                                                al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(St)))) of
+                                                true -> xa_air_l_cont([err, "ffi-ext-bytes-wrap is not supported on wasm32"], Kstk, St);
+                                                false -> case al_truthy(xa_air_l_builtin_sym_p(Bnm)) of
+                                                    true -> Bi = xa_air_l_rt_builtin(Bnm),
+                                                    Cap0 = case (Bi =:= nil orelse Bi =:= []) of
+                                                        true -> xa_op_required_cap(Bnm);
+                                                        false -> al_nth(3, Bi)
+                                                    end,
+                                                    Cap = case ((Cap0 =:= "dyn") andalso al_truthy(xa_air_l_pure_clo_ok_p(St))) of
+                                                        true -> nil;
+                                                        false -> Cap0
+                                                    end,
+                                                    Attrs_1 = case (Cap =:= nil orelse Cap =:= []) of
+                                                        true -> nil;
+                                                        false -> [["cap", Cap]]
+                                                    end,
+                                                    St0_1 = case (Cap =:= nil orelse Cap =:= []) of
+                                                        true -> St;
+                                                        false -> xa_air_l_st_add_cap(St, xa_air_cap_bit(Cap))
+                                                    end,
+                                                    R_7 = xa_air_l_emit1_attrs("clo", "val", "h.clo.new", [['imm-sym', Nm]], Attrs_1, St0_1),
+                                                    xa_air_l_return([ok, al_car(R_7)], InTail, WantMv, Kstk, al_cdr(R_7));
+                                                    false -> case (Nm =:= "t") of
+                                                        true -> R_8 = xa_air_l_emit_t(St),
+                                                        xa_air_l_return([ok, al_car(R_8)], InTail, WantMv, Kstk, al_cdr(R_8));
+                                                        false -> case (Nm =:= "nil") of
+                                                            true -> R_9 = xa_air_l_emit_nil(St),
+                                                            xa_air_l_return([ok, al_car(R_9)], InTail, WantMv, Kstk, al_cdr(R_9));
+                                                            false -> xa_air_l_cont([err, ("Unbound variable: " ++ Nm)], Kstk, St)
+                                                        end
                                                     end
                                                 end
                                             end
