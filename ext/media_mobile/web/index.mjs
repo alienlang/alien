@@ -308,7 +308,7 @@ export class AlienMediaWasm {
     } catch (err) {
       this._poison(`amm: amm_wasm_last_error_len threw: ${err?.message ?? String(err)}`);
     }
-    if (elen < 0) {
+    if (!Number.isSafeInteger(elen) || elen < 0) {
       this._poison(`amm: amm_wasm_last_error_len returned invalid length ${elen}`);
     }
     if (elen === 0) return '';
@@ -324,7 +324,9 @@ export class AlienMediaWasm {
       this._poison('amm: amm_wasm_last_error_copy returned 0 trap sentinel for non-empty error');
     }
     const copied = Number(copiedRaw);
-    if (copied < 0) return '';
+    if (!Number.isSafeInteger(copied) || copied < 0 || copied > cap) {
+      this._poison(`amm: amm_wasm_last_error_copy returned invalid length ${copied}`);
+    }
     const view = new Uint8Array(e.memory.buffer, this._errPtr, copied);
     return textDecoder.decode(view);
   }
@@ -409,6 +411,9 @@ export class AlienMediaWasm {
     const pixelFormat = dv.getUint32(12, true);
     const oriWord = dv.getUint32(16, true);
     const outLen = dv.getUint32(20, true);
+    if (outLen > this._outCap) {
+      this._poison(`amm: decode output length ${outLen} exceeds exchange cap ${this._outCap}`);
+    }
     const pixels = new Uint8Array(this._exports.memory.buffer, this._outPtr, outLen).slice();
 
     return {
@@ -483,6 +488,9 @@ export class AlienMediaWasm {
 
     const dv = new DataView(this._exports.memory.buffer, this._metaPtr, 24);
     const outLen = dv.getUint32(20, true);
+    if (outLen > this._outCap) {
+      this._poison(`amm: encode output length ${outLen} exceeds exchange cap ${this._outCap}`);
+    }
     return new Uint8Array(this._exports.memory.buffer, this._outPtr, outLen).slice();
   }
 
