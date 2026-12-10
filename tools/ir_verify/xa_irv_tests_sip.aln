@@ -442,3 +442,2013 @@
           '((ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (str-x 31 28 224) (mov-rr 0 1) (movz 1 0 0) (bl "rt_call_clo")))))
     (list "a64-pos-r159-sa-overwritten" t
       (xav-a64-w6-catch-fn "xfn_r159p6" '((adr-lbl 11 ".Lj") (bl "rt_b_car")) '((movz 11 0 0) (str-x 0 31 0))))))
+
+;;; ---- AArch64 R191: staged-array windows, call-arg pointer provenance, unwritten stack reads & x64 LOW-4 ----
+
+;; Negative AArch64 fixtures (R191): staged-array window bounds/provenance/unwritten/dead-spill checks for variadic
+;; `rt_b_vec`/`rt_b_list`/`rt_b_funcall` and `rt_call_clo`, `rt_tail_guard` variadic rejection, and frame/stack/TC
+;; pointer argument checks on `rt_*`, user calls and indirect closure calls (`blr`).
+(def- xav-a64-neg-r191-staged-cases () -> list
+  (list
+    (list "a64-neg-r191-vec-saved-fp" t
+      (xav-a64-dump "xfn_r191_01"
+        '((lbl "xfn_r191_01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 2 0) (mov-rr 1 29) (bl "rt_b_vec")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-16..0) overlaps saved x29/x30 or caller frame for rt_b_vec")
+    (list "a64-neg-r191-vec-tc-base" t
+      (xav-a64-dump "xfn_r191_02"
+        '((lbl "xfn_r191_02") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 2 0) (mov-rr 1 28) (bl "rt_b_vec")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array base in x1 is not a tracked own-stack pointer for rt_b_vec")
+    (list "a64-neg-r191-list-dead-spill" t
+      (xav-a64-dump "xfn_r191_03"
+        '((lbl "xfn_r191_03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (bl "rt_b_null") (str-x 17 31 0)
+          (movz 0 1 0) (mov-rr 1 31) (bl "rt_b_list") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..-24) contains dead scratch spill for rt_b_list")
+    (list "a64-neg-r191-vec-oob-cnt" t
+      (xav-a64-dump "xfn_r191_04"
+        '((lbl "xfn_r191_04") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (str-x 10 31 0)
+          (movz 0 100 0) (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..768) overlaps saved x29/x30 or caller frame for rt_b_vec")
+    (list "a64-neg-r191-vec-unbounded-cnt" t
+      (xav-a64-dump "xfn_r191_05"
+        '((lbl "xfn_r191_05") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (str-x 10 31 0)
+          (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array count in x0 has no proven upper bound for rt_b_vec")
+    (list "a64-neg-r191-vec-unwritten-slot" t
+      (xav-a64-dump "xfn_r191_06"
+        '((lbl "xfn_r191_06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (str-x 10 31 0)
+          (movz 0 2 0) (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..-16) contains unwritten stack bytes for rt_b_vec")
+    (list "a64-neg-r191-vec-forged-base" t
+      (xav-a64-dump "xfn_r191_07"
+        '((lbl "xfn_r191_07") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 2 0) (movz 1 64 1) (bl "rt_b_vec")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array base in x1 is not a tracked own-stack pointer for rt_b_vec")
+    (list "a64-neg-r191-vec-tail-guard" t
+      (xav-a64-dump "xfn_r191_08"
+        '((lbl "xfn_r191_08") (adr-lbl 10 "rt_b_vec") (movz 11 1 0) (movz 0 2 0) (mov-rr 1 31) (b "rt_tail_guard")))
+      "rt_tail_guard target x10 is not a verified closure code word or function entry")
+    (list "a64-neg-r191-call-clo-bad-argv" t
+      (xav-a64-dump "xfn_r191_09"
+        '((lbl "xfn_r191_09") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 2 0) (mov-rr 2 29) (bl "rt_call_clo")
+          (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-16..0) overlaps saved x29/x30 or caller frame for rt_call_clo")
+    (list "a64-neg-r191-funcall-oob-argc" t
+      (xav-a64-dump "xfn_r191_10"
+        '((lbl "xfn_r191_10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (str-x 0 31 0)
+          (movz 0 10 0) (mov-rr 1 31) (bl "rt_b_funcall") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "staged-array footprint [-32..48) overlaps saved x29/x30 or caller frame for rt_b_funcall")
+    (list "a64-neg-r191-cons-x29-arg" t
+      (xav-a64-dump "xfn_r191_11"
+        '((lbl "xfn_r191_11") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 29) (movz 1 7 0) (bl "rt_b_cons")
+          (ldp-post 29 30 31 2) (ret)))
+      "frame/stack/TC pointer passed in x0 to rt_b_cons")
+    (list "a64-neg-r191-user-call-x29" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r191_12a" 0 16 nil
+                '((lbl "xfn_r191_12a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 29) (bl "xfn_r191_12b")
+                  (str-x 1 0 8) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_r191_12b" 0 0 nil '((lbl "xfn_r191_12b") (ret)))))
+      "frame/stack/TC pointer passed in x0 to xfn_r191_12b")
+    (list "a64-neg-r191-blr-x29-arg" t
+      (xav-a64-dump "xfn_r191_13"
+        '((lbl "xfn_r191_13") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+          (mov-rr 9 0) (ldur-x 16 0 4) (mov-rr 0 29) (blr 16) (lbl ".Lx") (ldp-post 29 30 31 2) (ret)))
+      "frame/stack/TC pointer passed in x0 to closure call blr")))
+
+;; Negative AArch64 fixtures (R191): unwritten stack byte reads (`sub-i`, stale re-lower, partial write over-read,
+;; one-arm CFG join, FP/SIMD unwritten load, `tbz` oracle) and saved `x30` return-address leak.
+(def- xav-a64-neg-r191-unwritten-cases () -> list
+  (list
+    (list "a64-neg-r191-unwritten-u01" t
+      (xav-a64-dump "xfn_r191_21"
+        '((lbl "xfn_r191_21") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-x 0 31 0) (add-i 31 31 16)
+          (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-unwritten-tbz" t
+      (xav-a64-dump "xfn_r191_22"
+        '((lbl "xfn_r191_22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-x 10 31 0) (tbz 10 12 ".L0")
+          (movz 0 8 0) (b ".L1") (lbl ".L0") (movz 0 0 0) (lbl ".L1") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-stale-relower" t
+      (xav-a64-dump "xfn_r191_23"
+        '((lbl "xfn_r191_23") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 0 7 0) (str-x 0 31 0)
+          (add-i 31 31 16) (bl "rt_b_null") (sub-i 31 31 16) (ldr-x 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-partial-overread" t
+      (xav-a64-dump "xfn_r191_24"
+        '((lbl "xfn_r191_24") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 0 0 0) (str-b 0 31 0)
+          (ldr-x 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-join-unwritten" t
+      (xav-a64-dump "xfn_r191_25"
+        '((lbl "xfn_r191_25") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (cbz 0 ".Lm") (movz 1 8 0)
+          (str-x 1 31 0) (lbl ".Lm") (ldr-x 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")
+    (list "a64-neg-r191-saved-x30-return" t
+      (xav-a64-dump "xfn_r191_26"
+        '((lbl "xfn_r191_26") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 0 29 8) (ldp-post 29 30 31 2) (ret)))
+      "ret returns a frame/stack/TC pointer in x0")
+    (list "a64-neg-r191-fp-unwritten-load" t
+      (xav-a64-dump "xfn_r191_27"
+        '((lbl "xfn_r191_27") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (ldr-d 0 31 0) (add-i 31 31 16)
+          (ldp-post 29 30 31 2) (ret)))
+      "read of unwritten stack bytes [-32..-24)")))
+
+;; Positive AArch64 fixtures (R191 / R191b): valid staged `rt_b_vec`, zero-arg `rt_b_list`, exact partial write+read,
+;; 1-arg user call with dead `x1`, `return-val` arena-unwind save/restore bracket with dead `x2`, inter-procedural
+;; 1-arg callee chain, catch-handler self-call, verified MV receive after SV call, and arity-1 guarded closure `blr`.
+(def- xav-a64-r191-pos-cases () -> list
+  (let ((cbw (list "xfn_r191b_cb1" 0 0 nil '((lbl "xfn_r191b_cb1") (add-i 0 0 8) (ret)))))
+    (list
+      (list "a64-pos-r191-vec-staged-valid" t
+        (xav-a64-dump "xfn_r191p1"
+          '((lbl "xfn_r191p1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0) (stp-off 10 10 31 0)
+            (movz 0 2 0) (mov-rr 1 31) (bl "rt_b_vec") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret))))
+      (list "a64-pos-r191-list-zero-cnt" t
+        (xav-a64-dump "xfn_r191p2"
+          '((lbl "xfn_r191p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 0 0) (movz 1 0 0) (bl "rt_b_list")
+            (ldp-post 29 30 31 2) (ret))))
+      (list "a64-pos-r191-partial-write-read" t
+        (xav-a64-dump "xfn_r191p3"
+          '((lbl "xfn_r191p3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 42 0) (str-b 10 31 0)
+            (ldr-b 0 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret))))
+      (list "a64-pos-r191-user-call-dead-x1" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191p4a" 0 16 nil
+                  '((lbl "xfn_r191p4a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (mov-rr 1 29)
+                    (bl "xfn_r191p4b") (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_r191p4b" 0 0 nil '((lbl "xfn_r191p4b") (ret))))))
+      (list "a64-pos-r191b-catch-ret-arena-unwind-x2" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191bp5a" 0 16 nil
+                  '((lbl "xfn_r191bp5a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (mov-rr 2 29)
+                    (bl "xfn_r191bp5b") (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_r191bp5b" 0 16 nil
+                  '((lbl "xfn_r191bp5b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (tbnz 0 63 ".Luw") (add-i 1 0 8)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                    (lbl ".Luw") (movz 0 8 0) (movz 1 16 0) (ldr-x 9 28 208) (cbz 9 "rt_unwind_return")
+                    (add-i12 16 28 15) (ldr-x 16 16 4056) (cbz 16 ".Lgo")
+                    (stp-pre 0 1 31 -2) (stp-pre 2 3 31 -2) (stp-pre 4 5 31 -2) (stp-pre 6 7 31 -2)
+                    (stp-pre 9 30 31 -2) (ldr-x 0 9 8) (mov-rr 1 9) (bl "rt_arena_unwind_to")
+                    (ldp-post 9 30 31 2) (ldp-post 6 7 31 2) (ldp-post 4 5 31 2) (ldp-post 2 3 31 2) (ldp-post 0 1 31 2)
+                    (lbl ".Lgo") (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 9 8) (str-x 16 28 224)
+                    (ldr-x 16 9 0) (str-x 16 28 208) (ldp-off 29 16 9 1) (mov-rr 31 16) (ldr-x 16 9 24) (br 16))))))
+      (list "a64-pos-r191b-interproc-callee-chain" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191bp6a" 0 16 nil
+                  '((lbl "xfn_r191bp6a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (mov-rr 1 29)
+                    (bl "xfn_r191bp6b") (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_r191bp6b" 0 16 nil
+                  '((lbl "xfn_r191bp6b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_r191b_cb1")
+                    (ldp-post 29 30 31 2) (ret)))
+                cbw)))
+      (list "a64-pos-r191b-mv-revive-after-sv-call" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191bp7a" 0 32 nil
+                  '((lbl "xfn_r191bp7a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (movz 10 7 0)
+                    (str-x 10 31 0) (movz 0 1 0) (mov-rr 1 31) (bl "rt_b_string_append") (bl "xfn_r191bp7m")
+                    (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt")
+                    (mov-rr 0 1) (bl "xfn_r191b_cb1") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_r191bp7m" 0 16 nil
+                  '((lbl "xfn_r191bp7m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 16 0)
+                    (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224) (ldp-post 29 30 31 2) (ret)))
+                cbw)))
+      (list "a64-pos-r191b-blr-guarded-arity1" t
+        (xav-a64-dump "xfn_r191bp8"
+          '((lbl "xfn_r191bp8") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+            (ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 16 9 4) (mov-rr 2 29)
+            (movz 0 7 0) (blr 16) (lbl ".Lx") (ldp-post 29 30 31 2) (ret))))
+      (list "a64-pos-r191c-cd-own-spill-reload" t
+        (xav-a64-dump "xfn_r191cp1"
+          '((lbl "xfn_r191cp1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (bl "rt_b_car")
+            (stur-x 11 29 -16) (movz 11 7 0) (ldur-x 11 29 -16) (movz 0 7 0) (add-i 31 31 16)
+            (ldp-post 29 30 31 2) (ret))))
+      (list "a64-pos-r191c-mv-fwd-tail-call" t
+        (xav-a64-dump "xfn_r191cp2"
+          '((lbl "xfn_r191cp2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 0 29 -16)
+            (movz 1 0 0) (str-x 31 28 224) (bl "rt_call_clo") (ldr-x 16 28 224) (cmp-r 16 29) (bcond "ne" ".Ld")
+            (ldr-x 16 29 0) (str-x 16 28 224) (lbl ".Ld") (add-i 31 31 16) (ldp-post 29 30 31 2) (ret))))
+      (list "a64-pos-r191c-rmv-valid-pair" t
+        (list 'xa-air-a64-mir-dump "a64-o2" nil
+          '(air-module module (attrs target-independent)
+             (func rmv_pair ((a val (fix)) (b val (fix))) -> (val val)
+               (attrs raw-mv closed-world)
+               (block entry ((a val (fix)) (b val (fix))) (ret a b)))
+             (func main () -> (val)
+               (attrs loop-opt)
+               (block entry ()
+                 (= (v0 val) (h.const (i 1)))
+                 (= (v1 val) (h.const (i 2)))
+                 (= ((r0 val) (r1 val)) (call (sym rmv_pair) v0 v1)
+                    (attr mv-exact t) (attr abi ((raw-mv) (params "val" "val") (rets "val" "val"))))
+                 (ret r1))))
+          (list
+            (list "xfn_r191cp3a" 0 0 nil '((lbl "xfn_r191cp3a") (ret)) nil
+              '(ev 1 (air-fn "rmv_pair") (tier2-v1 (sig (params val val) (rets val val) (raw-mv))
+                (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))
+            (list "xfn_r191cp3b" 0 16 nil
+              '((lbl "xfn_r191cp3b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 16 0)
+                (bl "xfn_r191cp3a") (mov-rr 0 1) (ldp-post 29 30 31 2) (ret)) nil
+              '(ev 1 (air-fn "main") (tier2-v1 (sig (params) (rets val) legacy)
+                (layout) 0 0 (entry-copy 0 0) (calls))))))))))
+
+;; Negative AArch64 fixtures (R191b / R287-1): call-clobbered-dead (`cd-m`, slot 33) laundering across `bl`/`blr`
+;; for `x0..x15` (`e-caller-saved-x3-cons`, `e-x30-ret`, `e-store-heap`, `e-rt-launder-cons`, `bound-x1`/`x15`,
+;; TC/FP store-base, load-base, `blr` roundtrip, closure-tail `br` forwarding, and stale MV `csel` revival).
+(def- xav-a64-neg-r191b-cd-cases () -> list
+  (let ((cbw (list "xfn_r191b_w" 0 0 nil '((lbl "xfn_r191b_w") (movz 0 8 0) (movz 1 16 0) (movz 2 24 0) (ret)))))
+    (list
+      (list "a64-neg-r191b-cd-x3-cons" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_01" 0 16 nil
+                  '((lbl "xfn_r191b_01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+                    (bl "xfn_r191b_w") (mov-rr 0 3) (movz 1 7 0) (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191b-cd-x30-ret" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_02" 0 16 nil
+                  '((lbl "xfn_r191b_02") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 3 29 8) (movz 0 7 0)
+                    (bl "xfn_r191b_w") (mov-rr 0 3) (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "ret returns a call-clobbered dead register in x0")
+      (list "a64-neg-r191b-cd-store-heap" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_03" 0 16 nil
+                  '((lbl "xfn_r191b_03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 4 0) (mov-rr 3 29)
+                    (movz 0 7 0) (bl "xfn_r191b_w") (str-x 3 4 8) (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "forbidden store of call-clobbered dead register to memory")
+      (list "a64-neg-r191b-cd-rt-launder" t
+        (xav-a64-dump "xfn_r191b_04"
+          '((lbl "xfn_r191b_04") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+            (bl "rt_b_car") (mov-rr 0 3) (movz 1 7 0) (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191b-cd-bound-x1" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_05" 0 16 nil
+                  '((lbl "xfn_r191b_05") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 1 29) (movz 0 7 0)
+                    (bl "xfn_r191b_w") (mov-rr 0 1) (movz 1 7 0) (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191b-cd-bound-x15" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_06" 0 16 nil
+                  '((lbl "xfn_r191b_06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 15 29) (movz 0 7 0)
+                    (bl "xfn_r191b_w") (mov-rr 0 15) (movz 1 7 0) (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191b-cd-store-base-tc" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_07" 0 16 nil
+                  '((lbl "xfn_r191b_07") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (mov-rr 1 28)
+                    (bl "xfn_r191b_w") (movz 2 0 0) (str-x 2 1 504) (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "forbidden store through call-clobbered dead register x1")
+      (list "a64-neg-r191b-cd-store-base-fp" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_08" 0 16 nil
+                  '((lbl "xfn_r191b_08") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (mov-rr 1 29)
+                    (bl "xfn_r191b_w") (movz 2 0 0) (str-x 2 1 8) (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "forbidden store through call-clobbered dead register x1")
+      (list "a64-neg-r191b-cd-load-base" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_09" 0 16 nil
+                  '((lbl "xfn_r191b_09") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (mov-rr 1 29)
+                    (bl "xfn_r191b_w") (ldr-x 0 1 8) (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "memory load through call-clobbered dead register x1")
+      (list "a64-neg-r191b-cd-blr-x10" t
+        (xav-a64-dump "xfn_r191b_10"
+          '((lbl "xfn_r191b_10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+            (mov-rr 9 0) (ldur-x 16 0 4) (mov-rr 10 29) (blr 16) (mov-rr 0 10) (movz 1 7 0) (bl "rt_b_cons")
+            (lbl ".Lx") (ldp-post 29 30 31 2) (ret)))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191b-clo-tail-br-x1" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_11a" 0 16 nil
+                  '((lbl "xfn_r191b_11a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 1 29) (bl "xfn_r191b_11b")
+                    (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_r191b_11b" 0 0 nil
+                  '((lbl "xfn_r191b_11b") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
+                    (ldur-x 16 0 4) (br 16) (lbl ".Lx") (ret)))))
+        "frame/stack/TC pointer passed in x1 to xfn_r191b_11b")
+      (list "a64-neg-r191b-cd-stale-mv-revive" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_r191b_12a" 0 16 nil
+                  '((lbl "xfn_r191b_12a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_r191b_12m")
+                    (mov-rr 3 29) (movz 0 7 0) (bl "xfn_r191b_w")
+                    (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 3 4 "eq") (csel 3 3 16 "gt")
+                    (mov-rr 0 3) (movz 1 7 0) (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_r191b_12m" 0 16 nil
+                  '((lbl "xfn_r191b_12m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 16 0)
+                    (movz 2 24 0) (movz 3 32 0) (movz 16 4 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                    (ldp-post 29 30 31 2) (ret)))
+                cbw))
+        "call-clobbered dead register passed in x0 to rt_b_cons"))))
+
+;; Negative AArch64 fixtures (R191c part A): stale-marker MV revival, non-x28 TC-copy count publication, unverified MV
+;; pub/dead-lane pub, `raw-mv` param/lane/tailcall bypasses, inline catch-unwind TC-copy count, `blr` DLV bypass, and
+;; catch-handler sticky bit-31 reload leaks.
+(def- xav-a64-neg-r191c-cases-a () -> list
+  (let* ((nop (list "xfn_r191c_nop" 0 0 nil '((lbl "xfn_r191c_nop") (movz 0 7 0) (ret))))
+        (mk-hdl (lambda ((nm str) (hbody list)) -> list
+                  (list 'xa-air-a64-mir-dump "a64-test" nil nil
+                    (list (list nm 0 32 t
+                            (append '((lbl "xfn_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 144)
+                                      (stp-off 20 19 29 -3) (stp-off 22 21 29 -5) (stp-off 24 23 29 -7) (stur-x 25 29 -72)
+                                      (stp-d-off 9 8 29 -11) (stp-d-off 11 10 29 -13) (stp-d-off 13 12 29 -15)
+                                      (stp-d-off 15 14 29 -17) (mov-rr 3 29) (movz 0 7 0) (bl "xfn_r191c_nop")
+                                      (movz 2 0 0) (stp-pre 2 3 31 -2) (ldr-x 1 28 208) (cbz 1 ".Li")
+                                      (add-i 2 1 32) (add-i12 0 28 15) (add-i 0 0 1952) (cmp-r 2 0) (bcond "cs" ".Lf")
+                                      (b ".Lg") (lbl ".Li") (add-i12 2 28 2) (add-i 2 2 512) (lbl ".Lg")
+                                      (stp-off 1 29 2 0) (mov-rr 0 31) (str-x 0 2 16) (adr-lbl 0 ".Lh") (str-x 0 2 24)
+                                      (str-x 2 28 208) (movz 0 7 0) (bl "rt_b_car") (ldr-x 16 28 208) (ldr-x 16 16 0)
+                                      (str-x 16 28 208) (b ".Lj") (lbl ".Lh"))
+                              (append hbody
+                                '((ldp-off 20 19 29 -3) (ldp-off 22 21 29 -5) (ldp-off 24 23 29 -7) (ldur-x 25 29 -72)
+                                  (ldp-d-off 9 8 29 -11) (ldp-d-off 11 10 29 -13) (ldp-d-off 13 12 29 -15)
+                                  (ldp-d-off 15 14 29 -17) (lbl ".Lj") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                  (lbl ".Lf") (bl "rt_err_catch_depth") (brk 0)))))
+                          nop))))
+        (mk-rmv (lambda ((p-tys list) (callee-ins list) (caller-ins list)) -> list
+                  (list 'xa-air-a64-mir-dump "a64-o2" nil
+                    (list 'air-module 'module '(attrs target-independent)
+                      (list 'func 'rmv_fn p-tys '-> '(val val) '(attrs raw-mv closed-world)
+                        (list 'block 'entry p-tys '(= (v0 val) (h.const (i 1))) '(= (v1 val) (h.const (i 2))) '(ret v0 v1)))
+                      '(func main () -> (val) (attrs loop-opt)
+                         (block entry () (= (v0 val) (h.const (i 0))) (ret v0))))
+                    (list (list "xfn_rmv_c" 0 16 nil (cons '(lbl "xfn_rmv_c") callee-ins) nil
+                            (list 'ev 1 '(air-fn "rmv_fn")
+                              (list 'tier2-v1 (list 'sig (cons 'params (if (fx= (xav-list-len p-tys) 1) '(val) '(val val)))
+                                                '(rets val val) '(raw-mv))
+                                (if (fx= (xav-list-len p-tys) 1) '(layout (0 val gpr 0)) '(layout (0 val gpr 0) (1 val gpr 1)))
+                                0 0 '(entry-copy 0 0) '(calls))))
+                          (list "xfn_rmv_m" 0 16 nil (cons '(lbl "xfn_rmv_m") caller-ins) nil
+                            '(ev 1 (air-fn "main") (tier2-v1 (sig (params) (rets val) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))))))))
+    (list
+      (list "a64-neg-r191c-stale-marker-same-depth" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c01m" 0 32 t '((lbl "xfn_c01m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                          (bl "xfn_c01f1") (movz 0 7 0) (bl "xfn_c01f2") (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_c01f1" 0 32 t '((lbl "xfn_c01f1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                           (bl "xfn_c01g") (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_c01g" 0 32 t '((lbl "xfn_c01g") (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224) (movz 0 7 0) (ret)))
+                (list "xfn_c01f2" 0 32 t '((lbl "xfn_c01f2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+                                           (bl "xfn_r191c_nop") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                           (ccmp-i 17 3 4 "eq") (csel 3 3 16 "gt") (mov-rr 0 3) (movz 1 7 0)
+                                           (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+                nop))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-root-entry-mv-revive" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c02" 0 32 t '((lbl "xfn_c02") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+                                         (bl "xfn_r191c_nop") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                         (ccmp-i 17 3 4 "eq") (csel 3 3 16 "gt") (mov-rr 0 3) (movz 1 7 0)
+                                         (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+                nop))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-callee-count-tc-copy" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c03" 0 32 t '((lbl "xfn_c03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+                                         (str-x 31 28 224) (bl "xfn_c03p") (ldp-off 17 16 28 27) (cmp-r 16 29)
+                                         (movz 16 7 0) (ccmp-i 17 3 4 "eq") (csel 3 3 16 "gt") (mov-rr 0 3) (movz 1 7 0)
+                                         (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_c03p" 0 32 t '((lbl "xfn_c03p") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0)
+                                          (mov-rr 5 28) (movz 16 8 0) (str-x 16 5 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                                          (ldp-post 29 30 31 2) (ret)))))
+        "forbidden MV count/marker store through non-x28 TC copy [x28 + 216]")
+      (list "a64-neg-r191c-unverified-mv-pub-ret" t
+        (xav-a64-dump "xfn_c04" '((lbl "xfn_c04") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                  (ldr-x 16 29 0) (str-x 16 28 224) (ldp-post 29 30 31 2) (ret)))
+        "ret returns after unverified multi-value marker [x28 + 224] publication")
+      (list "a64-neg-r191c-mv-pub-dead-lane" t
+        (xav-a64-dump "xfn_c05" '((lbl "xfn_c05") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_car")
+                                  (movz 16 4 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                                  (ldp-post 29 30 31 2) (ret)))
+        "ret returns a call-clobbered dead register in x1")
+      (list "a64-neg-r191c-rmv-x29-param-exploit" t
+        (funcall mk-rmv '((a val (fix)) (b val (fix)))
+          '((movz 0 8 0) (ret))
+          '((stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (mov-rr 1 29) (bl "xfn_rmv_c")
+            (mov-rr 0 1) (movz 1 7 0) (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+        "frame/stack/TC pointer passed in x1 to xfn_rmv_c")
+      (list "a64-neg-r191c-rmv-cd-dead-param" t
+        (funcall mk-rmv '((a val (fix)) (b val (fix)))
+          '((movz 0 8 0) (ret))
+          '((stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (bl "rt_b_car") (bl "xfn_rmv_c")
+            (ldp-post 29 30 31 2) (ret)))
+        "call-clobbered dead register passed in x1 to xfn_rmv_c")
+      (list "a64-neg-r191c-rmv-pointer-lane1" t
+        (funcall mk-rmv '((a val (fix)))
+          '((movz 0 8 0) (mov-rr 1 29) (ret))
+          '((stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (bl "xfn_rmv_c") (ldp-post 29 30 31 2) (ret)))
+        "ret returns a frame/stack/TC pointer in x1")
+      (list "a64-neg-r191c-rmv-tailcall-legacy" t
+        (funcall mk-rmv '((a val (fix)))
+          '((b "xfn_rmv_m"))
+          '((movz 0 8 0) (ret)))
+        "raw-mv function tail-transfers to target xfn_rmv_m that does not return all required GPR lanes")
+      (list "a64-neg-r191c-catch-tail-tc-copy-cnt8" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c06" 0 32 t '((lbl "xfn_c06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+                                         (bl "xfn_r191c_nop") (ldp-post 29 30 31 2) (movz 0 8 0) (ldr-x 9 28 208)
+                                         (cbz 9 "rt_unwind_return") (movz 16 1 0) (str-x 16 28 216) (mov-rr 12 28)
+                                         (movz 13 8 0) (str-x 13 12 216) (ldr-x 16 9 8) (str-x 16 28 224)
+                                         (ldr-x 16 9 0) (str-x 16 28 208) (ldp-off 29 16 9 1) (mov-rr 31 16)
+                                         (ldr-x 16 9 24) (br 16)))
+                nop))
+        "forbidden MV count/marker store through non-x28 TC copy [x28 + 216]")
+      (list "a64-neg-r191c-catch-tail-tcplus8-cnt8" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c07" 0 32 t '((lbl "xfn_c07") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+                                         (bl "xfn_r191c_nop") (ldp-post 29 30 31 2) (movz 0 8 0) (ldr-x 9 28 208)
+                                         (cbz 9 "rt_unwind_return") (movz 16 1 0) (str-x 16 28 216) (add-i 12 28 8)
+                                         (movz 13 8 0) (str-x 13 12 208) (ldr-x 16 9 8) (str-x 16 28 224)
+                                         (ldr-x 16 9 0) (str-x 16 28 208) (ldp-off 29 16 9 1) (mov-rr 31 16)
+                                         (ldr-x 16 9 24) (br 16)))
+                nop))
+        "forbidden MV count/marker store through non-x28 TC copy [x28 + 216]")
+      (list "a64-neg-r191c-blr-dlv-x1-arity2" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c08" 0 32 t '((lbl "xfn_c08") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (stp-off 20 19 31 0) (mov-rr 19 0) (mov-rr 1 29) (movz 0 7 0) (str-x 31 28 224)
+                                         (bl "xfn_r191c_nop") (and-bm 17 19 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+                                         (ldur-x 17 19 12) (cmp-i 17 2) (bcond "ne" ".Lx") (mov-rr 9 19) (ldur-x 16 9 4)
+                                         (movz 0 7 0) (blr 16) (lbl ".Lx") (ldr-x 16 28 224) (ldp-off 20 19 31 0)
+                                         (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+                nop))
+        "frame/stack/TC pointer passed in x1 to closure call blr")
+      (list "a64-neg-r191c-blr-dlv-dead-mv-load" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c09" 0 32 t '((lbl "xfn_c09") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (stp-off 20 19 31 0) (mov-rr 19 0) (mov-rr 1 29) (movz 0 7 0) (str-x 31 28 224)
+                                         (bl "xfn_r191c_nop") (and-bm 17 19 0 2) (cmp-i 17 4) (bcond "ne" ".Lx")
+                                         (ldur-x 17 19 12) (cmp-i 17 2) (bcond "ne" ".Lx") (mov-rr 9 19) (ldur-x 16 9 4)
+                                         (movz 0 7 0) (blr 16) (lbl ".Lx") (ldp-off 20 19 31 0) (add-i 31 31 16)
+                                         (ldp-post 29 30 31 2) (ret) (lbl ".Ld") (ldr-x 16 28 224) (ret)))
+                nop))
+        "frame/stack/TC pointer passed in x1 to closure call blr")
+      (list "a64-neg-r191c-handler-reload-bit8-ldr" t
+        (funcall mk-hdl "xfn_c" '((ldr-x 4 31 8) (mov-rr 0 4) (movz 1 7 0) (bl "rt_b_cons")))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-handler-reload-bit8-ldp" t
+        (funcall mk-hdl "xfn_c" '((ldp-off 5 4 31 0) (mov-rr 0 4) (movz 1 7 0) (bl "rt_b_cons")))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-handler-reload-bit8-fp" t
+        (funcall mk-hdl "xfn_c" '((ldr-d 0 31 8) (fmov-xd 4 0) (mov-rr 0 4) (movz 1 7 0) (bl "rt_b_cons")))
+        "call-clobbered dead register escapes into an FP/SIMD register"))))
+
+;; Negative AArch64 fixtures (R191c part B): callee-planted pointers in x1..x15, non-argument entry registers x8..x18,
+;; `rt_tail_guard` argument forwarding (`x0..x7`), and `x30` (LR) leaks.
+(def- xav-a64-neg-r191c-cases-b () -> list
+  (let ((nop (list "xfn_r191c_n2" 0 0 nil '((lbl "xfn_r191c_n2") (movz 0 7 0) (ret))))
+        (rd (list "xfn_r191c_rd" 0 32 t '((lbl "xfn_r191c_rd") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                          (movz 1 7 0) (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret))))
+        (mk-f1 (lambda ((nm str) (reg i64) (src-ins list)) -> list
+                 (list 'xa-air-a64-mir-dump "a64-test" nil nil
+                   (list (list nm 0 32 t (list (list 'lbl nm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'movz reg 0 0)
+                                               '(movz 0 7 0) '(bl "xfn_c_lk") (list 'mov-rr 0 reg) '(movz 1 7 0)
+                                               '(bl "rt_b_cons") '(ldp-post 29 30 31 2) '(ret)))
+                         (list "xfn_c_lk" 0 32 t (list '(lbl "xfn_c_lk") src-ins '(movz 0 7 0) '(ret)))))))
+        (mk-f2 (lambda ((nm str) (reg i64)) -> list
+                 (list 'xa-air-a64-mir-dump "a64-test" nil nil
+                   (list (list nm 0 32 t (list (list 'lbl nm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'mov-rr reg 29)
+                                               '(movz 0 7 0) '(bl "xfn_c_r2") '(ldp-post 29 30 31 2) '(ret)))
+                         (list "xfn_c_r2" 0 32 t (list '(lbl "xfn_c_r2") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                                                       (list 'mov-rr 0 reg) '(movz 1 7 0) '(bl "rt_b_cons")
+                                                       '(ldp-post 29 30 31 2) '(ret))))))))
+    (list
+      (list "a64-neg-r191c-callee-x29-in-x3" t (funcall mk-f1 "xfn_c10" 3 '(mov-rr 3 29))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-callee-sp-in-x3" t (funcall mk-f1 "xfn_c11" 3 '(mov-rr 3 31))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-callee-tc-in-x3" t (funcall mk-f1 "xfn_c12" 3 '(add-i 3 28 0))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-callee-x29-in-x8" t (funcall mk-f1 "xfn_c13" 8 '(mov-rr 8 29))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-callee-x29-in-x15" t (funcall mk-f1 "xfn_c14" 15 '(mov-rr 15 29))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-callee-x29-in-x1-ret" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c15" 0 32 t '((lbl "xfn_c15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 0 0)
+                                         (movz 0 7 0) (bl "xfn_c15l") (mov-rr 0 1) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_c15l" 0 32 t '((lbl "xfn_c15l") (mov-rr 1 29) (movz 0 7 0) (ret)))))
+        "ret returns a call-clobbered dead register in x0")
+      (list "a64-neg-r191c-callee-x29-in-x3-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c16" 0 32 t '((lbl "xfn_c16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (stp-off 20 19 31 0) (mov-rr 19 0) (movz 3 0 0) (movz 0 7 0) (bl "xfn_c16l")
+                                         (str-x 3 19 8) (ldp-off 20 19 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_c16l" 0 32 t '((lbl "xfn_c16l") (mov-rr 3 29) (movz 0 7 0) (ret)))))
+        "forbidden store of call-clobbered dead register to memory")
+      (list "a64-neg-r191c-entry-x8-cons" t (funcall mk-f2 "xfn_c17" 8)
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-entry-x10-cons" t (funcall mk-f2 "xfn_c18" 10)
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-entry-x15-cons" t (funcall mk-f2 "xfn_c19" 15)
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-root-entry-x18-cons" t
+        (xav-a64-dump "xfn_c20" '((lbl "xfn_c20") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 18) (movz 1 7 0)
+                                  (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-tailguard-x29" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c21" 0 32 t '((lbl "xfn_c21") (adr-lbl 10 "xfn_r191c_rd") (movz 11 1 0) (mov-rr 0 29)
+                                         (b "rt_tail_guard"))) rd))
+        "frame/stack/TC pointer passed in x0 to xfn_r191c_rd")
+      (list "a64-neg-r191c-tailguard-sp" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c22" 0 32 t '((lbl "xfn_c22") (adr-lbl 10 "xfn_r191c_rd") (movz 11 1 0) (mov-rr 0 31)
+                                         (b "rt_tail_guard"))) rd))
+        "frame/stack/TC pointer passed in x0 to xfn_r191c_rd")
+      (list "a64-neg-r191c-tailguard-tc" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c23" 0 32 t '((lbl "xfn_c23") (adr-lbl 10 "xfn_r191c_rd") (movz 11 1 0) (mov-rr 0 28)
+                                         (b "rt_tail_guard"))) rd))
+        "frame/stack/TC pointer passed in x0 to xfn_r191c_rd")
+      (list "a64-neg-r191c-tailguard-bl-x29" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c24" 0 32 t '((lbl "xfn_c24") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 10 "xfn_r191c_rd")
+                                         (movz 11 1 0) (mov-rr 0 29) (bl "rt_tail_guard") (ldp-post 29 30 31 2) (ret)))
+                rd))
+        "frame/stack/TC pointer passed in x0 to xfn_r191c_rd")
+      (list "a64-neg-r191c-tailguard-cd-dead-x0" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c25" 0 32 t '((lbl "xfn_c25") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 29) (movz 0 7 0)
+                                         (bl "xfn_r191c_n2") (adr-lbl 10 "xfn_r191c_rd") (movz 11 1 0) (mov-rr 0 3)
+                                         (bl "rt_tail_guard") (ldp-post 29 30 31 2) (ret)))
+                rd nop))
+        "call-clobbered dead register passed in x0 to xfn_r191c_rd")
+      (list "a64-neg-r191c-tailguard-clo-x1-x29" t
+        (xav-a64-dump "xfn_c26" '((lbl "xfn_c26") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 17 0 12)
+                                  (cmp-i 17 2) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 10 9 4) (movz 0 7 0)
+                                  (mov-rr 1 29) (movz 11 2 0) (b "rt_tail_guard") (lbl ".Lx") (ret)))
+        "frame/stack/TC pointer passed in x1 to rt_tail_guard")
+      (list "a64-neg-r191c-tailguard-clo-x1-sp" t
+        (xav-a64-dump "xfn_c27" '((lbl "xfn_c27") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 17 0 12)
+                                  (cmp-i 17 2) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 10 9 4) (movz 0 7 0)
+                                  (mov-rr 1 31) (movz 11 2 0) (b "rt_tail_guard") (lbl ".Lx") (ret)))
+        "frame/stack/TC pointer passed in x1 to rt_tail_guard")
+      (list "a64-neg-r191c-x30-leaf-ret" t
+        (xav-a64-dump "xfn_c28" '((lbl "xfn_c28") (mov-rr 0 30) (ret)))
+        "ret returns a frame/stack/TC pointer in x0")
+      (list "a64-neg-r191c-x30-direct-cons" t
+        (xav-a64-dump "xfn_c29" '((lbl "xfn_c29") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 30) (movz 1 7 0)
+                                  (bl "rt_b_cons") (ldp-post 29 30 31 2) (ret)))
+        "frame/stack/TC pointer passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-x30-across-call-cons" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c30" 0 32 t '((lbl "xfn_c30") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 3 30) (movz 0 7 0)
+                                         (bl "xfn_r191c_n2") (mov-rr 0 3) (movz 1 7 0) (bl "rt_b_cons")
+                                         (ldp-post 29 30 31 2) (ret)))
+                nop))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191c-x30-after-bl-ret" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_c31" 0 32 t '((lbl "xfn_c31") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                         (bl "xfn_r191c_n2") (mov-rr 0 30) (ldp-post 29 30 31 2) (ret)))
+                nop))
+        "ret returns a frame/stack/TC pointer in x0"))))
+
+;; Negative x86-64 policy fixtures (R191 LOW-4): forged raw immediates to `rt_fatal_str`, `rt_b_format_sexp`, `rt_b_car`,
+;; `rt_err_expects`, `rt_err_arity_clo` and `rt_err_i64_val` (both `call` and tail `jmp`).
+(def xav-pol-neg-r191-low4-cases () -> list
+  (list
+    (list "v2-neg-r191-tail-fatal-str" t
+      (xav-pol-dump "xfn_r191_31" 0
+        (list (list 0 "xfn_r191_31") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 1 4 5) (list 19 5)
+              (list 7 "rt_fatal_str")))
+      "non-user-callable runtime routine: rt_fatal_str")
+    (list "v2-neg-r191-tail-format-sexp" t
+      (xav-pol-dump "xfn_r191_32" 0
+        (list (list 0 "xfn_r191_32") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 1 4 5) (list 19 5)
+              (list 7 "rt_b_format_sexp")))
+      "raw/unboxed value passed in rdi to rt_b_format_sexp")
+    (list "v2-neg-r191-tail-car-raw" t
+      (xav-pol-dump "xfn_r191_33" 0
+        (list (list 0 "xfn_r191_33") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 1 4 5) (list 19 5)
+              (list 7 "rt_b_car")))
+      "raw/unboxed value passed in rdi to rt_b_car")
+    (list "v2-neg-r191-call-car-raw" t
+      (xav-pol-dump "xfn_r191_34" 0
+        (list (list 0 "xfn_r191_34") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 9 "rt_b_car")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "raw/unboxed value passed in rdi to rt_b_car")
+    (list "v2-neg-r191-err-expects-forged" t
+      (xav-pol-dump "xfn_r191_35" 0
+        (list (list 0 "xfn_r191_35") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194306) (list 4 6 4194306)
+              (list 9 "rt_err_expects")))
+      "non-user-callable runtime routine: rt_err_expects")
+    (list "v2-neg-r191-err-arity-clo-rsp" t
+      (xav-pol-dump "xfn_r191_36" 0
+        (list (list 0 "xfn_r191_36") (list 18 5) (list 1 5 4) (list 20 0) (list 1 7 4) (list 4 6 0)
+              (list 9 "rt_err_arity_clo")))
+      "non-user-callable runtime routine: rt_err_arity_clo")
+    (list "v2-neg-r191-err-i64-val-raw" t
+      (xav-pol-dump "xfn_r191_37" 0
+        (list (list 0 "xfn_r191_37") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 4194309) (list 9 "rt_err_i64_val")))
+      "raw/unboxed value passed in rdi to rt_err_i64_val")))
+
+;; Negative AArch64 fixtures (R191d HIGH-1 & HIGH-2 & LOW-2/3): MV publication obligation stickiness across calls,
+;; count re-stores, tail transfers, fps-without-fr relay, post-forward lane overwrites, unaligned `ldp-off` reloads of
+;; own-stack `cd`-dead spills, FP stores to `[x28 + 224]`, and Tier A cross-unit dead-lane calls.
+(def xav-a64-neg-r191d-cases-a () -> list
+  (let ((pub (list "xfn_d_pub" 0 32 t '((lbl "xfn_d_pub") (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
+                                        (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (movz 16 8 0)
+                                        (str-x 16 28 216) (str-x 29 28 224) (ret))))
+        (pl (list "xfn_d_pl" 0 32 t '((lbl "xfn_d_pl") (mov-rr 1 29) (mov-rr 3 29) (movz 0 7 0) (ret)))))
+    (list
+      (list "a64-neg-r191d-mv-fps-nofr-relay" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d01" 0 32 t '((lbl "xfn_d01") (stp-pre 29 30 31 -2) (bl "xfn_d_pub") (mov-rr 1 29)
+                                         (movz 0 7 0) (ldp-post 29 30 31 2) (ret)))
+                pub))
+        "call before frame pointer x29 is set up")
+      (list "a64-neg-r191d-mv-count-restore" t
+        (xav-a64-dump "xfn_d02" '((lbl "xfn_d02") (movz 16 1 0) (str-x 16 28 216) (str-x 29 28 224)
+                                  (movz 16 8 0) (str-x 16 28 216) (mov-rr 1 31) (movz 0 7 0) (ret)))
+        "ret returns a frame/stack/TC pointer in x1")
+      (list "a64-neg-r191d-mv-pub-then-bl" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d03" 0 32 t '((lbl "xfn_d03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 16 8 0)
+                                         (str-x 16 28 216) (ldr-x 9 29 0) (str-x 9 28 224) (movz 0 7 0)
+                                         (bl "xfn_d_pl") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pl))
+        "ret returns a call-clobbered dead register in x1")
+      (list "a64-neg-r191d-mv-badpub-then-bl" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d04" 0 32 t '((lbl "xfn_d04") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 6 29)
+                                         (ldr-x 5 6 0) (movz 16 8 0) (str-x 16 28 216) (str-x 5 28 224) (movz 0 7 0)
+                                         (bl "xfn_d_pl") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pl))
+        "ret returns after unverified multi-value marker [x28 + 224] publication")
+      (list "a64-neg-r191d-mv-pub-then-tail" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d05" 0 32 t '((lbl "xfn_d05") (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224)
+                                         (b "xfn_d_pl")))
+                pl))
+        "tail branch to xfn_d_pl after unchecked multi-value marker [x28 + 224] publication")
+      (list "a64-neg-r191d-mv-fwd-then-overwrite" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d06" 0 32 t '((lbl "xfn_d06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (bl "xfn_d_pub") (ldp-off 17 16 28 27) (cmp-r 16 29) (bcond "ne" ".Lnf")
+                                         (ldr-x 9 29 0) (str-x 9 28 224) (mov-rr 1 29) (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                         (lbl ".Lnf") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pub))
+        "ret returns a frame/stack/TC pointer in x1")
+      (list "a64-neg-r191d-unaligned-ldp-cd" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d07" 0 32 t '((lbl "xfn_d07") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (movz 7 7 0) (stur-x 7 29 -24) (stur-x 7 29 -8) (stur-x 7 29 -32)
+                                         (movz 0 7 0) (bl "xfn_d_pl") (stur-x 3 29 -16) (sub-i 5 29 20)
+                                         (ldp-off 1 2 5 0) (mov-rr 0 1) (movz 1 7 0) (bl "rt_b_cons")
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pl))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      (list "a64-neg-r191d-strd-mv-marker" t
+        (xav-a64-dump "xfn_d08" '((lbl "xfn_d08") (movz 5 7 0) (fmov-dx 0 5) (str-d 0 28 224) (movz 0 7 0) (ret)))
+        "forbidden non-qword-GPR store to MV count/marker [x28 + 224]")
+      (list "a64-neg-r191d-tier-a-cross-unit-dlv" nil
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d09" 0 32 t '((lbl "xfn_d09") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (bl "xfn_d_pub") (ldp-off 17 16 28 27) (movz 0 7 0) (bl "xfn:ext_other")
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pub))
+        "call-clobbered dead register passed in x1 to xfn:ext_other"))))
+
+;; Negative AArch64 fixtures (R191d MED-2 & LOW-1 mutant killers): cross-call static-label taint (`xstr`, code label,
+;; FP `d1` round trip, identity-function laundering) plus pins killing Mg (`x30` in `all-ptr-mask`), Ml (own-stack
+;; `cd` spill marking), and Mq (publisher call clearing `mv-clean`).
+(def xav-a64-neg-r191d-cases-b () -> list
+  (let ((pub (list "xfn_d_pub2" 0 32 t '((lbl "xfn_d_pub2") (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
+                                         (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (movz 16 8 0)
+                                         (str-x 16 28 216) (str-x 29 28 224) (ret))))
+        (pl (list "xfn_d_pl2" 0 32 t '((lbl "xfn_d_pl2") (mov-rr 1 29) (movz 0 7 0) (ret)))))
+    (list
+      (list "a64-neg-r191d-sa-callee-literal-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d10" 0 32 t '((lbl "xfn_d10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_d10a")
+                                         (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_d10a" 0 32 t '((lbl "xfn_d10a") (adr-lbl-add 0 "xstr_7" 2) (ret)))))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191d-sa-callee-code-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d11" 0 32 t '((lbl "xfn_d11") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_d11a")
+                                         (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_d11a" 0 32 t '((lbl "xfn_d11a") (adr-lbl 0 "xfn_d11") (ret)))))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191d-sa-callee-fp-d1-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d12" 0 32 t '((lbl "xfn_d12") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_d12a")
+                                         (fmov-xd 4 1) (movz 5 7 0) (str-x 5 4 0) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_d12a" 0 32 t '((lbl "xfn_d12a") (adr-lbl 2 "xfn_d12") (fmov-dx 1 2) (movz 0 7 0) (ret)))))
+        "forbidden store through static code/data label address x4")
+      (list "a64-neg-r191d-sa-id-launder-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d13" 0 32 t '((lbl "xfn_d13") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_d13_id") (movz 5 7 0)
+                                         (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_d13_id" 0 32 t '((lbl "xfn_d13_id") (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; Kills Mg (x30 dropped from all-ptr-mask)
+      (list "a64-neg-r191d-x30-fmov-mg" t
+        (xav-a64-dump "xfn_d14" '((lbl "xfn_d14") (fmov-dx 0 30) (fmov-xd 0 0) (ret)))
+        "forbidden move of TC/frame/stack pointer into FP/SIMD register")
+      ;; Kills Ml (own-stack cd spill never marked in eslots bit 8)
+      (list "a64-neg-r191d-cd-own-spill-reload-ml" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d15" 0 32 t '((lbl "xfn_d15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (movz 0 7 0) (bl "xfn_d_pl2") (stur-x 3 29 -16) (ldur-x 0 29 -16)
+                                         (movz 1 7 0) (bl "rt_b_cons") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pl))
+        "call-clobbered dead register passed in x0 to rt_b_cons")
+      ;; Kills Mq (call to MV publisher keeps mv-clean bit 4)
+      (list "a64-neg-r191d-pub-clears-mvclean-mq" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_d16" 0 32 t '((lbl "xfn_d16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (movz 0 7 0) (bl "xfn_d_pub2") (movz 0 7 0) (bl "xfn_d_pl2")
+                                         (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq")
+                                         (csel 1 1 16 "gt") (mov-rr 0 1) (movz 1 7 0) (bl "rt_b_cons")
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pub pl))
+        "call-clobbered dead register passed in x0 to rt_b_cons"))))
+
+;; Positive AArch64 fixtures (R191d): clean verified MV forward (writing clean x0 only) and clean static-literal read
+;; across a call return.
+(def xav-a64-r191d-pos-cases () -> list
+  (list
+    (list "a64-pos-r191d-mv-fwd-clean" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_dp01" 0 32 t '((lbl "xfn_dp01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                        (bl "xfn_dp01g") (ldp-off 17 16 28 27) (cmp-r 16 29) (bcond "ne" ".Lnf")
+                                        (ldr-x 9 29 0) (str-x 9 28 224) (movz 0 7 0) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)
+                                        (lbl ".Lnf") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_dp01g" 0 32 t '((lbl "xfn_dp01g") (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
+                                         (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (movz 16 8 0)
+                                         (str-x 16 28 216) (str-x 29 28 224) (ret))))))
+    (list "a64-pos-r191d-sa-callee-literal-read" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_dp02" 0 32 t '((lbl "xfn_dp02") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_dp02a")
+                                        (ldur-x 0 0 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_dp02a" 0 32 t '((lbl "xfn_dp02a") (adr-lbl-add 0 "xstr_7" 2) (ret))))))))
+
+;; Negative AArch64 fixtures (R191e LOW-2 mutant killers & MED-1): MV forward tail/count/join/blr pins (killing N03,
+;; N04, N06, N23), `ubnd` range-check split-rebuild pins (MED-1 / N18), `gp` deref (N20), and `csa` spill reload (N22).
+(def xav-a64-neg-r191e-cases-a () -> list
+  (let ((pub (list "xfn_e_pub" 0 32 t '((lbl "xfn_e_pub") (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0)
+                                        (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (movz 16 8 0)
+                                        (str-x 16 28 216) (str-x 29 28 224) (ret)))))
+    (list
+      ;; Kills N03 (mv-fwd missing from non-ret exit mask)
+      (list "a64-neg-r191e-mv-fwd-tail-n03" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e01" 0 32 t '((lbl "xfn_e01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (bl "xfn_e_pub") (ldp-off 17 16 28 27) (cmp-r 16 29) (bcond "ne" ".Lnf")
+                                         (ldr-x 9 29 0) (str-x 9 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2)
+                                         (b "xfn_e01t") (lbl ".Lnf") (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                pub
+                (list "xfn_e01t" 0 32 t '((lbl "xfn_e01t") (mov-rr 1 29) (movz 0 7 0) (ret)))))
+        "tail branch to xfn_e01t after unchecked multi-value marker [x28 + 224] publication")
+      ;; Kills N04 (count re-store after forward drops mv-fwd/fwd-chk)
+      (list "a64-neg-r191e-mv-fwd-cnt-restore-n04" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e02" 0 32 t '((lbl "xfn_e02") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (bl "xfn_e_pub") (ldp-off 17 16 28 27) (cmp-r 16 29) (bcond "ne" ".Lnf")
+                                         (ldr-x 9 29 0) (str-x 9 28 224) (movz 16 2 0) (str-x 16 28 216)
+                                         (add-i 1 31 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                         (lbl ".Lnf") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pub))
+        "ret returns a frame/stack/TC pointer in x1")
+      ;; Kills N06 (blr clears MV publication obligations)
+      (list "a64-neg-r191e-mv-pub-then-blr-n06" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e03" 0 32 t '((lbl "xfn_e03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldr-x 9 29 0)
+                                         (movz 16 8 0) (str-x 16 28 216) (str-x 9 28 224) (and-bm 17 0 0 2)
+                                         (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 17 0 12) (cmp-i 17 1)
+                                         (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 16 0 4) (blr 16) (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                         (lbl ".Lx") (bl "rt_err_not_num") (brk 0)))))
+        "ret returns a call-clobbered dead register in x1")
+      ;; Kills N23 (mv-fwd merged by intersection instead of union)
+      (list "a64-neg-r191e-mv-fwd-onearm-join-n23" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e04" 0 32 t '((lbl "xfn_e04") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (bl "xfn_e_pub") (ldp-off 17 16 28 27) (cmp-r 16 29) (bcond "ne" ".Lj")
+                                         (ldr-x 9 29 0) (str-x 9 28 224) (lbl ".Lj") (mov-rr 1 29) (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                pub))
+        "ret returns a frame/stack/TC pointer in x1")
+      ;; MED-1 / N18: range bound (< 4096) must not clear sa-m on split-and-rebuilt address
+      (list "a64-neg-r191e-ubnd-split-rebuild-n18" t
+        (xav-a64-dump "xfn_e05" '((lbl "xfn_e05") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 2)
+                                  (ubfm 1 0 0 11) (ubfm 2 0 12 23) (ubfm 3 0 24 35) (cmp-i 1 4095)
+                                  (bcond "hi" ".Lo") (cmp-i 2 4095) (bcond "hi" ".Lo") (cmp-i 3 4095)
+                                  (bcond "hi" ".Lo") (orr-r-lsl 4 1 2 12) (orr-r-lsl 4 4 3 24) (movz 5 7 0)
+                                  (stur-x 5 4 -2) (lbl ".Lo") (movz 0 7 0) (mov-rr 31 29)
+                                  (ldp-post 29 30 31 2) (ret)))
+        "forbidden store through static code/data label address x4")
+      (list "a64-neg-r191e-ubnd-split-csa-n18b" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e06" 0 32 t '((lbl "xfn_e06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e06a")
+                                         (ubfm 1 0 0 11) (ubfm 2 0 12 23) (ubfm 3 0 24 35) (cmp-i 1 4095)
+                                         (bcond "hi" ".Lo") (cmp-i 2 4095) (bcond "hi" ".Lo") (cmp-i 3 4095)
+                                         (bcond "hi" ".Lo") (orr-r-lsl 4 1 2 12) (orr-r-lsl 4 4 3 24) (movz 5 7 0)
+                                         (stur-x 5 4 -2) (lbl ".Lo") (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e06a" 0 32 t '((lbl "xfn_e06a") (adr-lbl-add 0 "xstr_7" 2) (ret)))))
+        "forbidden store through static code/data label address x4")
+      ;; Kills N20 (callee-returned code label deref then store)
+      (list "a64-neg-r191e-gp-code-deref-n20" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e07" 0 32 t '((lbl "xfn_e07") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e07a")
+                                         (ldr-x 1 0 0) (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e07a" 0 32 t '((lbl "xfn_e07a") (adr-lbl 0 "xfn_e07") (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; Kills N22 (callee-returned static address spilled to own stack and reloaded)
+      (list "a64-neg-r191e-csa-spill-reload-n22" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e08" 0 32 t '((lbl "xfn_e08") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e08a")
+                                         (sub-i 31 31 16) (stur-x 0 29 -16) (ldur-x 1 29 -16) (add-i 31 31 16)
+                                         (movz 5 7 0) (stur-x 5 1 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e08a" 0 32 t '((lbl "xfn_e08a") (adr-lbl-add 0 "xstr_7" 2) (ret)))))
+        "forbidden store through static code/data label address x1"))))
+
+;; Negative AArch64 fixtures (R191e MED-2): multi-level and tail-branch identity chains, deref and `rt_call_clo`
+;; eligibility of callee-returned static addresses, TC extra-arg identity and roundtrip, `rt_b_car`/`rt_b_cdr`, and
+;; downward parameter store.
+(def xav-a64-neg-r191e-cases-b () -> list
+  (let ((sa-a (list "xfn_e_sa" 0 32 t '((lbl "xfn_e_sa") (adr-lbl-add 0 "xstr_7" 2) (ret))))
+        (id-g (list "xfn_e_idg" 0 32 t '((lbl "xfn_e_idg") (ret)))))
+    (list
+      (list "a64-neg-r191e-sa-nested-id-2" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e09" 0 32 t '((lbl "xfn_e09") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_e09f") (movz 5 7 0) (stur-x 5 0 -2)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e09f" 0 32 t '((lbl "xfn_e09f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e_idg")
+                                          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                id-g))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191e-sa-nested-id-3" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e10" 0 32 t '((lbl "xfn_e10") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_e10f") (movz 5 7 0) (stur-x 5 0 -2)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e10f" 0 32 t '((lbl "xfn_e10f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e10f2")
+                                          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e10f2" 0 32 t '((lbl "xfn_e10f2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e_idg")
+                                           (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                id-g))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191e-sa-tail-id" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e11" 0 32 t '((lbl "xfn_e11") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_e11f") (movz 5 7 0) (stur-x 5 0 -2)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e11f" 0 32 t '((lbl "xfn_e11f") (b "xfn_e_idg")))
+                id-g))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191e-sa-csa-deref-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e12" 0 32 t '((lbl "xfn_e12") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e_sa")
+                                         (ldur-x 1 0 6) (movz 5 7 0) (stur-x 5 1 -2) (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "forbidden store through static code/data label address x1")
+      (list "a64-neg-r191e-sa-csa-load-clo" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e13" 0 32 t '((lbl "xfn_e13") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e_sa")
+                                         (ldur-x 0 0 6) (movz 1 0 0) (movz 2 0 0) (bl "rt_call_clo")
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "closure dispatcher rt_call_clo called with an unverified closure value in x0")
+      (list "a64-neg-r191e-sa-tc-extra-id" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e14" 0 32 t '((lbl "xfn_e14") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (str-x 0 28 512) (bl "xfn_e14ld")
+                                         (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e14ld" 0 32 t '((lbl "xfn_e14ld") (ldr-x 0 28 512) (ret)))))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191e-sa-tc-roundtrip" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e15" 0 32 t '((lbl "xfn_e15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_e15w")
+                                         (ldr-x 0 28 512) (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e15w" 0 32 t '((lbl "xfn_e15w") (adr-lbl-add 5 "xstr_7" 2) (str-x 5 28 512)
+                                          (movz 0 7 0) (ret)))))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191e-sa-rt-car" t
+        (xav-a64-dump "xfn_e16" '((lbl "xfn_e16") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 2)
+                                  (bl "rt_b_car") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                  (ldp-post 29 30 31 2) (ret)))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191e-sa-rt-cdr" t
+        (xav-a64-dump "xfn_e17" '((lbl "xfn_e17") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 2)
+                                  (bl "rt_b_cdr") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                  (ldp-post 29 30 31 2) (ret)))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191e-sa-downward-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e18" 0 32 t '((lbl "xfn_e18") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_e18w") (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_e18w" 0 32 t '((lbl "xfn_e18w") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_e18w (stores through parameter)")
+      (list "a64-neg-r191e-blr-clo-sa-spill-store" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_e19" 0 32 t '((lbl "xfn_e19") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (and-bm 16 0 0 2) (cmp-i 16 4) (bcond "ne" ".Lf") (mov-rr 9 0)
+                                         (ldur-x 16 9 4) (blr 16) (stur-x 0 29 -8) (movz 0 7 0) (ldur-x 1 29 -8)
+                                         (movz 5 7 0) (stur-x 5 1 -2) (lbl ".Lf") (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "forbidden store through static code/data label address x1"))))
+
+;; Positive AArch64 fixtures (R191e MED-1 N19 & LOW-3): exact-constant `ne`/`eq`/`cbz` clearing of `sa-m` and paired
+;; spill taint isolation (`stp-off`/`ldp-off`) in call summaries.
+(def xav-a64-r191e-pos-cases () -> list
+  (list
+    ;; Kills N19 (cmp-i + ne fallthrough exact-constant sa-m clearing disabled)
+    (list "a64-pos-r191e-sa-ne-const-clear-n19" t
+      (xav-a64-dump "xfn_ep01" '((lbl "xfn_ep01") (adr-lbl-add 0 "xstr_7" 2) (cmp-i 0 0) (bcond "ne" ".Lo")
+                                 (add-r 4 1 0) (movz 5 7 0) (str-x 5 4 0) (lbl ".Lo") (movz 0 7 0) (ret))))
+    ;; Pins cmp-i + eq taken exact-constant sa-m clearing
+    (list "a64-pos-r191e-sa-eq-const-clear" t
+      (xav-a64-dump "xfn_ep02" '((lbl "xfn_ep02") (adr-lbl-add 0 "xstr_7" 2) (cmp-i 0 0) (bcond "eq" ".Leq")
+                                 (b ".Lo") (lbl ".Leq") (add-r 4 1 0) (movz 5 7 0) (str-x 5 4 0)
+                                 (lbl ".Lo") (movz 0 7 0) (ret))))
+    ;; Pins cbz taken exact-zero sa-m clearing
+    (list "a64-pos-r191e-sa-cbz-const-clear" t
+      (xav-a64-dump "xfn_ep03" '((lbl "xfn_ep03") (adr-lbl-add 0 "xstr_7" 2) (cbz 0 ".Lz") (b ".Lo")
+                                 (lbl ".Lz") (add-r 4 1 0) (movz 5 7 0) (str-x 5 4 0)
+                                 (lbl ".Lo") (movz 0 7 0) (ret))))
+    ;; LOW-3: paired spill of clean x2 beside static-tainted x1 does not smear taint onto x2 in callee summary
+    (list "a64-pos-r191e-sa-pair-spill-iso" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_ep04" 0 32 t '((lbl "xfn_ep04") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                        (adr-lbl-add 1 "xstr_7" 2) (bl "xfn_ep04f") (movz 5 7 0) (stur-x 5 0 8)
+                                        (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_ep04f" 0 32 t '((lbl "xfn_ep04f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (ldur-x 2 0 8)
+                                         (sub-i 31 31 16) (stp-off 2 1 29 -2) (ldp-off 2 1 29 -2) (add-i 31 31 16)
+                                         (mov-rr 0 2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))))
+
+;; Build a caller-first `n`-deep call chain whose leaf generates a static string address (`xstr_7`), pinning linear
+;; worklist convergence and fail-closed deep-chain propagation (R191f MED-3 / LOW-2, kills M08).
+(def- xav-a64-r191f-chain-fns ((i i64) (n i64) (acc list)) -> list
+  (if (fx> i n)
+    acc
+    (let* ((nm (cat "xfn_fc_" (str i)))
+           (nxt (cat "xfn_fc_" (str (fx+ i 1))))
+           (body (if (fx= i n)
+                   (list (list 'lbl nm) '(adr-lbl-add 0 "xstr_7" 2) '(ret))
+                   (list (list 'lbl nm) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) (list 'bl nxt)
+                         '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+      (xav-a64-r191f-chain-fns (fx+ i 1) n (append acc (list (list nm 0 32 t body)))))))
+
+;; Negative AArch64 fixtures (R191f MED-1, MED-2, MED-3 part A): FP loads through static addresses, unproven fake
+;; vector element store, callee self-param deref, transitive FP filter, TC extra args, and high-half sinks/deref.
+(def xav-a64-neg-r191f-cases-a () -> list
+  (let ((sa-a (list "xfn_f_sa" 0 32 t '((lbl "xfn_f_sa") (adr-lbl-add 0 "xstr_7" 2) (ret))))
+        (st-w (list "xfn_f_w" 0 32 t '((lbl "xfn_f_w") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (ret)))))
+    (list
+      ;; MED-1: FP load (`ldur-d`) through static label base -> `fmov-xd` -> store
+      (list "a64-neg-r191f-fp-load-static-base" t
+        (xav-a64-dump "xfn_f01" '((lbl "xfn_f01") (adr-lbl-add 0 "xstr_7" 2) (ldur-d 0 0 6) (fmov-xd 1 0)
+                                  (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))
+        "forbidden store through static code/data label address x1")
+      ;; MED-1: 128-bit SIMD load (`ldr-q`) through static label base -> `fmov-xd` -> store
+      (list "a64-neg-r191f-fp-load-q-static" t
+        (xav-a64-dump "xfn_f02" '((lbl "xfn_f02") (adr-lbl-add 0 "xstr_7" 2) (ldr-q 0 0 0) (fmov-xd 1 0)
+                                  (movz 5 7 0) (str-x 5 1 0) (movz 0 7 0) (ret)))
+        "forbidden store through static code/data label address x1")
+      ;; MED-1 / MED-3: callee FP load through static base returned via `fmov-xd`
+      (list "a64-neg-r191f-callee-fp-load-static" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f03" 0 32 t '((lbl "xfn_f03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_f03a")
+                                         (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f03a" 0 32 t '((lbl "xfn_f03a") (adr-lbl-add 1 "xstr_7" 2) (ldur-d 0 1 6)
+                                          (fmov-xd 0 0) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; MED-2 (t32): fake vector element store through static address despite bound check
+      (list "a64-neg-r191f-fake-vec-store-t32" t
+        (xav-a64-dump "xfn_f04" '((lbl "xfn_f04") (adr-lbl-add 0 "xstr_7" 2) (movz 2 16 0) (movz 1 0 0)
+                                  (cmp-r-lsl 1 2 3) (bcond "cs" ".Lo") (add-i 3 0 11) (movz 5 7 0)
+                                  (str-rx 5 3 1 0) (lbl ".Lo") (movz 0 7 0) (ret)))
+        "forbidden store through static code/data label address x3")
+      ;; MED-3 (t1): callee derefs own parameter and returns loaded word
+      (list "a64-neg-r191f-callee-param-deref-t1" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f05" 0 32 t '((lbl "xfn_f05") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_f05a") (movz 5 7 0) (str-x 5 0 0)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f05a" 0 32 t '((lbl "xfn_f05a") (ldur-x 0 0 6) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; MED-3 (t1c): callee loads field of parameter and stores through it
+      (list "a64-neg-r191f-callee-param-store-field-t1c" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f06" 0 32 t '((lbl "xfn_f06") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_f06a") (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f06a" 0 32 t '((lbl "xfn_f06a") (ldur-x 1 0 6) (movz 5 7 0) (str-x 5 1 0)
+                                          (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_f06a (stores through parameter)")
+      ;; MED-3 (t2, kills M18): FP arg forwarded through non-FP middle callee to FP leaf callee
+      (list "a64-neg-r191f-transitive-fp-t2" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f07" 0 32 t '((lbl "xfn_f07") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (fmov-dx 0 0) (movz 0 7 0) (bl "xfn_f07m")
+                                         (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f07m" 0 32 t '((lbl "xfn_f07m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_f07f")
+                                          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f07f" 0 32 t '((lbl "xfn_f07f") (fmov-xd 0 0) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; MED-3 (t3): TC extra arg at 512 still read after callee writes exact slot 520
+      (list "a64-neg-r191f-tc-exact-store-t3" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f08" 0 32 t '((lbl "xfn_f08") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (str-x 0 28 512) (movz 0 7 0) (bl "xfn_f08a")
+                                         (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f08a" 0 32 t '((lbl "xfn_f08a") (movz 1 7 0) (str-x 1 28 520) (ldr-x 0 28 512) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; MED-3 (t6): static address passed in TC 512 to callee storing through TC arg
+      (list "a64-neg-r191f-tc-arg-storing-callee-t6" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f09" 0 32 t '((lbl "xfn_f09") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (str-x 0 28 512) (movz 0 7 0) (bl "xfn_f09w")
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f09w" 0 32 t '((lbl "xfn_f09w") (ldr-x 1 28 512) (movz 5 7 0) (stur-x 5 1 -2)
+                                          (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in tc to xfn_f09w (stores through parameter)")
+      ;; MED-3 (t4): `blr` returns high-half static taint passed to storing callee
+      (list "a64-neg-r191f-hi-half-storing-callee-t4" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f10" 0 32 t '((lbl "xfn_f10") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (and-bm 16 0 0 2) (cmp-i 16 4) (bcond "ne" ".Lf") (mov-rr 9 0)
+                                         (ldur-x 16 9 4) (blr 16) (bl "xfn_f_w") (lbl ".Lf") (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                sa-a st-w))
+        "forbidden static code/data label address passed in x0 to xfn_f_w (stores through parameter)")
+      ;; Kills M16 (t5-ctl): `blr` returns high-half static taint stored through directly
+      (list "a64-neg-r191f-hi-half-direct-store-m16" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f11" 0 32 t '((lbl "xfn_f11") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (and-bm 16 0 0 2) (cmp-i 16 4) (bcond "ne" ".Lf") (mov-rr 9 0)
+                                         (ldur-x 16 9 4) (blr 16) (movz 5 7 0) (stur-x 5 0 -2) (lbl ".Lf")
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "forbidden store through static code/data label address x0")
+      ;; MED-3 (t5): `blr` returns high-half static taint dereferenced then stored through
+      (list "a64-neg-r191f-hi-half-deref-store-t5" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f12" 0 32 t '((lbl "xfn_f12") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (and-bm 16 0 0 2) (cmp-i 16 4) (bcond "ne" ".Lf") (mov-rr 9 0)
+                                         (ldur-x 16 9 4) (blr 16) (ldur-x 1 0 6) (movz 5 7 0) (str-x 5 1 0)
+                                         (lbl ".Lf") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "forbidden store through static code/data label address x1")
+      ;; MED-3 (t5b): `blr` returns high-half static taint dereferenced into `rt_call_clo`
+      (list "a64-neg-r191f-hi-half-load-clo-t5b" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f13" 0 32 t '((lbl "xfn_f13") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (and-bm 16 0 0 2) (cmp-i 16 4) (bcond "ne" ".Lf") (mov-rr 9 0)
+                                         (ldur-x 16 9 4) (blr 16) (ldur-x 0 0 6) (movz 1 0 0) (movz 2 0 0)
+                                         (bl "rt_call_clo") (lbl ".Lf") (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "closure dispatcher rt_call_clo called with an unverified closure value in x0"))))
+
+;; Negative AArch64 fixtures (R191f MED-3 part B & LOW-1 mutant killers): `cs` bound-check laundering, MV-root TC
+;; roundtrip, 2-level downward sink (M06), indirect closure sink (t26), callee own-literal deref (M01/M01b), FP
+;; preservation across non-FP call (M17), FP arg downward sink (M19), `ldp` high-half preservation (M22), and 20-deep
+;; caller-first chain (t8 / M08).
+(def xav-a64-neg-r191f-cases-b () -> list
+  (let ((sa-a (list "xfn_fb_sa" 0 32 t '((lbl "xfn_fb_sa") (adr-lbl-add 0 "xstr_7" 2) (ret)))))
+    (list
+      ;; MED-3 (t9): callee `(cmp-r-lsl) (bcond "cs")` does not clear returned index static taint
+      (list "a64-neg-r191f-cs-index-launder-t9" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f14" 0 32 t '((lbl "xfn_f14") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_f14a") (movz 5 7 0) (stur-x 5 0 -2)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f14a" 0 32 t '((lbl "xfn_f14a") (cmp-r-lsl 0 1 3) (bcond "cs" ".Lo") (ret)
+                                          (lbl ".Lo") (movz 0 7 0) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; MED-3 (t12): callee writes static addr to TC MV-root word [216], caller reloads and stores
+      (list "a64-neg-r191f-mv-root-tc-roundtrip-t12" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f15" 0 32 t '((lbl "xfn_f15") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_f15w")
+                                         (ldr-x 0 28 216) (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f15w" 0 32 t '((lbl "xfn_f15w") (adr-lbl-add 5 "xstr_7" 2) (str-x 5 28 216)
+                                          (movz 0 7 0) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; Kills M06 (t21): 2-level transitive downward store sink
+      (list "a64-neg-r191f-two-level-sink-m06" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f16" 0 32 t '((lbl "xfn_f16") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_f16m") (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f16m" 0 32 t '((lbl "xfn_f16m") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_f16w")
+                                          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f16w" 0 32 t '((lbl "xfn_f16w") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to xfn_f16m (stores through parameter)")
+      ;; MED-3 (t26): indirect `blr` to closure storing through `x0` rejects static `x0`
+      (list "a64-neg-r191f-indirect-sink-t26" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f17" 0 32 t '((lbl "xfn_f17") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl 0 "xfn_f17w") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0)
+                                         (bl "rt_alloc_clo") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lf")
+                                         (ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lf") (mov-rr 9 0)
+                                         (ldur-x 16 9 4) (adr-lbl-add 0 "xstr_7" 2) (blr 16) (lbl ".Lf")
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f17w" 0 32 t '((lbl "xfn_f17w") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in x0 to closure call blr (stores through parameter)")
+      ;; Kills M01 (t28): callee derefs own literal with `ldur-x` and returns result
+      (list "a64-neg-r191f-callee-deref-own-lit-m01" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f18" 0 32 t '((lbl "xfn_f18") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_f18a")
+                                         (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f18a" 0 32 t '((lbl "xfn_f18a") (adr-lbl-add 1 "xstr_7" 2) (ldur-x 0 1 6) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; Kills M01b (t28b): callee derefs own literal with generic `ldr-rx` and returns result
+      (list "a64-neg-r191f-callee-ldr-rx-lit-m01b" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f19" 0 32 t '((lbl "xfn_f19") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_f19a")
+                                         (movz 5 7 0) (str-x 5 0 0) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f19a" 0 32 t '((lbl "xfn_f19a") (adr-lbl-add 1 "xstr_7" 2) (movz 2 0 0)
+                                          (ldr-rx 0 1 2 0) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; Kills M17 (t29): caller FP lane `d1` survives call to non-FP callee
+      (list "a64-neg-r191f-fp-survives-nonfp-call-m17" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f20" 0 32 t '((lbl "xfn_f20") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (fmov-dx 1 0) (movz 0 7 0) (bl "xfn_f20c")
+                                         (fmov-xd 1 1) (movz 5 7 0) (stur-x 5 1 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f20c" 0 32 t '((lbl "xfn_f20c") (movz 0 7 0) (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; Kills M19 (t30): static-tainted FP argument `d0` passed to storing callee
+      (list "a64-neg-r191f-fp-arg-storing-callee-m19" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f21" 0 32 t '((lbl "xfn_f21") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (adr-lbl-add 0 "xstr_7" 2) (fmov-dx 0 0) (movz 0 7 0) (bl "xfn_f21w")
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f21w" 0 32 t '((lbl "xfn_f21w") (fmov-xd 1 0) (movz 5 7 0) (stur-x 5 1 -2)
+                                          (movz 0 7 0) (ret)))))
+        "forbidden static code/data label address passed in fp to xfn_f21w (stores through parameter)")
+      ;; Kills M22 (t31): `ldp-off` reloads clean pair without dropping `hi`-half taint on `x0`
+      (list "a64-neg-r191f-ldp-keeps-hi-taint-m22" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f22" 0 32 t '((lbl "xfn_f22") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (movz 2 7 0) (stp-off 2 2 29 -2) (and-bm 17 0 0 2) (cmp-i 17 4)
+                                         (bcond "ne" ".Lf") (ldur-x 17 0 12) (cmp-i 17 0) (bcond "ne" ".Lf")
+                                         (mov-rr 9 0) (ldur-x 16 9 4) (blr 16) (ldp-off 2 3 29 -2) (movz 5 7 0)
+                                         (stur-x 5 0 -2) (lbl ".Lf") (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "forbidden store through static code/data label address x0")
+      ;; MED-3 / LOW-2 (t8, kills M08): 20-deep caller-first chain + symmetric 2-cycle requiring worklist re-enqueue
+      (list "a64-neg-r191f-chain20-callerfirst-t8" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (cons (list "xfn_f23" 0 32 t '((lbl "xfn_f23") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_fc_1")
+                                         (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (xav-a64-r191f-chain-fns 1 20 nil)))
+        "forbidden store through static code/data label address x0")
+      (list "a64-neg-r191f-cycle-wl-m08" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f24a" 0 32 t '((lbl "xfn_f24a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".La")
+                                          (bl "xfn_f24b") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                          (lbl ".La") (adr-lbl-add 0 "xstr_7" 2) (mov-rr 31 29)
+                                          (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f24b" 0 32 t '((lbl "xfn_f24b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lb")
+                                          (bl "xfn_f24a") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                          (lbl ".Lb") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_f24" 0 32 t '((lbl "xfn_f24") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                         (bl "xfn_f24b") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; Kills M16: `hi`-half closure return partial-stored (`stur-w`) to own stack and reloaded must stay tainted
+      (list "a64-neg-r191f-hi-spill-reload-m16" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_f25" 0 32 t '((lbl "xfn_f25") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lf") (ldur-x 17 0 12)
+                                         (cmp-i 17 0) (bcond "ne" ".Lf") (mov-rr 9 0) (ldur-x 16 9 4) (blr 16)
+                                         (movz 2 7 0) (stur-x 2 29 -8) (stur-w 0 29 -8) (movz 0 7 0)
+                                         (ldur-x 1 29 -8) (movz 5 7 0) (stur-x 5 1 -2) (lbl ".Lf")
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                sa-a))
+        "forbidden store through static code/data label address x1"))))
+
+;; Positive AArch64 fixtures (R191f LOW-1 M12/M13 killers & MED-2 precision): `rt_w1d_vec_writable` `cbz` taint
+;; clearing in both main and summary passes, and `:ok`/`:err` MV-discriminant clearing.
+(def xav-a64-r191f-pos-cases () -> list
+  (list
+    ;; Kills M12: `rt_w1d_vec_writable` + `cbz` drops static taint on fallthrough for subsequent store
+    (list "a64-pos-r191f-wr-drop-m12" t
+      (xav-a64-dump "xfn_fp01" '((lbl "xfn_fp01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                 (stur-x 19 29 -8) (adr-lbl-add 19 "xstr_7" 2) (sub-i 0 19 5)
+                                 (bl "rt_w1d_vec_writable") (cbz 0 ".Lo") (movz 5 7 0) (stur-x 5 19 8)
+                                 (lbl ".Lo") (movz 0 7 0) (ldur-x 19 29 -8) (mov-rr 31 29)
+                                 (ldp-post 29 30 31 2) (ret))))
+    ;; Kills M13: callee calls `rt_w1d_vec_writable` + `cbz` on static-tainted reg before returning
+    (list "a64-pos-r191f-sum-wr-cbz-m13" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_fp02" 0 32 t '((lbl "xfn_fp02") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_fp02a")
+                                        (movz 5 7 0) (stur-x 5 0 8) (movz 0 7 0) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_fp02a" 0 32 t '((lbl "xfn_fp02a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                         (stur-x 19 29 -8) (adr-lbl-add 19 "xstr_7" 2) (sub-i 0 19 5)
+                                         (bl "rt_w1d_vec_writable") (cbnz 0 ".Lok") (movz 0 7 0) (ldur-x 19 29 -8)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                         (lbl ".Lok") (mov-rr 0 19) (ldur-x 19 29 -8) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret))))))
+    ;; MED-2 precision: `:ok`/`:err` MV-discriminant clears `x1` static taint on `:ok` branch
+    (list "a64-pos-r191f-mv-ok-err-disc" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_fp03" 0 32 nil '((lbl "xfn_fp03") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                          (bl "xfn_fp03a") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                          (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 101 0) (cmp-r 0 16)
+                                          (bcond "ne" ".Le") (movz 5 7 0) (stur-x 5 1 8) (lbl ".Le") (movz 0 7 0)
+                                          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_fp03a" 0 16 nil '((lbl "xfn_fp03a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lerr")
+                                           (movz 0 101 0) (movz 1 16 0) (movz 16 2 0) (str-x 16 28 216)
+                                           (ldr-x 16 29 0) (str-x 16 28 224) (ldp-post 29 30 31 2) (ret)
+                                           (lbl ".Lerr") (movz 0 100 0) (adr-lbl-add 1 "xstr_7" 2) (movz 16 2 0)
+                                           (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                                           (ldp-post 29 30 31 2) (ret))))))))
+
+;; Build the 400-slot shift-loop body (descending `399->400 .. 0->1`) that exhausts per-function summary fuel (`x03`).
+(def- xav-a64-r191g-shift-body ((k i64) (lim i64) (acc list)) -> list
+  (if (fx>= k lim)
+    acc
+    (xav-a64-r191g-shift-body (fx+ k 1) lim
+      (cons (list 'ldr-x 3 31 (fx* k 8)) (cons (list 'str-x 3 31 (fx* (fx+ k 1) 8)) acc)))))
+
+;; Build the zero-init prefix of the 400-slot shift-loop function (`x03`).
+(def- xav-a64-r191g-shift-init ((k i64) (acc list)) -> list
+  (if (fx< k 0) acc (xav-a64-r191g-shift-init (fx- k 1) (cons (list 'str-x 31 31 (fx* k 8)) acc))))
+
+;; Build a `-v2` AIR-backed dump whose AIR-L module holds `(data str_0 string "hello")` (5 B) and `(imap (fn fname) (0 0 main 0 N))`.
+(def- xav-a64-r191g-v2-xstr-dump ((fname str) (insts list) (adr-idx i64)) -> list
+  (let ((n (xav-list-len insts)))
+    (list 'xa-air-a64-mir-dump-v2 "a64-test" nil
+      (list 'air-module 'm
+        '(data str_0 string "hello")
+        (list 'func (string-to-symbol fname) '((a val) (b val)) '-> '(val) '(attrs noguard)
+          '(block b0 ((a val) (b val))
+             (= (v0 val) (h.const (data str_0)))
+             (ret v0))))
+      (list (list fname 0 32 t insts nil
+                  (list 'ev 1
+                    (list 'csp-v1 0 -1
+                      (list 'imap (list 'fn (string-to-symbol fname))
+                            (list 0 0 'main 0 (fx- n 1)) (list 0 1 'main (fx- n 1) n))
+                      '(def) '(use) '(calls))
+                    '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Negative AArch64 fixtures (R191g MED-1..MED-3): bounded RO literal OOB/v1/launder, stale marker clobbers, self-recursion.
+(def xav-a64-neg-r191g-cases-a () -> list
+  (list
+    ;; MED-1: `-v2` bounded literal (5 B "hello") rejects 1-byte OOB `ldr-rb` (`i < 6`), OOB `ldr-d` (8 B > 5 B), and OOB `ldr-rx`
+    (list "a64-neg-r191g-med1-v2-oob-rb" t
+      (xav-a64-r191g-v2-xstr-dump "xfn_g1a"
+        '((lbl "xfn_g1a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2)
+          (add-i 0 0 14) (cmp-i 1 6) (bcond "cs" ".Le") (ldr-rb 2 0 1 0) (movz 5 7 0)
+          (stur-x 5 2 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 3)
+      "forbidden store through static code/data label address x2")
+    (list "a64-neg-r191g-med1-v2-oob-ldrd" t
+      (xav-a64-r191g-v2-xstr-dump "xfn_g1b"
+        '((lbl "xfn_g1b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2)
+          (add-i 0 0 14) (ldr-d 0 0 0) (fmov-xd 2 0) (movz 5 7 0) (stur-x 5 2 0)
+          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 3)
+      "forbidden store through static code/data label address x2")
+    (list "a64-neg-r191g-med1-v2-oob-ldrrx" t
+      (xav-a64-r191g-v2-xstr-dump "xfn_g1c"
+        '((lbl "xfn_g1c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2)
+          (add-i 0 0 14) (movz 2 4000 0) (ldr-rx 1 0 2 0) (movz 5 7 0) (stur-x 5 1 -2)
+          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 3)
+      "forbidden store through static code/data label address x1")
+    ;; MED-1: `-v1` without AIR data fails closed on `ldr-d` (u1), `ldr-rx` (u2), and callee `ldr-rx` launder (u3)
+    (list "a64-neg-r191g-med1-v1-u1-ldrd" t
+      (xav-a64-dump "xfn_g1d"
+        '((lbl "xfn_g1d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 2)
+          (add-i 0 0 14) (ldr-d 0 0 4000) (fmov-xd 1 0) (movz 5 7 0) (stur-x 5 1 -2)
+          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x1")
+    (list "a64-neg-r191g-med1-v1-u2-ldrrx" t
+      (xav-a64-dump "xfn_g1e"
+        '((lbl "xfn_g1e") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 2)
+          (add-i 0 0 14) (movz 2 4000 0) (ldr-rx 1 0 2 0) (movz 5 7 0) (stur-x 5 1 -2)
+          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x1")
+    (list "a64-neg-r191g-med1-v1-u3-callee" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_g1f" 0 32 t '((lbl "xfn_g1f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_g1fc")
+                                       (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_g1fc" 0 32 t '((lbl "xfn_g1fc") (adr-lbl-add 1 "xstr_7" 2) (add-i 1 1 14)
+                                        (movz 2 4000 0) (ldr-rx 0 1 2 0) (ret)))))
+      "forbidden store through static code/data label address x0")
+    ;; MED-2: stale spilled `xba_dfk_*` marker invalidated on `sp`, `stp-off` via `sp`, unaligned `stur-x`, and FP `stur-d`
+    (list "a64-neg-r191g-med2-sp-clobber" t
+      (xav-a64-dump "xfn_g2a"
+        '((lbl "xfn_g2a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (adr-lbl 1 "xba_dfk_3")
+          (stur-x 1 29 -16) (adr-lbl-add 2 "xstr_9" 2) (stur-x 2 31 16) (ldur-x 1 29 -16) (ldr-d 0 1 0)
+          (fmov-xd 3 0) (movz 5 7 0) (stur-x 5 3 -2) (add-i 31 31 32) (movz 0 7 0) (mov-rr 31 29)
+          (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x3")
+    (list "a64-neg-r191g-med2-stp-sp-clobber" t
+      (xav-a64-dump "xfn_g2b"
+        '((lbl "xfn_g2b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (adr-lbl 1 "xba_dfk_3")
+          (stur-x 1 29 -16) (adr-lbl-add 2 "xstr_9" 2) (stp-off 2 2 31 2) (ldur-x 1 29 -16) (ldr-d 0 1 0)
+          (fmov-xd 3 0) (movz 5 7 0) (stur-x 5 3 -2) (add-i 31 31 32) (movz 0 7 0) (mov-rr 31 29)
+          (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x3")
+    (list "a64-neg-r191g-med2-unaligned-clobber" t
+      (xav-a64-dump "xfn_g2c"
+        '((lbl "xfn_g2c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (adr-lbl 1 "xba_dfk_3")
+          (stur-x 1 29 -16) (adr-lbl-add 2 "xstr_9" 2) (stur-x 2 29 -20) (ldur-x 1 29 -16) (ldr-d 0 1 0)
+          (fmov-xd 3 0) (movz 5 7 0) (stur-x 5 3 -2) (add-i 31 31 32) (movz 0 7 0) (mov-rr 31 29)
+          (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x3")
+    (list "a64-neg-r191g-med2-fp-store-clobber" t
+      (xav-a64-dump "xfn_g2d"
+        '((lbl "xfn_g2d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (adr-lbl 1 "xba_dfk_3")
+          (stur-x 1 29 -16) (adr-lbl-add 2 "xstr_9" 2) (fmov-dx 1 2) (stur-d 1 29 -16) (ldur-x 1 29 -16)
+          (ldr-d 0 1 0) (fmov-xd 3 0) (movz 5 7 0) (stur-x 5 3 -2) (add-i 31 31 32) (movz 0 7 0)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x3")
+    ;; MED-3: self-recursion return pass-through (`w2`) and downward store sink (`w4`) require worklist re-evaluation
+    (list "a64-neg-r191g-med3-selfrec-ret-w2" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_g3a" 0 32 t '((lbl "xfn_g3a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                       (adr-lbl-add 2 "xstr_7" 2) (movz 1 1 0) (bl "xfn_g3af") (movz 5 7 0)
+                                       (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_g3af" 0 32 t '((lbl "xfn_g3af") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 1 ".Lb")
+                                        (mov-rr 0 2) (movz 1 0 0) (bl "xfn_g3af") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                        (lbl ".Lb") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden store through static code/data label address x0")
+    (list "a64-neg-r191g-med3-selfrec-sink-w4" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_g3b" 0 32 t '((lbl "xfn_g3b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                       (adr-lbl-add 2 "xstr_7" 2) (movz 1 1 0) (movz 3 1 0) (bl "xfn_g3bf")
+                                       (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_g3bf" 0 32 t '((lbl "xfn_g3bf") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 1 ".Lb")
+                                        (mov-rr 0 2) (movz 1 0 0) (bl "xfn_g3bf") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                                        (lbl ".Lb") (movz 5 7 0) (cbz 3 ".Lc") (stur-x 5 0 -2) (lbl ".Lc")
+                                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x2 to xfn_g3bf (stores through parameter)")))
+
+;; Negative AArch64 fixtures (R191g MED-4 + LOW-1): rt_b_funcall writing closure, X02/X03/X05/X06/X08/X09/X10/X11/X13 pins.
+(def xav-a64-neg-r191g-cases-b () -> list
+  (let ((x03-fn (append '((lbl "xfn_gx03f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 3216))
+                  (append (xav-a64-r191g-shift-init 400 '((movz 2 401 0) (lbl ".Lloop")))
+                    (xav-a64-r191g-shift-body 0 400
+                      '((str-x 0 31 0) (sub-i 2 2 1) (cbnz 2 ".Lloop") (ldr-x 0 31 3200)
+                        (add-i 31 31 3216) (ldp-post 29 30 31 2) (ret)))))))
+    (list
+      ;; MED-4 negative: `rt_alloc_clo` with writing closure staged for `rt_b_funcall` with static-tainted arg is rejected
+      (list "a64-neg-r191g-med4-funcall-wr" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_g4w" 0 32 t '((lbl "xfn_g4w") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (ret)))
+                (list "xfn_g4n" 0 32 t '((lbl "xfn_g4n") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (adr-lbl 0 "xfn_g4w") (movz 1 1 0) (movz 2 0 0) (movz 3 0 0) (bl "rt_alloc_clo")
+                                         (stur-x 0 29 -16) (adr-lbl-add 1 "xstr_7" 2) (stur-x 1 29 -8)
+                                         (movz 0 2 0) (sub-i 1 29 16) (bl "rt_b_funcall")
+                                         (movz 0 7 0) (add-i 31 31 32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address in staged arguments to rt_b_funcall (stores through parameter)")
+      ;; LOW-1 X02: icall caller listed before address-taken closure requires icall worklist re-enqueue (`x02b`)
+      (list "a64-neg-r191g-low1-x02b-icall" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_gx02h" 0 32 t '((lbl "xfn_gx02h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 "xfn_gx02w")
+                                           (movz 1 1 0) (movz 2 0 0) (movz 3 0 0) (bl "rt_alloc_clo") (bl "xfn_gx02k")
+                                           (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_gx02k" 0 32 t '((lbl "xfn_gx02k") (stp-pre 29 30 31 -2) (mov-rr 29 31) (and-bm 17 0 0 2)
+                                           (cmp-i 17 4) (bcond "ne" ".Lx") (ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lx")
+                                           (mov-rr 9 0) (ldur-x 16 0 4) (movz 0 7 0) (blr 16) (mov-rr 31 29)
+                                           (ldp-post 29 30 31 2) (ret) (lbl ".Lx") (movz 0 7 0) (mov-rr 31 29)
+                                           (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_gx02w" 0 32 t '((lbl "xfn_gx02w") (adr-lbl-add 0 "xstr_7" 2) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; LOW-1 X03: per-function summary fuel exhaustion must fail closed to top summary (`x03-fuel-shift-k400`)
+      (list "a64-neg-r191g-low1-x03-fuel" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_gx03h" 0 32 t '((lbl "xfn_gx03h") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                           (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_gx03f") (movz 5 7 0) (stur-x 5 0 -2)
+                                           (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_gx03f" 0 32 t x03-fn)))
+        "forbidden static code/data label address passed in x0 to xfn_gx03f (stores through parameter)")
+      ;; LOW-1 X05: `cmp-r` equal constants must not prune the feasible `eq` edge (`x05`)
+      (list "a64-neg-r191g-low1-x05-cmpr" t
+        (xav-a64-dump "xfn_gx05"
+          '((lbl "xfn_gx05") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 5 0) (movz 2 5 0) (cmp-r 1 2)
+            (bcond "eq" ".La") (b ".Le") (lbl ".La") (adr-lbl-add 0 "xstr_7" 2) (movz 5 7 0) (stur-x 5 0 -2)
+            (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        "forbidden store through static code/data label address x0")
+      ;; LOW-1 X06: `:ok`/`:err` MV-discriminant marker invalidated when `x1` is overwritten (`x06`)
+      (list "a64-neg-r191g-low1-x06-disc" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_gx06" 0 32 nil '((lbl "xfn_gx06") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                            (bl "xfn_gx06a") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                            (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (adr-lbl-add 1 "xstr_9" 2)
+                                            (movz 16 101 0) (cmp-r 0 16) (bcond "ne" ".Le") (movz 5 7 0)
+                                            (stur-x 5 1 8) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_gx06a" 0 16 nil '((lbl "xfn_gx06a") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lerr")
+                                             (movz 0 101 0) (movz 1 16 0) (movz 16 2 0) (str-x 16 28 216)
+                                             (ldr-x 16 29 0) (str-x 16 28 224) (ldp-post 29 30 31 2) (ret)
+                                             (lbl ".Lerr") (movz 0 100 0) (adr-lbl-add 1 "xstr_7" 2) (movz 16 2 0)
+                                             (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; LOW-1 X08 & X09: `and-bm` preserving bits 16..23 keeps static taint in main (`x08b`) and summary (`x09`)
+      (list "a64-neg-r191g-low1-x08b-andbm" t
+        (xav-a64-dump "xfn_gx08"
+          '((lbl "xfn_gx08") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_7" 2) (and-bm 1 0 48 7)
+            (movz 5 7 0) (stur-x 5 1 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        "forbidden store through static code/data label address x1")
+      (list "a64-neg-r191g-low1-x09-sum-andbm" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_gx09" 0 32 t '((lbl "xfn_gx09") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                          (adr-lbl-add 0 "xstr_7" 2) (bl "xfn_gx09c") (movz 5 7 0) (stur-x 5 0 0)
+                                          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_gx09c" 0 32 t '((lbl "xfn_gx09c") (and-bm 0 0 48 7) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; LOW-1 X10: AIR-backed static-closure record (`xclo_gx10w -> xfn_gx10w`) keeps its writing sink mask in `consts`
+      (list "a64-neg-r191g-low1-x10-sclo-air" t
+        (list 'xa-air-a64-mir-dump-v2 "a64-test" nil
+          '(air-module m
+             (func xfn_gx10w ((a val)) -> (val) (attrs noguard) (block b0 ((a val)) (= (v0 val) (h.const 7)) (ret v0)))
+             (func xfn_gx10 ((a val)) -> (val) (attrs noguard) (block b0 ((a val)) (= (v0 val) (h.const 7)) (ret v0))))
+          (list (list "xfn_gx10w" 0 32 t '((lbl "xfn_gx10w") (movz 5 7 0) (stur-x 5 0 -2) (movz 0 7 0) (ret))
+                      nil '(ev 1
+                             (csp-v1 0 -1 (imap (fn xfn_gx10w) (0 0 main 0 4) (0 1 main 4 5)) (def) (use) (calls))
+                             (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+                (list "xfn_gx10" 0 32 t '((lbl "xfn_gx10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                          (adr-lbl-add 0 "xclo_gx10w" 4) (stur-x 0 29 -16) (adr-lbl-add 1 "xstr_7" 2)
+                                          (stur-x 1 29 -8) (movz 0 2 0) (sub-i 1 29 16) (bl "rt_b_funcall")
+                                          (movz 0 7 0) (add-i 31 31 32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                      nil '(ev 1
+                             (csp-v1 0 4 (imap (fn xfn_gx10) (0 0 main 0 15) (0 1 main 15 16)) (def) (use) (calls (10 (call "rt_b_funcall") 0)))
+                             (tier2-v1 (sig (params val) (rets val) legacy) (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls))))))
+        "forbidden static code/data label address in staged arguments to rt_b_funcall (stores through parameter)")
+      ;; LOW-1 X11: bounded `xstr-b` load must never drop static taint from the index register (`x11`)
+      (list "a64-neg-r191g-low1-x11-xstr-idx" t
+        (xav-a64-r191g-v2-xstr-dump "xfn_gx11"
+          '((lbl "xfn_gx11") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (add-i 0 0 14)
+            (adr-lbl-add 3 "xstr_9" 2) (sub-r 2 3 0) (cmp-i 2 5) (bcond "cs" ".Le") (ldr-rb 1 0 2 0)
+            (movz 5 7 0) (stur-x 5 1 -2) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 3)
+        "forbidden store through static code/data label address x1")
+      ;; LOW-1 X13: `t5-trap` `hi`-taint clear must not fire on an arbitrary non-predicate callee
+      (list "a64-neg-r191g-low1-x13-non-t5trap" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_gx13" 0 32 t '((lbl "xfn_gx13") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                                          (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lf")
+                                          (ldur-x 17 0 12) (cmp-i 17 0) (bcond "ne" ".Lf") (mov-rr 9 0)
+                                          (ldur-x 16 9 4) (blr 16) (bl "xfn_gx13p") (movz 5 7 0) (stur-x 5 0 -2)
+                                          (lbl ".Lf") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_gx13p" 0 32 t '((lbl "xfn_gx13p") (ret)))
+                (list "xfn_gx13a" 0 32 t '((lbl "xfn_gx13a") (adr-lbl-add 0 "xstr_7" 2) (ret)))))
+        "forbidden store through static code/data label address x0"))))
+
+;; Positive AArch64 fixtures (R191g MED-1 + MED-4): bounded `-v2` `xstr_*` read-only load and clean `rt_b_funcall` closure.
+(def xav-a64-r191g-pos-cases () -> list
+  (list
+    ;; MED-1 positive: `-v2` bounded `ldr-rb` strictly inside 5-byte `"hello"` (`0 <= i < 5`) is clean
+    (list "a64-pos-r191g-med1-v2-inbounds" t
+      (xav-a64-r191g-v2-xstr-dump "xfn_gp1"
+        '((lbl "xfn_gp1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2)
+          (add-i 0 0 14) (cmp-i 1 5) (bcond "cs" ".Le") (ldr-rb 2 0 1 0) (movz 5 7 0)
+          (stur-x 5 2 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 3))
+    ;; MED-4 positive: `rt_alloc_clo` with non-storing closure staged for `rt_b_funcall` with static-tainted arg passes
+    (list "a64-pos-r191g-med4-funcall-clean" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_g4c" 0 32 t '((lbl "xfn_g4c") (movz 0 7 0) (ret)))
+              (list "xfn_g4p" 0 32 t '((lbl "xfn_g4p") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                       (adr-lbl 0 "xfn_g4c") (movz 1 1 0) (movz 2 0 0) (movz 3 0 0) (bl "rt_alloc_clo")
+                                       (stur-x 0 29 -16) (adr-lbl-add 1 "xstr_7" 2) (stur-x 1 29 -8)
+                                       (movz 0 2 0) (sub-i 1 29 16) (bl "rt_b_funcall")
+                                       (movz 0 7 0) (add-i 31 31 32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))))
+
+;; Build one CRIT-1 atomic/exclusive store-through-static-label negative fixture for `st-ins`.
+(def- xav-a64-r191h-atomic-neg ((tag str) (fname str) (st-ins list)) -> list
+  (list tag t
+    (xav-a64-dump fname
+      (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(adr-lbl-add 3 "xstr_7" 2)
+            '(movz 1 0 0) '(movz 2 5 0) st-ins '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+    "forbidden store through static code/data label address x3"))
+
+;; Build a `-v2` AIR-backed dump whose AIR-L module holds `(data str_0 string s)` for a single function.
+(def- xav-a64-r191h-v2-str-dump ((fname str) (s str) (insts list)) -> list
+  (let ((n (xav-list-len insts)))
+    (list 'xa-air-a64-mir-dump-v2 "a64-test" nil
+      (list 'air-module 'm
+        (list 'data 'str_0 'string s)
+        (list 'func (string-to-symbol fname) '((a val) (b val)) '-> '(val) '(attrs noguard)
+          '(block b0 ((a val) (b val)) (= (v0 val) (h.const (data str_0))) (ret v0))))
+      (list (list fname 0 32 t insts nil
+                  (list 'ev 1
+                    (list 'csp-v1 0 -1
+                      (list 'imap (list 'fn (string-to-symbol fname))
+                            (list 0 0 'main 0 (fx- n 1)) (list 0 1 'main (fx- n 1) n))
+                      '(def) '(use) '(calls))
+                    '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; Negative AArch64 fixtures (R191h CRIT-1): all 12 atomic and exclusive store opcodes through a static data label.
+(def xav-a64-neg-r191h-cases-a () -> list
+  (list
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-casal-h" "xfn_h1c1" '(casal-h 1 2 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-casal-b" "xfn_h1c2" '(casal-b 1 2 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-ldaddal-w" "xfn_h1c3" '(ldaddal-w 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-ldaddal-h" "xfn_h1c4" '(ldaddal-h 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-ldaddal-b" "xfn_h1c5" '(ldaddal-b 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-swpal-w" "xfn_h1c6" '(swpal-w 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-swpal-h" "xfn_h1c7" '(swpal-h 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-swpal-b" "xfn_h1c8" '(swpal-b 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-ldsetal-w" "xfn_h1c9" '(ldsetal-w 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-ldclral-w" "xfn_h1c10" '(ldclral-w 2 1 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-stlxr-h" "xfn_h1c11" '(stlxr-h 1 2 3))
+    (xav-a64-r191h-atomic-neg "a64-neg-r191h-crit1-stlxr-b" "xfn_h1c12" '(stlxr-b 1 2 3))))
+
+;; Negative AArch64 fixtures (R191h MED-1, MED-2, LOW-1, LOW-2, LOW-3): self-add bounds, x1 tag5/nt5, wr-vec, 6 unpinned guards.
+(def xav-a64-neg-r191h-cases-b () -> list
+  (list
+    ;; MED-1 main pass (`e2`): self-overwriting `(add-i 1 1 4000) (cmp-i 1 4003)` must not tighten x1 to `< 3`
+    (list "a64-neg-r191h-med1-selfadd-e2" t
+      (xav-a64-r191h-v2-str-dump "xfn_he2" "hello world!"
+        '((lbl "xfn_he2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (add-i 0 0 14)
+          (and-bm 1 1 0 7) (add-i 1 1 4000) (cmp-i 1 4003) (bcond "cs" ".Le") (ldr-rx 2 0 1 0)
+          (movz 5 7 0) (stur-x 5 2 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x2")
+    ;; MED-1 summary pass (`e3`): callee self-overwriting `(add-i 1 1 4000) (cmp-i 1 4003)` returns static word
+    (list "a64-neg-r191h-med1-selfadd-sum-e3" t
+      '(xa-air-a64-mir-dump-v2 "a64-test" nil
+         (air-module m
+           (data str_0 string "hello world!")
+           (func xfn_he3h ((a val) (b val)) -> (val) (attrs noguard)
+             (block b0 ((a val) (b val)) (= (v0 val) (h.const 9)) (= (v1 val) (call (sym xfn_he3g) v0 v0)) (ret v1)))
+           (func xfn_he3g ((a val) (b val)) -> (val) (attrs noguard)
+             (block b0 ((a val) (b val)) (= (v0 val) (h.const (data str_0))) (ret v0))))
+         (("xfn_he3h" 0 32 t ((lbl "xfn_he3h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 1 9 0) (bl "xfn_he3g")
+                              (movz 5 7 0) (stur-x 5 0 0) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (csp-v1 0 -1 (imap (fn xfn_he3h) (0 0 main 0 4) (0 1 main 4 5) (0 2 main 5 11)) (def) (use) (calls (4 (air 0 1 main) 0)))
+               (tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))
+          ("xfn_he3g" 0 32 t ((lbl "xfn_he3g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (add-i 0 0 14)
+                              (and-bm 1 1 0 7) (add-i 1 1 4000) (cmp-i 1 4003) (bcond "cs" ".Lz") (ldr-rx 0 0 1 0)
+                              (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl ".Lz") (movz 0 7 0) (mov-rr 31 29)
+                              (ldp-post 29 30 31 2) (ret)) nil
+           (ev 1 (csp-v1 0 -1 (imap (fn xfn_he3g) (0 0 main 0 17) (0 1 main 17 18)) (def) (use) (calls))
+               (tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))
+      "forbidden store through static code/data label address x0")
+    ;; MED-2 (`t3`): callee returns tag-5 static in x1 (`x1-may-t5` must not land on caller's `x1-hi` bit)
+    (list "a64-neg-r191h-med2-x1-tag5-t3" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_ht3h" 0 32 t '((lbl "xfn_ht3h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                        (bl "xfn_ht3g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                        (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (and-bm 9 1 0 2) (cmp-i 9 5)
+                                        (bcond "ne" ".Lskip") (movz 5 7 0) (stur-x 5 1 3) (lbl ".Lskip")
+                                        (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_ht3g" 0 32 t '((lbl "xfn_ht3g") (movz 0 7 0) (adr-lbl-add 1 "xstr_7" 5) (movz 2 7 0)
+                                        (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                                        (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224) (ret)))))
+      "forbidden store through static code/data label address x1")
+    ;; LOW-1 (`t1`): `add-i 1 1 5` after `adr-lbl 1` must clear stale `x1-nt5` bit in `spm`
+    (list "a64-neg-r191h-low1-x1-nt5-t1" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_ht1h" 0 32 t '((lbl "xfn_ht1h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                        (bl "xfn_ht1g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                        (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (and-bm 9 1 0 2) (cmp-i 9 5)
+                                        (bcond "ne" ".Lskip") (movz 5 7 0) (stur-x 5 1 3) (lbl ".Lskip")
+                                        (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_ht1g" 0 32 t '((lbl "xfn_ht1g") (movz 0 7 0) (adr-lbl 1 "xfn_ht1g") (add-i 1 1 5)
+                                        (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                                        (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224) (ret)))))
+      "forbidden store through static code/data label address x1")
+    ;; LOW-2 (`d1`): byte-unit `cmp-r-lsl ... 3` bound must reject scaled `str-rx ... 1`
+    (list "a64-neg-r191h-low2-wr-lsl-scaled-d1" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_hd1h" 0 32 t '((lbl "xfn_hd1h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                        (adr-lbl-add 1 "xstr_7" 2) (bl "xfn_hd1f") (movz 0 7 0) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_hd1f" 0 32 t '((lbl "xfn_hd1f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                        (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                        (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3)
+                                        (cmp-r-lsl 20 9 3) (bcond "cs" ".Lno") (add-i 10 19 11) (movz 11 7 0)
+                                        (str-rx 11 10 20 1) (lbl ".Lno") (ldp-off 19 20 31 0) (add-i 31 31 32)
+                                        (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x1 to xfn_hd1f (stores through parameter)")
+    ;; LOW-2 (`d1c`): `ubfm 61 60` byte-unit bound must reject scaled `str-rx ... 1`
+    (list "a64-neg-r191h-low2-wr-ubfm-scaled-d1c" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_hd1ch" 0 32 t '((lbl "xfn_hd1ch") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                         (adr-lbl-add 1 "xstr_7" 2) (bl "xfn_hd1cf") (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_hd1cf" 0 32 t '((lbl "xfn_hd1cf") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                         (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3) (ubfm 12 9 61 60)
+                                         (cmp-r 20 12) (bcond "cs" ".Lno") (add-i 10 19 11) (movz 11 7 0)
+                                         (str-rx 11 10 20 1) (lbl ".Lno") (ldp-off 19 20 31 0) (add-i 31 31 32)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x1 to xfn_hd1cf (stores through parameter)")
+    ;; LOW-2 (`d2`): overwriting vector reg `x19` with vector B must invalidate stale `6040+22 -> 19`
+    (list "a64-neg-r191h-low2-wr-stale-v-d2" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_hd2h" 0 32 t '((lbl "xfn_hd2h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                        (movz 1 7 0) (adr-lbl-add 2 "xstr_7" 2) (bl "xfn_hd2f") (movz 0 7 0)
+                                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_hd2f" 0 32 t '((lbl "xfn_hd2f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                        (stp-off 19 20 31 0) (stp-off 21 22 31 2) (mov-rr 19 0) (mov-rr 20 1)
+                                        (mov-rr 21 2) (sub-i 0 19 5) (bl "rt_w1d_vec_writable") (cbz 0 ".Lno")
+                                        (add-i 22 19 11) (sub-i 0 20 5) (bl "rt_w1d_vec_writable") (cbz 0 ".Lno")
+                                        (mov-rr 19 20) (ldur-x 9 19 3) (cmp-r 21 9) (bcond "cs" ".Lno")
+                                        (movz 11 7 0) (str-rx 11 22 21 1) (lbl ".Lno") (ldp-off 19 20 31 0)
+                                        (ldp-off 21 22 31 2) (add-i 31 31 32) (movz 0 7 0) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x2 to xfn_hd2f (stores through parameter)")
+    ;; R509: a bound against an attacker-forgeable heap word [v + 3] must not clear a static-derived index
+    (list "a64-neg-r509-wr-fakelen-elem" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_hp2h" 0 32 t '((lbl "xfn_hp2h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                        (adr-lbl-add 1 "xstr_7" 2) (bl "xfn_hp2f") (movz 0 7 0) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_hp2f" 0 32 t '((lbl "xfn_hp2f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                        (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                        (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3) (cmp-r 20 9)
+                                        (bcond "cs" ".Lno") (add-i 10 19 11) (movz 11 7 0) (str-rx 11 10 20 1)
+                                        (lbl ".Lno") (ldp-off 19 20 31 0) (add-i 31 31 32) (movz 0 7 0)
+                                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x1 to xfn_hp2f (stores through parameter)")
+    (list "a64-neg-r509-wr-fakelen-byte" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_hp3h" 0 32 t '((lbl "xfn_hp3h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                        (adr-lbl-add 1 "xstr_7" 2) (bl "xfn_hp3f") (movz 0 7 0) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_hp3f" 0 32 t '((lbl "xfn_hp3f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                        (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                        (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3)
+                                        (cmp-r-lsl 20 9 3) (bcond "cs" ".Lno") (add-i 10 19 11) (movz 11 7 0)
+                                        (str-rx 11 10 20 0) (lbl ".Lno") (ldp-off 19 20 31 0) (add-i 31 31 32)
+                                        (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x1 to xfn_hp3f (stores through parameter)")))
+
+;; Negative AArch64 fixtures (R191h LOW-3): pin the 6 remaining guards (MED1a, MED1d, Y01, Y03, Y07, Y09).
+(def xav-a64-neg-r191h-cases-c () -> list
+  (list
+    ;; LOW-3 MED1a (`e4`): `ldur-d` at off=200 from base of 5B `"hello"` must fail `off - 6 <= blen`
+    (list "a64-neg-r191h-low3-med1a-base-ldurd" t
+      (xav-a64-r191h-v2-str-dump "xfn_he4" "hello"
+        '((lbl "xfn_he4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2)
+          (ldur-d 0 0 200) (fmov-xd 2 0) (movz 5 7 0) (stur-x 5 2 0)
+          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x2")
+    ;; LOW-3 MED1d (`e5`): register-offset `ldr-rb` without any unsigned index bound (`ub = 0`) must reject
+    (list "a64-neg-r191h-low3-med1d-unbnd-ldrrb" t
+      (xav-a64-r191h-v2-str-dump "xfn_he5" "hello"
+        '((lbl "xfn_he5") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2)
+          (add-i 0 0 14) (ldr-rb 2 0 1 0) (movz 5 7 0) (stur-x 5 2 0)
+          (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x2")
+    ;; LOW-3 Y01 (`y01b`): `cset` bound flag must be invalidated when its source register `x1` is modified by `add-i`
+    (list "a64-neg-r191h-low3-y01-cset-stale" t
+      (xav-a64-r191h-v2-str-dump "xfn_hy01" "hello"
+        '((lbl "xfn_hy01") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (add-i 0 0 14)
+          (cmp-i 1 5) (cset 2 "lo") (add-i 1 1 64) (cbz 2 ".Le") (ldr-rb 3 0 1 0) (movz 5 7 0)
+          (stur-x 5 3 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x3")
+    ;; LOW-3 Y03 (`d0b`): clean-base `str-rx` on a writable vector without any bounds check must remain a sink
+    (list "a64-neg-r191h-low3-y03-wr-nobound" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_hy03h" 0 32 t '((lbl "xfn_hy03h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                         (adr-lbl-add 1 "xstr_7" 2) (bl "xfn_hy03f") (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_hy03f" 0 32 t '((lbl "xfn_hy03f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                         (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3) (add-i 10 19 11)
+                                         (movz 11 7 0) (str-rx 11 10 20 1) (lbl ".Lno") (ldp-off 19 20 31 0)
+                                         (add-i 31 31 32) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x1 to xfn_hy03f (stores through parameter)")
+    ;; LOW-3 Y07 (`d2c`): writable vector A base with writable vector B bound must fail the same-vector check
+    (list "a64-neg-r191h-low3-y07-wr-othervec" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_hy07h" 0 32 t '((lbl "xfn_hy07h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0)
+                                         (movz 1 7 0) (adr-lbl-add 2 "xstr_7" 2) (bl "xfn_hy07f") (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_hy07f" 0 32 t '((lbl "xfn_hy07f") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (stp-off 19 20 31 0) (stp-off 21 22 31 2) (mov-rr 19 0) (mov-rr 20 1)
+                                         (mov-rr 21 2) (sub-i 0 19 5) (bl "rt_w1d_vec_writable") (cbz 0 ".Lno")
+                                         (add-i 22 19 11) (sub-i 0 20 5) (bl "rt_w1d_vec_writable") (cbz 0 ".Lno")
+                                         (ldur-x 9 20 3) (cmp-r 21 9) (bcond "cs" ".Lno") (movz 11 7 0)
+                                         (str-rx 11 22 21 1) (lbl ".Lno") (ldp-off 19 20 31 0) (ldp-off 21 22 31 2)
+                                         (add-i 31 31 32) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "forbidden static code/data label address passed in x2 to xfn_hy07f (stores through parameter)")
+    ;; LOW-3 Y09 (`y09`): stepping a payload pointer by `add-i 0 0 100` past 5B `"hello"` must drop its marker
+    (list "a64-neg-r191h-low3-y09-pay-step" t
+      (xav-a64-r191h-v2-str-dump "xfn_hy09" "hello"
+        '((lbl "xfn_hy09") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (add-i 0 0 14)
+          (add-i 0 0 100) (cmp-i 1 5) (bcond "cs" ".Le") (ldr-rb 3 0 1 0) (movz 5 7 0) (stur-x 5 3 0)
+          (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forbidden store through static code/data label address x3")))
+
+;; Negative AArch64 fixtures (R191i/R191j/R191k): pin R509 MED-2 (`movk` hw=0 clearing `nt5`), 3 LOW-1 meta-step guards
+;; (alu2 `t6`, `ldur-x` reload, `ldp-off` reload), 4 MED-1 store-through-param regressions, 2 `.Ltm` soundness pins, and
+;; the R536 `393`-join / `.Ltm` soundness pins (appended via `xav-a64-neg-r536-cases`).
+(def xav-a64-neg-r191i-cases () -> list
+  (let ((x1-caller '((lbl "xfn_ih") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224) (bl "xfn_ig")
+                     (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0) (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt")
+                     (and-bm 9 1 0 2) (cmp-i 9 5) (bcond "ne" ".Lskip") (movz 5 7 0) (stur-x 5 1 3) (lbl ".Lskip")
+                     (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        (wr-caller '((lbl "xfn_iwh") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 7 0) (adr-lbl-add 1 "xstr_7" 2)
+                     (bl "xfn_iwf") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+        (ltm-sink '((lbl "xfn_jws") (movz 5 7 0) (stur-x 5 0 3) (movz 0 7 0) (ret))))
+    (append
+      (list
+      ;; R509 MED-2 (`l1-movk-data-tag5`): `movk x1 5 0` clears `nt5` on x1 return lane
+      (list "a64-neg-r191i-med2-x1-movk-tag5" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_ih" 0 32 t x1-caller)
+                (list "xfn_ig" 0 32 t '((lbl "xfn_ig") (adr-lbl-add 1 "xstr_7" 2) (movk 1 5 0) (movz 0 7 0)
+                                        (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                                        (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224) (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; R509 MED-2 (`x0-movk-data-tag5`): `movk x0 5 0` clears `nt5` on x0 return lane
+      (list "a64-neg-r191i-med2-x0-movk-tag5" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_ih0" 0 32 t '((lbl "xfn_ih0") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_ig0")
+                                         (and-bm 9 0 0 2) (cmp-i 9 5) (bcond "ne" ".Lskip") (movz 5 7 0)
+                                         (stur-x 5 0 3) (lbl ".Lskip") (movz 0 7 0) (mov-rr 31 29)
+                                         (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_ig0" 0 32 t '((lbl "xfn_ig0") (adr-lbl-add 0 "xstr_7" 2) (movk 0 5 0) (ret)))))
+        "forbidden store through static code/data label address x0")
+      ;; R509 LOW-1 (`t6` / `l1-alu2-orrr-t6`): `xav-a64-sa-step-alu2` meta-step site (`orr-r 1 9 31`)
+      (list "a64-neg-r191i-low1-alu2-t6" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_ih" 0 32 t x1-caller)
+                (list "xfn_ig" 0 32 t '((lbl "xfn_ig") (movz 0 7 0) (adr-lbl 1 "xfn_ig") (adr-lbl-add 9 "xstr_7" 5)
+                                        (orr-r 1 9 31) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0)
+                                        (movz 7 7 0) (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224) (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; R509 LOW-1 (`l1-ldx-reload`): load meta-step site (`ldur-x 1 31 0`)
+      (list "a64-neg-r191i-low1-ldx-reload" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_ih" 0 32 t x1-caller)
+                (list "xfn_ig" 0 32 t '((lbl "xfn_ig") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                        (adr-lbl-add 9 "xstr_7" 5) (stur-x 9 31 0) (adr-lbl 1 "xfn_ig")
+                                        (ldur-x 1 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (movz 0 7 0)
+                                        (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                                        (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224) (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; R509 LOW-1 (`l1-ldp-reload`): `ldp-off` meta-step site (`ldp-off 1 2 31 0`)
+      (list "a64-neg-r191i-low1-ldp-reload" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_ih" 0 32 t x1-caller)
+                (list "xfn_ig" 0 32 t '((lbl "xfn_ig") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                                        (adr-lbl-add 9 "xstr_7" 5) (stp-off 9 9 31 0) (adr-lbl 1 "xfn_ig")
+                                        (ldp-off 1 2 31 0) (add-i 31 31 16) (ldp-post 29 30 31 2) (movz 0 7 0)
+                                        (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                                        (movz 16 8 0) (str-x 16 28 216) (str-x 29 28 224) (ret)))))
+        "forbidden store through static code/data label address x1")
+      ;; R509 MED-1 regression (`w-keyed-len-bumped`): store-through-param rejected with rewritten length
+      (list "a64-neg-r191i-med1-wr-keyed-len" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_iwh" 0 32 t wr-caller)
+                (list "xfn_iwf" 0 32 t '((lbl "xfn_iwf") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                         (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3) (add-i 9 9 100)
+                                         (cmp-r 20 9) (bcond "cs" ".Lno") (add-i 10 19 11) (movz 11 7 0)
+                                         (str-rx 11 10 20 1) (lbl ".Lno") (ldp-off 19 20 31 0) (add-i 31 31 32)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address passed in x1 to xfn_iwf (stores through parameter)")
+      ;; R509 MED-1 regression (`w-lsl-of-bytelen`): store-through-param rejected with `cmp-r-lsl ... 3`
+      (list "a64-neg-r191i-med1-wr-lsl-bytelen" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_iwh" 0 32 t wr-caller)
+                (list "xfn_iwf" 0 32 t '((lbl "xfn_iwf") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                         (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3) (ubfm 12 9 61 60)
+                                         (cmp-r-lsl 20 12 3) (bcond "cs" ".Lno") (add-i 10 19 11) (movz 11 7 0)
+                                         (str-rx 11 10 20 0) (lbl ".Lno") (ldp-off 19 20 31 0) (add-i 31 31 32)
+                                         (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address passed in x1 to xfn_iwf (stores through parameter)")
+      ;; R509 MED-1 regression (`w-ubfm-twice`): store-through-param rejected with repeated `ubfm`
+      (list "a64-neg-r191i-med1-wr-ubfm-twice" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_iwh" 0 32 t wr-caller)
+                (list "xfn_iwf" 0 32 t '((lbl "xfn_iwf") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                         (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3) (ubfm 12 9 61 60)
+                                         (ubfm 13 12 61 60) (cmp-r 20 13) (bcond "cs" ".Lno") (add-i 10 19 11)
+                                         (movz 11 7 0) (str-rx 11 10 20 0) (lbl ".Lno") (ldp-off 19 20 31 0)
+                                         (add-i 31 31 32) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address passed in x1 to xfn_iwf (stores through parameter)")
+      ;; R509 MED-1 regression (`w-strq-elem`): store-through-param rejected for 16B `str-rq`
+      (list "a64-neg-r191i-med1-wr-strq-elem" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_iwh" 0 32 t wr-caller)
+                (list "xfn_iwf" 0 32 t '((lbl "xfn_iwf") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                         (stp-off 19 20 31 0) (mov-rr 19 0) (mov-rr 20 1) (sub-i 0 19 5)
+                                         (bl "rt_w1d_vec_writable") (cbz 0 ".Lno") (ldur-x 9 19 3) (cmp-r 20 9)
+                                         (bcond "cs" ".Lno") (add-i 10 19 11) (ldur-q 0 31 0) (str-rq 0 10 20 1)
+                                         (lbl ".Lno") (ldp-off 19 20 31 0) (add-i 31 31 32) (movz 0 7 0)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+        "forbidden static code/data label address passed in x1 to xfn_iwf (stores through parameter)")
+      ;; W459 MED-1 soundness pin: two distinct `Err` discriminants merging into `.Ltm` must NOT yield a single `err-k`
+      (list "a64-neg-r191j-o2-ltm-two-errk" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_j1c" 0 32 t '((lbl "xfn_j1c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (bl "xfn_j1g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                         (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12112 0) (movk 16 341 1)
+                                         (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jws")
+                                         (lbl ".Lskip") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_j1g" 0 32 t '((lbl "xfn_j1g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Le2")
+                                         (cmp-i 0 8) (bcond "eq" ".Lok") (movz 0 12104 0) (movk 0 341 1)
+                                         (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Le2") (movz 0 12112 0)
+                                         (movk 0 341 1) (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Lok")
+                                         (movz 0 12096 0) (movk 0 341 1) (movz 1 7 0) (lbl ".Ltm")
+                                         (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                                         (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_jws" 0 32 t ltm-sink)))
+        "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)")
+      ;; W459 MED-1 soundness pin: overwriting `x1` with a static label inside `.Ltm` must clear `391/392`
+      (list "a64-neg-r191j-o2-ltm-x1-reclobber" t
+        (list 'xa-air-a64-mir-dump "a64-test" nil nil
+          (list (list "xfn_j2c" 0 32 t '((lbl "xfn_j2c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                         (bl "xfn_j2g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                         (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12096 0) (movk 16 341 1)
+                                         (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jws")
+                                         (lbl ".Lskip") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_j2g" 0 32 t '((lbl "xfn_j2g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lok")
+                                         (movz 0 12104 0) (movk 0 341 1) (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm")
+                                         (lbl ".Lok") (movz 0 12096 0) (movk 0 341 1) (movz 1 7 0) (lbl ".Ltm")
+                                         (adr-lbl-add 1 "xstr_7" 2) (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0)
+                                         (str-x 16 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                (list "xfn_jws" 0 32 t ltm-sink)))
+        "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)"))
+      (xav-a64-neg-r536-cases ltm-sink))))
+
+;; Negative AArch64 fixtures (R536): pin `393` join disagreement, `.Ltm` x0/x1 rewrites, Err1/Ok/Err2 order, and `390`.
+(def xav-a64-neg-r536-cases ((ltm-sink list)) -> list
+  (list
+    ;; R536 soundness pin: `(k, rm, 393=0)` joined with `(k, rm, 393=1)` must not leave `(391, 392)` read as `dreg = x1`
+    (list "a64-neg-r536-dr-mismatch-join" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_k6c" 0 32 t '((lbl "xfn_k6c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 1 0) (movz 2 1 0)
+                                       (bl "xfn_k6g") (bl "xfn_jws") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2)
+                                       (ret)))
+              (list "xfn_k6g" 0 32 t '((lbl "xfn_k6g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 2 ".Lq") (cbz 0 ".Lpb")
+                                       (movz 0 12104 0) (movk 0 341 1) (adr-lbl-add 9 "xstr_7" 2) (b ".Lj0") (lbl ".Lpb")
+                                       (movz 0 12096 0) (movk 0 341 1) (movz 9 7 0) (lbl ".Lj0") (movz 1 12112 0)
+                                       (movk 1 341 1) (b ".Lj2") (lbl ".Lq") (cbz 0 ".Lqb") (movz 1 12104 0)
+                                       (movk 1 341 1) (adr-lbl-add 9 "xstr_7" 2) (b ".Lj1") (lbl ".Lqb") (movz 9 7 0)
+                                       (lbl ".Lj1") (b ".Lj2") (lbl ".Lj2") (movz 16 12112 0) (movk 16 341 1)
+                                       (cmp-r 1 16) (bcond "ne" ".Lout") (mov-rr 0 9) (mov-rr 31 29)
+                                       (ldp-post 29 30 31 2) (ret) (lbl ".Lout") (movz 0 7 0) (mov-rr 31 29)
+                                       (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jws" 0 32 t ltm-sink)))
+      "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)")
+    ;; R536 pin: rewriting x0 (the `393 = 0` discriminant) after the `.Ltm` join must drop `(391, 392, 393)`
+    (list "a64-neg-r536-ltm-x0-rewrite" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_k7c" 0 32 t '((lbl "xfn_k7c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                       (bl "xfn_k7g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                       (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12112 0) (movk 16 341 1)
+                                       (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jws") (lbl ".Lskip")
+                                       (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_k7g" 0 32 t '((lbl "xfn_k7g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                       (stur-x 21 29 -16) (cbz 0 ".Le2") (cmp-i 0 8) (bcond "eq" ".Lok")
+                                       (movz 0 12104 0) (movk 0 341 1) (adr-lbl-add 1 "xstr_7" 2) (mov-rr 21 1)
+                                       (b ".Ltm") (lbl ".Le2") (movz 0 12104 0) (movk 0 341 1)
+                                       (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Lok") (movz 0 12096 0)
+                                       (movk 0 341 1) (movz 1 7 0) (lbl ".Ltm") (add-i 0 0 8) (movz 16 2 0)
+                                       (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224) (ldur-x 21 29 -16)
+                                       (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jws" 0 32 t ltm-sink)))
+      "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)")
+    ;; R536 pin: rewriting x1 in `.Ltm` while `392` keeps x9 must not leave `err-k` usable at `ret`
+    (list "a64-neg-r536-ltm-x1-rewrite-x9-kept" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_k8c" 0 32 t '((lbl "xfn_k8c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                       (bl "xfn_k8g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                       (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12096 0) (movk 16 341 1)
+                                       (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jws") (lbl ".Lskip")
+                                       (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_k8g" 0 32 t '((lbl "xfn_k8g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                       (stur-x 21 29 -16) (cbz 0 ".Le2") (cmp-i 0 8) (bcond "eq" ".Lok")
+                                       (movz 0 12104 0) (movk 0 341 1) (adr-lbl-add 1 "xstr_7" 2) (mov-rr 9 1)
+                                       (b ".Ltm") (lbl ".Le2") (movz 0 12104 0) (movk 0 341 1)
+                                       (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Lok") (movz 0 12096 0)
+                                       (movk 0 341 1) (movz 1 7 0) (lbl ".Ltm") (adr-lbl 1 "xstr_7") (movz 16 2 0)
+                                       (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224) (ldur-x 21 29 -16)
+                                       (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jws" 0 32 t ltm-sink)))
+      "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)")
+    ;; R536 pin: `.Ltm` joined in block order Err1, Ok, Err2 (distinct `Err` discriminants) must not keep `err-k`
+    (list "a64-neg-r536-ltm-order-e1-ok-e2" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_k9c" 0 32 t '((lbl "xfn_k9c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                       (bl "xfn_k9g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                       (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12112 0) (movk 16 341 1)
+                                       (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jws") (lbl ".Lskip")
+                                       (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_k9g" 0 32 t '((lbl "xfn_k9g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lok")
+                                       (cmp-i 0 8) (bcond "eq" ".Le2") (movz 0 12104 0) (movk 0 341 1)
+                                       (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Lok") (movz 0 12096 0)
+                                       (movk 0 341 1) (movz 1 7 0) (b ".Ltm") (lbl ".Le2") (movz 0 12112 0)
+                                       (movk 0 341 1) (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Ltm")
+                                       (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                                       (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jws" 0 32 t ltm-sink)))
+      "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)")
+    ;; R536 pin: `(mov-rr 0 9)` must not take `x0k` from `sp-off[390]` (that key holds x1's constant only)
+    (list "a64-neg-r536-movrr0-x9-with-390" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_kac" 0 32 t '((lbl "xfn_kac") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                       (bl "xfn_kag") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                       (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12112 0) (movk 16 341 1)
+                                       (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jws") (lbl ".Lskip")
+                                       (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_kag" 0 32 t '((lbl "xfn_kag") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lok")
+                                       (movz 1 12104 0) (movk 1 341 1) (movz 9 12112 0) (movk 9 341 1)
+                                       (cbz 2 ".Lsw") (movz 3 7 0) (lbl ".Lsw") (mov-rr 0 9)
+                                       (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Lok") (movz 0 12096 0)
+                                       (movk 0 341 1) (movz 1 7 0) (lbl ".Ltm") (movz 16 2 0) (str-x 16 28 216)
+                                       (ldr-x 16 29 0) (str-x 16 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jws" 0 32 t ltm-sink)))
+      "forbidden static code/data label address passed in x0 to xfn_jws (stores through parameter)")))
+
+;; Positive AArch64 fixtures (R191h/R191i/R191j): add-i bound tightening, `movk hw=1` controls, and `-O2` `.Ltm` MV epilogue.
+(def xav-a64-r191h-pos-cases () -> list
+  (list
+    ;; MED-1 positive: distinct-source `(add-i 3 1 2) (cmp-i 3 5)` proves `x1 < 3 < 5` for 5B `"hello"`
+    (list "a64-pos-r191h-med1-distinct-src" t
+      (xav-a64-r191h-v2-str-dump "xfn_hp1" "hello"
+        '((lbl "xfn_hp1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "xstr_0" 2) (add-i 0 0 14)
+          (and-bm 1 1 0 7) (add-i 3 1 2) (cmp-i 3 5) (bcond "cs" ".Le") (ldr-rb 2 0 1 0) (movz 5 7 0)
+          (stur-x 5 2 0) (lbl ".Le") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    ;; R509 MED-2 positive control (`l1-movk-hi16`): `movk x1 5 1` preserves low-16-bit tag (not tag 5)
+    (list "a64-pos-r191i-med2-x1-movk-hi16" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_ip1h" 0 32 t '((lbl "xfn_ip1h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                        (bl "xfn_ip1g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                        (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (and-bm 9 1 0 2) (cmp-i 9 5)
+                                        (bcond "ne" ".Lskip") (movz 5 7 0) (stur-x 5 1 3) (lbl ".Lskip") (movz 0 7 0)
+                                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_ip1g" 0 32 t '((lbl "xfn_ip1g") (adr-lbl 1 "xfn_ip1g") (movk 1 5 1) (movz 0 7 0) (movz 2 7 0)
+                                        (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (movz 16 8 0)
+                                        (str-x 16 28 216) (str-x 29 28 224) (ret))))))
+    ;; R509 MED-2 positive control (`x0-movk-hi16-ctl`): `movk x0 5 1` preserves low-16-bit tag (not tag 5)
+    (list "a64-pos-r191i-med2-x0-movk-hi16" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_ip0h" 0 32 t '((lbl "xfn_ip0h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "xfn_ip0g")
+                                        (and-bm 9 0 0 2) (cmp-i 9 5) (bcond "ne" ".Lskip") (movz 5 7 0)
+                                        (stur-x 5 0 3) (lbl ".Lskip") (movz 0 7 0) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_ip0g" 0 32 t '((lbl "xfn_ip0g") (adr-lbl-add 0 "xstr_7" 2) (movk 0 5 1) (ret))))))
+    ;; W459 MED-1 positive: `-O2` tail-merged `.Ltm` epilogue with two `Err` paths + callee-saved restore preserves `err-k`
+    (list "a64-pos-r191j-o2-ltm-disc-clear" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_jp1c" 0 32 t '((lbl "xfn_jp1c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                        (bl "xfn_jp1g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                        (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12096 0) (movk 16 341 1)
+                                        (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jp1s")
+                                        (lbl ".Lskip") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jp1g" 0 32 t '((lbl "xfn_jp1g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                                        (stur-x 21 29 -16) (cbz 0 ".Le2") (cmp-i 0 8) (bcond "eq" ".Lok")
+                                        (movz 0 12104 0) (movk 0 341 1) (adr-lbl-add 1 "xstr_7" 2) (mov-rr 21 1)
+                                        (b ".Ltm") (lbl ".Le2") (movz 0 12104 0) (movk 0 341 1)
+                                        (adr-lbl-add 1 "xstr_7" 2) (b ".Ltm") (lbl ".Lok") (movz 0 12096 0)
+                                        (movk 0 341 1) (movz 1 7 0) (lbl ".Ltm") (movz 16 2 0) (str-x 16 28 216)
+                                        (ldr-x 16 29 0) (str-x 16 28 224) (ldur-x 21 29 -16) (mov-rr 31 29)
+                                        (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jp1s" 0 32 t '((lbl "xfn_jp1s") (movz 5 7 0) (stur-x 5 0 3) (movz 0 7 0) (ret))))))
+    ;; W459 MED-1 positive: `mov-rr 0 1` from cross-block `sp-off[390]` preserves `err-k` across `.Ltm`
+    (list "a64-pos-r191j-o2-ltm-movrr01" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_jp2c" 0 32 t '((lbl "xfn_jp2c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (str-x 31 28 224)
+                                        (bl "xfn_jp2g") (ldp-off 17 16 28 27) (cmp-r 16 29) (movz 16 7 0)
+                                        (ccmp-i 17 1 4 "eq") (csel 1 1 16 "gt") (movz 16 12096 0) (movk 16 341 1)
+                                        (cmp-r 0 16) (bcond "ne" ".Lskip") (mov-rr 0 1) (bl "xfn_jp2s")
+                                        (lbl ".Lskip") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jp2g" 0 32 t '((lbl "xfn_jp2g") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lok")
+                                        (movz 1 12104 0) (movk 1 341 1) (cmp-i 0 8) (bcond "ne" ".Le2")
+                                        (adr-lbl-add 0 "xstr_7" 2) (b ".Lsw") (lbl ".Le2") (adr-lbl-add 0 "xstr_8" 2)
+                                        (lbl ".Lsw") (mov-rr 16 0) (mov-rr 0 1) (mov-rr 1 16) (b ".Ltm")
+                                        (lbl ".Lok") (movz 0 12096 0) (movk 0 341 1) (movz 1 7 0) (lbl ".Ltm")
+                                        (movz 16 2 0) (str-x 16 28 216) (ldr-x 16 29 0) (str-x 16 28 224)
+                                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (list "xfn_jp2s" 0 32 t '((lbl "xfn_jp2s") (movz 5 7 0) (stur-x 5 0 3) (movz 0 7 0) (ret))))))))
