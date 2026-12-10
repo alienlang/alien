@@ -35,14 +35,9 @@
       0
       (progn (print-err (cat "[FAIL] web_sdk_runner_test: " label " Web SDK suite failed")) 1))))
 
-;; Probe for a live Bun runtime (JavaScriptCore engine) via PATH or $HOME/bin/bun.
+;; Probe for a trusted system Bun binary (JavaScriptCore engine) via sys-which only.
 (def- find-bun () -> (? str) (!fs-ro !exec)
-  (or (sh/sys-which "bun")
-      (let ((home (sh/getenv "HOME")))
-        (if (or (null home) (equal home ""))
-          nil
-          (let ((cand (sh/path-join home "bin/bun")))
-            (if (sh/file-p cand) cand nil))))))
+  (sh/sys-which "bun"))
 
 ;; Probe for a live headless browser binary to run outside-process browser-kill conformance tests.
 (def- find-headless-browser () -> (? str) (!fs-ro !exec)
@@ -60,12 +55,17 @@
     (cond
       ((null root)
        (progn (print-err "[FAIL] web_sdk_runner_test: run from Alien checkout") (print 1) 1))
-      ((or (null node) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
-       (progn (print "[SKIP] web_sdk_runner_test: node unavailable or DB_MOBILE_NO_WASM=1") (print 0) 0))
+      ((or (and (null node) (null bun)) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
+       (progn (print "[SKIP] web_sdk_runner_test: node and bun unavailable or DB_MOBILE_NO_WASM=1") (print 0) 0))
       (t
        (let* ((wd (sh/mktemp-dir "dbm-web-sdk"))
               (rc1 (build-web-wasms root wd))
-              (rc2 (if (fx= rc1 0) (run-web-sdk-suite root node "Node(V8)" wd) rc1))
+              (rc2
+                (cond
+                  ((not (fx= rc1 0)) rc1)
+                  ((null node)
+                   (progn (print "[SKIP] web_sdk node(V8): node not found") 0))
+                  (t (run-web-sdk-suite root node "Node(V8)" wd))))
               (rc3
                 (cond
                   ((not (fx= rc2 0)) rc2)

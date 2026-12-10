@@ -295,7 +295,19 @@ public actor AlienDB {
         let shouldShutdown = ownsExecutor
 
         if leakedHandle.raw != nil || leakedShell.raw != nil {
-            _ = exec.scheduleCleanup {
+            let scheduled = exec.scheduleCleanup {
+                if let h = leakedHandle.raw {
+                    _ = adm_db_set_durability_lost_cb(h, nil, nil)
+                    _ = adm_db_close(h)
+                }
+                if let s = leakedShell.raw {
+                    _ = adm_shell_destroy(s)
+                }
+                hub.finishAll()
+            }
+            if !scheduled {
+                // Injected executor was already shut down; synchronously clear callback, close handle,
+                // and destroy shell before releasing `hub` so no native callback can UAF or leak FDs.
                 if let h = leakedHandle.raw {
                     _ = adm_db_set_durability_lost_cb(h, nil, nil)
                     _ = adm_db_close(h)
