@@ -1,7 +1,7 @@
 ;;; Shared resource limits and bounded raster helpers for the native image codecs.
 
 (module image_codec
-  (export CodecLimits codec-limits codec-limits-webp codec-default-limits codeclimits-max-pixels
+  (export CodecLimits codec-limits codec-limits-webp codec-default-limits codeclimits-max-width codeclimits-max-height codeclimits-max-pixels
           codeclimits-max-input codeclimits-max-bytes codeclimits-max-frames codeclimits-max-blocks
           raster-bytes codec-image-limits u16le u32le signed32 push-u16le push-u32le rgba8 put-rgba u8-string)
 

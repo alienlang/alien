@@ -228,7 +228,7 @@
                ((st5 !i64-vec) (if seg-on (bd/bool-st-flag! s st4 norm) st4))
                (seg-upd-data (and seg-on (not (fx= (i64-vec-ref st5 6) 0))))
                ((st6 !i64-vec) (if seg-upd-data (bd/bool-st-flag! s st5 norm) st5))
-               (seg-abs (and seg-upd-data (not (fx= (i64-vec-ref st6 6) 0))))
+               (seg-abs (if seg-upd-data (not (fx= (i64-vec-ref st6 6) 0)) t))
                ((st7 !i64-vec) (if seg-upd-data (read-seg-vals! s st6 7 0 7 norm) st6))
                ((st8 !i64-vec) (if seg-upd-data (read-seg-vals! s st7 6 0 11 norm) st7))
                ((st9 i64-vec) (if seg-upd-map (read-seg-probs! s st8 0 15 norm) st8))

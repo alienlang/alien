@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "sha256.h"
 #include "webp/decode.h"
 #include "webp/demux.h"
 
@@ -65,10 +66,12 @@ int main(int argc, char** argv) {
     for (int r = 0; r < h; ++r) { memcpy(p, y + (size_t)r * (size_t)y_st, (size_t)w); p += w; }
     for (int r = 0; r < ch; ++r) { memcpy(p, u + (size_t)r * (size_t)uv_st, (size_t)cw); p += cw; }
     for (int r = 0; r < ch; ++r) { memcpy(p, v + (size_t)r * (size_t)uv_st, (size_t)cw); p += cw; }
+    char hex[65];
+    sha256_hex(out, tot, hex);
     int ok = write_all(argv[3], out, tot);
     free(out); WebPFree(y);
     if (!ok) return 2;
-    printf("ok w=%d h=%d bytes=%zu\n", w, h, tot);
+    printf("ok w=%d h=%d bytes=%zu sha256=%s\n", w, h, tot, hex);
     return 0;
   }
 
@@ -83,11 +86,13 @@ int main(int argc, char** argv) {
     free(data);
     if (st != VP8_STATUS_OK) { fprintf(stderr, "WebPDecode failed (%d)\n", (int)st); return 1; }
     size_t tot = (size_t)cfg.output.width * (size_t)cfg.output.height * 4u;
+    char hex[65];
+    sha256_hex(cfg.output.u.RGBA.rgba, tot, hex);
     int ok = write_all(argv[3], cfg.output.u.RGBA.rgba, tot);
     int w = cfg.output.width, h = cfg.output.height;
     WebPFreeDecBuffer(&cfg.output);
     if (!ok) return 2;
-    printf("ok w=%d h=%d bytes=%zu\n", w, h, tot);
+    printf("ok w=%d h=%d bytes=%zu sha256=%s\n", w, h, tot, hex);
     return 0;
   }
 
@@ -104,23 +109,43 @@ int main(int argc, char** argv) {
     FILE* f = fopen(argv[3], "wb");
     if (!f) { WebPAnimDecoderDelete(dec); free(data); return 2; }
     size_t fbytes = (size_t)info.canvas_width * (size_t)info.canvas_height * 4u;
+    size_t all_cap = fbytes * (size_t)(info.frame_count > 0 ? info.frame_count : 1);
+    uint8_t* all_buf = (uint8_t*)malloc(all_cap > 0 ? all_cap : 1u);
+    int* durs = (int*)malloc(sizeof(int) * (size_t)(info.frame_count > 0 ? info.frame_count : 1));
+    if (!all_buf || !durs) {
+      free(all_buf); free(durs); fclose(f); WebPAnimDecoderDelete(dec); free(data); return 2;
+    }
     uint32_t count = 0;
     uint8_t* buf = NULL;
-    int ts = 0;
+    int ts = 0, prev_ts = 0;
     while (WebPAnimDecoderHasMoreFrames(dec)) {
       if (!WebPAnimDecoderGetNext(dec, &buf, &ts)) {
-        fclose(f); WebPAnimDecoderDelete(dec); free(data); return 1;
+        free(all_buf); free(durs); fclose(f); WebPAnimDecoderDelete(dec); free(data); return 1;
       }
       if (fwrite(buf, 1u, fbytes, f) != fbytes) {
-        fclose(f); WebPAnimDecoderDelete(dec); free(data); return 2;
+        free(all_buf); free(durs); fclose(f); WebPAnimDecoderDelete(dec); free(data); return 2;
       }
+      if (count < info.frame_count) {
+        memcpy(all_buf + (size_t)count * fbytes, buf, fbytes);
+        durs[count] = ts - prev_ts;
+      }
+      prev_ts = ts;
       ++count;
     }
     fclose(f);
+    char hex[65];
+    sha256_hex(all_buf, (size_t)(count <= info.frame_count ? count : info.frame_count) * fbytes, hex);
+    printf("ok w=%u h=%u frames=%u loops=%u durations=",
+           info.canvas_width, info.canvas_height, count, info.loop_count);
+    for (uint32_t i = 0; i < count && i < info.frame_count; ++i) {
+      if (i > 0) putchar(',');
+      printf("%d", durs[i]);
+    }
+    printf(" sha256=%s\n", hex);
+    free(all_buf);
+    free(durs);
     WebPAnimDecoderDelete(dec);
     free(data);
-    printf("ok w=%u h=%u frames=%u loops=%u\n",
-           info.canvas_width, info.canvas_height, count, info.loop_count);
     return 0;
   }
 
