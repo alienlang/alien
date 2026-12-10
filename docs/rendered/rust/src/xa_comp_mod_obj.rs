@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 194 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 198 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -243,13 +243,20 @@ pub fn xa_obj_rt_roots_for(cmod: Val, lib_p: Val, has_ffi_p: Val, bclo_flbls: Va
     xa_append_fast(xa_obj_init_rt_roots(cmod), xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls))
 }
 
+/// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
+/// and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
+// local
+fn xa_obj_rt_roots_for_opts_qs(cmod: Val, lib_p: Val, has_ffi_p: Val, exact_ffi_p: Val, f64_p: Val, qs_p: Val, ir_refs: Val, bclo_flbls: Val) -> Val {
+    xa_append_fast(
+        xa_obj_init_rt_roots_qs(cmod, f64_p, qs_p),
+        xa_append_fast(ir_refs, xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls))
+    )
+}
+
 /// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
 // local
 fn xa_obj_rt_roots_for_opts(cmod: Val, lib_p: Val, has_ffi_p: Val, exact_ffi_p: Val, f64_p: Val, ir_refs: Val, bclo_flbls: Val) -> Val {
-    xa_append_fast(
-        xa_obj_init_rt_roots_for(cmod, f64_p),
-        xa_append_fast(ir_refs, xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls))
-    )
+    xa_obj_rt_roots_for_opts_qs(cmod, lib_p, has_ffi_p, exact_ffi_p, f64_p, None, ir_refs, bclo_flbls)
 }
 
 /// Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
@@ -368,6 +375,48 @@ pub fn xa_obj_a64_label_set(forms: Val, m: Val) -> Val {
     } else {
         let f = head(forms);
         xa_obj_a64_label_set(tail(forms), (if (pairp(f) && al_eq(head(f), sym("lbl"))) { map_put(m, nth(1, f), true) } else { m }))
+    }
+}
+
+/// Drop `"rt_b_cons"` from a quote root list: static-quote DAGs unpack cons cells in `.bss` via `xa_qs_fix` instead.
+// local
+fn xa_obj_drop_cons_root(rs: Val, acc: Val) -> Val {
+    if rs.is_none() {
+        reverse(acc)
+    } else if (head(rs) == "rt_b_cons") {
+        xa_obj_drop_cons_root(tail(rs), acc)
+    } else {
+        xa_obj_drop_cons_root(tail(rs), cons(head(rs), acc))
+    }
+}
+
+/// Partition `(qid . datum)` quotes into `(eager . static)` for lazy static-quote DAG root scanning.
+// local
+fn xa_obj_split_qs_quos(quos: Val, eager: Val, static_: Val) -> Val {
+    if quos.is_none() {
+        cons(eager, static_)
+    } else {
+        let ent = head(quos);
+        if al_truthy(&(xa_qs_static_p(tail(ent)))) {
+            xa_obj_split_qs_quos(tail(quos), eager, cons(ent, static_))
+        } else {
+            xa_obj_split_qs_quos(tail(quos), cons(ent, eager), static_)
+        }
+    }
+}
+
+/// Runtime roots `xa_init_program` needs beyond the user module when `qs-p` offloads static pair quotes to the `.bss`
+/// DAG: eager quotes keep all roots while static quotes keep only atom initializers (f64, BigInt, symbol).
+// local
+fn xa_obj_init_rt_roots_qs(cmod: Val, f64_p: Val, qs_p: Val) -> Val {
+    if (!al_truthy(&(qs_p))) {
+        xa_obj_init_rt_roots_for(cmod, f64_p)
+    } else {
+        let r0 = (if xa_cmod_xcmbigord(cmod).is_none() { None } else { vec!["rt_cstr_to_num"] });
+        let sp = xa_obj_split_qs_quos(xa_cmod_xcmquos(cmod), None, None);
+        let r1 = xa_air_rt_scan_quos_roots(head(sp), f64_p, r0);
+        let sr = xa_obj_drop_cons_root(xa_air_rt_scan_quos_roots(tail(sp), f64_p, None), None);
+        xa_append_fast(sr, r1)
     }
 }
 
@@ -1809,9 +1858,18 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     } else {
         None
     };
+    let qs_p = if (!tgt_desc.is_none()) {
+        if al_truthy(&(xa_tgt_coff_p(tgt_desc))) {
+            (!al_truthy(&(xa_cmod_sandbox_p(cmod2))))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let extra_roots = xa_append_fast(
         eb_roots,
-        xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, true, ir_refs, bclo_flbls)
+        xa_obj_rt_roots_for_opts_qs(cmod2, lib_p, has_ffi, exact_p, true, qs_p, ir_refs, bclo_flbls)
     );
     let u_refs0 = if al_truthy(&(uses_jit_p)) {
         None
