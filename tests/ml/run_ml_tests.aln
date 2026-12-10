@@ -1809,6 +1809,12 @@
       (run-marker-check repo-dir "MSL-13 TP4 OpenAI server & engine soundness hardening"
         (list "build/alien" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m15_tp4_oai_hardening_test.aln" "--run" "main") nil
         "M15_TP4_OAI_HARDENING_PASS")
+      (run-marker-check repo-dir "MSL-13b 4-GPU 235B MoE live HTTP/SSE serving parity, 16:1 GQA & KV churn check (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln") nil
+        "m15_msl_4gpu_235b_live_serving_oss")
+      (run-marker-check repo-dir "MSL-16 4-GPU single-process 70B GRPO/DPO RL parity & schema check (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln") nil
+        "m15_msl_4gpu_70b_grpo_oss")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
@@ -2033,6 +2039,8 @@
         nil "main" "M13_CR19_E2E_TRAINER_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_hopper_pipe_test" "tests/ml/m13_cr19_hopper_pipe_test.aln"
         nil "main" "M13_CR19_HOPPER_PIPE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr19_hstu_sm90a_test" "tests/ml/m13_cr19_hstu_sm90a_test.aln"
+        nil "main" "M13_CR19_HSTU_SM90A_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_tbe_quant_test" "tests/ml/m13_cr19_tbe_quant_test.aln"
         nil "xa-cli-main" "M13_CR19_TBE_QUANT_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_hstu_prefix_test" "tests/ml/m13_cr19_hstu_prefix_test.aln"
@@ -2041,6 +2049,10 @@
         nil "xa-cli-main" "M13_CR19_EMB_CACHE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_quant_mlp_test" "tests/ml/m13_cr19_quant_mlp_test.aln"
         nil "xa-cli-main" "M13_CR19_QUANT_MLP_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr19_quant_serve_test" "tests/ml/m13_cr19_quant_serve_test.aln"
+        nil "xa-cli-main" "M13_CR19_QUANT_SERVE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr19_serve_pool_test" "tests/ml/m13_cr19_serve_pool_test.aln"
+        nil "xa-cli-main" "M13_CR19_SERVE_POOL_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")

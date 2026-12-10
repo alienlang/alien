@@ -14,7 +14,14 @@
   (export tp4-start! tp4-stop! tp4-active-handles! tp4-peak-bytes! tp4-nccl-version!
           tp4-load-awq! tp4-model-free!
           tp4-engine-new! tp4-engine-free! tp4-set-row! tp4-prep-dec-half! tp4-step! tp4-check-err!
-          tp4-buckets tp4-bucket-of tp4-meta-image tp4-bt-row tp4-split-segs)
+          tp4-buckets tp4-bucket-of tp4-meta-image tp4-bt-row tp4-split-segs
+          tp4-rpc-each! tp4-rpc-all! tp4-alloc4! tp4-zalloc4! tp4-free4! tp4-free4-list!
+          tp4-map-parse-i tp4-parse-i! tp4-hoff tp4-j tp4-csv tp4-filter-le
+          tp4-load-bf16-all! tp4-load-lm-head-tp4! tp4-alloc-kv-pools! tp4-alloc-meta-half!
+          tp4-alloc-ov4! tp4-free-ov4! tp4-emit-ov-ar! tp4-emit-wait0! tp4-emit-sv-prep!
+          tp4-emit-head-half! tp4-init-bt-rows! tp4-alloc-dec-bufs! tp4-warm-paged-decode!
+          tp4-prep-lm-lt! tp4-free-graphs4! tp4-read-toks0! tp4-pure-decode-p tp4-segs-ntoks
+          tp4-dec-q-for)
 
   ;; ---------------------------------------------------------------------------
   ;; Pure helpers & wire formatting
@@ -80,9 +87,9 @@
     (if (null xs) (reverse acc)
       (parse-csv-go (cdr xs) (cons (parse-i! (car xs) "csv") acc))))
 
-  ;; Padded token buckets captured as CUDA Graphs (up to tmax <= 256).
+  ;; Padded token buckets captured as CUDA Graphs (up to tmax <= 512).
   (def tp4-buckets ((tmax i64)) -> (list i64)
-    (filter-le (list 1 2 4 8 16 32 64 128 256) tmax nil))
+    (filter-le (list 1 2 4 8 16 32 64 128 256 512) tmax nil))
 
   ;; Filters buckets <= tmax.
   (def- filter-le ((bs (list i64)) (tmax i64) (acc (list i64))) -> (list i64)
@@ -1018,4 +1025,125 @@
             (rpc-each! ss (cmds4 r (cat "CGRAPH_RUN " (str (nth r gids)) " 1 1")) 60000)
             (progn (emit-forward! ss e tb 50000 nil dec-p) (rpc-all! ss "SYNC" 60000)))
           (append (read-toks0! ss (nth 0 (get (get e 'mh0) 'tok)) nl0)
-                  (read-toks0! ss (nth 0 (get (get e 'mh1) 'tok)) nl1)))))))
+                  (read-toks0! ss (nth 0 (get (get e 'mh1) 'tok)) nl1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared 4-GPU transport & serving infrastructure exports for sibling TP4 engines
+  ;; ---------------------------------------------------------------------------
+
+  ;; Executes per-rank commands concurrently across all 4 daemons.
+  (def tp4-rpc-each! ((ss (list rt/RtSession)) (cmds (list str)) (tmo i64)) -> (list str) (!io !net !try)
+    (rpc-each! ss cmds tmo))
+
+  ;; Executes identical command concurrently across all 4 daemons.
+  (def tp4-rpc-all! ((ss (list rt/RtSession)) (cmd str) (tmo i64)) -> (list str) (!io !net !try)
+    (rpc-all! ss cmd tmo))
+
+  ;; Allocates an uninitialized slot of identical shape on all 4 ranks.
+  (def tp4-alloc4! ((ss (list rt/RtSession)) (dt str) (n i64)) -> (list i64) (!io !net !try)
+    (alloc4! ss dt n))
+
+  ;; Allocates and zero-fills a slot on all 4 ranks.
+  (def tp4-zalloc4! ((ss (list rt/RtSession)) (dt str) (n i64)) -> (list i64) (!io !net !try)
+    (zalloc4! ss dt n))
+
+  ;; Frees a 4-rank handle tuple.
+  (def tp4-free4! ((ss (list rt/RtSession)) (hs (list i64))) -> bool (!io !net !try)
+    (free4! ss hs))
+
+  ;; Frees a list of 4-rank handle tuples.
+  (def tp4-free4-list! ((ss (list rt/RtSession)) (hlist (list (list i64)))) -> bool (!io !net !try)
+    (free4-list! ss hlist))
+
+  ;; Parses 4 rank reply integers.
+  (def tp4-map-parse-i ((xs (list str)) (ctx str)) -> (list i64) (map-parse-i xs ctx))
+
+  ;; Parses one integer with context error.
+  (def tp4-parse-i! ((st str) (ctx str)) -> i64 (parse-i! st ctx))
+
+  ;; Formats handle+offset token.
+  (def tp4-hoff ((h i64) (off i64)) -> str (hoff h off))
+
+  ;; Space-joins tokens into wire command.
+  (def tp4-j ((xs (list any))) -> str (j xs))
+
+  ;; Comma-joins tokens.
+  (def tp4-csv ((xs (list any))) -> str (csv xs))
+
+  ;; Filters bucket list <= tmax.
+  (def tp4-filter-le ((bs (list i64)) (tmax i64)) -> (list i64) (filter-le bs tmax nil))
+
+  ;; Loads a replicated bf16 tensor onto all 4 ranks.
+  (def tp4-load-bf16-all! ((ss (list rt/RtSession)) (fids (list i64)) (name str)) -> (list i64) (!io !net !try)
+    (load-bf16-all! ss fids name))
+
+  ;; Loads a vocab-sharded bf16 lm_head slice onto all 4 ranks.
+  (def tp4-load-lm-head-tp4! ((ss (list rt/RtSession)) (fids (list i64)) (vl i64) (d i64)) -> (list i64) (!io !net !try)
+    (load-lm-head-tp4! ss fids vl d))
+
+  ;; Allocates nl per-layer bf16 KV pools on all 4 ranks.
+  (def tp4-alloc-kv-pools! ((ss (list rt/RtSession)) (nl i64) (numel i64)) -> (list (list i64)) (!io !net !try)
+    (alloc-kv-pools! ss nl numel nil))
+
+  ;; Allocates one SV_PREP metadata half slot group.
+  (def tp4-alloc-meta-half! ((ss (list rt/RtSession)) (tmax i64) (rmax i64) (ns i64) (half i64) (maxtiles i64))
+    -> any (!io !net !try)
+    (alloc-meta-half! ss tmax rmax ns half maxtiles))
+
+  ;; Creates comm stream and overlap events across all 4 ranks.
+  (def tp4-alloc-ov4! ((ss (list rt/RtSession))) -> any (!io !net !try) (alloc-ov4! ss))
+
+  ;; Frees comm stream and overlap events across all 4 ranks.
+  (def tp4-free-ov4! ((ss (list rt/RtSession)) (ov any)) -> bool (!io !net !try) (free-ov4! ss ov))
+
+  ;; Emits sliced AllReduce on comm stream (when cap-p) or stream 0.
+  (def tp4-emit-ov-ar! ((ss (list rt/RtSession)) (ov any) (seq i64) (h (list i64))
+                        (off i64) (n i64) (wev (list i64)) (dev (list i64)) (cap-p bool)) -> i64 (!io !net !try)
+    (emit-ov-ar! ss ov seq h off n wev dev cap-p))
+
+  ;; Makes stream 0 wait on event ev on all 4 ranks.
+  (def tp4-emit-wait0! ((ss (list rt/RtSession)) (ev (list i64)) (cap-p bool)) -> bool (!io !net !try)
+    (emit-wait0! ss ev cap-p))
+
+  ;; Emits SV_PREP for metadata half mh.
+  (def tp4-emit-sv-prep! ((ss (list rt/RtSession)) (e any) (mh any) (tt i64) (rr i64) (mt i64)) -> bool (!io !net !try)
+    (emit-sv-prep! ss e mh tt rr mt))
+
+  ;; Emits final RMSNorm + sharded LM head + 2 KiB sharded argmax.
+  (def tp4-emit-head-half! ((ss (list rt/RtSession)) (e any) (mh any) (ah any) (rr i64) (seq i64))
+    -> i64 (!io !net !try)
+    (emit-head-half! ss e mh ah rr seq))
+
+  ;; Initializes block-table rows to -1 across all 4 ranks.
+  (def tp4-init-bt-rows! ((ss (list rt/RtSession)) (bt (list i64)) (ns i64) (mbps i64)) -> bool (!io !net !try)
+    (init-bt-rows! ss bt 0 ns mbps (csv (rep -1 mbps))))
+
+  ;; Allocates exact-sized decode attention buffers for rows in rs.
+  (def tp4-alloc-dec-bufs! ((ss (list rt/RtSession)) (ql i64) (rs (list i64)))
+    -> (pair any (list (list i64))) (!io !net !try)
+    (alloc-dec-bufs! ss ql rs (map) nil))
+
+  ;; Warms PAGED_ATTN_DECODE for every decode row width.
+  (def tp4-warm-paged-decode! ((ss (list rt/RtSession)) (e any) (rs (list i64))) -> bool (!io !net !try)
+    (warm-paged-decode! ss e rs))
+
+  ;; Prepares cuBLASLt LM head plans for all unique bucket sizes.
+  (def tp4-prep-lm-lt! ((ss (list rt/RtSession)) (e any) (bs (list i64))) -> bool (!io !net !try)
+    (prep-lm-lt! ss e bs))
+
+  ;; Frees captured graphs map across all 4 ranks.
+  (def tp4-free-graphs4! ((ss (list rt/RtSession)) (gs any)) -> bool (!io !net !try)
+    (free-graphs4! ss gs (map-keys gs)))
+
+  ;; Downloads nl winning token IDs from rank 0.
+  (def tp4-read-toks0! ((ss (list rt/RtSession)) (tok0 i64) (nl i64)) -> (list i64) (!io !net !try)
+    (read-toks0! ss tok0 nl))
+
+  ;; True iff segs is a pure-decode batch (<= 32 single-token segments).
+  (def tp4-pure-decode-p ((segs (list any))) -> bool (pure-decode-p segs 0))
+
+  ;; Sums token count across segments.
+  (def tp4-segs-ntoks ((segs (list any))) -> i64 (segs-ntoks segs 0))
+
+  ;; Builds pure-decode FlashDecoding buffer tuple for rows and half-idx.
+  (def tp4-dec-q-for ((e any) (rows i64) (half-idx i64)) -> any (dec-q-for e rows half-idx)))

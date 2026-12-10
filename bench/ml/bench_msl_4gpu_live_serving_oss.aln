@@ -44,6 +44,12 @@
          (nblocks (int-arg args "--nblocks" 2048))
          (tmax (int-arg args "--tmax" 128))
          (chunk (int-arg args "--chunk" tmax))
+         (mix-budget (int-arg args "--mix-budget" 64))
+         (pf-mode-s (arg-or args "--pf-mode" "wlrpf"))
+         (pf-mode (cond ((equal pf-mode-s "rr") 'rr)
+                        ((equal pf-mode-s "lrpf") 'lrpf)
+                        (t 'wlrpf)))
+         (pf-win (int-arg args "--pf-win" 12))
          (prefix-on (not (has-flag args "--no-prefix-cache")))
          (dense-on (not (has-flag args "--no-dense-prefill")))
          (graphs (not (has-flag args "--no-graphs")))
@@ -51,6 +57,7 @@
          (stop-file (arg-or args "--stop-file" ""))
          (opts (map 'ckpt-dir ckpt 'rt-bin rt-bin 'model-name model-name 'port port
                     'dist-port dist-port 'max-seqs max-seqs 'max-ctx max-ctx 'nblocks nblocks
-                    'tmax tmax 'chunk chunk 'prefix-cache prefix-on 'dense-prefill dense-on
+                    'tmax tmax 'chunk chunk 'mix-budget mix-budget 'pf-mode pf-mode 'pf-win pf-win
+                    'prefix-cache prefix-on 'dense-prefill dense-on
                     'graphs graphs 'ready-file ready-file 'stop-file stop-file)))
     (srv/tp4-oai-run-main! opts)))

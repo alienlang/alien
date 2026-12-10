@@ -1,0 +1,381 @@
+;;; lib/ml/tp4_70b_grpo_model.aln -- Unified Single-Process 4-GPU TP4 70B GRPO/DPO Model & Optimizer
+;;;
+;;; Loads frozen base weights ONCE across 4x A100-80GB (real AutoAWQ W4A16 via ml.tp4_awq_engine,
+;;; or shared BF16 safetensors for exact cross-framework parity), attaches trainable FP32/BF16 LoRA
+;;; r=16 adapters on all 4 fused projections (QKV, O, Gate+Up, Down) per layer, packs fused
+;;; multi-tensor AdamW + TP4 global L2 grad-norm lists, and refreshes in-place BF16 shadows for
+;;; zero-copy next-step CUDA-Graphed rollout readiness.
+
+(module ml.tp4_70b_grpo_model
+  (import str :as s)
+  (import sjson :as sj)
+  (import ml.runtime :as rt)
+  (import ml.tp4_awq_engine :as tp4)
+  (export grpo70-start! grpo70-load-awq! grpo70-load-bf16-from-awq! grpo70-load-bf16-parity!
+          grpo70-model-free! grpo70-zero-grads! grpo70-sync-shadows! grpo70-optim-step!
+          grpo70-model-bytes grpo70-layer-rep-grads)
+
+  ;; Expands body for ranks 0..3 into a 4-element command list.
+  (defmacro cmds4 (r body)
+    (list 'list
+          (list 'let (list (list r 0)) body)
+          (list 'let (list (list r 1)) body)
+          (list 'let (list (list r 2)) body)
+          (list 'let (list (list r 3)) body)))
+
+  ;; Starts 4 CUDA daemons on GPUs 0..3 and prepares serving, pretrain, FlashAttention, and RL PTX.
+  (def grpo70-start! ((rt-bin str) (port i64)) -> (list rt/RtSession) (!io !fs !net !exec !try)
+    (let ((ss (tp4/tp4-start! rt-bin port)))
+      (tp4/tp4-rpc-all! ss "PT_PREPARE" 60000)
+      (tp4/tp4-rpc-all! ss "FLASH_ATTN_PREPARE" 60000)
+      (tp4/tp4-rpc-all! ss "RL_WARMUP" 60000)
+      ss))
+
+  ;; Allocates one LoRA r adapter (FP32 masters, BF16 shadows, FP32 grads & AdamW moments) on all 4 ranks.
+  (def- alloc-lora! ((ss (list rt/RtSession)) (n i64) (k i64) (r i64) (sh sym) (seed i64))
+    -> any (!io !net !try)
+    (let* ((na (fx* r k)) (nb (fx* n r))
+           (a (tp4/tp4-alloc4! ss "f32" na)) (b (tp4/tp4-zalloc4! ss "f32" nb))
+           (a16 (tp4/tp4-alloc4! ss "bf16" na)) (b16 (tp4/tp4-zalloc4! ss "bf16" nb))
+           (da (tp4/tp4-zalloc4! ss "f32" na)) (db (tp4/tp4-zalloc4! ss "f32" nb))
+           (am (tp4/tp4-zalloc4! ss "f32" na)) (av (tp4/tp4-zalloc4! ss "f32" na))
+           (bm (tp4/tp4-zalloc4! ss "f32" nb)) (bv (tp4/tp4-zalloc4! ss "f32" nb)))
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (let ((sd (if (eq sh 'col) seed (fx+ seed (fx* rk 997)))))
+          (tp4/tp4-j (list "L3_RANDN" (nth rk a) na sd 0.0 0.01)))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "XFORM_CAST" (nth rk a) (nth rk a16) na))) 60000)
+      (map 'sh sh 'n n 'k k 'r r 'a a 'b b 'a16 a16 'b16 b16 'da da 'db db
+           'am am 'av av 'bm bm 'bv bv
+           'handles (list a b a16 b16 da db am av bm bv))))
+
+  ;; Loads one LoRA adapter's exact FP32 A and B from a parity safetensors file onto all 4 ranks.
+  (def- load-lora-parity! ((ss (list rt/RtSession)) (fids (list i64)) (l i64) (tag str)
+                           (n i64) (k i64) (r i64) (sh sym)) -> any (!io !net !try)
+    (let* ((na (fx* r k)) (nb (fx* n r))
+           (a (tp4/tp4-map-parse-i (tp4/tp4-rpc-each! ss (cmds4 rk
+             (tp4/tp4-j (list "SAFETENSORS_LOAD" (nth rk fids)
+                              (cat "r" (str rk) ".layers." (str l) "." tag ".a") "f32"))) 60000) "lora_a"))
+           (b (tp4/tp4-map-parse-i (tp4/tp4-rpc-each! ss (cmds4 rk
+             (tp4/tp4-j (list "SAFETENSORS_LOAD" (nth rk fids)
+                              (cat "r" (str rk) ".layers." (str l) "." tag ".b") "f32"))) 60000) "lora_b"))
+           (a16 (tp4/tp4-alloc4! ss "bf16" na)) (b16 (tp4/tp4-alloc4! ss "bf16" nb))
+           (da (tp4/tp4-zalloc4! ss "f32" na)) (db (tp4/tp4-zalloc4! ss "f32" nb))
+           (am (tp4/tp4-zalloc4! ss "f32" na)) (av (tp4/tp4-zalloc4! ss "f32" na))
+           (bm (tp4/tp4-zalloc4! ss "f32" nb)) (bv (tp4/tp4-zalloc4! ss "f32" nb)))
+      (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "XFORM_CAST" (nth rk a) (nth rk a16) na))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "XFORM_CAST" (nth rk b) (nth rk b16) nb))) 60000)
+      (map 'sh sh 'n n 'k k 'r r 'a a 'b b 'a16 a16 'b16 b16 'da da 'db db
+           'am am 'av av 'bm bm 'bv bv
+           'handles (list a b a16 b16 da db am av bm bv))))
+
+  ;; Attaches 4 fused LoRA adapters (qkv, o, gu, dn) to one AutoAWQ layer map.
+  (def- attach-layer-lora! ((ss (list rt/RtSession)) (c any) (ly any) (l i64) (r i64)) -> any (!io !net !try)
+    (let* ((d (get c 'dim)) (hd (get c 'head-dim))
+           (ql (fx* (fx/ (get c 'n-heads) 4) hd))
+           (kvl (fx* (fx/ (get c 'n-kv) 4) hd))
+           (qw (fx+ ql (fx* 2 kvl))) (fl (fx/ (get c 'ffn) 4))
+           (sb (fx* (fx+ l 1) 10000))
+           (lq (alloc-lora! ss qw d r 'col (fx+ sb 1)))
+           (lo (alloc-lora! ss d ql r 'row (fx+ sb 2)))
+           (lg (alloc-lora! ss (fx* 2 fl) d r 'col (fx+ sb 3)))
+           (ld (alloc-lora! ss d fl r 'row (fx+ sb 4))))
+      (put (put (put (put ly 'lq lq) 'lo lo) 'lg lg) 'ld ld)))
+
+  ;; Attaches LoRA adapters across all AutoAWQ layers.
+  (def- attach-all-lora! ((ss (list rt/RtSession)) (c any) (ls (list any)) (l i64) (r i64) (acc (list any)))
+    -> (list any) (!io !net !try)
+    (if (null ls) (reverse acc)
+      (attach-all-lora! ss c (cdr ls) (fx+ l 1) r (cons (attach-layer-lora! ss c (car ls) l r) acc))))
+
+  ;; Collects all 4-rank LoRA handle tuples across layers onto acc.
+  (def- lora-hlist ((ls (list any)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null ls) acc
+      (let ((ly (car ls)))
+        (lora-hlist (cdr ls)
+          (append (get (get ly 'lq) 'handles)
+                  (append (get (get ly 'lo) 'handles)
+                          (append (get (get ly 'lg) 'handles)
+                                  (append (get (get ly 'ld) 'handles) acc))))))))
+
+  ;; Extracts (sharded-tuples . rep-tuples) of (p g m v) 4-rank handle lists for optimizer packing.
+  (def- collect-opt-tuples ((ls (list any)) (sh (list any)) (rep (list any))) -> (pair (list any) (list any))
+    (if (null ls)
+      (cons (reverse sh) (reverse rep))
+      (let* ((ly (car ls))
+             (lq (get ly 'lq)) (lo (get ly 'lo)) (lg (get ly 'lg)) (ld (get ly 'ld))
+             (sh1 (cons (list (get ld 'a) (get ld 'da) (get ld 'am) (get ld 'av))
+                    (cons (list (get lg 'b) (get lg 'db) (get lg 'bm) (get lg 'bv))
+                      (cons (list (get lo 'a) (get lo 'da) (get lo 'am) (get lo 'av))
+                        (cons (list (get lq 'b) (get lq 'db) (get lq 'bm) (get lq 'bv)) sh)))))
+             (rep1 (cons (list (get ld 'b) (get ld 'db) (get ld 'bm) (get ld 'bv))
+                     (cons (list (get lg 'a) (get lg 'da) (get lg 'am) (get lg 'av))
+                       (cons (list (get lo 'b) (get lo 'db) (get lo 'bm) (get lo 'bv))
+                         (cons (list (get lq 'a) (get lq 'da) (get lq 'am) (get lq 'av)) rep))))))
+        (collect-opt-tuples (cdr ls) sh1 rep1))))
+
+  ;; Takes first n items of xs.
+  (def- take-n ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drops first n items of xs.
+  (def- drop-n ((xs (list any)) (n i64)) -> (list any)
+    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Flattens rank rk's handles from tuple list ((p4 g4 m4 v4) ...).
+  (def- flat-tuples-r ((ts (list any)) (rk i64) (acc (list i64))) -> (list i64)
+    (if (null ts) (reverse acc)
+      (let ((t1 (car ts)))
+        (flat-tuples-r (cdr ts) rk (flat-one-r t1 rk acc)))))
+
+  ;; Pushes one tuple's rank rk handles onto reversed acc.
+  (def- flat-one-r ((t1 (list (list i64))) (rk i64) (acc (list i64))) -> (list i64)
+    (if (null t1) acc (flat-one-r (cdr t1) rk (cons (nth rk (car t1)) acc))))
+
+  ;; Adds handle tuples in batches of 40 tuples to OPTIM_LIST lids across all 4 ranks.
+  (def- add-opt-chunks! ((ss (list rt/RtSession)) (lids (list i64)) (ts (list any))) -> bool (!io !net !try)
+    (if (null ts) t
+      (let ((hd (take-n ts 40 nil)) (tl (drop-n ts 40)))
+        (tp4/tp4-rpc-each! ss (cmds4 rk
+          (tp4/tp4-j (cons "OPTIM_LIST_ADD" (cons (nth rk lids) (flat-tuples-r hd rk nil))))) 60000)
+        (add-opt-chunks! ss lids tl))))
+
+  ;; Creates, fills, and packs an OPTIM_LIST of kind ("ADAM" or "G") across all 4 ranks.
+  (def- pack-opt4! ((ss (list rt/RtSession)) (kind str) (ts (list any))) -> (list i64) (!io !net !try)
+    (let ((lids (tp4/tp4-map-parse-i
+                  (tp4/tp4-rpc-all! ss (tp4/tp4-j (list "OPTIM_LIST_NEW" kind (length ts))) 30000) "opt_new")))
+      (add-opt-chunks! ss lids ts)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_PACK_LIST" (nth rk lids) 0))) 60000)
+      lids))
+
+  ;; Allocates optimizer state, norm scratch, and packed sharded/replicated/zbuf lists across all 4 ranks.
+  (def- build-opt-state! ((ss (list rt/RtSession)) (ls (list any))) -> any (!io !net !try)
+    (let* ((ostate (tp4/tp4-map-parse-i
+                     (tp4/tp4-rpc-all! ss "OPTIM_STATE_NEW 1.0 2.0 0.5 2000" 30000) "ostate"))
+           (nbuf (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "FILL f64 2 0.0" 30000) "nbuf"))
+           (zbuf (tp4/tp4-zalloc4! ss "f32" 1))
+           (ev-r (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev"))
+           (ev-d (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev"))
+           (tp (collect-opt-tuples ls nil nil))
+           (opt-sh (pack-opt4! ss "ADAM" (car tp)))
+           (opt-rep (pack-opt4! ss "ADAM" (cdr tp)))
+           (zlist (pack-opt4! ss "G" (list (list zbuf)))))
+      (map 'ostate ostate 'nbuf nbuf 'zbuf zbuf 'ev-r ev-r 'ev-d ev-d
+           'opt-sh opt-sh 'opt-rep opt-rep 'zlist zlist)))
+
+  ;; Queries current allocated GPU bytes on rank 0 via INFO (for honest model_vram_gib reporting).
+  (def grpo70-model-bytes ((ss (list rt/RtSession))) -> i64 (!io !net !try)
+    (let* ((p (car (tp4/tp4-rpc-all! ss "INFO" 30000)))
+           (ws (s/split-ws p)))
+      (find-kv-int ws "active_bytes" 0)))
+
+  ;; Parses key=val integer field from INFO token list.
+  (def- find-kv-int ((ws (list str)) (k str) (fb i64)) -> i64
+    (if (null ws) fb
+      (let* ((tk (car ws)) (pfx (cat k "=")))
+        (if (s/starts-with tk pfx)
+          (tp4/tp4-parse-i! (sub tk (len pfx) (len tk)) k)
+          (find-kv-int (cdr ws) k fb)))))
+
+  ;; Loads real HuggingFace AutoAWQ Llama-3.3-70B base ONCE across 4 GPUs + attaches LoRA r adapters.
+  (def grpo70-load-awq! ((ss (list rt/RtSession)) (ckpt-dir str) (r i64) (alpha f64))
+    -> any (!io !fs-ro !net !try)
+    (let* ((base (tp4/tp4-load-awq! ss ckpt-dir))
+           (c (get base 'cfg))
+           (layers (attach-all-lora! ss c (get base 'layers) 0 r nil))
+           (opt (build-opt-state! ss layers))
+           (hs (append (get base 'handles) (append (lora-hlist layers nil)
+                 (list (get opt 'ostate) (get opt 'nbuf) (get opt 'zbuf)))))
+           (_sy (tp4/tp4-rpc-all! ss "SYNC" 60000))
+           (mb (grpo70-model-bytes ss)))
+      (map 'cfg c 'bf16-base nil 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
+           'embed (get base 'embed) 'fnorm (get base 'fnorm) 'lm (get base 'lm)
+           'layers layers 'opt opt 'handles hs 'model-bytes mb 'load-ms (get base 'load-ms))))
+
+  ;; Dequantizes one AWQ W4 projection into permanent BF16 and frees the packed W4 handles immediately.
+  (def- dequant-free-w4! ((ss (list rt/RtSession)) (pk (list i64)) (sc (list i64)) (zr (list i64))
+                          (n i64) (k i64)) -> (list i64) (!io !net !try)
+    (let ((w (tp4/tp4-alloc4! ss "bf16" (fx* n k))))
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (tp4/tp4-j (list "AWQ_W4_DEQUANT" (nth rk pk) (nth rk sc) (nth rk zr) 0 (nth rk w) n k))) 60000)
+      (tp4/tp4-free4-list! ss (list pk sc zr))
+      w))
+
+  ;; Converts all AutoAWQ layers to resident BF16 base weights + LoRA r adapters (exact BF16 parity).
+  (def- dequant-awq-layers! ((ss (list rt/RtSession)) (c any) (ls (list any)) (l i64) (r i64)
+                             (acc (list any))) -> (list any) (!io !net !try)
+    (if (null ls) (reverse acc)
+      (let* ((ly (car ls)) (d (get c 'dim)) (hd (get c 'head-dim))
+             (ql (fx* (fx/ (get c 'n-heads) 4) hd)) (kvl (fx* (fx/ (get c 'n-kv) 4) hd))
+             (qw (fx+ ql (fx* 2 kvl))) (fl (fx/ (get c 'ffn) 4))
+             (wq (dequant-free-w4! ss (get ly 'qkv-p) (get ly 'qkv-s) (get ly 'qkv-z) qw d))
+             (wo (dequant-free-w4! ss (get ly 'o-p) (get ly 'o-s) (get ly 'o-z) d ql))
+             (wg (dequant-free-w4! ss (get ly 'gu-p) (get ly 'gu-s) (get ly 'gu-z) (fx* 2 fl) d))
+             (wd (dequant-free-w4! ss (get ly 'dn-p) (get ly 'dn-s) (get ly 'dn-z) d fl))
+             (n1 (get ly 'n1)) (n2 (get ly 'n2))
+             (sb (fx* (fx+ l 1) 10000))
+             (lq (alloc-lora! ss qw d r 'col (fx+ sb 1)))
+             (lo (alloc-lora! ss d ql r 'row (fx+ sb 2)))
+             (lg (alloc-lora! ss (fx* 2 fl) d r 'col (fx+ sb 3)))
+             (ld (alloc-lora! ss d fl r 'row (fx+ sb 4)))
+             (ly1 (map 'n1 n1 'n2 n2 'qkv-w wq 'o-w wo 'gu-w wg 'dn-w wd
+                       'lq lq 'lo lo 'lg lg 'ld ld
+                       'w-handles (list n1 n2 wq wo wg wd))))
+        (dequant-awq-layers! ss c (cdr ls) (fx+ l 1) r (cons ly1 acc)))))
+
+  ;; Loads real Llama-3.3-70B weights materialized in resident BF16 (~34.6 GiB/GPU) + LoRA r adapters
+  ;; for exact weight-precision-matched BF16+LoRA comparisons against PyTorch BF16+LoRA.
+  (def grpo70-load-bf16-from-awq! ((ss (list rt/RtSession)) (ckpt-dir str) (r i64) (alpha f64))
+    -> any (!io !fs-ro !net !try)
+    (let* ((base (tp4/tp4-load-awq! ss ckpt-dir))
+           (c (get base 'cfg))
+           (layers (dequant-awq-layers! ss c (get base 'layers) 0 r nil))
+           (opt (build-opt-state! ss layers))
+           (hs (append (list (get base 'embed) (get base 'fnorm) (get base 'lm)
+                             (get opt 'ostate) (get opt 'nbuf) (get opt 'zbuf))
+                       (append (bf16-w-hlist layers nil) (lora-hlist layers nil))))
+           (_sy (tp4/tp4-rpc-all! ss "SYNC" 60000))
+           (mb (grpo70-model-bytes ss)))
+      (map 'cfg c 'bf16-base t 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
+           'embed (get base 'embed) 'fnorm (get base 'fnorm) 'lm (get base 'lm)
+           'layers layers 'opt opt 'handles hs 'model-bytes mb 'load-ms (get base 'load-ms))))
+
+  ;; Loads one shared-weight BF16+LoRA parity layer l from a parity safetensors file onto all 4 ranks.
+  (def- load-bf16-parity-layer! ((ss (list rt/RtSession)) (fids (list i64)) (c any) (l i64) (r i64))
+    -> any (!io !net !try)
+    (let* ((d (get c 'dim)) (hd (get c 'head-dim))
+           (ql (fx* (fx/ (get c 'n-heads) 4) hd)) (kvl (fx* (fx/ (get c 'n-kv) 4) hd))
+           (qw (fx+ ql (fx* 2 kvl))) (fl (fx/ (get c 'ffn) 4))
+           (n1 (tp4/tp4-load-bf16-all! ss fids (cat "layers." (str l) ".n1")))
+           (n2 (tp4/tp4-load-bf16-all! ss fids (cat "layers." (str l) ".n2")))
+           (wq (tp4/tp4-map-parse-i (tp4/tp4-rpc-each! ss (cmds4 rk
+             (tp4/tp4-j (list "SAFETENSORS_LOAD" (nth rk fids)
+                              (cat "r" (str rk) ".layers." (str l) ".qkv.w") "bf16"))) 60000) "qkv.w"))
+           (wo (tp4/tp4-map-parse-i (tp4/tp4-rpc-each! ss (cmds4 rk
+             (tp4/tp4-j (list "SAFETENSORS_LOAD" (nth rk fids)
+                              (cat "r" (str rk) ".layers." (str l) ".o.w") "bf16"))) 60000) "o.w"))
+           (wg (tp4/tp4-map-parse-i (tp4/tp4-rpc-each! ss (cmds4 rk
+             (tp4/tp4-j (list "SAFETENSORS_LOAD" (nth rk fids)
+                              (cat "r" (str rk) ".layers." (str l) ".gu.w") "bf16"))) 60000) "gu.w"))
+           (wd (tp4/tp4-map-parse-i (tp4/tp4-rpc-each! ss (cmds4 rk
+             (tp4/tp4-j (list "SAFETENSORS_LOAD" (nth rk fids)
+                              (cat "r" (str rk) ".layers." (str l) ".dn.w") "bf16"))) 60000) "dn.w"))
+           (lq (load-lora-parity! ss fids l "qkv" qw d r 'col))
+           (lo (load-lora-parity! ss fids l "o" d ql r 'row))
+           (lg (load-lora-parity! ss fids l "gu" (fx* 2 fl) d r 'col))
+           (ld (load-lora-parity! ss fids l "dn" d fl r 'row)))
+      (map 'n1 n1 'n2 n2 'qkv-w wq 'o-w wo 'gu-w wg 'dn-w wd
+           'lq lq 'lo lo 'lg lg 'ld ld
+           'w-handles (list n1 n2 wq wo wg wd))))
+
+  ;; Loads all parity layers 0..nl-1.
+  (def- load-bf16-parity-layers! ((ss (list rt/RtSession)) (fids (list i64)) (c any) (l i64) (nl i64)
+                                  (r i64) (acc (list any))) -> (list any) (!io !net !try)
+    (if (fx>= l nl) (reverse acc)
+      (load-bf16-parity-layers! ss fids c (fx+ l 1) nl r
+        (cons (load-bf16-parity-layer! ss fids c l r) acc))))
+
+  ;; Collects base weight handles of BF16 parity layers onto acc.
+  (def- bf16-w-hlist ((ls (list any)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null ls) acc (bf16-w-hlist (cdr ls) (append (get (car ls) 'w-handles) acc))))
+
+  ;; Loads a shared-weight BF16+LoRA safetensors checkpoint for exact Alien-vs-PyTorch GRPO parity.
+  (def grpo70-load-bf16-parity! ((ss (list rt/RtSession)) (dir str) (r i64) (alpha f64))
+    -> any (!io !fs-ro !net !try)
+    (let* ((dec (sj/decode (read-file (cat dir "/config.json"))))
+           (m (if (eq (car dec) 'ok) (cdr dec) (error "grpo70: bad parity config.json")))
+           (c (map 'n-layers (sj/jget-int m "num_hidden_layers" 2)
+                   'dim (sj/jget-int m "hidden_size" 512)
+                   'n-heads (sj/jget-int m "num_attention_heads" 8)
+                   'n-kv (sj/jget-int m "num_key_value_heads" 4)
+                   'head-dim (sj/jget-int m "head_dim" 64)
+                   'ffn (sj/jget-int m "intermediate_size" 512)
+                   'vocab (sj/jget-int m "vocab_size" 256)
+                   'theta (sj/jget-f64 m "rope_theta" 500000.0)
+                   'eps (sj/jget-f64 m "rms_norm_eps" 0.00001)
+                   'rope-factor 1.0 'rope-low 1.0 'rope-high 4.0 'rope-orig 8192.0))
+           (op (tp4/tp4-rpc-all! ss (cat "SAFETENSORS_OPEN " dir "/model.safetensors") 60000))
+           (fids (list (tp4/tp4-parse-i! (car (s/split-ws (nth 0 op))) "fid")
+                       (tp4/tp4-parse-i! (car (s/split-ws (nth 1 op))) "fid")
+                       (tp4/tp4-parse-i! (car (s/split-ws (nth 2 op))) "fid")
+                       (tp4/tp4-parse-i! (car (s/split-ws (nth 3 op))) "fid")))
+           (emb (tp4/tp4-load-bf16-all! ss fids "embed"))
+           (fnorm (tp4/tp4-load-bf16-all! ss fids "fnorm"))
+           (lm (tp4/tp4-map-parse-i (tp4/tp4-rpc-each! ss (cmds4 rk
+             (tp4/tp4-j (list "SAFETENSORS_LOAD" (nth rk fids) (cat "r" (str rk) ".lm_head") "bf16"))) 60000) "lm"))
+           (layers (load-bf16-parity-layers! ss fids c 0 (get c 'n-layers) r nil))
+           (_cl (tp4/tp4-rpc-each! ss (cmds4 rk (cat "SAFETENSORS_CLOSE " (str (nth rk fids)))) 30000))
+           (opt (build-opt-state! ss layers))
+           (hs (append (list emb fnorm lm (get opt 'ostate) (get opt 'nbuf) (get opt 'zbuf))
+                       (append (bf16-w-hlist layers nil) (lora-hlist layers nil))))
+           (_sy (tp4/tp4-rpc-all! ss "SYNC" 60000)))
+      (map 'cfg c 'bf16-base t 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
+           'embed emb 'fnorm fnorm 'lm lm 'layers layers 'opt opt 'handles hs
+           'model-bytes (grpo70-model-bytes ss) 'load-ms 0.0)))
+
+  ;; Frees optimizer lists, events, base weights, and all LoRA slots across all 4 ranks.
+  (def grpo70-model-free! ((ss (list rt/RtSession)) (md any)) -> bool (!io !net !try)
+    (let ((opt (get md 'opt)))
+      (tp4/tp4-rpc-each! ss (cmds4 rk (cat "OPTIM_LIST_FREE " (str (nth rk (get opt 'opt-sh))))) 30000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (cat "OPTIM_LIST_FREE " (str (nth rk (get opt 'opt-rep))))) 30000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (cat "OPTIM_LIST_FREE " (str (nth rk (get opt 'zlist))))) 30000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (cat "EVENT_FREE " (str (nth rk (get opt 'ev-r))))) 30000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (cat "EVENT_FREE " (str (nth rk (get opt 'ev-d))))) 30000)
+      (tp4/tp4-free4-list! ss (get md 'handles))))
+
+  ;; Zeroes all 640 LoRA gradient buffers in 2 fused multi-tensor launches across all 4 ranks.
+  (def grpo70-zero-grads! ((ss (list rt/RtSession)) (md any)) -> bool (!io !net !try)
+    (let ((opt (get md 'opt)))
+      (tp4/tp4-rpc-each! ss (cmds4 rk (cat "OPTIM_MULTI_ZERO " (str (nth rk (get opt 'opt-sh))))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (cat "OPTIM_MULTI_ZERO " (str (nth rk (get opt 'opt-rep))))) 60000)
+      t))
+
+  ;; Returns the 4 replicated LoRA gradient handle tuples of layer ly (for TP4 SUM AllReduce).
+  (def grpo70-layer-rep-grads ((ly any)) -> (list (list i64))
+    (list (get (get ly 'lq) 'da) (get (get ly 'lo) 'db)
+          (get (get ly 'lg) 'da) (get (get ly 'ld) 'db)))
+
+  ;; Refreshes in-place BF16 shadows (a16, b16) from FP32 masters for one LoRA projection.
+  (def- sync-one-lora! ((ss (list rt/RtSession)) (lo any)) -> bool (!io !net !try)
+    (let ((na (fx* (get lo 'r) (get lo 'k))) (nb (fx* (get lo 'n) (get lo 'r))))
+      (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "XFORM_CAST" (nth rk (get lo 'a)) (nth rk (get lo 'a16)) na))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "XFORM_CAST" (nth rk (get lo 'b)) (nth rk (get lo 'b16)) nb))) 60000)
+      t))
+
+  ;; Refreshes in-place BF16 LoRA shadows across all layers (zero-copy rollout update).
+  (def grpo70-sync-shadows! ((ss (list rt/RtSession)) (ls (list any))) -> bool (!io !net !try)
+    (if (null ls) t
+      (let ((ly (car ls)))
+        (sync-one-lora! ss (get ly 'lq))
+        (sync-one-lora! ss (get ly 'lo))
+        (sync-one-lora! ss (get ly 'lg))
+        (sync-one-lora! ss (get ly 'ld))
+        (grpo70-sync-shadows! ss (cdr ls)))))
+
+  ;; Runs exact TP4 global L2 grad-norm clipping (clip > 0), fused multi-tensor AdamW, and shadow sync.
+  (def grpo70-optim-step! ((ss (list rt/RtSession)) (md any) (lr f64) (wd f64) (clip f64))
+    -> bool (!io !net !try)
+    (let* ((opt (get md 'opt)) (os (get opt 'ostate)) (sh (get opt 'opt-sh))
+           (rp (get opt 'opt-rep)) (zl (get opt 'zlist))
+           (nb (get opt 'nbuf)) (zb (get opt 'zbuf))
+           (evr (get opt 'ev-r)) (evd (get opt 'ev-d))
+           (use-clip (f64> clip 0.0)))
+      (if use-clip
+        (progn
+          (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_MULTI_GRAD_NORM" (nth rk sh) (nth rk os) clip 2))) 60000)
+          (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "PT_NORM_EXPORT" (nth rk os) (nth rk nb)))) 60000)
+          (tp4/tp4-rpc-each! ss (cmds4 rk (cat "EVENT_RECORD " (str (nth rk evr)) " 0")) 30000)
+          (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "NCCL_ALLREDUCE_ASYNC" 0 (nth rk nb) (nth rk nb)
+                                                           "sum" (nth rk evr) (nth rk evd)))) 60000)
+          (tp4/tp4-rpc-each! ss (cmds4 rk (cat "STREAM_WAIT_EVENT 0 " (str (nth rk evd)))) 30000)
+          (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "PT_NORM_DUMMY" (nth rk nb) 0 (nth rk zb)))) 60000)
+          (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_MULTI_GRAD_NORM" (nth rk zl) (nth rk os) clip 2))) 60000)
+          (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_MULTI_GRAD_NORM" (nth rk rp) (nth rk os) clip 0))) 60000))
+        nil)
+      (let ((fl-sh (if use-clip 101 100))
+            (fl-rp (if use-clip 37 36)))
+        (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_STATE_SET" (nth rk os) "lr" lr))) 30000)
+        (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_MULTI_ADAMW" (nth rk sh) (nth rk os)
+                                                         lr 0.9 0.999 0.00000001 wd fl-sh))) 60000)
+        (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_MULTI_ADAMW" (nth rk rp) (nth rk os)
+                                                         lr 0.9 0.999 0.00000001 wd fl-rp))) 60000))
+      (grpo70-sync-shadows! ss (get md 'layers)))))

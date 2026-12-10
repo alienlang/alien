@@ -679,7 +679,7 @@ DEV void sv_attn_body(const u16 *__restrict__ q, const void *__restrict__ kc_, c
 }
 
 #define SV_ATTN_ENTRY(NAME, HD, KVM)                                                                                \
-    extern "C" __global__ void __launch_bounds__(256) NAME(                                                         \
+    extern "C" __global__ void __launch_bounds__(512) NAME(                                                         \
         const u16 *q, const void *kc, const void *vc, const u16 *ksc, const u16 *vsc, const i32 *bt, u32 mbps,       \
         const i32 *tiles, const i32 *tpos, u32 Hq, u32 Hkv, float sl2, u32 cb, u32 nchunk_max, u32 nblk, float *ws,   \
         u32 *sem, u16 *out) {                                                                                        \
@@ -3566,7 +3566,7 @@ static const char RT_SV_PTX[] =
     "  .param .u64 sv_attn_bf16_d64_param_16,\n"
     "  .param .u64 sv_attn_bf16_d64_param_17\n"
     ")\n"
-    ".maxntid 256, 1, 1\n"
+    ".maxntid 512, 1, 1\n"
     "{\n"
     "  .reg .pred   %p<101>;\n"
     "  .reg .b16   %rs<2>;\n"
@@ -4693,7 +4693,7 @@ static const char RT_SV_PTX[] =
     "  .param .u64 sv_attn_bf16_d128_param_16,\n"
     "  .param .u64 sv_attn_bf16_d128_param_17\n"
     ")\n"
-    ".maxntid 256, 1, 1\n"
+    ".maxntid 512, 1, 1\n"
     "{\n"
     "  .reg .pred   %p<117>;\n"
     "  .reg .b16   %rs<2>;\n"
@@ -6120,7 +6120,7 @@ static const char RT_SV_PTX[] =
     "  .param .u64 sv_attn_int8_d64_param_16,\n"
     "  .param .u64 sv_attn_int8_d64_param_17\n"
     ")\n"
-    ".maxntid 256, 1, 1\n"
+    ".maxntid 512, 1, 1\n"
     "{\n"
     "  .reg .pred   %p<112>;\n"
     "  .reg .b16   %rs<60>;\n"
@@ -7600,7 +7600,7 @@ static const char RT_SV_PTX[] =
     "  .param .u64 sv_attn_int8_d128_param_16,\n"
     "  .param .u64 sv_attn_int8_d128_param_17\n"
     ")\n"
-    ".maxntid 256, 1, 1\n"
+    ".maxntid 512, 1, 1\n"
     "{\n"
     "  .reg .pred   %p<128>;\n"
     "  .reg .b16   %rs<60>;\n"
@@ -9412,7 +9412,7 @@ static const char RT_SV_PTX[] =
     "  .param .u64 sv_attn_fp8_d64_param_16,\n"
     "  .param .u64 sv_attn_fp8_d64_param_17\n"
     ")\n"
-    ".maxntid 256, 1, 1\n"
+    ".maxntid 512, 1, 1\n"
     "{\n"
     "  .reg .pred   %p<274>;\n"
     "  .reg .b16   %rs<4>;\n"
@@ -11785,7 +11785,7 @@ static const char RT_SV_PTX[] =
     "  .param .u64 sv_attn_fp8_d128_param_16,\n"
     "  .param .u64 sv_attn_fp8_d128_param_17\n"
     ")\n"
-    ".maxntid 256, 1, 1\n"
+    ".maxntid 512, 1, 1\n"
     "{\n"
     "  .reg .pred   %p<290>;\n"
     "  .reg .b16   %rs<4>;\n"
@@ -33394,8 +33394,8 @@ static int rt_sv_attn(RtState *st, char **a, char *errcode, char *errbuf, size_t
     if (kvm < 0 || !rt_sv_u32(a[7], 1, 1u << 20, &mbps) || !rt_sv_u32(a[10], 1, 256, &Hq) ||
         !rt_sv_u32(a[11], 1, 256, &Hkv) || !rt_sv_u32(a[12], 64, 128, &D) || (D != 64u && D != 128u) ||
         !rt_sv_f64(a[13], &scale) || !rt_sv_u32(a[14], 1, 4096, &cb) || !rt_sv_u32(a[15], 1, 1u << 16, &nchunk) ||
-        !rt_sv_u32(a[16], 1, 1u << 16, &maxtiles) || Hq % Hkv || Hq / Hkv > 8u)
-        RT_SV_BAD("SV_ATTN expects bf16|int8|fp8 ... D in {64,128}, Hq %% Hkv == 0, Hq/Hkv <= 8");
+        !rt_sv_u32(a[16], 1, 1u << 16, &maxtiles) || Hq % Hkv || Hq / Hkv > 16u)
+        RT_SV_BAD("SV_ATTN expects bf16|int8|fp8 ... D in {64,128}, Hq %% Hkv == 0, Hq/Hkv <= 16");
     if ((uint64_t)nchunk * cb < mbps) RT_SV_BAD("SV_ATTN: nchunk * cb must cover the block table width");
     int cdt = kvm ? DT_U8 : DT_BF16;
     RtSvArg q, kc, vc, ks, vs, bt, tiles, tpos, ws, sem, out;
