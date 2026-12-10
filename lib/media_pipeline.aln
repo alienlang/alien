@@ -92,7 +92,9 @@
     (working-bytes i64)
     (work i64)
     (rplan (res/Option mres/ResizePlan))
-    (fplan mfilt/FilterPlan))
+    (fplan mfilt/FilterPlan)
+    (y-frac-lut u8-vec)
+    (lut-axis i32-vec))
 
   ;; Balanced band row boundary y0_b = (b * dst_h) / B.
   (def- band-y0 ((b i64) (dst-h i64) (bands i64)) -> i64
@@ -199,14 +201,24 @@
            (strip-raw (if need-strip? (mf/sat-bytes-mul (mf/sat-bytes-mul max-sh src-w) pipe-ch) 0)))
       (if (fx> strip-raw 268435456)
         (res/Err "media: pipeline band strip exceeds 256 MiB single-vector limit")
-        (let* ((b-lut (match (pipespec-lut spec)
+        (let* ((grade-w (if gtr? src-w dst-w))
+               (grade-rows (if gtr? tot-sh dst-h))
+               (b-lut (match (pipespec-lut spec)
                         ((res/None) 0)
                         ((res/Some lut)
                          (let ((n (mlut/lut-size lut)))
-                           (mf/cap-align (fx* 12 (fx* n (fx* n n))))))))
-               (b-shared (mf/sat-bytes-add b-taps (mf/sat-bytes-add b-lut (mfilt/filterpreflight-b-vig-tabs fpf))))
+                           (mf/sat-bytes-add (mf/cap-align (fx* 12 (fx* n (fx* n n)))) 1088)))))
+               (b-yuv-lut (if yuv-in? 320 0))
+               (b-filt-tabs (mf/sat-bytes-add (mfilt/filterpreflight-b-vig-tabs fpf)
+                              (mfilt/filterpreflight-b-lut-tabs fpf)))
+               (b-shared (mf/sat-bytes-add b-taps
+                           (mf/sat-bytes-add b-lut
+                             (mf/sat-bytes-add b-yuv-lut b-filt-tabs))))
+               (b-yuv-row (if yuv-in? (myuv/yuv-row-scratch-bytes src-w) 0))
+               (b-filt-row (mfilt/filter-row-scratch-bytes fpf grade-w pipe-ch))
                (b-band-work (mf/sat-bytes-add (if need-strip? (mf/cap-align strip-raw) 0)
-                                              (if has-resize? b-band-h 0)))
+                              (mf/sat-bytes-add (if has-resize? b-band-h 0)
+                                (mf/sat-bytes-add b-yuv-row b-filt-row))))
                (wb (cond
                      (par?
                       (mf/sat-bytes-add b-shared
@@ -221,10 +233,11 @@
                           (mf/sat-bytes-add (mf/sat-bytes-mul bands b-band-out)
                                             (mf/sat-bytes-add b-band-meta b-final)))))
                      (t (mf/sat-bytes-add b-shared (mf/sat-bytes-add b-band-work b-final)))))
-               (grade-w (if gtr? src-w dst-w))
-               (grade-rows (if gtr? tot-sh dst-h))
                (w-band-walk (if has-resize? 0 (fx* 8 bands)))
                (w-stage-pf (mf/sat-work-mul 16 ns))
+               (w-setup (mf/sat-work-add (if yuv-in? 256 0)
+                          (mf/sat-work-add (if has-lut? 256 0)
+                            (mf/sat-work-mul 256 (mfilt/filterpreflight-n-lut fpf)))))
                (w-yuv (if yuv-in? (mf/sat-work-mul 16 (mf/sat-work-mul tot-sh src-w)) 0))
                (w-strip (if (and (not yuv-in?) need-strip?)
                           (mf/sat-work-mul pipe-ch (mf/sat-work-mul src-w tot-sh)) 0))
@@ -239,14 +252,15 @@
                (wk (mf/sat-work-add 16
                      (mf/sat-work-add w-band-walk
                        (mf/sat-work-add w-stage-pf
-                         (mf/sat-work-add w-yuv
-                           (mf/sat-work-add w-strip
-                             (mf/sat-work-add w-direct
-                               (mf/sat-work-add w-resize
-                                 (mf/sat-work-add w-lut
-                                   (mf/sat-work-add w-vig
-                                     (mf/sat-work-add w-flt
-                                       (mf/sat-work-add w-asm w-pxf)))))))))))))
+                         (mf/sat-work-add w-setup
+                           (mf/sat-work-add w-yuv
+                             (mf/sat-work-add w-strip
+                               (mf/sat-work-add w-direct
+                                 (mf/sat-work-add w-resize
+                                   (mf/sat-work-add w-lut
+                                     (mf/sat-work-add w-vig
+                                       (mf/sat-work-add w-flt
+                                         (mf/sat-work-add w-asm w-pxf))))))))))))))
           (cond
             ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
              (res/Err "media: pipeline working bytes exceed limit"))
@@ -257,27 +271,33 @@
                    (rp (match rmode-opt
                          ((res/None) (res/None))
                          ((res/Some rmode)
-                          (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch rmode))))))
-               (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp)))))))))
+                          (res/Some (mres/resize-build-plan src-w src-h dst-w dst-h pipe-ch rmode)))))
+                   (ylut (if (and yuv-in? (match (pipespec-yuv-mode spec) ((myuv/YuvLibyuvBt601) t) (_ nil)))
+                           (myuv/yuv-build-libyuv-lut)
+                           (u8-vec-make 0 0)))
+                   (laxis (match (pipespec-lut spec)
+                            ((res/None) (i32-vec-make 0 0))
+                            ((res/Some lut) (mlut/lut-build-axis-tab (mlut/lut-size lut))))))
+               (res/Ok (make-PipePlan src spec dst-w dst-h pipe-ch out-fmt bands wb wk rp fp ylut laxis)))))))))
 
-  ;; Applies optional LUT and filter stages in place over rows [gy0, gy0 + rows).
-  (def- grade-buf! ((lut-opt (res/Option mlut/Lut3D)) (fplan mfilt/FilterPlan)
+  ;; Applies optional LUT (with hoisted axis table) and filter stages in place over rows [gy0, gy0 + rows).
+  (def- grade-buf! ((lut-opt (res/Option mlut/Lut3D)) (laxis i32-vec) (fplan mfilt/FilterPlan)
                      (buf !u8-vec) (off i64) (stride i64)
                      (w i64) (full-h i64) (gy0 i64) (rows i64) (ch i64)) -> !u8-vec
     (let (((b1 !u8-vec)
            (match lut-opt
              ((res/None) buf)
-             ((res/Some lut) (mlut/lut-apply-buf! lut buf off stride w rows ch)))))
+             ((res/Some lut) (mlut/lut-apply-buf-with-axis! lut laxis buf off stride w rows ch)))))
       (mfilt/filter-apply-band! fplan b1 off stride w full-h gy0 rows ch)))
 
   ;; Fills band strip rows [sy0, sy1) from src (YUV or packed rgb8/rgba8) into fresh affine strip.
-  (def- fill-src-strip! ((src mf/Frame) (ymode myuv/YuvMode) (sy0 i64) (sy1 i64) (ch i64)) -> !u8-vec
+  (def- fill-src-strip! ((src mf/Frame) (ymode myuv/YuvMode) (ylut u8-vec) (sy0 i64) (sy1 i64) (ch i64)) -> !u8-vec
     (let* ((w (mf/frame-width src))
            (rows (fx- sy1 sy0))
            (rb (fx* w ch))
            ((strip !u8-vec) (u8-vec-make (fx* rows rb) 0)))
       (if (mf/format-is-yuv? (mf/frame-format src))
-        (myuv/yuv-convert-rows-into! src ymode sy0 sy1 strip 0 rb)
+        (myuv/yuv-convert-rows-with-lut! src ymode ylut sy0 sy1 strip 0 rb)
         (let* ((p0 (mf/frame-plane src 0))
                (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
                (soff (mg/plane-row-offset (mf/plane-offset p0) (mf/plane-row-stride p0) sy0)))
@@ -298,17 +318,19 @@
            (out-rows (fx- y1 y0))
            (out-rb (fx* dst-w ch))
            (lut-opt (pipespec-lut spec))
+           (laxis (pipeplan-lut-axis plan))
+           (ylut (pipeplan-y-frac-lut plan))
            (fplan (pipeplan-fplan plan)))
       (match (pipeplan-rplan plan)
         ((res/None)
          (let (((b1 !u8-vec)
                 (if (mf/format-is-yuv? (mf/frame-format src))
-                  (myuv/yuv-convert-rows-into! src (pipespec-yuv-mode spec) y0 y1 dst dst-off out-rb)
+                  (myuv/yuv-convert-rows-with-lut! src (pipespec-yuv-mode spec) ylut y0 y1 dst dst-off out-rb)
                   (let* ((p0 (mf/frame-plane src 0))
                          (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
                          (soff (mg/plane-row-offset (mf/plane-offset p0) (mf/plane-row-stride p0) y0)))
                     (mrow/copy-strided-rows! dst dst-off out-rb sbuf soff (mf/plane-row-stride p0) out-rb 0 out-rows)))))
-           (grade-buf! lut-opt fplan b1 dst-off out-rb dst-w dst-h y0 out-rows ch)))
+           (grade-buf! lut-opt laxis fplan b1 dst-off out-rb dst-w dst-h y0 out-rows ch)))
         ((res/Some rplan)
          (let* ((rmode (match (pipespec-resize spec)
                          ((DoResize _ _ m) m)
@@ -322,13 +344,13 @@
                 (has-grade? (or (res/some-p lut-opt) (not (null (pipespec-stages spec)))))
                 (need-strip? (or yuv-in? (and gtr? has-grade?))))
            (if need-strip?
-             (let* (((st0 !u8-vec) (fill-src-strip! src (pipespec-yuv-mode spec) sy0 sy1 ch))
+             (let* (((st0 !u8-vec) (fill-src-strip! src (pipespec-yuv-mode spec) ylut sy0 sy1 ch))
                     (st1 (if (and gtr? has-grade?)
-                           (grade-buf! lut-opt fplan st0 0 src-rb src-w src-h sy0 src-rows ch)
+                           (grade-buf! lut-opt laxis fplan st0 0 src-rb src-w src-h sy0 src-rows ch)
                            st0))
                     ((d1 !u8-vec) (mres/resize-band-into! rplan st1 0 src-rb sy0 sy1 y0 y1 dst dst-off out-rb)))
                (if (and (not gtr?) has-grade?)
-                 (grade-buf! lut-opt fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
+                 (grade-buf! lut-opt laxis fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
                  d1))
              (let* ((p0 (mf/frame-plane src 0))
                     (sbuf (mf/frame-buffer src (mf/plane-slot p0)))
@@ -336,7 +358,7 @@
                     ((d1 !u8-vec) (mres/resize-band-into! rplan sbuf soff (mf/plane-row-stride p0)
                                                           sy0 sy1 y0 y1 dst dst-off out-rb)))
                (if (and (not gtr?) has-grade?)
-                 (grade-buf! lut-opt fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
+                 (grade-buf! lut-opt laxis fplan d1 dst-off out-rb dst-w dst-h y0 out-rows ch)
                  d1))))))))
 
   ;; Executes band b into its own fresh u8-vec (totality-guarded; shared by serial banded and parallel media_par).
