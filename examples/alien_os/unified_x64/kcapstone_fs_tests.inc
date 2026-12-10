@@ -2342,6 +2342,96 @@ static void afs_check_ipc_sinks_ceil(unsigned ap_s, unsigned disp_s) {
         test_fail("l1_mut_admit", (i64)(((-w_nopg) << 24) | ((-d_nopg) << 16) | ((-w_big) << 8) | (-d_big)));
 }
 
+/* Section 2.2 keystore-gate branches the direct no-reservation and fenced checks cannot reach (writer authority, durable
+ * reservation evidence, staged-recovery evidence, GENESIS under another generation's recovery, an unlatched Cut-1 halt),
+ * driven from a saved and restored kernel AlienFS snapshot. Returns a mask of failed expectations (0 = all held). */
+static u32 afs_v21_ks_gate_branches(unsigned fs) {
+    struct afs_kstate ks;
+    u64 gen = doms[fs].dom_gen;
+    u32 bad = 0;
+    u64 rf = spin_lock_irqsave(&frame_lock);
+    u64 prf = spin_lock_irqsave(&permit_lock);
+    afs_kstate_save(&ks);
+    memset(&g_afs_resv, 0, sizeof g_afs_resv);
+    g_afs_resv.t_idx = -1;
+    g_afs_resv.writer_slot = -1;
+    g_afs_resv.active = 1;
+    g_afs_resv.files_gen = gen;
+    g_afs_resv.writes_admitted = 1;
+    g_afs_resv.flushes_admitted = 1;
+    g_afs_frontier_clean = 1;
+    spin_unlock_irqrestore(&permit_lock, prf);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_RESERVE) != 0) bad |= 1u;
+    if (afs_keystore_gate(fs, KS_OP_AOSK_STAGE_ROOT) != AOS_EPERM) bad |= 2u; /* write admitted, not completed */
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_resv.dev_writes_ok = 1;
+    g_afs_resv.dev_flushes_ok = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_COMMIT) != 0) bad |= 4u; /* durable evidence: admitted */
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_resv.dev_unflushed = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_STAGE_ROOT) != AOS_EPERM) bad |= 8u; /* completed write, no later flush */
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_resv.dev_unflushed = 0;
+    g_afs_resv.rtok = 0x525ull; /* ticketed reservation whose ticket is gone */
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_COMMIT) != AOS_EPERM || !g_afs_resv.canceled) bad |= 16u;
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_resv.rtok = 0;
+    g_afs_resv.canceled = 0;
+    g_afs_frontier_clean = 0; /* a Files generation died: the device frontier is unsettled for this one */
+    g_afs_frontier_gen = 0;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_RESERVE) != AOS_EPERM) bad |= 2048u;
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_frontier_clean = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    rf = spin_lock_irqsave(&frame_lock);
+    prf = spin_lock_irqsave(&permit_lock);
+    memset(&g_afs_resv, 0, sizeof g_afs_resv);
+    g_afs_resv.t_idx = -1;
+    g_afs_resv.writer_slot = -1;
+    __atomic_store_n(&g_afs_fence, 1, __ATOMIC_RELEASE);
+    g_afs_fence_gen = 0;
+    g_afs_recover_gen = gen;
+    g_afs_rec_dev_inflight = 1;
+    g_afs_rec_dev_unflushed = 0;
+    g_afs_rec_dev_failed = 0;
+    spin_unlock_irqrestore(&permit_lock, prf);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_RESERVE) != 0) bad |= 32u; /* this generation's staged recovery */
+    if (afs_keystore_gate(fs, KS_OP_AOSK_STAGE_ROOT) != AOS_EPERM) bad |= 64u; /* recovery write in flight */
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_rec_dev_inflight = 0;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_COMMIT) != 0) bad |= 128u; /* idle and flushed: admitted */
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_rec_dev_failed = 1;
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_COMMIT) != AOS_EPERM) bad |= 256u; /* failed recovery write */
+    rf = spin_lock_irqsave(&frame_lock);
+    g_afs_rec_dev_failed = 0;
+    g_afs_recover_gen = gen + 1ull; /* the fence stages another generation's recovery */
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_GENESIS) != AOS_EPERM) bad |= 512u;
+    rf = spin_lock_irqsave(&frame_lock);
+    prf = spin_lock_irqsave(&permit_lock);
+    __atomic_store_n(&g_afs_fence, 0, __ATOMIC_RELEASE);
+    g_afs_recover_gen = 0;
+    __atomic_or_fetch(&g_afs_cut1_mask, 1u << 31, __ATOMIC_SEQ_CST); /* an unlatched Cut-1 halt */
+    spin_unlock_irqrestore(&permit_lock, prf);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    if (afs_keystore_gate(fs, KS_OP_AOSK_UNSEAL_BLOCK) != AOS_EPERM) bad |= 1024u;
+    rf = spin_lock_irqsave(&frame_lock);
+    prf = spin_lock_irqsave(&permit_lock);
+    afs_kstate_restore(&ks, (int)fs);
+    spin_unlock_irqrestore(&permit_lock, prf);
+    spin_unlock_irqrestore(&frame_lock, rf);
+    return bad;
+}
+
 /* Live KVM V2.1 Section 2.2 kernel information-flow authority & L5 attach-envelope regression. */
 static _Noreturn void afs_v21_test_auth(void) {
     unsigned init_s = w1_spawn_parked(DOM_INIT, -1);
@@ -2355,16 +2445,22 @@ static _Noreturn void afs_v21_test_auth(void) {
     u64 fcap = kkeystore_test_mint_files_cap(doms[(unsigned)fs_slot].dom_gen);
     if (fcap == 0ull) test_fail("v21_auth_mint_cap", 0);
 
-    /* L5: reject malformed OP_FS_ATTACH_KEYSTORE envelopes (err_code!=0, flags!=0, nonzero tail, zero cap). */
+    /* L5: reject malformed OP_FS_ATTACH_KEYSTORE envelopes (err_code!=0, flags!=0, nonzero tail, zero cap),
+     * and verify a 16-byte OP_FS_DELETE (sharing opcode 0x0107u) is refused before Files becomes ready. */
     if (afs_v21_send_bad_attach(init_s, 1u, 0u, 0u, fcap, 9901) != CAP_ERR_ARG) test_fail("v21_l5_errcode", 0);
     if (afs_v21_send_bad_attach(init_s, 0u, 1u, 0u, fcap, 9902) != CAP_ERR_ARG) test_fail("v21_l5_flags", 0);
     if (afs_v21_send_bad_attach(init_s, 0u, 0u, 0x55u, fcap, 9903) != CAP_ERR_ARG) test_fail("v21_l5_tail", 0);
     if (afs_v21_send_bad_attach(init_s, 0u, 0u, 0u, 0ull, 9904) != CAP_ERR_ARG) test_fail("v21_l5_zerocap", 0);
+    if (afs_oid_req(init_s, OP_FS_DELETE, 3, 1, 0, 16, 9900, 0, 0) != AFS_SEND_ERR(AOS_EAGAIN))
+        test_fail("v21_l5_preready_del", 0);
 
-    /* Now send the clean valid OP_FS_ATTACH_KEYSTORE and confirm Files mounts and reaches SYS_SVC_READY. */
+    /* Now send the clean valid OP_FS_ATTACH_KEYSTORE and confirm a second attach before ready is refused. */
     u8 att[8];
     p64(att, 0, fcap);
     if (afs_call(init_s, OP_FS_ATTACH_KEYSTORE, att, 8u, 9905, 0, 0) != 0) test_fail("v21_auth_attach_ok", 0);
+    if (__atomic_load_n(&doms[(unsigned)fs_slot].svc_ready, __ATOMIC_SEQ_CST) == 0 &&
+        afs_call(init_s, OP_FS_ATTACH_KEYSTORE, att, 8u, 9907, 0, 0) != AFS_SEND_ERR(AOS_EAGAIN))
+        test_fail("v21_l5_double_attach", 0);
     int files_s = test_wait_svc_ready(DOM_FILES, 15000);
     if (files_s < 0) test_fail("v21_auth_files_rdy", files_s);
     unsigned disp_s = w1_spawn_parked(DOM_DISPLAY, (int)init_s);
@@ -2463,8 +2559,10 @@ static _Noreturn void afs_v21_test_auth(void) {
         u64 saved_rver = doms[files_s].ready_ver;
         u32 saved_srdy = __atomic_load_n(&doms[files_s].svc_ready, __ATOMIC_SEQ_CST);
         u64 saved_fgen = g_afs_fence_gen;
+        u64 saved_ks_att = g_afs_ks_attach_gen;
         doms[files_s].ready_ver = 0;
         __atomic_store_n(&doms[files_s].svc_ready, 0u, __ATOMIC_SEQ_CST);
+        g_afs_ks_attach_gen = 0;
         int ti = -1;
         for (unsigned i = 0; i < REPLY_TICKET_SHARED; ++i)
             if (g_tickets[i].state == TICKET_FREE) { ti = (int)i; break; }
@@ -2472,11 +2570,12 @@ static _Noreturn void afs_v21_test_auth(void) {
         if (ti >= 0) {
             afs_tticket(&g_tickets[ti], init_s, files_s, OP_FS_ATTACH_KEYSTORE, 0);
             g_tickets[ti].reply_tok = 0xfeedface0004ull;
+            g_tickets[ti].afs_attach = 1;
             struct afs_fold fo = {0};
             u64 rep_msg = cap_msg_rep_env(OP_FS_ATTACH_KEYSTORE, 0, 0, 0);
             i64 grc = afs_reply_gate_locked((unsigned)files_s, (int)init_s, &doms[init_s],
                                             &g_tickets[ti], rep_msg, 0, 0, &fo);
-            if (grc == 0 && fo.queue == 1 && fo.is_attach == 1) {
+            if (grc == 0 && fo.queue == 1 && fo.is_attach == 1 && fo.ks_attached_gen == doms[files_s].dom_gen) {
                 g_tickets[ti].state = TICKET_QUEUED;
                 g_tickets[ti].afs_attach = 1;
                 u8 desc[32];
@@ -2495,6 +2594,7 @@ static _Noreturn void afs_v21_test_auth(void) {
             g_tickets[ti].state = TICKET_FREE;
             g_ticket_slot_ep[ti]++;
         }
+        g_afs_ks_attach_gen = saved_ks_att;
         g_afs_fence_gen = saved_fgen;
         doms[files_s].ready_ver = saved_rver;
         __atomic_store_n(&doms[files_s].svc_ready, saved_srdy, __ATOMIC_SEQ_CST);
@@ -2508,9 +2608,25 @@ static _Noreturn void afs_v21_test_auth(void) {
     afs_check_fold(init_s);
     afs_check_writer_prov(ap_s);
 
+    /* 3b. Section 2.2 kernel keystore gate: mutating AOSK ops require an active reservation and durable writes. */
+    if (afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_RESERVE) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_STAGE_ROOT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_COMMIT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_ABORT) != 0)
+        test_fail("v21_auth_ks_noresv", 0);
+    u32 ksb = afs_v21_ks_gate_branches((unsigned)files_s);
+    if (ksb != 0u) test_fail("v21_auth_ks_branches", (i64)ksb);
+
     /* 4. Live CAP32_OP_STORE_FENCE latching: fences all 3 spaces, revokes svc_ready, refuses clients & self-recover,
      *    then replacement DOM_FILES recovers cleanly and accepts encrypted writes. */
     if (sys_cap32_op((unsigned)files_s, CAP32_OP_STORE_FENCE, 0, 0) != 0) test_fail("v21_auth_fence_op", 0);
+    if (afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_RESERVE) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_SEAL_BLOCK) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_UNSEAL_BLOCK) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_STAGE_ROOT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_COMMIT) != AOS_EPERM ||
+        afs_keystore_gate((unsigned)files_s, KS_OP_AOSK_ABORT) != 0)
+        test_fail("v21_auth_ks_fenced", 0);
     if (!g_afs_fence || __atomic_load_n(&doms[files_s].svc_ready, __ATOMIC_SEQ_CST) != 0)
         test_fail("v21_auth_fence_latch", 0);
     for (unsigned sid = 1; sid <= 3; ++sid)
