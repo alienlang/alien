@@ -20356,7 +20356,7 @@ static int rt_flx_ln_mod(RtState *st, char **a, char *errcode, char *errbuf, siz
     double eps = 0.0;
     if (!rt_flx_dims(a + 1, 1, &ld[0], 1, INT32_MAX) || !rt_flx_dims(a + 3, 1, &ld[1], 0, INT32_MAX) ||
         !rt_flx_dims(a + 8, 1, &ld[2], 0, INT32_MAX) || !rt_flx_dims(a + 9, 2, td, 1, 1 << 24) || td[1] > 4096 ||
-        (td[1] & 7) || !rt_flx_float(a[11], &eps) || eps < 0.0) {
+        (td[1] & 7) || !rt_flx_float(a[11], &eps) || eps < 0.0 || !isfinite((float)eps)) {
         RT_FLX_ERR("ERR_INVALID_ARG", "FX_LN_MOD expects x ldx y ldy gate shift scale out ldo T D(<=4096, %%8) eps");
         return -1;
     }
@@ -20395,7 +20395,7 @@ static int rt_flx_qknorm_rope_inplace(RtState *st, char **a, char *errcode, char
     double eps = 0.0;
     if (!rt_flx_dims(a + 1, 1, &d[0], 1, INT32_MAX) || !rt_flx_dims(a + 6, 4, &d[1], 0, 1 << 22) || d[1] < 1 ||
         d[1] > 65535 || d[2] < 1 || d[2] > 256 || d[3] < 1 || d[1] + d[4] > d[3] || !rt_flx_float(a[10], &eps) ||
-        eps < 0.0 || d[0] < 2 * 128 * d[2] || (d[0] & 7)) {
+        eps < 0.0 || !isfinite((float)eps) || d[0] < 2 * 128 * d[2] || (d[0] & 7)) {
         RT_FLX_ERR("ERR_INVALID_ARG",
                    "FX_QKNORM_ROPE_INPLACE expects qkv ld(%%8) qw kw cos sin T(<=65535) H S s0 eps (s0 + T <= S)");
         return -1;
@@ -20429,7 +20429,7 @@ static int rt_flx_qknorm_rope(RtState *st, char **a, char *errcode, char *errbuf
     double eps = 0.0;
     if (!rt_flx_dims(a + 1, 1, &d[0], 1, INT32_MAX) || !rt_flx_dims(a + 9, 4, &d[1], 0, 1 << 22) || d[1] < 1 ||
         d[2] < 1 || d[2] > 256 || d[3] < 1 || d[1] + d[4] > d[3] || !rt_flx_float(a[13], &eps) || eps < 0.0 ||
-        d[0] < 3 * 128 * d[2] || (d[0] & 3)) {
+        !isfinite((float)eps) || d[0] < 3 * 128 * d[2] || (d[0] & 3)) {
         RT_FLX_ERR("ERR_INVALID_ARG", "FX_QKNORM_ROPE expects qkv ld qw kw cos sin Q K V T H S s0 eps (s0 + T <= S)");
         return -1;
     }
@@ -20571,7 +20571,7 @@ static int rt_flx_gn(RtState *st, char **a, char *errcode, char *errbuf, size_t 
     double eps = 0.0;
     RtFlxPtr X, O, G, B;
     bool ok = rt_flx_dims(a + 4, 3, d, 1, 1 << 26) && rt_flx_dims(a + 7, 2, &d[3], 0, 1) && rt_flx_float(a[9], &eps) &&
-              eps >= 0.0 && d[2] >= 32 && d[2] <= 2048 && (d[2] & 31) == 0 && (256 % (d[2] / 8)) == 0 &&
+              eps >= 0.0 && isfinite((float)eps) && d[2] >= 32 && d[2] <= 2048 && (d[2] & 31) == 0 && (256 % (d[2] / 8)) == 0 &&
               d[0] % d[1] == 0;
     uint64_t P = ok ? (uint64_t)d[0] : 0, C = ok ? (uint64_t)d[2] : 0, Wd = ok ? (uint64_t)d[1] : 1;
     uint64_t rows = ok ? (d[3] ? (P / Wd + 2) * (Wd + 2) + 8 : P) : 0;
@@ -21004,7 +21004,8 @@ static int rt_flx_attn_qkv(RtState *st, char **a, char *errcode, char *errbuf, s
     uint64_t hd3 = 0, need_qkv = 0, need_out = 0;
     if (!rt_flx_dims(a + 1, 1, &ldqkv, 1, INT32_MAX) || !rt_flx_dims(a + 3, 3, d, 1, 16777215) ||
         d[1] > 256 || (ldqkv & 7) || ldqkv < 3 * 128 * d[1] || (d[0] & 7) || d[0] < 128 * d[1] ||
-        !rt_flx_float(a[6], &sc) || !isfinite(sc) || !(sc > 0.0) || !((float)sc > 0.0f) ||
+        !rt_flx_float(a[6], &sc) || !isfinite(sc) || !(sc > 0.0) ||
+        !isfinite((float)sc) || !((float)sc > 0.0f) || !isfinite((float)sc * 1.4426950408889634f) ||
         __builtin_mul_overflow((uint64_t)d[1], 384u, &hd3) ||
         __builtin_mul_overflow((uint64_t)(d[2] - 1), (uint64_t)ldqkv, &need_qkv) ||
         __builtin_add_overflow(need_qkv, hd3, &need_qkv) ||
