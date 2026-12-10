@@ -5,6 +5,7 @@
 (import result :as res)
 (import ml.math_pure :as mp)
 (import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
 (import audio_rt.nodes_ns :as nns)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt.emit_wasm :as ew)
@@ -69,10 +70,44 @@
          (f64< out-e (f64* 0.25 in-e))
          (not (f64< be 0.0)))))
 
+;; Repeat constant sample `v` `n` times.
+(def- const-blk ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (const-blk (fx- n 1) v (cons v acc))))
+
+;; Run `k` identical blocks through `p` starting at `st`.
+(def- run-const-blks ((p sc/Program) (st sc/SchedState) (k i64) (blk (list f64))) -> sc/SchedState
+  (if (fx<= k 0) st
+    (run-const-blks p (sc/schedout-state (sc/sched-process p st (list blk) 160)) (fx- k 1) blk)))
+
+;; True when every `ns_wfilt` bin is finite and within `[min-g, 1.0]`.
+(def- wfilt-bounded-p ((v (vec ev/Val)) (i i64) (min-g f64)) -> bool
+  (if (fx>= i (len v))
+    t
+    (let ((x (match (at v i) ((ev/VF f) f) (_ -1.0))))
+      (and (f64= (f64- x x) 0.0) (not (f64< x min-g)) (not (f64> x 1.0))
+           (wfilt-bounded-p v (fx+ i 1) min-g)))))
+
+;; 3. Extreme finite impulses (`1e20`, `1e31`, `1e33`) keep outputs finite and `ns_wfilt` within `[min_g, 1.0]`.
+(def- t-ns-extreme-finite () -> bool
+  (let* ((p (nns/w8-ns-program 16000 1 t))
+         (st0 (cdr (sc/sched-init p (sc/sched-empty p) 16000)))
+         (st1 (run-const-blks p st0 52 (const-blk 160 1.0e-5 nil)))
+         (o1 (sc/sched-process p st1 (list (const-blk 160 1.0e20 nil)) 160))
+         (o2 (sc/sched-process p (sc/schedout-state o1) (list (const-blk 160 1.0e31 nil)) 160))
+         (o3 (sc/sched-process p (sc/schedout-state o2) (list (const-blk 160 1.0e33 nil)) 160))
+         (e1 (list-energy (nth 0 (sc/schedout-outs o1)) 0.0))
+         (e2 (list-energy (nth 0 (sc/schedout-outs o2)) 0.0))
+         (e3 (list-energy (nth 0 (sc/schedout-outs o3)) 0.0))
+         (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt")))
+    (and (f64= (f64- e1 e1) 0.0) (not (f64< e1 0.0))
+         (f64= (f64- e2 e2) 0.0) (not (f64< e2 0.0))
+         (f64= (f64- e3 e3) 0.0) (not (f64< e3 0.0))
+         (not (null wf)) (wfilt-bounded-p wf 0 0.25))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64
   (cond ((null xs) 0) ((car xs) (first-fail (cdr xs) (fx+ i 1))) (t i)))
 
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-ns-backends) (t-ns-functional)) 1))
+  (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite)) 1))

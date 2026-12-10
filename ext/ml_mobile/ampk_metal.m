@@ -42,7 +42,9 @@ static const char *const k_pipe_names[AMPK_MTL_PIPELINE_COUNT] = {
 };
 
 static int mtl_measure_fp(uint64_t *out_bytes) {
-    if (ampk_metal_test_measure_footprint(out_bytes)) return 1;
+    if (ampk_metal_test_has_footprint_hook()) {
+        return ampk_metal_test_measure_footprint(out_bytes);
+    }
     return ampk_apple_phys_footprint(out_bytes, NULL, NULL);
 }
 
@@ -875,14 +877,20 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
     ampk_xxh64_init(&xs);
     ampk_xxh64_update(&xs, (const uint8_t *)ampk_metal_msl_source(), ampk_metal_msl_len());
     uint64_t msl_h = ampk_xxh64_final(&xs);
-    if (!ampk_metal_test_skip_msl_hash() && (ampk_metal_msl_len() == 0u || msl_h != qe->msl_hash)) {
+    if (!ampk_metal_test_skip_msl_hash() &&
+        (ampk_metal_msl_len() == 0u || msl_h != qe->msl_hash ||
+         !qe->compile_opts_tag || strcmp(qe->compile_opts_tag, AMPK_MTL_COMPILE_TAG) != 0)) {
         ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_MSL_HASH, 0u, 0u, qe);
         ampk_metal_open_unlock();
-        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "Metal MSL runtime hash mismatch");
+        return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "Metal MSL runtime hash or compile options tag mismatch");
     }
 
     uint64_t fp_before = 0u;
-    int has_fp = mtl_measure_fp(&fp_before);
+    if (!mtl_measure_fp(&fp_before)) {
+        ampk_metal_fill_stats(&m->metal_stats, 0u, AMPK_MTL_REJ_FOOTPRINT, 0u, 0u, qe);
+        ampk_metal_open_unlock();
+        return ampk_set_err(e, AMPK_ERR_MEMORY, "Metal init footprint query failed");
+    }
     ampk_metal_ctx *ctx = NULL;
     int rc = AMPK_ERR_UNSUPPORTED;
 
@@ -925,17 +933,23 @@ int ampk_metal_init(ampk_model *m, const ampk_metal_qual_entry *qe, int *out_obj
         }
     }
 
-    if (rc == AMPK_OK && has_fp) {
-        uint64_t limit = qe->allowance_bytes + ((m->weights_mode == AMPK_WEIGHTS_MAP) ? m->weights_size : 0u);
-        uint64_t fp_after = 0u;
-        int ok1 = mtl_measure_fp(&fp_after);
-        int over1 = (!ok1) || (fp_after > fp_before && (fp_after - fp_before) > limit);
-        if (over1) {
-            int ok2 = mtl_measure_fp(&fp_after);
-            int over2 = (!ok2) || (fp_after > fp_before && (fp_after - fp_before) > limit);
-            if (over2) {
-                reason = AMPK_MTL_REJ_FOOTPRINT;
-                rc = AMPK_ERR_MEMORY;
+    if (rc == AMPK_OK) {
+        uint64_t map_w = (m->weights_mode == AMPK_WEIGHTS_MAP) ? m->weights_size : 0u;
+        uint64_t limit = 0u;
+        if (!ampk_add48(qe->allowance_bytes, map_w, &limit)) {
+            reason = AMPK_MTL_REJ_FOOTPRINT;
+            rc = AMPK_ERR_MEMORY;
+        } else {
+            uint64_t fp_after = 0u;
+            int ok1 = mtl_measure_fp(&fp_after);
+            int over1 = (!ok1) || (fp_after > fp_before && (fp_after - fp_before) > limit);
+            if (over1) {
+                int ok2 = mtl_measure_fp(&fp_after);
+                int over2 = (!ok2) || (fp_after > fp_before && (fp_after - fp_before) > limit);
+                if (over2) {
+                    reason = AMPK_MTL_REJ_FOOTPRINT;
+                    rc = AMPK_ERR_MEMORY;
+                }
             }
         }
     }
