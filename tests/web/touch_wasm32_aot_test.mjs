@@ -613,7 +613,77 @@ async function runAdversarial() {
     assert.deepEqual(nestAot.p1, nestVm.p1, "layout_v2_nested_plf: Direct Wasm32 AOT LTR patch must match VM");
     assert.deepEqual(nestAot.p2, nestVm.p2, "layout_v2_nested_plf: Direct Wasm32 AOT RTL patch must match VM");
 
-    return count + 12;
+    // Wave 23B #51: Re-entrant 10-field struct + 10-element vec via FN-LOCAL-STORE4/STORE1 where
+    // field #6 invokes a nested user helper that constructs its own 10-field struct!
+    const st4Pfx = path.join(dir, "w23b_store4_reentrant");
+    fs.writeFileSync(`${st4Pfx}.aln`, [
+      "(struct Big (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64))",
+      "(data Choice (C0 (x i64)) (C1 (x i64) (y i64)))",
+      "(struct State (acc i64))",
+      "(def mk-inner ((k i64)) -> i64",
+      "  (let ((b (make-Big k (+ k 1) (+ k 2) (+ k 3) (+ k 4) (+ k 5) (+ k 6) (+ k 7) (+ k 8) (+ k 9))))",
+      "    (+ (Big-a b) (+ (* 10 (Big-e b)) (* 100 (Big-j b))))))",
+      "(def init () -> State (make-State 1))",
+      "(def update ((s State) (ev Event)) -> (pair State (list Effect))",
+      "  (let* ((k (State-acc s))",
+      "         (b (make-Big (+ k 1) (+ k 2) (+ k 3) (+ k 4) (+ k 5) (mk-inner (+ k 10)) (+ k 7) (+ k 8) (+ k 9) (+ k 10)))",
+      "         (v (vec (Big-a b) (Big-b b) (Big-c b) (Big-d b) (Big-e b) (Big-f b) (Big-g b) (Big-h b) (Big-i b) (Big-j b)))",
+      "         (c1 (C1 (+ k 3) (+ k 4)))",
+      "         (cv (match c1 ((C0 x) x) ((C1 x y) (+ (* 1000 x) y))))",
+      "         (sum (+ (vec-get v 0) (+ (* 7 (vec-get v 5)) (+ (* 13 (vec-get v 9)) cv)))))",
+      "    (cons (make-State sum) nil)))",
+      "(def view ((s State)) -> VNode (v-button 1 (default-style) (int->str (State-acc s)) 1))",
+    ].join("\n"));
+    for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+      const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${st4Pfx}.aln`, `${st4Pfx}.${ext}`], { encoding: "utf8" });
+      assert.equal(r.status, 0, `${tool} w23b_store4_reentrant failed: ${r.stderr}`);
+    }
+    const st4Vm = await runVm(st4Pfx, AM_PROFILE_LEGACY_V1);
+    const st4Aot = await runAot(st4Pfx, AM_PROFILE_LEGACY_V1);
+    assert.equal(st4Vm.p2.status, AM_STATUS_PATCH_PENDING, "w23b_store4_reentrant: tap must succeed");
+    assert.deepEqual(st4Aot.p1, st4Vm.p1, "w23b_store4_reentrant: init parity");
+    assert.deepEqual(st4Aot.p2, st4Vm.p2, "w23b_store4_reentrant: re-entrant store4 + plain/ADT tag parity");
+
+    // Wave 23B #52: Tail-position trap parity (tail div-zero inside nested call via FN-LOCAL-LEAVE).
+    const tailTrapPfx = path.join(dir, "w23b_tail_trap");
+    fs.writeFileSync(`${tailTrapPfx}.aln`, [
+      "(struct State (n i64))",
+      "(def tail-div ((a i64) (b i64)) -> i64 (/ a b))",
+      "(def wrap-tail ((k i64)) -> i64 (if (= k 0) (tail-div 99 0) (+ k 1)))",
+      "(def init () -> State (make-State 0))",
+      "(def update ((s State) (ev Event)) -> (pair State (list Effect))",
+      "  (cons (make-State (wrap-tail (State-n s))) nil))",
+      "(def view ((s State)) -> VNode (v-button 1 (default-style) (int->str (State-n s)) 1))",
+    ].join("\n"));
+    for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+      const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${tailTrapPfx}.aln`, `${tailTrapPfx}.${ext}`], { encoding: "utf8" });
+      assert.equal(r.status, 0, `${tool} w23b_tail_trap failed: ${r.stderr}`);
+    }
+    const ttVm = await runVm(tailTrapPfx, AM_PROFILE_LEGACY_V1);
+    const ttAot = await runAot(tailTrapPfx, AM_PROFILE_LEGACY_V1);
+    assert.equal(ttVm.p2.status, AM_ERR_DIV_ZERO, "w23b_tail_trap: VM tail div-zero must trap AM_ERR_DIV_ZERO");
+    assert.deepEqual(ttAot.p2, ttVm.p2, "w23b_tail_trap: AOT tail-elided err-check + FN-LOCAL-LEAVE must match VM");
+
+    // Wave 23B #53: Tail-position vec-get OOB trap parity.
+    const tailOobPfx = path.join(dir, "w23b_tail_oob");
+    fs.writeFileSync(`${tailOobPfx}.aln`, [
+      "(struct State (n i64))",
+      "(def get-tail ((v (vec i64)) (i i64)) -> i64 (vec-get v i))",
+      "(def init () -> State (make-State 0))",
+      "(def update ((s State) (ev Event)) -> (pair State (list Effect))",
+      "  (cons (make-State (get-tail (vec 10 20) 5)) nil))",
+      "(def view ((s State)) -> VNode (v-button 1 (default-style) (int->str (State-n s)) 1))",
+    ].join("\n"));
+    for (const [tool, ext] of [["examples/touch/emit_bytecode.aln", "ambc"], ["examples/touch/emit_wasm.aln", "aot.wasm"]]) {
+      const r = spawnSync("build/alien-run", ["--no-cache", "--lib-dir", "lib", tool, `${tailOobPfx}.aln`, `${tailOobPfx}.${ext}`], { encoding: "utf8" });
+      assert.equal(r.status, 0, `${tool} w23b_tail_oob failed: ${r.stderr}`);
+    }
+    const toVm = await runVm(tailOobPfx, AM_PROFILE_LEGACY_V1);
+    const toAot = await runAot(tailOobPfx, AM_PROFILE_LEGACY_V1);
+    assert.equal(toVm.p2.status, AM_ERR_INVALID, "w23b_tail_oob: VM tail vec-get OOB must trap AM_ERR_INVALID");
+    assert.deepEqual(toAot.p2, toVm.p2, "w23b_tail_oob: AOT tail-elided vec-get OOB must match VM");
+
+    return count + 15;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
