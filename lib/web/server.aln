@@ -178,16 +178,16 @@
                          (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
                     (read-head-chunks fd chunks1 ntail tot1 max-bytes dl-ns))))))))))
 
-  ;; Fast-path header read: 1-read zero-copy when whole head arrives in 1 packet, O(N) chunked under 1 absolute deadline otherwise.
-  ;; since-ms > 0 is the previous dispatch time on this connection, which precedes this read, so anchoring the deadline there
-  ;; is never looser than a fresh clock sample and keeps the clock syscall off the keep-alive path.
-  (def- read-head-fast ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (since-ms i64))
+  ;; Fast-path header read: 1-read zero-copy when whole head arrives in 1 packet, O(N) chunked under hdr-tmo otherwise.
+  ;; idle-p distinguishes an idle keep-alive wait (first read bounded by idle-tmo, header completion by hdr-tmo from arrival)
+  ;; from an active/first request header read (bounded end-to-end by hdr-tmo).
+  (def- read-head-fast ((fd i64) (buf str) (max-bytes i64) (first-tmo i64) (hdr-tmo i64) (idle-p bool))
     -> (res/Result (pair str i64) i64) !io
     (let ((hit0 (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
       (if (fx>= hit0 0)
         (if (fx> hit0 max-bytes) (res/Err 431) (res/Ok (cons buf hit0)))
-        (let* ((dl-ns (fx+ (if (fx> since-ms 0) (fx* since-ms 1000000) (net/acr-monotonic-ns)) (fx* timeout-ms 1000000)))
-               (chunk (net/acr-tcp-read-opt fd 4096 timeout-ms)))
+        (let* ((pre-dl (if idle-p 0 (fx+ (net/acr-monotonic-ns) (fx* hdr-tmo 1000000))))
+               (chunk (net/acr-tcp-read-opt fd 4096 first-tmo)))
           (if (or (null chunk) (fx= (len chunk) 0))
             (res/Err 0)
             (let* ((next-buf (if (fx= (len buf) 0) chunk (cat buf chunk)))
@@ -195,7 +195,8 @@
               (if (fx>= hit1 0)
                 (if (fx> hit1 max-bytes) (res/Err 431) (res/Ok (cons next-buf hit1)))
                 (let* ((nlen (len next-buf))
-                       (tail (if (fx>= nlen 3) (sub next-buf (fx- nlen 3) nlen) next-buf)))
+                       (tail (if (fx>= nlen 3) (sub next-buf (fx- nlen 3) nlen) next-buf))
+                       (dl-ns (if idle-p (fx+ (net/acr-monotonic-ns) (fx* hdr-tmo 1000000)) pre-dl)))
                   (read-head-chunks fd (list next-buf) tail nlen max-bytes dl-ns)))))))))
 
   ;; Parse non-negative ASCII integer starting at offset i in s (used once at startup for /proc/stat btime).
@@ -1274,14 +1275,15 @@
                       (handle-http-head fd chunk 0 hit1 handled wall-off-s opts handler (reset-http! sb) rb hc))
                     (let* ((clen (len chunk))
                            (tail (if (fx>= clen 3) (sub chunk (fx- clen 3) clen) chunk))
-                           (dl-ns (fx+ (fx* since-ms 1000000) (fx* rd-tmo 1000000))))
+                           (dl-ns (fx+ (net/acr-monotonic-ns) (fx* hdr-tmo 1000000))))
                       (match (read-head-chunks fd (list chunk) tail clen max-head dl-ns)
                         ((res/Err st) (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st)) nil) nil)
                         ((res/Ok hp) (handle-http-head fd (car hp) 0 (cdr hp) handled wall-off-s opts handler (reset-http! sb) rb hc)))))))))
            (t
-            (let ((carry (cond ((fx= off n) "") ((fx= off 0) buf) (t (sub buf off n))))
-                  (rd-tmo (if (fx= handled 0) hdr-tmo idle-tmo)))
-              (match (read-head-fast fd carry max-head rd-tmo since-ms)
+            (let* ((carry (cond ((fx= off n) "") ((fx= off 0) buf) (t (sub buf off n))))
+                   (idle-p (and (fx> handled 0) (fx= (len carry) 0)))
+                   (rd-tmo (if idle-p idle-tmo hdr-tmo)))
+              (match (read-head-fast fd carry max-head rd-tmo hdr-tmo idle-p)
                 ((res/Err st) (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st)) nil) nil)
                 ((res/Ok hp) (handle-http-head fd (car hp) 0 (cdr hp) handled wall-off-s opts handler (reset-http! sb) rb hc))))))))))
 

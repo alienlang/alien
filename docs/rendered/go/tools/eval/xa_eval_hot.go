@@ -2012,7 +2012,8 @@ func xaeThreadValidateStep(step any) any {
 		}
 	} else if (pairp(step) && alTruthy(xaeProperListP(step))) {
 		shd := alHead(step)
-		if (pairp(shd) || (symbolp(shd) && (!alTruthy(xaeThreadBadHeadP(stringDowncase(alStr(shd))))))) {
+		if (pairp(shd) ||
+			(symbolp(shd) && (!(shd == nil)) && (!alTruthy(xaeThreadBadHeadP(stringDowncase(alStr(shd))))))) {
 			return true
 		} else {
 			return xaeRaise(alCat("Invalid ->> step: ", xaeFormatSexp(step)))
