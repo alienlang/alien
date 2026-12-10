@@ -607,7 +607,8 @@ static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r
             return ampk_set_err(e, AMPK_ERR_FORMAT, "short read of META tail");
         }
         int trc = ampk_validate_meta_tail(meta_dst + AMPK_META_PREFIX_BYTES, tail_len,
-                                          ampk_meta32(&m->pi, AMPK_M_VOCAB), e);
+                                          ampk_meta32(&m->pi, AMPK_M_VOCAB),
+                                          ampk_meta32(&m->pi, AMPK_M_MODEL_KIND), e);
         if (trc != AMPK_OK) return trc;
     }
     for (int s = 1; s < w_slot; s++) {

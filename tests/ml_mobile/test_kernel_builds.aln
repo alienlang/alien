@@ -1482,8 +1482,10 @@
 ;;   - hosted open+pool+ffi reserve (25,500 B: conservative 125% of hosted x86-64 -Os text+data, synced with size_report.aln)
 ;;   - vision (10,000 B, Wave 6) for Linux AArch64 and wasm32 full profiles (Apple Metal is measured directly on macOS/iOS).
 (def- kernel-unlanded-reserve () -> i64 4000)
+;; Hosted open + pool + FFI reserve (bytes) added to the measured core units to form the projected core total.
 (def- core-unlanded-reserve () -> i64 25500)
 
+;; The (name . bytes) unlanded components the text, speech and full profile totals reserve (vision only when full).
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
   (append (list (cons "hosted open/pool/ffi" 25500) (cons "Apple/Android glue" 4000))
           (if full (list (cons "vision" 10000)) nil)))

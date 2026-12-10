@@ -226,6 +226,10 @@ async function testProtocolNegativesAndReuse(forceMod) {
   assert(hashF32(rt.logits()) === wantHash, forceMod + ' reset(0) parity');
   assert(rt.decode({ temperature: 0 }) === t0 && rt.decode({ temperature: 0 }) === t1, forceMod + ' reset decode parity');
   assert(rt.memoryBytes() === memAfterOpen, forceMod + ' zero memory.grow during inference');
+  // Text-only modules lack the speech exports: the loader reports UNSUPPORTED (4), never a TypeError.
+  await expectCode(() => rt.audioEncode(new Float32Array(16)), 4, forceMod + ' audioEncode on text-only module -> UNSUPPORTED');
+  await expectCode(() => rt.vadStep(new Float32Array(512)), 4, forceMod + ' vadStep on text-only module -> UNSUPPORTED');
+  await expectCode(() => rt.vadReset(), 4, forceMod + ' vadReset on text-only module -> UNSUPPORTED');
   rt.close();
 
   // 9. Retained high-water reuse + lower-ceiling refusal (Section 7.9)

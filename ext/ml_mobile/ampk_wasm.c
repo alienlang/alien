@@ -441,7 +441,8 @@ static int complete_structure_stage(ampk_err *e) {
     if (meta_end > AMPK_PREFIX_BYTES) {
         int rc = ampk_validate_meta_tail(r1 + m->lay.meta_off + AMPK_META_PREFIX_BYTES,
                                          meta_end - AMPK_PREFIX_BYTES,
-                                         ampk_meta32(&m->pi, AMPK_M_VOCAB), e);
+                                         ampk_meta32(&m->pi, AMPK_M_VOCAB),
+                                         ampk_meta32(&m->pi, AMPK_M_MODEL_KIND), e);
         if (rc != AMPK_OK) return rc;
     }
     ampk_diag diag;

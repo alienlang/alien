@@ -5,9 +5,11 @@
 ;;; Usage: test_mobile.aln [--fast|--full] SCRATCH_DIR
 
 (import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.ggml_stream :as gm)
 (import ml_mobile.gguf_pack_io :as pio)
 (import ml_mobile.gguf_stream :as gs)
 (import ml_mobile.packer_plan :as pp)
+(import ml_mobile.packer_speech :as ps)
 (import ml_mobile.ref_numerics :as rn)
 (import mlm_test_common :as tc)
 (import sh :as sh)
@@ -137,7 +139,9 @@
                   (s/contains am "ampk_open_path;") (s/contains am "Java_com_alienlang_ampk_Ampk_*;")
                   (s/contains ap "ampk_apple_is_ios_on_mac") (s/contains ap "isiOSAppOnMac")
                   (s/contains sw "import Ampk") (s/contains sw "ampk_image_embed")
+                  (s/contains sw "ampk_audio_encode") (s/contains sw "ampk_vad_step") (s/contains sw "ampk_vad_reset")
                   (s/contains jv "package com.alienlang.ampk;") (s/contains jv "nativeImageEmbed")
+                  (s/contains jv "nativeAudioEncode") (s/contains jv "nativeVadStep") (s/contains jv "nativeVadReset")
                   (s/contains jv "ByteOrder.nativeOrder()")
                   (sh/file-p (input-of "apple-gate")) (sh/file-p (input-of "apple-host"))
                   (sh/file-p (input-of "mock-jni"))))
@@ -155,7 +159,22 @@
                     (cons 0 0))
              (progn (print-err (cat "[FAIL] mobile javac Ampk.java: " (at cr 2))) (cons 1 0))))))))
 
-;; Build and run ampk_jni_test + recording imageEmbed extent probe across clang, UBSan-trap, and gcc.
+;; Pack the synthetic English Whisper (audio window 1600, header [sot = 191]) and biased Silero VAD packages the
+;; JNI speech checks drive; returns (ok . "whisper-path vad-path") or (nil . reason).
+(def- build-speech-fixtures ((dir str)) -> (pair bool (pair str str)) !fs
+  (let* ((wr (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 1 nil))
+         (wm (cdr (cdr (gm/ggml-parse-whisper wr))))
+         (wp (if (null wm) (cons nil "Whisper parse failed") (ps/pack-ggml-whisper wm (gm/ggml-buf-reader wr) 0 1 8 2 1600)))
+         (vr (ps/build-synth-vad-ggml 16 16 16 16 16 16 1 t))
+         (vm (cdr (cdr (gm/ggml-parse-vad vr))))
+         (vp (if (null vm) (cons nil "VAD parse failed") (ps/pack-ggml-vad vm (gm/ggml-buf-reader vr) 1)))
+         (w-path (cat dir "/jni_whisper.ampk")) (v-path (cat dir "/jni_vad.ampk")))
+    (if (and (car wp) (car vp))
+      (progn (write-file w-path (cdr wp)) (write-file v-path (cdr vp)) (cons t (cons w-path v-path)))
+      (cons nil (cons (cat (cdr wp) (cdr vp)) "")))))
+
+;; Build and run ampk_jni_test (text, plus Whisper + VAD speech entry points) and the recording imageEmbed extent
+;; probe across clang, UBSan-trap, and gcc.
 (def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
     (cond
@@ -167,14 +186,18 @@
                 ;; Copy fixture to a supplementary-Unicode (4-byte UTF-8 emoji) filename to verify standard UTF-8 JNI path!
                 (uni-path (cat dir (cat "/model_" (cat (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) ".ampk"))))
                 (_ (write-file uni-path (read-file model-path)))
+                (spf (build-speech-fixtures dir))
+                (wp (car (cdr spf))) (vp (cdr (cdr spf)))
                 (c1 (sh/exec-cmd (list cl "-std=c11" "-Os" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
                                        "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
                                        liba "-pthread" "-lm" "-o" b-cl) ""))
-                (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path) "") (vec 1 "" (at c1 2))))
+                (r1 (cond ((not (car spf)) (vec 1 "" (cat "speech fixtures: " wp)))
+                          ((fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path wp vp) ""))
+                          (t (vec 1 "" (at c1 2)))))
                 (c2 (sh/exec-cmd (list cl "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                        "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
                                        (input-of "jni-shim") (input-of "jni-test") liba "-pthread" "-lm" "-o" b-ub) ""))
-                (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path) "") (vec 1 "" (at c2 2))))
+                (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path wp vp) "") (vec 1 "" (at c2 2))))
                 ;; Standalone recording test double proving ampk_jni forwards real backing capacity (Section 7.2).
                 (ci (sh/exec-cmd (list cl "-std=c11" "-O1" "-DAMPK_JNI_IMG_PROBE" "-fsanitize=undefined"
                                        "-fsanitize-trap=undefined" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
@@ -186,11 +209,11 @@
                                          "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
                                          liba "-pthread" "-lm" "-o" b-gc) "")))
                 (r3 (cond ((null gc) (vec 0 "" ""))
-                          ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path) ""))
+                          ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path wp vp) ""))
                           (t (vec 1 "" (at c3 2)))))
                 (sk (if (null gc) (progn (print "[SKIP] mobile jni shim gcc: gcc not found") 1) 0)))
            (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at ri 0) 0) (fx= (at r3 0) 0))
-             (progn (print (cat "[PASS] mobile jni shim (clang, UBSan-trap" (cat (if (null gc) "): " ", gcc): ") (s/trim (at r1 1)))))
+             (progn (print (cat "[PASS] mobile jni shim (clang, UBSan-trap" (cat (if (null gc) "): " ", gcc): ") (s/replace-all (s/trim (at r1 1)) "\n" " | "))))
                     (print (s/trim (at ri 1)))
                     (cons 0 sk))
              (progn (print-err (cat "[FAIL] mobile jni shim: "
