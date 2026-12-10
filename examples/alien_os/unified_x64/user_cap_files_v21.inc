@@ -123,10 +123,11 @@ static int v21_blob_read(const u8 cid[32], u64 want_len, u8 *out, u32 cap) {
     u_memcpy(kb, g_blk_buf, 4096);
     u64 outc = 0;
     if (v21_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) return 0;
-    u64 ob_bgen = u_g64(kb, 8);
+    u64 ob_fgen = u_g64(kb, 0), ob_bgen = u_g64(kb, 8);
     u32 ob_bseq = u_g32(kb, 16), ob_wctr = u_g32(kb, 20), ob_plen = u_g32(kb, 24);
     u16 ob_fl = u_g16(kb, 28);
-    if (ob_bseq != ref->bseq || ob_bgen != ref->bgen || ob_wctr != ref->wctr || ob_fl != 0u || ob_plen > 4032u)
+    if (ob_fgen != ref->bgen || ob_bseq != ref->bseq || ob_bgen != ref->bgen || ob_wctr != ref->wctr || ob_fl != 0u ||
+        ob_plen > 4032u)
         return 0;
     const u8 *pt = kb + 32;
     if (ob_plen >= 69u && u_memeq(pt, "AOSL", 4)) {
@@ -646,11 +647,11 @@ static int v21_replay_manifest_blocks(u32 n_live, const u32 dir_bseq[V21_MAX_LIV
         if (!u_memeq(g_blk_buf + 0x30, dir_tag[i], 16u)) return 0;
         u_memcpy(kb, g_blk_buf, 4096);
         if (v21_ks_call(KS_OP_AOSK_UNSEAL_BLOCK, KS_BUF_VA, 4096, &outc) != 0 || outc != BOOT_OK) return 0;
-        u64 ob_bgen = u_g64(kb, 8);
+        u64 ob_fgen = u_g64(kb, 0), ob_bgen = u_g64(kb, 8);
         u32 ob_bseq = u_g32(kb, 16), ob_wctr = u_g32(kb, 20), ob_plen = u_g32(kb, 24);
         u16 ob_fl = u_g16(kb, 28);
-        if (ob_bseq != dir_bseq[i] || ob_bgen != dir_bgen[i] || ob_wctr != dir_wctr[i] || ob_fl != 0u ||
-            ob_plen > 4032u)
+        if (ob_fgen != dir_bgen[i] || ob_bseq != dir_bseq[i] || ob_bgen != dir_bgen[i] || ob_wctr != dir_wctr[i] ||
+            ob_fl != 0u || ob_plen > 4032u)
             return 0;
         const u8 *pt = kb + 32;
         if (ob_plen >= 32u && u_memeq(pt, "AOSL", 4)) {
@@ -845,7 +846,7 @@ static int v21_mount_region3(int recovering) {
         dir_wctr[i] = u_g32(sb, off + 16u);
         u32 rsv = u_g32(sb, off + 20u);
         u_memcpy(dir_tag[i], sb + off + 24u, 16u);
-        if (rsv != 0u || dir_bseq[i] < 1u || dir_bseq[i] >= 256u || dir_lba[i] < 3u || dir_lba[i] >= 256u ||
+        if (rsv != 0u || dir_bseq[i] < 1u || dir_bseq[i] >= 255u || dir_lba[i] < 3u || dir_lba[i] >= 240u ||
             dir_bgen[i] < 1ull || dir_bgen[i] > cur_gen)
             return 0;
         u64 bbit = 1ull << (dir_bseq[i] & 63u);
