@@ -37,7 +37,7 @@ static uint64_t vmm_fnv52(const uint8_t *px, size_t n) {
     return h;
 }
 
-int handle_gpu_mmio(GpuState *gpu, uint8_t *ram, uint64_t off, int is_write,
+int handle_gpu_mmio(GpuState *gpu, InteractiveState *is, uint8_t *ram, uint64_t off, int is_write,
                     uint32_t *val, uint32_t *vmm_clock_ms, uint64_t t0_ns) {
     if (is_write) {
         if (off == DHW_GPU_REG_FB_GPA) {
@@ -46,18 +46,63 @@ int handle_gpu_mmio(GpuState *gpu, uint8_t *ram, uint64_t off, int is_write,
             gpu->fb_gpa = gpa;
             return 0;
         }
+        if (off == DHW_GPU_REG_LAST_EV_SEQ) {
+            if (*val > 0x7FFFFFFFu) return -1;
+            gpu->staged_ev_seq = *val;
+            return 0;
+        }
+        if (off == DHW_GPU_REG_FLUSH_SAK_GEN) {
+            gpu->flush_sak_gen = *val;
+            if (is && is->enabled && is->sak_hook == DHW_SAK_HOOK_BEFORE_FLUSH) {
+                is->sak_hook = DHW_SAK_HOOK_NONE;
+                interactive_trigger_sak(is);
+            }
+            return 0;
+        }
+        if (off == DHW_GPU_REG_LOCK_GEN) {
+            gpu->lock_gen = *val;
+            return 0;
+        }
         if (off == DHW_GPU_REG_FLUSH_TAG) {
             if (gpu->fb_gpa == 0 || gpu->fb_gpa + DHW_FB_BYTES > DHW_RAM_SIZE) return -1;
+            if (is && is->enabled) {
+                uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
+                if (*val != DHW_TAG_LOCKED_C) {
+                    if (gpu->flush_sak_gen != cur_gen) {
+                        ++gpu->dropped_flushes;
+                        return 0;
+                    }
+                } else {
+                    if (gpu->lock_gen != cur_gen) {
+                        ++gpu->dropped_flushes;
+                        return 0;
+                    }
+                }
+            }
             const uint8_t *rgba = ram + gpu->fb_gpa;
             capture_rgba_to_rgb(rgba, gpu->scanout_rgb);
             gpu->last_strip_fnv = vmm_fnv52(rgba, (size_t)DHW_STRIP_BYTES);
             gpu->last_full_fnv = vmm_fnv52(rgba, (size_t)DHW_FB_BYTES);
             gpu->have_scanout = 1;
             gpu->last_tag = *val;
+            if (gpu->staged_ev_seq != 0u) {
+                gpu->last_ev_seq = gpu->staged_ev_seq;
+                gpu->staged_ev_seq = 0u;
+            }
             ++gpu->flushes;
-            printf("VMM_SCANOUT_DIGEST flush=%u tag=%u vmm_sdig=%" PRIu64 " vmm_fdig=%" PRIu64 "\n",
-                   gpu->flushes, *val, gpu->last_strip_fnv, gpu->last_full_fnv);
-            fflush(stdout);
+            if (is && is->enabled) {
+                uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
+                gpu->scanout_sak_gen = cur_gen;
+                if (*val == DHW_TAG_LOCKED_C && gpu->lock_gen == cur_gen) {
+                    is->lock_completed_gen = cur_gen;
+                    is->lock_pending = 0;
+                }
+            }
+            if (!gpu->quiet_stdout) {
+                printf("VMM_SCANOUT_DIGEST flush=%u tag=%u vmm_sdig=%" PRIu64 " vmm_fdig=%" PRIu64 "\n",
+                       gpu->flushes, *val, gpu->last_strip_fnv, gpu->last_full_fnv);
+                fflush(stdout);
+            }
             if (*vmm_clock_ms < 10u) *vmm_clock_ms = 10u;
             if (*val == DHW_TAG_LOCKED_C && gpu->lock_rgb) {
                 memcpy(gpu->lock_rgb, gpu->scanout_rgb, (size_t)DHW_SCREEN_W * (size_t)DHW_SCREEN_H * 3u);
@@ -80,12 +125,76 @@ int handle_gpu_mmio(GpuState *gpu, uint8_t *ram, uint64_t off, int is_write,
     case DHW_GPU_REG_FLUSH_COUNT: *val = gpu->flushes; return 0;
     case DHW_GPU_REG_CLOCK_MS:    *val = *vmm_clock_ms; return 0;
     case DHW_GPU_REG_WALL_MS:     *val = (uint32_t)((now_ns() - t0_ns) / 1000000ull); return 0;
+    case DHW_GPU_REG_LAST_EV_SEQ: *val = gpu->last_ev_seq; return 0;
     default:                      *val = 0u; return 0;
     }
 }
 
-int handle_inp_mmio(const VmmOpts *o, int *ev_idx, uint64_t off, int is_write,
+int handle_inp_mmio(const VmmOpts *o, InteractiveState *is, int *ev_idx, uint64_t off, int is_write,
                     uint32_t *val, uint32_t *vmm_clock_ms) {
+    if (is && is->enabled) {
+        if (is_write) {
+            if (off == DHW_INP_REG_CLAIM) {
+                if (is->fifo_len > 0u) {
+                    is->claimed_ev = is->fifo[is->fifo_head];
+                    is->fifo_head = (is->fifo_head + 1u) % DHW_INP_FIFO_CAP;
+                    --is->fifo_len;
+                    is->claimed_valid = 1;
+                    if (is->claimed_ev.time_ms > *vmm_clock_ms) {
+                        *vmm_clock_ms = is->claimed_ev.time_ms;
+                    }
+                    if (is->sak_hook == DHW_SAK_HOOK_AFTER_CLAIM) {
+                        is->sak_hook = DHW_SAK_HOOK_NONE;
+                        interactive_trigger_sak(is);
+                    }
+                } else {
+                    is->claimed_valid = 0;
+                    memset(&is->claimed_ev, 0, sizeof is->claimed_ev);
+                }
+                return 0;
+            }
+            if (off == DHW_INP_REG_ROUTE_COMMIT) {
+                if (is->sak_hook == DHW_SAK_HOOK_BEFORE_ROUTE_COMMIT) {
+                    is->sak_hook = DHW_SAK_HOOK_NONE;
+                    interactive_trigger_sak(is);
+                }
+                uint32_t cur_gen = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
+                if (*val == cur_gen) {
+                    ++is->route_commit_ok;
+                } else {
+                    ++is->route_commit_drop;
+                }
+                return 0;
+            }
+            if (off == DHW_INP_REG_POP) return 0; /* Deprecated in interactive atomic-claim mode */
+            return -1;
+        }
+        switch (off) {
+        case DHW_INP_REG_MAGIC:      *val = DHW_VIRTIO_MAGIC; return 0;
+        case DHW_INP_REG_VERSION:    *val = 2u; return 0;
+        case DHW_INP_REG_DEVICE_ID:  *val = DHW_VIRTIO_DEV_INPUT; return 0;
+        case DHW_INP_REG_STATUS:
+            *val = (is->fifo_len > 0u ? DHW_INP_ST_READY : 0u) |
+                   (is->claimed_valid ? DHW_INP_ST_CLAIMED : 0u);
+            return 0;
+        case DHW_INP_REG_SAK_LATCH:
+            *val = atomic_load_explicit(&is->active_sak_gen, memory_order_acquire);
+            return 0;
+        case DHW_INP_REG_EV_TYPE:    *val = is->claimed_valid ? is->claimed_ev.type : 0u; return 0;
+        case DHW_INP_REG_EV_CODE:    *val = is->claimed_valid ? is->claimed_ev.code : 0u; return 0;
+        case DHW_INP_REG_EV_VAL:     *val = is->claimed_valid ? is->claimed_ev.val : 0u; return 0;
+        case DHW_INP_REG_EV_TIME_MS: *val = is->claimed_valid ? is->claimed_ev.time_ms : 0u; return 0;
+        case DHW_INP_REG_EV_SEQ:     *val = is->claimed_valid ? is->claimed_ev.ev_seq : 0u; return 0;
+        case DHW_INP_REG_EV_SAK_GEN:
+            *val = is->claimed_valid ? is->claimed_ev.ev_sak_gen : 0u;
+            if (is->claimed_valid && is->sak_hook == DHW_SAK_HOOK_AFTER_FIELDS) {
+                is->sak_hook = DHW_SAK_HOOK_NONE;
+                interactive_trigger_sak(is);
+            }
+            return 0;
+        default: *val = 0u; return 0;
+        }
+    }
     if (is_write) {
         if (off == DHW_INP_REG_POP) {
             if (*ev_idx < o->ev_count) {

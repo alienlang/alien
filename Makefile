@@ -1521,6 +1521,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_desktop_svc_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_hw_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_desktop_hw_a64_test.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
