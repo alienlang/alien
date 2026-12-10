@@ -2,11 +2,15 @@
 
 `alien -g` (long form `--debug-info`) makes x86-64 Linux, AArch64 Linux (static ELF, `--out-obj` objects and
 `--link-*` builds), Apple Silicon Mach-O 64 (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`
-`--out-obj` objects and `--link-staticlib` archives), and Windows x64 PE/COFF (`x86-64-pc-windows-msvc` `--out-obj`
-objects and `--link-staticlib` archives) debuggable and profilable with standard tools:
-`gdb` and `lldb` break on functions and lines, step a function statement by statement with `next`/`step`, show
-parameters with `info args`, and unwind through Alien frames; `addr2line` maps addresses to functions and source lines;
-and `perf report --sort srcline` attributes the samples of a hot loop to the exact source lines inside a large function.
+`--out-obj` objects and `--link-staticlib` archives), Windows x64 PE/COFF (`x86-64-pc-windows-msvc` `--out-obj`
+objects and `--link-staticlib` archives), and WebAssembly (`wasm32-web`, `wasm32-wasi`,
+`wasm32-unknown-unknown` `--out-obj` `.wasm` modules) debuggable and profilable with standard tools. On native Linux,
+Apple Silicon, and Windows x64 targets, `gdb` and `lldb` break on functions and lines, step a function statement by
+statement with `next`/`step`, show parameters with `info args`, and unwind through Alien frames; `addr2line` maps
+addresses to functions and source lines; and `perf report --sort srcline` attributes hot-loop samples to exact source
+lines. On WebAssembly targets, `-g` appends DWARF 4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`,
+`.debug_str`) with 32-bit `Code`-section-relative instruction-boundary PCs for user functions, consumed by
+`llvm-dwarfdump` and WebAssembly DWARF debuggers (browser DevTools, `wasmtime`).
 Without `-g` nothing changes: the compiler output is byte-identical to a build that never heard of `-g`, and a `-g`
 build loads exactly the bytes of the plain build.
 
@@ -18,6 +22,7 @@ perf record ./prog && perf report --sort srcline
 build/alien --file prog.aln --bin prog-a64 -g --target aarch64-linux
 build/alien --file prog.aln --out-obj prog-mac.o -g --target aarch64-apple-darwin
 build/alien --file prog.aln --out-obj prog-win64.obj -g --target x86_64-pc-windows-msvc
+build/alien --file prog.aln --out-obj prog.wasm -g --target wasm32-web
 ```
 
 ## Table of Contents
@@ -474,7 +479,11 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   `--no-shake`, `--profile`, `--run`), x86-64 and AArch64 Linux ELF objects and `--link-*` builds, Apple Silicon
   Mach-O 64 `--out-obj` objects and `--link-staticlib` archives (`aarch64-apple-darwin`, `aarch64-apple-ios`,
   `aarch64-apple-ios-sim`), Windows x64 PE/COFF `--out-obj` objects and `--link-staticlib` archives
-  (`x86-64-pc-windows-msvc`), single files with imports, and manifests.
+  (`x86-64-pc-windows-msvc`), WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown` `--out-obj` `.wasm`
+  modules, including `--wasm-compact`, emitting `.debug_abbrev`, `.debug_info`, `.debug_line`, and `.debug_str`
+  custom sections for user functions with 32-bit `Code`-section-relative instruction-boundary PCs, statement-level
+  lines, and zero `Code`-section byte drift; combining `-g --wasm-strip` omits the Wasm `name` section while still
+  writing user function names into `.debug_str`/`.debug_info`), single files with imports, and manifests.
 - **`--acr` green-actor builds** (x86-64 and AArch64 Linux static ELF, with `-O2`, `--acr-coop`, `--acr-rt-qos`,
   `--caps`, `--check-contracts`): the same sections over the unchanged ACR image. The ACR runtime routines are
   lined to their `src/xa_acr_*.aln` sources, and the green-stack entry trampolines (`rt_acr_ctx_trampoline`,
@@ -489,8 +498,8 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
 - **Callee-saved CFI** for x86-64 root registers (`rbx`, `r14`, `r15`) and AArch64 callee-saved GPRs (`x19`..`x28`,
   `x29`, `x30`); not yet for the C callee-saved registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
 - **Rejected with a clear message**: `--target` outside Linux ELF (`x86-64-linux`, `aarch64-linux`), Apple Silicon
-  Mach-O (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), and Windows x64 COFF
-  (`x86-64-pc-windows-msvc`), temporary-object Apple `--link-exe` /
+  Mach-O (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), Windows x64 COFF
+  (`x86-64-pc-windows-msvc`), and WebAssembly (`wasm32-web`, `wasm32-wasi`, `wasm32-unknown-unknown`), temporary-object Apple `--link-exe` /
   `--link-shared` / Darwin temp-link builds, `--acr` objects, `--xao-cache` / `--auto-xao`, and `-g` in any mode that
   builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`,
   `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves

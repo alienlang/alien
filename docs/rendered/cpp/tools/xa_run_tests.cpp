@@ -3628,6 +3628,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{120}
     ),
     xrt_cmd_job(
+      "p4-wasm-quotes-dwarf",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/p4_wasm_quotes_dwarf_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{120}
+    ),
+    xrt_cmd_job(
       "wasm32-rt-diet",
       "",
       xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", nullptr),

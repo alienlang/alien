@@ -2428,7 +2428,7 @@ func xaCompileAirObjOpts(_ forms: Any?, _ tgtDesc: Any?, _ outObjPath: Any?, _ l
 
 /// Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
 /// `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 func xaObjPrepLmod(_ forms: Any?, _ td: Any?, _ libP: Any?, _ pfx: Any?, _ minos: Any?, _ sdk: Any?, _ capsStr: Any?, _ shk: Any?, _ o2: Any?, _ contracts: Any?, _ tcMode: Any?, _ allowStash: Any?) -> Any? {
     return xaObjPrepLmodFpc(
         forms,
@@ -2518,13 +2518,15 @@ private func xaObjLowerCmodPar(_ cmod: Any?, _ topFn: Any?) -> Any? {
 }
 
 /// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 func xaObjPrepLmodFpc(_ forms: Any?, _ td: Any?, _ libP: Any?, _ pfx: Any?, _ minos: Any?, _ sdk: Any?, _ capsStr: Any?, _ shk: Any?, _ o2: Any?, _ contracts: Any?, _ tcMode: Any?, _ allowStash: Any?, _ fpContract: Any?) -> Any? {
     let mtOpts = xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP())
-    let cmod0 = xaXaoCmodFpContractMode(
+    let cmod0a = xaXaoCmodFpContractMode(
         xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash),
         fpContract
     )
+    let wdbg = ((xaTgtWasmP(td) != nil && (nth(8, td)) != nil) ? (nth(8, td))["dbg"] : nil)
+    let cmod0 = (wdbg == nil ? cmod0a : xaCmodUpd(cmod0a, _dbg, xaDwsCtx(nth(1, wdbg))))
     let ffi = xaCmodFfi(cmod0)
     let exts = (pairp(ffi) ? ffi.0 : nil)
     let exps = (pairp(ffi) ? ffi.1 : nil)
@@ -3161,9 +3163,11 @@ func xaCompileAirObjCli() -> Any? {
         }
     }())
     let adbg = (((xaTgtAppleP(td0) != nil || xaTgtCoffP(td0) != nil) && opts["debug-comp-dir"] != nil) ? xaDwarfObjCliDbg(opts) : nil)
+    let wdbg = ((xaTgtWasmP(td0) != nil && opts["debug-comp-dir"] != nil) ? xaDwarfObjCliDbg(opts) : nil)
+    let wo1 = (wdbg == nil ? wo : (wo == nil ? [:] : wo).merging(["dbg": wdbg]) { _, new in new })
     let td = ({
-        if wo != nil {
-            return xaAppendFast(td0, [wo])
+        if wo1 != nil {
+            return xaAppendFast(td0, [wo1])
         } else if adbg != nil {
             return xaAppendFast(td0, [adbg])
         } else {
@@ -3203,7 +3207,7 @@ func xaCompileAirObjCli() -> Any? {
         opts["verify-ir"],
         opts["fp-contract"]
     )
-    if xaTgtCoffP(td0) != nil {
+    if (xaTgtCoffP(td0) != nil || xaTgtWasmP(td0) != nil) {
         return 0
     } else {
         return xaDwarfObjCliPost(opts, outObj)

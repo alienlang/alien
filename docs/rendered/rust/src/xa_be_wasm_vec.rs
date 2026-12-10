@@ -240,7 +240,7 @@ pub fn xa_be_wasm_sdot_fixture_bytes(src: Val) -> Val {
 
 /// Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 // local
-// !caps: (!io !try !jit)
+// !caps: (!io !fs-ro !try !jit)
 fn xa_be_wasm_fpx_fixture_bytes(src: Val) -> Val {
     let parsed = xa_air_parse_str(src);
     let raw = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
@@ -693,21 +693,25 @@ fn xa_be_wasm_emit_packed_blob(ents: Val, acc: Val) -> Val {
     }
 }
 
-/// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
+/// Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
 // local
-fn xa_be_wasm_build_d7(mod_: Val, lbigs: Val, lquos: Val, lsyms: Val) -> Val {
-    let d0 = {
+fn xa_be_wasm_build_d7(mod_: Val, lbigs: Val, lquos: Val, lsyms: Val, qbss: Val, qdata: Val) -> Val {
+    let d0a = {
         let __th_1 = xa_asm(None, label("xa_user_globals_start"), label("xa_const_globals_start"));
         let __th_2 = xa_asm_lbl("xa_wasm_big_slots_start", __th_1);
         let __th_3 = xa_be_wasm_emit_zero_slots(lbigs, "xbig_", mod_, __th_2);
         let __th_4 = xa_be_wasm_emit_zero_slots(lquos, "xq_", mod_, __th_3);
         let __th_5 = xa_asm_lbl("xa_wasm_sym_slots_start", __th_4);
-        let __th_6 = xa_be_wasm_emit_zero_slots(lsyms, "xsym_", mod_, __th_5);
-        let __th_7 = xa_asm_lbl("xa_const_globals_end", __th_6);
-        let __th_8 = xa_asm_lbl("xa_mut_globals_start", __th_7);
-        let __th_9 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod_)), mod_, __th_8);
-        let __th_10 = xa_asm_lbl("xa_mut_globals_end", __th_9);
-        xa_asm_lbl("xa_user_globals_end", __th_10)
+        xa_be_wasm_emit_zero_slots(lsyms, "xsym_", mod_, __th_5)
+    };
+    let d0b = (if qbss.is_none() { d0a } else { xa_append_fast(qbss, d0a) });
+    let d0 = {
+        let __th_1 = d0b;
+        let __th_2 = xa_asm_lbl("xa_const_globals_end", __th_1);
+        let __th_3 = xa_asm_lbl("xa_mut_globals_start", __th_2);
+        let __th_4 = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod_)), mod_, __th_3);
+        let __th_5 = xa_asm_lbl("xa_mut_globals_end", __th_4);
+        xa_asm_lbl("xa_user_globals_end", __th_5)
     };
     let d1 = if lsyms.is_none() {
         d0
@@ -719,7 +723,11 @@ fn xa_be_wasm_build_d7(mod_: Val, lbigs: Val, lquos: Val, lsyms: Val) -> Val {
     } else {
         cons(vec![50], xa_be_wasm_emit_packed_blob(lbigs, xa_asm(d1, label("xa_wasm_big_blob"))))
     };
-    d2
+    if qdata.is_none() {
+        d2
+    } else {
+        xa_append_fast(qdata, d2)
+    }
 }
 
 /// Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
@@ -753,7 +761,7 @@ pub fn xa_be_wasm_layout_data_shaken(pre_recs: Val, nimp: Val, export_fidxs: Val
     let sr = xa_be_wasm_scan_recs(pre_recs, nimp, oob_fidx, HashMap::new(), HashMap::new(), HashMap::new());
     let rt_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_be_wasm_rt_data(bclo_refs)), None, None, None, None, None);
     let owndata = xa_be_wasm_own_data();
-    let d7 = xa_be_wasm_build_d7(mod_, mc3.get("live-bigs"), mc3.get("live-quos"), mc3.get("live-syms"));
+    let d7 = xa_be_wasm_build_d7(mod_, mc3.get("live-bigs"), mc3.get("live-quos"), mc3.get("live-syms"), mc3.get("qs-bss"), mc3.get("qs-data"));
     let raw_blks = xa_be_wasm_split_data_blocks(xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(mod_))), None, None, None, None, None);
     let base_ref = {
         let __th_1 = map_put(map_put(map_put(HashMap::new(), "rt_static_roots_start", true), "rt_str_empty", true), "rt_semi_size", true);
@@ -1512,9 +1520,18 @@ pub fn xa_be_wasm_gen_init_program_diet(top_fn: Val, recs: Val, mc0: Val) -> Val
             }
         )
     } else {
-        let need_q = pairp(lquos);
-        let fx = (if al_truthy(&(need_q)) { xa_be_wasm_gen_fx(0, 256) } else { None });
-        let a0 = (if al_truthy(&(need_q)) { xa_be_wasm_pro(fx, mc, None) } else { None });
+        let qsr = xa_be_wasm_qs_build(lquos, mc);
+        let equos = nth(0, qsr);
+        let qbss = nth(1, qsr);
+        let qdata = nth(2, qsr);
+        let qnc = nth(3, qsr);
+        let qnr = nth(4, qsr);
+        let mc1 = nth(5, qsr);
+        let need_q = pairp(equos);
+        let nslots = (if al_truthy(&(need_q)) { xa_be_wasm_q_need_slots(equos) } else { 0 });
+        let _chk = (if al_truthy(&(need_q)) { xa_be_wasm_q_check_cap(nslots, mc1) } else { true });
+        let fx = (if al_truthy(&(need_q)) { xa_be_wasm_gen_fx(0, nslots) } else { None });
+        let a0 = (if al_truthy(&(need_q)) { xa_be_wasm_pro(fx, mc1, None) } else { None });
         let a1 = if (nsyms == 0) {
             a0
         } else {
@@ -1523,7 +1540,7 @@ pub fn xa_be_wasm_gen_init_program_diet(top_fn: Val, recs: Val, mc0: Val) -> Val
                 let __th_2 = xa_be_wasm_addr64("xa_wasm_sym_slots_start", 0, __th_1);
                 let __th_3 = xa_obj_wasm_i64_const(nsyms, __th_2);
                 let __th_4 = xa_be_wasm_addr64("xa_wasm_sym_blob", 0, __th_3);
-                xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc), __th_4)
+                xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", mc1), __th_4)
             }
         };
         let a2 = if (nbigs == 0) {
@@ -1534,10 +1551,28 @@ pub fn xa_be_wasm_gen_init_program_diet(top_fn: Val, recs: Val, mc0: Val) -> Val
                 let __th_2 = xa_be_wasm_addr64("xa_wasm_big_slots_start", 0, __th_1);
                 let __th_3 = xa_obj_wasm_i64_const(nbigs, __th_2);
                 let __th_4 = xa_be_wasm_addr64("xa_wasm_big_blob", 0, __th_3);
-                xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", mc), __th_4)
+                xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", mc1), __th_4)
             }
         };
-        let r3 = (if al_truthy(&(need_q)) { xa_be_wasm_init_quotes(lquos, fx, mc, a2) } else { cons(a2, mc) });
+        let a2q = if (qnc == 0) {
+            a2
+        } else {
+            {
+                let __th_1 = a2;
+                let __th_2 = xa_be_wasm_addr32("xa_qs_cells", 0, __th_1);
+                let __th_3 = xa_be_wasm_addr32("xqp_all", 0, __th_2);
+                let __th_4 = xa_obj_wasm_i32_const(qnc, __th_3);
+                let __th_5 = xa_be_wasm_addr32("xa_qs_src", 0, __th_4);
+                let __th_6 = xa_be_wasm_addr32("xa_qs_roots", 0, __th_5);
+                let __th_7 = xa_obj_wasm_i32_const(qnr, __th_6);
+                xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_qs_unpack", mc1), __th_7)
+            }
+        };
+        let r3 = if al_truthy(&(need_q)) {
+            xa_be_wasm_init_quotes(equos, fx, mc1, a2q)
+        } else {
+            cons(a2q, mc1)
+        };
         let mc3 = tail(r3);
         let a4 = if al_truthy(&(has_top)) {
             {
@@ -1566,7 +1601,9 @@ pub fn xa_be_wasm_gen_init_program_diet(top_fn: Val, recs: Val, mc0: Val) -> Val
                 let __th_2 = xa_be_wasm_mput("live-syms", lsyms, __th_1);
                 let __th_3 = xa_be_wasm_mput("live-bigs", lbigs, __th_2);
                 let __th_4 = xa_be_wasm_mput("live-quos", lquos, __th_3);
-                xa_be_wasm_mput("has-init", true, __th_4)
+                let __th_5 = xa_be_wasm_mput("qs-bss", qbss, __th_4);
+                let __th_6 = xa_be_wasm_mput("qs-data", qdata, __th_5);
+                xa_be_wasm_mput("has-init", true, __th_6)
             }
         )
     }
@@ -2748,16 +2785,18 @@ fn xa_be_wasm_peep_rw(xs: Val, np: Val, gc: Val, sc: Val, tc: Val, acc: Val) -> 
         let r1 = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
         let idx = head(r1);
         let rest = tail(r1);
+        let sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
+        let rest2 = head(sk);
         if ((idx >= np) &&
             (sc.get(idx) == 1) &&
             (gc.get(idx) == 1) &&
             tc.get(idx).is_none() &&
-            pairp(rest) &&
-            (!pairp(head(rest))) &&
-            (head(rest) == 32)) {
-            let r2 = xa_obj_wasm_pp_uleb(tail(rest), 0, 1);
+            pairp(rest2) &&
+            (!pairp(head(rest2))) &&
+            (head(rest2) == 32)) {
+            let r2 = xa_obj_wasm_pp_uleb(tail(rest2), 0, 1);
             if (head(r2) == idx) {
-                xa_be_wasm_peep_rw(tail(r2), np, gc, sc, tc, acc)
+                xa_be_wasm_peep_rw(tail(r2), np, gc, sc, tc, tail(sk))
             } else {
                 let cp = xa_obj_wasm_pp_copy_imm(33, tail(xs), cons(33, acc));
                 xa_be_wasm_peep_rw(head(cp), np, gc, sc, tc, tail(cp))
@@ -2799,7 +2838,14 @@ pub fn xa_be_wasm_diet_stub_specs() -> Val {
         vec!["__wasm_memcpy", vec!["i64", "i64", "i64"], None, vec![126, 126, 126], None],
         vec!["__wasm_memset", vec!["i64", "i32", "i64"], None, vec![126, 127, 126], None],
         vec!["__wasm_chk32", vec!["i64"], vec!["i32"], vec![126], vec![127]],
-        vec!["__wasm_chk32_off", vec!["i64", "i64"], vec!["i32"], vec![126, 126], vec![127]]
+        vec!["__wasm_chk32_off", vec!["i64", "i64"], vec!["i32"], vec![126, 126], vec![127]],
+        vec![
+            "rt_wasm_qs_unpack",
+            vec!["i32", "i32", "i32", "i32", "i32", "i32"],
+            None,
+            vec![127, 127, 127, 127, 127, 127],
+            None
+        ]
     ]
 }
 
@@ -2849,6 +2895,7 @@ fn xa_be_wasm_pro_nat_body(ng: Val, mc: Val) -> Val {
 pub fn xa_be_wasm_diet_stub_body(nm: Val, mc: Val) -> Val {
     xa_be_wasm_str_case(
         nm,
+        "rt_wasm_qs_unpack"(xa_be_wasm_qs_unpack_body()),
         "__wasm_pro_nat"(xa_be_wasm_pro_nat_body(None, mc)),
         "__wasm_pro_nat_ng"(xa_be_wasm_pro_nat_body(true, mc)),
         "__wasm_ld32"(vec![None, xa_be_wasm_asm(None, lget(0), call_fn("__wasm_chk4", mc), mem(52, 2, 0))]),

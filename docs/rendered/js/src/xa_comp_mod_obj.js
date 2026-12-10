@@ -2383,7 +2383,7 @@ function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, 
  * Frontend, AIR-H lowering, and AIR-L optimization stage for object builds; returns only the minimized payload
  * `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
  */
-/** @caps (!io !try !jit) */
+/** @caps (!io !fs-ro !try !jit) */
 function xaObjPrepLmod(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash) {
   return xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, null);
 }
@@ -2456,13 +2456,19 @@ function xaObjLowerCmodPar(cmod, topFn) {
 }
 
 /** `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback). */
-/** @caps (!io !try !jit) */
+/** @caps (!io !fs-ro !try !jit) */
 function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, fpContract) {
   const mtOpts = xaMtOptsMkCli(td, true, libP, pfx, minos, sdk, xaBeA64CliLseP());
-  const cmod0 = xaXaoCmodFpContractMode(
+  const cmod0a = xaXaoCmodFpContractMode(
     xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash),
     fpContract
   );
+  const wdbg = (
+    (al_truthy(xaTgtWasmP(td)) && (!(nth(8n, td) === null)))
+      ? ((nth(8n, td)).get("dbg") ?? null)
+      : null
+  );
+  const cmod0 = ((wdbg === null) ? cmod0a : xaCmodUpd(cmod0a, _dbg, xaDwsCtx(nth(1n, wdbg))));
   const ffi = xaCmodFfi(cmod0);
   const exts = (pairp(ffi) ? head(ffi) : null);
   const exps = (pairp(ffi) ? tail(ffi) : null);
@@ -3049,7 +3055,13 @@ function xaCompileAirObjCli() {
       ? xaDwarfObjCliDbg(opts)
       : null
   );
-  const td = ((!(wo === null)) ? xaAppendFast(td0, [wo]) : ((!(adbg === null)) ? xaAppendFast(td0, [adbg]) : td0));
+  const wdbg = (
+    (al_truthy(xaTgtWasmP(td0)) && (!((opts.get("debug-comp-dir") ?? null) === null)))
+      ? xaDwarfObjCliDbg(opts)
+      : null
+  );
+  const wo1 = ((wdbg === null) ? wo : mapPut(((wo === null) ? new Map() : wo), "dbg", wdbg));
+  const td = ((!(wo1 === null)) ? xaAppendFast(td0, [wo1]) : ((!(adbg === null)) ? xaAppendFast(td0, [adbg]) : td0));
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
   const libPfx = (opts.get("lib-prefix") ?? null);
   const hdr = (opts.get("emit-header") ?? null);
@@ -3070,7 +3082,7 @@ function xaCompileAirObjCli() {
   );
   const nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td);
   xaCompileAirObjOptsIrFpc(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (opts.get("fp-contract") ?? null));
-  if (al_truthy(xaTgtCoffP(td0))) {
+  if ((al_truthy(xaTgtCoffP(td0)) || al_truthy(xaTgtWasmP(td0)))) {
     return 0n;
   } else {
     return xaDwarfObjCliPost(opts, outObj);

@@ -2446,7 +2446,7 @@ template <typename A = AlVal>
   (void)(al_print("  --no-shake                Disable dead-code elimination"));
   (void)(al_print("  -O1, --O1                 Default fast optimization tier (~45 ms cold compile)"));
   (void)(al_print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)"));
-  (void)(al_print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux & Apple Mach-O objects); docs/DEBUG-INFO.md"));
+  (void)(al_print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md"));
   (void)(al_print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)"));
   (void)(al_print("  --profile                 Compile instrumented ELF64 and pass --profile on run"));
   (void)(al_print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run"));
