@@ -519,3 +519,74 @@ theorem p11_anmf_rect_in_canvas_bounds (x y fw fh cw ch dx dy : Int)
     x + fw ≤ cw ∧ y + fh ≤ ch ∧
     (0 ≤ dx → dx < fw → 0 ≤ dy → dy < fh →
       0 ≤ ((y + dy) * cw + (x + dx)) * 4 ∧ ((y + dy) * cw + (x + dx)) * 4 + 3 < cw * ch * 4)
+
+def jpegActiveBlks (w h hi vi mh mv : Int) : Int :=
+  (((w * hi + mh - 1) / mh + 7) / 8) * (((h * vi + mv - 1) / mv + 7) / 8)
+
+def jpegCompWordsSpec (idx ncomp hi vi mcols mrows : Int) (prog : Bool) : Int :=
+  if idx < ncomp then
+    let nblks := (mcols * hi) * (mrows * vi)
+    (if prog then 32 * nblks else 16 * nblks) + 4
+  else 0
+
+theorem p12_jpeg_mcu_bounds_ok_sound (w h ncomp h1 v1 h2 v2 h3 v3 h4 v4 max_bytes : Int) (prog : Bool)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976)
+    (hn0 : -1152921504606846976 ≤ ncomp) (hn1 : ncomp < 1152921504606846976)
+    (hh10 : -1152921504606846976 ≤ h1) (hh11 : h1 < 1152921504606846976)
+    (hv10 : -1152921504606846976 ≤ v1) (hv11 : v1 < 1152921504606846976)
+    (hh20 : -1152921504606846976 ≤ h2) (hh21 : h2 < 1152921504606846976)
+    (hv20 : -1152921504606846976 ≤ v2) (hv21 : v2 < 1152921504606846976)
+    (hh30 : -1152921504606846976 ≤ h3) (hh31 : h3 < 1152921504606846976)
+    (hv30 : -1152921504606846976 ≤ v3) (hv31 : v3 < 1152921504606846976)
+    (hh40 : -1152921504606846976 ≤ h4) (hh41 : h4 < 1152921504606846976)
+    (hv40 : -1152921504606846976 ≤ v4) (hv41 : v4 < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ max_bytes) (hmb1 : max_bytes < 1152921504606846976) :
+    media_geom_jpeg_mcu_bounds_ok_typed w h ncomp h1 v1 h2 v2 h3 v3 h4 v4 prog max_bytes = true →
+    let mh := max (max h1 h2) (max h3 h4)
+    let mv := max (max v1 v2) (max v3 v4)
+    let mcols := (w + 8 * mh - 1) / (8 * mh)
+    let mrows := (h + 8 * mv - 1) / (8 * mv)
+    let w1 := jpegCompWordsSpec 0 ncomp h1 v1 mcols mrows prog
+    let w2 := jpegCompWordsSpec 1 ncomp h2 v2 mcols mrows prog
+    let w3 := jpegCompWordsSpec 2 ncomp h3 v3 mcols mrows prog
+    let w4 := jpegCompWordsSpec 3 ncomp h4 v4 mcols mrows prog
+    1 ≤ w ∧ w ≤ 65535 ∧ 1 ≤ h ∧ h ≤ 65535 ∧ 1 ≤ ncomp ∧ ncomp ≤ 4 ∧ 1 ≤ max_bytes ∧
+    1 ≤ mh ∧ mh ≤ 4 ∧ 1 ≤ mv ∧ mv ≤ 4 ∧
+    (1 ≤ jpegActiveBlks w h h1 v1 mh mv ∧ jpegActiveBlks w h h1 v1 mh mv ≤ (mcols * h1) * (mrows * v1)) ∧
+    (2 ≤ ncomp → 1 ≤ jpegActiveBlks w h h2 v2 mh mv ∧ jpegActiveBlks w h h2 v2 mh mv ≤ (mcols * h2) * (mrows * v2)) ∧
+    (3 ≤ ncomp → 1 ≤ jpegActiveBlks w h h3 v3 mh mv ∧ jpegActiveBlks w h h3 v3 mh mv ≤ (mcols * h3) * (mrows * v3)) ∧
+    (4 ≤ ncomp → 1 ≤ jpegActiveBlks w h h4 v4 mh mv ∧ jpegActiveBlks w h h4 v4 mh mv ≤ (mcols * h4) * (mrows * v4)) ∧
+    w1 ≤ 134217724 ∧ w2 ≤ 134217724 ∧ w3 ≤ 134217724 ∧ w4 ≤ 134217724 ∧
+    (if prog then w * h * ncomp else 0) + 4 * (w1 + w2 + w3 + w4) ≤ max_bytes
+
+theorem p12_jpeg_mcu_tight_1x1_reject :
+    media_geom_jpeg_mcu_bounds_ok_typed 1 1 1 1 1 0 0 0 0 0 0 false 64 = false ∧
+    media_geom_jpeg_mcu_bounds_ok_typed 1 1 1 1 1 0 0 0 0 0 0 false 80 = true ∧
+    media_geom_jpeg_mcu_bounds_ok_typed 16 16 1 4 4 0 0 0 0 0 0 false 4096 = true
+
+theorem p13_jpeg_scan_spec_ok_iff (prog : Bool) (ns ss se ah al blk_sum : Int)
+    (hns0 : -1152921504606846976 ≤ ns) (hns1 : ns < 1152921504606846976)
+    (hss0 : -1152921504606846976 ≤ ss) (hss1 : ss < 1152921504606846976)
+    (hse0 : -1152921504606846976 ≤ se) (hse1 : se < 1152921504606846976)
+    (hah0 : -1152921504606846976 ≤ ah) (hah1 : ah < 1152921504606846976)
+    (hal0 : -1152921504606846976 ≤ al) (hal1 : al < 1152921504606846976)
+    (hbs0 : -1152921504606846976 ≤ blk_sum) (hbs1 : blk_sum < 1152921504606846976) :
+    media_geom_jpeg_scan_spec_ok_typed prog ns ss se ah al blk_sum = true ↔
+      (1 ≤ ns ∧ ns ≤ 4 ∧ (ns = 1 ∨ (1 ≤ blk_sum ∧ blk_sum ≤ 10)) ∧
+       (if prog then
+          0 ≤ ss ∧ ss ≤ se ∧ se ≤ 63 ∧ 0 ≤ ah ∧ ah ≤ 13 ∧ 0 ≤ al ∧ al ≤ 13 ∧
+          (ah = 0 ∨ ah = al + 1) ∧ ((ss = 0 ∧ se = 0) ∨ (1 ≤ ss ∧ ns = 1))
+        else
+          ss = 0 ∧ se = 63 ∧ ah = 0 ∧ al = 0))
+
+theorem p13_jpeg_ac_step_ok_bounds (k r se : Int) (is_zrl : Bool)
+    (hk0 : -1152921504606846976 ≤ k) (hk1 : k < 1152921504606846976)
+    (hr0 : -1152921504606846976 ≤ r) (hr1 : r < 1152921504606846976)
+    (hse0 : -1152921504606846976 ≤ se) (hse1 : se < 1152921504606846976) :
+    (media_geom_jpeg_ac_step_ok_typed k r se is_zrl = true ↔
+      (1 ≤ k ∧ k ≤ se ∧ se ≤ 63 ∧
+       (if is_zrl then r = 16 ∧ k + 16 ≤ se + 1 else 0 ≤ r ∧ r ≤ 15 ∧ k + r ≤ se))) ∧
+    (media_geom_jpeg_ac_step_ok_typed k r se false = true → 1 ≤ k + r ∧ k + r ≤ 63) ∧
+    media_geom_jpeg_ac_step_ok_typed 48 16 63 true = true ∧
+    media_geom_jpeg_ac_step_ok_typed 49 16 63 true = false

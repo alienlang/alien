@@ -26,6 +26,7 @@
   (list (list "tests/media/golden_test.aln" "MEDIA_GOLDEN_OK")
         (list "tests/media/png_mutants_test.aln" "MEDIA_PNG_MUTANTS_OK")
         (list "tests/media/vp8l_mutants_test.aln" "MEDIA_VP8L_MUTANTS_OK")
+        (list "tests/media/jpeg_mutants_test.aln" "MEDIA_JPEG_MUTANTS_OK")
         (list "tests/media/w5_camera_test.aln" "MEDIA_W5_CAMERA_OK")
         (list "tests/media/w5_admission_test.aln" "MEDIA_W5_ADMISSION_OK")
         (list "tests/media/webp_vp8_test.aln" "MEDIA_WEBP_VP8_OK")
@@ -157,6 +158,18 @@
         ((and (string-eq-at (car ls) 0 (cat kind " ")) (fx>= (string-find (car ls) x 0) 0)) (rows-with (cdr ls) kind x (fx+ n 1)))
         (t (rows-with (cdr ls) kind x n))))
 
+;; "" when a JPEG mutant record's values are consistent (n for the tier, seed, ok + err = n, both > 0, and 64-hex digests).
+(def- jpeg-mutant-bad ((rec str) (seed str) (n i64)) -> str
+  (let ((ok (field rec "ok")) (er (field rec "err")))
+    (cond ((not (equal (field rec "n") (str n))) (cat "n is not " (str n)))
+          ((not (equal (field rec "seed") seed)) (cat "seed is not " seed))
+          ((not (and (uint? ok) (uint? er) (fx> (uval ok 0 0) 0) (fx> (uval er 0 0) 0)
+                     (fx= (fx+ (uval ok 0 0) (uval er 0 0)) n))) "ok + err differs from n or is degenerate")
+          ((not (hex64? (field rec "transcript"))) "malformed transcript")
+          ((not (hex64? (field rec "set"))) "malformed mutant-set digest")
+          ((not (hex64? (field rec "outcomes"))) "malformed mutant-outcome digest")
+          (t ""))))
+
 ;; "" when rec is exactly the marker followed by its schema's fields with valid values for this tier, else a reason.
 ;; golden is the golden manifest text (expected row counts).
 (def- schema-bad ((rec str) (marker str) (full bool) (golden str)) -> str
@@ -188,6 +201,10 @@
                 (equal (field rec "fault_tests") "14") (uint? (field rec "telemetry")) (fx> (uval (field rec "telemetry") 0 0) 0))
          ""
          "malformed oracle record"))
+      ((equal marker "MEDIA_JPEG_MUTANTS_OK")
+       (if (not (keys-exact? (cdr ws) (list "n" "seed" "ok" "err" "transcript" "set" "outcomes")))
+         "fields are not exactly n= seed= ok= err= transcript= set= outcomes="
+         (jpeg-mutant-bad rec "20261210" (if full 100000 2000))))
       ((not (keys-exact? (cdr ws) (list "n" "seed" "ok" "err" "huffman" "transcript" "set" "outcomes")))
        "fields are not exactly n= seed= ok= err= huffman= transcript= set= outcomes=")
       ((equal marker "MEDIA_PNG_MUTANTS_OK") (mutant-bad rec "20261208" (if full 100000 2000) (rows-with gl "png" " deflate=" 0)))
@@ -367,10 +384,10 @@
 (def- run-one-suite ((alien str) (tmp str) (file str) (marker str) (full bool)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((_ (sh/mkdir-p tmp))
          (start (sys-time-ns))
-         (budgeted (and (not full) (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK"))))
+         (budgeted (and (not full) (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK" "MEDIA_JPEG_MUTANTS_OK"))))
          (deadline (if budgeted (fx+ start (fx* (uval (presubmit-s) 0 0) 1000000000)) 0))
          (is-mut (member marker (list "MEDIA_PNG_MUTANTS_OK" "MEDIA_VP8L_MUTANTS_OK")))
-         (has-full (or is-mut (equal marker "MEDIA_WEBP_VP8_OK")))
+         (has-full (or is-mut (member marker (list "MEDIA_WEBP_VP8_OK" "MEDIA_JPEG_MUTANTS_OK"))))
          (entry (if (and full has-full) "main-full" "main"))
          (results (mode-results alien tmp file marker entry (modes full) full deadline nil))
          (qemu (sh/find-qemu-aarch64))
@@ -781,7 +798,7 @@
            (st (sh/exec-cmd (list (alien-run) "--lib-dir" "lib" "bench/verify/media/check-media-extraction.aln" "--self-test") ""))
            (st-rec (terminal-record (at st 1))))
       (cond
-        ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=40")))
+        ((not (and (= (at r 0) 0) (equal rec "MEDIA_EXTRACTION_OK theorems=47")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --check") (show (at r 1) (at r 2)) (list 1 0)))
         ((not (and (= (at st 0) 0) (equal st-rec "MEDIA_EXTRACTION_SELFTEST_OK cases=25")))
          (progn (print "[FAIL] bench/verify/media/check-media-extraction.aln --self-test") (show (at st 1) (at st 2)) (list 1 0)))
