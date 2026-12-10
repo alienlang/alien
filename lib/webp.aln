@@ -3,6 +3,9 @@
 (module webp
   (export WebpProbe webpprobe-width webpprobe-height webpprobe-has-alpha webpprobe-has-anim webpprobe-format
           webp-probe
+          RiffLayout rifflayout-p rifflayout-fmt rifflayout-cw rifflayout-ch rifflayout-has-alpha
+          rifflayout-has-anim rifflayout-exif-start rifflayout-exif-end
+          webp-parse-riff-layout webp-decode-with-layout
           WebpDecodeOpts webpdecodeopts-limits webpdecodeopts-fancy-upsample
           webp-decode-opts-make webp-decode webp-decode-opts webp-decode-ex webp-decode-yuv
           WebpAnimLimits webpanimlimits-codec webpanimlimits-max-frames webpanimlimits-max-decoded-pixels
@@ -47,6 +50,7 @@
     (fmt sym) (cw i64) (ch i64) (has-alpha bool) (has-anim bool)
     (img-kind sym) (img-start i64) (img-end i64)
     (alph-start i64) (alph-end i64)
+    (exif-start i64) (exif-end i64)
     (bg-color i64) (loop-count i64)
     (anmf-spans (list (pair i64 i64)))
     (hdr-work i64)
@@ -120,7 +124,8 @@
                    (f-iccp bool) (f-alpha bool) (f-exif bool) (f-xmp bool) (f-anim bool)
                    (seen-iccp bool) (seen-exif bool) (seen-xmp bool) (seen-anim bool)
                    (bg i64) (loops i64) (ikind sym) (is0 i64) (ie0 i64)
-                   (as0 i64) (ae0 i64) (pending-alph bool) (anmfs (list (pair i64 i64))) (work i64))
+                   (as0 i64) (ae0 i64) (es0 i64) (ee0 i64) (pending-alph bool)
+                   (anmfs (list (pair i64 i64))) (work i64))
                    -> (res/Result RiffLayout str)
     (cond
       ((fx= i n)
@@ -133,10 +138,10 @@
           (cond
             ((not seen-anim) (res/Err "webp: missing ANIM chunk"))
             ((null anmfs) (res/Err "webp: animation has no ANMF frames"))
-            (t (res/Ok (make-rifflayout 'vp8x cw ch f-alpha t 'none 0 0 0 0 bg loops (reverse anmfs) work left)))))
+            (t (res/Ok (make-rifflayout 'vp8x cw ch f-alpha t 'none 0 0 0 0 es0 ee0 bg loops (reverse anmfs) work left)))))
          ((eq ikind 'none) (res/Err "webp: VP8X missing image payload"))
          ((and (fx> as0 0) (not (eq ikind 'vp8))) (res/Err "webp: ALPH must immediately precede VP8"))
-         (t (res/Ok (make-rifflayout 'vp8x cw ch f-alpha nil ikind is0 ie0 as0 ae0 0 0 nil work left)))))
+         (t (res/Ok (make-rifflayout 'vp8x cw ch f-alpha nil ikind is0 ie0 as0 ae0 es0 ee0 0 0 nil work left)))))
       ((or (fx<= left 0) (fx> (fx+ i 8) n)) (res/Err "webp: truncated or oversized RIFF chunk list"))
       (t
        (let* ((sz (c/u32le s (fx+ i 4)))
@@ -152,17 +157,17 @@
             (if (or (not f-iccp) seen-iccp seen-anim (not (eq ikind 'none)) (fx> as0 0) (not (null anmfs)))
               (res/Err "webp: invalid ICCP chunk placement or flag")
               (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                         t seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 nil anmfs w1)))
+                         t seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 es0 ee0 nil anmfs w1)))
            ((string-eq-at s i "EXIF")
             (if (or (not f-exif) seen-exif)
               (res/Err "webp: invalid EXIF chunk or flag")
               (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                         seen-iccp t seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 nil anmfs w1)))
+                         seen-iccp t seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 data stop nil anmfs w1)))
            ((string-eq-at s i "XMP ")
             (if (or (not f-xmp) seen-xmp)
               (res/Err "webp: invalid XMP chunk or flag")
               (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                         seen-iccp seen-exif t seen-anim bg loops ikind is0 ie0 as0 ae0 nil anmfs w1)))
+                         seen-iccp seen-exif t seen-anim bg loops ikind is0 ie0 as0 ae0 es0 ee0 nil anmfs w1)))
            ((string-eq-at s i "ANIM")
             (if (or (not f-anim) seen-anim (not (null anmfs)) (not (fx= sz 6)))
               (res/Err "webp: invalid ANIM chunk")
@@ -172,7 +177,7 @@
                                            (fxshl (byte s (fx+ data 3)) 24)))))
                     (lp1 (c/u16le s (fx+ data 4))))
                 (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                           seen-iccp seen-exif seen-xmp t bg1 lp1 ikind is0 ie0 as0 ae0 nil anmfs w1))))
+                           seen-iccp seen-exif seen-xmp t bg1 lp1 ikind is0 ie0 as0 ae0 es0 ee0 nil anmfs w1))))
            ((string-eq-at s i "ANMF")
             (cond
               ((or (not f-anim) (not seen-anim) (fx< sz 16))
@@ -180,26 +185,26 @@
               ((and (fx>= max-frames 0) (fx>= anmf-cnt max-frames))
                (res/Err "webp: animation frame limit exceeded"))
               (t (walk-vp8x s n nxt (fx- left 1) max-frames (fx+ anmf-cnt 1) cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                            seen-iccp seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 nil
+                            seen-iccp seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 es0 ee0 nil
                             (cons (cons data stop) anmfs) w1))))
            ((string-eq-at s i "ALPH")
             (if (or f-anim (not f-alpha) (fx> as0 0) (not (eq ikind 'none)) (fx< sz 1))
               (res/Err "webp: invalid ALPH chunk placement or flag")
               (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                         seen-iccp seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 data stop t anmfs w1)))
+                         seen-iccp seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 data stop es0 ee0 t anmfs w1)))
            ((string-eq-at s i "VP8 ")
             (if (or f-anim (not (eq ikind 'none)) (fx< sz 10))
               (res/Err "webp: invalid VP8 chunk in VP8X")
               (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                         seen-iccp seen-exif seen-xmp seen-anim bg loops 'vp8 data stop as0 ae0 nil anmfs w1)))
+                         seen-iccp seen-exif seen-xmp seen-anim bg loops 'vp8 data stop as0 ae0 es0 ee0 nil anmfs w1)))
            ((string-eq-at s i "VP8L")
             (if (or f-anim (not (eq ikind 'none)) (fx> as0 0) (fx< sz 5))
               (res/Err "webp: invalid VP8L chunk in VP8X")
               (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                         seen-iccp seen-exif seen-xmp seen-anim bg loops 'vp8l data stop as0 ae0 nil anmfs w1)))
+                         seen-iccp seen-exif seen-xmp seen-anim bg loops 'vp8l data stop as0 ae0 es0 ee0 nil anmfs w1)))
            ((string-eq-at s i "VP8X") (res/Err "webp: duplicate VP8X chunk"))
            (t (walk-vp8x s n nxt (fx- left 1) max-frames anmf-cnt cw ch f-iccp f-alpha f-exif f-xmp f-anim
-                         seen-iccp seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 nil anmfs w1)))))))
+                         seen-iccp seen-exif seen-xmp seen-anim bg loops ikind is0 ie0 as0 ae0 es0 ee0 nil anmfs w1)))))))
 
   ;; Parses the outer RIFF header and validates simple (VP8 / VP8L) or extended (VP8X) layout.
   (def- parse-riff ((s str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result RiffLayout str)
@@ -221,7 +226,7 @@
                (match (check-vp8-header s data stop 0 0 lim)
                  ((res/Err e) (res/Err e))
                  ((res/Ok wh)
-                  (res/Ok (make-rifflayout 'vp8 (car wh) (cdr wh) nil nil 'vp8 data stop 0 0 0 0 nil 16 rem0))))))
+                  (res/Ok (make-rifflayout 'vp8 (car wh) (cdr wh) nil nil 'vp8 data stop 0 0 0 0 0 0 nil 16 rem0))))))
             ((string-eq-at s 12 "VP8L")
              (cond
                ((not (fx= nxt n)) (res/Err "webp: trailing data after simple VP8L chunk"))
@@ -232,7 +237,7 @@
                          (ha (not (fx= (fxand (fxshr hd 28) 1) 0))))
                     (if (or (not (fx= (fxshr hd 29) 0)) (fx< (c/raster-bytes w h lim) 0))
                       (res/Err "webp: invalid VP8L header or dimensions exceed limits")
-                      (res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 nil 16 rem0)))))))
+                      (res/Ok (make-rifflayout 'vp8l w h ha nil 'vp8l data stop 0 0 0 0 0 0 nil 16 rem0)))))))
             ((string-eq-at s 12 "VP8X")
              (if (not (fx= sz 10))
                (res/Err "webp: invalid VP8X chunk size")
@@ -247,8 +252,12 @@
                                  (not (fx= (fxand fl 32) 0)) (not (fx= (fxand fl 16) 0))
                                  (not (fx= (fxand fl 8) 0)) (not (fx= (fxand fl 4) 0))
                                  (not (fx= (fxand fl 2) 0))
-                                 nil nil nil nil 0 0 'none 0 0 0 0 nil nil 16))))))
+                                 nil nil nil nil 0 0 'none 0 0 0 0 0 0 nil nil 16))))))
             (t (res/Err "webp: unrecognized first WebP chunk")))))))
+
+  ;; Parses and validates the outer WebP RIFF/VP8X layout once for shared EXIF probing and frame decoding.
+  (def webp-parse-riff-layout ((data str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result RiffLayout str)
+    (parse-riff data lim max-frames))
 
   ;; Probes WebP container headers and limits without allocating pixel buffers.
   (def webp-probe ((s str) (lim c/CodecLimits)) -> (res/Result WebpProbe str)
@@ -718,48 +727,52 @@
   ;; Public entry points (Section 6.1)
   ;; ---------------------------------------------------------------------------
 
+  ;; Decodes a single-frame or animated WebP (frame 0 on animated) reusing an already parsed RiffLayout.
+  (def webp-decode-with-layout ((s str) (ly RiffLayout) (opts WebpDecodeOpts)) -> (res/Result img/Image str)
+    (let ((lim (webpdecodeopts-limits opts))
+          (fancy (webpdecodeopts-fancy-upsample opts))
+          (cw (rifflayout-cw ly))
+          (ch (rifflayout-ch ly)))
+      (cond
+        ((rifflayout-has-anim ly)
+         (let* ((alim (webp-anim-limits lim 1 (fx* cw ch) (fx* cw ch) (fxshl (fx* cw ch) 2) 1073741824))
+                (cbytes (fxshl (fx* cw ch) 2))
+                ((empty (list WebpFrame)) nil))
+           (match (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 1
+                                       (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (match (anim-loop s ly (rifflayout-anmf-spans ly) alim fancy 1 0 0 0
+                                (fx- 1073741824 (rifflayout-hdr-work ly)) (rifflayout-rem-blocks ly)
+                                (u8-vec-make cbytes 0) 0 0 0 0 0 nil empty
+                                (lambda ((acc (list WebpFrame)) (fr WebpFrame)) (cons fr acc)))
+                ((res/Err e) (res/Err e))
+                ((res/Ok p)
+                 (if (null (car p))
+                   (res/Err "webp: animation has no ANMF frames")
+                   (res/Ok (webpframe-image (car (car p)))))))))))
+        ((eq (rifflayout-img-kind ly) 'vp8)
+         (match (decode-vp8-rgba s (rifflayout-img-start ly) (rifflayout-img-end ly)
+                                 (rifflayout-alph-start ly) (rifflayout-alph-end ly)
+                                 (if (eq (rifflayout-fmt ly) 'vp8x) cw 0)
+                                 (if (eq (rifflayout-fmt ly) 'vp8x) ch 0)
+                                 lim fancy 8388608 68719476736)
+           ((res/Err e) (res/Err e))
+           ((res/Ok r) (img/image-make cw ch 4 8 (car (car r))))))
+        (t
+         (match (decode-vp8l-rgba s (rifflayout-img-start ly) (rifflayout-img-end ly)
+                                  (if (eq (rifflayout-fmt ly) 'vp8x) cw 0)
+                                  (if (eq (rifflayout-fmt ly) 'vp8x) ch 0)
+                                  (eq (rifflayout-fmt ly) 'vp8x) (rifflayout-has-alpha ly)
+                                  lim 8388608 68719476736)
+           ((res/Err e) (res/Err e))
+           ((res/Ok r) (img/image-make cw ch 4 8 (car (car r)))))))))
+
   ;; Decodes a single-frame or animated WebP (frame 0 on animated) with full WebpDecodeOpts.
   (def webp-decode-ex ((s str) (opts WebpDecodeOpts)) -> (res/Result img/Image str)
-    (let ((lim (webpdecodeopts-limits opts))
-          (fancy (webpdecodeopts-fancy-upsample opts)))
-      (match (parse-riff s lim -1)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ly)
-         (let ((cw (rifflayout-cw ly)) (ch (rifflayout-ch ly)))
-           (cond
-             ((rifflayout-has-anim ly)
-              (let* ((alim (webp-anim-limits lim 1 (fx* cw ch) (fx* cw ch) (fxshl (fx* cw ch) 2) 1073741824))
-                     (cbytes (fxshl (fx* cw ch) 2))
-                     ((empty (list WebpFrame)) nil))
-                (match (precheck-anim-spans s cw ch (rifflayout-anmf-spans ly) alim 1
-                                            (rifflayout-rem-blocks ly) 0 0 0 (rifflayout-hdr-work ly))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok _)
-                   (match (anim-loop s ly (rifflayout-anmf-spans ly) alim fancy 1 0 0 0
-                                     (fx- 1073741824 (rifflayout-hdr-work ly)) (rifflayout-rem-blocks ly)
-                                     (u8-vec-make cbytes 0) 0 0 0 0 0 nil empty
-                                     (lambda ((acc (list WebpFrame)) (fr WebpFrame)) (cons fr acc)))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok p)
-                      (if (null (car p))
-                        (res/Err "webp: animation has no ANMF frames")
-                        (res/Ok (webpframe-image (car (car p)))))))))))
-             ((eq (rifflayout-img-kind ly) 'vp8)
-              (match (decode-vp8-rgba s (rifflayout-img-start ly) (rifflayout-img-end ly)
-                                      (rifflayout-alph-start ly) (rifflayout-alph-end ly)
-                                      (if (eq (rifflayout-fmt ly) 'vp8x) cw 0)
-                                      (if (eq (rifflayout-fmt ly) 'vp8x) ch 0)
-                                      lim fancy 8388608 68719476736)
-                ((res/Err e) (res/Err e))
-                ((res/Ok r) (img/image-make cw ch 4 8 (car (car r))))))
-             (t
-              (match (decode-vp8l-rgba s (rifflayout-img-start ly) (rifflayout-img-end ly)
-                                       (if (eq (rifflayout-fmt ly) 'vp8x) cw 0)
-                                       (if (eq (rifflayout-fmt ly) 'vp8x) ch 0)
-                                       (eq (rifflayout-fmt ly) 'vp8x) (rifflayout-has-alpha ly)
-                                       lim 8388608 68719476736)
-                ((res/Err e) (res/Err e))
-                ((res/Ok r) (img/image-make cw ch 4 8 (car (car r))))))))))))
+    (match (parse-riff s (webpdecodeopts-limits opts) -1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ly) (webp-decode-with-layout s ly opts))))
 
   ;; Decodes static or animated WebP (frame 0) with caller CodecLimits and fancy upsampling.
   (def webp-decode-opts ((s str) (lim c/CodecLimits)) -> (res/Result img/Image str)
