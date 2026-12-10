@@ -16,9 +16,12 @@
 //      and Pinned-Digest AudioWorklet Speaker Chime.
 
 import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from './desktop_worklet.mjs';
+import { buildAppCompactFrame, buildBrowserSubFrame, encodeSyntheticSnapshotPng, workerRpc } from './desktop_worker.mjs';
 
 const TE = new TextEncoder();
 const TD = new TextDecoder();
+const TD_STRICT = new TextDecoder('utf-8', { fatal: true });
+const HEX64_RE = /^[0-9a-f]{64}$/;
 const MAX_EVENT_RING = 256;
 const MOUSE_BIT_TO_DOM_BUTTON = [0, 2, 1, 3, 4];
 const VALID_FRAME_CLASSES = new Set(['ordinary', 'lock', 'neutral', 'emergency', 'teardown']);
@@ -63,33 +66,6 @@ export function qualifyView(view) {
 async function sha256HexBrowser(bytes) {
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function workerRpc(worker, msg, transfers, matchFn, timeoutMs = 4000) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (res) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      worker.removeEventListener('message', onMsg);
-      worker.removeEventListener('error', onErr);
-      worker.removeEventListener('messageerror', onErr);
-      resolve(res);
-    };
-    const onMsg = (ev) => { if (ev.data && matchFn(ev.data)) finish(ev.data); };
-    const onErr = (ev) => finish({ type: 'worker_error', code: 'ERR_TRAP', detail: String(ev?.message || 'worker error') });
-    const timer = setTimeout(() => finish({ type: 'worker_timeout', code: 'ERR_TIMEOUT', detail: `timeout ${timeoutMs}ms` }), timeoutMs);
-    worker.addEventListener('message', onMsg);
-    worker.addEventListener('error', onErr);
-    worker.addEventListener('messageerror', onErr);
-    try {
-      if (transfers && transfers.length) worker.postMessage(msg, transfers);
-      else worker.postMessage(msg);
-    } catch (err) {
-      finish({ type: 'worker_error', code: 'ERR_TRAP', detail: String(err?.message || err) });
-    }
-  });
 }
 
 // OPFS persistence adapter for AlienFiles with graceful in-memory fallback and strict framed_ro fencing.
@@ -180,52 +156,27 @@ export class WasmDesktopKernel {
   }
 
   boot(bootId, opts = {}) {
-    if (typeof globalThis.crypto?.getRandomValues !== 'function') {
-      throw new Error('ERR_STATE: crypto.getRandomValues is required for boot host_nonce');
-    }
+    if (typeof globalThis.crypto?.getRandomValues !== 'function') throw new Error('ERR_STATE: crypto.getRandomValues is required for boot host_nonce');
     const nonceBytes = new Uint8Array(32);
     globalThis.crypto.getRandomValues(nonceBytes);
     const hostNonce = [...nonceBytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-    const manifestObj = {
-      w: isSafeInt(opts.w) ? opts.w : 512,
-      h: isSafeInt(opts.h) ? opts.h : 300,
-      now_ms: isSafeInt(opts.now_ms) ? opts.now_ms : 1000,
-      framed_ro: Boolean(opts.framed_ro),
-      host_nonce: hostNonce,
-    };
+    const manifestObj = { w: isSafeInt(opts.w) ? opts.w : 512, h: isSafeInt(opts.h) ? opts.h : 300, now_ms: isSafeInt(opts.now_ms) ? opts.now_ms : 1000, framed_ro: Boolean(opts.framed_ro), host_nonce: hostNonce };
     if (this.#hostToken && opts.omitHostToken !== true) manifestObj.host_token = this.#hostToken;
-    const man = TE.encode(JSON.stringify(manifestObj));
-    const mp = this._allocBytes(man);
+    const man = TE.encode(JSON.stringify(manifestObj)), mp = this._allocBytes(man);
     try {
       const out = this._readBytes((p, c) => this.e.os_k_boot(BigInt(bootId), opts.framed_ro ? 1n : 0n, mp, BigInt(man.length), p, BigInt(c)));
       const parsed = JSON.parse(TD.decode(out));
-      if (typeof parsed.host_token === 'string') {
-        this.#hostToken = parsed.host_token;
-        this.#nextHostReqId = 1;
-        delete parsed.host_token;
-      }
+      if (typeof parsed.host_token === 'string') { this.#hostToken = parsed.host_token; this.#nextHostReqId = 1; delete parsed.host_token; }
       if (parsed && parsed.ok && isSafeInt(manifestObj.now_ms)) this._lastNowMs = Math.max(this._lastNowMs, manifestObj.now_ms);
       return parsed;
-    } finally {
-      this.e.alien_wasm_free(mp);
-    }
+    } finally { this.e.alien_wasm_free(mp); }
   }
-
   execRawHandle(envelope) {
-    const raw = TE.encode(JSON.stringify(envelope));
-    const rp = this._allocBytes(raw);
+    const raw = TE.encode(JSON.stringify(envelope)), rp = this._allocBytes(raw);
     try { return Number(this.e.os_k_exec(rp, BigInt(raw.length))); } finally { this.e.alien_wasm_free(rp); }
   }
-
-  readHandleJson(handleId) {
-    return JSON.parse(TD.decode(this._readBytes((p, c) => this.e.os_k_read(BigInt(handleId), p, BigInt(c)))));
-  }
-
-  execJson(envelope) {
-    const rid = this.execRawHandle(envelope);
-    return rid <= 0 ? { ok: false, code: `ERR_WIRE_${rid}` } : this.readHandleJson(rid);
-  }
-
+  readHandleJson(handleId) { return JSON.parse(TD.decode(this._readBytes((p, c) => this.e.os_k_read(BigInt(handleId), p, BigInt(c))))); }
+  execJson(envelope) { const rid = this.execRawHandle(envelope); return rid <= 0 ? { ok: false, code: `ERR_WIRE_${rid}` } : this.readHandleJson(rid); }
   execHostCtrl(hostCtrl, nowMs) {
     const ctrl = nowMs !== undefined ? { ...hostCtrl, now_ms: nowMs } : hostCtrl;
     const r = this.execJson({ ep: 'host', host_token: this.#hostToken, host_ctrl: ctrl });
@@ -235,7 +186,6 @@ export class WasmDesktopKernel {
     }
     return r;
   }
-
   execHostOp(op, args = [], nowMs, reqId) {
     const rid = isSafeInt(reqId) && reqId > 0 ? reqId : this.#nextHostReqId++;
     const env = { ep: 'host', inc: 1, dom: 'host', gen: 1, req_id: rid, host_token: this.#hostToken, body: JSON.stringify({ op, args }) };
@@ -244,7 +194,6 @@ export class WasmDesktopKernel {
     if (r && r.status === 'OK' && isSafeInt(nowMs)) this._lastNowMs = Math.max(this._lastNowMs, nowMs);
     return r;
   }
-
   readFramebufferRgba(w, h) {
     if (!isSafeInt(w) || !isSafeInt(h) || w <= 0 || h <= 0) throw new Error('ERR_ARG: invalid framebuffer dimensions');
     const total = w * h * 4;
@@ -256,38 +205,26 @@ export class WasmDesktopKernel {
       const r = Number(this.e.os_k_read(BigInt(rid), p, BigInt(total)));
       if (r !== total) throw new Error(`ERR_STATE: truncated framebuffer slice (expected ${total}, got ${r})`);
       return new Uint8Array(this.e.memory.buffer, p, total).slice();
-    } finally {
-      this.e.alien_wasm_free(p);
-    }
+    } finally { this.e.alien_wasm_free(p); }
   }
 }
 
 // Authority-checked presentation & W1 single-settlement gate (Sol M1).
 export class PresentationGate {
   constructor() {
-    this.authorityGen = 1;
-    this.permittedClass = 'lock';
-    this.hwmSubByAuth = new Map();
-    this.requiredIndicators = new Set();
-    this.pendingDraws = new Map();
-    this.activeDrawId = 0;
-    this.nextDrawId = 1;
-    this.settledCount = new Map();
-    this.rejectedCount = 0;
-    this.writtenFrames = 0;
+    this.authorityGen = 1; this.permittedClass = 'lock'; this.hwmSubByAuth = new Map();
+    this.requiredIndicators = new Set(); this.pendingDraws = new Map();
+    this.activeDrawId = 0; this.nextDrawId = 1; this.settledCount = new Map();
+    this.rejectedCount = 0; this.writtenFrames = 0;
   }
-
   _recordSatisfies(rec, authGen, frameClass, reqSet) {
     return rec.authGen === authGen && rec.frameClass === frameClass && [...reqSet].every((ind) => rec.indicators.includes(ind));
   }
-
   installAuthority(authGen, frameClass, requiredIndicators = []) {
     if (!isSafeInt(authGen) || authGen < this.authorityGen) return false;
     if (!VALID_FRAME_CLASSES.has(frameClass) || !Array.isArray(requiredIndicators)) return false;
     const nextReq = new Set(requiredIndicators);
-    this.authorityGen = authGen;
-    this.permittedClass = frameClass;
-    this.requiredIndicators = nextReq;
+    this.authorityGen = authGen; this.permittedClass = frameClass; this.requiredIndicators = nextReq;
     for (const rec of this.pendingDraws.values()) {
       if (!rec.settled && !this._recordSatisfies(rec, authGen, frameClass, nextReq)) {
         rec.retiredByTakeover = true;
@@ -301,16 +238,11 @@ export class PresentationGate {
     }
     return true;
   }
-
-  setRequiredIndicators(requiredIndicators = []) {
-    return this.installAuthority(this.authorityGen, this.permittedClass, requiredIndicators);
-  }
-
+  setRequiredIndicators(requiredIndicators = []) { return this.installAuthority(this.authorityGen, this.permittedClass, requiredIndicators); }
   tryWriteCut(frame, viewSnap, putFn) {
     const drawId = this.nextDrawId++;
     const hwm = this.hwmSubByAuth.get(frame.authorityGen) || 0;
-    const indsOk = Array.isArray(frame.indicators);
-    const inds = indsOk ? frame.indicators.slice() : [];
+    const indsOk = Array.isArray(frame.indicators), inds = indsOk ? frame.indicators.slice() : [];
     const missingInd = !indsOk || [...this.requiredIndicators].some((ind) => !inds.includes(ind));
     const slotBusy = this.activeDrawId !== 0 && this.pendingDraws.has(this.activeDrawId) && !this.pendingDraws.get(this.activeDrawId).settled;
     const allowed = frame.authorityGen === this.authorityGen && frame.frameClass === this.permittedClass &&
@@ -321,14 +253,11 @@ export class PresentationGate {
       this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, frameClass: frame.frameClass, subId: frame.submissionId, indicators: inds, written: false, settled: false, retiredByTakeover: false, viewSnap });
       return { drawId, written: false, reason };
     }
-    putFn(frame);
-    this.hwmSubByAuth.set(frame.authorityGen, frame.submissionId);
-    this.writtenFrames++;
+    putFn(frame); this.hwmSubByAuth.set(frame.authorityGen, frame.submissionId); this.writtenFrames++;
     this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, frameClass: frame.frameClass, subId: frame.submissionId, indicators: inds, written: true, settled: false, retiredByTakeover: false, viewSnap });
     this.activeDrawId = drawId;
     return { drawId, written: true, reason: 'WRITTEN' };
   }
-
   settleDraw(drawId, kind, currentViewSnap) {
     const rec = this.pendingDraws.get(drawId);
     if (!rec || rec.settled) return { settledNow: false, qualified: false };
@@ -357,13 +286,7 @@ export class PresentationGate {
 
 // Falsifiable W6 Decoder Pool Controller (Section 11.3 W6).
 export class DecoderPoolController {
-  constructor(maxRetiring = 2) {
-    this.maxRetiring = maxRetiring;
-    this.retiringSlots = 0;
-    this.activeJobId = 0;
-    this.completedCount = 0;
-    this.abortedCount = 0;
-  }
+  constructor(maxRetiring = 2) { this.maxRetiring = maxRetiring; this.retiringSlots = 0; this.activeJobId = 0; this.completedCount = 0; this.abortedCount = 0; }
   canAdmit() { return this.activeJobId === 0 && this.retiringSlots < this.maxRetiring; }
   startJob(jobId) { if (!this.canAdmit()) return false; this.activeJobId = jobId; return true; }
   completeJob(jobId) { if (this.activeJobId !== jobId) return false; this.activeJobId = 0; this.completedCount++; return true; }
@@ -374,67 +297,44 @@ export class DecoderPoolController {
 // Section 10.1 item 1 input normalizer with canvas-local device-pixel mapping, isTrusted filter, SAK chords & 256 ring.
 export class InputNormalizer {
   constructor() {
-    this.viewEpoch = 1;
-    this.lastViewSig = '';
-    this.lastButtons = 0;
-    this.heldKeys = new Set();
-    this.activeContacts = new Set();
-    this.composing = false;
-    this.droppedUntrusted = 0;
-    this.events = [];
+    this.viewEpoch = 1; this.lastViewSig = ''; this.lastButtons = 0;
+    this.heldKeys = new Set(); this.activeContacts = new Set();
+    this.composing = false; this.droppedUntrusted = 0; this.events = [];
   }
-
-  _pushEvent(rec) {
-    this.events.push(rec);
-    if (this.events.length > MAX_EVENT_RING) this.events.splice(0, this.events.length - MAX_EVENT_RING);
-  }
-
+  _pushEvent(rec) { this.events.push(rec); if (this.events.length > MAX_EVENT_RING) this.events.splice(0, this.events.length - MAX_EVENT_RING); }
   measureView(view) {
-    const bw = view.backingW !== undefined ? view.backingW : view.w;
-    const bh = view.backingH !== undefined ? view.backingH : view.h;
-    const cw = view.cssW !== undefined ? view.cssW : bw;
-    const ch = view.cssH !== undefined ? view.cssH : bh;
+    const bw = view.backingW !== undefined ? view.backingW : view.w, bh = view.backingH !== undefined ? view.backingH : view.h;
+    const cw = view.cssW !== undefined ? view.cssW : bw, ch = view.cssH !== undefined ? view.cssH : bh;
     const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${cw}x${ch}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.opener ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}`;
     if (this.lastViewSig && sig !== this.lastViewSig) this.viewEpoch++;
     this.lastViewSig = sig;
     return { viewEpoch: this.viewEpoch, sig, qualified: qualifyView(view) };
   }
-
   onPointerEvent(ev, view, allowTestInject = false) {
     if (!allowTestInject && ev.isTrusted !== true) { this.droppedUntrusted++; return []; }
-    const vm = this.measureView(view);
-    const out = [];
+    const vm = this.measureView(view), out = [];
     const t = typeof ev.timeStamp === 'number' && Number.isFinite(ev.timeStamp) ? ev.timeStamp : 0;
-    const ptype = ev.pointerType || 'mouse';
-    const pid = isSafeInt(ev.pointerId) ? ev.pointerId : 1;
+    const ptype = ev.pointerType || 'mouse', pid = isSafeInt(ev.pointerId) ? ev.pointerId : 1;
     const dpr = typeof view.dpr === 'number' && Number.isFinite(view.dpr) && view.dpr > 0 ? view.dpr : 1;
     const ox = typeof view.ox === 'number' && Number.isFinite(view.ox) ? view.ox : 0;
     const oy = typeof view.oy === 'number' && Number.isFinite(view.oy) ? view.oy : 0;
     const rawX = typeof ev.clientX === 'number' && Number.isFinite(ev.clientX) ? ev.clientX : 0;
     const rawY = typeof ev.clientY === 'number' && Number.isFinite(ev.clientY) ? ev.clientY : 0;
-    const localX = Math.floor((rawX - ox) * dpr);
-    const localY = Math.floor((rawY - oy) * dpr);
-
+    const localX = Math.floor((rawX - ox) * dpr), localY = Math.floor((rawY - oy) * dpr);
     if (ev.type === 'pointercancel' || ev.type === 'lostpointercapture') {
-      this.activeContacts.delete(pid);
-      if (ptype === 'mouse') this.lastButtons = 0;
+      this.activeContacts.delete(pid); if (ptype === 'mouse') this.lastButtons = 0;
       const rec = { kind: 'PTR-RETIRE', pointerType: ptype, pointerId: pid, viewEpoch: vm.viewEpoch, t };
-      this._pushEvent(rec);
-      return [rec];
+      this._pushEvent(rec); return [rec];
     }
     if (ptype === 'mouse' && typeof ev.buttons === 'number') {
-      const prev = this.lastButtons;
-      const cur = ev.buttons & 0x1f;
-      const diff = prev ^ cur;
+      const prev = this.lastButtons, cur = ev.buttons & 0x1f, diff = prev ^ cur;
       for (let bit = 0; bit < 5; bit++) {
         if ((diff & (1 << bit)) !== 0) {
           out.push({ kind: (cur & (1 << bit)) !== 0 ? 'PTR-DOWN' : 'PTR-UP', pointerType: ptype, pointerId: pid, button: MOUSE_BIT_TO_DOM_BUTTON[bit], x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
         }
       }
       this.lastButtons = cur;
-      if (diff === 0 && ev.type === 'pointermove') {
-        out.push({ kind: 'PTR-MOVE', pointerType: ptype, pointerId: pid, x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
-      }
+      if (diff === 0 && ev.type === 'pointermove') out.push({ kind: 'PTR-MOVE', pointerType: ptype, pointerId: pid, x: localX, y: localY, viewEpoch: vm.viewEpoch, t });
     } else {
       const kind = ev.type === 'pointerdown' ? 'PTR-DOWN' : ev.type === 'pointerup' ? 'PTR-UP' : 'PTR-MOVE';
       if (kind === 'PTR-DOWN') this.activeContacts.add(pid);
@@ -444,44 +344,31 @@ export class InputNormalizer {
     for (const r of out) this._pushEvent(r);
     return out;
   }
-
   onKeyEvent(ev, view, allowTestInject = false) {
     if (!allowTestInject && ev.isTrusted !== true) { this.droppedUntrusted++; return null; }
     const vm = this.measureView(view);
     const ime = ev.isComposing || this.composing || ev.keyCode === 229 ? 'ime_owned' : 'ordinary';
     const sakChord = Boolean(ev.ctrlKey && ev.altKey && (ev.code === 'KeyL' || ev.key === 'l' || ev.key === 'L' || ev.code === 'Delete' || ev.key === 'Delete' || (ev.shiftKey && (ev.code === 'Escape' || ev.key === 'Escape'))));
     const sakMenuChord = Boolean(ev.ctrlKey && ev.altKey && !ev.shiftKey && (ev.code === 'KeyS' || ev.key === 's' || ev.key === 'S'));
-    const isSak = ev.type === 'keydown' && !ev.repeat && sakChord;
-    const isSakMenu = ev.type === 'keydown' && !ev.repeat && sakMenuChord;
+    const isSak = ev.type === 'keydown' && !ev.repeat && sakChord, isSakMenu = ev.type === 'keydown' && !ev.repeat && sakMenuChord;
     if ((isSak || isSakMenu) && typeof ev.preventDefault === 'function') ev.preventDefault();
     if (ev.type === 'keydown') this.heldKeys.add(ev.code || ev.key);
     if (ev.type === 'keyup') this.heldKeys.delete(ev.code || ev.key);
     const rec = { kind: isSak ? 'SAK' : (ev.type === 'keydown' ? 'KEY-DOWN' : 'KEY-UP'), sakMenu: isSakMenu, code: ev.code || '', key: ev.key || '', repeat: Boolean(ev.repeat), ime, viewEpoch: vm.viewEpoch, t: typeof ev.timeStamp === 'number' ? ev.timeStamp : 0 };
-    this._pushEvent(rec);
-    return rec;
+    this._pushEvent(rec); return rec;
   }
-
   onBlur(view) {
     const vm = this.measureView(view);
     this.heldKeys.clear(); this.activeContacts.clear(); this.lastButtons = 0; this.composing = false;
     const rec = { kind: 'PTR-RETIRE', reason: 'blur', viewEpoch: vm.viewEpoch };
-    this._pushEvent(rec);
-    return rec;
+    this._pushEvent(rec); return rec;
   }
-
   onFocusRegain(view, buttons = 0) {
-    const vm = this.measureView(view);
-    this.lastButtons = buttons & 0x1f;
+    const vm = this.measureView(view); this.lastButtons = buttons & 0x1f;
     const rec = { kind: 'REGAIN', heldButtons: this.lastButtons, viewEpoch: vm.viewEpoch };
-    this._pushEvent(rec);
-    return rec;
+    this._pushEvent(rec); return rec;
   }
 }
-
-// CompactDisplayFrame command builders (coordinates in 1/16 px fixed-point, strictly <= 48 cmds & <= 3,900 B).
-const cfRect = (x, y, w, h, rgba) => ['r', (x | 0) * 16, (y | 0) * 16, Math.max(1, w | 0) * 16, Math.max(1, h | 0) * 16, rgba >>> 0];
-const cfStroke = (x, y, w, h, bw, rgba) => ['s', (x | 0) * 16, (y | 0) * 16, Math.max(1, w | 0) * 16, Math.max(1, h | 0) * 16, Math.max(1, bw | 0) * 16, rgba >>> 0];
-const cfText = (x, y, fs, rgba, text) => ['t', (x | 0) * 16, (y | 0) * 16, (fs | 0) * 16, rgba >>> 0, String(text || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 46)];
 
 // Complete T3-Wasm Host Shim controller binding WasmDesktopKernel + PresentationGate + InputNormalizer +
 // DecoderPoolController + Worklet credits + certified Workers + OPFS + Interactive WM & TCB overlays.
@@ -495,12 +382,17 @@ export class DesktopHostShim {
     this.worklet = new WorkletCreditController(1, UI_PCM_WORKLET_CREDITS);
     this.opfs = new OpfsPhotoStore({ readOnly: this.framedRo });
     this.manifest = null; this.workers = new Map(); this.workerMeta = new Map();
-    this._pendingBoots = new Map(); this._workerIncSeq = 1;
+    this._pendingBoots = new Map(); this._workerIncSeq = 1; this._workerScriptVerified = false;
+    this.destroyed = false; this.authEpoch = 0;
     this.workerRpcTimeoutMs = isSafeInt(opts.workerRpcTimeoutMs) && opts.workerRpcTimeoutMs > 0 ? opts.workerRpcTimeoutMs : 4000;
     this.appWindows = new Map(); this.activeTracks = []; this.activeAudioSources = [];
     this.audioCtx = null; this.audioWorkletNode = null; this.audioWorkletVerified = false;
     this.chimeCount = 0; this.camLive = false; this.camFrames = 0; this.selectedFileIdx = 0;
-    this.photoGranted = ''; this.decodedTiles = 0; this.dragState = null; this.overlayPress = null;
+    this.filesInputActive = false; this.filesNewName = ''; this.workerFrames = 0;
+    this.browserUrl = 'https://alienos.local/home'; this.browserUrlDraft = this.browserUrl;
+    this.browserUrlEditing = false; this.browserUrlSelectAll = false; this.browserNavCount = 0;
+    this.snapInfo = ''; this.snapRgba = 0x3b6e8cff; this.lastSnap = null;
+    this.photoGranted = ''; this.decodedTiles = 0; this.dragState = null; this.resizeState = null; this.overlayPress = null;
     this._overlayOpenSubId = 0; this.lastOverlayPresent = null; this._workerReqSeq = 1;
     this.halted = false; this.deferredRender = null; this.mediaRecentlyActive = false;
     this.lastBoot = null; this.lastHandoff = null; this._lastHostNowMs = 0; this._tickTimer = null;
@@ -534,7 +426,7 @@ export class DesktopHostShim {
     if (typeof this._tickTimer?.unref === 'function') this._tickTimer.unref();
   }
   stopTickTimer() { if (this._tickTimer !== null) { clearInterval(this._tickTimer); this._tickTimer = null; } }
-  destroy() { this.stopTickTimer(); this.teardownMediaAndWorkers(); }
+  destroy() { this.destroyed = true; this.authEpoch++; this.stopTickTimer(); this.teardownMediaAndWorkers(); }
   _guardKernel(fn) {
     try { return fn(); } catch (err) {
       const msg = String(err?.message || err);
@@ -556,77 +448,78 @@ export class DesktopHostShim {
   }
 
   _stopMediaAndAudio() {
-    this.#authorityGen++;
-    this.worklet.beginRetire();
-    if (this.audioWorkletNode) {
-      try { this.audioWorkletNode.port.postMessage({ type: 'stop' }); this.audioWorkletNode.disconnect(); } catch (_) {}
-      this.audioWorkletNode = null;
-    }
+    this.#authorityGen++; this.authEpoch++; this.worklet.beginRetire();
+    if (this.audioWorkletNode) { try { this.audioWorkletNode.port.postMessage({ type: 'stop' }); this.audioWorkletNode.disconnect(); } catch (_) {} this.audioWorkletNode = null; }
     if (this.audioCtx) { try { this.audioCtx.close(); } catch (_) {} this.audioCtx = null; }
     for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
     this.activeTracks = [];
     for (const s of this.activeAudioSources) { try { s.stop(); s.disconnect(); } catch (_) {} }
     this.activeAudioSources = [];
   }
-
   _retireWorker(ep, w) {
     if (w) { try { w.terminate(); } catch (_) {} }
     if (this.workers.get(ep) === w) this.workers.delete(ep);
     if (this.workerMeta.get(ep)?.worker === w) this.workerMeta.delete(ep);
   }
-
   teardownMediaAndWorkers() {
-    this.dragState = null;
-    this.overlayPress = null;
-    this._overlayOpenSubId = 0;
-    this._stopMediaAndAudio();
-    this._pendingBoots.clear();
+    this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0;
+    this._stopMediaAndAudio(); this._pendingBoots.clear();
     for (const w of this.workers.values()) { try { w.terminate(); } catch (_) {} }
-    this.workers.clear();
-    this.workerMeta.clear();
-    if (this.decoderPool.activeJobId !== 0) {
-      this.decoderPool.abortJob(this.decoderPool.activeJobId);
-      this.decoderPool.onRetiringSettled();
-    }
+    this.workers.clear(); this.workerMeta.clear();
+    if (this.decoderPool.activeJobId !== 0 && this.decoderPool.abortJob(this.decoderPool.activeJobId)) this.decoderPool.onRetiringSettled();
   }
-
   async initBrowserExtras() {
     if (this.framedRo) this.opfs.setReadOnly(true);
     else await this.opfs.init();
     if (typeof fetch === 'function' && typeof window !== 'undefined') {
-      try {
-        const resp = await fetch('./manifest.json');
-        if (resp.ok) this.manifest = await resp.json();
-      } catch (_) {}
+      try { const resp = await fetch('./manifest.json'); if (resp.ok) this.manifest = await resp.json(); } catch (_) {}
     }
   }
 
-  // Boot a certified TC1 Worker module (pinned SHA-256 CID, exact schema, incarnation & timeout cleanup).
+  // Boot a certified TC1 Worker module (pinned script+Wasm SHA-256 CID, schema, incarnation & timeout cleanup).
   async ensureCertifiedWorker(ep) {
-    if (this.halted || this.framedRo || typeof Worker === 'undefined' || !this.manifest) return null;
+    const active = () => !this.destroyed && !this.halted && !this.framedRo && !this.locked;
+    if (!active() || typeof Worker === 'undefined' || !this.manifest) return null;
     if (this.workers.has(ep) && this.workerMeta.get(ep)?.booted) return this.workerMeta.get(ep);
     if (this._pendingBoots.has(ep)) return this._pendingBoots.get(ep);
     const meta = APP_META[ep];
     const info = meta && this.manifest.workers && this.manifest.workers[meta.workerKey];
-    if (!info) return null;
+    if (!info || typeof info.cid !== 'string' || !HEX64_RE.test(info.cid)) return null;
     const inc = this._workerIncSeq++;
     const p = (async () => {
       let w = null;
       try {
-        const wasmBytes = await (await fetch(`./${info.file}`)).arrayBuffer();
-        if (this.halted || this.framedRo) return null;
+        if (typeof fetch === 'function' && !this._workerScriptVerified) {
+          const expScript = this.manifest.worker_script_sha256 || this.manifest.web_digests?.['desktop_worker.mjs'];
+          if (typeof expScript !== 'string' || !HEX64_RE.test(expScript)) return null;
+          const sResp = await fetch('./desktop_worker.mjs');
+          if (!active() || !sResp?.ok) return null;
+          const sBuf = await sResp.arrayBuffer();
+          if (!active()) return null;
+          if ((await sha256HexBrowser(new Uint8Array(sBuf))) !== expScript || !active()) return null;
+          this._workerScriptVerified = true;
+        }
+        const wResp = await fetch(`./${info.file}`);
+        if (!active() || !wResp?.ok) return null;
+        const wasmBytes = await wResp.arrayBuffer();
+        if (!active()) return null;
+        if ((await sha256HexBrowser(new Uint8Array(wasmBytes))) !== info.cid || !active()) return null;
         w = new Worker('./desktop_worker.mjs', { type: 'module' });
         const bootRes = await workerRpc(
           w, { type: 'boot', wasmBytes, expectedCid: info.cid, maxPages: info.max_pages, dom: meta.dom, gen: 1, ep },
           [wasmBytes], (d) => d.type === 'boot_ok' || d.type === 'boot_err', this.workerRpcTimeoutMs,
         );
-        if (bootRes.type !== 'boot_ok' || this.halted || this.framedRo) { try { w.terminate(); } catch (_) {} return null; }
+        const minOk = isSafeInt(bootRes.memMin) && bootRes.memMin >= 1 && (info.min_pages === undefined || bootRes.memMin === info.min_pages);
+        const maxOk = isSafeInt(bootRes.memMax) && bootRes.memMax >= bootRes.memMin && bootRes.memMax === info.max_pages;
+        if (bootRes.type !== 'boot_ok' || !active() || bootRes.cid !== info.cid || !minOk || !maxOk) {
+          try { w.terminate(); } catch (_) {} return null;
+        }
         const reqId = this._workerReqSeq++;
         const stepRes = await workerRpc(
           w, { type: 'step', reqId, w: this.curW, h: this.curH }, null,
           (d) => d.reqId === reqId && (d.type === 'step_ok' || d.type === 'step_err'), this.workerRpcTimeoutMs,
         );
-        if (stepRes.type !== 'step_ok' || this.halted || this.framedRo) { try { w.terminate(); } catch (_) {} return null; }
+        if (stepRes.type !== 'step_ok' || !active()) { try { w.terminate(); } catch (_) {} return null; }
         this.workers.set(ep, w);
         const rec = { ep, dom: meta.dom, file: info.file, cid: bootRes.cid, cidShort: bootRes.cid.slice(0, 10), memMin: bootRes.memMin, memMax: bootRes.memMax, stepOut: stepRes.result, booted: true, incarnation: inc, worker: w };
         this.workerMeta.set(ep, rec);
@@ -657,21 +550,17 @@ export class DesktopHostShim {
           w, { type: 'decode_tile', reqId: jobId, tileId: items[i].id, w: 96, h: 64 }, null,
           (d) => d.reqId === jobId && (d.type === 'tile_ok' || d.type === 'tile_err'), this.workerRpcTimeoutMs,
         );
-        if (res.type === 'tile_ok' && this.workers.get('ui-decode') === w && !this.halted && !this.framedRo) {
+        if (res.type === 'tile_ok' && this.workers.get('ui-decode') === w && !this.destroyed && !this.halted && !this.framedRo && !this.locked) {
           this.decoderPool.completeJob(jobId);
           okCount++;
         } else {
-          this.decoderPool.abortJob(jobId);
+          if (this.decoderPool.abortJob(jobId)) this.decoderPool.onRetiringSettled();
           this._retireWorker('ui-decode', w);
-          this.decoderPool.onRetiringSettled();
           break;
         }
       } catch (_) {
-        if (this.decoderPool.activeJobId === jobId) {
-          this.decoderPool.abortJob(jobId);
-          this._retireWorker('ui-decode', w);
-          this.decoderPool.onRetiringSettled();
-        }
+        if (this.decoderPool.abortJob(jobId)) this.decoderPool.onRetiringSettled();
+        this._retireWorker('ui-decode', w);
         break;
       }
     }
@@ -766,22 +655,16 @@ export class DesktopHostShim {
 
   bootDesktop(w, h, nowMs) {
     return this._guardKernel(() => {
-      this.deferredRender = null;
-      this.overlayPress = null;
-      this._overlayOpenSubId = 0;
+      this.authEpoch++; this.deferredRender = null; this.overlayPress = null; this._overlayOpenSubId = 0;
       const t = isSafeInt(nowMs) && nowMs >= 0 ? (this._lastHostNowMs = Math.max(this._lastHostNowMs, nowMs)) : this._nextHostNowMs();
       this.lastBoot = this.kernel.boot(7, { w, h, now_ms: t, framed_ro: this.framedRo });
       this.framedRo = Boolean(this.lastBoot.framed_ro);
       if (this.framedRo) this.opfs.setReadOnly(true);
       this.locked = this.lastBoot.lock_state !== 1;
-      this.curW = this.lastBoot.fb_w || w;
-      this.curH = this.lastBoot.fb_h || h;
+      this.curW = this.lastBoot.fb_w || w; this.curH = this.lastBoot.fb_h || h;
       const cls = this.framedRo ? 'teardown' : 'lock';
       this.gate.installAuthority(this.lastBoot.authority_gen || 1, cls, this.lastBoot.required_indicators || []);
-      this.renderCurrentFramebuffer(
-        this.curW, this.curH, cls, this.lastBoot.submission_id || 1, this.lastBoot.authority_gen || 1,
-        this.lastBoot.strip_verified === true && this.lastBoot.ok === true, this.lastBoot.indicators || [],
-      );
+      this.renderCurrentFramebuffer(this.curW, this.curH, cls, this.lastBoot.submission_id || 1, this.lastBoot.authority_gen || 1, this.lastBoot.strip_verified === true && this.lastBoot.ok === true, this.lastBoot.indicators || []);
       this._notifyStatus(this.framedRo ? 'Read-Only (Framed)' : 'Locked');
       return this.lastBoot;
     });
@@ -894,8 +777,7 @@ export class DesktopHostShim {
       });
       if (r.ok) {
         this.curW = r.fb_w;
-        this.curH = r.fb_h;
-        this.locked = r.lock_state !== 1;
+        this.curH = r.fb_h; this.locked = r.lock_state !== 1;
         if (this.locked || r.qstate !== 0 || this.framedRo) this._overlayOpenSubId = 0;
         else if (resized && this._overlayOpenSubId > 0) this._overlayOpenSubId = r.submission_id;
         this._notifyCamera(Array.isArray(r.indicators) && r.indicators.includes('camera'));
@@ -911,27 +793,20 @@ export class DesktopHostShim {
       return r;
     });
   }
-
   forwardInputEvent(rec) {
     if (this.halted || this.framedRo || !rec) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => this.kernel.execHostOp('ui_host_input', [
       rec.kind, rec.x ?? 0, rec.y ?? 0, rec.button ?? 0, rec.viewEpoch || 1, rec.code || '',
     ], this._nextHostNowMs()));
   }
-
   triggerSak(viewEpoch = 1) {
     if (this.halted || this.framedRo) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
-      this.dragState = null;
-      this.overlayPress = null;
-      this._overlayOpenSubId = 0;
+      this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0;
       this._stopMediaAndAudio();
       const r = this.kernel.execHostOp('ui_host_sak', [1, viewEpoch], this._nextHostNowMs());
       if (r.status === 'OK') {
-        this.locked = true;
-        this._notifyCamera(false);
-        this.deferredRender = null;
-        this._notifyStatus('Locked (SAK)');
+        this.locked = true; this._notifyCamera(false); this.deferredRender = null; this._notifyStatus('Locked (SAK)');
         this.recomposeViewport(this.curW, this.curH, { lockHandoff: true });
       }
       return r;
@@ -953,6 +828,149 @@ export class DesktopHostShim {
   moveWindow(sid, x, y) {
     if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_wm_move', sid, x: Math.round(x), y: Math.round(y) })));
+  }
+
+  resizeWindow(sid, w, h) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    return this._guardKernel(() => {
+      this.tickHost();
+      let foundEp = null, foundInfo = null;
+      for (const [ep, info] of this.appWindows.entries()) { if (info.sid === sid) { foundEp = ep; foundInfo = info; break; } }
+      const reqW = Math.round(w), reqH = Math.round(h);
+      const r = this.kernel.execHostCtrl({ op: 'host_wm_resize', sid, w: reqW, h: reqH, no_compose: Boolean(foundEp) });
+      if (!r || !r.ok) return r;
+      if (foundEp && foundInfo) {
+        foundInfo.w = r.w; foundInfo.h = r.h;
+        if (isSafeInt(r.configure_seq) && r.configure_seq > 0) foundInfo.cfgSeq = r.configure_seq;
+        if (foundEp === 'alien-browser' && isSafeInt(r.sub_sid) && r.sub_sid > 0) {
+          foundInfo.subSid = r.sub_sid; foundInfo.subW = r.sub_w; foundInfo.subH = r.sub_h;
+          const sc = buildBrowserSubFrame(1, r.sub_w, r.sub_h, this._appState('alien-browser'));
+          this.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: r.sub_sid, seq: 1, compact: sc });
+        }
+        if (foundInfo.surfaceHandle > 0 && foundEp !== 'sec-inspector') {
+          this._appExec(foundEp, 'ui_configure_ack', [foundInfo.surfaceHandle, foundInfo.cfgSeq]);
+        }
+        this._refreshAppFrame(foundEp);
+        return r;
+      }
+      return this._presentKernelFrame(r);
+    });
+  }
+
+  async captureCameraSnapshot() {
+    if (this.destroyed || this.halted || this.framedRo || this.locked || !this.camLive) return { ok: false, code: 'ERR_STATE' };
+    const snapEpoch = this.authEpoch;
+    const stillValid = () => !this.destroyed && !this.halted && !this.framedRo && !this.locked && this.camLive && this.authEpoch === snapEpoch;
+    const nextFrame = this.camFrames + 1, inW = 32, inH = 24;
+    const png = encodeSyntheticSnapshotPng(inW, inH, nextFrame);
+    let rgba = 0x4b8ec4ff, pw = inW, ph = inH, viaWorker = false;
+    const dec = await this.ensureCertifiedWorker('ui-decode');
+    if (!stillValid()) return { ok: false, code: 'ERR_STATE' };
+    const w = dec && this.workers.get('ui-decode');
+    if (w) {
+      const jobId = this._workerReqSeq++;
+      if (this.decoderPool.startJob(jobId)) {
+        const pngBuf = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
+        let res = null;
+        try {
+          res = await workerRpc(w, { type: 'decode_png_thumb', reqId: jobId, pngBuf }, [pngBuf],
+            (d) => d.reqId === jobId && (d.type === 'png_ok' || d.type === 'png_err'), this.workerRpcTimeoutMs);
+        } catch (_) { res = null; }
+        const scrubRes = () => { if (res?.thumbBuf instanceof ArrayBuffer && res.thumbBuf.byteLength > 0) new Uint8Array(res.thumbBuf).fill(0); };
+        if (!stillValid() || this.workers.get('ui-decode') !== w) {
+          scrubRes();
+          if (this.decoderPool.abortJob(jobId)) this.decoderPool.onRetiringSettled();
+          return { ok: false, code: 'ERR_STATE' };
+        }
+        const dimsOk = res && res.type === 'png_ok' && isSafeInt(res.w) && res.w >= 1 && res.w <= 2048 &&
+          isSafeInt(res.h) && res.h >= 1 && res.h <= 2048 && res.w === inW && res.h === inH && typeof res.rgba === 'number';
+        if (dimsOk) {
+          this.decoderPool.completeJob(jobId);
+          rgba = res.rgba >>> 0; pw = res.w; ph = res.h; viaWorker = true;
+          scrubRes();
+        } else {
+          scrubRes();
+          if (this.decoderPool.abortJob(jobId)) this.decoderPool.onRetiringSettled();
+          this._retireWorker('ui-decode', w);
+        }
+      }
+    }
+    if (!stillValid() || (w && viaWorker && this.workers.get('ui-decode') !== w)) return { ok: false, code: 'ERR_STATE' };
+    await this.opfs.addItem(`snap_${nextFrame}.png`, 'cam', rgba);
+    if (!stillValid() || (w && viaWorker && this.workers.get('ui-decode') !== w)) return { ok: false, code: 'ERR_STATE' };
+    this.camFrames = nextFrame;
+    this.snapRgba = rgba;
+    this.snapInfo = `Snap #${this.camFrames}: PNG ${pw}x${ph} (${viaWorker ? 'dom=17' : 'local'})`;
+    this.lastSnap = { frame: this.camFrames, w: pw, h: ph, bytes: png.length, rgba, viaWorker };
+    this._refreshAppFrame('alien-pic');
+    if (this.appWindows.has('alien-files')) this._refreshAppFrame('alien-files');
+    this._notifyStatus(this.snapInfo);
+    return { ok: true, ...this.lastSnap };
+  }
+
+  async createFilesEntry(rawName) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    const clean = String(rawName || '').trim() || `note_${this.opfs.list().length + 1}.txt`;
+    const added = await this.opfs.addItem(clean, 'user', 0x3fb950ff);
+    this.filesInputActive = false;
+    this.filesNewName = '';
+    this.selectedFileIdx = Math.max(0, this.opfs.list().length - 1);
+    this._refreshAppFrame('alien-files');
+    this._notifyStatus(`Created ${added.name} (${this.opfs.backend})`);
+    return { ok: true, item: added };
+  }
+
+  navigateBrowser(rawUrl) {
+    if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
+    this.tickHost();
+    const clean = String(rawUrl || '').trim().slice(0, 40) || 'https://alienos.local/home';
+    this.browserUrl = clean; this.browserUrlDraft = clean;
+    this.browserUrlEditing = false; this.browserUrlSelectAll = false;
+    this.browserNavCount++;
+    const info = this.appWindows.get('alien-browser');
+    if (info && info.subSid > 0) {
+      info.frameSeq = (info.frameSeq || 1) + 1;
+      const subCompact = buildBrowserSubFrame(info.frameSeq, info.subW || (info.w - 20), info.subH || Math.max(60, info.h - 76), this._appState('alien-browser'));
+      this.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: info.subSid, seq: info.frameSeq, compact: subCompact });
+    }
+    this._refreshAppFrame('alien-browser');
+    this._notifyStatus(`Browser -> ${clean}`);
+    return { ok: true, url: clean, navCount: this.browserNavCount };
+  }
+
+  handleRoutedKey(rec, fwdRes) {
+    if (!rec || rec.kind !== 'KEY-DOWN' || rec.ime === 'ime_owned' || this.destroyed || this.halted || this.framedRo || this.locked) return false;
+    const res = fwdRes?.status === 'OK' ? fwdRes.result : null;
+    if (!res || res.routed !== true) return false;
+    const key = String(rec.key || '');
+    if (res.focused_dom === 5) {
+      if (key === 'Enter') { this.navigateBrowser(this.browserUrlDraft); return true; }
+      if (key === 'Backspace') {
+        this.browserUrlEditing = true;
+        this.browserUrlDraft = this.browserUrlSelectAll ? '' : this.browserUrlDraft.slice(0, -1);
+        this.browserUrlSelectAll = false;
+        this._refreshAppFrame('alien-browser');
+        return true;
+      }
+      if (key === 'Escape') { this.browserUrlEditing = false; this.browserUrlSelectAll = false; this.browserUrlDraft = this.browserUrl; this._refreshAppFrame('alien-browser'); return true; }
+      if (key.length === 1 && key.charCodeAt(0) >= 32 && key.charCodeAt(0) <= 126) {
+        this.browserUrlEditing = true;
+        if (this.browserUrlSelectAll) { this.browserUrlDraft = key; this.browserUrlSelectAll = false; }
+        else if (this.browserUrlDraft.length < 36) this.browserUrlDraft += key;
+        this._refreshAppFrame('alien-browser');
+        return true;
+      }
+    } else if (res.focused_dom === 3 && this.filesInputActive) {
+      if (key === 'Enter') { this.createFilesEntry(this.filesNewName); return true; }
+      if (key === 'Backspace') { this.filesNewName = this.filesNewName.slice(0, -1); this._refreshAppFrame('alien-files'); return true; }
+      if (key === 'Escape') { this.filesInputActive = false; this.filesNewName = ''; this._refreshAppFrame('alien-files'); return true; }
+      if (key.length === 1 && key.charCodeAt(0) >= 32 && key.charCodeAt(0) <= 126 && this.filesNewName.length < 20) {
+        this.filesNewName += key;
+        this._refreshAppFrame('alien-files');
+        return true;
+      }
+    }
+    return false;
   }
 
   closeWindow(sid) {
@@ -979,12 +997,12 @@ export class DesktopHostShim {
   openOverlay(mode, targetRef = 0) {
     if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
-      this.overlayPress = null; this.lastOverlayPresent = null;
+      this.dragState = null; this.resizeState = null; this.overlayPress = null; this.lastOverlayPresent = null;
       const r = this.kernel.execHostCtrl({ op: 'host_overlay_open', mode, target_ref: targetRef, now_ms: this._nextHostNowMs() });
       if (r && r.ok) {
         this._overlayOpenSubId = mode === 'none' ? 0 : (r.overlay_open_sub_id || r.submission_id || 0);
-        this._presentKernelFrame(r);
         this._notifyStatus(mode === 'none' ? 'Desktop ready' : `TCB Overlay: ${mode}`);
+        this._presentKernelFrame(r);
         const pms = this.lastOverlayPresent?.ok ? (this.lastOverlayPresent.overlay_presented_ms || 0) : 0;
         return { ...r, overlay_presented_ms: pms, overlay_shown_ms: pms };
       }
@@ -1008,9 +1026,9 @@ export class DesktopHostShim {
       if (r.decision === 'launch' && r.launch_app) this.launchApp(r.launch_app);
       else if (r.decision === 'allowed' && r.cam_live) { this.camFrames++; this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera LIVE (TCB CAM pill ON)'); }
       else if (r.decision === 'allowed' && r.photo_granted) { this.photoGranted = r.photo_granted; this._refreshAppFrame('alien-pic'); this._notifyStatus(`Photo granted: ${r.photo_granted}`); }
-      else if (r.decision === 'revoked') { this._refreshAppFrame('sec-inspector'); this._refreshAppFrame('alien-pic'); this._notifyStatus(`Revoked grant #${r.revoked_ref}`); }
+      else if (r.decision === 'revoked') { this.authEpoch++; this._refreshAppFrame('sec-inspector'); this._refreshAppFrame('alien-pic'); this._notifyStatus(`Revoked grant #${r.revoked_ref}`); }
       else if (r.decision === 'sak_lock') return this.triggerSak(this.input.viewEpoch);
-      else if (r.decision === 'stop_cam') { this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera stopped'); }
+      else if (r.decision === 'stop_cam') { this.authEpoch++; this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera stopped'); }
       else if (r.decision === 'open_inspector') this.launchApp('sec-inspector');
       return r;
     });
@@ -1018,6 +1036,7 @@ export class DesktopHostShim {
   stopCamera() {
     if (this.halted || this.framedRo || this.locked) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
+      this.authEpoch++;
       for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
       this.activeTracks = [];
       const r = this.kernel.execHostCtrl({ op: 'host_stop_camera' });
@@ -1044,114 +1063,80 @@ export class DesktopHostShim {
     return { x: Math.max(20, this.curW - w - 20), y: y2, w, h };
   }
 
-  _buildFilesCompact(seq, w, h) {
-    const items = this.opfs.list();
-    const wm = this.workerMeta.get('alien-files');
-    const cmds = [
-      cfRect(8, 8, w - 16, 32, 0x1b6e35ff),
-      cfText(16, 16, 12, 0xffffffff, `AlienFiles [${this.opfs.backend === 'opfs' ? 'OPFS' : 'RAM'}] ${wm ? `CID:${wm.cidShort}` : 'TC1-Wasm'}`),
-    ];
-    const cw = Math.floor((w - 28) / 2);
-    const ch = Math.max(46, Math.floor((h - 94) / 2));
-    for (let i = 0; i < Math.min(4, items.length); i++) {
-      const tx = 10 + (i % 2) * (cw + 8);
-      const ty = 48 + Math.floor(i / 2) * (ch + 8);
-      const sel = i === this.selectedFileIdx;
-      cmds.push(cfRect(tx, ty, cw, ch, 0x1c2432ff), cfRect(tx + 6, ty + 6, Math.max(20, cw - 12), Math.max(14, ch - 28), items[i].rgba),
-        cfStroke(tx, ty, cw, ch, sel ? 2 : 1, sel ? 0x58a6ffff : 0x30363dff), cfText(tx + 6, ty + ch - 20, 12, 0xf0f6fcff, items[i].name));
+  _appState(ep, inspRows = [], grants = []) {
+    const wm = this.workerMeta.get(ep);
+    const cidShort = wm ? wm.cidShort : '';
+    if (ep === 'alien-files') {
+      return { cidShort, backend: this.opfs.backend, items: this.opfs.list(), selectedFileIdx: this.selectedFileIdx, decodedTiles: this.decodedTiles, filesInputActive: this.filesInputActive, filesNewName: this.filesNewName };
     }
-    cmds.push(cfRect(8, h - 30, w - 16, 22, 0x161d29ff), cfText(14, h - 27, 12, 0x7ee787ff, `dom=17 decode: ${this.decodedTiles}/4 | items:${items.length}`));
-    return JSON.stringify({ v: 1, seq, w, h, bg: 0x111722ff, mh: 0, c: cmds });
+    if (ep === 'alien-pic') {
+      return { cidShort, camLive: this.camLive, camFrames: this.camFrames, photoGranted: this.photoGranted, snapInfo: this.snapInfo, snapRgba: this.snapRgba };
+    }
+    if (ep === 'alien-browser') {
+      return { cidShort, url: this.browserUrl, urlDraft: this.browserUrlDraft, urlEditing: this.browserUrlEditing, navCount: this.browserNavCount };
+    }
+    return { cidShort, inspRows, grants };
   }
 
-  _buildPicCompact(seq, w, h) {
-    const wm = this.workerMeta.get('alien-pic');
-    const vh = Math.max(70, h - 98);
-    const cmds = [
-      cfRect(8, 8, w - 16, 32, 0x1f5ec4ff),
-      cfText(16, 16, 12, 0xffffffff, `AlienPic ${wm ? `CID:${wm.cidShort}` : 'TC1-Wasm'}`),
-      cfRect(10, 48, w - 20, vh, this.camLive ? 0x181c26ff : 0x162032ff),
-      cfStroke(10, 48, w - 20, vh, 2, this.camLive ? 0xf85149ff : 0x388bfdff),
-    ];
-    if (this.camLive) {
-      cmds.push(cfRect(18, 56, 98, 22, 0xb62324ff), cfText(24, 59, 12, 0xffffffff, 'LIVE CAM'),
-        cfRect(18, 86, w - 36, Math.max(16, vh - 68), 0x263b52ff), cfRect(36, 96, Math.max(24, w - 72), Math.max(10, vh - 88), 0x3b6e8cff),
-        cfText(24, 48 + vh - 22, 12, 0xffd7a8ff, `Shutter still #${this.camFrames} (CAM active)`));
-    } else if (this.photoGranted) {
-      const hh = Math.max(14, Math.floor((vh - 24) / 2));
-      cmds.push(cfRect(18, 56, w - 36, hh, 0xe87e38ff), cfRect(18, 56 + hh, w - 36, hh, 0x28688aff), cfText(20, 48 + vh - 22, 12, 0xffffffff, `Granted: ${this.photoGranted}`));
-    } else {
-      cmds.push(cfText(20, 68, 12, 0x8b949eff, 'No photo or camera permit yet'), cfText(20, 92, 12, 0xa5d6ffff, 'Click Photo Picker or Camera below'));
+  async _refreshViaWorker(ep) {
+    if (ep === 'sec-inspector') { this._refreshAppFrame(ep); return true; }
+    const info = this.appWindows.get(ep);
+    const w = this.workers.get(ep);
+    if (!info || !w || this.destroyed || this.locked || this.framedRo || this.halted) return false;
+    const snapCfgSeq = info.cfgSeq, snapSubSid = info.subSid, snapW = info.w, snapH = info.h;
+    const seq = (info.frameSeq || 1) + 1, reqId = this._workerReqSeq++;
+    let res = null;
+    try {
+      res = await workerRpc(w, {
+        type: 'render_frame', reqId, ep, seq, w: snapW, h: snapH,
+        subW: ep === 'alien-browser' ? (info.subW || snapW - 20) : 0,
+        subH: ep === 'alien-browser' ? (info.subH || Math.max(60, snapH - 76)) : 0,
+        state: this._appState(ep),
+      }, null, (d) => d.reqId === reqId && (d.type === 'frame_ok' || d.type === 'frame_err'), this.workerRpcTimeoutMs);
+    } catch (_) { this._retireWorker(ep, w); return false; }
+    const validBuf = (b) => b instanceof ArrayBuffer && b.byteLength > 0 && b.byteLength <= 65536;
+    if (!res || res.type !== 'frame_ok' || res.principal?.ep !== ep || !validBuf(res.frameBuf) ||
+        (res.subBuf !== null && res.subBuf !== undefined && !validBuf(res.subBuf))) {
+      this._retireWorker(ep, w);
+      return false;
     }
-    const bw = Math.floor((w - 28) / 2);
-    const by = h - 38;
-    cmds.push(cfRect(10, by, bw, 28, 0x238636ff), cfText(18, by + 6, 12, 0xffffffff, 'Photo Picker'),
-      cfRect(18 + bw, by, bw, 28, this.camLive ? 0xb62324ff : 0x8957e5ff), cfText(26 + bw, by + 6, 12, 0xffffffff, this.camLive ? 'Stop Cam' : 'Camera'));
-    return JSON.stringify({ v: 1, seq, w, h, bg: 0x101624ff, mh: 0, c: cmds });
-  }
-
-  _buildBrowserChromeCompact(seq, w, h) {
-    const wm = this.workerMeta.get('alien-browser');
-    return JSON.stringify({
-      v: 1, seq, w, h, bg: 0x141722ff, mh: 0,
-      c: [
-        cfRect(8, 8, w - 16, 36, 0x5c369eff), cfRect(14, 14, w - 120, 24, 0x161b22ff),
-        cfText(20, 18, 12, 0xf0f6fcff, 'https://alienos.local/home'),
-        cfRect(w - 98, 14, 84, 24, 0x3b2466ff), cfText(w - 92, 18, 12, 0xffd33dff, 'SUB in=0'),
-        cfText(14, h - 18, 12, 0x8b949eff, `Chrome ${wm ? wm.cidShort : 'dom=5'} | Tab-0 SUB dom=100`),
-      ],
+    if (this.workers.get(ep) !== w || this.appWindows.get(ep) !== info || this.destroyed || this.halted ||
+        this.locked || this.framedRo || info.cfgSeq !== snapCfgSeq || info.subSid !== snapSubSid ||
+        info.w !== snapW || info.h !== snapH) {
+      return false;
+    }
+    let compact = '', subCompact = '';
+    try {
+      compact = TD_STRICT.decode(new Uint8Array(res.frameBuf));
+      if (ep === 'alien-browser' && res.subBuf && info.subSid > 0) subCompact = TD_STRICT.decode(new Uint8Array(res.subBuf));
+    } catch (_) { this._retireWorker(ep, w); return false; }
+    info.frameSeq = Math.max(info.frameSeq || 1, seq);
+    this.workerFrames++;
+    this._guardKernel(() => {
+      if (subCompact && info.subSid > 0) {
+        this.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: info.subSid, seq: info.frameSeq, compact: subCompact });
+      }
+      const rc = this._appExec(ep, 'ui_commit', [info.surfaceHandle, info.frameSeq, 1, compact]);
+      if (rc && rc.status === 'OK') this.recomposeViewport(this.curW, this.curH);
     });
-  }
-
-  _buildBrowserSubCompact(seq, w, h) {
-    return JSON.stringify({
-      v: 1, seq, w, h, bg: 0x121826ff, mh: 0,
-      c: [
-        cfRect(8, 22, w - 16, Math.max(24, h - 30), 0x1c2436ff), cfStroke(8, 22, w - 16, Math.max(24, h - 30), 1, 0x58a6ffff),
-        cfText(16, 30, 12, 0x79c0ffff, 'AlienOS Sandbox Page'), cfText(16, 54, 12, 0xf0f6fcff, 'Commit-only SUB (c_in_mask=0)'),
-        cfText(16, 78, 12, 0x7ee787ff, 'Untrusted dom=100 isolated'), cfText(16, 102, 12, 0xffd33dff, 'Gold TCB border & corner tag'),
-      ],
-    });
-  }
-
-  _buildInspectorCompact(seq, w, h, inspRows, grants) {
-    const cmds = [
-      cfRect(8, 8, w - 16, 30, 0x8f5b14ff),
-      cfText(16, 15, 12, 0xffffffff, `Inspector RO | doms:${inspRows.length} grants:${grants.length}`),
-    ];
-    for (let i = 0; i < Math.min(4, inspRows.length); i++) {
-      const row = inspRows[i];
-      cmds.push(cfText(14, 46 + i * 20, 12, 0xd2dce8ff, `d${row.dom_id ?? i} ${row.name || 'dom'} hwm=${row.hwm_cls ?? 0} sink=${row.sinks_ceil ?? 0}`));
-    }
-    const gy = Math.max(130, h - 102);
-    cmds.push(cfRect(10, gy, w - 20, 52, 0x1a2130ff), cfStroke(10, gy, w - 20, 52, 1, 0xd29922ff));
-    if (grants.length > 0) {
-      const g0 = grants[grants.length - 1];
-      cmds.push(cfText(16, gy + 6, 12, 0xffd33dff, `Grant #${g0.ref_id}: ${g0.owner} (${g0.kind})`));
-      if (grants.length > 1) cmds.push(cfText(16, gy + 26, 12, 0x8b949eff, `Grant #${grants[0].ref_id}: ${grants[0].owner} (${grants[0].kind})`));
-    } else {
-      cmds.push(cfText(16, gy + 16, 12, 0x7ee787ff, 'No active grants'));
-    }
-    cmds.push(cfRect(10, h - 38, w - 20, 28, grants.length > 0 ? 0xa42828ff : 0x30363dff),
-      cfText(20, h - 32, 12, 0xffffffff, grants.length > 0 ? 'Revoke Selected Grant (TCB)' : 'All Grants Revoked'));
-    return JSON.stringify({ v: 1, seq, w, h, bg: 0x13161eff, mh: 0, c: cmds });
+    return true;
   }
 
   _refreshAppFrame(ep) {
     const info = this.appWindows.get(ep);
     if (!info || this.locked || this.framedRo || this.halted) return;
+    this.tickHost();
     info.frameSeq = (info.frameSeq || 1) + 1;
     if (ep === 'sec-inspector') {
       const iRes = this._appExec('sec-inspector', 'ui_inspect', [1, 1, 0]);
       const rows = (iRes?.status === 'OK' && Array.isArray(iRes.result?.rows)) ? iRes.result.rows : [];
       const ws = this.getWindows();
-      const compact = this._buildInspectorCompact(info.frameSeq, info.w, info.h, rows, Array.isArray(ws?.grants) ? ws.grants : []);
+      const compact = buildAppCompactFrame(ep, info.frameSeq, info.w, info.h, this._appState(ep, rows, Array.isArray(ws?.grants) ? ws.grants : []));
       this._presentKernelFrame(this.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: info.sid, seq: info.frameSeq, compact }));
       return;
     }
-    const compact = ep === 'alien-files' ? this._buildFilesCompact(info.frameSeq, info.w, info.h)
-      : (ep === 'alien-pic' ? this._buildPicCompact(info.frameSeq, info.w, info.h) : this._buildBrowserChromeCompact(info.frameSeq, info.w, info.h));
-    const rc = this._appExec(ep, 'ui_commit', [info.surfaceHandle, info.frameSeq, info.cfgSeq, compact]);
+    const compact = buildAppCompactFrame(ep, info.frameSeq, info.w, info.h, this._appState(ep));
+    const rc = this._appExec(ep, 'ui_commit', [info.surfaceHandle, info.frameSeq, 1, compact]);
     if (rc && rc.status === 'OK') this.recomposeViewport(this.curW, this.curH);
   }
   launchApp(appName) {
@@ -1172,12 +1157,12 @@ export class DesktopHostShim {
         const iRes = this._appExec('sec-inspector', 'ui_inspect', [1, 1, 0]);
         const rows = (iRes?.status === 'OK' && Array.isArray(iRes.result?.rows)) ? iRes.result.rows : [];
         const ws = this.getWindows();
-        const compact = this._buildInspectorCompact(1, geom.w, geom.h, rows, Array.isArray(ws?.grants) ? ws.grants : []);
+        const compact = buildAppCompactFrame(ep, 1, geom.w, geom.h, this._appState(ep, rows, Array.isArray(ws?.grants) ? ws.grants : []));
         const rc = this.kernel.execHostCtrl({ op: 'host_create_inspector_window', x: geom.x, y: geom.y, w: geom.w, h: geom.h, compact });
         if (rc && rc.ok) {
           this.appWindows.set(ep, { sid: rc.sid, surfaceHandle: 0, cfgSeq: 1, frameSeq: 1, w: geom.w, h: geom.h });
           this._presentKernelFrame(rc); this._notifyStatus(`Inspector: ${rows.length} rows`);
-          this.ensureCertifiedWorker(ep).catch(() => {});
+          this.ensureCertifiedWorker(ep).then((wm) => { if (wm) this._refreshViaWorker(ep); }).catch(() => {});
           return { ...iRes, ok: true, sid: rc.sid, fb_sha256: rc.fb_sha256 };
         }
         return iRes;
@@ -1190,13 +1175,13 @@ export class DesktopHostShim {
       const sh = r1.result.surface_handle, cseq = r1.result.configure_seq;
       const r2 = this._appExec(ep, 'ui_configure_ack', [sh, cseq]);
       if (r2.status !== 'OK') return r2;
-      const compact = ep === 'alien-pic' ? this._buildPicCompact(1, geom.w, geom.h)
-        : (ep === 'alien-browser' ? this._buildBrowserChromeCompact(1, geom.w, geom.h) : this._buildFilesCompact(1, geom.w, geom.h));
-      const r3 = this._appExec(ep, 'ui_commit', [sh, 1, cseq, compact]);
+      const compact = buildAppCompactFrame(ep, 1, geom.w, geom.h, this._appState(ep));
+      const r3 = this._appExec(ep, 'ui_commit', [sh, 1, 1, compact]);
       if (r3.status !== 'OK') return r3;
       const matching = (this.getWindows()?.windows || []).filter((w) => w.dom === meta.dom && w.kind === 0);
       const sid = matching.length > 0 ? matching[matching.length - 1].sid : 0;
-      this.appWindows.set(ep, { sid, surfaceHandle: sh, inputHandle: r1.result.input_handle || 0, cfgSeq: cseq, frameSeq: 1, w: geom.w, h: geom.h });
+      const winRec = { sid, surfaceHandle: sh, inputHandle: r1.result.input_handle || 0, cfgSeq: cseq, frameSeq: 1, w: geom.w, h: geom.h, subSid: 0, subW: 0, subH: 0 };
+      this.appWindows.set(ep, winRec);
       if (sid > 0) {
         this.kernel.execHostCtrl({ op: 'host_wm_move', sid, x: geom.x, y: geom.y, no_compose: true });
         this.kernel.execHostCtrl({ op: 'host_wm_focus', sid, no_compose: true });
@@ -1204,15 +1189,15 @@ export class DesktopHostShim {
       let subSid = 0;
       if (ep === 'alien-browser' && sid > 0) {
         const sw = geom.w - 20, shSub = Math.max(80, geom.h - 76);
-        const rs = this.kernel.execHostCtrl({ op: 'host_create_browser_sub', parent_sid: sid, rel_x: 10, rel_y: 50, w: sw, h: shSub, compact: this._buildBrowserSubCompact(1, sw, shSub), no_compose: true });
-        if (rs && rs.ok) subSid = rs.sub_sid;
+        const rs = this.kernel.execHostCtrl({ op: 'host_create_browser_sub', parent_sid: sid, rel_x: 10, rel_y: 50, w: sw, h: shSub, compact: buildBrowserSubFrame(1, sw, shSub, this._appState(ep)), no_compose: true });
+        if (rs && rs.ok) { subSid = rs.sub_sid; winRec.subSid = subSid; winRec.subW = sw; winRec.subH = shSub; }
       }
       const rec = this.recomposeViewport(this.curW, this.curH);
       this._notifyStatus(`Launched ${meta.label}`);
       this.ensureCertifiedWorker(ep).then(async (wm) => {
         if (!wm || this.locked || this.halted) return;
         if (ep === 'alien-files') await this.decodeFilesTiles();
-        this._refreshAppFrame(ep);
+        await this._refreshViaWorker(ep);
       }).catch(() => {});
       return { ok: true, status: 'OK', surface_handle: sh, sid, sub_sid: subSid, fb_sha256: rec.fb_sha256 };
     });
@@ -1236,9 +1221,10 @@ export class DesktopHostShim {
     if (!rec || this.halted || this.framedRo || this.locked) return;
     const x = rec.x ?? 0;
     const y = rec.y ?? 0;
-    if (rec.kind === 'PTR-RETIRE') { this.dragState = null; this.overlayPress = null; return; }
+    if (rec.kind === 'PTR-RETIRE') { this.dragState = null; this.resizeState = null; this.overlayPress = null; return; }
     if (rec.kind === 'PTR-UP') {
       this.dragState = null;
+      this.resizeState = null;
       const press = this.overlayPress;
       this.overlayPress = null;
       if (press && press.pointerId === rec.pointerId && (rec.button ?? 0) === 0 && (rec.viewEpoch || this.input.viewEpoch) === press.viewEpoch) {
@@ -1254,6 +1240,15 @@ export class DesktopHostShim {
       return;
     }
     if (rec.kind === 'PTR-MOVE') {
+      if (this.resizeState && this.resizeState.pointerId === rec.pointerId) {
+        const nw = Math.max(320, this.resizeState.origW + (x - this.resizeState.startX));
+        const nh = Math.max(150, this.resizeState.origH + (y - this.resizeState.startY));
+        if (Math.abs(nw - this.resizeState.lastW) >= 4 || Math.abs(nh - this.resizeState.lastH) >= 4) {
+          this.resizeState.lastW = nw; this.resizeState.lastH = nh;
+          this.resizeWindow(this.resizeState.sid, nw, nh);
+        }
+        return;
+      }
       if (this.dragState && this.dragState.pointerId === rec.pointerId) {
         const nx = this.dragState.origX + (x - this.dragState.startX);
         const ny = this.dragState.origY + (y - this.dragState.startY);
@@ -1299,15 +1294,32 @@ export class DesktopHostShim {
         this.focusWindow(w.sid);
         const rx = x - w.x;
         const ry = y - w.y;
+        if (rx >= w.w - 16 && ry >= w.h - 16) {
+          this.resizeState = { sid: w.sid, pointerId: rec.pointerId, startX: x, startY: y, origW: w.w, origH: w.h, lastW: w.w, lastH: w.h };
+          return;
+        }
         if (w.dom === 6 && ry >= w.h - 42) {
-          if (rx < Math.floor(w.w / 2)) this.openOverlay('consent_photo', 0);
-          else if (this.camLive) this.stopCamera();
+          if (this.camLive) {
+            const third = Math.floor(w.w / 3);
+            if (rx < third) this.openOverlay('consent_photo', 0);
+            else if (rx < third * 2) this.captureCameraSnapshot().catch(() => {});
+            else this.stopCamera();
+          } else if (rx < Math.floor(w.w / 2)) this.openOverlay('consent_photo', 0);
           else this.openOverlay('consent_cam', 0);
         } else if (w.dom === 11 && ry >= w.h - 42 && Array.isArray(ws.grants) && ws.grants.length > 0) {
           this.openOverlay('consent_revoke', ws.grants[ws.grants.length - 1].ref_id);
+        } else if (w.dom === 3 && rx >= w.w - 80 && ry >= 8 && ry < 42) {
+          if (this.filesInputActive && this.filesNewName.trim().length > 0) this.createFilesEntry(this.filesNewName).catch(() => {});
+          else { this.filesInputActive = !this.filesInputActive; this._refreshAppFrame('alien-files'); }
         } else if (w.dom === 3 && ry >= 48 && ry < w.h - 32) {
-          this.selectedFileIdx = Math.min(3, (ry < 48 + Math.floor((w.h - 90) / 2) ? 0 : 2) + (rx < Math.floor(w.w / 2) ? 0 : 1));
+          this.selectedFileIdx = Math.min(Math.max(0, this.opfs.list().length - 1), (ry < 48 + Math.floor((w.h - 90) / 2) ? 0 : 2) + (rx < Math.floor(w.w / 2) ? 0 : 1));
           this._refreshAppFrame('alien-files');
+        } else if (w.dom === 5 && ry >= 8 && ry < 46) {
+          const urlW = Math.max(120, w.w - 152);
+          if (rx >= 18 + urlW && rx < 54 + urlW) this.navigateBrowser(this.browserUrlDraft);
+          else if (rx >= 14 && rx < 18 + urlW) {
+            this.browserUrlEditing = true; this.browserUrlSelectAll = true; this._refreshAppFrame('alien-browser');
+          }
         }
         return;
       }
@@ -1315,16 +1327,12 @@ export class DesktopHostShim {
   }
 
   latchLateFramedRo(camInd = false, micInd = false) {
-    this.framedRo = true;
-    this.locked = true;
-    this.deferredRender = null;
-    this.opfs.setReadOnly(true);
-    this.teardownMediaAndWorkers();
+    this.framedRo = true; this.locked = true; this.deferredRender = null;
+    this.opfs.setReadOnly(true); this.teardownMediaAndWorkers();
     return this._guardKernel(() => {
       const r = this.kernel.execHostCtrl({ op: 'host_framed_latch', cam_ind: camInd, mic_ind: micInd });
       if (r.ok) {
-        this.curW = r.fb_w;
-        this.curH = r.fb_h;
+        this.curW = r.fb_w; this.curH = r.fb_h;
         this.gate.installAuthority(r.authority_gen, 'teardown', r.required_indicators || []);
         this.renderCurrentFramebuffer(r.fb_w, r.fb_h, 'teardown', r.submission_id, r.authority_gen, r.strip_verified === true, r.indicators || []);
         this._notifyStatus('Read-Only (Framed)');
@@ -1332,23 +1340,14 @@ export class DesktopHostShim {
       return r;
     });
   }
-
   haltTrap(reason = 'kernel trap') {
-    this.halted = true;
-    this.stopTickTimer();
-    this.deferredRender = null;
+    this.halted = true; this.stopTickTimer(); this.deferredRender = null;
     this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []);
-    this.teardownMediaAndWorkers();
-    this._notifyStatus('Halted');
+    this.teardownMediaAndWorkers(); this._notifyStatus('Halted');
     if (this.canvas && this.ctx) {
-      this.ctx.fillStyle = '#1c1010';
-      this.ctx.fillRect(0, 0, this.canvas.width || 512, this.canvas.height || 300);
-      this.ctx.fillStyle = '#f85149';
-      this.ctx.font = 'bold 16px monospace';
-      this.ctx.fillText('AlienOS Halted (Emergency Takeover)', 16, 48);
-      this.ctx.fillStyle = '#f0f6fc';
-      this.ctx.font = '13px monospace';
-      this.ctx.fillText(`Reason: ${String(reason).slice(0, 48)}`, 16, 76);
+      this.ctx.fillStyle = '#1c1010'; this.ctx.fillRect(0, 0, this.canvas.width || 512, this.canvas.height || 300);
+      this.ctx.fillStyle = '#f85149'; this.ctx.font = 'bold 16px monospace'; this.ctx.fillText('AlienOS Halted (Emergency Takeover)', 16, 48);
+      this.ctx.fillStyle = '#f0f6fc'; this.ctx.font = '13px monospace'; this.ctx.fillText(`Reason: ${String(reason).slice(0, 48)}`, 16, 76);
       if (this.mediaRecentlyActive) this.ctx.fillText('Notice: camera or microphone was recently active.', 16, 104);
     }
     return { halted: true, mediaRecentlyActive: this.mediaRecentlyActive };
@@ -1405,7 +1404,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         getViewQualified: () => measureLiveView().qualified, getDroppedUntrusted: () => shim.input.droppedUntrusted,
         getInputEvents: () => shim.input.events.slice(), getStatus: () => kernel.execHostCtrl({ op: 'host_status' }),
         getWindows: () => shim.getWindows(), getWorkers: () => Object.fromEntries(shim.workerMeta.entries()),
-        getOpfsBackend: () => shim.opfs.backend,
+        getOpfsBackend: () => shim.opfs.backend, getFilesList: () => shim.opfs.list(),
+        getBrowserUrl: () => shim.browserUrl, getWorkerFrames: () => shim.workerFrames, getLastSnap: () => shim.lastSnap,
         getAudioState: () => ({ chimes: shim.chimeCount, workletVerified: shim.audioWorkletVerified }),
       };
       if (new URLSearchParams(window.location.search).get('test_harness') === '1') {
@@ -1450,7 +1450,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!rec) return;
         if (rec.kind === 'SAK') shim.triggerSak(rec.viewEpoch);
         else if (rec.sakMenu && !shim.locked) shim.openOverlay('sak_menu', 0);
-        else shim.forwardInputEvent(rec);
+        else {
+          const fwd = shim.forwardInputEvent(rec);
+          if (shim.handleRoutedKey(rec, fwd) && typeof ev.preventDefault === 'function') ev.preventDefault();
+        }
       };
       canvas.addEventListener('keydown', onKey);
       canvas.addEventListener('keyup', onKey);
@@ -1469,7 +1472,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         imeProxy.addEventListener('compositionend', () => { shim.input.composing = false; });
       }
       window.addEventListener('blur', () => {
-        shim.dragState = null; shim.overlayPress = null;
+        shim.dragState = null; shim.resizeState = null; shim.overlayPress = null;
         if (imeProxy) { imeProxy.value = ''; try { imeProxy.blur(); } catch (_) {} }
         shim.input.onBlur(measureLiveView());
       });

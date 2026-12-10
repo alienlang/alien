@@ -3679,15 +3679,21 @@
 (def rv-os-ui-hw-sm-roots ()
   (cat "os_ui_hw_sm/os-ui-sm-p3-can-release-sub,os_ui_hw_sm/os-ui-sm-p3-next-lock-latched-gen,"
        "os_ui_hw_sm/os-ui-sm-p3-can-complete-lock,os_ui_hw_sm/os-ui-sm-p3-next-quarantine-gen,"
-       "os_ui_hw_sm/os-ui-sm-p3-recovery-allowed,os_ui_hw_sm/os-ui-sm-p7-ev-kind-activating,"
-       "os_ui_hw_sm/os-ui-sm-p7-can-activate,os_ui_hw_sm/os-ui-sm-p7-sak-reclaim-active,"
-       "os_ui_hw_sm/os-ui-sm-p7-next-trunc-floor,os_ui_hw_sm/os-ui-sm-p6-on-power-loss-epoch,"
-       "os_ui_hw_sm/os-ui-sm-p6-resync-valid-state,os_ui_hw_sm/os-ui-sm-p6-hw-power-state-valid,"
-       "os_ui_hw_sm/os-ui-sm-p6-can-renew-permit,os_ui_hw_sm/os-ui-sm-p6-can-deliver-sample,"
-       "os_ui_hw_sm/os-ui-sm-p6-can-enqueue-speaker,os_ui_hw_sm/os-ui-sm-lf-supervised-rev-handle,"
-       "os_ui_hw_sm/os-ui-sm-lf-cap-handle-valid,os_ui_hw_sm/os-ui-sm-lf-mac-host-handle,"
-       "os_ui_hw_sm/os-ui-sm-lf-mac-app-handle,os_ui_hw_sm/os-ui-sm-lf-can-burn-receipt,"
-       "os_ui_hw_sm/os-ui-sm-lf-can-materialize-outcome,os_ui_hw_sm/os-ui-sm-lf-can-focus-request"))
+       "os_ui_hw_sm/os-ui-sm-p3-recovery-allowed,os_ui_hw_sm/os-ui-sm-p3-can-submit-time,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-blank-complete,os_ui_hw_sm/os-ui-sm-p3-tick-reset-retries,"
+       "os_ui_hw_sm/os-ui-sm-p3-tick-reset-since,os_ui_hw_sm/os-ui-sm-p3-can-begin-recovery,"
+       "os_ui_hw_sm/os-ui-sm-p3-next-recovery-retries,os_ui_hw_sm/os-ui-sm-p3-next-qstate,"
+       "os_ui_hw_sm/os-ui-sm-p7-ev-kind-activating,os_ui_hw_sm/os-ui-sm-p7-can-activate,"
+       "os_ui_hw_sm/os-ui-sm-p7-sak-reclaim-active,os_ui_hw_sm/os-ui-sm-p7-next-trunc-floor,"
+       "os_ui_hw_sm/os-ui-sm-p7-rec-event-authorized,os_ui_hw_sm/os-ui-sm-p7-next-last-loss,"
+       "os_ui_hw_sm/os-ui-sm-p6-on-power-loss-epoch,os_ui_hw_sm/os-ui-sm-p6-resync-valid-state,"
+       "os_ui_hw_sm/os-ui-sm-p6-hw-power-state-valid,os_ui_hw_sm/os-ui-sm-p6-can-renew-permit,"
+       "os_ui_hw_sm/os-ui-sm-p6-can-deliver-sample,os_ui_hw_sm/os-ui-sm-p6-can-enqueue-speaker,"
+       "os_ui_hw_sm/os-ui-sm-lf-supervised-rev-handle,os_ui_hw_sm/os-ui-sm-lf-cap-handle-valid,"
+       "os_ui_hw_sm/os-ui-sm-lf-mac-host-handle,os_ui_hw_sm/os-ui-sm-lf-mac-app-handle,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-burn-receipt,os_ui_hw_sm/os-ui-sm-lf-can-materialize-outcome,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-focus-request,os_ui_hw_sm/os-ui-sm-lf-sub-revoke-next-gen,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-derive-sub"))
 
 ;; alien-lean roots of OsNetAccessExtracted: all 44 pure functions of the zero-import AlienNet decision kernel
 ;; lib/os_net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
