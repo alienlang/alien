@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech" "vision" "w7_kernels"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech" "vision" "w7_kernels" "bench_protocol"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -88,6 +88,11 @@
            (list "w7 aarch64 qemu parity") (list "w7 wasm32 c11 parity")
            (list "w7 wasm32 under node") (list "w7 wasm32 under bun")
            (list "w7_kernels:")))
+    ((equal id "bench_protocol")
+     (list (list "bench_protocol pure modules") (list "bench_protocol on-disk")
+           (list "bench_protocol pairing") (list "bench_protocol quality gates")
+           (list "bench_protocol stats") (list "bench_protocol paging")
+           (list "bench_protocol:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -136,6 +141,7 @@
     ((equal id "speech") "tests/ml_mobile/test_speech.aln")
     ((equal id "vision") "tests/ml_mobile/test_vision.aln")
     ((equal id "w7_kernels") "tests/ml_mobile/test_w7_kernels.aln")
+    ((equal id "bench_protocol") "tests/ml_mobile/test_bench_protocol.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.
@@ -179,9 +185,18 @@
       (progn (print (s/trim (at r 1))) 0)
       (progn (print-err (cat "[FAIL] manifest: " (cat (at r 1) (at r 2)))) 1))))
 
-;; The pure suite: every lib/ml_mobile module builds with --strict-types --caps none. Returns the failure count.
+;; The pure suite: every lib/ml_mobile module and bench/ml_mobile/bench_*.aln builds with --strict-types --caps none.
 (def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
-  (pure-loop (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln") dir 0))
+  (let* ((lib-mods (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln"))
+         (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
+    (pure-loop (append lib-mods bench-mods) dir 0)))
+
+;; Keep pure bench/ml_mobile/bench_*.aln library modules.
+(def- keep-bench-pure ((paths (list str))) -> (list str)
+  (cond
+    ((null paths) nil)
+    ((s/starts-with (sh/basename (car paths)) "bench_") (cons (car paths) (keep-bench-pure (cdr paths))))
+    (t (keep-bench-pure (cdr paths)))))
 
 ;; Strictly compile each module as a library object (--caps none for pure modules; --caps fs,fs-ro for
 ;; lib/ml_mobile/gguf_pack_io.aln per Section 4.3; --caps ffi for lib/ml_mobile/rt.aln per Section 7.10).
